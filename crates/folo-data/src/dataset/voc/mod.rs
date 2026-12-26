@@ -10,7 +10,8 @@ use super::{
     Candidate, Format, IssueKind, LabelSource, LoadedDataset, OpenOptions, Split, build_entries,
     guarded_is_file, read_classes_file,
 };
-use crate::error::{DataError, Result};
+use crate::error::Result;
+use crate::world::bail_fmt;
 use rayon::prelude::*;
 use resolve::{VocItem, VocScan, existing_split_image_dirs, resolve_stem_image, resolve_voc_image, scan_voc};
 use serde::{Deserialize, Serialize};
@@ -108,12 +109,9 @@ pub fn parse_voc_xml(text: &str) -> std::result::Result<VocAnnotation, String> {
             },
         };
         let bnd = obj.child("bndbox").ok_or_else(|| format!("object #{n} ({name}): missing <bndbox>"))?;
-        let [xmin, ymin, xmax, ymax] = [
-            parse_coord(bnd, "xmin", n, &name)?,
-            parse_coord(bnd, "ymin", n, &name)?,
-            parse_coord(bnd, "xmax", n, &name)?,
-            parse_coord(bnd, "ymax", n, &name)?,
-        ];
+        let [xmin, ymin, xmax, ymax] =
+            ["xmin", "ymin", "xmax", "ymax"].map(|f| parse_coord(bnd, f, n, &name));
+        let [xmin, ymin, xmax, ymax] = [xmin?, ymin?, xmax?, ymax?];
         if xmax < xmin || ymax < ymin {
             return Err(format!(
                 "object #{n} ({name}): invalid <bndbox> [{xmin}, {ymin}, {xmax}, {ymax}] (max < min)"
@@ -181,7 +179,7 @@ fn parse_coord(
 pub fn open_voc_with(path: impl AsRef<Path>, opts: &VocOptions) -> Result<LoadedDataset> {
     let path = path.as_ref();
     let super::Source::Voc { root, single_xml } = super::detect(path, Format::Voc)? else {
-        return Err(DataError::Format(format!("{} is not a Pascal VOC dataset", crate::paths::shown(path))));
+        bail_fmt!("{} is not a Pascal VOC dataset", crate::paths::shown(path));
     };
     let open_opts = OpenOptions { format: Format::Voc, verify_images: opts.verify_images };
     open_voc_inner(
@@ -277,11 +275,9 @@ fn open_voc_inner(
         let mut kept = Vec::with_capacity(if is_wanted { parsed_all.len() } else { 0 });
         for item in parsed_all.into_iter().flatten() {
             if let ParsedItem::Valid { ref ann, .. } = item {
-                for obj in &ann.objects {
-                    if !class_set.contains(&obj.name) {
-                        discovered_names.insert(obj.name.clone());
-                    }
-                }
+                discovered_names.extend(
+                    ann.objects.iter().filter(|o| !class_set.contains(&o.name)).map(|o| o.name.clone()),
+                );
             }
             if is_wanted {
                 kept.push(item);
@@ -291,12 +287,7 @@ fn open_voc_inner(
             parsed_splits.insert(split, kept);
         }
     }
-
-    for name in discovered_names {
-        if class_set.insert(name.clone()) {
-            classes.push(name);
-        }
-    }
+    classes.extend(discovered_names.into_iter().filter(|n| class_set.insert(n.clone())));
     let class_map: HashMap<&str, u32> =
         classes.iter().enumerate().map(|(i, n)| (n.as_str(), i as u32)).collect();
 
@@ -354,14 +345,8 @@ fn open_voc_inner(
                     if let Some(image) =
                         resolve_stem_image(&split_dirs, &exact_stem, stripped_stem.as_deref())
                     {
-                        voc_cand(
-                            image.clone(),
-                            Vec::new(),
-                            None,
-                            None,
-                            None,
-                            vec![crate::paths::parent_dir(&image).to_path_buf()],
-                        )
+                        let srcs = vec![crate::paths::parent_dir(&image).to_path_buf()];
+                        voc_cand(image, Vec::new(), None, None, None, srcs)
                     } else {
                         Resolved::Issue {
                             kind: IssueKind::MissingImage,

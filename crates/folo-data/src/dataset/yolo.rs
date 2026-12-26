@@ -7,6 +7,7 @@ use super::{
 };
 use crate::error::{DataError, Result};
 use crate::image::is_image_path;
+use crate::world::{bail_fmt, guard_io};
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -89,16 +90,13 @@ pub(crate) struct YoloScan {
 }
 
 pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
-    let text = crate::guard::check(yaml)
-        .and_then(|_| std::fs::read_to_string(yaml))
-        .map_err(|e| DataError::io(yaml, e))?;
+    guard_io(yaml)?;
+    let text = std::fs::read_to_string(yaml).map_err(|e| DataError::io(yaml, e))?;
+    let shown = crate::paths::shown(yaml);
     let v: Value = serde_yaml::from_str(strip_bom(&text))
-        .map_err(|e| DataError::Format(format!("{}: invalid YAML: {e}", crate::paths::shown(yaml))))?;
+        .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?;
     if !v.is_mapping() {
-        return Err(DataError::Format(format!(
-            "{}: expected a mapping at the top level",
-            crate::paths::shown(yaml)
-        )));
+        bail_fmt!("{shown}: expected a mapping at the top level");
     }
     let yaml_dir = crate::paths::parent_dir(yaml).to_path_buf();
     let (mut report, mut deps) = (LoadReport::default(), vec![yaml.to_path_buf()]);
@@ -152,9 +150,7 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
     }
     if splits.is_empty() && looks_like_yolo_dir(&root) {
         let mut scan = scan_dir(&root);
-        if names.is_some() {
-            scan.names = names;
-        }
+        scan.names = names.or(scan.names);
         report.issues.append(&mut scan.report.issues);
         scan.report = report;
         scan.sources.extend(deps);
@@ -168,11 +164,7 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
             .iter()
             .find(|i| i.message.contains(crate::guard::DENIED))
             .map(|i| format!(" ({})", i.message));
-        return Err(DataError::Format(format!(
-            "{}: no train or val images found{}",
-            crate::paths::shown(yaml),
-            why.unwrap_or_default()
-        )));
+        bail_fmt!("{shown}: no train or val images found{}", why.unwrap_or_default());
     }
     Ok(YoloScan { root, names, splits, report, sources: deps })
 }
@@ -274,8 +266,8 @@ fn scalar_string(v: &Value) -> Option<String> {
 fn parse_names(v: &Value, yaml: &Path) -> Result<Option<Vec<String>>> {
     let shown = || crate::paths::shown(yaml);
     let nc = v.get("nc").and_then(Value::as_u64).map(|n| n as usize);
-    if nc.is_some_and(|n| n > MAX_CLASSES) {
-        return Err(DataError::Format(format!("{}: nc {} is implausibly large", shown(), nc.unwrap())));
+    if let Some(c) = nc.filter(|&n| n > MAX_CLASSES) {
+        bail_fmt!("{}: nc {c} is implausibly large", shown());
     }
     let names = match v.get("names") {
         Some(Value::Sequence(seq)) => {
@@ -288,10 +280,7 @@ fn parse_names(v: &Value, yaml: &Path) -> Result<Option<Vec<String>>> {
                     || DataError::Format(format!("{}: names key {k:?} is not a class id", shown())),
                 )?;
                 if id as usize >= MAX_CLASSES {
-                    return Err(DataError::Format(format!(
-                        "{}: class id {id} is implausibly large",
-                        shown()
-                    )));
+                    bail_fmt!("{}: class id {id} is implausibly large", shown());
                 }
                 by_id.insert(id as usize, scalar_string(name).unwrap_or_default());
             }
@@ -299,16 +288,11 @@ fn parse_names(v: &Value, yaml: &Path) -> Result<Option<Vec<String>>> {
             Some((0..n).map(|i| by_id.remove(&i).unwrap_or_else(|| format!("class{i}"))).collect())
         }
         Some(Value::Null) | None => None,
-        Some(other) => {
-            return Err(DataError::Format(format!(
-                "{}: `names` must be a list or a map, got {other:?}",
-                shown()
-            )));
-        }
+        Some(other) => bail_fmt!("{}: `names` must be a list or a map, got {other:?}", shown()),
     };
     match (names, nc) {
         (Some(n), Some(c)) if n.len() != c => {
-            Err(DataError::Format(format!("{}: `nc` is {c} but `names` has {} entries", shown(), n.len())))
+            bail_fmt!("{}: `nc` is {c} but `names` has {} entries", shown(), n.len())
         }
         (Some(n), _) => Ok(Some(n)),
         (None, Some(c)) => Ok(Some(default_names(c))),

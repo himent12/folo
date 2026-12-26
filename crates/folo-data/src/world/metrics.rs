@@ -3,22 +3,20 @@
 //! Every function here uses only IEEE 754 basic operations (`+ - * / sqrt floor ceil round rem_euclid`)
 //! and [`crate::synthetic::math::ln`], so outputs are bit-identical across OS, CPU, and build profiles.
 
-use crate::error::{DataError, Result};
+use crate::error::Result;
 use crate::image::Image;
 use crate::synthetic::math;
+use crate::world::bail_cfg;
 use crate::world::types::EntityState;
 use serde::{Deserialize, Serialize};
 
 fn check_same_dims(a: &Image, b: &Image) -> Result<()> {
     if a.width != b.width || a.height != b.height {
-        return Err(DataError::Config(format!(
-            "metric image size mismatch: {}x{} vs {}x{}",
-            a.width, a.height, b.width, b.height
-        )));
+        bail_cfg!("metric image size mismatch: {}x{} vs {}x{}", a.width, a.height, b.width, b.height);
     }
     let need = a.width as usize * a.height as usize * 3;
     if a.data.len() != need || b.data.len() != need {
-        return Err(DataError::Config("image buffer length does not match dimensions".into()));
+        bail_cfg!("image buffer length does not match dimensions");
     }
     Ok(())
 }
@@ -29,15 +27,7 @@ pub fn mse(a: &Image, b: &Image) -> Result<f64> {
     if a.data.is_empty() {
         return Ok(0.0);
     }
-    let sum_sq: u64 = a
-        .data
-        .iter()
-        .zip(&b.data)
-        .map(|(&x, &y)| {
-            let d = x as i64 - y as i64;
-            (d * d) as u64
-        })
-        .sum();
+    let sum_sq: u64 = a.data.iter().zip(&b.data).map(|(&x, &y)| (x.abs_diff(y) as u64).pow(2)).sum();
     Ok(sum_sq as f64 / (a.data.len() as f64 * 65025.0))
 }
 
@@ -47,7 +37,7 @@ pub fn l1(a: &Image, b: &Image) -> Result<f64> {
     if a.data.is_empty() {
         return Ok(0.0);
     }
-    let sum_abs: u64 = a.data.iter().zip(&b.data).map(|(&x, &y)| (x as i64 - y as i64).unsigned_abs()).sum();
+    let sum_abs: u64 = a.data.iter().zip(&b.data).map(|(&x, &y)| x.abs_diff(y) as u64).sum();
     Ok(sum_abs as f64 / (a.data.len() as f64 * 255.0))
 }
 
@@ -131,12 +121,13 @@ pub fn motion_delta_error(
     if pred_prev.data.is_empty() {
         return Ok(0.0);
     }
-    let mut sum_abs: u64 = 0;
-    for i in 0..pred_prev.data.len() {
-        let dp = pred_next.data[i] as i64 - pred_prev.data[i] as i64;
-        let dg = gt_next.data[i] as i64 - gt_prev.data[i] as i64;
-        sum_abs += (dp - dg).unsigned_abs();
-    }
+    let sum_abs: u64 = (0..pred_prev.data.len())
+        .map(|i| {
+            ((pred_next.data[i] as i64 - pred_prev.data[i] as i64)
+                - (gt_next.data[i] as i64 - gt_prev.data[i] as i64))
+                .unsigned_abs()
+        })
+        .sum();
     Ok(sum_abs as f64 / (pred_prev.data.len() as f64 * 255.0))
 }
 
@@ -173,59 +164,46 @@ pub fn track_entities_by_color(frame: &Image, entities: &[EntityState], color_to
     if active.is_empty() {
         return Vec::new();
     }
-    let (w, h) = (frame.width as usize, frame.height as usize);
-    let tol = color_tol as i32;
-    let mut sum_x = vec![0.0f64; active.len()];
-    let mut sum_y = vec![0.0f64; active.len()];
-    let mut counts = vec![0usize; active.len()];
+    let ((w, h), tol) = ((frame.width as usize, frame.height as usize), color_tol as i32);
+    let mut acc = vec![(0.0f64, 0.0f64, 0usize); active.len()];
 
     for y in 0..h {
         let fy = y as f32 + 0.5;
-        let row = &frame.data[y * w * 3..(y + 1) * w * 3];
-        for (x, px) in row.as_chunks::<3>().0.iter().enumerate() {
+        for (x, px) in frame.data[y * w * 3..(y + 1) * w * 3].as_chunks::<3>().0.iter().enumerate() {
             let fx = x as f32 + 0.5;
             let (pr, pg, pb) = (px[0] as i32, px[1] as i32, px[2] as i32);
             let mut best: Option<(usize, i32, f32)> = None;
             for (ei, e) in active.iter().enumerate() {
-                let dr = (pr - e.color_rgb[0] as i32).abs();
-                let dg = (pg - e.color_rgb[1] as i32).abs();
-                let db = (pb - e.color_rgb[2] as i32).abs();
+                let (dr, dg, db) = (
+                    (pr - e.color_rgb[0] as i32).abs(),
+                    (pg - e.color_rgb[1] as i32).abs(),
+                    (pb - e.color_rgb[2] as i32).abs(),
+                );
                 if dr <= tol && dg <= tol && db <= tol {
-                    let cdist = dr + dg + db;
-                    let dx = fx - e.x;
-                    let dy = fy - e.y;
-                    let d2 = dx * dx + dy * dy;
-                    let better = match best {
-                        None => true,
-                        Some((bi, bc, bd2)) => {
-                            cdist < bc || (cdist == bc && (d2 < bd2 || (d2 == bd2 && e.id < active[bi].id)))
-                        }
-                    };
-                    if better {
+                    let (cdist, d2) = (dr + dg + db, (fx - e.x).powi(2) + (fy - e.y).powi(2));
+                    if best.is_none_or(|(bi, bc, bd2)| {
+                        cdist < bc || (cdist == bc && (d2 < bd2 || (d2 == bd2 && e.id < active[bi].id)))
+                    }) {
                         best = Some((ei, cdist, d2));
                     }
                 }
             }
             if let Some((ei, _, _)) = best {
-                sum_x[ei] += fx as f64;
-                sum_y[ei] += fy as f64;
-                counts[ei] += 1;
+                acc[ei].0 += fx as f64;
+                acc[ei].1 += fy as f64;
+                acc[ei].2 += 1;
             }
         }
     }
 
     active
         .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let c = counts[i];
+        .zip(acc)
+        .map(|(e, (sx, sy, c))| {
             let visible = c >= 3;
             let (pred_x, pred_y, centroid_error_px) = if visible {
-                let px = (sum_x[i] / c as f64) as f32;
-                let py = (sum_y[i] / c as f64) as f32;
-                let dx = px - e.x;
-                let dy = py - e.y;
-                (Some(px), Some(py), Some((dx * dx + dy * dy).sqrt()))
+                let (px, py) = ((sx / c as f64) as f32, (sy / c as f64) as f32);
+                (Some(px), Some(py), Some(((px - e.x).powi(2) + (py - e.y).powi(2)).sqrt()))
             } else {
                 (None, None, None)
             };

@@ -1,6 +1,6 @@
 //! Closed-loop expert policies for the 2D arcade suite (`pong`, `snake`, `shooter`, `pacman`).
 
-use super::{find_active, grid_bfs, sign_dir};
+use super::{find_active, grid_bfs, paddle_1d_action, sign_dir};
 use crate::world::env::pacman::{MAZE_COLS as PAC_COLS, MAZE_ROWS as PAC_ROWS, is_maze_open};
 use crate::world::types::{Action, ActionSpace, StepInfo};
 
@@ -24,21 +24,7 @@ pub(super) fn pong_expert(space: &ActionSpace, info: &StepInfo) -> Action {
         ball.y
     };
     let diff = target_y - paddle.y;
-    match space {
-        ActionSpace::Continuous { .. } => {
-            Action::Continuous(vec![(diff / paddle.radius.max(3.0)).clamp(-1.0, 1.0)])
-        }
-        ActionSpace::Discrete { .. } => {
-            let deadband = paddle.radius * 0.22;
-            Action::Discrete(if diff < -deadband {
-                1
-            } else if diff > deadband {
-                2
-            } else {
-                0
-            })
-        }
-    }
+    paddle_1d_action(space, diff, paddle.radius.max(3.0), paddle.radius * 0.22)
 }
 
 pub(super) fn snake_expert(space: &ActionSpace, info: &StepInfo) -> Action {

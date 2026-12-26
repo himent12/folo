@@ -3,7 +3,7 @@
 //! replicate-edge translation, and action-mapped horizontal flip).
 
 use crate::augment::box_blur_3x3;
-use crate::error::{DataError, Result};
+use crate::error::Result;
 use crate::image::Image;
 use crate::letterbox::{LetterboxOptions, letterbox};
 use crate::resize::resize;
@@ -162,100 +162,65 @@ impl SequenceAugmentConfig {
 
     /// Validates all scalar parameter ranges independent of an [`ActionSpace`].
     pub fn validate_params(&self) -> Result<()> {
+        use crate::world::{bail_cfg, check_closed_f32};
         for (i, g) in self.hsv.into_iter().enumerate() {
             if !g.is_finite() || g < 0.0 {
-                return Err(DataError::Config(format!("augment hsv[{i}] must be finite and >= 0, got {g}")));
+                bail_cfg!("augment hsv[{i}] must be finite and >= 0, got {g}");
             }
         }
-        if !self.flip_lr.is_finite() || !(0.0..=1.0).contains(&self.flip_lr) {
-            return Err(DataError::Config(format!(
-                "augment flip_lr must be in [0, 1], got {}",
-                self.flip_lr
-            )));
-        }
-        for (i, v) in self.brightness_contrast.into_iter().enumerate() {
-            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                return Err(DataError::Config(format!(
-                    "augment brightness_contrast[{i}] must be finite in [0, 1], got {v}"
-                )));
-            }
-        }
-        if !self.color_temp.is_finite() || !(0.0..=1.0).contains(&self.color_temp) {
-            return Err(DataError::Config(format!(
-                "augment color_temp must be finite in [0, 1], got {}",
-                self.color_temp
-            )));
-        }
-        if !self.gray_prob.is_finite() || !(0.0..=1.0).contains(&self.gray_prob) {
-            return Err(DataError::Config(format!(
-                "augment gray_prob must be finite in [0, 1], got {}",
-                self.gray_prob
-            )));
-        }
-        if !self.blur_prob.is_finite() || !(0.0..=1.0).contains(&self.blur_prob) {
-            return Err(DataError::Config(format!(
-                "augment blur_prob must be finite in [0, 1], got {}",
-                self.blur_prob
-            )));
-        }
-        if !self.noise_std.is_finite() || !(0.0..=1.0).contains(&self.noise_std) {
-            return Err(DataError::Config(format!(
-                "augment noise_std must be finite in [0, 1], got {}",
-                self.noise_std
-            )));
+        for (name, v) in [
+            ("augment flip_lr", self.flip_lr),
+            ("augment brightness_contrast[0]", self.brightness_contrast[0]),
+            ("augment brightness_contrast[1]", self.brightness_contrast[1]),
+            ("augment color_temp", self.color_temp),
+            ("augment gray_prob", self.gray_prob),
+            ("augment blur_prob", self.blur_prob),
+            ("augment noise_std", self.noise_std),
+        ] {
+            check_closed_f32(name, v, 0.0, 1.0)?;
         }
         let [cmin, cmax] = self.crop_scale;
         if !cmin.is_finite() || !cmax.is_finite() || cmin <= 0.0 || cmin > cmax || cmax > 1.0 {
-            return Err(DataError::Config(format!(
-                "augment crop_scale must satisfy 0 < min <= max <= 1, got [{cmin}, {cmax}]"
-            )));
+            bail_cfg!("augment crop_scale must satisfy 0 < min <= max <= 1, got [{cmin}, {cmax}]");
         }
         if !self.translate_frac.is_finite() || !(0.0..1.0).contains(&self.translate_frac) {
-            return Err(DataError::Config(format!(
-                "augment translate_frac must be finite in [0, 1), got {}",
-                self.translate_frac
-            )));
+            bail_cfg!("augment translate_frac must be finite in [0, 1), got {}", self.translate_frac);
         }
         if self.flip_lr > 0.0 && self.flip_action_map.is_none() {
-            return Err(DataError::Config("augment flip_lr > 0 requires an explicit flip_action_map".into()));
+            bail_cfg!("augment flip_lr > 0 requires an explicit flip_action_map");
         }
         Ok(())
     }
 
     /// Validates augmentation parameters against `space`.
     pub fn validate(&self, space: &ActionSpace) -> Result<()> {
+        use crate::world::bail_cfg;
         self.validate_params()?;
         if let Some(map) = &self.flip_action_map {
             match (space, map) {
                 (ActionSpace::Discrete { names }, FlipActionMap::Discrete { perm }) => {
                     if perm.len() != names.len() {
-                        return Err(DataError::Config(format!(
+                        bail_cfg!(
                             "flip_action_map perm length {} != {} discrete actions",
                             perm.len(),
                             names.len()
-                        )));
+                        );
                     }
                     if let Some((i, &target)) =
                         perm.iter().enumerate().find(|&(_, &t)| (t as usize) >= names.len())
                     {
-                        return Err(DataError::Config(format!(
+                        bail_cfg!(
                             "flip_action_map perm[{i}] = {target} out of range (num_actions={})",
                             names.len()
-                        )));
+                        );
                     }
                 }
                 (ActionSpace::Continuous { dim, .. }, FlipActionMap::ContinuousNegate { dims }) => {
                     if let Some(&d) = dims.iter().find(|&&d| d >= *dim) {
-                        return Err(DataError::Config(format!(
-                            "flip_action_map dim {d} out of range (dim={dim})"
-                        )));
+                        bail_cfg!("flip_action_map dim {d} out of range (dim={dim})");
                     }
                 }
-                _ => {
-                    return Err(DataError::Config(
-                        "flip_action_map kind does not match dataset action_space".into(),
-                    ));
-                }
+                _ => bail_cfg!("flip_action_map kind does not match dataset action_space"),
             }
         }
         Ok(())
@@ -322,70 +287,67 @@ pub(crate) fn translate_rgb_inplace(buf: &mut [u8], w: usize, h: usize, dx_px: i
     }
     let stride = w * 3;
     // 1. Vertical shift in place.
-    if dy_px > 0 {
-        let dy = (dy_px as usize).min(h);
-        if dy >= h {
-            buf.fill(TRANSLATE_PAD_RGB);
-            return;
-        }
-        for y in (dy..h).rev() {
-            let src = (y - dy) * stride;
-            let dst = y * stride;
-            buf.copy_within(src..src + stride, dst);
-        }
-        buf[..dy * stride].fill(TRANSLATE_PAD_RGB);
-    } else if dy_px < 0 {
+    if dy_px != 0 {
         let dy = (dy_px.unsigned_abs() as usize).min(h);
         if dy >= h {
             buf.fill(TRANSLATE_PAD_RGB);
             return;
         }
-        let keep = h - dy;
-        for y in 0..keep {
-            let src = (y + dy) * stride;
-            let dst = y * stride;
-            buf.copy_within(src..src + stride, dst);
+        if dy_px > 0 {
+            for y in (dy..h).rev() {
+                buf.copy_within((y - dy) * stride..(y - dy + 1) * stride, y * stride);
+            }
+            buf[..dy * stride].fill(TRANSLATE_PAD_RGB);
+        } else {
+            let keep = h - dy;
+            for y in 0..keep {
+                buf.copy_within((y + dy) * stride..(y + dy + 1) * stride, y * stride);
+            }
+            buf[keep * stride..h * stride].fill(TRANSLATE_PAD_RGB);
         }
-        buf[keep * stride..h * stride].fill(TRANSLATE_PAD_RGB);
     }
     // 2. Horizontal shift in place, row by row.
-    if dx_px > 0 {
-        let dx = (dx_px as usize).min(w);
-        for row in buf.chunks_exact_mut(stride) {
-            if dx < w {
-                row.copy_within(0..(w - dx) * 3, dx * 3);
-            }
-            row[..dx * 3].fill(TRANSLATE_PAD_RGB);
-        }
-    } else if dx_px < 0 {
+    if dx_px != 0 {
         let dx = (dx_px.unsigned_abs() as usize).min(w);
+        let keep = w - dx;
         for row in buf.chunks_exact_mut(stride) {
-            let keep = w - dx;
-            if keep > 0 {
-                row.copy_within(dx * 3..stride, 0);
+            if dx_px > 0 {
+                if keep > 0 {
+                    row.copy_within(0..keep * 3, dx * 3);
+                }
+                row[..dx * 3].fill(TRANSLATE_PAD_RGB);
+            } else {
+                if keep > 0 {
+                    row.copy_within(dx * 3..stride, 0);
+                }
+                row[keep * 3..stride].fill(TRANSLATE_PAD_RGB);
             }
-            row[keep * 3..stride].fill(TRANSLATE_PAD_RGB);
         }
+    }
+}
+
+/// Applies a precomputed per-channel RGB `[u8; 256]` LUT in place to tightly packed RGB24 pixels.
+#[inline]
+pub(crate) fn apply_rgb_lut(buf: &mut [u8], lut: &[[u8; 256]; 3]) {
+    for px in buf.as_chunks_mut::<3>().0 {
+        px[0] = lut[0][px[0] as usize];
+        px[1] = lut[1][px[1] as usize];
+        px[2] = lut[2][px[2] as usize];
     }
 }
 
 /// Builds a precomputed per-channel RGB `[u8; 256]` LUT combining affine brightness/contrast (`gain`, `bias`)
 /// and colour temperature (`wb_shift`: `R*(1+d), G, B*(1-d)`).
 pub(crate) fn build_rgb_lut(gain: f32, bias: f32, wb_shift: f32) -> [[u8; 256]; 3] {
-    let wb = [1.0 + wb_shift, 1.0, 1.0 - wb_shift];
-    let mut lut = [[0u8; 256]; 3];
-    for (c, ch_lut) in lut.iter_mut().enumerate() {
-        let s = wb[c];
-        for (i, slot) in ch_lut.iter_mut().enumerate() {
-            let x = i as f32 * (1.0 / 255.0);
-            let y = (x * gain + bias) * s;
-            *slot = (y * 255.0).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-    lut
+    [1.0 + wb_shift, 1.0, 1.0 - wb_shift].map(|s| {
+        std::array::from_fn(|i| {
+            (((i as f32 * (1.0 / 255.0) * gain + bias) * s) * 255.0).round().clamp(0.0, 255.0) as u8
+        })
+    })
 }
 
 /// Per-window sampled augmentation parameters applied identically across all `T` frames of the window.
+#[derive(Default)]
 pub(crate) struct WindowAugmentPlan {
     pub(crate) hsv: Option<HsvTables>,
     pub(crate) flip_lr: bool,
@@ -404,19 +366,7 @@ impl WindowAugmentPlan {
     /// Preserves the exact RNG consumption order of `hsv` and `flip_lr` first so legacy configs with only
     /// `hsv`/`flip_lr` remain bit-identical.
     pub(crate) fn sample(cfg: Option<&SequenceAugmentConfig>, rng: &mut Rng) -> Self {
-        let Some(cfg) = cfg else {
-            return WindowAugmentPlan {
-                hsv: None,
-                flip_lr: false,
-                rgb_lut: None,
-                grayscale: false,
-                blur: false,
-                noise_std: 0.0,
-                noise_seed: 0,
-                crop: None,
-                translate: None,
-            };
-        };
+        let Some(cfg) = cfg else { return Self::default() };
         let r = [rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)];
         let hsv = if cfg.hsv.iter().all(|&g| g == 0.0) {
             None
@@ -425,52 +375,32 @@ impl WindowAugmentPlan {
         };
         let flip_lr = rng.chance(cfg.flip_lr);
 
-        let has_bc = cfg.brightness_contrast[0] > 0.0 || cfg.brightness_contrast[1] > 0.0;
-        let has_ct = cfg.color_temp > 0.0;
-        let rgb_lut = if has_bc || has_ct {
-            let bias = if cfg.brightness_contrast[0] > 0.0 {
-                rng.uniform(-1.0, 1.0) * cfg.brightness_contrast[0]
-            } else {
-                0.0
-            };
-            let gain = if cfg.brightness_contrast[1] > 0.0 {
-                1.0 + rng.uniform(-1.0, 1.0) * cfg.brightness_contrast[1]
-            } else {
-                1.0
-            };
-            let wb = if has_ct { rng.uniform(-1.0, 1.0) * cfg.color_temp } else { 0.0 };
-            Some(build_rgb_lut(gain, bias, wb))
-        } else {
-            None
-        };
-
-        let grayscale = rng.chance(cfg.gray_prob);
-        let blur = rng.chance(cfg.blur_prob);
+        let [b_mag, c_mag] = cfg.brightness_contrast;
+        let rgb_lut = (b_mag > 0.0 || c_mag > 0.0 || cfg.color_temp > 0.0).then(|| {
+            let bias = if b_mag > 0.0 { rng.uniform(-1.0, 1.0) * b_mag } else { 0.0 };
+            let gain = if c_mag > 0.0 { 1.0 + rng.uniform(-1.0, 1.0) * c_mag } else { 1.0 };
+            let wb = if cfg.color_temp > 0.0 { rng.uniform(-1.0, 1.0) * cfg.color_temp } else { 0.0 };
+            build_rgb_lut(gain, bias, wb)
+        });
+        let (grayscale, blur) = (rng.chance(cfg.gray_prob), rng.chance(cfg.blur_prob));
         let (noise_std, noise_seed) =
             if cfg.noise_std > 0.0 { (cfg.noise_std, rng.next_u64()) } else { (0.0, 0) };
-
-        let crop = if cfg.crop_scale[0] < 1.0 || cfg.crop_scale[1] < 1.0 {
+        let crop = (cfg.crop_scale[0] < 1.0 || cfg.crop_scale[1] < 1.0).then(|| {
             let scale = if cfg.crop_scale[0] == cfg.crop_scale[1] {
                 cfg.crop_scale[0]
             } else {
                 rng.uniform(cfg.crop_scale[0], cfg.crop_scale[1])
             };
             let max_off = (1.0 - scale).max(0.0);
-            let x0_frac = if max_off > 0.0 { rng.uniform(0.0, max_off) } else { 0.0 };
-            let y0_frac = if max_off > 0.0 { rng.uniform(0.0, max_off) } else { 0.0 };
-            Some(CropSpec { x0_frac, y0_frac, scale })
-        } else {
-            None
-        };
-
-        let translate = if cfg.translate_frac > 0.0 {
-            Some((
+            let off = |r: &mut Rng| if max_off > 0.0 { r.uniform(0.0, max_off) } else { 0.0 };
+            CropSpec { x0_frac: off(rng), y0_frac: off(rng), scale }
+        });
+        let translate = (cfg.translate_frac > 0.0).then(|| {
+            (
                 rng.uniform(-cfg.translate_frac, cfg.translate_frac),
                 rng.uniform(-cfg.translate_frac, cfg.translate_frac),
-            ))
-        } else {
-            None
-        };
+            )
+        });
 
         WindowAugmentPlan { hsv, flip_lr, rgb_lut, grayscale, blur, noise_std, noise_seed, crop, translate }
     }
@@ -500,11 +430,7 @@ impl WindowAugmentPlan {
             }
         }
         if let Some(ref lut) = self.rgb_lut {
-            for px in buf.as_chunks_mut::<3>().0 {
-                px[0] = lut[0][px[0] as usize];
-                px[1] = lut[1][px[1] as usize];
-                px[2] = lut[2][px[2] as usize];
-            }
+            apply_rgb_lut(buf, lut);
         }
         if self.grayscale {
             for px in buf.as_chunks_mut::<3>().0 {
@@ -551,43 +477,7 @@ impl WindowAugmentPlan {
                 return None;
             }
             let ([_, _, cw, ch], [nx0, ny0, nx1, ny1]) = resolve_crop(crop, src_size);
-            let (span_x, span_y) = (nx1 - nx0, ny1 - ny0);
-            if span_x <= 0.0 || span_y <= 0.0 {
-                return None;
-            }
-            let bx0 = cur.cx - cur.w * 0.5;
-            let bx1 = cur.cx + cur.w * 0.5;
-            let by0 = cur.cy - cur.h * 0.5;
-            let by1 = cur.cy + cur.h * 0.5;
-            let orig_area = (bx1 - bx0).max(0.0) * (by1 - by0).max(0.0);
-            if orig_area <= 0.0 {
-                return None;
-            }
-            let ix0 = bx0.clamp(nx0, nx1);
-            let ix1 = bx1.clamp(nx0, nx1);
-            let iy0 = by0.clamp(ny0, ny1);
-            let iy1 = by1.clamp(ny0, ny1);
-            let clipped_area = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
-            surviving_area_ratio *= clipped_area / orig_area;
-            if surviving_area_ratio < MIN_CROP_AREA_RATIO - 1e-5 {
-                return None;
-            }
-            let rx0 = ((ix0 - nx0) / span_x).clamp(0.0, 1.0);
-            let rx1 = ((ix1 - nx0) / span_x).clamp(0.0, 1.0);
-            let ry0 = ((iy0 - ny0) / span_y).clamp(0.0, 1.0);
-            let ry1 = ((iy1 - ny0) / span_y).clamp(0.0, 1.0);
-            let rw = rx1 - rx0;
-            let rh = ry1 - ry0;
-            if rw <= 0.0 || rh <= 0.0 {
-                return None;
-            }
-            cur = FrameBox {
-                class_id: cur.class_id,
-                cx: (rx0 + rx1) * 0.5,
-                cy: (ry0 + ry1) * 0.5,
-                w: rw,
-                h: rh,
-            };
+            cur = clip_and_remap_box(cur, [0.0, 0.0], [nx0, ny0, nx1, ny1], &mut surviving_area_ratio)?;
             cur = cur.map_resize([cw, ch], target_size, resize_mode)?;
         } else {
             cur = cur.map_resize(src_size, target_size, resize_mode)?;
@@ -600,37 +490,8 @@ impl WindowAugmentPlan {
             let (dx_px, dy_px) = resolve_translate(tx, ty, target_size);
             if dx_px != 0 || dy_px != 0 {
                 geom_clipped = true;
-                let shift_x = dx_px as f32 / target_size[0] as f32;
-                let shift_y = dy_px as f32 / target_size[1] as f32;
-                let bx0 = cur.cx - cur.w * 0.5;
-                let bx1 = cur.cx + cur.w * 0.5;
-                let by0 = cur.cy - cur.h * 0.5;
-                let by1 = cur.cy + cur.h * 0.5;
-                let pre_area = (bx1 - bx0).max(0.0) * (by1 - by0).max(0.0);
-                if pre_area <= 0.0 {
-                    return None;
-                }
-                let nx0 = (bx0 + shift_x).clamp(0.0, 1.0);
-                let nx1 = (bx1 + shift_x).clamp(0.0, 1.0);
-                let ny0 = (by0 + shift_y).clamp(0.0, 1.0);
-                let ny1 = (by1 + shift_y).clamp(0.0, 1.0);
-                let post_area = (nx1 - nx0).max(0.0) * (ny1 - ny0).max(0.0);
-                surviving_area_ratio *= post_area / pre_area;
-                if surviving_area_ratio < MIN_CROP_AREA_RATIO - 1e-5 {
-                    return None;
-                }
-                let nw = nx1 - nx0;
-                let nh = ny1 - ny0;
-                if nw <= 0.0 || nh <= 0.0 {
-                    return None;
-                }
-                cur = FrameBox {
-                    class_id: cur.class_id,
-                    cx: (nx0 + nx1) * 0.5,
-                    cy: (ny0 + ny1) * 0.5,
-                    w: nw,
-                    h: nh,
-                };
+                let shift = [dx_px as f32 / target_size[0] as f32, dy_px as f32 / target_size[1] as f32];
+                cur = clip_and_remap_box(cur, shift, [0.0, 0.0, 1.0, 1.0], &mut surviving_area_ratio)?;
             }
         }
 
@@ -670,6 +531,37 @@ impl WindowAugmentPlan {
             }
         }
     }
+}
+
+fn clip_and_remap_box(
+    b: FrameBox,
+    shift: [f32; 2],
+    [nx0, ny0, nx1, ny1]: [f32; 4],
+    surviving_area_ratio: &mut f32,
+) -> Option<FrameBox> {
+    let (span_x, span_y) = (nx1 - nx0, ny1 - ny0);
+    if span_x <= 0.0 || span_y <= 0.0 {
+        return None;
+    }
+    let (bx0, bx1) = (b.cx - b.w * 0.5, b.cx + b.w * 0.5);
+    let (by0, by1) = (b.cy - b.h * 0.5, b.cy + b.h * 0.5);
+    let orig_area = (bx1 - bx0).max(0.0) * (by1 - by0).max(0.0);
+    if orig_area <= 0.0 {
+        return None;
+    }
+    let (ix0, ix1) = ((bx0 + shift[0]).clamp(nx0, nx1), (bx1 + shift[0]).clamp(nx0, nx1));
+    let (iy0, iy1) = ((by0 + shift[1]).clamp(ny0, ny1), (by1 + shift[1]).clamp(ny0, ny1));
+    *surviving_area_ratio *= ((ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0)) / orig_area;
+    if *surviving_area_ratio < MIN_CROP_AREA_RATIO - 1e-5 {
+        return None;
+    }
+    FrameBox::from_xyxy(
+        b.class_id,
+        ((ix0 - nx0) / span_x).clamp(0.0, 1.0),
+        ((iy0 - ny0) / span_y).clamp(0.0, 1.0),
+        ((ix1 - nx0) / span_x).clamp(0.0, 1.0),
+        ((iy1 - ny0) / span_y).clamp(0.0, 1.0),
+    )
 }
 
 #[inline]

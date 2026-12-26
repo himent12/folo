@@ -4,7 +4,10 @@ use super::sim::{SimState, SmRng};
 use super::spec::{ProceduralBackdrop, ProceduralEnvSpec, ProceduralShape};
 use crate::image::Image;
 use crate::synthetic::raster::{Canvas, Paint, Prim};
-use crate::world::env::{draw_hud_bar, entity_paint, fill_canvas_rect, flat_paint, rect_prim, rgb_f32};
+use crate::world::augment::apply_rgb_lut;
+use crate::world::env::{
+    clone_bg, draw_hud_bar, entity_paint, fill_canvas_rect, flat_paint, rect_prim, rgb_f32,
+};
 
 const PROJECTILE_RGB: [u8; 3] = [245, 240, 95];
 pub(crate) const ENTITY_MIN_RENDER_RADIUS: f32 = 1.5;
@@ -19,6 +22,14 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [a[0] * inv + b[0] * t, a[1] * inv + b[1] * t, a[2] * inv + b[2] * t]
 }
 
+fn fill_vertical_gradient(canvas: &mut Canvas, top: [f32; 3], bot: [f32; 3]) {
+    let (w, h) = (canvas.w, canvas.h);
+    for y in 0..h {
+        let t = y as f32 / h.max(1) as f32;
+        canvas.px[y * w..(y + 1) * w].fill(lerp_rgb(top, bot, t));
+    }
+}
+
 /// Builds the cached static background (backdrop pattern + static walls) for `spec`.
 pub(crate) fn build_bg_cache(spec: &ProceduralEnvSpec) -> Canvas {
     let (w, h) = (spec.resolution[0] as usize, spec.resolution[1] as usize);
@@ -29,12 +40,7 @@ pub(crate) fn build_bg_cache(spec: &ProceduralEnvSpec) -> Canvas {
 
     match spec.theme.style {
         ProceduralBackdrop::Plain => {
-            let top = lerp_rgb(bg, [0.0, 0.0, 0.0], 0.12);
-            let bot = lerp_rgb(bg, acc, 0.08);
-            for y in 0..h {
-                let t = y as f32 / h.max(1) as f32;
-                canvas.px[y * w..(y + 1) * w].fill(lerp_rgb(top, bot, t));
-            }
+            fill_vertical_gradient(&mut canvas, lerp_rgb(bg, [0.0, 0.0, 0.0], 0.12), lerp_rgb(bg, acc, 0.08));
         }
         ProceduralBackdrop::Grid => {
             canvas.px.fill(bg);
@@ -57,10 +63,9 @@ pub(crate) fn build_bg_cache(spec: &ProceduralEnvSpec) -> Canvas {
         ProceduralBackdrop::Arena => {
             let tile = (w.min(h) / 8).max(4);
             let alt = lerp_rgb(bg, acc, 0.16);
-            for y in 0..h {
-                for x in 0..w {
-                    let even = ((x / tile) + (y / tile)).is_multiple_of(2);
-                    canvas.px[y * w + x] = if even { bg } else { alt };
+            for (y, row) in canvas.px.chunks_exact_mut(w).enumerate() {
+                for (x, px) in row.iter_mut().enumerate() {
+                    *px = if ((x / tile) + (y / tile)).is_multiple_of(2) { bg } else { alt };
                 }
             }
             let ring_r = w.min(h) as f32 * 0.24;
@@ -96,29 +101,25 @@ pub(crate) fn build_bg_cache(spec: &ProceduralEnvSpec) -> Canvas {
             }
         }
         ProceduralBackdrop::Corridor => {
-            let floor = bg;
-            let tile_col = lerp_rgb(bg, wall_rgb, 0.18);
-            let panel = (w.min(h) / 6).max(6);
-            for y in 0..h {
-                for x in 0..w {
-                    let stripe = (x % panel == 0) || (y % panel == 0);
-                    canvas.px[y * w + x] = if stripe { tile_col } else { floor };
+            let (tile_col, panel) = (lerp_rgb(bg, wall_rgb, 0.18), (w.min(h) / 6).max(6));
+            for (y, row) in canvas.px.chunks_exact_mut(w).enumerate() {
+                for (x, px) in row.iter_mut().enumerate() {
+                    *px = if x % panel == 0 || y % panel == 0 { tile_col } else { bg };
                 }
             }
-            let rail = (h / 14).max(3);
-            fill_canvas_rect(&mut canvas, 0, 0, w, rail, lerp_rgb(bg, wall_rgb, 0.5));
-            fill_canvas_rect(&mut canvas, 0, h.saturating_sub(rail), w, h, lerp_rgb(bg, wall_rgb, 0.5));
-            let trim = lerp_rgb(wall_rgb, acc, 0.6);
+            let (rail, rail_col, trim) =
+                ((h / 14).max(3), lerp_rgb(bg, wall_rgb, 0.5), lerp_rgb(wall_rgb, acc, 0.6));
+            fill_canvas_rect(&mut canvas, 0, 0, w, rail, rail_col);
+            fill_canvas_rect(&mut canvas, 0, h.saturating_sub(rail), w, h, rail_col);
             fill_canvas_rect(&mut canvas, 0, rail, w, (rail + 1).min(h), trim);
             fill_canvas_rect(&mut canvas, 0, h.saturating_sub(rail + 1), w, h.saturating_sub(rail), trim);
         }
         ProceduralBackdrop::Space => {
-            let top = lerp_rgb(bg, [0.01, 0.01, 0.04], 0.55);
-            let bot = lerp_rgb(bg, acc, 0.15);
-            for y in 0..h {
-                let t = y as f32 / h.max(1) as f32;
-                canvas.px[y * w..(y + 1) * w].fill(lerp_rgb(top, bot, t));
-            }
+            fill_vertical_gradient(
+                &mut canvas,
+                lerp_rgb(bg, [0.01, 0.01, 0.04], 0.55),
+                lerp_rgb(bg, acc, 0.15),
+            );
             let mut star_rng = SmRng::new(0x57A8_F1E1_D000_0001 ^ ((w as u64) << 16) ^ h as u64);
             let num_stars = ((w * h) / 140).clamp(16, 180);
             for _ in 0..num_stars {
@@ -138,10 +139,12 @@ pub(crate) fn build_bg_cache(spec: &ProceduralEnvSpec) -> Canvas {
     // Draw static walls directly into the background cache.
     let (wf, hf) = (w as f32, h as f32);
     for wall in &spec.walls {
-        let x0 = (wall.x * wf).clamp(0.0, wf);
-        let y0 = (wall.y * hf).clamp(0.0, hf);
-        let x1 = ((wall.x + wall.w) * wf).clamp(0.0, wf);
-        let y1 = ((wall.y + wall.h) * hf).clamp(0.0, hf);
+        let (x0, y0, x1, y1) = (
+            (wall.x * wf).clamp(0.0, wf),
+            (wall.y * hf).clamp(0.0, hf),
+            ((wall.x + wall.w) * wf).clamp(0.0, wf),
+            ((wall.y + wall.h) * hf).clamp(0.0, hf),
+        );
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
@@ -151,7 +154,6 @@ pub(crate) fn build_bg_cache(spec: &ProceduralEnvSpec) -> Canvas {
             &Paint { color: fill, shade: 0.08, shadow: ([1.0, 1.0], 0.2), rim: 0.12 },
         );
         if wall.deadly {
-            // Crisp bright hazard inner accent so deadly walls read unmistakably at 64x64.
             let inset = ((x1 - x0).min(y1 - y0) * 0.22).max(0.8);
             if x1 - x0 > inset * 2.0 && y1 - y0 > inset * 2.0 {
                 canvas.draw(
@@ -170,10 +172,9 @@ fn draw_border_frame(canvas: &mut Canvas, color: [f32; 3]) {
     if w < 2 || h < 2 {
         return;
     }
-    fill_canvas_rect(canvas, 0, 0, w, 1, color);
-    fill_canvas_rect(canvas, 0, h - 1, w, h, color);
-    fill_canvas_rect(canvas, 0, 0, 1, h, color);
-    fill_canvas_rect(canvas, w - 1, 0, w, h, color);
+    for [x0, y0, x1, y1] in [[0, 0, w, 1], [0, h - 1, w, h], [0, 0, 1, h], [w - 1, 0, w, h]] {
+        fill_canvas_rect(canvas, x0, y0, x1, y1, color);
+    }
 }
 
 /// Renders the live simulation state onto a copy of `bg_cache`, applying an optional precomputed RGB lighting LUT.
@@ -183,46 +184,42 @@ pub(crate) fn render_frame(
     bg_cache: &Canvas,
     lighting_lut: Option<&[[u8; 256]; 3]>,
 ) -> Image {
-    let mut canvas = Canvas::new(0, 0);
-    canvas.copy_from(bg_cache);
-
+    let mut canvas = clone_bg(bg_cache);
     let (wf, hf) = (spec.resolution[0] as f32, spec.resolution[1] as f32);
     let scale = wf.min(hf);
 
-    // 1. Entities.
-    for e in &state.entities {
-        if !e.active {
-            continue;
-        }
-        let ent_spec = &spec.entities[e.spec_idx];
-        let cx = e.x * wf;
-        let cy = e.y * hf;
-        let r = (ent_spec.radius * scale).max(ENTITY_MIN_RENDER_RADIUS);
-        draw_shape(&mut canvas, ent_spec.shape, cx, cy, r, e.facing, ent_spec.color, false);
+    for e in state.entities.iter().filter(|e| e.active) {
+        let es = &spec.entities[e.spec_idx];
+        draw_shape(
+            &mut canvas,
+            es.shape,
+            e.x * wf,
+            e.y * hf,
+            (es.radius * scale).max(ENTITY_MIN_RENDER_RADIUS),
+            e.facing,
+            es.color,
+            false,
+        );
     }
-
-    // 2. Projectiles.
     for p in &state.projectiles {
-        let cx = p.x * wf;
-        let cy = p.y * hf;
-        let r = (p.r * scale).max(PROJECTILE_MIN_RENDER_RADIUS);
-        canvas.draw(&[Prim::Disc { c: [cx, cy], r }], &flat_paint(rgb_f32(PROJECTILE_RGB)));
-        canvas.draw(&[Prim::Disc { c: [cx, cy], r: (r * 0.55).max(0.6) }], &flat_paint([1.0, 1.0, 0.95]));
+        let (c, r) = ([p.x * wf, p.y * hf], (p.r * scale).max(PROJECTILE_MIN_RENDER_RADIUS));
+        canvas.draw(&[Prim::Disc { c, r }], &flat_paint(rgb_f32(PROJECTILE_RGB)));
+        canvas.draw(&[Prim::Disc { c, r: (r * 0.55).max(0.6) }], &flat_paint([1.0, 1.0, 0.95]));
     }
+    draw_shape(
+        &mut canvas,
+        spec.player.shape,
+        state.player_x * wf,
+        state.player_y * hf,
+        (spec.player.radius * scale).max(PLAYER_MIN_RENDER_RADIUS),
+        state.player_facing,
+        spec.player.color,
+        true,
+    );
 
-    // 3. Player.
-    let px = state.player_x * wf;
-    let py = state.player_y * hf;
-    let pr = (spec.player.radius * scale).max(PLAYER_MIN_RENDER_RADIUS);
-    draw_shape(&mut canvas, spec.player.shape, px, py, pr, state.player_facing, spec.player.color, true);
-
-    // 4. Subtle player HP bar when max HP > 1.
     if spec.player.hp > 1 {
         let (w, h) = (spec.resolution[0] as usize, spec.resolution[1] as usize);
-        let bar_w = (w as f32 * 0.28).round().max(10.0) as usize;
-        let bar_h = (h / 24).max(2);
-        let x0 = 2usize.min(w.saturating_sub(bar_w));
-        let y0 = 2usize.min(h.saturating_sub(bar_h));
+        let (bar_w, bar_h) = ((w as f32 * 0.28).round().max(10.0) as usize, (h / 24).max(2));
         let frac = state.player_hp as f32 / spec.player.hp as f32;
         let fg = if frac > 0.5 {
             [0.24, 0.88, 0.45]
@@ -231,28 +228,43 @@ pub(crate) fn render_frame(
         } else {
             [0.95, 0.24, 0.24]
         };
-        draw_hud_bar(&mut canvas, [x0, y0, bar_w, bar_h], frac, [0.12, 0.14, 0.18], fg);
+        draw_hud_bar(
+            &mut canvas,
+            [2usize.min(w.saturating_sub(bar_w)), 2usize.min(h.saturating_sub(bar_h)), bar_w, bar_h],
+            frac,
+            [0.12, 0.14, 0.18],
+            fg,
+        );
     }
 
     let mut img = canvas.to_image_clean();
     if let Some(lut) = lighting_lut {
-        for px in img.data.as_chunks_mut::<3>().0 {
-            px[0] = lut[0][px[0] as usize];
-            px[1] = lut[1][px[1] as usize];
-            px[2] = lut[2][px[2] as usize];
-        }
+        apply_rgb_lut(&mut img.data, lut);
     }
     img
 }
 
 #[inline]
-fn triangle_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 3] {
+fn local_pt(cx: f32, cy: f32, facing: [f32; 2], fwd: f32, lat: f32) -> [f32; 2] {
     let (fx, fy) = (facing[0], facing[1]);
     let (px, py) = (-fy, fx);
-    let tip = [cx + fx * r, cy + fy * r];
-    let left = [cx - fx * r * 0.82 + px * r * 0.82, cy - fy * r * 0.82 + py * r * 0.82];
-    let right = [cx - fx * r * 0.82 - px * r * 0.82, cy - fy * r * 0.82 - py * r * 0.82];
-    [tip, left, right]
+    [cx + fx * fwd + px * lat, cy + fy * fwd + py * lat]
+}
+
+#[inline]
+fn scaled_pt(cx: f32, cy: f32, facing: [f32; 2], r: f32, fwd: f32, lat: f32) -> [f32; 2] {
+    let (fx, fy) = (facing[0], facing[1]);
+    let (px, py) = (-fy, fx);
+    [cx + fx * r * fwd + px * r * lat, cy + fy * r * fwd + py * r * lat]
+}
+
+#[inline]
+fn triangle_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 3] {
+    [
+        local_pt(cx, cy, facing, r, 0.0),
+        scaled_pt(cx, cy, facing, r, -0.82, 0.82),
+        scaled_pt(cx, cy, facing, r, -0.82, -0.82),
+    ]
 }
 
 #[inline]
@@ -267,13 +279,12 @@ fn ring_params(r: f32) -> (f32, f32) {
 
 #[inline]
 fn ship_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 4] {
-    let (fx, fy) = (facing[0], facing[1]);
-    let (px, py) = (-fy, fx);
-    let nose = [cx + fx * r, cy + fy * r];
-    let wing_l = [cx - fx * r * 0.78 + px * r * 0.90, cy - fy * r * 0.78 + py * r * 0.90];
-    let notch = [cx - fx * r * 0.35, cy - fy * r * 0.35];
-    let wing_r = [cx - fx * r * 0.78 - px * r * 0.90, cy - fy * r * 0.78 - py * r * 0.90];
-    [nose, wing_l, notch, wing_r]
+    [
+        local_pt(cx, cy, facing, r, 0.0),
+        scaled_pt(cx, cy, facing, r, -0.78, 0.90),
+        scaled_pt(cx, cy, facing, r, -0.35, 0.0),
+        scaled_pt(cx, cy, facing, r, -0.78, -0.90),
+    ]
 }
 
 #[inline]
@@ -282,32 +293,25 @@ fn ship_cockpit(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], f32) {
 }
 
 #[inline]
+fn local_rect(cx: f32, cy: f32, facing: [f32; 2], f0: f32, f1: f32, hw: f32) -> [[f32; 2]; 4] {
+    [
+        local_pt(cx, cy, facing, f1, hw),
+        local_pt(cx, cy, facing, f1, -hw),
+        local_pt(cx, cy, facing, f0, -hw),
+        local_pt(cx, cy, facing, f0, hw),
+    ]
+}
+
+#[inline]
 fn car_body_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 4] {
-    let (fx, fy) = (facing[0], facing[1]);
-    let (px, py) = (-fy, fx);
-    let hl = r * 0.95;
-    let hw = r * 0.62;
-    let fl = [cx + fx * hl + px * hw, cy + fy * hl + py * hw];
-    let fr = [cx + fx * hl - px * hw, cy + fy * hl - py * hw];
-    let br = [cx - fx * hl - px * hw, cy - fy * hl - py * hw];
-    let bl = [cx - fx * hl + px * hw, cy - fy * hl + py * hw];
-    [fl, fr, br, bl]
+    let (hl, hw) = (r * 0.95, r * 0.62);
+    local_rect(cx, cy, facing, -hl, hl, hw)
 }
 
 #[inline]
 fn car_headlights(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], [f32; 2], f32) {
-    let (fx, fy) = (facing[0], facing[1]);
-    let (px, py) = (-fy, fx);
-    let hl = r * 0.95;
-    let hw = r * 0.62;
-    let hr = (r * 0.16).max(0.7);
-    let h_off = hl * 0.88;
-    let hw_off = hw * 0.55;
-    (
-        [cx + fx * h_off + px * hw_off, cy + fy * h_off + py * hw_off],
-        [cx + fx * h_off - px * hw_off, cy + fy * h_off - py * hw_off],
-        hr,
-    )
+    let (h_off, hw_off, hr) = ((r * 0.95) * 0.88, (r * 0.62) * 0.55, (r * 0.16).max(0.7));
+    (local_pt(cx, cy, facing, h_off, hw_off), local_pt(cx, cy, facing, h_off, -hw_off), hr)
 }
 
 #[inline]
@@ -406,47 +410,29 @@ fn draw_shape(
     color: [u8; 3],
     is_player: bool,
 ) {
-    let (fx, fy) = (facing[0], facing[1]);
-    let (px, py) = (-fy, fx);
     let paint = entity_paint(color, 0.08);
-
+    use ProceduralShape::*;
     match shape {
-        ProceduralShape::Circle => {
-            canvas.draw(&[Prim::Disc { c: [cx, cy], r }], &paint);
-        }
-        ProceduralShape::Rect => {
+        Circle => canvas.draw(&[Prim::Disc { c: [cx, cy], r }], &paint),
+        Rect => {
             let h = r * RECT_HALF_SCALE;
             canvas.draw(&[rect_prim(cx - h, cy - h, cx + h, cy + h)], &paint);
         }
-        ProceduralShape::Triangle => {
-            canvas.draw(&[Prim::Poly(triangle_verts(cx, cy, r, facing).to_vec())], &paint);
-        }
-        ProceduralShape::Diamond => {
-            canvas.draw(&[Prim::Poly(diamond_verts(cx, cy, r).to_vec())], &paint);
-        }
-        ProceduralShape::Ring => {
+        Triangle => canvas.draw(&[Prim::Poly(triangle_verts(cx, cy, r, facing).to_vec())], &paint),
+        Diamond => canvas.draw(&[Prim::Poly(diamond_verts(cx, cy, r).to_vec())], &paint),
+        Ring => {
             let (mid, half) = ring_params(r);
             canvas.draw(&[Prim::Annulus { c: [cx, cy], mid, half }], &paint);
         }
-        ProceduralShape::Ship => {
+        Ship => {
             canvas.draw(&[Prim::Poly(ship_verts(cx, cy, r, facing).to_vec())], &paint);
-            // Bright cockpit accent.
-            let (cc, cr) = ship_cockpit(cx, cy, r, facing);
-            canvas.draw(&[Prim::Disc { c: cc, r: cr }], &flat_paint([0.92, 0.98, 1.0]));
+            let (c, cr) = ship_cockpit(cx, cy, r, facing);
+            canvas.draw(&[Prim::Disc { c, r: cr }], &flat_paint([0.92, 0.98, 1.0]));
         }
-        ProceduralShape::Car => {
+        Car => {
             canvas.draw(&[Prim::Poly(car_body_verts(cx, cy, r, facing).to_vec())], &paint);
-            // Windshield near the front.
-            let hw = r * 0.62;
-            let wf0 = r * 0.15;
-            let wf1 = r * 0.52;
-            let ww = hw * 0.76;
-            let wfl = [cx + fx * wf1 + px * ww, cy + fy * wf1 + py * ww];
-            let wfr = [cx + fx * wf1 - px * ww, cy + fy * wf1 - py * ww];
-            let wbr = [cx + fx * wf0 - px * ww, cy + fy * wf0 - py * ww];
-            let wbl = [cx + fx * wf0 + px * ww, cy + fy * wf0 + py * ww];
-            canvas.draw(&[Prim::Poly(vec![wfl, wfr, wbr, wbl])], &flat_paint([0.14, 0.22, 0.30]));
-            // Headlights.
+            let windshield = local_rect(cx, cy, facing, r * 0.15, r * 0.52, r * 0.62 * 0.76);
+            canvas.draw(&[Prim::Poly(windshield.to_vec())], &flat_paint([0.14, 0.22, 0.30]));
             let (hl_c, hr_c, hr) = car_headlights(cx, cy, r, facing);
             canvas.draw(
                 &[Prim::Disc { c: hl_c, r: hr }, Prim::Disc { c: hr_c, r: hr }],

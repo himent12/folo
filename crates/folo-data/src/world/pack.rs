@@ -8,7 +8,8 @@ use crate::world::boxes::{
 };
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset, open_world};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
-use crate::world::shard::{FepHeader, ShardRoller};
+use crate::world::shard::{FepHeader, ShardRoller, finalize_packed_manifest, prepare_shards_dir};
+use crate::world::{bail_cfg, guard_io};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -27,7 +28,7 @@ pub fn pack_frames_to_fep(
 ) -> Result<WorldManifest> {
     let ds = open_world(src_path)?;
     if ds.train.is_empty() && ds.val.is_empty() && ds.test.is_empty() {
-        return Err(DataError::Config("cannot pack an empty world dataset".into()));
+        bail_cfg!("cannot pack an empty world dataset");
     }
     let mut split_sidecars = Vec::new();
     for split in Split::ALL {
@@ -38,29 +39,18 @@ pub fn pack_frames_to_fep(
         let sidecar_path = world_boxes_path(&ds.root, split.as_str())?;
         if let Some((canon_path, meta)) = resolve_contained_sidecar(&ds.root, &sidecar_path)? {
             if !meta.is_file() {
-                return Err(DataError::Config(format!(
-                    "expected box sidecar {} to be a regular file",
-                    crate::paths::shown(&sidecar_path)
-                )));
+                bail_cfg!("expected box sidecar {} to be a regular file", crate::paths::shown(&sidecar_path));
             }
             split_sidecars.push((split, load_world_boxes_from_path(&canon_path)?));
         }
     }
     let claim = crate::unfinished::claim(out_dir)?;
-    let shards_dir = claim.dir().join("shards");
-    std::fs::create_dir_all(&shards_dir).map_err(|e| DataError::io(&shards_dir, e))?;
-
-    let max_bytes = max_shard_bytes.unwrap_or(256 * 1024 * 1024).max(1);
-    let hdr = FepHeader::for_dataset(
-        &ds.manifest.action_space,
-        codec,
-        ds.manifest.resolution,
-        ds.manifest.fps,
-        ds.manifest.has_rewards,
-        ds.manifest.has_dones,
+    prepare_shards_dir(claim.dir())?;
+    let (max_bytes, hdr, mut splits) = (
+        max_shard_bytes.unwrap_or(256 * 1024 * 1024).max(1),
+        FepHeader::for_manifest(&ds.manifest, codec),
+        WorldSplits::default(),
     );
-    let mut splits = WorldSplits::default();
-
     for split in Split::ALL {
         let src = ds.split(split);
         if src.is_empty() {
@@ -75,14 +65,7 @@ pub fn pack_frames_to_fep(
     for (split, sidecar) in &split_sidecars {
         save_world_boxes(claim.dir(), split.as_str(), sidecar)?;
     }
-
-    let mut manifest = ds.manifest.clone();
-    manifest.storage = WorldStorage::Packed;
-    manifest.codec = codec;
-    manifest.splits = splits;
-    manifest.write_to(&claim.dir().join(WORLD_MANIFEST_FILE))?;
-    claim.finish()?;
-    Ok(manifest)
+    finalize_packed_manifest(&ds.manifest, codec, splits, claim)
 }
 
 enum TarContent<'a> {
@@ -110,7 +93,7 @@ fn push_file(
     rel: String,
     path: &Path,
 ) -> Result<()> {
-    crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
+    guard_io(path)?;
     let len = std::fs::metadata(path).map_err(|e| DataError::io(path, e))?.len();
     entries.push((rel, path.to_path_buf(), len, false));
     Ok(())
@@ -128,10 +111,7 @@ fn copy_exact_len<W: Write + ?Sized>(file: &Path, len: u64, out: &mut W) -> Resu
 
 fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) -> Result<()>) -> Result<()> {
     if ds.train.is_empty() && ds.val.is_empty() && ds.test.is_empty() {
-        return Err(DataError::Config(format!(
-            "nothing to pack: {} has no episodes",
-            crate::paths::shown(&ds.root)
-        )));
+        bail_cfg!("nothing to pack: {} has no episodes", crate::paths::shown(&ds.root));
     }
     let mut canonical_splits = WorldSplits::default();
     let mut entries = Vec::new();
@@ -184,9 +164,10 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
     let yaml = out_manifest.to_yaml_string()?;
     f(WORLD_MANIFEST_FILE, TarContent::Bytes(yaml.as_bytes()))?;
     for (name, path, len, is_sidecar) in &entries {
-        let content =
-            if *is_sidecar { TarContent::SidecarFile(path, *len) } else { TarContent::File(path, *len) };
-        f(name, content)?;
+        f(
+            name,
+            if *is_sidecar { TarContent::SidecarFile(path, *len) } else { TarContent::File(path, *len) },
+        )?;
     }
     Ok(())
 }
@@ -207,7 +188,7 @@ pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Re
         out.write_all(header.as_bytes()).map_err(|e| DataError::io(name, e))?;
         match content {
             TarContent::File(file, len) => {
-                crate::guard::check(file).map_err(|e| DataError::io(file, e))?;
+                guard_io(file)?;
                 copy_exact_len(file, len, out)?;
             }
             TarContent::SidecarFile(file, len) => {
@@ -221,10 +202,7 @@ pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Re
                     )
                 })?;
                 if !meta.is_file() {
-                    return Err(DataError::Config(format!(
-                        "expected box sidecar {} to be a regular file",
-                        crate::paths::shown(file)
-                    )));
+                    bail_cfg!("expected box sidecar {} to be a regular file", crate::paths::shown(file));
                 }
                 copy_exact_len(&canon, len, out)?;
             }

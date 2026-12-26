@@ -76,81 +76,23 @@ fn mirror_compact(compact: &str) -> Option<String> {
     }
 }
 
-const HORIZ_EXACT: &[&str] = &[
-    "steer",
-    "steering",
-    "steer_angle",
-    "steering_angle",
-    "dx",
-    "vx",
-    "ax",
-    "fx",
-    "x",
-    "yaw",
-    "yaw_rate",
-    "turn",
-    "turn_rate",
-    "pan",
-    "pan_rate",
-    "pan_vel",
-    "paddle_vel",
-    "paddle_x",
-    "strafe",
-    "lateral",
-    "horiz",
-    "horizontal",
-    "roll",
-    "heading_delta",
-    "angular_z",
-    "ang_z",
-];
-const HORIZ_TOKEN: &[&str] = &[
-    "steer",
-    "steering",
-    "dx",
-    "vx",
-    "ax",
-    "yaw",
-    "turn",
-    "pan",
-    "strafe",
-    "lateral",
-    "horiz",
-    "horizontal",
-];
-const MOTION_TOKEN: &[&str] = &[
-    "vel",
-    "velocity",
-    "acc",
-    "accel",
-    "pos",
-    "position",
-    "delta",
-    "move",
-    "force",
-    "speed",
-    "cmd",
-    "axis",
-    "paddle",
-    "linear",
-    "lin",
-    "target",
-    "dir",
-    "step",
-    "offset",
-    "shift",
-    "trans",
-    "translation",
-];
+const HORIZ_EXACT: &str = "steer steering steer_angle steering_angle dx vx ax fx x yaw yaw_rate \
+    turn turn_rate pan pan_rate pan_vel paddle_vel paddle_x strafe lateral horiz horizontal roll \
+    heading_delta angular_z ang_z";
+const HORIZ_TOKEN: &str = "steer steering dx vx ax yaw turn pan strafe lateral horiz horizontal";
+const MOTION_TOKEN: &str = "vel velocity acc accel pos position delta move force speed cmd axis \
+    paddle linear lin target dir step offset shift trans translation";
+
+fn contains_word(list: &str, needle: &str) -> bool {
+    list.split_ascii_whitespace().any(|w| w == needle)
+}
 
 fn is_horizontal_continuous_dim(raw: &str) -> bool {
     let tokens = tokenize_name(raw);
-    if tokens.is_empty() {
-        return false;
-    }
-    HORIZ_EXACT.contains(&tokens.join("_").as_str())
-        || tokens.iter().any(|t| HORIZ_TOKEN.contains(&t.as_str()))
-        || (tokens.iter().any(|t| t == "x") && tokens.iter().any(|t| MOTION_TOKEN.contains(&t.as_str())))
+    !tokens.is_empty()
+        && (contains_word(HORIZ_EXACT, &tokens.join("_"))
+            || tokens.iter().any(|t| contains_word(HORIZ_TOKEN, t))
+            || (tokens.iter().any(|t| t == "x") && tokens.iter().any(|t| contains_word(MOTION_TOKEN, t))))
 }
 
 /// Automatically infers a horizontal-flip [`FlipActionMap`] from discrete or continuous action names.

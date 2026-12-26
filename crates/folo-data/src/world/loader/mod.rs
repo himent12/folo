@@ -4,7 +4,7 @@ mod collate;
 mod index;
 mod window;
 
-use crate::error::{DataError, Result};
+use crate::error::Result;
 use crate::ram_cache::CacheMode;
 use crate::world::augment::{ResizeMode, SequenceAugmentConfig};
 use crate::world::boxes::FrameBox;
@@ -14,7 +14,6 @@ use crate::world::types::WindowMeta;
 use collate::{SeqInner, collate_batch, spawn_seq};
 use index::{EpisodeWindowRange, WindowSpec, build_window_index, epoch_specs, validate_config};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 /// How context frames before frame `0` of an episode are handled.
@@ -209,27 +208,11 @@ impl SequenceLoader {
             match cfg.load_boxes.then(|| ds.load_boxes()).transpose()?.flatten() {
                 Some(sidecar) => {
                     sidecar.validate()?;
-                    let mut by_ep = Vec::with_capacity(ds.len());
-                    let mut seen_ids = HashSet::with_capacity(ds.len());
-                    for ep in 0..ds.len() {
-                        let ep_id = ds.episode_id(ep);
-                        if !seen_ids.insert(ep_id) {
-                            return Err(DataError::Format(format!(
-                                "world dataset contains duplicate episode id {ep_id:?}"
-                            )));
-                        }
-                        let ep_len = ds.episode_len(ep);
-                        let frames = sidecar.episodes.get(ep_id).ok_or_else(|| {
-                            DataError::Format(format!("world box sidecar is missing episode {ep_id:?}"))
-                        })?;
-                        if frames.len() != ep_len {
-                            return Err(DataError::Format(format!(
-                                "world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-                                frames.len()
-                            )));
-                        }
-                        by_ep.push(frames.clone());
-                    }
+                    let by_ep = sidecar
+                        .align_to_dataset(ds.as_ref(), None)?
+                        .into_iter()
+                        .map(|frames| frames.to_vec())
+                        .collect();
                     (Some(by_ep), Some(sidecar.classes))
                 }
                 None => (None, None),

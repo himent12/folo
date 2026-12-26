@@ -5,9 +5,10 @@ use super::spec::{
     MAX_PROCEDURAL_WALLS, MIN_PROCEDURAL_DIM, MIN_PROCEDURAL_STEPS, ProceduralActionBinding,
     ProceduralContactEffect, ProceduralContactRule, ProceduralEntitySpec, ProceduralEnvSpec,
     ProceduralMotion, ProceduralPlayerSpec, ProceduralRole, ProceduralRules, ProceduralShape,
-    ProceduralSpawnRegion, ProceduralTheme, ProceduralWall,
+    ProceduralSpawnRegion, ProceduralWall,
 };
-use crate::error::{DataError, Result};
+use crate::error::Result;
+use crate::world::bail_cfg;
 use crate::world::types::ActionSpace;
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 
@@ -15,65 +16,56 @@ impl ProceduralEnvSpec {
     /// Strictly validates every field, numeric range, action space, wall, entity, and rule in this spec.
     pub fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty() || self.name.chars().count() > 80 {
-            return Err(DataError::Config(format!(
-                "procedural env name must be non-empty and at most 80 chars, got {:?}",
-                self.name
-            )));
+            bail_cfg!("procedural env name must be non-empty and at most 80 chars, got {:?}", self.name);
         }
         if self.description.chars().count() > 500 {
-            return Err(DataError::Config(format!(
-                "procedural env description exceeds 500 chars ({})",
-                self.description.chars().count()
-            )));
+            bail_cfg!("procedural env description exceeds 500 chars ({})", self.description.chars().count());
         }
         for (axis, &dim) in self.resolution.iter().enumerate() {
             if !(MIN_PROCEDURAL_DIM..=MAX_PROCEDURAL_DIM).contains(&dim) {
-                return Err(DataError::Config(format!(
+                bail_cfg!(
                     "procedural env resolution[{axis}] must be in {MIN_PROCEDURAL_DIM}..={MAX_PROCEDURAL_DIM}, got {dim}"
-                )));
+                );
             }
         }
         if !self.fps.is_finite() || self.fps <= 0.0 || self.fps > 120.0 {
-            return Err(DataError::Config(format!(
-                "procedural env fps must be finite in (0, 120], got {}",
-                self.fps
-            )));
+            bail_cfg!("procedural env fps must be finite in (0, 120], got {}", self.fps);
         }
         if !(MIN_PROCEDURAL_STEPS..=MAX_PROCEDURAL_STEPS).contains(&self.max_steps) {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "procedural env max_steps must be in {MIN_PROCEDURAL_STEPS}..={MAX_PROCEDURAL_STEPS}, got {}",
                 self.max_steps
-            )));
+            );
         }
         self.action_space.validate()?;
         if let ActionSpace::Discrete { names } = &self.action_space
             && !self.action_bindings.is_empty()
             && self.action_bindings.len() != names.len()
         {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "procedural env action_bindings length ({}) must match discrete action count ({})",
                 self.action_bindings.len(),
                 names.len()
-            )));
+            );
         }
         for (i, b) in self.action_bindings.iter().enumerate() {
             validate_binding(i, b)?;
         }
         validate_player(&self.player)?;
         if self.walls.len() > MAX_PROCEDURAL_WALLS {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "procedural env supports at most {MAX_PROCEDURAL_WALLS} walls, got {}",
                 self.walls.len()
-            )));
+            );
         }
         for (i, w) in self.walls.iter().enumerate() {
             validate_wall(i, w)?;
         }
         if self.entities.is_empty() || self.entities.len() > MAX_PROCEDURAL_ENTITIES {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "procedural env requires 1..={MAX_PROCEDURAL_ENTITIES} entity archetypes, got {}",
                 self.entities.len()
-            )));
+            );
         }
         for (i, e) in self.entities.iter().enumerate() {
             validate_entity(i, e)?;
@@ -260,38 +252,22 @@ impl ProceduralEnvSpec {
         }
 
         let rules = ProceduralRules {
-            step_reward: 0.0,
             approach_class,
-            approach_weight: 0.5,
             avoid_class: avoid_class.clone(),
-            avoid_min_dist: 0.18,
             avoid_penalty: if avoid_class.is_some() { 0.25 } else { 0.0 },
-            align_class: None,
-            align_axis: None,
-            align_weight: 0.0,
             contacts,
-            goal_score: None,
+            ..Default::default()
         };
-
         Self {
             name: clean_name.clone(),
             description: format!("Procedural RL environment: {clean_name}"),
             resolution,
-            fps: 15.0,
-            max_steps: 128,
             action_space,
-            action_bindings: Vec::new(),
             continuous_mode,
-            theme: ProceduralTheme::default(),
-            player: ProceduralPlayerSpec {
-                class_name: player_class,
-                hp: 3,
-                ..ProceduralPlayerSpec::default()
-            },
-            walls: Vec::new(),
+            player: ProceduralPlayerSpec { class_name: player_class, hp: 3, ..Default::default() },
             entities,
             rules,
-            domain_rand: None,
+            ..Default::default()
         }
     }
 }
@@ -301,62 +277,59 @@ fn normalize_action_name(name: &str) -> String {
 }
 
 fn derive_binding(name: &str, has_turn: bool) -> ProceduralActionBinding {
+    use ProceduralActionBinding as B;
     let k = normalize_action_name(name);
-    match k.as_str() {
-        "stay" | "noop" | "none" | "idle" | "wait" | "stop" => ProceduralActionBinding::Noop,
-        "up" | "north" | "move_up" => ProceduralActionBinding::Move { dx: 0.0, dy: -1.0 },
-        "down" | "south" | "move_down" => ProceduralActionBinding::Move { dx: 0.0, dy: 1.0 },
-        "left" | "west" | "move_left" => ProceduralActionBinding::Move { dx: -1.0, dy: 0.0 },
-        "right" | "east" | "move_right" => ProceduralActionBinding::Move { dx: 1.0, dy: 0.0 },
-        "up_left" | "north_west" | "nw" => {
-            ProceduralActionBinding::Move { dx: -FRAC_1_SQRT_2, dy: -FRAC_1_SQRT_2 }
+    let ks = k.as_str();
+    match ks {
+        "stay" | "noop" | "none" | "idle" | "wait" | "stop" => return B::Noop,
+        "up" | "north" | "move_up" => return B::Move { dx: 0.0, dy: -1.0 },
+        "down" | "south" | "move_down" => return B::Move { dx: 0.0, dy: 1.0 },
+        "left" | "west" | "move_left" => return B::Move { dx: -1.0, dy: 0.0 },
+        "right" | "east" | "move_right" => return B::Move { dx: 1.0, dy: 0.0 },
+        "up_left" | "north_west" | "nw" => return B::Move { dx: -FRAC_1_SQRT_2, dy: -FRAC_1_SQRT_2 },
+        "up_right" | "north_east" | "ne" => return B::Move { dx: FRAC_1_SQRT_2, dy: -FRAC_1_SQRT_2 },
+        "down_left" | "south_west" | "sw" => return B::Move { dx: -FRAC_1_SQRT_2, dy: FRAC_1_SQRT_2 },
+        "down_right" | "south_east" | "se" => return B::Move { dx: FRAC_1_SQRT_2, dy: FRAC_1_SQRT_2 },
+        "forward" => return if has_turn { B::Thrust { accel: 1.0 } } else { B::Move { dx: 0.0, dy: -1.0 } },
+        "back" | "backward" => {
+            return if has_turn { B::Thrust { accel: -0.75 } } else { B::Move { dx: 0.0, dy: 1.0 } };
         }
-        "up_right" | "north_east" | "ne" => {
-            ProceduralActionBinding::Move { dx: FRAC_1_SQRT_2, dy: -FRAC_1_SQRT_2 }
-        }
-        "down_left" | "south_west" | "sw" => {
-            ProceduralActionBinding::Move { dx: -FRAC_1_SQRT_2, dy: FRAC_1_SQRT_2 }
-        }
-        "down_right" | "south_east" | "se" => {
-            ProceduralActionBinding::Move { dx: FRAC_1_SQRT_2, dy: FRAC_1_SQRT_2 }
-        }
-        "forward" if has_turn => ProceduralActionBinding::Thrust { accel: 1.0 },
-        "forward" => ProceduralActionBinding::Move { dx: 0.0, dy: -1.0 },
-        "back" | "backward" if has_turn => ProceduralActionBinding::Thrust { accel: -0.75 },
-        "back" | "backward" => ProceduralActionBinding::Move { dx: 0.0, dy: 1.0 },
-        "thrust" | "accelerate" | "gas" => ProceduralActionBinding::Thrust { accel: 1.0 },
-        "brake" | "reverse" => ProceduralActionBinding::Thrust { accel: -0.75 },
-        "steer_left" | "turn_left" | "rotate_left" | "ccw" => {
-            ProceduralActionBinding::Turn { radians: -0.35 }
-        }
-        "steer_right" | "turn_right" | "rotate_right" | "cw" => {
-            ProceduralActionBinding::Turn { radians: 0.35 }
-        }
-        "dash" | "boost" | "sprint" | "jump" => ProceduralActionBinding::Dash { speed_mult: 2.2 },
-        "fire" | "shoot" | "action" | "attack" | "laser" | "zap" => {
-            ProceduralActionBinding::Fire { speed: 0.085 }
-        }
-        _ if k.contains("fire") || k.contains("shoot") => ProceduralActionBinding::Fire { speed: 0.085 },
-        _ if k.contains("dash") || k.contains("boost") => ProceduralActionBinding::Dash { speed_mult: 2.2 },
-        _ if k.contains("turn_left") || k.contains("steer_left") => {
-            ProceduralActionBinding::Turn { radians: -0.35 }
-        }
-        _ if k.contains("turn_right") || k.contains("steer_right") => {
-            ProceduralActionBinding::Turn { radians: 0.35 }
-        }
-        _ if k.contains("up") || k.contains("north") => ProceduralActionBinding::Move { dx: 0.0, dy: -1.0 },
-        _ if k.contains("down") || k.contains("south") => ProceduralActionBinding::Move { dx: 0.0, dy: 1.0 },
-        _ if k.contains("left") || k.contains("west") => ProceduralActionBinding::Move { dx: -1.0, dy: 0.0 },
-        _ if k.contains("right") || k.contains("east") => ProceduralActionBinding::Move { dx: 1.0, dy: 0.0 },
-        _ if k.contains("forward") || k.contains("thrust") => ProceduralActionBinding::Thrust { accel: 1.0 },
-        _ if k.contains("back") || k.contains("reverse") => ProceduralActionBinding::Thrust { accel: -0.75 },
-        _ => ProceduralActionBinding::Noop,
+        "thrust" | "accelerate" | "gas" => return B::Thrust { accel: 1.0 },
+        "brake" | "reverse" => return B::Thrust { accel: -0.75 },
+        "steer_left" | "turn_left" | "rotate_left" | "ccw" => return B::Turn { radians: -0.35 },
+        "steer_right" | "turn_right" | "rotate_right" | "cw" => return B::Turn { radians: 0.35 },
+        "dash" | "boost" | "sprint" | "jump" => return B::Dash { speed_mult: 2.2 },
+        "fire" | "shoot" | "action" | "attack" | "laser" | "zap" => return B::Fire { speed: 0.085 },
+        _ => {}
     }
+    let contains: [(&[&str], B); 10] = [
+        (&["fire", "shoot"], B::Fire { speed: 0.085 }),
+        (&["dash", "boost"], B::Dash { speed_mult: 2.2 }),
+        (&["turn_left", "steer_left"], B::Turn { radians: -0.35 }),
+        (&["turn_right", "steer_right"], B::Turn { radians: 0.35 }),
+        (&["up", "north"], B::Move { dx: 0.0, dy: -1.0 }),
+        (&["down", "south"], B::Move { dx: 0.0, dy: 1.0 }),
+        (&["left", "west"], B::Move { dx: -1.0, dy: 0.0 }),
+        (&["right", "east"], B::Move { dx: 1.0, dy: 0.0 }),
+        (&["forward", "thrust"], B::Thrust { accel: 1.0 }),
+        (&["back", "reverse"], B::Thrust { accel: -0.75 }),
+    ];
+    contains
+        .into_iter()
+        .find_map(|(needles, b)| needles.iter().any(|n| ks.contains(n)).then_some(b))
+        .unwrap_or(B::Noop)
 }
 
 fn check_range(name: &str, v: f32, lo: f32, hi: f32) -> Result<()> {
     if !v.is_finite() || v < lo || v > hi {
-        return Err(DataError::Config(format!("{name} must be finite in {lo}..={hi}, got {v}")));
+        bail_cfg!("{name} must be finite in {lo}..={hi}, got {v}");
+    }
+    Ok(())
+}
+
+fn check_pos_max(name: &str, v: f32, hi: f32) -> Result<()> {
+    if !v.is_finite() || v <= 0.0 || v > hi {
+        bail_cfg!("{name} must be finite in (0, {hi}], got {v}");
     }
     Ok(())
 }
@@ -375,34 +348,24 @@ fn validate_binding(idx: usize, b: &ProceduralActionBinding) -> Result<()> {
             check_range(&format!("action_bindings[{idx}].radians"), radians, -TAU, TAU)
         }
         ProceduralActionBinding::Dash { speed_mult } => {
-            if !speed_mult.is_finite() || speed_mult <= 0.0 || speed_mult > 10.0 {
-                return Err(DataError::Config(format!(
-                    "action_bindings[{idx}].speed_mult must be finite in (0, 10], got {speed_mult}"
-                )));
-            }
-            Ok(())
+            check_pos_max(&format!("action_bindings[{idx}].speed_mult"), speed_mult, 10.0)
         }
         ProceduralActionBinding::Fire { speed } => {
-            if !speed.is_finite() || speed <= 0.0 || speed > 0.5 {
-                return Err(DataError::Config(format!(
-                    "action_bindings[{idx}].speed must be finite in (0, 0.5], got {speed}"
-                )));
-            }
-            Ok(())
+            check_pos_max(&format!("action_bindings[{idx}].speed"), speed, 0.5)
         }
     }
 }
 
 fn validate_player(p: &ProceduralPlayerSpec) -> Result<()> {
     if p.class_name.trim().is_empty() {
-        return Err(DataError::Config("player.class_name must be non-empty".into()));
+        bail_cfg!("player.class_name must be non-empty");
     }
     check_range("player.radius", p.radius, 0.02, 0.20)?;
     check_range("player.speed", p.speed, 0.005, 0.25)?;
     check_range("player.start_pos[0]", p.start_pos[0], 0.05, 0.95)?;
     check_range("player.start_pos[1]", p.start_pos[1], 0.05, 0.95)?;
     if !(1..=20).contains(&p.hp) {
-        return Err(DataError::Config(format!("player.hp must be in 1..=20, got {}", p.hp)));
+        bail_cfg!("player.hp must be in 1..=20, got {}", p.hp);
     }
     Ok(())
 }
@@ -410,7 +373,7 @@ fn validate_player(p: &ProceduralPlayerSpec) -> Result<()> {
 fn validate_wall(idx: usize, w: &ProceduralWall) -> Result<()> {
     const SLACK: f32 = 1e-4;
     if !(w.x.is_finite() && w.y.is_finite() && w.w.is_finite() && w.h.is_finite()) {
-        return Err(DataError::Config(format!("walls[{idx}] has non-finite coordinates")));
+        bail_cfg!("walls[{idx}] has non-finite coordinates");
     }
     if !(0.0..=1.0).contains(&w.x)
         || !(0.0..=1.0).contains(&w.y)
@@ -419,21 +382,24 @@ fn validate_wall(idx: usize, w: &ProceduralWall) -> Result<()> {
         || w.x + w.w > 1.0 + SLACK
         || w.y + w.h > 1.0 + SLACK
     {
-        return Err(DataError::Config(format!(
+        bail_cfg!(
             "walls[{idx}] rect ({}, {}, {}, {}) must lie inside [0, 1] with positive size",
-            w.x, w.y, w.w, w.h
-        )));
+            w.x,
+            w.y,
+            w.w,
+            w.h
+        );
     }
     Ok(())
 }
 
 fn validate_entity(idx: usize, e: &ProceduralEntitySpec) -> Result<()> {
     if e.class_name.trim().is_empty() {
-        return Err(DataError::Config(format!("entities[{idx}].class_name must be non-empty")));
+        bail_cfg!("entities[{idx}].class_name must be non-empty");
     }
     check_range(&format!("entities[{idx}].radius"), e.radius, 0.015, 0.20)?;
     if !(1..=16).contains(&e.count) {
-        return Err(DataError::Config(format!("entities[{idx}].count must be in 1..=16, got {}", e.count)));
+        bail_cfg!("entities[{idx}].count must be in 1..=16, got {}", e.count);
     }
     check_range(&format!("entities[{idx}].speed"), e.speed, 0.0, 0.20)
 }
@@ -448,7 +414,7 @@ fn validate_rules(r: &ProceduralRules) -> Result<()> {
         if let Some(cls) = opt
             && cls.trim().is_empty()
         {
-            return Err(DataError::Config(format!("{label} must be non-empty when set")));
+            bail_cfg!("{label} must be non-empty when set");
         }
     }
     check_range("rules.approach_weight", r.approach_weight, -100.0, 100.0)?;
@@ -458,19 +424,19 @@ fn validate_rules(r: &ProceduralRules) -> Result<()> {
         && axis != "x"
         && axis != "y"
     {
-        return Err(DataError::Config(format!("rules.align_axis must be \"x\" or \"y\", got {axis:?}")));
+        bail_cfg!("rules.align_axis must be \"x\" or \"y\", got {axis:?}");
     }
     check_range("rules.align_weight", r.align_weight, -100.0, 100.0)?;
     for (i, c) in r.contacts.iter().enumerate() {
         if c.with_class.trim().is_empty() {
-            return Err(DataError::Config(format!("rules.contacts[{i}].with_class must be non-empty")));
+            bail_cfg!("rules.contacts[{i}].with_class must be non-empty");
         }
         check_range(&format!("rules.contacts[{i}].reward"), c.reward, -1000.0, 1000.0)?;
     }
     if let Some(goal) = r.goal_score
         && (!goal.is_finite() || goal <= 0.0)
     {
-        return Err(DataError::Config(format!("rules.goal_score must be finite and > 0.0, got {goal}")));
+        bail_cfg!("rules.goal_score must be finite and > 0.0, got {goal}");
     }
     Ok(())
 }

@@ -1,7 +1,9 @@
 //! Pascal VOC layout detection, `ImageSets/Main` split scanning, and guarded image path resolution.
 
 use super::super::labels::strip_bom;
-use super::super::{IssueKind, LoadReport, Split, files_with_ext, guarded_is_dir, guarded_is_file};
+use super::super::{
+    IssueKind, LoadReport, Split, files_with_ext, guarded_is_dir, guarded_is_file, is_annotations_dir,
+};
 use crate::image::IMAGE_EXTENSIONS;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -47,19 +49,12 @@ fn looks_like_voc_xml(p: &Path) -> bool {
 /// Whether `dir` looks like a Pascal VOC dataset directory without reading every annotation.
 pub(crate) fn looks_like_voc_dir(dir: &Path, require_voc_root: bool) -> bool {
     let check_ann = |ann: &Path| if require_voc_root { has_voc_xml_files(ann) } else { has_xml_files(ann) };
-    if find_annotations_dir(dir).is_some_and(|ann| check_ann(&ann)) {
-        return true;
-    }
-    for sub in ["train", "val", "valid", "test"] {
-        let sub_dir = dir.join(sub);
-        if guarded_is_dir(&sub_dir)
-            && (find_annotations_dir(&sub_dir).is_some_and(|ann| check_ann(&ann))
-                || has_voc_xml_files(&sub_dir))
-        {
-            return true;
-        }
-    }
-    has_voc_xml_files(dir)
+    find_annotations_dir(dir).is_some_and(|ann| check_ann(&ann))
+        || ["train", "val", "valid", "test"].into_iter().map(|s| dir.join(s)).any(|sub| {
+            guarded_is_dir(&sub)
+                && (find_annotations_dir(&sub).is_some_and(|ann| check_ann(&ann)) || has_voc_xml_files(&sub))
+        })
+        || has_voc_xml_files(dir)
 }
 
 /// Discovers splits and annotation files in a VOC dataset.
@@ -142,11 +137,7 @@ pub(crate) fn scan_voc(root: &Path, single_xml: Option<&Path>) -> VocScan {
 
 fn guess_split_from_parent(xml_path: &Path) -> Split {
     let parent = crate::paths::parent_dir(xml_path);
-    let check_dir = if parent.file_name().is_some_and(|n| n.eq_ignore_ascii_case("annotations")) {
-        crate::paths::parent_dir(parent)
-    } else {
-        parent
-    };
+    let check_dir = if is_annotations_dir(parent, true) { crate::paths::parent_dir(parent) } else { parent };
     match check_dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "val" | "valid" | "validation" => Split::Val,
         "test" => Split::Test,
@@ -240,40 +231,43 @@ fn strip_known_ext(token: &str) -> &str {
     token
 }
 
-fn push_unique_dir(dirs: &mut Vec<PathBuf>, p: PathBuf) {
-    if guarded_is_dir(&p) && !dirs.contains(&p) {
-        dirs.push(p);
+fn push_unique_dirs(dirs: &mut Vec<PathBuf>, iter: impl IntoIterator<Item = PathBuf>) {
+    for p in iter {
+        if guarded_is_dir(&p) && !dirs.contains(&p) {
+            dirs.push(p);
+        }
     }
 }
 
 pub(crate) fn existing_split_image_dirs(root: &Path, split: Split) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for p in [
-        root.join("JPEGImages"),
-        root.join("jpegimages"),
-        root.join("images").join(split.as_str()),
-        root.join("images"),
-        root.join(split.as_str()),
-    ] {
-        push_unique_dir(&mut dirs, p);
-    }
+    push_unique_dirs(
+        &mut dirs,
+        [
+            root.join("JPEGImages"),
+            root.join("jpegimages"),
+            root.join("images").join(split.as_str()),
+            root.join("images"),
+            root.join(split.as_str()),
+        ],
+    );
     if split == Split::Val {
-        push_unique_dir(&mut dirs, root.join("images").join("valid"));
-        push_unique_dir(&mut dirs, root.join("valid"));
+        push_unique_dirs(&mut dirs, [root.join("images").join("valid"), root.join("valid")]);
     }
-    push_unique_dir(&mut dirs, root.to_path_buf());
+    push_unique_dirs(&mut dirs, [root.to_path_buf()]);
     dirs
 }
 
 fn dirs_for_xml(root: &Path, split_dirs: &[PathBuf], xml_path: &Path, folder: Option<&str>) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(split_dirs.len() + 4);
     let xml_dir = crate::paths::parent_dir(xml_path);
-    push_unique_dir(&mut dirs, xml_dir.to_path_buf());
-    if xml_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("annotations")) {
+    push_unique_dirs(&mut dirs, [xml_dir.to_path_buf()]);
+    if is_annotations_dir(xml_dir, true) {
         let up = crate::paths::parent_dir(xml_dir);
-        for p in [up.join("JPEGImages"), up.join("jpegimages"), up.join("images"), up.to_path_buf()] {
-            push_unique_dir(&mut dirs, p);
-        }
+        push_unique_dirs(
+            &mut dirs,
+            [up.join("JPEGImages"), up.join("jpegimages"), up.join("images"), up.to_path_buf()],
+        );
     }
     for d in split_dirs {
         if !dirs.contains(d) {
@@ -281,7 +275,7 @@ fn dirs_for_xml(root: &Path, split_dirs: &[PathBuf], xml_path: &Path, folder: Op
         }
     }
     if let Some(safe) = folder.and_then(safe_relative_subpath) {
-        push_unique_dir(&mut dirs, root.join(safe));
+        push_unique_dirs(&mut dirs, [root.join(safe)]);
     }
     dirs
 }
@@ -335,13 +329,10 @@ pub(crate) fn resolve_voc_image(
             names.push(bp);
         }
     }
-    for dir in &dirs {
-        for name in &names {
-            let cand = dir.join(name);
-            if guarded_is_file(&cand) {
-                return cand;
-            }
-        }
+    if let Some(found) =
+        dirs.iter().flat_map(|d| names.iter().map(|n| d.join(n))).find(|c| guarded_is_file(c))
+    {
+        return found;
     }
     let mut stems = Vec::new();
     let mut push_stem = |raw: &str| {
@@ -357,12 +348,12 @@ pub(crate) fn resolve_voc_image(
     if let Some(st) = xml_path.file_stem().and_then(|s| s.to_str()) {
         push_stem(st);
     }
-    for dir in &dirs {
-        for stem in &stems {
-            if let Some(found) = find_image_with_stem(dir, stem) {
-                return found;
-            }
-        }
+    if let Some(found) = dirs
+        .iter()
+        .flat_map(|d| stems.iter().map(move |st| (d, st)))
+        .find_map(|(d, st)| find_image_with_stem(d, st))
+    {
+        return found;
     }
     let fallback_name = names
         .into_iter()

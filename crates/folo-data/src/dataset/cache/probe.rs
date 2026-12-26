@@ -161,13 +161,10 @@ impl Probes {
                 continue;
             };
             let name = name.to_string();
-            let d = match touched.get_mut(dir) {
-                Some(d) => d,
-                None => {
-                    let old = self.dirs.remove(dir).unwrap_or_default();
-                    touched.entry(dir.to_path_buf()).or_insert(self.still_valid(dir, old))
-                }
-            };
+            let d = touched.entry(dir.to_path_buf()).or_insert_with(|| {
+                let old = self.dirs.remove(dir).unwrap_or_default();
+                self.still_valid(dir, old)
+            });
             match f {
                 Fresh::Image(_, s, p) => {
                     d.images.insert(name, (s, p));
@@ -226,9 +223,9 @@ fn encode(d: &DirCache) -> Vec<u8> {
                     e.u32(b.class);
                     e.f32s([b.cx, b.cy, b.w, b.h]);
                 });
-                e.slice(warnings, |e, w| e.str(w));
+                e.str_slice(warnings);
                 e.u32(*raw_lines);
-                e.slice(dropped_indices, |e, &idx| e.u32(idx));
+                e.u32_slice(dropped_indices);
             }
             LabelParse::Broken(m) => {
                 e.u8(1);
@@ -243,16 +240,16 @@ fn decode(bytes: &[u8]) -> Option<DirCache> {
     let mut d = Dec(bytes);
     let mut out = DirCache::default();
     for _ in 0..d.len(25)? {
-        let (name, s) = (d.str()?.to_string(), d.stamp()?);
+        let (name, s) = (d.string()?, d.stamp()?);
         let p = match d.u8()? {
             0 => ImageProbe::Size(d.u32()?, d.u32()?),
-            1 => ImageProbe::Corrupt(d.str()?.to_string()),
+            1 => ImageProbe::Corrupt(d.string()?),
             _ => return None,
         };
         out.images.insert(name, (s, p));
     }
     for _ in 0..d.len(33)? {
-        let (name, s) = (d.str()?.to_string(), d.stamp()?);
+        let (name, s) = (d.string()?, d.stamp()?);
         let nc = Some(d.u64()?).filter(|&n| n != u64::MAX);
         let p = match d.u8()? {
             0 => {
@@ -261,9 +258,7 @@ fn decode(bytes: &[u8]) -> Option<DirCache> {
                     let [cx, cy, w, h] = d.f32s()?;
                     Some(BBox::new(class, cx, cy, w, h))
                 })?;
-                let warnings = d.vec(8, |d| Some(d.str()?.to_string()))?;
-                let raw_lines = d.u32()?;
-                let dropped_indices = d.vec(4, |d| d.u32())?;
+                let (warnings, raw_lines, dropped_indices) = (d.str_vec()?, d.u32()?, d.u32_vec()?);
                 let valid = dropped_indices.windows(2).all(|w| w[0] < w[1])
                     && dropped_indices.last().is_none_or(|&last| last < raw_lines)
                     && boxes.len().checked_add(dropped_indices.len()) == Some(raw_lines as usize);
@@ -272,7 +267,7 @@ fn decode(bytes: &[u8]) -> Option<DirCache> {
                 }
                 LabelParse::Parsed { boxes, warnings, raw_lines, dropped_indices }
             }
-            1 => LabelParse::Broken(d.str()?.to_string()),
+            1 => LabelParse::Broken(d.string()?),
             _ => return None,
         };
         out.labels.insert(name, (s, nc, p));

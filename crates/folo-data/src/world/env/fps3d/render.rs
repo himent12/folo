@@ -6,12 +6,12 @@ use super::{
     AMMO_RGB, ENEMY_RGB, FOG_RGB, FOV_PLANE, Fps3dEnv, HEALTH_RGB, MAX_AMMO, MAX_HP, PROJ_RGB, PickupKind,
     SpriteKind,
 };
-use crate::buffers;
 use crate::image::Image;
 use crate::synthetic::math;
-use crate::world::boxes::{FrameBox, env_entity_classes, rect_to_frame_box};
+use crate::world::boxes::{FrameBox, env_entity_classes};
 use crate::world::env::{
-    draw_flash_borders_u8, draw_hud_bar_u8, fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb, px_range,
+    PxBounds, alloc_rgb_frame, class_id_of, draw_hud_bar_u8, fill_rect_u8 as fill_rect, fog_factor,
+    lerp_rgb_u8 as lerp_rgb, put_px_u8, px_range,
 };
 
 struct Camera {
@@ -41,11 +41,7 @@ struct ProjectedSprite {
 #[inline]
 fn shade_rgb(base: [u8; 3], factor: f32) -> [u8; 3] {
     let k = factor.clamp(0.0, 1.35);
-    [
-        (base[0] as f32 * k).round().clamp(0.0, 255.0) as u8,
-        (base[1] as f32 * k).round().clamp(0.0, 255.0) as u8,
-        (base[2] as f32 * k).round().clamp(0.0, 255.0) as u8,
-    ]
+    base.map(|c| (c as f32 * k).round().clamp(0.0, 255.0) as u8)
 }
 
 #[inline]
@@ -126,8 +122,8 @@ fn for_each_visible_sprite_pixel(
 
 impl Fps3dEnv {
     fn camera(&self) -> Camera {
-        let (w, h) = (self.cfg.resolution[0] as usize, self.cfg.resolution[1] as usize);
-        let (sy, cy) = math::sin_cos(self.yaw);
+        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
+        let (sy, cy) = math::sin_cos(self.s.yaw);
         let (dir_x, dir_y) = (cy, sy);
         let (plane_x, plane_y) = (-dir_y * FOV_PLANE, dir_x * FOV_PLANE);
         let inv_det = 1.0 / (plane_x * dir_y - dir_x * plane_y);
@@ -137,57 +133,109 @@ impl Fps3dEnv {
     #[inline]
     fn cast_wall_column(&self, cam: &Camera, x: usize) -> (f32, u8, u8, f32) {
         let cam_x = 2.0 * (x as f32 + 0.5) / cam.w as f32 - 1.0;
-        Self::cast_ray(self.px, self.py, cam.dir_x + cam.plane_x * cam_x, cam.dir_y + cam.plane_y * cam_x)
+        Self::cast_ray(self.s.px, self.s.py, cam.dir_x + cam.plane_x * cam_x, cam.dir_y + cam.plane_y * cam_x)
     }
 
     fn collect_projected_sprites(&self, cam: &Camera) -> Vec<ProjectedSprite> {
+        let s = &self.s;
         let mut sprites: Vec<(f32, f32, f32, SpriteKind)> = Vec::with_capacity(16);
-        for e in self.enemies.iter().filter(|e| e.hp > 0) {
-            let (dx, dy) = (e.x - self.px, e.y - self.py);
-            sprites.push((dx * dx + dy * dy, e.x, e.y, SpriteKind::Enemy { hp: e.hp, flash: e.flash > 0 }));
-        }
-        for pr in &self.projectiles {
-            let (dx, dy) = (pr.x - self.px, pr.y - self.py);
-            sprites.push((dx * dx + dy * dy, pr.x, pr.y, SpriteKind::Projectile));
-        }
-        for pk in self.pickups.iter().filter(|p| p.active) {
-            let (dx, dy) = (pk.x - self.px, pk.y - self.py);
-            let k = if pk.kind == PickupKind::Health { SpriteKind::Health } else { SpriteKind::Ammo };
-            sprites.push((dx * dx + dy * dy, pk.x, pk.y, k));
-        }
+        let mut push_sp = |x: f32, y: f32, kind: SpriteKind| {
+            let (dx, dy) = (x - s.px, y - s.py);
+            sprites.push((dx * dx + dy * dy, x, y, kind));
+        };
+        s.enemies
+            .iter()
+            .filter(|e| e.hp > 0)
+            .for_each(|e| push_sp(e.x, e.y, SpriteKind::Enemy { hp: e.hp, flash: e.flash > 0 }));
+        s.projectiles.iter().for_each(|pr| push_sp(pr.x, pr.y, SpriteKind::Projectile));
+        s.pickups.iter().filter(|p| p.active).for_each(|pk| {
+            push_sp(
+                pk.x,
+                pk.y,
+                if pk.kind == PickupKind::Health { SpriteKind::Health } else { SpriteKind::Ammo },
+            );
+        });
         sprites.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let mut projected = Vec::with_capacity(sprites.len());
-        for &(_, sx_w, sy_w, kind) in &sprites {
-            let (dx, dy) = (sx_w - self.px, sy_w - self.py);
-            let tx = cam.inv_det * (cam.dir_y * dx - cam.dir_x * dy);
-            let ty = cam.inv_det * (-cam.plane_y * dx + cam.plane_x * dy);
-            if ty <= 0.14 {
-                continue;
-            }
-            let screen_x = (cam.w as f32 * 0.5) * (1.0 + tx / ty);
-            let (sh, sw, vs) = match kind {
-                SpriteKind::Enemy { .. } => (0.86, 0.66, 0.07),
-                SpriteKind::Projectile => (0.30, 0.30, 0.0),
-                SpriteKind::Health | SpriteKind::Ammo => (0.40, 0.42, 0.30),
-            };
-            let (sp_h, sp_w) = ((cam.h as f32 / ty * sh).max(2.0), (cam.h as f32 / ty * sw).max(2.0));
-            let cy_s = cam.horizon as f32 + (cam.h as f32 / ty) * vs;
-            let (y0, y1) = px_range(cy_s - sp_h * 0.5, cy_s + sp_h * 0.5, cam.h);
-            let (x0, x1) = px_range(screen_x - sp_w * 0.5, screen_x + sp_w * 0.5, cam.w);
-            if x0 >= x1 || y0 >= y1 {
-                continue;
-            }
-            projected.push(ProjectedSprite { kind, ty, screen_x, cy_s, sp_w, sp_h, x0, x1, y0, y1 });
+        sprites
+            .into_iter()
+            .filter_map(|(_, sx_w, sy_w, kind)| {
+                let (dx, dy) = (sx_w - s.px, sy_w - s.py);
+                let (tx, ty) = (
+                    cam.inv_det * (cam.dir_y * dx - cam.dir_x * dy),
+                    cam.inv_det * (-cam.plane_y * dx + cam.plane_x * dy),
+                );
+                if ty <= 0.14 {
+                    return None;
+                }
+                let screen_x = (cam.w as f32 * 0.5) * (1.0 + tx / ty);
+                let (sh, sw, vs) = match kind {
+                    SpriteKind::Enemy { .. } => (0.86, 0.66, 0.07),
+                    SpriteKind::Projectile => (0.30, 0.30, 0.0),
+                    SpriteKind::Health | SpriteKind::Ammo => (0.40, 0.42, 0.30),
+                };
+                let (sp_h, sp_w) = ((cam.h as f32 / ty * sh).max(2.0), (cam.h as f32 / ty * sw).max(2.0));
+                let cy_s = cam.horizon as f32 + (cam.h as f32 / ty) * vs;
+                let ((y0, y1), (x0, x1)) = (
+                    px_range(cy_s - sp_h * 0.5, cy_s + sp_h * 0.5, cam.h),
+                    px_range(screen_x - sp_w * 0.5, screen_x + sp_w * 0.5, cam.w),
+                );
+                (x0 < x1 && y0 < y1).then_some(ProjectedSprite {
+                    kind,
+                    ty,
+                    screen_x,
+                    cy_s,
+                    sp_w,
+                    sp_h,
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                })
+            })
+            .collect()
+    }
+
+    /// Visits every opaque overlay rectangle `(rect, color)` in exact draw order (used by both
+    /// [`Self::render_frame`] and [`Self::compute_render_boxes`]).
+    fn for_each_overlay_rect(&self, w: usize, h: usize, mut f: impl FnMut([usize; 4], [u8; 3])) {
+        let s = &self.s;
+        let (cx, cy_px) = (w / 2, h / 2);
+        let (gun_w, gun_h) = ((w / 7).max(6), (h / 5).max(6));
+        let recoil = if s.muzzle_timer > 0 { (h / 32).max(1) } else { 0 };
+        let (gx0, gy0) = (cx.saturating_sub(gun_w / 2), h.saturating_sub(gun_h) + recoil);
+        if s.muzzle_timer > 0 {
+            let fl = (w.min(h) / 14).max(3);
+            f([cx.saturating_sub(fl), gy0.saturating_sub(fl), cx + fl, gy0 + 1], [255, 235, 115]);
+            f(
+                [cx.saturating_sub(fl / 2), gy0.saturating_sub(fl / 2), cx + (fl / 2).max(1), gy0],
+                [255, 255, 235],
+            );
+            f([cx, cy_px, (cx + 1).min(w), gy0], [145, 245, 255]);
         }
-        projected
+        f([gx0, gy0, gx0 + gun_w, h], [42, 48, 62]);
+        let rail_w = (gun_w / 4).max(2);
+        f([cx.saturating_sub(rail_w / 2), gy0, cx + rail_w.div_ceil(2), h], [65, 210, 235]);
+
+        let aim_col = if self.target_in_crosshair().is_some() { [255, 85, 55] } else { [220, 248, 255] };
+        let arm = (w.min(h) / 28).max(2);
+        f([cx.saturating_sub(arm), cy_px, cx + arm + 1, cy_px + 1], aim_col);
+        f([cx, cy_px.saturating_sub(arm), cx + 1, cy_px + arm + 1], aim_col);
+
+        let hud_h = (h / 16).max(3);
+        f([0, 0, w, hud_h + 2], [12, 15, 24]);
+        if s.damage_flash > 0 {
+            let b = (w.min(h) / 24).max(1);
+            f([0, hud_h + 2, b, h], [215, 45, 45]);
+            f([w.saturating_sub(b), hud_h + 2, w, h], [215, 45, 45]);
+        }
     }
 
     pub(super) fn render_frame(&self) -> Image {
+        let s = &self.s;
         let cam = self.camera();
         let (w, h, horizon) = (cam.w, cam.h, cam.horizon);
-        let len = w.checked_mul(h).and_then(|n| n.checked_mul(3)).expect("fps3d image size overflow");
-        let mut data = buffers::scratch(len);
+        let mut data = alloc_rgb_frame(w, h, "fps3d image size overflow");
 
         // 1. Ceiling gradient & perspective floor casting with subtle tiled grid + depth fog.
         for y in 0..h {
@@ -199,11 +247,11 @@ impl Fps3dEnv {
                 }
             } else {
                 let row_dist = (0.5 * h as f32) / ((y - horizon) as f32 + 0.5);
-                let fog = 1.0 / (1.0 + row_dist * row_dist * 0.055);
+                let fog = fog_factor(row_dist, 0.055);
                 let (rlx, rly) = (cam.dir_x - cam.plane_x, cam.dir_y - cam.plane_y);
                 let step_x = row_dist * (2.0 * cam.plane_x) / w as f32;
                 let step_y = row_dist * (2.0 * cam.plane_y) / w as f32;
-                let (mut fx, mut fy) = (self.px + row_dist * rlx, self.py + row_dist * rly);
+                let (mut fx, mut fy) = (s.px + row_dist * rlx, s.py + row_dist * rly);
                 for px in row.as_chunks_mut::<3>().0 {
                     let (tx, ty) = (fx.floor() as i32, fy.floor() as i32);
                     let base = if (fx - tx as f32) < 0.05 || (fy - ty as f32) < 0.05 {
@@ -234,7 +282,7 @@ impl Fps3dEnv {
                 _ => [78, 108, 158],
             };
             let side_shade = if side == 1 { 0.74 } else { 1.0 };
-            let fog = 1.0 / (1.0 + dist * dist * 0.055);
+            let fog = fog_factor(dist, 0.055);
             let seam_x = wall_u < 0.06 || wall_u > 0.94;
             let mid_rib = (wall_u - 0.5).abs() < 0.035;
             for y in y0..y1 {
@@ -249,60 +297,23 @@ impl Fps3dEnv {
                 } else if wall == 1 && ((v * 4.0).floor() as i32) & 1 == 0 {
                     k *= 0.92;
                 }
-                let col = lerp_rgb(FOG_RGB, shade_rgb(base_col, k), fog);
-                let off = (y * w + x) * 3;
-                data[off..off + 3].copy_from_slice(&col);
+                put_px_u8(&mut data, w, x, y, lerp_rgb(FOG_RGB, shade_rgb(base_col, k), fog));
             }
         }
 
         // 3. Z-buffered 3D billboards sorted back-to-front.
         for sp in self.collect_projected_sprites(&cam) {
-            let fog = 1.0 / (1.0 + sp.ty * sp.ty * 0.045);
+            let fog = fog_factor(sp.ty, 0.045);
             for_each_visible_sprite_pixel(&sp, &z_buf, |x, y, col| {
-                let off = (y * w + x) * 3;
-                data[off..off + 3].copy_from_slice(&lerp_rgb(FOG_RGB, col, fog));
+                put_px_u8(&mut data, w, x, y, lerp_rgb(FOG_RGB, col, fog));
             });
         }
 
-        // 4. Blaster viewmodel, muzzle flash, crosshair, and minimal top HUD.
+        // 4. Blaster viewmodel, muzzle flash, crosshair, HUD strip, damage borders, and HP/ammo bars.
         let dims = [w, h];
-        let (cx, cy_px) = (w / 2, h / 2);
-        let (gun_w, gun_h) = ((w / 7).max(6), (h / 5).max(6));
-        let recoil = if self.muzzle_timer > 0 { (h / 32).max(1) } else { 0 };
-        let (gx0, gy0) = (cx.saturating_sub(gun_w / 2), h.saturating_sub(gun_h) + recoil);
-        if self.muzzle_timer > 0 {
-            let fl = (w.min(h) / 14).max(3);
-            fill_rect(
-                &mut data,
-                dims,
-                [cx.saturating_sub(fl), gy0.saturating_sub(fl), cx + fl, gy0 + 1],
-                [255, 235, 115],
-            );
-            fill_rect(
-                &mut data,
-                dims,
-                [cx.saturating_sub(fl / 2), gy0.saturating_sub(fl / 2), cx + (fl / 2).max(1), gy0],
-                [255, 255, 235],
-            );
-            fill_rect(&mut data, dims, [cx, cy_px, (cx + 1).min(w), gy0], [145, 245, 255]);
-        }
-        fill_rect(&mut data, dims, [gx0, gy0, gx0 + gun_w, h], [42, 48, 62]);
-        let rail_w = (gun_w / 4).max(2);
-        fill_rect(
-            &mut data,
-            dims,
-            [cx.saturating_sub(rail_w / 2), gy0, cx + rail_w.div_ceil(2), h],
-            [65, 210, 235],
-        );
-
-        let aim_col = if self.target_in_crosshair().is_some() { [255, 85, 55] } else { [220, 248, 255] };
-        let arm = (w.min(h) / 28).max(2);
-        fill_rect(&mut data, dims, [cx.saturating_sub(arm), cy_px, cx + arm + 1, cy_px + 1], aim_col);
-        fill_rect(&mut data, dims, [cx, cy_px.saturating_sub(arm), cx + 1, cy_px + arm + 1], aim_col);
-
+        self.for_each_overlay_rect(w, h, |rect, col| fill_rect(&mut data, dims, rect, col));
         let (hud_h, pad, bar_w) = ((h / 16).max(3), (w / 32).max(2), (w / 3).max(8));
-        fill_rect(&mut data, dims, [0, 0, w, hud_h + 2], [12, 15, 24]);
-        let hp_frac = (self.hp as f32 / MAX_HP as f32).clamp(0.0, 1.0);
+        let hp_frac = (s.hp as f32 / MAX_HP as f32).clamp(0.0, 1.0);
         let hp_col = if hp_frac > 0.5 {
             [55, 225, 115]
         } else if hp_frac > 0.25 {
@@ -311,52 +322,20 @@ impl Fps3dEnv {
             [240, 60, 60]
         };
         draw_hud_bar_u8(&mut data, dims, [pad, 1, bar_w, hud_h], hp_frac, [36, 42, 54], hp_col);
-        let ammo_x0 = w.saturating_sub(pad + bar_w);
         draw_hud_bar_u8(
             &mut data,
             dims,
-            [ammo_x0, 1, bar_w, hud_h],
-            self.ammo as f32 / MAX_AMMO as f32,
+            [w.saturating_sub(pad + bar_w), 1, bar_w, hud_h],
+            s.ammo as f32 / MAX_AMMO as f32,
             [36, 42, 54],
             AMMO_RGB,
         );
-        if self.damage_flash > 0 {
-            draw_flash_borders_u8(&mut data, dims, hud_h, [215, 45, 45]);
-        }
 
         Image { width: w as u32, height: h as u32, data }
     }
 
-    /// Visits every opaque overlay rectangle (HUD, viewmodel, muzzle flash, crosshair, damage borders)
-    /// drawn on top of 3D sprites in [`Self::render_frame`].
-    fn for_each_overlay_rect(&self, w: usize, h: usize, mut f: impl FnMut([usize; 4])) {
-        let (cx, cy_px) = (w / 2, h / 2);
-        let (gun_w, gun_h) = ((w / 7).max(6), (h / 5).max(6));
-        let recoil = if self.muzzle_timer > 0 { (h / 32).max(1) } else { 0 };
-        let (gx0, gy0) = (cx.saturating_sub(gun_w / 2), h.saturating_sub(gun_h) + recoil);
-        if self.muzzle_timer > 0 {
-            let fl = (w.min(h) / 14).max(3);
-            f([cx.saturating_sub(fl), gy0.saturating_sub(fl), cx + fl, gy0 + 1]);
-            f([cx.saturating_sub(fl / 2), gy0.saturating_sub(fl / 2), cx + (fl / 2).max(1), gy0]);
-            f([cx, cy_px, (cx + 1).min(w), gy0]);
-        }
-        f([gx0, gy0, gx0 + gun_w, h]);
-
-        let arm = (w.min(h) / 28).max(2);
-        f([cx.saturating_sub(arm), cy_px, cx + arm + 1, cy_px + 1]);
-        f([cx, cy_px.saturating_sub(arm), cx + 1, cy_px + arm + 1]);
-
-        let hud_h = (h / 16).max(3);
-        f([0, 0, w, hud_h + 2]);
-        if self.damage_flash > 0 {
-            let b = (w.min(h) / 24).max(1);
-            f([0, hud_h + 2, b, h]);
-            f([w.saturating_sub(b), hud_h + 2, w, h]);
-        }
-    }
-
     pub(super) fn compute_render_boxes(&self) -> Vec<FrameBox> {
-        let res = self.cfg.resolution;
+        let res = self.base.cfg.resolution;
         let classes = env_entity_classes("fps3d").unwrap_or(&[]);
         if res[0] == 0 || res[1] == 0 || classes.is_empty() {
             return Vec::new();
@@ -395,62 +374,32 @@ impl Fps3dEnv {
         }
 
         // 2. Clear opaque HUD/viewmodel/crosshair/overlay regions drawn over sprites in render_frame.
-        self.for_each_overlay_rect(cam.w, cam.h, |rect| {
-            let rx0 = rect[0].clamp(ux0, ux1);
-            let ry0 = rect[1].clamp(uy0, uy1);
-            let rx1 = rect[2].clamp(ux0, ux1);
-            let ry1 = rect[3].clamp(uy0, uy1);
+        self.for_each_overlay_rect(cam.w, cam.h, |rect, _| {
+            let (rx0, ry0) = (rect[0].clamp(ux0, ux1), rect[1].clamp(uy0, uy1));
+            let (rx1, ry1) = (rect[2].clamp(ux0, ux1), rect[3].clamp(uy0, uy1));
             if rx0 >= rx1 || ry0 >= ry1 {
                 return;
             }
             for y in ry0..ry1 {
-                let row = &mut owner[(y - uy0) * uw + (rx0 - ux0)..(y - uy0) * uw + (rx1 - ux0)];
-                row.fill(u32::MAX);
+                owner[(y - uy0) * uw + (rx0 - ux0)..(y - uy0) * uw + (rx1 - ux0)].fill(u32::MAX);
             }
         });
 
         // 3. Accumulate final visible pixel bounding boxes per sprite from surviving pixel ownership.
-        let mut bounds = vec![(usize::MAX, usize::MAX, 0usize, 0usize); projected.len()];
+        let mut bounds = vec![PxBounds::empty(); projected.len()];
         for dy in 0..uh {
             let y = uy0 + dy;
-            let row = &owner[dy * uw..(dy + 1) * uw];
-            for (dx, &own) in row.iter().enumerate() {
+            for (dx, &own) in owner[dy * uw..(dy + 1) * uw].iter().enumerate() {
                 if own != u32::MAX {
-                    let x = ux0 + dx;
-                    let b = &mut bounds[own as usize];
-                    if x < b.0 {
-                        b.0 = x;
-                    }
-                    if y < b.1 {
-                        b.1 = y;
-                    }
-                    if x > b.2 {
-                        b.2 = x;
-                    }
-                    if y > b.3 {
-                        b.3 = y;
-                    }
+                    bounds[own as usize].include(ux0 + dx, y);
                 }
             }
         }
 
         let mut boxes = Vec::with_capacity(projected.len());
-        for (sp, &(min_x, min_y, max_x, max_y)) in projected.iter().zip(&bounds) {
-            if min_x > max_x || min_y > max_y {
-                continue;
-            }
-            let Some(cid) = classes.iter().position(|&c| c == sp.kind.class_name()).map(|i| i as u32) else {
-                continue;
-            };
-            if let Some(fb) = rect_to_frame_box(
-                cid,
-                min_x as f32,
-                min_y as f32,
-                (max_x + 1) as f32,
-                (max_y + 1) as f32,
-                res,
-            ) {
-                boxes.push(fb);
+        for (sp, b) in projected.iter().zip(&bounds) {
+            if let Some(cid) = class_id_of(classes, sp.kind.class_name()) {
+                b.push_to(&mut boxes, cid, res);
             }
         }
         boxes
@@ -459,131 +408,71 @@ impl Fps3dEnv {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Enemy, Fps3dEnv, is_map_open};
-    use crate::world::env::{EnvConfig, Environment};
+    use super::super::{Enemy, Fps3dEnv, Pickup, PickupKind, is_map_open};
+    use crate::world::boxes::env_entity_classes;
+    use crate::world::env::{EnvConfig, Environment, class_id_of};
+
+    fn test_env(res: u32, px: f32, py: f32) -> Fps3dEnv {
+        let mut env = Fps3dEnv::new(EnvConfig { resolution: [res, res], ..Default::default() });
+        (env.s.px, env.s.py, env.s.yaw) = (px, py, 0.0);
+        env.s.pickups.clear();
+        env.s.projectiles.clear();
+        env.s.enemies.clear();
+        env
+    }
+
+    fn enemy_at(id: u32, x: f32, y: f32) -> Enemy {
+        Enemy { id, x, y, vx: 0.0, vy: 0.0, hp: 2, fire_cd: 99, contact_cd: 0, flash: 0, strafe_sign: 1.0 }
+    }
 
     #[test]
     fn wall_occlusion_and_behind_camera_culling_are_exact() {
-        // MAP_GRID[3][3] is a solid wall (value 2); cells (1,3), (2,3), and (4,3) are open.
-        assert!(!is_map_open(3, 3));
-        assert!(is_map_open(1, 3) && is_map_open(2, 3) && is_map_open(4, 3));
+        assert!(!is_map_open(3, 3) && is_map_open(1, 3) && is_map_open(2, 3) && is_map_open(4, 3));
+        let mut env = test_env(64, 1.5, 3.5);
+        env.s.enemies.push(enemy_at(10, 4.5, 3.5));
 
-        let mut env = Fps3dEnv::new(EnvConfig { resolution: [64, 64], ..Default::default() });
-        env.px = 1.5;
-        env.py = 3.5;
-        env.yaw = 0.0; // looking directly east (+x) toward wall at (3, 3)
-        env.pickups.clear();
-        env.projectiles.clear();
-        env.enemies = vec![Enemy {
-            id: 10,
-            x: 4.5,
-            y: 3.5,
-            vx: 0.0,
-            vy: 0.0,
-            hp: 2,
-            fire_cd: 99,
-            contact_cd: 0,
-            flash: 0,
-            strafe_sign: 1.0,
-        }];
+        assert!(env.render_boxes().is_empty(), "enemy occluded behind wall at (3,3) must not appear");
 
-        // Enemy directly behind solid wall at (3, 3) must produce zero screen-space boxes.
-        assert!(
-            env.render_boxes().is_empty(),
-            "enemy occluded behind wall at (3,3) must not appear in render_boxes"
-        );
-
-        // Move the same enemy in front of the wall at (2.5, 3.5) -> must emit exactly 1 centered box.
-        env.enemies[0].x = 2.5;
+        env.s.enemies[0].x = 2.5;
         let visible = env.render_boxes();
-        assert_eq!(visible.len(), 1, "unoccluded enemy in front of wall must emit 1 box");
+        assert_eq!(visible.len(), 1);
         assert!((visible[0].cx - 0.5).abs() < 0.05, "expected centered enemy box, got {:?}", visible[0]);
 
-        // Turn 180 degrees away (west, yaw = PI) -> enemy is behind camera, must emit 0 boxes.
-        env.yaw = std::f32::consts::PI;
-        assert!(env.render_boxes().is_empty(), "enemy behind camera must not appear in render_boxes");
+        env.s.yaw = std::f32::consts::PI;
+        assert!(env.render_boxes().is_empty(), "enemy behind camera must not appear");
     }
 
     #[test]
     fn sprite_overlap_and_hud_exclusion_reflect_final_pixel_ownership() {
-        use super::super::{Pickup, PickupKind};
-        use crate::world::boxes::env_entity_classes;
-
         let classes = env_entity_classes("fps3d").unwrap();
-        let enemy_cid = classes.iter().position(|&c| c == "enemy").unwrap() as u32;
-        let health_cid = classes.iter().position(|&c| c == "health_pickup").unwrap() as u32;
+        let (enemy_cid, health_cid) =
+            (class_id_of(classes, "enemy").unwrap(), class_id_of(classes, "health_pickup").unwrap());
 
-        // Open central room around rows y=5..6 (cells x=2..9 are open in MAP_GRID).
-        let mut env = Fps3dEnv::new(EnvConfig { resolution: [96, 96], ..Default::default() });
-        env.px = 4.5;
-        env.py = 5.5;
-        env.yaw = 0.0; // looking directly east (+x)
-        env.projectiles.clear();
-        env.pickups.clear();
-
-        // 1. Place a nearer enemy at x=6.0 directly blocking a smaller health pickup behind it at x=7.2.
-        env.enemies = vec![Enemy {
-            id: 1,
-            x: 6.0,
-            y: 5.5,
-            vx: 0.0,
-            vy: 0.0,
-            hp: 2,
-            fire_cd: 99,
-            contact_cd: 0,
-            flash: 0,
-            strafe_sign: 1.0,
-        }];
-        env.pickups = vec![Pickup { id: 2, x: 7.2, y: 5.5, kind: PickupKind::Health, active: true }];
+        let mut env = test_env(96, 4.5, 5.5);
+        env.s.enemies.push(enemy_at(1, 6.0, 5.5));
+        env.s.pickups.push(Pickup { id: 2, x: 7.2, y: 5.5, kind: PickupKind::Health, active: true });
 
         let boxes_blocked = env.render_boxes();
-        assert_eq!(
-            boxes_blocked.len(),
-            1,
-            "completely occluded pickup behind enemy must have no phantom box"
-        );
+        assert_eq!(boxes_blocked.len(), 1, "occluded pickup behind enemy must have no phantom box");
         assert_eq!(boxes_blocked[0].class_id, enemy_cid);
 
-        // 2. Shift the health pickup slightly right (y=6.12) so its right edge peeks out beside the nearer enemy.
-        env.pickups[0].y = 6.12;
-        let boxes_partial = env.render_boxes();
-        let peek_box = boxes_partial
-            .iter()
-            .find(|b| b.class_id == health_cid)
-            .expect("partially peeking pickup must emit a box");
-        // Now remove the blocking enemy and verify the unoccluded pickup box is wider and extends further left!
-        env.enemies.clear();
-        let boxes_unblocked = env.render_boxes();
-        let full_box = boxes_unblocked
-            .iter()
-            .find(|b| b.class_id == health_cid)
-            .expect("unblocked pickup must emit a box");
+        env.s.pickups[0].y = 6.12;
+        let peek_box =
+            env.render_boxes().into_iter().find(|b| b.class_id == health_cid).expect("peeking pickup");
+        env.s.enemies.clear();
+        let full_box =
+            env.render_boxes().into_iter().find(|b| b.class_id == health_cid).expect("unblocked pickup");
         assert!(
             peek_box.w < full_box.w && (peek_box.cx - peek_box.w * 0.5) > (full_box.cx - full_box.w * 0.5),
-            "partially occluded pickup box {peek_box:?} must tightly shrink to its visible peeking pixels vs full {full_box:?}"
+            "peeking pickup box {peek_box:?} must tightly shrink vs full {full_box:?}"
         );
 
-        // 3. Verify HUD exclusion: a close enemy whose sprite extends up into y < hud_h + 2 has y0 >= hud_h + 2.
-        env.pickups.clear();
-        env.enemies = vec![Enemy {
-            id: 3,
-            x: 5.05,
-            y: 5.5,
-            vx: 0.0,
-            vy: 0.0,
-            hp: 2,
-            fire_cd: 99,
-            contact_cd: 0,
-            flash: 0,
-            strafe_sign: 1.0,
-        }];
+        env.s.pickups.clear();
+        env.s.enemies.push(enemy_at(3, 5.05, 5.5));
         let close_boxes = env.render_boxes();
         assert_eq!(close_boxes.len(), 1);
         let hud_cutoff = (96usize / 16 + 2) as f32;
         let y0_px = (close_boxes[0].cy - close_boxes[0].h * 0.5) * 96.0;
-        assert!(
-            y0_px >= hud_cutoff - 1e-4,
-            "close sprite box top ({y0_px}) must exclude top HUD band (< {hud_cutoff})"
-        );
+        assert!(y0_px >= hud_cutoff - 1e-4, "sprite top ({y0_px}) must exclude HUD (< {hud_cutoff})");
     }
 }

@@ -3,9 +3,11 @@
 use super::values::parse_bool_str;
 use super::{
     ActionLogMapping, DEFAULT_ACTION_COLS, DEFAULT_DONE_COLS, DEFAULT_EP_COLS, DEFAULT_FRAME_COLS,
-    DEFAULT_REWARD_COLS, DEFAULT_TS_COLS, LogRecord, ParsedLog, RawAction, lbl_err, parse_done_str,
+    DEFAULT_REWARD_COLS, DEFAULT_TS_COLS, LogRecord, ParsedLog, RawAction, combine_done_flags, lbl_err,
+    parse_done_str,
 };
 use crate::error::{DataError, Result};
+use crate::world::bail_fmt;
 use crate::world::import::align::compute_dim_permutation;
 use crate::world::types::DoneFlag;
 use std::path::Path;
@@ -54,45 +56,22 @@ fn find_csv_col(headers: &[String], explicit: Option<&str>, defaults: &[&str]) -
 }
 
 fn is_known_meta_column(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "step"
-            | "step_idx"
-            | "frame"
-            | "frame_idx"
-            | "frame_index"
-            | "frame_path"
-            | "frame_file"
-            | "image"
-            | "image_path"
-            | "index"
-            | "idx"
-            | "t"
-            | "time"
-            | "time_s"
-            | "time_ms"
-            | "timestamp"
-            | "timestamp_s"
-            | "timestamp_ms"
-            | "timestamp_us"
-            | "ts"
-            | "episode"
-            | "episode_id"
-            | "episode_index"
-            | "ep"
-            | "ep_id"
-            | "reward"
-            | "rew"
-            | "r"
-            | "done"
-            | "is_done"
-            | "terminal"
-            | "terminated"
-            | "truncated"
-            | "meta"
-            | "info"
-            | "split"
-    )
+    const EXTRA_META: &[&str] = &[
+        "step",
+        "step_idx",
+        "frame_idx",
+        "frame_index",
+        "index",
+        "idx",
+        "terminated",
+        "truncated",
+        "meta",
+        "info",
+        "split",
+    ];
+    [DEFAULT_REWARD_COLS, DEFAULT_DONE_COLS, DEFAULT_TS_COLS, DEFAULT_EP_COLS, DEFAULT_FRAME_COLS, EXTRA_META]
+        .iter()
+        .any(|list| list.iter().any(|&c| name.eq_ignore_ascii_case(c)))
 }
 
 fn resolve_csv_col(
@@ -176,20 +155,20 @@ pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping)
         .map(|h| h.trim().to_string())
         .collect();
 
-    let reward_col =
-        resolve_csv_col(path, &headers, "reward", mapping.reward_column.as_deref(), DEFAULT_REWARD_COLS)?;
-    let done_col =
-        resolve_csv_col(path, &headers, "done", mapping.done_column.as_deref(), DEFAULT_DONE_COLS)?;
-    let term_col =
-        resolve_csv_col(path, &headers, "terminated", mapping.terminated_column.as_deref(), &["terminated"])?;
-    let trunc_col =
-        resolve_csv_col(path, &headers, "truncated", mapping.truncated_column.as_deref(), &["truncated"])?;
-    let ts_col =
-        resolve_csv_col(path, &headers, "timestamp", mapping.timestamp_column.as_deref(), DEFAULT_TS_COLS)?;
-    let ep_col =
-        resolve_csv_col(path, &headers, "episode", mapping.episode_column.as_deref(), DEFAULT_EP_COLS)?;
-    let frame_col =
-        resolve_csv_col(path, &headers, "frame", mapping.frame_column.as_deref(), DEFAULT_FRAME_COLS)?;
+    let [reward_col, done_col, term_col, trunc_col, ts_col, ep_col, frame_col] = [
+        ("reward", mapping.reward_column.as_deref(), DEFAULT_REWARD_COLS),
+        ("done", mapping.done_column.as_deref(), DEFAULT_DONE_COLS),
+        ("terminated", mapping.terminated_column.as_deref(), &["terminated"][..]),
+        ("truncated", mapping.truncated_column.as_deref(), &["truncated"][..]),
+        ("timestamp", mapping.timestamp_column.as_deref(), DEFAULT_TS_COLS),
+        ("episode", mapping.episode_column.as_deref(), DEFAULT_EP_COLS),
+        ("frame", mapping.frame_column.as_deref(), DEFAULT_FRAME_COLS),
+    ]
+    .map(|(kind, exp, defs)| resolve_csv_col(path, &headers, kind, exp, defs))
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?
+    .try_into()
+    .unwrap();
 
     let action_cols: Vec<usize> = if !mapping.action_columns.is_empty() {
         mapping
@@ -234,10 +213,10 @@ pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping)
     };
 
     if action_cols.is_empty() {
-        return Err(DataError::Format(format!(
+        bail_fmt!(
             "{}: could not detect any action column in CSV header {headers:?}",
             crate::paths::shown(path)
-        )));
+        );
     }
 
     let ts_scale = ts_col.map(|i| mapping.timestamp_unit.scale_for(Some(&headers[i]))).unwrap_or(1.0);
@@ -247,17 +226,14 @@ pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping)
     let mut records = Vec::new();
     for (line_idx, raw_line) in lines {
         let ln = line_idx + 1;
-        let cells = parse_csv_line(raw_line, delim).map_err(|m| lbl_err(path, ln, m))?;
+        let err = |msg: String| lbl_err(path, ln, msg);
+        let cells = parse_csv_line(raw_line, delim).map_err(err)?;
         if cells.len() != headers.len() {
-            return Err(lbl_err(
-                path,
-                ln,
-                format!("expected {} CSV columns, got {}", headers.len(), cells.len()),
-            ));
+            return Err(err(format!("expected {} CSV columns, got {}", headers.len(), cells.len())));
         }
 
         let action = if action_cols.len() == 1 {
-            parse_single_csv_action(&cells[action_cols[0]]).map_err(|m| lbl_err(path, ln, m))?
+            parse_single_csv_action(&cells[action_cols[0]]).map_err(err)?
         } else {
             let vals = action_cols
                 .iter()
@@ -267,43 +243,42 @@ pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping)
                         &format!("float in action column {:?}", headers[ci]),
                         |v| v.is_finite(),
                     )
-                    .map_err(|m| lbl_err(path, ln, m))
+                    .map_err(err)
                 })
                 .collect::<Result<Vec<_>>>()?;
             RawAction::Vec(vals)
         };
 
-        let reward = match reward_col {
-            Some(ri) if cells[ri].trim().is_empty() => Some(0.0),
-            Some(ri) => Some(
-                parse_finite::<f32>(&cells[ri], "reward", |v| v.is_finite())
-                    .map_err(|m| lbl_err(path, ln, m))?,
-            ),
-            None => None,
-        };
+        let reward = reward_col
+            .map(|ri| {
+                if cells[ri].trim().is_empty() {
+                    Ok(0.0)
+                } else {
+                    parse_finite::<f32>(&cells[ri], "reward", |v| v.is_finite()).map_err(err)
+                }
+            })
+            .transpose()?;
 
         let done = if has_dones {
-            let mut flag = match done_col {
-                Some(di) => parse_done_str(&cells[di])
-                    .ok_or_else(|| lbl_err(path, ln, format!("invalid done value {:?}", cells[di].trim())))?,
-                None => DoneFlag::Running,
+            let base = done_col
+                .map(|di| {
+                    parse_done_str(&cells[di])
+                        .ok_or_else(|| err(format!("invalid done value {:?}", cells[di].trim())))
+                })
+                .transpose()?
+                .unwrap_or(DoneFlag::Running);
+            let parse_flag = |col: Option<usize>, kind: &str| -> Result<bool> {
+                col.map(|i| {
+                    parse_bool_str(&cells[i])
+                        .ok_or_else(|| err(format!("invalid {kind} value {:?}", cells[i].trim())))
+                })
+                .transpose()
+                .map(|o| o.unwrap_or(false))
             };
-            if let Some(ti) = term_col
-                && parse_bool_str(&cells[ti]).ok_or_else(|| {
-                    lbl_err(path, ln, format!("invalid terminated value {:?}", cells[ti].trim()))
-                })?
-            {
-                flag = DoneFlag::Terminated;
-            }
-            if flag == DoneFlag::Running
-                && let Some(ti) = trunc_col
-                && parse_bool_str(&cells[ti]).ok_or_else(|| {
-                    lbl_err(path, ln, format!("invalid truncated value {:?}", cells[ti].trim()))
-                })?
-            {
-                flag = DoneFlag::Truncated;
-            }
-            Some(flag)
+            let term = parse_flag(term_col, "terminated")?;
+            let trunc =
+                if !term && base == DoneFlag::Running { parse_flag(trunc_col, "truncated")? } else { false };
+            Some(combine_done_flags(base, term, trunc))
         } else {
             None
         };
@@ -312,7 +287,7 @@ pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping)
             .map(|ti| {
                 parse_finite::<f64>(&cells[ti], "timestamp", |v| v.is_finite())
                     .map(|t| t * ts_scale)
-                    .map_err(|m| lbl_err(path, ln, m))
+                    .map_err(err)
             })
             .transpose()?;
         let non_empty = |col: Option<usize>| {
@@ -332,10 +307,7 @@ pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping)
     }
 
     if records.is_empty() {
-        return Err(DataError::Format(format!(
-            "CSV action log {} contains no data rows",
-            crate::paths::shown(path)
-        )));
+        bail_fmt!("CSV action log {} contains no data rows", crate::paths::shown(path));
     }
     let dim_names = if action_cols.len() > 1 {
         let names: Vec<String> = action_cols.iter().map(|&i| headers[i].clone()).collect();

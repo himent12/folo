@@ -129,14 +129,27 @@ impl Enc {
         self.u64(s.len() as u64);
         self.0.extend_from_slice(s.as_bytes());
     }
-    pub fn opt_str(&mut self, s: Option<&str>) {
-        match s {
-            Some(s) => {
+    pub fn opt<T>(&mut self, v: Option<&T>, f: impl FnOnce(&mut Self, &T)) {
+        match v {
+            Some(x) => {
                 self.u8(1);
-                self.str(s);
+                f(self, x);
             }
             None => self.u8(0),
         }
+    }
+    pub fn opt_str(&mut self, s: Option<&str>) {
+        self.opt(s.as_ref(), |e, s| e.str(s));
+    }
+    pub fn path(&mut self, p: &Path) -> Option<()> {
+        self.str(p.to_str()?);
+        Some(())
+    }
+    pub fn str_slice(&mut self, items: &[String]) {
+        self.slice(items, |e, s| e.str(s));
+    }
+    pub fn u32_slice(&mut self, items: &[u32]) {
+        self.slice(items, |e, &v| e.u32(v));
     }
     pub fn stamp(&mut self, s: Stamp) {
         self.u64(s.len);
@@ -187,12 +200,27 @@ impl<'a> Dec<'a> {
         let n = usize::try_from(self.u64()?).ok()?;
         std::str::from_utf8(self.take(n)?).ok()
     }
-    pub fn opt_str(&mut self) -> Option<Option<&'a str>> {
+    pub fn string(&mut self) -> Option<String> {
+        Some(self.str()?.to_string())
+    }
+    pub fn path(&mut self) -> Option<PathBuf> {
+        Some(PathBuf::from(self.str()?))
+    }
+    pub fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
         match self.u8()? {
             0 => Some(None),
-            1 => Some(Some(self.str()?)),
+            1 => Some(Some(f(self)?)),
             _ => None,
         }
+    }
+    pub fn opt_str(&mut self) -> Option<Option<&'a str>> {
+        self.opt(Self::str)
+    }
+    pub fn str_vec(&mut self) -> Option<Vec<String>> {
+        self.vec(8, Self::string)
+    }
+    pub fn u32_vec(&mut self) -> Option<Vec<u32>> {
+        self.vec(4, Self::u32)
     }
     pub fn stamp(&mut self) -> Option<Stamp> {
         Some(Stamp { len: self.u64()?, mtime: self.i64()? })

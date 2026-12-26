@@ -1,6 +1,7 @@
 //! Per-box soft pseudo-label confidence scores: validation and YOLO `soft_scores.jsonl` sidecar loading.
 
 use crate::error::{DataError, Result};
+use crate::world::{bail_cfg, bail_fmt, guard_io};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -8,40 +9,33 @@ use std::path::{Path, PathBuf};
 /// Sidecar filename at `<dataset_root>/soft_scores.jsonl` written by `make_pseudo_dataset.py --soft-scores`.
 pub(crate) const SOFT_SCORES_FILE: &str = "soft_scores.jsonl";
 
+#[inline]
+pub(crate) fn is_valid_score(v: f32) -> bool {
+    v.is_finite() && v > 0.0 && v <= 1.0
+}
+
 /// Validates one soft confidence score: must be finite in `(0.0, 1.0]` (both before and after `f32` conversion).
 pub(crate) fn validate_score(score: f64, ctx: &str) -> Result<f32> {
     if !(score.is_finite() && score > 0.0 && score <= 1.0) {
-        return Err(DataError::Format(format!(
-            "{ctx}: soft score must be finite in (0.0, 1.0], got {score}"
-        )));
+        bail_fmt!("{ctx}: soft score must be finite in (0.0, 1.0], got {score}");
     }
     let f = score as f32;
-    if !(f.is_finite() && f > 0.0 && f <= 1.0) {
-        return Err(DataError::Format(format!(
-            "{ctx}: soft score must be finite in (0.0, 1.0] as f32, got {score}"
-        )));
+    if !is_valid_score(f) {
+        bail_fmt!("{ctx}: soft score must be finite in (0.0, 1.0] as f32, got {score}");
     }
     Ok(f)
 }
 
 /// Validates optional per-box weights on an [`super::ImageEntry`] before exporting or packing.
 pub(crate) fn validate_entry_weights(entry: &super::ImageEntry) -> Result<()> {
-    let Some(ws) = entry.weights.as_deref() else {
-        return Ok(());
-    };
+    let Some(ws) = entry.weights.as_deref() else { return Ok(()) };
     let shown = crate::paths::shown(&entry.image);
     if ws.len() != entry.boxes.len() {
-        return Err(DataError::Config(format!(
-            "cannot export {shown}: {} boxes but {} soft weights",
-            entry.boxes.len(),
-            ws.len()
-        )));
+        bail_cfg!("cannot export {shown}: {} boxes but {} soft weights", entry.boxes.len(), ws.len());
     }
     for (i, &w) in ws.iter().enumerate() {
-        if !(w.is_finite() && w > 0.0 && w <= 1.0) {
-            return Err(DataError::Config(format!(
-                "cannot export {shown}: box #{i} soft weight must be finite in (0.0, 1.0], got {w}"
-            )));
+        if !is_valid_score(w) {
+            bail_cfg!("cannot export {shown}: box #{i} soft weight must be finite in (0.0, 1.0], got {w}");
         }
     }
     Ok(())
@@ -94,14 +88,13 @@ impl SoftScoresSidecar {
         if !path.is_file() {
             return Ok(None);
         }
-        let bytes = crate::guard::check(&path)
-            .and_then(|_| std::fs::read(&path))
-            .map_err(|e| DataError::io(&path, e))?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            DataError::Format(format!("{}: file is not valid UTF-8 text", crate::paths::shown(&path)))
-        })?;
-        let text = super::labels::strip_bom(text);
+        guard_io(&path)?;
+        let bytes = std::fs::read(&path).map_err(|e| DataError::io(&path, e))?;
         let shown = crate::paths::shown(&path);
+        let text = super::labels::strip_bom(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| DataError::Format(format!("{shown}: file is not valid UTF-8 text")))?,
+        );
         let (mut by_rel, mut by_name) = (HashMap::new(), HashMap::new());
         for (idx, raw) in text.lines().enumerate() {
             let line = raw.trim();
@@ -114,19 +107,17 @@ impl SoftScoresSidecar {
             })?;
             let key = normalize_key(&row.file);
             if key.is_empty() {
-                return Err(DataError::Format(format!("{shown}:{line_no}: empty `file` field")));
+                bail_fmt!("{shown}:{line_no}: empty `file` field");
             }
-            let mut scores = Vec::with_capacity(row.scores.len());
-            for (bi, &v) in row.scores.iter().enumerate() {
-                let ctx = format!("{shown}:{line_no} ({} box #{bi})", row.file);
-                scores.push(validate_score(v, &ctx)?);
-            }
+            let scores = row
+                .scores
+                .iter()
+                .enumerate()
+                .map(|(bi, &v)| validate_score(v, &format!("{shown}:{line_no} ({} box #{bi})", row.file)))
+                .collect::<Result<Vec<_>>>()?;
             let map = if key.contains('/') { &mut by_rel } else { &mut by_name };
             if map.insert(key, scores).is_some() {
-                return Err(DataError::Format(format!(
-                    "{shown}:{line_no}: duplicate soft_scores entry for {:?}",
-                    row.file
-                )));
+                bail_fmt!("{shown}:{line_no}: duplicate soft_scores entry for {:?}", row.file);
             }
         }
         Ok(Some(Self { path, by_rel, by_name, ambiguous_names: HashSet::new() }))
@@ -149,35 +140,26 @@ impl SoftScoresSidecar {
         let mut found: Option<(String, &'a [f32])> = None;
         let mut record = |key: String, scores: &'a [f32]| -> Result<()> {
             if let Some((prev_key, _)) = &found {
-                return Err(DataError::Format(format!(
+                bail_fmt!(
                     "{}: ambiguous soft_scores keys {prev_key:?} and {key:?} both match {}",
                     crate::paths::shown(&self.path),
                     crate::paths::shown(image),
-                )));
+                );
             }
             found = Some((key, scores));
             Ok(())
         };
         if !self.by_rel.is_empty() {
-            let lex_img = crate::paths::lexical(image);
-            let lex_root = crate::paths::lexical(root);
-            let rel = lex_img.strip_prefix(&lex_root).ok().map(PathBuf::from).or_else(|| {
-                let norm_img = crate::paths::normalize(image);
-                let norm_root = crate::paths::normalize(root);
-                norm_img.strip_prefix(&norm_root).ok().map(PathBuf::from)
-            });
-            if let Some(rel_path) = rel {
+            let strip =
+                |norm: fn(&Path) -> PathBuf| norm(image).strip_prefix(norm(root)).ok().map(PathBuf::from);
+            if let Some(rel_path) = strip(crate::paths::lexical).or_else(|| strip(crate::paths::normalize)) {
                 let rel_str = normalize_key(&crate::paths::lexical(&rel_path).to_string_lossy());
-                if rel_str.contains('/')
-                    && let Some(s) = self.by_rel.get(&rel_str)
-                {
-                    record(rel_str.clone(), s.as_slice())?;
-                }
-                if let Some(rest) = rel_str.strip_prefix("images/")
-                    && rest.contains('/')
-                    && let Some(s) = self.by_rel.get(rest)
-                {
-                    record(rest.to_string(), s.as_slice())?;
+                for cand in [Some(rel_str.as_str()), rel_str.strip_prefix("images/")].into_iter().flatten() {
+                    if cand.contains('/')
+                        && let Some(s) = self.by_rel.get(cand)
+                    {
+                        record(cand.to_string(), s.as_slice())?;
+                    }
                 }
             }
         }
@@ -186,11 +168,11 @@ impl SoftScoresSidecar {
             && let Some(s) = self.by_name.get(name)
         {
             if self.ambiguous_names.contains(name) {
-                return Err(DataError::Format(format!(
+                bail_fmt!(
                     "{}: basename key {name:?} is ambiguous for {} (multiple images share this filename; use relative paths)",
                     crate::paths::shown(&self.path),
                     crate::paths::shown(image),
-                )));
+                );
             }
             record(name.to_string(), s.as_slice())?;
         }
@@ -211,13 +193,13 @@ impl SoftScoresSidecar {
             return Ok(None);
         };
         if scores.len() != raw_lines {
-            return Err(DataError::Format(format!(
+            bail_fmt!(
                 "{}: soft score count ({}) does not match label count ({raw_lines}) for {} (label {})",
                 crate::paths::shown(&self.path),
                 scores.len(),
                 crate::paths::shown(image),
                 crate::paths::shown(label),
-            )));
+            );
         }
         let dropped_len = dropped_indices.len();
         if scores.is_empty() || dropped_len == raw_lines {
@@ -245,13 +227,17 @@ mod tests {
 
     #[test]
     fn normalize_key_and_lookup_preserve_significant_whitespace() {
-        assert_eq!(normalize_key(" a.png"), " a.png");
-        assert_eq!(normalize_key("a.png "), "a.png ");
-        assert_eq!(normalize_key("./ a.png"), " a.png");
-        assert_eq!(normalize_key(r"images\train\ a.png"), "images/train/ a.png");
-        assert_eq!(normalize_key(""), "");
-        assert_eq!(normalize_key("."), "");
-        assert_eq!(normalize_key("./"), "");
+        for (raw, want) in [
+            (" a.png", " a.png"),
+            ("a.png ", "a.png "),
+            ("./ a.png", " a.png"),
+            (r"images\train\ a.png", "images/train/ a.png"),
+            ("", ""),
+            (".", ""),
+            ("./", ""),
+        ] {
+            assert_eq!(normalize_key(raw), want);
+        }
 
         let sc = SoftScoresSidecar {
             path: PathBuf::from("soft_scores.jsonl"),
@@ -264,8 +250,12 @@ mod tests {
             ambiguous_names: HashSet::new(),
         };
         let root = Path::new("ds");
-        assert_eq!(sc.lookup(Path::new("ds/images/train/ a.png"), root).unwrap(), Some([0.33].as_slice()));
-        assert_eq!(sc.lookup(Path::new("ds/images/train/a.png "), root).unwrap(), Some([0.44].as_slice()));
-        assert_eq!(sc.lookup(Path::new("ds/images/train/a.png"), root).unwrap(), Some([0.88].as_slice()));
+        for (p, want) in [
+            ("ds/images/train/ a.png", 0.33),
+            ("ds/images/train/a.png ", 0.44),
+            ("ds/images/train/a.png", 0.88),
+        ] {
+            assert_eq!(sc.lookup(Path::new(p), root).unwrap(), Some([want].as_slice()));
+        }
     }
 }

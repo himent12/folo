@@ -6,6 +6,7 @@ use crate::ram_cache::{RAM_CACHE_SHARE, RESERVED, Reservation, available_memory,
 use crate::simd::planar::rgb_to_planar_f32_scale;
 use crate::world::augment::{ResizeMode, resize_frame};
 use crate::world::dataset::{EpisodeTransitions, WorldDataset};
+use crate::world::{bail_cfg, bail_fmt, checked_rgb_bytes};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
@@ -94,18 +95,14 @@ fn cache_bytes_with_mode(
         .fold(0u64, u64::saturating_add)
 }
 
-fn cache_bytes(ds: &dyn WorldDataset, size: [u32; 2], include_transitions: bool) -> u64 {
-    cache_bytes_with_mode(ds, size, include_transitions, false)
-}
-
 /// Computes the exact RAM reservation needed to cache every episode (frames + transitions) at `size`.
 pub fn world_ram_cache_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
-    cache_bytes(ds, size, true)
+    cache_bytes_with_mode(ds, size, true, false)
 }
 
 /// Computes the exact RAM reservation needed to cache only resized RGB24 frames of `ds` at `size`.
 pub fn world_ram_cache_frame_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
-    cache_bytes(ds, size, false)
+    cache_bytes_with_mode(ds, size, false, false)
 }
 
 /// Resized per-episode contiguous RGB24 cache bound to one [`WorldDataset`] and sharing the crate's
@@ -151,10 +148,7 @@ impl WorldRamCache {
         preserve_source_res: bool,
     ) -> Result<Self> {
         if size[0] == 0 || size[1] == 0 {
-            return Err(DataError::Config(format!(
-                "world RAM cache size must be non-zero, got {}x{}",
-                size[0], size[1]
-            )));
+            bail_cfg!("world RAM cache size must be non-zero, got {}x{}", size[0], size[1]);
         }
         let need = cache_bytes_with_mode(ds.as_ref(), size, cache_transitions, preserve_source_res);
         let free = available_memory();
@@ -216,21 +210,18 @@ impl WorldRamCache {
     /// parallel while per-episode single-flight locks avoid duplicate decoding, and uses AVX2
     /// planar deinterleaving on `x86_64` (bit-exact IEEE-754 `v as f32 * (1.0 / 255.0)`).
     pub fn fill_chw_01_batch(&self, coords: &[(usize, usize)], out: &mut [f32]) -> Result<()> {
-        let hw = (self.size[0] as usize)
-            .checked_mul(self.size[1] as usize)
-            .ok_or_else(|| DataError::Config("world RAM cache batch pixel count overflow".into()))?;
-        let frame_floats = hw
-            .checked_mul(3)
+        let frame_floats = checked_rgb_bytes(self.size[0], self.size[1])
             .ok_or_else(|| DataError::Config("world RAM cache batch float count overflow".into()))?;
+        let hw = frame_floats / 3;
         let expected = coords
             .len()
             .checked_mul(frame_floats)
             .ok_or_else(|| DataError::Config("world RAM cache batch buffer size overflow".into()))?;
         if out.len() != expected {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "WorldRamCache::fill_chw_01_batch output buffer length {} != expected {expected}",
                 out.len()
-            )));
+            );
         }
         if coords.is_empty() {
             return Ok(());
@@ -249,10 +240,7 @@ impl WorldRamCache {
                 .zip(coords.par_iter())
                 .try_for_each(|(dst, &coord)| crate::par::serial(|| fill_one(coord, dst)))
         } else {
-            for (dst, &coord) in out.chunks_mut(frame_floats).zip(coords.iter()) {
-                fill_one(coord, dst)?;
-            }
-            Ok(())
+            out.chunks_mut(frame_floats).zip(coords).try_for_each(|(dst, &coord)| fill_one(coord, dst))
         }
     }
 
@@ -287,87 +275,69 @@ fn build_cached_episode(
     cache_transitions: bool,
     preserve_source_res: bool,
 ) -> Result<CachedEpisode> {
-    let n = ds.episode_len(ep);
-    let orig_size = ds.episode_resolution(ep);
-    if preserve_source_res {
-        let est_frame = (orig_size[0] as usize)
-            .checked_mul(orig_size[1] as usize)
-            .and_then(|p| p.checked_mul(3))
-            .unwrap_or(0);
-        let mut rgb24 = Vec::with_capacity(n.saturating_mul(est_frame));
-        let mut frame_orig_sizes = Vec::with_capacity(n);
-        let mut spans = Vec::with_capacity(n);
-        for f in 0..n {
-            let off = rgb24.len();
-            if orig_size[0] > 0
-                && orig_size[1] > 0
-                && let Some(raw) = ds.get_raw_rgb24(ep, f)
-                && raw.len() == est_frame
-            {
-                rgb24.extend_from_slice(raw);
-                frame_orig_sizes.push(orig_size);
-                spans.push((off, raw.len()));
-                continue;
-            }
-            let img = ds.get_frame(ep, f)?;
-            let dims = [img.width, img.height];
-            let expected = (img.width as usize)
-                .checked_mul(img.height as usize)
-                .and_then(|p| p.checked_mul(3))
-                .ok_or_else(|| DataError::Config("cached source frame size overflow".into()))?;
-            if img.data.len() != expected {
-                return Err(DataError::Format(format!(
-                    "world RAM cache source frame ({ep}, {f}) RGB buffer length {} != expected {expected}",
-                    img.data.len()
-                )));
-            }
-            rgb24.extend_from_slice(&img.data);
-            frame_orig_sizes.push(dims);
-            spans.push((off, expected));
-        }
-        rgb24.shrink_to_fit();
-        let transitions = if cache_transitions { Some(ds.get_transitions(ep)?) } else { None };
-        return Ok(CachedEpisode {
-            rgb24,
-            frame_bytes: 0,
-            source_frames: Some(spans),
-            orig_size,
-            frame_orig_sizes,
-            transitions,
-        });
-    }
-    let frame_bytes = (size[0] as usize)
-        .checked_mul(size[1] as usize)
-        .and_then(|p| p.checked_mul(3))
-        .ok_or_else(|| DataError::Config("cached episode frame size overflow".into()))?;
-    let total = n
-        .checked_mul(frame_bytes)
-        .ok_or_else(|| DataError::Config("cached episode pixel buffer overflow".into()))?;
-    let mut rgb24 = Vec::with_capacity(total);
+    let (n, orig_size) = (ds.episode_len(ep), ds.episode_resolution(ep));
     let mut frame_orig_sizes = Vec::with_capacity(n);
+    let uniform_bytes = if preserve_source_res {
+        0
+    } else {
+        checked_rgb_bytes(size[0], size[1])
+            .ok_or_else(|| DataError::Config("cached episode frame size overflow".into()))?
+    };
+    let cap = if preserve_source_res {
+        n.saturating_mul(checked_rgb_bytes(orig_size[0], orig_size[1]).unwrap_or(0))
+    } else {
+        n.checked_mul(uniform_bytes)
+            .ok_or_else(|| DataError::Config("cached episode pixel buffer overflow".into()))?
+    };
+    let (mut rgb24, mut spans) =
+        (Vec::with_capacity(cap), preserve_source_res.then(|| Vec::with_capacity(n)));
+    let raw_target = if preserve_source_res {
+        (orig_size[0] > 0 && orig_size[1] > 0)
+            .then(|| checked_rgb_bytes(orig_size[0], orig_size[1]))
+            .flatten()
+    } else {
+        (orig_size == size).then_some(uniform_bytes)
+    };
     for f in 0..n {
-        if orig_size == size
+        let off = rgb24.len();
+        if let Some(need) = raw_target
             && let Some(raw) = ds.get_raw_rgb24(ep, f)
-            && raw.len() == frame_bytes
+            && raw.len() == need
         {
             rgb24.extend_from_slice(raw);
             frame_orig_sizes.push(orig_size);
+            if let Some(ref mut sp) = spans {
+                sp.push((off, raw.len()));
+            }
             continue;
         }
         let img = ds.get_frame(ep, f)?;
         frame_orig_sizes.push([img.width, img.height]);
-        let resized = resize_frame(&img, size, mode);
-        if resized.data.len() != frame_bytes {
-            return Err(DataError::Format(format!(
-                "world RAM cache frame ({ep}, {f}) RGB buffer length {} != expected {frame_bytes}",
-                resized.data.len()
-            )));
+        let (out_img, expected, ctx) = if preserve_source_res {
+            let need = checked_rgb_bytes(img.width, img.height)
+                .ok_or_else(|| DataError::Config("cached source frame size overflow".into()))?;
+            (img, need, "world RAM cache source frame")
+        } else {
+            (resize_frame(&img, size, mode), uniform_bytes, "world RAM cache frame")
+        };
+        if out_img.data.len() != expected {
+            bail_fmt!("{ctx} ({ep}, {f}) RGB buffer length {} != expected {expected}", out_img.data.len());
         }
-        rgb24.extend_from_slice(&resized.data);
+        rgb24.extend_from_slice(&out_img.data);
+        if let Some(ref mut sp) = spans {
+            sp.push((off, expected));
+        }
     }
     rgb24.shrink_to_fit();
-    let transitions = if cache_transitions { Some(ds.get_transitions(ep)?) } else { None };
-    Ok(CachedEpisode { rgb24, frame_bytes, source_frames: None, orig_size, frame_orig_sizes, transitions })
+    let transitions = cache_transitions.then(|| ds.get_transitions(ep)).transpose()?;
+    Ok(CachedEpisode {
+        rgb24,
+        frame_bytes: uniform_bytes,
+        source_frames: spans,
+        orig_size,
+        frame_orig_sizes,
+        transitions,
+    })
 }
 
 #[cfg(test)]
@@ -379,33 +349,20 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockWorldDataset {
-        episodes: Vec<Vec<Image>>,
+        split: Split,
         action_space: ActionSpace,
-        fail_transitions: bool,
+        fps: f32,
+        resolution: [u32; 2],
+        has_rewards: bool,
+        has_dones: bool,
+        episodes: Vec<Vec<Image>>,
         reads: AtomicUsize,
     }
 
     impl WorldDataset for MockWorldDataset {
+        crate::world::dataset::impl_world_dataset_meta!(fields);
         fn len(&self) -> usize {
             self.episodes.len()
-        }
-        fn split(&self) -> Split {
-            Split::Train
-        }
-        fn action_space(&self) -> &ActionSpace {
-            &self.action_space
-        }
-        fn fps(&self) -> f32 {
-            15.0
-        }
-        fn resolution(&self) -> [u32; 2] {
-            [4, 4]
-        }
-        fn has_rewards(&self) -> bool {
-            false
-        }
-        fn has_dones(&self) -> bool {
-            false
         }
         fn episode_len(&self, ep: usize) -> usize {
             self.episodes[ep].len()
@@ -414,24 +371,14 @@ mod tests {
             "ep"
         }
         fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-            let f = &self.episodes[ep][0];
-            [f.width, f.height]
+            [self.episodes[ep][0].width, self.episodes[ep][0].height]
         }
         fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(self.episodes[ep][frame].clone())
         }
-        fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> {
-            if self.fail_transitions {
-                return Err(DataError::Format("transitions unreadable".into()));
-            }
-            let steps = self.episodes[ep].len().saturating_sub(1);
-            Ok(EpisodeTransitions {
-                actions_discrete: vec![0; steps],
-                actions_continuous: Vec::new(),
-                rewards: None,
-                dones: None,
-            })
+        fn get_transitions(&self, _ep: usize) -> Result<EpisodeTransitions> {
+            Err(DataError::Format("transitions unreadable".into()))
         }
         fn get_meta_json(&self, _ep: usize) -> Result<Option<String>> {
             Ok(None)
@@ -444,9 +391,13 @@ mod tests {
 
     fn mock_ds(episodes: Vec<Vec<Image>>) -> Arc<MockWorldDataset> {
         Arc::new(MockWorldDataset {
-            episodes,
+            split: Split::Train,
             action_space: ActionSpace::Discrete { names: vec!["a".into(), "b".into()] },
-            fail_transitions: true,
+            fps: 15.0,
+            resolution: [4, 4],
+            has_rewards: false,
+            has_dones: false,
+            episodes,
             reads: AtomicUsize::new(0),
         })
     }
@@ -461,17 +412,18 @@ mod tests {
     #[test]
     fn frame_only_cache_boundaries_errors_and_parallel_single_flight() {
         let ds = mock_ds(sample_episodes());
-
         assert!(WorldRamCache::new_frames(ds.clone(), [0, 4], ResizeMode::Stretch).is_err());
         assert!(WorldRamCache::new_frames(ds.clone(), [4, 0], ResizeMode::Stretch).is_err());
-
-        let full = WorldRamCache::new(ds.clone(), [4, 4], ResizeMode::Stretch).unwrap();
-        assert!(full.with_frame_rgb24(0, 0, |_| ()).is_err());
+        assert!(
+            WorldRamCache::new(ds.clone(), [4, 4], ResizeMode::Stretch)
+                .unwrap()
+                .with_frame_rgb24(0, 0, |_| ())
+                .is_err()
+        );
 
         ds.reads.store(0, Ordering::Relaxed);
         let cache = WorldRamCache::new_frames(ds.clone(), [4, 4], ResizeMode::Stretch).unwrap();
         assert_eq!(cache.size(), [4, 4]);
-
         cache.fill_chw_01_batch(&[], &mut []).unwrap();
         assert!(cache.fill_chw_01_batch(&[(0, 0)], &mut [0.0; 10]).is_err());
         assert!(matches!(cache.with_frame_rgb24(2, 0, |_| ()), Err(DataError::OutOfRange { .. })));
@@ -484,12 +436,17 @@ mod tests {
         cache_par.fill_chw_01_batch(&coords, &mut out).unwrap();
         assert_eq!(ds_par.reads.load(Ordering::Relaxed), 5);
         let base = 4 * 3 * 16;
-        assert_eq!(out[base].to_bits(), (255.0f32 * (1.0 / 255.0)).to_bits());
-        assert_eq!(out[base + 16].to_bits(), 0.0f32.to_bits());
-        assert_eq!(out[base + 32].to_bits(), (128.0f32 * (1.0 / 255.0)).to_bits());
+        assert_eq!(
+            [out[base].to_bits(), out[base + 16].to_bits(), out[base + 32].to_bits()],
+            [(255.0f32 * (1.0 / 255.0)).to_bits(), 0.0f32.to_bits(), (128.0f32 * (1.0 / 255.0)).to_bits()]
+        );
 
-        let bad_ds = mock_ds(vec![vec![Image { width: 4, height: 4, data: vec![0u8; 5] }]]);
-        let bad_cache = WorldRamCache::new_frames(bad_ds, [4, 4], ResizeMode::Stretch).unwrap();
+        let bad_cache = WorldRamCache::new_frames(
+            mock_ds(vec![vec![Image { width: 4, height: 4, data: vec![0u8; 5] }]]),
+            [4, 4],
+            ResizeMode::Stretch,
+        )
+        .unwrap();
         assert!(matches!(bad_cache.with_frame_rgb24(0, 0, |_| ()), Err(DataError::Format(_))));
 
         let mut wide_data = vec![0u8; 8 * 2 * 3];
@@ -517,15 +474,13 @@ mod tests {
                 meta_json: None,
             }],
         });
-        assert!(mixed_ds.get_raw_rgb24(0, 0).is_some());
-        assert!(mixed_ds.get_raw_rgb24(0, 1).is_none(), "mismatched aspect frame must not use raw fast path");
-        let mixed_cache = WorldRamCache::new_frames(mixed_ds, [4, 4], ResizeMode::Stretch).unwrap();
-        mixed_cache
+        assert!(mixed_ds.get_raw_rgb24(0, 0).is_some() && mixed_ds.get_raw_rgb24(0, 1).is_none());
+        WorldRamCache::new_frames(mixed_ds, [4, 4], ResizeMode::Stretch)
+            .unwrap()
             .with_frame_rgb24(0, 1, |rgb| {
                 for y in 0..4 {
-                    let (left, right) = ((y * 4) * 3, (y * 4 + 3) * 3);
-                    assert!(rgb[left] > 200 && rgb[left + 2] < 50, "row {y} left pixel must be red");
-                    assert!(rgb[right + 2] > 200 && rgb[right] < 50, "row {y} right pixel must be blue");
+                    let (l, r) = ((y * 4) * 3, (y * 4 + 3) * 3);
+                    assert!(rgb[l] > 200 && rgb[l + 2] < 50 && rgb[r + 2] > 200 && rgb[r] < 50);
                 }
             })
             .unwrap();

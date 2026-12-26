@@ -23,7 +23,7 @@ impl Element {
 
 /// Parses one XML document into its root [`Element`].
 pub(crate) fn parse_document(input: &str) -> Result<Element, String> {
-    let mut p = Parser::new(input.strip_prefix('\u{feff}').unwrap_or(input));
+    let mut p = Parser::new(super::super::labels::strip_bom(input));
     p.skip_misc(true)?;
     if p.is_eof() {
         return Err(p.err("empty XML document"));
@@ -142,6 +142,14 @@ impl<'a> Parser<'a> {
         self.pos += n;
     }
 
+    fn expect_byte(&mut self, expected: u8, msg: &str) -> Result<(), String> {
+        if self.peek() != Some(expected) {
+            return Err(self.err(msg));
+        }
+        self.advance(1);
+        Ok(())
+    }
+
     fn skip_ws(&mut self) {
         while self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
             self.advance(1);
@@ -247,27 +255,17 @@ impl<'a> Parser<'a> {
                 Some(_) => {
                     let _ = self.parse_name()?;
                     self.skip_ws();
-                    if self.peek() != Some(b'=') {
-                        return Err(self.err("expected '=' after attribute name"));
-                    }
-                    self.advance(1);
+                    self.expect_byte(b'=', "expected '=' after attribute name")?;
                     self.skip_ws();
                     let Some(q @ (b'"' | b'\'')) = self.peek() else {
                         return Err(self.err("expected quoted attribute value"));
                     };
-                    let val_line = self.line;
-                    self.advance(1);
-                    let start = self.pos;
-                    let Some(end) = self.rest().find(q as char) else {
-                        return Err(format!("line {val_line}: unclosed attribute value"));
-                    };
-                    self.advance(end);
-                    let raw_val = &self.src[start..self.pos];
+                    let (raw_val, val_line) =
+                        self.take_until(1, if q == b'"' { "\"" } else { "'" }, "unclosed attribute value")?;
                     if raw_val.contains('<') {
                         return Err(format!("line {val_line}: unescaped '<' inside attribute value"));
                     }
                     let _ = decode_entities(raw_val, val_line)?;
-                    self.advance(1);
                 }
             }
         }
@@ -286,10 +284,7 @@ impl<'a> Parser<'a> {
             self.advance(2);
             return Ok(Element { name, text: String::new(), children: Vec::new() });
         }
-        if self.peek() != Some(b'>') {
-            return Err(self.err(format!("expected '>' to close start tag <{name}>")));
-        }
-        self.advance(1);
+        self.expect_byte(b'>', &format!("expected '>' to close start tag <{name}>"))?;
 
         let (mut text, mut children) = (String::new(), Vec::new());
         loop {
@@ -300,10 +295,7 @@ impl<'a> Parser<'a> {
                 self.advance(2);
                 let close_name = self.parse_name()?;
                 self.skip_ws();
-                if self.peek() != Some(b'>') {
-                    return Err(self.err(format!("expected '>' in closing tag </{close_name}>")));
-                }
-                self.advance(1);
+                self.expect_byte(b'>', &format!("expected '>' in closing tag </{close_name}>"))?;
                 if close_name != name {
                     return Err(self.err(format!(
                         "mismatched closing tag </{close_name}>, expected </{name}> (opened on line {open_line})"

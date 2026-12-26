@@ -76,22 +76,25 @@ pub(super) fn fps3d_expert(space: &ActionSpace, info: &StepInfo) -> Action {
                     fwd,
                     dodge_strafe,
                     (cross * 4.5).clamp(-1.0, 1.0),
-                    if in_sights { 1.0 } else { 0.0 },
+                    f32::from(in_sights),
                 ])
             }
-            ActionSpace::Discrete { .. } => Action::Discrete(if imminent_hit && dodge_strafe != 0.0 {
-                if dodge_strafe < 0.0 { 5 } else { 6 }
-            } else if in_sights {
-                7
-            } else if aligned {
-                if cross >= 0.0 { 6 } else { 5 }
-            } else if dodge_strafe != 0.0 {
-                if dodge_strafe < 0.0 { 5 } else { 6 }
-            } else if cross > 0.0 {
-                4
-            } else {
-                3
-            }),
+            ActionSpace::Discrete { .. } => {
+                let strafe = if dodge_strafe < 0.0 { 5 } else { 6 };
+                Action::Discrete(if imminent_hit && dodge_strafe != 0.0 {
+                    strafe
+                } else if in_sights {
+                    7
+                } else if aligned {
+                    if cross >= 0.0 { 6 } else { 5 }
+                } else if dodge_strafe != 0.0 {
+                    strafe
+                } else if cross > 0.0 {
+                    4
+                } else {
+                    3
+                })
+            }
         };
     }
 
@@ -180,28 +183,27 @@ pub(super) fn flight3d_expert(space: &ActionSpace, info: &StepInfo) -> Action {
     } else {
         (0.0, 0.0)
     };
-    match space {
-        ActionSpace::Continuous { .. } => {
-            Action::Continuous(vec![cmd_x, cmd_y, if shootable { 1.0 } else { -1.0 }])
-        }
-        ActionSpace::Discrete { .. } => Action::Discrete(if urgent {
-            if cmd_x.abs() >= cmd_y.abs() {
-                if cmd_x < 0.0 { 1 } else { 2 }
-            } else if cmd_y > 0.0 {
-                3
-            } else {
-                4
-            }
-        } else if shootable && cmd_x.abs() < 0.65 && cmd_y.abs() < 0.65 {
-            5
-        } else if cmd_x.abs() < 0.22 && cmd_y.abs() < 0.22 {
-            if shootable { 5 } else { 0 }
-        } else if cmd_x.abs() >= cmd_y.abs() {
+    let dir_act = || {
+        if cmd_x.abs() >= cmd_y.abs() {
             if cmd_x < 0.0 { 1 } else { 2 }
         } else if cmd_y > 0.0 {
             3
         } else {
             4
+        }
+    };
+    match space {
+        ActionSpace::Continuous { .. } => {
+            Action::Continuous(vec![cmd_x, cmd_y, if shootable { 1.0 } else { -1.0 }])
+        }
+        ActionSpace::Discrete { .. } => Action::Discrete(if urgent {
+            dir_act()
+        } else if shootable && cmd_x.abs() < 0.65 && cmd_y.abs() < 0.65 {
+            5
+        } else if cmd_x.abs() < 0.22 && cmd_y.abs() < 0.22 {
+            if shootable { 5 } else { 0 }
+        } else {
+            dir_act()
         }),
     }
 }

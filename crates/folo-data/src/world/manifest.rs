@@ -3,6 +3,7 @@
 use crate::dataset::Split;
 use crate::error::{DataError, Result};
 use crate::world::types::ActionSpace;
+use crate::world::{bail_fmt, guard_io, strip_bom};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -36,30 +37,17 @@ pub enum FrameCodec {
 impl FrameCodec {
     /// Wire code stored in the `.fep` shard header.
     pub fn to_u32(self) -> u32 {
-        match self {
-            FrameCodec::RawRgb24 => 0,
-            FrameCodec::Png => 1,
-            FrameCodec::Jpeg => 2,
-        }
+        self as u32
     }
 
     /// Parses a wire code from a `.fep` shard header.
     pub fn from_u32(v: u32) -> Option<Self> {
-        match v {
-            0 => Some(FrameCodec::RawRgb24),
-            1 => Some(FrameCodec::Png),
-            2 => Some(FrameCodec::Jpeg),
-            _ => None,
-        }
+        [FrameCodec::RawRgb24, FrameCodec::Png, FrameCodec::Jpeg].get(v as usize).copied()
     }
 
     /// Typical file extension for loose frame storage.
     pub fn extension(self) -> &'static str {
-        match self {
-            FrameCodec::RawRgb24 => "rgb",
-            FrameCodec::Png => "png",
-            FrameCodec::Jpeg => "jpg",
-        }
+        ["rgb", "png", "jpg"][self as usize]
     }
 }
 
@@ -153,9 +141,8 @@ pub struct WorldManifest {
 impl WorldManifest {
     /// Parses a `world.yaml` string and validates every field.
     pub fn from_yaml_str(text: &str) -> Result<Self> {
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let manifest: Self =
-            serde_yaml::from_str(text).map_err(|e| DataError::Format(format!("invalid world.yaml: {e}")))?;
+        let manifest: Self = serde_yaml::from_str(strip_bom(text))
+            .map_err(|e| DataError::Format(format!("invalid world.yaml: {e}")))?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -169,7 +156,7 @@ impl WorldManifest {
 
     /// Reads and validates a `world.yaml` file (honouring [`crate::guard::check`]).
     pub fn read_from(path: &Path) -> Result<Self> {
-        crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
+        guard_io(path)?;
         let text = std::fs::read_to_string(path).map_err(|e| DataError::io(path, e))?;
         Self::from_yaml_str(&text)
     }
@@ -183,27 +170,19 @@ impl WorldManifest {
     /// Validates all manifest fields.
     pub fn validate(&self) -> Result<()> {
         if self.format_version != WORLD_FORMAT_VERSION {
-            let v = self.format_version;
-            return Err(DataError::Format(format!(
-                "unsupported world.yaml format_version {v} (expected {WORLD_FORMAT_VERSION})"
-            )));
+            bail_fmt!(
+                "unsupported world.yaml format_version {} (expected {WORLD_FORMAT_VERSION})",
+                self.format_version
+            );
         }
         if !self.fps.is_finite() || self.fps <= 0.0 {
-            return Err(DataError::Format(format!(
-                "world.yaml fps must be positive and finite, got {}",
-                self.fps
-            )));
+            bail_fmt!("world.yaml fps must be positive and finite, got {}", self.fps);
         }
         if self.resolution[0] == 0 || self.resolution[1] == 0 {
-            return Err(DataError::Format(format!(
-                "world.yaml resolution must be non-zero, got {:?}",
-                self.resolution
-            )));
+            bail_fmt!("world.yaml resolution must be non-zero, got {:?}", self.resolution);
         }
         if self.storage == WorldStorage::Frames && self.codec == FrameCodec::RawRgb24 {
-            return Err(DataError::Format(
-                "loose `frames` storage requires `png` or `jpeg` codec (use `packed` for `raw_rgb24`)".into(),
-            ));
+            bail_fmt!("loose `frames` storage requires `png` or `jpeg` codec (use `packed` for `raw_rgb24`)");
         }
         self.action_space.validate()
     }
@@ -220,7 +199,7 @@ pub struct WorldLocation {
 
 /// Locates a world dataset from a `world.yaml`/`world.yml` path or dataset directory.
 pub fn locate_world(path: &Path) -> Result<WorldLocation> {
-    crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
+    guard_io(path)?;
     if path.is_file() {
         let root = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         crate::unfinished::check(&root)?;
@@ -231,14 +210,11 @@ pub fn locate_world(path: &Path) -> Result<WorldLocation> {
         for name in [WORLD_MANIFEST_FILE, "world.yml"] {
             let candidate = path.join(name);
             if candidate.is_file() {
-                crate::guard::check(&candidate).map_err(|e| DataError::io(&candidate, e))?;
+                guard_io(&candidate)?;
                 return Ok(WorldLocation { root: path.to_path_buf(), manifest: candidate });
             }
         }
-        return Err(DataError::Format(format!(
-            "UNDETECTED: {} does not contain `{WORLD_MANIFEST_FILE}`",
-            crate::paths::shown(path)
-        )));
+        bail_fmt!("UNDETECTED: {} does not contain `{WORLD_MANIFEST_FILE}`", crate::paths::shown(path));
     }
     Err(DataError::io(
         path,

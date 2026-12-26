@@ -11,11 +11,11 @@
 mod render;
 
 use crate::image::Image;
-use crate::rng::Rng;
 use crate::synthetic::math;
 use crate::world::boxes::FrameBox;
 use crate::world::env::{
-    EnvConfig, Environment, clamp_axis, continuous_space, discrete_space, entity, impl_env_common,
+    EnvBase, EnvConfig, Environment, continuous_space, discrete_space, entity, impl_env_common,
+    parse_car_action, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
@@ -74,18 +74,10 @@ pub(super) struct ProjSeg {
     pub(super) seg_idx: usize,
 }
 
-/// Interactive perspective 3D highway / circuit racer environment.
-#[derive(Clone)]
-pub struct Racer3dEnv {
-    pub(super) cfg: EnvConfig,
-    continuous: bool,
-    rng: Rng,
-    step_count: u32,
-    score: f32,
+#[derive(Clone, Default)]
+pub(super) struct RacerState {
     pub(super) hp: u32,
     laps: u32,
-    last_events: u32,
-    done: DoneFlag,
     pub(super) player_x: f32,
     pub(super) player_z: f32,
     prev_player_sx: f32,
@@ -102,62 +94,45 @@ pub struct Racer3dEnv {
     pub(super) boost_pads: Vec<BoostPad>,
 }
 
+/// Interactive perspective 3D highway / circuit racer environment.
+#[derive(Clone)]
+pub struct Racer3dEnv {
+    pub(super) base: EnvBase,
+    continuous: bool,
+    pub(super) s: RacerState,
+}
+
 impl Racer3dEnv {
     /// Creates a new `racer3d` environment (default: 2D continuous `["steer", "throttle"]`; 5-way discrete if `cfg.continuous == Some(false)`).
     pub fn new(cfg: EnvConfig) -> Self {
         let continuous = cfg.continuous.unwrap_or(true);
-        let mut env = Racer3dEnv {
-            cfg,
-            continuous,
-            rng: Rng::new(0),
-            step_count: 0,
-            score: 0.0,
-            hp: INITIAL_HP,
-            laps: 0,
-            last_events: event::NONE,
-            done: DoneFlag::Running,
-            player_x: 0.0,
-            player_z: 0.0,
-            prev_player_sx: 0.0,
-            prev_cp_screen: None,
-            speed: 0.45,
-            last_steer: 0.0,
-            last_throttle: 0.0,
-            sky_offset: 0.0,
-            boost_timer: 0,
-            invuln_cd: 0,
-            hit_flash: 0,
-            segments: Vec::new(),
-            rivals: Vec::new(),
-            boost_pads: Vec::new(),
-        };
+        let mut env = Racer3dEnv { base: EnvBase::new(cfg), continuous, s: RacerState::default() };
         env.reset(0);
         env
     }
 
     fn build_track(&mut self) {
-        let phase_c1 = self.rng.uniform(0.0, TAU);
-        let phase_c2 = self.rng.uniform(0.0, TAU);
-        let phase_h1 = self.rng.uniform(0.0, TAU);
-        let phase_h2 = self.rng.uniform(0.0, TAU);
-        let amp_c1 = self.rng.uniform(0.55, 0.95);
-        let amp_c2 = self.rng.uniform(0.25, 0.55);
-        let amp_h1 = self.rng.uniform(0.9, 1.6);
-        let amp_h2 = self.rng.uniform(0.4, 0.8);
+        let rng = &mut self.base.rng;
+        let (phase_c1, phase_c2, phase_h1, phase_h2) =
+            (rng.uniform(0.0, TAU), rng.uniform(0.0, TAU), rng.uniform(0.0, TAU), rng.uniform(0.0, TAU));
+        let (amp_c1, amp_c2, amp_h1, amp_h2) =
+            (rng.uniform(0.55, 0.95), rng.uniform(0.25, 0.55), rng.uniform(0.9, 1.6), rng.uniform(0.4, 0.8));
 
-        self.segments.clear();
-        self.segments.reserve(ROAD_SEGS);
+        self.s.segments.clear();
+        self.s.segments.reserve(ROAD_SEGS);
         for i in 0..ROAD_SEGS {
             let th = TAU * i as f32 / ROAD_SEGS as f32;
-            let (s1, _) = math::sin_cos(2.0 * th + phase_c1);
-            let (s2, _) = math::sin_cos(3.0 * th + phase_c2);
-            let (h1, _) = math::sin_cos(2.0 * th + phase_h1);
-            let (_, h2) = math::sin_cos(4.0 * th + phase_h2);
-            // Smooth start/finish straight around seg 0.
+            let ((s1, _), (s2, _), (h1, _), (_, h2)) = (
+                math::sin_cos(2.0 * th + phase_c1),
+                math::sin_cos(3.0 * th + phase_c2),
+                math::sin_cos(2.0 * th + phase_h1),
+                math::sin_cos(4.0 * th + phase_h2),
+            );
             let straight_blend = if !(10..=ROAD_SEGS - 10).contains(&i) { 0.25 } else { 1.0 };
-            let curve = (amp_c1 * s1 + amp_c2 * s2) * straight_blend;
-            let elev = amp_h1 * h1 + amp_h2 * h2;
-            self.segments.push(RoadSeg { curve, elev });
+            self.s.segments.push(RoadSeg {
+                curve: (amp_c1 * s1 + amp_c2 * s2) * straight_blend,
+                elev: amp_h1 * h1 + amp_h2 * h2,
+            });
         }
     }
 
@@ -180,21 +155,8 @@ impl Racer3dEnv {
 
     #[inline]
     pub(super) fn player_screen_x(&self) -> f32 {
-        let wf = self.cfg.resolution[0] as f32;
-        wf * 0.5 + self.last_steer * wf * 0.035
-    }
-
-    fn parse_action(&self, action: &Action) -> (f32, f32) {
-        match action {
-            Action::Continuous(v) => (clamp_axis(v, 0), clamp_axis(v, 1)),
-            Action::Discrete(a) => match a {
-                1 => (0.0, 1.0),   // accel
-                2 => (0.0, -0.8),  // brake
-                3 => (-0.85, 0.7), // left
-                4 => (0.85, 0.7),  // right
-                _ => (0.0, 0.0),   // coast
-            },
-        }
+        let wf = self.base.cfg.resolution[0] as f32;
+        wf * 0.5 + self.s.last_steer * wf * 0.035
     }
 }
 
@@ -210,36 +172,19 @@ impl Environment for Racer3dEnv {
     }
 
     fn reset(&mut self, seed: u64) -> StepOut {
-        self.rng = Rng::derive(&[seed, 0x8ACE_83D1]);
-        self.step_count = 0;
-        self.score = 0.0;
-        self.hp = INITIAL_HP;
-        self.laps = 0;
-        self.last_events = event::NONE;
-        self.done = DoneFlag::Running;
-        self.player_x = self.rng.uniform(-0.18, 0.18);
-        self.player_z = 0.0;
-        self.speed = 0.48;
-        self.last_steer = 0.0;
-        self.last_throttle = 0.0;
-        self.prev_player_sx = self.player_screen_x();
-        self.prev_cp_screen = None;
-        self.sky_offset = self.rng.uniform(0.0, 1.0);
-        self.boost_timer = 0;
-        self.invuln_cd = 0;
-        self.hit_flash = 0;
-
+        self.base.reset(seed, 0x8ACE_83D1);
+        let player_x = self.base.rng.uniform(-0.18, 0.18);
+        let sky_offset = self.base.rng.uniform(0.0, 1.0);
+        self.s = RacerState { hp: INITIAL_HP, player_x, speed: 0.48, sky_offset, ..Default::default() };
+        self.s.prev_player_sx = self.player_screen_x();
         self.build_track();
 
-        // Spawn 6 rival cars distributed along the highway across 3 lanes.
         const LANES: [f32; 3] = [-0.62, 0.0, 0.62];
-        self.rivals.clear();
         for i in 0..6usize {
-            let z = (14.0 + i as f32 * 28.0 + self.rng.uniform(-3.0, 3.0)).rem_euclid(ROAD_SEGS as f32);
-            // Put the first rival near center lane so the opening view is immediately lively.
-            let lane = if i == 0 { 0.0 } else { LANES[(i + self.rng.below(3)) % 3] };
-            let speed = self.rng.uniform(0.42, 0.68);
-            self.rivals.push(Rival {
+            let z = (14.0 + i as f32 * 28.0 + self.base.rng.uniform(-3.0, 3.0)).rem_euclid(ROAD_SEGS as f32);
+            let lane = if i == 0 { 0.0 } else { LANES[(i + self.base.rng.below(3)) % 3] };
+            let speed = self.base.rng.uniform(0.42, 0.68);
+            self.s.rivals.push(Rival {
                 id: 10 + i as u32,
                 z,
                 lane_x: lane,
@@ -249,13 +194,10 @@ impl Environment for Racer3dEnv {
                 prev_screen: None,
             });
         }
-
-        // Spawn 5 glowing boost pads along the circuit.
-        self.boost_pads.clear();
         for i in 0..5usize {
-            let seg = (22 + i * 34 + self.rng.below(6)) % ROAD_SEGS;
-            let lane_x = LANES[self.rng.below(LANES.len())];
-            self.boost_pads.push(BoostPad {
+            let seg = (22 + i * 34 + self.base.rng.below(6)) % ROAD_SEGS;
+            let lane_x = LANES[self.base.rng.below(LANES.len())];
+            self.s.boost_pads.push(BoostPad {
                 id: 20 + i as u32,
                 seg,
                 lane_x,
@@ -265,128 +207,106 @@ impl Environment for Racer3dEnv {
             });
         }
 
-        StepOut { frame: self.render(), reward: 0.0, done: DoneFlag::Running, info: self.state_info() }
+        step_out(self, 0.0, DoneFlag::Running)
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.done.is_done() {
-            return StepOut { frame: self.render(), reward: 0.0, done: self.done, info: self.state_info() };
+        if self.base.done.is_done() {
+            return step_out(self, 0.0, self.base.done);
         }
-        self.step_count += 1;
-        // Snapshot prior clamped screen positions unconditionally so re-entries never emit stale spikes.
-        self.prev_player_sx = self.player_screen_x();
+        self.base.step_count += 1;
         let prev_proj = self.project_road();
-        let pz = self.player_z;
-        let (w_f, h_f) = (self.cfg.resolution[0] as f32, self.cfg.resolution[1] as f32);
+        let (w_f, h_f) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let prev_player_sx = self.player_screen_x();
+        let s = &mut self.s;
+        s.prev_player_sx = prev_player_sx;
+        let pz = s.player_z;
         let prev_look = prev_proj[7.min(DRAW_DIST)];
-        self.prev_cp_screen = Some((prev_look.sx.clamp(0.0, w_f), prev_look.sy.clamp(0.0, h_f)));
-        for rv in &mut self.rivals {
+        s.prev_cp_screen = Some((prev_look.sx.clamp(0.0, w_f), prev_look.sy.clamp(0.0, h_f)));
+        for rv in &mut s.rivals {
             rv.prev_screen = Self::project_on_road_at(pz, &prev_proj, rv.z, rv.lane_x)
                 .map(|(sx, sy, _, _, _)| (sx.clamp(0.0, w_f), sy.clamp(0.0, h_f)));
         }
-        for bp in &mut self.boost_pads {
-            bp.prev_screen = if bp.cooldown == 0 {
-                Self::project_on_road_at(pz, &prev_proj, bp.seg as f32, bp.lane_x)
-                    .map(|(sx, sy, _, _, _)| (sx.clamp(0.0, w_f), sy.clamp(0.0, h_f)))
-            } else {
-                None
-            };
+        for bp in &mut s.boost_pads {
+            bp.prev_screen = (bp.cooldown == 0)
+                .then(|| {
+                    Self::project_on_road_at(pz, &prev_proj, bp.seg as f32, bp.lane_x)
+                        .map(|(sx, sy, _, _, _)| (sx.clamp(0.0, w_f), sy.clamp(0.0, h_f)))
+                })
+                .flatten();
         }
 
-        let (steer, throttle) = self.parse_action(action);
-        self.last_steer = steer;
-        self.last_throttle = throttle;
+        let (steer, throttle) = parse_car_action(action, -0.8, 0.7, true);
+        (s.last_steer, s.last_throttle) = (steer, throttle);
 
-        let mut events = event::NONE;
-        let mut reward = 0.0f32;
-        let mut done = DoneFlag::Running;
-
-        self.boost_timer = self.boost_timer.saturating_sub(1);
-        self.invuln_cd = self.invuln_cd.saturating_sub(1);
-        self.hit_flash = self.hit_flash.saturating_sub(1);
-        for bp in &mut self.boost_pads {
+        let (mut events, mut reward, mut done) = (event::NONE, 0.0f32, DoneFlag::Running);
+        s.boost_timer = s.boost_timer.saturating_sub(1);
+        s.invuln_cd = s.invuln_cd.saturating_sub(1);
+        s.hit_flash = s.hit_flash.saturating_sub(1);
+        for bp in &mut s.boost_pads {
             bp.cooldown = bp.cooldown.saturating_sub(1);
         }
 
-        let max_spd = if self.boost_timer > 0 { BOOST_MAX_SPEED } else { BASE_MAX_SPEED };
+        let max_spd = if s.boost_timer > 0 { BOOST_MAX_SPEED } else { BASE_MAX_SPEED };
         let accel = if throttle >= 0.0 { throttle * 0.14 } else { throttle * 0.20 };
-        self.speed = (self.speed + accel).clamp(0.0, max_spd);
-        if self.boost_timer > 0 {
-            self.speed = (self.speed + 0.08).min(BOOST_MAX_SPEED);
+        s.speed = (s.speed + accel).clamp(0.0, max_spd);
+        if s.boost_timer > 0 {
+            s.speed = (s.speed + 0.08).min(BOOST_MAX_SPEED);
         }
 
-        let on_road = self.player_x.abs() <= 1.0;
-        let drag = if on_road { 0.965 } else { 0.87 };
-        self.speed *= drag;
+        let on_road = s.player_x.abs() <= 1.0;
+        s.speed *= if on_road { 0.965 } else { 0.87 };
         if !on_road {
             reward -= 0.04;
             events |= event::WALL_BOUNCE;
         }
 
-        // Steering + OutRun centrifugal curve drift.
-        let cur_seg = (self.player_z.floor() as usize) % ROAD_SEGS;
-        let curve = self.segments[cur_seg].curve;
-        let spd_ratio = (self.speed / BASE_MAX_SPEED).clamp(0.0, 1.5);
-        let prev_px = self.player_x;
+        let cur_seg = (s.player_z.floor() as usize) % ROAD_SEGS;
+        let curve = s.segments[cur_seg].curve;
+        let spd_ratio = (s.speed / BASE_MAX_SPEED).clamp(0.0, 1.5);
+        let prev_px = s.player_x;
         let steer_delta = steer * 0.165 * (0.40 + 0.60 * spd_ratio.min(1.0));
         let drift = -curve * spd_ratio * spd_ratio * 0.115;
-        self.player_x = (self.player_x + steer_delta + drift).clamp(-1.82, 1.82);
+        s.player_x = (s.player_x + steer_delta + drift).clamp(-1.82, 1.82);
+        s.sky_offset = (s.sky_offset + curve * s.speed * 0.012).rem_euclid(1.0);
 
-        // Parallax skyline scroll driven by road curvature and speed.
-        self.sky_offset = (self.sky_offset + curve * self.speed * 0.012).rem_euclid(1.0);
-
-        // Advance forward along circuit and detect lap completion.
-        let prev_z = self.player_z;
-        let raw_next_z = prev_z + self.speed;
+        let prev_z = s.player_z;
+        let raw_next_z = prev_z + s.speed;
         if raw_next_z >= ROAD_SEGS as f32 {
-            self.laps += 1;
-            reward += 3.0;
-            self.score += 3.0;
-            events |= event::GOAL;
+            s.laps += 1;
+            self.base.award(&mut reward, &mut events, 3.0, event::GOAL);
         }
-        self.player_z = raw_next_z.rem_euclid(ROAD_SEGS as f32);
+        s.player_z = raw_next_z.rem_euclid(ROAD_SEGS as f32);
 
         if on_road {
-            let prog = 0.05 * (self.speed / BASE_MAX_SPEED);
-            reward += prog;
-            self.score += prog;
+            self.base.award(&mut reward, &mut events, 0.05 * (s.speed / BASE_MAX_SPEED), event::NONE);
         }
 
-        // Boost pad activation: trigger only on fresh entry or swept crossing while moving; require exit to re-arm.
-        for bp in &mut self.boost_pads {
+        for bp in &mut s.boost_pads {
             let before_dz = Self::signed_dz(prev_z + NEAR_Z, bp.seg as f32);
-            let after_dz = Self::signed_dz(self.player_z + NEAR_Z, bp.seg as f32);
-            let in_pad_z = after_dz.abs() <= 1.05;
-            let in_pad_x = (self.player_x - bp.lane_x).abs() <= 0.42;
-            let in_pad = in_pad_z && in_pad_x;
+            let after_dz = Self::signed_dz(s.player_z + NEAR_Z, bp.seg as f32);
+            let in_pad_x = (s.player_x - bp.lane_x).abs() <= 0.42;
+            let in_pad = after_dz.abs() <= 1.05 && in_pad_x;
             let swept = before_dz > 0.0 && after_dz <= 0.0 && before_dz - after_dz < 6.0 && in_pad_x;
-            if bp.cooldown == 0 && !bp.occupied && self.speed > 0.05 && (in_pad || swept) {
-                bp.cooldown = 20;
-                self.boost_timer = 14;
-                self.speed = (self.speed + 0.42).min(BOOST_MAX_SPEED);
-                reward += 0.6;
-                self.score += 0.6;
-                events |= event::COLLECT;
+            if bp.cooldown == 0 && !bp.occupied && s.speed > 0.05 && (in_pad || swept) {
+                (bp.cooldown, s.boost_timer) = (20, 14);
+                s.speed = (s.speed + 0.42).min(BOOST_MAX_SPEED);
+                self.base.award(&mut reward, &mut events, 0.6, event::COLLECT);
             }
             bp.occupied = in_pad;
         }
 
-        // Advance rival traffic, detect clean overtakes and forward/swept collisions (no ghost hits behind camera).
         const LANES: [f32; 3] = [-0.62, 0.0, 0.62];
-        for rv in &mut self.rivals {
-            let prev_rv_z = rv.z;
-            let prev_rv_x = rv.lane_x;
+        for rv in &mut s.rivals {
+            let (prev_rv_z, prev_rv_x) = (rv.z, rv.lane_x);
             let before_rel = Self::signed_dz(prev_z + NEAR_Z, prev_rv_z);
             rv.z = (rv.z + rv.speed).rem_euclid(ROAD_SEGS as f32);
-            // Smooth occasional lane weaving when far from player.
-            let after_rel = Self::signed_dz(self.player_z + NEAR_Z, rv.z);
-            if after_rel.abs() > 14.0 && self.rng.chance(0.03) {
-                rv.target_lane = LANES[self.rng.below(LANES.len())];
+            let after_rel = Self::signed_dz(s.player_z + NEAR_Z, rv.z);
+            if after_rel.abs() > 14.0 && self.base.rng.chance(0.03) {
+                rv.target_lane = LANES[self.base.rng.below(LANES.len())];
             }
-            let dl = rv.target_lane - rv.lane_x;
-            rv.lane_x += dl.clamp(-0.04, 0.04);
+            rv.lane_x += (rv.target_lane - rv.lane_x).clamp(-0.04, 0.04);
 
-            // Swept longitudinal crossing at the chase-car plane (`player_z + NEAR_Z`) or forward overlap.
             let crossed_fwd = before_rel > 0.0 && after_rel <= 0.0 && before_rel - after_rel < 12.0;
             let crossed_rev = before_rel < 0.0 && after_rel >= 0.0 && after_rel - before_rel < 12.0;
             let crossed = crossed_fwd || crossed_rev;
@@ -394,47 +314,32 @@ impl Environment for Racer3dEnv {
             let lat_gap = if crossed {
                 let denom = (before_rel - after_rel).abs().max(1e-4);
                 let t = (before_rel.abs() / denom).clamp(0.0, 1.0);
-                let px_t = prev_px + (self.player_x - prev_px) * t;
-                let rx_t = prev_rv_x + (rv.lane_x - prev_rv_x) * t;
-                (px_t - rx_t).abs()
+                ((prev_px + (s.player_x - prev_px) * t) - (prev_rv_x + (rv.lane_x - prev_rv_x) * t)).abs()
             } else {
-                (self.player_x - rv.lane_x).abs()
+                (s.player_x - rv.lane_x).abs()
             };
             if (fwd_overlap || crossed) && lat_gap < 0.34 {
-                if self.invuln_cd == 0 && done == DoneFlag::Running {
-                    self.invuln_cd = 6;
-                    self.hit_flash = 3;
-                    self.speed *= 0.32;
-                    self.boost_timer = 0;
-                    // Separate rival cleanly ahead of player and clear prior screen pos so no teleport spike emits.
-                    rv.z = (self.player_z + NEAR_Z + 2.0).rem_euclid(ROAD_SEGS as f32);
+                if s.invuln_cd == 0 && done == DoneFlag::Running {
+                    (s.invuln_cd, s.hit_flash, s.boost_timer) = (6, 3, 0);
+                    s.speed *= 0.32;
+                    rv.z = (s.player_z + NEAR_Z + 2.0).rem_euclid(ROAD_SEGS as f32);
                     rv.prev_screen = None;
-                    self.hp = self.hp.saturating_sub(1);
-                    events |= event::COLLISION;
-                    if self.hp == 0 {
-                        reward -= 2.0;
-                        self.score -= 2.0;
-                        events |= event::MISS;
+                    s.hp = s.hp.saturating_sub(1);
+                    let (pen, ev) = if s.hp == 0 {
                         done = DoneFlag::Terminated;
+                        (-2.0, event::COLLISION | event::MISS)
                     } else {
-                        reward -= 0.8;
-                        self.score -= 0.8;
-                    }
+                        (-0.8, event::COLLISION)
+                    };
+                    self.base.award(&mut reward, &mut events, pen, ev);
                 }
-            } else if done == DoneFlag::Running && crossed_fwd && self.speed > rv.speed {
-                // Clean overtake!
-                reward += 0.8;
-                self.score += 0.8;
-                events |= event::COLLECT;
+            } else if done == DoneFlag::Running && crossed_fwd && s.speed > rv.speed {
+                self.base.award(&mut reward, &mut events, 0.8, event::COLLECT);
             }
         }
 
-        if done == DoneFlag::Running && self.step_count >= self.cfg.max_steps {
-            done = DoneFlag::Truncated;
-        }
-        self.last_events = events;
-        self.done = done;
-        StepOut { frame: self.render(), reward, done, info: self.state_info() }
+        let done = self.base.finish(events, done);
+        step_out(self, reward, done)
     }
 
     fn render(&self) -> Image {
@@ -446,24 +351,25 @@ impl Environment for Racer3dEnv {
     }
 
     fn state_info(&self) -> StepInfo {
-        let (w, h) = (self.cfg.resolution[0] as f32, self.cfg.resolution[1] as f32);
+        let s = &self.s;
+        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
         let proj = self.project_road();
-        let mut entities = Vec::with_capacity(2 + self.rivals.len() + self.boost_pads.len());
+        let mut entities = Vec::with_capacity(2 + s.rivals.len() + s.boost_pads.len());
 
         let player_sx = self.player_screen_x();
         entities.push(entity(
             0,
             "player",
             [player_sx, h * 0.86],
-            [player_sx - self.prev_player_sx, 0.0],
+            [player_sx - s.prev_player_sx, 0.0],
             (w * 0.11).max(3.0),
             PLAYER_RGB,
-            self.hp > 0,
+            s.hp > 0,
         ));
 
         let look = proj[7.min(DRAW_DIST)];
         let (cp_x, cp_y) = (look.sx.clamp(0.0, w), look.sy.clamp(0.0, h));
-        let (cp_vx, cp_vy) = self.prev_cp_screen.map_or((0.0, 0.0), |(px, py)| (cp_x - px, cp_y - py));
+        let (cp_vx, cp_vy) = s.prev_cp_screen.map_or((0.0, 0.0), |(px, py)| (cp_x - px, cp_y - py));
         entities.push(entity(
             1,
             "checkpoint",
@@ -489,12 +395,12 @@ impl Environment for Racer3dEnv {
                 ));
             }
         };
-        for rv in &self.rivals {
+        for rv in &s.rivals {
             push_road(rv.id, "rival", rv.z, rv.lane_x, rv.prev_screen, 0.17, rv.color);
         }
-        for bp in self.boost_pads.iter().filter(|bp| bp.cooldown == 0) {
+        for bp in s.boost_pads.iter().filter(|bp| bp.cooldown == 0) {
             push_road(bp.id, "boost", bp.seg as f32, bp.lane_x, bp.prev_screen, 0.22, BOOST_RGB);
         }
-        StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
+        self.base.step_info(entities)
     }
 }

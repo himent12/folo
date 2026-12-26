@@ -1,10 +1,11 @@
 //! Importer for standard RL/robotics episode exports (`episodes.jsonl`, Gymnasium/Atari/LeRobot layouts).
 
+use crate::dataset::{guarded_is_dir, guarded_is_file};
 use crate::error::{DataError, Result};
 use crate::world::import::align::{align_records_to_frames, align_row_dim_names};
 use crate::world::import::log::{
-    ActionLogMapping, JsonlStepAccum, LogRecord, ParsedLog, lbl_err, parse_action_log, parse_bool_json,
-    parse_done_json, parse_f32_json, parse_f64_json, parse_raw_action_json,
+    ActionLogMapping, JsonlStepAccum, LogRecord, ParsedLog, combine_done_flags, lbl_err, parse_action_log,
+    parse_bool_json, parse_done_json, parse_f32_json, parse_f64_json, parse_raw_action_json,
 };
 use crate::world::import::writer::sanitize_episode_id;
 use crate::world::import::{
@@ -12,6 +13,7 @@ use crate::world::import::{
     find_log_file, import_frames_with_log, load_single_episode_dir,
 };
 use crate::world::types::DoneFlag;
+use crate::world::{bail_fmt, guard_io, strip_bom};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -26,11 +28,11 @@ fn is_single_normal_segment(s: &str) -> bool {
 
 fn resolve_rel_path(primary_base: &Path, root_dir: &Path, rel: &str) -> Result<PathBuf> {
     if rel.is_empty() || rel.contains('\0') {
-        return Err(DataError::Format(format!("invalid path reference {rel:?} in dataset manifest")));
+        bail_fmt!("invalid path reference {rel:?} in dataset manifest");
     }
     let p = Path::new(rel);
     if p.is_absolute() {
-        crate::guard::check(p).map_err(|e| DataError::io(p, e))?;
+        guard_io(p)?;
         return Ok(p.to_path_buf());
     }
     let escape = || {
@@ -121,14 +123,42 @@ fn build_aligned_episode(
     Ok(RawEpisode { id, frame_paths: frames, log, meta_json })
 }
 
+fn build_frame_linked_episode(
+    id: String,
+    mut frames: Vec<PathBuf>,
+    mut log: ParsedLog,
+    trailing_next: Option<PathBuf>,
+    align_ts: bool,
+    meta_json: Option<String>,
+    src_path: &Path,
+) -> Result<RawEpisode> {
+    if align_ts && log.records.iter().all(|r| r.timestamp_s.is_some()) {
+        let mut pairs: Vec<_> = frames.into_iter().zip(log.records).collect();
+        pairs.sort_by(|a, b| a.1.timestamp_s.expect("checked").total_cmp(&b.1.timestamp_s.expect("checked")));
+        (frames, log.records) = pairs.into_iter().unzip();
+    }
+    if let Some(last) = trailing_next {
+        frames.push(last);
+    }
+    if frames.len() < 2 {
+        bail_fmt!(
+            "{} (episode {id}): episode needs at least 2 frames, got {}",
+            crate::paths::shown(src_path),
+            frames.len()
+        );
+    }
+    log.records.truncate(frames.len() - 1);
+    Ok(RawEpisode { id, frame_paths: frames, log, meta_json })
+}
+
 fn parse_episodes_jsonl_file(
     jsonl_path: &Path,
     root_dir: &Path,
     cfg: &WorldImportConfig,
 ) -> Result<Option<Vec<RawEpisode>>> {
-    crate::guard::check(jsonl_path).map_err(|e| DataError::io(jsonl_path, e))?;
+    guard_io(jsonl_path)?;
     let text = std::fs::read_to_string(jsonl_path).map_err(|e| DataError::io(jsonl_path, e))?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = strip_bom(&text);
     let primary_base = crate::paths::parent_dir(jsonl_path);
 
     let mut raws = Vec::new();
@@ -140,19 +170,16 @@ fn parse_episodes_jsonl_file(
             continue;
         }
         let ln = line_idx + 1;
-        let val: Value = serde_json::from_str(line)
-            .map_err(|e| lbl_err(jsonl_path, ln, format!("invalid episodes.jsonl entry: {e}")))?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| lbl_err(jsonl_path, ln, "expected a JSON object per line in episodes.jsonl"))?;
+        let err = |msg: String| lbl_err(jsonl_path, ln, msg);
+        let val: Value =
+            serde_json::from_str(line).map_err(|e| err(format!("invalid episodes.jsonl entry: {e}")))?;
+        let obj =
+            val.as_object().ok_or_else(|| err("expected a JSON object per line in episodes.jsonl".into()))?;
 
         let raw_id = ["episode_id", "id", "episode", "episode_index"]
             .iter()
             .find_map(|&k| obj.get(k))
-            .map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            })
+            .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
             .unwrap_or_default();
         let id = sanitize_episode_id(&raw_id, raws.len());
         let meta_json = ["meta", "metadata", "info"]
@@ -162,41 +189,43 @@ fn parse_episodes_jsonl_file(
             .map(|v| v.to_string());
 
         if let Some(dir_str) = first_str(obj, &["path", "dir", "episode_dir"]) {
-            let ep_dir = resolve_rel_path(primary_base, root_dir, dir_str)?;
-            let mut ep = load_single_episode_dir(&ep_dir, cfg, raws.len())?;
+            let mut ep = load_single_episode_dir(
+                &resolve_rel_path(primary_base, root_dir, dir_str)?,
+                cfg,
+                raws.len(),
+            )?;
             if !raw_id.is_empty() {
                 ep.id = id;
             }
-            if meta_json.is_some() {
-                ep.meta_json = meta_json;
-            }
+            ep.meta_json = meta_json.or(ep.meta_json);
             raws.push(ep);
             continue;
         }
 
-        let frame_paths: Option<Vec<PathBuf>> = if let Some(arr) =
-            get_opt_array(obj, "frames", jsonl_path, ln)?
-        {
-            let mut paths = Vec::with_capacity(arr.len());
-            for (fi, item) in arr.iter().enumerate() {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| lbl_err(jsonl_path, ln, format!("frames[{fi}] must be a path string")))?;
-                paths.push(resolve_rel_path(primary_base, root_dir, s)?);
-            }
-            Some(paths)
-        } else if let Some(fd_val) = obj.get("frames_dir").filter(|v| !v.is_null()) {
-            let fd =
-                fd_val.as_str().ok_or_else(|| lbl_err(jsonl_path, ln, "frames_dir must be a path string"))?;
-            Some(collect_image_files(&resolve_rel_path(primary_base, root_dir, fd)?)?)
-        } else {
-            None
-        };
+        let frame_paths: Option<Vec<PathBuf>> =
+            if let Some(arr) = get_opt_array(obj, "frames", jsonl_path, ln)? {
+                Some(
+                    arr.iter()
+                        .enumerate()
+                        .map(|(fi, item)| {
+                            let s = item
+                                .as_str()
+                                .ok_or_else(|| err(format!("frames[{fi}] must be a path string")))?;
+                            resolve_rel_path(primary_base, root_dir, s)
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            } else if let Some(fd_val) = obj.get("frames_dir").filter(|v| !v.is_null()) {
+                let fd = fd_val.as_str().ok_or_else(|| err("frames_dir must be a path string".into()))?;
+                Some(collect_image_files(&resolve_rel_path(primary_base, root_dir, fd)?)?)
+            } else {
+                None
+            };
 
         if let Some(log_str) = first_str(obj, &["log", "actions_path", "steps_path", "log_path"]) {
             let parsed = parse_action_log(&resolve_rel_path(primary_base, root_dir, log_str)?, &cfg.mapping)?;
             let frames = frame_paths.ok_or_else(|| {
-                lbl_err(jsonl_path, ln, "episode specifies a log file but neither `frames` nor `frames_dir`")
+                err("episode specifies a log file but neither `frames` nor `frames_dir`".into())
             })?;
             raws.push(build_aligned_episode(id, frames, parsed, meta_json, cfg, jsonl_path)?);
             continue;
@@ -222,34 +251,20 @@ fn parse_episodes_jsonl_file(
                         a.2.timestamp_s.expect("checked").total_cmp(&b.2.timestamp_s.expect("checked"))
                     });
                 }
-                let trailing_next = if let Some(nf) = rows.last().and_then(|(_, nf, _)| nf.clone()) {
-                    Some(nf)
-                } else if let Some(lf) = obj.get("last_frame").and_then(Value::as_str) {
-                    Some(resolve_rel_path(primary_base, root_dir, lf)?)
-                } else {
-                    None
+                let trailing_next = match rows.last().and_then(|(_, nf, _)| nf.clone()) {
+                    some @ Some(_) => some,
+                    None => obj
+                        .get("last_frame")
+                        .and_then(Value::as_str)
+                        .map(|lf| resolve_rel_path(primary_base, root_dir, lf))
+                        .transpose()?,
                 };
-                let (mut frames, mut recs): (Vec<_>, Vec<_>) =
-                    rows.into_iter().map(|(fp, _, r)| (fp, r)).unzip();
-                if let Some(last) = trailing_next {
-                    frames.push(last);
-                }
-                if frames.len() < 2 {
-                    return Err(DataError::Format(format!(
-                        "{} (episode {id}): episode needs at least 2 frames, got {}",
-                        crate::paths::shown(jsonl_path),
-                        frames.len()
-                    )));
-                }
-                recs.truncate(frames.len() - 1);
-                RawEpisode { id, frame_paths: frames, log: ParsedLog { records: recs, ..parsed }, meta_json }
+                let (frames, records): (Vec<_>, Vec<_>) = rows.into_iter().map(|(fp, _, r)| (fp, r)).unzip();
+                let log = ParsedLog { records, ..parsed };
+                build_frame_linked_episode(id, frames, log, trailing_next, false, meta_json, jsonl_path)?
             } else {
                 let frames = frame_paths.ok_or_else(|| {
-                    lbl_err(
-                        jsonl_path,
-                        ln,
-                        "episode `steps` requires `frames`, `frames_dir`, or per-step `frame` paths",
-                    )
+                    err("episode `steps` requires `frames`, `frames_dir`, or per-step `frame` paths".into())
                 })?;
                 build_aligned_episode(id, frames, parsed, meta_json, cfg, jsonl_path)?
             };
@@ -258,15 +273,13 @@ fn parse_episodes_jsonl_file(
         }
 
         if let Some(actions_arr) = get_opt_array(obj, "actions", jsonl_path, ln)? {
-            let frames = frame_paths.ok_or_else(|| {
-                lbl_err(jsonl_path, ln, "episode `actions` requires `frames` or `frames_dir`")
-            })?;
-            let rewards_arr = get_opt_array(obj, "rewards", jsonl_path, ln)?;
-            let dones_arr = get_opt_array(obj, "dones", jsonl_path, ln)?;
-            let term_arr = get_opt_array(obj, "terminated", jsonl_path, ln)?;
-            let trunc_arr = get_opt_array(obj, "truncated", jsonl_path, ln)?;
-            let ts_arr = get_opt_array(obj, "timestamps", jsonl_path, ln)?;
-
+            let frames = frame_paths
+                .ok_or_else(|| err("episode `actions` requires `frames` or `frames_dir`".into()))?;
+            let [rewards_arr, dones_arr, term_arr, trunc_arr, ts_arr] =
+                ["rewards", "dones", "terminated", "truncated", "timestamps"]
+                    .map(|k| get_opt_array(obj, k, jsonl_path, ln));
+            let (rewards_arr, dones_arr, term_arr, trunc_arr, ts_arr) =
+                (rewards_arr?, dones_arr?, term_arr?, trunc_arr?, ts_arr?);
             for (field, arr_opt) in [
                 ("rewards", rewards_arr),
                 ("dones", dones_arr),
@@ -277,53 +290,41 @@ fn parse_episodes_jsonl_file(
                 if let Some(arr) = arr_opt
                     && arr.len() != actions_arr.len()
                 {
-                    return Err(lbl_err(
-                        jsonl_path,
-                        ln,
-                        format!(
-                            "{field} array length ({}) must match actions array length ({})",
-                            arr.len(),
-                            actions_arr.len()
-                        ),
-                    ));
+                    return Err(err(format!(
+                        "{field} array length ({}) must match actions array length ({})",
+                        arr.len(),
+                        actions_arr.len()
+                    )));
                 }
             }
 
+            let parse_flag = |arr: Option<&Vec<Value>>, ai: usize, label: &str| -> Result<bool> {
+                arr.map(|a| parse_bool_json(&a[ai]).map_err(|m| err(format!("{label}[{ai}]: {m}"))))
+                    .transpose()
+                    .map(|o| o.unwrap_or(false))
+            };
             let has_rewards = rewards_arr.is_some();
             let has_dones = dones_arr.is_some() || term_arr.is_some() || trunc_arr.is_some();
             let mut dim_names: Option<Vec<String>> = None;
             let mut records = Vec::with_capacity(actions_arr.len());
             for (ai, aval) in actions_arr.iter().enumerate() {
-                let (mut action, inferred) = parse_raw_action_json(aval)
-                    .map_err(|m| lbl_err(jsonl_path, ln, format!("actions[{ai}]: {m}")))?;
+                let (mut action, inferred) =
+                    parse_raw_action_json(aval).map_err(|m| err(format!("actions[{ai}]: {m}")))?;
                 align_row_dim_names(&mut dim_names, &mut action, inferred)
-                    .map_err(|m| lbl_err(jsonl_path, ln, format!("actions[{ai}]: {m}")))?;
+                    .map_err(|m| err(format!("actions[{ai}]: {m}")))?;
                 let reward = rewards_arr
-                    .map(|ra| {
-                        parse_f32_json(&ra[ai], &format!("rewards[{ai}]"))
-                            .map_err(|m| lbl_err(jsonl_path, ln, m))
-                    })
+                    .map(|ra| parse_f32_json(&ra[ai], &format!("rewards[{ai}]")).map_err(err))
                     .transpose()?;
                 let done = if has_dones {
-                    let mut flag = match dones_arr {
-                        Some(da) => parse_done_json(&da[ai])
-                            .map_err(|m| lbl_err(jsonl_path, ln, format!("dones[{ai}]: {m}")))?,
+                    let base = match dones_arr {
+                        Some(da) => parse_done_json(&da[ai]).map_err(|m| err(format!("dones[{ai}]: {m}")))?,
                         None => DoneFlag::Running,
                     };
-                    if let Some(ta) = term_arr
-                        && parse_bool_json(&ta[ai])
-                            .map_err(|m| lbl_err(jsonl_path, ln, format!("terminated[{ai}]: {m}")))?
-                    {
-                        flag = DoneFlag::Terminated;
-                    }
-                    if let Some(tr) = trunc_arr
-                        && parse_bool_json(&tr[ai])
-                            .map_err(|m| lbl_err(jsonl_path, ln, format!("truncated[{ai}]: {m}")))?
-                        && flag == DoneFlag::Running
-                    {
-                        flag = DoneFlag::Truncated;
-                    }
-                    Some(flag)
+                    Some(combine_done_flags(
+                        base,
+                        parse_flag(term_arr, ai, "terminated")?,
+                        parse_flag(trunc_arr, ai, "truncated")?,
+                    ))
                 } else {
                     None
                 };
@@ -331,7 +332,7 @@ fn parse_episodes_jsonl_file(
                     .map(|ta| {
                         parse_f64_json(&ta[ai], &format!("timestamps[{ai}]"))
                             .map(|t| t * cfg.mapping.timestamp_unit.scale_for(None))
-                            .map_err(|m| lbl_err(jsonl_path, ln, m))
+                            .map_err(err)
                     })
                     .transpose()?;
                 records.push(LogRecord {
@@ -351,10 +352,9 @@ fn parse_episodes_jsonl_file(
         if frame_paths.is_some()
             || ["rewards", "dones", "terminated", "truncated"].iter().any(|&k| obj.contains_key(k))
         {
-            return Err(lbl_err(
-                jsonl_path,
-                ln,
-                "episode entry specifies frames or transition fields without `actions`, `steps`, or `log`",
+            return Err(err(
+                "episode entry specifies frames or transition fields without `actions`, `steps`, or `log`"
+                    .into(),
             ));
         }
         first_meta_only.get_or_insert(ln);
@@ -368,10 +368,7 @@ fn parse_episodes_jsonl_file(
         };
     }
     if raws.is_empty() {
-        return Err(DataError::Format(format!(
-            "episodes file {} contains no episode entries",
-            crate::paths::shown(jsonl_path)
-        )));
+        bail_fmt!("episodes file {} contains no episode entries", crate::paths::shown(jsonl_path));
     }
     Ok(Some(raws))
 }
@@ -380,25 +377,21 @@ fn try_import_grouped_flat_log(src_dir: &Path, cfg: &WorldImportConfig) -> Resul
     let log_path = match cfg.log_file.as_deref() {
         Some(p) if !p.is_absolute() => {
             let cand = src_dir.join(p);
-            if crate::guard::check(&cand).is_ok() && cand.is_file() {
-                cand
-            } else {
-                return Ok(None);
-            }
+            if guarded_is_file(&cand) { cand } else { return Ok(None) }
         }
         other => match find_log_file(src_dir, other)? {
             Some(found) => found,
             None => return Ok(None),
         },
     };
-    let parsed = parse_action_log(&log_path, &cfg.mapping)?;
+    let mut parsed = parse_action_log(&log_path, &cfg.mapping)?;
     if !parsed.records.iter().any(|r| r.episode_id.is_some()) {
         return Ok(None);
     }
 
     let (mut order, mut groups): (Vec<String>, HashMap<String, Vec<LogRecord>>) =
         (Vec::new(), HashMap::new());
-    for rec in parsed.records {
+    for rec in std::mem::take(&mut parsed.records) {
         let ep_key = rec.episode_id.clone().ok_or_else(|| {
             DataError::Format(format!(
                 "{}: some rows have episode IDs and others are missing them",
@@ -406,10 +399,10 @@ fn try_import_grouped_flat_log(src_dir: &Path, cfg: &WorldImportConfig) -> Resul
             ))
         })?;
         if !is_single_normal_segment(&ep_key) {
-            return Err(DataError::Format(format!(
+            bail_fmt!(
                 "{}: invalid episode id {ep_key:?} (must be a single path segment without separators or traversal)",
                 crate::paths::shown(&log_path)
-            )));
+            );
         }
         if !groups.contains_key(&ep_key) {
             order.push(ep_key.clone());
@@ -419,47 +412,28 @@ fn try_import_grouped_flat_log(src_dir: &Path, cfg: &WorldImportConfig) -> Resul
 
     if order.iter().any(|k| groups[k].iter().any(|r| r.frame_path.is_some())) {
         if !order.iter().all(|k| groups[k].iter().all(|r| r.frame_path.is_some())) {
-            return Err(DataError::Format(format!(
+            bail_fmt!(
                 "{}: some rows specify frame paths and others are missing them (cannot mix explicit frame paths with positional fallback)",
                 crate::paths::shown(&log_path)
-            )));
+            );
         }
         let mut raws = Vec::with_capacity(order.len());
         for (idx, ep_key) in order.into_iter().enumerate() {
             let recs = groups.remove(&ep_key).expect("present");
             let id = sanitize_episode_id(&ep_key, idx);
-            let mut pairs: Vec<(PathBuf, LogRecord)> = recs
-                .into_iter()
-                .map(|r| {
-                    let fp = resolve_rel_path(src_dir, src_dir, r.frame_path.as_deref().expect("checked"))?;
-                    Ok((fp, r))
-                })
-                .collect::<Result<_>>()?;
-            if cfg.mapping.align_timestamps && pairs.iter().all(|(_, r)| r.timestamp_s.is_some()) {
-                pairs.sort_by(|a, b| {
-                    a.1.timestamp_s.expect("checked").total_cmp(&b.1.timestamp_s.expect("checked"))
-                });
-            }
-            if pairs.len() < 2 {
-                return Err(DataError::Format(format!(
-                    "{} (episode {id}): episode needs at least 2 frames, got {}",
-                    crate::paths::shown(&log_path),
-                    pairs.len()
-                )));
-            }
-            let (frames, mut recs): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-            recs.truncate(frames.len() - 1);
-            raws.push(RawEpisode {
+            let frames = recs
+                .iter()
+                .map(|r| resolve_rel_path(src_dir, src_dir, r.frame_path.as_deref().expect("checked")))
+                .collect::<Result<Vec<_>>>()?;
+            raws.push(build_frame_linked_episode(
                 id,
-                frame_paths: frames,
-                log: ParsedLog {
-                    records: recs,
-                    dim_names: parsed.dim_names.clone(),
-                    has_rewards: parsed.has_rewards,
-                    has_dones: parsed.has_dones,
-                },
-                meta_json: None,
-            });
+                frames,
+                parsed.with_records(recs),
+                None,
+                cfg.mapping.align_timestamps,
+                None,
+                &log_path,
+            )?);
         }
         return Ok(Some(raws));
     }
@@ -474,7 +448,7 @@ fn try_import_grouped_flat_log(src_dir: &Path, cfg: &WorldImportConfig) -> Resul
                 src_dir.join(ep_key),
             ]
             .into_iter()
-            .find(|p| crate::guard::check(p).is_ok() && p.is_dir())
+            .find(|p| guarded_is_dir(p))
         })
         .collect();
     let (all_subdirs, no_subdirs) =
@@ -483,7 +457,7 @@ fn try_import_grouped_flat_log(src_dir: &Path, cfg: &WorldImportConfig) -> Resul
         ["frames", "images"]
             .into_iter()
             .map(|s| src_dir.join(s))
-            .find(|p| crate::guard::check(p).is_ok() && p.is_dir())
+            .find(|p| guarded_is_dir(p))
             .map(|d| collect_image_files(&d))
             .transpose()?
             .unwrap_or_default()
@@ -496,10 +470,10 @@ fn try_import_grouped_flat_log(src_dir: &Path, cfg: &WorldImportConfig) -> Resul
     let use_flat_plus_one =
         no_subdirs && !flat_images.is_empty() && flat_images.len() == total_rows + order.len();
     if !all_subdirs && !use_flat_exact && !use_flat_plus_one {
-        return Err(DataError::Format(format!(
+        bail_fmt!(
             "cannot resolve frame images consistently across episodes in {}",
             crate::paths::shown(src_dir)
-        )));
+        );
     }
 
     let (mut cursor, mut raws) = (0usize, Vec::with_capacity(order.len()));
@@ -514,13 +488,7 @@ fn try_import_grouped_flat_log(src_dir: &Path, cfg: &WorldImportConfig) -> Resul
             cursor = end;
             slice
         };
-        let ep_parsed = ParsedLog {
-            records: recs,
-            dim_names: parsed.dim_names.clone(),
-            has_rewards: parsed.has_rewards,
-            has_dones: parsed.has_dones,
-        };
-        raws.push(build_aligned_episode(id, frames, ep_parsed, None, cfg, &log_path)?);
+        raws.push(build_aligned_episode(id, frames, parsed.with_records(recs), None, cfg, &log_path)?);
     }
     Ok(Some(raws))
 }
@@ -540,7 +508,7 @@ pub fn import_episodes_jsonl(
     cfg: &WorldImportConfig,
 ) -> Result<WorldImportReport> {
     cfg.validate()?;
-    crate::guard::check(src_path).map_err(|e| DataError::io(src_path, e))?;
+    guard_io(src_path)?;
 
     if src_path.is_file() {
         let root_dir = crate::paths::parent_dir(src_path);
@@ -562,8 +530,7 @@ pub fn import_episodes_jsonl(
 
     for rel in ["episodes.jsonl", "meta/episodes.jsonl"] {
         let cand = src_path.join(rel);
-        if crate::guard::check(&cand).is_ok()
-            && cand.is_file()
+        if guarded_is_file(&cand)
             && let Some(raws) = parse_episodes_jsonl_file(&cand, src_path, cfg)?
         {
             return finalize_raw_episodes(raws, out_dir, cfg);

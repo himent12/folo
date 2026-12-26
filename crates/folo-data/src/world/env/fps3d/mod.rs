@@ -11,10 +11,12 @@
 mod render;
 
 use crate::image::Image;
-use crate::rng::Rng;
 use crate::synthetic::math;
 use crate::world::boxes::FrameBox;
-use crate::world::env::{EnvConfig, Environment, continuous_space, discrete_space, entity, impl_env_common};
+use crate::world::env::{
+    EnvBase, EnvConfig, Environment, alloc_next_id, continuous_space, discrete_space, dist2, entity,
+    impl_env_common, step_out,
+};
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
 
@@ -134,16 +136,8 @@ impl SpriteKind {
     }
 }
 
-/// Interactive first-person 3D DDA raycaster environment.
-#[derive(Clone)]
-pub struct Fps3dEnv {
-    pub(super) cfg: EnvConfig,
-    continuous: bool,
-    rng: Rng,
-    step_count: u32,
-    score: f32,
-    last_events: u32,
-    done: DoneFlag,
+#[derive(Clone, Default)]
+pub(super) struct FpsState {
     pub(super) px: f32,
     pub(super) py: f32,
     pvx: f32,
@@ -163,44 +157,25 @@ pub struct Fps3dEnv {
     pub(super) pickups: Vec<Pickup>,
 }
 
+/// Interactive first-person 3D DDA raycaster environment.
+#[derive(Clone)]
+pub struct Fps3dEnv {
+    pub(super) base: EnvBase,
+    continuous: bool,
+    pub(super) s: FpsState,
+}
+
 impl Fps3dEnv {
     /// Creates a new `fps3d` environment (default: 8-way discrete; 4D continuous if `cfg.continuous == Some(true)`).
     pub fn new(cfg: EnvConfig) -> Self {
         let continuous = cfg.continuous.unwrap_or(false);
-        let mut env = Fps3dEnv {
-            cfg,
-            continuous,
-            rng: Rng::new(0),
-            step_count: 0,
-            score: 0.0,
-            last_events: event::NONE,
-            done: DoneFlag::Running,
-            px: 2.5,
-            py: 5.5,
-            pvx: 0.0,
-            pvy: 0.0,
-            yaw: 0.0,
-            prev_aim_x: 3.0,
-            prev_aim_y: 5.5,
-            hp: MAX_HP,
-            ammo: 16,
-            ammo_regen_tick: 0,
-            fire_cd: 0,
-            muzzle_timer: 0,
-            damage_flash: 0,
-            next_entity_id: 30,
-            enemies: Vec::new(),
-            projectiles: Vec::new(),
-            pickups: Vec::new(),
-        };
+        let mut env = Fps3dEnv { base: EnvBase::new(cfg), continuous, s: FpsState::default() };
         env.reset(0);
         env
     }
 
     fn alloc_id(&mut self) -> u32 {
-        let id = self.next_entity_id;
-        self.next_entity_id = self.next_entity_id.checked_add(1).unwrap_or(30);
-        id
+        alloc_next_id(&mut self.s.next_entity_id, 30)
     }
 
     fn collides_wall(x: f32, y: f32, r: f32) -> bool {
@@ -277,15 +252,18 @@ impl Fps3dEnv {
     }
 
     fn parse_action(&self, action: &Action) -> (f32, f32, f32, bool) {
+        const DISC: [(f32, f32, f32, bool); 8] = [
+            (0.0, 0.0, 0.0, false),
+            (1.0, 0.0, 0.0, false),
+            (-1.0, 0.0, 0.0, false),
+            (0.0, 0.0, -1.0, false),
+            (0.0, 0.0, 1.0, false),
+            (0.0, -1.0, 0.0, false),
+            (0.0, 1.0, 0.0, false),
+            (0.0, 0.0, 0.0, true),
+        ];
         match action {
-            Action::Discrete(1) => (1.0, 0.0, 0.0, false),
-            Action::Discrete(2) => (-1.0, 0.0, 0.0, false),
-            Action::Discrete(3) => (0.0, 0.0, -1.0, false),
-            Action::Discrete(4) => (0.0, 0.0, 1.0, false),
-            Action::Discrete(5) => (0.0, -1.0, 0.0, false),
-            Action::Discrete(6) => (0.0, 1.0, 0.0, false),
-            Action::Discrete(7) => (0.0, 0.0, 0.0, true),
-            Action::Discrete(_) => (0.0, 0.0, 0.0, false),
+            Action::Discrete(a) => DISC.get(*a as usize).copied().unwrap_or(DISC[0]),
             Action::Continuous(v) => {
                 let get = |i: usize| v.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
                 (get(0).clamp(-1.0, 1.0), get(1).clamp(-1.0, 1.0), get(2).clamp(-1.0, 1.0), get(3) > 0.25)
@@ -295,20 +273,17 @@ impl Fps3dEnv {
 
     fn sample_open_spot(&mut self, min_dist: f32, existing: &[(f32, f32)]) -> (f32, f32) {
         for _ in 0..80 {
-            let gx = 1 + self.rng.below(MAP_W - 2) as i32;
-            let gy = 1 + self.rng.below(MAP_H - 2) as i32;
+            let gx = 1 + self.base.rng.below(MAP_W - 2) as i32;
+            let gy = 1 + self.base.rng.below(MAP_H - 2) as i32;
             if !is_map_open(gx, gy) {
                 continue;
             }
-            let x = gx as f32 + 0.5 + self.rng.uniform(-0.14, 0.14);
-            let y = gy as f32 + 0.5 + self.rng.uniform(-0.14, 0.14);
-            if Self::collides_wall(x, y, ENEMY_RADIUS + 0.04) {
-                continue;
-            }
-            if (x - self.px) * (x - self.px) + (y - self.py) * (y - self.py) < min_dist * min_dist {
-                continue;
-            }
-            if existing.iter().any(|&(ex, ey)| (x - ex) * (x - ex) + (y - ey) * (y - ey) < 2.2) {
+            let x = gx as f32 + 0.5 + self.base.rng.uniform(-0.14, 0.14);
+            let y = gy as f32 + 0.5 + self.base.rng.uniform(-0.14, 0.14);
+            if Self::collides_wall(x, y, ENEMY_RADIUS + 0.04)
+                || dist2(x, y, self.s.px, self.s.py) < min_dist * min_dist
+                || existing.iter().any(|&(ex, ey)| dist2(x, y, ex, ey) < 2.2)
+            {
                 continue;
             }
             return (x, y);
@@ -317,14 +292,15 @@ impl Fps3dEnv {
     }
 
     pub(super) fn target_in_crosshair(&self) -> Option<usize> {
-        let (sy, cy) = math::sin_cos(self.yaw);
-        let wall_dist = Self::cast_ray_dist(self.px, self.py, cy, sy);
+        let s = &self.s;
+        let (sy, cy) = math::sin_cos(s.yaw);
+        let wall_dist = Self::cast_ray_dist(s.px, s.py, cy, sy);
         let mut best: Option<(usize, f32)> = None;
-        for (i, e) in self.enemies.iter().enumerate() {
+        for (i, e) in s.enemies.iter().enumerate() {
             if e.hp <= 0 {
                 continue;
             }
-            let (dx, dy) = (e.x - self.px, e.y - self.py);
+            let (dx, dy) = (e.x - s.px, e.y - s.py);
             let fwd = dx * cy + dy * sy;
             if fwd <= 0.15 || fwd >= wall_dist + 0.12 {
                 continue;
@@ -333,7 +309,7 @@ impl Fps3dEnv {
             // Aim cone strictly exceeds half a discrete turn step (`0.09` rad) at every distance.
             let hit_half = ENEMY_RADIUS + 0.12 + fwd * 0.105;
             if lat <= hit_half
-                && Self::has_line_of_sight(self.px, self.py, e.x, e.y)
+                && Self::has_line_of_sight(s.px, s.py, e.x, e.y)
                 && best.is_none_or(|(_, bd)| fwd < bd)
             {
                 best = Some((i, fwd));
@@ -364,19 +340,8 @@ impl Environment for Fps3dEnv {
     }
 
     fn reset(&mut self, seed: u64) -> StepOut {
-        self.rng = Rng::derive(&[seed, 0xF953_D001]);
-        self.step_count = 0;
-        self.score = 0.0;
-        self.last_events = event::NONE;
-        self.done = DoneFlag::Running;
-        self.hp = MAX_HP;
-        self.ammo = 16;
-        self.ammo_regen_tick = 0;
-        self.fire_cd = 0;
-        self.muzzle_timer = 0;
-        self.damage_flash = 0;
-        self.next_entity_id = 30;
-        self.projectiles.clear();
+        self.base.reset(seed, 0xF953_D001);
+        self.s = FpsState { hp: MAX_HP, ammo: 16, next_entity_id: 30, ..Default::default() };
 
         const SPAWNS: [(f32, f32, f32); 4] = [
             (2.5, 6.2, 0.0),
@@ -384,154 +349,139 @@ impl Environment for Fps3dEnv {
             (5.5, 2.5, std::f32::consts::FRAC_PI_2),
             (5.5, 9.5, 3.0 * std::f32::consts::FRAC_PI_2),
         ];
-        let sp = SPAWNS[self.rng.below(SPAWNS.len())];
-        self.px = sp.0 + self.rng.uniform(-0.18, 0.18);
-        self.py = sp.1 + self.rng.uniform(-0.18, 0.18);
-        self.pvx = 0.0;
-        self.pvy = 0.0;
-        self.yaw = (sp.2 + self.rng.uniform(-0.22, 0.22)).rem_euclid(TAU);
-        let (sy0, cy0) = math::sin_cos(self.yaw);
-        self.prev_aim_x = self.px + cy0 * 0.5;
-        self.prev_aim_y = self.py + sy0 * 0.5;
+        let sp = SPAWNS[self.base.rng.below(SPAWNS.len())];
+        self.s.px = sp.0 + self.base.rng.uniform(-0.18, 0.18);
+        self.s.py = sp.1 + self.base.rng.uniform(-0.18, 0.18);
+        self.s.yaw = (sp.2 + self.base.rng.uniform(-0.22, 0.22)).rem_euclid(TAU);
+        let (sy0, cy0) = math::sin_cos(self.s.yaw);
+        (self.s.prev_aim_x, self.s.prev_aim_y) = (self.s.px + cy0 * 0.5, self.s.py + sy0 * 0.5);
 
         // Spawn 4 enemies: the first in the player's opening sightline so frame 0 is vivid & action-ready.
-        self.enemies.clear();
         let mut placed: Vec<(f32, f32)> = Vec::new();
-        let (sy, cy) = math::sin_cos(self.yaw);
-        let lead_dist = self.rng.uniform(3.0, 4.2);
-        let (lx, ly) = (self.px + cy * lead_dist, self.py + sy * lead_dist);
+        let (sy, cy) = math::sin_cos(self.s.yaw);
+        let lead_dist = self.base.rng.uniform(3.0, 4.2);
+        let (lx, ly) = (self.s.px + cy * lead_dist, self.s.py + sy * lead_dist);
         let first_pos = if !Self::collides_wall(lx, ly, ENEMY_RADIUS + 0.05)
-            && Self::has_line_of_sight(self.px, self.py, lx, ly)
+            && Self::has_line_of_sight(self.s.px, self.s.py, lx, ly)
         {
             (lx, ly)
         } else {
             self.sample_open_spot(3.0, &placed)
         };
         placed.push(first_pos);
-        let s0 = if self.rng.chance(0.5) { 1.0 } else { -1.0 };
-        let cd0 = 6 + self.rng.below(4) as u32;
-        self.enemies.push(Enemy::new(10, first_pos, cd0, s0));
+        let s0 = if self.base.rng.chance(0.5) { 1.0 } else { -1.0 };
+        let cd0 = 6 + self.base.rng.below(4) as u32;
+        self.s.enemies.push(Enemy::new(10, first_pos, cd0, s0));
         for i in 1..4u32 {
             let pos = self.sample_open_spot(3.2, &placed);
             placed.push(pos);
-            let s = if self.rng.chance(0.5) { 1.0 } else { -1.0 };
-            let cd = 8 + self.rng.below(6) as u32;
-            self.enemies.push(Enemy::new(10 + i, pos, cd, s));
+            let st = if self.base.rng.chance(0.5) { 1.0 } else { -1.0 };
+            let cd = 8 + self.base.rng.below(6) as u32;
+            self.s.enemies.push(Enemy::new(10 + i, pos, cd, st));
         }
 
         // Spawn 2 health pickups and 2 ammo pickups.
-        self.pickups.clear();
         for i in 0..4u32 {
             let pos = self.sample_open_spot(1.8, &placed);
             placed.push(pos);
             let kind = if i % 2 == 0 { PickupKind::Health } else { PickupKind::Ammo };
-            self.pickups.push(Pickup { id: 20 + i, kind, x: pos.0, y: pos.1, active: true });
+            self.s.pickups.push(Pickup { id: 20 + i, kind, x: pos.0, y: pos.1, active: true });
         }
 
-        StepOut { frame: self.render(), reward: 0.0, done: DoneFlag::Running, info: self.state_info() }
+        step_out(self, 0.0, DoneFlag::Running)
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.done.is_done() {
-            return StepOut { frame: self.render(), reward: 0.0, done: self.done, info: self.state_info() };
+        if self.base.done.is_done() {
+            return step_out(self, 0.0, self.base.done);
         }
-        self.step_count += 1;
+        self.base.step_count += 1;
         let (fwd, strafe, turn, want_fire) = self.parse_action(action);
         let (mut events, mut reward, mut done) = (event::NONE, 0.0f32, DoneFlag::Running);
 
         // Rotate and move player with wall sliding, recording true per-step displacement.
-        let (prev_px, prev_py) = (self.px, self.py);
-        let (prev_sy, prev_cy) = math::sin_cos(self.yaw);
-        self.prev_aim_x = prev_px + prev_cy * 0.5;
-        self.prev_aim_y = prev_py + prev_sy * 0.5;
-        self.yaw = (self.yaw + turn * TURN_STEP).rem_euclid(TAU);
-        let (sy, cy) = math::sin_cos(self.yaw);
+        let (prev_px, prev_py) = (self.s.px, self.s.py);
+        let (prev_sy, prev_cy) = math::sin_cos(self.s.yaw);
+        (self.s.prev_aim_x, self.s.prev_aim_y) = (prev_px + prev_cy * 0.5, prev_py + prev_sy * 0.5);
+        self.s.yaw = (self.s.yaw + turn * TURN_STEP).rem_euclid(TAU);
+        let (sy, cy) = math::sin_cos(self.s.yaw);
         let (nx, ny, bumped) = Self::try_move(
-            self.px,
-            self.py,
+            self.s.px,
+            self.s.py,
             cy * fwd * 0.22 - sy * strafe * 0.18,
             sy * fwd * 0.22 + cy * strafe * 0.18,
             PLAYER_RADIUS,
         );
-        self.px = nx;
-        self.py = ny;
-        self.pvx = self.px - prev_px;
-        self.pvy = self.py - prev_py;
+        (self.s.px, self.s.py, self.s.pvx, self.s.pvy) = (nx, ny, nx - prev_px, ny - prev_py);
         if bumped {
             events |= event::WALL_BOUNCE;
         }
 
         // Timers & passive ammo trickle so player is never permanently soft-locked.
-        self.fire_cd = self.fire_cd.saturating_sub(1);
-        self.muzzle_timer = self.muzzle_timer.saturating_sub(1);
-        self.damage_flash = self.damage_flash.saturating_sub(1);
-        self.ammo_regen_tick += 1;
-        if self.ammo_regen_tick >= 8 {
-            self.ammo_regen_tick = 0;
-            if self.ammo < MAX_AMMO {
-                self.ammo += 1;
+        self.s.fire_cd = self.s.fire_cd.saturating_sub(1);
+        self.s.muzzle_timer = self.s.muzzle_timer.saturating_sub(1);
+        self.s.damage_flash = self.s.damage_flash.saturating_sub(1);
+        self.s.ammo_regen_tick += 1;
+        if self.s.ammo_regen_tick >= 8 {
+            self.s.ammo_regen_tick = 0;
+            if self.s.ammo < MAX_AMMO {
+                self.s.ammo += 1;
             }
         }
 
         // Player hitscan blaster fire (1-step cooldown between shots).
-        if want_fire && self.fire_cd == 0 && self.ammo > 0 {
-            self.ammo -= 1;
-            self.fire_cd = 2;
-            self.muzzle_timer = 2;
+        if want_fire && self.s.fire_cd == 0 && self.s.ammo > 0 {
+            self.s.ammo -= 1;
+            (self.s.fire_cd, self.s.muzzle_timer) = (2, 2);
             if let Some(ei) = self.target_in_crosshair() {
-                self.enemies[ei].hp -= 1;
-                self.enemies[ei].flash = 3;
-                if self.enemies[ei].hp <= 0 {
-                    reward += 2.0;
-                    self.score += 2.0;
-                    events |= event::BRICK_BREAK | event::COLLECT;
+                self.s.enemies[ei].hp -= 1;
+                self.s.enemies[ei].flash = 3;
+                let (dr, ev) = if self.s.enemies[ei].hp <= 0 {
+                    (2.0, event::BRICK_BREAK | event::COLLECT)
                 } else {
-                    reward += 0.5;
-                    self.score += 0.5;
-                    events |= event::COLLISION;
-                }
+                    (0.5, event::COLLISION)
+                };
+                self.base.award(&mut reward, &mut events, dr, ev);
             }
         }
 
         // Collect nearby pickups.
-        let pick_r2 = (PLAYER_RADIUS + PICKUP_RADIUS + 0.12) * (PLAYER_RADIUS + PICKUP_RADIUS + 0.12);
-        for p in &mut self.pickups {
-            if !p.active || (self.px - p.x) * (self.px - p.x) + (self.py - p.y) * (self.py - p.y) > pick_r2 {
+        let (px, py) = (self.s.px, self.s.py);
+        let pick_r2 = (PLAYER_RADIUS + PICKUP_RADIUS + 0.12).powi(2);
+        for p in &mut self.s.pickups {
+            if !p.active || dist2(px, py, p.x, p.y) > pick_r2 {
                 continue;
             }
-            match p.kind {
-                PickupKind::Health if self.hp < MAX_HP => {
-                    self.hp = (self.hp + 35).min(MAX_HP);
-                    p.active = false;
-                    reward += 0.4;
-                    self.score += 0.4;
-                    events |= event::COLLECT;
+            let picked = match p.kind {
+                PickupKind::Health if self.s.hp < MAX_HP => {
+                    self.s.hp = (self.s.hp + 35).min(MAX_HP);
+                    true
                 }
-                PickupKind::Ammo if self.ammo < MAX_AMMO => {
-                    self.ammo = (self.ammo + 8).min(MAX_AMMO);
-                    p.active = false;
-                    reward += 0.4;
-                    self.score += 0.4;
-                    events |= event::COLLECT;
+                PickupKind::Ammo if self.s.ammo < MAX_AMMO => {
+                    self.s.ammo = (self.s.ammo + 8).min(MAX_AMMO);
+                    true
                 }
-                _ => {}
+                _ => false,
+            };
+            if picked {
+                p.active = false;
+                self.base.award(&mut reward, &mut events, 0.4, event::COLLECT);
             }
         }
 
         // Update enemies: advance/strafe, fire plasma orbs, apply contact damage.
         let mut spawned: Vec<(f32, f32, f32, f32)> = Vec::new();
-        for e in &mut self.enemies {
+        for e in &mut self.s.enemies {
             if e.hp <= 0 {
-                e.vx = 0.0;
-                e.vy = 0.0;
+                (e.vx, e.vy) = (0.0, 0.0);
                 continue;
             }
             e.flash = e.flash.saturating_sub(1);
             e.contact_cd = e.contact_cd.saturating_sub(1);
-            let (dx, dy) = (self.px - e.x, self.py - e.y);
+            let (dx, dy) = (px - e.x, py - e.y);
             let d = (dx * dx + dy * dy).sqrt().max(1e-4);
             let (ux, uy) = (dx / d, dy / d);
-            let los = Self::has_line_of_sight(e.x, e.y, self.px, self.py);
+            let los = Self::has_line_of_sight(e.x, e.y, px, py);
             let (prev_x, prev_y) = (e.x, e.y);
             let (wdx, wdy) = if los {
                 let app = if d > 2.0 {
@@ -547,37 +497,31 @@ impl Environment for Fps3dEnv {
                 (ux * 0.055 - uy * 0.03 * e.strafe_sign, uy * 0.055 + ux * 0.03 * e.strafe_sign)
             };
             let (enx, eny, hit_w) = Self::try_move(e.x, e.y, wdx, wdy, ENEMY_RADIUS);
-            e.x = enx;
-            e.y = eny;
-            e.vx = e.x - prev_x;
-            e.vy = e.y - prev_y;
+            (e.x, e.y, e.vx, e.vy) = (enx, eny, enx - prev_x, eny - prev_y);
             if hit_w {
                 e.strafe_sign = -e.strafe_sign;
             }
-            if self.hp > 0 && d < PLAYER_RADIUS + ENEMY_RADIUS + 0.14 && e.contact_cd == 0 {
-                self.hp = (self.hp - 20).max(0);
-                self.damage_flash = 3;
-                e.contact_cd = 6;
-                reward -= 0.5;
-                self.score -= 0.5;
-                events |= event::COLLISION;
+            if self.s.hp > 0 && d < PLAYER_RADIUS + ENEMY_RADIUS + 0.14 && e.contact_cd == 0 {
+                self.s.hp = (self.s.hp - 20).max(0);
+                (self.s.damage_flash, e.contact_cd) = (3, 6);
+                self.base.award(&mut reward, &mut events, -0.5, event::COLLISION);
             }
             if e.fire_cd > 0 {
                 e.fire_cd -= 1;
-            } else if los && d < 8.5 && self.projectiles.len() + spawned.len() < 6 {
+            } else if los && d < 8.5 && self.s.projectiles.len() + spawned.len() < 6 {
                 spawned.push((e.x + ux * 0.32, e.y + uy * 0.32, ux * 0.24, uy * 0.24));
-                e.fire_cd = 12 + self.rng.below(6) as u32;
+                e.fire_cd = 12 + self.base.rng.below(6) as u32;
             }
         }
         for (x, y, vx, vy) in spawned {
             let id = self.alloc_id();
-            self.projectiles.push(Projectile { id, x, y, vx, vy });
+            self.s.projectiles.push(Projectile { id, x, y, vx, vy });
         }
 
         // Advance enemy plasma projectiles with swept segment hit check against player.
-        let mut kept = Vec::with_capacity(self.projectiles.len());
+        let mut kept = Vec::with_capacity(self.s.projectiles.len());
         let hit_r2 = (PLAYER_RADIUS + PROJ_RADIUS) * (PLAYER_RADIUS + PROJ_RADIUS);
-        for mut pr in self.projectiles.drain(..) {
+        for mut pr in self.s.projectiles.drain(..) {
             let (prev_x, prev_y) = (pr.x, pr.y);
             pr.x += pr.vx;
             pr.y += pr.vy;
@@ -586,36 +530,27 @@ impl Environment for Fps3dEnv {
             }
             let (sdx, sdy) = (pr.x - prev_x, pr.y - prev_y);
             let slen2 = (sdx * sdx + sdy * sdy).max(1e-6);
-            let t = (((self.px - prev_x) * sdx + (self.py - prev_y) * sdy) / slen2).clamp(0.0, 1.0);
+            let t = (((px - prev_x) * sdx + (py - prev_y) * sdy) / slen2).clamp(0.0, 1.0);
             let (cx, cy) = (prev_x + sdx * t, prev_y + sdy * t);
-            if self.hp > 0 && (cx - self.px) * (cx - self.px) + (cy - self.py) * (cy - self.py) <= hit_r2 {
-                self.hp = (self.hp - 15).max(0);
-                self.damage_flash = 3;
-                reward -= 0.5;
-                self.score -= 0.5;
-                events |= event::COLLISION;
+            if self.s.hp > 0 && dist2(cx, cy, px, py) <= hit_r2 {
+                self.s.hp = (self.s.hp - 15).max(0);
+                self.s.damage_flash = 3;
+                self.base.award(&mut reward, &mut events, -0.5, event::COLLISION);
             } else {
                 kept.push(pr);
             }
         }
-        self.projectiles = kept;
+        self.s.projectiles = kept;
 
-        if self.hp <= 0 {
-            reward -= 2.0;
-            self.score -= 2.0;
-            events |= event::MISS;
+        if self.s.hp <= 0 {
+            self.base.award(&mut reward, &mut events, -2.0, event::MISS);
             done = DoneFlag::Terminated;
-        } else if self.enemies.iter().all(|e| e.hp <= 0) {
-            reward += 3.0;
-            self.score += 3.0;
-            events |= event::GOAL;
+        } else if self.s.enemies.iter().all(|e| e.hp <= 0) {
+            self.base.award(&mut reward, &mut events, 3.0, event::GOAL);
             done = DoneFlag::Terminated;
-        } else if self.step_count >= self.cfg.max_steps {
-            done = DoneFlag::Truncated;
         }
-        self.last_events = events;
-        self.done = done;
-        StepOut { frame: self.render(), reward, done, info: self.state_info() }
+        let done = self.base.finish(events, done);
+        step_out(self, reward, done)
     }
 
     fn render(&self) -> Image {
@@ -627,52 +562,52 @@ impl Environment for Fps3dEnv {
     }
 
     fn state_info(&self) -> StepInfo {
-        let s = self.cfg.resolution[0].min(self.cfg.resolution[1]) as f32 / MAP_W as f32;
-        let (sin_y, cos_y) = math::sin_cos(self.yaw);
-        let (aim_x, aim_y) = (self.px + cos_y * 0.5, self.py + sin_y * 0.5);
-        let mut entities =
-            Vec::with_capacity(2 + self.enemies.len() + self.projectiles.len() + self.pickups.len());
+        let s = &self.s;
+        let sc = self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32 / MAP_W as f32;
+        let (sin_y, cos_y) = math::sin_cos(s.yaw);
+        let (aim_x, aim_y) = (s.px + cos_y * 0.5, s.py + sin_y * 0.5);
+        let mut entities = Vec::with_capacity(2 + s.enemies.len() + s.projectiles.len() + s.pickups.len());
         entities.push(entity(
             0,
             "player",
-            [self.px * s, self.py * s],
-            [self.pvx * s, self.pvy * s],
-            PLAYER_RADIUS * s,
+            [s.px * sc, s.py * sc],
+            [s.pvx * sc, s.pvy * sc],
+            PLAYER_RADIUS * sc,
             PLAYER_RGB,
-            self.hp > 0,
+            s.hp > 0,
         ));
         entities.push(entity(
             1,
             "aim",
-            [aim_x * s, aim_y * s],
-            [(aim_x - self.prev_aim_x) * s, (aim_y - self.prev_aim_y) * s],
+            [aim_x * sc, aim_y * sc],
+            [(aim_x - s.prev_aim_x) * sc, (aim_y - s.prev_aim_y) * sc],
             1.0,
             PLAYER_RGB,
-            self.hp > 0,
+            s.hp > 0,
         ));
-        for e in &self.enemies {
+        for e in &s.enemies {
             entities.push(entity(
                 e.id,
                 "enemy",
-                [e.x * s, e.y * s],
-                [e.vx * s, e.vy * s],
-                ENEMY_RADIUS * s,
+                [e.x * sc, e.y * sc],
+                [e.vx * sc, e.vy * sc],
+                ENEMY_RADIUS * sc,
                 ENEMY_RGB,
                 e.hp > 0,
             ));
         }
-        for pr in &self.projectiles {
+        for pr in &s.projectiles {
             entities.push(entity(
                 pr.id,
                 "enemy_projectile",
-                [pr.x * s, pr.y * s],
-                [pr.vx * s, pr.vy * s],
-                PROJ_RADIUS * s,
+                [pr.x * sc, pr.y * sc],
+                [pr.vx * sc, pr.vy * sc],
+                PROJ_RADIUS * sc,
                 PROJ_RGB,
                 true,
             ));
         }
-        for pk in &self.pickups {
+        for pk in &s.pickups {
             let (kind, col) = if pk.kind == PickupKind::Health {
                 ("health_pickup", HEALTH_RGB)
             } else {
@@ -681,13 +616,13 @@ impl Environment for Fps3dEnv {
             entities.push(entity(
                 pk.id,
                 kind,
-                [pk.x * s, pk.y * s],
+                [pk.x * sc, pk.y * sc],
                 [0.0, 0.0],
-                PICKUP_RADIUS * s,
+                PICKUP_RADIUS * sc,
                 col,
                 pk.active,
             ));
         }
-        StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
+        self.base.step_info(entities)
     }
 }
