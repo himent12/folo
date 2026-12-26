@@ -294,7 +294,8 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
 3. **Add entry.** A model of the server, an agent, or a file of predictions from anywhere else (Studio parses and
    validates external prediction files off the UI thread in a Web Worker, transferring bounded upload parts on demand
    so large files stay responsive, falling back to UI-thread parsing when a worker is unavailable or its transport
-   fails). The **leaderboard** ranks entries by total score out of 100. Both apps show each of the five axes on
+   fails). A queued entry is waiting to start. For a model, the speed result shows which device ran it.
+   The **leaderboard** ranks entries by total score out of 100. Both apps show each of the five axes on
    a scale of 0 to 1. The interval belongs to mAP50–95. On phones, Studio shows mAP50–95 and its 95% interval
    below each scored entry when available. Desktop puts them together in a column. Focus the information
    button by **Leaderboard** to read the axis names. An overlap warns you to take small accuracy differences
