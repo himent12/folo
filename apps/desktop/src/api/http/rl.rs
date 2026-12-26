@@ -1,100 +1,19 @@
-//! HTTP + SSE client methods for `/api/rl/*` (agents, base models, agent-generated environments,
-//! preview renders, RL training runs, live SSE progress events, metrics, and trained policies).
+//! Stream termination and wire tests for the RL routes.
 
-use crate::api::*;
+use crate::api::RlEvent;
 
-use super::{HttpBackend, IMAGE_LIMIT, seg};
-
-impl HttpBackend {
-    pub(super) fn rl_agents_impl(&self) -> ApiResult<Vec<LabelAgent>> {
-        self.get::<LabelAgentList>("/rl/agents").map(|l| l.agents)
-    }
-
-    pub(super) fn rl_base_models_impl(&self) -> ApiResult<Vec<RlBaseModel>> {
-        self.get::<RlBaseModelList>("/rl/base-models").map(|l| l.models)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn register_rl_base_model_impl(&self, req: &RegisterRlBaseModel) -> ApiResult<RlBaseModel> {
-        self.post("/rl/base-models", req)
-    }
-
-    pub(super) fn rl_envs_impl(&self) -> ApiResult<Vec<RlEnv>> {
-        self.get::<RlEnvList>("/rl/envs").map(|l| l.envs)
-    }
-
-    pub(super) fn generate_rl_envs_impl(
-        &self,
-        req: &GenerateRlEnvsRequest,
-    ) -> ApiResult<GenerateRlEnvsResponse> {
-        self.post_slow("/rl/envs/generate", req)
-    }
-
-    pub(super) fn delete_rl_env_impl(&self, id: &str) -> ApiResult<()> {
-        self.delete(&format!("/rl/envs/{}", seg(id)))
-    }
-
-    pub(super) fn rl_env_preview_impl(&self, id: &str, seed: u64) -> ApiResult<Vec<u8>> {
-        self.get_bytes(&format!("/rl/envs/{}/preview?seed={seed}", seg(id)), IMAGE_LIMIT)
-    }
-
-    pub(super) fn rl_runs_impl(&self) -> ApiResult<Vec<RlRun>> {
-        self.get::<RlRunList>("/rl/runs").map(|l| l.runs)
-    }
-
-    pub(super) fn create_rl_run_impl(&self, cfg: &RlRunConfig) -> ApiResult<RlRun> {
-        self.post("/rl/runs", cfg)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn rl_run_impl(&self, id: &str) -> ApiResult<RlRun> {
-        self.get(&format!("/rl/runs/{}", seg(id)))
-    }
-
-    pub(super) fn stop_rl_run_impl(&self, id: &str) -> ApiResult<RlRun> {
-        self.post_empty(&format!("/rl/runs/{}/stop", seg(id)))
-    }
-
-    pub(super) fn delete_rl_run_impl(&self, id: &str) -> ApiResult<()> {
-        self.delete(&format!("/rl/runs/{}", seg(id)))
-    }
-
-    pub(super) fn rl_run_metrics_impl(&self, id: &str) -> ApiResult<RlRunMetrics> {
-        self.get(&format!("/rl/runs/{}/metrics", seg(id)))
-    }
-
-    pub(super) fn rl_run_events_impl(&self, id: &str) -> ApiResult<RlSubscription> {
-        self.sse_stream(&format!("/rl/runs/{}/events", seg(id)), RlEvent::from_sse, |ev| {
-            matches!(ev, RlEvent::Done(_) | RlEvent::Failed(_) | RlEvent::Stopped)
-                || matches!(ev, RlEvent::Status(s) if !s.status.is_active())
-        })
-    }
-
-    pub(super) fn rl_policies_impl(&self) -> ApiResult<Vec<RlPolicy>> {
-        self.get::<RlPolicyList>("/rl/policies").map(|l| l.policies)
-    }
-
-    pub(super) fn delete_rl_policy_impl(&self, id: &str) -> ApiResult<()> {
-        self.delete(&format!("/rl/policies/{}", seg(id)))
-    }
+pub(super) fn is_final(ev: &RlEvent) -> bool {
+    matches!(ev, RlEvent::Done(_) | RlEvent::Failed(_) | RlEvent::Stopped)
+        || matches!(ev, RlEvent::Status(s) if !s.status.is_active())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{assert_req_line, canned_server, http_resp, json};
-    use super::*;
-
-    fn png_resp(body: &[u8]) -> Vec<u8> {
-        [
-            format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            )
-            .as_bytes(),
-            body,
-        ]
-        .concat()
-    }
+    use super::super::{
+        HttpBackend,
+        tests::{assert_req_line, canned_server, http_resp, json, png_resp},
+    };
+    use crate::api::*;
 
     #[test]
     fn rl_http_endpoints_hit_their_paths_and_decode() {

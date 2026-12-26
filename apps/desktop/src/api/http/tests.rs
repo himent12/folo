@@ -75,13 +75,25 @@ pub(super) fn canned_server(responses: Vec<Vec<u8>>) -> (String, Receiver<String
     (format!("http://{addr}"), rx)
 }
 
-pub(super) fn http_resp(status: &str, headers: &str, body: &str) -> Vec<u8> {
-    format!("HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
-        .into_bytes()
+pub(super) fn http_resp(status: &str, headers: &str, body: impl AsRef<[u8]>) -> Vec<u8> {
+    let body = body.as_ref();
+    let mut response =
+        format!("HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n", body.len())
+            .into_bytes();
+    response.extend_from_slice(body);
+    response
 }
 
 pub(super) fn json(status: &str, body: &str) -> Vec<u8> {
     http_resp(status, "content-type: application/json\r\n", body)
+}
+
+pub(super) fn png_resp(body: &[u8]) -> Vec<u8> {
+    http_resp("200 OK", "content-type: image/png\r\n", body)
+}
+
+pub(super) fn req_body_json(raw: String) -> serde_json::Value {
+    serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 
 pub(super) fn assert_req(rx: &Receiver<String>, prefix: &str) {
@@ -108,7 +120,7 @@ fn preemption_retries_are_only_sent_when_creating_a_supported_cloud_run() {
     let read = |path: &str| {
         let request = rx.recv().unwrap();
         assert!(request.starts_with(&format!("POST /api/{path} ")));
-        serde_json::from_str::<serde_json::Value>(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+        req_body_json(request)
     };
     let mut config = run.config;
     config.compute = None;
@@ -143,6 +155,30 @@ fn cloud_retry_status_comes_from_run_detail_and_preserves_zero() {
 fn path_segments_are_encoded() {
     assert_eq!(seg("ds_8f2c"), "ds_8f2c");
     assert_eq!(seg("a b/c"), "a%20b%2Fc");
+}
+
+#[test]
+fn image_routes_escape_segments_and_keep_queries_separate() {
+    let png = b"\x89PNG\r\n\x1a\nencoded";
+    let mut responses = vec![json("200 OK", r#"{"total":0,"episodes":[]}"#)];
+    responses.extend(std::iter::repeat_n(png_resp(png), 5));
+    let (url, reqs) = canned_server(responses);
+    let api = HttpBackend::new(&url);
+    assert_eq!(api.world_episodes("a/b", None, 3, 5).unwrap().total, 0);
+    assert_req_line(&reqs, "GET /api/world/datasets/a%2Fb/episodes?offset=3&limit=5 HTTP/1.1");
+    let check = |result: ApiResult<ImageData>, line| {
+        assert!(matches!(result.unwrap(), ImageData::Encoded(bytes) if bytes == png));
+        assert_req_line(&reqs, line);
+    };
+    check(api.world_session_frame("s/1", "k?"), "GET /api/world/sessions/s%2F1/frames/k%3F HTTP/1.1");
+    check(api.image("d", "a b", None), "GET /api/datasets/d/images/a%20b HTTP/1.1");
+    check(api.label_image("j", "a#b", Some(96)), "GET /api/label/jobs/j/images/a%23b?thumb=96 HTTP/1.1");
+    check(
+        api.bench_image("b", "i", Some(("a&b", 2)), Some(64)),
+        "GET /api/bench/benchmarks/b/images/i?condition=a%26b&severity=2&thumb=64 HTTP/1.1",
+    );
+    assert_eq!(api.rl_env_preview("r/1", 42).unwrap(), png);
+    assert_req_line(&reqs, "GET /api/rl/envs/r%2F1/preview?seed=42 HTTP/1.1");
 }
 
 #[test]
@@ -768,7 +804,7 @@ fn http_create_generated_bench_posts_exact_generated_source_schema() {
     );
     let raw = reqs.recv().unwrap();
     assert!(raw.starts_with("POST /api/bench/benchmarks "), "{raw}");
-    let v: serde_json::Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let v = req_body_json(raw);
     assert_eq!(
         (
             &v["name"],
@@ -819,8 +855,7 @@ fn prediction_options_match_between_dataset_and_file_requests() {
         api.predict(&req).unwrap();
         let request = requests.recv().unwrap();
         assert!(request.starts_with("POST /api/predict "));
-        let body: serde_json::Value =
-            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let body = req_body_json(request);
         assert_eq!(body.get("preset").and_then(|v| v.as_str()), Some("balanced"));
         assert!(body.get("iou").is_none(), "preset default should omit iou override");
         api.predict(&PredictRequest {
@@ -869,7 +904,7 @@ fn profile_model_posts_budget_and_override_to_profile_route() {
         .unwrap();
     let req = requests.recv().unwrap();
     assert!(req.starts_with("POST /api/models/m_1/profile "));
-    let body: serde_json::Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let body = req_body_json(req);
     assert_eq!(body["budget_ms"], 16.7);
     assert_eq!(body["override_preset"], "fast");
     assert_eq!(
