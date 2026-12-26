@@ -16,15 +16,26 @@ use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
 use super::mjpeg::is_truncated_jpeg;
-use super::track::step_tracker;
-use super::video::{CancelSlot, resolve_ffmpeg_bin};
+use super::video::CancelSlot;
 use super::video_writer::VideoWriter;
-use super::{
-    PredictSession, annotate_frame, finalize_done_record, format_boxes_json, image_line, run_batch,
-    save_annotated_image, timing_obj,
-};
+use super::{PredictSession, finalize_done_record, format_boxes_json, image_line, save_frame, timing_obj};
 
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
+
+/// Shared HTTP read and video probe timeout.
+pub(super) fn stream_timeout() -> Duration {
+    let ms = std::env::var("FOLO_STREAM_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(15_000);
+    Duration::from_millis(ms)
+}
+
+/// Read a positive per-frame size cap, ignoring invalid overrides.
+pub(super) fn frame_byte_limit(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|s| s.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default)
+}
 
 /// Payload delivered by a [`FrameSource`].
 pub(super) enum RawFrameData {
@@ -288,34 +299,21 @@ pub(super) fn run_stream_with_stop(
     let (mut frames_processed, mut source_frames_seen, mut failed, mut boxes) =
         (0usize, 0usize, 0usize, 0usize);
     let mut clip_index = 0u64;
-    let mut fourth = 0usize;
-    let mut chosen = [0usize; 3];
-    let mut canvases = folo_vision::val::CanvasCounts::new();
     let mut track_counter = BoundedTrackCounter::default();
-    let (mut first, mut sum, t_all) = (None::<[f64; 4]>, [0f64; 4], Instant::now());
-    let mut stop_reason = "eof";
+    let t_all = Instant::now();
     let mut stopped_early = false;
-    let mut video_writer = args.save_video.as_ref().map(|p| {
-        VideoWriter::new(p.clone(), resolve_ffmpeg_bin(args.ffmpeg.as_deref()), 30.0 / vid_stride as f64)
-    });
+    let mut video_writer = VideoWriter::from_args(args);
 
     'sources: for (src_idx, (_, open)) in sources.into_iter().enumerate() {
         if let Some(limit) = max_frames
             && frames_processed >= limit
         {
-            stop_reason = "max_frames";
-            break 'sources;
-        }
-        if stop.load(Ordering::Relaxed) {
-            stopped_early = true;
-            stop_reason = "interrupted";
             break 'sources;
         }
         let reader = match InterruptibleReader::open(open, &stop)? {
             OpenOutcome::Ready(r) => r,
             OpenOutcome::Interrupted => {
                 stopped_early = true;
-                stop_reason = "interrupted";
                 break 'sources;
             }
         };
@@ -340,11 +338,6 @@ pub(super) fn run_stream_with_stop(
             let target_batch = batch_size.min(remaining_budget);
 
             while imgs.len() < target_batch && !source_eof {
-                if stop.load(Ordering::Relaxed) {
-                    stopped_early = true;
-                    stop_reason = "interrupted";
-                    break;
-                }
                 let skip = !local_source_frame.is_multiple_of(vid_stride);
                 let raw = match reader.next(skip, &stop) {
                     Ok(NextOutcome::Frame(f)) => f,
@@ -354,7 +347,6 @@ pub(super) fn run_stream_with_stop(
                     }
                     Ok(NextOutcome::Interrupted) => {
                         stopped_early = true;
-                        stop_reason = "interrupted";
                         break;
                     }
                     Err(e) => {
@@ -406,61 +398,15 @@ pub(super) fn run_stream_with_stop(
                         metas.push(meta);
                     }
                     Err(msg) => {
-                        if !imgs.is_empty() {
-                            // Flush earlier valid frames in this micro-batch before reporting this frame's error.
-                            pending_decode_err = Some((raw.source, raw.source_frame, msg));
-                            break;
-                        }
-                        failed += 1;
-                        emit(&json!({
-                            "event": "error",
-                            "source": raw.source,
-                            "source_frame": raw.source_frame,
-                            "error": { "code": "image_decode_failed", "message": msg },
-                        }))?;
-                        if !out.json {
-                            out.human(format!("{}#{}: {msg}", raw.source, raw.source_frame));
-                        }
+                        // Emit this error after earlier valid frames, before reading any more input.
+                        pending_decode_err = Some((raw.source, raw.source_frame, msg));
+                        break;
                     }
                 }
             }
 
-            if imgs.is_empty() {
-                if stopped_early {
-                    break 'sources;
-                }
-                if let Some(limit) = max_frames
-                    && frames_processed >= limit
-                {
-                    stop_reason = "max_frames";
-                    break 'sources;
-                }
-                if source_eof {
-                    break;
-                }
-                continue;
-            }
-
-            let mut batch_out = run_batch(
-                &session.predictor,
-                &imgs,
-                args,
-                session.resolved.refine_edges,
-                session.pyramid,
-                &session.predict_opts,
-                &mut fourth,
-                &mut chosen,
-                &mut canvases,
-            )
-            .map_err(eng)?;
-
-            for ((((mut img, meta), mut p), second), canvas) in imgs
-                .drain(..)
-                .zip(metas.drain(..))
-                .zip(batch_out.preds.drain(..))
-                .zip(batch_out.seconds.drain(..))
-                .zip(batch_out.canvases.drain(..))
-            {
+            let predictions = session.run_batch(&imgs).map_err(eng)?;
+            for ((mut img, meta), (mut p, view)) in imgs.drain(..).zip(metas.drain(..)).zip(predictions) {
                 if meta.reset && frames_processed > 0 {
                     if let Some(trk) = session.tracker.as_mut() {
                         trk.reset();
@@ -468,49 +414,26 @@ pub(super) fn run_stream_with_stop(
                     track_counter.reset_clip();
                     clip_index += 1;
                 }
-                p.timing.preprocess_ms += meta.decode_ms;
-                p.timing.total_ms += meta.decode_ms;
-
-                let tracks = session.tracker.as_mut().map(|trk| {
-                    let t_trk = Instant::now();
-                    let active = step_tracker(trk, &p.detections, session.cal_gate.as_ref());
-                    let trk_ms = t_trk.elapsed().as_secs_f64() * 1e3;
-                    p.timing.postprocess_ms += trk_ms;
-                    p.timing.total_ms += trk_ms;
-                    track_counter.record(trk.frame_id(), trk.config().track_buffer, &active);
-                    active
+                let tracks = session.track_frame(&mut p, meta.decode_ms, |trk, active| {
+                    track_counter.record(trk.frame_id(), trk.config().track_buffer, active);
                 });
-
                 let ti = p.timing;
-                let parts = [ti.preprocess_ms, ti.inference_ms, ti.postprocess_ms, ti.total_ms];
-                if first.is_none() {
-                    first = Some(parts);
-                } else {
-                    for (s, v) in sum.iter_mut().zip(parts) {
-                        *s += v;
-                    }
-                }
                 boxes += tracks.as_ref().map_or(p.detections.len(), Vec::len);
 
                 let frame_num = frames_processed;
                 frames_processed += 1;
 
-                if args.save.is_some() || video_writer.is_some() {
-                    annotate_frame(&mut img, tracks.as_deref(), &p.detections);
-                }
-                let saved = args
-                    .save
-                    .as_deref()
-                    .map(|dir| {
-                        let dst = dir.join(format!("frame_{frame_num:06}.png"));
-                        save_annotated_image(&img, &dst, ImageFormat::Png)
-                    })
-                    .transpose()?;
-                if let Some(writer) = video_writer.as_mut() {
-                    writer.write_frame(&img)?;
-                }
+                let dst = args.save.as_ref().map(|dir| dir.join(format!("frame_{frame_num:06}.png")));
+                let saved = save_frame(
+                    &mut img,
+                    tracks.as_deref(),
+                    &p.detections,
+                    dst.as_deref().map(|p| (p, ImageFormat::Png)),
+                    video_writer.as_mut(),
+                )?;
 
-                let (boxes_json, count, summary) = format_boxes_json(&p, tracks.as_deref(), &session.classes);
+                let (boxes_json, count, summary) =
+                    format_boxes_json(&p, tracks.as_deref(), session.predictor.classes());
                 let mut rec = json!({
                     "event": "prediction",
                     "frame": frame_num,
@@ -524,14 +447,9 @@ pub(super) fn run_stream_with_stop(
                     "timing": ti.to_api(),
                     "device": session.device,
                     "dtype": session.precision,
-                    "saved": saved.as_ref().map(record_path),
+                    "saved": saved.map(record_path),
                 });
-                if let Some(side) = second {
-                    rec["second_imgsz"] = json!(side);
-                }
-                if let Some(size) = canvas {
-                    rec["selected_canvas"] = json!(size);
-                }
+                view.record(&mut rec);
                 if tracks.is_some() {
                     rec["frame_index"] = json!(frame_num);
                     if args.reset_tags || multi_source {
@@ -567,7 +485,6 @@ pub(super) fn run_stream_with_stop(
             if let Some(limit) = max_frames
                 && frames_processed >= limit
             {
-                stop_reason = "max_frames";
                 break 'sources;
             }
             if source_eof && carry_over.is_none() {
@@ -576,11 +493,15 @@ pub(super) fn run_stream_with_stop(
         }
     }
 
+    let stop_reason = if stopped_early {
+        "interrupted"
+    } else if max_frames.is_some_and(|limit| frames_processed >= limit) {
+        "max_frames"
+    } else {
+        "eof"
+    };
     let saved_video = video_writer.map(VideoWriter::finish).transpose()?.flatten();
-    if frames_processed == 1 {
-        sum = first.unwrap_or_default();
-    }
-    let n = frames_processed.saturating_sub(1).max(1) as f64;
+    let mean = session.timing.mean(frames_processed);
     let elapsed_secs = t_all.elapsed().as_secs_f64();
     let fps = if elapsed_secs > 0.0 && frames_processed > 0 {
         ((frames_processed as f64 / elapsed_secs) * 100.0).round() / 100.0
@@ -604,8 +525,8 @@ pub(super) fn run_stream_with_stop(
         "preset": session.effective.preset,
         "effective": session.effective,
         "iou_alpha": session.resolved.iou_alpha,
-        "mean_timing": timing_obj(sum.map(|v| v / n)),
-        "first_timing": first.map(timing_obj),
+        "mean_timing": timing_obj(mean),
+        "first_timing": session.timing.first.map(timing_obj),
         "seconds": elapsed_secs,
         "saved_to": args.save.as_ref().map(record_path),
     });
@@ -618,16 +539,7 @@ pub(super) fn run_stream_with_stop(
     if args.save_video.is_some() {
         done_rec["saved_video"] = json!(saved_video.as_ref().map(record_path));
     }
-    finalize_done_record(
-        &session,
-        args,
-        (!out.json).then_some(out),
-        &mut done_rec,
-        &canvases,
-        fourth,
-        chosen,
-        track_counter.total(),
-    );
+    finalize_done_record(&session, args, (!out.json).then_some(out), &mut done_rec, track_counter.total());
     emit(&done_rec)?;
     if !out.json {
         print_effective_human(out, &session.effective);
@@ -644,7 +556,7 @@ pub(super) fn run_stream_with_stop(
             saved_video.as_ref().map_or(String::new(), |p| format!("; annotated video in {}", json::path(p)));
         out.human(format!(
             "{frames_processed} frames ({source_frames_seen} read, {fps:.1} fps), {boxes} boxes{track_note}{stop_note}; mean {:.1} ms{thresh_note}{saved_note}{video_note}",
-            sum[3] / n
+            mean[3]
         ));
     }
     if frames_processed == 0 && failed > 0 && !stopped_early {
@@ -662,7 +574,7 @@ mod tests {
     use folo_data::Image;
 
     use crate::cli::{Cli, Command};
-    use crate::infer::predict::setup_session;
+    use crate::infer::predict::{setup_session, validate_upfront};
     use crate::output::Out;
     use folo_test_support::TestDir;
 
@@ -744,10 +656,14 @@ mod tests {
     fn graceful_stop_during_read_and_open_and_reader_panic_is_surfaced() {
         let (dir, args) = tiny_predict_fixture("predict-stream-stop");
         let out = Out { json: false };
+        let fresh_session = || {
+            let (_, prepared) = validate_upfront(&args).unwrap();
+            setup_session(&args, prepared, None, out).unwrap()
+        };
         // 1. Interrupt while blocked in `next_frame` with `had_child() == true`: worker blocks until
         // `InterruptibleReader::drop` calls `cancel_slot.cancel()`, then returns a frame to verify `Drop`
         // drops `resp_rx` before `join.join()` (no deadlock).
-        let session = setup_session(&args, super::super::LoadedTables::default(), None, out).unwrap();
+        let session = fresh_session();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let opener: StreamOpenFn = Box::new(move |cancel| {
@@ -766,7 +682,7 @@ mod tests {
         assert!(!dir.join("out/frame_000002.png").exists());
 
         // 2. Interrupt while blocked inside `open()` returns Ok(()) immediately without waiting for network timeout.
-        let session = setup_session(&args, super::super::LoadedTables::default(), None, out).unwrap();
+        let session = fresh_session();
         let stop_open = Arc::new(AtomicBool::new(false));
         let stop_flag = stop_open.clone();
         let (open_rel_tx, open_rel_rx) = mpsc::channel::<()>();
@@ -780,7 +696,7 @@ mod tests {
         drop(open_rel_tx);
 
         // 3. A worker-thread panic surfaces as `internal` error instead of silent EOF.
-        let session = setup_session(&args, super::super::LoadedTables::default(), None, out).unwrap();
+        let session = fresh_session();
         let src_panic = ScriptedSource {
             label: "panic".into(),
             remaining: 5,

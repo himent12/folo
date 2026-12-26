@@ -13,13 +13,8 @@ use crate::cli::PredictArgs;
 use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
-use super::track::step_tracker;
-use super::video::resolve_ffmpeg_bin;
 use super::video_writer::VideoWriter;
-use super::{
-    BatchOutput, PredictSession, annotate_frame, finalize_done_record, format_boxes_json, image_line,
-    run_batch, save_annotated_image, timing_obj,
-};
+use super::{PredictSession, finalize_done_record, format_boxes_json, image_line, save_frame, timing_obj};
 
 /// Collects every image under `sources` (recursively in name order), paired with its relative path.
 pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, CliError> {
@@ -131,69 +126,32 @@ pub(super) fn run_images(
     out: Out,
 ) -> Result<(), CliError> {
     let eng = |e| crate::engine::engine_error("predict", e);
-    let selected: Vec<(PathBuf, PathBuf)> = {
-        let iter = images.iter().step_by(args.vid_stride.max(1));
-        match args.max_frames {
-            Some(limit) => iter.take(limit).cloned().collect(),
-            None => iter.cloned().collect(),
-        }
-    };
+    let selected: Vec<_> = images
+        .iter()
+        .step_by(args.vid_stride.max(1))
+        .take(args.max_frames.unwrap_or(usize::MAX))
+        .cloned()
+        .collect();
     let dests = args.save.as_deref().map(|dir| save_paths(dir, &selected, &images)).transpose()?;
     drop(images);
     let images = selected;
     let (mut boxes, mut failed, mut frame_index) = (0usize, 0usize, 0usize);
-    let mut fourth = 0usize;
-    let mut chosen = [0usize; 3];
-    let mut canvases = folo_vision::val::CanvasCounts::new();
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
-    let (mut first, mut sum, t_all) = (None::<[f64; 4]>, [0f64; 4], Instant::now());
+    let t_all = Instant::now();
     let batch_size = args.batch as usize;
-    let mut video_writer = args.save_video.as_ref().map(|p| {
-        VideoWriter::new(
-            p.clone(),
-            resolve_ffmpeg_bin(args.ffmpeg.as_deref()),
-            30.0 / args.vid_stride.max(1) as f64,
-        )
-    });
+    let mut video_writer = VideoWriter::from_args(args);
 
     for (chunk_idx, chunk) in images.chunks(batch_size).enumerate() {
         let base_i = chunk_idx * batch_size;
         let (decoded, chunk_decode_ms) = decode_chunk(chunk);
         let mut ok_imgs = Vec::with_capacity(chunk.len());
-        let mut slot_map: Vec<Result<usize, String>> = Vec::with_capacity(chunk.len());
-        for res in decoded {
-            match res {
-                Ok(img) => {
-                    slot_map.push(Ok(ok_imgs.len()));
-                    ok_imgs.push(img);
-                }
-                Err(msg) => slot_map.push(Err(msg)),
-            }
-        }
+        // Keep decode errors in input order even though only successful images enter the batch.
+        let slots = decoded.into_iter().map(|result| result.map(|img| ok_imgs.push(img))).collect::<Vec<_>>();
         let decode_ms = if ok_imgs.is_empty() { 0.0 } else { chunk_decode_ms / ok_imgs.len() as f64 };
-        let mut batch_out = if ok_imgs.is_empty() {
-            BatchOutput { preds: Vec::new(), seconds: Vec::new(), canvases: Vec::new() }
-        } else {
-            run_batch(
-                &session.predictor,
-                &ok_imgs,
-                args,
-                session.resolved.refine_edges,
-                session.pyramid,
-                &session.predict_opts,
-                &mut fourth,
-                &mut chosen,
-                &mut canvases,
-            )
-            .map_err(eng)?
-        };
-        let mut ok_iter = ok_imgs
-            .into_iter()
-            .zip(batch_out.preds.drain(..))
-            .zip(batch_out.seconds.drain(..))
-            .zip(batch_out.canvases.drain(..));
+        let predictions = session.run_batch(&ok_imgs).map_err(eng)?;
+        let mut ok_iter = ok_imgs.into_iter().zip(predictions);
 
-        for (offset, slot) in slot_map.into_iter().enumerate() {
+        for (offset, slot) in slots.into_iter().enumerate() {
             let i = base_i + offset;
             let (path, _) = &images[i];
             if let Err(msg) = slot {
@@ -202,48 +160,23 @@ pub(super) fn run_images(
                 out.human(format!("{}: {msg}", json::path(path)));
                 continue;
             }
-            let (((mut img, mut p), second), canvas) =
-                ok_iter.next().expect("decoded image matches prediction");
-            p.timing.preprocess_ms += decode_ms;
-            p.timing.total_ms += decode_ms;
-            let tracks = session.tracker.as_mut().map(|trk| {
-                let t_trk = Instant::now();
-                let active = step_tracker(trk, &p.detections, session.cal_gate.as_ref());
-                let trk_ms = t_trk.elapsed().as_secs_f64() * 1e3;
-                p.timing.postprocess_ms += trk_ms;
-                p.timing.total_ms += trk_ms;
+            let (mut img, (mut p, view)) = ok_iter.next().expect("decoded image matches prediction");
+            let tracks = session.track_frame(&mut p, decode_ms, |_, active| {
                 unique_tracks.extend(active.iter().map(|tr| tr.track_id));
-                active
             });
             let ti = p.timing;
-            let parts = [ti.preprocess_ms, ti.inference_ms, ti.postprocess_ms, ti.total_ms];
-            if first.is_none() {
-                first = Some(parts);
-            } else {
-                for (s, v) in sum.iter_mut().zip(parts) {
-                    *s += v;
-                }
-            }
             boxes += tracks.as_ref().map_or(p.detections.len(), Vec::len);
-            if dests.is_some() || video_writer.is_some() {
-                annotate_frame(&mut img, tracks.as_deref(), &p.detections);
-            }
-            let saved = dests.as_ref().map(|d| save_annotated_image(&img, &d[i].0, d[i].1)).transpose()?;
-            if let Some(writer) = video_writer.as_mut() {
-                writer.write_frame(&img)?;
-            }
-            let (boxes_json, count, summary) = format_boxes_json(&p, tracks.as_deref(), &session.classes);
+            let destination = dests.as_ref().map(|d| (d[i].0.as_path(), d[i].1));
+            let saved =
+                save_frame(&mut img, tracks.as_deref(), &p.detections, destination, video_writer.as_mut())?;
+            let (boxes_json, count, summary) =
+                format_boxes_json(&p, tracks.as_deref(), session.predictor.classes());
             let mut rec = json!({
                 "event": "prediction", "file": record_path(path), "image": { "width": p.width, "height": p.height },
                 "boxes": boxes_json, "timing": ti.to_api(), "device": session.device, "dtype": session.precision,
-                "saved": saved.as_ref().map(record_path),
+                "saved": saved.map(record_path),
             });
-            if let Some(side) = second {
-                rec["second_imgsz"] = json!(side);
-            }
-            if let Some(size) = canvas {
-                rec["selected_canvas"] = json!(size);
-            }
+            view.record(&mut rec);
             if tracks.is_some() {
                 rec["frame_index"] = json!(frame_index);
                 frame_index += 1;
@@ -255,30 +188,18 @@ pub(super) fn run_images(
 
     let saved_video = video_writer.map(VideoWriter::finish).transpose()?.flatten();
     let done = images.len() - failed;
-    if done == 1 {
-        sum = first.unwrap_or_default();
-    }
-    let n = done.saturating_sub(1).max(1) as f64;
+    let mean = session.timing.mean(done);
     let mut done_rec = json!({
         "event": "done", "images": done, "failed": failed, "boxes": boxes,
         "preset": session.effective.preset, "effective": session.effective,
         "iou_alpha": session.resolved.iou_alpha,
-        "mean_timing": timing_obj(sum.map(|v| v / n)), "first_timing": first.map(timing_obj),
+        "mean_timing": timing_obj(mean), "first_timing": session.timing.first.map(timing_obj),
         "seconds": t_all.elapsed().as_secs_f64(), "saved_to": args.save.as_ref().map(record_path),
     });
     if args.save_video.is_some() {
         done_rec["saved_video"] = json!(saved_video.as_ref().map(record_path));
     }
-    finalize_done_record(
-        &session,
-        args,
-        Some(out),
-        &mut done_rec,
-        &canvases,
-        fourth,
-        chosen,
-        unique_tracks.len(),
-    );
+    finalize_done_record(&session, args, Some(out), &mut done_rec, unique_tracks.len());
     out.record(&done_rec);
     print_effective_human(out, &session.effective);
     let track_note = if session.tracker.is_some() {
@@ -294,7 +215,7 @@ pub(super) fn run_images(
         saved_video.as_ref().map_or(String::new(), |p| format!("; annotated video in {}", json::path(p)));
     out.human(format!(
         "{done} images, {boxes} boxes{track_note}; mean {:.1} ms (pre {:.1}, inference {:.1}, post {:.1}{warm}){thresh_note}{saved_note}{video_note}",
-        sum[3] / n, sum[0] / n, sum[1] / n, sum[2] / n
+        mean[3], mean[0], mean[1], mean[2]
     ));
     if failed == images.len() {
         return Err(rt_err("image_decode_failed", "no image could be decoded"));

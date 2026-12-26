@@ -77,17 +77,15 @@ pub(super) fn check_save_video_path(
         Ok(())
     };
     check_not_same(model, "--model")?;
-    if let Some(t) = thresholds {
-        check_not_same(t, "--thresholds")?;
-    }
-    if let Some(r) = rank_table {
-        check_not_same(r, "--rank-table")?;
-    }
-    if let Some(e) = edge_table {
-        check_not_same(e, "--edge-table")?;
-    }
-    if let Some(s) = save_dir {
-        check_not_same(s, "--save")?;
+    for (path, flag) in [
+        (thresholds, "--thresholds"),
+        (rank_table, "--rank-table"),
+        (edge_table, "--edge-table"),
+        (save_dir, "--save"),
+    ] {
+        if let Some(path) = path {
+            check_not_same(path, flag)?;
+        }
     }
     for src in sources {
         if src.to_str().is_some_and(|s| s.contains("://")) {
@@ -179,6 +177,12 @@ pub(super) struct VideoWriter {
 }
 
 impl VideoWriter {
+    pub(super) fn from_args(args: &crate::cli::PredictArgs) -> Option<Self> {
+        let dst = args.save_video.as_ref()?;
+        let bin = super::video::resolve_ffmpeg_bin(args.ffmpeg.as_deref());
+        Some(Self::new(dst.clone(), bin, 30.0 / args.vid_stride.max(1) as f64))
+    }
+
     pub(super) fn new(dst: PathBuf, ffmpeg_bin: PathBuf, fps: f64) -> Self {
         let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
         Self { dst, ffmpeg_bin, fps, active: None, published: false }
@@ -263,7 +267,7 @@ impl VideoWriter {
             }
         };
         let stdin = child.stdin.take();
-        let guard = ChildProcessGuard::from_untracked(child);
+        let guard = ChildProcessGuard::new(child, None);
         self.active = Some(ActiveEncoder { width, height, tmp_dir, tmp_path, stdin, guard });
         Ok(())
     }

@@ -11,10 +11,11 @@ use folo_api::json;
 use folo_data::Image;
 
 use crate::bench::{not_found_err, rt_err};
-use crate::output::{CliError, record_path};
+use crate::output::CliError;
 
-use super::mjpeg::{extract_url_secrets, redact_url, redact_urls_in_text};
-use super::stream::{FrameSource, RawFrame, RawFrameData};
+use super::StreamTarget;
+use super::mjpeg::{extract_url_secrets, redact_urls_in_text};
+use super::stream::{FrameSource, RawFrame, RawFrameData, frame_byte_limit, stream_timeout};
 
 use proc::run_command_with_cancel;
 pub(super) use proc::{CancelSlot, ChildProcessGuard, isolate_subprocess};
@@ -22,8 +23,6 @@ pub(super) use proc::{CancelSlot, ChildProcessGuard, isolate_subprocess};
 /// Supported video container file extensions for direct `folo predict` inputs.
 pub(super) const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "webm", "avi", "m4v"];
 const DEFAULT_FPS: f64 = 30.0;
-const PROBE_TIMEOUT_ENV: &str = "FOLO_STREAM_TIMEOUT_MS";
-const DEFAULT_PROBE_TIMEOUT_MS: u64 = 15_000;
 const MAX_VIDEO_FRAME_BYTES_ENV: &str = "FOLO_VIDEO_MAX_FRAME_BYTES";
 /// Default decoded RGB24 frame-size cap (64 MiB — fits 4K/5K/6K frames while rejecting pathological probes).
 const DEFAULT_MAX_VIDEO_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -318,23 +317,6 @@ pub(super) fn sanitize_ffmpeg_stderr(stderr: &str, raw_input: Option<&str>, safe
     cleaned
 }
 
-fn probe_timeout() -> Duration {
-    let ms = std::env::var(PROBE_TIMEOUT_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS);
-    Duration::from_millis(ms)
-}
-
-fn max_video_frame_bytes() -> usize {
-    std::env::var(MAX_VIDEO_FRAME_BYTES_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_MAX_VIDEO_FRAME_BYTES)
-}
-
 /// Resolves an existing file or folder through the filesystem (`canonicalize`, stripping Windows `\\?\`
 /// verbatim prefixes so `ffmpeg` accepts the path cleanly) so symlink + `..` components resolve identically
 /// to the OS instead of lexically opening a different file.
@@ -358,17 +340,42 @@ pub(super) fn resolve_existing_path(path: &Path) -> PathBuf {
     canon
 }
 
+impl StreamTarget {
+    // The probe and decoder must use the same transport. RTSP rejects -rw_timeout.
+    fn transport(&self, cmd: &mut Command, timeout: Duration) {
+        match self {
+            Self::VideoFile(_) => cmd.args(["-protocol_whitelist", "file"]),
+            Self::Rtsp(_) => cmd.args(["-rtsp_transport", "tcp"]),
+            Self::Http(_) => {
+                cmd.arg("-rw_timeout").arg(timeout.as_micros().min(i64::MAX as u128).to_string())
+            }
+        };
+    }
+}
+
 fn probe_video(
     ffmpeg_bin: &Path,
+    target: &StreamTarget,
     input_arg: &std::ffi::OsStr,
-    raw_url: Option<&str>,
     safe_label: &str,
-    is_rtsp: bool,
-    is_local_file: bool,
-    cancel_slot: Option<CancelSlot>,
+    cancel_slot: CancelSlot,
 ) -> Result<VideoProbe, CliError> {
-    let timeout = probe_timeout();
-    let rw_us = timeout.as_micros().min(i64::MAX as u128).to_string();
+    let timeout = stream_timeout();
+    let raw_url = match target {
+        StreamTarget::VideoFile(_) => None,
+        StreamTarget::Http(url) | StreamTarget::Rtsp(url) => Some(url.as_str()),
+    };
+    let failed = |detail: &str| {
+        rt_err("stream_error", format!("could not probe video {safe_label}: {detail}"))
+            .hint("verify that the file or URL contains a valid video stream readable by ffmpeg")
+    };
+    let timed_out = || {
+        rt_err(
+            "stream_error",
+            format!("video probe timed out for {safe_label} after {} ms", timeout.as_millis()),
+        )
+        .hint("check network reachability or increase `FOLO_STREAM_TIMEOUT_MS`")
+    };
     let mut last_err = String::new();
     let mut ran_ffprobe = false;
 
@@ -380,13 +387,7 @@ fn probe_video(
         }
         let mut cmd = Command::new(&ffprobe);
         cmd.args(["-v", "error", "-select_streams", "V:0"]);
-        if is_local_file {
-            cmd.args(["-protocol_whitelist", "file"]);
-        } else if is_rtsp {
-            cmd.args(["-rtsp_transport", "tcp"]);
-        } else {
-            cmd.args(["-rw_timeout", &rw_us]);
-        }
+        target.transport(&mut cmd, timeout);
         cmd.args([
             "-show_entries",
             "stream=width,height,avg_frame_rate,r_frame_rate:stream_tags=rotate:stream_side_data=rotation",
@@ -409,24 +410,14 @@ fn probe_video(
                 }
                 // If `ffprobe` genuinely ran and reported a stream error, avoid doubling latency on remote URLs.
                 if !status.success() && !last_err.is_empty() {
-                    return Err(rt_err(
-                        "stream_error",
-                        format!("could not probe video {safe_label}: {last_err}"),
-                    )
-                    .hint("verify that the file or URL contains a valid video stream readable by ffmpeg"));
+                    return Err(failed(&last_err));
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) if e.kind() == ErrorKind::Interrupted => {
                 return Err(rt_err("interrupted", "video probe interrupted"));
             }
-            Err(e) if e.kind() == ErrorKind::TimedOut => {
-                return Err(rt_err(
-                    "stream_error",
-                    format!("video probe timed out for {safe_label} after {} ms", timeout.as_millis()),
-                )
-                .hint("check network reachability or increase `FOLO_STREAM_TIMEOUT_MS`"));
-            }
+            Err(e) if e.kind() == ErrorKind::TimedOut => return Err(timed_out()),
             Err(e) => {
                 last_err = e.to_string();
             }
@@ -434,8 +425,7 @@ fn probe_video(
     }
 
     if ran_ffprobe && !last_err.is_empty() {
-        return Err(rt_err("stream_error", format!("could not probe video {safe_label}: {last_err}"))
-            .hint("verify that the file or URL contains a valid video stream readable by ffmpeg"));
+        return Err(failed(&last_err));
     }
 
     // Fallback: inspect `ffmpeg -i <input>` stderr when `ffprobe` is not installed alongside `ffmpeg`.
@@ -444,13 +434,7 @@ fn probe_video(
     }
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-hide_banner", "-nostdin"]);
-    if is_local_file {
-        cmd.args(["-protocol_whitelist", "file"]);
-    } else if is_rtsp {
-        cmd.args(["-rtsp_transport", "tcp"]);
-    } else {
-        cmd.args(["-rw_timeout", &rw_us]);
-    }
+    target.transport(&mut cmd, timeout);
     cmd.arg("-i").arg(input_arg);
     match run_command_with_cancel(cmd, cancel_slot, timeout) {
         Ok((_, _, stderr)) => {
@@ -465,16 +449,11 @@ fn probe_video(
             } else {
                 "no readable video stream found".into()
             };
-            Err(rt_err("stream_error", format!("could not probe video {safe_label}: {msg}"))
-                .hint("verify that the file or URL contains a valid video stream readable by ffmpeg"))
+            Err(failed(&msg))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Err(ffmpeg_not_found_err(ffmpeg_bin)),
         Err(e) if e.kind() == ErrorKind::Interrupted => Err(rt_err("interrupted", "video probe interrupted")),
-        Err(e) if e.kind() == ErrorKind::TimedOut => Err(rt_err(
-            "stream_error",
-            format!("video probe timed out for {safe_label} after {} ms", timeout.as_millis()),
-        )
-        .hint("check network reachability or increase `FOLO_STREAM_TIMEOUT_MS`")),
+        Err(e) if e.kind() == ErrorKind::TimedOut => Err(timed_out()),
         Err(e) => Err(rt_err(
             "stream_error",
             format!("could not probe video {safe_label} with `{}`: {e}", json::path(ffmpeg_bin)),
@@ -489,7 +468,6 @@ pub(super) struct FfmpegVideoSource {
     width: u32,
     height: u32,
     fps: f64,
-    is_live: bool,
     frame_bytes: usize,
     scratch: Vec<u8>,
     stdout: Option<ChildStdout>,
@@ -500,68 +478,29 @@ pub(super) struct FfmpegVideoSource {
 }
 
 impl FfmpegVideoSource {
-    pub(super) fn open_file(
-        path: &Path,
+    pub(super) fn open(
+        target: StreamTarget,
         ffmpeg_bin: &Path,
-        cancel_slot: Option<CancelSlot>,
+        cancel_slot: CancelSlot,
     ) -> Result<Self, CliError> {
-        if !path.exists() {
-            return Err(not_found_err(
-                "path_not_found",
-                format!("video file not found: {}", json::path(path)),
-            ));
-        }
-        if path.is_dir() {
-            return Err(rt_err(
-                "stream_error",
-                format!("{} is a directory, not a video file", json::path(path)),
-            ));
-        }
-        let resolved = resolve_existing_path(path);
-        let safe_label = record_path(path);
-        Self::open_inner(resolved.as_os_str(), None, safe_label, ffmpeg_bin, false, false, true, cancel_slot)
-    }
-
-    pub(super) fn open_url(
-        url: &str,
-        ffmpeg_bin: &Path,
-        is_rtsp: bool,
-        cancel_slot: Option<CancelSlot>,
-    ) -> Result<Self, CliError> {
-        let safe_label = redact_url(url);
-        Self::open_inner(
-            std::ffi::OsStr::new(url),
-            Some(url.to_string()),
-            safe_label,
-            ffmpeg_bin,
-            is_rtsp,
-            true,
-            false,
-            cancel_slot,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_inner(
-        input_arg: &std::ffi::OsStr,
-        raw_url: Option<String>,
-        safe_label: String,
-        ffmpeg_bin: &Path,
-        is_rtsp: bool,
-        is_live: bool,
-        is_local_file: bool,
-        cancel_slot: Option<CancelSlot>,
-    ) -> Result<Self, CliError> {
-        let probe = probe_video(
-            ffmpeg_bin,
-            input_arg,
-            raw_url.as_deref(),
-            &safe_label,
-            is_rtsp,
-            is_local_file,
-            cancel_slot.clone(),
-        )?;
-        let max_bytes = max_video_frame_bytes();
+        target.check_path()?;
+        let resolved;
+        let input_arg = match &target {
+            StreamTarget::VideoFile(path) => {
+                if path.is_dir() {
+                    return Err(rt_err(
+                        "stream_error",
+                        format!("{} is a directory, not a video file", json::path(path)),
+                    ));
+                }
+                resolved = resolve_existing_path(path);
+                resolved.as_os_str()
+            }
+            StreamTarget::Http(url) | StreamTarget::Rtsp(url) => url.as_ref(),
+        };
+        let safe_label = target.label();
+        let probe = probe_video(ffmpeg_bin, &target, input_arg, &safe_label, cancel_slot.clone())?;
+        let max_bytes = frame_byte_limit(MAX_VIDEO_FRAME_BYTES_ENV, DEFAULT_MAX_VIDEO_FRAME_BYTES);
         let frame_bytes = (probe.width as usize)
             .checked_mul(probe.height as usize)
             .and_then(|n| n.checked_mul(3))
@@ -591,14 +530,7 @@ impl FfmpegVideoSource {
         let mut cmd = Command::new(ffmpeg_bin);
         isolate_subprocess(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        if is_local_file {
-            cmd.args(["-protocol_whitelist", "file"]);
-        } else if is_rtsp {
-            cmd.args(["-rtsp_transport", "tcp"]);
-        } else {
-            let rw_us = probe_timeout().as_micros().min(i64::MAX as u128).to_string();
-            cmd.args(["-rw_timeout", &rw_us]);
-        }
+        target.transport(&mut cmd, stream_timeout());
         cmd.arg("-i")
             .arg(input_arg)
             .args(["-map", "0:V:0", "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
@@ -606,11 +538,7 @@ impl FfmpegVideoSource {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let spawn_res = match &cancel_slot {
-            Some(slot) => slot.spawn(&mut cmd),
-            None => cmd.spawn(),
-        };
-        let mut child = spawn_res.map_err(|e| {
+        let mut child = cancel_slot.spawn(&mut cmd).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 ffmpeg_not_found_err(ffmpeg_bin)
             } else if e.kind() == ErrorKind::Interrupted {
@@ -623,9 +551,10 @@ impl FfmpegVideoSource {
             }
         })?;
         let stdout = child.stdout.take();
-        let guard = match cancel_slot {
-            Some(slot) => ChildProcessGuard::from_registered(child, slot),
-            None => ChildProcessGuard::from_untracked(child),
+        let guard = ChildProcessGuard::new(child, Some(cancel_slot));
+        let raw_url = match target {
+            StreamTarget::VideoFile(_) => None,
+            StreamTarget::Http(url) | StreamTarget::Rtsp(url) => Some(url),
         };
 
         Ok(Self {
@@ -634,7 +563,6 @@ impl FfmpegVideoSource {
             width: probe.width,
             height: probe.height,
             fps: probe.fps,
-            is_live,
             frame_bytes,
             scratch: Vec::new(),
             stdout,
@@ -734,7 +662,7 @@ impl FrameSource for FfmpegVideoSource {
 
         let idx = self.source_frame;
         self.source_frame += 1;
-        let timestamp_ms = if self.is_live {
+        let timestamp_ms = if self.raw_url.is_some() {
             self.started.elapsed().as_secs_f64() * 1e3
         } else {
             (idx as f64 / self.fps) * 1e3
@@ -816,7 +744,7 @@ Input #0, mov,mp4, from 'phone.mov':
     #[test]
     fn sanitize_ffmpeg_stderr_redacts_full_multiline_and_standalone_secrets() {
         let raw = "rtsp://admin:topsecret@10.0.0.5:554/stream?token=tok123";
-        let safe = redact_url(raw);
+        let safe = super::super::mjpeg::redact_url(raw);
         let msg = format!(
             "Server returned 401 for {raw}\nhttps://u2:otherpw@cdn.example/seg.ts?api_key=k999: Connection refused\nauthentication failed: password=topsecret token=tok123\ndetail topsecret"
         );

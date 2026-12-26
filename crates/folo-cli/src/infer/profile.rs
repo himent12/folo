@@ -15,6 +15,17 @@ use crate::output::{CliError, Out};
 
 use super::{check_pos, check_unit, invalid_config, open_model};
 
+/// A positive flag, its explicit negative counterpart, or no override.
+pub(super) fn toggle(on: bool, off: bool) -> Option<bool> {
+    if on {
+        Some(true)
+    } else if off {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub(super) fn check_budget_ms(command: &str, v: f64) -> Result<(), CliError> {
     if bounds::POSITIVE_FLOAT.contains_f64(v) {
         return Ok(());
@@ -32,14 +43,7 @@ fn check_profile_args(args: &ProfileArgs) -> Result<(), CliError> {
     if let Some(m) = args.max_det {
         check_pos("profile", "--max-det", u64::from(m))?;
     }
-    if let Some(s) = args.imgsz
-        && !bounds::INFER_IMGSZ.contains_u64(u64::from(s))
-    {
-        return Err(invalid_config(
-            "profile",
-            format!("--imgsz must be a multiple of 32 in 32..=8192, got {s}"),
-        ));
-    }
+    super::check_imgsz("profile", args.imgsz, bounds::INFER_IMGSZ)?;
     if let Some(w) = args.warmup
         && !bounds::PROFILE_WARMUP.contains_u64(w as u64)
     {
@@ -193,6 +197,18 @@ pub(super) fn print_profile_human(out: Out, report: &InferenceProfileReport) {
     }
 }
 
+/// Profile the loaded model and return the warmed predictor for budgeted prediction.
+pub(super) fn profile_model(
+    model: folo_vision::Detector,
+    cfg: &ProfileConfig,
+    images: Option<&[folo_data::Image]>,
+) -> Result<(Predictor, InferenceProfileReport), folo_vision::Error> {
+    let imgsz = cfg.overrides.imgsz.unwrap_or(model.imgsz());
+    let mut predictor = Predictor::from_detector(model, PredictConfig { imgsz, ..Default::default() })?;
+    let report = profile_predictor(&mut predictor, images, cfg)?;
+    Ok((predictor, report))
+}
+
 pub fn profile(args: ProfileArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("profile", e);
     check_profile_args(&args)?;
@@ -212,24 +228,13 @@ pub fn profile(args: ProfileArgs, out: Out) -> Result<(), CliError> {
 
     let shape = format!("profile imgsz {:?} head {:?} task {:?}", args.imgsz, args.head, args.task);
     let model = open_model("profile", &args.model, &args.runtime, &shape)?;
-    let base_imgsz = args.imgsz.unwrap_or(model.imgsz());
-    let base_cfg = PredictConfig { imgsz: base_imgsz, ..PredictConfig::default() };
-    let mut predictor = Predictor::from_detector(model, base_cfg).map_err(eng)?;
-
-    let rect = if args.rect {
-        Some(true)
-    } else if args.square {
-        Some(false)
-    } else {
-        None
-    };
     let cfg = ProfileConfig {
         budget_ms: args.budget_ms,
         override_preset: args.preset.map(Into::into),
         task: args.task.into(),
         overrides: PresetOverrides {
             imgsz: args.imgsz,
-            rect,
+            rect: toggle(args.rect, args.square),
             conf: args.conf,
             max_det: args.max_det.map(|m| m as usize),
             head: args.head.map(Into::into),
@@ -241,7 +246,7 @@ pub fn profile(args: ProfileArgs, out: Out) -> Result<(), CliError> {
         device_label: None,
     };
 
-    let report = profile_predictor(&mut predictor, probe_images.as_deref(), &cfg).map_err(eng)?;
+    let (_, report) = profile_model(model, &cfg, probe_images.as_deref()).map_err(eng)?;
     out.record(&report);
     print_profile_human(out, &report);
     Ok(())
