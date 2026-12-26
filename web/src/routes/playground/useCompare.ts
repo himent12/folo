@@ -203,7 +203,11 @@ export function createCompareController(input: CompareControllerInput) {
       });
     }
     const reused = untrack(() => { const hit = reuseSwapB !== null && reuseSwapB === swapKey(id, s, on, infKey, pKey); reuseSwapB = null; return hit; });
-    if (reused) return untrack(() => { predictingB.set(false); errorB.set(null); weightsMissingB.set(false); });
+    // As for A, clear the replaced target's error without dispatching on the old frame.
+    if (reused || untrack(() => input.isUnsyncedVideoPreview?.())) {
+      predictingB.set(false); errorB.set(null); weightsMissingB.set(false);
+      return;
+    }
 
     const ctrl = (activeCtrlB = new AbortController()), precChanged = on !== 'server' && lastPrecB !== null && lastPrecB !== prec;
     lastPrecB = on !== 'server' ? prec : null;
@@ -222,7 +226,7 @@ export function createCompareController(input: CompareControllerInput) {
     pred: predB, conf: () => input.conf.get(), perClassConf: () => perClassConfB.get(),
     model: () => (compare.get() ? modelBId.get() : null), source: () => (compare.get() ? input.source.get() : null),
     runOn: () => runOnB.get(), precision: input.precisionFor ? () => untrack(() => input.precisionFor!(runOnB.peek())) : undefined,
-    file: () => activeFileB.peek(), busy: () => predictingB.get() || !!input.isLiveStream?.(), engine: input.engine,
+    file: () => activeFileB.peek(), busy: () => predictingB.get() || !!input.isLiveStream?.() || !!input.isUnsyncedVideoPreview?.(), engine: input.engine,
     inference: () => untrack(() => infOf(runOnB.peek())), iouOverride: input.iouOverride, serverPresets: input.serverPresets,
     weightsMissing: () => weightsMissingB.set(true),
   });

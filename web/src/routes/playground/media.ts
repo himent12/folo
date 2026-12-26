@@ -503,7 +503,17 @@ export function useMediaSession(input: UseMediaSessionInput) {
   }
 
   effect(() => { if (!input.isPredicting() && waitingForInference) untrack(settleInferenceTick); });
-  effect(() => { if (!input.isInferenceBlocked() && liveStreaming.get() && !waitingForInference) untrack(scheduleNextLiveTick); });
+  const inferenceBlocked = computed(input.isInferenceBlocked);
+  effect(() => { if (!inferenceBlocked.get() && liveStreaming.get() && !waitingForInference) untrack(scheduleNextLiveTick); });
+  // A replacement model or compute target can unblock an auto-paused preview.
+  // Observe only the blocked state so capture completion and failures cannot rearm themselves.
+  effect(() => {
+    if (inferenceBlocked.get()) return;
+    if (mode.peek() === 'video' && autoDetect.peek() && !playing.peek() && videoReady.peek()
+      && !seeking.peek() && !awaitingCapture.peek() && !frameSynced.peek() && !videoErr.peek()) {
+      untrack(() => scrubThrottle.schedule(true));
+    }
+  });
   effect(() => {
     const auto = autoDetect.get();
     if (mode.peek() !== 'video') return;

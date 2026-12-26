@@ -515,6 +515,64 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     expect(target.querySelector('.src-name')?.textContent).toContain('0.90s');
   });
 
+  it.each([
+    { side: 'A', auto: true, failsAgain: false }, { side: 'B', auto: true, failsAgain: false },
+    { side: 'B', auto: false, failsAgain: false }, { side: 'B', auto: true, failsAgain: true },
+  ])('uses the paused frame when replacing failed Model $side (Auto=$auto, failsAgain=$failsAgain)', async ({ side, auto, failsAgain }) => {
+    const encodes: BlobCallback[] = [], jpeg = () => new Blob(['jpg'], { type: 'image/jpeg' });
+    mockVideoMedia({ onToBlob: (cb) => encodes.push(cb) });
+    const { calls, predictSpy } = makeAbortablePredict();
+    const { target } = mountPg({ path: '#/playground?model=m_hard_s&compare=1&modelB=m_shapes_n', predict: predictSpy });
+    const { bar, vid } = await loadLocalVideo(target, new File(['video'], 'replace.mp4', { type: 'video/mp4' }));
+    encodes.shift()!(jpeg());
+    await until(() => calls.length === 2, 'initial predictions');
+    for (const c of calls) c.resolve(fakeBatchPred(c.model, 1));
+    await until(() => target.querySelector('[data-class-diff]'), 'initial comparison');
+    vid.setTime(0.2);
+    vid.fire('play');
+    await until(() => encodes.length === 1, 'live capture');
+    encodes.shift()!(jpeg());
+    await until(() => calls.length === 4, 'live predictions');
+    vid.setTime(0.9);
+    const failed = side === 'A' ? 'm_hard_s' : 'm_shapes_n';
+    for (const c of calls.slice(2)) {
+      if (c.model === failed) c.reject(new Error('Model failed'));
+      else c.resolve(fakeBatchPred(c.model, 2));
+    }
+    await until(() => bar.querySelector('button[aria-label="Play video"]'), 'auto-pause');
+    vid.fire('pause');
+    flushSync();
+    expect(encodes).toHaveLength(0);
+    if (!auto) click(q<HTMLInputElement>(bar, 'input[role="switch"]'));
+    setInput(q<HTMLSelectElement>(target, `aside.rail select[aria-label="Model ${side}"]`), 'm_shapes_s', 'change');
+    expect(calls).toHaveLength(4);
+    if (!auto) {
+      expect(encodes).toHaveLength(0);
+      expect(target.querySelector('#pg-panel .placeholder')?.textContent).toContain('Detect frame');
+      click(q<HTMLButtonElement>(bar, '[data-video-action="detect"]'));
+    }
+    expect(encodes).toHaveLength(1);
+    const paused = jpeg();
+    encodes.shift()!(paused);
+    await until(() => calls.length === 6, 'replacement predictions');
+    for (const [input] of predictSpy.mock.calls.slice(4)) expect(input.kind === 'file' && input.file).toBe(paused);
+    expect(calls.slice(4).map((c) => c.model)).toContain('m_shapes_s');
+    for (const c of calls.slice(4)) {
+      if (failsAgain && c.model === 'm_shapes_s') c.reject(new Error('Replacement failed'));
+      else c.resolve(fakeBatchPred(c.model, 3));
+    }
+    if (failsAgain) {
+      await until(() => findBtn(target, 'Retry B'), 'manual retry after replacement failure');
+      expect(calls).toHaveLength(6);
+      expect(encodes).toHaveLength(0);
+      return;
+    }
+    await until(() => target.querySelector('[data-class-diff]'), 'replacement comparison');
+    expect(target.querySelector('.src-name')?.textContent).toContain('0.90s');
+    expect(target.querySelector('button[aria-label="Export detections JSON"]')).not.toBeNull();
+    expect(encodes).toHaveLength(0);
+  });
+
   it.each(['step', 'scrub', 'pause'])('lets a %s supersede pending Model B inference without waiting for a response', async (action) => {
     mockVideoMedia();
     const { calls, predictSpy } = makeAbortablePredict();

@@ -232,7 +232,7 @@ export default function Playground() {
     pred, predSourceKey, predicting, error, weightsMissing, hidden, hover, picked, conf, perClassConf, engine,
     inference: () => inf.effective.get(), precision: () => inf.precision.get(), iouOverride: () => iouOverride.get(),
     serverPresets: () => serverPresets.get(), dropLocal: (id, f, e) => dropLocal(id, f, e, badFile),
-    isLiveStream: () => mediaSession.liveStreaming.get(), isBatchRunningAll: () => batch.runningAll.get(),
+    isLiveStream: () => mediaSession.liveStreaming.get(), isUnsyncedVideoPreview: late.unsyncedVideo, isBatchRunningAll: () => batch.runningAll.get(),
     getCachedBatchPred: batch.getCachedPred, wasBatchStopped: batch.wasStoppedFor, onBatchResult: batch.recordSingleResult,
     onBatchBusy: batch.recordSingleBusy, onRegisterAbort: (fn) => (late.cancelSinglePredict = fn),
   });
