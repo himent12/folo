@@ -22,10 +22,10 @@ pub struct EvalSet {
     order: (u8, String, u8),
 }
 
-/// A group and its models, sorted.
-pub struct Group {
+/// A sorted view of the models in one evaluation group.
+pub struct Group<'a> {
     pub set: EvalSet,
-    pub rows: Vec<Model>,
+    pub rows: Vec<&'a Model>,
 }
 
 fn unranked_set(key: impl Into<String>, label: impl Into<String>, rank: u8, name: String) -> EvalSet {
@@ -121,13 +121,17 @@ fn sort_value(m: &Model, key: &str) -> Option<f64> {
 
 /// `models` in their groups, in group order, each group's rows sorted by `sort` (ties by name; the
 /// server's order without a sort). Missing/unscored rows always sort last in both directions.
-pub fn group_models(store: &Store, models: &[Model], sort: Option<(&str, bool)>) -> Vec<Group> {
-    let mut groups: Vec<Group> = Vec::new();
+pub fn group_models<'a>(
+    store: &Store,
+    models: impl IntoIterator<Item = &'a Model>,
+    sort: Option<(&str, bool)>,
+) -> Vec<Group<'a>> {
+    let mut groups: Vec<Group<'a>> = Vec::new();
     for m in models {
         let set = eval_set(store, m);
         match groups.iter_mut().find(|g| g.set.key == set.key) {
-            Some(g) => g.rows.push(m.clone()),
-            None => groups.push(Group { set, rows: vec![m.clone()] }),
+            Some(g) => g.rows.push(m),
+            None => groups.push(Group { set, rows: vec![m] }),
         }
     }
     groups.sort_by(|a, b| a.set.order.cmp(&b.set.order));

@@ -309,6 +309,30 @@ fn run_trends_load_on_reveal_and_offscreen_rows_stay_navigable() {
 }
 
 #[test]
+fn compare_receives_only_the_models_that_matched_the_class_search() {
+    let mut h = AppHarness::keys_on(1280., 800., crate::theme::Mode::Dark, Route::Models);
+    h.settle();
+    let wanted = h.read(|t| t.model_list().iter().rev().take(2).map(|m| m.id.clone()).collect::<Vec<_>>());
+    h.notify_settle(|t, cx| {
+        for id in &wanted {
+            t.model_item_mut(id).classes.push("orchard-grading".into());
+        }
+        t.set_text(&t.model_search, "Orchard-Grading", cx);
+    });
+    let mounted = h.keys_with("model-row-").into_iter().filter(|key| h.is_mounted(key)).collect::<Vec<_>>();
+    assert_eq!(mounted.len(), 2);
+    for id in &wanted {
+        h.assert_mounted(&[&format!("model-row-{id}")]);
+    }
+    h.activate_settle("models-compare");
+    h.check(|t| {
+        t.route == Route::ModelCompare
+            && t.model_compare.ids.len() == 2
+            && wanted.iter().all(|id| t.model_compare.ids.contains(id))
+    });
+}
+
+#[test]
 fn tables_keyboard_nav_live_filters_and_model_classes() {
     let mut h = AppHarness::at_on(1280., 260., Route::Runs);
     let run_ids: Vec<_> = h.read(|t| t.run_list().iter().map(|r| r.id.clone()).collect());
