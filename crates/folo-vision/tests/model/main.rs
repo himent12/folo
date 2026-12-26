@@ -113,9 +113,13 @@ fn activate_mhc_fdr(m: &FoloV2Model, rng: &mut CoreRng, mix: f32, proj: f32) {
         if let Some(cp) = &fdr.cls_proj {
             fill(&cp.weight, 0.18);
         }
-        for delta in [&fdr.box_delta, &fdr.cls_delta].into_iter().chain(fdr.iou_delta.iter()) {
+        for delta in [&fdr.box_delta, &fdr.cls_delta] {
             fill(&delta.weight, 0.12);
             fill(delta.bias.as_ref().unwrap(), 0.12);
+        }
+        if let Some(iou) = &fdr.iou_delta {
+            fill(&iou.weight, 0.12);
+            fill(iou.bias.as_ref().unwrap(), 0.10);
         }
         for s in fdr.steps.items() {
             fill(&s.step_gamma, 0.25);
