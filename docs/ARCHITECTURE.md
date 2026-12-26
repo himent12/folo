@@ -526,6 +526,7 @@ Datasets. Search, keyboard shortcuts and a Dark → Light → System switch sit 
 deduplicated cloned DOM templates with fine-grained signals, keyed list reconciliation, tree-order effect flushing
 without per-job path allocations, and scoped CSS; it replaced Svelte 5), a custom design system (tokens, components)
 and no UI kit.
+With Save-Data enabled, Studio loads screens on navigation and skips speculative requests for other screens.
 It talks only to [API.md](API.md); `web/src/lib/api/` holds the typed client and a dev mock, `web/src/routes/` the
 screens (each route split into its own chunk, with a single responsive DOM tree on list screens and a lazy-loaded
 `CommandPalette`). Key UX and performance features include `G`-chord navigation and `?` keyboard shortcuts (plus `1`–`4`/`B`
