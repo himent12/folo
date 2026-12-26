@@ -12,10 +12,6 @@ function formatThreshold(v: number): string {
   return Math.abs(v * 100 - Math.round(v * 100)) < 1e-6 ? v.toFixed(2) : String(v);
 }
 
-function normalizeSigma(v: number | null | undefined): number | null {
-  return v === null || v === undefined ? null : v;
-}
-
 /**
  * Compares execution-affecting fields of two `POST /api/val` `EffectiveInference` payloads.
  *
@@ -36,50 +32,35 @@ export function describeEffectiveMismatch(
   }
 
   const diffs: string[] = [];
-  if (before.imgsz !== after.imgsz) {
-    diffs.push(`Effective imgsz differs: ${before.imgsz} vs ${after.imgsz}`);
-  }
-  if (before.rect !== after.rect) {
-    diffs.push(`Effective rect differs: ${before.rect} vs ${after.rect}`);
-  }
+  const exact = (key: keyof EffectiveInference) => {
+    if (before[key] !== after[key]) diffs.push(`Effective ${key} differs: ${before[key]} vs ${after[key]}`);
+  };
+  const threshold = (key: 'iou' | 'fusion_iou' | 'iou_alpha') => {
+    if (floatDiffers(before[key], after[key])) {
+      diffs.push(`Effective ${key} differs: ${formatThreshold(before[key])} vs ${formatThreshold(after[key])}`);
+    }
+  };
+
+  exact('imgsz');
+  exact('rect');
   if (floatDiffers(before.conf, after.conf)) {
     diffs.push(`Effective conf differs: ${before.conf} vs ${after.conf}`);
   }
-  if (floatDiffers(before.iou, after.iou)) {
-    diffs.push(`Effective iou differs: ${formatThreshold(before.iou)} vs ${formatThreshold(after.iou)}`);
-  }
-  if (before.max_det !== after.max_det) {
-    diffs.push(`Effective max_det differs: ${before.max_det} vs ${after.max_det}`);
-  }
-  if (before.multi_label !== after.multi_label) {
-    diffs.push(`Effective multi_label differs: ${before.multi_label} vs ${after.multi_label}`);
-  }
-  if (before.head !== after.head) {
-    diffs.push(`Effective head differs: ${before.head} vs ${after.head}`);
-  }
-  if (before.fusion !== after.fusion) {
-    diffs.push(`Effective fusion differs: ${before.fusion} vs ${after.fusion}`);
-  }
-  if (floatDiffers(before.fusion_iou, after.fusion_iou)) {
-    diffs.push(`Effective fusion_iou differs: ${formatThreshold(before.fusion_iou)} vs ${formatThreshold(after.fusion_iou)}`);
-  }
-  if (before.score !== after.score) {
-    diffs.push(`Effective score differs: ${before.score} vs ${after.score}`);
-  }
-  if (before.nms_kind !== after.nms_kind) {
-    diffs.push(`Effective nms_kind differs: ${before.nms_kind} vs ${after.nms_kind}`);
-  }
-  const sigmaA = normalizeSigma(before.nms_sigma);
-  const sigmaB = normalizeSigma(after.nms_sigma);
-  if ((sigmaA === null) !== (sigmaB === null) || (sigmaA !== null && sigmaB !== null && floatDiffers(sigmaA, sigmaB))) {
+  threshold('iou');
+  exact('max_det');
+  exact('multi_label');
+  exact('head');
+  exact('fusion');
+  threshold('fusion_iou');
+  exact('score');
+  exact('nms_kind');
+  const sigmaA = before.nms_sigma ?? null;
+  const sigmaB = after.nms_sigma ?? null;
+  if (sigmaA === null || sigmaB === null ? sigmaA !== sigmaB : floatDiffers(sigmaA, sigmaB)) {
     diffs.push(`Effective nms_sigma differs: ${sigmaA ?? 'none'} vs ${sigmaB ?? 'none'}`);
   }
-  if (floatDiffers(before.iou_alpha, after.iou_alpha)) {
-    diffs.push(`Effective iou_alpha differs: ${formatThreshold(before.iou_alpha)} vs ${formatThreshold(after.iou_alpha)}`);
-  }
-  if (before.refine_edges !== after.refine_edges) {
-    diffs.push(`Effective refine_edges differs: ${before.refine_edges} vs ${after.refine_edges}`);
-  }
+  threshold('iou_alpha');
+  exact('refine_edges');
   return diffs;
 }
 

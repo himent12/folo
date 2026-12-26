@@ -2,6 +2,7 @@
 import type { LabelImage, LabelImagesAdded, LabelJob, Split, SystemInfo } from '$lib/api/types';
 import { createLoopedStressSource, createSyntheticVideoSource, type SyntheticVideoSource } from '$lib/video/fixtures';
 import { describeEffectiveMismatch, effectiveSettingsMatch } from '$lib/video/effective';
+import { planFrameUploads } from '$lib/video/handoff';
 import type { BeforeAfterVerdict, EvalSplitRole } from '$lib/video/ranking';
 import type { ClipRole } from '$lib/video/sampling';
 import type { ScanPhase, SelectedVideoFrame, VideoFrameSource } from '$lib/video/scanner';
@@ -92,27 +93,7 @@ export function partitionIncompleteUpload(
   remainingSelectedFrames: SelectedVideoFrame[];
   skippedTestFrames: LabelImagesAdded['skipped'][number][];
 } {
-  const seen = new Set<string>();
-  const ordered: { frame: SelectedVideoFrame; isReservedTest: boolean; fileName: string }[] = [];
-  const usedNames = new Set<string>();
-  const pushOrdered = (frame: SelectedVideoFrame, isReservedTest: boolean) => {
-    if (seen.has(frame.candidate.id)) return;
-    seen.add(frame.candidate.id);
-    let name = frame.fileName;
-    if (usedNames.has(name.toLowerCase())) {
-      const dot = name.lastIndexOf('.');
-      const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
-      for (let k = 2; usedNames.has(name.toLowerCase()); k++) name = `${stem}-${k}${ext}`;
-    }
-    usedNames.add(name.toLowerCase());
-    ordered.push({ frame, isReservedTest, fileName: name });
-  };
-  for (const frame of [...representativeFrames, ...selectedFrames.filter((f) => f.candidate.splitHint === 'test')]) {
-    pushOrdered(frame, true);
-  }
-  for (const frame of selectedFrames) {
-    if (frame.candidate.splitHint !== 'test') pushOrdered(frame, false);
-  }
+  const ordered = planFrameUploads(selectedFrames, representativeFrames);
   const clampedUnsent = Math.max(0, Math.min(ordered.length, Math.floor(unsent)));
   const splitAt = ordered.length - clampedUnsent;
   const sentReservedNames = new Set(
@@ -143,8 +124,7 @@ export interface ClipEntry {
 
 export const RESERVED_TEST_WARN_RE = /^\d+ reserved untouched test frame(?:\(s\)|s)? (?:is|are) still unreviewed\b/;
 
-export const isAbort = (err: unknown): boolean =>
-  (err instanceof DOMException && err.name === 'AbortError') || (err instanceof Error && err.name === 'AbortError');
+export { isAbortError as isAbort } from '$lib/video/scanner';
 
 export const clampInt = (v: number, lo: number, hi: number, fallback: number): number =>
   Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.floor(v))) : fallback;

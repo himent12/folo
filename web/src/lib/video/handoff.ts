@@ -14,15 +14,18 @@ import {
   type EvalRunSnapshot,
   type EvalSplitRole,
 } from './ranking';
-import { frameFileName, type SelectedVideoFrame } from './scanner';
+import { encodedFrameName, type SelectedVideoFrame } from './scanner';
 
-export interface UploadFrameOptions {
-  fileName?: string;
-  blob?: Blob;
+interface UploadModelInfo {
   modelId?: string | null;
   modelName?: string | null;
   compareModelId?: string | null;
   compareModelName?: string | null;
+}
+
+export interface UploadFrameOptions extends UploadModelInfo {
+  fileName?: string;
+  blob?: Blob;
 }
 
 export interface PreparedFrameUpload {
@@ -30,17 +33,13 @@ export interface PreparedFrameUpload {
   meta: UploadImageMeta;
 }
 
-export interface UploadVideoSelectionOptions {
+export interface UploadVideoSelectionOptions extends UploadModelInfo {
   existingJobId?: string;
   jobName?: string;
   classes?: readonly string[];
   instructions?: string;
   selectedFrames: readonly SelectedVideoFrame[];
   representativeFrames?: readonly SelectedVideoFrame[];
-  modelId?: string | null;
-  modelName?: string | null;
-  compareModelId?: string | null;
-  compareModelName?: string | null;
   /** When `false` (default), throws `ReservedTestUploadConflictError` if any reserved `test` frame is skipped on ingest. */
   allowSkippedTest?: boolean;
   onProgress?: (p: UploadProgress) => void;
@@ -167,8 +166,7 @@ export function toUploadMeta(frame: SelectedVideoFrame | CandidateFrame, opts?: 
   const candidate = isSelectedFrame(frame) ? frame.candidate : frame;
   const blob = opts?.blob ?? (isSelectedFrame(frame) ? frame.blob : undefined);
   if (!blob) throw new Error(`toUploadMeta requires a Blob for frame "${candidate.id}".`);
-  const ext = blob.type === 'image/bmp' ? 'bmp' : blob.type === 'image/png' ? 'png' : 'jpg';
-  const fileName = opts?.fileName ?? (isSelectedFrame(frame) ? frame.fileName : frameFileName(candidate.clip, candidate.timestampMs, candidate.frameIndex, ext));
+  const fileName = opts?.fileName ?? (isSelectedFrame(frame) ? frame.fileName : encodedFrameName(candidate, blob));
   const file = new File([blob], fileName, { type: blob.type || 'image/jpeg' });
   const validScored = candidate.boxes.flatMap((b, idx) => {
     const { class: cls, x1, y1, x2, y2 } = b;
@@ -207,6 +205,36 @@ export function toUploadMeta(frame: SelectedVideoFrame | CandidateFrame, opts?: 
   return { file, meta };
 }
 
+/** Compute the same test-first order and case-insensitive filenames for upload and partial retry. */
+export function planFrameUploads(
+  selectedFrames: readonly SelectedVideoFrame[],
+  representativeFrames: readonly SelectedVideoFrame[],
+) {
+  const seen = new Set<string>();
+  const ordered: { frame: SelectedVideoFrame; isReservedTest: boolean; fileName: string }[] = [];
+  const usedNames = new Set<string>();
+  const pushOrdered = (frame: SelectedVideoFrame, isReservedTest: boolean) => {
+    if (seen.has(frame.candidate.id)) return;
+    seen.add(frame.candidate.id);
+    let name = frame.fileName;
+    if (usedNames.has(name.toLowerCase())) {
+      const dot = name.lastIndexOf('.');
+      const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+      for (let k = 2; usedNames.has(name.toLowerCase()); k++) name = `${stem}-${k}${ext}`;
+    }
+    usedNames.add(name.toLowerCase());
+    ordered.push({ frame, isReservedTest, fileName: name });
+  };
+  for (const frame of representativeFrames) pushOrdered(frame, true);
+  for (const frame of selectedFrames) {
+    if (frame.candidate.splitHint === 'test') pushOrdered(frame, true);
+  }
+  for (const frame of selectedFrames) {
+    if (frame.candidate.splitHint !== 'test') pushOrdered(frame, false);
+  }
+  return ordered;
+}
+
 /**
  * Creates (or appends to) a labeling job and uploads frames with full provenance and box proposals.
  * Always uploads reserved `test` holdout frames FIRST (before `val`/`train`) so job-level SHA-256
@@ -228,46 +256,15 @@ export async function uploadVideoSelectionToJob(
     jobId = created.id;
   }
 
-  // Upload reserved test frames FIRST so server SHA-256 dedup cannot evict held-out test footage in favor of train/val.
-  const seenIds = new Set<string>();
-  const reservedTestFrames: SelectedVideoFrame[] = [];
-  for (const frame of [...(opts.representativeFrames ?? []), ...opts.selectedFrames.filter((f) => f.candidate.splitHint === 'test')]) {
-    if (seenIds.has(frame.candidate.id)) continue;
-    seenIds.add(frame.candidate.id);
-    reservedTestFrames.push(frame);
-  }
-  const nonTestFrames: SelectedVideoFrame[] = [];
-  for (const frame of opts.selectedFrames) {
-    if (frame.candidate.splitHint === 'test' || seenIds.has(frame.candidate.id)) continue;
-    seenIds.add(frame.candidate.id);
-    nonTestFrames.push(frame);
-  }
-  const orderedFrames: { frame: SelectedVideoFrame; isReservedTest: boolean }[] = [
-    ...reservedTestFrames.map((frame) => ({ frame, isReservedTest: true })),
-    ...nonTestFrames.map((frame) => ({ frame, isReservedTest: false })),
-  ];
-
-  const usedNames = new Set<string>();
+  const orderedFrames = planFrameUploads(opts.selectedFrames, opts.representativeFrames ?? []);
   const reservedTestNames = new Set<string>();
   const files: File[] = [];
   const metas: UploadImageMeta[] = [];
 
-  for (const { frame, isReservedTest } of orderedFrames) {
-    let name = frame.fileName;
-    if (usedNames.has(name.toLowerCase())) {
-      const dot = name.lastIndexOf('.');
-      const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
-      for (let k = 2; usedNames.has(name.toLowerCase()); k++) name = `${stem}-${k}${ext}`;
-    }
-    usedNames.add(name.toLowerCase());
-    if (isReservedTest) reservedTestNames.add(name);
-    const prepared = toUploadMeta(frame, {
-      fileName: name,
-      modelId: opts.modelId,
-      modelName: opts.modelName,
-      compareModelId: opts.compareModelId,
-      compareModelName: opts.compareModelName,
-    });
+  const { modelId, modelName, compareModelId, compareModelName } = opts;
+  for (const { frame, isReservedTest, fileName } of orderedFrames) {
+    if (isReservedTest) reservedTestNames.add(fileName);
+    const prepared = toUploadMeta(frame, { fileName, modelId, modelName, compareModelId, compareModelName });
     files.push(prepared.file);
     metas.push(prepared.meta);
   }

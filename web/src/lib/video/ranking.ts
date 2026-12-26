@@ -72,18 +72,21 @@ export interface ReviewSelectionResult {
   warnings: string[];
 }
 
-export interface PerClassEvalSnapshot {
-  class: number;
-  name: string;
+interface EvalMetrics {
   map50: number;
   map50_95: number;
   precision: number;
   recall: number;
 }
 
+export interface PerClassEvalSnapshot extends EvalMetrics {
+  class: number;
+  name: string;
+}
+
 export type EvalSplitRole = 'untouched_test' | 'checkpoint_val' | 'train';
 
-export interface EvalRunSnapshot {
+export interface EvalRunSnapshot extends EvalMetrics {
   modelId: string;
   modelName: string;
   split: Split;
@@ -93,10 +96,6 @@ export interface EvalRunSnapshot {
   iou: number;
   images: number;
   boxes: number;
-  map50: number;
-  map50_95: number;
-  precision: number;
-  recall: number;
   perClass: readonly PerClassEvalSnapshot[];
   /** Optional dataset revision verified across evaluation calls (`null` if revision changed or could not be verified). */
   datasetRevision?: string | null;
@@ -127,12 +126,7 @@ export interface BeforeAfterComparison {
   settingDifferences: string[];
   splitRole: EvalSplitRole | 'mixed';
   disclosure: string | null;
-  deltas: {
-    map50_95: number;
-    map50: number;
-    precision: number;
-    recall: number;
-  };
+  deltas: EvalMetrics;
   perClass: PerClassEvalDelta[];
   improvedClasses: string[];
   regressedClasses: string[];
@@ -321,40 +315,30 @@ export function selectReviewFrames(
     return 'ok';
   };
 
-  const recordRejection = (verdict: 'dup_same' | 'dup_cross' | 'guard_gap' | 'temporal_gap'): void => {
-    if (verdict === 'dup_cross') {
-      droppedDuplicates++;
-      crossSplitDuplicates++;
-    } else if (verdict === 'dup_same') {
-      droppedDuplicates++;
-    } else if (verdict === 'guard_gap') {
-      droppedGuardGap++;
-    }
-  };
-
   const pickFromPool = (pool: readonly CandidateFrame[], handled: Uint8Array, quota: number, seedDiversity: boolean): number => {
     if (quota <= 0 || pool.length === 0) return 0;
     let picked = 0;
 
-    const acceptAt = (idx: number): void => {
+    function tryPick(idx: number): boolean {
       const c = pool[idx]!;
+      const verdict = checkEligibility(c);
       handled[idx] = 1;
+      if (verdict !== 'ok') {
+        if (verdict === 'dup_cross' || verdict === 'dup_same') droppedDuplicates++;
+        if (verdict === 'dup_cross') crossSplitDuplicates++;
+        if (verdict === 'guard_gap') droppedGuardGap++;
+        return false;
+      }
       selected.push(c);
       allAccepted.push(c);
       for (const r of c.reasons) coveredReasons.add(r);
       picked++;
-    };
+      return true;
+    }
 
     // Phase A: accept top eligible candidate in this pool first, then seed uncovered active signal categories.
-    for (let i = 0; i < pool.length && picked === 0; i++) {
-      if (handled[i]) continue;
-      const verdict = checkEligibility(pool[i]!);
-      if (verdict === 'ok') {
-        acceptAt(i);
-      } else {
-        handled[i] = 1;
-        recordRejection(verdict);
-      }
+    for (let i = 0; i < pool.length; i++) {
+      if (!handled[i] && tryPick(i)) break;
     }
 
     if (seedDiversity && picked < quota && budget >= ACTIVE_REASONS.length) {
@@ -364,27 +348,14 @@ export function selectReviewFrames(
           if (handled[i]) continue;
           const c = pool[i]!;
           if (c.priorityScore <= 0 || !c.reasons.includes(reason)) continue;
-          const verdict = checkEligibility(c);
-          if (verdict === 'ok') {
-            acceptAt(i);
-            break;
-          }
-          handled[i] = 1;
-          recordRejection(verdict);
+          if (tryPick(i)) break;
         }
       }
     }
 
     // Phase B: fill remaining quota strictly in deterministic priority order.
     for (let i = 0; i < pool.length && picked < quota; i++) {
-      if (handled[i]) continue;
-      const verdict = checkEligibility(pool[i]!);
-      handled[i] = 1;
-      if (verdict === 'ok') {
-        acceptAt(i);
-      } else {
-        recordRejection(verdict);
-      }
+      if (!handled[i]) tryPick(i);
     }
 
     return picked;
@@ -548,56 +519,34 @@ export function compareBeforeAfter(before: EvalRunSnapshot, after: EvalRunSnapsh
     const a = afterByClass.get(id) ?? null;
     const name = a?.name ?? b?.name ?? `class ${id}`;
 
+    const row: PerClassEvalDelta = {
+      class: id,
+      name,
+      before: b,
+      after: a,
+      deltaMap50: null,
+      deltaMap50_95: null,
+      deltaPrecision: null,
+      deltaRecall: null,
+      status: !b ? 'added' : !a ? 'removed' : 'unchanged',
+    };
     if (b && a) {
-      const dMap50 = a.map50 - b.map50;
-      const dMap50_95 = a.map50_95 - b.map50_95;
-      const dPrec = a.precision - b.precision;
-      const dRec = a.recall - b.recall;
+      row.deltaMap50 = a.map50 - b.map50;
+      row.deltaMap50_95 = a.map50_95 - b.map50_95;
+      row.deltaPrecision = a.precision - b.precision;
+      row.deltaRecall = a.recall - b.recall;
 
-      let status: PerClassDeltaStatus = 'unchanged';
-      if (dMap50_95 < -METRIC_EPS || (Math.abs(dMap50_95) <= METRIC_EPS && dMap50 < -METRIC_EPS)) {
-        status = 'regressed';
+      // Use mAP50 as the tie-breaker only within the mAP50-95 tolerance.
+      const delta = Math.abs(row.deltaMap50_95) <= METRIC_EPS ? row.deltaMap50 : row.deltaMap50_95;
+      if (delta < -METRIC_EPS) {
+        row.status = 'regressed';
         regressedClasses.push(name);
-      } else if (dMap50_95 > METRIC_EPS || (Math.abs(dMap50_95) <= METRIC_EPS && dMap50 > METRIC_EPS)) {
-        status = 'improved';
+      } else if (delta > METRIC_EPS) {
+        row.status = 'improved';
         improvedClasses.push(name);
       }
-      perClass.push({
-        class: id,
-        name,
-        before: b,
-        after: a,
-        deltaMap50: dMap50,
-        deltaMap50_95: dMap50_95,
-        deltaPrecision: dPrec,
-        deltaRecall: dRec,
-        status,
-      });
-    } else if (a) {
-      perClass.push({
-        class: id,
-        name,
-        before: null,
-        after: a,
-        deltaMap50: null,
-        deltaMap50_95: null,
-        deltaPrecision: null,
-        deltaRecall: null,
-        status: 'added',
-      });
-    } else if (b) {
-      perClass.push({
-        class: id,
-        name,
-        before: b,
-        after: null,
-        deltaMap50: null,
-        deltaMap50_95: null,
-        deltaPrecision: null,
-        deltaRecall: null,
-        status: 'removed',
-      });
     }
+    perClass.push(row);
   }
 
   const splitRole: EvalSplitRole | 'mixed' = before.splitRole === after.splitRole ? before.splitRole : 'mixed';
