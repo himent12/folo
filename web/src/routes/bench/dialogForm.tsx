@@ -6,7 +6,7 @@ import { ApiError, hub } from '$lib/api/index';
 import { LiveBench } from '$lib/api/liveBench';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
-import type { LabelAgent, SystemInfo } from '$lib/api/types';
+import type { BenchEntry, LabelAgent, SystemInfo } from '$lib/api/types';
 import { BENCH_FEATURE } from '$lib/bench/rules';
 import { metric } from '$lib/format';
 import { href, router } from '$lib/router';
@@ -115,10 +115,20 @@ export function useBenchLive(benchId: () => string) {
   const noBench = computed(() => benchUnavailable(system.data));
   const noLabel = computed(() => labelUnavailable(system.data));
   const live = new LiveBench(() => (noBench.get() ? null : benchId() || null));
+  // Running the same checkpoint twice can produce two entries with the same name and score.
+  const repeated = computed(() => {
+    const seen = new Set<string>(), duplicates = new Set<string>();
+    for (const e of live.entries) {
+      if (seen.has(e.name)) duplicates.add(e.name);
+      seen.add(e.name);
+    }
+    return duplicates;
+  });
+  const entryLabel = (e: BenchEntry | null) => !e ? 'the entry' : repeated.get().has(e.name) ? `${e.name} · ${e.id}` : e.name;
   const unsupported = computed(() => benchUnavailable(system.data, live.error));
   const whenBench = <T,>(fn: (s: AbortSignal) => Promise<T>, opts?: { labelOnly?: boolean; empty?: T; startFrom?: () => Resource<T> | null | undefined }): Resource<T> =>
     new Resource<T>((s) => (noBench.get() ? Promise.resolve(opts?.empty as T) : opts?.labelOnly && noLabel.get() ? Promise.resolve([] as unknown as T) : fn(s)), opts?.startFrom ? { startFrom: opts.startFrom } : undefined);
-  return { system, noBench, noLabel, live, unsupported, whenBench };
+  return { system, noBench, noLabel, live, entryLabel, unsupported, whenBench };
 }
 
 /** Syncs a benchmark page's Add Entry dialog open/kind state with `?add=model|agent|external`. */

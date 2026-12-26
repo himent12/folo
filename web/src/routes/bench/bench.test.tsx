@@ -394,6 +394,39 @@ describe('the benchmark page & plan editing', () => {
     expect(submitBtn().disabled).toBe(false);
   });
 
+  it('distinguishes repeated names when selecting or deleting an entry', async () => {
+    const remove = vi.spyOn(hub.api, 'deleteBenchEntry');
+    await page('/benchmarks/bn_3c90');
+    const row = (id: string) => q<HTMLElement>(`table.board tr[data-id="${id}"]`);
+    expect(q('.m-partial').parentElement!.textContent).toMatch(/partial\s+\d/);
+    clickBtn('Select', q('.phone-pick'));
+    for (const id of ['be_f100', 'be_f101']) {
+      const label = `fasteners-s-v1 · ${id}`;
+      const phone = q<HTMLAnchorElement>(`ul.rows a[href$="/entries/${id}"]`);
+      expect(row(id).getAttribute('aria-label')).toBe(label);
+      expect(q('a.name', row(id)).getAttribute('aria-label')).toBe(label);
+      expect(q('td.lead', row(id)).textContent).toContain(id);
+      expect(phone.textContent).toContain(id);
+      for (const parent of [row(id), phone.closest('li')!]) {
+        expect(q('input[type="checkbox"]', parent).getAttribute('aria-label')).toBe(`Select ${label} for comparison`);
+      }
+    }
+    await clickMenuItem(env.target, 'Actions for fasteners-s-v1 · be_f100', 'Delete entry');
+    expect(dlg().textContent).toContain('Delete fasteners-s-v1 · be_f100?');
+    clickBtn('Delete entry', dlg());
+    await settle();
+    expect(remove).toHaveBeenCalledWith('bn_3c90', 'be_f100');
+    expect(row('be_f101').getAttribute('aria-label')).toBe('fasteners-s-v1');
+  });
+
+  it('names the exact result when deleting from an entry page with a repeated name', async () => {
+    await env.page(BenchEntryPage, '/benchmarks/bn_3c90/entries/be_f101', 16);
+    expect(document.title).toBe('fasteners-s-v1 · be_f101 · FOLO Studio');
+    await clickMenuItem(env.target, 'More entry actions', 'Delete entry');
+    expect(dlg().textContent).toContain('Delete fasteners-s-v1 · be_f101?');
+    clickBtn('Cancel', dlg());
+  });
+
   it('waits for entries before rendering empty state, labels Complete accurately, and orders/caps Compare selection', async () => {
     vi.useFakeTimers();
     try {

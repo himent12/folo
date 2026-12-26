@@ -143,7 +143,7 @@ export default function Benchmark() {
       router.go(`/benchmarks/${encodeURIComponent(id.get())}/loops/${encodeURIComponent(l)}`, { replace: true });
   });
 
-  const { live, unsupported, whenBench } = useBenchLive(() => id.get());
+  const { live, entryLabel, unsupported, whenBench } = useBenchLive(() => id.get());
   const catalog = whenBench((s) => hub.api.benchCatalog(s));
   const agents = whenBench((s) => hub.api.labelAgents(s), { labelOnly: true });
   const models = whenBench((s) => hub.api.models(s));
@@ -262,7 +262,7 @@ export default function Benchmark() {
     if (tab.peek() !== 'leaderboard') setQuery({ tab: null });
     // page-level: AddEntryDialog closes before calling onstarted.
     const detail = e.status === 'done' && e.score ? `score ${e.score.total.toFixed(1)}` : entryStatus(e).label.toLowerCase();
-    toast.success(e.status === 'done' ? 'Entry scored' : 'Entry added', `${e.name} · ${detail}`);
+    toast.success(e.status === 'done' ? 'Entry scored' : 'Entry added', `${entryLabel(e)} · ${detail}`);
   }
 
   const ctx = () => bench.peek()?.id ?? '';
@@ -279,12 +279,13 @@ export default function Benchmark() {
     return (same) => { if (same) live.putEntry(stopped, mark); if (same && stopAct.open.peek()?.id === e.id) stopAct.open.set(null); };
   });
   const removeEntry = () => runEntryAct(removeAct, 'Could not delete the entry', async (b, e) => {
+    const label = entryLabel(e);
     await hub.api.deleteBenchEntry(b.id, e.id);
     return (same) => {
       if (same) live.dropEntry(e.id);
       if (same && removeAct.open.peek()?.id === e.id) removeAct.open.set(null);
       // page-level: confirm dialog closed above or moved off this benchmark.
-      toast.success(`Deleted ${e.name}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
+      toast.success(`Deleted ${label}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
     };
   });
   const removeBench = () => {
@@ -369,7 +370,7 @@ export default function Benchmark() {
       ...(!addWhy.get() ? [{ id: 'bench-add', label: 'Add entry', match: ['New entry', 'Benchmark a model'], icon: Plus, run: () => !addWhy.peek() && openAdd('model') }] : []),
       ...(comparing.get() ? [{ id: 'bench-compare', label: 'Compare selected entries', icon: GitCompare, run: () => router.go(comparePath(b.id, selected.peek(), board.peek())) }] : []),
       ...(editable.get() ? [{ id: 'bench-design', label: 'Design the plan with an agent', icon: Sparkles, run: () => (setQuery({ tab: 'conditions' }), designOpen.set(true)) }] : []),
-      ...live.entries.filter((x) => x.status === 'running' || x.status === 'queued').map((e) => ({ id: `bench-stop-${e.id}`, label: `Stop entry ${e.name}`, icon: Square, run: () => stopAct.open.set(e) })),
+      ...live.entries.filter((x) => x.status === 'running' || x.status === 'queued').map((e) => ({ id: `bench-stop-${e.id}`, label: `Stop entry ${entryLabel(e)}`, icon: Square, run: () => stopAct.open.set(e) })),
       ...(!offline.get() ? [{ id: 'bench-loop-new', label: 'New self-improvement loop', match: ['New loop'], icon: Repeat, run: () => (setQuery({ tab: 'loops' }), loopOpen.set(true)) }] : []),
       ...(canChart.get() ? [{ id: 'bench-export-svg', label: 'Export leaderboard chart (SVG)', icon: Download, run: () => exportBoard('svg') }] : []),
       ...(hasEntries.get() ? [{ id: 'bench-export-csv', label: 'Export leaderboard CSV', icon: Download, run: () => exportBoard('csv') }, { id: 'bench-export-json', label: 'Export leaderboard JSON', icon: Download, run: () => exportBoard('json') }] : []),
@@ -463,7 +464,7 @@ export default function Benchmark() {
               ) : tab.get() === 'loops' ? (
                 <LoopsTab bench={b()} loops={live.loops} entries={live.entries} datasets={datasets.data} jobs={jobs.data} onnew={() => loopOpen.set(true)} offline={offline.get()} />
               ) : (
-                <Leaderboard bench={b()} entries={live.entries} catalog={catalog.data} agents={agents.data} bind:selected={selected} lost={live.lost !== null} addWhy={addWhy.get()} onadd={() => !addWhy.peek() && openAdd('model')} onstop={(e) => stopAct.open.set(e)} ondelete={(e) => removeAct.open.set(e)} oncompare={() => router.go(comparePath(b().id, selected.peek(), board.peek()))} />
+                <Leaderboard bench={b()} entries={live.entries} entryLabel={entryLabel} catalog={catalog.data} agents={agents.data} bind:selected={selected} lost={live.lost !== null} addWhy={addWhy.get()} onadd={() => !addWhy.peek() && openAdd('model')} onstop={(e) => stopAct.open.set(e)} ondelete={(e) => removeAct.open.set(e)} oncompare={() => router.go(comparePath(b().id, selected.peek(), board.peek()))} />
               )}
             </div>
           </Page>
@@ -471,8 +472,8 @@ export default function Benchmark() {
           {catalog.data ? <DesignDialog bind:open={designOpen} bench={b()} catalog={catalog.data} current={draft.get()} agents={agents.data} agentsError={agents.error} retryAgents={() => agents.refresh()} choice={choice} onuse={(p) => { typed.set({}); draft.set(clonePlan(p)); }} /> : null}
           <NewLoopDialog bind:open={loopOpen} bench={b()} models={models.data} datasets={datasets.data} jobs={jobs.data} entries={live.entries} onstarted={loopStarted} />
           <EditBenchDialog bind:open={editOpen} bench={b()} onsave={(change) => live.act(() => hub.api.updateBench(b().id, change))} />
-          <ConfirmDialog open={!!stopAct.open.get()} busy={stopAct.busy.get()} status={stopAct.status} title={`Stop ${stopAct.open.get()?.name ?? 'the entry'}?`} description="It ends what is in flight. A stopped entry has no score: what it ran so far is not kept." cancelLabel="Keep running" confirmLabel="Stop entry" icon={Square} onClose={() => stopAct.open.set(null)} onConfirm={stopEntry} />
-          <ConfirmDialog open={!!removeAct.open.get()} busy={removeAct.busy.get()} status={removeAct.status} title={`Delete ${removeAct.open.get()?.name ?? 'the entry'}?`} description="Removes the entry and its result from the leaderboard. The model, its files and the benchmark's images are not touched." confirmLabel="Delete entry" icon={Trash} onClose={() => removeAct.open.set(null)} onConfirm={removeEntry} />
+          <ConfirmDialog open={!!stopAct.open.get()} busy={stopAct.busy.get()} status={stopAct.status} title={`Stop ${entryLabel(stopAct.open.get())}?`} description="It ends what is in flight. A stopped entry has no score: what it ran so far is not kept." cancelLabel="Keep running" confirmLabel="Stop entry" icon={Square} onClose={() => stopAct.open.set(null)} onConfirm={stopEntry} />
+          <ConfirmDialog open={!!removeAct.open.get()} busy={removeAct.busy.get()} status={removeAct.status} title={`Delete ${entryLabel(removeAct.open.get())}?`} description="Removes the entry and its result from the leaderboard. The model, its files and the benchmark's images are not touched." confirmLabel="Delete entry" icon={Trash} onClose={() => removeAct.open.set(null)} onConfirm={removeEntry} />
           <ConfirmDialog open={deleteAct.open.get()} busy={deleteAct.busy.get()} status={deleteAct.status} title={`Delete ${b().name}?`} description="Removes the benchmark, its copy of the images, its entries and its loops. Models, runs and datasets (a loop's included) are not touched." confirmLabel="Delete benchmark" icon={Trash} reason={busyWhy.get()} onClose={() => deleteAct.open.set(false)} onConfirm={removeBench} />
           <Dialog
             open={!!leaving.get()} title="Save the plan?" size="sm" onclose={() => leaving.set(null)} onbeforeclose={() => !saving.peek()}
