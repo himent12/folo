@@ -94,7 +94,7 @@ export default function EnvGallery(props: {
     >
       <div class="gal-wrap">
         <div class="gal-bar">
-          <Segmented<EnvSourceFilter> size="sm" label="Filter environments by source" value={filter.get()} onchange={(v) => filter.set(v)} options={FILTER_OPTIONS} />
+          <Segmented<EnvSourceFilter> wrap size="sm" label="Filter environments by source" value={filter.get()} onchange={(v) => filter.set(v)} options={FILTER_OPTIONS} />
           <span class="sel-note num">
             {props.selectedIds.length === 0 ? 'Select one or more environments to launch RL training.' : `${count(props.selectedIds.length, 'environment')} queued for training`}
           </span>
@@ -202,11 +202,11 @@ export default function EnvGallery(props: {
 }
 
 css`
-  .gal-wrap { display: grid; gap: var(--space-4); }
+  .gal-wrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
   .gal-acts, .gal-bar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
   .gal-bar { justify-content: space-between; }
   .sel-note { font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .env-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(264px, 1fr)); gap: var(--space-3); }
+  .env-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(264px, 100%), 1fr)); gap: var(--space-3); }
   .env-card { display: grid; grid-template-rows: auto 1fr; border-radius: var(--radius-md); border: 1px solid var(--line-default); background: var(--bg-raised); overflow: hidden; transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
   .env-card:hover { border-color: var(--line-strong); }
   .env-card.selected { border-color: var(--accent-line); box-shadow: inset 0 0 0 1px var(--accent-line); }
@@ -221,7 +221,7 @@ css`
   .badges { display: flex; flex-wrap: wrap; gap: var(--space-1); }
   .env-desc { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
   .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-  .chip { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 var(--space-1-5); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .chip { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; overflow-wrap: anywhere; padding: 0 var(--space-1-5); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .sw { width: 6px; height: 6px; border-radius: 2px; flex-shrink: 0; }
   .env-meta { font-size: var(--type-sm-size); color: var(--text-tertiary); margin-top: auto; }
 `;

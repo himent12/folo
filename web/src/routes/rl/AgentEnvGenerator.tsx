@@ -230,13 +230,13 @@ export default function AgentEnvGenerator(props: {
 
 css`
   .gen-layout { display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: var(--space-5); align-items: start; }
-  .col-agent, .col-goal { display: grid; gap: var(--space-4); min-width: 0; }
+  .col-agent, .col-goal { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); min-width: 0; }
   .col-agent :global(.seg) { justify-self: start; }
   .prompt-chips { display: flex; flex-wrap: wrap; gap: var(--space-1-5); }
   .prompt-chip { padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); border: 1px solid var(--line-default); background: var(--bg-inset); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); text-align: left; cursor: pointer; transition: border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
   .prompt-chip:hover { border-color: var(--line-strong); color: var(--text-primary); }
   .gen-controls { display: flex; flex-wrap: wrap; gap: var(--space-4); align-items: start; }
-  .count-row { display: flex; align-items: center; gap: var(--space-2); }
+  .count-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .count-input { width: 68px; }
   .gen-submit { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-3); }
   .gate-why { font-size: var(--type-sm-size); color: var(--text-tertiary); }

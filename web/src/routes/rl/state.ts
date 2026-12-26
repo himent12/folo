@@ -106,14 +106,15 @@ export function formatActionSpace(space: WorldActionSpace | null | undefined): s
   return `Continuous (${space.dim}D)`;
 }
 
-export function transferSummaryCopy(model: RlBaseModel): { label: string; tone: 'success' | 'info' } {
+/** Keep the repeated card label short. The selection summary explains the full transfer path. */
+export function transferSummaryCopy(model: RlBaseModel, compact = false): { label: string; tone: 'success' | 'info' } {
   if (model.ready_for_direct_rl) {
     return {
       label: model.kind === 'omni-rl' ? 'Continue RL directly' : 'Direct Omni RL',
       tone: 'success',
     };
   }
-  return { label: 'Auto weight-transfer + dynamics adaptation → RL', tone: 'info' };
+  return { label: compact ? 'Transfer weights and adapt dynamics' : 'Auto weight-transfer + dynamics adaptation → RL', tone: 'info' };
 }
 
 /** Tailored starter goals adapted to the selected base model's kind and semantic classes. */

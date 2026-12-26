@@ -298,7 +298,9 @@ folo serve                      # http://127.0.0.1:7878
   Each run builds a small world model on the CPU and trains an actor and critics in it. No dataset or
   checkpoint is required. **Stop experiment** cancels the current run.
   For a longer project with your own base model, generated environments and saved policies,
-  open **RL** in the sidebar. The server advertises this workspace separately through `rl`.
+  open **RL** in the sidebar. Each model card tells you whether you can start RL directly or need
+  to transfer weights and adapt the dynamics first. Select a model to see its full training path.
+  The server advertises this workspace separately through `rl`.
 
   **Simulator returns** compares the trained actor, the same actor before training and random actions on
   the same three unseen starts. A change of zero or a decrease is possible with these short budgets.
