@@ -234,9 +234,11 @@ describe('CommandPalette entities, capabilities, async isolation & lifecycle', (
     mountPalette(open);
     const input = combobox(), selected = () => input.getAttribute('aria-activedescendant');
     const initial = selected();
-    for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'k']) {
-      expect(pressKey(input, key, { isComposing: true, ctrlKey: key === 'k' }).defaultPrevented).toBe(false);
-      expect(selected()).toBe(initial);
+    for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
+      for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'k']) {
+        expect(pressKey(input, key, { ...composition, ctrlKey: key === 'k' }).defaultPrevented).toBe(false);
+        expect(selected()).toBe(initial);
+      }
     }
     expect(toggle).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
