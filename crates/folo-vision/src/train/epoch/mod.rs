@@ -423,7 +423,7 @@ impl Trainer {
         };
         feed::batch_source(iter, self.device)
     }
-    fn is_mosaic_closed(&self, e: u32) -> bool {
+    pub(super) fn is_mosaic_closed(&self, e: u32) -> bool {
         let a = &self.cfg.augment;
         a.mosaic > 0.0 && a.close_mosaic_epochs(self.cfg.epochs) > 0 && !a.mosaic_active(e, self.cfg.epochs)
     }

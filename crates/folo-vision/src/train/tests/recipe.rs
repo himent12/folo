@@ -330,6 +330,305 @@ fn ema_bn_recalibrate_updates_stats_preserves_weights_and_guards_nonfinite() {
     assert!(RunningStats::all_finite(res.ema_detector().unwrap()).unwrap());
 }
 
+type LogBuffer = Arc<std::sync::Mutex<Vec<(folo_api::LogLevel, String)>>>;
+
+fn collect_log_sink() -> (LogBuffer, EventSink) {
+    let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink_logs = Arc::clone(&logs);
+    let sink: EventSink = Box::new(move |ev: &folo_api::RunEvent| {
+        if let folo_api::RunEvent::Log(l) = ev {
+            sink_logs.lock().unwrap().push((l.level, l.message.clone()));
+        }
+    });
+    (logs, sink)
+}
+
+fn bn_running_bytes(det: &crate::model::Detector, prefix: &str) -> Vec<(String, Vec<u8>)> {
+    snap_bytes(det, prefix)
+        .into_iter()
+        .filter(|(n, _)| n.ends_with(".running_mean") || n.ends_with(".running_var"))
+        .collect()
+}
+
+#[test]
+fn bn_freeze_close_mosaic_skips_ema_bn_recalibrate_and_keeps_stats_aligned() {
+    let data = synthetic_data(6, &["circle", "square"], 59, 0.34);
+    let mut base = small_cfg(OptimizerChoice::Musgd);
+    base.epochs = 4;
+    base.bn_freeze_close_mosaic = true;
+    base.augment =
+        folo_data::AugmentConfig { mosaic: 1.0, close_mosaic: 2, ..folo_data::AugmentConfig::none() };
+
+    let mut cfg_recal = base.clone();
+    cfg_recal.ema_bn_recalibrate_batches = 2;
+    // Backward-compatible: configs setting both flags remain valid.
+    cfg_recal.validate().unwrap();
+
+    // Verify live BN running stats actually freeze at end of epoch 2 (before mosaic closes at epoch 3).
+    let dir = TestDir::new("bn-freeze-recal-mid");
+    let mut mid = Trainer::new(
+        base.clone(),
+        data.clone(),
+        TrainOptions {
+            run_dir: Some(dir.to_path_buf()),
+            after_epoch: Some(Box::new(super::StopAfter(2))),
+            ..TrainOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(mid.run().unwrap().epochs_completed, 2);
+    let frozen_live_bn = bn_running_bytes(mid.detector(), "");
+
+    let mut baseline = Trainer::new(base, data.clone(), TrainOptions::default()).unwrap();
+    assert_eq!(baseline.run().unwrap().epochs_completed, 4);
+    assert_eq!(
+        bn_running_bytes(baseline.detector(), ""),
+        frozen_live_bn,
+        "live BN running stats must stay frozen during closed-mosaic epochs 3..=4"
+    );
+
+    let (logs, sink) = collect_log_sink();
+    let mut guarded =
+        Trainer::new(cfg_recal, data.clone(), TrainOptions { events: Some(sink), ..TrainOptions::default() })
+            .unwrap();
+    assert_eq!(guarded.run().unwrap().epochs_completed, 4);
+
+    // Neither `mosaic_just_closed` (epoch 3) nor final epoch (epoch 4) may overwrite EMA BN stats.
+    assert_eq!(snap_bytes(guarded.detector(), ""), snap_bytes(baseline.detector(), ""));
+    assert_eq!(
+        snap_bytes(guarded.ema_detector().unwrap(), ""),
+        snap_bytes(baseline.ema_detector().unwrap(), ""),
+        "EMA weights and BN stats must stay bit-exact identical to recal=0 when bn_freeze_close_mosaic freezes BN"
+    );
+
+    let msgs = logs.lock().unwrap();
+    for ep in [3, 4] {
+        let expected = format!(
+            "epoch {ep}: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics"
+        );
+        assert!(
+            msgs.iter().any(|(lvl, m)| *lvl == folo_api::LogLevel::Info && m == &expected),
+            "missing expected skip log for epoch {ep}; logs: {msgs:?}"
+        );
+    }
+    assert!(
+        !msgs.iter().any(|(_, m)| m.contains("recalibrated")),
+        "recalibration must not run on closed-mosaic epochs when bn_freeze_close_mosaic=true; logs: {msgs:?}"
+    );
+
+    // When mosaic is never closed (`mosaic = 0.0`), `bn_freeze_close_mosaic` does not freeze BNs, so
+    // final-epoch EMA BN recalibration must still run normally.
+    let mut no_mosaic = small_cfg(OptimizerChoice::Musgd);
+    no_mosaic.epochs = 1;
+    no_mosaic.bn_freeze_close_mosaic = true;
+    no_mosaic.ema_bn_recalibrate_batches = 2;
+    let (nm_logs, nm_sink) = collect_log_sink();
+    let mut nm_tr =
+        Trainer::new(no_mosaic, data, TrainOptions { events: Some(nm_sink), ..TrainOptions::default() })
+            .unwrap();
+    assert_eq!(nm_tr.run().unwrap().epochs_completed, 1);
+    let nm_msgs = nm_logs.lock().unwrap();
+    assert!(
+        nm_msgs
+            .iter()
+            .any(|(lvl, m)| *lvl == folo_api::LogLevel::Info && m.contains("epoch 1: recalibrated")),
+        "expected recalibration when mosaic never closed; logs: {nm_msgs:?}"
+    );
+    assert!(!nm_msgs.iter().any(|(_, m)| m.contains("skipped EMA BatchNorm recalibration")));
+}
+
+#[test]
+fn ema_bn_recalibrate_runs_when_bn_freeze_close_mosaic_is_false() {
+    let data = synthetic_data(6, &["circle", "square"], 61, 0.34);
+    let mut base = small_cfg(OptimizerChoice::Musgd);
+    base.epochs = 4;
+    base.bn_freeze_close_mosaic = false;
+    base.augment =
+        folo_data::AugmentConfig { mosaic: 1.0, close_mosaic: 2, ..folo_data::AugmentConfig::none() };
+
+    let mut baseline = Trainer::new(base.clone(), data.clone(), TrainOptions::default()).unwrap();
+    assert_eq!(baseline.run().unwrap().epochs_completed, 4);
+
+    let mut cfg_recal = base;
+    cfg_recal.ema_bn_recalibrate_batches = 2;
+    let (logs, sink) = collect_log_sink();
+    let mut recal =
+        Trainer::new(cfg_recal, data, TrainOptions { events: Some(sink), ..TrainOptions::default() })
+            .unwrap();
+    assert_eq!(recal.run().unwrap().epochs_completed, 4);
+
+    assert_eq!(
+        snap_bytes(recal.detector(), ""),
+        snap_bytes(baseline.detector(), ""),
+        "EMA BN recalibration must not modify live model tensors"
+    );
+    assert_ne!(
+        bn_running_bytes(recal.ema_detector().unwrap(), ""),
+        bn_running_bytes(baseline.ema_detector().unwrap(), ""),
+        "EMA BN stats must update when bn_freeze_close_mosaic=false"
+    );
+    assert!(RunningStats::all_finite(recal.ema_detector().unwrap()).unwrap());
+
+    let msgs = logs.lock().unwrap();
+    for ep in [3, 4] {
+        assert!(
+            msgs.iter().any(|(lvl, m)| {
+                *lvl == folo_api::LogLevel::Info
+                    && m.starts_with(&format!("epoch {ep}: recalibrated "))
+                    && m.contains(" EMA BatchNorm layers over 2 clean batches")
+            }),
+            "expected recalibration log at epoch {ep}; logs: {msgs:?}"
+        );
+    }
+    assert!(!msgs.iter().any(|(_, m)| m.contains("skipped EMA BatchNorm recalibration")));
+}
+
+#[test]
+fn ema_bn_recalibrate_preserves_frozen_backbone_during_freeze_backbone_epochs() {
+    let data = synthetic_data(6, &["circle", "square"], 67, 0.34);
+
+    // 1. Direct scoped recalibration keeps `backbone.*` BN stats bit-exact while updating neck/head BNs
+    //    on both FOLO v1 and FOLO v2.
+    for is_v2 in [false, true] {
+        let mc = if is_v2 { ModelConfig::new_v2("n", 2).unwrap() } else { ModelConfig::new("n", 2).unwrap() };
+        let mut det = crate::model::Detector::new(&mc).unwrap();
+        det.set_classes(data.classes.clone()).unwrap();
+        det.set_imgsz(64);
+        det.eval();
+
+        let (mut total_bn, mut bb_bn) = (0usize, 0usize);
+        {
+            let _g = folo_core::no_grad();
+            det.for_each_module(&mut |name, m| {
+                if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
+                    total_bn += 1;
+                    if name.starts_with("backbone.") {
+                        bb_bn += 1;
+                        folo_nn::init::constant_(&bn.running_mean, 1.25).unwrap();
+                        folo_nn::init::constant_(&bn.running_var, 2.5).unwrap();
+                    } else {
+                        folo_nn::init::constant_(&bn.running_mean, 99.0).unwrap();
+                        folo_nn::init::constant_(&bn.running_var, 77.0).unwrap();
+                    }
+                }
+            });
+        }
+        assert!(bb_bn > 0 && total_bn > bb_bn);
+        let params_before = detector_param_bytes(&det);
+        let bb_bn_before = bn_running_bytes(&det, "backbone.");
+
+        let report = super::super::bn_recal::recalibrate_bn_stats_with_options(
+            &det,
+            data.train.clone(),
+            super::super::bn_recal::BnRecalOptions {
+                imgsz: 64,
+                batch_size: 2,
+                workers: 0,
+                seed: 123,
+                max_batches: 2,
+                freeze_backbone: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.layers, total_bn - bb_bn);
+        assert!(report.batches == 2 && report.images == 4 && !report.restored_on_nonfinite);
+        assert!(!det.is_training(), "scoped recalibration must restore eval mode");
+        assert_eq!(detector_param_bytes(&det), params_before);
+        assert_eq!(
+            bn_running_bytes(&det, "backbone."),
+            bb_bn_before,
+            "frozen backbone BN running stats must remain bit-exact untouched"
+        );
+        det.for_each_module(&mut |name, m| {
+            if !name.starts_with("backbone.")
+                && let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>()
+            {
+                let rm = bn.running_mean.to_vec::<f32>().unwrap();
+                let rv = bn.running_var.to_vec::<f32>().unwrap();
+                assert!(rm.iter().all(|v| v.is_finite()) && rv.iter().all(|v| v.is_finite() && *v >= 0.0));
+                assert!(
+                    rm.iter().any(|&v| (v - 99.0).abs() > 1e-2)
+                        && rv.iter().any(|&v| (v - 77.0).abs() > 1e-2),
+                    "non-backbone BN layer {name} did not update"
+                );
+            }
+        });
+    }
+
+    // 2. End-to-end Trainer with `freeze_backbone_epochs = 1` on a 1-epoch run: backbone EMA BN stats
+    //    stay bit-exact while non-backbone EMA BN stats recalibrate cleanly.
+    let mut cfg_base = small_cfg(OptimizerChoice::Musgd);
+    cfg_base.epochs = 1;
+    cfg_base.freeze_backbone_epochs = 1;
+    let mut tr_base = Trainer::new(cfg_base.clone(), data.clone(), TrainOptions::default()).unwrap();
+    assert_eq!(tr_base.run().unwrap().epochs_completed, 1);
+
+    let mut cfg_recal = cfg_base;
+    cfg_recal.ema_bn_recalibrate_batches = 2;
+    let (logs, sink) = collect_log_sink();
+    let mut tr_recal =
+        Trainer::new(cfg_recal, data.clone(), TrainOptions { events: Some(sink), ..TrainOptions::default() })
+            .unwrap();
+    assert_eq!(tr_recal.run().unwrap().epochs_completed, 1);
+
+    assert_eq!(
+        snap_bytes(tr_recal.ema_detector().unwrap(), "backbone."),
+        snap_bytes(tr_base.ema_detector().unwrap(), "backbone."),
+        "EMA backbone weights and BN stats must stay untouched during freeze_backbone_epochs"
+    );
+    assert_ne!(
+        bn_running_bytes(tr_recal.ema_detector().unwrap(), "neck."),
+        bn_running_bytes(tr_base.ema_detector().unwrap(), "neck."),
+        "neck EMA BN stats should still recalibrate during freeze_backbone_epochs"
+    );
+    assert_ne!(
+        bn_running_bytes(tr_recal.ema_detector().unwrap(), "head."),
+        bn_running_bytes(tr_base.ema_detector().unwrap(), "head."),
+        "head EMA BN stats should still recalibrate during freeze_backbone_epochs"
+    );
+    let msgs = logs.lock().unwrap();
+    assert!(
+        msgs.iter().any(|(lvl, m)| {
+            *lvl == folo_api::LogLevel::Info
+                && m.contains("non-backbone EMA BatchNorm layers")
+                && m.contains("backbone frozen by freeze_backbone_epochs")
+        }),
+        "expected non-backbone recalibration log; logs: {msgs:?}"
+    );
+
+    // 3. When both `bn_freeze_close_mosaic` and `freeze_backbone_epochs` are active on a closed-mosaic
+    //    epoch, full-model BN freeze takes precedence and skips recalibration completely.
+    let mut both_base = small_cfg(OptimizerChoice::Musgd);
+    both_base.epochs = 2;
+    both_base.freeze_backbone_epochs = 2;
+    both_base.bn_freeze_close_mosaic = true;
+    both_base.augment =
+        folo_data::AugmentConfig { mosaic: 1.0, close_mosaic: 1, ..folo_data::AugmentConfig::none() };
+    let mut both_recal = both_base.clone();
+    both_recal.ema_bn_recalibrate_batches = 2;
+
+    let mut t_both_base = Trainer::new(both_base, data.clone(), TrainOptions::default()).unwrap();
+    assert_eq!(t_both_base.run().unwrap().epochs_completed, 2);
+    let (both_logs, both_sink) = collect_log_sink();
+    let mut t_both_recal =
+        Trainer::new(both_recal, data, TrainOptions { events: Some(both_sink), ..TrainOptions::default() })
+            .unwrap();
+    assert_eq!(t_both_recal.run().unwrap().epochs_completed, 2);
+    assert_eq!(
+        snap_bytes(t_both_recal.ema_detector().unwrap(), ""),
+        snap_bytes(t_both_base.ema_detector().unwrap(), ""),
+    );
+    let bmsgs = both_logs.lock().unwrap();
+    assert!(
+        bmsgs.iter().any(|(lvl, m)| {
+            *lvl == folo_api::LogLevel::Info
+                && m == "epoch 2: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics"
+        }),
+        "expected bn_freeze_close_mosaic skip log; logs: {bmsgs:?}"
+    );
+    assert!(!bmsgs.iter().any(|(_, m)| m.contains("recalibrated")));
+}
+
 #[test]
 fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_logs() {
     use folo_data::{BBox, Image, InMemoryDataset, Sample, Split};
