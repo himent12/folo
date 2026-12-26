@@ -2,6 +2,7 @@
 import { effect, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
+import { fetchWatchedRuns } from '$lib/api/runs';
 import type { Run } from '$lib/api/types';
 import { score } from '$lib/format';
 import { isOom } from '$lib/oom';
@@ -35,7 +36,7 @@ export function runEndMessage({ run, kind }: RunEnd): { tone: 'success' | 'error
 }
 
 export default function RunWatch(): JSX.Element {
-  const runs = new Resource((s) => hub.api.runs(s), { poll: 2000 });
+  const runs = new Resource(fetchWatchedRuns, { poll: 2000 });
   watched.source = runs;
   effect(() => () => { if (watched.source === runs) watched.source = undefined; });
   let prev: Run[] | undefined;
