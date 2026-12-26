@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{FEATURES, HIDDEN, IOU_FEATURES, RankTable};
 use crate::error::{Error, Result};
+use crate::readout::{self, Fingerprint};
 
 /// A runtime-loaded DFL-Rank readout table: either standard 25-feature (`Base`) or 27-feature
 /// IoU-aware (`Iou`, appending `kept_iou_logit` and `cluster_mean_iou_logit`).
@@ -32,34 +33,14 @@ struct RawRankTable {
     input: Vec<Vec<f64>>,
 }
 
-fn check_f32(field: &str, idx: usize, v: f64, non_zero: bool) -> Result<f32> {
-    if !v.is_finite() {
-        return Err(Error::Config(format!("rank table `{field}[{idx}]` must be finite, got {v}")));
-    }
-    let f = v as f32;
-    if !f.is_finite() {
-        return Err(Error::Config(format!(
-            "rank table `{field}[{idx}]` overflows f32 (must be finite), got {v}"
-        )));
-    }
-    if non_zero && f == 0.0 {
-        return Err(Error::Config(format!("rank table `{field}[{idx}]` must be non-zero, got {v}")));
-    }
-    Ok(f)
-}
-
 fn to_array<const N: usize>(field: &str, values: &[f64], non_zero: bool) -> Result<[f32; N]> {
-    if values.len() != N {
-        return Err(Error::Config(format!(
-            "rank table `{field}` length mismatch: expected {N}, got {}",
-            values.len()
-        )));
-    }
-    let mut out = [0.0f32; N];
-    for (i, &v) in values.iter().enumerate() {
-        out[i] = check_f32(field, i, v, non_zero)?;
-    }
-    Ok(out)
+    readout::vector("rank", field, values, |i, v| {
+        let f = readout::finite("rank", field, i, v)?;
+        if non_zero && f == 0.0 {
+            return Err(Error::Config(format!("rank table `{field}[{i}]` must be non-zero, got {v}")));
+        }
+        Ok(f)
+    })
 }
 
 fn build_table<const F: usize>(raw: RawRankTable) -> Result<Box<RankTable<F>>> {
@@ -68,25 +49,10 @@ fn build_table<const F: usize>(raw: RawRankTable) -> Result<Box<RankTable<F>>> {
     let bias = to_array::<HIDDEN>("bias", &raw.bias, false)?;
     let output = to_array::<HIDDEN>("output", &raw.output, false)?;
     let linear = to_array::<F>("linear", &raw.linear, false)?;
-    let shift = check_f32("shift", 0, raw.shift, false)?;
-    if raw.input.len() != F {
-        return Err(Error::Config(format!(
-            "rank table `input` row count mismatch: expected {F}, got {}",
-            raw.input.len()
-        )));
-    }
-    let mut input = [[0.0f32; HIDDEN]; F];
-    for (r, row) in raw.input.iter().enumerate() {
-        if row.len() != HIDDEN {
-            return Err(Error::Config(format!(
-                "rank table `input[{r}]` width mismatch: expected {HIDDEN}, got {}",
-                row.len()
-            )));
-        }
-        for (c, &v) in row.iter().enumerate() {
-            input[r][c] = check_f32(&format!("input[{r}]"), c, v, false)?;
-        }
-    }
+    let shift = readout::finite("rank", "shift", 0, raw.shift)?;
+    let input = readout::matrix("rank", "input", &raw.input, |r, c, v| {
+        readout::finite("rank", format_args!("input[{r}]"), c, v)
+    })?;
     Ok(Box::new(RankTable { center, gain, bias, output, linear, shift, input }))
 }
 
@@ -110,47 +76,20 @@ impl LoadedRankTable {
     /// all canonical table weights (normalizing `-0.0` to `+0.0`), suitable for recording which
     /// rank table produced calibrated thresholds.
     pub fn fingerprint(&self) -> String {
-        fn hash_table<const F: usize>(t: &RankTable<F>) -> u128 {
-            const FNV_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-            const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-            let mut h = FNV_OFFSET;
-            let mut feed_bytes = |bytes: &[u8]| {
-                for &b in bytes {
-                    h ^= u128::from(b);
-                    h = h.wrapping_mul(FNV_PRIME);
-                }
-            };
-            feed_bytes(&(F as u32).to_le_bytes());
-            let mut feed_f32 = |v: f32| {
-                let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
-                feed_bytes(&bits.to_le_bytes());
-            };
-            for &v in &t.center {
-                feed_f32(v);
-            }
-            for &v in &t.gain {
-                feed_f32(v);
-            }
-            for &v in &t.bias {
-                feed_f32(v);
-            }
-            for &v in &t.output {
-                feed_f32(v);
-            }
-            for &v in &t.linear {
-                feed_f32(v);
-            }
-            feed_f32(t.shift);
-            for row in &t.input {
-                for &v in row {
-                    feed_f32(v);
-                }
-            }
-            h
+        fn hash_table<const F: usize>(t: &RankTable<F>) -> String {
+            let mut h = Fingerprint::new(F as u32);
+            h.floats(&t.center);
+            h.floats(&t.gain);
+            h.floats(&t.bias);
+            h.floats(&t.output);
+            h.floats(&t.linear);
+            h.floats(&[t.shift]);
+            h.floats(t.input.as_flattened());
+            h.finish(format_args!("dfl-rank-{F}"))
         }
         match self {
-            Self::Base(t) => format!("dfl-rank-{FEATURES}:{:032x}", hash_table(t)),
-            Self::Iou(t) => format!("dfl-rank-{IOU_FEATURES}:{:032x}", hash_table(t)),
+            Self::Base(t) => hash_table(t),
+            Self::Iou(t) => hash_table(t),
         }
     }
 
@@ -176,27 +115,21 @@ impl LoadedRankTable {
 
     /// Serialize this table back to the canonical JSON schema written by `bench/fusion/train_rank.py`.
     pub fn to_json_string(&self) -> Result<String> {
+        fn encode<const F: usize>(t: &RankTable<F>) -> RawRankTable {
+            RawRankTable {
+                num_features: F,
+                center: t.center.iter().map(|&v| f64::from(v)).collect(),
+                gain: t.gain.iter().map(|&v| f64::from(v)).collect(),
+                bias: t.bias.iter().map(|&v| f64::from(v)).collect(),
+                output: t.output.iter().map(|&v| f64::from(v)).collect(),
+                linear: t.linear.iter().map(|&v| f64::from(v)).collect(),
+                shift: f64::from(t.shift),
+                input: t.input.iter().map(|r| r.iter().map(|&v| f64::from(v)).collect()).collect(),
+            }
+        }
         let raw = match self {
-            Self::Base(t) => RawRankTable {
-                num_features: FEATURES,
-                center: t.center.iter().map(|&v| f64::from(v)).collect(),
-                gain: t.gain.iter().map(|&v| f64::from(v)).collect(),
-                bias: t.bias.iter().map(|&v| f64::from(v)).collect(),
-                output: t.output.iter().map(|&v| f64::from(v)).collect(),
-                linear: t.linear.iter().map(|&v| f64::from(v)).collect(),
-                shift: f64::from(t.shift),
-                input: t.input.iter().map(|r| r.iter().map(|&v| f64::from(v)).collect()).collect(),
-            },
-            Self::Iou(t) => RawRankTable {
-                num_features: IOU_FEATURES,
-                center: t.center.iter().map(|&v| f64::from(v)).collect(),
-                gain: t.gain.iter().map(|&v| f64::from(v)).collect(),
-                bias: t.bias.iter().map(|&v| f64::from(v)).collect(),
-                output: t.output.iter().map(|&v| f64::from(v)).collect(),
-                linear: t.linear.iter().map(|&v| f64::from(v)).collect(),
-                shift: f64::from(t.shift),
-                input: t.input.iter().map(|r| r.iter().map(|&v| f64::from(v)).collect()).collect(),
-            },
+            Self::Base(t) => encode(t),
+            Self::Iou(t) => encode(t),
         };
         serde_json::to_string_pretty(&raw)
             .map_err(|e| Error::Config(format!("failed to serialize DFL-Rank table: {e}")))

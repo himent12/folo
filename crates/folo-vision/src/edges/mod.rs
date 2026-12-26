@@ -3,7 +3,7 @@
 use folo_data::{Image, ImageMeta, Letterbox};
 use rayon::prelude::*;
 
-use crate::{Detection, Prediction, Predictor, Result, Xyxy};
+use crate::{Detection, Error, Prediction, Predictor, Result, Xyxy};
 
 mod table;
 mod weights;
@@ -63,6 +63,22 @@ fn exceeds_max_area(bbox: Xyxy, bounds: [f32; 4], max_area_frac: Option<f32>) ->
     img_area > 0.0 && bbox.area() / img_area > max_frac
 }
 
+impl EdgeRefineOptions<'_> {
+    pub(crate) fn validate(self, refine_edges: bool) -> Result<()> {
+        validate_edge_max_area_frac(self.max_area_frac)?;
+        if self.max_area_frac.is_some() && !refine_edges {
+            return Err(Error::Config("edge_max_area_frac requires refine_edges = true".into()));
+        }
+        if let Some(table) = self.table {
+            table.validate()?;
+            if !refine_edges {
+                return Err(Error::Config("edge_table requires refine_edges = true".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Refine up to 32 network-canvas detections in place using RGB edge contrast from `img` and `lb`.
 /// Keeps classes, scores, ordering, and detection count unchanged.
 pub fn refine_image_boxes(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
@@ -87,10 +103,7 @@ pub fn refine_image_boxes_with_options(
     dets: &mut [Detection],
     opts: EdgeRefineOptions<'_>,
 ) -> Result<()> {
-    validate_edge_max_area_frac(opts.max_area_frac)?;
-    if let Some(table) = opts.table {
-        table.validate()?;
-    }
+    opts.validate(true)?;
     refine_image_inner(img, lb, dets, true, opts.max_area_frac, EdgeParams::from_option(opts.table));
     Ok(())
 }
@@ -137,10 +150,7 @@ pub fn refine_planar_f32_boxes_with_options(
     dets: &mut [Detection],
     opts: EdgeRefineOptions<'_>,
 ) -> Result<()> {
-    validate_edge_max_area_frac(opts.max_area_frac)?;
-    if let Some(table) = opts.table {
-        table.validate()?;
-    }
+    opts.validate(true)?;
     assert_eq!(pixels.len(), 3 * height * width, "refine_planar_f32_boxes: pixel buffer length mismatch");
     refine(
         &Canvas::planar_f32(pixels, height, width, lb),

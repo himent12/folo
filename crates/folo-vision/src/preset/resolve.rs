@@ -15,7 +15,7 @@ use crate::fusion::{BoxFusion, FUSION_IOU, LoadedRankTable, ScoreRule};
 use crate::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use crate::model::{Detector, HeadMode};
 use crate::nms::{NmsConfig, NmsKind};
-use crate::predict::{PredictConfig, validate_nms_rules};
+use crate::predict::{PredictConfig, validate_nms_rules, validate_ranking};
 use crate::val::ValConfig;
 
 use super::coco::{file_has_coco_fit, is_coco_classes, metadata_coco_fit};
@@ -134,12 +134,8 @@ impl CheckpointProfile {
     /// `.folo` file so published COCO release digests are also recognized.
     pub fn from_metadata(meta: &Metadata) -> Self {
         let has_o2o = meta.config.has_o2o();
-        let strides = if meta.config.strides.len() == 3 {
-            [meta.config.strides[0], meta.config.strides[1], meta.config.strides[2]]
-        } else {
-            // Non-3-level pyramids (e.g. a 4-stride P2 head) must never match `COCO_STRIDES`.
-            [0, 0, 0]
-        };
+        // A non-three-level pyramid must never match COCO_STRIDES.
+        let strides = meta.config.strides.as_slice().try_into().unwrap_or([0; 3]);
         Self {
             arch: meta.arch.clone(),
             family: meta.config.family.clone(),
@@ -446,11 +442,28 @@ pub fn resolve_inference(
     if preset == Some(InferencePreset::Unknown) {
         return Err(Error::Config("unknown inference preset (expected fast, balanced, or accurate)".into()));
     }
-    if task == InferenceTask::Unknown {
-        return Err(Error::Config("unknown inference task (expected predict or val)".into()));
-    }
 
-    let head = ov.head.unwrap_or(profile.default_head);
+    let (default_conf, default_rect, default_multi_label) = match task {
+        InferenceTask::Predict => (PREDICT_CONF, true, false),
+        InferenceTask::Val => (VAL_CONF, false, true),
+        InferenceTask::Unknown => {
+            return Err(Error::Config("unknown inference task (expected predict or val)".into()));
+        }
+    };
+
+    // Record explicit values in API order, including overrides equal to the default.
+    let mut overrides = Vec::new();
+    macro_rules! pick {
+        ($field:ident) => {
+            ov.$field.as_ref().inspect(|_| overrides.push(stringify!($field).into())).cloned()
+        };
+    }
+    let imgsz = pick!(imgsz).unwrap_or(profile.imgsz);
+    let rect = pick!(rect).unwrap_or(default_rect);
+    let conf = pick!(conf).unwrap_or(default_conf);
+    let max_det = pick!(max_det).unwrap_or(DEFAULT_MAX_DET);
+    let multi_label = pick!(multi_label).unwrap_or(default_multi_label);
+    let head = pick!(head).unwrap_or(profile.default_head);
     if head == HeadMode::O2o && !profile.has_o2o {
         return Err(Error::Config(format!(
             "head `o2o` requires a model with a one-to-one head; {} only has `o2m`",
@@ -460,21 +473,22 @@ pub fn resolve_inference(
 
     let tier = profile.tier_for(head);
     let mut notes = Vec::new();
-    let mut overrides = Vec::new();
+    let fusion_iou = pick!(fusion_iou).unwrap_or(FUSION_IOU);
+    let nms_kind = pick!(nms_kind).unwrap_or_default();
+    let iou_alpha = pick!(iou_alpha).unwrap_or(DEFAULT_IOU_FUSION_ALPHA);
+    let iou_rank_blend = pick!(iou_rank_blend).unwrap_or_default();
+    let rank_table = pick!(rank_table);
+    let edge_max_area_frac = pick!(edge_max_area_frac);
+    let edge_table = pick!(edge_table);
 
-    let (default_conf, default_rect, default_multi_label) = match task {
-        InferenceTask::Predict => (PREDICT_CONF, true, false),
-        InferenceTask::Val => (VAL_CONF, false, true),
-        InferenceTask::Unknown => unreachable!(),
-    };
-
-    let (mut fusion, mut iou, mut score, mut refine_edges) = match (preset, tier) {
-        (None, _) => (BoxFusion::None, FAST_IOU, ScoreRule::None, false),
+    let plain = (BoxFusion::None, FAST_IOU, ScoreRule::None, false);
+    let (fusion, iou, score, refine_edges) = match (preset, tier) {
+        (None, _) => plain,
         (Some(InferencePreset::Fast), CheckpointTier::O2o) => {
             notes.push("fast preset uses the checkpoint's NMS-free o2o head (top-k)".into());
-            (BoxFusion::None, FAST_IOU, ScoreRule::None, false)
+            plain
         }
-        (Some(InferencePreset::Fast), _) => (BoxFusion::None, FAST_IOU, ScoreRule::None, false),
+        (Some(InferencePreset::Fast), _) => plain,
         (Some(InferencePreset::Balanced), CheckpointTier::CocoO2m) => {
             (BoxFusion::Sebf, RANK_IOU, ScoreRule::DflRank, false)
         }
@@ -497,26 +511,22 @@ pub fn resolve_inference(
                 "o2o head is NMS-free (top-k); NMS fusion and score rescoring do not apply (pass head=o2m to use the one-to-many branch)"
                     .into(),
             );
-            (BoxFusion::None, FAST_IOU, ScoreRule::None, false)
+            plain
         }
         (Some(InferencePreset::Balanced), CheckpointTier::NonStandard) => {
             notes.push(
                 "checkpoint has reg_max < 2; DFL-based fusion and score rescoring are unavailable".into(),
             );
-            (BoxFusion::None, FAST_IOU, ScoreRule::None, false)
+            plain
         }
         (Some(InferencePreset::Accurate), CheckpointTier::CocoO2m) => {
-            let edges = if ov.multi_view.supports_refine_edges() {
-                true
-            } else {
-                if ov.refine_edges.is_none() {
-                    notes.push(format!(
-                        "refine_edges skipped for accurate preset: RGB edge refinement only applies to single-pass inference (incompatible with {})",
-                        ov.multi_view.as_str()
-                    ));
-                }
-                false
-            };
+            let edges = ov.multi_view.supports_refine_edges();
+            if !edges && ov.refine_edges.is_none() {
+                notes.push(format!(
+                    "refine_edges skipped for accurate preset: RGB edge refinement only applies to single-pass inference (incompatible with {})",
+                    ov.multi_view.as_str()
+                ));
+            }
             (BoxFusion::Sebf, RANK_IOU, ScoreRule::DflRank, edges)
         }
         (Some(InferencePreset::Accurate), CheckpointTier::CustomO2m) => {
@@ -538,14 +548,14 @@ pub fn resolve_inference(
                 "o2o head is NMS-free (top-k); NMS fusion/rescoring do not apply and COCO-fitted refine_edges is not auto-enabled (pass refine_edges=true explicitly for RGB single-pass runs, or head=o2m for NMS post-processing)"
                     .into(),
             );
-            (BoxFusion::None, FAST_IOU, ScoreRule::None, false)
+            plain
         }
         (Some(InferencePreset::Accurate), CheckpointTier::NonStandard) => {
             notes.push(
                 "checkpoint has reg_max < 2; DFL-based fusion and score rescoring are unavailable, and COCO-fitted refine_edges is not auto-enabled"
                     .into(),
             );
-            (BoxFusion::None, FAST_IOU, ScoreRule::None, false)
+            plain
         }
         (Some(InferencePreset::Unknown), _) => unreachable!(),
     };
@@ -553,98 +563,10 @@ pub fn resolve_inference(
     let preset_set_rank_iou = (iou - RANK_IOU).abs() < 1e-6;
     let preset_set_score = score != ScoreRule::None;
 
-    let imgsz = if let Some(v) = ov.imgsz {
-        overrides.push("imgsz".into());
-        v
-    } else {
-        profile.imgsz
-    };
-    let rect = if let Some(v) = ov.rect {
-        overrides.push("rect".into());
-        v
-    } else {
-        default_rect
-    };
-    let conf = if let Some(v) = ov.conf {
-        overrides.push("conf".into());
-        v
-    } else {
-        default_conf
-    };
-    let max_det = if let Some(v) = ov.max_det {
-        overrides.push("max_det".into());
-        v
-    } else {
-        DEFAULT_MAX_DET
-    };
-    let multi_label = if let Some(v) = ov.multi_label {
-        overrides.push("multi_label".into());
-        v
-    } else {
-        default_multi_label
-    };
-    if ov.head.is_some() {
-        overrides.push("head".into());
-    }
-    let fusion_iou = if let Some(v) = ov.fusion_iou {
-        overrides.push("fusion_iou".into());
-        v
-    } else {
-        FUSION_IOU
-    };
-    let nms_kind = if let Some(v) = ov.nms_kind {
-        overrides.push("nms_kind".into());
-        v
-    } else {
-        NmsKind::Standard
-    };
-    let iou_alpha = if let Some(v) = ov.iou_alpha {
-        overrides.push("iou_alpha".into());
-        v
-    } else {
-        DEFAULT_IOU_FUSION_ALPHA
-    };
-    let iou_rank_blend = if let Some(v) = ov.iou_rank_blend {
-        overrides.push("iou_rank_blend".into());
-        v
-    } else {
-        0.0
-    };
-    let rank_table = if let Some(t) = &ov.rank_table {
-        overrides.push("rank_table".into());
-        Some(Arc::clone(t))
-    } else {
-        None
-    };
-    let edge_max_area_frac = if let Some(v) = ov.edge_max_area_frac {
-        overrides.push("edge_max_area_frac".into());
-        Some(v)
-    } else {
-        None
-    };
-    let edge_table = if let Some(t) = &ov.edge_table {
-        overrides.push("edge_table".into());
-        Some(Arc::clone(t))
-    } else {
-        None
-    };
-
-    if let Some(v) = ov.fusion {
-        overrides.push("fusion".into());
-        fusion = v;
-    }
-    if let Some(v) = ov.score {
-        overrides.push("score".into());
-        score = v;
-    }
-    if let Some(v) = ov.iou {
-        overrides.push("iou".into());
-        iou = v;
-    }
-    if let Some(v) = ov.refine_edges {
-        overrides.push("refine_edges".into());
-        refine_edges = v;
-    }
+    let mut fusion = pick!(fusion).unwrap_or(fusion);
+    let mut score = pick!(score).unwrap_or(score);
+    let mut iou = pick!(iou).unwrap_or(iou);
+    let refine_edges = pick!(refine_edges).unwrap_or(refine_edges);
 
     // Soft/Matrix NMS cannot combine with exclusive-cluster box fusion or score rescoring.
     // Clear preset-provided defaults cleanly when the user only overrode `nms_kind`; reject explicit conflicts below.
@@ -689,13 +611,8 @@ pub fn resolve_inference(
                 ov.multi_view.as_str()
             )));
         }
-        if profile.in_channels != 3 {
-            return Err(Error::Config(format!(
-                "refine_edges requires a 3-channel RGB model, got in_channels = {}",
-                profile.in_channels
-            )));
-        }
-        if tier != CheckpointTier::CocoO2m && edge_table.is_none() {
+        crate::predict::check_refinement(true, profile.in_channels)?;
+        if tier != CheckpointTier::CocoO2m && ov.edge_table.is_none() {
             notes.push(format!(
                 "explicit refine_edges enabled on {} checkpoint (fitted on COCO 640px o2m + SEBF + DFL-Rank; validate on your dataset)",
                 tier.as_str()
@@ -718,40 +635,21 @@ pub fn resolve_inference(
         ));
     }
 
-    validate_resolved(
-        profile,
-        task,
-        imgsz,
-        conf,
-        iou,
-        fusion_iou,
-        iou_alpha,
-        iou_rank_blend,
-        rank_table.as_deref(),
-        refine_edges,
-        edge_max_area_frac,
-        edge_table.as_deref(),
-        max_det,
-        nms_kind,
-        score,
-        fusion,
-    )?;
-
-    Ok(ResolvedInference {
+    let resolved = ResolvedInference {
         preset,
         task,
         tier,
+        head,
         imgsz,
         rect,
         conf,
-        iou,
         max_det,
         multi_label,
-        head,
+        iou,
         fusion,
-        fusion_iou,
         score,
         nms_kind,
+        fusion_iou,
         iou_alpha,
         iou_rank_blend,
         rank_table,
@@ -760,90 +658,50 @@ pub fn resolve_inference(
         edge_table,
         overrides,
         notes,
-    })
+    };
+    resolved.validate(profile)?;
+    Ok(resolved)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_resolved(
-    profile: &CheckpointProfile,
-    task: InferenceTask,
-    imgsz: u32,
-    conf: f32,
-    iou: f32,
-    fusion_iou: f32,
-    iou_alpha: f32,
-    iou_rank_blend: f32,
-    rank_table: Option<&LoadedRankTable>,
-    refine_edges: bool,
-    edge_max_area_frac: Option<f32>,
-    edge_table: Option<&LoadedEdgeTable>,
-    max_det: usize,
-    nms_kind: NmsKind,
-    score: ScoreRule,
-    fusion: BoxFusion,
-) -> Result<()> {
-    let imgsz_ok = match task {
-        InferenceTask::Predict => imgsz > 0 && imgsz.is_multiple_of(32) && imgsz <= 8192,
-        InferenceTask::Val => imgsz > 0 && imgsz.is_multiple_of(32),
-        InferenceTask::Unknown => false,
-    };
-    if !imgsz_ok {
-        let range = if task == InferenceTask::Predict { "in 32..=8192" } else { ">= 32" };
-        return Err(Error::Config(format!("imgsz must be a multiple of 32 {range}, got {imgsz}")));
-    }
-    let unit = |x: f32| x.is_finite() && (0.0..=1.0).contains(&x);
-    if !unit(conf) {
-        return Err(Error::Config(format!("conf must be in 0..=1, got {conf}")));
-    }
-    if !unit(iou) {
-        return Err(Error::Config(format!("iou must be in 0..=1, got {iou}")));
-    }
-    if !unit(fusion_iou) {
-        return Err(Error::Config(format!("fusion_iou must be in 0..=1, got {fusion_iou}")));
-    }
-    if !iou_alpha.is_finite() || !(0.0..1.0).contains(&iou_alpha) {
-        return Err(Error::Config(format!("iou_alpha must be in [0, 1), got {iou_alpha}")));
-    }
-    if !unit(iou_rank_blend) {
-        return Err(Error::Config(format!("iou_rank_blend must be in 0..=1, got {iou_rank_blend}")));
-    }
-    if iou_rank_blend > 0.0 && iou_alpha > 0.0 {
-        return Err(Error::Config(format!(
-            "iou_rank_blend ({iou_rank_blend}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
-        )));
-    }
-    if let Some(table) = rank_table {
-        if score != ScoreRule::DflRank {
-            return Err(Error::Config(format!(
-                "rank_table requires score == ScoreRule::DflRank, got {}",
-                score.as_str()
-            )));
+impl ResolvedInference {
+    fn validate(&self, profile: &CheckpointProfile) -> Result<()> {
+        let (imgsz, task, conf, iou) = (self.imgsz, self.task, self.conf, self.iou);
+        let imgsz_ok = match task {
+            InferenceTask::Predict => imgsz > 0 && imgsz.is_multiple_of(32) && imgsz <= 8192,
+            InferenceTask::Val => imgsz > 0 && imgsz.is_multiple_of(32),
+            InferenceTask::Unknown => false,
+        };
+        if !imgsz_ok {
+            let range = if task == InferenceTask::Predict { "in 32..=8192" } else { ">= 32" };
+            return Err(Error::Config(format!("imgsz must be a multiple of 32 {range}, got {imgsz}")));
         }
-        if table.is_iou_aware() {
-            if iou_alpha > 0.0 {
-                return Err(Error::Config(format!(
-                    "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
-                )));
-            }
-            if !profile.has_iou_head {
-                return Err(Error::Config(
-                    "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
-                ));
-            }
+        let unit = |x: f32| x.is_finite() && (0.0..=1.0).contains(&x);
+        if !unit(conf) {
+            return Err(Error::Config(format!("conf must be in 0..=1, got {conf}")));
         }
-    }
-    crate::edges::validate_edge_max_area_frac(edge_max_area_frac)?;
-    if edge_max_area_frac.is_some() && !refine_edges {
-        return Err(Error::Config("edge_max_area_frac requires refine_edges = true".into()));
-    }
-    if let Some(table) = edge_table {
-        table.validate()?;
-        if !refine_edges {
-            return Err(Error::Config("edge_table requires refine_edges = true".into()));
+        if !unit(iou) {
+            return Err(Error::Config(format!("iou must be in 0..=1, got {iou}")));
         }
+        validate_ranking(
+            self.fusion_iou,
+            self.iou_alpha,
+            self.iou_rank_blend,
+            self.score,
+            self.rank_table.as_deref(),
+        )?;
+        if self.rank_table.as_deref().is_some_and(LoadedRankTable::is_iou_aware) && !profile.has_iou_head {
+            return Err(Error::Config(
+                "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
+            ));
+        }
+        crate::edges::EdgeRefineOptions {
+            max_area_frac: self.edge_max_area_frac,
+            table: self.edge_table.as_deref(),
+        }
+        .validate(self.refine_edges)?;
+        if self.max_det == 0 {
+            return Err(Error::Config("max_det must be at least 1".into()));
+        }
+        validate_nms_rules(self.nms_kind, self.score, self.fusion)
     }
-    if max_det == 0 {
-        return Err(Error::Config("max_det must be at least 1".into()));
-    }
-    validate_nms_rules(nms_kind, score, fusion)
 }

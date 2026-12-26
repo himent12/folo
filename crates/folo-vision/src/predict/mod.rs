@@ -21,17 +21,18 @@ use rayon::prelude::*;
 
 pub(crate) use area::area_canvas;
 pub(crate) use auto_size::AutoSize;
-pub(crate) use config::validate_nms_rules;
 pub use config::{Precision, PredictConfig, Prediction, Timing, f16_unavailable};
+pub(crate) use config::{validate_nms_rules, validate_ranking};
 pub(crate) use letterbox::upload_images_on_device;
 pub use letterbox::{letterbox_on_device, letterbox_on_device_as, letterbox_on_host};
 use letterbox::{letterbox_on_device_as_refs, letterbox_on_host_refs, letterbox_on_host_rgb0};
 
 use crate::boxes::Xyxy;
+use crate::edges::EdgeRefineOptions;
 use crate::error::{Error, Result};
 use crate::eval::{ThresholdCalibration, validate_per_class_conf};
 use crate::model::v2::FoloV2Model;
-use crate::model::{Detector, DetectorOutput, FoloModel, HeadOutput};
+use crate::model::{Detector, DetectorOutput, FoloModel, HeadMode, HeadOutput};
 use crate::nms::{Detection, NmsConfig, postprocess};
 use crate::tta::paired::{reflect_detections_h, reflect_tensor_h};
 
@@ -51,13 +52,47 @@ pub(crate) struct NmsOverride {
 pub struct Predictor {
     model: Detector,
     cfg: PredictConfig,
+    options: RuntimeOptions,
+    fallback: Option<String>,
+}
+
+// Per-predictor overrides outside PredictConfig. Profiling temporarily clears them as a unit.
+#[derive(Default)]
+struct RuntimeOptions {
     per_class_conf: Option<BTreeMap<u32, f32>>,
     conf_inclusive: bool,
     multi_label: bool,
     refine_edges: bool,
     max_nms: Option<usize>,
     detailed_timing: bool,
-    fallback: Option<String>,
+}
+
+/// Temporarily use the profiler's settings, restoring the caller's state even on cancellation or panic.
+pub(crate) struct ProfileGuard<'a> {
+    pub(crate) predictor: &'a mut Predictor,
+    cfg: PredictConfig,
+    options: RuntimeOptions,
+    head: HeadMode,
+}
+
+impl<'a> ProfileGuard<'a> {
+    pub(crate) fn new(predictor: &'a mut Predictor) -> Self {
+        Self {
+            cfg: std::mem::take(&mut predictor.cfg),
+            options: std::mem::take(&mut predictor.options),
+            head: predictor.model.head_mode(),
+            predictor,
+        }
+    }
+}
+
+impl Drop for ProfileGuard<'_> {
+    fn drop(&mut self) {
+        // A head override of None leaves the active branch unchanged, so save it separately.
+        let _ = self.predictor.model.set_head_mode(self.head);
+        std::mem::swap(&mut self.predictor.cfg, &mut self.cfg);
+        std::mem::swap(&mut self.predictor.options, &mut self.options);
+    }
 }
 
 fn rect_opts(rect: bool) -> LetterboxOptions {
@@ -79,16 +114,14 @@ fn compute_letterboxes(imgs: &[&Image], rect: bool, size: [u32; 2]) -> Result<Ve
 
 /// Both corrections operate in the exact canvas coordinates returned by NMS.
 #[derive(Clone, Copy)]
-enum ViewOutput<'a> {
-    Standard {
-        mirror: bool,
-    },
-    Edges {
-        imgs: &'a [&'a Image],
-        mirror: bool,
-        max_area_frac: Option<f32>,
-        table: Option<&'a crate::edges::LoadedEdgeTable>,
-    },
+struct ViewOutput<'a> {
+    mirror: bool,
+    edges: Option<(&'a [&'a Image], EdgeRefineOptions<'a>)>,
+}
+
+enum EdgeInput<'a> {
+    Tensor(&'a Tensor),
+    Rgb0(&'a [u32], usize, usize),
 }
 
 fn mirrored_letterboxes(letterboxes: &[Letterbox]) -> Vec<Letterbox> {
@@ -98,85 +131,47 @@ fn mirrored_letterboxes(letterboxes: &[Letterbox]) -> Vec<Letterbox> {
         .collect()
 }
 
+impl EdgeInput<'_> {
+    // Try reusing the letterboxed input before falling back to the source images.
+    fn refine(self, boxes: &[Letterbox], dets: &mut [Vec<Detection>], opts: EdgeRefineOptions<'_>) -> bool {
+        let EdgeRefineOptions { max_area_frac, table } = opts;
+        match self {
+            Self::Rgb0(words, h, w) => {
+                crate::edges::refine_batch_rgb0(words, h, w, boxes, dets, max_area_frac, table);
+                true
+            }
+            Self::Tensor(x) if x.device().is_cpu() && x.dtype() == DType::F32 => {
+                let [_, 3, h, w] = x.dims() else { return false };
+                x.with_f32_slice(|pixels| {
+                    crate::edges::refine_batch_planar_f32(pixels, *h, *w, boxes, dets, max_area_frac, table);
+                })
+                .is_ok()
+            }
+            Self::Tensor(_) => false,
+        }
+    }
+}
+
 impl ViewOutput<'_> {
-    fn is_mirrored(self) -> bool {
-        match self {
-            Self::Standard { mirror } | Self::Edges { mirror, .. } => mirror,
-        }
-    }
-
-    fn adjust_with_tensor(self, dets: &mut [Vec<Detection>], letterboxes: &[Letterbox], input: &Tensor) {
-        match self {
-            Self::Standard { mirror } => {
-                if mirror {
-                    reflect_detections_h(dets, letterboxes);
-                }
-            }
-            Self::Edges { imgs, mirror, max_area_frac, table } => {
-                let mirrored_lbs = mirror.then(|| mirrored_letterboxes(letterboxes));
-                let edge_lbs = mirrored_lbs.as_deref().unwrap_or(letterboxes);
-                let mut refined = false;
-                if input.device().is_cpu()
-                    && input.dtype() == DType::F32
-                    && let [_, 3, h, w] = input.dims()
-                {
-                    let (h, w) = (*h, *w);
-                    if input
-                        .with_f32_slice(|pixels| {
-                            crate::edges::refine_batch_planar_f32(
-                                pixels,
-                                h,
-                                w,
-                                edge_lbs,
-                                dets,
-                                max_area_frac,
-                                table,
-                            );
-                        })
-                        .is_ok()
-                    {
-                        refined = true;
-                    }
-                }
-                if !refined {
-                    if mirror {
-                        let flipped: Vec<Image> = imgs.iter().map(|i| i.oriented(2)).collect();
-                        let refs: Vec<&Image> = flipped.iter().collect();
-                        crate::edges::refine_batch(&refs, edge_lbs, dets, max_area_frac, table);
-                    } else {
-                        crate::edges::refine_batch(imgs, letterboxes, dets, max_area_frac, table);
-                    }
-                }
-                if mirror {
-                    reflect_detections_h(dets, letterboxes);
-                }
-            }
-        }
-    }
-
-    fn adjust_with_rgb0(
-        self,
-        dets: &mut [Vec<Detection>],
-        letterboxes: &[Letterbox],
-        rgb0: &[u32],
-        h: usize,
-        w: usize,
-    ) {
-        match self {
-            Self::Standard { mirror } => {
-                if mirror {
-                    reflect_detections_h(dets, letterboxes);
-                }
-            }
-            Self::Edges { mirror, max_area_frac, table, .. } => {
-                if mirror {
-                    let edge_lbs = mirrored_letterboxes(letterboxes);
-                    crate::edges::refine_batch_rgb0(rgb0, h, w, &edge_lbs, dets, max_area_frac, table);
-                    reflect_detections_h(dets, letterboxes);
+    fn adjust(self, dets: &mut [Vec<Detection>], letterboxes: &[Letterbox], input: EdgeInput<'_>) {
+        if let Some((imgs, opts)) = self.edges {
+            let mirrored = self.mirror.then(|| mirrored_letterboxes(letterboxes));
+            let boxes = mirrored.as_deref().unwrap_or(letterboxes);
+            if !input.refine(boxes, dets, opts) {
+                let flipped;
+                let refs;
+                let sources = if self.mirror {
+                    flipped = imgs.iter().map(|i| i.oriented(2)).collect::<Vec<_>>();
+                    refs = flipped.iter().collect::<Vec<_>>();
+                    refs.as_slice()
                 } else {
-                    crate::edges::refine_batch_rgb0(rgb0, h, w, letterboxes, dets, max_area_frac, table);
-                }
+                    imgs
+                };
+                crate::edges::refine_batch(sources, boxes, dets, opts.max_area_frac, opts.table);
             }
+        }
+        if self.mirror {
+            reflect_detections_h(dets, letterboxes);
         }
     }
 }
@@ -209,6 +204,15 @@ fn host_fallback_tensor(
 fn resolve_precision(device: Device, precision: Precision) -> (DType, Option<String>) {
     let fallback = (precision == Precision::F16).then(|| f16_unavailable(device)).flatten();
     (if fallback.is_some() { DType::F32 } else { precision.dtype() }, fallback)
+}
+
+pub(crate) fn check_refinement(enabled: bool, in_channels: usize) -> Result<()> {
+    if enabled && in_channels != 3 {
+        return Err(Error::Config(format!(
+            "refine_edges requires a 3-channel RGB model, got in_channels = {in_channels}"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<()> {
@@ -275,17 +279,7 @@ impl Predictor {
         }
         model.fuse()?;
         model.set_forward_plans(true);
-        Ok(Predictor {
-            model,
-            cfg,
-            per_class_conf: None,
-            conf_inclusive: false,
-            multi_label: false,
-            refine_edges: false,
-            max_nms: None,
-            detailed_timing: false,
-            fallback: None,
-        })
+        Ok(Predictor { model, cfg, options: RuntimeOptions::default(), fallback: None })
     }
 
     /// [`Predictor::new`] in half precision (with automatic f32 fallback).
@@ -392,7 +386,7 @@ impl Predictor {
 
     /// Optional per-class confidence thresholds (`class_id -> conf`).
     pub fn per_class_conf(&self) -> Option<&BTreeMap<u32, f32>> {
-        self.per_class_conf.as_ref()
+        self.options.per_class_conf.as_ref()
     }
 
     /// Set or clear optional per-class confidence thresholds (`class_id -> conf`).
@@ -400,7 +394,7 @@ impl Predictor {
         if let Some(map) = &thresholds {
             validate_per_class_conf(map)?;
         }
-        self.per_class_conf = thresholds;
+        self.options.per_class_conf = thresholds;
         Ok(())
     }
 
@@ -412,81 +406,71 @@ impl Predictor {
 
     /// Whether confidence thresholding uses inclusive (`score >= conf`) final-score semantics.
     pub fn conf_inclusive(&self) -> bool {
-        self.conf_inclusive
+        self.options.conf_inclusive
     }
 
     /// Enable or disable inclusive (`score >= conf`) final-score thresholding.
     pub fn set_conf_inclusive(&mut self, inclusive: bool) {
-        self.conf_inclusive = inclusive;
+        self.options.conf_inclusive = inclusive;
     }
 
     /// Apply every inference setting from a [`crate::preset::ResolvedInference`] (including `multi_label`
     /// and `refine_edges`).
     pub fn apply_resolved(&mut self, resolved: &crate::preset::ResolvedInference) -> Result<()> {
-        if resolved.refine_edges && self.model.in_channels() != 3 {
-            return Err(Error::Config(format!(
-                "refine_edges requires a 3-channel RGB model, got in_channels = {}",
-                self.model.in_channels()
-            )));
-        }
+        check_refinement(resolved.refine_edges, self.model.in_channels())?;
         self.set_config(resolved.predict_config())?;
         self.set_multi_label(resolved.multi_label);
-        self.refine_edges = resolved.refine_edges;
+        self.options.refine_edges = resolved.refine_edges;
         Ok(())
     }
 
     /// Whether single-pass RGB edge refinement runs by default in [`Self::predict`], [`Self::predict_file`],
     /// and [`Self::predict_batch`].
     pub fn refine_edges(&self) -> bool {
-        self.refine_edges
+        self.options.refine_edges
     }
 
     /// Enable or disable default single-pass RGB edge refinement in [`Self::predict`], [`Self::predict_file`],
     /// and [`Self::predict_batch`] (requires a 3-channel RGB model).
     pub fn set_refine_edges(&mut self, refine_edges: bool) -> Result<()> {
-        if refine_edges && self.model.in_channels() != 3 {
-            return Err(Error::Config(format!(
-                "refine_edges requires a 3-channel RGB model, got in_channels = {}",
-                self.model.in_channels()
-            )));
-        }
-        self.refine_edges = refine_edges;
+        check_refinement(refine_edges, self.model.in_channels())?;
+        self.options.refine_edges = refine_edges;
         Ok(())
     }
 
     /// Whether multi-label candidate extraction is enabled (`false` by default for `predict`, `true` for `val`).
     pub fn multi_label(&self) -> bool {
-        self.multi_label
+        self.options.multi_label
     }
 
     /// Enable or disable multi-label candidate extraction on the `o2m` path.
     pub fn set_multi_label(&mut self, multi_label: bool) {
-        self.multi_label = multi_label;
+        self.options.multi_label = multi_label;
     }
 
     /// Optional pre-NMS candidate cap (`None` uses [`NmsConfig::default`]'s `max_candidates`).
     pub fn max_nms(&self) -> Option<usize> {
-        self.max_nms
+        self.options.max_nms
     }
 
     /// Cap pre-NMS candidate count (`None` uses [`NmsConfig::default`]'s `max_nms`).
     pub fn set_max_nms(&mut self, max_nms: Option<usize>) {
-        self.max_nms = max_nms;
+        self.options.max_nms = max_nms;
     }
 
     /// Whether GPU stages synchronize after preprocess and forward for per-stage [`Timing`].
     pub fn detailed_timing(&self) -> bool {
-        self.detailed_timing
+        self.options.detailed_timing
     }
 
     /// Enable or disable per-stage GPU synchronization for [`Timing`] breakdown.
     pub fn set_detailed_timing(&mut self, on: bool) {
-        self.detailed_timing = on;
+        self.options.detailed_timing = on;
     }
 
     /// Builder enabling or disabling per-stage GPU synchronization for [`Timing`] breakdown.
     pub fn with_detailed_timing(mut self, on: bool) -> Self {
-        self.detailed_timing = on;
+        self.options.detailed_timing = on;
         self
     }
 
@@ -494,12 +478,12 @@ impl Predictor {
     pub fn apply_calibrated_thresholds(&mut self, cal: &ThresholdCalibration) -> Result<()> {
         cal.validate()?;
         if cal.is_empty() {
-            self.per_class_conf = None;
-            self.conf_inclusive = false;
+            self.options.per_class_conf = None;
+            self.options.conf_inclusive = false;
         } else {
             self.cfg.conf = cal.global.best_conf;
-            self.per_class_conf = Some(cal.per_class_map());
-            self.conf_inclusive = true;
+            self.options.per_class_conf = Some(cal.per_class_map());
+            self.options.conf_inclusive = true;
         }
         Ok(())
     }
@@ -512,17 +496,18 @@ impl Predictor {
 
     pub(crate) fn nms_config(&self, nms_override: Option<&NmsOverride>) -> NmsConfig {
         let mut nms = self.cfg.nms();
-        nms.multi_label = self.multi_label;
+        nms.multi_label = self.options.multi_label;
         if let Some(c) = nms_override.and_then(|ov| ov.conf.as_ref()) {
             (nms.conf, nms.per_class_conf, nms.conf_inclusive) =
                 (c.conf, c.per_class_conf.clone(), c.conf_inclusive);
         } else {
-            (nms.per_class_conf, nms.conf_inclusive) = (self.per_class_conf.clone(), self.conf_inclusive);
+            (nms.per_class_conf, nms.conf_inclusive) =
+                (self.options.per_class_conf.clone(), self.options.conf_inclusive);
         }
         if let Some(max_det) = nms_override.and_then(|ov| ov.max_det) {
             nms.max_det = max_det;
         }
-        if let Some(max_nms) = self.max_nms {
+        if let Some(max_nms) = self.options.max_nms {
             nms.max_candidates = max_nms;
         }
         nms
@@ -554,7 +539,7 @@ impl Predictor {
 
     /// Predict one image (honoring [`Self::refine_edges`]).
     pub fn predict(&self, img: &Image) -> Result<Prediction> {
-        self.predict_with_edges(img, self.refine_edges)
+        self.predict_with_edges(img, self.options.refine_edges)
     }
 
     /// Predict one image, explicitly choosing whether single-pass RGB edge refinement
@@ -574,7 +559,7 @@ impl Predictor {
 
     /// Predict a batch of images, in input order (honoring [`Self::refine_edges`]).
     pub fn predict_batch(&self, imgs: &[Image]) -> Result<Vec<Prediction>> {
-        self.predict_images(imgs, self.refine_edges)
+        self.predict_images(imgs, self.options.refine_edges)
     }
 
     /// Predict a batch of images, optionally applying single-pass RGB edge refinement.
@@ -640,16 +625,8 @@ impl Predictor {
         self.check_edge_table(edges)?;
         const CPU_BATCH_CHUNK: usize = 2;
         let run = |chunk: &[&Image]| {
-            let output = if edges {
-                ViewOutput::Edges {
-                    imgs: chunk,
-                    mirror: mirrored,
-                    max_area_frac: self.cfg.edge_max_area_frac,
-                    table: self.cfg.edge_table.as_deref(),
-                }
-            } else {
-                ViewOutput::Standard { mirror: mirrored }
-            };
+            let output =
+                ViewOutput { mirror: mirrored, edges: edges.then(|| (chunk, self.cfg.edge_options())) };
             if self.model.has_int8_u8_stem() {
                 return self.run_here_rgb0_u8(chunk, rect, target, nms_override, output);
             }
@@ -693,7 +670,7 @@ impl Predictor {
         let (device, dtype) = (self.model.device(), self.model.dtype());
         let input = letterbox::sample_uploaded(dev_imgs, imgs, &letterboxes, device, dtype, mirrored)?;
         let sizes = imgs.iter().map(|i| [i.width, i.height]).collect();
-        let output = ViewOutput::Standard { mirror: mirrored };
+        let output = ViewOutput { mirror: mirrored, edges: None };
         if let Some(input) = input {
             self.run_oriented(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, output)
         } else {
@@ -709,7 +686,7 @@ impl Predictor {
         nms_override: Option<&NmsOverride>,
         output: ViewOutput<'_>,
     ) -> Result<Vec<Prediction>> {
-        if output.is_mirrored() {
+        if output.mirror {
             batch.input = reflect_tensor_h(batch.input)?;
         }
         self.run_oriented(batch, start, nms_override, output)
@@ -727,7 +704,7 @@ impl Predictor {
         let pre = ms(start);
         let (nms, n) = (self.nms_config(nms_override), batch.len() as f64);
         let finish = |mut dets: Vec<Vec<Detection>>| {
-            output.adjust_with_tensor(&mut dets, &batch.letterboxes, &batch.input);
+            output.adjust(&mut dets, &batch.letterboxes, EdgeInput::Tensor(&batch.input));
             self.finish_detections(&batch, dets)
         };
         macro_rules! run_cands {
@@ -779,7 +756,7 @@ impl Predictor {
             let batch = self.prepare_for_canvas(imgs, rect, target)?;
             return self.run_prepared(batch, t0, nms_override, output);
         };
-        if output.is_mirrored() {
+        if output.mirror {
             // The direct int8 stem consumes one packed u32 per pixel.
             rgb0[..imgs.len() * h * w].chunks_exact_mut(w).for_each(<[_]>::reverse);
         }
@@ -818,7 +795,7 @@ impl Predictor {
             }
         };
         let t_unmap = Instant::now();
-        output.adjust_with_rgb0(&mut dets, &letterboxes, &rgb0[..b * h * w], h, w);
+        output.adjust(&mut dets, &letterboxes, EdgeInput::Rgb0(&rgb0[..b * h * w], h, w));
         folo_core::cpu::q8::recycle(rgb0);
         let mapped = unmap_detections(dets, &letterboxes);
         let (post, n) = (post + ms(t_unmap), imgs.len() as f64);
@@ -831,7 +808,7 @@ impl Predictor {
     }
 
     fn wait_for_device(&self) -> Result<()> {
-        if self.detailed_timing && !self.model.device().is_cpu() {
+        if self.options.detailed_timing && !self.model.device().is_cpu() {
             folo_core::backend::synchronize(self.model.device())?;
         }
         Ok(())
