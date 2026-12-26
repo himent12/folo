@@ -761,58 +761,36 @@ pub fn stem_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, stem: &QStem, out: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::q8::{C4, Grid, SLACK, alloc, conv, recycle};
+    use crate::cpu::q8::tests::{c4, rand_rgb0};
+    use crate::cpu::q8::{Grid, SLACK, alloc, conv, recycle};
+    use crate::cpu::test_support::{assert_bits_eq, rand_f32};
     use crate::rng::Rng;
 
     #[test]
     fn pack_f32_to_spd12_c4_matches_scalar_bit_exact() {
         let mut rng = Rng::seed(0x5BD1_2001);
-        for &(n, h, w) in &[
-            (1usize, 2usize, 2usize),
-            (1, 4, 6),
-            (1, 4, 14),
-            (1, 6, 16),
-            (2, 4, 18),
-            (1, 10, 34),
-            (2, 8, 64),
-            (1, 6, 320),
-        ] {
-            let (oh, ow, hw) = (h / 2, w / 2, h * w);
-            let ohw = oh * ow;
-            let mut x: Vec<f32> = (0..n * 3 * hw).map(|_| rng.uniform(-0.15, 1.15)).collect();
+        #[rustfmt::skip]
+        let shapes = [(1usize, 2usize, 2usize), (1, 4, 6), (1, 4, 14), (1, 6, 16), (2, 4, 18), (1, 10, 34), (2, 8, 64), (1, 6, 320)];
+        for (n, h, w) in shapes {
+            let ((oh, ow, hw), ohw) = ((h / 2, w / 2, h * w), (h / 2) * (w / 2));
+            let mut x = rand_f32(&mut rng, n * 3 * hw, -0.15, 1.15);
             if x.len() >= 12 {
                 (x[0], x[1], x[2], x[3]) = (f32::NAN, 0.5 / 255.0, 1.5 / 255.0, 254.5 / 255.0);
             }
-            let mut got = vec![0u32; n * 3 * ohw];
+            let (mut got, mut want) = (vec![0u32; n * 3 * ohw], vec![0u32; n * 3 * ohw]);
             pack_f32_to_spd12_c4(&x, n, h, w, &mut got);
-            let mut want = vec![0u32; n * 3 * ohw];
             for img in 0..n {
-                let base = img * 3 * hw;
                 let dst = &mut want[img * 3 * ohw..(img + 1) * 3 * ohw];
-                let (g0, rest) = dst.split_at_mut(ohw);
-                let (g1, g2) = rest.split_at_mut(ohw);
                 for oy in 0..oh {
-                    let (e, o) = ((2 * oy) * w, (2 * oy + 1) * w);
                     for ox in 0..ow {
-                        let (x0, x1, idx) = (2 * ox, 2 * ox + 1, oy * ow + ox);
-                        g0[idx] = u32::from_le_bytes([
-                            f32_to_pixel_u8(x[base + e + x0]),
-                            f32_to_pixel_u8(x[base + hw + e + x0]),
-                            f32_to_pixel_u8(x[base + 2 * hw + e + x0]),
-                            f32_to_pixel_u8(x[base + e + x1]),
-                        ]);
-                        g1[idx] = u32::from_le_bytes([
-                            f32_to_pixel_u8(x[base + hw + e + x1]),
-                            f32_to_pixel_u8(x[base + 2 * hw + e + x1]),
-                            f32_to_pixel_u8(x[base + o + x0]),
-                            f32_to_pixel_u8(x[base + hw + o + x0]),
-                        ]);
-                        g2[idx] = u32::from_le_bytes([
-                            f32_to_pixel_u8(x[base + 2 * hw + o + x0]),
-                            f32_to_pixel_u8(x[base + o + x1]),
-                            f32_to_pixel_u8(x[base + hw + o + x1]),
-                            f32_to_pixel_u8(x[base + 2 * hw + o + x1]),
-                        ]);
+                        let p: [u8; 12] = std::array::from_fn(|k| {
+                            let (c, q) = (k % 3, k / 3);
+                            f32_to_pixel_u8(x[(img * 3 + c) * hw + (2 * oy + q / 2) * w + 2 * ox + q % 2])
+                        });
+                        for g in 0..3 {
+                            dst[g * ohw + oy * ow + ox] =
+                                u32::from_le_bytes(p[4 * g..4 * g + 4].try_into().unwrap());
+                        }
                     }
                 }
             }
@@ -823,40 +801,30 @@ mod tests {
     #[test]
     fn stem_spd12_u8_matches_pack_plus_conv_bit_exact() {
         let mut rng = Rng::seed(0x5BD1_2002);
-        let pixel_grids = [Grid { scale: PIXEL_SCALE, zero: 0 }; 12];
-        let out_grid = Grid::from_range(-1.5, 4.5);
-        for &(n, oh, ow, o, silu) in &[
-            (1usize, 3usize, 1usize, 8usize, true),
-            (1, 3, 7, 8, false),
-            (1, 3, 8, 12, true),
-            (1, 3, 9, 12, false),
-            (1, 3, 15, 16, true),
-            (1, 3, 16, 16, true),
-            (1, 3, 23, 20, true),
-            (1, 3, 24, 16, false),
-            (1, 3, 25, 16, true),
-            (2, 4, 49, 16, true),
-            (1, 6, 160, 16, true),
+        let (pixel_grids, out_grid) =
+            ([Grid { scale: PIXEL_SCALE, zero: 0 }; 12], Grid::from_range(-1.5, 4.5));
+        #[rustfmt::skip]
+        let cases = [
+            (1usize, 3usize, 1usize, 8usize, true), (1, 3, 7, 8, false), (1, 3, 8, 12, true),
+            (1, 3, 9, 12, false), (1, 3, 15, 16, true), (1, 3, 16, 16, true), (1, 3, 23, 20, true),
+            (1, 3, 24, 16, false), (1, 3, 25, 16, true), (2, 4, 49, 16, true), (1, 6, 160, 16, true),
             (1, 4, 320, 12, true),
-        ] {
-            let (h, w) = (2 * oh, 2 * ow);
-            let (hw, ohw) = (h * w, oh * ow);
-            let x_rgb0: Vec<u32> = (0..n * hw)
-                .map(|_| {
-                    let r = rng.next_u64();
-                    u32::from_le_bytes([(r >> 8) as u8, (r >> 16) as u8, (r >> 24) as u8, 0])
-                })
-                .collect();
-            let wt: Vec<f32> = (0..o * 12).map(|_| rng.uniform(-0.6, 0.6)).collect();
-            let bias: Vec<f32> = (0..o).map(|_| rng.uniform(-0.4, 0.4)).collect();
+        ];
+        for (n, oh, ow, o, silu) in cases {
+            let ((h, w), ohw) = ((2 * oh, 2 * ow), oh * ow);
+            let hw = h * w;
+            let (x_rgb0, wt, bias) = (
+                rand_rgb0(&mut rng, n * hw),
+                rand_f32(&mut rng, o * 12, -0.6, 0.6),
+                rand_f32(&mut rng, o, -0.4, 0.4),
+            );
             let cv = QConv::new(&wt, &bias, (o, 12, 1), 1, 0, silu, &pixel_grids);
 
             // Reference: pack `x_rgb0` into `[n, 3, oh, ow]` C4 words, then run `q8::conv`.
             let mut spd = vec![0u32; n * 3 * ohw + SLACK];
             for img in 0..n {
                 let src = &x_rgb0[img * hw..(img + 1) * hw];
-                let dst = &mut spd[img * 3 * ohw..(img + 1) * 3 * ohw];
-                let (g0, rest) = dst.split_at_mut(ohw);
+                let (g0, rest) = spd[img * 3 * ohw..(img + 1) * 3 * ohw].split_at_mut(ohw);
                 let (g1, g2) = rest.split_at_mut(ohw);
                 for oy in 0..oh {
                     pack_rgb0_to_spd12_tail(
@@ -870,49 +838,28 @@ mod tests {
                     );
                 }
             }
-            let spd_view = C4 { data: &spd, offset: 0, img_stride: 3 * ohw, c: 12, zero: 0 };
-
-            // Check `QOut::U8`.
-            let (mut got_u8, mut want_u8) = (alloc(n, o, ohw), alloc(n, o, ohw));
-            stem_spd12_u8(&x_rgb0, n, h, w, &cv, QOut::U8 { data: &mut got_u8, grid: out_grid });
-            conv(&[spd_view], n, oh, ow, &cv, None, QOut::U8 { data: &mut want_u8, grid: out_grid });
-            assert_eq!(
-                &got_u8[..n * (o / 4) * ohw],
-                &want_u8[..n * (o / 4) * ohw],
-                "stem_spd12_u8 U8 mismatch n={n} {oh}x{ow} o={o} silu={silu}"
-            );
-            recycle(got_u8);
-            recycle(want_u8);
-
-            // Check `QOut::U8PerChannel`.
+            let spd_view = c4(&spd, 0, 3 * ohw, 12, 0);
             let pc_grids: Vec<Grid> =
                 (0..o).map(|i| Grid::from_range(-1.2 - 0.05 * i as f32, 3.0 + 0.1 * i as f32)).collect();
-            let (mut got_pc, mut want_pc) = (alloc(n, o, ohw), alloc(n, o, ohw));
-            stem_spd12_u8(&x_rgb0, n, h, w, &cv, QOut::U8PerChannel { data: &mut got_pc, grids: &pc_grids });
-            conv(
-                &[spd_view],
-                n,
-                oh,
-                ow,
-                &cv,
-                None,
-                QOut::U8PerChannel { data: &mut want_pc, grids: &pc_grids },
-            );
-            assert_eq!(
-                &got_pc[..n * (o / 4) * ohw],
-                &want_pc[..n * (o / 4) * ohw],
-                "stem_spd12_u8 U8PerChannel mismatch n={n} {oh}x{ow} o={o} silu={silu}"
-            );
-            recycle(got_pc);
-            recycle(want_pc);
-
-            // Check `QOut::F32`.
+            fn mk_out<'a>(pc: bool, data: &'a mut [u32], grids: &'a [Grid], grid: Grid) -> QOut<'a> {
+                if pc { QOut::U8PerChannel { data, grids } } else { QOut::U8 { data, grid } }
+            }
+            for pc in [false, true] {
+                let (mut got, mut want) = (alloc(n, o, ohw), alloc(n, o, ohw));
+                stem_spd12_u8(&x_rgb0, n, h, w, &cv, mk_out(pc, &mut got, &pc_grids, out_grid));
+                conv(&[spd_view], n, oh, ow, &cv, None, mk_out(pc, &mut want, &pc_grids, out_grid));
+                assert_eq!(
+                    &got[..n * (o / 4) * ohw],
+                    &want[..n * (o / 4) * ohw],
+                    "stem_spd12_u8 pc={pc} n={n} {oh}x{ow} o={o} silu={silu}"
+                );
+                recycle(got);
+                recycle(want);
+            }
             let (mut got_f, mut want_f) = (vec![0.0f32; n * o * ohw], vec![0.0f32; n * o * ohw]);
             stem_spd12_u8(&x_rgb0, n, h, w, &cv, QOut::F32 { data: &mut got_f });
             conv(&[spd_view], n, oh, ow, &cv, None, QOut::F32 { data: &mut want_f });
-            for (i, (&g, &w_v)) in got_f.iter().zip(&want_f).enumerate() {
-                assert_eq!(g.to_bits(), w_v.to_bits(), "stem_spd12_u8 F32 bit mismatch at {i}");
-            }
+            assert_bits_eq(&got_f, &want_f, "stem_spd12_u8 F32");
         }
     }
 }

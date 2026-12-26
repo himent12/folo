@@ -799,8 +799,10 @@ pub(super) unsafe fn run_conv_wasm(a: &WasmConvArgs<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::q8::kernel::{NR, kernel_name, kernel_scalar};
+    use crate::cpu::q8::kernel::{NR, kernel_name};
+    use crate::cpu::q8::tests::{check_deinterleave, check_microkernels, pixel_u8_ref};
     use crate::cpu::q8::{QStem, alloc, pack_f32_to_rgb0_u8, stem_u8};
+    use crate::cpu::test_support::{assert_same_val, rand_f32};
     use crate::rng::Rng;
 
     #[test]
@@ -810,60 +812,31 @@ mod tests {
             if std::env::var_os("FOLO_Q8_SCALAR").is_some() { "portable" } else { "Wasm SIMD128" }
         );
         let mut rng = Rng::seed(0x9E37_79B9);
-        for ks in [0usize, 1, 2, 7, 16, 37] {
-            let a: Vec<i32> = (0..ks * MR)
-                .map(|i| match i % 7 {
-                    0 => i32::from_le_bytes([0x80; 4]),
-                    1 => i32::from_le_bytes([0x7F; 4]),
-                    2 => i32::from_le_bytes([0x80, 0x7F, 0x80, 0x7F]),
-                    _ => (rng.next_u64() >> 11) as i32,
-                })
-                .collect();
-            let b_storage: Vec<u32> = (0..ks * (NR + 4))
-                .map(|i| match i % 5 {
-                    0 => 0xFFFF_FFFF,
-                    1 => 0,
-                    2 => 0xFF00_FF00,
-                    _ => (rng.next_u64() >> 9) as u32,
-                })
-                .collect();
-            let rows: Vec<*const u32> = (0..ks).map(|p| b_storage[p * (NR + 4)..].as_ptr()).collect();
-            for col in [0usize, 1, 3] {
-                let (mut want, mut got) = ([[0; NR]; MR], [[0; NR]; MR]);
-                // SAFETY: `a` has `ks * MR` words and each row has `NR + 4 >= col + NR` words.
-                unsafe {
-                    kernel_scalar(ks, a.as_ptr(), rows.as_ptr(), col, &mut want);
-                    kernel_wasm_simd128(ks, a.as_ptr(), rows.as_ptr(), col, &mut got);
-                }
-                assert_eq!(got, want, "kernel_wasm_simd128 mismatch ks={ks} col={col}");
-            }
-        }
+        check_microkernels(
+            &mut rng,
+            &[0, 1, 2, 7, 16, 37],
+            &[3],
+            &[0, 1, 3],
+            4,
+            &[("wasm_simd128", kernel_wasm_simd128)],
+        );
         for (w, pairs) in [(0usize, 0usize), (1, 1), (7, 4), (15, 9), (16, 8), (27, 15)] {
             let src: Vec<u32> = (0..w).map(|i| (i as u32).wrapping_mul(0x0102_0304) ^ 0x55AA_33CC).collect();
-            let (mut ev, mut od, pad) = (vec![0u32; pairs], vec![0u32; pairs], 0xDEAD_BEEF);
-            deinterleave_even_odd_wasm(&src, &mut ev, &mut od, pad);
-            for j in 0..pairs {
-                assert_eq!(
-                    (ev[j], od[j]),
-                    (src.get(2 * j).copied().unwrap_or(pad), src.get(2 * j + 1).copied().unwrap_or(pad))
-                );
-            }
+            check_deinterleave(&src, pairs, 0xDEAD_BEEF, deinterleave_even_odd_wasm);
         }
         let (h, w, o) = (14usize, 54usize, 8usize);
-        let mut rgb: Vec<f32> = (0..3 * h * w).map(|_| rng.uniform(-0.1, 1.1)).collect();
+        let mut rgb = rand_f32(&mut rng, 3 * h * w, -0.1, 1.1);
         (rgb[0], rgb[5], rgb[6]) = (f32::NAN, 0.5 / 255.0, 1.5 / 255.0);
         let mut rgb0 = alloc(1, 4, h * w);
         pack_f32_to_rgb0_u8(&rgb, 1, h, w, &mut rgb0);
-        let to_u8 = |x: f32| {
-            crate::cpu::q8::silu::minps(crate::cpu::q8::silu::maxps(x * 255.0, 0.0), 255.0).round_ties_even()
-                as i32 as u8
-        };
         assert!((0..h * w).all(|p| rgb0[p]
-            == u32::from_le_bytes([to_u8(rgb[p]), to_u8(rgb[h * w + p]), to_u8(rgb[2 * h * w + p]), 0])));
-        let (ws, bs): (Vec<_>, Vec<_>) = (
-            (0..o * 27).map(|_| rng.uniform(-0.5, 0.5)).collect(),
-            (0..o).map(|_| rng.uniform(-0.5, 0.5)).collect(),
-        );
+            == u32::from_le_bytes([
+                pixel_u8_ref(rgb[p]),
+                pixel_u8_ref(rgb[h * w + p]),
+                pixel_u8_ref(rgb[2 * h * w + p]),
+                0
+            ])));
+        let (ws, bs) = (rand_f32(&mut rng, o * 27, -0.5, 0.5), rand_f32(&mut rng, o, -0.5, 0.5));
         let qs = QStem::new(&ws, &bs, (o, 3), 2, 1, true);
         let (oh, ow) = qs.out_hw(h, w);
         let mut out_f = vec![0f32; o * oh * ow];
@@ -872,9 +845,6 @@ mod tests {
 
         #[rustfmt::skip]
         let special = [-200.0f32, -85.0, -1.5, -0.0, 0.0, 0.5, 3.25, 85.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -0.125];
-        let eq_f32 = |g: f32, w: f32| {
-            if w.is_nan() { assert!(g.is_nan()) } else { assert_eq!(g.to_bits(), w.to_bits()) }
-        };
         for chunk in special.as_chunks::<4>().0 {
             let mut out = [0f32; 4];
             // SAFETY: `chunk` and `out` hold 4 `f32` lanes.
@@ -884,7 +854,9 @@ mod tests {
                     silu_q8_wasm4(v128_load(chunk.as_ptr() as *const v128)),
                 )
             };
-            out.iter().zip(chunk).for_each(|(&g, &x)| eq_f32(g, crate::cpu::q8::silu_q8(x)));
+            out.iter()
+                .zip(chunk)
+                .for_each(|(&g, &x)| assert_same_val(g, crate::cpu::q8::silu_q8(x), "silu4"));
         }
         let max_rel = (0..4_000).fold(0.0f64, |acc, _| {
             let x = rng.uniform(-86.0, 86.0);
@@ -914,7 +886,7 @@ mod tests {
         for r in 0..MR {
             for j in 0..NR {
                 dst_s[r][j] += (acc[r][j].wrapping_sub(corr[r]) as f32) * scale[r];
-                eq_f32(dst_w[r][j], dst_s[r][j]);
+                assert_same_val(dst_w[r][j], dst_s[r][j], "acc_part");
             }
         }
         for (silu, has_res, is_u8) in (0..8).map(|m| (m & 1 != 0, m & 2 != 0, m & 4 != 0)) {
@@ -958,7 +930,7 @@ mod tests {
                 for r in 0..MR {
                     for j in 0..NR {
                         assert_eq!(fw[r][j].to_bits(), fs[r][j].to_bits());
-                        eq_f32(ffw[r][j], ffs[r][j]);
+                        assert_same_val(ffw[r][j], ffs[r][j], "epi_f32");
                     }
                 }
             }

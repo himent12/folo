@@ -1,4 +1,8 @@
 use super::*;
+use crate::cpu::test_support::{assert_bits_eq, assert_close_f64_rel, wave, with_threads};
+
+#[rustfmt::skip]
+const POOL_SPECIAL: [f32; 6] = [0.0, -0.0, f32::NEG_INFINITY, f32::INFINITY, f32::from_bits(0x7fc0_0001), f32::from_bits(0xffc0_0007)];
 
 fn direct_max(x: &[f32], (np, h, w): Planes, p: &Pool2dParams, [oh, ow]: [usize; 2]) -> (Vec<f32>, Vec<i64>) {
     let (mut v, mut ix) = (Vec::with_capacity(np * oh * ow), Vec::with_capacity(np * oh * ow));
@@ -33,21 +37,14 @@ fn pp(kernel: [usize; 2], stride: [usize; 2], padding: [usize; 2]) -> Pool2dPara
     Pool2dParams { kernel, stride, padding }
 }
 
-fn wave(n: usize, freq: f32, scale: f32, cos: bool) -> Vec<f32> {
-    (0..n).map(|i| if cos { (i as f32 * freq).cos() } else { (i as f32 * freq).sin() } * scale).collect()
-}
-
-fn eq_bits(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-}
-
 fn assert_max_matches_direct(x: &[f32], planes: Planes, p: &Pool2dParams, ctx: &str) {
     let Some(ohw) = p.output_hw(planes.1, planes.2) else { return };
     let ((v, ix), fast) = (max_pool2d(x, planes, p, ohw), max_pool2d_values(x, planes, p, ohw));
     let (wv, wix) =
         if p.kernel[0] > 1 << 20 { (x.to_vec(), vec![0; planes.0]) } else { direct_max(x, planes, p, ohw) };
     assert_eq!(ix, wix, "{ctx} idx {planes:?} {p:?}");
-    assert!(eq_bits(&v, &wv) && eq_bits(&fast, &wv), "{ctx} val {planes:?} {p:?}");
+    assert_bits_eq(&v, &wv, ctx);
+    assert_bits_eq(&fast, &wv, ctx);
 }
 
 fn check_avg_ref(
@@ -79,13 +76,11 @@ fn check_avg_ref(
             }
         }
     }
-    assert!(gx.iter().zip(&ref_gx).all(|(&a, &b)| (a as f64 - b).abs() <= 1e-5 * (1.0 + b.abs())));
+    assert_close_f64_rel(gx, &ref_gx, 1e-5, "avg gx");
 }
 
 #[test]
 fn max_pool_values_and_indexed_match_direct_across_widths_ties_nans_and_edges() {
-    #[rustfmt::skip]
-    let special = [0.0f32, -0.0, f32::NEG_INFINITY, f32::INFINITY, f32::from_bits(0x7fc0_0001), f32::from_bits(0xffc0_0007)];
     #[rustfmt::skip]
     let configs = [
         ([5, 5], [1, 1], [2, 2]), ([3, 3], [1, 1], [1, 1]), ([2, 2], [2, 2], [0, 0]),
@@ -96,7 +91,7 @@ fn max_pool_values_and_indexed_match_direct_across_widths_ties_nans_and_edges() 
     for (np, h, w) in [(2, 5, 1), (2, 7, 7), (2, 8, 8), (2, 9, 9), (3, 11, 17), (5, 1, 1), (2, 13, 37)] {
         let x: Vec<f32> = (0..np * h * w)
             .map(|i: usize| match i.wrapping_mul(2654435761) % 13 {
-                k @ 0..=5 => special[k],
+                k @ 0..=5 => POOL_SPECIAL[k],
                 k => (k as f32 - 8.0) * 0.25,
             })
             .collect();
@@ -130,6 +125,10 @@ fn separable_avg_pool_and_backward_match_direct_including_edges() {
         ([2, 2], [2, 2], [0, 0]), ([3, 3], [1, 1], [1, 1]), ([5, 5], [1, 1], [2, 2]),
         ([3, 2], [2, 3], [1, 1]), ([41, 5], [7, 1], [20, 2]),
     ];
+    let win = |o: usize, s: usize, pad: usize, k: usize, lim: usize| {
+        let lo = (o * s) as isize - pad as isize;
+        lo.max(0) as usize..(lo + k as isize).clamp(0, lim as isize) as usize
+    };
     for (np, h, w) in [(3, 19, 23), (2, 16, 16), (4, 1, 1), (2, 0, 3)] {
         let x = wave(np * h * w, 0.37, 3.0, false);
         for (kernel, stride, padding) in cfgs {
@@ -138,18 +137,12 @@ fn separable_avg_pool_and_backward_match_direct_including_edges() {
             let gy = wave(np * ohw[0] * ohw[1], 0.19, 2.0, true);
             let (got, gx) =
                 (avg_pool2d(&x, (np, h, w), &p, ohw), avg_pool2d_backward(&gy, (np, h, w), &p, ohw));
-            let win = |o: usize, s: usize, pad: usize, k: usize, lim: usize| {
-                let lo = (o * s) as isize - pad as isize;
-                lo.max(0) as usize..(lo + k as isize).clamp(0, lim as isize) as usize
-            };
-            let yr = |oy| win(oy, stride[0], padding[0], kernel[0], h);
-            let xr = |ox| win(ox, stride[1], padding[1], kernel[1], w);
             check_avg_ref(
                 [&x, &gy, &got, &gx],
                 (np, h, w),
                 ohw,
-                yr,
-                xr,
+                |oy| win(oy, stride[0], padding[0], kernel[0], h),
+                |ox| win(ox, stride[1], padding[1], kernel[1], w),
                 Some((kernel[0] * kernel[1]) as f64),
             );
         }
@@ -228,66 +221,43 @@ fn adaptive_avg_pool_and_backward_match_direct_across_sizes() {
     assert_eq!(adaptive_avg_pool2d_backward(&[4e8, 0.0, -4e8, 4.0], (1, 3, 3), [2, 2])[4], 1.0);
 }
 
-fn direct_spd2x2(x: &[f32], (b, c, h, w): (usize, usize, usize, usize)) -> Vec<f32> {
-    let (oh, ow) = (h / 2, w / 2);
-    let mut out = vec![0.0f32; b * 4 * c * oh * ow];
-    for bi in 0..b {
-        for phase in 0..4 {
-            let (dy, dx) = (phase / 2, phase % 2);
-            for ch in 0..c {
-                for oy in 0..oh {
-                    for ox in 0..ow {
-                        let dst = (((bi * 4 + phase) * c + ch) * oh + oy) * ow + ox;
-                        let src = (((bi * c + ch) * h + 2 * oy + dy) * w) + 2 * ox + dx;
-                        out[dst] = x[src];
+#[test]
+fn space_to_depth_2x2_matches_reference_across_widths_specials_and_threads() {
+    #[rustfmt::skip]
+    let shapes = [
+        (1, 1, 2, 2), (1, 3, 6, 6), (2, 3, 10, 14), (1, 2, 8, 16), (2, 3, 6, 18), (1, 3, 12, 30),
+        (1, 3, 12, 32), (1, 3, 12, 34), (1, 3, 640, 640), (4, 16, 32, 34), (16, 4, 24, 26),
+        (0, 3, 4, 4), (2, 0, 4, 4), (2, 3, 0, 4),
+    ];
+    for (b, c, h, w) in shapes {
+        let x: Vec<f32> = (0..b * c * h * w)
+            .map(|i: usize| match i.wrapping_mul(2654435761) % 13 {
+                k @ 0..=5 => POOL_SPECIAL[k],
+                _ => ((i % 97) as f32 - 48.0) * 0.125,
+            })
+            .collect();
+        let (oh, ow) = (h / 2, w / 2);
+        let mut want = vec![0.0f32; b * 4 * c * oh * ow];
+        for bi in 0..b {
+            for phase in 0..4 {
+                for ch in 0..c {
+                    for oy in 0..oh {
+                        for ox in 0..ow {
+                            want[(((bi * 4 + phase) * c + ch) * oh + oy) * ow + ox] =
+                                x[(((bi * c + ch) * h + 2 * oy + phase / 2) * w) + 2 * ox + phase % 2];
+                        }
                     }
                 }
             }
         }
+        assert_bits_eq(&space_to_depth_2x2(&x, (b, c, h, w)), &want, &format!("({b}, {c}, {h}, {w})"));
     }
-    out
-}
-
-#[test]
-fn space_to_depth_2x2_matches_reference_across_widths_specials_and_threads() {
-    #[rustfmt::skip]
-    let special = [0.0f32, -0.0, f32::NEG_INFINITY, f32::INFINITY, f32::from_bits(0x7fc0_0001), f32::from_bits(0xffc0_0007)];
-    let shapes = [
-        (1, 1, 2, 2),
-        (1, 3, 6, 6),
-        (2, 3, 10, 14),
-        (1, 2, 8, 16),
-        (2, 3, 6, 18),
-        (1, 3, 12, 30),
-        (1, 3, 12, 32),
-        (1, 3, 12, 34),
-        (1, 3, 640, 640),
-        (4, 16, 32, 34),
-        (16, 4, 24, 26),
-        (0, 3, 4, 4),
-        (2, 0, 4, 4),
-        (2, 3, 0, 4),
-    ];
-    for (b, c, h, w) in shapes {
-        let n = b * c * h * w;
-        let x: Vec<f32> = (0..n)
-            .map(|i: usize| match i.wrapping_mul(2654435761) % 13 {
-                k @ 0..=5 => special[k],
-                _ => ((i % 97) as f32 - 48.0) * 0.125,
-            })
-            .collect();
-        let got = space_to_depth_2x2(&x, (b, c, h, w));
-        let want = direct_spd2x2(&x, (b, c, h, w));
-        assert!(eq_bits(&got, &want), "mismatch for shape ({b}, {c}, {h}, {w})");
-    }
-
-    // Determinism across thread counts (1 vs 4) on both row-band (B=1, C=3) and plane-parallel shapes.
-    let p1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let p4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     for shape in [(1, 3, 256, 258), (8, 8, 32, 34)] {
         let x = wave(shape.0 * shape.1 * shape.2 * shape.3, 0.17, 5.0, false);
-        let r1 = p1.install(|| space_to_depth_2x2(&x, shape));
-        let r4 = p4.install(|| space_to_depth_2x2(&x, shape));
-        assert!(eq_bits(&r1, &r4), "non-deterministic for shape {shape:?}");
+        assert_bits_eq(
+            &with_threads(1, || space_to_depth_2x2(&x, shape)),
+            &with_threads(4, || space_to_depth_2x2(&x, shape)),
+            &format!("det {shape:?}"),
+        );
     }
 }

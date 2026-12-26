@@ -31,6 +31,8 @@ mod swiglu;
 #[cfg(not(target_arch = "wasm32"))]
 pub use swiglu::try_swiglu_ffn;
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod winograd_tests;
 
 #[cfg(not(target_arch = "wasm32"))]

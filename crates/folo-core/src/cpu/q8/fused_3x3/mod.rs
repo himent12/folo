@@ -430,73 +430,27 @@ pub(super) unsafe fn try_run_3x3_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::q8::conv::{QConv, QOut, TASK_MACS, conv};
-    use crate::cpu::q8::{Grid, SLACK, alloc, recycle};
+    use crate::cpu::q8::Grid;
+    use crate::cpu::q8::conv::{QConv, TASK_MACS};
+    use crate::cpu::q8::tests::{c4, check_conv_vs_ref, codes, codes_shifted};
+    use crate::cpu::test_support::rand_f32;
     use crate::rng::Rng;
 
-    fn scalar_ref_3x3(
-        x: &[u32],
-        (h, w, c, o, stride): (usize, usize, usize, usize, usize),
-        cv: &QConv,
-        res: Option<(&[u32], Grid)>,
-        out_grid: Option<Grid>,
-    ) -> (Vec<u32>, Vec<f32>) {
-        let (oh, ow) = cv.out_hw(h, w);
-        let (hw, ohw, groups, og) = (h * w, oh * ow, c / 4, o / 4);
-        let p0 = &cv.parts[0];
-        let (mut out_u8, mut out_f32) = (vec![0u32; og * ohw], vec![0.0f32; o * ohw]);
-        for g in 0..og {
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    let (px, mut word) = (oy * ow + ox, 0u32);
-                    for r in 0..MR {
-                        let oc = 4 * g + r;
-                        let mut acc = 0i32;
-                        for ic_g in 0..groups {
-                            let zw = u32::from_le_bytes(cv.zeros[4 * ic_g..4 * ic_g + 4].try_into().unwrap());
-                            for ky in 0..3 {
-                                let iy = (oy * stride + ky) as isize - 1;
-                                for kx in 0..3 {
-                                    let ix = (ox * stride + kx) as isize - 1;
-                                    let xw = if iy < 0 || iy >= h as isize || ix < 0 || ix >= w as isize {
-                                        zw
-                                    } else {
-                                        x[ic_g * hw + iy as usize * w + ix as usize]
-                                    };
-                                    let xb = xw.to_le_bytes();
-                                    let wb =
-                                        p0.a[(g * p0.ks + ic_g * 9 + ky * 3 + kx) * MR + r].to_le_bytes();
-                                    for t in 0..4 {
-                                        acc += xb[t] as i32 * wb[t] as i8 as i32;
-                                    }
-                                }
-                            }
-                        }
-                        let mut y = crate::cpu::q8::silu::fmadd(
-                            acc.wrapping_sub(p0.corr[oc]) as f32,
-                            p0.scale[oc],
-                            cv.bias[oc],
-                        );
-                        if cv.silu {
-                            y = crate::cpu::q8::silu_q8(y);
-                        }
-                        if let Some((rv, rg)) = res {
-                            let rq = ((rv[g * ohw + px] >> (8 * r)) & 0xFF) as i32;
-                            y = crate::cpu::q8::silu::fmadd(rg.scale, (rq - rg.zero as i32) as f32, y);
-                        }
-                        if let Some(ogrid) = out_grid {
-                            word |= (ogrid.quantize(y) as u32) << (8 * r);
-                        } else {
-                            out_f32[oc * ohw + px] = y;
-                        }
-                    }
-                    if out_grid.is_some() {
-                        out_u8[g * ohw + px] = word;
-                    }
-                }
-            }
-        }
-        (out_u8, out_f32)
+    fn dummy_params(
+        h: usize,
+        w: usize,
+        oh: usize,
+        ow: usize,
+        groups: usize,
+        og: usize,
+    ) -> Conv3x3Params<'static> {
+        #[rustfmt::skip]
+        let p = Conv3x3Params {
+            xs: &[], n: 1, h, w, oh, ow, groups, og, zeros: &[], a: &[], corr: &[], scale: &[], bias: &[],
+            silu: true, is_u8: true, group_out: &[], group_res: &[], res_view: None,
+            qptr: OutPtr(std::ptr::null_mut()), fptr: OutPtr(std::ptr::null_mut()),
+        };
+        p
     }
 
     #[test]
@@ -512,108 +466,55 @@ mod tests {
             let ow8 = ow.next_multiple_of(8);
             let group_stride =
                 if stride == 2 { (ow8 + ow8 + 1).next_multiple_of(8) } else { (ow8 + 2).next_multiple_of(8) };
-            let dummy_p = Conv3x3Params {
-                xs: &[],
-                n: 1,
-                h: ow * stride,
-                w: ow * stride,
-                oh: 64,
-                ow,
-                groups,
-                og: 8,
-                zeros: &[],
-                a: &[],
-                corr: &[],
-                scale: &[],
-                bias: &[],
-                silu: true,
-                is_u8: true,
-                group_out: &[],
-                group_res: &[],
-                res_view: None,
-                qptr: OutPtr(std::ptr::null_mut()),
-                fptr: OutPtr(std::ptr::null_mut()),
-            };
+            let dummy_p = dummy_params(ow * stride, ow * stride, 64, ow, groups, 8);
             for isa in [FusedIsa::AvxVnni, FusedIsa::Avx512Vnni512] {
                 let (rb, step) = choose_rb_and_col_step(isa, &dummy_p, stride, 16, groups * group_stride);
                 let unit = if isa == FusedIsa::Avx512Vnni512 { NR512 } else { NR };
                 assert!(
-                    (expected_min_rb..=4).contains(&rb),
-                    "ow={ow} g={groups} s={stride}: expected rb in {expected_min_rb}..=4, got {rb}"
+                    (expected_min_rb..=4).contains(&rb)
+                        && step > 0
+                        && step <= 96
+                        && step.is_multiple_of(unit),
+                    "ow={ow} g={groups} s={stride}: rb={rb} step={step}"
                 );
-                assert!(step > 0 && step <= 96 && step.is_multiple_of(unit), "bad col_step {step}");
             }
         }
 
         // Exact bit-for-bit parity across all 8 `(silu, has_res, is_u8)` epilogue combinations and `ow > 128` widths.
-        for &(h, w, c, o, stride) in &[
-            (5usize, 7usize, 8usize, 8usize, 1usize),
-            (5, 16, 8, 8, 1),
-            (5, 25, 8, 12, 1),
-            (10, 160, 16, 12, 1),
-            (9, 161, 12, 8, 1),
-            (16, 320, 8, 12, 2),
-            (12, 322, 8, 8, 2),
-            (6, 320, 8, 8, 1),
-        ] {
+        #[rustfmt::skip]
+        let shapes = [
+            (5usize, 7usize, 8usize, 8usize, 1usize), (5, 16, 8, 8, 1), (5, 25, 8, 12, 1), (10, 160, 16, 12, 1),
+            (9, 161, 12, 8, 1), (16, 320, 8, 12, 2), (12, 322, 8, 8, 2), (6, 320, 8, 8, 1),
+        ];
+        #[rustfmt::skip]
+        let all_modes: [(bool, bool, bool); 8] = [
+            (true, false, true), (false, false, true), (true, true, true), (false, true, true),
+            (true, false, false), (false, false, false), (true, true, false), (false, true, false),
+        ];
+        for (h, w, c, o, stride) in shapes {
             let (oh, ow) = crate::cpu::q8::out_size(h, w, 3, stride, 1).unwrap();
             let (hw, ohw) = (h * w, oh * ow);
-            let x: Vec<u32> = (0..(c / 4) * hw)
-                .map(|_| (rng.next_u64() >> 7) as u32)
-                .chain(std::iter::repeat_n(0xDEAD_BEEF, SLACK))
-                .collect();
-            let res_buf: Vec<u32> = (0..(o / 4) * ohw)
-                .map(|_| (rng.next_u64() >> 9) as u32)
-                .chain(std::iter::repeat_n(0xBEEF_DEAD, SLACK))
-                .collect();
-            let wt: Vec<f32> = (0..o * c * 9).map(|_| rng.uniform(-0.4, 0.4)).collect();
-            let bias: Vec<f32> = (0..o).map(|_| rng.uniform(-0.5, 0.5)).collect();
-            let xv = C4 { data: &x, offset: 0, img_stride: (c / 4) * hw, c, zero: gin.zero };
-            let rv = C4 { data: &res_buf, offset: 0, img_stride: (o / 4) * ohw, c: o, zero: gres.zero };
+            let x = codes(&mut rng, (c / 4) * hw);
+            let res_buf = codes_shifted(&mut rng, (o / 4) * ohw, 9, 0xBEEF_DEAD);
+            let (wt, bias) = (rand_f32(&mut rng, o * c * 9, -0.4, 0.4), rand_f32(&mut rng, o, -0.5, 0.5));
+            let (xv, rv) =
+                (c4(&x, 0, (c / 4) * hw, c, gin.zero), c4(&res_buf, 0, (o / 4) * ohw, o, gres.zero));
             let modes: &[(bool, bool, bool)] = if ow >= 160 {
                 &[(true, false, true), (false, true, true), (true, true, false), (false, false, false)]
             } else {
-                &[
-                    (true, false, true),
-                    (false, false, true),
-                    (true, true, true),
-                    (false, true, true),
-                    (true, false, false),
-                    (false, false, false),
-                    (true, true, false),
-                    (false, true, false),
-                ]
+                &all_modes
             };
             for &(silu, has_res, is_u8) in modes {
                 let cv = QConv::new(&wt, &bias, (o, c, 3), stride, 1, silu, &vec![gin; c]);
-                let (want_u8, want_f32) = scalar_ref_3x3(
-                    &x,
-                    (h, w, c, o, stride),
+                check_conv_vs_ref(
+                    (&[xv], &[]),
+                    (1, h, w),
                     &cv,
-                    has_res.then_some((&res_buf, gres)),
-                    is_u8.then_some(gout),
+                    has_res.then_some((rv, gres)),
+                    is_u8.then_some((gout, None)),
+                    &[1],
+                    &format!("{h}x{w} s{stride} silu={silu} res={has_res}"),
                 );
-                let res_opt = has_res.then_some((rv, gres));
-                if is_u8 {
-                    let mut got = alloc(1, o, ohw);
-                    conv(&[xv], 1, h, w, &cv, res_opt, QOut::U8 { data: &mut got, grid: gout });
-                    assert_eq!(
-                        &got[..(o / 4) * ohw],
-                        want_u8.as_slice(),
-                        "u8 mismatch {h}x{w} s{stride} silu={silu} res={has_res}"
-                    );
-                    recycle(got);
-                } else {
-                    let mut got = vec![0.0f32; o * ohw];
-                    conv(&[xv], 1, h, w, &cv, res_opt, QOut::F32 { data: &mut got });
-                    for (i, (&g, &w_v)) in got.iter().zip(&want_f32).enumerate() {
-                        assert_eq!(
-                            g.to_bits(),
-                            w_v.to_bits(),
-                            "f32 bit mismatch at {i} for {h}x{w} s{stride} silu={silu} res={has_res}"
-                        );
-                    }
-                }
             }
         }
     }
@@ -622,46 +523,22 @@ mod tests {
     fn scheduling_28t_budget_and_plan_3x3_strip() {
         // 28t keeps an `8 * TASK_MACS` serial floor to avoid waking the wide pool on tiny ~15 us layers,
         // while 8t parallelizes from `2 * TASK_MACS`.
-        assert_eq!(task_budget(1, 4 * TASK_MACS, (28, TASK_MACS)).1, 1);
-        assert_eq!(task_budget(1, 20 * TASK_MACS, (28, TASK_MACS)).1, 20);
-        assert_eq!(task_budget(1, 100 * TASK_MACS, (28, TASK_MACS)).1, 3 * 28);
-        assert_eq!(task_budget(1, 100 * TASK_MACS, (1, TASK_MACS)).1, 1);
-        assert_eq!(task_budget(1, 4 * TASK_MACS, (8, TASK_MACS)).1, 4);
+        #[rustfmt::skip]
+        let budgets = [
+            (4 * TASK_MACS, 28, 1), (20 * TASK_MACS, 28, 20), (100 * TASK_MACS, 28, 3 * 28),
+            (100 * TASK_MACS, 1, 1), (4 * TASK_MACS, 8, 4),
+        ];
+        for (macs, threads, want) in budgets {
+            assert_eq!(task_budget(1, macs, (threads, TASK_MACS)).1, want);
+        }
 
         // `plan_3x3_strip` allows `want_o` above 4 (up to 16) on 28t small-H wide-channel `s = 2` layers
         // when `total_rbs * 4 < threads`, while keeping `want_o <= 4` once `total_rbs * 4 >= threads`.
-        let p_wide = Conv3x3Params {
-            xs: &[],
-            n: 1,
-            h: 20,
-            w: 20,
-            oh: 10,
-            ow: 10,
-            groups: 64,
-            og: 64,
-            zeros: &[],
-            a: &[],
-            corr: &[],
-            scale: &[],
-            bias: &[],
-            silu: true,
-            is_u8: true,
-            group_out: &[],
-            group_res: &[],
-            res_view: None,
-            qptr: OutPtr(std::ptr::null_mut()),
-            fptr: OutPtr(std::ptr::null_mut()),
-        };
-        let (row_blk, og_blk) = plan_3x3_strip(&p_wide, true, (28, TASK_MACS));
-        let (rbs, obs) = (p_wide.oh.div_ceil(row_blk), p_wide.og.div_ceil(og_blk));
-        assert!(obs > 4 && obs <= 16, "expected 28t plan_3x3_strip obs in 5..=16, got obs={obs} rbs={rbs}");
-
-        let p_tall = Conv3x3Params { oh: 40, h: 40, w: 40, ow: 40, ..p_wide };
-        let (row_blk_t, og_blk_t) = plan_3x3_strip(&p_tall, false, (28, TASK_MACS));
-        let (rbs_t, obs_t) = (p_tall.oh.div_ceil(row_blk_t), p_tall.og.div_ceil(og_blk_t));
-        assert!(
-            obs_t <= 4,
-            "tall 3x3 strip should avoid extra fill_row redundancy, got obs={obs_t} rbs={rbs_t}"
+        let (p_wide, p_tall) = (dummy_params(20, 20, 10, 10, 64, 64), dummy_params(40, 40, 40, 40, 64, 64));
+        let (obs_w, obs_t) = (
+            p_wide.og.div_ceil(plan_3x3_strip(&p_wide, true, (28, TASK_MACS)).1),
+            p_tall.og.div_ceil(plan_3x3_strip(&p_tall, false, (28, TASK_MACS)).1),
         );
+        assert!((5..=16).contains(&obs_w) && obs_t <= 4, "obs_w={obs_w} obs_t={obs_t}");
     }
 }

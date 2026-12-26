@@ -131,6 +131,7 @@ pub fn quantize_weights(w: &[f32], o: usize) -> (Vec<i8>, Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::test_support::assert_bits_eq;
     use crate::rng::Rng;
 
     #[test]
@@ -143,11 +144,7 @@ mod tests {
                 ws[r] = quantize_row_scalar(&w[r * k..(r + 1) * k], &mut wq[r * k..(r + 1) * k]);
             }
             assert_eq!(gq, wq, "{msg} q");
-            assert_eq!(
-                gs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                ws.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "{msg} scale"
-            );
+            assert_bits_eq(&gs, &ws, &format!("{msg} scale"));
         };
         #[rustfmt::skip]
         let dims = [(0usize, 0usize), (4, 0), (1, 1), (1, 7), (1, 8), (1, 15), (1, 16), (1, 31), (1, 32), (1, 33), (1, 41), (3, 65), (64, 577)];

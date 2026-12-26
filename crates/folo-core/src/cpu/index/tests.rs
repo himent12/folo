@@ -1,11 +1,14 @@
 use super::*;
+use crate::cpu::test_support::{assert_bits_eq, contig, lay};
+use crate::rng::Rng;
 
 fn vals(n: usize, seed: u64) -> Vec<f32> {
-    let mut r = crate::rng::Rng::seed(seed);
+    let mut r = Rng::seed(seed);
     (0..n).map(|_| r.uniform(-1.0, 1.0) * 1e3f32.powf(r.uniform(-1.0, 1.0))).collect()
 }
-fn eq_bits(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+
+fn rand_idx(r: &mut Rng, n: usize, d: usize) -> Vec<usize> {
+    (0..n).map(|_| (r.next_u64() % d as u64) as usize).collect()
 }
 
 #[test]
@@ -34,53 +37,38 @@ fn to_usize_gather_select_and_scatter_match_scalar_bitwise() {
     assert!(to_usize_i64("t", &[], 0).unwrap().is_empty() && to_usize_u32("t", &[], 0).unwrap().is_empty());
     assert!(to_usize_i64("t", &[0], 0).is_err() && to_usize_u32("t", &[0], 0).is_err());
 
-    let mut r = crate::rng::Rng::seed(19);
-    for &(outer, d, inner, n) in &[
-        (1usize, 13, 1, 1),
-        (1, 13, 1, 17),
-        (3, 19, 1, 33),
-        (2, 64, 1, PAR_MIN + 7),
-        (40, 17, 1, 2000),
-        (3, 19, 7, 11),
-        (2, 32, 16, 15),
-    ] {
-        let (x, idx) = (
-            vals(outer * d * inner, 11),
-            (0..n).map(|_| (r.next_u64() % d as u64) as usize).collect::<Vec<_>>(),
-        );
-        assert!(eq_bits(
+    let mut r = Rng::seed(19);
+    #[rustfmt::skip]
+    let sel_cases = [
+        (1usize, 13, 1, 1), (1, 13, 1, 17), (3, 19, 1, 33), (2, 64, 1, PAR_MIN + 7),
+        (40, 17, 1, 2000), (3, 19, 7, 11), (2, 32, 16, 15),
+    ];
+    for (outer, d, inner, n) in sel_cases {
+        let (x, idx) = (vals(outer * d * inner, 11), rand_idx(&mut r, n, d));
+        assert_bits_eq(
             &index_select_f32(&x, (outer, d, inner), &idx),
-            &index_select(&x, (outer, d, inner), &idx)
-        ));
-    }
-    for &(outer, d, inner, di) in &[
-        (5usize, 11, 1, 1),
-        (PAR_MIN + 5, 13, 1, 1),
-        (3, 17, 1, 19),
-        (2, 64, 1, PAR_MIN / 2 + 13),
-        (64, 32, 1, 1024),
-        (3, 11, 7, 5),
-        (2, 17, 33, 9),
-        (1, 256, 513, 128),
-        (2, 16, 4097, 8),
-    ] {
-        let (x, idx) = (
-            vals(outer * d * inner, 21),
-            (0..outer * di * inner).map(|_| (r.next_u64() % d as u64) as usize).collect::<Vec<_>>(),
+            &index_select(&x, (outer, d, inner), &idx),
+            "index_select",
         );
-        assert!(eq_bits(
+    }
+    #[rustfmt::skip]
+    let gat_cases = [
+        (5usize, 11, 1, 1), (PAR_MIN + 5, 13, 1, 1), (3, 17, 1, 19), (2, 64, 1, PAR_MIN / 2 + 13),
+        (64, 32, 1, 1024), (3, 11, 7, 5), (2, 17, 33, 9), (1, 256, 513, 128), (2, 16, 4097, 8),
+    ];
+    for (outer, d, inner, di) in gat_cases {
+        let (x, idx) = (vals(outer * d * inner, 21), rand_idx(&mut r, outer * di * inner, d));
+        assert_bits_eq(
             &gather_f32(&x, (outer, d, inner), &idx, di),
-            &gather(&x, (outer, d, inner), &idx, di)
-        ));
-    }
-    for &(outer, d, inner, n) in
-        &[(1, 50, 4096, 300), (3, 1000, 64, 2000), (1, 100_000, 8, 16), (2, 64, 1, 70_000)]
-    {
-        let (idx, src, base) = (
-            (0..n).map(|_| (r.next_u64() % d as u64) as usize).collect::<Vec<_>>(),
-            vals(outer * n * inner, 1),
-            vals(outer * d * inner, 2),
+            &gather(&x, (outer, d, inner), &idx, di),
+            "gather",
         );
+    }
+    for (outer, d, inner, n) in
+        [(1, 50, 4096, 300), (3, 1000, 64, 2000), (1, 100_000, 8, 16), (2, 64, 1, 70_000)]
+    {
+        let (idx, src, base) =
+            (rand_idx(&mut r, n, d), vals(outer * n * inner, 1), vals(outer * d * inner, 2));
         let mut want = base.clone();
         for o in 0..outer {
             for (i, &j) in idx.iter().enumerate() {
@@ -89,19 +77,14 @@ fn to_usize_gather_select_and_scatter_match_scalar_bitwise() {
                 }
             }
         }
-        assert!(eq_bits(&want, &index_add(&base, (outer, d, inner), &idx, &src)));
+        assert_bits_eq(&index_add(&base, (outer, d, inner), &idx, &src), &want, "index_add");
     }
-    for &(outer, d, inner, di) in &[
-        (1, 5, 7, 13),
-        (2, 9, 8, 17),
-        (2, 9, 9, 17),
-        (3, 11, 17, 23),
-        (64, 10, 64, 20),
-        (2, 30, 4096, 40),
-        (1, 13, 65, 600),
-        (1, 500, 1, 100_000),
-        (3, 7, 3, 9000),
-    ] {
+    #[rustfmt::skip]
+    let scat_cases = [
+        (1, 5, 7, 13), (2, 9, 8, 17), (2, 9, 9, 17), (3, 11, 17, 23), (64, 10, 64, 20),
+        (2, 30, 4096, 40), (1, 13, 65, 600), (1, 500, 1, 100_000), (3, 7, 3, 9000),
+    ];
+    for (outer, d, inner, di) in scat_cases {
         let mut idx = vec![0usize; outer * di * inner];
         for o in 0..outer {
             for i in 0..di {
@@ -123,7 +106,7 @@ fn to_usize_gather_select_and_scatter_match_scalar_bitwise() {
                 }
             }
         }
-        assert!(eq_bits(&want, &scatter_add(&base, (outer, d, inner), &idx, &src, di)));
+        assert_bits_eq(&scatter_add(&base, (outer, d, inner), &idx, &src, di), &want, "scatter_add");
     }
     for &(outer, d, inner, di) in &[(1, 1, 1, 40_000), (1, 2, 128, 300), (40, 1, 1, 1000), (2, 4, 17, 9)] {
         assert!(
@@ -146,17 +129,14 @@ fn to_usize_gather_select_and_scatter_match_scalar_bitwise() {
 
     // Empty offset F32 views do not panic in index_select or gather.
     use crate::backend::{Backend, View};
-    use crate::{CpuStorage, Layout, Shape, Storage};
-    let (be, xe, le) = (
-        crate::cpu::CpuBackend,
-        Storage::Cpu(CpuStorage::F32(vec![])),
-        Layout::new(Shape::new(&[0, 4]), vec![4, 1].into(), 10),
-    );
+    use crate::{CpuStorage, Storage};
+    let (be, xe, le) =
+        (crate::cpu::CpuBackend, Storage::Cpu(CpuStorage::F32(vec![])), lay(&[0, 4], &[4, 1], 10));
     assert_eq!(
         be.index_select(
             View::new(&xe, &le),
             1,
-            View::new(&Storage::Cpu(CpuStorage::I64(vec![0, 2])), &Layout::contiguous(Shape::new(&[2])))
+            View::new(&Storage::Cpu(CpuStorage::I64(vec![0, 2])), &contig(&[2]))
         )
         .unwrap()
         .len(),
@@ -166,10 +146,7 @@ fn to_usize_gather_select_and_scatter_match_scalar_bitwise() {
         be.gather(
             View::new(&xe, &le),
             1,
-            View::new(
-                &Storage::Cpu(CpuStorage::I64(vec![])),
-                &Layout::new(Shape::new(&[0, 2]), vec![2, 1].into(), 7)
-            )
+            View::new(&Storage::Cpu(CpuStorage::I64(vec![])), &lay(&[0, 2], &[2, 1], 7))
         )
         .unwrap()
         .len(),

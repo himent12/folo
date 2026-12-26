@@ -1,39 +1,14 @@
 use super::*;
-use crate::Shape;
+use crate::cpu::test_support::{assert_bits_eq_nan, assert_same_val, contig, lay};
 
+#[rustfmt::skip]
 const F32_F16_EDGES: &[f32] = &[
-    0.0,
-    -0.0,
-    f32::from_bits(0x3300_0000),
-    f32::from_bits(0x3300_0001),
-    f32::from_bits(0x3380_0000),
-    f32::from_bits(0x33C0_0000),
-    f32::from_bits(0x387F_EFFF),
-    f32::from_bits(0x387F_F000),
-    f32::from_bits(0x3880_0000),
-    1.0 + 0.000_488_281_25,
-    1.0 + 0.000_976_562_5 + 0.000_488_281_25,
-    65504.0,
-    65519.996,
-    65520.0,
-    -65520.0,
-    f32::MAX,
-    f32::MIN,
-    f32::INFINITY,
-    f32::NEG_INFINITY,
-    f32::NAN,
-    -f32::NAN,
-    f32::from_bits(0x7fc0_1234),
-    f32::from_bits(0x7f80_0001),
+    0.0, -0.0, f32::from_bits(0x3300_0000), f32::from_bits(0x3300_0001), f32::from_bits(0x3380_0000),
+    f32::from_bits(0x33C0_0000), f32::from_bits(0x387F_EFFF), f32::from_bits(0x387F_F000),
+    f32::from_bits(0x3880_0000), 1.0 + 0.000_488_281_25, 1.0 + 0.000_976_562_5 + 0.000_488_281_25, 65504.0,
+    65519.996, 65520.0, -65520.0, f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN,
+    f32::from_bits(0x7fc0_1234), f32::from_bits(0x7f80_0001),
 ];
-
-fn assert_bits_eq_nan(got_nan: bool, want_nan: bool, got_bits: u32, want_bits: u32, ctx: &str) {
-    if want_nan {
-        assert!(got_nan, "{ctx}: expected NaN, got {got_bits:#x}");
-    } else {
-        assert_eq!(got_bits, want_bits, "{ctx}: got {got_bits:#x}, want {want_bits:#x}");
-    }
-}
 
 macro_rules! cast_as {
     ($var:ident, $src:expr, $layout:expr, $dtype:expr) => {{
@@ -43,16 +18,23 @@ macro_rules! cast_as {
         v
     }};
 }
-
 macro_rules! cast_1d {
     ($in_var:ident => $out_var:ident, $src:expr) => {
-        cast_as!(
-            $out_var,
-            &CpuStorage::$in_var($src.to_vec()),
-            &Layout::contiguous(Shape::new(&[$src.len()])),
-            DType::$out_var
-        )
+        cast_as!($out_var, &CpuStorage::$in_var($src.to_vec()), &contig(&[$src.len()]), DType::$out_var)
     };
+}
+
+fn check_slice_cast<S: Copy, D: Copy + Default>(
+    src: &[S],
+    lens: &[usize],
+    f: fn(&[S], &mut [D]),
+    same: impl Fn(D, S) -> bool,
+) {
+    for &len in lens {
+        let mut got = vec![D::default(); len];
+        f(&src[..len], &mut got);
+        assert!(got.iter().zip(&src[..len]).all(|(&g, &s)| same(g, s)), "len={len}");
+    }
 }
 
 #[test]
@@ -60,33 +42,23 @@ fn f16_f32_exhaustive_ties_subnormals_extremes_and_32wide_tails() {
     let all_f16: Vec<f16> = (0u16..=u16::MAX).map(f16::from_bits).collect();
     let mut got = vec![0f32; all_f16.len()];
     f16_to_f32_slice(&all_f16, &mut got);
-    for (&h, &v) in all_f16.iter().zip(&got) {
-        let w = h.to_f32();
-        assert_bits_eq_nan(v.is_nan(), w.is_nan(), v.to_bits(), w.to_bits(), "f16->f32");
-    }
+    all_f16.iter().zip(&got).for_each(|(&h, &v)| assert_same_val(v, h.to_f32(), "f16->f32"));
     for len in 0..17 {
         let mut tail = vec![0f32; len];
         f16_to_f32_slice(&all_f16[..len], &mut tail);
-        for i in 0..len {
-            assert_eq!(tail[i].to_bits(), all_f16[i].to_f32().to_bits(), "f16->f32 subnormal len={len}[{i}]");
-        }
+        (0..len).for_each(|i| assert_eq!(tail[i].to_bits(), all_f16[i].to_f32().to_bits(), "len={len}[{i}]"));
     }
-    let par_out = cast_1d!(F16 => F32, all_f16);
-    for (&a, &b) in par_out.iter().zip(&got) {
-        assert_bits_eq_nan(a.is_nan(), b.is_nan(), a.to_bits(), b.to_bits(), "par f16->f32");
-    }
+    cast_1d!(F16 => F32, all_f16).iter().zip(&got).for_each(|(&a, &b)| assert_same_val(a, b, "par f16->f32"));
 
     let mut xs: Vec<f32> = all_f16.iter().filter(|h| !h.is_nan()).map(|h| h.to_f32()).collect();
     xs.extend_from_slice(F32_F16_EDGES);
     while xs.len() % 8 != 5 {
         xs.push(0.125);
     }
-    let got_h = cast_1d!(F32 => F16, xs);
-    for (&x, &h) in xs.iter().zip(&got_h) {
+    for (&x, &h) in xs.iter().zip(&cast_1d!(F32 => F16, xs)) {
         let w = f16::from_f32(x);
         assert_bits_eq_nan(h.is_nan(), w.is_nan(), h.to_bits() as u32, w.to_bits() as u32, "f32->f16");
     }
-
     for len in [0usize, 1, 7, 8, 9, 15, 24, 31, 32, 33, 39, 40, 41, 63, 64, 65] {
         let vals: Vec<f32> = (0..len).map(|i| (i as f32 - 17.5) * 0.375).collect();
         let (mut hs, mut back) = (vec![f16::ZERO; len], vec![0f32; len]);
@@ -101,12 +73,9 @@ fn f16_f32_exhaustive_ties_subnormals_extremes_and_32wide_tails() {
 
 #[test]
 fn cast_handles_empty_offset_and_non_contiguous_views() {
-    let empty = Layout::new(Shape::new(&[0, 4]), vec![4, 1].into(), 10);
-    assert!(cast_as!(F16, &CpuStorage::F32(vec![]), &empty, DType::F16).is_empty());
-
+    assert!(cast_as!(F16, &CpuStorage::F32(vec![]), &lay(&[0, 4], &[4, 1], 10), DType::F16).is_empty());
     let src: Vec<f32> = (0..24).map(|i| i as f32 * 0.5 - 3.0).collect();
-    let lt = Layout::contiguous(Shape::new(&[4, 6])).transpose(0, 1);
-    let h = cast_as!(F16, &CpuStorage::F32(src.clone()), &lt, DType::F16);
+    let h = cast_as!(F16, &CpuStorage::F32(src.clone()), &contig(&[4, 6]).transpose(0, 1), DType::F16);
     for c in 0..6 {
         for r in 0..4 {
             assert_eq!(h[c * 4 + r].to_bits(), f16::from_f32(src[r * 6 + c]).to_bits());
@@ -116,23 +85,9 @@ fn cast_handles_empty_offset_and_non_contiguous_views() {
     assert_eq!(cast_1d!(I64 => F32, [big])[0].to_bits(), (big as f32).to_bits());
 }
 
-fn check_slice_cast<S: Copy, D: Copy + Default>(
-    src: &[S],
-    lens: &[usize],
-    slice_fn: fn(&[S], &mut [D]),
-    same: impl Fn(D, S) -> bool,
-) {
-    for &len in lens {
-        let mut got = vec![D::default(); len];
-        slice_fn(&src[..len], &mut got);
-        assert!(got.iter().zip(&src[..len]).all(|(&g, &s)| same(g, s)), "len={len}");
-    }
-}
-
 #[test]
 fn u8_f32_u32_avx2_casts_match_scalar_bitwise() {
     let f_eq = |g: f32, w: f32| g.to_bits() == w.to_bits();
-    // 1. U8 -> F32
     let bytes: Vec<u8> = (0u8..=255).collect();
     check_slice_cast(&bytes, &[0, 1, 7, 8, 9, 15, 31, 32, 33, 65, 256], u8_to_f32_slice, |g, b| {
         f_eq(g, b as f32)
@@ -140,36 +95,12 @@ fn u8_f32_u32_avx2_casts_match_scalar_bitwise() {
     let big_u8: Vec<u8> = (0..PAR_MIN + 37).map(|i| (i * 31) as u8).collect();
     assert!(cast_1d!(U8 => F32, big_u8).iter().zip(&big_u8).all(|(&g, &b)| f_eq(g, b as f32)));
 
-    // 2. F32 -> U8
+    #[rustfmt::skip]
     let mut f_vals = vec![
-        0.0f32,
-        -0.0,
-        -0.1,
-        -1.0,
-        -1000.0,
-        f32::NEG_INFINITY,
-        f32::NAN,
-        -f32::NAN,
-        f32::from_bits(0x7fc0_1234),
-        f32::from_bits(0x7f80_0001),
-        0.0001,
-        0.5,
-        0.9999,
-        1.0,
-        1.9999,
-        127.5,
-        128.5,
-        254.0,
-        254.9999,
-        255.0,
-        255.0001,
-        255.9,
-        256.0,
-        1e20,
-        f32::MAX,
-        f32::INFINITY,
-        f32::MIN_POSITIVE,
-        -f32::MIN_POSITIVE,
+        0.0f32, -0.0, -0.1, -1.0, -1000.0, f32::NEG_INFINITY, f32::NAN, -f32::NAN,
+        f32::from_bits(0x7fc0_1234), f32::from_bits(0x7f80_0001), 0.0001, 0.5, 0.9999, 1.0, 1.9999, 127.5,
+        128.5, 254.0, 254.9999, 255.0, 255.0001, 255.9, 256.0, 1e20, f32::MAX, f32::INFINITY,
+        f32::MIN_POSITIVE, -f32::MIN_POSITIVE,
     ];
     f_vals.extend((0..45).map(|i| i as f32 * 6.25 - 12.3));
     check_slice_cast(&f_vals, &[0, 1, 7, 8, 9, 15, 31, 32, 33, 41, f_vals.len()], f32_to_u8_slice, |g, x| {
@@ -177,40 +108,20 @@ fn u8_f32_u32_avx2_casts_match_scalar_bitwise() {
     });
     let big_f: Vec<f32> = (0..PAR_MIN + 41).map(|i| (i % 300) as f32 - 20.5).collect();
     assert!(cast_1d!(F32 => U8, big_f).iter().zip(&big_f).all(|(&g, &x)| g == x as u8));
-    let lt = Layout::contiguous(Shape::new(&[4, 9])).transpose(0, 1);
-    let got_t = cast_as!(U8, &CpuStorage::F32(f_vals[..36].to_vec()), &lt, DType::U8);
+    let got_t =
+        cast_as!(U8, &CpuStorage::F32(f_vals[..36].to_vec()), &contig(&[4, 9]).transpose(0, 1), DType::U8);
     for c in 0..9 {
         for r in 0..4 {
             assert_eq!(got_t[c * 4 + r], f_vals[r * 9 + c] as u8);
         }
     }
 
-    // 3. U32 -> F32
+    #[rustfmt::skip]
     let mut u_vals = vec![
-        0u32,
-        1,
-        0xFFFF,
-        0x1_0000,
-        0x1_0001,
-        (1u32 << 24) - 1,
-        1u32 << 24,
-        (1u32 << 24) + 1,
-        (1u32 << 24) + 2,
-        (1u32 << 24) + 3,
-        0x7FFF_FF7F,
-        0x7FFF_FF80,
-        0x7FFF_FFBF,
-        0x7FFF_FFC0,
-        0x7FFF_FFFF,
-        0x8000_0000,
-        0x8000_0001,
-        0x8000_0080,
-        0x8000_0081,
-        0x8000_0180,
-        0xFFFF_FF7F,
-        0xFFFF_FF80,
-        0xFFFF_FF81,
-        u32::MAX,
+        0u32, 1, 0xFFFF, 0x1_0000, 0x1_0001, (1u32 << 24) - 1, 1u32 << 24, (1u32 << 24) + 1,
+        (1u32 << 24) + 2, (1u32 << 24) + 3, 0x7FFF_FF7F, 0x7FFF_FF80, 0x7FFF_FFBF, 0x7FFF_FFC0, 0x7FFF_FFFF,
+        0x8000_0000, 0x8000_0001, 0x8000_0080, 0x8000_0081, 0x8000_0180, 0xFFFF_FF7F, 0xFFFF_FF80,
+        0xFFFF_FF81, u32::MAX,
     ];
     let mut rng = crate::rng::Rng::seed(12345);
     u_vals.extend((0..50).map(|_| (rng.next_u64() >> 17) as u32));
@@ -243,9 +154,8 @@ fn branchless_f16_f32_algorithm_is_bit_exact() {
         let sub_h = (f32::from_bits(abs_u) + 0.5f32).to_bits().wrapping_sub(0x3F00_0000);
         let norm_h =
             abs_u.wrapping_sub(0x3800_0000).wrapping_add(0x0FFF).wrapping_add((abs_u >> 13) & 1) >> 13;
-        let nan_h = 0x7E00 | ((abs_u >> 13) & 0x03FF);
         let mag = if abs_u > 0x7F80_0000 {
-            nan_h
+            0x7E00 | ((abs_u >> 13) & 0x03FF)
         } else if abs_u >= 0x4780_0000 {
             0x7C00
         } else if abs_u < 0x3880_0000 {
@@ -255,11 +165,9 @@ fn branchless_f16_f32_algorithm_is_bit_exact() {
         };
         f16::from_bits((sign | mag) as u16)
     }
-
     for b in 0u16..=u16::MAX {
-        let (h, g) = (f16::from_bits(b), branchless_f16_to_f32(b));
-        let w = h.to_f32();
-        assert_bits_eq_nan(g.is_nan(), w.is_nan(), g.to_bits(), w.to_bits(), "branchless f16->f32");
+        let (g, w) = (branchless_f16_to_f32(b), f16::from_bits(b).to_f32());
+        assert_same_val(g, w, "branchless f16->f32");
         let (rt, wr) = (branchless_f32_to_f16(w), f16::from_f32(w));
         assert_bits_eq_nan(
             rt.is_nan(),

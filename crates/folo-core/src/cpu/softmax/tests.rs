@@ -1,4 +1,5 @@
 use super::*;
+use crate::cpu::test_support::{assert_close_rel, wave};
 
 fn ref_softmax(x: &[f32], (outer, d, inner): (usize, usize, usize), log: bool) -> Vec<f32> {
     let mut out = vec![0f32; x.len()];
@@ -24,18 +25,8 @@ fn softmax_exp8_reference_edges_and_grad_check() {
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
         let mut xs: Vec<f32> = (0..10_000).map(|i| -105.0 + i as f32 * 0.02).collect();
-        xs.extend([
-            f32::NEG_INFINITY,
-            -104.0,
-            -88.0,
-            -0.0,
-            0.0,
-            88.72,
-            89.0,
-            f32::INFINITY,
-            f32::NAN,
-            f32::from_bits(0x7fc0_1234),
-        ]);
+        #[rustfmt::skip]
+        xs.extend([f32::NEG_INFINITY, -104.0, -88.0, -0.0, 0.0, 88.72, 89.0, f32::INFINITY, f32::NAN, f32::from_bits(0x7fc0_1234)]);
         for ch in xs.chunks(8) {
             let (mut buf, mut got) = ([0f32; 8], [0f32; 8]);
             buf[..ch.len()].copy_from_slice(ch);
@@ -43,20 +34,18 @@ fn softmax_exp8_reference_edges_and_grad_check() {
                 use std::arch::x86_64::*;
                 _mm256_storeu_ps(got.as_mut_ptr(), fast_exp8(_mm256_loadu_ps(buf.as_ptr())));
             }
-            for (&x, &y) in buf.iter().zip(&got) {
-                assert_eq!(y.to_bits(), fast_exp(x).to_bits());
-            }
+            buf.iter().zip(&got).for_each(|(&x, &y)| assert_eq!(y.to_bits(), fast_exp(x).to_bits()));
         }
     }
     for (outer, d, inner) in [(3, 16, 1), (4, 37, 1), (2, 5003, 1), (1, 13, 600), (3, 19, 275)] {
         let n = outer * d * inner;
-        let (x, g): (Vec<f32>, Vec<f32>) = (
-            (0..n).map(|i| ((i as f32 * 0.17).sin()) * 6.0 + 100.0).collect(),
-            (0..n).map(|i| ((i as f32 * 0.31).cos()) * 1.5).collect(),
+        let (x, g) = (
+            (0..n).map(|i| ((i as f32 * 0.17).sin()) * 6.0 + 100.0).collect::<Vec<_>>(),
+            wave(n, 0.31, 1.5, true),
         );
         for log in [false, true] {
             let (got, want) = (softmax(&x, (outer, d, inner), log), ref_softmax(&x, (outer, d, inner), log));
-            assert!(got.iter().zip(&want).all(|(&a, &b)| (a - b).abs() <= 2e-5 * (1.0 + b.abs())));
+            assert_close_rel(&got, &want, 2e-5, "softmax");
             let bwd = softmax_backward(&got, &g, (outer, d, inner), log);
             for o in 0..outer {
                 for j in 0..inner {
@@ -79,7 +68,6 @@ fn softmax_exp8_reference_edges_and_grad_check() {
             }
         }
     }
-    // Online NaN/Inf + long-row reduce-block precision.
     let mut with_nan = vec![f32::NEG_INFINITY; ROW_TILE + 500];
     (with_nan[0], with_nan[ROW_TILE + 100]) = (1.0, f32::NAN);
     let all_neg_inf = vec![f32::NEG_INFINITY; ROW_TILE + 17];
@@ -103,10 +91,8 @@ fn softmax_exp8_reference_edges_and_grad_check() {
         (0.0, 0.0)
     );
 
-    // Col-tile edge widths & non-finite.
-    for &inner in &[1usize, 7, 8, 15, 16, 17, 31, 32, 33, 255, 256, 275] {
-        let d = 7usize;
-        let mut x: Vec<f32> = (0..d * inner).map(|i| ((i as f32) * 0.19).sin() * 3.0).collect();
+    for inner in [1usize, 7, 8, 15, 16, 17, 31, 32, 33, 255, 256, 275] {
+        let (d, mut x) = (7usize, wave(7 * inner, 0.19, 3.0, false));
         (0..d).for_each(|r| x[r * inner] = f32::NEG_INFINITY);
         x[2 * inner + (inner - 1)] = f32::NAN;
         if inner >= 10 {
