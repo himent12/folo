@@ -39,6 +39,15 @@
 //!   trainer streaming `folo_api::WorldEvent`.
 //! - [`WorldEvaluator`]: horizon, counterfactual ACS, entity-tracking, and reward/done evaluation.
 
+// Preserve the failure predicate and evaluate diagnostic arguments only on the error path.
+macro_rules! invalid_if {
+    ($condition:expr, $($message:tt)+) => {
+        if $condition {
+            return Err($crate::WorldError::Invalid(format!($($message)+)));
+        }
+    };
+}
+
 pub mod batched_rollout;
 pub mod codec;
 pub mod config;

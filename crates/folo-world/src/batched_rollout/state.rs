@@ -47,38 +47,25 @@ impl BatchedRolloutState {
     /// single-stream [`RolloutState`] suitable for [`crate::RolloutEngine::restore_state`] or
     /// [`crate::BatchedRolloutEngine::reset_from_rollout_state`].
     pub fn branch_state(&self, branch: usize) -> Result<RolloutState> {
-        let ctx_b = self.context.dims().first().copied().unwrap_or(0);
-        if self.batch_size == 0 || ctx_b != self.batch_size {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutState::branch_state: inconsistent batch_size {} vs context dims {:?}",
-                self.batch_size,
-                self.context.dims()
-            )));
-        }
-        let ah_b = self.action_history.dims().first().copied().unwrap_or(0);
-        if ah_b != self.batch_size {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutState::branch_state: inconsistent batch_size {} vs action_history dims {:?}",
-                self.batch_size,
-                self.action_history.dims()
-            )));
-        }
-        if let Some(ref m) = self.memory {
-            let mem_b = m.dims().first().copied().unwrap_or(0);
-            if mem_b != self.batch_size {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutState::branch_state: inconsistent batch_size {} vs memory dims {:?}",
-                    self.batch_size,
-                    m.dims()
-                )));
-            }
-        }
-        if branch >= self.batch_size {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutState::branch_state: branch {branch} out of range 0..{}",
+        let check_batch = |name: &str, tensor: &Tensor| -> Result<()> {
+            let dims = tensor.dims();
+            invalid_if!(
+                self.batch_size == 0 || dims.first() != Some(&self.batch_size),
+                "BatchedRolloutState::branch_state: inconsistent batch_size {} vs {name} dims {dims:?}",
                 self.batch_size
-            )));
+            );
+            Ok(())
+        };
+        check_batch("context", &self.context)?;
+        check_batch("action_history", &self.action_history)?;
+        if let Some(memory) = &self.memory {
+            check_batch("memory", memory)?;
         }
+        invalid_if!(
+            branch >= self.batch_size,
+            "BatchedRolloutState::branch_state: branch {branch} out of range 0..{}",
+            self.batch_size
+        );
         let _ng = no_grad();
         let context = ensure_tight_dense(&self.context.narrow(0, branch, 1)?)?;
         let action_history = ensure_tight_dense(&self.action_history.narrow(0, branch, 1)?)?;
@@ -132,17 +119,15 @@ impl BatchedRolloutStep {
         };
         let mut rewards = Vec::with_capacity(vals.len());
         for (branch, raw) in vals.into_iter().enumerate() {
-            if !raw.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutStep::rewards: branch {branch} contains non-finite symlog reward ({raw})"
-                )));
-            }
+            invalid_if!(
+                !raw.is_finite(),
+                "BatchedRolloutStep::rewards: branch {branch} contains non-finite symlog reward ({raw})"
+            );
             let decoded = symexp_f32(raw);
-            if !decoded.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutStep::rewards: branch {branch} symexp({raw}) overflowed to non-finite ({decoded})"
-                )));
-            }
+            invalid_if!(
+                !decoded.is_finite(),
+                "BatchedRolloutStep::rewards: branch {branch} symexp({raw}) overflowed to non-finite ({decoded})"
+            );
             rewards.push(decoded);
         }
         Ok(Some(rewards))
@@ -159,11 +144,7 @@ impl BatchedRolloutStep {
         };
         let mut probs = Vec::with_capacity(vals.len() / 2);
         for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
-            if !l0.is_finite() || !l1.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutStep::done_probs: branch {branch} contains non-finite logits ({l0}, {l1})"
-                )));
-            }
+            Self::check_done_pair("done_probs", branch, l0, l1)?;
             // Compute in f64 so `l0 - l1` cannot overflow even at extreme finite f32 magnitudes.
             let diff = f64::from(l0) - f64::from(l1);
             let p = if diff >= 0.0 {
@@ -188,11 +169,7 @@ impl BatchedRolloutStep {
         };
         let mut flags = Vec::with_capacity(vals.len() / 2);
         for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
-            if !l0.is_finite() || !l1.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutStep::dones: branch {branch} contains non-finite logits ({l0}, {l1})"
-                )));
-            }
+            Self::check_done_pair("dones", branch, l0, l1)?;
             flags.push(if l1 > l0 { DoneFlag::Terminated } else { DoneFlag::Running });
         }
         Ok(Some(flags))
@@ -234,12 +211,11 @@ impl BatchedRolloutStep {
         let (b, h, w, frame_vals) = self.download_frames_f32("frame_images_checked")?;
         let frames = self.frames.as_ref().expect("checked above");
         let raw_b = self.raw_latents.dims().first().copied().unwrap_or(0);
-        if raw_b != b || self.raw_latents.numel() == 0 || !self.raw_latents.numel().is_multiple_of(b) {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutStep::frame_images_checked: raw_latents shape {:?} incompatible with batch {b}",
-                self.raw_latents.dims()
-            )));
-        }
+        invalid_if!(
+            raw_b != b || self.raw_latents.numel() == 0 || !self.raw_latents.numel().is_multiple_of(b),
+            "BatchedRolloutStep::frame_images_checked: raw_latents shape {:?} incompatible with batch {b}",
+            self.raw_latents.dims()
+        );
         let raw_finite: Vec<bool> = if self.raw_latents.id() == frames.id() {
             vec![true; b]
         } else {
@@ -263,36 +239,40 @@ impl BatchedRolloutStep {
     }
 
     fn download_raw_rewards(&self, caller: &str) -> Result<Option<Vec<f32>>> {
+        self.checked_reward_tensor(caller)?.map(tensor_to_cpu_f32).transpose()
+    }
+
+    pub(crate) fn checked_reward_tensor(&self, caller: &str) -> Result<Option<&Tensor>> {
         let Some(ref t) = self.reward_tensor else {
             return Ok(None);
         };
         let b = self.batch_size();
-        if b == 0 || (t.dims() != [b, 1] && t.dims() != [b]) {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutStep::{caller}: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}",
-                t.dims()
-            )));
-        }
-        Ok(Some(tensor_to_cpu_f32(t)?))
+        invalid_if!(
+            b == 0 || (t.dims() != [b, 1] && t.dims() != [b]),
+            "BatchedRolloutStep::{caller}: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}",
+            t.dims()
+        );
+        Ok(Some(t))
+    }
+
+    fn decoded_frames(&self, caller: &str) -> Result<&Tensor> {
+        self.frames.as_ref().ok_or_else(|| WorldError::Invalid(format!(
+            "BatchedRolloutStep::{caller}: frames were not decoded for this step (use step_batch or BatchedRolloutEngine::decode_latents)"
+        )))
     }
 
     fn download_frames_f32(&self, caller: &str) -> Result<(usize, usize, usize, Vec<f32>)> {
-        let Some(ref frames) = self.frames else {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutStep::{caller}: frames were not decoded for this step (use step_batch or BatchedRolloutEngine::decode_latents)"
-            )));
-        };
+        let frames = self.decoded_frames(caller)?;
         let (b, c, h, w) = frames.dims4().map_err(|_| {
             WorldError::Invalid(format!(
                 "BatchedRolloutStep::{caller}: expected [B, 3, H, W], got {:?}",
                 frames.dims()
             ))
         })?;
-        if b == 0 || c != 3 || h == 0 || w == 0 {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutStep::{caller}: shape [{b}, {c}, {h}, {w}] does not match [B>0, 3, H>0, W>0]"
-            )));
-        }
+        invalid_if!(
+            b == 0 || c != 3 || h == 0 || w == 0,
+            "BatchedRolloutStep::{caller}: shape [{b}, {c}, {h}, {w}] does not match [B>0, 3, H>0, W>0]"
+        );
         Ok((b, h, w, tensor_to_cpu_f32(frames)?))
     }
 
@@ -314,42 +294,42 @@ impl BatchedRolloutStep {
         Ok(Some(out))
     }
 
+    #[inline]
+    pub(crate) fn check_done_pair(caller: &str, branch: usize, l0: f32, l1: f32) -> Result<()> {
+        invalid_if!(
+            !l0.is_finite() || !l1.is_finite(),
+            "BatchedRolloutStep::{caller}: branch {branch} contains non-finite logits ({l0}, {l1})"
+        );
+        Ok(())
+    }
+
     fn download_done_logits(&self, caller: &str) -> Result<Option<Vec<f32>>> {
+        self.checked_done_logits(caller)?.map(tensor_to_cpu_f32).transpose()
+    }
+
+    pub(crate) fn checked_done_logits(&self, caller: &str) -> Result<Option<&Tensor>> {
         let Some(ref t) = self.done_logits else {
             return Ok(None);
         };
         let b = self.batch_size();
-        if b == 0 || t.dims() != [b, 2] {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutStep::{caller}: expected done_logits shape [{b}, 2], got {:?}",
-                t.dims()
-            )));
-        }
-        Ok(Some(tensor_to_cpu_f32(t)?))
+        invalid_if!(
+            b == 0 || t.dims() != [b, 2],
+            "BatchedRolloutStep::{caller}: expected done_logits shape [{b}, 2], got {:?}",
+            t.dims()
+        );
+        Ok(Some(t))
     }
 
     fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> {
-        let Some(ref frames) = self.frames else {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutStep::{caller}: frames were not decoded for this step (use step_batch or BatchedRolloutEngine::decode_latents)"
-            )));
-        };
+        let frames = self.decoded_frames(caller)?;
         let (b, c, _, _) = frames.dims4().map_err(|_| {
             WorldError::Invalid(format!(
                 "BatchedRolloutStep::{caller}: expected frames shape [B, 3, H, W], got {:?}",
                 frames.dims()
             ))
         })?;
-        if c != 3 {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutStep::{caller}: expected 3 channels, got {c}"
-            )));
-        }
-        if branch >= b {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutStep::{caller}: branch {branch} out of range 0..{b}"
-            )));
-        }
+        invalid_if!(c != 3, "BatchedRolloutStep::{caller}: expected 3 channels, got {c}");
+        invalid_if!(branch >= b, "BatchedRolloutStep::{caller}: branch {branch} out of range 0..{b}");
         Ok(frames)
     }
 }

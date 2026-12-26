@@ -15,7 +15,9 @@ use folo_core::{DType, Device, Tensor};
 use serde::{Deserialize, Serialize};
 
 use crate::config::WorldActionConfig;
-use crate::error::{Result, WorldError};
+use crate::error::{
+    Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32, check_pos_usize, check_unit_f32,
+};
 use crate::model::{EvaluationCache, SolveCache, VelocityOutput, VelocityRequest, WorldModel, match_dtype};
 
 /// Explicit ODE solver for integrating `dx/dt = v_theta(x, context, t, tau, action)` from `t = 0` to `1`.
@@ -93,12 +95,8 @@ pub enum TimeSchedule {
 impl TimeSchedule {
     /// Validate schedule parameters (`Shifted(s)` requires finite `s > 0.0`).
     pub fn validate(&self) -> Result<()> {
-        if let Self::Shifted(shift) = *self
-            && (!shift.is_finite() || shift <= 0.0)
-        {
-            return Err(WorldError::Invalid(format!(
-                "TimeSchedule::Shifted shift must be finite and > 0.0, got {shift}"
-            )));
+        if let Self::Shifted(shift) = *self {
+            check_finite_pos_f32(shift, "TimeSchedule::Shifted shift")?;
         }
         Ok(())
     }
@@ -267,35 +265,16 @@ impl SampleConfig {
 
     /// Validate all fields.
     pub fn validate(&self) -> Result<()> {
-        if self.antithetic_mean && self.deterministic_init {
-            return Err(WorldError::Invalid(
-                "antithetic_mean and deterministic_init are mutually exclusive".into(),
-            ));
-        }
+        invalid_if!(
+            self.antithetic_mean && self.deterministic_init,
+            "antithetic_mean and deterministic_init are mutually exclusive"
+        );
         self.validate_feedback()?;
-        if self.num_steps == 0 {
-            return Err(WorldError::Invalid("SampleConfig::num_steps must be >= 1".into()));
-        }
-        if !self.cfg_scale.is_finite() || self.cfg_scale < 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "SampleConfig::cfg_scale must be finite and >= 0.0, got {}",
-                self.cfg_scale
-            )));
-        }
-        if !self.context_noise_level.is_finite() || !(0.0..=1.0).contains(&self.context_noise_level) {
-            return Err(WorldError::Invalid(format!(
-                "SampleConfig::context_noise_level must be finite and in [0.0, 1.0], got {}",
-                self.context_noise_level
-            )));
-        }
+        check_pos_usize(self.num_steps, "SampleConfig::num_steps")?;
+        check_finite_nonneg_f32(self.cfg_scale, "SampleConfig::cfg_scale")?;
+        check_unit_f32(self.context_noise_level, "SampleConfig::context_noise_level")?;
         self.schedule.validate()?;
-        if !self.cfg_rescale.is_finite() || !(0.0..=1.0).contains(&self.cfg_rescale) {
-            return Err(WorldError::Invalid(format!(
-                "SampleConfig::cfg_rescale must be finite and in [0.0, 1.0], got {}",
-                self.cfg_rescale
-            )));
-        }
-        Ok(())
+        check_unit_f32(self.cfg_rescale, "SampleConfig::cfg_rescale")
     }
 
     /// True if classifier-free guidance requires an unconditioned pass.
@@ -364,37 +343,30 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
 ) -> Result<SampleOutput> {
     cfg.validate_for_codec(model.codec())?;
     let c_z = model.codec().latent_channels();
-    if c_z != model.config().latent_channels {
-        return Err(WorldError::Invalid(format!(
-            "sample_next_frame: codec latent_channels ({c_z}) != model.config().latent_channels ({})",
-            model.config().latent_channels
-        )));
-    }
-    if model.config().latent_space && model.codec().is_pixel_identity() {
-        return Err(WorldError::Invalid(
-            "sample_next_frame: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel".into(),
-        ));
-    }
+    invalid_if!(
+        c_z != model.config().latent_channels,
+        "sample_next_frame: codec latent_channels ({c_z}) != model.config().latent_channels ({})",
+        model.config().latent_channels
+    );
+    invalid_if!(
+        model.config().latent_space && model.codec().is_pixel_identity(),
+        "sample_next_frame: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel"
+    );
     let expected_ctx_c = c_z * model.config().context_len;
     let (b, cz, hz, wz) = z0.dims4().map_err(|_| {
         WorldError::Invalid(format!("sample_next_frame: z0 must be [B, {c_z}, H, W], got {:?}", z0.dims()))
     })?;
-    if cz != c_z {
-        return Err(WorldError::Invalid(format!(
-            "sample_next_frame: z0 must have {c_z} latent channels, got {cz}"
-        )));
-    }
+    invalid_if!(cz != c_z, "sample_next_frame: z0 must have {c_z} latent channels, got {cz}");
     let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
         WorldError::Invalid(format!(
             "sample_next_frame: context must be [B, {expected_ctx_c}, H, W], got {:?}",
             context.dims()
         ))
     })?;
-    if (bc, cc, hc, wc) != (b, expected_ctx_c, hz, wz) {
-        return Err(WorldError::Invalid(format!(
-            "sample_next_frame: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"
-        )));
-    }
+    invalid_if!(
+        (bc, cc, hc, wc) != (b, expected_ctx_c, hz, wz),
+        "sample_next_frame: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"
+    );
 
     let device = z0.device();
     let dtype = z0.dtype();

@@ -270,13 +270,11 @@ pub fn augment_vae_batch(x: &Tensor, cfg: &VaeAugmentConfig, rng: &mut Rng) -> R
 ///   [`evaluate_vae_domain_shift_async`] for WebGPU VAEs or evaluate on CPU.
 pub fn evaluate_vae_domain_shift(vae: &WorldVae, clean_frames: &Tensor) -> Result<VaeDomainShiftMetrics> {
     #[cfg(target_arch = "wasm32")]
-    if vae.device().is_gpu() {
-        return Err(WorldError::Invalid(
-            "evaluate_vae_domain_shift: synchronous GPU readback is unsupported on wasm32; \
+    invalid_if!(
+        vae.device().is_gpu(),
+        "evaluate_vae_domain_shift: synchronous GPU readback is unsupported on wasm32; \
              call evaluate_vae_domain_shift_async or evaluate on CPU"
-                .into(),
-        ));
-    }
+    );
     let stats = build_domain_shift_stats_tensor(vae, clean_frames)?;
     let vals = stats.to_device(Device::Cpu)?.to_vec::<f32>()?;
     finish_domain_shift_metrics(&vals)
@@ -310,20 +308,18 @@ pub async fn evaluate_vae_domain_shift_async(
 fn build_domain_shift_stats_tensor(vae: &WorldVae, clean_frames: &Tensor) -> Result<Tensor> {
     let (_b, h, w) = validate_rgb_batch(clean_frames, "evaluate_vae_domain_shift")?;
     let ds = vae.spatial_downsample();
-    if h < ds || w < ds || !h.is_multiple_of(ds) || !w.is_multiple_of(ds) {
-        return Err(WorldError::Invalid(format!(
-            "evaluate_vae_domain_shift: spatial size {h}x{w} must be >= {ds} and divisible by {ds}"
-        )));
-    }
+    invalid_if!(
+        h < ds || w < ds || !h.is_multiple_of(ds) || !w.is_multiple_of(ds),
+        "evaluate_vae_domain_shift: spatial size {h}x{w} must be >= {ds} and divisible by {ds}"
+    );
 
     let device = vae.device();
-    if device.is_cpu() && vae.weight_dtype() != DType::F32 {
-        return Err(WorldError::Invalid(format!(
-            "evaluate_vae_domain_shift: CPU evaluation requires F32 WorldVae weights, got {:?} \
+    invalid_if!(
+        device.is_cpu() && vae.weight_dtype() != DType::F32,
+        "evaluate_vae_domain_shift: CPU evaluation requires F32 WorldVae weights, got {:?} \
              (convert via `vae.to_dtype(DType::F32)` or move to GPU)",
-            vae.weight_dtype()
-        )));
-    }
+        vae.weight_dtype()
+    );
 
     let _ng = no_grad();
     with_autocast(false, || -> Result<Tensor> {
@@ -363,19 +359,17 @@ fn recon_mse_mae_tensors(vae: &WorldVae, frames_f32: &Tensor) -> Result<(Tensor,
 
 fn finish_domain_shift_metrics(vals: &[f32]) -> Result<VaeDomainShiftMetrics> {
     let expected = 3 + 2 * (1 + DOMAIN_SHIFT_PRESETS.len());
-    if vals.len() != expected {
-        return Err(WorldError::Invalid(format!(
-            "evaluate_vae_domain_shift: expected {expected} metric scalars, got {}",
-            vals.len()
-        )));
-    }
+    invalid_if!(
+        vals.len() != expected,
+        "evaluate_vae_domain_shift: expected {expected} metric scalars, got {}",
+        vals.len()
+    );
     let (in_min, in_max, in_sum) = (vals[0] as f64, vals[1] as f64, vals[2] as f64);
-    if !in_min.is_finite() || !in_max.is_finite() || !in_sum.is_finite() || in_min < 0.0 || in_max > 1.0 {
-        return Err(WorldError::Invalid(format!(
-            "evaluate_vae_domain_shift: clean_frames must contain finite values in [0.0, 1.0] \
+    invalid_if!(
+        !in_min.is_finite() || !in_max.is_finite() || !in_sum.is_finite() || in_min < 0.0 || in_max > 1.0,
+        "evaluate_vae_domain_shift: clean_frames must contain finite values in [0.0, 1.0] \
              (got min={in_min}, max={in_max}, sum={in_sum})"
-        )));
-    }
+    );
 
     let (clean_psnr, clean_mae) = parse_psnr_mae(vals[3] as f64, vals[4] as f64, "clean")?;
     let mut shift_psnr_sum = 0.0f64;
@@ -399,14 +393,14 @@ fn finish_domain_shift_metrics(vals: &[f32]) -> Result<VaeDomainShiftMetrics> {
         clean_mae: clean_mae as f32,
         shifted_mae: shifted_mae as f32,
     };
-    if !metrics.clean_psnr.is_finite()
-        || !metrics.shifted_psnr.is_finite()
-        || !metrics.psnr_retention.is_finite()
-        || !metrics.clean_mae.is_finite()
-        || !metrics.shifted_mae.is_finite()
-    {
-        return Err(WorldError::Invalid("evaluate_vae_domain_shift: produced non-finite metrics".into()));
-    }
+    invalid_if!(
+        !metrics.clean_psnr.is_finite()
+            || !metrics.shifted_psnr.is_finite()
+            || !metrics.psnr_retention.is_finite()
+            || !metrics.clean_mae.is_finite()
+            || !metrics.shifted_mae.is_finite(),
+        "evaluate_vae_domain_shift: produced non-finite metrics"
+    );
     Ok(metrics)
 }
 
@@ -422,11 +416,10 @@ fn psnr_retention_ratio(clean_psnr: f64, shifted_psnr: f64) -> f64 {
 }
 
 fn parse_psnr_mae(mse: f64, mae: f64, label: &str) -> Result<(f64, f64)> {
-    if !mse.is_finite() || !mae.is_finite() || mse < 0.0 || mae < 0.0 {
-        return Err(WorldError::Invalid(format!(
-            "evaluate_vae_domain_shift ({label}): non-finite or negative reconstruction error (mse={mse}, mae={mae})"
-        )));
-    }
+    invalid_if!(
+        !mse.is_finite() || !mae.is_finite() || mse < 0.0 || mae < 0.0,
+        "evaluate_vae_domain_shift ({label}): non-finite or negative reconstruction error (mse={mse}, mae={mae})"
+    );
     Ok((mse_to_psnr_ieee(mse), mae))
 }
 
@@ -456,25 +449,24 @@ fn validate_rgb_batch(x: &Tensor, op: &str) -> Result<(usize, usize, usize)> {
     let (b, c, h, w) = x
         .dims4()
         .map_err(|_| WorldError::Invalid(format!("{op}: expected [B, 3, H, W], got {:?}", x.dims())))?;
-    if b == 0 || c != 3 || h == 0 || w == 0 {
-        return Err(WorldError::Invalid(format!(
-            "{op}: expected [B>=1, 3, H>=1, W>=1], got [{b}, {c}, {h}, {w}]"
-        )));
-    }
-    if !x.dtype().is_float() {
-        return Err(WorldError::Invalid(format!(
-            "{op}: expected floating-point tensor (F32 or F16), got {:?}",
-            x.dtype()
-        )));
-    }
+    invalid_if!(
+        b == 0 || c != 3 || h == 0 || w == 0,
+        "{op}: expected [B>=1, 3, H>=1, W>=1], got [{b}, {c}, {h}, {w}]"
+    );
+    invalid_if!(
+        !x.dtype().is_float(),
+        "{op}: expected floating-point tensor (F32 or F16), got {:?}",
+        x.dtype()
+    );
     Ok((b, h, w))
 }
 
 #[inline]
 fn check_closed_range_f32(val: f32, hi: f32, name: &str) -> Result<()> {
-    if !val.is_finite() || !(0.0..=hi).contains(&val) {
-        return Err(WorldError::Invalid(format!("{name} must be finite and in [0.0, {hi}], got {val}")));
-    }
+    invalid_if!(
+        !val.is_finite() || !(0.0..=hi).contains(&val),
+        "{name} must be finite and in [0.0, {hi}], got {val}"
+    );
     Ok(())
 }
 

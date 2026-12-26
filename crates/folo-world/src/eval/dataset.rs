@@ -51,20 +51,17 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
     cfg: &WorldEvalConfig,
 ) -> Result<WorldEvalResult> {
     cfg.validate()?;
-    if ds.is_empty() {
-        return Err(WorldError::Invalid("cannot evaluate on an empty WorldDataset".into()));
-    }
+    invalid_if!(ds.is_empty(), "cannot evaluate on an empty WorldDataset");
     let ctx_len = engine.model().config().context_len;
     let target_size = engine.model().config().image_size;
     let h_steps = cfg.horizon;
     let space = ds.action_space();
     let ds_act = WorldActionConfig::from_action_space(space)?;
-    if ds_act != engine.model().config().action {
-        return Err(WorldError::Invalid(format!(
-            "evaluate_dataset: dataset action config {ds_act:?} does not match model {:?}",
-            engine.model().config().action
-        )));
-    }
+    invalid_if!(
+        ds_act != engine.model().config().action,
+        "evaluate_dataset: dataset action config {ds_act:?} does not match model {:?}",
+        engine.model().config().action
+    );
 
     let mut preloaded = Vec::new();
     if cfg.eval_batch_size > 1 {
@@ -243,11 +240,10 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
         }
     }
 
-    if episodes_evaluated == 0 {
-        return Err(WorldError::Invalid(format!(
-            "no episode in dataset had at least context_len ({ctx_len}) + horizon ({h_steps}) frames"
-        )));
-    }
+    invalid_if!(
+        episodes_evaluated == 0,
+        "no episode in dataset had at least context_len ({ctx_len}) + horizon ({h_steps}) frames"
+    );
 
     Ok(finish_dataset_eval(
         &acc,

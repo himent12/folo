@@ -321,13 +321,12 @@ impl DiTWorldModel {
             "DiTWorldModel",
         )?;
         let (h_p, w_p) = (h / p, w / p);
-        if h_p > self.rope2d.max_h() || w_p > self.rope2d.max_w() {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldModel: patch grid {h_p}x{w_p} exceeds precomputed RoPE2d max {}x{}",
-                self.rope2d.max_h(),
-                self.rope2d.max_w()
-            )));
-        }
+        invalid_if!(
+            h_p > self.rope2d.max_h() || w_p > self.rope2d.max_w(),
+            "DiTWorldModel: patch grid {h_p}x{w_p} exceeds precomputed RoPE2d max {}x{}",
+            self.rope2d.max_h(),
+            self.rope2d.max_w()
+        );
         let n_tokens = h_p
             .checked_mul(w_p)
             .ok_or_else(|| WorldError::Invalid("DiTWorldModel: token count overflows usize".into()))?;
@@ -467,20 +466,18 @@ impl LatentDiTWorldModel {
             "DiTWorldModel",
         )?;
         let p = dcfg.patch_size;
-        if lw < p || lh < p || !lw.is_multiple_of(p) || !lh.is_multiple_of(p) {
-            return Err(WorldError::Invalid(format!(
-                "LatentDiTWorldModel: latent spatial size {lw}x{lh} must be >= patch_size ({p}) and divisible by {p}"
-            )));
-        }
-        if (lw / p) > dit.rope2d.max_w() || (lh / p) > dit.rope2d.max_h() {
-            return Err(WorldError::Invalid(format!(
-                "LatentDiTWorldModel: latent patch grid {}x{} exceeds precomputed RoPE2d max {}x{}",
-                lh / p,
-                lw / p,
-                dit.rope2d.max_h(),
-                dit.rope2d.max_w()
-            )));
-        }
+        invalid_if!(
+            lw < p || lh < p || !lw.is_multiple_of(p) || !lh.is_multiple_of(p),
+            "LatentDiTWorldModel: latent spatial size {lw}x{lh} must be >= patch_size ({p}) and divisible by {p}"
+        );
+        invalid_if!(
+            (lw / p) > dit.rope2d.max_w() || (lh / p) > dit.rope2d.max_h(),
+            "LatentDiTWorldModel: latent patch grid {}x{} exceeds precomputed RoPE2d max {}x{}",
+            lh / p,
+            lw / p,
+            dit.rope2d.max_h(),
+            dit.rope2d.max_w()
+        );
         let latent_tokens = (lh / p)
             .checked_mul(lw / p)
             .ok_or_else(|| WorldError::Invalid("LatentDiTWorldModel: token count overflows usize".into()))?;

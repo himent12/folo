@@ -389,47 +389,44 @@ impl DiTWorldConfig {
     /// parameter-budget and dense self-attention allocation limits.
     pub fn validate(&self) -> Result<()> {
         self.base.validate()?;
-        if self.base.scale != self.scale.to_world_scale() {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: base.scale ({}) does not match DiT scale {} (expected {})",
-                self.base.scale,
-                self.scale,
-                self.scale.to_world_scale()
-            )));
-        }
+        invalid_if!(
+            self.base.scale != self.scale.to_world_scale(),
+            "DiTWorldConfig: base.scale ({}) does not match DiT scale {} (expected {})",
+            self.base.scale,
+            self.scale,
+            self.scale.to_world_scale()
+        );
         check_range_usize(self.base.context_len, 1, MAX_DIT_CONTEXT_LEN, "DiTWorldConfig: context_len")?;
         let action_size = self.base.action.size();
         check_range_usize(action_size, 1, MAX_DIT_ACTION_SIZE, "DiTWorldConfig: action size")?;
         check_range_usize(self.patch_size, 1, MAX_DIT_PATCH_SIZE, "DiTWorldConfig: patch_size")?;
         check_range_usize(self.embed_dim, 1, MAX_DIT_EMBED_DIM, "DiTWorldConfig: embed_dim")?;
         check_range_usize(self.depth, 1, MAX_DIT_DEPTH, "DiTWorldConfig: depth")?;
-        if self.num_heads == 0 || !self.embed_dim.is_multiple_of(self.num_heads) {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: embed_dim ({}) must be divisible by num_heads ({})",
-                self.embed_dim, self.num_heads
-            )));
-        }
+        invalid_if!(
+            self.num_heads == 0 || !self.embed_dim.is_multiple_of(self.num_heads),
+            "DiTWorldConfig: embed_dim ({}) must be divisible by num_heads ({})",
+            self.embed_dim,
+            self.num_heads
+        );
         let head_dim = self.embed_dim / self.num_heads;
-        if head_dim < 4 || !head_dim.is_multiple_of(4) {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: head_dim ({head_dim} = {} / {}) must be >= 4 and divisible by 4 for RoPE2d",
-                self.embed_dim, self.num_heads
-            )));
-        }
-        if self.diff_attn && (head_dim < 8 || !head_dim.is_multiple_of(8)) {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: diff_attn requires head_dim ({head_dim} = {} / {}) >= 8 and divisible by 8 (so qk_head_dim = {} is divisible by 4 for RoPE2d)",
-                self.embed_dim,
-                self.num_heads,
-                head_dim / 2
-            )));
-        }
-        if self.mhc_streams != 0 && !(2..=MAX_DIT_MHC_STREAMS).contains(&self.mhc_streams) {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldConfig: mhc_streams must be 0 (disabled) or in 2..={MAX_DIT_MHC_STREAMS}, got {}",
-                self.mhc_streams
-            )));
-        }
+        invalid_if!(
+            head_dim < 4 || !head_dim.is_multiple_of(4),
+            "DiTWorldConfig: head_dim ({head_dim} = {} / {}) must be >= 4 and divisible by 4 for RoPE2d",
+            self.embed_dim,
+            self.num_heads
+        );
+        invalid_if!(
+            self.diff_attn && (head_dim < 8 || !head_dim.is_multiple_of(8)),
+            "DiTWorldConfig: diff_attn requires head_dim ({head_dim} = {} / {}) >= 8 and divisible by 8 (so qk_head_dim = {} is divisible by 4 for RoPE2d)",
+            self.embed_dim,
+            self.num_heads,
+            head_dim / 2
+        );
+        invalid_if!(
+            self.mhc_streams != 0 && !(2..=MAX_DIT_MHC_STREAMS).contains(&self.mhc_streams),
+            "DiTWorldConfig: mhc_streams must be 0 (disabled) or in 2..={MAX_DIT_MHC_STREAMS}, got {}",
+            self.mhc_streams
+        );
         check_range_usize(self.loop_steps, 1, MAX_DIT_LOOP_STEPS, "DiTWorldConfig: loop_steps")?;
         check_half_open_f32(self.mlp_ratio, MAX_DIT_MLP_RATIO, "DiTWorldConfig: mlp_ratio")?;
         check_range_usize(self.base.max_grid_hw, 1, MAX_DIT_GRID_HW, "DiTWorldConfig: max_grid_hw")?;
@@ -452,12 +449,11 @@ impl DiTWorldConfig {
             let [w, h] = self.base.image_size;
             let (w_p, h_p) = ((w as usize) / self.patch_size, (h as usize) / self.patch_size);
             let need_grid = w_p.max(h_p);
-            if self.base.max_grid_hw < need_grid {
-                return Err(WorldError::Invalid(format!(
-                    "DiTWorldConfig: max_grid_hw ({}) must be >= max(W, H) / patch_size ({need_grid})",
-                    self.base.max_grid_hw
-                )));
-            }
+            invalid_if!(
+                self.base.max_grid_hw < need_grid,
+                "DiTWorldConfig: max_grid_hw ({}) must be >= max(W, H) / patch_size ({need_grid})",
+                self.base.max_grid_hw
+            );
             let n_tokens = h_p
                 .checked_mul(w_p)
                 .ok_or_else(|| WorldError::Invalid("DiTWorldConfig: token count overflows usize".into()))?;

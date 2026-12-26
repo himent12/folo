@@ -23,28 +23,24 @@ pub(crate) fn validate_rollout_model<W: WorldModel>(
     let cfg = model.config();
     let codec = model.codec();
     let (c_z, ds) = (codec.latent_channels(), codec.spatial_downsample());
-    if c_z == 0 || ds == 0 {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
-        )));
-    }
-    if c_z != cfg.latent_channels {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: codec latent_channels ({c_z}) != model.config().latent_channels ({}); wrap latent backbones with a paired SpatialCodec (e.g. LatentFlowWorldModel)",
-            cfg.latent_channels
-        )));
-    }
-    if cfg.latent_space && codec.is_pixel_identity() {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel"
-        )));
-    }
+    invalid_if!(
+        c_z == 0 || ds == 0,
+        "{caller}: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
+    );
+    invalid_if!(
+        c_z != cfg.latent_channels,
+        "{caller}: codec latent_channels ({c_z}) != model.config().latent_channels ({}); wrap latent backbones with a paired SpatialCodec (e.g. LatentFlowWorldModel)",
+        cfg.latent_channels
+    );
+    invalid_if!(
+        cfg.latent_space && codec.is_pixel_identity(),
+        "{caller}: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel"
+    );
     let [w, h] = cfg.image_size;
-    if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
-        )));
-    }
+    invalid_if!(
+        !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds),
+        "{caller}: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
+    );
     Ok((c_z, ds, (h as usize) / ds, (w as usize) / ds))
 }
 
@@ -79,14 +75,13 @@ pub(crate) fn encode_context_rgb<W: WorldModel>(
                 .mul_scalar(0.5)?;
             let latents = codec.encode(&pixels_01)?;
             let (lb, lc, lh, lw) = latents.dims4()?;
-            if lb != total_frames || lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
-                return Err(WorldError::Invalid(format!(
-                    "codec::encode returned {:?}, expected [{total_frames}, {c_z}, {}, {}]",
-                    latents.dims(),
-                    (h as usize) / ds,
-                    (w as usize) / ds
-                )));
-            }
+            invalid_if!(
+                lb != total_frames || lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds,
+                "codec::encode returned {:?}, expected [{total_frames}, {c_z}, {}, {}]",
+                latents.dims(),
+                (h as usize) / ds,
+                (w as usize) / ds
+            );
             latents.reshape([batch_size, c_z * cfg.context_len, lh, lw])?
         };
         if tight {
@@ -103,11 +98,10 @@ pub(crate) fn validate_context_actions_len(
     caller: impl std::fmt::Display,
 ) -> Result<()> {
     let max_actions = frames_len.saturating_sub(1);
-    if actions_len > max_actions {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: got {actions_len} context_actions for {frames_len} frames (at most {max_actions} transitions between consecutive frames)"
-        )));
-    }
+    invalid_if!(
+        actions_len > max_actions,
+        "{caller}: got {actions_len} context_actions for {frames_len} frames (at most {max_actions} transitions between consecutive frames)"
+    );
     Ok(())
 }
 
@@ -143,18 +137,16 @@ pub(crate) fn validate_state_context(
     let (b, c, h, w) = context
         .dims4()
         .map_err(|_| WorldError::Invalid(format!("{caller}: invalid context shape {:?}", context.dims())))?;
-    if b != expected_b || c != expected_c || h == 0 || w == 0 {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: context shape [{b}, {c}, {h}, {w}] does not match [{expected_b}, {expected_c}, H>0, W>0]"
-        )));
-    }
-    if context.device() != device || context.dtype() != dtype {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: state ({:?}, {}) does not match engine ({device:?}, {dtype})",
-            context.device(),
-            context.dtype()
-        )));
-    }
+    invalid_if!(
+        b != expected_b || c != expected_c || h == 0 || w == 0,
+        "{caller}: context shape [{b}, {c}, {h}, {w}] does not match [{expected_b}, {expected_c}, H>0, W>0]"
+    );
+    invalid_if!(
+        context.device() != device || context.dtype() != dtype,
+        "{caller}: state ({:?}, {}) does not match engine ({device:?}, {dtype})",
+        context.device(),
+        context.dtype()
+    );
     Ok((h, w))
 }
 
@@ -168,13 +160,12 @@ pub(crate) fn validate_step_memory(
 ) -> Result<Option<Tensor>> {
     match (expected_mem_shape, memory) {
         (Some(exp_shape), Some(next_mem)) => {
-            if next_mem.dims() != exp_shape || next_mem.device() != engine_device {
-                return Err(WorldError::Invalid(format!(
-                    "{caller}: model returned memory ({:?}, {:?}), expected ({exp_shape:?}, {engine_device:?})",
-                    next_mem.dims(),
-                    next_mem.device(),
-                )));
-            }
+            invalid_if!(
+                next_mem.dims() != exp_shape || next_mem.device() != engine_device,
+                "{caller}: model returned memory ({:?}, {:?}), expected ({exp_shape:?}, {engine_device:?})",
+                next_mem.dims(),
+                next_mem.device(),
+            );
             Ok(Some(if next_mem.dtype() == engine_dtype {
                 next_mem
             } else {
@@ -219,12 +210,11 @@ pub(super) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> 
     let bytes = numel.checked_mul(dtype.size_in_bytes()).ok_or_else(|| {
         WorldError::Invalid(format!("{label}: shape {dims:?} ({dtype}) overflows byte size"))
     })?;
-    if bytes > isize::MAX as usize {
-        return Err(WorldError::Invalid(format!(
-            "{label}: shape {dims:?} ({dtype}, {bytes} bytes) exceeds allocation limit {}",
-            isize::MAX
-        )));
-    }
+    invalid_if!(
+        bytes > isize::MAX as usize,
+        "{label}: shape {dims:?} ({dtype}, {bytes} bytes) exceeds allocation limit {}",
+        isize::MAX
+    );
     Ok(bytes)
 }
 
@@ -232,9 +222,7 @@ pub(super) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> 
 /// same device without host transfers.
 pub(super) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
     let dims = single.dims();
-    if dims.is_empty() || dims[0] != 1 {
-        return Err(WorldError::Invalid(format!("tile_batch: expected leading batch dim 1, got {dims:?}")));
-    }
+    invalid_if!(dims.is_empty() || dims[0] != 1, "tile_batch: expected leading batch dim 1, got {dims:?}");
     if batch_size == 1 {
         return ensure_tight_dense(single);
     }
@@ -254,11 +242,10 @@ pub(crate) fn init_batched_memory<W: WorldModel>(
     let Some(shape) = model.memory_shape(batch_size, latent_hw) else {
         return Ok(None);
     };
-    if shape.contains(&0) {
-        return Err(WorldError::Invalid(format!(
-            "BatchedRolloutEngine: invalid memory_shape {shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
-        )));
-    }
+    invalid_if!(
+        shape.contains(&0),
+        "BatchedRolloutEngine: invalid memory_shape {shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
+    );
     let mem_dtype = model.memory_dtype(dtype);
     checked_shape_bytes(&shape, mem_dtype, "BatchedRolloutEngine memory")?;
     Ok(Some(Tensor::zeros_with(shape, mem_dtype, device)?))
@@ -331,11 +318,7 @@ pub(super) fn build_batched_action_history(
     device: Device,
 ) -> Result<Tensor> {
     let b = episode_actions.len();
-    if b == 0 {
-        return Err(WorldError::Invalid(
-            "build_batched_action_history: episode_actions cannot be empty".into(),
-        ));
-    }
+    invalid_if!(b == 0, "build_batched_action_history: episode_actions cannot be empty");
     if context_len <= 1 || episode_actions.iter().all(|a| a.is_empty()) {
         return empty_batched_action_history(cfg, b, context_len, dtype, device);
     }
@@ -384,12 +367,11 @@ pub(super) fn prepare_action_batch_tensor(
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    if actions.len() != batch_size {
-        return Err(WorldError::Invalid(format!(
-            "BatchedRolloutEngine::step_batch: got {} actions for batch_size {batch_size}",
-            actions.len()
-        )));
-    }
+    invalid_if!(
+        actions.len() != batch_size,
+        "BatchedRolloutEngine::step_batch: got {} actions for batch_size {batch_size}",
+        actions.len()
+    );
     match action_cfg {
         WorldActionConfig::Discrete { num_actions } => {
             let mut ids = Vec::with_capacity(batch_size);
@@ -421,17 +403,15 @@ pub(super) fn prepare_action_batch_tensor(
             for (branch, act) in actions.iter().enumerate() {
                 match act {
                     Action::Continuous(vals) => {
-                        if vals.len() != *dim {
-                            return Err(WorldError::Invalid(format!(
-                                "BatchedRolloutEngine::step_batch: actions[{branch}] continuous length {} != expected dim {dim}",
-                                vals.len()
-                            )));
-                        }
-                        if vals.iter().any(|v| !v.is_finite()) {
-                            return Err(WorldError::Invalid(format!(
-                                "BatchedRolloutEngine::step_batch: actions[{branch}] contains non-finite value"
-                            )));
-                        }
+                        invalid_if!(
+                            vals.len() != *dim,
+                            "BatchedRolloutEngine::step_batch: actions[{branch}] continuous length {} != expected dim {dim}",
+                            vals.len()
+                        );
+                        invalid_if!(
+                            vals.iter().any(|v| !v.is_finite()),
+                            "BatchedRolloutEngine::step_batch: actions[{branch}] contains non-finite value"
+                        );
                         buf.extend_from_slice(vals);
                         if use_history {
                             buf.push(1.0);
@@ -471,14 +451,13 @@ pub(crate) fn validate_action_history(
         WorldActionConfig::Discrete { .. } => action_history.dims() == [batch_size, context_len],
         WorldActionConfig::Continuous { dim } => action_history.dims() == [batch_size, context_len, dim + 1],
     };
-    if !valid_shape || action_history.device() != device || action_history.dtype() != expected_dt {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: invalid action_history ({:?}, {:?}, {})",
-            action_history.dims(),
-            action_history.device(),
-            action_history.dtype(),
-        )));
-    }
+    invalid_if!(
+        !valid_shape || action_history.device() != device || action_history.dtype() != expected_dt,
+        "{caller}: invalid action_history ({:?}, {:?}, {})",
+        action_history.dims(),
+        action_history.device(),
+        action_history.dtype(),
+    );
     Ok(())
 }
 
@@ -498,16 +477,15 @@ pub(crate) fn validate_memory<W: WorldModel>(
             "{caller}: invalid memory_shape {expected_shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
         ))),
         (Some(expected_shape), Some(mem)) => {
-            if mem.dims() != expected_shape || mem.device() != device || mem.dtype() != mem_dtype {
-                return Err(WorldError::Invalid(format!(
-                    "{caller}: invalid memory ({:?}, {:?}, {}), expected ({expected_shape:?}, {:?}, {})",
-                    mem.dims(),
-                    mem.device(),
-                    mem.dtype(),
-                    device,
-                    mem_dtype,
-                )));
-            }
+            invalid_if!(
+                mem.dims() != expected_shape || mem.device() != device || mem.dtype() != mem_dtype,
+                "{caller}: invalid memory ({:?}, {:?}, {}), expected ({expected_shape:?}, {:?}, {})",
+                mem.dims(),
+                mem.device(),
+                mem.dtype(),
+                device,
+                mem_dtype,
+            );
             Ok(())
         }
         (Some(expected_shape), None) => Err(WorldError::Invalid(format!(
@@ -566,12 +544,11 @@ pub(crate) fn run_planned_rollout_step<W: WorldModel>(
     let has_rd = model_cfg.predict_reward_done;
     let expected_mem_shape = model.memory_shape(batch_size, [h, w]);
     let has_memory = expected_mem_shape.is_some();
-    if has_memory != state_memory.is_some() {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
-            state_memory.is_some()
-        )));
-    }
+    invalid_if!(
+        has_memory != state_memory.is_some(),
+        "{caller}: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
+        state_memory.is_some()
+    );
 
     let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
     let plan_key = [
@@ -725,13 +702,12 @@ pub(crate) fn run_planned_rollout_step<W: WorldModel>(
             WorldError::Invalid(format!("{caller}: missing cached output slot mask for replayed plan"))
         })?,
     };
-    if outs.len() != slot_mask.count_ones() as usize {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: output count {} does not match slot mask {slot_mask:#x} ({} slots)",
-            outs.len(),
-            slot_mask.count_ones()
-        )));
-    }
+    invalid_if!(
+        outs.len() != slot_mask.count_ones() as usize,
+        "{caller}: output count {} does not match slot mask {slot_mask:#x} ({} slots)",
+        outs.len(),
+        slot_mask.count_ones()
+    );
 
     let mut iter = outs.into_iter();
     let frames = ((slot_mask & SLOT_RGB_FRAME) != 0).then(|| iter.next().expect("frames output"));

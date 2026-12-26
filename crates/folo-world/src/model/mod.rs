@@ -249,18 +249,16 @@ pub(crate) fn prepare_spatial_memory_input(
 ) -> Result<Tensor> {
     match memory {
         Some(h_prev) => {
-            if h_prev.dims() != expected {
-                return Err(WorldError::Invalid(format!(
-                    "{caller}: memory shape {:?} does not match expected {expected:?}",
-                    h_prev.dims()
-                )));
-            }
-            if h_prev.device() != device {
-                return Err(WorldError::Invalid(format!(
-                    "{caller}: memory device {:?} does not match model device {device:?}",
-                    h_prev.device(),
-                )));
-            }
+            invalid_if!(
+                h_prev.dims() != expected,
+                "{caller}: memory shape {:?} does not match expected {expected:?}",
+                h_prev.dims()
+            );
+            invalid_if!(
+                h_prev.device() != device,
+                "{caller}: memory device {:?} does not match model device {device:?}",
+                h_prev.device(),
+            );
             Ok(h_prev.clone())
         }
         None => Ok(Tensor::zeros_with(expected, dtype, device)?),
@@ -278,36 +276,32 @@ pub(crate) fn validate_latent_vae_pair(
     backbone: &str,
 ) -> Result<(usize, usize)> {
     let vcfg = vae.config();
-    if !fcfg.latent_space {
-        return Err(WorldError::Invalid(format!(
-            "{wrapper}: {backbone} config must have latent_space = true (use with_latent_channels or with_latent_space(true))"
-        )));
-    }
-    if fcfg.latent_channels != vcfg.latent_channels {
-        return Err(WorldError::Invalid(format!(
-            "{wrapper}: {backbone} latent_channels ({}) != WorldVae latent_channels ({})",
-            fcfg.latent_channels, vcfg.latent_channels
-        )));
-    }
+    invalid_if!(
+        !fcfg.latent_space,
+        "{wrapper}: {backbone} config must have latent_space = true (use with_latent_channels or with_latent_space(true))"
+    );
+    invalid_if!(
+        fcfg.latent_channels != vcfg.latent_channels,
+        "{wrapper}: {backbone} latent_channels ({}) != WorldVae latent_channels ({})",
+        fcfg.latent_channels,
+        vcfg.latent_channels
+    );
     let ds = vae.spatial_downsample();
     let [w, h] = fcfg.image_size;
-    if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
-        return Err(WorldError::Invalid(format!(
-            "{wrapper}: image_size [{w}, {h}] must be divisible by WorldVae downsample {ds}"
-        )));
-    }
-    if model_dev != vae.device() {
-        return Err(WorldError::Invalid(format!(
-            "{wrapper}: {backbone} device ({model_dev:?}) != WorldVae device ({:?})",
-            vae.device()
-        )));
-    }
-    if model_dt != vae.weight_dtype() {
-        return Err(WorldError::Invalid(format!(
-            "{wrapper}: {backbone} dtype ({model_dt}) != WorldVae dtype ({})",
-            vae.weight_dtype()
-        )));
-    }
+    invalid_if!(
+        !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds),
+        "{wrapper}: image_size [{w}, {h}] must be divisible by WorldVae downsample {ds}"
+    );
+    invalid_if!(
+        model_dev != vae.device(),
+        "{wrapper}: {backbone} device ({model_dev:?}) != WorldVae device ({:?})",
+        vae.device()
+    );
+    invalid_if!(
+        model_dt != vae.weight_dtype(),
+        "{wrapper}: {backbone} dtype ({model_dt}) != WorldVae dtype ({})",
+        vae.weight_dtype()
+    );
     Ok(((w as usize) / ds, (h as usize) / ds))
 }
 
@@ -359,30 +353,25 @@ pub(crate) fn validate_xt_and_context(
     let (b, cx, h, w) = x_t.dims4().map_err(|_| {
         WorldError::Invalid(format!("{caller}: x_t must be [B, {c_z}, H, W], got {:?}", x_t.dims()))
     })?;
-    if cx != c_z {
-        return Err(WorldError::Invalid(format!("{caller}: x_t must have {c_z} channels, got {cx}")));
-    }
-    if h < align || w < align || !h.is_multiple_of(align) || !w.is_multiple_of(align) {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: spatial size {h}x{w} must be >= {align_label} and divisible by {align}"
-        )));
-    }
+    invalid_if!(cx != c_z, "{caller}: x_t must have {c_z} channels, got {cx}");
+    invalid_if!(
+        h < align || w < align || !h.is_multiple_of(align) || !w.is_multiple_of(align),
+        "{caller}: spatial size {h}x{w} must be >= {align_label} and divisible by {align}"
+    );
     let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
         WorldError::Invalid(format!(
             "{caller}: context must be [B, {expected_cc}, H, W], got {:?}",
             context.dims()
         ))
     })?;
-    if (bc, cc, hc, wc) != (b, expected_cc, h, w) {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"
-        )));
-    }
-    if stateless_has_memory {
-        return Err(WorldError::Invalid(format!(
-            "{caller}: received memory tensor for stateless model (memory_channels = 0)"
-        )));
-    }
+    invalid_if!(
+        (bc, cc, hc, wc) != (b, expected_cc, h, w),
+        "{caller}: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"
+    );
+    invalid_if!(
+        stateless_has_memory,
+        "{caller}: received memory tensor for stateless model (memory_channels = 0)"
+    );
     Ok((b, h, w))
 }
 

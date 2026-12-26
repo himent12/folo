@@ -31,12 +31,11 @@ pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
     let total_branches = checked_pow_usize(num_actions, horizon).ok_or_else(|| {
         WorldError::Invalid(format!("Exhaustive planner: {num_actions}^{horizon} overflows usize"))
     })?;
-    if total_branches > config.max_branches {
-        return Err(WorldError::Invalid(format!(
-            "Exhaustive planner: {num_actions}^{horizon} = {total_branches} exceeds max_branches ({})",
-            config.max_branches
-        )));
-    }
+    invalid_if!(
+        total_branches > config.max_branches,
+        "Exhaustive planner: {num_actions}^{horizon} = {total_branches} exceeds max_branches ({})",
+        config.max_branches
+    );
 
     // Enumerate all A^H sequences in deterministic lexicographic order.
     let mut sequences = Vec::with_capacity(total_branches);

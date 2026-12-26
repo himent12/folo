@@ -228,15 +228,12 @@ impl WorldVae {
                 rgb_01.dims()
             ))
         })?;
-        if c != 3 {
-            return Err(WorldError::Invalid(format!("WorldVae::encode_dist: expected 3 channels, got {c}")));
-        }
+        invalid_if!(c != 3, "WorldVae::encode_dist: expected 3 channels, got {c}");
         let ds = self.config.downsample;
-        if h < ds || w < ds || !h.is_multiple_of(ds) || !w.is_multiple_of(ds) {
-            return Err(WorldError::Invalid(format!(
-                "WorldVae::encode_dist: spatial size {h}x{w} must be >= {ds} and divisible by {ds}"
-            )));
-        }
+        invalid_if!(
+            h < ds || w < ds || !h.is_multiple_of(ds) || !w.is_multiple_of(ds),
+            "WorldVae::encode_dist: spatial size {h}x{w} must be >= {ds} and divisible by {ds}"
+        );
 
         let x = rgb_01.mul_scalar(2.0)?.sub_scalar(1.0)?;
         let mut h = self.enc_stem.forward(&match_dtype(&x, self.enc_stem.weight.dtype())?)?;
@@ -255,13 +252,12 @@ impl WorldVae {
 
     /// Sample `z = mu + exp(0.5 * logvar) * eps` (`eps ~ N(0, I)` generated on-device via Philox).
     pub fn reparameterize(&self, mu: &Tensor, logvar: &Tensor, rng: &mut Rng) -> Result<Tensor> {
-        if mu.dims() != logvar.dims() {
-            return Err(WorldError::Invalid(format!(
-                "WorldVae::reparameterize: mu {:?} and logvar {:?} shapes differ",
-                mu.dims(),
-                logvar.dims()
-            )));
-        }
+        invalid_if!(
+            mu.dims() != logvar.dims(),
+            "WorldVae::reparameterize: mu {:?} and logvar {:?} shapes differ",
+            mu.dims(),
+            logvar.dims()
+        );
         let std = match_dtype(&logvar.mul_scalar(0.5)?.exp()?, mu.dtype())?;
         let eps = Tensor::randn_on(mu.dims(), 0.0, 1.0, mu.dtype(), mu.device(), rng)?;
         Ok(mu.add(&eps.mul(&std)?)?)
@@ -277,12 +273,11 @@ impl WorldVae {
                 z.dims()
             ))
         })?;
-        if c != self.config.latent_channels {
-            return Err(WorldError::Invalid(format!(
-                "WorldVae::decode: expected {} latent channels, got {c}",
-                self.config.latent_channels
-            )));
-        }
+        invalid_if!(
+            c != self.config.latent_channels,
+            "WorldVae::decode: expected {} latent channels, got {c}",
+            self.config.latent_channels
+        );
 
         let mut h = self.dec_stem.forward(&match_dtype(z, self.dec_stem.weight.dtype())?)?;
         h = self.dec_mid.forward(&h)?;

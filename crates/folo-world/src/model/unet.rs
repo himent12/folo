@@ -13,7 +13,7 @@ use super::{
 };
 use crate::codec::move_module_to;
 use crate::config::WorldModelConfig;
-use crate::error::{Result, WorldError};
+use crate::error::Result;
 
 struct DownLevel {
     blocks: Vec<Arc<AdaGnResBlock>>,
@@ -139,15 +139,16 @@ impl FlowWorldModel {
     /// Construct and validate a [`FlowWorldModel`] matching `.folo` world format `format_spec` (`1`, `2`, or `3`).
     pub fn new_for_spec(config: WorldModelConfig, format_spec: u32, rng: &mut Rng) -> Result<Self> {
         config.validate()?;
-        if !matches!(
-            format_spec,
-            crate::io::WORLD_FORMAT_SPEC_V1 | crate::io::WORLD_FORMAT_SPEC_V2 | crate::io::WORLD_FORMAT_SPEC
-        ) {
-            return Err(WorldError::Invalid(format!(
-                "unsupported FlowWorldModel format spec {format_spec} (supported: 1, 2, {})",
-                crate::io::WORLD_FORMAT_SPEC
-            )));
-        }
+        invalid_if!(
+            !matches!(
+                format_spec,
+                crate::io::WORLD_FORMAT_SPEC_V1
+                    | crate::io::WORLD_FORMAT_SPEC_V2
+                    | crate::io::WORLD_FORMAT_SPEC
+            ),
+            "unsupported FlowWorldModel format spec {format_spec} (supported: 1, 2, {})",
+            crate::io::WORLD_FORMAT_SPEC
+        );
         let spec = config.scale.spec_for_format(format_spec);
         let ch = spec.channels;
         let groups = spec.groups;

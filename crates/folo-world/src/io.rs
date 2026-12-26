@@ -11,7 +11,7 @@ use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, wr
 use serde::{Deserialize, Serialize};
 
 use crate::config::WorldModelConfig;
-use crate::error::{Result, WorldError};
+use crate::error::{Result, WorldError, check_pos_usize};
 use crate::model::{FlowWorldModel, WorldModel};
 use crate::sampler::OdeSolver;
 
@@ -89,31 +89,26 @@ impl WorldWeightsMeta {
 
     /// Validate family, spec version, model config, and default sampling settings.
     pub fn validate(&self) -> Result<()> {
-        if self.family != WORLD_FAMILY {
-            return Err(WorldError::Invalid(format!(
-                "unsupported world model family `{}` (expected `{WORLD_FAMILY}`)",
-                self.family
-            )));
-        }
-        if !matches!(self.spec, WORLD_FORMAT_SPEC_V1 | WORLD_FORMAT_SPEC_V2 | WORLD_FORMAT_SPEC) {
-            return Err(WorldError::Invalid(format!(
-                "unsupported world format spec {} (this build supports spec {WORLD_FORMAT_SPEC_V1}, {WORLD_FORMAT_SPEC_V2}, and {WORLD_FORMAT_SPEC})",
-                self.spec
-            )));
-        }
-        if self.default_denoise_steps == 0 {
-            return Err(WorldError::Invalid("default_denoise_steps must be >= 1".into()));
-        }
+        invalid_if!(
+            self.family != WORLD_FAMILY,
+            "unsupported world model family `{}` (expected `{WORLD_FAMILY}`)",
+            self.family
+        );
+        invalid_if!(
+            !matches!(self.spec, WORLD_FORMAT_SPEC_V1 | WORLD_FORMAT_SPEC_V2 | WORLD_FORMAT_SPEC),
+            "unsupported world format spec {} (this build supports spec {WORLD_FORMAT_SPEC_V1}, {WORLD_FORMAT_SPEC_V2}, and {WORLD_FORMAT_SPEC})",
+            self.spec
+        );
+        check_pos_usize(self.default_denoise_steps, "default_denoise_steps")?;
         self.model.validate()?;
         if let Some(ref space) = self.action_space {
             space.validate()?;
             let space_cfg = crate::config::WorldActionConfig::from_action_space(space)?;
-            if space_cfg != self.model.action {
-                return Err(WorldError::Invalid(format!(
-                    "WorldWeightsMeta action_space ({space_cfg:?}) does not match model.action ({:?})",
-                    self.model.action
-                )));
-            }
+            invalid_if!(
+                space_cfg != self.model.action,
+                "WorldWeightsMeta action_space ({space_cfg:?}) does not match model.action ({:?})",
+                self.model.action
+            );
         }
         Ok(())
     }
@@ -136,16 +131,11 @@ pub(crate) fn validate_family_and_spec(
     expected_spec: u32,
     label: &str,
 ) -> Result<()> {
-    if family != expected_family {
-        return Err(WorldError::Invalid(format!(
-            "unsupported {label} family `{family}` (expected `{expected_family}`)"
-        )));
-    }
-    if spec != expected_spec {
-        return Err(WorldError::Invalid(format!(
-            "unsupported {label} format spec {spec} (expected {expected_spec})"
-        )));
-    }
+    invalid_if!(
+        family != expected_family,
+        "unsupported {label} family `{family}` (expected `{expected_family}`)"
+    );
+    invalid_if!(spec != expected_spec, "unsupported {label} format spec {spec} (expected {expected_spec})");
     Ok(())
 }
 
@@ -173,12 +163,7 @@ pub(crate) fn parse_folo_meta<'a, M: serde::de::DeserializeOwned>(
     task_label: &str,
     validate: impl FnOnce(&M) -> Result<()>,
 ) -> Result<(&'a CustomMetadata, M)> {
-    if file.task() != expected_task {
-        return Err(WorldError::Invalid(format!(
-            "expected folo.task = `{task_label}`, found `{}`",
-            file.task()
-        )));
-    }
+    invalid_if!(file.task() != expected_task, "expected folo.task = `{task_label}`, found `{}`", file.task());
     let cm = file
         .as_custom_metadata()
         .ok_or_else(|| WorldError::Invalid(format!("{task_label} .folo file is missing CustomMetadata")))?;
@@ -199,31 +184,28 @@ pub(crate) fn check_required_folo_tensor(
     let info = file.info(&key).ok_or_else(|| {
         WorldError::Invalid(format!("{label} .folo file is missing required tensor `{key}`"))
     })?;
-    if info.shape != want {
-        return Err(WorldError::Invalid(format!(
-            "{label} tensor `{key}` has shape {:?}, expected {want:?} for {ctx:?}",
-            info.shape
-        )));
-    }
+    invalid_if!(
+        info.shape != want,
+        "{label} tensor `{key}` has shape {:?}, expected {want:?} for {ctx:?}",
+        info.shape
+    );
     Ok(())
 }
 
 fn check_meta_matches_model(model: &FlowWorldModel, meta: &WorldWeightsMeta) -> Result<()> {
     meta.validate()?;
-    if meta.spec != model.format_spec() {
-        return Err(WorldError::Invalid(format!(
-            "WorldWeightsMeta format spec {} does not match model format spec {}",
-            meta.spec,
-            model.format_spec()
-        )));
-    }
-    if !meta.model.same_architecture(model.config()) {
-        return Err(WorldError::Invalid(format!(
-            "WorldWeightsMeta model config {:?} does not match actual model config {:?}",
-            meta.model,
-            model.config()
-        )));
-    }
+    invalid_if!(
+        meta.spec != model.format_spec(),
+        "WorldWeightsMeta format spec {} does not match model format spec {}",
+        meta.spec,
+        model.format_spec()
+    );
+    invalid_if!(
+        !meta.model.same_architecture(model.config()),
+        "WorldWeightsMeta model config {:?} does not match actual model config {:?}",
+        meta.model,
+        model.config()
+    );
     Ok(())
 }
 

@@ -24,7 +24,7 @@ use super::model::WorldVae;
 use crate::codec::{
     SpatialCodec, tensor_to_cpu_f32, to_device_if_needed, unpack_rgb24_to_chw_01, with_dataset_rgb24,
 };
-use crate::error::{Result, WorldError};
+use crate::error::Result;
 use crate::train::{backward_and_step, build_wsd_schedule, is_better_fitness, shuffle_slice};
 
 /// Lower clamp on calibrated `latent_scale = 1.0 / std(mu)`.
@@ -368,11 +368,7 @@ impl WorldVaeTrainer {
                 total_sq_err += (mse as f64) * (n as f64);
                 total_elems += n;
             }
-            if total_elems == 0 {
-                return Err(WorldError::Invalid(
-                    "WorldVaeTrainer::evaluate: dataset contains no frames".into(),
-                ));
-            }
+            invalid_if!(total_elems == 0, "WorldVaeTrainer::evaluate: dataset contains no frames");
             let mean_mse = (total_sq_err / (total_elems as f64)) as f32;
             Ok(mse_to_psnr(mean_mse))
         })
@@ -672,9 +668,7 @@ fn collect_frame_indices(ds: &dyn WorldDataset) -> Result<Vec<(usize, usize)>> {
             coords.push((ep, f));
         }
     }
-    if coords.is_empty() {
-        return Err(WorldError::Invalid("WorldVaeTrainer: dataset contains no frames".into()));
-    }
+    invalid_if!(coords.is_empty(), "WorldVaeTrainer: dataset contains no frames");
     Ok(coords)
 }
 

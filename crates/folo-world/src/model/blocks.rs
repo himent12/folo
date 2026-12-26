@@ -543,18 +543,15 @@ impl RewardDoneHead {
         format_spec: u32,
         rng: &mut Rng,
     ) -> Result<Self> {
-        if mid_dim == 0 || cond_dim == 0 {
-            return Err(WorldError::Invalid(format!(
-                "RewardDoneHead: mid_dim ({mid_dim}) and cond_dim ({cond_dim}) must be > 0"
-            )));
-        }
+        invalid_if!(
+            mid_dim == 0 || cond_dim == 0,
+            "RewardDoneHead: mid_dim ({mid_dim}) and cond_dim ({cond_dim}) must be > 0"
+        );
         let (mode, in_dim) = match format_spec {
             crate::io::WORLD_FORMAT_SPEC_V1 => (RewardDoneMode::MidMeanV1, mid_dim + cond_dim),
             crate::io::WORLD_FORMAT_SPEC_V2 => (RewardDoneMode::MidMeanMaxV2, 2 * mid_dim + cond_dim),
             crate::io::WORLD_FORMAT_SPEC => {
-                if out_dim == 0 {
-                    return Err(WorldError::Invalid("RewardDoneHead (spec 3): out_dim must be > 0".into()));
-                }
+                invalid_if!(out_dim == 0, "RewardDoneHead (spec 3): out_dim must be > 0");
                 (RewardDoneMode::MultiScaleV3, 2 * mid_dim + 2 * out_dim + cond_dim)
             }
             other => {
@@ -605,12 +602,11 @@ impl RewardDoneHead {
 }
 
 fn check_discrete_dtype(action: &Tensor) -> Result<()> {
-    if !matches!(action.dtype(), DType::U32 | DType::I64) {
-        return Err(WorldError::Invalid(format!(
-            "discrete action must have dtype U32 or I64, got {}",
-            action.dtype()
-        )));
-    }
+    invalid_if!(
+        !matches!(action.dtype(), DType::U32 | DType::I64),
+        "discrete action must have dtype U32 or I64, got {}",
+        action.dtype()
+    );
     Ok(())
 }
 

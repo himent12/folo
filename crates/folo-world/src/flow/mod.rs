@@ -269,11 +269,7 @@ impl FlowObjective {
                 x1.dims()
             ))
         })?;
-        if c != expected_c {
-            return Err(WorldError::Invalid(format!(
-                "FlowObjective: x1 must have {expected_c} channels, got {c}"
-            )));
-        }
+        invalid_if!(c != expected_c, "FlowObjective: x1 must have {expected_c} channels, got {c}");
         let device = x1.device();
         let cfg = &self.config;
         let tau_cap = cfg.max_context_noise.min(model.config().max_context_noise);
@@ -530,12 +526,11 @@ fn apply_cfg_dropout(
     }
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
-            if !matches!(action.dtype(), DType::U32 | DType::I64) {
-                return Err(WorldError::Invalid(format!(
-                    "discrete action must be U32 or I64, got {}",
-                    action.dtype()
-                )));
-            }
+            invalid_if!(
+                !matches!(action.dtype(), DType::U32 | DType::I64),
+                "discrete action must be U32 or I64, got {}",
+                action.dtype()
+            );
             let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
             let drop_idx = match action.dims() {
                 [b] if *b == batch => {
@@ -597,18 +592,16 @@ fn build_binary_one_hot_weighted(
     pos_weight: f32,
     device: Device,
 ) -> Result<Tensor> {
-    if !matches!(done_target.dtype(), DType::U8 | DType::U32 | DType::I64) {
-        return Err(WorldError::Invalid(format!(
-            "done_target must be U8/U32/I64, got {}",
-            done_target.dtype()
-        )));
-    }
-    if done_target.numel() != batch {
-        return Err(WorldError::Invalid(format!(
-            "done_target length {} does not match batch size {batch}",
-            done_target.numel()
-        )));
-    }
+    invalid_if!(
+        !matches!(done_target.dtype(), DType::U8 | DType::U32 | DType::I64),
+        "done_target must be U8/U32/I64, got {}",
+        done_target.dtype()
+    );
+    invalid_if!(
+        done_target.numel() != batch,
+        "done_target length {} does not match batch size {batch}",
+        done_target.numel()
+    );
     let on_dev =
         if done_target.device() == device { done_target.clone() } else { done_target.to_device(device)? };
     let flat = on_dev.contiguous()?.reshape([batch, 1])?.to_dtype(DType::F32)?;

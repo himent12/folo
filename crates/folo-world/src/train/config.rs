@@ -216,11 +216,10 @@ impl WorldTrainConfig {
         if self.use_ema {
             self.ema_power.validate()?;
         }
-        if self.eval_every > 0 && (self.eval_episodes == 0 || self.eval_horizon == 0) {
-            return Err(WorldError::Invalid(
-                "eval_episodes and eval_horizon must be >= 1 when eval_every > 0".into(),
-            ));
-        }
+        invalid_if!(
+            self.eval_every > 0 && (self.eval_episodes == 0 || self.eval_horizon == 0),
+            "eval_episodes and eval_horizon must be >= 1 when eval_every > 0"
+        );
         check_range_usize(self.terminal_oversample, 1, 64, "terminal_oversample")?;
         check_unit_f32(self.self_forcing_prob, "self_forcing_prob")?;
         check_range_usize(self.self_forcing_steps, 1, self.model.context_len, "self_forcing_steps")?;
@@ -261,28 +260,22 @@ fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldAction
     if let Some(map) = &aug.flip_action_map {
         match (action, map) {
             (WorldActionConfig::Discrete { num_actions }, FlipActionMap::Discrete { perm }) => {
-                if perm.len() != *num_actions {
-                    return Err(WorldError::Invalid(format!(
-                        "flip_action_map perm length {} != {} discrete actions",
-                        perm.len(),
-                        num_actions
-                    )));
-                }
+                invalid_if!(
+                    perm.len() != *num_actions,
+                    "flip_action_map perm length {} != {} discrete actions",
+                    perm.len(),
+                    num_actions
+                );
                 for (i, &target) in perm.iter().enumerate() {
-                    if (target as usize) >= *num_actions {
-                        return Err(WorldError::Invalid(format!(
-                            "flip_action_map perm[{i}] = {target} out of range (num_actions={num_actions})"
-                        )));
-                    }
+                    invalid_if!(
+                        (target as usize) >= *num_actions,
+                        "flip_action_map perm[{i}] = {target} out of range (num_actions={num_actions})"
+                    );
                 }
             }
             (WorldActionConfig::Continuous { dim }, FlipActionMap::ContinuousNegate { dims }) => {
                 for &d in dims {
-                    if d >= *dim {
-                        return Err(WorldError::Invalid(format!(
-                            "flip_action_map dim {d} out of range (dim={dim})"
-                        )));
-                    }
+                    invalid_if!(d >= *dim, "flip_action_map dim {d} out of range (dim={dim})");
                 }
             }
             _ => {
@@ -300,11 +293,10 @@ pub(super) fn validate_dataset_action_compat(
     ds_space: &ActionSpace,
 ) -> Result<()> {
     let ds_act = WorldActionConfig::from_action_space(ds_space)?;
-    if model_act != &ds_act {
-        return Err(WorldError::Invalid(format!(
-            "model action config {model_act:?} does not match dataset action space {ds_act:?}"
-        )));
-    }
+    invalid_if!(
+        model_act != &ds_act,
+        "model action config {model_act:?} does not match dataset action space {ds_act:?}"
+    );
     Ok(())
 }
 

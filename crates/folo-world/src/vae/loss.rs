@@ -82,9 +82,10 @@ impl VaeLossConfig {
             check_finite_nonneg_f32(w, name)?;
         }
         check_finite_pos_f32(self.charbonnier_eps, "VaeLossConfig::charbonnier_eps")?;
-        if weights.iter().all(|&(_, w)| w == 0.0) {
-            return Err(WorldError::Invalid("VaeLossConfig: at least one loss weight must be > 0.0".into()));
-        }
+        invalid_if!(
+            weights.iter().all(|&(_, w)| w == 0.0),
+            "VaeLossConfig: at least one loss weight must be > 0.0"
+        );
         Ok(())
     }
 }
@@ -128,20 +129,18 @@ impl VaeLoss {
         let (_, _, h, w) = recon.dims4().map_err(|_| {
             WorldError::Invalid(format!("VaeLoss: recon must be [B, 3, H, W], got {:?}", recon.dims()))
         })?;
-        if recon.dims() != target.dims() {
-            return Err(WorldError::Invalid(format!(
-                "VaeLoss: recon {:?} and target {:?} shapes differ",
-                recon.dims(),
-                target.dims()
-            )));
-        }
-        if mu.dims() != logvar.dims() {
-            return Err(WorldError::Invalid(format!(
-                "VaeLoss: mu {:?} and logvar {:?} shapes differ",
-                mu.dims(),
-                logvar.dims()
-            )));
-        }
+        invalid_if!(
+            recon.dims() != target.dims(),
+            "VaeLoss: recon {:?} and target {:?} shapes differ",
+            recon.dims(),
+            target.dims()
+        );
+        invalid_if!(
+            mu.dims() != logvar.dims(),
+            "VaeLoss: mu {:?} and logvar {:?} shapes differ",
+            mu.dims(),
+            logvar.dims()
+        );
 
         with_autocast(false, || -> Result<Self> {
             let recon_f32 = match_dtype(recon, DType::F32)?;

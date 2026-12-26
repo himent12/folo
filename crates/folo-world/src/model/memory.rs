@@ -65,6 +65,31 @@ pub(super) fn safe_gn_groups(channels: usize) -> usize {
     [8, 4, 2, 1].into_iter().find(|&g| channels.is_multiple_of(g) && channels / g >= 4).unwrap_or(1)
 }
 
+pub(super) fn check_memory_channels(cell: &str, in_channels: usize, mem_channels: usize) -> Result<()> {
+    invalid_if!(
+        in_channels == 0 || mem_channels == 0,
+        "{cell}: in_channels ({in_channels}) and mem_channels ({mem_channels}) must be > 0"
+    );
+    invalid_if!(
+        mem_channels > MAX_MEMORY_CHANNELS,
+        "{cell}: mem_channels ({mem_channels}) exceeds maximum {MAX_MEMORY_CHANNELS}"
+    );
+    Ok(())
+}
+
+#[inline]
+pub(super) fn check_memory_features(
+    cell: &str,
+    feat: &Tensor,
+    expected: usize,
+) -> Result<(usize, usize, usize)> {
+    let (b, c, h, w) = feat.dims4().map_err(|_| {
+        WorldError::Invalid(format!("{cell}: feat must be [B, {expected}, H_b, W_b], got {:?}", feat.dims()))
+    })?;
+    invalid_if!(c != expected, "{cell}: feat channels {c} != expected {expected}");
+    Ok((b, h, w))
+}
+
 fn chrono_update_bias(tau: f64) -> f32 {
     -((tau - 1.0).ln()) as f32
 }
@@ -109,21 +134,11 @@ impl SpatialMemoryCell {
         max_horizon_steps: usize,
         rng: &mut Rng,
     ) -> Result<Self> {
-        if in_channels == 0 || mem_channels == 0 {
-            return Err(WorldError::Invalid(format!(
-                "SpatialMemoryCell: in_channels ({in_channels}) and mem_channels ({mem_channels}) must be > 0"
-            )));
-        }
-        if mem_channels > MAX_MEMORY_CHANNELS {
-            return Err(WorldError::Invalid(format!(
-                "SpatialMemoryCell: mem_channels ({mem_channels}) exceeds maximum {MAX_MEMORY_CHANNELS}"
-            )));
-        }
-        if max_horizon_steps > 0 && max_horizon_steps < MIN_CHRONO_HORIZON_STEPS {
-            return Err(WorldError::Invalid(format!(
-                "SpatialMemoryCell: max_horizon_steps ({max_horizon_steps}) must be 0 or >= {MIN_CHRONO_HORIZON_STEPS}"
-            )));
-        }
+        check_memory_channels("SpatialMemoryCell", in_channels, mem_channels)?;
+        invalid_if!(
+            max_horizon_steps > 0 && max_horizon_steps < MIN_CHRONO_HORIZON_STEPS,
+            "SpatialMemoryCell: max_horizon_steps ({max_horizon_steps}) must be 0 or >= {MIN_CHRONO_HORIZON_STEPS}"
+        );
         let two_mem = mem_channels
             .checked_mul(2)
             .ok_or_else(|| WorldError::Invalid("SpatialMemoryCell: mem_channels overflow".into()))?;
@@ -140,11 +155,10 @@ impl SpatialMemoryCell {
                     "SpatialMemoryCell: weight element count overflow for in_channels={in_channels}, mem_channels={mem_channels}"
                 ))
             })?;
-        if total_weight_elems > MAX_MEMORY_CELL_WEIGHT_ELEMS {
-            return Err(WorldError::Invalid(format!(
-                "SpatialMemoryCell: weight element count {total_weight_elems} exceeds maximum {MAX_MEMORY_CELL_WEIGHT_ELEMS} (in_channels={in_channels}, mem_channels={mem_channels})"
-            )));
-        }
+        invalid_if!(
+            total_weight_elems > MAX_MEMORY_CELL_WEIGHT_ELEMS,
+            "SpatialMemoryCell: weight element count {total_weight_elems} exceeds maximum {MAX_MEMORY_CELL_WEIGHT_ELEMS} (in_channels={in_channels}, mem_channels={mem_channels})"
+        );
         let norm = GroupNorm::new(safe_gn_groups(in_channels), in_channels)?;
         let proj_in = Conv2d::try_new(Conv2dConfig::new(in_channels, mem_channels, 1).padding(0), rng)?;
         let gates_cfg = Conv2dConfig::new(two_mem, two_mem, 3).padding(1);
@@ -214,19 +228,7 @@ impl SpatialMemoryCell {
         h_prev: Option<&Tensor>,
         write_gate: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
-        let (b, c_in, h, w) = feat.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "SpatialMemoryCell: feat must be [B, {}, H_b, W_b], got {:?}",
-                self.in_channels,
-                feat.dims()
-            ))
-        })?;
-        if c_in != self.in_channels {
-            return Err(WorldError::Invalid(format!(
-                "SpatialMemoryCell: feat channels {c_in} != expected {}",
-                self.in_channels
-            )));
-        }
+        let (b, h, w) = check_memory_features("SpatialMemoryCell", feat, self.in_channels)?;
         let owned_h0;
         let h_prev_ref = match h_prev {
             Some(hp) => {
@@ -237,19 +239,17 @@ impl SpatialMemoryCell {
                         hp.dims()
                     ))
                 })?;
-                if (bh, c_mem, hh, wh) != (b, self.mem_channels, h, w) {
-                    return Err(WorldError::Invalid(format!(
-                        "SpatialMemoryCell: h_prev shape [{bh}, {c_mem}, {hh}, {wh}] does not match expected [{b}, {}, {h}, {w}]",
-                        self.mem_channels
-                    )));
-                }
-                if hp.device() != feat.device() {
-                    return Err(WorldError::Invalid(format!(
-                        "SpatialMemoryCell: h_prev device {:?} does not match feat device {:?}",
-                        hp.device(),
-                        feat.device()
-                    )));
-                }
+                invalid_if!(
+                    (bh, c_mem, hh, wh) != (b, self.mem_channels, h, w),
+                    "SpatialMemoryCell: h_prev shape [{bh}, {c_mem}, {hh}, {wh}] does not match expected [{b}, {}, {h}, {w}]",
+                    self.mem_channels
+                );
+                invalid_if!(
+                    hp.device() != feat.device(),
+                    "SpatialMemoryCell: h_prev device {:?} does not match feat device {:?}",
+                    hp.device(),
+                    feat.device()
+                );
                 hp
             }
             None => {
@@ -266,19 +266,17 @@ impl SpatialMemoryCell {
                     wg.dims()
                 ))
             })?;
-            if (bw, hw, ww) != (b, h, w) || (cw != 1 && cw != self.mem_channels) {
-                return Err(WorldError::Invalid(format!(
-                    "SpatialMemoryCell: write_gate shape [{bw}, {cw}, {hw}, {ww}] does not match expected [{b}, 1|{}, {h}, {w}]",
-                    self.mem_channels
-                )));
-            }
-            if wg.device() != feat.device() {
-                return Err(WorldError::Invalid(format!(
-                    "SpatialMemoryCell: write_gate device {:?} does not match feat device {:?}",
-                    wg.device(),
-                    feat.device()
-                )));
-            }
+            invalid_if!(
+                (bw, hw, ww) != (b, h, w) || (cw != 1 && cw != self.mem_channels),
+                "SpatialMemoryCell: write_gate shape [{bw}, {cw}, {hw}, {ww}] does not match expected [{b}, 1|{}, {h}, {w}]",
+                self.mem_channels
+            );
+            invalid_if!(
+                wg.device() != feat.device(),
+                "SpatialMemoryCell: write_gate device {:?} does not match feat device {:?}",
+                wg.device(),
+                feat.device()
+            );
         }
 
         let feat_norm = self.norm.forward(feat)?;

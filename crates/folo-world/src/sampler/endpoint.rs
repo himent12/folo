@@ -23,11 +23,10 @@ pub struct OdeEndpoint {
 /// overflow. Add smaller terms first to avoid losing subnormal contributions.
 /// Perform the addition of two F16 terms in F32.
 pub fn trajectory_midpoint(a: &Tensor, b: &Tensor) -> Result<Tensor> {
-    if a.dims() != b.dims() || a.dtype() != b.dtype() || a.device() != b.device() {
-        return Err(WorldError::Invalid(
-            "antithetic trajectories disagree on tensor shape, type or device".into(),
-        ));
-    }
+    invalid_if!(
+        a.dims() != b.dims() || a.dtype() != b.dtype() || a.device() != b.device(),
+        "antithetic trajectories disagree on tensor shape, type or device"
+    );
     if a.device().is_gpu()
         && let Some(average) = folo_gpu::try_forecast_midpoint(a, b)?
     {

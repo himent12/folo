@@ -25,11 +25,10 @@ pub fn apply_context_noise(
     rng: &mut Rng,
 ) -> Result<Tensor> {
     check_finite_nonneg_f32(noise_std, "context_noise_std")?;
-    if context_len == 0 || latent_channels == 0 {
-        return Err(WorldError::Invalid(format!(
-            "apply_context_noise requires context_len >= 1 and latent_channels >= 1, got ({context_len}, {latent_channels})"
-        )));
-    }
+    invalid_if!(
+        context_len == 0 || latent_channels == 0,
+        "apply_context_noise requires context_len >= 1 and latent_channels >= 1, got ({context_len}, {latent_channels})"
+    );
     let expected_cc = context_len
         .checked_mul(latent_channels)
         .ok_or_else(|| WorldError::Invalid("apply_context_noise: channel count overflow".into()))?;
@@ -39,11 +38,10 @@ pub fn apply_context_noise(
             context.dims()
         ))
     })?;
-    if cc != expected_cc {
-        return Err(WorldError::Invalid(format!(
-            "apply_context_noise: context channels {cc} != context_len ({context_len}) * latent_channels ({latent_channels})"
-        )));
-    }
+    invalid_if!(
+        cc != expected_cc,
+        "apply_context_noise: context channels {cc} != context_len ({context_len}) * latent_channels ({latent_channels})"
+    );
     if noise_std == 0.0 {
         return Ok(context.clone());
     }

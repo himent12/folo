@@ -24,6 +24,30 @@ fn sample_std(vals: &[f32]) -> f32 {
 }
 
 #[test]
+fn sample_validation_reports_the_first_invalid_field() {
+    let mut cfg = SampleConfig {
+        cfg_scale: f32::NAN,
+        context_noise_level: f32::INFINITY,
+        schedule: TimeSchedule::Shifted(-0.0),
+        cfg_rescale: -0.5,
+        ..Default::default()
+    };
+    let message = |cfg: &SampleConfig| match cfg.validate() {
+        Err(folo_world::WorldError::Invalid(msg)) => msg,
+        other => panic!("expected an invalid sample config, got {other:?}"),
+    };
+    assert_eq!(message(&cfg), "SampleConfig::cfg_scale must be finite and >= 0.0, got NaN");
+    cfg.cfg_scale = -0.0;
+    assert_eq!(message(&cfg), "SampleConfig::context_noise_level must be finite and in [0.0, 1.0], got inf");
+    cfg.context_noise_level = 1.0;
+    assert_eq!(message(&cfg), "TimeSchedule::Shifted shift must be finite and > 0.0, got -0");
+    cfg.schedule = TimeSchedule::Uniform;
+    assert_eq!(message(&cfg), "SampleConfig::cfg_rescale must be finite and in [0.0, 1.0], got -0.5");
+    cfg.cfg_rescale = 0.0;
+    cfg.validate().unwrap();
+}
+
+#[test]
 fn time_schedule_bounds_validation_serde_and_solvers() {
     for sched in [
         TimeSchedule::Uniform,
