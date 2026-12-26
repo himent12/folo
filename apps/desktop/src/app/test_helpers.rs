@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use folo_ui::{
@@ -26,12 +26,97 @@ use crate::screens::playground::{BatchItemResult, BatchItemStatus, PlayBatchItem
 use crate::store::{ImgKey, ImgSlot, Load, RunData};
 use crate::theme::{Mode, Theme};
 
-/// Forward the common backend methods plus any listed methods that the stub leaves unchanged.
+/// Deterministic test gate: blocks one backend call until `release` is triggered.
+pub(crate) struct CallGate {
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    wait: Mutex<mpsc::Receiver<()>>,
+}
+
+impl CallGate {
+    /// Arm a fresh gate on `slot`, returning `(entered_rx, release_tx)`.
+    pub(crate) fn arm(slot: &Mutex<Option<Arc<Self>>>) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (enter_tx, entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        *slot.lock().unwrap() =
+            Some(Arc::new(Self { entered: Mutex::new(Some(enter_tx)), wait: Mutex::new(wait) }));
+        (entered, release)
+    }
+
+    /// Start exactly one blocked request. Let the test decide when and how to release it.
+    pub(crate) fn hold(
+        slot: &Mutex<Option<Arc<Self>>>,
+        h: &mut AppHarness,
+        request: impl FnOnce(&mut FoloApp, &mut Context<FoloApp>),
+    ) -> mpsc::Sender<()> {
+        let (entered, release) = Self::arm(slot);
+        h.step_cx(1, request);
+        entered.recv().expect("gated backend request reached its gate");
+        release
+    }
+
+    /// Pause the current background request if `slot` holds an armed gate.
+    pub(crate) fn pause_slot(slot: &Mutex<Option<Arc<Self>>>) {
+        let gate = slot.lock().unwrap().take();
+        if let Some(gate) = gate {
+            if let Some(tx) = gate.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = gate.wait.lock().unwrap().recv();
+        }
+    }
+}
+
+/// Forward the common backend methods plus optional `@group` bundles and custom overrides.
 macro_rules! delegate_backend_core {
     (@f $($fn:ident($($a:ident : $t:ty),*) -> $r:ty;)*) => {
         $(fn $fn(&self $(, $a: $t)*) -> $r { self.inner.$fn($($a),*) })*
     };
-    ($(fn $extra:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {
+    (@g health) => { crate::app::test_helpers::delegate_backend_core!(@f health() -> crate::api::ApiResult<crate::api::Health>;); };
+    (@g system) => { crate::app::test_helpers::delegate_backend_core!(@f system() -> crate::api::ApiResult<crate::api::SystemResponse>;); };
+    (@g export) => { crate::app::test_helpers::delegate_backend_core!(@f export_model(id: &str, f: &str) -> crate::api::ApiResult<crate::api::ExportResult>;); };
+    (@g cloud) => {
+        crate::app::test_helpers::delegate_backend_core!(@f
+            cloud_providers() -> crate::api::ApiResult<Vec<crate::api::CloudProvider>>;
+            cloud_connections() -> crate::api::ApiResult<Vec<crate::api::CloudConnection>>;
+            cloud_offers(c: &str, r: bool) -> crate::api::ApiResult<crate::api::CloudOfferList>;
+            cloud_instances() -> crate::api::ApiResult<Vec<crate::api::CloudInstance>>;
+        );
+    };
+    (@g bench) => {
+        crate::app::test_helpers::delegate_backend_core!(@f
+            benches() -> crate::api::ApiResult<Vec<crate::api::Bench>>;
+            bench_catalog() -> crate::api::ApiResult<crate::api::BenchCatalog>;
+            bench_entries(b: &str) -> crate::api::ApiResult<Vec<crate::api::BenchEntry>>;
+            bench_loops(b: &str) -> crate::api::ApiResult<Vec<crate::api::BenchLoop>>;
+        );
+    };
+    (@g rl) => {
+        crate::app::test_helpers::delegate_backend_core!(@f
+            rl_agents() -> crate::api::ApiResult<Vec<crate::api::LabelAgent>>;
+            rl_envs() -> crate::api::ApiResult<Vec<crate::api::RlEnv>>;
+            rl_env_preview(id: &str, s: u64) -> crate::api::ApiResult<Vec<u8>>;
+            rl_run(id: &str) -> crate::api::ApiResult<crate::api::RlRun>;
+            stop_rl_run(id: &str) -> crate::api::ApiResult<crate::api::RlRun>;
+            delete_rl_run(id: &str) -> crate::api::ApiResult<()>;
+        );
+    };
+    (@g world) => {
+        crate::app::test_helpers::delegate_backend_core!(@f
+            world_envs() -> crate::api::ApiResult<crate::api::WorldEnvList>;
+            world_datasets() -> crate::api::ApiResult<crate::api::WorldDatasetList>;
+            world_create_synthetic_dataset(r: &crate::api::SyntheticWorldDataset) -> crate::api::ApiResult<crate::api::WorldDataset>;
+            world_delete_dataset(id: &str) -> crate::api::ApiResult<()>;
+            world_episodes(id: &str, s: Option<crate::api::Split>, o: u64, l: u64) -> crate::api::ApiResult<crate::api::WorldEpisodePage>;
+            world_episode(id: &str, e: &str) -> crate::api::ApiResult<crate::api::WorldEpisodeDetail>;
+            world_stop_run(id: &str) -> crate::api::ApiResult<crate::api::WorldRun>;
+            world_delete_run(id: &str) -> crate::api::ApiResult<()>;
+            world_eval_model(id: &str, r: &crate::api::WorldEvalRequest) -> crate::api::ApiResult<crate::api::WorldEvalReport>;
+            world_export_model(id: &str, r: &crate::api::WorldExportSpec) -> crate::api::ApiResult<crate::api::WorldExportResult>;
+            world_step_session(id: &str, r: &crate::api::WorldStepRequest) -> crate::api::ApiResult<crate::api::WorldStepResponse>;
+            world_reset_session(id: &str, r: &crate::api::WorldResetRequest) -> crate::api::ApiResult<crate::api::WorldSession>;
+        );
+    };
+    ($(@$grp:ident)* $(fn $extra:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {
         crate::app::test_helpers::delegate_backend_core!(@f
             describe() -> String; now() -> i64;
             datasets() -> crate::api::ApiResult<Vec<crate::api::Dataset>>;
@@ -53,6 +138,7 @@ macro_rules! delegate_backend_core {
             predict(req: &crate::api::PredictRequest) -> crate::api::ApiResult<crate::api::PredictResponse>;
             $($extra($($arg: $ty),*) -> $ret;)*
         );
+        $(crate::app::test_helpers::delegate_backend_core!(@g $grp);)*
     };
 }
 pub(crate) use delegate_backend_core;
@@ -510,6 +596,7 @@ impl AppHarness {
         fn advance(&mut self, dur: Duration) => self.app.advance_clock(dur);
         fn advance_idle(&mut self, dur: Duration) => { self.app.advance_clock(dur); self.app.run_until_idle(); };
         fn scene(&mut self) -> &Scene => self.app.scene(self.window.into());
+        fn assert_unclipped(&mut self, max_x: f32, ctx: &str) => assert_sprites_unclipped(sprites_in(self.scene(), |_| true), Some(max_x), ctx);
         fn check_eq<T: PartialEq + Debug>(&mut self, f: impl FnOnce(&FoloApp) -> T, want: T) => assert_eq!(self.read(f), want);
     }
     /// Run an opt-in live check with bundled icons and text so its screenshots match the app.

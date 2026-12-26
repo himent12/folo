@@ -4,13 +4,13 @@
 
 use std::rc::Rc;
 
+use crate::screens::kit::prelude::*;
 use folo_ui::{
-    AnyElement, BorderStyle, Bounds, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, ScrollWheelEvent, StatefulInteractiveElement, Styled,
-    Window, canvas, div, point, px, quad, size,
+    BorderStyle, Bounds, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollWheelEvent, canvas,
+    point, quad, size,
 };
 
-use super::{cls_name, sm, vstack};
+use super::cls_name;
 use crate::api::{ApiError, BBox, LabelImage, LabelImageStatus, LabelJob};
 use crate::app::FoloApp;
 use crate::label::{EditTool, SelectedBox, TransformKind, handle_points, hit_resize_handle};

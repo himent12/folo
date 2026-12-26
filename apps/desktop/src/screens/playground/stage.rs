@@ -4,18 +4,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Bounds, Context, Div, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Pixels,
-    RenderImage, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{Bounds, MouseMoveEvent, RenderImage, canvas};
 
 use super::{
     center_box, col, ell_sm, pick_val_samples, row, rule_v, stage_frame, surface, tnum_sm, toolbar_bar,
     wrap_row,
 };
 use crate::app::{FoloApp, IMAGE_FORMATS, act};
-use crate::controls::Btn;
 use crate::store::Load;
 use crate::theme::{Theme, radius, theme, ty};
 use crate::ui::*;
@@ -417,13 +413,7 @@ impl FoloApp {
                 cx,
             )
             .flex_none()
-            .child(
-                text(ty::SM, t.text_primary)
-                    .mono()
-                    .w(px(file_w.min(file_budget).ceil()))
-                    .ellipsis()
-                    .child(file),
-            );
+            .child(sm(t.text_primary, file).mono().w(px(file_w.min(file_budget).ceil())).ellipsis());
         stage_frame(&t)
             .child(
                 toolbar_bar(&t, bar_gap)
@@ -435,14 +425,14 @@ impl FoloApp {
                             .when_some(prefix, |d, p| {
                                 d.pair(
                                     ell_sm(t.text_tertiary, p).flex_shrink(),
-                                    text(ty::SM, t.text_tertiary).flex_none().child("/"),
+                                    sm(t.text_tertiary, "/").flex_none(),
                                 )
                             })
                             .child(file_el),
                     )
                     .child_if(show_size, || tnum_sm(t.text_tertiary, size_text).flex_none())
                     .child(div().grow_from(8.))
-                    .child_if(show_loading, || text(ty::SM, t.text_tertiary).flex_none().child("Detecting…"))
+                    .child_if(show_loading, || sm(t.text_tertiary, "Detecting…").flex_none())
                     .when_some(latency_label.filter(|_| show_latency), |d, lat| {
                         d.pair(rule_v(&t), tnum_sm(t.text_secondary, lat).flex_none())
                     })
@@ -493,10 +483,9 @@ impl FoloApp {
             (
                 "Train a model to start detecting",
                 "The Playground runs your trained models. Start a run, then come back with an image.".into(),
-                ui.opt(
+                ui.opt_pri(
                     "play-pick",
                     "New run",
-                    Btn::Primary,
                     "icons/plus.svg",
                     datasets_loading.then_some("Loading datasets…"),
                     FoloApp::start_new_run,
@@ -543,19 +532,21 @@ impl FoloApp {
                     col(16.)
                         .items_center()
                         .child(crate::app::logo(t, 40.))
-                        .child(col(4.).items_center().pair(
-                            text(ty::LG, t.text_primary).child(headline),
-                            text(ty::SM, t.text_secondary).child(body),
-                        ))
-                        .child(wrap_row(10.).justify_center().child(pick).children(demo_batch_btn).child_if(
-                            !no_models && !models_failed,
-                            || {
-                                row(6.).pair(
-                                    text(ty::SM, t.text_tertiary).child("or press"),
-                                    shortcut(t, &["Ctrl", "O"]),
-                                )
-                            },
-                        )),
+                        .child(
+                            col(4.).items_center().pair(
+                                text(ty::LG, t.text_primary).child(headline),
+                                sm(t.text_secondary, body),
+                            ),
+                        )
+                        .child(
+                            wrap_row(10.)
+                                .justify_center()
+                                .child(pick)
+                                .children(demo_batch_btn)
+                                .child_if(!no_models && !models_failed, || {
+                                    row(6.).pair(sm(t.text_tertiary, "or press"), shortcut(t, &["Ctrl", "O"]))
+                                }),
+                        ),
                 )
                 .max_h(px(420.));
         let stage_w = self.play_stage_width(window);

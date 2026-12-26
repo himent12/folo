@@ -1,15 +1,9 @@
 //! Inline New World Training Run form: rectangular W×H presets & inputs, SOTA memory/BPTT/
 //! self-forcing/terminal-oversample/RAM-cache/flip-augment/VAE controls, and cloud compute picker.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use crate::api::*;
 use crate::app::{FoloApp, Route};
-use crate::controls::Btn;
 use crate::screens::kit::*;
 use crate::store::Load;
 use crate::theme::{Theme, size as tsize, space};
@@ -178,10 +172,9 @@ impl FoloApp {
             change(WORLD_TERMINAL_OVERSAMPLE_OPTIONS.len(), |f| &mut f.terminal_oversample_idx),
         );
         let cancel = ui.plain("world-run-cancel", "Cancel", |this, _, cx| this.world_close_new_run_form(cx));
-        let submit = ui.opt(
+        let submit = ui.opt_pri(
             "world-run-submit",
             if f.submitting { "Starting…" } else { "Start Training" },
-            Btn::Primary,
             "icons/play.svg",
             f.submitting.then_some("Submitting world run"),
             |this, _, cx| this.world_submit_new_run_form(cx),
@@ -245,40 +238,13 @@ impl FoloApp {
     ) -> AnyElement {
         let connections = self.cloud.connections.ready().cloned().unwrap_or_default();
         let cloud = f.run_on.as_deref().and_then(|id| connections.iter().find(|c| c.id == id).cloned());
-        let here = self
-            .store
-            .system
-            .ready()
-            .and_then(|s| s.gpus.first())
-            .map_or_else(|| "this PC".to_string(), |g| short_gpu(&g.name));
-        let (mut options, mut disabled) =
-            (vec![(SharedString::from("This machine"), Some(SharedString::from(here)))], vec![None]);
-        for c in &connections {
-            let failed = c.status == CloudConnectionStatus::Error;
-            options.push((
-                c.name.clone().into(),
-                Some(if failed {
-                    "check failed".into()
-                } else {
-                    c.account.clone().unwrap_or_default().into()
-                }),
-            ));
-            disabled.push(
-                failed.then(|| c.error.clone().unwrap_or_else(|| "Its last check failed".into()).into()),
-            );
-        }
-        let selected =
-            cloud.as_ref().and_then(|c| connections.iter().position(|x| x.id == c.id)).map_or(0, |i| i + 1);
-        let ids: Vec<String> = connections.iter().map(|c| c.id.clone()).collect();
-        let run_on_sel = self.kit(window, cx).sel_with(
+        let run_on_sel = self.kit(window, cx).cloud_run_on_select(
             "world-run-on",
-            cloud.as_ref().map_or("This machine".into(), |c| c.name.clone().into()),
-            options,
-            selected,
-            &disabled,
-            move |this, i, cx| {
+            &connections,
+            cloud.as_ref(),
+            |this, id, cx| {
                 if let Some(f) = this.world.new_run_form.as_mut() {
-                    f.run_on = i.checked_sub(1).and_then(|idx| ids.get(idx).cloned());
+                    f.run_on = id;
                     f.offer = None;
                 }
                 this.world_sync_compute(cx);
@@ -309,46 +275,18 @@ impl FoloApp {
         let offer =
             offers.ready().and_then(|l| l.offers.iter().find(|o| Some(&o.id) == f.offer.as_ref()).cloned());
         let gpu_ctl: AnyElement = match &offers {
-            Load::Ready(list) => {
-                let shown = crate::cloud::menu_order(&list.offers);
-                let opts = shown
-                    .iter()
-                    .map(|o| {
-                        let price = fmt_price(o.price_per_hour);
-                        let detail = match o.availability {
-                            CloudAvailability::None => format!("none available now · {price}"),
-                            CloudAvailability::Low => format!("low stock · {price}"),
-                            _ => price,
-                        };
-                        (SharedString::from(offer_line(o)), Some(SharedString::from(detail)))
-                    })
-                    .collect();
-                let off: Vec<Option<SharedString>> = shown
-                    .iter()
-                    .map(|o| {
-                        (o.availability == CloudAvailability::None)
-                            .then(|| "None available now: launching would be refused".into())
-                    })
-                    .collect();
-                let picked = offer
-                    .as_ref()
-                    .and_then(|o| shown.iter().position(|x| x.id == o.id))
-                    .unwrap_or(shown.len());
-                let oids: Vec<String> = shown.iter().map(|o| o.id.clone()).collect();
-                self.kit(window, cx).sel_with(
-                    "world-run-gpu",
-                    offer.as_ref().map_or("Choose a GPU".into(), |o| offer_summary(o).into()),
-                    opts,
-                    picked,
-                    &off,
-                    move |this, i, cx| {
-                        if let Some(f) = this.world.new_run_form.as_mut() {
-                            f.offer = oids.get(i).cloned();
-                        }
-                        cx.notify();
-                    },
-                )
-            }
+            Load::Ready(list) => self.kit(window, cx).cloud_gpu_offer_select(
+                "world-run-gpu",
+                &conn.provider,
+                &list.offers,
+                offer.as_ref(),
+                |this, id, cx| {
+                    if let Some(f) = this.world.new_run_form.as_mut() {
+                        f.offer = id;
+                    }
+                    cx.notify();
+                },
+            ),
             Load::Failed(e) => {
                 let id = conn.id.clone();
                 let retry = self

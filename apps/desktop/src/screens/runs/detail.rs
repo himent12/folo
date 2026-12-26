@@ -2,18 +2,17 @@
 
 use std::sync::Arc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
 use super::{
-    delta_color, duration_of, flex_panel, fmt_optimizer_name, head_label, hstack, mono_sm, mosaic_label,
-    precision_label, tnum_sm, two_col, vstack,
+    delta_color, duration_of, flex_panel, fmt_optimizer_name, head_label, mono_sm, mosaic_label,
+    precision_label, tnum_sm, two_col,
 };
 use crate::api::{Head, QueueAction, Run, RunExt, RunStatus, time};
 use crate::app::{DeleteTarget, FoloApp, Route};
 use crate::charts::sparkline;
 use crate::controls::Btn;
-use crate::screens::{detail_header, loading_rows, page_header};
+use crate::screens::{detail_header, loading_rows};
 use crate::store::Load;
 use crate::theme::{Theme, radius, theme, ty};
 use crate::ui::*;
@@ -69,23 +68,18 @@ impl FoloApp {
     pub fn run_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let Some(r) = self.store.run(id).cloned() else {
-            let header = page_header(&t, "Run", "", vec![]);
-            let body = if self.store.runs.is_loading() {
-                panel(&t).child(loading_rows(&t, "run", 6)).into_any_element()
-            } else if let Some(e) = self.store.runs.error().cloned() {
-                self.error_panel(&e, "run-retry", window, cx)
-            } else {
-                panel(&t)
-                    .child(empty_state(
-                        &t,
-                        "icons/circle-alert.svg",
-                        "Run not found",
-                        "It may have been deleted.",
-                        Tone::Neutral,
-                    ))
-                    .into_any_element()
-            };
-            return self.page_frame(&t, header, body, cx);
+            let err = self.store.runs.error().cloned();
+            return self.detail_missing_page(
+                &t,
+                "Run",
+                err.as_ref(),
+                self.store.runs.is_loading(),
+                "run-retry",
+                ("run", 6),
+                "Run not found",
+                window,
+                cx,
+            );
         };
         self.ensure_run_data(id, cx);
         self.ensure_logs(id, cx);
@@ -406,7 +400,7 @@ impl FoloApp {
                             )
                             .children(details),
                     )
-                    .child_if(oom, || text(ty::SM, t.text_secondary).child(hint.clone()))
+                    .child_if(oom, || sm(t.text_secondary, hint.clone()))
                     .when(!oom || expanded, |d| {
                         d.child_some(r.error.as_ref(), |msg| {
                             div()
@@ -416,7 +410,7 @@ impl FoloApp {
                                 .child(msg.clone())
                         })
                     })
-                    .child_if(!oom, || text(ty::SM, t.text_secondary).child(hint)),
+                    .child_if(!oom, || sm(t.text_secondary, hint)),
             )
             .into_any_element()
     }
@@ -608,8 +602,8 @@ impl FoloApp {
                     if let Some(arch) = crate::arch::ModelArch::from_cli_argv(&c.argv) {
                         this.store.note_run_arch(&rid, arch);
                     }
-                    cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(c.cli.clone()));
-                    this.toast(
+                    this.copy_toast(
+                        c.cli,
                         Tone::Neutral,
                         "Copied the training command",
                         Some("Paste it in a terminal on the server's machine.".into()),
@@ -711,10 +705,9 @@ fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: Strin
         .pad_xy(16., 14.)
         .pair(
             icon(icon_path, 18., t.text_secondary),
-            vstack(2.).grow().pair(
-                text(ty::BASE, t.text_primary).med().child(title),
-                text(ty::SM, t.text_secondary).child(detail),
-            ),
+            vstack(2.)
+                .grow()
+                .pair(text(ty::BASE, t.text_primary).med().child(title), sm(t.text_secondary, detail)),
         )
         .into_any_element()
 }

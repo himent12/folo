@@ -5,20 +5,17 @@ mod rows;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::Focusable;
 
 use self::rows::{FormattedLog, LOG_LINE, LogViewState, VirtualLogRows};
-use super::{flex_panel, hbetween, hover_bg, hstack, hwrap, nbsp_count, scroll_key_offset, wrap_sm};
+use super::{flex_panel, hover_bg, nbsp_count, scroll_key_offset, wrap_sm};
 use crate::api::{LogLevel, LogLine, Run, RunStatus, time};
 use crate::app::{FoloApp, LogFilter};
 use crate::controls::Btn;
 use crate::screens::loading_rows;
 use crate::store::Load;
-use crate::theme::{radius, theme, ty};
+use crate::theme::{radius, theme};
 use crate::ui::*;
 
 pub(crate) const LOG_DISPLAY_CAP: usize = 300;
@@ -228,7 +225,7 @@ impl FoloApp {
                             .child(if shown.is_empty() {
                                 hwrap(10.)
                                     .pad_xy(16., 4.)
-                                    .child(text(ty::SM, t.text_tertiary).child(empty_msg))
+                                    .child(sm(t.text_tertiary, empty_msg))
                                     .children(clear_btn)
                                     .into_any_element()
                             } else {
@@ -290,11 +287,11 @@ impl FoloApp {
         } else if at_bottom {
             hstack(6.)
                 .child(dot(t.accent_fill(), 6., true, "log-live"))
-                .child(text(ty::SM, t.text_tertiary).child("Following"))
+                .child(sm(t.text_tertiary, "Following"))
                 .into_any_element()
         } else {
             let el = hover_bg(&t, hstack(4.).id("log-resume").px(px(6.)).h(px(20.)).rounded(px(radius::SM)))
-                .child(text(ty::SM, t.text_secondary).child("Resume following"))
+                .child(sm(t.text_secondary, "Resume following"))
                 .child(icon("icons/chevron-down.svg", 12., t.text_secondary));
             self.kit(window, cx)
                 .bind_sm(el, "log-resume", |this, _, cx| {
@@ -334,13 +331,12 @@ impl FoloApp {
             return;
         }
         let shown: Vec<&LogLine> = indices.iter().map(|&i| &hist.lines[i]).collect();
-        cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(format_log_lines(&shown)));
         let label = if filtered {
             counted(shown.len() as u64, "matching log line", "matching log lines")
         } else {
             counted(shown.len() as u64, "log line", "log lines")
         };
-        self.toast(Tone::Neutral, format!("Copied {label}"), None, cx);
+        self.copy_toast(format_log_lines(&shown), Tone::Neutral, format!("Copied {label}"), None, cx);
     }
 }
 

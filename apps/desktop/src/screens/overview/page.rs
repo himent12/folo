@@ -1,9 +1,8 @@
 //! The Overview page's layout, and its hero chart's height.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
-use super::{row, vstack, w_fix};
+use super::row;
 use crate::api::RunStatus;
 use crate::app::FoloApp;
 use crate::controls::Btn;

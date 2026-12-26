@@ -9,19 +9,16 @@ mod tests;
 
 use std::rc::Rc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{arch_badge, col, fmt_pair, panel_col, row, row_rule, sm, sm_tnum, sm_wrap, wrap_row};
+use super::{arch_badge, col, fmt_pair, panel_col, row, row_rule, wrap_row};
 use crate::api::{Head, Model};
-use crate::app::{FoloApp, Route, act, export_default_dir, picked_save};
+use crate::app::{FoloApp, Route};
 use crate::arch::ModelArch;
 use crate::controls::Btn;
-use crate::screens::playground::write_export_bytes;
+use crate::screens::kit::{compare_make_baseline, loading_panel};
 use crate::screens::{loading_rows, page_header};
-use crate::theme::{Theme, radius, theme, ty};
+use crate::theme::{Theme, radius, theme};
 use crate::ui::*;
 pub(crate) use evaluation::ModelCompareState;
 use table::Comparison;
@@ -52,7 +49,7 @@ fn disambiguate(chosen: &mut [Model], all: &[Model]) {
 }
 
 fn missing_delta(t: &Theme, slot: usize) -> Option<Div> {
-    (slot > 0).then(|| text(ty::XS, t.text_tertiary).w_fix(46.).text_right().child("—"))
+    (slot > 0).then(|| xs(t.text_tertiary, "—").w_fix(46.).text_right())
 }
 
 fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div {
@@ -64,11 +61,9 @@ fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div {
     } else {
         t.danger_text
     };
-    text(ty::XS, ink).tnum().w_fix(46.).text_right().child(if decimals == 2 {
-        fmt_signed_delta2(d)
-    } else {
-        fmt_signed_delta(d)
-    })
+    xs_tnum(ink, if decimals == 2 { fmt_signed_delta2(d) } else { fmt_signed_delta(d) })
+        .w_fix(46.)
+        .text_right()
 }
 
 // Keep enough room for the score and signed difference on a four-model laptop view.
@@ -132,9 +127,7 @@ impl FoloApp {
     }
 
     pub fn model_compare_make_baseline(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(pos) = self.model_compare.ids.iter().position(|x| x == id) {
-            let item = self.model_compare.ids.remove(pos);
-            self.model_compare.ids.insert(0, item);
+        if compare_make_baseline(&mut self.model_compare.ids, id) {
             cx.notify();
         }
     }
@@ -172,58 +165,26 @@ impl FoloApp {
         if save {
             let (kind, ext) = if md { ("Markdown", "md") } else { ("CSV", "csv") };
             let filename = model_compare_filename(&m_refs, ext);
-            self.save_model_compare_file(kind, filename, content.into_bytes(), cx);
+            self.save_text_export(
+                Ok((content, filename, String::new())),
+                format!("Saved comparison {kind}"),
+                format!("Couldn't save comparison {kind}"),
+                cx,
+            );
         } else {
-            cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(content));
             let (title, detail) = if md {
                 ("Copied comparison Markdown", "compared with GFM summary & per-class AP tables.")
             } else {
                 ("Copied comparison CSV", "compared with summary & per-class AP deltas.")
             };
-            self.toast(
+            self.copy_toast(
+                content,
                 Tone::Success,
                 title,
                 Some(format!("{} {detail}", plural(inp.models.len(), "model")).into()),
                 cx,
             );
         }
-    }
-
-    fn save_model_compare_file(
-        &mut self,
-        kind: &'static str,
-        filename: String,
-        bytes: Vec<u8>,
-        cx: &mut Context<Self>,
-    ) {
-        let rx = cx.prompt_for_new_path(&export_default_dir(), Some(&filename));
-        cx.spawn(async move |this, cx| {
-            let Some(path) = picked_save(&this, rx.await, cx) else { return };
-            let written = cx
-                .background_executor()
-                .spawn(async move { write_export_bytes(&path, &bytes).map(|()| path) })
-                .await;
-            this.update(cx, |this, cx| match written {
-                Ok(saved) => {
-                    let reveal = saved.clone();
-                    this.toast_with(
-                        Tone::Success,
-                        format!("Saved comparison {kind}"),
-                        Some(saved.display().to_string().into()),
-                        Some(("Show in folder".into(), act(move |_, _, cx| cx.reveal_path(&reveal)))),
-                        cx,
-                    );
-                }
-                Err(e) => this.toast(
-                    Tone::Danger,
-                    format!("Couldn't save comparison {kind}"),
-                    Some(e.to_string().into()),
-                    cx,
-                ),
-            })
-            .ok();
-        })
-        .detach();
     }
 
     fn comparison_context_settled(&self) -> bool {
@@ -237,9 +198,7 @@ impl FoloApp {
         let all_models = self.store.models.ready().filter(|_| self.comparison_context_settled()).cloned();
         let back_btn = self
             .kit(window, cx)
-            .sec("model-cmp-back", "All models", "icons/arrow-left.svg", |t, w, cx| {
-                t.navigate(Route::Models, w, cx)
-            })
+            .nav_sec("model-cmp-back", "All models", "icons/arrow-left.svg", Route::Models)
             .into_any_element();
 
         let Some(all) = all_models else {
@@ -260,7 +219,7 @@ impl FoloApp {
                 );
                 return self.page_frame(&t, header, err, cx);
             }
-            return self.page_frame(&t, header, panel(&t).child(loading_rows(&t, "model-cmp", 4)), cx);
+            return self.page_frame(&t, header, loading_panel(&t, "model-cmp", 4), cx);
         };
 
         if let Some(ids) = self.model_compare.from_filter.take() {

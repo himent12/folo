@@ -1,10 +1,9 @@
 //! Settings › Appearance (design/THEMES.md, Choosing a theme): mode, per-mode themes, custom
 //! themes folder with Reload, and Reduce motion.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
-use super::{SelOpts, col, help_rich, hstack, panel_col, settings_row, sm, vstack};
+use super::{SelOpts, col, help_rich, panel_col, settings_row};
 use crate::app::FoloApp;
 use crate::theme::{Mode, ModePref, radius, theme, ty};
 use crate::ui::*;

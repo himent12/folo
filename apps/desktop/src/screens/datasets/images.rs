@@ -3,13 +3,10 @@
 
 use std::sync::Arc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, uniform_list,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{Bounds, FocusHandle, KeyDownEvent, Point, canvas, uniform_list};
 
-use super::{col, hstack, row, sm, sm_tnum, tip0, w_fix};
+use super::{col, row};
 use crate::api::{Dataset, ImageInfo, Split, SplitsExt};
 use crate::app::{FoloApp, act};
 use crate::theme::{radius, size as tsize, theme};
@@ -222,10 +219,7 @@ impl FoloApp {
                 .tooltip(tip0("Reset split, class, search and sort"))
                 .into_any_element()
             });
-            let boxes_switch = ui.switch("ds-boxes", boxes_on, |this, _, cx| {
-                this.ds_boxes = !this.ds_boxes;
-                cx.notify();
-            });
+            let boxes_switch = ui.toggle_switch("ds-boxes", boxes_on, |this| &mut this.ds_boxes);
             let size_seg = ui
                 .seg("ds-size", &["S", "M", "L"], size_at, |this, i, cx| {
                     this.ds_tile = TILE_SIZES[i.min(2)];

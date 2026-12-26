@@ -3,17 +3,14 @@
 use std::rc::Rc;
 
 use crate::api::{Label, RunStatus, SplitsExt};
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{KeyDownEvent, MouseMoveEvent};
 
 use crate::app::{Action, FoloApp, PaletteRow, PaletteTarget, Route, act};
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 
-use super::{fill_layer, hstack, overlay_panel};
+use super::{fill_layer, overlay_panel};
 
 enum Target {
     Command(Action),
@@ -547,10 +544,7 @@ impl FoloApp {
                             .child(it.title),
                     )
                     .child(
-                        text(ty::SM, if on { t.text_secondary } else { t.text_tertiary })
-                            .grow()
-                            .ellipsis()
-                            .child(it.detail),
+                        sm(if on { t.text_secondary } else { t.text_tertiary }, it.detail).grow().ellipsis(),
                     )
                     .child_if(!it.keys.is_empty(), || shortcut(&t, it.keys))
                     .child_if(on && it.keys.is_empty(), || {
@@ -559,9 +553,13 @@ impl FoloApp {
             );
         }
         if n == 0 {
-            list = list.child(div().p(px(24.)).flex().justify_center().child(
-                text(ty::SM, t.text_tertiary).child("No matches. Try a run, model, dataset or benchmark."),
-            ));
+            list = list.child(
+                div()
+                    .p(px(24.))
+                    .flex()
+                    .justify_center()
+                    .child(sm(t.text_tertiary, "No matches. Try a run, model, dataset or benchmark.")),
+            );
         }
         if let Some(prev) = selection_moved
             && let Some(&ix) = row_child.get(selected)
@@ -571,9 +569,7 @@ impl FoloApp {
         }
         let row_child = Rc::new(row_child);
         let (rc_home, rc_end) = (row_child.clone(), row_child.clone());
-        let hint = |keys: AnyElement, what: &'static str| {
-            hstack(6.).pair(keys, text(ty::SM, t.text_tertiary).child(what))
-        };
+        let hint = |keys: AnyElement, what: &'static str| hstack(6.).pair(keys, sm(t.text_tertiary, what));
         let panel_el =
             div().id("palette").absolute().top(px(88.)).left_0().right_0().flex().justify_center().child(
                 overlay_panel(&t, "palette-box")
@@ -657,11 +653,14 @@ impl FoloApp {
                             .child(hint(shortcut(&t, &["↑", "↓"]).into_any_element(), "navigate"))
                             .child(hint(kbd(&t, "Enter").into_any_element(), "open"))
                             .child(div().flex_1())
-                            .child(text(ty::SM, t.text_tertiary).tnum().child(if searching {
-                                counted(n as u64, "result", "results")
-                            } else {
-                                counted(n as u64, "item", "items")
-                            })),
+                            .child(sm_tnum(
+                                t.text_tertiary,
+                                if searching {
+                                    counted(n as u64, "result", "results")
+                                } else {
+                                    counted(n as u64, "item", "items")
+                                },
+                            )),
                     ),
             );
         fill_layer()

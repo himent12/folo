@@ -467,13 +467,7 @@ fn benchmark_entry_images_error_analysis_and_system_unreachable_recovery() {
         mode: Arc<AtomicU8>,
     }
     impl Backend for ToggleSystemBackend {
-        delegate_backend_core! {
-            fn export_model(&self, id: &str, fmt: &str) -> ApiResult<ExportResult>;
-            fn benches(&self) -> ApiResult<Vec<Bench>>;
-            fn bench_catalog(&self) -> ApiResult<BenchCatalog>;
-            fn bench_entries(&self, b: &str) -> ApiResult<Vec<BenchEntry>>;
-            fn bench_loops(&self, b: &str) -> ApiResult<Vec<BenchLoop>>;
-        }
+        delegate_backend_core!(@export @bench);
 
         fn health(&self) -> ApiResult<Health> {
             match self.mode.load(Ordering::Relaxed) {

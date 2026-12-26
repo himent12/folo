@@ -1,12 +1,8 @@
 //! The Recent runs and Best models tables.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{col, hstack, ov_panel, ov_table_head, ov_table_row, sm, sm_tnum, tip0, vstack, w_fix};
+use super::{col, ov_panel, ov_table_head, ov_table_row};
 use crate::api::{Run, time};
 use crate::app::{FoloApp, Route};
 use crate::screens::{loading_rows, th};

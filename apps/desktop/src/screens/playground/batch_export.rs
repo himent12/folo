@@ -88,13 +88,8 @@ pub fn batch_detections_json(
         mode: &'static str,
         model: &'a str,
         model_id: &'a str,
-        conf: f32,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        per_class_conf: Option<&'a BTreeMap<u32, f32>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        iou: Option<f32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        class_filter: Option<u32>,
+        #[serde(flatten)]
+        filter: super::PlayExportFilter<'a>,
         total_images: usize,
         exported_images: usize,
         total_detections: usize,
@@ -105,16 +100,13 @@ pub fn batch_detections_json(
     let truncated = entries.iter().filter(|e| e.truncated).count();
     let effective = entries.first().and_then(|e| e.effective);
     Ok(serde_json::to_string_pretty(&BatchExport {
-        truncated_images: (truncated > 0).then_some(truncated),
         inference,
         effective,
         mode: "batch",
         model,
         model_id,
-        conf,
-        per_class_conf: per_class_conf.filter(|m| !m.is_empty()),
-        iou,
-        class_filter,
+        filter: super::PlayExportFilter::new(conf, per_class_conf, iou, class_filter),
+        truncated_images: (truncated > 0).then_some(truncated),
         total_images,
         exported_images: entries.len(),
         total_detections: entries.iter().map(|e| e.detection_count).sum(),

@@ -3,11 +3,8 @@
 
 use std::sync::Arc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AccessibleRole, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, RenderImage,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{AccessibleRole, RenderImage};
 
 use super::compare::{
     CompareClassFilter, CompareClassStatus, CompareSideTab, CompareSummary, format_latency_comparison,
@@ -15,15 +12,14 @@ use super::compare::{
 };
 use super::stage::CanvasPaneArgs;
 use super::{
-    between, card_box, col, err_panel, label_med, muted_wrap, right_tnum, row, rule_v, section_bar,
-    stage_frame, surface, tnum_sm, toolbar_bar, wrap_row,
+    between, card_box, col, err_panel, label_med, right_tnum, row, rule_v, section_bar, stage_frame, surface,
+    tnum_sm, toolbar_bar, wrap_row,
 };
 use crate::api::{Model, PredictResponse};
 use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::screens::{loading_rows, th};
 use crate::store::Load;
-use crate::theme::{Theme, radius, theme, ty};
+use crate::theme::{Theme, radius, theme};
 use crate::ui::*;
 use crate::viz::{DrawBox, Fit};
 
@@ -86,7 +82,7 @@ fn class_delta_row(
         .h(px(h))
         .when(px_val > 0., |d| d.px(px(px_val)))
         .child(class_swatch(t, r.color_class, 8.))
-        .child(text(ty::SM, t.text_primary).grow().ellipsis().child(r.name.clone()))
+        .child(sm(t.text_primary, r.name.clone()).grow().ellipsis())
         .children(pill)
         .child(right_tnum(t.text_secondary, cols[0], fmt_opt_count(r.count_a)))
         .child(right_tnum(t.text_secondary, cols[1], fmt_opt_count(r.count_b)))
@@ -207,9 +203,9 @@ impl FoloApp {
                     .min_w_0()
                     .flex_shrink()
                     .tooltip(crate::controls::tip(format!("{name} · {size_text}"), None))
-                    .child(text(ty::SM, t.text_primary).mono().min_w_0().ellipsis().child(file)),
+                    .child(sm(t.text_primary, file).mono().min_w_0().ellipsis()),
             )
-            .child_if(stage_w >= 460., || text(ty::SM, t.text_tertiary).flex_none().tnum().child(size_text))
+            .child_if(stage_w >= 460., || sm_tnum(t.text_tertiary, size_text).flex_none())
             .child(div().grow_from(8.))
             .child_if(stage_w >= 540., || badge(&t, "Synced zoom", Tone::Neutral).flex_none())
             .pair(rule_v(&t), zoom_bar.flex_none());
@@ -310,7 +306,7 @@ impl FoloApp {
                 .h(px(28.))
                 .px(px(4.))
                 .flex_none()
-                .child(text(ty::SM, t.text_primary).med().child("Inspect"))
+                .child(sm(t.text_primary, "Inspect").med())
                 .child(icon("icons/chevron-right.svg", 12., t.text_secondary).flex_none())
                 .tooltip(crate::controls::tip(label, None));
             self.kit(window, cx)
@@ -332,8 +328,8 @@ impl FoloApp {
                 badge(t, side, tone).flex_none(),
                 col(0.)
                     .grow()
-                    .child(text(ty::SM, t.text_primary).med().ellipsis().child(model_name.to_string()))
-                    .child(text(ty::SM, detail_ink).tnum().ellipsis().child(readout)),
+                    .child(sm(t.text_primary, model_name.to_string()).med().ellipsis())
+                    .child(sm_tnum(detail_ink, readout).ellipsis()),
             )
             .children(inspect);
         let retry_overlay = state.error.map(|msg| {
@@ -348,7 +344,7 @@ impl FoloApp {
                 .right(px(8.))
                 .pad_xy(10., 6.)
                 .on_mouse_down(folo_ui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .pair(text(ty::SM, t.danger_text).grow().ellipsis().child(msg), retry)
+                .pair(sm(t.danger_text, msg).grow().ellipsis(), retry)
                 .into_any_element()
         });
         let (dim, bounds_cell) = if is_b {
@@ -407,10 +403,9 @@ impl FoloApp {
             |this, id, cx| this.pick_play_model_b(id, cx),
         );
         let same = self.play_model.is_some() && self.play_model == self.play_compare.model_b;
-        let swap = self.kit(window, cx).opt(
+        let swap = self.kit(window, cx).opt_sec(
             "play-swap-ab",
             "Swap A/B",
-            Btn::Secondary,
             "icons/git-compare-arrows.svg",
             same.then_some("Pick two different models to swap"),
             |a, _, cx| a.swap_play_models(cx),
@@ -500,10 +495,9 @@ impl FoloApp {
             between(6.).pad_xy(12., 6.).rule_b(t).bg(t.bg_inset).pair(
                 row(6.).grow().pair(
                     class_swatch(t, cid, 8.),
-                    text(ty::XS, t.text_secondary)
+                    xs(t.text_secondary, format!("Class filter: {cname} (A & B by name)"))
                         .min_w_0()
-                        .ellipsis()
-                        .child(format!("Class filter: {cname} (A & B by name)")),
+                        .ellipsis(),
                 ),
                 clear,
             )
@@ -542,11 +536,7 @@ impl FoloApp {
         };
         div()
             .col()
-            .child(
-                panel_header(t, "Compare A/B")
-                    .h(px(32.))
-                    .child(text(ty::SM, t.text_tertiary).tnum().child(hdr)),
-            )
+            .child(panel_header(t, "Compare A/B").h(px(32.)).child(sm_tnum(t.text_tertiary, hdr)))
             .children(class_scope_bar)
             .child(div().pad_xy(12., 8.).child(tabs))
             .child(body)
@@ -638,7 +628,7 @@ impl FoloApp {
                         .track_focus(&fh)
                         .tooltip(crate::controls::tip("Waiting for both models…", None))
                         .child_if(ring, || crate::app::focus_ring(t, radius::FULL))
-                        .child(text(ty::SM, ink).whitespace_nowrap().child(format!("{name} —")))
+                        .child(sm(ink, format!("{name} —")).nw())
                         .into_any_element()
                 }
             });
@@ -672,9 +662,7 @@ impl FoloApp {
                     .pad(10.)
                     .rounded(px(radius::MD))
                     .bg(t.danger_muted)
-                    .child(
-                        text(ty::SM, t.danger_text).whitespace_normal().child(format!("Model {side}: {msg}")),
-                    )
+                    .child(sm_wrap(t.danger_text, format!("Model {side}: {msg}")))
                     .child(btn)
                     .into_any_element(),
             )

@@ -1,14 +1,11 @@
 //! Right rail of the Agent Labeling job screen: agent/model/effort selection, live run progress,
 //! last run outcome & token usage, job classes/instructions, and live job logs.
 
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::{
-    class_pill, field_xs, format_usage, hstack, panel_col, run_agent_summary, sm, sm_tnum, unlabeled_count,
-    vstack, xs, xs_tnum,
+    agent_unavailable_reason, class_pill, field_xs, format_usage, panel_col, run_agent_summary,
+    unlabeled_count,
 };
 use crate::api::*;
 use crate::app::FoloApp;
@@ -96,17 +93,10 @@ impl FoloApp {
             let to_label = unlabeled_count(job);
             let scope =
                 if to_label == 0 && job.counts.images > 0 { LabelScope::All } else { self.label.scope };
-            let why_disabled = if job.counts.images == 0 {
-                Some("Add images to this job first")
-            } else if agents.is_none() {
-                Some("Checking installed agents…")
-            } else if !selected_agent.is_some_and(|a| a.available) {
-                Some("Install Claude Code, Codex, or Antigravity on the server")
-            } else if self.label.starting {
-                Some("Starting agent run…")
-            } else {
-                None
-            };
+            let why_disabled = (job.counts.images == 0)
+                .then_some("Add images to this job first")
+                .or_else(|| agent_unavailable_reason(agents, selected_agent, "Checking installed agents…"))
+                .or(self.label.starting.then_some("Starting agent run…"));
             let start_label: SharedString = if self.label.starting {
                 "Starting…".into()
             } else if scope == LabelScope::All {

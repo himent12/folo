@@ -3,11 +3,7 @@
 
 use std::sync::Arc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::compare_data::{
     CompareMapMetric, CompareXAxis, HyperparamRow, LossSeriesCacheKey, RUN_COMPARE_MAX, best_map_winners,
@@ -16,13 +12,14 @@ use super::compare_data::{
 };
 use super::{
     LOSS_EMA, apply_loss_y, chart_card, delta_color, dot_px, duration_of, ell_sm, epoch_tick, hover_cb,
-    hstack, hwrap, pad_row, run_end, tnum_sm, vstack,
+    pad_row, run_end, tnum_sm,
 };
 use crate::api::{Run, time};
 use crate::app::{FoloApp, Route};
 use crate::charts::{LineChart, Series, line_chart};
 use crate::controls::tip;
-use crate::screens::{detail_header, loading_rows, page_header};
+use crate::screens::kit::{compare_make_baseline, compare_need_two, loading_panel};
+use crate::screens::{detail_header, page_header};
 use crate::theme::{Theme, alpha, radius, theme, ty};
 use crate::ui::*;
 
@@ -118,9 +115,7 @@ impl FoloApp {
     }
 
     pub fn run_compare_make_baseline(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(pos) = self.run_compare.ids.iter().position(|x| x == id) {
-            let item = self.run_compare.ids.remove(pos);
-            self.run_compare.ids.insert(0, item);
+        if compare_make_baseline(&mut self.run_compare.ids, id) {
             cx.notify();
         }
     }
@@ -129,9 +124,7 @@ impl FoloApp {
         let t = theme(cx);
         let back = self
             .kit(window, cx)
-            .sec("run-cmp-back", "All runs", "icons/arrow-left.svg", |this, w, cx| {
-                this.navigate(Route::Runs, w, cx)
-            })
+            .nav_sec("run-cmp-back", "All runs", "icons/arrow-left.svg", Route::Runs)
             .into_any_element();
 
         if let Some(e) = self.store.runs.error().cloned() {
@@ -144,8 +137,12 @@ impl FoloApp {
             );
         }
         let Some(all_runs) = self.store.runs.ready().cloned() else {
-            let body = panel(&t).child(loading_rows(&t, "run-cmp", 6)).into_any_element();
-            return self.page_frame(&t, page_header(&t, "Compare runs", "Loading…", vec![back]), body, cx);
+            return self.page_frame(
+                &t,
+                page_header(&t, "Compare runs", "Loading…", vec![back]),
+                loading_panel(&t, "run-cmp", 6),
+                cx,
+            );
         };
 
         let mut reconciled = reconcile_compare_runs(&self.run_compare.ids, &all_runs);
@@ -197,11 +194,11 @@ impl FoloApp {
             detail_header(&t, text(ty::X2XL, t.text_primary).child("Compare runs"), subtitle, actions);
         let chips_bar = self.run_compare_chips(&t, &chosen, &candidates, window, cx);
         if chosen.len() < 2 {
-            let back_btn = self.kit(window, cx).sec(
+            let back_btn = self.kit(window, cx).nav_sec(
                 "run-cmp-empty-back",
                 "Back to Runs",
                 "icons/arrow-left.svg",
-                |this, w, cx| this.navigate(Route::Runs, w, cx),
+                Route::Runs,
             );
             let title = if chosen.is_empty() {
                 "Pick two to four runs to compare"
@@ -213,14 +210,7 @@ impl FoloApp {
             } else {
                 "Choose another run from the picker above, or select runs on the Runs page."
             };
-            let body = vstack(16.).pair(
-                chips_bar,
-                panel(&t).child(
-                    empty_state(&t, "icons/git-compare-arrows.svg", title, desc, Tone::Neutral)
-                        .child(back_btn),
-                ),
-            );
-            return self.page_frame(&t, header, body, cx);
+            return self.page_frame(&t, header, compare_need_two(&t, chips_bar, title, desc, back_btn), cx);
         }
 
         for r in &chosen {
@@ -230,9 +220,7 @@ impl FoloApp {
             panel(&t).bg(t.warning_muted).border_color(t.warning_solid).child(
                 hstack(8.).pad_xy(16., 10.).pair(
                     icon("icons/triangle-alert.svg", 15., t.warning_text),
-                    text(ty::SM, t.warning_text).whitespace_normal().child(
-                        "Different datasets — mAP and loss values are only directly comparable on the same dataset.",
-                    ),
+                    sm_wrap(t.warning_text, "Different datasets — mAP and loss values are only directly comparable on the same dataset.",),
                 ),
             )
         });
@@ -257,12 +245,12 @@ impl FoloApp {
         let mut ui = self.kit(window, cx);
         for (slot, r) in chosen.iter().enumerate() {
             let (is_base, is_focused) = (slot == 0, pinned.as_deref() == Some(r.id.as_str()));
-            let (rid_open, rid_rm, rid_pin) = (r.id.clone(), r.id.clone(), r.id.clone());
-            let open_btn = ui.ico(
+            let (rid_rm, rid_pin) = (r.id.clone(), r.id.clone());
+            let open_btn = ui.nav_ico(
                 &format!("run-cmp-open-{}", r.id),
                 "icons/arrow-up-right.svg",
                 "Open run",
-                move |this, w, cx| this.navigate(Route::Run(rid_open.clone()), w, cx),
+                Route::Run(r.id.clone()),
             );
             let rm_btn = ui.ico(
                 &format!("run-cmp-rm-{}", r.id),
@@ -282,7 +270,7 @@ impl FoloApp {
                 Some(b) => d
                     .tooltip(tip(format!("Best mAP50-95: {} at epoch {}", f3(b.map50_95), b.epoch), None))
                     .child(tnum_sm(t.text_secondary, format!("best {}", f3(b.map50_95))).whitespace_nowrap()),
-                None => d.child(text(ty::SM, t.text_tertiary).whitespace_nowrap().child("–")),
+                None => d.child(sm(t.text_tertiary, "–").nw()),
             });
             bar = bar.child(
                 hstack(8.)
@@ -293,9 +281,7 @@ impl FoloApp {
                         radius::MD,
                     )
                     .child(slot_swatch(&t, self.run_compare.styles.slot(&r.id)))
-                    .child(
-                        text(ty::SM, t.text_primary).med().max_w(px(180.)).ellipsis().child(r.name.clone()),
-                    )
+                    .child(sm(t.text_primary, r.name.clone()).med().max_w(px(180.)).ellipsis())
                     .child(best_el)
                     .child_if(is_base, || badge(&t, "baseline", Tone::Accent))
                     .child(hstack(2.).child(pin_btn).child(open_btn).child(rm_btn)),
@@ -314,16 +300,13 @@ impl FoloApp {
                     (c.name.clone().into(), Some(detail.into()))
                 })
                 .collect();
-            let adder = self.kit(window, cx).select(
+            let adder = self.kit(window, cx).select_id(
                 "run-cmp-add",
                 "Add run…".into(),
+                cand_ids,
                 options,
                 candidates.len(),
-                move |this, i, cx| {
-                    if let Some(rid) = cand_ids.get(i).cloned() {
-                        this.run_compare_add(rid, cx);
-                    }
-                },
+                FoloApp::run_compare_add,
             );
             bar = bar.child(div().w(px(210.)).child(adder));
         }
@@ -357,9 +340,10 @@ impl FoloApp {
                 div().row_between(12.).pair(
                     hstack(8.).min_w_0().pair(
                         icon("icons/circle-alert.svg", 14., t.danger_text),
-                        text(ty::SM, t.danger_text)
-                            .whitespace_normal()
-                            .child(format!("Could not load metrics for {}: {}", r.name, err.message)),
+                        sm_wrap(
+                            t.danger_text,
+                            format!("Could not load metrics for {}: {}", r.name, err.message),
+                        ),
                     ),
                     retry,
                 )
@@ -500,12 +484,12 @@ impl FoloApp {
         let make_legend = |hv: Option<f32>, has_data: bool, vals: Vec<Option<String>>| {
             hwrap(12.)
                 .child_some(compare_legend_scope(hv, has_data), |scope| {
-                    fixed_cell(44., text(ty::XS, t.text_tertiary).whitespace_nowrap().child(scope))
+                    fixed_cell(44., xs(t.text_tertiary, scope).nw())
                 })
                 .children(chosen.iter().zip(vals).map(|(r, val)| {
                     hstack(5.)
                         .child(slot_swatch(&t, self.run_compare.styles.slot(&r.id)))
-                        .child(text(ty::SM, t.text_secondary).whitespace_nowrap().child(r.name.clone()))
+                        .child(sm(t.text_secondary, r.name.clone()).nw())
                         .child_some(val, |v| sci(ty::SM, t.text_primary, v))
                 }))
         };
@@ -583,8 +567,8 @@ impl FoloApp {
                     .min_h(px(40.))
                     .pad_xy(16., 6.)
                     .rule_b(&t)
-                    .pair(text(ty::SM, t.text_primary).med().child(title.to_string()), controls);
-                let foot = loading.then(|| text(ty::XS, t.text_tertiary).child("Loading run metrics…"));
+                    .pair(sm(t.text_primary, title.to_string()).med(), controls);
+                let foot = loading.then(|| xs(t.text_tertiary, "Loading run metrics…"));
                 chart_card(&t, head, div().px(px(16.)).pt(px(8.)).child(leg), plot, 8., foot)
             };
         let map_card = cmp_card(
@@ -632,7 +616,7 @@ impl FoloApp {
                     div()
                         .h(px(crate::theme::size::CONTROL_MD))
                         .row()
-                        .child(text(ty::SM, t.accent_text).child("Baseline"))
+                        .child(sm(t.accent_text, "Baseline"))
                         .into_any_element()
                 } else {
                     let rid = r.id.clone();
@@ -672,7 +656,7 @@ impl FoloApp {
         };
         let winners = best_map_winners(chosen);
         let base_best = chosen.first().and_then(|r| r.best.as_ref().map(|b| b.map50_95));
-        let dash = || text(ty::SM, t.text_tertiary).child("–").into_any_element();
+        let dash = || sm(t.text_tertiary, "–").into_any_element();
         let map_cells =
             |f: &dyn Fn(usize, &Run) -> AnyElement| chosen.iter().enumerate().map(|(i, r)| f(i, r)).collect();
 
@@ -685,7 +669,7 @@ impl FoloApp {
                 let delta = (i > 0 && same_ds)
                     .then(|| base_best.map(|bv| score_delta(b.map50_95 - bv)))
                     .flatten()
-                    .map(|(s, dir)| text(ty::XS, delta_color(&t, dir)).tnum().child(s));
+                    .map(|(s, dir)| xs_tnum(delta_color(&t, dir), s));
                 let best_badge = winners[i].then(|| {
                     let tip_text = if same_ds {
                         format!("Highest mAP50-95 among compared runs ({})", f3(b.map50_95))
@@ -707,9 +691,7 @@ impl FoloApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(f3(b.map50_95)),
                         ),
-                        hstack(6.)
-                            .children(delta)
-                            .child(text(ty::XS, t.text_tertiary).tnum().child(format!("ep {}", b.epoch))),
+                        hstack(6.).children(delta).child(xs_tnum(t.text_tertiary, format!("ep {}", b.epoch))),
                     )
                     .into_any_element()
             }
@@ -807,10 +789,7 @@ impl FoloApp {
         );
         panel(&t)
             .overflow_hidden()
-            .child(
-                panel_header(&t, "Hyperparameters & results")
-                    .child(text(ty::SM, t.text_tertiary).child(diff_summary)),
-            )
+            .child(panel_header(&t, "Hyperparameters & results").child(sm(t.text_tertiary, diff_summary)))
             .child(head)
             .child(rows)
             .into_any_element()

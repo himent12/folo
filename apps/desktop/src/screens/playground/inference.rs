@@ -3,17 +3,15 @@
 
 use std::collections::BTreeMap;
 
-use folo_ui::{
-    AccessibleRole, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Styled, Window, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::AccessibleRole;
 use folo_vision::{PredictOptions, TileConfig, TtaConfig};
 
-use super::{between, col, hover_bg, label_med, muted_wrap, row};
+use super::{between, col, hover_bg, label_med, row};
 use crate::api::ScoredBox;
 use crate::app::FoloApp;
 use crate::screens::bench::box_iou;
-use crate::theme::{theme, ty};
+use crate::theme::theme;
 use crate::ui::*;
 
 /// Match Studio's enhanced candidate pool. Fusion uses even the low-confidence boxes.
@@ -184,23 +182,34 @@ impl FoloApp {
         !self.store.api.local_inference() || self.store.health.ready().is_some_and(|h| h.mock)
     }
 
+    pub(super) fn play_server_feature_unavailable(
+        &self,
+        supported: bool,
+        err_msg: &'static str,
+        checking_msg: &'static str,
+        unsupported_msg: &'static str,
+    ) -> Option<&'static str> {
+        if self.store.health.ready().is_none() {
+            Some(if self.store.health.error().is_some() { err_msg } else { checking_msg })
+        } else if supported {
+            None
+        } else if self.store.system.needs_fetch() || self.store.system.is_loading() {
+            Some(checking_msg)
+        } else {
+            Some(unsupported_msg)
+        }
+    }
+
     pub(crate) fn play_inference_unavailable(&self) -> Option<&'static str> {
         if self.simulated_predictions() {
             Some("Demo uses single-pass detections. Connect to a live server for SAHI and TTA.")
         } else if self.play_target.is_some() {
             None
-        } else if self.store.health.ready().is_none() {
-            Some(if self.store.health.error().is_some() {
-                "Cannot confirm server support for SAHI or TTA. Check the connection."
-            } else {
-                "Checking server support for SAHI and TTA…"
-            })
-        } else if self.store.supports_predict_options() {
-            None
-        } else if self.store.system.needs_fetch() || self.store.system.is_loading() {
-            Some("Checking server support for SAHI and TTA…")
         } else {
-            Some(
+            self.play_server_feature_unavailable(
+                self.store.supports_predict_options(),
+                "Cannot confirm server support for SAHI or TTA. Check the connection.",
+                "Checking server support for SAHI and TTA…",
                 "This server does not advertise SAHI or TTA. Choose Local CPU or GPU, or upgrade folo serve.",
             )
         }
@@ -274,10 +283,7 @@ impl FoloApp {
             ))
             .child(label_med(&t, "Inference"))
             .child(folo_ui::div().flex_1())
-            .child(
-                text(ty::SM, if opts.mode == Mode::Standard { t.text_tertiary } else { t.accent_text })
-                    .child(summary),
-            );
+            .child(sm(if opts.mode == Mode::Standard { t.text_tertiary } else { t.accent_text }, summary));
         let toggle = self.kit(window, cx).bind_sm(header, "play-inference", |app, _, cx| {
             app.play_inference.expanded = !app.play_inference.expanded;
             cx.notify();
@@ -413,9 +419,7 @@ mod tests {
 
     #[test]
     fn enhanced_modes_clear_standard_reports_and_block_profiling() {
-        use crate::api::http::HttpBackend;
         use crate::store::Load;
-        use std::sync::Arc;
 
         let mut h = AppHarness::on(Route::Playground);
         h.act_settle(|app, cx| {
@@ -424,24 +428,21 @@ mod tests {
         });
         h.upd_cx(|app, cx| {
             let report = app.play_profile.report.ready().unwrap().clone();
-            let original = app.store.api.clone();
-            app.store.api = Arc::new(HttpBackend::new("http://127.0.0.1:1"));
-            let mut health = app.store.health.ready().unwrap().clone();
-            health.mock = false;
-            app.store.health = Load::Ready(health);
-            app.play_target = Some(crate::local::Target::Cpu);
-            for mode in [Mode::Sahi, Mode::Tta] {
-                app.play_profile.report = Load::Ready(report.clone());
-                app.change_inference(|state| state.mode = mode, cx);
-                assert!(matches!(app.play_profile.report, Load::Idle));
-                assert!(app.play_profile_unavailable().unwrap().contains("Standard"));
-                app.run_play_profile(cx);
-                assert!(matches!(app.play_profile.report, Load::Idle));
-                app.change_inference(|state| state.mode = Mode::Standard, cx);
-                assert!(app.play_profile_unavailable().is_none());
-                assert!(matches!(app.play_profile.report, Load::Idle));
-            }
-            app.store.api = original;
+            super::super::test_util::with_http_api(app, cx, |app, health, _, cx| {
+                app.store.health = Load::Ready(health);
+                app.play_target = Some(crate::local::Target::Cpu);
+                for mode in [Mode::Sahi, Mode::Tta] {
+                    app.play_profile.report = Load::Ready(report.clone());
+                    app.change_inference(|state| state.mode = mode, cx);
+                    assert!(matches!(app.play_profile.report, Load::Idle));
+                    assert!(app.play_profile_unavailable().unwrap().contains("Standard"));
+                    app.run_play_profile(cx);
+                    assert!(matches!(app.play_profile.report, Load::Idle));
+                    app.change_inference(|state| state.mode = Mode::Standard, cx);
+                    assert!(app.play_profile_unavailable().is_none());
+                    assert!(matches!(app.play_profile.report, Load::Idle));
+                }
+            });
         });
     }
 
@@ -505,56 +506,49 @@ mod tests {
 
     #[test]
     fn server_health_can_enable_options_early_but_mock_and_capability_changes_clear_results() {
-        use crate::api::http::HttpBackend;
         use crate::store::Load;
-        use std::sync::Arc;
 
         let mut h = AppHarness::settled();
         h.upd_cx(|app, cx| {
             // Exercise the HTTP capabilities without starting a server or making predictions.
-            let original = app.store.api.clone();
-            let mut health = app.store.health.ready().unwrap().clone();
-            let system = app.store.system.ready().unwrap().clone();
-            app.store.api = Arc::new(HttpBackend::new("http://127.0.0.1:1"));
-            app.store.features.clear();
-            app.store.health = Load::Loading;
-            app.store.system = Load::Loading;
-            assert!(app.play_inference_unavailable().unwrap().contains("Checking"));
-            health.mock = false;
-            health.features = vec!["predict_options".into()];
-            app.store.health = Load::Ready(health.clone());
-            assert!(app.play_inference_unavailable().is_none());
-            app.play_inference.mode = Mode::Tta;
-            app.store.system = Load::Ready(system);
-            let before = app.play_compare.pred_b_seq;
-            app.reconcile_play_capabilities(cx);
-            assert!(app.play_inference.active().is_none());
-            assert!(app.play_compare.pred_b_seq > before);
-            assert!(app.play_inference_unavailable().unwrap().contains("Local CPU"));
-            app.play_target = Some(crate::local::Target::Cpu);
-            assert!(app.play_inference_unavailable().is_none());
-            app.play_inference.mode = Mode::Sahi;
-            app.set_play_target(None, cx);
-            assert!(app.play_inference.active().is_none());
-            app.store.features.push("predict_options".into());
-            app.play_inference.mode = Mode::Tta;
-            app.store.health = Load::Loading;
-            assert!(app.defer_enhanced_prediction());
-            app.reconcile_play_capabilities(cx);
-            assert!(app.play_inference.resume_on_health);
-            app.store.health = Load::Ready(health.clone());
-            app.reconcile_play_capabilities(cx);
-            assert!(!app.play_inference.resume_on_health);
-            assert!(app.play_inference.active().is_some());
-            app.store.health = Load::Idle;
-            assert!(app.defer_enhanced_prediction());
-            health.mock = true;
-            app.store.health = Load::Ready(health);
-            app.reconcile_play_capabilities(cx);
-            assert!(app.play_inference_unavailable().unwrap().contains("Demo"));
-            assert!(app.play_inference.active().is_none());
-            assert!(!app.play_inference.resume_on_health);
-            app.store.api = original;
+            super::super::test_util::with_http_api(app, cx, |app, mut health, system, cx| {
+                app.store.health = Load::Loading;
+                app.store.system = Load::Loading;
+                assert!(app.play_inference_unavailable().unwrap().contains("Checking"));
+                health.features = vec!["predict_options".into()];
+                app.store.health = Load::Ready(health.clone());
+                assert!(app.play_inference_unavailable().is_none());
+                app.play_inference.mode = Mode::Tta;
+                app.store.system = Load::Ready(system);
+                let before = app.play_compare.pred_b_seq;
+                app.reconcile_play_capabilities(cx);
+                assert!(app.play_inference.active().is_none());
+                assert!(app.play_compare.pred_b_seq > before);
+                assert!(app.play_inference_unavailable().unwrap().contains("Local CPU"));
+                app.play_target = Some(crate::local::Target::Cpu);
+                assert!(app.play_inference_unavailable().is_none());
+                app.play_inference.mode = Mode::Sahi;
+                app.set_play_target(None, cx);
+                assert!(app.play_inference.active().is_none());
+                app.store.features.push("predict_options".into());
+                app.play_inference.mode = Mode::Tta;
+                app.store.health = Load::Loading;
+                assert!(app.defer_enhanced_prediction());
+                app.reconcile_play_capabilities(cx);
+                assert!(app.play_inference.resume_on_health);
+                app.store.health = Load::Ready(health.clone());
+                app.reconcile_play_capabilities(cx);
+                assert!(!app.play_inference.resume_on_health);
+                assert!(app.play_inference.active().is_some());
+                app.store.health = Load::Idle;
+                assert!(app.defer_enhanced_prediction());
+                health.mock = true;
+                app.store.health = Load::Ready(health);
+                app.reconcile_play_capabilities(cx);
+                assert!(app.play_inference_unavailable().unwrap().contains("Demo"));
+                assert!(app.play_inference.active().is_none());
+                assert!(!app.play_inference.resume_on_health);
+            });
         });
     }
 

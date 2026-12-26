@@ -2,18 +2,14 @@
 //! Its compute rows, footer, and frame are in `new_run_footer`.
 
 use crate::api::SplitsExt;
+use crate::screens::kit::prelude::*;
 use folo_ui::Focusable;
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
 
 use crate::app::{ARCHS, BATCHES, FoloApp, IMGSZ, act, device_label, gpu_index};
 use crate::theme::{Theme, radius, theme, ty};
 use crate::ui::*;
 
-use super::{error_note, field_label, help_wrap, hstack, muted_box, two_col, vstack};
+use super::{field_label, help_wrap, muted_box, two_col};
 
 const OPT_LABELS: [&str; 4] = ["Auto", "SGD", "AdamW", "MuSGD"];
 
@@ -33,7 +29,7 @@ fn nr_typed(
 ) -> Div {
     vstack(8.)
         .pair(field_label(t, name), hstack(12.).pair(flex_cell(control), field_el))
-        .child_some(bad, |msg| text(ty::SM, t.danger_text).child(msg))
+        .child_some(bad, |msg| sm(t.danger_text, msg))
 }
 
 impl FoloApp {
@@ -203,13 +199,10 @@ impl FoloApp {
         };
         let mut aug_row = |key, name, val, max, text_val: String| {
             let ctl = self.slider(key, val, 0., max, 0.05, window, cx).into_any_element();
-            hstack(10.).child(fixed_cell(100., field_label(&t, name))).child(flex_cell(ctl)).child(
-                div()
-                    .w_fix(44.)
-                    .flex()
-                    .justify_end()
-                    .child(text(ty::SM, t.text_primary).tnum().child(text_val)),
-            )
+            hstack(10.)
+                .child(fixed_cell(100., field_label(&t, name)))
+                .child(flex_cell(ctl))
+                .child(div().w_fix(44.).flex().justify_end().child(sm_tnum(t.text_primary, text_val)))
         };
         let (mosaic_row, mixup_row, flip_row, scale_row) = (
             aug_row("nr-mosaic", "Mosaic", mosaic, 1., crate::ui::fmt_aug(mosaic)),
@@ -274,11 +267,14 @@ impl FoloApp {
             .child(two_col(
                 nr_field(&t, "Optimizer", opt_seg, Some(opt_help)),
                 vstack(8.).child(lr_control).child_if(!short && !lr_bad, || {
-                    text(ty::SM, t.text_tertiary).child(if opt == 0 {
-                        "Set by Auto; pick SGD or AdamW to choose your own"
-                    } else {
-                        "3-epoch warmup, then linear decay to 1%"
-                    })
+                    sm(
+                        t.text_tertiary,
+                        if opt == 0 {
+                            "Set by Auto; pick SGD or AdamW to choose your own"
+                        } else {
+                            "3-epoch warmup, then linear decay to 1%"
+                        },
+                    )
                 }),
             ))
             .child(amp_row)
@@ -402,10 +398,8 @@ impl FoloApp {
             &[],
             FoloApp::nr_set_arch,
         );
-        let (err_txt, hint_txt) = (
-            |msg: SharedString| text(ty::SM, t.danger_text).child(msg),
-            |msg: SharedString| text(ty::SM, t.text_tertiary).child(msg),
-        );
+        let (err_txt, hint_txt) =
+            (|msg: SharedString| sm(t.danger_text, msg), |msg: SharedString| sm(t.text_tertiary, msg));
         let arch_seg = vstack(6.)
             .w_full()
             .child(arch_fam_seg)
@@ -509,13 +503,16 @@ impl FoloApp {
                     &t,
                     crate::theme::size::CONTROL_MD,
                     8.,
-                    text(ty::SM, t.text_secondary).child(if self.colab_swarm_size() > 1 {
-                        "One GPU per runtime"
-                    } else if self.cloud_provisions(c) {
-                        "The instance's GPU"
-                    } else {
-                        "The server's device"
-                    }),
+                    sm(
+                        t.text_secondary,
+                        if self.colab_swarm_size() > 1 {
+                            "One GPU per runtime"
+                        } else if self.cloud_provisions(c) {
+                            "The instance's GPU"
+                        } else {
+                            "The server's device"
+                        },
+                    ),
                 )
                 .into_any_element();
                 nr_field(&t, "Device", fact, (!short).then(|| "The worker picks it (sent as auto)".into()))
@@ -558,7 +555,7 @@ impl FoloApp {
                         .justify_between()
                         .gap(px(8.))
                         .child(field_label(&t, "Dataset"))
-                        .children(summary.map(|s| text(ty::SM, t.text_tertiary).tnum().ellipsis().child(s))),
+                        .children(summary.map(|s| sm_tnum(t.text_tertiary, s).ellipsis())),
                     ds_select,
                 )
                 .child_if(ds_gone, || err_txt(format!("{gone_name} was removed. Pick another.").into()))
@@ -566,7 +563,7 @@ impl FoloApp {
                 .child_some(no_val, |note| {
                     div().top_row(6.).pair(
                         div().pt(px(3.)).child(icon("icons/info.svg", 14., t.text_tertiary)),
-                        text(ty::SM, t.text_secondary).grow().whitespace_normal().child(note),
+                        sm_wrap(t.text_secondary, note).grow(),
                     )
                 })
         };
@@ -611,13 +608,16 @@ impl FoloApp {
                         epochs_slider,
                         epochs_bad.then_some("Enter a whole number from 1 to 10,000"),
                     ))
-                    .child(text(ty::SM, t.text_tertiary).child(match ds.as_ref() {
-                        Some(d) => SharedString::from(format!(
-                            "One epoch = one pass over {}",
-                            counted(d.splits.train, "training image", "training images")
-                        )),
-                        None => "One epoch = one pass over the training images".into(),
-                    })),
+                    .child(sm(
+                        t.text_tertiary,
+                        match ds.as_ref() {
+                            Some(d) => SharedString::from(format!(
+                                "One epoch = one pass over {}",
+                                counted(d.splits.train, "training image", "training images")
+                            )),
+                            None => "One epoch = one pass over the training images".into(),
+                        },
+                    )),
                 vstack(8.)
                     .child(nr_typed(
                         &t,
@@ -639,7 +639,7 @@ impl FoloApp {
                                 format!("Epochs {}–{last} train on whole images{capped}", last - n + 1).into()
                             }
                         };
-                        d.child(text(ty::SM, t.text_tertiary).child(desc))
+                        d.child(sm(t.text_tertiary, desc))
                     }),
             ))
             .child({
@@ -655,7 +655,7 @@ impl FoloApp {
                         t.text_secondary,
                     ))
                     .child(text(ty::MD, t.text_primary).font_weight(FontWeight::SEMIBOLD).child("Advanced"))
-                    .child(text(ty::SM, t.text_tertiary).min_w_0().ellipsis().child(adv_summary));
+                    .child(sm(t.text_tertiary, adv_summary).min_w_0().ellipsis());
                 self.kit(window, cx).bind_sm(hdr, "nr-adv", |this, _, cx| {
                     if let Some(f) = this.new_run.as_mut()
                         && !(f.lr_invalid && f.optimizer != 0)
@@ -672,7 +672,7 @@ impl FoloApp {
                     .p(px(10.))
                     .rounded(px(radius::MD))
                     .bg(t.info_muted)
-                    .pair(icon("icons/info.svg", 14., t.info_solid), text(ty::SM, t.text_primary).child(n))
+                    .pair(icon("icons/info.svg", 14., t.info_solid), sm(t.text_primary, n))
             });
         self.frame_new_run(t, body, ds, cloud, cloud_offer, amp_why, window, cx)
     }

@@ -1,13 +1,9 @@
 //! A run's Per class panel: each class's AP50-95 at the latest validated epoch and its change since
 //! the epoch before, from the run's `epoch` events (`ValMetrics.per_class`).
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{flex_panel, hstack, right_tnum, scroll_key_offset, tnum_sm};
+use super::{flex_panel, right_tnum, scroll_key_offset, tnum_sm};
 use crate::api::{Epoch, Run};
 use crate::app::FoloApp;
 use crate::screens::{loading_rows, th};
