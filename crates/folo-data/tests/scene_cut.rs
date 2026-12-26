@@ -470,7 +470,8 @@ fn detect_dataset_scene_cuts_handles_empty_episode_and_png_fallback() {
 fn packed_frame_errors_distinguish_read_failure_from_bad_pixels() {
     use WorldCheckKind::{CorruptFrame, Other, SceneCut};
     let dir = TestDir::new("world-scene-cut-bad-frame");
-    let images = [0, 0, 0, 255].map(|v| Image::new(24, 24, [v; 3]));
+    // The gap at frame 1 must reset the detector. Comparing across it would add a false cut at 2.
+    let images = [255, 0, 0, 255].map(|v| Image::new(24, 24, [v; 3]));
     for codec in [FrameCodec::Png, FrameCodec::RawRgb24] {
         write_packed(&dir, codec, &["a", "b"], &[("test", &images)]);
         let mut bytes = std::fs::read(dir.join(SHARD)).unwrap();
