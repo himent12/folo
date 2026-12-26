@@ -83,7 +83,11 @@ pub fn assert_bits_eq(got: &Tensor, want: &Tensor, what: &str) {
 #[track_caller]
 pub fn assert_max_diff(got: &[f32], want: &[f32], tol: f32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: len mismatch");
-    let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let worst = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, |acc, d| if d.is_nan() || acc.is_nan() { f32::NAN } else { acc.max(d) });
     assert!(worst <= tol, "{label}: max diff {worst}");
 }
 
@@ -207,10 +211,8 @@ pub fn assert_world_weights_round_trip<C, M>(
     let meta = CustomMetadata::new(TaskKind::World, FileKind::Weights, arch, cfg).unwrap();
     save_weights_any(&path, &FileMetadata::from(meta), src).unwrap();
     let file = FoloFile::open(&path).unwrap();
-    assert_eq!(
-        (file.task(), file.as_custom_metadata().unwrap().parse_config::<C>().unwrap()),
-        (TaskKind::World, serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap())
-    );
+    assert_eq!(file.task(), TaskKind::World);
+    assert_eq!(&file.as_custom_metadata().unwrap().parse_config::<C>().unwrap(), cfg);
     let rep = file.load_for_inference(dst).unwrap();
     assert!(rep.missing.is_empty() && rep.skipped.is_empty());
     let _g = no_grad();
@@ -224,10 +226,11 @@ pub fn check_amp_fwd_bwd(
     tol: f32,
     label: &str,
     fwd: impl FnOnce() -> Tensor,
+    loss: impl FnOnce(&Tensor) -> Tensor,
 ) {
     let _a = autocast();
     let ya = fwd();
     close_rel(&ya, want_cpu, tol, label);
-    let ga = ya.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
+    let ga = loss(&ya).backward().unwrap();
     assert!(f32s(ga.get(input_gpu).unwrap()).iter().all(|v| v.is_finite()), "{label}: non-finite grad");
 }

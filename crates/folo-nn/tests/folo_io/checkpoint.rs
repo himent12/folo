@@ -454,31 +454,41 @@ impl<E: ExtraLoss> ExtraRun<E> {
     }
 
     fn save(&self, path: &Path, is_aux: bool) -> FileContents {
-        let (ad, aux) = match self.extra.as_ref().map(|e| e as &dyn Module) {
-            Some(m) if is_aux => (None, Some(m)),
-            other => (other, None),
-        };
+        let extra = self.extra.as_ref().map(|e| e as &dyn Module);
         let contents = with_parts(&self.run, |p| {
-            checkpoint_contents_with_extras(&meta(FileKind::Checkpoint, 3), p, ad, aux).unwrap()
+            let m = meta(FileKind::Checkpoint, 3);
+            if is_aux {
+                checkpoint_contents_with_extras(&m, p, None, extra).unwrap()
+            } else {
+                checkpoint_contents_with_adapters(&m, p, extra).unwrap()
+            }
         });
         safetensors::write_file(path, Some(&contents.0), &contents.1).unwrap();
         contents
     }
 
     fn resume(&mut self, f: &ModelFile, is_aux: bool, allow_change: bool) -> Result<Resumed> {
-        let (ad, aux) = match self.extra.as_ref().map(|e| e as &dyn Module) {
-            Some(m) if is_aux => (None, Some(m)),
-            other => (other, None),
+        let extra = self.extra.as_ref().map(|e| e as &dyn Module);
+        let res = if is_aux {
+            f.resume_with_extras(
+                &self.run.model,
+                None,
+                extra,
+                self.run.opt.as_mut(),
+                Some(&mut self.run.ema),
+                Some(classes(3)),
+                allow_change,
+            )?
+        } else {
+            f.resume_with_distill_adapters(
+                &self.run.model,
+                extra,
+                self.run.opt.as_mut(),
+                Some(&mut self.run.ema),
+                Some(classes(3)),
+                allow_change,
+            )?
         };
-        let res = f.resume_with_extras(
-            &self.run.model,
-            ad,
-            aux,
-            self.run.opt.as_mut(),
-            Some(&mut self.run.ema),
-            Some(classes(3)),
-            allow_change,
-        )?;
         (self.run.sched, self.run.rng) = (res.schedule.clone(), res.rng.clone());
         Ok(res)
     }

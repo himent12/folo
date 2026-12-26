@@ -93,11 +93,24 @@ fn write_net(dir: &TestDir, name: &str, meta: &Metadata, w: Vec<f32>, b: Vec<f32
     path
 }
 
-fn assert_net_vals(file: &ModelFile, want_w: &[f32], want_b: &[f32], want_steps: Option<i64>) {
+fn assert_net_vals(
+    file: &ModelFile,
+    want_w: &[f32],
+    want_b: &[f32],
+    want_steps: Option<i64>,
+    tol: Option<f32>,
+) {
     let w = file.tensor("layer.weight").unwrap().to_vec::<f32>().unwrap();
     let b = file.tensor("layer.bias").unwrap().to_vec::<f32>().unwrap();
-    for (got, want) in w.iter().zip(want_w).chain(b.iter().zip(want_b)) {
-        assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
+    assert_eq!(w.len(), want_w.len(), "layer.weight len mismatch");
+    assert_eq!(b.len(), want_b.len(), "layer.bias len mismatch");
+    if let Some(t) = tol {
+        for (got, want) in w.iter().zip(want_w).chain(b.iter().zip(want_b)) {
+            assert!((got - want).abs() < t, "got {got}, want {want}");
+        }
+    } else {
+        assert_eq!(w, want_w);
+        assert_eq!(b, want_b);
     }
     if let Some(s) = want_steps {
         assert_eq!(file.tensor("layer.num_batches_tracked").unwrap().item::<i64>().unwrap(), s);
@@ -130,12 +143,18 @@ fn uniform_two_way_and_weighted_three_way_math() {
         (FileKind::Weights, &["cat".to_string(), "dog".to_string()][..], 640)
     );
     assert!(opened.metadata().extra.contains_key("folo.soup"));
-    assert_net_vals(&opened, &[3.0, 4.0, 5.0, 6.0], &[15.0, 2.0], Some(25));
+    assert_net_vals(&opened, &[3.0, 4.0, 5.0, 6.0], &[15.0, 2.0], Some(25), None);
 
     let out3 = dir.join("soup3.folo");
     let s3 = soup_files(&[(a, 1.0), (b, 2.0), (c, 1.0)], &out3, &SoupOptions::default()).unwrap();
     assert_eq!(s3.weights, vec![0.25, 0.5, 0.25]);
-    assert_net_vals(&ModelFile::open(&out3).unwrap(), &[5.0, 7.0, 9.0, 11.0], &[22.5, 6.0], Some(25));
+    assert_net_vals(
+        &ModelFile::open(&out3).unwrap(),
+        &[5.0, 7.0, 9.0, 11.0],
+        &[22.5, 6.0],
+        Some(25),
+        Some(1e-6),
+    );
 }
 
 #[test]
@@ -181,7 +200,7 @@ fn ema_preference_mixed_ema_plain_and_bf16_f16_support() {
         let out = dir.join(name);
         let s = soup_files(&[(inputs[0].clone(), 1.0), (inputs[1].clone(), 1.0)], &out, &opts).unwrap();
         assert_eq!(s.sources, want_src);
-        assert_net_vals(&ModelFile::open(&out).unwrap(), &[want_w; 4], &[want_b; 2], want_steps);
+        assert_net_vals(&ModelFile::open(&out).unwrap(), &[want_w; 4], &[want_b; 2], want_steps, None);
     }
 
     let (f16_path, bf16_path) = (dir.join("in_f16.folo"), dir.join("in_bf16.folo"));
@@ -255,7 +274,7 @@ fn fuse_bn_already_fused_folo2_rejection_and_inplace_overwrite() {
     let a_inplace = write_net(&dir, "inplace_a.folo", &meta, vec![2.0; 4], vec![4.0; 2], 3);
     let b_inplace = write_net(&dir, "inplace_b.folo", &meta, vec![6.0; 4], vec![8.0; 2], 9);
     soup_files(&[(a_inplace.clone(), 1.0), (b_inplace, 1.0)], &a_inplace, &SoupOptions::default()).unwrap();
-    assert_net_vals(&ModelFile::open(&a_inplace).unwrap(), &[4.0; 4], &[6.0; 2], Some(9));
+    assert_net_vals(&ModelFile::open(&a_inplace).unwrap(), &[4.0; 4], &[6.0; 2], Some(9), None);
 }
 
 #[test]
@@ -470,7 +489,7 @@ fn soup_to_bytes_allow_single_and_validate_soup_inputs() {
         ),
         (FileKind::Weights, false, Some("true"))
     );
-    assert_net_vals(&ema_file, &[10.0, 20.0, 30.0, 40.0], &[50.0, 60.0], None);
+    assert_net_vals(&ema_file, &[10.0, 20.0, 30.0, 40.0], &[50.0, 60.0], None, None);
     let prov: serde_json::Value = serde_json::from_str(&ema_file.metadata().extra["folo.soup"]).unwrap();
     assert_eq!(
         (&prov["inputs"], &prov["weights"], &prov["sources"]),
@@ -481,7 +500,13 @@ fn soup_to_bytes_allow_single_and_validate_soup_inputs() {
         soup_to_bytes_allow_single(&[(ckpt.clone(), 1.0)], &SoupOptions { use_ema: false, fuse_bn: false })
             .unwrap();
     assert_eq!(live_sum.sources, vec![Source::Model]);
-    assert_net_vals(&ModelFile::from_bytes(live_bytes).unwrap(), &[1.0, 2.0, 3.0, 4.0], &[5.0, 6.0], None);
+    assert_net_vals(
+        &ModelFile::from_bytes(live_bytes).unwrap(),
+        &[1.0, 2.0, 3.0, 4.0],
+        &[5.0, 6.0],
+        None,
+        None,
+    );
 
     validate_soup_inputs(&[ckpt.clone(), plain], &SoupOptions::default()).unwrap();
     assert!(validate_soup_inputs(std::slice::from_ref(&ckpt), &SoupOptions::default()).is_err());

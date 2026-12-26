@@ -718,7 +718,14 @@ fn gpu_frontier_layers_parity_and_amp() {
     let g_mc = yc.sum_all().unwrap().backward().unwrap();
     let g_mg = yg.sum_all().unwrap().backward().unwrap();
     close(g_mg.get(&xg).unwrap(), g_mc.get(&xc).unwrap(), 2e-3, "gpu mhc gx");
-    check_amp_fwd_bwd(&yc, &xg, 2e-2, "amp mhc", || mhc_g.forward_spatial(&xg, |u| Ok(u.silu()?)).unwrap());
+    check_amp_fwd_bwd(
+        &yc,
+        &xg,
+        2e-2,
+        "amp mhc",
+        || mhc_g.forward_spatial(&xg, |u| Ok(u.silu()?)).unwrap(),
+        |y| y.sum_all().unwrap(),
+    );
 
     // 3. DiffMultiHeadAttention + RoPE2d GPU parity + AMP.
     let cfg = DiffMultiHeadAttentionConfig::new(16, 2).layer_index(1);
@@ -784,7 +791,14 @@ fn gpu_frontier_layers_parity_and_amp() {
     let ylc = lsmc.modulate_4d(&fmc, 2).unwrap();
     let ylg = lsmg.modulate_4d(&fmg, 2).unwrap();
     close(&ylg, &ylc, 1e-4, "gpu loop_mod");
-    check_amp_fwd_bwd(&ylc, &fmg, 2e-2, "amp loop_mod", || lsmg.modulate_4d(&fmg, 2).unwrap());
+    check_amp_fwd_bwd(
+        &ylc,
+        &fmg,
+        2e-2,
+        "amp loop_mod",
+        || lsmg.modulate_4d(&fmg, 2).unwrap(),
+        |y| y.sum_all().unwrap(),
+    );
     // GPU valid batched steps (zero-readback) match CPU, while checked path rejects max_steps and -1.
     let ok_steps_c = Tensor::from_slice(&[0i64, 3], [2]).unwrap();
     let ok_steps_g = up(&ok_steps_c);

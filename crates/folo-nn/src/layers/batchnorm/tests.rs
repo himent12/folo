@@ -68,7 +68,13 @@ fn fused_matches_composite_and_fused_act_is_bitwise() {
         .add(&b.reshape([1, 4, 1, 1]).unwrap())
         .unwrap();
     let near = |a: &Tensor, b: &Tensor, tol: f32| {
-        let worst = f32s(a).into_iter().zip(f32s(b)).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let (av, bv) = (f32s(a), f32s(b));
+        assert_eq!(av.len(), bv.len());
+        let worst = av
+            .into_iter()
+            .zip(bv)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, |acc, d| if d.is_nan() || acc.is_nan() { f32::NAN } else { acc.max(d) });
         assert!(worst <= tol, "max diff {worst}");
     };
     near(&y1, &y2, 1e-5);

@@ -609,19 +609,39 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
 
     // 3. AMP: WorldBlock, causal MHA + RoPE, large-logit non-qk_norm MHA, and KvCache + attn_mask.
     let f16 = folo_core::backend::computes_f16(dev);
-    let check_amp = |want: &Tensor, inp: &Tensor, tol: f32, tag: &str, fwd: &dyn Fn() -> Tensor| {
-        check_amp_fwd_bwd(want, inp, tol, tag, || {
-            let y = fwd();
-            if f16 {
-                assert_eq!(y.dtype(), DType::F16, "{tag}");
-            }
-            y
-        });
+    let check_amp = |want: &Tensor,
+                     inp: &Tensor,
+                     tol: f32,
+                     tag: &str,
+                     fwd: &dyn Fn() -> Tensor,
+                     loss: &dyn Fn(&Tensor) -> Tensor| {
+        check_amp_fwd_bwd(
+            want,
+            inp,
+            tol,
+            tag,
+            || {
+                let y = fwd();
+                if f16 {
+                    assert_eq!(y.dtype(), DType::F16, "{tag}");
+                }
+                y
+            },
+            loss,
+        );
     };
-    check_amp(&yc, &xg, 2e-2, "amp WorldBlock", &|| gpu_blk.forward_block(&xg, &tg).unwrap());
-    check_amp(&want_c, &seq_g, 2e-2, "amp causal", &|| {
-        cmha.forward_with(&seq_g, Some(&rope), None, None, None).unwrap()
+    let f32_sum = |y: &Tensor| y.to_dtype(DType::F32).unwrap().sum_all().unwrap();
+    check_amp(&yc, &xg, 2e-2, "amp WorldBlock", &|| gpu_blk.forward_block(&xg, &tg).unwrap(), &|y| {
+        y.to_dtype(DType::F32).unwrap().mul(&wg).unwrap().sum_all().unwrap()
     });
+    check_amp(
+        &want_c,
+        &seq_g,
+        2e-2,
+        "amp causal",
+        &|| cmha.forward_with(&seq_g, Some(&rope), None, None, None).unwrap(),
+        &f32_sum,
+    );
     let mut big = MultiHeadAttention::from_parts(
         MultiHeadAttentionConfig::new(64, 1).qk_norm(false).bias(false).causal(true),
         Linear::from_tensors(Tensor::full([192, 64], 1.0 / 64.0).requires_grad_(), None).unwrap(),
@@ -635,7 +655,7 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
     let want_b = big.forward(&bx_c).unwrap();
     big.to_device(dev).unwrap();
     let bx_g = up(&bx_c).requires_grad_();
-    check_amp(&want_b, &bx_g, 5e-2, "amp large-logit", &|| big.forward(&bx_g).unwrap());
+    check_amp(&want_b, &bx_g, 5e-2, "amp large-logit", &|| big.forward(&bx_g).unwrap(), &f32_sum);
     if folo_core::backend::computes_f16(dev) {
         let cfg_k = MultiHeadAttentionConfig::new(32, 2).causal(true);
         let mk_c = MultiHeadAttention::new(cfg_k, &mut rng);

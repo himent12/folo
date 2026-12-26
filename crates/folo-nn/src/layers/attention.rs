@@ -742,7 +742,12 @@ mod tests {
     }
 
     fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
-        f32s(a).iter().zip(f32s(b)).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+        let (av, bv) = (f32s(a), f32s(b));
+        assert_eq!(av.len(), bv.len());
+        av.iter()
+            .zip(bv)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, |acc, d| if d.is_nan() || acc.is_nan() { f32::NAN } else { acc.max(d) })
     }
 
     fn setup(seed: u64, rope_hw: usize) -> (Rng, MultiHeadAttention, RoPE2d) {

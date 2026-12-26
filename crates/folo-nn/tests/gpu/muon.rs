@@ -45,13 +45,24 @@ fn make_paired_params(
 }
 
 fn assert_normuon_parity(co: &MuSgd, go: &MuSgd, tag: &str) {
+    let mut checked = 0usize;
     for (gi, g) in co.groups().iter().enumerate() {
         for pi in 0..g.params.len() {
-            if let (Some(vc), Some(vg)) = (co.normuon_buffer(gi, pi), go.normuon_buffer(gi, pi)) {
-                close_norm_cautious(vg, vc, &format!("{tag} v[{gi}][{pi}]"));
+            match (co.normuon_buffer(gi, pi), go.normuon_buffer(gi, pi)) {
+                (Some(vc), Some(vg)) => {
+                    close_norm_cautious(vg, vc, &format!("{tag} v[{gi}][{pi}]"));
+                    checked += 1;
+                }
+                (None, None) => {}
+                (c, g) => panic!(
+                    "{tag} v[{gi}][{pi}]: NorMuon buffer presence mismatch (cpu={}, gpu={})",
+                    c.is_some(),
+                    g.is_some()
+                ),
             }
         }
     }
+    assert!(checked > 0, "{tag}: expected at least one NorMuon buffer");
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -649,7 +649,7 @@ fn muon_step_tensor_ops(
     let mut mat_gs = Vec::new();
     for (i, ((&p, u), &dw)) in ps.iter().zip(us).zip(dws).enumerate() {
         let v = vs.get(i).copied().flatten();
-        let g = || cautious_snaps[i].as_ref().unwrap_or_else(|| gs[i].as_tensor());
+        let g = || cautious_snaps.get(i).and_then(Option::as_ref).unwrap_or_else(|| gs[i].as_tensor());
         if dw {
             if c.normuon.is_none() && !c.cautious {
                 muon_dw_step_tensor(p, &u, c.lr)?;
@@ -890,5 +890,69 @@ mod tests {
         let u = Tensor::from_slice(&row, [1, 1, 3, 3]).unwrap();
         muon_dw_step_tensor(&p, &u, 1.0).unwrap();
         assert_eq!(p.to_vec::<f32>().unwrap()[0].to_bits(), 0xbf7f_fffe);
+    }
+
+    #[test]
+    fn dw_geomuon_normuon_non_cautious_tensor_ops_path() {
+        let mut rng = folo_core::rng::Rng::seed(1399);
+        let init = Tensor::randn([4, 1, 3, 3], 0.0, 0.5, &mut rng);
+        let p_fast = init.detach().requires_grad_();
+        let p_nc_base = Tensor::zeros([4, 1, 3, 3]).transpose(2, 3).unwrap();
+        {
+            let _g = folo_core::no_grad();
+            p_nc_base.copy_from(&init).unwrap();
+        }
+        let p_nc = p_nc_base.requires_grad_();
+        assert!(!p_nc.is_contiguous());
+
+        let mk = |p: &Tensor| {
+            MuSgd::with_ortho_and_geo(
+                vec![
+                    ParamGroup::new("decay", vec![("dw".into(), p.clone())])
+                        .lr(0.05)
+                        .momentum(0.9)
+                        .nesterov(true)
+                        .cautious(false)
+                        .with_depthwise(vec![true]),
+                ],
+                MuSgdWeights { muon: 0.5, sgd: 0.0 },
+                MuonOrtho::Polar4,
+                MuonGeoMode::Geo,
+            )
+            .unwrap()
+            .with_normuon(0.95)
+            .unwrap()
+        };
+        let (mut opt_fast, mut opt_nc) = (mk(&p_fast), mk(&p_nc));
+        for _ in 0..2 {
+            let g = Tensor::randn([4, 1, 3, 3], 0.0, 0.3, &mut rng);
+            let (mut gf, mut gnc) = (folo_core::Grads::default(), folo_core::Grads::default());
+            gf.insert(&p_fast, g.clone());
+            gnc.insert(&p_nc, g);
+            opt_fast.step(&gf).unwrap();
+            opt_nc.step(&gnc).unwrap();
+        }
+        for (a, b) in p_nc.to_vec::<f32>().unwrap().iter().zip(p_fast.to_vec::<f32>().unwrap()).chain(
+            opt_nc
+                .normuon_buffer(0, 0)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .zip(opt_fast.normuon_buffer(0, 0).unwrap().to_vec::<f32>().unwrap()),
+        ) {
+            assert!(a.is_finite() && (a - b).abs() <= 1e-6, "non-contig mismatch: {a} vs {b}");
+        }
+
+        // Also exercise the !grad_clean -> muon_step_tensor_ops path with aliased gradient storage.
+        let p_alias = init.detach().requires_grad_();
+        let mut opt_alias = mk(&p_alias);
+        let mut ga = folo_core::Grads::default();
+        ga.insert(&p_alias, p_alias.detach());
+        opt_alias.step(&ga).unwrap();
+        assert!(p_alias.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+        assert!(
+            opt_alias.normuon_buffer(0, 0).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite())
+        );
     }
 }
