@@ -127,7 +127,7 @@ impl FoloApp {
     pub(crate) fn play_batch_qa_zero_match(&self) -> bool {
         self.play_batch.is_active()
             && self.play_batch.qa_filter != BatchQaFilter::All
-            && self.play_batch_filtered_indices().is_empty()
+            && self.batch_view().indices().next().is_none()
     }
 
     /// True when batch mode has a non-`All` QA filter active and either zero images match OR the
@@ -136,12 +136,11 @@ impl FoloApp {
         if !self.play_batch.is_active() || self.play_batch.qa_filter == BatchQaFilter::All {
             return false;
         }
-        let filtered = self.play_batch_filtered_indices();
-        filtered.is_empty()
-            || matches!(
-                self.play_image.as_ref().and_then(|img| img.batch_ref),
-                Some((bid, idx)) if bid == self.play_batch.batch_id && !filtered.contains(&idx)
-            )
+        let view = self.batch_view();
+        match self.play_image.as_ref().and_then(|image| image.batch_ref) {
+            Some((id, index)) if id == self.play_batch.batch_id => !view.includes(index),
+            _ => view.indices().next().is_none(),
+        }
     }
 
     /// Resolves the display name of Model A class `cid` from Model A's class list, current pred, or batch.

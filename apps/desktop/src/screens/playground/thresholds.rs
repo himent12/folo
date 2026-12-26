@@ -98,12 +98,19 @@ pub fn filter_detections_with_per_class<'a>(
     per_class: &BTreeMap<u32, f32>,
     class: Option<u32>,
 ) -> Vec<&'a ScoredBox> {
-    boxes
-        .iter()
-        .filter(|b| {
-            b.score >= effective_conf(global_conf, per_class, b.class) && class.is_none_or(|c| b.class == c)
-        })
-        .collect()
+    matching_boxes(boxes, global_conf, per_class, class).collect()
+}
+
+/// Borrow matches so counts, existence checks and exports need no temporary list.
+pub(super) fn matching_boxes<'a>(
+    boxes: &'a [ScoredBox],
+    global_conf: f32,
+    per_class: &BTreeMap<u32, f32>,
+    class: Option<u32>,
+) -> impl Iterator<Item = &'a ScoredBox> {
+    boxes.iter().filter(move |b| {
+        b.score >= effective_conf(global_conf, per_class, b.class) && class.is_none_or(|c| b.class == c)
+    })
 }
 
 /// Remaps per-class confidence overrides from one model's class list onto another by class name.

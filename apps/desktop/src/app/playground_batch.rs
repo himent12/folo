@@ -366,11 +366,17 @@ impl FoloApp {
         if !self.play_batch.is_active() || self.play_batch.qa_filter == BatchQaFilter::All {
             return false;
         }
-        let filtered = self.play_batch_filtered_indices();
-        if filtered.is_empty() || filtered.contains(&self.play_batch.active) {
-            return false;
-        }
-        let next = filtered.iter().copied().find(|&i| i > self.play_batch.active).unwrap_or(filtered[0]);
+        let next = {
+            let view = self.batch_view();
+            let active = self.play_batch.active;
+            let mut matches = view.indices();
+            let Some(first) = matches.next() else { return false };
+            let next = std::iter::once(first).chain(matches).find(|&i| i >= active).unwrap_or(first);
+            if next == active {
+                return false;
+            }
+            next
+        };
         self.select_play_batch_item(next, cx);
         true
     }
@@ -390,22 +396,10 @@ impl FoloApp {
         if self.play_batch.items.len() < 2 {
             return;
         }
-        let filtered = self.play_batch_filtered_indices();
+        let filtered: Vec<_> = self.batch_view().indices().collect();
         if let Some(next) = self.play_batch.next_filtered_index(&filtered, delta) {
             self.select_play_batch_item(next, cx);
         }
-    }
-
-    fn batch_fresh_result(&self, idx: usize, model_id: &str, e2e: bool) -> Option<&BatchItemResult> {
-        self.play_batch.fresh_result(
-            idx,
-            model_id,
-            self.play_iou_setting(),
-            self.play_target,
-            self.play_conf,
-            &self.play_thresholds.per_class,
-            e2e,
-        )
     }
 
     fn finish_batch_item_load(
@@ -486,12 +480,8 @@ impl FoloApp {
         {
             return cx.drop_image(img.image, None);
         }
-        let (img_hash, e2e) = (img.content_hash(), self.play_a_e2e());
-        let cached = self
-            .play_model
-            .as_deref()
-            .and_then(|m| self.batch_fresh_result(idx, m, e2e).filter(|res| res.content_hash == img_hash))
-            .cloned();
+        let img_hash = img.content_hash();
+        let cached = self.batch_view().fresh(idx).filter(|res| res.content_hash == img_hash).cloned();
         if let Some(res) = cached {
             self.set_play_image_with_cached_pred(img, res, cx);
         } else {
@@ -539,14 +529,14 @@ impl FoloApp {
         if !self.play_batch.is_active() {
             return;
         }
-        let Some(model_id) = self.play_model.clone() else {
+        if self.play_model.is_none() {
             return self.toast(Tone::Neutral, "Select a model first", None, cx);
-        };
+        }
         self.play_batch.cancel();
         if force_rerun {
             self.play_batch.invalidate_results();
         }
-        let Some(start_idx) = self.next_pending_batch_index(0, &model_id, self.play_a_e2e()) else {
+        let Some(start_idx) = self.batch_view().next_pending(0) else {
             return self.toast(Tone::Neutral, "All batch images are already up to date", None, cx);
         };
         self.play_batch.run_gen += 1;
@@ -554,10 +544,6 @@ impl FoloApp {
         self.play_batch.running = true;
         self.run_play_batch_step(run_gen, start_idx, cx);
         cx.notify();
-    }
-
-    fn next_pending_batch_index(&self, from: usize, model_id: &str, e2e: bool) -> Option<usize> {
-        (from..self.play_batch.items.len()).find(|&i| self.batch_fresh_result(i, model_id, e2e).is_none())
     }
 
     fn run_play_batch_step(&mut self, run_gen: u64, idx: usize, cx: &mut Context<Self>) {
@@ -652,25 +638,22 @@ impl FoloApp {
             }
             Err(e) => self.play_batch.items[idx].status = BatchItemStatus::Failed(e.message),
         }
-        let e2e = self.play_a_e2e();
-        if let Some(next_idx) = self.next_pending_batch_index(idx + 1, model_id, e2e) {
+        if let Some(next_idx) = self.batch_view().next_pending(idx + 1) {
             self.run_play_batch_step(run_gen, next_idx, cx);
         } else {
             self.play_batch.running = false;
-            let s = self.play_batch.summary(
-                Some(model_id),
-                self.play_iou_setting(),
-                self.play_target,
-                self.play_conf,
-                &self.play_thresholds.per_class,
-                self.play_class,
-                e2e,
-            );
-            if s.failed > 0 {
+            let failed = self
+                .play_batch
+                .items
+                .iter()
+                .filter(|item| matches!(item.status, BatchItemStatus::Failed(_)))
+                .count();
+            if failed > 0 {
+                let done = self.batch_view().fresh_items().count();
                 self.toast(
                     Tone::Warning,
                     "Batch run finished with errors",
-                    Some(format!("{} succeeded · {} failed", s.done, s.failed).into()),
+                    Some(format!("{done} succeeded · {failed} failed").into()),
                     cx,
                 );
             }

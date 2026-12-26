@@ -36,6 +36,7 @@ pub(super) use kit::{
     ell_sm, hover_bg, hstack as row, hwrap as wrap_row, sm_tnum as tnum_sm, vstack as col, xs_tnum as tnum_xs,
 };
 
+pub(crate) use batch::BatchView;
 #[cfg(test)]
 pub(crate) use batch::batch_action_labels;
 pub use batch::{
@@ -188,8 +189,18 @@ impl FoloApp {
     pub(super) fn play_stage_width(&self, window: &Window) -> f32 {
         (self.content_width(window) - rail_width(window) - 18.).max(0.)
     }
-    pub(super) fn play_e2e(&self) -> bool {
-        self.play_shown_model().is_some_and(|m| self.model_e2e(m))
+    /// Borrow the settings used to validate, filter and export Model A batch results.
+    pub(crate) fn batch_view(&self) -> BatchView<'_> {
+        BatchView {
+            batch: &self.play_batch,
+            model_id: self.play_model.as_deref(),
+            iou: self.play_iou_setting(),
+            target: self.play_target,
+            conf: self.play_conf,
+            per_class: &self.play_thresholds.per_class,
+            class: self.play_class,
+            e2e: self.play_shown_model().is_some_and(|m| self.model_e2e(m)),
+        }
     }
     pub(super) fn play_filter_a<'a>(&self, boxes: &'a [ScoredBox], class: Option<u32>) -> Vec<&'a ScoredBox> {
         filter_detections_with_per_class(boxes, self.play_conf, &self.play_thresholds.per_class, class)

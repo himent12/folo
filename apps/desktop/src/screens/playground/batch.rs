@@ -1,14 +1,14 @@
 //! Playground multi-image / folder batch state, folder scanner, and QA filter logic.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use folo_ui::{Context, SharedString};
 
-use super::thresholds::{effective_conf, filter_detections_with_per_class, thresholds_match};
-use crate::api::{ApiError, ApiResult, PredictResponse};
+use super::thresholds::{matching_boxes, thresholds_match};
+use crate::api::{ApiError, ApiResult, PredictResponse, ScoredBox};
 use crate::app::FoloApp;
 
 /// Maximum image files loaded from a single folder pick to keep UI responsive.
@@ -64,14 +64,15 @@ pub enum BatchQaFilter {
     ByClass(u32),
 }
 
-/// Live match counts for the Playground batch QA filter strip.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BatchQaCounts {
-    pub all: usize,
-    pub with_detections: usize,
-    pub empty: usize,
-    /// `(class_id, class_name, matching_image_count)` sorted by `matching_image_count DESC, class_id ASC`.
-    pub by_class: Vec<(u32, String, usize)>,
+impl BatchQaFilter {
+    // All includes pending, failed and stale items. Only a fresh prediction can be empty.
+    fn includes(self, detected: Option<bool>) -> bool {
+        match self {
+            Self::All => true,
+            Self::WithDetections | Self::ByClass(_) => detected == Some(true),
+            Self::Empty => detected == Some(false),
+        }
+    }
 }
 
 /// Completed inference result for one batch item, tagged with its exact request parameters.
@@ -92,20 +93,9 @@ pub struct BatchItemResult {
 }
 
 impl BatchItemResult {
-    /// True when this cached result is valid for the current Playground parameters.
-    pub fn matches_current(
-        &self,
-        model_id: &str,
-        iou: super::PlayIou,
-        target: Option<crate::local::Target>,
-        conf: f32,
-        per_class: &BTreeMap<u32, f32>,
-        e2e: bool,
-    ) -> bool {
-        self.model_id == model_id
-            && self.target == target
-            && (e2e || self.iou.matches(iou))
-            && thresholds_match(&self.per_class_conf, self.floor, conf, per_class)
+    /// Exports report truncation against the class thresholds stored with this prediction.
+    pub(super) fn truncated(&self, conf: f32) -> bool {
+        super::inference::possibly_truncated(self.candidate_cutoff, conf, &self.per_class_conf)
     }
 }
 
@@ -126,15 +116,21 @@ pub struct PlayBatchItem {
     pub status: BatchItemStatus,
 }
 
-/// Summary counters for the batch filmstrip header bar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BatchSummary {
+/// Counts and matching image indices for one rendering of the filmstrip.
+#[derive(Default)]
+pub(crate) struct BatchSummary {
     pub total: usize,
     pub done: usize,
     pub failed: usize,
     pub running: usize,
+    pub first_running: Option<usize>,
     pub total_detections: usize,
     pub truncated: usize,
+    pub with_detections: usize,
+    pub empty: usize,
+    /// Each image contributes once per class, even if it contains several boxes.
+    pub by_class: Vec<(u32, String, usize)>,
+    pub filtered: Vec<usize>,
 }
 
 /// Playground multi-image / folder batch state owned by `FoloApp`.
@@ -253,168 +249,6 @@ impl PlayBatchState {
         }
     }
 
-    /// Returns the fresh `BatchItemResult` for item `idx` if it matches current Playground params.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fresh_result(
-        &self,
-        idx: usize,
-        model_id: &str,
-        iou: super::PlayIou,
-        target: Option<crate::local::Target>,
-        conf: f32,
-        per_class: &BTreeMap<u32, f32>,
-        e2e: bool,
-    ) -> Option<&BatchItemResult> {
-        match &self.items.get(idx)?.status {
-            BatchItemStatus::Done(res)
-                if res.matches_current(model_id, iou, target, conf, per_class, e2e) =>
-            {
-                Some(res)
-            }
-            _ => None,
-        }
-    }
-
-    /// Computes live done/failed/running/detection counts filtered at `(conf, per_class, class_filter)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn summary(
-        &self,
-        model_id: Option<&str>,
-        iou: super::PlayIou,
-        target: Option<crate::local::Target>,
-        conf: f32,
-        per_class: &BTreeMap<u32, f32>,
-        class_filter: Option<u32>,
-        e2e: bool,
-    ) -> BatchSummary {
-        let mut s = BatchSummary { total: self.items.len(), ..Default::default() };
-        for item in &self.items {
-            match &item.status {
-                BatchItemStatus::Running => s.running += 1,
-                BatchItemStatus::Failed(_) => s.failed += 1,
-                BatchItemStatus::Done(res)
-                    if model_id
-                        .is_some_and(|m| res.matches_current(m, iou, target, conf, per_class, e2e)) =>
-                {
-                    s.done += 1;
-                    if super::inference::possibly_truncated(res.candidate_cutoff, conf, per_class) {
-                        s.truncated += 1;
-                    }
-                    s.total_detections +=
-                        filter_detections_with_per_class(&res.pred.boxes, conf, per_class, class_filter)
-                            .len();
-                }
-                _ => {}
-            }
-        }
-        s
-    }
-
-    /// True when batch item `idx` matches `filter` under the current Playground settings.
-    #[allow(clippy::too_many_arguments)]
-    pub fn item_matches_qa(
-        &self,
-        idx: usize,
-        filter: BatchQaFilter,
-        model_id: Option<&str>,
-        iou: super::PlayIou,
-        target: Option<crate::local::Target>,
-        conf: f32,
-        per_class: &BTreeMap<u32, f32>,
-        play_class: Option<u32>,
-        e2e: bool,
-    ) -> bool {
-        if filter == BatchQaFilter::All {
-            return idx < self.items.len();
-        }
-        let Some(res) =
-            model_id.and_then(|mid| self.fresh_result(idx, mid, iou, target, conf, per_class, e2e))
-        else {
-            return false;
-        };
-        let has_det =
-            |cls| !filter_detections_with_per_class(&res.pred.boxes, conf, per_class, cls).is_empty();
-        match filter {
-            BatchQaFilter::All => true,
-            BatchQaFilter::WithDetections => has_det(play_class),
-            BatchQaFilter::Empty => !has_det(play_class),
-            BatchQaFilter::ByClass(cid) => has_det(Some(cid)),
-        }
-    }
-
-    /// Indices into `self.items` matching `self.qa_filter` under the current Playground settings.
-    #[allow(clippy::too_many_arguments)]
-    pub fn filtered_indices(
-        &self,
-        model_id: Option<&str>,
-        iou: super::PlayIou,
-        target: Option<crate::local::Target>,
-        conf: f32,
-        per_class: &BTreeMap<u32, f32>,
-        play_class: Option<u32>,
-        e2e: bool,
-    ) -> Vec<usize> {
-        (0..self.items.len())
-            .filter(|&i| {
-                self.item_matches_qa(
-                    i,
-                    self.qa_filter,
-                    model_id,
-                    iou,
-                    target,
-                    conf,
-                    per_class,
-                    play_class,
-                    e2e,
-                )
-            })
-            .collect()
-    }
-
-    /// Computes live match counts for `All`, `With detections`, `Empty`, and each detected class
-    /// across fresh completed batch items.
-    #[allow(clippy::too_many_arguments)]
-    pub fn qa_counts(
-        &self,
-        model_id: Option<&str>,
-        iou: super::PlayIou,
-        target: Option<crate::local::Target>,
-        conf: f32,
-        per_class: &BTreeMap<u32, f32>,
-        play_class: Option<u32>,
-        e2e: bool,
-        model_classes: &[String],
-    ) -> BatchQaCounts {
-        let mut counts = BatchQaCounts { all: self.items.len(), ..Default::default() };
-        let mut class_imgs: BTreeMap<u32, (String, usize)> = BTreeMap::new();
-        let fallback =
-            |cid: u32| model_classes.get(cid as usize).cloned().unwrap_or_else(|| format!("class {cid}"));
-        for item in &self.items {
-            let BatchItemStatus::Done(res) = &item.status else { continue };
-            if !model_id.is_some_and(|m| res.matches_current(m, iou, target, conf, per_class, e2e)) {
-                continue;
-            }
-            if filter_detections_with_per_class(&res.pred.boxes, conf, per_class, play_class).is_empty() {
-                counts.empty += 1;
-            } else {
-                counts.with_detections += 1;
-            }
-            let mut seen = BTreeSet::new();
-            for b in res.pred.boxes.iter().filter(|b| b.score >= effective_conf(conf, per_class, b.class)) {
-                if seen.insert(b.class) {
-                    let name = if b.name.trim().is_empty() { fallback(b.class) } else { b.name.clone() };
-                    class_imgs.entry(b.class).and_modify(|(_, c)| *c += 1).or_insert((name, 1));
-                }
-            }
-        }
-        if let BatchQaFilter::ByClass(cid) = self.qa_filter {
-            class_imgs.entry(cid).or_insert_with(|| (fallback(cid), 0));
-        }
-        counts.by_class = class_imgs.into_iter().map(|(cid, (name, n))| (cid, name, n)).collect();
-        counts.by_class.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        counts
-    }
-
     /// Computes the next item index in `filtered` when stepping by `delta` (`-1` or `+1`).
     pub fn next_filtered_index(&self, filtered: &[usize], delta: i32) -> Option<usize> {
         if filtered.is_empty() {
@@ -454,46 +288,125 @@ pub(crate) fn batch_action_labels(
     }
 }
 
+/// Current Model A settings and results, borrowed together for a render, action or export.
+pub(crate) struct BatchView<'a> {
+    pub batch: &'a PlayBatchState,
+    pub model_id: Option<&'a str>,
+    pub iou: super::PlayIou,
+    pub target: Option<crate::local::Target>,
+    pub conf: f32,
+    pub per_class: &'a BTreeMap<u32, f32>,
+    pub class: Option<u32>,
+    pub e2e: bool,
+}
+
+impl<'a> BatchView<'a> {
+    /// A different IoU only invalidates results that needed NMS.
+    pub(super) fn matches(&self, result: &BatchItemResult) -> bool {
+        Some(result.model_id.as_str()) == self.model_id
+            && result.target == self.target
+            && (self.e2e || result.iou.matches(self.iou))
+            && thresholds_match(&result.per_class_conf, result.floor, self.conf, self.per_class)
+    }
+
+    /// Cached prediction usable by the current model on this image.
+    pub(crate) fn fresh(&self, index: usize) -> Option<&'a BatchItemResult> {
+        match &self.batch.items.get(index)?.status {
+            BatchItemStatus::Done(result) if self.matches(result) => Some(result),
+            _ => None,
+        }
+    }
+
+    /// Completed, current images in batch order, independent of the QA filter.
+    pub(crate) fn fresh_items(&self) -> impl Iterator<Item = (&'a PlayBatchItem, &'a BatchItemResult)> {
+        self.batch.items.iter().enumerate().filter_map(|(i, item)| Some((item, self.fresh(i)?)))
+    }
+
+    /// A Run All step skips every item that still has a usable prediction.
+    pub(crate) fn next_pending(&self, from: usize) -> Option<usize> {
+        (from..self.batch.items.len()).find(|&i| self.fresh(i).is_none())
+    }
+
+    /// Detections for the current single-image or QA class selection.
+    pub(super) fn visible<'b>(&self, result: &'b BatchItemResult) -> impl Iterator<Item = &'b ScoredBox> {
+        matching_boxes(&result.pred.boxes, self.conf, self.per_class, self.batch.effective_class(self.class))
+    }
+
+    /// Whether the filter includes the staged item, without visiting the rest of the batch.
+    pub(super) fn includes(&self, index: usize) -> bool {
+        let filter = self.batch.qa_filter;
+        index < self.batch.items.len()
+            && (filter == BatchQaFilter::All
+                || filter.includes(self.fresh(index).map(|r| self.visible(r).next().is_some())))
+    }
+
+    /// QA matching for navigation and Summary CSV, including non-completed rows under All.
+    pub(crate) fn indices(&self) -> impl Iterator<Item = usize> {
+        (0..self.batch.items.len()).filter(|&i| self.includes(i))
+    }
+
+    /// Compute totals, QA badges and the filmstrip order in one pass over the detections.
+    pub(crate) fn summary(&self, classes: &[String]) -> BatchSummary {
+        let total = self.batch.items.len();
+        let mut summary = BatchSummary { total, filtered: Vec::with_capacity(total), ..Default::default() };
+        let fallback = |id: u32| classes.get(id as usize).cloned().unwrap_or_else(|| format!("class {id}"));
+        let effective = self.batch.effective_class(self.class);
+        // The last index counted for each class replaces a separate set per image.
+        let mut counts = BTreeMap::new();
+        for (index, item) in self.batch.items.iter().enumerate() {
+            let mut detected = None;
+            match &item.status {
+                BatchItemStatus::Running => {
+                    summary.running += 1;
+                    summary.first_running.get_or_insert(index);
+                }
+                BatchItemStatus::Failed(_) => summary.failed += 1,
+                BatchItemStatus::Done(result) if self.matches(result) => {
+                    summary.done += 1;
+                    if super::inference::possibly_truncated(
+                        result.candidate_cutoff,
+                        self.conf,
+                        self.per_class,
+                    ) {
+                        summary.truncated += 1;
+                    }
+                    let mut any = false;
+                    let mut visible = 0;
+                    for b in matching_boxes(&result.pred.boxes, self.conf, self.per_class, None) {
+                        // With detections and Empty ignore the QA class chip. The total follows it.
+                        any |= self.class.is_none_or(|c| c == b.class);
+                        visible += usize::from(effective.is_none_or(|c| c == b.class));
+                        let (_, count, last) = counts.entry(b.class).or_insert_with(|| {
+                            let name =
+                                if b.name.trim().is_empty() { fallback(b.class) } else { b.name.clone() };
+                            (name, 0, None)
+                        });
+                        if *last != Some(index) {
+                            *last = Some(index);
+                            *count += 1;
+                        }
+                    }
+                    summary.with_detections += usize::from(any);
+                    summary.empty += usize::from(!any);
+                    summary.total_detections += visible;
+                    detected = Some(visible != 0);
+                }
+                _ => {}
+            }
+            if self.batch.qa_filter.includes(detected) {
+                summary.filtered.push(index);
+            }
+        }
+        if let BatchQaFilter::ByClass(id) = self.batch.qa_filter {
+            counts.entry(id).or_insert_with(|| (fallback(id), 0, None));
+        }
+        summary.by_class = counts.into_iter().map(|(id, (name, n, _))| (id, name, n)).collect();
+        summary.by_class.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        summary
+    }
+}
+
 impl FoloApp {
-    pub(super) fn play_res_is_fresh(&self, res: &BatchItemResult, e2e: bool) -> bool {
-        self.play_model.as_deref().is_some_and(|m| {
-            res.matches_current(
-                m,
-                self.play_iou_setting(),
-                self.play_target,
-                self.play_conf,
-                &self.play_thresholds.per_class,
-                e2e,
-            )
-        })
-    }
-
-    pub(super) fn play_batch_summary(&self, e2e: bool) -> BatchSummary {
-        self.play_batch.summary(
-            self.play_model.as_deref(),
-            self.play_iou_setting(),
-            self.play_target,
-            self.play_conf,
-            &self.play_thresholds.per_class,
-            self.play_batch.effective_class(self.play_class),
-            e2e,
-        )
-    }
-
-    pub(super) fn play_batch_qa_counts(&self, e2e: bool) -> BatchQaCounts {
-        let classes = self.play_shown_model().map(|m| m.classes.as_slice()).unwrap_or(&[]);
-        self.play_batch.qa_counts(
-            self.play_model.as_deref(),
-            self.play_iou_setting(),
-            self.play_target,
-            self.play_conf,
-            &self.play_thresholds.per_class,
-            self.play_class,
-            e2e,
-            classes,
-        )
-    }
-
     /// Updates the Single-mode class filter (or clears both `play_class` and any active
     /// `BatchQaFilter::ByClass`), clears stale hover state, and reconciles the staged batch item.
     pub(crate) fn set_play_single_class(&mut self, class: Option<u32>, cx: &mut Context<Self>) {
@@ -506,25 +419,70 @@ impl FoloApp {
         self.reconcile_play_batch_active(cx);
         cx.notify();
     }
-
-    /// Returns the currently filtered Playground batch indices under `play_batch.qa_filter`.
-    pub(crate) fn play_batch_filtered_indices(&self) -> Vec<usize> {
-        self.play_batch.filtered_indices(
-            self.play_model.as_deref(),
-            self.play_iou_setting(),
-            self.play_target,
-            self.play_conf,
-            &self.play_thresholds.per_class,
-            self.play_class,
-            self.play_e2e(),
-        )
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::test_util::{batch_done, batch_result, sbox, sbox_rect};
     use super::*;
+
+    fn view<'a>(batch: &'a PlayBatchState, overrides: &'a BTreeMap<u32, f32>) -> BatchView<'a> {
+        BatchView {
+            batch,
+            model_id: Some("m_1"),
+            iou: crate::screens::playground::PlayIou::new(0.7, false),
+            target: None,
+            conf: 0.25,
+            per_class: overrides,
+            class: None,
+            e2e: false,
+        }
+    }
+
+    #[test]
+    fn filmstrip_and_navigation_agree_on_duplicate_classes_and_incomplete_items() {
+        let mut batch = PlayBatchState::default();
+        batch.items.push(batch_done(
+            "a.jpg",
+            vec![sbox(2, "", 0.25), sbox(1, "square", 0.6), sbox(2, "other", 0.8)],
+        ));
+        batch.items.push(batch_done("b.jpg", vec![sbox(2, "second", 0.9)]));
+        batch.items.push(batch_done("empty.jpg", vec![]));
+        let mut stale = batch_done("stale.jpg", vec![sbox(1, "square", 0.9)]);
+        if let BatchItemStatus::Done(res) = &mut stale.status {
+            res.model_id = "previous".into();
+        }
+        batch.items.push(stale);
+        for status in
+            [BatchItemStatus::Failed("error".into()), BatchItemStatus::Pending, BatchItemStatus::Running]
+        {
+            let mut item = batch_done("other.jpg", vec![]);
+            item.status = status;
+            batch.items.push(item);
+        }
+        let empty = BTreeMap::new();
+        for (filter, expected, detections) in [
+            (BatchQaFilter::All, vec![0, 1, 2, 3, 4, 5, 6], 1),
+            (BatchQaFilter::WithDetections, vec![0], 1),
+            (BatchQaFilter::Empty, vec![1, 2], 1),
+            (BatchQaFilter::ByClass(2), vec![0, 1], 3),
+            (BatchQaFilter::ByClass(9), vec![], 0),
+        ] {
+            batch.qa_filter = filter;
+            let current = BatchView { class: Some(1), ..view(&batch, &empty) };
+            let summary = current.summary(&["zero".into(), "one".into(), "two".into()]);
+            assert_eq!(summary.filtered, expected, "{filter:?}");
+            assert_eq!(current.indices().collect::<Vec<_>>(), expected, "{filter:?}");
+            assert_eq!((summary.done, summary.failed, summary.first_running), (3, 1, Some(6)));
+            assert!(!current.includes(batch.items.len()));
+            assert_eq!((summary.with_detections, summary.empty), (1, 2));
+            assert_eq!(summary.total_detections, detections);
+            assert_eq!(&summary.by_class[..2], &[(2, "two".into(), 2), (1, "square".into(), 1)]);
+            if filter == BatchQaFilter::ByClass(9) {
+                assert_eq!(summary.by_class[2], (9, "class 9".into(), 0));
+            }
+        }
+    }
 
     #[test]
     fn scan_freshness_summary_and_qa_filters() {
@@ -566,17 +524,16 @@ mod tests {
             ("m_1", 0.7, None, 0.02, &empty, false, false),
             ("m_1", 0.7, None, 0.25, &ov, false, false),
         ] {
-            assert_eq!(
-                res.matches_current(
-                    model,
-                    crate::screens::playground::PlayIou::new(iou, false),
-                    target,
-                    conf,
-                    pc,
-                    e2e
-                ),
-                want
-            );
+            let batch = PlayBatchState::default();
+            let current = BatchView {
+                model_id: Some(model),
+                iou: crate::screens::playground::PlayIou::new(iou, false),
+                target,
+                conf,
+                e2e,
+                ..view(&batch, pc)
+            };
+            assert_eq!(current.matches(&res), want);
         }
 
         let mut st = PlayBatchState {
@@ -596,8 +553,7 @@ mod tests {
             ..Default::default()
         };
         assert!(st.is_active() && batch_tile_label("shapes / a.png") == "a.png");
-        let default_iou = crate::screens::playground::PlayIou::new(0.7, false);
-        let s = st.summary(Some("m_1"), default_iou, None, 0.25, &empty, None, false);
+        let s = view(&st, &empty).summary(&[]);
         assert_eq!((s.total, s.done, s.running, s.total_detections), (2, 1, 1, 1));
         assert!(st.cancel() && !st.running && matches!(st.items[1].status, BatchItemStatus::Pending));
 
@@ -617,20 +573,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let filt = |q: &PlayBatchState| {
-            q.filtered_indices(Some("m_1"), default_iou, None, 0.25, &empty, None, false)
-        };
-        let counts = qa.qa_counts(
-            Some("m_1"),
-            default_iou,
-            None,
-            0.25,
-            &empty,
-            None,
-            false,
-            &["circle".into(), "square".into()],
-        );
-        assert_eq!((counts.all, counts.with_detections, counts.empty), (4, 2, 1));
+        let filt = |q: &PlayBatchState| view(q, &empty).indices().collect::<Vec<_>>();
+        let counts = view(&qa, &empty).summary(&["circle".into(), "square".into()]);
+        assert_eq!((counts.total, counts.with_detections, counts.empty), (4, 2, 1));
         assert_eq!(counts.by_class, [(0, "circle".into(), 2), (1, "square".into(), 1)]);
         qa.qa_filter = BatchQaFilter::WithDetections;
         let dets = filt(&qa);
