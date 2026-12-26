@@ -170,6 +170,7 @@ pub(crate) struct LayoutTree {
     previous_text_measures: Vec<Option<TextMeasure>>,
     previous_uniform_lists: Vec<UniformListMeasure>,
     previous_custom_measures: Vec<CustomMeasure>,
+    previous_caches_len: usize,
     scale: u32,
     previous_scale: u32,
     by_sig: HashMap<u64, u32, BuildHasherDefault<FxHasher>>,
@@ -188,6 +189,7 @@ impl LayoutTree {
         std::mem::swap(&mut self.text_measures, &mut self.previous_text_measures);
         std::mem::swap(&mut self.uniform_lists, &mut self.previous_uniform_lists);
         std::mem::swap(&mut self.custom_measures, &mut self.previous_custom_measures);
+        self.previous_caches_len = self.caches.len();
         self.nodes.clear();
         self.styles.clear();
         self.caches.clear();
@@ -200,14 +202,18 @@ impl LayoutTree {
         let node_room = room(self.previous.len());
         trim(&mut self.nodes, node_room);
         trim(&mut self.styles, room(self.previous_styles.len()));
-        trim_shrink_only(&mut self.caches, node_room);
+        trim_shrink_only(&mut self.caches, room(self.previous_caches_len));
         trim(&mut self.children, room(self.previous_children.len()));
         trim(&mut self.text_measures, room(self.previous_text_measures.len()));
         trim(&mut self.uniform_lists, room(self.previous_uniform_lists.len()));
         trim_shrink_only(&mut self.custom_measures, room(self.previous_custom_measures.len()));
 
         self.by_sig.clear();
+        if self.by_sig.capacity() > node_room * 2 {
+            self.by_sig.shrink_to(node_room);
+        }
         self.sig_next.clear();
+        trim(&mut self.sig_next, node_room);
         self.sig_next.resize(self.previous.len(), END_CHAIN);
         for ix in (0..self.previous.len()).rev() {
             let sig = self.previous[ix].sig;
@@ -329,11 +335,14 @@ impl LayoutTree {
         font_generation: u64,
     ) -> NodeId {
         self.scale = scale_factor.to_bits();
-        let mut hasher = FxHasher::default();
-        match &style {
-            Some(s) => s.hash_into(&mut hasher),
-            None => hasher.write_u64(LayoutStyle::default_style_hash()),
-        }
+        let mut hasher = match &style {
+            Some(s) => {
+                let mut h = FxHasher::default();
+                s.hash_into(&mut h);
+                h
+            }
+            None => LayoutStyle::default_hasher(),
+        };
         0u8.hash(&mut hasher);
         for child in children {
             self.nodes[usize::from(*child)].sig.hash(&mut hasher);
@@ -370,8 +379,7 @@ impl LayoutTree {
     ) -> NodeId {
         self.scale = scale_factor.to_bits();
         let hash = text_measure_hash(&text, font_size, line_height, runs.as_deref(), text_style);
-        let mut hasher = FxHasher::default();
-        hasher.write_u64(LayoutStyle::default_style_hash());
+        let mut hasher = LayoutStyle::default_hasher();
         1u8.hash(&mut hasher);
         hash.hash(&mut hasher);
         let sig = hasher.finish();
@@ -612,6 +620,10 @@ impl LayoutTree {
 
     pub(crate) fn allocated_caches(&self) -> usize {
         self.caches.len()
+    }
+
+    pub(crate) fn caches_capacity(&self) -> usize {
+        self.caches.capacity()
     }
 }
 

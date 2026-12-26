@@ -159,13 +159,13 @@ impl Window {
         text: &str,
         cx: &mut App,
     ) {
+        let bounds = bounds.unwrap_or_else(|| panic!("text {text:?} was not prepainted"));
         let state = self
             .layout_engine_mut()
             .tree
             .text_measure_mut(id.0)
             .and_then(|tm| tm.cached.take())
             .unwrap_or_else(|| panic!("text {text:?} was not measured"));
-        let bounds = bounds.unwrap_or_else(|| panic!("text {text:?} was not prepainted"));
         paint_text_lines(&state, bounds, self, cx);
         if let Some(tm) = self.layout_engine_mut().tree.text_measure_mut(id.0) {
             tm.cached = Some(state);

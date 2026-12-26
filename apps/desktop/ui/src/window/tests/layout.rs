@@ -5,7 +5,7 @@ use taffy::{AvailableSpace as Space, LayoutInput, Line, RequestedAxis, RunMode, 
 
 use super::*;
 use crate::{
-    AvailableSpace, Div, Edges, InteractiveElement, Length, ParentElement, SharedString,
+    AvailableSpace, Div, Edges, Empty, InteractiveElement, Length, ParentElement, SharedString,
     StatefulInteractiveElement, Style, Styled, div, relative,
     window::{MeasureKey, layout_tree::LayoutTree},
 };
@@ -708,6 +708,11 @@ fn lazy_caches_and_intrusive_duplicate_sig_matching() {
     w.refresh_frame();
     assert_eq!(w.layout_stats(), (1, 0));
     assert_eq!(w.read(|win| win.layout_engine.as_ref().expect("engine").tree.allocated_caches()), 0);
+    // A second steady frame trims Frame 0's full-tree Taffy cache slab down to the steady-state floor.
+    w.refresh_frame();
+    assert_eq!(w.layout_stats(), (1, 0));
+    let steady_cap = w.read(|win| win.layout_engine.as_ref().expect("engine").tree.caches_capacity());
+    assert!(steady_cap <= 24, "expected Frame 0 cache slab to shrink in steady state, got cap={steady_cap}");
 
     changed.set(Some(37));
     w.refresh_frame();
@@ -717,4 +722,26 @@ fn lazy_caches_and_intrusive_duplicate_sig_matching() {
     // Only the diverged root + changed item should need Taffy caches (far fewer than all 129 nodes).
     let caches = w.read(|win| win.layout_engine.as_ref().expect("engine").tree.allocated_caches());
     assert!(caches < 16, "expected lazy cache allocation on partial reuse, got {caches}");
+}
+
+#[test]
+fn default_style_none_and_some_default_cross_reuse() {
+    let flip = Rc::new(Cell::new(false));
+    let flip_for_view = flip.clone();
+    let mut w = Win::open(160., 80., 1.0, move |_: &mut Window, _: &mut Context<TestView>| {
+        let swapped = flip_for_view.get();
+        let a: AnyElement = if swapped { div().into_any_element() } else { Empty.into_any_element() };
+        let b: AnyElement = if swapped { Empty.into_any_element() } else { div().into_any_element() };
+        div().size_full().flex().child(a).child(b)
+    });
+
+    // Swapping Empty (`None` default style) with default-styled `div()` (`Some(LayoutStyle::DEFAULT)`)
+    // must produce identical signatures and cross-reuse with zero fresh layout work.
+    flip.set(true);
+    w.refresh_frame();
+    assert_eq!(w.layout_stats(), (1, 0));
+
+    flip.set(false);
+    w.refresh_frame();
+    assert_eq!(w.layout_stats(), (1, 0));
 }

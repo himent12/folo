@@ -63,7 +63,7 @@ previous frame computed (`window/layout_tree/`): a subtree whose nodes, styles a
 the same layout requests from last frame's records instead of running taffy again, so the result is exactly a
 fresh layout's; styles are stored in a compact `Copy` `LayoutStyle`, Taffy per-node caches allocate lazily only
 when a node runs fresh layout, previous-frame matching uses an O(1) intrusive signature chain, and reused text
-leaves skip re-shaping/re-truncation while keeping their `WindowTextSystem` cache entries alive lock-free.
+leaves skip re-shaping/re-truncation while keeping their `WindowTextSystem` cache entries alive in one scoped lock session.
 Within a frame, a node's cached final layout is not reused once the node has been measured
 again since it was stored: taffy's block algorithm lays a block's children out at the width it measures with.
 And an element that only animates its opacity (`with_opacity_animation`: the breathing status dot, fades, shimmers) is painted once inside an opacity group (`opacity.rs`, `window/draw.rs`); at

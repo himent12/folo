@@ -202,7 +202,7 @@ paint into a `Scene`, then rasterize and present the damage. Three things keep i
   order, they are answered from the records and nothing under the node runs; reused text leaves carry their
   shaped lines forward directly from inline `TextMeasure` storage (updating plain-text decoration runs in place
   if only colour/underline/strikethrough/background changed) and touch their `WindowTextSystem` cache keys
-  lock-free instead of replaying shaping/truncation, while custom keyed leaves replay last frame's measure calls
+  via one scoped cache-lock session instead of replaying shaping/truncation, while custom keyed leaves replay last frame's measure calls
   in order. The first request that differs makes the node diverge: its subtree forgets everything and is laid out
   from scratch, the requests it already answered included. Every result, every measure call and every final
   position is therefore exactly what laying out a fresh tree gives (GPUI's behaviour); only the cost differs.

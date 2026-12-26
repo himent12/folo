@@ -183,6 +183,12 @@ impl LayoutStyle {
         });
         *HASH
     }
+
+    /// Precomputed [`FxHasher`] seeded with [`Self::DEFAULT`], matching `DEFAULT.hash_into(&mut h)`.
+    #[inline]
+    pub(crate) fn default_hasher() -> FxHasher {
+        FxHasher::from_hash(Self::default_style_hash())
+    }
 }
 
 impl Default for LayoutStyle {

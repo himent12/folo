@@ -151,6 +151,8 @@ impl View<'_> {
     }
 
     pub(super) fn finish(&mut self, root: NodeId) {
+        let text_system = self.window.text_system.clone();
+        let mut touch = None;
         let mut stack: SmallVec<[(usize, bool); 64]> = SmallVec::from_elem((usize::from(root), false), 1);
         while let Some((ix, covered)) = stack.pop() {
             let node = &self.tree.nodes[ix];
@@ -158,10 +160,12 @@ impl View<'_> {
             if node.reusable {
                 let (matched, len) = (node.matched as usize, node.requests.len());
                 if matched > 0 && matched < len {
+                    touch = None;
                     self.diverge(ix);
                     continue;
                 }
                 if matched == 0 && len > 0 && !covered {
+                    touch = None;
                     self.reset_subtree(ix, true);
                     continue;
                 }
@@ -171,19 +175,27 @@ impl View<'_> {
                             let tm =
                                 self.tree.text_measures[slot as usize].as_ref().expect("text measure slot");
                             if tm.cached.is_some() {
-                                self.window.text_system.touch_wrapped_keys(&tm.cache_keys);
+                                if !tm.cache_keys.is_empty() {
+                                    touch
+                                        .get_or_insert_with(|| text_system.begin_touch_wrapped())
+                                        .touch(&tm.cache_keys);
+                                }
                                 if let Some(ext) = tm.external_layout.as_ref() {
                                     *ext.0.borrow_mut() = tm.cached.clone();
                                 }
                                 self.tree.nodes[ix].measured_now = true;
                             } else {
+                                touch = None;
                                 self.replay(ix);
                             }
                         }
                         MeasuredSlot::UniformList(_) => {
                             self.tree.nodes[ix].measured_now = true;
                         }
-                        MeasuredSlot::Custom(_) => self.replay(ix),
+                        MeasuredSlot::Custom(_) => {
+                            touch = None;
+                            self.replay(ix);
+                        }
                         MeasuredSlot::None => {}
                     }
                 }
