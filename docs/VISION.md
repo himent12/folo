@@ -54,6 +54,10 @@ differentiable, so it works on folo-core tensors.
   decode + NMS; decode runs on the outputs' device, NMS on the CPU), `predict_detections` / `HeadOutput::detections`
   (on a GPU the decode runs in one kernel that keeps only the candidates above `conf`, and only those are
   downloaded), `to_device()`, and `.folo` save / load (`open_on(path, device)`) / transfer through folo-nn.
+- For single-label F32 heads on the CPU, `HeadOutput::detections` borrows the box and class maps together
+  for each block of 1024 anchors. Channel slices of one storage share a read lock, even with gaps between
+  images. Other layouts need at most one block of class logits copied per task. A write between tasks
+  triggers a serial read of the whole batch so every candidate comes from the same snapshot.
 
 ### FOLO v2-Iso (`model/v2/`)
 Clean-sheet, hardware-co-designed detector family (`folo2-n/s/m/l/x`) built on standard CPU/GPU autograd primitives and

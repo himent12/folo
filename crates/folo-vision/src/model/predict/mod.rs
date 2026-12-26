@@ -16,11 +16,12 @@ pub(super) use dfl_aux::{
     precision_from_moments,
 };
 
-use folo_core::backend::DETECT_RECORD_WORDS;
+use folo_core::backend::{DETECT_RECORD_WORDS, View};
 use folo_core::{CpuStorage, DType, DetectDecode, Device, Tensor, no_grad};
 use folo_nn::{Error, Module, Result};
 use rayon::prelude::*;
 
+use super::attn_simd::with_stack_or_heap;
 use super::lazy_gpu::{device_anchors_tensor, device_bins, device_decode_consts};
 use super::{FoloModel, HeadMode, HeadOutput, ImageCandidates};
 use crate::boxes::Xyxy;
@@ -327,9 +328,9 @@ impl HeadOutput {
             .collect())
     }
 
-    /// Single-label CPU candidate extraction straight from channel-major `F32` outputs (borrowed, not copied),
-    /// matching [`HeadOutput::candidates_on_device`] and [`HeadOutput::decode_images`]. `None` when shapes or
-    /// dtypes require the full path.
+    /// Single-label CPU candidate extraction from `F32` outputs, matching [`HeadOutput::candidates_on_device`]
+    /// and [`HeadOutput::decode_images`]. Borrows channel-major images and gathers only strided class blocks.
+    /// Returns `None` when shapes or dtypes require the full path.
     pub(crate) fn candidates_on_cpu(&self, nms: &NmsConfig) -> Result<Option<Vec<ImageCandidates>>> {
         let (b, a, nc, rm) = (self.batch(), self.num_anchors(), self.num_classes, self.reg_max);
         if self.box_raw.dims() != [b, 4 * rm, a] || self.cls_raw.dims() != [b, nc, a] || a == 0 || nc == 0 {
@@ -342,48 +343,50 @@ impl HeadOutput {
         let wants = self.dfl_wants(nms);
         let want_strides = self.wants_strides(nms);
         let cand_conf = nms.candidate_conf_for(self.mode);
-        let block = |cl: &[f32], rg: &[f32], j0: usize, j1: usize| {
-            let mut found = Vec::new();
-            single_label_block(cl, a, j0, j1, cand_conf, &mut found);
-            let mut bins = vec![0f32; rm];
-            let mut out = ImageCandidates::with_capacity(found.len(), wants, want_strides);
-            for (j, class, score) in found {
-                let j = j as usize;
-                let (point, st) = (anchors.points[j], anchors.strides[j]);
-                let (bbox, p, bp, ent) = dfl_box(&mut bins, |i| rg[i * a + j], point, st, wants);
-                let bbox = bbox.remove_dfl_margin(anchors.dfl_margin);
-                out.push_cand(Candidate { anchor: j as u32, class, score, bbox }, p, bp, ent, st);
-            }
-            out
-        };
         let blocks = a.div_ceil(CPU_DECODE_BLOCK);
-        let images = |reg: &[f32], cls: &[f32]| -> Vec<ImageCandidates> {
-            (0..b)
-                .into_par_iter()
-                .map(|i| {
-                    let cl = &cls[i * nc * a..(i + 1) * nc * a];
-                    let rg = &reg[i * 4 * rm * a..(i + 1) * 4 * rm * a];
-                    let parts: Vec<_> = (0..blocks)
-                        .into_par_iter()
-                        .map(|t| block(cl, rg, t * CPU_DECODE_BLOCK, ((t + 1) * CPU_DECODE_BLOCK).min(a)))
-                        .collect();
-                    let mut out = ImageCandidates::empty(wants, want_strides);
-                    for p in parts {
-                        out.extend_from(p);
-                    }
-                    out
-                })
-                .collect()
+        let tasks = b * blocks;
+        let heads = [&self.cls_raw, &self.box_raw];
+        let block = |views: &[View<'_>], k: usize| -> Result<ImageCandidates> {
+            let (i, j0) = (k / blocks, k % blocks * CPU_DECODE_BLOCK);
+            let found = scan_class_view(views[0], i, j0, (j0 + CPU_DECODE_BLOCK).min(a), cand_conf)?;
+            let rg = views[1].storage.as_cpu("candidates_on_cpu")?.as_f32("candidates_on_cpu")?;
+            let s = views[1].layout.strides();
+            let base = views[1].layout.offset() + i * s[0];
+            with_stack_or_heap::<f32, 16, _>(rm, 0., |bins| {
+                let mut out = ImageCandidates::with_capacity(found.len(), wants, want_strides);
+                for (anchor, class, score) in found {
+                    let j = anchor as usize;
+                    let (point, st) = (anchors.points[j], anchors.strides[j]);
+                    let column = base + j * s[2];
+                    let (bbox, p, bp, ent) = dfl_box(bins, |c| rg[column + c * s[1]], point, st, wants);
+                    let bbox = bbox.remove_dfl_margin(anchors.dfl_margin);
+                    out.push_cand(Candidate { anchor, class, score, bbox }, p, bp, ent, st);
+                }
+                Ok(out)
+            })
         };
-        // Views of one storage (e.g. channel slices of one `[B, 4·reg_max + nc, A]` tensor) are not borrowed
-        // twice: a second read lock on a storage while a writer queues for it could deadlock. Copy one instead.
-        let imgs = if self.box_raw.same_storage(&self.cls_raw) {
-            let cls = self.cls_raw.to_vec::<f32>()?;
-            self.box_raw.with_f32_slice(|reg| images(reg, &cls))?
-        } else {
-            self.box_raw.with_f32_slice(|reg| self.cls_raw.with_f32_slice(|cls| images(reg, cls)))??
-        };
-        Ok(Some(imgs))
+        // A Rayon join can run a pending writer on this worker. Borrow both heads only inside
+        // a leaf, deduplicating aliases. A write between leaves invalidates the entire batch.
+        if tasks > 1 {
+            let before = heads.map(Tensor::storage_write_generation);
+            let parts: Vec<_> =
+                (0..tasks).into_par_iter().map(|k| Tensor::try_with_views(&heads, |v| block(v, k))).collect();
+            if before == heads.map(Tensor::storage_write_generation) && parts.iter().all(Option::is_some) {
+                return merge_candidate_blocks(parts.into_iter().flatten(), b, blocks).map(Some);
+            }
+        }
+        // One block or a racing writer: read a single snapshot serially. Wait for a busy
+        // storage without holding the other head's lock, then retry the pair.
+        loop {
+            if let Some(images) = Tensor::try_with_views(&heads, |v| {
+                merge_candidate_blocks((0..tasks).map(|k| block(v, k)), b, blocks)
+            }) {
+                return images.map(Some);
+            }
+            for head in heads {
+                head.with_view(|_| ());
+            }
+        }
     }
 
     /// The anchors as `[3, A]` on `dev`: point x, point y (grid units), stride.
@@ -628,6 +631,55 @@ impl HeadOutput {
     }
 }
 
+// One [C, A] image can be contiguous even if the batch is a slice of a joint head.
+// For other layouts gather just this block, without invoking Rayon under the read lock.
+fn scan_class_view(view: View<'_>, i: usize, j0: usize, j1: usize, conf: f32) -> Result<Vec<Found>> {
+    let data = view.storage.as_cpu("candidates_on_cpu")?.as_f32("candidates_on_cpu")?;
+    let s = view.layout.strides();
+    let base = view.layout.offset() + i * s[0];
+    let (nc, a) = (view.layout.dims()[1], view.layout.dims()[2]);
+    let mut found = Vec::new();
+    if s[2] == 1 && (s[1] == a || nc == 1) {
+        single_label_block(&data[base..base + nc * a], a, j0, j1, conf, &mut found);
+    } else {
+        let len = j1 - j0;
+        let mut packed = Vec::with_capacity(nc * len);
+        for c in 0..nc {
+            let row = base + c * s[1];
+            if s[2] == 1 {
+                packed.extend_from_slice(&data[row + j0..row + j1]);
+            } else {
+                packed.extend((j0..j1).map(|j| data[row + j * s[2]]));
+            }
+        }
+        single_label_block(&packed, len, 0, len, conf, &mut found);
+        for (j, ..) in &mut found {
+            *j += j0 as u32;
+        }
+    }
+    Ok(found)
+}
+
+fn merge_candidate_blocks(
+    mut parts: impl Iterator<Item = Result<ImageCandidates>>,
+    batch: usize,
+    blocks: usize,
+) -> Result<Vec<ImageCandidates>> {
+    let mut images = Vec::with_capacity(batch);
+    while let Some(first) = parts.next() {
+        let mut image = first?;
+        for part in parts.by_ref().take(blocks - 1) {
+            if image.cands.is_empty() {
+                image = part?;
+            } else {
+                image.extend_from(part?);
+            }
+        }
+        images.push(image);
+    }
+    Ok(images)
+}
+
 fn read_candidate_records(
     cands: &Tensor,
     b: usize,
@@ -832,5 +884,92 @@ impl FoloModel {
         }
         let _g = no_grad();
         self.forward(x)?.detections(nms)
+    }
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+    use crate::decode::make_anchors;
+    use crate::fusion::{BoxFusion, ScoreRule};
+
+    #[test]
+    fn shared_head_views_match_packed_candidates() {
+        let anchors = make_anchors(256, 256, &[8, 16], 0.5);
+        let a = anchors.len();
+        let mut data = vec![-30.0f32; 2 * 16 * a];
+        for (i, img) in data.chunks_exact_mut(16 * a).enumerate() {
+            for (k, v) in img[a..13 * a].iter_mut().enumerate() {
+                *v = ((k + i) % 31) as f32 * 0.125;
+            }
+            let cls = &mut img[13 * a..15 * a];
+            cls[2] = f32::NAN;
+            cls[a + 2] = 1.0;
+            cls[1023] = 20.0;
+            cls[a + 1023] = 30.0; // equal rounded scores, first class owns it
+            cls[a + 1024 + i] = 0.25;
+        }
+        let joint = Tensor::from_vec(data, [2, 16, a]).unwrap();
+        let padded = Tensor::cat(&[&joint, &Tensor::ones([2, 16, 1])], 2).unwrap().narrow(2, 0, a).unwrap();
+        let strided = joint.transpose(1, 2).unwrap().contiguous().unwrap().transpose(1, 2).unwrap();
+        let repeated = joint.narrow(0, 0, 1).unwrap().broadcast_to([2, 16, a]).unwrap();
+        let nms = NmsConfig { fusion: BoxFusion::Sebf, score: ScoreRule::DflRank, ..NmsConfig::default() };
+        // Offset channel slices, non-unit anchor stride, broadcast batches and overlapping views.
+        for (t, start) in [(&joint, 1), (&padded, 1), (&strided, 1), (&repeated, 1), (&joint, 2)] {
+            let head = HeadOutput {
+                box_raw: t.narrow(1, start, 12).unwrap(),
+                cls_raw: t.narrow(1, 13, 2).unwrap(),
+                mode: HeadMode::O2m,
+                o2o: None,
+                anchors: anchors.clone(),
+                reg_max: 3,
+                num_classes: 2,
+            };
+            let packed = HeadOutput {
+                box_raw: head.box_raw.contiguous().unwrap(),
+                cls_raw: head.cls_raw.contiguous().unwrap(),
+                ..head.clone()
+            };
+            let actual = head.candidates_on_cpu(&nms).unwrap().unwrap();
+            assert_eq!(actual, packed.candidates_on_cpu(&nms).unwrap().unwrap());
+            let owners: Vec<_> =
+                actual[0].cands.iter().map(|c| (c.anchor, c.class, c.score.to_bits())).collect();
+            assert_eq!(owners, [(1023, 0, 1f32.to_bits()), (1024, 1, sigmoid(0.25).to_bits())]);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fifo_writer_can_run_between_blocks_without_splitting_the_batch() {
+        // A nested join on a FIFO worker runs the older writer before the second image.
+        #[allow(deprecated)]
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+        for disjoint in [true, false] {
+            let storage = Tensor::full([3, 1, 1], -30.0);
+            let head = HeadOutput {
+                box_raw: Tensor::zeros([2, 8, 1]),
+                cls_raw: storage.narrow(0, 0, 2).unwrap(),
+                mode: HeadMode::O2m,
+                o2o: None,
+                anchors: make_anchors(8, 8, &[8], 0.5),
+                reg_max: 2,
+                num_classes: 1,
+            };
+            let dst = if disjoint { storage.narrow(0, 2, 1).unwrap() } else { storage };
+            let (tx, rx) = std::sync::mpsc::channel();
+            pool.spawn(move || {
+                let (images, ()) = rayon::join(
+                    || head.detections(&NmsConfig::default()).unwrap(),
+                    || dst.update_f32(|v| v.fill(1.)).unwrap(),
+                );
+                tx.send(images).unwrap();
+            });
+            let images = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked tensor writer");
+            assert_eq!(images.len(), 2);
+            assert_eq!(images[0], images[1]);
+            if disjoint {
+                assert!(images[0].is_empty());
+            }
+        }
     }
 }

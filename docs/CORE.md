@@ -1155,6 +1155,10 @@ In-place updates for optimizers (`sub_assign`, `add_scaled_assign`, `copy_from`,
 refuse to touch a tensor that requires grad unless `no_grad` is active, and bump the storage version: backward
 through a graph that saved the old values fails with `Error::ModifiedInPlace` instead of using stale data.
 
+`Tensor::storage_write_generation()` advances under the exclusive lock, including for unversioned writes.
+CPU readers can compare the generation before and after a set of read-locked tasks to detect writes between
+them. The autograd version can advance while a writer is still waiting for the lock.
+
 ## Custom and fused ops
 - `Tensor::custom_op(name, inputs, output, backward)` lets downstream crates record fused kernels (Conv+BN+SiLU,
   BatchNorm, DFL / CIoU losses) with a hand-written backward; inputs and output are version-checked like built-in ops
