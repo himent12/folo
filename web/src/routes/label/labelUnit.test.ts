@@ -140,6 +140,11 @@ describe('boxEdit geometry, History, and sequence helpers', () => {
       expect(grab([original, copy], 1, 62, 148, 8)).toEqual({ kind: 'move', index: 1 });
       expect(grab([copy, original], 0, 62, 148, 8)).toEqual({ kind: 'move', index: 0 });
     }
+    // Moving up 8 px would round 8.35 - 8 to 0.3 and make the copy taller after save.
+    const tall = box(100, 8.35, 180, 300), moved = duplicateBox(tall, 400, 300);
+    expect(moved.y1).toBeGreaterThanOrEqual(0);
+    expect(moved.y1).toBeLessThan(tall.y1);
+    expect(grab([tidy(tall), tidy(moved)], 1, 148, 150, 8)).toEqual({ kind: 'move', index: 1 });
   });
 
   it('fits, grabs handles/boxes, moves/resizes/draws, settles clicks, and clamps degenerate inputs', () => {

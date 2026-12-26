@@ -98,10 +98,20 @@ export const sameBox = (a: Box, b: Box): boolean => a.class === b.class && a.x1 
 export const sameBoxes = (a: readonly Box[], b: readonly Box[]): boolean => a.length === b.length && a.every((x, i) => sameBox(x, b[i]!));
 export function duplicateBox(b: Box, width: number, height: number): Box {
   const c = clampBox(b, width, height), step = Math.max(8, Math.round(Math.min(width, height) * 0.02));
-  const dx = c.x2 + step <= width ? step : c.x1 - step >= 0 ? -step : Math.max(0, width - c.x2);
-  const dy = c.y2 + step <= height ? step : c.y1 - step >= 0 ? -step : Math.max(0, height - c.y2);
-  // Keep the original's subpixel dimensions until both boxes are rounded on save.
-  return nudge(c, dx, dy, width, height);
+  const offset = (lo: number, hi: number, limit: number) => {
+    // Try the largest shift that fits on the save grid. Check both rounded ends
+    // because even a whole-pixel translation can flip a half-tenth rounding tie.
+    const span = (d: number) => Math.round((hi + d) * 10) - Math.round((lo + d) * 10);
+    const size = span(0), room = Math.min(step, Math.max(lo, limit - hi));
+    for (let i = Math.ceil(room * 10); i > 0; i--) {
+      const d = i / 10;
+      if (hi + d <= limit && span(d) === size) return d;
+      if (lo >= d && span(-d) === size) return -d;
+    }
+    return 0;
+  };
+  const dx = offset(c.x1, c.x2, width), dy = offset(c.y1, c.y2, height);
+  return { class: c.class, x1: c.x1 + dx, y1: c.y1 + dy, x2: c.x2 + dx, y2: c.y2 + dy };
 }
 export function adaptBoxesToImage(boxes: readonly Box[], fromWidth: number, fromHeight: number, toWidth: number, toHeight: number, classCount: number): Box[] {
   if (toWidth <= 0 || toHeight <= 0 || classCount <= 0) return [];
