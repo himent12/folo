@@ -3,10 +3,10 @@ import Check from '$icons/check';
 import FlaskConical from '$icons/flask-conical';
 import RefreshCw from '$icons/refresh-cw';
 import Trash2 from '$icons/trash-2';
-import { computed, css, For, Index, signal } from 'fw';
+import { computed, css, For, signal } from 'fw';
 import { hub } from '$lib/api/index';
+import type { Resource } from '$lib/api/resource';
 import type { RlEnv } from '$lib/api/types';
-import { classColor } from '$lib/design/tokens';
 import { count, num } from '$lib/format';
 import { AGENT_NAME } from '$lib/label';
 import Badge from '$lib/ui/Badge';
@@ -16,8 +16,8 @@ import ErrorState from '$lib/ui/ErrorState';
 import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
-import Skeleton from '$lib/ui/Skeleton';
 import { toast } from '$lib/ui/toast';
+import { CardClasses, CardSkeletons, cardList } from './Controls';
 import { DIFFICULTY_LABEL, DIFFICULTY_TONE, formatActionSpace, type EnvSourceFilter } from './state';
 
 const FILTER_OPTIONS: { value: EnvSourceFilter; label: string }[] = [
@@ -35,31 +35,26 @@ function sourceLabel(env: RlEnv): string {
 }
 
 export default function EnvGallery(props: {
-  envs: RlEnv[];
-  loading: boolean;
-  error: unknown;
+  source: Resource<RlEnv[]>;
   selectedIds: readonly string[];
   loadedSelectionCount: number;
   onToggle: (id: string) => void;
   onSelectIds: (ids: string[]) => void;
   onDeleted: (id: string) => void;
-  onRetry: () => void;
 }) {
-  const filter = signal<EnvSourceFilter>('all');
+  const { filter, items: envs, visible, retry } = cardList<RlEnv, EnvSourceFilter>(props.source, (e) => e.source);
+  const loading = computed(() => props.source.loading || props.source.refreshing);
+  const error = computed(() => props.source.error ?? props.source.stale);
   const seeds = signal<Record<string, number>>({});
   const deleting = signal<string | null>(null);
 
   const selectedSet = computed(() => new Set(props.selectedIds));
   const incomplete = computed(() => props.loadedSelectionCount !== props.selectedIds.length);
   const refreshNotice = computed(() => {
-    if (props.error) return props.envs.length ? 'Could not refresh RL environments.' : null;
-    return incomplete.get() && !props.loading ? 'Some selected environments are missing.' : null;
+    if (error.get()) return envs.get().length ? 'Could not refresh RL environments.' : null;
+    return incomplete.get() && !loading.get() ? 'Some selected environments are missing.' : null;
   });
-  const visible = computed(() => {
-    const f = filter.get();
-    return f === 'all' ? props.envs : props.envs.filter((e) => e.source === f);
-  });
-  const agentEnvs = computed(() => props.envs.filter((e) => e.source === 'agent'));
+  const agentEnvs = computed(() => envs.get().filter((e) => e.source === 'agent'));
 
   function reseed(id: string, e: Event) {
     e.stopPropagation();
@@ -84,11 +79,11 @@ export default function EnvGallery(props: {
   return (
     <Panel
       title="RL environments"
-      meta={incomplete.get() ? `${num(props.selectedIds.length)} selected` : `${num(props.selectedIds.length)} selected of ${num(props.envs.length)}`}
+      meta={incomplete.get() ? `${num(props.selectedIds.length)} selected` : `${num(props.selectedIds.length)} selected of ${num(envs.get().length)}`}
       actions={() => (
         <div class="gal-acts">
           {agentEnvs.get().length > 0 ? (
-            <Button size="sm" variant="secondary" disabled={props.loading || !!refreshNotice.get()} onclick={() => props.onSelectIds(agentEnvs.get().map((e) => e.id))}>
+            <Button size="sm" variant="secondary" disabled={loading.get() || !!refreshNotice.get()} onclick={() => props.onSelectIds(agentEnvs.get().map((e) => e.id))}>
               {`Select all generated (${agentEnvs.get().length})`}
             </Button>
           ) : null}
@@ -100,7 +95,7 @@ export default function EnvGallery(props: {
     >
       <div class="gal-wrap">
         <div class="gal-bar">
-          <Segmented<EnvSourceFilter> wrap size="sm" label="Filter environments by source" value={filter.get()} onchange={(v) => filter.set(v)} options={FILTER_OPTIONS} />
+          <Segmented<EnvSourceFilter> wrap size="sm" label="Filter environments by source" bind:value={filter} options={FILTER_OPTIONS} />
           <span class="sel-note num">
             {incomplete.get() ? `${num(props.loadedSelectionCount)} of ${count(props.selectedIds.length, 'selected environment')} loaded`
               : props.selectedIds.length === 0 ? 'Select one or more environments to launch RL training.'
@@ -111,22 +106,20 @@ export default function EnvGallery(props: {
         {refreshNotice.get() ? (
           <div class="gal-bar" role="status">
             <span class="sel-note">{refreshNotice.get()}</span>
-            <Button size="sm" icon={RefreshCw} loading={props.loading} onclick={props.onRetry}>Retry</Button>
+            <Button size="sm" icon={RefreshCw} loading={loading.get()} onclick={retry}>Retry</Button>
           </div>
         ) : null}
 
-        {props.error && !props.envs.length ? (
-          <ErrorState error={props.error} title="Could not load RL environments" retry={props.onRetry} compact />
-        ) : props.loading && !props.envs.length ? (
+        {error.get() && !envs.get().length ? (
+          <ErrorState error={error.get()} title="Could not load RL environments" retry={retry} compact />
+        ) : loading.get() && !envs.get().length ? (
           <div class="env-grid" aria-hidden="true">
-            <Skeleton h="240px" r="var(--radius-md)" />
-            <Skeleton h="240px" r="var(--radius-md)" />
-            <Skeleton h="240px" r="var(--radius-md)" />
+            <CardSkeletons height="240px" />
           </div>
         ) : visible.get().length === 0 ? (
           <EmptyState
             icon={FlaskConical}
-            title={props.envs.length ? 'No environments match this filter' : 'No RL environments yet'}
+            title={envs.get().length ? 'No environments match this filter' : 'No RL environments yet'}
             description="Generate a tailored batch with Codex, Antigravity, or Claude Code above."
           />
         ) : (
@@ -184,18 +177,7 @@ export default function EnvGallery(props: {
 
                       <p class="env-desc">{env().rationale ?? env().description}</p>
 
-                      {env().classes.length > 0 ? (
-                        <ul class="chips" aria-label="Environment classes">
-                          <Index each={env().classes.slice(0, 5)}>
-                            {(c, i) => (
-                              <li class="chip">
-                                <span class="sw" style:background={classColor(i)}></span>
-                                <span>{c()}</span>
-                              </li>
-                            )}
-                          </Index>
-                        </ul>
-                      ) : null}
+                      <CardClasses classes={env().classes} label="Environment classes" />
 
                       <p class="env-meta num">
                         <Meta>
@@ -235,8 +217,5 @@ css`
   .env-name { font-size: var(--type-md-size); line-height: var(--type-md-line); font-weight: var(--weight-semibold); color: var(--text-primary); overflow-wrap: anywhere; }
   .badges { display: flex; flex-wrap: wrap; gap: var(--space-1); }
   .env-desc { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-  .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-  .chip { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; overflow-wrap: anywhere; padding: 0 var(--space-1-5); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .sw { width: 6px; height: 6px; border-radius: 2px; flex-shrink: 0; }
   .env-meta { font-size: var(--type-sm-size); color: var(--text-tertiary); margin-top: auto; }
 `;

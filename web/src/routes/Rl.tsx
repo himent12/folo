@@ -6,8 +6,8 @@ import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
-import { RL_FEATURE, type GenerateRlEnvsResponse, type LabelAgent, type RlBaseModel, type RlEnv, type RlPolicy, type RlRun } from '$lib/api/types';
-import { num } from '$lib/format';
+import { RL_FEATURE, type GenerateRlEnvsResponse, type RlRun } from '$lib/api/types';
+import { count } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
 import { PlaygroundSections } from '$lib/shell/PhoneSections';
@@ -60,13 +60,14 @@ export default function Rl() {
 
   const system = new Resource((s) => hub.api.system(s));
   const lacksFeature = computed(() => hub.lacks(RL_FEATURE) || (!!system.data && !hasFeature(system.data, RL_FEATURE)));
-  const gated = <T,>(fn: (s: AbortSignal) => Promise<T[]>) => (s: AbortSignal) => (lacksFeature.get() ? Promise.resolve<T[]>([]) : fn(s));
+  const list = <T,>(fetch: (s: AbortSignal) => Promise<T[]>, poll?: number) =>
+    new Resource((s) => lacksFeature.get() ? Promise.resolve<T[]>([]) : fetch(s), { poll });
 
-  const agents = new Resource(gated<LabelAgent>((s) => hub.api.rlAgents(s)));
-  const baseModels = new Resource(gated<RlBaseModel>((s) => hub.api.rlBaseModels(s)));
-  const envs = new Resource(gated<RlEnv>((s) => hub.api.rlEnvs(undefined, s)));
-  const runs = new Resource(gated<RlRun>((s) => hub.api.rlRuns(s)), { poll: 10_000 });
-  const policies = new Resource(gated<RlPolicy>((s) => hub.api.rlPolicies(s)));
+  const agents = list((s) => hub.api.rlAgents(s));
+  const baseModels = list((s) => hub.api.rlBaseModels(s));
+  const envs = list((s) => hub.api.rlEnvs(undefined, s));
+  const runs = list((s) => hub.api.rlRuns(s), 10_000);
+  const policies = list((s) => hub.api.rlPolicies(s));
 
   // Auto-select the first available base model when none is chosen or the previous one was removed.
   effect(() => {
@@ -129,10 +130,10 @@ export default function Rl() {
     if (unsupported.get() || !baseModels.data || !envs.data || !runs.data || !policies.data) return null;
     const active = runs.data.filter((r) => !isRlTerminal(r.status)).length;
     return [
-      `${num(baseModels.data.length)} ${baseModels.data.length === 1 ? 'base model' : 'base models'}`,
-      `${num(envs.data.length)} ${envs.data.length === 1 ? 'env' : 'envs'}`,
-      `${num(runs.data.length)} ${runs.data.length === 1 ? 'run' : 'runs'}`,
-      `${num(policies.data.length)} ${policies.data.length === 1 ? 'policy' : 'policies'}`,
+      count(baseModels.data.length, 'base model'),
+      count(envs.data.length, 'env'),
+      count(runs.data.length, 'run'),
+      count(policies.data.length, 'policy', 'policies'),
       active ? `${active} active` : '',
     ].filter(Boolean);
   });
@@ -166,33 +167,25 @@ export default function Rl() {
             {tab.get() === 'studio' ? (
               <div class="studio-flow" data-rl-tab="studio">
                 <BaseModelSection
-                  models={baseModels.data ?? []}
-                  loading={!baseModels.data && !baseModels.error}
-                  error={baseModels.error}
+                  source={baseModels}
                   selectedId={selectedBaseId.get()}
                   onSelect={(id) => navigateRl('studio', id)}
                   onRegistered={(m) => { baseModels.refresh(); navigateRl('studio', m.id); }}
-                  onRetry={() => baseModels.refresh()}
                 />
                 <AgentEnvGenerator
                   baseModel={selectedBase.get()}
                   isActiveBase={(id) => tab.peek() === 'studio' && selectedBaseId.peek() === id}
                   selectedIds={selectedEnvIds.get()}
-                  agents={agents.data}
-                  agentsError={agents.error}
-                  retryAgents={() => agents.refresh()}
+                  agents={agents}
                   onGenerated={onGenerated}
                 />
                 <EnvGallery
-                  envs={envs.data ?? []}
-                  loading={envs.loading || envs.refreshing}
-                  error={envs.error ?? envs.stale}
+                  source={envs}
                   selectedIds={selectedEnvIds.get()}
                   loadedSelectionCount={selectedEnvs.get().length}
                   onToggle={toggleEnv}
                   onSelectIds={(ids) => selectedEnvIds.set(ids)}
                   onDeleted={onEnvDeleted}
-                  onRetry={() => envs.refresh()}
                 />
                 <RunPanel
                   baseModel={selectedBase.get()}
@@ -207,9 +200,7 @@ export default function Rl() {
               </div>
             ) : tab.get() === 'runs' ? (
               <RlRunsTab
-                runs={runs.data ?? []}
-                loading={!runs.data && !runs.error}
-                error={runs.error}
+                source={runs}
                 selectedRunId={inspectedRunId.get()}
                 onSelectRun={(id) => inspectedRunId.set(id)}
                 onRefresh={refreshAfterRun}
@@ -218,9 +209,7 @@ export default function Rl() {
               />
             ) : (
               <PoliciesTab
-                policies={policies.data ?? []}
-                loading={!policies.data && !policies.error}
-                error={policies.error}
+                source={policies}
                 onRefresh={() => { policies.refresh(); baseModels.refresh(); }}
                 onGoStudio={() => navigateRl('studio')}
                 onContinuePolicy={continueFromPolicy}

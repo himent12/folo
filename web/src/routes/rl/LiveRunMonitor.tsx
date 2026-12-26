@@ -1,14 +1,11 @@
 // Live SSE monitor for an RL training run: pipeline phases, transfer summary, return/loss sparklines, and per-env scores.
 import CircleAlert from '$icons/circle-alert';
-import Download from '$icons/download';
-import Sparkles from '$icons/sparkles';
 import Square from '$icons/square';
-import { computed, css, effect, For, onCleanup, signal, untrack } from 'fw';
+import { computed, css, effect, For, onCleanup, signal, untrack, type ReadSignal } from 'fw';
 import { hub } from '$lib/api/index';
-import type { RlEnvScore, RlRun, RlRunIteration, RlRunPhase, RlTransferSummary } from '$lib/api/types';
+import type { RlEnvScore, RlRun, RlRunDone, RlRunIteration, RlRunMetrics, RlRunPhase, RlTransferSummary } from '$lib/api/types';
 import Sparkline from '$lib/charts/Sparkline';
 import { num } from '$lib/format';
-import { href } from '$lib/router';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import KpiStrip from '$lib/ui/KpiStrip';
@@ -19,24 +16,38 @@ import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
 import Callout from '../run/Callout';
+import { ContinuePolicy, DownloadPolicy } from './Controls';
 import { BASE_KIND_LABEL, isRlTerminal, mapRlEventStatus, mergeRlIterations, PHASE_LABEL, PHASE_ORDER, rlRunBadgeState } from './state';
+
+function sparkCard(title: string, values: ReadSignal<number[]>, value: () => string, color: string) {
+  return (
+    <div class="spark-card">
+      <div class="spark-head">
+        <span class="spark-title">{title}</span>
+        <span class="num spark-val">{value()}</span>
+      </div>
+      <Sparkline values={values.get()} width={260} height={44} color={color} />
+    </div>
+  );
+}
 
 export default function LiveRunMonitor(props: {
   run: RlRun;
   onRefresh: () => void;
   onContinuePolicy?: (policyId: string) => void;
 }) {
-  const status = signal<RlRun['status']>(props.run.status);
-  const phase = signal<RlRunPhase>(props.run.phase);
-  const phaseDetail = signal<string | null>(props.run.phase_detail ?? null);
-  const transfer = signal<RlTransferSummary | null>(props.run.transfer ?? null);
+  const run = props.run;
+  const status = signal<RlRun['status']>(run.status);
+  const phase = signal<RlRunPhase>(run.phase);
+  const phaseDetail = signal<string | null>(run.phase_detail ?? null);
+  const transfer = signal<RlTransferSummary | null>(run.transfer ?? null);
   const iterations = signal<RlRunIteration[]>([]);
-  const runIteration = signal<number>(props.run.iteration);
-  const scores = signal<RlEnvScore[]>(props.run.env_scores);
-  const meanReturn = signal<number | null>(props.run.mean_return ?? null);
-  const bestReturn = signal<number | null>(props.run.best_return ?? null);
-  const policyId = signal<string | null>(props.run.policy_id ?? null);
-  const errorMsg = signal<string | null>(props.run.error ?? null);
+  const runIteration = signal<number>(run.iteration);
+  const scores = signal<RlEnvScore[]>(run.env_scores);
+  const meanReturn = signal<number | null>(run.mean_return ?? null);
+  const bestReturn = signal<number | null>(run.best_return ?? null);
+  const policyId = signal<string | null>(run.policy_id ?? null);
+  const errorMsg = signal<string | null>(run.error ?? null);
   const stopping = signal(false);
 
   let closeStream: (() => void) | null = null;
@@ -74,6 +85,11 @@ export default function LiveRunMonitor(props: {
       terminalNotified = true;
       props.onRefresh();
     };
+    const applyResults = (result: RlRun | RlRunDone) => {
+      if (result.mean_return != null) meanReturn.set(result.mean_return);
+      if (result.best_return != null) bestReturn.set(result.best_return);
+      if (result.policy_id) policyId.set(result.policy_id);
+    };
     const applyRunSnapshot = (r: RlRun) => {
       const lockedTerminal = isRlTerminal(status.peek()) && !isRlTerminal(r.status);
       if (!lockedTerminal) {
@@ -84,11 +100,13 @@ export default function LiveRunMonitor(props: {
       runIteration.set((prev) => Math.max(prev, r.iteration));
       if (r.transfer) transfer.set(r.transfer);
       if (r.env_scores.length) scores.set(r.env_scores);
-      if (r.mean_return !== undefined && r.mean_return !== null) meanReturn.set(r.mean_return);
-      if (r.best_return !== undefined && r.best_return !== null) bestReturn.set(r.best_return);
-      if (r.policy_id) policyId.set(r.policy_id);
-      if (r.error !== undefined && r.error !== null) errorMsg.set(r.error);
+      applyResults(r);
+      if (r.error != null) errorMsg.set(r.error);
       else if (!lockedTerminal && r.error === null) errorMsg.set(null);
+    };
+    const mergeMetrics = (metrics: RlRunMetrics) => {
+      iterations.set((prev) => mergeRlIterations(prev, metrics.iterations));
+      if (metrics.env_scores.length) scores.set(metrics.env_scores);
     };
     const reconcile = (notifyOnTerminal: boolean) => {
       void Promise.all([
@@ -97,8 +115,7 @@ export default function LiveRunMonitor(props: {
       ]).then(([runSnap, metricsSnap]) => {
         if (seq !== loadSeq || ac.signal.aborted) return;
         if (metricsSnap) {
-          iterations.set((prev) => mergeRlIterations(prev, metricsSnap.iterations));
-          if (metricsSnap.env_scores.length) scores.set(metricsSnap.env_scores);
+          mergeMetrics(metricsSnap);
           const last = metricsSnap.iterations.at(-1);
           if (last && meanReturn.peek() === null) meanReturn.set(last.mean_return);
           if (metricsSnap.iterations.length) {
@@ -118,18 +135,27 @@ export default function LiveRunMonitor(props: {
 
     void hub.api.rlRunMetrics(id, ac.signal).then((m) => {
       if (seq !== loadSeq || ac.signal.aborted) return;
-      iterations.set((prev) => mergeRlIterations(prev, m.iterations));
-      if (m.env_scores.length) scores.set(m.env_scores);
+      mergeMetrics(m);
     }).catch(() => {});
 
     if (!isRlTerminal(initial.status)) {
+      // Dedicated terminal events carry their result. A status-only event still needs reconciliation.
+      const finish = (next: 'done' | 'failed' | 'stopped', apply?: () => void) => {
+        if (seq !== loadSeq) return;
+        status.set(next);
+        phase.set(next);
+        phaseDetail.set(null);
+        apply?.();
+        stopStream();
+        notifyTerminalRefresh();
+      };
       const unsub = hub.api.rlRunEvents(id, {
         status: (ev) => {
           if (seq !== loadSeq) return;
           const next = mapRlEventStatus(ev.status);
           if (isRlTerminal(status.peek()) && !isRlTerminal(next)) return;
           status.set(next);
-          if (ev.error !== undefined && ev.error !== null) errorMsg.set(ev.error);
+          if (ev.error != null) errorMsg.set(ev.error);
           if (isRlTerminal(next)) {
             phase.set(next);
             phaseDetail.set(null);
@@ -140,7 +166,7 @@ export default function LiveRunMonitor(props: {
         },
         phase: (ev) => {
           if (seq !== loadSeq) return;
-          if (status.peek() === 'queued' && ev.phase !== 'queued' && ev.phase !== 'done' && ev.phase !== 'failed' && ev.phase !== 'stopped') {
+          if (status.peek() === 'queued' && ev.phase !== 'queued' && !isRlTerminal(ev.phase)) {
             status.set('running');
           }
           phase.set(ev.phase);
@@ -157,34 +183,9 @@ export default function LiveRunMonitor(props: {
           if (seq !== loadSeq) return;
           scores.set(ev.scores);
         },
-        done: (ev) => {
-          if (seq !== loadSeq) return;
-          status.set('done');
-          phase.set('done');
-          phaseDetail.set(null);
-          if (ev.mean_return !== null) meanReturn.set(ev.mean_return);
-          if (ev.best_return !== null) bestReturn.set(ev.best_return);
-          if (ev.policy_id) policyId.set(ev.policy_id);
-          stopStream();
-          notifyTerminalRefresh();
-        },
-        failed: (ev) => {
-          if (seq !== loadSeq) return;
-          status.set('failed');
-          phase.set('failed');
-          phaseDetail.set(null);
-          errorMsg.set(ev.error);
-          stopStream();
-          notifyTerminalRefresh();
-        },
-        stopped: () => {
-          if (seq !== loadSeq) return;
-          status.set('stopped');
-          phase.set('stopped');
-          phaseDetail.set(null);
-          stopStream();
-          notifyTerminalRefresh();
-        },
+        done: (ev) => finish('done', () => applyResults(ev)),
+        failed: (ev) => finish('failed', () => errorMsg.set(ev.error)),
+        stopped: () => finish('stopped'),
         reconnect: () => {
           if (seq !== loadSeq) return;
           reconcile(true);
@@ -215,7 +216,7 @@ export default function LiveRunMonitor(props: {
   const phases = computed(() =>
     props.run.config.adapt_epochs === 0 && props.run.base_model_kind !== 'detect' && props.run.base_model_kind !== 'world'
       ? PHASE_ORDER.filter((p) => p !== 'adapting_dynamics')
-      : [...PHASE_ORDER],
+      : PHASE_ORDER,
   );
   const phaseIndex = computed(() => phases.get().indexOf(phase.get()));
 
@@ -246,25 +247,8 @@ export default function LiveRunMonitor(props: {
           ) : null}
           {policyId.get() ? (
             <>
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={Download}
-                disabled={hub.mode === 'mock'}
-                title={hub.mode === 'mock' ? 'Binary policy download requires a live server.' : 'Download trained policy.folo'}
-                href={hub.mode === 'mock' ? undefined : hub.api.rlPolicyWeightsUrl(policyId.get()!)}
-              >
-                Download policy.folo
-              </Button>
-              <Button
-                size="sm"
-                variant="primary"
-                icon={Sparkles}
-                href={href(`/rl?base=${encodeURIComponent(`omni-rl:${policyId.get()!}`)}`)}
-                onclick={props.onContinuePolicy ? (e) => { e.preventDefault(); props.onContinuePolicy!(policyId.get()!); } : undefined}
-              >
-                Continue RL
-              </Button>
+              <DownloadPolicy id={policyId.get()!} />
+              <ContinuePolicy id={policyId.get()!} onContinue={props.onContinuePolicy} />
             </>
           ) : null}
         </div>
@@ -328,29 +312,17 @@ export default function LiveRunMonitor(props: {
         ) : null}
 
         <KpiStrip flush label="RL run metrics">
-          <Stat label="Mean return" value={meanReturn.get() !== null ? num(meanReturn.get()!, 2) : '—'} />
-          <Stat label="Best return" value={bestReturn.get() !== null ? num(bestReturn.get()!, 2) : '—'} />
-          <Stat label="Actor loss" value={latest.get() ? num(latest.get()!.actor_loss, 3) : '—'} />
-          <Stat label="Critic loss" value={latest.get() ? num(latest.get()!.critic_loss, 3) : '—'} />
-          <Stat label="Entropy" value={latest.get() ? num(latest.get()!.entropy, 3) : '—'} />
+          <Stat label="Mean return" value={num(meanReturn.get(), 2)} />
+          <Stat label="Best return" value={num(bestReturn.get(), 2)} />
+          <Stat label="Actor loss" value={num(latest.get()?.actor_loss, 3)} />
+          <Stat label="Critic loss" value={num(latest.get()?.critic_loss, 3)} />
+          <Stat label="Entropy" value={num(latest.get()?.entropy, 3)} />
         </KpiStrip>
 
         {iterations.get().length >= 2 ? (
           <div class="sparks">
-            <div class="spark-card">
-              <div class="spark-head">
-                <span class="spark-title">Mean return</span>
-                <span class="num spark-val">{meanReturn.get() !== null ? num(meanReturn.get()!, 2) : '—'}</span>
-              </div>
-              <Sparkline values={returnsSeries.get()} width={260} height={44} color="var(--chart-1)" />
-            </div>
-            <div class="spark-card">
-              <div class="spark-head">
-                <span class="spark-title">Total RL loss</span>
-                <span class="num spark-val">{latest.get() ? num(latest.get()!.actor_loss + latest.get()!.critic_loss, 3) : '—'}</span>
-              </div>
-              <Sparkline values={lossSeries.get()} width={260} height={44} color="var(--chart-2)" />
-            </div>
+            {sparkCard('Mean return', returnsSeries, () => num(meanReturn.get(), 2), 'var(--chart-1)')}
+            {sparkCard('Total RL loss', lossSeries, () => num(lossSeries.get().at(-1), 3), 'var(--chart-2)')}
           </div>
         ) : null}
 

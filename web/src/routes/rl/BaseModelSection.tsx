@@ -4,10 +4,10 @@ import Check from '$icons/check';
 import ChevronDown from '$icons/chevron-down';
 import FolderOpen from '$icons/folder-open';
 import Plus from '$icons/plus';
-import { computed, css, For, Index, signal } from 'fw';
+import { computed, css, For, signal } from 'fw';
 import { hub } from '$lib/api/index';
+import type { Resource } from '$lib/api/resource';
 import type { RlBaseModel, RlBaseModelKind } from '$lib/api/types';
-import { classColor } from '$lib/design/tokens';
 import { bytes, num } from '$lib/format';
 import { prefs } from '$lib/prefs';
 import Badge from '$lib/ui/Badge';
@@ -21,8 +21,8 @@ import { rovingKey, rovingTarget } from '$lib/ui/internal';
 import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
-import Skeleton from '$lib/ui/Skeleton';
 import { toast } from '$lib/ui/toast';
+import { CardClasses, CardSkeletons, cardList, formRequest } from './Controls';
 import { BASE_KIND_LABEL, BASE_KIND_TONE, formatActionSpace, transferSummaryCopy } from './state';
 
 type KindFilter = 'all' | RlBaseModelKind;
@@ -36,27 +36,19 @@ const KIND_OPTIONS: { value: KindFilter; label: string }[] = [
 ];
 
 export default function BaseModelSection(props: {
-  models: RlBaseModel[];
-  loading: boolean;
-  error: unknown;
+  source: Resource<RlBaseModel[]>;
   selectedId: string | null;
   onSelect: (id: string) => void;
   onRegistered: (model: RlBaseModel) => void;
-  onRetry: () => void;
 }) {
-  const filter = signal<KindFilter>('all');
+  const { filter, items: models, visible, retry } = cardList<RlBaseModel, KindFilter>(props.source, (m) => m.kind);
   const regOpen = signal(false);
   const regPath = signal('');
   const regName = signal('');
   const regVae = signal('');
-  const regBusy = signal(false);
-  const regErr = signal<unknown>(null);
+  const { busy, error, submit } = formRequest();
 
-  const visible = computed(() => {
-    const f = filter.get();
-    return f === 'all' ? props.models : props.models.filter((m) => m.kind === f);
-  });
-  const selected = computed(() => props.models.find((m) => m.id === props.selectedId) ?? null);
+  const selected = computed(() => models.get().find((m) => m.id === props.selectedId) ?? null);
   const choices = computed(() => visible.get().map(({ id }) => ({ value: id })));
   const tabTarget = computed(() => rovingTarget(choices.get(), props.selectedId ?? ''));
   const onModelKey = (e: KeyboardEvent) => {
@@ -64,35 +56,28 @@ export default function BaseModelSection(props: {
     rovingKey(e, e.currentTarget as HTMLElement, '[data-base-model]', choices.get(), props.selectedId ?? '', props.onSelect, true);
   };
 
-  async function submitRegister(e: Event) {
+  function submitRegister(e: Event) {
     e.preventDefault();
     const path = regPath.peek().trim();
-    if (!path || regBusy.peek()) return;
-    regBusy.set(true);
-    regErr.set(null);
-    try {
-      const model = await hub.api.registerRlBaseModel({
-        path,
-        name: regName.peek().trim() || null,
-        vae_path: regVae.peek().trim() || null,
-      });
+    if (!path) return;
+    void submit(() => hub.api.registerRlBaseModel({
+      path,
+      name: regName.peek().trim() || null,
+      vae_path: regVae.peek().trim() || null,
+    }), (model) => {
       regPath.set('');
       regName.set('');
       regVae.set('');
       regOpen.set(false);
       props.onRegistered(model);
       toast.success('Checkpoint registered', `${model.name} is ready for RL.`);
-    } catch (err) {
-      regErr.set(err);
-    } finally {
-      regBusy.set(false);
-    }
+    });
   }
 
   return (
     <Panel
       title="1. Choose base model"
-      meta={selected.get() ? `Selected: ${selected.get()!.name}` : `${num(props.models.length)} available`}
+      meta={selected.get() ? `Selected: ${selected.get()!.name}` : `${num(models.get().length)} available`}
       actions={() => (
         <Button size="sm" variant="ghost" icon={regOpen.get() ? ChevronDown : Plus} onclick={() => regOpen.set(!regOpen.get())}>
           Register .folo checkpoint
@@ -101,7 +86,7 @@ export default function BaseModelSection(props: {
     >
       <div class="base-wrap">
         {regOpen.get() ? (
-          <form class="reg-form" onsubmit={(e) => void submitRegister(e)}>
+          <form class="reg-form" onsubmit={submitRegister}>
             <div class="reg-grid">
               <Field label="Checkpoint path (.folo)" for="rl-reg-path" hint="Server-local path to any FOLO detect, world, or omni .folo weights file.">
                 <Input id="rl-reg-path" bind:value={regPath} placeholder="D:/folo/models/my-model.folo" required />
@@ -113,9 +98,9 @@ export default function BaseModelSection(props: {
                 <Input id="rl-reg-vae" bind:value={regVae} placeholder="D:/folo/models/vae.folo" />
               </Field>
             </div>
-            {regErr.get() ? <ErrorState error={regErr.get()} title="Could not register checkpoint" compact /> : null}
+            {error.get() ? <ErrorState error={error.get()} title="Could not register checkpoint" compact /> : null}
             <div class="reg-acts">
-              <Button size="sm" variant="primary" icon={FolderOpen} type="submit" loading={regBusy.get()} disabled={!regPath.get().trim()}>
+              <Button size="sm" variant="primary" icon={FolderOpen} type="submit" loading={busy.get()} disabled={!regPath.get().trim()}>
                 Register checkpoint
               </Button>
               <Button size="sm" variant="ghost" onclick={() => regOpen.set(false)}>Cancel</Button>
@@ -124,7 +109,7 @@ export default function BaseModelSection(props: {
         ) : null}
 
         <div class="toolbar">
-          <Segmented<KindFilter> wrap size="sm" label="Filter base models by family" value={filter.get()} onchange={(v) => filter.set(v)} options={KIND_OPTIONS} />
+          <Segmented<KindFilter> wrap size="sm" label="Filter base models by family" bind:value={filter} options={KIND_OPTIONS} />
           {selected.get() ? (
             <div class="mode-pill">
               <Badge tone={transferSummaryCopy(selected.get()!).tone}>{transferSummaryCopy(selected.get()!).label}</Badge>
@@ -132,19 +117,17 @@ export default function BaseModelSection(props: {
           ) : null}
         </div>
 
-        {props.error && !props.models.length ? (
-          <ErrorState error={props.error} title="Could not load RL base models" retry={props.onRetry} compact />
-        ) : props.loading && !props.models.length ? (
+        {props.source.error && !models.get().length ? (
+          <ErrorState error={props.source.error} title="Could not load RL base models" retry={retry} compact />
+        ) : !props.source.data ? (
           <div class="card-grid" aria-hidden="true">
-            <Skeleton h="120px" r="var(--radius-md)" />
-            <Skeleton h="120px" r="var(--radius-md)" />
-            <Skeleton h="120px" r="var(--radius-md)" />
+            <CardSkeletons height="120px" />
           </div>
         ) : visible.get().length === 0 ? (
           <EmptyState
             icon={Box}
-            title={props.models.length ? 'No base models in this family' : 'No base models found'}
-            description={props.models.length ? 'Try another filter or register a .folo checkpoint from disk.' : 'Train a Vision detector or World model, or register a .folo checkpoint above.'}
+            title={models.get().length ? 'No base models in this family' : 'No base models found'}
+            description={models.get().length ? 'Try another filter or register a .folo checkpoint from disk.' : 'Train a Vision detector or World model, or register a .folo checkpoint above.'}
           />
         ) : (
           <div class="card-grid" role="radiogroup" aria-label="RL base models" onkeydown={onModelKey}>
@@ -178,19 +161,7 @@ export default function BaseModelSection(props: {
                         <span>{bytes(m().size_bytes, prefs.units)}</span>
                       </Meta>
                     </div>
-                    {m().classes.length > 0 ? (
-                      <ul class="chips" aria-label="Classes">
-                        <Index each={m().classes.slice(0, 5)}>
-                          {(c, i) => (
-                            <li class="chip">
-                              <span class="sw" style:background={classColor(i)}></span>
-                              <span>{c()}</span>
-                            </li>
-                          )}
-                        </Index>
-                        {m().classes.length > 5 ? <li class="chip more">{`+${m().classes.length - 5}`}</li> : null}
-                      </ul>
-                    ) : null}
+                    <CardClasses classes={m().classes} label="Classes" showMore />
                     <div class="card-foot">
                       <Badge tone={mode().tone}>{mode().label}</Badge>
                     </div>
@@ -222,10 +193,6 @@ css`
   .card-badges { display: inline-flex; align-items: center; gap: var(--space-1); flex-shrink: 0; }
   .check { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: var(--radius-full); background: var(--accent-solid); color: var(--accent-on); }
   .card-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-  .chip { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; overflow-wrap: anywhere; padding: 0 var(--space-1-5); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .chip.more { color: var(--text-tertiary); }
-  .sw { width: 6px; height: 6px; border-radius: 2px; flex-shrink: 0; }
   .card-foot { margin-top: auto; padding-top: var(--space-1); }
   @media (max-width: 1023px) { .reg-grid { grid-template-columns: minmax(0, 1fr); } }
 `;
