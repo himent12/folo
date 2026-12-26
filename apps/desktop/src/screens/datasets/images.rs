@@ -18,6 +18,13 @@ use crate::ui::*;
 const GAP: f32 = 8.;
 const TILE_SIZES: [f32; 3] = [120., 168., 240.];
 
+/// The focused tile's filtered position and the layout used to render it.
+pub(crate) struct GridFocus {
+    index: usize,
+    viewport: folo_ui::Size<Pixels>,
+    width: Pixels,
+}
+
 impl FoloApp {
     pub(super) fn image_browser(
         &mut self,
@@ -309,10 +316,24 @@ impl FoloApp {
             let class_names: Arc<[SharedString]> =
                 ds.classes.iter().cloned().map(SharedString::from).collect();
             let fit = if self.ds_fill { crate::viz::Fit::Cover } else { crate::viz::Fit::Contain };
+            let previous = self.grid_focus.take();
             if self.kb
-                && self.focus.borrow().iter().any(|(k, f)| k.starts_with("tile-") && f.is_focused(window))
+                && let Some((key, handle)) =
+                    self.focus.borrow().iter().find(|(k, f)| k.starts_with("tile-") && f.is_focused(window))
             {
                 self.hint_keys("Arrows move between images · Enter opens one in the inspector");
+                // The viewport changes first, then the measured grid width reflows the rows.
+                // Reveal on both passes, but leave wheel scrolling and explicit scroll requests alone.
+                if let Some(prev) = previous
+                    && (prev.viewport != window.viewport_size() || prev.width != self.grid_width.get())
+                    && window.is_focus_mounted(handle)
+                    && self.ds_scroll_anchor.is_none()
+                    && self.grid_scroll.0.borrow().deferred_scroll_to_item.is_none()
+                    && let Some(image) = self.filtered_image(&ds_id, prev.index)
+                    && key.strip_prefix("tile-") == Some(image.id.as_str())
+                {
+                    self.grid_scroll.scroll_to_item(prev.index / cols, folo_ui::ScrollStrategy::Center);
+                }
             }
             let wheel_ds = ds_id.clone();
             let grid = uniform_list(
@@ -346,6 +367,13 @@ impl FoloApp {
                             let key = format!("tile-{}", meta.id);
                             let img_id = SharedString::from(meta.id.clone());
                             let focused = this.fh(key.clone(), cx).is_focused(window);
+                            if focused {
+                                this.grid_focus = Some(GridFocus {
+                                    index: idx,
+                                    viewport: window.viewport_size(),
+                                    width: px(width),
+                                });
+                            }
                             let hovered = is_hovered_tile(this.ds_hover_tile.as_deref(), &ds_id, &meta.id)
                                 && tile_contains_point(
                                     grid_bounds,

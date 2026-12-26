@@ -171,6 +171,36 @@ fn inspector_stays_anchored_when_class_or_empty_filters_change_under_it() {
 }
 
 #[test]
+fn resizing_the_grid_keeps_the_keyboard_tile_visible_and_openable() {
+    let mut h = AppHarness::keys_on(1440., 900., Mode::Dark, Route::Dataset(SHAPES.into()));
+    let first = h.read(|t| t.filtered_image(SHAPES, 0).unwrap().id.clone());
+    let target = h.read(|t| t.filtered_image(SHAPES, 10 * t.grid_cols()).unwrap().id.clone());
+    let key = format!("tile-{target}");
+    h.focus(&format!("tile-{first}"));
+    for _ in 0..10 {
+        h.key_down("down");
+    }
+    h.assert_focused(&key);
+    h.assert_mounted(&[&key]);
+
+    h.resize(960., 620.);
+    h.frame(); // Apply the new column count measured during resize.
+    h.assert_focused(&key);
+    h.assert_mounted(&[&key]);
+    h.press("enter");
+    h.assert_insp(SHAPES, &target);
+
+    // Scrolling away deliberately must still move the focused row out of the virtual list.
+    h.press("escape");
+    h.assert_focused(&key);
+    h.wheel_settle(500., 400., -800.);
+    h.assert_unmounted(&[&key]);
+    h.resize(1440., 900.);
+    h.frame();
+    h.assert_unmounted(&[&key]);
+}
+
+#[test]
 fn dataset_filters_search_sort_class_bars_inspector_shortcuts_and_grid_resize() {
     let (api, mut h) = AppHarness::open_mock();
     h.drive_settle(|t, w, cx| {

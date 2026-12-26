@@ -242,6 +242,9 @@ folo serve                      # http://127.0.0.1:7878
 - **Share an image in Studio.** Open a dataset image and copy the address from your browser. The link keeps
   the split and class filters. If Studio can't load the image list, choose **Retry** in the inspector to look
   for the same image again. If the search finishes without a match, Studio returns to the filtered grid.
+- **Browse dataset images.** In Desktop, open a dataset and use the arrow keys to move between thumbnails
+  in **Images**. The focused thumbnail stays in view when you resize the window. Press **Enter** to inspect
+  that image and **Esc** to return to the grid.
 - **Track training in Studio.** If a run list refresh fails or takes more than twelve seconds, the sidebar
   shows **Last known** and retries automatically. Training can continue in the meantime. If the run's
   live stream is still updating, the sidebar keeps showing its progress.
