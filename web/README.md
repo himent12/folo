@@ -146,12 +146,13 @@ to load shows an error with Retry (`src/ScreenError.tsx`), or, when the server's
 script (Studio was updated under the open page), "Studio was updated" with Reload; a screen that throws while it is
 created shows "This page could not be shown" with Reload in its place (`ScreenCrash`), never the previous screen under
 the new URL. `src/routes.ts` maps each route name to its file in `src/routes/` (`ROUTES`), and `import.meta.glob`
-makes each of those files a chunk. A screen's first load fetches three scripts and their stylesheets: the entry (the
-shell and what it imports), `shared` (every module two or more chunks use) and the screen's own chunk
-(`build.rolldownOptions` in `vite.config.ts`); later screens need only their own. Keep it that way: `folo serve` speaks
-HTTP/1.1, where a browser opens six connections to a server, so on a remote one every six more files cost another
-round trip. The bundler's preload helper never asks for a stylesheet twice in a page, so one that failed to load (a
-dropped connection) would stay missing until a reload: when a screen's chunk or the demo's mock module loads, each
+makes each of those files a chunk. A cold Overview fetches the entry (the shell and its imports),
+`shared` and Overview itself, along with their stylesheets. Playground and video labeling also share
+`video-tools`. Benchmark screens that create benchmarks or loops share `bench-dialogs`. These two groups
+keep the tools out of unrelated pages while limiting extra requests over HTTP/1.1
+(`build.rolldownOptions` in `vite.config.ts`). The load checks in `scripts/load-faults.mjs` verify the
+requests with idle preloading disabled. The bundler's preload helper never asks for a stylesheet twice
+on the same page. When a screen's chunk or the demo's mock module loads, each
 stylesheet that failed earlier is asked for again (`src/lib/failedStyles.ts`), in the place of its failed link and with
 its attributes, so the stylesheets keep a clean load's order. Nothing waits for it: the screen loads as it would
 without it (a screen whose own stylesheet failed still says it could not load, and shows without it after Retry while
