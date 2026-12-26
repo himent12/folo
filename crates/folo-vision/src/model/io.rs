@@ -70,14 +70,24 @@ pub(crate) fn load_for_inference<M: ModelIo>(file: &ModelFile, device: Device, d
         // Keep the device check before decoding, but upload only the final F16 weights.
         folo_core::backend::backend(device)?;
         model.io_load(file, LoadOptions::strict(Purpose::Inference))?;
-        model.io_to_device(device)?;
-        return Ok(model);
+        return upload_weights(model, device);
     }
     // Fused and converted on the CPU, then uploaded once (fusing on the device would read every block back).
     let (mut model, _) = load_from_file::<M>(file, Purpose::Inference)?;
     model.io_fuse()?;
     model.io_to_dtype(dtype)?;
-    model.io_to_device(device)?;
+    upload_weights(model, device)
+}
+
+fn upload_weights<M: ModelIo>(mut model: M, device: Device) -> Result<M> {
+    let transfer = model.io_to_device(device);
+    // Native queue writes hold staging space until the next submission. Start
+    // even a partial transfer on failure, preserving the original load error.
+    #[cfg(not(target_arch = "wasm32"))]
+    let submission = folo_gpu::context_for(device).map(|ctx| ctx.submit_uploads()).transpose();
+    transfer?;
+    #[cfg(not(target_arch = "wasm32"))]
+    submission.map_err(folo_core::Error::from)?;
     Ok(model)
 }
 

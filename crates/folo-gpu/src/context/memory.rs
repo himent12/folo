@@ -508,6 +508,16 @@ impl GpuContext {
         Ok(self.wrap_pooled(buf, class))
     }
 
+    /// Start pending native queue writes without waiting or submitting the open
+    /// compute batch. Use once after a group of uploads that may have no later dispatch.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn submit_uploads(&self) -> Result<()> {
+        let _access = self.device_use()?;
+        self.inner.queue.submit([]);
+        self.inner.stats.submissions.fetch_add(1, Ordering::Relaxed);
+        self.check_lost()
+    }
+
     /// Uploads `data` into a new pooled storage buffer.
     pub fn upload(&self, data: &[u8]) -> Result<GpuBuffer> {
         let buf = self.alloc(data.len() as u64)?;

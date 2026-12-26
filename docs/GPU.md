@@ -225,7 +225,12 @@ The batch is submitted when:
 - an upload or readback needs ordering;
 - you call `ctx.flush()` (submit without waiting) or `ctx.sync()` (submit, wait, report errors).
 
-A forward pass is therefore a handful of submissions. Each dispatch's parameters take a 256-byte slot in a
+After uploading detector weights on a native GPU, the inference loader calls `ctx.submit_uploads()`.
+The queue starts the transfers without waiting for a forward pass. This lets the driver reclaim staging
+buffers even if the application repeatedly opens and drops detectors without running them. The call leaves
+the open compute batch in place.
+
+A forward pass is a handful of submissions. Each dispatch's parameters take a 256-byte slot in a
 64 KiB uniform arena, which is written once per submission. `ctx.work_stats()` counts dispatches, submissions and
 bind groups created (the backend benchmark prints them per pass).
 
