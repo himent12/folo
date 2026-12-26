@@ -421,6 +421,7 @@ describe('the benchmark page & plan editing', () => {
 
   it('names the exact result when deleting from an entry page with a repeated name', async () => {
     await env.page(BenchEntryPage, '/benchmarks/bn_3c90/entries/be_f101', 16);
+    expect(document.title).toBe('fasteners-s-v1 · be_f101 · FOLO Studio');
     await clickMenuItem(env.target, 'More entry actions', 'Delete entry');
     expect(dlg().textContent).toContain('Delete fasteners-s-v1 · be_f101?');
     clickBtn('Cancel', dlg());

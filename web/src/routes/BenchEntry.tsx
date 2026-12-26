@@ -87,7 +87,10 @@ export default function BenchEntryPage() {
   const done = computed(() => entry.get()?.status === 'done');
   const result = new Resource((s) => (done.get() ? hub.api.benchResult(id.get(), entryId.get(), s) : Promise.resolve(undefined)));
 
-  effect(() => setCrumbs({ label: 'Benchmarks', path: '/benchmarks' }, { label: bench.get()?.name ?? id.get(), path: `/benchmarks/${id.get()}` }, { label: entry.get()?.name ?? entryId.get() }));
+  effect(() => {
+    const e = entry.get();
+    setCrumbs({ label: 'Benchmarks', path: '/benchmarks' }, { label: bench.get()?.name ?? id.get(), path: `/benchmarks/${id.get()}` }, { label: e ? entryLabel(e) : entryId.get() });
+  });
 
   const model = computed(() => { const e = entry.get(); return e?.contestant.kind === 'model' ? models.data?.find((m) => m.id === (e.contestant as ModelContestant).model_id) : undefined; });
   const rank = computed(() => {
