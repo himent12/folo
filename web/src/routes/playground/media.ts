@@ -598,8 +598,10 @@ export function useMediaSession(input: UseMediaSessionInput) {
   const onVideoStop = () => {
     if (mode.peek() !== 'video') return;
     playing.set(false); clearLiveTimer(); previewTick.set((t) => t + 1);
-    if (videoReady.peek() && autoDetect.peek() && !untrack(() => input.isInferenceBlocked())) scrubThrottle.schedule(true);
-    else if (!autoDetect.peek()) frameSynced.set(false);
+    if (videoReady.peek() && autoDetect.peek() && !untrack(() => input.isInferenceBlocked())) {
+      // A live capture may still be encoding an earlier frame when playback stops.
+      captureSeq++; awaitingCapture.set(true); scrubThrottle.schedule(true);
+    } else if (!autoDetect.peek()) frameSynced.set(false);
   };
 
   type VidEv = Event & { currentTarget: HTMLVideoElement };

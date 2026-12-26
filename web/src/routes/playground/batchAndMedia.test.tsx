@@ -431,6 +431,47 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     expect([(sCmp.target.querySelector('#pg-panel .placeholder')?.textContent ?? '').includes('Detect frame'), errFacts.includes('Video unavailable'), errFacts.includes('Waiting for a model')]).toEqual([false, true, false]);
   });
 
+  it.each([false, true])('hides old video results from seek through prediction (compare=%s)', async (compare) => {
+    mockVideoMedia();
+    const { calls, predictSpy } = makeAbortablePredict();
+    const { target } = mountPg({
+      path: '#/playground?model=m_hard_s' + (compare ? '&compare=1&modelB=m_shapes_n' : ''), predict: predictSpy,
+    });
+    const { bar, vid } = await loadLocalVideo(target, new File(['video'], 'step.mp4', { type: 'video/mp4' }));
+    const sides = compare ? 2 : 1;
+    await until(() => calls.length === sides, 'initial predictions');
+    for (const c of calls) c.resolve(fakeBatchPred(c.model, 1));
+    await until(() => target.querySelector('button[aria-label="Export detections JSON"]'), 'initial results');
+    if (compare) click(btn(target, 'Model B', '[role="radio"]'));
+    const rows = () => qa(target, '#pg-panel tbody tr').length;
+    expect(rows()).toBe(1);
+    click(q<HTMLButtonElement>(bar, '[data-video-action="step-fwd"]'));
+    expect(target.querySelector('.copy-json, button[aria-label="Export detections JSON"]')).toBeNull();
+    vid.fire('seeked');
+    await until(() => calls.length === sides * 2, 'next frame predictions');
+    expect(rows()).toBe(0);
+    expect(target.querySelector('.stage [data-box], .copy-json, .timing')).toBeNull();
+    click(q<HTMLButtonElement>(target, '#pg-json'));
+    expect(target.querySelector('#pg-panel pre')).toBeNull();
+    const next = calls.slice(sides);
+    const a = next.find((c) => c.model === 'm_hard_s')!;
+    a.resolve(fakeBatchPred(a.model, 2));
+    await until(() => target.querySelector('#pg-panel pre'), 'new frame JSON');
+    click(q<HTMLButtonElement>(target, '#pg-detections'));
+    if (compare) {
+      expect(rows()).toBe(0);
+      const b = next.find((c) => c.model === 'm_shapes_n')!;
+      b.resolve(fakeBatchPred(b.model, 3));
+    }
+    await until(() => rows() === (compare ? 3 : 2), 'new frame rows for the inspected model');
+    expect(target.querySelector('button[aria-label="Export detections JSON"]')).not.toBeNull();
+    vid.fire('play');
+    vid.setTime(1);
+    vid.fire('pause');
+    flushSync();
+    expect(target.querySelector('#pg-panel tbody tr, .copy-json, button[aria-label="Export detections JSON"]')).toBeNull();
+  });
+
   it('tracks both engine-kept boxes and re-evaluates a paused frame on preset and mode changes', async () => {
     const wasm = makeFakeWasm({ withTracker: true, trackerMode: 'passthrough' });
     const { ctrl, pred } = mountTracker(wasm.makeEngine(), { frameKey: signal<string | null>('still'), iou: signal(0.7) });

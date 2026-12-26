@@ -276,7 +276,7 @@ export function createCompareController(input: CompareControllerInput) {
     compare, compareView, splitPct, inspectSide, pickedModelB, modelB, modelBId, o2oB, metaB, runOnB,
     predB, predBSourceKey, predictingB, errorB, weightsMissingB, retryTickB, hoverB, pickedB,
     hiddenBNames, allHiddenNames, zoom, resultB, keptB, classesB, perClassConfB, hiddenB, onlyB, rowsB,
-    countsB, maxCountB, selectedIdxB, activeIdxB, summary, compareJson,
+    countsB, maxCountB, selectedIdxB, activeIdxB, freshPredA, freshPredB, summary, compareJson,
     toggleCompare, toggleHiddenBName, swapModels, consumeReuseA, clearResults,
   };
 }

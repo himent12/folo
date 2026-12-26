@@ -40,7 +40,7 @@ import {
   usePlaygroundSelection, usePlaygroundSheet, usePlaygroundSource, useWasmAvailability, visibleClasses,
   visibleRows, whereLabel,
 } from './playground/playgroundState';
-import { DEFAULTS, filterIouFor, playgroundEffective, sourceImageKey, useSinglePredict, type Det, type RunOn } from './playground/predict';
+import { DEFAULTS, filterIouFor, playgroundEffective, useSinglePredict, type Det, type RunOn } from './playground/predict';
 import { usePresetProfiler } from './playground/PresetProfile';
 import Rail, { DisplayToggles, ModelPickers, MoreBody, PhoneDetails, RailThresholds, SecondarySliders, SidePanels } from './playground/Rail';
 import ResultsPanel, { ClassList } from './playground/ResultsPanel';
@@ -72,7 +72,7 @@ export default function Playground() {
     compareRunOn: (): RunOn | null => null, comparePredB: (): Prediction | null => null, modelBId: (): string | null => null,
     syncModelUrl: null as ((id: string) => void) | null, clearCompare: () => {}, stopMedia: () => {}, clearBatch: () => {},
     loadBatchFiles: (_files: File[]) => {}, loadVideoFile: (_f: File) => {}, startWebcam: () => {},
-    liveStream: () => false, unsyncedVideo: () => false, predMatchesSource: () => true, cancelSinglePredict: () => {},
+    liveStream: () => false, unsyncedVideo: () => false, cancelSinglePredict: () => {},
     tracking: null as TrackingController | null,
   };
 
@@ -157,7 +157,7 @@ export default function Playground() {
     mediaKey: () => `${mediaSession.mode.get()}:${mediaSession.sessionSeq.get()}`,
     frameKey: () => (mediaSession.mode.get() === 'none' ? null : `${mediaSession.mode.get()}:${mediaSession.sessionSeq.get()}:${mediaSession.frameSeq.get()}`),
     frameMeta: () => mediaSession.lastFrameMeta.get(),
-    predMatchesFrame: () => { const s = source.get(); return !!s && !late.unsyncedVideo() && !mediaSession.seeking.get() && !mediaSession.awaitingCapture.get() && !!mediaSession.lastFrameMeta.get() && predSourceKey.get() === sourceImageKey(s); },
+    predMatchesFrame: () => !!mediaSession.lastFrameMeta.get() && !!cmp.freshPredA.get(),
     sourceName: () => (mediaSession.mode.get() === 'video' ? mediaSession.videoName.get() || 'video' : 'webcam'),
     modelId: () => modelId.get(), modelName: () => model.get()?.name ?? null, classes: () => classes.get(), pred: () => pred.get(),
     conf: () => conf.get(), perClassConf: () => perClassConf.get(), iou: () => iou.get(), maxDet: () => maxDet.get(), o2o: () => o2o.get(),
@@ -168,13 +168,15 @@ export default function Playground() {
     loadVideoFile: (f: File) => { prepareMediaSource('video'); mediaSession.loadVideo(f); },
     startWebcam: () => { prepareMediaSource('webcam'); void mediaSession.startWebcam(); },
     liveStream: () => mediaSession.liveStreaming.get(),
-    unsyncedVideo: () => mediaSession.mode.get() === 'video' && !mediaSession.frameSynced.get(),
+    unsyncedVideo: () => mediaSession.mode.get() === 'video' && (
+      !mediaSession.frameSynced.get() || mediaSession.seeking.get() || mediaSession.awaitingCapture.get() || !!mediaSession.videoErr.get()
+    ),
   });
   effect(() => mediaActive.set(mediaSession.mode.get() !== 'none'));
 
   let lastModelId: string | null = null, lastModelClasses: string[] = [];
   const restored = keepSession({
-    source, pred, predMatchesSource: () => late.predMatchesSource(), runOn: runOn as Signal<string>,
+    source, pred, predMatchesSource: () => !!cmp.freshPredA.get(), runOn: runOn as Signal<string>,
     inference: { config: () => inf.config.get(), restore: inf.restore, preset: inf.preset }, conf, iou, iouOverridden, maxDet, perClassConf, classes: () => classes.get(),
     onRestorePerClassOrigin: (origin) => { if (origin.modelId) { lastModelId = origin.modelId; lastModelClasses = origin.classes; } },
     labels, scores, truth, hidden, compare: cmp.compare, modelB: () => cmp.modelBId.get() ?? cmp.pickedModelB.get(),
@@ -260,14 +262,20 @@ export default function Playground() {
     return names.size ? new Set(s.ds.classes.map((name, idx) => (names.has(name) ? -1 : idx)).filter((idx) => idx >= 0)) : null;
   });
 
+  // Keep the last overlay during playback. A paused frame needs its own prediction on each side.
+  const liveOverlay = computed(() => mediaSession.liveStreaming.get() && !late.unsyncedVideo());
+  const displayA = computed(() => liveOverlay.get() ? pred.get() : cmp.freshPredA.get());
+  const displayB = computed(() => liveOverlay.get() ? cmp.predB.get() : cmp.freshPredB.get());
+
   const singleJson = computed(() => {
-    if (late.unsyncedVideo()) return null;
+    const current = displayA.get();
+    if (!current) return null;
     const h = hidden.get(), cls = classes.get();
     const hiddenClasses = h.size ? [...h].sort((a, b) => a - b).map((c) => cls[c] ?? `class ${c}`) : undefined;
-    return predictionJson(pred.get(), !!result.get(), rows.get().map((r) => r.b), { conf: conf.get(), iou: iou.get(), maxDet: maxDet.get(), o2o: o2o.get(), hiddenClasses, perClassConf: perClassConf.get() });
+    return predictionJson(current, !!result.get(), rows.get().map((r) => r.b), { conf: conf.get(), iou: iou.get(), maxDet: maxDet.get(), o2o: o2o.get(), hiddenClasses, perClassConf: perClassConf.get() });
   });
   const activeJson = computed(() => (cmp.compare.get() ? cmp.compareJson.get() : singleJson.get()));
-  const { exportingPng, predAMatches, predBMatches, canExport, onExportPng, onExportCompareSideBySidePng, onExportJson } = usePlaygroundExport({
+  const { exportingPng, canExport, onExportPng, onExportCompareSideBySidePng, onExportJson } = usePlaygroundExport({
     source, src, dims: () => dims.get(), shortName: () => shortName.peek(), modelA: () => model.peek(), modelB: () => cmp.modelB.peek(),
     predA: pred, predB: cmp.predB, predSourceKeyA: predSourceKey, predSourceKeyB: cmp.predBSourceKey,
     resultA: () => result.get(), resultB: () => cmp.resultB.get(), rowsA: () => rows.peek(), rowsB: () => cmp.rowsB.peek(),
@@ -277,7 +285,6 @@ export default function Playground() {
     splitPct: cmp.splitPct, zoom: cmp.zoom, activeJson: () => activeJson.peek(),
     trailsA: () => (late.unsyncedVideo() ? undefined : visibleTrails.peek()), isUnsyncedVideoPreview: () => late.unsyncedVideo(), isLiveStreaming: () => late.liveStream(),
   });
-  late.predMatchesSource = () => predAMatches.get();
   const effectiveO2o = computed(() => (cmp.compare.get() ? o2o.get() && cmp.o2oB.get() : o2o.get()));
 
   const toggleClass = (c: number) => { const next = new Set(hidden.peek()); next.has(c) ? next.delete(c) : next.add(c); hidden.set(next); };
@@ -294,13 +301,13 @@ export default function Playground() {
   const clearClassConf = (classId: number) => perClassConf.set((cur) => { if (!Object.prototype.hasOwnProperty.call(cur, classId)) return cur; const next = { ...cur }; delete next[classId]; return next; });
 
   const side = <T,>(a: () => T, b: () => T) => (showingB.get() ? b() : a());
-  const sideResult = () => (late.unsyncedVideo() ? null : side(() => result.get(), () => cmp.resultB.get()));
-  const sideCounts = () => (late.unsyncedVideo() ? [] : side(() => counts.get(), () => cmp.countsB.get()));
-  const sidePred = () => (late.unsyncedVideo() ? null : side(() => pred.get(), () => cmp.predB.get()));
+  const sidePred = () => showingB.get() ? displayB.get() : displayA.get();
+  const sideResult = () => sidePred() ? tableResult.get() : null;
+  const sideCounts = () => sidePred() ? side(() => counts.get(), () => cmp.countsB.get()) : [];
   const sideHidden = () => side(() => hidden.get(), () => cmp.hiddenB.get());
   const sideWhere = () => (cmp.compare.get() ? '' : where.get());
   const unsyncedPreviewState = (): 'ready' | 'loading' | 'error' | null =>
-    !late.unsyncedVideo() ? null : mediaSession.videoErr.get() ? 'error' : mediaSession.videoReady.get() && !mediaSession.seeking.get() ? 'ready' : 'loading';
+    !late.unsyncedVideo() ? null : mediaSession.videoErr.get() ? 'error' : mediaSession.videoReady.get() && !mediaSession.seeking.get() && !mediaSession.autoDetect.get() ? 'ready' : 'loading';
 
   const displayToggles = () => <DisplayToggles bind:labels={labels} bind:scores={scores} bind:truth={truth} dataset={source.get()?.kind === 'dataset'} />;
   const inferenceOpts = (inline: boolean) => <InferenceOptions ctrl={inf} inline={inline} profiler={profiler} effective={playgroundEffective(sidePred(), iou.get(), side(() => o2o.get(), () => cmp.o2oB.get()))} profileDisabled={!modelId.get()} />;
@@ -324,8 +331,8 @@ export default function Playground() {
       source={source.get()!} src={src.get()} dims={dims.get()!} sourceName={sourceName.get()} onImageLoad={(ok) => imageError.set(!ok)}
       view={cmp.compareView.get()} bind:splitPct={cmp.splitPct} zoom={cmp.zoom} zoomResetKey={zoomResetKey.get()} keepPrevious={mediaSession.mode.get() !== 'none'}
       labels={labels.get()} scores={scores.get()} truthBoxes={truthBoxes.get()} truthOnly={truthOnly.get()}
-      sideA={{ model: model.get(), pred: predAMatches.get() ? pred.get() : null, kept: predAMatches.get() ? kept.get() : [], visibleCount: predAMatches.get() ? rows.get().length : 0, classes: classes.get(), only: only.get(), activeIdx: activeIdx.get(), selectedIdx: selectedIdx.get(), predicting: predicting.get(), error: error.get(), onHover: (b) => hover.set(b), onSelect: pickFromImage }}
-      sideB={{ model: cmp.modelB.get(), pred: predBMatches.get() ? cmp.predB.get() : null, kept: predBMatches.get() ? cmp.keptB.get() : [], visibleCount: predBMatches.get() ? cmp.rowsB.get().length : 0, classes: cmp.classesB.get(), only: cmp.onlyB.get(), activeIdx: cmp.activeIdxB.get(), selectedIdx: cmp.selectedIdxB.get(), predicting: cmp.predictingB.get(), error: cmp.errorB.get(), onHover: (b) => cmp.hoverB.set(b), onSelect: pickFromImageB }}
+      sideA={{ model: model.get(), pred: cmp.freshPredA.get(), kept: cmp.freshPredA.get() ? kept.get() : [], visibleCount: cmp.freshPredA.get() ? rows.get().length : 0, classes: classes.get(), only: only.get(), activeIdx: activeIdx.get(), selectedIdx: selectedIdx.get(), predicting: predicting.get(), error: error.get(), onHover: (b) => hover.set(b), onSelect: pickFromImage }}
+      sideB={{ model: cmp.modelB.get(), pred: cmp.freshPredB.get(), kept: cmp.freshPredB.get() ? cmp.keptB.get() : [], visibleCount: cmp.freshPredB.get() ? cmp.rowsB.get().length : 0, classes: cmp.classesB.get(), only: cmp.onlyB.get(), activeIdx: cmp.activeIdxB.get(), selectedIdx: cmp.selectedIdxB.get(), predicting: cmp.predictingB.get(), error: cmp.errorB.get(), onHover: (b) => cmp.hoverB.set(b), onSelect: pickFromImageB }}
       weightsMissingB={cmp.weightsMissingB.get()} badFileB={badFileB.get()} runOnB={cmp.runOnB.get()}
       onRetryB={() => cmp.retryTickB.set((t) => t + 1)} onChooseWeightsB={() => { weightsTarget.set('b'); weightsInput.click(); }}
       onServerB={() => cmp.runOnB.set('server')} engine={engine}
@@ -333,7 +340,7 @@ export default function Playground() {
   );
 
   const timingBody = () => (
-    <PlaygroundTiming sliderIou={iou.get()} compare={cmp.compare.get()} narrow={narrow.current} modelA={model.get()} modelB={cmp.modelB.get()} predA={late.unsyncedVideo() ? null : pred.get()} predB={late.unsyncedVideo() ? null : cmp.predB.get()} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} resultMsA={late.unsyncedVideo() ? null : (result.get()?.ms ?? null)} adapter={engine.info?.adapter} engine={engine} engineInfo={engine.info} />
+    <PlaygroundTiming sliderIou={iou.get()} compare={cmp.compare.get()} narrow={narrow.current} modelA={model.get()} modelB={cmp.modelB.get()} predA={displayA.get()} predB={displayB.get()} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} resultMsA={displayA.get() ? (result.get()?.ms ?? null) : null} adapter={engine.info?.adapter} engine={engine} engineInfo={engine.info} />
   );
 
   const useLiveCanvas = computed(() => {
@@ -344,7 +351,7 @@ export default function Playground() {
   });
   const liveStage = () => {
     const isCam = mediaSession.mode.get() === 'webcam', isPreview = !isCam && !mediaSession.frameSynced.get() && !mediaSession.playing.get();
-    const showBoxes = isCam ? predAMatches.get() || mediaSession.camActive.get() : mediaSession.frameSynced.get();
+    const showBoxes = !!displayA.get();
     return (
       <LiveMediaCanvas
         video={mediaSession.videoEl.get()} mode={isCam ? 'webcam' : 'video'} active={isCam ? mediaSession.camActive.get() : mediaSession.playing.get()}
@@ -372,21 +379,21 @@ export default function Playground() {
   const intro = () => <span>Run a model on any image, video, or live camera. Thresholds re-filter instantly in the browser.</span>;
 
   const comparisonReadout = computed(() => {
-    if (!cmp.compare.get() || late.unsyncedVideo() || (!predAMatches.get() && !predBMatches.get())) return null;
+    if (!cmp.compare.get() || (!cmp.freshPredA.get() && !cmp.freshPredB.get())) return null;
     const b = showingB.get(), i = tableSelectedIdx.get(), { countA, countB, countDelta } = cmp.summary.get();
-    const selected = i === null || !(b ? predBMatches.get() : predAMatches.get()) ? undefined : (b ? cmp.keptB.get() : kept.get())[i];
+    const selected = i === null || !(b ? cmp.freshPredB.get() : cmp.freshPredA.get()) ? undefined : (b ? cmp.keptB.get() : kept.get())[i];
     return { countA, countB, deltaText: countDelta === null ? null : formatSignedDelta(countDelta), side: b ? 'B' : 'A', selected };
   });
   const pickers = (inRail: boolean) => (
     <ModelPickers compare={cmp.compare.get()} inRail={inRail} phone={phone.current} compact={phone.current && !!source.get() && !!dims.get()} ranked={ranked.get()} choices={choices.get()} modelAId={modelId.get()} modelBId={cmp.modelBId.get()} modelA={model.get()} modelB={cmp.modelB.get()} metaA={pickedMeta.get()} metaB={cmp.metaB.get()} chooseModelA={chooseModel} chooseModelB={(id) => cmp.pickedModelB.set(id)} swapModels={cmp.swapModels} runOnA={runOn} runOnB={cmp.runOnB} compareView={cmp.compareView} webgpu={webgpu} browserOff={browserOff.get()} runOnNote={runOnNote.get()} />
   );
   const compareSummary = (inRail: boolean) => (
-    <CompareSummaryPanel rail={inRail} summary={cmp.summary.get()} modelAName={model.get()?.name ?? 'Model A'} modelBName={cmp.modelB.get()?.name ?? 'Model B'} hasAnyResult={!late.unsyncedVideo() && (predAMatches.get() || predBMatches.get())} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} inspectSide={cmp.inspectSide.get()} onInspectSide={(s) => cmp.inspectSide.set(s)} canExport={canExport.get()} exportingPng={exportingPng.get()} onExportSideBySidePng={() => void onExportCompareSideBySidePng()} onExportCompareJson={onExportJson} />
+    <CompareSummaryPanel rail={inRail} summary={cmp.summary.get()} modelAName={model.get()?.name ?? 'Model A'} modelBName={cmp.modelB.get()?.name ?? 'Model B'} hasAnyResult={!!cmp.freshPredA.get() || !!cmp.freshPredB.get()} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} inspectSide={cmp.inspectSide.get()} onInspectSide={(s) => cmp.inspectSide.set(s)} canExport={canExport.get()} exportingPng={exportingPng.get()} onExportSideBySidePng={() => void onExportCompareSideBySidePng()} onExportCompareJson={onExportJson} />
   );
   const results = (rail: boolean) => (
     <ResultsPanel
       rail={rail} unsyncedPreview={unsyncedPreviewState()} classCount={sideCounts().length} classList={classList} showAllButton={showAllButton} onShowAll={clearAllHidden}
-      result={late.unsyncedVideo() ? null : tableResult.get()} bind:tab={tab} rows={late.unsyncedVideo() ? [] : tableRows.get()}
+      result={sideResult()} bind:tab={tab} rows={sidePred() ? tableRows.get() : []}
       predicting={side(() => predicting.get(), () => cmp.predictingB.get())}
       notice={showingB.get() ? (cmp.weightsMissingB.get() ? 'file' : cmp.errorB.get() && !cmp.predB.get() ? 'error' : null) : notice.get()}
       json={activeJson.get()} pred={sidePred()} bind:conf={conf} maxDet={maxDet.get()}
@@ -446,13 +453,13 @@ export default function Playground() {
                 onOpenVideo={() => videoInput.click()} onStartWebcam={() => late.startWebcam()} runOnNote={runOnNote.get()}
                 sourceName={sourceName.get()} shortName={shortName.get()} dims={dims.get()} bind:pickerOpen={pickerOpen} clear={clear}
                 dragging={dragging.get()} samples={samples.get()} setSource={setSource} src={src.get()} imageError={imageError.get()}
-                onImageLoad={(ok) => imageError.set(!ok)} onImageRetry={retryImage} pred={late.unsyncedVideo() ? null : pred.get()}
-                cut={cut()} kept={late.unsyncedVideo() ? [] : kept.get()} trails={late.unsyncedVideo() ? undefined : visibleTrails.get()}
+                onImageLoad={(ok) => imageError.set(!ok)} onImageRetry={retryImage} pred={displayA.get()}
+                cut={cut()} kept={displayA.get() ? kept.get() : []} trails={displayA.get() ? visibleTrails.get() : undefined}
                 truthBoxes={truthBoxes.get()} truthOnly={truthOnly.get()} classes={classes.get()} labels={labels.get()} scores={scores.get()}
                 only={only.get()} activeIdx={activeIdx.get()} selectedIdx={selectedIdx.get()} bind:hover={hover} pickFromImage={pickFromImage}
                 predicting={predicting.get()} unsyncedPreview={unsyncedPreviewState()} engine={engine} sheetShown={sheetShown.get()}
                 tablet={tablet.get()} o2o={effectiveO2o.get()} rail={!narrow.current} bind:conf={conf} bind:iou={iou} onIouEdit={editIou}
-                result={late.unsyncedVideo() ? null : result.get()} rows={late.unsyncedVideo() ? [] : rows.get()} hidden={hidden.get()}
+                result={displayA.get() ? result.get() : null} rows={displayA.get() ? rows.get() : []} hidden={hidden.get()}
                 maxDet={maxDet.get()} weightsMissing={weightsMissing.get()} bind:moreBtn={moreBtn} closeSheet={closeSheet}
                 bind:moreOpen={moreOpen} sheetTitle={sheetTitle.get()} bind:sheetEl={sheetEl} resetButton={resetButton} moreBody={moreBody}
                 compareFacts={comparisonReadout.get()}
@@ -462,7 +469,7 @@ export default function Playground() {
               {narrow.current && cmp.compare.get() ? compareSummary(false) : null}
               {narrow.current ? results(false) : null}
               {source.get() && phone.current ? (
-                <PhoneDetails result={sideResult()} counts={sideCounts()} hidden={sideHidden()} pred={sidePred()} where={sideWhere()} timingMeta={late.unsyncedVideo() ? undefined : cmp.compare.get() ? formatCompareTimingMeta(pred.get(), cmp.predB.get()) : undefined} showAllButton={showAllButton} classList={classList} timingBody={timingBody} />
+                <PhoneDetails result={sideResult()} counts={sideCounts()} hidden={sideHidden()} pred={sidePred()} where={sideWhere()} timingMeta={cmp.compare.get() ? formatCompareTimingMeta(displayA.get(), displayB.get()) : undefined} showAllButton={showAllButton} classList={classList} timingBody={timingBody} />
               ) : null}
             </div>
 
@@ -471,7 +478,7 @@ export default function Playground() {
             ) : (
               <Rail
                 inspecting={sideResult() && source.get() ? { model: side(() => model.get(), () => cmp.modelB.get())?.name ?? 'Model', side: cmp.compare.get() ? (showingB.get() ? 'B' : 'A') : null, conf: conf.get(), perClass: hasPerClassConf(side(() => perClassConf.get(), () => cmp.perClassConfB.get())) } : null}
-                pickers={() => pickers(true)} inferenceOptions={() => inferenceOpts(false)} thresholds={railThresholds} resetButton={resetButton} toggles={source.get() ? displayToggles : null} compareSummary={cmp.compare.get() ? () => compareSummary(true) : null} detections={() => results(true)} timing={timingBody} where={cmp.compare.get() || late.unsyncedVideo() ? null : pred.get() ? where.get() : null}
+                pickers={() => pickers(true)} inferenceOptions={() => inferenceOpts(false)} thresholds={railThresholds} resetButton={resetButton} toggles={source.get() ? displayToggles : null} compareSummary={cmp.compare.get() ? () => compareSummary(true) : null} detections={() => results(true)} timing={timingBody} where={!cmp.compare.get() && displayA.get() ? where.get() : null}
               />
             )}
           </div>
