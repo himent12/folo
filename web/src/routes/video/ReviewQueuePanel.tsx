@@ -34,14 +34,14 @@ import type { VideoWorkflowState } from './state';
 function FrameCard(props: { s: VideoWorkflowState; frame: SelectedVideoFrame; protectedHoldout: boolean }) {
   const c = () => props.frame.candidate;
   const thumbUrl = () => props.s.previewUrls.get().get(c().id);
-  const included = () => props.protectedHoldout || !props.s.excludedIds.get().has(c().id);
+  const included = computed(() => props.protectedHoldout || !props.s.excludedIds.get().has(c().id));
   const split = () => SPLIT_META[c().splitHint];
   const emptyBoxes = () => c().boxes.length === 0;
 
   return (
     <article
       class="frame-card"
-      class:excluded={!included()}
+      class:excluded={!included.get()}
       class:holdout={props.protectedHoldout}
       data-frame-card={c().id}
       data-split={c().splitHint}
@@ -81,13 +81,13 @@ function FrameCard(props: { s: VideoWorkflowState; frame: SelectedVideoFrame; pr
           ) : (
             <Button
               size="sm"
-              variant={included() ? 'secondary' : 'ghost'}
-              icon={included() ? Check : undefined}
-              aria-pressed={included()}
+              variant={included.get() ? 'secondary' : 'ghost'}
+              icon={included.get() ? Check : undefined}
+              aria-pressed={included.get()}
               data-toggle-frame={c().id}
               onclick={() => props.s.toggleFrameIncluded(c().id)}
             >
-              {included() ? 'Included' : 'Excluded'}
+              {included.get() ? 'Included' : 'Excluded'}
             </Button>
           )}
         </div>
