@@ -3,47 +3,24 @@
 use folo_core::{DType, Tensor};
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
-use folo_nn::Module;
 use folo_world::{
     BatchedNoiseMode, BatchedRolloutEngine, BranchScoreContext, OdeSolver, PlannerConfig, Result,
     SampleConfig, TrajectoryAccumulator, VelocityOutput, WorldActionConfig, WorldError, WorldModel,
     WorldModelConfig, WorldPlanner, WorldScale, symlog_f32,
 };
 
-use super::common::{continuous_space_range, discrete_space, tiny_cfg};
-use super::{MockContinuousWorld, MockDiscreteWorld, zero_rollout_state};
+use super::common::{FnWorldModel, continuous_space_range, discrete_space, tiny_cfg, vel_only};
+use super::{continuous_world, discrete_world, zero_rollout_state};
 
-struct NoiseSensitiveMockWorld {
-    cfg: WorldModelConfig,
-    poison_from: Option<usize>,
-}
-impl NoiseSensitiveMockWorld {
-    fn new(num_actions: usize, poison_from: Option<usize>) -> Self {
-        Self { cfg: tiny_cfg(8, 1, num_actions).with_reward_done(true), poison_from }
-    }
-}
-struct ZeroHeadModel(WorldModelConfig);
-impl Module for NoiseSensitiveMockWorld {}
-impl Module for ZeroHeadModel {}
-
-impl WorldModel for NoiseSensitiveMockWorld {
-    fn config(&self) -> &WorldModelConfig {
-        &self.cfg
-    }
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        action: &Tensor,
-    ) -> Result<VelocityOutput> {
+fn noise_sensitive_world(num_actions: usize, poison_from: Option<usize>) -> impl WorldModel {
+    let cfg = tiny_cfg(8, 1, num_actions).with_reward_done(true);
+    FnWorldModel::new(cfg, move |x_t, context, _, _, action| {
         let (b, c, h, w) = context.dims4()?;
         let (x_vals, acts, stride) =
             (x_t.to_dtype(DType::F32)?.to_vec::<f32>()?, action.to_vec::<u32>()?, c * h * w);
         let (mut rew, mut done) = (Vec::with_capacity(b), Vec::with_capacity(b * 2));
         for (bi, &act) in acts.iter().enumerate().take(b) {
-            if self.poison_from.is_some_and(|p| bi >= p) {
+            if poison_from.is_some_and(|p| bi >= p) {
                 rew.push(f32::NAN);
                 done.extend_from_slice(&[f32::NAN, f32::NAN]);
             } else {
@@ -57,28 +34,11 @@ impl WorldModel for NoiseSensitiveMockWorld {
             done_logits: Some(Tensor::from_vec(done, [b, 2])?),
             memory_out: None,
         })
-    }
+    })
 }
 
-impl WorldModel for ZeroHeadModel {
-    fn config(&self) -> &WorldModelConfig {
-        &self.0
-    }
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-    ) -> Result<VelocityOutput> {
-        Ok(VelocityOutput {
-            velocity: Tensor::zeros_like(x_t)?,
-            reward: None,
-            done_logits: None,
-            memory_out: None,
-        })
-    }
+fn zero_head_model(cfg: WorldModelConfig) -> impl WorldModel {
+    FnWorldModel::new(cfg, |x, _, _, _, _| Ok(vel_only(Tensor::zeros_like(x)?)))
 }
 
 #[test]
@@ -87,9 +47,9 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
 
     // Discrete multimodal tie: [0,1] and [1,0] safe (+5), [0,0] and [1,1] hazardous.
     let d_cfg = tiny_cfg(8, 1, 2);
-    let root_d = zero_rollout_state(ZeroHeadModel(d_cfg.clone()));
+    let root_d = zero_rollout_state(zero_head_model(d_cfg.clone()));
     let mut dp = WorldPlanner::new(
-        ZeroHeadModel(d_cfg),
+        zero_head_model(d_cfg),
         scfg,
         discrete_space(2),
         PlannerConfig::mppi(2, 32, 0.25).with_discount(1.0).with_terminal_penalty(20.0).with_seed(13),
@@ -121,9 +81,9 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
     // Continuous bimodal hazard: |u| < 0.4 triggers hazard.
     let c_cfg =
         WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 1, WorldActionConfig::Continuous { dim: 1 });
-    let root_c = zero_rollout_state(ZeroHeadModel(c_cfg.clone()));
+    let root_c = zero_rollout_state(zero_head_model(c_cfg.clone()));
     let mut cp = WorldPlanner::new(
-        ZeroHeadModel(c_cfg),
+        zero_head_model(c_cfg),
         scfg,
         continuous_space_range(1, -1.0, 1.0),
         PlannerConfig::mppi(1, 32, 0.25)
@@ -151,7 +111,7 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
     let (space, cfg, root) = (
         discrete_space(4),
         PlannerConfig::cem(3, 16, 4, 2).with_terminal_penalty(10.0).with_seed(31),
-        zero_rollout_state(MockDiscreteWorld::new(true)),
+        zero_rollout_state(discrete_world(true)),
     );
     let frames = [Image::new(8, 8, [0, 0, 0])];
     let mut fail_mid = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
@@ -161,11 +121,9 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
         Ok((ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec()))
     };
     for use_frames in [false, true] {
-        let mut p =
-            WorldPlanner::new(MockDiscreteWorld::new(true), scfg, space.clone(), cfg.clone()).unwrap();
-        let mut pref =
-            WorldPlanner::new(MockDiscreteWorld::new(true), scfg, space.clone(), cfg.clone()).unwrap();
-        let run = |pl: &mut WorldPlanner<MockDiscreteWorld>| {
+        let mut p = WorldPlanner::new(discrete_world(true), scfg, space.clone(), cfg.clone()).unwrap();
+        let mut pref = WorldPlanner::new(discrete_world(true), scfg, space.clone(), cfg.clone()).unwrap();
+        let run = |pl: &mut WorldPlanner<_>| {
             if use_frames {
                 pl.plan_from_context_frames(&frames).unwrap()
             } else {
@@ -188,11 +146,11 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
 #[test]
 fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     let scfg = SampleConfig::new(OdeSolver::Euler, 1);
-    let root = zero_rollout_state(MockDiscreteWorld::new(false));
+    let root = zero_rollout_state(discrete_world(false));
 
     // f64 ranking precision: 1000.0 + 1e-5 beats 1000.0 + 0.0.
     let mut exh = WorldPlanner::new(
-        MockDiscreteWorld::new(false),
+        discrete_world(false),
         scfg,
         discrete_space(4),
         PlannerConfig::exhaustive(2).with_discount(1.0),
@@ -226,10 +184,9 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     let mut ovf = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
         Ok((vec![2.0e38; ctx.active_branches], vec![0.0; ctx.active_branches]))
     };
-    let mut bf =
-        WorldPlanner::new(MockDiscreteWorld::new(false), scfg, discrete_space(4), bcfg.clone()).unwrap();
+    let mut bf = WorldPlanner::new(discrete_world(false), scfg, discrete_space(4), bcfg.clone()).unwrap();
     let mut bc = WorldPlanner::from_engine(
-        BatchedRolloutEngine::new(MockDiscreteWorld::new(false), scfg, 1, 0).unwrap(),
+        BatchedRolloutEngine::new(discrete_world(false), scfg, 1, 0).unwrap(),
         discrete_space(4),
         bcfg,
     )
@@ -240,9 +197,9 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     );
 
     // Padding lane NaN isolation + TrajectoryAccumulator atomicity & extreme done logits f64 survival.
-    let proot = zero_rollout_state(NoiseSensitiveMockWorld::new(2, None));
+    let proot = zero_rollout_state(noise_sensitive_world(2, None));
     let mut pp = WorldPlanner::from_engine(
-        BatchedRolloutEngine::new(NoiseSensitiveMockWorld::new(2, Some(2)), scfg, 4, 7).unwrap(),
+        BatchedRolloutEngine::new(noise_sensitive_world(2, Some(2)), scfg, 4, 7).unwrap(),
         discrete_space(2),
         PlannerConfig::exhaustive(1).with_noise_mode(BatchedNoiseMode::Independent),
     )
@@ -253,7 +210,7 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     acc.accumulate_values(0, &[1.0, 2.0], &[0.0, 0.0]).unwrap();
     assert!(acc.accumulate_values(1, &[10.0, f32::NAN], &[0.0, 0.0]).is_err());
     assert_eq!(acc.returns_f64(), &[1.0, 2.0]);
-    let mut seng = BatchedRolloutEngine::new(MockDiscreteWorld::new(true), scfg, 2, 0).unwrap();
+    let mut seng = BatchedRolloutEngine::new(discrete_world(true), scfg, 2, 0).unwrap();
     seng.reset_from_rollout_state(&root).unwrap();
     let mut step = seng.step_batch_latents(&[Action::Discrete(0), Action::Discrete(1)]).unwrap();
     assert!(acc.accumulate_step(&step, 2, 0, 0, 0, &[Action::Discrete(0)], None).is_err());
@@ -270,7 +227,7 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     );
 
     // Noise-sensitive Shared CRN invariance across batch sizes vs Independent noise.
-    let (space3, nroot) = (discrete_space(3), zero_rollout_state(NoiseSensitiveMockWorld::new(3, None)));
+    let (space3, nroot) = (discrete_space(3), zero_rollout_state(noise_sensitive_world(3, None)));
     for cfg in [
         PlannerConfig::exhaustive(2).with_seed(42),
         PlannerConfig::beam_search(2, 2).with_seed(42),
@@ -278,12 +235,11 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         PlannerConfig::mppi(2, 8, 0.8).with_iterations(2).with_seed(42),
     ] {
         let mut pf =
-            WorldPlanner::new(NoiseSensitiveMockWorld::new(3, None), scfg, space3.clone(), cfg.clone())
-                .unwrap();
+            WorldPlanner::new(noise_sensitive_world(3, None), scfg, space3.clone(), cfg.clone()).unwrap();
         let rf = pf.plan_from_state(&nroot).unwrap();
         for b in [1usize, 3] {
             let mut pb = WorldPlanner::from_engine(
-                BatchedRolloutEngine::new(NoiseSensitiveMockWorld::new(3, None), scfg, b, 42).unwrap(),
+                BatchedRolloutEngine::new(noise_sensitive_world(3, None), scfg, b, 42).unwrap(),
                 space3.clone(),
                 cfg.clone(),
             )
@@ -292,14 +248,14 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         }
     }
     let mut ps = WorldPlanner::new(
-        NoiseSensitiveMockWorld::new(3, None),
+        noise_sensitive_world(3, None),
         scfg,
         space3.clone(),
         PlannerConfig::exhaustive(2).with_noise_mode(BatchedNoiseMode::Shared).with_seed(42),
     )
     .unwrap();
     let mut pi = WorldPlanner::new(
-        NoiseSensitiveMockWorld::new(3, None),
+        noise_sensitive_world(3, None),
         scfg,
         space3.clone(),
         PlannerConfig::exhaustive(2).with_noise_mode(BatchedNoiseMode::Independent).with_seed(42),
@@ -317,14 +273,14 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         low: vec![0.25, -0.5],
         high: vec![0.25, 0.5],
     };
-    let croot = zero_rollout_state(MockContinuousWorld::new());
+    let croot = zero_rollout_state(continuous_world());
     for cfg in [
         PlannerConfig::beam_search(1, 1).with_continuous_branch_factor(1),
         PlannerConfig::cem(1, 1, 1, 1),
         PlannerConfig::mppi(1, 1, 1.0),
     ] {
         let mut p = WorldPlanner::from_engine(
-            BatchedRolloutEngine::new(MockContinuousWorld::new(), scfg, 1, 5).unwrap(),
+            BatchedRolloutEngine::new(continuous_world(), scfg, 1, 5).unwrap(),
             fixed.clone(),
             cfg,
         )
@@ -338,7 +294,7 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         );
     }
     let mut wp = WorldPlanner::new(
-        NoiseSensitiveMockWorld::new(3, None),
+        noise_sensitive_world(3, None),
         scfg,
         space3,
         PlannerConfig::cem(2, 8, 3, 2).with_action_repeat(1),

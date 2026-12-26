@@ -15,7 +15,9 @@ use folo_world::{
     WorldScale, symlog_f32,
 };
 
-use common::{discrete_space, gpu, make_flow, make_latent, synth_image, test_eval_cfg, tiny_cfg};
+use common::{
+    FnWorldModel, discrete_space, gpu, make_flow, make_latent, synth_image, test_eval_cfg, tiny_cfg,
+};
 
 fn assert_opt_close(label: &str, a: Option<f32>, b: Option<f32>, tol: f32) {
     match (a, b) {
@@ -194,60 +196,12 @@ fn eval_config_validation_and_cpu_batched_parity() {
     );
 }
 
-#[test]
-fn evaluate_batched_isolates_non_finite_branches() {
-    struct SelectiveNanModel {
-        cfg: WorldModelConfig,
-        bad_frame: u8,
-        bad_done: u8,
-    }
-    impl Module for SelectiveNanModel {}
-    impl WorldModel for SelectiveNanModel {
-        fn config(&self) -> &WorldModelConfig {
-            &self.cfg
-        }
-        fn predict_velocity(
-            &self,
-            x: &Tensor,
-            ctx: &Tensor,
-            _: &Tensor,
-            _: &Tensor,
-            act: &Tensor,
-        ) -> folo_world::Result<VelocityOutput> {
-            let (b, _, h, w) = x.dims4()?;
-            let c_last = ctx.narrow(1, 3 * (self.cfg.context_len - 1), 3)?.to_vec::<f32>()?;
-            let (acts, stride) = (act.to_vec::<u32>()?, 3 * h * w);
-            let (mut vel, mut rew, mut done) =
-                (vec![0.0f32; b * stride], vec![0.0f32; b], vec![0.0f32; b * 2]);
-            for s in 0..b {
-                let tag = ((c_last[s * stride] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
-                if tag == self.bad_frame {
-                    vel[s * stride..(s + 1) * stride].fill(f32::NAN);
-                    rew[s] = f32::NAN;
-                } else {
-                    vel[s * stride..(s + 1) * stride].fill(if acts[s] == 0 { -0.25 } else { 0.5 });
-                    rew[s] = symlog_f32(1.0);
-                }
-                if tag == self.bad_done {
-                    done[s * 2 + 1] = f32::NAN;
-                } else {
-                    done[s * 2] = 2.0;
-                    done[s * 2 + 1] = -2.0;
-                }
-            }
-            Ok(VelocityOutput {
-                velocity: Tensor::from_vec(vel, [b, 3, h, w])?.sub(x)?,
-                reward: Some(Tensor::from_vec(rew, [b, 1])?),
-                done_logits: Some(Tensor::from_vec(done, [b, 2])?),
-                memory_out: None,
-            })
-        }
-    }
-    let mk_ep = |id: &str, tag: u8| InMemoryEpisode {
-        id: id.into(),
-        frames: vec![Image::new(16, 16, [tag, 0, 0]); 6],
+fn isolation_episode(id: String, frames: Vec<Image>, actions_discrete: Vec<u32>) -> InMemoryEpisode {
+    InMemoryEpisode {
+        id,
+        frames,
         transitions: EpisodeTransitions {
-            actions_discrete: vec![0, 1, 0, 1, 0],
+            actions_discrete,
             actions_continuous: Vec::new(),
             rewards: Some(vec![1.0; 5]),
             dones: Some(vec![
@@ -259,23 +213,61 @@ fn evaluate_batched_isolates_non_finite_branches() {
             ]),
         },
         meta_json: None,
-    };
-    let ds = InMemoryWorldDataset {
+    }
+}
+
+fn isolation_dataset(episodes: impl Iterator<Item = InMemoryEpisode>) -> InMemoryWorldDataset {
+    InMemoryWorldDataset {
         split: Split::Val,
         action_space: discrete_space(2),
         fps: 15.0,
         resolution: [16, 16],
         has_rewards: true,
         has_dones: true,
-        episodes: vec![mk_ep("ok0", 10), mk_ep("bad_f", 20), mk_ep("ok2", 30), mk_ep("bad_d", 40)],
-    };
+        episodes: episodes.collect(),
+    }
+}
+
+#[test]
+fn evaluate_batched_isolates_non_finite_branches() {
+    let (bad_frame, bad_done) = (20, 40);
+    let cfg = tiny_cfg(16, 2, 2).with_reward_done(true);
+    let context_len = cfg.context_len;
+    let model = FnWorldModel::new(cfg, move |x, ctx, _, _, act| {
+        let (b, _, h, w) = x.dims4()?;
+        let c_last = ctx.narrow(1, 3 * (context_len - 1), 3)?.to_vec::<f32>()?;
+        let (acts, stride) = (act.to_vec::<u32>()?, 3 * h * w);
+        let (mut vel, mut rew, mut done) = (vec![0.0f32; b * stride], vec![0.0f32; b], vec![0.0f32; b * 2]);
+        for s in 0..b {
+            let tag = ((c_last[s * stride] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+            if tag == bad_frame {
+                vel[s * stride..(s + 1) * stride].fill(f32::NAN);
+                rew[s] = f32::NAN;
+            } else {
+                vel[s * stride..(s + 1) * stride].fill(if acts[s] == 0 { -0.25 } else { 0.5 });
+                rew[s] = symlog_f32(1.0);
+            }
+            if tag == bad_done {
+                done[s * 2 + 1] = f32::NAN;
+            } else {
+                done[s * 2] = 2.0;
+                done[s * 2 + 1] = -2.0;
+            }
+        }
+        Ok(VelocityOutput {
+            velocity: Tensor::from_vec(vel, [b, 3, h, w])?.sub(x)?,
+            reward: Some(Tensor::from_vec(rew, [b, 1])?),
+            done_logits: Some(Tensor::from_vec(done, [b, 2])?),
+            memory_out: None,
+        })
+    });
+    let ds = isolation_dataset([("ok0", 10), ("bad_f", 20), ("ok2", 30), ("bad_d", 40)].into_iter().map(
+        |(id, tag)| {
+            isolation_episode(id.into(), vec![Image::new(16, 16, [tag, 0, 0]); 6], vec![0, 1, 0, 1, 0])
+        },
+    ));
     let sc = SampleConfig::new(OdeSolver::Euler, 1);
-    let mut eng = RolloutEngine::new(
-        SelectiveNanModel { cfg: tiny_cfg(16, 2, 2).with_reward_done(true), bad_frame: 20, bad_done: 40 },
-        sc,
-        5,
-    )
-    .unwrap();
+    let mut eng = RolloutEngine::new(model, sc, 5).unwrap();
     let ev = test_eval_cfg(sc, 2, 4, 4, 1, 13);
     let (r1, r4) = (
         WorldEvaluator::evaluate_dataset(&mut eng, &ds, &ev).unwrap(),
@@ -375,33 +367,13 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
             })
         }
     }
-    let pad_ds = InMemoryWorldDataset {
-        split: Split::Val,
-        action_space: discrete_space(2),
-        fps: 15.0,
-        resolution: [16, 16],
-        has_rewards: true,
-        has_dones: true,
-        episodes: (0..5)
-            .map(|ep| InMemoryEpisode {
-                id: format!("pad_{ep}"),
-                frames: (0..6).map(|k| synth_image(16, 16, (ep * 7 + k) as u8)).collect(),
-                transitions: EpisodeTransitions {
-                    actions_discrete: vec![1; 5],
-                    actions_continuous: Vec::new(),
-                    rewards: Some(vec![1.0; 5]),
-                    dones: Some(vec![
-                        DoneFlag::Running,
-                        DoneFlag::Running,
-                        DoneFlag::Running,
-                        DoneFlag::Running,
-                        DoneFlag::Terminated,
-                    ]),
-                },
-                meta_json: None,
-            })
-            .collect(),
-    };
+    let pad_ds = isolation_dataset((0..5).map(|ep| {
+        isolation_episode(
+            format!("pad_{ep}"),
+            (0..6).map(|k| synth_image(16, 16, (ep * 7 + k) as u8)).collect(),
+            vec![1; 5],
+        )
+    }));
     let mut peng = RolloutEngine::new(
         DummyNanGpu {
             cfg: tiny_cfg(16, 2, 2).with_reward_done(true),

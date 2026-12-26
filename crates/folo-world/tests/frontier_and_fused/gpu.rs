@@ -7,14 +7,13 @@ use folo_data::world::Action;
 use folo_nn::{Module, RoPE2d};
 use folo_world::model::{set_force_mha_qk_rope_override, set_fused_world_ops_override};
 use folo_world::{
-    AdaGnResBlock, BottleneckAttnBlock, DiTBlock, DiTWorldModel, FlowObjective, FlowObjectiveConfig,
-    FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel, WorldModelConfig,
-    WorldScale, WorldVae, WorldVaeConfig,
+    AdaGnResBlock, BottleneckAttnBlock, DiTBlock, DiTWorldModel, FlowWorldModel, OdeSolver, RolloutEngine,
+    SampleConfig, WorldActionConfig, WorldModel, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig,
 };
 
 use crate::common::{
-    assert_close, assert_gpu_world_model_parity, clone_dit_model, f32s, gpu, gpu_f16, perturb_layers,
-    synth_image, tiny_dit_cfg,
+    assert_close, assert_gpu_world_model_parity, assert_velocity_plan_replay, clone_dit_model, f32s,
+    flow_without_cfg_dropout, gpu, gpu_f16, perturb_layers, synth_image, tiny_dit_cfg, trace_inputs,
 };
 
 fn to_gpu_dt(t: &Tensor, dev: Device, dt: DType, req: bool) -> Tensor {
@@ -129,13 +128,8 @@ fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
     trace_model.to_device(pdev).unwrap();
     trace_model.eval();
 
-    let (xp, ctxp, tp, taup, actp) = (
-        Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng).to_device(pdev).unwrap(),
-        Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng).to_device(pdev).unwrap(),
-        Tensor::from_slice(&[0.5f32], [1]).unwrap().to_device(pdev).unwrap(),
-        Tensor::from_slice(&[0.0f32], [1]).unwrap().to_device(pdev).unwrap(),
-        Tensor::from_slice(&[1u32, 2], [1, 2]).unwrap().to_device(pdev).unwrap(),
-    );
+    let [xp, ctxp, tp, taup] = trace_inputs(32, pdev, &mut rng);
+    let actp = Tensor::from_slice(&[1u32, 2], [1, 2]).unwrap().to_device(pdev).unwrap();
 
     let _ng = no_grad();
     set_fused_world_ops_override(Some(true));
@@ -146,30 +140,7 @@ fn gpu_fused_adagn_act_flow_world_model_parity_trace_and_plans() {
     assert!(adagn_count >= 15, "expected fused adagn_act dispatches, got {adagn_count}");
     assert!(pctx.kernels_without_registry().is_empty());
 
-    let plans = folo_gpu::ForwardPlans::new();
-    plans.set_enabled(true);
-    let mut snaps = Vec::new();
-    for _ in 0..4 {
-        let outs = plans
-            .run_many(
-                &[1],
-                &[&xp, &ctxp, &tp, &taup, &actp],
-                &|v| {
-                    for nt in trace_model.named_tensors() {
-                        v(&nt.tensor);
-                    }
-                },
-                |ins| {
-                    let y = trace_model.predict_velocity(ins[0], ins[1], ins[2], ins[3], ins[4]).map_err(
-                        |e| folo_core::Error::InvalidArgument { op: "flow_adagn_plan", msg: e.to_string() },
-                    )?;
-                    Ok::<Vec<Tensor>, folo_core::Error>(vec![y.velocity])
-                },
-            )
-            .unwrap();
-        snaps.push(outs[0].to_vec::<f32>().unwrap());
-    }
-    assert!(plans.replays() >= 2 && snaps[0] == snaps[3], "ForwardPlans bit-identical replay failed");
+    assert_velocity_plan_replay(&trace_model, [&xp, &ctxp, &tp, &taup, &actp], "flow_adagn_plan");
 }
 
 #[test]
@@ -277,13 +248,8 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
     folo_gpu::register(pctx.clone(), pdev).unwrap();
     let trace_dit = clone_dit_model(&base_diff, pdev);
     trace_dit.eval();
-    let (xp, ctxp, tp, taup, actp) = (
-        Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng).to_device(pdev).unwrap(),
-        Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng).to_device(pdev).unwrap(),
-        Tensor::from_slice(&[0.5f32], [1]).unwrap().to_device(pdev).unwrap(),
-        Tensor::from_slice(&[0.0f32], [1]).unwrap().to_device(pdev).unwrap(),
-        Tensor::from_slice(&[1u32, 2], [1, 2]).unwrap().to_device(pdev).unwrap(),
-    );
+    let [xp, ctxp, tp, taup] = trace_inputs(16, pdev, &mut rng);
+    let actp = Tensor::from_slice(&[1u32, 2], [1, 2]).unwrap().to_device(pdev).unwrap();
 
     let _ng = no_grad();
     set_fused_world_ops_override(Some(false));
@@ -311,31 +277,7 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
     );
     assert!(pctx.kernels_without_registry().is_empty());
 
-    let plans = folo_gpu::ForwardPlans::new();
-    plans.set_enabled(true);
-    let mut snaps = Vec::new();
-    for _ in 0..4 {
-        let outs = plans
-            .run_many(
-                &[1],
-                &[&xp, &ctxp, &tp, &taup, &actp],
-                &|v| {
-                    for nt in trace_dit.named_tensors() {
-                        v(&nt.tensor);
-                    }
-                },
-                |ins| {
-                    let y =
-                        trace_dit.predict_velocity(ins[0], ins[1], ins[2], ins[3], ins[4]).map_err(|e| {
-                            folo_core::Error::InvalidArgument { op: "dit_qk_rope_plan", msg: e.to_string() }
-                        })?;
-                    Ok::<Vec<Tensor>, folo_core::Error>(vec![y.velocity])
-                },
-            )
-            .unwrap();
-        snaps.push(outs[0].to_vec::<f32>().unwrap());
-    }
-    assert!(plans.replays() >= 2 && snaps[0] == snaps[3], "DiT ForwardPlans bit-identical replay failed");
+    assert_velocity_plan_replay(&trace_dit, [&xp, &ctxp, &tp, &taup, &actp], "dit_qk_rope_plan");
 
     // Non-square (grid_h = 3 != grid_w = 5) fused-vs-unfused parity for DiTBlock (diff_attn) and
     // BottleneckAttnBlock (forced qk_rmsnorm_rope2d), plus WorldVae fused adagn_act parity.
@@ -462,12 +404,7 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
     assert!(ef16.plan_replays() >= 1, "frontier DiT F16 refusal={:?}", ef16.plan_refusal());
 
     let gamp = clone_dit_model(&cpu_model, dev);
-    let obj = FlowObjective::new(FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
+    let obj = flow_without_cfg_dropout(0.0);
     let xa = Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
     let ca = Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
     let aa = Tensor::from_slice(&[0u32, 1, 2, 3], [2, 2]).unwrap().to_device(dev).unwrap();

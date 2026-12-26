@@ -15,8 +15,8 @@ use folo_world::{
 
 use common::{
     assert_close, assert_gpu_world_model_parity, assert_param_grads_close, assert_rollout_gpu_parity,
-    clone_dit_model, clone_flow_model, copy_module_tensors, gpu, perturb_layers, record_env_dataset,
-    tiny_cfg, tiny_dit_cfg, tiny_train_cfg,
+    assert_velocity_plan_replay, clone_dit_model, clone_flow_model, copy_module_tensors, gpu, perturb_layers,
+    record_env_dataset, tiny_cfg, tiny_dit_cfg, tiny_train_cfg, trace_inputs,
 };
 
 fn to_gpu_dt(t: &Tensor, dev: Device, dt: DType, req_grad: bool) -> Tensor {
@@ -429,13 +429,8 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
     trace_dit.to_device(pdev).unwrap();
     trace_dit.eval();
     let _ng = no_grad();
-    let (xp, ctxp, tp, taup, actp) = (
-        Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng).to_device(pdev).unwrap(),
-        Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng).to_device(pdev).unwrap(),
-        Tensor::from_slice(&[0.5f32], [1]).unwrap().to_device(pdev).unwrap(),
-        Tensor::from_slice(&[0.0f32], [1]).unwrap().to_device(pdev).unwrap(),
-        Tensor::from_slice(&[2u32], [1]).unwrap().to_device(pdev).unwrap(),
-    );
+    let [xp, ctxp, tp, taup] = trace_inputs(16, pdev, &mut rng);
+    let actp = Tensor::from_slice(&[2u32], [1]).unwrap().to_device(pdev).unwrap();
     pctx.trace_begin();
     let _ = trace_dit.predict_velocity(&xp, &ctxp, &tp, &taup, &actp).unwrap();
     let ops = pctx.trace_end();
@@ -443,29 +438,5 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
     assert_eq!(ops.iter().filter(|o| o.name == "swiglu_split_fwd").count(), depth);
     assert!(pctx.kernels_without_registry().is_empty());
 
-    let plans = folo_gpu::ForwardPlans::new();
-    plans.set_enabled(true);
-    let mut vels = Vec::new();
-    for _ in 0..4 {
-        let out = plans
-            .run_many(
-                &[1],
-                &[&xp, &ctxp, &tp, &taup, &actp],
-                &|v| {
-                    for nt in trace_dit.named_tensors() {
-                        v(&nt.tensor);
-                    }
-                },
-                |ins| {
-                    let y =
-                        trace_dit.predict_velocity(ins[0], ins[1], ins[2], ins[3], ins[4]).map_err(|e| {
-                            folo_core::Error::InvalidArgument { op: "dit_plan", msg: e.to_string() }
-                        })?;
-                    Ok::<Vec<Tensor>, folo_core::Error>(vec![y.velocity])
-                },
-            )
-            .unwrap();
-        vels.push(out[0].to_vec::<f32>().unwrap());
-    }
-    assert!(plans.replays() >= 2 && vels[0] == vels[3]);
+    assert_velocity_plan_replay(&trace_dit, [&xp, &ctxp, &tp, &taup, &actp], "dit_plan");
 }

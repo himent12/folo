@@ -6,7 +6,8 @@ pub(crate) mod common;
 mod regressions;
 
 use common::{
-    assert_close_f32, discrete_space, gpu, perturb_layers, tiny_cfg, tiny_vae_eval, tiny_value_cfg,
+    FnWorldModel, assert_close_f32, discrete_space, gpu, perturb_layers, tiny_cfg, tiny_vae_eval,
+    tiny_value_cfg,
 };
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
@@ -18,10 +19,10 @@ use folo_data::{
 use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_world::{
-    BranchScoreContext, OdeSolver, PlannerConfig, Result, SampleConfig, SymlogTwoHot,
-    ValueBootstrappedScorer, ValueHeadLrSchedule, ValueHeadTrainConfig, ValueHeadTrainer, VelocityOutput,
-    WorldModel, WorldModelConfig, WorldPlanner, WorldValueHead, WorldValueHeadConfig, compute_lambda_returns,
-    inspect_world_value_head_meta, symexp_f32, symlog_f32,
+    BranchScoreContext, OdeSolver, PlannerConfig, SampleConfig, SymlogTwoHot, ValueBootstrappedScorer,
+    ValueHeadLrSchedule, ValueHeadTrainConfig, ValueHeadTrainer, VelocityOutput, WorldModel, WorldPlanner,
+    WorldValueHead, WorldValueHeadConfig, compute_lambda_returns, inspect_world_value_head_meta, symexp_f32,
+    symlog_f32,
 };
 
 #[test]
@@ -348,24 +349,8 @@ fn value_head_trainer_converges_is_deterministic_and_supports_latent_codec() {
     assert!(lr.epoch_losses.len() == 3 && lr.final_twohot_ce.is_finite());
 }
 
-struct TerminalValueMockWorld {
-    cfg: WorldModelConfig,
-    step_rewards: Vec<f32>,
-    step_done_probs: Vec<f32>,
-}
-impl Module for TerminalValueMockWorld {}
-impl WorldModel for TerminalValueMockWorld {
-    fn config(&self) -> &WorldModelConfig {
-        &self.cfg
-    }
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        action: &Tensor,
-    ) -> Result<VelocityOutput> {
+fn terminal_value_world(step_rewards: Vec<f32>, step_done_probs: Vec<f32>) -> impl WorldModel {
+    FnWorldModel::new(tiny_cfg(8, 1, 2).with_reward_done(true), move |x_t, context, _, _, action| {
         let (b, c, h, w) = context.dims4()?;
         let (ctx_vals, acts, plane) =
             (context.to_dtype(DType::F32)?.to_vec::<f32>()?, action.to_vec::<u32>()?, h * w);
@@ -378,8 +363,8 @@ impl WorldModel for TerminalValueMockWorld {
             let ns = (ctx_vals[base + plane] + if act == 1 { 0.4 } else { -0.4 }).clamp(-1.0, 1.0);
             next[base..base + plane].fill(((s + 1).min(9) as f32) * 0.1);
             next[base + plane..base + 3 * plane].fill(ns);
-            rews.push(symlog_f32(self.step_rewards[s.min(self.step_rewards.len() - 1)]));
-            let d = self.step_done_probs[s.min(self.step_done_probs.len() - 1)];
+            rews.push(symlog_f32(step_rewards[s.min(step_rewards.len() - 1)]));
+            let d = step_done_probs[s.min(step_done_probs.len() - 1)];
             let logit = if d <= 1e-6 {
                 -30.0
             } else if d >= 1.0 - 1e-6 {
@@ -395,7 +380,7 @@ impl WorldModel for TerminalValueMockWorld {
             done_logits: Some(Tensor::from_vec(dones, [b, 2])?),
             memory_out: None,
         })
-    }
+    })
 }
 
 pub(crate) fn build_trained_mock_value_head() -> WorldValueHead {
@@ -437,19 +422,17 @@ fn value_bootstrapped_scorer_flips_all_four_planners_with_exact_math() {
     scfg.clamp_output = false;
     let init = Image::new(8, 8, [128, 128, 128]);
     let (rews, dones, gamma, pen, vw) = (vec![0.5f32, 0.5], vec![0.20f32, 0.10], 0.9f32, 0.25f32, 1.5f32);
-    let mk_world = |r: Vec<f32>, d: Vec<f32>| TerminalValueMockWorld {
-        cfg: tiny_cfg(8, 1, 2).with_reward_done(true),
-        step_rewards: r,
-        step_done_probs: d,
-    };
-
     let tune = |c: PlannerConfig| {
         c.with_discount(gamma).with_terminal_penalty(pen).with_survival_weighting(true).with_seed(7)
     };
     let base_cfg = tune(PlannerConfig::exhaustive(2));
-    let mut bp =
-        WorldPlanner::new(mk_world(rews.clone(), dones.clone()), scfg, space.clone(), base_cfg.clone())
-            .unwrap();
+    let mut bp = WorldPlanner::new(
+        terminal_value_world(rews.clone(), dones.clone()),
+        scfg,
+        space.clone(),
+        base_cfg.clone(),
+    )
+    .unwrap();
     assert_eq!(
         bp.plan_from_context_frames(std::slice::from_ref(&init)).unwrap().best_action,
         Action::Discrete(0)
@@ -474,9 +457,13 @@ fn value_bootstrapped_scorer_flips_all_four_planners_with_exact_math() {
         tune(PlannerConfig::cem(2, 16, 4, 3)),
         tune(PlannerConfig::mppi(2, 16, 0.25).with_iterations(2)),
     ] {
-        let mut pl =
-            WorldPlanner::new(mk_world(rews.clone(), dones.clone()), scfg, space.clone(), cfg.clone())
-                .unwrap();
+        let mut pl = WorldPlanner::new(
+            terminal_value_world(rews.clone(), dones.clone()),
+            scfg,
+            space.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
         let mut sc =
             ValueBootstrappedScorer::from_planner_config(&head, &cfg).unwrap().with_value_weight(vw).unwrap();
         let res = pl.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut sc).unwrap();
@@ -493,7 +480,8 @@ fn value_bootstrapped_scorer_flips_all_four_planners_with_exact_math() {
         .with_survival_weighting(true)
         .with_seed(7);
     let mut rp =
-        WorldPlanner::new(mk_world(vec![0.0, 0.0], vec![0.0, 0.0]), scfg, space, rcfg.clone()).unwrap();
+        WorldPlanner::new(terminal_value_world(vec![0.0, 0.0], vec![0.0, 0.0]), scfg, space, rcfg.clone())
+            .unwrap();
     let mut dsc = ValueBootstrappedScorer::from_planner_config(&head, &rcfg).unwrap().with_inner(
         |ctx: &BranchScoreContext<'_>| {
             Ok((

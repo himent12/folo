@@ -5,27 +5,26 @@
 mod bptt_self_forcing;
 #[path = "../common/mod.rs"]
 pub(crate) mod common;
+#[path = "../common/memory.rs"]
+mod memory_fixture;
 mod rollout_and_contracts;
 
-use std::sync::{Arc, Mutex};
+use memory_fixture::{assert_memory_swap, delayed_cue_dataset, eval_delayed_cue, train_delayed_cue};
+use std::sync::Mutex;
 
 use common::{
-    assert_close, bits, copy_module_tensors, gpu_f16, perturb_layers, state_bits, stop_after_epoch, tiny_cfg,
-    tiny_train_cfg,
+    assert_close, bits, gpu_f16, perturb_layers, state_bits, stop_after_epoch, tiny_cfg, tiny_train_cfg,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::{Action, ActionSpace, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset};
-use folo_data::{Image, Split};
 use folo_nn::Module;
 use folo_nn::io::FoloFile;
 use folo_test_support::TestDir;
 use folo_world::{
-    FlowObjectiveConfig, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, SpatialMemoryCell,
-    VelocityOutput, WorldActionConfig, WorldModel, WorldModelConfig, WorldOptimizerChoice, WorldScale,
-    WorldTrainConfig, WorldTrainer, WorldWeightsMeta, export_world_f16, load_world_weights,
-    load_world_weights_from_bytes, sample_next_frame_from_noise_with_memory, save_world_weights,
-    write_world_weights_to_bytes,
+    FlowWorldModel, OdeSolver, SampleConfig, SpatialMemoryCell, VelocityOutput, WorldActionConfig,
+    WorldModel, WorldModelConfig, WorldScale, WorldTrainConfig, WorldTrainer, WorldWeightsMeta,
+    export_world_f16, load_world_weights, load_world_weights_from_bytes,
+    sample_next_frame_from_noise_with_memory, save_world_weights, write_world_weights_to_bytes,
 };
 
 #[test]
@@ -197,158 +196,19 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
     }
 }
 
-pub(crate) fn build_delayed_cue_dataset(size: u32) -> (Arc<InMemoryWorldDataset>, Image, Image, Image) {
-    let (red, blue, gray) = (
-        Image::new(size, size, [230, 30, 30]),
-        Image::new(size, size, [30, 30, 230]),
-        Image::new(size, size, [128, 128, 128]),
-    );
-    let mk = |id: &str, cue: &Image| InMemoryEpisode {
-        id: id.into(),
-        frames: [0, 1, 1, 1, 1, 1, 1, 0, 1, 1]
-            .into_iter()
-            .map(|k| if k == 0 { cue.clone() } else { gray.clone() })
-            .collect(),
-        transitions: EpisodeTransitions {
-            actions_discrete: vec![0, 0, 0, 0, 0, 0, 1, 0, 0],
-            actions_continuous: Vec::new(),
-            rewards: None,
-            dones: None,
-        },
-        meta_json: None,
-    };
-    let ds = Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: ActionSpace::Discrete { names: vec!["step".into(), "noop".into()] },
-        fps: 10.0,
-        resolution: [size, size],
-        has_rewards: false,
-        has_dones: false,
-        episodes: vec![mk("red_0", &red), mk("blue_0", &blue)],
-    });
-    (ds, red, blue, gray)
-}
-
-fn frame_mse(pred: &Image, target: &Image) -> f64 {
-    pred.data.iter().zip(&target.data).map(|(&a, &b)| ((a as f64 - b as f64) / 255.0).powi(2)).sum::<f64>()
-        / pred.data.len() as f64
-}
-
-fn rb_diff(img: &Image) -> f32 {
-    let (r, b) = img
-        .data
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .fold((0.0f32, 0.0f32), |(rs, bs), p| (rs + p[0] as f32, bs + p[2] as f32));
-    (r - b) / (img.width * img.height) as f32
-}
-
-fn eval_delayed_cue(model: &FlowWorldModel, red: &Image, blue: &Image) -> (f64, f64, f32, f32) {
-    let clone_m = model.clone_structure(1).unwrap();
-    copy_module_tensors(&clone_m, model);
-    let mut eng = RolloutEngine::new(clone_m, SampleConfig::new(OdeSolver::Euler, 1), 9001).unwrap();
-    let (mut mse_sum, mut rb) = (0.0, [0.0f32; 2]);
-    for (i, cue) in [red, blue].iter().enumerate() {
-        eng.reset_frames(std::slice::from_ref(*cue), Some(9001)).unwrap();
-        let mut pred7 = None;
-        for step in 0..7 {
-            let out = eng.step(&Action::Discrete(if step == 6 { 1 } else { 0 })).unwrap();
-            if step == 6 {
-                pred7 = Some(out.frame_image().unwrap());
-            }
-        }
-        let p = pred7.unwrap();
-        mse_sum += frame_mse(&p, cue);
-        rb[i] = rb_diff(&p);
-    }
-    let mse = mse_sum * 0.5;
-    (mse, if mse <= 1e-12 { 100.0 } else { -10.0 * mse.log10() }, rb[0], rb[1])
-}
-
 #[test]
 fn delayed_cue_memory_recall_beats_stateless_and_passes_pure_memory_control() {
-    let (ds, red, blue, gray) = build_delayed_cue_dataset(8);
-    let train_variant = |mem_ch: usize| {
-        let cfg = WorldTrainConfig {
-            model: tiny_cfg(8, 2, 2).with_memory_channels(mem_ch),
-            flow: FlowObjectiveConfig {
-                t_zero_prob: 1.0,
-                x1_loss_weighting: true,
-                l1_loss_weight: 0.0,
-                edge_loss_weight: 0.0,
-                context_noise_prob: 0.0,
-                cfg_drop_prob: 0.0,
-                ..Default::default()
-            },
-            optimizer: WorldOptimizerChoice::MuSgd,
-            epochs: 85,
-            batch_size: 2,
-            lr0: 7e-2,
-            lrf: 0.2,
-            weight_decay: 0.0,
-            warmup_iters: 2,
-            bptt_steps: 9,
-            use_ema: false,
-            seed: 42,
-            ..tiny_train_cfg(8, 2, 2, 85)
-        };
-        let mut tr = WorldTrainer::new(cfg, ds.clone(), None).unwrap();
-        tr.train().unwrap();
-        tr.into_model()
-    };
-
-    let (smse, spsnr, _, _) = eval_delayed_cue(&train_variant(0), &red, &blue);
-    let mem_model = train_variant(16);
+    let (ds, red, blue, gray) = delayed_cue_dataset(8, "noop");
+    let baseline = tiny_cfg(8, 2, 2).with_memory_channels(0);
+    let (smse, spsnr, _, _) = eval_delayed_cue(&train_delayed_cue(&ds, baseline, 85), &red, &blue);
+    let mem_model = train_delayed_cue(&ds, tiny_cfg(8, 2, 2).with_memory_channels(16), 85);
     let (mmse, mpsnr, mred, mblue) = eval_delayed_cue(&mem_model, &red, &blue);
     assert!(
         mmse < smse * 0.5 && mpsnr > spsnr + 3.0 && mred > 60.0 && mblue < -60.0,
         "mmse={mmse} smse={smse} mpsnr={mpsnr} spsnr={spsnr}"
     );
 
-    // Pure-memory counterfactual control: identical gray context, swap only memory tensor.
-    mem_model.eval();
-    let _ng = no_grad();
-    let (scfg, z0) =
-        (SampleConfig::new(OdeSolver::Euler, 1), Tensor::randn([1, 3, 8, 8], 0.0, 1.0, &mut Rng::seed(707)));
-    let (a_cor, a_rev) =
-        (Tensor::from_slice(&[0u32, 0], [1, 2]).unwrap(), Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap());
-    let to_ctx = |imgs: &[Image]| {
-        folo_world::images_to_context_tensor(imgs, 2, [8, 8], Device::Cpu, DType::F32).unwrap()
-    };
-    let ctx_gg = to_ctx(&[gray.clone(), gray.clone()]);
-    let harvest = |cue: &Image| {
-        let (c0, c1) = (to_ctx(std::slice::from_ref(cue)), to_ctx(&[cue.clone(), gray.clone()]));
-        let mut h = None;
-        for step in 0..6 {
-            let ctx = match step {
-                0 => &c0,
-                1 => &c1,
-                _ => &ctx_gg,
-            };
-            h = sample_next_frame_from_noise_with_memory(&mem_model, ctx, &a_cor, &z0, h.as_ref(), &scfg)
-                .unwrap()
-                .memory;
-        }
-        h.unwrap()
-    };
-    let eval_h = |h: &Tensor| {
-        let img = folo_world::neg_one_tensor_to_image(
-            &sample_next_frame_from_noise_with_memory(&mem_model, &ctx_gg, &a_rev, &z0, Some(h), &scfg)
-                .unwrap()
-                .frame,
-        )
-        .unwrap();
-        let rb = rb_diff(&img);
-        (img, rb)
-    };
-    let ((ir, cr), (ib, cb), (iz, _)) =
-        (eval_h(&harvest(&red)), eval_h(&harvest(&blue)), eval_h(&Tensor::zeros([1, 16, 1, 1])));
-    assert!(cr > 60.0 && cb < -60.0 && (cr - cb) > 140.0);
-    assert!(
-        0.5 * (frame_mse(&ir, &red) + frame_mse(&ib, &blue))
-            < 0.25 * 0.5 * (frame_mse(&iz, &red) + frame_mse(&iz, &blue))
-    );
+    assert_memory_swap(&mem_model, &red, &blue, &gray, [1, 16, 1, 1]);
 }
 
 #[test]
@@ -416,7 +276,7 @@ fn weights_io_f16_and_bit_exact_bptt_resume() {
     }
 
     // Bit-exact WorldTrainer::resume with memory_channels=16 + bptt_steps=4 + mismatch rejection.
-    let (ds, _, _, _) = build_delayed_cue_dataset(16);
+    let (ds, _, _, _) = delayed_cue_dataset(16, "noop");
     let bcfg = WorldTrainConfig {
         model: tiny_cfg(16, 2, 2).with_memory_channels(16),
         lr0: 1e-3,

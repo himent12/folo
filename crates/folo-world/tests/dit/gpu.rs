@@ -5,14 +5,11 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, with_autocast};
 use folo_data::world::Action;
 use folo_nn::Module;
-use folo_world::{
-    BatchedRolloutEngine, DiTWorldModel, FlowObjective, FlowObjectiveConfig, OdeSolver, RolloutEngine,
-    SampleConfig, WorldModel,
-};
+use folo_world::{BatchedRolloutEngine, DiTWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldModel};
 
 use crate::common::{
     assert_gpu_world_model_parity, assert_param_grads_close, assert_rollout_gpu_parity, clone_dit_model,
-    f32s, gpu, gpu_f16, randomize_zero_init_layers, synth_image, tiny_dit_cfg,
+    f32s, flow_without_cfg_dropout, gpu, gpu_f16, randomize_zero_init_layers, synth_image, tiny_dit_cfg,
 };
 
 #[test]
@@ -73,12 +70,7 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
     let mut gamp = DiTWorldModel::new(cfg_d1, &mut Rng::seed(84)).unwrap();
     randomize_zero_init_layers(&gamp, 85, 0.08);
     gamp.to_device(dev).unwrap();
-    let obj = FlowObjective::new(FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
+    let obj = flow_without_cfg_dropout(0.0);
     let (xa, ca, aa, ra, da, t_g, tau_g) = (
         Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng).to_device(dev).unwrap(),
         Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng).to_device(dev).unwrap(),
