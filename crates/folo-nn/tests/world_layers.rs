@@ -6,64 +6,16 @@
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{DType, Device, Tensor, autocast, no_grad};
+use folo_core::testing::GradCheck;
+use folo_core::{DType, Tensor, autocast, no_grad};
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any};
 use folo_nn::optim::StandardGroups;
 use folo_nn::*;
 use folo_test_support::TestDir;
 use serde::{Deserialize, Serialize};
 
-fn core(e: Error) -> folo_core::Error {
-    match e {
-        Error::Core(c) => c,
-        other => folo_core::Error::InvalidArgument { op: "test", msg: other.to_string() },
-    }
-}
-
-fn f32s(t: &Tensor) -> Vec<f32> {
-    if t.dtype() == DType::F32 {
-        t.to_vec::<f32>().unwrap()
-    } else {
-        t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
-    }
-}
-
-fn bits(t: &Tensor) -> Vec<u32> {
-    f32s(t).into_iter().map(f32::to_bits).collect()
-}
-
-fn randn(dims: &[usize], rng: &mut Rng) -> Tensor {
-    Tensor::randn(dims, 0.0, 1.0, rng)
-}
-
-#[track_caller]
-fn close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
-    assert_eq!(got.dims(), want.dims(), "{label}: shape");
-    for (i, (&a, &b)) in f32s(got).iter().zip(&f32s(want)).enumerate() {
-        assert!(a.is_finite() && (a - b).abs() <= tol * (1.0 + b.abs()), "{label}[{i}]: {a} vs {b}");
-    }
-}
-
-#[track_caller]
-fn gc(ins: &[Tensor], opts: &GradCheck, f: impl Fn(&[Tensor]) -> Result<Tensor>) {
-    grad_check_with(|v| f(v).map_err(core), ins, opts).unwrap();
-}
-
-fn gpu() -> Option<Device> {
-    let ctx = folo_gpu::GpuContext::shared().ok()?;
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        return None;
-    }
-    folo_gpu::init().ok()
-}
-
-fn copy_module(dst: &dyn Module, src: &dyn Module) {
-    let _g = no_grad();
-    for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
-        d.tensor.copy_from(&s.tensor).unwrap();
-    }
-}
+mod layer_support;
+use layer_support::*;
 
 #[test]
 fn validation_and_error_paths() {
@@ -547,23 +499,20 @@ fn checkpoint_module_standard_groups_and_folo_file() {
         .push_named("lin", Linear::new(8, 8, true, &mut rng))
         .push_named("mha", MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2), &mut rng));
     let sg = StandardGroups::from_module(&model);
-    fn names(v: &[(String, Tensor)]) -> Vec<&str> {
-        v.iter().map(|(n, _)| n.as_str()).collect()
-    }
     assert_eq!(
-        names(&sg.bn),
+        group_names(&sg.bn),
         ["bn.weight", "gn.weight", "ln.weight", "rn.weight", "mha.q_norm.weight", "mha.k_norm.weight"]
     );
     assert_eq!(
-        names(&sg.decay),
+        group_names(&sg.decay),
         ["conv.weight", "emb.weight", "lin.weight", "mha.qkv.weight", "mha.out_proj.weight"]
     );
     assert_eq!(
-        names(&sg.bias),
+        group_names(&sg.bias),
         ["conv.bias", "bn.bias", "gn.bias", "ln.bias", "lin.bias", "mha.qkv.bias", "mha.out_proj.bias"]
     );
     assert_eq!(
-        names(&StandardGroups::from_module(&NormGRUCell::new(8, 4, &mut rng).unwrap()).bn),
+        group_names(&StandardGroups::from_module(&NormGRUCell::new(8, 4, &mut rng).unwrap()).bn),
         ["norm.weight"]
     );
     let gs = sg.into_groups(1e-3, 0.9, 1e-2);

@@ -9,9 +9,9 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Shape, Tensor};
 
-use crate::layers::match_dtype;
 use crate::layers::norm::RmsNorm;
 use crate::layers::simple::Linear;
+use crate::layers::{check_f32_alloc, match_dtype};
 use crate::module::{Forward, Module, TensorKind};
 use crate::{Error, Result};
 
@@ -137,20 +137,11 @@ impl ManifoldHyperConnectConfig {
                 self.diag_init
             )));
         }
-        let check_f32_alloc = |elems: usize, what: &str| -> Result<()> {
-            elems
-                .checked_mul(std::mem::size_of::<f32>())
-                .filter(|&bytes| bytes <= isize::MAX as usize)
-                .map(|_| ())
-                .ok_or_else(|| {
-                    Error::Invalid(format!("ManifoldHyperConnect: {what} exceeds allocation limit"))
-                })
-        };
         let n2 = self
             .num_streams
             .checked_mul(self.num_streams)
             .ok_or_else(|| Error::Invalid("ManifoldHyperConnect: num_streams² overflow".into()))?;
-        check_f32_alloc(n2, "res_bias")?;
+        check_f32_alloc("ManifoldHyperConnect", "res_bias", n2)?;
         let two_n = self
             .num_streams
             .checked_mul(2)
@@ -165,11 +156,11 @@ impl ManifoldHyperConnectConfig {
             let in_dim = self.num_streams.checked_mul(fd).ok_or_else(|| {
                 Error::Invalid("ManifoldHyperConnect: num_streams * feature_dim overflow".into())
             })?;
-            check_f32_alloc(in_dim, "dyn.norm")?;
+            check_f32_alloc("ManifoldHyperConnect", "dyn.norm", in_dim)?;
             let proj_elems = out_dim.checked_mul(in_dim).ok_or_else(|| {
                 Error::Invalid("ManifoldHyperConnect: dynamic router weight size overflow".into())
             })?;
-            check_f32_alloc(proj_elems, "dyn.proj")?;
+            check_f32_alloc("ManifoldHyperConnect", "dyn.proj", proj_elems)?;
         }
         Ok(())
     }
@@ -254,6 +245,19 @@ fn check_float_shape(op: &str, name: &str, t: &Tensor, expected: &[usize]) -> Re
         return Err(Error::Invalid(format!("{op}: {name} shape {:?} != expected {expected:?}", t.dims())));
     }
     Ok(())
+}
+
+fn branch_dims(x: &Tensor) -> Vec<usize> {
+    let mut dims = Vec::with_capacity(x.rank() - 1);
+    dims.push(x.dims()[0]);
+    dims.extend_from_slice(&x.dims()[2..]);
+    dims
+}
+
+fn flat_streams(x: &Tensor, rest: usize) -> Result<Tensor> {
+    folo_core::with_autocast(false, || {
+        Ok(match_dtype(x, DType::F32)?.reshape([x.dims()[0], x.dims()[1], rest])?)
+    })
 }
 
 impl ManifoldHyperConnect {
@@ -553,18 +557,12 @@ impl ManifoldHyperConnect {
     pub fn read(&self, x: &Tensor, weights: &RoutingWeights) -> Result<Tensor> {
         let (b, rest) = self.validate_streams("ManifoldHyperConnect::read", x)?;
         self.validate_routing_weights("ManifoldHyperConnect::read", b, weights)?;
-        let n = self.config.num_streams;
-        let x_f32_flat = folo_core::with_autocast(false, || -> Result<Tensor> {
-            Ok(match_dtype(x, DType::F32)?.reshape([b, n, rest])?)
-        })?;
+        let x_f32_flat = flat_streams(x, rest)?;
         self.read_from_flat(x, &x_f32_flat, weights)
     }
 
     fn read_from_flat(&self, x: &Tensor, x_f32_flat: &Tensor, weights: &RoutingWeights) -> Result<Tensor> {
-        let b = x.dims()[0];
-        let mut out_dims = Vec::with_capacity(x.rank() - 1);
-        out_dims.push(b);
-        out_dims.extend_from_slice(&x.dims()[2..]);
+        let out_dims = branch_dims(x);
         let dt = x.dtype();
         let y = folo_core::with_autocast(false, || -> Result<Tensor> {
             let h_pre = match_dtype(&weights.h_pre, DType::F32)?;
@@ -577,10 +575,7 @@ impl ManifoldHyperConnect {
     pub fn mix_and_write(&self, x: &Tensor, branch_out: &Tensor, weights: &RoutingWeights) -> Result<Tensor> {
         let (b, rest) = self.validate_streams("ManifoldHyperConnect::mix_and_write", x)?;
         self.validate_routing_weights("ManifoldHyperConnect::mix_and_write", b, weights)?;
-        let n = self.config.num_streams;
-        let x_f32_flat = folo_core::with_autocast(false, || -> Result<Tensor> {
-            Ok(match_dtype(x, DType::F32)?.reshape([b, n, rest])?)
-        })?;
+        let x_f32_flat = flat_streams(x, rest)?;
         self.mix_and_write_from_flat(x, &x_f32_flat, rest, branch_out, weights)
     }
 
@@ -593,21 +588,7 @@ impl ManifoldHyperConnect {
         weights: &RoutingWeights,
     ) -> Result<Tensor> {
         let b = x.dims()[0];
-        if !branch_out.dtype().is_float() {
-            return Err(Error::Invalid(format!(
-                "ManifoldHyperConnect::mix_and_write: branch_out must be floating-point, got {}",
-                branch_out.dtype()
-            )));
-        }
-        let mut expected_branch = Vec::with_capacity(x.rank() - 1);
-        expected_branch.push(b);
-        expected_branch.extend_from_slice(&x.dims()[2..]);
-        if branch_out.dims() != expected_branch.as_slice() {
-            return Err(Error::Invalid(format!(
-                "ManifoldHyperConnect::mix_and_write: branch_out shape {:?} != expected {expected_branch:?}",
-                branch_out.dims()
-            )));
-        }
+        check_float_shape("ManifoldHyperConnect::mix_and_write", "branch_out", branch_out, &branch_dims(x))?;
         let dt = x.dtype();
         let y = folo_core::with_autocast(false, || -> Result<Tensor> {
             let h_res = match_dtype(&weights.h_res, DType::F32)?;
@@ -641,13 +622,10 @@ impl ManifoldHyperConnect {
     where
         F: FnOnce(&Tensor) -> Result<Tensor>,
     {
-        let (b, rest) = self.validate_streams("ManifoldHyperConnect::forward_with", x)?;
-        let n = self.config.num_streams;
+        let (_, rest) = self.validate_streams("ManifoldHyperConnect::forward_with", x)?;
         let pooled = self.pool_for_routing("ManifoldHyperConnect::forward_with", x)?;
         let weights = self.routing_weights_from_pooled(pooled)?;
-        let x_f32_flat = folo_core::with_autocast(false, || -> Result<Tensor> {
-            Ok(match_dtype(x, DType::F32)?.reshape([b, n, rest])?)
-        })?;
+        let x_f32_flat = flat_streams(x, rest)?;
         let x_in = self.read_from_flat(x, &x_f32_flat, &weights)?;
         let branch_out = branch(&x_in)?;
         self.mix_and_write_from_flat(x, &x_f32_flat, rest, &branch_out, &weights)

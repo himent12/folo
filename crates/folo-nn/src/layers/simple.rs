@@ -19,6 +19,14 @@ pub struct Linear {
 }
 
 impl Linear {
+    /// Zero-initialised projection for residual and conditioning branches. Consumes no RNG draws.
+    pub(super) fn zeros(input: usize, output: usize, bias: bool) -> Result<Self> {
+        Self::from_tensors(
+            Tensor::zeros([output, input]).requires_grad_(),
+            bias.then(|| Tensor::zeros([output]).requires_grad_()),
+        )
+    }
+
     /// PyTorch's default init: weight then bias, `U(−b, b)` with `b = 1 / sqrt(in)`.
     pub fn new(in_features: usize, out_features: usize, bias: bool, rng: &mut Rng) -> Self {
         let b = init::default_conv_bound(in_features);

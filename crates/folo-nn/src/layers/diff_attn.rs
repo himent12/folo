@@ -8,6 +8,10 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor};
 
+use super::attention::{
+    arange_f32, check_heads, check_norms, check_projections, safe_softmax_last, spatial_dims, token_dims,
+    validate_attn_mask,
+};
 use crate::init;
 use crate::layers::match_dtype;
 use crate::layers::norm::RmsNorm;
@@ -15,6 +19,8 @@ use crate::layers::rope::{RoPE, RoPE2d};
 use crate::layers::simple::Linear;
 use crate::module::{Forward, Module, TensorKind};
 use crate::{Error, Result};
+
+const OP: &str = "DiffMultiHeadAttention";
 
 /// Standard deviation used to initialise differential lambda vectors (`0.1`).
 pub const DIFF_ATTN_LAMBDA_STD: f64 = 0.1;
@@ -114,44 +120,27 @@ impl DiffMultiHeadAttentionConfig {
     }
 
     fn resolved_dims(&self) -> Result<(usize, usize, usize, usize)> {
-        if self.dim == 0 || self.num_heads == 0 || !self.dim.is_multiple_of(self.num_heads) {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: dim ({}) must be positive and divisible by num_heads ({})",
-                self.dim, self.num_heads
-            )));
-        }
+        let v_head_dim = check_heads(OP, self.dim, self.num_heads)?;
         if !self.lambda_init.is_finite() || !(0.0..1.0).contains(&self.lambda_init) {
             return Err(Error::Invalid(format!(
                 "DiffMultiHeadAttention: lambda_init must be finite and in [0, 1), got {}",
                 self.lambda_init
             )));
         }
-        let v_head_dim = self.dim / self.num_heads;
-        let qk_head_dim = match self.qk_head_dim {
-            Some(dk) => {
-                if dk == 0 {
-                    return Err(Error::Invalid("DiffMultiHeadAttention: qk_head_dim must be >= 1".into()));
-                }
-                dk
-            }
-            None => {
-                let two_h = self
-                    .num_heads
-                    .checked_mul(2)
-                    .ok_or_else(|| Error::Invalid("DiffMultiHeadAttention: 2 * num_heads overflow".into()))?;
-                if !self.dim.is_multiple_of(two_h) {
-                    return Err(Error::Invalid(format!(
-                        "DiffMultiHeadAttention: dim ({}) must be divisible by 2 * num_heads ({two_h}) when qk_head_dim is unset",
-                        self.dim
-                    )));
-                }
-                self.dim / two_h
-            }
-        };
+        if self.qk_head_dim == Some(0) {
+            return Err(Error::Invalid("DiffMultiHeadAttention: qk_head_dim must be >= 1".into()));
+        }
         let two_h = self
             .num_heads
             .checked_mul(2)
             .ok_or_else(|| Error::Invalid("DiffMultiHeadAttention: 2 * num_heads overflow".into()))?;
+        if self.qk_head_dim.is_none() && !self.dim.is_multiple_of(two_h) {
+            return Err(Error::Invalid(format!(
+                "DiffMultiHeadAttention: dim ({}) must be divisible by 2 * num_heads ({two_h}) when qk_head_dim is unset",
+                self.dim
+            )));
+        }
+        let qk_head_dim = self.qk_head_dim.unwrap_or(self.dim / two_h);
         let q_dim = two_h
             .checked_mul(qk_head_dim)
             .ok_or_else(|| Error::Invalid("DiffMultiHeadAttention: q_dim overflow".into()))?;
@@ -213,10 +202,7 @@ impl DiffMultiHeadAttention {
         let k_norm = config.qk_norm.then(|| RmsNorm::new(qk_head_dim)).transpose()?;
         let subln = RmsNorm::new(v_head_dim)?;
         let out_proj = if config.out_zero_init {
-            Linear::from_tensors(
-                Tensor::zeros([d, d]).requires_grad_(),
-                config.bias.then(|| Tensor::zeros([d]).requires_grad_()),
-            )?
+            Linear::zeros(d, d, config.bias)?
         } else {
             Linear::new(d, d, config.bias, rng)
         };
@@ -256,45 +242,8 @@ impl DiffMultiHeadAttention {
         lambda_k2: Tensor,
     ) -> Result<Self> {
         let (qk_head_dim, v_head_dim, q_dim, qkv_out) = config.resolved_dims()?;
-        let d = config.dim;
-        if qkv.weight.dims() != [qkv_out, d] {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: qkv weight {:?} does not match [{qkv_out}, {d}]",
-                qkv.weight.dims()
-            )));
-        }
-        if out_proj.weight.dims() != [d, d] {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: out_proj weight {:?} does not match [{d}, {d}]",
-                out_proj.weight.dims()
-            )));
-        }
-        if qkv.bias.is_some() != config.bias || out_proj.bias.is_some() != config.bias {
-            return Err(Error::Invalid(
-                "DiffMultiHeadAttention: qkv/out_proj bias presence must match config.bias".into(),
-            ));
-        }
-        if q_norm.is_some() != config.qk_norm || k_norm.is_some() != config.qk_norm {
-            return Err(Error::Invalid(
-                "DiffMultiHeadAttention: q_norm/k_norm presence must match config.qk_norm".into(),
-            ));
-        }
-        if let Some(qn) = &q_norm
-            && qn.dim() != qk_head_dim
-        {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: q_norm dim {} != qk_head_dim {qk_head_dim}",
-                qn.dim()
-            )));
-        }
-        if let Some(kn) = &k_norm
-            && kn.dim() != qk_head_dim
-        {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: k_norm dim {} != qk_head_dim {qk_head_dim}",
-                kn.dim()
-            )));
-        }
+        check_projections(OP, config.dim, qkv_out, config.bias, &qkv, &out_proj)?;
+        check_norms(OP, "qk_head_dim", qk_head_dim, config.qk_norm, &q_norm, &k_norm)?;
         if subln.dim() != v_head_dim {
             return Err(Error::Invalid(format!(
                 "DiffMultiHeadAttention: subln dim {} != v_head_dim {v_head_dim}",
@@ -391,20 +340,7 @@ impl DiffMultiHeadAttention {
         rope2d: Option<(&RoPE2d, usize, usize)>,
         attn_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
-        if rope.is_some() && rope2d.is_some() {
-            return Err(Error::Invalid(
-                "DiffMultiHeadAttention::forward_with: cannot supply both rope and rope2d".into(),
-            ));
-        }
-        let (b, n, d) = x.dims3().map_err(|_| {
-            Error::Invalid(format!("DiffMultiHeadAttention: expected [B, N, D], got {:?}", x.dims()))
-        })?;
-        if d != self.config.dim {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: input dim {d} does not match layer dim {}",
-                self.config.dim
-            )));
-        }
+        let (b, n, d) = token_dims(OP, x, self.config.dim, rope, rope2d)?;
         if b == 0 || n == 0 {
             return Err(Error::Invalid(format!(
                 "DiffMultiHeadAttention: batch ({b}) and sequence length ({n}) must be >= 1"
@@ -415,7 +351,7 @@ impl DiffMultiHeadAttention {
         let vd = self.v_head_dim;
         let qd = self.q_dim;
         if let Some(mask) = attn_mask {
-            validate_diff_mask(mask, [b, h, n, n])?;
+            validate_attn_mask(OP, mask, [b, h, n, n])?;
         }
 
         let qkv = self.qkv.forward(x)?;
@@ -574,59 +510,11 @@ impl DiffMultiHeadAttention {
     ///
     /// Always returns a contiguous `NCHW` tensor.
     pub fn forward_2d(&self, x: &Tensor, rope2d: Option<&RoPE2d>) -> Result<Tensor> {
-        let (b, c, h, w) = x.dims4().map_err(|_| {
-            Error::Invalid(format!("DiffMultiHeadAttention::forward_2d: expected NCHW, got {:?}", x.dims()))
-        })?;
-        if c != self.config.dim {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention::forward_2d: input channels {c} != layer dim {}",
-                self.config.dim
-            )));
-        }
+        let (b, c, h, w) = spatial_dims("DiffMultiHeadAttention::forward_2d", x, self.config.dim)?;
         let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?;
         let out = self.forward_with(&tokens, None, rope2d.map(|r| (r, h, w)), None)?;
         Ok(out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
     }
-}
-
-fn validate_diff_mask(mask: &Tensor, target: [usize; 4]) -> Result<()> {
-    let dims = mask.dims();
-    if dims.len() > 4 {
-        return Err(Error::Invalid(format!(
-            "DiffMultiHeadAttention: attn_mask rank {} exceeds 4 (target scores shape {target:?})",
-            dims.len()
-        )));
-    }
-    let offset = 4 - dims.len();
-    for (i, &md) in dims.iter().enumerate() {
-        let td = target[offset + i];
-        if md != 1 && md != td {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: attn_mask shape {dims:?} does not broadcast into scores shape {target:?}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn safe_softmax_last(scores: &Tensor) -> Result<Tensor> {
-    let valid = scores.gt_scalar(f32::NEG_INFINITY)?;
-    let has_valid = valid.sum(-1, true)?.gt_scalar(0.0)?;
-    let zero = Tensor::zeros_with([1], DType::F32, scores.device())?;
-    let safe = has_valid.where_cond(scores, &zero)?;
-    Ok(has_valid.where_cond(&safe.softmax(-1)?, &zero)?)
-}
-
-fn arange_f32(len: usize, device: folo_core::Device) -> Result<Tensor> {
-    let mut pos = Tensor::zeros_with([1], DType::F32, device)?;
-    let mut cur = 1usize;
-    while cur < len {
-        let take = cur.min(len - cur);
-        let next = pos.narrow(0, 0, take)?.add_scalar(cur as f32)?;
-        pos = Tensor::cat(&[pos, next], 0)?;
-        cur += take;
-    }
-    Ok(pos)
 }
 
 fn pad_mask_to_4d(mask: &Tensor) -> Result<Tensor> {

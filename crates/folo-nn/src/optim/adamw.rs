@@ -248,7 +248,7 @@ impl Optimizer for AdamW {
             state,
             "AdamW",
             &["exp_avg", "exp_avg_sq"],
-            |_, _| true,
+            |_, p| Some(p.dims()),
             |_| step > 0,
         )?;
         let fresh = zero_state(&self.groups)?;

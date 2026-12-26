@@ -230,22 +230,14 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
         Metadata,
         "folo.optim: aux_head parameters not in any optimizer group: {ungrouped_aux:?}"
     );
-    let mut dw_seen = BTreeSet::new();
-    for p in &optim.muon_depthwise {
-        ensure_err!(dw_seen.insert(p.as_str()), Metadata, "folo.optim: duplicate `{p}` in `muon_depthwise`");
-        ensure_err!(
-            muon_params.contains(p.as_str()),
-            Metadata,
-            "folo.optim: `muon_depthwise` names `{p}`, which is not in a Muon group"
-        );
-        let info = file.info(p.as_str()).expect("muon param is a model tensor");
-        ensure_err!(
-            crate::optim::is_depthwise_conv_shape(&info.shape),
-            Metadata,
-            "folo.optim: `muon_depthwise` names `{p}` with shape {:?}, expected depthwise conv weight `[C > 1, 1, kH, kW]`",
-            info.shape
-        );
-    }
+    optim.check_depthwise(
+        |name| {
+            muon_params
+                .contains(name)
+                .then(|| file.info(name).expect("muon param is a model tensor").shape.as_slice())
+        },
+        Error::Metadata,
+    )?;
     for (p, &ps) in &optim.param_steps {
         ensure_err!(
             seen.contains(p.as_str()),
