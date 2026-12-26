@@ -495,6 +495,7 @@ impl FoloApp {
         if !save_first {
             self.label.editor.discard();
             self.clear_box_selection();
+            self.label.review_error = None;
         }
         self.execute_pending_label_switch(job_id, switch, cx);
     }

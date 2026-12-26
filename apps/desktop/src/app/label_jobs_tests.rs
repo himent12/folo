@@ -665,8 +665,12 @@ fn activity_log_error_renders_retry_and_recovers_without_dropping_images() {
         let ring = assert_ring_unclipped(&rings, false, &format!("{w}x{ht} label-logs-retry"));
         assert!(sp(ring.right()) <= w + 1.0 && sp(ring.bottom()) < ht, "{w}x{ht}: {ring:?}");
 
+        h.mutate_settle(|t| {
+            t.label.editor.add_box(crate::api::BBox { class: 0, x1: 12., y1: 12., x2: 52., y2: 52. });
+        });
+        let (sel_before, imgs_before, draft_len) =
+            h.read(|t| (t.label.selected_image.clone(), t.label_imgs(JOB).len(), t.label.editor.draft.len()));
         let calls_before = api.log_calls.load(Ordering::SeqCst);
-        let imgs_before = h.read(|t| t.label_imgs(JOB).len());
         api.fail_logs.store(false, Ordering::SeqCst);
         h.activate_settle("label-logs-retry");
         let calls_after = api.log_calls.load(Ordering::SeqCst);
@@ -674,10 +678,18 @@ fn activity_log_error_renders_retry_and_recovers_without_dropping_images() {
         h.check(|t| {
             t.label.logs.get(JOB).is_some_and(|l| l.ready().is_some())
                 && t.label_imgs(JOB).len() == imgs_before
+                && t.label.selected_image == sel_before
+                && t.label.editor.is_dirty()
+                && t.label.editor.draft.len() == draft_len
         });
-        // Passing anchor holds focus at the card, but the Retry button is gone so Enter does not refetch.
+        // Passing anchor holds focus at the card, and Retry is a no-op once Ready or Loading.
         h.assert_focused("label-logs-retry");
         h.press_settle("enter");
+        h.act_settle(|t, cx| t.retry_label_logs(JOB, cx));
+        h.act_settle(|t, cx| {
+            t.label.logs.insert(JOB.into(), Load::Loading);
+            t.retry_label_logs(JOB, cx);
+        });
         assert_eq!(api.log_calls.load(Ordering::SeqCst), calls_after);
     }
 }

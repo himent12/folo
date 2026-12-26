@@ -304,9 +304,11 @@ impl FoloApp {
         let lock = self.label_frame_lock(&jid, &active);
         let (locked, busy) = (lock.is_some(), self.label.mutating);
         let reviewed = active.reviewed && active.status == LabelImageStatus::Labeled;
-        let advance_off = self.label_edit_blocked(&jid, &active);
+        let save_blocked = self.label_save_blocked(&jid, &active);
+        let edit_blocked = self.label_edit_blocked(&jid, &active);
+        let advance_off = if dirty { save_blocked.or(edit_blocked) } else { edit_blocked };
         let unreview_off =
-            advance_off.or(dirty.then_some("Save or discard edits before changing review status"));
+            edit_blocked.or(dirty.then_some("Save or discard edits before changing review status"));
         if reviewed {
             sync_disabled_focus(self, "label-unreview", unreview_off.is_some(), window, cx);
             if self.fh("label-skip", cx).is_focused(window) {
@@ -316,8 +318,7 @@ impl FoloApp {
             defocus(self, "label-unreview", "label-stage", window, cx);
         }
         let prev_labeled = previous_labeled_frame(&all_images, &active.id);
-        let save_off =
-            if !dirty { Some("No unsaved edits (Ctrl+S)") } else { self.label_save_blocked(&jid, &active) };
+        let save_off = if !dirty { Some("No unsaved edits (Ctrl+S)") } else { save_blocked };
         let (undo_dis, redo_dis, dup_dis, copy_prev_dis, discard_dis, save_dis) = (
             !can_undo || locked || busy,
             !can_redo || locked || busy,
