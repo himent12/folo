@@ -12,19 +12,35 @@ import LiveRunMonitor from './LiveRunMonitor';
 
 afterEach(teardownRoute);
 
+async function openRl(api: MockApi | 'normal', ready: string) {
+  const { target } = openRoute('/rl', () => <Rl />, { api, features: [RL_FEATURE] });
+  await until(() => qa('[data-base-model]', target).length >= 3, ready);
+  return target;
+}
+
+async function monitor(api: MockApi, run: RlRun, ready: string) {
+  const closeSpy = vi.fn(), onRefresh = vi.fn();
+  let handlers: RlEventHandlers | null = null;
+  vi.spyOn(api, 'rlRunEvents').mockImplementation((_id, h) => {
+    handlers = h;
+    return closeSpy;
+  });
+  const { target } = openRoute('/rl', () => <LiveRunMonitor run={run} onRefresh={onRefresh} />, { api, features: [RL_FEATURE] });
+  await until(() => handlers !== null, ready);
+  return { target, events: () => handlers!, closeSpy, onRefresh };
+}
+
 describe('FOLO Studio RL (#/rl)', () => {
   it('renders base models across detect, world, omni, and omni-rl, and gates unsupported servers', async () => {
     const { target: tNo } = openRoute('/rl', () => <Rl />, { api: 'no-rl' });
     await until(() => textOf(tNo).includes('Reinforcement learning is not enabled on this server'), 'unsupported rl');
     expect(q('[role="tablist"]', tNo)).toBeNull();
 
-    const { target } = openRoute('/rl', () => <Rl />, { api: 'normal', features: [RL_FEATURE] });
-    await until(() => qa('[data-base-model]', target).length >= 3, 'base model cards');
+    const target = await openRl('normal', 'base model cards');
     const ids = qa<HTMLElement>('[data-base-model]', target).map((el) => el.dataset.baseModel ?? '');
-    expect(ids.some((id) => id.startsWith('detect:'))).toBe(true);
-    expect(ids.some((id) => id.startsWith('world:'))).toBe(true);
-    expect(ids.some((id) => id.startsWith('omni:'))).toBe(true);
-    expect(ids.some((id) => id.startsWith('omni-rl:'))).toBe(true);
+    for (const prefix of ['detect:', 'world:', 'omni:', 'omni-rl:']) {
+      expect(ids.some((id) => id.startsWith(prefix)), prefix).toBe(true);
+    }
 
     // Clicking a Vision Detector shows the weight-transfer + dynamics adaptation badge
     const detectCard = q<HTMLButtonElement>('[data-base-model^="detect:"]', target)!;
@@ -60,17 +76,17 @@ describe('FOLO Studio RL (#/rl)', () => {
   it('generates tailored RL environments using Codex, Antigravity, or Claude Code, previews & re-seeds them, and auto-selects them', async () => {
     const api = new MockApi('normal', 0);
     const genSpy = vi.spyOn(api, 'generateRlEnvs');
-    const { target } = openRoute('/rl', () => <Rl />, { api, features: [RL_FEATURE] });
-    await until(() => qa('[data-base-model]', target).length >= 3, 'base models loaded');
+    const target = await openRl(api, 'base models loaded');
     await until(() => qa<HTMLButtonElement>('[aria-label="Agent CLI"] [role="radio"]', target).length === 3, 'all 3 agents loaded');
 
     // Switch across Codex, Antigravity, and Claude Code; generate with Codex
     const agentRadios = qa<HTMLButtonElement>('[aria-label="Agent CLI"] [role="radio"]', target);
     expect(agentRadios.map((r) => textOf(r))).toEqual(['Claude Code', 'Codex', 'Antigravity']);
-    click(agentRadios.find((r) => textOf(r) === 'Antigravity')!);
-    expect(agentRadios.find((r) => textOf(r) === 'Antigravity')!.getAttribute('aria-checked')).toBe('true');
-    click(agentRadios.find((r) => textOf(r) === 'Codex')!);
-    expect(agentRadios.find((r) => textOf(r) === 'Codex')!.getAttribute('aria-checked')).toBe('true');
+    for (const name of ['Antigravity', 'Codex']) {
+      const radio = agentRadios.find((r) => textOf(r) === name)!;
+      click(radio);
+      expect(radio.getAttribute('aria-checked'), name).toBe('true');
+    }
 
     // Enter goal and set environment count to 3
     typeIn(q<HTMLTextAreaElement>('#rl-env-goal', target)!, 'Master fast evasion with moving decoys');
@@ -105,8 +121,7 @@ describe('FOLO Studio RL (#/rl)', () => {
   it('launches multi-env RL training, streams live SSE phase/iteration/eval/done progress, and creates a reusable RL policy', async () => {
     const api = new MockApi('normal', 0);
     const createRunSpy = vi.spyOn(api, 'createRlRun');
-    const { target } = openRoute('/rl', () => <Rl />, { api, features: [RL_FEATURE] });
-    await until(() => qa('[data-base-model]', target).length >= 3, 'base models ready');
+    const target = await openRl(api, 'base models ready');
     await until(() => qa('[data-rl-env-id]', target).length >= 3, 'envs ready');
 
     // Select a Vision Detector so Adapt epochs shows up, then generate 2 envs
@@ -145,9 +160,8 @@ describe('FOLO Studio RL (#/rl)', () => {
 
   it('handles queued -> running -> completed SSE status events, reconnect deduplication, and closes SSE on terminal status', async () => {
     const api = new MockApi('normal', 0);
-    const seedRun = (await api.rlRuns())[0]!;
     const queuedRun: RlRun = {
-      ...seedRun,
+      ...(await api.rlRuns())[0]!,
       id: 'rlrun_queued_sse',
       name: 'queued-sse-run',
       status: 'queued',
@@ -176,30 +190,21 @@ describe('FOLO Studio RL (#/rl)', () => {
 
     const rlRunSpy = vi.spyOn(api, 'rlRun').mockImplementation(async () => structuredClone(currentRun));
     const rlMetricsSpy = vi.spyOn(api, 'rlRunMetrics').mockImplementation(async () => structuredClone(currentMetrics));
-    let handlers: RlEventHandlers | null = null;
-    const closeSpy = vi.fn();
-    vi.spyOn(api, 'rlRunEvents').mockImplementation((_id, h) => {
-      handlers = h;
-      return closeSpy;
-    });
-
-    const onRefresh = vi.fn();
-    const { target } = openRoute('/rl', () => <LiveRunMonitor run={queuedRun} onRefresh={onRefresh} />, { api, features: [RL_FEATURE] });
-    await until(() => handlers !== null, 'subscribed to rlRunEvents');
+    const { target, events, closeSpy, onRefresh } = await monitor(api, queuedRun, 'subscribed to rlRunEvents');
     expect(textOf(q('.badge', target))).toBe('Queued');
     expect(rlMetricsSpy).toHaveBeenCalledTimes(1);
 
     // Server emits `event: status` when mark_running() starts the run
-    handlers!.status?.({ status: 'running', error: null });
+    events().status?.({ status: 'running', error: null });
     await until(() => textOf(q('.badge', target)) === 'Running', 'badge transitions from Queued to Running');
 
     // Live iteration 1 arrives, then SSE reconnects with overlapping iteration 1 + new iteration 2
-    handlers!.iteration?.(mkIter(1, 5.5));
+    events().iteration?.(mkIter(1, 5.5));
     await until(() => textOf(target).includes('1 / 3 iterations'), 'live iteration 1 recorded');
 
     currentRun = { ...queuedRun, status: 'running', phase: 'training_rl', iteration: 2, mean_return: 9.25, best_return: 9.25 };
     currentMetrics = { run_id: queuedRun.id, iterations: [mkIter(1, 5.5), mkIter(2, 9.25)], env_scores: [] };
-    handlers!.reconnect?.();
+    events().reconnect?.();
     await until(() => textOf(target).includes('2 / 3 iterations'), 'reconnect reconciles and deduplicates iterations');
     expect(textOf(q('.badge', target))).toBe('Training RL');
     expect(rlRunSpy).toHaveBeenCalledTimes(1);
@@ -223,7 +228,7 @@ describe('FOLO Studio RL (#/rl)', () => {
       iterations: [mkIter(1, 5.5), mkIter(2, 9.25), mkIter(3, 14.8)],
       env_scores: currentRun.env_scores,
     };
-    handlers!.status?.({ status: 'completed', error: null });
+    events().status?.({ status: 'completed', error: null });
 
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(onRefresh).toHaveBeenCalledTimes(1);
@@ -237,9 +242,8 @@ describe('FOLO Studio RL (#/rl)', () => {
 
   it('clears stale phaseDetail when terminal done or stopped SSE events arrive', async () => {
     const api = new MockApi('normal', 0);
-    const seedRun = (await api.rlRuns())[0]!;
     const runningRun: RlRun = {
-      ...seedRun,
+      ...(await api.rlRuns())[0]!,
       id: 'rlrun_terminal_detail',
       name: 'terminal-detail-run',
       status: 'running',
@@ -253,23 +257,13 @@ describe('FOLO Studio RL (#/rl)', () => {
     };
 
     for (const kind of ['done', 'stopped'] as const) {
-      let handlers: RlEventHandlers | null = null;
-      vi.spyOn(api, 'rlRunEvents').mockImplementation((_id, h) => {
-        handlers = h;
-        return () => {};
-      });
-      const { target } = openRoute('/rl', () => <LiveRunMonitor run={runningRun} onRefresh={() => {}} />, { api, features: [RL_FEATURE] });
-      await until(() => handlers !== null, `subscribed (${kind})`);
-      expect(textOf(q('.prog-head', target))).toContain('Dyna round 2/2');
-      if (kind === 'done') {
-        handlers!.done?.({ mean_return: 11.2, best_return: 11.2, policy_id: 'rlpol_done_clear' });
-        await until(() => textOf(q('.prog-head', target)).includes('Done'), 'done clears phaseDetail');
-        expect(textOf(q('.prog-head', target))).not.toContain('Dyna round 2/2');
-      } else {
-        handlers!.stopped?.({});
-        await until(() => textOf(q('.prog-head', target)).includes('Stopped'), 'stopped clears phaseDetail');
-        expect(textOf(q('.prog-head', target))).not.toContain('Dyna round 2/2');
-      }
+      const { target, events } = await monitor(api, runningRun, `subscribed (${kind})`);
+      const heading = () => textOf(q('.prog-head', target));
+      expect(heading()).toContain('Dyna round 2/2');
+      if (kind === 'done') events().done?.({ mean_return: 11.2, best_return: 11.2, policy_id: 'rlpol_done_clear' });
+      else events().stopped?.({});
+      await until(() => heading().includes(kind === 'done' ? 'Done' : 'Stopped'), `${kind} clears phaseDetail`);
+      expect(heading(), kind).not.toContain('Dyna round 2/2');
       teardownRoute();
     }
   });

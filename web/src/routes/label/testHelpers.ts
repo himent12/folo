@@ -1,44 +1,27 @@
 // Shared DOM harness, editor/route helpers, SSE stream capture, and fixtures for Labeling tests.
-import { flush as flushSync, type Component } from 'fw';
-import { createComponent } from 'fw/internal';
-import { afterEach, beforeEach, vi } from 'vitest';
-import type { Rendered } from '../../../framework/testing';
+import { flush as flushSync } from 'fw';
+import { vi } from 'vitest';
 import type { Api, LabelEventHandlers } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { MockApi, type Scenario } from '$lib/api/mock';
 import type { LabelImage } from '$lib/api/types';
 import { parse, router } from '$lib/router';
 import {
-  click as baseClick, deferred, findByText, hostEl, mountView, onTeardown, pressKey as basePressKey, qa, resetSubcase as resetRouteSubcase,
-  setupHub, stubClientSize as baseStubClientSize, stubDialogEnv, stubMatchMedia, teardownRoute, typeIn, unmountViews, until,
+  click as baseClick, deferred, findByText, pressKey as basePressKey, qa,
+  stubClientSize as baseStubClientSize, stubMatchMedia, typeIn, until, useRouteDom,
 } from '../routeTestHarness.testing';
 import LabelJobPage from '../LabelJob';
 
 export { deferred, qa, until };
 export const typeInput = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => typeIn(el, value);
 
-export interface LabelDomEnv {
-  readonly target: HTMLElement; readonly api: MockApi; setApi(next: MockApi): MockApi; onCleanup(fn: () => void): void;
-  mount(view: () => JSX.Element): Rendered; open<P extends object>(comp: Component<P>, props?: P): Rendered;
-  unmount(): void; resetSubcase(scenario?: Scenario): void;
-}
+export type LabelDomEnv = ReturnType<typeof useLabelDom>;
 
-export function useLabelDom(opts: { scenario?: Scenario; latency?: number; bumpEpoch?: boolean } = {}): LabelDomEnv {
-  let target!: HTMLElement, api!: MockApi;
-  const init = (scenario?: Scenario) => {
-    api = setupHub(new MockApi(scenario ?? opts.scenario ?? 'normal', opts.latency ?? 0), { mode: 'mock', features: null, bumpEpoch: opts.bumpEpoch });
+export function useLabelDom(opts: { scenario?: Scenario; latency?: number; bumpEpoch?: boolean } = {}) {
+  return useRouteDom(opts, (api) => {
     vi.spyOn(api, 'labelImageUrl').mockImplementation(async (_, id) => 'data:,' + id);
-    stubDialogEnv(); stubMatchMedia(false); target = hostEl('div');
-  };
-  beforeEach(() => init());
-  afterEach(teardownRoute);
-  const env: LabelDomEnv = {
-    get target() { return target; }, get api() { return api; }, setApi(next) { api = next; hub.api = next; return next; },
-    onCleanup: onTeardown, mount: (fn) => { unmountViews(); return mountView(fn, { target }).view; },
-    open: <P extends object>(comp: Component<P>, props = {} as P) => env.mount(() => createComponent(comp, props)),
-    unmount: unmountViews, resetSubcase(scenario) { resetRouteSubcase(); init(scenario); },
-  };
-  return env;
+    stubMatchMedia(false);
+  });
 }
 
 export const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;

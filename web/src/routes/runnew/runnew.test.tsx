@@ -7,6 +7,7 @@ import { HttpApi } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
 import { closeMosaicEpochs } from '$lib/api/progress';
+import { healthy, jsonRes, stubFetchCalls } from '$lib/api/testHelpers.testing';
 import type { Resource } from '$lib/api/resource';
 import type { Arch, Dataset, Model, Run, SystemInfo, ThroughputTable, TrainConfig } from '$lib/api/types';
 import { archFamily, archFromCli, archNameSuffix, archWithFamily, FOLO2_FEATURE, isArch, isFolo2Arch, smallerArchInFamily, V2_ARCHES } from '$lib/arch';
@@ -18,7 +19,7 @@ import { toast } from '$lib/ui/toast';
 import type { ListedDataset } from '../datasets/problem';
 import {
   btn, chooseOpt, click, deferred, hostEl, mountRoot, mountView, openRunNew, pressKey, q, qa, resetSubcase,
-  saveRouteState, setViewportWidth, stubClipboard, stubDescriptor, submitForm, teardownRoute, textOf, typeIn, until,
+  saveRouteState, setViewportWidth, stubClipboard, submitForm, teardownRoute, textOf, typeIn, until,
 } from '../routeTestHarness.testing';
 import {
   canonicalDevice, clipName, DEFAULT_AUGMENT, DRAFT_DEBOUNCE_MS, DRAFT_KEY, errorCount, FIELD, firstError, formErrors,
@@ -38,7 +39,8 @@ afterEach(teardownRoute);
 
 const SERVER = 'http://127.0.0.1:7878', GiB = 2 ** 30;
 const cleanErrors = (): FormErrors => Object.fromEntries(Object.keys(FIELD).map((k) => [k, null])) as FormErrors;
-const open = (query = '') => openRunNew({ query, stubRouterGo: true, waitFor: 'dataset', clearSession: true });
+const open = (query = '', api?: MockApi, waitFor: 'dataset' | 'none' = 'dataset') =>
+  openRunNew({ query, api, stubRouterGo: true, waitFor, clearSession: true });
 const checked = (root: ParentNode, group: string) => q(`#${group} [aria-checked="true"]`, root)?.textContent?.trim();
 const rowVal = (root: ParentNode, k: string) => qa('.summary .rv', root).find((r) => q('.rv-k', r)?.textContent === k)?.querySelector('.rv-v')?.textContent;
 const makeDraft = (o: Partial<Draft> = {}): Draft => ({
@@ -71,15 +73,6 @@ function memoryStorage() {
     removeItem: (k: string) => void map.delete(k),
   } as Storage;
   return { storage, writes: () => writes, read: () => map.get(DRAFT_KEY) ?? null };
-}
-
-const jsonRes = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
-
-function stubFetch(handler: (url: string) => Response | Promise<Response>) {
-  const urls: string[] = [];
-  stubDescriptor(globalThis, 'fetch', { value: vi.fn((input: string | URL) => { const url = String(input); urls.push(url); return handler(url); }), writable: true });
-  return urls;
 }
 
 async function start(api: MockApi, target: HTMLElement): Promise<TrainConfig> {
@@ -212,7 +205,7 @@ describe('New run components: DatasetSection, ModelSection, WhyLine, EstimateFig
   it('offers paid Colab swarms, validates the count, resets on connection changes and previews the exact request', async () => {
     const api = new MockApi('normal', 0);
     const colab = await api.connectCloud({ provider: 'colab', values: { credentials_key: 'fixture' } });
-    const { target } = await openRunNew({ api, stubRouterGo: true, waitFor: 'dataset', clearSession: true });
+    const { target } = await open('', api);
     const pick = (id: string) => chooseOpt(q<HTMLSelectElement>('select#runon', target)!, id);
     await until(() => q(`select#runon option[value="${colab.id}"]`, target), 'Colab connection');
     pick(colab.id);
@@ -297,7 +290,7 @@ describe('New run form bindings, validation, and Summary sheet', () => {
   it('auto-derives uniform dataset imgsz, keeps manual imgsz across dataset switch, and sends Advanced settings + lr0/seed validation', async () => {
     const api = new MockApi('normal', 0), real = api.datasetImages.bind(api);
     vi.spyOn(api, 'datasetImages').mockImplementation(async (id, qArgs) => { const r = await real(id, qArgs); return { ...r, images: r.images.map((i) => ({ ...i, width: 320, height: 320 })) }; });
-    const { target } = await openRunNew({ api, query: '?dataset=ds_shapes', stubRouterGo: true, waitFor: 'none', clearSession: true });
+    const { target } = await open('?dataset=ds_shapes', api, 'none');
     await until(() => checked(target, 'imgsz') === '320', 'the dataset’s own size');
     pressKey(q('#batch', target)!, 'ArrowLeft');
     expect([checked(target, 'batch'), rowVal(target, 'Batch')]).toEqual(['8', '8']);
@@ -448,11 +441,11 @@ describe('New run async Start guards, cloud hours edit, and pickWeights folo2 re
     const [wireV2, wireV1] = [makeModel({ id: 'm_v2_pick', name: 'shapes-folo2-n-best', arch: 'folo-n' }), makeModel({ id: 'm_v1_pick', name: 'shapes-v1-n-best', arch: 'folo-n' })];
     const ds: Dataset = { id: 'ds_shapes', name: 'playtest-shapes', path: '/tmp/shapes', format: 'yolo', classes: ['circle'], splits: { train: 12, val: 4, test: 0 }, created: '2026-11-27T00:00:00Z' };
     const sys: SystemInfo = { cpu: { name: 'test-cpu', threads: 8, util: 0 }, memory: { total_bytes: 16e9, used_bytes: 4e9 }, gpus: [], features: [FOLO2_FEATURE] };
-    let resolveV2!: (m: Model) => void, resolveV1!: (m: Model) => void;
+    const v2 = deferred<Model>(), v1 = deferred<Model>();
     hub.api = Object.assign(new MockApi('normal', 0), {
       mock: false as const, datasets: async () => [ds], dataset: async () => ds, runs: async () => [],
       models: async () => [wireV2, wireV1], system: async () => sys,
-      model: (id: string) => new Promise<Model>((r) => (id === 'm_v2_pick' ? (resolveV2 = r) : (resolveV1 = r))),
+      model: (id: string) => id === 'm_v2_pick' ? v2.promise : v1.promise,
     });
     hub.mode = 'live'; router.route = parse('#/runs/new?arch=folo2-x');
 
@@ -463,14 +456,14 @@ describe('New run async Start guards, cloud hours edit, and pickWeights folo2 re
 
     s.weights.set('m_v2_pick'); s.pickWeights('m_v2_pick'); flush();
     expect([s.arch.get(), s.errors.get().weights, s.valid.get()]).toEqual(['folo2-x', null, false]);
-    resolveV2({ ...wireV2, arch: 'folo2-n' });
+    v2.resolve({ ...wireV2, arch: 'folo2-n' });
     await until(() => s.arch.get() === 'folo2-n', 'resolved arch');
     expect([s.weights.get(), s.errors.get().weights]).toEqual(['m_v2_pick', null]);
 
     s.weights.set('m_v1_pick'); s.pickWeights('m_v1_pick'); flush();
     s.arch.set('folo2-m'); flush();
     expect(s.weights.get()).toBe('none');
-    resolveV1(wireV1);
+    v1.resolve(wireV1);
     await new Promise((r) => setTimeout(r, 10)); flush();
     expect([s.arch.get(), s.weights.get()]).toEqual(['folo2-m', 'none']);
   });
@@ -687,13 +680,13 @@ describe('FOLO v2 helpers, MockApi, and HttpApi arch hydration contracts', () =>
   });
 
   it('HttpApi promotes x-folo-arch, preserves CLI-derived folo2-*, hydrates cold loads once, handles aborts/501s/deadlines', async () => {
-    stubFetch(() => jsonRes(makeModel({ id: 'm_v2', name: 'shapes-folo2-s-best' }), 200, { 'x-folo-arch': 'folo2-s' }));
+    stubFetchCalls(() => jsonRes(makeModel({ id: 'm_v2', name: 'shapes-folo2-s-best' }), 200, { 'x-folo-arch': 'folo2-s' }));
     expect((await new HttpApi(SERVER).model('m_v2')).arch).toBe('folo2-s');
     resetSubcase();
 
     const wireRun = makeRun({ id: 'run_v2', name: 'shapes-folo2-m', status: 'running' }, { arch: 'folo-m', epochs: 20 });
     const wireModel = makeModel({ id: 'm_v2_run', name: 'shapes-folo2-m-best', arch: 'folo-m', run_id: 'run_v2' });
-    stubFetch((url) => url.endsWith('/api/runs/run_v2/cli') ? jsonRes({ argv: ['folo', 'train', '--model', 'folo2-m'], cli: 'folo train --model folo2-m' }) : url.endsWith('/api/runs') ? jsonRes({ runs: [wireRun] }) : url.endsWith('/api/models') ? jsonRes({ models: [wireModel] }) : jsonRes(wireRun));
+    stubFetchCalls((url) => url.endsWith('/api/runs/run_v2/cli') ? jsonRes({ argv: ['folo', 'train', '--model', 'folo2-m'], cli: 'folo train --model folo2-m' }) : url.endsWith('/api/runs') ? jsonRes({ runs: [wireRun] }) : url.endsWith('/api/models') ? jsonRes({ models: [wireModel] }) : jsonRes(wireRun));
     const api1 = new HttpApi(SERVER);
     await api1.runCli('run_v2');
     expect([(await api1.run('run_v2')).config.arch, (await api1.runs())[0]!.config.arch, (await api1.models())[0]!.arch]).toEqual(['folo2-m', 'folo2-m', 'folo2-m']);
@@ -701,22 +694,22 @@ describe('FOLO v2 helpers, MockApi, and HttpApi arch hydration contracts', () =>
 
     const coldRun = makeRun({ id: 'run_cold', name: 'shapes-folo2-n', model_id: 'm_cold' }, { arch: 'folo-n', epochs: 1, batch: 4, imgsz: 128, device: 'cpu' });
     const coldModel = makeModel({ id: 'm_cold', name: 'shapes-folo2-n-best', arch: 'folo-n', imgsz: 128, run_id: 'run_cold' });
-    const urls = stubFetch((url) => url.endsWith('/api/system') ? jsonRes({ features: [] }) : url.endsWith('/api/runs') ? jsonRes({ runs: [coldRun] }) : url.endsWith('/api/models') ? jsonRes({ models: [coldModel] }) : url.endsWith('/api/models/m_cold') ? jsonRes(coldModel, 200, { 'x-folo-arch': 'folo2-n' }) : jsonRes({ argv: ['folo', 'train', '--model', 'folo2-n'], cli: 'folo train --model folo2-n' }));
+    const calls = stubFetchCalls((url) => url.endsWith('/api/system') ? jsonRes({ features: [] }) : url.endsWith('/api/runs') ? jsonRes({ runs: [coldRun] }) : url.endsWith('/api/models') ? jsonRes({ models: [coldModel] }) : url.endsWith('/api/models/m_cold') ? jsonRes(coldModel, 200, { 'x-folo-arch': 'folo2-n' }) : jsonRes({ argv: ['folo', 'train', '--model', 'folo2-n'], cli: 'folo train --model folo2-n' }));
     const api2 = new HttpApi('http://127.0.0.1:7895');
     expect([(await api2.runs())[0]!.config.arch, (await api2.models())[0]!.arch]).toEqual(['folo2-n', 'folo2-n']);
-    const probes = () => urls.filter((u) => u.includes('/models/m_cold') || u.includes('/cli')).length;
-    expect(probes()).toBe(1);
+    const probes = (requests: typeof calls) => requests.map(({ url }) => url).filter((u) => u.includes('/models/m_cold') || u.includes('/cli'));
+    expect(probes(calls)).toHaveLength(1);
     await api2.runs(); await api2.models();
-    expect(probes()).toBe(1);
+    expect(probes(calls)).toHaveLength(1);
 
-    const oldUrls = stubFetch((url) => url.endsWith('/api/health') ? jsonRes({ status: 'ok', version: '0.1.0', api: 'v1', mock: false, features: [] }) : url.endsWith('/api/runs') ? jsonRes({ runs: [coldRun] }) : jsonRes({ models: [coldModel] }));
+    const oldCalls = stubFetchCalls((url) => url.endsWith('/api/health') ? healthy({ features: [] }) : url.endsWith('/api/runs') ? jsonRes({ runs: [coldRun] }) : jsonRes({ models: [coldModel] }));
     const oldApi = new HttpApi('http://127.0.0.1:7895');
     await oldApi.health();
-    expect([(await oldApi.runs())[0]!.config.arch, (await oldApi.models())[0]!.arch, oldUrls.filter((u) => u.includes('/models/m_cold') || u.includes('/cli'))]).toEqual(['folo-n', 'folo-n', []]);
+    expect([(await oldApi.runs())[0]!.config.arch, (await oldApi.models())[0]!.arch, probes(oldCalls)]).toEqual(['folo-n', 'folo-n', []]);
     resetSubcase();
 
     const cliModel = makeModel({ id: 'm_cli', name: 'shapes-folo2-s-best', arch: 'folo-s', run_id: 'run_cli' }), cliRun = makeRun({ id: 'run_cli', name: 'shapes-folo2-s' }, { arch: 'folo-s', epochs: 1, batch: 4, device: 'cpu' }), cliGate = deferred<void>();
-    stubFetch(async (url) => {
+    stubFetchCalls(async (url) => {
       if (url.endsWith('/api/models')) return jsonRes({ models: [cliModel] });
       if (url.endsWith('/api/models/m_cli')) return jsonRes(cliModel);
       if (url.endsWith('/api/runs/run_cli/cli')) { await cliGate.promise; return jsonRes({ argv: ['folo', 'train', '--model', 'folo2-s'], cli: 'folo train --model folo2-s' }); }
@@ -729,13 +722,13 @@ describe('FOLO v2 helpers, MockApi, and HttpApi arch hydration contracts', () =>
     cliGate.resolve();
     expect((await pB)[0]!.arch).toBe('folo2-s');
 
-    const probeUrls = stubFetch((url) => (url.endsWith('/api/runs') ? jsonRes({ runs: [cliRun] }) : jsonRes({ error: { code: 'not_implemented', message: 'no cli' } }, 501)));
+    const probeUrls = stubFetchCalls((url) => (url.endsWith('/api/runs') ? jsonRes({ runs: [cliRun] }) : jsonRes({ error: { code: 'not_implemented', message: 'no cli' } }, 501)));
     const api501 = new HttpApi('http://127.0.0.1:7895');
     await api501.runs(); await api501.runs();
-    expect(probeUrls.filter((u) => u.endsWith('/cli'))).toHaveLength(1);
+    expect(probeUrls.filter(({ url }) => url.endsWith('/cli'))).toHaveLength(1);
 
     vi.useFakeTimers();
-    stubFetch((url) => (url.endsWith('/api/runs') ? jsonRes({ runs: [cliRun] }) : new Promise<Response>(() => {})));
+    stubFetchCalls((url) => (url.endsWith('/api/runs') ? jsonRes({ runs: [cliRun] }) : new Promise<Response>(() => {})));
     const runsP = new HttpApi('http://127.0.0.1:7895').runs();
     await vi.advanceTimersByTimeAsync(ARCH_HYDRATE_DEADLINE_MS + 20);
     expect((await runsP)[0]!.id).toBe('run_cli');

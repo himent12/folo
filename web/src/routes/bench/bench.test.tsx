@@ -33,8 +33,13 @@ describe('New benchmark & generated-scene source', () => {
   const genRadio = () => radio('Generated scenes', q('[role="radiogroup"][aria-label="Images from"]'))!;
   const nameIn = () => q<HTMLInputElement>('input[id$="-name"]');
 
+  async function openNewBench() {
+    env.open(NewBenchDialog, { open: true });
+    await settle();
+  }
+
   async function pickLabelJobSource(jobId: string) {
-    env.open(NewBenchDialog, { open: true }); await settle();
+    await openNewBench();
     clickRadio('A labeling job'); await settle();
     const sel = await until(() => q<HTMLSelectElement>('dialog[open] select:not([id$="-ds"])'), 'the job picker');
     pickOption(sel, jobId);
@@ -42,7 +47,7 @@ describe('New benchmark & generated-scene source', () => {
   }
 
   it('validates controls, gates Create, warns on training splits, and creates with default plan', async () => {
-    env.open(NewBenchDialog, { open: true }); await settle();
+    await openNewBench();
     expect([undescribedFields(document), submitBtn().disabled, Boolean(why(submitBtn()))]).toEqual([[], true, true]);
     typeInput(nameIn(), 'Pond fish'); expect(submitBtn().disabled).toBe(false);
 
@@ -56,7 +61,7 @@ describe('New benchmark & generated-scene source', () => {
 
     env.resetSubcase();
     const go = vi.spyOn(router, 'go').mockImplementation(() => {});
-    env.open(NewBenchDialog, { open: true }); await settle();
+    await openNewBench();
     typeInput(nameIn(), 'Fasteners again'); submitForm(); await settle();
     expect(go).toHaveBeenCalledWith(expect.stringMatching(/^\/benchmarks\/bn_[0-9a-f]{12}$/));
     const made = (await hub.api.benches())[0]!;
@@ -93,7 +98,7 @@ describe('New benchmark & generated-scene source', () => {
 
   it('creates generated-scene benchmarks, enforces capability/8-class/API parity, filters the list, and renders ring/heart shapes', async () => {
     hub.features = [BENCH_FEATURE];
-    env.open(NewBenchDialog, { open: true }); await settle();
+    await openNewBench();
     expect(genRadio().disabled).toBe(true);
     hub.features = [BENCH_FEATURE, BENCH_GENERATED_FEATURE]; flushSync();
     expect(genRadio().disabled).toBe(false);
@@ -118,7 +123,7 @@ describe('New benchmark & generated-scene source', () => {
     expect(created).toMatchObject({ source: { kind: 'dataset', dataset_id: 'generated', split: null }, source_name: 'generated (32×480px, varied aspect, seed 42)', images: 32 });
 
     createSpy.mockClear();
-    env.open(NewBenchDialog, { open: true }); await settle();
+    await openNewBench();
     click(genRadio()); typeInput(nameIn(), 'Too many classes');
     const clsInput = q<HTMLInputElement>('input[id$="-gcls"]');
     typeInput(clsInput, 'star, ring, cross, hexagon, heart, extra');
@@ -497,10 +502,12 @@ describe('AddEntry, Worker offloading, dialog busy guards & stale page actions',
     expect((await pickFile(JSON.stringify(records), 'big.json')).className).toContain('ok');
     return { records, passes: passes.length };
   }
-  function deferredFile(name: string) {
-    const d = deferred<string>(), file = jsonFile('{}', name); let reading = false;
-    vi.spyOn(file, 'text').mockImplementation(() => ((reading = true), d.promise));
-    return { file, ...d, isReading: () => reading };
+  async function readPending(name: string, what: string, waitForBusy = true) {
+    const gate = deferred<string>(), file = jsonFile('{}', name);
+    const read = vi.spyOn(file, 'text').mockReturnValue(gate.promise);
+    selectFile(file);
+    await until(() => read.mock.calls.length > 0 && (!waitForBusy || q('.f-state.busy')), what);
+    return gate;
   }
 
   it('validates model/agent/external AddEntry flows, multi-part uploads, cancellation, and stale file reads', async () => {
@@ -551,44 +558,40 @@ describe('AddEntry, Worker offloading, dialog busy guards & stale page actions',
     clickBtn('Stop and discard'); await settle(); expect([stop2.mock.calls.length, (await hub.api.benchEntries('bn_9f03')).length]).toEqual([1, 0]);
 
     env.resetSubcase();
-    const { isOpen, validJson: valid2 } = await dialog('external', 'bn_9f03'), slowA = deferredFile('baseline-predictions.json');
-    selectFile(slowA.file); await until(() => slowA.isReading() && q('.f-state.busy'), 'reading slow file A');
+    const { isOpen, validJson: valid2 } = await dialog('external', 'bn_9f03');
+    const slowA = await readPending('baseline-predictions.json', 'reading slow file A');
     const bad2 = await pickFile(INVALID_JSON, 'broken-predictions.json');
     expect([bad2.className.includes('bad'), q('.f-name')?.textContent?.includes('broken-predictions.json')]).toEqual([true, true]);
     slowA.resolve(valid2); await settle(); expect([/^Record 1: box 1/.test(q('.f-state.bad')?.textContent ?? ''), q('.f-state.ok'), nameInput().value]).toEqual([true, null, '']);
 
-    const [slowC, slowD] = [deferredFile('old-predictions.json'), deferredFile('candidate-predictions.json')];
-    selectFile(slowC.file); await until(() => slowC.isReading() && q('.f-state.busy'), 'reading slow file C');
-    selectFile(slowD.file); await until(() => slowD.isReading(), 'reading slow file D');
+    const slowC = await readPending('old-predictions.json', 'reading slow file C');
+    const slowD = await readPending('candidate-predictions.json', 'reading slow file D', false);
     slowC.reject(new Error('read aborted')); await settle(); expect([Boolean(q('.f-state.busy')), q('.f-state.bad'), why(submitBtn())]).toEqual([true, null, 'Reading the file']);
     slowD.resolve(valid2); expect((await until(() => q('.f-state.ok'), 'file D validated')).className).toContain('ok'); expect(nameInput().value).toBe('candidate');
 
-    const stale = deferredFile('stale-predictions.json');
-    selectFile(stale.file); await until(() => stale.isReading() && q('.f-state.busy'), 'reading stale file');
+    const stale = await readPending('stale-predictions.json', 'reading stale file');
     isOpen.set(false); flushSync(); isOpen.set(true); flushSync(); expect(q('.f-state.busy')).toBeNull();
     stale.resolve(valid2); await settle(); expect([q('.f-state.ok'), nameInput().value]).toEqual([null, '']);
   });
 
-  interface RecordedWorker { posted: ExternalWorkerRequest[]; terminated: boolean; deliver: (res: ExternalWorkerResponse) => void; runAndDeliver: () => Promise<void>; enableAutoAnswer: () => void; }
+  class RecordedWorker extends EventTarget {
+    readonly posted: ExternalWorkerRequest[] = [];
+    readonly handler = createExternalWorkerHandler();
+    terminated = false;
+    autoAnswer = false;
+    deliver(data: ExternalWorkerResponse) { this.dispatchEvent(new MessageEvent('message', { data })); }
+    async runAndDeliver() {
+      const req = this.posted.at(-1);
+      if (req) await dispatchExternalWorkerMessage({ postMessage: (res) => this.deliver(res) }, this.handler, req);
+    }
+    postMessage(req: ExternalWorkerRequest) { this.posted.push(req); if (this.autoAnswer) void this.runAndDeliver(); }
+    terminate() { this.terminated = true; }
+  }
   function installStubWorker() {
     const spawned: RecordedWorker[] = [];
-    class StubWorker {
-      readonly listeners = new Map<string, Set<(ev: unknown) => void>>(); readonly handler = createExternalWorkerHandler(); readonly rec: RecordedWorker; autoAnswer = false;
-      constructor() {
-        const rec: RecordedWorker = {
-          posted: [], terminated: false,
-          deliver: (res) => { for (const fn of [...(this.listeners.get('message') ?? [])]) fn({ data: res }); },
-          runAndDeliver: async () => { const req = rec.posted.at(-1); if (req) await dispatchExternalWorkerMessage({ postMessage: (res) => rec.deliver(res) }, this.handler, req); },
-          enableAutoAnswer: () => { this.autoAnswer = true; },
-        };
-        spawned.push((this.rec = rec));
-      }
-      postMessage(req: ExternalWorkerRequest) { this.rec.posted.push(req); if (this.autoAnswer) void dispatchExternalWorkerMessage({ postMessage: (res) => this.rec.deliver(res) }, this.handler, req); }
-      terminate() { this.rec.terminated = true; }
-      addEventListener(type: string, fn: (ev: unknown) => void) { (this.listeners.get(type) ?? this.listeners.set(type, new Set()).get(type)!).add(fn); }
-      removeEventListener(type: string, fn: (ev: unknown) => void) { this.listeners.get(type)?.delete(fn); }
-    }
-    vi.stubGlobal('Worker', StubWorker);
+    vi.stubGlobal('Worker', class extends RecordedWorker {
+      constructor() { super(); spawned.push(this); }
+    });
     return spawned;
   }
   const mountExt = (interceptBenchImages?: (id: string) => Promise<BenchImagePage>) => mountAddEntry(env, { kind: 'external', benchId: 'bn_9f03', interceptBenchImages, settleAfter: false });
@@ -606,7 +609,7 @@ describe('AddEntry, Worker offloading, dialog busy guards & stale page actions',
     expect([worker.terminated, Boolean(q('.f-state.busy'))]).toEqual([false, true]);
     await worker.runAndDeliver(); await until(() => q('.f-state.ok'), 'validation summary shown');
     expect([nameInput().value, worker.terminated]).toEqual(['worker-model', false]);
-    worker.enableAutoAnswer(); submitForm(); await until(() => onstarted.mock.calls.length > 0, 'entry submitted');
+    worker.autoAnswer = true; submitForm(); await until(() => onstarted.mock.calls.length > 0, 'entry submitted');
     expect(onstarted).toHaveBeenCalledWith(expect.objectContaining({ status: 'done', name: 'worker-model' })); expect(worker.terminated).toBe(true);
 
     spawned.length = 0; const { isOpen } = await mountExt();
@@ -646,7 +649,7 @@ describe('AddEntry, Worker offloading, dialog busy guards & stale page actions',
     const d2 = await mountExt(), wg2 = await validateWithWorker(spawned, d2.validJson, 'inflight-start.json');
     const realStart = hub.api.startBenchEntry.bind(hub.api), startGate = deferred(), delSpy = vi.spyOn(hub.api, 'deleteBenchEntry');
     let startCalled = false; vi.spyOn(hub.api, 'startBenchEntry').mockImplementationOnce(async (id, req) => ((startCalled = true), await startGate.promise, realStart(id, req)));
-    wg2.enableAutoAnswer(); submitForm(); await until(() => startCalled, 'startBenchEntry in flight');
+    wg2.autoAnswer = true; submitForm(); await until(() => startCalled, 'startBenchEntry in flight');
     router.go('/benchmarks/bn_9f03/entries/be_2'); flushSync(); expect([router.route.path, dlg()?.textContent?.includes('Stop sending?')]).toEqual(['/benchmarks/bn_9f03', true]);
     clickBtn('Stop and discard', dlg()); startGate.resolve();
     await until(() => !d2.isOpen.get() && router.route.path === '/benchmarks/bn_9f03/entries/be_2', 'deleted entry and resumed navigation');
@@ -654,7 +657,7 @@ describe('AddEntry, Worker offloading, dialog busy guards & stale page actions',
 
     router.go('/benchmarks/bn_9f03?tab=conditions&add=external', { replace: true });
     const d3 = await mountExt(); d3.onstarted.mockImplementation(() => router.go('/benchmarks/bn_9f03', { replace: true }));
-    const wg3 = await validateWithWorker(spawned, d3.validJson, 'conditions-tab.json'); wg3.enableAutoAnswer(); submitForm();
+    const wg3 = await validateWithWorker(spawned, d3.validJson, 'conditions-tab.json'); wg3.autoAnswer = true; submitForm();
     await until(() => !d3.isOpen.get() && d3.onstarted.mock.calls.length === 1, 'upload completed'); flushSync();
     expect([router.route.path, router.route.query.get('tab'), dlg()]).toEqual(['/benchmarks/bn_9f03', null, null]);
   });

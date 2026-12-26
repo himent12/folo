@@ -14,6 +14,14 @@ const api = () => ({
   cancelWorldRl: vi.fn(async () => run('cancelling')),
 });
 
+function resumeSession() {
+  vi.useFakeTimers();
+  const client = api();
+  const session = new RlSession(client);
+  session.resume();
+  return { client, session };
+}
+
 afterEach(() => vi.useRealTimers());
 
 describe('RL Lab session', () => {
@@ -68,9 +76,7 @@ describe('RL Lab session', () => {
   });
 
   it('rejects incomplete reports and non-finite metrics without replacing the last usable snapshot', async () => {
-    vi.useFakeTimers();
-    const client = api(), s = new RlSession(client);
-    s.resume();
+    const { client, session: s } = resumeSession();
     await s.start();
     const earlyDone = structuredClone(recorded) as WorldRlExperiment;
     earlyDone.id = 'trial-1';
@@ -98,9 +104,7 @@ describe('RL Lab session', () => {
   });
 
   it('refuses an unrelated result even when its id matches the selected run', async () => {
-    vi.useFakeTimers();
-    const client = api(), session = new RlSession(client);
-    session.resume();
+    const { client, session } = resumeSession();
     const unexpected = { ...run('actor_training'), config: { ...DEFAULT_RL, seed: 43 } };
     client.startWorldRl.mockResolvedValueOnce(unexpected);
     await session.start();
@@ -115,12 +119,10 @@ describe('RL Lab session', () => {
   });
 
   it('recovers an accepted start by ID after a lost reply and never repeats the POST', async () => {
-    vi.useFakeTimers();
-    const client = api(), s = new RlSession(client);
+    const { client, session: s } = resumeSession();
     const offline = new ApiError(0, 'network', 'Disconnected');
     client.startWorldRl.mockRejectedValueOnce(offline);
     client.worldRl.mockRejectedValueOnce(offline).mockImplementation(async (id) => ({ ...run('evaluating'), id }));
-    s.resume();
     await s.start();
     const id = client.startWorldRl.mock.calls[0]![1];
     expect(id).toMatch(/^[a-f0-9]{32}$/);
@@ -138,10 +140,8 @@ describe('RL Lab session', () => {
   });
 
   it('resumes reads after an outage without duplicating a start or a lost stop', async () => {
-    vi.useFakeTimers();
-    const client = api(), s = new RlSession(client);
+    const { client, session: s } = resumeSession();
     const offline = new ApiError(0, 'network', 'Disconnected');
-    s.resume();
     await s.start();
     client.worldRl.mockRejectedValueOnce(offline);
     await vi.advanceTimersByTimeAsync(500);
@@ -166,9 +166,7 @@ describe('RL Lab session', () => {
   });
 
   it('retains input on rejection, retries a lost read and clears an expired run', async () => {
-    vi.useFakeTimers();
-    const client = api(), s = new RlSession(client);
-    s.resume();
+    const { client, session: s } = resumeSession();
     s.seed.set('91');
     client.startWorldRl.mockRejectedValueOnce(new ApiError(409, 'world_rl_busy', 'busy'));
     await s.start();

@@ -1,51 +1,38 @@
 // Bench test helpers built on the shared throw-safe LIFO routeTestHarness, plus Bench-specific fixtures and mounts.
 import { createRoot, flush as flushSync, signal, tick, type Component, type Signal } from 'fw';
-import { createComponent } from 'fw/internal';
-import { afterEach, beforeEach, expect, vi } from 'vitest';
+import { expect, vi } from 'vitest';
 import { hub } from '$lib/api/index';
-import { MockApi, type Scenario } from '$lib/api/mock';
+import type { Scenario } from '$lib/api/mock';
 import type { Bench, BenchAccuracy, BenchEntry, BenchEntryImage, BenchImagePage, BenchResult, Model } from '$lib/api/types';
 import { parse, router } from '$lib/router';
 import { keyPrefs } from '$lib/ui/keyPrefs';
 import { AgentChoice } from '../label/agentChoice';
 import {
-  captureDownloads as baseCaptureDownloads, chooseOpt, click, deferred, findByText, hostEl, mountView, onTeardown, pressKey, qa, resetSubcase,
-  settle as settleRounds, setupHub, stubClientSize, stubClipboard as stubClip, stubDialogEnv, teardownRoute, typeIn, unmountViews, until, withClientWidth,
+  captureDownloads as baseCaptureDownloads, chooseOpt, click, deferred, findByText, onTeardown, pressKey, qa,
+  settle as settleRounds, stubClientSize, stubClipboard as stubClip, typeIn, until, useRouteDom, withClientWidth,
 } from '../routeTestHarness.testing';
 import AddEntryDialog from './AddEntryDialog';
 import NewLoopDialog from './NewLoopDialog';
 
 export { chooseOpt as pickOption, click, deferred, pressKey, qa, stubClientSize, until, until as waitUntil };
 
-export interface BenchDomEnv {
-  readonly target: HTMLElement; onCleanup(fn: () => void): void; mount(view: () => JSX.Element): void;
-  open<P extends object>(comp: Component<P>, props?: P): void; route<P extends object>(comp: Component<P>, path: string, props?: P): void;
-  page<P extends object>(comp: Component<P>, path: string, rounds?: number): Promise<void>; unmount(): void;
-  resetSubcase(opts?: { scenario?: Scenario; latency?: number }): void;
-}
+export type BenchDomEnv = ReturnType<typeof useBenchDom>;
 
-export function useBenchDom(opts: { scenario?: Scenario; latency?: number } = {}): BenchDomEnv {
-  let target!: HTMLElement;
-  const init = (o?: { scenario?: Scenario; latency?: number }) => {
-    stubDialogEnv();
-    setupHub(new MockApi(o?.scenario ?? opts.scenario ?? 'normal', o?.latency ?? opts.latency ?? 0), { features: null });
-    keyPrefs.singleKeys = true; onTeardown(() => { keyPrefs.singleKeys = true; });
-    target = hostEl('div');
-  };
-  beforeEach(() => init());
-  afterEach(teardownRoute);
-  const env: BenchDomEnv = {
-    get target() { return target; }, onCleanup: onTeardown,
-    mount(fn) { unmountViews(); mountView(fn, { target }); },
-    open: <P extends object>(comp: Component<P>, props = {} as P) => env.mount(() => createComponent(comp, props)),
-    route<P extends object>(comp: Component<P>, path: string, props = {} as P) {
-      const hash = path.startsWith('#') ? path : `#${path}`;
-      history.replaceState(history.state, '', hash); router.route = parse(hash); env.open(comp, props);
-    },
-    async page<P extends object>(comp: Component<P>, path: string, rounds = 20) { env.route(comp, path); await settle(rounds); },
-    unmount: unmountViews, resetSubcase(nextOpts) { resetSubcase(); init(nextOpts); },
-  };
-  return env;
+export function useBenchDom(opts: { scenario?: Scenario; latency?: number } = {}) {
+  const env = useRouteDom(opts, () => {
+    keyPrefs.singleKeys = true;
+    onTeardown(() => { keyPrefs.singleKeys = true; });
+  });
+  function route<P extends object>(comp: Component<P>, path: string, props = {} as P) {
+    const hash = path.startsWith('#') ? path : `#${path}`;
+    history.replaceState(history.state, '', hash);
+    router.route = parse(hash);
+    env.open(comp, props);
+  }
+  return Object.assign(env, {
+    route,
+    async page<P extends object>(comp: Component<P>, path: string, rounds = 20) { route(comp, path); await settle(rounds); },
+  });
 }
 
 export const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;

@@ -2,8 +2,9 @@
 /// <reference types="node" />
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createRoot, flush, tick } from 'fw';
-import { expect, vi } from 'vitest';
+import { flush, tick, type Component } from 'fw';
+import { createComponent } from 'fw/internal';
+import { afterEach, beforeEach, expect, vi } from 'vitest';
 import { hub, type Api } from '$lib/api/index';
 import { MockApi, type Scenario } from '$lib/api/mock';
 import type { Run } from '$lib/api/types';
@@ -16,8 +17,10 @@ import { gChord } from '$lib/shell/shortcuts';
 import { revokePendingBlobUrls } from '$lib/tableExport';
 import { forgetRows } from '$lib/ui/rowNav';
 import { toast } from '$lib/ui/toast';
-import { render, type Rendered } from '../../framework/testing';
+import { createTestScope, deferred as makeDeferred, type Rendered } from '../../framework/testing';
 import RunNew from './RunNew';
+
+export { fireKey, pressKey } from '../../framework/testing';
 
 const HUB_KEYS = ['api', 'mode', 'reason', 'version', 'features', 'serverMock', 'demoError', 'demoSlow', 'epoch'] as const;
 const PREF_KEYS = ['darkTheme', 'lightTheme', 'theme', 'serverUrl', 'units', 'sidebarCollapsed', 'labelAgent', 'lossSmoothing', 'lossScale'] as const;
@@ -27,7 +30,8 @@ interface SavedState {
   customThemes: CustomTheme[]; hash: string; route: Route; local: [string, string][]; session: [string, string][];
 }
 
-const cleanups: (() => void)[] = [], viewUnmounts: (() => void)[] = [];
+// A route change disposes views while leaving the current subcase's DOM stubs in place.
+const views = createTestScope(), subcase = createTestScope();
 let saved: SavedState | null = null, baseCssLoaded = false;
 
 const snapStorage = (s: Storage | undefined): [string, string][] =>
@@ -62,7 +66,7 @@ export function saveRouteState(): void {
   };
 }
 
-export const onTeardown = (fn: () => void): void => void cleanups.push(fn);
+export const onTeardown = (fn: () => void): void => void subcase.defer(fn);
 
 function createRunner() {
   let firstErr: unknown, hasErr = false;
@@ -76,21 +80,17 @@ const cancelHappyDomAsync = () =>
   void (window as unknown as { happyDOM?: { cancelAsync?: () => Promise<void> } }).happyDOM?.cancelAsync?.().catch(() => {});
 
 function drainSubcaseCleanup(run: (fn: () => void) => void): void {
-  while (viewUnmounts.length) run(viewUnmounts.pop()!);
+  run(views.reset);
   run(() => vi.restoreAllMocks());
   run(() => vi.unstubAllGlobals());
-  while (cleanups.length) run(cleanups.pop()!);
+  run(subcase.reset);
   run(revokePendingBlobUrls);
   run(() => vi.useRealTimers());
   for (const t of [...toast.items]) run(() => toast.dismiss(t.id));
   run(() => toast.hold(false));
 }
 
-export function unmountViews(): void {
-  const { run, rethrow } = createRunner();
-  while (viewUnmounts.length) run(viewUnmounts.pop()!);
-  rethrow();
-}
+export const unmountViews = views.reset;
 
 export function resetSubcase(): void {
   const { run, rethrow } = createRunner();
@@ -128,16 +128,10 @@ export function teardownRoute(): void {
 }
 
 export function stubDescriptor<T extends object, K extends keyof T>(obj: T, key: K, desc: PropertyDescriptor): void {
-  const prev = Object.getOwnPropertyDescriptor(obj, key);
-  Object.defineProperty(obj, key, { ...desc, configurable: true });
-  onTeardown(() => (prev ? Object.defineProperty(obj, key, prev) : Reflect.deleteProperty(obj, key)));
+  subcase.stubProp(obj, key, { ...desc, configurable: true });
 }
 
-export function stubDialogEnv(): void {
-  if (!HTMLDialogElement.prototype.showModal) stubDescriptor(HTMLDialogElement.prototype, 'showModal', { value(this: HTMLDialogElement) { this.open = true; }, writable: true });
-  if (!HTMLDialogElement.prototype.close) stubDescriptor(HTMLDialogElement.prototype, 'close', { value(this: HTMLDialogElement) { this.open = false; this.dispatchEvent(new Event('close')); }, writable: true });
-  if (!Element.prototype.scrollIntoView) stubDescriptor(Element.prototype, 'scrollIntoView', { value() {}, writable: true });
-}
+export const stubDialogEnv = () => subcase.stubDialog({ dispatchClose: true, scrollIntoView: true });
 
 function stubSelectChecked(): void {
   const orig = HTMLSelectElement.prototype.querySelector;
@@ -247,29 +241,19 @@ export function setViewportWidth(width: number, height = 900): void {
 }
 
 export function hostEl<K extends keyof HTMLElementTagNameMap = 'div'>(tag: K = 'div' as K, parent: Node = document.body): HTMLElementTagNameMap[K] {
-  const el = document.createElement(tag);
-  parent.appendChild(el);
-  onTeardown(() => el.remove());
-  return el;
+  return subcase.hostEl(tag, parent);
 }
 
 export function mountView(code: () => JSX.Element, opts: { flush?: boolean; target?: HTMLElement } = {}): { target: HTMLElement; view: Rendered; unmount(): void } {
   saveRouteState();
-  const owned = !opts.target, host = opts.target ?? hostEl('div'), view = render(code, host);
-  let alive = true;
-  const unmount = () => { if (!alive) return; alive = false; try { view.unmount(); } finally { if (owned) host.remove(); } };
-  viewUnmounts.push(unmount); onTeardown(unmount);
+  const mounted = views.mount(code, opts.target);
   if (opts.flush !== false) flush();
-  return { target: host, view, unmount };
+  return mounted;
 }
 
 export function mountRoot(fn: () => void): () => void {
   saveRouteState();
-  let alive = true;
-  const dispose = createRoot((d) => (fn(), d));
-  const stop = () => { if (alive) { alive = false; dispose(); } };
-  viewUnmounts.push(stop); onTeardown(stop);
-  return stop;
+  return views.root(() => fn());
 }
 
 export function setupHub(apiOrScenario: Scenario | Api = 'normal', opts: { mode?: 'mock' | 'live'; features?: readonly string[] | null; bumpEpoch?: boolean } = {}): MockApi {
@@ -279,6 +263,38 @@ export function setupHub(apiOrScenario: Scenario | Api = 'normal', opts: { mode?
   if (opts.features !== undefined) hub.features = opts.features;
   if (opts.bumpEpoch) hub.epoch++;
   return api as MockApi;
+}
+
+type MockOptions = { scenario?: Scenario; latency?: number; bumpEpoch?: boolean };
+
+/** Give each test and reset subcase its own API and host. Remounts reuse the host. */
+export function useRouteDom(opts: MockOptions, configure: (api: MockApi) => void) {
+  let target: HTMLElement, api: MockApi;
+  function init(next: MockOptions = {}) {
+    const mock = new MockApi(next.scenario ?? opts.scenario ?? 'normal', next.latency ?? opts.latency ?? 0);
+    api = setupHub(mock, { features: null, bumpEpoch: opts.bumpEpoch });
+    stubDialogEnv();
+    configure(api);
+    target = hostEl();
+  }
+  beforeEach(() => init());
+  afterEach(teardownRoute);
+
+  function mount(fn: () => JSX.Element) {
+    unmountViews();
+    return mountView(fn, { target }).view;
+  }
+  return {
+    get target() { return target; },
+    get api() { return api; },
+    setApi(next: MockApi) { api = next; hub.api = next; return next; },
+    onCleanup: onTeardown, mount, unmount: unmountViews,
+    open<P extends object>(comp: Component<P>, props = {} as P) { return mount(() => createComponent(comp, props)); },
+    resetSubcase(next?: Scenario | Pick<MockOptions, 'scenario' | 'latency'>) {
+      resetSubcase();
+      init(typeof next === 'string' ? { scenario: next } : next);
+    },
+  };
 }
 
 export function openRoute(
@@ -328,11 +344,7 @@ export function enabledButton(root: ParentNode, selector: string, what: string) 
   }, what);
 }
 
-export function deferred<T = void>() {
-  let resolve!: (v: T) => void, reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));
-  return { promise, resolve, reject };
-}
+export const deferred = <T = void,>() => makeDeferred<T>();
 
 export async function flushMicro(n = 4): Promise<void> { for (let i = 0; i < n; i++) await Promise.resolve(); flush(); }
 export async function settle(rounds = 1): Promise<void> { for (let i = 0; i < rounds; i++) { await new Promise((r) => setTimeout(r, 0)); flush(); } }
@@ -361,10 +373,6 @@ export function chooseOpt(sel: HTMLSelectElement, value: string): HTMLSelectElem
   if (opt) opt.selected = true; else sel.value = value;
   sel.dispatchEvent(new Event('change', { bubbles: true })); flush(); return sel;
 }
-export function fireKey(el: EventTarget, key: string, init: KeyboardEventInit = {}): KeyboardEvent {
-  const e = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }); el.dispatchEvent(e); return e;
-}
-export const pressKey = (el: EventTarget, key: string, init: KeyboardEventInit = {}): KeyboardEvent => { const e = fireKey(el, key, init); flush(); return e; };
 export async function submitForm(root: ParentNode): Promise<void> {
   root.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })); await tick();
 }
