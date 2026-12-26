@@ -90,6 +90,7 @@ const STATE_ROWS = [
   ['models-error', '/models', 'error', VP_DLM], ['models-loading', '/models', 'loading', VP_DLM],
   ['overview-empty', '/', 'empty', VP_DM], ['overview-loading', '/', 'loading', VP_DLM], ['overview-error', '/', 'error', VP_DLM],
   ['overview-stale', '/', 'stale', VP_ALL, { advance: 125_000 }], ['overview-stale-lists', '/', 'stale-lists', VP_ALL, { advance: 125_000 }],
+  ['runs-stale', '/runs', 'stale-lists', VP_DM, { advance: 125_000 }],
   ['runs-empty', '/runs', 'empty', VP_DM], ['runs-error', '/runs', 'error', VP_DLM], ['runs-loading', '/runs', 'loading', VP_DTM],
   ['datasets-loading', '/datasets', 'loading', VP_DTM], ['datasets-error', '/datasets', 'error', VP_DLM],
   ['datasets-error-why', '/datasets', 'error', VP_D, { fullPage: false, setup: async (page) => { await until(page, 'header .gate'); const box = await page.locator('main header .gate').first().boundingBox(); if (!box) throw new Error('datasets-error-why: no Add dataset'); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.clock.runFor(600); } }],

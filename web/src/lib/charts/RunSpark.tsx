@@ -6,7 +6,7 @@ import type { Run } from '$lib/api/types';
 import Sparkline from './Sparkline';
 
 /** Fetches and renders a run's mAP50-95 trend as a compact Sparkline. */
-export default function RunSpark(props: { run: Run; width?: number; height?: number }) {
+export default function RunSpark(props: { run: Run; held?: boolean; width?: number; height?: number }) {
   const values = signal<number[]>([]);
   effect(() => {
     let live = true;
@@ -14,5 +14,5 @@ export default function RunSpark(props: { run: Run; width?: number; height?: num
     return () => { live = false; };
   });
   const domain = computed<[number, number]>(() => [0, Math.max(0.1, ...values.get())]);
-  return <Sparkline values={values.get()} width={props.width ?? 96} height={props.height ?? 20} color="var(--text-tertiary)" endColor={props.run.status === 'running' ? 'var(--accent-line)' : undefined} domain={domain.get()} length={props.run.epochs} fill={false} />;
+  return <Sparkline values={values.get()} width={props.width ?? 96} height={props.height ?? 20} color="var(--text-tertiary)" endColor={props.run.status === 'running' && !props.held ? 'var(--accent-line)' : undefined} domain={domain.get()} length={props.run.epochs} fill={false} />;
 }

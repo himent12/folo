@@ -409,6 +409,66 @@ describe('Runs list: table geometry, URL sync, selection cap, menus, and queue/c
   const waitRows = (t: HTMLElement) => until(() => (rowIds(t).length ? rowIds(t) : null), 'rows');
   const DROPS: [number, string, string[]][] = [[1139, 'cq-trend', ['Trend']], [1023, 'cq-dur', ['Duration']], [927, 'cq-created', ['Created']], [831, 'cq-ctx', ['Architecture', 'Dataset']]];
 
+  it('holds durations, sort order and total at the last successful Runs poll until Retry succeeds', async () => {
+    vi.useFakeTimers();
+    const media = stubMatchMedia(false), api = new MockApi('normal', 0), seed = await api.runs();
+    const ago = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
+    const live = { ...seed.find((r) => r.status === 'running')!, started: ago(40), paused_s: 10, created: ago(60) };
+    const done = { ...seed.find((r) => r.status === 'completed')!, started: ago(120), finished: ago(60) };
+    const list = [live, done], retry = deferred<RunT[]>();
+    const reads = vi.spyOn(api, 'runs').mockResolvedValueOnce(list).mockResolvedValueOnce(list).mockRejectedValue(new Error('down'));
+    const { target } = open('/runs?sort=duration&dir=desc', api);
+    await tickFake(3000);
+    const durations = () => qa('td.cq-dur', target).map(textOf);
+    const total = () => textOf(q('header .wide-only', target));
+    expect(durations()).toEqual(['1m 00s', '33s']);
+    expect(q('.callout', target)).toBeNull();
+    await tickFake(3000);
+    expect(textOf(q('.callout', target))).toContain('seconds ago');
+    await tickFake(125_000);
+    expect(textOf(q('.callout', target))).toContain('2m ago');
+    expect(rowIds(target)).toEqual([done.id, live.id]);
+    expect(durations()).toEqual(['1m 00s', '33s']);
+    expect(total()).toContain('1m 33s of training');
+    expect(textOf(q('.badge.running.held', target))).toBe('Last known: Running');
+    expect(q('.badge.completed.held, .prog .accent', target)).toBeNull();
+    expect(textOf(q('tr:last-child time', target))).toBe('3m ago');
+
+    media.setPhone(true);
+    expect(textOf(q('.rows .running.held', target))).toBe('Last known: Running');
+    expect(textOf(q('.rows li:last-child .r-meta', target))).toContain('Last known: Running');
+    expect(q('.r-prog.held', target)).toBeTruthy();
+    reads.mockReturnValueOnce(retry.promise);
+    click(btn(target, 'Retry'));
+    await tickFake(100);
+    expect(q('.callout', target)).toBeTruthy();
+    retry.resolve(list);
+    await tickFake();
+    expect(q('.callout, .badge.held, .r-prog.held', target)).toBeNull();
+    media.setPhone(false);
+    expect(rowIds(target)).toEqual([live.id, done.id]);
+    expect(durations()).toEqual(['2m 41s', '1m 00s']);
+    expect(total()).toContain('3m 41s of training');
+    expect(q('.prog .accent', target)).toBeTruthy();
+  });
+
+  it('times out hung Runs reads, resumes polling and ignores a late answer', async () => {
+    vi.useFakeTimers();
+    const api = new MockApi('normal', 0), list = await api.runs(), stalled = deferred<RunT[]>();
+    const reads = vi.spyOn(api, 'runs').mockResolvedValueOnce(list).mockReturnValueOnce(stalled.promise).mockResolvedValue(list);
+    const { target } = open('/runs', api);
+    await tickFake(13_000);
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(textOf(q('.callout', target))).toContain('Runs not refreshing');
+    expect(qa('.badge.held', target)).toHaveLength(3);
+    await tickFake(2000);
+    expect(reads).toHaveBeenCalledTimes(3);
+    expect(q('.callout, .badge.held', target)).toBeNull();
+    stalled.resolve([]);
+    await tickFake();
+    expect(rowIds(target)).toHaveLength(list.length);
+  });
+
   function expectSameColumns(table: HTMLTableElement) {
     const rules: [number, string][] = [];
     for (const m of readSource('src/routes/Runs.tsx').matchAll(/@container \(max-width: (\d+)px\) \{\s*\.runs :global\(\.(cq-[\w-]+)\) \{([^}]*)\}/g)) {
