@@ -84,6 +84,7 @@ export function compareState() {
   let borrowed = false, confirming = false, confirmSeq = 0, seriesRev = 0, metricsGen = 0, alive = true;
   const confirmed = signal(0);
   const runs = new Resource((s) => hub.api.runs(s), { startFrom: () => { const src = watched.source; if (src) borrowed = true; return src; } });
+  const runsStale = computed(() => runs.stale !== undefined);
   const datasets = new Resource((s) => hub.api.datasets(s)), models = new Resource((s) => hub.api.models(s));
   const runById = computed(() => new Map<string, Run>((runs.data ?? []).map((r) => [r.id, r])));
   const chosen = computed(() => ids.get().map((id) => runById.get().get(id)).filter((r): r is Run => !!r));
@@ -298,12 +299,14 @@ export function compareState() {
           : { epochs: eps, axis, metric: def.id, denom, points, rev: ++seriesRev };
         seriesCache.set(r.id, cached);
       }
-      return { id: r.id, label: r.name, color: color(r.id), pattern: SLOT_PATTERN[slotOf(r.id)], end: runEnd(r.status) ?? undefined, points: cached.points, rev: cached.rev };
+      const end = runEnd(r.status);
+      return { id: r.id, label: r.name, color: color(r.id), pattern: SLOT_PATTERN[slotOf(r.id)], end: end === 'live' && runsStale.get() ? undefined : end ?? undefined, points: cached.points, rev: cached.rev };
     });
     for (const id of seriesCache.keys()) if (!activeIds.has(id)) seriesCache.delete(id);
     return out;
   });
   const seriesById = computed(() => new Map<string, Series>(series.get().map((s) => [s.id, s])));
+  const endOf = (id: string) => seriesById.get().get(id)?.end;
   const extent = computed(
     (): [number, number] | null => {
       let lo = Infinity, hi = -Infinity;
@@ -369,9 +372,9 @@ export function compareState() {
   const candidates = computed(() => (runs.data ?? []).filter((r) => !ids.get().includes(r.id) && r.status !== 'queued'));
 
   return {
-    ids, setIds, runs, datasets, metrics, chosen, dropped, metricErrors, retryingMetric, failedRuns, failedWithCache,
+    ids, setIds, runs, runsStale, datasets, metrics, chosen, dropped, metricErrors, retryingMetric, failedRuns, failedWithCache,
     fetchRunMetrics, narrow, cursor, hint, x, progressWhy, xQual, slotOf, fill, metricId, metricDef, series, fit,
     floorNote, yCaption, yAxis, setY, height, valueOf, hovered, pinned, highlight, readoutAt, xDomain, sameData,
-    startOf, setX, xBind, showSame, managing, allRuns, otherAt, baselineId, candidates,
+    startOf, endOf, setX, xBind, showSame, managing, allRuns, otherAt, baselineId, candidates,
   };
 }

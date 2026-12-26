@@ -10,8 +10,8 @@ import { metric } from '$lib/format';
 import { router } from '$lib/router';
 import { gChord } from '$lib/shell/shortcuts';
 import {
-  btn, chooseOpt, click, deferred, hostEl, openRoute, pressKey, q, qa, resetSubcase,
-  setupHub, setViewportWidth, stubDescriptor, stubDialogEnv, teardownRoute, tickFake, until,
+  btn, captureDownloads, chooseOpt, click, deferred, hostEl, openRoute, pressKey, q, qa, resetSubcase,
+  setupHub, setViewportWidth, stubClipboard, stubDescriptor, stubDialogEnv, teardownRoute, tickFake, until,
 } from './routeTestHarness.testing';
 import { emaSetting } from './run/runModel';
 import RunCompare, { COMPARE_POLL_MS } from './RunCompare';
@@ -153,6 +153,38 @@ async function expectPollingStopped(spy: { mock: { calls: unknown[] } }) {
 }
 
 describe('Compare: live polling, recovery, and partial failure', () => {
+  it('holds the last run snapshot in the chart, table and exports until run list polling recovers', async () => {
+    vi.useFakeTimers();
+    const list = vi.spyOn(api, 'runs'), copy = stubClipboard(), downloads = captureDownloads();
+    const { target } = openCompare(['run_7d1e', 'run_a2f0']);
+    await tickFake();
+    const elapsed = () => qa('#cmp-table tbody tr', target).find((tr) => q('td.k', tr)?.textContent === 'Duration')!.children[1]!.textContent;
+    const initial = elapsed(), live = () => chipText(target, 'fasteners-s').includes('live');
+    expect(live()).toBe(true);
+    const failure = new ApiError(503, 'unavailable', 'runs unavailable');
+    list.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
+    await tickFake(COMPARE_POLL_MS * 2);
+    expect(target.textContent).toContain('Run updates paused');
+    expect([live(), elapsed(), chipText(target, 'shapes-hard-m').includes('failed')]).toEqual([false, initial, true]);
+    expect(q('#cmp-table .badge.running.held', target)).toBeTruthy();
+    click(btn(target, 'Copy Markdown'));
+    click(btn(target, 'Download CSV'));
+    await tickFake();
+    expect(copy.mock.calls[0]![0]).toContain(`| Duration | ${initial} |`);
+    expect(await downloads.raw[0]!.blob.text()).toContain(`result,Duration,yes,${initial},`);
+
+    click(btn(target, 'Retry'));
+    await tickFake();
+    expect(target.textContent).not.toContain('Run updates paused');
+    expect(live()).toBe(true);
+    expect(elapsed()).not.toBe(initial);
+    list.mockRejectedValueOnce(failure);
+    await tickFake(COMPARE_POLL_MS);
+    expect(live()).toBe(false);
+    await tickFake(COMPARE_POLL_MS);
+    expect(live()).toBe(true);
+  });
+
   async function watchPair(done: Run, other: Run, { training = true, gate = null, failSibling = false }: {
     training?: boolean; gate?: Promise<void> | null; failSibling?: boolean;
   }) {

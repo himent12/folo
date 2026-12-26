@@ -5,7 +5,7 @@ import RotateCw from '$icons/rotate-cw';
 import X from '$icons/x';
 import { bindable, css, For } from 'fw';
 import type { Run } from '$lib/api/types';
-import { runEnd } from '$lib/charts/runAxis';
+import type { Series } from '$lib/charts/LineChart';
 import { metric } from '$lib/format';
 import { FROM_SCRATCH } from '$lib/lineage';
 import { href } from '$lib/router';
@@ -63,6 +63,7 @@ export function ManageSheet(props: {
 export default function RunChips(props: {
   baselineId?: string;
   hint: string | null; readoutAt: string; managing?: boolean; chosen: Run[]; valueOf: (id: string) => number | null;
+  endOf: (id: string) => Series['end'];
   startOf: (r: Run) => string | null; pinned?: string | null; hovered?: string | null; fill: (id: string) => string;
   slotOf: (id: string) => number; ids: string[]; setIds: (next: string[]) => void; narrow: boolean; candidates: Run[];
   metricErrorOf?: (id: string) => unknown; retryingOf?: (id: string) => boolean; onRetryMetric?: (id: string) => void;
@@ -76,7 +77,7 @@ export default function RunChips(props: {
       </div>
       <For each={props.chosen} key={(r) => r.id}>
         {(r, i) => {
-          const v = () => props.valueOf(r().id), from = () => props.startOf(r()), end = () => runEnd(r().status);
+          const v = () => props.valueOf(r().id), from = () => props.startOf(r()), end = () => props.endOf(r().id);
           const failed = () => props.metricErrorOf?.(r().id) !== undefined, retrying = () => !!props.retryingOf?.(r().id);
           return (
             <span class="chip" class:baseline={props.chosen.length > 1 && props.baselineId === r().id} class:pinned={pinned.get() === r().id} style={{ '--c': props.fill(r().id) }} onpointerenter={() => hovered.set(r().id)} onpointerleave={() => hovered.set(null)} onfocusin={() => hovered.set(r().id)} onfocusout={() => hovered.set(null)}>
