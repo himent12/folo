@@ -24,7 +24,7 @@ import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
 import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
 import { pageCommands, type PageCommand } from '$lib/shell/pageCommands';
-import { downloadText, exportTableCsv, exportTableJson, safeFilename } from '$lib/tableExport';
+import { downloadText, exportTable, safeFilename } from '$lib/tableExport';
 import { prefs } from '$lib/prefs';
 import { leaderboard } from '../../../tools/charts/leaderboard.mjs';
 import Badge from '$lib/ui/Badge';
@@ -350,9 +350,7 @@ export default function Benchmark() {
       } catch (err) { toast.error(err, 'Could not export the leaderboard chart'); }
       return;
     }
-    const ok = format === 'csv' ? exportTableCsv(p.filenameBase, p.headers, p.rows) : exportTableJson(p.filenameBase, p.json);
-    // page-level: header overflow menu or command palette, outside any dialog.
-    if (ok) toast.success(`Exported ${format.toUpperCase()}`, `${entries.length} ${entries.length === 1 ? 'entry' : 'entries'} from ${b.name}.`);
+    if (exportTable(format, p)) toast.success(`Exported ${format.toUpperCase()}`, `${entries.length} ${entries.length === 1 ? 'entry' : 'entries'} from ${b.name}.`);
   }
 
   const menu = computed<MenuItem[]>(() => [

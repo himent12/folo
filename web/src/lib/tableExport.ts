@@ -67,3 +67,9 @@ export function exportTableJson(filenameBase: string, data: unknown, toastKey?: 
   try { return downloadText(toJson(data), safeFilename(filenameBase, 'json'), 'application/json;charset=utf-8', toastKey); }
   catch (err) { reportError(err, 'Could not serialize export data.', 'Download failed', toastKey); return false; }
 }
+/** Dispatches a structured `{ filenameBase, headers, rows, json }` table export payload as CSV or JSON. */
+export const exportTable = (
+  format: 'csv' | 'json',
+  payload: { filenameBase: string; headers: readonly string[]; rows: readonly (readonly CsvCell[])[]; json: unknown },
+  toastKey?: string,
+): boolean => (format === 'csv' ? exportTableCsv(payload.filenameBase, payload.headers, payload.rows, toastKey) : exportTableJson(payload.filenameBase, payload.json, toastKey));

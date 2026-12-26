@@ -34,7 +34,7 @@ import AddDatasetDialog from './datasets/AddDatasetDialog';
 import DatasetCard, { cardFacts, DatasetCardSkeleton } from './datasets/DatasetCard';
 import { datasetChanges, generationEnded, landed, pendingGeneration } from './datasets/changes';
 import { datasetProblem, missingError, PROBLEM_LABEL, readDataset, type ListedDataset } from './datasets/problem';
-import { cleanQuery, copyParams, createReturnMemory, emptySummaryText, focusInput, readEnum, useAnnounce, useFilterStatus, useListUrlSync } from './routeUi';
+import { cleanQuery, copyParams, createReturnMemory, emptySummaryText, focusInput, readEnum, useAddParamDialog, useAnnounce, useFilterStatus, useListUrlSync } from './routeUi';
 
 export type Format = 'all' | 'yolo' | 'coco';
 export type SortKey = 'name' | 'images' | 'boxes' | 'classes';
@@ -190,26 +190,14 @@ export default function Datasets() {
     return () => document.removeEventListener('visibilitychange', back);
   });
 
-  const addParam = computed(() => (router.route.name === 'datasets' ? router.route.query.get('add') : null));
-  const asked = (p: string | null): p is 'folder' | 'synthetic' => p === 'folder' || p === 'synthetic';
-  const first = untrack(() => addParam.get());
-  const adding = signal(asked(first));
-  const addMode = signal<'folder' | 'synthetic'>(first === 'synthetic' ? 'synthetic' : 'folder');
-  let openedFromUrl = asked(first);
-  const add = (m: 'folder' | 'synthetic', fromUrl = false) => { openedFromUrl = fromUrl; addMode.set(m); adding.set(true); };
-  effect(() => {
-    const p = addParam.get();
-    if (asked(p)) untrack(() => add(p, true));
-    else if (openedFromUrl && untrack(() => adding.get())) { openedFromUrl = false; untrack(() => adding.set(false)); }
-  });
-  effect(() => {
-    if (adding.get()) return;
-    openedFromUrl = false;
-    const q = untrack(() => router.route.query);
-    if (untrack(() => router.route.name) !== 'datasets' || untrack(() => router.location.name) !== 'datasets' || !q.has('add')) return;
-    const rest = new URLSearchParams(q);
-    rest.delete('add');
-    untrack(() => router.go(`/datasets${rest.toString() ? `?${rest}` : ''}`, { replace: true }));
+  const { open: adding, kind: addMode, show: add } = useAddParamDialog<'folder' | 'synthetic'>({
+    routeName: 'datasets', fallback: 'folder',
+    parse: (p) => (p === 'folder' || p === 'synthetic' ? p : null),
+    clear: () => {
+      const rest = new URLSearchParams(router.route.query);
+      rest.delete('add');
+      router.go(`/datasets${rest.toString() ? `?${rest}` : ''}`, { replace: true });
+    },
   });
 
   const { query, format, sort, view } = useListUrlSync({

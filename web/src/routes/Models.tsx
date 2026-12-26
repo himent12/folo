@@ -19,7 +19,7 @@ import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
 import Page from '$lib/shell/Page';
 import PhoneSections from '$lib/shell/PhoneSections';
 import { watched } from '$lib/shell/runList';
-import { exportTableCsv, exportTableJson } from '$lib/tableExport';
+import { exportTable } from '$lib/tableExport';
 import { loadThroughput, measuredLatency, measuredTraining } from '$lib/throughput';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -191,9 +191,7 @@ export default function Models() {
     const list = groups.peek();
     const total = list.reduce((a, g) => a + g.rows.length, 0);
     if (!total) return;
-    const payload = modelsExport(list, best.peek().marks, sourceName);
-    const ok = format === 'csv' ? exportTableCsv(payload.filenameBase, payload.headers, payload.rows) : exportTableJson(payload.filenameBase, payload.json);
-    if (ok) announce(`Exported ${total} ${total === 1 ? 'model' : 'models'} as ${format.toUpperCase()}.`);
+    if (exportTable(format, modelsExport(list, best.peek().marks, sourceName))) announce(`Exported ${total} ${total === 1 ? 'model' : 'models'} as ${format.toUpperCase()}.`);
   }
   const exportItems: MenuItem[] = [
     { label: 'Export CSV', icon: Download, onclick: () => exportList('csv') },

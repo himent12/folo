@@ -1,7 +1,7 @@
 // Shared bench support, dialog form lifecycle, confirm/action guards, live bench shell/loaders, query sync, and interval plot.
 import ArrowLeft from '$icons/arrow-left';
 import Target from '$icons/target';
-import { computed, css, defaults, effect, onCleanup, signal, untrack } from 'fw';
+import { computed, css, defaults, onCleanup, signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { LiveBench } from '$lib/api/liveBench';
 import { hasFeature } from '$lib/api/queue';
@@ -20,7 +20,7 @@ import Gate from '$lib/ui/Gate';
 import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
 import { labelUnavailable } from '../label/Dialogs';
-import { isEscapeBlocked, useAnnounce } from '../routeUi';
+import { isEscapeBlocked, isNotImplemented, useAddParamDialog, useAnnounce } from '../routeUi';
 import type { EntryKind } from './AddEntryDialog';
 import { along } from './charts';
 
@@ -28,7 +28,7 @@ export { isEscapeBlocked as isBenchEscapeBlocked, useAnnounce };
 
 /** True when `system` or a 501 error indicates the server lacks vision benchmarks. */
 export const cannotBench = (system: SystemInfo | undefined, error?: unknown): boolean =>
-  (error instanceof ApiError && error.status === 501 && error.code === 'not_implemented') || (!!system && !hasFeature(system, BENCH_FEATURE));
+  isNotImplemented(error) || (!!system && !hasFeature(system, BENCH_FEATURE));
 /** True when hub features or server system/error indicate vision benchmarks are unavailable. */
 export const benchUnavailable = (system: SystemInfo | undefined, error?: unknown): boolean => hub.lacks(BENCH_FEATURE) || cannotBench(system, error);
 
@@ -133,22 +133,9 @@ export function useBenchLive(benchId: () => string) {
 
 /** Syncs a benchmark page's Add Entry dialog open/kind state with `?add=model|agent|external`. */
 export function useAddQuery(clearAdd: () => void, canClose: () => boolean = () => true) {
-  const parseKind = (p: string | null): EntryKind => (p === 'agent' || p === 'external' ? p : 'model');
-  const addParam = computed(() => (router.route.name === 'benchmark' ? router.route.query.get('add') : null));
-  const first = untrack(() => addParam.get());
-  const addOpen = signal(first !== null), addKind = signal<EntryKind>(parseKind(first));
-  let openedFromUrl = first !== null;
-  function openAdd(kind: EntryKind = 'model', fromUrl = false) { openedFromUrl = fromUrl; addKind.set(kind); addOpen.set(true); }
-  effect(() => {
-    const p = addParam.get();
-    if (p !== null) untrack(() => openAdd(parseKind(p), true));
-    else if (openedFromUrl && untrack(() => addOpen.get()) && untrack(canClose)) { openedFromUrl = false; untrack(() => addOpen.set(false)); }
-  });
-  effect(() => {
-    if (addOpen.get()) return;
-    openedFromUrl = false;
-    const r = untrack(() => router.route), loc = untrack(() => router.location);
-    if (r.name === 'benchmark' && loc.name === 'benchmark' && r.query.has('add')) untrack(clearAdd);
+  const { open: addOpen, kind: addKind, show: openAdd } = useAddParamDialog<EntryKind>({
+    routeName: 'benchmark', fallback: 'model', clear: clearAdd, canClose,
+    parse: (p) => (p === null ? null : p === 'agent' || p === 'external' ? p : 'model'),
   });
   return { addOpen, addKind, openAdd };
 }

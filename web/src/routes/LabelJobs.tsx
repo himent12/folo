@@ -4,7 +4,7 @@ import Plus from '$icons/plus';
 import Search from '$icons/search';
 import Tags from '$icons/tags';
 import { computed, css, effect, For, MediaQuery, signal, untrack } from 'fw';
-import { ApiError, hub } from '$lib/api/index';
+import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { LabelJob } from '$lib/api/types';
 import { media } from '$lib/design/tokens';
@@ -31,7 +31,7 @@ import TableState from '$lib/ui/TableState';
 import { JobDialog, labelUnavailable, Unsupported } from './label/Dialogs';
 import { emptyFilterSummary, leftForLabelJob, readState, returnQuery, writeState, type LabelFilter as Filter } from './label/listState';
 import { jobStatus, runAgent } from './label/words';
-import { focusInput, useNewQuery, useSyncedList } from './routeUi';
+import { focusInput, isNotImplemented, useNewQuery, useSyncedList } from './routeUi';
 
 const COLS = 7;
 const STATUS_FILTERS: readonly [Filter, string][] = [['all', 'All'], ['active', 'Labeling'], ['failed', 'Failed'], ['idle', 'Idle']];
@@ -58,7 +58,7 @@ export default function LabelJobs() {
   const noLabel = computed(() => labelUnavailable(system.data) || saw501.get());
   const jobs = new Resource<LabelJob[] | undefined>(
     (s) => noLabel.get() ? Promise.resolve(undefined) : hub.api.labelJobs(s).catch((e) => {
-      if (e instanceof ApiError && e.status === 501 && e.code === 'not_implemented') saw501.set(true);
+      if (isNotImplemented(e)) saw501.set(true);
       throw e;
     }),
     { poll: 5000 },
