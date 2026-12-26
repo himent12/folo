@@ -295,6 +295,9 @@ export default function PresetProfile(props: {
     const r = rep.get();
     return !!r && props.preset.get() !== r.recommended;
   });
+  const showResetIou = computed(() =>
+    props.profiler.iouOverride() !== null && (props.profiler.compare.get() !== null || props.effective?.head !== 'o2o'),
+  );
 
   return (
     <div class="preset-wrap" data-preset-controls>
@@ -305,7 +308,7 @@ export default function PresetProfile(props: {
       </div>
 
       <EffectiveSummary effective={props.effective} />
-      {props.profiler.iouOverride() !== null ? (
+      {showResetIou.get() ? (
         <Button size="sm" variant="ghost" onclick={props.profiler.resetIou}>Reset to preset</Button>
       ) : hint.get() ? <p class="preset-note">{hint.get()}</p> : null}
 

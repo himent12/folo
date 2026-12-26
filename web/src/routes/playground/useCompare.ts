@@ -123,9 +123,10 @@ export function createCompareController(input: CompareControllerInput) {
 
   let reuseSwapA: string | null = null, reuseSwapB: string | null = null, lastModelBId: string | null = null, lastPrecB: BrowserPrecision | null = null;
   const infOf = (on: RunOn) => (input.inferenceFor ? input.inferenceFor(on) : DEFAULT_INFERENCE_CONFIG);
-  const presetKeyOf = (on: RunOn, inf: InferenceConfig): string => {
+  const iouOverrideFor = (isO2o: boolean) => () => (isO2o ? null : (input.iouOverride?.() ?? null));
+  const presetKeyOf = (on: RunOn, inf: InferenceConfig, isO2o: boolean): string => {
     const serverPresets = input.serverPresets ? input.serverPresets() : true;
-    return presetPlan(on, inf, serverPresets, input.engine, input.iouOverride).pKey;
+    return presetPlan(on, inf, serverPresets, input.engine, iouOverrideFor(isO2o)).pKey;
   };
   const swapKey = (id: string, s: Source, on: RunOn, infKey: string, pKey: string = DEFAULT_INFERENCE_PRESET) => `${id}|${sourceImageKey(s)}|${on}|${infKey}|${pKey}`;
 
@@ -137,6 +138,7 @@ export function createCompareController(input: CompareControllerInput) {
   });
   const modelBId = computed(() => modelB.get()?.id ?? null);
   const o2oB = computed(() => modelB.get()?.head === 'o2o');
+  const iouOverrideB = computed<number | null>(() => (o2oB.get() ? null : (input.iouOverride?.() ?? null)));
   const metaB = computed(() => input.choices().find((c) => c.model.id === modelBId.get())?.meta ?? null);
   const activeFileB = activeLocalWeightsFile(() => runOnB.get(), () => modelBId.get(), input.localWeights);
 
@@ -161,7 +163,8 @@ export function createCompareController(input: CompareControllerInput) {
     const prevKeyA = input.predSourceKeyA.peek(), prevKeyB = predBSourceKey.peek();
     const infA = untrack(() => infOf(prevRunB)), infB = untrack(() => infOf(prevRunA));
     const infKeyA = inferenceConfigKey(infA), infKeyB = inferenceConfigKey(infB);
-    const pKeyA = untrack(() => presetKeyOf(prevRunB, infA)), pKeyB = untrack(() => presetKeyOf(prevRunA, infB));
+    const prevO2oA = untrack(() => input.o2oA()), prevO2oB = o2oB.peek();
+    const pKeyA = untrack(() => presetKeyOf(prevRunB, infA, prevO2oB)), pKeyB = untrack(() => presetKeyOf(prevRunA, infB, prevO2oA));
     const canReuse = (p: Prediction | null, id: string, on: RunOn, key: string | null, infKey: string, pKey: string) =>
       !!s && !!p && p.model_id === id && (p.backend ?? 'server') === on && key === sourceImageKey(s) && inferenceMetaKey(p.inference) === infKey && predPresetKey(p) === pKey;
     if (canReuse(prevPredB, bId, prevRunB, prevKeyB, infKeyA, pKeyA)) reuseSwapA = swapKey(bId, s!, prevRunB, infKeyA, pKeyA);
@@ -174,7 +177,7 @@ export function createCompareController(input: CompareControllerInput) {
 
   const consumeReuseA = (id: string, s: Source, on: RunOn): boolean => {
     const inf = untrack(() => infOf(on));
-    const match = reuseSwapA !== null && reuseSwapA === swapKey(id, s, on, inferenceConfigKey(inf), untrack(() => presetKeyOf(on, inf)));
+    const match = reuseSwapA !== null && reuseSwapA === swapKey(id, s, on, inferenceConfigKey(inf), untrack(() => presetKeyOf(on, inf, input.o2oA())));
     reuseSwapA = null;
     return match;
   };
@@ -194,7 +197,8 @@ export function createCompareController(input: CompareControllerInput) {
     const onCompare = compare.get(), id = modelBId.get(), s = input.source.get(), on = runOnB.get(), file = activeFileB.get();
     const inf = effectiveInfB.get(), infKey = inferenceConfigKey(inf);
     const serverPresets = input.serverPresets ? input.serverPresets() : true;
-    const { iouOv, pKey } = presetPlan(on, inf, serverPresets, input.engine, input.iouOverride);
+    const isO2oB = o2oB.get();
+    const { iouOv, pKey } = presetPlan(on, inf, serverPresets, input.engine, () => iouOverrideB.get());
     const prec: BrowserPrecision = on !== 'server' && input.precisionFor ? input.precisionFor(on) : 'auto';
     void retryTickB.get();
     if (!onCompare || !id || !s) {
@@ -214,7 +218,7 @@ export function createCompareController(input: CompareControllerInput) {
     lastPrecB = on !== 'server' ? prec : null;
     dispatchPrediction({
       engine: input.engine, model: id, source: s, on, file, conf: untrack(() => input.conf.peek()), perClassConf: untrack(() => perClassConfB.get()),
-      precision: prec, inference: inf, infKey, presetKey: pKey, iouOverride: iouOv, serverPresets, precChanged, ctrl, pred: predB, predSourceKey: predBSourceKey,
+      precision: prec, inference: inf, infKey, presetKey: pKey, iouOverride: iouOv, o2o: isO2oB, serverPresets, precChanged, ctrl, pred: predB, predSourceKey: predBSourceKey,
       predicting: predictingB, error: errorB, weightsMissing: weightsMissingB, hover: hoverB, picked: pickedB,
       onSettled: () => { if (activeCtrlB === ctrl) activeCtrlB = null; },
       onSuccess: () => input.badFileB.set(null),
@@ -228,7 +232,7 @@ export function createCompareController(input: CompareControllerInput) {
     model: () => (compare.get() ? modelBId.get() : null), source: () => (compare.get() ? input.source.get() : null),
     runOn: () => runOnB.get(), precision: input.precisionFor ? () => untrack(() => input.precisionFor!(runOnB.peek())) : undefined,
     file: () => activeFileB.peek(), busy: () => predictingB.get() || !!input.isLiveStream?.() || !!input.isUnsyncedVideoPreview?.(), engine: input.engine,
-    inference: () => untrack(() => infOf(runOnB.peek())), iouOverride: input.iouOverride, serverPresets: input.serverPresets,
+    inference: () => untrack(() => infOf(runOnB.peek())), iouOverride: () => iouOverrideB.get(), o2o: () => o2oB.get(), serverPresets: input.serverPresets,
     weightsMissing: () => weightsMissingB.set(true),
   });
 

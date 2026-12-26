@@ -142,7 +142,7 @@ export async function classifyPredictError(e: unknown, on: RunOn, file: File | n
 interface PredictTarget {
   engine: BrowserEngine; model: string; source: Source; on: RunOn; file: File | null;
   precision?: BrowserPrecision; inference?: InferenceConfig; iouOverride?: number | null;
-  serverPresets?: boolean; signal: AbortSignal;
+  o2o?: boolean; serverPresets?: boolean; signal: AbortSignal;
 }
 
 /** One prediction of the Playground's image with `options`, on server or in browser WASM. */
@@ -235,12 +235,12 @@ export async function askWithFloors(r: PredictTarget & { conf: number; perClassC
   const lowMap = browser ? (r.plan ? r.plan.lowMap : loosePerClassFloor(r.perClassConf)) : undefined;
   const base = r.plan?.useAll ? ALL : FETCH;
   const reqConf = r.plan ? r.plan.fetchConf : browser ? Math.min(FETCH.conf, r.conf) : serverFetchConf(effectiveMinConf(r.conf, r.perClassConf));
-  const { preset, engineNms, iouOv, pKey } = presetPlan(r.on, r.inference ?? DEFAULT_INFERENCE_CONFIG, r.serverPresets !== false, r.engine, () => r.iouOverride ?? null);
+  const { preset, engineNms, iouOv, pKey } = presetPlan(r.on, r.inference ?? DEFAULT_INFERENCE_CONFIG, r.serverPresets !== false, r.engine, () => (r.o2o ? null : (r.iouOverride ?? null)));
   const options: { conf: number; iou?: number; max_det: number; preset?: InferencePreset } = {
     conf: reqConf,
     max_det: base.max_det,
     ...(preset !== undefined ? { preset } : {}),
-    ...(engineNms ? (iouOv != null ? { iou: iouOv } : {}) : { iou: base.iou }),
+    ...(preset !== undefined && r.o2o ? {} : engineNms ? (iouOv != null ? { iou: iouOv } : {}) : { iou: base.iou }),
   };
   const p = await ask({
     ...r, api: hub.api, options, perClassConf: lowMap,
@@ -305,7 +305,7 @@ export function askAllWhenCut(o: {
   pred: Signal<Prediction | null>; conf: () => number; perClassConf?: () => PerClassConfMap;
   model: () => string | null; source: () => Source | null; runOn: () => RunOn; precision?: () => BrowserPrecision;
   file: (model: string) => File | null; busy: () => boolean; engine: BrowserEngine; inference?: () => InferenceConfig;
-  iouOverride?: () => number | null; serverPresets?: () => boolean;
+  iouOverride?: () => number | null; o2o?: () => boolean; serverPresets?: () => boolean;
   weightsMissing: () => void; onCompleted?: (source: Source, model: string, runOn: RunOn, next: Prediction) => void;
 }): () => boolean {
   const floor = computed(() => { const p = o.pred.get(); return p ? candidateFloor(p, p.inference || complete.has(p) ? ALL.max_det : FETCH.max_det) : null; });
@@ -332,6 +332,7 @@ export function askAllWhenCut(o: {
       pred: p, plan, engine: o.engine, model: id, source: s, on, file,
       precision: on !== 'server' && o.precision ? untrack(() => o.precision!()) : undefined,
       inference, iouOverride: o.iouOverride ? untrack(() => o.iouOverride!()) : null,
+      o2o: o.o2o ? untrack(() => o.o2o!()) : false,
       serverPresets: o.serverPresets ? untrack(() => o.serverPresets!()) : true, signal: ctrl.signal,
     }).then(
       (next) => { if (ctrl.signal.aborted || o.pred.peek() !== p) return; takeBack(); o.pred.set(next); o.onCompleted?.(s, id, on, next); },
@@ -362,7 +363,7 @@ export interface SinglePredictInput {
   error: Signal<unknown>; weightsMissing: Signal<boolean>; hidden: Signal<Set<number>>; hover: Signal<Det | null>; picked: Signal<Det | null>;
   conf: Signal<number>; perClassConf?: Signal<PerClassConfMap>; engine: BrowserEngine;
   inference?: () => InferenceConfig; precision?: () => BrowserPrecision; iouOverride?: () => number | null;
-  serverPresets?: () => boolean; dropLocal: (id: string, f: File, e: unknown) => void;
+  o2o?: () => boolean; serverPresets?: () => boolean; dropLocal: (id: string, f: File, e: unknown) => void;
   isLiveStream?: () => boolean; isUnsyncedVideoPreview?: () => boolean; isBatchRunningAll?: () => boolean;
   getCachedBatchPred?: (model: string, s: Source, runOn: RunOn, inferenceKey?: string, presetKey?: string) => Prediction | null;
   wasBatchStopped?: (s: Source) => boolean;
@@ -379,7 +380,8 @@ export function useSinglePredict(o: SinglePredictInput): () => boolean {
     const id = o.modelId(), s = o.source.get(), on = o.runOn.get(), file = activeFile.get();
     const inf = o.inference ? o.inference() : DEFAULT_INFERENCE_CONFIG, infKey = inferenceConfigKey(inf);
     const serverPresets = o.serverPresets ? o.serverPresets() : true;
-    const { iouOv, pKey } = presetPlan(on, inf, serverPresets, o.engine, o.iouOverride);
+    const isO2o = o.o2o ? o.o2o() : false;
+    const { iouOv, pKey } = presetPlan(on, inf, serverPresets, o.engine, () => (isO2o ? null : (o.iouOverride?.() ?? null)));
     const prec: BrowserPrecision = on !== 'server' && o.precision ? o.precision() : 'auto';
     const retry = o.retryTick.get(), explicitRetry = retry !== lastRetry;
     lastRetry = retry;
@@ -413,7 +415,7 @@ export function useSinglePredict(o: SinglePredictInput): () => boolean {
     lastPredPrecision = on !== 'server' ? prec : null;
     dispatchPrediction({
       engine: o.engine, model: id, source: s, on, file, conf: untrack(() => o.conf.peek()), perClassConf: untrack(() => o.perClassConf?.peek()),
-      precision: prec, inference: inf, infKey, presetKey: pKey, iouOverride: iouOv, serverPresets, precChanged, ctrl, pred: o.pred, predSourceKey: o.predSourceKey,
+      precision: prec, inference: inf, infKey, presetKey: pKey, iouOverride: iouOv, o2o: isO2o, serverPresets, precChanged, ctrl, pred: o.pred, predSourceKey: o.predSourceKey,
       predicting: o.predicting, error: o.error, weightsMissing: o.weightsMissing, hover: o.hover, picked: o.picked,
       onStart: (modelChanged) => { o.onBatchBusy?.(s, true); if (modelChanged) o.hidden.set(new Set()); },
       onSettled: () => { if (activeCtrl === ctrl) activeCtrl = null; },
@@ -434,7 +436,7 @@ export function useSinglePredict(o: SinglePredictInput): () => boolean {
     precision: o.precision ? () => untrack(() => o.precision!()) : undefined, file: () => activeFile.peek(),
     busy: () => o.predicting.get() || !!o.isLiveStream?.() || !!o.isUnsyncedVideoPreview?.() || !!o.isBatchRunningAll?.(), engine: o.engine,
     inference: () => (o.inference ? untrack(() => o.inference!()) : DEFAULT_INFERENCE_CONFIG),
-    iouOverride: o.iouOverride, serverPresets: o.serverPresets,
+    iouOverride: o.iouOverride, o2o: o.o2o, serverPresets: o.serverPresets,
     weightsMissing: () => o.weightsMissing.set(true),
     onCompleted: (s, id, on, next) => o.onBatchResult?.(s, id, on, next, null, inferenceMetaKey(next.inference), predPresetKey(next)),
   });

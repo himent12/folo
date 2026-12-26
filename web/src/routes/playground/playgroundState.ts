@@ -115,8 +115,15 @@ export function scrollRowIntoView(row: HTMLTableRowElement | null, narrow: boole
   else if (row.offsetTop + row.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = row.offsetTop + row.offsetHeight - box.clientHeight;
 }
 
-export const areDefaultThresholds = (conf: number, iou: number, maxDet: number, o2o: boolean, perClassConf?: Readonly<Record<number, number>> | null): boolean =>
-  conf === DEFAULTS.conf && (o2o || iou === DEFAULTS.iou) && maxDet === DEFAULTS.maxDet && !hasPerClassConf(perClassConf);
+export const areDefaultThresholds = (
+  conf: number,
+  iou: number,
+  maxDet: number,
+  o2o: boolean,
+  perClassConf?: Readonly<Record<number, number>> | null,
+  iouOverridden = false,
+): boolean =>
+  conf === DEFAULTS.conf && (o2o || (iou === DEFAULTS.iou && !iouOverridden)) && maxDet === DEFAULTS.maxDet && !hasPerClassConf(perClassConf);
 
 export function confidenceSummary(rows: readonly { b: Pick<Det, 'score'> }[]): ConfidenceSummary | null {
   const count = rows.length;
