@@ -3,12 +3,21 @@
 
 use folo_nn::LayerNorm;
 
-use super::graph::{Graph, attrs, ints};
-use super::proto::{AttrValue, DataType};
+use super::graph::Graph;
+use super::proto::DataType;
 use crate::Result;
 use crate::model::v2::{AifiBlock, AreaAttentionBlock};
 
 impl Graph {
+    // Area attention and AIFI use different layouts but the same scaled dot-product readout.
+    fn attention_f32(&mut self, p: &str, q: &str, kt: &str, v: &str, hd: usize) -> String {
+        let scale = self.f32_init(&format!("{p}.scale"), &[], &[(hd as f64).powf(-0.5) as f32]);
+        let scores = self.op("MatMul", &format!("{p}.scores"), &[q, kt]);
+        let scaled = self.mul(&format!("{p}.scaled"), &scores, &scale);
+        let weights = self.softmax(&format!("{p}.attn_w"), &scaled, -1);
+        self.op("MatMul", &format!("{p}.attn_v"), &[&weights, v])
+    }
+
     /// Emit `AreaAttentionBlock` (P4 `A2` with `DWConv7×7` PE and zero-init LayerScale `gamma1`/`gamma2`).
     ///
     /// Uses `Reshape([0, C, A, -1])` so both static and `DynamicAxes::ALL` graphs split any valid detector
@@ -43,11 +52,7 @@ impl Graph {
         let k5 = prep_qkv("k", &k_sp, false);
         let v5 = prep_qkv("v", &v_sp, true);
 
-        let scale = self.f32_init(&format!("{p}.scale"), &[], &[(aa.head_dim() as f64).powf(-0.5) as f32]);
-        let scores = self.op("MatMul", &format!("{p}.scores"), &[&q5, &k5]);
-        let scaled = self.mul(&format!("{p}.scaled"), &scores, &scale);
-        let attn_w = self.softmax(&format!("{p}.attn_w"), &scaled, -1);
-        let o5 = self.op("MatMul", &format!("{p}.attn_v"), &[&attn_w, &v5]);
+        let o5 = self.attention_f32(p, &q5, &k5, &v5, aa.head_dim());
         let o5t = self.transpose(&format!("{p}.o_5dt"), &o5, &[0, 1, 2, 4, 3]);
         let o_acl = self.reshape(&format!("{p}.o_acl"), &o5t, &[0, a, c, -1]);
         let o_cal = self.transpose(&format!("{p}.o_cal"), &o_acl, &[0, 2, 1, 3]);
@@ -133,20 +138,10 @@ impl Graph {
     }
 
     fn layer_norm_f32(&mut self, p: &str, norm: &LayerNorm, x_f32: &str) -> Result<String> {
-        let mean = self.node(
-            "ReduceMean",
-            &format!("{p}.mean"),
-            &[x_f32],
-            attrs([("axes", ints(&[-1])), ("keepdims", AttrValue::Int(1))]),
-        );
+        let mean = self.reduce_mean(&format!("{p}.mean"), x_f32, &[-1], true);
         let diff = self.sub(&format!("{p}.diff"), x_f32, &mean);
         let sq = self.mul(&format!("{p}.sq"), &diff, &diff);
-        let var = self.node(
-            "ReduceMean",
-            &format!("{p}.var"),
-            &[&sq],
-            attrs([("axes", ints(&[-1])), ("keepdims", AttrValue::Int(1))]),
-        );
+        let var = self.reduce_mean(&format!("{p}.var"), &sq, &[-1], true);
         let eps = self.f32_init(&format!("{p}.eps"), &[], &[norm.epsilon() as f32]);
         let var_e = self.add(&format!("{p}.var_eps"), &var, &eps);
         let std = self.op("Sqrt", &format!("{p}.std"), &[&var_e]);
@@ -173,13 +168,7 @@ impl Graph {
         let t0 = self.transpose(&format!("{p}.t0"), &x_cn, &[0, 2, 1]);
 
         let h1 = self.layer_norm_f32(&format!("{p}.norm1"), &blk.norm1, &t0)?;
-        let qkv = self.linear_f32(
-            &format!("{p}.qkv"),
-            &blk.qkv,
-            &h1,
-            &format!("{p}.qkv_in"),
-            &format!("{p}.qkv_f32"),
-        )?;
+        let qkv = self.linear_f32(p, ["qkv", "qkv_in", "qkv_f32"], &blk.qkv, &h1)?;
         let [q_raw, k_raw, v_raw] = self.split_n(&format!("{p}.qkv_split"), &qkv, &[c, c, c], 2);
         let q_pe = self.add(&format!("{p}.q_pe"), &q_raw, pe);
         let k_pe = self.add(&format!("{p}.k_pe"), &k_raw, pe);
@@ -193,48 +182,26 @@ impl Graph {
         let v = to_heads("v", &v_raw);
 
         let kt = self.transpose(&format!("{p}.kt"), &k, &[0, 1, 3, 2]);
-        let scale = self.f32_init(&format!("{p}.scale"), &[], &[(blk.head_dim() as f64).powf(-0.5) as f32]);
-        let scores = self.op("MatMul", &format!("{p}.scores"), &[&q, &kt]);
-        let scaled = self.mul(&format!("{p}.scaled"), &scores, &scale);
-        let attn_w = self.softmax(&format!("{p}.attn_w"), &scaled, -1);
-        let o4 = self.op("MatMul", &format!("{p}.attn_v"), &[&attn_w, &v]);
+        let o4 = self.attention_f32(p, &q, &kt, &v, blk.head_dim());
         let o_bnhd = self.transpose(&format!("{p}.o_bnhd"), &o4, &[0, 2, 1, 3]);
         let o_bnc = self.reshape(&format!("{p}.o_bnc"), &o_bnhd, &[0, -1, c]);
 
-        let proj = self.linear_f32(
-            &format!("{p}.proj"),
-            &blk.proj,
-            &o_bnc,
-            &format!("{p}.proj_in"),
-            &format!("{p}.proj_f32"),
-        )?;
-        let g1w = self.weight(&format!("{p}.gamma1"), &blk.gamma1)?;
-        let g1f = self.cast_if_half(&format!("{p}.gamma1_f32"), &g1w, DataType::Float);
-        let g1_3d = self.reshape(&format!("{p}.gamma1_3d"), &g1f, &[1, 1, c]);
-        let sc1 = self.mul(&format!("{p}.sc1"), &proj, &g1_3d);
-        let t1 = self.add(&format!("{p}.res1"), &t0, &sc1);
+        let proj = self.linear_f32(p, ["proj", "proj_in", "proj_f32"], &blk.proj, &o_bnc)?;
+        let residual =
+            |g: &mut Graph, i: usize, gamma: &folo_core::Tensor, x: &str, delta: &str| -> Result<String> {
+                let weight = g.weight(&format!("{p}.gamma{i}"), gamma)?;
+                let gain = g.cast_if_half(&format!("{p}.gamma{i}_f32"), &weight, DataType::Float);
+                let gain = g.reshape(&format!("{p}.gamma{i}_3d"), &gain, &[1, 1, c]);
+                let scaled = g.mul(&format!("{p}.sc{i}"), delta, &gain);
+                Ok(g.add(&format!("{p}.res{i}"), x, &scaled))
+            };
+        let t1 = residual(self, 1, &blk.gamma1, &t0, &proj)?;
 
         let h2 = self.layer_norm_f32(&format!("{p}.norm2"), &blk.norm2, &t1)?;
-        let f1_pre = self.linear_f32(
-            &format!("{p}.ffn1"),
-            &blk.ffn1,
-            &h2,
-            &format!("{p}.ffn1_in"),
-            &format!("{p}.ffn1_f32"),
-        )?;
+        let f1_pre = self.linear_f32(p, ["ffn1", "ffn1_in", "ffn1_f32"], &blk.ffn1, &h2)?;
         let f1 = self.act(&format!("{p}.ffn_act"), folo_nn::Activation::Silu, &f1_pre)?;
-        let f2 = self.linear_f32(
-            &format!("{p}.ffn2"),
-            &blk.ffn2,
-            &f1,
-            &format!("{p}.ffn2_in"),
-            &format!("{p}.ffn2_f32"),
-        )?;
-        let g2w = self.weight(&format!("{p}.gamma2"), &blk.gamma2)?;
-        let g2f = self.cast_if_half(&format!("{p}.gamma2_f32"), &g2w, DataType::Float);
-        let g2_3d = self.reshape(&format!("{p}.gamma2_3d"), &g2f, &[1, 1, c]);
-        let sc2 = self.mul(&format!("{p}.sc2"), &f2, &g2_3d);
-        let t2 = self.add(&format!("{p}.res2"), &t1, &sc2);
+        let f2 = self.linear_f32(p, ["ffn2", "ffn2_in", "ffn2_f32"], &blk.ffn2, &f1)?;
+        let t2 = residual(self, 2, &blk.gamma2, &t1, &f2)?;
 
         let y_cn = self.transpose(&format!("{p}.y_cn"), &t2, &[0, 2, 1]);
         let y_f32 = self.op("Reshape", &format!("{p}.y_nchw"), &[&y_cn, &x_shape]);

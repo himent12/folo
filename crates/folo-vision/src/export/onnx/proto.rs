@@ -126,11 +126,19 @@ pub fn value_info(name: &str, elem: DataType, dims: &[Dim]) -> Msg {
 
 /// `TensorProto { dims, data_type, name, raw_data }`.
 pub fn tensor(name: &str, elem: DataType, dims: &[usize], raw: &[u8]) -> Msg {
+    let mut t = tensor_header(name, elem, dims, raw.len());
+    t.0.extend_from_slice(raw);
+    t
+}
+
+// Reserve the raw_data payload once, letting the exporter encode directly into TensorProto.
+pub(super) fn tensor_header(name: &str, elem: DataType, dims: &[usize], bytes: usize) -> Msg {
     let mut t = Msg::default();
     for &d in dims {
         t.int(1, d as i64);
     }
-    t.int(2, elem.code()).string(8, name).bytes(9, raw);
+    t.int(2, elem.code()).string(8, name).msg_header(9, bytes);
+    t.0.reserve_exact(bytes);
     t
 }
 
@@ -173,16 +181,27 @@ pub fn node(
     outputs: &[String],
     attrs: &[(String, AttrValue)],
 ) -> Msg {
+    encode_node(op, name, inputs, outputs, attrs)
+}
+
+// The graph builder can encode borrowed names directly. Keep the public String-based API above.
+pub(super) fn encode_node(
+    op: &str,
+    name: &str,
+    inputs: &[impl AsRef<str>],
+    outputs: &[String],
+    attrs: &[(impl AsRef<str>, AttrValue)],
+) -> Msg {
     let mut n = Msg::default();
     for i in inputs {
-        n.string(1, i);
+        n.string(1, i.as_ref());
     }
     for o in outputs {
         n.string(2, o);
     }
     n.string(3, name).string(4, op);
     for (k, v) in attrs {
-        n.msg(5, &attribute(k, v));
+        n.msg(5, &attribute(k.as_ref(), v));
     }
     n
 }

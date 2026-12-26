@@ -2,7 +2,8 @@
 
 use folo_nn::ConvBnAct;
 
-use super::graph::{Graph, attrs};
+use super::HeadNames;
+use super::graph::Graph;
 use super::proto::AttrValue;
 use crate::Result;
 use crate::model::blocks::{Attention, Bottleneck, C2Psa, C3k, C3k2, C3k2Block, PsaBlock, Sppf};
@@ -33,15 +34,15 @@ impl Graph {
 
     fn c3k2_after_projection(&mut self, p: &str, c: &C3k2, y: &str) -> Result<String> {
         let half = (out_channels(&c.cv1) / 2) as i64;
-        let mut parts = self.split(&format!("{p}.split"), y, &[half, half], 1);
+        let mut parts = Vec::from(self.split_n(&format!("{p}.split"), y, &[half, half], 1));
         for (i, b) in c.blocks.iter().enumerate() {
-            let (prev, q) = (parts.last().expect("two halves").clone(), format!("{p}.block{i}"));
+            let (prev, q) = (parts.last().expect("two halves"), format!("{p}.block{i}"));
             parts.push(match b {
-                C3k2Block::Bottleneck(b) => self.bottleneck(&q, b, &prev)?,
-                C3k2Block::C3k(b) => self.c3k(&q, b, &prev)?,
+                C3k2Block::Bottleneck(b) => self.bottleneck(&q, b, prev)?,
+                C3k2Block::C3k(b) => self.c3k(&q, b, prev)?,
             });
         }
-        let cat = self.concat_owned(&format!("{p}.cat"), &parts, 1);
+        let cat = self.concat(&format!("{p}.cat"), &parts, 1);
         self.conv(&format!("{p}.cv2"), &c.cv2, &cat)
     }
 
@@ -49,10 +50,9 @@ impl Graph {
         let mut ys = vec![self.conv(&format!("{p}.cv1"), &s.cv1, x)?];
         let (k, pad) = (s.k as i64, (s.k / 2) as i64);
         for i in 1..=3 {
-            let prev = ys[i - 1].clone();
-            ys.push(self.maxpool(&format!("{p}.pool{i}"), &prev, k, pad));
+            ys.push(self.maxpool(&format!("{p}.pool{i}"), &ys[i - 1], k, pad));
         }
-        let cat = self.concat_owned(&format!("{p}.cat"), &ys, 1);
+        let cat = self.concat(&format!("{p}.cat"), &ys, 1);
         self.conv(&format!("{p}.cv2"), &s.cv2, &cat)
     }
 
@@ -97,11 +97,11 @@ impl Graph {
 
     pub(super) fn upsample(&mut self, name: &str, x: &str) -> String {
         let scales = self.f32_init("const.f32.upsample_scales", &[4], &[1.0, 1.0, 2.0, 2.0]);
-        let a = attrs([
+        let a = &[
             ("mode", AttrValue::Str("nearest".into())),
             ("coordinate_transformation_mode", AttrValue::Str("asymmetric".into())),
             ("nearest_mode", AttrValue::Str("floor".into())),
-        ]);
+        ];
         self.node("Resize", name, &[x, "", &scales], a)
     }
 
@@ -179,7 +179,7 @@ impl Graph {
         m: &FoloModel,
         feats: &[String; 3],
         are_outputs: bool,
-    ) -> Result<(String, String)> {
+    ) -> Result<HeadNames> {
         let h = &m.head;
         let (r4, nc) = ((4 * h.reg_max) as i64, h.num_classes as i64);
         let (levels, root) = match (&h.o2o, m.head_mode()) {
@@ -204,8 +204,26 @@ impl Graph {
             let y = self.conv2d(&format!("{p}.out"), &cb.out, &y)?;
             classes.push(self.reshape(&format!("{p}.flat"), &y, &[0, nc, -1]));
         }
-        let names = if are_outputs { ["box_raw", "cls_raw"] } else { ["head.box_raw", "head.cls_raw"] };
-        Ok((self.concat_owned(names[0], &boxes, 2), self.concat_owned(names[1], &classes, 2)))
+        Ok(self.concat_head(are_outputs, &boxes, &classes, None))
+    }
+
+    pub(super) fn concat_head(
+        &mut self,
+        are_outputs: bool,
+        boxes: &[String],
+        classes: &[String],
+        ious: Option<&[String]>,
+    ) -> HeadNames {
+        let names = if are_outputs {
+            ["box_raw", "cls_raw", "iou_raw"]
+        } else {
+            ["head.box_raw", "head.cls_raw", "head.iou_raw"]
+        };
+        HeadNames {
+            boxes: self.concat(names[0], boxes, 2),
+            classes: self.concat(names[1], classes, 2),
+            iou: ious.map(|xs| self.concat(names[2], xs, 2)),
+        }
     }
 }
 

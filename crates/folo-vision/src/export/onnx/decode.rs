@@ -1,22 +1,19 @@
 //! `--decode` in the ONNX graph: anchor grid, DFL decode (with optional v2 `iou_out`), and `o2o` top-k.
 
-use super::graph::{Graph, attrs, ints};
+use super::graph::{Graph, ints};
 use super::proto::{AttrValue, DataType};
-use super::{DynamicAxes, OnnxOptions};
-use crate::Result;
-use crate::decode::make_anchors;
+use super::{HeadNames, OnnxOptions};
+use crate::decode::Anchors;
 use crate::model::head::LEVELS;
 
 impl Graph {
     fn anchors(
         &mut self,
-        strides: &[u32; 3],
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
+        strides: &[u32],
+        anchors: Option<&Anchors>,
         feats: &[String; 3],
     ) -> (String, String) {
-        if !axes.hw {
-            let an = make_anchors(opts.height, opts.width, strides, 0.5);
+        if let Some(an) = anchors {
             let mut pts: Vec<f32> = an.points.iter().map(|p| p[0]).collect();
             pts.extend(an.points.iter().map(|p| p[1]));
             return (
@@ -34,12 +31,7 @@ impl Graph {
             let hw = self.op("Slice", &format!("{p}.hw"), &[&shape, &two, &four]);
             let [h, w] = [2i64, 3].map(|i| {
                 let idx = self.i64_const(&[i], true);
-                self.node(
-                    "Gather",
-                    &format!("{p}.dim{i}"),
-                    &[&shape, &idx],
-                    attrs([("axis", AttrValue::Int(0))]),
-                )
+                self.node("Gather", &format!("{p}.dim{i}"), &[&shape, &idx], &[("axis", AttrValue::Int(0))])
             });
             let mut centres = |len: &str, axis: &str| {
                 let r = self.op("Range", &format!("{p}.range_{axis}"), &[&zero, len, &one]);
@@ -64,43 +56,33 @@ impl Graph {
             let n = self.op("Shape", &format!("{p}.count"), &[&gx]);
             strides_out.push(self.op("Expand", &format!("{p}.strides"), &[&sv, &n]));
         }
-        (self.concat_owned("decode.anchors", &pts, 1), self.concat_owned("decode.strides", &strides_out, 1))
+        (self.concat("decode.anchors", &pts, 1), self.concat("decode.strides", &strides_out, 1))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn decode(
         &mut self,
-        strides: &[u32; 3],
+        cfg: &crate::model::ModelConfig,
         reg_max: usize,
-        margin: u32,
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
+        anchors: Option<&Anchors>,
         feats: &[String; 3],
-        box_raw: &str,
-        cls_raw: &str,
-        iou_raw: Option<&str>,
+        head: &HeadNames,
         f32_output: bool,
-    ) -> Result<String> {
+    ) -> String {
         let half = self.is_half();
-        let box_in = self.cast_if(half, "decode.box_f32", box_raw, DataType::Float);
+        let box_in = self.cast_if(half, "decode.box_f32", &head.boxes, DataType::Float);
         let logits = self.reshape("decode.dfl_logits", &box_in, &[0, 4, reg_max as i64, -1]);
         let prob = self.softmax("decode.dfl_softmax", &logits, 2);
         let bins: Vec<f32> = (0..reg_max).map(|i| i as f32).collect();
         let proj = self.f32_init("decode.dfl_bins", &[1, 1, reg_max, 1], &bins);
         let weighted = self.mul("decode.dfl_weighted", &prob, &proj);
-        let axis = self.i64_const(&[2], false);
-        let dist = self.node(
-            "ReduceSum",
-            "decode.dfl_dist",
-            &[&weighted, &axis],
-            attrs([("keepdims", AttrValue::Int(0))]),
-        );
+        let dist = self.reduce_sum("decode.dfl_dist", &weighted, &[2], false);
         let [lt, rb] = self.split_n("decode.ltrb", &dist, &[2, 2], 1);
-        let (points, strides) = self.anchors(strides, opts, axes, feats);
+        let (points, strides) = self.anchors(&cfg.strides, anchors, feats);
         let x1y1 = self.sub("decode.x1y1_cells", &points, &lt);
         let x2y2 = self.add("decode.x2y2_cells", &points, &rb);
         let x1y1 = self.mul("decode.x1y1", &x1y1, &strides);
         let x2y2 = self.mul("decode.x2y2", &x2y2, &strides);
+        let margin = cfg.dfl_margin;
         let (x1y1, x2y2) = if margin > 0 {
             let half = self.f32_init("decode.margin.half", &[], &[0.5]);
             let zero = self.f32_init("decode.margin.zero", &[], &[0.]);
@@ -115,10 +97,10 @@ impl Graph {
         };
         let mut boxes = self.concat("decode.boxes", &[&x1y1, &x2y2], 1);
 
-        let widen = half && (iou_raw.is_some() || f32_output);
-        let cls_in = self.cast_if(widen, "decode.cls_f32", cls_raw, DataType::Float);
+        let widen = half && (head.iou.is_some() || f32_output);
+        let cls_in = self.cast_if(widen, "decode.cls_f32", &head.classes, DataType::Float);
         let mut scores = self.op("Sigmoid", "decode.scores", &[&cls_in]);
-        if let Some(iou_logits) = iou_raw {
+        if let Some(iou_logits) = &head.iou {
             let iou_in = self.cast_if(widen, "decode.iou_logits_f32", iou_logits, DataType::Float);
             let p_iou = self.op("Sigmoid", "decode.iou_scores", &[&iou_in]);
             let prod = self.mul("decode.iou_prod", &scores, &p_iou);
@@ -128,18 +110,17 @@ impl Graph {
             boxes = self.cast("decode.boxes_f16", &boxes, DataType::Float16);
             scores = self.cast_if(widen, "decode.scores_f16", &scores, DataType::Float16);
         }
-        Ok(self.concat("decode.channels", &[&boxes, &scores], 1))
+        self.concat("decode.channels", &[&boxes, &scores], 1)
     }
 
-    pub(super) fn topk(&mut self, all: &str, nc: usize, opts: &OnnxOptions, already_f32: bool) {
+    pub(super) fn topk(&mut self, all: &str, nc: usize, opts: &OnnxOptions) {
         let dets = self.transpose("e2e.anchor_major", all, &[0, 2, 1]);
-        let dets = self.cast_if(self.is_half() && !already_f32, "e2e.f32", &dets, DataType::Float);
         let [_, scores] = self.split_n("e2e.split_anchors", &dets, &[4, nc as i64], 2);
         let best = self.node(
             "ReduceMax",
             "e2e.best_score",
             &[&scores],
-            attrs([("axes", ints(&[2])), ("keepdims", AttrValue::Int(0))]),
+            &[("axes", ints(&[2])), ("keepdims", AttrValue::Int(0))],
         );
         let max_det = self.i64_const(&[opts.max_det as i64], false);
         let shape = self.op("Shape", "e2e.best_shape", &[&best]);
@@ -148,16 +129,16 @@ impl Graph {
         let k = self.op("Min", "e2e.k", &[&count, &max_det]);
 
         let top = |g: &mut Self, name: &str, x: &str| -> [String; 2] {
-            let a = attrs([
+            let a = &[
                 ("axis", AttrValue::Int(-1)),
                 ("largest", AttrValue::Int(1)),
                 ("sorted", AttrValue::Int(1)),
-            ]);
-            g.node_n("TopK", name, &[x, &k], a, 2).try_into().expect("values and indices")
+            ];
+            g.node_n("TopK", name, &[x, &k], a)
         };
         let gather = |g: &mut Self, name: &str, data: &str, idx: &str| -> String {
             let idx = g.unsqueeze(&format!("{name}.index"), idx, 2);
-            g.node("GatherND", name, &[data, &idx], attrs([("batch_dims", AttrValue::Int(1))]))
+            g.node("GatherND", name, &[data, &idx], &[("batch_dims", AttrValue::Int(1))])
         };
         let [_, anchors] = top(self, "e2e.top_anchors", &best);
         let sel = gather(self, "e2e.selected", &dets, &anchors);
