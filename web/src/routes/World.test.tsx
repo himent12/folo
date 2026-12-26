@@ -3,11 +3,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type WorldEventHandlers } from '$lib/api/client';
 import { MockApi } from '$lib/api/mock';
-import { FEATURE_WORLD_MODELS, type WorldExportResult, type WorldStepResponse } from '$lib/api/types';
+import { FEATURE_WORLD_MODELS, RL_FEATURE, type WorldExportResult, type WorldStepResponse } from '$lib/api/types';
 import {
   btn, chooseOpt, click, deferred, fireKey, openRoute, q, qa, stubDialogEnv, submitForm, teardownRoute, textOf, typeIn, until,
 } from './routeTestHarness.testing';
 import Playground from './Playground';
+import Rl from './Rl';
 import World from './World';
 import { actionKeys, keyToDiscreteAction } from './world/worldCanvas';
 
@@ -94,16 +95,28 @@ describe('World Models route (#/world)', () => {
     expect(clearRect.mock.invocationCallOrder.at(-1)).toBeGreaterThan(drawImage.mock.invocationCallOrder.at(-1)!);
   });
 
-  it('gates unsupported server, validates seeds, and renders Playground PhoneSections only with world_models', async () => {
+  it('links the Playground phone destinations in both directions and gates each feature separately', async () => {
+    const links = (t: HTMLElement) => qa<HTMLAnchorElement>('nav[aria-label="Playground sections"] a', t)
+      .map((a) => [a.hash, a.getAttribute('aria-current')]);
+    const combinations: string[][] = [[], [FEATURE_WORLD_MODELS], [RL_FEATURE], [FEATURE_WORLD_MODELS, RL_FEATURE]];
+    for (const features of combinations) {
+      const { target } = openRoute('/playground', () => <Playground />, { api: 'normal', features });
+      const expected: (string | null)[][] = features.length ? [['#/playground', 'page']] : [];
+      if (features.includes(FEATURE_WORLD_MODELS)) expected.push(['#/world', null]);
+      if (features.includes(RL_FEATURE)) expected.push(['#/rl', null]);
+      expect(links(target)).toEqual(expected);
+    }
+    const { target: world } = openRoute('/world', () => <World />, { api: 'normal', features: null });
+    await until(() => links(world).length === 3, 'world links from system capabilities');
+    expect(links(world)).toEqual([['#/playground', null], ['#/world', 'page'], ['#/rl', null]]);
+    const { target: rl } = openRoute('/rl', () => <Rl />, { api: 'normal', features: [RL_FEATURE] });
+    expect(links(rl)).toEqual([['#/playground', null], ['#/rl', 'page']]);
+  });
+
+  it('gates unsupported servers and validates seeds', async () => {
     const { target: tNo } = openRoute('/world', () => <World />, { api: 'no-world' });
     await until(() => textOf(tNo).includes('World models are not enabled on this server'), 'unsupported');
     expect(q('[role="tablist"]', tNo)).toBeNull();
-
-    const { target: tPg } = openRoute('/playground', () => <Playground />, { api: 'normal', features: [FEATURE_WORLD_MODELS] });
-    await until(() => q('nav[aria-label="Playground and world models"] a[href="#/world"]', tPg), 'phone world link');
-    const { target: tPgNo } = openRoute('/playground', () => <Playground />, { api: 'no-world', features: [] });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(q('nav[aria-label="Playground and world models"]', tPgNo)).toBeNull();
 
     const api = dialogApi();
     const reset = vi.spyOn(api, 'resetWorldSession');
