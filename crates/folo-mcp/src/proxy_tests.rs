@@ -1,5 +1,5 @@
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::Write;
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -36,12 +36,10 @@ impl Reply {
 }
 
 struct MockApi {
-    addr: SocketAddr,
-    base: String,
+    server: crate::test_support::TestHttp,
     log: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
 }
+
 impl MockApi {
     fn start(h: impl Fn(&str, usize) -> (&'static str, String) + Send + 'static) -> Self {
         Self::raw(move |req, _, idx| {
@@ -50,74 +48,28 @@ impl MockApi {
         })
     }
     fn raw(h: impl Fn(&str, &str, usize) -> Reply + Send + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (log, stop) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
-        let (recorded, done) = (Arc::clone(&log), Arc::clone(&stop));
-        let handle = std::thread::spawn(move || {
-            let mut idx = 0usize;
-            for mut s in listener.incoming().flatten() {
-                if done.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Some((req, body)) = read_req(&mut s) else { continue };
-                recorded.lock().unwrap().push(req.clone());
-                let reply = h(&req, &body, idx);
-                idx += 1;
-                let mut head = format!("HTTP/1.1 {}\r\n", reply.status);
-                for hdr in &reply.headers {
-                    head.push_str(&format!("{hdr}\r\n"));
-                }
-                head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", reply.body.len()));
-                let _ = (s.write_all(head.as_bytes()), s.write_all(&reply.body), s.flush());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let recorded = log.clone();
+        let mut idx = 0;
+        let server = crate::test_support::TestHttp::serve(None, move |s, req, _| {
+            let mut parts = req.line().split_whitespace();
+            let route = format!("{} {}", parts.next().unwrap(), parts.next().unwrap());
+            recorded.lock().unwrap().push(route.clone());
+            let reply = h(&route, &String::from_utf8_lossy(&req.body), idx);
+            idx += 1;
+            let mut head = format!("HTTP/1.1 {}\r\n", reply.status);
+            for hdr in &reply.headers {
+                head.push_str(&format!("{hdr}\r\n"));
             }
+            head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", reply.body.len()));
+            let _ = (s.write_all(head.as_bytes()), s.write_all(&reply.body), s.flush());
+            true
         });
-        Self { addr, base: format!("http://{addr}"), log, stop, handle: Some(handle) }
+        Self { server, log }
     }
     fn requests(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
-}
-impl Drop for MockApi {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.addr);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-fn read_req(s: &mut TcpStream) -> Option<(String, String)> {
-    let (mut buf, mut b) = (Vec::new(), [0u8; 1]);
-    while !buf.ends_with(b"\r\n\r\n") && matches!(s.read(&mut b), Ok(1)) {
-        buf.push(b[0]);
-    }
-    if buf.is_empty() {
-        return None;
-    }
-    let head = String::from_utf8_lossy(&buf);
-    let len = head
-        .lines()
-        .skip(1)
-        .find_map(|l| {
-            l.split_once(':')
-                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))?
-                .1
-                .trim()
-                .parse()
-                .ok()
-        })
-        .unwrap_or(0);
-    let mut raw = vec![0u8; len];
-    if len > 0 {
-        let _ = s.read_exact(&mut raw);
-    }
-    let mut parts = head.lines().next().unwrap_or("").split_whitespace();
-    Some((
-        format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or("")),
-        String::from_utf8_lossy(&raw).into_owned(),
-    ))
 }
 
 fn old_proxy() -> HttpStore {
@@ -183,7 +135,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
         }
         other => panic!("unexpected: {other}"),
     });
-    let (s, dl) = (HttpStore::new(&srv.base, None), Instant::now() + Duration::from_secs(5));
+    let (s, dl) = (HttpStore::new(&srv.server.url, None), Instant::now() + Duration::from_secs(5));
     assert!(
         s.is_mock()
             && s.has_feature(FEATURE_EXPORT_ONNX_SWITCHES).unwrap()
@@ -203,7 +155,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
         "GET /api/system" => ("200 OK", system_json(&[FEATURE_VISION_BENCH])),
         other => panic!("unexpected: {other}"),
     });
-    let ls = HttpStore::new(&legacy.base, None);
+    let ls = HttpStore::new(&legacy.server.url, None);
     assert!(ls.has_feature(FEATURE_VISION_BENCH).unwrap() && !ls.is_mock());
     assert_not_impl(
         ls.export_model("m1", onnx(OnnxSwitches { decode: true, ..Default::default() })).unwrap_err(),
@@ -219,7 +171,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
         ("GET /api/health", _) => ("200 OK", health_json(true, &[FEATURE_VISION_BENCH])),
         other => panic!("unexpected: {other:?}"),
     });
-    let fs = HttpStore::new(&flaky.base, None);
+    let fs = HttpStore::new(&flaky.server.url, None);
     assert!(!fs.is_mock() && fs.is_mock() && fs.has_feature(FEATURE_VISION_BENCH).unwrap());
     assert_eq!(flaky.requests(), ["GET /api/health", "GET /api/health"]);
 
@@ -234,7 +186,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
         }
         other => panic!("unexpected: {other}"),
     });
-    let cs = Arc::new(HttpStore::new(&conc.base, None));
+    let cs = Arc::new(HttpStore::new(&conc.server.url, None));
     let (p, c) = (Arc::clone(&cs), cs.until(Instant::now() + Duration::from_secs(5)));
     let t1 = std::thread::spawn(move || p.has_feature(FEATURE_VISION_BENCH).unwrap());
     erx.recv().unwrap();
@@ -257,7 +209,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
         ("GET /api/health", _) => ("200 OK", health_json(true, &[FEATURE_VISION_BENCH])),
         other => panic!("unexpected: {other:?}"),
     });
-    let gs = Arc::new(HttpStore::new(&race.base, None));
+    let gs = Arc::new(HttpStore::new(&race.server.url, None));
     let gp = Arc::clone(&gs);
     let t = std::thread::spawn(move || gp.has_feature("stale_feature").unwrap());
     erx.recv().unwrap();
@@ -362,7 +314,7 @@ fn capability_gating_folo2_arch_spot_resume_simd_and_multipart() {
         other => panic!("unexpected: {other}"),
     }
     });
-    let hp = HttpStore::new(&v1_srv.base, None).assume_features(vec![]);
+    let hp = HttpStore::new(&v1_srv.server.url, None).assume_features(vec![]);
     assert_eq!(
         hp.create_run_with_options(cfg, RunOptions { arch: Some("folo-s".into()), ..Default::default() })
             .unwrap()
@@ -395,7 +347,7 @@ fn capability_gating_folo2_arch_spot_resume_simd_and_multipart() {
         other => panic!("unexpected: {other}"),
     }
     });
-    let old_p = Arc::new(HttpStore::new(&old_srv.base, None));
+    let old_p = Arc::new(HttpStore::new(&old_srv.server.url, None));
     assert_eq!(old_p.model_arch("m_old_v2").unwrap(), "folo2-n");
     let home = folo_test_support::TestDir::new("mcp-old-proxy-v2");
     let mcp = crate::server::FoloMcp::new(
@@ -434,7 +386,8 @@ fn capability_gating_folo2_arch_spot_resume_simd_and_multipart() {
             other => panic!("unexpected: {other}"),
         }
         });
-        let p = HttpStore::new(&srv.base, None).assume_features(feats.iter().map(|s| (*s).into()).collect());
+        let p = HttpStore::new(&srv.server.url, None)
+            .assume_features(feats.iter().map(|s| (*s).into()).collect());
         p.resume_run("run_c1", &null_fields).unwrap();
         assert_eq!(saw.load(Ordering::SeqCst), expect_null);
         if expect_null {
@@ -467,7 +420,7 @@ fn swarm_targets_require_an_explicit_server_capability() {
         assert_eq!(serde_json::from_str::<Value>(bytes).unwrap()["compute"], body["compute"]);
         Reply::json("200 OK", run_json("run_c1", "queued", body.clone(), None))
     });
-    let p = HttpStore::new(&srv.base, None).assume_features(vec![folo_api::FEATURE_COLAB_SWARM.into()]);
+    let p = HttpStore::new(&srv.server.url, None).assume_features(vec![folo_api::FEATURE_COLAB_SWARM.into()]);
     assert_eq!(p.create_run(cfg).unwrap().config.compute.unwrap().swarm_size, 2);
 }
 
@@ -498,7 +451,7 @@ fn route_forwarding_query_encoding_and_segment_guards() {
         }
         other => panic!("unexpected: {other}"),
     });
-    let s = HttpStore::new(&srv.base, None);
+    let s = HttpStore::new(&srv.server.url, None);
     s.list_images("ds 1", &ImageQuery { offset: 2, limit: 2000, split: Some(Split::Val), class: Some(3) })
         .unwrap();
     s.list_issues(
@@ -556,7 +509,7 @@ fn legacy_predict_and_val_forward_without_capability_probe() {
         }
         other => panic!("legacy proxy call unexpectedly hit {other}"),
     });
-    let s = HttpStore::new(&srv.base, None);
+    let s = HttpStore::new(&srv.server.url, None);
     let mk_input = || PredictInput {
         model_id: "m1".into(),
         source: PredictSource::Dataset { dataset_id: "ds1".into(), image_id: "0".into() },
@@ -673,7 +626,7 @@ fn folo2_cloud_train_list_models_v2_metadata_and_estimate_resource() {
         other => panic!("unexpected: {other}"),
     });
 
-    let p = Arc::new(HttpStore::new(&srv.base, None));
+    let p = Arc::new(HttpStore::new(&srv.server.url, None));
     let home = folo_test_support::TestDir::new("mcp-folo2-cloud");
     let mcp = crate::server::FoloMcp::new(
         p.clone(),
@@ -716,7 +669,7 @@ fn folo2_cloud_train_list_models_v2_metadata_and_estimate_resource() {
     //    and gates cleanly on FEATURE_FOLO2_ARCH for older servers.
     let (cfg, opts) =
         crate::resources::estimate_config("ds_1", &[("arch".into(), "folo2-s".into())]).unwrap();
-    let store_ref = HttpStore::new(&srv.base, None);
+    let store_ref = HttpStore::new(&srv.server.url, None);
     store_ref.estimate_run_with_options(cfg.clone(), opts.clone()).unwrap();
     assert_eq!(seen_est.lock().unwrap()[0]["arch"], json!("folo2-s"));
     assert_not_impl(old_proxy().estimate_run_with_options(cfg, opts).unwrap_err());
