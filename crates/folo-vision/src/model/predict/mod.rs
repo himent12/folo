@@ -60,7 +60,9 @@ pub(super) fn single_label_block(
     best.copy_from_slice(&cl[j0..j1]);
     for row in cl.chunks_exact(a).skip(1) {
         for (m, &v) in best.iter_mut().zip(&row[j0..j1]) {
-            *m = m.max(v);
+            // The first NaN suppresses this anchor, subsequent NaNs never win.
+            // Use the same ordered comparison as the exact score pass.
+            *m = if v > *m { v } else { *m };
         }
     }
     // Precompute a conservative logit lower bound for `0 < conf < 1` so we skip `sigmoid(m)` (`exp`) for almost
@@ -92,7 +94,7 @@ pub(super) fn single_label_block(
         let (mut bc, mut bs) = (0usize, sigmoid(bl));
         for c in 1..nc {
             let v = cl[c * a + j];
-            if v.total_cmp(&(bl - 1e-3)).is_gt() {
+            if v > bl - 1e-3 {
                 let s = sigmoid(v);
                 if s > bs {
                     (bc, bl, bs) = (c, v, s);

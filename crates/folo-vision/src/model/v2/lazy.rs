@@ -195,7 +195,7 @@ impl FoloV2Model {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(ImageCandidates::merge_levels(&boxed, b, cfg.wants, cfg.want_strides, self.config.dfl_margin))
+        Ok(ImageCandidates::merge_levels(boxed, self.config.dfl_margin))
     }
 
     /// CPU candidate-first prediction when `fdr_loops == 1`: skips dense `box_delta`, `iou_out`, and
@@ -326,7 +326,7 @@ impl FoloV2Model {
                 })
                 .collect::<Result<_>>()?
         };
-        Ok(ImageCandidates::merge_levels(&boxed, b, cfg.wants, cfg.want_strides, self.config.dfl_margin))
+        Ok(ImageCandidates::merge_levels(boxed, self.config.dfl_margin))
     }
 
     #[allow(clippy::too_many_arguments)]
