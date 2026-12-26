@@ -33,7 +33,8 @@ use crate::theme::{Theme, radius, ty};
 use crate::ui::*;
 
 pub(super) use kit::{
-    ell_sm, hover_bg, hstack as row, hwrap as wrap_row, sm_tnum as tnum_sm, vstack as col, xs_tnum as tnum_xs,
+    ell_sm, hover_bg, hstack as row, hwrap as wrap_row, sm_tnum as tnum_sm, text_box, vstack as col,
+    xs_tnum as tnum_xs,
 };
 
 pub(crate) use batch::BatchView;

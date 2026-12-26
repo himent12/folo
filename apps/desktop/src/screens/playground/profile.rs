@@ -10,7 +10,9 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{between, card_box, col, hover_bg, label_med, muted_wrap, row, surface, tnum_xs, wrap_row};
+use super::{
+    between, card_box, col, hover_bg, label_med, muted_wrap, row, surface, text_box, tnum_xs, wrap_row,
+};
 use crate::api::{
     EffectiveInference, InferencePreset, InferenceProfileReport, InferenceProfileRequest, InferenceTask,
     Label, PredictInput, PresetProfileEntry,
@@ -18,7 +20,7 @@ use crate::api::{
 use crate::app::{FoloApp, set_input};
 use crate::controls::{Btn, tip};
 use crate::store::Load;
-use crate::theme::{Theme, radius, theme, ty};
+use crate::theme::{Theme, radius, size as tsize, theme, ty};
 use crate::ui::{ChildExt, LayoutExt, StyledExt, Tone, badge, flex_cell, icon, text};
 
 const QUICK_BUDGETS: [(&str, &str); 3] = [("16.7 ms", "16.7"), ("33.3 ms", "33.3"), ("100 ms", "100")];
@@ -463,7 +465,10 @@ impl FoloApp {
             let prof_unavail = self.play_profile_unavailable();
             let loading = matches!(self.play_profile.report, Load::Loading);
             let cur_budget = self.play_profile_budget.read(cx).text().trim().to_string();
-            let budget_input = self.play_profile_budget.clone();
+            let budget_input =
+                text_box(&t, self, self.play_profile_budget.clone(), true, tsize::CONTROL_MD, window, cx)
+                    .w_full()
+                    .when(self.play_profile.input_error.is_some(), |d| d.border_color(t.danger_solid));
             let action_btn = {
                 let mut u = self.kit(window, cx);
                 if loading {
