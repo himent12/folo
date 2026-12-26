@@ -459,7 +459,7 @@ impl MjpegSource {
 }
 
 impl FrameSource for MjpegSource {
-    fn next_frame(&mut self, skip: bool) -> Result<Option<RawFrame>, CliError> {
+    fn next_frame(&mut self, _pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
         let bytes = match &mut self.inner {
             MjpegInner::Multipart(parser) => match parser.next_frame_bytes()? {
                 Some(b) => b,
@@ -509,9 +509,8 @@ impl FrameSource for MjpegSource {
         let idx = self.source_frame;
         self.source_frame += 1;
         let timestamp_ms = self.started.elapsed().as_secs_f64() * 1e3;
-        let data = if skip { RawFrameData::Skipped } else { RawFrameData::Encoded(bytes) };
         Ok(Some(RawFrame {
-            data,
+            data: RawFrameData::Encoded(bytes),
             source_frame: idx,
             timestamp_ms,
             source: self.safe_url.clone(),

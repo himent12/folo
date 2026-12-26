@@ -43,11 +43,9 @@ pub(super) enum RawFrameData {
     Image(Image),
     /// Encoded image bytes (e.g. JPEG from an MJPEG part), decoded only when not skipped by `--vid-stride`.
     Encoded(Vec<u8>),
-    /// Frame was intentionally skipped because of `--vid-stride`.
-    Skipped,
 }
 
-/// One frame (or skipped slot) produced by a streaming input source.
+/// One frame produced by a streaming input source, before applying `--vid-stride`.
 pub(super) struct RawFrame {
     pub(super) data: RawFrameData,
     pub(super) source_frame: usize,
@@ -63,8 +61,8 @@ pub(super) trait FrameSource: Send + 'static {
         None
     }
 
-    /// Reads the next frame from the stream; when `skip` is true, image decoding/copying may be omitted.
-    fn next_frame(&mut self, skip: bool) -> Result<Option<RawFrame>, CliError>;
+    /// Reads one frame. RGB24 sources can overwrite `pixels`, an empty or recycled buffer from this source.
+    fn next_frame(&mut self, pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError>;
 }
 
 enum NextOutcome {
@@ -82,7 +80,7 @@ enum OpenOutcome {
 /// stdin / a live socket / `ffmpeg`, while never reading ahead past `--max-frames` and always terminating
 /// spawned video subprocesses on drop or interrupt.
 struct InterruptibleReader {
-    req_tx: Option<mpsc::SyncSender<bool>>,
+    req_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     resp_rx: Option<mpsc::Receiver<Result<Option<RawFrame>, CliError>>>,
     cancel_slot: CancelSlot,
     join: Option<std::thread::JoinHandle<()>>,
@@ -97,7 +95,7 @@ impl InterruptibleReader {
         let cancel_slot = CancelSlot::default();
         let worker_cancel = cancel_slot.clone();
         let (open_tx, open_rx) = mpsc::sync_channel::<Result<Option<f64>, CliError>>(1);
-        let (req_tx, req_rx) = mpsc::sync_channel::<bool>(0);
+        let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(0);
         let (resp_tx, resp_rx) = mpsc::sync_channel::<Result<Option<RawFrame>, CliError>>(1);
         let join = std::thread::spawn(move || {
             let mut source =
@@ -118,9 +116,9 @@ impl InterruptibleReader {
                         return;
                     }
                 };
-            while let Ok(skip) = req_rx.recv() {
+            while let Ok(pixels) = req_rx.recv() {
                 let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    source.next_frame(skip)
+                    source.next_frame(pixels)
                 })) {
                     Ok(r) => r,
                     Err(_) => Err(rt_err("internal", "stream reader thread panicked")),
@@ -174,11 +172,11 @@ impl InterruptibleReader {
         self.source_fps
     }
 
-    fn next(&self, skip: bool, stop: &AtomicBool) -> Result<NextOutcome, CliError> {
+    fn next(&self, pixels: Vec<u8>, stop: &AtomicBool) -> Result<NextOutcome, CliError> {
         if stop.load(Ordering::Relaxed) {
             return Ok(NextOutcome::Interrupted);
         }
-        if self.req_tx.as_ref().is_none_or(|tx| tx.send(skip).is_err()) {
+        if self.req_tx.as_ref().is_none_or(|tx| tx.send(pixels).is_err()) {
             return Err(rt_err("internal", "stream reader thread terminated unexpectedly"));
         }
         let Some(ref resp_rx) = self.resp_rx else {
@@ -268,6 +266,7 @@ impl BoundedTrackCounter {
 
 struct FrameMeta {
     decode_ms: f64,
+    recycle_pixels: bool,
     source_frame: usize,
     timestamp_ms: f64,
     source: String,
@@ -324,6 +323,8 @@ pub(super) fn run_stream_with_stop(
         let mut pending_reset = src_idx > 0;
         let mut imgs: Vec<Image> = Vec::with_capacity(batch_size);
         let mut metas: Vec<FrameMeta> = Vec::with_capacity(batch_size);
+        // Grow on demand to at most one batch. A reset carry-over still owns its pixels until processed.
+        let mut recycled = Vec::new();
         let mut carry_over: Option<(Image, FrameMeta)> = None;
         let mut pending_decode_err: Option<(String, usize, String)> = None;
         let mut pending_fatal_err: Option<CliError> = None;
@@ -339,7 +340,7 @@ pub(super) fn run_stream_with_stop(
 
             while imgs.len() < target_batch && !source_eof {
                 let skip = !local_source_frame.is_multiple_of(vid_stride);
-                let raw = match reader.next(skip, &stop) {
+                let raw = match reader.next(recycled.pop().unwrap_or_default(), &stop) {
                     Ok(NextOutcome::Frame(f)) => f,
                     Ok(NextOutcome::Eof) => {
                         source_eof = true;
@@ -362,10 +363,14 @@ pub(super) fn run_stream_with_stop(
                 pending_reset |= raw.reset;
 
                 if skip {
+                    if let RawFrameData::Image(img) = raw.data {
+                        recycled.push(img.data);
+                    }
                     continue;
                 }
 
                 let t_dec = Instant::now();
+                let recycle_pixels = matches!(raw.data, RawFrameData::Image(_));
                 let decoded: Result<Image, String> = match raw.data {
                     RawFrameData::Image(img) => Ok(img),
                     RawFrameData::Encoded(bytes) => {
@@ -375,7 +380,6 @@ pub(super) fn run_stream_with_stop(
                             folo_data::decode(&bytes).map_err(|e| e.to_string())
                         }
                     }
-                    RawFrameData::Skipped => unreachable!("unskipped frame must carry pixel data"),
                 };
                 let decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
 
@@ -384,6 +388,7 @@ pub(super) fn run_stream_with_stop(
                         let reset = std::mem::take(&mut pending_reset);
                         let meta = FrameMeta {
                             decode_ms,
+                            recycle_pixels,
                             source_frame: raw.source_frame,
                             timestamp_ms: raw.timestamp_ms,
                             source: raw.source,
@@ -431,6 +436,9 @@ pub(super) fn run_stream_with_stop(
                     dst.as_deref().map(|p| (p, ImageFormat::Png)),
                     video_writer.as_mut(),
                 )?;
+                if meta.recycle_pixels {
+                    recycled.push(img.data);
+                }
 
                 let (boxes_json, count, summary) =
                     format_boxes_json(&p, tracks.as_deref(), session.predictor.classes());
@@ -589,7 +597,7 @@ mod tests {
     }
 
     impl FrameSource for ScriptedSource {
-        fn next_frame(&mut self, skip: bool) -> Result<Option<RawFrame>, CliError> {
+        fn next_frame(&mut self, _pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
             if self.panic_at == Some(self.idx) {
                 panic!("simulated reader panic");
             }
@@ -609,11 +617,7 @@ mod tests {
             }
             let cur = self.idx;
             self.idx += 1;
-            let data = if skip {
-                RawFrameData::Skipped
-            } else {
-                RawFrameData::Image(Image::new(32, 32, [(cur * 40) as u8, 80, 120]))
-            };
+            let data = RawFrameData::Image(Image::new(32, 32, [(cur * 40) as u8, 80, 120]));
             Ok(Some(RawFrame {
                 data,
                 source_frame: cur,
@@ -650,6 +654,52 @@ mod tests {
             unreachable!()
         };
         (dir, args)
+    }
+
+    #[test]
+    fn recycles_skipped_and_saved_pixels_without_overwriting_a_clip_reset() {
+        struct Tagged(usize);
+        impl FrameSource for Tagged {
+            fn next_frame(&mut self, mut pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
+                let idx = self.0;
+                self.0 += 1;
+                assert!(idx <= 6, "read past --max-frames");
+                assert_eq!(pixels.is_empty(), idx < 2, "only two buffers for a batch of two");
+                // Frame 1 is skipped but resets the clip. Frame 2 uses its buffer and must stay live
+                // while we flush frame 0, so only frame 0's pixels are available for frame 3.
+                if idx == 2 {
+                    assert_eq!(pixels[0], 2);
+                } else if idx == 3 {
+                    assert_eq!(pixels[0], 1);
+                }
+                pixels.resize(32 * 32 * 3, 0);
+                pixels.fill(idx as u8 + 1);
+                Ok(Some(RawFrame {
+                    data: RawFrameData::Image(Image { width: 32, height: 32, data: pixels }),
+                    source_frame: idx,
+                    timestamp_ms: idx as f64,
+                    source: "tagged".into(),
+                    reset: idx == 1,
+                }))
+            }
+        }
+
+        let (dir, mut args) = tiny_predict_fixture("predict-stream-recycle");
+        args.batch = 2;
+        args.vid_stride = 2;
+        args.max_frames = Some(4);
+        args.reset_tags = true;
+        args.conf = 1.0;
+        args.explicit.push("conf".into());
+        let out = Out { json: false };
+        let session = setup_session(&args, super::super::LoadedTables::default(), None, out).unwrap();
+        let open: StreamOpenFn = Box::new(|_| Ok(Box::new(Tagged(0))));
+        let stop = Arc::new(AtomicBool::new(false));
+        run_stream_with_stop(session, vec![("tagged".into(), open)], &args, out, stop).unwrap();
+        for (i, value) in [1, 3, 5, 7].into_iter().enumerate() {
+            let saved = folo_data::read_image(&dir.join(format!("out/frame_{i:06}.png"))).unwrap();
+            assert_eq!(saved, Image::new(32, 32, [value; 3]));
+        }
     }
 
     #[test]

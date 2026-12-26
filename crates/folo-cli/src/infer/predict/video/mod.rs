@@ -469,7 +469,6 @@ pub(super) struct FfmpegVideoSource {
     height: u32,
     fps: f64,
     frame_bytes: usize,
-    scratch: Vec<u8>,
     stdout: Option<ChildStdout>,
     guard: ChildProcessGuard,
     source_frame: usize,
@@ -564,7 +563,6 @@ impl FfmpegVideoSource {
             height: probe.height,
             fps: probe.fps,
             frame_bytes,
-            scratch: Vec::new(),
             stdout,
             guard,
             source_frame: 0,
@@ -600,25 +598,20 @@ impl FrameSource for FfmpegVideoSource {
         Some(self.fps)
     }
 
-    fn next_frame(&mut self, skip: bool) -> Result<Option<RawFrame>, CliError> {
+    fn next_frame(&mut self, mut pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
         if self.finished {
             return Ok(None);
         }
         let Some(ref mut stdout) = self.stdout else {
             return Ok(None);
         };
-        let mut buf = if skip {
-            if self.scratch.len() != self.frame_bytes {
-                self.scratch.resize(self.frame_bytes, 0);
-            }
-            std::mem::take(&mut self.scratch)
-        } else {
-            vec![0u8; self.frame_bytes]
-        };
+        if pixels.len() != self.frame_bytes {
+            pixels = vec![0; self.frame_bytes];
+        }
 
         let mut read_total = 0usize;
         while read_total < self.frame_bytes {
-            match stdout.read(&mut buf[read_total..]) {
+            match stdout.read(&mut pixels[read_total..]) {
                 Ok(0) => break,
                 Ok(n) => read_total += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -634,9 +627,6 @@ impl FrameSource for FfmpegVideoSource {
             }
         }
         if read_total == 0 {
-            if skip {
-                self.scratch = buf;
-            }
             return self.finish_eof();
         }
         if read_total < self.frame_bytes {
@@ -667,12 +657,7 @@ impl FrameSource for FfmpegVideoSource {
         } else {
             (idx as f64 / self.fps) * 1e3
         };
-        let data = if skip {
-            self.scratch = buf;
-            RawFrameData::Skipped
-        } else {
-            RawFrameData::Image(Image { width: self.width, height: self.height, data: buf })
-        };
+        let data = RawFrameData::Image(Image { width: self.width, height: self.height, data: pixels });
         Ok(Some(RawFrame {
             data,
             source_frame: idx,
