@@ -122,6 +122,7 @@ python bench/distill/make_pseudo_dataset.py \
 `wbf_ensemble.py` uses pure Python with an automatic NumPy fast path when NumPy is installed, rejects mixed COCO/JSONL inputs and malformed boxes (non-finite coordinates/scores, out-of-range scores, inverted JSONL boxes with `x2 < x1` or `y2 < y1`, or COCO boxes with `w <= 0` / `h <= 0`), drops finite zero-area letterbox-clipped JSONL boxes (`x1 == x2` or `y1 == y2`, counted in `skipped_zero_area_boxes`) before clustering while keeping the image record and `val2017` leakage checks intact, shares the exact same WBF clustering math between COCO JSON and JSONL inputs, and writes `--output` atomically. Under `--conf-type avg`, cluster scores apply WBF's box-count correction `(sum(w_i * s_i) / num_boxes) * min(num_models, num_boxes) / sum(all_weights)`; `--conf-type box_and_model_avg` averages box scores weighted strictly by distinct participating models; `--conf-type max` computes `max(w_i * s_i) / max(all_weights)`.
 
 Run tests with `python -m unittest discover -s bench/distill -p "test_*.py" -v` (covers `pseudo_label.py`, `wbf_ensemble.py`, `wbf_jsonl.py`, `make_pseudo_dataset.py`, and `extract_vfm_dinov2.py`, no GPU or `torch` required).
+The COCO and JSONL tests use [pseudo_fixtures.py](pseudo_fixtures.py) to run the same three teachers' predictions through fusion and both dataset exporters.
 
 Run from the repository root, e.g. `python bench/distill/swap.py > swap.log` with numpy and pycocotools importable.
 The logs behind the notebook's numbers are `D:/folo-build/hill4/counsel-a-swap.log` and

@@ -76,10 +76,14 @@ def train(rows, steps=7200, batch=2048, seed=2316, center=CENTER, gain=GAIN):
     return a, b
 
 
+def _rounded(x):
+    # Both exports round to six decimal places before converting back to f32.
+    return np.float32(f"{x:.6f}")
+
+
 def literal(x):
-    # Round the fitted weights to six decimal places, then emit each f32
-    # with the shortest decimal representation that round-trips in Rust.
-    return np.format_float_positional(np.float32(f"{x:.6f}"), unique=True, trim="0")
+    # Use the shortest decimal representation that round-trips in Rust.
+    return np.format_float_positional(_rounded(x), unique=True, trim="0")
 
 
 def matrix(values):
@@ -113,6 +117,9 @@ def compress_arrays(a, heads, center=CENTER, gain=GAIN):
     }
 
 
+_VECTOR_FIELDS = ("center", "gain", "bias", "output", "linear")
+
+
 def compress(a, heads, center=CENTER, gain=GAIN, *, as_table=False):
     """Emit Rust weights: legacy 25-feature `weights.rs` constants or a `RankTable<N>` module."""
     t = compress_arrays(a, heads, center=center, gain=gain)
@@ -123,11 +130,8 @@ def compress(a, heads, center=CENTER, gain=GAIN, *, as_table=False):
 
         s = "//! IoU-aware DFL rank readout table (`RankTable<27>`). See bench/fusion/train_rank.py --with-iou.\n\n"
         s += f"#[rustfmt::skip]\npub(super) const TABLE: super::RankTable<{n_features}> = super::RankTable {{\n"
-        s += field("center", t["center"])
-        s += field("gain", t["gain"])
-        s += field("bias", t["bias"])
-        s += field("output", t["output"])
-        s += field("linear", t["linear"])
+        for name in _VECTOR_FIELDS:
+            s += field(name, t[name])
         s += f"    shift: {literal(t['shift'])},\n"
         s += "    input: [\n"
         for row in t["input"]:
@@ -135,8 +139,8 @@ def compress(a, heads, center=CENTER, gain=GAIN, *, as_table=False):
         return s + "    ],\n};\n"
 
     s = "//! Weights for the optional DFL rank readout. See bench/fusion/train_rank.py.\n\n"
-    s += vector("CENTER", t["center"]) + vector("GAIN", t["gain"])
-    s += vector("BIAS", t["bias"]) + vector("OUTPUT", t["output"]) + vector("LINEAR", t["linear"])
+    for name in _VECTOR_FIELDS:
+        s += vector(name.upper(), t[name])
     s += f"pub(super) const SHIFT: f32 = {literal(t['shift'])};\n\n"
     s += f"#[rustfmt::skip]\npub(super) const INPUT: [[f32; 12]; {n_features}] = [\n"
     for row in t["input"]:
@@ -147,19 +151,16 @@ def compress(a, heads, center=CENTER, gain=GAIN, *, as_table=False):
 def compress_json(a, heads, center=CENTER, gain=GAIN):
     """Serialize compressed readout weights as JSON (for offline analysis or custom loaders)."""
     t = compress_arrays(a, heads, center=center, gain=gain)
-    return json.dumps(
-        {
-            "num_features": len(center),
-            "center": [float(np.float32(f"{x:.6f}")) for x in t["center"]],
-            "gain": [float(np.float32(f"{x:.6f}")) for x in t["gain"]],
-            "bias": [float(np.float32(f"{x:.6f}")) for x in t["bias"]],
-            "output": [float(np.float32(f"{x:.6f}")) for x in t["output"]],
-            "linear": [float(np.float32(f"{x:.6f}")) for x in t["linear"]],
-            "shift": float(np.float32(f"{t['shift']:.6f}")),
-            "input": [[float(np.float32(f"{x:.6f}")) for x in row] for row in t["input"]],
-        },
-        indent=2,
-    ) + "\n"
+
+    def values(row):
+        return [float(_rounded(x)) for x in row]
+
+    doc = {"num_features": len(center)}
+    for name in _VECTOR_FIELDS:
+        doc[name] = values(t[name])
+    doc["shift"] = float(_rounded(t["shift"]))
+    doc["input"] = [values(row) for row in t["input"]]
+    return json.dumps(doc, indent=2) + "\n"
 
 
 def main():

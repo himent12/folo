@@ -167,7 +167,7 @@ def load_jsonl_predictions(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def write_jsonl_atomic(path: Path, records: Sequence[dict[str, Any]]) -> None:
+def write_jsonl_atomic(path: Path, records: Sequence[Any]) -> None:
     """Write newline-delimited JSON records atomically (temp file in parent + fsync + os.replace)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(

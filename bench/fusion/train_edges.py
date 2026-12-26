@@ -274,16 +274,30 @@ def quantize_model(model):
     }
 
 
+def _write_table(output, buf, q, size_label):
+    out_path = Path(output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(buf)
+    n = sum(arr.size for arr in q.values())
+    byte_count = sum(arr.nbytes for arr in q.values())
+    print(
+        "parameters",
+        n,
+        "stored bytes",
+        byte_count,
+        size_label,
+        len(buf),
+        "digest",
+        hashlib.sha256(buf).hexdigest(),
+        flush=True,
+    )
+
+
 def emit(model, output):
     q = quantize_model(model)
     lines = ["//! Fitted RGB box-edge coefficients. Regenerate via the training script.", ""]
-    n = 0
-    byte_count = 0
-
-    def a(name, x):
-        nonlocal n, byte_count
-        n += x.size
-        byte_count += x.nbytes
+    for key, x in q.items():
+        name = key.upper()
         assert np.isfinite(x).all()
         if x.ndim == 2:
             assert x.dtype == np.int8
@@ -299,66 +313,17 @@ def emit(model, output):
                 lines.append("    " + ", ".join(map(str, x[i : i + 6])) + ",")
         lines.extend(["];", ""])
 
-    a("CENTER", q["center"])
-    a("GAIN", q["gain"])
-    a("SIDE", q["side"])
-    a("SIDE_SCALE", q["side_scale"])
-    a("SIDE_BIAS", q["side_bias"])
-    a("BOX", q["box"])
-    a("BOX_SCALE", q["box_scale"])
-    a("BOX_BIAS", q["box_bias"])
-    a("OUT", q["out"])
-    a("OFFSET", q["offset"])
-    buf = "\n".join(lines).encode()
-    out_path = Path(output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(buf)
-    print(
-        "parameters",
-        n,
-        "stored bytes",
-        byte_count,
-        "source bytes",
-        len(buf),
-        "digest",
-        hashlib.sha256(buf).hexdigest(),
-        flush=True,
-    )
+    _write_table(output, "\n".join(lines).encode(), q, "source bytes")
 
 
 def emit_json(model, output):
     """Export an edge.npz checkpoint to the runtime Box-Edges v1 JSON schema (`LoadedEdgeTable`)."""
     q = quantize_model(model)
-    doc = {
-        "version": 1,
-        "center": [float(v) for v in q["center"]],
-        "gain": [float(v) for v in q["gain"]],
-        "side": [[int(v) for v in row] for row in q["side"]],
-        "side_scale": [float(v) for v in q["side_scale"]],
-        "side_bias": [float(v) for v in q["side_bias"]],
-        "box": [[int(v) for v in row] for row in q["box"]],
-        "box_scale": [float(v) for v in q["box_scale"]],
-        "box_bias": [float(v) for v in q["box_bias"]],
-        "out": [float(v) for v in q["out"]],
-        "offset": float(q["offset"][0]),
-    }
+    doc = {"version": 1}
+    for key, values in q.items():
+        doc[key] = float(values[0]) if key == "offset" else values.tolist()
     buf = (json.dumps(doc, separators=(",", ":")) + "\n").encode("utf-8")
-    out_path = Path(output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(buf)
-    n = sum(arr.size for arr in q.values())
-    byte_count = sum(arr.nbytes for arr in q.values())
-    print(
-        "parameters",
-        n,
-        "stored bytes",
-        byte_count,
-        "json bytes",
-        len(buf),
-        "digest",
-        hashlib.sha256(buf).hexdigest(),
-        flush=True,
-    )
+    _write_table(output, buf, q, "json bytes")
     return doc
 
 

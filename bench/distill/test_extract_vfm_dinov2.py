@@ -3,25 +3,17 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import pickle
 import sys
-import tempfile
 import unittest
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent)]
+from _test_support import make_temp_dir  # noqa: E402
 import extract_vfm_dinov2 as vfm  # noqa: E402
-
-
-def _make_temp_dir() -> tempfile.TemporaryDirectory[str]:
-    """Create a temporary directory honoring `FOLO_TEST_TMP` with `folo-vfm-` prefix."""
-    tmp_base = os.environ.get("FOLO_TEST_TMP") or None
-    if tmp_base:
-        Path(tmp_base).mkdir(parents=True, exist_ok=True)
-    return tempfile.TemporaryDirectory(dir=tmp_base, prefix="folo-vfm-")
 
 
 class ExtractVfmDinov2Tests(unittest.TestCase):
@@ -31,16 +23,16 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
         f0 = rng.standard_normal((grid_h, grid_w, channels)).astype(np.float32)
         f1 = np.zeros((grid_h, grid_w, channels), dtype=np.float32)  # zero edge case must stay scale > 0
 
-        with _make_temp_dir() as tmp:
+        with make_temp_dir("folo-vfm-") as tmp:
             out = Path(tmp) / "bank"
-            writer = vfm.FvfmWriter(
-                out,
+            options = dict(
                 model=vfm.DEFAULT_MODEL,
                 license_name=vfm.DEFAULT_LICENSE,
                 grid_h=grid_h,
                 grid_w=grid_w,
                 channels=channels,
             )
+            writer = vfm.FvfmWriter(out, **options)
             writer.write("000000000009.jpg", f0)
             writer.write("000000000025.jpg", f1)
             meta = writer.finish()
@@ -69,15 +61,7 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
 
             # Refuses overwriting an existing bank unless overwrite=True.
             with self.assertRaises(FileExistsError):
-                vfm.FvfmWriter(
-                    out,
-                    model=vfm.DEFAULT_MODEL,
-                    license_name=vfm.DEFAULT_LICENSE,
-                    grid_h=grid_h,
-                    grid_w=grid_w,
-                    channels=channels,
-                    overwrite=False,
-                )
+                vfm.FvfmWriter(out, overwrite=False, **options)
 
     def test_ortho_projection_is_orthonormal_and_deterministic(self) -> None:
         p1 = vfm.make_ortho_projection(64, 16, seed=42)
@@ -106,7 +90,7 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
         np.testing.assert_allclose(out[:, :, 3], 2.0 * ox[None, :] - 0.5 * oy[:, None], atol=1e-5)
 
     def test_strict_val2017_guard_and_allow_val_override(self) -> None:
-        with _make_temp_dir() as tmp:
+        with make_temp_dir("folo-vfm-") as tmp:
             root = Path(tmp)
             val_dir = root / "coco" / "val2017"
             val_dir.mkdir(parents=True)
@@ -183,7 +167,7 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
         exif = src.getexif()
         exif[274] = 3  # Orientation = Rotate 180
 
-        with _make_temp_dir() as tmp:
+        with make_temp_dir("folo-vfm-") as tmp:
             jpg_path = Path(tmp) / "rot180.jpg"
             png_path = Path(tmp) / "rot180.png"
             src.save(jpg_path, format="JPEG", quality=100, subsampling=0, exif=exif.tobytes())
@@ -199,29 +183,21 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
 
     def test_fvfm_writer_claims_output_exclusively(self) -> None:
         feat = np.ones((2, 2, 4), dtype=np.float32)
-        with _make_temp_dir() as tmp:
+        with make_temp_dir("folo-vfm-") as tmp:
             out_dir = Path(tmp) / "bank"
-            w1 = vfm.FvfmWriter(
-                out_dir,
+            options = dict(
                 model="test-model",
                 license_name="Apache-2.0",
                 grid_h=2,
                 grid_w=2,
                 channels=4,
             )
+            w1 = vfm.FvfmWriter(out_dir, **options)
             try:
                 w1.write("001.jpg", feat)
                 # Concurrent second writer targeting the same output must fail without disturbing w1.
                 with self.assertRaises(FileExistsError):
-                    vfm.FvfmWriter(
-                        out_dir,
-                        model="test-model",
-                        license_name="Apache-2.0",
-                        grid_h=2,
-                        grid_w=2,
-                        channels=4,
-                        overwrite=True,
-                    )
+                    vfm.FvfmWriter(out_dir, overwrite=True, **options)
                 w1.write("002.jpg", feat)
                 meta = w1.finish()
             except BaseException:
@@ -235,27 +211,13 @@ class ExtractVfmDinov2Tests(unittest.TestCase):
             # Aborting releases the lock (without unlinking the lock inode) and cleans up temp files,
             # allowing an immediate subsequent writer on the same output directory.
             abort_dir = Path(tmp) / "abort_bank"
-            w2 = vfm.FvfmWriter(
-                abort_dir,
-                model="test-model",
-                license_name="Apache-2.0",
-                grid_h=2,
-                grid_w=2,
-                channels=4,
-            )
+            w2 = vfm.FvfmWriter(abort_dir, **options)
             w2.write("001.jpg", feat)
             w2.abort()
             self.assertEqual(list(abort_dir.glob("*.tmp")), [])
 
             # A leftover unlocked .fvfm.lock (from abort or a killed process) must not block retries.
-            w3 = vfm.FvfmWriter(
-                abort_dir,
-                model="test-model",
-                license_name="Apache-2.0",
-                grid_h=2,
-                grid_w=2,
-                channels=4,
-            )
+            w3 = vfm.FvfmWriter(abort_dir, **options)
             w3.write("001.jpg", feat)
             meta3 = w3.finish()
             self.assertEqual(meta3["count"], 1)

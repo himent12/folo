@@ -62,6 +62,7 @@ pycocotools evaluator for pooled AP and optional breakdowns by lead time and cli
 | `sizing/` | Which single-pass input size gives the best accuracy/compute trade-off per image from RGB features? | [Single-pass sizing](../docs/notes/auto-size.md) (`sizing/fit.py`) |
 | [`distill/`](distill/README.md) | Multi-model Weighted Boxes Fusion (WBF) pseudo-labeling (`pseudo_label.py`, `wbf_ensemble.py`, `make_pseudo_dataset.py`) plus legacy teacher-swap diagnostics | [bench/distill/README.md](distill/README.md), [docs/notes/hill/r4-distill.md](../docs/notes/hill/r4-distill.md) |
 | [`_common.py`](_common.py) | Shared stdlib-only CLI, JSON, Ultralytics isolation, and COCO helpers used across `bench/` harnesses | Shared utility module |
+| [`_test_support.py`](_test_support.py) | Scratch directories under `FOLO_TEST_TMP` and subprocess helpers for distillation, fusion and LUT tests | Test helpers |
 
 `fusion/` holds the post-processing and readout fitting scripts (originating from hill-climb 3). Each script's docstring says what
 it does; the notebooks above say how they were used. `fusion/` reads the dump that
@@ -77,7 +78,7 @@ it does; the notebooks above say how they were used. `fusion/` reads the dump th
   turn off its auto-install and telemetry.
 - **`D:/` paths are the maintainers' machine** (AGENTS.md, On the maintainers' machine). Where a usage line or a
   default has one, pass your own path; where a shell script hard-codes one, the folder's README says so.
-- **Tests:** `baselines/`, `distill/`, `finetune/`, `lut/` and `parity/` have `test_*.py` files, run with
+- **Tests:** `baselines/`, `distill/`, `finetune/`, `fusion/`, `lut/` and `parity/` have `test_*.py` files, run with
   `python -m unittest discover -s bench/<folder> -p "test_*.py"`. The [Linux engine job](../docs/CI.md#rust-workspace)
   runs the baseline tests, including verification of the published timing records.
   CI also runs `parity/onnx_check.py` through `crates/folo-vision/tests/model/onnx.rs` (`rust (linux, engine)`) and

@@ -2,19 +2,15 @@
 
 import json
 import math
-import os
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
 
 FUSION_DIR = Path(__file__).resolve().parent
-if str(FUSION_DIR) not in sys.path:
-    sys.path.insert(0, str(FUSION_DIR))
-
+sys.path[:0] = [str(FUSION_DIR), str(FUSION_DIR.parent)]
+from _test_support import make_temp_dir, run_script  # noqa: E402
 import train_edges  # noqa: E402
 
 EXPECTED_KEYS = {
@@ -34,13 +30,6 @@ FEATURES = 136
 SIDE_HIDDEN = 48
 BOX_INPUT = 144
 BOX_HIDDEN = 24
-
-
-def make_temp_dir(prefix: str) -> tempfile.TemporaryDirectory:
-    tmp_root = os.environ.get("FOLO_TEST_TMP") or None
-    if tmp_root:
-        Path(tmp_root).mkdir(parents=True, exist_ok=True)
-    return tempfile.TemporaryDirectory(prefix=prefix, dir=tmp_root)
 
 
 def write_synthetic_npz(path: Path, seed: int = 19) -> None:
@@ -128,32 +117,19 @@ class TrainEdgesJsonTest(unittest.TestCase):
             write_synthetic_npz(npz, seed=41)
             state = dict(np.load(npz))
 
-            bad_zero_col = dict(state)
-            W_zero = bad_zero_col["arr_0"].copy()
-            W_zero[:, 0] = 0.0
-            bad_zero_col["arr_0"] = W_zero
-            p_zero = root / "zero_col.npz"
-            np.savez(p_zero, **bad_zero_col)
-            with self.assertRaises(ValueError):
-                train_edges.emit_json(p_zero, root / "zero.json")
-
-            bad_gain = dict(state)
-            g = bad_gain["gain"].copy()
-            g[3] = 0.0
-            bad_gain["gain"] = g
-            p_gain = root / "zero_gain.npz"
-            np.savez(p_gain, **bad_gain)
-            with self.assertRaises(ValueError):
-                train_edges.emit_json(p_gain, root / "zero_gain.json")
-
-            bad_nan = dict(state)
-            f = bad_nan["arr_5"].copy()
-            f[0] = np.nan
-            bad_nan["arr_5"] = f
-            p_nan = root / "nan.npz"
-            np.savez(p_nan, **bad_nan)
-            with self.assertRaises(ValueError):
-                train_edges.emit_json(p_nan, root / "nan.json")
+            for name, key, index, value in [
+                ("zero_col", "arr_0", (slice(None), 0), 0.0),
+                ("zero_gain", "gain", 3, 0.0),
+                ("nan", "arr_5", 0, np.nan),
+            ]:
+                with self.subTest(name=name):
+                    bad = dict(state)
+                    bad[key] = state[key].copy()
+                    bad[key][index] = value
+                    path = root / f"{name}.npz"
+                    np.savez(path, **bad)
+                    with self.assertRaises(ValueError):
+                        train_edges.emit_json(path, root / f"{name}.json")
 
     def test_cli_export_and_cpu_fit_json_and_default_weights_rs(self) -> None:
         with make_temp_dir("folo-train-edges-cli-") as tmp:
@@ -161,26 +137,18 @@ class TrainEdgesJsonTest(unittest.TestCase):
             npz = root / "edge.npz"
             write_synthetic_npz(npz, seed=53)
 
+            def run_edges(*args):
+                proc = run_script(FUSION_DIR / "train_edges.py", *args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
             # Default `export` still writes `weights.rs` for backward compatibility.
-            proc_rs = subprocess.run(
-                [sys.executable, str(FUSION_DIR / "train_edges.py"), "export", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc_rs.returncode, 0, proc_rs.stderr)
+            run_edges("export", str(root))
             rs_text = (root / "weights.rs").read_text(encoding="utf-8")
             self.assertIn("pub(super) static SIDE: [[i8; 48]; 136]", rs_text)
             self.assertIn("pub(super) static BOX: [[i8; 24]; 144]", rs_text)
 
             # `export --json` writes `<dir>/edges.json`.
-            proc_json = subprocess.run(
-                [sys.executable, str(FUSION_DIR / "train_edges.py"), "export", "--json", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
+            run_edges("export", "--json", str(root))
             doc_default = json.loads((root / "edges.json").read_text(encoding="utf-8"))
             assert_matches_loaded_edge_table_schema(self, doc_default)
 
@@ -189,13 +157,7 @@ class TrainEdgesJsonTest(unittest.TestCase):
                 (["--output", str(root / "nested" / "custom.json")], root / "nested" / "custom.json"),
                 (["--json", "--output", str(root / "custom.dat")], root / "custom.dat"),
             ]:
-                proc = subprocess.run(
-                    [sys.executable, str(FUSION_DIR / "train_edges.py"), "export", *extra, str(root)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
+                run_edges("export", *extra, str(root))
                 doc = json.loads(out_path.read_text(encoding="utf-8"))
                 self.assertEqual(doc, doc_default)
 
@@ -216,28 +178,20 @@ class TrainEdgesJsonTest(unittest.TestCase):
             rows.tofile(fit_dir / "edges.f32")
 
             fit_out = fit_dir / "folo2_edges.json"
-            proc_fit = subprocess.run(
-                [
-                    sys.executable,
-                    str(FUSION_DIR / "train_edges.py"),
-                    "fit",
-                    "--cpu",
-                    "--steps",
-                    "2",
-                    "--stop-step",
-                    "2",
-                    "--batch",
-                    "8",
-                    "--json",
-                    "--output",
-                    str(fit_out),
-                    str(fit_dir),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+            run_edges(
+                "fit",
+                "--cpu",
+                "--steps",
+                "2",
+                "--stop-step",
+                "2",
+                "--batch",
+                "8",
+                "--json",
+                "--output",
+                str(fit_out),
+                str(fit_dir),
             )
-            self.assertEqual(proc_fit.returncode, 0, proc_fit.stderr)
             doc_fit = json.loads(fit_out.read_text(encoding="utf-8"))
             assert_matches_loaded_edge_table_schema(self, doc_fit)
 

@@ -7,56 +7,20 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import os
 from pathlib import Path
 import random
-import subprocess
 import sys
-import tempfile
 import unittest
 
 DISTILL_DIR = Path(__file__).resolve().parent
-if str(DISTILL_DIR) not in sys.path:
-    sys.path.insert(0, str(DISTILL_DIR))
-
-import make_pseudo_dataset as mpd  # noqa: E402
+sys.path[:0] = [str(DISTILL_DIR), str(DISTILL_DIR.parent)]
+from _test_support import run_script  # noqa: E402
 import pseudo_label as pl  # noqa: E402
 import wbf_ensemble as wbf  # noqa: E402
 import wbf_jsonl  # noqa: E402
-
-
-def _write_json(path: Path, obj: object) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj), encoding="utf-8")
-    return path
-
-
-def _write_jsonl(path: Path, records: list[dict[str, object]]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = "\n".join(json.dumps(r) for r in records) + ("\n" if records else "")
-    path.write_text(text, encoding="utf-8")
-    return path
-
-
-def _write_dummy_jpg(path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"\xff\xd8\xff\xd9")
-    return path
-
-
-def _pred_rec(
-    file_path: str,
-    boxes: list[dict[str, object]],
-    *,
-    width: int = 640,
-    height: int = 480,
-) -> dict[str, object]:
-    return {
-        "event": "prediction",
-        "file": file_path,
-        "image": {"width": width, "height": height},
-        "boxes": boxes,
-    }
+from pseudo_fixtures import (  # noqa: E402
+    WbfCase, _pred_rec, _write_dummy_jpg, _write_json, _write_jsonl, teacher_detections,
+)
 
 
 class TestPseudoLabelFlags(unittest.TestCase):
@@ -65,11 +29,10 @@ class TestPseudoLabelFlags(unittest.TestCase):
             "--model", "folo2-l.folo",
             "--source", "unlabeled2017",
             "--out-jsonl", "preds.jsonl",
-            "--dry-run",
         ]
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = pl.main(base_argv)
+            rc = pl.main([*base_argv, "--dry-run"])
         self.assertEqual(rc, 0)
         doc = json.loads(buf.getvalue())
         self.assertEqual(set(doc.keys()), {"command"})
@@ -77,14 +40,7 @@ class TestPseudoLabelFlags(unittest.TestCase):
         self.assertNotIn("--edge-max-area-frac", doc["command"])
 
         # Forward --rank-table with default --score dfl-rank
-        args_rt = pl.parse_args(
-            [
-                "--model", "folo2-l.folo",
-                "--source", "unlabeled2017",
-                "--out-jsonl", "preds.jsonl",
-                "--rank-table", "tables/rank_27.json",
-            ]
-        )
+        args_rt = pl.parse_args([*base_argv, "--rank-table", "tables/rank_27.json"])
         cmd_rt = pl.build_predict_command(args_rt)
         idx_rt = cmd_rt.index("--rank-table")
         self.assertEqual(cmd_rt[idx_rt + 1], str(Path("tables/rank_27.json")))
@@ -93,9 +49,7 @@ class TestPseudoLabelFlags(unittest.TestCase):
         for frac_str in ("0.25", "1.0"):
             args_edge = pl.parse_args(
                 [
-                    "--model", "folo2-l.folo",
-                    "--source", "unlabeled2017",
-                    "--out-jsonl", "preds.jsonl",
+                    *base_argv,
                     "--refine-edges",
                     "--edge-max-area-frac", frac_str,
                     "--rank-table", "rank.json",
@@ -108,13 +62,16 @@ class TestPseudoLabelFlags(unittest.TestCase):
             self.assertIn("--rank-table", cmd_edge)
 
     def test_rank_table_and_edge_max_area_frac_validation_errors(self) -> None:
+        base_argv = [
+            "--model", "m.folo",
+            "--source", "imgs",
+            "--out-jsonl", "o.jsonl",
+        ]
         # --rank-table requires --score dfl-rank
         for bad_score in ("none", "elc", "dfl-cgr", "dfl-loop"):
             args = pl.parse_args(
                 [
-                    "--model", "m.folo",
-                    "--source", "imgs",
-                    "--out-jsonl", "o.jsonl",
+                    *base_argv,
                     "--score", bad_score,
                     "--rank-table", "rank.json",
                 ]
@@ -123,20 +80,12 @@ class TestPseudoLabelFlags(unittest.TestCase):
                 pl.build_predict_command(args)
 
         # CLI subprocess exits cleanly with non-zero code on validation mismatch
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(DISTILL_DIR / "pseudo_label.py"),
-                "--model", "m.folo",
-                "--source", "imgs",
-                "--out-jsonl", "o.jsonl",
-                "--score", "none",
-                "--rank-table", "rank.json",
-                "--dry-run",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+        proc = run_script(
+            DISTILL_DIR / "pseudo_label.py",
+            *base_argv,
+            "--score", "none",
+            "--rank-table", "rank.json",
+            "--dry-run",
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("--rank-table requires --score dfl-rank", proc.stderr)
@@ -144,26 +93,17 @@ class TestPseudoLabelFlags(unittest.TestCase):
         # Empty --rank-table rejected
         with self.assertRaises(SystemExit):
             with contextlib.redirect_stderr(io.StringIO()):
-                pl.parse_args(["--model", "m.folo", "--source", "imgs", "--out-jsonl", "o.jsonl", "--rank-table", ""])
+                pl.parse_args([*base_argv, "--rank-table", ""])
 
         # --edge-max-area-frac requires --refine-edges
-        args_no_edges = pl.parse_args(
-            [
-                "--model", "m.folo",
-                "--source", "imgs",
-                "--out-jsonl", "o.jsonl",
-                "--edge-max-area-frac", "0.25",
-            ]
-        )
+        args_no_edges = pl.parse_args([*base_argv, "--edge-max-area-frac", "0.25"])
         with self.assertRaisesRegex(ValueError, "--edge-max-area-frac requires --refine-edges"):
             pl.build_predict_command(args_no_edges)
 
         # --edge-max-area-frac conflicts with --pyramid-sizes
         args_pyr = pl.parse_args(
             [
-                "--model", "m.folo",
-                "--source", "imgs",
-                "--out-jsonl", "o.jsonl",
+                *base_argv,
                 "--refine-edges",
                 "--pyramid-sizes", "576,640,832,1152",
                 "--edge-max-area-frac", "0.25",
@@ -174,28 +114,15 @@ class TestPseudoLabelFlags(unittest.TestCase):
 
         # Out-of-range / non-finite --edge-max-area-frac values
         for bad_frac in (0.0, -0.1, 1.0001, float("nan"), float("inf"), float("-inf"), True):
-            args_bad = pl.parse_args(
-                ["--model", "m.folo", "--source", "imgs", "--out-jsonl", "o.jsonl", "--refine-edges"]
-            )
+            args_bad = pl.parse_args([*base_argv, "--refine-edges"])
             args_bad.edge_max_area_frac = bad_frac
             with self.subTest(bad_frac=bad_frac):
                 with self.assertRaisesRegex(ValueError, "--edge-max-area-frac must be finite"):
                     pl.build_predict_command(args_bad)
 
 
-class TestWbfJsonl(unittest.TestCase):
-    def setUp(self) -> None:
-        tmp_base = os.environ.get("FOLO_TEST_TMP") or None
-        if tmp_base:
-            Path(tmp_base).mkdir(parents=True, exist_ok=True)
-        self._tmp = tempfile.TemporaryDirectory(dir=tmp_base, prefix="folo-wbf-jsonl-")
-        self.root = Path(self._tmp.name)
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
-
-    def _backends(self) -> list[bool]:
-        return [False, True] if wbf._np is not None else [False]
+class TestWbfJsonl(WbfCase):
+    prefix = "folo-wbf-jsonl-"
 
     def test_format_auto_detection_explicit_modes_and_mixed_rejection(self) -> None:
         coco_p = _write_json(
@@ -318,8 +245,7 @@ class TestWbfJsonl(unittest.TestCase):
         for use_numpy in backends:
             for conf_type in wbf.CONF_TYPES:
                 for min_models in (1, 2):
-                    coco_fused, coco_sum = wbf.fuse_detections(
-                        coco_models,
+                    options = dict(
                         weights=weights,
                         iou_thr=0.55,
                         skip_box_thr=0.05,
@@ -327,15 +253,8 @@ class TestWbfJsonl(unittest.TestCase):
                         min_models=min_models,
                         use_numpy=use_numpy,
                     )
-                    jsonl_fused, jsonl_sum = wbf.fuse_jsonl_records(
-                        jsonl_models,
-                        weights=weights,
-                        iou_thr=0.55,
-                        skip_box_thr=0.05,
-                        conf_type=conf_type,
-                        min_models=min_models,
-                        use_numpy=use_numpy,
-                    )
+                    coco_fused, coco_sum = wbf.fuse_detections(coco_models, **options)
+                    jsonl_fused, jsonl_sum = wbf.fuse_jsonl_records(jsonl_models, **options)
                     self.assertEqual(coco_sum["format"], "coco")
                     self.assertEqual(jsonl_sum["format"], "jsonl")
                     self.assertEqual(coco_sum["backend"], jsonl_sum["backend"])
@@ -626,28 +545,16 @@ class TestWbfJsonl(unittest.TestCase):
         )
         out_fail = self.root / "should_not_exist.jsonl"
 
-        # Fail closed on each validation reference without creating output
-        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
-            wbf.fuse_files([m0_path, m1_path], out_fail, val_annotations=val_ann)
-        self.assertFalse(out_fail.exists())
-
-        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
-            wbf.fuse_files([m0_path, m1_path], out_fail, val_images_dir=val_dir)
-        self.assertFalse(out_fail.exists())
-
-        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
-            wbf.fuse_files([m0_path, m1_path], out_fail, forbidden_ids_path=forb_txt)
-        self.assertFalse(out_fail.exists())
+        self._check_leakage(
+            [m0_path, m1_path], out_fail,
+            val_annotations=val_ann, val_images_dir=val_dir, forbidden_ids_path=forb_txt,
+        )
 
         # Path containing val2017 component caught across teachers even when only teacher 1 has it
         vp0 = _write_jsonl(self.root / "vp0.jsonl", [_pred_rec("/unlabeled/000000000333.jpg", [box_ok])])
         vp1 = _write_jsonl(self.root / "vp1.jsonl", [_pred_rec("/coco/val2017/000000000333.jpg", [box_ok])])
         with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
             wbf.fuse_files([vp0, vp1], out_fail, val_annotations=val_ann)
-
-        # --exclude-val without guard fails closed
-        with self.assertRaisesRegex(ValueError, "--exclude-val requires"):
-            wbf.fuse_files([m0_path, m1_path], out_fail, exclude_val=True)
 
         # Opt-in --exclude-val drops all 5 leaked images and atomically replaces existing output
         out_clean = self.root / "clean.jsonl"
@@ -671,146 +578,43 @@ class TestWbfJsonl(unittest.TestCase):
         self.assertEqual(leftovers, [])
 
     def test_end_to_end_cli_jsonl_wbf_to_make_pseudo_dataset_soft_scores(self) -> None:
-        cats = [
-            {"id": 1, "name": "person", "supercategory": "person"},
-            {"id": 3, "name": "car", "supercategory": "vehicle"},
-        ]
-        train_dir = self.root / "train2017"
-        _write_dummy_jpg(train_dir / "000000000001.jpg")
-        train_ann = _write_json(
-            self.root / "instances_train2017.json",
-            {
-                "categories": cats,
-                "images": [{"id": 1, "file_name": "000000000001.jpg", "width": 320, "height": 240}],
-                "annotations": [
-                    {
-                        "id": 1, "image_id": 1, "category_id": 1,
-                        "bbox": [20.0, 20.0, 60.0, 80.0], "area": 4800.0, "iscrowd": 0,
-                    }
-                ],
-            },
-        )
-        val_ann = _write_json(
-            self.root / "instances_val2017.json",
-            {
-                "categories": cats,
-                "images": [{"id": 999, "file_name": "000000000999.jpg", "width": 320, "height": 240}],
-                "annotations": [],
-            },
-        )
-        unlab_dir = self.root / "unlabeled2017"
-        _write_dummy_jpg(unlab_dir / "000000000500.jpg")
-        _write_dummy_jpg(unlab_dir / "000000000501.jpg")
+        inputs = []
+        classes = {1: (0, "person"), 3: (1, "car")}
+        for node, (name, detections) in enumerate(teacher_detections().items()):
+            mount = f"/mnt/node{node}/unlabeled2017"
+            # Image 501 only has a detection from teacher 0. Keep both empty predictions.
+            boxes = {500: [], 501: []}
+            for det in detections:
+                cls, label = classes[det["category_id"]]
+                x, y, w, h = det["bbox"]
+                boxes[det["image_id"]].append({
+                    "class": cls,
+                    "name": label,
+                    "x1": x,
+                    "y1": y,
+                    "x2": x + w,
+                    "y2": y + h,
+                    "score": det["score"],
+                })
+            records = [
+                _pred_rec(f"{mount}/{img:012d}.jpg", preds, width=320, height=240)
+                for img, preds in boxes.items()
+            ]
+            if node == 0:
+                records.append({
+                    "event": "error",
+                    "file": f"{mount}/corrupt.jpg",
+                    "error": {"code": "image_decode_failed"},
+                })
+            records.append({"event": "done", "images": 2, "failed": int(node == 0), "boxes": len(detections)})
+            inputs.append(_write_jsonl(self.root / f"{name}.jsonl", records))
 
-        # 3 teachers running on different mount prefixes of unlabeled2017:
-        # - 500.jpg: 3-teacher consensus person + 2-teacher consensus car + 1-teacher hallucination
-        # - 501.jpg: 1-teacher hallucination only -> dropped by --min-models 2 -> preserved as empty record
-        t_x = _write_jsonl(
-            self.root / "folo2_x.jsonl",
-            [
-                _pred_rec(
-                    "/mnt/node0/unlabeled2017/000000000500.jpg",
-                    [
-                        {"class": 0, "name": "person", "x1": 40.0, "y1": 20.0, "x2": 120.0, "y2": 140.0, "score": 0.92},
-                        {"class": 1, "name": "car", "x1": 180.0, "y1": 100.0, "x2": 270.0, "y2": 160.0, "score": 0.85},
-                    ],
-                    width=320,
-                    height=240,
-                ),
-                _pred_rec(
-                    "/mnt/node0/unlabeled2017/000000000501.jpg",
-                    [{"class": 0, "name": "person", "x1": 10.0, "y1": 10.0, "x2": 60.0, "y2": 60.0, "score": 0.88}],
-                    width=320,
-                    height=240,
-                ),
-                {"event": "error", "file": "/mnt/node0/unlabeled2017/corrupt.jpg", "error": {"code": "image_decode_failed"}},
-                {"event": "done", "images": 2, "failed": 1, "boxes": 3},
-            ],
-        )
-        t_l = _write_jsonl(
-            self.root / "folo2_l.jsonl",
-            [
-                _pred_rec(
-                    "/mnt/node1/unlabeled2017/000000000500.jpg",
-                    [
-                        {"class": 0, "name": "person", "x1": 44.0, "y1": 22.0, "x2": 124.0, "y2": 142.0, "score": 0.88},
-                        {"class": 1, "name": "car", "x1": 184.0, "y1": 98.0, "x2": 274.0, "y2": 158.0, "score": 0.78},
-                    ],
-                    width=320,
-                    height=240,
-                ),
-                _pred_rec("/mnt/node1/unlabeled2017/000000000501.jpg", [], width=320, height=240),
-                {"event": "done", "images": 2, "failed": 0, "boxes": 2},
-            ],
-        )
-        t_s = _write_jsonl(
-            self.root / "folo2_s.jsonl",
-            [
-                _pred_rec(
-                    "/mnt/node2/unlabeled2017/000000000500.jpg",
-                    [
-                        {"class": 0, "name": "person", "x1": 42.0, "y1": 24.0, "x2": 122.0, "y2": 144.0, "score": 0.80},
-                        {"class": 0, "name": "person", "x1": 250.0, "y1": 10.0, "x2": 290.0, "y2": 50.0, "score": 0.70},
-                    ],
-                    width=320,
-                    height=240,
-                ),
-                _pred_rec("/mnt/node2/unlabeled2017/000000000501.jpg", [], width=320, height=240),
-                {"event": "done", "images": 2, "failed": 0, "boxes": 2},
-            ],
-        )
-
-        fused_dir = self.root / "fused_jsonl"
-        fused_jsonl = fused_dir / "unlabeled2017_wbf.jsonl"
-        stdout_buf = io.StringIO()
-        with contextlib.redirect_stdout(stdout_buf):
-            rc = wbf.main(
-                [
-                    "--inputs", str(t_x), str(t_l), str(t_s),
-                    "--weights", "1.5,1.2,1.0",
-                    "--iou-thr", "0.55",
-                    "--skip-box-thr", "0.05",
-                    "--conf-type", "avg",
-                    "--min-models", "2",
-                    "--val-annotations", str(val_ann),
-                    "--output", str(fused_jsonl),
-                ]
-            )
-        self.assertEqual(rc, 0)
-        wbf_summary = json.loads(stdout_buf.getvalue())
-        self.assertEqual(wbf_summary["format"], "jsonl")
-        self.assertEqual(wbf_summary["fused_boxes"], 2)
-        self.assertEqual(wbf_summary["dropped_min_models"], 2)
-        self.assertEqual(wbf_summary["images"], 2)
-        self.assertEqual(wbf_summary["images_with_boxes"], 1)
-        self.assertEqual(wbf_summary["empty_images"], 1)
-        self.assertEqual([p.name for p in fused_dir.iterdir()], ["unlabeled2017_wbf.jsonl"])
-
-        # Feed directly into make_pseudo_dataset.build_dataset(..., soft_scores=True) — YOLO format!
-        yolo_out = self.root / "pseudo_yolo"
-        yolo_summary = mpd.build_dataset(
-            predictions=[fused_jsonl],
-            output_dir=yolo_out,
-            fmt="yolo",
-            min_conf=0.50,
-            soft_scores=True,
-            unlabeled_dir=unlab_dir,
-            train_annotations=train_ann,
-            train_images_dir=train_dir,
-            val_annotations=val_ann,
-            link_mode="copy",
-        )
-        self.assertEqual(yolo_summary["real_images"], 1)
-        self.assertEqual(yolo_summary["pseudo_images"], 1)
-        self.assertEqual(yolo_summary["pseudo_boxes"], 2)
-        self.assertEqual(yolo_summary["dropped_empty"], 1)
-        self.assertEqual(yolo_summary["val_overlap_found"], 0)
-        self.assertTrue((yolo_out / "data.yaml").is_file())
-        yolo_lines = (yolo_out / "labels/train/000000000500.txt").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(yolo_lines), 2)
-        for line in yolo_lines:
-            self.assertEqual(len(line.split()), 5)
-        self.assertFalse((yolo_out / "labels/train/000000000501.txt").exists())
+        output = self.root / "fused_jsonl" / "unlabeled2017_wbf.jsonl"
+        summary, coco_doc, yolo_out = self._check_round_trip(inputs, output)
+        self.assertEqual(summary["format"], "jsonl")
+        self.assertEqual(summary["images"], 2)
+        self.assertEqual(summary["images_with_boxes"], 1)
+        self.assertEqual(summary["empty_images"], 1)
 
         sidecar_rows = [
             json.loads(line)
@@ -821,26 +625,6 @@ class TestWbfJsonl(unittest.TestCase):
         self.assertEqual(len(sidecar_rows[1]["scores"]), 2)
         self.assertTrue(all(0.50 <= s <= 1.0 for s in sidecar_rows[1]["scores"]))
 
-        # Also verify COCO format export with soft_scores=True
-        coco_out = self.root / "pseudo_coco"
-        coco_summary = mpd.build_dataset(
-            predictions=[fused_jsonl],
-            output_dir=coco_out,
-            fmt="coco",
-            min_conf=0.50,
-            soft_scores=True,
-            unlabeled_dir=unlab_dir,
-            train_annotations=train_ann,
-            train_images_dir=train_dir,
-            val_annotations=val_ann,
-            link_mode="copy",
-        )
-        self.assertEqual(coco_summary["real_images"], 1)
-        self.assertEqual(coco_summary["pseudo_images"], 1)
-        self.assertEqual(coco_summary["pseudo_boxes"], 2)
-        self.assertEqual(coco_summary["dropped_empty"], 1)
-        coco_doc = json.loads((coco_out / "annotations/instances_train.json").read_text(encoding="utf-8"))
-        self.assertEqual({im["id"] for im in coco_doc["images"]}, {1, 500})
         pseudo_anns = [a for a in coco_doc["annotations"] if a["is_pseudo"]]
         self.assertEqual(len(pseudo_anns), 2)
         self.assertTrue(all("score" in a and 0.50 <= a["score"] <= 1.0 for a in pseudo_anns))
@@ -856,18 +640,12 @@ class TestWbfJsonl(unittest.TestCase):
             [_pred_rec("/b/000000000001.jpg", [{"class": 0, "x1": 12.0, "y1": 12.0, "x2": 52.0, "y2": 52.0, "score": 0.0}])],
         )
         sub_out = self.root / "sub_fused.jsonl"
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(DISTILL_DIR / "wbf_ensemble.py"),
-                "--inputs", str(j0), str(j1),
-                "--weights", "3.0,1.0",
-                "--skip-box-thr", "0.0",
-                "--output", str(sub_out),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+        proc = run_script(
+            DISTILL_DIR / "wbf_ensemble.py",
+            "--inputs", str(j0), str(j1),
+            "--weights", "3.0,1.0",
+            "--skip-box-thr", "0.0",
+            "--output", str(sub_out),
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         sub_sum = json.loads(proc.stdout)
@@ -889,16 +667,10 @@ class TestWbfJsonl(unittest.TestCase):
 
         # 3) Mixed COCO + JSONL fails non-zero in CLI subprocess
         coco_p = _write_json(self.root / "sub_coco.json", [])
-        bad_proc = subprocess.run(
-            [
-                sys.executable,
-                str(DISTILL_DIR / "wbf_ensemble.py"),
-                "--inputs", str(j0), str(coco_p),
-                "--output", str(self.root / "should_fail.jsonl"),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+        bad_proc = run_script(
+            DISTILL_DIR / "wbf_ensemble.py",
+            "--inputs", str(j0), str(coco_p),
+            "--output", str(self.root / "should_fail.jsonl"),
         )
         self.assertNotEqual(bad_proc.returncode, 0)
         self.assertIn("Mixed input formats", bad_proc.stderr)
