@@ -93,7 +93,7 @@ export function installShortcuts(h: ShortcutHandlers): () => void {
   };
 
   const onkeydown = (e: KeyboardEvent) => {
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+    if (!e.isComposing && (e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
       if (document.querySelector('dialog[open]:not(.palette):not(.shortcuts)')) return;
       clearChord(); e.preventDefault();
       return void h.palette();

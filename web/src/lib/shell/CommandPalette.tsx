@@ -188,6 +188,7 @@ export default function CommandPalette(props: CommandPaletteProps) {
   }
 
   function onkeydown(e: KeyboardEvent) {
+    if (e.isComposing) return;
     const all = flat.peek(), to = (n: number) => { keyboardNav = true; selected.set(all[n]?.id ?? null); };
     if (e.key === 'ArrowDown' || (e.key === 'n' && e.ctrlKey)) (e.preventDefault(), to(all.length ? (index.peek() + 1) % all.length : 0));
     else if (e.key === 'ArrowUp' || (e.key === 'p' && e.ctrlKey)) (e.preventDefault(), to(all.length ? (index.peek() - 1 + all.length) % all.length : 0));
