@@ -121,7 +121,8 @@ export function pathsOf(visible: Series[], curve: 'linear' | 'monotone', width: 
       return { s, d: '', a: '', b: band(zipped) ?? '' };
     }
     const pts = downsample(s.points, buckets);
-    return { s, d: ln(pts) ?? '', a: s.area ? (ar(pts) ?? '') : '', b: '' };
+    const sampled = curve === 'linear' && pts !== s.points ? pts : undefined;
+    return { s, d: ln(pts) ?? '', a: s.area ? (ar(pts) ?? '') : '', b: '', sampled };
   });
 }
 
@@ -289,6 +290,7 @@ export function endRadius(id: string, endDots: boolean, receding: boolean, highl
 export function placedEndsOf(
   showEnds: boolean, visible: Series[], x: Scale, yTo: Scale, textWidth: (t: string) => number,
   highlight: string | null, margin: Margin, width: number, height: number, placeEnds: ReturnType<typeof memoPlaceEndLabels>,
+  linearPaths?: ReturnType<typeof pathsOf>,
 ) {
   if (!showEnds) return [];
   const points = visible
@@ -298,7 +300,11 @@ export function placedEndsOf(
       return p && Number.isFinite(py) ? [{ id: s.id, label, x: x(p.x), y: py, curve, w: textWidth(label) }] : [];
     })
     .sort((a, b) => Number(b.id === highlight) - Number(a.id === highlight) || a.x - b.x);
-  const curves = visible.map((s) => s.points.flatMap((p) => { const py = Number.isFinite(p.y) ? yTo(p.y) : NaN; return Number.isFinite(py) ? [{ x: x(p.x), y: py }] : []; }));
+  // A linear stroke follows exactly the sampled segments. Only those can collide with a label.
+  const curves = visible.map((s, i) => (linearPaths?.[i]?.sampled ?? s.points).flatMap((p) => {
+    const py = Number.isFinite(p.y) ? yTo(p.y) : NaN;
+    return Number.isFinite(py) ? [{ x: x(p.x), y: py }] : [];
+  }));
   return placeEnds(points, curves, { x0: margin.left, y0: margin.top, x1: width - 2, y1: height - margin.bottom }, 2, width - margin.right, { gap: LABEL_GAP, lead: LEAD });
 }
 

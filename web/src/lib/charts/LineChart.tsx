@@ -100,7 +100,11 @@ export default function LineChart(props: LineChartProps) {
 
   const pathsOf = memoPathsOf(), placeEnds = memoPlaceEndLabels();
   const paths = computed(() => pathsOf(visible.get(), p.curve, width.get(), margin.get(), p.height, x.get(), y.get(), p.yLog));
-  const placedEnds = computed(() => placedEndsOf(showEnds.get(), visible.get(), x.get(), yTo.get(), textWidth, p.highlight, margin.get(), width.get(), p.height, placeEnds));
+  const placedEnds = computed(() => placedEndsOf(
+    showEnds.get(), visible.get(), x.get(), yTo.get(), textWidth, p.highlight, margin.get(), width.get(), p.height, placeEnds,
+    // Series and plot width above track sampling changes. Don't relayout on each eased y frame.
+    showEnds.get() && p.curve === 'linear' ? paths.peek() : undefined,
+  ));
   const endR = (id: string) => endRadius(id, p.endDots, receding.get(), p.highlight, visible.get(), merges.get());
   const ends = computed(() => endsOf(visible.get(), placedEnds.get(), y.get(), receding.get(), p.highlight, endR));
   const mark = computed(() => markOf(p.xMark, xExtent.get(), x.get(), width.get(), margin.get()));

@@ -7,7 +7,7 @@ import { gChord } from '$lib/shell/shortcuts';
 import { memoPathsOf, pathsOf, seriesSummary, type Series } from './lineAxes';
 import { createTestScope, firePointer, makeRect, pressKey as sendKey, pressKeyAsync as sendKeyAsync, tapAt, withBlocker } from '../../../framework/testing';
 
-const placed = vi.hoisted(() => ({ n: 0 }));
+const placed = vi.hoisted(() => ({ n: 0, vertices: 0 }));
 vi.mock('./endLabels', async (load) => {
   const real = await load<typeof import('./endLabels')>();
   return {
@@ -16,6 +16,7 @@ vi.mock('./endLabels', async (load) => {
       const place = real.memoPlaceEndLabels();
       let last: unknown;
       return (...args: Parameters<typeof real.placeEndLabels>) => {
+        placed.vertices = args[1].reduce((n, curve) => n + curve.length, 0);
         const out = place(...args);
         if (out !== last) placed.n++;
         last = out;
@@ -79,6 +80,30 @@ describe('LineChart keyboard and touch', () => {
 });
 
 describe('LineChart pick, ticks, annotations, end labels, marks, and perf', () => {
+  it('checks loss labels against the drawn vertices while inspecting every step across live appends', () => {
+    const points = pts((x) => 1 + x / 10_000, 10_000);
+    const loss = (rev: number) => [{ id: 'loss', label: 'loss', color: 'red', points, rev }];
+    const series = signal(loss(1));
+    const { target, svg } = env.mountChart(() => (
+      <LineChart label="loss" series={series.get()} endLabels xDomain={[0, 12_000]} yDomain={[0, 3]} valueFormat={(y) => y.toFixed(4)} />
+    ), { width: 720 });
+    const vertices = () => target.querySelector('.line')!.getAttribute('d')!.match(/[ML]/g)!.length;
+    expect(vertices()).toBeLessThan(1_000);
+    expect(placed.vertices).toBe(vertices());
+    sendKey(svg, 'Home');
+    sendKey(svg, 'ArrowRight');
+    expect(target.querySelector('.legend .val')!.textContent).toBe('1.0001');
+    const end = () => target.querySelector('.end-label')!.getAttribute('y');
+    const before = end();
+    points.push({ x: 10_000, y: 2.5 });
+    series.set(loss(2)); flushSync();
+    expect(placed.vertices).toBe(vertices());
+    expect(end()).not.toBe(before);
+    expect(target.querySelector('.legend .val')!.textContent).toBe('1.0001');
+    sendKey(svg, 'End');
+    expect(target.querySelector('.legend .val')!.textContent).toBe('2.5000');
+  });
+
   it('picks pickable lines, formats linear/log ticks & colliding annotations, and renders end labels, markers, and compositor beats', () => {
     const flat = (id: string, y: number) => ({ id, label: id, color: 'grey', context: true, points: [0, 5, 10].map((x) => ({ x, y })) });
     const picks: string[] = [];
