@@ -5,20 +5,16 @@ mod parser;
 mod tests;
 
 use std::io::{ErrorKind, Read};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ureq::ResponseExt;
 
 use crate::bench::rt_err;
 use crate::output::CliError;
 
-use super::stream::{FrameSource, RawFrame, RawFrameData};
+use super::stream::{FrameSource, RawFrame, RawFrameData, frame_byte_limit, stream_timeout};
 use parser::MjpegParser;
 
-/// Default connect and per-read timeout for live HTTP/MJPEG streams (15 seconds).
-pub(super) const DEFAULT_STREAM_TIMEOUT_MS: u64 = 15_000;
-/// Optional environment variable overriding the HTTP/MJPEG connect & read timeout in milliseconds.
-pub(super) const STREAM_TIMEOUT_ENV: &str = "FOLO_STREAM_TIMEOUT_MS";
 /// Default maximum size of a single MJPEG frame payload (32 MiB).
 pub(super) const DEFAULT_MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Optional environment variable overriding the maximum MJPEG frame payload size in bytes.
@@ -353,23 +349,6 @@ pub(super) fn parse_content_type(raw: &str) -> Result<HttpStreamKind, String> {
     }
 }
 
-fn stream_timeout() -> Duration {
-    let ms = std::env::var(STREAM_TIMEOUT_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_STREAM_TIMEOUT_MS);
-    Duration::from_millis(ms)
-}
-
-fn max_frame_bytes() -> usize {
-    std::env::var(MAX_FRAME_BYTES_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_MAX_FRAME_BYTES)
-}
-
 enum MjpegInner {
     Multipart(MjpegParser<Box<dyn Read + Send>>),
     SingleImage { reader: Option<Box<dyn Read + Send>>, max_frame_bytes: usize },
@@ -404,7 +383,7 @@ impl MjpegSource {
     pub(super) fn connect_http(url: &str) -> Result<HttpConnect, CliError> {
         let safe_url = redact_url(url);
         let timeout = stream_timeout();
-        let max_bytes = max_frame_bytes();
+        let max_bytes = frame_byte_limit(MAX_FRAME_BYTES_ENV, DEFAULT_MAX_FRAME_BYTES);
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .user_agent(format!("folo/{}", env!("CARGO_PKG_VERSION")))

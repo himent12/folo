@@ -1,5 +1,5 @@
-//! Calibrated per-class F1 threshold persistence (`folo val --save-thresholds`) and loading
-//! (`folo predict --thresholds`).
+//! Inference calibration files and table reporting, including per-class F1 threshold persistence
+//! (`folo val --save-thresholds`) and loading (`folo predict --thresholds`).
 
 use std::path::Path;
 
@@ -11,13 +11,83 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
-use crate::output::{CliError, ExitCode};
+use crate::output::{CliError, ExitCode, record_path};
 
 use super::{class_name, ensure_parent, write_atomic};
 
 const MAX_THRESHOLDS_BYTES: u64 = 4 * 1024 * 1024;
 const SAVE_HINT: &str = "pass a JSON file path, e.g. --save-thresholds thresholds.json";
 const LOAD_HINT: &str = "pass a JSON file saved by `folo val --save-thresholds <path>`";
+
+const MAX_RANK_TABLE_BYTES: u64 = 4 * 1024 * 1024;
+const RANK_TABLE_HINT: &str =
+    "pass a 25- or 27-feature DFL-Rank JSON table emitted by `bench/fusion/train_rank.py`";
+const MAX_EDGE_TABLE_BYTES: u64 = 1024 * 1024;
+const EDGE_TABLE_HINT: &str =
+    "pass a Box-Edges v1 JSON table emitted by `bench/fusion/train_edges.py --json`";
+
+/// Bounded JSON inputs to inference. Thresholds have their own recovery hints.
+pub(super) enum InputFile<'a> {
+    Rank(&'a str),
+    Edge(&'a str),
+    Thresholds,
+}
+
+impl InputFile<'_> {
+    /// Validate the supplied path before opening it and return its display name.
+    pub(super) fn check(self, path: &Path) -> Result<String, CliError> {
+        let (flag, hint, limit) = match self {
+            Self::Rank(_) => ("--rank-table", RANK_TABLE_HINT, MAX_RANK_TABLE_BYTES),
+            Self::Edge(_) => ("--edge-table", EDGE_TABLE_HINT, MAX_EDGE_TABLE_BYTES),
+            Self::Thresholds => ("--thresholds", LOAD_HINT, MAX_THRESHOLDS_BYTES),
+        };
+        if path.as_os_str().is_empty() {
+            return Err(usage_err(format!("{flag} file path must not be empty")).hint(hint));
+        }
+        let shown = json::path(path);
+        let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                let missing = match self {
+                    Self::Thresholds => "generate one with `folo val --model <weights> --data <dataset> --save-thresholds <path>`",
+                    _ => hint,
+                };
+                not_found_err("path_not_found", format!("{flag} {shown} does not exist")).hint(missing)
+            }
+            _ => io_err(format!("cannot read {shown}: {e}")),
+        })?;
+        if !meta.is_file() {
+            return Err(usage_err(format!("{flag} {shown} is not a file")).hint(hint));
+        }
+        if meta.len() > limit {
+            let msg = format!("{flag} {shown} is too large ({} bytes, max {limit})", meta.len());
+            return Err(match self {
+                Self::Thresholds => bad_cfg(msg, hint),
+                Self::Rank(command) | Self::Edge(command) => super::invalid_config(command, msg),
+            });
+        }
+        Ok(shown)
+    }
+}
+
+/// Emit only the active tables, using the exact values resolved for the checkpoint.
+pub(super) fn report_tables(
+    record: &mut Value,
+    resolved: &ResolvedInference,
+    rank_path: Option<&Path>,
+    edge_path: Option<&Path>,
+) {
+    if let (Some(path), Some(table)) = (rank_path, resolved.rank_table.as_deref()) {
+        record["rank_table"] = json!(record_path(path));
+        record["rank_table_features"] = json!(table.num_features());
+    }
+    if let Some(max_frac) = resolved.edge_max_area_frac {
+        record["edge_max_area_frac"] = json!(max_frac);
+    }
+    if let (Some(path), Some(table)) = (edge_path, resolved.edge_table.as_deref()) {
+        record["edge_table"] = json!(record_path(path));
+        record["edge_table_fingerprint"] = json!(table.fingerprint());
+    }
+}
 
 fn path_identity(path: &Path) -> String {
     let resolved = crate::dataset::canonical_target(path).unwrap_or_else(|| path.to_path_buf());
@@ -156,35 +226,13 @@ pub(super) fn save_thresholds(
 }
 
 pub(super) fn load_thresholds(path: &Path) -> Result<LoadedThresholds, CliError> {
-    if path.as_os_str().is_empty() {
-        return Err(usage_err("--thresholds file path must not be empty").hint(LOAD_HINT));
-    }
-    let shown = json::path(path);
-    let read_err = |e: std::io::Error| io_err(format!("cannot read {shown}: {e}"));
-    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            not_found_err("path_not_found", format!("--thresholds {shown} does not exist")).hint(
-                "generate one with `folo val --model <weights> --data <dataset> --save-thresholds <path>`",
-            )
-        }
-        _ => read_err(e),
-    })?;
-    if !meta.is_file() {
-        return Err(usage_err(format!("--thresholds {shown} is not a file")).hint(LOAD_HINT));
-    }
-    if meta.len() > MAX_THRESHOLDS_BYTES {
-        return Err(bad_cfg(
-            format!("--thresholds {shown} is too large ({} bytes, max {MAX_THRESHOLDS_BYTES})", meta.len()),
-            LOAD_HINT,
-        ));
-    }
-    let bytes = std::fs::read(path).map_err(read_err)?;
-    let raw: Value = serde_json::from_slice(&bytes).map_err(|e| {
+    let shown = InputFile::Thresholds.check(path)?;
+    let bytes = std::fs::read(path).map_err(|e| io_err(format!("cannot read {shown}: {e}")))?;
+    let invalid_json = |e: serde_json::Error| {
         bad_cfg(format!("--thresholds {shown} is not valid ThresholdCalibration JSON: {e}"), LOAD_HINT)
-    })?;
-    let cal: ThresholdCalibration = serde_json::from_value(raw.clone()).map_err(|e| {
-        bad_cfg(format!("--thresholds {shown} is not valid ThresholdCalibration JSON: {e}"), LOAD_HINT)
-    })?;
+    };
+    let raw: Value = serde_json::from_slice(&bytes).map_err(invalid_json)?;
+    let cal = serde_json::from_value::<ThresholdCalibration>(raw.clone()).map_err(invalid_json)?;
     cal.validate().map_err(|e| {
         bad_cfg(format!("--thresholds {shown}: {e}"), "regenerate with `folo val --save-thresholds <path>`")
     })?;

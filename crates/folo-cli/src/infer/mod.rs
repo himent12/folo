@@ -26,13 +26,13 @@ use folo_api::json;
 use folo_data::{Dataset, Split};
 use folo_nn::io::ModelFile;
 use folo_vision::predict::f16_unavailable;
-use folo_vision::preset::{FAST_IOU, MultiViewMode, PresetOverrides, resolve_inference};
+use folo_vision::preset::{FAST_IOU, MultiViewMode, PresetOverrides, ResolvedInference, resolve_inference};
 use folo_vision::train::{can_place, resolve_device};
 use folo_vision::val::{ValConfig, check_config_detector, val_metrics, validate_detector};
 use folo_vision::{Detector, Precision};
 use serde_json::json;
 
-use crate::bench::{io_err, not_found_err, rt_err, usage_err};
+use crate::bench::{rt_err, usage_err};
 use crate::cli::{InferRuntimeArgs, PrecisionArg, ScoreArg, ValArgs, bounds};
 use crate::engine::{engine_error, open_dataset_splits};
 use crate::output::{CliError, ExitCode, Out, record_path};
@@ -283,13 +283,6 @@ pub(super) fn check_iou_args(command: &str, iou_alpha: f32, iou_rank_blend: f32)
     Ok(())
 }
 
-const MAX_RANK_TABLE_BYTES: u64 = 4 * 1024 * 1024;
-const RANK_TABLE_HINT: &str =
-    "pass a 25- or 27-feature DFL-Rank JSON table emitted by `bench/fusion/train_rank.py`";
-const MAX_EDGE_TABLE_BYTES: u64 = 1024 * 1024;
-const EDGE_TABLE_HINT: &str =
-    "pass a Box-Edges v1 JSON table emitted by `bench/fusion/train_edges.py --json`";
-
 pub(super) fn check_edge_max_area_frac(command: &str, frac: Option<f32>) -> Result<(), CliError> {
     if let Some(v) = frac
         && !bounds::EDGE_MAX_AREA_FRAC.contains_f64(f64::from(v))
@@ -308,26 +301,7 @@ pub(super) fn load_edge_table(
     if !refine_edges {
         return Err(invalid_config(command, "--edge-table requires --refine-edges"));
     }
-    if path.as_os_str().is_empty() {
-        return Err(usage_err("--edge-table file path must not be empty").hint(EDGE_TABLE_HINT));
-    }
-    let shown = json::path(path);
-    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            not_found_err("path_not_found", format!("--edge-table {shown} does not exist"))
-                .hint(EDGE_TABLE_HINT)
-        }
-        _ => io_err(format!("cannot read {shown}: {e}")),
-    })?;
-    if !meta.is_file() {
-        return Err(usage_err(format!("--edge-table {shown} is not a file")).hint(EDGE_TABLE_HINT));
-    }
-    if meta.len() > MAX_EDGE_TABLE_BYTES {
-        return Err(invalid_config(
-            command,
-            format!("--edge-table {shown} is too large ({} bytes, max {MAX_EDGE_TABLE_BYTES})", meta.len()),
-        ));
-    }
+    let shown = thresholds::InputFile::Edge(command).check(path)?;
     let table = folo_vision::LoadedEdgeTable::from_json_file(path)
         .map_err(|e| invalid_config(command, format!("--edge-table {shown}: {e}")))?;
     Ok(Some(Arc::new(table)))
@@ -351,26 +325,7 @@ pub(super) fn load_rank_table(
             ),
         ));
     }
-    if path.as_os_str().is_empty() {
-        return Err(usage_err("--rank-table file path must not be empty").hint(RANK_TABLE_HINT));
-    }
-    let shown = json::path(path);
-    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            not_found_err("path_not_found", format!("--rank-table {shown} does not exist"))
-                .hint(RANK_TABLE_HINT)
-        }
-        _ => io_err(format!("cannot read {shown}: {e}")),
-    })?;
-    if !meta.is_file() {
-        return Err(usage_err(format!("--rank-table {shown} is not a file")).hint(RANK_TABLE_HINT));
-    }
-    if meta.len() > MAX_RANK_TABLE_BYTES {
-        return Err(invalid_config(
-            command,
-            format!("--rank-table {shown} is too large ({} bytes, max {MAX_RANK_TABLE_BYTES})", meta.len()),
-        ));
-    }
+    let shown = thresholds::InputFile::Rank(command).check(path)?;
     let table = folo_vision::LoadedRankTable::from_file(path)
         .map_err(|e| invalid_config(command, format!("--rank-table {shown}: {e}")))?;
     if table.is_iou_aware() && iou_alpha > 0.0 {
@@ -395,6 +350,18 @@ pub(super) fn check_infer_args(
     check_unit(command, "--conf", conf)?;
     check_unit(command, "--iou", iou)?;
     check_pos(command, "--max-det", u64::from(max_det))?;
+    check_imgsz(command, imgsz, imgsz_bounds)?;
+    if let Some(b) = batch {
+        check_pos(command, "--batch", u64::from(b))?;
+    }
+    Ok(())
+}
+
+fn check_imgsz(
+    command: &str,
+    imgsz: Option<u32>,
+    imgsz_bounds: bounds::NumericBounds,
+) -> Result<(), CliError> {
     if let Some(s) = imgsz
         && !imgsz_bounds.contains_u64(u64::from(s))
     {
@@ -405,9 +372,6 @@ pub(super) fn check_infer_args(
             _ => format!("--imgsz must be a positive multiple of 32, got {s}"),
         };
         return Err(invalid_config(command, msg));
-    }
-    if let Some(b) = batch {
-        check_pos(command, "--batch", u64::from(b))?;
     }
     Ok(())
 }
@@ -439,6 +403,126 @@ fn pyramid_sizes(
         return Err(invalid_config(command, "--adaptive-pyramid requires the fourth size to be the largest"));
     }
     Ok(Some(sides))
+}
+
+/// View flags after checking the sizes. Tiling and scale TTA are prediction-only fallbacks.
+#[derive(Clone, Copy)]
+struct Views {
+    auto_size: bool,
+    fit_area: bool,
+    paired: Option<u32>,
+    pyramid: Option<[u32; 4]>,
+    refine_pyramid: bool,
+    adaptive_pyramid: bool,
+    adaptive_pair: bool,
+    tta_hflip: bool,
+}
+
+#[derive(Default)]
+struct ViewCounts {
+    canvases: folo_vision::val::CanvasCounts,
+    fourth: usize,
+    chosen: [usize; 3],
+}
+
+impl Views {
+    fn mode(&self, fallback: MultiViewMode) -> MultiViewMode {
+        if self.pyramid.is_some() {
+            MultiViewMode::Pyramid
+        } else if self.paired.is_some() {
+            MultiViewMode::Paired
+        } else {
+            fallback
+        }
+    }
+
+    fn shape(&self, mut shape: String, rect: bool) -> String {
+        if self.auto_size {
+            shape.push_str(" auto-size");
+        } else if self.fit_area {
+            shape.push_str(" fit-area");
+        } else if rect {
+            shape.push_str(" rect");
+        } else if let Some(side) = self.paired {
+            shape.push_str(&format!(" paired {side}"));
+        } else if let Some(sides) = self.pyramid {
+            shape.push_str(&format!(" pyramid {sides:?}"));
+        }
+        if self.tta_hflip {
+            shape.push_str(" tta-hflip");
+        }
+        shape
+    }
+
+    fn override_size(&self, model: &Detector) -> Result<Option<u32>, folo_vision::Error> {
+        if self.auto_size { model.max_auto_size().map(Some) } else { Ok(self.pyramid.map(|s| s[0])) }
+    }
+
+    fn report(
+        &self,
+        out: Option<Out>,
+        record: &mut serde_json::Value,
+        counts: &ViewCounts,
+        resolved: &ResolvedInference,
+    ) {
+        let validation = resolved.task == folo_api::InferenceTask::Val;
+        let imgsz = resolved.imgsz;
+        if self.auto_size {
+            if validation {
+                record["imgsz"] = serde_json::Value::Null;
+            }
+            report_auto_size(out, record, &counts.canvases);
+        } else if self.fit_area {
+            record["fit_area"] = json!(true);
+            if let Some(out) = out {
+                out.human(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
+            }
+        } else if validation && resolved.rect {
+            record["rect"] = json!(true);
+            if let Some(out) = out {
+                out.human("trimmed padding for batches with matching canvas sizes");
+            }
+        }
+        if resolved.refine_edges {
+            record["refine_edges"] = json!(true);
+            if let Some(out) = out {
+                out.human("refined box edges from RGB pixels");
+            }
+        } else if let Some(side) = self.paired {
+            record["paired_imgsz"] = json!(side);
+            if let Some(out) = out {
+                out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
+            }
+        } else if let Some(sides) = self.pyramid {
+            report_pyramid(
+                out,
+                record,
+                sides,
+                self.refine_pyramid,
+                self.adaptive_pyramid.then_some(counts.fourth),
+                self.adaptive_pair.then_some(counts.chosen),
+            );
+        }
+        if self.tta_hflip {
+            record["tta_hflip"] = json!(true);
+            let note = if self.pyramid.is_some() {
+                if self.adaptive_pair {
+                    "horizontal-flip TTA enabled (4 views: adaptive 2 scales × 2 flips)"
+                } else if self.adaptive_pyramid {
+                    "horizontal-flip TTA enabled (6–8 views: adaptive 3–4 scales × 2 flips)"
+                } else {
+                    "horizontal-flip TTA enabled (8 views: 4 scales × 2 flips)"
+                }
+            } else if self.paired.is_some() {
+                "horizontal-flip TTA enabled (4 views: 2 scales × 2 flips)"
+            } else {
+                "horizontal-flip TTA enabled (2 views: original + mirrored)"
+            };
+            if let Some(out) = out {
+                out.human(note);
+            }
+        }
+    }
 }
 
 fn report_pyramid(
@@ -549,36 +633,19 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     if resolved_model != args.model {
         thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
     }
-    let mut shape = format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head);
-    if args.auto_size {
-        shape.push_str(" auto-size");
-    } else if args.fit_area {
-        shape.push_str(" fit-area");
-    } else if args.rect {
-        shape.push_str(" rect");
-    } else if let Some(side) = args.paired_imgsz {
-        shape.push_str(&format!(" paired {side}"));
-    } else if let Some(sides) = pyramid {
-        shape.push_str(&format!(" pyramid {sides:?}"));
-    }
-    if args.tta_hflip {
-        shape.push_str(" tta-hflip");
-    }
+    let views = Views {
+        auto_size: args.auto_size,
+        fit_area: args.fit_area,
+        paired: args.paired_imgsz,
+        pyramid,
+        refine_pyramid: args.refine_pyramid,
+        adaptive_pyramid: args.adaptive_pyramid,
+        adaptive_pair: args.adaptive_pair,
+        tta_hflip: args.tta_hflip,
+    };
+    let shape =
+        views.shape(format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head), args.rect);
     let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
-    let multi_view = if pyramid.is_some() {
-        MultiViewMode::Pyramid
-    } else if args.paired_imgsz.is_some() {
-        MultiViewMode::Paired
-    } else {
-        MultiViewMode::SinglePass
-    };
-    let refine_edges_ov = if args.refine_edges {
-        Some(true)
-    } else if args.no_refine_edges {
-        Some(false)
-    } else {
-        None
-    };
     let ov = PresetOverrides {
         imgsz: args.imgsz,
         rect: args.rect.then_some(true),
@@ -591,18 +658,16 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         score: args.score.map(Into::into),
         iou_alpha: has_explicit(&args.explicit, "iou_alpha").then_some(args.iou_alpha),
         iou_rank_blend: has_explicit(&args.explicit, "iou_rank_blend").then_some(args.iou_rank_blend),
-        rank_table: rank_table.clone(),
-        refine_edges: refine_edges_ov,
+        rank_table,
+        refine_edges: profile::toggle(args.refine_edges, args.no_refine_edges),
         edge_max_area_frac: args.edge_max_area_frac,
-        edge_table: edge_table.clone(),
-        multi_view,
+        edge_table,
+        multi_view: views.mode(MultiViewMode::SinglePass),
         ..PresetOverrides::default()
     };
     let mut checkpoint = model.checkpoint_profile();
-    if args.auto_size {
-        checkpoint.imgsz = model.max_auto_size().map_err(eng)?;
-    } else if let Some(sides) = pyramid {
-        checkpoint.imgsz = sides[0];
+    if let Some(size) = views.override_size(&model).map_err(eng)? {
+        checkpoint.imgsz = size;
     }
     let resolved =
         resolve_inference(&checkpoint, Some(args.preset.into()), folo_api::InferenceTask::Val, &ov)
@@ -668,21 +733,19 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         thresholds::create_parent(path)?;
     }
     let dataset = Arc::new(part.clone());
-    let mut fourth = None;
-    let mut chosen = None;
-    let mut canvases = None;
+    let mut view_counts = ViewCounts::default();
     let r = if let Some(sides) = pyramid {
         if args.adaptive_pair {
             folo_vision::val::validate_adaptive_pair_detector(&model, dataset, &cfg, sides).map(
                 |(result, counts)| {
-                    chosen = Some(counts);
+                    view_counts.chosen = counts;
                     result
                 },
             )
         } else if args.adaptive_pyramid {
             folo_vision::val::validate_adaptive_pyramid_detector(&model, dataset, &cfg, sides).map(
                 |(result, n)| {
-                    fourth = Some(n);
+                    view_counts.fourth = n;
                     result
                 },
             )
@@ -696,7 +759,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     } else if args.auto_size {
         folo_vision::val::validate_auto_size_detector(&model, dataset, &cfg, resolved.refine_edges).map(
             |(result, counts)| {
-                canvases = Some(counts);
+                view_counts.canvases = counts;
                 result
             },
         )
@@ -761,53 +824,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     if cfg.nms.iou_rank_blend > 0.0 {
         record["iou_rank_blend"] = json!(cfg.nms.iou_rank_blend);
     }
-    if let (Some(path), Some(table)) = (args.rank_table.as_deref(), rank_table.as_deref()) {
-        record["rank_table"] = json!(record_path(path));
-        record["rank_table_features"] = json!(table.num_features());
-    }
-    if let Some(max_frac) = resolved.edge_max_area_frac {
-        record["edge_max_area_frac"] = json!(max_frac);
-    }
-    if let (Some(path), Some(table)) = (args.edge_table.as_deref(), edge_table.as_deref()) {
-        record["edge_table"] = json!(record_path(path));
-        record["edge_table_fingerprint"] = json!(table.fingerprint());
-    }
-    if let Some(counts) = canvases {
-        record["imgsz"] = serde_json::Value::Null;
-        report_auto_size(Some(out), &mut record, &counts);
-    } else if args.fit_area {
-        record["fit_area"] = json!(true);
-        out.human(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
-    } else if resolved.rect {
-        record["rect"] = json!(true);
-        out.human("trimmed padding for batches with matching canvas sizes");
-    }
-    if resolved.refine_edges {
-        record["refine_edges"] = json!(true);
-        out.human("refined box edges from RGB pixels");
-    } else if let Some(side) = args.paired_imgsz {
-        record["paired_imgsz"] = json!(side);
-        out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
-    } else if let Some(sides) = pyramid {
-        report_pyramid(Some(out), &mut record, sides, args.refine_pyramid, fourth, chosen);
-    }
-    if args.tta_hflip {
-        record["tta_hflip"] = json!(true);
-        let note = if pyramid.is_some() {
-            if args.adaptive_pair {
-                "horizontal-flip TTA enabled (4 views: adaptive 2 scales × 2 flips)"
-            } else if args.adaptive_pyramid {
-                "horizontal-flip TTA enabled (6–8 views: adaptive 3–4 scales × 2 flips)"
-            } else {
-                "horizontal-flip TTA enabled (8 views: 4 scales × 2 flips)"
-            }
-        } else if args.paired_imgsz.is_some() {
-            "horizontal-flip TTA enabled (4 views: 2 scales × 2 flips)"
-        } else {
-            "horizontal-flip TTA enabled (2 views: original + mirrored)"
-        };
-        out.human(note);
-    }
+    thresholds::report_tables(&mut record, &resolved, args.rank_table.as_deref(), args.edge_table.as_deref());
+    views.report(Some(out), &mut record, &view_counts, &resolved);
     if let Some(path) = save_th {
         record["thresholds_saved"] = json!(record_path(path));
     }

@@ -12,18 +12,17 @@ mod video_writer;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::time::Instant;
 
 use folo_api::{EffectiveInference, json};
 use folo_data::ImageFormat;
 use folo_vision::preset::{
-    FAST_IOU, MultiViewMode, PresetOverrides, ProfileConfig, ResolvedInference, profile_predictor,
-    resolve_inference,
+    FAST_IOU, MultiViewMode, PresetOverrides, ProfileConfig, ResolvedInference, resolve_inference,
 };
 use folo_vision::tta::DEFAULT_TTA_SCALES;
 use folo_vision::{
-    ByteTracker, Detection, PredictConfig, PredictOptions, Predictor, TileConfig, TileMergeMetric,
-    TrackedDetection, TtaConfig,
+    ByteTracker, Detection, PredictOptions, Predictor, TileConfig, TileMergeMetric, TrackedDetection,
+    TtaConfig,
 };
 use serde_json::{Value, json};
 
@@ -36,9 +35,9 @@ use crate::output::{CliError, Out, record_path};
 use super::profile::{check_budget_ms, print_profile_human};
 use super::thresholds::LoadedThresholds;
 use super::{
-    check_edge_max_area_frac, check_fusion_iou, check_infer_args, check_iou_args, check_pos, class_name,
-    ensure_parent, has_explicit, invalid_config, load_edge_table, load_rank_table, open_model, precision_of,
-    write_atomic,
+    ViewCounts, Views, check_edge_max_area_frac, check_fusion_iou, check_infer_args, check_iou_args,
+    check_pos, class_name, ensure_parent, has_explicit, invalid_config, load_edge_table, load_rank_table,
+    open_model, precision_of, write_atomic,
 };
 use images::{collect_images, run_images};
 use mjpeg::{HttpConnect, MjpegSource};
@@ -46,30 +45,28 @@ use rgb24::Rgb24StdinSource;
 use stream::{StreamOpenFn, StreamOpener, run_stream};
 use track::{build_track_config, track_det_conf};
 use video::{FfmpegVideoSource, probe_ffmpeg, resolve_ffmpeg_bin};
-use video_writer::check_save_video_path;
+use video_writer::{VideoWriter, check_save_video_path};
 
 /// Shared initialized predictor, preset, threshold, and tracker state used by both image and stream runs.
-pub(super) struct PredictSession {
-    pub(super) predictor: Predictor,
-    pub(super) resolved: ResolvedInference,
-    pub(super) effective: EffectiveInference,
-    pub(super) tracker: Option<ByteTracker>,
-    pub(super) cal: Option<(PathBuf, LoadedThresholds)>,
-    pub(super) cal_gate: Option<(f32, BTreeMap<u32, f32>)>,
-    pub(super) threshold_mismatch: Option<String>,
-    pub(super) track_det_floor: Option<f32>,
-    pub(super) rank_table: Option<Arc<folo_vision::LoadedRankTable>>,
-    pub(super) edge_table: Option<Arc<folo_vision::LoadedEdgeTable>>,
-    pub(super) predict_opts: PredictOptions,
-    pub(super) pyramid: Option<[u32; 4]>,
-    pub(super) imgsz: u32,
-    pub(super) classes: Vec<String>,
-    pub(super) device: String,
-    pub(super) precision: &'static str,
+struct PredictSession {
+    predictor: Predictor,
+    resolved: ResolvedInference,
+    effective: EffectiveInference,
+    tracker: Option<ByteTracker>,
+    cal: Option<(PathBuf, LoadedThresholds)>,
+    cal_gate: Option<(f32, BTreeMap<u32, f32>)>,
+    threshold_mismatch: Option<String>,
+    track_det_floor: Option<f32>,
+    predict_opts: PredictOptions,
+    views: Views,
+    counts: ViewCounts,
+    timing: RunTiming,
+    device: String,
+    precision: &'static str,
 }
 
 impl PredictSession {
-    pub(super) fn thresholds_human_note(&self) -> String {
+    fn thresholds_human_note(&self) -> String {
         self.cal.as_ref().map_or(String::new(), |(_, loaded)| {
             let c = &loaded.calibration;
             if c.is_empty() {
@@ -85,10 +82,47 @@ impl PredictSession {
     }
 }
 
-pub(super) struct BatchOutput {
-    pub(super) preds: Vec<folo_vision::Prediction>,
-    pub(super) seconds: Vec<Option<u32>>,
-    pub(super) canvases: Vec<Option<[u32; 2]>>,
+/// The warm-up prediction only contributes to the mean for a single image.
+#[derive(Default)]
+struct RunTiming {
+    first: Option<[f64; 4]>,
+    sum: [f64; 4],
+}
+
+impl RunTiming {
+    fn add(&mut self, parts: [f64; 4]) {
+        if self.first.is_none() {
+            self.first = Some(parts);
+        } else {
+            for (sum, v) in self.sum.iter_mut().zip(parts) {
+                *sum += v;
+            }
+        }
+    }
+
+    fn mean(&self, n: usize) -> [f64; 4] {
+        if n == 1 {
+            self.first.unwrap_or_default()
+        } else {
+            self.sum.map(|v| v / n.saturating_sub(1).max(1) as f64)
+        }
+    }
+}
+
+enum FrameView {
+    Fixed,
+    Second(u32),
+    Canvas([u32; 2]),
+}
+
+impl FrameView {
+    fn record(self, rec: &mut Value) {
+        match self {
+            Self::Fixed => (),
+            Self::Second(side) => rec["second_imgsz"] = json!(side),
+            Self::Canvas(size) => rec["selected_canvas"] = json!(size),
+        }
+    }
 }
 
 enum StreamTarget {
@@ -98,9 +132,44 @@ enum StreamTarget {
 }
 
 enum PredictInput {
-    Images(Vec<PathBuf>),
+    Images,
     StdinRgb24 { width: u32, height: u32, reset_tags: bool },
     Streams(Vec<StreamTarget>),
+}
+
+impl StreamTarget {
+    fn check_path(&self) -> Result<(), CliError> {
+        if let Self::VideoFile(path) = self
+            && !path.exists()
+        {
+            return Err(not_found_err(
+                "path_not_found",
+                format!("video file not found: {}", json::path(path)),
+            ));
+        }
+        Ok(())
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::VideoFile(path) => record_path(path),
+            Self::Http(url) | Self::Rtsp(url) => mjpeg::redact_url(url),
+        }
+    }
+
+    fn opener(self, ffmpeg: &Path) -> StreamOpener {
+        let label = self.label();
+        let bin = ffmpeg.to_owned();
+        let open: StreamOpenFn = Box::new(move |cancel| {
+            if let Self::Http(url) = &self
+                && let HttpConnect::Mjpeg(source) = MjpegSource::connect_http(url)?
+            {
+                return Ok(source);
+            }
+            Ok(Box::new(FfmpegVideoSource::open(self, &bin, cancel)?))
+        });
+        (label, open)
+    }
 }
 
 fn url_scheme(s: &str) -> Option<&str> {
@@ -120,7 +189,7 @@ fn classify_input(args: &PredictArgs) -> Result<PredictInput, CliError> {
     if let Some([width, height]) = args.stdin_rgb24 {
         return Ok(PredictInput::StdinRgb24 { width, height, reset_tags: args.reset_tags });
     }
-    let (mut paths, mut streams) = (Vec::new(), Vec::new());
+    let mut streams = Vec::new();
     for raw in &args.sources {
         if raw.as_os_str().is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
             return Err(usage_err("prediction source must not be empty"));
@@ -138,17 +207,15 @@ fn classify_input(args: &PredictArgs) -> Result<PredictInput, CliError> {
             }
         } else if !raw.is_dir() && video::is_video_path(raw) {
             streams.push(StreamTarget::VideoFile(raw.clone()));
-        } else {
-            paths.push(raw.clone());
         }
     }
-    if !paths.is_empty() && !streams.is_empty() {
+    if !streams.is_empty() && streams.len() != args.sources.len() {
         return Err(usage_err(
             "cannot mix static image paths/folders with video files or stream URLs in one `folo predict` command",
         )
         .hint("run image paths and video/live stream sources in separate `folo predict` calls"));
     }
-    if !streams.is_empty() { Ok(PredictInput::Streams(streams)) } else { Ok(PredictInput::Images(paths)) }
+    if !streams.is_empty() { Ok(PredictInput::Streams(streams)) } else { Ok(PredictInput::Images) }
 }
 
 fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> {
@@ -239,81 +306,110 @@ fn build_predict_options(args: &PredictArgs) -> Result<PredictOptions, CliError>
     Ok(PredictOptions { tta, tile })
 }
 
-pub(super) fn annotate_frame(
+fn save_frame<'a>(
     canvas: &mut folo_data::Image,
     tracks: Option<&[TrackedDetection]>,
     detections: &[Detection],
-) {
+    destination: Option<(&'a Path, ImageFormat)>,
+    video: Option<&mut VideoWriter>,
+) -> Result<Option<&'a Path>, CliError> {
+    if destination.is_none() && video.is_none() {
+        return Ok(None);
+    }
     match tracks {
         Some(active) => annotate_tracked(canvas, active),
         None => annotate(canvas, detections),
     }
+    if let Some((dst, fmt)) = destination {
+        let io = |e: String| io_err(format!("cannot write {}: {e}", json::path(dst)));
+        ensure_parent(dst).map_err(|e| io(e.to_string()))?;
+        let encoded = folo_data::encode(canvas, fmt).map_err(|e| io(e.to_string()))?;
+        write_atomic(dst, &encoded).map_err(|e| io(e.to_string()))?;
+    }
+    if let Some(writer) = video {
+        writer.write_frame(canvas)?;
+    }
+    Ok(destination.map(|(path, _)| path))
 }
 
-pub(super) fn save_annotated_image(
-    canvas: &folo_data::Image,
-    dst: &Path,
-    fmt: ImageFormat,
-) -> Result<PathBuf, CliError> {
-    let io = |e: String| io_err(format!("cannot write {}: {e}", json::path(dst)));
-    ensure_parent(dst).map_err(|e| io(e.to_string()))?;
-    let encoded = folo_data::encode(canvas, fmt).map_err(|e| io(e.to_string()))?;
-    write_atomic(dst, &encoded).map_err(|e| io(e.to_string()))?;
-    Ok(dst.to_path_buf())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_batch(
-    predictor: &Predictor,
-    imgs: &[folo_data::Image],
-    args: &PredictArgs,
-    refine_edges: bool,
-    pyramid: Option<[u32; 4]>,
-    predict_opts: &PredictOptions,
-    fourth: &mut usize,
-    chosen: &mut [usize; 3],
-    canvases: &mut folo_vision::val::CanvasCounts,
-) -> Result<BatchOutput, folo_vision::Error> {
-    let n = imgs.len();
-    let mut seconds = vec![None; n];
-    let mut canvas_out = vec![None; n];
-    let preds = if let Some(sides) = pyramid {
-        if args.adaptive_pair {
-            let (preds, picked) = predictor.predict_batch_adaptive_pair(imgs, sides)?;
-            for (slot, side) in seconds.iter_mut().zip(picked) {
-                *slot = Some(side);
-                let index = sides[1..].iter().position(|&s| s == side).expect("second view in schedule");
-                chosen[index] += 1;
+impl PredictSession {
+    // Return owned results so the tracker can advance as callers drain the batch.
+    fn run_batch(
+        &mut self,
+        imgs: &[folo_data::Image],
+    ) -> Result<impl Iterator<Item = (folo_vision::Prediction, FrameView)> + use<>, folo_vision::Error> {
+        let predictor = &self.predictor;
+        let views = self.views;
+        let refine_edges = self.resolved.refine_edges;
+        let mut selections = Vec::new();
+        let preds = if imgs.is_empty() {
+            Vec::new()
+        } else if let Some(sides) = views.pyramid {
+            if views.adaptive_pair {
+                let (preds, picked) = predictor.predict_batch_adaptive_pair(imgs, sides)?;
+                selections = picked
+                    .into_iter()
+                    .map(|side| {
+                        let index =
+                            sides[1..].iter().position(|&s| s == side).expect("second view in schedule");
+                        self.counts.chosen[index] += 1;
+                        FrameView::Second(side)
+                    })
+                    .collect();
+                preds
+            } else if views.adaptive_pyramid {
+                let (preds, used) = predictor.predict_batch_adaptive_pyramid(imgs, sides)?;
+                self.counts.fourth += used.into_iter().filter(|&u| u).count();
+                preds
+            } else if views.refine_pyramid {
+                predictor.predict_batch_refined_pyramid(imgs, sides)?
+            } else {
+                predictor.predict_batch_pyramid(imgs, sides)?
+            }
+        } else if let Some(side) = views.paired {
+            predictor.predict_batch_paired(imgs, side)?
+        } else if views.auto_size {
+            let mut preds = Vec::with_capacity(imgs.len());
+            selections = Vec::with_capacity(imgs.len());
+            for img in imgs {
+                let (p, size) = predictor.predict_auto_size(img, refine_edges)?;
+                selections.push(FrameView::Canvas(size));
+                *self.counts.canvases.entry(size).or_default() += 1;
+                preds.push(p);
             }
             preds
-        } else if args.adaptive_pyramid {
-            let (preds, used) = predictor.predict_batch_adaptive_pyramid(imgs, sides)?;
-            *fourth += used.into_iter().filter(|&u| u).count();
-            preds
-        } else if args.refine_pyramid {
-            predictor.predict_batch_refined_pyramid(imgs, sides)?
+        } else if views.fit_area {
+            predictor.predict_batch_fit_area(imgs, refine_edges)?
+        } else if refine_edges {
+            predictor.predict_batch_with_edges(imgs, true)?
         } else {
-            predictor.predict_batch_pyramid(imgs, sides)?
-        }
-    } else if let Some(side) = args.paired_imgsz {
-        predictor.predict_batch_paired(imgs, side)?
-    } else if args.auto_size {
-        let mut preds = Vec::with_capacity(n);
-        for (idx, img) in imgs.iter().enumerate() {
-            let (p, size) = predictor.predict_auto_size(img, refine_edges)?;
-            canvas_out[idx] = Some(size);
-            *canvases.entry(size).or_default() += 1;
-            preds.push(p);
-        }
-        preds
-    } else if args.fit_area {
-        predictor.predict_batch_fit_area(imgs, refine_edges)?
-    } else if refine_edges {
-        predictor.predict_batch_with_edges(imgs, true)?
-    } else {
-        predictor.predict_batch_with_options(imgs, predict_opts)?
-    };
-    Ok(BatchOutput { preds, seconds, canvases: canvas_out })
+            predictor.predict_batch_with_options(imgs, &self.predict_opts)?
+        };
+        let mut selections = selections.into_iter();
+        Ok(preds.into_iter().map(move |p| (p, selections.next().unwrap_or(FrameView::Fixed))))
+    }
+
+    fn track_frame(
+        &mut self,
+        p: &mut folo_vision::Prediction,
+        decode_ms: f64,
+        count: impl FnOnce(&ByteTracker, &[TrackedDetection]),
+    ) -> Option<Vec<TrackedDetection>> {
+        let ti = &mut p.timing;
+        ti.preprocess_ms += decode_ms;
+        ti.total_ms += decode_ms;
+        let tracks = self.tracker.as_mut().map(|trk| {
+            let start = Instant::now();
+            let active = track::step_tracker(trk, &p.detections, self.cal_gate.as_ref());
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            ti.postprocess_ms += ms;
+            ti.total_ms += ms;
+            count(trk, &active);
+            active
+        });
+        self.timing.add([ti.preprocess_ms, ti.inference_ms, ti.postprocess_ms, ti.total_ms]);
+        tracks
+    }
 }
 
 pub(super) fn format_boxes_json(
@@ -362,15 +458,11 @@ pub(super) fn image_line(path: &str, boxes: usize, shown: &[String], ms: f64) ->
     format!("{path}: {boxes} {noun}{list} {ms:.1} ms")
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn finalize_done_record(
+fn finalize_done_record(
     session: &PredictSession,
     args: &PredictArgs,
     human: Option<Out>,
     done_rec: &mut Value,
-    canvases: &folo_vision::val::CanvasCounts,
-    fourth: usize,
-    chosen: [usize; 3],
     unique_track_count: usize,
 ) {
     if args.batch > 1 {
@@ -379,67 +471,13 @@ pub(super) fn finalize_done_record(
     if args.iou_rank_blend > 0.0 {
         done_rec["iou_rank_blend"] = json!(args.iou_rank_blend);
     }
-    if let (Some(path), Some(table)) = (args.rank_table.as_deref(), session.rank_table.as_deref()) {
-        done_rec["rank_table"] = json!(record_path(path));
-        done_rec["rank_table_features"] = json!(table.num_features());
-    }
-    if let Some(max_frac) = session.resolved.edge_max_area_frac {
-        done_rec["edge_max_area_frac"] = json!(max_frac);
-    }
-    if let (Some(path), Some(table)) = (args.edge_table.as_deref(), session.edge_table.as_deref()) {
-        done_rec["edge_table"] = json!(record_path(path));
-        done_rec["edge_table_fingerprint"] = json!(table.fingerprint());
-    }
-    if args.auto_size {
-        super::report_auto_size(human, done_rec, canvases);
-    } else if args.fit_area {
-        done_rec["fit_area"] = json!(true);
-        if let Some(out) = human {
-            out.human(format!(
-                "fit one view to a {}×{} pixel budget per image",
-                session.imgsz, session.imgsz
-            ));
-        }
-    }
-    if session.resolved.refine_edges {
-        done_rec["refine_edges"] = json!(true);
-        if let Some(out) = human {
-            out.human("refined box edges from RGB pixels");
-        }
-    } else if let Some(side) = args.paired_imgsz {
-        done_rec["paired_imgsz"] = json!(side);
-        if let Some(out) = human {
-            out.human(format!("paired square views at {}px and {side}px mirrored", session.imgsz));
-        }
-    } else if let Some(sides) = session.pyramid {
-        super::report_pyramid(
-            human,
-            done_rec,
-            sides,
-            args.refine_pyramid,
-            args.adaptive_pyramid.then_some(fourth),
-            args.adaptive_pair.then_some(chosen),
-        );
-    }
-    if args.tta_hflip {
-        done_rec["tta_hflip"] = json!(true);
-        let note = if session.pyramid.is_some() {
-            if args.adaptive_pair {
-                "horizontal-flip TTA enabled (4 views: adaptive 2 scales × 2 flips)"
-            } else if args.adaptive_pyramid {
-                "horizontal-flip TTA enabled (6–8 views: adaptive 3–4 scales × 2 flips)"
-            } else {
-                "horizontal-flip TTA enabled (8 views: 4 scales × 2 flips)"
-            }
-        } else if args.paired_imgsz.is_some() {
-            "horizontal-flip TTA enabled (4 views: 2 scales × 2 flips)"
-        } else {
-            "horizontal-flip TTA enabled (2 views: original + mirrored)"
-        };
-        if let Some(out) = human {
-            out.human(note);
-        }
-    }
+    super::thresholds::report_tables(
+        done_rec,
+        &session.resolved,
+        args.rank_table.as_deref(),
+        args.edge_table.as_deref(),
+    );
+    session.views.report(human, done_rec, &session.counts, &session.resolved);
     if session.tracker.is_some() {
         done_rec["tracked"] = json!(true);
         done_rec["unique_tracks"] = json!(unique_track_count);
@@ -453,13 +491,15 @@ pub(super) fn finalize_done_record(
     }
 }
 
-#[derive(Default)]
-pub(super) struct LoadedTables {
-    rank: Option<Arc<folo_vision::LoadedRankTable>>,
-    edge: Option<Arc<folo_vision::LoadedEdgeTable>>,
+/// Configuration validated before model loading or any input probe.
+struct Prepared {
+    views: Views,
+    overrides: PresetOverrides,
+    options: PredictOptions,
+    tracking: Option<folo_vision::TrackConfig>,
 }
 
-fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, LoadedTables), CliError> {
+fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, Prepared), CliError> {
     check_fusion_iou(args.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
     check_iou_args("predict", args.iou_alpha, args.iou_rank_blend)?;
     check_edge_max_area_frac("predict", args.edge_max_area_frac)?;
@@ -485,9 +525,10 @@ fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, LoadedTables), 
         check_budget_ms("predict", budget_ms)?;
     }
     super::check_paired_size("predict", args.imgsz, args.paired_imgsz)?;
-    let _ = super::pyramid_sizes("predict", &args.pyramid_sizes, args.adaptive_pyramid, args.adaptive_pair)?;
-    let _ = build_predict_options(args)?;
-    let _ = build_track_config(args)?;
+    let pyramid =
+        super::pyramid_sizes("predict", &args.pyramid_sizes, args.adaptive_pyramid, args.adaptive_pair)?;
+    let options = build_predict_options(args)?;
+    let tracking = build_track_config(args)?;
     if let Some(ffmpeg) = args.ffmpeg.as_deref()
         && (ffmpeg.as_os_str().is_empty() || ffmpeg.to_str().is_some_and(|s| s.trim().is_empty()))
     {
@@ -505,71 +546,27 @@ fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, LoadedTables), 
         &args.sources,
     )?;
     let input = classify_input(args)?;
-    if let PredictInput::Images(paths) = &input {
-        check_save_outside(args.save.as_deref(), paths)?;
+    if let PredictInput::Images = &input {
+        check_save_outside(args.save.as_deref(), &args.sources)?;
     }
-    Ok((input, LoadedTables { rank: rank_table, edge: edge_table }))
-}
-
-pub(super) fn setup_session(
-    args: &PredictArgs,
-    tables: LoadedTables,
-    probe: Option<folo_data::Image>,
-    out: Out,
-) -> Result<PredictSession, CliError> {
-    let eng = |e| engine_error("predict", e);
-    let pyramid =
-        super::pyramid_sizes("predict", &args.pyramid_sizes, args.adaptive_pyramid, args.adaptive_pair)?;
-    let (predict_opts, track_cfg) = (build_predict_options(args)?, build_track_config(args)?);
-    let cal = args
-        .thresholds
-        .as_deref()
-        .map(|p| super::thresholds::load_thresholds(p).map(|c| (p.to_path_buf(), c)))
-        .transpose()?;
-    let mut shape = format!(
-        "imgsz {:?} batch {} head {:?} tile {:?} tta {}",
-        args.imgsz, args.batch, args.head, args.tile, args.tta
-    );
-    if args.auto_size {
-        shape.push_str(" auto-size");
-    } else if args.fit_area {
-        shape.push_str(" fit-area");
-    } else if let Some(side) = args.paired_imgsz {
-        shape.push_str(&format!(" paired {side}"));
-    } else if let Some(sides) = pyramid {
-        shape.push_str(&format!(" pyramid {sides:?}"));
-    }
-    if args.tta_hflip {
-        shape.push_str(" tta-hflip");
-    }
-    let model = open_model("predict", &args.model, &args.runtime, &shape)?;
-    if let Some((path, loaded)) = &cal {
-        super::thresholds::check_thresholds_for_model(path, &loaded.calibration, model.classes().len())?;
-    }
-    let replaced_imgsz =
-        if args.auto_size { Some(model.max_auto_size().map_err(eng)?) } else { pyramid.map(|s| s[0]) };
-    let pre_imgsz = replaced_imgsz.or(args.imgsz).unwrap_or(model.imgsz());
-    predict_opts.validate(pre_imgsz).map_err(eng)?;
-
-    let multi_view = if pyramid.is_some() {
-        MultiViewMode::Pyramid
-    } else if args.paired_imgsz.is_some() {
-        MultiViewMode::Paired
-    } else if args.tile.is_some() {
+    let views = Views {
+        auto_size: args.auto_size,
+        fit_area: args.fit_area,
+        paired: args.paired_imgsz,
+        pyramid,
+        refine_pyramid: args.refine_pyramid,
+        adaptive_pyramid: args.adaptive_pyramid,
+        adaptive_pair: args.adaptive_pair,
+        tta_hflip: args.tta_hflip,
+    };
+    let standard = if options.tile.is_some() {
         MultiViewMode::Tile
-    } else if args.tta {
+    } else if options.tta.is_some() {
         MultiViewMode::Tta
     } else {
         MultiViewMode::SinglePass
     };
-    let refine_edges_ov = if args.refine_edges {
-        Some(true)
-    } else if args.no_refine_edges {
-        Some(false)
-    } else {
-        None
-    };
-    let ov = PresetOverrides {
+    let overrides = PresetOverrides {
         imgsz: args.imgsz,
         rect: args.square.then_some(false),
         conf: has_explicit(&args.explicit, "conf").then_some(args.conf),
@@ -581,42 +578,69 @@ pub(super) fn setup_session(
         score: args.score.map(Into::into),
         iou_alpha: has_explicit(&args.explicit, "iou_alpha").then_some(args.iou_alpha),
         iou_rank_blend: has_explicit(&args.explicit, "iou_rank_blend").then_some(args.iou_rank_blend),
-        rank_table: tables.rank.clone(),
-        refine_edges: refine_edges_ov,
+        rank_table,
+        refine_edges: super::profile::toggle(args.refine_edges, args.no_refine_edges),
         edge_max_area_frac: args.edge_max_area_frac,
-        edge_table: tables.edge.clone(),
-        multi_view,
+        edge_table,
+        multi_view: views.mode(standard),
         ..PresetOverrides::default()
     };
+    Ok((input, Prepared { views, overrides, options, tracking }))
+}
+
+fn setup_session(
+    args: &PredictArgs,
+    prepared: Prepared,
+    probe: Option<folo_data::Image>,
+    out: Out,
+) -> Result<PredictSession, CliError> {
+    let eng = |e| engine_error("predict", e);
+    let Prepared { views, overrides: ov, options: predict_opts, tracking: track_cfg } = prepared;
+    let cal = args
+        .thresholds
+        .as_deref()
+        .map(|p| super::thresholds::load_thresholds(p).map(|c| (p.to_path_buf(), c)))
+        .transpose()?;
+    let shape = views.shape(
+        format!(
+            "imgsz {:?} batch {} head {:?} tile {:?} tta {}",
+            args.imgsz, args.batch, args.head, args.tile, args.tta
+        ),
+        false,
+    );
+    let model = open_model("predict", &args.model, &args.runtime, &shape)?;
+    if let Some((path, loaded)) = &cal {
+        super::thresholds::check_thresholds_for_model(path, &loaded.calibration, model.classes().len())?;
+    }
+    let replaced_imgsz = views.override_size(&model).map_err(eng)?;
+    let pre_imgsz = replaced_imgsz.or(args.imgsz).unwrap_or(model.imgsz());
+    predict_opts.validate(pre_imgsz).map_err(eng)?;
+
     let mut checkpoint = model.checkpoint_profile();
     if let Some(sz) = replaced_imgsz {
         checkpoint.imgsz = sz;
     }
+    let resolve = |preset, overrides: &PresetOverrides| {
+        resolve_inference(&checkpoint, Some(preset), folo_api::InferenceTask::Predict, overrides).map_err(eng)
+    };
     let (resolved, mut predictor) = if let Some(budget_ms) = args.budget_ms {
-        let base_imgsz = args.imgsz.unwrap_or(checkpoint.imgsz);
-        let mut predictor =
-            Predictor::from_detector(model, PredictConfig { imgsz: base_imgsz, ..PredictConfig::default() })
-                .map_err(eng)?;
         let pcfg = ProfileConfig {
             budget_ms: Some(budget_ms),
             override_preset: has_explicit(&args.explicit, "preset").then_some(args.preset.into()),
             task: folo_api::InferenceTask::Predict,
-            overrides: ov.clone(),
+            overrides: ov,
             ..ProfileConfig::default()
         };
-        let report = profile_predictor(&mut predictor, probe.as_ref().map(std::slice::from_ref), &pcfg)
-            .map_err(eng)?;
+        let (mut predictor, report) =
+            super::profile::profile_model(model, &pcfg, probe.as_ref().map(std::slice::from_ref))
+                .map_err(eng)?;
         out.record(&json!({ "event": "profile", "profile": &report }));
         print_profile_human(out, &report);
-        let resolved =
-            resolve_inference(&checkpoint, Some(report.selected), folo_api::InferenceTask::Predict, &ov)
-                .map_err(eng)?;
+        let resolved = resolve(report.selected, &pcfg.overrides)?;
         predictor.apply_resolved(&resolved).map_err(eng)?;
         (resolved, predictor)
     } else {
-        let resolved =
-            resolve_inference(&checkpoint, Some(args.preset.into()), folo_api::InferenceTask::Predict, &ov)
-                .map_err(eng)?;
+        let resolved = resolve(args.preset.into(), &ov)?;
         let predictor = Predictor::from_resolved(model, &resolved).map_err(eng)?;
         (resolved, predictor)
     };
@@ -646,12 +670,12 @@ pub(super) fn setup_session(
             predictor.set_conf_inclusive(tc.low_thresh == 0.0);
         }
     }
-    let tracker = track_cfg.as_ref().map(|tc| ByteTracker::new(tc.clone()).map_err(eng)).transpose()?;
-    let (classes, device, precision) =
-        (predictor.classes().to_vec(), predictor.device().to_string(), precision_of(predictor.detector()));
+    let tracker = track_cfg.map(ByteTracker::new).transpose().map_err(eng)?;
+    let device = predictor.device().to_string();
+    let precision = precision_of(predictor.detector());
 
     let mut effective = resolved.to_api();
-    if pyramid.is_some() || args.paired_imgsz.is_some() {
+    if views.pyramid.is_some() || views.paired.is_some() {
         effective.rect = false;
     }
     let threshold_mismatch = cal.as_ref().and_then(|(_, loaded)| {
@@ -663,7 +687,7 @@ pub(super) fn setup_session(
     if let Some(note) = &threshold_mismatch {
         effective.notes.push(note.clone());
     }
-    let track_det_floor = track_cfg.as_ref().map(|_| predictor.config().conf);
+    let track_det_floor = tracker.as_ref().map(|_| predictor.config().conf);
     if let Some(floor) = track_det_floor
         && (floor - effective.conf).abs() > 1e-7
     {
@@ -680,30 +704,28 @@ pub(super) fn setup_session(
         cal_gate,
         threshold_mismatch,
         track_det_floor,
-        rank_table: tables.rank,
-        edge_table: tables.edge,
         predict_opts,
-        pyramid,
-        imgsz,
-        classes,
+        views,
+        counts: ViewCounts::default(),
+        timing: RunTiming::default(),
         device,
         precision,
     })
 }
 
 pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
-    let (input, tables) = validate_upfront(&args)?;
+    let (input, prepared) = validate_upfront(&args)?;
     let ffmpeg_bin = resolve_ffmpeg_bin(args.ffmpeg.as_deref());
     match input {
-        PredictInput::Images(paths) => {
-            let (session, images) = setup_images_session(&args, tables, &paths, out)?;
+        PredictInput::Images => {
+            let (session, images) = setup_images_session(&args, prepared, out)?;
             if args.save_video.is_some() {
                 probe_ffmpeg(&ffmpeg_bin)?;
             }
             run_images(session, images, &args, out)
         }
         PredictInput::StdinRgb24 { width, height, reset_tags } => {
-            let session = setup_session(&args, tables, None, out)?;
+            let session = setup_session(&args, prepared, None, out)?;
             if args.save_video.is_some() {
                 probe_ffmpeg(&ffmpeg_bin)?;
             }
@@ -712,58 +734,16 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             run_stream(session, vec![("stdin".into(), opener)], &args, out)
         }
         PredictInput::Streams(targets) => {
-            let session = setup_session(&args, tables, None, out)?;
+            let session = setup_session(&args, prepared, None, out)?;
             for target in &targets {
-                if let StreamTarget::VideoFile(path) = target
-                    && !path.exists()
-                {
-                    return Err(not_found_err(
-                        "path_not_found",
-                        format!("video file not found: {}", json::path(path)),
-                    ));
-                }
+                target.check_path()?;
             }
             let needs_ffmpeg = args.save_video.is_some()
                 || targets.iter().any(|t| matches!(t, StreamTarget::Rtsp(_) | StreamTarget::VideoFile(_)));
             if needs_ffmpeg {
                 probe_ffmpeg(&ffmpeg_bin)?;
             }
-            let openers: Vec<StreamOpener> = targets
-                .into_iter()
-                .map(|target| -> StreamOpener {
-                    let bin = ffmpeg_bin.clone();
-                    match target {
-                        StreamTarget::Http(url) => {
-                            let label = mjpeg::redact_url(&url);
-                            let open: StreamOpenFn =
-                                Box::new(move |cancel| match MjpegSource::connect_http(&url)? {
-                                    HttpConnect::Mjpeg(src) => Ok(src),
-                                    HttpConnect::Video => Ok(Box::new(FfmpegVideoSource::open_url(
-                                        &url,
-                                        &bin,
-                                        false,
-                                        Some(cancel),
-                                    )?)),
-                                });
-                            (label, open)
-                        }
-                        StreamTarget::Rtsp(url) => {
-                            let label = mjpeg::redact_url(&url);
-                            let open: StreamOpenFn = Box::new(move |cancel| {
-                                Ok(Box::new(FfmpegVideoSource::open_url(&url, &bin, true, Some(cancel))?))
-                            });
-                            (label, open)
-                        }
-                        StreamTarget::VideoFile(path) => {
-                            let label = record_path(&path);
-                            let open: StreamOpenFn = Box::new(move |cancel| {
-                                Ok(Box::new(FfmpegVideoSource::open_file(&path, &bin, Some(cancel))?))
-                            });
-                            (label, open)
-                        }
-                    }
-                })
-                .collect();
+            let openers = targets.into_iter().map(|target| target.opener(&ffmpeg_bin)).collect();
             run_stream(session, openers, &args, out)
         }
     }
@@ -773,13 +753,12 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
 /// before `collect_images` checks whether image paths exist, while `--budget-ms` probes the first readable image.
 fn setup_images_session(
     args: &PredictArgs,
-    tables: LoadedTables,
-    paths: &[PathBuf],
+    prepared: Prepared,
     out: Out,
 ) -> Result<(PredictSession, Vec<(PathBuf, PathBuf)>), CliError> {
     if args.budget_ms.is_none() {
-        let session = setup_session(args, tables, None, out)?;
-        let images = collect_images(paths)?;
+        let session = setup_session(args, prepared, None, out)?;
+        let images = collect_images(&args.sources)?;
         return Ok((session, images));
     }
     // Check thresholds & model path exist before collecting images, then probe the first readable image.
@@ -787,9 +766,9 @@ fn setup_images_session(
         let _ = super::thresholds::load_thresholds(p)?;
     }
     let _ = crate::weights::resolve(&args.model)?;
-    let images = collect_images(paths)?;
+    let images = collect_images(&args.sources)?;
     let probe = images.iter().find_map(|(p, _)| folo_data::read_image(p).ok());
-    let session = setup_session(args, tables, probe, out)?;
+    let session = setup_session(args, prepared, probe, out)?;
     Ok((session, images))
 }
 

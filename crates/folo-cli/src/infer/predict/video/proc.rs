@@ -143,58 +143,28 @@ impl CancelSlot {
     ) -> std::io::Result<ExitStatus> {
         let mut delay_ms = 2u64;
         loop {
-            enum Action {
-                Done(ExitStatus),
-                CancelledReaped,
-                CancelledUnreaped,
-                TimedOut,
-                Continue,
+            let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+            let status = child.try_wait()?;
+            let cancelled = state.cancelled;
+            if status.is_none() && !cancelled && deadline.is_none_or(|d| Instant::now() < d) {
+                drop(state);
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(25);
+                continue;
             }
-            let action = {
-                let mut g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(status) = child.try_wait()? {
-                    if g.active_pid == Some(pid) {
-                        g.active_pid = None;
-                    }
-                    if g.cancelled { Action::CancelledReaped } else { Action::Done(status) }
-                } else if g.cancelled {
-                    if g.active_pid == Some(pid) {
-                        g.active_pid = None;
-                    }
-                    Action::CancelledUnreaped
-                } else if deadline.is_some_and(|d| Instant::now() >= d) {
-                    if g.active_pid == Some(pid) {
-                        g.active_pid = None;
-                    }
-                    Action::TimedOut
-                } else {
-                    Action::Continue
-                }
-            };
-            match action {
-                Action::Done(status) => return Ok(status),
-                Action::CancelledReaped => {
-                    // `cancel()` already ran `terminate_pid_tree(pid)` under the mutex before `try_wait()`
-                    // reaped `child`; never signal `pid` again after reaping.
-                    return Err(std::io::Error::new(ErrorKind::Interrupted, "video process cancelled"));
-                }
-                Action::CancelledUnreaped => {
-                    terminate_pid_tree(pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(std::io::Error::new(ErrorKind::Interrupted, "video process cancelled"));
-                }
-                Action::TimedOut => {
-                    terminate_pid_tree(pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(std::io::Error::new(ErrorKind::TimedOut, "video probe timed out"));
-                }
-                Action::Continue => {
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-                    delay_ms = (delay_ms * 2).min(25);
-                }
+            if state.active_pid == Some(pid) {
+                state.active_pid = None;
             }
+            drop(state);
+
+            // A cancelled process may already have been reaped by try_wait. Never signal a recycled PID.
+            if status.is_none() {
+                kill_tree_and_wait(child, pid);
+            }
+            if cancelled {
+                return Err(std::io::Error::new(ErrorKind::Interrupted, "video process cancelled"));
+            }
+            return status.ok_or_else(|| std::io::Error::new(ErrorKind::TimedOut, "video probe timed out"));
         }
     }
 
@@ -218,75 +188,68 @@ impl CancelSlot {
     }
 }
 
-fn wait_plain_until(child: &mut Child, pid: u32, deadline: Instant) -> std::io::Result<ExitStatus> {
-    let mut delay_ms = 2u64;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
-        if Instant::now() >= deadline {
-            terminate_pid_tree(pid);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(ErrorKind::TimedOut, "video probe timed out"));
-        }
-        std::thread::sleep(Duration::from_millis(delay_ms));
-        delay_ms = (delay_ms * 2).min(25);
+fn kill_tree_and_wait(child: &mut Child, pid: u32) {
+    terminate_pid_tree(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Drain continuously, retaining only the start of probe JSON or the end of diagnostics.
+enum Capture {
+    Probe,
+    Diagnostics,
+}
+
+impl Capture {
+    fn drain(self, mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            const CHUNK: usize = 4096;
+            const {
+                assert!(CHUNK <= MAX_STDERR_BYTES);
+            }
+            let mut chunk = [0u8; CHUNK];
+            loop {
+                let n = match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                match self {
+                    Self::Probe => {
+                        let room = MAX_PROBE_STDOUT_BYTES - buf.len();
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    Self::Diagnostics => {
+                        // Each read fits the tail buffer, so only old bytes can overflow.
+                        let excess = (buf.len() + n).saturating_sub(MAX_STDERR_BYTES);
+                        if excess > 0 {
+                            buf.drain(..excess);
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                }
+            }
+            let _ = tx.send(buf);
+        });
+        rx
     }
 }
 
-/// Spawns a bounded background stderr drainer returning a channel receiver so callers can always collect
-/// with a deadline instead of blocking forever if a detached grandchild inherits the pipe.
-pub(super) fn spawn_stderr_drain(mut stderr: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match stderr.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if out.len() + n <= MAX_STDERR_BYTES {
-                        out.extend_from_slice(&chunk[..n]);
-                    } else if n >= MAX_STDERR_BYTES {
-                        out.clear();
-                        out.extend_from_slice(&chunk[n - MAX_STDERR_BYTES..n]);
-                    } else {
-                        let drop_n = out.len() + n - MAX_STDERR_BYTES;
-                        out.drain(..drop_n);
-                        out.extend_from_slice(&chunk[..n]);
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        let _ = tx.send(out);
-    });
-    rx
-}
-
-fn spawn_capped_stdout_drain(mut stdout: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let room = MAX_PROBE_STDOUT_BYTES.saturating_sub(buf.len());
-                    if room > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(room)]);
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        let _ = tx.send(buf);
-    });
-    rx
+#[test]
+fn bounded_capture_keeps_probe_prefix_and_diagnostic_tail() {
+    for (capture, limit, expected) in
+        [(Capture::Probe, MAX_PROBE_STDOUT_BYTES, (1, 0)), (Capture::Diagnostics, MAX_STDERR_BYTES, (0, 2))]
+    {
+        let mut data = vec![0; limit + 17];
+        data[0] = 1;
+        data[limit + 16] = 2;
+        let bytes = capture.drain(std::io::Cursor::new(data)).recv().unwrap();
+        assert_eq!(bytes.len(), limit);
+        assert_eq!((bytes[0], bytes[limit - 1]), expected);
+    }
 }
 
 fn recv_pipe_until(
@@ -320,18 +283,11 @@ pub(in super::super) struct ChildProcessGuard {
 }
 
 impl ChildProcessGuard {
-    /// Wraps a child already atomically spawned and registered in `cancel_slot`.
-    pub(super) fn from_registered(mut child: Child, cancel_slot: CancelSlot) -> Self {
+    /// Only decoders and probes have a cancellation slot. The encoder is stopped by its writer.
+    pub(in super::super) fn new(mut child: Child, cancel_slot: Option<CancelSlot>) -> Self {
         let pid = child.id();
-        let stderr_rx = child.stderr.take().map(spawn_stderr_drain);
-        Self { child: Some(child), pid, stderr_rx, cancel_slot: Some(cancel_slot) }
-    }
-
-    /// Wraps a child not attached to a `CancelSlot` (e.g., `VideoWriter`'s isolated encoder).
-    pub(in super::super) fn from_untracked(mut child: Child) -> Self {
-        let pid = child.id();
-        let stderr_rx = child.stderr.take().map(spawn_stderr_drain);
-        Self { child: Some(child), pid, stderr_rx, cancel_slot: None }
+        let stderr_rx = child.stderr.take().map(|pipe| Capture::Diagnostics.drain(pipe));
+        Self { child: Some(child), pid, stderr_rx, cancel_slot }
     }
 
     /// Reaps the child safely (while stderr drains asynchronously), then collects buffered stderr with a
@@ -355,55 +311,12 @@ impl ChildProcessGuard {
         Ok((status, stderr))
     }
 
-    /// Waits for `stdout` and `stderr` pipes to close *before* reaping `child` (keeping an exited wrapper
-    /// unreaped as a zombie in `CancelSlot` so Ctrl+C or `deadline` kills any lingering background helpers
-    /// in the same process group without PID-reuse hazards), then reaps `child` within the same `deadline`.
-    fn wait_pipes_and_reap(
-        &mut self,
-        stdout_rx: Option<mpsc::Receiver<Vec<u8>>>,
-        deadline: Instant,
-    ) -> std::io::Result<(ExitStatus, Vec<u8>, String)> {
-        let cancel_ref = self.cancel_slot.as_ref();
-        let stdout_res = match stdout_rx {
-            Some(ref rx) => recv_pipe_until(rx, deadline, cancel_ref),
-            None => Ok(Vec::new()),
-        };
-        let stderr_res = match (&stdout_res, &self.stderr_rx) {
-            (Ok(_), Some(rx)) => recv_pipe_until(rx, deadline, cancel_ref),
-            (Ok(_), None) => Ok(Vec::new()),
-            (Err(e), _) => Err(std::io::Error::new(e.kind(), e.to_string())),
-        };
-        if let Err(err) = stdout_res.as_ref().and(stderr_res.as_ref()) {
-            // Child is STILL unreaped (even if a wrapper already exited to zombie), so `kill_and_reap`
-            // safely kills its isolated process group / tree (including lingering pipe-holding helpers)
-            // before reaping!
-            let kind = err.kind();
-            let msg = err.to_string();
-            self.kill_and_reap();
-            return Err(std::io::Error::new(kind, msg));
-        }
-
-        let stdout_bytes = stdout_res.unwrap();
-        let stderr_bytes = stderr_res.unwrap();
-        self.stderr_rx = None;
-        let mut child =
-            self.child.take().ok_or_else(|| std::io::Error::other("child process already waited"))?;
-        let status = match &self.cancel_slot {
-            Some(slot) => slot.wait_child_until(&mut child, self.pid, Some(deadline))?,
-            None => wait_plain_until(&mut child, self.pid, deadline)?,
-        };
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        Ok((status, stdout_bytes, stderr))
-    }
-
     pub(in super::super) fn kill_and_reap(&mut self) {
         if let Some(mut child) = self.child.take() {
             if let Some(slot) = &self.cancel_slot {
                 slot.kill_and_reap_child(&mut child, self.pid);
             } else {
-                terminate_pid_tree(self.pid);
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree_and_wait(&mut child, self.pid);
             }
         }
         if let Some(rx) = self.stderr_rx.take() {
@@ -422,21 +335,24 @@ impl Drop for ChildProcessGuard {
 /// draining, cancellation via `cancel_slot`, and a hard Rust-side wall-clock `timeout`.
 pub(super) fn run_command_with_cancel(
     mut cmd: Command,
-    cancel_slot: Option<CancelSlot>,
+    cancel_slot: CancelSlot,
     timeout: Duration,
 ) -> std::io::Result<(ExitStatus, Vec<u8>, String)> {
     isolate_subprocess(&mut cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match &cancel_slot {
-        Some(slot) => slot.spawn(&mut cmd)?,
-        None => cmd.spawn()?,
-    };
-    let stdout_rx = child.stdout.take().map(spawn_capped_stdout_drain);
-    let mut guard = match cancel_slot {
-        Some(slot) => ChildProcessGuard::from_registered(child, slot),
-        None => ChildProcessGuard::from_untracked(child),
-    };
-    guard.wait_pipes_and_reap(stdout_rx, Instant::now() + timeout)
+    let mut child = cancel_slot.spawn(&mut cmd)?;
+    let stdout_rx = child.stdout.take().map(|pipe| Capture::Probe.drain(pipe));
+    let mut guard = ChildProcessGuard::new(child, Some(cancel_slot.clone()));
+    let deadline = Instant::now() + timeout;
+    // Keep a wrapper unreaped until both pipes close. On timeout or cancellation, dropping the
+    // guard kills the isolated tree (including lingering pipe holders) before reaping the child.
+    let read = |rx| recv_pipe_until(rx, deadline, Some(&cancel_slot));
+    let stdout = stdout_rx.as_ref().map(read).transpose()?.unwrap_or_default();
+    let stderr = guard.stderr_rx.as_ref().map(read).transpose()?.unwrap_or_default();
+    guard.stderr_rx = None;
+    let mut child = guard.child.take().expect("fresh probe child");
+    let status = cancel_slot.wait_child_until(&mut child, guard.pid, Some(deadline))?;
+    Ok((status, stdout, String::from_utf8_lossy(&stderr).trim().to_string()))
 }
 
 #[cfg(all(test, unix))]
@@ -480,8 +396,8 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script, "sh"]).arg(&pid1_file);
         let t0 = Instant::now();
-        let err = run_command_with_cancel(cmd, Some(CancelSlot::default()), Duration::from_millis(1200))
-            .unwrap_err();
+        let err =
+            run_command_with_cancel(cmd, CancelSlot::default(), Duration::from_millis(1200)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert!(t0.elapsed() < Duration::from_secs(10), "hung waiting on wrapper helper: {:?}", t0.elapsed());
         let helper1_pid: u32 = std::fs::read_to_string(&pid1_file).unwrap().trim().parse().unwrap();
@@ -504,7 +420,7 @@ mod tests {
         let mut cmd2 = Command::new("sh");
         cmd2.args(["-c", script, "sh"]).arg(&pid2_file);
         let t1 = Instant::now();
-        let err2 = run_command_with_cancel(cmd2, Some(slot), Duration::from_secs(10)).unwrap_err();
+        let err2 = run_command_with_cancel(cmd2, slot, Duration::from_secs(10)).unwrap_err();
         cancel_thread.join().unwrap();
         assert_eq!(err2.kind(), ErrorKind::Interrupted);
         assert!(t1.elapsed() < Duration::from_secs(5), "cancel hung on wrapper helper: {:?}", t1.elapsed());
