@@ -5,6 +5,7 @@ import { hub } from '$lib/api/index';
 import { isChunkEvalError } from '$lib/chunkError';
 import { applyTheme } from '$lib/design/applyTheme';
 import { retryFailedStyles } from '$lib/failedStyles';
+import { isCompositionKey } from '$lib/keys';
 import { prefs } from '$lib/prefs';
 import { router, type Route } from '$lib/router';
 import type { CommandPaletteProps } from '$lib/shell/CommandPalette';
@@ -100,7 +101,7 @@ export default function App(props: AppProps) {
   effect(() => {
     if (!paletteOpen.get() || paletteComp.get()) return;
     const capture = (e: KeyboardEvent) => {
-      if (e.isComposing || ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k')) return;
+      if (isCompositionKey(e) || ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k')) return;
       if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeOverlay(paletteOpen, false, clearQuery); return; }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'Enter' || e.key === 'Backspace' || e.key.length === 1) {

@@ -226,6 +226,28 @@ describe('CommandPalette entities, capabilities, async isolation & lifecycle', (
     expect([options().includes('Collapse sidebar'), document.querySelector('.palette footer'), document.querySelector('.palette kbd')]).toEqual([false, null, null]);
   });
 
+  it('leaves candidate navigation and confirmation to the IME in the command palette', () => {
+    stubHubMock(); stubDialog({ dispatchClose: true, scrollIntoView: true });
+    const toggle = vi.fn(), run = vi.fn(), open = signal(true);
+    defer(installShortcuts({ palette: toggle, shortcuts: vi.fn() }));
+    pageCommandList.items = [{ id: 'example', label: 'Example', icon: mainNav[0]!.icon, run }];
+    mountPalette(open);
+    const input = combobox(), selected = () => input.getAttribute('aria-activedescendant');
+    const initial = selected();
+    for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
+      for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'k']) {
+        expect(pressKey(input, key, { ...composition, ctrlKey: key === 'k' }).defaultPrevented).toBe(false);
+        expect(selected()).toBe(initial);
+      }
+    }
+    expect(toggle).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect(open.get()).toBe(true);
+    pressKey(input, 'Enter');
+    expect(run).toHaveBeenCalledOnce();
+    expect(open.get()).toBe(false);
+  });
+
   it('aborts stale fetches on close/switch, caps loop concurrency at 6, and handles pointer/focus/cancel', async () => {
     stubHubMock('normal'); stubDialog({ dispatchClose: true, scrollIntoView: true });
     const allRuns = await (hub.api as MockApi).runs();

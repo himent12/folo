@@ -6,6 +6,7 @@ import { ApiError, hub } from '$lib/api/index';
 import { runPool } from '$lib/api/share';
 import type { Bench, BenchLoop, Dataset, LabelJob, Model, Run } from '$lib/api/types';
 import { hasCloud } from '$lib/cloud';
+import { isCompositionKey } from '$lib/keys';
 import { LABEL_FEATURE } from '$lib/label';
 import { router } from '$lib/router';
 import { backdropClose } from '$lib/ui/backdrop';
@@ -188,6 +189,7 @@ export default function CommandPalette(props: CommandPaletteProps) {
   }
 
   function onkeydown(e: KeyboardEvent) {
+    if (isCompositionKey(e)) return;
     const all = flat.peek(), to = (n: number) => { keyboardNav = true; selected.set(all[n]?.id ?? null); };
     if (e.key === 'ArrowDown' || (e.key === 'n' && e.ctrlKey)) (e.preventDefault(), to(all.length ? (index.peek() + 1) % all.length : 0));
     else if (e.key === 'ArrowUp' || (e.key === 'p' && e.ctrlKey)) (e.preventDefault(), to(all.length ? (index.peek() - 1 + all.length) % all.length : 0));

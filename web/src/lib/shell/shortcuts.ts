@@ -1,6 +1,6 @@
 // Global keyboard shortcuts, G-chord navigation state, detail-page Escape back paths, and reference list.
 import { signal } from 'fw';
-import { isTyping } from '$lib/keys';
+import { isCompositionKey, isTyping } from '$lib/keys';
 import { router } from '$lib/router';
 import { hasOpenPopover as hasOpenPopoverBase } from '$lib/ui/internal';
 import { keyPrefs } from '$lib/ui/keyPrefs';
@@ -93,13 +93,14 @@ export function installShortcuts(h: ShortcutHandlers): () => void {
   };
 
   const onkeydown = (e: KeyboardEvent) => {
+    if (isCompositionKey(e)) { if (pendingG) clearChord(); return; }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
       if (document.querySelector('dialog[open]:not(.palette):not(.shortcuts)')) return;
       clearChord(); e.preventDefault();
       return void h.palette();
     }
     if (MODIFIER_KEYS.has(e.key)) return;
-    if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || isTyping(e) || document.querySelector('dialog[open]')) {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isTyping(e) || document.querySelector('dialog[open]')) {
       if (pendingG) clearChord();
       return;
     }
