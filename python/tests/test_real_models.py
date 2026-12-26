@@ -5,8 +5,6 @@ Gated strictly on ``FOLO_REAL_CHECKPOINTS_DIR`` so CI runners without published 
 
 from __future__ import annotations
 
-import json
-import subprocess
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
@@ -16,9 +14,7 @@ import _helpers
 import folo
 
 
-def _load_golden_record(path: Path) -> Dict[str, Any]:
-    lines = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    return next(r for r in lines if "boxes" in r)
+_PRESETS = (("fast", "fast"), ("balanced", "default"), ("accurate", "accurate"))
 
 
 def _assert_boxes_match_golden(
@@ -34,10 +30,8 @@ def _assert_boxes_match_golden(
         if "name" in b:
             tc.assertEqual(a.class_name, str(b["name"]), f"{label}[{idx}] class_name")
         tc.assertAlmostEqual(a.conf, float(b["score"]), places=5, msg=f"{label}[{idx}] conf")
-        tc.assertAlmostEqual(a.x1, float(b["x1"]), places=4, msg=f"{label}[{idx}] x1")
-        tc.assertAlmostEqual(a.y1, float(b["y1"]), places=4, msg=f"{label}[{idx}] y1")
-        tc.assertAlmostEqual(a.x2, float(b["x2"]), places=4, msg=f"{label}[{idx}] x2")
-        tc.assertAlmostEqual(a.y2, float(b["y2"]), places=4, msg=f"{label}[{idx}] y2")
+        for coord in ("x1", "y1", "x2", "y2"):
+            tc.assertAlmostEqual(getattr(a, coord), float(b[coord]), places=4, msg=f"{label}[{idx}] {coord}")
 
 
 class TestRealPublishedModels(unittest.TestCase):
@@ -65,11 +59,7 @@ class TestRealPublishedModels(unittest.TestCase):
                 self.assertEqual(det.info.checkpoint_profile, "coco_o2m")
                 self.assertEqual(len(det.classes), 80)
 
-                for preset, golden_tag in (
-                    ("fast", "fast"),
-                    ("balanced", "default"),
-                    ("accurate", "accurate"),
-                ):
+                for preset, golden_tag in _PRESETS:
                     res = det.predict(img_path, preset=preset)
                     self.assertGreater(len(res), 0, f"{model_name} {preset} found zero boxes")
                     self.assertEqual(res.effective.preset, preset)
@@ -78,35 +68,15 @@ class TestRealPublishedModels(unittest.TestCase):
                     # Check against golden CLI expectation JSON if present
                     golden_path = assets / f"{model_name}-{golden_tag}-expect.json"
                     if golden_path.is_file():
-                        golden = _load_golden_record(golden_path)
+                        golden = _helpers.prediction_boxes(golden_path.read_text(encoding="utf-8"))
                         _assert_boxes_match_golden(
-                            self, res, golden["boxes"], label=f"{model_name}/{preset}/golden"
+                            self, res, golden, label=f"{model_name}/{preset}/golden"
                         )
 
                     # Check against live `folo predict --json` if CLI binary is present
                     if cli is not None:
-                        proc = subprocess.run(
-                            [
-                                str(cli),
-                                "predict",
-                                "--model",
-                                str(weights),
-                                str(img_path),
-                                "--device",
-                                "cpu",
-                                "--preset",
-                                preset,
-                                "--json",
-                            ],
-                            check=True,
-                            capture_output=True,
-                            text=True,
-                        )
-                        recs = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
-                        cli_rec = next(r for r in recs if "boxes" in r)
-                        _assert_boxes_match_golden(
-                            self, res, cli_rec["boxes"], label=f"{model_name}/{preset}/cli"
-                        )
+                        boxes = _helpers.cli_boxes(cli, weights, img_path, preset)
+                        _assert_boxes_match_golden(self, res, boxes, label=f"{model_name}/{preset}/cli")
 
                     # NumPy & PIL interop must match predict_file bit-for-bit on real COCO image!
                     if preset == "balanced":
@@ -146,20 +116,16 @@ class TestRealPublishedModels(unittest.TestCase):
                 with folo.Detector(weights, device="gpu:0", precision="f32") as gdet:
                     self.assertEqual(gdet.info.device, "gpu:0")
                     self.assertIsNotNone(gdet.info.adapter)
-                    for preset, golden_tag in (
-                        ("fast", "fast"),
-                        ("balanced", "default"),
-                        ("accurate", "accurate"),
-                    ):
+                    for preset, golden_tag in _PRESETS:
                         gres = gdet.predict(img_path, preset=preset)
                         self.assertGreaterEqual(len(gres), 10)
                         golden_path = assets / f"{model_name}-{golden_tag}-expect.json"
                         if golden_path.is_file():
-                            golden = _load_golden_record(golden_path)
-                            self.assertEqual(len(gres), len(golden["boxes"]))
-                            self.assertEqual(gres[0].class_id, int(golden["boxes"][0]["class"]))
-                            self.assertAlmostEqual(gres[0].conf, float(golden["boxes"][0]["score"]), delta=1e-2)
-                            self.assertAlmostEqual(gres[0].x1, float(golden["boxes"][0]["x1"]), delta=2.0)
+                            golden = _helpers.prediction_boxes(golden_path.read_text(encoding="utf-8"))
+                            self.assertEqual(len(gres), len(golden))
+                            self.assertEqual(gres[0].class_id, int(golden[0]["class"]))
+                            self.assertAlmostEqual(gres[0].conf, float(golden[0]["score"]), delta=1e-2)
+                            self.assertAlmostEqual(gres[0].x1, float(golden[0]["x1"]), delta=2.0)
 
                     prof = gdet.profile(img_path, budget_ms=50.0, warmup=1, repeats=3)
                     self.assertEqual(prof.device, "gpu:0")

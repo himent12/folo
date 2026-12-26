@@ -9,14 +9,16 @@ import os
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from .errors import (
     FoloAbiMismatchError,
-    FoloInvalidConfigError,
+    FoloInternalError,
+    FoloInvalidHandleError,
     FoloInvalidUtf8Error,
     FoloLibraryNotFoundError,
     FoloStatus,
+    _invalid_config,
     error_for_status,
 )
 
@@ -123,17 +125,9 @@ def encode_cstr(value: Optional[str], *, name: str = "string") -> Optional[bytes
     if value is None:
         return None
     if not isinstance(value, str):
-        raise FoloInvalidConfigError(
-            f"{name} must be a str, got {type(value).__name__}",
-            status=FoloStatus.INVALID_CONFIG,
-            code="invalid_config",
-        )
+        raise _invalid_config(f"{name} must be a str, got {type(value).__name__}")
     if "\x00" in value:
-        raise FoloInvalidConfigError(
-            f"{name} must not contain NUL bytes",
-            status=FoloStatus.INVALID_CONFIG,
-            code="invalid_config",
-        )
+        raise _invalid_config(f"{name} must not contain NUL bytes")
     try:
         return value.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -144,18 +138,22 @@ def encode_cstr(value: Optional[str], *, name: str = "string") -> Optional[bytes
         ) from exc
 
 
+def _options(**values: Any) -> Dict[str, Any]:
+    """Omit unspecified native options, retaining explicit False and zero values."""
+    return {name: value for name, value in values.items() if value is not None}
+
+
+_OPTIONS_ENCODER = json.JSONEncoder(allow_nan=False)
+
+
 def encode_options_json(options: Optional[Dict[str, Any]]) -> Optional[bytes]:
     """Serializes an options dictionary to UTF-8 JSON ``bytes`` (or ``None`` if empty)."""
     if not options:
         return None
     try:
-        text = json.dumps(options, allow_nan=False)
+        text = _OPTIONS_ENCODER.encode(options)
     except (TypeError, ValueError) as exc:
-        raise FoloInvalidConfigError(
-            f"options cannot be serialized to JSON: {exc}",
-            status=FoloStatus.INVALID_CONFIG,
-            code="invalid_config",
-        ) from exc
+        raise _invalid_config(f"options cannot be serialized to JSON: {exc}") from exc
     return encode_cstr(text, name="options_json")
 
 
@@ -184,14 +182,7 @@ def _candidate_paths() -> List[Path]:
                 candidates.append(parent / "target" / profile / lib_name)
             break
 
-    # Deduplicate preserving order
-    seen: set[Path] = set()
-    unique: List[Path] = []
-    for p in candidates:
-        if p not in seen:
-            seen.add(p)
-            unique.append(p)
-    return unique
+    return list(dict.fromkeys(candidates))
 
 
 def resolve_library_path(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> Tuple[str, Optional[Path]]:
@@ -199,23 +190,16 @@ def resolve_library_path(lib_path: Optional[Union[str, os.PathLike[str]]] = None
     lib_name = _platform_lib_name()
 
     if lib_path is not None:
-        raw = Path(os.fspath(lib_path))
+        location = os.fspath(lib_path)
+        reason = "specified FOLO shared library does not exist"
+    else:
+        location = os.environ.get("FOLO_LIB", "").strip()
+        reason = "FOLO_LIB points to a missing library"
+    if lib_path is not None or location:
+        raw = Path(location)
         target = raw / lib_name if raw.is_dir() else raw
         if not target.is_file():
-            raise FoloLibraryNotFoundError(
-                f"specified FOLO shared library does not exist: {target}"
-            )
-        resolved = target.resolve()
-        return (str(resolved), resolved)
-
-    env_val = os.environ.get("FOLO_LIB", "").strip()
-    if env_val:
-        raw = Path(env_val)
-        target = raw / lib_name if raw.is_dir() else raw
-        if not target.is_file():
-            raise FoloLibraryNotFoundError(
-                f"FOLO_LIB points to a missing library: {target}"
-            )
+            raise FoloLibraryNotFoundError(f"{reason}: {target}")
         resolved = target.resolve()
         return (str(resolved), resolved)
 
@@ -365,6 +349,22 @@ class FoloLib:
         code = raw_code.decode("utf-8", errors="replace") if raw_code else None
         raise error_for_status(int(rc), msg, code)
 
+    def _checked_result(self, rc: int, ptr: Any, operation: str) -> Any:
+        """Borrow a result inside its caller's matching try/finally free."""
+        self.check(rc)
+        if not ptr:
+            raise FoloInternalError(
+                f"native {operation} returned NULL pointer",
+                status=FoloStatus.INTERNAL,
+                code="internal",
+            )
+        return ptr.contents
+
+    def _call_json(self, fn: Callable[..., int], *args: Any) -> Dict[str, Any]:
+        out = ctypes.c_void_p()
+        self.check(fn(*args, ctypes.byref(out)))
+        return self.take_json(out)
+
     def take_json(self, ptr: ctypes.c_void_p) -> Dict[str, Any]:
         """Decodes and frees a heap-allocated UTF-8 JSON string returned by FOLO."""
         if not ptr.value:
@@ -399,3 +399,48 @@ def get_lib(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> FoloLib:
         loaded = FoloLib(resolved)
         _LIB_CACHE[resolved] = loaded
         return loaded
+
+
+class _NativeHandle:
+    """Shared lifetime of a detector or tracker, including partially initialized instances."""
+
+    def __init__(self, lib: FoloLib, kind: str, free: Callable[[ctypes.c_void_p], None]) -> None:
+        self._lock = threading.RLock()
+        self._handle: Optional[ctypes.c_void_p] = None
+        self._lib = lib
+        self._kind = kind
+        self._free = free
+
+    def _require_handle_unlocked(self) -> ctypes.c_void_p:
+        if self._handle is None or not self._handle.value:
+            raise FoloInvalidHandleError(
+                f"{self._kind} handle has been closed",
+                status=FoloStatus.INVALID_HANDLE,
+                code="invalid_handle",
+            )
+        return self._handle
+
+    @property
+    def closed(self) -> bool:
+        """True if the native handle has been released."""
+        return self._handle is None or not self._handle.value
+
+    def close(self) -> None:
+        """Releases the underlying native handle (idempotent)."""
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            handle = self._handle
+            self._handle = None
+            if handle is not None and handle.value:
+                self._free(handle)
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

@@ -128,3 +128,7 @@ def error_for_status(
     cls = _STATUS_MAP.get(status, FoloError) if status is not None else FoloError
     text = message or f"FOLO native call failed with status {status_code}"
     return cls(text, status=status, code=code)
+
+
+def _invalid_config(message: str) -> FoloInvalidConfigError:
+    return FoloInvalidConfigError(message, status=FoloStatus.INVALID_CONFIG, code="invalid_config")
