@@ -298,6 +298,52 @@ describe('Editor ask again, reviewing, async races, and external-change conflict
     expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
   });
 
+  it.each(['reviewLabelImage', 'updateLabelImage'] as const)('keeps a deliberate scroll during %s through the next decode', async (method) => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0', '&show=review');
+    const { sheet, canvas } = scrolledEditor(), pending = holdApiMethod(method);
+    sheet.scrollTop = 0;
+    if (method === 'reviewLabelImage') click(inEditor('Looks right'));
+    else { addBox(); pressKey('Enter', {}, canvas); }
+    expect(pending.spy).toHaveBeenCalledOnce();
+    sheet.dispatchEvent(new Event('touchmove', { bubbles: true }));
+    sheet.scrollTop = 220;
+    pending.go(); await waitImage('24');
+    expect(sheet.scrollTop).toBe(220);
+    sheet.scrollTop = 275;
+    pressKey('j'); await waitImage('25');
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+  });
+
+  it('allows J to reveal the photo while Next retains its original focus', async () => {
+    stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0');
+    const next = byAria('Next image');
+    next.focus(); click(next); await waitImage('24');
+    const { sheet, canvas } = scrolledEditor();
+    pressKey('j', {}, next); await waitImage('25');
+    expect(document.activeElement).toBe(next);
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+  });
+
+  it('distinguishes a visible strip of the photo from its empty letterbox margin', async () => {
+    stubMatchMedia(true);
+    const list = hub.api.labelImages.bind(hub.api);
+    vi.spyOn(hub.api, 'labelImages').mockImplementation(async (...args) => {
+      const page = await list(...args);
+      return { ...page, images: page.images.map((image) => ({ ...image, width: 1600, height: 200 })) };
+    });
+    await openEditor(env, '1');
+    const { sheet, canvas } = scrolledEditor();
+    // The 280×210 frame has 87.5 pixels of padding above and below the 280×35 photo.
+    sheet.scrollTop = 182;
+    pressKey('j'); await waitImage('2');
+    expect(sheet.scrollTop).toBe(182); // half a pixel of the photo remains
+    sheet.scrollTop = 183;
+    pressKey('u'); await waitImage('3');
+    expect(canvas.getBoundingClientRect().bottom - 87.5).toBeGreaterThan(sheet.getBoundingClientRect().top);
+  });
+
   it('yields to a focused control or deliberate scroll while the next image decodes', async () => {
     stubMatchMedia(true);
     await openEditor(env, '23', 'lb_51d0', '&show=review');

@@ -48,7 +48,7 @@ images you may not share with them.
    You can also select either box in the **Boxes** list. The header counts unsaved
    boxes as you work. Use **Next unlabeled** to jump to an image that still needs boxes.
    On phones, moving between images with the arrows, **Next unlabeled**, or `J`, `K` and `U` keeps
-   your scroll position unless the new image is completely out of view.
+   your scroll position as long as some of the photo is visible. Empty margins around the photo don’t count.
 
    To check one class at a time, choose a class and a status above the grid. The status counts and
    the editor’s previous and next buttons follow that selection. **Show all** clears active filters
@@ -68,7 +68,7 @@ images you may not share with them.
    and reviewed. With focus on the canvas, `Enter` saves and advances. `Ctrl+S` or `⌘S` saves and stays on
    the image. Its tile then says Edited and Reviewed. When the agent's boxes are right, **Looks right** (`Enter`) marks them reviewed and opens the next
    image to review. On phones, the editor brings the next image into view after approval or an `Enter`
-   save. If you scroll or focus a control while the image loads, the editor leaves you there.
+   save. If you scroll or focus a control while Studio saves or loads the next image, the editor leaves you there.
    For any frame carrying video provenance, the editor displays a **Video provenance**
    inspector card (clip, timestamp and frame index, primary and optional comparison model, all selection reasons,
    detail note, priority score, split role, and original proposed box count vs current boxes). For unreviewed

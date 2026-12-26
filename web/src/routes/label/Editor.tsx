@@ -32,7 +32,7 @@ import { tooltip } from '$lib/ui/tooltip';
 import { SCROLL_KEYS } from '../firstStep';
 import type { AgentChoice } from './agentChoice';
 import EditCanvas, {
-  adaptBoxesToImage, boxDimensions, copyPrevTooltip, duplicateBox, EditorHints, History, historyTooltip,
+  adaptBoxesToImage, boxDimensions, copyPrevTooltip, duplicateBox, EditorHints, fit, History, historyTooltip,
   newBox, nextToReview, nextUnlabeled, nudge, previousLabeledImage, sameBox, sameBoxes, stretch, tidy,
 } from './EditCanvas';
 import { ProvenancePanel } from './Provenance';
@@ -123,21 +123,30 @@ export default function Editor(props: {
     const root = body.peek(), sheet = root?.closest<HTMLElement>('.body'), canvas = root?.querySelector<HTMLElement>('.canvas-box');
     if (!sheet || !canvas) return;
     const frame = canvas.getBoundingClientRect(), port = sheet.getBoundingClientRect();
-    if (when === 'hidden' && frame.bottom > port.top && frame.top < port.bottom) return;
-    if (frame.top < port.top || frame.bottom > port.bottom) sheet.scrollTop += frame.top - port.top - 8;
+    const cur = img.peek();
+    // A wide image can be completely hidden while the bottom of its canvas is still in view.
+    const margin = when === 'hidden' && cur ? fit(cur.width, cur.height, frame.width, frame.height).oy : 0;
+    const top = frame.top + margin, bottom = frame.bottom - margin;
+    if (when === 'hidden' && bottom > port.top && top < port.bottom) return;
+    if (top < port.top || bottom > port.bottom) sheet.scrollTop += top - port.top - 8;
   };
   let revealOnLoad: (() => void) | null = null;
-  // Loading changes the sheet height and can itself fire scroll events. Yield to user input instead.
-  const cancelReveal = () => { revealOnLoad = null; };
+  // Input can arrive before the save returns as well as during decode. Ignore scroll events
+  // caused by the sheet changing height, and focus that predates the navigation command.
+  let revealVersion = 0;
+  const cancelReveal = () => { revealVersion++; revealOnLoad = null; };
   onCleanup(cancelReveal);
   effect(() => { if (!open.get()) cancelReveal(); });
   onWindow('pointerdown', cancelReveal, true);
   onWindow('touchmove', cancelReveal, { passive: true, capture: true });
   onWindow('wheel', cancelReveal, { passive: true, capture: true });
   onWindow('keydown', (e) => { if (SCROLL_KEYS.has(e.key)) cancelReveal(); }, true);
+  onWindow('focusin', (e) => {
+    if (e.target instanceof Element && e.target.closest('input, textarea, select, button, a')) cancelReveal();
+  }, true);
 
-  function navigateImage(to: string | null, when: 'clipped' | 'hidden') {
-    cancelReveal();
+  function navigateImage(to: string | null, when: 'clipped' | 'hidden', version = revealVersion) {
+    revealOnLoad = null;
     const from = props.imageId, jobId = props.job.id, epoch = hub.epoch;
     props.onnavigate(to);
     // Only this editor action can request a reveal, never a later deep link to the same image.
@@ -145,7 +154,7 @@ export default function Editor(props: {
     const target = router.location;
     revealOnLoad = () => {
       if (router.location !== target || !isCurrent(jobId, epoch, to) || !open.peek() || !matchMedia(media.phone).matches) return;
-      if (document.activeElement?.closest('input, textarea, select, button, a')) return;
+      if (version !== revealVersion) return;
       revealCanvas(when);
     };
   }
@@ -153,9 +162,10 @@ export default function Editor(props: {
   // A save or approval belongs to one visit, even if the user returns to the same image.
   function planAdvance(id: string, action: 'save' | 'review') {
     const source = router.location, jobId = props.job.id, epoch = hub.epoch, next = nextToReview(props.images, id);
+    const version = revealVersion;
     return () => {
       if (router.location !== source || !isCurrent(jobId, epoch, id) || !open.peek() || !atImage(jobId, id)) return;
-      if (next) navigateImage(next, 'clipped');
+      if (next) navigateImage(next, 'clipped', version);
       else if (action === 'review') status.success('Reviewed', 'Every labeled image here is reviewed.');
     };
   }
@@ -299,7 +309,7 @@ export default function Editor(props: {
   const unsaved = () => !!img.peek() && dirty.peek();
   const go = (to: string) => (unsaved() ? leaving.set({ to }) : navigateImage(to, 'hidden'));
   async function answer(keep: 'save' | 'discard') {
-    const ask = leaving.peek();
+    const ask = leaving.peek(), version = revealVersion;
     if (!ask || leaveSaving.peek()) return;
     if (keep === 'save') {
       if (locked.peek()) return;
@@ -310,7 +320,7 @@ export default function Editor(props: {
       if (!ok || leaving.peek() !== ask || !isCurrent(jobId, epoch, id)) { if (!disposed && leaving.peek() === ask) leaving.set(null); return; }
     }
     leaving.set(null); draft.set(base.peek());
-    if (ask.proceed) ask.proceed(); else navigateImage(ask.to, 'hidden');
+    if (ask.proceed) ask.proceed(); else navigateImage(ask.to, 'hidden', version);
   }
 
   effect(() => router.guard((to, proceed) => !unsaved() || (to.path === router.route.path && to.query.get('image') === props.imageId) ? true : (leaving.set({ to: null, proceed }), false)));
