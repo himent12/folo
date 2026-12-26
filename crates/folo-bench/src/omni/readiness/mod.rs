@@ -24,14 +24,14 @@ pub mod tracker;
 
 use std::collections::HashSet;
 
-use folo_data::world::{ALL_ENV_NAMES, EnvConfig, PolicyKind, create_env};
+use folo_data::world::{ALL_ENV_NAMES, PolicyKind};
 use serde::{Deserialize, Serialize};
 
 pub use folo_api::OMNI_READINESS_ENGINE_VERSION;
 
 use super::{OmniBenchError, Result};
+use crate::world::MAX_BENCH_FRAME_BYTES;
 use crate::world::config::{validate_policy, validate_resolution};
-use crate::world::{MAX_BENCH_FRAME_BYTES, MIN_WORLD_RESOLUTION};
 
 pub use eval::{apply_lighting_shift, evaluate_omni_readiness};
 pub use tracker::{DetectorKalmanTrackerEntry, KalmanTrackerConfig};
@@ -97,23 +97,7 @@ impl OmniReadinessConfig {
     /// Validates every field of this readiness configuration and enforces bounded RGB memory usage.
     pub fn validate(&self) -> Result<()> {
         let canonical = self.canonical_env_name()?;
-        if self.continuous {
-            let probe = create_env(
-                &canonical,
-                EnvConfig {
-                    resolution: [MIN_WORLD_RESOLUTION, MIN_WORLD_RESOLUTION],
-                    max_steps: 1,
-                    continuous: Some(true),
-                    ..EnvConfig::default()
-                },
-            )
-            .map_err(|e| OmniBenchError::Config(e.to_string()))?;
-            if !probe.action_space().is_continuous() {
-                return Err(OmniBenchError::Config(format!(
-                    "environment `{canonical}` only supports discrete actions and does not support continuous mode"
-                )));
-            }
-        }
+        super::config::validate_action_mode(&canonical, self.continuous)?;
         validate_resolution(self.resolution).map_err(OmniBenchError::Config)?;
         if self.resolutions.is_empty() {
             return Err(OmniBenchError::Config(

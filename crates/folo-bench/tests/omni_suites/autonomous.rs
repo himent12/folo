@@ -1,6 +1,7 @@
 //! Tests for unprivileged action-free autonomous causal forecasting (`Axis 3b`) and passive stress
 //! detection (`Axis 2b`) in `folo_bench::omni`.
 
+use super::in_pool;
 use folo_api::OmniEvalReport;
 use folo_bench::omni::{
     CopyLastOmniEntry, OmniBenchConfig, OmniBenchError, OmniEntry, OmniOracleEntry, OmniStepOut,
@@ -28,10 +29,6 @@ fn base_cfg(env_name: &str) -> OmniBenchConfig {
         eval_autonomous_forecast: true,
         eval_passive_stress: true,
     }
-}
-
-fn in_pool<T: Send>(threads: usize, f: &(dyn Fn() -> T + Sync)) -> T {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
 }
 
 /// Autonomous test contestant verifying `reset_passive` receives empty `context_actions`,

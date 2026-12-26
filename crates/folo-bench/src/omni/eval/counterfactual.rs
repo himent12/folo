@@ -8,24 +8,13 @@ use rayon::prelude::*;
 use super::{env_err, sanitize_detection, validate_step_out};
 use crate::omni::config::OmniBenchConfig;
 use crate::omni::{OmniBenchError, OmniEntry, OmniStepOut, Result};
-use crate::world::WorldRolloutContext;
-use crate::world::eval::{CfPrefix, CfPrefixSpec, build_cf_prefix, score_pixel_cf_frames};
+use crate::world::eval::{CounterfactualCase, score_pixel_cf_frames};
 use crate::world::report::clean_f64;
 
 pub(super) struct CounterfactualSummary {
     pub(super) acs_accuracy: Option<f64>,
     pub(super) acs_divergence: f64,
     pub(super) object_acs_accuracy: Option<f64>,
-}
-
-struct CounterfactualCase {
-    ctx: WorldRolloutContext,
-    action_1: Action,
-    action_2: Action,
-    gt_1_frames: Vec<Image>,
-    gt_2_frames: Vec<Image>,
-    gt_1_boxes: Vec<Vec<FrameBox>>,
-    gt_2_boxes: Vec<Vec<FrameBox>>,
 }
 
 pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
@@ -45,9 +34,10 @@ pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
     }
 
     let cf_horizon = cfg.horizon.clamp(1, 8);
+    let spec = cfg.episode_spec(env_name, env_tag);
     let cases: Vec<CounterfactualCase> = (0..cfg.counterfactual_pairs)
         .into_par_iter()
-        .map(|pair_idx| generate_counterfactual_case(env_name, env_tag, pair_idx, cf_horizon, cfg))
+        .map(|i| spec.counterfactual(i, cf_horizon, true).map_err(env_err))
         .collect::<Result<Vec<_>>>()?;
 
     let (mut pixel_eligible, mut pixel_matched, mut pixel_pairs_scored) = (0u64, 0u64, 0u64);
@@ -112,38 +102,6 @@ pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
         },
         object_acs_accuracy: (obj_eligible > 0).then(|| clean_f64(obj_matched as f64 / obj_eligible as f64)),
     })
-}
-
-fn generate_counterfactual_case(
-    env_name: &str,
-    env_tag: u64,
-    pair_idx: usize,
-    cf_horizon: usize,
-    cfg: &OmniBenchConfig,
-) -> Result<CounterfactualCase> {
-    let CfPrefix { ctx, env, action_1, action_2 } = build_cf_prefix(&CfPrefixSpec {
-        env_name,
-        env_tag,
-        pair_idx,
-        context_len: cfg.context_len,
-        cf_horizon,
-        resolution: cfg.resolution,
-        seed: cfg.seed,
-        policy: &cfg.policy,
-        continuous: cfg.continuous.then_some(true),
-    })
-    .map_err(env_err)?;
-
-    let (mut gt_env_1, mut gt_env_2) = (env.clone_box(), env);
-    let (mut gt_1_frames, mut gt_2_frames) = (Vec::with_capacity(cf_horizon), Vec::with_capacity(cf_horizon));
-    let (mut gt_1_boxes, mut gt_2_boxes) = (Vec::with_capacity(cf_horizon), Vec::with_capacity(cf_horizon));
-    for _ in 0..cf_horizon {
-        gt_1_frames.push(gt_env_1.step(&action_1).frame);
-        gt_1_boxes.push(gt_env_1.render_boxes());
-        gt_2_frames.push(gt_env_2.step(&action_2).frame);
-        gt_2_boxes.push(gt_env_2.render_boxes());
-    }
-    Ok(CounterfactualCase { ctx, action_1, action_2, gt_1_frames, gt_2_frames, gt_1_boxes, gt_2_boxes })
 }
 
 fn rollout_cf_branch<E: OmniEntry + ?Sized>(

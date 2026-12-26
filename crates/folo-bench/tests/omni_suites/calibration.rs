@@ -1,6 +1,7 @@
 //! Analytical, determinism, thread-independence, OOD/prior-mismatch probe, and golden-preservation
 //! tests for `folo_bench::omni` calibration & selective-prediction metrics.
 
+use super::in_pool;
 use folo_bench::omni::{
     CopyLastOmniEntry, DEFAULT_CALIBRATION_BINS, OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig, OmniBenchError,
     OmniCalibrationReport, OmniEntry, OmniOracleEntry, OmniStepOut, compute_aurc, compute_auroc,
@@ -27,10 +28,6 @@ fn fast_cal_config(env_name: &str) -> OmniBenchConfig {
         continuous: false,
         ..OmniBenchConfig::default()
     }
-}
-
-fn in_pool<T: Send>(threads: usize, f: &(dyn Fn() -> T + Sync)) -> T {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
 }
 
 #[test]

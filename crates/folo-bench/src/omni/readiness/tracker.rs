@@ -398,16 +398,7 @@ impl OmniEntry for DetectorKalmanTrackerEntry {
     }
 
     fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> {
-        let anticipated = self.predict_only();
-        Ok(OmniStepOut {
-            frame: None,
-            detections: Vec::new(),
-            anticipated_detections: anticipated,
-            reward: None,
-            done: None,
-            predicted_action: None,
-            step_ms: 0.05,
-        })
+        Ok(OmniStepOut::boxes_only(self.predict_only(), 0.05))
     }
 
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {

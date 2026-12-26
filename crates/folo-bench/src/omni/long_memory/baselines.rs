@@ -46,21 +46,7 @@ impl LongMemoryEntry for StatelessMemoryBaseline {
     }
 
     fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> {
-        let dets = detect_visible_sprites(frame);
-        let mut out = Vec::with_capacity(dets.len());
-        for d in dets {
-            let track_id = self.next_id;
-            self.next_id = self.next_id.saturating_add(1);
-            out.push(TrackedDetection {
-                track_id,
-                age: 1,
-                hits: 1,
-                class_id: d.class,
-                score: d.score,
-                bbox: d.bbox,
-            });
-        }
-        Ok(out)
+        Ok(detect_visible_sprites(frame).into_iter().map(|d| new_track(&mut self.next_id, d)).collect())
     }
 }
 
@@ -73,54 +59,101 @@ fn center_dist2(a: &Xyxy, b: &Xyxy) -> f64 {
     dx * dx + dy * dy
 }
 
-/// Deterministic 1-to-1 greedy spatial association matching detections to slots by smallest
-/// predicted center distance (same class, same horizontal lane or within `max_dist`).
-fn match_slots_spatially(
-    slot_boxes: &[Xyxy],
-    slot_classes: &[u32],
-    dets: &[Detection],
-    max_dist: f64,
-    require_same_y: bool,
-) -> Vec<Option<usize>> {
-    let max_d2 = max_dist * max_dist;
-    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-    for (s_idx, (&sb, &sc)) in slot_boxes.iter().zip(slot_classes.iter()).enumerate() {
-        for (d_idx, d) in dets.iter().enumerate() {
-            if d.class != sc {
-                continue;
-            }
-            if require_same_y && ((sb.y1 as f64) - (d.bbox.y1 as f64)).abs() > 1.0 {
-                continue;
-            }
-            let d2 = center_dist2(&sb, &d.bbox);
-            if d2 <= max_d2 {
-                pairs.push((d2, s_idx, d_idx));
-            }
-        }
-    }
-    pairs
-        .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-
-    let mut matched_slot = vec![None; slot_boxes.len()];
-    let mut used_det = vec![false; dets.len()];
-    for (_, s_idx, d_idx) in pairs {
-        if matched_slot[s_idx].is_none() && !used_det[d_idx] {
-            matched_slot[s_idx] = Some(d_idx);
-            used_det[d_idx] = true;
-        }
-    }
-    matched_slot
+fn new_track(next_id: &mut u64, det: Detection) -> TrackedDetection {
+    let track_id = *next_id;
+    *next_id = next_id.saturating_add(1);
+    TrackedDetection { track_id, age: 1, hits: 1, class_id: det.class, score: det.score, bbox: det.bbox }
 }
 
 #[derive(Clone, Debug)]
-struct ShortMemorySlot {
-    track_id: u64,
-    class_id: u32,
-    bbox: Xyxy,
-    score: f32,
-    age: u32,
-    hits: u32,
-    missed_frames: u32,
+struct Slot {
+    track: TrackedDetection,
+    vx: f32,
+    missed: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Slots {
+    next_id: u64,
+    tracks: Vec<Slot>,
+}
+
+impl Slots {
+    fn new() -> Self {
+        Self { next_id: 1, tracks: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.tracks.clear();
+        self.next_id = 1;
+    }
+
+    /// Both baselines match by distance in the same lane. Only the persistent
+    /// oracle advances hidden objects and estimates velocity from consecutive hits.
+    fn update(&mut self, dets: &[Detection], max_age: u32, max_dist: f64, arena: Option<(f32, f32)>) {
+        let mut pairs = Vec::new();
+        for (i, slot) in self.tracks.iter_mut().enumerate() {
+            let b = &mut slot.track.bbox;
+            let previous_x = b.x1;
+            if let Some((left, right)) = arena {
+                let w = b.width();
+                if slot.vx != 0.0 {
+                    (b.x1, slot.vx) = step_reflect_1d(b.x1, slot.vx, left, (right - w).max(left));
+                }
+                b.x2 = b.x1 + w;
+            }
+            for (j, det) in dets.iter().enumerate() {
+                if det.class != slot.track.class_id || (b.y1 as f64 - det.bbox.y1 as f64).abs() > 1.0 {
+                    continue;
+                }
+                let d2 = center_dist2(b, &det.bbox);
+                if d2 <= max_dist * max_dist {
+                    pairs.push((d2, i, j, previous_x));
+                }
+            }
+            slot.track.age = slot.track.age.saturating_add(1);
+        }
+        pairs.sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+        });
+        let mut matched = vec![false; self.tracks.len()];
+        let mut used = vec![false; dets.len()];
+        for (_, i, j, previous_x) in pairs {
+            if matched[i] || used[j] {
+                continue;
+            }
+            matched[i] = true;
+            used[j] = true;
+            let slot = &mut self.tracks[i];
+            let d = dets[j];
+            if arena.is_some() && slot.missed == 0 {
+                let dx = d.bbox.x1 - previous_x;
+                if dx != 0.0 {
+                    slot.vx = dx;
+                }
+            }
+            slot.track.bbox = d.bbox;
+            slot.track.score = d.score;
+            slot.track.hits = slot.track.hits.saturating_add(1);
+            slot.missed = 0;
+        }
+        for (slot, hit) in self.tracks.iter_mut().zip(matched) {
+            if !hit {
+                slot.missed = slot.missed.saturating_add(1);
+            }
+        }
+        self.tracks.retain(|s| s.missed <= max_age);
+        // Retention preserves order and IDs are allocated monotonically.
+        for (&d, assigned) in dets.iter().zip(used) {
+            if !assigned {
+                self.tracks.push(Slot { track: new_track(&mut self.next_id, d), vx: 0.0, missed: 0 });
+            }
+        }
+    }
+
+    fn detections(&self) -> Vec<TrackedDetection> {
+        self.tracks.iter().map(|s| s.track).collect()
+    }
 }
 
 /// Short-buffer tracker baseline (default `max_age = 30` frames = 1s at 30 FPS): associates
@@ -131,8 +164,7 @@ struct ShortMemorySlot {
 pub struct ShortBufferMemoryBaseline {
     name: String,
     max_age: u32,
-    next_id: u64,
-    slots: Vec<ShortMemorySlot>,
+    slots: Slots,
 }
 
 impl Default for ShortBufferMemoryBaseline {
@@ -154,7 +186,7 @@ impl ShortBufferMemoryBaseline {
 
     /// Creates a short-buffer baseline with custom display name and `max_age` in frames.
     pub fn named(name: impl Into<String>, max_age: u32) -> Self {
-        Self { name: name.into(), max_age, next_id: 1, slots: Vec::new() }
+        Self { name: name.into(), max_age, slots: Slots::new() }
     }
 
     /// Returns the maximum consecutive occluded frames retained before track eviction.
@@ -162,57 +194,9 @@ impl ShortBufferMemoryBaseline {
         self.max_age
     }
 
-    fn observe(&mut self, frame: &Image) -> Vec<TrackedDetection> {
+    fn observe(&mut self, frame: &Image) {
         let dets = detect_visible_sprites(frame);
-        let slot_boxes: Vec<Xyxy> = self.slots.iter().map(|s| s.bbox).collect();
-        let slot_classes: Vec<u32> = self.slots.iter().map(|s| s.class_id).collect();
-        // Match within the same horizontal lane (tolerating horizontal motion during brief occlusions).
-        let matches = match_slots_spatially(&slot_boxes, &slot_classes, &dets, frame.width as f64, true);
-        let mut matched_det = vec![false; dets.len()];
-
-        for (s_idx, slot) in self.slots.iter_mut().enumerate() {
-            slot.age = slot.age.saturating_add(1);
-            if let Some(d_idx) = matches[s_idx] {
-                matched_det[d_idx] = true;
-                let d = &dets[d_idx];
-                slot.bbox = d.bbox;
-                slot.score = d.score;
-                slot.hits = slot.hits.saturating_add(1);
-                slot.missed_frames = 0;
-            } else {
-                slot.missed_frames = slot.missed_frames.saturating_add(1);
-            }
-        }
-        self.slots.retain(|s| s.missed_frames <= self.max_age);
-
-        for (idx, d) in dets.iter().enumerate() {
-            if !matched_det[idx] {
-                let track_id = self.next_id;
-                self.next_id = self.next_id.saturating_add(1);
-                self.slots.push(ShortMemorySlot {
-                    track_id,
-                    class_id: d.class,
-                    bbox: d.bbox,
-                    score: d.score,
-                    age: 1,
-                    hits: 1,
-                    missed_frames: 0,
-                });
-            }
-        }
-
-        self.slots.sort_unstable_by_key(|s| s.track_id);
-        self.slots
-            .iter()
-            .map(|s| TrackedDetection {
-                track_id: s.track_id,
-                age: s.age,
-                hits: s.hits,
-                class_id: s.class_id,
-                score: s.score,
-                bbox: s.bbox,
-            })
-            .collect()
+        self.slots.update(&dets, self.max_age, frame.width as f64, None);
     }
 }
 
@@ -223,29 +207,16 @@ impl LongMemoryEntry for ShortBufferMemoryBaseline {
 
     fn reset(&mut self, warmup_frames: &[Image]) -> Result<()> {
         self.slots.clear();
-        self.next_id = 1;
         for f in warmup_frames {
-            let _ = self.observe(f);
+            self.observe(f);
         }
         Ok(())
     }
 
     fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> {
-        Ok(self.observe(frame))
+        self.observe(frame);
+        Ok(self.slots.detections())
     }
-}
-
-#[derive(Clone, Debug)]
-struct PersistentSlot {
-    track_id: u64,
-    class_id: u32,
-    bbox: Xyxy,
-    prev_visible_bbox: Option<Xyxy>,
-    vx: f32,
-    score: f32,
-    age: u32,
-    hits: u32,
-    missed_frames: u32,
 }
 
 /// Persistent object-slot memory oracle baseline (retains slots across `900+` frames, default
@@ -256,9 +227,8 @@ struct PersistentSlot {
 pub struct PersistentSlotOracleBaseline {
     name: String,
     max_age: u32,
-    next_id: u64,
     arena_x: Option<(f32, f32)>,
-    slots: Vec<PersistentSlot>,
+    slots: Slots,
 }
 
 impl Default for PersistentSlotOracleBaseline {
@@ -275,102 +245,17 @@ impl PersistentSlotOracleBaseline {
 
     /// Creates a persistent-slot baseline with custom display name and `max_age` in frames.
     pub fn named(name: impl Into<String>, max_age: u32) -> Self {
-        Self { name: name.into(), max_age, next_id: 1, arena_x: None, slots: Vec::new() }
+        Self { name: name.into(), max_age, arena_x: None, slots: Slots::new() }
     }
 
-    fn observe(&mut self, frame: &Image) -> Vec<TrackedDetection> {
+    fn observe(&mut self, frame: &Image) {
         if self.arena_x.is_none() {
             self.arena_x = detect_arena_x_bounds(frame);
         }
         let dets = detect_visible_sprites(frame);
-        let (a0, a1) = self.arena_x.unwrap_or((0.0, frame.width as f32));
-
-        // Predict every existing slot forward by one continuous step BEFORE matching detections.
-        let mut pred_boxes = Vec::with_capacity(self.slots.len());
-        let mut pred_vxs = Vec::with_capacity(self.slots.len());
-        let mut slot_classes = Vec::with_capacity(self.slots.len());
-        for slot in &self.slots {
-            let w = slot.bbox.width();
-            let x_min = a0;
-            let x_max = (a1 - w).max(x_min);
-            let (nx, nvx) = if slot.vx != 0.0 {
-                step_reflect_1d(slot.bbox.x1, slot.vx, x_min, x_max)
-            } else {
-                (slot.bbox.x1, 0.0)
-            };
-            pred_boxes.push(Xyxy::new(nx, slot.bbox.y1, nx + w, slot.bbox.y2));
-            pred_vxs.push(nvx);
-            slot_classes.push(slot.class_id);
-        }
-
-        // Tight spatial association against predicted positions (max 2.5px center error): rejects
-        // newly-appearing distractors and matches returning objects by exact spatiotemporal state.
-        let matches = match_slots_spatially(&pred_boxes, &slot_classes, &dets, 2.5, true);
-        let mut matched_det = vec![false; dets.len()];
-
-        for (s_idx, slot) in self.slots.iter_mut().enumerate() {
-            slot.age = slot.age.saturating_add(1);
-            if let Some(d_idx) = matches[s_idx] {
-                matched_det[d_idx] = true;
-                let d = &dets[d_idx];
-                if slot.missed_frames == 0
-                    && let Some(prev) = slot.prev_visible_bbox
-                {
-                    let dx = d.bbox.x1 - prev.x1;
-                    if dx != 0.0 {
-                        slot.vx = dx;
-                    } else if slot.vx != 0.0 {
-                        // A zero step on a moving sprite can only occur right at a wall reflection.
-                        slot.vx = pred_vxs[s_idx];
-                    }
-                } else {
-                    slot.vx = pred_vxs[s_idx];
-                }
-                slot.bbox = d.bbox;
-                slot.prev_visible_bbox = Some(d.bbox);
-                slot.score = d.score;
-                slot.hits = slot.hits.saturating_add(1);
-                slot.missed_frames = 0;
-            } else {
-                slot.missed_frames = slot.missed_frames.saturating_add(1);
-                if slot.missed_frames <= self.max_age {
-                    slot.bbox = pred_boxes[s_idx];
-                    slot.vx = pred_vxs[s_idx];
-                }
-            }
-        }
-        self.slots.retain(|s| s.missed_frames <= self.max_age);
-
-        for (idx, d) in dets.iter().enumerate() {
-            if !matched_det[idx] {
-                let track_id = self.next_id;
-                self.next_id = self.next_id.saturating_add(1);
-                self.slots.push(PersistentSlot {
-                    track_id,
-                    class_id: d.class,
-                    bbox: d.bbox,
-                    prev_visible_bbox: Some(d.bbox),
-                    vx: 0.0,
-                    score: d.score,
-                    age: 1,
-                    hits: 1,
-                    missed_frames: 0,
-                });
-            }
-        }
-
-        self.slots.sort_unstable_by_key(|s| s.track_id);
-        self.slots
-            .iter()
-            .map(|s| TrackedDetection {
-                track_id: s.track_id,
-                age: s.age,
-                hits: s.hits,
-                class_id: s.class_id,
-                score: s.score,
-                bbox: s.bbox,
-            })
-            .collect()
+        let arena = self.arena_x.unwrap_or((0.0, frame.width as f32));
+        // Tight prediction gate rejects newly appearing distractors.
+        self.slots.update(&dets, self.max_age, 2.5, Some(arena));
     }
 }
 
@@ -381,16 +266,16 @@ impl LongMemoryEntry for PersistentSlotOracleBaseline {
 
     fn reset(&mut self, warmup_frames: &[Image]) -> Result<()> {
         self.slots.clear();
-        self.next_id = 1;
         self.arena_x = warmup_frames.first().and_then(detect_arena_x_bounds);
         for f in warmup_frames {
-            let _ = self.observe(f);
+            self.observe(f);
         }
         Ok(())
     }
 
     fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> {
-        Ok(self.observe(frame))
+        self.observe(frame);
+        Ok(self.slots.detections())
     }
 }
 

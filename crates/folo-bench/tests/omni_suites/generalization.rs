@@ -1,6 +1,7 @@
 //! Integration, separation, transform, determinism, thread-independence, and serde tests for the
 //! zero-shot unseen-venue generalization benchmark (`folo_bench::omni::generalization`).
 
+use super::in_pool;
 use folo_bench::omni::generalization::apply_lighting_shift;
 use folo_bench::omni::{
     CameraShift, LightingShift, OMNI_BENCH_ENGINE_VERSION, OMNI_GENERALIZATION_ENGINE_VERSION,
@@ -11,10 +12,6 @@ use folo_bench::world::{MAX_PSNR_DB, WorldRolloutContext};
 use folo_data::Image;
 use folo_data::world::{Action, Environment, FrameBox, ProceduralEnv};
 use folo_vision::Detection;
-
-fn in_pool<T: Send>(threads: usize, f: &(dyn Fn() -> T + Sync)) -> T {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
-}
 
 /// Wrapper altering reported wall-clock timings to prove fingerprints ignore timing jitter.
 struct SlowWrapper<E> {

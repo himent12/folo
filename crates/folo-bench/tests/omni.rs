@@ -73,6 +73,7 @@ struct HookOmni {
     bad_rollout_mode: u8,
     suppress_after_step0: Option<Vec<Detection>>,
     mpc_action: Option<Action>,
+    plans: Vec<WorldRolloutContext>,
 }
 
 impl HookOmni {
@@ -89,6 +90,7 @@ impl HookOmni {
             bad_rollout_mode: 0,
             suppress_after_step0: None,
             mpc_action: None,
+            plans: Vec::new(),
         }
     }
 }
@@ -162,6 +164,7 @@ impl OmniEntry for HookOmni {
                 bad_rollout_mode: self.bad_rollout_mode,
                 suppress_after_step0: self.suppress_after_step0.clone(),
                 mpc_action: self.mpc_action.clone(),
+                plans: self.plans.clone(),
             }) as Box<dyn OmniEntry>
         })
     }
@@ -170,10 +173,29 @@ impl OmniEntry for HookOmni {
         ctx: &WorldRolloutContext,
         env_name: &str,
     ) -> folo_bench::omni::Result<Option<(Action, f64)>> {
+        self.plans.push(ctx.clone());
         if let Some(act) = &self.mpc_action {
             return Ok(Some((act.clone(), 0.2)));
         }
         self.inner.plan_action(ctx, env_name)
+    }
+}
+
+#[test]
+fn mpc_context_is_the_trailing_window_of_the_full_replay() {
+    for context_len in [1, 4] {
+        let cfg = OmniBenchConfig { context_len, eval_mpc_episodes: 1, ..tiny_config("arena") };
+        let mut entry = HookOmni::oracle();
+        evaluate_omni_entry(&cfg, &mut entry).unwrap();
+        assert!(entry.plans.len() > context_len);
+        for (step, ctx) in entry.plans.iter().enumerate() {
+            assert_eq!(ctx.prefix_actions.len(), context_len - 1 + step);
+            assert_eq!(ctx.context_actions, ctx.prefix_actions[step..]);
+            let mut env = create_env(&ctx.env_name, ctx.env_config.clone()).unwrap();
+            let mut frames = vec![env.reset(ctx.episode_seed).frame];
+            frames.extend(ctx.prefix_actions.iter().map(|a| env.step(a).frame));
+            assert_eq!(ctx.context_frames, frames[step..]);
+        }
     }
 }
 

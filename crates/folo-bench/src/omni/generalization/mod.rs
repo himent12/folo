@@ -19,17 +19,18 @@ mod venues;
 
 use folo_data::world::env::procedural::MAX_PROCEDURAL_STEPS;
 use folo_data::world::{
-    Action, ActionSpace, EnvConfig, Environment, FrameBox, ProceduralEnv, ProceduralEnvSpec, mse, ssim,
+    Action, ActionSpace, EnvConfig, Environment, FrameBox, ProceduralEnv, ProceduralEnvSpec,
 };
 use folo_data::{Image, Rng, mix_seed};
-use folo_vision::{Detection, Evaluator, Truth, Xyxy};
+use folo_vision::{Detection, Evaluator, Truth};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::entries::frame_boxes_to_truths;
+use super::eval::{box_iou_f64, sanitize_detections, validate_latency, validate_step_out};
 use super::{OmniBenchError, OmniEntry, Result};
 use crate::world::WorldRolloutContext;
-use crate::world::eval::{env_domain_tag, finite_psnr, validate_frame_and_reward};
+use crate::world::eval::env_domain_tag;
 use crate::world::report::{Digest128, clean_f64};
 
 pub use entries::{ProceduralCopyLastEntry, ProceduralOracleOmniEntry};
@@ -201,49 +202,36 @@ fn generate_venue_episode(
 
     let mut context_frames = Vec::with_capacity(cfg.context_len);
     let mut context_boxes = Vec::with_capacity(cfg.context_len);
-    let mut context_actions = Vec::with_capacity(warmup);
     let mut prefix_actions = Vec::with_capacity(warmup);
     context_frames.push(init_frame);
     context_boxes.push(init_boxes);
-
-    let mut prev_act: Option<Action> = None;
-    for s in 0..warmup {
-        let action = sample_exploratory_action(
-            &action_space,
-            &venue.env_spec.action_bindings,
-            prev_act.as_ref(),
-            s,
-            &mut act_rng,
-        );
-        let out = env.step(&action);
-        let (frame, boxes) =
-            transform_venue_observation(&out.frame, &env.render_boxes(), venue.lighting, venue.camera)?;
-        prefix_actions.push(action.clone());
-        context_actions.push(action.clone());
-        context_frames.push(frame);
-        context_boxes.push(boxes);
-        prev_act = Some(action);
-    }
-
     let mut actions = Vec::with_capacity(cfg.horizon);
     let mut step_frames = Vec::with_capacity(cfg.horizon);
     let mut step_boxes = Vec::with_capacity(cfg.horizon);
-    for h in 0..cfg.horizon {
+
+    // Sticky actions continue across the context/forecast boundary.
+    for step in 0..warmup + cfg.horizon {
         let action = sample_exploratory_action(
             &action_space,
             &venue.env_spec.action_bindings,
-            prev_act.as_ref(),
-            warmup + h,
+            actions.last().or_else(|| prefix_actions.last()),
+            step,
             &mut act_rng,
         );
         let out = env.step(&action);
         let (frame, boxes) =
             transform_venue_observation(&out.frame, &env.render_boxes(), venue.lighting, venue.camera)?;
-        actions.push(action.clone());
-        step_frames.push(frame);
-        step_boxes.push(boxes);
-        prev_act = Some(action);
+        if step < warmup {
+            prefix_actions.push(action);
+            context_frames.push(frame);
+            context_boxes.push(boxes);
+        } else {
+            actions.push(action);
+            step_frames.push(frame);
+            step_boxes.push(boxes);
+        }
     }
+    let context_actions = prefix_actions.clone();
 
     let env_cfg = EnvConfig {
         resolution: venue.env_spec.resolution,
@@ -263,56 +251,7 @@ fn generate_venue_episode(
     Ok(VenueEpisode { ctx, context_boxes, actions, step_frames, step_boxes })
 }
 
-#[inline]
-fn sanitize_det(d: &Detection, num_classes: usize, resolution: [u32; 2]) -> Option<Detection> {
-    let (wf, hf) = (resolution[0] as f32, resolution[1] as f32);
-    if (d.class as usize) < num_classes
-        && [d.score, d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2].into_iter().all(f32::is_finite)
-        && d.bbox.x2 > d.bbox.x1
-        && d.bbox.y2 > d.bbox.y1
-    {
-        let (x1, y1) = (d.bbox.x1.clamp(0.0, wf), d.bbox.y1.clamp(0.0, hf));
-        let (x2, y2) = (d.bbox.x2.clamp(0.0, wf), d.bbox.y2.clamp(0.0, hf));
-        if x2 > x1 && y2 > y1 {
-            return Some(Detection {
-                bbox: Xyxy::new(x1, y1, x2, y2),
-                score: d.score.clamp(0.0, 1.0),
-                class: d.class,
-            });
-        }
-    }
-    None
-}
-
-fn sanitize_dets(dets: &[Detection], num_classes: usize, resolution: [u32; 2]) -> Vec<Detection> {
-    dets.iter().filter_map(|d| sanitize_det(d, num_classes, resolution)).collect()
-}
-
-fn validate_latency(op: &str, ms: f64) -> Result<()> {
-    if !ms.is_finite() || ms < 0.0 {
-        return Err(OmniBenchError::Entry(format!("{op} latency must be finite and >= 0.0, got {ms}")));
-    }
-    Ok(())
-}
-
-#[inline]
-fn box_iou_f64(a: Xyxy, b: Xyxy) -> f64 {
-    let ix1 = (a.x1 as f64).max(b.x1 as f64);
-    let iy1 = (a.y1 as f64).max(b.y1 as f64);
-    let ix2 = (a.x2 as f64).min(b.x2 as f64);
-    let iy2 = (a.y2 as f64).min(b.y2 as f64);
-    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
-    if inter <= 0.0 {
-        return 0.0;
-    }
-    let area_a = ((a.x2 as f64) - (a.x1 as f64)).max(0.0) * ((a.y2 as f64) - (a.y1 as f64)).max(0.0);
-    let area_b = ((b.x2 as f64) - (b.x1 as f64)).max(0.0) * ((b.y2 as f64) - (b.y1 as f64)).max(0.0);
-    let union = area_a + area_b - inter;
-    if union > 0.0 { inter / union } else { 0.0 }
-}
-
-/// Minimum confidence threshold used for hard entity-tracking F1 / centroid error matching so
-/// low-confidence tail boxes emitted for full-PR-curve `mAP@0.50` sweeps do not collapse `entity_iou_f1`.
+/// Ignore low-confidence PR-curve tails only for hard entity F1 and centroid error.
 const ENTITY_TRACK_CONF_THRESH: f32 = 0.25;
 
 #[derive(Default)]
@@ -346,7 +285,7 @@ impl BoxTrackAccum {
                 if matched[j] || gt.class != det.class {
                     continue;
                 }
-                let iou = box_iou_f64(det.bbox, gt.bbox);
+                let iou = box_iou_f64(&det.bbox, &gt.bbox);
                 if iou >= best_iou && (best_idx.is_none() || iou > best_iou) {
                     best_iou = iou;
                     best_idx = Some(j);
@@ -399,9 +338,7 @@ fn evaluate_venue<E: OmniEntry + ?Sized>(
             ep.actions.iter().zip(ep.step_frames.iter().zip(&ep.step_boxes)).enumerate()
         {
             let out = entry.step_rollout(action)?;
-            validate_latency("step_rollout", out.step_ms)?;
-            validate_frame_and_reward(out.frame.as_ref(), out.reward, resolution)
-                .map_err(OmniBenchError::Entry)?;
+            validate_step_out("step_rollout", &out, resolution)?;
             if out.frame.is_some() {
                 seen_frame_some = true;
             } else {
@@ -413,7 +350,7 @@ fn evaluate_venue<E: OmniEntry + ?Sized>(
                         .into(),
                 ));
             }
-            let preds = sanitize_dets(&out.anticipated_detections, num_classes, resolution);
+            let preds = sanitize_detections(&out.anticipated_detections, num_classes, resolution);
             let truths = frame_boxes_to_truths(gt_boxes, resolution);
             if h == 0 {
                 forecast_h1_eval.add_image(&preds, &truths);
@@ -428,17 +365,7 @@ fn evaluate_venue<E: OmniEntry + ?Sized>(
     let (psnr_1, ssim_1) = if seen_frame_some && !h1_pairs.is_empty() {
         let per_ep: Vec<(f64, f64)> = h1_pairs
             .par_iter()
-            .map(|(pred_frame, gt_frame)| {
-                let s_mse = mse(pred_frame, gt_frame).map_err(|e| OmniBenchError::Env(e.to_string()))?;
-                let s_psnr =
-                    finite_psnr(pred_frame, gt_frame).map_err(|e| OmniBenchError::Env(e.to_string()))?;
-                let s_ssim = if s_mse == 0.0 {
-                    1.0
-                } else {
-                    ssim(pred_frame, gt_frame).map_err(|e| OmniBenchError::Env(e.to_string()))?
-                };
-                Ok((s_psnr, s_ssim))
-            })
+            .map(|(pred_frame, gt_frame)| super::eval::frame_quality(pred_frame, gt_frame))
             .collect::<Result<Vec<_>>>()?;
         let n = per_ep.len() as f64;
         let p_sum: f64 = per_ep.iter().map(|(p, _)| *p).sum();
@@ -460,7 +387,7 @@ fn evaluate_venue<E: OmniEntry + ?Sized>(
             let (dets, ms) = entry.detect_static(frame)?;
             validate_latency("detect_static", ms)?;
             clean_eval.add_image(
-                &sanitize_dets(&dets, num_classes, resolution),
+                &sanitize_detections(&dets, num_classes, resolution),
                 &frame_boxes_to_truths(boxes, resolution),
             );
         }

@@ -1,9 +1,8 @@
 //! Axis 2 counterfactual action-sensitivity case generation, rollout, and scoring.
 
-use folo_data::world::{
-    Action, ActionSpace, EnvConfig, Environment, Policy, PolicyKind, ScriptedPolicy, create_env, l1,
-};
-use folo_data::{DataError, Image, Rng, mix_seed};
+use super::EpisodeSpec;
+use folo_data::world::{Action, ActionSpace, FrameBox, l1};
+use folo_data::{DataError, Image};
 use rayon::prelude::*;
 
 use super::{env_err, validate_prediction};
@@ -11,12 +10,14 @@ use crate::world::config::WorldBenchConfig;
 use crate::world::report::{CounterfactualMetrics, clean_f64};
 use crate::world::{Result, WorldEntry, WorldRolloutContext};
 
-struct CounterfactualCase {
-    ctx: WorldRolloutContext,
-    action_1: Action,
-    action_2: Action,
-    gt_1: Vec<Image>,
-    gt_2: Vec<Image>,
+pub(crate) struct CounterfactualCase {
+    pub(crate) ctx: WorldRolloutContext,
+    pub(crate) action_1: Action,
+    pub(crate) action_2: Action,
+    pub(crate) gt_1_frames: Vec<Image>,
+    pub(crate) gt_2_frames: Vec<Image>,
+    pub(crate) gt_1_boxes: Vec<Vec<FrameBox>>,
+    pub(crate) gt_2_boxes: Vec<Vec<FrameBox>>,
 }
 
 pub(crate) struct PairEval {
@@ -45,14 +46,15 @@ pub(super) fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
     }
 
     // Generate all ground-truth counterfactual branch pairs in parallel via `Environment::clone_box()`.
+    let spec = cfg.episode_spec(env_name, env_tag);
+    let cf_horizon = cfg.counterfactual_horizon as usize;
     let cases: Vec<CounterfactualCase> = (0..cfg.counterfactual_pairs)
         .into_par_iter()
-        .map(|pair_idx| generate_counterfactual_case(env_name, env_tag, pair_idx, cfg))
+        .map(|i| spec.counterfactual(i as usize, cf_horizon, false).map_err(env_err))
         .collect::<Result<Vec<_>>>()?;
 
     // Run and score each pair sequentially (using `fork()` when supported, else resetting from context),
     // immediately releasing each pair's predictions so peak memory stays within `MAX_BENCH_FRAME_BYTES`.
-    let cf_horizon = cfg.counterfactual_horizon as usize;
     let mut eligible_count = 0u64;
     let mut matched_count = 0u64;
     let mut acs_div_sum = 0.0f64;
@@ -71,7 +73,8 @@ pub(super) fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
         };
         let p1_refs: Vec<&Image> = pred_1.iter().collect();
         let p2_refs: Vec<&Image> = pred_2.iter().collect();
-        let ev = score_pixel_cf_frames(&p1_refs, &p2_refs, &case.gt_1, &case.gt_2).map_err(env_err)?;
+        let ev = score_pixel_cf_frames(&p1_refs, &p2_refs, &case.gt_1_frames, &case.gt_2_frames)
+            .map_err(env_err)?;
         if ev.eligible {
             eligible_count += 1;
             if ev.matched {
@@ -99,101 +102,34 @@ pub(super) fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
     })
 }
 
-pub(crate) struct CfPrefix {
-    pub(crate) ctx: WorldRolloutContext,
-    pub(crate) env: Box<dyn Environment>,
-    pub(crate) action_1: Action,
-    pub(crate) action_2: Action,
-}
-
-pub(crate) struct CfPrefixSpec<'a> {
-    pub(crate) env_name: &'a str,
-    pub(crate) env_tag: u64,
-    pub(crate) pair_idx: usize,
-    pub(crate) context_len: usize,
-    pub(crate) cf_horizon: usize,
-    pub(crate) resolution: [u32; 2],
-    pub(crate) seed: u64,
-    pub(crate) policy: &'a PolicyKind,
-    pub(crate) continuous: Option<bool>,
-}
-
-pub(crate) fn build_cf_prefix(spec: &CfPrefixSpec<'_>) -> std::result::Result<CfPrefix, DataError> {
-    let min_warmup = spec.context_len - 1;
-    let extra_warmup = (spec.pair_idx % 4) * 2;
-    let env_cfg = EnvConfig {
-        resolution: spec.resolution,
-        fps: 15.0,
-        max_steps: (min_warmup + extra_warmup + spec.cf_horizon + 32) as u32,
-        continuous: spec.continuous,
-    };
-    let mut env = create_env(spec.env_name, env_cfg.clone())?;
-    let action_space = env.action_space();
-    let episode_seed = mix_seed(&[spec.seed, spec.env_tag, 0xCF01_0001, spec.pair_idx as u64]);
-    let mut policy_rng = Rng::derive(&[spec.seed, spec.env_tag, 0xCF02_0001, spec.pair_idx as u64]);
-    let mut policy = ScriptedPolicy::new(spec.policy.clone());
-    policy.reset();
-
-    let init = env.reset(episode_seed);
-    let mut all_frames = Vec::with_capacity(min_warmup + extra_warmup + 1);
-    let mut prefix_actions = Vec::with_capacity(min_warmup + extra_warmup);
-    all_frames.push(init.frame);
-    let mut cur_info = init.info;
-    let mut cur_done = init.done;
-
-    for step in 0..(min_warmup + extra_warmup) {
-        if step >= min_warmup && cur_done.is_done() {
-            break;
+impl EpisodeSpec<'_> {
+    /// Fork a single warmed simulator. World scoring needs only pixels, Omni also scores boxes.
+    pub(crate) fn counterfactual(
+        &self,
+        pair_idx: usize,
+        horizon: usize,
+        boxes: bool,
+    ) -> std::result::Result<CounterfactualCase, DataError> {
+        let prefix =
+            self.warmup(pair_idx, [0xCF01_0001, 0xCF02_0001], (pair_idx % 4) * 2, horizon + 32, false)?;
+        let ctx = prefix.ctx;
+        let (action_1, action_2) = contrasting_action_pair(self.env_name, &ctx.action_space, pair_idx);
+        let (mut first, mut second) = (prefix.env.clone_box(), prefix.env);
+        let (mut gt_1_frames, mut gt_2_frames) = (Vec::with_capacity(horizon), Vec::with_capacity(horizon));
+        let n = if boxes { horizon } else { 0 };
+        let (mut gt_1_boxes, mut gt_2_boxes) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for _ in 0..horizon {
+            gt_1_frames.push(first.step(&action_1).frame);
+            if boxes {
+                gt_1_boxes.push(first.render_boxes());
+            }
+            gt_2_frames.push(second.step(&action_2).frame);
+            if boxes {
+                gt_2_boxes.push(second.render_boxes());
+            }
         }
-        let action = policy.act(spec.env_name, &action_space, &cur_info, &mut policy_rng);
-        let out = env.step(&action);
-        prefix_actions.push(action);
-        all_frames.push(out.frame);
-        cur_info = out.info;
-        cur_done = out.done;
+        Ok(CounterfactualCase { ctx, action_1, action_2, gt_1_frames, gt_2_frames, gt_1_boxes, gt_2_boxes })
     }
-
-    let frame_start = all_frames.len().saturating_sub(spec.context_len);
-    let act_start = prefix_actions.len().saturating_sub(spec.context_len - 1);
-    let (action_1, action_2) = contrasting_action_pair(spec.env_name, &action_space, spec.pair_idx);
-    let ctx = WorldRolloutContext {
-        env_name: spec.env_name.to_string(),
-        env_config: env_cfg,
-        action_space,
-        episode_seed,
-        context_frames: all_frames[frame_start..].to_vec(),
-        context_actions: prefix_actions[act_start..].to_vec(),
-        prefix_actions,
-    };
-    Ok(CfPrefix { ctx, env, action_1, action_2 })
-}
-
-fn generate_counterfactual_case(
-    env_name: &str,
-    env_tag: u64,
-    pair_idx: u32,
-    cfg: &WorldBenchConfig,
-) -> Result<CounterfactualCase> {
-    let cf_horizon = cfg.counterfactual_horizon as usize;
-    let CfPrefix { ctx, env, action_1, action_2 } = build_cf_prefix(&CfPrefixSpec {
-        env_name,
-        env_tag,
-        pair_idx: pair_idx as usize,
-        context_len: cfg.context_len as usize,
-        cf_horizon,
-        resolution: cfg.resolution,
-        seed: cfg.seed,
-        policy: &cfg.policy,
-        continuous: cfg.continuous,
-    })
-    .map_err(env_err)?;
-    let (mut gt_env_1, mut gt_env_2) = (env.clone_box(), env);
-    let (mut gt_1, mut gt_2) = (Vec::with_capacity(cf_horizon), Vec::with_capacity(cf_horizon));
-    for _ in 0..cf_horizon {
-        gt_1.push(gt_env_1.step(&action_1).frame);
-        gt_2.push(gt_env_2.step(&action_2).frame);
-    }
-    Ok(CounterfactualCase { ctx, action_1, action_2, gt_1, gt_2 })
 }
 
 fn rollout_entry_frames<E: WorldEntry + ?Sized>(

@@ -1,26 +1,15 @@
 //! Ground-truth episode generation and Axis 1 / Axis 4 (horizon, reward, and done) scoring.
 
-use folo_data::world::{
-    Action, DoneFlag, EnvConfig, Policy, ScriptedPolicy, StepOut, create_env, l1, motion_delta_error,
-    motion_delta_l1, mse, ssim,
-};
-use folo_data::{Image, Rng, mix_seed};
+use super::{GroundTruthEpisode, Targets};
+use folo_data::Image;
+use folo_data::world::{DoneFlag, StepOut, l1, motion_delta_error, motion_delta_l1, mse, ssim};
 use rayon::prelude::*;
 
 use super::tracking::{EntityStepCounts, score_step_entities};
 use super::{env_err, finite_psnr, validate_prediction};
 use crate::world::config::WorldBenchConfig;
 use crate::world::report::{HorizonMetrics, HorizonStepMetrics, RewardDoneMetrics, clean_f64};
-use crate::world::{Result, WorldBenchError, WorldEntry, WorldRolloutContext};
-
-struct GroundTruthEpisode {
-    ctx: WorldRolloutContext,
-    actions: Vec<Action>,
-    steps: Vec<StepOut>,
-    /// True if the ground-truth environment had already naturally terminated (`DoneFlag::Terminated`)
-    /// during the context warmup prefix before the rollout horizon began.
-    prefix_terminated: bool,
-}
+use crate::world::{Result, WorldBenchError, WorldEntry};
 
 #[derive(Default)]
 pub(crate) struct RewardDoneAccum {
@@ -148,9 +137,13 @@ pub(super) fn evaluate_horizon_episodes<E: WorldEntry + ?Sized>(
     cfg: &WorldBenchConfig,
     entry: &mut E,
 ) -> Result<HorizonRolloutOutput> {
+    let spec = cfg.episode_spec(env_name, env_tag);
     let gt_episodes: Vec<GroundTruthEpisode> = (0..cfg.episodes_per_env)
         .into_par_iter()
-        .map(|ep_idx| generate_gt_episode(env_name, env_tag, ep_idx, cfg))
+        .map(|i| {
+            spec.episode(i as usize, [0xE915_0DE0, 0x901C_0001], cfg.horizon as usize, Targets::Frames)
+                .map_err(env_err)
+        })
         .collect::<Result<Vec<_>>>()?;
 
     let horizon = cfg.horizon as usize;
@@ -230,68 +223,6 @@ pub(super) fn evaluate_horizon_episodes<E: WorldEntry + ?Sized>(
         seen_reward_some: rd.seen_reward_some,
         seen_done_some: rd.seen_done_some,
     })
-}
-
-fn generate_gt_episode(
-    env_name: &str,
-    env_tag: u64,
-    ep_idx: u32,
-    cfg: &WorldBenchConfig,
-) -> Result<GroundTruthEpisode> {
-    let warmup = cfg.context_len - 1;
-    let env_cfg = EnvConfig {
-        resolution: cfg.resolution,
-        fps: 15.0,
-        max_steps: warmup + cfg.horizon + 64,
-        continuous: cfg.continuous,
-    };
-    let mut env = create_env(env_name, env_cfg.clone()).map_err(env_err)?;
-    let action_space = env.action_space();
-    let episode_seed = mix_seed(&[cfg.seed, env_tag, 0xE915_0DE0, ep_idx as u64]);
-    let mut policy_rng = Rng::derive(&[cfg.seed, env_tag, 0x901C_0001, ep_idx as u64]);
-    let mut policy = ScriptedPolicy::new(cfg.policy.clone());
-    policy.reset();
-
-    let init = env.reset(episode_seed);
-    let mut context_frames = Vec::with_capacity(cfg.context_len as usize);
-    let mut context_actions = Vec::with_capacity(warmup as usize);
-    let mut prefix_actions = Vec::with_capacity(warmup as usize);
-    context_frames.push(init.frame);
-    let mut cur_info = init.info;
-    let mut prefix_terminated = matches!(init.done, DoneFlag::Terminated);
-
-    for _ in 0..warmup {
-        let action = policy.act(env_name, &action_space, &cur_info, &mut policy_rng);
-        let out = env.step(&action);
-        if matches!(out.done, DoneFlag::Terminated) {
-            prefix_terminated = true;
-        }
-        prefix_actions.push(action.clone());
-        context_actions.push(action);
-        context_frames.push(out.frame);
-        cur_info = out.info;
-    }
-
-    let mut actions = Vec::with_capacity(cfg.horizon as usize);
-    let mut steps = Vec::with_capacity(cfg.horizon as usize);
-    for _ in 0..cfg.horizon {
-        let action = policy.act(env_name, &action_space, &cur_info, &mut policy_rng);
-        let out = env.step(&action);
-        cur_info = out.info.clone();
-        actions.push(action);
-        steps.push(out);
-    }
-
-    let ctx = WorldRolloutContext {
-        env_name: env_name.to_string(),
-        env_config: env_cfg,
-        action_space,
-        episode_seed,
-        prefix_actions,
-        context_frames,
-        context_actions,
-    };
-    Ok(GroundTruthEpisode { ctx, actions, steps, prefix_terminated })
 }
 
 fn score_horizon_step(

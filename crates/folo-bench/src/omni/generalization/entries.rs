@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use folo_data::Image;
-use folo_data::world::{Action, DoneFlag, Environment, FrameBox, ProceduralEnv, StepOut};
+use folo_data::world::{Action, Environment, FrameBox, ProceduralEnv, StepOut};
 use folo_vision::Detection;
 
 use super::build_venue_env;
@@ -100,15 +100,7 @@ impl OmniEntry for ProceduralOracleOmniEntry {
             transform_venue_observation(&out.frame, &env.render_boxes(), *lighting, *camera)?;
         let dets = frame_boxes_to_detections(&boxes, res);
         self.clean_cache.insert(frame_digest_128(&frame), dets.clone());
-        Ok(OmniStepOut {
-            frame: Some(frame),
-            detections: dets.clone(),
-            anticipated_detections: dets,
-            reward: Some(out.reward),
-            done: Some(out.done),
-            predicted_action: None,
-            step_ms: 0.25,
-        })
+        Ok(OmniStepOut::oracle(frame, dets, out.reward, out.done))
     }
 }
 
@@ -164,17 +156,6 @@ impl OmniEntry for ProceduralCopyLastEntry {
     }
 
     fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> {
-        let frame = self.last_frame.clone().ok_or_else(|| {
-            OmniBenchError::Entry("ProceduralCopyLastEntry::step_rollout called before reset".into())
-        })?;
-        Ok(OmniStepOut {
-            frame: Some(frame),
-            detections: Vec::new(),
-            anticipated_detections: Vec::new(),
-            reward: Some(0.0),
-            done: Some(DoneFlag::Running),
-            predicted_action: None,
-            step_ms: 0.05,
-        })
+        OmniStepOut::copy_last(&self.last_frame, "ProceduralCopyLastEntry::step_rollout")
     }
 }
