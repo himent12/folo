@@ -3,6 +3,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, TensorId, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::Action;
@@ -10,7 +11,7 @@ use folo_nn::Module;
 use folo_world::{WorldActionConfig, image_to_neg_one_tensor, images_to_context_tensor};
 
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
-use crate::model::{FoloOmniModel, FuturePyramid, OmniPerceptionContext};
+use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, OmniPerceptionContext};
 
 use super::{OmniModel, cast_dtype_device, check_tensor_spec};
 
@@ -592,6 +593,32 @@ pub(crate) fn build_action_history(
     }
 }
 
+/// Null steps include a zero conditioning flag for continuous actions, even without history.
+pub(super) fn null_action_batch_tensor(
+    action_cfg: &WorldActionConfig,
+    batch_size: usize,
+    use_history: bool,
+    dtype: DType,
+    device: Device,
+) -> Result<Tensor> {
+    match *action_cfg {
+        WorldActionConfig::Discrete { num_actions } => {
+            if use_history {
+                Ok(Tensor::full_with([batch_size, 1], num_actions as f64, DType::U32, device)?)
+            } else {
+                Ok(Tensor::full_with([batch_size], num_actions as f64, DType::U32, device)?)
+            }
+        }
+        WorldActionConfig::Continuous { dim } => {
+            if use_history {
+                Ok(Tensor::zeros_with([batch_size, 1, dim + 1], dtype, device)?)
+            } else {
+                Ok(Tensor::zeros_with([batch_size, dim + 1], dtype, device)?)
+            }
+        }
+    }
+}
+
 pub(crate) fn prepare_action_batch_tensor(
     action_cfg: &WorldActionConfig,
     actions: &[Action],
@@ -818,4 +845,46 @@ pub(crate) fn encode_single_frame<M: OmniModel + ?Sized>(
         return Ok(neg1);
     }
     encode_neg_one_batch_via_codec(model, &neg1, 1, device, dtype, caller)
+}
+
+/// Sample step noise with the rollout stream, independent of the action prior.
+pub(super) fn rollout_noise(
+    shape: [usize; 4],
+    deterministic: bool,
+    seed: u64,
+    counter: u64,
+    dtype: DType,
+    device: Device,
+) -> Result<Tensor> {
+    if deterministic {
+        return Ok(Tensor::zeros_with(shape, dtype, device)?);
+    }
+    let mut rng = Rng::seed(folo_data::mix_seed(&[seed, counter, 0x574F_524C]));
+    Ok(Tensor::randn_on(shape, 0.0, 1.0, dtype, device, &mut rng)?)
+}
+
+/// Only feed the past L-1 actions to the action prior. Each engine supplies its own RNG domain.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn autonomous_action<M: OmniModel>(
+    model: &M,
+    context: &Tensor,
+    prev_n3: Option<&Tensor>,
+    history: &Tensor,
+    memory: Option<&Tensor>,
+    sampling: ActionForecastSampling,
+    dtype: DType,
+    rng_key: [u64; 3],
+) -> Result<Tensor> {
+    let _ng = no_grad();
+    with_autocast(false, || {
+        let omni = model.omni_model();
+        let len = model.config().context_len;
+        let use_history = model.supports_action_history() && len > 1;
+        let pctx = omni.extract_perception_context_with_prev_n3(context, prev_n3)?;
+        let past = (len > 1).then(|| history.narrow(1, 1, len - 1)).transpose()?;
+        let prior = omni.predict_action_prior(&pctx, memory, past.as_ref())?;
+        let mut rng = Rng::seed(folo_data::mix_seed(&rng_key));
+        let step = prior.to_action_step_tensor(sampling, use_history, dtype, Some(&mut rng))?;
+        ensure_tight_dense(&step)
+    })
 }

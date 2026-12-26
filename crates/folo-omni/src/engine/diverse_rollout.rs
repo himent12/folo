@@ -30,7 +30,7 @@ use crate::error::{
 use super::helpers::{
     check_wasm_gpu_readback, checked_shape_bytes, done_and_alive_probs_f64, empty_action_history,
     encode_context_frames, encode_prev_n3_from_context, future_pyramid_pixel_hw, init_memory, neg_one_to_u8,
-    prepare_action_batch_tensor, tile_batch, validate_omni_model_codec,
+    null_action_batch_tensor, prepare_action_batch_tensor, tile_batch, validate_omni_model_codec,
 };
 use super::sampler::sample_next_frame_omni_cached_cfg;
 use super::{OmniModel, cast_dtype_device, decode_symlog_rewards, download_pair_f32, validate_memory_out};
@@ -562,31 +562,6 @@ fn validate_action_slice(action_cfg: &WorldActionConfig, actions: &[Action], cal
         }
     }
     Ok(())
-}
-
-fn null_action_batch_tensor(
-    action_cfg: &WorldActionConfig,
-    batch_size: usize,
-    use_history: bool,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    match *action_cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            if use_history {
-                Ok(Tensor::full_with([batch_size, 1], num_actions as f64, DType::U32, device)?)
-            } else {
-                Ok(Tensor::full_with([batch_size], num_actions as f64, DType::U32, device)?)
-            }
-        }
-        WorldActionConfig::Continuous { dim } => {
-            if use_history {
-                Ok(Tensor::zeros_with([batch_size, 1, dim + 1], dtype, device)?)
-            } else {
-                Ok(Tensor::zeros_with([batch_size, dim + 1], dtype, device)?)
-            }
-        }
-    }
 }
 
 fn decode_rgb_f32_batch_to_images(vals: &[f32], k: usize, h: usize, w: usize) -> Vec<Image> {

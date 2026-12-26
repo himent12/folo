@@ -4,11 +4,8 @@
 //! compiling the entire step into a single cached [`folo_gpu::ForwardPlans::run_many`] command
 //! list on GPU.
 
-use std::cell::Cell;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::{Action, DoneFlag};
@@ -22,16 +19,14 @@ use crate::model::action_prior::decode_action_step_tensor;
 use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::helpers::{
-    PrevN3Tag, build_action_history, build_discrete_action_cache, canonical_f32_bits,
-    check_wasm_gpu_readback, done_prob_from_logits, empty_action_history, encode_context_frames,
-    encode_prev_n3_from_context, ensure_tight_dense, future_pyramid_pixel_hw, init_memory, make_prev_n3_tag,
-    next_engine_id, resolve_restored_prev_n3, validate_omni_model_codec,
+    PrevN3Tag, autonomous_action, build_action_history, build_discrete_action_cache, check_wasm_gpu_readback,
+    done_prob_from_logits, empty_action_history, encode_context_frames, encode_prev_n3_from_context,
+    ensure_tight_dense, future_pyramid_pixel_hw, init_memory, make_prev_n3_tag, next_engine_id,
+    resolve_restored_prev_n3, rollout_noise, validate_omni_model_codec,
 };
-use super::sampler::sample_next_frame_omni_cached_cfg;
 use super::{
-    AutonomousForecastMode, OmniModel, cast_dtype, cast_dtype_device, download_reward_and_done_scalar,
-    map_future_pyramid, push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot,
-    validate_context_shape, validate_state_common,
+    AutonomousForecastMode, OmniModel, RolloutMasks, RolloutPlan, RolloutSource, cast_dtype_device,
+    download_reward_and_done_scalar, map_future_pyramid, validate_context_shape, validate_state_common,
 };
 
 /// Immutable device-resident snapshot of an [`OmniRolloutEngine`]'s context ring, action history
@@ -63,6 +58,12 @@ pub struct OmniRolloutState {
     pub seed: u64,
     /// Monotonic counter deriving each step's Philox noise stream.
     pub philox_counter: u64,
+}
+
+impl OmniRolloutState {
+    fn active_prev_n3(&self, id: u64, model: &FoloOmniModel) -> Option<&Tensor> {
+        self.prev_n3.as_ref().filter(|_| self.prev_n3_tag == Some(make_prev_n3_tag(id, &self.context, model)))
+    }
 }
 
 /// Output of one autoregressive [`OmniRolloutEngine::step`].
@@ -189,7 +190,7 @@ pub struct OmniRolloutEngine<M: OmniModel> {
     state: OmniRolloutState,
     plans: ForwardPlans,
     plans_enabled: AtomicBool,
-    slot_masks: HashMap<([u64; 16], usize, usize), u16>,
+    slot_masks: RolloutMasks,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
     device: Device,
@@ -229,7 +230,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             },
             plans: ForwardPlans::new(),
             plans_enabled: AtomicBool::new(true),
-            slot_masks: HashMap::new(),
+            slot_masks: RolloutMasks::new(),
             externals,
             discrete_actions,
             device,
@@ -520,36 +521,16 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             return Ok((self.step_unconditioned()?, None));
         };
         let cfg = self.sample_cfg;
-        let action_tensor = {
-            let _ng = no_grad();
-            with_autocast(false, || -> Result<Tensor> {
-                let omni = self.model.omni_model();
-                let model_cfg = self.model.config();
-                let context_len = model_cfg.context_len;
-                let use_history = self.model.supports_action_history() && context_len > 1;
-                let valid_prev_n3 = (self.state.prev_n3.is_some()
-                    && self.state.prev_n3_tag == Some(self.make_prev_n3_tag(&self.state.context)))
-                .then_some(self.state.prev_n3.as_ref())
-                .flatten();
-                let pctx =
-                    omni.extract_perception_context_with_prev_n3(&self.state.context, valid_prev_n3)?;
-                let past_actions = if context_len > 1 {
-                    Some(self.state.action_history.narrow(1, 1, context_len - 1)?)
-                } else {
-                    None
-                };
-                let prior_out =
-                    omni.predict_action_prior(&pctx, self.state.memory.as_ref(), past_actions.as_ref())?;
-                let mut act_rng = Rng::seed(folo_data::mix_seed(&[
-                    self.state.seed,
-                    self.state.philox_counter,
-                    0x4143_5450,
-                ]));
-                let action_tensor =
-                    prior_out.to_action_step_tensor(sampling, use_history, self.dtype, Some(&mut act_rng))?;
-                ensure_tight_dense(&action_tensor)
-            })?
-        };
+        let action_tensor = autonomous_action(
+            &self.model,
+            &self.state.context,
+            self.state.active_prev_n3(self.engine_id, self.model.omni_model()),
+            &self.state.action_history,
+            self.state.memory.as_ref(),
+            sampling,
+            self.dtype,
+            [self.state.seed, self.state.philox_counter, 0x4143_5450],
+        )?;
         let step = self.step_tensor_with_config(action_tensor.clone(), &cfg, true)?;
         Ok((step, Some(action_tensor)))
     }
@@ -590,21 +571,14 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         let _ng = no_grad();
         with_autocast(false, || -> Result<OmniRolloutStep> {
             let (_, _, h, w) = self.state.context.dims4()?;
-            let codec = self.model.codec();
-            let c_z = codec.latent_channels();
-            let is_pixel_identity = codec.is_pixel_identity();
-
-            let z0 = if cfg.deterministic_init {
-                Tensor::zeros_with([1, c_z, h, w], self.dtype, self.device)?
-            } else {
-                let mut step_rng = Rng::seed(folo_data::mix_seed(&[
-                    self.state.seed,
-                    self.state.philox_counter,
-                    0x574F_524C,
-                ]));
-                Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?
-            };
-
+            let z0 = rollout_noise(
+                [1, self.model.codec().latent_channels(), h, w],
+                cfg.deterministic_init,
+                self.state.seed,
+                self.state.philox_counter,
+                self.dtype,
+                self.device,
+            )?;
             let model_cfg = self.model.config();
             let context_len = model_cfg.context_len;
             let use_history = self.model.supports_action_history() && context_len > 1;
@@ -616,187 +590,46 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 self.state.memory.is_some()
             );
 
-            let engine_device = self.device;
-            let mem_dtype = super::helpers::memory_dtype(&self.model, self.dtype);
-            let has_prev_n3 = self.state.prev_n3.is_some()
-                && self.state.prev_n3_tag == Some(self.make_prev_n3_tag(&self.state.context));
-            let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
-            let eff_cfg_scale = if allow_cfg { cfg.cfg_scale } else { 1.0 };
-            let eff_cfg_rescale = if allow_cfg { cfg.cfg_rescale } else { 0.0 };
-            let plan_key = [
-                cfg.solver.plan_tag(),
-                cfg.num_steps as u64,
-                canonical_f32_bits(eff_cfg_scale) as u64,
-                canonical_f32_bits(cfg.context_noise_level) as u64,
-                u64::from(cfg.clamp_output)
-                    | (u64::from(cfg.color_feedback) << 1)
-                    | (u64::from(cfg.motion_feedback) << 2),
-                sched_tag,
-                sched_param_bits,
-                canonical_f32_bits(eff_cfg_rescale) as u64,
-                u64::from(cfg.deterministic_init)
-                    | (u64::from(cfg.antithetic_mean) << 1)
-                    | (u64::from(crate::model::fused_omni_ops_enabled()) << 2),
-                context_len as u64,
-                u64::from(model_cfg.predict_reward_done),
-                u64::from(use_history),
-                u64::from(has_memory),
-                1u64, // emit_future
-                u64::from(has_prev_n3),
-                u64::from(!allow_cfg),
-            ];
-            let slot_key = (plan_key, h, w);
-            let externals = &self.externals;
-            let list_ext = |f: &mut dyn FnMut(&Tensor)| externals.iter().for_each(f);
-
-            const SLOT_NEXT_CTX: u16 = 1 << 0;
-            const SLOT_RAW_LATENT: u16 = 1 << 1;
-            const SLOT_REWARD: u16 = 1 << 2;
-            const SLOT_DONE: u16 = 1 << 3;
-            const SLOT_NEXT_ACT_HIST: u16 = 1 << 4;
-            const SLOT_NEXT_MEMORY: u16 = 1 << 5;
-            const SLOT_FUTURE_PYRAMID: u16 = 1 << 6;
-            const SLOT_NEXT_PREV_N3: u16 = 1 << 7;
-            let recorded_mask = Cell::new(None::<u16>);
-
-            let model = &self.model;
-            let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(6);
-            active_inputs.extend([&self.state.context, &z0, &action_tensor]);
-            let hist_idx =
-                push_opt_input(&mut active_inputs, use_history.then_some(&self.state.action_history));
-            let mem_idx = push_opt_input(&mut active_inputs, self.state.memory.as_ref());
-            let prev_n3_idx = push_opt_input(
-                &mut active_inputs,
-                has_prev_n3.then_some(self.state.prev_n3.as_ref()).flatten(),
-            );
-
-            let outs = self.plans.run_many::<OmniError>(&plan_key, &active_inputs, &list_ext, |ins| {
-                let full_action = if let Some(hi) = hist_idx {
-                    Tensor::cat(&[ins[hi].narrow(1, 1, context_len - 1)?, ins[2].clone()], 1)?
-                } else {
-                    ins[2].clone()
-                };
-                let (sampled, next_prev_n3) = sample_next_frame_omni_cached_cfg(
-                    model,
-                    ins[0],
-                    &full_action,
-                    ins[1],
-                    mem_idx.map(|mi| ins[mi]),
-                    None,
-                    prev_n3_idx.map(|pi| ins[pi]),
-                    cfg,
-                    true,
-                    false,
-                    allow_cfg,
-                )?;
-                let mut mask = 0u16;
-                let mut out = Vec::with_capacity(11);
-                let rgb_frame = if is_pixel_identity {
-                    sampled.frame.clone()
-                } else {
-                    model.codec().decode(&sampled.frame)?.mul_scalar(2.0)?.sub_scalar(1.0)?
-                };
-                out.push(rgb_frame);
-                if context_len > 1 {
-                    let tail = ins[0].narrow(1, c_z, c_z * (context_len - 1))?;
-                    out.push(Tensor::cat(&[tail, sampled.frame], 1)?);
-                    mask |= SLOT_NEXT_CTX;
-                } else if !is_pixel_identity {
-                    out.push(sampled.frame);
-                    mask |= SLOT_NEXT_CTX;
-                }
-                if (is_pixel_identity && cfg.clamp_output) || (!is_pixel_identity && context_len > 1) {
-                    out.push(sampled.raw_frame);
-                    mask |= SLOT_RAW_LATENT;
-                }
-                if let Some(r) = sampled.reward {
-                    out.push(r);
-                    mask |= SLOT_REWARD;
-                }
-                if let Some(d) = sampled.done_logits {
-                    out.push(d);
-                    mask |= SLOT_DONE;
-                }
-                if use_history {
-                    out.push(full_action);
-                    mask |= SLOT_NEXT_ACT_HIST;
-                }
-                match (expected_mem_shape, sampled.memory) {
-                    (Some(exp_shape), Some(next_mem)) => {
-                        if next_mem.dims() != exp_shape || next_mem.device() != engine_device {
-                            return Err(OmniError::Invalid(format!(
-                                "OmniRolloutEngine::step: model returned memory ({:?}, {:?}), expected ({exp_shape:?}, {:?})",
-                                next_mem.dims(),
-                                next_mem.device(),
-                                engine_device,
-                            )));
-                        }
-                        out.push(cast_dtype(next_mem, mem_dtype)?);
-                        mask |= SLOT_NEXT_MEMORY;
-                    }
-                    (Some(exp_shape), None) => {
-                        return Err(OmniError::Invalid(format!(
-                            "OmniRolloutEngine::step: stateful model omitted memory_out (expected {exp_shape:?})"
-                        )));
-                    }
-                    (None, Some(next_mem)) => {
-                        return Err(OmniError::Invalid(format!(
-                            "OmniRolloutEngine::step: stateless model unexpectedly returned memory_out {:?}",
-                            next_mem.dims()
-                        )));
-                    }
-                    (None, None) => {}
-                }
-                if let Some(fp) = sampled.future_pyramid {
-                    out.extend([fp.f3, fp.f4, fp.f5]);
-                    mask |= SLOT_FUTURE_PYRAMID;
-                }
-                if let Some(pn3) = next_prev_n3 {
-                    out.push(pn3);
-                    mask |= SLOT_NEXT_PREV_N3;
-                }
-                recorded_mask.set(Some(mask));
-                Ok(out)
-            })?;
-
-            let slot_mask =
-                resolve_slot_mask(recorded_mask.get(), &mut self.slot_masks, slot_key, "OmniRolloutEngine")?;
-            let mut iter = outs.into_iter();
-            let frame = iter.next().expect("frame output");
-            let next_context =
-                take_slot(slot_mask, SLOT_NEXT_CTX, &mut iter).unwrap_or_else(|| frame.clone());
-            let raw_latent = take_slot(slot_mask, SLOT_RAW_LATENT, &mut iter)
-                .unwrap_or_else(|| if !is_pixel_identity { next_context.clone() } else { frame.clone() });
-            let reward_tensor = take_slot(slot_mask, SLOT_REWARD, &mut iter);
-            let done_logits = take_slot(slot_mask, SLOT_DONE, &mut iter);
-            if let Some(ah) = take_slot(slot_mask, SLOT_NEXT_ACT_HIST, &mut iter) {
+            let prev_n3 = self.state.active_prev_n3(self.engine_id, self.model.omni_model());
+            let has_prev_n3 = prev_n3.is_some();
+            let plan = RolloutPlan {
+                model: &self.model,
+                cfg,
+                allow_cfg,
+                source: RolloutSource::Single { prev_n3 },
+                context: &self.state.context,
+                history: use_history.then_some(&self.state.action_history),
+                memory: self.state.memory.as_ref(),
+                expected_memory: expected_mem_shape,
+                device: self.device,
+                dtype: self.dtype,
+            };
+            let out = plan.run(&self.plans, &mut self.slot_masks, &self.externals, &z0, &action_tensor)?;
+            if let Some(ah) = out.history {
                 self.state.action_history = ah;
             }
-            if let Some(mem) = take_slot(slot_mask, SLOT_NEXT_MEMORY, &mut iter) {
-                self.state.memory = Some(mem);
-            }
-            let future_pyramid = take_future_pyramid(slot_mask, SLOT_FUTURE_PYRAMID, &mut iter);
-            self.state.prev_n3 = match take_slot(slot_mask, SLOT_NEXT_PREV_N3, &mut iter) {
+            self.state.memory = out.memory;
+            self.state.prev_n3 = match out.prev_n3 {
                 Some(pn3) => Some(if has_prev_n3 { pn3 } else { ensure_tight_dense(&pn3)? }),
                 None => None,
             };
 
-            self.state.context = next_context;
+            self.state.context = out.context;
             self.state.prev_n3_tag = self
                 .state
                 .prev_n3
                 .as_ref()
                 .map(|_| make_prev_n3_tag(self.engine_id, &self.state.context, self.model.omni_model()));
-            self.state.last_future = future_pyramid.clone();
+            self.state.last_future = out.future.clone();
             self.state.step += 1;
             self.state.philox_counter += 1;
 
             Ok(OmniRolloutStep {
-                frame,
-                raw_latent,
-                reward_tensor,
-                done_logits,
-                future_pyramid,
+                frame: out.frames.expect("frame output"),
+                raw_latent: out.raw_latents,
+                reward_tensor: out.reward,
+                done_logits: out.done_logits,
+                future_pyramid: out.future,
                 step: self.state.step,
             })
         })
@@ -845,12 +678,8 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
     pub(crate) fn null_action_step_tensor(&self, use_history: bool) -> Result<Tensor> {
         match &self.model.config().action {
             WorldActionConfig::Discrete { num_actions } => Ok(self.discrete_actions[*num_actions].clone()),
-            WorldActionConfig::Continuous { dim } => {
-                if use_history {
-                    Ok(Tensor::zeros_with([1, 1, *dim + 1], self.dtype, self.device)?)
-                } else {
-                    Ok(Tensor::zeros_with([1, *dim + 1], self.dtype, self.device)?)
-                }
+            cfg @ WorldActionConfig::Continuous { .. } => {
+                super::helpers::null_action_batch_tensor(cfg, 1, use_history, self.dtype, self.device)
             }
         }
     }
