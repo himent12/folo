@@ -12,11 +12,12 @@ use folo_omni::{
     vae_fingerprint,
 };
 use folo_test_support::TestDir;
-use folo_world::{OdeSolver, WorldActionConfig, WorldVae, WorldVaeConfig, WorldVaeMeta, save_world_vae};
+use folo_world::{OdeSolver, WorldActionConfig};
 use serde_json::json;
 
 use super::common::{
-    assert_match, cmd_err, cmd_json, cmd_ok, edit_folo_meta, s, save_tiny_omni, varr, write_rgb,
+    assert_match, cmd_lines, cmd_ok, edit_folo_meta, invalid_config, s, save_tiny_omni, save_vae, varr,
+    write_rgb,
 };
 
 fn save_tiny_latent_omni_and_vae(
@@ -28,12 +29,7 @@ fn save_tiny_latent_omni_and_vae(
     seed: u64,
 ) {
     let size = 32 * downsample;
-    let vae_cfg = WorldVaeConfig::new(latent_channels, downsample)
-        .with_base_channels(8)
-        .with_groups(4)
-        .with_latent_scale(0.5);
-    let vae = WorldVae::new(vae_cfg.clone(), &mut Rng::seed(seed + 100)).expect("WorldVae::new");
-    save_world_vae(vae_path, &vae, &WorldVaeMeta::new(vae_cfg).unwrap(), None).expect("save vae");
+    let vae = save_vae(vae_path, seed + 100, 0.5, latent_channels, downsample);
 
     let env = create_env(
         env_name,
@@ -72,20 +68,8 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
     save_tiny_omni(&pixel_model, "arena", 2, false, true, false, None, 42);
 
     // Mismatched VAEs: (a) different weights -> fingerprint mismatch, (b) different channels.
-    let vae_other = WorldVae::new(
-        WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5),
-        &mut Rng::seed(999),
-    )
-    .unwrap();
-    save_world_vae(&wrong_vae_fp, &vae_other, &WorldVaeMeta::new(vae_other.config().clone()).unwrap(), None)
-        .unwrap();
-    let vae_ch8 = WorldVae::new(
-        WorldVaeConfig::new(8, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5),
-        &mut Rng::seed(998),
-    )
-    .unwrap();
-    save_world_vae(&wrong_vae_ch, &vae_ch8, &WorldVaeMeta::new(vae_ch8.config().clone()).unwrap(), None)
-        .unwrap();
+    save_vae(&wrong_vae_fp, 999, 0.5, 4, 4);
+    save_vae(&wrong_vae_ch, 998, 0.5, 8, 4);
 
     let img = dir.join("frame_128.png");
     let frames_dir = dir.join("frames_128");
@@ -101,11 +85,10 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
     assert_match(&det_single, json!({"event": "done", "mode": "single", "latent_space": true, "frames": 1}));
     assert!(det_single["vae"].is_string());
 
-    let (rc, det_lines, det_err) = cmd_json(
+    let det_lines = cmd_lines(
         &["omni", "detect", "--model", s(&latent_model), "--vae", s(&vae_path), "--frames", s(&frames_dir)],
         "--anticipate 2 --conf 0.001 --device cpu",
     );
-    assert_eq!(rc, 0, "{det_err}");
     assert_match(
         det_lines.last().unwrap(),
         json!({"event": "done", "mode": "temporal", "latent_space": true, "frames": 2, "anticipate_horizon": 2}),
@@ -165,23 +148,24 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
 
     // 5. Missing `--vae` for a latent checkpoint is rejected with `invalid_config` on all 4 commands.
     let (lm, pm, vs, img_s) = (s(&latent_model), s(&pixel_model), s(&vae_path), s(&img));
-    for (prefix, flags) in [
-        (&["omni", "detect", "--model", lm, "--image", img_s][..], "--device cpu"),
-        (&["omni", "rollout", "--model", lm, "--image", img_s][..], "--horizon 1 --device cpu"),
-        (&["omni", "plan", "--model", lm, "--image", img_s][..], "--horizon 1 --steps 1 --device cpu"),
-        (
-            &["omni", "bench", "--model", lm, "--env", "arena"][..],
-            "--episodes 1 --horizon 1 --stress none --counterfactual-pairs 0 --device cpu",
-        ),
-    ] {
-        cmd_err(prefix, flags, 2, "invalid_config");
-    }
+    let reject_pair = |model: &str, extra: &[&str]| {
+        for (subcommand, flags) in [
+            ("detect", "--device cpu"),
+            ("rollout", "--horizon 1 --device cpu"),
+            ("plan", "--horizon 1 --steps 1 --device cpu"),
+            ("bench", "--episodes 1 --horizon 1 --stress none --counterfactual-pairs 0 --device cpu"),
+        ] {
+            let mut args = vec!["omni", subcommand, "--model", model];
+            args.extend_from_slice(extra);
+            args.extend(if subcommand == "bench" { ["--env", "arena"] } else { ["--image", img_s] });
+            invalid_config(&args, flags);
+        }
+    };
+    reject_pair(lm, &[]);
 
-    let err = cmd_err(
+    let err = invalid_config(
         &["omni", "rollout", "--model", lm, "--image", img_s],
         "--color-feedback --horizon 1 --device cpu",
-        2,
-        "invalid_config",
     );
     assert!(
         err["message"].as_str().unwrap().contains("--color-feedback requires an RGB pixel model"),
@@ -189,56 +173,27 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
     );
 
     // 6. Passing `--vae` for a pixel checkpoint is rejected with `invalid_config` on all 4 commands.
-    for (prefix, flags) in [
-        (&["omni", "detect", "--model", pm, "--vae", vs, "--image", img_s][..], "--device cpu"),
-        (&["omni", "rollout", "--model", pm, "--vae", vs, "--image", img_s][..], "--horizon 1 --device cpu"),
-        (
-            &["omni", "plan", "--model", pm, "--vae", vs, "--image", img_s][..],
-            "--horizon 1 --steps 1 --device cpu",
-        ),
-        (
-            &["omni", "bench", "--model", pm, "--vae", vs, "--env", "arena"][..],
-            "--episodes 1 --horizon 1 --stress none --counterfactual-pairs 0 --device cpu",
-        ),
-    ] {
-        cmd_err(prefix, flags, 2, "invalid_config");
-    }
+    reject_pair(pm, &["--vae", vs]);
 
     // 7. Distinct diagnostics: structural checks (wrong channels, wrong stride) run BEFORE
     //    fingerprint verification, and a legacy checkpoint without pairing metadata accepts a
     //    compatible VAE while rejecting structural mismatches cleanly.
     let wrong_vae_ds = dir.join("wrong_vae_ds.folo");
-    let vae_ds8 = WorldVae::new(
-        WorldVaeConfig::new(4, 8).with_base_channels(8).with_groups(4).with_latent_scale(0.5),
-        &mut Rng::seed(997),
-    )
-    .unwrap();
-    save_world_vae(&wrong_vae_ds, &vae_ds8, &WorldVaeMeta::new(vae_ds8.config().clone()).unwrap(), None)
-        .unwrap();
+    save_vae(&wrong_vae_ds, 997, 0.5, 4, 8);
 
-    let err_fp = cmd_err(
-        &["omni", "detect", "--model", lm, "--vae", s(&wrong_vae_fp), "--image", img_s],
-        "--device cpu",
-        2,
-        "invalid_config",
-    );
-    assert!(err_fp["message"].as_str().unwrap_or("").contains("fingerprint"), "{err_fp}");
-
-    let err_ch = cmd_err(
-        &["omni", "detect", "--model", lm, "--vae", s(&wrong_vae_ch), "--image", img_s],
-        "--device cpu",
-        2,
-        "invalid_config",
-    );
-    assert!(err_ch["message"].as_str().unwrap_or("").contains("latent_channels"), "{err_ch}");
-
-    let err_ds = cmd_err(
-        &["omni", "detect", "--model", lm, "--vae", s(&wrong_vae_ds), "--image", img_s],
-        "--device cpu",
-        2,
-        "invalid_config",
-    );
-    assert!(err_ds["message"].as_str().unwrap_or("").contains("downsample"), "{err_ds}");
+    let reject_vae = |model: &str, vae: &Path, needle: &str| {
+        let err = invalid_config(
+            &["omni", "detect", "--model", model, "--vae", s(vae), "--image", img_s],
+            "--device cpu",
+        );
+        assert!(
+            err["message"].as_str().unwrap_or("").contains(needle),
+            "expected {needle} for {model} and {vae:?}: {err}"
+        );
+    };
+    reject_vae(lm, &wrong_vae_fp, "fingerprint");
+    reject_vae(lm, &wrong_vae_ch, "latent_channels");
+    reject_vae(lm, &wrong_vae_ds, "downsample");
 
     // Legacy checkpoint without `folo.omni.vae_fingerprint` / `vae_latent_scale`: compatible VAE
     // works while wrong channels / wrong stride still fail with distinct structural errors.
@@ -249,33 +204,19 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
         m.remove("folo.omni.vae_latent_scale");
     });
     let leg_s = s(&legacy_model);
-    let (code, leg_recs, stderr) =
-        cmd_json(&["omni", "detect", "--model", leg_s, "--vae", vs, "--image", img_s], "--device cpu");
-    assert_eq!(code, 0, "{stderr}");
+    let leg_recs =
+        cmd_lines(&["omni", "detect", "--model", leg_s, "--vae", vs, "--image", img_s], "--device cpu");
     assert_eq!(leg_recs.last().unwrap()["latent_space"], json!(true));
-    let leg_ch = cmd_err(
-        &["omni", "detect", "--model", leg_s, "--vae", s(&wrong_vae_ch), "--image", img_s],
-        "--device cpu",
-        2,
-        "invalid_config",
-    );
-    assert!(leg_ch["message"].as_str().unwrap_or("").contains("latent_channels"), "{leg_ch}");
-    let leg_ds = cmd_err(
-        &["omni", "detect", "--model", leg_s, "--vae", s(&wrong_vae_ds), "--image", img_s],
-        "--device cpu",
-        2,
-        "invalid_config",
-    );
-    assert!(leg_ds["message"].as_str().unwrap_or("").contains("downsample"), "{leg_ds}");
+    reject_vae(leg_s, &wrong_vae_ch, "latent_channels");
+    reject_vae(leg_s, &wrong_vae_ds, "downsample");
 
     // F16-exported latent omni paired with an F32 WorldVae verifies fingerprint on CPU and runs cleanly.
     let f16_model = dir.join("tiny_latent_omni_f16.folo");
     let (loaded_lat, loaded_meta) = folo_omni::load_omni_weights(&latent_model).unwrap();
     export_omni_f16(&f16_model, &loaded_lat, &loaded_meta, None).unwrap();
-    let (code, f16_recs, stderr) = cmd_json(
+    let f16_recs = cmd_lines(
         &["omni", "detect", "--model", s(&f16_model), "--vae", vs, "--image", img_s],
         "--device cpu",
     );
-    assert_eq!(code, 0, "{stderr}");
     assert_eq!(f16_recs.last().unwrap()["latent_space"], json!(true));
 }

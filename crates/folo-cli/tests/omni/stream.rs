@@ -1,64 +1,27 @@
 //! Incremental RGB24 detection on real OS pipes.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use folo_test_support::TestDir;
+use serde_json::json;
 use std::path::Path;
-use std::process::Stdio;
-use std::sync::mpsc::{self, Receiver};
 
-use folo_test_support::{ChildGuard, TestDir};
-use serde_json::{Value, json};
-
-use crate::common::{DEFAULT_TIMEOUT, assert_match, cmd_err, cmd_json, folo_cmd, s, varr, wait_exit_within};
+use crate::common::{
+    JsonPipe, assert_closed_reader, assert_match, cmd_err, cmd_lines, folo_cmd, omni_detect, s, varr,
+};
 use crate::tiny_omni;
 
-struct Stream {
-    child: ChildGuard,
-    lines: Receiver<String>,
+fn detect(model: &Path) -> std::process::Command {
+    let mut cmd = folo_cmd();
+    cmd.args(["omni", "detect", "--json", "--model", s(model), "--device", "cpu"]);
+    cmd
 }
 
-impl Stream {
-    fn start(model: &Path, flags: &str) -> Self {
-        let mut child = ChildGuard::new(
-            folo_cmd()
-                .args(["omni", "detect", "--json", "--model", s(model), "--device", "cpu", "--conf", "0.001"])
-                .args(flags.split_whitespace())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let stdout = child.stdout.take().unwrap();
-        let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if tx.send(line.unwrap()).is_err() {
-                    break;
-                }
-            }
-        });
-        Self { child, lines }
-    }
+fn stream(model: &Path, flags: &str) -> JsonPipe {
+    JsonPipe::start(detect(model).args(["--conf", "0.001"]).args(flags.split_whitespace()))
+}
 
-    fn send(&mut self, bytes: &[u8]) {
-        self.child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
-    }
-
-    fn next(&self) -> Value {
-        let line = self.lines.recv_timeout(DEFAULT_TIMEOUT).expect("expected a flushed JSON record");
-        serde_json::from_str(&line).unwrap()
-    }
-
-    fn finish(mut self, code: i32) {
-        let status = wait_exit_within(&mut self.child, DEFAULT_TIMEOUT).expect("process exit");
-        assert_eq!(status.code(), Some(code));
-        let mut logs = String::new();
-        self.child.stderr.take().unwrap().read_to_string(&mut logs).unwrap();
-        if code == 0 {
-            assert!(!logs.contains("  anticipate +") && !logs.contains("  frame "), "{logs}");
-        }
-        assert_eq!(self.lines.recv_timeout(DEFAULT_TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected));
-    }
+fn finish(pipe: JsonPipe) {
+    let logs = pipe.finish(0);
+    assert!(!logs.contains("  anticipate +") && !logs.contains("  frame "), "{logs}");
 }
 
 #[test]
@@ -68,7 +31,7 @@ fn each_frame_arrives_before_eof_and_matches_directory_detection() {
     tiny_omni(&model, "arena", 2);
     let frames = dir.join("frames");
     std::fs::create_dir(&frames).unwrap();
-    let mut pipe = Stream::start(&model, "--stdin-rgb24 37x23 --anticipate 1");
+    let mut pipe = stream(&model, "--stdin-rgb24 37x23 --anticipate 1");
     let mut received = Vec::new();
     for idx in 0..2 {
         let image =
@@ -87,20 +50,17 @@ fn each_frame_arrives_before_eof_and_matches_directory_detection() {
         frame.as_object_mut().unwrap().remove("step_ms");
         received.push(frame);
     }
-    drop(pipe.child.stdin.take());
+    pipe.eof();
     let forecast = pipe.next();
     let done = pipe.next();
     assert_match(
         &done,
         json!({"event":"done","source":"stdin","mode":"temporal","frames":2,"anticipate_horizon":1}),
     );
-    pipe.finish(0);
+    finish(pipe);
 
-    let (code, mut files, stderr) = cmd_json(
-        &["omni", "detect", "--model", s(&model), "--frames", s(&frames)],
-        "--device cpu --conf 0.001 --anticipate 1",
-    );
-    assert_eq!(code, 0, "{stderr}");
+    let mut files =
+        cmd_lines(&omni_detect(&model, "--frames", &frames), "--device cpu --conf 0.001 --anticipate 1");
     for frame in &mut files[..2] {
         frame.as_object_mut().unwrap().remove("step_ms");
     }
@@ -115,7 +75,7 @@ fn tagged_reset_starts_a_fresh_clip_and_limit_finishes_with_stdin_open() {
     let dir = TestDir::new("cli-omni-reset");
     let model = dir.join("tiny.folo");
     tiny_omni(&model, "arena", 2);
-    let mut pipe = Stream::start(&model, "--stdin-rgb24 32x32 --reset-tags --max-frames 4 --seed 23");
+    let mut pipe = stream(&model, "--stdin-rgb24 32x32 --reset-tags --max-frames 4 --seed 23");
     let mut frames = Vec::new();
     for (idx, tag) in [0, 0, 1, 0].into_iter().enumerate() {
         pipe.send(&[tag]);
@@ -128,7 +88,7 @@ fn tagged_reset_starts_a_fresh_clip_and_limit_finishes_with_stdin_open() {
     }
     assert_eq!(frames[..2], frames[2..]);
     assert_match(&pipe.next(), json!({"event":"done","frames":4}));
-    pipe.finish(0);
+    finish(pipe);
 }
 
 #[test]
@@ -136,9 +96,9 @@ fn partial_frames_and_invalid_tags_fail_without_done() {
     let dir = TestDir::new("cli-omni-truncated");
     let model = dir.join("tiny.folo");
     tiny_omni(&model, "arena", 2);
-    let mut pipe = Stream::start(&model, "--stdin-rgb24 2x1");
+    let mut pipe = stream(&model, "--stdin-rgb24 2x1");
     pipe.send(&[1; 11]);
-    drop(pipe.child.stdin.take());
+    pipe.eof();
     assert_match(&pipe.next(), json!({"event":"frame","frame_index":0}));
     let error = pipe.next();
     assert_eq!(error["error"]["code"], "image_decode_failed");
@@ -147,9 +107,9 @@ fn partial_frames_and_invalid_tags_fail_without_done() {
     pipe.finish(1);
 
     for record in [&[1][..], &[2, 0, 0, 0, 0, 0, 0]] {
-        let mut pipe = Stream::start(&model, "--stdin-rgb24 2x1 --reset-tags");
+        let mut pipe = stream(&model, "--stdin-rgb24 2x1 --reset-tags");
         pipe.send(record);
-        drop(pipe.child.stdin.take());
+        pipe.eof();
         assert_eq!(pipe.next()["error"]["code"], "image_decode_failed");
         pipe.finish(1);
     }
@@ -187,27 +147,5 @@ fn closed_reader_stops_live_detection_before_eof() {
     let dir = TestDir::new("cli-omni-closed-reader");
     let model = dir.join("tiny.folo");
     tiny_omni(&model, "arena", 2);
-    let mut child = ChildGuard::new(
-        folo_cmd()
-            .args([
-                "omni",
-                "detect",
-                "--json",
-                "--model",
-                s(&model),
-                "--device",
-                "cpu",
-                "--stdin-rgb24",
-                "2x1",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    drop(child.stdout.take());
-    child.stdin.as_mut().unwrap().write_all(&[0; 6]).unwrap();
-    let status = wait_exit_within(&mut child, DEFAULT_TIMEOUT).expect("exit while stdin is open");
-    assert_eq!(status.code(), Some(1));
+    assert_closed_reader(&mut detect(&model));
 }

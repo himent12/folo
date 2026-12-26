@@ -7,7 +7,7 @@ use folo_vision::model::{FoloModel, HeadMode, ModelConfig};
 use folo_vision::preset::COCO_CLASSES;
 use serde_json::json;
 
-use super::common::{s, vs, write_rgb};
+use super::common::{assert_match, assert_near, fastest_preset, s, vs, write_rgb};
 use super::{first_file, run_err, run_last, run_ok, tiny_run};
 
 fn save_coco_named_model(path: &std::path::Path, head: HeadMode, imgsz: u32, coco_fit: bool) {
@@ -25,77 +25,60 @@ fn save_coco_named_model(path: &std::path::Path, head: HeadMode, imgsz: u32, coc
 #[test]
 fn presets_resolve_checkpoint_aware_defaults_and_respect_overrides_in_val_and_predict() {
     let tiny = tiny_run();
-    let (data, best) = (&tiny.data, tiny.run.join("weights/best.folo"));
+    let (data, best) = (&tiny.data, &tiny.best);
     let img = first_file(&data.join("images/val"));
 
     // Custom 2-class o2m checkpoint: fast -> plain NMS, balanced -> SEBF only, accurate -> SEBF + dfl-loop.
-    let v_fast = run_last(&["val", "--model", s(&best), "--data", s(data)], "--workers 1 --preset fast");
-    assert_eq!(
-        (
-            v_fast["preset"].as_str(),
-            v_fast["effective"]["checkpoint_profile"].as_str(),
-            v_fast["effective"]["fusion"].as_str(),
-            v_fast["effective"]["score"].as_str(),
-            v_fast["effective"]["refine_edges"].as_bool(),
-            v_fast["effective"]["rect"].as_bool(),
-            v_fast["effective"]["multi_label"].as_bool(),
-        ),
-        (Some("fast"), Some("custom_o2m"), Some("none"), Some("none"), Some(false), Some(false), Some(true))
+    let validate = |flags| run_last(&["val", "--model", s(best), "--data", s(data)], flags);
+    let v_fast = validate("--workers 1 --preset fast");
+    assert_match(
+        &v_fast,
+        json!({
+            "preset": "fast",
+            "effective": {
+                "checkpoint_profile": "custom_o2m",
+                "fusion": "none", "score": "none", "refine_edges": false,
+                "rect": false, "multi_label": true
+            }
+        }),
     );
-    assert!((v_fast["effective"]["conf"].as_f64().unwrap() - 0.001).abs() < 1e-6);
-    assert!((v_fast["effective"]["iou"].as_f64().unwrap() - 0.70).abs() < 1e-6);
+    assert_near(&v_fast["effective"]["conf"], 0.001, 1e-6);
+    assert_near(&v_fast["effective"]["iou"], 0.70, 1e-6);
 
-    let v_bal = run_last(&["val", "--model", s(&best), "--data", s(data)], "--workers 1");
-    assert_eq!(
-        (
-            v_bal["preset"].as_str(),
-            v_bal["fusion"].as_str(),
-            v_bal["score"].as_str(),
-            v_bal["effective"]["refine_edges"].as_bool(),
-        ),
-        (Some("balanced"), Some("sebf"), Some("none"), Some(false))
-    );
-
-    let v_acc = run_last(&["val", "--model", s(&best), "--data", s(data)], "--workers 1 --preset accurate");
-    assert_eq!(
-        (
-            v_acc["preset"].as_str(),
-            v_acc["fusion"].as_str(),
-            v_acc["score"].as_str(),
-            v_acc["effective"]["refine_edges"].as_bool(),
-        ),
-        (Some("accurate"), Some("sebf"), Some("dfl-loop"), Some(false))
-    );
-    assert!((v_acc["effective"]["iou"].as_f64().unwrap() - 0.78).abs() < 1e-6);
+    for (flags, preset, score) in
+        [("--workers 1", "balanced", "none"), ("--workers 1 --preset accurate", "accurate", "dfl-loop")]
+    {
+        let result = validate(flags);
+        assert_match(
+            &result,
+            json!({
+                "preset": preset, "fusion": "sebf", "score": score,
+                "effective": {"refine_edges": false}
+            }),
+        );
+        if preset == "accurate" {
+            assert_near(&result["effective"]["iou"], 0.78, 1e-6);
+        }
+    }
 
     // Predict keeps predict task defaults (conf 0.25, rect true, single-label) and honors --square + --iou overrides.
-    let p_bal = run_last(&["predict", "--model", s(&best), s(&img)], "");
-    assert_eq!(
-        (
-            p_bal["preset"].as_str(),
-            p_bal["effective"]["task"].as_str(),
-            p_bal["effective"]["rect"].as_bool(),
-            p_bal["effective"]["multi_label"].as_bool(),
-            p_bal["effective"]["fusion"].as_str(),
-            p_bal["effective"]["score"].as_str(),
-        ),
-        (Some("balanced"), Some("predict"), Some(true), Some(false), Some("sebf"), Some("none"))
+    let predict = |flags| run_last(&["predict", "--model", s(best), s(&img)], flags);
+    let p_bal = predict("");
+    assert_match(
+        &p_bal,
+        json!({
+            "preset": "balanced",
+            "effective": {
+                "task": "predict", "rect": true, "multi_label": false,
+                "fusion": "sebf", "score": "none"
+            }
+        }),
     );
-    assert!((p_bal["effective"]["conf"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert_near(&p_bal["effective"]["conf"], 0.25, 1e-6);
 
-    let p_sq = run_last(
-        &["predict", "--model", s(&best), s(&img)],
-        "--preset accurate --square --score none --fusion none",
-    );
-    assert_eq!(
-        (
-            p_sq["effective"]["rect"].as_bool(),
-            p_sq["effective"]["fusion"].as_str(),
-            p_sq["effective"]["score"].as_str(),
-        ),
-        (Some(false), Some("none"), Some("none"))
-    );
-    assert!((p_sq["effective"]["iou"].as_f64().unwrap() - 0.70).abs() < 1e-6);
+    let p_sq = predict("--preset accurate --square --score none --fusion none");
+    assert_match(&p_sq["effective"], json!({"rect": false, "fusion": "none", "score": "none"}));
+    assert_near(&p_sq["effective"]["iou"], 0.70, 1e-6);
     let ovs = p_sq["effective"]["overrides"].as_array().unwrap();
     for k in ["rect", "fusion", "score"] {
         assert!(ovs.iter().any(|v| v == k), "missing `{k}` in {ovs:?}");
@@ -114,75 +97,56 @@ fn presets_resolve_checkpoint_aware_defaults_and_respect_overrides_in_val_and_pr
     save_coco_named_model(&o2o_model, HeadMode::O2o, 64, true);
     write_rgb(&sample, 96, 64, [110, 90, 70]);
 
-    let custom80 = run_last(&["predict", "--model", s(&custom_coco_named), s(&sample)], "--preset accurate");
-    assert_eq!(
-        (
-            custom80["effective"]["checkpoint_profile"].as_str(),
-            custom80["effective"]["fusion"].as_str(),
-            custom80["effective"]["score"].as_str(),
-            custom80["effective"]["refine_edges"].as_bool(),
-        ),
-        (Some("custom_o2m"), Some("sebf"), Some("dfl-loop"), Some(false))
+    let sample_predict =
+        |model: &std::path::Path, flags| run_last(&["predict", "--model", s(model), s(&sample)], flags);
+    let custom80 = sample_predict(&custom_coco_named, "--preset accurate");
+    assert_match(
+        &custom80["effective"],
+        json!({
+            "checkpoint_profile": "custom_o2m", "fusion": "sebf", "score": "dfl-loop", "refine_edges": false
+        }),
     );
 
     // `folo export --format folo-f16` propagates verified `folo.coco_fit` and never grants it to unmarked files.
     let coco_f16 = root.join("coco-n-f16.folo");
     let custom_f16 = root.join("custom-80-f16.folo");
-    run_last(&["export", "--model", s(&coco_model), "--format", "folo-f16", "--output", s(&coco_f16)], "");
-    run_last(
-        &["export", "--model", s(&custom_coco_named), "--format", "folo-f16", "--output", s(&custom_f16)],
-        "",
+    for (model, out) in [(&coco_model, &coco_f16), (&custom_coco_named, &custom_f16)] {
+        run_last(&["export", "--model", s(model), "--format", "folo-f16", "--output", s(out)], "");
+    }
+    for (model, profile, score, refine) in
+        [(&coco_f16, "coco_o2m", "dfl-rank", true), (&custom_f16, "custom_o2m", "dfl-loop", false)]
+    {
+        let result = sample_predict(model, "--preset accurate");
+        assert_match(
+            &result["effective"],
+            json!({
+                "checkpoint_profile": profile, "score": score, "refine_edges": refine
+            }),
+        );
+    }
+    let c_bal = sample_predict(&coco_model, "");
+    assert_match(
+        &c_bal["effective"],
+        json!({
+            "checkpoint_profile": "coco_o2m", "fusion": "sebf", "score": "dfl-rank", "refine_edges": false
+        }),
     );
-    let coco_f16_acc = run_last(&["predict", "--model", s(&coco_f16), s(&sample)], "--preset accurate");
-    assert_eq!(
-        (
-            coco_f16_acc["effective"]["checkpoint_profile"].as_str(),
-            coco_f16_acc["effective"]["score"].as_str(),
-            coco_f16_acc["effective"]["refine_edges"].as_bool(),
-        ),
-        (Some("coco_o2m"), Some("dfl-rank"), Some(true))
-    );
-    let custom_f16_acc = run_last(&["predict", "--model", s(&custom_f16), s(&sample)], "--preset accurate");
-    assert_eq!(
-        (
-            custom_f16_acc["effective"]["checkpoint_profile"].as_str(),
-            custom_f16_acc["effective"]["score"].as_str(),
-            custom_f16_acc["effective"]["refine_edges"].as_bool(),
-        ),
-        (Some("custom_o2m"), Some("dfl-loop"), Some(false))
+    assert_near(&c_bal["effective"]["iou"], 0.78, 1e-6);
+
+    let c_acc = sample_predict(&coco_model, "--preset accurate");
+    assert_match(
+        &c_acc,
+        json!({
+            "refine_edges": true,
+            "effective": {"refine_edges": true, "score": "dfl-rank"}
+        }),
     );
 
-    let c_bal = run_last(&["predict", "--model", s(&coco_model), s(&sample)], "");
-    assert_eq!(
-        (
-            c_bal["effective"]["checkpoint_profile"].as_str(),
-            c_bal["effective"]["fusion"].as_str(),
-            c_bal["effective"]["score"].as_str(),
-            c_bal["effective"]["refine_edges"].as_bool(),
-        ),
-        (Some("coco_o2m"), Some("sebf"), Some("dfl-rank"), Some(false))
-    );
-    assert!((c_bal["effective"]["iou"].as_f64().unwrap() - 0.78).abs() < 1e-6);
-
-    let c_acc = run_last(&["predict", "--model", s(&coco_model), s(&sample)], "--preset accurate");
-    assert_eq!(
-        (
-            c_acc["refine_edges"].as_bool(),
-            c_acc["effective"]["refine_edges"].as_bool(),
-            c_acc["effective"]["score"].as_str(),
-        ),
-        (Some(true), Some(true), Some("dfl-rank"))
-    );
-
-    let c_no_edges =
-        run_last(&["predict", "--model", s(&coco_model), s(&sample)], "--preset accurate --no-refine-edges");
+    let c_no_edges = sample_predict(&coco_model, "--preset accurate --no-refine-edges");
     assert!(c_no_edges.get("refine_edges").is_none());
     assert_eq!(c_no_edges["effective"]["refine_edges"], json!(false));
 
-    let c_tta = run_last(
-        &["predict", "--model", s(&coco_model), s(&sample)],
-        "--preset accurate --tta --tta-scales 1.0 --no-tta-hflip",
-    );
+    let c_tta = sample_predict(&coco_model, "--preset accurate --tta --tta-scales 1.0 --no-tta-hflip");
     assert_eq!(c_tta["effective"]["refine_edges"], json!(false));
     assert!(
         c_tta["effective"]["notes"]
@@ -193,23 +157,20 @@ fn presets_resolve_checkpoint_aware_defaults_and_respect_overrides_in_val_and_pr
     );
 
     // o2o checkpoint keeps NMS-free top-k for all presets unless --head o2m is requested.
-    let o2o_acc = run_last(&["predict", "--model", s(&o2o_model), s(&sample)], "--preset accurate");
-    assert_eq!(
-        (
-            o2o_acc["effective"]["checkpoint_profile"].as_str(),
-            o2o_acc["effective"]["head"].as_str(),
-            o2o_acc["effective"]["fusion"].as_str(),
-            o2o_acc["effective"]["refine_edges"].as_bool(),
-        ),
-        (Some("o2o"), Some("o2o"), Some("none"), Some(false))
+    let o2o_acc = sample_predict(&o2o_model, "--preset accurate");
+    assert_match(
+        &o2o_acc["effective"],
+        json!({
+            "checkpoint_profile": "o2o", "head": "o2o", "fusion": "none", "refine_edges": false
+        }),
     );
 }
 
 #[test]
 fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
     let tiny = tiny_run();
-    let best = tiny.run.join("weights/best.folo");
-    let img = first_file(&tiny.data.join("images/val"));
+    let best = &tiny.best;
+    let img = first_file(&tiny.images);
 
     // Upfront validation before opening model.
     for (flags, flag) in [
@@ -226,7 +187,7 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
         assert!(vs(&e["message"]).contains(flag), "{flags}: {e}");
     }
     run_err(&["predict", "--model", "none.folo", "a.jpg"], "--budget-ms 0", 2, "invalid_config");
-    run_err(&["profile", "--model", s(&best), "--image", "missing-image.png"], "", 3, "path_not_found");
+    run_err(&["profile", "--model", s(best), "--image", "missing-image.png"], "", 3, "path_not_found");
 
     // Describe covers `folo profile`, `val`, and `predict` with accurate numeric defaults and conflicts.
     let desc = run_last(&["describe", "profile"], "");
@@ -248,16 +209,16 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
 
     // `effective.fusion_iou` matches the advertised 0.75 default, and multi-view / fit-area `effective.rect`
     // reflects the executed letterbox mode.
-    let paired = run_last(&["predict", "--model", s(&best), s(&img)], "--imgsz 64 --paired-imgsz 64");
+    let paired = run_last(&["predict", "--model", s(best), s(&img)], "--imgsz 64 --paired-imgsz 64");
     assert_eq!(paired["effective"]["rect"], json!(false));
     assert!((paired["effective"]["fusion_iou"].as_f64().unwrap() - 0.75).abs() < 1e-6);
     let fit =
-        run_last(&["val", "--model", s(&best), "--data", s(&tiny.data)], "--workers 1 --imgsz 64 --fit-area");
+        run_last(&["val", "--model", s(best), "--data", s(&tiny.data)], "--workers 1 --imgsz 64 --fit-area");
     assert_eq!(fit["effective"]["rect"], json!(true));
 
     // Real CPU profile with generous budget recommends Accurate and respects explicit --preset override.
     let rep = run_last(
-        &["profile", "--model", s(&best), "--image", s(&img), "--device", "cpu"],
+        &["profile", "--model", s(best), "--image", s(&img), "--device", "cpu"],
         "--imgsz 64 --warmup 1 --repeats 2 --budget-ms 10000 --preset fast",
     );
     assert_eq!(rep["probe_source"], "image");
@@ -270,16 +231,10 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
 
     // Tiny impossible budget reports meets_budget = false and recommends the lowest measured distinct median.
     let tight = run_last(
-        &["profile", "--model", s(&best), "--device", "cpu"],
+        &["profile", "--model", s(best), "--device", "cpu"],
         "--imgsz 64 --warmup 1 --repeats 2 --budget-ms 0.0001 --task val",
     );
-    let fastest_measured = tight["presets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .min_by(|a, b| a["median_ms"].as_f64().unwrap().total_cmp(&b["median_ms"].as_f64().unwrap()))
-        .unwrap()["preset"]
-        .as_str();
+    let fastest_measured = fastest_preset(&tight);
     assert_eq!(
         (tight["task"].as_str(), tight["recommended"].as_str(), tight["meets_budget"].as_bool()),
         (Some("val"), fastest_measured, Some(false))
@@ -292,7 +247,7 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
 
     // `folo predict --budget-ms` emits a `profile` event before predictions and applies the chosen preset,
     // while honoring an explicit `--preset` override.
-    let lines = run_ok(&["predict", "--model", s(&best), s(&img)], "--imgsz 64 --budget-ms 10000");
+    let lines = run_ok(&["predict", "--model", s(best), s(&img)], "--imgsz 64 --budget-ms 10000");
     assert_eq!(lines[0]["event"], "profile");
     assert_eq!(lines[0]["profile"]["recommended"], "accurate");
     let done = lines.last().unwrap();
@@ -301,7 +256,7 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
     assert_eq!(done["effective"]["score"], "dfl-loop");
 
     let ov_lines =
-        run_ok(&["predict", "--model", s(&best), s(&img)], "--imgsz 64 --budget-ms 10000 --preset fast");
+        run_ok(&["predict", "--model", s(best), s(&img)], "--imgsz 64 --budget-ms 10000 --preset fast");
     assert_eq!(ov_lines[0]["profile"]["recommended"], "accurate");
     assert_eq!(ov_lines[0]["profile"]["selected"], "fast");
     assert_eq!(ov_lines[0]["profile"]["overridden"], json!(true));
@@ -312,13 +267,13 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
     let thr_dir = TestDir::new("cli-presets-thresholds");
     let thr_path = thr_dir.join("cal.json");
     run_last(
-        &["val", "--model", s(&best), "--data", s(&tiny.data), "--save-thresholds", s(&thr_path)],
+        &["val", "--model", s(best), "--data", s(&tiny.data), "--save-thresholds", s(&thr_path)],
         "--workers 1 --imgsz 64 --preset balanced",
     );
     let saved_thr: serde_json::Value = serde_json::from_slice(&std::fs::read(&thr_path).unwrap()).unwrap();
     assert_eq!(saved_thr["calibration_settings"]["score"], json!("none"));
     let mis = run_last(
-        &["predict", "--model", s(&best), "--thresholds", s(&thr_path), s(&img)],
+        &["predict", "--model", s(best), "--thresholds", s(&thr_path), s(&img)],
         "--imgsz 64 --preset accurate",
     );
     assert!(
@@ -329,7 +284,7 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
         mis["thresholds"]
     );
     let fus_mis = run_last(
-        &["predict", "--model", s(&best), "--thresholds", s(&thr_path), s(&img)],
+        &["predict", "--model", s(best), "--thresholds", s(&thr_path), s(&img)],
         "--imgsz 64 --preset balanced --fusion none",
     );
     assert!(

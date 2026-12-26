@@ -6,7 +6,7 @@ use folo_omni::load_omni_weights;
 use folo_test_support::TestDir;
 use serde_json::json;
 
-use super::common::{assert_describe_has, assert_match, cmd_err, cmd_ok, s};
+use super::common::{assert_describe_has, assert_match, cmd_ok, invalid_config, omni_train, s, synth_arena};
 
 #[test]
 fn describe_omni_train_exposes_sub_stride_flags() {
@@ -33,15 +33,12 @@ fn describe_omni_train_exposes_sub_stride_flags() {
 fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
     let dir = TestDir::new("cli-omni-sub-stride");
     let ds = dir.join("arena_ds");
-    cmd_ok(
-        &["omni", "synth", "--env", "arena", "--out", s(&ds)],
-        "--episodes 2 --steps 5 --size 32 --val-fraction 0 --seed 71",
-    );
+    synth_arena("omni", &ds, "--episodes 2 --steps 5 --size 32 --val-fraction 0 --seed 71");
 
     // 1. Default run (`dfl_margin = 0`) emits `dfl_margin: 0` in done + inspect, and omits key in `.folo`.
     let out_m0 = dir.join("run_m0");
     let done_m0 = cmd_ok(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&out_m0)],
+        &omni_train(&ds, &out_m0),
         "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --no-val --seed 1",
     );
     assert_match(&done_m0, json!({"event": "done", "status": "completed", "dfl_margin": 0}));
@@ -58,7 +55,7 @@ fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
     // 2. Opt-in `--dfl-margin 4` + STAL + VFL + NWD + IoU weight overrides.
     let out_vfl = dir.join("run_vfl_m4");
     let done_vfl = cmd_ok(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&out_vfl)],
+        &omni_train(&ds, &out_vfl),
         "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --no-val --seed 2 --dfl-margin 4 --stal-min-px 16 --min-box-size 0 --cls-loss vfl --vfl-alpha 0.75 --vfl-gamma 2.0 --box-nwd-weight 0.5 --tal-nwd-weight 0.5 --iou-loss-weight 0.25",
     );
     assert_match(&done_vfl, json!({"event": "done", "status": "completed", "dfl_margin": 4}));
@@ -71,35 +68,25 @@ fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
     assert_eq!(loaded_model.detect_head.dfl_margin, 4);
 
     // 3. `--cls-loss qfl` and `--cls-loss bce --mal-gamma 1.5` smoke cleanly.
-    let done_qfl = cmd_ok(
-        &["omni", "train", "--dataset", s(&ds)],
-        "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --no-val --seed 3 --cls-loss qfl --qfl-beta 2.0",
-    );
-    assert_match(&done_qfl, json!({"event": "done", "status": "completed", "dfl_margin": 0}));
-    let done_mal = cmd_ok(
-        &["omni", "train", "--dataset", s(&ds)],
-        "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --no-val --seed 4 --cls-loss bce --mal-gamma 1.5",
-    );
-    assert_match(&done_mal, json!({"event": "done", "status": "completed", "dfl_margin": 0}));
+    for settings in ["--seed 3 --cls-loss qfl --qfl-beta 2.0", "--seed 4 --cls-loss bce --mal-gamma 1.5"] {
+        let done = cmd_ok(
+            &["omni", "train", "--dataset", s(&ds)],
+            &format!(
+                "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --no-val {settings}"
+            ),
+        );
+        assert_match(&done, json!({"event":"done","status":"completed","dfl_margin":0}));
+    }
 
     // 4. Resume preserves `dfl_margin=4` when omitted or matching, and rejects changing `--dfl-margin`.
-    let res_ok = cmd_ok(
-        &["omni", "train", "--dataset", s(&ds), "--resume", s(&last_vfl)],
-        "--device cpu --steps 1 --no-val",
-    );
-    assert_match(&res_ok, json!({"event": "done", "status": "completed", "dfl_margin": 4}));
-    let res_same = cmd_ok(
-        &["omni", "train", "--dataset", s(&ds), "--resume", s(&last_vfl)],
-        "--device cpu --steps 1 --no-val --dfl-margin 4",
-    );
-    assert_match(&res_same, json!({"event": "done", "status": "completed", "dfl_margin": 4}));
+    let resume = ["omni", "train", "--dataset", s(&ds), "--resume", s(&last_vfl)];
+    for flags in ["--device cpu --steps 1 --no-val", "--device cpu --steps 1 --no-val --dfl-margin 4"] {
+        let result = cmd_ok(&resume, flags);
+        assert_match(&result, json!({"event":"done","status":"completed","dfl_margin":4}));
+    }
     for bad_margin in ["0", "2"] {
-        let err = cmd_err(
-            &["omni", "train", "--dataset", s(&ds), "--resume", s(&last_vfl)],
-            &format!("--device cpu --steps 1 --no-val --dfl-margin {bad_margin}"),
-            2,
-            "invalid_config",
-        );
+        let err =
+            invalid_config(&resume, &format!("--device cpu --steps 1 --no-val --dfl-margin {bad_margin}"));
         assert!(err["message"].as_str().unwrap().contains("--dfl-margin"), "{err}");
     }
 
@@ -120,11 +107,9 @@ fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
         "--tal-nwd-weight -0.1",
         "--iou-loss-weight -0.25",
     ] {
-        cmd_err(
+        invalid_config(
             &["omni", "train", "--dataset", s(&ds)],
             &format!("--scale tiny-test --device cpu --steps 1 --no-val {bad_flags}"),
-            2,
-            "invalid_config",
         );
     }
 }

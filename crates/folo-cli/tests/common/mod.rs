@@ -106,6 +106,7 @@ pub fn folo_ok(args: &[&str]) -> Value {
     last
 }
 
+#[track_caller]
 pub fn folo_err(args: &[&str], exit: i32, want: &str) -> Value {
     let (code, lines, stderr) = run_cmd_json(folo_cmd().args(args));
     let v = lines.into_iter().last().unwrap_or_else(|| panic!("empty stdout for {args:?}\n{stderr}"));
@@ -123,11 +124,65 @@ fn with_json<'a>(prefix: &[&'a str], flags: &'a str) -> Vec<&'a str> {
 pub fn cmd_json(prefix: &[&str], flags: &str) -> (i32, Vec<Value>, String) {
     run_cmd_json(folo_cmd().args(with_json(prefix, flags)))
 }
+
+/// All JSON records from a successful command, including progress events.
+#[track_caller]
+pub fn cmd_lines(prefix: &[&str], flags: &str) -> Vec<Value> {
+    let (code, lines, stderr) = cmd_json(prefix, flags);
+    assert_eq!(code, 0, "{prefix:?} {flags}: {stderr}");
+    lines
+}
+
+/// Require the invalid_config error record and exit status 2.
+#[track_caller]
+pub fn invalid_config(prefix: &[&str], flags: &str) -> Value {
+    cmd_err(prefix, flags, 2, "invalid_config")
+}
+
 pub fn cmd_ok(prefix: &[&str], flags: &str) -> Value {
     folo_ok(&with_json(prefix, flags))
 }
+
+#[track_caller]
 pub fn cmd_err(prefix: &[&str], flags: &str, exit: i32, want: &str) -> Value {
     folo_err(&with_json(prefix, flags), exit, want)
+}
+
+/// Run the arena fixture with the requested episode, split and seed options.
+pub fn synth_arena(family: &str, dir: &Path, flags: &str) -> Value {
+    cmd_ok(&[family, "synth", "--env", "arena", "--out", s(dir)], flags)
+}
+
+/// Arguments through the output directory, before any resume or transfer flags.
+pub fn omni_train<'a>(dataset: &'a Path, output: &'a Path) -> [&'a str; 6] {
+    ["omni", "train", "--dataset", s(dataset), "--output", s(output)]
+}
+
+/// Arguments for a world training run.
+pub fn world_train<'a>(data: &'a Path, output: &'a Path) -> [&'a str; 6] {
+    ["world", "train", "--data", s(data), "--out", s(output)]
+}
+
+/// Arguments for policy training from weights or a checkpoint.
+pub fn rl_train<'a>(weights: &'a Path, dataset: &'a Path, output: &'a Path) -> [&'a str; 8] {
+    ["omni", "rl-train", "--weights", s(weights), "--dataset", s(dataset), "--output", s(output)]
+}
+
+/// Arguments for resuming a policy into a new output.
+pub fn rl_resume<'a>(
+    weights: &'a Path,
+    dataset: &'a Path,
+    resume: &'a Path,
+    output: &'a Path,
+) -> Vec<&'a str> {
+    let mut args = vec!["omni", "rl-train", "--weights", s(weights), "--dataset", s(dataset)];
+    args.extend(["--resume", s(resume), "--output", s(output)]);
+    args
+}
+
+/// Model and input for single-image or temporal detection.
+pub fn omni_detect<'a>(model: &'a Path, input: &'a str, path: &'a Path) -> [&'a str; 6] {
+    ["omni", "detect", "--model", s(model), input, s(path)]
 }
 
 pub fn synth_cli(dir: &Path, images: usize, imgsz: usize, flags: &str) -> Vec<Value> {
@@ -181,6 +236,95 @@ pub fn run_cmd_timeout(mut cmd: Command, deadline: Duration) -> (i32, String, St
     };
     let (o, e) = (read(out), read(err));
     (status.code().unwrap_or(-1), o, e)
+}
+
+/// Interactive JSON-lines child with bounded reads and shutdown.
+pub struct JsonPipe {
+    child: ChildGuard,
+    lines: mpsc::Receiver<String>,
+}
+
+impl JsonPipe {
+    /// Spawn a guarded child and collect flushed records without waiting for EOF.
+    pub fn start(cmd: &mut Command) -> Self {
+        Self::with_stdin(cmd, Stdio::piped())
+    }
+
+    /// Read progress from a command with a caller-selected input stream.
+    pub fn with_stdin(cmd: &mut Command, stdin: Stdio) -> Self {
+        let mut child =
+            ChildGuard::new(cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, lines }
+    }
+
+    /// Write a frame or a fragment of one.
+    pub fn send(&mut self, bytes: &[u8]) {
+        self.child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+        self.child.stdin.as_mut().unwrap().flush().unwrap();
+    }
+
+    /// Require the next record within the deadline.
+    pub fn next(&self) -> Value {
+        let line = self.lines.recv_timeout(DEFAULT_TIMEOUT).expect("expected flushed JSON line");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON `{line}`: {e}"))
+    }
+
+    /// Close the writer to signal EOF.
+    pub fn eof(&mut self) {
+        drop(self.child.stdin.take());
+    }
+
+    /// Interrupt a live prediction after the first frame and check its final record.
+    #[cfg(unix)]
+    pub fn interrupt_prediction(&self) -> Value {
+        assert_match(&self.next(), serde_json::json!({"event":"prediction","frame":0}));
+        let pid = self.child.id().to_string();
+        assert!(Command::new("kill").args(["-INT", &pid]).status().unwrap().success());
+        let done = self.next();
+        assert_match(
+            &done,
+            serde_json::json!({
+                "event":"done","frames":1,"stopped_early":true,"stop_reason":"interrupted"
+            }),
+        );
+        done
+    }
+
+    /// Check exit status and that there are no unconsumed records.
+    pub fn finish(mut self, expected_code: i32) -> String {
+        let status = wait_exit_within(&mut self.child, DEFAULT_TIMEOUT).expect("process exit");
+        assert_eq!(status.code(), Some(expected_code));
+        let mut stderr = String::new();
+        self.child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        assert_eq!(self.lines.recv_timeout(DEFAULT_TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected));
+        stderr
+    }
+}
+
+/// With the reader gone the producer must exit even if its input is still open.
+pub fn assert_closed_reader(cmd: &mut Command) {
+    let mut child = ChildGuard::new(
+        cmd.args(["--stdin-rgb24", "2x1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    drop(child.stdout.take());
+    child.stdin.as_mut().unwrap().write_all(&[0; 6]).unwrap();
+    let status =
+        wait_exit_within(&mut child, DEFAULT_TIMEOUT).expect("exit on closed stdout while stdin is open");
+    assert_eq!(status.code(), Some(1));
 }
 
 pub fn read_line_within(r: impl Read + Send + 'static, timeout: Duration) -> String {
@@ -348,13 +492,18 @@ pub fn save_tiny_model(path: &Path, classes: &[&str], imgsz: Option<u32>, seed: 
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).unwrap();
     }
+    tiny_model(classes, imgsz, seed).save(path).unwrap();
+}
+
+/// A deterministic model for tests that need to edit weights before saving.
+pub fn tiny_model(classes: &[&str], imgsz: Option<u32>, seed: u64) -> folo_vision::FoloModel {
     let cfg = folo_nn::io::ModelConfig::new("n", classes.len()).unwrap();
     let mut m = folo_vision::FoloModel::with_rng(cfg, &mut folo_core::rng::Rng::seed(seed)).unwrap();
     m.set_classes(classes.iter().map(|c| (*c).into()).collect()).unwrap();
     if let Some(sz) = imgsz {
         m.set_imgsz(sz);
     }
-    m.save(path).unwrap();
+    m
 }
 
 pub fn write_synth_yolo(dir: &Path, images: usize, imgsz: u32, classes: &[&str], seed: u64, val_frac: f32) {
@@ -398,6 +547,14 @@ pub fn read_folo_meta(path: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Look up a named argument in a command description.
+pub fn described_arg<'a>(doc: &'a Value, name: &str) -> &'a Value {
+    varr(&doc["args"])
+        .iter()
+        .find(|a| vs(&a["name"]) == name)
+        .unwrap_or_else(|| panic!("missing argument {name} in {doc}"))
+}
+
 pub fn assert_describe_has(path: &[&str], field: &str, wants: &[&str]) -> Value {
     let mut args = vec!["describe"];
     args.extend_from_slice(path);
@@ -411,6 +568,15 @@ pub fn assert_describe_has(path: &[&str], field: &str, wants: &[&str]) -> Value 
         );
     }
     desc
+}
+
+/// The preset with the smallest measured median latency.
+pub fn fastest_preset(report: &Value) -> Option<&str> {
+    varr(&report["presets"])
+        .iter()
+        .min_by(|a, b| a["median_ms"].as_f64().unwrap().total_cmp(&b["median_ms"].as_f64().unwrap()))
+        .unwrap()["preset"]
+        .as_str()
 }
 
 pub fn assert_near(v: &Value, want: f64, tol: f64) {
@@ -485,16 +651,28 @@ pub fn save_tiny_policy(
     folo_omni::save_omni_actor_critic(path, &ac, space, None).expect("save tiny policy");
 }
 
-pub fn save_tiny_vae(path: &Path, seed: u64, latent_scale: f32) -> folo_world::WorldVaeConfig {
-    let cfg = folo_world::WorldVaeConfig::new(4, 4)
+/// Save the standard four-channel VAE for latent tests.
+pub fn save_tiny_vae(path: &Path, seed: u64, latent_scale: f32) -> folo_world::WorldVae {
+    save_vae(path, seed, latent_scale, 4, 4)
+}
+
+/// Save a deterministic VAE, retaining the model for fingerprint checks.
+pub fn save_vae(
+    path: &Path,
+    seed: u64,
+    latent_scale: f32,
+    channels: usize,
+    downsample: usize,
+) -> folo_world::WorldVae {
+    let cfg = folo_world::WorldVaeConfig::new(channels, downsample)
         .with_base_channels(8)
         .with_groups(4)
         .with_latent_scale(latent_scale);
     let vae =
         folo_world::WorldVae::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).expect("tiny WorldVae");
-    folo_world::save_world_vae(path, &vae, &folo_world::WorldVaeMeta::new(cfg.clone()).unwrap(), None)
+    folo_world::save_world_vae(path, &vae, &folo_world::WorldVaeMeta::new(cfg).unwrap(), None)
         .expect("save tiny WorldVae");
-    cfg
+    vae
 }
 
 pub fn save_tiny_world(

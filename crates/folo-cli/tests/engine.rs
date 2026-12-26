@@ -81,6 +81,24 @@ fn run_err(prefix: &[&str], flags: &str, exit: i32, want: &str) -> Value {
     run_err_in(prefix, flags, exit, want, None)
 }
 
+const TRACK_FLAGS: [&str; 9] = [
+    "--track",
+    "--track-high-thresh",
+    "0.001",
+    "--track-low-thresh",
+    "0.0005",
+    "--track-new-thresh",
+    "0.001",
+    "--track-min-hits",
+    "1",
+];
+
+fn predict_cmd(model: &Path) -> std::process::Command {
+    let mut cmd = folo_cmd();
+    cmd.args(["predict", "--json", "--model", s(model), "--device", "cpu"]);
+    cmd
+}
+
 fn first_file(dir: &Path) -> PathBuf {
     std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_file()).unwrap()
 }
@@ -90,6 +108,31 @@ struct TinyRun {
     data: PathBuf,
     run: PathBuf,
     train: (i32, Vec<Value>, String),
+    best: PathBuf,
+    images: PathBuf,
+}
+
+impl TinyRun {
+    fn inference_args(&self) -> ([&str; 5], [&str; 4]) {
+        let best = s(&self.best);
+        let val = ["val", "--model", best, "--data", s(&self.data)];
+        let pred = ["predict", "--model", best, s(&self.images)];
+        (val, pred)
+    }
+
+    fn validation_pair(&self) -> (Vec<PathBuf>, folo_data::Image, folo_data::Image) {
+        use folo_data::read_image;
+        let mut val_files: Vec<_> = std::fs::read_dir(&self.images)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .collect();
+        val_files.sort();
+        let img0 = read_image(&val_files[0]).unwrap();
+        let img1 = read_image(&val_files[1]).unwrap();
+        assert_eq!((img0.width, img0.height), (64, 64));
+        (val_files, img0, img1)
+    }
 }
 
 fn tiny_run() -> Arc<TinyRun> {
@@ -104,7 +147,10 @@ fn tiny_run() -> Arc<TinyRun> {
     write_synth_yolo(&data, 12, 64, &["circle", "square"], 5, 4.0 / 12.0);
     let fl = "--json --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 1 --name tiny";
     let train = folo(&argv(&["train", "--data", s(&data), "--project", s(&project)], fl));
-    let run = Arc::new(TinyRun { run: project.join("tiny"), data, root, train });
+    let run = project.join("tiny");
+    let best = run.join("weights/best.folo");
+    let images = data.join("images/val");
+    let run = Arc::new(TinyRun { run, data, root, train, best, images });
     *shared = Arc::downgrade(&run);
     run
 }
