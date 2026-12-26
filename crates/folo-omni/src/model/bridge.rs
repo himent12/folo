@@ -8,6 +8,7 @@ use folo_core::{DType, NormAct, Tensor, with_autocast};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module};
 use folo_vision::model::v2::HeadOutputV2;
 
+use super::dynamics::{DynamicsInput, EncoderMidOutput, TrunkPath};
 use super::fused_gpu::group_norm_film_act_infer;
 use super::neck::OmniNeckFeatures;
 use super::ops::{ConvGnSilu, match_dtype, safe_groups, spatial_max_safe};
@@ -606,15 +607,12 @@ impl super::FoloOmniModel {
                 }
                 None => (None, None),
             };
-            let (d3, cond_eff, memory_out) = self.dynamics.forward_bottleneck_with_memory(
-                x_t,
-                context,
-                t,
-                tau,
-                action,
-                memory,
+            let input = DynamicsInput { x_t, context, t, tau, action, memory };
+            let EncoderMidOutput { d3, cond_eff, memory_out, .. } = self.dynamics.forward_encoder_mid(
+                input,
                 prior_spatial.as_ref(),
                 prior_cond.as_ref(),
+                TrunkPath::Bottleneck,
             )?;
             let fp = self.future_adapter.forward(&d3, &cond_eff)?;
             let fused = match &self.predictive_gate {

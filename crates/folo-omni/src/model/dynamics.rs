@@ -12,11 +12,12 @@ use folo_core::UnaryOp;
 use folo_core::rng::Rng;
 use folo_core::{DType, NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d};
+use folo_world::sampler::trajectory_midpoint;
 use folo_world::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, SpatialMemoryCell};
 
 use levels::{DownLevel, MidAttnBlock, UpLevel, UpStage};
 pub(crate) use ode_hoist::{OdePairMode, PreparedOdeCond, midpoint_two_lanes};
-use ode_hoist::{add_broadcast_cfg, tight_leading_batch};
+use ode_hoist::{PreparedOdeOutput, add_broadcast_cfg};
 pub(crate) use reward_head::ObjGrounding;
 pub use reward_head::OmniRewardDoneHead;
 
@@ -26,6 +27,26 @@ use super::memory_gate::MemoryWriteGate;
 use super::ops::{match_dtype, run_adagn_res_block, safe_groups};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
+
+/// Borrowed inputs to one dynamics evaluation, before any optional object prior.
+#[derive(Clone, Copy)]
+pub(super) struct DynamicsInput<'a> {
+    pub x_t: &'a Tensor,
+    pub context: &'a Tensor,
+    pub t: &'a Tensor,
+    pub tau: &'a Tensor,
+    pub action: &'a Tensor,
+    pub memory: Option<&'a Tensor>,
+}
+
+/// Memory-only transitions stop before attention. Future features use the bottleneck
+/// without retaining skips unless the decoder will also run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrunkPath {
+    Memory,
+    Bottleneck,
+    Decoder,
+}
 
 pub(crate) struct EncoderMidOutput {
     pub(crate) d3: Tensor,
@@ -44,21 +65,23 @@ pub(crate) struct DynamicsOutput {
     pub cond_eff: Tensor,
 }
 
-pub(crate) struct CfgDynamicsOutput {
-    pub velocity_2b: Tensor,
-    pub reward: Option<Tensor>,
-    pub done_logits: Option<Tensor>,
-    pub memory_out: Option<Tensor>,
-    pub d3_cond: Option<Tensor>,
-    pub cond_eff_cond: Option<Tensor>,
-}
-
 pub(crate) struct PriorAndRewardOutput {
     pub d3: Tensor,
     pub cond_eff: Tensor,
     pub memory_out: Option<Tensor>,
     pub reward: Option<Tensor>,
     pub done_logits: Option<Tensor>,
+}
+
+fn checked_spatial_prior(prior: &Tensor, features: &Tensor, batch: usize) -> Result<Tensor> {
+    let d = features.dims();
+    let expected = [batch, d[1], d[2], d[3]];
+    ensure_omni!(
+        prior.dims() == expected,
+        "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected:?}",
+        prior.dims()
+    );
+    match_dtype(prior, features.dtype())
 }
 
 /// Rectified-Flow `x1`-residual velocity conversion:
@@ -240,58 +263,6 @@ impl OmniDynamicsCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_bottleneck(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-        prior_spatial: Option<&Tensor>,
-        prior_cond: Option<&Tensor>,
-    ) -> Result<(Tensor, Tensor)> {
-        let (d3, cond_eff, _) = self.forward_bottleneck_with_memory(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
-            prior_spatial,
-            prior_cond,
-        )?;
-        Ok((d3, cond_eff))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_bottleneck_with_memory(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-        prior_spatial: Option<&Tensor>,
-        prior_cond: Option<&Tensor>,
-    ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
-        let enc = self.forward_encoder_mid(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
-            prior_spatial,
-            prior_cond,
-            false,
-            true,
-        )?;
-        Ok((enc.d3, enc.cond_eff, enc.memory_out))
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_memory_only(
         &self,
         x_t: &Tensor,
@@ -303,20 +274,8 @@ impl OmniDynamicsCore {
         prior_spatial: Option<&Tensor>,
         prior_cond: Option<&Tensor>,
     ) -> Result<Option<Tensor>> {
-        Ok(self
-            .forward_encoder_mid(
-                x_t,
-                context,
-                t,
-                tau,
-                action,
-                memory,
-                prior_spatial,
-                prior_cond,
-                false,
-                false,
-            )?
-            .memory_out)
+        let input = DynamicsInput { x_t, context, t, tau, action, memory };
+        Ok(self.forward_encoder_mid(input, prior_spatial, prior_cond, TrunkPath::Memory)?.memory_out)
     }
 
     /// Roll [`SpatialMemoryCell`] forward `gap_steps` consecutive occluded/background steps under
@@ -375,16 +334,8 @@ impl OmniDynamicsCore {
             None => base_cond,
         };
         let inp = Tensor::cat(&[x_t.detach(), match_dtype(&context.detach(), x_t.dtype())?], 1)?;
-        let mut feat = self.in_conv.forward(&inp)?;
-        for lvl in &self.down_levels {
-            for blk in &lvl.blocks {
-                feat = run_adagn_res_block(blk, &feat, &cond_eff, false)?;
-            }
-            if let Some(ds) = &lvl.downsample {
-                feat = ds.forward(&feat)?;
-            }
-        }
-        let mid1 = run_adagn_res_block(&self.mid_res1, &feat, &cond_eff, false)?;
+        let feat = self.in_conv.forward(&inp)?;
+        let (mid1, _) = self.encode_down(feat, &cond_eff, false, false)?;
         // Precompute `feat_proj = proj_in(norm(mid1))` ONCE outside the gap loop and iterate only
         // the recurrent GRU gates + candidate update (skipping redundant `norm`/`proj_in` and
         // discarded `out_norm`/`fuse_out` projections on every step).
@@ -441,20 +392,14 @@ impl OmniDynamicsCore {
         Ok(h_cur)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_encoder_mid(
+    pub(super) fn forward_encoder_mid(
         &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
+        input: DynamicsInput<'_>,
         prior_spatial: Option<&Tensor>,
         prior_cond: Option<&Tensor>,
-        collect_skips: bool,
-        need_post_memory: bool,
+        path: TrunkPath,
     ) -> Result<EncoderMidOutput> {
+        let DynamicsInput { x_t, context, t, tau, action, memory } = input;
         let c_z = self.latent_channels;
         let (b, cx, h, w) = x_t.dims4().map_err(|_| {
             OmniError::Invalid(format!(
@@ -499,42 +444,20 @@ impl OmniDynamicsCore {
 
         let inp = Tensor::cat(&[x_t.clone(), match_dtype(context, x_t.dtype())?], 1)?;
         let feat = self.in_conv.forward(&inp)?;
-        self.forward_trunk(
-            feat,
-            cond_eff,
-            b,
-            h,
-            w,
-            memory,
-            prior_spatial,
-            OdePairMode::Single,
-            true,
-            collect_skips,
-            need_post_memory,
-        )
+        self.forward_trunk(feat, cond_eff, b, h, w, memory, prior_spatial, OdePairMode::Single, true, path)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn forward_trunk(
+    fn encode_down(
         &self,
         mut feat: Tensor,
-        cond_eff: Tensor,
-        b: usize,
-        h: usize,
-        w: usize,
-        memory: Option<&Tensor>,
-        prior_spatial: Option<&Tensor>,
-        pair_mode: OdePairMode,
-        return_memory: bool,
+        cond_eff: &Tensor,
+        ckpt: bool,
         collect_skips: bool,
-        need_post_memory: bool,
-    ) -> Result<EncoderMidOutput> {
-        let broadcast_prior_spatial = pair_mode.is_paired();
-        let ckpt = self.grad_checkpoint;
+    ) -> Result<(Tensor, Vec<Tensor>)> {
         let mut skips = if collect_skips { Vec::with_capacity(4) } else { Vec::new() };
         for lvl in &self.down_levels {
             for blk in &lvl.blocks {
-                feat = run_adagn_res_block(blk, &feat, &cond_eff, ckpt)?;
+                feat = run_adagn_res_block(blk, &feat, cond_eff, ckpt)?;
             }
             if collect_skips {
                 skips.push(feat.clone());
@@ -544,74 +467,75 @@ impl OmniDynamicsCore {
             }
         }
 
-        let mid1 = run_adagn_res_block(&self.mid_res1, &feat, &cond_eff, ckpt)?;
-        let (mid1, memory_out) = match &self.spatial_memory {
-            Some(cell) if pair_mode == OdePairMode::Antithetic => {
-                self.step_spatial_memory_antithetic(cell, &mid1, h, w, memory, prior_spatial, return_memory)?
-            }
-            Some(cell) => {
-                let expected = [b, self.memory_channels, h / 8, w / 8];
-                let h_in = match memory {
-                    Some(h_prev) => {
-                        ensure_omni!(
-                            h_prev.dims() == expected,
-                            "OmniDynamicsCore: memory shape {:?} does not match expected {expected:?}",
-                            h_prev.dims()
-                        );
-                        ensure_omni!(
-                            h_prev.device() == mid1.device(),
-                            "OmniDynamicsCore: memory device {:?} does not match model device {:?}",
-                            h_prev.device(),
-                            mid1.device()
-                        );
-                        h_prev.clone()
+        let mid1 = run_adagn_res_block(&self.mid_res1, &feat, cond_eff, ckpt)?;
+        Ok((mid1, skips))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_trunk(
+        &self,
+        feat: Tensor,
+        cond_eff: Tensor,
+        b: usize,
+        h: usize,
+        w: usize,
+        memory: Option<&Tensor>,
+        prior_spatial: Option<&Tensor>,
+        pair_mode: OdePairMode,
+        return_memory: bool,
+        path: TrunkPath,
+    ) -> Result<EncoderMidOutput> {
+        let broadcast_prior_spatial = pair_mode.is_paired();
+        let ckpt = self.grad_checkpoint;
+        let collect_skips = path == TrunkPath::Decoder;
+        let (mid1, skips) = self.encode_down(feat, &cond_eff, ckpt, collect_skips)?;
+        let prior_batch = if broadcast_prior_spatial { b / 2 } else { b };
+        let (mid1, memory_out) = if let Some(cell) = &self.spatial_memory {
+            let paired_noise = pair_mode == OdePairMode::Antithetic;
+            let mem_batch = if paired_noise { 1 } else { b };
+            let h_in = self.memory_input(cell, memory, &mid1, [mem_batch, h / 8, w / 8])?;
+            let gated_prior = match (&self.memory_gate, prior_spatial) {
+                (Some(gate), Some(ps)) => {
+                    let ps = checked_spatial_prior(ps, &mid1, prior_batch)?;
+                    let ps =
+                        if pair_mode == OdePairMode::Cfg { Tensor::cat(&[ps.clone(), ps], 0)? } else { ps };
+                    Some((gate, ps))
+                }
+                _ => None,
+            };
+            let step = |features: Tensor| -> Result<(Tensor, Tensor)> {
+                let (features, write_gate) = match &gated_prior {
+                    Some((gate, ps)) => {
+                        let (input, weight) = gate.forward(&features, ps)?;
+                        (input, Some(weight))
                     }
-                    None => {
-                        let init_dt = if cell.max_horizon_steps() > 0 { DType::F32 } else { mid1.dtype() };
-                        Tensor::zeros_with(expected, init_dt, mid1.device())?
-                    }
+                    None => (features, None),
                 };
-                let (mid1_for_mem, write_gate) = match (&self.memory_gate, prior_spatial) {
-                    (Some(gate), Some(ps)) => {
-                        let d = mid1.dims();
-                        let expected_ps =
-                            [if broadcast_prior_spatial { b / 2 } else { d[0] }, d[1], d[2], d[3]];
-                        ensure_omni!(
-                            ps.dims() == expected_ps,
-                            "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected_ps:?}",
-                            ps.dims()
-                        );
-                        let ps_c = match_dtype(ps, mid1.dtype())?;
-                        let ps_full = if broadcast_prior_spatial {
-                            Tensor::cat(&[ps_c.clone(), ps_c], 0)?
-                        } else {
-                            ps_c
-                        };
-                        let (m_in, wg) = gate.forward(&mid1, &ps_full)?;
-                        (m_in, Some(wg))
-                    }
-                    _ => (mid1, None),
-                };
-                let (fused, h_next) = cell.forward_gated(&mid1_for_mem, Some(&h_in), write_gate.as_ref())?;
-                (fused, Some(h_next))
+                Ok(cell.forward_gated(&features, Some(&h_in), write_gate.as_ref())?)
+            };
+            if paired_noise {
+                // Evaluate opposite noise at B=1 with the same incoming memory to
+                // preserve the split-K reduction order of two sequential trajectories.
+                let (f0, h0) = step(mid1.narrow(0, 0, 1)?)?;
+                let (f1, h1) = step(mid1.narrow(0, 1, 1)?)?;
+                let fused = Tensor::cat(&[f0, f1], 0)?;
+                (fused, return_memory.then(|| trajectory_midpoint(&h0, &h1)).transpose()?)
+            } else {
+                let (fused, next) = step(mid1)?;
+                (fused, Some(next))
             }
-            None => (mid1, None),
+        } else {
+            (mid1, None)
         };
 
-        if !need_post_memory {
+        if path == TrunkPath::Memory {
             return Ok(EncoderMidOutput { d3: mid1.clone(), cond_eff, mid1, memory_out, skips });
         }
 
         let mut mid = match prior_spatial {
             Some(ps) => {
-                let d = mid1.dims();
-                let expected_ps = [if broadcast_prior_spatial { b / 2 } else { d[0] }, d[1], d[2], d[3]];
-                ensure_omni!(
-                    ps.dims() == expected_ps,
-                    "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected_ps:?}",
-                    ps.dims()
-                );
-                add_broadcast_cfg(&mid1, &match_dtype(ps, mid1.dtype())?, broadcast_prior_spatial)?
+                let prior = checked_spatial_prior(ps, &mid1, prior_batch)?;
+                add_broadcast_cfg(&mid1, &prior, broadcast_prior_spatial)?
             }
             None => mid1.clone(),
         };
@@ -622,6 +546,32 @@ impl OmniDynamicsCore {
         }
         let d3 = run_adagn_res_block(&self.mid_res2, &mid, &cond_eff, ckpt)?;
         Ok(EncoderMidOutput { d3, cond_eff, mid1, memory_out, skips })
+    }
+
+    fn memory_input(
+        &self,
+        cell: &SpatialMemoryCell,
+        memory: Option<&Tensor>,
+        features: &Tensor,
+        [batch, h, w]: [usize; 3],
+    ) -> Result<Tensor> {
+        let expected = [batch, self.memory_channels, h, w];
+        let Some(prev) = memory else {
+            let dtype = if cell.max_horizon_steps() > 0 { DType::F32 } else { features.dtype() };
+            return Ok(Tensor::zeros_with(expected, dtype, features.device())?);
+        };
+        ensure_omni!(
+            prev.dims() == expected,
+            "OmniDynamicsCore: memory shape {:?} does not match expected {expected:?}",
+            prev.dims()
+        );
+        ensure_omni!(
+            prev.device() == features.device(),
+            "OmniDynamicsCore: memory device {:?} does not match model device {:?}",
+            prev.device(),
+            features.device()
+        );
+        Ok(prev.clone())
     }
 
     fn decode_up_out_feat(&self, d3: &Tensor, cond_eff: &Tensor, mut skips: Vec<Tensor>) -> Result<Tensor> {
@@ -675,60 +625,16 @@ impl OmniDynamicsCore {
         Ok((velocity, reward, done_logits))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_opts(
+    pub(super) fn forward_velocity(
         &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-        prior_spatial: Option<&Tensor>,
-        prior_cond: Option<&Tensor>,
-        obj_grounding: Option<(&Tensor, &Tensor)>,
-        compute_reward_done: bool,
-    ) -> Result<DynamicsOutput> {
-        self.forward_inner(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
-            prior_spatial,
-            prior_cond,
-            obj_grounding.map(|(s3, dn3)| ObjGrounding::Raw(s3, dn3)),
-            compute_reward_done,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_inner(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
+        input: DynamicsInput<'_>,
         prior_spatial: Option<&Tensor>,
         prior_cond: Option<&Tensor>,
         obj_grounding: Option<ObjGrounding<'_>>,
         compute_reward_done: bool,
     ) -> Result<DynamicsOutput> {
-        let enc = self.forward_encoder_mid(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
-            prior_spatial,
-            prior_cond,
-            true,
-            true,
-        )?;
+        let enc = self.forward_encoder_mid(input, prior_spatial, prior_cond, TrunkPath::Decoder)?;
+        let DynamicsInput { x_t, context, t, tau, .. } = input;
         let c_z = self.latent_channels;
         let c_last = context.narrow(1, c_z * (self.context_len - 1), c_z)?;
         let mid1 = (compute_reward_done && self.reward_done_head.is_some()).then_some(&enc.mid1);
@@ -755,118 +661,65 @@ impl OmniDynamicsCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_cfg_batched(
+    pub(super) fn forward_cfg_batched(
         &self,
-        x_2b: &Tensor,
-        context_2b: &Tensor,
-        t_2b: &Tensor,
-        tau_2b: &Tensor,
-        action_2b: &Tensor,
-        memory_2b: Option<&Tensor>,
-        prior_spatial_2b: Option<&Tensor>,
-        prior_cond_2b: Option<&Tensor>,
-        obj_grounding_cond: Option<ObjGrounding<'_>>,
+        input: DynamicsInput<'_>,
+        prior_spatial: Option<&Tensor>,
+        prior_cond: Option<&Tensor>,
+        grounding: Option<ObjGrounding<'_>>,
         cond_batch: usize,
         compute_reward_done: bool,
         return_memory: bool,
         return_bottleneck: bool,
-    ) -> Result<CfgDynamicsOutput> {
-        let b2 = x_2b.dims4()?.0;
+    ) -> Result<PreparedOdeOutput> {
+        let b2 = input.x_t.dims4()?.0;
         ensure_omni!(
             cond_batch > 0 && b2 == cond_batch.saturating_mul(2),
             "OmniDynamicsCore::forward_cfg_batched: x_2b batch {b2} != 2 * cond_batch ({cond_batch})"
         );
-        let enc = self.forward_encoder_mid(
-            x_2b,
-            context_2b,
-            t_2b,
-            tau_2b,
-            action_2b,
-            memory_2b,
-            prior_spatial_2b,
-            prior_cond_2b,
-            true,
-            true,
-        )?;
-        let out_feat_2b = self.decode_up_out_feat(&enc.d3, &enc.cond_eff, enc.skips)?;
-        let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| compute_reward_done) {
-            Some(head) => {
-                let (r, d) = head.forward_with_grounding(
-                    &enc.mid1.narrow(0, 0, cond_batch)?,
-                    &out_feat_2b.narrow(0, 0, cond_batch)?,
-                    &enc.cond_eff.narrow(0, 0, cond_batch)?,
-                    obj_grounding_cond,
-                )?;
-                (Some(r), Some(d))
-            }
-            None => (None, None),
-        };
-        let delta_2b = self.out_conv.forward(&out_feat_2b)?;
-        drop(out_feat_2b);
+        // The caller already duplicated the prior and memory. Only the decoder
+        // selects the leading conditioned half in this path.
+        let enc = self.forward_encoder_mid(input, prior_spatial, prior_cond, TrunkPath::Decoder)?;
+        self.decode_ode(
+            enc,
+            OdePairMode::Cfg,
+            cond_batch,
+            grounding,
+            compute_reward_done,
+            return_memory,
+            return_bottleneck,
+            |delta| {
+                let c_z = self.latent_channels;
+                let c_last = input.context.narrow(1, c_z * (self.context_len - 1), c_z)?;
+                residual_velocity(delta, input.x_t, &c_last, input.t, input.tau, b2)
+            },
+        )
+    }
 
-        let c_z = self.latent_channels;
-        let c_last_2b = context_2b.narrow(1, c_z * (self.context_len - 1), c_z)?;
-        let velocity_2b = residual_velocity(&delta_2b, x_2b, &c_last_2b, t_2b, tau_2b, b2)?;
-        let memory_out = return_memory
-            .then(|| enc.memory_out.as_ref().map(|m| tight_leading_batch(m, cond_batch)).transpose())
-            .transpose()?
-            .flatten();
-        let (d3_cond, cond_eff_cond) = if return_bottleneck {
-            (Some(enc.d3.narrow(0, 0, cond_batch)?), Some(enc.cond_eff.narrow(0, 0, cond_batch)?))
+    pub(super) fn forward_prior_and_reward(
+        &self,
+        input: DynamicsInput<'_>,
+        prior_spatial: Option<&Tensor>,
+        prior_cond: Option<&Tensor>,
+        grounding: Option<ObjGrounding<'_>>,
+        compute_reward_done: bool,
+    ) -> Result<PriorAndRewardOutput> {
+        let head = self.reward_done_head.as_ref().filter(|_| compute_reward_done);
+        let path = if head.is_some() { TrunkPath::Decoder } else { TrunkPath::Bottleneck };
+        let enc = self.forward_encoder_mid(input, prior_spatial, prior_cond, path)?;
+        let (reward, done_logits) = if let Some(head) = head {
+            let out_feat = self.decode_up_out_feat(&enc.d3, &enc.cond_eff, enc.skips)?;
+            let (r, d) = head.forward_with_grounding(&enc.mid1, &out_feat, &enc.cond_eff, grounding)?;
+            (Some(r), Some(d))
         } else {
             (None, None)
         };
-        Ok(CfgDynamicsOutput { velocity_2b, reward, done_logits, memory_out, d3_cond, cond_eff_cond })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_prior_and_reward(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-        prior_spatial: Option<&Tensor>,
-        prior_cond: Option<&Tensor>,
-        obj_grounding: Option<ObjGrounding<'_>>,
-        compute_reward_done: bool,
-    ) -> Result<PriorAndRewardOutput> {
-        let Some(head) = self.reward_done_head.as_ref().filter(|_| compute_reward_done) else {
-            let (d3, cond_eff, memory_out) = self.forward_bottleneck_with_memory(
-                x_t,
-                context,
-                t,
-                tau,
-                action,
-                memory,
-                prior_spatial,
-                prior_cond,
-            )?;
-            return Ok(PriorAndRewardOutput { d3, cond_eff, memory_out, reward: None, done_logits: None });
-        };
-        let enc = self.forward_encoder_mid(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
-            prior_spatial,
-            prior_cond,
-            true,
-            true,
-        )?;
-        let out_feat = self.decode_up_out_feat(&enc.d3, &enc.cond_eff, enc.skips)?;
-        let (reward, done_logits) =
-            head.forward_with_grounding(&enc.mid1, &out_feat, &enc.cond_eff, obj_grounding)?;
         Ok(PriorAndRewardOutput {
             d3: enc.d3,
             cond_eff: enc.cond_eff,
             memory_out: enc.memory_out,
-            reward: Some(reward),
-            done_logits: Some(done_logits),
+            reward,
+            done_logits,
         })
     }
 }

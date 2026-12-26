@@ -14,11 +14,11 @@ use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::{Detection, NmsConfig};
 
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::dynamics::ObjGrounding;
+use crate::model::dynamics::{DynamicsInput, EncoderMidOutput, ObjGrounding, TrunkPath};
 use crate::model::ops::{match_dtype, spatial_max_safe};
 use crate::model::{
-    FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, OmniVelocityOutput,
-    PreparedObjectPrior, each_module_tensor,
+    FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, OmniVelocityOpts,
+    OmniVelocityOutput, PreparedObjectPrior, each_module_tensor,
 };
 
 pub(crate) use candidates::{
@@ -327,13 +327,16 @@ impl FoloOmniModel {
         compute_reward_done: bool,
         return_memory: bool,
     ) -> Result<OmniVelocityOutput> {
+        let input = DynamicsInput {
+            x_t: x_2b,
+            context: context_2b,
+            t: t_2b,
+            tau: tau_2b,
+            action: action_2b,
+            memory: memory_2b,
+        };
         let dyn_out = self.dynamics.forward_cfg_batched(
-            x_2b,
-            context_2b,
-            t_2b,
-            tau_2b,
-            action_2b,
-            memory_2b,
+            input,
             prior_spatial_2b,
             prior_cond_2b,
             grounding_cond.map(ObjGrounding::Pooled),
@@ -351,7 +354,7 @@ impl FoloOmniModel {
             })
             .transpose()?;
         Ok(OmniVelocityOutput {
-            velocity: dyn_out.velocity_2b,
+            velocity: dyn_out.velocity,
             reward: dyn_out.reward,
             done_logits: dyn_out.done_logits,
             memory_out: dyn_out.memory_out,
@@ -372,31 +375,14 @@ impl FoloOmniModel {
         emit_future: bool,
         compute_reward_done: bool,
     ) -> Result<OmniVelocityOutput> {
-        let (prior_spatial, prior_cond, obj_grounding) = match prepared_prior {
-            Some(p) => (Some(&p.spatial), Some(&p.cond), p.grounding.as_ref().map(ObjGrounding::Pooled)),
-            None => (None, None, None),
-        };
-        let dyn_out = self.dynamics.forward_inner(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
-            prior_spatial,
-            prior_cond,
-            obj_grounding,
-            compute_reward_done,
-        )?;
-        let future_pyramid =
-            emit_future.then(|| self.future_adapter.forward(&dyn_out.d3, &dyn_out.cond_eff)).transpose()?;
-        Ok(OmniVelocityOutput {
-            velocity: dyn_out.velocity,
-            reward: dyn_out.reward,
-            done_logits: dyn_out.done_logits,
-            memory_out: dyn_out.memory_out,
-            future_pyramid,
-        })
+        let input = DynamicsInput { x_t, context, t, tau, action, memory };
+        self.velocity_with_prior(
+            input,
+            prepared_prior.map(|p| &p.spatial),
+            prepared_prior.map(|p| &p.cond),
+            prepared_prior.and_then(|p| p.grounding.as_ref()).map(ObjGrounding::Pooled),
+            OmniVelocityOpts { emit_future, compute_reward_done },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -411,34 +397,16 @@ impl FoloOmniModel {
         prepared_prior: Option<&PreparedObjectPrior>,
         emit_future: bool,
     ) -> Result<(Option<FuturePyramid>, Option<Tensor>)> {
-        if !emit_future {
-            let mem = self.dynamics.forward_memory_only(
-                x_t,
-                context,
-                t,
-                tau,
-                action,
-                memory,
-                prepared_prior.map(|p| &p.spatial),
-                prepared_prior.map(|p| &p.cond),
-            )?;
-            return Ok((None, mem));
-        }
-        let (prior_spatial, prior_cond) = match prepared_prior {
-            Some(p) => (Some(&p.spatial), Some(&p.cond)),
-            None => (None, None),
-        };
-        let (d3, cond_eff, memory_out) = self.dynamics.forward_bottleneck_with_memory(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
-            prior_spatial,
-            prior_cond,
+        let input = DynamicsInput { x_t, context, t, tau, action, memory };
+        let path = if emit_future { TrunkPath::Bottleneck } else { TrunkPath::Memory };
+        let EncoderMidOutput { d3, cond_eff, memory_out, .. } = self.dynamics.forward_encoder_mid(
+            input,
+            prepared_prior.map(|p| &p.spatial),
+            prepared_prior.map(|p| &p.cond),
+            path,
         )?;
-        Ok((Some(self.future_adapter.forward(&d3, &cond_eff)?), memory_out))
+        let future = emit_future.then(|| self.future_adapter.forward(&d3, &cond_eff)).transpose()?;
+        Ok((future, memory_out))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -453,24 +421,12 @@ impl FoloOmniModel {
         prepared_prior: Option<&PreparedObjectPrior>,
         compute_reward_done: bool,
     ) -> Result<PredictedPriorOutput> {
-        let (prior_spatial, prior_cond, obj_grounding) = match prepared_prior {
-            Some(p) => (
-                Some(&p.spatial),
-                Some(&p.cond),
-                compute_reward_done.then_some(p.grounding.as_ref().map(ObjGrounding::Pooled)).flatten(),
-            ),
-            None => (None, None, None),
-        };
+        let input = DynamicsInput { x_t, context, t, tau, action, memory };
         let out = self.dynamics.forward_prior_and_reward(
-            x_t,
-            context,
-            t,
-            tau,
-            action,
-            memory,
-            prior_spatial,
-            prior_cond,
-            obj_grounding,
+            input,
+            prepared_prior.map(|p| &p.spatial),
+            prepared_prior.map(|p| &p.cond),
+            prepared_prior.and_then(|p| p.grounding.as_ref()).map(ObjGrounding::Pooled),
             compute_reward_done,
         )?;
         Ok(PredictedPriorOutput {

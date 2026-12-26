@@ -9,11 +9,10 @@
 
 use folo_core::{DType, Device, Tensor, autocast_dtype, is_grad_enabled, no_grad};
 use folo_nn::Forward;
-use folo_world::SpatialMemoryCell;
 use folo_world::sampler::trajectory_midpoint;
 
 use super::super::ops::match_dtype;
-use super::{ObjGrounding, OmniDynamicsCore};
+use super::{EncoderMidOutput, ObjGrounding, OmniDynamicsCore, TrunkPath};
 use crate::error::{OmniError, Result, ensure_omni};
 
 /// Scale factor matching `folo_world::CondEmbed` (`TIME_SCALE = 1000.0`).
@@ -65,7 +64,7 @@ pub(crate) struct PreparedOdeCond {
     pub(crate) device: Device,
 }
 
-/// Output returned by [`OmniDynamicsCore::forward_prepared`], supporting both non-CFG (`[B]`) and
+/// Output of a prepared or explicit CFG evaluation, supporting both non-CFG (`[B]`) and
 /// 2×-batched CFG (`[2 * B]`) passes while keeping `reward`, `done_logits`, `memory_out`, and
 /// bottleneck `(d3_cond, cond_eff_cond)` strictly at the leading conditioned batch `B`.
 pub(crate) struct PreparedOdeOutput {
@@ -151,72 +150,6 @@ pub(crate) fn decode_velocity_scalar(
 }
 
 impl OmniDynamicsCore {
-    /// Run [`SpatialMemoryCell`] (and optional [`super::super::memory_gate::MemoryWriteGate`]) at
-    /// original `B = 1` width for each lane of a two-lane opposite-noise batch (`[z; -z]`), reading
-    /// the exact same incoming `memory` and `prior_spatial` to preserve split-K reduction order.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn step_spatial_memory_antithetic(
-        &self,
-        cell: &SpatialMemoryCell,
-        mid1: &Tensor,
-        h: usize,
-        w: usize,
-        memory: Option<&Tensor>,
-        prior_spatial: Option<&Tensor>,
-        average_next_memory: bool,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        let expected = [1, self.memory_channels, h / 8, w / 8];
-        let h_in = match memory {
-            Some(h_prev) => {
-                ensure_omni!(
-                    h_prev.dims() == expected,
-                    "OmniDynamicsCore: memory shape {:?} does not match expected {expected:?}",
-                    h_prev.dims()
-                );
-                ensure_omni!(
-                    h_prev.device() == mid1.device(),
-                    "OmniDynamicsCore: memory device {:?} does not match model device {:?}",
-                    h_prev.device(),
-                    mid1.device()
-                );
-                h_prev.clone()
-            }
-            None => {
-                let init_dt = if cell.max_horizon_steps() > 0 { DType::F32 } else { mid1.dtype() };
-                Tensor::zeros_with(expected, init_dt, mid1.device())?
-            }
-        };
-        let ps_c = match (&self.memory_gate, prior_spatial) {
-            (Some(_), Some(ps)) => {
-                let d = mid1.dims();
-                let expected_ps = [1, d[1], d[2], d[3]];
-                ensure_omni!(
-                    ps.dims() == expected_ps,
-                    "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected_ps:?}",
-                    ps.dims()
-                );
-                Some(match_dtype(ps, mid1.dtype())?)
-            }
-            _ => None,
-        };
-        let run_lane = |lane: usize| -> Result<(Tensor, Tensor)> {
-            let m = mid1.narrow(0, lane, 1)?;
-            let (m_in, wg) = match (&self.memory_gate, ps_c.as_ref()) {
-                (Some(gate), Some(ps)) => {
-                    let (mi, g) = gate.forward(&m, ps)?;
-                    (mi, Some(g))
-                }
-                _ => (m, None),
-            };
-            Ok(cell.forward_gated(&m_in, Some(&h_in), wg.as_ref())?)
-        };
-        let (fused0, next0) = run_lane(0)?;
-        let (fused1, next1) = run_lane(1)?;
-        let fused = Tensor::cat(&[fused0, fused1], 0)?;
-        let mem_out = if average_next_memory { Some(trajectory_midpoint(&next0, &next1)?) } else { None };
-        Ok((fused, mem_out))
-    }
-
     /// Precompute all ODE-invariant conditioning and context tensors ONCE before the ODE loop.
     ///
     /// - For [`OdePairMode::Cfg`], `action` must already be the `[2 * cond_batch, ...]`
@@ -438,47 +371,60 @@ impl OmniDynamicsCore {
             prepared.prior_spatial.as_ref(),
             prepared.pair_mode,
             return_memory,
-            true,
-            true,
+            TrunkPath::Decoder,
         )?;
+        self.decode_ode(
+            enc,
+            prepared.pair_mode,
+            prepared.cond_batch,
+            prepared.grounding.as_ref().map(ObjGrounding::Pooled),
+            compute_reward_done,
+            return_memory,
+            return_bottleneck,
+            |delta| decode_velocity_scalar(delta, x_in, &prepared.scaled_c_last, t_val, is_paired),
+        )
+    }
+
+    /// Both ODE paths share the decoder and lane selection. The prepared path
+    /// converts the residual using a hoisted context and scalar time.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decode_ode(
+        &self,
+        enc: EncoderMidOutput,
+        pair_mode: OdePairMode,
+        cond_batch: usize,
+        grounding: Option<ObjGrounding<'_>>,
+        compute_reward_done: bool,
+        return_memory: bool,
+        return_bottleneck: bool,
+        velocity_from_delta: impl FnOnce(&Tensor) -> Result<Tensor>,
+    ) -> Result<PreparedOdeOutput> {
         let out_feat = self.decode_up_out_feat(&enc.d3, &enc.cond_eff, enc.skips)?;
-        let (reward, done_logits) = if compute_reward_done {
-            match &self.reward_done_head {
-                Some(head) => {
-                    let grounding = prepared.grounding.as_ref().map(ObjGrounding::Pooled);
-                    match prepared.pair_mode {
-                        OdePairMode::Cfg => {
-                            let mid_c = enc.mid1.narrow(0, 0, prepared.cond_batch)?;
-                            let out_c = out_feat.narrow(0, 0, prepared.cond_batch)?;
-                            let cond_c = enc.cond_eff.narrow(0, 0, prepared.cond_batch)?;
-                            let (r, d) = head.forward_with_grounding(&mid_c, &out_c, &cond_c, grounding)?;
-                            (Some(r), Some(d))
-                        }
-                        OdePairMode::Antithetic => {
-                            let eval_lane = |lane: usize| -> Result<(Tensor, Tensor)> {
-                                let m = enc.mid1.narrow(0, lane, 1)?;
-                                let o = out_feat.narrow(0, lane, 1)?;
-                                let c = enc.cond_eff.narrow(0, lane, 1)?;
-                                head.forward_with_grounding(&m, &o, &c, grounding)
-                            };
-                            let (r0, d0) = eval_lane(0)?;
-                            let (r1, d1) = eval_lane(1)?;
-                            (Some(trajectory_midpoint(&r0, &r1)?), Some(trajectory_midpoint(&d0, &d1)?))
-                        }
-                        OdePairMode::Single => {
-                            let (r, d) =
-                                head.forward_with_grounding(&enc.mid1, &out_feat, &enc.cond_eff, grounding)?;
-                            (Some(r), Some(d))
-                        }
+        let (reward, done_logits) =
+            if let Some(head) = self.reward_done_head.as_ref().filter(|_| compute_reward_done) {
+                let eval_rows = |start, count| {
+                    let mid = enc.mid1.narrow(0, start, count)?;
+                    let out = out_feat.narrow(0, start, count)?;
+                    let cond = enc.cond_eff.narrow(0, start, count)?;
+                    head.forward_with_grounding(&mid, &out, &cond, grounding)
+                };
+                let (r, d) = match pair_mode {
+                    OdePairMode::Single => {
+                        head.forward_with_grounding(&enc.mid1, &out_feat, &enc.cond_eff, grounding)?
                     }
-                }
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+                    OdePairMode::Cfg => eval_rows(0, cond_batch)?,
+                    OdePairMode::Antithetic => {
+                        let (r0, d0) = eval_rows(0, 1)?;
+                        let (r1, d1) = eval_rows(1, 1)?;
+                        (trajectory_midpoint(&r0, &r1)?, trajectory_midpoint(&d0, &d1)?)
+                    }
+                };
+                (Some(r), Some(d))
+            } else {
+                (None, None)
+            };
         // Preserve per-lane split-K reduction order for the narrow output conv under antithetic pairing.
-        let delta = if prepared.pair_mode == OdePairMode::Antithetic {
+        let delta = if pair_mode == OdePairMode::Antithetic {
             let d0 = self.out_conv.forward(&out_feat.narrow(0, 0, 1)?)?;
             let d1 = self.out_conv.forward(&out_feat.narrow(0, 1, 1)?)?;
             Tensor::cat(&[d0, d1], 0)?
@@ -486,24 +432,19 @@ impl OmniDynamicsCore {
             self.out_conv.forward(&out_feat)?
         };
         drop(out_feat);
-        let velocity = decode_velocity_scalar(&delta, x_in, &prepared.scaled_c_last, t_val, is_paired)?;
+        let velocity = velocity_from_delta(&delta)?;
 
         let memory_out = if return_memory {
             match enc.memory_out {
-                Some(m) if prepared.pair_mode == OdePairMode::Cfg => {
-                    Some(tight_leading_batch(&m, prepared.cond_batch)?)
-                }
+                Some(m) if pair_mode == OdePairMode::Cfg => Some(tight_leading_batch(&m, cond_batch)?),
                 other => other,
             }
         } else {
             None
         };
         let (d3_cond, cond_eff_cond) = if return_bottleneck {
-            if prepared.pair_mode == OdePairMode::Cfg {
-                (
-                    Some(enc.d3.narrow(0, 0, prepared.cond_batch)?),
-                    Some(enc.cond_eff.narrow(0, 0, prepared.cond_batch)?),
-                )
+            if pair_mode == OdePairMode::Cfg {
+                (Some(enc.d3.narrow(0, 0, cond_batch)?), Some(enc.cond_eff.narrow(0, 0, cond_batch)?))
             } else {
                 (Some(enc.d3), Some(enc.cond_eff))
             }
@@ -522,7 +463,7 @@ mod tests {
 
     use super::OdePairMode;
     use crate::model::FoloOmniModel;
-    use crate::model::dynamics::ObjGrounding;
+    use crate::model::dynamics::{DynamicsInput, ObjGrounding};
     use crate::test_util::{assert_close, gpu, tiny_disc_cfg};
 
     #[test]
@@ -631,16 +572,19 @@ mod tests {
                             let got =
                                 m.dynamics.forward_prepared(&xi, &prep, t_val, true, true, true).unwrap();
                             let tr = Tensor::full_with([eff_b], t_val as f64, dt, dev).unwrap();
+                            let input = DynamicsInput {
+                                x_t: &xi,
+                                context: &cr,
+                                t: &tr,
+                                tau: &taur,
+                                action: ea,
+                                memory: Some(&mr),
+                            };
                             let (wv, wr, wd, wm, wd3, wc) = if is_cfg {
                                 let o = m
                                     .dynamics
                                     .forward_cfg_batched(
-                                        &xi,
-                                        &cr,
-                                        &tr,
-                                        &taur,
-                                        ea,
-                                        Some(&mr),
+                                        input,
                                         Some(&psr),
                                         Some(&pcr),
                                         Some(ObjGrounding::Pooled(&grd)),
@@ -651,7 +595,7 @@ mod tests {
                                     )
                                     .unwrap();
                                 (
-                                    o.velocity_2b,
+                                    o.velocity,
                                     o.reward,
                                     o.done_logits,
                                     o.memory_out,
@@ -661,13 +605,8 @@ mod tests {
                             } else {
                                 let o = m
                                     .dynamics
-                                    .forward_inner(
-                                        &xi,
-                                        &cr,
-                                        &tr,
-                                        &taur,
-                                        ea,
-                                        Some(&mr),
+                                    .forward_velocity(
+                                        input,
                                         Some(&psr),
                                         Some(&pcr),
                                         Some(ObjGrounding::Pooled(&grd)),
