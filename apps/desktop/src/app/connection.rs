@@ -598,7 +598,7 @@ mod tests {
             more_error,
             seq,
         };
-        h.drive(|this, _, cx| {
+        h.act_settle(|this, cx| {
             #[cfg(windows)]
             {
                 let confirm = |id: &str| Some(Confirm { id: id.into(), busy: false, error: None });
@@ -676,10 +676,9 @@ mod tests {
             (this.cloud.instances, this.cloud.instances_failed) = (Load::Ready(Vec::new()), true);
             this.reconnected(cx);
         });
-        h.settle();
         h.read(|t| assert!(!t.cloud.instances_failed && t.cloud.instances.ready().is_some()));
 
-        h.drive(|this, _, cx| {
+        h.act_settle(|this, cx| {
             this.cloud.disconnect = Some(Confirm { id: "c1".into(), busy: true, error: None });
             this.cloud.connect = Some(mk_connect(true, None, cx));
             this.fetch(
@@ -698,7 +697,6 @@ mod tests {
             );
             this.reconnected(cx);
         });
-        h.settle();
         h.read(|t| {
             let (d, c) = (t.cloud.disconnect.as_ref().unwrap(), t.cloud.connect.as_ref().unwrap());
             assert!(!d.busy && d.error.is_none() && !c.submitting && c.error.is_none());

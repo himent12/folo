@@ -547,12 +547,7 @@ mod tests {
 
     use super::*;
     use crate::api::mock::MockBackend;
-    use crate::app::FoloApp;
-    use crate::app::tests::{drive, open, open_with};
-
-    fn ds_mut<'a>(this: &'a mut FoloApp, id: &str) -> &'a mut Dataset {
-        this.store.datasets.ready_mut().unwrap().iter_mut().find(|d| d.id == id).unwrap()
-    }
+    use crate::app::test_helpers::AppHarness;
 
     #[test]
     fn form_parsing_naming_and_carry_over_rules() {
@@ -648,9 +643,9 @@ mod tests {
 
     #[test]
     fn start_from_ordering_deleted_weights_unknown_arch_and_dataset_guards() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, w, cx| {
-            let models = this.store.models.ready_mut().unwrap();
+        let mut h = AppHarness::open();
+        h.drive(|this, w, cx| {
+            let models = this.model_list_mut();
             let mut p = models[0].clone();
             (p.id, p.name, p.source, p.about, p.arch) = (
                 "folo-n".into(),
@@ -662,8 +657,8 @@ mod tests {
             models.push(p);
             this.open_new_run(None, w, cx);
         });
-        drive(&mut app, window, |this, w, cx| {
-            let arch = this.new_run.as_ref().unwrap().arch;
+        h.drive(|this, w, cx| {
+            let arch = this.nr().arch;
             let choices = this.nr_start_choices();
             assert_eq!(choices[0].label, "From scratch");
             let sizes: Vec<bool> = choices[1..]
@@ -677,7 +672,7 @@ mod tests {
             this.pick_start(&choices[published].clone(), cx);
             assert_eq!(this.form_config(cx).unwrap().weights.as_deref(), Some("folo-n"));
             assert!(this.nr_start_hint().starts_with("Pretrained on COCO ("));
-            this.new_run.as_mut().unwrap().arch = 1;
+            this.nr_mut().arch = 1;
             this.nr_arch_changed(cx);
             assert_eq!(this.form_config(cx).unwrap().weights, None);
 
@@ -685,21 +680,18 @@ mod tests {
             let pick = this.nr_start_choices()[1].clone();
             this.pick_start(&pick, cx);
             let id = pick.id.clone().unwrap();
-            this.store.models.ready_mut().unwrap().retain(|m| m.id != id);
+            this.model_list_mut().retain(|m| m.id != id);
             assert!(this.nr_weights_gone().is_some());
             this.submit_new_run(w, cx);
-            assert!(
-                !this.new_run.as_ref().unwrap().submitting
-                    && this.nr_start_selected(&this.nr_start_choices()).is_none()
-            );
+            assert!(!this.nr().submitting && this.nr_start_selected(&this.nr_start_choices()).is_none());
             this.pick_start(&this.nr_start_choices()[0].clone(), cx);
             assert_eq!(this.nr_weights_gone(), None);
 
             // Unknown-size weights clear when arch changes.
-            let mut config = this.store.runs.ready().unwrap()[0].config.clone();
+            let mut config = this.run_list()[0].config.clone();
             config.weights = Some("runs/a/weights/last.folo".into());
             this.open_new_run_from(&config, None, w, cx);
-            let arch = this.new_run.as_ref().unwrap().arch;
+            let arch = this.nr().arch;
             this.nr_set_arch(arch, cx);
             assert_eq!(this.form_config(cx).unwrap().weights.as_deref(), Some("runs/a/weights/last.folo"));
             this.nr_set_arch((arch + 1) % 5, cx);
@@ -708,11 +700,11 @@ mod tests {
             // Train-only val note & recount monotonicity.
             this.open_new_run(Some("ds_8f2c"), w, cx);
             assert_eq!(this.dataset_val_note(), None);
-            ds_mut(this, "ds_8f2c").splits.val = 0;
+            this.ds_item_mut("ds_8f2c").splits.val = 0;
             assert!(this.dataset_val_note().is_some() && this.dataset_blocked().is_none());
-            ds_mut(this, "ds_8f2c").splits.train = 0;
+            this.ds_item_mut("ds_8f2c").splits.train = 0;
             assert_eq!(this.dataset_val_note(), None);
-            let list = this.store.datasets.ready_mut().unwrap();
+            let list = this.ds_list_mut();
             let mut fresh = list[0].clone();
             fresh.splits.train = 50;
             let mut stale = fresh.clone();
@@ -723,23 +715,23 @@ mod tests {
                     && !super::super::new_run::recount_dataset(list, stale)
                     && list[0].splits.train == 50
             );
-            ds_mut(this, "ds_8f2c").splits.train = 0;
+            this.ds_item_mut("ds_8f2c").splits.train = 0;
             this.open_new_run(Some("ds_8f2c"), w, cx);
         });
-        app.run_until_idle();
-        drive(&mut app, window, |this, _, _| {
-            assert!(ds_mut(this, "ds_8f2c").splits.train > 0 && this.dataset_blocked().is_none());
+        h.app.run_until_idle();
+        h.act(|this, _| {
+            assert!(this.ds_item_mut("ds_8f2c").splits.train > 0 && this.dataset_blocked().is_none());
         });
 
         // Empty training split blocks starting a run; previously empty count triggers recount.
         let api = Arc::new(MockBackend::new(4200, true).with_no_training_images("ds_8f2c"));
-        let (mut app, window) = open_with(api.clone());
+        let mut h = AppHarness::open_with(api.clone());
         let runs = api.runs().unwrap().len();
-        drive(&mut app, window, |this, w, cx| {
+        h.drive(|this, w, cx| {
             this.open_new_run(Some("ds_8f2c"), w, cx);
             assert!(this.dataset_blocked().is_some());
             this.submit_new_run(w, cx);
-            assert!(!this.new_run.as_ref().unwrap().submitting);
+            assert!(!this.nr().submitting);
         });
         assert_eq!(api.runs().unwrap().len(), runs);
     }

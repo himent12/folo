@@ -670,11 +670,10 @@ mod tests {
     #[test]
     fn colab_setup_copies_only_the_public_command_and_keeps_form_focus() {
         use crate::app::{Route, test_helpers::AppHarness};
-        let mut h = AppHarness::open_keys(960., 620., crate::theme::Mode::Dark);
-        h.nav(Route::Settings);
+        let mut h = AppHarness::keys_on(960., 620., crate::theme::Mode::Dark, Route::Settings);
         h.activate_settle("cloud-connect");
         assert!(!h.is_mounted("cc-copy-command"));
-        let command = h.drive_settle(|t, _, cx| {
+        let command = h.act_settle(|t, cx| {
             let providers = t.cloud.providers.ready().unwrap();
             let index = providers.iter().position(|p| p.id == "colab").unwrap();
             let command =

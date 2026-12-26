@@ -254,7 +254,7 @@ mod tests {
         });
         let pc_path = dir.path().join("legacy-classes.csv");
         h.app.platform().answer_prompts(Some(vec![pc_path.clone()]));
-        h.drive_settle(|this, _, cx| {
+        h.act_settle(|this, cx| {
             let r = this.store.run(rid).unwrap().clone();
             let resolved = this.run_classes(&r);
             assert!(
@@ -268,7 +268,7 @@ mod tests {
         h.read(|t| assert!(t.toasts.iter().any(|x| x.title == "Exported per-class AP CSV")));
         let json_path = dir.path().join("legacy-metrics.json");
         h.app.platform().answer_prompts(Some(vec![json_path.clone()]));
-        h.drive_settle(|this, _, cx| this.export_run_metrics_json(rid, cx));
+        h.act_settle(|this, cx| this.export_run_metrics_json(rid, cx));
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
         assert!(!v["latest_per_class"][0]["name"].as_str().unwrap().starts_with("class "));

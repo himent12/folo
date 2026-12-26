@@ -348,7 +348,7 @@ mod tests {
             "bench-new-gen-vary-aspect",
             "bench-new-gen-cls-1",
         ]);
-        h.drive_settle(|this, _, cx| this.submit_new_bench(cx));
+        h.act_settle(|this, cx| this.submit_new_bench(cx));
         h.read(|this| {
             let Route::Bench(id) = &this.route else { panic!("expected Bench route, got {:?}", this.route) };
             let b = this.bench.list.ready().unwrap().iter().find(|x| x.id == *id).unwrap();

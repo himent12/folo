@@ -449,8 +449,7 @@ mod tests {
     fn enhanced_presets_use_engine_iou_without_a_second_suppression_pass() {
         use crate::api::{InferencePreset, PredictInput};
         use crate::app::test_helpers::mk_scored;
-        let mut h = AppHarness::open();
-        h.settle();
+        let mut h = AppHarness::settled();
         h.upd_cx(|app, cx| {
             app.play_target = Some(crate::local::Target::Cpu);
             for mode in [Mode::Sahi, Mode::Tta] {
@@ -510,8 +509,7 @@ mod tests {
         use crate::store::Load;
         use std::sync::Arc;
 
-        let mut h = AppHarness::open();
-        h.settle();
+        let mut h = AppHarness::settled();
         h.upd_cx(|app, cx| {
             // Exercise the HTTP capabilities without starting a server or making predictions.
             let original = app.store.api.clone();

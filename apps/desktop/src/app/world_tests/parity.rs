@@ -167,7 +167,7 @@ fn mock_world_backend_detail_session_parity_and_checkpoint_contract() {
 #[test]
 fn world_models_and_runs_fit_without_clipping_at_1120px_full_sidebar() {
     let mut h = open_world(1120., 800.);
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Models, cx));
+    h.world_tab(WorldTab::Models);
     h.frame();
     assert!(!h.read(|t| t.narrow));
     h.assert_keys(&[
@@ -179,11 +179,9 @@ fn world_models_and_runs_fit_without_clipping_at_1120px_full_sidebar() {
     assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(1120.), "World Models at 1120px");
 
     h.activate_settle("world-model-play-wm_arena");
-    h.check(|t| {
-        t.world.tab == WorldTab::Playground && t.world.session.as_ref().unwrap().model_id == "wm_arena"
-    });
+    h.check(|t| t.world.tab == WorldTab::Playground && t.world_session().model_id == "wm_arena");
 
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.world_tab(WorldTab::Runs);
     h.frame();
     h.assert_keys(&[
         "world-run-new-open",
@@ -196,12 +194,11 @@ fn world_models_and_runs_fit_without_clipping_at_1120px_full_sidebar() {
     ]);
     assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(1120.), "World Runs at 1120px");
 
-    h.drive_settle(|t, _, cx| {
+    h.mutate_settle(|t| {
         if let Some(first) = t.world.runs.ready_mut().and_then(|l| l.runs.first_mut()) {
             (first.config.width, first.config.height, first.config.memory_channels, first.config.vae_id) =
                 (Some(128), Some(72), 32, Some("vae_wide_128".into()));
         }
-        cx.notify();
     });
     h.frame();
     assert_sprites_unclipped(
@@ -265,7 +262,7 @@ fn rl_lab_example_has_keyboard_replay_and_never_trains_on_demo() {
     h.focus("rl-step");
     h.press("home");
     assert_eq!(h.read(|t| t.world.rl.index), 0);
-    h.drive_settle(|t, _, cx| t.rl_start(cx));
+    h.act_settle(|t, cx| t.rl_start(cx));
     assert!(h.read(|t| t.world.rl.example && !t.world.rl.busy()));
 }
 
@@ -317,8 +314,8 @@ fn rl_lab_preserves_busy_setup_and_recovers_only_disconnected_experiments() {
 #[test]
 fn rl_lab_seed_matches_the_unsigned_api_range() {
     let mut h = open_world(1120., 800.);
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Rl, cx));
-    h.drive(|t, _, cx| {
+    h.world_tab(WorldTab::Rl);
+    h.act(|t, cx| {
         let lab = &t.world.rl;
         let seed = lab.seed.clone().unwrap();
         assert_eq!(lab.seed_value(cx), Some(42));
@@ -353,7 +350,7 @@ fn real_server_rl_lab_round_trip() {
     let api = Arc::new(HttpBackend::new(&url));
     let mut h = AppHarness::open_live(api.clone(), 1440., 1000., Mode::Dark);
     h.nav(Route::World);
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Rl, cx));
+    h.world_tab(WorldTab::Rl);
     h.assert_mounted(&["rl-start"]);
     assert!(h.read(|t| t.world.rl.example && t.rl_available()));
     h.capture_live("rl-example");

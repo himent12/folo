@@ -429,7 +429,7 @@ mod tests {
         let eid = h.open_done_bench_entry(bid);
         h.frame();
 
-        let (bottom_y, last_img) = h.drive_frame(|this, _, cx| {
+        let (bottom_y, last_img) = h.act_frame(|this, cx| {
             let page = this
                 .bench
                 .entry_images
@@ -494,7 +494,7 @@ mod tests {
         h.key_down("home");
         assert_eq!(side_y(&mut h), 0.);
 
-        h.drive(|this, _, _| this.kb = false);
+        h.act(|this, _| this.kb = false);
         h.key_down("escape");
         h.read(|t| assert!(!t.kb && t.reveal_pending == 0 && t.bench.selected_entry_image.is_none()));
         assert!(h.app.wants_frame(h.window.into()));
@@ -505,9 +505,7 @@ mod tests {
             let max_y = this.page_scroll.max_offset().height;
             this.page_scroll.set_offset(point(px(0.), -max_y));
         });
-        h.mouse_down(tile_x, tile_y, 1);
-        h.mouse_up(tile_x, tile_y, 1);
-        h.frame();
+        h.tap(tile_x, tile_y);
         h.frame();
         assert_eq!(
             h.read(|t| t.bench.selected_entry_image.clone()),

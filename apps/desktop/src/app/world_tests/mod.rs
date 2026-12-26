@@ -15,8 +15,8 @@ use std::sync::{
 
 use crate::api::mock::MockBackend;
 use crate::api::*;
-use crate::app::Route;
 use crate::app::test_helpers::{AppHarness, delegate_backend_core};
+use crate::app::{FoloApp, Route};
 use crate::theme::Mode;
 use crate::world::WorldTab;
 
@@ -27,14 +27,19 @@ pub(super) struct CallGate {
 }
 
 impl CallGate {
-    pub(super) fn pair() -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
-        let (enter_tx, enter_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        (
-            Arc::new(Self { entered: Mutex::new(Some(enter_tx)), wait: Mutex::new(release_rx) }),
-            enter_rx,
-            release_tx,
-        )
+    /// Start exactly one blocked request. Let the test decide when and how to release it.
+    pub(super) fn hold(
+        slot: &Mutex<Option<Arc<Self>>>,
+        h: &mut AppHarness,
+        request: impl FnOnce(&mut FoloApp, &mut folo_ui::Context<FoloApp>),
+    ) -> mpsc::Sender<()> {
+        let (enter_tx, entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        *slot.lock().unwrap() =
+            Some(Arc::new(Self { entered: Mutex::new(Some(enter_tx)), wait: Mutex::new(wait) }));
+        h.step_cx(1, request);
+        entered.recv().expect("world request reached its gate");
+        release
     }
 
     fn pause(&self) {
@@ -71,7 +76,7 @@ pub(super) struct WorldSpyBackend {
 impl WorldSpyBackend {
     pub(super) fn new(amp_available: bool) -> Arc<Self> {
         Arc::new(Self {
-            inner: Arc::new(MockBackend::new(4200, true)),
+            inner: crate::app::test_helpers::mock(),
             amp_available: AtomicBool::new(amp_available),
             created_runs: Default::default(),
             created_sessions: Default::default(),
@@ -95,9 +100,31 @@ impl WorldSpyBackend {
 }
 
 pub(super) fn open_world(w: f32, h: f32) -> AppHarness {
-    let mut app = AppHarness::open_keys(w, h, Mode::Dark);
-    app.nav(Route::World);
-    app
+    AppHarness::keys_on(w, h, Mode::Dark, Route::World)
+}
+
+impl AppHarness {
+    /// Change the active tab and settle its data and layout.
+    pub(super) fn world_tab(&mut self, tab: WorldTab) {
+        self.act_settle(|app, cx| app.world_set_tab(tab, cx));
+    }
+}
+
+impl FoloApp {
+    #[track_caller]
+    fn world_session(&self) -> &WorldSession {
+        self.world.session.as_ref().expect("active world session")
+    }
+
+    #[track_caller]
+    fn world_run_form(&self) -> &crate::world::WorldNewRunForm {
+        self.world.new_run_form.as_ref().expect("open world training form")
+    }
+
+    #[track_caller]
+    fn world_runs(&self) -> &[WorldRun] {
+        &self.world.runs.ready().expect("world training runs loaded").runs
+    }
 }
 
 pub(super) fn open_world_spy(amp: bool, tab: WorldTab) -> (Arc<WorldSpyBackend>, AppHarness) {
@@ -105,7 +132,7 @@ pub(super) fn open_world_spy(amp: bool, tab: WorldTab) -> (Arc<WorldSpyBackend>,
     let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark);
     h.nav(Route::World);
     if tab != WorldTab::Playground {
-        h.drive_settle(|t, _, cx| t.world_set_tab(tab, cx));
+        h.world_tab(tab);
     }
     (api, h)
 }
@@ -132,15 +159,8 @@ pub(super) fn step_req(
     WorldStepRequest { action, steps: 1, denoise_steps, solver, format }
 }
 
-macro_rules! fwd {
-    ($(fn $m:ident(&self $(, $a:ident: $t:ty)*) -> $r:ty;)*) => {
-        $(fn $m(&self $(, $a: $t)*) -> $r { self.inner.$m($($a),*) })*
-    };
-}
-
 impl Backend for WorldSpyBackend {
-    delegate_backend_core!();
-    fwd! {
+    delegate_backend_core! {
         fn health(&self) -> ApiResult<Health>;
         fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult>;
         fn cloud_providers(&self) -> ApiResult<Vec<CloudProvider>>;

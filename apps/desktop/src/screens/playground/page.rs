@@ -277,11 +277,9 @@ impl FoloApp {
 
 #[cfg(test)]
 mod tests {
-    use folo_ui::{KeyDownEvent, Keystroke, PlatformInput};
 
     use super::super::test_util::open_compare_sample;
     use super::*;
-    use crate::app::tests::drive;
     use crate::store::Load;
 
     fn val_img(id: &str, file: &str, split: Split, n: usize) -> ImageInfo {
@@ -339,24 +337,15 @@ mod tests {
 
     #[test]
     fn play_compare_class_filter_keeps_keyboard_focus_during_pending_batch_reload() {
-        let (mut app, window) = open_compare_sample(false);
-        drive(&mut app, window, |this, w, cx| {
+        let mut h = open_compare_sample(false);
+        h.drive_frame(|this, w, cx| {
             this.focus_key("play-cmp-cls-a", w, cx);
             (this.kb, this.play_pred, this.play_pred_pending) = (true, Load::Loading, true);
             (this.play_compare.pred_b, this.play_compare.pred_b_pending) = (Load::Loading, true);
             cx.notify();
         });
-        app.frame(window.into());
-        app.simulate_input(
-            window.into(),
-            PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: Keystroke::parse("tab").unwrap(),
-                is_held: false,
-            }),
-        );
-        app.run_until_idle();
-        app.frame(window.into());
-        drive(&mut app, window, |this, w, cx| {
+        h.key_down("tab");
+        h.drive(|this, w, cx| {
             assert!(
                 this.fh("play-cmp-cls-b", cx).is_focused(w) && !this.fh("nav-Overview", cx).is_focused(w)
             );

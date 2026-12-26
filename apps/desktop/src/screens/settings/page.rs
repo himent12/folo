@@ -334,8 +334,7 @@ mod tests {
 
     #[test]
     fn section_links_scroll_and_continue_tab_order_with_or_without_server_features() {
-        let mut h = AppHarness::open_keys(960., 620., Mode::Light);
-        h.nav(Route::Settings);
+        let mut h = AppHarness::keys_on(960., 620., Mode::Light, Route::Settings);
         h.activate_settle("set-jump-Cloud");
         assert!(h.is_focused("cloud-connect"));
         h.activate_settle("set-jump-Throughput");
@@ -355,9 +354,8 @@ mod tests {
         assert!(h.is_focused("set-server"));
         assert_eq!(h.read(|t| t.page_scroll.offset().y), px(0.));
 
-        h.drive_settle(|this, _, cx| {
+        h.mutate_settle(|this| {
             this.store.features.clear();
-            cx.notify();
         });
         assert!(!h.is_mounted("set-jump-Cloud") && !h.is_mounted("set-jump-Throughput"));
         h.activate_settle("set-jump-Appearance");
@@ -448,7 +446,7 @@ mod tests {
             this.open_palette(w, cx);
         });
         narrow.read(|this| {
-            let p = this.palette.as_ref().unwrap();
+            let p = this.pal();
             assert!(
                 !p.shown.is_empty() && p.shown.iter().all(|(_, t)| !t.to_lowercase().contains("sidebar"))
             );

@@ -128,8 +128,7 @@ fn demo_resume_disabled_clone_gpu1_aliases_and_remote_local_export_toasts() {
     h.mutate_settle(|t| t.store.health.ready_mut().unwrap().mock = false);
     h.assert_keys(&["run-resume"]);
 
-    let mut h = AppHarness::open();
-    h.settle();
+    let mut h = AppHarness::settled();
     let mut cfg = h.read(|t| t.run_list()[0].config.clone());
     cfg.device = "gpu:1".into();
     let cfg_c = cfg.clone();
@@ -202,13 +201,11 @@ fn demo_resume_disabled_clone_gpu1_aliases_and_remote_local_export_toasts() {
         url: Option<String>,
     }
     impl Backend for ExportStub {
-        delegate_backend_core!();
-        fn health(&self) -> ApiResult<Health> {
-            self.inner.health()
+        delegate_backend_core! {
+            fn health(&self) -> ApiResult<Health>;
+            fn system(&self) -> ApiResult<SystemResponse>;
         }
-        fn system(&self) -> ApiResult<SystemResponse> {
-            self.inner.system()
-        }
+
         fn export_model(&self, _: &str, _: &str) -> ApiResult<ExportResult> {
             Ok(ExportResult { path: self.path.clone(), bytes: 4096 })
         }

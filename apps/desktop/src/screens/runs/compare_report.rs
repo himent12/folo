@@ -280,7 +280,7 @@ mod tests {
         let second = h.read(|app| app.run_compare.ids[1].clone());
         h.activate_settle(&format!("run-cmp-base-{second}"));
         h.assert_focused(&format!("run-cmp-open-{second}"));
-        h.drive(|app, _, cx| {
+        h.act(|app, cx| {
             let mut runs: Vec<_> =
                 app.run_compare.ids.iter().map(|id| app.store.run(id).unwrap().clone()).collect();
             app.export_run_comparison(true, cx);

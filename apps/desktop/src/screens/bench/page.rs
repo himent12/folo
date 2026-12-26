@@ -156,8 +156,7 @@ mod tests {
 
     #[test]
     fn a_benchmark_opens_on_three_underline_tabs() {
-        let mut h = AppHarness::open();
-        h.nav(Route::Bench("bn_3c90".into()));
+        let mut h = AppHarness::on(Route::Bench("bn_3c90".into()));
         h.assert_keys(&["bench-tab-0", "bench-tab-1", "bench-tab-2"]);
     }
 
@@ -167,7 +166,7 @@ mod tests {
         let bid = "bn_3c90";
         h.nav(Route::Bench(bid.into()));
 
-        let (done_id, failed_id) = h.drive_frame(|this, _, cx| {
+        let (done_id, failed_id) = h.act_frame(|this, cx| {
             let list = this.bench.entries.get_mut(bid).and_then(|l| l.ready_mut()).unwrap();
             let done_id = list.iter().find(|e| e.status == BenchEntryStatus::Done).unwrap().id.clone();
             let mut fail = list[0].clone();
@@ -179,7 +178,7 @@ mod tests {
                 Some("CUDA out of memory while evaluating severity 3".into()),
             );
             list.push(fail);
-            this.focus.borrow_mut().clear();
+            this.clear_focus();
             cx.notify();
             (done_id, "be_fail_1".to_string())
         });
@@ -240,7 +239,7 @@ mod tests {
         h.notify_frame(|this, _| {
             assert!(this.bench.expanded_errors.contains(&(bid.into(), failed_id.clone())));
             this.bench.leaderboard_sort = Some(("accuracy", true));
-            this.focus.borrow_mut().clear();
+            this.clear_focus();
         });
         h.assert_keys(&["bench-pin-clear", "bench-sort-reset", &err_copy]);
 
@@ -254,17 +253,16 @@ mod tests {
 
     #[test]
     fn bench_list_filter_plan_severity_chips_and_entry_image_inspector() {
-        let mut h = AppHarness::open();
-        h.nav(Route::Benches);
+        let mut h = AppHarness::on(Route::Benches);
         h.assert_keys(&[
             "bench-filter",
             "bench-list-sort-images",
             "bench-list-sort-entries",
             "bench-list-sort-leader",
         ]);
-        h.drive_frame(|this, _, cx| {
+        h.act_frame(|this, cx| {
             this.bench_search.update(cx, |i, cx| i.set_text("zz-no-match-zz", cx));
-            this.focus.borrow_mut().clear();
+            this.clear_focus();
         });
         h.assert_keys(&["bench-empty-reset"]);
         h.activate_enter("bench-empty-reset");

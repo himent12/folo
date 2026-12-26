@@ -646,7 +646,7 @@ mod tests {
     #[test]
     fn theme_commands_benchmarks_and_palette_navigation() {
         let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
-        let titles = h.drive(|this, _, cx| {
+        let titles = h.act(|this, cx| {
             let custom = crate::theme::custom::parse(
                 r#"{"folo_theme": 1, "id": "sepia-2", "name": "Sepia", "mode": "light", "base": "paper"}"#,
             )
@@ -690,28 +690,28 @@ mod tests {
             assert!(this.bench.list.needs_fetch());
         });
         h.notify_settle(|this, _| this.store.features.push(FEATURE_VISION_BENCH.into()));
-        let (total, first_bench_id, first_bench_name) = h.drive(|this, _, cx| {
+        let (total, first_bench_id, first_bench_name) = h.act(|this, cx| {
             let benches = this.bench.list.ready().expect("benchmarks loaded while palette stayed open");
             (this.filtered_palette(theme(cx).id).len(), benches[0].id.clone(), benches[0].name.clone())
         });
         assert!(total > PALETTE_PAGE_STEP + 2);
         for (key, want) in [("pagedown", PALETTE_PAGE_STEP), ("pageup", 0), ("end", total - 1), ("home", 0)] {
             h.press(key);
-            h.check_eq(|t| t.palette.as_ref().unwrap().selected, want);
+            h.check_eq(|t| t.pal().selected, want);
         }
-        let bench_items = h.drive_frame(|this, _, cx| {
-            let p = this.palette.as_mut().unwrap();
+        let bench_items = h.act_frame(|this, cx| {
+            let p = this.pal_mut();
             p.query = "a".into();
             p.input.update(cx, |i, cx| i.set_text("a", cx));
             p.selected = 0;
             this.filtered_palette(theme(cx).id).len()
         });
         h.press("end");
-        h.check_eq(|t| t.palette.as_ref().unwrap().selected, 0);
+        h.check_eq(|t| t.pal().selected, 0);
         h.press("ctrl-end");
-        h.check_eq(|t| t.palette.as_ref().unwrap().selected, bench_items - 1);
+        h.check_eq(|t| t.pal().selected, bench_items - 1);
 
-        let route_before = h.drive(|t, _, _| {
+        let route_before = h.act(|t, _| {
             t.forward_history.push(Route::Runs);
             t.route.clone()
         });

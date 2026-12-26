@@ -273,18 +273,10 @@ mod tests {
             requests: Mutex<Vec<RegisterDataset>>,
         }
         impl Backend for RegistrationBackend {
-            delegate_backend_core!();
-
-            fn health(&self) -> ApiResult<Health> {
-                self.inner.health()
-            }
-
-            fn system(&self) -> ApiResult<SystemResponse> {
-                self.inner.system()
-            }
-
-            fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult> {
-                self.inner.export_model(id, format)
+            delegate_backend_core! {
+                fn health(&self) -> ApiResult<Health>;
+                fn system(&self) -> ApiResult<SystemResponse>;
+                fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult>;
             }
 
             fn is_remote(&self) -> bool {

@@ -45,7 +45,7 @@ fn benchmark_dialogs_respect_escape_enter_and_palette_isolation() {
     for key in ["enter", "ctrl-enter"] {
         let mut h = new_bench_open();
         let name = format!("made with {key}");
-        h.drive_frame(|this, _, cx| {
+        h.act_frame(|this, cx| {
             this.bench.new_bench.as_ref().unwrap().name.update(cx, |i, cx| i.set_text(name.clone(), cx));
         });
         h.press(key);
@@ -87,7 +87,7 @@ fn benchmark_dialogs_respect_escape_enter_and_palette_isolation() {
 
     let bench = Route::Bench("bn_5e12".into());
     h.nav(bench.clone());
-    h.drive_frame(|this, _, cx| {
+    h.act_frame(|this, cx| {
         this.bench.tab = crate::bench::BenchTab::Loops;
         this.open_new_loop(cx);
         this.bench.confirm_delete = Some(("bn_5e12".into(), None));
@@ -107,8 +107,7 @@ fn buttons_selects_tabs_sliders_and_modal_focus_trap() {
         this.navigate(Route::Playground, w, cx);
         this.pick_play_model("m_44c0".into(), cx);
     });
-    h.focus("play-model");
-    h.press("enter");
+    h.activate("play-model");
     assert_eq!(h.read(|t| t.menu_open), Some("play-model"));
     let before = h.read(|t| t.play_model.clone());
     h.press("down");

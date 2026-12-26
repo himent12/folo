@@ -236,8 +236,7 @@ mod tests {
             assert!(cmd == "folo dataset check <dataset>" && how.ends_with(odd));
         }
 
-        let mut h = AppHarness::open_at(960., 720.);
-        h.settle();
+        let mut h = AppHarness::settled_at(960., 720.);
         h.drive_settle(|this, w, cx| {
             let mut ds = this.ds_list()[0].clone();
             ds.classes = vec![

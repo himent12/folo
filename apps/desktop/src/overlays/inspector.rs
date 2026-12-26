@@ -549,7 +549,7 @@ mod tests {
         h.open_inspector(&ds_id, 0);
         let box0_xy = |h: &mut AppHarness, zoom_override: Option<(f32, (f32, f32))>| {
             h.read(|t| {
-                let insp = t.inspector.as_ref().unwrap();
+                let insp = t.insp();
                 let (z, p) = zoom_override.unwrap_or((insp.zoom, insp.pan));
                 let img = t.filtered_image(&ds_id, 0).unwrap();
                 let (b, view) = (&img.boxes[0], t.insp_view.get().unwrap());
@@ -567,15 +567,11 @@ mod tests {
                 )
             })
         };
-        let click = |h: &mut AppHarness, (x, y): (f32, f32)| {
-            h.hover(x, y);
-            h.tap(x, y);
-        };
 
         let (pt, view) = box0_xy(&mut h, Some((1.0, (0., 0.))));
-        click(&mut h, pt);
+        h.click_n(pt.0, pt.1, 1);
         let (zoom1, pan1) = h.read(|t| {
-            let i = t.inspector.as_ref().unwrap();
+            let i = t.insp();
             assert!(i.zoom > 1.0 && i.focused_box == Some(0));
             (i.zoom, i.pan)
         });
@@ -586,7 +582,7 @@ mod tests {
         h.mouse_up(center.0 + 30., center.1 + 20., 1);
         h.frame();
         h.check(|t| {
-            let i = t.inspector.as_ref().unwrap();
+            let i = t.insp();
             i.zoom == zoom1 && i.pan != pan1 && i.focused_box.is_none()
         });
 
@@ -597,25 +593,24 @@ mod tests {
         h.mouse_move(bpt.0, bpt.1, true);
         h.mouse_up(bpt.0, bpt.1, 1);
         h.frame();
-        h.check_eq(|t| t.inspector.as_ref().unwrap().focused_box, None);
+        h.check_eq(|t| t.insp().focused_box, None);
 
-        click(&mut h, bpt);
+        h.click_n(bpt.0, bpt.1, 1);
         h.check(|t| {
-            let i = t.inspector.as_ref().unwrap();
+            let i = t.insp();
             i.focused_box == Some(0) && i.hover_from_stage == i.hover_box.is_some()
         });
-        click(&mut h, center);
+        h.click_n(center.0, center.1, 1);
         h.check(|t| {
-            let i = t.inspector.as_ref().unwrap();
+            let i = t.insp();
             i.zoom == 1.0 && i.focused_box.is_none() && i.hover_from_stage == i.hover_box.is_some()
         });
 
         // Wheel zoom while pressing does not trigger box focus on release.
         h.mouse_down(bpt.0, bpt.1, 1);
-        h.wheel(bpt.0, bpt.1, 60.);
-        h.wheel(bpt.0, bpt.1, 60.);
+        h.wheel_n(bpt.0, bpt.1, 60., 2);
         h.mouse_up(bpt.0, bpt.1, 1);
         h.frame();
-        h.check_eq(|t| t.inspector.as_ref().unwrap().focused_box, None);
+        h.check_eq(|t| t.insp().focused_box, None);
     }
 }

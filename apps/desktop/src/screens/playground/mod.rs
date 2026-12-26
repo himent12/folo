@@ -394,9 +394,8 @@ impl FoloApp {
 pub(super) mod test_util {
     use super::{BatchItemResult, BatchItemStatus, PlayBatchItem, PlayBatchSource};
     use crate::api::{PredictResponse, ScoredBox, Timing};
-    use crate::app::test_helpers::{mk_batch_res, mk_pred, mk_scored};
-    use crate::app::tests::{drive, open};
-    use crate::app::{FoloApp, Route};
+    use crate::app::Route;
+    use crate::app::test_helpers::{AppHarness, mk_batch_res, mk_pred, mk_scored};
 
     pub(super) fn sbox(class: u32, name: &str, score: f32) -> ScoredBox {
         mk_scored(class, name, score, 10., 10., 50., 50.)
@@ -429,23 +428,15 @@ pub(super) mod test_util {
             status: BatchItemStatus::Done(Box::new(batch_result("m_1", 0.7, 0.05, boxes))),
         }
     }
-    pub(super) fn open_compare_sample(
-        first_image: bool,
-    ) -> (folo_ui::HeadlessApp, folo_ui::WindowHandle<FoloApp>) {
-        let (mut app, window) = open();
-        app.update(crate::app::bind_keys);
-        let tick = |app: &mut folo_ui::HeadlessApp| {
-            for _ in 0..4 {
-                app.frame(window.into());
-                app.run_until_idle();
-            }
-        };
-        drive(&mut app, window, |this, w, cx| {
+    pub(super) fn open_compare_sample(first_image: bool) -> AppHarness {
+        let mut h = AppHarness::open();
+        h.app.update(crate::app::bind_keys);
+        h.drive(|this, w, cx| {
             this.navigate(Route::Playground, w, cx);
             this.set_play_compare(true, cx);
         });
-        tick(&mut app);
-        drive(&mut app, window, |this, _, cx| {
+        h.settle_frames(4);
+        h.act(|this, cx| {
             let ds = this.play_sample_dataset().expect("sample dataset");
             let img = if first_image {
                 this.store
@@ -460,7 +451,7 @@ pub(super) mod test_util {
             };
             this.play_dataset_image(&ds, &img, cx);
         });
-        tick(&mut app);
-        (app, window)
+        h.settle_frames(4);
+        h
     }
 }

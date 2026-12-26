@@ -344,8 +344,7 @@ mod tests {
 
     #[test]
     fn settings_cloud_retry_recovers_failed_providers_and_connections() {
-        let mut h = AppHarness::open();
-        h.nav(Route::Settings);
+        let mut h = AppHarness::on(Route::Settings);
         h.notify_frame(|this, _| {
             (this.cloud.providers, this.cloud.connections) = (Load::Failed(err()), Load::Failed(err()));
         });
