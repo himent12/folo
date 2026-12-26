@@ -479,8 +479,9 @@ For multi-label `o2m` on the CPU, prediction and validation share a compact deco
 fusion or IoU rank inputs are needed. It scans class logits in blocks, skipping anchors below a conservative
 bound on the pre-NMS threshold. For each remaining anchor it keeps the entire class score row and computes the
 box and any requested DFL statistics together. Rows remain in anchor order, so the same NMS code applies exact
-class thresholds, candidate caps and tie breaking. The `o2o` multi-label top-k and IoU-aware paths still receive
-all rows.
+class thresholds, candidate caps and tie breaking. Without an effective rejection threshold or any auxiliary
+fields to compute, it keeps the ordinary dense decode. The `o2o` multi-label top-k and IoU-aware paths still
+receive all rows.
 
 ### Tiled inference (SAHI)
 `folo_vision::tile` wires Slicing Aided Hyper Inference into `Predictor::predict_tiled`,

@@ -1,7 +1,7 @@
 //! Multi-label O2m CPU decode. Keep whole score rows in anchor order so the ordinary
 //! NMS path still owns per-class thresholds, candidate caps and tie breaking.
 
-use folo_core::DType;
+use folo_core::{DType, Tensor};
 use folo_nn::Result;
 use rayon::prelude::*;
 
@@ -41,27 +41,45 @@ fn logit_floor(nms: &NmsConfig) -> f32 {
     if conf >= f32::MIN_POSITIVE { conf.min(0.5).ln() - 1e-3 } else { f32::NEG_INFINITY }
 }
 
+// Take the read lock inside each image task. The two maps may share storage.
+// Do all work under the lock serially, including any gather for a strided view:
+// a Rayon join here could run a pending writer on the thread that holds the lock.
+fn with_image<T>(raw: &Tensor, i: usize, f: impl FnOnce(&[f32]) -> T) -> Result<T> {
+    let (_, channels, a) = raw.dims3()?;
+    raw.with_view(|v| {
+        let data = v.storage.as_cpu("multi_label")?.as_f32("multi_label")?;
+        let strides = v.layout.strides();
+        let base = v.layout.offset() + i * strides[0];
+        if strides[1] == a && strides[2] == 1 {
+            return Ok(f(&data[base..base + channels * a]));
+        }
+        let mut image = Vec::with_capacity(channels * a);
+        for c in 0..channels {
+            let row = base + c * strides[1];
+            image.extend((0..a).map(|j| data[row + j * strides[2]]));
+        }
+        Ok(f(&image))
+    })
+}
+
 fn score_rows(cls: &[f32], a: usize, nc: usize, floor: f32) -> (Vec<usize>, Vec<f32>) {
-    let indices: Vec<_> = (0..a.div_ceil(CPU_DECODE_BLOCK))
-        .into_par_iter()
-        .flat_map_iter(|block| {
-            let start = block * CPU_DECODE_BLOCK;
-            let end = (start + CPU_DECODE_BLOCK).min(a);
-            let mut active = [false; CPU_DECODE_BLOCK];
-            for row in cls.chunks_exact(a) {
-                for (keep, &logit) in active.iter_mut().zip(&row[start..end]) {
-                    *keep |= logit >= floor;
-                }
+    let mut indices = Vec::new();
+    for start in (0..a).step_by(CPU_DECODE_BLOCK) {
+        let end = (start + CPU_DECODE_BLOCK).min(a);
+        let mut active = [false; CPU_DECODE_BLOCK];
+        for row in cls.chunks_exact(a) {
+            for (keep, &logit) in active.iter_mut().zip(&row[start..end]) {
+                *keep |= logit >= floor;
             }
-            (start..end).filter(move |&j| active[j - start])
-        })
-        .collect();
+        }
+        indices.extend((start..end).filter(|&j| active[j - start]));
+    }
     let mut scores = vec![0.0; indices.len() * nc];
-    scores.par_chunks_mut(nc).zip(&indices).with_min_len(64).for_each(|(row, &j)| {
+    for (row, &j) in scores.chunks_exact_mut(nc).zip(&indices) {
         for (score, channel) in row.iter_mut().zip(cls.chunks_exact(a)) {
             *score = sigmoid(channel[j]);
         }
-    });
+    }
     (indices, scores)
 }
 
@@ -78,28 +96,32 @@ impl HeadOutput {
         {
             return Ok(None);
         }
-        let (b, a, nc, rm) = (self.batch(), self.num_anchors(), self.num_classes, self.reg_max);
+        let (b, box_channels, sites) = self.box_raw.dims3()?;
+        let (a, nc, rm) = (self.num_anchors(), self.num_classes, self.reg_max);
         if a == 0
             || nc == 0
             || rm == 0
             || self.anchors.strides.len() != a
-            || self.box_raw.dims() != [b, 4 * rm, a]
+            || rm.checked_mul(4) != Some(box_channels)
+            || sites != a
             || self.cls_raw.dims() != [b, nc, a]
         {
             return Ok(None);
         }
-        let floor = logit_floor(nms);
-        // Borrow separately even when the tensors are views of the same storage.
-        let rows = self.cls_raw.with_f32_slice(|cls| {
-            cls.par_chunks_exact(nc * a).map(|cl| score_rows(cl, a, nc, floor)).collect::<Vec<_>>()
-        })?;
         let wants = self.dfl_wants(nms);
         let strides = self.wants_strides(nms);
+        let floor = logit_floor(nms);
+        // Without a rejection floor or DFL statistics there is no work to save.
+        // Keep the full decoder's parallelism across anchors for a dense image.
+        if floor == f32::NEG_INFINITY && !wants.any_stats() && !strides {
+            return Ok(None);
+        }
         let anchors = &self.anchors;
-        let images = self.box_raw.with_f32_slice(|reg| {
-            reg.par_chunks_exact(4 * rm * a)
-                .zip(rows)
-                .map(|(rg, (indices, scores))| {
+        let images = (0..b)
+            .into_par_iter()
+            .map(|i| {
+                let (indices, scores) = with_image(&self.cls_raw, i, |cl| score_rows(cl, a, nc, floor))?;
+                with_image(&self.box_raw, i, |rg| {
                     let n = indices.len();
                     let mut out = MultiLabelRows {
                         boxes: Vec::with_capacity(n),
@@ -124,8 +146,8 @@ impl HeadOutput {
                     }
                     out
                 })
-                .collect()
-        })?;
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Some(images))
     }
 }
@@ -136,7 +158,6 @@ mod tests {
     use crate::decode::make_anchors;
     use crate::fusion::{BoxFusion, ScoreRule};
     use crate::nms::{NmsKind, postprocess_with_inputs};
-    use folo_core::Tensor;
 
     fn head(rm: usize) -> HeadOutput {
         let mut anchors = make_anchors(256, 256, &[8, 16, 32], 0.5);
@@ -225,10 +246,62 @@ mod tests {
             assert_eq!(idx, [0]);
             assert_eq!(scores[1].to_bits(), conf.to_bits());
         }
+        let strict = NmsConfig { conf: f32::MIN_POSITIVE, conf_inclusive: false, ..NmsConfig::val() };
+        let (idx, _) = score_rows(&[-88.0, -87.0], 2, 1, logit_floor(&strict));
+        assert_eq!(idx, [1]);
+
         let nms =
             NmsConfig { conf: 0.8, score: ScoreRule::DflRank, conf_inclusive: true, ..NmsConfig::val() };
         let (idx, _) = score_rows(&[-30.0, -2.0, -30.0], 3, 1, logit_floor(&nms));
         assert_eq!(idx, [1]); // calibrated pre-NMS floor of 0.10
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pending_writer_can_run_between_image_tasks() {
+        let mut h = head(5);
+        let storage = Tensor::full([3, 3, h.num_anchors()], -30.0f32);
+        h.cls_raw = storage.narrow(0, 0, 2).unwrap();
+        let other = storage.narrow(0, 2, 1).unwrap();
+        // FIFO scheduling exposes any join under a read guard: the older writer
+        // runs on that same worker before the nested reader's remaining tasks.
+        #[allow(deprecated)]
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.spawn(move || {
+            let (detections, ()) = rayon::join(
+                || h.detections(&NmsConfig::val()).unwrap(),
+                || other.update_f32(|values| values.fill(1.)).unwrap(),
+            );
+            tx.send(detections).unwrap();
+        });
+        let detections = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked tensor writer");
+        assert_eq!(detections.len(), 2);
+        assert!(detections.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn scalar_box_map_is_a_shape_error() {
+        let mut h = head(5);
+        h.box_raw = Tensor::scalar(0.0f32);
+        assert!(h.detections(&NmsConfig::val()).is_err());
+    }
+
+    #[test]
+    fn strided_anchors_match_the_dense_reference() {
+        let mut h = head(5);
+        let nms = NmsConfig::val();
+        let expected = h.detections(&nms).unwrap();
+        // Keep the same logical values with a non-unit stride between anchors.
+        for t in [&mut h.cls_raw, &mut h.box_raw] {
+            *t = t.transpose(1, 2).unwrap().contiguous().unwrap().transpose(1, 2).unwrap();
+        }
+        let actual = h.multi_label_on_cpu(&nms).unwrap().unwrap();
+        for (rows, reference) in actual.into_iter().zip(&expected) {
+            assert_eq!(bits(&rows.finish(h.num_classes, &nms)), bits(reference));
+        }
+        let all = NmsConfig { conf: 0.0, ..nms };
+        assert!(h.multi_label_on_cpu(&all).unwrap().is_none());
     }
 
     #[test]

@@ -215,6 +215,7 @@ fn validate_matches_serial_cpu_and_gpu() {
 
     let conf = NmsConfig::val().conf;
     check_against_serial(&model, &ds, conf, BoxFusion::Sebf, ScoreRule::DflRank);
+    check_against_serial(&model, &ds, 0.5, BoxFusion::None, ScoreRule::None);
 
     let Some(device) = gpu() else { return };
     let (mut gmodel, gds) = untrained(device);
