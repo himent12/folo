@@ -1,10 +1,8 @@
 // Step 2 of Video Active Learning: ranked hard-frame review queue, protected untouched test holdout, filters, and Labeling upload.
 import ArrowRight from '$icons/arrow-right';
 import Check from '$icons/check';
-import CircleCheck from '$icons/circle-check';
 import ExternalLink from '$icons/external-link';
 import Film from '$icons/film';
-import Info from '$icons/info';
 import Lock from '$icons/lock';
 import RefreshCw from '$icons/refresh-cw';
 import TriangleAlert from '$icons/triangle-alert';
@@ -19,7 +17,6 @@ import ClassChips, { addClasses } from '$lib/ui/ClassChips';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field.tsx';
-import Gate from '$lib/ui/Gate';
 import Ident from '$lib/ui/Ident';
 import Input from '$lib/ui/Input';
 import KpiStrip from '$lib/ui/KpiStrip';
@@ -30,31 +27,28 @@ import Segmented, { type SegmentedOption } from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
 import Stat from '$lib/ui/Stat';
 import type { SelectedVideoFrame } from '$lib/video/scanner';
+import { Banner, ChoiceField, resourceOptions, StepAction } from './Controls';
 import { formatTimestampMs, REASON_META, SPLIT_META, type ReasonFilter, type SplitFilter } from './helpers';
 import type { VideoWorkflowState } from './state';
 
-function FrameCard(props: {
-  frame: SelectedVideoFrame;
-  thumbUrl: string | undefined;
-  protectedHoldout: boolean;
-  included: boolean;
-  onToggle?: () => void;
-}) {
+function FrameCard(props: { s: VideoWorkflowState; frame: SelectedVideoFrame; protectedHoldout: boolean }) {
   const c = () => props.frame.candidate;
+  const thumbUrl = () => props.s.previewUrls.get().get(c().id);
+  const included = computed(() => props.protectedHoldout || !props.s.excludedIds.get().has(c().id));
   const split = () => SPLIT_META[c().splitHint];
   const emptyBoxes = () => c().boxes.length === 0;
 
   return (
     <article
       class="frame-card"
-      class:excluded={!props.protectedHoldout && !props.included}
+      class:excluded={!included.get()}
       class:holdout={props.protectedHoldout}
       data-frame-card={c().id}
       data-split={c().splitHint}
     >
       <div class="thumb-wrap">
-        {props.thumbUrl
-          ? <img src={props.thumbUrl} alt={`${c().clip} at ${formatTimestampMs(c().timestampMs)}`} loading="lazy" />
+        {thumbUrl()
+          ? <img src={thumbUrl()} alt={`${c().clip} at ${formatTimestampMs(c().timestampMs)}`} loading="lazy" />
           : <div class="thumb-empty">No preview</div>}
         <div class="thumb-overlay">
           <Badge tone={split().tone}>{split().label}</Badge>
@@ -87,13 +81,13 @@ function FrameCard(props: {
           ) : (
             <Button
               size="sm"
-              variant={props.included ? 'secondary' : 'ghost'}
-              icon={props.included ? Check : undefined}
-              aria-pressed={props.included}
+              variant={included.get() ? 'secondary' : 'ghost'}
+              icon={included.get() ? Check : undefined}
+              aria-pressed={included.get()}
               data-toggle-frame={c().id}
-              onclick={() => props.onToggle?.()}
+              onclick={() => props.s.toggleFrameIncluded(c().id)}
             >
-              {props.included ? 'Included' : 'Excluded'}
+              {included.get() ? 'Included' : 'Excluded'}
             </Button>
           )}
         </div>
@@ -105,6 +99,14 @@ function FrameCard(props: {
 export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
   const s = props.s;
   const uid = createUniqueId();
+
+  const frameGrid = (frames: VideoWorkflowState['filteredHardFrames'], protectedHoldout: boolean) => (
+    <div class="card-grid">
+      <For each={frames.get()} key={(f) => f.candidate.id}>
+        {(f) => <FrameCard s={s} frame={f()} protectedHoldout={protectedHoldout} />}
+      </For>
+    </div>
+  );
 
   const reasonOptions = computed<SegmentedOption<ReasonFilter>[]>(() => {
     const res = s.scanResult.get();
@@ -138,10 +140,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
   });
 
   const existingJobOptions = computed(() =>
-    (s.labelJobs.data ?? []).map((j) => ({
-      value: j.id,
-      label: `${j.name} (${count(j.counts.images, 'image')})`,
-    })),
+    resourceOptions(s.labelJobs.data, (j) => count(j.counts.images, 'image')),
   );
 
   const effectiveClasses = computed(() => addClasses(s.uploadClasses.get(), s.uploadClassDraft.get(), CLASSES_MAX));
@@ -244,18 +243,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                   <h3 class="group-label">Untouched representative test holdout ({s.filteredRepresentativeFrames.get().length})</h3>
                   <span class="hint-line">Sampled independently before hard-frame ranking and uploaded first so training frames cannot evict test footage.</span>
                 </div>
-                <div class="card-grid">
-                  <For each={s.filteredRepresentativeFrames.get()} key={(f) => f.candidate.id}>
-                    {(f) => (
-                      <FrameCard
-                        frame={f()}
-                        thumbUrl={s.previewUrls.get().get(f().candidate.id)}
-                        protectedHoldout
-                        included
-                      />
-                    )}
-                  </For>
-                </div>
+                {frameGrid(s.filteredRepresentativeFrames, true)}
               </div>
             ) : null}
 
@@ -267,19 +255,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
               {s.filteredHardFrames.get().length === 0 ? (
                 <p class="empty-inline">No hard frames match the active filters.</p>
               ) : (
-                <div class="card-grid">
-                  <For each={s.filteredHardFrames.get()} key={(f) => f.candidate.id}>
-                    {(f) => (
-                      <FrameCard
-                        frame={f()}
-                        thumbUrl={s.previewUrls.get().get(f().candidate.id)}
-                        protectedHoldout={false}
-                        included={!s.excludedIds.get().has(f().candidate.id)}
-                        onToggle={() => s.toggleFrameIncluded(f().candidate.id)}
-                      />
-                    )}
-                  </For>
-                </div>
+                frameGrid(s.filteredHardFrames, false)
               )}
             </div>
           </Panel>
@@ -310,29 +286,26 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                 </div>
               ) : (
                 <div class="existing-row">
-                  <Field label="Existing labeling job" for={`${uid}-existing-job`}>
-                    <Select id={`${uid}-existing-job`} bind:value={s.uploadExistingJobId} options={existingJobOptions.get()} disabled={s.uploading.get()} />
-                  </Field>
+                  <ChoiceField label="Existing labeling job" id={`${uid}-existing-job`}
+                    value={s.uploadExistingJobId} options={existingJobOptions.get()} disabled={s.uploading.get()} />
                   <Button size="sm" variant="ghost" icon={RefreshCw} onclick={() => void s.labelJobs.refresh()}>Refresh jobs</Button>
                 </div>
               )}
 
               {s.uploadClassCheck.get() && !s.uploadClassCheck.get()!.ok ? (
-                <div class="conflict-banner" role="alert" data-class-map-error>
-                  <TriangleAlert size={16} aria-hidden="true" />
+                <Banner tone="danger" upload data-class-map-error="">
                   <div class="conflict-body">
                     <p class="conflict-title">Proposal class mismatch</p>
                     <p>{(s.uploadClassCheck.get() as { ok: false; error: string }).error}</p>
                   </div>
-                </div>
+                </Banner>
               ) : s.uploadClassCheck.get()?.ok && (s.uploadClassCheck.get() as { ok: true; remappedBoxCount: number; remappedPairs: string[] }).remappedBoxCount > 0 ? (
-                <div class="remap-banner" role="status" data-class-map-remap>
-                  <Info size={16} aria-hidden="true" />
+                <Banner tone="info" data-class-map-remap="">
                   <span>
                     Proposals will be remapped by class name to match the target job:{' '}
                     {(s.uploadClassCheck.get() as { ok: true; remappedPairs: string[] }).remappedPairs.join(', ')}.
                   </span>
-                </div>
+                </Banner>
               ) : null}
 
               {s.uploading.get() && s.uploadProgress.get() ? (
@@ -346,8 +319,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
               ) : null}
 
               {s.uploadConflict.get() ? (
-                <div class="conflict-banner" role="alert" data-test-upload-conflict>
-                  <TriangleAlert size={16} aria-hidden="true" />
+                <Banner tone="danger" upload data-test-upload-conflict="">
                   <div class="conflict-body">
                     <p class="conflict-title">Reserved test holdout upload conflict</p>
                     <p>{s.uploadConflict.get()!.message}</p>
@@ -362,12 +334,11 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                       <Button size="sm" variant="ghost" iconRight={ExternalLink} href={href(`/datasets/label/${s.uploadConflict.get()!.job.id}?from=video`)}>Inspect job in Labeling</Button>
                     </div>
                   </div>
-                </div>
+                </Banner>
               ) : null}
 
               {s.uploadPartial.get() ? (
-                <div class="partial-banner" role="alert" data-upload-partial>
-                  <TriangleAlert size={16} aria-hidden="true" />
+                <Banner tone="warn" upload data-upload-partial="">
                   <div class="conflict-body">
                     <p class="conflict-title">Partial upload saved to {s.uploadPartial.get()!.job.name}</p>
                     <Meta>
@@ -401,14 +372,13 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                       </Button>
                     </div>
                   </div>
-                </div>
+                </Banner>
               ) : null}
 
               {s.uploadError.get() ? <ErrorState error={s.uploadError.get()} title="Could not upload frames to Labeling" compact /> : null}
 
               {s.uploadResult.get() ? (
-                <div class="success-banner" role="status" data-upload-success>
-                  <CircleCheck size={16} aria-hidden="true" />
+                <Banner tone="ok" upload data-upload-success="">
                   <div class="success-body">
                     <p class="success-title">Uploaded to {s.uploadResult.get()!.job.name}</p>
                     <Meta>
@@ -425,33 +395,20 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                       </Button>
                     </div>
                   </div>
-                </div>
+                </Banner>
               ) : null}
 
-              <div class="upload-foot">
-                <div class="upload-summary">
+              <StepAction reason={uploadGateReason.get()} loading={s.uploading.get()}
+                variant="primary" icon={Upload} data-upload-labeling onclick={() => void s.uploadToLabeling()}
+                summary={() => (
                   <Meta>
                     <span>{count(s.includedHardFrames.get().length, 'hard frame')}</span>
                     <span>{count(s.scanResult.get()!.representativeFrames.length, 'untouched test frame')} (uploaded first)</span>
                   </Meta>
-                  {uploadGateReason.get() && !s.uploading.get() ? <span class="why-text" data-gate-why>{uploadGateReason.get()}</span> : null}
-                </div>
-                <Gate reason={uploadGateReason.get()}>
-                  {(why) => (
-                    <Button
-                      variant="primary"
-                      icon={Upload}
-                      loading={s.uploading.get()}
-                      disabled={!!why()}
-                      aria-describedby={why()}
-                      data-upload-labeling
-                      onclick={() => void s.uploadToLabeling()}
-                    >
-                      Upload {totalToUpload.get()} {totalToUpload.get() === 1 ? 'frame' : 'frames'} to Labeling
-                    </Button>
-                  )}
-                </Gate>
-              </div>
+                )}
+              >
+                Upload {totalToUpload.get()} {totalToUpload.get() === 1 ? 'frame' : 'frames'} to Labeling
+              </StepAction>
             </div>
           </Panel>
         </>
@@ -493,21 +450,10 @@ css`
   .upload-form, .upload-fields { display: grid; gap: var(--space-4); }
   .existing-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--space-3); }
   .upload-progress { display: grid; gap: var(--space-2); }
-  .conflict-banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--danger-muted); border: 1px solid color-mix(in srgb, var(--danger-solid) 45%, var(--line-panel)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-  .conflict-banner > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--danger-text); }
-  .partial-banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--warning-muted); border: 1px solid color-mix(in srgb, var(--warning-solid) 45%, var(--line-panel)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-  .partial-banner > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--warning-text); }
   .conflict-body, .success-body { display: grid; gap: var(--space-2); min-width: 0; }
   .conflict-title, .success-title { font-weight: var(--weight-semibold); color: var(--text-primary); }
   .conflict-sub { color: var(--text-secondary); }
   .conflict-body ul { display: grid; gap: var(--space-1); color: var(--text-secondary); }
   .conflict-actions, .success-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); padding-top: var(--space-1); }
-  .success-banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--success-muted); border: 1px solid color-mix(in srgb, var(--success-solid) 40%, var(--line-panel)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-  .success-banner > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--success-text); }
-  .remap-banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--bg-raised); border: 1px solid var(--line-panel); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
-  .remap-banner > :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--info-text); }
-  .upload-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
-  .upload-summary { display: grid; gap: var(--space-1); font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .why-text { color: var(--text-tertiary); }
   @media (max-width: 767px) { .existing-row { grid-template-columns: minmax(0, 1fr); } }
 `;
