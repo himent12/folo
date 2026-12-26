@@ -211,10 +211,13 @@ export default function Playground() {
     iouOverride: () => activeIouOverride.get(),
     resetIou: () => {
       resetIou();
+      const presetSel = '[aria-label="Inference preset"] button[role="radio"][aria-checked="true"]';
+      const sheet = sheetShown.peek() ? sheetEl.peek() : null;
       const targets: (HTMLElement | null)[] = [
+        ...(sheet ? [sheet.querySelector<HTMLElement>('#pg-iou-quick'), sheet.querySelector<HTMLElement>(presetSel)] : []),
         document.getElementById('pg-iou-quick'),
         document.getElementById('pg-iou'),
-        ...document.querySelectorAll<HTMLElement>('[aria-label="Inference preset"] button[aria-pressed="true"]'),
+        ...document.querySelectorAll<HTMLElement>(presetSel),
       ];
       for (const el of targets) {
         if (!el || (narrow.peek() && el.closest('.aside.tucked'))) continue;

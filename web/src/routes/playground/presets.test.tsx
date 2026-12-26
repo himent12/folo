@@ -721,5 +721,45 @@ describe('Playground inference presets & latency-budget profiling', () => {
     expect(document.activeElement).toBe(q(sheet, '#pg-iou-quick'));
     expect(findBtn(sheet, /Reset to preset/)).toBeUndefined();
     expect(btn(sheet, /^Reset$/).disabled).toBe(true);
+    cleanupPlayground();
+
+    // Tablet layout (900px): Reset to preset inside #pg-more.pop keeps popover open and focuses active preset radio
+    setViewportWidth(900);
+    const { target: tabletTarget } = await openPlaygroundSample(pg, { path: '#/playground?model=m_fast_n&iou=0.5', syncHistory: true });
+    click(btn(tabletTarget, 'More settings', '.more-btn button'));
+    const pop = await until(() => tabletTarget.querySelector<HTMLElement>('#pg-more.pop'), 'tablet popover');
+    click(btn(pop, /Reset to preset/));
+    expect(tabletTarget.querySelector('#pg-more.pop')).toBe(pop);
+    expect(document.activeElement).toBe(q(pop, '[aria-label="Inference preset"] button[role="radio"][aria-checked="true"]'));
+    expect(findBtn(pop, /Reset to preset/)).toBeUndefined();
+    expect(btn(pop, /^Reset$/).disabled).toBe(true);
+    cleanupPlayground();
+
+    // Batch o2o gating omits iou override & caches under bare preset key; legacy serverPresets:false keeps iou=1
+    const batchApi = new MockApi('normal', 0);
+    const batchSeen = recordPredictions(batchApi, async (_input, opts) => makePred([], { model_id: opts.model_id }));
+    hub.api = batchApi;
+    const batchEngine = new BrowserEngine();
+    const batch = mountController(() => useBatchSession(makeBatchSessionInput({
+      engine: batchEngine, modelId: () => 'm_shapes_s', o2o: () => true, iouOverride: () => 0.5,
+      inference: () => ({ ...DEFAULT_INFERENCE_CONFIG, preset: 'balanced' }),
+    })));
+    batch.items.set([makeBatchItem({ id: '1' }), makeBatchItem({ id: '2' })]);
+    flush();
+    await batch.runAll();
+    flush();
+    expect(batchSeen).toHaveLength(2);
+    expect(batchSeen.every((o) => o.model_id === 'm_shapes_s' && o.iou === undefined)).toBe(true);
+    expect(batch.items.get().map((i) => i.predKey)).toEqual([
+      batchPredKey('m_shapes_s', 'server', 'standard', 'auto', 'balanced'),
+      batchPredKey('m_shapes_s', 'server', 'standard', 'auto', 'balanced'),
+    ]);
+    await askWithFloors({
+      engine: batchEngine, model: 'm_shapes_s', source: makeFileSource('legacy.png'), on: 'server', file: null,
+      conf: 0.25, iouOverride: 0.5, o2o: true, serverPresets: false, signal: new AbortController().signal,
+    });
+    expect(batchSeen.at(-1)).toMatchObject({ model_id: 'm_shapes_s', iou: 1 });
+    expect(batchSeen.at(-1)?.preset).toBeUndefined();
+    batchEngine.dispose();
   });
 });
