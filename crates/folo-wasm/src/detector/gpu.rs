@@ -113,7 +113,7 @@ impl BatchError {
 }
 
 impl Detector {
-    /// Run a batch of RGB images on WebGPU with automatic half-split fallback on GPU OOM / buffer-limit errors,
+    /// Run tiles or TTA views (no single-pass edge refinement) with automatic half-split fallback on WebGPU OOM,
     /// preserving input order.
     pub(crate) async fn detect_gpu_batch(
         &self,
@@ -121,12 +121,9 @@ impl Detector {
         imgs: &[Image],
         cfg: &PredictConfig,
         nms: &NmsConfig,
-        refine_edges: bool,
     ) -> Result<(Vec<Vec<Detection>>, Timing), String> {
-        run_chunks_with_oom_fallback(imgs, |chunk| {
-            self.detect_gpu_batch_once(ctx, chunk, cfg, nms, refine_edges)
-        })
-        .await
+        run_chunks_with_oom_fallback(imgs, |chunk| self.detect_gpu_batch_once(ctx, chunk, cfg, nms, false))
+            .await
     }
 
     /// Execute one WebGPU batch (`imgs.len() >= 1`) with device-side candidate extraction (including inline DFL

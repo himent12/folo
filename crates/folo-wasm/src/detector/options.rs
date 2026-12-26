@@ -9,19 +9,13 @@ use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::HeadMode;
 use folo_vision::nms::{NmsConfig, NmsKind};
 use folo_vision::preset::{
-    CheckpointProfile, MultiViewMode, PresetOverrides, ResolvedInference, resolve_inference,
+    CheckpointProfile, DEFAULT_MAX_DET, FAST_IOU, MultiViewMode, PREDICT_CONF, PresetOverrides,
+    ResolvedInference, resolve_inference,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::err;
-
-/// Default prediction confidence threshold (`folo_vision::preset::PREDICT_CONF`).
-pub(super) const DEFAULT_CONF: f32 = 0.25;
-/// Default legacy/fast NMS IoU threshold (`folo_vision::preset::FAST_IOU`).
-pub(super) const DEFAULT_IOU: f32 = 0.7;
-/// Default maximum detections kept per image (`folo_vision::preset::DEFAULT_MAX_DET`).
-pub(super) const DEFAULT_MAX_DET: usize = 300;
 
 /// Numeric precision for browser inference (`FoloLoadOptions.precision` and `FoloDetectorInfo.precision`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -119,28 +113,14 @@ pub(crate) fn parse_nms_kind(s: &str) -> Result<NmsKind, String> {
     }
 }
 
-/// Deserialize an optional [`InferencePreset`], rejecting unknown spellings explicitly so JS typos fail fast.
-pub(super) fn deserialize_opt_preset<'de, D>(deserializer: D) -> Result<Option<InferencePreset>, D::Error>
+/// Use the strict wire-name parser for optional presets, tasks and heads (including aliases).
+pub(super) fn deserialize_name<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: std::str::FromStr,
+    T::Err: fmt::Display,
 {
-    let Some(s) = Option::<String>::deserialize(deserializer)? else { return Ok(None) };
-    match s.parse::<InferencePreset>() {
-        Ok(p) => Ok(Some(p)),
-        Err(e) => Err(de::Error::custom(e)),
-    }
-}
-
-/// Deserialize an optional [`InferenceTask`], rejecting unknown spellings explicitly.
-fn deserialize_opt_task<'de, D>(deserializer: D) -> Result<Option<InferenceTask>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(s) = Option::<String>::deserialize(deserializer)? else { return Ok(None) };
-    match s.parse::<InferenceTask>() {
-        Ok(t) => Ok(Some(t)),
-        Err(e) => Err(de::Error::custom(e)),
-    }
+    Option::<String>::deserialize(deserializer)?.map(|s| s.parse()).transpose().map_err(de::Error::custom)
 }
 
 /// Pre-NMS candidate cap for O(m²) Matrix-NMS in browser inference (matching `folo-server`).
@@ -164,15 +144,6 @@ where
         return Err(de::Error::custom(format!("nmsKind sigma must be finite and > 0, got {sigma}")));
     }
     Ok(Some(kind))
-}
-
-/// Deserialize an optional [`HeadMode`], accepting `"o2m"`, `"o2o"`, or `"end2end"`.
-pub(super) fn deserialize_opt_head<'de, D>(deserializer: D) -> Result<Option<HeadMode>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(s) = Option::<String>::deserialize(deserializer)? else { return Ok(None) };
-    s.parse::<HeadMode>().map(Some).map_err(de::Error::custom)
 }
 
 /// Strict `serde` deserializer for `per_class_conf`: accepts `null` as `None`, and validates every entry's
@@ -224,7 +195,7 @@ where
 }
 
 /// Attach optional `per_class_conf` and `conf_inclusive` to a resolved [`NmsConfig`].
-pub(crate) fn nms_from_resolved(
+fn nms_from_resolved(
     resolved: &ResolvedInference,
     per_class_conf: Option<BTreeMap<u32, f32>>,
     conf_inclusive: bool,
@@ -296,68 +267,6 @@ pub struct LoadOptions {
     pub precision: Option<Precision>,
 }
 
-/// Shared preset & post-processing resolution logic for [`DetectOptions`], [`TileDetectOptions`], and
-/// [`TtaDetectOptions`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_call_inference(
-    profile: &CheckpointProfile,
-    loaded_imgsz: u32,
-    preset: Option<InferencePreset>,
-    conf: f32,
-    conf_explicit: bool,
-    iou: f32,
-    iou_explicit: bool,
-    max_det: usize,
-    max_det_explicit: bool,
-    rect: Option<bool>,
-    head: Option<HeadMode>,
-    fusion: Option<BoxFusion>,
-    fusion_iou: Option<f32>,
-    score: Option<ScoreRule>,
-    nms_kind: Option<NmsKind>,
-    iou_alpha: Option<f32>,
-    iou_rank_blend: Option<f32>,
-    refine_edges: Option<bool>,
-    multi_view: MultiViewMode,
-) -> Result<ResolvedInference, String> {
-    let conf_ov = (conf_explicit || !conf.is_finite() || (conf - DEFAULT_CONF).abs() > 1e-6).then_some(conf);
-    let iou_ov = (iou_explicit || !iou.is_finite() || (iou - DEFAULT_IOU).abs() > 1e-6).then_some(iou);
-    let max_det_ov = (max_det_explicit || max_det != DEFAULT_MAX_DET).then_some(max_det);
-    let has_explicit_postproc = iou_ov.is_some()
-        || fusion.is_some()
-        || fusion_iou.is_some()
-        || score.is_some()
-        || nms_kind.is_some()
-        || iou_alpha.is_some()
-        || iou_rank_blend.is_some()
-        || refine_edges.is_some();
-
-    let effective_preset = match preset {
-        Some(p) => Some(p),
-        None if has_explicit_postproc => None,
-        None => Some(InferencePreset::Balanced),
-    };
-
-    let ov = PresetOverrides {
-        imgsz: (loaded_imgsz != profile.imgsz).then_some(loaded_imgsz),
-        rect,
-        conf: conf_ov,
-        iou: iou_ov,
-        max_det: max_det_ov,
-        head,
-        fusion,
-        fusion_iou,
-        score,
-        nms_kind,
-        iou_alpha,
-        iou_rank_blend,
-        refine_edges,
-        multi_view,
-        ..PresetOverrides::default()
-    };
-    resolve_inference(profile, effective_preset, InferenceTask::Predict, &ov).map_err(err)
-}
-
 /// Per-call options (the JS `detect` options object), with docs/API.md's `/api/predict` defaults.
 ///
 /// When `preset` is omitted and no explicit post-processing override (`iou`, `fusion`, `fusion_iou`,
@@ -410,90 +319,6 @@ pub struct DetectOptions {
     pub max_det_explicit: bool,
 }
 
-impl Default for DetectOptions {
-    fn default() -> Self {
-        DetectOptions {
-            conf: DEFAULT_CONF,
-            iou: DEFAULT_IOU,
-            max_det: DEFAULT_MAX_DET,
-            per_class_conf: None,
-            conf_inclusive: false,
-            fit_mode: FrameFitMode::Stretch,
-            preset: None,
-            rect: None,
-            head: None,
-            fusion: None,
-            fusion_iou: None,
-            score: None,
-            nms_kind: None,
-            iou_alpha: None,
-            iou_rank_blend: None,
-            refine_edges: None,
-            conf_explicit: false,
-            iou_explicit: false,
-            max_det_explicit: false,
-        }
-    }
-}
-
-impl DetectOptions {
-    /// Select an inference preset (`fast`, `balanced`, or `accurate`).
-    pub fn with_preset(mut self, preset: InferencePreset) -> Self {
-        self.preset = Some(preset);
-        self
-    }
-
-    /// Explicitly override the confidence threshold (even when matching the default `0.25`).
-    pub fn with_conf(mut self, conf: f32) -> Self {
-        self.conf = conf;
-        self.conf_explicit = true;
-        self
-    }
-
-    /// Explicitly override the NMS IoU threshold (even when matching the legacy default `0.70`).
-    pub fn with_iou(mut self, iou: f32) -> Self {
-        self.iou = iou;
-        self.iou_explicit = true;
-        self
-    }
-
-    /// Explicitly override the maximum detections per image (even when matching the default `300`).
-    pub fn with_max_det(mut self, max_det: usize) -> Self {
-        self.max_det = max_det;
-        self.max_det_explicit = true;
-        self
-    }
-
-    /// Resolve these options against `profile` and the detector's loaded `imgsz`.
-    pub(crate) fn resolve(
-        &self,
-        profile: &CheckpointProfile,
-        loaded_imgsz: u32,
-    ) -> Result<ResolvedInference, String> {
-        resolve_call_inference(
-            profile,
-            loaded_imgsz,
-            self.preset,
-            self.conf,
-            self.conf_explicit,
-            self.iou,
-            self.iou_explicit,
-            self.max_det,
-            self.max_det_explicit,
-            self.rect,
-            self.head,
-            self.fusion,
-            self.fusion_iou,
-            self.score,
-            self.nms_kind,
-            self.iou_alpha,
-            self.iou_rank_blend,
-            self.refine_edges,
-            MultiViewMode::SinglePass,
-        )
-    }
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct DetectOptionsRaw {
@@ -505,10 +330,10 @@ struct DetectOptionsRaw {
     conf_inclusive: bool,
     #[serde(default, deserialize_with = "deserialize_fit_mode")]
     fit_mode: FrameFitMode,
-    #[serde(default, deserialize_with = "deserialize_opt_preset")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     preset: Option<InferencePreset>,
     rect: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_opt_head")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     head: Option<HeadMode>,
     fusion: Option<BoxFusion>,
     fusion_iou: Option<f32>,
@@ -520,30 +345,163 @@ struct DetectOptionsRaw {
     refine_edges: Option<bool>,
 }
 
-impl<'de> Deserialize<'de> for DetectOptions {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = DetectOptionsRaw::deserialize(deserializer)?;
-        Ok(DetectOptions {
-            conf: raw.conf.unwrap_or(DEFAULT_CONF),
-            iou: raw.iou.unwrap_or(DEFAULT_IOU),
-            max_det: raw.max_det.unwrap_or(DEFAULT_MAX_DET),
-            per_class_conf: raw.per_class_conf,
-            conf_inclusive: raw.conf_inclusive,
-            fit_mode: raw.fit_mode,
-            preset: raw.preset,
-            rect: raw.rect,
-            head: raw.head,
-            fusion: raw.fusion,
-            fusion_iou: raw.fusion_iou,
-            score: raw.score,
-            nms_kind: raw.nms_kind,
-            iou_alpha: raw.iou_alpha,
-            iou_rank_blend: raw.iou_rank_blend,
-            refine_edges: raw.refine_edges,
-            conf_explicit: raw.conf.is_some(),
-            iou_explicit: raw.iou.is_some(),
-            max_det_explicit: raw.max_det.is_some(),
-        })
+// Rust callers construct all three option types with flat struct literals. Keep the wire structs flat too:
+// serde then checks fields in input order, including duplicate keys, without buffering a flattened map.
+// Only the extra fields differ when moving the wire values into each public type.
+macro_rules! impl_detect_options {
+    ($options:ident, $raw:ident, $($extra:ident),+ $(,)?) => {
+        impl Default for $options {
+            fn default() -> Self {
+                Self::from_raw($raw::default())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $options {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                $raw::deserialize(deserializer).map(Self::from_raw)
+            }
+        }
+
+        impl $options {
+            fn from_raw(raw: $raw) -> Self {
+                use folo_vision::preset::{DEFAULT_MAX_DET, FAST_IOU, PREDICT_CONF};
+                Self {
+                    conf: raw.conf.unwrap_or(PREDICT_CONF),
+                    iou: raw.iou.unwrap_or(FAST_IOU),
+                    max_det: raw.max_det.unwrap_or(DEFAULT_MAX_DET),
+                    conf_explicit: raw.conf.is_some(),
+                    iou_explicit: raw.iou.is_some(),
+                    max_det_explicit: raw.max_det.is_some(),
+                    per_class_conf: raw.per_class_conf,
+                    conf_inclusive: raw.conf_inclusive,
+                    preset: raw.preset,
+                    rect: raw.rect,
+                    head: raw.head,
+                    fusion: raw.fusion,
+                    fusion_iou: raw.fusion_iou,
+                    score: raw.score,
+                    nms_kind: raw.nms_kind,
+                    iou_alpha: raw.iou_alpha,
+                    iou_rank_blend: raw.iou_rank_blend,
+                    refine_edges: raw.refine_edges,
+                    $($extra: raw.$extra,)+
+                }
+            }
+
+            /// Select an inference preset (`fast`, `balanced`, or `accurate`).
+            pub fn with_preset(mut self, preset: InferencePreset) -> Self {
+                self.preset = Some(preset);
+                self
+            }
+
+            /// Explicitly override the confidence threshold (even when matching the default `0.25`).
+            pub fn with_conf(mut self, conf: f32) -> Self {
+                self.conf = conf;
+                self.conf_explicit = true;
+                self
+            }
+
+            /// Explicitly override the NMS IoU threshold (even when matching the legacy default `0.70`).
+            pub fn with_iou(mut self, iou: f32) -> Self {
+                self.iou = iou;
+                self.iou_explicit = true;
+                self
+            }
+
+            /// Explicitly override the maximum detections (even when matching the default `300`).
+            pub fn with_max_det(mut self, max_det: usize) -> Self {
+                self.max_det = max_det;
+                self.max_det_explicit = true;
+                self
+            }
+        }
+    };
+}
+pub(super) use impl_detect_options;
+
+impl_detect_options!(DetectOptions, DetectOptionsRaw, fit_mode);
+
+// Multi-view calls use the same inference options after extracting their view-specific config.
+macro_rules! impl_into_call {
+    ($ty:ty) => {
+        impl $ty {
+            pub(super) fn into_call(self) -> DetectOptions {
+                DetectOptions {
+                    conf: self.conf,
+                    iou: self.iou,
+                    max_det: self.max_det,
+                    conf_explicit: self.conf_explicit,
+                    iou_explicit: self.iou_explicit,
+                    max_det_explicit: self.max_det_explicit,
+                    per_class_conf: self.per_class_conf,
+                    conf_inclusive: self.conf_inclusive,
+                    preset: self.preset,
+                    rect: self.rect,
+                    head: self.head,
+                    fusion: self.fusion,
+                    fusion_iou: self.fusion_iou,
+                    score: self.score,
+                    nms_kind: self.nms_kind,
+                    iou_alpha: self.iou_alpha,
+                    iou_rank_blend: self.iou_rank_blend,
+                    refine_edges: self.refine_edges,
+                    fit_mode: Default::default(),
+                }
+            }
+        }
+    };
+}
+impl_into_call!(super::TileDetectOptions);
+impl_into_call!(super::TtaDetectOptions);
+
+fn threshold(value: f32, explicit: bool, default: f32) -> Option<f32> {
+    (explicit || !value.is_finite() || (value - default).abs() > 1e-6).then_some(value)
+}
+
+impl DetectOptions {
+    fn resolve(
+        &self,
+        profile: &CheckpointProfile,
+        loaded_imgsz: u32,
+        multi_view: MultiViewMode,
+    ) -> Result<ResolvedInference, String> {
+        let ov = PresetOverrides {
+            imgsz: (loaded_imgsz != profile.imgsz).then_some(loaded_imgsz),
+            conf: threshold(self.conf, self.conf_explicit, PREDICT_CONF),
+            iou: threshold(self.iou, self.iou_explicit, FAST_IOU),
+            max_det: (self.max_det_explicit || self.max_det != DEFAULT_MAX_DET).then_some(self.max_det),
+            rect: self.rect,
+            head: self.head,
+            fusion: self.fusion,
+            fusion_iou: self.fusion_iou,
+            score: self.score,
+            nms_kind: self.nms_kind,
+            iou_alpha: self.iou_alpha,
+            iou_rank_blend: self.iou_rank_blend,
+            refine_edges: self.refine_edges,
+            multi_view,
+            ..PresetOverrides::default()
+        };
+        let legacy = ov.iou.is_some()
+            || ov.fusion.is_some()
+            || ov.fusion_iou.is_some()
+            || ov.score.is_some()
+            || ov.nms_kind.is_some()
+            || ov.iou_alpha.is_some()
+            || ov.iou_rank_blend.is_some()
+            || ov.refine_edges.is_some();
+        let preset = self.preset.or((!legacy).then_some(InferencePreset::Balanced));
+        resolve_inference(profile, preset, InferenceTask::Predict, &ov).map_err(err)
+    }
+
+    pub(super) fn prepare(
+        self,
+        detector: &super::Detector,
+        mode: MultiViewMode,
+    ) -> Result<(ResolvedInference, NmsConfig), String> {
+        let resolved = self.resolve(&detector.checkpoint_profile(), detector.base_cfg.imgsz, mode)?;
+        let nms = nms_from_resolved(&resolved, self.per_class_conf, self.conf_inclusive)?;
+        Ok((resolved, nms))
     }
 }
 
@@ -554,10 +512,10 @@ pub struct ProfileOptions {
     /// Optional target per-image latency budget in milliseconds (finite, > 0).
     pub budget_ms: Option<f64>,
     /// Optional explicit preset override (`selected` honors this while `recommended` reflects the profile).
-    #[serde(default, deserialize_with = "deserialize_opt_preset")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     pub override_preset: Option<InferencePreset>,
     /// Task defaults to profile (`predict` by default, or `val`).
-    #[serde(default, deserialize_with = "deserialize_opt_task")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     pub task: Option<InferenceTask>,
     /// Optional input size override (multiple of 32 in `32..=8192`).
     pub imgsz: Option<u32>,
@@ -568,7 +526,7 @@ pub struct ProfileOptions {
     /// Optional maximum detections per image override (`>= 1`).
     pub max_det: Option<usize>,
     /// Optional head branch override (`o2m` or `o2o`).
-    #[serde(default, deserialize_with = "deserialize_opt_head")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     pub head: Option<HeadMode>,
     /// Warmup passes per distinct preset (`0..=100`; defaults: 3 CPU / 5 WebGPU).
     pub warmup: Option<usize>,
@@ -641,6 +599,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multi_view_options_preserve_shared_fields_and_explicit_defaults() {
+        use super::super::{TileDetectOptions, TtaDetectOptions};
+
+        for json in [
+            "{}",
+            r#"{"conf":null,"iou":null,"maxDet":null,"fitMode":null}"#,
+            r#"{"conf":0.25,"iou":0.7,"maxDet":300,"perClassConf":{"2":0.6},"confInclusive":true,
+                "preset":"accurate","head":"end2end","rect":false,"fusion":"vote","fusionIou":0.4,
+                "score":"dfl-loop","nmsKind":{"kind":"soft_gaussian","sigma":0.4},
+                "iouAlpha":0.0,"iouRankBlend":0.3,"refineEdges":false}"#,
+        ] {
+            let single: DetectOptions = serde_json::from_str(json).unwrap();
+            let tile: TileDetectOptions = serde_json::from_str(json).unwrap();
+            let tta: TtaDetectOptions = serde_json::from_str(json).unwrap();
+            assert_eq!(tile.into_call(), single);
+            assert_eq!(tta.into_call(), single);
+        }
+
+        let explicit = r#"{"conf":0.25,"iou":0.7,"maxDet":300}"#;
+        let opts: DetectOptions = serde_json::from_str(explicit).unwrap();
+        assert_eq!(opts, DetectOptions::default().with_conf(0.25).with_iou(0.7).with_max_det(300));
+        assert_ne!(opts, DetectOptions::default());
+    }
+
+    #[test]
     fn nms_from_resolved_caps_matrix_nms_and_parses_tagged_sigma() {
         let cp = CheckpointProfile {
             arch: "folo-n".into(),
@@ -658,16 +641,20 @@ mod tests {
             is_int8: false,
         };
         let std_opts: DetectOptions = serde_json::from_str(r#"{"nmsKind":"standard"}"#).unwrap();
-        let std_nms = nms_from_resolved(&std_opts.resolve(&cp, 640).unwrap(), None, false).unwrap();
+        let std_nms =
+            nms_from_resolved(&std_opts.resolve(&cp, 640, MultiViewMode::SinglePass).unwrap(), None, false)
+                .unwrap();
         assert_eq!(std_nms.max_candidates, 30_000);
 
         let mat_lin: DetectOptions = serde_json::from_str(r#"{"nmsKind":"matrix_linear"}"#).unwrap();
-        let mat_lin_nms = nms_from_resolved(&mat_lin.resolve(&cp, 640).unwrap(), None, false).unwrap();
+        let mat_lin_nms =
+            nms_from_resolved(&mat_lin.resolve(&cp, 640, MultiViewMode::SinglePass).unwrap(), None, false)
+                .unwrap();
         assert_eq!(mat_lin_nms.max_candidates, MAX_MATRIX_NMS_CANDIDATES);
 
         let mat_gau: DetectOptions =
             serde_json::from_str(r#"{"nmsKind":{"kind":"matrix_gaussian","sigma":0.4}}"#).unwrap();
-        let mat_gau_res = mat_gau.resolve(&cp, 640).unwrap();
+        let mat_gau_res = mat_gau.resolve(&cp, 640, MultiViewMode::SinglePass).unwrap();
         assert_eq!(mat_gau_res.to_api().nms_sigma, Some(0.4));
         let mat_gau_nms = nms_from_resolved(&mat_gau_res, None, false).unwrap();
         assert_eq!(mat_gau_nms.max_candidates, MAX_MATRIX_NMS_CANDIDATES);
