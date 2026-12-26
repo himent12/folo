@@ -352,7 +352,8 @@ impl HeadOutput {
     /// and [`HeadOutput::decode_images`]. Borrows channel-major images and gathers only strided class blocks.
     /// Returns `None` when shapes or dtypes require the full path.
     pub(crate) fn candidates_on_cpu(&self, nms: &NmsConfig) -> Result<Option<Vec<ImageCandidates>>> {
-        let (b, a, nc, rm) = (self.batch(), self.num_anchors(), self.num_classes, self.reg_max);
+        let (b, _, _) = self.box_raw.dims3()?;
+        let (a, nc, rm) = (self.num_anchors(), self.num_classes, self.reg_max);
         if self.box_raw.dims() != [b, 4 * rm, a] || self.cls_raw.dims() != [b, nc, a] || a == 0 || nc == 0 {
             return Ok(None);
         }
@@ -912,6 +913,20 @@ mod candidate_tests {
     use super::*;
     use crate::decode::make_anchors;
     use crate::fusion::{BoxFusion, ScoreRule};
+
+    #[test]
+    fn single_label_requires_a_box_map() {
+        let head = HeadOutput {
+            box_raw: Tensor::scalar(0.0f32),
+            cls_raw: Tensor::zeros([1, 1, 1]),
+            mode: HeadMode::O2m,
+            o2o: None,
+            anchors: make_anchors(8, 8, &[8], 0.5),
+            reg_max: 2,
+            num_classes: 1,
+        };
+        assert!(head.detections(&NmsConfig::default()).is_err());
+    }
 
     #[test]
     fn shared_head_views_match_packed_candidates() {
