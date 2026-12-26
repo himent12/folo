@@ -75,6 +75,12 @@ fn compare_grading_selection_caveats_intervals_agent_calibration_and_sse_cleanup
     let ap = peers.each_ref().map(|e| e.map50_95);
     assert_eq!(best_in_row(&ap, &[false; 3], 3, true, Some(&peers)), None);
     assert_eq!(best_in_row(&ap, &[false, false, true], 3, true, Some(&peers)), Some(1));
+    peers[0].ci95 = Some([0.5000, 0.7002]);
+    peers[1].ci95 = Some([0.7004, 0.8500]);
+    assert_eq!(best_in_row(&ap, &[false, false, true], 3, true, Some(&peers)), None);
+    assert!(intervals_verdict(&peers[..2], bench).contains("meet at the displayed precision"));
+    peers[1].ci95 = Some([0.7006, 0.8500]);
+    assert_eq!(best_in_row(&ap, &[false, false, true], 3, true, Some(&peers)), Some(1));
     peers[2].ci95 = None;
     assert_eq!(best_in_row(&ap, &[false; 3], 3, true, Some(&peers)), None);
     peers[1].ci95 = None;

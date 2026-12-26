@@ -119,6 +119,14 @@ fn displayed_scaled(v: f32, decimals: usize) -> Option<i64> {
     Some(if formatted.starts_with('-') { -mag } else { mag })
 }
 
+// The interval panel displays three decimals. A smaller gap reads as a shared boundary.
+fn leads_at_printed_precision(leader: [f32; 2], peer: [f32; 2]) -> bool {
+    matches!(
+        (displayed_scaled(leader[0], 3), displayed_scaled(peer[1], 3)),
+        (Some(low), Some(high)) if low > high
+    )
+}
+
 /// Returns the sole leader at the precision shown. For accuracy, its 95% interval must
 /// also clear every other eligible interval, just as in Studio.
 pub fn best_in_row(
@@ -148,7 +156,9 @@ pub fn best_in_row(
         if i == leader {
             continue;
         }
-        if value == best || (accuracy.is_some() && interval(leader)?[0] <= interval(i)?[1]) {
+        if value == best
+            || (accuracy.is_some() && !leads_at_printed_precision(interval(leader)?, interval(i)?))
+        {
             return None;
         }
     }
@@ -192,8 +202,10 @@ pub fn intervals_verdict(shown: &[BenchEntry], bench: &Bench) -> String {
     }
     cur.sort_by(|a, b| b.1.total_cmp(&a.1));
     let ((a, am, aci), (b, bm, bci)) = (cur[0], cur[1]);
-    if aci[0] > bci[1] {
+    if leads_at_printed_precision(aci, bci) {
         format!("{} ({am:.3}) leads {} ({bm:.3}) with non-overlapping 95% intervals.", a.name, b.name)
+    } else if aci[0] > bci[1] {
+        format!("The 95% intervals for {} and {} meet at the displayed precision.", a.name, b.name)
     } else {
         format!(
             "{} ({am:.3}) and {} ({bm:.3}) have overlapping 95% intervals — the difference may be sampling noise.",
