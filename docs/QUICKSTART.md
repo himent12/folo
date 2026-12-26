@@ -239,6 +239,9 @@ folo serve                      # http://127.0.0.1:7878
 - **Server folders.** In Studio or Desktop, enter the path as the server sees it. Desktop’s **Browse**
   fills in a folder on this computer. Choose **Auto** (which detects YOLO, COCO, and Pascal VOC folders), **YOLO**, or
   **COCO**, and optionally give the dataset a name. A rejected path stays in the form so you can correct it.
+- **Track training in Studio.** If a run list refresh fails or takes more than twelve seconds, the sidebar
+  shows **Last known** and retries automatically. Training can continue in the meantime. If the run's
+  live stream is still updating, the sidebar keeps showing its progress.
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.

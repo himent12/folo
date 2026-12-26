@@ -4,10 +4,12 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { flush, signal, type Signal } from 'fw';
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError } from '$lib/api/client';
+import { ApiError, type Api } from '$lib/api/client';
 import { hub } from '$lib/api/index';
+import { LiveRun } from '$lib/api/live';
 import { MockApi } from '$lib/api/mock';
-import { saveHub as saveHubTo, stubHubMock as stubHub } from '$lib/api/testHelpers.testing';
+import { together } from '$lib/api/share';
+import { deferred, saveHub as saveHubTo, stubHubMock as stubHub, tick } from '$lib/api/testHelpers.testing';
 import type { Run } from '$lib/api/types';
 import { LABEL_FEATURE } from '$lib/label';
 import { prefs } from '$lib/prefs';
@@ -32,7 +34,7 @@ import Page, { type PageProps } from './Page';
 import { pageCommandList } from './pageCommands';
 import { focusRoute, holdRouteFocus, isNewPage, landOn, routeFocusTarget } from './routeFocus';
 import { watched } from './runList';
-import { runEndMessage, runEnds } from './RunWatch';
+import RunWatch, { runEndMessage, runEnds } from './RunWatch';
 import { backPath, G_CHORD_MS, gChord, installShortcuts, shortcutList, showShortcuts } from './shortcuts';
 import Sidebar from './Sidebar';
 import SidebarLive from './SidebarLive';
@@ -40,7 +42,7 @@ import { sidebar } from './sidebarState';
 import TabBar from './TabBar';
 import Topbar from './Topbar';
 
-const { defer, hostEl, mount: mountShell, stubDialog, stubMatchMedia, stubProp: stubDescriptor } = createTestScope({
+const { defer, hostEl, mount: mountShell, root, stubDialog, stubMatchMedia, stubProp: stubDescriptor } = createTestScope({
   autoAfterEach: true, autoFlush: true, restoreMocks: true,
   afterMocks: () => {
     for (const t of [...toast.items]) toast.dismiss(t.id); toast.hold(false); revokePendingBlobUrls();
@@ -70,6 +72,75 @@ async function makeMockRuns(training: number, queued: number): Promise<Run[]> {
   const run = (i: number, status: Run['status']) => ({ ...any!, id: `r${i}`, name: `run-${i}`, status, cloud: undefined }) as Run;
   return [...Array.from({ length: training }, (_, i) => run(i, 'running')), ...Array.from({ length: queued }, (_, i) => run(training + i, 'queued')), run(99, 'completed')];
 }
+
+describe('RunWatch', () => {
+  it('holds the last snapshot on timeout, resumes polling and announces completion only once despite late replies', async () => {
+    vi.useFakeTimers();
+    router.route = parse('#/runs');
+    const api: Api = stubHubMock(), run = await api.run('run_7d1e');
+    const late = deferred<Run[]>(), recovery = deferred<Run[]>();
+    const reads = vi.spyOn(api, 'runs').mockResolvedValueOnce([run]).mockReturnValueOnce(late.promise)
+      .mockReturnValue(recovery.promise);
+    const show = vi.spyOn(toast, 'show');
+    const { target } = mountShell(() => <><RunWatch /><SidebarLive collapsed={false} /></>);
+    const row = () => target.querySelector('.live-run')?.getAttribute('aria-label');
+    await tick();
+    const updated = watched.source!.updated;
+    await tick(2000 + 11_999);
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(row()).toMatch(/^Training/);
+    await tick(1);
+    expect(reads.mock.calls[1]![0]?.aborted).toBe(true);
+    expect(watched.since).toBe(updated);
+    expect(row()).toMatch(/^Last known/);
+    expect(show).not.toHaveBeenCalled();
+
+    // The retry can start on the same tick as the timeout or on the next poll.
+    await tick(2000);
+    expect(reads).toHaveBeenCalledTimes(3);
+    recovery.resolve([{ ...run, status: 'completed' }]);
+    await tick();
+    expect(watched.since).toBeNull();
+    expect(row()).toBeUndefined();
+    expect(show).toHaveBeenCalledWith(expect.objectContaining({ title: run.name, tone: 'success' }));
+    late.resolve([run]);
+    await tick();
+    expect(watched.runs?.[0]?.status).toBe('completed');
+    await tick(2000);
+    expect(show).toHaveBeenCalledTimes(1);
+  });
+
+  it('prefers a healthy run stream during a list timeout and falls back to the held row when it closes', async () => {
+    vi.useFakeTimers();
+    const api = stubHubMock(), run = await api.run('run_7d1e');
+    vi.spyOn(api, 'runs').mockResolvedValueOnce([run]).mockReturnValue(new Promise(() => {}));
+    const { target } = mountShell(() => <><RunWatch /><SidebarLive collapsed={false} /></>);
+    const stop = root(() => new LiveRun(() => run.id, { logs: false }));
+    const row = () => target.querySelector('.live-run')?.getAttribute('aria-label');
+    await tick(14_500);
+    expect(watched.since).not.toBeNull();
+    expect(row()).toMatch(/^Training/);
+    expect(row()).not.toContain(`epoch ${run.epoch} of`);
+    stop(); flush();
+    expect(row()).toMatch(/^Last known/);
+    expect(row()).toContain(`epoch ${run.epoch} of`);
+  });
+
+  it('retries a stalled first load without cancelling another subscriber to the same read', async () => {
+    vi.useFakeTimers();
+    const api: Api = stubHubMock(), late = deferred<Run[]>();
+    const reads = vi.spyOn(api, 'runs').mockReturnValueOnce(late.promise);
+    mountShell(() => <RunWatch />);
+    const other = together(() => hub.api.runs(new AbortController().signal)).value;
+    expect(reads).toHaveBeenCalledTimes(1);
+    await tick(14_500);
+    expect(reads.mock.calls[0]![0]?.aborted).toBe(false);
+    expect(watched.runs?.length).toBeGreaterThan(0);
+    late.resolve([]);
+    await expect(other).resolves.toEqual([]);
+    expect(watched.runs?.length).toBeGreaterThan(0);
+  });
+});
 
 describe('Shell chrome: OfflineNotice, Sidebar, SidebarLive, TabBar, Topbar, ConnectionStatus, Page & Ident', () => {
   it('handles offline/refused/demo states, Retry focus handoff, and SidebarLive epoch switches', async () => {
