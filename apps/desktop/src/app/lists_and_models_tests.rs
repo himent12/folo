@@ -289,6 +289,11 @@ fn tables_keyboard_nav_live_filters_and_model_classes() {
     h.key_down("home");
     h.frame();
     h.assert_focused(&format!("run-row-{}", run_ids[0]));
+    // Row listeners must use the newly sorted order even when the focused run is unchanged.
+    h.notify_settle(|t, _| t.runs_sort = Some(("created", false)));
+    h.key_down("home");
+    h.frame();
+    h.assert_focused(&format!("run-row-{}", run_ids.last().unwrap()));
     h.resize(1280., 800.);
 
     h.assert_keys(&["runs-arch-filter"]);

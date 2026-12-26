@@ -1,5 +1,7 @@
 //! The run list: its status filters, sorting and the runs table.
 
+use std::rc::Rc;
+
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
@@ -187,7 +189,7 @@ impl FoloApp {
         let extra_filter =
             self.run_family_filter.is_some() || self.run_arch_filter.is_some() || !query.trim().is_empty();
         let now = self.store.api.now();
-        let mut visible: Vec<Run> = filter_runs_with_family(
+        let mut visible = filter_runs_with_family(
             &runs,
             self.run_filter,
             self.run_family_filter,
@@ -195,12 +197,10 @@ impl FoloApp {
             &query,
             |r| self.store.run_dataset_name(r),
             |r| self.store.run_arch(r),
-        )
-        .into_iter()
-        .cloned()
-        .collect();
+        );
         sort_runs(&mut visible, self.runs_sort, now);
-        let ids: Vec<String> = visible.iter().map(|r| r.id.clone()).collect();
+        // All row handlers navigate the same ordering. Copying it per row costs N² string clones.
+        let ids: Rc<[String]> = visible.iter().map(|r| r.id.clone()).collect();
         let content = self.content_width(window);
         let c = RunCols::fit(content);
         let name_w = (content - c.fixed() - RUN_SLACK).clamp(RUN_NAME_MIN, 360.);
@@ -223,7 +223,7 @@ impl FoloApp {
             .child_if(c.created, || sort_th("created", "Created", 80., cx));
 
         let rows: Vec<AnyElement> = visible
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(i, r)| {
                 let ds = self.store.run_dataset_name(r);
@@ -256,7 +256,7 @@ impl FoloApp {
                 let best = r.best.as_ref().map_or(text(ty::SM, t.text_tertiary).child("–"), |b| {
                     text(ty::SM, t.text_primary).med().tnum().child(f3(b.map50_95))
                 });
-                let (id, key, ids_up) = (r.id.clone(), format!("run-row-{}", r.id), ids.clone());
+                let (id, key, ids_up) = (r.id.clone(), format!("run-row-{}", r.id), Rc::clone(&ids));
                 let is_e2e = r.config.head == Head::O2o;
                 let focus_text = self.ring(&self.fh(key.clone(), cx), window).then(|| {
                     let base = created_at.map_or(r.name.clone(), |ts| {
@@ -478,7 +478,7 @@ impl FoloApp {
 }
 
 /// Sorts `runs` stably by `(column_key, descending)`. Missing or non-finite values always sort last.
-pub(crate) fn sort_runs(runs: &mut [Run], sort: Option<(&str, bool)>, now: i64) {
+fn sort_runs(runs: &mut [&Run], sort: Option<(&str, bool)>, now: i64) {
     let Some((k, desc)) = sort else { return };
     let score = |r: &Run| -> Option<f64> {
         match k {
@@ -630,7 +630,7 @@ mod tests {
             ..base.clone()
         };
         let now = crate::api::time::parse("2026-11-10T12:00:00Z").unwrap();
-        let initial = vec![
+        let initial = [
             mk("none_first", None, None, None, "not-a-timestamp"),
             mk(
                 "low",
@@ -652,7 +652,7 @@ mod tests {
             for (desc, want) in
                 [(true, ["high", "low", "none_first", "nan"]), (false, ["low", "high", "none_first", "nan"])]
             {
-                let mut s = initial.clone();
+                let mut s: Vec<_> = initial.iter().collect();
                 sort_runs(&mut s, Some((key, desc)), now);
                 assert_eq!(s.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), want, "{key} desc={desc}");
             }
