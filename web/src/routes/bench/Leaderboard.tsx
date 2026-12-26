@@ -28,6 +28,7 @@ import { contestantFacts, costFacts, coverageFacts, entriesText, entryStatus, hi
 
 interface LeaderboardProps {
   bench: Bench; entries: readonly BenchEntry[]; catalog?: BenchCatalog; agents?: readonly LabelAgent[];
+  entryLabel: (entry: BenchEntry) => string;
   selected?: string[]; lost?: boolean; addWhy?: string | null;
   onadd: () => void; onstop: (e: BenchEntry) => void; ondelete: (e: BenchEntry) => void; oncompare?: () => void;
 }
@@ -79,7 +80,13 @@ export default function Leaderboard(props: LeaderboardProps) {
   ];
   const who = (e: () => BenchEntry) => {
     const c = computed(() => contestantFacts(e(), props.agents));
-    return <Meta>{c.get().arch ? <Ident value={c.get().arch!} /> : null}<For each={c.get().facts} key={(f) => f}>{(f) => <span>{f()}</span>}</For></Meta>;
+    return (
+      <Meta>
+        {props.entryLabel(e()) !== e().name ? <Ident value={e().id} /> : null}
+        {c.get().arch ? <Ident value={c.get().arch!} /> : null}
+        <For each={c.get().facts} key={(f) => f}>{(f) => <span>{f()}</span>}</For>
+      </Meta>
+    );
   };
   const coverage = (e: () => BenchEntry) => {
     const f = computed(() => coverageFacts(e(), props.bench));
@@ -87,7 +94,7 @@ export default function Leaderboard(props: LeaderboardProps) {
   };
   const pickCheck = (e: () => BenchEntry, cls: string, on: () => boolean, capped: () => boolean) => (
     <label class={cls} use:tooltip={capped() ? COMPARE_CAP_TIP : null}>
-      <input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${e().name} for comparison`} onchange={() => toggle(e().id)} />
+      <input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${props.entryLabel(e())} for comparison`} onchange={() => toggle(e().id)} />
     </label>
   );
   const plotCell = (e: () => BenchEntry) => {
@@ -108,7 +115,7 @@ export default function Leaderboard(props: LeaderboardProps) {
     const p = computed(() => progressFacts(e(), props.catalog));
     return (
       <span class="prog">
-        {e().status === 'running' ? <Progress value={progressShare(e())} size="xs" tone={props.lost ? 'neutral' : 'accent'} label={`${e().name} progress`} /> : null}
+        {e().status === 'running' ? <Progress value={progressShare(e())} size="xs" tone={props.lost ? 'neutral' : 'accent'} label={`${props.entryLabel(e())} progress`} /> : null}
         <span class="prog-text"><Meta><span>{p.get().where}</span>{p.get().pct && e().status === 'running' ? <span class="num">{p.get().pct}</span> : null}</Meta></span>
       </span>
     );
@@ -164,13 +171,13 @@ export default function Leaderboard(props: LeaderboardProps) {
                       const on = () => selected.get().includes(e().id), capped = () => !on() && selected.get().length >= COMPARE_MAX, done = () => finished(e());
                       const cost = computed(() => costFacts(e()));
                       return (
-                        <tr class="link" class:on={on()} class:faded={!done() || isStale(e())} data-row data-id={e().id} aria-label={e().name} onclick={() => router.go(entryPath(e()))}>
+                        <tr class="link" class:on={on()} class:faded={!done() || isStale(e())} data-row data-id={e().id} aria-label={props.entryLabel(e())} onclick={() => router.go(entryPath(e()))}>
                           <td class="check" onclick={(ev) => ev.stopPropagation()}>{done() ? pickCheck(e, 'hit', on, capped) : null}</td>
                           <td class="r rank num">{rank.get().has(e().id) ? rank.get().get(e().id) : <NoValue label={isStale(e()) ? 'not ranked: graded on an earlier version of this benchmark' : 'not ranked'} />}</td>
-                          <td class="lead"><a class="name" href={href(entryPath(e()))} onclick={(ev) => ev.stopPropagation()} title={e().name}>{e().name}</a>{' '}<span class="sub">{who(e)}</span></td>
+                          <td class="lead"><a class="name" href={href(entryPath(e()))} onclick={(ev) => ev.stopPropagation()} aria-label={props.entryLabel(e())} title={props.entryLabel(e())}>{e().name}</a>{' '}<span class="sub">{who(e)}</span></td>
                           {done() && e().score ? (
                             <>
-                              <td class="r score"><span class="score-v num">{e().score!.partial ? <span class="partial" use:tooltip={partialWhy(e(), props.bench)}>partial</span> : null}{scoreText(e().score!.total)}</span></td>
+                              <td class="r score"><span class="score-v num">{e().score!.partial ? <span class="partial" use:tooltip={partialWhy(e(), props.bench)}>partial{' '}</span> : null}{scoreText(e().score!.total)}</span></td>
                               <td class="axes-col"><ScoreAxes axes={e().score!.axes} /></td>
                               <td class="map"><span class="map-cell"><span class="map-v num">{metric(e().map50_95)}</span>{plotCell(e)}</span></td>
                             </>
@@ -192,7 +199,7 @@ export default function Leaderboard(props: LeaderboardProps) {
                             {cost.get() && done() ? <><span class="num" use:tooltip={e().speed ? SPEED_HELP : null}>{cost.get()!.value}</span><span class="sub">{cost.get()!.sub}</span></>
                               : <NoValue label={e().contestant.kind === 'external' && done() ? 'not measured for an external model' : isEntryActive(e()) ? 'not yet' : 'unavailable'} />}
                           </td>
-                          <td class="act" onclick={(ev) => ev.stopPropagation()}><Menu label={`Actions for ${e().name}`} items={items(e())} variant="ghost" fixed /></td>
+                          <td class="act" onclick={(ev) => ev.stopPropagation()}><Menu label={`Actions for ${props.entryLabel(e())}`} items={items(e())} variant="ghost" fixed /></td>
                         </tr>
                       );
                     }}
@@ -242,7 +249,7 @@ export default function Leaderboard(props: LeaderboardProps) {
                           {e().status === 'failed' ? <span class="m-cause" data-fact><CodeText text={sentence(e().error ?? 'The entry failed.')} /></span> : null}
                         </span>
                         <span class="m-side">
-                          {done() && e().score ? (<><span class="num m-score">{e().score!.partial ? <span class="m-partial">partial</span> : null}{scoreText(e().score!.total)}</span><ScoreAxes axes={e().score!.axes} /></>) : <StatusBadge plain state={entryStatus(e())} />}
+                          {done() && e().score ? (<><span class="num m-score">{e().score!.partial ? <span class="m-partial">partial{' '}</span> : null}{scoreText(e().score!.total)}</span><ScoreAxes axes={e().score!.axes} /></>) : <StatusBadge plain state={entryStatus(e())} />}
                         </span>
                         {done() && f.get().length ? <span class="m-meta m-coverage">{f.get().join(' · ')}</span> : null}
                         {done() && e().map50_95 != null ? (
@@ -312,7 +319,7 @@ css`
     .board .check input { opacity: 1; width: 20px; height: 20px; }
   }
   .score-v, .m-score { font-size: var(--type-lg-size); line-height: var(--type-lg-line); font-weight: var(--weight-semibold); }
-  .partial, .m-partial { margin-right: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
+  .partial, .m-partial { font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .map-head, .map-cell { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: center; gap: var(--space-3); }
   .map-cell { height: 100%; }
   .mh-label { text-align: right; }

@@ -77,7 +77,7 @@ function JumpNav(props: { sections: { id: string; label: string }[]; label: stri
 export default function BenchEntryPage() {
   const clock = tickingNow(), phone = new MediaQuery(media.phone, false);
   const id = computed(() => router.route.params.id ?? ''), entryId = computed(() => router.route.params.entryId ?? '');
-  const { live, unsupported, whenBench } = useBenchLive(() => id.get());
+  const { live, entryLabel, unsupported, whenBench } = useBenchLive(() => id.get());
   const catalog = whenBench((s) => hub.api.benchCatalog(s));
   const agents = whenBench((s) => hub.api.labelAgents(s), { labelOnly: true });
   const models = whenBench((s) => hub.api.models(s));
@@ -128,10 +128,11 @@ export default function BenchEntryPage() {
     return (same) => { if (same) { live.putEntry(stopped, mark); stopAct.open.set(false); } };
   });
   const remove = () => runAct(removeAct, 'Could not delete the entry', async (bid, e) => {
+    const label = entryLabel(e);
     await hub.api.deleteBenchEntry(bid, e.id);
     return (same, startPath) => {
       if (same) { live.dropEntry(e.id); removeAct.open.set(false); }
-      toast.success(`Deleted ${e.name}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
+      toast.success(`Deleted ${label}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
       if (same && router.location.path === startPath) router.go(`/benchmarks/${bid}`, { replace: true });
     };
   });
@@ -153,8 +154,8 @@ export default function BenchEntryPage() {
     const l = loop.get();
     return [
       { id: 'bench-entry-board', label: 'Back to the leaderboard', icon: ArrowLeft, run: () => router.go(`/benchmarks/${id.peek()}`) },
-      ...(l && !l.why ? [{ id: 'bench-entry-loop', label: `Start a loop with ${e.name} as teacher`, icon: RotateCcw, run: l.start }] : []),
-      ...(isEntryActive(e) && e.status !== 'stopping' ? [{ id: 'bench-entry-stop', label: `Stop entry ${e.name}`, icon: Square, run: () => stopAct.open.set(true) }] : []),
+      ...(l && !l.why ? [{ id: 'bench-entry-loop', label: `Start a loop with ${entryLabel(e)} as teacher`, icon: RotateCcw, run: l.start }] : []),
+      ...(isEntryActive(e) && e.status !== 'stopping' ? [{ id: 'bench-entry-stop', label: `Stop entry ${entryLabel(e)}`, icon: Square, run: () => stopAct.open.set(true) }] : []),
     ];
   });
 
@@ -203,7 +204,7 @@ export default function BenchEntryPage() {
           ) : (
             <>
               <Page
-                title={en().name} inlineActions
+                title={entryLabel(en())} inlineActions
                 sub={() => (
                   <Meta>
                     <span><StatusBadge plain state={entryStatus(en())} /></span>
@@ -275,8 +276,8 @@ export default function BenchEntryPage() {
                 )}
               </Page>
               <NewLoopDialog bind:open={loopOpen} bench={b()} models={models.data} datasets={datasets.data} jobs={jobs.data} entries={live.entries} teacher={model.get()?.id ?? null} onstarted={loopStarted} />
-              <ConfirmDialog open={stopAct.open.get()} busy={stopAct.busy.get()} status={stopAct.status} title={`Stop ${en().name}?`} description="It ends what is in flight. A stopped entry has no score: what it ran so far is not kept." cancelLabel="Keep running" confirmLabel="Stop entry" icon={Square} onClose={() => stopAct.open.set(false)} onConfirm={stop} />
-              <ConfirmDialog open={removeAct.open.get()} busy={removeAct.busy.get()} status={removeAct.status} title={`Delete ${en().name}?`} description="Removes the entry and its result from the leaderboard. The model, its files and the benchmark's images are not touched." confirmLabel="Delete entry" icon={Trash} onClose={() => removeAct.open.set(false)} onConfirm={remove} />
+              <ConfirmDialog open={stopAct.open.get()} busy={stopAct.busy.get()} status={stopAct.status} title={`Stop ${entryLabel(en())}?`} description="It ends what is in flight. A stopped entry has no score: what it ran so far is not kept." cancelLabel="Keep running" confirmLabel="Stop entry" icon={Square} onClose={() => stopAct.open.set(false)} onConfirm={stop} />
+              <ConfirmDialog open={removeAct.open.get()} busy={removeAct.busy.get()} status={removeAct.status} title={`Delete ${entryLabel(en())}?`} description="Removes the entry and its result from the leaderboard. The model, its files and the benchmark's images are not touched." confirmLabel="Delete entry" icon={Trash} onClose={() => removeAct.open.set(false)} onConfirm={remove} />
             </>
           )}
         </>

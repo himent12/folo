@@ -295,7 +295,9 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
    validates external prediction files off the UI thread in a Web Worker, transferring bounded upload parts on demand
    so large files stay responsive, falling back to UI-thread parsing when a worker is unavailable or its transport
    fails). A queued entry is waiting to start. For a model, the speed result shows which device ran it.
-   The **leaderboard** ranks entries by total score out of 100. Both apps show each of the five axes on
+   The **leaderboard** ranks entries by total score out of 100. When names repeat, Studio shows the
+   entry ID with each matching row and uses it in selection controls and stop or delete confirmations.
+   Both apps show each of the five axes on
    a scale of 0 to 1. The interval belongs to mAP50–95. On phones, Studio shows mAP50–95 and its 95% interval
    below each scored entry when available. Desktop puts them together in a column. Focus the information
    button by **Leaderboard** to read the axis names. An overlap warns you to take small accuracy differences
