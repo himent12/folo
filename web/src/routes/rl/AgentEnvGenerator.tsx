@@ -39,6 +39,7 @@ const SPREAD_OPTIONS: { value: DifficultySpread; label: string }[] = [
 
 export default function AgentEnvGenerator(props: {
   baseModel: RlBaseModel | null;
+  isActiveBase: (id: string) => boolean;
   selectedIds: readonly string[];
   agents: readonly LabelAgent[] | undefined;
   agentsError: unknown;
@@ -98,7 +99,8 @@ export default function AgentEnvGenerator(props: {
     const req = choice.request(), base = props.baseModel, n = parsedCount.peek();
     if (!req || !base || n === null || busy.peek()) return;
     const form = revision, epoch = hub.epoch, selection = props.selectedIds;
-    const current = () => form === revision && epoch === hub.epoch;
+    // Registration or navigation can change the live selection before the cleanup effect runs.
+    const current = () => form === revision && epoch === hub.epoch && props.isActiveBase(base.id);
     busy.set(true);
     genErr.set(null);
     try {

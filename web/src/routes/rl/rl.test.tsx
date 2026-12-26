@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RlEventHandlers } from '$lib/api/client';
 import { MockApi } from '$lib/api/mock';
-import { RL_FEATURE, type RlRun, type RlRunIteration, type RlRunMetrics } from '$lib/api/types';
+import { RL_FEATURE, type GenerateRlEnvsResponse, type RlBaseModel, type RlRun, type RlRunIteration, type RlRunMetrics } from '$lib/api/types';
 import { toast } from '$lib/ui/toast';
 import Model from '../Model';
 import Rl from '../Rl';
@@ -179,6 +179,32 @@ describe('FOLO Studio RL (#/rl)', () => {
       expect(launch.mock.calls[0]![0].env_ids).toEqual(['rlenv_seed_occl']);
     },
   );
+
+  it('keeps the launch selection when checkpoint registration and generation finish in the same turn', async () => {
+    const api = new MockApi('normal', 0);
+    const register = api.registerRlBaseModel.bind(api), generate = api.generateRlEnvs.bind(api);
+    const checkpoint = deferred<RlBaseModel>(), batch = deferred<GenerateRlEnvsResponse>();
+    const registration = vi.spyOn(api, 'registerRlBaseModel').mockReturnValueOnce(checkpoint.promise);
+    const generation = vi.spyOn(api, 'generateRlEnvs').mockReturnValueOnce(batch.promise);
+    const launch = vi.spyOn(api, 'createRlRun');
+    const target = await openRl(api, 'base models ready');
+    click(await until(() => q<HTMLButtonElement>('[data-rl-env-id="builtin_arena_chase"] [role="checkbox"]', target), 'arena ready'));
+    click(btn(target, 'Generate 4 environments'));
+    click(btn(target, 'Register .folo checkpoint'));
+    typeIn(q<HTMLInputElement>('#rl-reg-path', target)!, 'replacement.folo');
+    click(btn(target, 'Register checkpoint'));
+
+    const suite = await generate(generation.mock.calls[0]![0]);
+    const model = await register(registration.mock.calls[0]![0]);
+    // Queue both continuations before registration can schedule the form's cleanup.
+    checkpoint.resolve(model);
+    batch.resolve(suite);
+    await until(() => q(`[data-base-model="${model.id}"][aria-checked="true"]`, target), 'registered checkpoint selected');
+    await until(() => q(`[data-rl-env-id="${suite.envs[0]!.id}"]`, target), 'old batch in gallery');
+    click(btn(target, 'Start RL training'));
+    expect(launch.mock.calls[0]![0]).toMatchObject({ base_model_id: model.id, env_ids: ['builtin_arena_chase'] });
+    expect(toast.items.some((t) => String(t.detail).includes('Selected automatically'))).toBe(false);
+  });
 
   it('ignores a late failure while generating for a newly selected model', async () => {
     const api = new MockApi('normal', 0);

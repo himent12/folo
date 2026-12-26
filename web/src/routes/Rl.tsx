@@ -176,6 +176,7 @@ export default function Rl() {
                 />
                 <AgentEnvGenerator
                   baseModel={selectedBase.get()}
+                  isActiveBase={(id) => tab.peek() === 'studio' && selectedBaseId.peek() === id}
                   selectedIds={selectedEnvIds.get()}
                   agents={agents.data}
                   agentsError={agents.error}
