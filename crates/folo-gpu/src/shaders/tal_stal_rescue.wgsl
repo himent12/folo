@@ -17,6 +17,7 @@ var<workgroup> SD: array<f32, 256>;
 var<workgroup> SA: array<u32, 256>;
 var<workgroup> SW: array<u32, 256>;
 var<workgroup> CANDS: array<u32, 8>;
+var<workgroup> UFLAG: u32;
 
 fn find_free_slot(gi: u32) -> u32 {
     let base = gi * K;
@@ -76,7 +77,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     if (n_gt == 0u || min_k == 0u) { return; }
 
     let stal_c = stal_nwd_scale(stal_min_px);
-    let probe_k = min(min_k + 6u, na);
+    let probe_k = min(min_k + 6u, min(na, 8u));
     let b_anchor_base = b * na;
     let b_gt_base = b * ng;
 
@@ -123,55 +124,54 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                            bitcast<f32>(META[o + 2u]), bitcast<f32>(META[o + 3u]));
         if (!is_stal_small(gt, stal_min_px)) { continue; }
 
-        let need_probe = (GT_INFO[gi] & 0x7fffffffu) < min_k;
+        if (lid == 0u) {
+            UFLAG = select(0u, 1u, (GT_INFO[gi] & 0x7fffffffu) < min_k);
+        }
+        if (workgroupUniformLoad(&UFLAG) == 0u) { continue; }
         let gcx = 0.5 * (gt.x + gt.z);
         let gcy = 0.5 * (gt.y + gt.w);
 
         var ld: array<f32, 8>;
         var la: array<u32, 8>;
         var llen = 0u;
-        if (need_probe) {
-            for (var a = lid; a < na; a += 256u) {
-                let s_a = bitcast<f32>(META[3u * a + 2u]);
-                let px = bitcast<f32>(META[3u * a]) * s_a;
-                let py = bitcast<f32>(META[3u * a + 1u]) * s_a;
-                let dx = px - gcx;
-                let dy = py - gcy;
-                let d2 = dx * dx + dy * dy;
-                var pos = llen;
-                if (llen < probe_k) {
-                    llen = llen + 1u;
-                } else if (dist_before(d2, a, ld[probe_k - 1u], la[probe_k - 1u])) {
-                    pos = probe_k - 1u;
-                } else {
-                    continue;
-                }
-                while (pos > 0u && dist_before(d2, a, ld[pos - 1u], la[pos - 1u])) {
-                    ld[pos] = ld[pos - 1u];
-                    la[pos] = la[pos - 1u];
-                    pos = pos - 1u;
-                }
-                ld[pos] = d2;
-                la[pos] = a;
+        for (var a = lid; a < na; a += 256u) {
+            let s_a = bitcast<f32>(META[3u * a + 2u]);
+            let px = bitcast<f32>(META[3u * a]) * s_a;
+            let py = bitcast<f32>(META[3u * a + 1u]) * s_a;
+            let dx = px - gcx;
+            let dy = py - gcy;
+            let d2 = dx * dx + dy * dy;
+            var pos = llen;
+            if (llen < probe_k) {
+                llen = llen + 1u;
+            } else if (dist_before(d2, a, ld[probe_k - 1u], la[probe_k - 1u])) {
+                pos = probe_k - 1u;
+            } else {
+                continue;
             }
+            while (pos > 0u && dist_before(d2, a, ld[pos - 1u], la[pos - 1u])) {
+                ld[pos] = ld[pos - 1u];
+                la[pos] = la[pos - 1u];
+                pos = pos - 1u;
+            }
+            ld[pos] = d2;
+            la[pos] = a;
         }
 
         // Merge top-probe_k nearest anchors across the 256-thread workgroup.
         var lhead = 0u;
         for (var r = 0u; r < probe_k; r++) {
-            if (need_probe) {
-                if (lhead < llen) {
-                    SD[lid] = ld[lhead];
-                    SA[lid] = la[lhead];
-                } else {
-                    SD[lid] = bitcast<f32>(0x7f800000u);
-                    SA[lid] = DET_NONE;
-                }
-                SW[lid] = lid;
+            if (lhead < llen) {
+                SD[lid] = ld[lhead];
+                SA[lid] = la[lhead];
+            } else {
+                SD[lid] = 0.0;
+                SA[lid] = DET_NONE;
             }
+            SW[lid] = lid;
             workgroupBarrier();
             for (var step = 128u; step > 0u; step = step >> 1u) {
-                if (need_probe && lid < step) {
+                if (lid < step) {
                     let off = lid + step;
                     if (dist_before(SD[off], SA[off], SD[lid], SA[lid])) {
                         SD[lid] = SD[off];
@@ -181,15 +181,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                 }
                 workgroupBarrier();
             }
-            if (need_probe) {
-                if (lid == 0u) { CANDS[r] = SA[0]; }
-                if (lid == SW[0]) { lhead = lhead + 1u; }
-            }
+            if (lid == 0u) { CANDS[r] = SA[0]; }
+            if (lid == SW[0]) { lhead = lhead + 1u; }
             workgroupBarrier();
         }
 
         // Thread 0 executes exact `fill_from_cands(&cands[0..probe_k], probe_k == na)`.
-        if (need_probe && lid == 0u) {
+        if (lid == 0u) {
             var cur_cnt = GT_INFO[gi] & 0x7fffffffu;
             for (var r = 0u; r < probe_k; r++) {
                 if (cur_cnt >= min_k) { break; }
@@ -240,49 +238,46 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         // Wide fallback across all `na` anchors if still below `min_k` (at most 2 passes).
         if (probe_k < na) {
             for (var wide_iter = 0u; wide_iter < 2u; wide_iter++) {
+                if (lid == 0u) {
+                    let c0 = GT_INFO[gi] & 0x7fffffffu;
+                    UFLAG = select(0u, 1u, c0 < min_k && (wide_iter == 0u || SW[0] != 0u));
+                }
+                if (workgroupUniformLoad(&UFLAG) == 0u) { break; }
                 let w_cnt = GT_INFO[gi] & 0x7fffffffu;
-                let need_wide = w_cnt < min_k && (wide_iter == 0u || SW[0] != 0u);
-                var bd = array<f32, 4>(
-                    bitcast<f32>(0x7f800000u), bitcast<f32>(0x7f800000u),
-                    bitcast<f32>(0x7f800000u), bitcast<f32>(0x7f800000u),
-                );
+                var bd = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
                 var ba_idx = array<u32, 4>(DET_NONE, DET_NONE, DET_NONE, DET_NONE);
-                if (need_wide) {
-                    for (var a = lid; a < na; a += 256u) {
-                        let og = OWN[b_anchor_base + a];
-                        var bucket = 4u;
-                        if (og == DET_NONE) {
-                            bucket = 0u;
-                        } else if (og != g) {
-                            let oi = GT_INFO[b_gt_base + og];
-                            let og_small = (oi & 0x80000000u) != 0u;
-                            let og_cnt = oi & 0x7fffffffu;
-                            if (!og_small && og_cnt > 1u) { bucket = 1u; }
-                            else if (og_small && og_cnt > min_k) { bucket = 2u; }
-                            else if (w_cnt == 0u && og_cnt > 1u) { bucket = 3u; }
-                        }
-                        if (bucket < 4u) {
-                            let s_a = bitcast<f32>(META[3u * a + 2u]);
-                            let px = bitcast<f32>(META[3u * a]) * s_a;
-                            let py = bitcast<f32>(META[3u * a + 1u]) * s_a;
-                            let dx = px - gcx;
-                            let dy = py - gcy;
-                            let d2 = dx * dx + dy * dy;
-                            if (dist_before(d2, a, bd[bucket], ba_idx[bucket])) {
-                                bd[bucket] = d2;
-                                ba_idx[bucket] = a;
-                            }
+                for (var a = lid; a < na; a += 256u) {
+                    let og = OWN[b_anchor_base + a];
+                    var bucket = 4u;
+                    if (og == DET_NONE) {
+                        bucket = 0u;
+                    } else if (og != g) {
+                        let oi = GT_INFO[b_gt_base + og];
+                        let og_small = (oi & 0x80000000u) != 0u;
+                        let og_cnt = oi & 0x7fffffffu;
+                        if (!og_small && og_cnt > 1u) { bucket = 1u; }
+                        else if (og_small && og_cnt > min_k) { bucket = 2u; }
+                        else if (w_cnt == 0u && og_cnt > 1u) { bucket = 3u; }
+                    }
+                    if (bucket < 4u) {
+                        let s_a = bitcast<f32>(META[3u * a + 2u]);
+                        let px = bitcast<f32>(META[3u * a]) * s_a;
+                        let py = bitcast<f32>(META[3u * a + 1u]) * s_a;
+                        let dx = px - gcx;
+                        let dy = py - gcy;
+                        let d2 = dx * dx + dy * dy;
+                        if (dist_before(d2, a, bd[bucket], ba_idx[bucket])) {
+                            bd[bucket] = d2;
+                            ba_idx[bucket] = a;
                         }
                     }
                 }
                 for (var bk = 0u; bk < 4u; bk++) {
-                    if (need_wide) {
-                        SD[lid] = bd[bk];
-                        SA[lid] = ba_idx[bk];
-                    }
+                    SD[lid] = bd[bk];
+                    SA[lid] = ba_idx[bk];
                     workgroupBarrier();
                     for (var step = 128u; step > 0u; step = step >> 1u) {
-                        if (need_wide && lid < step) {
+                        if (lid < step) {
                             let off = lid + step;
                             if (dist_before(SD[off], SA[off], SD[lid], SA[lid])) {
                                 SD[lid] = SD[off];
@@ -291,31 +286,26 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                         }
                         workgroupBarrier();
                     }
-                    if (need_wide && lid == 0u) { CANDS[bk] = SA[0]; }
+                    if (lid == 0u) { CANDS[bk] = SA[0]; }
                     workgroupBarrier();
                 }
                 if (lid == 0u) {
-                    if (need_wide) {
-                        var pick_a = DET_NONE;
-                        var is_free = false;
-                        if (CANDS[0] != DET_NONE) { pick_a = CANDS[0]; is_free = true; }
-                        else if (CANDS[1] != DET_NONE) { pick_a = CANDS[1]; }
-                        else if (CANDS[2] != DET_NONE) { pick_a = CANDS[2]; }
-                        else if (w_cnt == 0u && CANDS[3] != DET_NONE) { pick_a = CANDS[3]; }
-                        if (pick_a != DET_NONE) {
-                            if (is_free) {
-                                assign_free(b_anchor_base, ba, gi, g, pick_a, gt, stal_c);
-                            } else {
-                                steal_anchor(b_anchor_base, b_gt_base, ba, gi, g, pick_a, gt, stal_c);
-                            }
+                    var pick_a = DET_NONE;
+                    var is_free = false;
+                    if (CANDS[0] != DET_NONE) { pick_a = CANDS[0]; is_free = true; }
+                    else if (CANDS[1] != DET_NONE) { pick_a = CANDS[1]; }
+                    else if (CANDS[2] != DET_NONE) { pick_a = CANDS[2]; }
+                    else if (w_cnt == 0u && CANDS[3] != DET_NONE) { pick_a = CANDS[3]; }
+                    if (pick_a != DET_NONE) {
+                        if (is_free) {
+                            assign_free(b_anchor_base, ba, gi, g, pick_a, gt, stal_c);
+                        } else {
+                            steal_anchor(b_anchor_base, b_gt_base, ba, gi, g, pick_a, gt, stal_c);
                         }
-                        SW[0] = select(0u, 1u, pick_a != DET_NONE);
-                    } else {
-                        SW[0] = 0u;
                     }
+                    SW[0] = select(0u, 1u, pick_a != DET_NONE);
                 }
                 storageBarrier();
-                workgroupBarrier();
             }
         }
     }
@@ -326,15 +316,16 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         let s = b_gt_base * K + local_s;
         if (SLOT[2u * s + 1u] == 1u) {
             let gi = b_gt_base + local_s / K;
-            var t = bitcast<f32>(SLOT[2u * s]);
+            var t_bits = SLOT[2u * s];
 // @if HAS_WEIGHTS
-            t = t * bitcast<f32>(META[pu(8u) + gi]);
-            SLOT[2u * s] = bitcast<u32>(t);
+            let t = bitcast<f32>(t_bits) * bitcast<f32>(META[pu(8u) + gi]);
+            t_bits = bitcast<u32>(t);
+            SLOT[2u * s] = t_bits;
 // @endif
             let a = PICK[3u * s];
             let cell = b_anchor_base + a;
             DENSE[cell] = META[gt_label_off + gi] + 1u;
-            DENSE[ba + cell] = bitcast<u32>(t);
+            DENSE[ba + cell] = t_bits;
         }
     }
 }

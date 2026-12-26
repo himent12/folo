@@ -503,6 +503,9 @@ fn cls_loss_params(p: Params, d: &DetectDesc) -> Result<Params> {
     Ok(p.uz(d.b * d.a)?.f(d.mal_gamma).u(d.cls_loss_kind).f(d.cls_param0).f(d.cls_param1))
 }
 
+/// Workgroup storage (bytes) used by `tal_stal_rescue` (`SD`, `SA`, `SW`, `CANDS[8]`, `UFLAG`).
+pub const STAL_RESCUE_WORKGROUP_STORAGE: usize = (256 * 3 + 8 + 1) * 4;
+
 /// The assigner: decode, top-k per gt, conflict resolution, soft targets, and optional STAL rescue.
 /// `own`, `dense` and `misc` must be zeroed by the caller; `gt_info` (`B · G` u32) is required when
 /// `d.stal_min_px > 0.0 && d.slots() > 0`.
@@ -567,6 +570,12 @@ pub fn assign(
     let k = ctx.kernel(&TARGETS, tspec)?;
     ctx.dispatch(&k, &[pick, own, meta, slot, dense], &p, [d.g as u32, d.b as u32, 1])?;
     if has_stal {
+        if (ctx.caps().max_workgroup_storage as usize) < STAL_RESCUE_WORKGROUP_STORAGE {
+            return Err(shape_err(format!(
+                "detect: tal_stal_rescue requires {STAL_RESCUE_WORKGROUP_STORAGE} bytes of workgroup memory, device has {}",
+                ctx.caps().max_workgroup_storage
+            )));
+        }
         let gt_info = gt_info.ok_or_else(|| shape_err("detect: stal_min_px > 0 requires gt_info buffer"))?;
         check_buf(gt_info, d.b * d.g, DType::F32, "tal_stal_rescue gt_info")?;
         let mut rspec = Spec::new().u32("K", d.k as u32);
@@ -944,8 +953,14 @@ mod tests {
         );
         let res_plain = gen_stal_rescue(&Spec::new().u32("K", 10));
         let res_w = gen_stal_rescue(&Spec::new().u32("K", 10).bool("HAS_WEIGHTS", true));
-        assert!(!res_plain.contains("// @if") && !res_plain.contains("pu(8u)"));
+        assert!(
+            !res_plain.contains("// @if")
+                && !res_plain.contains("pu(8u)")
+                && res_plain.contains("workgroupUniformLoad(&UFLAG)")
+                && !res_plain.contains("bitcast<f32>(0x7f800000u)")
+        );
         assert!(!res_w.contains("// @if") && res_w.contains("META[pu(8u) + gi]"));
+        assert!(!topk_stal.contains("var nd0 = bitcast<f32>(0x7f800000u)"));
         let stal_desc = DetectDesc { stal_min_px: 16.0, ..desc(10) };
         assert_eq!(stal_desc.stal_min_matches(), 2);
         assert_eq!(DetectDesc { k2: 1, ..stal_desc }.stal_min_matches(), 1);

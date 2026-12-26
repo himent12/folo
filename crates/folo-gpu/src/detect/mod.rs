@@ -14,7 +14,9 @@ use crate::context::GpuContext;
 use crate::kernels::detect::{self as k, DetectDesc};
 use crate::pool::GpuBuffer;
 
-pub use crate::kernels::detect::{CANDIDATE_RECORD_WORDS, MAX_REG_MAX, MAX_TOPK, candidate_region_words};
+pub use crate::kernels::detect::{
+    CANDIDATE_RECORD_WORDS, MAX_REG_MAX, MAX_TOPK, STAL_RESCUE_WORKGROUP_STORAGE, candidate_region_words,
+};
 pub use aux_loss::{go_lsd_loss, iou_quality_loss};
 
 /// Assigner settings (folo-vision's `TalConfig`).

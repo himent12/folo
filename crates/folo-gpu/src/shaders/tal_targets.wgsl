@@ -59,21 +59,64 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             let mm_bits = MM[0];
             let mm = bitcast<f32>(mm_bits);
             let um = UM[0];
-            var t = 0.0;
-            if (pu(5u) != 0u) { t = select(0.0, (m / mm) * um, mm > 0.0); }
-            else { t = m * um / (mm + pf(4u)); }
-            t_bits = bitcast<u32>(t);
-            if (t == 0.0 && m_bits != 0u && um > 0.0) {
-                let m_sp = norm_f32_bits(m_bits);
-                let mm_sp = norm_f32_bits(mm_bits);
-                let um_sp = norm_f32(um);
-                if (pu(5u) != 0u) {
-                    if (mm_bits != 0u) { t_bits = pack_pos_f32_bits(mul_split(div_split(m_sp, mm_sp), um_sp)); }
+            let eps_f = pf(4u);
+            let eps_free = pu(5u) != 0u;
+            let finite_in = m_bits < 0x7f800000u && mm_bits < 0x7f800000u && is_finite_f(um);
+            if (!finite_in) {
+                var t = 0.0;
+                if (eps_free) { t = select(0.0, (m / mm) * um, mm > 0.0); }
+                else { t = m * um / (mm + eps_f); }
+                t_bits = bitcast<u32>(t);
+            } else if (m_bits != 0u && um > 0.0) {
+                var use_split = false;
+                if (eps_free) {
+                    if (mm_bits != 0u) {
+                        if (m_bits < 0x00800000u || mm_bits < 0x00800000u || mm_bits >= 0x7e800000u) {
+                            use_split = true;
+                        } else {
+                            let t = (m / mm) * um;
+                            t_bits = bitcast<u32>(t);
+                            if (t == 0.0 || !is_finite_f(t)) { use_split = true; }
+                        }
+                    }
                 } else {
-                    let prod_bits = pack_pos_f32_bits(mul_split(m_sp, um_sp));
-                    if (prod_bits != 0u) {
-                        let denom_sp = add_split(mm_sp, norm_f32(pf(4u)));
-                        t_bits = pack_pos_f32_bits(div_split(norm_f32_bits(prod_bits), denom_sp));
+                    let denom = mm + eps_f;
+                    let denom_bits = bitcast<u32>(denom);
+                    if (m_bits < 0x00800000u
+                        || (mm_bits < 0x00800000u && eps_f == 0.0)
+                        || denom_bits < 0x00800000u
+                        || denom_bits >= 0x7e800000u)
+                    {
+                        use_split = true;
+                    } else {
+                        let t = m * um / denom;
+                        t_bits = bitcast<u32>(t);
+                        if (t == 0.0 || !is_finite_f(t)) { use_split = true; }
+                    }
+                }
+                if (use_split) {
+                    let m_sp = norm_f32_bits(m_bits);
+                    let mm_sp = norm_f32_bits(mm_bits);
+                    let um_sp = norm_f32(um);
+                    if (eps_free) {
+                        let ratio_bits = pack_pos_f32_bits(div_split(m_sp, mm_sp));
+                        if (ratio_bits != 0u) {
+                            t_bits = pack_pos_f32_bits(mul_split(norm_f32_bits(ratio_bits), um_sp));
+                        } else {
+                            t_bits = 0u;
+                        }
+                    } else {
+                        let prod_bits = pack_pos_f32_bits(mul_split(m_sp, um_sp));
+                        if (prod_bits != 0u) {
+                            let denom_bits = pack_pos_f32_bits(add_split(mm_sp, norm_f32(eps_f)));
+                            if (denom_bits != 0u) {
+                                t_bits = pack_pos_f32_bits(div_split(norm_f32_bits(prod_bits), norm_f32_bits(denom_bits)));
+                            } else {
+                                t_bits = 0u;
+                            }
+                        } else {
+                            t_bits = 0u;
+                        }
                     }
                 }
             }

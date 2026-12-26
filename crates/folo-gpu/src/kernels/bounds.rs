@@ -106,6 +106,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && u("K2", 0) <= MAX_TOPK
                 && matches!(spec.get("HAS_WEIGHTS"), None | Some(SpecVal::Bool(_)))
                 && matches!(spec.get("HAS_STAL"), None | Some(SpecVal::Bool(_)))
+                && !(spec.get_bool("HAS_STAL") && spec.get_bool("HAS_WEIGHTS"))
         }
         "tal_stal_rescue" => {
             (1..=MAX_TOPK).contains(&u("K", 0))
@@ -776,6 +777,7 @@ mod tests {
             ("tal_targets", sp!(K = 10, K2 = 65536)),
             ("tal_targets", sp!(K = 10, HAS_WEIGHTS = 1)),
             ("tal_targets", sp!(K = 10, HAS_STAL = 1)),
+            ("tal_targets", sp!(K = 10, K2 = 0, HAS_STAL = true, HAS_WEIGHTS = true)),
             ("tal_stal_rescue", sp!(K = 0)),
             ("tal_stal_rescue", sp!(K = 65)),
             ("tal_stal_rescue", sp!(K = 10, HAS_WEIGHTS = 1)),

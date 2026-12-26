@@ -365,3 +365,137 @@ fn gpu_stal_edge_cases_wide_fallback_stealing_zero_score_lift_and_degenerate_gts
         assert!(folo_gpu::detect::assign(&bd3, &cd3, &at3, &gts3, r, &tal).is_err(), "{bad_stal}");
     }
 }
+
+#[test]
+fn gpu_stal_subnormal_rounding_subnormal_divisor_and_extreme_exponents_match_host() {
+    let (dev, _lock) = gpu!();
+    let r = 4usize;
+
+    // 1. Exact intermediate f32 rounding boundary (Greptile P1) + subnormal divisor (Neon B1):
+    //    `beta = 6, u ≈ 3.0e-8, sqrt(score) ≈ 0.8, eps_free = true`:
+    //    `u^6 ≈ 7.29e-46` rounds UP in IEEE-754 f32 to `2^-149`; `0.8 * 2^-149 ≈ 1.12e-45` rounds
+    //    UP again to `m = 2^-149` (whereas unrounded `0.8 * 7.29e-46 ≈ 5.83e-46` rounds to `0` and
+    //    would falsely trigger STAL lift to `0.1`). Then `mm = 2^-149` is a subnormal divisor, so
+    //    `tal_targets` must use the exponent-split path to produce `t = (m / mm) * u ≈ 3.0e-8`.
+    let anc_sub = Anchors { points: vec![[224.0, 4.0]], strides: vec![1.0], ..Default::default() };
+    let bx_sub = Tensor::zeros([1, 4 * r, 1]);
+    // sigmoid(ln(16/9)) = 0.64 -> sqrt(0.64) = 0.8
+    let cls_sub = Tensor::full([1, 2, 1], (16.0f32 / 9.0).ln());
+    // dist = -ln(3e-8) * 12.8 = 221.72245 -> pd center (224, 4), gt center (2.27755, 4), 3x3 boxes.
+    let tgts_sub = vec![ImageTargets {
+        boxes: vec![Xyxy::new(0.77755, 2.5, 3.77755, 5.5)],
+        labels: vec![0],
+        weights: None,
+    }];
+    let cfg_sub = LossConfig {
+        reg_max: r,
+        tal: TalConfig {
+            topk: 1,
+            alpha: 0.5,
+            beta: 6.0,
+            eps: 0.0,
+            eps_free: true,
+            min_box_size: 0.0,
+            stal_min_px: 16.0,
+            ..TalConfig::default()
+        },
+        ..LossConfig::default()
+    };
+    let got_sub =
+        assign_batch_device(&on_dev(&bx_sub, dev), &on_dev(&cls_sub, dev), &anc_sub, &tgts_sub, &cfg_sub)
+            .unwrap();
+    let want_sub = assign_batch(&bx_sub, &cls_sub, &anc_sub, &tgts_sub, &cfg_sub).unwrap();
+    assert_same_assignment(&got_sub, &want_sub);
+    assert_eq!(got_sub.num_fg(), 1);
+    assert!(
+        got_sub.score[0] > 1e-8 && got_sub.score[0] < 1e-6,
+        "expected unlifted t ≈ 3e-8, got {}",
+        got_sub.score[0]
+    );
+    check_parity(
+        dev,
+        &anc_sub,
+        (&bx_sub, &cls_sub),
+        &tgts_sub,
+        &cfg_sub,
+        MATH_OPTS,
+        "stal_subnormal_epsfree",
+    );
+
+    // 2. Non-eps-free with `eps = 0.0` and subnormal `mm` (`m * um` also subnormal -> `t = um`):
+    //    `dist = 180.0` -> `u = exp(-180/12.8) ≈ 7.79e-7` -> `u^6 ≈ 2.23e-37` (normal), with
+    //    `score = sigmoid(-12) ≈ 6.14e-6` -> `sqrt(score) ≈ 2.48e-3` -> `m ≈ 5.5e-40` (subnormal),
+    //    and `m * u` underflows to 0 -> lifted to 0.1; plus a larger `u ≈ 3.5e-7` (`m` subnormal,
+    //    `um` normal) and a second case where `m = mm ≈ 1e-40` with `um ≈ 0.5` via `alpha = 6.0, beta = 1.0`.
+    let cfg_eps0_sub = LossConfig {
+        reg_max: r,
+        tal: TalConfig {
+            topk: 1,
+            alpha: 10.0,
+            beta: 1.0,
+            eps: 0.0,
+            eps_free: false,
+            min_box_size: 0.0,
+            stal_min_px: 16.0,
+            ..TalConfig::default()
+        },
+        ..LossConfig::default()
+    };
+    // Anchor close enough that u ≈ 0.5, while sigmoid(-9.2)^10 ≈ 1.0e-40 (subnormal mm with eps=0!).
+    let anc_eps0 = Anchors { points: vec![[12.0, 4.0]], strides: vec![1.0], ..Default::default() };
+    let cls_eps0 = Tensor::full([1, 2, 1], -9.2);
+    let tgts_eps0 =
+        vec![ImageTargets { boxes: vec![Xyxy::new(1.6, 2.5, 4.6, 5.5)], labels: vec![0], weights: None }];
+    let got_eps0 = assign_batch_device(
+        &on_dev(&bx_sub, dev),
+        &on_dev(&cls_eps0, dev),
+        &anc_eps0,
+        &tgts_eps0,
+        &cfg_eps0_sub,
+    )
+    .unwrap();
+    let want_eps0 = assign_batch(&bx_sub, &cls_eps0, &anc_eps0, &tgts_eps0, &cfg_eps0_sub).unwrap();
+    assert_same_assignment(&got_eps0, &want_eps0);
+    assert!(got_eps0.score[0].is_finite() && got_eps0.score[0] > 0.3 && got_eps0.score[0] < 0.7);
+
+    // 3. `alpha = 0.0` with `score = 0.0` (`cls = -100`) and tiny `u^beta` (subnormal `m = 2^-149`),
+    //    plus large non-integer `beta = 200.5` exercising `pow_gen_split` without `pow(m, y)` overflow.
+    let cls_zero = Tensor::full([1, 2, 1], -100.0);
+    let cfg_a0 =
+        LossConfig { reg_max: r, tal: TalConfig { alpha: 0.0, ..cfg_sub.tal }, ..LossConfig::default() };
+    let got_a0 =
+        assign_batch_device(&on_dev(&bx_sub, dev), &on_dev(&cls_zero, dev), &anc_sub, &tgts_sub, &cfg_a0)
+            .unwrap();
+    let want_a0 = assign_batch(&bx_sub, &cls_zero, &anc_sub, &tgts_sub, &cfg_a0).unwrap();
+    assert_same_assignment(&got_a0, &want_a0);
+    assert!(got_a0.score[0] > 1e-8 && got_a0.score[0] < 1e-6);
+
+    let cfg_big_beta = LossConfig {
+        reg_max: r,
+        tal: TalConfig {
+            topk: 1,
+            alpha: 0.5,
+            beta: 200.5,
+            eps: 1e-9,
+            eps_free: true,
+            min_box_size: 0.0,
+            stal_min_px: 16.0,
+            ..TalConfig::default()
+        },
+        ..LossConfig::default()
+    };
+    // u = exp(-5.7 / 12.8) ≈ 0.6406 -> 0.6406^200.5 ≈ 1.4e-39 (subnormal); mantissa 1.28^200.5 would
+    // overflow `pow(x.x, y)` in naive split pow, so `log_ge1`-based `pow_gen_split` is required.
+    let anc_bb = Anchors { points: vec![[8.8, 4.0]], strides: vec![1.0], ..Default::default() };
+    let got_bb = assign_batch_device(
+        &on_dev(&bx_sub, dev),
+        &on_dev(&cls_sub, dev),
+        &anc_bb,
+        &tgts_eps0,
+        &cfg_big_beta,
+    )
+    .unwrap();
+    let want_bb = assign_batch(&bx_sub, &cls_sub, &anc_bb, &tgts_eps0, &cfg_big_beta).unwrap();
+    assert_same_assignment(&got_bb, &want_bb);
+    assert!(got_bb.score[0].is_finite() && got_bb.score[0] > 0.5);
+}

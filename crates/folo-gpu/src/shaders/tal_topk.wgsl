@@ -47,15 +47,34 @@ fn pow_beta(x: f32) -> f32 {
 
 // @if HAS_STAL
 fn eval_m_bits(score: f32, u: f32) -> u32 {
-    let m = pow_alpha(score) * pow_beta(u);
-    if (m > 0.0 || !(score > 0.0 && u > 0.0)) { return bitcast<u32>(m); }
-    let s_sp = norm_f32(score);
-    let sa = select(pow_gen_split(s_sp, pf(8u)), sqrt_split(s_sp), ALPHA_SQRT);
-    let u_sp = norm_f32(u);
-    var ub: vec2<f32>;
-    if (BETA_INT == 0u) { ub = pow_gen_split(u_sp, pf(9u)); }
-    else { ub = pow_int_split(u_sp, BETA_INT); }
-    return pack_pos_f32_bits(mul_split(sa, ub));
+    let pa = pow_alpha(score);
+    let pb = pow_beta(u);
+    let m = pa * pb;
+    if (m > 0.0 || !is_finite_f(m)) { return bitcast<u32>(m); }
+    let a_exp = pf(8u);
+    let b_exp = pf(9u);
+    if ((score <= 0.0 && (ALPHA_SQRT || a_exp > 0.0))
+        || (u <= 0.0 && (BETA_INT > 0u || b_exp > 0.0)))
+    {
+        return 0u;
+    }
+    var sa_bits = bitcast<u32>(pa);
+    if (sa_bits == 0u && score > 0.0) {
+        let s_sp = norm_f32(score);
+        let sa_sp = select(pow_gen_split(s_sp, a_exp), sqrt_split(s_sp), ALPHA_SQRT);
+        sa_bits = pack_pos_f32_bits(sa_sp);
+    }
+    if (sa_bits == 0u) { return 0u; }
+    var ub_bits = bitcast<u32>(pb);
+    if (ub_bits == 0u && u > 0.0) {
+        let u_sp = norm_f32(u);
+        var ub_sp: vec2<f32>;
+        if (BETA_INT == 0u) { ub_sp = pow_gen_split(u_sp, b_exp); }
+        else { ub_sp = pow_int_split(u_sp, BETA_INT); }
+        ub_bits = pack_pos_f32_bits(ub_sp);
+    }
+    if (ub_bits == 0u) { return 0u; }
+    return pack_pos_f32_bits(mul_split(norm_f32_bits(sa_bits), norm_f32_bits(ub_bits)));
 }
 // @endif
 
@@ -93,9 +112,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     let stal_c = select(0.0, stal_nwd_scale(stal_min_px), real && is_stal_small(gt, stal_min_px));
     let gcx = 0.5 * (gt.x + gt.z);
     let gcy = 0.5 * (gt.y + gt.w);
-    var nd0 = bitcast<f32>(0x7f800000u);
+    var nd0 = 0.0;
     var na0 = DET_NONE;
-    var nd1 = bitcast<f32>(0x7f800000u);
+    var nd1 = 0.0;
     var na1 = DET_NONE;
 // @endif
     if (real) {

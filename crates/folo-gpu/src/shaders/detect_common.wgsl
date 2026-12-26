@@ -192,12 +192,12 @@ fn norm_f32(x: f32) -> vec2<f32> { return norm_f32_bits(bitcast<u32>(x)); }
 fn pack_pos_f32_bits(a: vec2<f32>) -> u32 {
     if (!(a.x > 0.0)) { return 0u; }
     if (!is_finite_f(a.x)) { return bitcast<u32>(a.x); }
+    if (a.y < -150.0) { return 0u; }
+    if (a.y > 127.0) { return 0x7f800000u; }
     let e = i32(a.y);
     if (e >= -126) {
-        if (e > 127) { return 0x7f800000u; }
         return (u32(e + 127) << 23u) | (bitcast<u32>(a.x) & 0x007fffffu);
     }
-    if (e < -150) { return 0u; }
     let sig = 0x00800000u | (bitcast<u32>(a.x) & 0x007fffffu);
     let shift = u32(-126 - e);
     let q = sig >> shift;
@@ -231,9 +231,11 @@ fn pow_int_split(base_in: vec2<f32>, e_in: u32) -> vec2<f32> {
 fn pow_gen_split(x: vec2<f32>, y: f32) -> vec2<f32> {
     if (y == 0.0) { return vec2<f32>(1.0, 0.0); }
     if (!(x.x > 0.0)) { return vec2<f32>(0.0); }
-    let ey = x.y * y;
+    let ey = (x.y + log_ge1(x.x) * 1.442695041) * y;
+    if (!is_finite_f(ey) || ey < -160.0) { return vec2<f32>(0.0); }
+    if (ey > 160.0) { return vec2<f32>(1.0, 160.0); }
     let k = floor(ey);
-    let v = pow(x.x, y) * fexp((ey - k) * 0.6931471805599453);
+    let v = fexp((ey - k) * 0.6931471805599453);
     let n = norm_f32(v);
     return vec2<f32>(n.x, n.y + k);
 }
