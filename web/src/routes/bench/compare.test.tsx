@@ -398,6 +398,39 @@ describe('Export, Markdown/CSV, and a11y', () => {
     vi.spyOn(hub.api, 'benchEntries').mockImplementation(async (id, s) => (await origEntries(id, s)).map((e) => (e.id === 'be_f102' ? { ...e, name: 'fasteners-s-v1', map50_95: 0.3, ci95: [0.25, 0.35] as [number, number] } : e)));
     await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f102', 18);
     expect((q('.verdict', env.target)?.textContent?.match(/fasteners-s-v1 · score /g) ?? []).length).toBe(2);
+
+    // Add entry… picker, addEntry announcement, pending note, noRobust/noCal notes, and failedResult disambiguate duplicates
+    env.resetSubcase();
+    stubRouterGo();
+    const realEntries2 = hub.api.benchEntries.bind(hub.api), realResult2 = hub.api.benchResult.bind(hub.api);
+    vi.spyOn(hub.api, 'benchEntries').mockImplementation(async (id, s) =>
+      (await realEntries2(id, s)).map((e) => (e.id === 'be_f108' ? { ...e, name: 'fasteners-s-v1' } : e)),
+    );
+    await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f102,be_f103,be_f108', 20);
+    const addOpts = [...q<HTMLSelectElement>('select[aria-label="Add an entry to the comparison"]', env.target).options].map((o) => o.textContent);
+    expect(addOpts.some((t) => t?.startsWith('fasteners-s-v1 · be_f100 · score '))).toBe(true);
+    expect(addOpts.some((t) => t?.startsWith('fasteners-s-v1 · be_f101 · score '))).toBe(true);
+    expect(q('[data-pending-entries]', env.target)?.textContent).toContain('Waiting for fasteners-s-v1 · be_f108 to finish');
+
+    await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f102', 20);
+    pickOption(q<HTMLSelectElement>('select[aria-label="Add an entry to the comparison"]', env.target), 'be_f100');
+    expect(q('.sr-only[role="status"]', env.target)?.textContent).toMatch(/Added fasteners-s-v1 · earlier version .* to comparison\./);
+
+    vi.spyOn(hub.api, 'benchResult').mockImplementation(async (b, eid, s) => {
+      const r = await realResult2(b, eid, s);
+      return eid === 'be_f100' ? { ...r, robustness: null, calibration: null } : r;
+    });
+    await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f100', 20);
+    const notes = qa('p.note', env.target).map((p) => p.textContent ?? '');
+    expect(notes.some((t) => /fasteners-s-v1 · earlier version .* ran no conditions/.test(t))).toBe(true);
+    expect(notes.some((t) => /fasteners-s-v1 · earlier version .*: .*, not measured\./.test(t))).toBe(true);
+
+    vi.spyOn(hub.api, 'benchResult').mockImplementation(async (b, eid, s) => {
+      if (eid === 'be_f100') throw new ApiError(500, 'internal', 'boom');
+      return realResult2(b, eid, s);
+    });
+    await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f100', 20);
+    expect(env.target.textContent).toMatch(/Could not load the result of fasteners-s-v1 · earlier version/);
   });
 
   it('shows unscored intervals without treating single-point AP as a comparable result', async () => {

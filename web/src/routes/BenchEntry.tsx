@@ -77,7 +77,7 @@ function JumpNav(props: { sections: { id: string; label: string }[]; label: stri
 export default function BenchEntryPage() {
   const clock = tickingNow(), phone = new MediaQuery(media.phone, false);
   const id = computed(() => router.route.params.id ?? ''), entryId = computed(() => router.route.params.entryId ?? '');
-  const { live, entryLabel, unsupported, whenBench } = useBenchLive(() => id.get());
+  const { live, entryLabel, isDuplicate, unsupported, whenBench } = useBenchLive(() => id.get());
   const catalog = whenBench((s) => hub.api.benchCatalog(s));
   const agents = whenBench((s) => hub.api.labelAgents(s), { labelOnly: true });
   const models = whenBench((s) => hub.api.models(s));
@@ -217,7 +217,7 @@ export default function BenchEntryPage() {
                     <span class="faint" title={date(en().created)}>added {ago(en().created, clock.get())}</span>
                   </Meta>
                 )}
-                subPhone={() => <span class="num">{entryStatus(en()).label}{en().score ? <>{' '}· score {scoreText(en().score!.total)}{en().score!.partial ? <>, partial</> : null}</> : null}</span>}
+                subPhone={() => <span class="num">{isDuplicate(en()) ? <><Ident value={en().id} kind="id" />{' · '}</> : null}{entryStatus(en()).label}{en().score ? <>{' '}· score {scoreText(en().score!.total)}{en().score!.partial ? <>, partial</> : null}</> : null}</span>}
                 actions={() => (<>{!phone.current ? <Button icon={ArrowLeft} href={href(`/benchmarks/${b().id}`)}>Leaderboard</Button> : null}<Menu label="More entry actions" items={menu.get()} /></>)}
               >
                 {done.get() && bench.get() && stale(en(), b().fingerprint) ? (
@@ -227,7 +227,7 @@ export default function BenchEntryPage() {
                 ) : null}
                 {done.get() && en().score ? (
                   <>
-                    <JumpNav sections={SECTIONS} label={`Sections of ${en().name}'s result`} />
+                    <JumpNav sections={SECTIONS} label={`Sections of ${entryLabel(en())}'s result`} />
                     <div class="sections">
                       <ScoreSection entry={en()} bench={b()} result={result.data} rank={rank.get()} />
                       {result.data ? (
@@ -254,7 +254,7 @@ export default function BenchEntryPage() {
                     </div>
                   </>
                 ) : isEntryActive(en()) ? (
-                  <RunningPanel entry={en()} bench={b()} catalog={catalog.data} lost={live.lost !== null} ahead={ahead.get()} />
+                  <RunningPanel entry={en()} bench={b()} catalog={catalog.data} lost={live.lost !== null} ahead={ahead.get()} entryLabel={entryLabel} />
                 ) : (
                   <>
                     <Callout

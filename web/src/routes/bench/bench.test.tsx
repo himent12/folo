@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // Benchmark screens, dialogs & async guards against MockApi: NewBench/EditBench/AddEntry/NewLoop dialogs, generated-scene sources, plan editing/locking, Worker offloading, Compare selection, stale actions, and list states.
-import { flush as flushSync, signal } from 'fw';
+import { effect, flush as flushSync, signal } from 'fw';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError, type BenchEventHandlers } from '$lib/api/client';
 import { hub } from '$lib/api/index';
@@ -17,7 +17,7 @@ import BenchEntryPage from '../BenchEntry';
 import BenchLoopPage from '../BenchLoop';
 import BenchmarkPage from '../Benchmark';
 import Benchmarks from '../Benchmarks';
-import { useAddQuery } from './dialogForm';
+import { useAddQuery, useBenchLive } from './dialogForm';
 import NewBenchDialog, { EditBenchDialog } from './NewBenchDialog';
 import NewLoopDialog from './NewLoopDialog';
 import {
@@ -396,6 +396,7 @@ describe('the benchmark page & plan editing', () => {
 
   it('distinguishes repeated names when selecting or deleting an entry', async () => {
     const remove = vi.spyOn(hub.api, 'deleteBenchEntry');
+    const success = vi.spyOn(toast, 'success');
     await page('/benchmarks/bn_3c90');
     const row = (id: string) => q<HTMLElement>(`table.board tr[data-id="${id}"]`);
     expect(q('.m-partial').parentElement!.textContent).toMatch(/partial\s+\d/);
@@ -405,8 +406,8 @@ describe('the benchmark page & plan editing', () => {
       const phone = q<HTMLAnchorElement>(`ul.rows a[href$="/entries/${id}"]`);
       expect(row(id).getAttribute('aria-label')).toBe(label);
       expect(q('a.name', row(id)).getAttribute('aria-label')).toBe(label);
-      expect(q('td.lead', row(id)).textContent).toContain(id);
-      expect(phone.textContent).toContain(id);
+      expect(qa('.ident.mono', q('td.lead', row(id))).map((el) => el.textContent)).toContain(id);
+      expect(qa('.ident.mono', phone).map((el) => el.textContent)).toContain(id);
       for (const parent of [row(id), phone.closest('li')!]) {
         expect(q('input[type="checkbox"]', parent).getAttribute('aria-label')).toBe(`Select ${label} for comparison`);
       }
@@ -416,15 +417,75 @@ describe('the benchmark page & plan editing', () => {
     clickBtn('Delete entry', dlg());
     await settle();
     expect(remove).toHaveBeenCalledWith('bn_3c90', 'be_f100');
+    expect(success).toHaveBeenCalledWith('Deleted fasteners-s-v1 · be_f100', expect.any(String));
     expect(row('be_f101').getAttribute('aria-label')).toBe('fasteners-s-v1');
+    expect(q('td.lead', row('be_f101')).textContent).not.toContain('be_f101');
+    expect(q('ul.rows a[href$="/entries/be_f101"]').textContent).not.toContain('be_f101');
+
+    // Live SSE removal drops the <Ident>, overlap tooltip uses leader's entryLabel, and SSE progress ticks keep repeated stable.
+    env.resetSubcase();
+    let sseHandlers: BenchEventHandlers = {};
+    const realEvents = hub.api.benchEvents.bind(hub.api);
+    const realEntries = hub.api.benchEntries.bind(hub.api);
+    vi.spyOn(hub.api, 'benchEvents').mockImplementation((id, h) => ((sseHandlers = h), realEvents(id, h)));
+    vi.spyOn(hub.api, 'benchEntries').mockImplementation(async (id, s) => {
+      const list = await realEntries(id, s);
+      const leader = list.find((e) => e.id === 'be_f101')!;
+      return list.map((e) => (e.id === 'be_f102' ? { ...e, name: ' fasteners-s-v1 ', ci95: leader.ci95 } : e));
+    });
+    await page('/benchmarks/bn_3c90');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const plot = q<HTMLElement>('.plot', row('be_f102'));
+      plot.dispatchEvent(new Event('pointerenter')); vi.advanceTimersByTime(500);
+      expect(document.getElementById('folo-tooltip')?.textContent).toContain('overlaps fasteners-s-v1 · be_f101’s');
+      plot.dispatchEvent(new Event('pointerleave')); vi.advanceTimersByTime(200);
+    } finally { vi.useRealTimers(); }
+
+    sseHandlers.removed?.({ id: 'be_f100' });
+    sseHandlers.removed?.({ id: 'be_f102' });
+    flushSync();
+    expect(row('be_f101').getAttribute('aria-label')).toBe('fasteners-s-v1');
+    expect(q('td.lead', row('be_f101')).textContent).not.toContain('be_f101');
+    expect(q('ul.rows a[href$="/entries/be_f101"]').textContent).not.toContain('be_f101');
+
+    // Structural equality on repeated Set + trimmed/blank name normalization
+    env.resetSubcase();
+    let liveSse: BenchEventHandlers = {};
+    vi.spyOn(hub.api, 'benchEvents').mockImplementation((id, h) => ((liveSse = h), realEvents(id, h)));
+    let benchLive!: ReturnType<typeof useBenchLive>, labelRuns = 0;
+    env.mount(() => {
+      benchLive = useBenchLive(() => 'bn_3c90');
+      const sample = { id: 'be_f101', name: 'fasteners-s-v1' } as never;
+      effect(() => { void benchLive.entryLabel(sample); labelRuns++; });
+      return <div />;
+    });
+    await settle(16);
+    const runsAfterLoad = labelRuns;
+    const running = benchLive.live.entries.find((e) => e.id === 'be_f108')!;
+    liveSse.entry?.({ ...running, progress: { ...running.progress, done: running.progress.done + 1 } });
+    flushSync();
+    expect(labelRuns).toBe(runsAfterLoad);
+    expect(benchLive.entryLabel({ ...running, id: 'be_blank', name: '   ' })).toBe('be_blank');
+    expect(benchLive.entryLabel({ ...running, id: 'be_trim', name: ' fasteners-s-v1 ' })).toBe('fasteners-s-v1 · be_trim');
   });
 
   it('names the exact result when deleting from an entry page with a repeated name', async () => {
+    const success = vi.spyOn(toast, 'success');
     await env.page(BenchEntryPage, '/benchmarks/bn_3c90/entries/be_f101', 16);
     expect(document.title).toBe('fasteners-s-v1 · be_f101 · FOLO Studio');
+    expect(q('nav.jump').getAttribute('aria-label')).toBe("Sections of fasteners-s-v1 · be_f101's result");
+    expect(q('.sub.phone-only .ident.mono')?.textContent).toBe('be_f101');
+    expect(q('.sub.phone-only')?.textContent).toMatch(/^be_f101 · Done/);
     await clickMenuItem(env.target, 'More entry actions', 'Delete entry');
     expect(dlg().textContent).toContain('Delete fasteners-s-v1 · be_f101?');
-    clickBtn('Cancel', dlg());
+    clickBtn('Delete entry', dlg());
+    await settle();
+    expect(success).toHaveBeenCalledWith('Deleted fasteners-s-v1 · be_f101', expect.any(String));
+
+    await env.page(BenchEntryPage, '/benchmarks/bn_3c90/entries/be_f102', 16);
+    expect(q('.sub.phone-only .ident.mono')).toBeNull();
+    expect(q('.sub.phone-only')?.textContent).toMatch(/^Done/);
   });
 
   it('waits for entries before rendering empty state, labels Complete accurately, and orders/caps Compare selection', async () => {

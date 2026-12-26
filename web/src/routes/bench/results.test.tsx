@@ -253,6 +253,23 @@ describe('entry section panels, zero-F1 gallery captions, and leaderboard rankin
     expect(text()).not.toMatch(/GPU/i);
     env.open(RunningPanel, { ...common, entry: { ...entry, contestant: { kind: 'agent', agent: 'codex', model: null, effort: 'low' } } });
     expect(q('.run-lead').textContent).toBe('Waiting to start.');
+
+    const label = (e: BenchEntryT) => `${e.name} · ${e.id}`;
+    env.open(RunningPanel, {
+      ...common, entry, entryLabel: label,
+      ahead: [makeEntryFixture({ id: 'be_q1', name: 'Orchard' }), makeEntryFixture({ id: 'be_q2', name: 'Orchard' })],
+    });
+    expect(q('.run-lead').textContent).toContain('Orchard · be_q1, Orchard · be_q2 are ahead in the queue.');
+
+    const progress = { done: 5, total: 10, condition: null, severity: null };
+    env.open(RunningPanel, { ...common, ahead: [], entry: makeEntryFixture({ id: 'be_r1', name: 'Orchard', status: 'running', progress }), entryLabel: label });
+    expect(q('[role="progressbar"]').getAttribute('aria-label')).toBe('Orchard · be_r1 progress');
+
+    env.open(RunningPanel, {
+      ...common, ahead: [], entryLabel: label,
+      entry: makeEntryFixture({ id: 'be_x1', name: 'Orchard', status: 'running', contestant: { kind: 'external' }, progress }),
+    });
+    expect(q('[role="progressbar"]').getAttribute('aria-label')).toBe('Orchard · be_x1: records received');
   });
 
   type Page = Awaited<ReturnType<typeof hub.api.benchEntryImages>>;

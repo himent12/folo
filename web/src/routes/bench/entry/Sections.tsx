@@ -20,7 +20,7 @@ import Progress from '$lib/ui/Progress';
 import Skeleton from '$lib/ui/Skeleton';
 import { tooltip } from '$lib/ui/tooltip';
 import { axisColor, binAtConfidence, byWorstKept, heatShare, labelCurves, labelPointAt, RELIABILITY_X, reliabilityPoints, reliabilityStrip, severityDomain, severityPoints } from '../charts';
-import { unitTick } from '../dialogForm';
+import { entryName, unitTick } from '../dialogForm';
 import Preview from '../Preview';
 import {
   axisPoints, axisRaw, axisWhyNot, bestF1Conf, calibrationReading, fine, givesNone, intervalReading, intervalText,
@@ -327,7 +327,8 @@ export function LocalizationSection(props: { result: BenchResult }) {
   );
 }
 
-export function RunningPanel(props: { entry: BenchEntry; bench: Bench; catalog: BenchCatalog | undefined; lost: boolean; ahead: BenchEntry[] }) {
+export function RunningPanel(props: { entry: BenchEntry; bench: Bench; catalog: BenchCatalog | undefined; lost: boolean; ahead: BenchEntry[]; entryLabel?: (entry: BenchEntry) => string }) {
+  const labelOf = (e: BenchEntry) => props.entryLabel?.(e) ?? entryName(e);
   const nameOf = (id: string) => props.catalog?.conditions.find((c) => c.id === id)?.name ?? id;
   const passes = computed(() => [
     { key: 'clean', condition: null as string | null, severities: [] as number[] },
@@ -354,19 +355,19 @@ export function RunningPanel(props: { entry: BenchEntry; bench: Bench; catalog: 
       <div class="run">
         {recv.get() ? (
           <>
-            <Progress value={progressShare(props.entry)} size="md" tone={props.lost ? 'neutral' : 'accent'} label={`${props.entry.name}: records received`} />
+            <Progress value={progressShare(props.entry)} size="md" tone={props.lost ? 'neutral' : 'accent'} label={`${labelOf(props.entry)}: records received`} />
             <p class="run-lead num">{p.get().pct}, sent in parts by whatever runs the model (a script, or Add entry here).</p>
             <p class="run-cap">It is scored when its sender finishes it: every unchanged image answered, each condition whole or left out. Stopping it discards what was received.</p>
           </>
         ) : props.entry.status === 'queued' ? (
           <p class="run-lead">
             {props.entry.contestant.kind === 'model' ? (
-              <>Model entries run one at a time on this server. {props.ahead.length ? <>{props.ahead.map((e) => e.name).join(', ')} {props.ahead.length === 1 ? 'is' : 'are'} ahead in the queue.</> : null}</>
+              <>Model entries run one at a time on this server. {props.ahead.length ? <>{props.ahead.map(labelOf).join(', ')} {props.ahead.length === 1 ? 'is' : 'are'} ahead in the queue.</> : null}</>
             ) : <>{p.get().where}.</>}
           </p>
         ) : (
           <>
-            <Progress value={progressShare(props.entry)} size="md" tone={props.lost || props.entry.status === 'stopping' ? 'neutral' : 'accent'} label={`${props.entry.name} progress`} />
+            <Progress value={progressShare(props.entry)} size="md" tone={props.lost || props.entry.status === 'stopping' ? 'neutral' : 'accent'} label={`${labelOf(props.entry)} progress`} />
             <p class="run-lead num">{p.get().where}{props.entry.status === 'running' ? <>{' '}· {num(props.entry.progress.done)} of {num(props.entry.progress.total)} image passes</> : null}</p>
           </>
         )}
