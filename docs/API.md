@@ -931,6 +931,10 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
   `batch` outside `1..=64`, `budget_s` outside `1..=10`. `amp` without tensor cores is `501 not_supported`, a GPU out
   of memory `507 gpu_out_of_memory`, as for a run.
 
+In Studio, **Settings › Throughput › Measure now** runs the probe and then reads the throughput table again.
+If that read fails, Studio marks any previous results as out of date. **Reload measurements** retries
+`GET /api/system/throughput` without starting another probe.
+
 What real mode measures, in `<data dir>/throughput.json` (rewritten atomically; prediction samples at most every
 10 s and on shutdown; a malformed file is replaced by a new table). Each series keeps its last 32 values; `samples`
 counts all of them:
