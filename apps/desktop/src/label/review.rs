@@ -890,6 +890,10 @@ mod tests {
         ] {
             assert_eq!(duplicate_box_coords(inp, 640., 480.), want);
         }
+        for x in [28.05, 28.1] {
+            let copy = duplicate_box_coords(bb(1, x, x, x + 4., x + 4.), 640., 486.).unwrap();
+            assert_eq!((copy.x2 - copy.x1, copy.y2 - copy.y1), (4., 4.));
+        }
 
         let src = vec![
             bb(0, 64., 48., 320., 240.),
