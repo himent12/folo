@@ -4,27 +4,20 @@ import contextlib
 import hashlib
 import io
 import json
-import os
 import struct
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent)]
+from _test_support import make_temp_dir  # noqa: E402
 import fit  # noqa: E402
 import initialize  # noqa: E402
 import packing  # noqa: E402
-
-
-def _temp_dir():
-    base = os.environ.get("FOLO_TEST_TMP")
-    if base:
-        Path(base).mkdir(parents=True, exist_ok=True)
-    return tempfile.TemporaryDirectory(dir=base or None, prefix="folo-lut-")
 
 
 def _write_safetensors(path: Path, meta: dict, tensors: dict[str, np.ndarray]):
@@ -191,7 +184,7 @@ class TestLutFrontier(unittest.TestCase):
         )
 
     def test_fit_load_accepts_frontier_scales(self):
-        with _temp_dir() as tmp:
+        with make_temp_dir("folo-lut-") as tmp:
             tmp_path = Path(tmp)
             for arch in ("folo2-n", "folo2-s", "folo2-l", "folo2-x"):
                 src = tmp_path / f"{arch}.folo"
@@ -217,7 +210,7 @@ class TestLutFrontier(unittest.TestCase):
         self.assertLessEqual(4 * (fit.MAX_SMEM_K + 1), 49152)
 
         rng = np.random.default_rng(123)
-        with _temp_dir() as tmp:
+        with make_temp_dir("folo-lut-") as tmp:
             tmp_path = Path(tmp)
             for idx, (shape, bits) in enumerate(
                 [((64, 64), 4), ((64, 128), 5), ((64, 64, 1, 1), 6), ((32, 16, 3, 3), 8)]
@@ -255,7 +248,7 @@ class TestLutFrontier(unittest.TestCase):
 
     def test_export_unpack_and_initialize_frontier_round_trip(self):
         rng = np.random.default_rng(42)
-        with _temp_dir() as tmp:
+        with make_temp_dir("folo-lut-") as tmp:
             tmp_path = Path(tmp)
             fused_meta = _frontier_meta(arch="folo2-s", fused=True, dtype="F16")
             raw_meta = _frontier_meta(

@@ -26,10 +26,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 import json
 import math
-import os
 from pathlib import Path
 import sys
-import tempfile
 import time
 from typing import Any, Sequence
 
@@ -53,22 +51,11 @@ detect_input_format = _wbf_jsonl.detect_input_format
 resolve_input_format = _wbf_jsonl.resolve_input_format
 load_jsonl_predictions = _wbf_jsonl.load_jsonl_predictions
 write_jsonl_atomic = _wbf_jsonl.write_jsonl_atomic
+_is_strict_int = _wbf_jsonl._is_strict_int
+_to_finite_float = _wbf_jsonl._to_finite_float
 
 CONF_TYPES = ("avg", "max", "box_and_model_avg")
 _NUMPY_GROUP_THRESHOLD = 24
-
-
-def _is_strict_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _to_finite_float(value: Any, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} must be a finite number, got {value!r}")
-    out = float(value)
-    if not math.isfinite(out):
-        raise ValueError(f"{label} must be finite, got {value!r}")
-    return out
 
 
 def parse_weights(raw: str | None, num_models: int) -> list[float]:
@@ -120,27 +107,8 @@ def load_coco_results(path: Path) -> list[dict[str, Any]]:
 
 
 def write_json_atomic(path: Path, payload: Any) -> None:
-    """Write JSON atomically (temp file in target directory + os.replace)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
-        raise
+    """Write the complete COCO array as one atomic, newline-terminated JSON value."""
+    write_jsonl_atomic(path, [payload])
 
 
 def _cluster_final_score(

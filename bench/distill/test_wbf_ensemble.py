@@ -2,46 +2,22 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
 import json
-import os
 from pathlib import Path
 import random
 import sys
-import tempfile
 import unittest
 
 DISTILL_DIR = Path(__file__).resolve().parent
 if str(DISTILL_DIR) not in sys.path:
     sys.path.insert(0, str(DISTILL_DIR))
 
-import make_pseudo_dataset as mpd  # noqa: E402
 import wbf_ensemble as wbf  # noqa: E402
+from pseudo_fixtures import WbfCase, _write_dummy_jpg, _write_json, teacher_detections  # noqa: E402
 
 
-def _write_json(path: Path, obj: object) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj), encoding="utf-8")
-    return path
-
-
-def _write_dummy_jpg(path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"\xff\xd8\xff\xd9")
-    return path
-
-
-class TestWbfEnsemble(unittest.TestCase):
-    def setUp(self) -> None:
-        tmp_base = os.environ.get("FOLO_TEST_TMP") or None
-        if tmp_base:
-            Path(tmp_base).mkdir(parents=True, exist_ok=True)
-        self._tmp = tempfile.TemporaryDirectory(dir=tmp_base, prefix="folo-wbf-")
-        self.root = Path(self._tmp.name)
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
+class TestWbfEnsemble(WbfCase):
+    prefix = "folo-wbf-"
 
     def _backends(self) -> list[bool]:
         return [False, True] if wbf._np is not None else [False]
@@ -449,15 +425,8 @@ class TestWbfEnsemble(unittest.TestCase):
         )
         out_fail = self.root / "should_not_exist.json"
 
-        # Fail closed on val_annotations match and leave no output file.
-        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
-            wbf.fuse_files([m0_path, m1_path], out_fail, val_annotations=val_ann)
-        self.assertFalse(out_fail.exists())
-
-        # Fail closed on val_images_dir match (even when leaked box score < skip_box_thr!).
-        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
-            wbf.fuse_files([m0_path, m1_path], out_fail, val_images_dir=val_dir)
-        self.assertFalse(out_fail.exists())
+        # The val_dir match is below skip_box_thr and must still fail closed.
+        self._check_leakage([m0_path, m1_path], out_fail, val_annotations=val_ann, val_images_dir=val_dir)
 
         # Fail closed on missing guard paths.
         with self.assertRaises(FileNotFoundError):
@@ -478,8 +447,6 @@ class TestWbfEnsemble(unittest.TestCase):
             wbf.fuse_files([m0_path, m1_path], out_fail, val_images_dir=empty_dir)
         with self.assertRaisesRegex(ValueError, "Validation leakage guard is empty"):
             wbf.fuse_files([m0_path, m1_path], out_fail, forbidden_ids_path=empty_forb)
-        with self.assertRaisesRegex(ValueError, "--exclude-val requires"):
-            wbf.fuse_files([m0_path, m1_path], out_fail, exclude_val=True)
 
         # Opt-in --exclude-val strips both val2017 images cleanly (and overwrites existing output atomically).
         out_clean = self.root / "clean.json"
@@ -499,160 +466,24 @@ class TestWbfEnsemble(unittest.TestCase):
         leftovers = [p.name for p in out_clean.parent.iterdir() if p.name.startswith(".clean.json.")]
         self.assertEqual(leftovers, [])
 
+    def test_failed_serialization_preserves_previous_fusion_output(self) -> None:
+        records = [{"score": 0.5}, {"score": float("nan")}]
+        for writer in (wbf.write_json_atomic, wbf.write_jsonl_atomic):
+            with self.subTest(writer=writer.__name__):
+                output = self.root / "predictions"
+                output.write_bytes(b"previous")
+                with self.assertRaises(ValueError):
+                    writer(output, records)
+                self.assertEqual(output.read_bytes(), b"previous")
+                self.assertEqual(list(self.root.iterdir()), [output])
+
     def test_cli_and_integration_roundtrip_to_make_pseudo_dataset(self) -> None:
-        cats = [
-            {"id": 1, "name": "person", "supercategory": "person"},
-            {"id": 3, "name": "car", "supercategory": "vehicle"},
+        inputs = [
+            _write_json(self.root / f"{name}.json", detections)
+            for name, detections in teacher_detections().items()
         ]
-        train_dir = self.root / "train2017"
-        _write_dummy_jpg(train_dir / "000000000001.jpg")
-        train_ann = _write_json(
-            self.root / "instances_train2017.json",
-            {
-                "categories": cats,
-                "images": [{"id": 1, "file_name": "000000000001.jpg", "width": 320, "height": 240}],
-                "annotations": [
-                    {
-                        "id": 1,
-                        "image_id": 1,
-                        "category_id": 1,
-                        "bbox": [20.0, 20.0, 60.0, 80.0],
-                        "area": 4800.0,
-                        "iscrowd": 0,
-                    }
-                ],
-            },
-        )
-        val_ann = _write_json(
-            self.root / "instances_val2017.json",
-            {
-                "categories": cats,
-                "images": [{"id": 999, "file_name": "000000000999.jpg", "width": 320, "height": 240}],
-                "annotations": [],
-            },
-        )
-        unlab_dir = self.root / "unlabeled2017"
-        _write_dummy_jpg(unlab_dir / "000000000500.jpg")
-        _write_dummy_jpg(unlab_dir / "000000000501.jpg")
-        unlab_info = _write_json(
-            self.root / "image_info_unlabeled2017.json",
-            {
-                "images": [
-                    {"id": 500, "file_name": "000000000500.jpg", "width": 320, "height": 240},
-                    {"id": 501, "file_name": "000000000501.jpg", "width": 320, "height": 240},
-                ]
-            },
-        )
-
-        # 3 teacher models (e.g. folo2-x, folo2-l, folo2-s):
-        # Image 500: consensus person (3 models) + consensus car (2 models) + 1 hallucination (1 model)
-        # Image 501: single-model hallucination only (dropped by --min-models 2)
-        m_x = _write_json(
-            self.root / "folo2_x.json",
-            [
-                {"image_id": 500, "category_id": 1, "bbox": [40.0, 20.0, 80.0, 120.0], "score": 0.92},
-                {"image_id": 500, "category_id": 3, "bbox": [180.0, 100.0, 90.0, 60.0], "score": 0.85},
-                {"image_id": 501, "category_id": 1, "bbox": [10.0, 10.0, 50.0, 50.0], "score": 0.88},
-            ],
-        )
-        m_l = _write_json(
-            self.root / "folo2_l.json",
-            [
-                {"image_id": 500, "category_id": 1, "bbox": [44.0, 22.0, 80.0, 120.0], "score": 0.88},
-                {"image_id": 500, "category_id": 3, "bbox": [184.0, 98.0, 90.0, 60.0], "score": 0.78},
-            ],
-        )
-        m_s = _write_json(
-            self.root / "folo2_s.json",
-            [
-                {"image_id": 500, "category_id": 1, "bbox": [42.0, 24.0, 80.0, 120.0], "score": 0.80},
-                {"image_id": 500, "category_id": 1, "bbox": [250.0, 10.0, 40.0, 40.0], "score": 0.70},
-            ],
-        )
-
-        fused_dir = self.root / "fused_out"
-        fused_json = fused_dir / "unlabeled2017_wbf.json"
-        stdout_buf = io.StringIO()
-        with contextlib.redirect_stdout(stdout_buf):
-            rc = wbf.main(
-                [
-                    "--inputs",
-                    str(m_x),
-                    str(m_l),
-                    str(m_s),
-                    "--weights",
-                    "1.5,1.2,1.0",
-                    "--iou-thr",
-                    "0.55",
-                    "--skip-box-thr",
-                    "0.05",
-                    "--conf-type",
-                    "avg",
-                    "--min-models",
-                    "2",
-                    "--val-annotations",
-                    str(val_ann),
-                    "--output",
-                    str(fused_json),
-                ]
-            )
-        self.assertEqual(rc, 0)
-        wbf_summary = json.loads(stdout_buf.getvalue())
-        self.assertEqual(wbf_summary["fused_boxes"], 2)
-        self.assertEqual(wbf_summary["dropped_min_models"], 2)
-        self.assertEqual(wbf_summary["val_overlap_images"], 0)
-        # Verify atomic write left no temporary files behind in fused_dir.
-        self.assertEqual([p.name for p in fused_dir.iterdir()], ["unlabeled2017_wbf.json"])
-
-        # Round-trip into make_pseudo_dataset.py (COCO format).
-        coco_out = self.root / "pseudo_coco"
-        coco_summary = mpd.build_dataset(
-            predictions=[fused_json],
-            output_dir=coco_out,
-            fmt="coco",
-            min_conf=0.50,
-            soft_scores=True,
-            unlabeled_info=unlab_info,
-            unlabeled_dir=unlab_dir,
-            train_annotations=train_ann,
-            train_images_dir=train_dir,
-            val_annotations=val_ann,
-            link_mode="copy",
-        )
-        self.assertEqual(coco_summary["real_images"], 1)
-        self.assertEqual(coco_summary["pseudo_images"], 1)
-        self.assertEqual(coco_summary["pseudo_boxes"], 2)
-        self.assertEqual(coco_summary["val_overlap_found"], 0)
-        coco_doc = json.loads((coco_out / "annotations/instances_train.json").read_text(encoding="utf-8"))
-        self.assertEqual({im["id"] for im in coco_doc["images"]}, {1, 500})
-        self.assertNotIn(999, {im["id"] for im in coco_doc["images"]})
-        self.assertEqual(len(coco_doc["annotations"]), 3)  # 1 real + 2 pseudo
-
-        # Round-trip into make_pseudo_dataset.py (YOLO format).
-        yolo_out = self.root / "pseudo_yolo"
-        yolo_summary = mpd.build_dataset(
-            predictions=[fused_json],
-            output_dir=yolo_out,
-            fmt="yolo",
-            min_conf=0.50,
-            soft_scores=True,
-            unlabeled_info=unlab_info,
-            unlabeled_dir=unlab_dir,
-            train_annotations=train_ann,
-            train_images_dir=train_dir,
-            val_annotations=val_ann,
-            link_mode="copy",
-        )
-        self.assertEqual(yolo_summary["real_images"], 1)
-        self.assertEqual(yolo_summary["pseudo_images"], 1)
-        self.assertEqual(yolo_summary["pseudo_boxes"], 2)
-        self.assertEqual(yolo_summary["val_overlap_found"], 0)
-        self.assertTrue((yolo_out / "data.yaml").is_file())
-        yolo_lines = (yolo_out / "labels/train/000000000500.txt").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(yolo_lines), 2)
-        for line in yolo_lines:
-            self.assertEqual(len(line.split()), 5)
-        self.assertFalse((yolo_out / "labels/train/000000000501.txt").exists())
+        output = self.root / "fused_out" / "unlabeled2017_wbf.json"
+        self._check_round_trip(inputs, output)
 
 
 if __name__ == "__main__":

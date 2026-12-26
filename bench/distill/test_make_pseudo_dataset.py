@@ -5,10 +5,8 @@ and fusion refitters (`train_rank.py`, `train_edges.py`).
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 
 import numpy as np
@@ -23,119 +21,58 @@ import make_pseudo_dataset as mpd  # noqa: E402
 import pseudo_label as pl  # noqa: E402
 import train_edges  # noqa: E402
 import train_rank  # noqa: E402
+from pseudo_fixtures import (  # noqa: E402
+    DatasetCase, _pred_rec, _write_dummy_jpg, _write_json, _write_jsonl, unlabeled_info,
+)
 
 
-def _write_json(path: Path, obj: object) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj), encoding="utf-8")
-    return path
-
-
-def _write_dummy_jpg(path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"\xff\xd8\xff\xd9")
-    return path
-
-
-class TestMakePseudoDataset(unittest.TestCase):
-    def setUp(self) -> None:
-        tmp_base = os.environ.get("FOLO_TEST_TMP") or None
-        if tmp_base:
-            Path(tmp_base).mkdir(parents=True, exist_ok=True)
-        self._tmp = tempfile.TemporaryDirectory(dir=tmp_base, prefix="folo-pseudo-")
-        self.root = Path(self._tmp.name)
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
-
-    def _make_coco_train_and_val(self) -> tuple[Path, Path, Path]:
-        cats = [
-            {"id": 1, "name": "person", "supercategory": "person"},
-            {"id": 3, "name": "car", "supercategory": "vehicle"},
-        ]
-        train_imgs = self.root / "train2017"
-        _write_dummy_jpg(train_imgs / "000000000001.jpg")
-        train_ann = _write_json(
-            self.root / "instances_train2017.json",
-            {
-                "categories": cats,
-                "images": [{"id": 1, "file_name": "000000000001.jpg", "width": 200, "height": 100}],
-                "annotations": [
-                    {
-                        "id": 10,
-                        "image_id": 1,
-                        "category_id": 1,
-                        "bbox": [20.0, 10.0, 40.0, 50.0],
-                        "area": 2000.0,
-                        "iscrowd": 0,
-                    }
-                ],
-            },
-        )
-        val_ann = _write_json(
-            self.root / "instances_val2017.json",
-            {
-                "categories": cats,
-                "images": [{"id": 999, "file_name": "000000000999.jpg", "width": 200, "height": 100}],
-                "annotations": [],
-            },
-        )
-        return train_ann, train_imgs, val_ann
-
+class TestMakePseudoDataset(DatasetCase):
     def test_jsonl_to_yolo_keeps_5col_txt_and_writes_soft_score_sidecar(self) -> None:
         train_ann, train_imgs, val_ann = self._make_coco_train_and_val()
         unlab_dir = self.root / "unlabeled2017"
         im100 = _write_dummy_jpg(unlab_dir / "000000000100.jpg")
         im101 = _write_dummy_jpg(unlab_dir / "000000000101.jpg")
 
-        pred_jsonl = self.root / "preds.jsonl"
-        lines = [
-            json.dumps(
-                {
-                    "event": "prediction",
-                    "file": str(im100),
-                    "image": {"width": 100, "height": 200},
-                    "boxes": [
-                        {"class": 0, "name": "person", "x1": 10, "y1": 20, "x2": 50, "y2": 100, "score": 0.90},
-                        {"class": 0, "name": "person", "x1": 20, "y1": 30, "x2": 60, "y2": 110, "score": 0.70},
-                        {"class": 0, "name": "person", "x1": 5, "y1": 5, "x2": 15, "y2": 25, "score": 0.55},
-                        {"class": 1, "name": "car", "x1": 0, "y1": 0, "x2": 40, "y2": 40, "score": 0.48},
-                        # Below min_conf (0.45):
-                        {"class": 1, "name": "car", "x1": 0, "y1": 0, "x2": 40, "y2": 40, "score": 0.30},
-                        # Tiny degenerate box (< 2px):
-                        {"class": 1, "name": "car", "x1": 10, "y1": 10, "x2": 11, "y2": 11, "score": 0.99},
-                        # Non-finite and out-of-range scores/coords must be dropped safely:
-                        {"class": 0, "name": "person", "x1": 10, "y1": 20, "x2": 50, "y2": 100, "score": float("nan")},
-                        {"class": 0, "name": "person", "x1": float("inf"), "y1": 20, "x2": 50, "y2": 100, "score": 0.95},
-                        {"class": 0, "name": "person", "x1": 10, "y1": 20, "x2": 50, "y2": 100, "score": 1.5},
-                    ],
-                }
-            ),
-            json.dumps(
-                {
-                    "event": "prediction",
-                    "file": str(im101),
-                    "image": {"width": 100, "height": 200},
-                    "boxes": [{"class": 0, "name": "person", "x1": 10, "y1": 20, "x2": 50, "y2": 100, "score": 0.20}],
-                }
-            ),
-            json.dumps({"event": "done", "images": 2}),
+        boxes = [
+            {"class": 0, "name": "person", "x1": 10, "y1": 20, "x2": 50, "y2": 100, "score": 0.90},
+            {"class": 0, "name": "person", "x1": 20, "y1": 30, "x2": 60, "y2": 110, "score": 0.70},
+            {"class": 0, "name": "person", "x1": 5, "y1": 5, "x2": 15, "y2": 25, "score": 0.55},
+            {"class": 1, "name": "car", "x1": 0, "y1": 0, "x2": 40, "y2": 40, "score": 0.48},
+            # Below min_conf (0.45):
+            {"class": 1, "name": "car", "x1": 0, "y1": 0, "x2": 40, "y2": 40, "score": 0.30},
+            # Tiny degenerate box (< 2px):
+            {"class": 1, "name": "car", "x1": 10, "y1": 10, "x2": 11, "y2": 11, "score": 0.99},
+            # Non-finite and out-of-range scores/coords must be dropped safely:
+            {"class": 0, "name": "person", "x1": 10, "y1": 20, "x2": 50, "y2": 100, "score": float("nan")},
+            {"class": 0, "name": "person", "x1": float("inf"), "y1": 20, "x2": 50, "y2": 100, "score": 0.95},
+            {"class": 0, "name": "person", "x1": 10, "y1": 20, "x2": 50, "y2": 100, "score": 1.5},
         ]
-        pred_jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        low_box = {"class": 0, "name": "person", "x1": 10, "y1": 20, "x2": 50, "y2": 100, "score": 0.20}
+        pred_jsonl = _write_jsonl(
+            self.root / "preds.jsonl",
+            [
+                _pred_rec(str(im100), boxes, width=100, height=200),
+                _pred_rec(str(im101), [low_box], width=100, height=200),
+                {"event": "done", "images": 2},
+            ],
+        )
 
         out_dir = self.root / "yolo_out"
-        summary = mpd.build_dataset(
+        export = dict(
             predictions=[pred_jsonl],
             output_dir=out_dir,
             fmt="yolo",
             min_conf=0.45,
-            class_topk=2,
-            soft_scores=True,
             unlabeled_dir=unlab_dir,
-            train_annotations=train_ann,
-            train_images_dir=train_imgs,
             val_annotations=val_ann,
             link_mode="copy",
+        )
+        summary = mpd.build_dataset(
+            **export,
+            class_topk=2,
+            soft_scores=True,
+            train_annotations=train_ann,
+            train_images_dir=train_imgs,
         )
         self.assertEqual(summary["real_images"], 1)
         self.assertEqual(summary["real_boxes"], 1)
@@ -167,25 +104,8 @@ class TestMakePseudoDataset(unittest.TestCase):
 
         # Reusing non-empty output_dir fails closed unless overwrite=True.
         with self.assertRaisesRegex(ValueError, "not empty"):
-            mpd.build_dataset(
-                predictions=[pred_jsonl],
-                output_dir=out_dir,
-                fmt="yolo",
-                min_conf=0.45,
-                unlabeled_dir=unlab_dir,
-                val_annotations=val_ann,
-                link_mode="copy",
-            )
-        summary_ow = mpd.build_dataset(
-            predictions=[pred_jsonl],
-            output_dir=out_dir,
-            fmt="yolo",
-            min_conf=0.45,
-            unlabeled_dir=unlab_dir,
-            val_annotations=val_ann,
-            overwrite=True,
-            link_mode="copy",
-        )
+            mpd.build_dataset(**export)
+        summary_ow = mpd.build_dataset(**export, overwrite=True)
         self.assertEqual(summary_ow["real_images"], 0)
         self.assertFalse((out_dir / "images/train/000000000001.jpg").exists())
 
@@ -194,30 +114,13 @@ class TestMakePseudoDataset(unittest.TestCase):
         unlab_dir = self.root / "unlabeled2017"
         im_leak = _write_dummy_jpg(unlab_dir / "000000000999.jpg")
         im_clean = _write_dummy_jpg(unlab_dir / "000000000200.jpg")
-        pred_jsonl = self.root / "leak.jsonl"
-        pred_jsonl.write_text(
-            "\n".join(
-                [
-                    json.dumps(
-                        {
-                            "event": "prediction",
-                            "file": str(im_leak),
-                            "image": {"width": 100, "height": 100},
-                            "boxes": [{"class": 0, "x1": 10, "y1": 10, "x2": 50, "y2": 50, "score": 0.9}],
-                        }
-                    ),
-                    json.dumps(
-                        {
-                            "event": "prediction",
-                            "file": str(im_clean),
-                            "image": {"width": 100, "height": 100},
-                            "boxes": [{"class": 0, "x1": 10, "y1": 10, "x2": 50, "y2": 50, "score": 0.8}],
-                        }
-                    ),
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
+        box = {"class": 0, "x1": 10, "y1": 10, "x2": 50, "y2": 50, "score": 0.9}
+        pred_jsonl = _write_jsonl(
+            self.root / "leak.jsonl",
+            [
+                _pred_rec(str(im_leak), [box], width=100, height=100),
+                _pred_rec(str(im_clean), [dict(box, score=0.8)], width=100, height=100),
+            ],
         )
 
         # Missing validation guard fails closed unless allow_no_val_guard=True.
@@ -251,18 +154,9 @@ class TestMakePseudoDataset(unittest.TestCase):
 
         # Path containing val2017 component is also caught by leakage guard:
         val_path_img = _write_dummy_jpg(self.root / "val2017" / "000000000777.jpg")
-        val_path_jsonl = self.root / "val_path.jsonl"
-        val_path_jsonl.write_text(
-            json.dumps(
-                {
-                    "event": "prediction",
-                    "file": str(val_path_img),
-                    "image": {"width": 100, "height": 100},
-                    "boxes": [{"class": 0, "x1": 10, "y1": 10, "x2": 50, "y2": 50, "score": 0.9}],
-                }
-            )
-            + "\n",
-            encoding="utf-8",
+        val_path_jsonl = _write_jsonl(
+            self.root / "val_path.jsonl",
+            [_pred_rec(str(val_path_img), [box], width=100, height=100)],
         )
         with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
             mpd.build_dataset(
@@ -291,15 +185,7 @@ class TestMakePseudoDataset(unittest.TestCase):
 
     def test_coco_multi_shards_categories_required_collisions_and_missing_images(self) -> None:
         train_ann, train_imgs, val_ann = self._make_coco_train_and_val()
-        unlab_info = _write_json(
-            self.root / "image_info_unlabeled2017.json",
-            {
-                "images": [
-                    {"id": 500, "file_name": "000000000500.jpg", "width": 320, "height": 240},
-                    {"id": 501, "file_name": "000000000501.jpg", "width": 320, "height": 240},
-                ]
-            },
-        )
+        unlab_info = unlabeled_info(self.root)
         shard1 = _write_json(
             self.root / "shard1.json",
             [{"image_id": 500, "category_id": 1, "bbox": [10, 20, 60, 80], "score": 0.75}],
@@ -351,30 +237,13 @@ class TestMakePseudoDataset(unittest.TestCase):
             )
 
         # JSONL basename collision across subdirectories is rejected.
-        dup_jsonl = self.root / "dup.jsonl"
-        dup_jsonl.write_text(
-            "\n".join(
-                [
-                    json.dumps(
-                        {
-                            "event": "prediction",
-                            "file": str(self.root / "a/000000000300.jpg"),
-                            "image": {"width": 100, "height": 100},
-                            "boxes": [{"class": 0, "x1": 10, "y1": 10, "x2": 40, "y2": 40, "score": 0.9}],
-                        }
-                    ),
-                    json.dumps(
-                        {
-                            "event": "prediction",
-                            "file": str(self.root / "b/000000000300.jpg"),
-                            "image": {"width": 100, "height": 100},
-                            "boxes": [{"class": 0, "x1": 10, "y1": 10, "x2": 40, "y2": 40, "score": 0.9}],
-                        }
-                    ),
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
+        box = {"class": 0, "x1": 10, "y1": 10, "x2": 40, "y2": 40, "score": 0.9}
+        dup_jsonl = _write_jsonl(
+            self.root / "dup.jsonl",
+            [
+                _pred_rec(str(self.root / folder / "000000000300.jpg"), [box], width=100, height=100)
+                for folder in ("a", "b")
+            ],
         )
         with self.assertRaisesRegex(ValueError, "Duplicate prediction basename"):
             mpd.build_dataset(
@@ -440,25 +309,25 @@ class TestMakePseudoDataset(unittest.TestCase):
 class TestFusionRefitters(unittest.TestCase):
     def test_train_rank_25_constants_27_rank_table_and_json(self) -> None:
         rng = np.random.default_rng(7)
+
+        def fit(features):
+            center, gain = train_rank.feature_stats(features == 27)
+            rows = np.zeros((64, 3 + features), dtype="<f4")
+            rows[:, :3] = rng.uniform(0.0, 1.0, size=(64, 3)).astype("<f4")
+            rows[:, 3:] = rng.normal(0.0, 0.5, size=(64, features)).astype("<f4")
+            weights = train_rank.train(rows, steps=4, batch=16, seed=11, center=center, gain=gain)
+            return (*weights, center, gain)
+
         # 25-feature mode preserves legacy weights.rs format.
-        c25, g25 = train_rank.feature_stats(False)
-        rows25 = np.zeros((64, 28), dtype="<f4")
-        rows25[:, :3] = rng.uniform(0.0, 1.0, size=(64, 3)).astype("<f4")
-        rows25[:, 3:] = rng.normal(0.0, 0.5, size=(64, 25)).astype("<f4")
-        a25, b25 = train_rank.train(rows25, steps=4, batch=16, seed=11, center=c25, gain=g25)
-        code25 = train_rank.compress(a25, b25, center=c25, gain=g25)
+        code25 = train_rank.compress(*fit(25))
         self.assertIn("const INPUT: [[f32; 12]; 25]", code25)
         self.assertIn("const CENTER: [f32; 25]", code25)
 
         # 27-feature --with-iou emits a valid `RankTable<27>` module (or JSON).
-        c27, g27 = train_rank.feature_stats(True)
-        rows27 = np.zeros((64, 30), dtype="<f4")
-        rows27[:, :3] = rng.uniform(0.0, 1.0, size=(64, 3)).astype("<f4")
-        rows27[:, 3:] = rng.normal(0.0, 0.5, size=(64, 27)).astype("<f4")
-        a27, b27 = train_rank.train(rows27, steps=4, batch=16, seed=11, center=c27, gain=g27)
-        code27 = train_rank.compress(a27, b27, center=c27, gain=g27, as_table=True)
+        fitted = fit(27)
+        code27 = train_rank.compress(*fitted, as_table=True)
         self.assertIn("pub(super) const TABLE: super::RankTable<27>", code27)
-        doc27 = json.loads(train_rank.compress_json(a27, b27, center=c27, gain=g27))
+        doc27 = json.loads(train_rank.compress_json(*fitted))
         self.assertEqual(doc27["num_features"], 27)
         self.assertEqual(len(doc27["input"]), 27)
 

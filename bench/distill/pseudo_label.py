@@ -20,9 +20,9 @@ import sys
 import time
 
 try:
-    from make_pseudo_dataset import build_dataset
+    from make_pseudo_dataset import build_dataset, dataset_options
 except ImportError:  # pragma: no cover - package import fallback
-    from bench.distill.make_pseudo_dataset import build_dataset
+    from bench.distill.make_pseudo_dataset import build_dataset, dataset_options
 
 
 def _non_empty_path(raw: str) -> Path:
@@ -263,21 +263,8 @@ def main(argv: list[str] | None = None) -> int:
         out["dataset"] = build_dataset(
             predictions=[args.out_jsonl],
             output_dir=args.dataset_out,
-            fmt=args.format,
-            min_conf=args.min_conf,
-            per_class_conf_path=args.per_class_conf,
-            class_topk=args.class_topk,
-            max_det_per_image=args.max_det_per_image,
-            soft_scores=args.soft_scores,
             unlabeled_dir=args.source,
-            train_annotations=args.train_annotations,
-            train_images_dir=args.train_images_dir,
-            val_annotations=args.val_annotations,
-            val_images_dir=args.val_images_dir,
-            exclude_val=args.exclude_val,
-            allow_no_val_guard=args.allow_no_val_guard,
-            overwrite=args.overwrite,
-            link_mode=args.link_mode,
+            **dataset_options(args),
         )
     print(json.dumps(out, indent=2))
     return 0

@@ -49,27 +49,29 @@ def load_forbidden_set(
     ids: set[int] = set()
     stems: set[str] = set()
 
+    def add_filename(name: str) -> None:
+        stems.add(_norm_stem(name))
+        sid = _stem_int(name)
+        if sid is not None:
+            ids.add(sid)
+
+    def add_image(image: dict[str, Any]) -> None:
+        if "id" in image and image["id"] is not None:
+            ids.add(int(image["id"]))
+        if "file_name" in image and image["file_name"]:
+            add_filename(str(image["file_name"]))
+
     if val_annotations is not None:
         data = json.loads(val_annotations.read_text(encoding="utf-8"))
         for im in data.get("images", []):
-            if "id" in im and im["id"] is not None:
-                ids.add(int(im["id"]))
-            if "file_name" in im and im["file_name"]:
-                fn = str(im["file_name"])
-                stems.add(_norm_stem(fn))
-                sid = _stem_int(fn)
-                if sid is not None:
-                    ids.add(sid)
+            add_image(im)
 
     if val_images_dir is not None:
         if not val_images_dir.is_dir():
             raise FileNotFoundError(f"--val-images-dir does not exist or is not a directory: {val_images_dir}")
         for p in val_images_dir.rglob("*"):
             if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
-                stems.add(p.stem.lower())
-                sid = _stem_int(p.name)
-                if sid is not None:
-                    ids.add(sid)
+                add_filename(p.name)
 
     if forbidden_ids_path is not None:
         text = forbidden_ids_path.read_text(encoding="utf-8").strip()
@@ -78,32 +80,19 @@ def load_forbidden_set(
             items = raw.get("images", raw) if isinstance(raw, dict) else raw
             for item in items:
                 if isinstance(item, dict):
-                    if "id" in item and item["id"] is not None:
-                        ids.add(int(item["id"]))
-                    if "file_name" in item and item["file_name"]:
-                        fn = str(item["file_name"])
-                        stems.add(_norm_stem(fn))
-                        sid = _stem_int(fn)
-                        if sid is not None:
-                            ids.add(sid)
+                    add_image(item)
                 elif isinstance(item, int):
                     ids.add(item)
                 else:
                     s = str(item).strip()
                     if s:
-                        stems.add(_norm_stem(s))
-                        sid = _stem_int(s)
-                        if sid is not None:
-                            ids.add(sid)
+                        add_filename(s)
         else:
             for line in text.splitlines():
                 s = line.strip()
                 if not s or s.startswith("#"):
                     continue
-                stems.add(_norm_stem(s))
-                sid = _stem_int(s)
-                if sid is not None:
-                    ids.add(sid)
+                add_filename(s)
 
     return ids, stems
 
@@ -239,19 +228,27 @@ def load_predictions(
     coco_grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
     saw_coco_file = False
 
-    def _register_record(key: str, rec: dict[str, Any]) -> None:
-        stem = _norm_stem(rec["file_name"])
+    def _register_record(name, path, image_id, width, height, boxes):
+        key = name.lower()
+        stem = _norm_stem(name)
         if key in records_by_key:
             prev = records_by_key[key]["path"]
             raise ValueError(
-                f"Duplicate prediction basename {rec['file_name']!r}: {prev} vs {rec['path']}"
+                f"Duplicate prediction basename {name!r}: {prev} vs {path}"
             )
         if stem in seen_stems:
             raise ValueError(
-                f"Prediction stem collision {stem!r}: {seen_stems[stem]!r} vs {rec['file_name']!r}"
+                f"Prediction stem collision {stem!r}: {seen_stems[stem]!r} vs {name!r}"
             )
-        seen_stems[stem] = rec["file_name"]
-        records_by_key[key] = rec
+        seen_stems[stem] = name
+        records_by_key[key] = {
+            "image_id": image_id,
+            "file_name": name,
+            "path": path,
+            "width": width,
+            "height": height,
+            "boxes": boxes,
+        }
 
     for pred_path in prediction_paths:
         fmt = _detect_prediction_format(pred_path)
@@ -290,17 +287,7 @@ def load_predictions(
                                 "score": float(b["score"]),
                             }
                         )
-                    _register_record(
-                        file_path.name.lower(),
-                        {
-                            "image_id": img_id,
-                            "file_name": file_path.name,
-                            "path": file_path,
-                            "width": w,
-                            "height": h,
-                            "boxes": boxes,
-                        },
-                    )
+                    _register_record(file_path.name, file_path, img_id, w, h, boxes)
         else:
             saw_coco_file = True
             if not coco_to_idx:
@@ -344,18 +331,7 @@ def load_predictions(
                         "score": float(d["score"]),
                     }
                 )
-            base_name = Path(fn).name
-            _register_record(
-                base_name.lower(),
-                {
-                    "image_id": img_id,
-                    "file_name": base_name,
-                    "path": file_path,
-                    "width": w,
-                    "height": h,
-                    "boxes": boxes,
-                },
-            )
+            _register_record(Path(fn).name, file_path, img_id, w, h, boxes)
 
     records = [records_by_key[k] for k in sorted(records_by_key)]
     return records, seen_classes
@@ -599,10 +575,30 @@ def build_dataset(
     coco_images: list[dict[str, Any]] = []
     coco_annotations: list[dict[str, Any]] = []
     soft_score_records: list[dict[str, Any]] = []
-    next_ann_id = 1
     next_img_id = 1
     real_images = 0
     real_boxes = 0
+
+    def append_coco_box(image_id, category_id, x, y, bw, bh, crowd, is_pseudo, score):
+        # Keep the original COCO widths and heights for real boxes to avoid rounding twice.
+        ann = {
+            "id": len(coco_annotations) + 1,
+            "image_id": image_id,
+            "category_id": category_id,
+            "bbox": [round(x, 3), round(y, 3), round(bw, 3), round(bh, 3)],
+            "area": round(bw * bh, 3),
+            "iscrowd": crowd,
+            "is_pseudo": is_pseudo,
+        }
+        if soft_scores:
+            ann["score"] = round(score, 6) if is_pseudo else score
+        coco_annotations.append(ann)
+
+    def write_yolo_labels(name, lines, is_pseudo, scores):
+        path = labels_out / f"{Path(name).stem}.txt"
+        path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+        if soft_scores:
+            soft_score_records.append({"file": name, "is_pseudo": is_pseudo, "scores": scores})
 
     # 1. Emit real train2017 split if provided.
     if train_data is not None:
@@ -641,27 +637,12 @@ def build_dataset(
                     yolo_lines.append(_format_yolo_line(box, w, h))
                     real_scores.append(1.0)
                 else:
-                    out_ann = {
-                        "id": next_ann_id,
-                        "image_id": img_id,
-                        "category_id": cat_id,
-                        "bbox": [round(x, 3), round(y, 3), round(bw, 3), round(bh, 3)],
-                        "area": round(bw * bh, 3),
-                        "iscrowd": int(ann.get("iscrowd", 0)),
-                        "is_pseudo": False,
-                    }
-                    if soft_scores:
-                        out_ann["score"] = 1.0
-                    coco_annotations.append(out_ann)
-                    next_ann_id += 1
+                    append_coco_box(
+                        img_id, cat_id, x, y, bw, bh, int(ann.get("iscrowd", 0)),
+                        is_pseudo=False, score=1.0,
+                    )
             if fmt == "yolo":
-                lbl_path = labels_out / f"{Path(fn).stem}.txt"
-                lbl_path.write_text(
-                    ("\n".join(yolo_lines) + "\n") if yolo_lines else "",
-                    encoding="utf-8",
-                )
-                if soft_scores:
-                    soft_score_records.append({"file": fn, "is_pseudo": False, "scores": real_scores})
+                write_yolo_labels(fn, yolo_lines, is_pseudo=False, scores=real_scores)
 
     # 2. Emit filtered pseudo-labeled images.
     used_img_ids = {int(im["id"]) for im in coco_images}
@@ -687,12 +668,8 @@ def build_dataset(
 
         if fmt == "yolo":
             lines = [_format_yolo_line(b, w, h) for b in kept]
-            lbl_path = labels_out / f"{Path(fn).stem}.txt"
-            lbl_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
-            if soft_scores:
-                soft_score_records.append(
-                    {"file": fn, "is_pseudo": True, "scores": [round(b["score"], 6) for b in kept]}
-                )
+            scores = [round(b["score"], 6) for b in kept] if soft_scores else None
+            write_yolo_labels(fn, lines, is_pseudo=True, scores=scores)
         else:
             coco_images.append(
                 {"id": img_id, "file_name": fn, "width": w, "height": h, "is_pseudo": True}
@@ -701,19 +678,10 @@ def build_dataset(
                 bw = b["x2"] - b["x1"]
                 bh = b["y2"] - b["y1"]
                 cat_id = idx_to_coco[b["class"]]
-                ann: dict[str, Any] = {
-                    "id": next_ann_id,
-                    "image_id": img_id,
-                    "category_id": cat_id,
-                    "bbox": [round(b["x1"], 3), round(b["y1"], 3), round(bw, 3), round(bh, 3)],
-                    "area": round(bw * bh, 3),
-                    "iscrowd": 0,
-                    "is_pseudo": True,
-                }
-                if soft_scores:
-                    ann["score"] = round(b["score"], 6)
-                coco_annotations.append(ann)
-                next_ann_id += 1
+                append_coco_box(
+                    img_id, cat_id, b["x1"], b["y1"], bw, bh,
+                    crowd=0, is_pseudo=True, score=b["score"],
+                )
 
         pseudo_boxes += len(kept)
         for b in kept:
@@ -895,31 +863,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def dataset_options(args: argparse.Namespace) -> dict[str, Any]:
+    """Map the export options shared with pseudo_label.py to build_dataset keywords."""
+    return dict(
+        fmt=args.format,
+        min_conf=args.min_conf,
+        per_class_conf_path=args.per_class_conf,
+        class_topk=args.class_topk,
+        max_det_per_image=args.max_det_per_image,
+        soft_scores=args.soft_scores,
+        train_annotations=args.train_annotations,
+        train_images_dir=args.train_images_dir,
+        val_annotations=args.val_annotations,
+        val_images_dir=args.val_images_dir,
+        exclude_val=args.exclude_val,
+        allow_no_val_guard=args.allow_no_val_guard,
+        overwrite=args.overwrite,
+        link_mode=args.link_mode,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     a = parse_args(argv)
     summary = build_dataset(
         predictions=a.predictions,
         output_dir=a.output,
-        fmt=a.format,
-        min_conf=a.min_conf,
-        per_class_conf_path=a.per_class_conf,
-        class_topk=a.class_topk,
-        max_det_per_image=a.max_det_per_image,
         min_box_px=a.min_box_px,
         keep_empty=a.keep_empty,
-        soft_scores=a.soft_scores,
         unlabeled_info=a.unlabeled_info,
         unlabeled_dir=a.unlabeled_dir,
-        train_annotations=a.train_annotations,
-        train_images_dir=a.train_images_dir,
         categories_path=a.categories,
-        val_annotations=a.val_annotations,
-        val_images_dir=a.val_images_dir,
         forbidden_ids_path=a.forbidden_ids,
-        exclude_val=a.exclude_val,
-        allow_no_val_guard=a.allow_no_val_guard,
-        overwrite=a.overwrite,
-        link_mode=a.link_mode,
+        **dataset_options(a),
     )
     print(json.dumps(summary, indent=2))
     return 0

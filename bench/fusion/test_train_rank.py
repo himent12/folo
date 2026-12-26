@@ -2,19 +2,15 @@
 
 import json
 import math
-import os
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
 
 FUSION_DIR = Path(__file__).resolve().parent
-if str(FUSION_DIR) not in sys.path:
-    sys.path.insert(0, str(FUSION_DIR))
-
+sys.path[:0] = [str(FUSION_DIR), str(FUSION_DIR.parent)]
+from _test_support import make_temp_dir, run_script  # noqa: E402
 import train_rank  # noqa: E402
 
 EXPECTED_KEYS = {"num_features", "center", "gain", "bias", "output", "linear", "shift", "input"}
@@ -50,10 +46,7 @@ class TrainRankJsonTest(unittest.TestCase):
 
     def test_cli_json_flag_and_extension_export_25_and_27_tables(self) -> None:
         rng = np.random.default_rng(23)
-        tmp_root = os.environ.get("FOLO_TEST_TMP") or None
-        if tmp_root:
-            Path(tmp_root).mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="folo-train-rank-", dir=tmp_root) as tmp:
+        with make_temp_dir("folo-train-rank-") as tmp:
             root = Path(tmp)
             for with_iou, expected_features, extra_flags, out_name in [
                 (False, 25, [], "table25.json"),
@@ -63,9 +56,8 @@ class TrainRankJsonTest(unittest.TestCase):
                 rows_path = root / f"rows_{expected_features}.bin"
                 rows.tofile(rows_path)
                 out_path = root / out_name
-                cmd = [
-                    sys.executable,
-                    str(FUSION_DIR / "train_rank.py"),
+                proc = run_script(
+                    FUSION_DIR / "train_rank.py",
                     str(rows_path),
                     str(out_path),
                     "--steps",
@@ -73,8 +65,7 @@ class TrainRankJsonTest(unittest.TestCase):
                     "--batch",
                     "16",
                     *extra_flags,
-                ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 doc = json.loads(out_path.read_text(encoding="utf8"))
                 assert_matches_loaded_rank_table_schema(self, doc, expected_features)
