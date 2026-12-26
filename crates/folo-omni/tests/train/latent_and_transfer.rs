@@ -11,8 +11,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, no_grad};
 use folo_data::Dataset;
 use folo_data::world::{
-    FlipActionMap, FrameNormalize, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, StartPadding,
-    WindowSampling, WorldBoxSidecar,
+    FlipActionMap, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, WorldBoxSidecar,
 };
 use folo_nn::io::{
     BestState, CheckpointParts, FileKind, FileMetadata, FloatDType, Metadata, ModelConfig, RngState,
@@ -22,7 +21,7 @@ use folo_nn::optim::{AdamW, StandardGroups};
 use folo_nn::{Conv2d, Conv2dConfig, DecayKind, LrSchedule, ModelEma, Module, TensorKind};
 use folo_omni::{
     FoloOmniModel, OmniBestMetric, OmniModelConfig, OmniObjectiveConfig, OmniRolloutEngine, OmniScale,
-    OmniTrainConfig, OmniTrainer, OmniWeightsMeta, save_omni_weights, transfer_from_world_or_vision,
+    OmniTrainConfig, OmniTrainer, transfer_from_world_or_vision,
 };
 use folo_test_support::TestDir;
 use folo_vision::model::FoloModel;
@@ -35,85 +34,11 @@ use folo_world::{
 
 use crate::common::disc_space;
 use crate::{
-    RenamedVisionDs, common, joint_cfg, make_arena_128_ds, make_arena_world_ds, make_tiny_vision_ds, mk_box,
-    new_model, new_world_tr, tensor_bits_map, tiny_arena_model_cfg, tiny_d4_vae, tiny_disc_cfg,
-    tiny_latent_arena_cfg, wrap_world,
+    FilteredTensors, RenamedVisionDs, assert_omni_forward_finite, clean_obj_cfg, common, joint_cfg,
+    make_arena_128_ds, make_arena_world_ds, make_tiny_vision_ds, mk_box, new_model, new_world_tr,
+    perturb_bn_and_gamma, save_omni_euler, seq_loader_cfg, tensor_bits_map, tensor_f32, tiny_arena_model_cfg,
+    tiny_d4_vae, tiny_disc_cfg, tiny_latent_arena_cfg, wrap_world,
 };
-
-struct FilteredTensors(Vec<(String, Tensor, TensorKind)>);
-impl FilteredTensors {
-    fn from_module(m: &dyn Module, keep: impl Fn(&str) -> bool) -> Self {
-        Self(
-            m.named_tensors()
-                .into_iter()
-                .filter(|nt| keep(&nt.name))
-                .map(|nt| (nt.name, nt.tensor, nt.kind))
-                .collect(),
-        )
-    }
-}
-impl Module for FilteredTensors {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        for (n, t, k) in &self.0 {
-            f(n, t, *k);
-        }
-    }
-}
-
-fn perturb_bn_and_gamma(m: &dyn Module, seed: u64) {
-    let mut rng = Rng::seed(seed);
-    let _ng = no_grad();
-    for nt in m.named_tensors() {
-        let len = nt.tensor.numel();
-        let vals: Option<Vec<f32>> = if nt.name.ends_with(".bn.weight") {
-            Some((0..len).map(|i| if i % 2 == 0 { 0.7 } else { -1.3 } + 0.1 * rng.next_f32()).collect())
-        } else if nt.name.ends_with(".bn.bias") {
-            Some((0..len).map(|_| (rng.next_f32() - 0.5) * 0.8).collect())
-        } else if nt.name.ends_with(".bn.running_mean") {
-            Some((0..len).map(|_| (rng.next_f32() - 0.5) * 1.2).collect())
-        } else if nt.name.ends_with(".bn.running_var") {
-            Some((0..len).map(|_| 0.25 + rng.next_f32() * 2.5).collect())
-        } else if nt.name.ends_with(".gamma_id") {
-            Some((0..len).map(|i| 0.35 + (i % 5) as f32 * 0.35).collect())
-        } else {
-            None
-        };
-        if let Some(v) = vals {
-            nt.tensor.copy_from(&Tensor::from_vec(v, nt.tensor.dims()).unwrap()).unwrap();
-        }
-    }
-}
-
-fn tensor_f32(m: &dyn Module, name: &str) -> Vec<f32> {
-    m.named_tensors().into_iter().find(|nt| nt.name == name).unwrap().tensor.to_vec::<f32>().unwrap()
-}
-
-fn assert_omni_forward_finite(model: &FoloOmniModel) {
-    let _ng = no_grad();
-    let cfg = model.config();
-    let ([w, h], c, l) = (cfg.image_size, cfg.latent_channels, cfg.context_len);
-    let mut rng = Rng::seed(1234);
-    let x = Tensor::randn([1, c, h, w], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let (head, neck, cls) = model.forward_vision(&x).unwrap();
-    for t in [&head.box_raw, &head.cls_raw, &neck.n3, &neck.n4, &neck.n5, &cls[0]] {
-        assert!(t.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
-    }
-    let ctx = Tensor::randn([1, c * l, h, w], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let out = model
-        .predict_velocity_omni(
-            &x,
-            &ctx,
-            &Tensor::from_vec(vec![0.5f32], [1]).unwrap(),
-            &Tensor::zeros([1]),
-            &Tensor::from_vec(vec![0u32; l], [1, l]).unwrap(),
-            None,
-            None,
-            true,
-        )
-        .unwrap();
-    assert!(out.velocity.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
-    assert!(out.future_pyramid.unwrap().f3.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
-}
 
 #[test]
 fn latent_trainer_joint_self_supervised_flip_lr_val_and_resume() {
@@ -133,11 +58,9 @@ fn latent_trainer_joint_self_supervised_flip_lr_val_and_resume() {
         sample: SampleConfig { num_steps: 1, ..SampleConfig::default() },
         objective: OmniObjectiveConfig {
             t_zero_prob: 1.0,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
             motion_flow_weight: 1.5,
             jepa_cosine_weight: 0.5,
-            ..OmniObjectiveConfig::default()
+            ..clean_obj_cfg()
         },
         ..joint_cfg(4, 2, 4105)
     };
@@ -218,11 +141,9 @@ fn latent_trainer_joint_self_supervised_flip_lr_val_and_resume() {
             },
             objective: OmniObjectiveConfig {
                 t_zero_prob: 1.0,
-                context_noise_prob: 0.0,
-                cfg_drop_prob: 0.0,
                 motion_flow_weight: 2.0,
                 jepa_cosine_weight: 0.5,
-                ..OmniObjectiveConfig::default()
+                ..clean_obj_cfg()
             },
             ..joint_cfg(4, 2, 4204)
         },
@@ -329,21 +250,10 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     let pl = SequenceLoader::new(
         wrap_world(rbase.clone(), Some(rsc.clone()), None, None),
         SequenceLoaderConfig {
-            batch_size: 1,
-            context_len: 2,
-            rollout_len: 1,
-            frame_stride: 1,
             size: [128, 128],
-            start_padding: StartPadding::RepeatFirst,
-            sampling: WindowSampling::AllWindows,
-            normalize: FrameNormalize::NegOneToOne,
-            workers: 0,
-            shuffle: true,
-            seed: 4502,
             terminal_oversample: 1,
             rare_class_oversample: 8,
-            load_boxes: true,
-            ..SequenceLoaderConfig::default()
+            ..seq_loader_cfg(1, true, 4502)
         },
     )
     .unwrap();
@@ -438,13 +348,7 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     let src_cfg = tiny_disc_cfg([32, 32], 4, 2, 9);
     let src_m = new_model(src_cfg.clone(), 40);
     let src_p = dir.path().join("src_omni.folo");
-    save_omni_weights(
-        &src_p,
-        &src_m,
-        &OmniWeightsMeta::new(src_cfg.clone(), OdeSolver::Euler, 4, None).unwrap(),
-        None,
-    )
-    .unwrap();
+    save_omni_euler(&src_p, &src_m, 4);
     let dst_m = new_model(tiny_disc_cfg([32, 32], 6, 2, 9).with_memory_channels(8), 41);
     let rep_o = transfer_from_world_or_vision(&dst_m, &src_p).unwrap();
     assert!(
@@ -468,7 +372,7 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     let wp = dir.path().join("world.folo");
     save_world_weights(&wp, &wm, &WorldWeightsMeta::new(wcfg, OdeSolver::Euler, 4, None).unwrap(), None)
         .unwrap();
-    let om = FoloOmniModel::new(src_cfg, &mut Rng::seed(71)).unwrap();
+    let om = new_model(src_cfg, 71);
     let rep_w = transfer_from_world_or_vision(&om, &wp).unwrap();
     assert!(
         rep_w.source_task == "world"
@@ -595,7 +499,7 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
         },
     )
     .unwrap();
-    let o_ema = FoloOmniModel::new(tiny_arena_model_cfg(2, 0), &mut Rng::seed(32)).unwrap();
+    let o_ema = new_model(tiny_arena_model_cfg(2, 0), 32);
     transfer_from_world_or_vision(&o_ema, &cp).unwrap();
     let got_e = tensor_f32(&o_ema, "encoder.stage5.0.conv1.weight");
     let want_e = tensor_f32(
@@ -607,19 +511,13 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     // Low-coverage warning triggers < 25% (folo-n -> Nano) and stays None on >= 25% (full omni -> Nano).
     let nano_cfg =
         OmniModelConfig::new(OmniScale::Nano, [32, 32], 4, 2, WorldActionConfig::Discrete { num_actions: 4 });
-    let mut o_nano = FoloOmniModel::new(nano_cfg.clone(), &mut Rng::seed(62)).unwrap();
+    let mut o_nano = new_model(nano_cfg.clone(), 62);
     let rep_low = transfer_from_world_or_vision(&o_nano, &v1_up).unwrap();
     assert!(
         rep_low.coverage() < 0.25 && rep_low.low_coverage_warning.as_deref().unwrap().contains("GroupNorm")
     );
     let full_p = dir.path().join("omni_nano.folo");
-    save_omni_weights(
-        &full_p,
-        &FoloOmniModel::new(nano_cfg.clone(), &mut Rng::seed(63)).unwrap(),
-        &OmniWeightsMeta::new(nano_cfg.clone(), OdeSolver::Euler, 1, None).unwrap(),
-        None,
-    )
-    .unwrap();
+    save_omni_euler(&full_p, &new_model(nano_cfg.clone(), 63), 1);
     let rep_hi = transfer_from_world_or_vision(&o_nano, &full_p).unwrap();
     assert!(rep_hi.coverage() >= 0.25 && rep_hi.low_coverage_warning.is_none());
 
@@ -631,10 +529,7 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     let (v2_up, v2_fp) = (dir.path().join("v2_u.folo"), dir.path().join("v2_f.folo"));
     v2_u.save(&v2_up).unwrap();
     v2_u.fused_eval_clone().unwrap().save(&v2_fp).unwrap();
-    let (ov2_u, ov2_f) = (
-        FoloOmniModel::new(nano_cfg.clone(), &mut Rng::seed(42)).unwrap(),
-        FoloOmniModel::new(nano_cfg.clone(), &mut Rng::seed(42)).unwrap(),
-    );
+    let (ov2_u, ov2_f) = (new_model(nano_cfg.clone(), 42), new_model(nano_cfg.clone(), 42));
     let (rv2u, rv2f) = (
         transfer_from_world_or_vision(&ov2_u, &v2_up).unwrap(),
         transfer_from_world_or_vision(&ov2_f, &v2_fp).unwrap(),
@@ -648,7 +543,7 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     let v2_spd = FoloV2Model::with_rng(FoloV2Config::new("n", 10).unwrap(), &mut Rng::seed(43)).unwrap();
     let spd_p = dir.path().join("v2_spd.folo");
     v2_spd.save(&spd_p).unwrap();
-    let o_spd = FoloOmniModel::new(nano_cfg, &mut Rng::seed(45)).unwrap();
+    let o_spd = new_model(nano_cfg, 45);
     let stem_b = tensor_f32(&o_spd, "encoder.stem_conv.conv.weight");
     let r_spd = transfer_from_world_or_vision(&o_spd, &spd_p).unwrap();
     assert!(
@@ -676,7 +571,7 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
         &DummyConv(Conv2d::new(Conv2dConfig::new(7, 7, 5).padding(2).bias(false), &mut Rng::seed(50))),
     )
     .unwrap();
-    let o_at = FoloOmniModel::new(tiny_arena_model_cfg(2, 0), &mut Rng::seed(51)).unwrap();
+    let o_at = new_model(tiny_arena_model_cfg(2, 0), 51);
     let at_before = tensor_bits_map(&o_at);
     assert!(transfer_from_world_or_vision(&o_at, &zm_p).is_err() && tensor_bits_map(&o_at) == at_before);
 

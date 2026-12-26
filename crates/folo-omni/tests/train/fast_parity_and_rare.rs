@@ -8,20 +8,17 @@ use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor};
 use folo_data::Split;
-use folo_data::world::{
-    FrameBox, FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling,
-    WorldDataset, render_object_mask,
-};
+use folo_data::world::{FrameBox, SequenceLoader, SequenceLoaderConfig, WorldDataset, render_object_mask};
 use folo_nn::Module;
 use folo_omni::{OmniObjective, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer, build_object_weight_map};
 use folo_test_support::TestDir;
 use folo_world::{OdeSolver, RolloutEngine, SampleConfig, WorldEvalConfig, WorldEvaluator};
 
 use crate::{
-    ImbalancedWorldDs, assert_grad_nonzero, common, corrupt_tensor_nan, find_param, joint_cfg,
+    ImbalancedWorldDs, assert_param_grads_nonzero, clean_obj_cfg, common, corrupt_tensor_nan, joint_cfg,
     joint_step_opt, make_arena_train_val_ds, make_arena_world_ds, make_tiny_vision_ds, mk_box, new_model,
-    new_vision_tr, new_world_tr, perturb_zero_inits, run_until_epoch, tensor_bits_map, tiny_arena_model_cfg,
-    tiny_disc_cfg, vision_cfg,
+    new_vision_tr, new_world_tr, perturb_zero_inits, run_until_epoch, seq_loader_cfg, tensor_bits_map,
+    tiny_arena_model_cfg, tiny_disc_cfg, vision_cfg,
 };
 
 #[test]
@@ -153,15 +150,18 @@ fn split_neck_roi_and_clean_row_reuse_parity() {
                     && (ol.future_det - rl.future_det).abs() < 1e-5
             );
             let gs = ol.total.backward().unwrap();
-            for n in [
-                "encoder.stem_conv.conv.weight",
-                "neck.out3_proj.conv.weight",
-                "predictive_gate.p3.gamma",
-                "future_adapter.proj3.conv.weight",
-                "dynamics.out_conv.weight",
-            ] {
-                assert_grad_nonzero(&gs, &find_param(&model, n), 1e-8, n);
-            }
+            assert_param_grads_nonzero(
+                &model,
+                &gs,
+                &[
+                    "encoder.stem_conv.conv.weight",
+                    "neck.out3_proj.conv.weight",
+                    "predictive_gate.p3.gamma",
+                    "future_adapter.proj3.conv.weight",
+                    "dynamics.out_conv.weight",
+                ],
+                1e-8,
+            );
         }
     }
 }
@@ -334,10 +334,8 @@ fn gpu_fused_det_loss_parity_and_deferred_grad_accum_smoke() {
         t_zero_prob: 0.0,
         logit_mean: 0.0,
         logit_std: 1.0,
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
         temporal_corrupt_prob: 0.5,
-        ..OmniObjectiveConfig::default()
+        ..clean_obj_cfg()
     })
     .unwrap();
     let lc = joint_step_opt(&obj, &model_cpu, None, &x1, &cx, &act, Some(&boxes), Some(&mem), 554).unwrap();
@@ -427,22 +425,9 @@ fn rare_class_oversample_loader_windows_and_worker_determinism() {
         );
     }
     let base_cfg = SequenceLoaderConfig {
-        batch_size: 4,
-        context_len: 2,
-        rollout_len: 1,
-        frame_stride: 1,
-        size: [32, 32],
-        start_padding: StartPadding::RepeatFirst,
-        sampling: WindowSampling::AllWindows,
-        normalize: FrameNormalize::NegOneToOne,
-        workers: 0,
-        shuffle: true,
-        drop_last: false,
-        seed: 77,
         terminal_oversample: 1,
         rare_class_oversample: 1,
-        load_boxes: true,
-        ..SequenceLoaderConfig::default()
+        ..seq_loader_cfg(4, true, 77)
     };
     let l1 = SequenceLoader::new(ds.clone(), base_cfg.clone()).unwrap();
     let l4a = SequenceLoader::new(

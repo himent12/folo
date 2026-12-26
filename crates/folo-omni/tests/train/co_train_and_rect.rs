@@ -4,21 +4,16 @@
 use std::sync::Arc;
 
 use folo_api::OmniTrainMode;
-use folo_data::world::{
-    FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling, WorldBoxSidecar,
-    WorldDataset,
-};
-use folo_data::{
-    AugmentConfig, BBox, DataLoader, Dataset, Image, InMemoryDataset, LoaderConfig, Sample, Split,
-};
+use folo_data::world::{WorldBoxSidecar, WorldDataset};
+use folo_data::{AugmentConfig, BBox, Dataset, Image, InMemoryDataset, Sample, Split};
 use folo_omni::{OmniBestMetric, OmniModelConfig, OmniScale, OmniTrainConfig, OmniTrainer};
 use folo_test_support::TestDir;
 use folo_world::{WorldActionConfig, WorldOptimizerChoice};
 
 use crate::{
-    RenamedVisionDs, joint_cfg, make_arena_world_ds, make_tiny_vision_ds, mk_box, new_model, new_vision_tr,
-    new_world_tr, resume_vis_cfg, snapshot_param_bits, tiny_arena_model_cfg, tiny_disc_cfg, vision_cfg,
-    wrap_world,
+    RenamedVisionDs, first_vision_batch, first_world_batch, joint_cfg, make_arena_world_ds,
+    make_tiny_vision_ds, mk_box, new_model, new_vision_tr, new_world_tr, resume_vis_cfg, snapshot_param_bits,
+    tiny_arena_model_cfg, tiny_disc_cfg, vision_cfg, wrap_world,
 };
 
 #[test]
@@ -100,35 +95,19 @@ fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
     );
 
     // Standalone step_world_batch & step_vision_batch also honor freeze_encoder_epochs.
+    let assert_enc_frozen = |before: &[(String, Vec<u32>)], after: &[(String, Vec<u32>)], tag: &str| {
+        for ((n, a), (_, b)) in before.iter().zip(after) {
+            if n.starts_with("encoder.") || n.starts_with("neck.") {
+                assert_eq!(a, b, "{tag} mutated frozen `{n}`");
+            }
+        }
+    };
     let m_sw = new_model(mcfg, 6402);
     let sw_init = snapshot_param_bits(&m_sw);
     let mut sw_tr = OmniTrainer::new_world(m_sw, train_ds.clone(), None, fcfg, None).unwrap();
-    let w_batch = SequenceLoader::new(
-        train_ds,
-        SequenceLoaderConfig {
-            batch_size: 2,
-            context_len: 2,
-            rollout_len: 1,
-            size: [32, 32],
-            start_padding: StartPadding::RepeatFirst,
-            sampling: WindowSampling::AllWindows,
-            normalize: FrameNormalize::NegOneToOne,
-            workers: 0,
-            load_boxes: true,
-            ..SequenceLoaderConfig::default()
-        },
-    )
-    .unwrap()
-    .epoch(0)
-    .next()
-    .unwrap()
-    .unwrap();
+    let w_batch = first_world_batch(train_ds, 2, true, false, false, 0);
     assert!(sw_tr.step_world_batch(&w_batch).unwrap().is_finite());
-    for ((n, a), (_, b)) in sw_init.iter().zip(snapshot_param_bits(sw_tr.model())) {
-        if n.starts_with("encoder.") || n.starts_with("neck.") {
-            assert_eq!(*a, b, "step_world_batch mutated frozen `{n}`");
-        }
-    }
+    assert_enc_frozen(&sw_init, &snapshot_param_bits(sw_tr.model()), "step_world_batch");
     let vdir = TestDir::new("omni-step-freeze-vis");
     let (vds, _, vmcfg) = make_tiny_vision_ds(&vdir, 4, 32, 6404);
     let m_sv = new_model(vmcfg, 6405);
@@ -141,21 +120,9 @@ fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
         None,
     )
     .unwrap();
-    let v_batch = DataLoader::new(
-        vds.clone(),
-        LoaderConfig { batch_size: 2, imgsz: 32, workers: 0, augment: None, ..LoaderConfig::default() },
-    )
-    .unwrap()
-    .epoch(0)
-    .next()
-    .unwrap()
-    .unwrap();
+    let v_batch = first_vision_batch(vds, 2, 32, false, false, 0);
     assert!(sv_tr.step_vision_batch(&v_batch).unwrap().is_finite());
-    for ((n, a), (_, b)) in sv_init.iter().zip(snapshot_param_bits(sv_tr.model())) {
-        if n.starts_with("encoder.") || n.starts_with("neck.") {
-            assert_eq!(*a, b, "step_vision_batch mutated frozen `{n}`");
-        }
-    }
+    assert_enc_frozen(&sv_init, &snapshot_param_bits(sv_tr.model()), "step_vision_batch");
 }
 
 #[test]
@@ -245,36 +212,8 @@ fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
     let ckpt = ct_run.path().join("weights/last.folo");
     let mut unatt =
         OmniTrainer::resume(&ckpt, unboxed_w.clone(), None, Some(ct_run.path().to_path_buf())).unwrap();
-    let wb_u = SequenceLoader::new(
-        unboxed_w.clone(),
-        SequenceLoaderConfig {
-            batch_size: 2,
-            context_len: 2,
-            rollout_len: 1,
-            size: [32, 32],
-            normalize: FrameNormalize::NegOneToOne,
-            shuffle: false,
-            start_padding: StartPadding::RepeatFirst,
-            sampling: WindowSampling::AllWindows,
-            workers: 0,
-            load_boxes: false,
-            ..SequenceLoaderConfig::default()
-        },
-    )
-    .unwrap()
-    .epoch(0)
-    .next()
-    .unwrap()
-    .unwrap();
-    let vb_u = DataLoader::new(
-        ct_vis.clone(),
-        LoaderConfig { batch_size: 2, imgsz: 32, workers: 0, augment: None, ..LoaderConfig::default() },
-    )
-    .unwrap()
-    .epoch(0)
-    .next()
-    .unwrap()
-    .unwrap();
+    let wb_u = first_world_batch(unboxed_w.clone(), 2, false, false, false, 0);
+    let vb_u = first_vision_batch(ct_vis.clone(), 2, 32, false, false, 0);
     assert!(
         unatt.train_epoch(1, None).is_err()
             && unatt.run_steps(1, None, None).is_err()

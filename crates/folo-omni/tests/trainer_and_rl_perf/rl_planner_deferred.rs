@@ -5,16 +5,13 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device};
 use folo_data::world::Action;
 use folo_nn::Module;
-use folo_omni::{
-    BatchedOmniRolloutEngine, OmniActorCritic, OmniActorCriticConfig, OmniPlanner, OmniPlannerConfig,
-    OmniRlTrainConfig, OmniRlTrainReport, OmniRlTrainer,
-};
+use folo_omni::{OmniPlanner, OmniPlannerConfig, OmniRlTrainReport, OmniRlTrainer};
 use folo_test_support::TestDir;
-use folo_world::{PlannerConfig, PlannerKind, SymlogTwoHot, WorldValueHead, WorldValueHeadConfig};
+use folo_world::{PlannerConfig, PlannerKind, WorldValueHead, WorldValueHeadConfig};
 
 use super::common::{
-    arena_classes, assert_named_tensors_close, gpu, make_arena_world_ds, make_tiny_arena_model, max_abs_diff,
-    sample_euler,
+    arena_classes, assert_named_tensors_close, batched_eng, gpu, make_arena_world_ds, make_tiny_arena_model,
+    max_abs_diff, neural_obj, new_ac, rl_cfg, small_ac_cfg,
 };
 
 fn assert_rl_reports_close(a: &OmniRlTrainReport, b: &OmniRlTrainReport, tol: f32, label: &str) {
@@ -28,7 +25,6 @@ fn assert_rl_reports_close(a: &OmniRlTrainReport, b: &OmniRlTrainReport, tol: f3
 fn omni_rl_trainer_and_planner_deferred_readback_parity() {
     let dir = TestDir::new("omni-w4-rl-planner-parity");
     let ds = make_arena_world_ds(&dir, 3, 10, true, 4501);
-    let sample_cfg = sample_euler(1, true);
 
     let mk_rl = |device: Device,
                  use_q: bool,
@@ -41,27 +37,17 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
         if f16 {
             model.to_dtype(DType::F16).unwrap();
         }
-        let ac_cfg = OmniActorCriticConfig::for_model(model.config())
-            .with_hidden_dim(24)
-            .with_num_layers(2)
-            .with_num_critics(2)
-            .with_q_critic(use_q)
-            .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap());
-        let rl_cfg = OmniRlTrainConfig::default()
-            .with_iterations(iters)
-            .with_batch_size(bs)
-            .with_imagination_horizon(h)
+        let ac_cfg = small_ac_cfg(model.config(), 24, 2, 2, 21).with_q_critic(use_q);
+        let cfg = rl_cfg(iters, bs, h, 4503)
             .with_lrs(2e-3, 2e-3)
             .with_curiosity_beta(0.15)
             .with_prioritized_replay_alpha(0.6)
             .with_objectives(objs)
-            .with_sample(sample_cfg)
-            .with_seed(4503)
             .with_device(device);
-        OmniRlTrainer::new(model, ac_cfg, rl_cfg, ds.as_ref()).unwrap()
+        OmniRlTrainer::new(model, ac_cfg, cfg, ds.as_ref()).unwrap()
     };
 
-    let neural_only = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+    let neural_only = neural_obj();
     let immediate_ref = vec![
         OmniPlanObjective::NeuralReward { weight: 1.0 },
         OmniPlanObjective::KeepVisible { class_name: arena_classes()[0].clone(), bonus: 0.0 },
@@ -155,7 +141,7 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
             if let Some(p) = ppf {
                 pcfg = pcfg.with_policy_prior_fraction(p);
             }
-            let eng = BatchedOmniRolloutEngine::new(m, sample_cfg, bs, 4512).unwrap();
+            let eng = batched_eng(m, bs, 1, true, 4512);
             if f16 {
                 assert_eq!(eng.dtype(), DType::F16);
             }
@@ -173,15 +159,7 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
                 pl = pl.with_value_head(vh).unwrap();
             }
             if with_ac {
-                let mut ac = OmniActorCritic::new(
-                    OmniActorCriticConfig::for_model(&mcfg)
-                        .with_hidden_dim(16)
-                        .with_num_layers(1)
-                        .with_num_critics(2)
-                        .with_twohot(SymlogTwoHot::new(15, 10.0).unwrap()),
-                    &mut Rng::seed(4514),
-                )
-                .unwrap();
+                let mut ac = new_ac(small_ac_cfg(&mcfg, 16, 1, 2, 15), 4514);
                 if !device.is_cpu() {
                     ac.to_device(device).unwrap();
                 }

@@ -2,7 +2,6 @@
 //! controls (`stal_min_px`, `min_box_size`, `Vfl`, `Qfl`, `mal_gamma`, `subcell_weight`,
 //! `dfl_margin` serde/checkpoint round-trip, and `omni -> omni` / `vision -> omni` transfer guards).
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use folo_api::OmniTrainMode;
@@ -12,9 +11,8 @@ use folo_data::{BBox, Dataset, Image, Sample, Split};
 use folo_nn::Module;
 use folo_nn::io::FoloFile;
 use folo_omni::{
-    FoloOmniModel, MAX_DFL_MARGIN, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale,
-    OmniTrainConfig, OmniTrainer, OmniWeightsMeta, load_omni_weights, save_omni_weights,
-    transfer_from_world_or_vision,
+    MAX_DFL_MARGIN, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
+    OmniTrainer, OmniWeightsMeta, load_omni_weights, save_omni_weights, transfer_from_world_or_vision,
 };
 use folo_test_support::TestDir;
 use folo_vision::boxes::Xyxy;
@@ -22,7 +20,10 @@ use folo_vision::loss::{ClsLossKind, ImageTargets, LossConfig, assign_batch};
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_world::{OdeSolver, WorldActionConfig};
 
-use super::{assert_grad_nonzero, common, new_model, new_vision_tr, tiny_disc_cfg};
+use super::{
+    assert_json_omits_and_roundtrips, assert_param_grads_nonzero, common, new_model, new_vision_tr,
+    save_omni_euler, tensor_bits_map, tiny_disc_cfg,
+};
 
 const BOX_MARGIN_HEAD_NAMES: [&str; 12] = [
     "detect_head.box.p3.out.weight",
@@ -38,16 +39,6 @@ const BOX_MARGIN_HEAD_NAMES: [&str; 12] = [
     "detect_head.box.p5.iou_out.weight",
     "detect_head.box.p5.iou_out.bias",
 ];
-
-fn tensor_bits_map(m: &FoloOmniModel) -> BTreeMap<String, Vec<u32>> {
-    m.named_tensors()
-        .into_iter()
-        .map(|nt| {
-            let v: Vec<u32> = common::to_cpu_f32(&nt.tensor).into_iter().map(f32::to_bits).collect();
-            (nt.name, v)
-        })
-        .collect()
-}
 
 struct TinySubStrideDataset {
     classes: Vec<String>,
@@ -116,10 +107,7 @@ fn dfl_margin_config_serde_and_checkpoint_round_trip() {
     assert!(m4.same_architecture(&m4.clone()));
 
     // `dfl_margin == 0` omits the key (100% bit-identical to legacy metadata); `4` preserves it.
-    let j0 = serde_json::to_string(&base).unwrap();
-    assert!(!j0.contains("dfl_margin"), "dfl_margin=0 must omit field from JSON: {j0}");
-    let legacy_loaded: OmniModelConfig = serde_json::from_str(&j0).unwrap();
-    assert_eq!(legacy_loaded, base);
+    let _ = assert_json_omits_and_roundtrips(&base, &["dfl_margin"]);
 
     let j4 = serde_json::to_string(&m4).unwrap();
     assert!(j4.contains("\"dfl_margin\":4"), "dfl_margin=4 must serialize field: {j4}");
@@ -182,20 +170,8 @@ fn dfl_margin_transfer_guards_omni_and_vision() {
     let src_m4 = new_model(cfg_m4.clone(), 102);
     let p_omni_m0 = dir.join("omni_m0.folo");
     let p_omni_m4 = dir.join("omni_m4.folo");
-    save_omni_weights(
-        &p_omni_m0,
-        &src_m0,
-        &OmniWeightsMeta::new(cfg_m0.clone(), OdeSolver::Euler, 1, None).unwrap(),
-        None,
-    )
-    .unwrap();
-    save_omni_weights(
-        &p_omni_m4,
-        &src_m4,
-        &OmniWeightsMeta::new(cfg_m4.clone(), OdeSolver::Euler, 1, None).unwrap(),
-        None,
-    )
-    .unwrap();
+    save_omni_euler(&p_omni_m0, &src_m0, 1);
+    save_omni_euler(&p_omni_m4, &src_m4, 1);
 
     enum Source {
         Omni,
@@ -314,15 +290,13 @@ fn stal_min_px_lifts_sub_stride_target_on_cpu_and_gpu() {
     let loss_cpu = obj.compute_vision_only_step(&model, &x, &starved_norm).unwrap();
     let cv = loss_cpu.values();
     assert!(cv.is_finite() && cv.det > 0.0);
-    let grads_cpu = loss_cpu.total.backward().unwrap();
-    for pname in [
+    let head_params = [
         "detect_head.box.p3.out.weight",
         "detect_head.box.p3.iou_out.weight",
         "detect_head.cls.p3.out.weight",
-    ] {
-        let p = model.named_parameters().into_iter().find(|(n, _)| n == pname).unwrap().1;
-        assert_grad_nonzero(&grads_cpu, &p, 1e-7, pname);
-    }
+    ];
+    let grads_cpu = loss_cpu.total.backward().unwrap();
+    assert_param_grads_nonzero(&model, &grads_cpu, &head_params, 1e-7);
 
     // GPU clean host-assigner fallback + GPU differentiable loss parity & finite gradients.
     let Some(gpu_dev) = common::gpu() else { return };
@@ -339,18 +313,7 @@ fn stal_min_px_lifts_sub_stride_target_on_cpu_and_gpu() {
         gv.det
     );
     let grads_gpu = loss_gpu.total.backward().unwrap();
-    for pname in [
-        "detect_head.box.p3.out.weight",
-        "detect_head.box.p3.iou_out.weight",
-        "detect_head.cls.p3.out.weight",
-    ] {
-        let p = model_g.named_parameters().into_iter().find(|(n, _)| n == pname).unwrap().1;
-        let g = grads_gpu.get(&p).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-        assert!(
-            g.iter().all(|v| v.is_finite()) && g.iter().any(|v| v.abs() > 1e-7),
-            "GPU STAL grad `{pname}`"
-        );
-    }
+    assert_param_grads_nonzero(&model_g, &grads_gpu, &head_params, 1e-7);
 }
 
 #[test]

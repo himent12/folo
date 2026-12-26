@@ -10,20 +10,20 @@ use folo_world::{BatchedNoiseMode, PlannerConfig, PlannerKind, SymlogTwoHot, Wor
 
 use folo_omni::rl::{OmniRlFeatureMode, extract_rl_features_from_ctx_mode};
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, OmniActorCriticConfig, OmniModelConfig, OmniPlanner,
-    OmniPlannerConfig, OmniRlTrainConfig, OmniRlTrainer, OmniScale,
+    OmniActorCriticConfig, OmniModelConfig, OmniPlanner, OmniPlannerConfig, OmniRlTrainer, OmniScale,
 };
 
 use super::{
     assert_close, cont_space, disc_space, gpu, make_synthetic_episode, make_test_image, make_tiny_model,
-    neural_obj, new_ac, perturb_zero_inits, sample_1_det, set_critic_bias_ends, small_ac_cfg,
-    small_sota_ac_cfg, synthetic_ctx, tiny_disc_cfg, with_named_params,
+    neural_obj, new_ac, new_model, new_perturbed_model, planner_eng, rl_cfg, rl_sota_cfg, sample_1_det,
+    set_critic_bias_ends, small_ac_cfg, small_sota_ac_cfg, synthetic_ctx, test_images, tiny_disc_cfg,
+    with_named_params, zero_params,
 };
 
 #[test]
 fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     let sample_1 = sample_1_det();
-    let frames = vec![make_test_image(32, 32, 0), make_test_image(32, 32, 1)];
+    let frames = test_images(32, 32, &[0, 1]);
     // 1. Chunked BeamSearch with beam_width (5) > batch_size (2) matches in-place (batch_size=15).
     let csp = cont_space(2, -1.0, 1.0);
     let cm = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 4, 8101);
@@ -48,16 +48,11 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     .with_policy_prior_weight(0.2)
     .with_value_weight(1.0);
     let run_beam = |bs: usize| {
-        OmniPlanner::from_engine(
-            BatchedOmniRolloutEngine::new(cm.clone_weights().unwrap(), sample_1, bs, 8104).unwrap(),
-            csp.clone(),
-            bcfg.clone(),
-        )
-        .unwrap()
-        .with_actor_critic(cac.clone_weights().unwrap())
-        .unwrap()
-        .plan_from_context_frames(&frames)
-        .unwrap()
+        planner_eng(cm.clone_weights().unwrap(), bs, 1, true, 8104, csp.clone(), bcfg.clone())
+            .with_actor_critic(cac.clone_weights().unwrap())
+            .unwrap()
+            .plan_from_context_frames(&frames)
+            .unwrap()
     };
     let (rf, rs) = (run_beam(15), run_beam(2));
     assert!(
@@ -67,7 +62,7 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     // 2. Survival weighting prevents dead branches from accumulating step-1 continuous log-density.
     let dmcfg =
         OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 2, 1, WorldActionConfig::Continuous { dim: 1 });
-    let dm = FoloOmniModel::new(dmcfg.clone(), &mut Rng::seed(1105)).unwrap();
+    let dm = new_model(dmcfg.clone(), 1105);
     {
         let _ng = no_grad();
         let p: std::collections::HashMap<_, _> = dm.named_parameters().into_iter().collect();
@@ -164,21 +159,14 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
 
     // 3. FuturePyramid h=1 without object_prior + terminal curiosity gating + Q-critic root PER.
     let np_cfg = tiny_disc_cfg([32, 32], 2, 2, 3).with_object_prior(false);
-    let np_m = FoloOmniModel::new(np_cfg.clone(), &mut Rng::seed(9301)).unwrap();
-    perturb_zero_inits(&np_m, &mut Rng::seed(9302));
+    let np_m = new_perturbed_model(np_cfg.clone(), 9301);
     let np_ac = new_ac(small_sota_ac_cfg(&np_cfg, 24, 1, 2, 21).with_simnorm_groups(4), 9303);
     assert!(
         OmniRlTrainer::from_episodes(
             np_m,
             np_ac,
             disc_space(3),
-            OmniRlTrainConfig::sota()
-                .with_iterations(2)
-                .with_batch_size(2)
-                .with_imagination_horizon(2)
-                .with_use_future_pyramid_features(true)
-                .with_sample(sample_1)
-                .with_seed(9304),
+            rl_sota_cfg(2, 2, 2, 9304).with_use_future_pyramid_features(true),
             vec![make_synthetic_episode(4, 3, 0.3)]
         )
         .unwrap()
@@ -190,7 +178,7 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
 
     let m2cfg = tiny_disc_cfg([32, 32], 2, 1, 2);
     let mk_done_m = |bias: [f32; 2]| {
-        let m = FoloOmniModel::new(m2cfg.clone(), &mut Rng::seed(9501)).unwrap();
+        let m = new_model(m2cfg.clone(), 9501);
         with_named_params(&m, |n, p| {
             if n == "dynamics.reward_done_head.done_out.bias" {
                 p.copy_from(&Tensor::from_vec(bias.to_vec(), p.dims()).unwrap()).unwrap();
@@ -205,15 +193,10 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     let sp2 = disc_space(2);
     let ac_cur = new_ac(small_ac_cfg(&m2cfg, 16, 1, 2, 21), 9502);
     set_critic_bias_ends(&ac_cur.critics, 21, 5.0, true);
-    let ccfg = OmniRlTrainConfig::default()
-        .with_iterations(1)
-        .with_batch_size(2)
-        .with_imagination_horizon(1)
+    let ccfg = rl_cfg(1, 2, 1, 9503)
         .with_td_lambda(0.0, 0.0)
         .with_offline_critic_weight(0.0)
-        .with_curiosity_beta(0.5)
-        .with_sample(sample_1)
-        .with_seed(9503);
+        .with_curiosity_beta(0.5);
     let run_done = |bias: [f32; 2]| {
         OmniRlTrainer::from_episodes(
             mk_done_m(bias),
@@ -239,11 +222,7 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
             .with_twohot(SymlogTwoHot::new(21, 5.0).unwrap()),
         9602,
     );
-    with_named_params(&ac_per.actor, |n, p| {
-        if n == "out.weight" || n == "out.bias" {
-            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
-        }
-    });
+    zero_params(&ac_per.actor, |n| n == "out.weight" || n == "out.bias");
     {
         let _ng = no_grad();
         for nt in ac_per.active_target_critics_module().named_tensors() {
@@ -255,15 +234,10 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
             }
         }
     }
-    let mut pcfg = OmniRlTrainConfig::default()
-        .with_iterations(1)
-        .with_batch_size(2)
-        .with_imagination_horizon(1)
+    let mut pcfg = rl_cfg(1, 2, 1, 9603)
         .with_td_lambda(0.0, 0.0)
         .with_offline_critic_weight(0.0)
-        .with_prioritized_replay_alpha(0.6)
-        .with_sample(sample_1)
-        .with_seed(9603);
+        .with_prioritized_replay_alpha(0.6);
     pcfg.critic_slow_reg = 0.0;
     let mut tr_per = OmniRlTrainer::from_episodes(
         mk_done_m([20.0, -20.0]),
