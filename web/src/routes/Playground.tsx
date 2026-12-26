@@ -471,6 +471,7 @@ export default function Playground() {
                 only={only.get()} activeIdx={activeIdx.get()} selectedIdx={selectedIdx.get()} bind:hover={hover} pickFromImage={pickFromImage}
                 predicting={predicting.get()} unsyncedPreview={unsyncedPreviewState()} engine={engine} sheetShown={sheetShown.get()}
                 tablet={tablet.get()} o2o={effectiveO2o.get()} rail={!narrow.current} bind:conf={conf} bind:iou={iou} onIouEdit={editIou}
+                hasPerClassConf={hasPerClassConf(perClassConf.get())}
                 result={displayA.get() ? result.get() : null} rows={displayA.get() ? rows.get() : []} hidden={hidden.get()}
                 maxDet={maxDet.get()} weightsMissing={weightsMissing.get()} bind:moreBtn={moreBtn} closeSheet={closeSheet}
                 bind:moreOpen={moreOpen} sheetTitle={sheetTitle.get()} bind:sheetEl={sheetEl} resetButton={resetButton} moreBody={moreBody}

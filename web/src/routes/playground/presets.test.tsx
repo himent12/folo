@@ -11,6 +11,7 @@ import { jsonRes, stubFetchCalls } from '$lib/api/testHelpers.testing';
 import type { InferencePreset, PredictOptions } from '$lib/api/types';
 import { BrowserEngine, DEFAULT_INFERENCE_CONFIG, effectiveSummary } from '$lib/inference/browser';
 import Playground from '../Playground';
+import ImagePanel from './ImagePanel';
 import InferenceOptions, { useInferenceOptions } from './InferenceOptions';
 import { askWithFloors, filterIouFor, playgroundEffective, presetCacheKey, type RunOn, type Source } from './predict';
 import PresetProfile, { parseBudgetMs, resolvePresetAvailability, usePresetProfiler, type PresetProfilerInput } from './PresetProfile';
@@ -19,7 +20,7 @@ import { playgroundPath, presetFromUrl, session } from './session';
 import {
   balancedPrediction, btn, cleanupPlayground, click, clickTab, makeBatchItem, makeBatchSessionInput, makeBox, makeDeferred, makeFakeWasm,
   makeFileSource, makeLiveApi, makePred, mountController, mountView, openPlaygroundSample, PNG_1X1, q, setInput,
-  until, waitUrlSettled,
+  setViewportWidth, until, waitUrlSettled,
 } from './testHelpers';
 
 afterEach(() => { cleanupPlayground(); document.body.innerHTML = ''; });
@@ -441,5 +442,111 @@ describe('Playground inference presets & latency-budget profiling', () => {
     flush();
     expect(profiler.availability.get().profile).toBe(true);
     expect(profiler.availability.get().profileNote).toBeNull();
+  });
+
+  it('displays effective preset/override IoU, calibrated/per-class conf, and omits o2o IoU in compact .vfoot', async () => {
+    setViewportWidth(820);
+    const { target, view } = await openPlaygroundSample(pg, { path: '#/playground?model=folo-n&conf=0.453' });
+    const vfoot = () => q(target, '.vfoot');
+    const iouBadge = () => [...vfoot().querySelectorAll<HTMLElement>('.fi')].find((el) => el.textContent?.startsWith('IoU '));
+    const confBadge = () => [...vfoot().querySelectorAll<HTMLElement>('.fi')].find((el) => /conf|per-class/i.test(el.textContent ?? ''));
+
+    // Balanced preset on COCO o2m resolves to IoU 0.78 even though the slider defaults to 0.70.
+    await until(() => iouBadge()?.textContent === 'IoU 0.78', 'effective Balanced IoU in .vfoot');
+    expect(iouBadge()?.classList.contains('wide')).toBe(false);
+    expect(confBadge()?.textContent).toBe('conf ≥ 0.453');
+    expect(confBadge()?.classList.contains('wide')).toBe(true);
+
+    // Explicit slider override to 0.70 overrides the 0.78 preset and stays visible in .vfoot.
+    const quickIou = q<HTMLInputElement>(target, '#pg-iou-quick');
+    setInput(quickIou, '0.7');
+    await until(() => iouBadge()?.textContent === 'IoU 0.70' && !iouBadge()?.classList.contains('wide'), 'explicit 0.70 override in .vfoot');
+
+    // Accurate preset resets IoU override back to effective 0.78.
+    click(btn(target, 'More settings', '.more-btn button'));
+    const pop = await until(() => target.querySelector<HTMLElement>('#pg-more'), 'tablet popover');
+    click(btn(pop, /^Accurate$/));
+    await until(() => iouBadge()?.textContent === 'IoU 0.78', 'Accurate IoU in .vfoot');
+    expect(iouBadge()?.classList.contains('wide')).toBe(false);
+
+    // Fast preset uses live client-side slider IoU (hidden via .wide at default 0.70, visible when dragged).
+    click(btn(pop, /^Fast$/));
+    await until(() => iouBadge()?.textContent === 'IoU 0.70' && iouBadge()?.classList.contains('wide'), 'Fast default IoU in .vfoot');
+    setInput(quickIou, '0.45');
+    expect(iouBadge()?.textContent).toBe('IoU 0.45');
+    expect(iouBadge()?.classList.contains('wide')).toBe(false);
+
+    // Per-class confidence override surfaces in .vfoot instead of a misleading single global conf.
+    click(q<HTMLButtonElement>(pop, 'button.pc-toggle'));
+    setInput(q<HTMLInputElement>(pop, '[data-class-threshold-row="0"] input[type="range"]'), '0.6');
+    expect(confBadge()?.textContent).toBe('per-class conf');
+    expect(confBadge()?.classList.contains('wide')).toBe(false);
+    view.unmount();
+    cleanupPlayground();
+
+    // End-to-end o2o models never show IoU in .vfoot, even when detected via effective.head.
+    setViewportWidth(390);
+    const { target: o2oTarget, view: o2oView } = await openPlaygroundSample(pg, { path: '#/playground?model=m_shapes_s' });
+    expect(q(o2oTarget, '.vfoot').textContent).not.toContain('IoU');
+    o2oView.unmount();
+    cleanupPlayground();
+
+    // Standalone ImagePanel guards: effective.head === 'o2o' without o2o prop, loose iou=1 fallback, and Compare conf formatting.
+    const bal = balancedPrediction();
+    const mountPanel = (over: {
+      pred: ReturnType<typeof makePred> | null; iou?: number; conf?: number; hasPerClassConf?: boolean;
+      compareFacts?: { countA: number | null; countB: number | null; deltaText: string | null; side: string; selected: undefined } | null;
+    }) => mountView(() => (
+      <ImagePanel
+        notice={null} badFile={null} model={null} chooseWeights={() => {}} browse={() => {}}
+        error={null} oom={false} browserOff={null} smaller={null} localBackend="cpu" chooseModel={() => {}}
+        ondragover={() => {}} ondragleave={() => {}} ondrop={() => {}}
+        source={{ kind: 'file', file: new File([], 'a.jpg'), name: 'a.jpg', url: 'blob:a', width: 100, height: 100 }}
+        onSeg={() => {}} runOnNote={null} sourceName="a.jpg" shortName="a.jpg" dims={{ width: 100, height: 100 }}
+        clear={() => {}} dragging={false} samples={undefined} setSource={() => {}} src="blob:a"
+        pred={over.pred} kept={[]} truthBoxes={[]} classes={[]} labels={true} scores={true}
+        only={null} activeIdx={null} selectedIdx={null} pickFromImage={() => {}} predicting={false}
+        engine={{ phase: 'idle' } as unknown as BrowserEngine} sheetShown={false} tablet={true} rail={false}
+        conf={over.conf ?? 0.25} hasPerClassConf={over.hasPerClassConf} iou={over.iou ?? 0.7}
+        result={{ boxes: [], ms: 0.1 }} rows={[]} hidden={new Set()} maxDet={300} weightsMissing={false}
+        closeSheet={() => {}} sheetTitle="More settings" resetButton={() => <span />} moreBody={() => <span />}
+        compareFacts={over.compareFacts}
+      />
+    ));
+
+    const vO2o = mountPanel({ pred: makePred([], { effective: { ...bal.effective!, head: 'o2o', checkpoint_profile: 'o2o', iou: 0.7 } }) });
+    expect([q(vO2o.container, '.vfoot').textContent?.includes('IoU'), q(vO2o.container, '.qconf').classList.contains('single'), vO2o.container.querySelector('.qiou')]).toEqual([false, true, null]);
+    vO2o.unmount();
+
+    const vMixedCmp = mountPanel({
+      pred: makePred([], { effective: { ...bal.effective!, head: 'o2o', checkpoint_profile: 'o2o', iou: 0.7 } }),
+      compareFacts: { countA: 2, countB: 3, deltaText: '+1', side: 'A', selected: undefined },
+    });
+    expect([q(vMixedCmp.container, '.qconf').classList.contains('single'), Boolean(vMixedCmp.container.querySelector('.qiou'))]).toEqual([false, true]);
+    vMixedCmp.unmount();
+
+    const vLegacy = mountPanel({ pred: makePred([]), iou: 0.65 });
+    const legacyIou = [...q(vLegacy.container, '.vfoot').querySelectorAll<HTMLElement>('.fi')].find((el) => el.textContent?.startsWith('IoU '));
+    expect([legacyIou?.textContent, legacyIou?.classList.contains('wide')]).toEqual(['IoU 0.65', false]);
+    vLegacy.unmount();
+
+    const vLegacyDefault = mountPanel({ pred: makePred([]), iou: 0.7 });
+    const legacyDefIou = [...q(vLegacyDefault.container, '.vfoot').querySelectorAll<HTMLElement>('.fi')].find((el) => el.textContent?.startsWith('IoU '));
+    expect([legacyDefIou?.textContent, legacyDefIou?.classList.contains('wide')]).toEqual(['IoU 0.70', true]);
+    vLegacyDefault.unmount();
+
+    const vLoose = mountPanel({ pred: makePred([], { effective: { ...bal.effective!, preset: undefined, iou: 1 } }), iou: 0.65 });
+    expect(q(vLoose.container, '.vfoot').textContent).toContain('IoU 0.65');
+    expect(q(vLoose.container, '.vfoot').textContent).not.toContain('IoU 1.00');
+    vLoose.unmount();
+
+    const vCmp = mountPanel({ pred: bal, conf: 0.005, hasPerClassConf: false, compareFacts: { countA: 2, countB: 3, deltaText: '+1', side: 'A', selected: undefined } });
+    expect(q(vCmp.container, '.vfoot').textContent).toContain('conf ≥ 0.005');
+    vCmp.unmount();
+
+    const vCmpPcc = mountPanel({ pred: bal, conf: 0.005, hasPerClassConf: true, compareFacts: { countA: 2, countB: 3, deltaText: '+1', side: 'A', selected: undefined } });
+    const cmpConf = [...q(vCmpPcc.container, '.vfoot').querySelectorAll<HTMLElement>('.fi')].find((el) => el.textContent === 'per-class conf');
+    expect([Boolean(cmpConf), cmpConf?.classList.contains('wide')]).toEqual([true, false]);
+    vCmpPcc.unmount();
   });
 });
