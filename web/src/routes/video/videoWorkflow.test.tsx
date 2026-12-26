@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 // End-to-end Vitest UI tests for Active learning from video (#/datasets/label/video), LabelJobs entry, and Playground handoff.
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hub, type Api } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
@@ -49,6 +51,43 @@ describe('Video active learning: routing, LabelJobs link, and Playground handoff
       return sel && sel.options.length > 0 ? sel : null;
     }, 'primary model selector');
     expect(primarySel.value).toBe('m_hard_s');
+  });
+
+  it('keeps Step 1 dropzone actions, Step 2 cards/banners, and workflow tabs within narrow 320px phone widths', () => {
+    const api = new MockApi('normal', 0);
+    const { target } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api });
+    const actions = q<HTMLElement>('.drop-zone .vf .center .actions', target)!;
+    expect(actions).not.toBeNull();
+    expect(qa('button', actions).map((b) => textOf(b))).toEqual([
+      'Choose video clips',
+      'Load 3-clip synthetic demo',
+      'Load 30-min looped stress fixture',
+    ]);
+
+    const readCss = (rel: string) => readFileSync(resolve(process.cwd(), rel), 'utf8');
+    const footageCss = readCss('src/routes/video/FootagePanel.tsx');
+    expect(footageCss).toMatch(/\.drop-zone :global\(\.actions \.btn\)\s*\{[^}]*max-width: 100%;[^}]*height: auto;[^}]*min-height: var\(--h\);[^}]*white-space: normal;/);
+    expect(footageCss).toMatch(/\.drop-zone :global\(\.actions \.btn svg\)\s*\{[^}]*flex-shrink: 0;/);
+    expect(footageCss).toMatch(/\.drop-zone :global\(\.actions \.btn \.label\)\s*\{[^}]*min-width: 0;/);
+    expect(footageCss).toMatch(/@media \(max-width: 767px\)\s*\{\s*\.drop-zone\s*\{\s*--vf-pad:/);
+
+    const controlsCss = readCss('src/routes/video/Controls.tsx');
+    expect(controlsCss).toMatch(/\.b-actions :global\(\.btn\)\s*\{[^}]*max-width: 100%;[^}]*height: auto;[^}]*min-height: var\(--h\);[^}]*white-space: normal;/);
+    expect(controlsCss).toMatch(/\.b-actions :global\(\.btn svg\)\s*\{[^}]*flex-shrink: 0;/);
+    expect(controlsCss).toMatch(/\.b-actions :global\(\.btn \.label\)\s*\{[^}]*min-width: 0;/);
+    expect(controlsCss).toMatch(/\.b-body :global\(\.ui-meta > span\)\s*\{[^}]*max-width: 100%;[^}]*white-space: normal;[^}]*overflow-wrap: anywhere;/);
+
+    const queueCss = readCss('src/routes/video/ReviewQueuePanel.tsx');
+    expect(queueCss).toContain('minmax(min(256px, 100%), 1fr)');
+
+    const evalCss = readCss('src/routes/video/BeforeAfterPanel.tsx');
+    expect(evalCss).toMatch(/\.eval-wrap, \.report-wrap, \.stack\s*\{[^}]*min-width: 0;/);
+    expect(evalCss).toMatch(/\.effective-settings\s*\{[^}]*min-width: 0;/);
+    expect(evalCss).toMatch(/\.effective-settings :global\(\.ui-meta\) > span\s*\{[^}]*max-width: 100%;[^}]*white-space: normal;[^}]*overflow-wrap: anywhere;/);
+
+    const workflowCss = readCss('src/routes/VideoActiveLearning.tsx');
+    expect(workflowCss).toMatch(/\.workflow :global\(\.tabs button\)\s*\{[^}]*max-width: 100%;[^}]*min-width: 0;/);
+    expect(workflowCss).toMatch(/\.workflow :global\(\.tabs \.meta\)\s*\{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;/);
   });
 });
 
@@ -125,6 +164,8 @@ describe('Video active learning: multi-clip scan, cancellation, filtering, and u
     click(btn(target, /^Disagreement/, '[role="radio"]')); expect(hardN()).toBeGreaterThanOrEqual(1);
 
     click(btn(target, /^All/, '[role="radio"]'));
+    const splitGroup = q<HTMLElement>('[role="radiogroup"][aria-label="Filter by split"]', target)!;
+    expect(splitGroup.classList.contains('wrap')).toBe(true);
     click(btn(target, /^Test/, '[role="radiogroup"][aria-label="Filter by split"] [role="radio"]'));
     expect([holdoutN() > 0, hardN()]).toEqual([true, 0]);
     click(btn(target, /^All$/, '[role="radiogroup"][aria-label="Filter by split"] [role="radio"]'));

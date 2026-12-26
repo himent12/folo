@@ -47,5 +47,5 @@ css`
   .chip button:hover { color: var(--text-primary); background: var(--bg-hover); }
   .chips input { flex: 1; min-width: 80px; height: 20px; padding: 0 4px; border: 0; background: none; outline: none; }
   .chips input::placeholder { color: var(--text-tertiary); }
-  @media (pointer: coarse) { .chip button { position: relative; } .chip button::after { content: ''; position: absolute; inset: -12px; } .chips input { height: 24px; font-size: var(--type-lg-size); } }
+  @media (pointer: coarse) { .chips { gap: var(--space-2); } .chip { height: 28px; padding: 0 var(--space-1) 0 var(--space-2); } .chip button { position: relative; width: 24px; height: 24px; } .chip button::after { content: ''; position: absolute; inset: -4px; } .chips input { height: 28px; font-size: var(--type-lg-size); } }
 `;

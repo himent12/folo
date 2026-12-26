@@ -252,10 +252,10 @@ export const labelScenes = [
     },
   },
   { name: 'label-dataset-dialog', path: '/datasets/label/lb_51d0', fullPage: false, viewports: VP_DM, setup: async (page) => { await until(page, '.agent'); const h = page.locator('header').getByRole('button', { name: 'Create dataset' }); if (await h.isVisible()) await h.click(); await until(page, 'dialog[open] input[id$="-name"]'); await park(page); } },
-  { name: 'label-video', path: '/datasets/label/video', viewports: VP_DM },
+  { name: 'label-video', path: '/datasets/label/video', viewports: [...VP_DM, 'small'] },
   { name: 'label-video-demo-loaded', path: '/datasets/label/video', viewports: VP_DM, setup: async (page) => (await clickWhen(page, 'button[data-load-demo="three-clip"]'), await until(page, '[data-clip-row="court-demo-train.mp4"]'), park(page)) },
   {
-    name: 'label-video-queue', path: '/datasets/label/video', viewports: VP_DM,
+    name: 'label-video-queue', path: '/datasets/label/video', viewports: [...VP_DM, 'small'],
     setup: async (page) => {
       await clickWhen(page, 'button[data-load-demo="three-clip"]');
       await until(page, '[data-clip-row="court-demo-train.mp4"]');
@@ -267,11 +267,25 @@ export const labelScenes = [
     },
   },
   {
-    name: 'label-video-finetune', path: '/datasets/label/video?job=lb_51d0', viewports: VP_DM,
+    name: 'label-video-uploaded', path: '/datasets/label/video', viewports: ['small'],
+    setup: async (page) => {
+      await clickWhen(page, 'button[data-load-demo="three-clip"]');
+      await until(page, '[data-clip-row="court-demo-train.mp4"]');
+      await page.locator('input[id$="-budget"]').fill('4');
+      await page.locator('input[id$="-max-samples"]').fill('12');
+      await clickWhen(page, 'button[data-start-scan]');
+      await until(page, '[data-step-panel="queue"] [data-hard-section] [data-frame-card]', 15000);
+      await clickWhen(page, 'button[data-upload-labeling]:enabled');
+      await until(page, '[data-upload-success]', 15000);
+      await park(page);
+    },
+  },
+  {
+    name: 'label-video-finetune', path: '/datasets/label/video?job=lb_51d0', viewports: [...VP_DM, 'small'],
     setup: async (page) => (await until(page, '[data-split-preview]'), park(page)),
   },
   {
-    name: 'label-video-eval', path: '/datasets/label/video', viewports: VP_DM,
+    name: 'label-video-eval', path: '/datasets/label/video', viewports: [...VP_DM, 'small'],
     setup: async (page) => {
       await until(page, '#video-step-eval');
       await tabClick(page, '4. Before / after eval');

@@ -260,6 +260,10 @@ css`
   .footage-grid { display: grid; gap: var(--space-5); }
   .drop-zone { border-radius: var(--radius-md); background: var(--bg-inset); transition: background-color var(--dur-fast) var(--ease-standard); }
   .drop-zone.dragging { background: color-mix(in srgb, var(--bg-inset), var(--accent-solid) 6%); }
+  .drop-zone :global(.actions .btn) { max-width: 100%; height: auto; min-height: var(--h); padding-block: var(--space-1); line-height: var(--type-sm-line); white-space: normal; text-align: center; }
+  .drop-zone :global(.actions .btn svg) { flex-shrink: 0; }
+  .drop-zone :global(.actions .btn .label) { min-width: 0; }
+  @media (max-width: 767px) { .drop-zone { --vf-pad: var(--space-6) var(--space-4); } }
   .clip-list-wrap { background: var(--bg-panel); border-radius: var(--radius-md); overflow-x: auto; }
   .clip-cards { display: grid; }
   .clip-card { display: grid; gap: var(--space-2); padding: var(--space-3); border-bottom: 1px solid var(--line-subtle); }

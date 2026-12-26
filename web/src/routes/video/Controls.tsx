@@ -2,7 +2,8 @@
 import CircleCheck from '$icons/circle-check';
 import Info from '$icons/info';
 import TriangleAlert from '$icons/triangle-alert';
-import { computed, css, Dynamic, splitProps, type Signal } from 'fw';
+import { computed, css, Dynamic, MediaQuery, splitProps, type Signal } from 'fw';
+import { media } from '$lib/design/tokens';
 import Button, { type ButtonProps } from '$lib/ui/Button';
 import Field from '$lib/ui/Field';
 import Gate from '$lib/ui/Gate';
@@ -54,16 +55,18 @@ export function ChoiceField<T extends string>(props: {
   id: string; label: string; hint?: string; optional?: boolean; value: Signal<T>;
   options: SelectOption<T>[]; disabled: boolean; onchange?: (next: T) => void;
 }) {
+  const phone = new MediaQuery(media.phone, false);
+  const options = computed(() => (phone.current ? props.options : props.options.map(({ short: _short, ...rest }) => rest)));
   return (
     <Field label={props.label} for={props.id} hint={props.hint} optional={props.optional}>
-      <Select id={props.id} bind:value={props.value} options={props.options} disabled={props.disabled} onchange={props.onchange} />
+      <Select id={props.id} bind:value={props.value} options={options.get()} disabled={props.disabled} onchange={props.onchange} />
     </Field>
   );
 }
 
 /** Keep resource names and ids intact while adding context to disambiguate choices. */
 export function resourceOptions<T extends { id: string; name: string }>(items: readonly T[] | undefined, detail: (item: T) => string) {
-  return (items ?? []).map((item) => ({ value: item.id, label: `${item.name} (${detail(item)})` }));
+  return (items ?? []).map((item) => ({ value: item.id, label: `${item.name} (${detail(item)})`, short: item.name }));
 }
 
 /** Only the base checkpoint sets the initial image size, never the comparison candidate. */
@@ -111,7 +114,8 @@ css`
   .compact { padding-top: var(--space-2); }
   .why-text { margin-right: auto; font-size: var(--type-sm-size); color: var(--text-secondary); }
   .with-summary { justify-content: space-between; }
-  .summary { display: grid; gap: var(--space-1); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .summary { display: grid; gap: var(--space-1); min-width: 0; font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .summary :global(.ui-meta > span) { display: inline-flex; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .summary .why-text { margin-right: 0; color: var(--text-tertiary); }
   .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
   .three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -121,11 +125,15 @@ css`
   .banner { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); border: 1px solid var(--line-panel); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
   .banner > :global(svg) { flex-shrink: 0; margin-top: 2px; }
   .b-body { display: grid; gap: var(--space-1); min-width: 0; }
+  .b-body :global(.ui-meta > span) { display: inline-flex; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .upload .b-body { gap: var(--space-2); }
   .b-title { font-weight: var(--weight-semibold); color: var(--text-primary); }
   .b-body :global(ul) { display: grid; gap: var(--space-1); color: var(--text-secondary); }
   .b-body :global(.b-sub) { color: var(--text-secondary); }
   .b-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); padding-top: var(--space-1); }
+  .b-actions :global(.btn) { max-width: 100%; height: auto; min-height: var(--h); padding-block: var(--space-0-5); line-height: var(--type-sm-line); white-space: normal; text-align: center; }
+  .b-actions :global(.btn svg) { flex-shrink: 0; }
+  .b-actions :global(.btn .label) { min-width: 0; }
   .spaced { margin-top: var(--space-3); }
   .upload { padding: var(--space-4); color: inherit; }
   .banner.info { background: var(--bg-raised); }

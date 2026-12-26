@@ -54,7 +54,7 @@ export default function AgentFields(props: {
         <>
           <Field label="CLI" hint={notReady.get().map((a) => `${a.name}: ${a.hint}`).join(' ') || undefined}>
             <Segmented
-              label="Agent CLI" value={agent.get()?.id ?? 'claude'}
+              label="Agent CLI" wrap value={agent.get()?.id ?? 'claude'}
               options={(props.agents ?? []).map((a) => ({ value: a.id, label: a.name, disabled: !a.available, tip: a.hint ?? undefined }))}
               onchange={(id) => props.choice.pick(id)}
             />
@@ -65,7 +65,7 @@ export default function AgentFields(props: {
                 <Select id={`${uid}-model`} bind:value={field(props.choice, 'model')} options={modelOptions.get()} />
               </Field>
               <Field label="Effort" hint={hint(agent.get()!)}>
-                <Segmented label="Effort" bind:value={field(props.choice, 'effort')} options={[...EFFORTS]} />
+                <Segmented label="Effort" wrap bind:value={field(props.choice, 'effort')} options={[...EFFORTS]} />
               </Field>
             </>
           ) : null}
