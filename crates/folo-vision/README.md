@@ -133,7 +133,7 @@ and `train_step`.
 | `gpu_trainer` | End-to-end GPU `Trainer` throughput (`img/s`) and per-window cycle ms for `folo-n` / `folo2-n` (`f32`, `amp`, `o2o-amp`) | GPU |
 | `sahi_tta` | Single-image and batched SAHI tiled inference + 3-scale hflip TTA latency on CPU (`int8`) and GPU (`f16`) | GPU (optional) |
 | `cpu_e2e` | The CPU predictor end to end at batch 1 | Set `FOLO_BENCH_EDGES=1` with `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES` for the trained edge refinement path. |
-| `pyramid` | FOLO-n stride-two backbone convolutions and top-down entry projections for Nano and Small with paired timings and numerical checks | `RAYON_NUM_THREADS`, optionally `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N` |
+| `pyramid` | FOLO-n stride-two backbone convolutions and top-down entry projections with paired timings and numerical checks, including [wider v1 and v2 joins](../../docs/CORE.md#reusing-projections-across-detector-widths) with `FOLO_BENCH_WIDE=1`, `FOLO_BENCH_BATCH=2` | `RAYON_NUM_THREADS`, optionally `FOLO_BENCH_ITERS`, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N` |
 | `int8_e2e` | int8 against `f32` CPU prediction end to end (rows 7 and 8), in-process alternation | `FOLO_BENCH_WEIGHTS` (a `folo quantize` output), `FOLO_BENCH_IMAGES` |
 | `train_step` | One CPU training step: folo-n, 4 classes, 320 px, batch 16 (MODEL.md §10.6's configuration) | |
 | `model` | The CPU forward pass (unfused and fused), `predict_raw` and the predictor | |

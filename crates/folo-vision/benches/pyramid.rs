@@ -1,5 +1,6 @@
-//! Paired CPU benchmark for FOLO-n downsampling and Nano and Small top-down neck projections.
+//! Paired CPU benchmark for FOLO-n downsampling and top-down neck projections.
 //! RAYON_NUM_THREADS=8 cargo bench -p folo-vision --bench pyramid
+//! FOLO_BENCH_WIDE=1 adds larger v1 and v2 joins. FOLO_BENCH_ITERS sets the number of timed pairs.
 //! Set FOLO_BENCH_WEIGHTS and FOLO_BENCH_IMAGES for a trained FOLO-n parity check.
 mod common;
 use folo_core::{Conv2dParams, Result, Tensor, UnaryOp, no_grad, rng::Rng};
@@ -13,8 +14,9 @@ fn main() -> Result<()> {
 fn measure() -> Result<()> {
     let _no_grad = no_grad();
     let mut rng = Rng::seed(2316);
-    println!("{} Rayon workers, batch 1, F32, SiLU", rayon::current_num_threads());
-    for (c, h, extra, o, x, y) in [
+    let batch = common::env("FOLO_BENCH_BATCH", 1usize);
+    println!("{} Rayon workers, projection batch {batch}, F32, SiLU", rayon::current_num_threads());
+    let standard = [
         (256, 128, 0, 128, 20, 20),
         (128, 128, 0, 64, 40, 40),
         (256, 128, 0, 128, 12, 20),
@@ -27,10 +29,27 @@ fn measure() -> Result<()> {
         (256, 256, 64, 128, 24, 40),
         (384, 256, 0, 256, 14, 14),
         (256, 256, 64, 128, 28, 28),
-    ] {
-        let low = Tensor::randn([1, c, x, y], 0., 0.4, &mut rng);
-        let high = Tensor::randn([1, h, x * 2, y * 2], 0., 0.4, &mut rng);
-        let detail = (extra > 0).then(|| Tensor::randn([1, extra, x * 2, y * 2], 0., 0.4, &mut rng));
+    ];
+    let wide = [
+        (512, 256, 0, 256, 20, 20),
+        (256, 256, 0, 128, 40, 40),
+        (512, 512, 0, 512, 20, 20),
+        (512, 512, 0, 256, 40, 40),
+        (768, 768, 0, 768, 20, 20),
+        (768, 768, 0, 384, 40, 40),
+        (192, 128, 0, 128, 20, 20),
+        (128, 128, 32, 64, 40, 40),
+        (576, 384, 0, 384, 20, 20),
+        (384, 384, 96, 192, 40, 40),
+        (512, 512, 128, 256, 40, 40),
+        (800, 640, 0, 640, 20, 20),
+        (640, 640, 160, 320, 40, 40),
+    ];
+    let extra_shapes = if common::env_flag("FOLO_BENCH_WIDE") { &wide[..] } else { &[] };
+    for &(c, h, extra, o, x, y) in standard.iter().chain(extra_shapes) {
+        let low = Tensor::randn([batch, c, x, y], 0., 0.4, &mut rng);
+        let high = Tensor::randn([batch, h, x * 2, y * 2], 0., 0.4, &mut rng);
+        let detail = (extra > 0).then(|| Tensor::randn([batch, extra, x * 2, y * 2], 0., 0.4, &mut rng));
         let weights = Tensor::randn([o, c + h + extra, 1, 1], 0., 0.05, &mut rng);
         let b = Tensor::randn([o], 0., 0.5, &mut rng);
         let act = Some(UnaryOp::Silu);
@@ -59,6 +78,9 @@ fn measure() -> Result<()> {
         assert_eq!(neq, 0, "{c}+{h}+{extra}->{o} at {x}x{y}");
         let [a, b] = compare(run)?;
         println!("{c}+{h}+{extra}->{o} at {x}x{y} {a:.2}us -> {b:.2}us {:.3}x", a / b);
+    }
+    if batch != 1 {
+        return Ok(());
     }
     for (c, o, h, w) in [
         (16, 32, 320, 320),
@@ -95,7 +117,8 @@ fn measure() -> Result<()> {
 
 fn compare(run: impl Fn(usize) -> Result<Tensor>) -> Result<[f64; 2]> {
     let mut timings = [vec![], vec![]];
-    for r in 0..110 {
+    let iters = common::env("FOLO_BENCH_ITERS", 101usize).max(1);
+    for r in 0..iters + 9 {
         for i in [r % 2, 1 - r % 2] {
             let t = Instant::now();
             black_box(run(i)?);

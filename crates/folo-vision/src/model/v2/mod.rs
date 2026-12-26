@@ -474,9 +474,8 @@ impl FoloV2Model {
         let bb_taps = keep_backbone.then(|| [p3.clone(), p4.clone(), p5.clone()]);
 
         let reuse = self.fused
-            && ((self.config.scale == "s"
-                && (x.device().is_gpu() || (x.device().is_cpu() && !cfg!(target_arch = "wasm32"))))
-                || (self.config.scale == "n" && x.device().is_gpu()))
+            && ((x.device().is_gpu() && matches!(self.config.scale.as_str(), "n" | "s"))
+                || (x.device().is_cpu() && !cfg!(target_arch = "wasm32")))
             && !folo_core::is_grad_enabled()
             && !self.is_training();
         let td4 = if reuse {

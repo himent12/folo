@@ -531,10 +531,13 @@ four fine sites. Computing that part on the smaller grid saves
   and the 64-channel detail input in that order.
 
 These boundaries keep the same F32 rounding as the concatenated projection.
-The last block applies the bias and SiLU once. The CPU copies the inputs
-under one read guard per distinct storage. Views of the same tensor see
-the same version. A busy storage makes the optimization decline, and all
-guards drop before parallel work starts. The 2×2 coarse-to-fine upsample-add
+The last block applies the bias and SiLU once. The CPU takes one read
+guard per distinct storage to copy the weights, bias and any strided maps
+and record a write generation for each contiguous map. It releases those
+guards before scheduling parallel work. Workers pack contiguous maps
+directly from the original tensor under short read guards. A busy storage
+or a changed generation discards the projection and lets the caller run
+the usual convolution. The 2×2 coarse-to-fine upsample-add
 (`upsample_add2x`) runs in parallel with an AVX2 row-duplication kernel
 (`add_dup_row2_avx2`) that preserves exact bit-for-bit output across thread
 counts. The wider projections require
@@ -588,6 +591,31 @@ read guard. The source trees were
 `123bd4729384aa3778d542e8fdad3f2ff6c39b41`. The later GPU autocast
 guard, ONNX export changes and reporting edits are outside the measured
 CPU prediction path.
+
+### Reusing projections across detector widths
+
+The same CPU kernel can reuse the coarse grid across more than one complete
+256-channel block. For example, the v1 Small P4 join at 640×640 reads 512
+coarse channels and 256 fine channels. It computes both coarse blocks at
+20×20, adds them in order, then expands the result to 40×40. P3 reuses
+one complete block. Together the two joins save 314,572,800 multiply-adds
+per image when both projections qualify.
+
+If a block straddles the join, the fine grid continues the unfinished dot
+product before adding any earlier blocks. This works even when there are
+no earlier blocks. A separate detail input must start on a block boundary.
+Shapes that could split the reduction across workers keep the ordinary
+convolution. Native CPU inference can use this path with fused F32 weights
+and SiLU for one or two images. A two-image batch shares one weight snapshot,
+splits the workers between the images and expands both prefixes together.
+When a full-width output has fewer coarse sites than output channels, the
+ordinary projection avoids the extra snapshot. For one image on more than
+four workers, a partial coarse block needs at least one preceding full block
+and 256 coarse sites to justify the extra synchronization.
+
+Set `FOLO_BENCH_WIDE=1` for additional v1 and v2 shapes in the
+`pyramid` benchmark. Add `FOLO_BENCH_BATCH=2` to measure two images. Each case checks the output bits against explicit
+resize and projection before reporting paired timings.
 
 ### Nearest-neighbor decoder products
 
