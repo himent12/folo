@@ -427,7 +427,10 @@ define_exp_silu!(
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 macro_rules! fma_silu_body {
     ($v:ident, $fmadd:ident, $fnmadd:ident, $x:ident) => {{
-        let (one, zero, magic0) = ($v!(splat 1.0), $v!(splat 0.0), $v!(splat EXP_MAGIC_0));
+        // z rounds t*log2(e) to an integer n in [-150, 0] at unit spacing. Offset the
+        // rounding constant by an even integer so ties still round to the same n. Its
+        // low nine bits now hold n + 190, the biased exponent of 2^(n + 63).
+        let (one, zero, magic0) = ($v!(splat 1.0), $v!(splat 0.0), $v!(splat EXP_MAGIC_0 + 190.0));
         let t = $v!(max_b $v!(sub zero, $v!(abs $x)), $v!(splat -104.0));
         let z = $fmadd!(t, $v!(splat LOG2E), magic0);
         let n = $v!(sub z, magic0);
@@ -439,11 +442,10 @@ macro_rules! fma_silu_body {
         let p23 = $fmadd!(r, $v!(splat EXP5_C3), $v!(splat EXP5_C2));
         let p45 = $fmadd!(r, $v!(splat EXP5_C5), $v!(splat EXP5_C4));
         let y = $fmadd!($fmadd!(p45, r2, p23), r2, p01);
-        let ni = $v!(isub $v!(cast_i z), $v!(isplat EXP_MAGIC_0_BITS));
-        let n1 = $v!(ishr ni, 1);
-        let n2 = $v!(isub ni, n1);
-        let bias127 = $v!(isplat 127);
-        let e = $v!(mul $v!(mul y, $v!(cast_f $v!(ishl $v!(iadd n1, bias127), 23))), $v!(cast_f $v!(ishl $v!(iadd n2, bias127), 23)));
+        // Both powers of two and y * 2^(n + 63) are normal. As in the split
+        // exponent construction, only the final scaling can round into the subnormal range.
+        let scale = $v!(cast_f $v!(ishl $v!(cast_i z), 23));
+        let e = $v!(mul $v!(mul y, scale), $v!(splat f32::from_bits(64 << 23)));
         let d = $v!(add one, e);
         let r0 = $v!(cast_f $v!(isub $v!(isplat RECIP_MAGIC as i32), $v!(cast_i d)));
         let e0 = $fnmadd!(d, r0, one);

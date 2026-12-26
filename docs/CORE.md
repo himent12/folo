@@ -133,9 +133,11 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   blocks and by eval-mode blocks under `no_grad`): bias plus identity, SiLU, ReLU, LeakyReLU, or Hardswish on the
   micro-kernel's accumulators before they are stored, other activations as a pass over each finished block. SiLU there
   is a division-free, bit-exact scalar, 8-lane AVX2+FMA (`silu8`), and 16-lane AVX-512F (`silu16`) `x · sigmoid(x)`
-  (Cody-Waite reduction with `1.5·2^23` rounding, balanced Estrin-tree degree-5 minimax `exp(r)`, and
-  bit-hack seed + 4-FMA factored Householder-6 reciprocal, zero `vdivps`/`vroundps`) with relative error below
-  `cpu::SILU_MAX_REL_ERR` (5e-7, tested).
+  (Cody-Waite reduction, balanced Estrin-tree degree-5 minimax `exp(r)`, and bit-hack seed + 4-FMA
+  factored Householder-6 reciprocal, zero `vdivps`/`vroundps`) with relative error below
+  `cpu::SILU_MAX_REL_ERR` (5e-7, tested). An even offset of 190 in the rounding constant
+  `1.5·2^23 + 190` preserves ties to even and puts the exponent of `2^(n + 63)` directly in the low
+  bits. The final multiplication by `2^-63` handles subnormal results without a second variable exponent.
 - Fused CPU F32 `StemV2` (`cpu::try_stem_spd12_silu`, `cpu/conv/stem_spd.rs`): reads `[B, 3, 2·oh, 2·ow]` directly
   in L1-resident `512`-column strips (deinterleaved into block-major `[4, 3]` order) into a 4-output-channel × 16-pixel
   AVX2+FMA `Conv1×1(12 → O) + bias + SiLU` kernel (with a portable scalar/Wasm fallback), avoiding the intermediate
