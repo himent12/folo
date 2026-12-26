@@ -155,7 +155,7 @@ export function unreviewedText(unreviewed: number, labeled: number): string {
 }
 
 export function progressFacts(e: BenchEntry, catalog?: BenchCatalog): { where: string; pct: string | null } {
-  if (e.status === 'queued') return { where: 'Waiting for the GPU', pct: null };
+  if (e.status === 'queued') return { where: 'Waiting to start', pct: null };
   if (receiving(e)) return { where: 'Receiving predictions', pct: `${num(e.progress.done)} of ${num(e.progress.total)} records` };
   if (e.status === 'stopping') return { where: 'Stopping: ending what is in flight', pct: null };
   const p = e.progress;

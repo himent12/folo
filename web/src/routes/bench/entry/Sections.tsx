@@ -359,7 +359,11 @@ export function RunningPanel(props: { entry: BenchEntry; bench: Bench; catalog: 
             <p class="run-cap">It is scored when its sender finishes it: every unchanged image answered, each condition whole or left out. Stopping it discards what was received.</p>
           </>
         ) : props.entry.status === 'queued' ? (
-          <p class="run-lead">Model entries run one at a time on the server’s GPU. {props.ahead.length ? <>{props.ahead.length === 1 ? 'One entry runs' : `${props.ahead.length} entries run`} before it: {props.ahead.map((e) => e.name).join(', ')}.</> : null}</p>
+          <p class="run-lead">
+            {props.entry.contestant.kind === 'model' ? (
+              <>Model entries run one at a time on this server. {props.ahead.length ? <>{props.ahead.map((e) => e.name).join(', ')} {props.ahead.length === 1 ? 'is' : 'are'} ahead in the queue.</> : null}</>
+            ) : <>{p.get().where}.</>}
+          </p>
         ) : (
           <>
             <Progress value={progressShare(props.entry)} size="md" tone={props.lost || props.entry.status === 'stopping' ? 'neutral' : 'accent'} label={`${props.entry.name} progress`} />

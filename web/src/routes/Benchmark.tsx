@@ -54,7 +54,7 @@ import Leaderboard from './bench/Leaderboard.tsx';
 import { EditBenchDialog } from './bench/NewBenchDialog';
 import NewLoopDialog from './bench/NewLoopDialog';
 import PlanTab, { DesignDialog } from './bench/PlanTab';
-import { classesText, entriesText, FINGERPRINT_HELP, FROZEN, imagesText, loopStatus, scoreText, shortFingerprint, sourceKind, sourcePath, VERDICT } from './bench/words';
+import { classesText, entriesText, entryStatus, FINGERPRINT_HELP, FROZEN, imagesText, loopStatus, scoreText, shortFingerprint, sourceKind, sourcePath, VERDICT } from './bench/words';
 import { AgentChoice } from './label/agentChoice';
 import { tickingNow } from './routeUi';
 
@@ -261,10 +261,8 @@ export default function Benchmark() {
     live.putEntry(e, live.mark());
     if (tab.peek() !== 'leaderboard') setQuery({ tab: null });
     // page-level: AddEntryDialog closes before calling onstarted.
-    toast.success(
-      e.status === 'done' ? 'Entry scored' : 'Entry added',
-      e.status === 'done' && e.score ? `${e.name} · score ${e.score.total.toFixed(1)}` : `${e.name} · ${e.status === 'queued' ? (e.contestant.kind === 'agent' ? 'starting' : 'waiting for the GPU') : 'running'}`,
-    );
+    const detail = e.status === 'done' && e.score ? `score ${e.score.total.toFixed(1)}` : entryStatus(e).label.toLowerCase();
+    toast.success(e.status === 'done' ? 'Entry scored' : 'Entry added', `${e.name} · ${detail}`);
   }
 
   const ctx = () => bench.peek()?.id ?? '';

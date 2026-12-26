@@ -19,7 +19,7 @@ import {
   exportBenchErrorsCsv, exportBenchErrorsJson, filterAndSortImages,
 } from './entry/errorExport';
 import ImagesSection, { GALLERY_PAGE, MatchView } from './entry/ImagesSection';
-import { AccuracySection, CalibrationSection, RobustnessSection, SelfLabelSection } from './entry/Sections';
+import { AccuracySection, CalibrationSection, RobustnessSection, RunningPanel, SelfLabelSection } from './entry/Sections';
 import {
   button, captureDownloads, click, clickBtn, dlg, makeAccuracyFixture, makeBenchFixture, makeBox as b,
   makeEntryFixture, makeEntryImage, makeResultFixture, mountNewLoop, pickOption, pressKey, q, qa, radio, settle,
@@ -245,6 +245,16 @@ describe('loops page, loops tab, and failure gallery', () => {
 });
 
 describe('entry section panels, zero-F1 gallery captions, and leaderboard ranking', () => {
+  it('describes queued entries without guessing a device or placing agents in the model queue', () => {
+    const common = { bench: makeBenchFixture(), catalog: undefined, lost: false, ahead: [makeEntryFixture({ name: 'Orchard' })] };
+    const entry = makeEntryFixture({ status: 'queued' });
+    env.open(RunningPanel, { ...common, entry });
+    expect(q('.run-lead').textContent).toMatch(/one at a time.*Orchard/);
+    expect(text()).not.toMatch(/GPU/i);
+    env.open(RunningPanel, { ...common, entry: { ...entry, contestant: { kind: 'agent', agent: 'codex', model: null, effort: 'low' } } });
+    expect(q('.run-lead').textContent).toBe('Waiting to start.');
+  });
+
   type Page = Awaited<ReturnType<typeof hub.api.benchEntryImages>>;
   const EVERY = /^Its detections at every confidence \(there is no best-F1 confidence\), on the unchanged images\./;
   const noDets = (list: Page['images']) => list.map((im) => ({ ...im, detections: [], wrong: 0, missed: im.image.boxes.length }));

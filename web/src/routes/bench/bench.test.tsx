@@ -348,6 +348,18 @@ describe('the benchmark page & plan editing', () => {
     submitForm(dlg()); await settle(); expect(startSpy).not.toHaveBeenCalled();
   });
 
+  it('announces a queued model without guessing the device that will run it', async () => {
+    const success = vi.spyOn(toast, 'success');
+    const start = hub.api.startBenchEntry.bind(hub.api);
+    vi.spyOn(hub.api, 'startBenchEntry').mockImplementationOnce(async (id, req) => ({
+      ...await start(id, req), name: 'Orchard', status: 'queued' as const, speed: null,
+    }));
+    await page('/benchmarks/bn_9f03?add=model');
+    submitForm(dlg());
+    await until(() => success.mock.calls.length > 0, 'entry added');
+    expect(success).toHaveBeenCalledWith('Entry added', 'Orchard · queued');
+  });
+
   it('syncs ?add= & Back and gates Add entry on SSE resync outage', async () => {
     await page('/benchmarks/bn_9f03', 12); expect(dlg()).toBeNull();
     router.go('/benchmarks/bn_9f03?add=agent', { replace: true }); await settle();

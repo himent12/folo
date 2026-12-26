@@ -409,7 +409,7 @@ describe('readings, sentence printing invariants, and words', () => {
       costFacts(entry({ contestant: { kind: 'agent', agent: 'codex', model: null, effort: 'low' }, usage: { calls: 6, input_tokens: 100_000, cached_input_tokens: 0, output_tokens: 16_000, cost_usd: null } })),
       progressFacts(open), entryStatus(open), progressFacts(model).where, entryStatus(model).label,
     ]).toEqual([
-      { where: 'Haze, severity 3', pct: '54%' }, 'Unchanged images', { where: 'Waiting for the GPU', pct: null },
+      { where: 'Haze, severity 3', pct: '54%' }, 'Unchanged images', { where: 'Waiting to start', pct: null },
       { value: '2.35 ms', sub: 'per image · gpu:0' }, null, { value: '116k tokens', sub: '6 calls' },
       { where: 'Receiving predictions', pct: '1,200 of 6,000 records' }, { status: 'running', label: 'Receiving' }, 'haze, severity 3', 'Running',
     ]);
