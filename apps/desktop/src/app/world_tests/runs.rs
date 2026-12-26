@@ -13,7 +13,7 @@ use crate::store::Load;
 use crate::theme::Mode;
 use crate::world::{WORLD_SOLVERS, WorldTab};
 
-use super::{WorldSpyBackend, open_world, open_world_spy};
+use super::{CallGate, WorldSpyBackend, open_world, open_world_spy};
 
 #[test]
 fn world_datasets_runs_models_e2e_shortcuts_and_next_selection() {
@@ -454,4 +454,106 @@ fn world_run_diagnostics_failed_metrics_shows_retry_and_recovers() {
     assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), polls_before + 2);
     assert!(h.read(|t| t.world.run_metrics.get(&run_id).and_then(|l| l.ready()).is_some()));
     assert!(!h.is_mounted("world-rm-retry"));
+
+    // Guard: retrying a Ready run or a missing/unknown run is a clean no-op.
+    let polls_ready = api.metrics_poll_count.load(Ordering::SeqCst);
+    h.act_settle(|t, cx| {
+        t.retry_world_run_metrics(&run_id, cx);
+        t.retry_world_run_metrics("wrun_nonexistent", cx);
+    });
+    assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), polls_ready);
+}
+
+#[test]
+fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete() {
+    let (api, mut h) = open_world_spy(true, WorldTab::Runs);
+    let run_a = "wrun_c303".to_string();
+    let run_b = "wrun_b202".to_string();
+    assert_eq!(h.read(|t| t.world.selected_run_id.clone()), Some(run_a.clone()));
+
+    // 1. Gated retry transitions immediately to Load::Loading (unmounting world-rm-retry),
+    //    suppresses duplicate retry and live refresh, and switching runs does not leak metrics.
+    h.mutate_frame(|t| {
+        t.world.run_metrics.insert(run_a.clone(), Load::Failed(ApiError::new("internal", "boom")));
+    });
+    h.assert_mounted(&["world-rm-retry"]);
+    let polls0 = api.metrics_poll_count.load(Ordering::SeqCst);
+    let release_retry = CallGate::hold(&api.metrics_gate, &mut h, |t, cx| {
+        t.retry_world_run_metrics("wrun_c303", cx);
+    });
+    h.frame();
+    assert!(matches!(h.upd(|t| t.world.run_metrics.get(&run_a).cloned()), Some(Load::Loading)));
+    assert!(
+        !h.update(|t, w, _| t.focus.borrow().get("world-rm-retry").is_some_and(|fh| w.is_focus_mounted(fh)))
+    );
+    assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), polls0 + 1);
+
+    // Second retry and live poll while Loading must both no-op.
+    h.step_cx(1, |t, cx| {
+        t.retry_world_run_metrics("wrun_c303", cx);
+        t.refresh_world_run_metrics("wrun_c303", cx);
+    });
+    assert_eq!(api.metrics_poll_count.load(Ordering::SeqCst), polls0 + 1);
+
+    // Switching to wrun_b202 while wrun_c303's retry is gated loads wrun_b202 independently without leak.
+    let mut b_metrics = api.inner.world_run_metrics(&run_b).unwrap();
+    b_metrics.epochs.truncate(1);
+    let a_metrics = api.inner.world_run_metrics(&run_a).unwrap();
+    assert_ne!(a_metrics.epochs.len(), b_metrics.epochs.len());
+    *api.metrics_override.lock().unwrap() = Some(b_metrics.clone());
+    h.step_cx(1, |t, cx| t.world_select_run(run_b.clone(), cx));
+    assert_eq!(
+        h.upd(|t| t.world.run_metrics.get(&run_b).and_then(|l| l.ready()).map(|m| m.epochs.len())),
+        Some(1)
+    );
+    *api.metrics_override.lock().unwrap() = Some(a_metrics.clone());
+    release_retry.send(()).unwrap();
+    h.settle();
+    assert_eq!(
+        h.read(|t| (
+            t.world.run_metrics.get(&run_a).and_then(|l| l.ready()).map(|m| m.epochs.len()),
+            t.world.run_metrics.get(&run_b).and_then(|l| l.ready()).map(|m| m.epochs.len()),
+        )),
+        (Some(a_metrics.epochs.len()), Some(1))
+    );
+    *api.metrics_override.lock().unwrap() = None;
+
+    // 2. Older failing live poll finishing after user clicks Retry cannot clobber Load::Loading or Ready.
+    h.act_settle(|t, cx| t.world_select_run(run_a.clone(), cx));
+    h.mutate_frame(|t| {
+        t.world.run_metrics.insert(run_a.clone(), Load::Failed(ApiError::new("internal", "initial fail")));
+    });
+    let release_stale_poll = CallGate::hold(&api.metrics_gate, &mut h, |t, cx| {
+        t.refresh_world_run_metrics("wrun_c303", cx);
+    });
+    // Now user clicks Retry: supersedes stale poll's ticket and moves to Load::Loading.
+    let (entered_retry, release_fresh_retry) = CallGate::arm(&api.metrics_gate);
+    h.step_cx(2, |t, cx| t.retry_world_run_metrics("wrun_c303", cx));
+    entered_retry.recv().expect("fresh retry reached gate");
+    assert!(matches!(h.upd(|t| t.world.run_metrics.get(&run_a).cloned()), Some(Load::Loading)));
+    // Fail and release the stale poll first: must be ignored so Load::Loading stays intact.
+    api.fail_next_run_metrics.store(true, Ordering::SeqCst);
+    release_stale_poll.send(()).unwrap();
+    h.step_read(1, |_| ());
+    assert!(matches!(h.upd(|t| t.world.run_metrics.get(&run_a).cloned()), Some(Load::Loading)));
+    // Releasing the fresh retry succeeds cleanly.
+    release_fresh_retry.send(()).unwrap();
+    h.settle();
+    assert!(h.read(|t| t.world.run_metrics.get(&run_a).and_then(|l| l.ready()).is_some()));
+
+    // 3. Deleting a run while a retry is in flight invalidates its ticket and never resurrects metrics.
+    h.act_settle(|t, cx| t.world_select_run(run_b.clone(), cx));
+    h.mutate_frame(|t| {
+        t.world.run_metrics.insert(run_b.clone(), Load::Failed(ApiError::new("internal", "err")));
+    });
+    let release_deleted_retry = CallGate::hold(&api.metrics_gate, &mut h, |t, cx| {
+        t.retry_world_run_metrics("wrun_b202", cx);
+    });
+    h.step_cx(1, |t, cx| t.world_delete_run(run_b.clone(), cx));
+    assert!(h.upd(|t| !t.world.run_metrics.contains_key(&run_b)));
+    release_deleted_retry.send(()).unwrap();
+    h.settle();
+    assert!(
+        h.read(|t| !t.world.run_metrics.contains_key(&run_b) && !t.world.metrics_ticket.contains_key(&run_b))
+    );
 }

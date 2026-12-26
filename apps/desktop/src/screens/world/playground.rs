@@ -98,7 +98,7 @@ impl FoloApp {
         // Keep the frame and directional controls in reach on short laptop windows. The
         // fields can still wrap when a long seed or the model menu needs more space.
         let content_width = self.content_width(window);
-        let wrapped = content_width < 920.;
+        let wrapped = content_width < 928.;
         let compact = content_width < 1060.;
         // Allow for the header, tabs, settings rows and bottom scroll fade. Keep the
         // complete frame and Compare branches visible together at the minimum height.

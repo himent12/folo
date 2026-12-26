@@ -36,6 +36,7 @@ pub(super) struct WorldSpyBackend {
     pub(super) fail_next_episode_frame: AtomicBool,
     pub(super) create_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) rollout_gate: Mutex<Option<Arc<CallGate>>>,
+    pub(super) metrics_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) runs_override: Mutex<Option<WorldRunList>>,
     pub(super) models_override: Mutex<Option<WorldModelList>>,
     pub(super) metrics_override: Mutex<Option<WorldRunMetrics>>,
@@ -61,6 +62,7 @@ impl WorldSpyBackend {
             fail_next_episode_frame: Default::default(),
             create_gate: Default::default(),
             rollout_gate: Default::default(),
+            metrics_gate: Default::default(),
             runs_override: Default::default(),
             models_override: Default::default(),
             metrics_override: Default::default(),
@@ -163,6 +165,7 @@ impl Backend for WorldSpyBackend {
     }
     fn world_run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> {
         self.metrics_poll_count.fetch_add(1, Ordering::SeqCst);
+        CallGate::pause_slot(&self.metrics_gate);
         if self.fail_next_run_metrics.swap(false, Ordering::SeqCst) {
             return Err(ApiError::new("internal", "Metrics temporarily unavailable"));
         }

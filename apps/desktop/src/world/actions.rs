@@ -438,32 +438,15 @@ impl FoloApp {
     }
 
     /// Refreshes `world_run_metrics` for `run_id` in place without flashing a loading skeleton.
-    pub(super) fn refresh_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        if !self.world_on() || self.hold_loading || !self.world.metrics_polling.insert(run_id.to_string()) {
+    pub(crate) fn refresh_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if !self.world_on()
+            || self.hold_loading
+            || matches!(self.world.run_metrics.get(run_id), Some(Load::Loading))
+            || self.world.metrics_polling.contains(run_id)
+        {
             return;
         }
-        let id = run_id.to_string();
-        let key = id.clone();
-        let epoch = self.world.epoch;
-        self.fetch(
-            cx,
-            move |api| api.world_run_metrics(&id),
-            move |this, r, _| {
-                if this.world.epoch != epoch {
-                    return;
-                }
-                this.world.metrics_polling.remove(&key);
-                match r {
-                    Ok(m) => {
-                        this.world.run_metrics.insert(key, Load::Ready(m));
-                    }
-                    Err(e) if !matches!(this.world.run_metrics.get(&key), Some(Load::Ready(_))) => {
-                        this.world.run_metrics.insert(key, Load::Failed(e));
-                    }
-                    Err(_) => {}
-                }
-            },
-        );
+        self.fetch_world_run_metrics(run_id, true, cx);
     }
 
     /// Refreshes `world.models` in place so newly trained checkpoints appear in Models & Playground.

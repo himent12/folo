@@ -182,6 +182,8 @@ pub struct WorldState {
     pub busy_runs: HashSet<String>,
     pub runs_polling: bool,
     pub metrics_polling: HashSet<String>,
+    pub metrics_seq: u64,
+    pub metrics_ticket: HashMap<String, u64>,
 
     // Models tab
     pub selected_model_detail_id: Option<String>,
@@ -234,6 +236,8 @@ impl Default for WorldState {
             busy_runs: HashSet::new(),
             runs_polling: false,
             metrics_polling: HashSet::new(),
+            metrics_seq: 0,
+            metrics_ticket: HashMap::new(),
             selected_model_detail_id: None,
             eval_reports: HashMap::new(),
             exporting_models: HashSet::new(),
@@ -244,6 +248,18 @@ impl Default for WorldState {
 }
 
 impl WorldState {
+    /// Issues a fresh per-run metrics request ticket, superseding any older in-flight fetch.
+    pub(super) fn bump_metrics_ticket(&mut self, run_id: &str) -> u64 {
+        self.metrics_seq += 1;
+        self.metrics_ticket.insert(run_id.to_string(), self.metrics_seq);
+        self.metrics_seq
+    }
+
+    /// True when `ticket` is still the latest metrics request for `run_id`.
+    pub(super) fn metrics_ticket_matches(&self, run_id: &str, ticket: u64) -> bool {
+        self.metrics_ticket.get(run_id).copied() == Some(ticket)
+    }
+
     /// Installs a successful decode, returning the old texture for release on the UI thread.
     pub fn set_session_frame(&mut self, step: u64, image: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
         self.session_frame.replace(SessionFrame { step, image }).map(|old| old.image)
