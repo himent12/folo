@@ -1,9 +1,11 @@
 //! The run list: its status filters, sorting and the runs table.
 
+use std::rc::Rc;
+
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, AvailableSpace, Context, Focusable, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, size,
 };
 
 use super::{
@@ -16,12 +18,12 @@ use crate::arch::{ArchFamily, ModelArch};
 use crate::controls::{Btn, focus_tip, tip};
 use crate::screens::kit::RowKeys;
 use crate::screens::{FirstStep, loading_rows, page_header, th};
-use crate::theme::{theme, ty};
+use crate::theme::{Theme, theme, ty};
 use crate::ui::*;
 
 /// Filters `runs` by status, optional architecture family, optional scale, and case-insensitive
 /// substring query across run name, id, dataset name, canonical architecture, and status label.
-pub fn filter_runs_with_family<'a>(
+fn filter_runs_with_family<'a>(
     runs: &'a [Run],
     status: RunFilter,
     family: Option<ArchFamily>,
@@ -29,10 +31,11 @@ pub fn filter_runs_with_family<'a>(
     query: &str,
     dataset_name: impl Fn(&Run) -> String,
     arch_of: impl Fn(&Run) -> ModelArch,
-) -> Vec<&'a Run> {
+) -> Vec<(usize, &'a Run)> {
     let q = query.trim().to_lowercase();
     runs.iter()
-        .filter(|r| {
+        .enumerate()
+        .filter(|(_, r)| {
             let ra = arch_of(r);
             matches_filter(r, status)
                 && family.is_none_or(|f| ra.family == f)
@@ -57,12 +60,26 @@ pub fn filter_runs<'a>(
     dataset_name: impl Fn(&Run) -> String,
 ) -> Vec<&'a Run> {
     filter_runs_with_family(runs, status, None, arch, query, dataset_name, |r| ModelArch::v1(r.config.arch))
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect()
+}
+
+const ROW_HEIGHT: f32 = 36.;
+
+#[derive(Clone, Copy)]
+struct CellLayout {
+    columns: RunCols,
+    name_w: f32,
+    now: i64,
+    select_mode: bool,
+    is_pinned: bool,
 }
 
 impl FoloApp {
     pub fn runs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        let runs = self.store.runs.ready().cloned().unwrap_or_default();
+        let runs = self.store.runs.ready().map(Vec::as_slice).unwrap_or_default();
         let total = runs.len();
         let count = |f: RunFilter| runs.iter().filter(|r| matches_filter(r, f)).count();
         let subtitle = if self.store.runs.is_loading() {
@@ -173,7 +190,7 @@ impl FoloApp {
             self.run_family_filter.is_some() || self.run_arch_filter.is_some() || !query.trim().is_empty();
         let now = self.store.api.now();
         let mut visible = filter_runs_with_family(
-            &runs,
+            runs,
             self.run_filter,
             self.run_family_filter,
             self.run_arch_filter,
@@ -183,7 +200,7 @@ impl FoloApp {
         );
         sort_runs(&mut visible, self.runs_sort, now);
         let visible_count = visible.len();
-        let keys = RowKeys::new("run-row", visible.iter().map(|r| &r.id));
+        let keys = RowKeys::new("run-row", visible.iter().map(|(_, r)| &r.id));
         let content = self.content_width(window);
         let c = RunCols::fit(content);
         let name_w = (content - c.fixed() - RUN_SLACK).clamp(RUN_NAME_MIN, 360.);
@@ -205,124 +222,96 @@ impl FoloApp {
             .child_if(c.duration, || sort_th("duration", "Duration", 80., cx))
             .child_if(c.created, || sort_th("created", "Created", 80., cx));
 
+        // Short tables cost less as a single layout. Only split the cells from the row when the
+        // rows alone would fill more than a viewport.
+        let defer_cells = px(ROW_HEIGHT * visible.len() as f32) > window.viewport_size().height;
+        let mut history = Vec::new();
         let rows: Vec<AnyElement> = visible
             .into_iter()
             .enumerate()
-            .map(|(i, r)| {
-                let ds = self.store.run_dataset_name(r);
-                let stale = self.store.run_is_stale(r);
-                let dur = if stale {
-                    "–".into()
-                } else {
-                    duration_of(r, now).map_or("–".into(), time::duration)
-                };
-                let created_at = time::parse(&r.created);
-                let created = created_at.map_or(String::new(), |ts| time::ago(ts, now));
-                let progress_cell = match r.status {
-                    RunStatus::Queued => text(ty::SM, t.text_tertiary)
-                        .whitespace_nowrap()
-                        .ellipsis()
-                        .child(if stale { "Queued".into() } else { waiting_text(r) })
-                        .into_any_element(),
-                    _ => run_progress_cell(&t, r, stale, 56.).into_any_element(),
-                };
-                let trend = c.trend.then(|| {
-                    if r.epoch > 0 {
-                        self.ensure_run_data(&r.id, cx);
-                    }
-                    let vals = self
-                        .ready_run_data(&r.id)
-                        .map(|d| d.metrics.epochs.iter().map(|e| e.val.map50_95).collect())
-                        .unwrap_or_default();
-                    run_trend(&t, vals, r.epochs, !stale && r.status == RunStatus::Running)
-                });
-                let best = r.best.as_ref().map_or(text(ty::SM, t.text_tertiary).child("–"), |b| {
-                    text(ty::SM, t.text_primary).med().tnum().child(f3(b.map50_95))
-                });
-                let (id, key) = (r.id.clone(), format!("run-row-{}", r.id));
+            .map(|(i, (source_index, r))| {
+                let id = Rc::<str>::from(r.id.as_str());
+                let key = format!("run-row-{id}");
                 let is_e2e = r.config.head == Head::O2o;
                 let focus_text = self.ring(&self.fh(key.clone(), cx), window).then(|| {
-                    let base = created_at.map_or(r.name.clone(), |ts| {
-                        format!("{} · created {}", r.name, time::local_datetime(ts))
-                    });
+                    let base = time::parse(&r.created).map_or_else(
+                        || r.name.clone(),
+                        |ts| format!("{} · created {}", r.name, time::local_datetime(ts)),
+                    );
                     if is_e2e { base + " · end-to-end head: predicts without NMS" } else { base }
                 });
                 let is_pinned = self.run_compare.ids.iter().any(|x| x == &r.id);
-                let run_arch = self.store.run_arch(r);
+                let needs_history = c.trend && r.epoch > 0;
+                let layout = CellLayout { columns: c, name_w, now, select_mode, is_pinned };
                 let row = hover_bg(
                     &t,
                     hstack(16.)
                         .id(SharedString::from(key.clone()))
-                        .child_some(focus_text, |s| focus_tip(&t, s, 36.))
+                        .child_some(focus_text, |s| focus_tip(&t, s, ROW_HEIGHT))
                         .px(px(16.))
-                        .h(px(36.))
+                        .h(px(ROW_HEIGHT))
                         .rule_b(&t)
                         .when(select_mode && is_pinned, |d| d.bg(t.accent_muted)),
                 )
-                .on_key_down(cx.listener(keys.at(i)))
-                .child(
-                    hstack(8.)
-                        .id(SharedString::from(format!("rn-{}", r.id)))
-                        .grow_from(RUN_NAME_MIN)
-                        .when(may_overflow(&r.name, ty::SM.size, name_w), |d| {
-                            d.tooltip(tip(r.name.clone(), None))
-                        })
-                        .child_if(select_mode, || {
-                            div()
-                                .size(px(16.))
-                                .flex_none()
-                                .surface_box(
-                                    if is_pinned { t.accent_solid } else { t.bg_raised },
-                                    if is_pinned { t.accent_solid } else { t.line_control },
-                                    4.,
-                                )
-                                .center()
-                                .child_if(is_pinned, || icon("icons/check.svg", 11., t.accent_on))
-                        })
-                        .child(text(ty::SM, t.text_primary).med().grow().ellipsis().child(r.name.clone())),
-                )
-                .child(
-                    hstack(4.)
-                        .w_fix(96.)
-                        .child(
-                            text(ty::SM, if run_arch.is_v2() { t.accent_text } else { t.text_secondary })
-                                .whitespace_nowrap()
-                                .child(run_arch.as_str()),
-                        )
-                        .child_if(run_arch.is_v2() && !is_e2e, || badge(&t, "v2", Tone::Accent))
-                        .child_if(is_e2e, || e2e_tag(&t, format!("e2e-r-{}", r.id))),
-                )
-                .child_if(c.dataset, || text(ty::SM, t.text_secondary).w_fix(120.).ellipsis().child(ds))
-                .child_if(c.setup, || {
-                    tnum_sm(t.text_secondary, format!("{} px · {}", r.config.imgsz, r.config.batch))
-                        .w_fix(120.)
-                        .whitespace_nowrap()
-                })
-                .child(fixed_cell(96., status_dot(&t, r, &format!("row-{}", r.id), stale)))
-                .child(fixed_cell(120., progress_cell))
-                .child(right_cell(96., best))
-                .children(trend.map(|el| fixed_cell(TREND_W, el)))
-                .child_if(c.duration, || right_tnum(t.text_secondary, 80., dur))
-                .when(c.created, |d| {
-                    d.child(
-                        right_tnum(t.text_tertiary, 80., created)
-                            .id(SharedString::from(format!("rc-{}", r.id)))
-                            .when_some(created_at, |d, ts| d.tooltip(tip(time::local_datetime(ts), None)))
-                            .whitespace_nowrap(),
+                .on_key_down(cx.listener(keys.at(i)));
+                let row = if defer_cells {
+                    let cell_id = Rc::clone(&id);
+                    let build = cx.processor(move |this, _: (), _, cx| {
+                        let id = cell_id.as_ref();
+                        if needs_history {
+                            this.ensure_run_data(id, cx);
+                        }
+                        let run = this.store.runs.ready()?.get(source_index).filter(|run| run.id == id)?;
+                        Some(this.run_cells(hstack(16.), run, layout, &theme(cx)))
+                    });
+                    // Leave a real row in the layout and focus chain for every result. Wait for the
+                    // final page scroll offset and clip before building cells or requesting history.
+                    let cells = canvas(
+                        move |bounds, window, cx| {
+                            let clip = bounds.intersect(&window.content_mask().bounds);
+                            if clip.size.width <= px(0.) || clip.size.height <= px(0.) {
+                                return None;
+                            }
+                            let mut cells = build((), window, cx)?
+                                .w(bounds.size.width)
+                                .h(px(ROW_HEIGHT - 1.))
+                                .into_any_element();
+                            let space = size(
+                                AvailableSpace::Definite(bounds.size.width),
+                                AvailableSpace::Definite(bounds.size.height),
+                            );
+                            cells.prepaint_as_root(bounds.origin, space, window, cx);
+                            Some(cells)
+                        },
+                        |_, mut cells, window, cx| {
+                            if let Some(cells) = cells.as_mut() {
+                                cells.paint(window, cx);
+                            }
+                        },
                     )
-                });
+                    .size_full();
+                    row.child(cells)
+                } else {
+                    if needs_history {
+                        history.push(Rc::clone(&id));
+                    }
+                    self.run_cells(row, r, layout, &t)
+                };
                 self.kit(window, cx)
                     .bind(row, &key, 0., move |this, w, cx| {
                         if select_mode {
-                            this.toggle_run_compare_pin(id.clone(), cx);
+                            this.toggle_run_compare_pin(id.to_string(), cx);
                         } else {
-                            this.navigate(Route::Run(id.clone()), w, cx);
+                            this.navigate(Route::Run(id.to_string()), w, cx);
                         }
                     })
                     .into_any_element()
             })
             .collect();
 
+        for id in history {
+            self.ensure_run_data(&id, cx);
+        }
         let step = self.next_first_step();
         let mut first = self.first_step_button("runs-first", step, window, cx);
         let empty_retry_ds_stop = self.passing_stop(
@@ -432,10 +421,90 @@ impl FoloApp {
         let body = vstack(12.).child(toolbar).children(select_bar).child(table).children(narrowed);
         self.page_frame(&t, header, body, cx)
     }
+
+    fn run_cells<T: ParentElement + IntoElement>(&self, row: T, r: &Run, layout: CellLayout, t: &Theme) -> T {
+        let CellLayout { columns: c, name_w, now, select_mode, is_pinned } = layout;
+        let is_e2e = r.config.head == Head::O2o;
+        let run_arch = self.store.run_arch(r);
+        let stale = self.store.run_is_stale(r);
+        let dur = if stale { "–".into() } else { duration_of(r, now).map_or("–".into(), time::duration) };
+        let created_at = time::parse(&r.created);
+        let created = created_at.map_or(String::new(), |ts| time::ago(ts, now));
+        let progress_cell = match r.status {
+            RunStatus::Queued => text(ty::SM, t.text_tertiary)
+                .whitespace_nowrap()
+                .ellipsis()
+                .child(if stale { "Queued".into() } else { waiting_text(r) })
+                .into_any_element(),
+            _ => run_progress_cell(t, r, stale, 56.).into_any_element(),
+        };
+        let trend = c.trend.then(|| {
+            let vals = self
+                .ready_run_data(&r.id)
+                .map(|d| d.metrics.epochs.iter().map(|e| e.val.map50_95).collect())
+                .unwrap_or_default();
+            run_trend(t, vals, r.epochs, !stale && r.status == RunStatus::Running)
+        });
+        let best = r.best.as_ref().map_or(text(ty::SM, t.text_tertiary).child("–"), |b| {
+            text(ty::SM, t.text_primary).med().tnum().child(f3(b.map50_95))
+        });
+
+        row.child(
+            hstack(8.)
+                .id(SharedString::from(format!("rn-{}", r.id)))
+                .grow_from(RUN_NAME_MIN)
+                .when(may_overflow(&r.name, ty::SM.size, name_w), |d| d.tooltip(tip(r.name.clone(), None)))
+                .child_if(select_mode, || {
+                    div()
+                        .size(px(16.))
+                        .flex_none()
+                        .surface_box(
+                            if is_pinned { t.accent_solid } else { t.bg_raised },
+                            if is_pinned { t.accent_solid } else { t.line_control },
+                            4.,
+                        )
+                        .center()
+                        .child_if(is_pinned, || icon("icons/check.svg", 11., t.accent_on))
+                })
+                .child(text(ty::SM, t.text_primary).med().grow().ellipsis().child(r.name.clone())),
+        )
+        .child(
+            hstack(4.)
+                .w_fix(96.)
+                .child(
+                    text(ty::SM, if run_arch.is_v2() { t.accent_text } else { t.text_secondary })
+                        .whitespace_nowrap()
+                        .child(run_arch.as_str()),
+                )
+                .child_if(run_arch.is_v2() && !is_e2e, || badge(t, "v2", Tone::Accent))
+                .child_if(is_e2e, || e2e_tag(t, format!("e2e-r-{}", r.id))),
+        )
+        .child_if(c.dataset, || {
+            text(ty::SM, t.text_secondary).w_fix(120.).ellipsis().child(self.store.run_dataset_name(r))
+        })
+        .child_if(c.setup, || {
+            tnum_sm(t.text_secondary, format!("{} px · {}", r.config.imgsz, r.config.batch))
+                .w_fix(120.)
+                .whitespace_nowrap()
+        })
+        .child(fixed_cell(96., status_dot(t, r, &format!("row-{}", r.id), stale)))
+        .child(fixed_cell(120., progress_cell))
+        .child(right_cell(96., best))
+        .children(trend.map(|el| fixed_cell(TREND_W, el)))
+        .child_if(c.duration, || right_tnum(t.text_secondary, 80., dur))
+        .when(c.created, |d| {
+            d.child(
+                right_tnum(t.text_tertiary, 80., created)
+                    .id(SharedString::from(format!("rc-{}", r.id)))
+                    .when_some(created_at, |d, ts| d.tooltip(tip(time::local_datetime(ts), None)))
+                    .whitespace_nowrap(),
+            )
+        })
+    }
 }
 
 /// Sorts `runs` stably by `(column_key, descending)`. Missing or non-finite values always sort last.
-fn sort_runs(runs: &mut [&Run], sort: Option<(&str, bool)>, now: i64) {
+fn sort_runs(runs: &mut [(usize, &Run)], sort: Option<(&str, bool)>, now: i64) {
     let Some((k, desc)) = sort else { return };
     let score = |r: &Run| -> Option<f64> {
         match k {
@@ -444,17 +513,19 @@ fn sort_runs(runs: &mut [&Run], sort: Option<(&str, bool)>, now: i64) {
             _ => time::parse(&r.created).map(|t| t as f64),
         }
     };
-    runs.sort_by(|a, b| match (score(a).filter(|v| v.is_finite()), score(b).filter(|v| v.is_finite())) {
-        (Some(va), Some(vb)) => {
-            if desc {
-                vb.total_cmp(&va)
-            } else {
-                va.total_cmp(&vb)
+    runs.sort_by(|(_, a), (_, b)| {
+        match (score(a).filter(|v| v.is_finite()), score(b).filter(|v| v.is_finite())) {
+            (Some(va), Some(vb)) => {
+                if desc {
+                    vb.total_cmp(&va)
+                } else {
+                    va.total_cmp(&vb)
+                }
             }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
         }
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
     });
 }
 
@@ -650,9 +721,13 @@ mod tests {
             for (desc, want) in
                 [(true, ["high", "low", "none_first", "nan"]), (false, ["low", "high", "none_first", "nan"])]
             {
-                let mut s: Vec<_> = initial.iter().collect();
+                let mut s: Vec<_> = initial.iter().enumerate().collect();
                 sort_runs(&mut s, Some((key, desc)), now);
-                assert_eq!(s.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), want, "{key} desc={desc}");
+                assert_eq!(
+                    s.iter().map(|(_, r)| r.id.as_str()).collect::<Vec<_>>(),
+                    want,
+                    "{key} desc={desc}"
+                );
             }
         }
         let runs: Vec<Run> = [Arch::N, Arch::N, Arch::S, Arch::L]

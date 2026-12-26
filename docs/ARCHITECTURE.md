@@ -547,6 +547,8 @@ the command palette leaves arrow keys, Enter and Ctrl/Cmd+K to the input method.
 `apps/desktop/`: a native Rust app on folo-ui, its own UI framework (below), with the same design language and main
 screens as Studio (Overview, Datasets, Runs, Models, Benchmarks, Playground, Agent Labeling, World Models, RL and Settings).
 Both compare runs, trained models and benchmark entries and support importing external predictions.
+On Desktop, a Runs table taller than the viewport keeps every row in the focus order. It builds the cells
+and requests missing trend history when a row enters the visible area. Short tables use a single layout pass.
 Trained model comparison (`web/src/routes/modelCompare/` and `apps/desktop/src/screens/models/compare/`) combines
 saved model metrics with per-class AP from each model's `/eval` report. Both apps check dataset revisions before and
 after evaluation. They show AP differences only for the same revision, split and image count. Desktop talks to
