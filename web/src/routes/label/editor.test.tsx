@@ -86,6 +86,15 @@ describe('EditCanvas pointer gestures and cancel guards', () => {
     expect(sel.peek()).toBe(1);
   });
 
+  it('selects a smaller box inside the selected centre without editing either box', () => {
+    const outer = { class: 0, x1: 100, y1: 100, x2: 300, y2: 300 };
+    const inner = { class: 1, x1: 155, y1: 155, x2: 200, y2: 200 };
+    const { canvas, sel, onchange } = mountCanvas(0, signal([outer, inner]));
+    gesture(canvas, [175, 175]);
+    expect(sel.peek()).toBe(1);
+    expect(onchange).not.toHaveBeenCalled();
+  });
+
   it('handles touch browse/edit, mouse resize/move/select/draw/stale/focus, and drag cancellations', async () => {
     const { sel, onchange, canvas } = mountCanvas(null, undefined, false), touch = { pointerType: 'touch' }, hit = q('.hit', canvas);
     await Promise.resolve(); expect(canvas.classList.contains('browse')).toBe(true);

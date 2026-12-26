@@ -123,6 +123,25 @@ describe('AgentChoice & Instructions', () => {
 });
 
 describe('boxEdit geometry, History, and sequence helpers', () => {
+  it('breaks area ties for the selected box without changing resize or smaller-box hits', () => {
+    const original = box(100, 100, 180, 180), copy = duplicateBox(original, 400, 300);
+    const pair = [original, copy];
+    expect(grab(pair, 1, 122, 148, 8)).toEqual({ kind: 'move', index: 1 });
+    expect(grab(pair, 1, 122, 148, 16)).toEqual({ kind: 'resize', index: 1, handle: 'w' });
+    expect(grab(pair, null, 122, 148, 8)).toEqual({ kind: 'move', index: 0 });
+    expect(grab(pair, 1, 101, 125, 8)).toEqual({ kind: 'move', index: 0 });
+    const inner = box(135, 135, 155, 155);
+    expect(grab([...pair, inner], 1, 148, 148, 8)).toEqual({ kind: 'move', index: 2 });
+  });
+
+  it('keeps translated duplicates tied across floating point noise and unsaved subpixel edits', () => {
+    for (const original of [box(40.3, 100, 120.3, 180), box(40.31, 100, 120.28, 180)]) {
+      const copy = duplicateBox(original, 400, 300);
+      expect(grab([original, copy], 1, 62, 148, 8)).toEqual({ kind: 'move', index: 1 });
+      expect(grab([copy, original], 0, 62, 148, 8)).toEqual({ kind: 'move', index: 0 });
+    }
+  });
+
   it('fits, grabs handles/boxes, moves/resizes/draws, settles clicks, and clamps degenerate inputs', () => {
     const p = fit(640, 480, 800, 800);
     expect([p, toScreen(p, 320, 240), toImage(p, 400, 400), toImage(p, 0, 100)]).toEqual([{ s: 1.25, ox: 0, oy: 100 }, [400, 400], [320, 240], [0, 0]]);

@@ -35,10 +35,8 @@ export const handleAt = (b: Box, h: Handle): [number, number] => [
 type Grip = { kind: 'resize'; index: number; handle: Handle } | { kind: 'move'; index: number } | { kind: 'draw' };
 export function grab(boxes: readonly Box[], selected: number | null, x: number, y: number, reach: number): Grip {
   const sel = selected === null ? undefined : boxes[selected];
-  if (sel && selected !== null) {
-    // The centre moves the selection even when a handle or another box (e.g. the original of a duplicate) overlaps it.
-    const interior = Math.abs(x - (sel.x1 + sel.x2) / 2) < (sel.x2 - sel.x1) / 4 && Math.abs(y - (sel.y1 + sel.y2) / 2) < (sel.y2 - sel.y1) / 4;
-    if (interior) return { kind: 'move', index: selected };
+  const interior = sel && Math.abs(x - (sel.x1 + sel.x2) / 2) < (sel.x2 - sel.x1) / 4 && Math.abs(y - (sel.y1 + sel.y2) / 2) < (sel.y2 - sel.y1) / 4;
+  if (sel && selected !== null && !interior) {
     let best: { handle: Handle; d: number } | null = null;
     for (const handle of HANDLES) {
       const [hx, hy] = handleAt(sel, handle), d = Math.max(Math.abs(hx - x), Math.abs(hy - y));
@@ -46,12 +44,17 @@ export function grab(boxes: readonly Box[], selected: number | null, x: number, 
     }
     if (best) return { kind: 'resize', index: selected, handle: best.handle };
   }
-  let hit = -1, area = Infinity;
+  let hit = -1, area = Infinity, selectedArea = Infinity;
   boxes.forEach((b, i) => {
+    if (x < b.x1 || x > b.x2 || y < b.y1 || y > b.y2) return;
     const a = (b.x2 - b.x1) * (b.y2 - b.y1);
-    if (x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2 && a < area) [hit, area] = [i, a];
+    if (i === selected) selectedArea = a;
+    if (a < area) [hit, area] = [i, a];
   });
-  return hit >= 0 ? { kind: 'move', index: hit } : { kind: 'draw' };
+  if (hit < 0) return { kind: 'draw' };
+  // Translation can change the low bits of a duplicate's area. Only break ties with the smallest hit.
+  if (selected !== null && selectedArea <= area * (1 + 1e-10)) hit = selected;
+  return { kind: 'move', index: hit };
 }
 
 const clamp = (v: number, hi: number) => Math.max(0, Math.min(hi, v));
@@ -97,7 +100,8 @@ export function duplicateBox(b: Box, width: number, height: number): Box {
   const c = clampBox(b, width, height), step = Math.max(8, Math.round(Math.min(width, height) * 0.02));
   const dx = c.x2 + step <= width ? step : c.x1 - step >= 0 ? -step : Math.max(0, width - c.x2);
   const dy = c.y2 + step <= height ? step : c.y1 - step >= 0 ? -step : Math.max(0, height - c.y2);
-  return tidy(nudge(c, dx, dy, width, height));
+  // Keep the original's subpixel dimensions until both boxes are rounded on save.
+  return nudge(c, dx, dy, width, height);
 }
 export function adaptBoxesToImage(boxes: readonly Box[], fromWidth: number, fromHeight: number, toWidth: number, toHeight: number, classCount: number): Box[] {
   if (toWidth <= 0 || toHeight <= 0 || classCount <= 0) return [];
