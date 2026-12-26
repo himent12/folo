@@ -326,6 +326,16 @@ impl FoloApp {
         cx.notify();
     }
 
+    /// Retries a failed activity log fetch without reloading images or clearing editor state.
+    pub fn retry_label_logs(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.label_on() {
+            return;
+        }
+        self.label.logs.insert(id.to_string(), Load::Loading);
+        self.reload_label_logs(id, cx);
+        cx.notify();
+    }
+
     /// Fetches and caches a labeling image's decoded pixels using `store.images_px`.
     pub fn label_image_px(
         &mut self,

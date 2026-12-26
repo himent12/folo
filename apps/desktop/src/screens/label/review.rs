@@ -316,13 +316,15 @@ impl FoloApp {
             defocus(self, "label-unreview", "label-stage", window, cx);
         }
         let prev_labeled = previous_labeled_frame(&all_images, &active.id);
+        let save_off =
+            if !dirty { Some("No unsaved edits (Ctrl+S)") } else { self.label_save_blocked(&jid, &active) };
         let (undo_dis, redo_dis, dup_dis, copy_prev_dis, discard_dis, save_dis) = (
             !can_undo || locked || busy,
             !can_redo || locked || busy,
             sel_box.is_none() || locked || busy,
             prev_labeled.is_none() || locked || busy,
             !dirty || busy,
-            !dirty || locked || busy,
+            save_off.is_some(),
         );
         for (key, disabled) in [
             ("label-undo", undo_dis),
@@ -396,8 +398,6 @@ impl FoloApp {
             });
             let ic = |p: &'static str| (!compact).then_some(p);
             let disc_off = discard_dis.then_some(if busy { "Saving…" } else { "No unsaved edits" });
-            let save_off =
-                save_dis.then(|| if !dirty { "No unsaved edits (Ctrl+S)" } else { locked_why("Saving…") });
             let dup_off = dup_dis.then(|| locked_busy_why("Select a box to duplicate (Ctrl+D)"));
             let prev_off =
                 copy_prev_dis.then(|| locked_busy_why("No earlier labeled image with boxes to copy (P)"));
@@ -574,7 +574,6 @@ impl FoloApp {
             &active,
             changed_elsewhere,
             has_pending_switch,
-            lock,
             busy,
             window,
             cx,

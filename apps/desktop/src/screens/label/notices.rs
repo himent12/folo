@@ -3,7 +3,7 @@
 
 use crate::screens::kit::prelude::*;
 
-use super::Str;
+use super::{Str, sync_disabled_focus};
 use crate::api::LabelImage;
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -59,9 +59,8 @@ impl FoloApp {
         active: &LabelImage,
         changed_elsewhere: bool,
         has_pending_switch: bool,
-        lock: Option<&'static str>,
         busy: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut notices = Vec::new();
@@ -85,20 +84,26 @@ impl FoloApp {
                 err.message.clone(),
             ));
         }
-        let mut ui = self.kit(window, cx);
-        let locked_or_busy = lock.or(busy.then_some("Saving…"));
         let busy_off = busy.then_some("Saving…");
+        let missing = self.label_draft_has_missing_class(jid);
+        let overwrite_off = self.label_overwrite_blocked(jid, active);
+        let save_cont_off = self.label_save_blocked(jid, active);
         if changed_elsewhere {
-            let missing = self.label_draft_has_missing_class(jid);
-            let locked_or_busy = locked_or_busy.or(missing.then_some("A class in this draft was removed"));
+            sync_disabled_focus(self, "label-overwrite-edits", overwrite_off.is_some(), window, cx);
+        }
+        if has_pending_switch {
+            sync_disabled_focus(self, "label-sw-save", save_cont_off.is_some(), window, cx);
+        }
+        let mut ui = self.kit(window, cx);
+        if changed_elsewhere {
             let (j_ov, i_ov) = (jid.to_string(), active.id.clone());
             let (j_ld, i_ld) = (jid.to_string(), active.id.clone());
             let overwrite_btn = ui
                 .opt_pri(
                     "label-overwrite-edits",
                     "Overwrite server boxes",
-                    if locked_or_busy.is_some() { None } else { Some("icons/check.svg") },
-                    locked_or_busy,
+                    if overwrite_off.is_some() { None } else { Some("icons/check.svg") },
+                    overwrite_off,
                     move |this, _, cx| this.save_label_edits_overwrite(&j_ov, &i_ov, cx),
                 )
                 .into_any_element();
@@ -129,8 +134,8 @@ impl FoloApp {
                 .opt_pri(
                     "label-sw-save",
                     "Save & continue",
-                    if locked_or_busy.is_some() { None } else { Some("icons/check.svg") },
-                    locked_or_busy,
+                    if save_cont_off.is_some() { None } else { Some("icons/check.svg") },
+                    save_cont_off,
                     move |this, _, cx| this.resolve_pending_label_switch(&j_save, true, cx),
                 )
                 .into_any_element();
@@ -145,13 +150,21 @@ impl FoloApp {
                     cx.notify();
                 })
                 .into_any_element();
+            let msg = if missing && !changed_elsewhere {
+                format!(
+                    "Unsaved box edits on {}. A class in this draft was removed — discard to continue.",
+                    active.file
+                )
+            } else {
+                format!("Unsaved box edits on {}.", active.file)
+            };
             notices.push(action_notice(
                 t,
                 true,
                 180.,
                 "icons/triangle-alert.svg",
                 true,
-                format!("Unsaved box edits on {}.", active.file),
+                msg,
                 vec![stay_btn, disc_cont, save_cont],
             ));
         }

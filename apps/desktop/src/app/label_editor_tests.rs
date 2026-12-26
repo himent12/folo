@@ -748,3 +748,85 @@ fn keyboard_reference_survives_saving_or_discarding_box_edits() {
         assert!(h.read(|t| t.page_scroll.offset().y) < folo_ui::px(-400.));
     }
 }
+
+#[test]
+fn blocked_save_and_continue_preserves_pending_switch_and_disables_save_controls() {
+    for (w, ht, mode) in [(960., 620., Mode::Dark), (1440., 900., Mode::Light)] {
+        let mut h = AppHarness::open_live(super::test_helpers::mock(), w, ht, mode);
+        h.nav(Route::LabelJob(JOB.into()));
+        h.mutate_settle(|t| t.kb = true);
+        let foc_c = h.theme(|t| t.focus);
+        let (first_id, second_id) = h.act_settle(|t, cx| {
+            let all = t.label_imgs(JOB);
+            let im0 = all.iter().find(|i| !i.boxes.is_empty()).unwrap();
+            let im1 = all.iter().find(|i| i.id != im0.id).unwrap();
+            let out = (im0.id.clone(), im1.id.clone());
+            t.select_label_image(out.0.clone(), cx);
+            out
+        });
+
+        // 1) Remote conflict (`changed_elsewhere`) blocks "Save" and "Save & continue"
+        //    and keeps `pending_switch` intact if save-and-continue is invoked directly.
+        h.act_settle(|t, cx| {
+            add_box(t, 10., 10., 60., 60.);
+            t.request_select_label_image(second_id.clone(), cx);
+        });
+        h.assert_mounted(&["label-save", "label-sw-save"]);
+        h.focus("label-sw-save");
+        h.mutate_settle(|t| ed_mut(t).changed_elsewhere = true);
+        h.assert_mounted(&["label-save-disabled", "label-sw-save-disabled"]);
+        h.assert_unmounted(&["label-save", "label-sw-save"]);
+        h.assert_focused("label-sw-save-disabled");
+        assert!(
+            quads_in(h.scene(), |_| true).iter().all(|q| sp(q.bounds.right()) <= w + 2.0),
+            "conflict + pending switch banners overflowed {w}x{ht}"
+        );
+        let rings = quads_in(h.scene(), |q| {
+            q.border_color == foc_c && sp(q.border_widths.top) >= 2. && sp(q.bounds.size.width) > 40.
+        });
+        let ring = assert_ring_unclipped(&rings, false, &format!("{w}x{ht} label-sw-save-disabled"));
+        assert!(sp(ring.right()) <= w + 1.0 && sp(ring.bottom()) < ht, "{w}x{ht}: {ring:?}");
+        let seq = h.read(|t| t.label.mutating_seq);
+        h.act_settle(|t, cx| t.resolve_pending_label_switch(JOB, true, cx));
+        h.read(|t| {
+            assert_eq!(t.label.mutating_seq, seq);
+            assert_eq!(t.label_sel(), Some(first_id.as_str()));
+            assert_eq!(ed(t).pending_switch, Some(PendingImageSwitch::SelectImage(second_id.clone())));
+            assert!(ed(t).is_dirty() && ed(t).changed_elsewhere);
+        });
+        h.activate_settle("label-sw-discard");
+        h.check(|t| {
+            t.label_sel() == Some(second_id.as_str())
+                && ed(t).pending_switch.is_none()
+                && !ed(t).changed_elsewhere
+        });
+
+        // 2) Missing class in draft also disables "Save" and "Save & continue" and preserves
+        //    `pending_switch` while surfacing `label_classes_changed`.
+        h.act_settle(|t, cx| {
+            t.select_label_image(first_id.clone(), cx);
+        });
+        h.drive_settle(|t, w, cx| {
+            let removed_class = t.label_job_by_id(JOB).unwrap().classes.len() as u32;
+            ed_mut(t).add_box(mk_box(removed_class, 16., 16., 70., 70.));
+            t.navigate(Route::Overview, w, cx);
+        });
+        h.assert_route(Route::LabelJob(JOB.into()));
+        h.assert_mounted(&["label-save-disabled", "label-sw-save-disabled"]);
+        h.assert_unmounted(&["label-save", "label-sw-save"]);
+        assert!(
+            quads_in(h.scene(), |_| true).iter().all(|q| sp(q.bounds.right()) <= w + 2.0),
+            "missing-class pending switch banner overflowed {w}x{ht}"
+        );
+        let seq = h.read(|t| t.label.mutating_seq);
+        h.act_settle(|t, cx| t.resolve_pending_label_switch(JOB, true, cx));
+        h.read(|t| {
+            assert_eq!(t.label.mutating_seq, seq);
+            assert_eq!(t.route, Route::LabelJob(JOB.into()));
+            assert_eq!(ed(t).pending_switch, Some(PendingImageSwitch::Navigate(Route::Overview)));
+            assert_eq!(t.label_err(), Some("label_classes_changed"));
+        });
+        h.activate_settle("label-sw-discard");
+        h.assert_route(Route::Overview);
+    }
+}
