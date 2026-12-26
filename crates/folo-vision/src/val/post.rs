@@ -12,7 +12,7 @@ use crate::boxes::Xyxy;
 use crate::error::{Error, Result};
 use crate::metrics::{Evaluator, Truth};
 use crate::model::v2::{fuse_cls_iou_scores, fuse_one_cls_iou};
-use crate::model::{DflAux, DflAuxOutputs, HeadMode};
+use crate::model::{DflAux, DflAuxOutputs, HeadMode, MultiLabelRows};
 use crate::nms::{Detection, DflInputs, NmsConfig};
 use crate::tta::paired::ViewSet;
 
@@ -99,6 +99,7 @@ fn download_pairs(
 }
 
 pub(super) enum Outputs {
+    MultiLabel(Vec<MultiLabelRows>),
     Host(Vec<(Vec<Xyxy>, Vec<f32>)>),
     HostIou { images: Vec<(Vec<Xyxy>, Vec<f32>)>, iou_vals: Vec<f32>, anchors: usize },
     Device(Tensor, usize),
@@ -195,6 +196,7 @@ impl<'a> Post<'a> {
                 .collect()
         };
         let mut dets: Vec<Vec<Detection>> = match images {
+            Outputs::MultiLabel(rows) => rows.into_par_iter().map(|r| r.finish(nc, &cfg.nms)).collect(),
             Outputs::Host(images) => run_images_iou(images, &aux.download()?, None),
             Outputs::HostIou { images, iou_vals, anchors: a } => {
                 let iou_arg = cfg.nms.wants_iou_logits().then_some((iou_vals.as_slice(), a));

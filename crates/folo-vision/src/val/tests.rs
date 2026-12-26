@@ -213,9 +213,11 @@ fn validate_matches_serial_cpu_and_gpu() {
         check_against_serial(&model, &ds, 0.0, fusion, score);
     }
 
+    let conf = NmsConfig::val().conf;
+    check_against_serial(&model, &ds, conf, BoxFusion::Sebf, ScoreRule::DflRank);
+
     let Some(device) = gpu() else { return };
     let (mut gmodel, gds) = untrained(device);
-    let conf = NmsConfig::val().conf;
     for (fusion, score) in CASES {
         assert_eq!(check_against_serial(&gmodel, &gds, 0.0, fusion, score), 0);
         assert_eq!(check_against_serial(&gmodel, &gds, conf, fusion, score), 10);
