@@ -191,17 +191,22 @@ paint into a `Scene`, then rasterize and present the damage. Three things keep i
   their start times in element state, so the animations go on where they were. The window asks for refreshes
   while a paint animation runs (a repeating one never finishes). Tests in `elements/tests/layout.rs` and
   the app's `ui/mod.rs` compare frames with the `with_animation` version and damage with full scene binning.
-- **Layout reuse** (`window/layout_tree.rs`). The elements still add their layout nodes every frame (children
+- **Layout reuse** (`window/layout_tree/`). The elements still add their layout nodes every frame (children
   before parents), but into our own node storage running taffy's algorithms, which keeps what the previous frame
-  computed. A new node whose style, kind, measure key (the text element's text and font) and children equal a
-  node of the previous frame (at the same scale, with no fonts added since) takes that node's place and keeps
-  its records: each layout request it received last frame with its answer. While this frame asks the same
-  requests in the same order, they are answered from the records and nothing under the node runs; its
-  measured leaves replay last frame's measure calls in order, so their state (the text element's shaped
-  lines) is what a fresh layout leaves. The first request that differs makes the node diverge: its subtree
-  forgets everything and is laid out from scratch, the requests it already answered included. Every result,
-  every measure call and every final position is therefore exactly what laying out a fresh tree gives
-  (GPUI's behaviour); only the cost differs. Nodes measured without a key are never reused.
+  computed. Styles are stored in a compact, zero-allocation `Copy` `LayoutStyle` (`style.rs`) with a shared
+  default slot for text and empty leaves; Taffy `Cache` entries allocate lazily only for nodes that run fresh
+  layout; previous-frame candidates are indexed via an intrusive signature chain (`by_sig` + `sig_next`). A new
+  node whose style, kind, measure key (the text element's text and font) and children equal a node of the
+  previous frame (at the same scale, with no fonts added since) takes that node's place and keeps its records:
+  each layout request it received last frame with its answer. While this frame asks the same requests in the same
+  order, they are answered from the records and nothing under the node runs; reused text leaves carry their
+  shaped lines forward directly from inline `TextMeasure` storage (updating plain-text decoration runs in place
+  if only colour/underline/strikethrough/background changed) and touch their `WindowTextSystem` cache keys
+  lock-free instead of replaying shaping/truncation, while custom keyed leaves replay last frame's measure calls
+  in order. The first request that differs makes the node diverge: its subtree forgets everything and is laid out
+  from scratch, the requests it already answered included. Every result, every measure call and every final
+  position is therefore exactly what laying out a fresh tree gives (GPUI's behaviour); only the cost differs.
+  Nodes measured without a key are never reused.
 - **Built paths** (`path_cache.rs`). `PathBuilder::build` (lyon's tessellation) is a pure function of the
   builder, so a builder equal word for word to one built recently (its contours, transform, dashes and options,
   every float compared by its bits) gets a copy of that result instead of being tessellated again: the live run

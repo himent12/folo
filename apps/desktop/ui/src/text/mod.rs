@@ -155,4 +155,5 @@ pub use line_wrapper::*;
 pub use paint::*;
 pub use system::*;
 pub use types::*;
+pub(crate) use window_text_system::TextCacheKey;
 pub use window_text_system::*;

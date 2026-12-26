@@ -14,7 +14,7 @@ use smallvec::SmallVec;
 use std::cmp;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// A position in the current frame's list of used layouts (for reusing a cached element's layouts).
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -23,65 +23,117 @@ pub struct LineLayoutIndex {
     wrapped_lines_index: usize,
 }
 
+const EVICTED_FRAME: u64 = u64::MAX;
+const UNSET_FRAME: u64 = u64::MAX - 1;
+
+#[inline]
+fn mark_key_used(key: &CacheKey, frame: u64, used: &AtomicUsize) -> bool {
+    let mut prev = key.last_used_frame.load(Ordering::Relaxed);
+    loop {
+        if prev == frame || prev == EVICTED_FRAME {
+            return false;
+        }
+        match key.last_used_frame.compare_exchange_weak(prev, frame, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                used.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Lock-free keep-alive handle for a cached wrapped line layout in [`WindowTextSystem`].
+#[derive(Clone)]
+pub(crate) struct TextCacheKey(Arc<CacheKey>);
+
 struct CacheEntry<T> {
     key: Arc<CacheKey>,
     layout: Arc<T>,
-    last_used_frame: u64,
 }
 
 #[derive(Default)]
 struct FrameCache<T> {
     entries: FxHashMap<Arc<CacheKey>, CacheEntry<T>>,
-    used_this_frame: usize,
     previous_used: Vec<Arc<CacheKey>>,
     current_used: Vec<Arc<CacheKey>>,
 }
 
 impl<T> FrameCache<T> {
-    fn get_or_touch(&mut self, key: &dyn AsCacheKeyRef, frame: u64) -> Option<Arc<T>> {
-        let entry = self.entries.get_mut(key)?;
-        if entry.last_used_frame != frame {
-            entry.last_used_frame = frame;
-            self.used_this_frame += 1;
+    fn get_or_touch(
+        &mut self,
+        key: &dyn AsCacheKeyRef,
+        frame: u64,
+        used: &AtomicUsize,
+    ) -> Option<(Arc<CacheKey>, Arc<T>)> {
+        let entry = self.entries.get(key)?;
+        if mark_key_used(&entry.key, frame, used) {
             self.current_used.push(entry.key.clone());
         }
-        Some(entry.layout.clone())
+        Some((entry.key.clone(), entry.layout.clone()))
     }
 
-    fn insert_or_get(&mut self, key: Arc<CacheKey>, layout: Arc<T>, frame: u64) -> Arc<T> {
-        if let Some(existing) = self.get_or_touch(key.as_ref() as &dyn AsCacheKeyRef, frame) {
+    fn insert_or_get(
+        &mut self,
+        key: Arc<CacheKey>,
+        layout: Arc<T>,
+        frame: u64,
+        used: &AtomicUsize,
+    ) -> (Arc<CacheKey>, Arc<T>) {
+        if let Some(existing) = self.get_or_touch(key.as_ref() as &dyn AsCacheKeyRef, frame, used) {
             return existing;
         }
-        self.entries.insert(
-            key.clone(),
-            CacheEntry { key: key.clone(), layout: layout.clone(), last_used_frame: frame },
-        );
-        self.used_this_frame += 1;
-        self.current_used.push(key);
-        layout
+        key.last_used_frame.store(frame, Ordering::Relaxed);
+        used.fetch_add(1, Ordering::Relaxed);
+        self.entries.insert(key.clone(), CacheEntry { key: key.clone(), layout: layout.clone() });
+        self.current_used.push(key.clone());
+        (key, layout)
     }
 
-    fn reuse(&mut self, range: Range<usize>, frame: u64) {
+    fn reuse(&mut self, range: Range<usize>, frame: u64, used: &AtomicUsize) {
         for key in &self.previous_used[range] {
-            if let Some(entry) = self.entries.get_mut(key)
-                && entry.last_used_frame != frame
-            {
-                entry.last_used_frame = frame;
-                self.used_this_frame += 1;
+            if let Some(entry) = self.entries.get(key) {
+                mark_key_used(&entry.key, frame, used);
             }
             self.current_used.push(key.clone());
         }
     }
 
-    fn finish_frame(&mut self, frame: u64) {
-        debug_assert_eq!(
-            self.used_this_frame,
-            self.entries.values().filter(|e| e.last_used_frame == frame).count()
-        );
-        if self.used_this_frame < self.entries.len() {
-            self.entries.retain(|_, e| e.last_used_frame == frame);
+    fn truncate(&mut self, index: usize, frame: u64, used: &AtomicUsize) {
+        if index >= self.current_used.len() {
+            return;
         }
-        self.used_this_frame = 0;
+        for key in self.current_used.drain(index..) {
+            if key
+                .last_used_frame
+                .compare_exchange(frame, UNSET_FRAME, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                used.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        for key in &self.current_used {
+            if let Some(entry) = self.entries.get(key) {
+                mark_key_used(&entry.key, frame, used);
+            }
+        }
+    }
+
+    fn finish_frame(&mut self, frame: u64, used: &AtomicUsize) {
+        let used_this_frame = used.swap(0, Ordering::Relaxed);
+        debug_assert_eq!(
+            used_this_frame,
+            self.entries.keys().filter(|k| k.last_used_frame.load(Ordering::Relaxed) == frame).count()
+        );
+        if used_this_frame < self.entries.len() {
+            self.entries.retain(|k, _| {
+                let keep = k.last_used_frame.load(Ordering::Relaxed) == frame;
+                if !keep {
+                    k.last_used_frame.store(EVICTED_FRAME, Ordering::Relaxed);
+                }
+                keep
+            });
+        }
         std::mem::swap(&mut self.previous_used, &mut self.current_used);
         self.current_used.clear();
     }
@@ -89,12 +141,11 @@ impl<T> FrameCache<T> {
 
 #[derive(Default)]
 struct CacheState {
-    frame: u64,
     lines: FrameCache<LineLayout>,
     wrapped_lines: FrameCache<WrappedLineLayout>,
 }
 
-#[derive(Clone, Debug, Eq)]
+#[derive(Debug)]
 struct CacheKey {
     text: SharedString,
     font_size: Pixels,
@@ -103,7 +154,10 @@ struct CacheKey {
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
     font_generation: u64,
+    last_used_frame: AtomicU64,
 }
+
+impl Eq for CacheKey {}
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 struct CacheKeyRef<'a> {
@@ -173,6 +227,9 @@ fn push_font_run(font_runs: &mut SmallVec<[FontRun; 4]>, len: usize, font_id: Fo
 /// A window's text system: shapes lines through the per-window layout cache (derefs to `TextSystem`).
 pub struct WindowTextSystem {
     cache: Mutex<CacheState>,
+    frame: AtomicU64,
+    lines_used: AtomicUsize,
+    wrapped_used: AtomicUsize,
     shaped_lines: AtomicUsize,
     text_system: Arc<TextSystem>,
 }
@@ -187,7 +244,23 @@ impl Deref for WindowTextSystem {
 impl WindowTextSystem {
     /// A window text system over the app's text system, with an empty layout cache.
     pub fn new(text_system: Arc<TextSystem>) -> Self {
-        Self { cache: Mutex::default(), shaped_lines: AtomicUsize::new(0), text_system }
+        Self {
+            cache: Mutex::default(),
+            frame: AtomicU64::new(0),
+            lines_used: AtomicUsize::new(0),
+            wrapped_used: AtomicUsize::new(0),
+            shaped_lines: AtomicUsize::new(0),
+            text_system,
+        }
+    }
+
+    /// Marks wrapped-line cache keys as used in the current frame without locking the cache.
+    #[inline]
+    pub(crate) fn touch_wrapped_keys(&self, keys: &[TextCacheKey]) {
+        let frame = self.frame.load(Ordering::Relaxed);
+        for key in keys {
+            mark_key_used(&key.0, frame, &self.wrapped_used);
+        }
     }
 
     /// The position in the current frame's used layouts (the window marks a cached element's range).
@@ -202,16 +275,21 @@ impl WindowTextSystem {
     /// Carries the previous frame's layouts in `index` over to this frame (a reused element).
     pub fn reuse_layouts(&self, index: Range<LineLayoutIndex>) {
         let mut s = self.cache.lock();
-        let frame = s.frame;
-        s.lines.reuse(index.start.lines_index..index.end.lines_index, frame);
-        s.wrapped_lines.reuse(index.start.wrapped_lines_index..index.end.wrapped_lines_index, frame);
+        let frame = self.frame.load(Ordering::Relaxed);
+        s.lines.reuse(index.start.lines_index..index.end.lines_index, frame, &self.lines_used);
+        s.wrapped_lines.reuse(
+            index.start.wrapped_lines_index..index.end.wrapped_lines_index,
+            frame,
+            &self.wrapped_used,
+        );
     }
 
     /// Forgets the layouts this frame used after `index`.
     pub fn truncate_layouts(&self, index: LineLayoutIndex) {
         let mut s = self.cache.lock();
-        s.lines.current_used.truncate(index.lines_index);
-        s.wrapped_lines.current_used.truncate(index.wrapped_lines_index);
+        let frame = self.frame.load(Ordering::Relaxed);
+        s.lines.truncate(index.lines_index, frame, &self.lines_used);
+        s.wrapped_lines.truncate(index.wrapped_lines_index, frame, &self.wrapped_used);
     }
 
     /// How many lines this window has asked the platform to shape (cache misses).
@@ -222,23 +300,25 @@ impl WindowTextSystem {
     /// Ends the frame: layouts used this frame become the "previous frame" the next one reuses.
     pub fn finish_frame(&self) {
         let mut s = self.cache.lock();
-        let frame = s.frame;
-        s.lines.finish_frame(frame);
-        s.wrapped_lines.finish_frame(frame);
-        s.frame = frame.wrapping_add(1);
+        let frame = self.frame.load(Ordering::Relaxed);
+        s.lines.finish_frame(frame, &self.lines_used);
+        s.wrapped_lines.finish_frame(frame, &self.wrapped_used);
+        let next = if frame == UNSET_FRAME - 1 { 0 } else { frame + 1 };
+        self.frame.store(next, Ordering::Relaxed);
     }
 
     fn cached<T>(
         &self,
         key_ref: CacheKeyRef<'_>,
         into_shared: impl FnOnce() -> SharedString,
+        used: &AtomicUsize,
         pick: impl Fn(&mut CacheState) -> &mut FrameCache<T>,
         build: impl FnOnce(&SharedString) -> T,
-    ) -> Arc<T> {
+    ) -> (Arc<CacheKey>, Arc<T>) {
         {
             let mut s = self.cache.lock();
-            let frame = s.frame;
-            if let Some(hit) = pick(&mut s).get_or_touch(&key_ref as &dyn AsCacheKeyRef, frame) {
+            let frame = self.frame.load(Ordering::Relaxed);
+            if let Some(hit) = pick(&mut s).get_or_touch(&key_ref as &dyn AsCacheKeyRef, frame, used) {
                 return hit;
             }
         }
@@ -252,10 +332,11 @@ impl WindowTextSystem {
             max_lines: key_ref.max_lines,
             force_width: key_ref.force_width,
             font_generation: key_ref.font_generation,
+            last_used_frame: AtomicU64::new(EVICTED_FRAME),
         });
         let mut s = self.cache.lock();
-        let frame = s.frame;
-        pick(&mut s).insert_or_get(key, layout, frame)
+        let frame = self.frame.load(Ordering::Relaxed);
+        pick(&mut s).insert_or_get(key, layout, frame, used)
     }
 
     fn layout_line_cached(
@@ -279,6 +360,7 @@ impl WindowTextSystem {
         self.cached(
             key,
             into_shared,
+            &self.lines_used,
             |s| &mut s.lines,
             |text| {
                 self.shaped_lines.fetch_add(1, Ordering::Relaxed);
@@ -297,6 +379,7 @@ impl WindowTextSystem {
                 layout
             },
         )
+        .1
     }
 
     /// Shapes one line (no newlines) at `font_size`, styled by `runs`, ready to paint.
@@ -322,6 +405,7 @@ impl WindowTextSystem {
         font_size: Pixels,
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
+        mut cache_keys: Option<&mut SmallVec<[TextCacheKey; 1]>>,
         mut build_runs: impl FnMut(&str, &mut SmallVec<[FontRun; 4]>) -> SmallVec<[DecorationRun; 2]>,
     ) -> SmallVec<[WrappedLine; 1]> {
         let font_generation = self.text_system.font_generation();
@@ -345,9 +429,10 @@ impl WindowTextSystem {
                 force_width: None,
                 font_generation,
             };
-            let layout = self.cached(
+            let (entry_key, layout) = self.cached(
                 key,
                 || line_text.clone(),
+                &self.wrapped_used,
                 |s| &mut s.wrapped_lines,
                 |t| {
                     let unwrapped = self.layout_line_cached(
@@ -364,6 +449,9 @@ impl WindowTextSystem {
                     WrappedLineLayout { unwrapped_layout: unwrapped, wrap_boundaries, wrap_width }
                 },
             );
+            if let Some(keys) = cache_keys.as_deref_mut() {
+                keys.push(TextCacheKey(entry_key));
+            }
             wrapped_lines += layout.wrap_boundaries.len() + 1;
             lines.push(WrappedLine { layout, decoration_runs, text: line_text });
         };
@@ -387,6 +475,18 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        self.shape_text_collecting_keys(text, font_size, runs, wrap_width, line_clamp, None)
+    }
+
+    pub(crate) fn shape_text_collecting_keys(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+        cache_keys: Option<&mut SmallVec<[TextCacheKey; 1]>>,
+    ) -> Result<SmallVec<[WrappedLine; 1]>> {
         let (mut run_ix, mut remaining) = (0, 0);
         let consume = |ix: &mut usize, rem: &mut usize, amount: usize| {
             *rem -= amount;
@@ -401,7 +501,7 @@ impl WindowTextSystem {
         consume(&mut run_ix, &mut remaining, 0);
         let mut last_resolved: Option<(usize, FontId)> = None;
 
-        Ok(self.shape_lines(text, font_size, wrap_width, line_clamp, |line_text, font_runs| {
+        Ok(self.shape_lines(text, font_size, wrap_width, line_clamp, cache_keys, |line_text, font_runs| {
             let mut decoration_runs = SmallVec::new();
             let mut left = line_text.len();
             while left > 0 && remaining > 0 {
@@ -423,7 +523,8 @@ impl WindowTextSystem {
         }))
     }
 
-    /// Single-style fast path for plain text elements.
+    /// Single-style fast path for plain text elements (test convenience wrapper).
+    #[cfg(test)]
     pub(crate) fn shape_text_with_style(
         &self,
         text: SharedString,
@@ -432,8 +533,21 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        self.shape_text_with_style_collecting_keys(text, font_size, style, wrap_width, line_clamp, None)
+    }
+
+    /// Single-style fast path for plain text elements, collecting cache keys for zero-replay reuse.
+    pub(crate) fn shape_text_with_style_collecting_keys(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        style: &crate::TextStyle,
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+        cache_keys: Option<&mut SmallVec<[TextCacheKey; 1]>>,
+    ) -> Result<SmallVec<[WrappedLine; 1]>> {
         let mut font_id = None;
-        Ok(self.shape_lines(text, font_size, wrap_width, line_clamp, |line_text, font_runs| {
+        Ok(self.shape_lines(text, font_size, wrap_width, line_clamp, cache_keys, |line_text, font_runs| {
             let mut decoration_runs = SmallVec::new();
             if !line_text.is_empty() {
                 let id = *font_id.get_or_insert_with(|| self.resolve_font_key(style.font_key_ref()));

@@ -455,3 +455,266 @@ fn reuse_invalidation_and_cached_style_precedence() {
     let _ = el.style();
     assert!(el.interactivity.cached_style.is_none());
 }
+
+#[test]
+fn layout_style_matches_style_to_taffy_on_every_getter() {
+    use std::hash::Hasher as _;
+    use taffy::{
+        CoreStyle as _, FlexboxContainerStyle, FlexboxItemStyle, GenericGridTemplateComponent,
+        GenericRepetition, GridContainerStyle, GridItemStyle,
+    };
+
+    fn collect_tracks<I, S, R>(
+        iter: Option<I>,
+    ) -> Vec<(Option<taffy::RepetitionCount>, Vec<taffy::TrackSizingFunction>)>
+    where
+        I: Iterator<Item = GenericGridTemplateComponent<S, R>>,
+        S: taffy::CheapCloneStr,
+        R: GenericRepetition<CustomIdent = S>,
+    {
+        iter.into_iter()
+            .flatten()
+            .map(|c| match c {
+                GenericGridTemplateComponent::Single(t) => (None, vec![t]),
+                GenericGridTemplateComponent::Repeat(r) => (Some(r.count()), r.tracks().collect()),
+            })
+            .collect()
+    }
+
+    use crate::{
+        AbsoluteLength, AlignContent, AlignItems, DefiniteLength, Display, FlexDirection, FlexWrap,
+        JustifyContent, Overflow, Position, rems, window::layout_tree::style::LayoutStyle,
+    };
+
+    let assert_matches = |ui: &Style, rem: Pixels, scale: f32, label: &str| {
+        let compact = LayoutStyle::from_ui(ui, rem, scale);
+        let taffy = ui.to_taffy(rem, scale);
+        assert_eq!(compact.box_generation_mode(), taffy.box_generation_mode(), "{label}");
+        assert_eq!(compact.is_block(), taffy.is_block(), "{label}");
+        assert_eq!(compact.overflow(), taffy.overflow(), "{label}");
+        assert_eq!(compact.scrollbar_width().to_bits(), taffy.scrollbar_width().to_bits(), "{label}");
+        assert_eq!(compact.position(), taffy.position(), "{label}");
+        assert_eq!(compact.inset(), taffy.inset(), "{label}");
+        assert_eq!(compact.size(), taffy.size(), "{label}");
+        assert_eq!(compact.min_size(), taffy.min_size(), "{label}");
+        assert_eq!(compact.max_size(), taffy.max_size(), "{label}");
+        assert_eq!(compact.aspect_ratio(), taffy.aspect_ratio(), "{label}");
+        assert_eq!(compact.margin(), taffy.margin(), "{label}");
+        assert_eq!(compact.padding(), taffy.padding(), "{label}");
+        assert_eq!(compact.border(), taffy.border(), "{label}");
+        assert_eq!(compact.flex_direction(), taffy.flex_direction(), "{label}");
+        assert_eq!(compact.flex_wrap(), taffy.flex_wrap(), "{label}");
+        assert_eq!(FlexboxContainerStyle::gap(&compact), FlexboxContainerStyle::gap(&taffy), "{label}");
+        assert_eq!(
+            FlexboxContainerStyle::align_content(&compact),
+            FlexboxContainerStyle::align_content(&taffy),
+            "{label}"
+        );
+        assert_eq!(
+            FlexboxContainerStyle::align_items(&compact),
+            FlexboxContainerStyle::align_items(&taffy),
+            "{label}"
+        );
+        assert_eq!(
+            FlexboxContainerStyle::justify_content(&compact),
+            FlexboxContainerStyle::justify_content(&taffy),
+            "{label}"
+        );
+        assert_eq!(compact.flex_basis(), taffy.flex_basis(), "{label}");
+        assert_eq!(compact.flex_grow().to_bits(), taffy.flex_grow().to_bits(), "{label}");
+        assert_eq!(compact.flex_shrink().to_bits(), taffy.flex_shrink().to_bits(), "{label}");
+        assert_eq!(FlexboxItemStyle::align_self(&compact), FlexboxItemStyle::align_self(&taffy), "{label}");
+        assert_eq!(GridItemStyle::align_self(&compact), GridItemStyle::align_self(&taffy), "{label}");
+        assert_eq!(GridContainerStyle::gap(&compact), GridContainerStyle::gap(&taffy), "{label}");
+        assert_eq!(
+            GridContainerStyle::align_content(&compact),
+            GridContainerStyle::align_content(&taffy),
+            "{label}"
+        );
+        assert_eq!(
+            GridContainerStyle::justify_content(&compact),
+            GridContainerStyle::justify_content(&taffy),
+            "{label}"
+        );
+        assert_eq!(
+            GridContainerStyle::align_items(&compact),
+            GridContainerStyle::align_items(&taffy),
+            "{label}"
+        );
+        assert_eq!(compact.grid_auto_rows().count(), taffy.grid_auto_rows().count(), "{label}");
+        assert_eq!(compact.grid_auto_columns().count(), taffy.grid_auto_columns().count(), "{label}");
+        assert_eq!(
+            compact.grid_template_areas().map(Iterator::count),
+            taffy.grid_template_areas().map(Iterator::count),
+            "{label}"
+        );
+        assert_eq!(
+            compact.grid_template_column_names().map(Iterator::count),
+            taffy.grid_template_column_names().map(Iterator::count),
+            "{label}"
+        );
+        assert_eq!(
+            compact.grid_template_row_names().map(Iterator::count),
+            taffy.grid_template_row_names().map(Iterator::count),
+            "{label}"
+        );
+
+        assert_eq!(
+            collect_tracks(compact.grid_template_rows()),
+            collect_tracks(taffy.grid_template_rows()),
+            "{label} grid_rows"
+        );
+        assert_eq!(
+            collect_tracks(compact.grid_template_columns()),
+            collect_tracks(taffy.grid_template_columns()),
+            "{label} grid_cols"
+        );
+    };
+
+    assert_eq!(LayoutStyle::from_ui(&Style::default(), px(16.), 1.5), LayoutStyle::DEFAULT);
+    assert_matches(&Style::default(), px(16.), 1.5, "default");
+
+    let mut h = crate::text::fx_hash::FxHasher::default();
+    LayoutStyle::DEFAULT.hash_into(&mut h);
+    assert_eq!(h.finish(), LayoutStyle::default_style_hash());
+
+    let mut rng = Rng(0x5A17_F010);
+    let rand_abs = |r: &mut Rng| match r.below(3) {
+        0 => AbsoluteLength::Pixels(px(r.below(40) as f32)),
+        1 => AbsoluteLength::Rems(rems((r.below(5) as f32) * 0.5)),
+        _ => AbsoluteLength::Pixels(px(0.)),
+    };
+    let rand_def = |r: &mut Rng| match r.below(2) {
+        0 => DefiniteLength::Absolute(rand_abs(r)),
+        _ => DefiniteLength::Fraction((r.below(10) as f32) * 0.1),
+    };
+    let rand_len = |r: &mut Rng| match r.below(3) {
+        0 => Length::Auto,
+        _ => Length::Definite(rand_def(r)),
+    };
+    let rand_ov = |r: &mut Rng| match r.below(3) {
+        0 => Overflow::Visible,
+        1 => Overflow::Hidden,
+        _ => Overflow::Scroll,
+    };
+    let rand_ai = |r: &mut Rng| match r.below(6) {
+        0 => None,
+        1 => Some(AlignItems::FlexStart),
+        2 => Some(AlignItems::FlexEnd),
+        3 => Some(AlignItems::Center),
+        4 => Some(AlignItems::Baseline),
+        _ => Some(AlignItems::Stretch),
+    };
+    let rand_ac = |r: &mut Rng| match r.below(6) {
+        0 => None,
+        1 => Some(AlignContent::Start),
+        2 => Some(AlignContent::Center),
+        3 => Some(AlignContent::SpaceBetween),
+        4 => Some(AlignContent::SpaceAround),
+        _ => Some(AlignContent::Stretch),
+    };
+    let rand_jc = |r: &mut Rng| match r.below(6) {
+        0 => None,
+        1 => Some(JustifyContent::Start),
+        2 => Some(JustifyContent::End),
+        3 => Some(JustifyContent::Center),
+        4 => Some(JustifyContent::SpaceBetween),
+        _ => Some(JustifyContent::SpaceEvenly),
+    };
+
+    for ix in 0..48 {
+        let s = Style {
+            display: match rng.below(4) {
+                0 => Display::Block,
+                1 => Display::Flex,
+                2 => Display::Grid,
+                _ => Display::None,
+            },
+            overflow: point(rand_ov(&mut rng), rand_ov(&mut rng)),
+            scrollbar_width: rand_abs(&mut rng),
+            position: if rng.below(2) == 0 { Position::Relative } else { Position::Absolute },
+            inset: Edges {
+                top: rand_len(&mut rng),
+                right: rand_len(&mut rng),
+                bottom: rand_len(&mut rng),
+                left: rand_len(&mut rng),
+            },
+            size: size(rand_len(&mut rng), rand_len(&mut rng)),
+            min_size: size(rand_len(&mut rng), rand_len(&mut rng)),
+            max_size: size(rand_len(&mut rng), rand_len(&mut rng)),
+            aspect_ratio: (rng.below(3) == 0).then(|| 0.5 + rng.below(4) as f32 * 0.5),
+            margin: Edges {
+                top: rand_len(&mut rng),
+                right: rand_len(&mut rng),
+                bottom: rand_len(&mut rng),
+                left: rand_len(&mut rng),
+            },
+            padding: Edges {
+                top: rand_def(&mut rng),
+                right: rand_def(&mut rng),
+                bottom: rand_def(&mut rng),
+                left: rand_def(&mut rng),
+            },
+            border_widths: Edges {
+                top: rand_abs(&mut rng),
+                right: rand_abs(&mut rng),
+                bottom: rand_abs(&mut rng),
+                left: rand_abs(&mut rng),
+            },
+            align_items: rand_ai(&mut rng),
+            align_self: rand_ai(&mut rng),
+            align_content: rand_ac(&mut rng),
+            justify_content: rand_jc(&mut rng),
+            gap: size(rand_def(&mut rng), rand_def(&mut rng)),
+            flex_direction: match rng.below(4) {
+                0 => FlexDirection::Row,
+                1 => FlexDirection::Column,
+                2 => FlexDirection::RowReverse,
+                _ => FlexDirection::ColumnReverse,
+            },
+            flex_wrap: match rng.below(3) {
+                0 => FlexWrap::NoWrap,
+                1 => FlexWrap::Wrap,
+                _ => FlexWrap::WrapReverse,
+            },
+            flex_basis: rand_len(&mut rng),
+            flex_grow: rng.below(4) as f32,
+            flex_shrink: rng.below(3) as f32,
+            grid_rows: (rng.below(3) == 0).then(|| (1 + rng.below(5)) as u16),
+            grid_cols: (rng.below(3) == 0).then(|| (1 + rng.below(5)) as u16),
+            ..Style::default()
+        };
+        let scale = if ix % 2 == 0 { 1.0 } else { 1.5 };
+        assert_matches(&s, px(16.), scale, &format!("case {ix}"));
+    }
+}
+
+#[test]
+fn lazy_caches_and_intrusive_duplicate_sig_matching() {
+    let changed = Rc::new(Cell::new(None::<usize>));
+    let render = |changed: Rc<Cell<Option<usize>>>| {
+        move |_: &mut Window, _: &mut Context<TestView>| {
+            let mut root = div().size_full().flex().flex_wrap().gap(px(2.));
+            for i in 0..64 {
+                let w = if changed.get() == Some(i) { 48. } else { 24. };
+                root =
+                    root.child(div().w(px(w)).h(px(16.)).bg(color(i % 4)).text_color(color(0)).child("same"));
+            }
+            root
+        }
+    };
+
+    let mut w = Win::open(320., 240., 1.5, render(changed.clone()));
+    w.refresh_frame();
+    assert_eq!(w.layout_stats(), (1, 0));
+    assert_eq!(w.read(|win| win.layout_engine.as_ref().expect("engine").tree.allocated_caches()), 0);
+
+    changed.set(Some(37));
+    w.refresh_frame();
+    let reused_fb = w.frame().clone();
+    let mut fresh = Win::open(320., 240., 1.5, render(Rc::new(Cell::new(Some(37)))));
+    assert!(fresh.frame() == &reused_fb);
+    // Only the diverged root + changed item should need Taffy caches (far fewer than all 129 nodes).
+    let caches = w.read(|win| win.layout_engine.as_ref().expect("engine").tree.allocated_caches());
+    assert!(caches < 16, "expected lazy cache allocation on partial reuse, got {caches}");
+}

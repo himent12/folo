@@ -8,7 +8,7 @@ use super::impl_interactive_element;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Edges, ElementId, Hitbox, Interactivity,
     IntoElement, IsZero, Overflow, Pixels, ScrollHandle, Size, Window, element::impl_simple_element, point,
-    size, window::MeasureKey,
+    size,
 };
 
 /// A list of `item_count` rows; `f` renders the rows in a range.
@@ -117,24 +117,8 @@ impl_simple_element!(
     request_layout(this, gid, window, cx) => {
         let max_items = this.item_count;
         let item_size = this.measure_item(None, window, cx);
-        let key = MeasureKey::UniformList {
-            item_count: max_items,
-            width_bits: item_size.width.0.to_bits(),
-            height_bits: item_size.height.0.to_bits(),
-        };
         let layout_id = this.interactivity.request_layout_ref(gid, None, window, cx, |style, window, _| {
-            window.request_keyed_measured_layout(style, key, || {}, move |known, avail, _, _| {
-                let desired_h = item_size.height * max_items as f32;
-                let width = known.width.unwrap_or(match avail.width {
-                    AvailableSpace::Definite(w) => w,
-                    _ => item_size.width,
-                });
-                let height = match avail.height {
-                    AvailableSpace::Definite(h) => desired_h.min(h),
-                    _ => desired_h,
-                };
-                size(width, height)
-            })
+            window.request_uniform_list_layout(style, max_items, item_size)
         });
         (layout_id, UniformListFrameState { item_height: item_size.height, items: Vec::new() })
     },
