@@ -14,7 +14,7 @@ use super::{
 use crate::omni::entries::frame_boxes_to_truths;
 use crate::omni::eval::{bbox_cmp, box_iou_f32, clip_box, eval_map50};
 use crate::omni::{OmniBenchError, Result};
-use crate::world::report::{Digest128, all_finite, clean_f64, mean_f64, mean_opt_f64};
+use crate::world::report::{Digest128, all_finite, clean_f64, mean_opt_f64};
 
 #[inline]
 fn opt_point_dist(a: Option<[f64; 2]>, b: Option<[f64; 2]>) -> f64 {
@@ -475,7 +475,9 @@ pub fn evaluate_omni_multimodal<E: MultimodalOmniEntry + ?Sized>(
     for (idx, &sc) in cfg.scenarios.iter().enumerate() {
         scenarios.push(evaluate_single_scenario(sc, idx, cfg, entry)?);
     }
-    let avg = |f: fn(&ScenarioMultimodalMetrics) -> f64| mean_f64(&scenarios, f);
+    let inv_n = 1.0 / (scenarios.len().max(1) as f64);
+    let avg =
+        |f: fn(&ScenarioMultimodalMetrics) -> f64| clean_f64(scenarios.iter().map(f).sum::<f64>() * inv_n);
     let mut report = OmniMultimodalReport {
         engine_version: OMNI_MULTIMODAL_BENCH_VERSION,
         entry_name: entry.name().to_string(),

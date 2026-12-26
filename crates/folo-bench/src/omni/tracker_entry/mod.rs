@@ -316,6 +316,11 @@ impl OmniEntry for OracleDetectorTrackerEntry {
     }
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
+        if ctx.context_frames.is_empty() {
+            return Err(OmniBenchError::Entry(
+                "OracleDetectorTrackerEntry::reset received empty context_frames".into(),
+            ));
+        }
         self.core.reset(ctx)?;
         self.tracking.prime(ctx, "OracleDetectorTrackerEntry", |frame| self.core.detect_static(frame))
     }

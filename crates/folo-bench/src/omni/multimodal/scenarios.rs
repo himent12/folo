@@ -365,8 +365,17 @@ fn render_scene(scenario: AmbiguousScenario, resolution: [u32; 2], boxes: &[Fram
     }
     for b in boxes {
         let color = if b.class_id == 0 { [235, 92, 62] } else { [64, 188, 228] };
-        let (cx, cy, hw, hh) = (b.cx as f64, b.cy as f64, 0.5 * b.w as f64, 0.5 * b.h as f64);
-        fill_norm(&mut img, [cx - hw, cy - hh, cx + hw, cy + hh], true, color);
+        fill_norm(
+            &mut img,
+            [
+                (b.cx - 0.5 * b.w) as f64,
+                (b.cy - 0.5 * b.h) as f64,
+                (b.cx + 0.5 * b.w) as f64,
+                (b.cy + 0.5 * b.h) as f64,
+            ],
+            true,
+            color,
+        );
     }
     img
 }

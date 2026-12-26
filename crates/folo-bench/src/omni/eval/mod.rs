@@ -220,7 +220,14 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
     let cfg = suite.cfg;
     let num_classes = suite.classes.len();
     let active_horizons = &suite.active_horizons;
-    let op = if autonomous.is_some() { "step_rollout_autonomous" } else { "step_rollout" };
+    let (op, frame_err) = if autonomous.is_some() {
+        (
+            "step_rollout_autonomous",
+            "inconsistent frame output: step_rollout_autonomous must emit Some(frame) or None consistently",
+        )
+    } else {
+        ("step_rollout", "inconsistent frame output: step_rollout must emit Some(frame) or None consistently")
+    };
     let horizon = cfg.horizon;
     let mut forecast_evals: Vec<Evaluator> =
         active_horizons.iter().map(|_| Evaluator::new(num_classes)).collect();
@@ -260,9 +267,7 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
             frame_cons.record(out.frame.is_some());
             preds.push(out);
         }
-        frame_cons
-            .check(&format!("inconsistent frame output: {op} must emit Some(frame) or None consistently"))
-            .map_err(OmniBenchError::Entry)?;
+        frame_cons.check(frame_err).map_err(OmniBenchError::Entry)?;
         if let Some(acc) = &autonomous {
             acc.check_consistent()?;
         }

@@ -178,7 +178,7 @@ pub(crate) fn check_context_horizon_u32(
 ) -> std::result::Result<(), String> {
     let ctx_u32 = u32::try_from(context_len).map_err(|_| "context_len exceeds u32::MAX".to_string())?;
     let hor_u32 = u32::try_from(horizon).map_err(|_| format!("{horizon_label} exceeds u32::MAX"))?;
-    if (ctx_u32 - 1).checked_add(hor_u32).and_then(|s| s.checked_add(64)).is_none() {
+    if ctx_u32.checked_sub(1).and_then(|c| c.checked_add(hor_u32)).and_then(|s| s.checked_add(64)).is_none() {
         return Err(format!("context_len + {horizon_label} overflows u32"));
     }
     Ok(())
@@ -264,7 +264,13 @@ pub(crate) fn policy_is_finite(policy: &PolicyKind) -> bool {
 }
 
 pub(crate) fn validate_policy(policy: &PolicyKind) -> std::result::Result<(), String> {
-    let check = |name: &str, p: f32| validate_unit_prob(&format!("policy probability {name}"), p as f64);
+    let check = |name: &str, p: f32| {
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            Err(format!("policy probability {name} must be finite and in [0.0, 1.0], got {p}"))
+        } else {
+            Ok(())
+        }
+    };
     match policy {
         PolicyKind::Random { sticky_prob } => check("sticky_prob", *sticky_prob),
         PolicyKind::Expert | PolicyKind::Paired => Ok(()),
