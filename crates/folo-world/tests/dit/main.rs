@@ -18,8 +18,8 @@ use folo_world::{
 };
 
 use common::{
-    assert_close, assert_tight_dense, bits, clone_dit_model, f32s, randomize_zero_init_layers, synth_image,
-    tiny_dit_cfg, tiny_vae,
+    assert_close, assert_tight_dense, bits, clone_dit_model, f32s, flow_without_cfg_dropout,
+    randomize_zero_init_layers, synth_image, tiny_dit_cfg, tiny_vae,
 };
 
 #[test]
@@ -179,12 +179,7 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
 #[test]
 fn dit_gradient_flow_checkpoint_and_depth1_amp_parity() {
     let mut rng = Rng::seed(42);
-    let obj = FlowObjective::new(FlowObjectiveConfig {
-        context_noise_prob: 0.5,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
+    let obj = flow_without_cfg_dropout(0.5);
     for (act_cfg, act_t, depth, amp) in [
         (
             WorldActionConfig::Discrete { num_actions: 4 },

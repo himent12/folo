@@ -1,7 +1,7 @@
 //! Tests for Split-MeanFlow (`meanflow_weight`, `split_meanflow_target`) and the 2nd-order
 //! variable-step Adams-Bashforth / UniPC-2 multi-step ODE solver (`OdeSolver::UniPc2`).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, is_grad_enabled};
@@ -16,8 +16,8 @@ use folo_world::{
 };
 
 use super::common::{
-    assert_close, bits, clone_flow_model, f32s, gpu, gpu_f16, perturb_layers, synth_disc_dataset, tiny_cfg,
-    tiny_train_cfg, verify_bit_exact_resume,
+    FnWorldModel, assert_close, bits, clone_flow_model, f32s, gpu, gpu_f16, perturb_layers,
+    synth_disc_dataset, tiny_cfg, tiny_train_cfg, vel_only, verify_bit_exact_resume,
 };
 
 #[test]
@@ -272,7 +272,7 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
     )
     .unwrap()
     .raw_frame;
-    let err_before = {
+    let student_error = || {
         let p = sample_next_frame_from_noise(
             &student_distill,
             &ctx_eval,
@@ -284,6 +284,7 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
         .raw_frame;
         p.sub(&teacher_fine).unwrap().square().unwrap().mean_all().unwrap().item::<f32>().unwrap()
     };
+    let err_before = student_error();
     let groups = StandardGroups::from_module(&student_distill).into_groups(0.08, 0.9, 0.0);
     let mut opt = AdamW::new(groups).unwrap();
     let mut trng = Rng::seed(303);
@@ -315,18 +316,7 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
         let g = loss.total.backward().unwrap();
         opt.step(&g).unwrap();
     }
-    let err_after_frozen = {
-        let p = sample_next_frame_from_noise(
-            &student_distill,
-            &ctx_eval,
-            &act_eval,
-            &z0_eval,
-            &SampleConfig::new(OdeSolver::Euler, 1),
-        )
-        .unwrap()
-        .raw_frame;
-        p.sub(&teacher_fine).unwrap().square().unwrap().mean_all().unwrap().item::<f32>().unwrap()
-    };
+    let err_after_frozen = student_error();
     assert!(
         err_after_frozen < err_before * 0.5,
         "Split-MeanFlow (frozen curved teacher) must cut 1-NFE error >2x: {err_before} -> {err_after_frozen}"
@@ -341,18 +331,7 @@ fn meanflow_teacher_detachment_grad_check_straightening_and_resume() {
         let g = loss.total.backward().unwrap();
         opt.step(&g).unwrap();
     }
-    let err_after_self = {
-        let p = sample_next_frame_from_noise(
-            &student_distill,
-            &ctx_eval,
-            &act_eval,
-            &z0_eval,
-            &SampleConfig::new(OdeSolver::Euler, 1),
-        )
-        .unwrap()
-        .raw_frame;
-        p.sub(&teacher_fine).unwrap().square().unwrap().mean_all().unwrap().item::<f32>().unwrap()
-    };
+    let err_after_self = student_error();
     assert!(
         err_after_self < err_before * 0.15,
         "Split-MeanFlow self-distillation must cut 1-NFE error >6x: {err_before} -> {err_after_self}"
@@ -385,35 +364,6 @@ fn unipc2_analytical_second_order_convergence_and_gpu_parity() {
     //   dx/dt = (t + 0.8 * cos(2 * t)) * x
     // Exact closed-form solution:
     //   x(t) = x(0) * exp(0.5 * t^2 + 0.4 * sin(2 * t))
-    struct NonlinearOdeModel {
-        cfg: WorldModelConfig,
-        evals: Mutex<usize>,
-    }
-    impl Module for NonlinearOdeModel {}
-    impl WorldModel for NonlinearOdeModel {
-        fn config(&self) -> &WorldModelConfig {
-            &self.cfg
-        }
-        fn predict_velocity(
-            &self,
-            x: &Tensor,
-            _: &Tensor,
-            t: &Tensor,
-            _: &Tensor,
-            _: &Tensor,
-        ) -> Result<VelocityOutput> {
-            *self.evals.lock().unwrap() += 1;
-            let tv = f32s(t)[0];
-            let coeff = tv + 0.8 * (2.0 * tv).cos();
-            Ok(VelocityOutput {
-                velocity: x.mul_scalar(coeff)?,
-                reward: None,
-                done_logits: None,
-                memory_out: None,
-            })
-        }
-    }
-
     let cfg = tiny_cfg(8, 1, 2);
     let z0 = Tensor::full([1, 3, 8, 8], 1.0);
     let ctx = Tensor::zeros([1, 3, 8, 8]);
@@ -421,12 +371,19 @@ fn unipc2_analytical_second_order_convergence_and_gpu_parity() {
     let exact = (0.5f64 + 0.4 * 2.0f64.sin()).exp();
 
     let run = |solver: OdeSolver, schedule: TimeSchedule, steps: usize| -> (f64, usize) {
-        let m = NonlinearOdeModel { cfg: cfg.clone(), evals: Mutex::new(0) };
+        let evals = Arc::new(Mutex::new(0usize));
+        let counter = evals.clone();
+        let m = FnWorldModel::new(cfg.clone(), move |x, _, t, _, _| {
+            *counter.lock().unwrap() += 1;
+            let tv = f32s(t)[0];
+            let coeff = tv + 0.8 * (2.0 * tv).cos();
+            Ok(vel_only(x.mul_scalar(coeff)?))
+        });
         let sc =
             SampleConfig { clamp_output: false, ..SampleConfig::new(solver, steps).with_schedule(schedule) };
         let out = sample_next_frame_from_noise(&m, &ctx, &act, &z0, &sc).unwrap();
         let got = f64::from(f32s(&out.raw_frame)[0]);
-        let nfe = *m.evals.lock().unwrap();
+        let nfe = *evals.lock().unwrap();
         ((got - exact).abs(), nfe)
     };
 

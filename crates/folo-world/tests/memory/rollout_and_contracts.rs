@@ -6,15 +6,15 @@ use folo_core::{DType, Device, Tensor};
 use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{
-    FlowObjective, FlowObjectiveConfig, FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine,
-    SampleConfig, VelocityOutput, WorldModel, WorldModelConfig, WorldTrainConfig, WorldTrainer,
+    FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, VelocityOutput, WorldModel,
+    WorldModelConfig, WorldTrainConfig, WorldTrainer,
 };
 
-use super::build_delayed_cue_dataset;
 use super::common::{
     assert_close, bits, clone_flow_model, copy_module_tensors, gpu, gpu_f16, perturb_layers, tiny_cfg,
     tiny_train_cfg, tiny_vae,
 };
+use super::memory_fixture::{BpttBatch, assert_gpu_memory_rollout, delayed_cue_dataset};
 
 #[test]
 fn rollout_memory_fork_restore_validation_and_gpu_plans_parity() {
@@ -68,53 +68,10 @@ fn rollout_memory_fork_restore_validation_and_gpu_plans_parity() {
     // GPU 2-step BPTT parity + RolloutEngine ForwardPlans::run_many (L=2 & L=1).
     let Some(dev) = gpu() else { return };
     let gpu_m = clone_flow_model(ce.model(), dev);
-    let obj = FlowObjective::new(FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
-    let (x0, x1, c0, c1, a0, a1) = (
-        Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng),
-        Tensor::from_slice(&[1u32, 2, 3, 4], [2, 2]).unwrap(),
-        Tensor::from_slice(&[2u32, 3, 4, 0], [2, 2]).unwrap(),
-    );
-    let run2 = |m: &FlowWorldModel, d: Device| {
-        let mut r = Rng::seed(404);
-        let mv = |t: &Tensor| if d.is_cpu() { t.clone() } else { t.to_device(d).unwrap() };
-        let (l0, h0) =
-            obj.compute_loss_with_memory(m, &mv(&x0), &mv(&c0), &mv(&a0), None, None, None, &mut r).unwrap();
-        let (l1, h1) = obj
-            .compute_loss_with_memory(m, &mv(&x1), &mv(&c1), &mv(&a1), None, None, h0.as_ref(), &mut r)
-            .unwrap();
-        (h1.unwrap(), l0.total.add(&l1.total).unwrap().mul_scalar(0.5).unwrap().backward().unwrap())
-    };
-    let ((h1c, gc), (h1g, gg)) = (run2(ce.model(), Device::Cpu), run2(&gpu_m, dev));
-    assert_close(&h1g, &h1c, 3e-3, 3e-3, "gpu bptt h1");
-    for ((n, pc), (_, pg)) in ce.model().named_parameters().into_iter().zip(gpu_m.named_parameters()) {
-        if n.starts_with("mid.memory.") {
-            assert_close(gg.get(&pg).unwrap(), gc.get(&pc).unwrap(), 8e-3, 8e-3, &n);
-        }
-    }
-
+    let batch = BpttBatch::new(32, &mut rng, [[1, 2, 3, 4], [2, 3, 4, 0]]);
+    batch.assert_gpu_parity(ce.model(), &gpu_m, dev, 404, 8e-3);
     let mut ge = RolloutEngine::new(gpu_m, SampleConfig::new(OdeSolver::Euler, 2), 777).unwrap();
-    ce.reset_tensor(init_ctx.clone(), Some(777)).unwrap();
-    ge.reset_tensor(init_ctx, Some(777)).unwrap();
-    for a in [1, 2, 3, 4] {
-        let (sc, sg) = (ce.step(&Action::Discrete(a)).unwrap(), ge.step(&Action::Discrete(a)).unwrap());
-        assert_close(&sg.frame, &sc.frame, 5e-3, 5e-3, "gpu frame");
-        assert_close(
-            ge.state().memory.as_ref().unwrap(),
-            ce.state().memory.as_ref().unwrap(),
-            5e-3,
-            5e-3,
-            "gpu mem",
-        );
-    }
-    assert!(ge.plan_replays() >= 2, "refusal={:?}", ge.plan_refusal());
+    assert_gpu_memory_rollout(&mut ce, &mut ge, init_ctx, 777, [1, 2, 3, 4]);
 
     // L=1 + memory_channels>0 repeated-action GPU ForwardPlans replay + fork/restore.
     let mut mc1 =
@@ -143,35 +100,16 @@ fn grad_checkpoint_amp_and_strict_memory_contracts() {
     let m_ckpt = FlowWorldModel::new(ccfg, &mut Rng::seed(61)).unwrap();
     copy_module_tensors(&m_ckpt, &m_plain);
 
-    let obj = FlowObjective::new(FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
-    let (x0, x1, c0, c1, a0, a1) = (
-        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::from_slice(&[0u32, 1, 2, 3], [2, 2]).unwrap(),
-        Tensor::from_slice(&[1u32, 2, 3, 0], [2, 2]).unwrap(),
-    );
-    let run2 = |m: &FlowWorldModel| {
-        let mut r = Rng::seed(99);
-        let (l0, h0) = obj.compute_loss_with_memory(m, &x0, &c0, &a0, None, None, None, &mut r).unwrap();
-        let (l1, h1) =
-            obj.compute_loss_with_memory(m, &x1, &c1, &a1, None, None, h0.as_ref(), &mut r).unwrap();
-        (h1.unwrap(), l0.total.add(&l1.total).unwrap().mul_scalar(0.5).unwrap().backward().unwrap())
-    };
-    let ((hp, gp), (hc, gc)) = (run2(&m_plain), run2(&m_ckpt));
+    let batch = BpttBatch::new(16, &mut rng, [[0, 1, 2, 3], [1, 2, 3, 0]]);
+    let (hp, gp) = batch.backward(&m_plain, Device::Cpu, 99);
+    let (hc, gc) = batch.backward(&m_ckpt, Device::Cpu, 99);
     assert_close(&hc, &hp, 1e-5, 1e-5, "ckpt h1");
     for ((n, pp), (_, pc)) in m_plain.named_parameters().into_iter().zip(m_ckpt.named_parameters()) {
         assert_close(gc.get(&pc).unwrap(), gp.get(&pp).unwrap(), 1e-4, 1e-4, &n);
     }
 
     // AMP 2-step BPTT (CPU + F16 GPU).
-    let (ds, _, _, _) = build_delayed_cue_dataset(16);
+    let (ds, _, _, _) = delayed_cue_dataset(16, "noop");
     for dev in [Some(Device::Cpu), gpu_f16()].into_iter().flatten() {
         let s = WorldTrainer::new(
             WorldTrainConfig {
@@ -196,11 +134,11 @@ fn grad_checkpoint_amp_and_strict_memory_contracts() {
     let sl = FlowWorldModel::new(tiny_cfg(16, 2, 4), &mut Rng::seed(7)).unwrap();
     assert!(
         sl.predict_velocity_with_memory(
-            &x0,
-            &c0,
+            &batch.frames[0],
+            &batch.contexts[0],
             &Tensor::from_slice(&[0.5f32; 2], [2]).unwrap(),
             &Tensor::zeros([2]),
-            &a0,
+            &batch.actions[0],
             Some(&Tensor::zeros([2, 8, 2, 2]))
         )
         .is_err()

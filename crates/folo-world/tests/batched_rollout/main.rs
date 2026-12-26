@@ -79,6 +79,28 @@ fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
     a.sub(b).unwrap().abs().unwrap().to_vec::<f32>().unwrap().into_iter().fold(0.0f32, f32::max)
 }
 
+fn assert_branch_matches(
+    batch: &BatchedRolloutStep,
+    branch: usize,
+    single: &folo_world::RolloutStep,
+    label: &str,
+) {
+    assert_close(
+        &batch.frames.as_ref().unwrap().narrow(0, branch, 1).unwrap(),
+        &single.frame,
+        1e-4,
+        1e-4,
+        &format!("{label} frame"),
+    );
+    assert_close(
+        &batch.raw_latents.narrow(0, branch, 1).unwrap(),
+        &single.raw_latent,
+        1e-4,
+        1e-4,
+        &format!("{label} raw"),
+    );
+}
+
 #[test]
 fn batched_parity_discrete_continuous_and_memory() {
     // 1. Discrete pixel-space stateless & recurrent memory + branch_state + reset_from_rollout_state.
@@ -114,20 +136,7 @@ fn batched_parity_discrete_continuous_and_memory() {
             );
             for b in 0..batch {
                 let ss = singles[b].step(&acts[b]).unwrap();
-                assert_close(
-                    &bs.frames.as_ref().unwrap().narrow(0, b, 1).unwrap(),
-                    &ss.frame,
-                    1e-4,
-                    1e-4,
-                    &format!("m={mem_ch} t={t} b={b} f"),
-                );
-                assert_close(
-                    &bs.raw_latents.narrow(0, b, 1).unwrap(),
-                    &ss.raw_latent,
-                    1e-4,
-                    1e-4,
-                    &format!("m={mem_ch} t={t} b={b} r"),
-                );
+                assert_branch_matches(&bs, b, &ss, &format!("m={mem_ch} t={t} b={b}"));
                 assert!(
                     (b_rews[b] - ss.reward().unwrap().unwrap()).abs() < 1e-4
                         && (0.0..=1.0).contains(&b_probs[b])
@@ -221,20 +230,7 @@ fn batched_parity_discrete_continuous_and_memory() {
             let brew = bs.rewards().unwrap().unwrap();
             for b in 0..3 {
                 let ss = singles[b].step(&acts[b]).unwrap();
-                assert_close(
-                    &bs.frames.as_ref().unwrap().narrow(0, b, 1).unwrap(),
-                    &ss.frame,
-                    1e-4,
-                    1e-4,
-                    "cont frame",
-                );
-                assert_close(
-                    &bs.raw_latents.narrow(0, b, 1).unwrap(),
-                    &ss.raw_latent,
-                    1e-4,
-                    1e-4,
-                    "cont raw",
-                );
+                assert_branch_matches(&bs, b, &ss, "cont");
                 assert!((brew[b] - ss.reward().unwrap().unwrap()).abs() < 1e-4);
             }
         }

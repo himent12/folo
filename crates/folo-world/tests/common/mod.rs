@@ -263,6 +263,47 @@ pub fn assert_param_grads_close(
     assert!(checked > 0, "{label}: no parameter gradients checked");
 }
 
+pub fn flow_without_cfg_dropout(context_noise_prob: f32) -> FlowObjective {
+    FlowObjective::new(FlowObjectiveConfig { context_noise_prob, cfg_drop_prob: 0.0, ..Default::default() })
+        .unwrap()
+}
+
+pub fn trace_inputs(size: usize, dev: Device, rng: &mut Rng) -> [Tensor; 4] {
+    [
+        Tensor::randn([1, 3, size, size], 0.0, 0.5, rng).to_device(dev).unwrap(),
+        Tensor::randn([1, 6, size, size], 0.0, 0.5, rng).to_device(dev).unwrap(),
+        Tensor::from_slice(&[0.5f32], [1]).unwrap().to_device(dev).unwrap(),
+        Tensor::from_slice(&[0.0f32], [1]).unwrap().to_device(dev).unwrap(),
+    ]
+}
+
+pub fn assert_velocity_plan_replay(model: &impl WorldModel, inputs: [&Tensor; 5], op: &'static str) {
+    let plans = folo_gpu::ForwardPlans::new();
+    plans.set_enabled(true);
+    let mut snaps = Vec::new();
+    for _ in 0..4 {
+        let outs = plans
+            .run_many(
+                &[1],
+                &inputs,
+                &|visit| {
+                    for nt in model.named_tensors() {
+                        visit(&nt.tensor);
+                    }
+                },
+                |ins| {
+                    let y = model
+                        .predict_velocity(ins[0], ins[1], ins[2], ins[3], ins[4])
+                        .map_err(|e| folo_core::Error::InvalidArgument { op, msg: e.to_string() })?;
+                    Ok::<Vec<Tensor>, folo_core::Error>(vec![y.velocity])
+                },
+            )
+            .unwrap();
+        snaps.push(outs[0].to_vec::<f32>().unwrap());
+    }
+    assert!(plans.replays() >= 2 && snaps[0] == snaps[3], "{op}: ForwardPlans bit-identical replay failed");
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn assert_gpu_world_model_parity<W: WorldModel>(
     cpu_model: &W,
@@ -301,12 +342,7 @@ pub fn assert_gpu_world_model_parity<W: WorldModel>(
     if mem_shape.is_some() {
         assert_close(yg.memory_out.as_ref().unwrap(), yc.memory_out.as_ref().unwrap(), tol, tol, "gpu mem");
     }
-    let obj = FlowObjective::new(FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
+    let obj = flow_without_cfg_dropout(0.0);
     let (rewc, donec) =
         (Tensor::from_slice(&[1.0f32, -0.5], [2]).unwrap(), Tensor::from_slice(&[0u8, 1], [2]).unwrap());
     let (rewg, doneg) = (rewc.to_device(dev).unwrap(), donec.to_device(dev).unwrap());

@@ -12,15 +12,15 @@ use folo_nn::io::{
 use folo_nn::optim::{AdamW, StandardGroups};
 use folo_nn::{DecayKind, LrSchedule, ModelEma, Module};
 use folo_world::{
-    BranchScoreContext, BranchScorer, LatentEpisodeCache, OdeSolver, PlannerConfig, Result, SampleConfig,
+    BranchScoreContext, BranchScorer, LatentEpisodeCache, OdeSolver, PlannerConfig, SampleConfig,
     SymlogTwoHot, ValueBootstrappedScorer, ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig,
-    ValueHeadTrainer, VelocityOutput, WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC, WorldModel,
-    WorldModelConfig, WorldPlanner, WorldValueHead, WorldValueHeadConfig, WorldValueHeadMeta, symlog_f32,
-    world_value_task_kind,
+    ValueHeadTrainer, VelocityOutput, WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC, WorldModel, WorldPlanner,
+    WorldValueHead, WorldValueHeadConfig, WorldValueHeadMeta, symlog_f32, world_value_task_kind,
 };
 
 use super::common::{
-    assert_close_f32, discrete_space, gpu, perturb_layers, tiny_cfg, tiny_vae_eval, tiny_value_cfg,
+    FnWorldModel, assert_close_f32, discrete_space, gpu, perturb_layers, tiny_cfg, tiny_vae_eval,
+    tiny_value_cfg,
 };
 use super::{build_synthetic_value_dataset, build_trained_mock_value_head};
 
@@ -173,48 +173,28 @@ fn world_value_head_rejects_malformed_headers_and_corrupt_ema_shapes() {
     );
 }
 
-struct PrecisionMockWorld {
-    cfg: WorldModelConfig,
+fn precision_world(
+    ctx_len: usize,
     immediate_reward: f32,
     done_logits_per_step: Vec<[f32; 2]>,
     unclamped_overshoot: bool,
-}
-impl PrecisionMockWorld {
-    fn new(ctx_len: usize, rew: f32, dones: Vec<[f32; 2]>, overshoot: bool) -> Self {
-        Self {
-            cfg: tiny_cfg(8, ctx_len, 2).with_reward_done(true),
-            immediate_reward: rew,
-            done_logits_per_step: dones,
-            unclamped_overshoot: overshoot,
-        }
-    }
-}
-impl Module for PrecisionMockWorld {}
-impl WorldModel for PrecisionMockWorld {
-    fn config(&self) -> &WorldModelConfig {
-        &self.cfg
-    }
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        action: &Tensor,
-    ) -> Result<VelocityOutput> {
+) -> impl WorldModel {
+    let cfg = tiny_cfg(8, ctx_len, 2).with_reward_done(true);
+    let channels = cfg.latent_channels;
+    FnWorldModel::new(cfg, move |x_t, context, _, _, action| {
         let (b, ctx_c, h, w) = context.dims4()?;
-        let (c, plane, last_off) = (self.cfg.latent_channels, h * w, ctx_c - self.cfg.latent_channels);
+        let (c, plane, last_off) = (channels, h * w, ctx_c - channels);
         let (ctx_vals, acts) = (context.to_dtype(DType::F32)?.to_vec::<f32>()?, action.to_vec::<u32>()?);
         let (mut next, mut rew, mut dones) =
             (vec![0.0f32; b * c * plane], Vec::with_capacity(b), Vec::with_capacity(b * 2));
         for (bi, &act) in acts.iter().enumerate().take(b) {
             let s = (ctx_vals[bi * ctx_c * plane + last_off * plane] * 10.0).round().max(0.0) as usize;
-            let val = if act == 1 { if self.unclamped_overshoot { 3.0 } else { 0.9 } } else { -0.9 };
+            let val = if act == 1 { if unclamped_overshoot { 3.0 } else { 0.9 } } else { -0.9 };
             let dst = &mut next[bi * c * plane..(bi + 1) * c * plane];
             dst[..plane].fill(((s + 1).min(9) as f32) * 0.1);
             dst[plane..3 * plane].fill(val);
-            rew.push(symlog_f32(self.immediate_reward));
-            dones.extend_from_slice(&self.done_logits_per_step[s.min(self.done_logits_per_step.len() - 1)]);
+            rew.push(symlog_f32(immediate_reward));
+            dones.extend_from_slice(&done_logits_per_step[s.min(done_logits_per_step.len() - 1)]);
         }
         Ok(VelocityOutput {
             velocity: Tensor::from_vec(next, [b, c, h, w])?.sub(x_t)?,
@@ -222,7 +202,7 @@ impl WorldModel for PrecisionMockWorld {
             done_logits: Some(Tensor::from_vec(dones, [b, 2])?),
             memory_out: None,
         })
-    }
+    })
 }
 
 fn make_peaked_bias_value_head(
@@ -251,8 +231,7 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
     let space = discrete_space(2);
     let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
     let init = Image::new(8, 8, [128, 128, 128]);
-    let mk_p =
-        |w: PrecisionMockWorld, cfg: PlannerConfig| WorldPlanner::new(w, scfg, space.clone(), cfg).unwrap();
+    let mk_p = |w, cfg: PlannerConfig| WorldPlanner::new(w, scfg, space.clone(), cfg).unwrap();
 
     // 1. Extreme alive_prob * symexp(20) preserved in f64 (~1.0, never 0.0).
     let hi_h = make_peaked_bias_value_head(3, 254, 255, 20.0);
@@ -260,7 +239,7 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
         .with_discount(1.0)
         .with_terminal_penalty(0.0)
         .with_survival_weighting(true);
-    let mut p_hi = mk_p(PrecisionMockWorld::new(1, 0.0, vec![[0.0, 20.0]], false), cfg_hi.clone());
+    let mut p_hi = mk_p(precision_world(1, 0.0, vec![[0.0, 20.0]], false), cfg_hi.clone());
     let mut sc_hi = ValueBootstrappedScorer::from_planner_config(&hi_h, &cfg_hi).unwrap();
     let want_boot = (1.0 / (1.0 + 20.0f64.exp())) * f64::from(folo_world::symexp_f32(20.0));
     assert_close_f32(
@@ -276,7 +255,7 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
     // 2. f64 return accumulation avoids f32 cancellation beside 1e8 immediate reward.
     let small_h = build_trained_mock_value_head();
     let cfg_big = PlannerConfig::exhaustive(1).with_discount(0.1).with_survival_weighting(true);
-    let mut p_big = mk_p(PrecisionMockWorld::new(1, 1e8, vec![[20.0, 0.0]], false), cfg_big.clone());
+    let mut p_big = mk_p(precision_world(1, 1e8, vec![[20.0, 0.0]], false), cfg_big.clone());
     let mut sc_big = ValueBootstrappedScorer::from_planner_config(&small_h, &cfg_big).unwrap();
     assert_eq!(
         p_big
@@ -294,7 +273,7 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
         .with_survival_weighting(false);
     let cv_h = make_peaked_bias_value_head(3, 8, 11, 5.0);
     let v_const = cv_h.predict_value(&Tensor::zeros([1, 3, 8, 8])).unwrap().to_vec::<f32>().unwrap()[0];
-    let mut p_ns = mk_p(PrecisionMockWorld::new(1, 0.0, vec![[0.0, 0.0]], false), cfg_ns.clone());
+    let mut p_ns = mk_p(precision_world(1, 0.0, vec![[0.0, 0.0]], false), cfg_ns.clone());
     let mk_in = || {
         |ctx: &BranchScoreContext<'_>| {
             Ok((
@@ -336,11 +315,11 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
     h6.eval();
     let cfg2 = PlannerConfig::exhaustive(1).with_discount(0.95);
     let mut sc6 = ValueBootstrappedScorer::from_planner_config(&h6, &cfg2).unwrap();
-    let mut p1 = mk_p(PrecisionMockWorld::new(1, 0.0, vec![[20.0, 0.0]], false), cfg2.clone());
+    let mut p1 = mk_p(precision_world(1, 0.0, vec![[20.0, 0.0]], false), cfg2.clone());
     assert!(p1.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut sc6).is_err());
 
     let prev_f = Image::new(8, 8, [64, 192, 32]);
-    let mut p2 = mk_p(PrecisionMockWorld::new(2, 0.0, vec![[20.0, 0.0]], true), cfg2);
+    let mut p2 = mk_p(precision_world(2, 0.0, vec![[20.0, 0.0]], true), cfg2);
     let res2 =
         p2.plan_from_context_frames_with_scorer(&[init.clone(), prev_f.clone()], &[], &mut sc6).unwrap();
     let prev_t = folo_world::image_to_neg_one_tensor(&prev_f, Device::Cpu, DType::F32).unwrap();
@@ -389,7 +368,7 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
     assert!(ValueBootstrappedScorer::new(&cv_h, 1, 0.99).unwrap().score_step(&bad).is_err());
 
     let cfg_n = PlannerConfig::exhaustive(1).with_discount(1.0).with_survival_weighting(true);
-    let mut pn = mk_p(PrecisionMockWorld::new(1, 0.0, vec![[0.0, 0.0]], false), cfg_n.clone());
+    let mut pn = mk_p(precision_world(1, 0.0, vec![[0.0, 0.0]], false), cfg_n.clone());
     for (w_in, s_in, w_out, s_out) in [(2.0, false, 10.0, true), (10.0, true, 2.0, false)] {
         let inner = ValueBootstrappedScorer::new(&cv_h, 1, 1.0)
             .unwrap()

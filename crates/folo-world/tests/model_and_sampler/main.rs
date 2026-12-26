@@ -22,7 +22,8 @@ use folo_world::{
 };
 
 use common::{
-    FnWorldModel, assert_close, bits, discrete_space, f32s, perturb_layers, test_eval_cfg, tiny_cfg, vel_only,
+    FnWorldModel, assert_close, bits, discrete_space, f32s, flow_without_cfg_dropout, perturb_layers,
+    test_eval_cfg, tiny_cfg, vel_only,
 };
 
 #[test]
@@ -77,12 +78,7 @@ fn config_serde_validation_scales_and_zero_init() {
 #[test]
 fn gradient_flow_discrete_continuous_and_checkpoint_parity() {
     let mut rng = Rng::seed(42);
-    let obj = FlowObjective::new(FlowObjectiveConfig {
-        context_noise_prob: 0.5,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
+    let obj = flow_without_cfg_dropout(0.5);
     for (act_cfg, act_tensor) in [
         (WorldActionConfig::Discrete { num_actions: 4 }, Tensor::from_slice(&[1u32, 3], [2]).unwrap()),
         (

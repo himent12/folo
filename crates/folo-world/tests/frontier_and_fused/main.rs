@@ -15,12 +15,11 @@ use folo_nn::io::{
 use folo_nn::optim::{AdamW, GradAccumulator, MuSgd, Optimizer, StandardGroups};
 use folo_nn::{ManifoldHyperConnect, Module, RoPE2d};
 use folo_test_support::TestDir;
-use folo_world::{
-    DiTBlock, DiTScale, DiTWorldConfig, DiTWorldModel, FlowObjective, FlowObjectiveConfig, WorldActionConfig,
-    WorldModel,
-};
+use folo_world::{DiTBlock, DiTScale, DiTWorldConfig, DiTWorldModel, WorldActionConfig, WorldModel};
 
-use common::{assert_close, assert_param_grads_close, bits, perturb_layers, tiny_dit_cfg};
+use common::{
+    assert_close, assert_param_grads_close, bits, flow_without_cfg_dropout, perturb_layers, tiny_dit_cfg,
+};
 
 #[test]
 fn dit_frontier_config_serde_backward_compat_and_validation() {
@@ -333,12 +332,7 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
         .with_mhc_streams(2)
         .with_loop_steps(2);
     let train_model = DiTWorldModel::new(train_cfg, &mut Rng::seed(55)).unwrap();
-    let obj = FlowObjective::new(FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        ..Default::default()
-    })
-    .unwrap();
+    let obj = flow_without_cfg_dropout(0.0);
     let mut opt = AdamW::new(StandardGroups::from_module(&train_model).into_groups(3e-3, 0.9, 1e-4)).unwrap();
     let mut acc = GradAccumulator::new(&train_model.parameters());
     let x1 = Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng);

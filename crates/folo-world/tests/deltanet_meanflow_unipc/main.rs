@@ -6,3 +6,5 @@
 pub(crate) mod common;
 mod delta_memory;
 mod meanflow_and_unipc;
+#[path = "../common/memory.rs"]
+mod memory_fixture;

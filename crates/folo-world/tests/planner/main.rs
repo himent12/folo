@@ -5,7 +5,7 @@
 pub(crate) mod common;
 mod edge_cases;
 
-use common::{continuous_space_range, discrete_space, gpu, tiny_cfg};
+use common::{FnWorldModel, continuous_space_range, discrete_space, gpu, tiny_cfg};
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor};
 use folo_data::Image;
@@ -29,50 +29,9 @@ pub(crate) fn done_logit(p: f32) -> f32 {
 }
 
 /// Optimal discrete combo `[2, 1, 3]` (`+2 -> +4 -> +8`); action `0` at step 0 is a deadly trap.
-pub(crate) struct MockDiscreteWorld {
-    cfg: WorldModelConfig,
-    emit_heads: bool,
-}
-impl MockDiscreteWorld {
-    pub(crate) fn new(emit_heads: bool) -> Self {
-        Self { cfg: tiny_cfg(8, 1, 4).with_reward_done(emit_heads), emit_heads }
-    }
-}
-
-/// 2-D continuous mock with step-dependent quadratic peaks and a hazard corner (`u0 < -0.65 && u1 < -0.65`).
-pub(crate) struct MockContinuousWorld {
-    cfg: WorldModelConfig,
-}
-impl MockContinuousWorld {
-    const TARGETS: [[f32; 2]; 3] = [[0.75, -0.55], [-0.45, 0.80], [0.55, 0.60]];
-    pub(crate) fn new() -> Self {
-        Self {
-            cfg: WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [8, 8],
-                1,
-                WorldActionConfig::Continuous { dim: 2 },
-            )
-            .with_reward_done(true),
-        }
-    }
-}
-
-impl Module for MockDiscreteWorld {}
-impl Module for MockContinuousWorld {}
-
-impl WorldModel for MockDiscreteWorld {
-    fn config(&self) -> &WorldModelConfig {
-        &self.cfg
-    }
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        action: &Tensor,
-    ) -> Result<VelocityOutput> {
+fn discrete_world(emit_heads: bool) -> impl WorldModel {
+    let cfg = tiny_cfg(8, 1, 4).with_reward_done(emit_heads);
+    FnWorldModel::new(cfg, move |x_t, context, _, _, action| {
         let (b, c, h, w) = context.dims4()?;
         let (ctx_vals, acts, plane) =
             (context.to_dtype(DType::F32)?.to_vec::<f32>()?, action.to_vec::<u32>()?, h * w);
@@ -108,27 +67,22 @@ impl WorldModel for MockDiscreteWorld {
             done_logits.extend_from_slice(&[0.0, done_logit(dp)]);
         }
         let velocity = Tensor::from_vec(target_next, [b, c, h, w])?.sub(x_t)?;
-        let (reward, done_logits) = if self.emit_heads {
+        let (reward, done_logits) = if emit_heads {
             (Some(Tensor::from_vec(rew_symlog, [b, 1])?), Some(Tensor::from_vec(done_logits, [b, 2])?))
         } else {
             (None, None)
         };
         Ok(VelocityOutput { velocity, reward, done_logits, memory_out: None })
-    }
+    })
 }
 
-impl WorldModel for MockContinuousWorld {
-    fn config(&self) -> &WorldModelConfig {
-        &self.cfg
-    }
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        _: &Tensor,
-        _: &Tensor,
-        action: &Tensor,
-    ) -> Result<VelocityOutput> {
+/// 2-D continuous mock with step-dependent quadratic peaks and a hazard corner (`u0 < -0.65 && u1 < -0.65`).
+fn continuous_world() -> impl WorldModel {
+    const TARGETS: [[f32; 2]; 3] = [[0.75, -0.55], [-0.45, 0.80], [0.55, 0.60]];
+    let cfg =
+        WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 1, WorldActionConfig::Continuous { dim: 2 })
+            .with_reward_done(true);
+    FnWorldModel::new(cfg, |x_t, context, _, _, action| {
         let (b, c, h, w) = context.dims4()?;
         let (ctx_vals, act_vals, plane) = (
             context.to_dtype(DType::F32)?.to_vec::<f32>()?,
@@ -142,7 +96,7 @@ impl WorldModel for MockContinuousWorld {
             let base = bi * stride;
             let step_idx = ((ctx_vals[base] * 10.0).round() as usize).min(9);
             let (u0, u1) = (act_vals[bi * 2], act_vals[bi * 2 + 1]);
-            let [tx, ty] = Self::TARGETS[step_idx % Self::TARGETS.len()];
+            let [tx, ty] = TARGETS[step_idx % TARGETS.len()];
             let hazard = u0 < -0.65 && u1 < -0.65;
             let reward = if hazard { 0.0 } else { 3.0 - 2.5 * ((u0 - tx).powi(2) + (u1 - ty).powi(2)) };
             target_next[base..base + plane].fill(((step_idx + 1).min(9) as f32) * 0.1);
@@ -155,7 +109,7 @@ impl WorldModel for MockContinuousWorld {
             done_logits: Some(Tensor::from_vec(done_logits, [b, 2])?),
             memory_out: None,
         })
-    }
+    })
 }
 
 pub(crate) fn zero_rollout_state<W: WorldModel>(model: W) -> folo_world::RolloutState {
@@ -232,7 +186,7 @@ fn config_validation_and_survival_weighted_scoring() {
     }
     assert!(
         WorldPlanner::new(
-            MockDiscreteWorld::new(true),
+            discrete_world(true),
             SampleConfig::new(OdeSolver::Euler, 1),
             cont,
             PlannerConfig::cem(2, 8, 2, 1),
@@ -267,11 +221,11 @@ fn config_validation_and_survival_weighted_scoring() {
 fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn() {
     let (d_space, c_space, scfg) =
         (discrete_space(4), continuous_space_range(2, -1.0, 1.0), SampleConfig::new(OdeSolver::Euler, 1));
-    let root_d = zero_rollout_state(MockDiscreteWorld::new(true));
+    let root_d = zero_rollout_state(discrete_world(true));
     let expected_opt = vec![Action::Discrete(2), Action::Discrete(1), Action::Discrete(3)];
     let expected_opt_ret = 2.0 + 0.95 * 4.0 + 0.95 * 0.95 * 8.0;
     let rand_d =
-        random_baseline(MockDiscreteWorld::new(true), &root_d, 1234, |r| Action::Discrete(r.below(4) as u32));
+        random_baseline(discrete_world(true), &root_d, 1234, |r| Action::Discrete(r.below(4) as u32));
     let tune =
         |c: PlannerConfig, seed: u64| c.with_discount(0.95).with_terminal_penalty(10.0).with_seed(seed);
 
@@ -281,7 +235,7 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
         ("Cem", tune(PlannerConfig::cem(3, 48, 8, 4), 7)),
         ("Mppi", tune(PlannerConfig::mppi(3, 64, 0.5).with_iterations(3), 7)),
     ] {
-        let mut p = WorldPlanner::new(MockDiscreteWorld::new(true), scfg, d_space.clone(), cfg).unwrap();
+        let mut p = WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg).unwrap();
         let res = p.plan_from_state(&root_d).unwrap();
         assert_eq!(
             (res.action_sequence, res.best_action),
@@ -300,9 +254,9 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
     // Chunked BeamSearch (batch_size=2) matches in-place BeamSearch identically under Shared CRN.
     let beam_cfg = tune(PlannerConfig::beam_search(3, 4), 7);
     let mut fast_beam =
-        WorldPlanner::new(MockDiscreteWorld::new(true), scfg, d_space.clone(), beam_cfg.clone()).unwrap();
+        WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), beam_cfg.clone()).unwrap();
     let mut chunked_beam = WorldPlanner::from_engine(
-        BatchedRolloutEngine::new(MockDiscreteWorld::new(true), scfg, 2, 7).unwrap(),
+        BatchedRolloutEngine::new(discrete_world(true), scfg, 2, 7).unwrap(),
         d_space,
         beam_cfg,
     )
@@ -310,8 +264,8 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
     assert_eq!(fast_beam.plan_from_state(&root_d).unwrap(), chunked_beam.plan_from_state(&root_d).unwrap());
 
     // Continuous planners within bounds, avoiding hazard, beating random.
-    let root_c = zero_rollout_state(MockContinuousWorld::new());
-    let rand_c = random_baseline(MockContinuousWorld::new(), &root_c, 555, |r| {
+    let root_c = zero_rollout_state(continuous_world());
+    let rand_c = random_baseline(continuous_world(), &root_c, 555, |r| {
         Action::Continuous(vec![r.uniform(-1.0, 1.0), r.uniform(-1.0, 1.0)])
     });
     for (name, cfg, max_err) in [
@@ -323,7 +277,7 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
         ("Cem", tune(PlannerConfig::cem(3, 48, 8, 5).with_std(0.7, 0.05), 11), 0.30),
         ("Mppi", tune(PlannerConfig::mppi(3, 64, 0.5).with_iterations(4).with_std(0.7, 0.05), 11), 0.30),
     ] {
-        let mut p = WorldPlanner::new(MockContinuousWorld::new(), scfg, c_space.clone(), cfg).unwrap();
+        let mut p = WorldPlanner::new(continuous_world(), scfg, c_space.clone(), cfg).unwrap();
         let res = p.plan_from_state(&root_c).unwrap();
         assert!(
             res.action_sequence.len() == 3
@@ -342,23 +296,21 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
 fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
     let (d_space, c_space, scfg) =
         (discrete_space(4), continuous_space_range(2, -1.0, 1.0), SampleConfig::new(OdeSolver::Euler, 1));
-    let (root_d, root_c) =
-        (zero_rollout_state(MockDiscreteWorld::new(true)), zero_rollout_state(MockContinuousWorld::new()));
+    let (root_d, root_c) = (zero_rollout_state(discrete_world(true)), zero_rollout_state(continuous_world()));
     for cfg in [
         PlannerConfig::exhaustive(2).with_seed(777),
         PlannerConfig::beam_search(3, 4).with_seed(777),
         PlannerConfig::cem(3, 16, 4, 2).with_seed(777),
         PlannerConfig::mppi(3, 16, 0.8).with_iterations(2).with_seed(777),
     ] {
-        let mut p1 =
-            WorldPlanner::new(MockDiscreteWorld::new(true), scfg, d_space.clone(), cfg.clone()).unwrap();
-        let mut p2 = WorldPlanner::new(MockDiscreteWorld::new(true), scfg, d_space.clone(), cfg).unwrap();
+        let mut p1 = WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg.clone()).unwrap();
+        let mut p2 = WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg).unwrap();
         assert_eq!(p1.plan_from_state(&root_d).unwrap(), p2.plan_from_state(&root_d).unwrap());
     }
 
     // Discrete CEM warm-start shift & reset.
     let mut cem = WorldPlanner::new(
-        MockDiscreteWorld::new(true),
+        discrete_world(true),
         scfg,
         d_space.clone(),
         PlannerConfig::cem(3, 48, 8, 4).with_terminal_penalty(10.0).with_seed(19),
@@ -376,17 +328,16 @@ fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
 
     // Continuous MPPI auto-shift matches explicit shift (no double shift).
     let mcfg = PlannerConfig::mppi(3, 32, 0.5).with_iterations(2).with_seed(23);
-    let mut m_auto =
-        WorldPlanner::new(MockContinuousWorld::new(), scfg, c_space.clone(), mcfg.clone()).unwrap();
-    let mut m_exp = WorldPlanner::new(MockContinuousWorld::new(), scfg, c_space, mcfg).unwrap();
+    let mut m_auto = WorldPlanner::new(continuous_world(), scfg, c_space.clone(), mcfg.clone()).unwrap();
+    let mut m_exp = WorldPlanner::new(continuous_world(), scfg, c_space, mcfg).unwrap();
     assert_eq!(m_auto.plan_from_state(&root_c).unwrap(), m_exp.plan_from_state(&root_c).unwrap());
     m_exp.advance_warm_start();
     assert_eq!(m_auto.plan_from_state(&root_c).unwrap(), m_exp.plan_from_state(&root_c).unwrap());
 
     // Custom BranchScorer + action_repeat without reward/done heads.
-    let root_no_head = zero_rollout_state(MockDiscreteWorld::new(false));
+    let root_no_head = zero_rollout_state(discrete_world(false));
     let mut plain = WorldPlanner::new(
-        MockDiscreteWorld::new(false),
+        discrete_world(false),
         scfg,
         d_space,
         PlannerConfig::exhaustive(2).with_action_repeat(2),
