@@ -37,7 +37,7 @@ import Slider from '$lib/ui/Slider';
 import Viewfinder from '$lib/ui/Viewfinder';
 import { formatConfThreshold } from './perClassConf';
 import { FORMATS, type Seg } from './playgroundState';
-import { BACKEND_NAME, DEFAULTS, px, score, sourceImageKey, type Det, type Source } from './predict';
+import { BACKEND_NAME, DEFAULTS, isEngineSuppressed, playgroundEffective, px, score, sourceImageKey, type Det, type Source } from './predict';
 import { Swatch } from './Rail';
 import ZoomStage, { createZoomState, resetZoomState, visibleLabelSlice } from './ZoomStage';
 
@@ -161,7 +161,7 @@ interface ImagePanelProps {
   pred: Prediction | null; cut?: boolean; kept: Det[]; trails?: readonly ViewTrail[]; truthBoxes: Img['boxes']; truthOnly?: Set<number> | null;
   classes: string[]; labels: boolean; scores: boolean; only: Set<number> | null; activeIdx: number | null; selectedIdx: number | null;
   hover?: Det | null; pickFromImage: (i: number) => void; predicting: boolean; unsyncedPreview?: 'ready' | 'loading' | 'error' | null;
-  engine: BrowserEngine; sheetShown: boolean; tablet: boolean; o2o?: boolean; rail: boolean; conf?: number; iou?: number; onIouEdit?: () => void;
+  engine: BrowserEngine; sheetShown: boolean; tablet: boolean; o2o?: boolean; rail: boolean; conf?: number; hasPerClassConf?: boolean; iou?: number; onIouEdit?: () => void;
   result: { boxes: Det[]; ms: number } | null; rows: { b: Det; i: number }[]; hidden: Set<number>; maxDet: number; weightsMissing: boolean;
   moreBtn?: HTMLElement | undefined; closeSheet: () => void; moreOpen?: boolean; sheetTitle: string; sheetEl?: HTMLElement | undefined;
   resetButton: () => JSX.Element; moreBody: () => JSX.Element; compareStage?: (() => JSX.Element) | null;
@@ -181,6 +181,18 @@ export default function ImagePanel(props: ImagePanelProps) {
   const sheetEl = bindable(props, 'sheetEl') as Signal<HTMLElement | undefined>;
 
   const sel = () => (props.compareStage ? props.compareFacts?.selected : props.selectedIdx !== null ? props.kept[props.selectedIdx] : undefined);
+  const effective = computed(() => playgroundEffective(props.pred, iou.get(), !!props.o2o));
+  const isO2o = computed(() => !!props.o2o || effective.get()?.head === 'o2o');
+  const hideQuickIou = computed(() => !!props.o2o || (!props.compareStage && effective.get()?.head === 'o2o'));
+  const activeIou = computed(() => {
+    const eff = effective.get();
+    return eff && Number.isFinite(eff.iou) && eff.iou < 0.999 ? eff.iou : iou.get();
+  });
+  const hideDefaultIou = computed(() => {
+    const eff = effective.get();
+    return Math.abs(activeIou.get() - DEFAULTS.iou) <= 1e-6 && !(isEngineSuppressed(props.pred) && eff?.overrides?.includes('iou'));
+  });
+  const confLabel = () => (props.hasPerClassConf ? 'per-class conf' : `conf ≥ ${formatConfThreshold(conf.get())}`);
   const hasStageContent = () => !!props.source || !!props.mediaActive;
   let viewer: HTMLDivElement | undefined;
   const still = computed(() => (props.source && !props.mediaActive && props.dims ? sourceImageKey(props.source) : null));
@@ -333,9 +345,9 @@ export default function ImagePanel(props: ImagePanelProps) {
         {props.batchBar?.()}
 
         {props.source ? (
-          <div class="qconf" class:covered={props.sheetShown && !props.tablet} class:single={props.tablet && !!props.o2o}>
+          <div class="qconf" class:covered={props.sheetShown && !props.tablet} class:single={props.tablet && hideQuickIou.get()}>
             <Slider inline label="Confidence" bind:value={conf} min={0} max={1} step={0.01} format={formatConfThreshold} />
-            {props.tablet && !props.o2o ? (
+            {props.tablet && !hideQuickIou.get() ? (
               <div class="qiou" title="Non-max suppression: a lower-scoring box of the same class is dropped when it overlaps a kept one by more than this.">
                 <Slider id="pg-iou-quick" inline label="Overlap (IoU)" bind:value={iou} oninput={props.onIouEdit} min={0.05} max={0.95} step={0.05} />
               </div>
@@ -355,14 +367,14 @@ export default function ImagePanel(props: ImagePanelProps) {
               {props.compareFacts ? (
                 <>
                   <span class="fi">A <b>{props.compareFacts.countA ?? '—'}</b> · B <b>{props.compareFacts.countB ?? '—'}</b></span>
-                  <span class="fi wide">conf ≥ {conf.get().toFixed(2)}</span>
+                  <span class="fi" class:wide={!props.hasPerClassConf}>{confLabel()}</span>
                   <span class="grow"></span>
                 </>
               ) : props.result ? (
                 <>
                   <span class="fi"><b>{props.rows.length}</b> shown <span class="wide">of {num(props.pred?.boxes.length)}{props.cut ? '+' : ''} candidates</span></span>
-                  <span class="fi wide">conf ≥ {conf.get().toFixed(2)}</span>
-                  {!props.o2o ? <span class="fi" class:wide={iou.get() === DEFAULTS.iou}>IoU {iou.get().toFixed(2)}</span> : null}
+                  <span class="fi" class:wide={!props.hasPerClassConf}>{confLabel()}</span>
+                  {!isO2o.get() ? <span class="fi" class:wide={hideDefaultIou.get()}>IoU {activeIou.get().toFixed(2)}</span> : null}
                   {props.maxDet < DEFAULTS.maxDet ? <span class="fi">max {Math.round(props.maxDet)}</span> : null}
                   {props.hidden.size ? <span class="fi">{props.hidden.size} {props.hidden.size === 1 ? 'class' : 'classes'} hidden</span> : null}
                   {inferenceShortTag(props.pred?.inference) ? <span class="fi">{inferenceShortTag(props.pred?.inference)}</span> : null}
