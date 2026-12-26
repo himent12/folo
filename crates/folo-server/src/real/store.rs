@@ -24,14 +24,14 @@ use crate::label::Labeler;
 use crate::runs::{CheckpointSnapshot, run_model_id};
 use crate::store::{
     AutoBatchOptions, CloudPreemptionStatus, DynamicAxes, ImageData, ImageQuery, InferenceSpec, IssueQuery,
-    LogsQuery, MAX_PREDICT_MATRIX_NMS_CANDIDATES, MetricsQuery, MultiViewMode, PredictInput, PredictPostproc,
-    PredictSource, QueueMove, RunOptions, RunSseSubscription, Store, Subscription, ValDiagConfig,
-    ValDiagnostics, ValExtended, Weights, WeightsFormat, check_export, check_export_axes,
-    check_inference_spec, check_max_preempt_retries, check_per_class_conf, check_predict_options,
-    check_predict_postproc, check_predict_workload, check_profile_request, check_profile_workload,
-    check_val_diag_config, check_val_inference_spec, weights_file_name,
+    LogsQuery, MAX_PREDICT_MATRIX_NMS_CANDIDATES, MetricsQuery, PredictInput, PredictPostproc, PredictSource,
+    QueueMove, RunOptions, RunSseSubscription, Store, Subscription, ValDiagConfig, ValDiagnostics,
+    ValExtended, Weights, WeightsFormat, check_export, check_export_axes, check_max_preempt_retries,
+    check_per_class_conf, check_predict_postproc, check_predict_workload, check_profile_request,
+    check_profile_workload, check_val_diag_config, check_val_inference_spec, clamp_predict_max_det,
+    multi_view_mode, prevalidate_predict, weights_file_name,
 };
-use crate::throughput::{EstimateInput, InferKey, InferSample};
+use crate::throughput::{InferKey, InferSample, finalize_run_estimate};
 use crate::uploads::Uploads;
 use crate::util::slug;
 
@@ -128,32 +128,17 @@ impl Store for RealStore {
             &config,
             options.auto_batch.enabled.then_some(options.auto_batch),
         );
-        let mut estimate = self.throughput.estimate(&EstimateInput {
+        Ok(finalize_run_estimate(
+            &self.throughput,
             device,
-            arch: config.arch,
-            imgsz: config.imgsz,
-            amp: config.amp,
-            batch: config.batch,
-            epochs: config.epochs,
-            mosaic: config.augment.mosaic > 0.0,
-            close_mosaic_epochs: check.augment.close_mosaic_epochs(config.epochs),
-            train_images: train,
-            val_images: if val == 0 { train } else { val },
-        });
-        let command = crate::cli::with_swarm_options(
-            cli,
             &config,
-            options.arch.as_deref(),
-            options.max_preempt_retries,
-        );
-        estimate.cli = command.ok().map(|cmd| cmd.cli);
-        if let Some(c) = config.compute.filter(|c| c.swarm_size > 1) {
-            return Ok(cloud::swarm_estimate(estimate, c.swarm_size, config.device == "hybrid"));
-        }
-        Ok(match cloud {
-            Some((offer, max_hours)) => cloud::cloud_estimate(estimate, &offer, max_hours),
-            None => estimate,
-        })
+            &options,
+            check.augment.close_mosaic_epochs(config.epochs),
+            train,
+            val,
+            cli,
+            cloud.as_ref().map(|(offer, h)| (offer, *h)),
+        ))
     }
 
     fn run_cli(&self, id: &str) -> Result<CliCommand> {
@@ -541,11 +526,7 @@ impl Store for RealStore {
     }
 
     fn predict_with_spec(&self, input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> {
-        check_predict_options(&input.options)?;
-        check_inference_spec(&spec, &input.options)?;
-        if let Some(map) = &input.per_class_conf {
-            check_per_class_conf(map, None)?;
-        }
+        prevalidate_predict(&input, &spec)?;
         let _gpu = self.idle.using();
         let path = match &input.source {
             PredictSource::Dataset { dataset_id, image_id } => {
@@ -580,17 +561,10 @@ impl Store for RealStore {
         let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
         check_predict_workload(&input.options, m.model.imgsz, Some((decoded.width, decoded.height)))?;
         let mut options = input.options;
-        let multi_view = if options.tile.is_some() {
-            MultiViewMode::Tile
-        } else if options.tta.is_some() {
-            MultiViewMode::Tta
-        } else {
-            MultiViewMode::SinglePass
-        };
         let loaded = self.predictors.get(&m.path, device, self.precision)?;
         let mut guard = loaded.lock().unwrap();
         let warm = guard.warm;
-        let ov = spec.to_preset_overrides(None, multi_view);
+        let ov = spec.to_preset_overrides(None, multi_view_mode(&options));
         let resolved = folo_vision::preset::resolve_inference(
             &guard.predictor.detector().checkpoint_profile(),
             spec.effective_preset(),
@@ -598,19 +572,7 @@ impl Store for RealStore {
             &ov,
         )
         .map_err(engine_error)?;
-        if let Some(tile) = &mut options.tile {
-            tile.max_det = tile.max_det.min(resolved.max_det);
-        }
-        if let Some(tta) = &mut options.tta {
-            tta.max_det = Some(tta.max_det.map_or(resolved.max_det, |n| n.min(resolved.max_det)));
-        }
-        let final_max_det = if let Some(tile) = &options.tile {
-            tile.max_det
-        } else if let Some(tta) = &options.tta {
-            tta.max_det.unwrap_or(resolved.max_det)
-        } else {
-            resolved.max_det
-        };
+        let final_max_det = clamp_predict_max_det(&mut options, resolved.max_det);
         let p = &mut guard.predictor;
         p.apply_resolved(&resolved).map_err(engine_error)?;
         p.set_per_class_conf(input.per_class_conf).map_err(engine_error)?;

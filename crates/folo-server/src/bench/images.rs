@@ -12,7 +12,7 @@ use super::state::{ImageRecord, Slot, lock};
 use crate::error::{Error, Result};
 use crate::index::{read_image_with, write_atomic};
 use crate::store::ImageData;
-use crate::util::{Flight, fnv1a};
+use crate::util::{Flight, fnv1a, single_flight};
 
 const RENDER_CACHE_BYTES: usize = 64 << 20;
 const DECODED_CACHE_BYTES: usize = 64 << 20;
@@ -59,64 +59,31 @@ impl<V> FlightLru<V> {
         st.in_flight.retain(|k, _| !k.starts_with(prefix));
     }
 
-    fn get_or_compute(&self, key: String, mut compute: impl FnMut() -> Result<Arc<V>>) -> Result<Arc<V>> {
-        struct Abort<'a, V>(&'a FlightLru<V>, String, Arc<Flight<Result<Arc<V>>>>, bool);
-        impl<V> Drop for Abort<'_, V> {
-            fn drop(&mut self) {
-                if !self.3 {
-                    let mut st = lock(&self.0.state);
-                    if st.in_flight.get(&self.1).is_some_and(|c| Arc::ptr_eq(c, &self.2)) {
-                        st.in_flight.remove(&self.1);
-                    }
-                    drop(st);
-                    self.2.abort();
+    fn get_or_compute(&self, key: String, compute: impl FnMut() -> Result<Arc<V>>) -> Result<Arc<V>> {
+        single_flight(
+            &self.state,
+            key,
+            |st, k| Self::touch(&mut st.lru, k).map(Ok),
+            |st| &mut st.in_flight,
+            compute,
+            |st, k, result, still_active| {
+                if still_active && let Ok(val) = result {
+                    st.lru.retain(|(ek, _)| ek != k);
+                    st.lru.push_front((k.clone(), val.clone()));
+                    let mut total = 0usize;
+                    let keep = st
+                        .lru
+                        .iter()
+                        .take_while(|(_, v)| {
+                            total = total.saturating_add((self.size_of)(v));
+                            total <= self.max_bytes
+                        })
+                        .count()
+                        .max(1);
+                    st.lru.truncate(keep);
                 }
-            }
-        }
-        loop {
-            let mine = {
-                let mut st = lock(&self.state);
-                if let Some(val) = Self::touch(&mut st.lru, &key) {
-                    return Ok(val);
-                }
-                if let Some(flight) = st.in_flight.get(&key).cloned() {
-                    drop(st);
-                    if let Some(res) = flight.wait() {
-                        return res;
-                    }
-                    continue;
-                }
-                let flight = Flight::new();
-                st.in_flight.insert(key.clone(), flight.clone());
-                flight
-            };
-            let mut guard = Abort(self, key.clone(), mine.clone(), false);
-            let result = compute();
-            {
-                let mut st = lock(&self.state);
-                if st.in_flight.get(&key).is_some_and(|c| Arc::ptr_eq(c, &mine)) {
-                    st.in_flight.remove(&key);
-                    if let Ok(val) = &result {
-                        st.lru.retain(|(k, _)| *k != key);
-                        st.lru.push_front((key, val.clone()));
-                        let mut total = 0usize;
-                        let keep = st
-                            .lru
-                            .iter()
-                            .take_while(|(_, v)| {
-                                total = total.saturating_add((self.size_of)(v));
-                                total <= self.max_bytes
-                            })
-                            .count()
-                            .max(1);
-                        st.lru.truncate(keep);
-                    }
-                }
-            }
-            mine.finish(result.clone());
-            guard.3 = true;
-            return result;
-        }
+            },
+        )
     }
 }
 
@@ -224,20 +191,10 @@ pub fn image(
 mod tests {
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::*;
-
-    fn wait_parked<V>(cache: &FlightLru<V>, key: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if cache.state.lock().unwrap().in_flight.get(key).is_some_and(|f| f.waiters() >= 1) {
-                return true;
-            }
-            std::thread::yield_now();
-        }
-        false
-    }
+    use crate::util::{run_single_flight_pair, run_single_flight_parallel};
 
     #[test]
     fn the_render_cache_is_bounded_and_most_recent_first() {
@@ -260,61 +217,47 @@ mod tests {
     #[test]
     fn flight_lru_deduplicates_runs_distinct_keys_in_parallel_and_recovers() {
         let (cache, calls) = (FlightLru::new(1024, Vec::len), AtomicUsize::new(0));
-        let run_pair =
-            |key: &'static str, panic_leader: bool, fallback: u8| -> (Option<Arc<Vec<u8>>>, Arc<Vec<u8>>) {
-                let (entered, release) = (Barrier::new(2), Barrier::new(2));
-                std::thread::scope(|s| {
-                    let h1 = s.spawn(|| {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            cache
-                                .get_or_compute(key.into(), || {
-                                    calls.fetch_add(1, Ordering::SeqCst);
-                                    entered.wait();
-                                    release.wait();
-                                    if panic_leader {
-                                        panic!("render boom");
-                                    }
-                                    Ok(Arc::new(vec![7u8; 4]))
-                                })
-                                .unwrap()
-                        }))
-                        .ok()
-                    });
-                    entered.wait();
-                    let h2 = s.spawn(|| {
-                        cache
-                            .get_or_compute(key.into(), || {
-                                calls.fetch_add(1, Ordering::SeqCst);
-                                Ok(Arc::new(vec![fallback]))
-                            })
-                            .unwrap()
-                    });
-                    let parked = wait_parked(&cache, key);
-                    release.wait();
-                    let out = (h1.join().unwrap(), h2.join().unwrap());
-                    assert!(parked, "waiter did not park for {key}");
-                    out
-                })
-            };
+        let run_pair = |key: &'static str, panic_leader: bool, fallback: u8| {
+            run_single_flight_pair(
+                |entered, release| {
+                    cache
+                        .get_or_compute(key.into(), || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            entered.wait();
+                            release.wait();
+                            if panic_leader {
+                                panic!("render boom");
+                            }
+                            Ok(Arc::new(vec![7u8; 4]))
+                        })
+                        .unwrap()
+                },
+                || {
+                    cache
+                        .get_or_compute(key.into(), || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(Arc::new(vec![fallback]))
+                        })
+                        .unwrap()
+                },
+                || cache.state.lock().unwrap().in_flight.get(key).is_some_and(|f| f.waiters() >= 1),
+                panic_leader,
+            )
+        };
         let (v1, v2) = run_pair("b1/i1/defocus/1", false, 9);
         assert!(calls.load(Ordering::SeqCst) == 1 && Arc::ptr_eq(&v1.unwrap(), &v2));
         let (v1, v2) = run_pair("b1/i1/panic/1", true, 42);
         assert!(v1.is_none() && *v2 == vec![42]);
 
-        let both = crate::util::Rendezvous::new();
-        std::thread::scope(|s| {
-            for k in ["b1/i1/haze/1", "b1/i1/haze/2"] {
-                let (c, b) = (&cache, &both);
-                s.spawn(move || {
-                    let mut met = false;
-                    c.get_or_compute(k.into(), || {
-                        met = b.arrive(Duration::from_secs(5));
-                        Ok(Arc::new(vec![1]))
-                    })
-                    .unwrap();
-                    assert!(met, "distinct render keys did not run concurrently");
-                });
-            }
+        run_single_flight_parallel(["b1/i1/haze/1", "b1/i1/haze/2"], |&k, both| {
+            let mut met = false;
+            cache
+                .get_or_compute(k.into(), || {
+                    met = both.arrive(Duration::from_secs(5));
+                    Ok(Arc::new(vec![1]))
+                })
+                .unwrap();
+            assert!(met, "distinct render keys did not run concurrently");
         });
 
         let (entered, release) = (Barrier::new(2), Barrier::new(2));

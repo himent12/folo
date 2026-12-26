@@ -16,18 +16,20 @@ use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use folo_api::ModelSource;
 
 use crate::engine::FileKey;
 use crate::error::{Error, Result};
 
+pub(crate) use eval::summarize_diagnostics;
 pub use eval::{EVAL_BATCH, check_val_params, val_with_spec};
 pub use export::onnx_export;
 pub use meta::{FileMeta, ModelRef, file_model_id, model_of};
 pub(crate) use meta::{gflops_640, read_meta};
 pub use profile::{checkpoint_profile_for_model, profile_predictor_for_api};
+pub(crate) use profile::{copy_canonical_samples, empty_profile_samples, profile_overrides};
 
 use eval::EvalCache;
 use weights::DerivedLocks;
@@ -37,9 +39,7 @@ pub(crate) const MAX_SKIPPED_CACHE: usize = 512;
 pub(crate) const MAX_FILE_ID_CACHE: usize = 4096;
 pub(crate) const MAX_EVAL_CACHE: usize = 128;
 
-pub(super) fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
+pub(super) use crate::util::lock_m;
 
 pub(super) fn file_mtime_nanos(fk: &FileKey) -> u128 {
     fk.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())

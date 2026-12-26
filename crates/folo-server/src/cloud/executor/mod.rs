@@ -9,6 +9,8 @@ mod swarm;
 mod sync;
 mod train;
 
+pub(crate) use mirror::publish as publish_staged;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -97,7 +99,7 @@ fn failed(code: &str, message: impl Into<String>) -> Halt {
     Halt::Failed(Outcome::failed(code, message))
 }
 
-enum Endpoint {
+pub(crate) enum Endpoint {
     Fixed(folo_cloud::Endpoint),
     Instance(String),
 }
@@ -108,10 +110,64 @@ struct Synced {
     model: Option<(String, bool)>,
 }
 
-pub(crate) use launch::{
-    LaunchError, launch_with_find_recovery, mark_instance_running, poll_worker_ready, wait_instance_running,
-};
-pub(crate) use sync::worker_run_name;
+pub(crate) use launch::{boot_worker, mark_instance_running, provision_instance};
+pub(crate) use sync::{start_dedup_run, worker_run_name};
+
+pub(crate) trait CloudHost {
+    type Halt;
+    fn core(&self) -> &Core;
+    fn connected(&self) -> &Connected;
+    fn run_id(&self) -> &str;
+    fn offer(&self) -> CloudOffer;
+    fn token(&self) -> Option<&str>;
+    fn info(&self, msg: impl Into<String>);
+    fn warn(&self, msg: impl Into<String>);
+    fn phase(&self, phase: CloudPhase, msg: impl Into<String>);
+    fn arm_deadline(&mut self);
+    fn ensure_deadline(&mut self) -> std::result::Result<(Option<f64>, Duration), Self::Halt>;
+    fn interrupted(&self) -> std::result::Result<(), Self::Halt>;
+    fn wait(&self, d: Duration) -> std::result::Result<(), Self::Halt>;
+    fn fail(&self, code: &str, msg: String) -> Self::Halt;
+}
+
+pub(crate) fn should_emit_progress(shown: &mut Option<Instant>, done: u64, total: u64) -> bool {
+    if shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || done >= total {
+        *shown = Some(Instant::now());
+        true
+    } else {
+        false
+    }
+}
+
+/// Records an unreachable worker poll, backs off `wait`, and returns `true` once the worker/instance is lost.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn track_worker_unreachable(
+    core: &Core,
+    c: &Connected,
+    instance_id: Option<&str>,
+    unreachable: &mut Option<Instant>,
+    gone: &mut Option<Instant>,
+    wait: &mut Duration,
+    on_first_unreachable: impl FnOnce(String),
+) -> bool {
+    let t = &core.tuning;
+    if unreachable.is_none() {
+        on_first_unreachable(rfc3339(unix_now()));
+    }
+    let since = *unreachable.get_or_insert_with(Instant::now);
+    *wait = (*wait * 2).min(t.poll_max);
+    match lookup_instance_state(core, c, instance_id) {
+        Some(state) => {
+            if state.is_lost() {
+                gone.get_or_insert_with(Instant::now);
+            } else {
+                *gone = None;
+            }
+            gone.is_some_and(|g| g.elapsed() >= t.lost_grace)
+        }
+        None => instance_id.is_none() && since.elapsed() >= t.lost_grace,
+    }
+}
 
 pub(crate) fn run_limit(core: &Core, max_hours: f32) -> Duration {
     core.tuning.max_run.unwrap_or(Duration::from_secs_f64(max_hours as f64 * 3600.0))
@@ -382,11 +438,8 @@ impl Exec {
     }
 
     pub(super) fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) {
-        if self.coordinator_lock.is_some()
-            && (shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || p.done_bytes >= total)
-        {
+        if self.coordinator_lock.is_some() && should_emit_progress(shown, p.done_bytes, total) {
             self.entry.update_cloud(|c| c.progress = Some(p));
-            *shown = Some(Instant::now());
         }
     }
 
@@ -659,6 +712,50 @@ impl Exec {
             }
             self.wait(self.core.tuning.poll.min(rem))?;
         }
+    }
+}
+
+impl CloudHost for Exec {
+    type Halt = Halt;
+    fn core(&self) -> &Core {
+        &self.core
+    }
+    fn connected(&self) -> &Connected {
+        &self.c
+    }
+    fn run_id(&self) -> &str {
+        self.entry.id()
+    }
+    fn offer(&self) -> CloudOffer {
+        Exec::offer(self)
+    }
+    fn token(&self) -> Option<&str> {
+        self.private.token.as_deref()
+    }
+    fn info(&self, msg: impl Into<String>) {
+        Exec::info(self, msg);
+    }
+    fn warn(&self, msg: impl Into<String>) {
+        Exec::warn(self, msg);
+    }
+    fn phase(&self, phase: CloudPhase, msg: impl Into<String>) {
+        Exec::phase(self, phase, msg);
+    }
+    fn arm_deadline(&mut self) {
+        Exec::arm_deadline(self);
+    }
+    fn ensure_deadline(&mut self) -> std::result::Result<(Option<f64>, Duration), Halt> {
+        let rem = Exec::ensure_deadline(self)?;
+        Ok((self.private.deadline, rem))
+    }
+    fn interrupted(&self) -> std::result::Result<(), Halt> {
+        Exec::interrupted(self)
+    }
+    fn wait(&self, d: Duration) -> std::result::Result<(), Halt> {
+        Exec::wait(self, d)
+    }
+    fn fail(&self, code: &str, msg: String) -> Halt {
+        failed(code, msg)
     }
 }
 

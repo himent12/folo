@@ -25,7 +25,7 @@ use crate::store::{ImageData, SseFrame};
 
 use super::datasets::WorldDatasets;
 use super::models::WorldModels;
-use super::{WorldRunSseResync, WorldRunSseSubscription, err_run_active, err_run_not_found};
+use super::{WorldRunSseSubscription, err_run_active, err_run_not_found};
 
 use queue::QueuedWorldRun;
 
@@ -490,17 +490,14 @@ impl WorldRuns {
         let e = self.get_entry(id)?;
         let (initial, stream) = {
             let st = e.lock_live()?;
-            let stream = e.sse_tx.subscribe();
-            (SseFrame::world(&WorldEvent::Status(WorldRunEntry::status_event(&st.file.run))), stream)
+            (
+                SseFrame::world(&WorldEvent::Status(WorldRunEntry::status_event(&st.file.run))),
+                e.sse_tx.subscribe(),
+            )
         };
-        let weak = Arc::downgrade(&e);
-        let resync: WorldRunSseResync = Arc::new(move || {
-            let entry = weak.upgrade()?;
+        let resync = crate::store::weak_status_resync(&e, |entry| {
             let st = entry.lock();
-            (!st.deleted).then(|| {
-                let stream = entry.sse_tx.subscribe();
-                (WorldRunEntry::status_event(&st.file.run), stream)
-            })
+            (!st.deleted).then(|| (WorldRunEntry::status_event(&st.file.run), entry.sse_tx.subscribe()))
         });
         Ok(WorldRunSseSubscription { initial, stream, resync: Some(resync) })
     }

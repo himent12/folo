@@ -12,7 +12,7 @@ use crate::cloud::state::Outcome;
 use crate::cloud::{Connected, Core, files, worker};
 use crate::util::rfc3339;
 
-use super::{Endpoint, Exec, GONE_POLLS, GoneSince, Halt, Release, STATE_POLLS, disk_for, failed};
+use super::{CloudHost, Endpoint, Exec, GONE_POLLS, GoneSince, Halt, Release, STATE_POLLS, disk_for, failed};
 
 pub(crate) enum LaunchError {
     Unavailable(folo_cloud::Error),
@@ -44,13 +44,143 @@ fn recover_launch_result(
     }
 }
 
-pub(crate) fn launch_with_find_recovery(
-    c: &Connected,
-    values: &Values,
-    spec: &LaunchSpec,
-    warn: impl Fn(String),
-) -> std::result::Result<String, LaunchError> {
-    recover_launch_result(c, values, spec, c.provider.launch(values, spec), warn)
+pub(crate) fn provision_instance<H: CloudHost>(
+    host: &mut H,
+    disk_gb: impl FnOnce(&H) -> std::result::Result<u32, H::Halt>,
+    is_swarm: bool,
+    mut on_lease: impl FnMut(&mut H, Option<(&str, &str)>),
+    launch: impl FnOnce(&H, &Values, &LaunchSpec) -> folo_cloud::Result<String>,
+    on_lost: impl FnOnce(&H, &str) -> H::Halt,
+) -> std::result::Result<Endpoint, H::Halt> {
+    let values = host.connected().connection.values();
+    if let Some(e) = host.connected().provider.fixed_endpoint(&values) {
+        return Ok(Endpoint::Fixed(e));
+    }
+    let (provider_info, offer, disk_gb) = (host.connected().provider.info(), host.offer(), disk_gb(host)?);
+    host.interrupted()?;
+    host.info(format!("launching {} at {} ({disk_gb} GB disk)", offer.gpu, provider_info.name));
+    let token = files::random_hex(32).map_err(|e| host.fail("internal", e.to_string()))?;
+    let (deadline, remaining) = host.ensure_deadline()?;
+    let conn_id = host.connected().connection.id.clone();
+    let record = host
+        .core()
+        .ledger
+        .create(&conn_id, &provider_info.id, host.run_id(), &offer, deadline.map(rfc3339), Some(remaining))
+        .map_err(|e| host.fail(&e.body.code, e.body.message))?;
+    if let Err(e) = host.core().connected(&conn_id) {
+        host.core().ledger.remove(&record.id);
+        return Err(host.fail(&e.body.code, e.body.message));
+    }
+    on_lease(host, Some((&record.id, &token)));
+    let spec = LaunchSpec {
+        name: record.name.clone(),
+        offer_id: offer.id,
+        disk_gb,
+        token,
+        lifetime_s: remaining.as_secs().max(1),
+        worker_base_url: folo_cloud::worker_base_url(&values, env!("CARGO_PKG_VERSION")),
+    };
+    let res = launch(host, &values, &spec);
+    if is_swarm && matches!(&res, Err(e) if e.kind == ErrorKind::Unavailable) {
+        host.interrupted()?;
+    }
+    let provider_ref = match recover_launch_result(host.connected(), &values, &spec, res, |m| host.warn(m)) {
+        Ok(r) => r,
+        Err(LaunchError::Unavailable(e)) => return Err(host.fail(e.code(), e.message)),
+        Err(LaunchError::Rejected(e)) => {
+            host.core().ledger.remove(&record.id);
+            on_lease(host, None);
+            if is_swarm {
+                host.interrupted()?;
+            }
+            return Err(host.fail(e.code(), e.message));
+        }
+    };
+    let record = host
+        .core()
+        .ledger
+        .update(&record.id, |i| {
+            i.provider_ref = Some(provider_ref.clone());
+            if i.status == CloudInstanceStatus::Launching {
+                i.status = CloudInstanceStatus::Starting;
+            }
+        })
+        .map_err(|e| host.fail(&e.body.code, e.body.message))?;
+    if !matches!(record.status, CloudInstanceStatus::Starting) {
+        let _ = host
+            .core()
+            .ledger
+            .update(&record.id, |i| (i.status, i.ended) = (CloudInstanceStatus::Terminating, None));
+        return Err(on_lost(host, &record.id));
+    }
+    host.interrupted()?;
+    Ok(Endpoint::Instance(provider_ref))
+}
+
+pub(crate) struct BootedWorker {
+    pub client: Client,
+    pub health: Health,
+    pub system: SystemResponse,
+    pub url: String,
+    pub tls_ca_pem: Option<String>,
+    pub provisioned: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn boot_worker<H: CloudHost>(
+    host: &mut H,
+    endpoint: Endpoint,
+    timeout: Duration,
+    running_msg: impl FnOnce(&str) -> String,
+    start_timeout_msg: impl FnOnce() -> String,
+    ready_timeout_msg: impl FnOnce(&str, folo_client::Error) -> String,
+    setup_failed_msg: impl FnOnce(&H, &Values) -> String,
+) -> std::result::Result<BootedWorker, H::Halt> {
+    let provisioned = matches!(endpoint, Endpoint::Instance(_));
+    let poll = host.core().tuning.poll;
+    let (t0, values, believe_after) =
+        (Instant::now(), host.connected().connection.values(), poll * GONE_POLLS);
+    let mut gone = GoneSince::default();
+    let (url, tls_ca_pem, token, instance) = match endpoint {
+        Endpoint::Fixed(e) => {
+            host.phase(CloudPhase::Booting, format!("connecting to the FOLO server at {}", e.url));
+            host.arm_deadline();
+            (e.url, None, e.token, None)
+        }
+        Endpoint::Instance(r) => {
+            host.phase(CloudPhase::Booting, "waiting for the instance to start");
+            let (url, tls_ca_pem) = wait_instance_running(
+                host,
+                &values,
+                &r,
+                t0,
+                timeout,
+                poll,
+                believe_after,
+                &mut gone,
+                start_timeout_msg,
+            )?;
+            host.info(running_msg(&url));
+            (url, tls_ca_pem, host.token().unwrap_or_default().to_string(), Some(r))
+        }
+    };
+    let client = worker::client(&url, &token, !provisioned, tls_ca_pem.as_deref())
+        .map_err(|m| host.fail("cloud_boot_failed", m))?;
+    let (health, system) = poll_worker_ready(
+        host,
+        &client,
+        &url,
+        &values,
+        instance.as_deref(),
+        t0,
+        timeout,
+        poll,
+        believe_after,
+        &mut gone,
+        |e| ready_timeout_msg(&url, e),
+        || setup_failed_msg(host, &values),
+    )?;
+    Ok(BootedWorker { client, health, system, url, tls_ca_pem, provisioned })
 }
 
 pub(crate) fn mark_instance_running(core: &Core, instance_id: Option<&str>) {
@@ -65,8 +195,8 @@ pub(crate) fn mark_instance_running(core: &Core, instance_id: Option<&str>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn wait_instance_running<E>(
-    c: &Connected,
+fn wait_instance_running<H: CloudHost>(
+    host: &H,
     values: &Values,
     provider_ref: &str,
     t0: Instant,
@@ -74,33 +204,30 @@ pub(crate) fn wait_instance_running<E>(
     poll: Duration,
     believe_after: Duration,
     gone: &mut GoneSince,
-    interrupted: impl Fn() -> std::result::Result<(), E>,
-    wait: impl Fn(Duration) -> std::result::Result<(), E>,
-    boot_failed: impl Fn(String) -> E,
     timeout_msg: impl FnOnce() -> String,
-) -> std::result::Result<(String, Option<String>), E> {
+) -> std::result::Result<(String, Option<String>), H::Halt> {
     loop {
-        interrupted()?;
-        match c.provider.state(values, provider_ref) {
+        host.interrupted()?;
+        match host.connected().provider.state(values, provider_ref) {
             Ok(state) if gone.believed(&state, believe_after) => {
-                interrupted()?;
-                return Err(boot_failed("the instance stopped before it started".into()));
+                host.interrupted()?;
+                return Err(host.fail("cloud_boot_failed", "the instance stopped before it started".into()));
             }
             Ok(InstanceState::Running { url, tls_ca_pem }) => return Ok((url, tls_ca_pem)),
             Ok(_) | Err(_) => {}
         }
         if t0.elapsed() >= timeout {
-            return Err(boot_failed(timeout_msg()));
+            return Err(host.fail("cloud_boot_failed", timeout_msg()));
         }
-        wait(poll)?;
+        host.wait(poll)?;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn poll_worker_ready<E>(
+fn poll_worker_ready<H: CloudHost>(
+    host: &H,
     client: &Client,
     url: &str,
-    c: &Connected,
     values: &Values,
     instance: Option<&str>,
     t0: Instant,
@@ -108,34 +235,31 @@ pub(crate) fn poll_worker_ready<E>(
     poll: Duration,
     believe_after: Duration,
     gone: &mut GoneSince,
-    interrupted: impl Fn() -> std::result::Result<(), E>,
-    wait: impl Fn(Duration) -> std::result::Result<(), E>,
-    boot_failed: impl Fn(String) -> E,
     timeout_msg: impl FnOnce(folo_client::Error) -> String,
     setup_failed_msg: impl FnOnce() -> String,
-) -> std::result::Result<(Health, SystemResponse), E> {
+) -> std::result::Result<(Health, SystemResponse), H::Halt> {
     let mut asked = Instant::now();
     loop {
-        interrupted()?;
+        host.interrupted()?;
         match client.get::<Health>("/health").and_then(|h| Ok((h, client.get::<SystemResponse>("/system")?)))
         {
             Ok(x) => return Ok(x),
             Err(e) if e.status.map(|s| s.as_u16()) == Some(401) => {
-                return Err(boot_failed(format!("the worker at {url} rejected the token")));
+                return Err(host.fail("cloud_boot_failed", format!("the worker at {url} rejected the token")));
             }
-            Err(e) if t0.elapsed() >= timeout => return Err(boot_failed(timeout_msg(e))),
+            Err(e) if t0.elapsed() >= timeout => return Err(host.fail("cloud_boot_failed", timeout_msg(e))),
             Err(_) => {}
         }
         if let Some(r) = instance.filter(|_| asked.elapsed() >= poll * STATE_POLLS) {
             asked = Instant::now();
-            if let Ok(state) = c.provider.state(values, r)
+            if let Ok(state) = host.connected().provider.state(values, r)
                 && gone.believed(&state, believe_after)
             {
-                interrupted()?;
-                return Err(boot_failed(setup_failed_msg()));
+                host.interrupted()?;
+                return Err(host.fail("cloud_boot_failed", setup_failed_msg()));
             }
         }
-        wait(poll)?;
+        host.wait(poll)?;
     }
 }
 
@@ -223,101 +347,48 @@ impl Exec {
         ds: &LoadedDataset,
         mut release: Option<&mut Release>,
     ) -> std::result::Result<Endpoint, Halt> {
-        let values = self.c.connection.values();
-        if let Some(e) = self.c.provider.fixed_endpoint(&values) {
-            return Ok(Endpoint::Fixed(e));
-        }
-        let (info, offer) = (self.c.provider.info(), self.offer());
         let compute = self.entry.run().config.compute.expect("a cloud run has compute");
-        let len = folo_data::pack::packed_len(ds)
-            .map_err(|e| failed("data_error", format!("measuring the dataset: {e}")))?;
-        let disk_gb = compute.disk_gb.unwrap_or_else(|| disk_for(len));
-        self.interrupted()?;
-        self.info(format!("launching {} at {} ({disk_gb} GB disk)", offer.gpu, info.name));
-        let token = files::random_hex(32).map_err(|e| failed("internal", e.to_string()))?;
-        let remaining = self.ensure_deadline()?;
-        let api_err = |e: crate::error::Error| failed(&e.body.code, e.body.message);
-        let record = self
-            .core
-            .ledger
-            .create(
-                &self.c.connection.id,
-                &info.id,
-                self.entry.id(),
-                &offer,
-                self.private.deadline.map(rfc3339),
-                Some(remaining),
-            )
-            .map_err(api_err)?;
-        if let Err(e) = self.core.connected(&self.c.connection.id) {
-            self.core.ledger.remove(&record.id);
-            return Err(api_err(e));
-        }
-        if let Some(owner) = release.as_mut() {
-            owner.arm(&record.id);
-            self.entry.update_cloud(|c| c.instance_id = Some(record.id.clone()));
-        }
-        self.private.recovering_preemption = false;
-        (self.private.instance_id, self.private.token) = (Some(record.id.clone()), Some(token.clone()));
-        self.save();
-        let spec = LaunchSpec {
-            name: record.name.clone(),
-            offer_id: offer.id.clone(),
-            disk_gb,
-            token,
-            lifetime_s: remaining.as_secs().max(1),
-            worker_base_url: folo_cloud::worker_base_url(&values, env!("CARGO_PKG_VERSION")),
-        };
-        let launch = if compute.swarm_size > 1 {
-            self.c.provider.launch_swarm_worker(&values, &spec, &|| self.interrupted().is_err())
-        } else {
-            self.c.provider.launch(&values, &spec)
-        };
-        // Keep the ledger armed for allocations that might still appear after cancellation.
-        if compute.swarm_size > 1 && matches!(&launch, Err(e) if e.kind == ErrorKind::Unavailable) {
-            self.interrupted()?;
-        }
-        let provider_ref = match recover_launch_result(&self.c, &values, &spec, launch, |m| self.warn(m)) {
-            Ok(r) => r,
-            Err(LaunchError::Unavailable(e)) => return Err(failed(e.code(), e.message)),
-            Err(LaunchError::Rejected(e)) => {
-                self.core.ledger.remove(&record.id);
-                if let Some(owner) = release {
+        let is_swarm = compute.swarm_size > 1;
+        provision_instance(
+            self,
+            |_| {
+                let len = folo_data::pack::packed_len(ds)
+                    .map_err(|e| failed("data_error", format!("measuring the dataset: {e}")))?;
+                Ok(compute.disk_gb.unwrap_or_else(|| disk_for(len)))
+            },
+            is_swarm,
+            |exec, armed| {
+                if let Some((record_id, token)) = armed {
+                    if let Some(owner) = release.as_mut() {
+                        owner.arm(record_id);
+                        exec.entry.update_cloud(|c| c.instance_id = Some(record_id.to_string()));
+                    }
+                    exec.private.recovering_preemption = false;
+                    (exec.private.instance_id, exec.private.token) =
+                        (Some(record_id.to_string()), Some(token.to_string()));
+                    exec.save();
+                } else if let Some(owner) = release.as_mut() {
                     owner.disarm();
-                    self.entry.update_cloud(|c| c.instance_id = None);
+                    exec.entry.update_cloud(|c| c.instance_id = None);
                 }
-                if compute.swarm_size > 1 {
-                    self.interrupted()?;
+            },
+            |exec, values, spec| {
+                if is_swarm {
+                    exec.c.provider.launch_swarm_worker(values, spec, &|| exec.interrupted().is_err())
+                } else {
+                    exec.c.provider.launch(values, spec)
                 }
-                return Err(failed(e.code(), e.message));
-            }
-        };
-        let record = self
-            .core
-            .ledger
-            .update(&record.id, |i| {
-                i.provider_ref = Some(provider_ref.clone());
-                if i.status == CloudInstanceStatus::Launching {
-                    i.status = CloudInstanceStatus::Starting;
-                }
-            })
-            .map_err(api_err)?;
-        if !matches!(record.status, CloudInstanceStatus::Starting) {
-            let _ = self
-                .core
-                .ledger
-                .update(&record.id, |i| (i.status, i.ended) = (CloudInstanceStatus::Terminating, None));
-            // The cancellation sweep may have run before the provider returned this ID.
-            let _ = self.core.terminate_once(&record.id);
-            return Err(self.lost_by_hand());
-        }
-        self.interrupted()?;
-        Ok(Endpoint::Instance(provider_ref))
+            },
+            |exec, record_id| {
+                // The cancellation sweep may have run before the provider returned this ID.
+                let _ = exec.core.terminate_once(record_id);
+                exec.lost_by_hand()
+            },
+        )
     }
 
     pub(super) fn boot(&mut self, endpoint: Endpoint) -> std::result::Result<Client, Halt> {
-        let provisioned = matches!(endpoint, Endpoint::Instance(_));
-        let timeout = if !provisioned {
+        let timeout = if !matches!(endpoint, Endpoint::Instance(_)) {
             self.core.tuning.remote_boot_timeout
         } else if self.swarm_size() > 1 {
             // A checkout with no published worker may need a cold source build.
@@ -333,57 +404,20 @@ impl Exec {
                 format!("{} s", d.as_secs())
             }
         };
-        let (t0, values, believe_after) =
-            (Instant::now(), self.c.connection.values(), self.core.tuning.poll * GONE_POLLS);
-        let mut gone = GoneSince::default();
-        let (url, tls_ca_pem, token, instance) = match endpoint {
-            Endpoint::Fixed(e) => {
-                self.phase(CloudPhase::Booting, format!("connecting to the FOLO server at {}", e.url));
-                self.arm_deadline();
-                (e.url, None, e.token, None)
-            }
-            Endpoint::Instance(r) => {
-                self.phase(CloudPhase::Booting, "waiting for the instance to start");
-                let (url, tls_ca_pem) = wait_instance_running(
-                    &self.c,
-                    &values,
-                    &r,
-                    t0,
-                    timeout,
-                    self.core.tuning.poll,
-                    believe_after,
-                    &mut gone,
-                    || self.interrupted(),
-                    |d| self.wait(d),
-                    boot_failed,
-                    || format!("the instance did not start within {}", minutes(timeout)),
-                )?;
-                self.info(format!(
-                    "the instance runs; it installs FOLO (a few minutes), then its worker answers at {url}"
-                ));
-                (url, tls_ca_pem, self.private.token.clone().unwrap_or_default(), Some(r))
-            }
-        };
-        let client =
-            worker::client(&url, &token, !provisioned, tls_ca_pem.as_deref()).map_err(boot_failed)?;
-        let (health, system) = poll_worker_ready(
-            &client,
-            &url,
-            &self.c,
-            &values,
-            instance.as_deref(),
-            t0,
+        let booted = boot_worker(
+            self,
+            endpoint,
             timeout,
-            self.core.tuning.poll,
-            believe_after,
-            &mut gone,
-            || self.interrupted(),
-            |d| self.wait(d),
-            boot_failed,
-            |e| format!("the worker at {url} did not answer within {} ({e})", minutes(timeout)),
-            || self.setup_failed(&values),
+            |url| {
+                format!(
+                    "the instance runs; it installs FOLO (a few minutes), then its worker answers at {url}"
+                )
+            },
+            || format!("the instance did not start within {}", minutes(timeout)),
+            |url, e| format!("the worker at {url} did not answer within {} ({e})", minutes(timeout)),
+            |exec, values| exec.setup_failed(values),
         )?;
-        if self.swarm_size() > 1 && !system.features.iter().any(|f| f == crate::swarm::PROTOCOL) {
+        if self.swarm_size() > 1 && !booted.system.features.iter().any(|f| f == crate::swarm::PROTOCOL) {
             return Err(boot_failed(
                 "the Colab worker lacks the required swarm protocol. Install a matching FOLO build".into(),
             ));
@@ -394,21 +428,21 @@ impl Exec {
             || cfg.lrf.is_some()
             || cfg.warmup_epochs.is_some();
         worker::check(
-            &system,
-            &health.version,
-            provisioned && self.core.tuning.require_gpu,
+            &booted.system,
+            &booted.health.version,
+            booted.provisioned && self.core.tuning.require_gpu,
             cfg.amp,
             self.entry.arch_override().is_some(),
             has_sched_overrides,
         )
         .map_err(boot_failed)?;
         mark_instance_running(&self.core, self.private.instance_id.as_deref());
-        let device = system.capabilities.map_or_else(|| "its default device".into(), |c| c.device);
-        self.info(format!("the worker answers: FOLO {} training on {device}", health.version));
-        self.private.worker_url = Some(url);
-        self.private.tls_ca_pem = tls_ca_pem;
+        let device = booted.system.capabilities.map_or_else(|| "its default device".into(), |c| c.device);
+        self.info(format!("the worker answers: FOLO {} training on {device}", booted.health.version));
+        self.private.worker_url = Some(booted.url);
+        self.private.tls_ca_pem = booted.tls_ca_pem;
         self.save();
-        Ok(client)
+        Ok(booted.client)
     }
 
     fn setup_failed(&self, values: &Values) -> String {

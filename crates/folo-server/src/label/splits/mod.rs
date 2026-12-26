@@ -13,7 +13,7 @@ use std::sync::Arc;
 use folo_api::{LabelDatasetRequest, LabelImageProvenance, LabelSplitStrategy, LabelSplitSummary, Split};
 
 use crate::error::Result;
-use crate::util::Rng;
+use crate::util::{Rng, fmt_sample_list};
 
 use super::validate::check_clip_name;
 use super::{dataset, invalid};
@@ -132,15 +132,10 @@ pub(super) fn plan_dataset_split(
     let eligible_images = eligible.len() as u64;
     let mut warnings = Vec::new();
     if !unreviewed_reserved_test.is_empty() {
-        let sample = unreviewed_reserved_test.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-        let extra = if unreviewed_reserved_test.len() > 3 {
-            format!(" (+{} more)", unreviewed_reserved_test.len() - 3)
-        } else {
-            String::new()
-        };
         warnings.push(format!(
-            "{} reserved untouched test frame(s) are still unreviewed ({sample}{extra}); review or remove them before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout.",
-            unreviewed_reserved_test.len()
+            "{} reserved untouched test frame(s) are still unreviewed ({}); review or remove them before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout.",
+            unreviewed_reserved_test.len(),
+            fmt_sample_list(&unreviewed_reserved_test, 3)
         ));
     }
     if eligible.is_empty() {
@@ -257,33 +252,28 @@ pub(super) fn plan_dataset_split(
         if need_perceptual {
             min_cross_split_dhash_distance = compute_min_cross_split_dhash(&train, &val, &test);
         }
+        let dedup_msg = |dist_msg: &str, exact_msg: &str| {
+            req.dedup_dhash_distance
+                .map_or_else(|| exact_msg.to_string(), |d| dist_msg.replace("{d}", &d.to_string()))
+        };
         if train_before_dedup > 0 && train.is_empty() && !test.is_empty() {
-            let msg = match req.dedup_dhash_distance {
-                Some(max_dist) => format!(
-                    "All training images matched the reserved untouched test set within dHash distance {max_dist} and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip."
-                ),
-                None => "All training images were exact byte duplicates of the reserved untouched test set and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip.".into(),
-            };
-            warnings.push(msg);
+            warnings.push(dedup_msg(
+                "All training images matched the reserved untouched test set within dHash distance {d} and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip.",
+                "All training images were exact byte duplicates of the reserved untouched test set and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip.",
+            ));
         }
         if val_before_dedup > 0 && val.is_empty() && (!train.is_empty() || !test.is_empty()) {
             warned_val_empty = true;
-            let msg = match req.dedup_dhash_distance {
-                Some(max_dist) => format!(
-                    "All held-out validation images matched training or test images within dHash distance {max_dist} and were excluded to prevent leakage. Add a separate clip for held-out evaluation."
-                ),
-                None => "All held-out validation images were exact byte duplicates of training or test images and were excluded to prevent leakage. Add a separate clip for held-out evaluation.".into(),
-            };
-            warnings.push(msg);
+            warnings.push(dedup_msg(
+                "All held-out validation images matched training or test images within dHash distance {d} and were excluded to prevent leakage. Add a separate clip for held-out evaluation.",
+                "All held-out validation images were exact byte duplicates of training or test images and were excluded to prevent leakage. Add a separate clip for held-out evaluation.",
+            ));
         }
         if test_before_dedup > 0 && test.is_empty() && !train.is_empty() {
-            let msg = match req.dedup_dhash_distance {
-                Some(max_dist) => format!(
-                    "All untouched test images were excluded during deduplication within dHash distance {max_dist}. Add an independent clip for untouched test evaluation."
-                ),
-                None => "All untouched test images were excluded as exact byte duplicates during deduplication. Add an independent clip for untouched test evaluation.".into(),
-            };
-            warnings.push(msg);
+            warnings.push(dedup_msg(
+                "All untouched test images were excluded during deduplication within dHash distance {d}. Add an independent clip for untouched test evaluation.",
+                "All untouched test images were excluded as exact byte duplicates during deduplication. Add an independent clip for untouched test evaluation.",
+            ));
         }
     }
 
@@ -625,6 +615,27 @@ fn pick_val_clips(clip_counts: &BTreeMap<String, usize>, total: usize, target_va
     chosen
 }
 
+fn drop_clip_matches(
+    split: &mut Vec<SplitCandidate>,
+    clips: &HashSet<String>,
+    untimed_only: bool,
+    counts: &mut BTreeMap<String, u64>,
+) {
+    if clips.is_empty() {
+        return;
+    }
+    split.retain(|c| {
+        if (!untimed_only || timestamp_of(c).is_none())
+            && let Some(clip) = clip_of(c)
+            && clips.contains(clip)
+        {
+            *counts.entry(clip.to_string()).or_insert(0) += 1;
+            return false;
+        }
+        true
+    });
+}
+
 fn exclude_untimed_shared_clips(
     train: &mut Vec<SplitCandidate>,
     val: &mut Vec<SplitCandidate>,
@@ -635,124 +646,70 @@ fn exclude_untimed_shared_clips(
     let mut dropped_untimed_by_clip: BTreeMap<String, u64> = BTreeMap::new();
     let mut dropped_val_for_untimed_train: BTreeMap<String, u64> = BTreeMap::new();
 
-    // Protect reserved `test` frames unconditionally (timed or untimed): if `test` has any untimed
-    // frame on clip C, temporal separation on C cannot be verified, so exclude all `train` and `val`
-    // frames from C rather than evicting the reserved `test` frame.
-    let untimed_test_clips: HashSet<String> = test
-        .iter()
-        .filter(|c| timestamp_of(c).is_none())
-        .filter_map(|c| clip_of(c).map(str::to_string))
-        .collect();
-    if !untimed_test_clips.is_empty() {
-        for split in [&mut *train, &mut *val] {
-            split.retain(|c| {
-                if let Some(clip) = clip_of(c)
-                    && untimed_test_clips.contains(clip)
-                {
-                    *dropped_for_untimed_test.entry(clip.to_string()).or_insert(0) += 1;
-                    return false;
-                }
-                true
-            });
-        }
-    }
+    let untimed_clips = |xs: &[SplitCandidate]| -> HashSet<String> {
+        xs.iter()
+            .filter(|c| timestamp_of(c).is_none())
+            .filter_map(|c| clip_of(c).map(str::to_string))
+            .collect()
+    };
+    let all_clips = |xs: &[SplitCandidate]| -> HashSet<String> {
+        xs.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect()
+    };
+
+    // Protect reserved `test` frames unconditionally (timed or untimed).
+    let untimed_test_clips = untimed_clips(test);
+    drop_clip_matches(train, &untimed_test_clips, false, &mut dropped_for_untimed_test);
+    drop_clip_matches(val, &untimed_test_clips, false, &mut dropped_for_untimed_test);
 
     let mut clip_mask: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, slice) in [train.as_slice(), val.as_slice(), test.as_slice()].iter().enumerate() {
-        let bit = 1usize << idx;
         for c in *slice {
             if let Some(clip) = clip_of(c) {
-                *clip_mask.entry(clip.to_string()).or_insert(0) |= bit;
+                *clip_mask.entry(clip.to_string()).or_insert(0) |= 1usize << idx;
             }
         }
     }
     let shared: HashSet<String> =
         clip_mask.into_iter().filter(|(_, mask)| mask.count_ones() >= 2).map(|(c, _)| c).collect();
     if !shared.is_empty() {
-        // Drop untimed `val` frames in shared clips so untimed frames never enter `val` unverifiably.
-        val.retain(|c| {
-            if timestamp_of(c).is_none()
-                && let Some(clip) = clip_of(c)
-                && shared.contains(clip)
-            {
-                *dropped_untimed_by_clip.entry(clip.to_string()).or_insert(0) += 1;
-                return false;
-            }
-            true
-        });
-        // Protect reserved timed `test` frames: always drop untimed `train` frames on any clip in `test`.
-        let test_clips: HashSet<String> =
-            test.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect();
-        if !test_clips.is_empty() {
-            train.retain(|c| {
-                if timestamp_of(c).is_none()
-                    && let Some(clip) = clip_of(c)
-                    && test_clips.contains(clip)
-                {
-                    *dropped_untimed_by_clip.entry(clip.to_string()).or_insert(0) += 1;
-                    return false;
-                }
-                true
-            });
-        }
-        // Handle clips still shared between `train` and `val`: drop untimed `train` frames when
-        // at least one `train` frame survives, otherwise drop colliding `val` frames to preserve `train`.
-        let val_clips: HashSet<String> = val.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect();
+        drop_clip_matches(val, &shared, true, &mut dropped_untimed_by_clip);
+        drop_clip_matches(train, &all_clips(test), true, &mut dropped_untimed_by_clip);
+        let val_clips = all_clips(val);
         if !val_clips.is_empty() && !train.is_empty() {
-            let surviving_train = train
+            let surviving = train
                 .iter()
                 .filter(|c| {
-                    !(timestamp_of(c).is_none() && clip_of(c).is_some_and(|clip| val_clips.contains(clip)))
+                    !(timestamp_of(c).is_none() && clip_of(c).is_some_and(|cl| val_clips.contains(cl)))
                 })
                 .count();
-            if surviving_train > 0 {
-                train.retain(|c| {
-                    if timestamp_of(c).is_none()
-                        && let Some(clip) = clip_of(c)
-                        && val_clips.contains(clip)
-                    {
-                        *dropped_untimed_by_clip.entry(clip.to_string()).or_insert(0) += 1;
-                        return false;
-                    }
-                    true
-                });
+            if surviving > 0 {
+                drop_clip_matches(train, &val_clips, true, &mut dropped_untimed_by_clip);
             } else {
-                let untimed_train_clips: HashSet<String> = train
-                    .iter()
-                    .filter(|c| timestamp_of(c).is_none())
-                    .filter_map(|c| clip_of(c).map(str::to_string))
-                    .collect();
-                val.retain(|c| {
-                    if let Some(clip) = clip_of(c)
-                        && untimed_train_clips.contains(clip)
-                    {
-                        *dropped_val_for_untimed_train.entry(clip.to_string()).or_insert(0) += 1;
-                        return false;
-                    }
-                    true
-                });
+                drop_clip_matches(val, &untimed_clips(train), false, &mut dropped_val_for_untimed_train);
             }
         }
     }
 
     let mut total = 0u64;
-    for (clip, count) in dropped_for_untimed_test {
-        total += count;
-        warnings.push(format!(
-            "Excluded {count} training/validation frame(s) from shared clip '{clip}' because reserved untouched test frame(s) on that clip lacked timestamps required by guard_gap_s."
-        ));
-    }
-    for (clip, count) in dropped_untimed_by_clip {
-        total += count;
-        warnings.push(format!(
-            "Excluded {count} untimed frame(s) from shared clip '{clip}' because guard_gap_s requires timestamps to verify temporal separation."
-        ));
-    }
-    for (clip, count) in dropped_val_for_untimed_train {
-        total += count;
-        warnings.push(format!(
-            "Excluded {count} validation frame(s) from shared clip '{clip}' because all remaining training frames on that clip lacked timestamps required by guard_gap_s."
-        ));
+    for (counts, kind, reason) in [
+        (
+            dropped_for_untimed_test,
+            "training/validation",
+            "reserved untouched test frame(s) on that clip lacked timestamps required by guard_gap_s",
+        ),
+        (dropped_untimed_by_clip, "untimed", "guard_gap_s requires timestamps to verify temporal separation"),
+        (
+            dropped_val_for_untimed_train,
+            "validation",
+            "all remaining training frames on that clip lacked timestamps required by guard_gap_s",
+        ),
+    ] {
+        for (clip, count) in counts {
+            total += count;
+            warnings.push(format!(
+                "Excluded {count} {kind} frame(s) from shared clip '{clip}' because {reason}."
+            ));
+        }
     }
     total
 }
@@ -784,6 +741,21 @@ fn within_guard_gap(a_ms: u64, b_ms: u64, guard_gap_s: f64) -> bool {
     (a_ms.abs_diff(b_ms) as f64 / 1000.0) < guard_gap_s
 }
 
+fn clip_timestamps(side: &[SplitCandidate]) -> BTreeMap<&str, Vec<u64>> {
+    let mut map: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for item in side {
+        if let (Some(clip), Some(ts)) = (clip_of(item), timestamp_of(item)) {
+            map.entry(clip).or_default().push(ts);
+        }
+    }
+    map
+}
+
+fn collides_times(c: &SplitCandidate, times: &BTreeMap<&str, Vec<u64>>, guard_gap_s: f64) -> bool {
+    let (Some(clip), Some(ts)) = (clip_of(c), timestamp_of(c)) else { return false };
+    times.get(clip).is_some_and(|pts| pts.iter().any(|&p_ms| within_guard_gap(ts, p_ms, guard_gap_s)))
+}
+
 fn enforce_pair_gap(
     trim_side: &mut Vec<SplitCandidate>,
     protect_side: &mut Vec<SplitCandidate>,
@@ -795,44 +767,18 @@ fn enforce_pair_gap(
     if trim_side.is_empty() || protect_side.is_empty() {
         return 0;
     }
-    let mut protect_times: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-    for p in protect_side.iter() {
-        if let (Some(clip), Some(ts)) = (clip_of(p), timestamp_of(p)) {
-            protect_times.entry(clip).or_default().push(ts);
-        }
-    }
-    let collides_protect = |c: &SplitCandidate| -> bool {
-        let (Some(clip), Some(ts)) = (clip_of(c), timestamp_of(c)) else {
-            return false;
-        };
-        protect_times
-            .get(clip)
-            .is_some_and(|pts| pts.iter().any(|&p_ms| within_guard_gap(ts, p_ms, guard_gap_s)))
-    };
-
-    let surviving = trim_side.iter().filter(|c| !collides_protect(c)).count();
+    let protect_times = clip_timestamps(protect_side);
+    let surviving = trim_side.iter().filter(|c| !collides_times(c, &protect_times, guard_gap_s)).count();
     if !keep_trim_nonempty || surviving > 0 {
         let before = trim_side.len();
-        trim_side.retain(|c| !collides_protect(c));
+        trim_side.retain(|c| !collides_times(c, &protect_times, guard_gap_s));
         return (before - trim_side.len()) as u64;
     }
 
     // Trimming `trim_side` would leave `train` empty; trim colliding `protect_side` frames instead.
-    let mut trim_times: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-    for t in trim_side.iter() {
-        if let (Some(clip), Some(ts)) = (clip_of(t), timestamp_of(t)) {
-            trim_times.entry(clip).or_default().push(ts);
-        }
-    }
+    let trim_times = clip_timestamps(trim_side);
     let before = protect_side.len();
-    protect_side.retain(|p| {
-        let (Some(clip), Some(ts)) = (clip_of(p), timestamp_of(p)) else {
-            return true;
-        };
-        !trim_times
-            .get(clip)
-            .is_some_and(|tts| tts.iter().any(|&t_ms| within_guard_gap(ts, t_ms, guard_gap_s)))
-    });
+    protect_side.retain(|p| !collides_times(p, &trim_times, guard_gap_s));
     let dropped = (before - protect_side.len()) as u64;
     if dropped > 0 && protect_side.is_empty() {
         warnings.push(format!(

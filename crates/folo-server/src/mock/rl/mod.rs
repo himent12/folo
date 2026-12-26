@@ -14,28 +14,31 @@ use std::time::SystemTime;
 use axum::body::Bytes;
 use folo_api::{
     CreateRlEnvRequest, GenerateRlEnvsRequest, GenerateRlEnvsResponse, LabelAgent, LabelEffort, LabelUsage,
-    RegisterRlBaseModel, RlBaseModel, RlBaseModelKind, RlEnv, RlEnvDifficulty, RlEnvGenerator, RlEnvSource,
-    RlEvent, RlPolicy, RlRun, RlRunConfig, RlRunIteration, RlRunMetrics, RlRunPhase, RlRunStatus,
-    StatusEvent, WorldActionSpace,
+    RegisterRlBaseModel, RlBaseModel, RlBaseModelKind, RlEnv, RlEnvDifficulty, RlEnvGenerator, RlEvent,
+    RlPolicy, RlRun, RlRunConfig, RlRunIteration, RlRunMetrics, StatusEvent, WorldActionSpace,
 };
-use folo_data::world::{EnvConfig, ProceduralEnv, ProceduralEnvSpec, create_env};
+use folo_data::world::ProceduralEnv;
 use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
-use crate::label::check_text;
-use crate::rl::envs::{builtin_env_meta, builtin_envs, derive_default_objectives, render_preview_png};
-use crate::rl::generate::{
-    MAX_ENV_COUNT, MAX_GOAL_CHARS, MIN_ENV_COUNT, resolve_target_action_space, resolve_target_resolution,
+use crate::rl::base_models::append_store_base_models;
+use crate::rl::envs::{
+    builtin_env_meta, builtin_envs, derive_default_objectives, instantiate_env_meta, render_preview_png,
+    validate_custom_env,
 };
-use crate::rl::runs::validate_rl_run_config;
+use crate::rl::generate::{resolve_target_action_space, resolve_target_resolution};
+use crate::rl::runs::{
+    build_queued_rl_run, default_rl_run_name, validate_rl_run_config, validate_run_envs_and_space,
+};
 use crate::rl::{
-    RlEnvFilter, RlRunSseResync, RlRunSseSubscription, RlStore, err_base_model_not_found, err_env_not_found,
-    err_invalid_body, err_invalid_config, err_policy_in_use, err_policy_not_found, err_run_active,
-    err_run_not_active, err_run_not_found, from_data_action_space, rl_status_to_run_status,
-    to_data_action_space,
+    RlEnvFilter, RlRunSseSubscription, RlStore, err_base_model_not_found, err_env_not_found,
+    err_invalid_body, err_policy_in_use, err_policy_not_found, err_run_active, err_run_not_active,
+    err_run_not_found, rl_status_to_run_status,
 };
-use crate::store::{ImageData, SseFrame, Store, Weights, WeightsBody, WeightsFormat, weights_file_name};
-use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
+use crate::store::{
+    ImageData, SseFrame, Store, Weights, WeightsBody, WeightsFormat, weak_status_resync, weights_file_name,
+};
+use crate::util::{fnv1a, rfc3339, unique_id, unix_now, write_rw};
 
 use sim::{build_mock_generated_spec, mock_agents, simulate_mock_rl_run};
 
@@ -143,55 +146,7 @@ impl MockRl {
     fn all_base_models(&self, store: &dyn Store) -> Vec<RlBaseModel> {
         let mut out = self.base_models.read().unwrap().clone();
         let mut seen: std::collections::HashSet<String> = out.iter().map(|m| m.id.clone()).collect();
-        if let Ok(models) = store.list_models_with_arch() {
-            for (m, arch) in models {
-                let id = format!("detect:{}", m.id);
-                if seen.insert(id.clone()) {
-                    out.push(RlBaseModel {
-                        id,
-                        source_id: m.id,
-                        kind: RlBaseModelKind::Detect,
-                        name: m.name,
-                        arch,
-                        classes: m.classes,
-                        resolution: [m.imgsz, m.imgsz],
-                        action_space: None,
-                        predict_reward_done: false,
-                        size_bytes: m.bytes,
-                        created: m.created,
-                        path: m.path,
-                        ready_for_direct_rl: false,
-                    });
-                }
-            }
-        }
-        if let Ok(worlds) = store.worlds()
-            && let Ok(wmodels) = worlds.list_models()
-        {
-            for m in wmodels {
-                if m.imgsz == 0 || m.context_frames == 0 {
-                    continue;
-                }
-                let id = format!("world:{}", m.id);
-                if seen.insert(id.clone()) {
-                    out.push(RlBaseModel {
-                        id,
-                        source_id: m.id,
-                        kind: RlBaseModelKind::World,
-                        name: m.name,
-                        arch: m.arch.as_str().to_string(),
-                        classes: Vec::new(),
-                        resolution: [m.width.unwrap_or(m.imgsz), m.height.unwrap_or(m.imgsz)],
-                        action_space: Some(m.action_space),
-                        predict_reward_done: m.predict_reward || m.predict_done,
-                        size_bytes: m.bytes,
-                        created: m.created,
-                        path: m.path,
-                        ready_for_direct_rl: false,
-                    });
-                }
-            }
-        }
+        append_store_base_models(store, &mut seen, &mut out);
         for p in self.policies.read().unwrap().iter() {
             let id = format!("omni-rl:{}", p.policy.id);
             if seen.insert(id.clone()) {
@@ -291,60 +246,18 @@ impl RlStore for MockRl {
     }
 
     fn create_env(&self, req: CreateRlEnvRequest) -> Result<RlEnv> {
-        let mut spec: ProceduralEnvSpec = serde_json::from_value(req.spec)
-            .map_err(|e| err_invalid_body(format!("invalid ProceduralEnvSpec: {e}")))?;
-        if let Some(name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            spec.name = name.chars().take(80).collect();
-        }
-        let mut env = ProceduralEnv::new(spec.clone())
-            .map_err(|e| err_invalid_body(format!("invalid env spec: {e}")))?;
-        env.smoke_test(0, 8).map_err(|e| err_invalid_body(format!("environment failed smoke test: {e}")))?;
-        let classes = env.class_names().to_vec();
-        let objectives =
-            if req.objectives.is_empty() { derive_default_objectives(&spec) } else { req.objectives };
-        let spec_json = serde_json::to_value(&spec).map_err(|e| Error::internal(e.to_string()))?;
-
+        let validated = validate_custom_env(req)?;
         let mut guard = self.envs.write().unwrap();
-        let id = unique_id("rlenv", fnv1a(spec.name.as_bytes()) ^ unix_now().to_bits(), |c| {
+        let id = unique_id("rlenv", fnv1a(validated.name.as_bytes()) ^ unix_now().to_bits(), |c| {
             guard.iter().any(|e| e.id == c)
         });
-        let record = RlEnv {
-            id: id.clone(),
-            name: spec.name,
-            description: spec.description,
-            source: RlEnvSource::Custom,
-            difficulty: req.difficulty,
-            base_model_id: req.base_model_id.clone(),
-            base_model_kind: req
-                .base_model_id
-                .as_deref()
-                .and_then(|s| s.split_once(':'))
-                .and_then(|(k, _)| RlBaseModelKind::parse(k)),
-            rationale: req.rationale,
-            goal: None,
-            generated_by: None,
-            resolution: spec.resolution,
-            fps: spec.fps,
-            max_steps: spec.max_steps,
-            action_space: from_data_action_space(&spec.action_space),
-            classes,
-            objectives,
-            spec: Some(spec_json),
-            preview_url: format!("/api/rl/envs/{id}/preview"),
-            created: rfc3339(unix_now()),
-        };
+        let record = validated.into_record(id);
         guard.push(record.clone());
         Ok(record)
     }
 
     fn generate_envs(&self, store: &dyn Store, req: GenerateRlEnvsRequest) -> Result<GenerateRlEnvsResponse> {
-        if !(MIN_ENV_COUNT..=MAX_ENV_COUNT).contains(&req.count) {
-            return Err(err_invalid_body(format!(
-                "count must be in {MIN_ENV_COUNT}..={MAX_ENV_COUNT}, got {}",
-                req.count
-            )));
-        }
-        let goal = check_text("goal", &req.goal, MAX_GOAL_CHARS)?;
+        let goal = crate::rl::generate::check_generate_request(req.count, &req.goal)?;
         let base = self.find_base_model(store, &req.base_model_id)?;
         let target_res = resolve_target_resolution(req.resolution, &base)?;
         let target_space = resolve_target_action_space(req.action_space.as_ref(), &base)?;
@@ -362,6 +275,7 @@ impl RlStore for MockRl {
             };
         let mut generated = Vec::with_capacity(req.count as usize);
         let created = rfc3339(unix_now());
+        let goal_opt = (!goal.trim().is_empty()).then(|| goal.trim().to_string());
         let generator = RlEnvGenerator {
             agent: req.agent,
             model: req.model.or_else(|| {
@@ -370,7 +284,7 @@ impl RlStore for MockRl {
             effort: Some(req.effort.unwrap_or(LabelEffort::Medium)),
         };
 
-        let mut guard = self.envs.write().unwrap();
+        let mut guard = write_rw(&self.envs);
         for idx in 0..req.count {
             let difficulty = diffs[(idx as usize) % diffs.len()];
             let (spec, rationale) =
@@ -379,10 +293,6 @@ impl RlStore for MockRl {
                 .map_err(|e| Error::internal(format!("mock generated invalid spec: {e}")))?;
             env.smoke_test(u64::from(idx), 8)
                 .map_err(|e| Error::internal(format!("mock generated spec failed smoke test: {e}")))?;
-
-            let classes = env.class_names().to_vec();
-            let objectives = derive_default_objectives(&spec);
-            let spec_json = serde_json::to_value(&spec).map_err(|e| Error::internal(e.to_string()))?;
             let id = unique_id(
                 "rlenv",
                 fnv1a(spec.name.as_bytes())
@@ -391,27 +301,20 @@ impl RlStore for MockRl {
                     ^ unix_now().to_bits(),
                 |c| guard.iter().any(|e| e.id == c),
             );
-            let record = RlEnv {
-                id: id.clone(),
-                name: spec.name,
-                description: spec.description,
-                source: RlEnvSource::Agent,
+            let record = crate::rl::generate::build_agent_rl_env(
+                id,
+                spec.name.clone(),
+                spec.description.clone(),
                 difficulty,
-                base_model_id: Some(base.id.clone()),
-                base_model_kind: Some(base.kind),
-                rationale: Some(rationale),
-                goal: (!goal.trim().is_empty()).then(|| goal.trim().to_string()),
-                generated_by: Some(generator.clone()),
-                resolution: spec.resolution,
-                fps: spec.fps,
-                max_steps: spec.max_steps,
-                action_space: from_data_action_space(&spec.action_space),
-                classes,
-                objectives,
-                spec: Some(spec_json),
-                preview_url: format!("/api/rl/envs/{id}/preview"),
-                created: created.clone(),
-            };
+                &base,
+                Some(rationale),
+                goal_opt.clone(),
+                generator.clone(),
+                &spec,
+                env.class_names().to_vec(),
+                derive_default_objectives(&spec),
+                created.clone(),
+            )?;
             guard.push(record.clone());
             generated.push(record);
         }
@@ -436,26 +339,8 @@ impl RlStore for MockRl {
     }
 
     fn preview_env(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> {
-        if let Some(name) = id.strip_prefix("builtin:") {
-            let meta = builtin_env_meta(name).ok_or_else(|| err_env_not_found(id))?;
-            let mut env = create_env(
-                name,
-                EnvConfig {
-                    resolution: meta.resolution,
-                    fps: meta.fps,
-                    max_steps: meta.max_steps,
-                    continuous: None,
-                },
-            )
-            .map_err(|e| Error::internal(e.to_string()))?;
-            return render_preview_png(env.as_mut(), seed, step);
-        }
-        let meta = self.get_env(id)?;
-        let spec_val = meta.spec.ok_or_else(|| Error::internal(format!("mock env '{id}' missing spec")))?;
-        let spec: ProceduralEnvSpec =
-            serde_json::from_value(spec_val).map_err(|e| Error::internal(e.to_string()))?;
-        let mut env = ProceduralEnv::new(spec).map_err(|e| Error::internal(e.to_string()))?;
-        render_preview_png(&mut env, seed, step)
+        let (mut env, _, _) = instantiate_env_meta(id, |id| self.get_env(id))?;
+        render_preview_png(env.as_mut(), seed, step)
     }
 
     fn delete_env(&self, id: &str) -> Result<()> {
@@ -478,71 +363,26 @@ impl RlStore for MockRl {
     fn create_run(&self, store: &dyn Store, mut config: RlRunConfig) -> Result<RlRun> {
         validate_rl_run_config(&config)?;
         let base = self.find_base_model(store, &config.base_model_id)?;
-
-        let mut env_metas = Vec::with_capacity(config.env_ids.len());
-        let mut first_space = None;
-        for env_id in &config.env_ids {
-            let meta = self.get_env(env_id)?;
-            let sp = to_data_action_space(&meta.action_space)?;
-            if let Some(ref f) = first_space {
-                if f != &sp {
-                    return Err(err_invalid_config(format!(
-                        "all selected environments must share the same action space ('{env_id}' differs)"
-                    )));
-                }
-            } else {
-                first_space = Some(sp);
-            }
-            env_metas.push(meta);
-        }
-        let action_space = first_space.expect("validated non-empty");
-        if let Some(ref base_sp) = base.action_space {
-            let base_data_sp = to_data_action_space(base_sp)?;
-            if base_data_sp != action_space {
-                return Err(err_invalid_config(format!(
-                    "base model '{}' action space ({base_data_sp:?}) does not match selected environment action space ({action_space:?})",
-                    base.id
-                )));
-            }
-        }
-
+        let (env_metas, action_space) =
+            validate_run_envs_and_space(&config.env_ids, &base.id, base.action_space.as_ref(), |eid| {
+                self.get_env(eid)
+            })?;
         let run_name = config
             .name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("{}-rl-{}", base.name, config.preset.as_str()));
+            .unwrap_or_else(|| default_rl_run_name(&base.name, config.preset.as_str()));
         config.name = Some(run_name.clone());
 
         let mut guard = self.runs.write().unwrap();
         let id = unique_id("rlrun", fnv1a(run_name.as_bytes()) ^ unix_now().to_bits(), |c| {
             guard.iter().any(|r| r.id == c)
         });
-        let run = RlRun {
-            id: id.clone(),
-            name: run_name,
-            status: RlRunStatus::Queued,
-            phase: RlRunPhase::Queued,
-            phase_detail: None,
-            base_model_id: base.id.clone(),
-            base_model_kind: base.kind,
-            base_model_name: base.name.clone(),
-            env_ids: config.env_ids.clone(),
-            env_names: env_metas.iter().map(|e| e.name.clone()).collect(),
-            total_iterations: config.iterations,
-            config: config.clone(),
-            transfer: None,
-            iteration: 0,
-            mean_return: None,
-            best_return: None,
-            env_scores: Vec::new(),
-            policy_id: None,
-            error: None,
-            created: rfc3339(unix_now()),
-            started: None,
-            finished: None,
-        };
+        let env_names = env_metas.iter().map(|e| e.name.clone()).collect();
+        let run =
+            build_queued_rl_run(id.clone(), run_name, &base, env_names, config.clone(), rfc3339(unix_now()));
         let (sse_tx, _) = broadcast::channel(EVENT_BUFFER);
         let entry = Arc::new(MockRlRunEntry {
             id: id.clone(),
@@ -621,9 +461,7 @@ impl RlStore for MockRl {
             }
             (SseFrame::rl(&RlEvent::Status(MockRlRunEntry::status_event(&st.run))), e.sse_tx.subscribe())
         };
-        let weak = Arc::downgrade(&e);
-        let resync: RlRunSseResync = Arc::new(move || {
-            let entry = weak.upgrade()?;
+        let resync = weak_status_resync(&e, |entry| {
             let st = entry.state.lock().unwrap();
             (!st.deleted).then(|| (MockRlRunEntry::status_event(&st.run), entry.sse_tx.subscribe()))
         });

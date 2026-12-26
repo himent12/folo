@@ -13,7 +13,7 @@ use folo_api::{
 use tokio::sync::broadcast;
 
 use crate::store::SseFrame;
-use crate::util::{rfc3339, unix_now};
+use crate::util::{lock_m, rfc3339, unix_now, write_rw};
 use crate::world::render_filmstrip_png;
 
 use super::{MockDataset, MockModelEntry};
@@ -129,6 +129,32 @@ pub(super) fn mock_eval_report(c: MockEvalCurve) -> WorldEvalReport {
     }
 }
 
+fn mock_filmstrip_sample(
+    run_id: &str,
+    epoch: u32,
+    ds: &MockDataset,
+    horizon: usize,
+    psnr_per_step: Vec<Option<f32>>,
+) -> Option<(WorldSample, Vec<u8>)> {
+    let (frames, _, _, _) = ds.rollout_episode(0).ok()?;
+    let end = 1 + horizon;
+    if frames.len() < end {
+        return None;
+    }
+    let png = render_filmstrip_png(&frames[1..end], &frames[1..end]).ok()?;
+    let sample_id = format!("ep{epoch}_s0");
+    let sample = WorldSample {
+        epoch,
+        sample_id: sample_id.clone(),
+        episode_id: ds.episode_id(0),
+        start_frame: 1,
+        horizon: horizon as u32,
+        psnr_per_step,
+        filmstrip_url: format!("/api/world/runs/{run_id}/samples/{sample_id}.png"),
+    };
+    Some((sample, png))
+}
+
 pub(super) fn seeded_completed_run(
     id: &str,
     name: &str,
@@ -182,27 +208,11 @@ pub(super) fn seeded_completed_run(
         });
     }
     let (mut samples, mut sample_pngs) = (HashMap::new(), HashMap::new());
-    if let Ok((frames, _, _, _)) = ds.rollout_episode(0)
-        && frames.len() >= 5
-        && let Ok(png) = render_filmstrip_png(&frames[1..5], &frames[1..5])
+    if let Some((sample, png)) =
+        mock_filmstrip_sample(id, 5, ds, 4, vec![Some(28.5), Some(27.6), Some(26.8), Some(26.1)])
     {
-        let sample_id = "ep5_s0".to_string();
-        sample_pngs.insert(sample_id.clone(), png);
-        samples.insert(
-            5,
-            WorldRunSamples {
-                epoch: 5,
-                samples: vec![WorldSample {
-                    epoch: 5,
-                    sample_id: sample_id.clone(),
-                    episode_id: ds.episode_id(0),
-                    start_frame: 1,
-                    horizon: 4,
-                    psnr_per_step: vec![Some(28.5), Some(27.6), Some(26.8), Some(26.1)],
-                    filmstrip_url: format!("/api/world/runs/{id}/samples/{sample_id}.png"),
-                }],
-            },
-        );
+        sample_pngs.insert(sample.sample_id.clone(), png);
+        samples.insert(5, WorldRunSamples { epoch: 5, samples: vec![sample] });
     }
     let run = WorldRun {
         id: id.into(),
@@ -250,7 +260,7 @@ pub(super) fn simulate_mock_run(
     steps_per_epoch: u64,
 ) {
     let total_epochs = {
-        let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = lock_m(&entry.state);
         if entry.stop.load(Ordering::Acquire) {
             st.run.status = RunStatus::Stopped;
             st.run.finished = Some(rfc3339(unix_now()));
@@ -292,7 +302,7 @@ pub(super) fn simulate_mock_run(
                 epochs: total_epochs,
             };
             {
-                let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+                let mut st = lock_m(&entry.state);
                 st.run.epoch = ep;
                 st.run.step = global_step;
                 st.run.eta_s = Some(step.eta_s);
@@ -327,7 +337,7 @@ pub(super) fn simulate_mock_run(
             duration_s: 0.05,
         };
         {
-            let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = lock_m(&entry.state);
             st.run.epoch = ep;
             st.run.has_checkpoint = true;
             st.run.has_best = true;
@@ -342,30 +352,19 @@ pub(super) fn simulate_mock_run(
         entry.broadcast(&WorldEvent::Epoch(epoch_ev));
 
         if ep == total_epochs
-            && let Ok((frames, _, _, _)) = ds.rollout_episode(0)
-            && frames.len() >= 3
-            && let Ok(png) = render_filmstrip_png(&frames[1..3], &frames[1..3])
+            && let Some((sample, png)) =
+                mock_filmstrip_sample(&entry.id, ep, &ds, 2, vec![Some(psnr_1), Some(psnr_1 - 0.8)])
         {
-            let sample_id = format!("ep{ep}_s0");
-            let sample = WorldSample {
-                epoch: ep,
-                sample_id: sample_id.clone(),
-                episode_id: ds.episode_id(0),
-                start_frame: 1,
-                horizon: 2,
-                psnr_per_step: vec![Some(psnr_1), Some(psnr_1 - 0.8)],
-                filmstrip_url: format!("/api/world/runs/{}/samples/{sample_id}.png", entry.id),
-            };
             {
-                let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
-                st.sample_pngs.insert(sample_id, png);
+                let mut st = lock_m(&entry.state);
+                st.sample_pngs.insert(sample.sample_id.clone(), png);
                 st.samples.insert(ep, WorldRunSamples { epoch: ep, samples: vec![sample.clone()] });
             }
             entry.broadcast(&WorldEvent::Sample(sample));
         }
     }
 
-    let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut st = lock_m(&entry.state);
     st.run.status = if stopped { RunStatus::Stopped } else { RunStatus::Completed };
     st.run.finished = Some(rfc3339(unix_now()));
     st.run.eta_s = None;
@@ -373,7 +372,7 @@ pub(super) fn simulate_mock_run(
         st.run.model_id = Some(model_id.clone());
         let model_entry =
             model_entry_from_run(model_id, &entry.id, &st.run.name, &st.run.config, &ds, rfc3339(unix_now()));
-        models.write().unwrap_or_else(|p| p.into_inner()).push(model_entry);
+        write_rw(&models).push(model_entry);
     }
     entry.broadcast(&WorldEvent::Status(MockRun::status_event(&st.run)));
 }

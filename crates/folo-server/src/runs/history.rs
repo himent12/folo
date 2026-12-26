@@ -5,7 +5,6 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use folo_api::{Epoch, LogLevel, LogLine, RunEvent, RunLogs, RunMetrics, Step};
@@ -13,9 +12,9 @@ use serde::Deserialize;
 
 use crate::error::Result;
 use crate::store::{
-    LogsQuery, MetricsQuery, RunSseResync, RunSseStream, RunSseSubscription, SseFrame, Subscription,
+    LogsQuery, MetricsQuery, RunSseStream, RunSseSubscription, SseFrame, Subscription, weak_status_resync,
 };
-use crate::util::{fnv1a, parse_rfc3339, rfc3339, unix_now};
+use crate::util::{fnv1a, lock_m, parse_rfc3339, rfc3339, unix_now};
 
 use super::entry::{model_metrics, status_event};
 use super::{RunFile, Runs, best_from_ckpt, merge_best};
@@ -263,10 +262,8 @@ impl Runs {
             let st = e.lock_live()?;
             (status_event(&st.file.run), e.sse_tx.subscribe())
         };
-        let weak = Arc::downgrade(&e);
-        let resync: RunSseResync = Arc::new(move || {
-            let entry = weak.upgrade()?;
-            let st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+        let resync = weak_status_resync(&e, |entry| {
+            let st = lock_m(&entry.state);
             (!st.deleted).then(|| (status_event(&st.file.run), entry.sse_tx.subscribe()))
         });
         Ok(RunSseSubscription {
@@ -402,6 +399,7 @@ mod tests {
     use crate::throughput::Throughput;
     use folo_api::{BestEpoch, RunStatus};
     use folo_test_support::TestDir;
+    use std::sync::Arc;
 
     #[test]
     fn resume_boundary_never_leaks_discarded_steps_when_first_resumed_step_is_skipped() {

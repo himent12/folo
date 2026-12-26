@@ -1,23 +1,18 @@
 //! Designing a benchmark stress plan with a coding agent (`POST …/design`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
-use axum::http::StatusCode;
-use folo_api::{
-    BENCH_SEVERITIES, BenchDesign, BenchDesigner, BenchPlan, BenchPlanCondition, DesignBench, LabelUsage,
-};
+use folo_api::{BENCH_SEVERITIES, BenchDesign, BenchDesigner, BenchPlan, BenchPlanCondition, DesignBench};
 use folo_bench::Condition;
 use folo_bench::plan::{DEFAULT_SEVERITIES, MAX_WEIGHT};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::agent::resolve_agent;
-use super::io_error;
 use super::state::Slot;
+use super::{invalid, io_error};
 use crate::error::{Error, Result};
-use crate::label::agent::{AgentRequest, BatchError, ask, failure_hint};
-use crate::label::{ScratchDir, agent_jpeg, check_text};
+use crate::label::{TimedAsk, agent_failed, agent_jpeg, ask_once_timed, check_text, resolve_agent};
 use crate::store::Store;
 
 /// Images of the benchmark shown to the designing agent.
@@ -157,14 +152,6 @@ pub fn parse_answer(text: &str, designer: BenchDesigner) -> Result<BenchPlan, St
     })
 }
 
-fn agent_failed(message: impl Into<String>, hint: Option<String>) -> Error {
-    Error::new(StatusCode::BAD_GATEWAY, "agent_failed", message).hint(
-        hint.unwrap_or_else(|| {
-            "the agent's CLI answered with this; try again, or another model or agent".into()
-        }),
-    )
-}
-
 /// `POST /api/bench/benchmarks/{id}/design`: asks an agent to propose a stress plan (not saved).
 pub(super) fn design(
     store: &dyn Store,
@@ -172,9 +159,9 @@ pub(super) fn design(
     closing: &AtomicBool,
     req: DesignBench,
 ) -> Result<BenchDesign> {
-    static CALLS: AtomicU64 = AtomicU64::new(0);
     let note = check_text("note", &req.note, MAX_NOTE_CHARS)?;
-    let (agent, backoff, model, effort) = resolve_agent(store, req.agent, req.model.as_deref(), req.effort)?;
+    let (agent, backoff, model, effort) =
+        resolve_agent(store, req.agent, req.model.as_deref(), req.effort, false, invalid)?;
     let file = slot.live()?.file.clone();
     let jpegs = file
         .images
@@ -188,29 +175,12 @@ pub(super) fn design(
         .collect::<Result<Vec<_>>>()?;
     let prompt = user_prompt(&file.description, &note, &file.classes, &file.class_boxes(), jpegs.len());
     let schema = reply_schema();
-    let scratch_path = slot.dir.join("tmp").join(format!("design-{}", CALLS.fetch_add(1, Ordering::Relaxed)));
-    let scratch =
-        ScratchDir::create(scratch_path.clone()).map_err(|e| io_error("creating", &scratch_path, e))?;
-    let (cancel, timed_out) = (AtomicBool::new(false), AtomicBool::new(false));
     let designer = BenchDesigner { agent: req.agent, model: model.clone() };
-    let name = req.agent.display_name();
-    std::thread::scope(|s| {
-        let (done, wait) = std::sync::mpsc::channel::<()>();
-        let (cancel, timed_out) = (&cancel, &timed_out);
-        s.spawn(move || {
-            let deadline = Instant::now() + DESIGN_TIMEOUT;
-            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                wait.recv_timeout(Duration::from_millis(200))
-            {
-                let late = Instant::now() >= deadline;
-                if late || closing.load(Ordering::SeqCst) {
-                    timed_out.store(late, Ordering::SeqCst);
-                    cancel.store(true, Ordering::SeqCst);
-                    return;
-                }
-            }
-        });
-        let request = AgentRequest {
+    let tmp = slot.dir.join("tmp");
+    let (plan, usage) = ask_once_timed(
+        &TimedAsk {
+            agent: &*agent,
+            backoff,
             system: SYSTEM,
             prompt: &prompt,
             images: &jpegs,
@@ -218,33 +188,18 @@ pub(super) fn design(
             model: model.as_deref(),
             effort,
             fast: false,
-            scratch: &scratch.0,
-            cancel,
-        };
-        let mut usage = LabelUsage::default();
-        let read = |text: &str| parse_answer(text, designer.clone());
-        let answer = match ask(&*agent, &request, backoff, &mut usage, read, |_| {}) {
-            Ok(plan) => Ok(BenchDesign { plan, usage }),
-            Err(BatchError::Cancelled | BatchError::Timeout) => Err(agent_failed(
-                if timed_out.load(Ordering::SeqCst) || !closing.load(Ordering::SeqCst) {
-                    format!("{name} did not answer within {} s", DESIGN_TIMEOUT.as_secs())
-                } else {
-                    "the server is shutting down".to_string()
-                },
-                None,
-            )),
-            Err(BatchError::Unreadable(why)) => Err(agent_failed(
-                format!("{name}'s answer is not a plan, also when asked once more: {why}"),
-                Some("try again, or a larger model".into()),
-            )),
-            Err(BatchError::Failed(f) | BatchError::Transient(f)) => {
-                Err(agent_failed(f.shown(), failure_hint(&*agent, &f)))
-            }
-            Err(BatchError::Unavailable(m)) => Err(agent_failed(m.clone(), agent.hint(&m))),
-        };
-        drop(done);
-        answer
-    })
+            scratch_parent: &tmp,
+            scratch_prefix: "design",
+            timeout: DESIGN_TIMEOUT,
+            closing,
+            unreadable_what: "is not a plan",
+            unreadable_hint: "try again, or a larger model",
+        },
+        |p, e| io_error("creating", p, e),
+        || agent_failed("the server is shutting down", None),
+        |text| parse_answer(text, designer.clone()),
+    )?;
+    Ok(BenchDesign { plan, usage })
 }
 
 #[cfg(test)]

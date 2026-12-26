@@ -31,7 +31,7 @@ use image::ImageDecoder as _;
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::store::ImageData;
-use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
+use crate::util::{fnv1a, lock_m, rfc3339, unique_id, unix_now};
 
 use super::datasets::WorldDatasets;
 use super::envs::canonical_env;
@@ -70,7 +70,105 @@ pub const MAX_ROLLOUT_TOTAL_STEPS: usize = 256;
 // --- Shared session pool, frame cache, and rollout helpers (reused by `mock::world::sessions`) ---
 
 pub(crate) trait SessionActivity {
+    fn touch(&mut self) -> Instant;
     fn last_used(&self) -> Instant;
+}
+
+/// Metadata and frame cache shared by real and mock interactive world sessions.
+pub(crate) struct SessionHeader {
+    pub id: String,
+    pub model_id: String,
+    pub arch: WorldArch,
+    pub size: [u32; 2],
+    pub memory_channels: u32,
+    pub latent_space: bool,
+    pub action_space: WorldActionSpace,
+    pub data_action_space: ActionSpace,
+    pub predict_reward: bool,
+    pub predict_done: bool,
+    pub created: String,
+    pub original_init: WorldSessionInit,
+    pub original_seed: u64,
+    pub frames: SessionFrames,
+    pub last_used: Instant,
+}
+
+impl SessionHeader {
+    pub(crate) fn to_api(
+        &self,
+        step: u64,
+        denoise_steps: u32,
+        solver: WorldOdeSolver,
+        format: WorldStepFormat,
+    ) -> WorldSession {
+        WorldSession {
+            id: self.id.clone(),
+            model_id: self.model_id.clone(),
+            arch: self.arch,
+            resolution: self.size[0].max(self.size[1]),
+            action_space: self.action_space.clone(),
+            denoise_steps,
+            solver,
+            step,
+            created: self.created.clone(),
+            frame: self.frames.current_frame(&self.id, self.size, step, format),
+            width: Some(self.size[0]),
+            height: Some(self.size[1]),
+            memory_channels: self.memory_channels,
+            latent_space: self.latent_space,
+        }
+    }
+
+    pub(crate) fn rollout_spec(&self, start_step: u64, format: WorldStepFormat) -> RolloutSpec<'_> {
+        RolloutSpec {
+            session_id: &self.id,
+            size: self.size,
+            start_step,
+            start_seq: self.frames.seq,
+            format,
+            predict_reward: self.predict_reward,
+            predict_done: self.predict_done,
+        }
+    }
+
+    pub(crate) fn finish_step(
+        &mut self,
+        step: u64,
+        png: Vec<u8>,
+        format: WorldStepFormat,
+        reward: Option<f32>,
+        done: Option<bool>,
+        latency_ms: f64,
+    ) -> WorldStepResponse {
+        let key = self.frames.push_current(png.clone());
+        let frame = format_session_frame(&self.id, self.size, step, &key, &png, format);
+        WorldStepResponse { session_id: self.id.clone(), step, frame, reward, done, latency_ms }
+    }
+
+    pub(crate) fn finish_rollout(
+        &mut self,
+        start_step: u64,
+        format: WorldStepFormat,
+        (branches, next_seq, staged): RolloutBatch,
+        latency_ms: f64,
+    ) -> WorldRolloutResponse {
+        if format == WorldStepFormat::Url {
+            self.frames.commit_staged(next_seq, staged);
+        }
+        WorldRolloutResponse { session_id: self.id.clone(), start_step, branches, latency_ms }
+    }
+
+    pub(crate) fn reset_target(&self, req: WorldResetRequest) -> (WorldSessionInit, u64, WorldStepFormat) {
+        (
+            req.init.unwrap_or_else(|| self.original_init.clone()),
+            req.seed.unwrap_or(self.original_seed),
+            req.format,
+        )
+    }
+}
+
+pub(crate) fn is_terminal_done(d: DoneFlag) -> bool {
+    matches!(d, DoneFlag::Terminated | DoneFlag::Truncated)
 }
 
 struct PoolInner<S> {
@@ -86,7 +184,7 @@ pub(crate) struct SlotGuard<'a, S> {
 impl<S> Drop for SlotGuard<'_, S> {
     fn drop(&mut self) {
         if !self.committed {
-            let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = lock_m(self.pool);
             p.reserved = p.reserved.saturating_sub(1);
         }
     }
@@ -108,7 +206,7 @@ impl<S: SessionActivity> BoundedSessionPool<S> {
     }
 
     pub(crate) fn reserve(&self) -> Result<SlotGuard<'_, S>> {
-        let mut pool = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pool = lock_m(&self.inner);
         evict_expired(&mut pool.sessions, self.idle_ttl);
         if pool.sessions.len() + pool.reserved >= self.max_sessions {
             return Err(err_session_limit(self.max_sessions));
@@ -123,7 +221,7 @@ impl<S: SessionActivity> BoundedSessionPool<S> {
         seed_key: &str,
         build: impl FnOnce(String) -> (S, R),
     ) -> R {
-        let mut pool = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pool = lock_m(&self.inner);
         let id = unique_id("ws", fnv1a(seed_key.as_bytes()) ^ unix_now().to_bits(), |c| {
             pool.sessions.contains_key(c)
         });
@@ -135,14 +233,20 @@ impl<S: SessionActivity> BoundedSessionPool<S> {
     }
 
     pub(crate) fn lookup(&self, id: &str) -> Result<Arc<Mutex<S>>> {
-        let mut pool = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pool = lock_m(&self.inner);
         evict_expired(&mut pool.sessions, self.idle_ttl);
         pool.sessions.get(id).cloned().ok_or_else(|| err_session_not_found(id))
     }
 
+    pub(crate) fn with<R>(&self, id: &str, f: impl FnOnce(&mut S) -> Result<R>) -> Result<R> {
+        let handle = self.lookup(id)?;
+        let mut s = lock_m(&handle);
+        s.touch();
+        f(&mut s)
+    }
+
     pub(crate) fn delete(&self, id: &str) -> Result<()> {
-        let mut pool = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        pool.sessions.remove(id).map(|_| ()).ok_or_else(|| err_session_not_found(id))
+        lock_m(&self.inner).sessions.remove(id).map(|_| ()).ok_or_else(|| err_session_not_found(id))
     }
 }
 
@@ -381,50 +485,25 @@ impl SessionEngine {
 }
 
 struct LiveSession {
-    id: String,
-    model_id: String,
-    arch: WorldArch,
-    size: [u32; 2],
-    memory_channels: u32,
-    latent_space: bool,
-    action_space: WorldActionSpace,
-    data_action_space: ActionSpace,
+    h: SessionHeader,
     meta_action_space: Option<ActionSpace>,
-    predict_reward: bool,
-    predict_done: bool,
-    created: String,
-    original_init: WorldSessionInit,
-    original_seed: u64,
     engine: SessionEngine,
-    frames: SessionFrames,
-    last_used: Instant,
 }
 
 impl SessionActivity for LiveSession {
+    fn touch(&mut self) -> Instant {
+        self.h.last_used = Instant::now();
+        self.h.last_used
+    }
     fn last_used(&self) -> Instant {
-        self.last_used
+        self.h.last_used
     }
 }
 
 impl LiveSession {
     fn to_api(&self, format: WorldStepFormat) -> WorldSession {
-        let (sc, step) = (self.engine.sample_config(), self.engine.state().step);
-        WorldSession {
-            id: self.id.clone(),
-            model_id: self.model_id.clone(),
-            arch: self.arch,
-            resolution: self.size[0].max(self.size[1]),
-            action_space: self.action_space.clone(),
-            denoise_steps: sc.num_steps as u32,
-            solver: sc.solver.to_api(),
-            step,
-            created: self.created.clone(),
-            frame: self.frames.current_frame(&self.id, self.size, step, format),
-            width: Some(self.size[0]),
-            height: Some(self.size[1]),
-            memory_channels: self.memory_channels,
-            latent_space: self.latent_space,
-        }
+        let sc = self.engine.sample_config();
+        self.h.to_api(self.engine.state().step, sc.num_steps as u32, sc.solver.to_api(), format)
     }
 }
 
@@ -532,18 +611,11 @@ impl WorldSessions {
         let mut model = loaded.model;
         let device = engine::resolve(device_str)?;
         let mut rollout_engine = if loaded.meta.model.latent_space {
-            let vae_path = match loaded.vae_path {
-                Some(p) if is_regular_file(&p) => p,
-                _ => {
-                    let vae_id = loaded.vae_id.as_deref().ok_or_else(|| {
-                        err_invalid_config(format!(
-                            "latent world model '{}' has no associated `vae_id`",
-                            loaded.model_id
-                        ))
-                    })?;
-                    self.models.resolve_vae_path(vae_id)?
-                }
-            };
+            let vae_path = self.models.resolve_vae_for(
+                &loaded.model_id,
+                loaded.vae_id.as_deref(),
+                loaded.vae_path.as_deref(),
+            )?;
             let latent = load_latent_world_model(model, &vae_path, device)?;
             SessionEngine::Latent(Box::new(
                 RolloutEngine::new(latent, sample_cfg, req.seed).map_err(world_error)?,
@@ -564,23 +636,25 @@ impl WorldSessions {
         let seed_key = loaded.model_id.clone();
         Ok(self.pool.commit(slot, &seed_key, |id| {
             let session = LiveSession {
-                id,
-                model_id: loaded.model_id,
-                arch: loaded.arch,
-                size: target_size,
-                memory_channels: loaded.meta.model.memory_channels as u32,
-                latent_space: loaded.meta.model.latent_space,
-                action_space: loaded.action_space,
-                data_action_space,
+                h: SessionHeader {
+                    id,
+                    model_id: loaded.model_id,
+                    arch: loaded.arch,
+                    size: target_size,
+                    memory_channels: loaded.meta.model.memory_channels as u32,
+                    latent_space: loaded.meta.model.latent_space,
+                    action_space: loaded.action_space,
+                    data_action_space,
+                    predict_reward: loaded.predict_reward,
+                    predict_done: loaded.predict_done,
+                    created: rfc3339(unix_now()),
+                    original_init: req.init,
+                    original_seed: req.seed,
+                    frames: SessionFrames::new(initial_png),
+                    last_used: Instant::now(),
+                },
                 meta_action_space: loaded.meta.action_space,
-                predict_reward: loaded.predict_reward,
-                predict_done: loaded.predict_done,
-                created: rfc3339(unix_now()),
-                original_init: req.init,
-                original_seed: req.seed,
                 engine: rollout_engine,
-                frames: SessionFrames::new(initial_png),
-                last_used: Instant::now(),
             };
             let api = session.to_api(req.format);
             (session, api)
@@ -589,141 +663,109 @@ impl WorldSessions {
 
     /// Returns the current state of session `id`.
     pub fn get(&self, id: &str) -> Result<WorldSession> {
-        let handle = self.pool.lookup(id)?;
-        let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
-        s.last_used = Instant::now();
-        Ok(s.to_api(WorldStepFormat::Url))
+        self.pool.with(id, |s| Ok(s.to_api(WorldStepFormat::Url)))
     }
 
     /// Advances session `id` by `req.steps` applications of `req.action`.
     pub fn step(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse> {
         validate_step_repeat(req.steps)?;
-        let handle = self.pool.lookup(id)?;
-        let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
-        s.last_used = Instant::now();
+        self.pool.with(id, |s| {
+            let action = validate_action(&s.h.data_action_space, &req.action)?;
+            let sample_cfg =
+                override_sample_config(*s.engine.sample_config(), req.denoise_steps, req.solver)?;
 
-        let action = validate_action(&s.data_action_space, &req.action)?;
-        let sample_cfg = override_sample_config(*s.engine.sample_config(), req.denoise_steps, req.solver)?;
+            let t0 = Instant::now();
+            let mut last = None;
+            for _ in 0..req.steps {
+                last = Some(s.engine.step_with_config(&action, &sample_cfg).map_err(world_error)?);
+            }
+            let out = last.expect("steps >= 1");
+            let png = encode_png(&out.frame_image().map_err(world_error)?)?;
+            let latency_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-        let t0 = Instant::now();
-        let mut last = None;
-        for _ in 0..req.steps {
-            last = Some(s.engine.step_with_config(&action, &sample_cfg).map_err(world_error)?);
-        }
-        let out = last.expect("steps >= 1");
-        let png = encode_png(&out.frame_image().map_err(world_error)?)?;
-        let latency_ms = t0.elapsed().as_secs_f64() * 1e3;
-
-        let reward = if s.predict_reward { out.reward().map_err(world_error)? } else { None };
-        let done = if s.predict_done {
-            out.done().map_err(world_error)?.map(|d| matches!(d, DoneFlag::Terminated | DoneFlag::Truncated))
-        } else {
-            None
-        };
-
-        let key = s.frames.push_current(png.clone());
-        let step = s.engine.state().step;
-        let frame = format_session_frame(&s.id, s.size, step, &key, &png, req.format);
-        Ok(WorldStepResponse { session_id: s.id.clone(), step, frame, reward, done, latency_ms })
+            let reward = if s.h.predict_reward { out.reward().map_err(world_error)? } else { None };
+            let done =
+                if s.h.predict_done { out.done().map_err(world_error)?.map(is_terminal_done) } else { None };
+            Ok(s.h.finish_step(s.engine.state().step, png, req.format, reward, done, latency_ms))
+        })
     }
 
     /// Resets session `id` to its original initializer (when `req.init` is `None`) or a new [`WorldSessionInit`].
     pub fn reset(&self, id: &str, req: WorldResetRequest) -> Result<WorldSession> {
-        let handle = self.pool.lookup(id)?;
-        let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
-        s.last_used = Instant::now();
+        self.pool.with(id, |s| {
+            let (init, seed, format) = s.h.reset_target(req);
+            let (target_size, ctx_len) =
+                (s.engine.model_config().image_size, s.engine.model_config().context_len);
+            let (frames, init_actions) = resolve_init_frames(
+                &self.datasets,
+                &init,
+                target_size,
+                ctx_len,
+                s.meta_action_space.as_ref(),
+            )?;
+            let png = encode_png(frames.last().expect("non-empty init frames"))?;
 
-        let init = req.init.unwrap_or_else(|| s.original_init.clone());
-        let seed = req.seed.unwrap_or(s.original_seed);
-        let (target_size, ctx_len) =
-            (s.engine.model_config().image_size, s.engine.model_config().context_len);
-        let (frames, init_actions) =
-            resolve_init_frames(&self.datasets, &init, target_size, ctx_len, s.meta_action_space.as_ref())?;
-        let png = encode_png(frames.last().expect("non-empty init frames"))?;
-
-        s.engine.reset_frames_with_actions(&frames, &init_actions, Some(seed)).map_err(world_error)?;
-        s.frames.push_current(png);
-        Ok(s.to_api(req.format))
+            s.engine.reset_frames_with_actions(&frames, &init_actions, Some(seed)).map_err(world_error)?;
+            s.h.frames.push_current(png);
+            Ok(s.to_api(format))
+        })
     }
 
     /// Runs non-mutating counterfactual branching rollouts from session `id`'s current state.
     pub fn rollout(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse> {
         validate_rollout_bounds(&req.branches)?;
-        let handle = self.pool.lookup(id)?;
-        let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
-        s.last_used = Instant::now();
+        self.pool.with(id, |s| {
+            let sample_cfg =
+                override_sample_config(*s.engine.sample_config(), req.denoise_steps, req.solver)?;
+            let validated = validate_rollout_actions(&s.h.data_action_space, &req.branches)?;
 
-        let sample_cfg = override_sample_config(*s.engine.sample_config(), req.denoise_steps, req.solver)?;
-        let validated = validate_rollout_actions(&s.data_action_space, &req.branches)?;
+            let saved = s.engine.fork_state();
+            let (start_step, shared_seed) = (saved.step, req.seed.unwrap_or(saved.seed));
+            let spec = s.h.rollout_spec(start_step, req.format);
 
-        let saved = s.engine.fork_state();
-        let (start_step, shared_seed) = (saved.step, req.seed.unwrap_or(saved.seed));
-        let spec = RolloutSpec {
-            session_id: &s.id.clone(),
-            size: s.size,
-            start_step,
-            start_seq: s.frames.seq,
-            format: req.format,
-            predict_reward: s.predict_reward,
-            predict_done: s.predict_done,
-        };
+            let t0 = Instant::now();
+            let run_result = run_rollout_branches(
+                &spec,
+                &validated,
+                |(), acts, emit| {
+                    let mut branch_state = saved.clone();
+                    branch_state.seed = shared_seed;
+                    s.engine.restore_state(branch_state).map_err(world_error)?;
+                    for (offset, act) in acts.iter().enumerate() {
+                        let step_out = s.engine.step_with_config(act, &sample_cfg).map_err(world_error)?;
+                        let png = if req.format == WorldStepFormat::None {
+                            Vec::new()
+                        } else {
+                            encode_png(&step_out.frame_image().map_err(world_error)?)?
+                        };
+                        let reward = if spec.predict_reward {
+                            step_out.reward().map_err(world_error)?.unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        let done = if spec.predict_done {
+                            step_out.done().map_err(world_error)?.is_some_and(is_terminal_done)
+                        } else {
+                            false
+                        };
+                        emit(offset, png, reward, done);
+                    }
+                    Ok(())
+                },
+                || Ok(()),
+            );
 
-        let t0 = Instant::now();
-        let run_result = run_rollout_branches(
-            &spec,
-            &validated,
-            |(), acts, emit| {
-                let mut branch_state = saved.clone();
-                branch_state.seed = shared_seed;
-                s.engine.restore_state(branch_state).map_err(world_error)?;
-                for (offset, act) in acts.iter().enumerate() {
-                    let step_out = s.engine.step_with_config(act, &sample_cfg).map_err(world_error)?;
-                    let png = if req.format == WorldStepFormat::None {
-                        Vec::new()
-                    } else {
-                        encode_png(&step_out.frame_image().map_err(world_error)?)?
-                    };
-                    let reward = if spec.predict_reward {
-                        step_out.reward().map_err(world_error)?.unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                    let done = if spec.predict_done {
-                        step_out
-                            .done()
-                            .map_err(world_error)?
-                            .is_some_and(|d| matches!(d, DoneFlag::Terminated | DoneFlag::Truncated))
-                    } else {
-                        false
-                    };
-                    emit(offset, png, reward, done);
-                }
-                Ok(())
-            },
-            || Ok(()),
-        );
+            let restore_res = s.engine.restore_state(saved).map_err(world_error);
+            let batch = run_result?;
+            restore_res?;
 
-        let restore_res = s.engine.restore_state(saved).map_err(world_error);
-        let (branches, next_seq, staged) = run_result?;
-        restore_res?;
-
-        if req.format == WorldStepFormat::Url {
-            s.frames.commit_staged(next_seq, staged);
-        }
-        Ok(WorldRolloutResponse {
-            session_id: s.id.clone(),
-            start_step,
-            branches,
-            latency_ms: t0.elapsed().as_secs_f64() * 1e3,
+            Ok(s.h.finish_rollout(start_step, req.format, batch, t0.elapsed().as_secs_f64() * 1e3))
         })
     }
 
     /// Serves a cached PNG frame of session `id` by key, always preserving the live current frame.
     pub fn frame(&self, id: &str, key: &str) -> Result<ImageData> {
-        let handle = self.pool.lookup(id)?;
-        let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
-        s.last_used = Instant::now();
-        s.frames.get(id, key)
+        self.pool.with(id, |s| s.h.frames.get(id, key))
     }
 
     /// Closes and removes session `id`.
@@ -766,19 +808,31 @@ pub fn validate_rollout_bounds(branches: &[Vec<WorldAction>]) -> Result<()> {
     Ok(())
 }
 
+/// Validates optional `(denoise_steps, solver)` overrides without needing a [`SampleConfig`].
+pub(crate) fn validate_sample_overrides(
+    denoise_steps: Option<u32>,
+    solver: Option<WorldOdeSolver>,
+) -> Result<(Option<u32>, Option<folo_world::OdeSolver>)> {
+    let parsed_solver = solver.map(parse_solver).transpose()?;
+    if let Some(n) = denoise_steps
+        && !(1..=128).contains(&n)
+    {
+        return Err(err_invalid_config("denoise_steps must be in 1..=128"));
+    }
+    Ok((denoise_steps, parsed_solver))
+}
+
 /// Builds an effective [`SampleConfig`] from optional per-request overrides.
 pub fn override_sample_config(
     mut cfg: SampleConfig,
     denoise_steps: Option<u32>,
     solver: Option<WorldOdeSolver>,
 ) -> Result<SampleConfig> {
-    if let Some(s) = solver {
-        cfg.solver = parse_solver(s)?;
+    let (steps, parsed_solver) = validate_sample_overrides(denoise_steps, solver)?;
+    if let Some(s) = parsed_solver {
+        cfg.solver = s;
     }
-    if let Some(n) = denoise_steps {
-        if !(1..=128).contains(&n) {
-            return Err(err_invalid_config("denoise_steps must be in 1..=128"));
-        }
+    if let Some(n) = steps {
         cfg.num_steps = n as usize;
     }
     Ok(cfg)
@@ -830,7 +884,7 @@ pub fn decode_init_base64(png_base64: &str, target_size: [u32; 2]) -> Result<Ima
     Ok(resize_if_needed(Image { width, height, data: rgb.into_raw() }, target_size))
 }
 
-fn resize_if_needed(img: Image, target_size: [u32; 2]) -> Image {
+pub(crate) fn resize_if_needed(img: Image, target_size: [u32; 2]) -> Image {
     if [img.width, img.height] == target_size {
         img
     } else {

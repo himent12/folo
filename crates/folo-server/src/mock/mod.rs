@@ -69,6 +69,18 @@ pub struct MockStore {
     rl: rl::MockRl,
 }
 
+pub(super) fn check_mock_gpu_ord(n: u32) -> Result<()> {
+    if n != 0 {
+        return Err(Error::new(
+            StatusCode::NOT_FOUND,
+            "device_not_found",
+            format!("gpu:{n} does not exist (this mock server has only gpu:0)"),
+        )
+        .hint("use auto, cpu or gpu:0"));
+    }
+    Ok(())
+}
+
 /// Environment variable that picks the mock GPU's tensor-core state ([`MockTensorCores`]): `on`, `off`, or `none`.
 pub const ENV_MOCK_TENSOR_CORES: &str = "FOLO_MOCK_TENSOR_CORES";
 
@@ -261,14 +273,8 @@ impl MockStore {
         }
         if c.compute.is_none()
             && let Some(n) = gpu_ord
-            && n != 0
         {
-            return Err(Error::new(
-                StatusCode::NOT_FOUND,
-                "device_not_found",
-                format!("gpu:{n} does not exist (this mock server has only gpu:0)"),
-            )
-            .hint("use auto, cpu or gpu:0"));
+            check_mock_gpu_ord(n)?;
         }
         folo_vision::TrainConfig::from_api(c)
             .and_then(|v| {
@@ -548,26 +554,14 @@ impl Store for MockStore {
     fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run> {
         let (run, _) = self.run(id)?;
         if let Some((from, to, waiting)) = move_waiting(&mut self.queue.lock().unwrap(), id, mv) {
-            let (after, place) = (run.to_api(), format!("{} of {waiting}", to + 1));
-            let msg = match mv {
-                QueueMove::Start if after.status == RunStatus::Running => {
-                    "start requested: starting now".into()
-                }
-                QueueMove::Start => format!(
-                    "start requested: moved to the front ({place}); it starts when the active run ends"
-                ),
-                _ if from == to => format!("queue position unchanged ({place})"),
-                _ => format!("moved in the queue to position {place}"),
-            };
-            run.note(LogLevel::Info, msg);
+            let after = run.to_api();
+            run.note(
+                LogLevel::Info,
+                crate::runs::queue_move_log(mv, from, to, waiting, after.status != RunStatus::Running),
+            );
             return Ok(after);
         }
-        let what = match run.to_api().status {
-            RunStatus::Queued => "is not in the training queue".into(),
-            s => format!("is {}", serde_json::to_value(s).unwrap().as_str().unwrap_or("finished")),
-        };
-        Err(Error::conflict("run_not_queued", format!("run '{id}' {what}, not waiting in the queue"))
-            .hint("only runs waiting in the queue (with a queue_position) can be moved"))
+        Err(crate::runs::not_queued_err(id, run.to_api().status, "is not in the training queue"))
     }
     fn delete_run(&self, id: &str) -> Result<()> {
         let (run, _) = self.run(id)?;

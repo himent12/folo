@@ -51,12 +51,6 @@ impl EvalCache {
     pub(super) fn new(cap: usize) -> Self {
         Self { done: BoundedCache::new(cap), in_flight: HashMap::new() }
     }
-
-    fn remove_flight(&mut self, key: &(String, String), flight: &EvalFlight) {
-        if self.in_flight.get(key).is_some_and(|f| Arc::ptr_eq(f, flight)) {
-            self.in_flight.remove(key);
-        }
-    }
 }
 
 impl Models {
@@ -103,75 +97,35 @@ impl Models {
         key: &str,
         mut run: impl FnMut() -> Result<ModelEval>,
     ) -> Result<ModelEval> {
-        let fkey = (model_id.to_string(), key.to_string());
-        loop {
-            let role = {
-                let mut cache = lock_m(&self.evals);
-                if let Some((k, e)) = cache.done.get(model_id)
-                    && k == key
+        let disk = self.data_dir.join("cache").join("eval").join(format!("{model_id}.json"));
+        crate::util::single_flight(
+            &self.evals,
+            (model_id.to_string(), key.to_string()),
+            |cache, (mid, k)| cache.done.get(mid).filter(|(ck, _)| ck == k).map(|(_, e)| Ok(e.clone())),
+            |cache| &mut cache.in_flight,
+            || {
+                if let Some(c) =
+                    std::fs::read(&disk).ok().and_then(|b| serde_json::from_slice::<CachedEval>(&b).ok())
+                    && c.key == key
                 {
-                    return Ok(e.clone());
-                }
-                if let Some(existing) = cache.in_flight.get(&fkey).cloned() {
-                    Err(existing)
+                    Ok(c.eval)
                 } else {
-                    let created = Flight::new();
-                    cache.in_flight.insert(fkey.clone(), created.clone());
-                    Ok(created)
-                }
-            };
-            match role {
-                Err(existing) => {
-                    if let Some(res) = existing.wait() {
-                        return res;
-                    }
-                }
-                Ok(mine) => {
-                    struct Cleanup<'a> {
-                        evals: &'a Mutex<EvalCache>,
-                        key: (String, String),
-                        flight: EvalFlight,
-                        done: bool,
-                    }
-                    impl Drop for Cleanup<'_> {
-                        fn drop(&mut self) {
-                            if !self.done {
-                                lock_m(self.evals).remove_flight(&self.key, &self.flight);
-                                self.flight.abort();
-                            }
+                    run().inspect(|eval| {
+                        let bytes =
+                            serde_json::to_vec(&CachedEval { key: key.to_string(), eval: eval.clone() })
+                                .expect("evals serialize");
+                        if let Err(e) = write_atomic(&disk, &bytes) {
+                            tracing::warn!("caching {}: {e}", disk.display());
                         }
-                    }
-                    let mut guard =
-                        Cleanup { evals: &self.evals, key: fkey.clone(), flight: mine.clone(), done: false };
-                    let disk = self.data_dir.join("cache").join("eval").join(format!("{model_id}.json"));
-                    let outcome = if let Some(c) =
-                        std::fs::read(&disk).ok().and_then(|b| serde_json::from_slice::<CachedEval>(&b).ok())
-                        && c.key == key
-                    {
-                        Ok(c.eval)
-                    } else {
-                        run().inspect(|eval| {
-                            let bytes =
-                                serde_json::to_vec(&CachedEval { key: key.to_string(), eval: eval.clone() })
-                                    .expect("evals serialize");
-                            if let Err(e) = write_atomic(&disk, &bytes) {
-                                tracing::warn!("caching {}: {e}", disk.display());
-                            }
-                        })
-                    };
-                    {
-                        let mut cache = lock_m(&self.evals);
-                        cache.remove_flight(&fkey, &mine);
-                        if let Ok(eval) = &outcome {
-                            cache.done.insert(model_id.to_string(), (key.to_string(), eval.clone()));
-                        }
-                    }
-                    mine.finish(outcome.clone());
-                    guard.done = true;
-                    return outcome;
+                    })
                 }
-            }
-        }
+            },
+            |cache, (mid, k), outcome, _| {
+                if let Ok(eval) = outcome {
+                    cache.done.insert(mid.clone(), (k.clone(), eval.clone()));
+                }
+            },
+        )
     }
 }
 
@@ -450,40 +404,8 @@ impl folo_data::Dataset for HashedDataset {
     }
 }
 
-fn compute_diagnostics(
-    part: &folo_data::FileDataset,
-    root: &Path,
-    detections: &[(usize, Vec<folo_vision::Detection>)],
-    cfg: ValDiagConfig,
-) -> ValDiagnostics {
-    let entries = part.entries();
-    let diags: Vec<ImageDiagnostics> = detections
-        .iter()
-        .filter_map(|(img_idx, preds)| {
-            let entry = entries.get(*img_idx)?;
-            let (w, h) = entry.size.or_else(|| folo_data::probe_size(&entry.image).ok()).unwrap_or((1, 1));
-            let (fw, fh) = (w as f32, h as f32);
-            let truths: Vec<Truth> = entry
-                .boxes
-                .iter()
-                .map(|b| {
-                    let (cx, cy, hw, hh) = (b.cx * fw, b.cy * fh, b.w * fw * 0.5, b.h * fh * 0.5);
-                    Truth { bbox: Xyxy::new(cx - hw, cy - hh, cx + hw, cy + hh), class: b.class }
-                })
-                .collect();
-            let id = folo_data::paths::relative_to(&entry.image, root);
-            Some(diagnose_image(
-                *img_idx as u64,
-                Some(id),
-                preds,
-                &truths,
-                cfg.conf,
-                cfg.tp_iou,
-                cfg.bg_iou,
-                false,
-            ))
-        })
-        .collect();
+/// Aggregates per-image diagnostics into a [`ValDiagnostics`] summary and worst-image list.
+pub(crate) fn summarize_diagnostics(diags: Vec<ImageDiagnostics>, cfg: ValDiagConfig) -> ValDiagnostics {
     let mut s = ValDiagnosticsSummary {
         num_truths: 0,
         num_preds: 0,
@@ -527,6 +449,43 @@ fn compute_diagnostics(
         summary: s,
         worst_images: worst_images(&diags, cfg.worst).into_iter().cloned().collect(),
     }
+}
+
+fn compute_diagnostics(
+    part: &folo_data::FileDataset,
+    root: &Path,
+    detections: &[(usize, Vec<folo_vision::Detection>)],
+    cfg: ValDiagConfig,
+) -> ValDiagnostics {
+    let entries = part.entries();
+    let diags: Vec<ImageDiagnostics> = detections
+        .iter()
+        .filter_map(|(img_idx, preds)| {
+            let entry = entries.get(*img_idx)?;
+            let (w, h) = entry.size.or_else(|| folo_data::probe_size(&entry.image).ok()).unwrap_or((1, 1));
+            let (fw, fh) = (w as f32, h as f32);
+            let truths: Vec<Truth> = entry
+                .boxes
+                .iter()
+                .map(|b| {
+                    let (cx, cy, hw, hh) = (b.cx * fw, b.cy * fh, b.w * fw * 0.5, b.h * fh * 0.5);
+                    Truth { bbox: Xyxy::new(cx - hw, cy - hh, cx + hw, cy + hh), class: b.class }
+                })
+                .collect();
+            let id = folo_data::paths::relative_to(&entry.image, root);
+            Some(diagnose_image(
+                *img_idx as u64,
+                Some(id),
+                preds,
+                &truths,
+                cfg.conf,
+                cfg.tp_iou,
+                cfg.bg_iou,
+                false,
+            ))
+        })
+        .collect();
+    summarize_diagnostics(diags, cfg)
 }
 
 /// Converts a `folo_vision::EvalReport` into the `/eval` API response shape.

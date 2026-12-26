@@ -8,9 +8,8 @@ use folo_client::{Client, encode};
 use folo_cloud::InstanceState;
 
 use crate::cloud::state::Outcome;
-use crate::util::{rfc3339, unix_now};
 
-use super::{ATTEMPTS, COST_EVERY, Exec, Halt, failed};
+use super::{ATTEMPTS, COST_EVERY, Exec, Halt, failed, track_worker_unreachable};
 
 impl Exec {
     pub(super) fn train(&mut self, client: &Client) -> std::result::Result<Outcome, Halt> {
@@ -141,28 +140,22 @@ impl Exec {
                     return Err(self.preempt_or_lost(stop_requested_at.is_none(), msg.into(), msg.into()));
                 }
                 Err(e) => {
-                    if unreachable.is_none() {
-                        let now = rfc3339(unix_now());
-                        self.entry.update_cloud(|c| {
-                            c.unanswered_since.get_or_insert(now);
-                        });
-                        self.warn(format!(
-                            "the worker did not answer ({e}); the run goes on there, asking again"
-                        ));
-                    }
-                    let since = *unreachable.get_or_insert_with(Instant::now);
-                    wait = (wait * 2).min(t.poll_max);
-                    let lost = match self.instance_state() {
-                        Some(state) => {
-                            if state.is_lost() {
-                                gone.get_or_insert_with(Instant::now);
-                            } else {
-                                gone = None;
-                            }
-                            gone.is_some_and(|g| g.elapsed() >= t.lost_grace)
-                        }
-                        None => self.private.instance_id.is_none() && since.elapsed() >= t.lost_grace,
-                    };
+                    let lost = track_worker_unreachable(
+                        &self.core,
+                        &self.c,
+                        self.private.instance_id.as_deref(),
+                        &mut unreachable,
+                        &mut gone,
+                        &mut wait,
+                        |now_ts| {
+                            self.entry.update_cloud(|c| {
+                                c.unanswered_since.get_or_insert(now_ts);
+                            });
+                            self.warn(format!(
+                                "the worker did not answer ({e}); the run goes on there, asking again"
+                            ));
+                        },
+                    );
                     if lost {
                         let base = format!("the worker stopped answering ({e}) and its instance is gone");
                         return Err(self.preempt_or_lost(

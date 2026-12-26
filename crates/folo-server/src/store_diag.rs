@@ -267,6 +267,41 @@ impl InferenceSpec {
     }
 }
 
+/// Multi-view inference mode implied by `options`.
+pub(crate) fn multi_view_mode(options: &PredictOptions) -> MultiViewMode {
+    if options.tile.is_some() {
+        MultiViewMode::Tile
+    } else if options.tta.is_some() {
+        MultiViewMode::Tta
+    } else {
+        MultiViewMode::SinglePass
+    }
+}
+
+/// Clamps tile/TTA `max_det` overrides against `resolved_max_det` and returns the effective `max_det`.
+pub(crate) fn clamp_predict_max_det(options: &mut PredictOptions, resolved_max_det: usize) -> usize {
+    if let Some(tile) = &mut options.tile {
+        tile.max_det = tile.max_det.min(resolved_max_det);
+        return tile.max_det;
+    }
+    if let Some(tta) = &mut options.tta {
+        let cap = tta.max_det.map_or(resolved_max_det, |n| n.min(resolved_max_det));
+        tta.max_det = Some(cap);
+        return cap;
+    }
+    resolved_max_det
+}
+
+/// Runs model-independent validation shared by real and mock `predict_with_spec`.
+pub(crate) fn prevalidate_predict(input: &crate::store::PredictInput, spec: &InferenceSpec) -> Result<()> {
+    check_predict_options(&input.options)?;
+    check_inference_spec(spec, &input.options)?;
+    if let Some(map) = &input.per_class_conf {
+        check_per_class_conf(map, None)?;
+    }
+    Ok(())
+}
+
 /// Parses a string or JSON object form of [`NmsKind`] for HTTP multipart and MCP inputs.
 pub fn parse_nms_kind_str(s: &str) -> Result<NmsKind> {
     let trimmed = s.trim();

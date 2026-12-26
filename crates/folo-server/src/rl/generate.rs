@@ -2,13 +2,13 @@
 //! (`POST /api/rl/envs/generate`) using Claude Code, Codex, and Antigravity CLIs.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use folo_api::{
-    GenerateRlEnvsRequest, GenerateRlEnvsResponse, LabelUsage, OmniPlanObjective, RlBaseModel,
-    RlBaseModelKind, RlEnv, RlEnvDifficulty, RlEnvGenerator, RlEnvSource,
+    GenerateRlEnvsRequest, GenerateRlEnvsResponse, OmniPlanObjective, RlBaseModel, RlBaseModelKind, RlEnv,
+    RlEnvDifficulty, RlEnvGenerator, RlEnvSource,
 };
 use folo_data::world::env::procedural::{
     MAX_PROCEDURAL_DIM, MAX_PROCEDURAL_ENTITIES, MAX_PROCEDURAL_STEPS, MAX_PROCEDURAL_WALLS,
@@ -22,8 +22,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::label::agent::{AgentRequest, BatchError, ask, failure_hint};
-use crate::label::{ScratchDir, check_model, check_text};
+use crate::label::{TimedAsk, ask_once_timed, check_text, resolve_agent};
 use crate::store::Store;
 use crate::util::{rfc3339, unix_now};
 
@@ -452,14 +451,6 @@ fn normalize_spec(
     }
 }
 
-fn agent_failed(message: impl Into<String>, hint: Option<String>) -> Error {
-    Error::new(StatusCode::BAD_GATEWAY, "agent_failed", message).hint(
-        hint.unwrap_or_else(|| {
-            "the agent's CLI answered with this; try again, or another model or agent".into()
-        }),
-    )
-}
-
 /// Resolves the target resolution for environment generation based on request override and base model.
 pub(crate) fn resolve_target_resolution(
     override_res: Option<[u32; 2]>,
@@ -503,6 +494,56 @@ pub(crate) fn resolve_target_action_space(
     })
 }
 
+pub(crate) fn check_generate_request(count: u32, goal: &str) -> Result<String> {
+    if !(MIN_ENV_COUNT..=MAX_ENV_COUNT).contains(&count) {
+        return Err(err_invalid_body(format!(
+            "count must be in {MIN_ENV_COUNT}..={MAX_ENV_COUNT}, got {count}"
+        )));
+    }
+    check_text("goal", goal, MAX_GOAL_CHARS)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_agent_rl_env(
+    id: String,
+    name: String,
+    description: String,
+    difficulty: RlEnvDifficulty,
+    base: &folo_api::RlBaseModel,
+    rationale: Option<String>,
+    goal: Option<String>,
+    generator: RlEnvGenerator,
+    spec: &ProceduralEnvSpec,
+    classes: Vec<String>,
+    objectives: Vec<folo_api::OmniPlanObjective>,
+    created: String,
+) -> Result<RlEnv> {
+    let spec_json = serde_json::to_value(spec)
+        .map_err(|e| Error::internal(format!("serializing ProceduralEnvSpec: {e}")))?;
+    let preview_url = if id.is_empty() { String::new() } else { format!("/api/rl/envs/{id}/preview") };
+    Ok(RlEnv {
+        id,
+        name,
+        description,
+        source: RlEnvSource::Agent,
+        difficulty,
+        base_model_id: Some(base.id.clone()),
+        base_model_kind: Some(base.kind),
+        rationale,
+        goal,
+        generated_by: Some(generator),
+        resolution: spec.resolution,
+        fps: spec.fps,
+        max_steps: spec.max_steps,
+        action_space: from_data_action_space(&spec.action_space),
+        classes,
+        objectives,
+        spec: Some(spec_json),
+        preview_url,
+        created,
+    })
+}
+
 /// `POST /api/rl/envs/generate`: asks a coding agent CLI to design procedural RL environments for a base model.
 pub(crate) fn generate_envs(
     store: &dyn Store,
@@ -513,30 +554,14 @@ pub(crate) fn generate_envs(
     tmp_dir: &Path,
     req: GenerateRlEnvsRequest,
 ) -> Result<GenerateRlEnvsResponse> {
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-
-    if !(MIN_ENV_COUNT..=MAX_ENV_COUNT).contains(&req.count) {
-        return Err(err_invalid_body(format!(
-            "count must be in {MIN_ENV_COUNT}..={MAX_ENV_COUNT}, got {}",
-            req.count
-        )));
-    }
-    let goal = check_text("goal", &req.goal, MAX_GOAL_CHARS)?;
-    let model = check_model(req.model.as_deref())?;
+    let goal = check_generate_request(req.count, &req.goal)?;
+    let _ = crate::label::check_model(req.model.as_deref())?;
     let fast = req.fast.unwrap_or(false);
-
     let resolved_base = base_models.resolve(store, policies, &req.base_model_id)?;
     let target_res = resolve_target_resolution(req.resolution, &resolved_base.model)?;
     let target_space = resolve_target_action_space(req.action_space.as_ref(), &resolved_base.model)?;
-
-    let labeler = store.labeler()?;
-    let (agent, backoff) = (labeler.agent(req.agent)?, labeler.transient_backoff());
-    if fast {
-        agent
-            .check_fast(model.as_deref())
-            .map_err(|why| err_invalid_body(format!("{why}: send \"fast\": false")))?;
-    }
-    let (model, effort) = agent.resolve_request(model, req.effort).map_err(err_invalid_body)?;
+    let (agent, backoff, model, effort) =
+        resolve_agent(store, req.agent, req.model.as_deref(), req.effort, fast, err_invalid_body)?;
 
     let jpegs = collect_sample_jpegs(store, &resolved_base, agent.image_side());
     let prompt = user_prompt(
@@ -549,29 +574,10 @@ pub(crate) fn generate_envs(
         jpegs.len(),
     );
     let schema = reply_schema();
-    let scratch_path = tmp_dir.join(format!("gen-{}", CALLS.fetch_add(1, Ordering::Relaxed)));
-    let scratch = ScratchDir::create(scratch_path.clone())
-        .map_err(|e| Error::io(format!("creating {}: {e}", scratch_path.display())))?;
-
-    let (cancel, timed_out) = (AtomicBool::new(false), AtomicBool::new(false));
-    let agent_name = req.agent.display_name();
-    let (rationale, parsed, usage) = std::thread::scope(|s| {
-        let (done, wait) = std::sync::mpsc::channel::<()>();
-        let (cancel, timed_out) = (&cancel, &timed_out);
-        s.spawn(move || {
-            let deadline = Instant::now() + GENERATE_TIMEOUT;
-            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                wait.recv_timeout(Duration::from_millis(200))
-            {
-                let late = Instant::now() >= deadline;
-                if late || closing.load(Ordering::SeqCst) {
-                    timed_out.store(late, Ordering::SeqCst);
-                    cancel.store(true, Ordering::SeqCst);
-                    return;
-                }
-            }
-        });
-        let request = AgentRequest {
+    let ((rationale, parsed), usage) = ask_once_timed(
+        &TimedAsk {
+            agent: &*agent,
+            backoff,
             system: SYSTEM,
             prompt: &prompt,
             images: &jpegs,
@@ -579,72 +585,37 @@ pub(crate) fn generate_envs(
             model: model.as_deref(),
             effort,
             fast,
-            scratch: &scratch.0,
-            cancel,
-        };
-        let mut usage = LabelUsage::default();
-        let read = |text: &str| {
-            parse_generated_envs(text, target_res, &target_space, &resolved_base.model.classes, req.count)
-        };
-        let answer = match ask(&*agent, &request, backoff, &mut usage, read, |_| {}) {
-            Ok((rationale, parsed)) => Ok((rationale, parsed, usage)),
-            Err(BatchError::Cancelled | BatchError::Timeout) => {
-                if closing.load(Ordering::SeqCst) && !timed_out.load(Ordering::SeqCst) {
-                    Err(Error::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "shutting_down",
-                        "the server is shutting down",
-                    ))
-                } else {
-                    Err(agent_failed(
-                        format!("{agent_name} did not answer within {} s", GENERATE_TIMEOUT.as_secs()),
-                        None,
-                    ))
-                }
-            }
-            Err(BatchError::Unreadable(why)) => Err(agent_failed(
-                format!(
-                    "{agent_name}'s answer did not yield valid RL environments, also when asked once more: {why}"
-                ),
-                Some("try again, or another model or agent".into()),
-            )),
-            Err(BatchError::Failed(f) | BatchError::Transient(f)) => {
-                Err(agent_failed(f.shown(), failure_hint(&*agent, &f)))
-            }
-            Err(BatchError::Unavailable(m)) => Err(agent_failed(m.clone(), agent.hint(&m))),
-        };
-        drop(done);
-        answer
-    })?;
+            scratch_parent: tmp_dir,
+            scratch_prefix: "gen",
+            timeout: GENERATE_TIMEOUT,
+            closing,
+            unreadable_what: "did not yield valid RL environments",
+            unreadable_hint: "try again, or another model or agent",
+        },
+        |p, e| Error::io(format!("creating {}: {e}", p.display())),
+        || Error::new(StatusCode::SERVICE_UNAVAILABLE, "shutting_down", "the server is shutting down"),
+        |text| parse_generated_envs(text, target_res, &target_space, &resolved_base.model.classes, req.count),
+    )?;
 
     let generator = RlEnvGenerator { agent: req.agent, model, effort: Some(effort) };
     let created = rfc3339(unix_now());
     let goal_opt = (!goal.trim().is_empty()).then(|| goal.trim().to_string());
     let mut saved_envs = Vec::with_capacity(parsed.len());
     for item in parsed {
-        let spec_json = serde_json::to_value(&item.spec)
-            .map_err(|e| Error::internal(format!("serializing ProceduralEnvSpec: {e}")))?;
-        let record = RlEnv {
-            id: String::new(),
-            name: item.name,
-            description: item.description,
-            source: RlEnvSource::Agent,
-            difficulty: item.difficulty,
-            base_model_id: Some(resolved_base.model.id.clone()),
-            base_model_kind: Some(resolved_base.model.kind),
-            rationale: item.rationale,
-            goal: goal_opt.clone(),
-            generated_by: Some(generator.clone()),
-            resolution: item.spec.resolution,
-            fps: item.spec.fps,
-            max_steps: item.spec.max_steps,
-            action_space: from_data_action_space(&item.spec.action_space),
-            classes: item.classes,
-            objectives: item.objectives,
-            spec: Some(spec_json),
-            preview_url: String::new(),
-            created: created.clone(),
-        };
+        let record = build_agent_rl_env(
+            String::new(),
+            item.name,
+            item.description,
+            item.difficulty,
+            &resolved_base.model,
+            item.rationale,
+            goal_opt.clone(),
+            generator.clone(),
+            &item.spec,
+            item.classes,
+            item.objectives,
+            created.clone(),
+        )?;
         saved_envs.push(envs.save_generated(record)?);
     }
 
@@ -656,26 +627,7 @@ mod tests {
     use super::*;
 
     fn check_strict(v: &Value) {
-        if v["type"] == "object" {
-            assert_eq!(v["additionalProperties"], false, "{v}");
-            let props: Vec<&String> =
-                v["properties"].as_object().expect("object must have properties").keys().collect();
-            let req: Vec<&str> = v["required"]
-                .as_array()
-                .expect("object must have required")
-                .iter()
-                .map(|r| r.as_str().unwrap())
-                .collect();
-            assert_eq!(props, req, "{v}");
-            v["properties"].as_object().unwrap().values().for_each(check_strict);
-        } else if v["type"] == "array" {
-            check_strict(&v["items"]);
-        }
-        for key in ["anyOf", "oneOf", "allOf"] {
-            if let Some(arr) = v.get(key).and_then(Value::as_array) {
-                arr.iter().for_each(check_strict);
-            }
-        }
+        crate::util::assert_openai_strict_schema(v);
     }
 
     #[test]

@@ -10,30 +10,26 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use folo_api::{
-    CloudInstanceStatus, CloudOffer, CloudPhase, FEATURE_WORLD_MODELS, LogLevel, RunStatus, StatusEvent,
-    TransferProgress, WorldEvent, WorldRun, WorldRunMetrics, WorldSample,
+    CloudOffer, CloudPhase, FEATURE_WORLD_MODELS, LogLevel, RunStatus, StatusEvent, TransferProgress,
+    WorldEvent, WorldRun, WorldRunMetrics, WorldSample,
 };
 use folo_client::Client;
 use folo_client::sse::SseEnd;
 use folo_client::transfer::{self, Control, TransferError};
-use folo_cloud::LaunchSpec;
 use folo_data::world::{LoadedWorldDataset, WorldDataset as _, pack_world, packed_world_len};
 
 use super::executor::{
-    GoneSince, LaunchError, disk_for, ended_in, format_hours, is_instance_ended, launch_with_find_recovery,
-    lookup_instance_state, mark_instance_running, poll_worker_ready, run_limit, size, sum_instance_costs,
-    terminate_and_log, wait_instance_running, worker_run_name,
+    CloudHost, Endpoint, boot_worker, disk_for, ended_in, format_hours, is_instance_ended,
+    mark_instance_running, provision_instance, publish_staged, run_limit, should_emit_progress, size,
+    start_dedup_run, sum_instance_costs, terminate_and_log, track_worker_unreachable, worker_run_name,
 };
-use super::files::{self, RunLock};
+use super::files::RunLock;
 use super::state::Outcome;
 use super::{Connected, Core, worker};
-use crate::util::{fnv1a, rfc3339, unix_now};
+use crate::util::{dir_content_digest, rfc3339, unix_now};
 use crate::world::runs::{WorldRunEntry, is_valid_sample_id, world_run_model_id};
 
-const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 const COST_EVERY: Duration = Duration::from_secs(60);
-const ATTEMPTS: u32 = 5;
-const GONE_POLLS: u32 = 10;
 
 pub(crate) struct WorldJob {
     pub entry: Arc<WorldRunEntry>,
@@ -64,11 +60,6 @@ enum WorldHalt {
 
 fn failed(code: &str, message: impl Into<String>) -> WorldHalt {
     WorldHalt::Failed(Outcome::failed(code, message))
-}
-
-enum Endpoint {
-    Fixed(folo_cloud::Endpoint),
-    Instance(String),
 }
 
 struct MirrorEnd {
@@ -167,9 +158,8 @@ impl WorldExec {
     }
 
     fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) {
-        if shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || p.done_bytes >= total {
+        if should_emit_progress(shown, p.done_bytes, total) {
             self.entry.update_cloud(|c| c.progress = Some(p));
-            *shown = Some(Instant::now());
         }
     }
 
@@ -260,155 +250,74 @@ impl WorldExec {
     }
 
     fn provision(&mut self, release: &mut WorldRelease) -> std::result::Result<Endpoint, WorldHalt> {
-        let values = self.c.connection.values();
-        if let Some(e) = self.c.provider.fixed_endpoint(&values) {
-            return Ok(Endpoint::Fixed(e));
-        }
-        let (info, offer) = (self.c.provider.info(), self.offer());
         let compute = self.entry.run().config.compute.expect("cloud world run has compute");
-        let len = packed_world_len(&self.dataset)
-            .map_err(|e| failed("data_error", format!("measuring world dataset: {e}")))?;
-        let disk_gb = compute.disk_gb.unwrap_or_else(|| disk_for(len));
-        self.interrupted()?;
-        self.info(format!("launching {} at {} ({disk_gb} GB disk)", offer.gpu, info.name));
-        let token = files::random_hex(32).map_err(|e| failed("internal", e.to_string()))?;
-        self.arm_deadline();
-        let remaining = self.limit();
-        let api_err = |e: crate::error::Error| failed(&e.body.code, e.body.message);
-        let record = self
-            .core
-            .ledger
-            .create(
-                &self.c.connection.id,
-                &info.id,
-                self.entry.id(),
-                &offer,
-                self.deadline.map(rfc3339),
-                Some(remaining),
-            )
-            .map_err(api_err)?;
-        if let Err(e) = self.core.connected(&self.c.connection.id) {
-            self.core.ledger.remove(&record.id);
-            return Err(api_err(e));
-        }
-        release.arm(&record.id);
-        (self.instance_id, self.token) = (Some(record.id.clone()), Some(token.clone()));
-        self.entry.update_cloud(|c| c.instance_id = Some(record.id.clone()));
-        let spec = LaunchSpec {
-            name: record.name.clone(),
-            offer_id: offer.id.clone(),
-            disk_gb,
-            token,
-            lifetime_s: remaining.as_secs().max(1),
-            worker_base_url: folo_cloud::worker_base_url(&values, env!("CARGO_PKG_VERSION")),
-        };
-        let provider_ref = match launch_with_find_recovery(&self.c, &values, &spec, |m| self.warn(m)) {
-            Ok(r) => r,
-            Err(LaunchError::Unavailable(e)) => return Err(failed(e.code(), e.message)),
-            Err(LaunchError::Rejected(e)) => {
-                self.core.ledger.remove(&record.id);
-                release.disarm();
-                self.instance_id = None;
-                self.entry.update_cloud(|c| c.instance_id = None);
-                return Err(failed(e.code(), e.message));
-            }
-        };
-        let record = self
-            .core
-            .ledger
-            .update(&record.id, |i| {
-                i.provider_ref = Some(provider_ref.clone());
-                if i.status == CloudInstanceStatus::Launching {
-                    i.status = CloudInstanceStatus::Starting;
+        provision_instance(
+            self,
+            |exec| {
+                let len = packed_world_len(&exec.dataset)
+                    .map_err(|e| failed("data_error", format!("measuring world dataset: {e}")))?;
+                Ok(compute.disk_gb.unwrap_or_else(|| disk_for(len)))
+            },
+            false,
+            |exec, armed| {
+                if let Some((record_id, token)) = armed {
+                    release.arm(record_id);
+                    (exec.instance_id, exec.token) = (Some(record_id.to_string()), Some(token.to_string()));
+                    exec.entry.update_cloud(|c| c.instance_id = Some(record_id.to_string()));
+                } else {
+                    release.disarm();
+                    exec.instance_id = None;
+                    exec.entry.update_cloud(|c| c.instance_id = None);
                 }
-            })
-            .map_err(api_err)?;
-        if !matches!(record.status, CloudInstanceStatus::Starting) {
-            let _ = self
-                .core
-                .ledger
-                .update(&record.id, |i| (i.status, i.ended) = (CloudInstanceStatus::Terminating, None));
-            return Err(failed(
-                "cloud_instance_lost",
-                "the instance was terminated by hand before the world run started",
-            ));
-        }
-        self.interrupted()?;
-        Ok(Endpoint::Instance(provider_ref))
+            },
+            |exec, values, spec| exec.c.provider.launch(values, spec),
+            |_, _| {
+                failed(
+                    "cloud_instance_lost",
+                    "the instance was terminated by hand before the world run started",
+                )
+            },
+        )
     }
 
     fn boot(&mut self, endpoint: Endpoint) -> std::result::Result<Client, WorldHalt> {
-        let provisioned = matches!(endpoint, Endpoint::Instance(_));
-        let timeout =
-            if provisioned { self.core.tuning.boot_timeout } else { self.core.tuning.remote_boot_timeout };
-        let boot_failed = |m: String| failed("cloud_boot_failed", m);
-        let (t0, values, believe_after) =
-            (Instant::now(), self.c.connection.values(), self.core.tuning.poll * GONE_POLLS);
-        let mut gone = GoneSince::default();
-        let (url, tls_ca_pem, token, instance) = match endpoint {
-            Endpoint::Fixed(e) => {
-                self.phase(CloudPhase::Booting, format!("connecting to the FOLO server at {}", e.url));
-                self.arm_deadline();
-                (e.url, None, e.token, None)
-            }
-            Endpoint::Instance(r) => {
-                self.phase(CloudPhase::Booting, "waiting for the instance to start");
-                let (url, tls_ca_pem) = wait_instance_running(
-                    &self.c,
-                    &values,
-                    &r,
-                    t0,
-                    timeout,
-                    self.core.tuning.poll,
-                    believe_after,
-                    &mut gone,
-                    || self.interrupted(),
-                    |d| self.wait(d),
-                    boot_failed,
-                    || "the instance did not start before the boot timeout".into(),
-                )?;
-                self.info(format!("the instance runs; waiting for its worker at {url}"));
-                (url, tls_ca_pem, self.token.clone().unwrap_or_default(), Some(r))
-            }
+        let timeout = if matches!(endpoint, Endpoint::Instance(_)) {
+            self.core.tuning.boot_timeout
+        } else {
+            self.core.tuning.remote_boot_timeout
         };
-        let client =
-            worker::client(&url, &token, !provisioned, tls_ca_pem.as_deref()).map_err(boot_failed)?;
-        let (health, system) = poll_worker_ready(
-            &client,
-            &url,
-            &self.c,
-            &values,
-            instance.as_deref(),
-            t0,
+        let boot_failed = |m: String| failed("cloud_boot_failed", m);
+        let booted = boot_worker(
+            self,
+            endpoint,
             timeout,
-            self.core.tuning.poll,
-            believe_after,
-            &mut gone,
-            || self.interrupted(),
-            |d| self.wait(d),
-            boot_failed,
-            |e| format!("the worker at {url} did not answer in time ({e})"),
-            || "the instance stopped before its worker answered".into(),
+            |url| format!("the instance runs; waiting for its worker at {url}"),
+            || "the instance did not start before the boot timeout".into(),
+            |url, e| format!("the worker at {url} did not answer in time ({e})"),
+            |_, _| "the instance stopped before its worker answered".into(),
         )?;
         worker::check(
-            &system,
-            &health.version,
-            provisioned && self.core.tuning.require_gpu,
+            &booted.system,
+            &booted.health.version,
+            booted.provisioned && self.core.tuning.require_gpu,
             self.entry.run().config.amp,
             false,
             false,
         )
         .map_err(boot_failed)?;
-        if !system.features.iter().any(|f| f == FEATURE_WORLD_MODELS) {
+        if !booted.system.features.iter().any(|f| f == FEATURE_WORLD_MODELS) {
             return Err(boot_failed(format!(
                 "the worker runs FOLO {}, which does not advertise `{FEATURE_WORLD_MODELS}`",
-                health.version
+                booted.health.version
             )));
         }
         mark_instance_running(&self.core, self.instance_id.as_deref());
-        let device = system.capabilities.map_or_else(|| "its default device".into(), |c| c.device);
-        self.info(format!("the worker answers: FOLO {} training world models on {device}", health.version));
-        Ok(client)
+        let device = booted.system.capabilities.map_or_else(|| "its default device".into(), |c| c.device);
+        self.info(format!(
+            "the worker answers: FOLO {} training world models on {device}",
+            booted.health.version
+        ));
+        Ok(booted.client)
     }
 
     fn sync(&self, client: &Client) -> std::result::Result<String, WorldHalt> {
@@ -463,51 +372,20 @@ impl WorldExec {
         (cfg.compute, cfg.device, cfg.dataset_id, cfg.name) =
             (None, "auto".into(), remote_dataset_id, name.clone());
 
-        self.interrupted()?;
-        let earlier: Vec<String> = self
-            .retry_worker("listing worker world runs", || client.list_world_runs(), || Ok(None))?
-            .runs
-            .into_iter()
-            .filter(|r| r.name == name)
-            .map(|r| r.id)
-            .collect();
-        let created = self.retry_worker(
+        let created = start_dedup_run(
+            self,
+            &name,
+            "listing worker world runs",
             "starting the world run on the worker",
+            |msg| failed("cloud_sync_failed", msg),
+            || client.list_world_runs().map(|l| l.runs),
             || client.create_world_run(&cfg),
-            || {
-                let list = client.list_world_runs().map_err(|e| failed(e.code(), e.to_string()))?;
-                Ok(list.runs.into_iter().find(|r| r.name == name && !earlier.contains(&r.id)))
-            },
+            |r| &r.id,
+            |r| &r.name,
         )?;
         self.phase(CloudPhase::Training, format!("the worker took the world run as {}", created.id));
         self.entry.mark_running(Some(created.device.clone()), created.steps_per_epoch);
         Ok(created.id)
-    }
-
-    fn retry_worker<T>(
-        &self,
-        what: &str,
-        mut call: impl FnMut() -> folo_client::Result<T>,
-        mut recover: impl FnMut() -> std::result::Result<Option<T>, WorldHalt>,
-    ) -> std::result::Result<T, WorldHalt> {
-        let mut attempt = 1;
-        loop {
-            self.interrupted()?;
-            match call() {
-                Ok(v) => return Ok(v),
-                Err(e) if e.is_transient() => {
-                    if let Some(v) = recover()? {
-                        return Ok(v);
-                    }
-                    if attempt >= ATTEMPTS {
-                        return Err(failed("cloud_sync_failed", format!("{what}: {e}")));
-                    }
-                    attempt += 1;
-                    self.wait(self.core.tuning.poll)?;
-                }
-                Err(e) => return Err(failed(e.code(), format!("{what}: {e}"))),
-            }
-        }
     }
 
     fn stop_remote_on_halt(&self, client: &Client, remote_id: &str) {
@@ -676,28 +554,22 @@ impl WorldExec {
                         "the worker no longer has the world run (its server restarted or was replaced)",
                     ));
                 }
-                if unreachable.is_none() {
-                    let now_ts = rfc3339(unix_now());
-                    self.entry.update_cloud(|c| {
-                        c.unanswered_since.get_or_insert(now_ts);
-                    });
-                    self.warn(format!(
-                        "the worker did not answer ({e}); the world run goes on there, retrying"
-                    ));
-                }
-                let since = *unreachable.get_or_insert_with(Instant::now);
-                wait = (wait * 2).min(t.poll_max);
-                let lost = match lookup_instance_state(&self.core, &self.c, self.instance_id.as_deref()) {
-                    Some(state) => {
-                        if state.is_lost() {
-                            gone.get_or_insert_with(Instant::now);
-                        } else {
-                            gone = None;
-                        }
-                        gone.is_some_and(|g| g.elapsed() >= t.lost_grace)
-                    }
-                    None => self.instance_id.is_none() && since.elapsed() >= t.lost_grace,
-                };
+                let lost = track_worker_unreachable(
+                    &self.core,
+                    &self.c,
+                    self.instance_id.as_deref(),
+                    &mut unreachable,
+                    &mut gone,
+                    &mut wait,
+                    |now_ts| {
+                        self.entry.update_cloud(|c| {
+                            c.unanswered_since.get_or_insert(now_ts);
+                        });
+                        self.warn(format!(
+                            "the worker did not answer ({e}); the world run goes on there, retrying"
+                        ));
+                    },
+                );
                 if lost {
                     return Err(failed(
                         "cloud_instance_lost",
@@ -764,16 +636,9 @@ impl WorldExec {
                     Control { progress: &mut progress, stop: &stop, backoff: transfer::FIRST_BACKOFF };
                 match client.download_world_model_weights(&remote_mid, &staged, &mut ctl) {
                     Ok(_) => {
-                        let placed = folo_nn::io::rename_over_observed(
-                            &staged,
-                            &dest,
-                            folo_nn::io::RenameRetry::DEFAULT,
-                            &mut || {},
-                        );
-                        if let Err(e) = placed {
-                            let _ = std::fs::remove_file(&staged);
-                            return Err(failed("cloud_sync_failed", format!("placing weights/{file}: {e}")));
-                        }
+                        publish_staged(&staged, &dest, &mut || {}).map_err(|e| {
+                            failed("cloud_sync_failed", format!("placing weights/{file}: {e}"))
+                        })?;
                         copied_any = true;
                         self.info(format!("copied weights/{file}"));
                     }
@@ -817,31 +682,51 @@ impl WorldExec {
     }
 }
 
+impl CloudHost for WorldExec {
+    type Halt = WorldHalt;
+    fn core(&self) -> &Core {
+        &self.core
+    }
+    fn connected(&self) -> &Connected {
+        &self.c
+    }
+    fn run_id(&self) -> &str {
+        self.entry.id()
+    }
+    fn offer(&self) -> CloudOffer {
+        WorldExec::offer(self)
+    }
+    fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+    fn info(&self, msg: impl Into<String>) {
+        WorldExec::info(self, msg);
+    }
+    fn warn(&self, msg: impl Into<String>) {
+        WorldExec::warn(self, msg);
+    }
+    fn phase(&self, phase: CloudPhase, msg: impl Into<String>) {
+        WorldExec::phase(self, phase, msg);
+    }
+    fn arm_deadline(&mut self) {
+        WorldExec::arm_deadline(self);
+    }
+    fn ensure_deadline(&mut self) -> std::result::Result<(Option<f64>, Duration), WorldHalt> {
+        WorldExec::arm_deadline(self);
+        Ok((self.deadline, self.limit()))
+    }
+    fn interrupted(&self) -> std::result::Result<(), WorldHalt> {
+        WorldExec::interrupted(self)
+    }
+    fn wait(&self, d: Duration) -> std::result::Result<(), WorldHalt> {
+        WorldExec::wait(self, d)
+    }
+    fn fail(&self, code: &str, msg: String) -> WorldHalt {
+        failed(code, msg)
+    }
+}
+
 fn world_dataset_fingerprint(ds: &LoadedWorldDataset) -> Option<String> {
-    let mut entries: Vec<(String, u64, u128)> = Vec::new();
-    for entry in walkdir::WalkDir::new(&ds.root).into_iter().flatten() {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let rel = entry.path().strip_prefix(&ds.root).ok()?.to_string_lossy().replace('\\', "/");
-        let md = entry.metadata().ok()?;
-        let mtime = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        entries.push((rel, md.len(), mtime));
-    }
-    if entries.is_empty() {
-        return None;
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let (mut hash, mut total) = (0xcbf2_9ce4_8422_2325u64, 0u64);
-    for (rel, len, mtime) in &entries {
-        total = total.saturating_add(*len);
-        hash ^= fnv1a(rel.as_bytes());
-        hash = hash.wrapping_mul(0x0100_0000_01b3) ^ *len;
-        hash = hash.wrapping_mul(0x0100_0000_01b3) ^ (*mtime as u64);
-    }
-    Some(format!("world-ds-{}-{total:x}-{hash:016x}", entries.len()))
+    let (count, total, hash) = dir_content_digest(&ds.root)?;
+    Some(format!("world-ds-{count}-{total:x}-{hash:016x}"))
 }

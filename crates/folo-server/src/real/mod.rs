@@ -27,7 +27,7 @@ mod uploads;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use folo_api::{DatasetFormat, Splits};
@@ -61,17 +61,7 @@ pub const GPU_IDLE_RELEASE: Duration = Duration::from_secs(30);
 /// Idle time before dropping cached predictors.
 pub const PREDICTOR_IDLE: Duration = Duration::from_secs(300);
 
-pub(super) fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-pub(super) fn read_rw<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    rw.read().unwrap_or_else(|p| p.into_inner())
-}
-
-pub(super) fn write_rw<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    rw.write().unwrap_or_else(|p| p.into_inner())
-}
+pub(super) use crate::util::{lock_m, read_rw, write_rw};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Registration {

@@ -278,25 +278,14 @@ async fn session_frame(State(st): St, ApiPath((id, key)): Path2, headers: Header
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use folo_api::{LogLevel, LogLine, StatusEvent, WorldLoss, WorldStep};
 
-    use folo_api::{LogLevel, LogLine, RunStatus, StatusEvent, WorldLoss, WorldStep};
-
-    use crate::routes::test_util::verify_sse_lag_resync;
-    use crate::world::WorldRunSseResync;
+    use crate::routes::test_util::verify_status_sse_lag_resync;
 
     use super::*;
 
     #[tokio::test]
     async fn world_run_sse_lag_resyncs_to_live_tail_without_stale_status_transitions() {
-        let status = |s| SseFrame::world(&WorldEvent::Status(StatusEvent::new(s, None)));
-        let log = |m: &str| {
-            SseFrame::world(&WorldEvent::Log(LogLine {
-                t: "2026-01-01T00:00:00Z".into(),
-                level: LogLevel::Info,
-                message: m.into(),
-            }))
-        };
         let step = |s: u64, l: f32| {
             SseFrame::world(&WorldEvent::Step(WorldStep {
                 step: s,
@@ -309,27 +298,18 @@ mod tests {
                 eta_s: (6 - s) as f64,
             }))
         };
-        let frames = verify_sse_lag_resync(
-            4,
-            status(RunStatus::Running),
-            vec![
-                step(1, 0.5),
-                step(2, 0.4),
-                status(RunStatus::Stopping),
-                log("final"),
-                status(RunStatus::Stopped),
-            ],
-            log("post-resync"),
-            |initial, rx, sub| {
-                let resync: WorldRunSseResync =
-                    Arc::new(move || Some((StatusEvent::new(RunStatus::Stopped, None), sub.as_ref()?()?)));
-                world_sse_frames(WorldRunSseSubscription { initial, stream: rx, resync: Some(resync) })
+        verify_status_sse_lag_resync(
+            |s| SseFrame::world(&WorldEvent::Status(StatusEvent::new(s, None))),
+            |m| {
+                SseFrame::world(&WorldEvent::Log(LogLine {
+                    t: "2026-01-01T00:00:00Z".into(),
+                    level: LogLevel::Info,
+                    message: m.into(),
+                }))
             },
+            [step(1, 0.5), step(2, 0.4)],
+            |initial, stream, resync| world_sse_frames(WorldRunSseSubscription { initial, stream, resync }),
         )
         .await;
-        assert_eq!(frames.iter().map(|f| f.event).collect::<Vec<_>>(), ["status", "log", "status", "log"]);
-        assert!(frames[1].data.contains("5 events dropped"), "{}", frames[1].data);
-        assert_eq!(serde_json::from_str::<StatusEvent>(&frames[2].data).unwrap().status, RunStatus::Stopped);
-        assert!(frames[3].data.contains("post-resync"));
     }
 }

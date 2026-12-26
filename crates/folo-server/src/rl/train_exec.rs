@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::world::sessions::resize_if_needed;
 use folo_api::{
     OmniPlanObjective, OmniTrainMode, RlBaseModelKind, RlEnv, RlEnvScore, RlPreset, RlRunConfig,
     RlRunIteration, RlRunPhase, RlTransferSummary,
@@ -14,7 +15,6 @@ use folo_core::Device;
 use folo_core::rng::Rng;
 use folo_data::world::{
     Action, ActionSpace, DoneFlag, Environment, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset,
-    ResizeMode, resize_frame,
 };
 use folo_data::{Split, mix_seed};
 use folo_nn::Module;
@@ -245,6 +245,11 @@ fn omni_scale_for_detect(arch: &str) -> OmniScale {
     }
 }
 
+fn is_perception_weight(name: &str) -> bool {
+    name.ends_with(".weight")
+        && (name.starts_with("encoder.") || name.starts_with("neck.") || name.starts_with("detect_head."))
+}
+
 /// Choose `DynamicsAndBridgesOnly` for Detect-to-Omni adaptation only when a meaningful majority of
 /// perception conv weights actually transferred (at least 50% of 4-D perception convs); otherwise
 /// retain `Full` adaptation so unmatched or freshly initialized perception layers are not frozen.
@@ -252,21 +257,9 @@ fn detect_transfer_adapt_scope(omni: &FoloOmniModel, loaded_names: &[String]) ->
     let total_perc_convs = omni
         .named_tensors()
         .iter()
-        .filter(|nt| {
-            nt.name.ends_with(".weight")
-                && nt.tensor.dims().len() == 4
-                && (nt.name.starts_with("encoder.")
-                    || nt.name.starts_with("neck.")
-                    || nt.name.starts_with("detect_head."))
-        })
+        .filter(|nt| nt.tensor.dims().len() == 4 && is_perception_weight(&nt.name))
         .count();
-    let loaded_perc_convs = loaded_names
-        .iter()
-        .filter(|n| {
-            n.ends_with(".weight")
-                && (n.starts_with("encoder.") || n.starts_with("neck.") || n.starts_with("detect_head."))
-        })
-        .count();
+    let loaded_perc_convs = loaded_names.iter().filter(|n| is_perception_weight(n)).count();
     if loaded_perc_convs > 0 && loaded_perc_convs * 2 >= total_perc_convs.max(1) {
         OmniAdaptScope::DynamicsAndBridgesOnly
     } else {
@@ -460,7 +453,7 @@ fn collect_initial_dataset(
             let ep_seed = mix_seed(&[seed, env_i as u64, ep_i as u64, 0x4550_5344]);
             let reset = item.env.reset(ep_seed);
             let mut frames = Vec::with_capacity(max_steps + 1);
-            frames.push(normalize_frame(reset.frame, target_size));
+            frames.push(resize_if_needed(reset.frame, target_size));
             let mut actions_discrete = Vec::new();
             let mut actions_continuous = Vec::new();
             let mut rewards = Vec::with_capacity(max_steps);
@@ -472,7 +465,7 @@ fn collect_initial_dataset(
                     held_action = sample_exploration_action(action_space, &mut rng);
                 }
                 let out = item.env.step(&held_action);
-                frames.push(normalize_frame(out.frame, target_size));
+                frames.push(resize_if_needed(out.frame, target_size));
                 match &held_action {
                     Action::Discrete(idx) => actions_discrete.push(*idx),
                     Action::Continuous(vals) => actions_continuous.extend_from_slice(vals),
@@ -512,14 +505,6 @@ fn collect_initial_dataset(
         has_dones: true,
         episodes,
     }))
-}
-
-fn normalize_frame(frame: folo_data::Image, target_size: [u32; 2]) -> folo_data::Image {
-    if [frame.width, frame.height] == target_size {
-        frame
-    } else {
-        resize_frame(&frame, target_size, ResizeMode::default())
-    }
 }
 
 fn sample_exploration_action(space: &ActionSpace, rng: &mut Rng) -> Action {
@@ -870,13 +855,7 @@ mod tests {
         let all_perc_weights: Vec<String> = omni
             .named_tensors()
             .into_iter()
-            .filter(|nt| {
-                nt.name.ends_with(".weight")
-                    && nt.tensor.dims().len() == 4
-                    && (nt.name.starts_with("encoder.")
-                        || nt.name.starts_with("neck.")
-                        || nt.name.starts_with("detect_head."))
-            })
+            .filter(|nt| nt.tensor.dims().len() == 4 && is_perception_weight(&nt.name))
             .map(|nt| nt.name)
             .collect();
         assert_eq!(

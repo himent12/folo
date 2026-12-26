@@ -15,8 +15,9 @@ use crate::error::{Error, Result};
 use crate::index::requested_path;
 use crate::label::{agent_jpeg, agent_jpeg_of};
 use crate::models::read_meta;
-use crate::store::{ImageQuery, Store, check_run_name};
-use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
+use crate::store::{ImageQuery, Store};
+use crate::util::{fnv1a, read_rw, rfc3339, unique_id, unix_now, write_rw};
+use crate::world::models::resolve_display_name;
 use crate::world::{
     WorldEpisodeQuery, check_guard, fallback_action_space, invalid_weights_err, open_regular_file,
 };
@@ -144,6 +145,36 @@ impl ResolvedBaseModel {
     }
 }
 
+/// Appends Vision detectors (`detect:*`) and World flow models (`world:*`) from `store` into `out`,
+/// deduplicating by `id` via `seen`.
+pub(crate) fn append_store_base_models(
+    store: &dyn Store,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<RlBaseModel>,
+) {
+    if let Ok(models) = store.list_models_with_arch() {
+        for (m, arch) in models {
+            let id = format!("detect:{}", m.id);
+            if seen.insert(id.clone()) {
+                out.push(detector_descriptor(id, m, arch));
+            }
+        }
+    }
+    if let Ok(worlds) = store.worlds()
+        && let Ok(wmodels) = worlds.list_models()
+    {
+        for m in wmodels {
+            if m.imgsz == 0 || m.context_frames == 0 {
+                continue;
+            }
+            let id = format!("world:{}", m.id);
+            if seen.insert(id.clone()) {
+                out.push(world_descriptor(id, m));
+            }
+        }
+    }
+}
+
 /// Manages manually registered base models in `<data_dir>/rl/base_models.json` and merges them with
 /// live Vision models, World models, and saved RL policies.
 pub struct RlBaseModels {
@@ -163,47 +194,18 @@ impl RlBaseModels {
     pub fn list(&self, store: &dyn Store, policies: &RlPolicies) -> Result<Vec<RlBaseModel>> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-
-        // 1. Registered base models (`omni:*`, `detect:*`, `world:*`, `omni-rl:*`).
-        for reg in self.registered.read().unwrap_or_else(|p| p.into_inner()).iter() {
+        for reg in read_rw(&self.registered).iter() {
             if seen.insert(reg.model.id.clone()) {
                 out.push(reg.descriptor());
             }
         }
-
-        // 2. Vision detectors from Store::list_models_with_arch.
-        if let Ok(models) = store.list_models_with_arch() {
-            for (m, arch) in models {
-                let id = format!("detect:{}", m.id);
-                if seen.insert(id.clone()) {
-                    out.push(detector_descriptor(id, m, arch));
-                }
-            }
-        }
-
-        // 3. World models from Store::worlds() (skipping `world-vae` spatial codecs).
-        if let Ok(worlds) = store.worlds()
-            && let Ok(wmodels) = worlds.list_models()
-        {
-            for m in wmodels {
-                if m.imgsz == 0 || m.context_frames == 0 {
-                    continue;
-                }
-                let id = format!("world:{}", m.id);
-                if seen.insert(id.clone()) {
-                    out.push(world_descriptor(id, m));
-                }
-            }
-        }
-
-        // 4. Trained RL policies (`omni-rl:*`).
+        append_store_base_models(store, &mut seen, &mut out);
         for rec in policies.records() {
             let id = format!("omni-rl:{}", rec.policy.id);
             if seen.insert(id.clone()) {
                 out.push(policy_descriptor(id, rec));
             }
         }
-
         out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
         Ok(out)
     }
@@ -216,13 +218,7 @@ impl RlBaseModels {
         check_guard(&src)?;
         let _ = open_regular_file(&src)?;
 
-        let display_name = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(n) => {
-                check_run_name(n)?;
-                n.to_string()
-            }
-            None => src.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string(),
-        };
+        let display_name = resolve_display_name(req.name.as_deref(), &src, "model")?;
 
         let vae_path = match req.vae_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(vp) => {
@@ -325,7 +321,7 @@ impl RlBaseModels {
             ));
         }
 
-        let mut guard = self.registered.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = write_rw(&self.registered);
         // If the exact same path & kind is already registered, stage the update before persisting.
         if let Some(pos) = guard
             .iter()
@@ -387,9 +383,7 @@ impl RlBaseModels {
     /// backing `.folo` path, metadata, optional VAE / parent omni path, and sample dataset links.
     pub fn resolve(&self, store: &dyn Store, policies: &RlPolicies, id: &str) -> Result<ResolvedBaseModel> {
         let id = id.trim();
-        if let Some(reg) =
-            self.registered.read().unwrap_or_else(|p| p.into_inner()).iter().find(|r| r.model.id == id)
-        {
+        if let Some(reg) = read_rw(&self.registered).iter().find(|r| r.model.id == id) {
             let path =
                 reg.model.path.as_deref().map(PathBuf::from).ok_or_else(|| err_base_model_not_found(id))?;
             return Ok(ResolvedBaseModel {

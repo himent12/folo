@@ -1,12 +1,12 @@
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use folo_api::{ExportFormat, ExportSpec, ModelEval, ModelPrecision, TrainedWith};
 
 use super::meta::{fused, precision, trained_with};
 use super::weights::DerivedLocks;
 use super::*;
+use crate::util::{run_single_flight_pair, run_single_flight_parallel, with_captured_logs};
 
 fn write_tiny_model(path: &Path, seed: u64) {
     let mut m = folo_vision::FoloModel::with_rng(
@@ -35,16 +35,8 @@ fn sample_eval(images: u32) -> ModelEval {
     }
 }
 
-fn wait_for_waiter(models: &Models, id: &str, key: &str) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let fk = (id.to_string(), key.to_string());
-    while Instant::now() < deadline {
-        if models.evals.lock().unwrap().in_flight[&fk].waiters() >= 1 {
-            return true;
-        }
-        std::thread::yield_now();
-    }
-    false
+fn is_waiter_parked(models: &Models, id: &str, key: &str) -> bool {
+    models.evals.lock().unwrap().in_flight[&(id.to_string(), key.to_string())].waiters() >= 1
 }
 
 #[test]
@@ -207,22 +199,8 @@ fn a_damaged_weights_file_is_warned_about_once() {
     std::fs::create_dir_all(models.models_dir()).unwrap();
     let path = models.models_dir().join("broken.folo");
     std::fs::write(&path, b"not weights").unwrap();
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let log = Captured::default();
-    let sink = log.clone();
-    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
-    let warnings = || String::from_utf8_lossy(&log.0.lock().unwrap()).matches("skipping").count();
-    tracing::subscriber::with_default(subscriber, || {
+    with_captured_logs(|logs| {
+        let warnings = || logs().matches("skipping").count();
         for _ in 0..3 {
             assert!(models.scan().is_empty());
         }
@@ -239,10 +217,10 @@ fn a_damaged_weights_file_is_warned_about_once() {
 fn eval_cached_singleflight_deduplicates_and_runs_distinct_models_in_parallel() {
     let dir = folo_test_support::TestDir::new("models-eval-sf");
     let models = Models::new(dir.join("home"));
-    let (calls, entered, release) = (AtomicUsize::new(0), Barrier::new(2), Barrier::new(2));
+    let calls = AtomicUsize::new(0);
 
-    let (e1, e2) = std::thread::scope(|s| {
-        let h1 = s.spawn(|| {
+    let (e1, e2) = run_single_flight_pair(
+        |entered, release| {
             models
                 .eval_cached_with("m_1", "k1", || {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -251,66 +229,50 @@ fn eval_cached_singleflight_deduplicates_and_runs_distinct_models_in_parallel() 
                     Ok(sample_eval(42))
                 })
                 .unwrap()
-        });
-        entered.wait();
-        let h2 = s.spawn(|| {
+        },
+        || {
             models
                 .eval_cached_with("m_1", "k1", || {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Ok(sample_eval(99))
                 })
                 .unwrap()
-        });
-        let parked = wait_for_waiter(&models, "m_1", "k1");
-        release.wait();
-        let res = (h1.join().unwrap(), h2.join().unwrap());
-        assert!(parked, "waiter did not park in Flight::wait");
-        res
-    });
-    assert_eq!((calls.load(Ordering::SeqCst), e1.images, e2.images), (1, 42, 42));
+        },
+        || is_waiter_parked(&models, "m_1", "k1"),
+        false,
+    );
+    assert_eq!((calls.load(Ordering::SeqCst), e1.unwrap().images, e2.images), (1, 42, 42));
 
-    let both = crate::util::Rendezvous::new();
-    std::thread::scope(|s| {
-        let hs: Vec<_> = [("m_a", 10u32), ("m_b", 20u32)]
-            .map(|(id, n)| {
-                let (models, both) = (&models, &both);
-                s.spawn(move || {
-                    let mut met = false;
-                    let got = models
-                        .eval_cached_with(id, "k", || {
-                            met = both.arrive(Duration::from_secs(5));
-                            Ok(sample_eval(n))
-                        })
-                        .unwrap();
-                    assert!(met && got.images == n);
-                })
+    run_single_flight_parallel([("m_a", 10u32), ("m_b", 20u32)], |&(id, n), both| {
+        let mut met = false;
+        let got = models
+            .eval_cached_with(id, "k", || {
+                met = both.arrive(Duration::from_secs(5));
+                Ok(sample_eval(n))
             })
-            .into();
-        hs.into_iter().for_each(|h| h.join().unwrap());
+            .unwrap();
+        assert!(met && got.images == n);
     });
 
-    let (entered, release, fail) = (Barrier::new(2), Barrier::new(2), AtomicBool::new(true));
-    std::thread::scope(|s| {
-        let h1 = s.spawn(|| {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = models.eval_cached_with("m_p", "kp", || {
+    let fail = AtomicBool::new(true);
+    let (_, got) = run_single_flight_pair(
+        |entered, release| {
+            models
+                .eval_cached_with("m_p", "kp", || {
                     entered.wait();
                     release.wait();
                     if fail.swap(false, Ordering::SeqCst) {
                         panic!("eval panic");
                     }
                     Ok(sample_eval(1))
-                });
-            }));
-        });
-        entered.wait();
-        let h2 = s.spawn(|| models.eval_cached_with("m_p", "kp", || Ok(sample_eval(7))).unwrap());
-        let parked = wait_for_waiter(&models, "m_p", "kp");
-        release.wait();
-        h1.join().unwrap();
-        let got = h2.join().unwrap();
-        assert!(parked && got.images == 7);
-    });
+                })
+                .unwrap()
+        },
+        || models.eval_cached_with("m_p", "kp", || Ok(sample_eval(7))).unwrap(),
+        || is_waiter_parked(&models, "m_p", "kp"),
+        true,
+    );
+    assert_eq!(got.images, 7);
 }
 
 #[test]

@@ -21,11 +21,11 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use folo_api::{
-    CreateWorldSession, RegisterWorldDataset, Split, StatusEvent, SyntheticWorldDataset, WorldAction,
-    WorldActionSpace, WorldArch, WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage,
-    WorldEvalReport, WorldEvalRequest, WorldExportResult, WorldExportSpec, WorldModel, WorldOdeSolver,
-    WorldResetRequest, WorldRlConfig, WorldRlExperiment, WorldRolloutRequest, WorldRolloutResponse, WorldRun,
-    WorldRunMetrics, WorldRunSamples, WorldSession, WorldStepRequest, WorldStepResponse, WorldTrainConfig,
+    CreateWorldSession, RegisterWorldDataset, Split, SyntheticWorldDataset, WorldAction, WorldActionSpace,
+    WorldArch, WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage, WorldEvalReport,
+    WorldEvalRequest, WorldExportResult, WorldExportSpec, WorldModel, WorldOdeSolver, WorldResetRequest,
+    WorldRlConfig, WorldRlExperiment, WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunMetrics,
+    WorldRunSamples, WorldSession, WorldStepRequest, WorldStepResponse, WorldTrainConfig,
 };
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
@@ -68,8 +68,7 @@ pub struct WorldEpisodeQuery {
 
 /// Callback atomically returning a world run's current [`StatusEvent`] paired with a tail-positioned frame
 /// receiver for SSE lag recovery (`None` once the run is deleted).
-pub type WorldRunSseResync =
-    Arc<dyn Fn() -> Option<(StatusEvent, broadcast::Receiver<SseFrame>)> + Send + Sync>;
+pub type WorldRunSseResync = crate::store::RunSseResync;
 
 /// Live SSE subscription to a world training run's events.
 pub struct WorldRunSseSubscription {
@@ -211,7 +210,7 @@ impl Worlds {
 
     /// Overrides the default inference/eval device (`auto`, `cpu`, `gpu:<n>`).
     pub fn set_device(&self, device: &str) {
-        *self.device.write().unwrap_or_else(|p| p.into_inner()) = device.to_string();
+        *crate::util::write_rw(&self.device) = device.to_string();
     }
 
     /// Test support: trains using compact `WorldScale::TinyTest` weights so CPU tests finish in < 1 s.
@@ -236,7 +235,7 @@ impl Worlds {
     }
 
     fn device(&self) -> String {
-        self.device.read().unwrap_or_else(|p| p.into_inner()).clone()
+        crate::util::read_rw(&self.device).clone()
     }
 }
 
@@ -481,6 +480,14 @@ fn blit_rgb(dst: &mut Image, src: &Image, ox: usize, oy: usize) {
     }
 }
 
+pub(crate) fn core_error_status(err: &impl std::fmt::Display, msg: String) -> Error {
+    if err.to_string().to_ascii_lowercase().contains("out of memory") {
+        Error::new(StatusCode::INSUFFICIENT_STORAGE, "gpu_out_of_memory", msg)
+    } else {
+        Error::internal(msg)
+    }
+}
+
 /// Maps a [`WorldError`] to a server [`Error`] using codes in `folo_api::codes::CODES`.
 pub fn world_error(err: WorldError) -> Error {
     let msg = folo_api::codes::cap(&err.to_string(), folo_api::codes::MAX_MESSAGE_CHARS);
@@ -489,13 +496,7 @@ pub fn world_error(err: WorldError) -> Error {
         WorldError::Data(d) => crate::index::data_error(d, ""),
         WorldError::Nn(n) => crate::engine::nn_error(n),
         WorldError::Io(_) => Error::io(msg),
-        WorldError::Core(c) => {
-            if c.to_string().to_ascii_lowercase().contains("out of memory") {
-                Error::new(StatusCode::INSUFFICIENT_STORAGE, "gpu_out_of_memory", msg)
-            } else {
-                Error::internal(msg)
-            }
-        }
+        WorldError::Core(c) => core_error_status(&c, msg),
         WorldError::Stopped => Error::new(StatusCode::CONFLICT, "world_run_not_active", msg),
     }
 }

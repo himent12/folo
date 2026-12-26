@@ -10,7 +10,7 @@ use folo_client::Client;
 use folo_client::transfer::{self, Control, TransferError};
 use folo_data::{Dataset as _, LoadedDataset};
 
-use super::{ATTEMPTS, Exec, Halt, Synced, TRANSFER_LOG_EVERY, failed, file_fingerprint, size};
+use super::{ATTEMPTS, CloudHost, Exec, Halt, Synced, TRANSFER_LOG_EVERY, failed, file_fingerprint, size};
 
 impl Exec {
     pub(super) fn sync(&mut self, client: &Client, ds: &LoadedDataset) -> std::result::Result<Synced, Halt> {
@@ -150,13 +150,16 @@ impl Exec {
         if let Some((id, ckpt)) = synced.model {
             fields.insert(if ckpt { "checkpoint" } else { "weights" }.into(), id.into());
         }
-        self.interrupted()?;
-        let earlier: Vec<String> = self.named(client, &name)?.into_iter().map(|r| r.id).collect();
-        let created = self.retry_worker(
+        let created = start_dedup_run(
+            self,
+            &name,
+            "listing the worker's runs",
             "starting the run on the worker",
-            true,
+            |msg| self.sync_or_preempted(msg),
+            || client.get::<RunList>("/runs").map(|l| l.runs),
             || client.post::<_, Run>("/runs", &body),
-            || Ok(self.named(client, &name)?.into_iter().find(|r| !earlier.contains(&r.id))),
+            |r| &r.id,
+            |r| &r.name,
         )?;
         self.private.run_id = Some(created.id.clone());
         (self.private.after_step, self.private.after_epoch, self.private.after_log) = (0, 0, 0);
@@ -165,47 +168,71 @@ impl Exec {
         Ok(())
     }
 
-    fn named(&self, client: &Client, name: &str) -> std::result::Result<Vec<Run>, Halt> {
-        let list = self.retry_worker(
-            "listing the worker's runs",
-            false,
-            || client.get::<RunList>("/runs"),
-            || Ok(None),
-        )?;
-        Ok(list.runs.into_iter().filter(|r| r.name == name).collect())
-    }
-
     pub(super) fn retry_worker<T>(
         &self,
         what: &str,
         check_interrupted: bool,
-        mut call: impl FnMut() -> folo_client::Result<T>,
-        mut recover: impl FnMut() -> std::result::Result<Option<T>, Halt>,
+        call: impl FnMut() -> folo_client::Result<T>,
+        recover: impl FnMut() -> std::result::Result<Option<T>, Halt>,
     ) -> std::result::Result<T, Halt> {
-        let mut attempt = 1;
-        loop {
-            if check_interrupted {
-                self.interrupted()?;
-            }
-            match call() {
-                Ok(v) => return Ok(v),
-                Err(e) if e.is_transient() => {
-                    if let Some(v) = recover()? {
-                        return Ok(v);
-                    }
-                    if attempt >= ATTEMPTS {
-                        return Err(self.sync_or_preempted(format!("{what}: {e}")));
-                    }
-                    if check_interrupted {
-                        self.interrupted()?;
-                    }
-                    attempt += 1;
-                    self.wait(self.core.tuning.poll)?;
+        retry_worker_call(self, what, check_interrupted, |msg| self.sync_or_preempted(msg), call, recover)
+    }
+}
+
+pub(crate) fn retry_worker_call<H: CloudHost, T>(
+    host: &H,
+    what: &str,
+    check_interrupted: bool,
+    on_exhausted: impl Fn(String) -> H::Halt,
+    mut call: impl FnMut() -> folo_client::Result<T>,
+    mut recover: impl FnMut() -> std::result::Result<Option<T>, H::Halt>,
+) -> std::result::Result<T, H::Halt> {
+    let mut attempt = 1;
+    loop {
+        if check_interrupted {
+            host.interrupted()?;
+        }
+        match call() {
+            Ok(v) => return Ok(v),
+            Err(e) if e.is_transient() => {
+                if let Some(v) = recover()? {
+                    return Ok(v);
                 }
-                Err(e) => return Err(failed(e.code(), format!("{what}: {e}"))),
+                if attempt >= ATTEMPTS {
+                    return Err(on_exhausted(format!("{what}: {e}")));
+                }
+                if check_interrupted {
+                    host.interrupted()?;
+                }
+                attempt += 1;
+                host.wait(host.core().tuning.poll)?;
             }
+            Err(e) => return Err(host.fail(e.code(), format!("{what}: {e}"))),
         }
     }
+}
+
+/// Lists existing runs matching `name`, creates a new remote run, and recovers from transient
+/// failures by finding a newly created run with `name`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_dedup_run<H: CloudHost, R>(
+    host: &H,
+    name: &str,
+    list_what: &str,
+    create_what: &str,
+    on_exhausted: impl Fn(String) -> H::Halt,
+    mut list_runs: impl FnMut() -> folo_client::Result<Vec<R>>,
+    mut create_run: impl FnMut() -> folo_client::Result<R>,
+    run_id: impl Fn(&R) -> &str,
+    run_name: impl Fn(&R) -> &str,
+) -> std::result::Result<R, H::Halt> {
+    host.interrupted()?;
+    let mut named = || retry_worker_call(host, list_what, false, &on_exhausted, &mut list_runs, || Ok(None));
+    let earlier: Vec<String> =
+        named()?.into_iter().filter(|r| run_name(r) == name).map(|r| run_id(&r).to_string()).collect();
+    retry_worker_call(host, create_what, true, &on_exhausted, &mut create_run, || {
+        Ok(named()?.into_iter().find(|r| run_name(r) == name && !earlier.iter().any(|id| id == run_id(r))))
+    })
 }
 
 pub(crate) fn worker_run_name(run_name: &str, run_id: &str) -> String {

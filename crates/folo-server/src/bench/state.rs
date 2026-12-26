@@ -28,9 +28,7 @@ pub const SERVER_STOPPED_ENTRY: &str = "the server stopped before the entry fini
 /// Failure message for loops left active across a server restart.
 pub const SERVER_STOPPED_LOOP: &str = "the server stopped";
 
-pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+pub(super) use crate::util::lock_m as lock;
 
 pub(super) fn next_created<'a>(existing: impl IntoIterator<Item = &'a str>) -> String {
     let last = existing.into_iter().filter_map(parse_rfc3339_millis).max();

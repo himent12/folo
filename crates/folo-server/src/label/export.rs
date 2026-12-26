@@ -6,7 +6,7 @@ use folo_api::{
 };
 
 use crate::error::{Error, Result};
-use crate::util::{claim_dir, slug};
+use crate::util::{claim_dir, fmt_sample_list, slug};
 
 use super::job::{Exporting, Job};
 use super::splits::{
@@ -46,13 +46,13 @@ fn snapshot_split_input(
         if r.provenance.as_deref().and_then(|p| p.split_hint) == Some(folo_api::Split::Test) {
             reserved_test_images.push(r.file.clone());
         }
-        if r.status != LabelImageStatus::Labeled {
-            excluded_unlabeled += 1;
-            if check_reserved_test && is_reserved_test_record(r, &val_set, &test_set) {
-                unreviewed_reserved_test.push(r.file.clone());
+        let excluded_unlbl = r.status != LabelImageStatus::Labeled;
+        if excluded_unlbl || (req.reviewed_only && !r.reviewed) {
+            if excluded_unlbl {
+                excluded_unlabeled += 1;
+            } else {
+                excluded_unreviewed += 1;
             }
-        } else if req.reviewed_only && !r.reviewed {
-            excluded_unreviewed += 1;
             if check_reserved_test && is_reserved_test_record(r, &val_set, &test_set) {
                 unreviewed_reserved_test.push(r.file.clone());
             }
@@ -100,15 +100,10 @@ impl Labeler {
             && req.refuse_discarding_test_holdout
             && !reserved_test_images.is_empty()
         {
-            let sample = reserved_test_images.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-            let extra = if reserved_test_images.len() > 3 {
-                format!(" (+{} more)", reserved_test_images.len() - 3)
-            } else {
-                String::new()
-            };
             summary.warnings.push(format!(
-                "{} reserved untouched test frame(s) ({sample}{extra}) would be discarded by random split; confirm retiring the holdout or use temporal_blocks.",
-                reserved_test_images.len()
+                "{} reserved untouched test frame(s) ({}) would be discarded by random split; confirm retiring the holdout or use temporal_blocks.",
+                reserved_test_images.len(),
+                fmt_sample_list(&reserved_test_images, 3)
             ));
         }
         Ok(summary)
@@ -116,6 +111,9 @@ impl Labeler {
 
     /// Writes the job's labeled images as a YOLO dataset into a new folder under `<data dir>/datasets`.
     pub fn write_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Result<WrittenDataset> {
+        let invalid_ds = |msg: String, hint: &'static str| {
+            Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", msg).hint(hint)
+        };
         let clips = validate_dataset_request(req)?;
         let export = Exporting::begin(self.job(id)?)?;
         let job = &export.0;
@@ -132,21 +130,14 @@ impl Labeler {
             && req.refuse_discarding_test_holdout
             && !reserved_test_images.is_empty()
         {
-            let sample = reserved_test_images.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-            let extra = if reserved_test_images.len() > 3 {
-                format!(" (+{} more)", reserved_test_images.len() - 3)
-            } else {
-                String::new()
-            };
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_dataset",
+            return Err(invalid_ds(
                 format!(
-                    "labeling job '{id}' has {} reserved untouched test frame(s) ({sample}{extra}); random split would discard the test holdout",
-                    reserved_test_images.len()
+                    "labeling job '{id}' has {} reserved untouched test frame(s) ({}); random split would discard the test holdout",
+                    reserved_test_images.len(),
+                    fmt_sample_list(&reserved_test_images, 3)
                 ),
-            )
-            .hint("use split_strategy \"temporal_blocks\" to protect the untouched test holdout, or explicitly confirm retiring the holdout (refuse_discarding_test_holdout: false)"));
+                "use split_strategy \"temporal_blocks\" to protect the untouched test holdout, or explicitly confirm retiring the holdout (refuse_discarding_test_holdout: false)",
+            ));
         }
         let eligible_missing: Vec<&dataset::Item> =
             input.eligible.iter().map(|c| &c.item).filter(|i| !i.source.is_file()).collect();
@@ -156,67 +147,50 @@ impl Labeler {
 
         let plan = plan_dataset_split(input, req, true)?;
         if !plan.unreviewed_reserved_test.is_empty() {
-            let sample = plan.unreviewed_reserved_test.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-            let extra = if plan.unreviewed_reserved_test.len() > 3 {
-                format!(" (+{} more)", plan.unreviewed_reserved_test.len() - 3)
-            } else {
-                String::new()
-            };
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_dataset",
+            return Err(invalid_ds(
                 format!(
-                    "labeling job '{id}' still has {} unreviewed reserved untouched test frame(s) ({sample}{extra})",
-                    plan.unreviewed_reserved_test.len()
+                    "labeling job '{id}' still has {} unreviewed reserved untouched test frame(s) ({})",
+                    plan.unreviewed_reserved_test.len(),
+                    fmt_sample_list(&plan.unreviewed_reserved_test, 3)
                 ),
-            )
-            .hint("review or remove reserved test frames before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout"));
+                "review or remove reserved test frames before exporting with reviewed_only so cross-split deduplication and guard gaps protect the test holdout",
+            ));
         }
         if plan.summary.eligible_images == 0 {
-            if req.reviewed_only && plan.summary.excluded_unreviewed > 0 {
-                return Err(Error::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_dataset",
+            return Err(if req.reviewed_only && plan.summary.excluded_unreviewed > 0 {
+                invalid_ds(
                     format!(
                         "labeling job '{id}' has no reviewed images yet ({} labeled images are unreviewed)",
                         plan.summary.excluded_unreviewed
                     ),
+                    "review images first, or set reviewed_only to false",
                 )
-                .hint("review images first, or set reviewed_only to false"));
+            } else {
+                invalid_ds(
+                    format!("labeling job '{id}' has no labeled image yet"),
+                    "label images first: POST /api/label/jobs/{id}/start, or draw boxes by hand",
+                )
+            });
+        }
+        for (field, unmatched) in
+            [("val_clips", &plan.unmatched_val_clips), ("test_clips", &plan.unmatched_test_clips)]
+        {
+            if !unmatched.is_empty() {
+                return Err(invalid_ds(
+                    format!("requested {field} had unmatched clip(s): {}", unmatched.join(", ")),
+                    if field == "val_clips" {
+                        "check the clip names in val_clips or omit unmatched clips"
+                    } else {
+                        "check the clip names in test_clips or omit unmatched clips"
+                    },
+                ));
             }
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_dataset",
-                format!("labeling job '{id}' has no labeled image yet"),
-            )
-            .hint("label images first: POST /api/label/jobs/{id}/start, or draw boxes by hand"));
-        }
-        if !plan.unmatched_val_clips.is_empty() {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_dataset",
-                format!("requested val_clips had unmatched clip(s): {}", plan.unmatched_val_clips.join(", ")),
-            )
-            .hint("check the clip names in val_clips or omit unmatched clips"));
-        }
-        if !plan.unmatched_test_clips.is_empty() {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_dataset",
-                format!(
-                    "requested test_clips had unmatched clip(s): {}",
-                    plan.unmatched_test_clips.join(", ")
-                ),
-            )
-            .hint("check the clip names in test_clips or omit unmatched clips"));
         }
         if plan.train.is_empty() {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_dataset",
-                "no training images remained after applying the requested split, guard gap and deduplication filters",
-            )
-            .hint("adjust val_clips, test_clips, guard_gap_s or dedup_dhash_distance"));
+            return Err(invalid_ds(
+                "no training images remained after applying the requested split, guard gap and deduplication filters".into(),
+                "adjust val_clips, test_clips, guard_gap_s or dedup_dhash_distance",
+            ));
         }
 
         let path = claim_dir(&self.datasets, &slug(&name, "labeled"))

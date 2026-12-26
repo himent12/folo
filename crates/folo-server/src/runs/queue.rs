@@ -60,20 +60,7 @@ impl Runs {
         if mv == QueueMove::Start {
             self.wake.notify_all();
         }
-        let place = format!("{} of {n}", to + 1);
-        e.log(
-            LogLevel::Info,
-            match (mv, to == from) {
-                (QueueMove::Start, _) if training => {
-                    format!(
-                        "start requested: moved to the front ({place}); it starts when the active run ends"
-                    )
-                }
-                (QueueMove::Start, _) => "start requested: starting now".to_string(),
-                (_, true) => format!("queue position unchanged ({place})"),
-                (_, false) => format!("moved in the queue to position {place}"),
-            },
-        );
+        e.log(LogLevel::Info, queue_move_log(mv, from, to, n, training));
         Ok(run)
     }
 
@@ -381,13 +368,29 @@ impl Runs {
     }
 }
 
-fn not_queued(id: &str, status: RunStatus) -> Error {
+pub(crate) fn queue_move_log(mv: QueueMove, from: usize, to: usize, waiting: usize, busy: bool) -> String {
+    let place = format!("{} of {waiting}", to + 1);
+    match (mv, to == from) {
+        (QueueMove::Start, _) if busy => {
+            format!("start requested: moved to the front ({place}); it starts when the active run ends")
+        }
+        (QueueMove::Start, _) => "start requested: starting now".into(),
+        (_, true) => format!("queue position unchanged ({place})"),
+        (_, false) => format!("moved in the queue to position {place}"),
+    }
+}
+
+pub(crate) fn not_queued_err(id: &str, status: RunStatus, queued_what: &str) -> Error {
     let what = match status {
-        RunStatus::Queued => "is starting".to_string(),
+        RunStatus::Queued => queued_what.to_string(),
         s => format!("is {}", serde_json::to_value(s).unwrap().as_str().unwrap_or("not queued")),
     };
     Error::conflict("run_not_queued", format!("run '{id}' {what}, not waiting in the queue"))
         .hint("only runs waiting in the queue (with a queue_position) can be moved")
+}
+
+fn not_queued(id: &str, status: RunStatus) -> Error {
+    not_queued_err(id, status, "is starting")
 }
 
 pub(crate) fn followed_elsewhere(id: &str) -> Error {

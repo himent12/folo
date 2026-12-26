@@ -32,7 +32,7 @@ use axum::http::StatusCode;
 use folo_api::{
     CreateRlEnvRequest, GenerateRlEnvsRequest, GenerateRlEnvsResponse, LabelAgent, RegisterRlBaseModel,
     RlBaseModel, RlEnv, RlEnvDifficulty, RlEnvSource, RlPolicy, RlRun, RlRunConfig, RlRunMetrics,
-    RlRunStatus, RunStatus, StatusEvent, WorldActionSpace,
+    RlRunStatus, RunStatus, WorldActionSpace,
 };
 use folo_data::Image;
 use folo_data::world::ActionSpace;
@@ -41,6 +41,7 @@ use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
 use crate::store::{ImageData, SseFrame, Store, Weights};
+use crate::util::{read_rw, write_rw};
 
 use base_models::RlBaseModels;
 use envs::RlEnvs;
@@ -49,7 +50,7 @@ use runs::RlRuns;
 
 /// Callback atomically returning an RL run's current [`StatusEvent`] paired with a tail-positioned frame
 /// receiver for SSE lag recovery (`None` once the run is deleted).
-pub type RlRunSseResync = Arc<dyn Fn() -> Option<(StatusEvent, broadcast::Receiver<SseFrame>)> + Send + Sync>;
+pub type RlRunSseResync = crate::store::RunSseResync;
 
 /// Live SSE subscription to an RL training run's events.
 pub struct RlRunSseSubscription {
@@ -190,7 +191,7 @@ impl RlService {
 
     /// Overrides the default compute device (`auto`, `cpu`, `gpu:<n>`).
     pub fn set_device(&self, device: &str) {
-        *self.device.write().unwrap_or_else(|p| p.into_inner()) = device.to_string();
+        *write_rw(&self.device) = device.to_string();
         self.runs.set_default_device(device);
     }
 
@@ -257,7 +258,7 @@ impl RlStore for RlService {
 
     fn create_run(&self, store: &dyn Store, config: RlRunConfig) -> Result<RlRun> {
         let base = self.base_models.resolve(store, &self.policies, &config.base_model_id)?;
-        let default_device = self.device.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let default_device = read_rw(&self.device).clone();
         self.runs.create(base, config, &default_device)
     }
 
@@ -339,65 +340,45 @@ pub fn omni_error(err: OmniError) -> Error {
         OmniError::World(w) => crate::world::world_error(w),
         OmniError::Vision(v) => crate::engine::engine_error(v),
         OmniError::Io(_) => Error::io(msg),
-        OmniError::Core(c) => {
-            if c.to_string().to_ascii_lowercase().contains("out of memory") {
-                Error::new(StatusCode::INSUFFICIENT_STORAGE, "gpu_out_of_memory", msg)
-            } else {
-                Error::internal(msg)
-            }
-        }
+        OmniError::Core(c) => crate::world::core_error_status(&c, msg),
         OmniError::Stopped => Error::conflict("run_not_active", msg),
     }
 }
 
-/// `400 invalid_body`.
-pub fn err_invalid_body(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg)
+macro_rules! rl_err_fn {
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),*) => $status:ident, $code:literal, $msg:expr, $hint:expr) => {
+        $(#[$m])*
+        $vis fn $name($($arg: $ty),*) -> Error { Error::new(StatusCode::$status, $code, $msg).hint($hint) }
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($msg:ident) => $code:literal) => {
+        $(#[$m])*
+        $vis fn $name($msg: impl Into<String>) -> Error { Error::new(StatusCode::BAD_REQUEST, $code, $msg) }
+    };
 }
 
-/// `400 invalid_config`.
-pub fn err_invalid_config(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_config", msg)
-}
-
-/// `404 model_not_found` for an RL base model.
-pub fn err_base_model_not_found(id: &str) -> Error {
-    Error::new(StatusCode::NOT_FOUND, "model_not_found", format!("RL base model '{id}' does not exist"))
-        .hint("GET /api/rl/base-models lists the available base models")
-}
-
-/// `404 world_env_not_found` for an RL environment.
-pub fn err_env_not_found(id: &str) -> Error {
-    Error::new(StatusCode::NOT_FOUND, "world_env_not_found", format!("RL environment '{id}' does not exist"))
-        .hint("GET /api/rl/envs lists the available RL environments")
-}
-
-/// `404 run_not_found` for an RL run.
-pub fn err_run_not_found(id: &str) -> Error {
-    Error::new(StatusCode::NOT_FOUND, "run_not_found", format!("RL run '{id}' does not exist"))
-        .hint("GET /api/rl/runs lists the RL training runs")
-}
-
-/// `404 model_not_found` for a saved RL policy.
-pub fn err_policy_not_found(id: &str) -> Error {
-    Error::new(StatusCode::NOT_FOUND, "model_not_found", format!("RL policy '{id}' does not exist"))
-        .hint("GET /api/rl/policies lists the saved RL policies")
-}
-
-/// `409 run_active` when attempting to delete an active RL run.
-pub fn err_run_active(id: &str) -> Error {
-    Error::conflict("run_active", format!("RL run '{id}' is still active"))
-        .hint(format!("stop it first: POST /api/rl/runs/{id}/stop"))
-}
-
-/// `409 run_active` when attempting to delete an RL policy pinned by an active or queued RL run.
-pub fn err_policy_in_use(id: &str) -> Error {
-    Error::conflict("run_active", format!("RL policy '{id}' is in use by an active RL run"))
-        .hint("wait for queued or running RL runs using this policy to finish, or stop them first")
-}
-
-/// `409 run_not_active` when attempting to stop an already finished RL run.
-pub fn err_run_not_active(id: &str, status: &str) -> Error {
-    Error::conflict("run_not_active", format!("RL run '{id}' is already {status}"))
-        .hint("nothing to stop: the RL run has already finished")
-}
+rl_err_fn!(/// `400 invalid_body`.
+    pub fn err_invalid_body(msg) => "invalid_body");
+rl_err_fn!(/// `400 invalid_config`.
+    pub fn err_invalid_config(msg) => "invalid_config");
+rl_err_fn!(/// `404 model_not_found` for an RL base model.
+    pub fn err_base_model_not_found(id: &str) => NOT_FOUND, "model_not_found",
+    format!("RL base model '{id}' does not exist"), "GET /api/rl/base-models lists the available base models");
+rl_err_fn!(/// `404 world_env_not_found` for an RL environment.
+    pub fn err_env_not_found(id: &str) => NOT_FOUND, "world_env_not_found",
+    format!("RL environment '{id}' does not exist"), "GET /api/rl/envs lists the available RL environments");
+rl_err_fn!(/// `404 run_not_found` for an RL run.
+    pub fn err_run_not_found(id: &str) => NOT_FOUND, "run_not_found",
+    format!("RL run '{id}' does not exist"), "GET /api/rl/runs lists the RL training runs");
+rl_err_fn!(/// `404 model_not_found` for a saved RL policy.
+    pub fn err_policy_not_found(id: &str) => NOT_FOUND, "model_not_found",
+    format!("RL policy '{id}' does not exist"), "GET /api/rl/policies lists the saved RL policies");
+rl_err_fn!(/// `409 run_active` when attempting to delete an active RL run.
+    pub fn err_run_active(id: &str) => CONFLICT, "run_active",
+    format!("RL run '{id}' is still active"), format!("stop it first: POST /api/rl/runs/{id}/stop"));
+rl_err_fn!(/// `409 run_active` when attempting to delete an RL policy pinned by an active or queued RL run.
+    pub fn err_policy_in_use(id: &str) => CONFLICT, "run_active",
+    format!("RL policy '{id}' is in use by an active RL run"),
+    "wait for queued or running RL runs using this policy to finish, or stop them first");
+rl_err_fn!(/// `409 run_not_active` when attempting to stop an already finished RL run.
+    pub fn err_run_not_active(id: &str, status: &str) => CONFLICT, "run_not_active",
+    format!("RL run '{id}' is already {status}"), "nothing to stop: the RL run has already finished");

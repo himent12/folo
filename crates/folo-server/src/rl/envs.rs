@@ -12,7 +12,7 @@ use folo_data::world::{
 
 use crate::error::{Error, Result};
 use crate::store::ImageData;
-use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
+use crate::util::{fnv1a, read_rw, remove_file_if_exists, rfc3339, unique_id, unix_now, write_rw};
 
 use super::{RlEnvFilter, encode_png, err_env_not_found, err_invalid_body, from_data_action_space};
 
@@ -53,7 +53,7 @@ impl RlEnvs {
 
     /// Lists persisted (newest first) and built-in RL environments matching `filter`.
     pub fn list(&self, filter: &RlEnvFilter) -> Vec<RlEnv> {
-        let mut out = self.saved.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut out = read_rw(&self.saved).clone();
         out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
         out.extend(builtin_envs());
         out.retain(|e| filter.matches(e));
@@ -65,56 +65,15 @@ impl RlEnvs {
         if let Some(name) = id.strip_prefix("builtin:") {
             return builtin_env_meta(name).ok_or_else(|| err_env_not_found(id));
         }
-        self.saved
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .find(|e| e.id == id)
-            .cloned()
-            .ok_or_else(|| err_env_not_found(id))
+        read_rw(&self.saved).iter().find(|e| e.id == id).cloned().ok_or_else(|| err_env_not_found(id))
     }
 
     /// Validates, smoke-tests, and persists a custom procedural RL environment (`POST /api/rl/envs`).
     pub fn create(&self, req: CreateRlEnvRequest) -> Result<RlEnv> {
-        let mut spec: ProceduralEnvSpec = serde_json::from_value(req.spec)
-            .map_err(|e| err_invalid_body(format!("invalid ProceduralEnvSpec: {e}")))?;
-        if let Some(name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            spec.name = name.chars().take(80).collect();
-        }
-        let mut env = ProceduralEnv::new(spec.clone())
-            .map_err(|e| err_invalid_body(format!("invalid env spec: {e}")))?;
-        env.smoke_test(0, 8).map_err(|e| err_invalid_body(format!("environment failed smoke test: {e}")))?;
-
-        let classes = env.class_names().to_vec();
-        let objectives =
-            if req.objectives.is_empty() { derive_default_objectives(&spec) } else { req.objectives };
-        let base_model_kind = req.base_model_id.as_deref().and_then(infer_base_kind);
-        let spec_json = serde_json::to_value(&spec)
-            .map_err(|e| Error::internal(format!("serializing ProceduralEnvSpec: {e}")))?;
-
-        let mut guard = self.saved.write().unwrap_or_else(|p| p.into_inner());
-        let id = self.next_id(&guard, &spec.name);
-        let record = RlEnv {
-            id: id.clone(),
-            name: spec.name.clone(),
-            description: spec.description.clone(),
-            source: RlEnvSource::Custom,
-            difficulty: req.difficulty,
-            base_model_id: req.base_model_id,
-            base_model_kind,
-            rationale: req.rationale,
-            goal: None,
-            generated_by: None,
-            resolution: spec.resolution,
-            fps: spec.fps,
-            max_steps: spec.max_steps,
-            action_space: from_data_action_space(&spec.action_space),
-            classes,
-            objectives,
-            spec: Some(spec_json),
-            preview_url: format!("/api/rl/envs/{id}/preview"),
-            created: rfc3339(unix_now()),
-        };
+        let validated = validate_custom_env(req)?;
+        let mut guard = write_rw(&self.saved);
+        let id = self.next_id(&guard, &validated.name);
+        let record = validated.into_record(id);
         self.write_env(&record)?;
         guard.push(record.clone());
         Ok(record)
@@ -122,7 +81,7 @@ impl RlEnvs {
 
     /// Persists an already validated and smoke-tested agent-generated [`RlEnv`].
     pub(crate) fn save_generated(&self, mut record: RlEnv) -> Result<RlEnv> {
-        let mut guard = self.saved.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = write_rw(&self.saved);
         let id = self.next_id(&guard, &record.name);
         record.id = id.clone();
         record.preview_url = format!("/api/rl/envs/{id}/preview");
@@ -133,33 +92,7 @@ impl RlEnvs {
 
     /// Instantiates a live executable [`Environment`] along with its semantic class list and [`RlEnv`] metadata.
     pub fn instantiate(&self, id: &str) -> Result<(Box<dyn Environment>, Vec<String>, RlEnv)> {
-        if let Some(name) = id.strip_prefix("builtin:") {
-            let meta = builtin_env_meta(name).ok_or_else(|| err_env_not_found(id))?;
-            let env = create_env(
-                name,
-                EnvConfig {
-                    resolution: meta.resolution,
-                    fps: meta.fps,
-                    max_steps: meta.max_steps,
-                    continuous: None,
-                },
-            )
-            .map_err(|e| Error::internal(format!("instantiating built-in env '{name}': {e}")))?;
-            let classes = meta.classes.clone();
-            return Ok((env, classes, meta));
-        }
-
-        let meta = self.get(id)?;
-        let spec_val = meta
-            .spec
-            .clone()
-            .ok_or_else(|| Error::internal(format!("RL environment '{id}' is missing its spec")))?;
-        let spec: ProceduralEnvSpec = serde_json::from_value(spec_val)
-            .map_err(|e| Error::internal(format!("parsing spec of RL environment '{id}': {e}")))?;
-        let proc_env = ProceduralEnv::new(spec)
-            .map_err(|e| Error::internal(format!("building ProceduralEnv '{id}': {e}")))?;
-        let classes = proc_env.class_names().to_vec();
-        Ok((Box::new(proc_env), classes, meta))
+        instantiate_env_meta(id, |id| self.get(id))
     }
 
     /// Renders a deterministic preview frame of environment `id` at `seed` after `step.min(64)` steps as PNG.
@@ -174,14 +107,9 @@ impl RlEnvs {
             return Err(err_invalid_body("built-in environments cannot be deleted")
                 .hint("only custom and agent-generated environments can be deleted"));
         }
-        let mut guard = self.saved.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = write_rw(&self.saved);
         let pos = guard.iter().position(|e| e.id == id).ok_or_else(|| err_env_not_found(id))?;
-        let path = self.dir.join(format!("{id}.json"));
-        if let Err(e) = std::fs::remove_file(&path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(Error::io(format!("removing {}: {e}", path.display())));
-        }
+        remove_file_if_exists(&self.dir.join(format!("{id}.json")))?;
         guard.remove(pos);
         Ok(())
     }
@@ -197,6 +125,94 @@ impl RlEnvs {
         let path = self.dir.join(format!("{}.json", env.id));
         crate::util::write_pretty(&path, env)
     }
+}
+
+/// Validated, smoke-tested custom environment ready to be assigned an id and stored.
+pub(crate) struct ValidatedCustomEnv {
+    pub(crate) name: String,
+    record: RlEnv,
+}
+
+impl ValidatedCustomEnv {
+    pub(crate) fn into_record(mut self, id: String) -> RlEnv {
+        self.record.preview_url = format!("/api/rl/envs/{id}/preview");
+        self.record.id = id;
+        self.record
+    }
+}
+
+/// Validates and smoke-tests a [`CreateRlEnvRequest`], returning a [`ValidatedCustomEnv`].
+pub(crate) fn validate_custom_env(req: CreateRlEnvRequest) -> Result<ValidatedCustomEnv> {
+    let mut spec: ProceduralEnvSpec = serde_json::from_value(req.spec)
+        .map_err(|e| err_invalid_body(format!("invalid ProceduralEnvSpec: {e}")))?;
+    if let Some(name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        spec.name = name.chars().take(80).collect();
+    }
+    let mut env =
+        ProceduralEnv::new(spec.clone()).map_err(|e| err_invalid_body(format!("invalid env spec: {e}")))?;
+    env.smoke_test(0, 8).map_err(|e| err_invalid_body(format!("environment failed smoke test: {e}")))?;
+    let classes = env.class_names().to_vec();
+    let objectives =
+        if req.objectives.is_empty() { derive_default_objectives(&spec) } else { req.objectives };
+    let base_model_kind = req.base_model_id.as_deref().and_then(infer_base_kind);
+    let spec_json = serde_json::to_value(&spec)
+        .map_err(|e| Error::internal(format!("serializing ProceduralEnvSpec: {e}")))?;
+    let name = spec.name.clone();
+    let record = RlEnv {
+        id: String::new(),
+        name: spec.name,
+        description: spec.description,
+        source: RlEnvSource::Custom,
+        difficulty: req.difficulty,
+        base_model_id: req.base_model_id,
+        base_model_kind,
+        rationale: req.rationale,
+        goal: None,
+        generated_by: None,
+        resolution: spec.resolution,
+        fps: spec.fps,
+        max_steps: spec.max_steps,
+        action_space: from_data_action_space(&spec.action_space),
+        classes,
+        objectives,
+        spec: Some(spec_json),
+        preview_url: String::new(),
+        created: rfc3339(unix_now()),
+    };
+    Ok(ValidatedCustomEnv { name, record })
+}
+
+/// Instantiates a built-in or saved procedural [`Environment`] using `get_saved` for non-built-in ids.
+pub(crate) fn instantiate_env_meta(
+    id: &str,
+    get_saved: impl FnOnce(&str) -> Result<RlEnv>,
+) -> Result<(Box<dyn Environment>, Vec<String>, RlEnv)> {
+    if let Some(name) = id.strip_prefix("builtin:") {
+        let meta = builtin_env_meta(name).ok_or_else(|| err_env_not_found(id))?;
+        let env = create_env(
+            name,
+            EnvConfig {
+                resolution: meta.resolution,
+                fps: meta.fps,
+                max_steps: meta.max_steps,
+                continuous: None,
+            },
+        )
+        .map_err(|e| Error::internal(format!("instantiating built-in env '{name}': {e}")))?;
+        let classes = meta.classes.clone();
+        return Ok((env, classes, meta));
+    }
+    let meta = get_saved(id)?;
+    let spec_val = meta
+        .spec
+        .clone()
+        .ok_or_else(|| Error::internal(format!("RL environment '{id}' is missing its spec")))?;
+    let spec: ProceduralEnvSpec = serde_json::from_value(spec_val)
+        .map_err(|e| Error::internal(format!("parsing spec of RL environment '{id}': {e}")))?;
+    let proc_env = ProceduralEnv::new(spec)
+        .map_err(|e| Error::internal(format!("building ProceduralEnv '{id}': {e}")))?;
+    let classes = proc_env.class_names().to_vec();
+    Ok((Box::new(proc_env), classes, meta))
 }
 
 /// Renders a deterministic PNG preview of any [`Environment`] at `(seed, step)`.
