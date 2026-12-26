@@ -2,23 +2,26 @@
 //! distillation into [`folo_omni::OmniTrainer`].
 
 use crate::common;
+use std::sync::Arc;
 
 mod resume_and_mixed;
 
 use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::{FrameBox, FrameNormalize, SequenceLoader, SequenceLoaderConfig};
+use folo_data::world::{
+    FrameBox, FrameNormalize, SequenceBatch, SequenceLoader, SequenceLoaderConfig, WorldDataset,
+};
 use folo_nn::Module;
 use folo_omni::{
-    FoloOmniModel, FrozenVisionTeacher, OmniModelConfig, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
-    OmniTrainer, VisionTeacherConfig,
+    FoloOmniModel, FrozenVisionTeacher, OmniModelConfig, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer,
+    VisionTeacherConfig,
 };
 use folo_test_support::TestDir;
 use folo_vision::loss::LossConfig;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::nms::NmsConfig;
-use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
+use folo_world::{WorldVae, WorldVaeConfig};
 
 use common::{arena_classes, make_arena_world_ds, tiny_arena_model_cfg, to_cpu_f32};
 
@@ -95,6 +98,51 @@ pub(crate) fn make_biased_v2_teacher(num_classes: usize, cls_biases: &[f32], see
         }
     }
     model
+}
+
+fn arena_teacher(classes: &[String], seed: u64, cfg: VisionTeacherConfig) -> FrozenVisionTeacher {
+    FrozenVisionTeacher::new(
+        make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], seed),
+        classes.to_vec(),
+        classes,
+        cfg,
+    )
+    .unwrap()
+}
+
+fn student_trainer(
+    mcfg: &OmniModelConfig,
+    seed: u64,
+    ds: &Arc<dyn WorldDataset>,
+    cfg: OmniTrainConfig,
+    run_dir: Option<std::path::PathBuf>,
+) -> folo_omni::Result<OmniTrainer> {
+    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(seed)).unwrap();
+    OmniTrainer::new_world(model, ds.clone(), None, cfg, run_dir)
+}
+
+fn mixed_batch(ds: &Arc<dyn WorldDataset>, seed: u64) -> SequenceBatch {
+    let loader = SequenceLoader::new(
+        ds.clone(),
+        SequenceLoaderConfig {
+            batch_size: 2,
+            context_len: 2,
+            rollout_len: 1,
+            size: [32, 32],
+            normalize: FrameNormalize::NegOneToOne,
+            load_boxes: true,
+            shuffle: false,
+            seed,
+            ..SequenceLoaderConfig::default()
+        },
+    )
+    .unwrap();
+    let mut batch = loader.epoch(0).next().unwrap().unwrap();
+    // Leave the first row labeled and clear every frame in the second row.
+    for slot in &mut batch.frame_boxes.as_mut().unwrap()[1] {
+        slot.clear();
+    }
+    batch
 }
 
 pub(crate) fn fast_joint_cfg(
@@ -459,16 +507,7 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
 
     // 1. Legacy Joint mode without vision_teacher rejects box-free dataset.
     let legacy_cfg = fast_joint_cfg(1, 2, 302, VisionTeacherConfig::default());
-    assert!(
-        OmniTrainer::new_world(
-            FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(303)).unwrap(),
-            raw_ds.clone(),
-            None,
-            legacy_cfg,
-            None,
-        )
-        .is_err()
-    );
+    assert!(student_trainer(&mcfg, 303, &raw_ds, legacy_cfg, None).is_err());
 
     // 2. Latent trainer cleanly rejects `with_vision_teacher` (no RGB pixel frames available).
     {
@@ -477,16 +516,10 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
             &mut Rng::seed(304),
         )
         .unwrap();
-        let latent_mcfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [128, 128],
-            classes.len(),
-            2,
-            WorldActionConfig::Discrete { num_actions: 9 },
-        )
-        .with_class_names(classes.clone())
-        .with_latent(4, 4)
-        .with_reward_done(false);
+        let latent_mcfg = crate::common::tiny_disc_cfg([128, 128], classes.len(), 2, 9)
+            .with_class_names(classes.clone())
+            .with_latent(4, 4)
+            .with_reward_done(false);
         let latent_cfg = OmniTrainConfig {
             mode: OmniTrainMode::WorldSelfSupervised,
             epochs: 1,
@@ -506,13 +539,11 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
             None,
         )
         .unwrap();
-        let vt = FrozenVisionTeacher::new(
-            make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], 307),
-            classes.clone(),
+        let vt = arena_teacher(
             &classes,
+            307,
             VisionTeacherConfig { enabled: true, ..VisionTeacherConfig::default() },
-        )
-        .unwrap();
+        );
         assert!(latent_tr.with_vision_teacher(vt).is_err());
     }
 
@@ -525,14 +556,8 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
         pseudo_label_weight: 0.5,
         ..VisionTeacherConfig::default()
     };
-    let mut unattached = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(308)).unwrap(),
-        raw_ds.clone(),
-        None,
-        fast_joint_cfg(1, 2, 309, vt_cfg.clone()),
-        None,
-    )
-    .unwrap();
+    let mut unattached =
+        student_trainer(&mcfg, 308, &raw_ds, fast_joint_cfg(1, 2, 309, vt_cfg.clone()), None).unwrap();
     assert!(unattached.run(None, None).is_err(), "running without attaching teacher must error");
 
     // 4. Two identical runs on the box-free dataset must be bit-for-bit identical, update both
@@ -540,13 +565,7 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
     let run_once = || {
         let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(310)).unwrap();
         let before_student = snapshot_named_bits(&model);
-        let teacher = FrozenVisionTeacher::new(
-            make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], 311),
-            classes.clone(),
-            &classes,
-            vt_cfg.clone(),
-        )
-        .unwrap();
+        let teacher = arena_teacher(&classes, 311, vt_cfg.clone());
         let before_teacher = teacher.fingerprint().unwrap();
         let mut trainer = OmniTrainer::new_world(
             model,
@@ -577,18 +596,12 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
     assert!(count_a > 0 && sum_a.teacher_pseudo_boxes_generated == count_a);
 
     // Non-zero gradient updates in both `detect_head` and perception (`encoder.` + `neck.`).
-    assert!(
-        max_param_diff_prefix(&before_a, &after_a, "detect_head.") > 1e-6,
-        "expected non-zero updates in detect_head from teacher pseudo-labels"
-    );
-    assert!(
-        max_param_diff_prefix(&before_a, &after_a, "encoder.") > 1e-6,
-        "expected non-zero updates in perception encoder"
-    );
-    assert!(
-        max_param_diff_prefix(&before_a, &after_a, "neck.") > 1e-6,
-        "expected non-zero updates in perception neck"
-    );
+    for prefix in ["detect_head.", "encoder.", "neck."] {
+        assert!(
+            max_param_diff_prefix(&before_a, &after_a, prefix) > 1e-6,
+            "expected non-zero updates in {prefix} from teacher pseudo-labels"
+        );
+    }
 
     // Exact deterministic parity across two runs with the same seed.
     assert_eq!(count_a, count_b);
@@ -598,24 +611,12 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
 
     // 5. Truncated BPTT (`bptt_steps = 2`) with frozen teacher on box-free video also works cleanly.
     let bptt_cfg = OmniTrainConfig { bptt_steps: 2, ..fast_joint_cfg(1, 2, 313, vt_cfg.clone()) };
-    let bptt_teacher = FrozenVisionTeacher::new(
-        make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], 314),
-        classes.clone(),
-        &classes,
-        vt_cfg,
-    )
-    .unwrap();
+    let bptt_teacher = arena_teacher(&classes, 314, vt_cfg);
     let bptt_teacher_before = bptt_teacher.fingerprint().unwrap();
-    let mut bptt_tr = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg, &mut Rng::seed(315)).unwrap(),
-        raw_ds,
-        None,
-        bptt_cfg,
-        None,
-    )
-    .unwrap()
-    .with_vision_teacher(bptt_teacher)
-    .unwrap();
+    let mut bptt_tr = student_trainer(&mcfg, 315, &raw_ds, bptt_cfg, None)
+        .unwrap()
+        .with_vision_teacher(bptt_teacher)
+        .unwrap();
     let bptt_sum = bptt_tr.run(None, None).unwrap();
     assert!(bptt_sum.final_train_loss.is_finite() && bptt_sum.teacher_pseudo_boxes_generated > 0);
     assert_eq!(
@@ -637,35 +638,23 @@ fn override_ground_truth_false_preserves_gt_and_disabled_is_bit_identical() {
         .with_iou_head(false);
 
     // Run A: Baseline with NO vision teacher attached.
-    let mut tr_base = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(402)).unwrap(),
-        boxed_ds.clone(),
-        None,
-        fast_joint_cfg(1, 2, 403, VisionTeacherConfig::default()),
-        None,
-    )
-    .unwrap();
+    let trainer = |cfg| student_trainer(&mcfg, 402, &boxed_ds, fast_joint_cfg(1, 2, 403, cfg), None).unwrap();
+    let with_teacher = |cfg: VisionTeacherConfig| {
+        let teacher = arena_teacher(&classes, 404, cfg.clone());
+        trainer(cfg).with_vision_teacher(teacher).unwrap()
+    };
+    let mut tr_base = trainer(VisionTeacherConfig::default());
     let sum_base = tr_base.run(None, None).unwrap();
     let snap_base = snapshot_named_bits(tr_base.model());
 
     // Run B: Teacher attached with `enabled = false` -> 100% bit-identical to baseline.
-    let disabled_teacher = FrozenVisionTeacher::new(
-        make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], 404),
-        classes.clone(),
+    let disabled_teacher = arena_teacher(
         &classes,
+        404,
         VisionTeacherConfig { enabled: false, ..VisionTeacherConfig::default() },
-    )
-    .unwrap();
-    let mut tr_disabled = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(402)).unwrap(),
-        boxed_ds.clone(),
-        None,
-        fast_joint_cfg(1, 2, 403, VisionTeacherConfig::default()),
-        None,
-    )
-    .unwrap()
-    .with_vision_teacher(disabled_teacher)
-    .unwrap();
+    );
+    let mut tr_disabled =
+        trainer(VisionTeacherConfig::default()).with_vision_teacher(disabled_teacher).unwrap();
     let sum_disabled = tr_disabled.run(None, None).unwrap();
     assert_eq!(tr_disabled.teacher_pseudo_boxes_generated(), 0);
     assert_eq!(sum_base.final_train_loss.total.to_bits(), sum_disabled.final_train_loss.total.to_bits());
@@ -679,68 +668,17 @@ fn override_ground_truth_false_preserves_gt_and_disabled_is_bit_identical() {
         pseudo_label_weight: 0.25,
         ..VisionTeacherConfig::default()
     };
-    let keep_gt_teacher = FrozenVisionTeacher::new(
-        make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], 404),
-        classes.clone(),
-        &classes,
-        keep_gt_cfg.clone(),
-    )
-    .unwrap();
-    let mut tr_keep_gt = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(402)).unwrap(),
-        boxed_ds.clone(),
-        None,
-        fast_joint_cfg(1, 2, 403, keep_gt_cfg.clone()),
-        None,
-    )
-    .unwrap()
-    .with_vision_teacher(keep_gt_teacher)
-    .unwrap();
+    let mut tr_keep_gt = with_teacher(keep_gt_cfg.clone());
     let sum_keep_gt = tr_keep_gt.run(None, None).unwrap();
     assert_eq!(tr_keep_gt.teacher_pseudo_boxes_generated(), 0);
     assert_eq!(sum_base.final_train_loss.total.to_bits(), sum_keep_gt.final_train_loss.total.to_bits());
     assert_named_bits_eq(&snap_base, &snapshot_named_bits(tr_keep_gt.model()), "override_ground_truth=false");
 
     // Run D: Partially-labeled batch (sample 0 keeps real GT, sample 1 has empty GT and gets pseudo-labels).
-    let loader = SequenceLoader::new(
-        boxed_ds.clone(),
-        SequenceLoaderConfig {
-            batch_size: 2,
-            context_len: 2,
-            rollout_len: 1,
-            size: [32, 32],
-            normalize: FrameNormalize::NegOneToOne,
-            load_boxes: true,
-            shuffle: false,
-            seed: 405,
-            ..SequenceLoaderConfig::default()
-        },
-    )
-    .unwrap();
-    let mut partial_batch = loader.epoch(0).next().unwrap().unwrap();
+    let partial_batch = mixed_batch(&boxed_ds, 405);
     let real_gt_sample0 = partial_batch.frame_boxes.as_ref().unwrap()[0].clone();
     assert!(real_gt_sample0.iter().any(|f| !f.is_empty()), "sample 0 must have real GT boxes");
-    // Clear sample 1's boxes to simulate an unlabeled frame alongside a labeled frame.
-    for slot in &mut partial_batch.frame_boxes.as_mut().unwrap()[1] {
-        slot.clear();
-    }
-    let partial_teacher = FrozenVisionTeacher::new(
-        make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], 404),
-        classes.clone(),
-        &classes,
-        keep_gt_cfg.clone(),
-    )
-    .unwrap();
-    let mut tr_partial = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(402)).unwrap(),
-        boxed_ds.clone(),
-        None,
-        fast_joint_cfg(1, 2, 403, keep_gt_cfg),
-        None,
-    )
-    .unwrap()
-    .with_vision_teacher(partial_teacher)
-    .unwrap();
+    let mut tr_partial = with_teacher(keep_gt_cfg);
     let partial_loss = tr_partial.step_world_batch(&partial_batch).unwrap();
     assert!(partial_loss.is_finite());
     assert!(
@@ -755,23 +693,7 @@ fn override_ground_truth_false_preserves_gt_and_disabled_is_bit_identical() {
         pseudo_label_weight: 0.25,
         ..VisionTeacherConfig::default()
     };
-    let override_teacher = FrozenVisionTeacher::new(
-        make_biased_v2_teacher(classes.len(), &[2.5, -5.0, 2.0, -5.0], 404),
-        classes.clone(),
-        &classes,
-        override_cfg.clone(),
-    )
-    .unwrap();
-    let mut tr_override = OmniTrainer::new_world(
-        FoloOmniModel::new(mcfg, &mut Rng::seed(402)).unwrap(),
-        boxed_ds,
-        None,
-        fast_joint_cfg(1, 2, 403, override_cfg),
-        None,
-    )
-    .unwrap()
-    .with_vision_teacher(override_teacher)
-    .unwrap();
+    let mut tr_override = with_teacher(override_cfg);
     let sum_override = tr_override.run(None, None).unwrap();
     assert!(sum_override.final_train_loss.is_finite());
     assert!(sum_override.teacher_pseudo_boxes_generated > 0);

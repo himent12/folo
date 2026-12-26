@@ -12,7 +12,7 @@ use folo_omni::engine::tta::{
     TtaCropRect, centered_crop_rect, cmp_detection_desc, fuse_tta_views, fuse_tta_views_with_crops,
     unmap_view_detection,
 };
-use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale, OmniTtaConfig, detect_image_tta};
+use folo_omni::{FoloOmniModel, OmniTtaConfig, detect_image_tta};
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::WorldActionConfig;
@@ -483,14 +483,7 @@ fn config_serde_and_validation_errors() {
     }
 
     // Unwrapped latent FoloOmniModel must be rejected (must wrap in LatentOmniModel).
-    let lat_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 128],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_latent(4, 4);
+    let lat_cfg = crate::common::tiny_disc_cfg([128, 128], 3, 2, 4).with_latent(4, 4);
     let unwrapped_latent = FoloOmniModel::new(lat_cfg, &mut Rng::seed(99)).expect("unwrapped latent");
     assert!(detect_image_tta(&unwrapped_latent, &img, &nms, 0.0, &OmniTtaConfig::single_view()).is_err());
 }

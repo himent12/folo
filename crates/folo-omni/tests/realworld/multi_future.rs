@@ -114,46 +114,28 @@ fn decoded_forecast_frames_include_feedback_while_spread_uses_raw_endpoints() {
 #[test]
 fn antithetic_noise_symmetry_and_forward_plans_replay() {
     // Verify exact antithetic negation `z[2i + 1] == -z[2i]` for even and odd K.
-    let mut rng_even = Rng::seed(2025);
-    let z_even = sample_initial_noise(
-        FutureNoiseStrategy::Antithetic,
-        4,
-        3,
-        8,
-        8,
-        DType::F32,
-        Device::Cpu,
-        &mut rng_even,
-    )
-    .unwrap();
-    assert_eq!(z_even.dims(), &[4, 3, 8, 8]);
-    let vals = to_cpu_f32(&z_even);
-    let stride = 3 * 8 * 8;
-    for pair in 0..2 {
-        let a = &vals[(2 * pair) * stride..(2 * pair + 1) * stride];
-        let b = &vals[(2 * pair + 1) * stride..(2 * pair + 2) * stride];
-        for (&va, &vb) in a.iter().zip(b) {
-            assert_eq!(va.to_bits(), (-vb).to_bits(), "antithetic pair must be exact negation");
+    for (k, side, seed, pairs) in [(4, 8, 2025, 2), (5, 4, 2026, 1)] {
+        let z = sample_initial_noise(
+            FutureNoiseStrategy::Antithetic,
+            k,
+            3,
+            side,
+            side,
+            DType::F32,
+            Device::Cpu,
+            &mut Rng::seed(seed),
+        )
+        .unwrap();
+        assert_eq!(z.dims(), &[k, 3, side, side]);
+        let stride = 3 * side * side;
+        let vals = to_cpu_f32(&z);
+        for pair in 0..pairs {
+            let start = 2 * pair * stride;
+            let (a, b) = vals[start..start + 2 * stride].split_at(stride);
+            for (&va, &vb) in a.iter().zip(b) {
+                assert_eq!(va.to_bits(), (-vb).to_bits(), "K={k} pair {pair} must be exact negation");
+            }
         }
-    }
-
-    let mut rng_odd = Rng::seed(2026);
-    let z_odd = sample_initial_noise(
-        FutureNoiseStrategy::Antithetic,
-        5,
-        3,
-        4,
-        4,
-        DType::F32,
-        Device::Cpu,
-        &mut rng_odd,
-    )
-    .unwrap();
-    assert_eq!(z_odd.dims(), &[5, 3, 4, 4]);
-    let odd_vals = to_cpu_f32(&z_odd);
-    let odd_stride = 3 * 4 * 4;
-    for (&va, &vb) in odd_vals[0..odd_stride].iter().zip(&odd_vals[odd_stride..2 * odd_stride]) {
-        assert_eq!(va.to_bits(), (-vb).to_bits());
     }
 
     // End-to-end CPU forecast parity across ResolvedFrame and FuturePyramid decode sources.
@@ -419,8 +401,13 @@ fn multimodal_objective_preset_and_self_forcing_ode_steps_smoke() {
 
     let ds_dir = TestDir::new("omni-multimodal-sf-ds");
     let ds = make_arena_world_ds(&ds_dir, 2, 8, true, 4043);
-    for bptt_steps in [1usize, 2] {
-        let out_dir = TestDir::new(&format!("omni-multimodal-sf-bptt{bptt_steps}"));
+    // One- and two-step Self-Forcing, both with a two-step ODE.
+    for (bptt_steps, self_forcing_steps, seed, model_seed, label) in [
+        (1, 1, 4045, 4051, "omni-multimodal-sf-bptt1"),
+        (2, 1, 4046, 4052, "omni-multimodal-sf-bptt2"),
+        (1, 2, 4060, 4061, "omni-multimodal-sf2-ode2"),
+    ] {
+        let out_dir = TestDir::new(label);
         let tcfg = OmniTrainConfig {
             epochs: 1,
             batch_size: 2,
@@ -428,15 +415,15 @@ fn multimodal_objective_preset_and_self_forcing_ode_steps_smoke() {
             use_ema: false,
             bptt_steps,
             self_forcing_prob: 1.0,
-            self_forcing_steps: 1,
+            self_forcing_steps,
             self_forcing_ode_steps: 2,
             val_every: 0,
             objective: mm.clone(),
-            seed: 4044 + bptt_steps as u64,
+            seed,
             ..OmniTrainConfig::default()
         };
         let mut trainer = OmniTrainer::new_world(
-            make_tiny_arena_model(4050 + bptt_steps as u64, 2),
+            make_tiny_arena_model(model_seed, 2),
             ds.clone(),
             None,
             tcfg,
@@ -447,34 +434,6 @@ fn multimodal_objective_preset_and_self_forcing_ode_steps_smoke() {
         assert!(summary.final_train_loss.is_finite());
         assert_eq!(summary.steps_completed, 1);
     }
-
-    // 4. Multi-step Self-Forcing (self_forcing_steps = 2) with multi-step ODE (ode_steps = 2).
-    let out_sf2 = TestDir::new("omni-multimodal-sf2-ode2");
-    let tcfg_sf2 = OmniTrainConfig {
-        epochs: 1,
-        batch_size: 2,
-        warmup_epochs: 0.0,
-        use_ema: false,
-        bptt_steps: 1,
-        self_forcing_prob: 1.0,
-        self_forcing_steps: 2,
-        self_forcing_ode_steps: 2,
-        val_every: 0,
-        objective: mm,
-        seed: 4060,
-        ..OmniTrainConfig::default()
-    };
-    let mut trainer_sf2 = OmniTrainer::new_world(
-        make_tiny_arena_model(4061, 2),
-        ds,
-        None,
-        tcfg_sf2,
-        Some(out_sf2.path().to_path_buf()),
-    )
-    .unwrap();
-    let summary_sf2 = trainer_sf2.run_steps(1, None, None).unwrap();
-    assert!(summary_sf2.final_train_loss.is_finite());
-    assert_eq!(summary_sf2.steps_completed, 1);
 }
 
 #[test]

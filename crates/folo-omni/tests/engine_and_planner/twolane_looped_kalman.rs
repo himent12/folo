@@ -24,8 +24,8 @@ use folo_omni::{
 
 use super::{
     assert_all_finite, assert_bits_eq, assert_close, clone_eval_on, cont_space, gpu, gpu_plan_lock,
-    gpu_supports_f16, make_test_image, make_tiny_model, max_and_mean_abs_diff, neural_obj,
-    perturb_zero_inits, tiny_disc_cfg, to_cpu_f32,
+    gpu_supports_f16, make_test_image, make_tiny_model, max_and_mean_abs_diff, neural_obj, tiny_disc_cfg,
+    to_cpu_f32,
 };
 
 fn make_mem_gated_model(action: WorldActionConfig, seed: u64) -> FoloOmniModel {
@@ -37,8 +37,7 @@ fn make_mem_gated_model(action: WorldActionConfig, seed: u64) -> FoloOmniModel {
         .with_reward_done(true)
         .with_object_prior(true)
         .with_predictive_fusion(true);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let model = crate::common::perturbed_model(cfg, &mut rng);
     model.eval();
     model
 }
@@ -219,8 +218,7 @@ fn bridge_loops_config_serde_folo_io_zero_extra_params_and_step0_identity() {
 fn bridge_loops_finite_difference_grad_check_and_iterative_refinement() {
     let mut rng = Rng::seed(7301);
     let cfg = tiny_disc_cfg([32, 32], 3, 2, 4).with_memory_channels(4).with_bridge_loops(2);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let model = crate::common::perturbed_model(cfg, &mut rng);
     model.train();
 
     let ctx_in = Tensor::randn([1, 6, 32, 32], 0.0, 0.35, &mut rng);
@@ -413,19 +411,8 @@ fn omni_planner_qmc_sampling_backward_compat_and_continuous_cem_mppi() {
     let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
 
     // Default config omits `qmc_sampling` on serde and defaults to false on legacy JSON.
-    let base_pcfg = OmniPlannerConfig::new(
-        PlannerConfig {
-            kind: PlannerKind::Cem,
-            horizon: 2,
-            num_samples: 8,
-            num_elites: 3,
-            iterations: 2,
-            seed: 42,
-            ..PlannerConfig::default()
-        },
-        neural_obj(),
-    )
-    .with_nms(NmsConfig::default());
+    let base_pcfg = OmniPlannerConfig::new(PlannerConfig::cem(2, 8, 3, 2).with_seed(42), neural_obj())
+        .with_nms(NmsConfig::default());
     assert!(!base_pcfg.qmc_sampling);
     let json = serde_json::to_string(&base_pcfg).unwrap();
     assert!(!json.contains("qmc_sampling"), "default qmc_sampling=false must be omitted: {json}");
@@ -487,8 +474,7 @@ fn review_regressions_bridge_serde_ensemble_and_kalman_gating() {
         .with_object_prior(true)
         .with_predictive_fusion(true)
         .with_bridge_loops(2);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let model = crate::common::perturbed_model(cfg, &mut rng);
     model.eval();
     let ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.4, &mut rng);
     let act = Tensor::from_slice(&[1u32], [1]).unwrap();

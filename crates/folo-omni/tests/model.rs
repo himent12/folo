@@ -7,14 +7,15 @@ mod common;
 use common::{
     assert_bits_eq, assert_close, assert_grads_close, clone_eval_on, disc_space, gpu, gpu_plan_lock,
     make_future_pyramid, make_test_image, map_err, perturb_zero_inits, sq_mean_sum, tiny_cfg, to_cpu_f32,
+    write_raw_omni_bytes,
 };
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Tensor, autocast, no_grad};
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FloatDType, FoloFile, write_weights_any};
-use folo_nn::{Module, TensorKind};
+use folo_nn::Module;
+use folo_nn::io::{FloatDType, FoloFile};
 use folo_test_support::TestDir;
 use folo_vision::model::HeadMode;
 use folo_vision::nms::NmsConfig;
@@ -84,13 +85,7 @@ fn config_validation_scales_and_conversions() {
         tiny_cfg(64, 64, 2, 2).with_max_grid_hw(4),
         tiny_cfg(64, 64, 2, 2).with_max_grid_hw(MAX_GRID_HW + 1),
         tiny_cfg(64, 64, 2, 2).with_memory_channels(3),
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [64, 64],
-            2,
-            2,
-            WorldActionConfig::Discrete { num_actions: MAX_ACTION_SIZE + 1 },
-        ),
+        crate::common::tiny_disc_cfg([64, 64], 2, 2, MAX_ACTION_SIZE + 1),
         bad_ch,
         bad_ds,
         tiny_cfg(64, 64, 2, 2).with_latent(4, 4),
@@ -643,24 +638,6 @@ fn io_round_trip_bytes_disk_f16_and_validation() {
     )
     .unwrap();
     assert!(load_omni_weights_from_bytes(wbytes).is_err());
-}
-
-struct DummyMapModule(Vec<(String, Tensor)>);
-impl Module for DummyMapModule {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        for (name, tensor) in &self.0 {
-            f(name, tensor, TensorKind::Parameter);
-        }
-    }
-}
-
-fn write_raw_omni_bytes(meta: &OmniWeightsMeta, tensors: Vec<(String, Tensor)>) -> Vec<u8> {
-    let fm = FileMetadata::from(
-        CustomMetadata::new(omni_task_kind(), FileKind::Weights, meta.model.scale.as_str(), meta).unwrap(),
-    );
-    let mut buf = Vec::new();
-    write_weights_any(&mut buf, &fm, &DummyMapModule(tensors)).unwrap();
-    buf
 }
 
 #[test]

@@ -6,14 +6,11 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, no_grad};
 use folo_data::{Image, Letterbox, LetterboxOptions};
 use folo_nn::Module;
-use folo_omni::{
-    FoloOmniModel, OmniModelConfig, OmniScale, OmniTileConfig, detect_image_tiled, unmap_tile_detections,
-};
+use folo_omni::{FoloOmniModel, OmniTileConfig, detect_image_tiled, unmap_tile_detections};
 use folo_vision::boxes::Xyxy;
 use folo_vision::fusion::BoxFusion;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::tile::{TileMergeMetric, TileRect, merge_tiled_detections};
-use folo_world::WorldActionConfig;
 
 /// Raise classification head biases slightly so untrained tiny test models emit real, deterministic
 /// detections across tiles rather than vacuous empty lists.
@@ -29,11 +26,8 @@ fn boost_cls_biases(omni: &FoloOmniModel, bias_val: f32) {
 
 fn make_active_tiny_model(hw: [usize; 2], seed: u64) -> FoloOmniModel {
     let mut rng = Rng::seed(seed);
-    let cfg =
-        OmniModelConfig::new(OmniScale::TinyTest, hw, 3, 2, WorldActionConfig::Discrete { num_actions: 4 })
-            .with_iou_head(true);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    common::perturb_zero_inits(&model, &mut rng);
+    let cfg = crate::common::tiny_disc_cfg(hw, 3, 2, 4).with_iou_head(true);
+    let model = crate::common::perturbed_model(cfg, &mut rng);
     boost_cls_biases(&model, 0.25);
     model.eval();
     model
@@ -244,17 +238,8 @@ fn latent_omni_model_tiled_end_to_end_and_batch_parity() {
     vae_cfg.groups = 4;
     vae_cfg.latent_scale = 0.18215;
     let vae = WorldVae::new(vae_cfg, &mut rng).unwrap();
-    let mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 128],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_latent(4, 4)
-    .with_iou_head(true);
-    let omni = FoloOmniModel::new(mcfg, &mut rng).unwrap();
-    common::perturb_zero_inits(&omni, &mut rng);
+    let mcfg = crate::common::tiny_disc_cfg([128, 128], 3, 2, 4).with_latent(4, 4).with_iou_head(true);
+    let omni = crate::common::perturbed_model(mcfg, &mut rng);
     boost_cls_biases(&omni, 0.25);
     let latent = LatentOmniModel::new(omni, vae).unwrap();
     latent.eval();

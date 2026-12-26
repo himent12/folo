@@ -12,20 +12,18 @@ use std::sync::Arc;
 
 use common::{
     assert_bits_eq, assert_close, clone_eval_on, disc_space, gpu, gpu_plan_lock, make_future_pyramid,
-    make_test_image, perturb_zero_inits, sample_euler, small_sota_ac_cfg, sq_mean_sum, to_cpu_f32,
+    make_test_image, sample_euler, small_sota_ac_cfg, sq_mean_sum, to_cpu_f32,
 };
 use folo_api::{OmniAxis, OmniPlanObjective, OmniTrainMode};
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::{
-    Action, FrameBox, WorldDataset, WorldSynthConfig, env_entity_classes, open_world, write_world_synth,
-};
+use folo_data::world::{Action, FrameBox, WorldDataset};
 use folo_nn::{Module, MultiHeadAttention, MultiHeadAttentionConfig, RoPE2d};
 use folo_test_support::TestDir;
 use folo_vision::boxes::Xyxy;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::{OdeSolver, SampleConfig, SpatialCodec, WorldActionConfig, WorldVae, WorldVaeConfig};
+use folo_world::{OdeSolver, SampleConfig, SpatialCodec, WorldVae, WorldVaeConfig};
 
 use folo_omni::{
     BatchedOmniRolloutEngine, BatchedPriorMode, FoloOmniModel, LatentOmniModel, ObjectAwareBranchScorer,
@@ -38,27 +36,19 @@ use folo_omni::{
 
 fn nonsquare_model_cfg(w: usize, h: usize, nc: usize, ctx_len: usize, num_actions: usize) -> OmniModelConfig {
     let names = (0..nc).map(|i| format!("cls{i}")).collect();
-    OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [w, h],
-        nc,
-        ctx_len,
-        WorldActionConfig::Discrete { num_actions },
-    )
-    .with_class_names(names)
-    .with_memory_channels(8)
-    .with_reward_done(true)
-    .with_iou_head(true)
-    .with_o2o_head(true)
-    .with_object_prior(true)
-    .with_predictive_fusion(true)
+    crate::common::tiny_disc_cfg([w, h], nc, ctx_len, num_actions)
+        .with_class_names(names)
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_iou_head(true)
+        .with_o2o_head(true)
+        .with_object_prior(true)
+        .with_predictive_fusion(true)
 }
 
 fn build_perturbed_model(cfg: OmniModelConfig, seed: u64) -> FoloOmniModel {
     let mut rng = Rng::seed(seed);
-    let model = FoloOmniModel::new(cfg, &mut rng).expect("construct FoloOmniModel");
-    perturb_zero_inits(&model, &mut rng);
-    model
+    crate::common::perturbed_model(cfg, &mut rng)
 }
 
 fn expected_anchor_count(w: usize, h: usize, strides: [u32; 3]) -> usize {
@@ -485,19 +475,13 @@ fn nonsquare_latent_omni_256x128_and_128x256_forward_rollout_and_temporal() {
     for (idx, [w, h]) in [[256usize, 128usize], [128usize, 256usize]].into_iter().enumerate() {
         let mut rng = Rng::seed(3200 + idx as u64 * 17);
         let vae = WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8), &mut rng).unwrap();
-        let cfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [w, h],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_class_names(vec!["a".into(), "b".into(), "c".into()])
-        .with_latent(4, 4)
-        .with_memory_channels(8)
-        .with_reward_done(true)
-        .with_object_prior(true)
-        .with_predictive_fusion(true);
+        let cfg = crate::common::tiny_disc_cfg([w, h], 3, 2, 4)
+            .with_class_names(vec!["a".into(), "b".into(), "c".into()])
+            .with_latent(4, 4)
+            .with_memory_channels(8)
+            .with_reward_done(true)
+            .with_object_prior(true)
+            .with_predictive_fusion(true);
         assert_eq!(cfg.operating_size(), [w / 4, h / 4]);
         assert_eq!(cfg.detection_strides(), [32, 64, 128]);
 
@@ -545,8 +529,7 @@ fn nonsquare_latent_omni_256x128_and_128x256_forward_rollout_and_temporal() {
 
 #[test]
 fn nonsquare_objective_corner_boxes_and_trainer() {
-    let arena_cls: Vec<String> =
-        env_entity_classes("arena").unwrap().iter().map(|s| (*s).to_string()).collect();
+    let arena_cls = crate::common::arena_classes();
 
     for (idx, [w, h]) in [[96usize, 64usize], [64usize, 96usize]].into_iter().enumerate() {
         // Asymmetric corner box: far-right-top on landscape, far-bottom-left on portrait.
@@ -601,19 +584,13 @@ fn nonsquare_objective_corner_boxes_and_trainer() {
         );
 
         // 3. OmniObjective::compute_joint_step with full multi-task terms + subcell loss.
-        let mcfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [w, h],
-            arena_cls.len(),
-            2,
-            WorldActionConfig::Discrete { num_actions: 9 },
-        )
-        .with_class_names(arena_cls.clone())
-        .with_memory_channels(8)
-        .with_reward_done(true)
-        .with_iou_head(true)
-        .with_object_prior(true)
-        .with_predictive_fusion(true);
+        let mcfg = crate::common::tiny_disc_cfg([w, h], arena_cls.len(), 2, 9)
+            .with_class_names(arena_cls.clone())
+            .with_memory_channels(8)
+            .with_reward_done(true)
+            .with_iou_head(true)
+            .with_object_prior(true)
+            .with_predictive_fusion(true);
         let model = build_perturbed_model(mcfg.clone(), 4200 + idx as u64);
 
         let obj_cfg = OmniObjectiveConfig {
@@ -698,18 +675,8 @@ fn nonsquare_objective_corner_boxes_and_trainer() {
         // 4. OmniTrainer::new_world + run(1 epoch with validation) on synthetic non-square arena dataset.
         let ds_dir = TestDir::new(&format!("omni-ns-ds-{w}x{h}"));
         let run_dir = TestDir::new(&format!("omni-ns-run-{w}x{h}"));
-        let synth = WorldSynthConfig {
-            environment: "arena".into(),
-            episodes: 4,
-            val_fraction: 0.25,
-            resolution: [w as u32, h as u32],
-            max_steps: 5,
-            seed: 4400 + idx as u64,
-            include_boxes: true,
-            ..WorldSynthConfig::default()
-        };
-        write_world_synth(&synth, ds_dir.path()).unwrap();
-        let split = open_world(ds_dir.path()).unwrap();
+        let split =
+            crate::common::write_arena(&ds_dir, 4, 0.25, [w as u32, h as u32], 5, true, 4400 + idx as u64);
         let train_ds: Arc<dyn WorldDataset> = Arc::new(split.train);
         let val_ds: Option<Arc<dyn WorldDataset>> =
             (!split.val.is_empty()).then(|| Arc::new(split.val) as Arc<dyn WorldDataset>);

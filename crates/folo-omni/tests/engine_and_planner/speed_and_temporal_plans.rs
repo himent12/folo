@@ -18,9 +18,9 @@ use folo_omni::{
 };
 
 use super::{
-    assert_close, assert_dets_close, boost_cls_bias, clone_eval_on, disc_acts, gpu, gpu_plan_lock,
-    gpu_supports_f16, make_test_image, make_tiny_model, max_and_mean_abs_diff, perturb_zero_inits,
-    sample_euler, td_pair, tensor_max_abs, tiny_disc_cfg,
+    assert_close, assert_dets_close, assert_temporal_dets, boost_cls_bias, clone_eval_on, disc_acts, gpu,
+    gpu_plan_lock, gpu_supports_f16, make_test_image, make_tiny_model, max_and_mean_abs_diff, sample_euler,
+    td_pair, tensor_max_abs, tiny_disc_cfg,
 };
 
 #[test]
@@ -439,14 +439,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
                     e.detect_next(&frames[i + 1], Some(a)).unwrap(),
                 );
                 assert_eq!(op.used_prior, oe.used_prior);
-                assert_dets_close(&op.detections, &oe.detections, stol, btol, "td gpu dets");
-                assert_dets_close(
-                    &op.anticipated_detections,
-                    &oe.anticipated_detections,
-                    stol,
-                    btol,
-                    "td gpu ant",
-                );
+                assert_temporal_dets(&op, &oe, stol, btol, "td gpu");
             }
             assert!(p.plan_replays() >= 2 && p.plan_refusal().is_none() && e.plan_replays() == 0);
         }
@@ -475,8 +468,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     // 6. GPU dual-head candidate overflow (>1024 on 256x256) planned vs eager parity.
     let mut rng = Rng::seed(958);
     let ov_m =
-        FoloOmniModel::new(tiny_disc_cfg([256, 256], 3, 2, 4).with_memory_channels(4), &mut rng).unwrap();
-    perturb_zero_inits(&ov_m, &mut rng);
+        crate::common::perturbed_model(tiny_disc_cfg([256, 256], 3, 2, 4).with_memory_channels(4), &mut rng);
     boost_cls_bias(&ov_m, 2.5);
     ov_m.eval();
     let nms_ov = NmsConfig { conf: 1e-4, iou: 0.45, max_det: 2000, ..NmsConfig::default() };
@@ -488,8 +480,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         let a = Action::Discrete((i % 4) as u32);
         let (gp, ge) = (op.detect_next(f, Some(&a)).unwrap(), oe.detect_next(f, Some(&a)).unwrap());
         assert!(!gp.detections.is_empty() && !gp.anticipated_detections.is_empty());
-        assert_dets_close(&gp.detections, &ge.detections, 1e-4, 1e-3, "ov dets");
-        assert_dets_close(&gp.anticipated_detections, &ge.anticipated_detections, 1e-4, 1e-3, "ov ant");
+        assert_temporal_dets(&gp, &ge, 1e-4, 1e-3, "ov");
     }
     assert!(op.plan_replays() >= 1, "refusal={:?}", op.plan_refusal());
 
@@ -579,8 +570,7 @@ fn temporal_detect_split_plans_interleaved_anticipate_and_mode_switch_no_evictio
         let act = if step % 2 == 0 { Some(&act_a) } else { None };
         let oa = cpu_a.detect_next(&frames[step + 1], act).unwrap();
         let ob = cpu_b.detect_next(&frames[step + 1], act).unwrap();
-        assert_dets_close(&oa.detections, &ob.detections, 0.0, 0.0, "cpu split dets");
-        assert_dets_close(&oa.anticipated_detections, &ob.anticipated_detections, 0.0, 0.0, "cpu split ant");
+        assert_temporal_dets(&oa, &ob, 0.0, 0.0, "cpu split");
         // Interleave anticipate on `cpu_a` only — must not perturb subsequent `detect_next`.
         let fc = cpu_a.anticipate(&ant_acts).unwrap();
         assert_eq!(fc.len(), 2);
@@ -604,8 +594,7 @@ fn temporal_detect_split_plans_interleaved_anticipate_and_mode_switch_no_evictio
             planned.detect_next(&frames[i + 1], act).unwrap(),
             eager.detect_next(&frames[i + 1], act).unwrap(),
         );
-        assert_dets_close(&op.detections, &oe.detections, 1e-4, 1e-3, "warmup det");
-        assert_dets_close(&op.anticipated_detections, &oe.anticipated_detections, 1e-4, 1e-3, "warmup ant");
+        assert_temporal_dets(&op, &oe, 1e-4, 1e-3, "warmup");
     }
     for _ in 0..3 {
         let _ = planned.anticipate(&ant_acts).unwrap();
@@ -623,14 +612,7 @@ fn temporal_detect_split_plans_interleaved_anticipate_and_mode_switch_no_evictio
             eager.detect_next(&frames[4 + idx], act).unwrap(),
         );
         assert_eq!(op.used_prior, oe.used_prior);
-        assert_dets_close(&op.detections, &oe.detections, 1e-4, 1e-3, "interleave det");
-        assert_dets_close(
-            &op.anticipated_detections,
-            &oe.anticipated_detections,
-            1e-4,
-            1e-3,
-            "interleave ant",
-        );
+        assert_temporal_dets(&op, &oe, 1e-4, 1e-3, "interleave");
 
         let (fp, fe) = (planned.anticipate(&ant_acts).unwrap(), eager.anticipate(&ant_acts).unwrap());
         for (sp, se) in fp.iter().zip(&fe) {
@@ -667,18 +649,12 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
 
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 128],
-        3,
-        1,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_latent(4, 4)
-    .with_memory_channels(8)
-    .with_reward_done(true)
-    .with_object_prior(true)
-    .with_predictive_fusion(true);
+    let cfg = crate::common::tiny_disc_cfg([128, 128], 3, 1, 4)
+        .with_latent(4, 4)
+        .with_memory_channels(8)
+        .with_reward_done(true)
+        .with_object_prior(true)
+        .with_predictive_fusion(true);
     let omni_base = FoloOmniModel::new(cfg, &mut Rng::seed(981)).unwrap();
     boost_cls_bias(&omni_base, 1.2);
     omni_base.eval();
@@ -710,14 +686,7 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
         let act = Action::Discrete((i % 4) as u32);
         let op = planned.detect_next(&frames[i + 1], Some(&act)).unwrap();
         let oe = eager.detect_next(&frames[i + 1], Some(&act)).unwrap();
-        assert_dets_close(&op.detections, &oe.detections, 1e-4, 1e-3, "latent d4 warmup det");
-        assert_dets_close(
-            &op.anticipated_detections,
-            &oe.anticipated_detections,
-            1e-4,
-            1e-3,
-            "latent d4 warmup ant",
-        );
+        assert_temporal_dets(&op, &oe, 1e-4, 1e-3, "latent d4 warmup");
     }
 
     let (det_r0, dyn_r0) = (planned.plan_replays(), planned.dynamics_plan_replays());
@@ -726,14 +695,7 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
         let op = planned.detect_next(&frames[i + 1], Some(&act)).unwrap();
         let oe = eager.detect_next(&frames[i + 1], Some(&act)).unwrap();
         assert_eq!(op.used_prior, oe.used_prior);
-        assert_dets_close(&op.detections, &oe.detections, 1e-4, 1e-3, "latent d4 replay det");
-        assert_dets_close(
-            &op.anticipated_detections,
-            &oe.anticipated_detections,
-            1e-4,
-            1e-3,
-            "latent d4 replay ant",
-        );
+        assert_temporal_dets(&op, &oe, 1e-4, 1e-3, "latent d4 replay");
         assert!((op.reward.unwrap() - oe.reward.unwrap()).abs() < 1e-3);
         assert!((op.done_prob.unwrap() - oe.done_prob.unwrap()).abs() < 1e-3);
     }

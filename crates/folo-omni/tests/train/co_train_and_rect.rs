@@ -6,7 +6,7 @@ use std::sync::Arc;
 use folo_api::OmniTrainMode;
 use folo_data::world::{
     FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling, WorldBoxSidecar,
-    WorldDataset, WorldSynthConfig, open_world, write_world_synth,
+    WorldDataset,
 };
 use folo_data::{
     AugmentConfig, BBox, DataLoader, Dataset, Image, InMemoryDataset, LoaderConfig, Sample, Split,
@@ -378,21 +378,8 @@ fn rectangular_vision_train_val_and_resume() {
 #[test]
 fn rectangular_joint_with_auxiliary_vision() {
     let aux_dir = TestDir::new("omni-rect-aux");
-    write_world_synth(
-        &WorldSynthConfig {
-            environment: "arena".into(),
-            episodes: 1,
-            val_fraction: 0.0,
-            resolution: [64, 32],
-            max_steps: 4,
-            include_boxes: true,
-            seed: 901,
-            ..WorldSynthConfig::default()
-        },
-        aux_dir.path(),
-    )
-    .unwrap();
-    let aux_w: Arc<dyn WorldDataset> = Arc::new(open_world(aux_dir.path()).unwrap().train);
+    let arena = crate::common::write_arena(&aux_dir, 1, 0.0, [64, 32], 4, true, 901);
+    let aux_w: Arc<dyn WorldDataset> = Arc::new(arena.train);
     let a_cls = aux_w.load_boxes().unwrap().unwrap().classes;
     let mut a_img = Image::new(160, 90, [10, 10, 10]);
     a_img.fill_rect(20, 10, 60, 50, [220, 40, 40]);

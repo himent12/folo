@@ -37,6 +37,11 @@ pub fn gpu_supports_f16(dev: Device) -> bool {
     folo_gpu::context_for(dev).is_some_and(|ctx| ctx.caps().shader_f16)
 }
 
+/// Exercise F32 first and include F16 only on capable hardware.
+pub fn gpu_dtypes(dev: Device) -> impl Iterator<Item = DType> {
+    [DType::F32, DType::F16].into_iter().filter(move |&dt| dt != DType::F16 || gpu_supports_f16(dev))
+}
+
 pub fn assert_all_finite(t: &Tensor, label: &str) {
     let vals = to_cpu_f32(t);
     assert!(!vals.is_empty() && vals.iter().all(|v| v.is_finite()), "{label}: empty or non-finite");
@@ -135,4 +140,22 @@ pub fn assert_dets_close(got: &[Detection], want: &[Detection], score_tol: f32, 
             b.bbox
         );
     }
+}
+
+/// Compare both current detections and the anticipated next frame at the same tolerances.
+pub fn assert_temporal_dets(
+    got: &folo_omni::TemporalDetectOutput,
+    want: &folo_omni::TemporalDetectOutput,
+    score_tol: f32,
+    box_tol: f32,
+    label: &str,
+) {
+    assert_dets_close(&got.detections, &want.detections, score_tol, box_tol, label);
+    assert_dets_close(
+        &got.anticipated_detections,
+        &want.anticipated_detections,
+        score_tol,
+        box_tol,
+        &format!("{label} anticipated"),
+    );
 }

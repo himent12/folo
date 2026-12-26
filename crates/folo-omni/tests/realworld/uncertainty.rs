@@ -18,11 +18,11 @@ use folo_vision::decode::make_anchors;
 use folo_vision::model::HeadMode;
 use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::NmsConfig;
-use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, image_to_neg_one_tensor};
+use folo_world::{OdeSolver, SampleConfig, image_to_neg_one_tensor};
 
 use folo_omni::{
     FoloOmniModel, FusionReliabilityPolicy, FuturePyramid, OMNI_FORMAT_SPEC, OmniCalibration,
-    OmniModelConfig, OmniNeckFeatures, OmniReflexRunner, OmniScale, OmniWeightsMeta, PredictiveFusionGate,
+    OmniNeckFeatures, OmniReflexRunner, OmniScale, OmniWeightsMeta, PredictiveFusionGate,
     TemporalDetectEngine, binary_entropy_and_bald_mi, binary_nll_at_temperature, calibrate_detections,
     compute_surprise_and_gating, dfl_box_uncertainty, dfl_box_uncertainty_at, fit_conformal_threshold,
     fit_horizon_decay, fit_temperature_binary, load_omni_weights_from_bytes, sample_next_frame_omni_ensemble,
@@ -30,8 +30,8 @@ use folo_omni::{
 };
 
 use common::{
-    assert_bits_eq, disc_space, gpu, gpu_plan_lock, make_future_pyramid, make_test_image, max_abs_diff,
-    perturb_zero_inits, sample_euler, tiny_cfg, to_cpu_f32,
+    assert_bits_eq, assert_detections_bits_eq, disc_space, gpu, gpu_plan_lock, make_future_pyramid,
+    make_test_image, max_abs_diff, sample_euler, tiny_cfg, to_cpu_f32,
 };
 
 fn black_image(w: u32, h: u32) -> Image {
@@ -43,32 +43,13 @@ fn permissive_nms() -> NmsConfig {
 }
 
 fn make_perturbed_tiny_model(seed: u64, with_reward_done: bool) -> FoloOmniModel {
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_reward_done(with_reward_done)
-    .with_memory_channels(4);
+    let cfg = crate::common::tiny_disc_cfg([32, 32], 3, 2, 4)
+        .with_reward_done(with_reward_done)
+        .with_memory_channels(4);
     let mut rng = Rng::seed(seed);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
+    let model = crate::common::perturbed_model(cfg, &mut rng);
     model.eval();
     model
-}
-
-fn assert_dets_exact(a: &[folo_vision::nms::Detection], b: &[folo_vision::nms::Detection], label: &str) {
-    assert_eq!(a.len(), b.len(), "{label}: detection count mismatch ({} vs {})", a.len(), b.len());
-    for (i, (da, db)) in a.iter().zip(b).enumerate() {
-        assert_eq!(da.class, db.class, "{label}[{i}]: class mismatch");
-        assert_eq!(da.score.to_bits(), db.score.to_bits(), "{label}[{i}]: score not bit-identical");
-        assert_eq!(da.bbox.x1.to_bits(), db.bbox.x1.to_bits(), "{label}[{i}]: x1 mismatch");
-        assert_eq!(da.bbox.y1.to_bits(), db.bbox.y1.to_bits(), "{label}[{i}]: y1 mismatch");
-        assert_eq!(da.bbox.x2.to_bits(), db.bbox.x2.to_bits(), "{label}[{i}]: x2 mismatch");
-        assert_eq!(da.bbox.y2.to_bits(), db.bbox.y2.to_bits(), "{label}[{i}]: y2 mismatch");
-    }
 }
 
 #[test]
@@ -137,14 +118,14 @@ fn default_bit_identical_parity_gate_and_temporal_engine() {
     let r0a = eng_a.reset(&img0, 42).unwrap();
     let r0b = eng_b.reset(&img0, 42).unwrap();
     assert!(r0a.uncertainty.is_none() && r0b.uncertainty.is_none());
-    assert_dets_exact(&r0a.detections, &r0b.detections, "reset dets");
+    assert_detections_bits_eq(&r0a.detections, &r0b.detections, "reset dets");
 
     let r1a = eng_a.detect_next(&img1, Some(&Action::Discrete(1))).unwrap();
     let r1b = eng_b.detect_next(&img1, Some(&Action::Discrete(1))).unwrap();
     assert!(r1a.uncertainty.is_none() && r1b.uncertainty.is_none());
     assert_eq!(r1a.used_prior, r1b.used_prior);
-    assert_dets_exact(&r1a.detections, &r1b.detections, "step1 dets");
-    assert_dets_exact(&r1a.anticipated_detections, &r1b.anticipated_detections, "step1 ant");
+    assert_detections_bits_eq(&r1a.detections, &r1b.detections, "step1 dets");
+    assert_detections_bits_eq(&r1a.anticipated_detections, &r1b.anticipated_detections, "step1 ant");
     assert_eq!(r1a.reward.map(f32::to_bits), r1b.reward.map(f32::to_bits));
     assert_eq!(r1a.done_prob.map(f32::to_bits), r1b.done_prob.map(f32::to_bits));
 }
@@ -274,7 +255,7 @@ fn blackout_vs_prior_mismatch_separation_and_soft_attenuation() {
     assert!(unc_mm.abstained_prior && unc_mm.ood_flagged, "mismatched prior must abstain & flag OOD");
     assert!(!out_mismatch.used_prior, "abstained step must report used_prior == false");
     // Output detections must match raw neck_raw (fusion disabled) bit-for-bit!
-    assert_dets_exact(&out_mismatch.detections, &out_raw.detections, "abstained == raw neck");
+    assert_detections_bits_eq(&out_mismatch.detections, &out_raw.detections, "abstained == raw neck");
 
     // Also verify directly at the neck tensor level that abstention equals raw neck_raw with 0.0 diff.
     let _ng = no_grad();

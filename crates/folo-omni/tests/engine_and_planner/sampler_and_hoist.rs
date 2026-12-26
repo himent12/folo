@@ -560,10 +560,7 @@ fn antithetic_omni_plan_changes_on_the_same_engine() {
     let base = SampleConfig::new(OdeSolver::Euler, 1);
     let model = make_calibrated_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 533);
     let frames = [make_test_image(32, 32, 11), make_test_image(32, 32, 17)];
-    for dt in [DType::F32, DType::F16] {
-        if dt == DType::F16 && !gpu_supports_f16(dev) {
-            continue;
-        }
+    for dt in super::gpu_dtypes(dev) {
         let build = || OmniRolloutEngine::new(clone_eval_on(&model, dev, dt), base, 821).unwrap();
         let (mut planned, mut eager) = (build(), build());
         eager.set_plans_enabled(false);

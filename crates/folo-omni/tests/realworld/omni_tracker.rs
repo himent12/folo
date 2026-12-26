@@ -3,14 +3,10 @@
 
 use folo_core::rng::Rng;
 use folo_data::Image;
-use folo_omni::{
-    FoloOmniModel, OmniModelConfig, OmniReflexRunner, OmniScale, OmniTrackConfig, OmniTracker,
-    TemporalDetectEngine,
-};
+use folo_omni::{FoloOmniModel, OmniReflexRunner, OmniTrackConfig, OmniTracker, TemporalDetectEngine};
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::track::{ByteTracker, TrackConfig};
-use folo_world::WorldActionConfig;
 
 fn det(x: f32, y: f32, w: f32, h: f32, score: f32, class: u32) -> Detection {
     Detection { bbox: Xyxy::new(x, y, x + w, y + h), score, class }
@@ -144,13 +140,7 @@ fn empty_prior_bit_identical_parity_and_config_validation() {
 
 #[test]
 fn temporal_detect_engine_and_reflex_runner_emit_stable_tracks() {
-    let mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    );
+    let mcfg = crate::common::tiny_disc_cfg([32, 32], 3, 2, 4);
     let model = FoloOmniModel::new(mcfg, &mut Rng::seed(17)).unwrap();
     let nms = NmsConfig { conf: 0.001, iou: 0.7, max_det: 16, ..NmsConfig::default() };
     let tcfg = OmniTrackConfig {
@@ -171,17 +161,8 @@ fn temporal_detect_engine_and_reflex_runner_emit_stable_tracks() {
     assert!(out_off.tracks.is_empty());
 
     // 2. Enabled via set_tracker / with_tracker: identical frames preserve exact track IDs.
-    let model2 = FoloOmniModel::new(
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        ),
-        &mut Rng::seed(17),
-    )
-    .unwrap();
+    let model2 =
+        FoloOmniModel::new(crate::common::tiny_disc_cfg([32, 32], 3, 2, 4), &mut Rng::seed(17)).unwrap();
     let mut engine =
         TemporalDetectEngine::new(model2, nms.clone(), 0.25).unwrap().with_tracker(tcfg.clone()).unwrap();
     let f0 = engine.reset(&img0, 0).unwrap();

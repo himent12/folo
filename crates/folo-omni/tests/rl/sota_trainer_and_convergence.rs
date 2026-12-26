@@ -4,24 +4,23 @@
 
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
-use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, WorldDataset, create_env};
+use folo_core::{Tensor, no_grad};
+use folo_data::world::{Action, ActionSpace};
 use folo_nn::Module;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
 use folo_test_support::TestDir;
-use folo_vision::nms::NmsConfig;
-use folo_world::{PlannerConfig, PlannerKind, SymlogTwoHot, WorldActionConfig};
+use folo_world::{PlannerConfig, SymlogTwoHot, WorldActionConfig};
 
 use folo_omni::rl::{OmniRlFeatureMode, expected_q_actor_loss, extract_rl_features_from_ctx_mode};
 use folo_omni::{
-    FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModelConfig, OmniPlannerConfig, OmniRlEpisode,
-    OmniRlTrainConfig, OmniRlTrainer, OmniRolloutEngine, OmniScale,
+    FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniPlannerConfig, OmniRlEpisode,
+    OmniRlTrainConfig, OmniRlTrainer, OmniRolloutEngine,
 };
 
 use super::{
-    disc_space, gpu, make_arena_world_ds, make_drive_ds, neural_obj, new_ac, perturb_zero_inits,
-    sample_1_det, set_critic_bias_ends, small_sota_ac_cfg, synthetic_ctx, tiny_arena_model_cfg,
-    tiny_disc_cfg, wire_reward_favors_action_2, with_named_params,
+    disc_space, make_arena_world_ds, make_drive_ds, neural_obj, new_ac, perturb_zero_inits, sample_1_det,
+    set_critic_bias_ends, small_sota_ac_cfg, synthetic_ctx, tiny_arena_model_cfg, tiny_disc_cfg,
+    wire_reward_favors_action_2, with_named_params,
 };
 
 #[test]
@@ -30,33 +29,15 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
     // 1. SOTA discrete trainer (GeoSpatial + SimNorm + Q-Critic + PPO + Curiosity + PER + FuturePyramid) on CPU & GPU AMP.
     let dir = TestDir::new("omni-rl-sota-arena");
     let ds = make_arena_world_ds(&dir, 4, 10, false, 901);
-    let mut devs = vec![(Device::Cpu, false)];
-    if let Some(d) = gpu() {
-        devs.push((d, true));
-    }
-    for (dev, amp) in devs {
+    for dev in super::devices() {
+        let amp = !dev.is_cpu();
         let mcfg = tiny_arena_model_cfg(2, 0);
         let mut rng = Rng::seed(902);
-        let model = FoloOmniModel::new(mcfg.clone(), &mut rng).unwrap();
-        perturb_zero_inits(&model, &mut rng);
+        let model = crate::common::perturbed_model(mcfg.clone(), &mut rng);
         let ac_cfg = small_sota_ac_cfg(&mcfg, 32, 2, 2, 31);
-        let train_cfg = OmniRlTrainConfig::sota()
+        let train_cfg = super::arena_training(OmniRlTrainConfig::sota())
             .with_iterations(4)
-            .with_batch_size(4)
-            .with_imagination_horizon(3)
             .with_lrs(2e-3, 2e-3)
-            .with_offline_critic_weight(0.5)
-            .with_bc_weight(0.1)
-            .with_objectives(vec![
-                OmniPlanObjective::Approach {
-                    actor_class: "player".into(),
-                    target_class: "star".into(),
-                    weight: 2.0,
-                },
-                OmniPlanObjective::NeuralReward { weight: 1.0 },
-            ])
-            .with_sample(sample_1)
-            .with_nms(NmsConfig { conf: 0.05, ..NmsConfig::default() })
             .with_amp(amp)
             .with_seed(903)
             .with_device(dev);
@@ -70,25 +51,13 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
                 && rep.final_actor_loss.is_finite()
         );
         if dev.is_cpu() {
-            let mut env = create_env(
-                "arena",
-                EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 6, continuous: Some(false) },
-            )
-            .unwrap();
+            let mut env = super::arena_env(32, 6);
             assert_eq!(
                 tr.collect_env_episodes(env.as_mut(), 1, 4, false, None).unwrap().episodes_collected,
                 1
             );
             let pcfg = OmniPlannerConfig::new(
-                PlannerConfig {
-                    kind: PlannerKind::Cem,
-                    horizon: 2,
-                    num_samples: 4,
-                    num_elites: 2,
-                    iterations: 1,
-                    seed: 7,
-                    ..Default::default()
-                },
+                PlannerConfig::cem(2, 4, 2, 1).with_seed(7),
                 vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
             );
             assert_eq!(
@@ -108,13 +77,7 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
     // 2. SOTA continuous trainer (GeoSpatial + SimNorm + PPO + FuturePyramid).
     let cdir = TestDir::new("omni-rl-sota-cont");
     let loaded = make_drive_ds(&cdir, 951);
-    let cmcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        2,
-        WorldActionConfig::from_action_space(loaded.train.action_space()).unwrap(),
-    );
+    let cmcfg = super::drive_config(&loaded.train);
     let cm = FoloOmniModel::new(cmcfg.clone(), &mut Rng::seed(952)).unwrap();
     perturb_zero_inits(&cm, &mut Rng::seed(953));
     let cac = small_sota_ac_cfg(&cmcfg, 32, 2, 2, 21);
@@ -150,15 +113,7 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
             p.copy_from(&Tensor::zeros(p.dims())).unwrap();
         }
     });
-    let ep_a = OmniRlEpisode {
-        num_frames: 4,
-        frame_shape: [3, 32, 32],
-        frames: vec![0.0; 4 * 3 * 32 * 32],
-        actions_discrete: vec![0, 1, 2],
-        actions_continuous: Vec::new(),
-        rewards: None,
-        dones: vec![DoneFlag::Running; 3],
-    };
+    let ep_a = super::unrewarded_episode(0.0, [0, 1, 2]);
     let ep_b =
         OmniRlEpisode { frames: vec![0.8; 4 * 3 * 32 * 32], actions_discrete: vec![2, 1, 0], ..ep_a.clone() };
     let sp3 = disc_space(3);
@@ -200,15 +155,7 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
     let mcfg4 = tiny_disc_cfg([32, 32], 2, 1, 4).with_class_names(vec!["a".into(), "b".into()]);
     let m4 = FoloOmniModel::new(mcfg4.clone(), &mut Rng::seed(1201)).unwrap();
     wire_reward_favors_action_2(&m4);
-    let ep4 = OmniRlEpisode {
-        num_frames: 4,
-        frame_shape: [3, 32, 32],
-        frames: vec![0.2; 4 * 3 * 32 * 32],
-        actions_discrete: vec![0, 1, 3],
-        actions_continuous: Vec::new(),
-        rewards: None,
-        dones: vec![DoneFlag::Running; 3],
-    };
+    let ep4 = super::unrewarded_episode(0.2, [0, 1, 3]);
     let sp4 = disc_space(4);
     let ac4 = new_ac(small_sota_ac_cfg(&mcfg4, 32, 1, 2, 21), 1202);
     let pcfg4 = OmniPlannerConfig::new(PlannerConfig::exhaustive(1).with_seed(5), neural_obj());

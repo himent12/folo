@@ -37,10 +37,7 @@ use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, no_grad};
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
-use folo_data::world::{
-    ActionSpace, DoneFlag, EpisodeTransitions, FrameBox, WorldBoxSidecar, WorldDataset, WorldSynthConfig,
-    open_world, write_world_synth,
-};
+use folo_data::world::{ActionSpace, DoneFlag, EpisodeTransitions, FrameBox, WorldBoxSidecar, WorldDataset};
 use folo_data::{BBox, Dataset, Image, ImageFormat, Sample, Split, open};
 use folo_nn::Module;
 use folo_omni::{
@@ -49,6 +46,7 @@ use folo_omni::{
 use folo_test_support::TestDir;
 use folo_world::{WorldVae, WorldVaeConfig};
 
+use common::write_arena;
 pub use common::{make_arena_world_ds, tiny_arena_model_cfg, tiny_disc_cfg};
 
 pub fn perturb_zero_inits(model: &FoloOmniModel, seed: u64) {
@@ -149,29 +147,6 @@ pub fn joint_step_opt(
         .map(|(l, _)| l)
 }
 
-fn write_arena(
-    dir: &TestDir,
-    episodes: usize,
-    val_fraction: f32,
-    resolution: [u32; 2],
-    max_steps: u32,
-    include_boxes: bool,
-    seed: u64,
-) -> folo_data::world::LoadedWorldDataset {
-    let synth_cfg = WorldSynthConfig {
-        environment: "arena".into(),
-        episodes,
-        val_fraction,
-        resolution,
-        max_steps,
-        seed,
-        include_boxes,
-        ..WorldSynthConfig::default()
-    };
-    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic arena dataset");
-    open_world(dir.path()).expect("open synthetic arena dataset")
-}
-
 pub fn make_arena_train_val_ds(
     dir: &TestDir,
     episodes: usize,
@@ -223,24 +198,18 @@ pub fn make_tiny_vision_ds(
 pub fn joint_cfg(epochs: u32, batch_size: usize, seed: u64) -> OmniTrainConfig {
     OmniTrainConfig {
         mode: OmniTrainMode::Joint,
-        epochs,
-        batch_size,
-        lr0: 1e-3,
-        weight_decay: 0.0,
-        warmup_epochs: 0.0,
-        use_ema: false,
         self_forcing_prob: 0.0,
         terminal_oversample: 1,
-        val_every: 0,
-        seed,
-        device: Device::Cpu,
-        ..OmniTrainConfig::default()
+        ..base_train_cfg(epochs, batch_size, seed)
     }
 }
 
 pub fn vision_cfg(epochs: u32, batch_size: usize, seed: u64) -> OmniTrainConfig {
+    OmniTrainConfig { mode: OmniTrainMode::VisionOnly, ..base_train_cfg(epochs, batch_size, seed) }
+}
+
+fn base_train_cfg(epochs: u32, batch_size: usize, seed: u64) -> OmniTrainConfig {
     OmniTrainConfig {
-        mode: OmniTrainMode::VisionOnly,
         epochs,
         batch_size,
         lr0: 1e-3,

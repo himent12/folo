@@ -15,10 +15,11 @@ use folo_omni::{
     sample_diverse_futures, sample_diverse_noise,
 };
 
-use common::{
-    clone_eval_on, gpu, make_test_image, make_tiny_latent_model, make_tiny_model, perturb_zero_inits,
-    to_cpu_f32,
-};
+use common::{clone_eval_on, gpu, make_test_image, make_tiny_latent_model, make_tiny_model, to_cpu_f32};
+
+fn cpu_noise([k, c, h, w]: [usize; 4], strategy: DiverseNoiseStrategy, seed: u64) -> Tensor {
+    sample_diverse_noise(k, c, h, w, strategy, &mut Rng::seed(seed), Device::Cpu, DType::F32).unwrap()
+}
 
 fn row_norm(vals: &[f32], row: usize, d: usize) -> f64 {
     vals[row * d..(row + 1) * d].iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt()
@@ -40,18 +41,7 @@ fn antithetic_noise_invariants_even_and_odd_k() {
 
     // Even K: exact negation pairs and exact zero mean across branches.
     let k_even = 8;
-    let mut rng = Rng::seed(101);
-    let z = sample_diverse_noise(
-        k_even,
-        c,
-        h,
-        w,
-        DiverseNoiseStrategy::Antithetic,
-        &mut rng,
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let z = cpu_noise([k_even, c, h, w], DiverseNoiseStrategy::Antithetic, 101);
     assert_eq!(z.dims(), [k_even, c, h, w]);
     let vals = to_cpu_f32(&z);
     assert!(vals.iter().all(|v| v.is_finite()));
@@ -69,36 +59,14 @@ fn antithetic_noise_invariants_even_and_odd_k() {
     }
 
     // Marginal variance across a large sample matches N(0, 1).
-    let mut rng_var = Rng::seed(202);
-    let big = sample_diverse_noise(
-        64,
-        4,
-        16,
-        16,
-        DiverseNoiseStrategy::Antithetic,
-        &mut rng_var,
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let big = cpu_noise([64, 4, 16, 16], DiverseNoiseStrategy::Antithetic, 202);
     let big_vals = to_cpu_f32(&big);
     let var = big_vals.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / big_vals.len() as f64;
     assert!((var - 1.0).abs() < 0.05, "antithetic marginal variance={var}, expected ~1.0");
 
     // Odd K: leading pairs are exact negations and final branch is independent finite Gaussian.
     let k_odd = 5;
-    let mut rng_odd = Rng::seed(303);
-    let z_odd = sample_diverse_noise(
-        k_odd,
-        c,
-        h,
-        w,
-        DiverseNoiseStrategy::Antithetic,
-        &mut rng_odd,
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let z_odd = cpu_noise([k_odd, c, h, w], DiverseNoiseStrategy::Antithetic, 303);
     let odd_vals = to_cpu_f32(&z_odd);
     assert!(odd_vals.iter().all(|v| v.is_finite()));
     for p in 0..2 {
@@ -116,32 +84,10 @@ fn orthogonal_noise_invariants_radial_preservation_and_block_partitioning() {
     let k = 8;
 
     // Same seed on Independent gives the exact raw Gaussian vectors g_k whose norms Orthogonal preserves.
-    let mut rng_ind = Rng::seed(404);
-    let z_ind = sample_diverse_noise(
-        k,
-        c,
-        h,
-        w,
-        DiverseNoiseStrategy::Independent,
-        &mut rng_ind,
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let z_ind = cpu_noise([k, c, h, w], DiverseNoiseStrategy::Independent, 404);
     let ind_vals = to_cpu_f32(&z_ind);
 
-    let mut rng_ort = Rng::seed(404);
-    let z_ort = sample_diverse_noise(
-        k,
-        c,
-        h,
-        w,
-        DiverseNoiseStrategy::Orthogonal,
-        &mut rng_ort,
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let z_ort = cpu_noise([k, c, h, w], DiverseNoiseStrategy::Orthogonal, 404);
     let ort_vals = to_cpu_f32(&z_ort);
     assert!(ort_vals.iter().all(|v| v.is_finite()));
 
@@ -166,18 +112,7 @@ fn orthogonal_noise_invariants_radial_preservation_and_block_partitioning() {
 
     // K > D block partitioning (D = 4, K = 10 -> blocks of sizes 4, 4, 2): zero NaN/panic and
     // strict orthogonality inside every block.
-    let mut rng_blk = Rng::seed(505);
-    let z_blk = sample_diverse_noise(
-        10,
-        1,
-        2,
-        2,
-        DiverseNoiseStrategy::Orthogonal,
-        &mut rng_blk,
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let z_blk = cpu_noise([10, 1, 2, 2], DiverseNoiseStrategy::Orthogonal, 505);
     let blk_vals = to_cpu_f32(&z_blk);
     assert!(blk_vals.iter().all(|v| v.is_finite()));
     for &(start, end) in &[(0usize, 4usize), (4, 8), (8, 10)] {
@@ -190,18 +125,7 @@ fn orthogonal_noise_invariants_radial_preservation_and_block_partitioning() {
     }
 
     // Degenerate D == 1 with K > 1 stays finite and non-panicking.
-    let mut rng_d1 = Rng::seed(606);
-    let z_d1 = sample_diverse_noise(
-        4,
-        1,
-        1,
-        1,
-        DiverseNoiseStrategy::Orthogonal,
-        &mut rng_d1,
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let z_d1 = cpu_noise([4, 1, 1, 1], DiverseNoiseStrategy::Orthogonal, 606);
     assert!(to_cpu_f32(&z_d1).iter().all(|v| v.is_finite()));
 }
 
@@ -211,30 +135,8 @@ fn antithetic_orthogonal_invariants_and_determinism() {
     let d = c * h * w;
     let k = 8;
 
-    let mut rng1 = Rng::seed(707);
-    let z1 = sample_diverse_noise(
-        k,
-        c,
-        h,
-        w,
-        DiverseNoiseStrategy::AntitheticOrthogonal,
-        &mut rng1,
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
-    let mut rng2 = Rng::seed(707);
-    let z2 = sample_diverse_noise(
-        k,
-        c,
-        h,
-        w,
-        DiverseNoiseStrategy::AntitheticOrthogonal,
-        &mut rng2,
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let z1 = cpu_noise([k, c, h, w], DiverseNoiseStrategy::AntitheticOrthogonal, 707);
+    let z2 = cpu_noise([k, c, h, w], DiverseNoiseStrategy::AntitheticOrthogonal, 707);
     let v1 = to_cpu_f32(&z1);
     let v2 = to_cpu_f32(&z2);
     assert_eq!(
@@ -262,18 +164,7 @@ fn antithetic_orthogonal_invariants_and_determinism() {
     }
 
     // Odd K = 5: 2 antithetic pairs + 1 unpaired vector, all 3 base directions mutually orthogonal.
-    let mut rng_odd = Rng::seed(808);
-    let z_odd = sample_diverse_noise(
-        5,
-        c,
-        h,
-        w,
-        DiverseNoiseStrategy::AntitheticOrthogonal,
-        &mut rng_odd,
-        Device::Cpu,
-        DType::F32,
-    )
-    .unwrap();
+    let z_odd = cpu_noise([5, c, h, w], DiverseNoiseStrategy::AntitheticOrthogonal, 808);
     let vo = to_cpu_f32(&z_odd);
     for i in 0..5 {
         for j in (i + 1)..5 {
@@ -478,8 +369,7 @@ fn diverse_futures_continuous_stateless_and_single_branch() {
         OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 2, 1, WorldActionConfig::Continuous { dim: 2 })
             .with_reward_done(false)
             .with_memory_channels(0);
-    let no_rd_model = FoloOmniModel::new(cfg_no_rd, &mut rng).unwrap();
-    perturb_zero_inits(&no_rd_model, &mut rng);
+    let no_rd_model = crate::common::perturbed_model(cfg_no_rd, &mut rng);
     no_rd_model.eval();
 
     let cfg_k1 = DiverseFutureConfig::default()
@@ -535,58 +425,27 @@ fn diverse_futures_rejects_invalid_configs_and_inputs() {
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1);
     let nms = NmsConfig::default();
 
-    for bad_k in [0usize, 65] {
-        let cfg = DiverseFutureConfig::default().with_num_futures(bad_k);
-        assert!(cfg.validate().is_err());
-        assert!(sample_diverse_futures(&model, &frames, None, &cfg, &sample_cfg, &nms, 0.5).is_err());
-    }
-    for bad_h in [0usize, 65] {
-        let cfg = DiverseFutureConfig::default().with_horizon(bad_h);
+    for cfg in [
+        DiverseFutureConfig::default().with_num_futures(0),
+        DiverseFutureConfig::default().with_num_futures(65),
+        DiverseFutureConfig::default().with_horizon(0),
+        DiverseFutureConfig::default().with_horizon(65),
+    ] {
         assert!(cfg.validate().is_err());
         assert!(sample_diverse_futures(&model, &frames, None, &cfg, &sample_cfg, &nms, 0.5).is_err());
     }
     let valid_cfg = DiverseFutureConfig::default().with_num_futures(2).with_horizon(2);
     // Empty context frames.
     assert!(sample_diverse_futures(&model, &[], None, &valid_cfg, &sample_cfg, &nms, 0.5).is_err());
-    // Mismatched actions.len() != horizon.
-    assert!(
-        sample_diverse_futures(
-            &model,
-            &frames,
-            Some(&[Action::Discrete(0)]),
-            &valid_cfg,
-            &sample_cfg,
-            &nms,
-            0.5
-        )
-        .is_err()
-    );
-    // Out-of-range discrete action.
-    assert!(
-        sample_diverse_futures(
-            &model,
-            &frames,
-            Some(&[Action::Discrete(0), Action::Discrete(9)]),
-            &valid_cfg,
-            &sample_cfg,
-            &nms,
-            0.5,
-        )
-        .is_err()
-    );
-    // Wrong action variant.
-    assert!(
-        sample_diverse_futures(
-            &model,
-            &frames,
-            Some(&[Action::Continuous(vec![0.0]), Action::Continuous(vec![0.0])]),
-            &valid_cfg,
-            &sample_cfg,
-            &nms,
-            0.5,
-        )
-        .is_err()
-    );
+    for (case, actions) in [
+        ("short horizon", vec![Action::Discrete(0)]),
+        ("out of range", vec![Action::Discrete(0), Action::Discrete(9)]),
+        ("wrong variant", vec![Action::Continuous(vec![0.0]), Action::Continuous(vec![0.0])]),
+    ] {
+        let result =
+            sample_diverse_futures(&model, &frames, Some(&actions), &valid_cfg, &sample_cfg, &nms, 0.5);
+        assert!(result.is_err(), "{case}");
+    }
     // Invalid iou_alpha.
     assert!(sample_diverse_futures(&model, &frames, None, &valid_cfg, &sample_cfg, &nms, -0.1).is_err());
     assert!(sample_diverse_futures(&model, &frames, None, &valid_cfg, &sample_cfg, &nms, f32::NAN).is_err());
@@ -725,14 +584,7 @@ fn diverse_futures_nonfinite_raw_frame_passive_cfg_bypass_nms_and_edge_cases() {
 
     // 4. Unwrapped latent-space FoloOmniModel is rejected.
     let mut rng = Rng::seed(1810);
-    let raw_lat_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 128],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_latent(4, 4);
+    let raw_lat_cfg = crate::common::tiny_disc_cfg([128, 128], 2, 2, 4).with_latent(4, 4);
     let raw_lat = FoloOmniModel::new(raw_lat_cfg, &mut rng).unwrap();
     assert!(sample_diverse_futures(&raw_lat, &frames, None, &cfg, &sc_plain, &nms, 0.5).is_err());
 
@@ -769,16 +621,8 @@ fn diverse_futures_nonfinite_raw_frame_passive_cfg_bypass_nms_and_edge_cases() {
     vcfg.latent_scale = 0.18215;
     let vae = WorldVae::new(vcfg, &mut vrng).unwrap();
     vae.eval();
-    let lcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 128],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_latent(4, 4);
-    let lmodel = FoloOmniModel::new(lcfg, &mut vrng).unwrap();
-    perturb_zero_inits(&lmodel, &mut vrng);
+    let lcfg = crate::common::tiny_disc_cfg([128, 128], 2, 2, 4).with_latent(4, 4);
+    let lmodel = crate::common::perturbed_model(lcfg, &mut vrng);
     lmodel.eval();
     let wrapped = LatentOmniModel::new(lmodel, vae).unwrap();
     let lframes = [make_test_image(128, 128, 1), make_test_image(128, 128, 2)];

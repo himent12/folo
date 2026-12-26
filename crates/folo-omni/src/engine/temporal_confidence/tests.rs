@@ -15,6 +15,10 @@ fn det_center(cx: f32, cy: f32, w: f32, h: f32, class: u32, score: f32) -> Detec
 
 type DetBits = (u32, u32, [u32; 4]);
 
+fn detection_bits(dets: &[Detection]) -> Vec<DetBits> {
+    dets.iter().map(det_bits).collect()
+}
+
 fn det_bits(d: &Detection) -> DetBits {
     (
         d.class,
@@ -367,41 +371,21 @@ fn scene_cut_and_resolution_change_reset_cleanly() {
     // 1. Explicit reset() must match a brand-new filter bit-for-bit on subsequent frames.
     filter.reset();
     assert!(filter.active_predictions().is_empty());
-    let mut fresh_after_reset = TemporalConfidenceFilter::new(cfg.clone()).unwrap();
-    for t in 0..6usize {
-        let frame = vec![
-            det_center(200.0, 200.0, 14.0, 14.0, 0, 0.75),
-            det_center(300.0 + 25.0 * (t as f32), 350.0, 16.0, 16.0, 0, 0.65),
-        ];
-        let mut d_a = frame.clone();
-        let mut d_b = frame;
-        let s_a = filter.update(&mut d_a, wh_a).unwrap();
-        let s_b = fresh_after_reset.update(&mut d_b, wh_a).unwrap();
-        assert_eq!(s_a, s_b);
-        assert_eq!(
-            d_a.iter().map(det_bits).collect::<Vec<_>>(),
-            d_b.iter().map(det_bits).collect::<Vec<_>>()
-        );
-        assert_eq!(filter.active_predictions(), fresh_after_reset.active_predictions());
-    }
-
-    // 2. Resolution change (1280x720 -> 1920x1080) must wipe history and match a fresh filter bit-for-bit.
-    let mut fresh_after_resize = TemporalConfidenceFilter::new(cfg).unwrap();
-    for t in 0..6usize {
-        let frame = vec![
-            det_center(200.0, 200.0, 14.0, 14.0, 0, 0.75),
-            det_center(600.0 + 40.0 * (t as f32), 500.0, 18.0, 18.0, 0, 0.68),
-        ];
-        let mut d_a = frame.clone();
-        let mut d_b = frame;
-        let s_a = filter.update(&mut d_a, wh_b).unwrap();
-        let s_b = fresh_after_resize.update(&mut d_b, wh_b).unwrap();
-        assert_eq!(s_a, s_b);
-        assert_eq!(
-            d_a.iter().map(det_bits).collect::<Vec<_>>(),
-            d_b.iter().map(det_bits).collect::<Vec<_>>()
-        );
-        assert_eq!(filter.active_predictions(), fresh_after_resize.active_predictions());
+    // After six frames at the original resolution, the resize must also clear the history.
+    for (wh, x, dx, y, size, score) in
+        [(wh_a, 300.0, 25.0, 350.0, 16.0, 0.65), (wh_b, 600.0, 40.0, 500.0, 18.0, 0.68)]
+    {
+        let mut fresh = TemporalConfidenceFilter::new(cfg.clone()).unwrap();
+        for t in 0..6 {
+            let mut actual = vec![
+                det_center(200.0, 200.0, 14.0, 14.0, 0, 0.75),
+                det_center(x + dx * t as f32, y, size, size, 0, score),
+            ];
+            let mut expected = actual.clone();
+            assert_eq!(filter.update(&mut actual, wh).unwrap(), fresh.update(&mut expected, wh).unwrap());
+            assert_eq!(detection_bits(&actual), detection_bits(&expected));
+            assert_eq!(filter.active_predictions(), fresh.active_predictions());
+        }
     }
 }
 
@@ -433,8 +417,8 @@ fn invalid_input_is_atomic_and_order_deterministic() {
         let mut buf = orig.clone();
         assert!(filter.update(&mut buf, dims).is_err(), "expected Err for dims={dims:?} buf={orig:?}");
         assert_eq!(
-            buf.iter().map(det_bits).collect::<Vec<_>>(),
-            orig.iter().map(det_bits).collect::<Vec<_>>(),
+            detection_bits(&buf),
+            detection_bits(&orig),
             "failed update must not mutate detection slice"
         );
         assert_eq!(filter.active_predictions(), preds_before);
@@ -449,10 +433,7 @@ fn invalid_input_is_atomic_and_order_deterministic() {
     assert_eq!(dis_stats.frames_seen, 0);
     assert_eq!(dis_stats.detections_in, 2);
     assert_eq!(dis_stats.detections_scored, 0);
-    assert_eq!(
-        dis_buf.iter().map(det_bits).collect::<Vec<_>>(),
-        orig_disabled.iter().map(det_bits).collect::<Vec<_>>()
-    );
+    assert_eq!(detection_bits(&dis_buf), detection_bits(&orig_disabled));
     assert!(disabled.update(&mut [det_center(10.0, 10.0, 4.0, 4.0, 0, f32::NAN)], wh).is_err());
 
     // Permutation invariance across multi-frame streams (including ties and spawns).
@@ -472,8 +453,8 @@ fn invalid_input_is_atomic_and_order_deterministic() {
         let sb = f_rev.update(&mut b, wh).unwrap();
         assert_eq!(sa, sb, "frame {t}: stats must be invariant to detection order");
         assert_eq!(
-            a.iter().map(det_bits).collect::<Vec<_>>(),
-            b.iter().map(det_bits).collect::<Vec<_>>(),
+            detection_bits(&a),
+            detection_bits(&b),
             "frame {t}: outputs must be bit-identical under input permutation"
         );
         assert_eq!(
@@ -807,43 +788,34 @@ fn temporal_detect_engine_integration_default_parity_reset_and_scene_cut() {
     let f_dark = Image::new(32, 32, [10, 10, 10]);
     let f_bright = Image::new(32, 32, [245, 245, 245]);
 
-    // 1. Default None vs disabled TemporalConfidenceConfig::default() must be bit-identical.
-    let mut eng_none =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap();
-    let mut eng_dis =
+    let engine = || {
         TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
             .unwrap()
-            .with_temporal_confidence(TemporalConfidenceConfig::default())
-            .unwrap();
+    };
+
+    // 1. Default None vs disabled TemporalConfidenceConfig::default() must be bit-identical.
+    let mut eng_none = engine();
+    let mut eng_dis = engine().with_temporal_confidence(TemporalConfidenceConfig::default()).unwrap();
     assert!(eng_none.temporal_confidence_config().is_none());
     assert!(eng_dis.temporal_confidence_config().is_some_and(|c| !c.enabled));
 
     let o0_none = eng_none.reset(&f0, 11).unwrap();
     let o0_dis = eng_dis.reset(&f0, 11).unwrap();
     assert!(!o0_none.detections.is_empty(), "boosted bias should emit candidate detections");
-    assert_eq!(
-        o0_none.detections.iter().map(det_bits).collect::<Vec<_>>(),
-        o0_dis.detections.iter().map(det_bits).collect::<Vec<_>>()
-    );
+    assert_eq!(detection_bits(&o0_none.detections), detection_bits(&o0_dis.detections));
     let o1_none = eng_none.detect_next(&f1, None).unwrap();
     let o1_dis = eng_dis.detect_next(&f1, None).unwrap();
-    assert_eq!(
-        o1_none.detections.iter().map(det_bits).collect::<Vec<_>>(),
-        o1_dis.detections.iter().map(det_bits).collect::<Vec<_>>()
-    );
+    assert_eq!(detection_bits(&o1_none.detections), detection_bits(&o1_dis.detections));
     assert!(eng_none.temporal_confidence_predictions().is_empty());
     assert!(eng_dis.temporal_confidence_predictions().is_empty());
 
     // 2. Enabled filter modifies scores causally, stays valid & descending, and resets cleanly on reset().
     let tc_cfg = TemporalConfidenceConfig::recommended();
-    let mut eng_on =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap()
-            .with_temporal_confidence(tc_cfg.clone())
-            .unwrap()
-            .with_scene_cut_guard(SceneCutGuardConfig::recommended().with_min_shot_len(1))
-            .unwrap();
+    let mut eng_on = engine()
+        .with_temporal_confidence(tc_cfg.clone())
+        .unwrap()
+        .with_scene_cut_guard(SceneCutGuardConfig::recommended().with_min_shot_len(1))
+        .unwrap();
 
     let a0 = eng_on.reset(&f_dark, 11).unwrap();
     assert!(!a0.detections.is_empty());
@@ -857,59 +829,45 @@ fn temporal_detect_engine_integration_default_parity_reset_and_scene_cut() {
     assert!(eng_on.last_scene_cut().is_some(), "dark -> bright must trigger scene cut");
     let post_cut_next = eng_on.detect_next(&f_bright, None).unwrap();
 
-    let mut eng_fresh =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap()
-            .with_temporal_confidence(tc_cfg.clone())
-            .unwrap();
+    let mut eng_fresh = engine().with_temporal_confidence(tc_cfg.clone()).unwrap();
     let fresh0 = eng_fresh.reset(&f_bright, 11).unwrap();
     let fresh1 = eng_fresh.detect_next(&f_bright, None).unwrap();
     assert_eq!(
-        cut_out.detections.iter().map(det_bits).collect::<Vec<_>>(),
-        fresh0.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        detection_bits(&cut_out.detections),
+        detection_bits(&fresh0.detections),
         "scene cut must reset temporal confidence filter to match fresh reset()"
     );
     assert_eq!(
-        post_cut_next.detections.iter().map(det_bits).collect::<Vec<_>>(),
-        fresh1.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        detection_bits(&post_cut_next.detections),
+        detection_bits(&fresh1.detections),
         "post-cut stream must match fresh stream bit-for-bit"
     );
 
     // 4. Explicit reset() matches fresh engine bit-for-bit, and set_temporal_confidence(None) disables cleanly.
     let re0 = eng_on.reset(&f_bright, 11).unwrap();
-    assert_eq!(
-        re0.detections.iter().map(det_bits).collect::<Vec<_>>(),
-        fresh0.detections.iter().map(det_bits).collect::<Vec<_>>()
-    );
+    assert_eq!(detection_bits(&re0.detections), detection_bits(&fresh0.detections));
     eng_on.set_temporal_confidence(None).unwrap();
     assert!(eng_on.temporal_confidence_config().is_none());
     assert!(eng_on.temporal_confidence_predictions().is_empty());
     let off0 = eng_on.reset(&f0, 11).unwrap();
-    assert_eq!(
-        off0.detections.iter().map(det_bits).collect::<Vec<_>>(),
-        o0_none.detections.iter().map(det_bits).collect::<Vec<_>>()
-    );
+    assert_eq!(detection_bits(&off0.detections), detection_bits(&o0_none.detections));
 
     // 5. Resizing policy parity (`Stretch` 96x64 -> 32x32 with `temporal_confidence = None`):
     //    `tracks` and `persistent_objects` stay bit-identical to a `Strict` 32x32 engine (model
     //    coordinates) while `detections` are unmapped to source 96x64 coordinates.
     let wide = Image::new(96, 64, [120, 160, 200]);
     let stretched_32 = folo_data::world::resize_frame(&wide, [32, 32], Default::default());
-    let mut eng_stretch =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap()
-            .with_resize_policy(OmniResizePolicy::Stretch)
-            .with_tracker(OmniTrackConfig::default())
-            .unwrap()
-            .with_persistence(TemporalPersistenceConfig::default())
-            .unwrap();
-    let mut eng_strict =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap()
-            .with_tracker(OmniTrackConfig::default())
-            .unwrap()
-            .with_persistence(TemporalPersistenceConfig::default())
-            .unwrap();
+    let mut eng_stretch = engine()
+        .with_resize_policy(OmniResizePolicy::Stretch)
+        .with_tracker(OmniTrackConfig::default())
+        .unwrap()
+        .with_persistence(TemporalPersistenceConfig::default())
+        .unwrap();
+    let mut eng_strict = engine()
+        .with_tracker(OmniTrackConfig::default())
+        .unwrap()
+        .with_persistence(TemporalPersistenceConfig::default())
+        .unwrap();
     let s0 = eng_stretch.reset(&wide, 11).unwrap();
     let r0 = eng_strict.reset(&stretched_32, 11).unwrap();
     assert!(!s0.detections.is_empty() && !s0.tracks.is_empty() && !s0.persistent_objects.is_empty());
@@ -941,31 +899,17 @@ fn temporal_detect_engine_integration_default_parity_reset_and_scene_cut() {
         .with_stationary_grace(0)
         .with_stationary_max_area_frac(None)
         .with_stationary_penalty_per_repeat(2.0);
-    let mut eng_resize =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap()
-            .with_resize_policy(OmniResizePolicy::Stretch)
-            .with_temporal_confidence(resize_tc_cfg.clone())
-            .unwrap();
-    let mut eng_same_res =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap()
-            .with_resize_policy(OmniResizePolicy::Stretch)
-            .with_temporal_confidence(resize_tc_cfg.clone())
-            .unwrap();
-    let mut eng_fresh_tc =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), nms, DEFAULT_IOU_FUSION_ALPHA)
-            .unwrap()
-            .with_resize_policy(OmniResizePolicy::Stretch);
+    let stretch = || engine().with_resize_policy(OmniResizePolicy::Stretch);
+    let mut eng_resize = stretch().with_temporal_confidence(resize_tc_cfg.clone()).unwrap();
+    let mut eng_same_res = stretch().with_temporal_confidence(resize_tc_cfg.clone()).unwrap();
+    let mut eng_fresh_tc = stretch();
 
     // Warm two 96x64 frames so stationary history is populated on `eng_resize` and `eng_same_res`,
     // while `eng_fresh_tc` runs identical world-model frames with TC disabled until the resize boundary.
-    let _ = eng_resize.reset(&wide, 11).unwrap();
-    let _ = eng_resize.detect_next(&wide, None).unwrap();
-    let _ = eng_same_res.reset(&wide, 11).unwrap();
-    let _ = eng_same_res.detect_next(&wide, None).unwrap();
-    let _ = eng_fresh_tc.reset(&wide, 11).unwrap();
-    let _ = eng_fresh_tc.detect_next(&wide, None).unwrap();
+    for stream in [&mut eng_resize, &mut eng_same_res, &mut eng_fresh_tc] {
+        stream.reset(&wide, 11).unwrap();
+        stream.detect_next(&wide, None).unwrap();
+    }
     eng_fresh_tc.set_temporal_confidence(Some(resize_tc_cfg)).unwrap();
 
     // Frame 2: `eng_resize` & `eng_fresh_tc` switch to 192x128 (cut_guard disabled); `eng_same_res` stays 96x64.
@@ -974,8 +918,8 @@ fn temporal_detect_engine_integration_default_parity_reset_and_scene_cut() {
     let same2 = eng_same_res.detect_next(&wide, None).unwrap();
     assert!(!res2.detections.is_empty());
     assert_eq!(
-        res2.detections.iter().map(det_bits).collect::<Vec<_>>(),
-        fresh2.detections.iter().map(det_bits).collect::<Vec<_>>(),
+        detection_bits(&res2.detections),
+        detection_bits(&fresh2.detections),
         "96x64 -> 192x128 resize must reset TemporalConfidenceFilter even with cut_guard disabled"
     );
     assert!(
@@ -987,8 +931,5 @@ fn temporal_detect_engine_integration_default_parity_reset_and_scene_cut() {
     // Frame 3: following 192x128 frame also stays bit-identical to the fresh filter.
     let res3 = eng_resize.detect_next(&wide_big, None).unwrap();
     let fresh3 = eng_fresh_tc.detect_next(&wide_big, None).unwrap();
-    assert_eq!(
-        res3.detections.iter().map(det_bits).collect::<Vec<_>>(),
-        fresh3.detections.iter().map(det_bits).collect::<Vec<_>>()
-    );
+    assert_eq!(detection_bits(&res3.detections), detection_bits(&fresh3.detections));
 }
