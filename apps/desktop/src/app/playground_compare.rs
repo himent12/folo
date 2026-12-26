@@ -264,6 +264,15 @@ impl FoloApp {
         self.play_compare.clear_hover();
     }
 
+    /// Discards cached/in-flight Model B predictions when its checkpoint is replaced in place.
+    pub(super) fn refresh_play_checkpoint_b(&mut self, rerun: bool, cx: &mut Context<Self>) {
+        self.play_compare.model_b_run = self.play_shown_model_b().and_then(|m| m.run_id.clone());
+        self.clear_play_pred_b();
+        if rerun && self.play_compare.enabled && self.play_image.is_some() {
+            self.run_predict_b(cx);
+        }
+    }
+
     pub fn rerun_predict_b(&mut self, cx: &mut Context<Self>) {
         self.rerun_stage_predict(true, cx);
     }

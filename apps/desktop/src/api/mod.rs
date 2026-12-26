@@ -179,6 +179,7 @@ pub trait Backend: Send + Sync + 'static {
         Default::default()
     }
     fn clear_arch_cache(&self) {}
+    fn forget_model_arch(&self, _id: &str, _run_id: Option<&str>) {}
     fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult>;
     fn export_model_with_options(&self, id: &str, opts: ModelExportOptions) -> ApiResult<ExportResult> {
         self.export_model(id, opts.format)

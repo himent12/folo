@@ -697,6 +697,15 @@ impl Backend for HttpBackend {
         cache.models.clear();
     }
 
+    fn forget_model_arch(&self, id: &str, run_id: Option<&str>) {
+        let mut cache = self.arch_cache.lock().unwrap();
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.models.remove(id);
+        if let Some(rid) = run_id {
+            cache.runs.remove(rid);
+        }
+    }
+
     fn run_preemption(&self, id: &str) -> ApiResult<Option<RunPreemption>> {
         #[derive(serde::Deserialize)]
         struct Detail {

@@ -239,7 +239,11 @@ impl Store {
     /// Record a run's canonical architecture (and its linked model's, if known).
     pub fn note_run_arch(&mut self, run_id: &str, arch: ModelArch) {
         self.run_archs.insert(run_id.to_string(), arch);
-        if let Some(model_id) = self.run(run_id).and_then(|r| r.model_id.clone()) {
+        if let Some(model_id) = self.run(run_id).and_then(|r| r.model_id.clone())
+            && !self.probing_model_archs.contains(&model_id)
+            && !self.probed_model_archs.contains(&model_id)
+            && !self.model_archs.contains_key(&model_id)
+        {
             self.model_archs.insert(model_id, arch);
         }
     }
@@ -266,7 +270,11 @@ impl Store {
     pub fn model_arch(&self, m: &Model) -> ModelArch {
         self.model_archs
             .get(&m.id)
-            .or_else(|| m.run_id.as_deref().and_then(|id| self.run_archs.get(id)))
+            .or_else(|| {
+                (!self.probed_model_archs.contains(&m.id))
+                    .then(|| m.run_id.as_deref().and_then(|id| self.run_archs.get(id)))
+                    .flatten()
+            })
             .copied()
             .unwrap_or_else(|| ModelArch::v1(m.arch))
     }
