@@ -187,7 +187,7 @@ export default function LineChart(props: LineChartProps) {
     void tick().then(() => {
       if (seq !== speakSeq) return;
       const h = hover.peek(), fmt = fmtValue.peek();
-      spoken.set(h ? `${h.title}: ${h.rows.map((r) => `${r.s.label} ${fmt(r.p.y)}`).join(', ')}` : '');
+      spoken.set(h ? (h.rows.length ? `${h.title}: ${h.rows.map((r) => `${r.s.label} ${fmt(r.p.y)}`).join(', ')}` : h.title) : '');
     });
   }
 

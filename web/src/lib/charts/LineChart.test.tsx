@@ -103,6 +103,96 @@ describe('LineChart pick, ticks, annotations, end labels, marks, and perf', () =
     expect(values()).toEqual(['—', '0.5001']);
   });
 
+  it('keeps hover, touch pin, and dashes when every series is missing at the cursor', async () => {
+    const single = [{ id: 'psnr', label: 'PSNR', color: 'red', points: [{ x: 1, y: 28 }, { x: 4, y: NaN }, { x: 8, y: 24 }, { x: 16, y: 20 }] }];
+    const s1 = env.mountChart(() => (
+      <LineChart label="psnr" series={single} xTitle={(x) => `${x}-step`} valueFormat={(v) => `${v.toFixed(1)} dB`} />
+    ), { width: 640 });
+    await Promise.resolve();
+    const axis1 = s1.svg.querySelector('.axis')!;
+    const [x1, x2] = [Number(axis1.getAttribute('x1')), Number(axis1.getAttribute('x2'))];
+    const gapPx = x1 + ((4 - 1) / (16 - 1)) * (x2 - x1);
+    const val1 = () => s1.target.querySelector('.legend .val')!.textContent;
+    expect(val1()).toBe('20.0 dB');
+
+    sendPtr(s1.svg, 'pointermove', { clientX: gapPx, clientY: 50 });
+    expect([
+      s1.target.querySelector('.legend .at')?.textContent,
+      val1(),
+      s1.svg.querySelectorAll('.dot').length,
+      Number.isFinite(Number(s1.svg.querySelector('.cursor')?.getAttribute('x1'))),
+      s1.svg.innerHTML.includes('NaN') || s1.svg.innerHTML.includes('Infinity'),
+    ]).toEqual(['4-step', '—', 0, true, false]);
+    sendPtr(s1.svg, 'pointerleave');
+    expect([val1(), s1.svg.querySelector('.cursor')]).toEqual(['20.0 dB', null]);
+
+    tapAt(s1.svg, gapPx);
+    expect([
+      s1.svg.querySelector('.cursor.pinned') !== null,
+      s1.target.querySelector('.legend .at')?.textContent,
+      val1(),
+      s1.svg.querySelectorAll('.dot').length,
+      s1.svg.innerHTML.includes('NaN') || s1.svg.innerHTML.includes('Infinity'),
+    ]).toEqual([true, '4-step', '—', 0, false]);
+    tapAt(s1.svg, Number(s1.svg.querySelector('.cursor')!.getAttribute('x1')));
+    expect([s1.svg.querySelector('.cursor'), val1()]).toEqual([null, '20.0 dB']);
+    await sendKeyAsync(s1.svg, 'Home');
+    await sendKeyAsync(s1.svg, 'ArrowRight');
+    expect([s1.target.querySelector('.legend .at')?.textContent, val1()]).toEqual(['8-step', '24.0 dB']);
+    env.reset();
+
+    const both = [
+      { id: 'h1', label: '1-step', color: 'red', points: pts((x) => x >= 40 && x < 60 ? NaN : 25 + x / 100, 100) },
+      { id: 'h4', label: '4-step', color: 'blue', points: pts((x) => x >= 40 && x < 60 ? NaN : 20 + x / 100, 100) },
+    ];
+    const s2 = env.mountChart(() => (
+      <LineChart label="rollout" series={both} xDomain={[0, 150]} valueFormat={(v) => v.toFixed(2)} />
+    ), { width: 640 });
+    const axis2 = s2.svg.querySelector('.axis')!;
+    const [a1, a2] = [Number(axis2.getAttribute('x1')), Number(axis2.getAttribute('x2'))];
+    const allGapPx = a1 + (50 / 150) * (a2 - a1);
+    const futurePx = a1 + (130 / 150) * (a2 - a1);
+    const vals2 = () => [...s2.target.querySelectorAll('.legend .val')].map((el) => el.textContent);
+    expect(vals2()).toEqual(['25.99', '20.99']);
+
+    sendPtr(s2.svg, 'pointermove', { clientX: allGapPx, clientY: 50 });
+    expect([
+      s2.target.querySelector('.legend .at')?.textContent,
+      vals2(),
+      s2.svg.querySelectorAll('.dot').length,
+      s2.svg.innerHTML.includes('NaN') || s2.svg.innerHTML.includes('Infinity'),
+    ]).toEqual(['50', ['—', '—'], 0, false]);
+
+    tapAt(s2.svg, allGapPx);
+    expect([s2.svg.querySelector('.cursor.pinned') !== null, vals2(), s2.svg.querySelectorAll('.dot').length]).toEqual([true, ['—', '—'], 0]);
+    sendKey(document, 'Escape', { bubbles: false });
+    expect([s2.svg.querySelector('.cursor'), vals2()]).toEqual([null, ['25.99', '20.99']]);
+
+    // Outside every series' x-span (e.g. untrained future) still refuses to pin and shows latest values.
+    tapAt(s2.svg, futurePx);
+    expect([s2.svg.querySelector('.cursor'), vals2()]).toEqual([null, ['25.99', '20.99']]);
+    env.reset();
+
+    // When one series has an explicit gap closer to the cursor than another series' finite reading,
+    // keep the cursor at the gap x so the title and dashed reading match the hovered position.
+    const staggered = [
+      { id: 'a', label: 'A', color: 'red', points: [{ x: 1, y: 28 }, { x: 2, y: NaN }, { x: 3, y: 24 }] },
+      { id: 'b', label: 'B', color: 'blue', points: [{ x: 1, y: 25 }, { x: 3, y: 21 }] },
+    ];
+    const s3 = env.mountChart(() => (
+      <LineChart label="staggered" series={staggered} xTitle={(x) => `Epoch ${x}`} valueFormat={(v) => v.toFixed(0)} />
+    ), { width: 640 });
+    const axis3 = s3.svg.querySelector('.axis')!;
+    const mid3 = (Number(axis3.getAttribute('x1')) + Number(axis3.getAttribute('x2'))) / 2;
+    tapAt(s3.svg, mid3);
+    expect([
+      s3.svg.querySelector('.cursor.pinned') !== null,
+      s3.target.querySelector('.legend .at')?.textContent,
+      [...s3.target.querySelectorAll('.legend .val')].map((el) => el.textContent),
+      s3.svg.querySelectorAll('.dot').length,
+    ]).toEqual([true, 'Epoch 2', ['—', '25'], 1]);
+  });
+
   it('never connects extrema separated within one bucket, even with alternating gaps', () => {
     const points = pts((x) => x % 2 === 0 ? 0 : x, 10_000);
     points[5]!.y = 20_000;
