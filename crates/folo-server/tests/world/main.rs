@@ -46,6 +46,52 @@ pub(crate) async fn start_world_run(c: &Http, ds_id: &str, extra: Value) -> Worl
     c.created("/api/world/runs", merge(base, extra)).await
 }
 
+fn env_session(model_id: &str, env: &str, seed: u64, extra: Value) -> Value {
+    let init = json!({ "kind": "env_seed", "env": env, "seed": seed });
+    merge(json!({ "model_id": model_id, "init": init }), extra)
+}
+
+impl Http {
+    async fn session(&self, request: Value) -> WorldSession {
+        self.created("/api/world/sessions", request).await
+    }
+
+    async fn checkpoint_session(&self, run_id: &str, seed: u64, extra: Value) -> WorldSession {
+        let body = json!({
+            "run_id": run_id,
+            "init": { "kind": "env_seed", "env": "arena", "seed": seed },
+            "denoise_steps": 1
+        });
+        self.session(merge(body, extra)).await
+    }
+
+    async fn live_session(&self, session: &WorldSession) -> WorldSession {
+        self.get(&format!("/api/world/sessions/{}", session.id)).await
+    }
+
+    async fn step(&self, session: &WorldSession, body: Value) -> WorldStepResponse {
+        self.post_ok(&format!("/api/world/sessions/{}/step", session.id), body).await
+    }
+
+    async fn rollout(&self, session: &WorldSession, body: Value) -> WorldRolloutResponse {
+        self.post_ok(&format!("/api/world/sessions/{}/rollout", session.id), body).await
+    }
+
+    async fn reset(&self, session: &WorldSession, body: Value) -> WorldSession {
+        self.post_ok(&format!("/api/world/sessions/{}/reset", session.id), body).await
+    }
+
+    async fn reset_from_png(&self, session: &WorldSession, bytes: &[u8], format: &str) -> WorldSession {
+        let init = json!({ "kind": "frame_base64", "png_base64": BASE64.encode(bytes) });
+        self.reset(session, json!({ "init": init, "format": format })).await
+    }
+
+    async fn eval_episode(&self, model: &str, seed: u64) -> WorldEvalReport {
+        let body = json!({ "episodes": 1, "rollout_horizon": 2, "denoise_steps": 1, "seed": seed });
+        self.post_ok(&format!("/api/world/models/{model}/eval"), body).await
+    }
+}
+
 pub(crate) async fn wait_wrun(c: &Http, id: &str, what: &str, pred: impl Fn(&WorldRun) -> bool) -> WorldRun {
     let uri = format!("/api/world/runs/{id}");
     wait_async(what, Duration::from_secs(60), || async {
@@ -251,12 +297,7 @@ async fn mock_world_envs_datasets_runs_models_and_errors() {
 #[tokio::test]
 async fn mock_world_interactive_sessions_non_mutating_rollout_and_limit() {
     let c = Http::mock_app();
-    let sess: WorldSession = c
-        .created(
-            "/api/world/sessions",
-            json!({ "model_id": "wm_arena", "init": { "kind": "env_seed", "env": "arena", "seed": 42 }, "seed": 11, "format": "url" }),
-        )
-        .await;
+    let sess = c.session(env_session("wm_arena", "arena", 42, json!({ "seed": 11, "format": "url" }))).await;
     assert_eq!(sess.step, 0);
     assert!(c.bytes(sess.frame.url.as_deref().unwrap()).await.1.starts_with(b"\x89PNG"));
 
@@ -270,29 +311,19 @@ async fn mock_world_interactive_sessions_non_mutating_rollout_and_limit() {
     )
     .await;
 
-    let st1: WorldStepResponse =
-        c.post_ok(&step_uri, json!({ "action": 1, "steps": 2, "format": "base64" })).await;
+    let st1 = c.step(&sess, json!({ "action": 1, "steps": 2, "format": "base64" })).await;
     assert!(st1.step == 2 && st1.frame.png_base64.is_some() && st1.reward.is_some() && st1.done.is_some());
 
-    let rollout: WorldRolloutResponse = c
-        .post_ok(
-            &format!("/api/world/sessions/{}/rollout", sess.id),
-            json!({ "branches": [[2, 2], [4, 4]], "seed": 123, "format": "base64" }),
-        )
-        .await;
+    let rollout =
+        c.rollout(&sess, json!({ "branches": [[2, 2], [4, 4]], "seed": 123, "format": "base64" })).await;
     assert_eq!((rollout.start_step, rollout.branches.len(), rollout.branches[0].frames.len()), (2, 2, 2));
     let b0_step1 = rollout.branches[0].frames[0].png_base64.as_ref().unwrap();
     assert_ne!(b0_step1, rollout.branches[1].frames[0].png_base64.as_ref().unwrap());
-    assert_eq!(c.get::<WorldSession>(&format!("/api/world/sessions/{}", sess.id)).await.step, 2);
-    let live_step: WorldStepResponse = c.post_ok(&step_uri, json!({ "action": 2, "format": "base64" })).await;
+    assert_eq!(c.live_session(&sess).await.step, 2);
+    let live_step = c.step(&sess, json!({ "action": 2, "format": "base64" })).await;
     assert_eq!((live_step.step, live_step.frame.png_base64.as_deref()), (3, Some(b0_step1.as_str())));
 
-    let reset: WorldSession = c
-        .post_ok(
-            &format!("/api/world/sessions/{}/reset", sess.id),
-            json!({ "init": { "kind": "frame_base64", "png_base64": BASE64.encode(png_bytes(5, 64, 64)) }, "format": "none" }),
-        )
-        .await;
+    let reset = c.reset_from_png(&sess, &png_bytes(5, 64, 64), "none").await;
     assert!(reset.step == 0 && reset.frame.url.is_none() && reset.frame.png_base64.is_none());
 
     c.err_posts(
@@ -304,21 +335,8 @@ async fn mock_world_interactive_sessions_non_mutating_rollout_and_limit() {
     )
     .await;
 
-    let drive: WorldSession = c
-        .created(
-            "/api/world/sessions",
-            json!({ "model_id": "wm_drive", "init": { "kind": "env_seed", "env": "drive", "seed": 1 } }),
-        )
-        .await;
-    assert_eq!(
-        c.post_ok::<WorldStepResponse>(
-            &format!("/api/world/sessions/{}/step", drive.id),
-            json!({ "action": [0.25, 0.8] })
-        )
-        .await
-        .step,
-        1
-    );
+    let drive = c.session(env_session("wm_drive", "drive", 1, json!({}))).await;
+    assert_eq!(c.step(&drive, json!({ "action": [0.25, 0.8] })).await.step, 1);
     c.err_post(
         &format!("/api/world/sessions/{}/step", drive.id),
         json!({ "action": [2.5, 0.0] }),
@@ -329,21 +347,11 @@ async fn mock_world_interactive_sessions_non_mutating_rollout_and_limit() {
 
     let mut extra_ids = vec![sess.id.clone(), drive.id];
     for i in 2..16 {
-        let s: WorldSession = c
-            .created(
-                "/api/world/sessions",
-                json!({ "model_id": "wm_arena", "init": { "kind": "env_seed", "env": "arena", "seed": i } }),
-            )
-            .await;
+        let s = c.session(env_session("wm_arena", "arena", i, json!({}))).await;
         extra_ids.push(s.id);
     }
-    c.err_post(
-        "/api/world/sessions",
-        json!({ "model_id": "wm_arena", "init": { "kind": "env_seed", "env": "arena", "seed": 999 } }),
-        409,
-        "world_session_limit",
-    )
-    .await;
+    let overflow = env_session("wm_arena", "arena", 999, json!({}));
+    c.err_post("/api/world/sessions", overflow, 409, "world_session_limit").await;
     for id in extra_ids {
         c.del(&format!("/api/world/sessions/{id}")).await;
     }
@@ -510,12 +518,7 @@ async fn real_store_world_end_to_end_cpu() {
     assert!(c.bytes(&samples.samples[0].filmstrip_url).await.1.starts_with(b"\x89PNG"));
 
     assert!(c.get::<WorldModelList>("/api/world/models").await.models.iter().any(|m| m.id == model_id));
-    let eval: WorldEvalReport = c
-        .post_ok(
-            &format!("/api/world/models/{model_id}/eval"),
-            json!({ "episodes": 1, "rollout_horizon": 2, "denoise_steps": 1, "seed": 9 }),
-        )
-        .await;
+    let eval = c.eval_episode(&model_id, 9).await;
     assert_eq!(eval.rollout.len(), 2);
     assert!(c.get::<WorldModel>(&format!("/api/world/models/{model_id}")).await.eval.is_some());
 
@@ -544,15 +547,12 @@ async fn real_store_world_end_to_end_cpu() {
     c.del(&format!("/api/world/models/{}", exported.id)).await;
     c.err_get(&format!("/api/world/models/{}", exported.id), 404, "world_model_not_found").await;
 
-    let sess: WorldSession = c
-        .created(
-            "/api/world/sessions",
-            json!({
-                "model_id": model_id,
-                "init": { "kind": "dataset_frame", "dataset_id": ds.id, "episode_id": ep_id, "frame": 1 },
-                "denoise_steps": 1, "seed": 55, "format": "url"
-            }),
-        )
+    let sess = c
+        .session(json!({
+            "model_id": model_id,
+            "init": { "kind": "dataset_frame", "dataset_id": ds.id, "episode_id": ep_id, "frame": 1 },
+            "denoise_steps": 1, "seed": 55, "format": "url"
+        }))
         .await;
     assert_eq!(sess.step, 0);
     let (_, init_frame_bytes) = c.bytes(sess.frame.url.as_deref().unwrap()).await;
@@ -561,8 +561,7 @@ async fn real_store_world_end_to_end_cpu() {
     let step_uri = format!("/api/world/sessions/{}/step", sess.id);
     c.err_post(&step_uri, json!({ "action": 999 }), 400, "invalid_action").await;
 
-    let step1: WorldStepResponse =
-        c.post_ok(&step_uri, json!({ "action": 1, "steps": 1, "format": "url" })).await;
+    let step1 = c.step(&sess, json!({ "action": 1, "steps": 1, "format": "url" })).await;
     assert!(step1.step == 1 && step1.reward.is_some() && step1.done.is_some());
     assert!(step1.frame.url.as_deref().unwrap().ends_with("/frames/1"));
     assert!(c.bytes(step1.frame.url.as_deref().unwrap()).await.1.starts_with(b"\x89PNG"));
@@ -570,11 +569,8 @@ async fn real_store_world_end_to_end_cpu() {
     // Non-url rollouts (`none`, `base64`) must not bump `frame_seq`, evict frame 1, or mutate session state.
     let mut expected_b0_f0 = String::new();
     for fmt in ["none", "base64"] {
-        let roll: WorldRolloutResponse = c
-            .post_ok(
-                &format!("/api/world/sessions/{}/rollout", sess.id),
-                json!({ "branches": [[2, 3], [4, 5]], "denoise_steps": 1, "format": fmt }),
-            )
+        let roll = c
+            .rollout(&sess, json!({ "branches": [[2, 3], [4, 5]], "denoise_steps": 1, "format": fmt }))
             .await;
         assert_eq!((roll.start_step, roll.branches.len(), roll.branches[0].frames.len()), (1, 2, 2));
         for b in &roll.branches {
@@ -592,25 +588,18 @@ async fn real_store_world_end_to_end_cpu() {
             .1
             .starts_with(b"\x89PNG\r\n\x1a\n")
     );
-    assert_eq!(c.get::<WorldSession>(&format!("/api/world/sessions/{}", sess.id)).await.step, 1);
+    assert_eq!(c.live_session(&sess).await.step, 1);
 
-    let step2: WorldStepResponse =
-        c.post_ok(&step_uri, json!({ "action": 2, "denoise_steps": 1, "format": "base64" })).await;
+    let step2 = c.step(&sess, json!({ "action": 2, "denoise_steps": 1, "format": "base64" })).await;
     assert_eq!((step2.step, step2.frame.png_base64.as_deref()), (2, Some(expected_b0_f0.as_str())));
-    let step3: WorldStepResponse = c.post_ok(&step_uri, json!({ "action": 1, "steps": 1 })).await;
+    let step3 = c.step(&sess, json!({ "action": 1, "steps": 1 })).await;
     assert!(step3.frame.url.as_deref().unwrap().ends_with("/frames/3"));
 
-    let reset_sess: WorldSession = c
-        .post_ok(
-            &format!("/api/world/sessions/{}/reset", sess.id),
-            json!({ "init": { "kind": "frame_base64", "png_base64": BASE64.encode(png_bytes(9, 32, 32)) }, "format": "url" }),
-        )
-        .await;
+    let reset_sess = c.reset_from_png(&sess, &png_bytes(9, 32, 32), "url").await;
     let (_, reset_png) = c.bytes(reset_sess.frame.url.as_deref().unwrap()).await;
     assert!(reset_sess.step == 0 && reset_png.starts_with(b"\x89PNG") && reset_png != init_frame_bytes);
 
-    let restored: WorldSession =
-        c.post_ok(&format!("/api/world/sessions/{}/reset", sess.id), json!({ "format": "url" })).await;
+    let restored = c.reset(&sess, json!({ "format": "url" })).await;
     assert_eq!(c.bytes(restored.frame.url.as_deref().unwrap()).await.1, init_frame_bytes);
 
     c.del(&format!("/api/world/sessions/{}", sess.id)).await;

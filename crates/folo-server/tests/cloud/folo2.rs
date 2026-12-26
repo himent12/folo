@@ -1,88 +1,51 @@
 //! End-to-end FOLO v2 (`folo2-*`, frontier structural configs, and `folo.coco_fit` isolation)
 //! across loopback `folo serve --token` remote workers and Colab swarms.
 
-use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
 
-use axum::extract::{Request, State};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use folo_nn::io::ModelFile;
+use folo_server::Store;
 use folo_server::api::*;
 use folo_server::store::{FEATURE_FOLO2_ARCH, MetricsQuery, RunOptions};
-use folo_server::{Options, RealStore, Server, Store, Token};
-use folo_test_support::TestDir;
 use folo_vision::preset::{COCO_CLASSES, metadata_coco_fit};
 use folo_vision::{FoloV2Config, FoloV2Model};
 use serde_json::{Value, json};
 
-use super::common::{Http, Live};
-use super::harness::{
-    Env, cloud_run, dataset, epochs, fast, finished, log_of, no_gpu, phase, resume, run_of, until,
-};
+use super::common::{Http, merge};
+use super::harness::{Env, RemoteEnv, cloud_run, epochs, finished, log_of, phase, resume, run_of, until};
 
 const REMOTE_TOKEN: &str = "folo2-remote-token-0123456789";
 
-async fn strip_folo2_gate(State(strip_folo2): State<Arc<AtomicBool>>, req: Request, next: Next) -> Response {
-    let path = req.uri().path().to_string();
-    let res = next.run(req).await;
-    if (path == "/api/system" || path == "/api/health") && strip_folo2.load(Ordering::SeqCst) {
-        let status = res.status();
-        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
-        if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
-            if let Some(arr) = v.get_mut("features").and_then(Value::as_array_mut) {
-                arr.retain(|f| f != FEATURE_FOLO2_ARCH);
-            }
-            return (status, axum::Json(v)).into_response();
-        }
-        return (status, bytes).into_response();
+impl RemoteEnv {
+    async fn start_v2(&self, http: &Http, epochs: u32, extra: Value) -> Run {
+        let base = json!({
+            "dataset_id": self.ds.id,
+            "epochs": epochs,
+            "batch": 4,
+            "imgsz": 64,
+            "augment": { "close_mosaic": 1 },
+            "compute": self.remote_compute()
+        });
+        http.created("/api/runs", merge(base, extra)).await
     }
-    res
-}
 
-struct RemoteV2Env {
-    store: Arc<RealStore>,
-    worker: Arc<RealStore>,
-    strip_folo2: Arc<AtomicBool>,
-    ds: Dataset,
-    conn: CloudConnection,
-    home: std::path::PathBuf,
-    _live: Live,
-    _dir: TestDir,
-}
-
-impl RemoteV2Env {
-    fn new(tag: &str, strip_folo2_init: bool) -> Self {
-        no_gpu();
-        let dir = TestDir::new(tag);
-        let worker =
-            Arc::new(RealStore::open(dir.join("worker")).recheck_every(Duration::ZERO).device("cpu"));
-        let strip_folo2 = Arc::new(AtomicBool::new(strip_folo2_init));
-        let options = Options { token: Token::new(REMOTE_TOKEN), ..Options::default() };
-        let router = Server::new(worker.clone(), options)
-            .router()
-            .layer(axum::middleware::from_fn_with_state(strip_folo2.clone(), strip_folo2_gate));
-        let live = Live::start(router);
-        let home = dir.join("home");
-        let store = Arc::new(
-            RealStore::open_with_cloud(home.clone(), folo_cloud::providers(), fast())
-                .recheck_every(Duration::ZERO),
+    #[track_caller]
+    fn assert_gated(&self, id: &str) {
+        let done = finished(&self.store, id);
+        assert_eq!(
+            (done.status, done.error_code.as_deref(), done.cloud.as_ref().unwrap().ended_in),
+            (RunStatus::Failed, Some("cloud_boot_failed"), Some(CloudPhase::Booting))
         );
-        let ds = dataset(&store);
-        let values =
-            BTreeMap::from([("url".into(), live.url.clone()), ("token".into(), REMOTE_TOKEN.into())]);
-        let conn = store
-            .connect_cloud(ConnectCloud { provider: "remote".into(), name: String::new(), values })
-            .unwrap();
-        Self { store, worker, strip_folo2, ds, conn, home, _live: live, _dir: dir }
+        let err = done.error.unwrap();
+        assert!(err.contains(FEATURE_FOLO2_ARCH) && err.contains("folo2"), "{err}");
     }
+}
 
-    fn remote_compute(&self) -> Value {
-        json!({ "connection_id": self.conn.id, "offer_id": "cpu" })
-    }
+async fn assert_v2_model(http: &Http, id: &str, arch: &str, expected: ModelV2Config) {
+    let model: Value = http.get(&format!("/api/models/{id}")).await;
+    assert_eq!(model["arch_name"], arch, "{id}");
+    assert_eq!(serde_json::from_value::<ModelV2Config>(model["v2"].clone()).unwrap(), expected, "{id}");
 }
 
 fn write_v2_weights(path: &Path, cfg: FoloV2Config, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
@@ -146,27 +109,18 @@ fn assert_weights_clean_v2(
 
 #[test]
 fn remote_folo2_scratch_and_frontier_v2n_transfer_preserve_metadata() {
-    let r = RemoteV2Env::new("cloud-folo2-remote-n", false);
+    let r = RemoteEnv::open("cloud-folo2-remote-n", REMOTE_TOKEN, false);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let http = Http::from_store(r.store.clone());
     let expected_classes = ["circle", "square"];
 
     // 1. Scratch `folo2-n` over loopback remote worker.
-    let scratch_run: Run = rt.block_on(http.created(
-        "/api/runs",
-        json!({
-            "dataset_id": r.ds.id, "name": "remote-v2n-scratch", "arch": "folo2-n",
-            "epochs": 1, "batch": 4, "imgsz": 64, "augment": { "close_mosaic": 1 },
-            "compute": r.remote_compute()
-        }),
-    ));
+    let scratch = json!({ "name": "remote-v2n-scratch", "arch": "folo2-n" });
+    let scratch_run = rt.block_on(r.start_v2(&http, 1, scratch));
     let scratch_done = finished(&r.store, &scratch_run.id);
     assert_eq!(scratch_done.status, RunStatus::Completed, "{:?}", log_of(&r.store, &scratch_run.id));
     let scratch_mid = scratch_done.model_id.expect("scratch folo2-n model_id");
-    let scratch_api: Value = rt.block_on(http.get(&format!("/api/models/{scratch_mid}")));
-    assert_eq!(scratch_api["arch_name"], "folo2-n");
-    let scratch_v2: ModelV2Config = serde_json::from_value(scratch_api["v2"].clone()).unwrap();
-    assert_eq!(scratch_v2, ModelV2Config::compact_default());
+    rt.block_on(assert_v2_model(&http, &scratch_mid, "folo2-n", ModelV2Config::compact_default()));
     for file in ["best.folo", "last.folo"] {
         assert_weights_clean_v2(
             &r.home.join("runs").join(&scratch_run.id).join("weights").join(file),
@@ -208,23 +162,11 @@ fn remote_folo2_scratch_and_frontier_v2n_transfer_preserve_metadata() {
         .find(|m| m.name == "frontier-v2n")
         .expect("frontier model")
         .id;
-    let front_run: Run = rt.block_on(http.created(
-        "/api/runs",
-        json!({
-            "dataset_id": r.ds.id, "weights": src_front_id,
-            "epochs": 1, "batch": 4, "imgsz": 64, "augment": { "close_mosaic": 1 },
-            "compute": r.remote_compute()
-        }),
-    ));
+    let front_run = rt.block_on(r.start_v2(&http, 1, json!({ "weights": src_front_id })));
     let front_done = finished(&r.store, &front_run.id);
     assert_eq!(front_done.status, RunStatus::Completed, "{:?}", log_of(&r.store, &front_run.id));
     let front_mid = front_done.model_id.expect("frontier model_id");
-    let front_api: Value = rt.block_on(http.get(&format!("/api/models/{front_mid}")));
-    assert_eq!(front_api["arch_name"], "folo2-n");
-    assert_eq!(
-        serde_json::from_value::<ModelV2Config>(front_api["v2"].clone()).unwrap(),
-        expected_frontier_v2
-    );
+    rt.block_on(assert_v2_model(&http, &front_mid, "folo2-n", expected_frontier_v2));
     assert_weights_clean_v2(
         &r.home.join("runs").join(&front_run.id).join("weights/best.folo"),
         "folo2-n",
@@ -235,7 +177,7 @@ fn remote_folo2_scratch_and_frontier_v2n_transfer_preserve_metadata() {
 
 #[test]
 fn remote_folo2_s_frontier_transfer_resume_and_coco_fit_isolation() {
-    let r = RemoteV2Env::new("cloud-folo2-remote-s", false);
+    let r = RemoteEnv::open("cloud-folo2-remote-s", REMOTE_TOKEN, false);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let http = Http::from_store(r.store.clone());
     let expected_classes = ["circle", "square"];
@@ -257,19 +199,10 @@ fn remote_folo2_s_frontier_transfer_resume_and_coco_fit_isolation() {
         .find(|m| m.name == "published-folo-s")
         .expect("seeded folo2-s model")
         .id;
-    let src_s_api: Value = rt.block_on(http.get(&format!("/api/models/{src_s_id}")));
-    assert_eq!(src_s_api["arch_name"], "folo2-s");
-    assert_eq!(serde_json::from_value::<ModelV2Config>(src_s_api["v2"].clone()).unwrap(), expected_s_v2);
+    rt.block_on(assert_v2_model(&http, &src_s_id, "folo2-s", expected_s_v2));
 
     r.worker.hold_runs_after_epochs(true);
-    let transfer_run: Run = rt.block_on(http.created(
-        "/api/runs",
-        json!({
-            "dataset_id": r.ds.id, "weights": src_s_id,
-            "epochs": 2, "batch": 4, "imgsz": 64, "augment": { "close_mosaic": 1 },
-            "compute": r.remote_compute()
-        }),
-    ));
+    let transfer_run = rt.block_on(r.start_v2(&http, 2, json!({ "weights": src_s_id })));
     assert!(transfer_run.name.contains("folo2-s"), "{}", transfer_run.name);
     until("epoch 1 synced for folo2-s resume", || run_of(&r.store, &transfer_run.id).best);
     r.store.stop_run(&transfer_run.id).unwrap();
@@ -278,7 +211,7 @@ fn remote_folo2_s_frontier_transfer_resume_and_coco_fit_isolation() {
 
     // Resuming onto a worker lacking FEATURE_FOLO2_ARCH fails in Booting before uploading last.folo.
     let worker_models_before_resume = r.worker.list_models().unwrap().len();
-    r.strip_folo2.store(true, Ordering::SeqCst);
+    r.gates.no_folo2.store(true, Ordering::SeqCst);
     resume(&r.store, &transfer_run.id, json!({}));
     let gated_resume = finished(&r.store, &transfer_run.id);
     assert_eq!(gated_resume.status, RunStatus::Failed);
@@ -293,7 +226,7 @@ fn remote_folo2_s_frontier_transfer_resume_and_coco_fit_isolation() {
         worker_models_before_resume,
         "checkpoint last.folo must not upload when worker lacks folo2_arch"
     );
-    r.strip_folo2.store(false, Ordering::SeqCst);
+    r.gates.no_folo2.store(false, Ordering::SeqCst);
 
     resume(&r.store, &transfer_run.id, json!({}));
     let transfer_done = finished(&r.store, &transfer_run.id);
@@ -301,9 +234,7 @@ fn remote_folo2_s_frontier_transfer_resume_and_coco_fit_isolation() {
     assert_eq!(epochs(&r.store.run_metrics(&transfer_run.id, &MetricsQuery::default()).unwrap()), [1, 2]);
     let transfer_mid = transfer_done.model_id.expect("transfer folo2-s model_id");
     for mid in [transfer_mid.clone(), format!("{transfer_mid}-last")] {
-        let mj: Value = rt.block_on(http.get(&format!("/api/models/{mid}")));
-        assert_eq!(mj["arch_name"], "folo2-s");
-        assert_eq!(serde_json::from_value::<ModelV2Config>(mj["v2"].clone()).unwrap(), expected_s_v2);
+        rt.block_on(assert_v2_model(&http, &mid, "folo2-s", expected_s_v2));
     }
     for file in ["best.folo", "last.folo"] {
         assert_weights_clean_v2(
@@ -317,7 +248,7 @@ fn remote_folo2_s_frontier_transfer_resume_and_coco_fit_isolation() {
 
 #[test]
 fn remote_worker_lacking_folo2_arch_rejects_scratch_and_transfer_before_uploading() {
-    let r = RemoteV2Env::new("cloud-folo2-no-cap", true);
+    let r = RemoteEnv::open("cloud-folo2-no-cap", REMOTE_TOKEN, true);
     let src_s_path = r.home.join("models/published-folo-s.folo");
     write_v2_weights(
         &src_s_path,
@@ -341,17 +272,7 @@ fn remote_worker_lacking_folo2_arch_rejects_scratch_and_transfer_before_uploadin
             RunOptions { arch: Some("folo2-n".into()), ..Default::default() },
         )
         .unwrap();
-    let scratch_done = finished(&r.store, &scratch.id);
-    assert_eq!(
-        (
-            scratch_done.status,
-            scratch_done.error_code.as_deref(),
-            scratch_done.cloud.as_ref().unwrap().ended_in
-        ),
-        (RunStatus::Failed, Some("cloud_boot_failed"), Some(CloudPhase::Booting))
-    );
-    let err = scratch_done.error.unwrap();
-    assert!(err.contains(FEATURE_FOLO2_ARCH) && err.contains("folo2"), "{err}");
+    r.assert_gated(&scratch.id);
 
     let transfer_cfg: TrainConfig = serde_json::from_value(json!({
         "dataset_id": r.ds.id, "weights": src_s_id, "epochs": 1, "batch": 2, "imgsz": 64,
@@ -359,17 +280,7 @@ fn remote_worker_lacking_folo2_arch_rejects_scratch_and_transfer_before_uploadin
     }))
     .unwrap();
     let transfer = r.store.create_run(transfer_cfg).unwrap();
-    let transfer_done = finished(&r.store, &transfer.id);
-    assert_eq!(
-        (
-            transfer_done.status,
-            transfer_done.error_code.as_deref(),
-            transfer_done.cloud.as_ref().unwrap().ended_in
-        ),
-        (RunStatus::Failed, Some("cloud_boot_failed"), Some(CloudPhase::Booting))
-    );
-    let terr = transfer_done.error.unwrap();
-    assert!(terr.contains(FEATURE_FOLO2_ARCH) && terr.contains("folo2"), "{terr}");
+    r.assert_gated(&transfer.id);
     assert!(
         r.worker.list_datasets().unwrap().is_empty() && r.worker.list_models().unwrap().is_empty(),
         "capability gating must fail before uploading dataset or weights"

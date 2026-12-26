@@ -132,6 +132,47 @@ pub(crate) fn generated_envs_reply(
     .to_string()
 }
 
+fn generation(agent: &str, base: &str, goal: &str, count: usize) -> Value {
+    json!({ "agent": agent, "base_model_id": base, "goal": goal, "count": count })
+}
+
+fn tiny_rl_run(base: &str, envs: &[&str], extra: Value) -> Value {
+    common::merge(
+        json!({
+            "base_model_id": base,
+            "env_ids": envs,
+            "preset": "fast",
+            "iterations": 1,
+            "episodes_per_env": 1,
+            "dyna_rounds": 1,
+            "horizon": 2,
+            "batch_size": 4,
+            "device": "cpu"
+        }),
+        extra,
+    )
+}
+
+impl Http {
+    async fn register_base(&self, name: &str, path: &Path) -> RlBaseModel {
+        self.created("/api/rl/base-models", json!({ "name": name, "path": path })).await
+    }
+
+    async fn generate_envs(
+        &self,
+        agent: &str,
+        base: &str,
+        goal: &str,
+        count: usize,
+    ) -> GenerateRlEnvsResponse {
+        self.created("/api/rl/envs/generate", generation(agent, base, goal, count)).await
+    }
+
+    async fn start_rl(&self, base: &str, envs: &[&str], extra: Value) -> RlRun {
+        self.created("/api/rl/runs", tiny_rl_run(base, envs, extra)).await
+    }
+}
+
 pub(crate) async fn wait_rl_run_done(c: &Http, id: &str) -> RlRun {
     let uri = format!("/api/rl/runs/{id}");
     wait_async(&format!("rl run {id}"), TIMEOUT, || async {
@@ -166,17 +207,8 @@ async fn mock_rl_end_to_end_agents_base_models_generate_preview_and_run_sse() {
     c.err_del("/api/rl/envs/builtin:arena", 400, "invalid_body").await;
 
     let omni_base = bases.models.iter().find(|m| m.kind == RlBaseModelKind::Omni).unwrap();
-    let generated: GenerateRlEnvsResponse = c
-        .created(
-            "/api/rl/envs/generate",
-            json!({
-                "agent": "codex",
-                "base_model_id": omni_base.id,
-                "goal": "Evade hazards while reaching glowing beacons",
-                "count": 3
-            }),
-        )
-        .await;
+    let generated =
+        c.generate_envs("codex", &omni_base.id, "Evade hazards while reaching glowing beacons", 3).await;
     assert_eq!(generated.envs.len(), 3);
     assert!(generated.rationale.is_some());
     assert!(generated.usage.calls >= 1);
@@ -186,21 +218,9 @@ async fn mock_rl_end_to_end_agents_base_models_generate_preview_and_run_sse() {
     assert_eq!(hdr(&h, header::CONTENT_TYPE), "image/png");
     assert!(png.starts_with(b"\x89PNG"));
 
-    let run: RlRun = c
-        .created(
-            "/api/rl/runs",
-            json!({
-                "base_model_id": omni_base.id,
-                "env_ids": [generated.envs[0].id, generated.envs[1].id],
-                "preset": "fast",
-                "iterations": 3,
-                "episodes_per_env": 2,
-                "dyna_rounds": 2,
-                "horizon": 2,
-                "batch_size": 4,
-                "device": "cpu"
-            }),
-        )
+    let envs = [generated.envs[0].id.as_str(), generated.envs[1].id.as_str()];
+    let run = c
+        .start_rl(&omni_base.id, &envs, json!({ "iterations": 3, "episodes_per_env": 2, "dyna_rounds": 2 }))
         .await;
 
     let mut sse = c.sse(&format!("/api/rl/runs/{}/events", run.id)).await;
@@ -262,17 +282,8 @@ async fn real_agent_env_generation_claude_codex_antigravity_retry_and_failure() 
 
     // Claude generates 3 environments tailored to the vision detector
     claude.script(vec![Step::Reply(generated_envs_reply(3, "robot", "beacon", "mine", 64))]);
-    let det_gen: GenerateRlEnvsResponse = c
-        .created(
-            "/api/rl/envs/generate",
-            json!({
-                "agent": "claude",
-                "base_model_id": det_base.id,
-                "goal": "Navigate robot to beacons avoiding mines",
-                "count": 3
-            }),
-        )
-        .await;
+    let det_gen =
+        c.generate_envs("claude", &det_base.id, "Navigate robot to beacons avoiding mines", 3).await;
     assert_eq!(det_gen.envs.len(), 3);
     for env in &det_gen.envs {
         assert_eq!(env.source, RlEnvSource::Agent);
@@ -288,8 +299,7 @@ async fn real_agent_env_generation_claude_codex_antigravity_retry_and_failure() 
     // 2. Real Omni base model registered from disk + Codex retries once on invalid JSON
     let omni_path = dir.join("tiny_omni.folo");
     save_tiny_omni(&omni_path, &["player", "star", "spike"], &["stay", "up", "down", "left", "right"], 32);
-    let omni_base: RlBaseModel =
-        c.created("/api/rl/base-models", json!({ "name": "tiny-omni", "path": omni_path })).await;
+    let omni_base = c.register_base("tiny-omni", &omni_path).await;
     assert_eq!(omni_base.kind, RlBaseModelKind::Omni);
     assert!(omni_base.ready_for_direct_rl);
 
@@ -297,17 +307,7 @@ async fn real_agent_env_generation_claude_codex_antigravity_retry_and_failure() 
         Step::Reply("oops, not valid JSON at all".into()),
         Step::Reply(generated_envs_reply(3, "player", "star", "spike", 32)),
     ]);
-    let omni_gen: GenerateRlEnvsResponse = c
-        .created(
-            "/api/rl/envs/generate",
-            json!({
-                "agent": "codex",
-                "base_model_id": omni_base.id,
-                "goal": "Collect stars faster",
-                "count": 3
-            }),
-        )
-        .await;
+    let omni_gen = c.generate_envs("codex", &omni_base.id, "Collect stars faster", 3).await;
     assert_eq!(codex.calls(), 2, "must retry once after invalid JSON");
     assert_eq!(omni_gen.envs.len(), 3);
     assert_eq!(omni_gen.envs[0].resolution, [32, 32]);
@@ -315,17 +315,7 @@ async fn real_agent_env_generation_claude_codex_antigravity_retry_and_failure() 
 
     // 3. Antigravity succeeds and also surfaces 502 agent_failed with hint on CLI failure
     agy.script(vec![Step::Reply(generated_envs_reply(2, "player", "star", "spike", 32))]);
-    let agy_gen: GenerateRlEnvsResponse = c
-        .created(
-            "/api/rl/envs/generate",
-            json!({
-                "agent": "antigravity",
-                "base_model_id": omni_base.id,
-                "goal": "Adversarial evasion",
-                "count": 2
-            }),
-        )
-        .await;
+    let agy_gen = c.generate_envs("antigravity", &omni_base.id, "Adversarial evasion", 2).await;
     assert_eq!(agy_gen.envs.len(), 2);
     assert_eq!(agy_gen.envs[0].generated_by.as_ref().unwrap().agent, LabelAgentId::Antigravity);
 
@@ -352,12 +342,7 @@ async fn real_agent_env_generation_claude_codex_antigravity_retry_and_failure() 
     let err = c
         .err_post(
             "/api/rl/envs/generate",
-            json!({
-                "agent": "antigravity",
-                "base_model_id": omni_base.id,
-                "goal": "Should fail cleanly",
-                "count": 2
-            }),
+            generation("antigravity", &omni_base.id, "Should fail cleanly", 2),
             502,
             "agent_failed",
         )

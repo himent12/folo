@@ -197,6 +197,27 @@ impl Http {
     pub async fn ds_list(&self) -> Vec<Dataset> {
         self.get::<DatasetList>("/api/datasets").await.datasets
     }
+    /// Submit a fresh queue and verify admission order before the worker can start.
+    pub async fn enqueue<const N: usize>(&self, configs: [Value; N]) -> [String; N] {
+        let mut ids = std::array::from_fn(|_| String::new());
+        for (i, config) in configs.into_iter().enumerate() {
+            let run: Run = self.post("/api/runs", config).await;
+            assert_eq!(
+                (run.status, run.queue_position, run.resolved.is_none()),
+                (RunStatus::Queued, Some(i as u32 + 1), true),
+                "queue admission for {}",
+                run.id
+            );
+            ids[i] = run.id;
+        }
+        ids
+    }
+
+    /// Apply a queue operation and return the updated run.
+    pub async fn run_queue(&self, id: &str, body: Value) -> Run {
+        self.post(&format!("/api/runs/{id}/queue"), body).await
+    }
+
     pub async fn run_get(&self, id: &str) -> Run {
         self.get(&format!("/api/runs/{id}")).await
     }
@@ -582,8 +603,8 @@ pub fn wait_sync<T>(what: &str, timeout: Duration, mut f: impl FnMut() -> Option
     }
 }
 
-pub fn merge(mut base: Value, extra: Value) -> Value {
-    base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+pub fn merge(mut base: Value, mut extra: Value) -> Value {
+    base.as_object_mut().unwrap().extend(std::mem::take(extra.as_object_mut().unwrap()));
     base
 }
 
@@ -642,6 +663,23 @@ fn build_model(size: &str, classes: &[&str], imgsz: u32, seed: u64) -> folo_visi
     m
 }
 
+/// Set predictable head weights so even an untrained model produces detections.
+pub fn make_confident(m: &folo_vision::FoloModel) {
+    for (p, t) in folo_nn::Module::named_parameters(m) {
+        if p.contains(".cls.") && p.ends_with("out.bias") {
+            folo_nn::init::constant_(&t, 0.0).unwrap();
+        } else if p.contains(".cls.") && p.ends_with("out.weight") {
+            let n: usize = t.dims().iter().product();
+            let v: Vec<f32> = (0..n).map(|i| ((i * 7919 % 1009) as f32 / 1009.0 - 0.5) * 0.5).collect();
+            folo_nn::init::copy_(&t, &folo_core::Tensor::from_vec(v, t.dims().to_vec()).unwrap()).unwrap();
+        } else if p.contains(".box.") && p.ends_with("out.bias") {
+            let n = t.dims()[0];
+            let v: Vec<f32> = (0..n).map(|k| if k % (n / 4) == 1 { 8.0 } else { 0.0 }).collect();
+            folo_nn::init::copy_(&t, &folo_core::Tensor::from_vec(v, [n]).unwrap()).unwrap();
+        }
+    }
+}
+
 pub fn save_model(
     home: &Path,
     name: &str,
@@ -652,20 +690,7 @@ pub fn save_model(
 ) -> PathBuf {
     let m = build_model("n", classes, imgsz, seed);
     if confident {
-        for (p, t) in folo_nn::Module::named_parameters(&m) {
-            if p.contains(".cls.") && p.ends_with("out.bias") {
-                folo_nn::init::constant_(&t, 0.0).unwrap();
-            } else if p.contains(".cls.") && p.ends_with("out.weight") {
-                let n: usize = t.dims().iter().product();
-                let v: Vec<f32> = (0..n).map(|i| ((i * 7919 % 1009) as f32 / 1009.0 - 0.5) * 0.5).collect();
-                folo_nn::init::copy_(&t, &folo_core::Tensor::from_vec(v, t.dims().to_vec()).unwrap())
-                    .unwrap();
-            } else if p.contains(".box.") && p.ends_with("out.bias") {
-                let n = t.dims()[0];
-                let v: Vec<f32> = (0..n).map(|k| if k % (n / 4) == 1 { 8.0 } else { 0.0 }).collect();
-                folo_nn::init::copy_(&t, &folo_core::Tensor::from_vec(v, [n]).unwrap()).unwrap();
-            }
-        }
+        make_confident(&m);
     }
     let path = home.join("models").join(format!("{name}.folo"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 
 use crate::common::{Http, merge};
 use crate::{
-    connect_remote, fast_cloud_tuning, real_world, start_world_run, synth_world, wait_wrun, wait_wrun_done,
+    connect_remote, env_session, fast_cloud_tuning, real_world, start_world_run, synth_world, wait_wrun,
+    wait_wrun_done,
 };
 
 fn no_gpu() {
@@ -40,33 +41,29 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
     let ds = synth_world(&c, "knobs-arena", "arena", json!({ "steps": 6, "seed": 41 })).await;
 
     for bad in [
-        json!({ "dataset_id": ds.id, "width": 13, "device": "cpu" }),
-        json!({ "dataset_id": ds.id, "height": 4, "device": "cpu" }),
-        json!({ "dataset_id": ds.id, "memory_channels": 6, "device": "cpu" }),
-        json!({ "dataset_id": ds.id, "bptt_steps": 0, "device": "cpu" }),
-        json!({ "dataset_id": ds.id, "self_forcing_prob": 1.5, "device": "cpu" }),
-        json!({ "dataset_id": ds.id, "terminal_oversample": 0, "device": "cpu" }),
-        json!({ "dataset_id": ds.id, "terminal_oversample": 65, "device": "cpu" }),
-        json!({ "dataset_id": ds.id, "vae_id": "", "device": "cpu" }),
-        json!({ "dataset_id": ds.id, "device": "cpu", "compute": { "connection_id": "cc_1", "offer_id": "cpu" } }),
+        json!({ "width": 13 }),
+        json!({ "height": 4 }),
+        json!({ "memory_channels": 6 }),
+        json!({ "bptt_steps": 0 }),
+        json!({ "self_forcing_prob": 1.5 }),
+        json!({ "terminal_oversample": 0 }),
+        json!({ "terminal_oversample": 65 }),
+        json!({ "vae_id": "" }),
+        json!({ "compute": { "connection_id": "cc_1", "offer_id": "cpu" } }),
     ] {
-        c.err_post("/api/world/runs", bad, 400, "invalid_config").await;
+        let body = merge(json!({ "dataset_id": ds.id, "device": "cpu" }), bad);
+        c.err_post("/api/world/runs", body, 400, "invalid_config").await;
     }
 
-    let env_init = json!({ "kind": "env_seed", "env": "arena" });
+    let session = |extra| merge(json!({ "init": { "kind": "env_seed", "env": "arena" } }), extra);
     c.err_posts(
         "/api/world/sessions",
         &[
-            (json!({ "init": env_init }), 400, "invalid_body", ""),
-            (json!({ "model_id": "wm_a", "run_id": "wrun_a", "init": env_init }), 400, "invalid_body", ""),
-            (json!({ "model_id": "wm_a", "checkpoint": "best", "init": env_init }), 400, "invalid_body", ""),
-            (
-                json!({ "run_id": "wrun_a", "checkpoint": "epoch1", "init": env_init }),
-                400,
-                "invalid_config",
-                "",
-            ),
-            (json!({ "run_id": "wrun_missing", "init": env_init }), 404, "world_run_not_found", ""),
+            (session(json!({})), 400, "invalid_body", ""),
+            (session(json!({ "model_id": "wm_a", "run_id": "wrun_a" })), 400, "invalid_body", ""),
+            (session(json!({ "model_id": "wm_a", "checkpoint": "best" })), 400, "invalid_body", ""),
+            (session(json!({ "run_id": "wrun_a", "checkpoint": "epoch1" })), 400, "invalid_config", ""),
+            (session(json!({ "run_id": "wrun_missing" })), 404, "world_run_not_found", ""),
         ],
     )
     .await;
@@ -91,12 +88,8 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
     let mid = wait_wrun(&c, &run.id, "first checkpoint", |r| r.has_checkpoint || !r.status.is_active()).await;
     assert!(mid.has_checkpoint, "expected checkpoint on disk: {mid:?}");
 
-    let last_sess: WorldSession = c
-        .created(
-            "/api/world/sessions",
-            json!({ "run_id": run.id, "checkpoint": "last", "init": { "kind": "env_seed", "env": "arena", "seed": 11 }, "denoise_steps": 1, "format": "base64" }),
-        )
-        .await;
+    let last_sess =
+        c.checkpoint_session(&run.id, 11, json!({ "checkpoint": "last", "format": "base64" })).await;
     assert_eq!(
         (
             last_sess.width,
@@ -108,12 +101,8 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
         (Some(40), Some(24), 40, 8, false)
     );
     assert_eq!((last_sess.frame.width, last_sess.frame.height), (40, 24));
-    let stepped: WorldStepResponse = c
-        .post_ok(
-            &format!("/api/world/sessions/{}/step", last_sess.id),
-            json!({ "action": 1, "steps": 1, "denoise_steps": 1, "format": "base64" }),
-        )
-        .await;
+    let stepped =
+        c.step(&last_sess, json!({ "action": 1, "steps": 1, "denoise_steps": 1, "format": "base64" })).await;
     assert!(
         stepped.step == 1
             && (stepped.frame.width, stepped.frame.height) == (40, 24)
@@ -134,12 +123,7 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
         (Some(40), Some(24), 40, 8, false)
     );
 
-    let best_sess: WorldSession = c
-        .created(
-            "/api/world/sessions",
-            json!({ "run_id": run.id, "init": { "kind": "env_seed", "env": "arena", "seed": 12 }, "denoise_steps": 1, "format": "none" }),
-        )
-        .await;
+    let best_sess = c.checkpoint_session(&run.id, 12, json!({ "format": "none" })).await;
     assert_eq!(
         (best_sess.model_id.as_str(), best_sess.width, best_sess.height),
         (model_id.as_str(), Some(40), Some(24))
@@ -226,19 +210,12 @@ async fn cloud_world_training_uploads_dataset_mirrors_sse_and_collects_weights()
     let model: WorldModel = c.get(&format!("/api/world/models/{model_id}")).await;
     assert_eq!((model.width, model.height, model.memory_channels), (Some(32), Some(24), 8));
 
-    let sess: WorldSession = c
-        .created(
-            "/api/world/sessions",
-            json!({ "model_id": model_id, "init": { "kind": "env_seed", "env": "arena", "seed": 3 }, "denoise_steps": 1, "format": "base64" }),
-        )
+    let sess = c
+        .session(env_session(&model_id, "arena", 3, json!({ "denoise_steps": 1, "format": "base64" })))
         .await;
     assert_eq!((sess.width, sess.height, sess.memory_channels), (Some(32), Some(24), 8));
-    let step: WorldStepResponse = c
-        .post_ok(
-            &format!("/api/world/sessions/{}/step", sess.id),
-            json!({ "action": 2, "steps": 1, "denoise_steps": 1, "format": "base64" }),
-        )
-        .await;
+    let step =
+        c.step(&sess, json!({ "action": 2, "steps": 1, "denoise_steps": 1, "format": "base64" })).await;
     assert_eq!((step.step, step.frame.width, step.frame.height), (1, 32, 24));
     c.del(&format!("/api/world/sessions/{}", sess.id)).await;
 

@@ -23,6 +23,10 @@ async fn assert_arch(c: &Http, id: &str, arch: &str) -> Value {
     serde_json::from_slice(&b).unwrap()
 }
 
+async fn run_cli(c: &Http, id: &str) -> String {
+    c.get::<Value>(&format!("/api/runs/{id}/cli")).await["cli"].as_str().unwrap().to_string()
+}
+
 fn mock_cloud(cloud: MockCloud) -> (Arc<MockStore>, Http) {
     let store = Arc::new(MockStore::with_cloud(cloud));
     (store.clone(), Http::from_store(store))
@@ -278,20 +282,9 @@ async fn logs_of_a_run_stopped_while_queued_match_sse() {
 async fn mock_queue_control() {
     let (c, _server, store) = Http::mock();
     let ds = c.ds_list().await[0].id.clone();
-    let mut ids = Vec::new();
-    for (i, name) in ["qa", "qb", "qc"].into_iter().enumerate() {
-        let r: Run = c.post("/api/runs", json!({ "dataset_id": ds, "name": name, "epochs": 50 })).await;
-        assert_eq!(
-            (r.status, r.queue_position, r.resolved.is_none()),
-            (RunStatus::Queued, Some(i as u32 + 1), true)
-        );
-        ids.push(r.id);
-    }
-    let (a, b, q) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
-    let pos = |id: &str| {
-        let (c, id) = (c.clone(), id.to_string());
-        async move { c.run_get(&id).await.queue_position }
-    };
+    let configs = ["qa", "qb", "qc"].map(|name| json!({ "dataset_id": ds, "name": name, "epochs": 50 }));
+    let [a, b, q] = c.enqueue(configs).await;
+    let pos = async |id: &str| c.run_get(id).await.queue_position;
 
     let list: RunList = c.get("/api/runs").await;
     assert_eq!(
@@ -303,10 +296,7 @@ async fn mock_queue_control() {
     );
     let mut events = c.run_sse(&b).await;
 
-    assert_eq!(
-        c.post::<Run>(&format!("/api/runs/{q}/queue"), json!({ "action": "top" })).await.queue_position,
-        Some(1)
-    );
+    assert_eq!(c.run_queue(&q, json!({ "action": "top" })).await.queue_position, Some(1));
     assert_eq!((pos(&a).await, pos(&b).await), (Some(2), Some(3)));
     for (id, body, want) in [
         (&q, json!({ "action": "up" }), Some(1)),
@@ -314,11 +304,11 @@ async fn mock_queue_control() {
         (&q, json!({ "position": 99 }), Some(3)),
         (&a, json!({ "action": "bottom" }), Some(3)),
     ] {
-        assert_eq!(c.post::<Run>(&format!("/api/runs/{id}/queue"), body).await.queue_position, want);
+        assert_eq!(c.run_queue(id, body).await.queue_position, want);
     }
     assert_eq!((pos(&b).await, pos(&q).await), (Some(1), Some(2)));
 
-    let r: Run = c.post(&format!("/api/runs/{q}/queue"), json!({ "action": "start" })).await;
+    let r = c.run_queue(&q, json!({ "action": "start" })).await;
     assert_eq!((r.queue_position, r.status), (None, RunStatus::Running));
     let res = r.resolved.unwrap();
     assert!(
@@ -331,7 +321,7 @@ async fn mock_queue_control() {
     store.pass_time(Duration::from_millis(2500));
     let rb = c.run_get(&b).await;
     assert_eq!((rb.status, rb.queue_position), (RunStatus::Queued, Some(1)));
-    let ra: Run = c.post(&format!("/api/runs/{a}/queue"), json!({ "action": "start" })).await;
+    let ra = c.run_queue(&a, json!({ "action": "start" })).await;
     assert_eq!((ra.status, ra.queue_position), (RunStatus::Queued, Some(1)));
 
     events
@@ -346,10 +336,7 @@ async fn mock_queue_control() {
         msgs.contains(&"moved in the queue to position 1 of 3")
             && msgs.contains(&"start requested: starting now")
     );
-    assert_eq!(
-        c.post::<Run>(&format!("/api/runs/{b}/queue"), json!({ "action": "down" })).await.queue_position,
-        Some(2)
-    );
+    assert_eq!(c.run_queue(&b, json!({ "action": "down" })).await.queue_position, Some(2));
     events
         .until(Duration::from_secs(3), |n, d| n == "log" && d.contains("queue position unchanged (2 of 2)"))
         .await;
@@ -435,8 +422,7 @@ async fn folo2_capability_estimate_cli_and_cloud_support_on_mock() {
             && (cloud_res.lrf - 0.05).abs() < 1e-9
             && (cloud_res.warmup_epochs - 1.5).abs() < 1e-9
     );
-    let cloud_cli =
-        c.get::<Value>(&format!("/api/runs/{}/cli", cloud_run.id)).await["cli"].as_str().unwrap().to_string();
+    let cloud_cli = run_cli(&c, &cloud_run.id).await;
     for flag in ["--model folo2-n", "--cos-lr", "--lrf 0.05", "--warmup-epochs 1.5", "--patience 25"] {
         assert!(cloud_cli.contains(flag), "missing `{flag}` in {cloud_cli}");
     }
@@ -447,12 +433,7 @@ async fn folo2_capability_estimate_cli_and_cloud_support_on_mock() {
             json!({ "dataset_id": ds, "name": "mock-v2", "arch": "folo2-n", "epochs": 1, "batch": 4 }),
         )
         .await;
-    assert!(
-        c.get::<Value>(&format!("/api/runs/{}/cli", run.id)).await["cli"]
-            .as_str()
-            .unwrap()
-            .contains("--model folo2-n")
-    );
+    assert!(run_cli(&c, &run.id).await.contains("--model folo2-n"));
 
     store.pass_time(Duration::from_secs(60));
     let done = c.run_get(&run.id).await;
@@ -480,13 +461,7 @@ async fn folo2_capability_estimate_cli_and_cloud_support_on_mock() {
             && mock_f16_wf.metadata().fused,
         "mock folo2 ?format=f16 must return fused f16 v2 weights"
     );
-    assert!(
-        c.get::<RunLogs>(&format!("/api/runs/{}/logs", run.id))
-            .await
-            .lines
-            .iter()
-            .any(|l| l.message.contains("training folo2-n"))
-    );
+    assert!(c.run_logs(&run.id).await.lines.iter().any(|l| l.message.contains("training folo2-n")));
     assert_eq!(
         c.get::<Value>("/api/models").await["models"]
             .as_array()
@@ -497,16 +472,9 @@ async fn folo2_capability_estimate_cli_and_cloud_support_on_mock() {
         "folo2-n"
     );
 
-    assert!(
-        c.post::<Value>(
-            "/api/runs/estimate",
-            json!({ "dataset_id": ds, "weights": mid, "epochs": 1, "compute": cloud })
-        )
-        .await
-        .is_object()
-    );
-    let ft_cloud: Run =
-        c.post("/api/runs", json!({ "dataset_id": ds, "weights": mid, "epochs": 1, "compute": cloud })).await;
+    let transfer = json!({ "dataset_id": ds, "weights": mid, "epochs": 1, "compute": cloud });
+    assert!(c.post::<Value>("/api/runs/estimate", transfer.clone()).await.is_object());
+    let ft_cloud: Run = c.post("/api/runs", transfer).await;
     assert!(ft_cloud.cloud.is_some() && ft_cloud.name.contains("folo2-n"), "{}", ft_cloud.name);
     let ft: Run =
         c.post("/api/runs", json!({ "dataset_id": ds, "weights": mid, "epochs": 1, "batch": 4 })).await;
@@ -525,12 +493,7 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
     let ds: Dataset = c.post("/api/datasets/synthetic", json!({ "name": "v2-shapes", "images": 8, "imgsz": 64, "classes": ["circle", "square"], "seed": 14 })).await;
     let run_cfg = |name: &str, epochs: u32| json!({ "dataset_id": ds.id, "name": name, "arch": "folo2-n", "epochs": epochs, "batch": 4, "imgsz": 64, "device": "cpu", "augment": { "close_mosaic": 1 } });
     let created: Run = c.post("/api/runs", run_cfg("real-v2", 1)).await;
-    assert!(
-        c.get::<Value>(&format!("/api/runs/{}/cli", created.id)).await["cli"]
-            .as_str()
-            .unwrap()
-            .contains("--model folo2-n")
-    );
+    assert!(run_cli(&c, &created.id).await.contains("--model folo2-n"));
 
     let done = c
         .wait_run(&created.id, RUN_TIMEOUT, |r| !matches!(r.status, RunStatus::Queued | RunStatus::Running))
@@ -550,27 +513,13 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
     }
 
     let cloud = json!({ "connection_id": "cc_missing", "offer_id": "off_missing" });
-    c.err_post(
-        "/api/runs",
-        json!({ "dataset_id": ds.id, "arch": "folo2-n", "epochs": 1, "batch": 4, "imgsz": 64, "compute": cloud }),
-        404,
-        "connection_not_found",
-    )
-    .await;
-    c.err_post(
-        "/api/runs",
-        json!({ "dataset_id": ds.id, "arch": "folo2-n", "epochs": 1, "batch": 4, "imgsz": 64, "device": "cpu", "lrf": 0.0 }),
-        400,
-        "invalid_config",
-    )
-    .await;
-    c.err_post(
-        "/api/runs",
-        json!({ "dataset_id": ds.id, "arch": "folo2-n", "epochs": 1, "batch": 4, "imgsz": 64, "device": "cpu", "warmup_epochs": -1.0 }),
-        400,
-        "invalid_config",
-    )
-    .await;
+    let tiny = |extra| merge(json!({ "dataset_id": ds.id, "epochs": 1, "batch": 4, "imgsz": 64 }), extra);
+    let remote = tiny(json!({ "arch": "folo2-n", "compute": cloud }));
+    c.err_post("/api/runs", remote, 404, "connection_not_found").await;
+    for bad in [json!({ "lrf": 0.0 }), json!({ "warmup_epochs": -1.0 })] {
+        let local = tiny(merge(json!({ "arch": "folo2-n", "device": "cpu" }), bad));
+        c.err_post("/api/runs", local, 400, "invalid_config").await;
+    }
 
     let val: Value = c
         .post("/api/val", json!({ "model_id": mid, "dataset_id": ds.id, "diagnostics": true, "worst": 2 }))
@@ -581,30 +530,19 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
     let tile =
         TileConfig { tile_width: 32, tile_height: 32, overlap_x: 0.2, overlap_y: 0.2, ..Default::default() };
     let tta = TtaConfig { scales: vec![1.0], ..Default::default() };
+    let predict = |extra| merge(json!({ "model_id": mid, "dataset_id": ds.id, "image_id": img_id }), extra);
     for extra in [
         json!({}),
         json!({ "tile": tile }),
         json!({ "tta": tta }),
         json!({ "fusion": "sebf", "score": "dfl-cgr-diou", "fusion_iou": 0.78, "nms_kind": "diou", "iou_alpha": 0.25 }),
     ] {
-        let p: PredictResponse = c
-            .post(
-                "/api/predict",
-                merge(
-                    json!({ "model_id": mid, "dataset_id": ds.id, "image_id": img_id, "conf": 0.01 }),
-                    extra,
-                ),
-            )
-            .await;
+        let request = predict(merge(json!({ "conf": 0.01 }), extra));
+        let p: PredictResponse = c.post("/api/predict", request).await;
         assert_eq!((p.image.width, p.image.height), (64, 64));
     }
-    c.err_post(
-        "/api/predict",
-        json!({ "model_id": mid, "dataset_id": ds.id, "image_id": img_id, "nms_kind": "soft_linear", "score": "dfl-cgr" }),
-        400,
-        "invalid_body",
-    )
-    .await;
+    let conflict = predict(json!({ "nms_kind": "soft_linear", "score": "dfl-cgr" }));
+    c.err_post("/api/predict", conflict, 400, "invalid_body").await;
 
     let ex_f16: ExportResult =
         c.post(&format!("/api/models/{mid}/export"), json!({ "format": "folo-f16" })).await;
@@ -657,13 +595,8 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
         .id;
     assert_arch(&c, &tid, "folo2-n").await;
     for w in [&mid, &tid] {
-        c.err_post(
-            "/api/runs",
-            json!({ "dataset_id": ds.id, "weights": w, "epochs": 1, "batch": 4, "imgsz": 64, "compute": cloud }),
-            404,
-            "connection_not_found",
-        )
-        .await;
+        let remote = tiny(json!({ "weights": w, "compute": cloud }));
+        c.err_post("/api/runs", remote, 404, "connection_not_found").await;
     }
 
     let long: Run = c.post("/api/runs", run_cfg("real-v2-resume", 200)).await;

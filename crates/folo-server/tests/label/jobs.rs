@@ -10,11 +10,7 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use crate::common::{dir_names, dir_names_opt, hdr, req_h};
-use crate::{Step, fixture, png, upload};
-
-async fn upload_imgs(f: &crate::Fixture, job_id: &str, files: &[(&str, Vec<u8>)]) -> LabelImagesAdded {
-    f.app.ok(upload(&format!("/api/label/jobs/{job_id}/images"), files)).await
-}
+use crate::{Step, fixture, png};
 
 fn failed_codes(r: &LabelReviewResult) -> Vec<(&str, &str)> {
     r.failed.iter().map(|x| (x.id.as_str(), x.code.as_str())).collect()
@@ -116,8 +112,7 @@ async fn upload_label_review_and_make_a_dataset() {
         ("notes.txt".into(), b"hello".to_vec()),
         ("broken.jpg".into(), b"not a jpeg".to_vec()),
     ]);
-    let refs: Vec<_> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
-    let added = upload_imgs(&f, &job.id, &refs).await;
+    let added = f.upload_images(&job.id, &files).await;
     assert_eq!(added.added.len(), 5);
     let a0 = &added.added[0];
     assert_eq!(
@@ -135,7 +130,7 @@ async fn upload_label_review_and_make_a_dataset() {
     );
     assert_eq!(added.job.counts, LabelCounts { images: 5, pending: 5, ..Default::default() });
     assert_eq!(dir_names(&home.join("label").join(&job.id).join("images")).len(), 5);
-    let again = upload_imgs(&f, &job.id, &[("shot 0.png", png(9, 64, 64))]).await;
+    let again = f.upload_images(&job.id, &[("shot 0.png", png(9, 64, 64))]).await;
     assert_eq!(again.added[0].file, "shot_0-2.png");
     let no_parts = req_h(
         "POST",
