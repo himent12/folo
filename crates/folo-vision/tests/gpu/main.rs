@@ -9,6 +9,7 @@ mod loss;
 mod loss_math;
 mod plan;
 mod soft_weights;
+mod stal;
 mod train_amp;
 
 use common::gpu::{

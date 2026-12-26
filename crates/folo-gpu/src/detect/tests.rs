@@ -14,6 +14,7 @@ fn default_settings(reg_max: usize) -> LossSettings {
             min_box_size: 0.0,
             eps_free: false,
             nwd_weight: 0.0,
+            stal_min_px: 0.0,
         },
         mal_gamma: 0.0,
         cls_loss: ClsLossKind::Bce,
@@ -364,4 +365,50 @@ fn detect_aux_reduce_subgroup_matches_portable() {
 
     assert!((l_iou_sg - l_iou_port).abs() < 1e-6, "iou sg={l_iou_sg} vs port={l_iou_port}");
     assert!((l_gl_sg - l_gl_port).abs() < 1e-6, "golsd sg={l_gl_sg} vs port={l_gl_port}");
+}
+
+#[test]
+fn detect_stal_rescues_sub_stride_boxes_supports_aux_losses_and_validates() {
+    let dev = dev!();
+    let f = small_fixture(dev, 8);
+    // Tiny 4x4 box strictly between stride-8 centers (4, 12, 20, 28) with min_box_size=0.0.
+    let tiny_gt = [[6.0f32, 6.0, 10.0, 10.0]];
+    let tiny_lbl = [1u32];
+    let gts = [ImageGt { boxes: &tiny_gt, labels: &tiny_lbl, weights: None }];
+    let anchors = f.anchors();
+
+    let mut cfg = default_settings(8);
+    let (loss0, asg0) = detection_loss_with_assignment(&f.bx, &f.cx, &anchors, &gts, &cfg).unwrap();
+    assert_eq!(loss0.stats.to_vec::<f32>().unwrap()[4], 0.0, "standard TAL misses 4x4 box between centers");
+    assert_eq!(asg0.desc.stal_min_px, 0.0);
+
+    cfg.tal.stal_min_px = 16.0;
+    let (b_leaf, c_leaf) = f.leaves();
+    let (loss_s, asg_s) = detection_loss_with_assignment(&b_leaf, &c_leaf, &anchors, &gts, &cfg).unwrap();
+    let st = loss_s.stats.to_vec::<f32>().unwrap();
+    assert!(st[0].is_finite() && st[4] >= 2.0 && st[5] > 0.0, "STAL must rescue >= 2 anchors: {st:?}");
+    let grads = loss_s.total.backward().unwrap();
+    assert!(grads.get(&b_leaf).unwrap().to_vec::<f32>().unwrap().iter().any(|v| v.abs() > 1e-6));
+    assert!(grads.get(&c_leaf).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+
+    let mut rng = folo_core::rng::Rng::seed(808);
+    let iou = Tensor::randn([1, 1, f.pts.len()], 0.0, 1.0, &mut rng).to_device(dev).unwrap().requires_grad_();
+    let early =
+        Tensor::randn([1, 32, f.pts.len()], 0.0, 1.0, &mut rng).to_device(dev).unwrap().requires_grad_();
+    let l_iou = iou_quality_loss(&iou, &f.bx, &asg_s, &loss_s.stats, 0.5).unwrap();
+    let l_gl = go_lsd_loss(&early, &f.bx, &asg_s, &loss_s.stats, 2.0, 0.5).unwrap();
+    assert!(l_iou.item::<f32>().unwrap().is_finite() && l_gl.item::<f32>().unwrap().is_finite());
+    assert!(
+        l_iou.backward().unwrap().get(&iou).unwrap().to_vec::<f32>().unwrap().iter().any(|v| v.abs() > 1e-6)
+    );
+    assert!(
+        l_gl.backward().unwrap().get(&early).unwrap().to_vec::<f32>().unwrap().iter().any(|v| v.abs() > 1e-6)
+    );
+
+    for bad in [-0.5f32, f32::NAN, f32::INFINITY] {
+        let mut bad_cfg = cfg;
+        bad_cfg.tal.stal_min_px = bad;
+        assert!(detection_loss(&f.bx, &f.cx, &anchors, &gts, &bad_cfg).is_err(), "stal={bad}");
+    }
+    assert!(crate::GpuContext::shared().unwrap().kernels_without_registry().is_empty());
 }

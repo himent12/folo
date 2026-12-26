@@ -429,7 +429,7 @@ zero duplicate encoder/neck passes:
      `LossConfig::{cls_loss, mal_gamma, vfl_alpha, vfl_gamma, qfl_beta, nwd_weight}`, and `iou_loss_weight`; CLI
      `--stal-min-px`, `--min-box-size`, `--cls-loss bce|vfl|qfl`, `--mal-gamma`, `--vfl-alpha`, `--vfl-gamma`,
      `--qfl-beta`, `--box-nwd-weight`, `--tal-nwd-weight`, `--iou-loss-weight`): lifts sub-stride targets via STAL
-     (automatically routing through host assignment + on-device differentiable GPU loss when `stal_min_px > 0`; note
+     (running natively on-device via GPU TAL + STAL when `stal_min_px > 0`; note
      that STAL tests the geometric mean of the `dfl_margin`-expanded box dimensions `sqrt((w + 2*m) * (h + 2*m))`, so
      choose `stal_min_px` relative to expanded box sizes when pairing with `dfl_margin > 0`) and
      supports BCE/MAL, VFL, and QFL classification losses.

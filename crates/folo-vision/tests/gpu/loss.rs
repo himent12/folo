@@ -200,6 +200,7 @@ pub(crate) fn gpu_loss_settings(
             min_box_size: cfg.tal.min_box_size,
             eps_free: cfg.tal.eps_free,
             nwd_weight: cfg.tal.nwd_weight,
+            stal_min_px: cfg.tal.stal_min_px,
         },
     }
 }

@@ -101,33 +101,78 @@ macro_rules! detect_kernel {
     };
 }
 
-fn gen_targets(spec: &Spec) -> String {
-    let has_weights = spec.get_bool("HAS_WEIGHTS");
-    let tmpl = include_str!("../shaders/tal_targets.wgsl");
+fn preprocess_flags(tmpl: &str, eval: impl Fn(&str) -> bool) -> String {
     let mut out = common_prelude("");
     out.reserve(tmpl.len());
-    let mut active = true;
+    let mut stack: Vec<(bool, bool)> = Vec::new();
     for line in tmpl.lines() {
         let trim = line.trim();
-        if trim == "// @if HAS_WEIGHTS" {
-            active = has_weights;
+        if let Some(tag) = trim.strip_prefix("// @if ") {
+            let parent = stack.last().is_none_or(|&(_, active)| active);
+            stack.push((parent, parent && eval(tag.trim())));
+        } else if trim == "// @else" {
+            let top = stack.last_mut().expect("wgsl: unmatched @else");
+            top.1 = top.0 && !top.1;
         } else if trim == "// @endif" {
-            active = true;
-        } else if active {
+            stack.pop().expect("wgsl: unmatched @endif");
+        } else if stack.last().is_none_or(|&(_, active)| active) {
             out.push_str(line);
             out.push('\n');
         }
     }
+    assert!(stack.is_empty(), "wgsl: unclosed @if block");
     out
 }
 
+fn gen_topk(spec: &Spec) -> String {
+    let has_stal = spec.get_bool("HAS_STAL");
+    preprocess_flags(include_str!("../shaders/tal_topk.wgsl"), |tag| match tag {
+        "HAS_STAL" => has_stal,
+        other => panic!("tal_topk.wgsl: unknown @if flag `{other}`"),
+    })
+}
+
+fn gen_targets(spec: &Spec) -> String {
+    let (has_weights, has_stal) = (spec.get_bool("HAS_WEIGHTS"), spec.get_bool("HAS_STAL"));
+    preprocess_flags(include_str!("../shaders/tal_targets.wgsl"), |tag| match tag {
+        "HAS_WEIGHTS" => has_weights,
+        "HAS_STAL" => has_stal,
+        other => panic!("tal_targets.wgsl: unknown @if flag `{other}`"),
+    })
+}
+
+fn gen_stal_rescue(spec: &Spec) -> String {
+    let has_weights = spec.get_bool("HAS_WEIGHTS");
+    preprocess_flags(include_str!("../shaders/tal_stal_rescue.wgsl"), |tag| match tag {
+        "HAS_WEIGHTS" => has_weights,
+        other => panic!("tal_stal_rescue.wgsl: unknown @if flag `{other}`"),
+    })
+}
+
 detect_kernel!(DECODE, "tal_decode", "tal_decode.wgsl", [Read, Read, ReadWrite, ReadWrite]);
-detect_kernel!(TOPK, "tal_topk", "tal_topk.wgsl", [Read, Read, Read, ReadWrite]);
+static TOPK: KernelDef = KernelDef {
+    name: "tal_topk",
+    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
+    source: Source::Generated(gen_topk),
+};
 detect_kernel!(OWNER, "tal_owner", "tal_owner.wgsl", [Read, ReadWrite]);
 static TARGETS: KernelDef = KernelDef {
     name: "tal_targets",
     storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
     source: Source::Generated(gen_targets),
+};
+static STAL_RESCUE: KernelDef = KernelDef {
+    name: "tal_stal_rescue",
+    storage: &[
+        Access::Read,
+        Access::Read,
+        Access::ReadWrite,
+        Access::ReadWrite,
+        Access::ReadWrite,
+        Access::ReadWrite,
+        Access::ReadWrite,
+    ],
+    source: Source::Generated(gen_stal_rescue),
 };
 static BCE_FWD: KernelDef = KernelDef {
     name: "det_bce_fwd",
@@ -280,6 +325,8 @@ pub struct DetectDesc {
     pub eps_free: bool,
     /// Scale-adaptive NWD blending weight in TAL.
     pub tal_nwd_weight: f32,
+    /// Small-Target-Aware Label Assignment threshold in input pixels (`0.0` = disabled).
+    pub stal_min_px: f32,
     /// Matchability-Aware Loss exponent on background.
     pub mal_gamma: f32,
     /// Classification loss kind (`0` = BCE/MAL, `1` = VFL, `2` = QFL).
@@ -326,6 +373,7 @@ impl DetectDesc {
             min_box_size: 0.0,
             eps_free: false,
             tal_nwd_weight: 0.0,
+            stal_min_px: 0.0,
             mal_gamma: 0.0,
             cls_loss_kind: 0,
             cls_param0: 1.0,
@@ -372,12 +420,24 @@ impl DetectDesc {
         self.b * self.nc * self.a.div_ceil(BCE_CHUNK)
     }
 
+    /// Guaranteed minimum anchor matches per STAL-eligible small target (`2` for `o2m`, `1` for `o2o`).
+    pub(crate) fn stal_min_matches(&self) -> usize {
+        let cap = if self.k2 > 0 { self.k2.min(2) } else { 2 };
+        self.k.min(cap)
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if !(1..=MAX_TOPK).contains(&self.k) {
             return Err(shape_err(format!("detect: topk {} must be in 1..={MAX_TOPK}", self.k)));
         }
         if !(2..=MAX_REG_MAX).contains(&self.reg_max) {
             return Err(shape_err(format!("detect: reg_max {} must be in 2..={MAX_REG_MAX}", self.reg_max)));
+        }
+        if !(self.stal_min_px.is_finite() && self.stal_min_px >= 0.0) {
+            return Err(shape_err(format!(
+                "detect: stal_min_px {} must be finite and >= 0",
+                self.stal_min_px
+            )));
         }
         let ov = || shape_err("detect: problem size overflow");
         let mul = |ds: &[usize]| prod(ds).map_err(|_| ov());
@@ -406,9 +466,11 @@ impl DetectDesc {
     }
 
     fn topk_spec(&self, max_storage: u32) -> Result<Spec> {
+        let has_stal = self.stal_min_px > 0.0;
+        let per_thread = (self.k + 1) * 12 + if has_stal { 8 } else { 0 };
         let wg = [128usize, 64, 32, 16, 8, 4, 2, 1]
             .into_iter()
-            .find(|&wg| wg * (self.k + 1) * 12 <= max_storage as usize)
+            .find(|&wg| wg * per_thread <= max_storage as usize)
             .ok_or_else(|| {
                 shape_err(format!(
                     "detect: topk {} does not fit {max_storage} bytes of workgroup memory",
@@ -417,11 +479,12 @@ impl DetectDesc {
             })?;
         let beta_int =
             if self.beta.fract() == 0.0 && (1.0..=16.0).contains(&self.beta) { self.beta as u32 } else { 0 };
-        Ok(Spec::new()
+        let spec = Spec::new()
             .u32("K", self.k as u32)
             .u32("WG", wg as u32)
             .bool("ALPHA_SQRT", self.alpha == 0.5)
-            .u32("BETA_INT", beta_int))
+            .u32("BETA_INT", beta_int);
+        Ok(if has_stal { spec.bool("HAS_STAL", true) } else { spec })
     }
 }
 
@@ -440,8 +503,9 @@ fn cls_loss_params(p: Params, d: &DetectDesc) -> Result<Params> {
     Ok(p.uz(d.b * d.a)?.f(d.mal_gamma).u(d.cls_loss_kind).f(d.cls_param0).f(d.cls_param1))
 }
 
-/// The assigner: decode, top-k per gt, conflict resolution and soft targets. `own`, `dense` and `misc` must be
-/// zeroed by the caller.
+/// The assigner: decode, top-k per gt, conflict resolution, soft targets, and optional STAL rescue.
+/// `own`, `dense` and `misc` must be zeroed by the caller; `gt_info` (`B · G` u32) is required when
+/// `d.stal_min_px > 0.0 && d.slots() > 0`.
 #[allow(clippy::too_many_arguments)]
 pub fn assign(
     ctx: &GpuContext,
@@ -455,6 +519,7 @@ pub fn assign(
     slot: &wgpu::Buffer,
     dense: &wgpu::Buffer,
     misc: &wgpu::Buffer,
+    gt_info: Option<&wgpu::Buffer>,
 ) -> Result<()> {
     d.validate()?;
     let ba = d.b * d.a;
@@ -471,14 +536,18 @@ pub fn assign(
     if d.slots() == 0 {
         return Ok(());
     }
+    let has_stal = d.stal_min_px > 0.0;
     let k = ctx.kernel(&TOPK, d.topk_spec(ctx.caps().max_workgroup_storage)?)?;
-    let p = push_f(
+    let mut p = push_f(
         push_uz(
             Params::new(),
             &[d.a, d.nc, d.g, d.gt_box_offset(), d.gt_label_offset(), d.gt_count_offset()],
         )?,
         &[d.eps, d.min_box_size, d.alpha, d.beta, d.tal_nwd_weight],
     );
+    if has_stal {
+        p = p.f(d.stal_min_px).uz(d.stal_min_matches())?;
+    }
     ctx.dispatch(&k, &[pd, cls_raw, meta, pick], &p, [d.g as u32, d.b as u32, 1])?;
     let (p, sgrid) =
         (push_uz(Params::new(), &[d.slots(), d.a, d.g, ba])?, ctx.grid_1d(d.slots() as u64, 256)?);
@@ -489,12 +558,32 @@ pub fn assign(
     let mut tspec = Spec::new().u32("K", d.k as u32).u32("K2", d.k2 as u32);
     let mut p =
         push_uz(Params::new(), &[d.a, d.g, ba, d.gt_label_offset()])?.f(d.eps).u(u32::from(d.eps_free));
-    if d.has_gt_weights {
+    if has_stal {
+        tspec = tspec.bool("HAS_STAL", true);
+    } else if d.has_gt_weights {
         tspec = tspec.bool("HAS_WEIGHTS", true);
         p = p.uz(d.gt_weight_offset())?;
     }
     let k = ctx.kernel(&TARGETS, tspec)?;
-    ctx.dispatch(&k, &[pick, own, meta, slot, dense], &p, [d.g as u32, d.b as u32, 1])
+    ctx.dispatch(&k, &[pick, own, meta, slot, dense], &p, [d.g as u32, d.b as u32, 1])?;
+    if has_stal {
+        let gt_info = gt_info.ok_or_else(|| shape_err("detect: stal_min_px > 0 requires gt_info buffer"))?;
+        check_buf(gt_info, d.b * d.g, DType::F32, "tal_stal_rescue gt_info")?;
+        let mut rspec = Spec::new().u32("K", d.k as u32);
+        let mut rp = push_uz(
+            Params::new(),
+            &[d.a, d.g, ba, d.gt_box_offset(), d.gt_label_offset(), d.gt_count_offset()],
+        )?
+        .f(d.stal_min_px)
+        .uz(d.stal_min_matches())?;
+        if d.has_gt_weights {
+            rspec = rspec.bool("HAS_WEIGHTS", true);
+            rp = rp.uz(d.gt_weight_offset())?;
+        }
+        let k = ctx.kernel(&STAL_RESCUE, rspec)?;
+        ctx.dispatch(&k, &[pd, meta, pick, own, slot, dense, gt_info], &rp, [d.b as u32, 1, 1])?;
+    }
+    Ok(())
 }
 
 /// Σ classification partial sums into `part` ([`DetectDesc::bce_partials`] floats).
@@ -737,6 +826,7 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &TOPK,
     &OWNER,
     &TARGETS,
+    &STAL_RESCUE,
     &BCE_FWD,
     &BCE_BWD,
     &BOX,
@@ -818,12 +908,51 @@ mod tests {
         let src_plain = gen_targets(&Spec::new().u32("K", 10).u32("K2", 0));
         assert!(
             !src_plain.contains("// @if")
+                && !src_plain.contains("// @else")
                 && !src_plain.contains("// @endif")
                 && !src_plain.contains("pu(6u)")
+                && src_plain.contains("var<workgroup> MM: array<f32, 64>")
+                && !src_plain.contains("var<workgroup> MM: array<u32, 64>")
         );
         let src_w = gen_targets(&Spec::new().u32("K", 10).u32("K2", 1).bool("HAS_WEIGHTS", true));
         assert!(
-            !src_w.contains("// @if") && !src_w.contains("// @endif") && src_w.contains("META[pu(6u) + gi]")
+            !src_w.contains("// @if")
+                && !src_w.contains("// @else")
+                && !src_w.contains("// @endif")
+                && src_w.contains("META[pu(6u) + gi]")
         );
+        let src_stal = gen_targets(&Spec::new().u32("K", 10).u32("K2", 0).bool("HAS_STAL", true));
+        assert!(
+            !src_stal.contains("// @if")
+                && !src_stal.contains("// @else")
+                && !src_stal.contains("// @endif")
+                && src_stal.contains("var<workgroup> MM: array<u32, 64>")
+        );
+        let topk_plain = gen_topk(&Spec::new().u32("K", 10).u32("WG", 64));
+        assert!(
+            !topk_plain.contains("// @if")
+                && !topk_plain.contains("// @endif")
+                && !topk_plain.contains("pf(11u)")
+                && !topk_plain.contains("var<workgroup> ND")
+        );
+        let topk_stal = gen_topk(&Spec::new().u32("K", 10).u32("WG", 64).bool("HAS_STAL", true));
+        assert!(
+            !topk_stal.contains("// @if")
+                && !topk_stal.contains("// @endif")
+                && topk_stal.contains("pf(11u)")
+                && topk_stal.contains("var<workgroup> ND")
+        );
+        let res_plain = gen_stal_rescue(&Spec::new().u32("K", 10));
+        let res_w = gen_stal_rescue(&Spec::new().u32("K", 10).bool("HAS_WEIGHTS", true));
+        assert!(!res_plain.contains("// @if") && !res_plain.contains("pu(8u)"));
+        assert!(!res_w.contains("// @if") && res_w.contains("META[pu(8u) + gi]"));
+        let stal_desc = DetectDesc { stal_min_px: 16.0, ..desc(10) };
+        assert_eq!(stal_desc.stal_min_matches(), 2);
+        assert_eq!(DetectDesc { k2: 1, ..stal_desc }.stal_min_matches(), 1);
+        assert_eq!(DetectDesc { k: 1, ..stal_desc }.stal_min_matches(), 1);
+        assert!(DetectDesc { stal_min_px: -1.0, ..stal_desc }.validate().is_err());
+        assert!(DetectDesc { stal_min_px: f32::NAN, ..stal_desc }.validate().is_err());
+        let wg_s = stal_desc.topk_spec(16 * 1024).unwrap().get_u32("WG", 0) as usize;
+        assert!(wg_s * ((10 + 1) * 12 + 8) <= 16 * 1024);
     }
 }

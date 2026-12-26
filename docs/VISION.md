@@ -180,7 +180,7 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
   - *Assigner (CPU + GPU parity):* `TalConfig.eps_free` removes `eps` attenuation on small-box targets via
     `(m / m_max) * u_max`; `TalConfig.nwd_weight` blends Plain-IoU with Normalized Wasserstein Distance (`C = 12.8 px`)
     using scale weight `λ(s_g) = λ₀ · exp(−(s_g / 24)²)`; `TalConfig.stal_min_px > 0` enables Small-Target-Aware Label
-    Assignment (STAL, host assigner), guaranteeing ground-truth boxes with `sqrt(w · h) < stal_min_px` receive NWD
+    Assignment (STAL, CPU + GPU native), guaranteeing ground-truth boxes with `sqrt(w · h) < stal_min_px` receive NWD
     similarity scoring, nearest-anchor candidate backfill, and post-conflict positive rescue so sub-stride objects are
     never starved of positive gradients.
   - *Classification terms:* `LossConfig.mal_gamma > 0` enables Matchability-Aware Loss (`p^γ · softplus(x)`

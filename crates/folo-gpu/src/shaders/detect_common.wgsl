@@ -136,9 +136,42 @@ fn nwd_lambda(gt_w_px: f32, gt_h_px: f32, weight: f32) -> f32 {
     return weight * fexp(-(max(gt_w_px, 0.0) * max(gt_h_px, 0.0)) / (24.0 * 24.0));
 }
 
-// Split finite `x` into `(m, e)` with `|m| in [1, 2)` and `x = m * 2^e` via integer bits (FTZ-safe).
-fn norm_f32(x: f32) -> vec2<f32> {
-    let bits = bitcast<u32>(x);
+// STAL small-target predicate matching folo-vision's `assign::is_stal_small`.
+fn is_stal_small(gt: vec4<f32>, stal_min_px: f32) -> bool {
+    if (!is_finite_f(stal_min_px) || !(stal_min_px > 0.0)) { return false; }
+    if (!is_finite_f(gt.x) || !is_finite_f(gt.y) || !is_finite_f(gt.z) || !is_finite_f(gt.w)) { return false; }
+    let w = gt.z - gt.x;
+    let h = gt.w - gt.y;
+    if (!(w > 0.0 && h > 0.0)) { return false; }
+    let area = w * h;
+    return is_finite_f(area) && area > 0.0 && sqrt(area) < stal_min_px;
+}
+
+// Scale constant `C` for STAL NWD similarity matching `assign::stal_nwd_scale`.
+fn stal_nwd_scale(stal_min_px: f32) -> f32 { return max(stal_min_px * 0.8, 4.0); }
+
+// Clamped finite NWD score in `[0.1, 1.0]` matching `assign::safe_stal_score`.
+fn safe_stal_score(gt: vec4<f32>, pd: vec4<f32>, stal_c: f32) -> f32 {
+    let dcx = 0.5 * (gt.x + gt.z - pd.x - pd.z);
+    let dcy = 0.5 * (gt.y + gt.w - pd.y - pd.w);
+    let dw = (gt.z - gt.x) - (pd.z - pd.x);
+    let dh = (gt.w - gt.y) - (pd.w - pd.y);
+    let dist = sqrt(dcx * dcx + dcy * dcy + 0.25 * (dw * dw + dh * dh) + 1e-6);
+    if (!is_finite_f(dist)) { return 0.1; }
+    let s = fexp(-dist / stal_c);
+    return select(0.1, clamp(s, 0.1, 1.0), is_finite_f(s));
+}
+
+// Strict weak ordering for `(dist2, anchor)` pairs (nearest distance first, ties by smaller anchor).
+fn dist_before(da: f32, aa: u32, db: f32, ab: u32) -> bool {
+    if (ab == DET_NONE) { return aa != DET_NONE; }
+    if (aa == DET_NONE) { return false; }
+    if (da != db) { return da < db; }
+    return aa < ab;
+}
+
+// Split raw IEEE-754 `bits` into `(m, e)` with `|m| in [1, 2)` and `x = m * 2^e` (never flushes subnormals).
+fn norm_f32_bits(bits: u32) -> vec2<f32> {
     let exp_bits = (bits >> 23u) & 0xffu;
     let mant_bits = bits & 0x007fffffu;
     let sign_bit = bits & 0x80000000u;
@@ -148,8 +181,61 @@ fn norm_f32(x: f32) -> vec2<f32> {
         let m = bitcast<f32>(sign_bit | 0x3f800000u | ((mant_bits << shift) & 0x007fffffu));
         return vec2<f32>(m, f32(-126 - i32(shift)));
     }
-    if (exp_bits == 255u) { return vec2<f32>(x, 0.0); }
+    if (exp_bits == 255u) { return vec2<f32>(bitcast<f32>(bits), 0.0); }
     return vec2<f32>(bitcast<f32>(sign_bit | 0x3f800000u | mant_bits), f32(i32(exp_bits) - 127));
+}
+
+// Split finite `x` into `(m, e)` with `|m| in [1, 2)` and `x = m * 2^e` via integer bits (FTZ-safe).
+fn norm_f32(x: f32) -> vec2<f32> { return norm_f32_bits(bitcast<u32>(x)); }
+
+// Pack non-negative exponent-split `(m, e)` into exact IEEE-754 RNE `f32` bits, preserving subnormals down to 2^-149.
+fn pack_pos_f32_bits(a: vec2<f32>) -> u32 {
+    if (!(a.x > 0.0)) { return 0u; }
+    if (!is_finite_f(a.x)) { return bitcast<u32>(a.x); }
+    let e = i32(a.y);
+    if (e >= -126) {
+        if (e > 127) { return 0x7f800000u; }
+        return (u32(e + 127) << 23u) | (bitcast<u32>(a.x) & 0x007fffffu);
+    }
+    if (e < -150) { return 0u; }
+    let sig = 0x00800000u | (bitcast<u32>(a.x) & 0x007fffffu);
+    let shift = u32(-126 - e);
+    let q = sig >> shift;
+    let rem = sig & ((1u << shift) - 1u);
+    let half = 1u << (shift - 1u);
+    let round_up = rem > half || (rem == half && (q & 1u) != 0u);
+    return q + select(0u, 1u, round_up);
+}
+
+fn sqrt_split(x: vec2<f32>) -> vec2<f32> {
+    if (!(x.x > 0.0)) { return vec2<f32>(0.0); }
+    var m = x.x;
+    var e = i32(x.y);
+    if ((e & 1) != 0) { m = m * 2.0; e = e - 1; }
+    let n = norm_f32(sqrt(m));
+    return vec2<f32>(n.x, n.y + f32(e / 2));
+}
+
+fn pow_int_split(base_in: vec2<f32>, e_in: u32) -> vec2<f32> {
+    var r = vec2<f32>(1.0, 0.0);
+    var b = base_in;
+    var e = e_in;
+    while (e > 0u) {
+        if ((e & 1u) == 1u) { r = mul_split(r, b); }
+        b = mul_split(b, b);
+        e = e >> 1u;
+    }
+    return r;
+}
+
+fn pow_gen_split(x: vec2<f32>, y: f32) -> vec2<f32> {
+    if (y == 0.0) { return vec2<f32>(1.0, 0.0); }
+    if (!(x.x > 0.0)) { return vec2<f32>(0.0); }
+    let ey = x.y * y;
+    let k = floor(ey);
+    let v = pow(x.x, y) * fexp((ey - k) * 0.6931471805599453);
+    let n = norm_f32(v);
+    return vec2<f32>(n.x, n.y + k);
 }
 
 // Exact `x * 2^e` across full exponent range without intermediate overflow/underflow.

@@ -260,6 +260,7 @@ fn detect_cached_anchors_and_subgroup_loss_match_portable() {
         min_box_size: 16.0,
         eps_free: false,
         nwd_weight: 0.0,
+        stal_min_px: 0.0,
     };
     let mk = |mal_gamma, dfl_ot_weight| LossSettings {
         reg_max: 16,

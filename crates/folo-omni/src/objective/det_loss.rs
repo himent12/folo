@@ -35,6 +35,7 @@ fn to_gpu_loss_settings(cfg: &LossConfig) -> folo_gpu::detect::LossSettings {
             min_box_size: t.min_box_size,
             eps_free: t.eps_free,
             nwd_weight: t.nwd_weight,
+            stal_min_px: t.stal_min_px,
         },
         mal_gamma: cfg.mal_gamma,
         cls_loss: match cfg.cls_loss {
@@ -819,10 +820,10 @@ mod tests {
             }
         }
 
-        // `stal_min_px = 16.0` cleanly routes to host-assigner fallback + GPU differentiable loss.
+        // `stal_min_px = 16.0` runs natively on GPU via fused GPU TAL + STAL.
         let mut stal_cfg = obj_cfg.loss_cfg;
         stal_cfg.tal.stal_min_px = 16.0;
-        assert!(!head_gpu_fused_supported(
+        assert!(head_gpu_fused_supported(
             &h_gpu_fused,
             &targets,
             &stal_cfg,
@@ -856,7 +857,7 @@ mod tests {
         assert!(sc.known_finite && sg.known_finite && sg.tensor.requires_grad());
         let scv = sc.tensor.item::<f32>().unwrap();
         let sgv = sg.tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap();
-        assert!((scv - sgv).abs() <= 1e-3 + 1e-4 * scv.abs(), "STAL CPU {scv} vs GPU fallback {sgv}");
+        assert!((scv - sgv).abs() <= 1e-3 + 1e-4 * scv.abs(), "STAL CPU {scv} vs GPU fused {sgv}");
         let sg_grads = sg.tensor.backward().unwrap();
         for t in [&h_stal_g.box_raw, &h_stal_g.cls_raw, h_stal_g.iou_raw.as_ref().unwrap()] {
             let v = sg_grads.get(t).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
