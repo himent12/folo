@@ -8,8 +8,6 @@
 
 use folo_api::RunStatus;
 use folo_core::Device;
-use folo_data::AugmentConfig;
-use folo_nn::init;
 use folo_nn::io::{FloatDType, ModelFile, Purpose};
 use folo_test_support::TestDir;
 use folo_vision::assign::{TalConfig, assign};
@@ -28,40 +26,7 @@ use crate::*;
 const YOLO26N_FUSED_PARAMS: usize = 2_408_932;
 
 fn activate_zero_inits(m: &FoloV2Model, seed: u64) {
-    let mut rng = CoreRng::seed(seed);
-    if let Some(mhc) = &m.neck.mhc_mix {
-        init::copy_(&mhc.mix_logits, &unif(&mut rng, [9], 1.5)).unwrap();
-        for lin in &mhc.proj_out {
-            init::copy_(&lin.weight, &unif(&mut rng, lin.weight.shape().clone(), 0.15)).unwrap();
-            init::copy_(
-                lin.bias.as_ref().unwrap(),
-                &unif(&mut rng, lin.bias.as_ref().unwrap().shape().clone(), 0.1),
-            )
-            .unwrap();
-        }
-    }
-    if let Some(fdr) = &m.head.fdr {
-        for t in [
-            &fdr.box_delta.weight,
-            fdr.box_delta.bias.as_ref().unwrap(),
-            &fdr.cls_delta.weight,
-            fdr.cls_delta.bias.as_ref().unwrap(),
-        ] {
-            init::copy_(t, &unif(&mut rng, t.shape().clone(), 0.12)).unwrap();
-        }
-        if let Some(iou_d) = &fdr.iou_delta {
-            init::copy_(&iou_d.weight, &unif(&mut rng, iou_d.weight.shape().clone(), 0.12)).unwrap();
-            init::copy_(
-                iou_d.bias.as_ref().unwrap(),
-                &unif(&mut rng, iou_d.bias.as_ref().unwrap().shape().clone(), 0.1),
-            )
-            .unwrap();
-        }
-        for s in fdr.steps.items() {
-            init::copy_(&s.step_gamma, &unif(&mut rng, s.step_gamma.shape().clone(), 0.25)).unwrap();
-            init::copy_(&s.bias, &unif(&mut rng, s.bias.shape().clone(), 0.1)).unwrap();
-        }
-    }
+    activate_mhc_fdr(m, &mut CoreRng::seed(seed), 1.5, 0.15);
 }
 
 #[test]
@@ -391,15 +356,7 @@ fn w2_fusion_nms_pipeline_and_tiny_trainer_end_to_end() {
     // 2. End-to-end Trainer run with v2_fdr_loops=1, v2_mhc_neck=true, GO-LSD, and STAL
     let dir = TestDir::new("v2-fdr-train");
     let ds_cfg = shapes_cfg(4, 2, 64, 12, &["circle", "square"]);
-    let mut cfg = TrainConfig::for_arch("folo2-n");
-    cfg.epochs = 1;
-    cfg.batch = 2;
-    cfg.nbs = 2;
-    cfg.imgsz = 64;
-    cfg.device = "cpu".into();
-    cfg.workers = 0;
-    cfg.warmup_epochs = 0.0;
-    cfg.augment = AugmentConfig::none();
+    let mut cfg = tiny_v2(1, 2);
     cfg.seed = 42;
     cfg.v2_fdr_loops = Some(1);
     cfg.v2_mhc_neck = Some(true);

@@ -15,6 +15,25 @@ fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
     av.iter().zip(&bv).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
+fn v2(rng: &mut Rng, scale: &str, iou: bool) -> FoloV2Model {
+    let cfg = FoloV2Config::new(scale, 3).unwrap().with_iou_head(iou);
+    FoloV2Model::with_rng(cfg, rng).unwrap()
+}
+
+fn teacher_files(dir: &TestDir, rng: &mut Rng, configs: [(&str, bool); 3]) -> [std::path::PathBuf; 3] {
+    std::array::from_fn(|index| {
+        let (scale, iou) = configs[index];
+        let path = dir.join(format!("t{index}.folo"));
+        v2(rng, scale, iou).save(&path).unwrap();
+        path
+    })
+}
+
+fn forward_heads<const N: usize>(teacher: &Teacher, x: &Tensor) -> [crate::model::DetectorOutput; N] {
+    let _g = no_grad();
+    assert_eq!(teacher.num_teachers(), N);
+    std::array::from_fn(|i| teacher.models[i].forward_head(x, HeadMode::O2m).unwrap())
+}
 #[test]
 fn retired_teachers_resolve_only_from_the_original_cached_file() {
     let cache = TestDir::new("teacher-cache");
@@ -210,40 +229,19 @@ fn multi_scale_splits_teacher_plan_limit_across_ensemble() {
 fn teacher_iou_distill_validation_and_multi_teacher_averaging() {
     let dir = TestDir::new("teacher-iou-distill");
     let mut rng = Rng::seed(141);
-    let t_iou1 =
-        FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(true), &mut rng).unwrap();
-    let t_iou2 =
-        FoloV2Model::with_rng(FoloV2Config::new("s", 3).unwrap().with_iou_head(true), &mut rng).unwrap();
-    let t_no_iou =
-        FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(false), &mut rng).unwrap();
-    let (p1, p2, p_no) = (dir.join("t_iou1.folo"), dir.join("t_iou2.folo"), dir.join("t_no_iou.folo"));
-    t_iou1.save(&p1).unwrap();
-    t_iou2.save(&p2).unwrap();
-    t_no_iou.save(&p_no).unwrap();
+    let [p1, p2, p_no] = teacher_files(&dir, &mut rng, [("n", true), ("s", true), ("n", false)]);
+    let s_iou = Detector::from(v2(&mut rng, "n", true));
+    let s_no_iou = Detector::from(v2(&mut rng, "n", false));
 
-    let s_iou = Detector::from(
-        FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(true), &mut rng).unwrap(),
-    );
-    let s_no_iou = Detector::from(
-        FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(false), &mut rng).unwrap(),
-    );
-
-    // Fail closed when student lacks iou_head or none of the teachers have iou_head.
-    let mut bad_s_cfg = DistillConfig::new(p1.to_string_lossy().as_ref());
-    bad_s_cfg.iou_gain = 1.0;
-    let err_s = Teacher::load(&bad_s_cfg, &s_no_iou, Device::Cpu, false, false, None)
-        .err()
-        .expect("student without iou_head must fail")
-        .to_string();
-    assert!(err_s.contains("distill.iou_gain") && err_s.contains("v2_iou_head"));
-
-    let mut bad_t_cfg = DistillConfig::new(p_no.to_string_lossy().as_ref());
-    bad_t_cfg.iou_gain = 1.0;
-    let err_t = Teacher::load(&bad_t_cfg, &s_iou, Device::Cpu, false, false, None)
-        .err()
-        .expect("teacher without iou_head must fail")
-        .to_string();
-    assert!(err_t.contains("distill.iou_gain") && err_t.contains("iou_head"));
+    for (student, path, expected) in [(&s_no_iou, &p1, "v2_iou_head"), (&s_iou, &p_no, "iou_head")] {
+        let mut cfg = DistillConfig::new(path.to_string_lossy());
+        cfg.iou_gain = 1.0;
+        let err = Teacher::load(&cfg, student, Device::Cpu, false, false, None)
+            .err()
+            .expect("missing IoU head")
+            .to_string();
+        assert!(err.contains("distill.iou_gain") && err.contains(expected), "{err}");
+    }
 
     // Zero gain skips iou batch computation even when both have iou_head.
     let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
@@ -254,74 +252,36 @@ fn teacher_iou_distill_validation_and_multi_teacher_averaging() {
     assert!(b_zero.iou.is_none());
     assert!(b_zero.iou_loss(&s_iou_raw, 4.0, &zero_cfg).unwrap().is_none());
 
-    // Multi-teacher ensemble (both with iou_head) averages sigmoid(iou_raw_t) in F32.
-    let mut ens_cfg = DistillConfig::new(format!("{},{}", p1.display(), p2.display()));
-    ens_cfg.iou_gain = 0.75;
-    let (ens, logs) = Teacher::load(&ens_cfg, &s_iou, Device::Cpu, false, false, None).unwrap();
-    assert!(logs.iter().any(|(_, m)| m.contains("iou_gain 0.75 (2/2 teachers)")));
-    let ens_batch = ens.batch(&x).unwrap();
-    let (o1, o2) = {
-        let _g = no_grad();
-        (
-            ens.models[0].forward_head(&x, HeadMode::O2m).unwrap(),
-            ens.models[1].forward_head(&x, HeadMode::O2m).unwrap(),
-        )
-    };
-    let want_p_iou = o1
-        .iou_raw
-        .as_ref()
-        .unwrap()
-        .sigmoid()
-        .unwrap()
-        .add(&o2.iou_raw.as_ref().unwrap().sigmoid().unwrap())
-        .unwrap()
-        .div_scalar(2.0)
-        .unwrap();
-    let avg_cls = o1.head.cls_raw.add(&o2.head.cls_raw).unwrap().mul_scalar(0.5).unwrap();
-    let want_w = avg_cls.sigmoid().unwrap().max(1, false).unwrap().reshape([2, 1, 84]).unwrap();
-    let got_l = ens_batch.iou_loss(&s_iou_raw, 4.0, &ens_cfg).unwrap().unwrap();
-    let want_l = iou_distill_loss(&s_iou_raw, &want_p_iou, &want_w, 4.0, ens_cfg.iou_gain).unwrap();
-    assert!((got_l.item::<f32>().unwrap() - want_l.item::<f32>().unwrap()).abs() < 1e-6);
-
-    // Mixed ensemble (1 teacher with iou_head + 1 without): averages only over teachers with iou_raw.
-    let mut mix_cfg = DistillConfig::new(format!("{},{}", p_no.display(), p1.display()));
-    mix_cfg.iou_gain = 1.0;
-    let (mix, mix_logs) = Teacher::load(&mix_cfg, &s_iou, Device::Cpu, false, false, None).unwrap();
-    assert!(mix_logs.iter().any(|(_, m)| m.contains("iou_gain 1 (1/2 teachers)")));
-    let mix_batch = mix.batch(&x).unwrap();
-    let (m0, m1) = {
-        let _g = no_grad();
-        (
-            mix.models[0].forward_head(&x, HeadMode::O2m).unwrap(),
-            mix.models[1].forward_head(&x, HeadMode::O2m).unwrap(),
-        )
-    };
-    let mix_p_iou = m1.iou_raw.as_ref().unwrap().sigmoid().unwrap();
-    let mix_cls = m0.head.cls_raw.add(&m1.head.cls_raw).unwrap().mul_scalar(0.5).unwrap();
-    let mix_w = mix_cls.sigmoid().unwrap().max(1, false).unwrap().reshape([2, 1, 84]).unwrap();
-    let got_mix = mix_batch.iou_loss(&s_iou_raw, 4.0, &mix_cfg).unwrap().unwrap();
-    let want_mix = iou_distill_loss(&s_iou_raw, &mix_p_iou, &mix_w, 4.0, mix_cfg.iou_gain).unwrap();
-    assert!((got_mix.item::<f32>().unwrap() - want_mix.item::<f32>().unwrap()).abs() < 1e-6);
+    // Average class logits over both teachers, IoU probabilities only over IoU heads.
+    for (first, second, gain, log) in
+        [(&p1, &p2, 0.75, "iou_gain 0.75 (2/2 teachers)"), (&p_no, &p1, 1.0, "iou_gain 1 (1/2 teachers)")]
+    {
+        let mut cfg = DistillConfig::new(format!("{},{}", first.display(), second.display()));
+        cfg.iou_gain = gain;
+        let (ens, logs) = Teacher::load(&cfg, &s_iou, Device::Cpu, false, false, None).unwrap();
+        assert!(logs.iter().any(|(_, m)| m.contains(log)), "{logs:?}");
+        let batch = ens.batch(&x).unwrap();
+        let [a, b] = forward_heads(&ens, &x);
+        let p = b.iou_raw.unwrap().sigmoid().unwrap();
+        let prob = if first == &p_no {
+            p
+        } else {
+            a.iou_raw.unwrap().sigmoid().unwrap().add(&p).unwrap().div_scalar(2.0).unwrap()
+        };
+        let cls = a.head.cls_raw.add(&b.head.cls_raw).unwrap().mul_scalar(0.5).unwrap();
+        let w = cls.sigmoid().unwrap().max(1, false).unwrap().reshape([2, 1, 84]).unwrap();
+        let got = batch.iou_loss(&s_iou_raw, 4.0, &cfg).unwrap().unwrap();
+        let want = iou_distill_loss(&s_iou_raw, &prob, &w, 4.0, gain).unwrap();
+        assert!((got.item::<f32>().unwrap() - want.item::<f32>().unwrap()).abs() < 1e-6, "{log}");
+    }
 }
 
 #[test]
 fn weighted_multi_teacher_ensemble_parity_mixed_iou_single_teacher_and_fast_fail() {
     let dir = TestDir::new("teacher-weighted-ensemble");
     let mut rng = Rng::seed(211);
-    let t_iou1 =
-        FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(true), &mut rng).unwrap();
-    let t_no_iou =
-        FoloV2Model::with_rng(FoloV2Config::new("s", 3).unwrap().with_iou_head(false), &mut rng).unwrap();
-    let t_iou2 =
-        FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(true), &mut rng).unwrap();
-    let (p1, p_no, p2) = (dir.join("t1.folo"), dir.join("t_no.folo"), dir.join("t2.folo"));
-    t_iou1.save(&p1).unwrap();
-    t_no_iou.save(&p_no).unwrap();
-    t_iou2.save(&p2).unwrap();
-
-    let student = Detector::from(
-        FoloV2Model::with_rng(FoloV2Config::new("n", 3).unwrap().with_iou_head(true), &mut rng).unwrap(),
-    );
+    let [p1, p_no, p2] = teacher_files(&dir, &mut rng, [("n", true), ("s", false), ("n", true)]);
+    let student = Detector::from(v2(&mut rng, "n", true));
 
     // 1. Fail fast on length mismatch BEFORE opening any teacher checkpoint (proven with non-folo dummy files).
     let (bad1, bad2) = (dir.join("dummy1.folo"), dir.join("dummy2.folo"));
@@ -360,109 +320,57 @@ fn weighted_multi_teacher_ensemble_parity_mixed_iou_single_teacher_and_fast_fail
     assert_eq!(f32_bits(&b_sp.iou.as_ref().unwrap().0), f32_bits(&b_sw.iou.as_ref().unwrap().0));
     assert_eq!(f32_bits(&b_sp.iou.as_ref().unwrap().1), f32_bits(&b_sw.iou.as_ref().unwrap().1));
 
-    // 3. 2-teacher weighted ensemble `[3.0, 1.0]` -> exact `0.75 * t0 + 0.25 * t1` for box_raw, cls_raw, iou_prob.
-    let mut w2_cfg = DistillConfig::new(format!("{},{}", p1.display(), p2.display()));
-    w2_cfg.teacher_weights = Some(vec![3.0, 1.0]);
-    w2_cfg.iou_gain = 0.8;
-    w2_cfg.gt_verify = true;
-    let (w2, w2_logs) = Teacher::load(&w2_cfg, &student, Device::Cpu, false, false, None).unwrap();
-    assert_eq!(w2.weights(), &[0.75, 0.25]);
-    assert!(w2_logs.iter().any(|(_, m)| m.contains("w=0.750") && m.contains("w=0.250")), "logs: {w2_logs:?}");
-    let w2_batch = w2.batch(&x).unwrap();
-    let (o1, o2) = {
-        let _g = no_grad();
-        (
-            w2.models[0].forward_head(&x, HeadMode::O2m).unwrap(),
-            w2.models[1].forward_head(&x, HeadMode::O2m).unwrap(),
-        )
-    };
-    let want_box2 =
-        o1.head.box_raw.mul_scalar(0.75).unwrap().add(&o2.head.box_raw.mul_scalar(0.25).unwrap()).unwrap();
-    let want_cls2 =
-        o1.head.cls_raw.mul_scalar(0.75).unwrap().add(&o2.head.cls_raw.mul_scalar(0.25).unwrap()).unwrap();
-    let want_iou2 = o1
-        .iou_raw
-        .as_ref()
-        .unwrap()
-        .sigmoid()
-        .unwrap()
-        .mul_scalar(0.75)
-        .unwrap()
-        .add(&o2.iou_raw.as_ref().unwrap().sigmoid().unwrap().mul_scalar(0.25).unwrap())
-        .unwrap();
-    let TeacherBatchKind::Targets { targets: got2, raw_box: rb2, .. } = &w2_batch.kind else {
-        panic!("expected host targets on CPU");
-    };
-    let want_t2 = DistillTargets::new(
-        &TeacherView::new(&want_box2, &want_cls2, o1.head.reg_max, w2_cfg.temperature).unwrap(),
-    )
-    .unwrap();
-    assert!(max_abs_diff(rb2.as_ref().unwrap(), &want_box2) < 1e-6);
-    assert!(max_abs_diff(&got2.cls_prob, &want_t2.cls_prob) < 1e-6);
-    assert!(max_abs_diff(&got2.box_prob, &want_t2.box_prob) < 1e-6);
-    assert!(max_abs_diff(&w2_batch.iou.as_ref().unwrap().0, &want_iou2) < 1e-6);
-
-    // 4. 3-teacher mixed IoU-head ensemble `[0.5, 0.35, 0.15]` where teacher 1 lacks `iou_head`:
-    //    `box_raw` and `cls_raw` use `[0.5, 0.35, 0.15]`, while `iou_prob` renormalizes over teachers {0, 2}
-    //    to `0.5 / 0.65` and `0.15 / 0.65`.
-    let mut w3_cfg = DistillConfig::new(format!("{},{},{}", p1.display(), p_no.display(), p2.display()));
-    w3_cfg.teacher_weights = Some(vec![0.5, 0.35, 0.15]);
-    w3_cfg.iou_gain = 1.0;
-    w3_cfg.gt_verify = true;
-    let (w3, w3_logs) = Teacher::load(&w3_cfg, &student, Device::Cpu, false, false, None).unwrap();
-    assert!(
-        w3_logs.iter().any(|(_, m)| m.contains("w=0.500") && m.contains("w=0.350") && m.contains("w=0.150")),
-        "logs: {w3_logs:?}"
-    );
-    assert!(w3_logs.iter().any(|(_, m)| m.contains("iou_gain 1 (2/3 teachers)")));
-    let w3_batch = w3.batch(&x).unwrap();
-    let (m0, m1, m2) = {
-        let _g = no_grad();
-        (
-            w3.models[0].forward_head(&x, HeadMode::O2m).unwrap(),
-            w3.models[1].forward_head(&x, HeadMode::O2m).unwrap(),
-            w3.models[2].forward_head(&x, HeadMode::O2m).unwrap(),
-        )
-    };
-    let want_box3 = m0
-        .head
-        .box_raw
-        .mul_scalar(0.5)
-        .unwrap()
-        .add(&m1.head.box_raw.mul_scalar(0.35).unwrap())
-        .unwrap()
-        .add(&m2.head.box_raw.mul_scalar(0.15).unwrap())
-        .unwrap();
-    let want_cls3 = m0
-        .head
-        .cls_raw
-        .mul_scalar(0.5)
-        .unwrap()
-        .add(&m1.head.cls_raw.mul_scalar(0.35).unwrap())
-        .unwrap()
-        .add(&m2.head.cls_raw.mul_scalar(0.15).unwrap())
-        .unwrap();
-    let want_iou3 = m0
-        .iou_raw
-        .as_ref()
-        .unwrap()
-        .sigmoid()
-        .unwrap()
-        .mul_scalar(0.5 / 0.65)
-        .unwrap()
-        .add(&m2.iou_raw.as_ref().unwrap().sigmoid().unwrap().mul_scalar(0.15 / 0.65).unwrap())
-        .unwrap();
-    let TeacherBatchKind::Targets { targets: got3, raw_box: rb3, .. } = &w3_batch.kind else {
-        panic!("expected host targets on CPU");
-    };
-    let want_t3 = DistillTargets::new(
-        &TeacherView::new(&want_box3, &want_cls3, m0.head.reg_max, w3_cfg.temperature).unwrap(),
-    )
-    .unwrap();
-    assert!(max_abs_diff(rb3.as_ref().unwrap(), &want_box3) < 1e-6);
-    assert!(max_abs_diff(&got3.cls_prob, &want_t3.cls_prob) < 1e-6);
-    assert!(max_abs_diff(&got3.box_prob, &want_t3.box_prob) < 1e-6);
-    assert!(max_abs_diff(&w3_batch.iou.as_ref().unwrap().0, &want_iou3) < 1e-6);
+    // IoU uses the two equipped teachers, renormalized independently of the raw logits.
+    let pair = format!("{},{}", p1.display(), p2.display());
+    let mixed = format!("{},{},{}", p1.display(), p_no.display(), p2.display());
+    for (spec, weights, gain, normalized, iou_weights) in [
+        (pair, vec![3.0, 1.0], 0.8, vec![0.75, 0.25], [0.75, 0.25]),
+        (mixed, vec![0.5, 0.35, 0.15], 1.0, vec![0.5, 0.35, 0.15], [0.5 / 0.65, 0.15 / 0.65]),
+    ] {
+        let mut cfg = DistillConfig::new(spec);
+        cfg.teacher_weights = Some(weights);
+        cfg.iou_gain = gain;
+        cfg.gt_verify = true;
+        let (ens, logs) = Teacher::load(&cfg, &student, Device::Cpu, false, false, None).unwrap();
+        assert_eq!(ens.weights(), normalized);
+        let labels: Vec<_> = normalized.iter().map(|w| format!("w={w:.3}")).collect();
+        assert!(logs.iter().any(|(_, m)| labels.iter().all(|s| m.contains(s))), "logs: {logs:?}");
+        if normalized.len() == 3 {
+            assert!(logs.iter().any(|(_, m)| m.contains("iou_gain 1 (2/3 teachers)")));
+        }
+        let batch = ens.batch(&x).unwrap();
+        let TeacherBatchKind::Targets { targets, raw_box, .. } = &batch.kind else {
+            panic!("expected host targets on CPU")
+        };
+        let outputs: Vec<_> = {
+            let _g = no_grad();
+            ens.models.iter().map(|m| m.forward_head(&x, HeadMode::O2m).unwrap()).collect()
+        };
+        let weighted = |field: fn(&crate::model::DetectorOutput) -> &Tensor| {
+            outputs
+                .iter()
+                .zip(&normalized)
+                .map(|(o, &w)| field(o).mul_scalar(w).unwrap())
+                .reduce(|a, b| a.add(&b).unwrap())
+                .unwrap()
+        };
+        let boxes = weighted(|o| &o.head.box_raw);
+        let classes = weighted(|o| &o.head.cls_raw);
+        let view = TeacherView::new(&boxes, &classes, outputs[0].head.reg_max, cfg.temperature).unwrap();
+        let want = DistillTargets::new(&view).unwrap();
+        let iou =
+            |i: usize, w| outputs[i].iou_raw.as_ref().unwrap().sigmoid().unwrap().mul_scalar(w).unwrap();
+        let prob = iou(0, iou_weights[0]).add(&iou(outputs.len() - 1, iou_weights[1])).unwrap();
+        for (label, got, expected) in [
+            ("raw box", raw_box.as_ref().unwrap(), &boxes),
+            ("class probability", &targets.cls_prob, &want.cls_prob),
+            ("box probability", &targets.box_prob, &want.box_prob),
+            ("IoU probability", &batch.iou.as_ref().unwrap().0, &prob),
+        ] {
+            let diff = max_abs_diff(got, expected);
+            assert!(diff < 1e-6, "{normalized:?} {label} max difference {diff}");
+        }
+    }
 
     // 5. Mixed ensemble where ONLY 1 teacher has `iou_head` (with non-trivial weight 0.3):
     //    `iou_prob` is bit-identical to that single teacher's `sigmoid(iou_raw)` (zero `w_k / w_k` rounding).

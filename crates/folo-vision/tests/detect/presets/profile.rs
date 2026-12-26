@@ -45,51 +45,32 @@ fn recommend_profile_selects_highest_feasible_distinct_tier_and_honors_override(
         repeats: 5,
     };
 
-    // Budget 25 ms -> Accurate feasible
-    let r = recommend_profile(meta(), &resolved, &samples, Some(25.0), None).unwrap();
-    assert_eq!(
-        (r.recommended, r.selected, r.overridden, r.meets_budget),
-        (InferencePreset::Accurate, InferencePreset::Accurate, false, Some(true))
-    );
-    assert_eq!(r.probe_size, ImageSize { width: 640, height: 480 });
+    use InferencePreset::{Accurate, Balanced, Fast};
+    // The budget constrains the recommendation even when the user selects another preset.
+    for (budget, requested, expected, meets) in [
+        (Some(25.0), None, Accurate, Some(true)),
+        (Some(16.0), None, Balanced, Some(true)),
+        (Some(12.0), None, Fast, Some(true)),
+        (Some(5.0), None, Fast, Some(false)),
+        (Some(12.0), Some(Accurate), Fast, Some(true)),
+        (None, None, Balanced, None),
+    ] {
+        let r = recommend_profile(meta(), &resolved, &samples, budget, requested).unwrap();
+        assert_eq!((r.recommended, r.meets_budget), (expected, meets), "budget={budget:?}");
+        assert_eq!((r.selected, r.overridden), (requested.unwrap_or(expected), requested.is_some()));
+        assert_eq!(r.probe_size, ImageSize { width: 640, height: 480 });
+        if requested.is_some() {
+            assert!(r.reason.contains("overridden to accurate"));
+        }
+    }
     assert!((percentile(&[10.0, 20.0, 30.0, 40.0], 0.5) - 25.0).abs() < 1e-9);
-
-    // Budget 16 ms -> Balanced feasible, Accurate exceeds
-    let r = recommend_profile(meta(), &resolved, &samples, Some(16.0), None).unwrap();
-    assert_eq!(
-        (r.recommended, r.selected, r.meets_budget),
-        (InferencePreset::Balanced, InferencePreset::Balanced, Some(true))
-    );
-
-    // Budget 12 ms -> Fast feasible, Balanced exceeds
-    let r = recommend_profile(meta(), &resolved, &samples, Some(12.0), None).unwrap();
-    assert_eq!(
-        (r.recommended, r.selected, r.meets_budget),
-        (InferencePreset::Fast, InferencePreset::Fast, Some(true))
-    );
-
-    // Budget 5 ms -> none feasible, recommends Fast with meets_budget = Some(false)
-    let r = recommend_profile(meta(), &resolved, &samples, Some(5.0), None).unwrap();
-    assert_eq!(
-        (r.recommended, r.selected, r.meets_budget),
-        (InferencePreset::Fast, InferencePreset::Fast, Some(false))
-    );
-
-    // Override preserved independently of recommendation
-    let r =
-        recommend_profile(meta(), &resolved, &samples, Some(12.0), Some(InferencePreset::Accurate)).unwrap();
-    assert_eq!(
-        (r.recommended, r.selected, r.overridden, r.meets_budget),
-        (InferencePreset::Fast, InferencePreset::Accurate, true, Some(true))
-    );
-    assert!(r.reason.contains("overridden to accurate"));
-
-    // No budget -> recommends Balanced checkpoint default
-    let r = recommend_profile(meta(), &resolved, &samples, None, None).unwrap();
-    assert_eq!(
-        (r.recommended, r.selected, r.meets_budget),
-        (InferencePreset::Balanced, InferencePreset::Balanced, None)
-    );
+    let timings = |[fast, balanced, accurate]: [f64; 3], n: usize| {
+        [
+            mk_samples(Fast, &vec![fast; n]),
+            mk_samples(Balanced, &vec![balanced; n]),
+            mk_samples(Accurate, &vec![accurate; n]),
+        ]
+    };
 
     // When Accurate == Balanced (e.g. iou_head), never recommends redundant Accurate over Balanced.
     let mut iou = coco_profile("folo2-n", "folo2", "n");
@@ -112,11 +93,7 @@ fn recommend_profile_selects_highest_feasible_distinct_tier_and_honors_override(
     )
     .unwrap();
     assert!(eq_fb_res[1].same_execution_as(&eq_fb_res[0]) && !eq_fb_res[2].same_execution_as(&eq_fb_res[1]));
-    let eq_fb_samples = [
-        mk_samples(InferencePreset::Fast, &[10.0, 10.0, 10.0]),
-        mk_samples(InferencePreset::Balanced, &[10.0, 10.0, 10.0]),
-        mk_samples(InferencePreset::Accurate, &[18.0, 18.0, 18.0]),
-    ];
+    let eq_fb_samples = timings([10.0, 10.0, 18.0], 3);
     let r = recommend_profile(meta(), &eq_fb_res, &eq_fb_samples, Some(12.0), None).unwrap();
     assert_eq!((r.recommended, r.meets_budget), (InferencePreset::Fast, Some(true)));
     assert!(
@@ -128,11 +105,7 @@ fn recommend_profile_selects_highest_feasible_distinct_tier_and_honors_override(
     // Deterministic non-monotonic timings when no tier meets a sub-0.05 ms budget:
     // must pick the lowest measured distinct median (Balanced here), preserve explicit override,
     // and never format `0.0001` as a misleading `0.0 ms`.
-    let nonmono = [
-        mk_samples(InferencePreset::Fast, &[22.028, 22.028, 22.028]),
-        mk_samples(InferencePreset::Balanced, &[18.831, 18.831, 18.831]),
-        mk_samples(InferencePreset::Accurate, &[19.947, 19.947, 19.947]),
-    ];
+    let nonmono = timings([22.028, 18.831, 19.947], 3);
     let r = recommend_profile(meta(), &resolved, &nonmono, Some(0.0001), None).unwrap();
     assert_eq!(
         (r.recommended, r.selected, r.overridden, r.meets_budget),
@@ -157,36 +130,17 @@ fn recommend_profile_selects_highest_feasible_distinct_tier_and_honors_override(
 
     // Stable tie-break on identical lowest distinct medians (`Fast` before `Balanced`, `Balanced` before `Accurate`),
     // and non-distinct duplicate tiers (like `Accurate == Balanced` on `iou_head`) are never preferred over their canonical tier.
-    let tied_fb = [
-        mk_samples(InferencePreset::Fast, &[18.0, 18.0, 18.0]),
-        mk_samples(InferencePreset::Balanced, &[18.0, 18.0, 18.0]),
-        mk_samples(InferencePreset::Accurate, &[20.0, 20.0, 20.0]),
-    ];
-    let r = recommend_profile(meta(), &resolved, &tied_fb, Some(5.0), None).unwrap();
-    assert_eq!((r.recommended, r.meets_budget), (InferencePreset::Fast, Some(false)));
-
-    let tied_ba = [
-        mk_samples(InferencePreset::Fast, &[22.0, 22.0, 22.0]),
-        mk_samples(InferencePreset::Balanced, &[18.0, 18.0, 18.0]),
-        mk_samples(InferencePreset::Accurate, &[18.0, 18.0, 18.0]),
-    ];
-    let r = recommend_profile(meta(), &resolved, &tied_ba, Some(5.0), None).unwrap();
-    assert_eq!((r.recommended, r.meets_budget), (InferencePreset::Balanced, Some(false)));
-
-    let acc_faster_on_iou = [
-        mk_samples(InferencePreset::Fast, &[20.0, 20.0, 20.0]),
-        mk_samples(InferencePreset::Balanced, &[18.0, 18.0, 18.0]),
-        mk_samples(InferencePreset::Accurate, &[17.0, 17.0, 17.0]),
-    ];
-    let r = recommend_profile(meta(), &iou_res, &acc_faster_on_iou, Some(5.0), None).unwrap();
-    assert_eq!((r.recommended, r.meets_budget), (InferencePreset::Balanced, Some(false)));
+    for (tiers, values, expected) in [
+        (&resolved, [18.0, 18.0, 20.0], Fast),
+        (&resolved, [22.0, 18.0, 18.0], Balanced),
+        (&iou_res, [20.0, 18.0, 17.0], Balanced),
+    ] {
+        let r = recommend_profile(meta(), tiers, &timings(values, 3), Some(5.0), None).unwrap();
+        assert_eq!((r.recommended, r.meets_budget), (expected, Some(false)), "{values:?}");
+    }
 
     // Sub-0.05 ms budget serialization and reason text must preserve median precision without contradicting `meets_budget: false`.
-    let sub_ms = [
-        mk_samples(InferencePreset::Fast, &[0.010031]),
-        mk_samples(InferencePreset::Balanced, &[0.010040]),
-        mk_samples(InferencePreset::Accurate, &[0.010050]),
-    ];
+    let sub_ms = timings([0.010031, 0.010040, 0.010050], 1);
     let r = recommend_profile(meta(), &resolved, &sub_ms, Some(0.01002), None).unwrap();
     assert_eq!(r.meets_budget, Some(false));
     assert!(
@@ -198,20 +152,12 @@ fn recommend_profile_selects_highest_feasible_distinct_tier_and_honors_override(
     assert!(wire["presets"][0]["median_ms"].as_f64().unwrap() > 0.01002, "{wire}");
 
     // Near-integer budgets (`0.9999999999999` vs `1.0`) and half-to-even ties (`1.125` vs `1.12`) must never contradict.
-    let near_one = [
-        mk_samples(InferencePreset::Fast, &[1.0]),
-        mk_samples(InferencePreset::Balanced, &[2.0]),
-        mk_samples(InferencePreset::Accurate, &[3.0]),
-    ];
+    let near_one = timings([1.0, 2.0, 3.0], 1);
     let r = recommend_profile(meta(), &resolved, &near_one, Some(0.9999999999999), None).unwrap();
     assert_eq!(r.meets_budget, Some(false));
     assert!(r.reason.contains("0.9999999999999 ms budget"), "{}", r.reason);
 
-    let half_tie = [
-        mk_samples(InferencePreset::Fast, &[1.125]),
-        mk_samples(InferencePreset::Balanced, &[2.0]),
-        mk_samples(InferencePreset::Accurate, &[3.0]),
-    ];
+    let half_tie = timings([1.125, 2.0, 3.0], 1);
     let r = recommend_profile(meta(), &resolved, &half_tie, Some(1.12), None).unwrap();
     assert_eq!(r.meets_budget, Some(false));
     assert!(r.reason.contains("1.125 ms") && r.reason.contains("1.12 ms budget"), "{}", r.reason);
@@ -227,11 +173,7 @@ fn recommend_profile_selects_highest_feasible_distinct_tier_and_honors_override(
     assert!(recommend_profile(meta(), &resolved, &empty_acc, Some(5.0), None).is_err());
 
     for bad_val in [f64::NAN, f64::INFINITY, -0.5] {
-        let bad_acc = [
-            mk_samples(InferencePreset::Fast, &[10.0]),
-            mk_samples(InferencePreset::Balanced, &[15.0]),
-            mk_samples(InferencePreset::Accurate, &[bad_val]),
-        ];
+        let bad_acc = timings([10.0, 15.0, bad_val], 1);
         assert!(recommend_profile(meta(), &resolved, &bad_acc, Some(25.0), None).is_err(), "{bad_val}");
     }
     let swapped = [samples[1].clone(), samples[0].clone(), samples[2].clone()];
@@ -241,13 +183,10 @@ fn recommend_profile_selects_highest_feasible_distinct_tier_and_honors_override(
     missing_preset[1].preset = None;
     assert!(recommend_profile(meta(), &missing_preset, &samples, Some(25.0), None).is_err());
 
-    let mut val_meta = meta();
-    val_meta.task = InferenceTask::Val;
-    assert!(recommend_profile(val_meta, &resolved, &samples, Some(25.0), None).is_err());
-
-    let mut bad_task = meta();
-    bad_task.task = InferenceTask::Unknown;
-    assert!(recommend_profile(bad_task, &resolved, &samples, Some(25.0), None).is_err());
+    for task in [InferenceTask::Val, InferenceTask::Unknown] {
+        let invalid = ProfileMeta { task, ..meta() };
+        assert!(recommend_profile(invalid, &resolved, &samples, Some(25.0), None).is_err(), "{task:?}");
+    }
 }
 
 #[test]
@@ -333,17 +272,12 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
     predictor.set_refine_edges(true).unwrap();
     let bad_img = Image { width: 64, height: 48, data: Vec::new() };
     assert!(profile_predictor(&mut predictor, Some(&[bad_img]), &ProfileConfig::default()).is_err());
-    assert_eq!(
-        (
-            predictor.config(),
-            predictor.per_class_conf(),
-            predictor.conf_inclusive(),
-            predictor.multi_label(),
-            predictor.refine_edges(),
-            predictor.detailed_timing()
-        ),
-        (&initial_cfg, Some(&pcc), true, true, true, true)
-    );
+    let assert_restored = |p: &Predictor| {
+        assert_eq!(p.config(), &initial_cfg);
+        assert_eq!(p.per_class_conf(), Some(&pcc));
+        assert!(p.conf_inclusive() && p.multi_label() && p.refine_edges() && p.detailed_timing());
+    };
+    assert_restored(&predictor);
 
     // `Val` with `imgsz > 8192` passes `resolve_all_presets` but must be rejected upfront before mutating predictor.
     let huge_val = ProfileConfig {
@@ -352,16 +286,7 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
         ..Default::default()
     };
     assert!(profile_predictor(&mut predictor, None, &huge_val).is_err());
-    assert_eq!(
-        (
-            predictor.config(),
-            predictor.per_class_conf(),
-            predictor.detailed_timing(),
-            predictor.multi_label(),
-            predictor.refine_edges()
-        ),
-        (&initial_cfg, Some(&pcc), true, true, true)
-    );
+    assert_restored(&predictor);
 
     // Successful run with `head` override, `per_class_conf`, `refine_edges`, `max_nms`, and `detailed_timing = true` restores every field.
     pred_v2.set_per_class_conf(Some(pcc.clone())).unwrap();
@@ -415,21 +340,19 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
     let mut det_ml = Detector::from(fused_v1("n", 2, HeadMode::O2m, 19, false));
     det_ml.set_imgsz(32);
     let probe32 = synthetic_probe_image(32, 32);
-    let ml_edges_res = resolve_inference(
-        &det_ml.checkpoint_profile(),
-        Some(InferencePreset::Fast),
-        InferenceTask::Predict,
-        &PresetOverrides {
+    let resolve = |det: &Detector, preset, enabled| {
+        let ov = PresetOverrides {
             imgsz: Some(32),
             conf: Some(0.0),
             iou: Some(1.0),
             max_det: Some(100),
-            multi_label: Some(true),
-            refine_edges: Some(true),
+            multi_label: Some(enabled),
+            refine_edges: Some(enabled),
             ..Default::default()
-        },
-    )
-    .unwrap();
+        };
+        resolve_inference(&det.checkpoint_profile(), Some(preset), InferenceTask::Predict, &ov).unwrap()
+    };
+    let ml_edges_res = resolve(&det_ml, InferencePreset::Fast, true);
     let mut pred_ml = Predictor::from_resolved(det_ml, &ml_edges_res).unwrap();
     assert!(pred_ml.multi_label() && pred_ml.refine_edges());
     let pred_resolved = pred_ml.predict(&probe32).unwrap();
@@ -439,21 +362,7 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
     assert_eq!(det_bits(&batch_resolved[0].detections), det_bits(&pred_ref_edges.detections));
     let ml_count = pred_resolved.detections.len();
 
-    let sl_res = resolve_inference(
-        &pred_ml.detector().checkpoint_profile(),
-        Some(InferencePreset::Balanced),
-        InferenceTask::Predict,
-        &PresetOverrides {
-            imgsz: Some(32),
-            conf: Some(0.0),
-            iou: Some(1.0),
-            max_det: Some(100),
-            multi_label: Some(false),
-            refine_edges: Some(false),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let sl_res = resolve(pred_ml.detector(), InferencePreset::Balanced, false);
     pred_ml.apply_resolved(&sl_res).unwrap();
     assert!(!pred_ml.multi_label() && !pred_ml.refine_edges() && pred_ml.config().fusion == BoxFusion::Sebf);
     let sl_pred = pred_ml.predict(&probe32).unwrap();

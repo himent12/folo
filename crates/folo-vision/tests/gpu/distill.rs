@@ -318,7 +318,7 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
 
 #[test]
 fn gpu_dual_scale_vfm_p4_p5_f32_and_amp_v1_v2_parity() {
-    use folo_data::{Dataset, ImageFormat, Split};
+    use crate::common::{shapes_cfg, write_vfm_bank, yolo_data};
     use folo_nn::Module;
     use folo_vision::loss::{DistillAdapters, vfm_p4_cosine_loss, vfm_p5_cosine_loss};
 
@@ -338,114 +338,38 @@ fn gpu_dual_scale_vfm_p4_p5_f32_and_amp_v1_v2_parity() {
         Tensor::from_vec((0..b * 4).map(|i| if i % 3 == 0 { 0.0 } else { 1.0 }).collect(), [b, 1, 2, 2])
             .unwrap();
 
-    let ad_cpu = DistillAdapters::from_seed_with_vfm_scales(None, None, Some((c5, cv)), Some((c4, cv)), 902)
-        .unwrap()
-        .unwrap();
-    let mut ad_gpu =
-        DistillAdapters::from_seed_with_vfm_scales(None, None, Some((c5, cv)), Some((c4, cv)), 902)
-            .unwrap()
-            .unwrap();
-    ad_gpu.to_device(dev).unwrap();
-
-    let (p4c, p5c) = (p4_cpu.detach().requires_grad_(), p5_cpu.detach().requires_grad_());
-    let l_cpu = vfm_p5_cosine_loss(&p5c, ad_cpu.vfm_p5.as_ref().unwrap(), &t5_cpu, &m5_cpu, 1.0)
-        .unwrap()
-        .add(&vfm_p4_cosine_loss(&p4c, ad_cpu.vfm_p4.as_ref().unwrap(), &t4_cpu, &m4_cpu, 0.5).unwrap())
-        .unwrap();
-    let v_cpu = l_cpu.item::<f32>().unwrap();
-    let g_cpu = l_cpu.backward().unwrap();
-
-    let (p4g, p5g) =
-        (on_dev(&p4_cpu, dev).detach().requires_grad_(), on_dev(&p5_cpu, dev).detach().requires_grad_());
-    let l_gpu = vfm_p5_cosine_loss(
-        &p5g,
-        ad_gpu.vfm_p5.as_ref().unwrap(),
-        &on_dev(&t5_cpu, dev),
-        &on_dev(&m5_cpu, dev),
-        1.0,
-    )
-    .unwrap()
-    .add(
-        &vfm_p4_cosine_loss(
-            &p4g,
-            ad_gpu.vfm_p4.as_ref().unwrap(),
-            &on_dev(&t4_cpu, dev),
-            &on_dev(&m4_cpu, dev),
-            0.5,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let v_gpu = l_gpu.item::<f32>().unwrap();
-    let g_gpu = l_gpu.backward().unwrap();
+    let run = |device| {
+        let mut ad =
+            DistillAdapters::from_seed_with_vfm_scales(None, None, Some((c5, cv)), Some((c4, cv)), 902)
+                .unwrap()
+                .unwrap();
+        ad.to_device(device).unwrap();
+        let p4 = on_dev(&p4_cpu, device).detach().requires_grad_();
+        let p5 = on_dev(&p5_cpu, device).detach().requires_grad_();
+        let (a4, a5) = (ad.vfm_p4.as_ref().unwrap(), ad.vfm_p5.as_ref().unwrap());
+        let l5 =
+            vfm_p5_cosine_loss(&p5, a5, &on_dev(&t5_cpu, device), &on_dev(&m5_cpu, device), 1.0).unwrap();
+        let l4 =
+            vfm_p4_cosine_loss(&p4, a4, &on_dev(&t4_cpu, device), &on_dev(&m4_cpu, device), 0.5).unwrap();
+        let loss = l5.add(&l4).unwrap();
+        let value = loss.item::<f32>().unwrap();
+        let grads = loss.backward().unwrap();
+        (value, [&p4, &p5, &a4.weight].map(|t| f32s(grads.get(t).unwrap())))
+    };
+    let (v_cpu, cpu) = run(Device::Cpu);
+    let (v_gpu, gpu) = run(dev);
     assert!((v_gpu - v_cpu).abs() < 1e-4, "dual VFM GPU value mismatch: {v_gpu} vs {v_cpu}");
-    close_scale(
-        &f32s(g_gpu.get(&p4g).unwrap()),
-        &f32s(g_cpu.get(&p4c).unwrap()),
-        1e-4,
-        1e-3,
-        false,
-        "p4 grad",
-    );
-    close_scale(
-        &f32s(g_gpu.get(&p5g).unwrap()),
-        &f32s(g_cpu.get(&p5c).unwrap()),
-        1e-4,
-        1e-3,
-        false,
-        "p5 grad",
-    );
-    close_scale(
-        &f32s(g_gpu.get(&ad_gpu.vfm_p4.as_ref().unwrap().weight).unwrap()),
-        &f32s(g_cpu.get(&ad_cpu.vfm_p4.as_ref().unwrap().weight).unwrap()),
-        1e-4,
-        1e-3,
-        false,
-        "vfm_p4 weight grad",
-    );
+    for (i, name) in ["p4 grad", "p5 grad", "vfm_p4 weight grad"].into_iter().enumerate() {
+        close_scale(&gpu[i], &cpu[i], 1e-4, 1e-3, false, name);
+    }
 
     // 2. End-to-end GPU training for both `folo-n` (v1) and `folo2-n` (v2) in F32 and AMP (when TC available).
     let dir = TestDir::new("gpu-vfm-p4-p5");
-    let ds_dir = dir.join("ds");
-    folo_data::synthetic::write_yolo(
-        &crate::common::shapes_cfg(4, 2, 128, 51, &["circle", "square"]),
-        &ds_dir,
-        ImageFormat::Png,
-    )
-    .unwrap();
-    let loaded = folo_data::open(&ds_dir).unwrap();
-    let train_split = Arc::new(loaded.split(Split::Train).clone());
-    let val_split = Arc::new(loaded.split(Split::Val).clone());
-    let data = folo_vision::TrainData {
-        train: train_split.clone(),
-        val: val_split,
-        classes: loaded.classes.clone(),
-    };
-
-    let vfm_dir = dir.join("vfm");
-    std::fs::create_dir_all(&vfm_dir).unwrap();
-    let files: Vec<String> = (0..train_split.len())
-        .map(|i| train_split.image_path(i).unwrap().file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
-    let (gh, gw, ch) = (4usize, 4usize, 16usize);
-    let rec_bytes = 4 + gh * gw * ch;
-    let scale = 1.0f32 / 64.0;
-    let mut bin = Vec::with_capacity(files.len() * rec_bytes);
-    for (slot, _) in files.iter().enumerate() {
-        bin.extend_from_slice(&scale.to_le_bytes());
-        for i in 0..gh * gw * ch {
-            let v = (((slot + 1) * 11 + i * 17) % 101) as f32 / 100.0 - 0.5;
-            bin.push(((v / scale).round().clamp(-127.0, 127.0) as i8) as u8);
-        }
-    }
-    let meta = serde_json::json!({
-        "version": 1, "model": "dinov2-test", "license": "Apache-2.0",
-        "grid_h": gh, "grid_w": gw, "channels": ch, "dtype": "i8", "layout": "hwc",
-        "count": files.len(), "record_bytes": rec_bytes, "files": files,
+    let cfg = shapes_cfg(4, 2, 128, 51, &["circle", "square"]);
+    let (data, files) = yolo_data(&dir, cfg);
+    let vfm_spec = write_vfm_bank(&dir.join("vfm"), "dinov2-test", 16, &files, |slot, i| {
+        (((slot + 1) * 11 + i * 17) % 101) as f32 / 100.0 - 0.5
     });
-    std::fs::write(vfm_dir.join("meta.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
-    std::fs::write(vfm_dir.join("features.bin"), bin).unwrap();
-    let vfm_spec = vfm_dir.to_string_lossy().into_owned();
 
     let modes: &[bool] = if tc { &[false, true] } else { &[false] };
     for &amp in modes {

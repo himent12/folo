@@ -77,66 +77,42 @@ fn tiny_box_prior_matches_letterboxed_targets_in_all_box_heads_and_ema() {
 #[test]
 fn wsd_onecycle_and_cosine_restarts_build_and_resume_bit_exact() {
     let data = synthetic_data(6, &["circle", "square"], 23, 0.34);
-    type SchedCheck = fn(&folo_nn::SchedContract);
-    let cases: [(&str, TrainConfig, SchedCheck); 3] = [
-        (
-            "train-wsd-resume",
-            TrainConfig {
-                epochs: 2,
-                lr_schedule: LrScheduleKind::Wsd,
-                wsd_decay_fraction: 0.25,
-                wsd_tail: WsdTailKind::Sqrt,
-                warmup_epochs: 0.5,
-                ..small_cfg(OptimizerChoice::Musgd)
-            },
-            |c| {
-                assert_eq!(
+    use LrScheduleKind::{CosineRestarts, OneCycle, Wsd};
+    use OptimizerChoice::{Adamw, Musgd, Sgd};
+    for (tag, kind, optimizer, warmup_epochs) in [
+        ("train-wsd-resume", Wsd, Musgd, 0.5),
+        ("train-onecycle-resume", OneCycle, Sgd, 3.0),
+        ("train-sgdr-resume", CosineRestarts, Adamw, 0.0),
+    ] {
+        let mut cfg = TrainConfig { lr_schedule: kind, warmup_epochs, ..small_cfg(optimizer) };
+        match kind {
+            Wsd => {
+                cfg.wsd_decay_fraction = 0.25;
+                cfg.wsd_tail = WsdTailKind::Sqrt;
+            }
+            CosineRestarts => cfg.restarts_cycles = 2,
+            _ => {}
+        }
+        let check = |t: &Trainer| {
+            let c = t.schedule().contract();
+            match kind {
+                Wsd => assert_eq!(
                     (c.kind, c.decay_fraction, c.wsd_tail),
                     (DecayKind::Wsd, Some(0.25), Some(WsdTail::Sqrt))
-                )
-            },
-        ),
-        (
-            "train-onecycle-resume",
-            TrainConfig {
-                epochs: 2,
-                lr_schedule: LrScheduleKind::OneCycle,
-                warmup_epochs: 3.0,
-                ..small_cfg(OptimizerChoice::Sgd)
-            },
-            |c| {
-                assert_eq!(
-                    (c.kind, c.warmup_iters, c.one_cycle_pct_start, c.one_cycle_div_factor),
-                    (
-                        DecayKind::OneCycle,
-                        0,
-                        Some(folo_nn::DEFAULT_ONE_CYCLE_PCT_START),
-                        Some(folo_nn::DEFAULT_ONE_CYCLE_DIV_FACTOR),
-                    )
-                );
-            },
-        ),
-        (
-            "train-sgdr-resume",
-            TrainConfig {
-                epochs: 2,
-                lr_schedule: LrScheduleKind::CosineRestarts,
-                restarts_cycles: 2,
-                warmup_epochs: 0.0,
-                ..small_cfg(OptimizerChoice::Adamw)
-            },
-            |c| {
-                assert!(
-                    c.kind == DecayKind::CosineRestarts
-                        && c.restart_mult == Some(1)
-                        && c.restart_period.unwrap() >= 1
-                )
-            },
-        ),
-    ];
-    for (tag, cfg, check) in cases {
-        let res = assert_bit_exact_resume(cfg, data.clone(), tag, |mid| check(mid.schedule().contract()));
-        check(res.schedule().contract());
+                ),
+                OneCycle => {
+                    assert_eq!((c.kind, c.warmup_iters), (DecayKind::OneCycle, 0));
+                    assert_eq!(c.one_cycle_pct_start, Some(folo_nn::DEFAULT_ONE_CYCLE_PCT_START));
+                    assert_eq!(c.one_cycle_div_factor, Some(folo_nn::DEFAULT_ONE_CYCLE_DIV_FACTOR));
+                }
+                CosineRestarts => {
+                    assert_eq!((c.kind, c.restart_mult), (DecayKind::CosineRestarts, Some(1)));
+                    assert!(c.restart_period.unwrap() >= 1);
+                }
+                _ => unreachable!(),
+            }
+        };
+        check(&assert_bit_exact_resume(cfg, data.clone(), tag, check));
     }
 }
 
@@ -256,10 +232,7 @@ fn transfer_load_ema_and_bias_lr_cap_warm_start() {
     assert_eq!(rep.source, folo_nn::io::Source::Ema);
 }
 
-#[test]
-fn ema_bn_recalibrate_updates_stats_preserves_weights_and_guards_nonfinite() {
-    let data = synthetic_data(6, &["circle", "square"], 53, 0.34);
-
+fn check_recalibration(data: &TrainData, freeze_backbone: bool) {
     for is_v2 in [false, true] {
         let mc = if is_v2 { ModelConfig::new_v2("n", 2).unwrap() } else { ModelConfig::new("n", 2).unwrap() };
         let mut det = crate::model::Detector::new(&mc).unwrap();
@@ -267,28 +240,59 @@ fn ema_bn_recalibrate_updates_stats_preserves_weights_and_guards_nonfinite() {
         det.set_imgsz(64);
         det.eval();
 
-        // Poison BN running stats with distinctive sentinel values so any update is unmistakable.
+        // Give frozen and recalibrated layers distinct sentinel statistics.
+        let frozen = |name: &str| freeze_backbone && name.starts_with("backbone.");
+        let (mut total, mut skipped) = (0, 0);
         {
             let _g = folo_core::no_grad();
-            det.for_each_module(&mut |_, m| {
+            det.for_each_module(&mut |name, m| {
                 if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
-                    folo_nn::init::constant_(&bn.running_mean, 99.0).unwrap();
-                    folo_nn::init::constant_(&bn.running_var, 77.0).unwrap();
+                    total += 1;
+                    let (mean, var) = if frozen(name) {
+                        skipped += 1;
+                        (1.25, 2.5)
+                    } else {
+                        (99.0, 77.0)
+                    };
+                    folo_nn::init::constant_(&bn.running_mean, mean).unwrap();
+                    folo_nn::init::constant_(&bn.running_var, var).unwrap();
                 }
             });
         }
         let params_before = detector_param_bytes(&det);
-        let report = recalibrate_bn_stats(&det, data.train.clone(), 64, 2, 0, 123, 2).unwrap();
+        let report = if freeze_backbone {
+            assert!(skipped > 0 && total > skipped);
+            let before = bn_running_bytes(&det, "backbone.");
+            let report = super::super::bn_recal::recalibrate_bn_stats_with_options(
+                &det,
+                data.train.clone(),
+                super::super::bn_recal::BnRecalOptions {
+                    imgsz: 64,
+                    batch_size: 2,
+                    workers: 0,
+                    seed: 123,
+                    max_batches: 2,
+                    freeze_backbone: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(report.layers, total - skipped);
+            assert_eq!(bn_running_bytes(&det, "backbone."), before, "frozen backbone BN stats changed");
+            report
+        } else {
+            recalibrate_bn_stats(&det, data.train.clone(), 64, 2, 0, 123, 2).unwrap()
+        };
         assert!(
             report.layers > 0 && report.batches == 2 && report.images == 4 && !report.restored_on_nonfinite
         );
         assert!(!det.is_training(), "recalibrate_bn_stats must restore eval mode");
         assert_eq!(detector_param_bytes(&det), params_before, "weights/gamma/beta must stay untouched");
         assert!(RunningStats::all_finite(&det).unwrap());
-
         // Every BN running_mean and running_var must have moved away from the sentinel (99, 77) and stay >= 0.
         det.for_each_module(&mut |name, m| {
-            if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
+            if !frozen(name)
+                && let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>()
+            {
                 let rm = bn.running_mean.to_vec::<f32>().unwrap();
                 let rv = bn.running_var.to_vec::<f32>().unwrap();
                 assert!(rm.iter().all(|v| v.is_finite()) && rv.iter().all(|v| v.is_finite() && *v >= 0.0));
@@ -299,9 +303,11 @@ fn ema_bn_recalibrate_updates_stats_preserves_weights_and_guards_nonfinite() {
                 );
             }
         });
-
+        if freeze_backbone {
+            continue;
+        }
         // Non-finite guard: corrupt a conv weight with NaN and verify snapshot rollback preserves finite BN stats.
-        let before_nan = snap_bytes(&det, "");
+        let before_nan = bn_running_bytes(&det, "");
         let first_conv_weight = det
             .named_parameters()
             .into_iter()
@@ -316,14 +322,15 @@ fn ema_bn_recalibrate_updates_stats_preserves_weights_and_guards_nonfinite() {
         assert!(
             nan_rep.restored_on_nonfinite && !det.is_training() && RunningStats::all_finite(&det).unwrap()
         );
-        let after_nan: std::collections::HashMap<_, _> = snap_bytes(&det, "").into_iter().collect();
-        for (name, bytes) in before_nan {
-            if name.ends_with(".running_mean") || name.ends_with(".running_var") {
-                assert_eq!(after_nan[&name], bytes, "BN buffer {name} was not restored");
-            }
-        }
+        assert_eq!(bn_running_bytes(&det, ""), before_nan, "BN buffers were not restored");
     }
+}
 
+#[test]
+fn ema_bn_recalibrate_updates_stats_preserves_weights_and_guards_nonfinite() {
+    let data = synthetic_data(6, &["circle", "square"], 53, 0.34);
+
+    check_recalibration(&data, false);
     // End-to-end Trainer run with `ema_bn_recalibrate_batches = 2` is finite and bit-exact on resume.
     let cfg = TrainConfig { epochs: 2, ema_bn_recalibrate_batches: 2, ..small_cfg(OptimizerChoice::Musgd) };
     let res = assert_bit_exact_resume(cfg, data, "train-bn-recal-resume", |_| {});
@@ -350,19 +357,62 @@ fn bn_running_bytes(det: &crate::model::Detector, prefix: &str) -> Vec<(String, 
         .collect()
 }
 
+fn train_recalibrated(mut cfg: TrainConfig, data: TrainData) -> (Trainer, LogBuffer) {
+    cfg.ema_bn_recalibrate_batches = 2;
+    let epochs = cfg.epochs;
+    let (logs, sink) = collect_log_sink();
+    let mut t = Trainer::new(cfg, data, TrainOptions { events: Some(sink), ..Default::default() }).unwrap();
+    assert_eq!(t.run().unwrap().epochs_completed, epochs);
+    (t, logs)
+}
+
+fn compare_recalibration(cfg: TrainConfig, data: &TrainData) -> (Trainer, Trainer, LogBuffer) {
+    let mut baseline = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
+    assert_eq!(baseline.run().unwrap().epochs_completed, cfg.epochs);
+    let (recal, logs) = train_recalibrated(cfg, data.clone());
+    assert_eq!(
+        snap_bytes(recal.detector(), ""),
+        snap_bytes(baseline.detector(), ""),
+        "recalibration changed live tensors"
+    );
+    (baseline, recal, logs)
+}
+
+fn closed_mosaic(epochs: u32, freeze: bool) -> TrainConfig {
+    TrainConfig {
+        epochs,
+        bn_freeze_close_mosaic: freeze,
+        augment: folo_data::AugmentConfig {
+            mosaic: 1.0,
+            close_mosaic: epochs / 2,
+            ..folo_data::AugmentConfig::none()
+        },
+        ..small_cfg(OptimizerChoice::Musgd)
+    }
+}
+
+fn assert_skipped(logs: LogBuffer, epochs: impl IntoIterator<Item = u32>) {
+    let msgs = logs.lock().unwrap();
+    for ep in epochs {
+        let expected = format!(
+            "epoch {ep}: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics"
+        );
+        assert!(
+            msgs.iter().any(|(lvl, m)| *lvl == folo_api::LogLevel::Info && m == &expected),
+            "missing expected skip log for epoch {ep}; logs: {msgs:?}"
+        );
+    }
+    assert!(
+        !msgs.iter().any(|(_, m)| m.contains("recalibrated")),
+        "recalibration must not run on closed-mosaic epochs when bn_freeze_close_mosaic=true; logs: {msgs:?}"
+    );
+}
 #[test]
 fn bn_freeze_close_mosaic_skips_ema_bn_recalibrate_and_keeps_stats_aligned() {
     let data = synthetic_data(6, &["circle", "square"], 59, 0.34);
-    let mut base = small_cfg(OptimizerChoice::Musgd);
-    base.epochs = 4;
-    base.bn_freeze_close_mosaic = true;
-    base.augment =
-        folo_data::AugmentConfig { mosaic: 1.0, close_mosaic: 2, ..folo_data::AugmentConfig::none() };
-
-    let mut cfg_recal = base.clone();
-    cfg_recal.ema_bn_recalibrate_batches = 2;
-    // Backward-compatible: configs setting both flags remain valid.
-    cfg_recal.validate().unwrap();
+    let base = closed_mosaic(4, true);
+    // Both flags together remain valid.
+    TrainConfig { ema_bn_recalibrate_batches: 2, ..base.clone() }.validate().unwrap();
 
     // Verify live BN running stats actually freeze at end of epoch 2 (before mosaic closes at epoch 3).
     let dir = TestDir::new("bn-freeze-recal-mid");
@@ -379,54 +429,28 @@ fn bn_freeze_close_mosaic_skips_ema_bn_recalibrate_and_keeps_stats_aligned() {
     assert_eq!(mid.run().unwrap().epochs_completed, 2);
     let frozen_live_bn = bn_running_bytes(mid.detector(), "");
 
-    let mut baseline = Trainer::new(base, data.clone(), TrainOptions::default()).unwrap();
-    assert_eq!(baseline.run().unwrap().epochs_completed, 4);
+    let (baseline, guarded, logs) = compare_recalibration(base, &data);
     assert_eq!(
         bn_running_bytes(baseline.detector(), ""),
         frozen_live_bn,
         "live BN running stats must stay frozen during closed-mosaic epochs 3..=4"
     );
 
-    let (logs, sink) = collect_log_sink();
-    let mut guarded =
-        Trainer::new(cfg_recal, data.clone(), TrainOptions { events: Some(sink), ..TrainOptions::default() })
-            .unwrap();
-    assert_eq!(guarded.run().unwrap().epochs_completed, 4);
-
     // Neither `mosaic_just_closed` (epoch 3) nor final epoch (epoch 4) may overwrite EMA BN stats.
-    assert_eq!(snap_bytes(guarded.detector(), ""), snap_bytes(baseline.detector(), ""));
     assert_eq!(
         snap_bytes(guarded.ema_detector().unwrap(), ""),
         snap_bytes(baseline.ema_detector().unwrap(), ""),
         "EMA weights and BN stats must stay bit-exact identical to recal=0 when bn_freeze_close_mosaic freezes BN"
     );
 
-    let msgs = logs.lock().unwrap();
-    for ep in [3, 4] {
-        let expected = format!(
-            "epoch {ep}: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics"
-        );
-        assert!(
-            msgs.iter().any(|(lvl, m)| *lvl == folo_api::LogLevel::Info && m == &expected),
-            "missing expected skip log for epoch {ep}; logs: {msgs:?}"
-        );
-    }
-    assert!(
-        !msgs.iter().any(|(_, m)| m.contains("recalibrated")),
-        "recalibration must not run on closed-mosaic epochs when bn_freeze_close_mosaic=true; logs: {msgs:?}"
-    );
+    assert_skipped(logs, 3..=4);
 
     // When mosaic is never closed (`mosaic = 0.0`), `bn_freeze_close_mosaic` does not freeze BNs, so
     // final-epoch EMA BN recalibration must still run normally.
     let mut no_mosaic = small_cfg(OptimizerChoice::Musgd);
     no_mosaic.epochs = 1;
     no_mosaic.bn_freeze_close_mosaic = true;
-    no_mosaic.ema_bn_recalibrate_batches = 2;
-    let (nm_logs, nm_sink) = collect_log_sink();
-    let mut nm_tr =
-        Trainer::new(no_mosaic, data, TrainOptions { events: Some(nm_sink), ..TrainOptions::default() })
-            .unwrap();
-    assert_eq!(nm_tr.run().unwrap().epochs_completed, 1);
+    let (_, nm_logs) = train_recalibrated(no_mosaic, data);
     let nm_msgs = nm_logs.lock().unwrap();
     assert!(
         nm_msgs
@@ -440,28 +464,7 @@ fn bn_freeze_close_mosaic_skips_ema_bn_recalibrate_and_keeps_stats_aligned() {
 #[test]
 fn ema_bn_recalibrate_runs_when_bn_freeze_close_mosaic_is_false() {
     let data = synthetic_data(6, &["circle", "square"], 61, 0.34);
-    let mut base = small_cfg(OptimizerChoice::Musgd);
-    base.epochs = 4;
-    base.bn_freeze_close_mosaic = false;
-    base.augment =
-        folo_data::AugmentConfig { mosaic: 1.0, close_mosaic: 2, ..folo_data::AugmentConfig::none() };
-
-    let mut baseline = Trainer::new(base.clone(), data.clone(), TrainOptions::default()).unwrap();
-    assert_eq!(baseline.run().unwrap().epochs_completed, 4);
-
-    let mut cfg_recal = base;
-    cfg_recal.ema_bn_recalibrate_batches = 2;
-    let (logs, sink) = collect_log_sink();
-    let mut recal =
-        Trainer::new(cfg_recal, data, TrainOptions { events: Some(sink), ..TrainOptions::default() })
-            .unwrap();
-    assert_eq!(recal.run().unwrap().epochs_completed, 4);
-
-    assert_eq!(
-        snap_bytes(recal.detector(), ""),
-        snap_bytes(baseline.detector(), ""),
-        "EMA BN recalibration must not modify live model tensors"
-    );
+    let (baseline, recal, logs) = compare_recalibration(closed_mosaic(4, false), &data);
     assert_ne!(
         bn_running_bytes(recal.ema_detector().unwrap(), ""),
         bn_running_bytes(baseline.ema_detector().unwrap(), ""),
@@ -489,103 +492,27 @@ fn ema_bn_recalibrate_preserves_frozen_backbone_during_freeze_backbone_epochs() 
 
     // 1. Direct scoped recalibration keeps `backbone.*` BN stats bit-exact while updating neck/head BNs
     //    on both FOLO v1 and FOLO v2.
-    for is_v2 in [false, true] {
-        let mc = if is_v2 { ModelConfig::new_v2("n", 2).unwrap() } else { ModelConfig::new("n", 2).unwrap() };
-        let mut det = crate::model::Detector::new(&mc).unwrap();
-        det.set_classes(data.classes.clone()).unwrap();
-        det.set_imgsz(64);
-        det.eval();
-
-        let (mut total_bn, mut bb_bn) = (0usize, 0usize);
-        {
-            let _g = folo_core::no_grad();
-            det.for_each_module(&mut |name, m| {
-                if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
-                    total_bn += 1;
-                    if name.starts_with("backbone.") {
-                        bb_bn += 1;
-                        folo_nn::init::constant_(&bn.running_mean, 1.25).unwrap();
-                        folo_nn::init::constant_(&bn.running_var, 2.5).unwrap();
-                    } else {
-                        folo_nn::init::constant_(&bn.running_mean, 99.0).unwrap();
-                        folo_nn::init::constant_(&bn.running_var, 77.0).unwrap();
-                    }
-                }
-            });
-        }
-        assert!(bb_bn > 0 && total_bn > bb_bn);
-        let params_before = detector_param_bytes(&det);
-        let bb_bn_before = bn_running_bytes(&det, "backbone.");
-
-        let report = super::super::bn_recal::recalibrate_bn_stats_with_options(
-            &det,
-            data.train.clone(),
-            super::super::bn_recal::BnRecalOptions {
-                imgsz: 64,
-                batch_size: 2,
-                workers: 0,
-                seed: 123,
-                max_batches: 2,
-                freeze_backbone: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(report.layers, total_bn - bb_bn);
-        assert!(report.batches == 2 && report.images == 4 && !report.restored_on_nonfinite);
-        assert!(!det.is_training(), "scoped recalibration must restore eval mode");
-        assert_eq!(detector_param_bytes(&det), params_before);
-        assert_eq!(
-            bn_running_bytes(&det, "backbone."),
-            bb_bn_before,
-            "frozen backbone BN running stats must remain bit-exact untouched"
-        );
-        det.for_each_module(&mut |name, m| {
-            if !name.starts_with("backbone.")
-                && let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>()
-            {
-                let rm = bn.running_mean.to_vec::<f32>().unwrap();
-                let rv = bn.running_var.to_vec::<f32>().unwrap();
-                assert!(rm.iter().all(|v| v.is_finite()) && rv.iter().all(|v| v.is_finite() && *v >= 0.0));
-                assert!(
-                    rm.iter().any(|&v| (v - 99.0).abs() > 1e-2)
-                        && rv.iter().any(|&v| (v - 77.0).abs() > 1e-2),
-                    "non-backbone BN layer {name} did not update"
-                );
-            }
-        });
-    }
+    check_recalibration(&data, true);
 
     // 2. End-to-end Trainer with `freeze_backbone_epochs = 1` on a 1-epoch run: backbone EMA BN stats
     //    stay bit-exact while non-backbone EMA BN stats recalibrate cleanly.
     let mut cfg_base = small_cfg(OptimizerChoice::Musgd);
     cfg_base.epochs = 1;
     cfg_base.freeze_backbone_epochs = 1;
-    let mut tr_base = Trainer::new(cfg_base.clone(), data.clone(), TrainOptions::default()).unwrap();
-    assert_eq!(tr_base.run().unwrap().epochs_completed, 1);
-
-    let mut cfg_recal = cfg_base;
-    cfg_recal.ema_bn_recalibrate_batches = 2;
-    let (logs, sink) = collect_log_sink();
-    let mut tr_recal =
-        Trainer::new(cfg_recal, data.clone(), TrainOptions { events: Some(sink), ..TrainOptions::default() })
-            .unwrap();
-    assert_eq!(tr_recal.run().unwrap().epochs_completed, 1);
+    let (tr_base, tr_recal, logs) = compare_recalibration(cfg_base, &data);
 
     assert_eq!(
         snap_bytes(tr_recal.ema_detector().unwrap(), "backbone."),
         snap_bytes(tr_base.ema_detector().unwrap(), "backbone."),
         "EMA backbone weights and BN stats must stay untouched during freeze_backbone_epochs"
     );
-    assert_ne!(
-        bn_running_bytes(tr_recal.ema_detector().unwrap(), "neck."),
-        bn_running_bytes(tr_base.ema_detector().unwrap(), "neck."),
-        "neck EMA BN stats should still recalibrate during freeze_backbone_epochs"
-    );
-    assert_ne!(
-        bn_running_bytes(tr_recal.ema_detector().unwrap(), "head."),
-        bn_running_bytes(tr_base.ema_detector().unwrap(), "head."),
-        "head EMA BN stats should still recalibrate during freeze_backbone_epochs"
-    );
+    for prefix in ["neck.", "head."] {
+        assert_ne!(
+            bn_running_bytes(tr_recal.ema_detector().unwrap(), prefix),
+            bn_running_bytes(tr_base.ema_detector().unwrap(), prefix),
+            "{prefix} EMA BN stats should recalibrate during freeze_backbone_epochs"
+        );
+    }
     let msgs = logs.lock().unwrap();
     assert!(
         msgs.iter().any(|(lvl, m)| {
@@ -598,35 +525,13 @@ fn ema_bn_recalibrate_preserves_frozen_backbone_during_freeze_backbone_epochs() 
 
     // 3. When both `bn_freeze_close_mosaic` and `freeze_backbone_epochs` are active on a closed-mosaic
     //    epoch, full-model BN freeze takes precedence and skips recalibration completely.
-    let mut both_base = small_cfg(OptimizerChoice::Musgd);
-    both_base.epochs = 2;
-    both_base.freeze_backbone_epochs = 2;
-    both_base.bn_freeze_close_mosaic = true;
-    both_base.augment =
-        folo_data::AugmentConfig { mosaic: 1.0, close_mosaic: 1, ..folo_data::AugmentConfig::none() };
-    let mut both_recal = both_base.clone();
-    both_recal.ema_bn_recalibrate_batches = 2;
-
-    let mut t_both_base = Trainer::new(both_base, data.clone(), TrainOptions::default()).unwrap();
-    assert_eq!(t_both_base.run().unwrap().epochs_completed, 2);
-    let (both_logs, both_sink) = collect_log_sink();
-    let mut t_both_recal =
-        Trainer::new(both_recal, data, TrainOptions { events: Some(both_sink), ..TrainOptions::default() })
-            .unwrap();
-    assert_eq!(t_both_recal.run().unwrap().epochs_completed, 2);
+    let cfg = TrainConfig { freeze_backbone_epochs: 2, ..closed_mosaic(2, true) };
+    let (t_both_base, t_both_recal, both_logs) = compare_recalibration(cfg, &data);
     assert_eq!(
         snap_bytes(t_both_recal.ema_detector().unwrap(), ""),
         snap_bytes(t_both_base.ema_detector().unwrap(), ""),
     );
-    let bmsgs = both_logs.lock().unwrap();
-    assert!(
-        bmsgs.iter().any(|(lvl, m)| {
-            *lvl == folo_api::LogLevel::Info
-                && m == "epoch 2: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics"
-        }),
-        "expected bn_freeze_close_mosaic skip log; logs: {bmsgs:?}"
-    );
-    assert!(!bmsgs.iter().any(|(_, m)| m.contains("recalibrated")));
+    assert_skipped(both_logs, [2]);
 }
 
 #[test]

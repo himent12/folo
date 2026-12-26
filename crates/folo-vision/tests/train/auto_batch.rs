@@ -76,56 +76,39 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
     assert!(d_o2o.fixed_bytes > d_o2m.fixed_bytes && d_o2m.per_sample_bytes > f32_fp.per_sample_bytes);
 
     // CWD distillation adds adapter fixed bytes and pyramid/F32 working memory, and propagates from TrainConfig.
-    let no_cwd = estimate_training_footprint(&req_with("folo2-n", |r| {
+    let mut teacher = req_with("folo2-n", |r| {
         r.teacher_arch = Some("folo2-l".into());
         r.amp = true;
-    }))
-    .unwrap();
-    let with_cwd = estimate_training_footprint(&req_with("folo2-n", |r| {
-        r.teacher_arch = Some("folo2-l".into());
-        r.amp = true;
-        r.distill_cwd = true;
-    }))
-    .unwrap();
+    });
+    let no_cwd = estimate_training_footprint(&teacher).unwrap();
+    teacher.distill_cwd = true;
+    let with_cwd = estimate_training_footprint(&teacher).unwrap();
     assert!(
         with_cwd.fixed_bytes > no_cwd.fixed_bytes
             && with_cwd.per_sample_bytes > no_cwd.per_sample_bytes
             && with_cwd.max_single_tensor_per_sample >= no_cwd.max_single_tensor_per_sample
     );
-    let mut cwd_tcfg = TrainConfig::for_arch("folo2-n");
-    let mut cwd_d = DistillConfig::new("t.folo");
-    cwd_d.cwd_gain = 1.0;
-    cwd_tcfg.distill = Some(cwd_d);
-    assert!(
-        AutoBatchRequest::from_train_config(&cwd_tcfg, 80, 1000, Some("folo2-l".into()), None, None)
-            .unwrap()
-            .distill_cwd
-    );
-    cwd_tcfg.distill.as_mut().unwrap().cwd_gain = 0.0;
-    assert!(
-        !AutoBatchRequest::from_train_config(&cwd_tcfg, 80, 1000, Some("folo2-l".into()), None, None)
-            .unwrap()
-            .distill_cwd
-    );
+    for (gain, expected) in [(1.0, true), (0.0, false)] {
+        let distill = DistillConfig { cwd_gain: gain, ..DistillConfig::new("t.folo") };
+        let cfg = TrainConfig { distill: Some(distill), ..TrainConfig::for_arch("folo2-n") };
+        let req =
+            AutoBatchRequest::from_train_config(&cfg, 80, 1000, Some("folo2-l".into()), None, None).unwrap();
+        assert_eq!(req.distill_cwd, expected, "cwd_gain={gain}");
+    }
 
     // Standalone VFM P5 and dual-scale P4+P5 distillation add adapter fixed bytes & working memory without a teacher.
-    let no_vfm = estimate_training_footprint(&req_with("folo2-l", |r| r.amp = true)).unwrap();
-    let with_vfm = estimate_training_footprint(&req_with("folo2-l", |r| {
-        r.amp = true;
-        r.distill_vfm_channels = Some(384);
-    }))
-    .unwrap();
-    let with_vfm_p4 = estimate_training_footprint(&req_with("folo2-l", |r| {
-        r.amp = true;
-        r.distill_vfm_p4_channels = Some(384);
-    }))
-    .unwrap();
-    let with_vfm_dual = estimate_training_footprint(&req_with("folo2-l", |r| {
-        r.amp = true;
-        r.distill_vfm_channels = Some(384);
-        r.distill_vfm_p4_channels = Some(384);
-    }))
-    .unwrap();
+    let vfm = |p5, p4| {
+        let req = req_with("folo2-l", |r| {
+            r.amp = true;
+            r.distill_vfm_channels = p5;
+            r.distill_vfm_p4_channels = p4;
+        });
+        estimate_training_footprint(&req).unwrap()
+    };
+    let no_vfm = vfm(None, None);
+    let with_vfm = vfm(Some(384), None);
+    let with_vfm_p4 = vfm(None, Some(384));
+    let with_vfm_dual = vfm(Some(384), Some(384));
     assert!(with_vfm.fixed_bytes > no_vfm.fixed_bytes && with_vfm.per_sample_bytes > no_vfm.per_sample_bytes);
     assert!(
         with_vfm_p4.fixed_bytes > no_vfm.fixed_bytes
@@ -290,17 +273,10 @@ fn cpu_and_gpu_auto_batch_probe_and_trainer_resume_e2e() {
     assert!(plan.fits && plan.chosen_batch >= 1 && plan.per_sample_bytes > 0);
 
     let gpu_cfg = auto_train_cfg(&dev.to_string());
-    assert!(
-        Trainer::new(
-            TrainConfig { distill: Some(DistillConfig::new("nonexistent-teacher.folo")), ..gpu_cfg.clone() },
-            tiny_data(),
-            TrainOptions::default()
-        )
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("distill.teacher")
-    );
+    let missing =
+        TrainConfig { distill: Some(DistillConfig::new("nonexistent-teacher.folo")), ..gpu_cfg.clone() };
+    let err = Trainer::new(missing, tiny_data(), TrainOptions::default()).err().expect("missing teacher");
+    assert!(err.to_string().contains("distill.teacher"), "{err}");
     let gdir = TestDir::new("auto-batch-gpu");
     let mut gtr = Trainer::new(
         gpu_cfg,

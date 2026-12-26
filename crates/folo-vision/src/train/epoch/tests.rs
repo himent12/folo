@@ -81,12 +81,10 @@ fn write_yolo_and_vfm_fixture(dir: &Path, imgsz: u32) -> (TrainData, String) {
     (data, vfm_dir.to_string_lossy().into_owned())
 }
 
-fn make_teacher_v2_iou(path: &Path) {
-    let mut tcfg = FoloV2Config::new("n", 2).unwrap();
-    tcfg.iou_head = true;
-    tcfg.fdr_loops = 1;
-    let mut m = FoloV2Model::with_rng(tcfg, &mut Rng::seed(99)).unwrap();
-    m.set_classes(vec!["circle".into(), "square".into()]).unwrap();
+fn make_teacher(path: &Path, scale: &str, classes: Vec<String>, seed: u64) {
+    let cfg = FoloV2Config::new(scale, classes.len()).unwrap().with_iou_head(true).with_fdr_loops(1);
+    let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
+    m.set_classes(classes).unwrap();
     m.save(path).unwrap();
 }
 
@@ -148,92 +146,115 @@ fn all_trainable_params(t: &Trainer) -> Vec<(String, Tensor)> {
     ps
 }
 
-fn run_one_mode(
-    trainer: &Trainer,
-    ctx: &folo_gpu::GpuContext,
-    x: &Tensor,
-    targets: &[ImageTargets],
-    vfm_p5_tm: &(Tensor, Tensor),
-    vfm_p4_tm: &(Tensor, Tensor),
-    pipelined: bool,
-) -> (super::step::StepOutcome, u64) {
-    trainer.model.train();
-    if let Some(aux) = &trainer.aux_head {
-        aux.train();
-    }
-    let mut snapshot = RunningStats::capture_training(&trainer.model).unwrap();
-    if let Some(aux) = &trainer.aux_head {
-        snapshot.extend_training(aux).unwrap();
-    }
-    let loss_cfg = trainer.epoch_loss_cfg(0);
-    let o2o_cfg = loss_cfg.o2o_branch(trainer.cfg.o2o_keeps_tal);
-    let need_kd_asg = trainer.teacher.is_some()
-        && trainer.cfg.distill.as_ref().is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
-    let teacher_batch = trainer.teacher.as_ref().map(|t| t.batch(x).unwrap());
-    let v2 = trainer.model.as_v2().unwrap();
-    let aux_head = trainer.aux_head.as_ref().unwrap();
-    let (v2_out, s_pyr, vp, cross_in, aux_raw) = {
-        let _amp = trainer.scaler.is_some().then(folo_core::autocast);
-        let taps = v2.forward_training_taps(x, true).unwrap();
-        let aux_raw = aux_head
-            .forward([&taps.backbone_taps[0], &taps.backbone_taps[1], &taps.backbone_taps[2]])
-            .unwrap();
-        let cross_in = match (taps.cross_features, &trainer.distill_adapters) {
-            (Some(cf), Some(ad)) if ad.has_cross_kd() => Some(ad.project_cross_features(&cf).unwrap()),
-            (cf, _) => cf,
-        };
-        let s_pyr =
-            Some(trainer.distill_adapters.as_ref().unwrap().project_pyramid(&taps.neck_pyramid).unwrap());
-        let vp =
-            project_vfm_scales(trainer.distill_adapters.as_ref(), &taps.neck_pyramid, true, true).unwrap();
-        (taps.output, s_pyr, vp, cross_in, aux_raw)
-    };
-    let cross_out = trainer.teacher.as_ref().zip(cross_in).map(|(t, ci)| t.cross_forward(&ci).unwrap());
-    let det_out = DetectorOutput::from_v2(v2_out);
-    let (box_raw, cls_raw) = (
-        det_out.head.box_raw.to_dtype(DType::F32).unwrap(),
-        det_out.head.cls_raw.to_dtype(DType::F32).unwrap(),
-    );
-    let aux_head_out =
-        Some((aux_raw.0.to_dtype(DType::F32).unwrap(), aux_raw.1.to_dtype(DType::F32).unwrap()));
-    let inp = StepInputs {
-        e: 0,
-        n: 2,
-        box_raw,
-        cls_raw,
-        iou_raw: det_out.iou_raw,
-        aux_box_raw: det_out.aux_box_raw,
-        aux_head_out,
-        out: det_out.head,
-        targets,
-        loss_cfg: &loss_cfg,
-        o2o_cfg: &o2o_cfg,
-        snapshot: &snapshot,
-    };
-    let vfm_inputs = VfmStepInputs::zip(
-        vp,
-        VfmBatchTargets {
-            p5: Some((vfm_p5_tm.0.clone(), vfm_p5_tm.1.clone())),
-            p4: Some((vfm_p4_tm.0.clone(), vfm_p4_tm.1.clone())),
-        },
-    );
+struct StepBatch<'a> {
+    x: &'a Tensor,
+    targets: &'a [ImageTargets],
+    p5: &'a (Tensor, Tensor),
+    p4: &'a (Tensor, Tensor),
+}
 
-    ctx.sync().unwrap();
-    let ws0 = ctx.work_stats();
-    let out = if pipelined {
-        trainer
-            .run_pipelined_step(ctx, inp, teacher_batch, s_pyr, vfm_inputs, cross_out, need_kd_asg)
-            .unwrap()
-    } else {
-        trainer
-            .run_standard_step(Some(ctx), inp, teacher_batch, s_pyr, vfm_inputs, cross_out, need_kd_asg)
-            .unwrap()
-    };
-    let ws1 = ctx.work_stats();
-    let waits = (ws1.spin_waits + ws1.blocked_waits) - (ws0.spin_waits + ws0.blocked_waits);
-    // Restore BN snapshot so back-to-back runs see identical state.
-    snapshot.restore().unwrap();
-    (out, waits)
+// Capture training state before either timing window. The benchmark includes
+// the forward pass, while parity only counts waits inside the step itself.
+struct StepFixture<'a> {
+    trainer: &'a Trainer,
+    ctx: &'a folo_gpu::GpuContext,
+    snapshot: RunningStats,
+    loss_cfg: LossConfig,
+    o2o_cfg: LossConfig,
+}
+
+impl<'a> StepFixture<'a> {
+    fn new(trainer: &'a Trainer, ctx: &'a folo_gpu::GpuContext, keeps_tal: bool) -> Self {
+        trainer.model.train();
+        let aux = trainer.aux_head.as_ref().unwrap();
+        aux.train();
+        let mut snapshot = RunningStats::capture_training(&trainer.model).unwrap();
+        snapshot.extend_training(aux).unwrap();
+        let loss_cfg = trainer.epoch_loss_cfg(0);
+        let o2o_cfg = loss_cfg.o2o_branch(keeps_tal);
+        Self { trainer, ctx, snapshot, loss_cfg, o2o_cfg }
+    }
+
+    fn run<T>(
+        &self,
+        batch: &StepBatch<'_>,
+        pipelined: bool,
+        poison: Option<&str>,
+        before_step: impl FnOnce() -> T,
+    ) -> (super::step::StepOutcome, T) {
+        let (trainer, ctx, x) = (self.trainer, self.ctx, batch.x);
+        let with_teacher = trainer.teacher.is_some();
+        let need_kd_asg =
+            with_teacher && trainer.cfg.distill.as_ref().is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
+        let teacher_batch = trainer.teacher.as_ref().map(|t| t.batch(x).unwrap());
+        let v2 = trainer.model.as_v2().unwrap();
+        let aux_head = trainer.aux_head.as_ref().unwrap();
+        let (v2_out, s_pyr, vp, cross_in, aux_raw) = {
+            let _amp = trainer.scaler.is_some().then(folo_core::autocast);
+            let taps = v2.forward_training_taps(x, with_teacher).unwrap();
+            let aux_raw = aux_head
+                .forward([&taps.backbone_taps[0], &taps.backbone_taps[1], &taps.backbone_taps[2]])
+                .unwrap();
+            let cross_in = match (taps.cross_features, &trainer.distill_adapters) {
+                (Some(cf), Some(ad)) if ad.has_cross_kd() => Some(ad.project_cross_features(&cf).unwrap()),
+                (cf, _) => cf,
+            };
+            let s_pyr = with_teacher.then(|| {
+                trainer.distill_adapters.as_ref().unwrap().project_pyramid(&taps.neck_pyramid).unwrap()
+            });
+            let vp = project_vfm_scales(trainer.distill_adapters.as_ref(), &taps.neck_pyramid, true, true)
+                .unwrap();
+            (taps.output, s_pyr, vp, cross_in, aux_raw)
+        };
+        let cross_out = trainer.teacher.as_ref().zip(cross_in).map(|(t, ci)| t.cross_forward(&ci).unwrap());
+        let det_out = DetectorOutput::from_v2(v2_out);
+        let (box_raw, cls_raw) = (
+            det_out.head.box_raw.to_dtype(DType::F32).unwrap(),
+            det_out.head.cls_raw.to_dtype(DType::F32).unwrap(),
+        );
+        let aux_head_out =
+            Some((aux_raw.0.to_dtype(DType::F32).unwrap(), aux_raw.1.to_dtype(DType::F32).unwrap()));
+        let mut inp = StepInputs {
+            e: 0,
+            n: batch.targets.len(),
+            box_raw,
+            cls_raw,
+            iou_raw: det_out.iou_raw,
+            aux_box_raw: det_out.aux_box_raw,
+            aux_head_out,
+            out: det_out.head,
+            targets: batch.targets,
+            loss_cfg: &self.loss_cfg,
+            o2o_cfg: &self.o2o_cfg,
+            snapshot: &self.snapshot,
+        };
+        let mut p5 = batch.p5.clone();
+        if let Some(term) = poison {
+            let nan = Tensor::scalar(f32::NAN).to_device(x.device()).unwrap();
+            match term {
+                "iou" => inp.iou_raw = Some(inp.iou_raw.unwrap().add(&nan).unwrap()),
+                "golsd" => inp.aux_box_raw[0] = inp.aux_box_raw[0].add(&nan).unwrap(),
+                "vfm" => {
+                    let _g = no_grad();
+                    p5.0 = p5.0.add(&nan).unwrap();
+                }
+                "o2m" => inp.box_raw = inp.box_raw.add(&nan).unwrap(),
+                _ => panic!("unknown term {term}"),
+            }
+        }
+        let vfm_inputs = VfmStepInputs::zip(vp, VfmBatchTargets { p5: Some(p5), p4: Some(batch.p4.clone()) });
+        let start = before_step();
+        let out = if pipelined {
+            trainer
+                .run_pipelined_step(ctx, inp, teacher_batch, s_pyr, vfm_inputs, cross_out, need_kd_asg)
+                .unwrap()
+        } else {
+            trainer
+                .run_standard_step(Some(ctx), inp, teacher_batch, s_pyr, vfm_inputs, cross_out, need_kd_asg)
+                .unwrap()
+        };
+        (out, start)
+    }
 }
 
 #[test]
@@ -242,7 +263,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     let dir = TestDir::new("pipelined-v2-parity");
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);
     let teacher_path = dir.join("teacher.folo");
-    make_teacher_v2_iou(&teacher_path);
+    make_teacher(&teacher_path, "n", vec!["circle".into(), "square".into()], 99);
 
     let targets = sample_targets();
     let mut rng = Rng::seed(2026);
@@ -268,9 +289,20 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         let trainer = Trainer::new(cfg, data.clone(), TrainOptions::default()).unwrap();
         let x_in = if amp { x_f32.to_dtype(DType::F16).unwrap() } else { x_f32.clone() };
 
-        // Warmup pipeline cache before counting waits.
-        let (std_out, std_waits) = run_one_mode(&trainer, &ctx, &x_in, &targets, &vfm_p5, &vfm_p4, false);
-        let (pipe_out, pipe_waits) = run_one_mode(&trainer, &ctx, &x_in, &targets, &vfm_p5, &vfm_p4, true);
+        let batch = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
+        let run = |pipelined| {
+            let fixture = StepFixture::new(&trainer, &ctx, trainer.cfg.o2o_keeps_tal);
+            let (out, ws0) = fixture.run(&batch, pipelined, None, || {
+                ctx.sync().unwrap();
+                ctx.work_stats()
+            });
+            let ws1 = ctx.work_stats();
+            let waits = (ws1.spin_waits + ws1.blocked_waits) - (ws0.spin_waits + ws0.blocked_waits);
+            fixture.snapshot.restore().unwrap();
+            (out, waits)
+        };
+        let (std_out, std_waits) = run(false);
+        let (pipe_out, pipe_waits) = run(true);
 
         assert!(std_out.finite && pipe_out.finite, "head={head:?} amp={amp}: expected finite");
         assert!(
@@ -322,79 +354,17 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         TrainOptions::default(),
     )
     .unwrap();
+    let batch = StepBatch { x: &x_f32, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
+    let buffers = || {
+        trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect::<Vec<_>>()
+    };
     for poison in ["iou", "golsd", "vfm", "o2m"] {
-        trainer.model.train();
-        trainer.aux_head.as_ref().unwrap().train();
-        let mut snapshot = RunningStats::capture_training(&trainer.model).unwrap();
-        snapshot.extend_training(trainer.aux_head.as_ref().unwrap()).unwrap();
-        let bn_before: Vec<Vec<f32>> =
-            trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect();
-
-        let loss_cfg = trainer.epoch_loss_cfg(0);
-        let o2o_cfg = loss_cfg.o2o_branch(false);
-        let teacher_batch = trainer.teacher.as_ref().map(|t| t.batch(&x_f32).unwrap());
-        let v2 = trainer.model.as_v2().unwrap();
-        let taps = v2.forward_training_taps(&x_f32, true).unwrap();
-        let aux_raw = trainer
-            .aux_head
-            .as_ref()
-            .unwrap()
-            .forward([&taps.backbone_taps[0], &taps.backbone_taps[1], &taps.backbone_taps[2]])
-            .unwrap();
-        let s_pyr =
-            Some(trainer.distill_adapters.as_ref().unwrap().project_pyramid(&taps.neck_pyramid).unwrap());
-        let vp =
-            project_vfm_scales(trainer.distill_adapters.as_ref(), &taps.neck_pyramid, true, true).unwrap();
-        let cross_out =
-            taps.cross_features.map(|cf| trainer.teacher.as_ref().unwrap().cross_forward(&cf).unwrap());
-        let det_out = DetectorOutput::from_v2(taps.output);
-        let nan_scalar = Tensor::scalar(f32::NAN).to_device(dev).unwrap();
-        let mut box_raw = det_out.head.box_raw.to_dtype(DType::F32).unwrap();
-        let cls_raw = det_out.head.cls_raw.to_dtype(DType::F32).unwrap();
-        let mut iou_raw = det_out.iou_raw;
-        let mut aux_box_raw = det_out.aux_box_raw;
-        let mut vfm_p5_p = vfm_p5.0.clone();
-        match poison {
-            "iou" => iou_raw = iou_raw.map(|t| t.add(&nan_scalar).unwrap()),
-            "golsd" => aux_box_raw[0] = aux_box_raw[0].add(&nan_scalar).unwrap(),
-            "vfm" => {
-                let _g = no_grad();
-                vfm_p5_p = vfm_p5_p.add(&nan_scalar).unwrap();
-            }
-            "o2m" => box_raw = box_raw.add(&nan_scalar).unwrap(),
-            _ => unreachable!(),
-        }
-        let inp = StepInputs {
-            e: 0,
-            n: 2,
-            box_raw,
-            cls_raw,
-            iou_raw,
-            aux_box_raw,
-            aux_head_out: Some((
-                aux_raw.0.to_dtype(DType::F32).unwrap(),
-                aux_raw.1.to_dtype(DType::F32).unwrap(),
-            )),
-            out: det_out.head,
-            targets: &targets,
-            loss_cfg: &loss_cfg,
-            o2o_cfg: &o2o_cfg,
-            snapshot: &snapshot,
-        };
-        let vfm_inputs = VfmStepInputs::zip(
-            vp,
-            VfmBatchTargets {
-                p5: Some((vfm_p5_p, vfm_p5.1.clone())),
-                p4: Some((vfm_p4.0.clone(), vfm_p4.1.clone())),
-            },
-        );
-        let step =
-            trainer.run_pipelined_step(&ctx, inp, teacher_batch, s_pyr, vfm_inputs, cross_out, true).unwrap();
+        let fixture = StepFixture::new(&trainer, &ctx, false);
+        let before = buffers();
+        let (step, ()) = fixture.run(&batch, true, Some(poison), || {});
         assert!(!step.finite && step.grads.is_none(), "poison={poison}: must mark non-finite & drop grads");
-        snapshot.restore().unwrap();
-        let bn_after: Vec<Vec<f32>> =
-            trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect();
-        assert_eq!(bn_before, bn_after, "poison={poison}: BN running stats must roll back cleanly");
+        fixture.snapshot.restore().unwrap();
+        assert_eq!(before, buffers(), "poison={poison}: BN running stats must roll back cleanly");
     }
 
     // End-to-end 1-epoch Trainer::run() smoke + precompile registry check.
@@ -423,16 +393,8 @@ fn bench_folo2s_pipelined_vs_standard_step() {
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);
 
     let teacher_path = dir.join("teacher_s.folo");
-    {
-        let mut tcfg = FoloV2Config::new("s", 80).unwrap();
-        tcfg.iou_head = true;
-        tcfg.fdr_loops = 1;
-        let mut m = FoloV2Model::with_rng(tcfg, &mut Rng::seed(77)).unwrap();
-        let classes: Vec<String> = (0..80).map(|i| format!("c{i}")).collect();
-        m.set_classes(classes).unwrap();
-        m.save(&teacher_path).unwrap();
-    }
     let classes80: Vec<String> = (0..80).map(|i| format!("c{i}")).collect();
+    make_teacher(&teacher_path, "s", classes80.clone(), 77);
     let data80 = TrainData { classes: classes80, ..data };
 
     let batch = 16usize;
@@ -511,94 +473,20 @@ fn bench_folo2s_pipelined_vs_standard_step() {
             ..TrainConfig::default()
         };
         let trainer = Trainer::new(cfg, data80.clone(), TrainOptions::default()).unwrap();
+        let inputs = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
         let run_step = |pipelined: bool| -> (f64, u64) {
-            trainer.model.train();
-            trainer.aux_head.as_ref().unwrap().train();
-            let mut snapshot = RunningStats::capture_training(&trainer.model).unwrap();
-            snapshot.extend_training(trainer.aux_head.as_ref().unwrap()).unwrap();
-            let loss_cfg = trainer.epoch_loss_cfg(0);
-            let o2o_cfg = loss_cfg.o2o_branch(false);
-            let need_kd_asg = with_teacher;
+            let fixture = StepFixture::new(&trainer, &ctx, false);
             ctx.sync().unwrap();
             let ws0 = ctx.work_stats();
             let t0 = Instant::now();
-            let teacher_batch = trainer.teacher.as_ref().map(|t| t.batch(&x_in).unwrap());
-            let v2 = trainer.model.as_v2().unwrap();
-            let aux_head = trainer.aux_head.as_ref().unwrap();
-            let (v2_out, s_pyr, vp, cross_in, aux_raw) = {
-                let _amp = trainer.scaler.is_some().then(folo_core::autocast);
-                let taps = v2.forward_training_taps(&x_in, with_teacher).unwrap();
-                let aux_raw = aux_head
-                    .forward([&taps.backbone_taps[0], &taps.backbone_taps[1], &taps.backbone_taps[2]])
-                    .unwrap();
-                let cross_in = match (taps.cross_features, &trainer.distill_adapters) {
-                    (Some(cf), Some(ad)) if ad.has_cross_kd() => {
-                        Some(ad.project_cross_features(&cf).unwrap())
-                    }
-                    (cf, _) => cf,
-                };
-                let s_pyr = with_teacher.then(|| {
-                    trainer.distill_adapters.as_ref().unwrap().project_pyramid(&taps.neck_pyramid).unwrap()
-                });
-                let vp =
-                    project_vfm_scales(trainer.distill_adapters.as_ref(), &taps.neck_pyramid, true, true)
-                        .unwrap();
-                (taps.output, s_pyr, vp, cross_in, aux_raw)
-            };
-            let cross_out =
-                trainer.teacher.as_ref().zip(cross_in).map(|(t, ci)| t.cross_forward(&ci).unwrap());
-            let det_out = DetectorOutput::from_v2(v2_out);
-            let (box_raw, cls_raw) = (
-                det_out.head.box_raw.to_dtype(DType::F32).unwrap(),
-                det_out.head.cls_raw.to_dtype(DType::F32).unwrap(),
-            );
-            let aux_head_out =
-                Some((aux_raw.0.to_dtype(DType::F32).unwrap(), aux_raw.1.to_dtype(DType::F32).unwrap()));
-            let inp = StepInputs {
-                e: 0,
-                n: batch,
-                box_raw,
-                cls_raw,
-                iou_raw: det_out.iou_raw,
-                aux_box_raw: det_out.aux_box_raw,
-                aux_head_out,
-                out: det_out.head,
-                targets: &targets,
-                loss_cfg: &loss_cfg,
-                o2o_cfg: &o2o_cfg,
-                snapshot: &snapshot,
-            };
-            let vfm_inputs = VfmStepInputs::zip(
-                vp,
-                VfmBatchTargets {
-                    p5: Some((vfm_p5.0.clone(), vfm_p5.1.clone())),
-                    p4: Some((vfm_p4.0.clone(), vfm_p4.1.clone())),
-                },
-            );
-            let out = if pipelined {
-                trainer
-                    .run_pipelined_step(&ctx, inp, teacher_batch, s_pyr, vfm_inputs, cross_out, need_kd_asg)
-                    .unwrap()
-            } else {
-                trainer
-                    .run_standard_step(
-                        Some(&ctx),
-                        inp,
-                        teacher_batch,
-                        s_pyr,
-                        vfm_inputs,
-                        cross_out,
-                        need_kd_asg,
-                    )
-                    .unwrap()
-            };
+            let (out, ()) = fixture.run(&inputs, pipelined, None, || {});
             assert!(out.finite);
             drop(out);
             ctx.sync().unwrap();
             let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
             let ws1 = ctx.work_stats();
             let waits = (ws1.spin_waits + ws1.blocked_waits) - (ws0.spin_waits + ws0.blocked_waits);
-            snapshot.restore().unwrap();
+            fixture.snapshot.restore().unwrap();
             (dt_ms, waits.saturating_sub(1))
         };
 

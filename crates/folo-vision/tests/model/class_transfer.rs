@@ -17,7 +17,9 @@ fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|&x| x.to_string()).collect()
 }
 
-fn state_f32(m: &dyn Module) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+type State = HashMap<String, (Vec<usize>, Vec<f32>)>;
+
+fn state_f32(m: &dyn Module) -> State {
     m.named_tensors()
         .into_iter()
         .map(|t| (t.name, (t.tensor.dims().to_vec(), t.tensor.to_vec::<f32>().unwrap())))
@@ -27,20 +29,16 @@ fn state_f32(m: &dyn Module) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
 /// Write distinctive deterministic values into every class-output tensor so every `(tensor, class_idx)`
 /// row is uniquely identifiable.
 fn stamp_class_outputs(m: &dyn Module, offset: f32) {
+    stamp_rows(m, |ti, _, c, j| offset + ti as f32 * 1000.0 + c as f32 * 10.0 + j as f32 * 0.01);
+}
+
+fn stamp_rows(m: &dyn Module, value: impl Fn(usize, usize, usize, usize) -> f32) {
     let _g = no_grad();
-    for (ti, nt) in m.named_tensors().into_iter().enumerate() {
-        if !is_class_output(&nt.name) {
-            continue;
-        }
+    let outputs = m.named_tensors().into_iter().enumerate().filter(|(_, nt)| is_class_output(&nt.name));
+    for (cls_i, (ti, nt)) in outputs.enumerate() {
         let dims = nt.tensor.dims();
-        let nc = dims[0];
         let row_len: usize = dims[1..].iter().product();
-        let mut vals = Vec::with_capacity(nc * row_len);
-        for c in 0..nc {
-            for j in 0..row_len {
-                vals.push(offset + (ti as f32) * 1000.0 + (c as f32) * 10.0 + (j as f32) * 0.01);
-            }
-        }
+        let vals = (0..dims[0] * row_len).map(|i| value(ti, cls_i, i / row_len, i % row_len)).collect();
         let stamped = Tensor::from_vec(vals, nt.tensor.shape().clone()).unwrap();
         init::copy_(&nt.tensor, &stamped).unwrap();
     }
@@ -71,12 +69,41 @@ fn assert_rows_transferred(
 }
 
 fn v2_full_cfg(nc: usize, head: HeadMode) -> FoloV2Config {
-    let mut cfg = v2_cfg("n", nc);
-    cfg.head = head;
-    cfg.fdr_loops = 1;
-    cfg.fdr_cls_ctx = true;
-    cfg.iou_head = true;
-    cfg
+    v2_cfg("n", nc).with_head(head).with_fdr_loops(1).with_fdr_cls_ctx(true).with_iou_head(true)
+}
+
+fn named_v2(classes: &[String], head: HeadMode, seed: u64) -> FoloV2Model {
+    let mut model = v2_model(v2_full_cfg(classes.len(), head), Some(seed));
+    model.set_classes(classes.to_vec()).unwrap();
+    model
+}
+
+// Plain O2M transfer. An absent mapping disables semantic matching entirely.
+fn check_v2_transfer(
+    file: &ModelFile,
+    src: &State,
+    classes: &[String],
+    seed: u64,
+    pairs: Option<&[(usize, usize)]>,
+    expected: Option<ClassTransferReport>,
+) -> State {
+    let dst = named_v2(classes, HeadMode::O2m, seed);
+    assert_eq!(dst.dtype(), DType::F32);
+    let fresh = state_f32(&dst);
+    let (_, report) = dst.transfer_from_with_options(file, false, pairs.is_some()).unwrap();
+    assert_eq!(report, expected, "seed {seed}");
+    let got = state_f32(&dst);
+    for (name, val) in got.iter().filter(|(n, _)| is_class_output(n)) {
+        match pairs {
+            None | Some([]) => assert_eq!(val, &fresh[name], "{name}: expected fresh init (seed {seed})"),
+            Some(rows) => assert_rows_transferred(name, val, &fresh[name], &src[name], rows),
+        }
+    }
+    got
+}
+
+fn report(matched_classes: usize, target_classes: usize, tensors_sliced: usize) -> ClassTransferReport {
+    ClassTransferReport { matched_classes, target_classes, tensors_sliced }
 }
 
 #[test]
@@ -191,63 +218,37 @@ fn v2_365_to_80_objects365_coco_transfer_and_match_classes_off_unchanged() {
     let dir = TestDir::new("v2-365-to-80");
     // Build a realistic 365-class source list containing Objects365 spelling variants for COCO classes.
     let mut src_classes: Vec<String> = (0..365).map(|i| format!("o365_extra_{i}")).collect();
-    let o365_variants = [
-        (0, "Person"),
-        (1, "Bicycle"),
-        (2, "Car"),
-        (3, "Motorbike"),
-        (4, "Aeroplane"),
-        (10, "Dinning Table"),
-        (13, "Handbag/Satchel"),
-        (20, "Moniter/TV"),
-        (26, "Bowl/Basin"),
-        (30, "Hair Dryer"),
-        (40, "Sofa"),
-        (50, "pottedplant"),
-        (60, "Cellphone"),
-        (70, "Wineglass"),
-        (90, "Back_Pack"),
-        (100, "Hotdog"),
-        (104, "Orange/Tangerine"),
-        (110, "Doughnut"),
-        (119, "Skiboard"),
-        (120, "Fridge"),
-        (200, "Baseball"), // Must NOT match "sports ball"
-    ];
-    for (idx, name) in o365_variants {
-        src_classes[idx] = name.to_string();
-    }
-
     let mut dst_classes: Vec<String> = (0..80).map(|i| format!("coco_only_{i}")).collect();
-    let coco_targets = [
-        (0, "person", 0),
-        (1, "bicycle", 1),
-        (2, "car", 2),
-        (3, "motorcycle", 3),
-        (4, "airplane", 4),
-        (24, "backpack", 90),
-        (26, "handbag", 13),
-        (30, "skis", 119),
-        (40, "wine glass", 70),
-        (45, "bowl", 26),
-        (49, "orange", 104),
-        (52, "hot dog", 100),
-        (54, "donut", 110),
-        (57, "couch", 40),
-        (58, "potted plant", 50),
-        (60, "dining table", 10),
-        (62, "tv", 20),
-        (67, "cell phone", 60),
-        (72, "refrigerator", 120),
-        (78, "hair drier", 30),
-    ];
-    for (dst_i, name, _) in coco_targets {
-        dst_classes[dst_i] = name.to_string();
-    }
-    dst_classes[32] = "sports ball".to_string(); // Must remain unmatched!
-
-    let mut pairs: Vec<(usize, usize)> = coco_targets.iter().map(|&(d, _, s_i)| (d, s_i)).collect();
-    pairs.sort_by_key(|&(d, _)| d);
+    let pairs = [
+        (0, "Person", 0, "person"),
+        (1, "Bicycle", 1, "bicycle"),
+        (2, "Car", 2, "car"),
+        (3, "Motorbike", 3, "motorcycle"),
+        (4, "Aeroplane", 4, "airplane"),
+        (90, "Back_Pack", 24, "backpack"),
+        (13, "Handbag/Satchel", 26, "handbag"),
+        (119, "Skiboard", 30, "skis"),
+        (70, "Wineglass", 40, "wine glass"),
+        (26, "Bowl/Basin", 45, "bowl"),
+        (104, "Orange/Tangerine", 49, "orange"),
+        (100, "Hotdog", 52, "hot dog"),
+        (110, "Doughnut", 54, "donut"),
+        (40, "Sofa", 57, "couch"),
+        (50, "pottedplant", 58, "potted plant"),
+        (10, "Dinning Table", 60, "dining table"),
+        (20, "Moniter/TV", 62, "tv"),
+        (60, "Cellphone", 67, "cell phone"),
+        (120, "Fridge", 72, "refrigerator"),
+        (30, "Hair Dryer", 78, "hair drier"),
+    ]
+    .map(|(src, variant, dst, target)| {
+        src_classes[src] = variant.into();
+        dst_classes[dst] = target.into();
+        (dst, src)
+    });
+    // This similar-looking pair must remain unmatched.
+    src_classes[200] = "Baseball".into();
+    dst_classes[32] = "sports ball".into();
 
     let mut src = v2_model(v2_full_cfg(365, HeadMode::O2m), Some(21));
     src.set_classes(src_classes).unwrap();
@@ -257,31 +258,8 @@ fn v2_365_to_80_objects365_coco_transfer_and_match_classes_off_unchanged() {
     src.save(&path).unwrap();
     let file = ModelFile::open(&path).unwrap();
 
-    // 1. match_classes = true slices all 8 o2m+FDR class-output tensors cleanly.
-    let mut dst_on = v2_model(v2_full_cfg(80, HeadMode::O2m), Some(22));
-    dst_on.set_classes(dst_classes.clone()).unwrap();
-    let fresh_on = state_f32(&dst_on);
-    let (_, cr) = dst_on.transfer_from_with_options(&file, false, true).unwrap();
-    assert_eq!(cr, Some(ClassTransferReport { matched_classes: 20, target_classes: 80, tensors_sliced: 8 }));
-    let got_on = state_f32(&dst_on);
-    for (name, got_val) in &got_on {
-        if is_class_output(name) {
-            assert_rows_transferred(name, got_val, &fresh_on[name], &src_snap[name], &pairs);
-        }
-    }
-
-    // 2. match_classes = false leaves all class-output tensors at exact fresh init.
-    let mut dst_off = v2_model(v2_full_cfg(80, HeadMode::O2m), Some(22));
-    dst_off.set_classes(dst_classes).unwrap();
-    let fresh_off = state_f32(&dst_off);
-    let (_, cr_off) = dst_off.transfer_from_with_options(&file, false, false).unwrap();
-    assert!(cr_off.is_none());
-    let got_off = state_f32(&dst_off);
-    for (name, got_val) in &got_off {
-        if is_class_output(name) {
-            assert_eq!(got_val, &fresh_off[name], "{name}: match_classes=false must not modify cls outputs");
-        }
-    }
+    check_v2_transfer(&file, &src_snap, &dst_classes, 22, Some(&pairs), Some(report(20, 80, 8)));
+    check_v2_transfer(&file, &src_snap, &dst_classes, 22, None, None);
 }
 
 #[test]
@@ -301,34 +279,19 @@ fn same_nc_permuted_and_identical_class_lists_and_v1_transfer() {
     src_v2.save(&v2_path).unwrap();
     let v2_file = ModelFile::open(&v2_path).unwrap();
 
-    let mut dst_perm = v2_model(v2_full_cfg(4, HeadMode::O2m), Some(32));
-    dst_perm.set_classes(dst_permuted).unwrap();
-    let fresh_perm = state_f32(&dst_perm);
-    let (_, cr_perm) = dst_perm.transfer_from_with_options(&v2_file, false, true).unwrap();
-    assert_eq!(
-        cr_perm,
-        Some(ClassTransferReport { matched_classes: 3, target_classes: 4, tensors_sliced: 8 })
-    );
-    let got_perm = state_f32(&dst_perm);
-    for (name, val) in &got_perm {
-        if is_class_output(name) {
-            assert_rows_transferred(name, val, &fresh_perm[name], &src_v2_snap[name], &perm_pairs);
-        }
-    }
+    check_v2_transfer(&v2_file, &src_v2_snap, &dst_permuted, 32, Some(&perm_pairs), Some(report(3, 4, 8)));
 
     // 2. Identical class list (src_classes == dst_classes): standard full load handles it; tensors_sliced == 0.
-    let mut dst_same = v2_model(v2_full_cfg(4, HeadMode::O2m), Some(33));
-    dst_same.set_classes(src_classes).unwrap();
-    let (_, cr_same) = dst_same.transfer_from_with_options(&v2_file, false, true).unwrap();
-    assert_eq!(
-        cr_same,
-        Some(ClassTransferReport { matched_classes: 4, target_classes: 4, tensors_sliced: 0 })
+    let same = check_v2_transfer(
+        &v2_file,
+        &src_v2_snap,
+        &src_classes,
+        33,
+        Some(&[(0, 0), (1, 1), (2, 2), (3, 3)]),
+        Some(report(4, 4, 0)),
     );
-    let got_same = state_f32(&dst_same);
-    for (name, val) in &got_same {
-        if is_class_output(name) {
-            assert_eq!(val, &src_v2_snap[name], "{name}: identical class list must match source");
-        }
+    for (name, val) in same.iter().filter(|(n, _)| is_class_output(n)) {
+        assert_eq!(val, &src_v2_snap[name], "{name}: identical class list must match source");
     }
 
     // 3. FoloModel (v1): 6-class o2m & o2o -> 4-class o2o, plus Detector dispatch.
@@ -409,30 +372,9 @@ fn f16_source_to_f32_target_and_same_nc_zero_match_restore() {
     let dst_classes = s(&["tv", "dining table", "bowl", "novel"]);
     let pairs = [(0usize, 1usize), (1, 0), (2, 2)];
 
-    let mut src_f16 = v2_model(v2_full_cfg(src_classes.len(), HeadMode::O2m), Some(71));
-    src_f16.set_classes(src_classes).unwrap();
-    {
-        let _g = no_grad();
-        let mut cls_i = 0usize;
-        for nt in src_f16.named_tensors() {
-            if !is_class_output(&nt.name) {
-                continue;
-            }
-            let dims = nt.tensor.dims();
-            let nc = dims[0];
-            let row_len: usize = dims[1..].iter().product();
-            // Exact IEEE-754 f16 values (< 128, multiples of 0.125) so f32 -> f16 -> f32 is exact.
-            let mut vals = Vec::with_capacity(nc * row_len);
-            for c in 0..nc {
-                for j in 0..row_len {
-                    vals.push((cls_i as f32) * 8.0 + (c as f32) + ((j % 8) as f32) * 0.125);
-                }
-            }
-            let stamped = Tensor::from_vec(vals, nt.tensor.shape().clone()).unwrap();
-            init::copy_(&nt.tensor, &stamped).unwrap();
-            cls_i += 1;
-        }
-    }
+    let mut src_f16 = named_v2(&src_classes, HeadMode::O2m, 71);
+    // Exact f16 values under 128 in steps of 0.125.
+    stamp_rows(&src_f16, |_, cls_i, c, j| cls_i as f32 * 8.0 + c as f32 + (j % 8) as f32 * 0.125);
     let src_expected = state_f32(&src_f16);
     src_f16.to_dtype(DType::F16).unwrap();
     let f16_path = dir.join("src_f16.folo");
@@ -440,21 +382,7 @@ fn f16_source_to_f32_target_and_same_nc_zero_match_restore() {
     let f16_file = ModelFile::open(&f16_path).unwrap();
     assert_eq!(f16_file.metadata().dtype, folo_nn::io::FloatDType::F16);
 
-    let mut dst_f32 = v2_model(v2_full_cfg(dst_classes.len(), HeadMode::O2m), Some(72));
-    dst_f32.set_classes(dst_classes).unwrap();
-    assert_eq!(dst_f32.dtype(), DType::F32);
-    let fresh_f32 = state_f32(&dst_f32);
-    let (_, cr_f16) = dst_f32.transfer_from_with_options(&f16_file, false, true).unwrap();
-    assert_eq!(
-        cr_f16,
-        Some(ClassTransferReport { matched_classes: 3, target_classes: 4, tensors_sliced: 8 })
-    );
-    let got_f32 = state_f32(&dst_f32);
-    for (name, val) in &got_f32 {
-        if is_class_output(name) {
-            assert_rows_transferred(name, val, &fresh_f32[name], &src_expected[name], &pairs);
-        }
-    }
+    check_v2_transfer(&f16_file, &src_expected, &dst_classes, 72, Some(&pairs), Some(report(3, 4, 8)));
 
     // 2. dst_nc == src_nc with ZERO matched classes exercises restore_class_outputs and preserves
     //    fresh init on every class-output row while still transferring backbone/neck weights.
@@ -466,19 +394,8 @@ fn f16_source_to_f32_target_and_same_nc_zero_match_restore() {
     src_zero.save(&zero_path).unwrap();
     let zero_file = ModelFile::open(&zero_path).unwrap();
 
-    let mut dst_zero = v2_model(v2_full_cfg(4, HeadMode::O2m), Some(82));
-    dst_zero.set_classes(s(&["one", "two", "three", "four"])).unwrap();
-    let fresh_zero = state_f32(&dst_zero);
-    let (_, cr_zero) = dst_zero.transfer_from_with_options(&zero_file, false, true).unwrap();
-    assert_eq!(
-        cr_zero,
-        Some(ClassTransferReport { matched_classes: 0, target_classes: 4, tensors_sliced: 0 })
-    );
-    let got_zero = state_f32(&dst_zero);
-    assert_eq!(got_zero["backbone.stem.conv.conv.weight"], src_zero_snap["backbone.stem.conv.conv.weight"]);
-    for (name, val) in &got_zero {
-        if is_class_output(name) {
-            assert_eq!(val, &fresh_zero[name], "{name}: zero-match same-nc must preserve fresh init");
-        }
-    }
+    let classes = s(&["one", "two", "three", "four"]);
+    let got = check_v2_transfer(&zero_file, &src_zero_snap, &classes, 82, Some(&[]), Some(report(0, 4, 0)));
+    let stem = "backbone.stem.conv.conv.weight";
+    assert_eq!(got[stem], src_zero_snap[stem]);
 }

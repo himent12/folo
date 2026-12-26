@@ -43,165 +43,77 @@ pub(super) fn coco_profile(arch: &str, family: &str, scale: &str) -> CheckpointP
 fn coco_o2m_presets_reconcile_benchmarks_without_conflating_predict_and_val() {
     let nano = coco_profile("folo-n", "folo", "n");
     let small = coco_profile("folo2-s", "folo2", "s");
+    use InferencePreset::{Accurate, Balanced, Fast};
+    use InferenceTask::{Predict, Val};
     let ov = PresetOverrides::default();
-
     for profile in [&nano, &small] {
-        // Fast: plain NMS (Nano 38.93 / Small 44.67 AP on COCO val2017)
-        let pred_fast =
-            resolve_inference(profile, Some(InferencePreset::Fast), InferenceTask::Predict, &ov).unwrap();
-        let val_fast =
-            resolve_inference(profile, Some(InferencePreset::Fast), InferenceTask::Val, &ov).unwrap();
-        assert_eq!(
-            (
-                pred_fast.fusion,
-                pred_fast.score,
-                pred_fast.iou,
-                pred_fast.refine_edges,
-                pred_fast.conf,
-                pred_fast.rect,
-                pred_fast.multi_label
-            ),
-            (BoxFusion::None, ScoreRule::None, FAST_IOU, false, PREDICT_CONF, true, false)
-        );
-        assert_eq!(
-            (
-                val_fast.fusion,
-                val_fast.score,
-                val_fast.iou,
-                val_fast.refine_edges,
-                val_fast.conf,
-                val_fast.rect,
-                val_fast.multi_label
-            ),
-            (BoxFusion::None, ScoreRule::None, FAST_IOU, false, VAL_CONF, false, true)
-        );
-
-        // Balanced: SEBF + DFL-Rank at IoU 0.78, no edge refinement (Nano 40.14 / Small 45.58 AP)
-        let pred_bal =
-            resolve_inference(profile, Some(InferencePreset::Balanced), InferenceTask::Predict, &ov).unwrap();
-        let val_bal =
-            resolve_inference(profile, Some(InferencePreset::Balanced), InferenceTask::Val, &ov).unwrap();
-        assert_eq!(
-            (
-                pred_bal.tier,
-                pred_bal.fusion,
-                pred_bal.fusion_iou,
-                pred_bal.score,
-                pred_bal.iou,
-                pred_bal.refine_edges,
-                pred_bal.conf,
-                pred_bal.rect,
-                pred_bal.multi_label
-            ),
-            (
-                CheckpointTier::CocoO2m,
-                BoxFusion::Sebf,
-                FUSION_IOU,
-                ScoreRule::DflRank,
-                RANK_IOU,
-                false,
-                PREDICT_CONF,
-                true,
-                false
-            )
-        );
-        assert_eq!(
-            (
-                val_bal.fusion,
-                val_bal.score,
-                val_bal.iou,
-                val_bal.refine_edges,
-                val_bal.conf,
-                val_bal.rect,
-                val_bal.multi_label
-            ),
-            (BoxFusion::Sebf, ScoreRule::DflRank, RANK_IOU, false, VAL_CONF, false, true)
-        );
-        assert!(pred_bal.notes.is_empty() && val_bal.notes.is_empty());
-
-        // Accurate: SEBF + DFL-Rank + RGB edge refinement (Nano 40.36 / Small 45.73 AP)
-        let pred_acc =
-            resolve_inference(profile, Some(InferencePreset::Accurate), InferenceTask::Predict, &ov).unwrap();
-        let val_acc =
-            resolve_inference(profile, Some(InferencePreset::Accurate), InferenceTask::Val, &ov).unwrap();
-        assert_eq!(
-            (
-                pred_acc.fusion,
-                pred_acc.score,
-                pred_acc.iou,
-                pred_acc.refine_edges,
-                pred_acc.conf,
-                pred_acc.rect,
-                pred_acc.multi_label
-            ),
-            (BoxFusion::Sebf, ScoreRule::DflRank, RANK_IOU, true, PREDICT_CONF, true, false)
-        );
-        assert_eq!(
-            (
-                val_acc.fusion,
-                val_acc.score,
-                val_acc.iou,
-                val_acc.refine_edges,
-                val_acc.conf,
-                val_acc.rect,
-                val_acc.multi_label
-            ),
-            (BoxFusion::Sebf, ScoreRule::DflRank, RANK_IOU, true, VAL_CONF, false, true)
-        );
-
-        // Legacy (`preset = None`): preserves plain post-processing for reproducibility
-        let legacy = resolve_inference(profile, None, InferenceTask::Val, &ov).unwrap();
-        assert_eq!(legacy.preset, None);
-        assert!(legacy.same_execution_as(&val_fast));
+        // COCO val2017 Nano/Small AP for plain NMS, ranked SEBF and RGB refinement.
+        for (preset, fusion, score, iou, edges) in [
+            (Fast, BoxFusion::None, ScoreRule::None, FAST_IOU, false), // 38.93 / 44.67
+            (Balanced, BoxFusion::Sebf, ScoreRule::DflRank, RANK_IOU, false), // 40.14 / 45.58
+            (Accurate, BoxFusion::Sebf, ScoreRule::DflRank, RANK_IOU, true), // 40.36 / 45.73
+        ] {
+            for (task, conf, rect, multi) in
+                [(Predict, PREDICT_CONF, true, false), (Val, VAL_CONF, false, true)]
+            {
+                let r = resolve_inference(profile, Some(preset), task, &ov).unwrap();
+                let case = format!("{} {preset:?} {task:?}", profile.arch);
+                assert_eq!((r.fusion, r.score, r.iou, r.refine_edges), (fusion, score, iou, edges), "{case}");
+                assert_eq!((r.conf, r.rect, r.multi_label), (conf, rect, multi), "{case}");
+                if preset == Balanced {
+                    assert_eq!((r.tier, r.fusion_iou), (CheckpointTier::CocoO2m, FUSION_IOU), "{case}");
+                    assert!(r.notes.is_empty(), "{case}: {:?}", r.notes);
+                }
+                if (preset, task) == (Fast, Val) {
+                    let legacy = resolve_inference(profile, None, Val, &ov).unwrap();
+                    assert_eq!(legacy.preset, None);
+                    assert!(legacy.same_execution_as(&r), "{case}");
+                }
+            }
+        }
     }
 }
 
 #[test]
 fn checkpoint_aware_resolution_never_applies_coco_fits_blindly_to_custom_o2o_or_iou_head() {
-    let ov = PresetOverrides::default();
+    use InferencePreset::{Accurate, Balanced, Fast};
+    let predict = |profile, preset| {
+        resolve_inference(profile, Some(preset), InferenceTask::Predict, &Default::default()).unwrap()
+    };
+    let tiers = |profile| [Balanced, Accurate].map(|preset| predict(profile, preset));
 
-    // 1. Custom non-COCO o2m checkpoint: Balanced uses model-free SEBF (raw scores preserved),
-    //    Accurate uses analytical SEBF + DFL-Loop; neither auto-enables COCO-fitted dfl-rank or refine_edges.
+    // Either non-COCO classes or fine-tuning without coco_fit disables the COCO fits.
     let mut custom = coco_profile("folo-n", "folo", "n");
     custom.is_coco_classes = false;
-    let c_fast =
-        resolve_inference(&custom, Some(InferencePreset::Fast), InferenceTask::Predict, &ov).unwrap();
-    let c_bal =
-        resolve_inference(&custom, Some(InferencePreset::Balanced), InferenceTask::Predict, &ov).unwrap();
-    let c_acc =
-        resolve_inference(&custom, Some(InferencePreset::Accurate), InferenceTask::Predict, &ov).unwrap();
-    assert_eq!(
-        (c_fast.tier, c_fast.fusion, c_fast.score, c_fast.iou, c_fast.refine_edges),
-        (CheckpointTier::CustomO2m, BoxFusion::None, ScoreRule::None, FAST_IOU, false)
-    );
-    assert_eq!(
-        (c_bal.tier, c_bal.fusion, c_bal.score, c_bal.iou, c_bal.refine_edges),
-        (CheckpointTier::CustomO2m, BoxFusion::Sebf, ScoreRule::None, FAST_IOU, false)
-    );
-    assert_eq!(
-        (c_acc.tier, c_acc.fusion, c_acc.score, c_acc.iou, c_acc.refine_edges),
-        (CheckpointTier::CustomO2m, BoxFusion::Sebf, ScoreRule::DflLoop, RANK_IOU, false)
-    );
-    assert!(!c_bal.notes.is_empty() && !c_acc.notes.is_empty());
+    let mut fine_tuned = coco_profile("folo-n", "folo", "n");
+    fine_tuned.coco_fit = false;
+    for profile in [&custom, &fine_tuned] {
+        for (preset, fusion, score, iou) in [
+            (Fast, BoxFusion::None, ScoreRule::None, FAST_IOU),
+            (Balanced, BoxFusion::Sebf, ScoreRule::None, FAST_IOU),
+            (Accurate, BoxFusion::Sebf, ScoreRule::DflLoop, RANK_IOU),
+        ] {
+            let r = predict(profile, preset);
+            assert_eq!(
+                (r.tier, r.fusion, r.score, r.iou, r.refine_edges),
+                (CheckpointTier::CustomO2m, fusion, score, iou, false),
+                "{profile:?} {preset:?}"
+            );
+            if preset != Fast {
+                assert!(!r.notes.is_empty(), "{profile:?} {preset:?}");
+            }
+        }
+    }
 
     // 2. FOLO v2 with native iou_head: preserves iou_head scoring, skips COCO-fitted dfl-rank & refine_edges.
     let mut iou_head = coco_profile("folo2-n", "folo2", "n");
     iou_head.has_iou_head = true;
-    let i_bal =
-        resolve_inference(&iou_head, Some(InferencePreset::Balanced), InferenceTask::Predict, &ov).unwrap();
-    let i_acc =
-        resolve_inference(&iou_head, Some(InferencePreset::Accurate), InferenceTask::Predict, &ov).unwrap();
+    let [i_bal, i_acc] = tiers(&iou_head);
     assert_eq!(
-        (i_bal.tier, i_bal.fusion, i_bal.score, i_bal.iou, i_bal.refine_edges, i_bal.iou_alpha),
-        (
-            CheckpointTier::IouHeadO2m,
-            BoxFusion::Sebf,
-            ScoreRule::None,
-            FAST_IOU,
-            false,
-            DEFAULT_IOU_FUSION_ALPHA
-        )
+        (i_bal.tier, i_bal.fusion, i_bal.score),
+        (CheckpointTier::IouHeadO2m, BoxFusion::Sebf, ScoreRule::None)
     );
+    assert_eq!((i_bal.iou, i_bal.refine_edges, i_bal.iou_alpha), (FAST_IOU, false, DEFAULT_IOU_FUSION_ALPHA));
     assert!(i_acc.same_execution_as(&i_bal));
     assert!(i_bal.notes[0].contains("iou_head") && i_acc.notes[0].contains("iou_head"));
 
@@ -210,10 +122,7 @@ fn checkpoint_aware_resolution_never_applies_coco_fits_blindly_to_custom_o2o_or_
     let mut o2o = coco_profile("folo-n", "folo", "n");
     o2o.default_head = HeadMode::O2o;
     o2o.has_o2o = true;
-    let o_bal =
-        resolve_inference(&o2o, Some(InferencePreset::Balanced), InferenceTask::Predict, &ov).unwrap();
-    let o_acc =
-        resolve_inference(&o2o, Some(InferencePreset::Accurate), InferenceTask::Predict, &ov).unwrap();
+    let [o_bal, o_acc] = tiers(&o2o);
     assert_eq!(
         (o_bal.tier, o_bal.head, o_bal.fusion, o_bal.score, o_bal.refine_edges),
         (CheckpointTier::O2o, HeadMode::O2o, BoxFusion::None, ScoreRule::None, false)
@@ -234,8 +143,7 @@ fn checkpoint_aware_resolution_never_applies_coco_fits_blindly_to_custom_o2o_or_
     // 4. Non-standard in_channels (e.g. 4-channel RGBD), non-3-stride pyramids, or reg_max < 2 never auto-enable COCO fits.
     let mut rgbd = coco_profile("folo2-n", "folo2", "n");
     rgbd.in_channels = 4;
-    let rgbd_acc =
-        resolve_inference(&rgbd, Some(InferencePreset::Accurate), InferenceTask::Predict, &ov).unwrap();
+    let rgbd_acc = predict(&rgbd, Accurate);
     assert_eq!(
         (rgbd_acc.tier, rgbd_acc.score, rgbd_acc.refine_edges),
         (CheckpointTier::CustomO2m, ScoreRule::DflLoop, false)
@@ -253,178 +161,80 @@ fn checkpoint_aware_resolution_never_applies_coco_fits_blindly_to_custom_o2o_or_
     let mut non_std = coco_profile("folo2-n", "folo2", "n");
     non_std.reg_max = 1;
     non_std.has_iou_head = true;
-    let ns_bal =
-        resolve_inference(&non_std, Some(InferencePreset::Balanced), InferenceTask::Predict, &ov).unwrap();
-    let ns_acc =
-        resolve_inference(&non_std, Some(InferencePreset::Accurate), InferenceTask::Predict, &ov).unwrap();
+    let [ns_bal, ns_acc] = tiers(&non_std);
     assert_eq!(
         (ns_bal.tier, ns_bal.fusion, ns_bal.score, ns_bal.refine_edges),
         (CheckpointTier::NonStandard, BoxFusion::None, ScoreRule::None, false)
     );
     assert!(ns_acc.same_execution_as(&ns_bal));
     assert!(ns_acc.notes[0].contains("not auto-enabled"), "{}", ns_acc.notes[0]);
-
-    // 6. Custom fine-tuned model retaining all 80 COCO class names WITHOUT `coco_fit` must stay in `CustomO2m`.
-    let mut custom_80_coco_names = coco_profile("folo-n", "folo", "n");
-    custom_80_coco_names.coco_fit = false;
-    let ft_bal = resolve_inference(
-        &custom_80_coco_names,
-        Some(InferencePreset::Balanced),
-        InferenceTask::Predict,
-        &ov,
-    )
-    .unwrap();
-    let ft_acc = resolve_inference(
-        &custom_80_coco_names,
-        Some(InferencePreset::Accurate),
-        InferenceTask::Predict,
-        &ov,
-    )
-    .unwrap();
-    assert_eq!(
-        (ft_bal.tier, ft_bal.fusion, ft_bal.score, ft_bal.iou, ft_bal.refine_edges),
-        (CheckpointTier::CustomO2m, BoxFusion::Sebf, ScoreRule::None, FAST_IOU, false)
-    );
-    assert_eq!(
-        (ft_acc.tier, ft_acc.fusion, ft_acc.score, ft_acc.iou, ft_acc.refine_edges),
-        (CheckpointTier::CustomO2m, BoxFusion::Sebf, ScoreRule::DflLoop, RANK_IOU, false)
-    );
 }
 
 #[test]
 fn explicit_overrides_win_and_unsupported_combinations_are_handled_clearly() {
     let coco = coco_profile("folo-n", "folo", "n");
-
+    use InferencePreset::{Accurate, Balanced, Fast};
+    use InferenceTask::{Predict, Val};
+    let resolve = |preset, task, ov| resolve_inference(&coco, Some(preset), task, &ov);
     // Accurate + TTA gracefully skips auto refine_edges with a note; explicit refine_edges + TTA fails.
-    let acc_tta = resolve_inference(
-        &coco,
-        Some(InferencePreset::Accurate),
-        InferenceTask::Predict,
-        &PresetOverrides { multi_view: MultiViewMode::Tta, ..Default::default() },
-    )
-    .unwrap();
+    let tta = PresetOverrides { multi_view: MultiViewMode::Tta, ..Default::default() };
+    let acc_tta = resolve(Accurate, Predict, tta.clone()).unwrap();
     assert_eq!(
         (acc_tta.fusion, acc_tta.score, acc_tta.refine_edges),
         (BoxFusion::Sebf, ScoreRule::DflRank, false)
     );
     assert!(acc_tta.notes.iter().any(|n| n.contains("TTA")));
 
-    let bad_tta_edges = resolve_inference(
-        &coco,
-        Some(InferencePreset::Fast),
-        InferenceTask::Predict,
-        &PresetOverrides { refine_edges: Some(true), multi_view: MultiViewMode::Tta, ..Default::default() },
-    )
-    .unwrap_err();
+    let bad_tta_edges =
+        resolve(Fast, Predict, PresetOverrides { refine_edges: Some(true), ..tta }).unwrap_err();
     assert!(bad_tta_edges.to_string().contains("TTA"), "{bad_tta_edges}");
 
     // Explicit Soft-NMS override on Balanced clears preset SEBF + DFL-Rank cleanly with a note;
     // explicit Soft-NMS + explicit SEBF fails validation.
-    let soft = resolve_inference(
-        &coco,
-        Some(InferencePreset::Balanced),
-        InferenceTask::Predict,
-        &PresetOverrides { nms_kind: Some(NmsKind::SoftLinear), ..Default::default() },
-    )
-    .unwrap();
+    let linear = PresetOverrides { nms_kind: Some(NmsKind::SoftLinear), ..Default::default() };
+    let soft = resolve(Balanced, Predict, linear.clone()).unwrap();
     assert_eq!(
         (soft.nms_kind, soft.fusion, soft.score, soft.iou),
         (NmsKind::SoftLinear, BoxFusion::None, ScoreRule::None, FAST_IOU)
     );
     assert!(soft.notes.iter().any(|n| n.contains("soft/matrix NMS")));
-    assert!(
-        resolve_inference(
-            &coco,
-            Some(InferencePreset::Balanced),
-            InferenceTask::Predict,
-            &PresetOverrides {
-                nms_kind: Some(NmsKind::SoftLinear),
-                fusion: Some(BoxFusion::Sebf),
-                ..Default::default()
-            },
-        )
-        .is_err()
-    );
+    let explicit = PresetOverrides { fusion: Some(BoxFusion::Sebf), ..linear };
+    assert!(resolve(Balanced, Predict, explicit).is_err());
 
     // Explicit Soft-NMS + fusion=None + score=None (without pinning iou) must also reset iou from 0.78 to 0.70,
     // and Gaussian NMS sigma must be preserved in EffectiveInference::nms_sigma.
-    let soft_explicit = resolve_inference(
-        &coco,
-        Some(InferencePreset::Balanced),
-        InferenceTask::Predict,
-        &PresetOverrides {
-            nms_kind: Some(NmsKind::SoftGaussian { sigma: 0.4 }),
-            fusion: Some(BoxFusion::None),
-            score: Some(ScoreRule::None),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        (soft_explicit.iou, soft_explicit.to_api().nms_kind.as_str(), soft_explicit.to_api().nms_sigma),
-        (FAST_IOU, "soft_gaussian", Some(0.4))
-    );
-    let mat_gauss = resolve_inference(
-        &coco,
-        Some(InferencePreset::Fast),
-        InferenceTask::Predict,
-        &PresetOverrides { nms_kind: Some(NmsKind::MatrixGaussian { sigma: 0.6 }), ..Default::default() },
-    )
-    .unwrap();
-    assert_eq!(
-        (mat_gauss.to_api().nms_kind.as_str(), mat_gauss.to_api().nms_sigma),
-        ("matrix_gaussian", Some(0.6))
-    );
+    let soft = PresetOverrides {
+        nms_kind: Some(NmsKind::SoftGaussian { sigma: 0.4 }),
+        fusion: Some(BoxFusion::None),
+        score: Some(ScoreRule::None),
+        ..Default::default()
+    };
+    let matrix =
+        PresetOverrides { nms_kind: Some(NmsKind::MatrixGaussian { sigma: 0.6 }), ..Default::default() };
+    for (preset, ov, name, sigma) in
+        [(Balanced, soft, "soft_gaussian", 0.4), (Fast, matrix, "matrix_gaussian", 0.6)]
+    {
+        let r = resolve(preset, Predict, ov).unwrap();
+        let api = r.to_api();
+        assert_eq!((api.nms_kind.as_str(), api.nms_sigma), (name, Some(sigma)));
+        if preset == Balanced {
+            assert_eq!(r.iou, FAST_IOU);
+        }
+    }
 
     // Explicit `score = None` on Balanced without `--iou` drops preset IoU 0.78 back to 0.70;
     // explicit `score = None` WITH explicit `iou = 0.78` honors both.
-    let score_off = resolve_inference(
-        &coco,
-        Some(InferencePreset::Balanced),
-        InferenceTask::Val,
-        &PresetOverrides { score: Some(ScoreRule::None), ..Default::default() },
-    )
-    .unwrap();
-    assert_eq!(
-        (score_off.fusion, score_off.score, score_off.iou),
-        (BoxFusion::Sebf, ScoreRule::None, FAST_IOU)
-    );
-    assert!(score_off.overrides.contains(&"score".to_string()));
+    for (iou, expected) in [(None, FAST_IOU), (Some(0.78), 0.78)] {
+        let ov = PresetOverrides { score: Some(ScoreRule::None), iou, ..Default::default() };
+        let r = resolve(Balanced, Val, ov).unwrap();
+        assert_eq!((r.fusion, r.score, r.iou), (BoxFusion::Sebf, ScoreRule::None, expected));
+        assert!(r.overrides.contains(&"score".to_string()));
+    }
 
-    let score_off_keep_iou = resolve_inference(
-        &coco,
-        Some(InferencePreset::Balanced),
-        InferenceTask::Val,
-        &PresetOverrides { score: Some(ScoreRule::None), iou: Some(0.78), ..Default::default() },
-    )
-    .unwrap();
-    assert_eq!((score_off_keep_iou.score, score_off_keep_iou.iou), (ScoreRule::None, 0.78));
-
-    // Explicit `head = o2o` on an o2m-only model fails clearly.
-    assert!(
-        resolve_inference(
-            &coco,
-            Some(InferencePreset::Balanced),
-            InferenceTask::Predict,
-            &PresetOverrides { head: Some(HeadMode::O2o), ..Default::default() },
-        )
-        .is_err()
-    );
-
-    // Unknown preset/task and numeric/config validation boundaries fail cleanly.
-    assert!(
-        resolve_inference(&coco, Some(InferencePreset::Unknown), InferenceTask::Predict, &Default::default())
-            .is_err()
-    );
-    assert!(
-        resolve_inference(
-            &coco,
-            Some(InferencePreset::Balanced),
-            InferenceTask::Unknown,
-            &Default::default()
-        )
-        .is_err()
-    );
+    let o2o = PresetOverrides { head: Some(HeadMode::O2o), ..Default::default() };
+    assert!(resolve(Balanced, Predict, o2o).is_err());
+    assert!(resolve(InferencePreset::Unknown, Predict, Default::default()).is_err());
+    assert!(resolve(Balanced, InferenceTask::Unknown, Default::default()).is_err());
     for bad_ov in [
         PresetOverrides { conf: Some(f32::NAN), ..Default::default() },
         PresetOverrides { iou: Some(f32::INFINITY), ..Default::default() },
@@ -434,9 +244,7 @@ fn explicit_overrides_win_and_unsupported_combinations_are_handled_clearly() {
         PresetOverrides { max_det: Some(0), ..Default::default() },
         PresetOverrides { imgsz: Some(650), ..Default::default() },
     ] {
-        assert!(
-            resolve_inference(&coco, Some(InferencePreset::Fast), InferenceTask::Predict, &bad_ov).is_err()
-        );
+        assert!(resolve(Fast, Predict, bad_ov).is_err());
     }
 }
 

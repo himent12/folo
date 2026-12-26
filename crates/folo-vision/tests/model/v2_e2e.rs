@@ -68,7 +68,7 @@ fn folo2_trainer_default_recipe_ema_and_bit_exact_resume() {
         ..TrainConfig::for_arch("folo2-n")
     };
     let (log_a, log_b2) = run_and_assert_resume_bit_exact_with(
-        cfg,
+        cfg.clone(),
         &data,
         &dir_a,
         &dir_b,
@@ -90,22 +90,7 @@ fn folo2_trainer_default_recipe_ema_and_bit_exact_resume() {
 
     // Explicit AdamW bit-exact resume on v2
     let (da_w, db_w) = (TestDir::new("folo2-adamw-cont"), TestDir::new("folo2-adamw-resume"));
-    let cfg_w = TrainConfig {
-        optimizer: OptimizerChoice::Adamw,
-        cautious_wd: false,
-        lr0: 1e-3,
-        ..TrainConfig {
-            device: "cpu".into(),
-            epochs: 2,
-            batch: 2,
-            nbs: 4,
-            imgsz: 64,
-            warmup_epochs: 1.0,
-            workers: 1,
-            augment: AugmentConfig { close_mosaic: 1, ..Default::default() },
-            ..TrainConfig::for_arch("folo2-n")
-        }
-    };
+    let cfg_w = TrainConfig { optimizer: OptimizerChoice::Adamw, cautious_wd: false, lr0: 1e-3, ..cfg };
     run_and_assert_resume_bit_exact_with(
         cfg_w,
         &data,

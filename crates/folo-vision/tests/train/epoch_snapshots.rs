@@ -19,22 +19,15 @@ fn tiny_data() -> TrainData {
 }
 
 fn tiny_v2_cfg(epochs: u32, keep_last_epochs: u32) -> TrainConfig {
-    let mut cfg = TrainConfig::for_arch("folo2-n");
-    cfg.epochs = epochs;
-    cfg.batch = 1;
-    cfg.nbs = 1;
-    cfg.imgsz = 64;
-    cfg.device = "cpu".into();
-    cfg.workers = 0;
-    cfg.optimizer = OptimizerChoice::Musgd;
-    cfg.lr0 = 0.01;
-    cfg.warmup_epochs = 0.0;
-    cfg.seed = 17;
-    cfg.augment = AugmentConfig::none();
-    cfg.aux_head_gain = 0.3;
-    cfg.ema = true;
-    cfg.keep_last_epochs = keep_last_epochs;
-    cfg
+    TrainConfig {
+        optimizer: OptimizerChoice::Musgd,
+        lr0: 0.01,
+        aux_head_gain: 0.3,
+        ema: true,
+        keep_last_epochs,
+        seed: 17,
+        ..crate::common::tiny_v2(epochs, 1)
+    }
 }
 
 fn epoch_snapshot_files(weights_dir: &Path) -> Vec<String> {
@@ -188,15 +181,9 @@ fn keep_last_epochs_v2_aux_head_prunes_soups_resumes_and_matches_zero_baseline()
     assert_eq!(resumed.config().keep_last_epochs, 2);
     assert_eq!(resumed.run().unwrap().epochs_completed, 4);
     assert_eq!(epoch_snapshot_files(&weights_res), ["epoch_003.folo", "epoch_004.folo"]);
-    assert_eq!(ckpt_tensors(&weights_on.join("last.folo")), ckpt_tensors(&weights_res.join("last.folo")));
-    assert_eq!(
-        ckpt_tensors(&weights_on.join("epoch_003.folo")),
-        ckpt_tensors(&weights_res.join("epoch_003.folo"))
-    );
-    assert_eq!(
-        ckpt_tensors(&weights_on.join("epoch_004.folo")),
-        ckpt_tensors(&weights_res.join("epoch_004.folo"))
-    );
+    for name in ["last.folo", "epoch_003.folo", "epoch_004.folo"] {
+        assert_eq!(ckpt_tensors(&weights_on.join(name)), ckpt_tensors(&weights_res.join(name)), "{name}");
+    }
 }
 
 #[test]
