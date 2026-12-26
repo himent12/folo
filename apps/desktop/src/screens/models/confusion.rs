@@ -595,8 +595,7 @@ mod tests {
 
     #[test]
     fn matrix_keyboard_follows_the_global_class_across_both_pages_at_minimum_size() {
-        let mut h = AppHarness::open_at(960., 620.);
-        h.settle();
+        let mut h = AppHarness::settled_at(960., 620.);
         let spec = crate::scenario::Spec::parse("model+matrix-focus+many-classes");
         h.drive_settle(|this, w, cx| crate::scenario::apply(this, &spec, w, cx));
         assert_eq!(h.read(|t| t.cm_cell), Some((72, 74)));
@@ -620,15 +619,14 @@ mod tests {
 
     #[test]
     fn many_class_confusion_matrix_keeps_missed_column_width_and_fill() {
-        let mut h = AppHarness::open_at(960., 2400.);
-        h.settle();
+        let mut h = AppHarness::settled_at(960., 2400.);
         let n_classes = 25usize;
         let mut conf = vec![vec![0u32; n_classes + 1]; n_classes + 1];
         for row in conf.iter_mut().take(n_classes) {
             row[n_classes] = 4;
         }
         let mid = h.drive_settle(|this, w, cx| {
-            let mut m = this.store.models.ready().unwrap()[0].clone();
+            let mut m = this.model_list()[0].clone();
             m.classes = (0..n_classes).map(|i| format!("cls{i:02}")).collect();
             let mid = m.id.clone();
             if let Load::Ready(list) = &mut this.store.models {

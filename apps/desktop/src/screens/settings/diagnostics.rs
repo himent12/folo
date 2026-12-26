@@ -248,8 +248,7 @@ mod tests {
         for unsafe_input in ["1.2", "123456.0.1", "0.3.7\nextra", "1.2.3.4", "1.2.3+workspace"] {
             assert_eq!(version(unsafe_input), None);
         }
-        let mut h = AppHarness::open_keys(960., 620., Mode::Light);
-        h.nav(Route::Settings);
+        let mut h = AppHarness::keys_on(960., 620., Mode::Light, Route::Settings);
         h.activate_settle("set-jump-Diagnostics");
         h.assert_focused("set-check-system");
         let seq = h.read(|app| app.system_seq);

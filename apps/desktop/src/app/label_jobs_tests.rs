@@ -20,7 +20,46 @@ use crate::label::{
 use crate::store::Load;
 use crate::theme::Mode;
 
-const JOB: &str = "lb_4f10";
+pub(super) const JOB: &str = "lb_4f10";
+
+/// Open the same seeded job for keyboard review and pointer editing.
+pub(super) fn open_job(width: f32, height: f32, mode: Mode) -> (Arc<MockBackend>, AppHarness) {
+    let api = mock();
+    let mut h = AppHarness::open_api_keys(api.clone(), width, height, mode);
+    h.nav(Route::LabelJob(JOB.into()));
+    (api, h)
+}
+
+#[test]
+fn switching_agents_resets_model_fast_and_effort_in_labeling_and_rl() {
+    use crate::api::{LabelAgentId, LabelEffort};
+
+    let mut h = AppHarness::open_keys(1440., 960., Mode::Dark);
+    for (route, agent, model, fast, effort) in [
+        (Route::LabelJob(JOB.into()), "label-agent", "label-model", "label-fast", LabelEffort::Low),
+        (Route::Rl, "rl-agent-select", "rl-model-select", "rl-fast", LabelEffort::High),
+    ] {
+        h.nav(route);
+        let settings = |app: &super::FoloApp| match &app.route {
+            Route::LabelJob(_) => (app.label.agent_id, app.label.model_idx, app.label.fast, app.label.effort),
+            Route::Rl => (Some(app.rl.agent_id), app.rl.model_idx, app.rl.fast, app.rl.effort),
+            other => panic!("unexpected route while selecting {agent}: {other:?}"),
+        };
+        // Pick Codex, then its first non-default model, and enable Fast.
+        for menu in [agent, model] {
+            h.activate(menu);
+            h.assert_menu(Some(menu));
+            h.press_all(&["home", "down", "enter"]);
+        }
+        h.activate(fast);
+        assert_eq!(h.read(settings), (Some(LabelAgentId::Codex), 1, true, LabelEffort::Medium), "{agent}");
+
+        h.activate(agent);
+        h.press_all(&["end", "enter"]);
+        assert_eq!(h.read(settings), (Some(LabelAgentId::Antigravity), 0, false, effort), "{agent}");
+        h.assert_unmounted(&[fast]);
+    }
+}
 
 #[test]
 fn validation_routing_palette_job_crud_and_unsupported_backends() {
@@ -112,19 +151,26 @@ fn validation_routing_palette_job_crud_and_unsupported_backends() {
 
 #[test]
 fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
-    let api = mock();
-    let mut h = AppHarness::open_api_keys(api.clone(), 1120., 720., Mode::Dark);
-    h.nav(Route::LabelJob(JOB.into()));
+    let (api, mut h) = open_job(1120., 720., Mode::Dark);
     let before = h.read(|t| t.label_job_by_id(JOB).unwrap().clone());
     assert!(before.counts.boxes > 0 && before.classes.len() > 1);
     // A job event can omit boxes on non-labeled images from the aggregate.
     // The loaded annotations must still protect class positions.
     h.act(|t, _| {
-        t.label.jobs.ready_mut().unwrap().iter_mut().find(|j| j.id == JOB).unwrap().counts.boxes = 0;
+        t.label_job_mut(JOB).counts.boxes = 0;
         assert!(t.label_job_has_boxes(JOB));
     });
     h.activate_settle("label-edit");
     h.assert_mounted(&["label-edit-submit", "label-edit-cancel"]);
+    let assert_error = |h: &mut AppHarness, message: &str| {
+        h.read(|app| {
+            let error = app.label.new_job.as_ref().unwrap().error.as_ref();
+            assert!(
+                error.is_some_and(|e| e.message.contains(message)),
+                "expected {message:?}, got {error:?}"
+            );
+        });
+    };
     let mut swapped = before.classes.clone();
     swapped.swap(0, 1);
     for text in ["missing classes".to_string(), swapped.join(", ")] {
@@ -133,15 +179,7 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
             t.set_text(&f.classes, &text, cx);
             t.submit_label_form(cx);
         });
-        h.check(|t| {
-            t.label
-                .new_job
-                .as_ref()
-                .unwrap()
-                .error
-                .as_ref()
-                .is_some_and(|e| e.message.contains("class position"))
-        });
+        assert_error(&mut h, "class position");
     }
     let mut changed = before.classes.clone();
     changed[0] = "seal".into();
@@ -184,15 +222,7 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
         t.set_text(&f.instructions, "Overwrite", cx);
         t.submit_label_form(cx);
     });
-    h.check(|t| {
-        t.label
-            .new_job
-            .as_ref()
-            .unwrap()
-            .error
-            .as_ref()
-            .is_some_and(|e| e.message.contains("changed on the server"))
-    });
+    assert_error(&mut h, "changed on the server");
     h.press_settle("escape");
     h.assert_route(Route::LabelJob(JOB.into()));
     h.activate_settle("label-edit");
@@ -293,9 +323,7 @@ fn class_changes_discard_incompatible_redo_after_save_relist_or_event() {
 
 #[test]
 fn review_workspace_keyboard_mutations_conflicts_agent_and_export() {
-    let api = mock();
-    let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Light);
-    h.nav(Route::LabelJob(JOB.into()));
+    let (api, mut h) = open_job(1280., 800., Mode::Light);
 
     h.mutate_settle(|t| {
         t.label.img_filter = LabelImageFilter::ToReview;

@@ -8,7 +8,6 @@ use std::time::Duration;
 use folo_ui::{point, px};
 
 use super::test_helpers::{AppHarness, down_err, err_load, mk_box, mk_sample, sec};
-pub(crate) use super::test_helpers::{drive, open, open_with};
 use super::{DeleteTarget, FoloApp, LogFilter, NewRunForm, Route, RunFilter, SampleView, ServerMode};
 use crate::api::{
     Backend, BenchSource, ImageInfo, IssueCounts, Loss, RunExt, RunMetrics, RunSamples, RunStatus, Step,
@@ -199,8 +198,7 @@ fn new_run_form_suggestions_gpu_empty_server_submit_and_synth_enter() {
     h.press("enter");
     h.check_eq(|t| t.synth.as_ref().unwrap().sent_name.clone(), "shapes".into());
 
-    let mut h = AppHarness::open();
-    h.settle();
+    let mut h = AppHarness::settled();
     let first = h.drive_settle(|t, w, cx| {
         let id = t.run_list()[0].id.clone();
         t.navigate(Route::Run(id.clone()), w, cx);
@@ -304,8 +302,7 @@ fn deletes_cleanup_concurrent_forms_and_palette_survival() {
         );
     });
 
-    let mut h = AppHarness::open();
-    h.settle();
+    let mut h = AppHarness::settled();
     let (rid, cancel, before) = h.act(|t, _| {
         let id = t.run_list()[0].id.clone();
         let (_tx, rx) = channel();
@@ -516,8 +513,7 @@ fn runs_filter_recovery_toasts_non_finite_ips_inspector_focus_and_close_confirm(
     };
     let steps = vec![mk(1, 100.), mk(2, f32::NAN), mk(3, f32::INFINITY), mk(4, 140.)];
     assert_eq!(RunData::new(RunMetrics { steps, epochs: vec![] }, 10).recent_ips(10), vec![100., 140.]);
-    let mut h = AppHarness::open();
-    h.settle();
+    let mut h = AppHarness::settled();
     let live = h.act_settle(|t, _| {
         let id = t.store.live_run().unwrap().id.clone();
         if let Some(Load::Ready(d)) = t.store.run_data.get_mut(&id) {

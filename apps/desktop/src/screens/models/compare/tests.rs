@@ -196,7 +196,7 @@ fn model_compare_screen_opens_switches_baseline_and_copies_csv_and_markdown() {
     h.check(|t| t.model_compare.ids[0] == initial[1]);
     h.assert_focused(&format!("model-cmp-open-{}", initial[1]));
     h.press_settle("b");
-    h.drive(|this, _, cx| {
+    h.act(|this, cx| {
         assert_eq!(
             (this.route.clone(), this.model_compare.ids.first().map(String::as_str)),
             (Route::ModelCompare, Some("m_7c12"))
@@ -303,7 +303,7 @@ fn live_comparison_snapshot() {
     h.assert_focused(&format!("model-cmp-open-{}", b.id));
     h.check(|app| bottom == 0. || f32::from(app.page_scroll.offset().y) > bottom);
     h.capture_live("compare-rotated");
-    h.drive(|app, _, cx| {
+    h.act(|app, cx| {
         assert_eq!(app.model_compare.ids[0], b.id);
         for md in [false, true] {
             app.export_model_compare(md, false, cx);

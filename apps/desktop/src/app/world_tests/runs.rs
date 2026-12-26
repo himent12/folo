@@ -17,13 +17,10 @@ fn world_datasets_runs_models_e2e_shortcuts_and_next_selection() {
     let mut h = open_world(1280., 800.);
 
     // 1. Datasets: generate synthetic, verify episodes, delete, verify next auto-select fetches episodes.
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Datasets, cx));
+    h.world_tab(WorldTab::Datasets);
     let before_ds = h.read(|t| t.world.datasets.ready().unwrap().datasets.len());
     h.activate_settle("world-ds-synth-open");
-    h.drive(|t, _, cx| {
-        let input = t.world.synth_form.as_ref().unwrap().name.clone();
-        t.set_text(&input, "test-arena-mini", cx);
-    });
+    h.set_input(|t| t.world.synth_form.as_ref().unwrap().name.clone(), "test-arena-mini");
     h.activate_settle("world-synth-submit");
     let new_ds_id = h.read(|t| {
         let list = &t.world.datasets.ready().unwrap().datasets;
@@ -34,11 +31,11 @@ fn world_datasets_runs_models_e2e_shortcuts_and_next_selection() {
         t.world.inspector.dataset == new_ds_id
             && t.world.inspector.page.ready().is_some_and(|p| !p.episodes.is_empty())
     });
-    h.drive_settle(|t, _, cx| t.world_delete_dataset(new_ds_id, cx));
+    h.act_settle(|t, cx| t.world_delete_dataset(new_ds_id, cx));
     assert_eq!(h.read(|t| t.world.datasets.ready().unwrap().datasets.len()), before_ds);
     assert!(h.read(|t| t.world.selected_dataset_id.as_deref() == Some("wds_arena")
         && t.world.inspector.dataset == "wds_arena"));
-    h.drive_settle(|t, _, cx| t.world_delete_dataset("wds_arena".into(), cx));
+    h.act_settle(|t, cx| t.world_delete_dataset("wds_arena".into(), cx));
     h.check(|t| {
         t.world.selected_dataset_id.as_deref() == Some("wds_breakout")
             && t.world.inspector.dataset == "wds_breakout"
@@ -47,52 +44,48 @@ fn world_datasets_runs_models_e2e_shortcuts_and_next_selection() {
 
     // 2. Form shortcuts scoped to active tab.
     h.activate_settle("world-ds-synth-open");
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Playground, cx));
+    h.world_tab(WorldTab::Playground);
     assert!(!h.drive(|t, w, cx| t.dismiss_world_form(w, cx)) && !h.drive(|t, _, cx| t.submit_world_form(cx)));
     assert!(h.read(|t| t.world.synth_form.is_some()));
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.world_tab(WorldTab::Runs);
     h.activate_settle("world-run-new-open");
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Datasets, cx));
+    h.world_tab(WorldTab::Datasets);
     assert!(h.drive(|t, w, cx| t.dismiss_world_form(w, cx)));
     h.check(|t| t.world.synth_form.is_none() && t.world.new_run_form.is_some());
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.world_tab(WorldTab::Runs);
     assert!(h.drive(|t, w, cx| t.dismiss_world_form(w, cx)));
     h.check(|t| t.world.new_run_form.is_none());
 
     // 3. Runs: create, stop, delete, and auto-select next run fetches metrics.
-    let before_runs = h.read(|t| t.world.runs.ready().unwrap().runs.len());
+    let before_runs = h.read(|t| t.world_runs().len());
     h.activate_settle("world-run-new-open");
-    h.drive(|t, _, cx| {
-        let input = t.world.new_run_form.as_ref().unwrap().name.clone();
-        t.set_text(&input, "arena-exp-1", cx);
-    });
+    h.set_input(|t| t.world_run_form().name.clone(), "arena-exp-1");
     h.activate_settle("world-run-submit");
     let new_run_id = h.read(|t| {
-        let runs = &t.world.runs.ready().unwrap().runs;
+        let runs = t.world_runs();
         assert_eq!(runs.len(), before_runs + 1);
         let r = runs.iter().find(|r| r.name == "arena-exp-1").unwrap();
         assert_eq!(r.status, RunStatus::Running);
         r.id.clone()
     });
     h.check(|t| t.world.run_metrics.get(&new_run_id).and_then(|l| l.ready()).is_some());
-    h.drive_settle(|t, _, cx| t.world_stop_run(new_run_id.clone(), cx));
-    h.check(|t| {
-        t.world.runs.ready().unwrap().runs.iter().find(|r| r.id == new_run_id).unwrap().status
-            == RunStatus::Stopped
-    });
-    h.drive_settle(|t, _, cx| t.world_delete_run(new_run_id, cx));
-    assert!(h.read(|t| t.world.runs.ready().unwrap().runs.len() == before_runs
-        && t.world.selected_run_id.as_deref() == Some("wrun_c303")));
+    h.act_settle(|t, cx| t.world_stop_run(new_run_id.clone(), cx));
+    h.check(|t| t.world_runs().iter().find(|r| r.id == new_run_id).unwrap().status == RunStatus::Stopped);
+    h.act_settle(|t, cx| t.world_delete_run(new_run_id, cx));
+    assert!(
+        h.read(|t| t.world_runs().len() == before_runs
+            && t.world.selected_run_id.as_deref() == Some("wrun_c303"))
+    );
     assert!(h.read(|t| !t.world.run_metrics.contains_key("wrun_b202")));
-    h.drive_settle(|t, _, cx| t.world_stop_run("wrun_c303".into(), cx));
-    h.drive_settle(|t, _, cx| t.world_delete_run("wrun_c303".into(), cx));
+    h.act_settle(|t, cx| t.world_stop_run("wrun_c303".into(), cx));
+    h.act_settle(|t, cx| t.world_delete_run("wrun_c303".into(), cx));
     h.check(|t| {
         t.world.selected_run_id.as_deref() == Some("wrun_b202")
             && t.world.run_metrics.get("wrun_b202").and_then(|l| l.ready()).is_some()
     });
 
     // 4. Models: evaluate, export f16/f32, and open continuous model in Playground.
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Models, cx));
+    h.world_tab(WorldTab::Models);
     h.activate_settle("world-model-eval-wm_arena");
     h.check(|t| {
         t.world
@@ -104,15 +97,13 @@ fn world_datasets_runs_models_e2e_shortcuts_and_next_selection() {
     for (fmt, msg) in
         [(WorldExportFormat::FoloF16, "Exported folo-f16"), (WorldExportFormat::FoloF32, "Exported folo-f32")]
     {
-        h.drive_settle(|t, _, cx| t.world_export_model("wm_arena".into(), fmt, cx));
+        h.act_settle(|t, cx| t.world_export_model("wm_arena".into(), fmt, cx));
         h.check(|t| t.toasts.iter().any(|x| x.title.contains(msg)));
     }
     h.activate_settle("world-model-play-wm_drive");
-    h.check(|t| {
-        t.world.tab == WorldTab::Playground && t.world.session.as_ref().unwrap().model_id == "wm_drive"
-    });
-    h.drive_settle(|t, _, cx| t.world_step(WorldAction::Continuous(vec![0.25, 0.5]), cx));
-    h.check(|t| t.world.session.as_ref().unwrap().step == 1);
+    h.check(|t| t.world.tab == WorldTab::Playground && t.world_session().model_id == "wm_drive");
+    h.act_settle(|t, cx| t.world_step(WorldAction::Continuous(vec![0.25, 0.5]), cx));
+    h.check(|t| t.world_session().step == 1);
 }
 
 #[test]
@@ -120,35 +111,29 @@ fn world_new_run_amp_wxh_sota_vae_and_cloud_compute_submission() {
     // 1. CPU-only vs AMP-capable server: default false, capability clamp, toggle on.
     let (cpu_api, mut h) = open_world_spy(false, WorldTab::Runs);
     h.activate_settle("world-run-new-open");
-    assert!(!h.read(|t| t.world.new_run_form.as_ref().unwrap().amp) && !h.is_mounted("world-run-amp"));
-    h.drive(|t, _, _| t.world.new_run_form.as_mut().unwrap().amp = true);
+    assert!(!h.read(|t| t.world_run_form().amp) && !h.is_mounted("world-run-amp"));
+    h.act(|t, _| t.world.new_run_form.as_mut().unwrap().amp = true);
     h.activate_settle("world-run-submit");
     assert!(!cpu_api.created_runs.lock().unwrap().last().unwrap().amp);
 
     let (api, mut h) = open_world_spy(true, WorldTab::Runs);
     h.activate_settle("world-run-new-open");
-    assert!(!h.read(|t| t.world.new_run_form.as_ref().unwrap().amp) && h.is_mounted("world-run-amp"));
+    assert!(!h.read(|t| t.world_run_form().amp) && h.is_mounted("world-run-amp"));
     h.activate_settle("world-run-submit");
     assert!(!api.created_runs.lock().unwrap().pop().unwrap().amp);
     h.activate_settle("world-run-new-open");
     h.activate_settle("world-run-amp");
-    assert!(h.read(|t| t.world.new_run_form.as_ref().unwrap().amp));
+    assert!(h.read(|t| t.world_run_form().amp));
     h.activate_settle("world-run-submit");
     assert!(api.created_runs.lock().unwrap().pop().unwrap().amp);
 
     // 2. Invalid non-multiple-of-8 width blocks submission; W×H + SOTA + cloud omits local VAE.
     h.activate_settle("world-run-new-open");
-    h.drive(|t, _, cx| {
-        let wi = t.world.new_run_form.as_ref().unwrap().width_input.clone();
-        t.set_text(&wi, "70", cx);
-    });
+    h.set_input(|t| t.world_run_form().width_input.clone(), "70");
     h.activate_settle("world-run-submit");
-    assert!(
-        api.created_runs.lock().unwrap().is_empty()
-            && h.read(|t| t.world.new_run_form.as_ref().unwrap().width_invalid)
-    );
+    assert!(api.created_runs.lock().unwrap().is_empty() && h.read(|t| t.world_run_form().width_invalid));
 
-    h.drive_settle(|t, _, cx| {
+    h.act_settle(|t, cx| {
         t.world_apply_size_preset(128, 72, cx);
         let f = t.world.new_run_form.as_mut().unwrap();
         (
@@ -167,7 +152,7 @@ fn world_new_run_amp_wxh_sota_vae_and_cloud_compute_submission() {
         t.world_sync_compute(cx);
     });
     h.settle();
-    assert!(h.read(|t| t.world.new_run_form.as_ref().unwrap().offer.is_some()));
+    assert!(h.read(|t| t.world_run_form().offer.is_some()));
 
     h.activate_settle("world-run-submit");
     let cfg = api.created_runs.lock().unwrap().pop().unwrap();
@@ -189,7 +174,7 @@ fn world_new_run_amp_wxh_sota_vae_and_cloud_compute_submission() {
     );
     assert_eq!(cfg.compute.as_ref().unwrap().max_hours, 6.0);
 
-    let created = h.read(|t| t.world.runs.ready().unwrap().runs[0].clone());
+    let created = h.read(|t| t.world_runs()[0].clone());
     assert!(
         created.cloud.as_ref().map(|c| c.phase) == Some(CloudPhase::Training)
             && created.config.resolved_size() == [128, 72]
@@ -198,18 +183,16 @@ fn world_new_run_amp_wxh_sota_vae_and_cloud_compute_submission() {
             && h.read(|t| t.instances_missing())
     );
     h.frame();
-    h.drive_settle(|t, _, cx| t.world_stop_run(created.id, cx));
+    h.act_settle(|t, cx| t.world_stop_run(created.id, cx));
     h.check(|t| {
-        let s = &t.world.runs.ready().unwrap().runs[0];
+        let s = &t.world_runs()[0];
         s.status == RunStatus::Stopped && s.has_checkpoint && s.has_best
     });
 
     // Local run with Spatial VAE submits vae_id without cloud compute.
     h.activate_settle("world-run-new-open");
-    h.drive_settle(|t, _, cx| {
-        let vae = t.world.new_run_form.as_ref().unwrap().vae_id.clone();
-        t.set_text(&vae, "vae_wide_128", cx);
-    });
+    h.set_input(|t| t.world_run_form().vae_id.clone(), "vae_wide_128");
+    h.settle();
     h.activate_settle("world-run-submit");
     let local = api.created_runs.lock().unwrap().pop().unwrap();
     assert_eq!((local.vae_id.as_deref(), local.compute.is_none()), (Some("vae_wide_128"), true));
@@ -224,7 +207,7 @@ fn world_diagnostics_mid_run_checkpoints_sparse_eval_and_live_polling() {
     *api.models_override.lock().unwrap() = Some(models_latent);
     let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark);
     h.nav(Route::World);
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.world_tab(WorldTab::Runs);
     h.frame();
     h.activate_settle("world-run-new-open");
     h.frame();
@@ -234,7 +217,7 @@ fn world_diagnostics_mid_run_checkpoints_sparse_eval_and_live_polling() {
     h.assert_keys(&["world-run-test-best", "world-run-test-last", "world-run-play-wrun_c303"]);
 
     for (btn, want_ckpt) in [("world-run-test-best", "best"), ("world-run-test-last", "last")] {
-        h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Runs, cx));
+        h.world_tab(WorldTab::Runs);
         h.activate_settle(btn);
         let req = api.created_session_reqs.lock().unwrap().last().cloned().unwrap();
         assert_eq!(
@@ -248,20 +231,17 @@ fn world_diagnostics_mid_run_checkpoints_sparse_eval_and_live_polling() {
         });
     }
     *api.models_override.lock().unwrap() = Some(WorldModelList { models: Vec::new() });
-    h.drive_frame(|t, _, cx| {
-        t.world.models = crate::store::Load::Ready(WorldModelList { models: Vec::new() });
-        cx.notify();
-    });
+    h.mutate_frame(|t| t.world.models = crate::store::Load::Ready(WorldModelList { models: Vec::new() }));
     h.assert_keys(&["world-start-session", "world-reset-session"]);
 
-    h.drive_settle(|t, _, cx| {
+    h.act_settle(|t, cx| {
         t.world_set_tab(WorldTab::Runs, cx);
         t.world_select_run("wrun_b202".into(), cx);
     });
     h.activate_settle("world-run-test-best");
-    let sess_id = h.read(|t| t.world.session.as_ref().unwrap().id.clone());
+    let sess_id = h.read(|t| t.world_session().id.clone());
     assert_eq!(h.read(|t| t.world.active_run_source.clone()), Some(("wrun_b202".into(), "best".into())));
-    h.drive_settle(|t, _, cx| {
+    h.act_settle(|t, cx| {
         t.world_set_tab(WorldTab::Runs, cx);
         t.world_delete_run("wrun_b202".into(), cx);
     });
@@ -274,13 +254,10 @@ fn world_diagnostics_mid_run_checkpoints_sparse_eval_and_live_polling() {
     runs_prog.runs[0].epoch = 25;
     *api.runs_override.lock().unwrap() = Some(runs_prog.clone());
     let m0 = api.metrics_poll_count.load(Ordering::SeqCst);
-    h.drive_settle(|t, _, cx| {
+    h.act_settle(|t, cx| {
         t.world_pump(20, cx);
     });
-    assert!(
-        h.read(|t| t.world.runs.ready().unwrap().runs[0].epoch == 25)
-            && api.metrics_poll_count.load(Ordering::SeqCst) > m0
-    );
+    assert!(h.read(|t| t.world_runs()[0].epoch == 25) && api.metrics_poll_count.load(Ordering::SeqCst) > m0);
 
     let mut runs_done = runs_prog;
     (runs_done.runs[0].status, runs_done.runs[0].epoch, runs_done.runs[0].model_id) =
@@ -292,16 +269,16 @@ fn world_diagnostics_mid_run_checkpoints_sparse_eval_and_live_polling() {
     models_next.models.insert(0, nm);
     *api.models_override.lock().unwrap() = Some(models_next);
     let m1 = api.metrics_poll_count.load(Ordering::SeqCst);
-    h.drive_settle(|t, _, cx| {
+    h.act_settle(|t, cx| {
         t.world_pump(40, cx);
     });
     h.check(|t| {
-        t.world.runs.ready().unwrap().runs[0].status == RunStatus::Completed
+        t.world_runs()[0].status == RunStatus::Completed
             && t.world.models.ready().unwrap().models.iter().any(|m| m.id == "wm_new_trained")
     });
     assert!(api.metrics_poll_count.load(Ordering::SeqCst) > m1);
     let r_after = api.runs_poll_count.load(Ordering::SeqCst);
-    h.drive_settle(|t, _, cx| {
+    h.act_settle(|t, cx| {
         t.world_pump(60, cx);
         t.world_pump(80, cx);
     });
@@ -344,8 +321,7 @@ fn world_diagnostics_mid_run_checkpoints_sparse_eval_and_live_polling() {
     assert!(latest_eval_world_epoch(&pre_eval).is_none() && world_acs_eval_points(&pre_eval).is_empty());
 
     *api.metrics_override.lock().unwrap() = Some(metrics);
-    h.drive_frame(|t, _, cx| {
+    h.mutate_frame(|t| {
         t.world.run_metrics.insert("wrun_c303".into(), crate::store::Load::Ready(pre_eval));
-        cx.notify();
     });
 }

@@ -323,7 +323,7 @@ fn predict_int8_recalibration_utf8_and_threshold_handoff() {
 fn model_detail_renders_selective_f32_quantize_controls() {
     let mut h = AppHarness::open();
     h.drive_settle(|this, w, cx| {
-        let mid = this.store.models.ready().unwrap()[0].id.clone();
+        let mid = this.model_list()[0].id.clone();
         (this.model_cli.mode, this.model_cli.export_format, this.model_cli.quant_f32_policy) =
             (ModelCliMode::Export, CliExportFormat::Int8Quantize, QuantF32Policy::Auto);
         this.navigate(Route::Model(mid), w, cx);
@@ -332,7 +332,7 @@ fn model_detail_renders_selective_f32_quantize_controls() {
     let update = |h: &mut AppHarness, f: fn(&mut ModelCliState)| {
         h.notify_frame(|t, _| {
             f(&mut t.model_cli);
-            t.focus.borrow_mut().clear();
+            t.clear_focus();
         });
     };
     update(&mut h, |c| c.quant_f32_policy = QuantF32Policy::P5Tail);
@@ -351,7 +351,7 @@ fn model_detail_renders_selective_f32_quantize_controls() {
     update(&mut h, |c| c.quant_f32_policy = QuantF32Policy::None);
     h.assert_no_keys(&["model-cli-predict-quant-f32-macs"]);
     h.drive(|this, w, cx| {
-        let models = this.store.models.ready().unwrap();
+        let models = this.model_list();
         let next_mid = models.get(1).unwrap_or(&models[0]).id.clone();
         this.model_cli.predict_int8_target = Some(PredictInt8Target::QuantizedOutput);
         this.navigate(Route::Model(next_mid), w, cx);

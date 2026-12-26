@@ -31,7 +31,7 @@ fn real_server_world_episodes() {
     let expected = api.world_episode(&id, &last.id).unwrap();
     let mut h = AppHarness::open_live(api, 1280., 900., Mode::Dark);
     h.nav(Route::World);
-    h.act_settle(|t, cx| t.world_set_tab(WorldTab::Datasets, cx));
+    h.world_tab(WorldTab::Datasets);
     h.act_settle(|t, cx| t.world_select_dataset(id, cx));
     h.activate_settle("world-ep-page-next");
     h.act_settle(|t, cx| t.world_select_episode(page.episodes.len() - 1, cx));
@@ -130,10 +130,7 @@ fn world_episode_scrub_coalesces_requests_and_retries_without_changing_position(
     let (api, mut h) = open_world_spy(true, WorldTab::Datasets);
     h.check(|t| t.world.inspector.frame.ready().is_some() && t.world.inspector.last() >= 4);
     api.frame_requests.lock().unwrap().clear();
-    let (gate, entered, release) = CallGate::pair();
-    *api.episode_gate.lock().unwrap() = Some(gate);
-    h.step_cx(1, |t, cx| t.world_seek_frame(1, cx));
-    entered.recv().unwrap();
+    let release = CallGate::hold(&api.episode_gate, &mut h, |t, cx| t.world_seek_frame(1, cx));
     h.step_cx(1, |t, cx| {
         for i in 2..=4 {
             t.world_seek_frame(i, cx);
@@ -155,10 +152,7 @@ fn world_episode_scrub_coalesces_requests_and_retries_without_changing_position(
 fn world_episode_late_image_cannot_replace_a_different_dataset() {
     let (api, mut h) = open_world_spy(true, WorldTab::Datasets);
     h.check(|t| t.world.inspector.dataset == "wds_arena" && t.world.inspector.last() > 0);
-    let (gate, entered, release) = CallGate::pair();
-    *api.episode_gate.lock().unwrap() = Some(gate);
-    h.step_cx(1, |t, cx| t.world_seek_frame(1, cx));
-    entered.recv().unwrap();
+    let release = CallGate::hold(&api.episode_gate, &mut h, |t, cx| t.world_seek_frame(1, cx));
     h.step_cx(1, |t, cx| t.world_select_dataset("wds_breakout".into(), cx));
     let current = h.upd(|t| t.world.inspector.frame.ready().unwrap().clone());
     release.send(()).unwrap();

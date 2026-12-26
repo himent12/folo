@@ -276,8 +276,7 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
 
 #[test]
 fn tables_keyboard_nav_live_filters_and_model_classes() {
-    let mut h = AppHarness::open_at(1280., 260.);
-    h.nav(Route::Runs);
+    let mut h = AppHarness::at_on(1280., 260., Route::Runs);
     let run_ids: Vec<_> = h.read(|t| t.run_list().iter().map(|r| r.id.clone()).collect());
     assert!(run_ids.len() >= 2);
     h.focus(&format!("run-row-{}", run_ids[0]));

@@ -750,8 +750,7 @@ mod tests {
     #[test]
     fn short_sidebar_keeps_tools_training_and_connection_clickable() {
         for (width, x) in [(960., 28.), (1120., 105.)] {
-            let mut h = AppHarness::open_at(width, 620.);
-            h.settle();
+            let mut h = AppHarness::settled_at(width, 620.);
             let live = h.read(|app| app.store.live_run().unwrap().id.clone());
             h.click_n(x, 327., 1);
             h.check_eq(|app| app.route.clone(), Route::Rl);
@@ -766,8 +765,7 @@ mod tests {
 
     #[test]
     fn training_status_exposes_public_progress_and_only_a_fresh_eta() {
-        let mut h = AppHarness::open_at(1280., 800.);
-        h.settle();
+        let mut h = AppHarness::settled_at(1280., 800.);
         let mut run = h.read(|app| app.store.live_run().unwrap().clone());
         run.name = "private-name".into();
         run.id = "private-id".into();

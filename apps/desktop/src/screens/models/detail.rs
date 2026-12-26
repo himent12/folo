@@ -453,7 +453,7 @@ mod tests {
     fn model_page_sorts_per_class_links_run_and_dataset_and_guards_export() {
         let mut h = AppHarness::open();
         let (mid, rid, dsid) = h.drive_settle(|this, w, cx| {
-            let m = this.store.models.ready().unwrap().iter().find(|m| m.run_id.is_some()).unwrap().clone();
+            let m = this.model_list().iter().find(|m| m.run_id.is_some()).unwrap().clone();
             let rid = m.run_id.clone().unwrap();
             let dsid = this.store.run(&rid).unwrap().config.dataset_id.clone();
             this.navigate(Route::Model(m.id.clone()), w, cx);
@@ -464,7 +464,7 @@ mod tests {
         h.press("enter");
         assert_eq!(h.read(|t| t.class_table_sort), Some(("map50", false)));
 
-        let before = h.drive(|this, _, cx| {
+        let before = h.act(|this, cx| {
             let before = this.toasts.len();
             this.hold_loading = true;
             this.export_model(mid.clone(), "onnx", cx);
@@ -481,7 +481,7 @@ mod tests {
             this.exporting.insert((mid.clone(), "folo-f16"));
         });
         h.activate("model-export");
-        h.drive(|this, _, cx| {
+        h.act(|this, cx| {
             assert!(this.export_open && this.export_hl == 1, "menu skips busy folo-f16 and highlights onnx");
             this.export_open = false;
             this.exporting.clear();

@@ -701,10 +701,10 @@ mod tests {
         ] {
             let path = dir.path().join(file);
             h.app.platform().answer_prompts(Some(vec![path.clone()]));
-            h.drive_settle(|this, _, cx| f(this, rid, cx));
+            h.act_settle(|this, cx| f(this, rid, cx));
             assert!(std::fs::read_to_string(&path).unwrap().starts_with(prefix), "{file}");
         }
-        h.drive(|this, _, cx| {
+        h.act(|this, cx| {
             for (mode, title) in [
                 (CheckpointCliMode::Val, "Copied val CLI command"),
                 (CheckpointCliMode::Predict, "Copied predict CLI command"),

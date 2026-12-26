@@ -456,7 +456,14 @@ fn benchmark_entry_images_error_analysis_and_system_unreachable_recovery() {
         mode: Arc<AtomicU8>,
     }
     impl Backend for ToggleSystemBackend {
-        delegate_backend_core!();
+        delegate_backend_core! {
+            fn export_model(&self, id: &str, fmt: &str) -> ApiResult<ExportResult>;
+            fn benches(&self) -> ApiResult<Vec<Bench>>;
+            fn bench_catalog(&self) -> ApiResult<BenchCatalog>;
+            fn bench_entries(&self, b: &str) -> ApiResult<Vec<BenchEntry>>;
+            fn bench_loops(&self, b: &str) -> ApiResult<Vec<BenchLoop>>;
+        }
+
         fn health(&self) -> ApiResult<Health> {
             match self.mode.load(Ordering::Relaxed) {
                 SYS_UNREACH => Err(api_err("server_unreachable", "Could not reach folo serve")),
@@ -475,21 +482,6 @@ fn benchmark_entry_images_error_analysis_and_system_unreachable_recovery() {
                 }),
                 _ => self.inner.system(),
             }
-        }
-        fn export_model(&self, id: &str, fmt: &str) -> ApiResult<ExportResult> {
-            self.inner.export_model(id, fmt)
-        }
-        fn benches(&self) -> ApiResult<Vec<Bench>> {
-            self.inner.benches()
-        }
-        fn bench_catalog(&self) -> ApiResult<BenchCatalog> {
-            self.inner.bench_catalog()
-        }
-        fn bench_entries(&self, b: &str) -> ApiResult<Vec<BenchEntry>> {
-            self.inner.bench_entries(b)
-        }
-        fn bench_loops(&self, b: &str) -> ApiResult<Vec<BenchLoop>> {
-            self.inner.bench_loops(b)
         }
     }
 

@@ -497,7 +497,7 @@ mod tests {
     use super::super::test_util::{fake_pred, open_compare_sample, sbox};
     use super::*;
     use crate::api::Backend;
-    use crate::app::tests::drive;
+    use crate::app::test_helpers::json_file;
 
     fn fake_model(id: &str, name: &str, classes: &[&str]) -> Model {
         let mut m = crate::api::mock::MockBackend::new(4200, true).models().unwrap().remove(0);
@@ -607,19 +607,17 @@ mod tests {
 
     #[test]
     fn playground_compare_renders_class_diff_filters_exports_and_ignores_stale_side() {
-        let (mut app, window) = open_compare_sample(true);
+        let mut h = open_compare_sample(true);
         let dir = folo_test_support::TestDir::new("desktop-play-cmp-diff-ui");
-        drive(&mut app, window, |this, _, cx| {
+        h.mutate_frame(|this| {
             let mid_a = this.play_shown_model().map(|m| m.id.clone()).unwrap_or_else(|| "m_a".into());
             let mid_b = this.play_shown_model_b().map(|m| m.id.clone()).unwrap_or_else(|| "m_b".into());
             this.play_pred =
                 Load::Ready(fake_pred(&mid_a, 11.0, vec![sbox(0, "circle", 0.91), sbox(1, "square", 0.82)]));
             this.play_compare.pred_b =
                 Load::Ready(fake_pred(&mid_b, 8.5, vec![sbox(0, "circle", 0.94), sbox(2, "triangle", 0.77)]));
-            cx.notify();
         });
-        app.frame(window.into());
-        drive(&mut app, window, |this, _, _| {
+        h.read(|this| {
             let keys = this.focus.borrow();
             for k in [
                 "play-cmp-cls-all",
@@ -633,22 +631,20 @@ mod tests {
             }
         });
         let out = dir.path().join("compare-ab.json");
-        app.platform().answer_prompts(Some(vec![out.clone()]));
-        drive(&mut app, window, |this, _, cx| this.export_play_json(cx));
-        app.run_until_idle();
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        h.answer_prompts(Some(vec![out.clone()]));
+        h.act(crate::app::FoloApp::export_play_json);
+        h.app.run_until_idle();
+        let v = json_file(&out);
         assert!(
             v["mode"] == "compare"
                 && v["comparison"]["class_diff"]["both"] == 1
                 && v["comparison"]["class_diff"]["only_a"] == 1
                 && v["comparison"]["class_diff"]["only_b"] == 1
         );
-        drive(&mut app, window, |this, _, _| {
-            assert!(this.toasts.iter().any(|t| t.title == "Exported A/B compare JSON"))
-        });
+        h.read(|this| assert!(this.toasts.iter().any(|t| t.title == "Exported A/B compare JSON")));
 
-        let (mut app2, window2) = open_compare_sample(false);
-        drive(&mut app2, window2, |this, _, cx| {
+        let mut second = open_compare_sample(false);
+        second.mutate_frame(|this| {
             let (mid_a, mid_b) =
                 (this.play_model.clone().unwrap(), this.play_compare.model_b.clone().unwrap());
             let image_gen = this.play_compare.pred_a_meta.as_ref().unwrap().image_gen;
@@ -669,11 +665,9 @@ mod tests {
             this.play_compare.pred_a_meta = mk_meta(mid_a, this.play_target);
             this.play_compare.pred_b = Load::Ready(fake_pred(&mid_b, 12.0, vec![sbox(1, "square", 0.88)]));
             this.play_compare.pred_b_meta = mk_meta(mid_b, Some(crate::local::Target::Cpu));
-            this.focus.borrow_mut().clear();
-            cx.notify();
+            this.clear_focus();
         });
-        app2.frame(window2.into());
-        drive(&mut app2, window2, |this, _, _| {
+        second.read(|this| {
             assert!(
                 this.pred_a_is_fresh()
                     && !this.pred_b_is_fresh()

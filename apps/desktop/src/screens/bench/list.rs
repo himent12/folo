@@ -432,9 +432,8 @@ mod tests {
         use crate::app::Route;
         use crate::app::test_helpers::AppHarness;
         use crate::store::Load;
-        let mut h = AppHarness::open();
-        h.nav(Route::Benches);
-        let (first, second) = h.drive_frame(|this, _, cx| {
+        let mut h = AppHarness::on(Route::Benches);
+        let (first, second) = h.act_frame(|this, cx| {
             let mut list = this.bench.list.ready().cloned().unwrap();
             assert!(!list.is_empty());
             if list.len() < 2 {
@@ -455,7 +454,7 @@ mod tests {
         h.key_down("up");
         assert!(h.is_focused(&format!("bench-row-{first}")));
 
-        let last_id = h.drive_frame(|this, _, cx| {
+        let last_id = h.act_frame(|this, cx| {
             let base = this.bench.list.ready().unwrap()[0].clone();
             let list: Vec<Bench> = (0..30)
                 .map(|i| Bench {

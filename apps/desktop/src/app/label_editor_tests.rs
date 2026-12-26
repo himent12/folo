@@ -2,13 +2,11 @@
 //! undo/redo, unsaved switch & route-exit guards, 409 conflicts, wheel zoom, stage stability,
 //! and sequence accelerators (`U`, `Ctrl+D`, `P`) with save-time guards.
 
-use std::sync::Arc;
-
 use folo_ui::{Focusable, Pixels, Point, point, px};
 
-use super::test_helpers::{AppHarness, assert_ring_unclipped, mk_box, mock, quads_in, sp};
+use super::label_jobs_tests::{JOB, open_job};
+use super::test_helpers::{AppHarness, assert_ring_unclipped, mk_box, quads_in, sp};
 use super::{FoloApp, Route};
-use crate::api::mock::MockBackend;
 use crate::api::{Backend, LabelImage, LabelImageStatus, LabelSource, UpdateLabelImage, label_box_revision};
 use crate::label::{
     EditTool, LabelEditor, LabelImageFilter, PendingImageSwitch, ResizeHandle, SelectedBox, TransformKind,
@@ -17,14 +15,6 @@ use crate::store::ImgKind;
 use crate::theme::Mode;
 use crate::viz::{Fit, image_rect, to_image};
 
-const JOB: &str = "lb_4f10";
-
-fn open_job(w: f32, h: f32, mode: Mode) -> (Arc<MockBackend>, AppHarness) {
-    let api = mock();
-    let mut h = AppHarness::open_api_keys(api.clone(), w, h, mode);
-    h.nav(Route::LabelJob(JOB.into()));
-    (api, h)
-}
 fn pick_labeled(h: &mut AppHarness) -> LabelImage {
     h.act_settle(|t, cx| {
         let im = t

@@ -15,8 +15,7 @@ use super::{CallGate, WorldSpyBackend, open_world, open_world_spy};
 fn world_navigation_feature_gate_and_playground_session_flow() {
     assert_eq!(Route::parse("world"), Some(Route::World));
     let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
-    h.press("ctrl-8");
-    h.settle();
+    h.press_settle("ctrl-8");
     h.check(|t| {
         t.route == Route::World
             && t.world_on()
@@ -34,7 +33,7 @@ fn world_navigation_feature_gate_and_playground_session_flow() {
     h.activate_settle("world-act-1");
     h.activate_settle("world-act-2");
     let frame_before = h.read(|t| {
-        let s = t.world.session.as_ref().unwrap();
+        let s = t.world_session();
         assert_eq!((s.step, t.world.latency_history.len()), (2, 2));
         s.frame.clone()
     });
@@ -42,7 +41,7 @@ fn world_navigation_feature_gate_and_playground_session_flow() {
     // Non-mutating counterfactual rollout preserves live step/frame and decodes previews.
     h.activate_settle("world-rollout-btn");
     h.check(|t| {
-        let (s, r) = (t.world.session.as_ref().unwrap(), t.world.rollout.as_ref().unwrap());
+        let (s, r) = (t.world_session(), t.world.rollout.as_ref().unwrap());
         s.step == 2
             && s.frame == frame_before
             && r.branches.len() >= 3
@@ -51,14 +50,13 @@ fn world_navigation_feature_gate_and_playground_session_flow() {
 
     h.activate_settle("world-reset-session");
     h.check(|t| {
-        let s = t.world.session.as_ref().unwrap();
+        let s = t.world_session();
         s.id == sess_id && s.step == 0 && t.world.latency_history.is_empty()
     });
 
     // Feature gate renders settings CTA when feature absent.
-    h.drive_frame(|t, _, cx| {
+    h.mutate_frame(|t| {
         t.store.features.retain(|f| f != FEATURE_WORLD_MODELS);
-        cx.notify();
     });
     h.assert_keys(&["world-settings"]);
 }
@@ -68,34 +66,22 @@ fn world_rollout_race_cleanup_model_switch_and_frame_recovery() {
     // 1. Rollout raced with step discards stale result & disables Compare while session_busy.
     let (api, mut h) = open_world_spy(true, WorldTab::Playground);
     h.activate_settle("world-start-session");
-    let (gate, entered, release) = CallGate::pair();
-    *api.rollout_gate.lock().unwrap() = Some(gate);
-    h.step_held(1, |t, _, cx| t.world_compare_counterfactuals(cx));
-    entered.recv().unwrap();
+    let release = CallGate::hold(&api.rollout_gate, &mut h, |t, cx| t.world_compare_counterfactuals(cx));
     assert!(h.update(|t, _, _| t.world.rollout_busy));
-    h.step_held(1, |t, _, cx| t.world_step(WorldAction::Discrete(1), cx));
-    assert_eq!(
-        h.update(|t, _, _| (t.world.session.as_ref().unwrap().step, t.world.rollout_busy)),
-        (1, false)
-    );
+    h.step_cx(1, |t, cx| t.world_step(WorldAction::Discrete(1), cx));
+    assert_eq!(h.update(|t, _, _| (t.world_session().step, t.world.rollout_busy)), (1, false));
     let _ = release.send(());
     h.settle();
     h.check(|t| !t.world.rollout_busy && t.world.rollout.is_none());
     h.activate_settle("world-rollout-btn");
     h.check(|t| !t.world.rollout_busy && t.world.rollout.is_some());
-    h.drive_frame(|t, _, cx| {
-        t.world.session_busy = true;
-        cx.notify();
-    });
+    h.mutate_frame(|t| t.world.session_busy = true);
     assert!(!h.is_mounted("world-rollout-btn") && h.is_mounted("world-rollout-btn-disabled"));
 
     // 2. Switching model invalidates active session & syncs continuous controls.
-    h.drive_frame(|t, _, cx| {
-        t.world.session_busy = false;
-        cx.notify();
-    });
-    let arena_sess = h.read(|t| t.world.session.as_ref().unwrap().id.clone());
-    h.drive_settle(|t, _, cx| t.world_select_model("wm_drive".into(), cx));
+    h.mutate_frame(|t| t.world.session_busy = false);
+    let arena_sess = h.read(|t| t.world_session().id.clone());
+    h.act_settle(|t, cx| t.world_select_model("wm_drive".into(), cx));
     assert!(api.deleted_sessions.lock().unwrap().contains(&arena_sess));
     h.check(|t| {
         t.world.session.is_none()
@@ -110,48 +96,42 @@ fn world_rollout_race_cleanup_model_switch_and_frame_recovery() {
     // 3. Cleanup on retry_all, backend switch, stale create RAII Drop, overlapping create, and failed restart.
     let (api_a, mut h) = open_world_spy(true, WorldTab::Playground);
     h.activate_settle("world-start-session");
-    let s1 = h.read(|t| t.world.session.as_ref().unwrap().id.clone());
-    h.drive_settle(|t, _, cx| t.retry_all(cx));
+    let s1 = h.read(|t| t.world_session().id.clone());
+    h.retry_all();
     assert!(api_a.deleted_sessions.lock().unwrap().contains(&s1));
 
     h.activate_settle("world-start-session");
-    let s2 = h.read(|t| t.world.session.as_ref().unwrap().id.clone());
+    let s2 = h.read(|t| t.world_session().id.clone());
     let api_b = WorldSpyBackend::new(true);
-    h.drive_settle(|t, _, cx| t.set_backend(api_b.clone(), ServerMode::Mock, cx));
+    h.act_settle(|t, cx| t.set_backend(api_b.clone(), ServerMode::Mock, cx));
     assert!(
         api_a.deleted_sessions.lock().unwrap().contains(&s2)
             && api_b.deleted_sessions.lock().unwrap().is_empty()
     );
 
-    let (gate, entered, release) = CallGate::pair();
-    *api_b.create_gate.lock().unwrap() = Some(gate);
-    h.step_held(1, |t, _, cx| t.world_start_session(cx));
-    entered.recv().unwrap();
+    let release = CallGate::hold(&api_b.create_gate, &mut h, |t, cx| t.world_start_session(cx));
     let api_c = WorldSpyBackend::new(true);
-    h.step_held(1, |t, _, cx| t.set_backend(api_c.clone(), ServerMode::Mock, cx));
+    h.step_cx(1, |t, cx| t.set_backend(api_c.clone(), ServerMode::Mock, cx));
     let _ = release.send(());
     h.settle();
     let created_on_b = api_b.created_sessions.lock().unwrap().clone();
     assert!(created_on_b.len() == 1 && api_b.deleted_sessions.lock().unwrap().contains(&created_on_b[0]));
 
-    let (gate2, entered2, release2) = CallGate::pair();
-    *api_c.create_gate.lock().unwrap() = Some(gate2);
-    h.step_held(1, |t, _, cx| t.world_start_session(cx));
-    entered2.recv().unwrap();
-    h.step_held(1, |t, _, cx| t.world_start_session(cx));
-    let active_after = h.update(|t, _, _| t.world.session.as_ref().unwrap().id.clone());
+    let release2 = CallGate::hold(&api_c.create_gate, &mut h, |t, cx| t.world_start_session(cx));
+    h.step_cx(1, |t, cx| t.world_start_session(cx));
+    let active_after = h.upd(|t| t.world_session().id.clone());
     let _ = release2.send(());
     h.settle();
     let created_on_c = api_c.created_sessions.lock().unwrap().clone();
     let stale_id = created_on_c.iter().find(|id| **id != active_after).unwrap();
     assert!(
-        h.read(|t| t.world.session.as_ref().unwrap().id == active_after)
+        h.read(|t| t.world_session().id == active_after)
             && created_on_c.len() == 2
             && api_c.deleted_sessions.lock().unwrap().contains(stale_id)
     );
 
     api_c.fail_next_create.store(true, Ordering::SeqCst);
-    h.drive_settle(|t, _, cx| t.world_start_session(cx));
+    h.act_settle(|t, cx| t.world_start_session(cx));
     assert!(api_c.deleted_sessions.lock().unwrap().contains(&active_after));
     h.check(|t| {
         t.world.session.is_none() && t.world.session_frame.is_none() && t.world.session_error.is_some()
@@ -160,9 +140,8 @@ fn world_rollout_race_cleanup_model_switch_and_frame_recovery() {
     // 4. Frame decode failure preserves last frame, Retry frame recovers without stepping, reset clears stale pixels.
     let (api, mut h) = open_world_spy(true, WorldTab::Playground);
     h.activate_settle("world-start-session");
-    let displayed = |t: &crate::app::FoloApp| {
-        (t.world.session.as_ref().unwrap().step, t.world.session_frame.as_ref().map(|f| f.step))
-    };
+    let displayed =
+        |t: &crate::app::FoloApp| (t.world_session().step, t.world.session_frame.as_ref().map(|f| f.step));
     let stats = |t: &crate::app::FoloApp| {
         (t.world.last_reward, t.world.last_latency_ms, t.world.latency_history.len())
     };
@@ -211,18 +190,14 @@ fn world_empty_setup_idle_skeleton_and_reconnect_sanitization() {
 
     // 2. Load::Idle renders the same loading skeleton as Load::Loading (not empty state).
     let mut h = open_world(1280., 800.);
-    h.drive_frame(|t, _, cx| {
+    h.mutate_frame(|t| {
         t.clear_focus();
         t.hold_loading = true;
         t.world.models = Load::Idle;
-        cx.notify();
     });
     let idle_quads = h.scene().primitives.len();
     assert!(!h.is_mounted("world-start-session") && !h.is_mounted("world-models-retry"));
-    h.drive_frame(|t, _, cx| {
-        t.world.models = Load::Loading;
-        cx.notify();
-    });
+    h.mutate_frame(|t| t.world.models = Load::Loading);
     assert_eq!(idle_quads, h.scene().primitives.len());
 
     // 3. Initial model sanitizes solver/denoise steps & reconnect clears only unreachable errors.
@@ -233,11 +208,11 @@ fn world_empty_setup_idle_skeleton_and_reconnect_sanitization() {
     let mut h = AppHarness::open_api_keys(api, 1280., 800., Mode::Dark);
     h.nav(Route::World);
     h.check(|t| (t.world.denoise_steps, t.world.solver) == (4, WorldOdeSolver::Euler));
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Datasets, cx));
+    h.world_tab(WorldTab::Datasets);
     h.activate_settle("world-ds-synth-open");
-    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.world_tab(WorldTab::Runs);
     h.activate_settle("world-run-new-open");
-    h.drive(|t, _, cx| {
+    h.act(|t, cx| {
         let unreach = ApiError::new("server_unreachable", "down");
         t.world.session_error = Some(unreach.clone());
         t.world.rollout_error = Some(ApiError::new("invalid_action", "bad"));
@@ -248,7 +223,7 @@ fn world_empty_setup_idle_skeleton_and_reconnect_sanitization() {
             t.world.session_error.is_none()
                 && t.world.rollout_error.is_some()
                 && t.world.synth_form.as_ref().unwrap().error.is_none()
-                && t.world.new_run_form.as_ref().unwrap().error.is_none()
+                && t.world_run_form().error.is_none()
         );
     });
 }

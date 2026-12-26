@@ -144,8 +144,7 @@ fn overlay_press_double_click_confirmation_breadcrumb_and_scrim_guards() {
     h.click_n(crumb, TB / 2., 2);
     h.assert_route(page);
 
-    let mut h = AppHarness::open_at(960., 620.);
-    h.settle();
+    let mut h = AppHarness::settled_at(960., 620.);
     let before = h.drive_frame(|t, w, cx| {
         let body = Some("Live metrics stream into the dashboard.".into());
         t.toast(crate::ui::Tone::Accent, "Started shapes-s-1", body, cx);
@@ -285,14 +284,17 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
         let b = t.bench.list.ready().unwrap().iter().find(|b| b.id == "bn_5e12").unwrap().clone();
         t.bench_teachers(&b)[0].id.clone()
     });
-    for via_keys in [false, true] {
-        h.mutate_frame(|t| t.bench.new_loop.as_mut().unwrap().teacher = None);
+    let select_first = |h: &mut AppHarness, key: &'static str, via_keys| {
         if via_keys {
-            h.focus("bench-loop-teacher");
+            h.focus(key);
             h.press_all(&["enter", "home", "enter"]);
         } else {
-            h.click_option("bench-loop-teacher", 0);
+            h.click_option(key, 0);
         }
+    };
+    for via_keys in [false, true] {
+        h.mutate_frame(|t| t.bench.new_loop.as_mut().unwrap().teacher = None);
+        select_first(&mut h, "bench-loop-teacher", via_keys);
         h.check_eq(|t| t.bench.new_loop.as_ref().unwrap().teacher.clone(), Some(first.clone()));
     }
 
@@ -319,12 +321,7 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
     assert_eq!(filter(&mut h), Some(1));
     for via_keys in [false, true] {
         h.mutate_frame(|t| t.ds_class = Some(("ds_8f2c".into(), 4)));
-        if via_keys {
-            h.focus("ds-class");
-            h.press_all(&["enter", "home", "enter"]);
-        } else {
-            h.click_option("ds-class", 0);
-        }
+        select_first(&mut h, "ds-class", via_keys);
         assert_eq!(filter(&mut h), None);
     }
 

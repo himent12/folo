@@ -131,8 +131,7 @@ fn detail_headings_dialog_drags_palette_scroll_cloud_connect_and_lost_banner() {
     h.mouse_up(tx + 30., ey, 1);
     h.check(|t| t.scroll_drag.is_none());
 
-    let mut h = AppHarness::open_at(960., 620.);
-    h.settle();
+    let mut h = AppHarness::settled_at(960., 620.);
     h.open_palette();
     let pal = |t: &FoloApp| (t.pal().selected, f32::from(-t.pal().scroll.offset().y), t.pal().query.clone());
     h.key_down("end");
@@ -184,8 +183,7 @@ fn detail_headings_dialog_drags_palette_scroll_cloud_connect_and_lost_banner() {
     h.frame();
     h.check(|t| t.cloud.connect.as_ref().unwrap().error.is_none());
 
-    let mut h = AppHarness::open_at(960., 620.);
-    h.settle();
+    let mut h = AppHarness::settled_at(960., 620.);
     h.mutate_settle(|t| {
         t.store.note_reachability(Some(&api_err("server_unreachable", "connection refused")));
         assert!(t.lost_banner_shown());
@@ -218,8 +216,7 @@ fn keyboard_f6_pagedown_tab_trap_bench_focus_and_select_export_menu_scroll_dismi
     h.assert_menu(None);
     h.assert_focused("nav-Playground");
 
-    let mut h = AppHarness::open_at(960., 620.);
-    h.settle();
+    let mut h = AppHarness::settled_at(960., 620.);
     h.open_new_run(None);
     assert_pagedown_roundtrip(&mut h, "nr-dataset", |t| {
         (f32::from(t.dialog_scroll.max_offset().height), t.dialog_scroll_y())
@@ -535,8 +532,7 @@ fn responsive_layout_failed_run_map_card_broken_labels_playground_toolbar_and_ov
     check_bar(&mut h, 630., 700., "loading playground toolbar");
 
     for (w, ht) in [(780.0_f32, 700.0_f32), (1440.0, 900.0)] {
-        let mut h = AppHarness::open_at(w, ht);
-        h.settle();
+        let mut h = AppHarness::settled_at(w, ht);
         let tracks = quad_rects(h.scene(), |_, (x0, y0, x1, y1)| {
             (x1 - x0 - 48.).abs() <= 1. && (y1 - y0 - 3.).abs() <= 1.
         });
@@ -592,8 +588,7 @@ fn overview_links_to_active_jobs_and_stops_refreshing_when_the_screen_changes() 
 
 #[test]
 fn an_intervening_job_edit_does_not_permanently_pause_overview_refreshes() {
-    let mut h = AppHarness::open();
-    h.settle();
+    let mut h = AppHarness::settled();
     h.act_settle(|t, cx| {
         t.refresh_label_jobs(cx);
         assert_eq!(t.label.jobs_refreshing, Some(t.label.jobs_seq));

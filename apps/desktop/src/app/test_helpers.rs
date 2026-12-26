@@ -14,7 +14,6 @@ use folo_ui::{
     WindowOptions, point, px, size,
 };
 
-use super::select_driving::{click_n_at, click_option, press};
 use super::{DeleteTarget, FoloApp, Inspector, NewRunForm, Palette, Route, ServerMode};
 use crate::api::mock::{Held, MockBackend};
 use crate::api::{
@@ -27,12 +26,12 @@ use crate::screens::playground::{BatchItemResult, BatchItemStatus, PlayBatchItem
 use crate::store::{ImgKey, ImgSlot, Load, RunData};
 use crate::theme::{Mode, Theme};
 
-/// Forwards the 19 common [`Backend`] methods to `self.inner` for test stubs.
+/// Forward the common backend methods plus any listed methods that the stub leaves unchanged.
 macro_rules! delegate_backend_core {
     (@f $($fn:ident($($a:ident : $t:ty),*) -> $r:ty;)*) => {
         $(fn $fn(&self $(, $a: $t)*) -> $r { self.inner.$fn($($a),*) })*
     };
-    () => {
+    ($(fn $extra:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {
         crate::app::test_helpers::delegate_backend_core!(@f
             describe() -> String; now() -> i64;
             datasets() -> crate::api::ApiResult<Vec<crate::api::Dataset>>;
@@ -52,6 +51,7 @@ macro_rules! delegate_backend_core {
             logs(id: &str) -> crate::api::ApiResult<crate::api::RunLogs>;
             events(id: &str) -> crate::api::ApiResult<crate::api::Subscription>;
             predict(req: &crate::api::PredictRequest) -> crate::api::ApiResult<crate::api::PredictResponse>;
+            $($extra($($arg: $ty),*) -> $ret;)*
         );
     };
 }
@@ -59,6 +59,7 @@ pub(crate) use delegate_backend_core;
 
 macro_rules! fwd_fns {
     ($(fn $name:ident $(<$($lt:lifetime,)? $g:ident $(: $b1:ident $(+ $b2:ident)*)?>)? ($($p:tt)*) $(-> $r:ty)? => $body:expr;)*) => {$(
+        #[track_caller]
         pub(crate) fn $name $(<$($lt,)? $g $(: $b1 $(+ $b2)*)?>)? ($($p)*) $(-> $r)? { $body }
     )*};
 }
@@ -79,14 +80,6 @@ macro_rules! map_accessors {
 
 fwd_fns! {
     fn mock() -> Arc<MockBackend> => Arc::new(MockBackend::new(4200, true));
-    fn open() -> (HeadlessApp, WindowHandle<FoloApp>) => open_with(mock());
-    fn open_with(api: Arc<MockBackend>) -> (HeadlessApp, WindowHandle<FoloApp>) => {
-        let h = AppHarness::open_ext(api, 1280., 800., 1.0, Mode::Dark, false, false, false);
-        (h.app, h.window)
-    };
-    fn drive<R>(a: &mut HeadlessApp, w: WindowHandle<FoloApp>, f: impl FnOnce(&mut FoloApp, &mut Window, &mut Context<FoloApp>) -> R) -> R => {
-        let r = a.update(|cx| w.update(cx, f).expect("the window is open")); a.run_until_idle(); r
-    };
     fn win_opts(sz: folo_ui::Size<Pixels>) -> WindowOptions => WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), sz))), ..Default::default()
     };
@@ -295,7 +288,9 @@ pub(crate) struct AppHarness {
 
 impl AppHarness {
     fwd_fns! {
-        fn open() -> Self => Self::open_ext(mock(), 1280., 800., 1.0, Mode::Dark, false, false, false);
+        fn open() -> Self => Self::open_with(mock());
+        fn settled() -> Self => { let mut h = Self::open(); h.settle(); h };
+        fn settled_at(width: f32, height: f32) -> Self => Self::open_scaled(mock(), width, height, 1.0);
         fn on(route: Route) -> Self => { let mut h = Self::open(); h.nav(route); h };
         fn at_on(w: f32, h: f32, route: Route) -> Self => { let mut s = Self::open_at(w, h); s.nav(route); s };
         fn keys_on(w: f32, h: f32, mode: Mode, route: Route) -> Self => { let mut s = Self::open_keys(w, h, mode); s.nav(route); s };
@@ -316,7 +311,9 @@ impl AppHarness {
         };
         fn open_icons(api: Arc<MockBackend>, w: f32, h: f32) -> Self => Self::open_ext(api, w, h, 1.0, Mode::Dark, false, true, false);
         fn open_fonts(w: f32, h: f32) -> Self => Self::open_ext(mock(), w, h, 1.0, Mode::Dark, false, false, true);
-        fn drive<R>(&mut self, f: impl FnOnce(&mut FoloApp, &mut Window, &mut Context<FoloApp>) -> R) -> R => drive(&mut self.app, self.window, f);
+        fn drive<R>(&mut self, f: impl FnOnce(&mut FoloApp, &mut Window, &mut Context<FoloApp>) -> R) -> R => {
+            let r = self.update(f); self.app.run_until_idle(); r
+        };
         fn drive_frame<R>(&mut self, f: impl FnOnce(&mut FoloApp, &mut Window, &mut Context<FoloApp>) -> R) -> R => { let r = self.drive(f); self.frame(); r };
         fn drive_settle<R>(&mut self, f: impl FnOnce(&mut FoloApp, &mut Window, &mut Context<FoloApp>) -> R) -> R => { let r = self.drive(f); self.settle(); r };
         fn act<R>(&mut self, f: impl FnOnce(&mut FoloApp, &mut Context<FoloApp>) -> R) -> R => self.drive(|t, _, cx| f(t, cx));
@@ -453,7 +450,7 @@ impl AppHarness {
         fn resize(&mut self, w: f32, h: f32) => { self.app.resize_window(self.window.into(), size(px(w), px(h))); self.frame(); };
         fn release<T>(&mut self, held: T) => { drop(held); self.app.run_until_idle(); };
         fn release_settle<T>(&mut self, held: T) => { self.release(held); self.settle(); };
-        fn settle(&mut self) => for _ in 0..3 { self.app.frame(self.window.into()); self.app.run_until_idle(); };
+        fn settle(&mut self) => self.settle_frames(3);
         fn settle_held(&mut self, held: usize) => for _ in 0..3 { self.app.frame(self.window.into()); self.app.run_until_held(held); };
         fn wait_for_held(&mut self, held: &Held, draw: bool, label: &str) => wait_for_held(&mut self.app, self.window, held, draw, label);
         fn nav(&mut self, route: Route) => self.drive_settle(|t, w, cx| t.navigate(route, w, cx));
@@ -478,7 +475,6 @@ impl AppHarness {
         fn toast_titles(&mut self) -> Vec<String> => self.read(|t| t.toasts.iter().map(|x| x.title.to_string()).collect());
         fn last_toast(&mut self) -> Option<String> => self.read(|t| t.toasts.last().map(|x| x.title.to_string()));
         fn assert_last_toast(&mut self, title: &str) => assert_eq!(self.last_toast().as_deref(), Some(title));
-        fn press(&mut self, key: &str) => press(&mut self.app, self.window, key);
         fn press_settle(&mut self, key: &str) => { self.press(key); self.settle(); };
         fn press_all(&mut self, keys: &[&str]) => keys.iter().for_each(|k| self.press(k));
         fn key_down(&mut self, spec: &str) => {
@@ -495,8 +491,6 @@ impl AppHarness {
         fn mouse_down(&mut self, x: f32, y: f32, click_count: usize) => self.sim(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: point(px(x), px(y)), click_count, ..Default::default() }));
         fn mouse_up(&mut self, x: f32, y: f32, click_count: usize) => self.sim(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: point(px(x), px(y)), click_count, ..Default::default() }));
         fn mouse_move(&mut self, x: f32, y: f32, pressed: bool) => self.sim(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(y)), pressed_button: pressed.then_some(MouseButton::Left), ..Default::default() }));
-        fn click_n(&mut self, x: f32, y: f32, click_count: usize) => click_n_at(&mut self.app, self.window, x, y, click_count);
-        fn click_option(&mut self, key: &'static str, option: usize) => click_option(&mut self.app, self.window, key, option);
         fn tap(&mut self, x: f32, y: f32) => { self.mouse_down(x, y, 1); self.mouse_up(x, y, 1); self.frame(); };
         fn wheel(&mut self, x: f32, y: f32, dy: f32) => {
             self.app.simulate_input(self.window.into(), PlatformInput::ScrollWheel(ScrollWheelEvent {
@@ -534,7 +528,15 @@ impl AppHarness {
         }
     }
 
-    fn sim(&mut self, ev: PlatformInput) {
+    /// Draw each requested frame before draining its queued work.
+    pub(crate) fn settle_frames(&mut self, frames: usize) {
+        for _ in 0..frames {
+            self.frame();
+            self.app.run_until_idle();
+        }
+    }
+
+    pub(super) fn sim(&mut self, ev: PlatformInput) {
         self.app.simulate_input(self.window.into(), ev);
         self.app.run_until_idle();
     }
@@ -563,7 +565,8 @@ impl AppHarness {
             cx.open_window(win_opts(sz), |win, cx| cx.new(|cx| FoloApp::new(api, true, win, cx)))
                 .expect("open window")
         });
-        drive(&mut app, window, |this, _, cx| this.ensure_core(cx));
-        Self { app, window }
+        let mut harness = Self { app, window };
+        harness.ensure_core();
+        harness
     }
 }

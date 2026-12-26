@@ -522,8 +522,7 @@ mod tests {
 
     #[test]
     fn overlay_and_inspector_focus_handoff_fallbacks_and_auto_close() {
-        let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
-        h.nav(Route::Runs);
+        let mut h = AppHarness::keys_on(1280., 800., Mode::Dark, Route::Runs);
         h.focus("runs-new");
         h.drive_frame(|t, w, cx| {
             t.open_palette(w, cx);
@@ -573,8 +572,7 @@ mod tests {
         assert!(h.drive(|t, w, _| t.root_focus.is_focused(w)));
 
         // Tile preserves Alt+Left back nav, inspector close falls back when opener unmounts, empty dataset auto-closes without blocking clicks.
-        let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
-        h.nav(Route::Dataset("ds_8f2c".into()));
+        let mut h = AppHarness::keys_on(1280., 800., Mode::Dark, Route::Dataset("ds_8f2c".into()));
         let tile_id = h.read(|t| t.filtered_image("ds_8f2c", 2).unwrap().id.clone());
         h.focus(&format!("tile-{tile_id}"));
         h.press("alt-left");
