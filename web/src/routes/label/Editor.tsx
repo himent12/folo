@@ -13,7 +13,7 @@ import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import type { LiveLabelJob } from '$lib/api/liveLabel';
 import type { Box, LabelImage, LabelJob } from '$lib/api/types';
-import { classColor } from '$lib/design/tokens';
+import { classColor, media } from '$lib/design/tokens';
 import { num } from '$lib/format';
 import { isTyping } from '$lib/keys';
 import { boxRevision, NOTE_MAX } from '$lib/label';
@@ -118,7 +118,23 @@ export default function Editor(props: {
   });
 
   const focusCanvas = (reveal = false) => { const c = body.peek()?.querySelector<HTMLElement>('.canvas-box'); c?.focus({ preventScroll: true }); if (reveal) c?.scrollIntoView?.({ block: 'nearest' }); };
-  const imageReady = (id: string, ready: boolean) => { if (props.imageId !== id) return; readyImage.set(ready ? id : null); if (!ready) drawing.set(false); };
+  const revealCanvas = () => {
+    const root = body.peek(), sheet = root?.closest<HTMLElement>('.body'), canvas = root?.querySelector<HTMLElement>('.canvas-box');
+    if (!sheet || !canvas) return;
+    const frame = canvas.getBoundingClientRect(), port = sheet.getBoundingClientRect();
+    if (frame.top < port.top || frame.bottom > port.bottom) sheet.scrollTop += frame.top - port.top - 8;
+  };
+  let revealAfterReview: (() => void) | null = null;
+  const imageReady = (id: string, ready: boolean) => {
+    if (props.imageId !== id) return;
+    readyImage.set(ready ? id : null);
+    if (!ready) drawing.set(false);
+    else if (revealAfterReview) {
+      // Measure after the loading message above the canvas has gone.
+      queueMicrotask(revealAfterReview);
+      revealAfterReview = null;
+    }
+  };
   const edit = (next: Box[], kind: string | null = null) => { if (!sameBoxes(next, draft.peek())) { clearCopyNotice(); history.record(draft.peek(), kind); draft.set(next); bump(); } };
   const undo = (redo = false) => {
     if (locked.peek()) return;
@@ -151,12 +167,8 @@ export default function Editor(props: {
     if (s === null) return;
     queueMicrotask(() => {
       if (disposed || !open.peek()) return;
-      const root = body.peek(), sheet = root?.closest<HTMLElement>('.body'), canvas = root?.querySelector<HTMLElement>('.canvas-box');
-      if (touchInput.current && sheet && canvas) {
-        const frame = canvas.getBoundingClientRect(), port = sheet.getBoundingClientRect();
-        if (frame.top < port.top || frame.bottom > port.bottom) sheet.scrollTop += frame.top - port.top - 8;
-      }
-      const list = root?.querySelector<HTMLElement>('.boxes'), btn = list?.querySelectorAll<HTMLButtonElement>('button')[s];
+      if (touchInput.current) revealCanvas();
+      const list = body.peek()?.querySelector<HTMLElement>('.boxes'), btn = list?.querySelectorAll<HTMLButtonElement>('button')[s];
       if (!list || !btn) return;
       const lr = list.getBoundingClientRect(), br = btn.getBoundingClientRect();
       if (lr.height > 0 && br.height > 0) list.scrollTop += br.top < lr.top ? br.top - lr.top : br.bottom > lr.bottom ? br.bottom - lr.bottom : 0;
@@ -238,7 +250,15 @@ export default function Editor(props: {
       const saved = await hub.api.reviewLabelImage(jobId, cur.id, reviewed, boxRevision(cur.boxes));
       if (isCurrent(jobId, epoch)) props.live.put([saved], mark);
       if (!isCurrent(jobId, epoch, cur.id) || !reviewed) return;
-      if (next && atImage(jobId, cur.id)) props.onnavigate(next);
+      if (next && atImage(jobId, cur.id)) {
+        props.onnavigate(next);
+        // A blocked navigation or a later manual visit is not this advance.
+        if (!atImage(jobId, next)) return;
+        const target = router.location;
+        revealAfterReview = () => {
+          if (router.location === target && isCurrent(jobId, epoch, next) && open.peek() && matchMedia(media.phone).matches) revealCanvas();
+        };
+      }
       else if (!next) status.success('Reviewed', 'Every labeled image here is reviewed.');
     } catch (e) {
       if (!changedElsewhere(e)) { if (isCurrent(jobId, epoch, cur.id)) status.error(e, 'Could not mark the image'); }

@@ -197,6 +197,24 @@ export const labelScenes = [
     ['label-job-review', '/datasets/label/lb_51d0', VP_ALL], ['label-job-failed', '/datasets/label/lb_9e44', VP_DTM],
   ]).map(([name, path, viewports]) => /** @type {Scene} */ ({ name, path, fullPage: false, viewports, setup: tiles })),
   { name: 'label-editor', path: '/datasets/label/lb_51d0?image=5', fullPage: false, viewports: VP_ALL, setup: async (page) => (await until(page, 'dialog[open] .boxes button'), await page.clock.runFor(800), await page.locator('dialog[open] .boxes button').first().click(), park(page)) },
+  {
+    name: 'label-review-advance', path: '/datasets/label/lb_51d0?show=review&image=23', viewports: ['small'],
+    setup: async (page) => {
+      const sheet = page.locator('dialog.label-editor .body');
+      await until(page, 'dialog .canvas img.loaded');
+      await sheet.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      const approve = page.getByRole('button', { name: 'Looks right' });
+      if (await page.evaluate(() => navigator.maxTouchPoints)) await approve.tap();
+      else await approve.click();
+      await until(page, 'dialog .canvas img.loaded[alt="line-0624.jpg"]');
+      await approve.waitFor();
+      const visible = await sheet.evaluate((el) => {
+        const port = el.getBoundingClientRect(), canvas = el.querySelector('.canvas-box')?.getBoundingClientRect();
+        return canvas && Math.min(canvas.bottom, port.bottom) - Math.max(canvas.top, port.top) >= canvas.height - 1;
+      });
+      if (!visible) throw new Error('The next image can be approved with its canvas clipped.');
+    },
+  },
   { name: 'label-dataset-dialog', path: '/datasets/label/lb_51d0', fullPage: false, viewports: VP_DM, setup: async (page) => { await until(page, '.agent'); const h = page.locator('header').getByRole('button', { name: 'Create dataset' }); if (await h.isVisible()) await h.click(); await until(page, 'dialog[open] input[id$="-name"]'); await park(page); } },
   { name: 'label-video', path: '/datasets/label/video', viewports: VP_DM },
   { name: 'label-video-demo-loaded', path: '/datasets/label/video', viewports: VP_DM, setup: async (page) => (await clickWhen(page, 'button[data-load-demo="three-clip"]'), await until(page, '[data-clip-row="court-demo-train.mp4"]'), park(page)) },

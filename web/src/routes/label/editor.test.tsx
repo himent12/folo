@@ -10,6 +10,7 @@ import { parse, router } from '$lib/router';
 import { tabHistory } from '$lib/tabHistory.testing';
 import { toast } from '$lib/ui/toast';
 import LabelJobPage from '../LabelJob';
+import { stubMatchMedia } from '../routeTestHarness.testing';
 import EditCanvas, { duplicateBox, EditorHints, tidy } from './EditCanvas';
 import {
   addBox, asking, boxBtn, boxCount, button, byAria, captureLabelStream, click, deferred, editor,
@@ -279,6 +280,33 @@ describe('Editor saving, unsaved leave prompts, keys, focus, scroll, hover, and 
 });
 
 describe('Editor ask again, reviewing, async races, and external-change conflicts (#318/#334)', () => {
+  it('reveals only the loaded phone review destination, leaving failed and manual navigation alone', async () => {
+    const viewport = stubMatchMedia(true);
+    await openEditor(env, '23', 'lb_51d0', '&show=review');
+    const sheet = q('.body', editor()!), canvas = q('.canvas-box', sheet);
+    sheet.getBoundingClientRect = () => new DOMRect(0, 108, 320, 439);
+    canvas.getBoundingClientRect = () => new DOMRect(20, 168 - sheet.scrollTop, 280, 210);
+    sheet.scrollTop = 275;
+    vi.spyOn(hub.api, 'reviewLabelImage').mockRejectedValueOnce(new Error('offline'));
+    click(inEditor('Looks right'));
+    await until(() => statusLine().includes('Could not mark'), 'review failed');
+    expect(sheet.scrollTop).toBe(275);
+
+    click(inEditor('Looks right'));
+    await until(() => router.route.query.get('image') === '24', 'advance');
+    expect(sheet.scrollTop).toBe(275);
+    // Skip before decode and return manually to the same image.
+    click(byAria('Next image')); click(byAria('Previous image')); await waitImage('24');
+    expect(sheet.scrollTop).toBe(275);
+
+    click(inEditor('Looks right')); await waitImage('25');
+    expect(canvas.getBoundingClientRect().top).toBeGreaterThanOrEqual(sheet.getBoundingClientRect().top);
+    sheet.scrollTop = 275;
+    viewport.setPhone(false);
+    click(inEditor('Looks right')); await waitImage('26');
+    expect(sheet.scrollTop).toBe(275);
+  });
+
   it('follows Ask again, scopes after leaving, handles Enter review/unmark, last-ask-failed copy, and close/reopen reset', async () => {
     await openEditor(env, '2'); click(await askBtn()); await until(() => /is labeling this image again/.test(statusLine()), 'labeling again');
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);

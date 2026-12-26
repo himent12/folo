@@ -65,7 +65,8 @@ images you may not share with them.
    group into one step until released; desktop viewports also show a compact keyboard hint strip). Saving marks it as labeled by hand
    and reviewed. With focus on the canvas, `Enter` saves and advances. `Ctrl+S` or `⌘S` saves and stays on
    the image. Its tile then says Edited and Reviewed. When the agent's boxes are right, **Looks right** (`Enter`) marks them reviewed and opens the next
-   image to review; for any frame carrying video provenance, the editor displays a **Video provenance**
+   image to review. On phones, the editor scrolls the next image into view if you scrolled down to the
+   controls. For any frame carrying video provenance, the editor displays a **Video provenance**
    inspector card (clip, timestamp and frame index, primary and optional comparison model, all selection reasons,
    detail note, priority score, split role, and original proposed box count vs current boxes). For unreviewed
    model-proposed frames (`source: "model"`), the primary approval action is labeled **Approve proposals** when boxes
