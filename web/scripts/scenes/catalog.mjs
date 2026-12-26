@@ -94,6 +94,27 @@ export const modelScenes = [
   { name: 'models', path: '/models', viewports: VP_ALL_S },
   { name: 'model-compare', path: '/models/compare?ids=m_shapes_n,m_shapes_s', viewports: VP_ALL_S, fullPage: true, setup: waitPark('#model-ap table[aria-busy="false"]') },
   {
+    name: 'model-compare-history', path: '/models', viewports: ['mobile', 'small'], fullPage: true,
+    setup: async (page) => {
+      await clickWhen(page, 'a[aria-label="Compare models"]');
+      await pickOption(page, '#compare-model-add', 'm_hard_s');
+      await pickOption(page, '#compare-model-add', 'm_shapes_e5');
+      await btnClick(page, 'Previous model');
+      await page.getByRole('radio', { name: 'AP50', exact: true }).click();
+      await until(page, '#model-ap table[aria-busy="false"]');
+      await page.goBack();
+      await until(page, 'a[aria-label="Compare models"]');
+      await page.goForward();
+      await until(page, '#model-ap table[aria-busy="false"][aria-label="Per-class AP50"]');
+      for (const panel of ['model-scores', 'model-ap', 'model-details']) {
+        const peer = page.locator(`#${panel} thead th:last-child a`);
+        if (await peer.getAttribute('href') !== '#/models/m_hard_s')
+          throw new Error(`Forward restored the wrong model in ${panel}.`);
+      }
+      await park(page);
+    },
+  },
+  {
     name: 'model-compare-four', path: '/models/compare?ids=m_shapes_s,m_shapes_n,m_hard_s', viewports: VP_ALL_S, fullPage: true,
     setup: async (page) => {
       await pickOption(page, 'select[aria-label="Add model"]', 'm_shapes_e5');

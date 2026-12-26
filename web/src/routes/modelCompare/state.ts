@@ -100,9 +100,12 @@ export function modelCompareState() {
   const ids = computed(() => selected.get().map((c) => c.model.id));
   const missing = signal<string[]>([]);
   const metric = computed<Ap>(() => router.route.query.get('ap') === '50' ? 'map50' : 'map50_95');
-  const setIds = (next: string[], ap = metric.peek()) => {
+  const peer = computed(() => router.route.query.get('peer'));
+  const setIds = (next: string[], show = peer.peek(), ap = metric.peek()) => {
     if (router.location.name !== 'model-compare' || router.route.name !== 'model-compare') return;
-    router.go(`/models/compare?ids=${next.map(encodeURIComponent).join(',')}${ap === 'map50' ? '&ap=50' : ''}`, { replace: true });
+    // The first peer is implicit. Keep a later one by ID as other columns move or disappear.
+    const page = show && next.indexOf(show) > 1 ? `&peer=${encodeURIComponent(show)}` : '';
+    router.go(`/models/compare?ids=${next.map(encodeURIComponent).join(',')}${ap === 'map50' ? '&ap=50' : ''}${page}`, { replace: true });
   };
   effect(() => {
     const next = ids.get(), asked = requested.get();
@@ -131,6 +134,6 @@ export function modelCompareState() {
     if (runs.error ?? runs.stale) void runs.refresh();
     if (datasets.error ?? datasets.stale) void datasets.refresh();
   };
-  const ap = { get: () => metric.get(), set: (v: Ap) => setIds(ids.peek(), v) };
-  return { models, choices, selected, ids, setIds, ap, missing, columns, data, canExport, retry, contextError, retryContext };
+  const ap = { get: () => metric.get(), set: (v: Ap) => setIds(ids.peek(), peer.peek(), v) };
+  return { models, choices, selected, ids, setIds, peer, ap, missing, columns, data, canExport, retry, contextError, retryContext };
 }
