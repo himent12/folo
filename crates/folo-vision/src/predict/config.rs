@@ -106,6 +106,44 @@ pub(crate) fn validate_nms_rules(nms_kind: NmsKind, score: ScoreRule, fusion: Bo
     Ok(())
 }
 
+/// Check scoring options before considering the capabilities of a particular detector.
+pub(crate) fn validate_ranking(
+    fusion_iou: f32,
+    iou_alpha: f32,
+    iou_rank_blend: f32,
+    score: ScoreRule,
+    rank_table: Option<&LoadedRankTable>,
+) -> Result<()> {
+    if !(0.0..=1.0).contains(&fusion_iou) {
+        return Err(Error::Config(format!("fusion_iou must be in 0..=1, got {fusion_iou}")));
+    }
+    if !(0.0..1.0).contains(&iou_alpha) {
+        return Err(Error::Config(format!("iou_alpha must be in [0, 1), got {iou_alpha}")));
+    }
+    if !(0.0..=1.0).contains(&iou_rank_blend) {
+        return Err(Error::Config(format!("iou_rank_blend must be in 0..=1, got {iou_rank_blend}")));
+    }
+    if iou_rank_blend > 0.0 && iou_alpha > 0.0 {
+        return Err(Error::Config(format!(
+            "iou_rank_blend ({iou_rank_blend}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
+        )));
+    }
+    if let Some(table) = rank_table {
+        if score != ScoreRule::DflRank {
+            return Err(Error::Config(format!(
+                "rank_table requires score == ScoreRule::DflRank, got {}",
+                score.as_str()
+            )));
+        }
+        if table.is_iou_aware() && iou_alpha > 0.0 {
+            return Err(Error::Config(format!(
+                "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl PredictConfig {
     /// Builder attaching a runtime Box-Edges coefficient table ([`LoadedEdgeTable`]).
     pub fn with_edge_table(mut self, edge_table: Arc<LoadedEdgeTable>) -> Self {
@@ -126,46 +164,26 @@ impl PredictConfig {
                 self.conf, self.iou
             )));
         }
-        if !(0.0..=1.0).contains(&self.fusion_iou) {
-            return Err(Error::Config(format!("fusion_iou must be in 0..=1, got {}", self.fusion_iou)));
-        }
-        if !(0.0..1.0).contains(&self.iou_alpha) {
-            return Err(Error::Config(format!("iou_alpha must be in [0, 1), got {}", self.iou_alpha)));
-        }
-        if !(0.0..=1.0).contains(&self.iou_rank_blend) {
-            return Err(Error::Config(format!(
-                "iou_rank_blend must be in 0..=1, got {}",
-                self.iou_rank_blend
-            )));
-        }
-        if self.iou_rank_blend > 0.0 && self.iou_alpha > 0.0 {
-            return Err(Error::Config(format!(
-                "iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {}",
-                self.iou_rank_blend, self.iou_alpha
-            )));
-        }
-        if let Some(table) = &self.rank_table {
-            if self.score != ScoreRule::DflRank {
-                return Err(Error::Config(format!(
-                    "rank_table requires score == ScoreRule::DflRank, got {}",
-                    self.score.as_str()
-                )));
-            }
-            if table.is_iou_aware() && self.iou_alpha > 0.0 {
-                return Err(Error::Config(format!(
-                    "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {}",
-                    self.iou_alpha
-                )));
-            }
-        }
-        crate::edges::validate_edge_max_area_frac(self.edge_max_area_frac)?;
-        if let Some(table) = &self.edge_table {
-            table.validate()?;
-        }
+        validate_ranking(
+            self.fusion_iou,
+            self.iou_alpha,
+            self.iou_rank_blend,
+            self.score,
+            self.rank_table.as_deref(),
+        )?;
+        // Direct prediction can request edge refinement at call time.
+        self.edge_options().validate(true)?;
         if self.max_det == 0 {
             return Err(Error::Config("max_det must be at least 1".into()));
         }
         validate_nms_rules(self.nms_kind, self.score, self.fusion)
+    }
+
+    pub(super) fn edge_options(&self) -> crate::edges::EdgeRefineOptions<'_> {
+        crate::edges::EdgeRefineOptions {
+            max_area_frac: self.edge_max_area_frac,
+            table: self.edge_table.as_deref(),
+        }
     }
 
     pub(super) fn nms(&self) -> NmsConfig {

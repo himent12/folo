@@ -55,6 +55,7 @@ pub mod nms;
 pub mod precompile;
 pub mod predict;
 pub mod preset;
+mod readout;
 pub mod tile;
 pub mod track;
 pub mod train;

@@ -648,6 +648,7 @@ fn loaded_rank_table_json_validation_and_25_feature_parity() {
     use std::sync::Arc;
 
     let builtin = LoadedRankTable::Base(Box::new(frozen_rank()));
+    assert_eq!(builtin.fingerprint(), "dfl-rank-25:fe9204ec6a1018b556940716c0061927");
     let json_25 = builtin.to_json_string().unwrap();
     let parsed_25 = LoadedRankTable::from_json_str(&json_25).unwrap();
     assert_eq!(parsed_25, builtin);
@@ -761,7 +762,7 @@ fn loaded_rank_table_json_validation_and_25_feature_parity() {
     assert_eq!(extreme_neg.fingerprint(), neg_zero.fingerprint());
     assert_ne!(extreme_neg.fingerprint(), extreme_cancel.fingerprint());
     assert!(extreme_neg.fingerprint().starts_with("dfl-rank-25:"));
-    assert!(table27_arc.fingerprint().starts_with("dfl-rank-27:"));
+    assert_eq!(table27_arc.fingerprint(), "dfl-rank-27:2386c17d6618c13cc6a5091576a9179f");
 }
 
 #[test]

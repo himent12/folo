@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::weights;
 use crate::error::{Error, Result};
+use crate::readout::{self, Fingerprint};
 
 /// Feature count per box side (`16` summary/geometry stats + `20 × 6` RGB strip stats).
 pub const EDGE_FEATURES: usize = 136;
@@ -141,57 +142,23 @@ fn check_f32_value(field: &str, idx: usize, f: f32, rule: FloatRule) -> Result<f
 }
 
 fn check_f64_to_f32(field: &str, idx: usize, v: f64, rule: FloatRule) -> Result<f32> {
-    if !v.is_finite() {
-        return Err(Error::Config(format!("edge table `{field}[{idx}]` must be finite, got {v}")));
-    }
-    let f = v as f32;
-    if !f.is_finite() {
-        return Err(Error::Config(format!(
-            "edge table `{field}[{idx}]` overflows f32 (must be finite), got {v}"
-        )));
-    }
+    let f = readout::finite("edge", field, idx, v)?;
     check_f32_value(field, idx, f, rule)
 }
 
 fn to_f32_array<const N: usize>(field: &str, values: &[f64], rule: FloatRule) -> Result<[f32; N]> {
-    if values.len() != N {
-        return Err(Error::Config(format!(
-            "edge table `{field}` length mismatch: expected {N}, got {}",
-            values.len()
-        )));
-    }
-    let mut out = [0.0f32; N];
-    for (i, &v) in values.iter().enumerate() {
-        out[i] = check_f64_to_f32(field, i, v, rule)?;
-    }
-    Ok(out)
+    readout::vector("edge", field, values, |i, v| check_f64_to_f32(field, i, v, rule))
 }
 
 fn to_i8_matrix<const R: usize, const C: usize>(field: &str, rows: &[Vec<i64>]) -> Result<[[i8; C]; R]> {
-    if rows.len() != R {
-        return Err(Error::Config(format!(
-            "edge table `{field}` row count mismatch: expected {R}, got {}",
-            rows.len()
-        )));
-    }
-    let mut out = [[0i8; C]; R];
-    for (r, row) in rows.iter().enumerate() {
-        if row.len() != C {
+    readout::matrix("edge", field, rows, |r, c, v| {
+        if !(-127..=127).contains(&v) {
             return Err(Error::Config(format!(
-                "edge table `{field}[{r}]` width mismatch: expected {C}, got {}",
-                row.len()
+                "edge table `{field}[{r}][{c}]` must be an integer in -127..=127, got {v}"
             )));
         }
-        for (c, &v) in row.iter().enumerate() {
-            if !(-127..=127).contains(&v) {
-                return Err(Error::Config(format!(
-                    "edge table `{field}[{r}][{c}]` must be an integer in -127..=127, got {v}"
-                )));
-            }
-            out[r][c] = v as i8;
-        }
-    }
-    Ok(out)
+        Ok(v as i8)
+    })
 }
 
 impl LoadedEdgeTable {
@@ -217,45 +184,32 @@ impl LoadedEdgeTable {
     /// Validate all numerical invariants on this table (finite floats, non-zero `gain`,
     /// strictly positive `side_scale`/`box_scale`, and symmetric `[-127, 127]` quantized weights).
     pub fn validate(&self) -> Result<()> {
-        for (i, &v) in self.center.iter().enumerate() {
-            check_f32_value("center", i, v, FloatRule::Finite)?;
-        }
-        for (i, &v) in self.gain.iter().enumerate() {
-            check_f32_value("gain", i, v, FloatRule::NonZero)?;
-        }
-        for (r, row) in self.side.iter().enumerate() {
-            for (c, &v) in row.iter().enumerate() {
-                if !(-127..=127).contains(&v) {
+        let floats = |name: &str, values: &[f32], rule| {
+            for (i, &v) in values.iter().enumerate() {
+                check_f32_value(name, i, v, rule)?;
+            }
+            Ok::<_, Error>(())
+        };
+        fn matrix<const C: usize>(name: &str, rows: &[[i8; C]]) -> Result<()> {
+            for (r, row) in rows.iter().enumerate() {
+                if let Some(c) = row.iter().position(|&v| v == i8::MIN) {
                     return Err(Error::Config(format!(
-                        "edge table `side[{r}][{c}]` must be in -127..=127, got {v}"
+                        "edge table `{name}[{r}][{c}]` must be in -127..=127, got {}",
+                        row[c]
                     )));
                 }
             }
+            Ok(())
         }
-        for (i, &v) in self.side_scale.iter().enumerate() {
-            check_f32_value("side_scale", i, v, FloatRule::Positive)?;
-        }
-        for (i, &v) in self.side_bias.iter().enumerate() {
-            check_f32_value("side_bias", i, v, FloatRule::Finite)?;
-        }
-        for (r, row) in self.box_w.iter().enumerate() {
-            for (c, &v) in row.iter().enumerate() {
-                if !(-127..=127).contains(&v) {
-                    return Err(Error::Config(format!(
-                        "edge table `box[{r}][{c}]` must be in -127..=127, got {v}"
-                    )));
-                }
-            }
-        }
-        for (i, &v) in self.box_scale.iter().enumerate() {
-            check_f32_value("box_scale", i, v, FloatRule::Positive)?;
-        }
-        for (i, &v) in self.box_bias.iter().enumerate() {
-            check_f32_value("box_bias", i, v, FloatRule::Finite)?;
-        }
-        for (i, &v) in self.out.iter().enumerate() {
-            check_f32_value("out", i, v, FloatRule::Finite)?;
-        }
+        floats("center", &self.center, FloatRule::Finite)?;
+        floats("gain", &self.gain, FloatRule::NonZero)?;
+        matrix("side", &self.side)?;
+        floats("side_scale", &self.side_scale, FloatRule::Positive)?;
+        floats("side_bias", &self.side_bias, FloatRule::Finite)?;
+        matrix("box", &self.box_w)?;
+        floats("box_scale", &self.box_scale, FloatRule::Positive)?;
+        floats("box_bias", &self.box_bias, FloatRule::Finite)?;
+        floats("out", &self.out, FloatRule::Finite)?;
         check_f32_value("offset", 0, self.offset, FloatRule::Finite)?;
         Ok(())
     }
@@ -316,54 +270,17 @@ impl LoadedEdgeTable {
     /// Deterministic content fingerprint (`"box-edges-v1:<32-hex>"`) over all canonical table
     /// weights (normalizing `-0.0` to `+0.0`), mirroring [`crate::LoadedRankTable::fingerprint`].
     pub fn fingerprint(&self) -> String {
-        const FNV_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-        const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-        #[inline]
-        fn feed_bytes(h: &mut u128, bytes: &[u8]) {
-            for &b in bytes {
-                *h ^= u128::from(b);
-                *h = h.wrapping_mul(FNV_PRIME);
-            }
-        }
-        #[inline]
-        fn feed_f32(h: &mut u128, v: f32) {
-            let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
-            feed_bytes(h, &bits.to_le_bytes());
-        }
-        let mut h = FNV_OFFSET;
-        feed_bytes(&mut h, &Self::VERSION.to_le_bytes());
-        for &v in &self.center {
-            feed_f32(&mut h, v);
-        }
-        for &v in &self.gain {
-            feed_f32(&mut h, v);
-        }
-        for row in &self.side {
-            for &v in row {
-                feed_bytes(&mut h, &[v as u8]);
-            }
-        }
-        for &v in &self.side_scale {
-            feed_f32(&mut h, v);
-        }
-        for &v in &self.side_bias {
-            feed_f32(&mut h, v);
-        }
-        for row in &self.box_w {
-            for &v in row {
-                feed_bytes(&mut h, &[v as u8]);
-            }
-        }
-        for &v in &self.box_scale {
-            feed_f32(&mut h, v);
-        }
-        for &v in &self.box_bias {
-            feed_f32(&mut h, v);
-        }
-        for &v in &self.out {
-            feed_f32(&mut h, v);
-        }
-        feed_f32(&mut h, self.offset);
-        format!("box-edges-v{}:{h:032x}", Self::VERSION)
+        let mut h = Fingerprint::new(Self::VERSION);
+        h.floats(&self.center);
+        h.floats(&self.gain);
+        h.quantized(self.side.as_flattened());
+        h.floats(&self.side_scale);
+        h.floats(&self.side_bias);
+        h.quantized(self.box_w.as_flattened());
+        h.floats(&self.box_scale);
+        h.floats(&self.box_bias);
+        h.floats(&self.out);
+        h.floats(&[self.offset]);
+        h.finish(format_args!("box-edges-v{}", Self::VERSION))
     }
 }

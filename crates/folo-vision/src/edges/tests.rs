@@ -424,8 +424,7 @@ fn loaded_edge_table_builtin_roundtrip_fingerprint_and_bit_exact_parity() {
 
     // Fingerprint format, `-0.0` normalization, and sensitivity to any field change.
     let fp = builtin.fingerprint();
-    assert!(fp.starts_with("box-edges-v1:") && fp.len() == "box-edges-v1:".len() + 32, "{fp}");
-    assert!(fp["box-edges-v1:".len()..].chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(fp, "box-edges-v1:597e7e8fea2a233b394cfbad1c88cbe6");
     let mut neg_zero = builtin.clone();
     neg_zero.center[3] = -0.0;
     assert_eq!(neg_zero.fingerprint(), fp);

@@ -12,7 +12,7 @@ use folo_data::Image;
 
 use crate::error::{Error, Result};
 use crate::model::Detector;
-use crate::predict::{Precision, Predictor};
+use crate::predict::{Precision, Predictor, ProfileGuard};
 
 use super::resolve::{
     CheckpointProfile, MultiViewMode, PresetOverrides, ResolvedInference, resolve_inference,
@@ -54,22 +54,29 @@ pub struct ProfileConfig {
     pub device_label: Option<String>,
 }
 
+fn validate_selection(
+    budget_ms: Option<f64>,
+    override_preset: Option<InferencePreset>,
+    task: InferenceTask,
+) -> Result<()> {
+    if let Some(b) = budget_ms
+        && (!b.is_finite() || b <= 0.0)
+    {
+        return Err(Error::Config(format!("budget_ms must be finite and > 0, got {b}")));
+    }
+    if override_preset == Some(InferencePreset::Unknown) {
+        return Err(Error::Config("unknown override_preset (expected fast, balanced, or accurate)".into()));
+    }
+    if task == InferenceTask::Unknown {
+        return Err(Error::Config("unknown inference task (expected predict or val)".into()));
+    }
+    Ok(())
+}
+
 impl ProfileConfig {
     /// Validate profiling parameters before touching hardware.
     pub fn validate(&self) -> Result<()> {
-        if let Some(b) = self.budget_ms
-            && (!b.is_finite() || b <= 0.0)
-        {
-            return Err(Error::Config(format!("budget_ms must be finite and > 0, got {b}")));
-        }
-        if self.override_preset == Some(InferencePreset::Unknown) {
-            return Err(Error::Config(
-                "unknown override_preset (expected fast, balanced, or accurate)".into(),
-            ));
-        }
-        if self.task == InferenceTask::Unknown {
-            return Err(Error::Config("unknown inference task (expected predict or val)".into()));
-        }
+        validate_selection(self.budget_ms, self.override_preset, self.task)?;
         if let Some(w) = self.warmup
             && w > MAX_PROFILE_WARMUP
         {
@@ -201,19 +208,26 @@ pub fn synthetic_probe_image(width: u32, height: u32) -> Image {
 
 /// Linearly interpolated percentile `p` (`0.0..=1.0`) of a finite sample slice.
 pub fn percentile(values: &[f64], p: f64) -> f64 {
-    if values.is_empty() || !p.is_finite() {
+    if !p.is_finite() {
         return 0.0;
     }
-    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    percentiles(values, [p])[0]
+}
+
+// All quantiles of one timing series use the same sorted, finite sample set.
+fn percentiles<const N: usize>(values: &[f64], qs: [f64; N]) -> [f64; N] {
+    let mut sorted: Vec<_> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if sorted.is_empty() {
-        return 0.0;
+        return [0.0; N];
     }
     sorted.sort_by(f64::total_cmp);
-    let idx = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
-    let lo = idx.floor() as usize;
-    let hi = idx.ceil() as usize;
-    let frac = idx - lo as f64;
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    qs.map(|p| {
+        let idx = p.clamp(0., 1.) * (sorted.len() - 1) as f64;
+        let lo = idx.floor() as usize;
+        let hi = idx.ceil() as usize;
+        let frac = idx - lo as f64;
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    })
 }
 
 /// Summarize one preset's raw samples into a [`PresetProfileEntry`].
@@ -222,11 +236,8 @@ pub fn summarize_samples(
     samples: &PresetTimingSamples,
     budget_ms: Option<f64>,
 ) -> PresetProfileEntry {
-    let median_ms = percentile(&samples.total_ms, 0.50);
-    let p90_ms = percentile(&samples.total_ms, 0.90);
-    let p95_ms = percentile(&samples.total_ms, 0.95);
-    let min_ms = percentile(&samples.total_ms, 0.0);
-    let max_ms = percentile(&samples.total_ms, 1.0);
+    let [median_ms, p90_ms, p95_ms, min_ms, max_ms] =
+        percentiles(&samples.total_ms, [0.50, 0.90, 0.95, 0., 1.]);
     let preprocess_ms = percentile(&samples.preprocess_ms, 0.50);
     let inference_ms = percentile(&samples.inference_ms, 0.50);
     let postprocess_ms = percentile(&samples.postprocess_ms, 0.50);
@@ -314,6 +325,16 @@ fn validate_timing_slice(
     Ok(())
 }
 
+// Each preset is represented by the first preset with identical execution settings.
+// Both measurement and recommendation use the same canonical order for ties.
+fn execution_slots(resolved: &[ResolvedInference; 3]) -> ([usize; 3], Vec<usize>) {
+    let canonical = std::array::from_fn(|idx| {
+        (0..idx).find(|&p| resolved[idx].same_execution_as(&resolved[p])).unwrap_or(idx)
+    });
+    let distinct = (0..canonical.len()).filter(|&i| canonical[i] == i).collect();
+    (canonical, distinct)
+}
+
 /// Build an [`InferenceProfileReport`] and choose the recommended preset from measured samples.
 ///
 /// Pure function shared by native (`profile_predictor`) and browser WASM (`folo-wasm`) profilers so
@@ -326,17 +347,7 @@ pub fn recommend_profile(
     budget_ms: Option<f64>,
     override_preset: Option<InferencePreset>,
 ) -> Result<InferenceProfileReport> {
-    if let Some(b) = budget_ms
-        && (!b.is_finite() || b <= 0.0)
-    {
-        return Err(Error::Config(format!("budget_ms must be finite and > 0, got {b}")));
-    }
-    if override_preset == Some(InferencePreset::Unknown) {
-        return Err(Error::Config("unknown override_preset (expected fast, balanced, or accurate)".into()));
-    }
-    if meta.task == InferenceTask::Unknown {
-        return Err(Error::Config("unknown inference task (expected predict or val)".into()));
-    }
+    validate_selection(budget_ms, override_preset, meta.task)?;
     for (idx, &want) in InferencePreset::ALL.iter().enumerate() {
         if samples[idx].preset != want {
             return Err(Error::Config(format!(
@@ -362,18 +373,8 @@ pub fn recommend_profile(
         validate_timing_slice(want, "postprocess_ms", &samples[idx].postprocess_ms, false)?;
     }
 
-    let entries = [
-        summarize_samples(&resolved[0], &samples[0], budget_ms),
-        summarize_samples(&resolved[1], &samples[1], budget_ms),
-        summarize_samples(&resolved[2], &samples[2], budget_ms),
-    ];
-
-    let mut distinct = Vec::with_capacity(3);
-    for idx in 0..3 {
-        if !(0..idx).any(|p| resolved[idx].same_execution_as(&resolved[p])) {
-            distinct.push(idx);
-        }
-    }
+    let entries: [_; 3] = std::array::from_fn(|i| summarize_samples(&resolved[i], &samples[i], budget_ms));
+    let (_, distinct) = execution_slots(resolved);
     let accurate_distinct = distinct.contains(&2);
     let balanced_distinct = distinct.contains(&1);
 
@@ -381,60 +382,45 @@ pub fn recommend_profile(
         Some(budget) => {
             let budget_str = format_budget_ms(budget);
             let fmt_ms = |v: f64| format_latency_ms(v, Some(budget));
-            if accurate_distinct && entries[2].median_ms <= budget {
+            if let Some(&idx) = distinct.iter().rev().find(|&&i| entries[i].median_ms <= budget) {
+                let choice = &entries[idx];
                 let mut msg = format!(
-                    "accurate meets the {budget_str} ms budget (median {} ms, p90 {} ms)",
-                    fmt_ms(entries[2].median_ms),
-                    fmt_ms(entries[2].p90_ms)
+                    "{} meets the {budget_str} ms budget (median {} ms, p90 {} ms",
+                    choice.preset,
+                    fmt_ms(choice.median_ms),
+                    fmt_ms(choice.p90_ms)
                 );
-                if entries[2].p90_ms > budget {
-                    msg.push_str("; p90 exceeds budget");
-                }
-                (InferencePreset::Accurate, Some(true), msg)
-            } else if balanced_distinct && entries[1].median_ms <= budget {
-                let mut msg = format!(
-                    "balanced meets the {budget_str} ms budget (median {} ms, p90 {} ms)",
-                    fmt_ms(entries[1].median_ms),
-                    fmt_ms(entries[1].p90_ms)
-                );
-                if accurate_distinct {
-                    msg.push_str(&format!(
-                        "; accurate median {} ms exceeds budget",
+                // Fast includes its comparison inside the parentheses. Balanced appends it afterwards.
+                match choice.preset {
+                    InferencePreset::Fast => {
+                        if balanced_distinct {
+                            msg.push_str(&format!(
+                                "; balanced median {} ms exceeds budget)",
+                                fmt_ms(entries[1].median_ms)
+                            ));
+                        } else if accurate_distinct {
+                            msg.push_str(&format!(
+                                "; balanced uses identical settings and accurate median {} ms exceeds budget)",
+                                fmt_ms(entries[2].median_ms)
+                            ));
+                        } else {
+                            msg.push_str("; all presets resolve identically on this checkpoint)");
+                        }
+                    }
+                    InferencePreset::Balanced if accurate_distinct => msg.push_str(&format!(
+                        "); accurate median {} ms exceeds budget",
                         fmt_ms(entries[2].median_ms)
-                    ));
-                } else {
-                    msg.push_str("; accurate uses identical settings on this checkpoint");
+                    )),
+                    InferencePreset::Balanced => {
+                        msg.push_str("); accurate uses identical settings on this checkpoint")
+                    }
+                    InferencePreset::Accurate => msg.push(')'),
+                    InferencePreset::Unknown => unreachable!(),
                 }
-                if entries[1].p90_ms > budget {
+                if choice.p90_ms > budget {
                     msg.push_str("; p90 exceeds budget");
                 }
-                (InferencePreset::Balanced, Some(true), msg)
-            } else if entries[0].median_ms <= budget {
-                let mut msg = if !balanced_distinct && !accurate_distinct {
-                    format!(
-                        "fast meets the {budget_str} ms budget (median {} ms, p90 {} ms; all presets resolve identically on this checkpoint)",
-                        fmt_ms(entries[0].median_ms),
-                        fmt_ms(entries[0].p90_ms)
-                    )
-                } else if !balanced_distinct {
-                    format!(
-                        "fast meets the {budget_str} ms budget (median {} ms, p90 {} ms; balanced uses identical settings and accurate median {} ms exceeds budget)",
-                        fmt_ms(entries[0].median_ms),
-                        fmt_ms(entries[0].p90_ms),
-                        fmt_ms(entries[2].median_ms)
-                    )
-                } else {
-                    format!(
-                        "fast meets the {budget_str} ms budget (median {} ms, p90 {} ms; balanced median {} ms exceeds budget)",
-                        fmt_ms(entries[0].median_ms),
-                        fmt_ms(entries[0].p90_ms),
-                        fmt_ms(entries[1].median_ms)
-                    )
-                };
-                if entries[0].p90_ms > budget {
-                    msg.push_str("; p90 exceeds budget");
-                }
-                (InferencePreset::Fast, Some(true), msg)
+                (choice.preset, Some(true), msg)
             } else {
                 // Pick the lowest measured median among distinct execution tiers, with a stable
                 // canonical tie-break (`Fast < Balanced < Accurate` via `Iterator::min_by`).
@@ -517,58 +503,6 @@ pub(crate) fn predictor_precision_name(predictor: &Predictor) -> &'static str {
     if predictor.detector().int8().is_some() { "int8" } else { predictor.precision().as_str() }
 }
 
-/// RAII guard restoring every mutable [`Predictor`] setting on normal return, error, or panic.
-struct PredictorStateGuard<'a> {
-    predictor: &'a mut Predictor,
-    saved_cfg: crate::predict::PredictConfig,
-    saved_pcc: Option<std::collections::BTreeMap<u32, f32>>,
-    saved_inc: bool,
-    saved_multi_label: bool,
-    saved_refine_edges: bool,
-    saved_max_nms: Option<usize>,
-    saved_detailed_timing: bool,
-    saved_head: crate::model::HeadMode,
-}
-
-impl<'a> PredictorStateGuard<'a> {
-    fn new(predictor: &'a mut Predictor) -> Self {
-        let saved_cfg = predictor.config().clone();
-        let saved_pcc = predictor.per_class_conf().cloned();
-        let saved_inc = predictor.conf_inclusive();
-        let saved_multi_label = predictor.multi_label();
-        let saved_refine_edges = predictor.refine_edges();
-        let saved_max_nms = predictor.max_nms();
-        let saved_detailed_timing = predictor.detailed_timing();
-        let saved_head = predictor.detector().head_mode();
-        Self {
-            predictor,
-            saved_cfg,
-            saved_pcc,
-            saved_inc,
-            saved_multi_label,
-            saved_refine_edges,
-            saved_max_nms,
-            saved_detailed_timing,
-            saved_head,
-        }
-    }
-}
-
-impl Drop for PredictorStateGuard<'_> {
-    fn drop(&mut self) {
-        let mut head_restore = self.saved_cfg.clone();
-        head_restore.head = Some(self.saved_head);
-        let _ = self.predictor.set_config(head_restore);
-        let _ = self.predictor.set_config(self.saved_cfg.clone());
-        let _ = self.predictor.set_per_class_conf(self.saved_pcc.clone());
-        self.predictor.set_conf_inclusive(self.saved_inc);
-        self.predictor.set_multi_label(self.saved_multi_label);
-        let _ = self.predictor.set_refine_edges(self.saved_refine_edges);
-        self.predictor.set_max_nms(self.saved_max_nms);
-        self.predictor.set_detailed_timing(self.saved_detailed_timing);
-    }
-}
-
 /// Profile `fast`, `balanced`, and `accurate` presets directly on `predictor`'s live device and weights.
 ///
 /// Restores `predictor`'s original configuration on every exit path (including errors and panics).
@@ -637,25 +571,10 @@ pub fn profile_predictor_while(
     let probe_size = [images[0].width, images[0].height];
 
     let samples = {
-        let guard = PredictorStateGuard::new(predictor);
+        let guard = ProfileGuard::new(predictor);
         let predictor = &mut *guard.predictor;
-        predictor.set_per_class_conf(None)?;
-        predictor.set_conf_inclusive(false);
-        predictor.set_max_nms(None);
-        predictor.set_detailed_timing(false);
 
-        // Map each preset slot to its canonical execution slot so presets resolving to identical
-        // runtime configs share warmup and measurements without noisy discrepancies or redundant work.
-        let mut canonical = [0usize; 3];
-        let mut distinct = Vec::with_capacity(3);
-        for idx in 0..3 {
-            if let Some(prev) = (0..idx).find(|&p| resolved[idx].same_execution_as(&resolved[p])) {
-                canonical[idx] = prev;
-            } else {
-                canonical[idx] = idx;
-                distinct.push(idx);
-            }
-        }
+        let (canonical, distinct) = execution_slots(&resolved);
 
         // Warmup each distinct preset configuration (compiling GPU shaders & recording ForwardPlans).
         for &idx in &distinct {
@@ -670,11 +589,8 @@ pub fn profile_predictor_while(
         }
 
         // Interleaved timed rounds with rotating order across distinct presets to cancel drift / contention bias.
-        let mut samples = [
-            PresetTimingSamples::with_capacity(InferencePreset::Fast, repeats),
-            PresetTimingSamples::with_capacity(InferencePreset::Balanced, repeats),
-            PresetTimingSamples::with_capacity(InferencePreset::Accurate, repeats),
-        ];
+        let mut samples =
+            InferencePreset::ALL.map(|preset| PresetTimingSamples::with_capacity(preset, repeats));
         let n_distinct = distinct.len();
         for round in 0..repeats {
             let img = &images[round % images.len()];
@@ -699,14 +615,7 @@ pub fn profile_predictor_while(
         for idx in 0..3 {
             let src = canonical[idx];
             if src != idx {
-                samples[idx] = PresetTimingSamples {
-                    preset: samples[idx].preset,
-                    total_ms: samples[src].total_ms.clone(),
-                    preprocess_ms: samples[src].preprocess_ms.clone(),
-                    inference_ms: samples[src].inference_ms.clone(),
-                    postprocess_ms: samples[src].postprocess_ms.clone(),
-                    detections: samples[src].detections.clone(),
-                };
+                samples[idx] = PresetTimingSamples { preset: samples[idx].preset, ..samples[src].clone() };
             }
         }
         samples
