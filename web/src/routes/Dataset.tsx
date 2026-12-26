@@ -327,7 +327,8 @@ css`
   .ds-toolbar.phone .break { order: 1; flex-basis: 100%; height: 0; }
   .ds-toolbar.phone .count, .ds-toolbar.phone .clear { order: 2; }
   .ds-toolbar.phone .split-pick, .ds-toolbar.phone .count { flex-shrink: 0; }
-  .ds-toolbar.phone :global(.picker) { flex: 1 1 0; }
+  .ds-toolbar.phone :global(.picker) { position: static; flex: 1 1 0; }
+  .ds-toolbar.phone :global(.picker .list) { left: var(--space-4); right: var(--space-4); min-width: 0; max-width: none; }
   .ds-toolbar.phone .spacer { display: none; }
   .ds-toolbar.phone .count.none { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   @media (pointer: coarse) { .clear { height: 44px; } }

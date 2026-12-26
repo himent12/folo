@@ -231,7 +231,7 @@ css`
   .check { display: grid; place-items: center; width: 14px; flex-shrink: 0; color: var(--text-primary); }
   .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .picker.block { display: flex; }
-  .picker.block .trigger { flex: 1; max-width: none; padding: 0 var(--space-2); background: var(--bg-raised); border-color: var(--line-control); color: var(--text-primary); font-weight: var(--weight-regular); }
+  .picker.block .trigger { flex: 1; min-width: 0; width: 100%; max-width: none; padding: 0 var(--space-2); background: var(--bg-raised); border-color: var(--line-control); color: var(--text-primary); font-weight: var(--weight-regular); }
   .picker.block .trigger:hover, .picker.block .trigger[aria-expanded='true'] { border-color: var(--line-control-hover); }
   .picker.block .trigger :global(svg) { margin-left: auto; }
   .dm-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
