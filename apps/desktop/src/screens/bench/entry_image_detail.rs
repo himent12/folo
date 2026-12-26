@@ -1,13 +1,11 @@
 //! Expanded inline detail inspector for a benchmark entry image: GT vs Prediction / Errors-only
 //! overlays, per-image TP / FP / FN and mean IoU badges, and per-box match diagnostics.
 
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::KeyDownEvent;
 
 use super::error_analysis::{DetMatch, ImageErrorStats};
-use super::{entry_draw_boxes, hstack, hwrap, sm, sm_tnum, vpad, vstack, w_fix, when_reveal, wrap_gap};
+use super::{entry_draw_boxes, vpad, when_reveal, wrap_gap};
 use crate::api::{Bench, BenchEntry, BenchEntryImage};
 use crate::app::FoloApp;
 use crate::bench::EntryImageReveal;

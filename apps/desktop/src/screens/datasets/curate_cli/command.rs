@@ -3,25 +3,9 @@
 //! shell-safe quoting via `folo_api::json::quote_path`.
 
 use crate::api::{Dataset, DatasetFormat, Label, Split};
+use crate::screens::kit::cli_enum;
 
-macro_rules! ds_enum {
-    (pub enum $name:ident { $( $(#[$vm:meta])* $var:ident => $lbl:literal ),+ $(,)? }) => {
-        #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-        pub enum $name { $($(#[$vm])* $var,)+ }
-        impl $name {
-            pub const ALL: [Self; [$($lbl),+].len()] = [$(Self::$var),+];
-            pub fn label(self) -> &'static str { [$($lbl),+][self as usize] }
-        }
-    };
-    (pub enum $name:ident { $( $(#[$vm:meta])* $var:ident => ($lbl:literal, $cli:literal) ),+ $(,)? }) => {
-        ds_enum!(pub enum $name { $( $(#[$vm])* $var => $lbl ),+ });
-        impl $name {
-            pub fn cli_value(self) -> &'static str { [$($cli),+][self as usize] }
-        }
-    };
-}
-
-ds_enum! {
+cli_enum! {
     pub enum DatasetCliMode {
         #[default] Convert => "Convert",
         Split => "Split",
@@ -30,7 +14,7 @@ ds_enum! {
         ExportCoco => "Export COCO",
     }
 }
-ds_enum! {
+cli_enum! {
     pub enum DatasetTargetFormat {
         #[default] Yolo => ("YOLO", "yolo"),
         Coco => ("COCO", "coco"),
@@ -42,7 +26,7 @@ impl DatasetTargetFormat {
         if fmt == DatasetFormat::Coco { Self::Yolo } else { Self::Coco }
     }
 }
-ds_enum! {
+cli_enum! {
     pub enum CocoImageMode {
         #[default] Copy => ("Copy images", "copy"),
         Link => ("Hardlink", "link"),

@@ -2,24 +2,19 @@
 //! overlaid against a selectable baseline, with apples-to-apples caveats, 95% confidence intervals,
 //! robustness by condition, calibration/self-labeling summaries, and per-class AP50-95.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Div, FontWeight, Hsla, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, px, relative,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::relative;
 
 use super::cells::{delta_el, tnum_right};
 use super::format::{axis_name, calibration_none, pct, score_text};
-use super::{
-    axis_val, col, grow, hrow, hstack, hwrap, id_div, panel_card_sub, panel_sub, readiness_tone, sm, sm_tnum,
-    vpad, vstack, w_fix, wrap_gap,
-};
+use super::{axis_val, col, grow, hrow, id_div, panel_card_sub, panel_sub, readiness_tone, vpad, wrap_gap};
 use crate::api::{Bench, BenchAxis, BenchEntry, BenchResult, Label};
 use crate::app::{FoloApp, Route};
 use crate::bench::{
     COMPARE_CLS_SHOWN, COMPARE_MAX, COMPARE_SLOTS, best_in_row, compare_caveats, compare_class_rows,
     compare_condition_rows, intervals_domain, intervals_verdict, is_comparable,
 };
+use crate::screens::kit::compare_need_two;
 use crate::screens::{detail_header, loading_rows};
 use crate::store::Load;
 use crate::theme::{Theme, alpha, radius, theme, ty};
@@ -112,14 +107,7 @@ impl FoloApp {
                     b.name
                 )
             };
-            let body = vstack(16.).pair(
-                chips_bar,
-                panel(&t).child(
-                    empty_state(&t, "icons/git-compare-arrows.svg", title, &desc, Tone::Neutral)
-                        .child(back_btn),
-                ),
-            );
-            return self.page_frame(&t, header, body, cx);
+            return self.page_frame(&t, header, compare_need_two(&t, chips_bar, title, &desc, back_btn), cx);
         }
 
         for e in &shown {
@@ -162,12 +150,12 @@ impl FoloApp {
         let mut bar = hwrap(8.);
         for (slot, e) in shown.iter().enumerate() {
             let is_base = slot == 0;
-            let (bid1, eid1, bid2, eid2) = (b.id.clone(), e.id.clone(), b.id.clone(), e.id.clone());
-            let open_btn = u.ico(
+            let (bid2, eid2) = (b.id.clone(), e.id.clone());
+            let open_btn = u.nav_ico(
                 &format!("bench-cmp-open-{}", e.id),
                 "icons/arrow-up-right.svg",
                 "Open entry result",
-                move |this, w, cx| this.navigate(Route::BenchEntry(bid1.clone(), eid1.clone()), w, cx),
+                Route::BenchEntry(b.id.clone(), e.id.clone()),
             );
             let rm_btn = u.ico(
                 &format!("bench-cmp-rm-{}", e.id),
@@ -204,17 +192,13 @@ impl FoloApp {
                     )
                 })
                 .collect();
-            let adder = u.sel_with(
+            let adder = u.select_id(
                 "bench-cmp-add",
                 "Add entry…".into(),
+                cand_ids,
                 opts,
                 candidates.len(),
-                &[],
-                move |this, i, cx| {
-                    if let Some(eid) = cand_ids.get(i).cloned() {
-                        this.compare_add_entry(&bid, eid, cx);
-                    }
-                },
+                move |this, eid, cx| this.compare_add_entry(&bid, eid, cx),
             );
             bar = bar.child(div().w(px(200.)).child(adder));
         }

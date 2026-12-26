@@ -4,7 +4,6 @@ use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, SharedString
 
 use crate::api::*;
 use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::screens::kit::*;
 use crate::screens::{image_canvas, loading_rows};
 use crate::store::Load;
@@ -61,10 +60,9 @@ impl FoloApp {
         }
         let offset = state.offset;
         let previous_page = |ui: &mut ScreenUi<'_, '_, '_, '_>| {
-            ui.opt(
+            ui.opt_sec(
                 "world-ep-page-prev",
                 "Previous page",
-                Btn::Secondary,
                 "icons/chevron-left.svg",
                 (offset == 0).then_some("First page"),
                 move |app, _, cx| app.world_episode_page(offset.saturating_sub(EPISODE_PAGE_SIZE), cx),
@@ -115,10 +113,9 @@ impl FoloApp {
                 if page.total > EPISODE_PAGE_SIZE {
                     let end = offset + page.episodes.len() as u64;
                     let previous = previous_page(&mut ui);
-                    let next = ui.opt(
+                    let next = ui.opt_sec(
                         "world-ep-page-next",
                         "Next page",
-                        Btn::Secondary,
                         "icons/chevron-right.svg",
                         (end >= page.total).then_some("Last page"),
                         move |app, _, cx| app.world_episode_page(end, cx),
@@ -189,18 +186,16 @@ impl FoloApp {
         let slider =
             (last > 0).then(|| self.slider("world-ep-frame", index as f32, 0., last as f32, 1., w, cx));
         let mut ui = self.kit(w, cx);
-        let prev = ui.opt(
+        let prev = ui.opt_sec(
             "world-ep-prev",
             "Previous frame",
-            Btn::Secondary,
             "icons/chevron-left.svg",
             (index == 0).then_some("First frame"),
             |app, _, cx| app.world_seek_frame(app.world.inspector.index.saturating_sub(1), cx),
         );
-        let next = ui.opt(
+        let next = ui.opt_sec(
             "world-ep-next",
             "Next frame",
-            Btn::Secondary,
             "icons/chevron-right.svg",
             (index == last).then_some("Last frame"),
             |app, _, cx| app.world_seek_frame(app.world.inspector.index + 1, cx),

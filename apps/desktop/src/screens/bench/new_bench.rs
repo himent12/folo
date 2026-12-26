@@ -1,15 +1,14 @@
 //! The New benchmark form, and the source picker it shares with the New loop form.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
-use super::{field, form_body, form_row, hwrap, panel_sub, sm, vstack, with_form_error};
+use super::{field, form_body, form_row, panel_sub, with_form_error};
 use crate::app::{FoloApp, SYNTH_CLASSES};
 use crate::bench::{
     BENCH_GEN_IMGSZ, BENCH_SPLITS, BenchForm, BenchSourceKind, SourceChoice, SourceId, SourcePick,
     validate_generated_bench,
 };
-use crate::controls::Btn;
-use crate::theme::{Theme, ty};
+use crate::theme::Theme;
 use crate::ui::*;
 
 impl FoloApp {
@@ -209,9 +208,7 @@ impl FoloApp {
                     None
                 };
                 let ferr = |l: &str, ctl: AnyElement, err: Option<String>| {
-                    vstack(4.)
-                        .pair(caption(&t, l), ctl)
-                        .child_some(err, |m| text(ty::XS, t.danger_text).child(m))
+                    vstack(4.).pair(caption(&t, l), ctl).child_some(err, |m| xs(t.danger_text, m))
                 };
                 let rows = vstack(12.)
                     .child(
@@ -241,10 +238,9 @@ impl FoloApp {
                 (rows, note, why_off)
             };
 
-        let create = u.opt(
+        let create = u.opt_pri(
             "bench-new-create",
             if submitting { "Creating…" } else { "Create benchmark" },
-            Btn::Primary,
             "icons/plus.svg",
             if submitting { Some("Creating the benchmark") } else { disabled_reason },
             |this, _, cx| this.submit_new_bench(cx),

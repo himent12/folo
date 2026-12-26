@@ -444,13 +444,8 @@ pub fn compare_detections_json(
         mode: &'static str,
         image: &'a str,
         image_size: ImageDims,
-        conf: f32,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        per_class_conf: Option<&'a BTreeMap<u32, f32>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        iou: Option<f32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        class_filter: Option<u32>,
+        #[serde(flatten)]
+        filter: super::PlayExportFilter<'a>,
         comparison: SummaryExport<'a>,
         a: Option<SideJson<'a>>,
         b: Option<SideJson<'a>>,
@@ -475,10 +470,7 @@ pub fn compare_detections_json(
         mode: "compare",
         image,
         image_size: ImageDims { width: image_size.0, height: image_size.1 },
-        conf,
-        per_class_conf: per_class_conf.filter(|m| !m.is_empty()),
-        iou,
-        class_filter,
+        filter: super::PlayExportFilter::new(conf, per_class_conf, iou, class_filter),
         comparison: SummaryExport {
             summary,
             class_diff: (summary.count_a.is_some() && summary.count_b.is_some()).then_some(ClassDiffCounts {

@@ -2,22 +2,17 @@
 //! Has errors), error-focused sorting, GT vs Prediction overlay toggles, per-image TP/FP/FN badges,
 //! and clickable inline detail inspection.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::error_analysis::{
     EntryImageFilter, EntryImageOrder, FilterCounts, ImageErrorStats, analyze_entry_image,
     count_analyzed_filters, entry_image_matches_filter, filter_and_sort_analyzed,
 };
 use super::format::images_shown;
-use super::{entry_draw_boxes, hstack, hwrap, sm, sm_tnum, tip0, vstack, when_reveal, wrap_gap};
+use super::{entry_draw_boxes, when_reveal, wrap_gap};
 use crate::api::{Bench, BenchAccuracy, BenchEntry};
 use crate::app::FoloApp;
 use crate::bench::EntryImageReveal;
-use crate::controls::Btn;
 use crate::screens::image_canvas;
 use crate::store::Load;
 use crate::theme::{Theme, radius};
@@ -264,10 +259,9 @@ impl FoloApp {
             (_, _, false) => format!("{} matching of {} images", int(filtered.len() as u64), int(page.total)),
         };
         let more_btn = more.then(|| {
-            unshrunk(u.opt(
+            unshrunk(u.opt_sec(
                 "entry-img-more",
                 if loading_more { "Loading…" } else { "Show more" },
-                Btn::Secondary,
                 "icons/chevron-down.svg",
                 loading_more.then_some("Loading the next images"),
                 move |this, _, cx| {
@@ -406,10 +400,7 @@ impl FoloApp {
 
 /// Compact per-tile TP / FP / FN badge strip computed directly from each image's error stats.
 fn tile_error_badges(t: &Theme, st: &ImageErrorStats) -> AnyElement {
-    hwrap(4.)
-        .child(badge(t, format!("TP {}", st.tp), if st.tp > 0 { Tone::Success } else { Tone::Neutral }))
-        .child_if(st.fp > 0, || badge(t, format!("FP {}", st.fp), Tone::Danger))
-        .child_if(st.fn_count > 0, || badge(t, format!("FN {}", st.fn_count), Tone::Warning))
+    crate::screens::kit::eval_error_badges(t, st.tp, st.fp, st.fn_count)
         .child_if(!st.has_errors() && st.tp == 0, || badge(t, "Clean", Tone::Neutral))
         .into_any_element()
 }

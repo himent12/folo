@@ -1,22 +1,16 @@
 //! The benchmark list, and the panel for a server without benchmarks.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::Focusable;
 
 use super::format::source_line;
-use super::{
-    BenchUi, cmp_opt, cmp_opt_f32, hrow, hstack, hwrap, id_div, sm, sm_tnum, table_head, tip0, vstack, w_fix,
-};
+use super::{BenchUi, cmp_opt, cmp_opt_f32, hrow, id_div, table_head};
 use crate::api::{Bench, time};
 use crate::app::{FoloApp, Route};
 use crate::bench::BenchListFilter;
-use crate::controls::Btn;
 use crate::screens::kit::RowKeys;
 use crate::screens::kit::tnum_cell;
-use crate::screens::{loading_rows, page_header, th};
+use crate::screens::{page_header, th};
 use crate::theme::{Theme, theme, ty};
 use crate::ui::*;
 
@@ -94,9 +88,7 @@ fn bench_list_row(
     let row = hrow(&t, 16., 16.)
         .id(SharedString::from(key.clone()))
         .h(px(36.))
-        .cursor_pointer()
-        .hover(|s| s.bg(t.bg_hover))
-        .active(|s| s.bg(t.bg_active))
+        .click_bg(&t)
         .on_key_down(u.cx.listener(keys.at(i)))
         .child(name)
         .child(sm(t.text_secondary, source_line(b)).w_fix(FROM_W).ellipsis())
@@ -130,22 +122,18 @@ impl FoloApp {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let settings = self.kit(w, cx).sec(
-            "bench-settings",
-            "Connection settings",
-            "icons/settings.svg",
-            |this, w, cx| this.navigate(Route::Settings, w, cx),
-        );
-        panel(t)
-            .child(
-                empty_state(
-                    t, "icons/lock.svg", "This server has no vision benchmarks",
-                    "Benchmarks need a real folo serve: the demo server (folo serve --mock) has none. Start folo serve without --mock, connect to another server, or use the built-in demo.",
-                    Tone::Neutral,
-                )
-                .child(settings),
-            )
-            .into_any_element()
+        let settings = self
+            .kit(w, cx)
+            .nav_sec("bench-settings", "Connection settings", "icons/settings.svg", Route::Settings)
+            .into_any_element();
+        empty_panel(
+            t,
+            "icons/lock.svg",
+            "This server has no vision benchmarks",
+            "Benchmarks need a real folo serve: the demo server (folo serve --mock) has none. Start folo serve without --mock, connect to another server, or use the built-in demo.",
+            Tone::Neutral,
+            Some(settings),
+        )
     }
 
     pub fn benches(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -181,14 +169,7 @@ impl FoloApp {
         let actions: Vec<AnyElement> = (self.bench_on() && self.bench.new_bench.is_none())
             .then(|| {
                 self.kit(w, cx)
-                    .opt(
-                        "bench-new",
-                        "New benchmark",
-                        Btn::Primary,
-                        "icons/plus.svg",
-                        None,
-                        FoloApp::open_new_bench,
-                    )
+                    .opt_pri("bench-new", "New benchmark", "icons/plus.svg", None, FoloApp::open_new_bench)
                     .into_any_element()
             })
             .into_iter()
@@ -279,23 +260,41 @@ impl FoloApp {
                     hwrap(8.).child(seg).child(div().flex_1()).child(search_wrap).children(reset_btn)
                 });
             let table = match list {
-                None => panel(&t).pair(head, loading_rows(&t, "benches", 3)).into_any_element(),
-                Some(l) if l.is_empty() => panel(&t)
-                    .child(empty_state(
-                        &t, "icons/target.svg", "No benchmarks yet",
-                        "A benchmark copies a dataset split, freezes it, and grades any model on it: accuracy, how much survives low light, blur or haze, whether its confidences can be trusted, and whether it could label new images by itself.",
-                        Tone::Neutral,
-                    ))
-                    .into_any_element(),
+                None => crate::screens::kit::titled_loading_panel(&t, head, "benches", 3),
+                Some(l) if l.is_empty() => empty_panel(
+                    &t,
+                    "icons/target.svg",
+                    "No benchmarks yet",
+                    "A benchmark copies a dataset split, freezes it, and grades any model on it: accuracy, how much survives low light, blur or haze, whether its confidences can be trusted, and whether it could label new images by itself.",
+                    Tone::Neutral,
+                    None,
+                ),
                 Some(l) => {
                     let mut shown = filter_benches(&l, filter, &query);
                     sort_benches(&mut shown, u.app.bench.list_sort);
                     if shown.is_empty() {
-                        let reset = u.plain("bench-empty-reset", "Reset filters", |this, w, cx| this.reset_bench_list_filters(true, w, cx));
-                        panel(&t).overflow_hidden().child(head).child(empty_state(&t, "icons/list-filter.svg", "No benchmarks match", "Try another status filter or search term.", Tone::Neutral).child(reset)).into_any_element()
+                        let reset = u.plain("bench-empty-reset", "Reset filters", |this, w, cx| {
+                            this.reset_bench_list_filters(true, w, cx)
+                        });
+                        panel(&t)
+                            .overflow_hidden()
+                            .child(head)
+                            .child(
+                                empty_state(
+                                    &t,
+                                    "icons/list-filter.svg",
+                                    "No benchmarks match",
+                                    "Try another status filter or search term.",
+                                    Tone::Neutral,
+                                )
+                                .child(reset),
+                            )
+                            .into_any_element()
                     } else {
                         let keys = RowKeys::new("bench-row", shown.iter().map(|b| &b.id));
-                        let rows: Vec<_> = shown.into_iter().enumerate()
+                        let rows: Vec<_> = shown
+                            .into_iter()
+                            .enumerate()
                             .map(|(i, b)| bench_list_row(&mut u, b, &keys, i, c, name_w, leader_w, now))
                             .collect();
                         panel(&t).overflow_hidden().child(head).children(rows).into_any_element()

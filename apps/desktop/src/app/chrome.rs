@@ -1,10 +1,7 @@
 //! Window chrome: sidebar navigation, brand mark, live run card, connection line, and title bar.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AccessibleRole, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{AccessibleRole, WindowControlArea};
 
 use crate::api::*;
 use crate::store::*;
@@ -449,9 +446,7 @@ impl FoloApp {
             .row()
             .gap(px(8.))
             .px(px(if compact { 0. } else { 8. }))
-            .cursor_pointer()
-            .hover(|s| s.bg(t.bg_hover))
-            .active(|s| s.bg(t.bg_active))
+            .click_bg(&t)
             .tooltip(crate::controls::tip(tip.clone(), None))
             .when(compact, |d| {
                 d.justify_center()
@@ -459,7 +454,7 @@ impl FoloApp {
                     .child_if(ring, || crate::controls::focus_tip(&t, tip, 30.))
             })
             .when(!compact, |d| {
-                d.pair(icon(glyph, 14., color), text(ty::SM, t.text_secondary).grow().ellipsis().child(label))
+                d.pair(icon(glyph, 14., color), sm(t.text_secondary, label).grow().ellipsis())
             });
         self.kit(window, cx).bind(
             el.accessible("Connection settings", AccessibleRole::Link { current: false }),
@@ -579,12 +574,8 @@ impl FoloApp {
                             );
                         let crumb = match route {
                             Some(r) => {
-                                let link = crumb
-                                    .occlude()
-                                    .capture_any_mouse_down(self.leave_kb(cx))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.bg_hover))
-                                    .active(|s| s.bg(t.bg_active));
+                                let link =
+                                    crumb.occlude().capture_any_mouse_down(self.leave_kb(cx)).click_bg(&t);
                                 self.kit(window, cx).bind_any(
                                     link,
                                     &format!("crumb-{i}"),

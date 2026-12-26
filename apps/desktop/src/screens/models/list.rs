@@ -1,22 +1,17 @@
 //! The model list: the models grouped by what they were evaluated on, and the sortable column
 //! headers.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::Focusable;
 
 use super::groups::{best_mark, best_word, eval_set, group_models, same_as_best};
-use super::{
-    col, fit_prefix, fixed_cols_width, fmt_pair, hover_bg, muted, row, row_rule, sm, sm_tnum, wrap_row,
-};
+use super::{col, fit_prefix, fixed_cols_width, fmt_pair, hover_bg, muted, row, row_rule, wrap_row};
 use crate::api::{Arch, Model, time};
 use crate::app::{FoloApp, Route};
 use crate::arch::ArchFamily;
-use crate::controls::{Btn, focus_tip, tip};
+use crate::controls::{focus_tip, tip};
 use crate::screens::kit::RowKeys;
-use crate::screens::{FirstStep, loading_rows, page_header, th};
+use crate::screens::{FirstStep, page_header, th};
 use crate::theme::{Theme, theme, ty};
 use crate::ui::*;
 
@@ -106,10 +101,9 @@ impl FoloApp {
             let mut u = self.kit(window, cx);
             if models.is_some_and(|m| m.len() >= 2) {
                 header_actions.push(
-                    u.opt(
+                    u.opt_sec(
                         "models-compare",
                         "Compare models",
-                        Btn::Secondary,
                         "icons/git-compare-arrows.svg",
                         (shown == 0).then_some("Clear filters to compare models"),
                         move |t, w, cx| {
@@ -148,7 +142,7 @@ impl FoloApp {
             .child(self.sort_th("created", "Created", 84., true, window, cx));
         let strong = |key: &str| self.models_sort.map_or("map", |s| s.0) == key;
         let body = match models {
-            None => panel(&t).pair(head, loading_rows(&t, "models", 4)).into_any_element(),
+            None => crate::screens::kit::titled_loading_panel(&t, head, "models", 4),
             Some([]) => {
                 let step = self.next_first_step();
                 let msg = match step {
@@ -163,11 +157,7 @@ impl FoloApp {
                     }
                 };
                 let first = self.first_step_button("models-first", step, window, cx);
-                panel(&t)
-                    .child(
-                        empty_state(&t, "icons/box.svg", "No models yet", msg, Tone::Neutral).children(first),
-                    )
-                    .into_any_element()
+                empty_panel(&t, "icons/box.svg", "No models yet", msg, Tone::Neutral, first)
             }
             Some(l) => {
                 let total = l.len();

@@ -3,11 +3,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    App, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement, ParentElement, Pixels,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{App, Bounds, Entity, FocusHandle, Focusable, ScrollHandle};
 
 use crate::input::TextInput;
 use crate::store::*;

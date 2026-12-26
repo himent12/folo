@@ -1,11 +1,7 @@
 //! Thumbnail filmstrip beneath the Agent Labeling review stage.
 
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::hstack;
 use crate::api::{LabelImage, LabelImageStatus, LabelSource};
 use crate::app::FoloApp;
 use crate::controls::{focus_tip, tip};

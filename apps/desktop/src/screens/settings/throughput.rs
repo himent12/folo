@@ -1,12 +1,8 @@
 //! Settings › Device throughput: the server's measured speeds and the reference figures.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{col, dot, hstack, panel_col, row, sm, sm_tnum, tip0, vstack};
+use super::{col, dot, panel_col, row};
 use crate::api::ThroughputSource;
 use crate::app::FoloApp;
 use crate::controls::Btn;

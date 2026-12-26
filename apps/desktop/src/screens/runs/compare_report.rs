@@ -1,6 +1,6 @@
 //! One snapshot of the current baseline, results and settings for both run comparison exports.
 
-use folo_ui::{ClipboardItem, Context};
+use folo_ui::Context;
 
 use super::compare_data::{HyperparamRow, best_map_winners, hyperparam_rows_with_arch, same_dataset};
 use super::duration_of;
@@ -110,8 +110,13 @@ impl FoloApp {
         let report = self.run_report(&runs);
         let summary = format!("{} runs · {} as baseline", runs.len(), runs[0].name);
         if markdown {
-            cx.write_to_clipboard(ClipboardItem::new_string(report.markdown()));
-            self.toast(Tone::Success, "Copied comparison Markdown", Some(summary.into()), cx);
+            self.copy_toast(
+                report.markdown(),
+                Tone::Success,
+                "Copied comparison Markdown",
+                Some(summary.into()),
+                cx,
+            );
         } else {
             let name = run_export_filename(&runs[0], &format!("compare-{}", runs.len()), "csv");
             self.save_run_export_file(name, report.csv(), "Saved comparison CSV", summary, cx);

@@ -155,17 +155,7 @@ fn compare_header(lead: &[&str], models: &[&Model], delta_sfx: &str) -> Vec<Stri
 }
 
 fn slug_part(raw: &str, max_chars: usize) -> String {
-    let s: String = raw
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
-        .chars()
-        .take(max_chars)
-        .collect();
-    let s = s.trim_end_matches('-');
-    if s.is_empty() { "model".into() } else { s.into() }
+    crate::screens::kit::slugify(raw, max_chars, "model")
 }
 
 /// Suggested filename for a model comparison export (`<m0>-vs-<m1>-compare.<ext>`).

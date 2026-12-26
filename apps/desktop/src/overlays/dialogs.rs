@@ -1,12 +1,8 @@
 //! Modal dialogs: close/stop/delete confirmations, cloud connect/disconnect/terminate,
 //! and synthetic dataset generation.
 
-use folo_ui::Focusable;
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{Focusable, KeyDownEvent};
 
 use crate::api::{Run, RunExt};
 use crate::app::{DeleteTarget, FoloApp, act};
@@ -14,10 +10,7 @@ use crate::controls::Btn;
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 
-use super::{
-    danger_wrap, dialog_body, dialog_ok_footer, dialog_para, error_note, field_label, help_wrap, hstack,
-    vstack,
-};
+use super::{danger_wrap, dialog_body, dialog_ok_footer, dialog_para, field_label, help_wrap};
 
 /// Runs closing the window would stop on the app-owned server (local active runs only).
 pub fn closing_stops(runs: &[Run]) -> Vec<String> {
@@ -301,15 +294,11 @@ impl FoloApp {
                 }
             },
         );
-        let line = command.to_owned();
-        let copy = self.kit(window, cx).sec(
+        let copy = self.kit(window, cx).copy_btn(
             "cc-copy-command",
             "Copy command",
-            "icons/copy.svg",
-            move |this, _, cx| {
-                cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(line.clone()));
-                this.toast(Tone::Neutral, "Setup command copied", None, cx);
-            },
+            command.to_owned(),
+            "Setup command copied",
         );
         vstack(8.)
             .p(px(8.))
@@ -323,12 +312,7 @@ impl FoloApp {
             .when(expanded, |d| {
                 // Wrap the preview at scope boundaries. Copy the original single line.
                 let display = command.replace(" --scopes=", "\n--scopes=").replace(",https:", ",\n  https:");
-                d.child(
-                    text(ty::SM, t.text_primary)
-                        .font_family(crate::theme::MONO)
-                        .whitespace_normal()
-                        .child(display),
-                )
+                d.child(sm_wrap(t.text_primary, display).font_family(crate::theme::MONO))
             })
             .into_any_element()
     }
@@ -380,7 +364,7 @@ impl FoloApp {
             hstack(0.)
                 .justify_between()
                 .child(field_label(&t, label))
-                .child_if(optional, || text(ty::SM, t.text_tertiary).child("Optional"))
+                .child_if(optional, || sm(t.text_tertiary, "Optional"))
         };
         let first_secret = p.fields.iter().position(|f| f.secret);
         let rows: Vec<AnyElement> = p
@@ -408,7 +392,7 @@ impl FoloApp {
                         .cursor_pointer()
                         .hover(|s| s.bg(t.bg_hover))
                         .child(hstack(4.).pair(
-                            text(ty::SM, t.text_secondary).whitespace_nowrap().child("Where to find it"),
+                            sm(t.text_secondary, "Where to find it").nw(),
                             icon("icons/external-link.svg", 12., t.text_secondary),
                         ));
                     self.kit(window, cx)
@@ -449,10 +433,9 @@ impl FoloApp {
             .child(vstack(6.).pair(opt_hdr("Name".into(), true), name_box));
         let close = act(|this, w, cx| this.close_connect(w, cx));
         let cancel = self.button("cc-cancel", "Cancel", Btn::Secondary, None, window, cx, close.clone());
-        let go = self.kit(window, cx).opt(
+        let go = self.kit(window, cx).opt_pri(
             "cc-go",
             if submitting { "Connecting…" } else { "Connect" },
-            Btn::Primary,
             "icons/plug.svg",
             submitting.then_some("Checking the credentials with the provider…"),
             FoloApp::submit_connect,
@@ -577,14 +560,8 @@ impl FoloApp {
             (f.name.clone(), f.images.clone(), f.imgsz, f.classes, f.submitting, f.error.clone());
         let (name_err, images_err) = crate::app::synth_errors(&name.read(cx).text(), &images.read(cx).text());
         let input_box = |this: &Self, input, bad, w: f32, cx: &mut Context<Self>| {
-            this.dialog_input_box(&t, input, 32., 10., ty::BASE.size, bad, window, cx)
+            this.dialog_enter_box(&t, input, 32., bad, window, cx, FoloApp::submit_synth)
                 .w(px(w))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
-                    if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.control {
-                        this.submit_synth(w, cx);
-                        cx.stop_propagation();
-                    }
-                }))
                 .into_any_element()
         };
         let row = |name: &'static str, control: AnyElement, help: SharedString, bad: Option<&'static str>| {
@@ -592,8 +569,8 @@ impl FoloApp {
                 vstack(2.).pair(
                     field_label(&t, name),
                     match bad {
-                        Some(msg) => text(ty::SM, t.danger_text).child(msg),
-                        None => text(ty::SM, t.text_tertiary).child(help),
+                        Some(msg) => sm(t.danger_text, msg),
+                        None => sm(t.text_tertiary, help),
                     },
                 ),
                 control,
@@ -625,10 +602,8 @@ impl FoloApp {
                 None,
             ))
             .child_some(error, |e| {
-                hstack(8.).pair(
-                    icon("icons/circle-alert.svg", 14., t.danger_solid),
-                    text(ty::SM, t.danger_text).child(e.message),
-                )
+                hstack(8.)
+                    .pair(icon("icons/circle-alert.svg", 14., t.danger_solid), sm(t.danger_text, e.message))
             });
         let close = act(|this, w, cx| this.close_synth(w, cx));
         let cancel = self.button("syn-cancel", "Cancel", Btn::Secondary, None, window, cx, close.clone());
@@ -639,10 +614,9 @@ impl FoloApp {
         } else {
             None
         };
-        let go = self.kit(window, cx).opt(
+        let go = self.kit(window, cx).opt_pri(
             "syn-go",
             if submitting { "Generating…" } else { "Generate" },
-            Btn::Primary,
             "icons/zap.svg",
             disabled,
             FoloApp::submit_synth,

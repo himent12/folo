@@ -1,17 +1,14 @@
 //! The Labeling jobs list screen (`Route::LabelJobs`).
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
-    Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::Focusable;
 
-use super::{ClickBgExt, empty_panel, hstack, hwrap, job_status, run_agent_summary, sm, sm_tnum, vstack, xs};
+use super::{ClickBgExt, job_status, run_agent_summary};
 use crate::api::{LabelJob, time};
 use crate::app::{FoloApp, Route};
 use crate::label::{LabelJobFilter, filter_label_jobs};
 use crate::screens::kit::RowKeys;
-use crate::screens::{loading_rows, page_header, th};
+use crate::screens::{page_header, th};
 use crate::theme::theme;
 use crate::ui::*;
 
@@ -114,7 +111,7 @@ impl FoloApp {
 
         let now = self.store.api.now();
         let table = match list {
-            None => panel(&t).pair(head, loading_rows(&t, "label-jobs", 3)).into_any_element(),
+            None => crate::screens::kit::titled_loading_panel(&t, head, "label-jobs", 3),
             Some(l) if l.is_empty() => {
                 let cta = self
                     .kit(window, cx)

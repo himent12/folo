@@ -1,13 +1,9 @@
 //! Cloud run panel (phases, transfer, instance facts) and spot-preemption automatic checkpoint
 //! recovery status derived from run state, `folo-server` preemption logs, errors, and instance ledger.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{hstack, tnum_sm, vstack};
+use super::tnum_sm;
 use crate::api::{
     CloudInstance, CloudPhase, Label, LogLevel, LogLine, Run, RunCloud, RunExt, RunStatus, time,
 };
@@ -524,7 +520,7 @@ impl FoloApp {
                 let link = div()
                     .id("cloud-warn-settings")
                     .flex_none()
-                    .child(text(ty::SM, t.accent_text).whitespace_nowrap().child("Settings › Cloud"));
+                    .child(sm(t.accent_text, "Settings › Cloud").nw());
                 row.child(settings_link("cloud-warn-settings", link, cx))
             });
 
@@ -533,11 +529,11 @@ impl FoloApp {
                 .id("cloud-instance")
                 .max_w_full()
                 .tooltip(tip(format!("{line} — Open in Settings › Cloud"), None))
-                .child(
-                    hstack(4.)
-                        .child(text(ty::SM, t.text_primary).min_w_0().ellipsis().child(line))
-                        .child(icon("icons/chevron-right.svg", 12., t.text_secondary)),
-                );
+                .child(hstack(4.).child(sm(t.text_primary, line).min_w_0().ellipsis()).child(icon(
+                    "icons/chevron-right.svg",
+                    12.,
+                    t.text_secondary,
+                )));
             settings_link("cloud-instance", el, cx).into_any_element()
         } else {
             div()

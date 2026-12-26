@@ -263,7 +263,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use crate::api::mock::MockBackend;
-        use crate::api::{ApiResult, Backend, Dataset, ExportResult, Health, SystemResponse};
+        use crate::api::{ApiResult, Backend, Dataset};
         use crate::app::test_helpers::{AppHarness, delegate_backend_core};
         use crate::app::{Route, ServerMode};
         use crate::theme::Mode;
@@ -273,11 +273,7 @@ mod tests {
             requests: Mutex<Vec<RegisterDataset>>,
         }
         impl Backend for RegistrationBackend {
-            delegate_backend_core! {
-                fn health(&self) -> ApiResult<Health>;
-                fn system(&self) -> ApiResult<SystemResponse>;
-                fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult>;
-            }
+            delegate_backend_core!(@health @system @export);
 
             fn is_remote(&self) -> bool {
                 true

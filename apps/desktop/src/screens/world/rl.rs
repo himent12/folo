@@ -164,10 +164,9 @@ impl FoloApp {
                 cx.notify();
             });
         let run = if lab.running() {
-            ui.opt(
+            ui.opt_sec(
                 "rl-stop",
                 if lab.stopping() { "Stopping…" } else { "Stop experiment" },
-                Btn::Secondary,
                 "icons/square.svg",
                 lab.stopping().then_some("Waiting for the worker to stop"),
                 |app, _, cx| app.rl_cancel(cx),
@@ -177,10 +176,9 @@ impl FoloApp {
         } else if busy {
             ui.dis("rl-starting", "Starting…", Btn::Primary, None, "Creating the experiment")
         } else {
-            ui.opt(
+            ui.opt_pri(
                 "rl-start",
                 "Start experiment",
-                Btn::Primary,
                 "icons/play.svg",
                 invalid.then_some("Enter a seed from 0 to 4294967295"),
                 |app, _, cx| app.rl_start(cx),
@@ -243,10 +241,9 @@ impl FoloApp {
         );
         let slider = self.slider("rl-step", (index + 1) as f32, 1., count as f32, 1., w, cx);
         let mut ui = self.kit(w, cx);
-        let previous = ui.opt(
+        let previous = ui.opt_sec(
             "rl-prev",
             "Previous",
-            Btn::Secondary,
             "icons/chevron-left.svg",
             (index == 0).then_some("First step"),
             |app, _, cx| {
@@ -255,7 +252,7 @@ impl FoloApp {
             },
         );
         let end = index + 1 == count;
-        let toggle = ui.opt(
+        let toggle = ui.opt_sec(
             "rl-play",
             if lab.playing {
                 "Pause"
@@ -264,7 +261,6 @@ impl FoloApp {
             } else {
                 "Play"
             },
-            Btn::Secondary,
             if lab.playing { "icons/pause.svg" } else { "icons/play.svg" },
             (count < 2).then_some("Only one frame"),
             |app, _, cx| {
@@ -272,10 +268,9 @@ impl FoloApp {
                 cx.notify();
             },
         );
-        let next = ui.opt(
+        let next = ui.opt_sec(
             "rl-next",
             "Next",
-            Btn::Secondary,
             "icons/chevron-right.svg",
             end.then_some("Final step"),
             |app, _, cx| {
@@ -283,10 +278,9 @@ impl FoloApp {
                 cx.notify();
             },
         );
-        let reward_jump = ui.opt(
+        let reward_jump = ui.opt_sec(
             "rl-next-reward",
             "Next reward",
-            Btn::Secondary,
             None,
             lab.next_reward().is_none().then_some("No other steps with reward"),
             |app, _, cx| {

@@ -1,10 +1,9 @@
 //! The panel shown while nothing trains, and the machine at a glance.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
 use super::page::{hero_height, two_columns};
-use super::{hstack, mem_meter_data, sm, sm_tnum, vstack};
+use super::{gpu_meter_data, mem_meter_data};
 use crate::app::FoloApp;
 use crate::theme::theme;
 use crate::ui::*;
@@ -135,12 +134,10 @@ impl FoloApp {
         if let Some(g) = s.gpus.first() {
             row = row.pair(
                 match g.util {
-                    Some(u) => cell(
-                        gpu_label(g).into(),
-                        format!("{:.0}% load", u * 100.),
-                        u,
-                        if u > 0.95 { t.warning_solid } else { t.text_tertiary },
-                    ),
+                    Some(u) => {
+                        let (l, v, f, c) = gpu_meter_data(&t, g, u);
+                        cell(l, v, f, c)
+                    }
                     None => cell_base()
                         .child(sm(t.text_secondary, gpu_label(g)).min_w_0().ellipsis().flex_1())
                         .child(sm(t.text_tertiary, "Load —").flex_none().nw()),

@@ -1,19 +1,16 @@
 //! Validation samples panel (up to 8 fixed evaluation images, view/epoch/confidence controls) and
 //! per-image TP/FP/FN error explorer (greedy IoU-0.50 matching, filter pills, worst-error sorting).
 
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{flex_panel, hbetween, hstack, hwrap, tnum_sm, vstack};
+use super::{flex_panel, tnum_sm};
 use crate::api::{Run, Sample};
 use crate::app::{FoloApp, SampleView};
 use crate::controls::{focus_tip, tip};
-use crate::screens::bench::{MATCH_IOU_THRESHOLD, box_iou};
+use crate::screens::bench::analyze_boxes;
 use crate::screens::image_canvas;
 use crate::store::{ImgKind, Load};
-use crate::theme::{Theme, radius, theme, ty};
+use crate::theme::{Theme, radius, theme};
 use crate::ui::*;
 use crate::viz::{DrawBox, Fit};
 
@@ -86,58 +83,11 @@ pub struct SampleFilterCounts {
     pub tp: usize,
 }
 
-#[inline]
-fn valid_box(x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
-    x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && x2 > x1 && y2 > y1
-}
-
 /// Classifies a validation sample's predictions (`score >= min_conf`) against its ground truth
 /// using greedy highest-confidence same-class matching at IoU ≥ 0.50.
 pub fn analyze_sample(sample: &Sample, min_conf: f32) -> SampleErrorStats {
-    let gt_valid: Vec<bool> = sample.truth.iter().map(|g| valid_box(g.x1, g.y1, g.x2, g.y2)).collect();
-    let mut gt_matched = vec![false; sample.truth.len()];
-    let mut kept: Vec<usize> = sample
-        .pred
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.score.is_finite() && p.score >= min_conf)
-        .map(|(i, _)| i)
-        .collect();
-    let norm = |s: f32| if s == 0.0 { 0.0f32 } else { s };
-    kept.sort_by(|&a, &b| {
-        norm(sample.pred[b].score).total_cmp(&norm(sample.pred[a].score)).then_with(|| a.cmp(&b))
-    });
-
-    let (mut tp, mut iou_sum) = (0u32, 0.0f64);
-    for &pred_idx in &kept {
-        let p = &sample.pred[pred_idx];
-        let pr = (p.x1, p.y1, p.x2, p.y2);
-        if !valid_box(pr.0, pr.1, pr.2, pr.3) {
-            continue;
-        }
-        let (mut best, mut thresh) = (None, MATCH_IOU_THRESHOLD);
-        for (gt_idx, gt) in sample.truth.iter().enumerate() {
-            if !gt_valid[gt_idx] || gt.class != p.class || gt_matched[gt_idx] {
-                continue;
-            }
-            let iou = box_iou(pr, (gt.x1, gt.y1, gt.x2, gt.y2));
-            if iou >= thresh {
-                (thresh, best) = (iou, Some((gt_idx, iou)));
-            }
-        }
-        if let Some((gt_idx, iou)) = best {
-            gt_matched[gt_idx] = true;
-            tp += 1;
-            iou_sum += iou;
-        }
-    }
-    let valid_gt = gt_valid.iter().filter(|&&v| v).count() as u32;
-    SampleErrorStats {
-        tp,
-        fp: (kept.len() as u32).saturating_sub(tp),
-        fn_count: valid_gt.saturating_sub(tp),
-        mean_iou: (tp > 0).then_some((iou_sum / tp as f64) as f32),
-    }
+    let st = analyze_boxes(&sample.truth, &sample.pred, Some(min_conf));
+    SampleErrorStats { tp: st.tp, fp: st.fp, fn_count: st.fn_count, mean_iou: st.mean_iou }
 }
 
 pub fn count_sample_filters(analyzed: &[(usize, &Sample, SampleErrorStats)]) -> SampleFilterCounts {
@@ -424,9 +374,10 @@ impl FoloApp {
                             cx.notify();
                         });
                         hbetween(12.).pad_xy(12., 20.).rounded(px(radius::MD)).bg(t.bg_inset).pair(
-                            text(ty::SM, t.text_tertiary)
-                                .whitespace_normal()
-                                .child(format!("No samples match this filter at confidence ≥ {conf:.2}.")),
+                            sm_wrap(
+                                t.text_tertiary,
+                                format!("No samples match this filter at confidence ≥ {conf:.2}."),
+                            ),
                             reset,
                         )
                     });
@@ -434,9 +385,7 @@ impl FoloApp {
                         let rid = r.id.clone();
                         let retry =
                             ui.retry("run-samples-retry", move |this, _, cx| this.retry_samples(&rid, cx));
-                        hstack(8.)
-                            .flex_none()
-                            .pair(text(ty::SM, t.danger_text).child("Latest refresh failed"), retry)
+                        hstack(8.).flex_none().pair(sm(t.danger_text, "Latest refresh failed"), retry)
                     });
                     (empty, notice)
                 };
@@ -516,8 +465,7 @@ impl FoloApp {
             .pt(px(10.))
             .child(div().grow_from(180.).flex().flex_wrap().gap(px(12.)).children(
                 classes.into_iter().enumerate().map(|(i, name)| {
-                    hstack(6.)
-                        .pair(class_swatch(&t, i as u32, 8.), text(ty::SM, t.text_secondary).child(name))
+                    hstack(6.).pair(class_swatch(&t, i as u32, 8.), sm(t.text_secondary, name))
                 }),
             ))
             .child(
@@ -527,7 +475,7 @@ impl FoloApp {
                     .flex_none()
                     .tooltip(tip(conf_tip.clone(), Some("← →")))
                     .child_if(conf_ring, || focus_tip(&t, format!("{conf_tip} · ← → adjust"), 20.))
-                    .child(text(ty::SM, t.text_tertiary).child("Min confidence"))
+                    .child(sm(t.text_tertiary, "Min confidence"))
                     .child(div().w(px(120.)).child(slider))
                     .child(tnum_sm(t.text_primary, format!("{conf:.2}")).w(px(28.))),
             );
@@ -550,11 +498,7 @@ fn sample_error_badges(t: &Theme, st: &SampleErrorStats) -> AnyElement {
     if !st.has_errors() && st.tp == 0 {
         return div().row().child(badge(t, "Clean", Tone::Neutral)).into_any_element();
     }
-    hwrap(4.)
-        .child(badge(t, format!("TP {}", st.tp), if st.tp > 0 { Tone::Success } else { Tone::Neutral }))
-        .child_if(st.fp > 0, || badge(t, format!("FP {}", st.fp), Tone::Danger))
-        .child_if(st.fn_count > 0, || badge(t, format!("FN {}", st.fn_count), Tone::Warning))
-        .into_any_element()
+    crate::screens::kit::eval_error_badges(t, st.tp, st.fp, st.fn_count).into_any_element()
 }
 
 fn shown_of(shown: usize, total: usize, images: &str) -> String {

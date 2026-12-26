@@ -1,12 +1,8 @@
 //! The datasets strip and its cards, and the panels' quiet links ("All datasets →").
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{ClickBgExt, hstack, row, sm, tip0, vstack};
+use super::{ClickBgExt, row};
 use crate::api::{Label, SplitsExt};
 use crate::app::{FoloApp, Route, act};
 use crate::screens::cell2;

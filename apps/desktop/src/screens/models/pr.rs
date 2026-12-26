@@ -5,20 +5,17 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AccessibleRole, AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::AccessibleRole;
 
-use super::{class_name, muted_wrap, panel_col, row, sm, sm_tnum, sm_wrap, wrap_between, wrap_row};
+use super::{class_name, panel_col, row, wrap_between, wrap_row};
 use crate::api::{Model, ModelEval, PrCurve, Split};
 use crate::app::FoloApp;
 use crate::charts::{HoverFn, LineChart, Series, line_chart};
 use crate::controls::{Btn, tip};
 use crate::screens::playground::{calibrated_classes, fmt_threshold};
 use crate::store::Load;
-use crate::theme::{radius, theme, ty};
+use crate::theme::{radius, theme};
 use crate::ui::*;
 
 const PLOT_H: f32 = 300.;
@@ -285,8 +282,8 @@ impl FoloApp {
                         .pad_xy(6., 2.)
                         .surface_box(t.bg_inset, t.line_subtle, radius::SM)
                         .child(div().size(px(6.)).rounded_full().bg(t.class_stroke(ct.class)))
-                        .child(text(ty::XS, t.text_secondary).child(name(ct.class)))
-                        .child(text(ty::XS, t.text_primary).tnum().child(fmt_threshold(ct.best_conf)))
+                        .child(xs(t.text_secondary, name(ct.class)))
+                        .child(xs_tnum(t.text_primary, fmt_threshold(ct.best_conf)))
                 });
                 Some(
                     bar_style(wrap_between(10.), t.bg_raised)
@@ -304,9 +301,7 @@ impl FoloApp {
                                     .med(),
                                 )
                                 .children(chips)
-                                .child_if(extra > 0, || {
-                                    text(ty::XS, t.text_tertiary).child(format!("+{extra} more"))
-                                })
+                                .child_if(extra > 0, || xs(t.text_tertiary, format!("+{extra} more")))
                                 .child_if(count < cal.per_class.len(), || {
                                     sm_wrap(t.text_secondary, "Classes with zero F1 use the global cutoff.")
                                 }),

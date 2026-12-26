@@ -9,9 +9,10 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::screens::kit::prelude::*;
 use folo_ui::{
-    Font, FontWeight, Hsla, RenderGlyphParams, RenderImage, Rgba, SUBPIXEL_VARIANTS_X, ShapedLine,
-    SharedString, TextRun, TextSystem, WindowTextSystem, font, point, px, white,
+    Font, RenderGlyphParams, RenderImage, Rgba, SUBPIXEL_VARIANTS_X, ShapedLine, TextRun, TextSystem,
+    WindowTextSystem, font, point, white,
 };
 use image::{ImageFormat, RgbaImage};
 

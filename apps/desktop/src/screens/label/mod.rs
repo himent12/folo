@@ -66,17 +66,6 @@ pub(super) fn run_agent_summary(run: &LabelRun, agents: Option<&[LabelAgent]>) -
     format!("{} · {model}", run.agent.display_name())
 }
 
-pub(super) fn format_usage(u: &LabelUsage) -> String {
-    let mut parts = vec![
-        counted(u.calls, "call", "calls"),
-        format!("{} in / {} out tok", int(u.input_tokens), int(u.output_tokens)),
-    ];
-    if let Some(c) = u.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
-        parts.push(format!("${c:.3}"));
-    }
-    parts.join(" · ")
-}
-
 pub(super) fn unlabeled_count(job: &LabelJob) -> u64 {
     job.counts.pending + job.counts.failed
 }

@@ -1,11 +1,8 @@
 //! Links to work outside the training queue. Reuse the lists reconciled with the
 //! detail screens' streams and request benchmark details only while work is active.
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div,
-    px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{ClickBgExt, hstack, sm, vstack};
+use super::ClickBgExt;
 use crate::api::{BenchEntryStatus, BenchLoopStatus, CloudInstanceStatus, Label, LabelJobStatus};
 use crate::app::{FoloApp, Route};
 use crate::bench::{BenchTab, Reload};

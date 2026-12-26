@@ -24,10 +24,6 @@ fn horizon_tick(v: f32) -> String {
     format!("+{}", v.round().max(0.) as u32)
 }
 
-fn epoch_tick(v: f32) -> String {
-    format!("{}", v.round().max(0.) as u32)
-}
-
 fn pct_tick(v: f32) -> String {
     format!("{:.0}%", v)
 }

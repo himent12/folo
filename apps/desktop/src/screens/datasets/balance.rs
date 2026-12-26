@@ -2,12 +2,9 @@
 //! ratios, rarest-class and zero-box class indicators, and empty/unlabeled image stats strictly
 //! from loaded `Dataset` / `DatasetStats`, with one-click filter jumps into the dataset gallery.
 
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{UNDERREPRESENTED_BOXES, fmt_share, hwrap, sm, sm_tnum, tip0};
+use super::{UNDERREPRESENTED_BOXES, fmt_share};
 use crate::api::{Dataset, DatasetStats, SplitsExt};
 use crate::app::{DsTab, FoloApp};
 use crate::theme::{Theme, theme};

@@ -1,12 +1,9 @@
 //! Right-hand box list and class picker rail inside the Agent Labeling review workspace.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AccessibleRole, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::AccessibleRole;
 
-use super::{cls_name, col, hstack, sm, sync_disabled_focus, vstack, xs, xs_tnum};
+use super::{cls_name, col, sync_disabled_focus};
 use crate::api::{BBox, LabelImage, LabelImageStatus, LabelJob};
 use crate::app::FoloApp;
 use crate::controls::Btn;

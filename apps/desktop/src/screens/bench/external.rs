@@ -2,13 +2,12 @@
 //! a JSON/JSONL predictions file, validate against the benchmark before upload, toggle
 //! confidences, and submit (single-shot or chunked pass-by-pass).
 
-use folo_ui::{AnyElement, Context, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
-use super::{field, form_body, form_row, hstack, hwrap, panel_sub, sm, vstack, with_form_error};
+use super::{field, form_body, form_row, panel_sub, with_form_error};
 use crate::api::Bench;
 use crate::app::FoloApp;
 use crate::bench::BenchForm;
-use crate::controls::Btn;
 use crate::theme::{Theme, radius};
 use crate::ui::*;
 
@@ -58,18 +57,16 @@ impl FoloApp {
         let mut u = self.kit(w, cx);
         let path_field = u.text_field(&t, file_path, 220., check_err.is_some(), false).grow_from(220.);
         let name_field = u.text_field(&t, name_ent, 240., check_ok.is_some() && name_val.is_empty(), false);
-        let pick_btn = u.opt(
+        let pick_btn = u.opt_sec(
             "bench-ext-pick",
             if !busy && file_name.is_some() { "Choose another…" } else { "Choose file…" },
-            Btn::Secondary,
             "icons/folder-open.svg",
             busy.then_some("Wait for the current file operation to finish"),
             FoloApp::pick_external_file,
         );
-        let check_btn = u.opt(
+        let check_btn = u.opt_sec(
             "bench-ext-check",
             if busy { "Checking…" } else { "Check file" },
-            Btn::Secondary,
             None,
             busy.then_some("Checking predictions file"),
             |this, _, cx| this.check_typed_external_file(cx),
@@ -180,10 +177,9 @@ impl FoloApp {
         } else {
             None
         };
-        let submit = u.opt(
+        let submit = u.opt_pri(
             "bench-ext-submit",
             if submitting { "Scoring…" } else { "Score and add" },
-            Btn::Primary,
             "icons/plus.svg",
             submit_why,
             |this, _, cx| this.submit_external_entry(cx),

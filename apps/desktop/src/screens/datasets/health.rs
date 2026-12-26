@@ -1,12 +1,9 @@
 //! A dataset's health: what stands out in its statistics and in `folo dataset check`'s counts, most
 //! severe first. The rules and thresholds match Studio (`routes/dataset/health.ts`).
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{UNDERREPRESENTED_BOXES, fmt_share, hstack, sm, sm_tnum, tip0};
+use super::{UNDERREPRESENTED_BOXES, fmt_share};
 use crate::api::{Dataset, DatasetStats, Histogram, IssueCounts, SplitsExt};
 use crate::theme::{Theme, ty};
 use crate::ui::*;

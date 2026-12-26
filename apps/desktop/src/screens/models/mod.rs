@@ -19,18 +19,18 @@ pub(crate) use groups::group_models;
 #[cfg(test)]
 pub(crate) use list::filter_models;
 
-use folo_ui::{Div, SharedString, Styled};
+use folo_ui::{Div, SharedString};
 
 use crate::api::{Model, ModelEval};
 use crate::arch::ModelArch;
 use crate::screens::kit;
 use crate::store::Store;
 use crate::theme::Theme;
-use crate::ui::{LayoutExt, Tone, badge, panel};
+use crate::ui::{Tone, badge};
 
 pub(super) use kit::{
-    ScreenUi as ModelCtx, class_name, cmp_opt_f64, fit_prefix, fixed_cols_width, hover_bg, hstack as row, sm,
-    sm_tnum, sm_wrap, vstack as col,
+    ScreenUi as ModelCtx, class_name, cmp_opt_f64, fit_prefix, fixed_cols_width, fmt_pair,
+    hbetween as wrap_between, hover_bg, hstack as row, hwrap as wrap_row, sm, vstack as col,
 };
 
 /// Use the same operating point for the chart caption and Playground handoff.
@@ -57,23 +57,12 @@ pub(crate) fn useful_calibration(cal: &folo_vision::ThresholdCalibration) -> boo
         && crate::screens::playground::calibrated_classes(cal).next().is_some()
 }
 
-pub(super) fn wrap_row(gap: f32) -> Div {
-    row(gap).flex_wrap()
-}
-pub(super) fn wrap_between(gap: f32) -> Div {
-    wrap_row(gap).justify_between()
-}
-pub(super) fn panel_col(t: &Theme) -> Div {
-    panel(t).col()
-}
+pub(super) use kit::panel_col;
 pub(super) fn row_rule(t: &Theme, gap: f32) -> Div {
-    row(gap).px(folo_ui::px(16.)).rule_b(t)
+    kit::hrow(t, gap, 16.)
 }
 pub(super) fn muted(t: &Theme, s: impl Into<SharedString>) -> Div {
     sm(t.text_tertiary, s)
-}
-pub(super) fn muted_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
-    sm_wrap(t.text_tertiary, s)
 }
 pub(super) fn arch_badge(t: &Theme, ma: ModelArch) -> Div {
     badge(t, ma.as_str(), if ma.is_v2() { Tone::Accent } else { Tone::Neutral })
@@ -87,11 +76,6 @@ pub(super) fn model_eval<'a>(store: &'a Store, id: &str) -> Option<&'a ModelEval
 /// `(dataset_name, split)` directly recorded on an evaluation report, if present.
 pub(super) fn eval_dataset_split(ev: &ModelEval) -> Option<(String, &'static str)> {
     ev.dataset_name.clone().zip(ev.split.map(|s| s.as_str()))
-}
-
-/// Joins a `(value, unit)` pair from `count_si` or `bytes` with a space.
-pub(super) fn fmt_pair((v, u): (String, &str)) -> String {
-    format!("{v} {u}")
 }
 
 /// `(dataset_id, dataset_name, split)` inferred from `m`'s source run, if both exist in `store`.

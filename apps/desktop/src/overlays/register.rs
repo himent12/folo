@@ -1,11 +1,11 @@
 //! Dataset registration modal. A server path can point to a different operating system.
 
-use folo_ui::{AnyElement, Context, InteractiveElement, KeyDownEvent, ParentElement, Styled, Window};
+use crate::screens::kit::prelude::*;
 
-use super::{dialog_body, dialog_ok_footer, dialog_para, error_note, field_label, hstack, vstack};
+use super::{dialog_body, dialog_ok_footer, dialog_para, field_label};
 use crate::app::{FoloApp, act};
 use crate::controls::Btn;
-use crate::theme::{theme, ty};
+use crate::theme::theme;
 use crate::ui::*;
 
 impl FoloApp {
@@ -30,14 +30,7 @@ impl FoloApp {
             let selection = form.format;
             let error = form.error.clone();
             let input = |app: &Self, entity, bad, cx: &mut Context<Self>| {
-                app.dialog_input_box(&t, entity, 36., 10., ty::BASE.size, bad, w, cx).on_key_down(
-                    cx.listener(|app, ev: &KeyDownEvent, _, cx| {
-                        if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.control {
-                            app.submit_register(cx);
-                            cx.stop_propagation();
-                        }
-                    }),
-                )
+                app.dialog_enter_box(&t, entity, 36., bad, w, cx, |app, _, cx| app.submit_register(cx))
             };
             let browse =
                 self.kit(w, cx).sec("reg-browse", "Browse", "icons/folder-open.svg", |app, _, cx| {
@@ -58,9 +51,9 @@ impl FoloApp {
                 },
             );
             let name_note = if let Some(err) = name_error {
-                text(ty::SM, t.danger_text).whitespace_normal().child(err)
+                sm_wrap(t.danger_text, err)
             } else if fields.name.is_empty() && !suggestion.is_empty() && path_error.is_none() {
-                text(ty::SM, t.text_secondary).ellipsis().child(format!("Will use {suggestion}"))
+                sm(t.text_secondary, format!("Will use {suggestion}")).ellipsis()
             } else if !fields.name.is_empty()
                 && self
                     .store
@@ -68,9 +61,9 @@ impl FoloApp {
                     .ready()
                     .is_some_and(|list| list.iter().any(|d| d.name.eq_ignore_ascii_case(&fields.name)))
             {
-                text(ty::SM, t.warning_text).child("Another dataset already uses this name.")
+                sm(t.warning_text, "Another dataset already uses this name.")
             } else {
-                text(ty::SM, t.text_tertiary).child("Leave blank to use the folder name.")
+                sm(t.text_tertiary, "Leave blank to use the folder name.")
             };
             body = body
                 .child(
@@ -78,9 +71,10 @@ impl FoloApp {
                         .child(field_label(&t, "Server path"))
                         .child(hstack(8.).w_full().pair(path_box, browse))
                         .child(if let Some(err) = path_error.filter(|_| !fields.path.is_empty()) {
-                            text(ty::SM, t.danger_text).child(err)
+                            sm(t.danger_text, err)
                         } else {
-                            text(ty::SM, t.text_secondary).whitespace_normal().child(
+                            sm_wrap(
+                                t.text_secondary,
                                 "Paste a path on the server. Browse selects a folder on this computer.",
                             )
                         }),
@@ -104,10 +98,9 @@ impl FoloApp {
             close.clone(),
         );
         let disabled = if submitting { Some("Indexing images…") } else { path_error.or(name_error) };
-        let add = self.kit(w, cx).opt(
+        let add = self.kit(w, cx).opt_pri(
             "reg-add",
             if submitting { "Indexing…" } else { "Add dataset" },
-            Btn::Primary,
             "icons/plus.svg",
             disabled,
             |app, _, cx| app.submit_register(cx),

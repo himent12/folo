@@ -4,13 +4,11 @@
 
 use std::sync::Arc;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::charts::sparkline;
-use crate::controls::Btn;
 use crate::screens::image_canvas;
 use crate::screens::overview::kit::*;
 use crate::store::Load;
@@ -175,18 +173,16 @@ impl FoloApp {
                     cx.notify();
                 });
             let start_label = if has_session { "Restart with settings" } else { "Start session" };
-            let start_btn = ui.opt(
+            let start_btn = ui.opt_pri(
                 "world-start-session",
                 start_label,
-                Btn::Primary,
                 "icons/play.svg",
                 busy.then_some("Session request in flight"),
                 |this, _, cx| this.world_start_session(cx),
             );
-            let reset_btn = ui.opt(
+            let reset_btn = ui.opt_sec(
                 "world-reset-session",
                 "Reset to seed",
-                Btn::Secondary,
                 "icons/refresh-cw.svg",
                 (!has_session).then_some("Start a session first").or(busy.then_some("Busy")),
                 |this, _, cx| this.world_reset_session(cx),
@@ -297,10 +293,9 @@ impl FoloApp {
                 .and_then(crate::world::frame_key_from_url)
                 .is_some();
         let retry = (retryable && session_err.is_some()).then(|| {
-            self.kit(window, cx).opt(
+            self.kit(window, cx).opt_sec(
                 "world-retry-frame",
                 if busy { "Retrying…" } else { "Retry frame" },
-                Btn::Secondary,
                 "icons/refresh-cw.svg",
                 (busy || rollout_busy).then_some("Session request in flight"),
                 |this, window, cx| {
@@ -412,10 +407,9 @@ impl FoloApp {
             WorldActionSpace::Discrete { names } => {
                 let mut ui = self.kit(window, cx);
                 let mut action_button = |idx: usize, label: SharedString| {
-                    ui.opt(
+                    ui.opt_sec(
                         &format!("world-act-{idx}"),
                         label,
-                        Btn::Secondary,
                         None,
                         (!has_session).then_some("Start a session first").or(busy.then_some("Stepping")),
                         move |this, _, cx| this.world_step(WorldAction::Discrete(idx as u32), cx),
@@ -478,10 +472,9 @@ impl FoloApp {
                             .into_any_element(),
                     );
                 }
-                let step_btn = ui.opt(
+                let step_btn = ui.opt_sec(
                     "world-act-cont-step",
                     "Step action",
-                    Btn::Secondary,
                     "icons/play.svg",
                     (!has_session).then_some("Start a session first").or(busy.then_some("Stepping")),
                     |this, _, cx| {
@@ -499,10 +492,9 @@ impl FoloApp {
 
         let compare_btn = self
             .kit(window, cx)
-            .opt(
+            .opt_sec(
                 "world-rollout-btn",
                 if rollout_busy { "Comparing…" } else { "Compare branches" },
-                Btn::Secondary,
                 "icons/git-compare-arrows.svg",
                 (!has_session)
                     .then_some("Start a session first")
@@ -621,7 +613,7 @@ impl FoloApp {
                             .p(px(space::S_2))
                             .child(preview),
                         vstack(space::S_1).pad_xy(space::S_3, space::S_2).pair(
-                            text(ty::SM, t.text_primary).med().ellipsis().child(br.label.clone()),
+                            sm(t.text_primary, br.label.clone()).med().ellipsis(),
                             hstack(space::S_2)
                                 .justify_between()
                                 .pair(sm_tnum(t.text_secondary, rew), done_badge),
