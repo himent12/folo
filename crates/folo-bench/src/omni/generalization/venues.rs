@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::omni::{OmniBenchError, Result};
 use crate::pixels::{bilinear_taps, resample_u8_to_u8, srgb};
-use crate::world::config::validate_resolution;
+use crate::world::config::{check_frame_buf, validate_resolution};
 
 /// Deterministic, zero-`libm` photometric exposure gain and colour-temperature shift.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,39 +97,22 @@ impl CameraShift {
     }
 }
 
-fn check_frame_buf(frame: &Image) -> Result<(usize, usize, usize)> {
-    let (w, h) = (frame.width as usize, frame.height as usize);
-    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(3)).ok_or_else(|| {
-        OmniBenchError::Env(format!("frame size {}x{} overflows RGB buffer", frame.width, frame.height))
-    })?;
-    if frame.data.len() != expected {
-        return Err(OmniBenchError::Env(format!(
-            "frame buffer length {} does not match {}x{}x3 ({expected})",
-            frame.data.len(),
-            w,
-            h
-        )));
-    }
-    Ok((w, h, expected))
-}
-
 /// Applies deterministic zero-`libm` linear-light exposure gain and colour-temperature shift to `frame`.
 pub fn apply_lighting_shift(frame: &Image, shift: LightingShift) -> Result<Image> {
     shift.validate()?;
-    let (w, h, expected) = check_frame_buf(frame)?;
+    let (w, h, expected) = check_frame_buf(frame).map_err(OmniBenchError::Env)?;
     if shift.is_identity() || w == 0 || h == 0 {
         return Ok(frame.clone());
     }
     let tbl = srgb();
-    let r_gain = shift.exposure_gain * (1.0 + 0.35 * shift.color_temp);
-    let g_gain = shift.exposure_gain * (1.0 + 0.06 * shift.color_temp);
-    let b_gain = shift.exposure_gain * (1.0 - 0.35 * shift.color_temp);
+    let gains = [1.0 + 0.35 * shift.color_temp, 1.0 + 0.06 * shift.color_temp, 1.0 - 0.35 * shift.color_temp]
+        .map(|g| shift.exposure_gain * g);
 
     let mut data = Vec::with_capacity(expected);
     for px in frame.data.as_chunks::<3>().0 {
-        data.push(tbl.enc(tbl.lin(px[0]) * r_gain));
-        data.push(tbl.enc(tbl.lin(px[1]) * g_gain));
-        data.push(tbl.enc(tbl.lin(px[2]) * b_gain));
+        for c in 0..3 {
+            data.push(tbl.enc(tbl.lin(px[c]) * gains[c]));
+        }
     }
     Ok(Image { width: frame.width, height: frame.height, data })
 }
@@ -147,7 +130,7 @@ pub fn apply_camera_shift(
     shift: CameraShift,
 ) -> Result<(Image, Vec<FrameBox>)> {
     shift.validate()?;
-    let (w, h, _) = check_frame_buf(frame)?;
+    let (w, h, _) = check_frame_buf(frame).map_err(OmniBenchError::Env)?;
     if w == 0 || h == 0 {
         return Ok((frame.clone(), boxes.to_vec()));
     }
@@ -183,24 +166,15 @@ pub fn apply_camera_shift(
 
     let (fx0, fy0) = (x0 as f64 / w as f64, y0 as f64 / h as f64);
     let (fw, fh) = (cw as f64 / w as f64, ch as f64 / h as f64);
+    let remap = |v: f32, origin: f64, span: f64| ((v as f64 - origin) / span).clamp(0.0, 1.0);
     let mut mapped_boxes = Vec::with_capacity(boxes.len());
     for b in boxes {
-        if !(b.cx.is_finite() && b.cy.is_finite() && b.w.is_finite() && b.h.is_finite())
-            || b.w <= 0.0
-            || b.h <= 0.0
-        {
+        if ![b.cx, b.cy, b.w, b.h].into_iter().all(f32::is_finite) || b.w <= 0.0 || b.h <= 0.0 {
             continue;
         }
-        let bx1 = (b.cx - b.w * 0.5) as f64;
-        let by1 = (b.cy - b.h * 0.5) as f64;
-        let bx2 = (b.cx + b.w * 0.5) as f64;
-        let by2 = (b.cy + b.h * 0.5) as f64;
-        let nx1 = ((bx1 - fx0) / fw).clamp(0.0, 1.0);
-        let ny1 = ((by1 - fy0) / fh).clamp(0.0, 1.0);
-        let nx2 = ((bx2 - fx0) / fw).clamp(0.0, 1.0);
-        let ny2 = ((by2 - fy0) / fh).clamp(0.0, 1.0);
-        let nw = nx2 - nx1;
-        let nh = ny2 - ny1;
+        let (nx1, nx2) = (remap(b.cx - b.w * 0.5, fx0, fw), remap(b.cx + b.w * 0.5, fx0, fw));
+        let (ny1, ny2) = (remap(b.cy - b.h * 0.5, fy0, fh), remap(b.cy + b.h * 0.5, fy0, fh));
+        let (nw, nh) = (nx2 - nx1, ny2 - ny1);
         if nw > 1e-4 && nh > 1e-4 {
             mapped_boxes.push(FrameBox {
                 class_id: b.class_id,
@@ -320,6 +294,23 @@ fn make_room_spec(
     hazard_color: [u8; 3],
     spawn_region: ProceduralSpawnRegion,
 ) -> ProceduralEnvSpec {
+    let entity = |class_name: &str,
+                  role: ProceduralRole,
+                  shape: ProceduralShape,
+                  color: [u8; 3],
+                  motion: ProceduralMotion,
+                  speed: f32| ProceduralEntitySpec {
+        class_name: class_name.into(),
+        role,
+        shape,
+        color,
+        radius: 0.05,
+        count: 2,
+        respawn: true,
+        motion,
+        speed,
+        spawn_region,
+    };
     ProceduralEnvSpec {
         name: name.into(),
         description: description.into(),
@@ -342,33 +333,29 @@ fn make_room_spec(
         },
         walls,
         entities: vec![
-            ProceduralEntitySpec {
-                class_name: "target".into(),
-                role: ProceduralRole::Target,
-                shape: ProceduralShape::Diamond,
-                color: target_color,
-                radius: 0.05,
-                count: 2,
-                respawn: true,
-                motion: ProceduralMotion::Static,
-                speed: 0.0,
-                spawn_region,
-            },
-            ProceduralEntitySpec {
-                class_name: "hazard".into(),
-                role: ProceduralRole::Hazard,
-                shape: ProceduralShape::Triangle,
-                color: hazard_color,
-                radius: 0.05,
-                count: 2,
-                respawn: true,
-                motion: ProceduralMotion::Patrol,
-                speed: 0.028,
-                spawn_region,
-            },
+            entity(
+                "target",
+                ProceduralRole::Target,
+                ProceduralShape::Diamond,
+                target_color,
+                ProceduralMotion::Static,
+                0.0,
+            ),
+            entity(
+                "hazard",
+                ProceduralRole::Hazard,
+                ProceduralShape::Triangle,
+                hazard_color,
+                ProceduralMotion::Patrol,
+                0.028,
+            ),
         ],
         rules: base_room_rules(),
     }
+}
+
+fn solid_wall(x: f32, y: f32, w: f32, h: f32) -> ProceduralWall {
+    ProceduralWall { x, y, w, h, solid: true, deadly: false }
 }
 
 impl OmniGeneralizationConfig {
@@ -378,107 +365,92 @@ impl OmniGeneralizationConfig {
     ///   and action space, varying backdrop style, wall topology, warm/cool RGB palette, lighting,
     ///   and camera framing (`unseen_warm_corridor`, `unseen_cool_arena_zoom`, `unseen_space_lab_16x9`).
     pub fn default_rooms() -> Self {
-        let in_domain = OmniVenueSpec {
-            venue_name: "train_grid_room".into(),
+        #[allow(clippy::too_many_arguments)]
+        let venue = |name: &str,
+                     desc: &str,
+                     style: ProceduralBackdrop,
+                     bg: [u8; 3],
+                     accent: [u8; 3],
+                     wall_color: [u8; 3],
+                     walls: Vec<ProceduralWall>,
+                     colors: [[u8; 3]; 3],
+                     spawn: ProceduralSpawnRegion,
+                     lighting: LightingShift,
+                     camera: CameraShift| OmniVenueSpec {
+            venue_name: name.into(),
             env_spec: make_room_spec(
+                name,
+                desc,
+                ProceduralTheme { background: bg, accent, wall_color, style },
+                walls,
+                colors[0],
+                colors[1],
+                colors[2],
+                spawn,
+            ),
+            lighting,
+            camera,
+        };
+        Self {
+            in_domain: venue(
                 "train_grid_room",
                 "Base training room with Cartesian grid and two horizontal dividers",
-                ProceduralTheme {
-                    background: [20, 24, 34],
-                    accent: [54, 72, 102],
-                    wall_color: [90, 104, 126],
-                    style: ProceduralBackdrop::Grid,
-                },
-                vec![
-                    ProceduralWall { x: 0.14, y: 0.24, w: 0.28, h: 0.06, solid: true, deadly: false },
-                    ProceduralWall { x: 0.58, y: 0.70, w: 0.28, h: 0.06, solid: true, deadly: false },
-                ],
-                [35, 220, 245],
-                [250, 210, 40],
-                [235, 65, 85],
+                ProceduralBackdrop::Grid,
+                [20, 24, 34],
+                [54, 72, 102],
+                [90, 104, 126],
+                vec![solid_wall(0.14, 0.24, 0.28, 0.06), solid_wall(0.58, 0.70, 0.28, 0.06)],
+                [[35, 220, 245], [250, 210, 40], [235, 65, 85]],
                 ProceduralSpawnRegion::Anywhere,
+                LightingShift::identity(),
+                CameraShift::None,
             ),
-            lighting: LightingShift::identity(),
-            camera: CameraShift::None,
-        };
-
-        let unseen_warm_corridor = OmniVenueSpec {
-            venue_name: "unseen_warm_corridor".into(),
-            env_spec: make_room_spec(
-                "unseen_warm_corridor",
-                "Unseen warm sandstone corridor with vertical baffle walls",
-                ProceduralTheme {
-                    background: [56, 36, 26],
-                    accent: [124, 84, 58],
-                    wall_color: [158, 114, 82],
-                    style: ProceduralBackdrop::Corridor,
-                },
-                vec![
-                    ProceduralWall { x: 0.28, y: 0.12, w: 0.06, h: 0.34, solid: true, deadly: false },
-                    ProceduralWall { x: 0.66, y: 0.54, w: 0.06, h: 0.34, solid: true, deadly: false },
-                ],
-                [65, 235, 195],
-                [255, 185, 55],
-                [225, 85, 55],
-                ProceduralSpawnRegion::Anywhere,
-            ),
-            lighting: LightingShift::new(1.22, 0.55),
-            camera: CameraShift::None,
-        };
-
-        let unseen_cool_arena_zoom = OmniVenueSpec {
-            venue_name: "unseen_cool_arena_zoom".into(),
-            env_spec: make_room_spec(
-                "unseen_cool_arena_zoom",
-                "Unseen nocturnal teal arena with four corner pillars and zoomed camera",
-                ProceduralTheme {
-                    background: [12, 34, 42],
-                    accent: [34, 96, 110],
-                    wall_color: [68, 126, 138],
-                    style: ProceduralBackdrop::Arena,
-                },
-                vec![
-                    ProceduralWall { x: 0.14, y: 0.14, w: 0.10, h: 0.10, solid: true, deadly: false },
-                    ProceduralWall { x: 0.76, y: 0.14, w: 0.10, h: 0.10, solid: true, deadly: false },
-                    ProceduralWall { x: 0.14, y: 0.76, w: 0.10, h: 0.10, solid: true, deadly: false },
-                    ProceduralWall { x: 0.76, y: 0.76, w: 0.10, h: 0.10, solid: true, deadly: false },
-                ],
-                [90, 215, 255],
-                [215, 240, 85],
-                [245, 75, 145],
-                ProceduralSpawnRegion::Center,
-            ),
-            lighting: LightingShift::new(0.74, -0.58),
-            camera: CameraShift::ZoomCrop { zoom: 1.18 },
-        };
-
-        let unseen_space_lab_16x9 = OmniVenueSpec {
-            venue_name: "unseen_space_lab_16x9".into(),
-            env_spec: make_room_spec(
-                "unseen_space_lab_16x9",
-                "Unseen violet space lab with offset alcoves and 16:9 camera framing",
-                ProceduralTheme {
-                    background: [26, 18, 44],
-                    accent: [88, 66, 138],
-                    wall_color: [118, 96, 162],
-                    style: ProceduralBackdrop::Space,
-                },
-                vec![
-                    ProceduralWall { x: 0.20, y: 0.34, w: 0.08, h: 0.32, solid: true, deadly: false },
-                    ProceduralWall { x: 0.72, y: 0.34, w: 0.08, h: 0.32, solid: true, deadly: false },
-                ],
-                [75, 245, 220],
-                [255, 225, 90],
-                [245, 90, 110],
-                ProceduralSpawnRegion::Center,
-            ),
-            lighting: LightingShift::new(0.86, 0.35),
-            camera: CameraShift::Aspect16x9,
-        };
-
-        Self {
-            in_domain,
-            unseen_venues: vec![unseen_warm_corridor, unseen_cool_arena_zoom, unseen_space_lab_16x9],
+            unseen_venues: vec![
+                venue(
+                    "unseen_warm_corridor",
+                    "Unseen warm sandstone corridor with vertical baffle walls",
+                    ProceduralBackdrop::Corridor,
+                    [56, 36, 26],
+                    [124, 84, 58],
+                    [158, 114, 82],
+                    vec![solid_wall(0.28, 0.12, 0.06, 0.34), solid_wall(0.66, 0.54, 0.06, 0.34)],
+                    [[65, 235, 195], [255, 185, 55], [225, 85, 55]],
+                    ProceduralSpawnRegion::Anywhere,
+                    LightingShift::new(1.22, 0.55),
+                    CameraShift::None,
+                ),
+                venue(
+                    "unseen_cool_arena_zoom",
+                    "Unseen nocturnal teal arena with four corner pillars and zoomed camera",
+                    ProceduralBackdrop::Arena,
+                    [12, 34, 42],
+                    [34, 96, 110],
+                    [68, 126, 138],
+                    vec![
+                        solid_wall(0.14, 0.14, 0.10, 0.10),
+                        solid_wall(0.76, 0.14, 0.10, 0.10),
+                        solid_wall(0.14, 0.76, 0.10, 0.10),
+                        solid_wall(0.76, 0.76, 0.10, 0.10),
+                    ],
+                    [[90, 215, 255], [215, 240, 85], [245, 75, 145]],
+                    ProceduralSpawnRegion::Center,
+                    LightingShift::new(0.74, -0.58),
+                    CameraShift::ZoomCrop { zoom: 1.18 },
+                ),
+                venue(
+                    "unseen_space_lab_16x9",
+                    "Unseen violet space lab with offset alcoves and 16:9 camera framing",
+                    ProceduralBackdrop::Space,
+                    [26, 18, 44],
+                    [88, 66, 138],
+                    [118, 96, 162],
+                    vec![solid_wall(0.20, 0.34, 0.08, 0.32), solid_wall(0.72, 0.34, 0.08, 0.32)],
+                    [[75, 245, 220], [255, 225, 90], [245, 90, 110]],
+                    ProceduralSpawnRegion::Center,
+                    LightingShift::new(0.86, 0.35),
+                    CameraShift::Aspect16x9,
+                ),
+            ],
             episodes_per_venue: 2,
             context_len: 4,
             horizon: 4,

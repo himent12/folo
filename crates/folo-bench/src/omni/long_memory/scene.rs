@@ -6,6 +6,7 @@ use folo_data::{Image, mix_seed};
 use folo_vision::{Detection, Xyxy};
 
 use super::{LongMemoryConfig, LongMemoryOccluder, LongMemoryRegime, OmniBenchError, Result};
+use crate::pixels::fill_rect_rgb;
 
 /// Maximum number of tracked same-class objects supported per long-memory episode.
 pub const MAX_LONG_MEMORY_OBJECTS: usize = 8;
@@ -211,62 +212,57 @@ pub(super) fn build_episode(
     };
 
     let bg_canvas = Image::new(cfg.resolution[0], cfg.resolution[1], BG_COLOR);
-    let mut curtain_canvas = bg_canvas.clone();
-    fill_rect(&mut curtain_canvas, cx0, 0, cx1, h, CURTAIN_COLOR);
-
     let occluded_frame = match cfg.occluder {
-        LongMemoryOccluder::FixedCurtain => curtain_canvas.clone(),
+        LongMemoryOccluder::FixedCurtain => {
+            let mut c = bg_canvas.clone();
+            fill_rect_rgb(&mut c.data, w, h, cx0, 0, cx1, h, CURTAIN_COLOR);
+            c
+        }
         LongMemoryOccluder::FullBlackout => Image::new(cfg.resolution[0], cfg.resolution[1], BLACKOUT_COLOR),
+    };
+    let snapshot = |xs: &[f32], fully_occluded: bool| -> Vec<LongMemoryTarget> {
+        (0..cfg.num_objects)
+            .map(|i| LongMemoryTarget {
+                object_id: i as u32,
+                class_id: 0,
+                bbox: Xyxy::new(xs[i], ys[i] as f32, xs[i] + sf, (ys[i] + s) as f32),
+                fully_occluded,
+            })
+            .collect()
     };
 
     match cfg.regime {
         LongMemoryRegime::StationaryHidden => {
             let x_span = cx1.saturating_sub(cx0 + s);
-            let mut xs = Vec::with_capacity(cfg.num_objects);
-            for _ in 0..cfg.num_objects {
-                let offset = if x_span > 0 { rng.below((x_span + 1) as u64) as usize } else { 0 };
-                xs.push((cx0 + offset) as f32);
-            }
-
-            let visible_targets: Vec<LongMemoryTarget> = (0..cfg.num_objects)
-                .map(|i| LongMemoryTarget {
-                    object_id: i as u32,
-                    class_id: 0,
-                    bbox: Xyxy::new(xs[i], ys[i] as f32, xs[i] + sf, (ys[i] + s) as f32),
-                    fully_occluded: false,
-                })
+            let xs: Vec<f32> = (0..cfg.num_objects)
+                .map(|_| (cx0 + if x_span > 0 { rng.below((x_span + 1) as u64) as usize } else { 0 }) as f32)
                 .collect();
-            let hidden_targets: Vec<LongMemoryTarget> =
-                visible_targets.iter().map(|t| LongMemoryTarget { fully_occluded: true, ..*t }).collect();
-
+            let visible_targets = snapshot(&xs, false);
+            let hidden_targets = snapshot(&xs, true);
             let visible_img = render_targets_on(&bg_canvas, &visible_targets);
-            let warmup = (0..cfg.warmup_frames)
-                .map(|_| LongMemoryFrame { image: visible_img.clone(), targets: visible_targets.clone() })
-                .collect();
+            let warmup = vec![
+                LongMemoryFrame { image: visible_img, targets: visible_targets.clone() };
+                cfg.warmup_frames
+            ];
             let occluded_targets = vec![hidden_targets; duration_frames as usize];
 
-            let mut reap_targets = visible_targets.clone();
+            let mut reap_targets = visible_targets;
             if let Some(dist) = pick_reappearance_distractor(
                 w,
                 h,
                 s,
-                std::slice::from_ref(&visible_targets),
+                std::slice::from_ref(&reap_targets),
                 cfg.num_objects as u32,
             ) {
                 reap_targets.push(dist);
             }
             let reap_img = render_targets_on(&bg_canvas, &reap_targets);
-            let reappear = (0..cfg.reappear_frames)
-                .map(|_| LongMemoryFrame { image: reap_img.clone(), targets: reap_targets.clone() })
-                .collect();
+            let reappear =
+                vec![LongMemoryFrame { image: reap_img, targets: reap_targets }; cfg.reappear_frames];
 
             LongMemoryEpisode { warmup, occluded_frame, occluded_targets, reappear, occluder_rect }
         }
         LongMemoryRegime::MovingBehindOccluder => {
-            // Continuous integer-step (`vx = ±1.0` px/frame) bouncing trajectory across warmup,
-            // occlusion, and reappearance with ZERO entry or exit teleportation:
-            // - FixedCurtain: objects bounce between visible 1px vertical rails at `[cx0, cx1)`.
-            // - FullBlackout: objects bounce between the frame borders `[0, w)`.
             let (bound_min_u, bound_max_u) = match cfg.occluder {
                 LongMemoryOccluder::FixedCurtain => (cx0, cx1.saturating_sub(s).max(cx0)),
                 LongMemoryOccluder::FullBlackout => (0, w.saturating_sub(s)),
@@ -274,8 +270,8 @@ pub(super) fn build_episode(
             let (x_min, x_max) = (bound_min_u as f32, bound_max_u as f32);
             let x_span = bound_max_u.saturating_sub(bound_min_u);
 
-            let mut cur_x = Vec::with_capacity(cfg.num_objects);
-            let mut cur_vx = Vec::with_capacity(cfg.num_objects);
+            let (mut cur_x, mut cur_vx) =
+                (Vec::with_capacity(cfg.num_objects), Vec::with_capacity(cfg.num_objects));
             for _ in 0..cfg.num_objects {
                 let offset = if x_span > 0 { rng.below((x_span + 1) as u64) as usize } else { 0 };
                 let dir = if rng.below(2) == 0 { 1.0f32 } else { -1.0f32 };
@@ -283,31 +279,19 @@ pub(super) fn build_episode(
                 cur_vx.push(if x_max > x_min { dir } else { 0.0 });
             }
 
-            let mut visible_base = bg_canvas.clone();
+            let mut visible_base = bg_canvas;
             if cfg.occluder == LongMemoryOccluder::FixedCurtain {
                 if cx0 > 0 {
-                    fill_rect(&mut visible_base, cx0 - 1, 0, cx0, h, RAIL_COLOR);
+                    fill_rect_rgb(&mut visible_base.data, w, h, cx0 - 1, 0, cx0, h, RAIL_COLOR);
                 }
                 if cx1 < w {
-                    fill_rect(&mut visible_base, cx1, 0, cx1 + 1, h, RAIL_COLOR);
+                    fill_rect_rgb(&mut visible_base.data, w, h, cx1, 0, cx1 + 1, h, RAIL_COLOR);
                 }
             }
 
-            let snapshot = |xs: &[f32], fully_occluded: bool| -> Vec<LongMemoryTarget> {
-                (0..cfg.num_objects)
-                    .map(|i| LongMemoryTarget {
-                        object_id: i as u32,
-                        class_id: 0,
-                        bbox: Xyxy::new(xs[i], ys[i] as f32, xs[i] + sf, (ys[i] + s) as f32),
-                        fully_occluded,
-                    })
-                    .collect()
-            };
             let advance = |xs: &mut [f32], vxs: &mut [f32]| {
                 for i in 0..xs.len() {
-                    let (nx, nvx) = step_reflect_1d(xs[i], vxs[i], x_min, x_max);
-                    xs[i] = nx;
-                    vxs[i] = nvx;
+                    (xs[i], vxs[i]) = step_reflect_1d(xs[i], vxs[i], x_min, x_max);
                 }
             };
 
@@ -317,59 +301,47 @@ pub(super) fn build_episode(
                     advance(&mut cur_x, &mut cur_vx);
                 }
                 let targets = snapshot(&cur_x, false);
-                let image = render_targets_on(&visible_base, &targets);
-                warmup.push(LongMemoryFrame { image, targets });
+                warmup.push(LongMemoryFrame { image: render_targets_on(&visible_base, &targets), targets });
             }
 
-            let mut occluded_targets = Vec::with_capacity(duration_frames as usize);
-            for _ in 0..duration_frames {
-                advance(&mut cur_x, &mut cur_vx);
-                occluded_targets.push(snapshot(&cur_x, true));
-            }
+            let occluded_targets = (0..duration_frames)
+                .map(|_| {
+                    advance(&mut cur_x, &mut cur_vx);
+                    snapshot(&cur_x, true)
+                })
+                .collect();
 
-            let mut reappear_sets = Vec::with_capacity(cfg.reappear_frames);
-            for _ in 0..cfg.reappear_frames {
-                advance(&mut cur_x, &mut cur_vx);
-                reappear_sets.push(snapshot(&cur_x, false));
-            }
+            let reappear_sets: Vec<_> = (0..cfg.reappear_frames)
+                .map(|_| {
+                    advance(&mut cur_x, &mut cur_vx);
+                    snapshot(&cur_x, false)
+                })
+                .collect();
             let distractor = pick_reappearance_distractor(w, h, s, &reappear_sets, cfg.num_objects as u32);
-            let mut reappear = Vec::with_capacity(cfg.reappear_frames);
-            for mut targets in reappear_sets {
-                if let Some(d) = distractor {
-                    targets.push(d);
-                }
-                let image = render_targets_on(&visible_base, &targets);
-                reappear.push(LongMemoryFrame { image, targets });
-            }
+            let reappear = reappear_sets
+                .into_iter()
+                .map(|mut targets| {
+                    if let Some(d) = distractor {
+                        targets.push(d);
+                    }
+                    LongMemoryFrame { image: render_targets_on(&visible_base, &targets), targets }
+                })
+                .collect();
 
             LongMemoryEpisode { warmup, occluded_frame, occluded_targets, reappear, occluder_rect }
         }
     }
 }
 
-fn fill_rect(img: &mut Image, x0: usize, y0: usize, x1: usize, y1: usize, color: [u8; 3]) {
-    let (w, h) = (img.width as usize, img.height as usize);
-    let (x0, x1) = (x0.min(w), x1.min(w));
-    let (y0, y1) = (y0.min(h), y1.min(h));
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    for y in y0..y1 {
-        let row = &mut img.data[(y * w + x0) * 3..(y * w + x1) * 3];
-        for px in row.as_chunks_mut::<3>().0 {
-            *px = color;
-        }
-    }
-}
-
 fn render_targets_on(canvas: &Image, targets: &[LongMemoryTarget]) -> Image {
     let mut img = canvas.clone();
+    let (w, h) = (img.width as usize, img.height as usize);
     for t in targets {
         let x0 = t.bbox.x1.round().max(0.0) as usize;
         let y0 = t.bbox.y1.round().max(0.0) as usize;
         let x1 = t.bbox.x2.round().max(0.0) as usize;
         let y1 = t.bbox.y2.round().max(0.0) as usize;
-        fill_rect(&mut img, x0, y0, x1, y1, SPRITE_COLOR);
+        fill_rect_rgb(&mut img.data, w, h, x0, y0, x1, y1, SPRITE_COLOR);
     }
     img
 }
@@ -400,32 +372,17 @@ pub(super) fn detect_visible_sprites(frame: &Image) -> Vec<Detection> {
                 min_y = min_y.min(y);
                 max_x = max_x.max(x);
                 max_y = max_y.max(y);
-                if x > 0 {
-                    let ni = y * w + (x - 1);
+                let neighbors = [
+                    (x > 0).then(|| (x - 1, y)),
+                    (x + 1 < w).then(|| (x + 1, y)),
+                    (y > 0).then(|| (x, y - 1)),
+                    (y + 1 < h).then(|| (x, y + 1)),
+                ];
+                for (nx, ny) in neighbors.into_iter().flatten() {
+                    let ni = ny * w + nx;
                     if !visited[ni] && pixels[ni] == SPRITE_COLOR {
                         visited[ni] = true;
-                        stack.push((x - 1, y));
-                    }
-                }
-                if x + 1 < w {
-                    let ni = y * w + (x + 1);
-                    if !visited[ni] && pixels[ni] == SPRITE_COLOR {
-                        visited[ni] = true;
-                        stack.push((x + 1, y));
-                    }
-                }
-                if y > 0 {
-                    let ni = (y - 1) * w + x;
-                    if !visited[ni] && pixels[ni] == SPRITE_COLOR {
-                        visited[ni] = true;
-                        stack.push((x, y - 1));
-                    }
-                }
-                if y + 1 < h {
-                    let ni = (y + 1) * w + x;
-                    if !visited[ni] && pixels[ni] == SPRITE_COLOR {
-                        visited[ni] = true;
-                        stack.push((x, y + 1));
+                        stack.push((nx, ny));
                     }
                 }
             }
@@ -447,25 +404,20 @@ pub(super) fn detect_arena_x_bounds(frame: &Image) -> Option<(f32, f32)> {
     if w == 0 || h == 0 || frame.data.len() != w * h * 3 {
         return None;
     }
-    let row = &frame.data[..w * 3];
-    let (mut min_c, mut max_c, mut found_c) = (usize::MAX, 0usize, false);
-    let (mut min_r, mut max_r, mut found_r) = (usize::MAX, 0usize, false);
-    for (x, &px) in row.as_chunks::<3>().0.iter().enumerate() {
+    let mut curtain: Option<(usize, usize)> = None;
+    let mut rail: Option<(usize, usize)> = None;
+    let extend = |span: &mut Option<(usize, usize)>, x: usize| {
+        *span = Some(span.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
+    };
+    for (x, &px) in frame.data[..w * 3].as_chunks::<3>().0.iter().enumerate() {
         if px == CURTAIN_COLOR {
-            min_c = min_c.min(x);
-            max_c = max_c.max(x);
-            found_c = true;
+            extend(&mut curtain, x);
         } else if px == RAIL_COLOR {
-            min_r = min_r.min(x);
-            max_r = max_r.max(x);
-            found_r = true;
+            extend(&mut rail, x);
         }
     }
-    if found_c {
+    if let Some((min_c, max_c)) = curtain {
         return Some((min_c as f32, (max_c + 1) as f32));
     }
-    if found_r && max_r > min_r + 1 {
-        return Some(((min_r + 1) as f32, max_r as f32));
-    }
-    None
+    rail.filter(|&(min_r, max_r)| max_r > min_r + 1).map(|(min_r, max_r)| ((min_r + 1) as f32, max_r as f32))
 }

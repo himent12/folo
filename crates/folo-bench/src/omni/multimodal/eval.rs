@@ -1,11 +1,9 @@
 //! Validation, strictly proper CRPS/Best-of-K/mode-coverage/spread-skill scoring, and 128-bit
 //! fingerprinting for [`super::evaluate_omni_multimodal`].
 
-use std::cmp::Ordering;
-
 use folo_data::mix_seed;
 use folo_data::world::FrameBox;
-use folo_vision::{Detection, Evaluator, Truth, Xyxy};
+use folo_vision::{Detection, Evaluator, Truth};
 use rayon::prelude::*;
 
 use super::{
@@ -14,8 +12,9 @@ use super::{
     ScenarioMultimodalMetrics,
 };
 use crate::omni::entries::frame_boxes_to_truths;
+use crate::omni::eval::{bbox_cmp, box_iou_f32, clip_box, eval_map50};
 use crate::omni::{OmniBenchError, Result};
-use crate::world::report::{Digest128, clean_f64};
+use crate::world::report::{Digest128, all_finite, clean_f64, mean_opt_f64};
 
 #[inline]
 fn opt_point_dist(a: Option<[f64; 2]>, b: Option<[f64; 2]>) -> f64 {
@@ -74,32 +73,24 @@ fn gt_class0_centroid(boxes: &[FrameBox]) -> Option<[f64; 2]> {
     boxes.iter().find(|b| b.class_id == 0).map(|b| [b.cx as f64, b.cy as f64])
 }
 
+fn check_len(got: usize, want: usize, what: impl std::fmt::Display) -> Result<()> {
+    if got != want {
+        return Err(OmniBenchError::Entry(format!("{what}: got {got}, expected {want}")));
+    }
+    Ok(())
+}
+
 fn validate_prediction(
     pred: &MultimodalPrediction,
     num_futures: usize,
     horizon: usize,
     resolution: [u32; 2],
 ) -> Result<Vec<f64>> {
-    if pred.branches.len() != num_futures {
-        return Err(OmniBenchError::Entry(format!(
-            "forecast_futures returned {} branches, expected {num_futures}",
-            pred.branches.len()
-        )));
-    }
+    check_len(pred.branches.len(), num_futures, "forecast_futures branches")?;
     for (k, branch) in pred.branches.iter().enumerate() {
-        if branch.step_detections.len() != horizon {
-            return Err(OmniBenchError::Entry(format!(
-                "branch {k} returned {} horizon detection steps, expected {horizon}",
-                branch.step_detections.len()
-            )));
-        }
+        check_len(branch.step_detections.len(), horizon, format_args!("branch {k} horizon detection steps"))?;
         if let Some(ref frames) = branch.step_frames {
-            if frames.len() != horizon {
-                return Err(OmniBenchError::Entry(format!(
-                    "branch {k} returned {} frames, expected {horizon}",
-                    frames.len()
-                )));
-            }
+            check_len(frames.len(), horizon, format_args!("branch {k} frames"))?;
             for (h, img) in frames.iter().enumerate() {
                 if [img.width, img.height] != resolution {
                     return Err(OmniBenchError::Entry(format!(
@@ -111,12 +102,7 @@ fn validate_prediction(
         }
     }
     if let Some(ref ws) = pred.weights {
-        if ws.len() != num_futures {
-            return Err(OmniBenchError::Entry(format!(
-                "weights len {} != num_futures {num_futures}",
-                ws.len()
-            )));
-        }
+        check_len(ws.len(), num_futures, "weights len")?;
         let mut sum = 0.0f64;
         for (k, &w) in ws.iter().enumerate() {
             if !w.is_finite() || w < 0.0 {
@@ -138,24 +124,8 @@ fn validate_prediction(
 fn sanitize_dets(dets: &[Detection], resolution: [u32; 2]) -> Vec<Detection> {
     dets.iter()
         .filter(|d| (d.class as usize) < NUM_SCENARIO_CLASSES && d.score.is_finite())
-        .filter_map(|d| Some(Detection { bbox: crate::omni::eval::clip_box(d.bbox, resolution)?, ..*d }))
+        .filter_map(|d| Some(Detection { bbox: clip_box(d.bbox, resolution)?, ..*d }))
         .collect()
-}
-
-#[inline]
-fn xyxy_iou(a: Xyxy, b: Xyxy) -> f32 {
-    let ix1 = a.x1.max(b.x1);
-    let iy1 = a.y1.max(b.y1);
-    let ix2 = a.x2.min(b.x2);
-    let iy2 = a.y2.min(b.y2);
-    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
-    if inter <= 0.0 {
-        return 0.0;
-    }
-    let area_a = (a.x2 - a.x1).max(0.0) * (a.y2 - a.y1).max(0.0);
-    let area_b = (b.x2 - b.x1).max(0.0) * (b.y2 - b.y1).max(0.0);
-    let union = area_a + area_b - inter;
-    if union > 0.0 { (inter / union).clamp(0.0, 1.0) } else { 0.0 }
 }
 
 /// Deterministic class-aware IoU@0.50 branch match score `(mean_f1_at_50, mean_matched_iou)` across
@@ -180,15 +150,11 @@ fn branch_box_match_score(branch_dets: &[Vec<Detection>], gt_truths: &[Vec<Truth
         }
         let mut order: Vec<usize> = (0..dets.len()).collect();
         order.sort_by(|&a, &b| {
-            let da = &dets[a];
-            let db = &dets[b];
+            let (da, db) = (&dets[a], &dets[b]);
             db.score
                 .total_cmp(&da.score)
                 .then_with(|| da.class.cmp(&db.class))
-                .then_with(|| da.bbox.x1.total_cmp(&db.bbox.x1))
-                .then_with(|| da.bbox.y1.total_cmp(&db.bbox.y1))
-                .then_with(|| da.bbox.x2.total_cmp(&db.bbox.x2))
-                .then_with(|| da.bbox.y2.total_cmp(&db.bbox.y2))
+                .then_with(|| bbox_cmp(&da.bbox, &db.bbox))
         });
         let mut used = vec![false; truths.len()];
         let mut tp = 0usize;
@@ -200,7 +166,7 @@ fn branch_box_match_score(branch_dets: &[Vec<Detection>], gt_truths: &[Vec<Truth
                 if used[ti] || tr.class != det.class {
                     continue;
                 }
-                let iou = xyxy_iou(det.bbox, tr.bbox);
+                let iou = box_iou_f32(det.bbox, tr.bbox);
                 if iou >= 0.50 && best_t.is_none_or(|(_, bi)| iou > bi) {
                     best_t = Some((ti, iou));
                 }
@@ -391,18 +357,13 @@ fn evaluate_single_scenario<E: MultimodalOmniEntry + ?Sized>(
                 linear_term += weights[i] * fde;
 
                 let (f1_50, avg_iou) = branch_box_match_score(&clean_dets[i], &gt_truths);
-                let better_map = match best_map_key {
-                    None => true,
-                    Some((bf1, biou, bade)) => match f1_50.total_cmp(&bf1) {
-                        Ordering::Greater => true,
-                        Ordering::Less => false,
-                        Ordering::Equal => match avg_iou.total_cmp(&biou) {
-                            Ordering::Greater => true,
-                            Ordering::Less => false,
-                            Ordering::Equal => ade < bade,
-                        },
-                    },
-                };
+                let better_map = best_map_key.is_none_or(|(bf1, biou, bade)| {
+                    f1_50
+                        .total_cmp(&bf1)
+                        .then_with(|| avg_iou.total_cmp(&biou))
+                        .then_with(|| bade.total_cmp(&ade))
+                        .is_gt()
+                });
                 if better_map {
                     best_map_key = Some((f1_50, avg_iou, ade));
                     best_map_branch = i;
@@ -437,13 +398,11 @@ fn evaluate_single_scenario<E: MultimodalOmniEntry + ?Sized>(
     // Detection boxes use `f32` pixel coordinates, so an exact forecast on a deterministic scene
     // can retain ~1e-7 normalized round-trip error; treat `rms_skill <= 1e-6` as zero RMSE.
     let spread_skill_ratio = (rms_skill > 1e-6).then(|| clean_f64(rms_spread / rms_skill));
-    let oracle_k_map50 = oracle_eval.compute().map50 as f64;
-
     Ok(ScenarioMultimodalMetrics {
         scenario: scenario.name().to_string(),
         min_ade_k: clean_f64(min_ade_sum / r_denom),
         min_fde_k: clean_f64(min_fde_sum / r_denom),
-        oracle_k_map50: clean_f64(oracle_k_map50),
+        oracle_k_map50: eval_map50(&oracle_eval),
         mode_coverage: clean_f64(coverage_sum / p_denom),
         mode_prob_brier: clean_f64(brier_sum / p_denom),
         crps_centroid: clean_f64(crps_sum / r_denom),
@@ -451,15 +410,29 @@ fn evaluate_single_scenario<E: MultimodalOmniEntry + ?Sized>(
     })
 }
 
-fn write_opt_f64(h: &mut Digest128, v: Option<f64>) {
-    match v {
-        Some(x) => {
-            h.write_u32(1);
-            h.write_f64(x);
-        }
-        None => {
-            h.write_u32(0);
-        }
+impl ScenarioMultimodalMetrics {
+    fn fields(&self) -> [f64; 6] {
+        [
+            self.min_ade_k,
+            self.min_fde_k,
+            self.oracle_k_map50,
+            self.mode_coverage,
+            self.mode_prob_brier,
+            self.crps_centroid,
+        ]
+    }
+}
+
+impl OmniMultimodalReport {
+    fn fields(&self) -> [f64; 6] {
+        [
+            self.min_ade_k,
+            self.min_fde_k,
+            self.oracle_k_map50,
+            self.mode_coverage,
+            self.mode_prob_brier,
+            self.crps_centroid,
+        ]
     }
 }
 
@@ -477,31 +450,16 @@ fn compute_multimodal_fingerprint(cfg: &OmniMultimodalBenchConfig, report: &Omni
         cfg.seed,
     ]);
     h.write_f64(cfg.mode_match_radius);
-    h.write_u64(cfg.scenarios.len() as u64);
-    for s in &cfg.scenarios {
+    h.write_list(&cfg.scenarios, |h, s| {
         h.write_str(s.name());
         h.write_f64s(&s.true_mode_probs());
-    }
-    h.write_f64s(&[
-        report.min_ade_k,
-        report.min_fde_k,
-        report.oracle_k_map50,
-        report.mode_coverage,
-        report.mode_prob_brier,
-        report.crps_centroid,
-    ]);
-    write_opt_f64(&mut h, report.spread_skill_ratio);
+    });
+    h.write_f64s(&report.fields());
+    h.write_opt_f64_u32tag(report.spread_skill_ratio);
     for sc in &report.scenarios {
         h.write_str(&sc.scenario);
-        h.write_f64s(&[
-            sc.min_ade_k,
-            sc.min_fde_k,
-            sc.oracle_k_map50,
-            sc.mode_coverage,
-            sc.mode_prob_brier,
-            sc.crps_centroid,
-        ]);
-        write_opt_f64(&mut h, sc.spread_skill_ratio);
+        h.write_f64s(&sc.fields());
+        h.write_opt_f64_u32tag(sc.spread_skill_ratio);
     }
     h.finish_hex()
 }
@@ -518,44 +476,29 @@ pub fn evaluate_omni_multimodal<E: MultimodalOmniEntry + ?Sized>(
         scenarios.push(evaluate_single_scenario(sc, idx, cfg, entry)?);
     }
     let inv_n = 1.0 / (scenarios.len().max(1) as f64);
-    let macro_avg =
+    let avg =
         |f: fn(&ScenarioMultimodalMetrics) -> f64| clean_f64(scenarios.iter().map(f).sum::<f64>() * inv_n);
-    let defined_ss: Vec<f64> = scenarios.iter().filter_map(|s| s.spread_skill_ratio).collect();
-    let spread_skill_ratio = (!defined_ss.is_empty())
-        .then(|| clean_f64(defined_ss.iter().sum::<f64>() / (defined_ss.len() as f64)));
-
     let mut report = OmniMultimodalReport {
         engine_version: OMNI_MULTIMODAL_BENCH_VERSION,
         entry_name: entry.name().to_string(),
         num_futures: cfg.num_futures,
-        min_ade_k: macro_avg(|s| s.min_ade_k),
-        min_fde_k: macro_avg(|s| s.min_fde_k),
-        oracle_k_map50: macro_avg(|s| s.oracle_k_map50),
-        mode_coverage: macro_avg(|s| s.mode_coverage),
-        mode_prob_brier: macro_avg(|s| s.mode_prob_brier),
-        crps_centroid: macro_avg(|s| s.crps_centroid),
-        spread_skill_ratio,
+        min_ade_k: avg(|s| s.min_ade_k),
+        min_fde_k: avg(|s| s.min_fde_k),
+        oracle_k_map50: avg(|s| s.oracle_k_map50),
+        mode_coverage: avg(|s| s.mode_coverage),
+        mode_prob_brier: avg(|s| s.mode_prob_brier),
+        crps_centroid: avg(|s| s.crps_centroid),
+        spread_skill_ratio: mean_opt_f64(&scenarios, |s| s.spread_skill_ratio),
         scenarios,
         fingerprint: String::new(),
     };
-    let all_finite = [
-        report.min_ade_k,
-        report.min_fde_k,
-        report.oracle_k_map50,
-        report.mode_coverage,
-        report.mode_prob_brier,
-        report.crps_centroid,
-    ]
-    .into_iter()
-    .all(f64::is_finite)
+    let all_ok = all_finite(&report.fields())
         && report.spread_skill_ratio.is_none_or(f64::is_finite)
-        && report.scenarios.iter().all(|s| {
-            [s.min_ade_k, s.min_fde_k, s.oracle_k_map50, s.mode_coverage, s.mode_prob_brier, s.crps_centroid]
-                .into_iter()
-                .all(f64::is_finite)
-                && s.spread_skill_ratio.is_none_or(f64::is_finite)
-        });
-    if !all_finite {
+        && report
+            .scenarios
+            .iter()
+            .all(|s| all_finite(&s.fields()) && s.spread_skill_ratio.is_none_or(f64::is_finite));
+    if !all_ok {
         return Err(OmniBenchError::Entry(
             "multimodal omni benchmark report contains a non-finite floating-point value".into(),
         ));

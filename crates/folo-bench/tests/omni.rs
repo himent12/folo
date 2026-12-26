@@ -1,11 +1,19 @@
 //! Integration, separation, determinism, stress-recovery, fork-parity, MPC, and JSON round-trip tests
 //! for the 6-axis unified Vision-World benchmark suite (`folo_bench::omni`).
 
-use folo_api::OmniEvalReport;
+mod common;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use common::{
+    WrapOmni, assert_close_f64, assert_json_roundtrip, assert_omni_config_err, assert_omni_entry_err,
+    assert_thread_deterministic, fnv64, in_pool,
+};
 use folo_bench::omni::{
-    CopyLastOmniEntry, OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig, OmniBenchError, OmniEntry,
-    OmniOracleEntry, OmniStepOut, OmniStressCondition, SUPPORTED_STRESS_CONDITIONS,
-    StatelessOracleVisionEntry, apply_stress, evaluate_omni_entry,
+    CopyLastOmniEntry, OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig, OmniEntry, OmniOracleEntry,
+    OmniStressCondition, SUPPORTED_STRESS_CONDITIONS, StatelessOracleVisionEntry, apply_stress,
+    evaluate_omni_entry,
 };
 use folo_bench::world::{MAX_PSNR_DB, WorldRolloutContext};
 use folo_data::Image;
@@ -20,19 +28,10 @@ fn fast_config(env_name: &str) -> OmniBenchConfig {
         context_len: 4,
         horizon: 8,
         forecast_horizons: vec![1, 2, 4, 8],
-        stress_conditions: vec![
-            ("occlusion".into(), 3),
-            ("noise".into(), 3),
-            ("low_light".into(), 3),
-            ("motion_blur".into(), 3),
-        ],
+        stress_conditions: SUPPORTED_STRESS_CONDITIONS.iter().map(|&c| (c.into(), 3)).collect(),
         counterfactual_pairs: 4,
-        policy: PolicyKind::default(),
         seed: 7,
-        eval_mpc_episodes: 0,
-        continuous: false,
-        eval_autonomous_forecast: false,
-        eval_passive_stress: false,
+        ..OmniBenchConfig::default()
     }
 }
 
@@ -48,136 +47,7 @@ fn tiny_config(env_name: &str) -> OmniBenchConfig {
         counterfactual_pairs: 0,
         policy: PolicyKind::Expert,
         seed: 5,
-        eval_mpc_episodes: 0,
-        continuous: false,
-        eval_autonomous_forecast: false,
-        eval_passive_stress: false,
-    }
-}
-
-fn in_pool<T: Send>(threads: usize, f: &(dyn Fn() -> T + Sync)) -> T {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
-}
-
-/// Configurable wrapper over `OmniOracleEntry` used to test timing isolation, fork fallback,
-/// invalid outputs, MPC action validation, and anti-gaming guards without per-test boilerplate.
-struct HookOmni {
-    inner: Box<dyn OmniEntry>,
-    allow_fork: bool,
-    resets: usize,
-    step_in_rollout: usize,
-    detect_override: Option<(Vec<Detection>, f64)>,
-    detect_ms: Option<f64>,
-    rollout_ms: Option<f64>,
-    drop_frames_from_reset: Option<usize>,
-    bad_rollout_mode: u8,
-    suppress_after_step0: Option<Vec<Detection>>,
-    mpc_action: Option<Action>,
-    plans: Vec<WorldRolloutContext>,
-}
-
-impl HookOmni {
-    fn oracle() -> Self {
-        Self {
-            inner: Box::new(OmniOracleEntry::new()),
-            allow_fork: true,
-            resets: 0,
-            step_in_rollout: 0,
-            detect_override: None,
-            detect_ms: None,
-            rollout_ms: None,
-            drop_frames_from_reset: None,
-            bad_rollout_mode: 0,
-            suppress_after_step0: None,
-            mpc_action: None,
-            plans: Vec::new(),
-        }
-    }
-}
-
-impl OmniEntry for HookOmni {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-    fn detect_static(&mut self, frame: &Image) -> folo_bench::omni::Result<(Vec<Detection>, f64)> {
-        if let Some(ov) = &self.detect_override {
-            return Ok(ov.clone());
-        }
-        let (d, ms) = self.inner.detect_static(frame)?;
-        Ok((d, self.detect_ms.unwrap_or(ms)))
-    }
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::omni::Result<()> {
-        self.resets += 1;
-        self.step_in_rollout = 0;
-        self.inner.reset(ctx)
-    }
-    fn step_observe(
-        &mut self,
-        frame: &Image,
-        prev: Option<&Action>,
-    ) -> folo_bench::omni::Result<Vec<Detection>> {
-        self.inner.step_observe(frame, prev)
-    }
-    fn step_rollout(&mut self, action: &Action) -> folo_bench::omni::Result<OmniStepOut> {
-        let mut out = self.inner.step_rollout(action)?;
-        if let Some(ms) = self.rollout_ms {
-            out.step_ms = ms;
-        }
-        if self.drop_frames_from_reset.is_some_and(|n| self.resets >= n) {
-            out.frame = None;
-        }
-        match self.bad_rollout_mode {
-            1 => out.frame = Some(Image::new(16, 16, [0; 3])),
-            2 => {
-                out.frame = None;
-                out.reward = Some(f32::NAN);
-            }
-            3 => {
-                out.frame = None;
-                out.reward = None;
-                out.done = Some(DoneFlag::Running);
-            }
-            _ => {}
-        }
-        if self.step_in_rollout >= 1
-            && let Some(dets) = &self.suppress_after_step0
-        {
-            out.anticipated_detections = dets.clone();
-        }
-        self.step_in_rollout += 1;
-        Ok(out)
-    }
-    fn fork(&self) -> Option<Box<dyn OmniEntry>> {
-        if !self.allow_fork {
-            return None;
-        }
-        self.inner.fork().map(|inner| {
-            Box::new(Self {
-                inner,
-                allow_fork: self.allow_fork,
-                resets: self.resets,
-                step_in_rollout: self.step_in_rollout,
-                detect_override: self.detect_override.clone(),
-                detect_ms: self.detect_ms,
-                rollout_ms: self.rollout_ms,
-                drop_frames_from_reset: self.drop_frames_from_reset,
-                bad_rollout_mode: self.bad_rollout_mode,
-                suppress_after_step0: self.suppress_after_step0.clone(),
-                mpc_action: self.mpc_action.clone(),
-                plans: self.plans.clone(),
-            }) as Box<dyn OmniEntry>
-        })
-    }
-    fn plan_action(
-        &mut self,
-        ctx: &WorldRolloutContext,
-        env_name: &str,
-    ) -> folo_bench::omni::Result<Option<(Action, f64)>> {
-        self.plans.push(ctx.clone());
-        if let Some(act) = &self.mpc_action {
-            return Ok(Some((act.clone(), 0.2)));
-        }
-        self.inner.plan_action(ctx, env_name)
+        ..OmniBenchConfig::default()
     }
 }
 
@@ -185,10 +55,16 @@ impl OmniEntry for HookOmni {
 fn mpc_context_is_the_trailing_window_of_the_full_replay() {
     for context_len in [1, 4] {
         let cfg = OmniBenchConfig { context_len, eval_mpc_episodes: 1, ..tiny_config("arena") };
-        let mut entry = HookOmni::oracle();
+        let plans = Rc::new(RefCell::new(Vec::<WorldRolloutContext>::new()));
+        let plans_cb = plans.clone();
+        let mut entry = WrapOmni::new(OmniOracleEntry::new()).on_plan(move |inner, ctx, env_name| {
+            plans_cb.borrow_mut().push(ctx.clone());
+            inner.plan_action(ctx, env_name)
+        });
         evaluate_omni_entry(&cfg, &mut entry).unwrap();
-        assert!(entry.plans.len() > context_len);
-        for (step, ctx) in entry.plans.iter().enumerate() {
+        let plans = plans.borrow();
+        assert!(plans.len() > context_len);
+        for (step, ctx) in plans.iter().enumerate() {
             assert_eq!(ctx.prefix_actions.len(), context_len - 1 + step);
             assert_eq!(ctx.context_actions, ctx.prefix_actions[step..]);
             let mut env = create_env(&ctx.env_name, ctx.env_config.clone()).unwrap();
@@ -267,7 +143,7 @@ fn oracle_copy_last_and_stateless_separation() {
         s.recovery_delta_map50
     ) == (0.0, Some(0.0), Some(0.0))));
     assert!(copy.forecast.iter().all(|f| (f.map50, f.map50_95, f.recall) == (0.0, 0.0, 0.0)));
-    assert!(copy.world.copy_last_delta_psnr.unwrap().abs() < 1e-9);
+    assert_close_f64(copy.world.copy_last_delta_psnr.unwrap(), 0.0, 1e-9, "copy_last_delta_psnr");
     assert_eq!(
         (copy.world.acs_divergence, copy.world.acs_accuracy, copy.world.object_acs_accuracy),
         (0.0, Some(0.0), Some(0.0))
@@ -303,17 +179,15 @@ fn oracle_copy_last_and_stateless_separation() {
 fn determinism_fingerprint_thread_independence_and_serde_roundtrip() {
     for env_name in ["arena", "breakout", "drive"] {
         let cfg = fast_config(env_name);
-        let run = || evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap();
-        let (r1, r2, r4) = (in_pool(1, &run), in_pool(1, &run), in_pool(4, &run));
-        assert_eq!((&r1, &r1), (&r2, &r4));
-        let back: OmniEvalReport = serde_json::from_str(&serde_json::to_string(&r1).unwrap()).unwrap();
-        assert_eq!(back, r1);
+        let r1 = assert_thread_deterministic(&[1, 4], &|| {
+            evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap()
+        });
+        assert_json_roundtrip(&r1);
     }
 
     let cfg = fast_config("arena");
     let fast = evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap();
-    let mut slow_entry = HookOmni::oracle();
-    (slow_entry.detect_ms, slow_entry.rollout_ms) = (Some(9.5), Some(12.5));
+    let mut slow_entry = WrapOmni::new(OmniOracleEntry::new()).with_detect_ms(9.5).with_step_ms(12.5);
     let slow = evaluate_omni_entry(&cfg, &mut slow_entry).unwrap();
     assert_eq!((fast.fingerprint, slow.speed.rollout_fps), (slow.fingerprint, 80.0));
     assert_ne!(fast.speed.rollout_step_ms, slow.speed.rollout_step_ms);
@@ -336,7 +210,7 @@ fn config_validation_fork_parity_mpc_extended_env_and_continuous() {
     ];
     let mut oracle = OmniOracleEntry::new();
     for bad in bad_configs {
-        assert!(matches!(evaluate_omni_entry(&bad, &mut oracle), Err(OmniBenchError::Config(_))), "{bad:?}");
+        assert_omni_config_err(evaluate_omni_entry(&bad, &mut oracle), &format!("{bad:?}"));
     }
 
     let short = evaluate_omni_entry(
@@ -347,8 +221,7 @@ fn config_validation_fork_parity_mpc_extended_env_and_continuous() {
     assert_eq!(short.forecast.iter().map(|f| f.horizon).collect::<Vec<_>>(), [1, 2]);
 
     // Fork vs reset parity.
-    let mut no_fork = HookOmni::oracle();
-    no_fork.allow_fork = false;
+    let mut no_fork = WrapOmni::new(OmniOracleEntry::new()).without_fork();
     assert_eq!(
         evaluate_omni_entry(&base, &mut OmniOracleEntry::new()).unwrap(),
         evaluate_omni_entry(&base, &mut no_fork).unwrap()
@@ -401,13 +274,13 @@ fn config_validation_fork_parity_mpc_extended_env_and_continuous() {
         .unwrap()
         .fingerprint
     );
-    assert!(matches!(
+    assert_omni_config_err(
         evaluate_omni_entry(
             &OmniBenchConfig { env_name: "snake".into(), ..cont },
-            &mut OmniOracleEntry::new()
+            &mut OmniOracleEntry::new(),
         ),
-        Err(OmniBenchError::Config(_))
-    ));
+        "continuous snake",
+    );
 }
 
 #[test]
@@ -421,30 +294,37 @@ fn stress_entry_validation_mpc_guards_and_isolation() {
         let a = apply_stress(&frame, &boxes, cond, 3, 0, 99).unwrap();
         assert_eq!(a, apply_stress(&frame, &boxes, cond, 3, 0, 99).unwrap());
         assert_ne!(a.data, frame.data);
-        assert!(matches!(apply_stress(&frame, &boxes, cond, 0, 0, 99), Err(OmniBenchError::Config(_))));
-        assert!(matches!(apply_stress(&frame, &boxes, cond, 6, 0, 99), Err(OmniBenchError::Config(_))));
+        assert_omni_config_err(apply_stress(&frame, &boxes, cond, 0, 0, 99), name);
+        assert_omni_config_err(apply_stress(&frame, &boxes, cond, 6, 0, 99), name);
     }
 
     // 2. Entry validation (bad frame, NaN reward, negative latency) & malformed box sanitization.
     let tiny = tiny_config("arena");
+    let with_mode = |mode: u8| {
+        WrapOmni::new(OmniOracleEntry::new()).on_rollout(move |inner, action| {
+            let mut out = inner.step_rollout(action)?;
+            match mode {
+                1 => out.frame = Some(Image::new(16, 16, [0; 3])),
+                2 => (out.frame, out.reward) = (None, Some(f32::NAN)),
+                3 => (out.frame, out.reward, out.done) = (None, None, Some(DoneFlag::Running)),
+                _ => {}
+            }
+            Ok(out)
+        })
+    };
     for (mode, neg_lat) in [(1, false), (2, false), (3, true)] {
-        let mut bad = HookOmni::oracle();
-        bad.bad_rollout_mode = mode;
+        let mut bad = with_mode(mode);
         if neg_lat {
-            bad.detect_override = Some((vec![], -1.0));
+            bad = bad.on_detect(|_, _| Ok((vec![], -1.0)));
         }
-        assert!(matches!(evaluate_omni_entry(&tiny, &mut bad), Err(OmniBenchError::Entry(_))));
+        assert_omni_entry_err(evaluate_omni_entry(&tiny, &mut bad), &format!("mode={mode}"));
     }
-    let mut malformed = HookOmni::oracle();
-    malformed.bad_rollout_mode = 3;
-    malformed.detect_override = Some((
-        vec![
-            Detection { bbox: Xyxy::new(10.0, 10.0, 20.0, 20.0), score: f32::NAN, class: 0 },
-            Detection { bbox: Xyxy::new(20.0, 10.0, 10.0, 20.0), score: 0.9, class: 0 },
-            Detection { bbox: Xyxy::new(10.0, 10.0, 20.0, 20.0), score: 0.9, class: 999 },
-        ],
-        0.1,
-    ));
+    let bad_dets = vec![
+        Detection { bbox: Xyxy::new(10.0, 10.0, 20.0, 20.0), score: f32::NAN, class: 0 },
+        Detection { bbox: Xyxy::new(20.0, 10.0, 10.0, 20.0), score: 0.9, class: 0 },
+        Detection { bbox: Xyxy::new(10.0, 10.0, 20.0, 20.0), score: 0.9, class: 999 },
+    ];
+    let mut malformed = with_mode(3).on_detect(move |_, _| Ok((bad_dets.clone(), 0.1)));
     assert_eq!(evaluate_omni_entry(&tiny, &mut malformed).unwrap().detection.map50, 0.0);
 
     // 3. Natural Breakout termination separates Oracle (done_f1 == 1.0) from CopyLast (0.0).
@@ -459,22 +339,24 @@ fn stress_entry_validation_mpc_guards_and_isolation() {
 
     // 4. Invalid MPC actions rejected & warmup termination yields None.
     let drive_mpc = OmniBenchConfig { eval_mpc_episodes: 1, seed: 3, ..tiny_config("drive") };
+    let bad_mpc = |act: Action| {
+        WrapOmni::new(OmniOracleEntry::new()).on_plan(move |_, _, _| Ok(Some((act.clone(), 0.2))))
+    };
     for bad_action in [
         Action::Continuous(vec![f32::NAN, 0.0]),
         Action::Continuous(vec![f32::INFINITY, 0.0]),
         Action::Continuous(vec![0.0]),
         Action::Discrete(0),
     ] {
-        let mut e = HookOmni::oracle();
-        e.mpc_action = Some(bad_action);
-        assert!(matches!(evaluate_omni_entry(&drive_mpc, &mut e), Err(OmniBenchError::Entry(_))));
+        assert_omni_entry_err(evaluate_omni_entry(&drive_mpc, &mut bad_mpc(bad_action)), "bad drive mpc");
     }
-    let mut bad_disc = HookOmni::oracle();
-    bad_disc.mpc_action = Some(Action::Discrete(999));
-    assert!(matches!(
-        evaluate_omni_entry(&OmniBenchConfig { env_name: "arena".into(), ..drive_mpc }, &mut bad_disc),
-        Err(OmniBenchError::Entry(_))
-    ));
+    assert_omni_entry_err(
+        evaluate_omni_entry(
+            &OmniBenchConfig { env_name: "arena".into(), ..drive_mpc },
+            &mut bad_mpc(Action::Discrete(999)),
+        ),
+        "bad arena mpc",
+    );
     let warmup_term = OmniBenchConfig {
         context_len: 48,
         policy: PolicyKind::Random { sticky_prob: 1.0 },
@@ -494,23 +376,47 @@ fn stress_entry_validation_mpc_guards_and_isolation() {
         ..tiny_config("arena")
     };
     for start_reset in [0usize, 1] {
-        let mut drop_frames = HookOmni::oracle();
-        drop_frames.resets = start_reset;
-        drop_frames.drop_frames_from_reset = Some(3);
-        assert!(matches!(evaluate_omni_entry(&cf_cfg, &mut drop_frames), Err(OmniBenchError::Entry(_))));
+        let resets = Rc::new(Cell::new(start_reset));
+        let (r_rst, r_step) = (resets.clone(), resets.clone());
+        let mut drop_frames = WrapOmni::new(OmniOracleEntry::new())
+            .on_reset(move |inner, ctx| {
+                r_rst.set(r_rst.get() + 1);
+                inner.reset(ctx)
+            })
+            .on_rollout(move |inner, action| {
+                let mut out = inner.step_rollout(action)?;
+                if r_step.get() >= 3 {
+                    out.frame = None;
+                }
+                Ok(out)
+            });
+        assert_omni_entry_err(evaluate_omni_entry(&cf_cfg, &mut drop_frames), "drop_frames");
     }
     for dets in
         [vec![], vec![Detection { bbox: Xyxy::new(100.0, 100.0, 120.0, 120.0), score: 0.99, class: 0 }]]
     {
-        let mut sup = HookOmni::oracle();
-        sup.allow_fork = false;
-        sup.suppress_after_step0 = Some(dets);
+        let step = Rc::new(Cell::new(0usize));
+        let (s_rst, s_step) = (step.clone(), step.clone());
+        let mut sup = WrapOmni::new(OmniOracleEntry::new())
+            .without_fork()
+            .on_reset(move |inner, ctx| {
+                s_rst.set(0);
+                inner.reset(ctx)
+            })
+            .on_rollout(move |inner, action| {
+                let mut out = inner.step_rollout(action)?;
+                if s_step.get() >= 1 {
+                    out.anticipated_detections = dets.clone();
+                }
+                s_step.set(s_step.get() + 1);
+                Ok(out)
+            });
         assert_eq!(evaluate_omni_entry(&cf_cfg, &mut sup).unwrap().world.object_acs_accuracy, Some(0.0));
     }
 
     // 6. Uninitialized rollout rejection & detect_static isolation from stale last_observed.
     let mut stateless = StatelessOracleVisionEntry::new();
-    assert!(matches!(stateless.step_rollout(&Action::Discrete(0)), Err(OmniBenchError::Entry(_))));
+    assert_omni_entry_err(stateless.step_rollout(&Action::Discrete(0)), "uninitialized rollout");
     let iso_cfg = OmniBenchConfig { stress_conditions: vec![("occlusion".into(), 3)], seed: 9, ..tiny };
     let unrelated = Image::new(32, 32, [12, 34, 56]);
     let mut oracle = OmniOracleEntry::new();
@@ -525,10 +431,6 @@ fn golden_omni_fingerprint_and_stress_pixel_digests() {
     const RE_BLESS: &str = "omni benchmark output changed: if intended, bump \
                             folo_bench::omni::OMNI_BENCH_ENGINE_VERSION and re-bless tests/omni.rs";
     assert_eq!(OMNI_BENCH_ENGINE_VERSION, 1, "{RE_BLESS}");
-
-    fn fnv64(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
-    }
 
     let mut env = create_env("arena", EnvConfig { resolution: [64, 64], ..EnvConfig::default() }).unwrap();
     let (frame, boxes) = (env.reset(123).frame, env.render_boxes());

@@ -62,30 +62,25 @@ pub fn frame_box_to_xyxy(fb: &FrameBox, resolution: [u32; 2]) -> Xyxy {
     )
 }
 
+/// Converts normalized [`FrameBox`]es into valid pixel-space `(class_id, Xyxy)` pairs.
+pub(super) fn valid_frame_boxes<'a>(
+    boxes: &'a [FrameBox],
+    resolution: [u32; 2],
+) -> impl Iterator<Item = (u32, Xyxy)> + 'a {
+    boxes.iter().filter_map(move |fb| {
+        let bbox = frame_box_to_xyxy(fb, resolution);
+        (bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1).then_some((fb.class_id, bbox))
+    })
+}
+
 /// Converts normalized [`FrameBox`]es into pixel-space [`Truth`] boxes for [`folo_vision::Evaluator`].
 pub fn frame_boxes_to_truths(boxes: &[FrameBox], resolution: [u32; 2]) -> Vec<Truth> {
-    boxes
-        .iter()
-        .filter_map(|fb| {
-            let bbox = frame_box_to_xyxy(fb, resolution);
-            (bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1).then_some(Truth { bbox, class: fb.class_id })
-        })
-        .collect()
+    valid_frame_boxes(boxes, resolution).map(|(class, bbox)| Truth { bbox, class }).collect()
 }
 
 /// Converts normalized [`FrameBox`]es into exact pixel-space [`Detection`]s with confidence `1.0`.
 pub fn frame_boxes_to_detections(boxes: &[FrameBox], resolution: [u32; 2]) -> Vec<Detection> {
-    boxes
-        .iter()
-        .filter_map(|fb| {
-            let bbox = frame_box_to_xyxy(fb, resolution);
-            (bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1).then_some(Detection {
-                bbox,
-                score: 1.0,
-                class: fb.class_id,
-            })
-        })
-        .collect()
+    valid_frame_boxes(boxes, resolution).map(|(class, bbox)| Detection { bbox, score: 1.0, class }).collect()
 }
 
 /// Deterministic 128-bit FNV-1a digest of an RGB frame's dimensions and pixel bytes.
@@ -308,43 +303,39 @@ impl OracleVisionCore {
     }
 }
 
+macro_rules! impl_oracle_core_methods {
+    () => {
+        fn name(&self) -> &str {
+            &self.0.name
+        }
+        fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
+            self.0.detect_static(frame)
+        }
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
+            self.0.reset(ctx)
+        }
+        fn supports_passive_stress(&self) -> bool {
+            false
+        }
+        fn fork(&self) -> Option<Box<dyn OmniEntry>> {
+            self.0.fork_core().map(|c| Box::new(Self(c)) as Box<dyn OmniEntry>)
+        }
+    };
+}
+
 /// Exact ground-truth simulator oracle implementing [`OmniEntry`].
 pub struct OmniOracleEntry(OracleVisionCore);
 
-impl Default for OmniOracleEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl OmniOracleEntry {
-    /// Creates an oracle entry named `"omni-oracle"`.
-    pub fn new() -> Self {
-        Self::named("omni-oracle")
-    }
-
-    /// Creates an oracle entry with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self(OracleVisionCore::new(name))
-    }
-}
+crate::impl_named_default!(
+    OmniOracleEntry,
+    "omni-oracle",
+    "Creates an oracle entry named `\"omni-oracle\"`.",
+    "Creates an oracle entry with a custom display name.",
+    |name| Self(OracleVisionCore::new(name))
+);
 
 impl OmniEntry for OmniOracleEntry {
-    fn name(&self) -> &str {
-        &self.0.name
-    }
-
-    fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
-        self.0.detect_static(frame)
-    }
-
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        self.0.reset(ctx)
-    }
-
-    fn supports_passive_stress(&self) -> bool {
-        false
-    }
+    impl_oracle_core_methods!();
 
     fn step_observe(
         &mut self,
@@ -367,10 +358,6 @@ impl OmniEntry for OmniOracleEntry {
         Ok(OmniStepOut::oracle(out.frame, dets, out.reward, out.done))
     }
 
-    fn fork(&self) -> Option<Box<dyn OmniEntry>> {
-        self.0.fork_core().map(|c| Box::new(Self(c)) as Box<dyn OmniEntry>)
-    }
-
     fn plan_action(&mut self, ctx: &WorldRolloutContext, env_name: &str) -> Result<Option<(Action, f64)>> {
         if env_entity_classes(env_name).is_none() {
             return Err(OmniBenchError::Env(format!("unknown environment {env_name:?}")));
@@ -387,23 +374,13 @@ pub struct CopyLastOmniEntry {
     last_frame: Option<Image>,
 }
 
-impl Default for CopyLastOmniEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CopyLastOmniEntry {
-    /// Creates a copy-last baseline named `"copy-last-omni"`.
-    pub fn new() -> Self {
-        Self::named("copy-last-omni")
-    }
-
-    /// Creates a copy-last baseline with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self { name: name.into(), last_frame: None }
-    }
-}
+crate::impl_named_default!(
+    CopyLastOmniEntry,
+    "copy-last-omni",
+    "Creates a copy-last baseline named `\"copy-last-omni\"`.",
+    "Creates a copy-last baseline with a custom display name.",
+    |name| Self { name: name.into(), last_frame: None }
+);
 
 impl OmniEntry for CopyLastOmniEntry {
     fn name(&self) -> &str {
@@ -446,40 +423,16 @@ impl OmniEntry for CopyLastOmniEntry {
 /// Ideal single-frame stateless vision detector reference entry implementing [`OmniEntry`].
 pub struct StatelessOracleVisionEntry(OracleVisionCore);
 
-impl Default for StatelessOracleVisionEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StatelessOracleVisionEntry {
-    /// Creates a stateless oracle vision entry named `"stateless-oracle-vision"`.
-    pub fn new() -> Self {
-        Self::named("stateless-oracle-vision")
-    }
-
-    /// Creates a stateless oracle vision entry with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self(OracleVisionCore::new(name))
-    }
-}
+crate::impl_named_default!(
+    StatelessOracleVisionEntry,
+    "stateless-oracle-vision",
+    "Creates a stateless oracle vision entry named `\"stateless-oracle-vision\"`.",
+    "Creates a stateless oracle vision entry with a custom display name.",
+    |name| Self(OracleVisionCore::new(name))
+);
 
 impl OmniEntry for StatelessOracleVisionEntry {
-    fn name(&self) -> &str {
-        &self.0.name
-    }
-
-    fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
-        self.0.detect_static(frame)
-    }
-
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        self.0.reset(ctx)
-    }
-
-    fn supports_passive_stress(&self) -> bool {
-        false
-    }
+    impl_oracle_core_methods!();
 
     fn step_observe(
         &mut self,
@@ -492,9 +445,5 @@ impl OmniEntry for StatelessOracleVisionEntry {
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
         let _ = self.0.step_sim(action, "StatelessOracleVisionEntry", false)?;
         Ok(OmniStepOut::boxes_only(Vec::new(), 0.0))
-    }
-
-    fn fork(&self) -> Option<Box<dyn OmniEntry>> {
-        self.0.fork_core().map(|c| Box::new(Self(c)) as Box<dyn OmniEntry>)
     }
 }

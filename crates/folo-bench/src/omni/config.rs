@@ -6,17 +6,16 @@ use serde::{Deserialize, Serialize};
 use super::stress::validate_stress_condition;
 use super::{OmniBenchError, Result};
 use crate::world::MIN_WORLD_RESOLUTION;
-use crate::world::config::{validate_frame_budget_counts, validate_policy, validate_resolution};
+use crate::world::config::{
+    check_context_horizon_u32, is_false, validate_env_in, validate_frame_budget_counts, validate_policy,
+    validate_resolution,
+};
 
 /// Engine version of the 6-axis unified Vision-World benchmark suite.
 ///
 /// Included in [`folo_api::OmniEvalReport::engine_version`] and [`folo_api::OmniEvalReport::fingerprint`].
 /// Bump whenever episode generation, stress corruptions, or metric definitions change intentionally.
 pub const OMNI_BENCH_ENGINE_VERSION: u32 = 1;
-
-const fn is_false(b: &bool) -> bool {
-    !*b
-}
 
 /// Configuration for running [`crate::omni::evaluate_omni_entry`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -112,13 +111,8 @@ impl OmniBenchConfig {
                 "episodes, context_len, and horizon must each be at least 1".into(),
             ));
         }
-        let ctx_u32 = u32::try_from(self.context_len)
-            .map_err(|_| OmniBenchError::Config("context_len exceeds u32::MAX".into()))?;
-        let hor_u32 = u32::try_from(self.horizon)
-            .map_err(|_| OmniBenchError::Config("horizon exceeds u32::MAX".into()))?;
-        if (ctx_u32 - 1).checked_add(hor_u32).and_then(|s| s.checked_add(64)).is_none() {
-            return Err(OmniBenchError::Config("context_len + horizon overflows u32".into()));
-        }
+        check_context_horizon_u32(self.context_len, self.horizon, "horizon")
+            .map_err(OmniBenchError::Config)?;
         if self.forecast_horizons.contains(&0) {
             return Err(OmniBenchError::Config(
                 "forecast_horizons must contain only 1-based horizons (>= 1)".into(),
@@ -141,15 +135,8 @@ impl OmniBenchConfig {
 
     /// Returns the trimmed lower-case canonical environment name if supported by [`ALL_ENV_NAMES`].
     pub(crate) fn canonical_env_name(&self) -> Result<String> {
-        let canonical = self.env_name.trim().to_ascii_lowercase();
-        if !ALL_ENV_NAMES.contains(&canonical.as_str()) {
-            return Err(OmniBenchError::Config(format!(
-                "unknown omni benchmark environment {:?}; available: {}",
-                self.env_name,
-                ALL_ENV_NAMES.join(", ")
-            )));
-        }
-        Ok(canonical)
+        validate_env_in(&self.env_name, &ALL_ENV_NAMES, "omni benchmark environment")
+            .map_err(OmniBenchError::Config)
     }
 
     /// Returns sorted unique forecast horizons filtered to `1..=horizon`.

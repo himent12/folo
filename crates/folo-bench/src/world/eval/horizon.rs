@@ -1,6 +1,6 @@
 //! Ground-truth episode generation and Axis 1 / Axis 4 (horizon, reward, and done) scoring.
 
-use super::{GroundTruthEpisode, Targets};
+use super::{GroundTruthEpisode, OptionConsistency, Targets};
 use folo_data::Image;
 use folo_data::world::{DoneFlag, StepOut, l1, motion_delta_error, motion_delta_l1, mse, ssim};
 use rayon::prelude::*;
@@ -18,14 +18,12 @@ pub(crate) struct RewardDoneAccum {
     pub(crate) reward_sq_sum: f64,
     pub(crate) nonzero_reward_samples: u64,
     pub(crate) nonzero_reward_sign_hits: u64,
-    pub(crate) seen_reward_some: bool,
-    pub(crate) seen_reward_none: bool,
+    pub(crate) reward_cons: OptionConsistency,
     pub(crate) done_samples: u64,
     pub(crate) done_tp: u64,
     pub(crate) done_fp: u64,
     pub(crate) done_fn: u64,
-    pub(crate) seen_done_some: bool,
-    pub(crate) seen_done_none: bool,
+    pub(crate) done_cons: OptionConsistency,
 }
 
 impl RewardDoneAccum {
@@ -36,8 +34,8 @@ impl RewardDoneAccum {
         gt: &StepOut,
         gt_already_terminated: &mut bool,
     ) {
+        self.reward_cons.record(pred_reward.is_some());
         if let Some(pr) = pred_reward {
-            self.seen_reward_some = true;
             let err = pr as f64 - gt.reward as f64;
             self.reward_samples += 1;
             self.reward_abs_sum += err.abs();
@@ -48,23 +46,19 @@ impl RewardDoneAccum {
                     self.nonzero_reward_sign_hits += 1;
                 }
             }
-        } else {
-            self.seen_reward_none = true;
         }
         let gt_term = matches!(gt.done, DoneFlag::Terminated);
-        if let Some(pd) = pred_done {
-            self.seen_done_some = true;
-            if !*gt_already_terminated {
-                self.done_samples += 1;
-                match (gt_term, matches!(pd, DoneFlag::Terminated)) {
-                    (true, true) => self.done_tp += 1,
-                    (false, true) => self.done_fp += 1,
-                    (true, false) => self.done_fn += 1,
-                    (false, false) => {}
-                }
+        self.done_cons.record(pred_done.is_some());
+        if let Some(pd) = pred_done
+            && !*gt_already_terminated
+        {
+            self.done_samples += 1;
+            match (gt_term, matches!(pd, DoneFlag::Terminated)) {
+                (true, true) => self.done_tp += 1,
+                (false, true) => self.done_fp += 1,
+                (true, false) => self.done_fn += 1,
+                (false, false) => {}
             }
-        } else {
-            self.seen_done_none = true;
         }
         if gt_term {
             *gt_already_terminated = true;
@@ -72,13 +66,9 @@ impl RewardDoneAccum {
     }
 
     pub(crate) fn check_consistent(&self) -> std::result::Result<(), String> {
-        if self.seen_reward_some && self.seen_reward_none {
-            return Err("inconsistent reward head: entry must emit Some(reward) or None consistently".into());
-        }
-        if self.seen_done_some && self.seen_done_none {
-            return Err("inconsistent done head: entry must emit Some(done) or None consistently".into());
-        }
-        Ok(())
+        self.reward_cons
+            .check("inconsistent reward head: entry must emit Some(reward) or None consistently")?;
+        self.done_cons.check("inconsistent done head: entry must emit Some(done) or None consistently")
     }
 
     pub(crate) fn finalize(&self) -> Option<RewardDoneMetrics> {
@@ -220,8 +210,8 @@ pub(super) fn evaluate_horizon_episodes<E: WorldEntry + ?Sized>(
         horizon: HorizonMetrics::from_steps(steps),
         entity_counts,
         reward_done: rd.finalize(),
-        seen_reward_some: rd.seen_reward_some,
-        seen_done_some: rd.seen_done_some,
+        seen_reward_some: rd.reward_cons.seen_some,
+        seen_done_some: rd.done_cons.seen_some,
     })
 }
 

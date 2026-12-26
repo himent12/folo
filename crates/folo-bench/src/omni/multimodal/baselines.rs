@@ -18,22 +18,19 @@ pub struct OracleMultimodalEntry {
     name: String,
 }
 
-impl Default for OracleMultimodalEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+crate::impl_named_default!(
+    OracleMultimodalEntry,
+    "oracle-multimodal",
+    "Create an oracle contestant named `\"oracle-multimodal\"`.",
+    "Create an oracle contestant with a custom display name.",
+    |name| Self { name: name.into() }
+);
 
-impl OracleMultimodalEntry {
-    /// Create an oracle contestant named `"oracle-multimodal"`.
-    pub fn new() -> Self {
-        Self::named("oracle-multimodal")
-    }
-
-    /// Create an oracle contestant with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
-    }
+fn uniform_prediction(step_detections: Vec<Vec<Detection>>, num_futures: usize) -> MultimodalPrediction {
+    let branches = (0..num_futures)
+        .map(|_| MultimodalFutureBranch { step_detections: step_detections.clone(), step_frames: None })
+        .collect();
+    MultimodalPrediction { branches, weights: None }
 }
 
 impl MultimodalOmniEntry for OracleMultimodalEntry {
@@ -112,23 +109,13 @@ pub struct ModeAverageBaselineEntry {
     name: String,
 }
 
-impl Default for ModeAverageBaselineEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ModeAverageBaselineEntry {
-    /// Create a mode-averaging baseline named `"mode-average-baseline"`.
-    pub fn new() -> Self {
-        Self::named("mode-average-baseline")
-    }
-
-    /// Create a mode-averaging baseline with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
-    }
-}
+crate::impl_named_default!(
+    ModeAverageBaselineEntry,
+    "mode-average-baseline",
+    "Create a mode-averaging baseline named `\"mode-average-baseline\"`.",
+    "Create a mode-averaging baseline with a custom display name.",
+    |name| Self { name: name.into() }
+);
 
 impl MultimodalOmniEntry for ModeAverageBaselineEntry {
     fn name(&self) -> &str {
@@ -176,10 +163,7 @@ impl MultimodalOmniEntry for ModeAverageBaselineEntry {
             avg_steps.push(frame_boxes_to_detections(&step_boxes, prefix.resolution));
         }
 
-        let branches = (0..num_futures)
-            .map(|_| MultimodalFutureBranch { step_detections: avg_steps.clone(), step_frames: None })
-            .collect();
-        Ok(MultimodalPrediction { branches, weights: None })
+        Ok(uniform_prediction(avg_steps, num_futures))
     }
 }
 
@@ -189,23 +173,13 @@ pub struct CopyLastMultimodalEntry {
     name: String,
 }
 
-impl Default for CopyLastMultimodalEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CopyLastMultimodalEntry {
-    /// Create a copy-last baseline named `"copy-last-multimodal"`.
-    pub fn new() -> Self {
-        Self::named("copy-last-multimodal")
-    }
-
-    /// Create a copy-last baseline with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
-    }
-}
+crate::impl_named_default!(
+    CopyLastMultimodalEntry,
+    "copy-last-multimodal",
+    "Create a copy-last baseline named `\"copy-last-multimodal\"`.",
+    "Create a copy-last baseline with a custom display name.",
+    |name| Self { name: name.into() }
+);
 
 impl MultimodalOmniEntry for CopyLastMultimodalEntry {
     fn name(&self) -> &str {
@@ -220,10 +194,6 @@ impl MultimodalOmniEntry for CopyLastMultimodalEntry {
     ) -> Result<MultimodalPrediction> {
         let last_boxes = prefix.context_boxes.last().map(Vec::as_slice).unwrap_or(&[]);
         let last_dets = frame_boxes_to_detections(last_boxes, prefix.resolution);
-        let step_detections = vec![last_dets; prefix.horizon];
-        let branches = (0..num_futures)
-            .map(|_| MultimodalFutureBranch { step_detections: step_detections.clone(), step_frames: None })
-            .collect();
-        Ok(MultimodalPrediction { branches, weights: None })
+        Ok(uniform_prediction(vec![last_dets; prefix.horizon], num_futures))
     }
 }

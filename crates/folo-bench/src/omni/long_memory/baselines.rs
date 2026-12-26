@@ -7,6 +7,7 @@ use folo_vision::{ByteTracker, Detection, TrackConfig, TrackedDetection, Xyxy};
 use super::scene::{detect_arena_x_bounds, detect_visible_sprites, step_reflect_1d};
 use super::{LongMemoryEntry, OmniBenchError, Result};
 use crate::omni::OmniEntry;
+use crate::omni::eval::greedy_match_1to1;
 use crate::world::WorldRolloutContext;
 
 /// Stateless single-frame baseline: detects visible sprites accurately, emits empty during
@@ -17,23 +18,13 @@ pub struct StatelessMemoryBaseline {
     next_id: u64,
 }
 
-impl Default for StatelessMemoryBaseline {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StatelessMemoryBaseline {
-    /// Creates a stateless memory baseline named `"stateless-memory-baseline"`.
-    pub fn new() -> Self {
-        Self::named("stateless-memory-baseline")
-    }
-
-    /// Creates a stateless memory baseline with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self { name: name.into(), next_id: 1 }
-    }
-}
+crate::impl_named_default!(
+    StatelessMemoryBaseline,
+    "stateless-memory-baseline",
+    "Creates a stateless memory baseline named `\"stateless-memory-baseline\"`.",
+    "Creates a stateless memory baseline with a custom display name.",
+    |name| Self { name: name.into(), next_id: 1 }
+);
 
 impl LongMemoryEntry for StatelessMemoryBaseline {
     fn name(&self) -> &str {
@@ -116,27 +107,26 @@ impl Slots {
         pairs.sort_unstable_by(|a, b| {
             a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
         });
-        let mut matched = vec![false; self.tracks.len()];
-        let mut used = vec![false; dets.len()];
-        for (_, i, j, previous_x) in pairs {
-            if matched[i] || used[j] {
-                continue;
-            }
-            matched[i] = true;
-            used[j] = true;
-            let slot = &mut self.tracks[i];
-            let d = dets[j];
-            if arena.is_some() && slot.missed == 0 {
-                let dx = d.bbox.x1 - previous_x;
-                if dx != 0.0 {
-                    slot.vx = dx;
+        let (matched, used) = greedy_match_1to1(
+            self.tracks.len(),
+            dets.len(),
+            &pairs,
+            |&(_, i, j, _)| (i, j),
+            |&(_, i, j, prev_x)| {
+                let slot = &mut self.tracks[i];
+                let d = dets[j];
+                if arena.is_some() && slot.missed == 0 {
+                    let dx = d.bbox.x1 - prev_x;
+                    if dx != 0.0 {
+                        slot.vx = dx;
+                    }
                 }
-            }
-            slot.track.bbox = d.bbox;
-            slot.track.score = d.score;
-            slot.track.hits = slot.track.hits.saturating_add(1);
-            slot.missed = 0;
-        }
+                slot.track.bbox = d.bbox;
+                slot.track.score = d.score;
+                slot.track.hits = slot.track.hits.saturating_add(1);
+                slot.missed = 0;
+            },
+        );
         for (slot, hit) in self.tracks.iter_mut().zip(matched) {
             if !hit {
                 slot.missed = slot.missed.saturating_add(1);
@@ -313,9 +303,9 @@ impl<E: OmniEntry> OmniEntryLongMemoryAdapter<E> {
         base_ctx: WorldRolloutContext,
         track_config: TrackConfig,
     ) -> Result<Self> {
-        let tracker = ByteTracker::new(track_config)
-            .map_err(|e| OmniBenchError::Config(format!("invalid TrackConfig: {e}")))?;
-        Ok(Self { entry, tracker, temporal_ctx: Some(base_ctx) })
+        let mut this = Self::with_track_config(entry, track_config)?;
+        this.temporal_ctx = Some(base_ctx);
+        Ok(this)
     }
 
     /// Shared reference to the inner [`OmniEntry`].

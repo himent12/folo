@@ -27,11 +27,13 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::entries::frame_boxes_to_truths;
-use super::eval::{box_iou_f64, sanitize_detections, validate_latency, validate_step_out};
+use super::eval::{
+    bbox_cmp, box_iou_f64, eval_map50, sanitize_detections, score_static_frames, validate_step_out,
+};
 use super::{OmniBenchError, OmniEntry, Result};
 use crate::world::WorldRolloutContext;
-use crate::world::eval::env_domain_tag;
-use crate::world::report::{Digest128, clean_f64};
+use crate::world::eval::{OptionConsistency, env_domain_tag};
+use crate::world::report::{Digest128, all_finite, all_opt_finite, clean_f64, mean_f64, mean_opt_f64};
 
 pub use entries::{ProceduralCopyLastEntry, ProceduralOracleOmniEntry};
 use venues::transform_venue_observation;
@@ -72,11 +74,13 @@ pub struct OmniVenueMetrics {
 
 impl OmniVenueMetrics {
     fn is_finite(&self) -> bool {
-        [self.clean_map50, self.clean_map50_95, self.forecast_h1_map50, self.ssim_1, self.entity_iou_f1]
-            .into_iter()
-            .all(f64::is_finite)
-            && self.psnr_1.is_none_or(f64::is_finite)
-            && self.entity_centroid_err.is_none_or(f64::is_finite)
+        all_finite(&[
+            self.clean_map50,
+            self.clean_map50_95,
+            self.forecast_h1_map50,
+            self.ssim_1,
+            self.entity_iou_f1,
+        ]) && all_opt_finite(&[self.psnr_1, self.entity_centroid_err])
     }
 }
 
@@ -270,10 +274,7 @@ impl BoxTrackAccum {
             b.score
                 .total_cmp(&a.score)
                 .then_with(|| a.class.cmp(&b.class))
-                .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
-                .then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1))
-                .then_with(|| a.bbox.x2.total_cmp(&b.bbox.x2))
-                .then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2))
+                .then_with(|| bbox_cmp(&a.bbox, &b.bbox))
         });
 
         let mut matched = vec![false; truths.len()];
@@ -329,7 +330,7 @@ fn evaluate_venue<E: OmniEntry + ?Sized>(
 
     let mut forecast_h1_eval = Evaluator::new(num_classes);
     let mut track = BoxTrackAccum::default();
-    let (mut seen_frame_some, mut seen_frame_none) = (false, false);
+    let mut frame_cons = OptionConsistency::default();
     let mut h1_pairs: Vec<(Image, Image)> = Vec::with_capacity(episodes.len());
 
     for ep in &episodes {
@@ -339,17 +340,10 @@ fn evaluate_venue<E: OmniEntry + ?Sized>(
         {
             let out = entry.step_rollout(action)?;
             validate_step_out("step_rollout", &out, resolution)?;
-            if out.frame.is_some() {
-                seen_frame_some = true;
-            } else {
-                seen_frame_none = true;
-            }
-            if seen_frame_some && seen_frame_none {
-                return Err(OmniBenchError::Entry(
-                    "inconsistent frame output: step_rollout must emit Some(frame) or None consistently"
-                        .into(),
-                ));
-            }
+            frame_cons.record(out.frame.is_some());
+            frame_cons
+                .check("inconsistent frame output: step_rollout must emit Some(frame) or None consistently")
+                .map_err(OmniBenchError::Entry)?;
             let preds = sanitize_detections(&out.anticipated_detections, num_classes, resolution);
             let truths = frame_boxes_to_truths(gt_boxes, resolution);
             if h == 0 {
@@ -362,15 +356,12 @@ fn evaluate_venue<E: OmniEntry + ?Sized>(
         }
     }
 
-    let (psnr_1, ssim_1) = if seen_frame_some && !h1_pairs.is_empty() {
+    let (psnr_1, ssim_1) = if frame_cons.seen_some && !h1_pairs.is_empty() {
         let per_ep: Vec<(f64, f64)> = h1_pairs
             .par_iter()
             .map(|(pred_frame, gt_frame)| super::eval::frame_quality(pred_frame, gt_frame))
             .collect::<Result<Vec<_>>>()?;
-        let n = per_ep.len() as f64;
-        let p_sum: f64 = per_ep.iter().map(|(p, _)| *p).sum();
-        let s_sum: f64 = per_ep.iter().map(|(_, s)| *s).sum();
-        (Some(clean_f64(p_sum / n)), clean_f64(s_sum / n))
+        (Some(mean_f64(&per_ep, |&(p, _)| p)), mean_f64(&per_ep, |&(_, s)| s))
     } else {
         (None, 0.0)
     };
@@ -381,27 +372,19 @@ fn evaluate_venue<E: OmniEntry + ?Sized>(
             .ctx
             .context_frames
             .iter()
-            .zip(&ep.context_boxes)
-            .chain(ep.step_frames.iter().zip(&ep.step_boxes));
-        for (frame, boxes) in frames {
-            let (dets, ms) = entry.detect_static(frame)?;
-            validate_latency("detect_static", ms)?;
-            clean_eval.add_image(
-                &sanitize_detections(&dets, num_classes, resolution),
-                &frame_boxes_to_truths(boxes, resolution),
-            );
-        }
+            .zip(ep.context_boxes.iter().map(Vec::as_slice))
+            .chain(ep.step_frames.iter().zip(ep.step_boxes.iter().map(Vec::as_slice)));
+        score_static_frames(entry, frames, num_classes, resolution, &mut clean_eval)?;
     }
 
     let clean_rep = clean_eval.compute();
-    let forecast_rep = forecast_h1_eval.compute();
     let (entity_iou_f1, entity_centroid_err) = track.finalize();
 
     Ok(OmniVenueMetrics {
         venue_name: venue.venue_name.clone(),
         clean_map50: clean_f64(clean_rep.map50 as f64),
         clean_map50_95: clean_f64(clean_rep.map50_95 as f64),
-        forecast_h1_map50: clean_f64(forecast_rep.map50 as f64),
+        forecast_h1_map50: eval_map50(&forecast_h1_eval),
         psnr_1,
         ssim_1,
         entity_iou_f1,
@@ -410,26 +393,20 @@ fn evaluate_venue<E: OmniEntry + ?Sized>(
 }
 
 fn mean_unseen_metrics(venues: &[OmniVenueMetrics]) -> OmniVenueMetrics {
-    let n = venues.len().max(1) as f64;
-    let avg = |f: fn(&OmniVenueMetrics) -> f64| clean_f64(venues.iter().map(f).sum::<f64>() / n);
-    let avg_opt = |f: fn(&OmniVenueMetrics) -> Option<f64>| -> Option<f64> {
-        let (sum, count) = venues.iter().filter_map(f).fold((0.0, 0u64), |(s, c), v| (s + v, c + 1));
-        (count > 0).then(|| clean_f64(sum / count as f64))
-    };
     OmniVenueMetrics {
         venue_name: "unseen_mean".into(),
-        clean_map50: avg(|v| v.clean_map50),
-        clean_map50_95: avg(|v| v.clean_map50_95),
-        forecast_h1_map50: avg(|v| v.forecast_h1_map50),
-        psnr_1: avg_opt(|v| v.psnr_1),
-        ssim_1: avg(|v| v.ssim_1),
-        entity_iou_f1: avg(|v| v.entity_iou_f1),
-        entity_centroid_err: avg_opt(|v| v.entity_centroid_err),
+        clean_map50: mean_f64(venues, |v| v.clean_map50),
+        clean_map50_95: mean_f64(venues, |v| v.clean_map50_95),
+        forecast_h1_map50: mean_f64(venues, |v| v.forecast_h1_map50),
+        psnr_1: mean_opt_f64(venues, |v| v.psnr_1),
+        ssim_1: mean_f64(venues, |v| v.ssim_1),
+        entity_iou_f1: mean_f64(venues, |v| v.entity_iou_f1),
+        entity_centroid_err: mean_opt_f64(venues, |v| v.entity_centroid_err),
     }
 }
 
 fn hash_venue_spec(h: &mut Digest128, v: &OmniVenueSpec) {
-    use folo_data::world::ProceduralActionBinding;
+    use folo_data::world::ProceduralActionBinding as B;
     let s = &v.env_spec;
     h.write_str(&v.venue_name);
     h.write_str(&s.name);
@@ -440,132 +417,79 @@ fn hash_venue_spec(h: &mut Digest128, v: &OmniVenueSpec) {
     match &s.action_space {
         ActionSpace::Discrete { names } => {
             h.write_u8(0);
-            h.write_u64(names.len() as u64);
-            for name in names {
-                h.write_str(name);
-            }
+            h.write_strs(names);
         }
         ActionSpace::Continuous { dim, low, high, names } => {
             h.write_u8(1);
             h.write_u64(*dim as u64);
-            for &x in low {
-                h.write_f32(x);
-            }
-            for &x in high {
-                h.write_f32(x);
-            }
-            h.write_u64(names.len() as u64);
-            for name in names {
-                h.write_str(name);
-            }
+            h.write_f32s(low);
+            h.write_f32s(high);
+            h.write_strs(names);
         }
     }
-    h.write_u64(s.action_bindings.len() as u64);
-    for b in &s.action_bindings {
-        match *b {
-            ProceduralActionBinding::Noop => h.write_u8(0),
-            ProceduralActionBinding::Move { dx, dy } => {
-                h.write_u8(1);
-                h.write_f32(dx);
-                h.write_f32(dy);
-            }
-            ProceduralActionBinding::Thrust { accel } => {
-                h.write_u8(2);
-                h.write_f32(accel);
-            }
-            ProceduralActionBinding::Turn { radians } => {
-                h.write_u8(3);
-                h.write_f32(radians);
-            }
-            ProceduralActionBinding::Dash { speed_mult } => {
-                h.write_u8(4);
-                h.write_f32(speed_mult);
-            }
-            ProceduralActionBinding::Fire { speed } => {
-                h.write_u8(5);
-                h.write_f32(speed);
-            }
+    h.write_list(&s.action_bindings, |h, b| match *b {
+        B::Noop => h.write_u8(0),
+        B::Move { dx, dy } => {
+            h.write_u8(1);
+            h.write_f32s(&[dx, dy]);
         }
-    }
-    h.write_u8(s.continuous_mode as u8);
-    h.write_u8(s.theme.style as u8);
+        B::Thrust { accel } => {
+            h.write_u8(2);
+            h.write_f32(accel);
+        }
+        B::Turn { radians } => {
+            h.write_u8(3);
+            h.write_f32(radians);
+        }
+        B::Dash { speed_mult } => {
+            h.write_u8(4);
+            h.write_f32(speed_mult);
+        }
+        B::Fire { speed } => {
+            h.write_u8(5);
+            h.write_f32(speed);
+        }
+    });
+    h.write_u8s(&[s.continuous_mode as u8, s.theme.style as u8]);
     for rgb in [s.theme.background, s.theme.accent, s.theme.wall_color] {
-        for c in rgb {
-            h.write_u8(c);
-        }
+        h.write_u8s(&rgb);
     }
     h.write_str(&s.player.class_name);
     h.write_u8(s.player.shape as u8);
-    for c in s.player.color {
-        h.write_u8(c);
-    }
-    h.write_f32(s.player.radius);
-    h.write_f32(s.player.speed);
-    h.write_f32(s.player.start_pos[0]);
-    h.write_f32(s.player.start_pos[1]);
+    h.write_u8s(&s.player.color);
+    h.write_f32s(&[s.player.radius, s.player.speed, s.player.start_pos[0], s.player.start_pos[1]]);
     h.write_u32(s.player.hp);
-    h.write_u64(s.walls.len() as u64);
-    for w in &s.walls {
-        for f in [w.x, w.y, w.w, w.h] {
-            h.write_f32(f);
-        }
-        h.write_u8(u8::from(w.solid));
-        h.write_u8(u8::from(w.deadly));
-    }
-    let classes = s.class_names();
-    h.write_u64(classes.len() as u64);
-    for c in &classes {
-        h.write_str(c);
-    }
-    h.write_u64(s.entities.len() as u64);
-    for e in &s.entities {
+    h.write_list(&s.walls, |h, w| {
+        h.write_f32s(&[w.x, w.y, w.w, w.h]);
+        h.write_u8s(&[u8::from(w.solid), u8::from(w.deadly)]);
+    });
+    h.write_strs(&s.class_names());
+    h.write_list(&s.entities, |h, e| {
         h.write_str(&e.class_name);
-        h.write_u8(e.role as u8);
-        h.write_u8(e.shape as u8);
-        for c in e.color {
-            h.write_u8(c);
-        }
+        h.write_u8s(&[e.role as u8, e.shape as u8]);
+        h.write_u8s(&e.color);
         h.write_f32(e.radius);
         h.write_u32(e.count);
-        h.write_u8(u8::from(e.respawn));
-        h.write_u8(e.motion as u8);
+        h.write_u8s(&[u8::from(e.respawn), e.motion as u8]);
         h.write_f32(e.speed);
         h.write_u8(e.spawn_region as u8);
-    }
+    });
     let r = &s.rules;
     h.write_f32(r.step_reward);
-    h.write_u8(u8::from(r.approach_class.is_some()));
-    if let Some(ref c) = r.approach_class {
-        h.write_str(c);
-    }
+    h.write_opt_str(r.approach_class.as_deref());
     h.write_f32(r.approach_weight);
-    h.write_u8(u8::from(r.avoid_class.is_some()));
-    if let Some(ref c) = r.avoid_class {
-        h.write_str(c);
-    }
-    h.write_f32(r.avoid_min_dist);
-    h.write_f32(r.avoid_penalty);
-    h.write_u8(u8::from(r.align_class.is_some()));
-    if let Some(ref c) = r.align_class {
-        h.write_str(c);
-    }
-    h.write_u8(u8::from(r.align_axis.is_some()));
-    if let Some(ref c) = r.align_axis {
-        h.write_str(c);
-    }
+    h.write_opt_str(r.avoid_class.as_deref());
+    h.write_f32s(&[r.avoid_min_dist, r.avoid_penalty]);
+    h.write_opt_str(r.align_class.as_deref());
+    h.write_opt_str(r.align_axis.as_deref());
     h.write_f32(r.align_weight);
-    h.write_u64(r.contacts.len() as u64);
-    for ct in &r.contacts {
+    h.write_list(&r.contacts, |h, ct| {
         h.write_str(&ct.with_class);
         h.write_f32(ct.reward);
         h.write_u8(ct.effect as u8);
-    }
-    h.write_u8(u8::from(r.goal_score.is_some()));
-    if let Some(g) = r.goal_score {
-        h.write_f32(g);
-    }
-    h.write_f32(v.lighting.exposure_gain);
-    h.write_f32(v.lighting.color_temp);
+    });
+    h.write_opt_f32(r.goal_score);
+    h.write_f32s(&[v.lighting.exposure_gain, v.lighting.color_temp]);
     match v.camera {
         CameraShift::None => h.write_u8(0),
         CameraShift::ZoomCrop { zoom } => {
@@ -592,16 +516,10 @@ fn compute_generalization_fingerprint(
     h.write_u32(report.engine_version);
     h.write_u64s(&[cfg.episodes_per_venue as u64, cfg.context_len as u64, cfg.horizon as u64, cfg.seed]);
     hash_venue_spec(&mut h, &cfg.in_domain);
-    h.write_u64(cfg.unseen_venues.len() as u64);
-    for v in &cfg.unseen_venues {
-        hash_venue_spec(&mut h, v);
-    }
+    h.write_list(&cfg.unseen_venues, hash_venue_spec);
     h.write_str(&report.entry_name);
     hash_venue_metrics(&mut h, &report.in_domain);
-    h.write_u64(report.unseen_venues.len() as u64);
-    for m in &report.unseen_venues {
-        hash_venue_metrics(&mut h, m);
-    }
+    h.write_list(&report.unseen_venues, hash_venue_metrics);
     hash_venue_metrics(&mut h, &report.unseen_mean);
     h.write_f64(report.generalization_gap_map50);
     h.write_opt_f64(report.generalization_gap_psnr);

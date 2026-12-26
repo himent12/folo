@@ -148,9 +148,13 @@ impl Tracking {
     fn prime(
         &mut self,
         ctx: &WorldRolloutContext,
-        last: &Image,
+        label: &str,
         mut detect: impl FnMut(&Image) -> Result<(Vec<Detection>, f64)>,
     ) -> Result<()> {
+        let last = ctx
+            .context_frames
+            .last()
+            .ok_or_else(|| OmniBenchError::Entry(format!("{label}::reset received empty context_frames")))?;
         self.resolution = [last.width, last.height];
         self.tracker.reset();
         self.rollout_step = 0;
@@ -177,6 +181,11 @@ impl Tracking {
             self.coast_max_age,
             [frame.width, frame.height],
         )
+    }
+
+    fn set_track_config(&mut self, track_cfg: TrackConfig) -> Result<()> {
+        self.tracker = ByteTracker::new(track_cfg).map_err(|e| OmniBenchError::Config(e.to_string()))?;
+        Ok(())
     }
 
     fn forecast(&mut self) -> OmniStepOut {
@@ -212,8 +221,7 @@ impl<D: StaticFrameDetector + 'static> DetectorTrackerOmniEntry<D> {
 
     /// Override the underlying [`TrackConfig`].
     pub fn with_track_config(mut self, track_cfg: TrackConfig) -> Result<Self> {
-        self.tracking.tracker =
-            ByteTracker::new(track_cfg).map_err(|e| OmniBenchError::Config(e.to_string()))?;
+        self.tracking.set_track_config(track_cfg)?;
         Ok(self)
     }
 
@@ -239,10 +247,7 @@ impl<D: StaticFrameDetector + 'static> OmniEntry for DetectorTrackerOmniEntry<D>
     }
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        let last = ctx.context_frames.last().ok_or_else(|| {
-            OmniBenchError::Entry("DetectorTrackerOmniEntry::reset received empty context_frames".into())
-        })?;
-        self.tracking.prime(ctx, last, |frame| self.detector.detect(frame))
+        self.tracking.prime(ctx, "DetectorTrackerOmniEntry", |frame| self.detector.detect(frame))
     }
 
     fn step_observe(
@@ -279,27 +284,18 @@ pub struct OracleDetectorTrackerEntry {
     tracking: Tracking,
 }
 
-impl Default for OracleDetectorTrackerEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+crate::impl_named_default!(
+    OracleDetectorTrackerEntry,
+    "oracle-detector-tracker",
+    "Creates an oracle detector+tracker entry named `\"oracle-detector-tracker\"`.",
+    "Creates an oracle detector+tracker entry with a custom display name.",
+    |name| Self { core: OracleVisionCore::new(name), tracking: Tracking::new() }
+);
 
 impl OracleDetectorTrackerEntry {
-    /// Creates an oracle detector+tracker entry named `"oracle-detector-tracker"`.
-    pub fn new() -> Self {
-        Self::named("oracle-detector-tracker")
-    }
-
-    /// Creates an oracle detector+tracker entry with a custom display name.
-    pub fn named(name: impl Into<String>) -> Self {
-        Self { core: OracleVisionCore::new(name), tracking: Tracking::new() }
-    }
-
     /// Override the underlying [`TrackConfig`].
     pub fn with_track_config(mut self, track_cfg: TrackConfig) -> Result<Self> {
-        self.tracking.tracker =
-            ByteTracker::new(track_cfg).map_err(|e| OmniBenchError::Config(e.to_string()))?;
+        self.tracking.set_track_config(track_cfg)?;
         Ok(self)
     }
 
@@ -320,11 +316,13 @@ impl OmniEntry for OracleDetectorTrackerEntry {
     }
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        let last = ctx.context_frames.last().ok_or_else(|| {
-            OmniBenchError::Entry("OracleDetectorTrackerEntry::reset received empty context_frames".into())
-        })?;
+        if ctx.context_frames.is_empty() {
+            return Err(OmniBenchError::Entry(
+                "OracleDetectorTrackerEntry::reset received empty context_frames".into(),
+            ));
+        }
         self.core.reset(ctx)?;
-        self.tracking.prime(ctx, last, |frame| self.core.detect_static(frame))
+        self.tracking.prime(ctx, "OracleDetectorTrackerEntry", |frame| self.core.detect_static(frame))
     }
 
     fn step_observe(
@@ -392,6 +390,6 @@ pub(super) fn clamp_tracked(
     })
 }
 
-fn as_detection(t: TrackedDetection) -> Detection {
+pub(super) fn as_detection(t: TrackedDetection) -> Detection {
     Detection { bbox: t.bbox, score: t.score, class: t.class_id }
 }
