@@ -680,7 +680,7 @@ pub(crate) fn wgsl_packed_f16_word_main(wg: u32, total_expr: &str, eval_fn: &str
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
          \x20       @builtin(local_invocation_index) lid: u32) {{\n\
          \x20   let total = {total_expr}; let i = linear_id(wid, nwg, lid, {wg}u);\n\
-         \x20   if (i >= ((total + 1u) >> 1u)) {{ return; }}\n\
+         \x20   if (i >= ((total >> 1u) + (total & 1u))) {{ return; }}\n\
          \x20   let j = 2u * i; var word = {eval_fn}(j);\n\
          \x20   if (j + 1u < total) {{ word |= {eval_fn}(j + 1u) << 16u; }}\n\
          \x20   Y[i] = word;\n}}\n"

@@ -342,13 +342,10 @@ fn run_dw_group(
             },
         );
     }
-    let (name, j_max) = if has_norm {
-        ("muon_dw_lmo_norm", MANY.min((bindings - 1) / 4).max(1))
-    } else {
-        ("muon_dw_lmo_caut", MANY.min((bindings - 1) / 3).max(1))
-    };
+    let (name, per_mat) = if has_norm { ("muon_dw_lmo_norm", 4) } else { ("muon_dw_lmo_caut", 3) };
+    let j_max = MANY.min((bindings - 1) / per_mat).max(1);
     let beta2 = s.normuon_beta2.unwrap_or(0.0);
-    let mut bufs = Vec::new();
+    let mut bufs = Vec::with_capacity(items.len().min(j_max) * per_mat + 1);
     for (ci, chunk) in items.chunks(j_max).enumerate() {
         let sp = Spec::new().u32("J", chunk.len() as u32).bool("NESTEROV", s.nesterov);
         let k = ctx.kernel(

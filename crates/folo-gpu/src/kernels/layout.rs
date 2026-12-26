@@ -87,15 +87,43 @@ static COPY_ROWS: KernelDef = KernelDef::generated("copy_rows", RW, |spec| {
 /// neighbouring contiguous dims merged.
 pub fn coalesce_permute(shape: &[usize], perm: &[usize]) -> Result<(Vec<usize>, Vec<usize>)> {
     let r = shape.len();
-    let mut seen = vec![false; r];
+    let (mut seen_arr, mut seen_vec) = ([false; MAX_RANK], Vec::new());
+    let seen = if r <= MAX_RANK {
+        &mut seen_arr[..r]
+    } else {
+        seen_vec.resize(r, false);
+        &mut seen_vec[..]
+    };
     if perm.len() != r || perm.iter().any(|&p| p >= r || std::mem::replace(&mut seen[p], true)) {
         return Err(shape_err(format!("{perm:?} is not a permutation of {r} dims")));
     }
-    let dense = super::strided::Strided::dense(shape);
-    let pdims: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
-    let pst: Vec<usize> = perm.iter().map(|&p| dense.strides[p]).collect();
-    let (dims, mut st) = super::strided::coalesce(&pdims, &[&pst]);
-    Ok((dims, st.pop().unwrap()))
+    let (mut st_arr, mut st_vec) = ([1usize; MAX_RANK], Vec::new());
+    let strides = if r <= MAX_RANK {
+        &mut st_arr[..r]
+    } else {
+        st_vec.resize(r, 1);
+        &mut st_vec[..]
+    };
+    for i in (0..r.saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1] * shape[i + 1];
+    }
+    let (mut dims, mut st) = (Vec::with_capacity(r), Vec::with_capacity(r));
+    for &p in perm {
+        let (d, s) = (shape[p], strides[p]);
+        if d == 1 {
+            continue;
+        }
+        if let (Some(ld), Some(ls)) = (dims.last_mut(), st.last_mut())
+            && *ls == s * d
+        {
+            *ld *= d;
+            *ls = s;
+            continue;
+        }
+        dims.push(d);
+        st.push(s);
+    }
+    Ok((dims, st))
 }
 
 /// `y = x.permute(perm)` materialised densely, for a dense `x` of `shape`.
@@ -297,6 +325,10 @@ mod tests {
             (vec![2, 20, 3], vec![60, 1, 20])
         );
         assert_eq!(coalesce_permute(&[2, 3, 4], &[0, 1, 2]).unwrap(), (vec![24], vec![1]));
+        assert_eq!(
+            coalesce_permute(&[1, 2, 1, 3, 1, 4, 1, 5, 1, 1], &[0, 2, 4, 6, 8, 9, 1, 5, 7, 3]).unwrap(),
+            (vec![2, 20, 3], vec![60, 1, 20])
+        );
         assert!(coalesce_permute(&[2, 3], &[0, 0]).is_err());
     }
 }
