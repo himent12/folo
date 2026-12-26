@@ -16,6 +16,7 @@ import DatasetImage from '$lib/detect/DatasetImage';
 import { count, num } from '$lib/format';
 import Button from '$lib/ui/Button';
 import DialogStatusRegion from '$lib/ui/DialogStatus';
+import ErrorState from '$lib/ui/ErrorState';
 import { DialogStatus } from '$lib/ui/feedback';
 import { rememberFocus } from '$lib/ui/focus';
 import Kbd from '$lib/ui/Kbd';
@@ -155,6 +156,9 @@ export default function Inspector(props: {
   const idx = computed(() => { const i = id.get(); return i ? props.pager.indexOf(i) : -1; });
   const img = computed(() => (idx.get() >= 0 ? props.pager.get(idx.get()) : undefined));
   const total = computed(() => props.pager.total ?? 0);
+  const attempt = signal(0), lookupError = signal<unknown>(null);
+  const failed = computed(() => !img.get() && lookupError.get() !== null);
+  const retry = () => { dialog.focus(); attempt.set((n) => n + 1); };
   const clearPendingStep = () => { pendingIdx = null; stepToken++; };
 
   effect(() => {
@@ -174,11 +178,21 @@ export default function Inspector(props: {
   });
   effect(() => { void id.get(); status.clear(); });
   effect(() => {
-    const want = id.get(), changed = props.pager.revision > 0 && props.pager.refreshed >= 0;
-    if (!want || (!changed && untrack(() => props.pager.indexOf(want)) >= 0)) return;
-    let live = true;
-    void props.pager.find(want).then((i) => live && i < 0 && props.onmissing(want), () => {});
-    return () => { live = false; };
+    const want = id.get(), pager = props.pager;
+    void attempt.get();
+    lookupError.set(null);
+    if (!want) return;
+    if (pager.revision > 0) void pager.refreshed;
+    else if (untrack(() => pager.indexOf(want)) >= 0) return;
+    const ctrl = new AbortController();
+    // Reading the first page sets the total. Tracking that write would launch a second scan.
+    void untrack(() => pager.find(want, ctrl.signal)).then(
+      (i) => { if (!ctrl.signal.aborted && dialog.open && i < 0) props.onmissing(want); },
+      (error: unknown) => {
+        if (!ctrl.signal.aborted && dialog.open) lookupError.set(error ?? new Error('Could not read the image list.'));
+      },
+    );
+    return () => ctrl.abort();
   });
   effect(() => {
     const at = idx.get();
@@ -318,7 +332,7 @@ export default function Inspector(props: {
     tx.set(x.peek() + d[0] * Math.max(24, vw.peek() / 10)); ty.set(y.peek() + d[1] * Math.max(24, vh.peek() / 10));
   };
   const onkeydown = (e: KeyboardEvent) => {
-    if (e.metaKey || e.ctrlKey || e.altKey || (e.shiftKey && e.key in PAN)) return;
+    if (failed.peek() || e.metaKey || e.ctrlKey || e.altKey || (e.shiftKey && e.key in PAN)) return;
     const k = e.key;
     if (k === 'j' || k === 'J' || k === 'ArrowRight') void step(1);
     else if (k === 'k' || k === 'K' || k === 'ArrowLeft') void step(-1);
@@ -362,22 +376,28 @@ export default function Inspector(props: {
         <div class="title">
           {img.get() ? (
             <><span class="file mono truncate" title={im().file}>{stem(im().file)}</span><span class="split" title="Split">{im().split}<span class="split-word"> split</span></span></>
-          ) : <span class="file faint">Loading…</span>}
+          ) : <span class="file faint">{failed.get() ? 'Image' : 'Loading…'}</span>}
           {idx.get() >= 0 ? <span class="pos num" aria-label={`Image ${num(idx.get() + 1)} of ${num(total.get())}`}>{num(idx.get() + 1)} <i>of</i> {num(total.get())}</span> : null}
         </div>
         <div class="tools">
-          <div class="head-zoom">{zoomAndBoxes()}</div>
-          <span class="sep head-zoom" aria-hidden="true"></span>
-          <div class="group" role="group" aria-label="Navigate">
-            {toolBtn('Previous', 'K', ChevronLeft, 'Previous image', () => void step(-1), () => idx.get() <= 0)}
-            {toolBtn('Next', 'J', ChevronRight, 'Next image', () => void step(1), () => idx.get() < 0 || idx.get() >= total.get() - 1)}
-          </div>
-          <span class="sep" aria-hidden="true"></span>
+          {failed.get() ? null : (
+            <>
+              <div class="head-zoom">{zoomAndBoxes()}</div>
+              <span class="sep head-zoom" aria-hidden="true"></span>
+              <div class="group" role="group" aria-label="Navigate">
+                {toolBtn('Previous', 'K', ChevronLeft, 'Previous image', () => void step(-1), () => idx.get() <= 0)}
+                {toolBtn('Next', 'J', ChevronRight, 'Next image', () => void step(1), () => idx.get() < 0 || idx.get() >= total.get() - 1)}
+              </div>
+              <span class="sep" aria-hidden="true"></span>
+            </>
+          )}
           {toolBtn('Close', 'Escape', X, 'Close', () => dialog.close())}
         </div>
       </header>
 
-      <div class="body">
+      {failed.get() ? (
+        <div class="failure"><ErrorState error={lookupError.get()} title="Could not load this image" retry={retry} /></div>
+      ) : <div class="body">
         <div
           class="viewport" class:zoomed={z.get() > 1} class:dragging={dragging.get()} ref={viewport} bind:clientWidth={vw} bind:clientHeight={vh}
           role="group" aria-roledescription="image viewer" tabindex={0} aria-describedby="insp-keys"
@@ -406,7 +426,7 @@ export default function Inspector(props: {
           <p class="touch-hint">Pinch to zoom · drag to pan · double-tap to zoom in</p>
         </div>
         <InspectorRail img={img.get()} classes={props.classes} only={props.only} bind:hovered={hovered} selected={selected.get()} pick={pick} status={status} />
-      </div>
+      </div>}
       <p class="sr-only" role="status" aria-live="polite" data-inspector-status>{statusNote.get()}</p>
     </dialog>
   );
@@ -434,6 +454,7 @@ css`
   .zoom { min-width: 48px; height: var(--control-sm); padding: 0 6px; border-radius: var(--radius-sm); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .zoom:hover, .copy:hover { background: var(--bg-hover); color: var(--text-primary); }
   .body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) var(--rail); }
+  .failure { flex: 1; display: grid; place-items: center; overflow: auto; overflow-wrap: anywhere; }
   .viewport { position: relative; overflow: hidden; background: var(--bg-inset); touch-action: none; cursor: zoom-in; }
   :global([data-theme='light']) .viewport { background: color-mix(in srgb, var(--text-primary) 96%, var(--bg-inset)); }
   .viewport:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
