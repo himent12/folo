@@ -1,11 +1,9 @@
 //! The New benchmark form, and the source picker it shares with the New loop form.
 
-use std::rc::Rc;
-
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 
 use super::{field, form_body, form_row, hwrap, panel_sub, sm, vstack, with_form_error};
-use crate::app::{FoloApp, SYNTH_CLASSES, act};
+use crate::app::{FoloApp, SYNTH_CLASSES};
 use crate::bench::{
     BENCH_GEN_IMGSZ, BENCH_SPLITS, BenchForm, BenchSourceKind, SourceChoice, SourceId, SourcePick,
     validate_generated_bench,
@@ -46,18 +44,16 @@ impl FoloApp {
                 (s.name().to_string().into(), Some(meta.into()))
             })
             .collect();
-        self.select(
+        self.kit(w, cx).select(
             key,
             label,
             options,
             choice.index().unwrap_or(sources.len()),
-            w,
-            cx,
-            Rc::new(move |this, i, _, cx| {
+            move |this, i, cx| {
                 if let Some(id) = ids.get(i) {
                     pick(this, id.clone(), cx);
                 }
-            }),
+            },
         )
     }
 
@@ -73,7 +69,7 @@ impl FoloApp {
 
         let name_text = name_input.read(cx).text().to_string();
         let name_bad = name_text.trim().is_empty() || name_text.trim().chars().count() > 100;
-        let mut u = self.bui(t, w, cx);
+        let mut u = self.kit(w, cx);
         let name = u.text_field(&t, name_input, 260., name_bad, true);
         let kind_ctl = generated_on.then(|| {
             u.seg(
@@ -108,15 +104,9 @@ impl FoloApp {
                     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                     let off: Vec<Option<SharedString>> =
                         counts.iter().map(|n| (*n == 0).then(|| "No images in this split".into())).collect();
-                    u.app.segmented_with(
-                        "bench-new-split",
-                        &refs,
-                        split,
-                        &off,
-                        u.w,
-                        u.cx,
-                        Rc::new(|this, i, _, cx| this.pick_bench_source(None, Some(i), cx)),
-                    )
+                    u.seg_with("bench-new-split", &refs, split, &off, |this, i, cx| {
+                        this.pick_bench_source(None, Some(i), cx)
+                    })
                 });
                 let empty = picked.is_none_or(|p| p.images(BENCH_SPLITS[split]) == 0);
                 let note = match picked.map(|p| (p, p.images(BENCH_SPLITS[split]))) {
@@ -197,15 +187,11 @@ impl FoloApp {
                 ];
                 let preset_row = hwrap(8.).child(classes_ctl).children(presets.into_iter().enumerate().map(
                     |(idx, (key, label))| {
-                        u.app.chip(
+                        u.toggle_chip(
                             key,
                             label,
                             SYNTH_CLASSES[idx].join(", ") == cls_text.trim(),
-                            None,
-                            None,
-                            u.w,
-                            u.cx,
-                            act(move |this, _, cx| this.set_bench_gen_class_preset(idx, cx)),
+                            move |this, _, cx| this.set_bench_gen_class_preset(idx, cx),
                         )
                     },
                 ));
@@ -259,7 +245,7 @@ impl FoloApp {
             "bench-new-create",
             if submitting { "Creating…" } else { "Create benchmark" },
             Btn::Primary,
-            Some("icons/plus.svg"),
+            "icons/plus.svg",
             if submitting { Some("Creating the benchmark") } else { disabled_reason },
             |this, _, cx| this.submit_new_bench(cx),
         );

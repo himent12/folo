@@ -267,15 +267,9 @@ impl FoloApp {
             .tooltip(crate::controls::tip(label, Some("Ctrl B")))
             .child_if(ring, || crate::controls::focus_tip(&t, format!("{label} · Ctrl B"), 28.))
             .child(icon(icon_path, 16., t.text_tertiary));
-        self.bind(
-            el,
-            "nav-sidebar-toggle",
-            radius::MD,
-            window,
-            cx,
-            act(|this, w, cx| this.toggle_sidebar(w, cx)),
-        )
-        .into_any_element()
+        self.kit(window, cx)
+            .bind(el, "nav-sidebar-toggle", radius::MD, |app, w, cx| app.toggle_sidebar(w, cx))
+            .into_any_element()
     }
 
     fn nav_item(
@@ -467,13 +461,11 @@ impl FoloApp {
             .when(!compact, |d| {
                 d.pair(icon(glyph, 14., color), text(ty::SM, t.text_secondary).grow().ellipsis().child(label))
             });
-        self.bind(
+        self.kit(window, cx).bind(
             el.accessible("Connection settings", AccessibleRole::Link { current: false }),
             "connection",
             radius::MD,
-            window,
-            cx,
-            act(|this, w, cx| this.navigate(Route::Settings, w, cx)),
+            |this, w, cx| this.navigate(Route::Settings, w, cx),
         )
     }
 
@@ -520,27 +512,20 @@ impl FoloApp {
             .child(icon("icons/search.svg", 16., t.text_secondary))
             .child(text(ty::BASE, t.text_secondary).flex_1().child("Search and commands"))
             .child(shortcut(&t, &["Ctrl", "K"]));
-        let shortcuts = self.icon_button(
+        let shortcuts = self.kit(window, cx).ico(
             "titlebar-shortcuts",
             "icons/keyboard.svg",
             "Keyboard shortcuts",
-            window,
-            cx,
-            act(Self::open_keyboard_shortcuts),
+            Self::open_keyboard_shortcuts,
         );
         let (glyph, tip, next) = match self.theme_prefs.mode {
             ModePref::Dark => ("icons/moon.svg", "Dark mode · switch to light", ModePref::Light),
             ModePref::Light => ("icons/sun.svg", "Light mode · follow system", ModePref::System),
             ModePref::System => ("icons/monitor.svg", "System mode · switch to dark", ModePref::Dark),
         };
-        let theme_button = self.icon_button(
-            "titlebar-theme",
-            glyph,
-            tip,
-            window,
-            cx,
-            act(move |this, _, cx| this.set_mode(next, cx)),
-        );
+        let theme_button = self
+            .kit(window, cx)
+            .ico("titlebar-theme", glyph, tip, move |this, _, cx| this.set_mode(next, cx));
         let max_icon = if maximized || fullscreen { "icons/win-restore.svg" } else { "icons/win-max.svg" };
         let captions = [
             ("win-min", WindowControlArea::Min, "icons/win-min.svg", false),
@@ -593,21 +578,20 @@ impl FoloApp {
                                     .child(label),
                             );
                         let crumb = match route {
-                            Some(r) => self
-                                .bind(
-                                    crumb
-                                        .occlude()
-                                        .capture_any_mouse_down(self.leave_kb(cx))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(t.bg_hover))
-                                        .active(|s| s.bg(t.bg_active)),
+                            Some(r) => {
+                                let link = crumb
+                                    .occlude()
+                                    .capture_any_mouse_down(self.leave_kb(cx))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .active(|s| s.bg(t.bg_active));
+                                self.kit(window, cx).bind_any(
+                                    link,
                                     &format!("crumb-{i}"),
                                     4.,
-                                    window,
-                                    cx,
-                                    act(move |this, w, cx| this.navigate(r.clone(), w, cx)),
+                                    move |this, w, cx| this.navigate(r.clone(), w, cx),
                                 )
-                                .into_any_element(),
+                            }
                             None => crumb.into_any_element(),
                         };
                         div()

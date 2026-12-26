@@ -40,17 +40,14 @@ impl FoloApp {
                 "cloud-connect",
                 "Connect",
                 Btn::Secondary,
-                Some("icons/plug.svg"),
+                "icons/plug.svg",
                 connect_off,
-                |this, w, cx| this.open_connect(w, cx),
+                FoloApp::open_connect,
             )
             .into_any_element(),
         );
         let providers_retry = show_providers_retry.then(|| {
-            ui.sec("cloud-providers-retry", "Retry", Some("icons/refresh-cw.svg"), |this, _, cx| {
-                this.retry_cloud(cx)
-            })
-            .into_any_element()
+            ui.retry("cloud-providers-retry", |this, _, cx| this.retry_cloud(cx)).into_any_element()
         });
         let body = if let Some(msg) = conn_err {
             ui.failed_row(&t, msg, "cloud-retry", |this, _, cx| this.retry_cloud(cx))
@@ -118,7 +115,7 @@ impl FoloApp {
                 "Check"
             },
             Btn::Secondary,
-            Some("icons/refresh-cw.svg"),
+            "icons/refresh-cw.svg",
             checking.then_some("Checking the credentials with the provider"),
             ("Checks the credentials with the provider again", None),
             {
@@ -126,7 +123,7 @@ impl FoloApp {
                 move |this, _, cx| this.check_connection(id.clone(), cx)
             },
         );
-        let disconnect = ui.sec(&format!("cloud-disc-{}", c.id), "Disconnect", None, move |this, w, cx| {
+        let disconnect = ui.plain(&format!("cloud-disc-{}", c.id), "Disconnect", move |this, w, cx| {
             this.ask_disconnect(id.clone(), w, cx)
         });
         let line = |mark: &'static str, mark_c: Hsla, ink: Hsla, words: &str| {
@@ -262,7 +259,7 @@ impl FoloApp {
                             div().into_any_element()
                         } else {
                             let id = i.id.clone();
-                            ui.sec(&format!("cloud-term-{}", i.id), "Terminate", None, move |this, w, cx| {
+                            ui.plain(&format!("cloud-term-{}", i.id), "Terminate", move |this, w, cx| {
                                 this.ask_terminate(id.clone(), w, cx)
                             })
                             .into_any_element()

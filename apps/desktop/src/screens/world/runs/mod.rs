@@ -91,13 +91,13 @@ impl FoloApp {
                     "world-run-new-open",
                     "New World Run",
                     Btn::Primary,
-                    Some("icons/plus.svg"),
+                    "icons/plus.svg",
                     self.world
                         .new_run_form
                         .is_some()
                         .then_some("New run form is already open")
                         .or((!has_datasets).then_some("Create a world dataset first")),
-                    |this, w, cx| this.world_open_new_run_form(w, cx),
+                    FoloApp::world_open_new_run_form,
                 )
                 .into_any_element()
         };
@@ -146,7 +146,7 @@ impl FoloApp {
                     .map(|run| {
                         let is_sel = selected_id.as_deref() == Some(run.id.as_str());
                         let is_busy = busy.contains(&run.id);
-                        let (sel_id, act_id, play_id) = (run.id.clone(), run.id.clone(), run.id.clone());
+                        let (sel_id, play_id) = (run.id.clone(), run.id.clone());
                         let ds_name =
                             run.dataset_name.clone().unwrap_or_else(|| run.config.dataset_id.clone());
                         let size_str = fmt_world_size(run.config.width, run.config.height, run.config.imgsz);
@@ -169,33 +169,24 @@ impl FoloApp {
                         let cloud_tag = run.cloud.as_ref().map(|c| world_cloud_badge(t, c));
                         let mut ui = self.kit(window, cx);
                         let play_btn = can_play.then(|| {
-                            ui.btn(
+                            ui.sec(
                                 &format!("world-run-play-{}", run.id),
                                 "Play",
-                                Btn::Secondary,
-                                Some("icons/play.svg"),
+                                "icons/play.svg",
                                 move |this, _, cx| {
                                     this.world_open_run_in_playground(play_id.clone(), None, cx);
                                 },
                             )
                         });
                         let action_btn = if run.status.is_active() {
-                            ui.opt(
-                                &format!("world-run-stop-{}", run.id),
-                                if is_busy { "Stopping…" } else { "Stop" },
-                                Btn::Danger,
-                                Some("icons/stop.svg"),
-                                is_busy.then_some("Stopping run"),
-                                move |this, _, cx| this.world_stop_run(act_id.clone(), cx),
-                            )
+                            ui.stop_run_btn("world-run-stop", &run.id, is_busy, Self::world_stop_run)
                         } else {
-                            ui.opt(
-                                &format!("world-run-del-{}", run.id),
-                                if is_busy { "Deleting…" } else { "Delete" },
-                                Btn::Secondary,
-                                Some("icons/trash-2.svg"),
-                                is_busy.then_some("Deleting run"),
-                                move |this, _, cx| this.world_delete_run(act_id.clone(), cx),
+                            ui.delete_btn(
+                                "world-run-del",
+                                &run.id,
+                                is_busy,
+                                "Deleting run",
+                                Self::world_delete_run,
                             )
                         };
                         let base_row =

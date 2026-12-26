@@ -283,12 +283,10 @@ impl FoloApp {
         let mut ui = self.kit(window, cx);
         let rarest_el = summary.multi_class_rarest(ds).map(|r| {
             let (did, idx) = (ds.id.clone(), r.index);
-            let btn = ui.sec(
-                "ds-balance-rarest",
-                "Inspect rarest",
-                Some("icons/list-filter.svg"),
-                move |this, w, cx| this.jump_dataset_class(did.clone(), idx, w, cx),
-            );
+            let btn =
+                ui.sec("ds-balance-rarest", "Inspect rarest", "icons/list-filter.svg", move |this, w, cx| {
+                    this.jump_dataset_class(did.clone(), idx, w, cx)
+                });
             hwrap(8.)
                 .min_w_0()
                 .child(sm(t.text_tertiary, "Rarest"))
@@ -317,7 +315,7 @@ impl FoloApp {
         };
         let empty_btn = (summary.empty_images > 0).then(|| {
             let did = ds.id.clone();
-            ui.sec("ds-balance-empty", "Inspect empty", Some("icons/image.svg"), move |this, w, cx| {
+            ui.sec("ds-balance-empty", "Inspect empty", "icons/image.svg", move |this, w, cx| {
                 this.jump_dataset_empty(did.clone(), w, cx)
             })
         });

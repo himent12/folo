@@ -96,11 +96,8 @@ impl FoloApp {
         let photo = self.guide_photo(photo_width, cx);
         let visible = self.show_example_boxes;
         let mut ui = self.kit(window, cx);
-        let add = ui.pri("gs-add", "Add dataset", Some("icons/plus.svg"), |this, w, cx| {
-            this.navigate(Route::Datasets, w, cx);
-            this.add_dataset_folder(w, cx);
-        });
-        let synth = ui.sec("gs-synth", "Generate sample set", Some("icons/zap.svg"), |this, w, cx| {
+        let add = ui.pri("gs-add", "Add dataset", "icons/plus.svg", FoloApp::add_first_dataset);
+        let synth = ui.sec("gs-synth", "Generate sample set", "icons/zap.svg", |this, w, cx| {
             this.navigate(Route::Datasets, w, cx);
             this.open_synth(w, cx);
         });

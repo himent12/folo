@@ -100,13 +100,3 @@ pub(super) fn run_dataset_split(store: &Store, m: &Model) -> Option<(String, Str
     let d = store.dataset_summary(&r.config.dataset_id)?;
     Some((d.id.clone(), d.name.clone(), if d.splits.val == 0 { "train" } else { "val" }))
 }
-
-impl crate::app::FoloApp {
-    pub(super) fn mctx<'a, 'w, 'c, 'cx>(
-        &'a self,
-        w: &'w folo_ui::Window,
-        cx: &'c mut folo_ui::Context<'cx, Self>,
-    ) -> ModelCtx<'a, 'w, 'c, 'cx> {
-        self.kit(w, cx)
-    }
-}

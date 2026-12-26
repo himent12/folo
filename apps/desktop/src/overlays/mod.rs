@@ -299,24 +299,6 @@ impl FoloApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn action_button(
-        &self,
-        key: &str,
-        label: impl Into<SharedString>,
-        kind: Btn,
-        icon_path: Option<&'static str>,
-        disabled: Option<&'static str>,
-        window: &Window,
-        cx: &mut Context<Self>,
-        action: Action,
-    ) -> Stateful<Div> {
-        match disabled {
-            Some(why) => self.button_disabled(key, label, kind, icon_path, why, window, cx),
-            None => self.button(key, label, kind, icon_path, window, cx, action),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn danger_confirm(
         &self,
         t: &Theme,
@@ -330,21 +312,19 @@ impl FoloApp {
             Option<&'static str>,
             Option<&'static str>,
         ),
-        on_confirm: Action,
+        on_confirm: impl crate::screens::kit::AppFn,
         on_close: Action,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cancel =
             self.button(cancel_key, cancel_label, Btn::Secondary, None, window, cx, on_close.clone());
-        let confirm = self.action_button(
+        let confirm = self.kit(window, cx).opt(
             confirm_key,
             confirm_label,
             Btn::DangerCommit,
             confirm_icon,
             confirm_disabled,
-            window,
-            cx,
             on_confirm,
         );
         self.dialog_frame(
@@ -577,18 +557,10 @@ impl FoloApp {
             .children(toasts.into_iter().enumerate().map(|(i, (id, tone, title, body, action))| {
                 let ctrls = (i == newest).then(|| stack_ctrls.take()).flatten();
                 let action_btn = action.map(|(label, a)| {
-                    self.button(
-                        &format!("toast-act-{id}"),
-                        label,
-                        Btn::Secondary,
-                        None,
-                        window,
-                        cx,
-                        act(move |this, w, cx| {
-                            a(this, w, cx);
-                            this.dismiss_toast(id, cx);
-                        }),
-                    )
+                    self.kit(window, cx).plain(&format!("toast-act-{id}"), label, move |this, w, cx| {
+                        a(this, w, cx);
+                        this.dismiss_toast(id, cx);
+                    })
                 });
                 let (_, _, dotc) = tone.colors(&t);
                 let icon_path = match tone {
@@ -632,15 +604,14 @@ impl FoloApp {
                                         .child_some(body, |b| text(ty::SM, t.text_secondary).child(b)),
                                 )
                                 .child(
-                                    self.icon_button(
-                                        &format!("toast-x-{id}"),
-                                        "icons/x.svg",
-                                        "Dismiss",
-                                        window,
-                                        cx,
-                                        act(move |this, _, cx| this.dismiss_toast(id, cx)),
-                                    )
-                                    .size(px(24.)),
+                                    self.kit(window, cx)
+                                        .ico(
+                                            &format!("toast-x-{id}"),
+                                            "icons/x.svg",
+                                            "Dismiss",
+                                            move |this, _, cx| this.dismiss_toast(id, cx),
+                                        )
+                                        .size(px(24.)),
                                 ),
                         )
                         .child_if(action_btn.is_some() || ctrls.is_some(), || {

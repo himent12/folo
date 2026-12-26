@@ -329,14 +329,12 @@ impl FoloApp {
                 int(failed.offset as u64),
                 failed.error.message
             );
-            let retry = self.button(
+            let retry = self.kit(window, cx).btn(
                 "insp-page-retry",
                 "Retry",
                 crate::controls::Btn::Primary,
-                Some("icons/refresh-cw.svg"),
-                window,
-                cx,
-                act(move |this, _, cx| this.retry_failed_image_page(&retry_id, cx)),
+                "icons/refresh-cw.svg",
+                move |this, _, cx| this.retry_failed_image_page(&retry_id, cx),
             );
             let close = self.button(
                 "insp-page-close",

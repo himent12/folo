@@ -300,17 +300,14 @@ impl FoloApp {
         let (did_csv, did_json) = (ds.id.clone(), ds.id.clone());
         let mut ui = self.kit(window, cx);
         let csv_btn = ui
-            .sec("ds-export-health-csv", "Health report CSV", Some("icons/download.svg"), move |this, _, cx| {
+            .sec("ds-export-health-csv", "Health report CSV", "icons/download.svg", move |this, _, cx| {
                 this.export_dataset_health_csv(&did_csv, cx)
             })
             .tooltip(tip0("Save summary metrics, split breakdown, sorted class distribution, and health findings as CSV"));
         let json_btn = ui
-            .sec(
-                "ds-export-health-json",
-                "Health report JSON",
-                Some("icons/file-text.svg"),
-                move |this, _, cx| this.export_dataset_health_json(&did_json, cx),
-            )
+            .sec("ds-export-health-json", "Health report JSON", "icons/file-text.svg", move |this, _, cx| {
+                this.export_dataset_health_json(&did_json, cx)
+            })
             .tooltip(tip0("Save structured dataset health, class balance, and check issues as JSON"));
         hwrap(8.)
             .w_full()

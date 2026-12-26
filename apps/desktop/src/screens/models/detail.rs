@@ -9,7 +9,7 @@ use folo_ui::{
 use super::{arch_badge, col, eval_dataset_split, hover_bg, model_eval, row, run_dataset_split, sm_tnum};
 use crate::api::{Model, ModelEval, ModelMetrics, time};
 use crate::app::{FoloApp, Route};
-use crate::controls::{Btn, tip};
+use crate::controls::tip;
 use crate::screens::{detail_header, loading_rows, page_header};
 use crate::store::Load;
 use crate::theme::{radius, theme, ty};
@@ -29,18 +29,13 @@ impl FoloApp {
             let body = if self.store.models.is_loading() {
                 panel(&t).child(loading_rows(&t, "model", 5)).into_any_element()
             } else if let Some(e) = self.store.models.error().cloned() {
-                let btn = self.mctx(window, cx).sec(
-                    "model-retry",
-                    "Retry",
-                    Some("icons/refresh-cw.svg"),
-                    |t, _, cx| t.retry_models(cx),
-                );
+                let btn = self.kit(window, cx).retry("model-retry", |t, _, cx| t.retry_models(cx));
                 missing("Models didn't load", &e.message, Tone::Danger, btn.into_any_element())
             } else {
-                let btn = self.mctx(window, cx).sec(
+                let btn = self.kit(window, cx).sec(
                     "model-all",
                     "All models",
-                    Some("icons/arrow-left.svg"),
+                    "icons/arrow-left.svg",
                     |t, w, cx| t.navigate(Route::Models, w, cx),
                 );
                 missing(
@@ -86,31 +81,28 @@ impl FoloApp {
                 .child(text(ty::BASE, t.text_primary).child(r.name))
                 .child(icon("icons/arrow-up-right.svg", 12., t.text_tertiary));
             subtitle =
-                subtitle.child(self.mctx(window, cx).bind_sm(link, "model-run-link", move |t, w, cx| {
+                subtitle.child(self.kit(window, cx).bind_sm(link, "model-run-link", move |t, w, cx| {
                     t.navigate(Route::Run(rid.clone()), w, cx)
                 }));
         }
         let header_actions = {
             let has_cmp = self.store.models.ready().is_some_and(|l| l.len() >= 2);
             let rl_on = self.rl_on();
-            let mut u = self.mctx(window, cx);
+            let mut u = self.kit(window, cx);
             let mut acts = Vec::with_capacity(4);
             if has_cmp {
                 let cmp_id = m.id.clone();
                 acts.push(
-                    u.sec(
-                        "model-compare",
-                        "Compare",
-                        Some("icons/git-compare-arrows.svg"),
-                        move |t, w, cx| t.open_model_compare(Some(cmp_id.clone()), w, cx),
-                    )
+                    u.sec("model-compare", "Compare", "icons/git-compare-arrows.svg", move |t, w, cx| {
+                        t.open_model_compare(Some(cmp_id.clone()), w, cx)
+                    })
                     .into_any_element(),
                 );
             }
             if rl_on {
                 let rl_id = m.id.clone();
                 acts.push(
-                    u.sec("model-rl", "RL this model", Some("icons/zap.svg"), move |t, w, cx| {
+                    u.sec("model-rl", "RL this model", "icons/zap.svg", move |t, w, cx| {
                         t.open_rl_for_base(format!("detect:{rl_id}"), w, cx)
                     })
                     .tooltip(tip("Generate RL environments and train a policy from this detector", None))
@@ -119,15 +111,9 @@ impl FoloApp {
             }
             let mid = m.id.clone();
             let try_btn = u
-                .btn(
-                    "model-try",
-                    "Try in Playground",
-                    Btn::Primary,
-                    Some("icons/scan-eye.svg"),
-                    move |t, w, cx| {
-                        t.open_model_in_playground(mid.clone(), false, w, cx);
-                    },
-                )
+                .pri("model-try", "Try in Playground", "icons/scan-eye.svg", move |t, w, cx| {
+                    t.open_model_in_playground(mid.clone(), false, w, cx);
+                })
                 .tooltip(tip("Inspect predictions with the current Playground settings", None))
                 .into_any_element();
             acts.extend([export_btn, try_btn]);
@@ -271,11 +257,11 @@ impl FoloApp {
         };
         let (mid, key_usable) = (m.id.clone(), usable);
         let trigger = self
-            .mctx(window, cx)
+            .kit(window, cx)
             .sec(
                 "model-export",
                 if any_busy { "Exporting…" } else { "Export" },
-                Some("icons/download.svg"),
+                "icons/download.svg",
                 move |this, _, cx| {
                     open_menu(this, !this.export_open, first_usable);
                     cx.notify();

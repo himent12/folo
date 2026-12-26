@@ -3,6 +3,7 @@
 
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
+use super::action_space_summary;
 use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::screens::overview::kit::*;
@@ -10,9 +11,9 @@ use crate::screens::{loading_rows, th};
 use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
-use crate::world::{WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS, WORLD_RES_OPTIONS, WORLD_STEPS_OPTIONS};
-
-use super::action_space_summary;
+use crate::world::{
+    WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS, WORLD_RES_OPTIONS, WORLD_STEPS_OPTIONS, WorldSynthForm,
+};
 
 impl FoloApp {
     pub(super) fn world_datasets_tab(
@@ -27,9 +28,9 @@ impl FoloApp {
                 "world-ds-synth-open",
                 "Generate Synthetic",
                 Btn::Primary,
-                Some("icons/plus.svg"),
+                "icons/plus.svg",
                 self.world.synth_form.is_some().then_some("Synthetic dataset form is already open"),
-                |this, w, cx| this.world_open_synth_form(w, cx),
+                FoloApp::world_open_synth_form,
             )
             .into_any_element();
 
@@ -76,7 +77,7 @@ impl FoloApp {
                             &format!("world-ds-del-{}", ds.id),
                             if is_del { "Removing…" } else { "Delete" },
                             Btn::Danger,
-                            Some("icons/trash-2.svg"),
+                            "icons/trash-2.svg",
                             is_del.then_some("Deleting dataset"),
                             move |this, _, cx| this.world_delete_dataset(del_id.clone(), cx),
                         );
@@ -128,50 +129,44 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let f = self.world.synth_form.as_ref()?;
-        let (name_input, env_idx, ep_idx, steps_idx, res_idx, submitting, err) = (
-            f.name.clone(),
-            f.env_idx,
-            f.episodes_idx,
-            f.steps_idx,
-            f.res_idx,
-            f.submitting,
-            f.error.clone(),
-        );
         let name_box =
-            text_box(t, self, name_input, false, tsize::CONTROL_LG, window, cx).w(px(tsize::SIDEBAR));
+            text_box(t, self, f.name.clone(), false, tsize::CONTROL_LG, window, cx).w(px(tsize::SIDEBAR));
         let mut ui = self.kit(window, cx);
-        let mut sseg = |k, opts, sel, len, slot: fn(&mut crate::world::WorldSynthForm) -> &mut usize| {
-            ui.seg(k, opts, sel, move |this, i, cx| {
-                if let Some(f) = this.world.synth_form.as_mut() {
-                    *slot(f) = i % len;
-                }
-                cx.notify();
-            })
-        };
-        let env_seg =
-            sseg("world-synth-env", &["Arena", "Breakout", "Drive"], env_idx, WORLD_ENV_OPTIONS.len(), |f| {
-                &mut f.env_idx
-            });
-        let ep_seg = sseg("world-synth-ep", &["8", "16", "32"], ep_idx, WORLD_EPISODES_OPTIONS.len(), |f| {
-            &mut f.episodes_idx
-        });
-        let steps_seg =
-            sseg("world-synth-steps", &["16", "32", "64"], steps_idx, WORLD_STEPS_OPTIONS.len(), |f| {
-                &mut f.steps_idx
-            });
-        let res_seg =
-            sseg("world-synth-res", &["64×64", "128×128"], res_idx, WORLD_RES_OPTIONS.len(), |f| {
-                &mut f.res_idx
-            });
-        let cancel = ui.sec("world-synth-cancel", "Cancel", None, |this, _, cx| {
+        let change =
+            |len, slot| super::form_index::<WorldSynthForm>(|app| app.world.synth_form.as_mut(), len, slot);
+        let env_seg = ui.seg(
+            "world-synth-env",
+            &["Arena", "Breakout", "Drive"],
+            f.env_idx,
+            change(WORLD_ENV_OPTIONS.len(), |f| &mut f.env_idx),
+        );
+        let ep_seg = ui.seg(
+            "world-synth-ep",
+            &["8", "16", "32"],
+            f.episodes_idx,
+            change(WORLD_EPISODES_OPTIONS.len(), |f| &mut f.episodes_idx),
+        );
+        let steps_seg = ui.seg(
+            "world-synth-steps",
+            &["16", "32", "64"],
+            f.steps_idx,
+            change(WORLD_STEPS_OPTIONS.len(), |f| &mut f.steps_idx),
+        );
+        let res_seg = ui.seg(
+            "world-synth-res",
+            &["64×64", "128×128"],
+            f.res_idx,
+            change(WORLD_RES_OPTIONS.len(), |f| &mut f.res_idx),
+        );
+        let cancel = ui.plain("world-synth-cancel", "Cancel", |this, _, cx| {
             this.world_close_synth_form(cx);
         });
         let submit = ui.opt(
             "world-synth-submit",
-            if submitting { "Generating…" } else { "Generate" },
+            if f.submitting { "Generating…" } else { "Generate" },
             Btn::Primary,
-            Some("icons/sparkles.svg"),
-            submitting.then_some("Generating synthetic world dataset"),
+            "icons/sparkles.svg",
+            f.submitting.then_some("Generating synthetic world dataset"),
             |this, _, cx| this.world_submit_synth_form(cx),
         );
 
@@ -181,7 +176,7 @@ impl FoloApp {
                     panel_header(t, "Generate Synthetic World Dataset")
                         .child(hstack(space::S_2).pair(cancel, submit)),
                 )
-                .child_some(err, |e| {
+                .child_some(f.error.clone(), |e| {
                     div().pad_xy(space::S_4, space::S_2).rule_b(t).child(sm(t.danger_text, e.message))
                 })
                 .child(

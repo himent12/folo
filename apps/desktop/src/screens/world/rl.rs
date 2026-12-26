@@ -76,7 +76,7 @@ impl FoloApp {
         };
         let export = run.report.is_some().then(|| {
             self.kit(w, cx)
-                .sec("rl-export", "Export JSON", Some("icons/download.svg"), |app, _, cx| app.rl_export(cx))
+                .sec("rl-export", "Export JSON", "icons/download.svg", |app, _, cx| app.rl_export(cx))
         });
         let cfg = run.config;
         body = body.child(
@@ -146,38 +146,29 @@ impl FoloApp {
         .w(px(124.));
         let breakout = lab.environment == WorldRlEnvironment::Breakout;
         let disabled = [(); 4].map(|_| busy.then(|| "Wait for this experiment to finish".into()));
-        let env = self.segmented_with(
+        let mut ui = self.kit(w, cx);
+        let env = ui.seg_with(
             "rl-env",
             &["Arena", "Breakout"],
             usize::from(breakout),
             &disabled[..2],
-            w,
-            cx,
-            Rc::new(|app, i, _, cx| {
+            |app, i, cx| {
                 app.world.rl.environment =
                     if i == 0 { WorldRlEnvironment::Arena } else { WorldRlEnvironment::Breakout };
                 cx.notify();
-            }),
+            },
         );
-        let iterations = self.segmented_with(
-            "rl-budget",
-            &["4", "8", "16", "32"],
-            lab.budget,
-            &disabled,
-            w,
-            cx,
-            Rc::new(|app, i, _, cx| {
+        let iterations =
+            ui.seg_with("rl-budget", &["4", "8", "16", "32"], lab.budget, &disabled, |app, i, cx| {
                 app.world.rl.budget = i;
                 cx.notify();
-            }),
-        );
-        let mut ui = self.kit(w, cx);
+            });
         let run = if lab.running() {
             ui.opt(
                 "rl-stop",
                 if lab.stopping() { "Stopping…" } else { "Stop experiment" },
                 Btn::Secondary,
-                Some("icons/square.svg"),
+                "icons/square.svg",
                 lab.stopping().then_some("Waiting for the worker to stop"),
                 |app, _, cx| app.rl_cancel(cx),
             )
@@ -190,7 +181,7 @@ impl FoloApp {
                 "rl-start",
                 "Start experiment",
                 Btn::Primary,
-                Some("icons/play.svg"),
+                "icons/play.svg",
                 invalid.then_some("Enter a seed from 0 to 4294967295"),
                 |app, _, cx| app.rl_start(cx),
             )
@@ -256,7 +247,7 @@ impl FoloApp {
             "rl-prev",
             "Previous",
             Btn::Secondary,
-            Some("icons/chevron-left.svg"),
+            "icons/chevron-left.svg",
             (index == 0).then_some("First step"),
             |app, _, cx| {
                 app.world.rl.seek(app.world.rl.index.saturating_sub(1));
@@ -274,7 +265,7 @@ impl FoloApp {
                 "Play"
             },
             Btn::Secondary,
-            Some(if lab.playing { "icons/pause.svg" } else { "icons/play.svg" }),
+            if lab.playing { "icons/pause.svg" } else { "icons/play.svg" },
             (count < 2).then_some("Only one frame"),
             |app, _, cx| {
                 app.world.rl.toggle_play();
@@ -285,7 +276,7 @@ impl FoloApp {
             "rl-next",
             "Next",
             Btn::Secondary,
-            Some("icons/chevron-right.svg"),
+            "icons/chevron-right.svg",
             end.then_some("Final step"),
             |app, _, cx| {
                 app.world.rl.seek(app.world.rl.index + 1);

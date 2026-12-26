@@ -6,7 +6,7 @@ use folo_ui::{
 };
 
 use super::{col, dot, help_rich, hstack, panel_col, settings_row, sm, text_box, vstack};
-use crate::app::{FoloApp, ServerMode, act};
+use crate::app::{FoloApp, ServerMode};
 use crate::controls::Btn;
 use crate::screens::page_header;
 use crate::store::Load;
@@ -113,7 +113,7 @@ impl FoloApp {
             },
         );
         let connect = ui
-            .sec("set-connect", "Connect", Some("icons/plug.svg"), |this, _, cx| this.connect_server(cx))
+            .sec("set-connect", "Connect", "icons/plug.svg", |this, _, cx| this.connect_server(cx))
             .into_any_element();
         let spawn = ui.switch("set-spawn", self.spawn_server, |this, _, cx| {
             this.spawn_server = !this.spawn_server;
@@ -121,17 +121,14 @@ impl FoloApp {
         });
         let studio_controls = if let Some(url) = studio_target {
             let open_url = url.clone();
-            let open_btn = ui.sec(
-                "set-studio-open",
-                "Open in browser",
-                Some("icons/external-link.svg"),
-                move |_, _, cx| cx.open_url(&open_url),
-            );
-            let copy_btn =
-                ui.sec("set-studio-copy", "Copy URL", Some("icons/copy.svg"), move |this, _, cx| {
-                    cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(url.clone()));
-                    this.toast(Tone::Neutral, "Studio URL copied", Some(url.clone().into()), cx);
+            let open_btn =
+                ui.sec("set-studio-open", "Open in browser", "icons/external-link.svg", move |_, _, cx| {
+                    cx.open_url(&open_url)
                 });
+            let copy_btn = ui.sec("set-studio-copy", "Copy URL", "icons/copy.svg", move |this, _, cx| {
+                cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(url.clone()));
+                this.toast(Tone::Neutral, "Studio URL copied", Some(url.clone().into()), cx);
+            });
             hstack(8.).pair(open_btn, copy_btn).into_any_element()
         } else {
             let reason = if self.server_mode == ServerMode::Mock {
@@ -143,14 +140,8 @@ impl FoloApp {
             } else {
                 "FOLO Studio links are disabled when the server URL contains embedded credentials"
             };
-            ui.dis(
-                "set-studio-open",
-                "Open in browser",
-                Btn::Secondary,
-                Some("icons/external-link.svg"),
-                reason,
-            )
-            .into_any_element()
+            ui.dis("set-studio-open", "Open in browser", Btn::Secondary, "icons/external-link.svg", reason)
+                .into_any_element()
         };
         let connection = panel_col(&t)
             .child(panel_header(&t, "Connection").child(status))
@@ -288,21 +279,14 @@ impl FoloApp {
                 .hover(|s| s.bg(t.bg_hover))
                 .active(|s| s.bg(t.bg_active))
                 .child(sm(t.text_primary, name).med());
-            links = links.child(self.bind(
-                link,
-                &key,
-                radius::SM,
-                window,
-                cx,
-                act(move |this, w, cx| {
-                    this.close_menus();
-                    this.reveal_shortcuts = name == "Shortcuts";
-                    this.store.reveal_diagnostics = name == "Diagnostics";
-                    this.page_scroll.scroll_to_top_of_item(i);
-                    this.focus_key(target, w, cx);
-                    cx.notify();
-                }),
-            ));
+            links = links.child(self.kit(window, cx).bind_sm(link, &key, move |this, w, cx| {
+                this.close_menus();
+                this.reveal_shortcuts = name == "Shortcuts";
+                this.store.reveal_diagnostics = name == "Diagnostics";
+                this.page_scroll.scroll_to_top_of_item(i);
+                this.focus_key(target, w, cx);
+                cx.notify();
+            }));
             scroll = scroll.child(
                 div()
                     .w_full()

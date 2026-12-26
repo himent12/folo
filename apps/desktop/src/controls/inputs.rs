@@ -523,60 +523,8 @@ impl FoloApp {
         div().flex_gap(12.).children(items)
     }
 
-    pub fn segmented(
-        &self,
-        key: &str,
-        options: &[&str],
-        selected: usize,
-        window: &Window,
-        cx: &mut Context<Self>,
-        on_select: OnSelect,
-    ) -> Stateful<Div> {
-        self.segmented_ext(key, options, selected, false, &[], window, cx, on_select)
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub fn segmented_with(
-        &self,
-        key: &str,
-        options: &[&str],
-        selected: usize,
-        disabled: &[Option<SharedString>],
-        window: &Window,
-        cx: &mut Context<Self>,
-        on_select: OnSelect,
-    ) -> Stateful<Div> {
-        self.segmented_ext(key, options, selected, false, disabled, window, cx, on_select)
-    }
-
-    pub fn segmented_fill(
-        &self,
-        key: &str,
-        options: &[&str],
-        selected: usize,
-        window: &Window,
-        cx: &mut Context<Self>,
-        on_select: OnSelect,
-    ) -> Stateful<Div> {
-        self.segmented_ext(key, options, selected, true, &[], window, cx, on_select)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn segmented_fill_with(
-        &self,
-        key: &str,
-        options: &[&str],
-        selected: usize,
-        disabled: &[Option<SharedString>],
-        window: &Window,
-        cx: &mut Context<Self>,
-        on_select: OnSelect,
-    ) -> Stateful<Div> {
-        self.segmented_ext(key, options, selected, true, disabled, window, cx, on_select)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn segmented_ext(
+    pub(crate) fn segmented(
         &self,
         key: &str,
         options: &[&str],

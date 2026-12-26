@@ -7,8 +7,8 @@ use folo_ui::{
 };
 
 use super::{
-    SelOpts, class_pill, field_xs, format_usage, hstack, panel_col, run_agent_summary, sm, sm_tnum,
-    unlabeled_count, vstack, xs, xs_tnum,
+    class_pill, field_xs, format_usage, hstack, panel_col, run_agent_summary, sm, sm_tnum, unlabeled_count,
+    vstack, xs, xs_tnum,
 };
 use crate::api::*;
 use crate::app::FoloApp;
@@ -124,7 +124,7 @@ impl FoloApp {
                 } else {
                     Btn::Primary
                 },
-                Some("icons/sparkles.svg"),
+                "icons/sparkles.svg",
                 why_disabled,
                 move |this, _, cx| this.start_label_run(&jid, scope, cx),
             );
@@ -143,24 +143,13 @@ impl FoloApp {
                 );
             }
             if let Some(list) = agents {
-                let opts: SelOpts = list
-                    .iter()
-                    .map(|a| (a.name.clone().into(), (!a.available).then(|| "missing".into())))
-                    .collect();
-                let sel_idx =
-                    selected_agent.and_then(|s| list.iter().position(|a| a.id == s.id)).unwrap_or(0);
-                let cur_label = opts.get(sel_idx).map(|(l, _)| l.clone()).unwrap_or_else(|| "Agent".into());
-                let agent_ids: Vec<(LabelAgentId, LabelEffort)> =
-                    list.iter().map(|a| (a.id, a.default_effort)).collect();
-                let agent_sel = ui.select("label-agent", cur_label, opts, sel_idx, move |this, i, cx| {
-                    if let Some(&(id, eff)) = agent_ids.get(i) {
-                        this.label.agent_id = Some(id);
-                        this.label.model_idx = 0;
-                        this.label.effort = eff;
-                        this.label.fast = false;
-                        cx.notify();
-                    }
-                });
+                let agent_sel =
+                    ui.agent_select("label-agent", list, selected_agent, "missing", |app, id, effort| {
+                        app.label.agent_id = Some(id);
+                        app.label.model_idx = 0;
+                        app.label.effort = effort;
+                        app.label.fast = false;
+                    });
                 run_col = run_col.child(field_xs(t, "Agent", agent_sel));
                 if let Some(a) = selected_agent {
                     if !a.available
@@ -169,30 +158,14 @@ impl FoloApp {
                         run_col = run_col.child(xs(t.warning_text, hint.clone()).whitespace_normal());
                     }
                     if !a.models.is_empty() {
-                        let mut m_opts: SelOpts = vec![(
-                            a.default_model
-                                .as_ref()
-                                .map_or_else(|| "Default".into(), |d| format!("Default ({d})").into()),
-                            None,
-                        )];
-                        m_opts.extend(a.models.iter().map(|m| (m.label.clone().into(), None)));
-                        let cur_m = self.label.model_idx.min(m_opts.len() - 1);
-                        let cur_m_label =
-                            m_opts.get(cur_m).map(|(l, _)| l.clone()).unwrap_or_else(|| "Default".into());
-                        let model_sel =
-                            ui.select("label-model", cur_m_label, m_opts, cur_m, |this, i, cx| {
-                                this.label.model_idx = i;
-                                cx.notify();
-                            });
+                        let model_sel = ui.agent_model("label-model", a, self.label.model_idx, |app, i| {
+                            app.label.model_idx = i
+                        });
                         run_col = run_col.child(field_xs(t, "Model", model_sel));
                     }
-                    let efforts = [LabelEffort::Low, LabelEffort::Medium, LabelEffort::High];
-                    let eff_idx = efforts.iter().position(|e| *e == self.label.effort).unwrap_or(0);
-                    let eff_seg =
-                        ui.seg("label-effort", &["Low", "Medium", "High"], eff_idx, move |this, i, cx| {
-                            this.label.effort = efforts[i.min(2)];
-                            cx.notify();
-                        });
+                    let eff_seg = ui.agent_effort("label-effort", self.label.effort, 0, |app, value| {
+                        app.label.effort = value
+                    });
                     run_col = run_col.child(field_xs(t, "Reasoning effort", eff_seg));
                     let can_fast = if self.label.model_idx == 0 {
                         a.fast
@@ -249,7 +222,7 @@ impl FoloApp {
             self.kit(window, cx).sec(
                 "label-jump-review",
                 "Back to review",
-                Some("icons/chevron-up.svg"),
+                "icons/chevron-up.svg",
                 |this, w, cx| {
                     this.page_scroll.set_offset(Default::default());
                     this.focus_key("label-jump-agent", w, cx);

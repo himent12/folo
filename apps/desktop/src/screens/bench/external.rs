@@ -55,16 +55,16 @@ impl FoloApp {
             format!("python bench_external.py --server {server_url} --bench {} --name my-detector", b.id);
 
         let busy = reading || submitting;
-        let mut u = self.bui(t, w, cx);
+        let mut u = self.kit(w, cx);
         let path_field = u.text_field(&t, file_path, 220., check_err.is_some(), false).grow_from(220.);
         let name_field = u.text_field(&t, name_ent, 240., check_ok.is_some() && name_val.is_empty(), false);
         let pick_btn = u.opt(
             "bench-ext-pick",
             if !busy && file_name.is_some() { "Choose another…" } else { "Choose file…" },
             Btn::Secondary,
-            Some("icons/folder-open.svg"),
+            "icons/folder-open.svg",
             busy.then_some("Wait for the current file operation to finish"),
-            |this, w, cx| this.pick_external_file(w, cx),
+            FoloApp::pick_external_file,
         );
         let check_btn = u.opt(
             "bench-ext-check",
@@ -184,7 +184,7 @@ impl FoloApp {
             "bench-ext-submit",
             if submitting { "Scoring…" } else { "Score and add" },
             Btn::Primary,
-            Some("icons/plus.svg"),
+            "icons/plus.svg",
             submit_why,
             |this, _, cx| this.submit_external_entry(cx),
         );

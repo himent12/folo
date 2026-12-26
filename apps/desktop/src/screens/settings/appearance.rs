@@ -125,7 +125,7 @@ impl FoloApp {
         });
         let mut ui = self.kit(window, cx);
         let open_folder =
-            ui.sec("set-themes-open", "Open folder", Some("icons/folder-open.svg"), move |this, _, cx| {
+            ui.sec("set-themes-open", "Open folder", "icons/folder-open.svg", move |this, _, cx| {
                 if let Err(e) = std::fs::create_dir_all(&folder) {
                     this.toast(Tone::Danger, "Could not open themes folder", Some(e.to_string().into()), cx);
                     return;
@@ -135,7 +135,7 @@ impl FoloApp {
         let reload = ui.sec(
             "set-themes-reload",
             if self.themes_loading { "Reloading…" } else { "Reload" },
-            Some("icons/refresh-cw.svg"),
+            "icons/refresh-cw.svg",
             |this, _, cx| this.reload_themes(cx),
         );
         let motion = ui.switch("set-motion", self.reduce_motion, |this, _, cx| {

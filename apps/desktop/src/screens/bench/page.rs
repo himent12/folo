@@ -51,7 +51,7 @@ impl FoloApp {
         let loops = self.bench.loops.get(id).cloned().unwrap_or_default();
         let tab = self.bench.tab;
         let (actions, tabs) = {
-            let mut u = self.bui(t, w, cx);
+            let mut u = self.kit(w, cx);
             let actions: Vec<AnyElement> = if confirming {
                 vec![
                     u.plain("bench-del-cancel", "Keep it", |this, w, cx| {

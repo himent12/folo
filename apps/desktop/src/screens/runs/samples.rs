@@ -1,8 +1,6 @@
 //! Validation samples panel (up to 8 fixed evaluation images, view/epoch/confidence controls) and
 //! per-image TP/FP/FN error explorer (greedy IoU-0.50 matching, filter pills, worst-error sorting).
 
-use std::rc::Rc;
-
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -10,7 +8,7 @@ use folo_ui::{
 
 use super::{flex_panel, hbetween, hstack, hwrap, tnum_sm, vstack};
 use crate::api::{Run, Sample};
-use crate::app::{FoloApp, SampleView, act};
+use crate::app::{FoloApp, SampleView};
 use crate::controls::{focus_tip, tip};
 use crate::screens::bench::{MATCH_IOU_THRESHOLD, box_iou};
 use crate::screens::image_canvas;
@@ -210,7 +208,7 @@ impl FoloApp {
         let t = theme(cx);
         let images = if self.eval_split(r) == "train" { "training" } else { "validation" };
         let views = [SampleView::Both, SampleView::Predictions, SampleView::Truth];
-        let seg = self.ui_ctx(window, cx).seg(
+        let seg = self.kit(window, cx).seg(
             "samples-view",
             &["Both", "Predicted", "Truth"],
             views.iter().position(|v| *v == self.sample_view).unwrap_or(0),
@@ -226,26 +224,18 @@ impl FoloApp {
         let current: SharedString = picked.map_or("Latest".into(), |e| format!("Epoch {e}").into());
         let rid = r.id.clone();
         let picker = (latest > 1).then(|| {
-            self.select(
-                "samples-epoch",
-                current,
-                options,
-                epoch_sel,
-                window,
-                cx,
-                Rc::new(move |this, i, _, cx| {
-                    let e = if i == 0 { None } else { past.get(i - 1).copied() };
-                    if e != this.sample_epoch {
-                        this.sample_epoch = e;
-                        this.store.samples.remove(&rid);
-                        this.store.samples_stale.remove(&rid);
-                        this.store.samples_refreshing.remove(&rid);
-                        this.store.samples_refresh_error.remove(&rid);
-                        this.ensure_samples(&rid, cx);
-                    }
-                    cx.notify();
-                }),
-            )
+            self.kit(window, cx).select("samples-epoch", current, options, epoch_sel, move |this, i, cx| {
+                let e = if i == 0 { None } else { past.get(i - 1).copied() };
+                if e != this.sample_epoch {
+                    this.sample_epoch = e;
+                    this.store.samples.remove(&rid);
+                    this.store.samples_stale.remove(&rid);
+                    this.store.samples_refreshing.remove(&rid);
+                    this.store.samples_refresh_error.remove(&rid);
+                    this.ensure_samples(&rid, cx);
+                }
+                cx.notify();
+            })
         });
 
         let conf = self.sample_conf;
@@ -320,32 +310,21 @@ impl FoloApp {
                 ]
                 .into_iter()
                 .map(|(key, label, filter, cnt, help)| {
-                    self.chip(
-                        key,
-                        label,
-                        active_filter == filter,
-                        None,
-                        Some(cnt),
-                        window,
-                        cx,
-                        act(move |this, _, cx| {
+                    self.kit(window, cx)
+                        .chip(key, label, active_filter == filter, None, Some(cnt), move |this, _, cx| {
                             this.sample_error_filter = filter;
                             cx.notify();
-                        }),
-                    )
-                    .tooltip(tip(help, None))
-                    .into_any_element()
+                        })
+                        .tooltip(tip(help, None))
+                        .into_any_element()
                 })
                 .collect();
-                let sort_labels: Vec<&str> = SampleSort::ALL.iter().map(|s| s.label()).collect();
-                let sort_seg = self.ui_ctx(window, cx).seg(
+                let sort_seg = self.kit(window, cx).enum_seg(
                     "smp-sort",
-                    &sort_labels,
-                    SampleSort::ALL.iter().position(|&s| s == active_sort).unwrap_or(0),
-                    |this, i, cx| {
-                        this.sample_sort = SampleSort::ALL[i.min(SampleSort::ALL.len() - 1)];
-                        cx.notify();
-                    },
+                    &SampleSort::ALL,
+                    &SampleSort::ALL.map(SampleSort::label),
+                    active_sort,
+                    |app, sort| app.sample_sort = sort,
                 );
                 let error_bar = (!all_samples.is_empty())
                     .then(|| hbetween(8.).pb(px(6.)).pair(hwrap(6.).children(filter_chips), sort_seg));
@@ -427,24 +406,18 @@ impl FoloApp {
                             )
                             .child(div().w_full().pt(px(6.)).child(sample_error_badges(&t, stats)))
                             .group(gkey);
-                        self.bind(
-                            tile,
-                            &key,
-                            radius::MD,
-                            window,
-                            cx,
-                            act(move |this, w, cx| {
+                        self.kit(window, cx)
+                            .bind(tile, &key, radius::MD, move |this, w, cx| {
                                 this.open_sample(ds.clone(), image.clone(), run.clone(), w, cx)
-                            }),
-                        )
-                        .into_any_element()
+                            })
+                            .into_any_element()
                     })
                     .collect();
 
                 let (empty_filter, refresh_notice) = {
-                    let mut ui = self.ui_ctx(window, cx);
+                    let mut ui = self.kit(window, cx);
                     let empty = (tiles.is_empty() && total > 0).then(|| {
-                        let reset = ui.sec("smp-filter-reset", "Show all samples", None, |this, w, cx| {
+                        let reset = ui.plain("smp-filter-reset", "Show all samples", |this, w, cx| {
                             this.sample_error_filter = SampleErrorFilter::All;
                             let fh = this.fh("smp-filter-all", cx);
                             w.focus(&fh);
@@ -497,7 +470,7 @@ impl FoloApp {
                     } else {
                         format!("Show all {matched_total} samples")
                     };
-                    self.ui_ctx(window, cx).sec("smp-more", &label, None, |app, _, cx| {
+                    self.kit(window, cx).plain("smp-more", &label, |app, _, cx| {
                         app.sample_show_all = !app.sample_show_all;
                         cx.notify();
                     })
@@ -523,7 +496,7 @@ impl FoloApp {
             }
             Some(Load::Failed(e)) => {
                 let (msg, rid) = (e.message.clone(), r.id.clone());
-                self.ui_ctx(window, cx)
+                self.kit(window, cx)
                     .failed_row(&t, msg, "run-samples-retry", move |this, _, cx| this.retry_samples(&rid, cx))
             }
             _ => vstack(8.)

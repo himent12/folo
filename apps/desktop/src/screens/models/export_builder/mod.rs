@@ -62,7 +62,7 @@ impl FoloApp {
             .map(|d| d.path.clone());
         let built =
             build_model_cli_with_arch(m, self.store.model_arch(m), run_ds_path.as_deref(), &self.model_cli);
-        let mode_seg = self.mctx(window, cx).enum_seg(
+        let mode_seg = self.kit(window, cx).enum_seg(
             "model-cli-mode",
             &ModelCliMode::ALL,
             &ModelCliMode::LABELS,
@@ -92,11 +92,11 @@ impl FoloApp {
             ModelCliMode::Validate => "Copied validate command",
             ModelCliMode::Predict => "Copied predict command",
         };
-        let copy_btn = self.mctx(window, cx).btn(
+        let copy_btn = self.kit(window, cx).btn(
             "model-cli-copy",
             "Copy command",
             if can_server_export { Btn::Secondary } else { Btn::Primary },
-            Some("icons/copy.svg"),
+            "icons/copy.svg",
             move |this, _, cx| {
                 cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(copy_cmd.clone()));
                 this.toast(Tone::Success, copy_title, copy_note.clone().map(Into::into), cx);
@@ -112,7 +112,7 @@ impl FoloApp {
             .passing_stop("model-cli-server-export-disabled", disabled_shown, cx)
             .filter(|_| !disabled_shown);
         let server_btn = server_support.map(|sup| {
-            let mut u = self.mctx(window, cx);
+            let mut u = self.kit(window, cx);
             let ic = Some("icons/download.svg");
             match sup {
                 ServerExportSupport::Supported(_) if is_busy_export => u.dis(
@@ -125,7 +125,7 @@ impl FoloApp {
                 ServerExportSupport::Supported(opts) => {
                     let mid = m.id.clone();
                     let label = if opts.format == "onnx" { "Export ONNX now" } else { "Export f16 now" };
-                    u.btn("model-cli-server-export", label, Btn::Primary, ic, move |this, w, cx| {
+                    u.pri("model-cli-server-export", label, ic, move |this, w, cx| {
                         this.export_model_with_options(mid.clone(), opts, cx);
                         if this.exporting.contains(&(mid.clone(), opts.format)) {
                             w.focus(&this.fh("model-cli-server-export-disabled", cx));
@@ -206,7 +206,7 @@ impl FoloApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut u = self.mctx(window, cx);
+        let mut u = self.kit(window, cx);
         macro_rules! qseg {
             ($sfx:literal, $ty:ty, $field:ident) => {
                 u.enum_seg(
@@ -240,7 +240,7 @@ impl FoloApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let fmt_seg = self.mctx(window, cx).enum_seg(
+        let fmt_seg = self.kit(window, cx).enum_seg(
             "model-cli-fmt",
             &CliExportFormat::ALL,
             &CliExportFormat::LABELS,
@@ -249,7 +249,7 @@ impl FoloApp {
         );
         let extra: Option<AnyElement> = match self.model_cli.export_format {
             CliExportFormat::Onnx => {
-                let mut u = self.mctx(window, cx);
+                let mut u = self.kit(window, cx);
                 let c = &self.model_cli;
                 let base: [ChipSpec; 4] = [
                     (
@@ -310,7 +310,7 @@ impl FoloApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let prec_seg = self.mctx(window, cx).enum_seg(
+        let prec_seg = self.kit(window, cx).enum_seg(
             prec_key,
             &PredictPrecision::ALL,
             &PredictPrecision::LABELS,
@@ -319,7 +319,7 @@ impl FoloApp {
         );
         let int8_ctl = (self.model_cli.predict_precision == PredictPrecision::Int8).then(|| {
             let effective_target = effective_predict_int8_target(m, &self.model_cli);
-            let t_seg = self.mctx(window, cx).enum_seg(
+            let t_seg = self.kit(window, cx).enum_seg(
                 &format!("{int8_prefix}-int8-target"),
                 &PredictInt8Target::ALL,
                 &PredictInt8Target::LABELS,
@@ -339,7 +339,7 @@ impl FoloApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        self.mctx(window, cx).enum_seg(key, &SPLITS, &SPLIT_LABELS, self.model_cli.val_split, |this, v| {
+        self.kit(window, cx).enum_seg(key, &SPLITS, &SPLIT_LABELS, self.model_cli.val_split, |this, v| {
             this.model_cli.val_split = v
         })
     }
@@ -352,7 +352,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let split_seg = self.export_cli_split_seg("model-cli-val-split", window, cx);
-        let save_thresholds = self.mctx(window, cx).chip_tip(
+        let save_thresholds = self.kit(window, cx).chip_tip(
             "model-cli-save-thresholds",
             "Save thresholds (--save-thresholds)",
             self.model_cli.val_save_thresholds,
@@ -383,7 +383,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chips = {
-            let mut u = self.mctx(window, cx);
+            let mut u = self.kit(window, cx);
             let c = &self.model_cli;
             let specs: [ChipSpec; 4] = [
                 (

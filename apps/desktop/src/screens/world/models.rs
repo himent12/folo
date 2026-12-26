@@ -132,7 +132,7 @@ impl FoloApp {
                             &format!("world-model-eval-{}", m.id),
                             if evaluating { "Evaluating…" } else { "Evaluate" },
                             Btn::Secondary,
-                            Some("icons/gauge.svg"),
+                            "icons/gauge.svg",
                             if is_vae {
                                 Some("Spatial VAE codec — use in New World Run")
                             } else if evaluating {
@@ -146,7 +146,7 @@ impl FoloApp {
                             &format!("world-model-f16-{}", m.id),
                             "f16",
                             Btn::Secondary,
-                            Some("icons/download.svg"),
+                            "icons/download.svg",
                             if is_vae {
                                 Some("Spatial VAE codec")
                             } else if exp_f16 {
@@ -162,7 +162,7 @@ impl FoloApp {
                             &format!("world-model-f32-{}", m.id),
                             "f32",
                             Btn::Secondary,
-                            Some("icons/download.svg"),
+                            "icons/download.svg",
                             if is_vae {
                                 Some("Spatial VAE codec")
                             } else if exp_f32 {
@@ -178,7 +178,7 @@ impl FoloApp {
                             &format!("world-model-play-{}", m.id),
                             "Playground",
                             if is_sel && !is_vae { Btn::Primary } else { Btn::Secondary },
-                            Some("icons/play.svg"),
+                            "icons/play.svg",
                             is_vae.then_some("Spatial VAE codec — select as Spatial VAE in New World Run"),
                             move |this, _, cx| this.world_open_model_in_playground(play_id.clone(), cx),
                         );
@@ -186,7 +186,7 @@ impl FoloApp {
                             &format!("world-model-rl-{}", m.id),
                             "RL this model",
                             Btn::Secondary,
-                            Some("icons/zap.svg"),
+                            "icons/zap.svg",
                             if is_vae {
                                 Some("Spatial VAE codec")
                             } else if !rl_on {

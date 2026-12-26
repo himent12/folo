@@ -6,7 +6,6 @@ use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, d
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::charts::sparkline;
-use crate::controls::Btn;
 use crate::screens::overview::kit::*;
 use crate::screens::{loading_rows, th};
 use crate::store::Load;
@@ -52,26 +51,12 @@ impl FoloApp {
                         let sel = selected_id.as_deref() == Some(run.id.as_str());
                         let busy = self.rl.busy_runs.contains(&run.id);
                         let active = !run.status.is_terminal();
-                        let (sel_id, stop_id, del_id) = (run.id.clone(), run.id.clone(), run.id.clone());
+                        let sel_id = run.id.clone();
                         let mut ui = self.kit(window, cx);
                         let act_btn = if active {
-                            ui.opt(
-                                &format!("rl-runs-stop-{}", run.id),
-                                if busy { "Stopping…" } else { "Stop" },
-                                Btn::Danger,
-                                Some("icons/stop.svg"),
-                                busy.then_some("Stopping run"),
-                                move |this, _, cx| this.rl_stop_run(stop_id.clone(), cx),
-                            )
+                            ui.stop_run_btn("rl-runs-stop", &run.id, busy, Self::rl_stop_run)
                         } else {
-                            ui.opt(
-                                &format!("rl-runs-del-{}", run.id),
-                                if busy { "Deleting…" } else { "Delete" },
-                                Btn::Secondary,
-                                Some("icons/trash-2.svg"),
-                                busy.then_some("Deleting run"),
-                                move |this, _, cx| this.rl_delete_run(del_id.clone(), cx),
-                            )
+                            ui.delete_btn("rl-runs-del", &run.id, busy, "Deleting run", Self::rl_delete_run)
                         };
                         let key = format!("rl-run-row-{}", run.id);
                         let row = selectable_row(t, space::S_3, key.clone(), sel)

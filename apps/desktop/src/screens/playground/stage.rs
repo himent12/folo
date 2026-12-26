@@ -11,8 +11,8 @@ use folo_ui::{
 };
 
 use super::{
-    BtnState, center_box, col, ell_sm, pick_val_samples, row, rule_v, stage_frame, surface, tnum_sm,
-    toolbar_bar, wrap_row,
+    center_box, col, ell_sm, pick_val_samples, row, rule_v, stage_frame, surface, tnum_sm, toolbar_bar,
+    wrap_row,
 };
 use crate::app::{FoloApp, IMAGE_FORMATS, act};
 use crate::controls::Btn;
@@ -80,7 +80,7 @@ impl FoloApp {
                 cx.notify();
             }),
         );
-        let mut u = self.play_ctx(window, cx);
+        let mut u = self.kit(window, cx);
         let out = u.ico("play-zoom-out", "icons/zoom-out.svg", "Zoom out (−)", |a, _, cx| {
             a.play_zoom_by(1.0 / 1.4, cx)
         });
@@ -474,48 +474,33 @@ impl FoloApp {
             _ => true,
         });
         self.sync_disabled_focus("play-pick", !(!models_failed && no_models && datasets_loading), window, cx);
-        let (headline, body, label, ic, state, action): (
-            &str,
-            String,
-            &str,
-            &str,
-            BtnState,
-            crate::app::Action,
-        ) = if models_failed || (no_models && datasets_failed) {
-            let (hl, lbl, f): (_, _, crate::app::Action) = if models_failed {
-                ("The model list didn't load", "Retry", act(|this, _, cx| this.retry_models(cx)))
+        let mut ui = self.kit(window, cx);
+        let (headline, body, pick) = if models_failed || (no_models && datasets_failed) {
+            let (title, label, retry): (_, _, fn(&mut Self, &mut Context<Self>)) = if models_failed {
+                ("The model list didn't load", "Retry", Self::retry_models)
             } else {
-                ("The dataset list didn't load", "Retry datasets", act(|this, _, cx| this.retry_datasets(cx)))
+                ("The dataset list didn't load", "Retry datasets", Self::retry_datasets)
             };
-            (
-                hl,
-                "Check the connection, then try again.".into(),
-                lbl,
-                "icons/refresh-cw.svg",
-                BtnState::Plain,
-                f,
-            )
+            let button = ui.pri("play-pick", label, "icons/refresh-cw.svg", move |app, _, cx| retry(app, cx));
+            (title, "Check the connection, then try again.".into(), button)
         } else if no_models && no_datasets {
             (
                 "Add a dataset to get started",
                 "Then train a model on it and come back with an image.".into(),
-                "Add dataset",
-                "icons/plus.svg",
-                BtnState::Plain,
-                act(|this, w, cx| {
-                    this.navigate(crate::app::Route::Datasets, w, cx);
-                    this.add_dataset_folder(w, cx);
-                }),
+                ui.pri("play-pick", "Add dataset", "icons/plus.svg", FoloApp::add_first_dataset),
             )
         } else if no_models {
-            let st = if datasets_loading { BtnState::Off("Loading datasets…") } else { BtnState::Plain };
             (
                 "Train a model to start detecting",
                 "The Playground runs your trained models. Start a run, then come back with an image.".into(),
-                "New run",
-                "icons/plus.svg",
-                st,
-                act(|this, w, cx| this.open_new_run(None, w, cx)),
+                ui.opt(
+                    "play-pick",
+                    "New run",
+                    Btn::Primary,
+                    "icons/plus.svg",
+                    datasets_loading.then_some("Loading datasets…"),
+                    FoloApp::start_new_run,
+                ),
             )
         } else {
             let sub = if samples {
@@ -526,31 +511,20 @@ impl FoloApp {
             (
                 "Drop an image to detect objects",
                 sub,
-                "Choose images",
-                "icons/image-up.svg",
-                BtnState::Plain,
-                act(|this, w, cx| this.pick_image(w, cx)),
+                ui.pri("play-pick", "Choose images", "icons/image-up.svg", Self::pick_image),
             )
         };
-        let (pick, demo_batch_btn) = {
-            let mut u = self.play_ctx(window, cx);
-            let pick = u.btn("play-pick", label, Btn::Primary, ic, state, move |a, w, cx| action(a, w, cx));
-            let demo = (!no_models && !models_failed && samples).then(|| {
-                let lbl = if u.app.server_mode == crate::app::ServerMode::Mock {
-                    "Demo batch"
-                } else {
-                    "Val batch"
-                };
-                u.sec_st(
-                    "play-empty-batch",
-                    lbl,
-                    "icons/images.svg",
-                    BtnState::Tip("Load sample validation images into the batch filmstrip".into(), None),
-                    |a, w, cx| a.load_play_demo_batch(w, cx),
-                )
-            });
-            (pick, demo)
-        };
+        let demo_batch_btn = (!no_models && !models_failed && samples).then(|| {
+            let label =
+                if self.server_mode == crate::app::ServerMode::Mock { "Demo batch" } else { "Val batch" };
+            ui.sec_tip(
+                "play-empty-batch",
+                label,
+                "icons/images.svg",
+                "Load sample validation images into the batch filmstrip",
+                Self::load_play_demo_batch,
+            )
+        });
         let zone =
             surface(t.bg_panel, if self.play_drop_hover { t.accent_line } else { t.line_strong }, radius::LG)
                 .id("drop-zone")

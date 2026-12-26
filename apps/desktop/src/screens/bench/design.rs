@@ -26,7 +26,7 @@ impl FoloApp {
         let Some(f) = self.bench.design.as_ref() else { return div().into_any_element() };
         let (agent, asking, applying, error, proposal, note_input) =
             (f.agent, f.asking, f.applying, f.error.clone(), f.proposal.clone(), f.note.clone());
-        let mut u = self.bui(t, w, cx);
+        let mut u = self.kit(w, cx);
         let close = u.ico("bench-design-close", "icons/x.svg", "Close", |this, w, cx| {
             this.close_bench_form(BenchForm::Design, w, cx)
         });
@@ -77,7 +77,7 @@ impl FoloApp {
                 "bench-design-use",
                 if applying { "Saving…" } else { "Use this plan" },
                 Btn::Primary,
-                Some("icons/check.svg"),
+                "icons/check.svg",
                 applying.then_some("Saving the plan"),
                 |this, _, cx| this.apply_design(cx),
             );
@@ -118,7 +118,7 @@ impl FoloApp {
                 "bench-design-ask",
                 ask_label,
                 Btn::Primary,
-                Some("icons/sparkles.svg"),
+                "icons/sparkles.svg",
                 ask_off,
                 |this, _, cx| this.ask_design(cx),
             );

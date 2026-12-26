@@ -21,12 +21,9 @@ impl FoloApp {
         let cards: Vec<AnyElement> =
             datasets.iter().take(3).map(|d| self.dataset_card(d, window, cx)).collect();
         let failed = self.store.datasets.error().cloned().map(|e| {
-            let retry = self.kit(window, cx).pri(
-                "ov-ds-retry",
-                "Retry",
-                Some("icons/refresh-cw.svg"),
-                |this, _, cx| this.retry_all(cx),
-            );
+            let retry =
+                self.kit(window, cx)
+                    .pri("ov-ds-retry", "Retry", "icons/refresh-cw.svg", |this, _, cx| this.retry_all(cx));
             let hint = e.hint.clone().unwrap_or_else(|| format!("Error code {}", e.code));
             empty_state(&t, "icons/circle-alert.svg", &e.message, &hint, Tone::Danger).child(retry)
         });

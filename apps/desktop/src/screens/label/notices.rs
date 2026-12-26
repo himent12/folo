@@ -148,7 +148,7 @@ impl FoloApp {
                 })
                 .into_any_element();
             let stay_btn = ui
-                .btn("label-sw-stay", "Stay", Btn::Secondary, None, |this, _, cx| {
+                .plain("label-sw-stay", "Stay", |this, _, cx| {
                     this.label.editor.pending_switch = None;
                     cx.notify();
                 })

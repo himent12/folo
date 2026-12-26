@@ -93,16 +93,13 @@ impl FoloApp {
             .map_or(0, |l| l.iter().filter(|x| crate::bench::is_comparable(x)).count());
         let mut actions = Vec::new();
         {
-            let mut u = self.bui(t, w, cx);
+            let mut u = self.kit(w, cx);
             if crate::bench::is_comparable(&e) && finished_count >= 2 {
                 let (bid, eid) = (b.id.clone(), e.id.clone());
                 actions.push(
-                    u.sec(
-                        "entry-compare",
-                        "Compare",
-                        Some("icons/git-compare-arrows.svg"),
-                        move |this, w, cx| this.open_bench_compare(&bid, Some(&eid), w, cx),
-                    )
+                    u.sec("entry-compare", "Compare", "icons/git-compare-arrows.svg", move |this, w, cx| {
+                        this.open_bench_compare(&bid, Some(&eid), w, cx)
+                    })
                     .into_any_element(),
                 );
             }
@@ -138,7 +135,7 @@ impl FoloApp {
             }
             Load::Failed(err) => {
                 let (bid, eid) = (b.id.clone(), e.id.clone());
-                let empty = self.bui(t, w, cx).retry_empty(
+                let empty = self.kit(w, cx).retry_empty(
                     &t,
                     "bench-result-retry",
                     "The result didn't load",

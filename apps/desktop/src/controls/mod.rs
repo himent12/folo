@@ -20,7 +20,7 @@ use crate::theme::{Theme, radius, size as tsize, theme, ty};
 use crate::ui::*;
 
 pub use inputs::{Cursor, Tab};
-pub use select::SelectTypeahead;
+pub use select::{OnSelect, SelectTypeahead};
 
 /// True when Ctrl, Alt, or Platform modifier is held on `ev`.
 pub(super) fn has_cmd_mods(ev: &KeyDownEvent) -> bool {

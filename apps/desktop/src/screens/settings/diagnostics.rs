@@ -166,7 +166,7 @@ impl FoloApp {
             .sec(
                 "set-check-system",
                 if checking { "Checking…" } else { "Refresh" },
-                Some("icons/refresh-cw.svg"),
+                "icons/refresh-cw.svg",
                 |app, _, cx| {
                     if app.connecting.is_some() || app.hold_loading {
                         app.toast(Tone::Neutral, "Waiting for the connection", None, cx);
@@ -179,7 +179,7 @@ impl FoloApp {
             )
             .accessible("Refresh diagnostics", AccessibleRole::StatusButton { value: readout.into() });
         let copy = ui
-            .sec("set-copy-diagnostics", "Copy diagnostics", Some("icons/copy.svg"), |app, _, cx| {
+            .sec("set-copy-diagnostics", "Copy diagnostics", "icons/copy.svg", |app, _, cx| {
                 let report = app.diagnostics(theme(cx).mode).report();
                 cx.write_to_clipboard(ClipboardItem::new_string(report.clone()));
                 if cx

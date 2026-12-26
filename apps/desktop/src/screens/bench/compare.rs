@@ -92,13 +92,13 @@ impl FoloApp {
             if stale.iter().any(|&x| x) { "not all on current fingerprint" } else { "current fingerprint" }
         );
         let back =
-            self.bui(t, w, cx).board_btn("bench-cmp-back", "Leaderboard", b.id.clone()).into_any_element();
+            self.kit(w, cx).board_btn("bench-cmp-back", "Leaderboard", b.id.clone()).into_any_element();
         let header =
             detail_header(&t, text(ty::X2XL, t.text_primary).child("Compare entries"), sub, vec![back]);
         let chips_bar = self.compare_chips_bar(&t, &b, &shown, &candidates, w, cx);
         if shown.len() < 2 {
             let back_btn =
-                self.bui(t, w, cx).board_btn("bench-cmp-empty-back", "Back to leaderboard", b.id.clone());
+                self.kit(w, cx).board_btn("bench-cmp-empty-back", "Back to leaderboard", b.id.clone());
             let title = if shown.is_empty() {
                 "Pick two to four finished entries"
             } else {
@@ -158,7 +158,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = *t;
-        let mut u = self.bui(t, w, cx);
+        let mut u = self.kit(w, cx);
         let mut bar = hwrap(8.);
         for (slot, e) in shown.iter().enumerate() {
             let is_base = slot == 0;
@@ -239,7 +239,7 @@ impl FoloApp {
         let widths: Vec<f32> =
             shown.iter().map(|e| f32::from(crate::charts::text_width(w, &e.name, ty::SM.size))).collect();
 
-        let mut u = self.bui(t, w, cx);
+        let mut u = self.kit(w, cx);
         let mut head = div()
             .bottom_row(col_gap)
             .pad_xy(16., 10.)
@@ -457,7 +457,7 @@ impl FoloApp {
         let failed: Vec<_> =
             loads.iter().enumerate().filter_map(|(i, l)| l.error().map(|e| (i, e.clone()))).collect();
         let name_width = (self.content_width(w) * 0.21).clamp(160., 248.);
-        let mut u = self.bui(t, w, cx);
+        let mut u = self.kit(w, cx);
         if !loads.iter().any(|l| l.ready().is_some()) {
             if let Some((idx, err)) = failed.first() {
                 let (bid, eid, name) = (b.id.clone(), shown[*idx].id.clone(), shown[*idx].name.clone());
@@ -477,12 +477,9 @@ impl FoloApp {
         let failed_banner = (!failed.is_empty()).then(|| {
             let box_el = vpad(8., 16., 10.).children(failed.iter().map(|(idx, err)| {
                 let (bid, eid, name) = (b.id.clone(), shown[*idx].id.clone(), shown[*idx].name.clone());
-                let retry = u.sec(
-                    &format!("bench-cmp-res-retry-{eid}"),
-                    "Retry",
-                    Some("icons/refresh-cw.svg"),
-                    move |this, _, cx| this.retry_bench_result(&bid, &eid, cx),
-                );
+                let retry = u.retry(&format!("bench-cmp-res-retry-{eid}"), move |this, _, cx| {
+                    this.retry_bench_result(&bid, &eid, cx)
+                });
                 hstack(12.).justify_between().pair(
                     hstack(8.).min_w_0().pair(
                         icon("icons/circle-alert.svg", 14., t.danger_text),

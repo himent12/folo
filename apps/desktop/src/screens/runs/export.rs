@@ -493,23 +493,20 @@ impl FoloApp {
     ) -> AnyElement {
         let t = theme(cx);
         let (rid_csv, rid_pc, rid_json) = (r.id.clone(), r.id.clone(), r.id.clone());
-        let mut ui = self.ui_ctx(window, cx);
+        let mut ui = self.kit(window, cx);
         let csv_tip = format!(
             "Save {} of training & validation metrics as CSV",
             counted(epoch_count as u64, "epoch", "epochs")
         );
-        let csv_btn = ui.sec_tip(
-            "run-export-csv",
-            "Metrics CSV",
-            Some("icons/download.svg"),
-            csv_tip,
-            move |this, _, cx| this.export_run_metrics_csv(&rid_csv, cx),
-        );
+        let csv_btn =
+            ui.sec_tip("run-export-csv", "Metrics CSV", "icons/download.svg", csv_tip, move |this, _, cx| {
+                this.export_run_metrics_csv(&rid_csv, cx)
+            });
         let pc_btn = has_per_class.then(|| {
             ui.sec_tip(
                 "run-export-per-class-csv",
                 "Classes CSV",
-                Some("icons/download.svg"),
+                "icons/download.svg",
                 "Save latest epoch per-class AP table as CSV",
                 move |this, _, cx| this.export_run_per_class_csv(&rid_pc, cx),
             )
@@ -517,7 +514,7 @@ impl FoloApp {
         let json_btn = ui.sec_tip(
             "run-export-json",
             "JSON",
-            Some("icons/file-text.svg"),
+            "icons/file-text.svg",
             "Save full run config, epoch metrics, and per-class AP as JSON",
             move |this, _, cx| this.export_run_metrics_json(&rid_json, cx),
         );
@@ -546,7 +543,7 @@ impl FoloApp {
             CheckpointCliMode::Val => ("Copy val CLI", bundle.val.clone()),
             CheckpointCliMode::Predict => ("Copy predict CLI", bundle.predict.clone()),
         };
-        let mut ui = self.ui_ctx(window, cx);
+        let mut ui = self.kit(window, cx);
         let seg = ui.seg_bool(
             "run-ckpt-cli-mode",
             ["Validate", "Predict"],
@@ -559,7 +556,7 @@ impl FoloApp {
         let copy_btn = ui.sec_tip(
             "run-ckpt-cli-copy",
             copy_label,
-            Some("icons/copy.svg"),
+            "icons/copy.svg",
             "Copy command to clipboard",
             move |this, _, cx| this.copy_run_checkpoint_cli(&rid, mode, cx),
         );

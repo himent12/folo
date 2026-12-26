@@ -173,7 +173,7 @@ impl BenchUi<'_, '_, '_, '_> {
         })
     }
     pub(super) fn board_btn(&mut self, k: &str, l: &'static str, bid: String) -> S {
-        self.sec(k, l, Some("icons/arrow-left.svg"), move |this, w, cx| {
+        self.sec(k, l, "icons/arrow-left.svg", move |this, w, cx| {
             this.navigate(Route::Bench(bid.clone()), w, cx)
         })
     }
@@ -215,14 +215,6 @@ impl BenchUi<'_, '_, '_, '_> {
 }
 
 impl FoloApp {
-    pub(super) fn bui<'a, 'w, 'c, 'b>(
-        &'a self,
-        _t: Theme,
-        w: &'w Window,
-        cx: &'c mut Context<'b, Self>,
-    ) -> BenchUi<'a, 'w, 'c, 'b> {
-        self.kit(w, cx)
-    }
     pub(super) fn bench_ready(&self, id: &str) -> Option<&Bench> {
         self.bench.list.ready().and_then(|l| l.iter().find(|b| b.id == id))
     }

@@ -2,9 +2,10 @@
 
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
-use super::{BatchQaFilter, BtnState, col};
+use super::{BatchQaFilter, col};
 use crate::api::{ImageInfo, ModelMetrics, PredictResponse, ScoredBox, Split};
 use crate::app::FoloApp;
+use crate::controls::Btn;
 use crate::screens::page_header;
 use crate::theme::theme;
 use crate::ui::{Tone, counted, operating_conf};
@@ -195,35 +196,32 @@ impl FoloApp {
         let actions = if no_models {
             Vec::new()
         } else {
-            let st = |msg: &'static str, kbd| blocked.map_or(BtnState::Tip(msg.into(), kbd), BtnState::Off);
-            let mode_seg = self
-                .segmented(
-                    "play-mode",
-                    &["Single", "Compare A/B"],
-                    usize::from(self.play_compare.enabled),
-                    window,
-                    cx,
-                    std::rc::Rc::new(|this, i, _, cx| this.set_play_compare(i == 1, cx)),
-                )
-                .into_any_element();
-            let mut u = self.play_ctx(window, cx);
-            vec![
-                mode_seg,
-                u.sec_st(
-                    "play-open",
-                    "Open images",
-                    "icons/image-up.svg",
-                    st("Open one or more images", Some("Ctrl O")),
-                    |a, w, cx| a.pick_image(w, cx),
-                ),
-                u.sec_st(
-                    "play-open-folder",
-                    "Folder",
-                    "icons/folder-open.svg",
-                    st("Open a folder of images as a batch", None),
-                    |a, w, cx| a.pick_play_folder(w, cx),
-                ),
-            ]
+            let mut ui = self.kit(window, cx);
+            let mode = ui.seg(
+                "play-mode",
+                &["Single", "Compare A/B"],
+                usize::from(self.play_compare.enabled),
+                |app, i, cx| app.set_play_compare(i == 1, cx),
+            );
+            let images = ui.opt_tip(
+                "play-open",
+                "Open images",
+                Btn::Secondary,
+                "icons/image-up.svg",
+                blocked,
+                ("Open one or more images", Some("Ctrl O")),
+                Self::pick_image,
+            );
+            let folder = ui.opt_tip(
+                "play-open-folder",
+                "Folder",
+                Btn::Secondary,
+                "icons/folder-open.svg",
+                blocked,
+                ("Open a folder of images as a batch", None),
+                Self::pick_play_folder,
+            );
+            vec![mode.into_any_element(), images.into_any_element(), folder.into_any_element()]
         };
         let subtitle = if no_models {
             "Run a model on any image."

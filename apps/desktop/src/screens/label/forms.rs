@@ -32,8 +32,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let path_el = text_box(t, self, input, true, 34., window, cx).w_full();
-        let browse =
-            self.kit(window, cx).sec(browse_key, "Browse…", Some("icons/folder-open.svg"), on_browse);
+        let browse = self.kit(window, cx).sec(browse_key, "Browse…", "icons/folder-open.svg", on_browse);
         hstack(8.).pair(flex_cell(path_el), browse)
     }
 
@@ -55,7 +54,7 @@ impl FoloApp {
     ) -> AnyElement {
         let compact = prefix == "label-edit" && window.viewport_size().height < px(700.);
         let mut ui = self.kit(window, cx);
-        let cancel = ui.sec(&format!("{prefix}-cancel"), "Cancel", None, on_cancel);
+        let cancel = ui.plain(&format!("{prefix}-cancel"), "Cancel", on_cancel);
         let submit = ui.opt(
             &format!("{prefix}-submit"),
             if submitting { submit_spec.0 } else { submit_spec.1 },

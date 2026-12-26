@@ -32,12 +32,9 @@ impl FoloApp {
         let Some(job) = jobs.iter().find(|j| j.id == id).cloned() else {
             let back = self
                 .kit(window, cx)
-                .sec(
-                    "label-not-found-back",
-                    "All labeling jobs",
-                    Some("icons/arrow-left.svg"),
-                    |this, w, cx| this.navigate(Route::LabelJobs, w, cx),
-                )
+                .sec("label-not-found-back", "All labeling jobs", "icons/arrow-left.svg", |this, w, cx| {
+                    this.navigate(Route::LabelJobs, w, cx)
+                })
                 .into_any_element();
             let header = page_header(&t, "Labeling job", "Not found", vec![back]);
             let body = empty_panel(
@@ -115,18 +112,18 @@ impl FoloApp {
             "label-edit",
             "Edit job",
             Btn::Secondary,
-            Some("icons/pencil.svg"),
+            "icons/pencil.svg",
             edit_why,
             move |this, w, cx| this.edit_label_job(&jid_edit, w, cx),
         );
         let made_link = made_ds.map(|(target, label)| {
-            ui.sec("label-open-ds", label, Some("icons/database.svg"), move |this, w, cx| {
+            ui.sec("label-open-ds", label, "icons/database.svg", move |this, w, cx| {
                 this.navigate(Route::Dataset(target.clone()), w, cx)
             })
         });
         let jid_add = job.id.clone();
         let add_btn =
-            ui.sec("label-add-folder", "Add folder", Some("icons/folder-open.svg"), move |this, w, cx| {
+            ui.sec("label-add-folder", "Add folder", "icons/folder-open.svg", move |this, w, cx| {
                 this.open_add_label_folder(&jid_add, w, cx)
             });
         let job_for_export = job.clone();
@@ -134,7 +131,7 @@ impl FoloApp {
             "label-export-open",
             "Create dataset",
             export_variant,
-            Some("icons/database.svg"),
+            "icons/database.svg",
             export_why,
             move |this, w, cx| this.open_export_label_dataset(&job_for_export, w, cx),
         );
@@ -165,7 +162,7 @@ impl FoloApp {
         let mut actions = Vec::new();
         if stacked {
             actions.push(
-                ui.sec("label-jump-agent", "Agent", Some("icons/chevron-down.svg"), |this, w, cx| {
+                ui.sec("label-jump-agent", "Agent", "icons/chevron-down.svg", |this, w, cx| {
                     // Show the controls below the header, even when the header already peeks
                     // into the viewport. Focus reveal also handles very long instructions.
                     this.page_scroll.scroll_to_bottom();

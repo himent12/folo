@@ -1,8 +1,6 @@
 //! Image review workspace for Agent Labeling: status & class filters, interactive bounding-box
 //! toolbar, conflict/unsaved-edit notices, stage + box rail, and image filmstrip.
 
-use std::rc::Rc;
-
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -23,7 +21,7 @@ impl FoloApp {
     fn label_shortcuts(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         const KEY: &str = "label-shortcuts";
         let open = self.menu_open == Some(KEY);
-        let button = self.kit(window, cx).sec(KEY, "Shortcuts", Some("icons/keyboard.svg"), |this, _, cx| {
+        let button = self.kit(window, cx).sec(KEY, "Shortcuts", "icons/keyboard.svg", |this, _, cx| {
             let show = this.menu_open != Some(KEY);
             this.close_menus();
             if show {
@@ -117,7 +115,7 @@ impl FoloApp {
             if let Some(err) = images_load.and_then(|l| l.error()).cloned() {
                 let retry = self
                     .kit(window, cx)
-                    .pri("label-imgs-retry", "Retry", Some("icons/refresh-cw.svg"), move |this, _, cx| {
+                    .pri("label-imgs-retry", "Retry", "icons/refresh-cw.svg", move |this, _, cx| {
                         this.retry_label_job(&jid, cx)
                     })
                     .into_any_element();
@@ -138,12 +136,9 @@ impl FoloApp {
         if all_images.is_empty() {
             let cta = self.label.new_job.is_none().then(|| {
                 self.kit(window, cx)
-                    .pri(
-                        "label-imgs-empty-add",
-                        "Add folder",
-                        Some("icons/folder-open.svg"),
-                        move |this, w, cx| this.open_add_label_folder(&jid, w, cx),
-                    )
+                    .pri("label-imgs-empty-add", "Add folder", "icons/folder-open.svg", move |this, w, cx| {
+                        this.open_add_label_folder(&jid, w, cx)
+                    })
                     .into_any_element()
             });
             return empty_panel(
@@ -172,17 +167,16 @@ impl FoloApp {
             (LabelImageFilter::Pending, "Pending", pending_n),
             (LabelImageFilter::Failed, "Failed", failed_n),
         ];
-        let seg_labels: Vec<String> =
-            buckets.iter().map(|(_, s, n)| format!("{s}\u{a0}{}", int(*n as u64))).collect();
-        let seg_refs: Vec<&str> = seg_labels.iter().map(String::as_str).collect();
-        let cur_bucket = buckets.iter().position(|(b, _, _)| *b == self.label.img_filter).unwrap_or(0);
         let class_filter = self.label.class_filter;
         let (status_seg, class_menu) = {
             let mut ui = self.kit(window, cx);
             let jf = jid.clone();
-            let seg = ui.seg("label-img-filter", &seg_refs, cur_bucket, move |this, idx, cx| {
-                this.request_label_img_filter(&jf, buckets[idx.min(buckets.len() - 1)].0, cx);
-            });
+            let seg = ui.count_seg(
+                "label-img-filter",
+                buckets.map(|(f, label, count)| (f, label, int(count as u64))),
+                self.label.img_filter,
+                move |app, filter, cx| app.request_label_img_filter(&jf, filter, cx),
+            );
             let mut options = vec![("All classes".into(), Some(int(all_images.len() as u64).into()))];
             let mut swatches = vec![None];
             for (ci, name) in job.classes.iter().enumerate() {
@@ -194,17 +188,15 @@ impl FoloApp {
             }
             let jc = jid.clone();
             let selected = swatches.iter().position(|&s| s == class_filter).unwrap_or(0);
-            let class_menu = self.class_select(
+            let class_menu = ui.compact_select(
                 "label-filter-class",
                 options[selected].0.clone(),
                 options,
-                &swatches,
                 selected,
-                window,
-                cx,
-                Rc::new(move |this, idx, _, cx| {
+                &swatches,
+                move |this, idx, cx| {
                     this.request_label_class_filter(&jc, idx.checked_sub(1).map(|i| i as u32), cx);
-                }),
+                },
             );
             (seg, class_menu)
         };
@@ -242,7 +234,7 @@ impl FoloApp {
             }
             let mut ui = self.kit(window, cx);
             let jr = jid.clone();
-            let reset = ui.sec("label-imgs-reset", "Clear filters", None, move |this, _, cx| {
+            let reset = ui.plain("label-imgs-reset", "Clear filters", move |this, _, cx| {
                 this.label.img_filter = LabelImageFilter::All;
                 this.label.class_filter = None;
                 this.label.editor.pending_switch = None;
@@ -255,7 +247,7 @@ impl FoloApp {
                     "label-next-unlabeled",
                     "Next unlabeled",
                     Btn::Primary,
-                    Some("icons/target.svg"),
+                    "icons/target.svg",
                     busy.then_some("Saving…"),
                     ("Jump to the next pending or failed image in sequence", Some("U")),
                     move |this, _, cx| this.request_jump_next_unlabeled(&ju, cx),
@@ -492,13 +484,13 @@ impl FoloApp {
                 "label-next-unlabeled",
                 "Next unlabeled",
                 Btn::Secondary,
-                Some("icons/target.svg"),
+                "icons/target.svg",
                 busy.then_some("Saving…"),
                 ("Jump to the next pending or failed image in sequence", Some("U")),
                 move |this, _, cx| this.request_jump_next_unlabeled(&j_unlab, cx),
             );
             let skip_btn = (!reviewed).then(|| {
-                ui.sec("label-skip", "Skip", Some("icons/arrow-right.svg"), move |this, _, cx| {
+                ui.sec("label-skip", "Skip", "icons/arrow-right.svg", move |this, _, cx| {
                     this.request_step_label_image(&j_skip, 1, cx)
                 })
             });

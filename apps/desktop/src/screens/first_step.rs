@@ -3,8 +3,7 @@
 
 use folo_ui::{AnyElement, Context, IntoElement, Window};
 
-use crate::app::{FoloApp, Route, act};
-use crate::controls::Btn;
+use crate::app::{FoloApp, Route};
 
 /// The step a person on an empty server takes next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +26,17 @@ pub fn first_step(datasets: Option<usize>, runs: Option<usize>) -> FirstStep {
 }
 
 impl FoloApp {
+    /// Open the folder picker on the Datasets page, including from empty states.
+    pub(in crate::screens) fn add_first_dataset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Route::Datasets, w, cx);
+        self.add_dataset_folder(w, cx);
+    }
+
+    /// Open a fresh training form without preselecting a dataset.
+    pub(in crate::screens) fn start_new_run(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_run(None, w, cx);
+    }
+
     /// The server's next step, from the lists it has sent.
     pub(crate) fn next_first_step(&self) -> FirstStep {
         first_step(self.store.datasets.ready().map(Vec::len), self.store.runs.ready().map(Vec::len))
@@ -42,27 +52,12 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let button = match step {
-            FirstStep::AddDataset => self.button(
-                key,
-                "Add dataset",
-                Btn::Primary,
-                Some("icons/plus.svg"),
-                window,
-                cx,
-                act(|this, w, cx| {
-                    this.navigate(Route::Datasets, w, cx);
-                    this.add_dataset_folder(w, cx);
-                }),
-            ),
-            FirstStep::NewRun => self.button(
-                key,
-                "New run",
-                Btn::Primary,
-                Some("icons/plus.svg"),
-                window,
-                cx,
-                act(|this, w, cx| this.open_new_run(None, w, cx)),
-            ),
+            FirstStep::AddDataset => {
+                self.kit(window, cx).pri(key, "Add dataset", "icons/plus.svg", FoloApp::add_first_dataset)
+            }
+            FirstStep::NewRun => {
+                self.kit(window, cx).pri(key, "New run", "icons/plus.svg", FoloApp::start_new_run)
+            }
             FirstStep::Wait => return None,
         };
         Some(button.into_any_element())

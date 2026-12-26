@@ -73,7 +73,7 @@ impl FoloApp {
         };
         let page_scroll = self.page_scroll.clone();
 
-        let mut u = self.bui(*t, w, cx);
+        let mut u = self.kit(w, cx);
         let mut step_btn = |key, ic, tip, target_id: String| {
             let (bid, eid) = (b.id.clone(), e.id.clone());
             u.ico(key, ic, tip, move |this, _, cx| {
@@ -96,9 +96,7 @@ impl FoloApp {
         );
         let retry_btn = failed.then(|| {
             let (bid, iid) = (b.id.clone(), im.image.id.clone());
-            u.sec("eimg-detail-retry", "Retry", Some("icons/refresh-cw.svg"), move |this, _, cx| {
-                this.retry_bench_image(&bid, &iid, None, cx)
-            })
+            u.retry("eimg-detail-retry", move |this, _, cx| this.retry_bench_image(&bid, &iid, None, cx))
         });
         let (close_bid, close_img_id) = (b.id.clone(), im.image.id.clone());
         let close = u.ico("eimg-close", "icons/x.svg", "Close preview", move |this, w, cx| {

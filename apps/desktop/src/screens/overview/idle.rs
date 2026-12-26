@@ -5,7 +5,7 @@ use folo_ui::{AnyElement, Context, Hsla, IntoElement, ParentElement, SharedStrin
 
 use super::page::{hero_height, two_columns};
 use super::{hstack, mem_meter_data, sm, sm_tnum, vstack};
-use crate::app::{FoloApp, Route};
+use crate::app::FoloApp;
 use crate::theme::theme;
 use crate::ui::*;
 
@@ -80,14 +80,9 @@ impl FoloApp {
         let mut ui = self.kit(window, cx);
         let action = (!ds_failed).then(|| {
             if has_ds {
-                ui.pri("ov-empty-new", "New run", Some("icons/plus.svg"), |this, w, cx| {
-                    this.open_new_run(None, w, cx)
-                })
+                ui.pri("ov-empty-new", "New run", "icons/plus.svg", FoloApp::start_new_run)
             } else {
-                ui.pri("ov-empty-ds", "Add dataset", Some("icons/plus.svg"), |this, w, cx| {
-                    this.navigate(Route::Datasets, w, cx);
-                    this.add_dataset_folder(w, cx);
-                })
+                ui.pri("ov-empty-ds", "Add dataset", "icons/plus.svg", FoloApp::add_first_dataset)
             }
         });
         panel(&t)

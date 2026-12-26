@@ -92,8 +92,7 @@ impl FoloApp {
         let empty = |title, msg, tone| empty_state(&t, "icons/chart-line.svg", title, msg, tone);
         let body = match state {
             PerClass::Failed(message) => {
-                let retry =
-                    self.ui_ctx(window, cx).retry("per-class-retry", |this, _, cx| this.retry_all(cx));
+                let retry = self.kit(window, cx).retry("per-class-retry", |this, _, cx| this.retry_all(cx));
                 empty("Per-class metrics unavailable", &message, Tone::Danger).child(retry).into_any_element()
             }
             PerClass::NoEval => {

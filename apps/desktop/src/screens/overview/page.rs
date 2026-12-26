@@ -73,10 +73,10 @@ impl FoloApp {
                     "ov-open",
                     "Open image",
                     Btn::Secondary,
-                    Some("icons/image-up.svg"),
+                    "icons/image-up.svg",
                     open_blocked,
                     ("Run a model on an image", Some("Ctrl O")),
-                    |this, w, cx| this.pick_image(w, cx),
+                    FoloApp::pick_image,
                 )
                 .h(px(size::CONTROL_LG))
                 .into_any_element();
@@ -85,10 +85,10 @@ impl FoloApp {
                     "ov-new",
                     "New run",
                     Btn::Primary,
-                    Some("icons/plus.svg"),
+                    "icons/plus.svg",
                     blocked,
                     ("Start training", Some("Ctrl N")),
-                    |this, w, cx| this.open_new_run(None, w, cx),
+                    FoloApp::start_new_run,
                 )
                 .h(px(size::CONTROL_LG))
                 .into_any_element();

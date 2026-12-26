@@ -163,7 +163,7 @@ impl FoloApp {
                             .child_if(pinned, || icon("icons/pin.svg", 12., t.text_secondary)),
                     )
                     .children(nums([c.map50, c.map50_95, c.precision, c.recall], t.text_secondary));
-                self.mctx(window, cx)
+                self.kit(window, cx)
                     .bind_sm(el, &key, move |this, _, cx| {
                         this.pr_pin = (this.pr_pin != Some(class)).then_some(class);
                         cx.notify();
