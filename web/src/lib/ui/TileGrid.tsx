@@ -113,16 +113,16 @@ export default function TileGrid(props: TileGridProps) {
     await tick();
     el.querySelector<HTMLElement>(`[data-i="${j}"]`)?.focus({ preventScroll: true });
   }
-  // A reflow can reuse the focused cell for another image or remove its row entirely.
-  // Capture focus before reconciliation, then reveal the same index in the new layout.
+  // A narrower grid can reuse the focused cell. A shorter viewport can remove its row.
+  // Track dimensions only, so scrolling through the virtual rows never pulls focus back.
   let refocus = false;
   effect.pre(() => {
-    void cols.get(); void rowH.get();
+    void cols.get(); void rowH.get(); void vh.get();
     const active = document.activeElement;
     refocus = !!active?.matches('[role="gridcell"]') && !!el?.contains(active);
   });
   effect(() => {
-    void cols.get(); void rowH.get();
+    void cols.get(); void rowH.get(); void vh.get();
     if (!refocus) return;
     refocus = false;
     if (document.activeElement === document.body || el?.contains(document.activeElement))

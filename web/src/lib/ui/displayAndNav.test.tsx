@@ -134,8 +134,9 @@ describe('TileGrid', () => {
     let gridTop = 0, gridWidth = 800;
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) { return this.classList.contains('grid') ? gridWidth : 0; });
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) { return makeRect({ left: 0, top: this.classList.contains('grid') ? gridTop : 0, width: 800, height: 0, right: 0 }); });
-    vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(600);
+    const height = vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(600);
     return {
+      setHeight: (h: number) => height.mockReturnValue(h),
       setWidth: (w: number) => (gridWidth = w),
       scrollToTop: async (top: number, ms = 20) => { gridTop = top; window.dispatchEvent(new Event('scroll')); await vi.advanceTimersByTimeAsync(ms); flush(); },
       mountGrid: (over: Partial<TileGridProps> = {}) => mountUi(() => <TileGrid total={400} density="m" aspect={4 / 3} label={(i) => `tile ${i}`} onopen={() => {}} toolbar=".toolbar" tile={(i) => <span>{i()}</span>} {...over} />),
@@ -171,6 +172,44 @@ describe('TileGrid', () => {
     outside.focus();
     await resize(800);
     expect(document.activeElement).toBe(outside);
+  });
+
+  it('reveals a focused row on height-only resize but lets the user scroll away or change focus', async () => {
+    const g = setupGridEnv(), onopen = vi.fn();
+    g.setHeight(1200);
+    const { target } = g.mountGrid({ onopen }), grid = target.querySelector<HTMLElement>('.grid')!;
+    let y = 0;
+    vi.spyOn(grid, 'getBoundingClientRect').mockImplementation(() => makeRect({ top: -y }));
+    vi.spyOn(window, 'scrollY', 'get').mockImplementation(() => y);
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation((pos: number | ScrollToOptions) => {
+      if (typeof pos !== 'number') y = pos.top ?? y;
+    });
+    const cell = () => grid.querySelector<HTMLElement>('[data-i="20"]');
+    cell()!.focus();
+    g.setHeight(375);
+    window.dispatchEvent(new Event('resize'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(grid.getAttribute('aria-colcount')).toBe('4');
+    expect(y).toBeGreaterThan(0);
+    expect(document.activeElement).toBe(cell());
+    fireKey(cell()!, 'Enter');
+    expect(onopen).toHaveBeenCalledWith(20);
+
+    scroll.mockClear();
+    y = 3000;
+    window.dispatchEvent(new Event('scroll'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(cell()).toBeNull();
+    expect(scroll).not.toHaveBeenCalled();
+
+    grid.querySelector<HTMLElement>('[tabindex="0"]')!.focus();
+    g.setHeight(600);
+    window.dispatchEvent(new Event('resize'));
+    const outside = hostEl('button');
+    outside.focus();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(document.activeElement).toBe(outside);
+    expect(scroll).not.toHaveBeenCalled();
   });
 
   it('handles directional overscan, clamping, rAF scroll/resize coalescing, toolbar caching, and stable tabIdx', async () => {

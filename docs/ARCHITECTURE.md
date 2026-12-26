@@ -541,7 +541,7 @@ class-balance chips with windowed grid preloading and
 decode cancellation, persisted Run chart smoothing/log-Y with synced crosshair, CSV/JSON table exports for Models and
 Benchmarks, Web Worker external benchmark prediction parsing, Playground zoom/pan with quick JSON copy, and a Settings
 diagnostics panel with live ping latency and sanitized report copy. When the dataset image grid changes its
-column count or row height, it keeps the focused image in view so Enter opens the same image after a resize.
+column count, row height or viewport height, it keeps the focused image in view so Enter opens the same image.
 While an input method is composing text,
 the command palette leaves arrow keys, Enter and Ctrl/Cmd+K to the input method. See [web/README.md](../web/README.md).
 
