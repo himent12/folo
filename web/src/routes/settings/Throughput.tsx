@@ -31,6 +31,7 @@ export default function Throughput(props: { benchmark?: boolean }) {
   const p = defaults(props, { benchmark: false });
   const table = new Resource((s) => hub.api.throughput(s)), rows = computed(() => (table.data ? measuredRows(table.data) : null));
   const empty = computed(() => !!rows.get() && !rows.get()!.training.length && !rows.get()!.inference.length);
+  const readFailed = computed(() => table.error !== undefined || table.stale !== undefined);
   const now = signal(Date.now()), phone = new MediaQuery(media.phone, false);
   effect(() => { const t = setInterval(() => now.set(Date.now()), 30_000); return () => clearInterval(t); });
 
@@ -49,7 +50,10 @@ export default function Throughput(props: { benchmark?: boolean }) {
       const r = await hub.api.benchmark({});
       if (stale()) return;
       await table.refresh();
-      if (!stale()) toast.success('Measured', `${r.training.arch} at ${r.training.imgsz} px: ${num(r.train_imgs_per_s)} img/s training, ${latencyMs(r.latency_ms)} a prediction.`);
+      if (stale()) return;
+      const result = `${r.training.arch} at ${r.training.imgsz} px: ${num(r.train_imgs_per_s)} img/s training, ${latencyMs(r.latency_ms)} a prediction.`;
+      if (readFailed.get()) toast.info('Probe complete. Refresh failed.', result);
+      else toast.success('Measured', result);
     } catch (e) {
       if (!stale()) failure.set(e instanceof ApiError ? { message: e.message, hint: e.hint } : { message: e instanceof Error ? e.message : String(e) });
     } finally { if (alive && seq === measureSeq) measuring.set(false); }
@@ -77,8 +81,14 @@ export default function Throughput(props: { benchmark?: boolean }) {
         {phone.current && p.benchmark ? <div class="tp-measure">{measureButton()}</div> : null}
         {measuring.get() ? <p class="tp-status" role="status">Training, then predicting on {table.data ? deviceName(table.data.device_name) : 'this server'}: <span class="tp-clock num">{elapsed.get()} s <span class="faint">of up to 10 s</span></span></p>
           : failure.get() ? <p class="tp-status err" role="alert">{failure.get()!.message}{failure.get()!.hint ? <> <span class="faint">{failure.get()!.hint}</span></> : null}</p> : null}
+        {readFailed.get() ? (
+          <div class="tp-status tp-reload" role="status">
+            <span>{table.data && !empty.get() ? 'Could not refresh measurements. Showing previous results.' : 'Could not read the measurements.'}</span>
+            <Button size="sm" loading={table.refreshing} disabled={measuring.get() || isHubConnecting()} onclick={() => void table.refresh()}>Reload measurements</Button>
+          </div>
+        ) : null}
       </div>
-      {table.error && !table.data ? <p class="tp-empty">Could not read the measurements.</p>
+      {readFailed.get() && !list.get().length ? null
         : empty.get() ? <p class="tp-empty">Nothing measured here yet: runs and predictions add their speed as they go{p.benchmark ? ', or measure now' : ''}.</p>
           : rows.get() && !list.get().length ? <p class="tp-empty">{view.get() === 'training' ? 'No training measured here yet.' : 'No predictions measured here yet.'}</p>
             : rows.get() ? (
@@ -127,6 +137,7 @@ css`
   .tp-note, .tp-meta, .tp-empty, .tp-status .faint, .tp-row.other td { color: var(--text-tertiary); }
   .tp-status, .tp-set { color: var(--text-secondary); }
   .tp-status.err { color: var(--danger-text); }
+  .tp-reload { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); color: var(--warning-text); }
   .tp-clock, .tp-val, .tp-scroll .table td, .tp-scroll .table th { white-space: nowrap; }
   .tp-empty { padding: 0 var(--space-4) var(--space-4); }
   .tp-scroll { overflow-x: auto; }

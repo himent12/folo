@@ -331,6 +331,29 @@ describe('Settings panels: ConnectionPanel, DiagnosticsPanel, Throughput, and Ap
     await until(() => toastErr.mock.calls.length, 'missing clipboard toast'); expect(toastErr.mock.calls[0]![1]).toBe('Could not copy diagnostics');
   });
 
+  it('marks old throughput results after a successful probe and retries only the read', async () => {
+    const api = new MockApi('normal', 0);
+    const reads = vi.spyOn(api, 'throughput'), probes = vi.spyOn(api, 'benchmark');
+    setupHub(api);
+    const { target } = mountView(() => <Throughput benchmark />);
+    const rows = () => qa('.tp-row', target).map(textOf);
+    await until(() => rows().length === 3, 'initial measurements');
+    const initial = rows();
+    reads.mockRejectedValueOnce(new ApiError(503, 'offline', 'offline'));
+    click(btn(target, 'Measure now'));
+    await until(() => toast.items.length, 'probe result');
+    expect(rows()).toEqual(initial);
+    expect(textOf(q('[role="status"]', target))).toContain('Showing previous results');
+    expect(toast.items[0]).toMatchObject({ tone: 'info', detail: expect.stringContaining('320 px') });
+
+    click(btn(target, 'Reload measurements'));
+    await until(() => rows().length === 4, 'refreshed measurements');
+    expect(rows()[0]).toContain('320 px');
+    expect(q('[role="status"]', target)).toBeNull();
+    expect(reads).toHaveBeenCalledTimes(3);
+    expect(probes).toHaveBeenCalledTimes(1);
+  });
+
   it('verifies Throughput table/phone/probes/guards and Appearance theme switching, imports, overflow (#382), quota & fonts cleanup', async () => {
     const rowsOf = (root: HTMLElement) => qa('.tp-row', root).map(textOf);
     const cellsOf = (root: HTMLElement) => { const heads = qa('#throughput thead th', root).map((th) => th.textContent!.trim()); return qa('.tp-row', root).map((r) => Object.fromEntries(qa('td', r).map((td, i) => [heads[i], textOf(td)]))); };
