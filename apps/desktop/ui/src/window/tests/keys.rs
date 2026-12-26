@@ -32,31 +32,23 @@ fn bindings_then_key_listeners_then_text_input_in_gpui_order() {
             cx.bind_keys([KeyBinding::new("a", Alpha, Some("Inner")), KeyBinding::new("b", Beta, None)]);
             (cx.focus_handle(), cx.focus_handle())
         },
-        move |(outer, inner): &(FocusHandle, FocusHandle), _, _| {
-            let (rc, rb, ra, cb, ca) = (
-                push_fn(&ev, "root capture"),
-                push_fn(&ev, "root key"),
-                push_fn(&ev, "root beta"),
-                push_fn(&ev, "child key"),
-                push_fn(&ev, "child alpha"),
-            );
+        move |(outer, inner): &(FocusHandle, FocusHandle)| {
             let (pf, pl) = (inner.clone(), ev.clone());
             div()
                 .key_context("Root")
                 .track_focus(outer)
                 .size_full()
-                .capture_key_down(move |_, _, _| rc())
-                .on_key_down(move |_, _, _| rb())
-                .on_action(move |_: &Beta, _, _| ra())
+                .capture_key_down(record(&ev, "root capture"))
+                .on_key_down(record(&ev, "root key"))
+                .on_action(record::<Beta>(&ev, "root beta"))
                 .child(
                     box_div(50., 20.)
                         .key_context("Inner")
                         .track_focus(inner)
-                        .on_key_down(move |_, _, _| cb())
-                        .on_action(move |_: &Alpha, _, _| ca())
+                        .on_key_down(record(&ev, "child key"))
+                        .on_action(record::<Alpha>(&ev, "child alpha"))
                         .child(paint_hook(move |w, cx| w.handle_input(&pf, Probe(pl.clone()), cx))),
                 )
-                .into_any_element()
         },
     );
     w.with(|win, _| win.focus(&inner));
@@ -81,13 +73,7 @@ fn tab_order_focus_on_mouse_down_and_shared_tab_stop_mutation() {
         300.,
         100.,
         |cx| (0..4).map(|i| cx.focus_handle().tab_stop(i != 2)).collect::<Vec<_>>(),
-        |hs, _, _| {
-            div()
-                .flex()
-                .size_full()
-                .children(hs.iter().map(|h| box_div(50., 20.).track_focus(h)))
-                .into_any_element()
-        },
+        |hs| div().flex().size_full().children(hs.iter().map(|h| box_div(50., 20.).track_focus(h))),
     );
     let focused =
         |w: &mut Win| w.with(|win, cx| win.focused(cx).and_then(|h| handles.iter().position(|x| *x == h)));
@@ -115,10 +101,10 @@ fn tab_order_focus_on_mouse_down_and_shared_tab_stop_mutation() {
         300.,
         100.,
         |cx| (0..3).map(|_| cx.focus_handle().tab_stop(true)).collect::<Vec<_>>(),
-        |hs, _, _| {
+        |hs| {
             let children: Vec<_> = hs.iter().map(|h| box_div(50., 20.).track_focus(h)).collect();
             let _ = hs[1].clone().tab_stop(false);
-            div().flex().size_full().children(children).into_any_element()
+            div().flex().size_full().children(children)
         },
     );
     let mut next2 = || {

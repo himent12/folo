@@ -133,9 +133,9 @@ Where the tests are:
 A test opens a window on the headless platform through `HeadlessApp` (`src/headless_app.rs`): build state with
 `update`, feed input with `simulate_input`, move the fake clock with `advance_clock` (`advance_clock_held` while
 the test holds background jobs back), pump with `run_until_idle`, then draw with `frame` (the framebuffer) or read
-the `scene`. `open` in `src/window/tests/mod.rs` is the smallest
-example: a `HeadlessApp` with `HeadlessOptions { size, scale_factor, text: TextBackend::Fixed }`, one window
-whose view renders a closure, and its first frame drawn. The app's own tests use the same harness
+the `scene`. `Win::open` in `src/window/tests/mod.rs` creates a `HeadlessApp` with `TextBackend::Fixed`,
+opens a window whose view renders a closure, and draws the first frame. Use `Win::mount` with your own app
+and window options to delay that first frame until the test calls `frame`. The app's own tests use the same harness
 (`apps/desktop/src/app/tests.rs`). File dialogs answer at once with what `HeadlessPlatform::answer_prompts` set
 (the paths picked, or `None`: cancelled, the default); a file dropped on a window is
 `PlatformInput::FileDrop` with its paths built by `ExternalPaths::new`.

@@ -15,7 +15,7 @@ const REQ_PRESENT: RequestFrameOptions =
 
 #[test]
 fn idle_resize_zero_size_present_and_noop_callbacks() {
-    let mut w = Win::open_1x(200., 100., |_, _| div().size_full().bg(color(1)).into_any_element());
+    let mut w = Win::open_1x(200., 100., || div().size_full().bg(color(1)));
     assert!(!w.is_dirty());
     w.clear_frame_requested();
     let drawn = w.frame_count();
@@ -90,12 +90,12 @@ fn idle_resize_zero_size_present_and_noop_callbacks() {
 fn animation_frames_scroll_handle_and_appearance_callback() {
     let frames_left = Rc::new(Cell::new(2));
     let fl = frames_left.clone();
-    let mut w = Win::open_1x(100., 100., move |win, _| {
+    let mut w = Win::open(100., 100., 1.0, move |win, _| {
         if fl.get() > 0 {
             fl.set(fl.get() - 1);
             win.request_animation_frame();
         }
-        div().size_full().into_any_element()
+        div().size_full()
     });
     assert!(w.is_dirty());
     w.frame();
@@ -105,14 +105,13 @@ fn animation_frames_scroll_handle_and_appearance_callback() {
 
     let handle = ScrollHandle::new();
     let h2 = handle.clone();
-    let mut s = Win::open_1x(200., 100., move |_, _| {
+    let mut s = Win::open_1x(200., 100., move || {
         div()
             .id("list")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&h2)
             .children((0..10).map(|i| div().h(px(30.)).flex_none().bg(color(i))))
-            .into_any_element()
     });
     assert_eq!(
         (handle.max_offset(), handle.bounds(), handle.bounds_for_item(3).unwrap().origin.y),
@@ -159,18 +158,11 @@ fn text_style_stack_and_deferred_prepaint_inheritance() {
 
     let observed: Rc<RefCell<Option<TextStyle>>> = Rc::default();
     let obs = observed.clone();
-    let mut w = Win::open_1x(200., 100., move |_, _| {
+    let mut w = Win::open_1x(200., 100., move || {
         let obs = obs.clone();
-        div()
-            .size_full()
-            .text_color(color(4))
-            .text_size(px(19.))
-            .text_right()
-            .child(deferred(
-                canvas(move |_, win, _| *obs.borrow_mut() = Some(win.text_style()), |_, (), _, _| {})
-                    .size_full(),
-            ))
-            .into_any_element()
+        div().size_full().text_color(color(4)).text_size(px(19.)).text_right().child(deferred(
+            canvas(move |_, win, _| *obs.borrow_mut() = Some(win.text_style()), |_, (), _, _| {}).size_full(),
+        ))
     });
     let seen = observed.borrow().clone().expect("deferred prepainted");
     assert_eq!((seen.color, seen.font_size, seen.text_align), (color(4), px(19.).into(), TextAlign::Right));
@@ -231,7 +223,7 @@ fn global_element_id_interning_eviction_and_compute_style_state_preservation() {
     let seen_ids: Rc<RefCell<Vec<GlobalElementId>>> = Rc::default();
     let placeholder = Rc::new(Cell::new(false));
     let (sh, si, ph) = (show.clone(), seen_ids.clone(), placeholder.clone());
-    let mut w = Win::open_1x(200., 100., move |win, cx| {
+    let mut w = Win::open(200., 100., 1.0, move |win, cx| {
         win.with_id("scope", |win| {
             win.with_global_id(ElementId::from("stable"), |id, _| si.borrow_mut().push(id.clone()));
             if sh.get() {
