@@ -43,9 +43,7 @@ fn check_rgb_4d(t: &Tensor, op: &str) -> Result<()> {
     let (_, c, _, _) = t.dims4().map_err(|_| {
         WorldError::Invalid(format!("PixelIdentityCodec::{op}: expected [B, 3, H, W], got {:?}", t.dims()))
     })?;
-    if c != 3 {
-        return Err(WorldError::Invalid(format!("PixelIdentityCodec::{op}: expected 3 channels, got {c}")));
-    }
+    invalid_if!(c != 3, "PixelIdentityCodec::{op}: expected 3 channels, got {c}");
     Ok(())
 }
 
@@ -187,12 +185,11 @@ pub(crate) fn with_dataset_rgb24(
     } else {
         folo_data::world::resize_frame(&raw, target_size, folo_data::world::ResizeMode::default())
     };
-    if img.data.len() != expected_bytes {
-        return Err(WorldError::Invalid(format!(
-            "{op}: frame ({ep}, {fi}) RGB length {} != expected {expected_bytes}",
-            img.data.len()
-        )));
-    }
+    invalid_if!(
+        img.data.len() != expected_bytes,
+        "{op}: frame ({ep}, {fi}) RGB length {} != expected {expected_bytes}",
+        img.data.len()
+    );
     f(&img.data);
     Ok(())
 }
@@ -201,14 +198,13 @@ pub(crate) fn with_dataset_rgb24(
 pub fn image_to_neg_one_tensor(img: &Image, device: Device, dtype: DType) -> Result<Tensor> {
     let (w, h) = (img.width as usize, img.height as usize);
     let plane = w * h;
-    if img.data.len() != plane * 3 {
-        return Err(WorldError::Invalid(format!(
-            "image buffer length {} does not match {}x{}x3",
-            img.data.len(),
-            w,
-            h
-        )));
-    }
+    invalid_if!(
+        img.data.len() != plane * 3,
+        "image buffer length {} does not match {}x{}x3",
+        img.data.len(),
+        w,
+        h
+    );
     let mut planar = vec![0.0f32; 3 * plane];
     pack_rgb_neg_one(&img.data, &mut planar, plane);
     to_device_dtype(Tensor::from_vec(planar, [1, 3, h, w])?, device, dtype)
@@ -273,9 +269,7 @@ pub fn images_to_context_tensor(
     device: Device,
     dtype: DType,
 ) -> Result<Tensor> {
-    if frames.is_empty() {
-        return Err(WorldError::Invalid("context frames cannot be empty".into()));
-    }
+    invalid_if!(frames.is_empty(), "context frames cannot be empty");
     check_pos_usize(context_len, "context_len")?;
     let total_elems = checked_context_ep_elems(context_len, expected_size, "context tensor")?;
     let mut buf = vec![0.0f32; total_elems];
@@ -293,13 +287,9 @@ pub(crate) fn images_batch_to_context_tensor(
     device: Device,
     dtype: DType,
 ) -> Result<Tensor> {
-    if episodes.is_empty() {
-        return Err(WorldError::Invalid("context episode batch cannot be empty".into()));
-    }
+    invalid_if!(episodes.is_empty(), "context episode batch cannot be empty");
     for (ep_idx, frames) in episodes.iter().enumerate() {
-        if frames.is_empty() {
-            return Err(WorldError::Invalid(format!("context frames for branch {ep_idx} cannot be empty")));
-        }
+        invalid_if!(frames.is_empty(), "context frames for branch {ep_idx} cannot be empty");
     }
     check_pos_usize(context_len, "context_len")?;
     let b = episodes.len();

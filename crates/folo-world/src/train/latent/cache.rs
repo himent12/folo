@@ -89,9 +89,7 @@ impl LatentEpisodeCache {
         encode_batch_size: usize,
         include_flipped: bool,
     ) -> Result<Self> {
-        if ds.is_empty() {
-            return Err(WorldError::Invalid("LatentEpisodeCache: dataset has zero episodes".into()));
-        }
+        invalid_if!(ds.is_empty(), "LatentEpisodeCache: dataset has zero episodes");
         check_pos_usize(encode_batch_size, "LatentEpisodeCache: encode_batch_size")?;
         let down = vae.spatial_downsample();
         let c_z = vae.latent_channels();
@@ -312,12 +310,11 @@ fn encode_rgb_chunk(
     with_autocast(false, || -> Result<Vec<f32>> {
         let t = to_device_if_needed(Tensor::from_vec(rgb_buf, [batch, 3, h, w])?, device)?;
         let vals = tensor_to_cpu_f32(&vae.encode(&t)?)?;
-        if vals.len() != expected_elems {
-            return Err(WorldError::Invalid(format!(
-                "LatentEpisodeCache: WorldVae::encode returned {} elems, expected {expected_elems}",
-                vals.len()
-            )));
-        }
+        invalid_if!(
+            vals.len() != expected_elems,
+            "LatentEpisodeCache: WorldVae::encode returned {} elems, expected {expected_elems}",
+            vals.len()
+        );
         Ok(vals)
     })
 }

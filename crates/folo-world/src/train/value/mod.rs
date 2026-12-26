@@ -51,34 +51,31 @@ pub fn compute_lambda_returns(
     gamma: f32,
     lambda: f32,
 ) -> Result<Vec<f32>> {
-    if rewards.len() != done_flags.len() {
-        return Err(WorldError::Invalid(format!(
-            "compute_lambda_returns: rewards len ({}) != done_flags len ({})",
-            rewards.len(),
-            done_flags.len()
-        )));
-    }
+    invalid_if!(
+        rewards.len() != done_flags.len(),
+        "compute_lambda_returns: rewards len ({}) != done_flags len ({})",
+        rewards.len(),
+        done_flags.len()
+    );
     check_unit_f32(gamma, "compute_lambda_returns: gamma")?;
     check_unit_f32(lambda, "compute_lambda_returns: lambda")?;
 
     let t_len = rewards.len();
     if t_len == 0 {
-        if bootstrap_values.len() > 1 {
-            return Err(WorldError::Invalid(format!(
-                "compute_lambda_returns: empty rewards requires 0 or 1 bootstrap_values, got {}",
-                bootstrap_values.len()
-            )));
-        }
+        invalid_if!(
+            bootstrap_values.len() > 1,
+            "compute_lambda_returns: empty rewards requires 0 or 1 bootstrap_values, got {}",
+            bootstrap_values.len()
+        );
         check_all_finite_f32(bootstrap_values, "compute_lambda_returns", "bootstrap_values")?;
         return Ok(Vec::new());
     }
-    if bootstrap_values.len() != t_len + 1 {
-        return Err(WorldError::Invalid(format!(
-            "compute_lambda_returns: expected bootstrap_values len {} (rewards.len() + 1), got {}",
-            t_len + 1,
-            bootstrap_values.len()
-        )));
-    }
+    invalid_if!(
+        bootstrap_values.len() != t_len + 1,
+        "compute_lambda_returns: expected bootstrap_values len {} (rewards.len() + 1), got {}",
+        t_len + 1,
+        bootstrap_values.len()
+    );
     check_all_finite_f32(rewards, "compute_lambda_returns", "rewards")?;
     check_all_finite_f32(bootstrap_values, "compute_lambda_returns", "bootstrap_values")?;
 
@@ -103,11 +100,10 @@ pub fn compute_lambda_returns(
             }
         };
         let ret_f32 = ret_t as f32;
-        if !ret_f32.is_finite() {
-            return Err(WorldError::Invalid(format!(
-                "compute_lambda_returns: return at step {t} ({ret_t}) overflowed f32"
-            )));
-        }
+        invalid_if!(
+            !ret_f32.is_finite(),
+            "compute_lambda_returns: return at step {t} ({ret_t}) overflowed f32"
+        );
         returns[t] = ret_f32;
         next_ret = ret_t;
     }
@@ -263,12 +259,11 @@ impl ValueHeadTrainConfig {
     /// Validate all training hyperparameters.
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
-        if self.image_size[0] == 0 || self.image_size[1] == 0 {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainConfig: image_size {:?} must be non-zero",
-                self.image_size
-            )));
-        }
+        invalid_if!(
+            self.image_size[0] == 0 || self.image_size[1] == 0,
+            "ValueHeadTrainConfig: image_size {:?} must be non-zero",
+            self.image_size
+        );
         check_pos_usize(self.epochs, "ValueHeadTrainConfig: epochs")?;
         check_pos_usize(self.batch_size, "ValueHeadTrainConfig: batch_size")?;
         check_pos_usize(self.encode_batch_size, "ValueHeadTrainConfig: encode_batch_size")?;
@@ -301,41 +296,33 @@ pub struct ValueEpisode {
 impl ValueEpisode {
     /// Validate internal shapes, transition counts, and finiteness.
     pub fn validate(&self) -> Result<()> {
-        if self.num_frames < 2 {
-            return Err(WorldError::Invalid(format!(
-                "ValueEpisode: num_frames must be >= 2, got {}",
-                self.num_frames
-            )));
-        }
+        invalid_if!(self.num_frames < 2, "ValueEpisode: num_frames must be >= 2, got {}", self.num_frames);
         let [c, h, w] = self.frame_shape;
-        if c == 0 || h == 0 || w == 0 {
-            return Err(WorldError::Invalid(format!(
-                "ValueEpisode: frame_shape {:?} must be non-zero",
-                self.frame_shape
-            )));
-        }
+        invalid_if!(
+            c == 0 || h == 0 || w == 0,
+            "ValueEpisode: frame_shape {:?} must be non-zero",
+            self.frame_shape
+        );
         let expected_elems = self
             .num_frames
             .checked_mul(c)
             .and_then(|v| v.checked_mul(h))
             .and_then(|v| v.checked_mul(w))
             .ok_or_else(|| WorldError::Invalid("ValueEpisode: frame buffer size overflow".into()))?;
-        if self.frames.len() != expected_elems {
-            return Err(WorldError::Invalid(format!(
-                "ValueEpisode: frames len {} != expected {expected_elems} for {}x{:?}",
-                self.frames.len(),
-                self.num_frames,
-                self.frame_shape
-            )));
-        }
+        invalid_if!(
+            self.frames.len() != expected_elems,
+            "ValueEpisode: frames len {} != expected {expected_elems} for {}x{:?}",
+            self.frames.len(),
+            self.num_frames,
+            self.frame_shape
+        );
         let t_len = self.num_frames - 1;
-        if self.rewards.len() != t_len || self.dones.len() != t_len {
-            return Err(WorldError::Invalid(format!(
-                "ValueEpisode: rewards len ({}) and dones len ({}) must equal num_frames - 1 ({t_len})",
-                self.rewards.len(),
-                self.dones.len()
-            )));
-        }
+        invalid_if!(
+            self.rewards.len() != t_len || self.dones.len() != t_len,
+            "ValueEpisode: rewards len ({}) and dones len ({}) must equal num_frames - 1 ({t_len})",
+            self.rewards.len(),
+            self.dones.len()
+        );
         check_all_finite_f32(&self.rewards, "ValueEpisode", "rewards")
     }
 

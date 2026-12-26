@@ -99,13 +99,12 @@ pub trait BranchScorer {
     ) -> Result<StepScore> {
         let active = ctx.active_branches;
         let (custom_rewards, custom_dones) = self.score_step(ctx)?;
-        if custom_rewards.len() != active || custom_dones.len() != active {
-            return Err(WorldError::Invalid(format!(
-                "BranchScorer::score_step returned ({}, {}) entries, expected ({active}, {active})",
-                custom_rewards.len(),
-                custom_dones.len()
-            )));
-        }
+        invalid_if!(
+            custom_rewards.len() != active || custom_dones.len() != active,
+            "BranchScorer::score_step returned ({}, {}) entries, expected ({active}, {active})",
+            custom_rewards.len(),
+            custom_dones.len()
+        );
         let rewards = slice_f32_to_f64(&custom_rewards);
         let done_probs = slice_f32_to_f64(&custom_dones);
         let alive_probs = dones_to_alive_f64(&done_probs);
@@ -148,9 +147,7 @@ pub(crate) fn narrow_batch(t: &Tensor, batch: usize, active: usize) -> Result<Te
 #[inline]
 pub(crate) fn checked_f64_to_f32(val: f64, label: &str) -> Result<f32> {
     let f = val as f32;
-    if !f.is_finite() {
-        return Err(WorldError::Invalid(format!("{label} ({val}) is non-finite in f32")));
-    }
+    invalid_if!(!f.is_finite(), "{label} ({val}) is non-finite in f32");
     Ok(f)
 }
 
@@ -192,13 +189,12 @@ impl TrajectoryAccumulator {
         terminal_penalty: f32,
         survival_weighting: bool,
     ) -> Result<Self> {
-        if returns.len() != survivals.len() {
-            return Err(WorldError::Invalid(format!(
-                "TrajectoryAccumulator::from_initial: returns len {} != survivals len {}",
-                returns.len(),
-                survivals.len()
-            )));
-        }
+        invalid_if!(
+            returns.len() != survivals.len(),
+            "TrajectoryAccumulator::from_initial: returns len {} != survivals len {}",
+            returns.len(),
+            survivals.len()
+        );
         Ok(Self {
             returns,
             survivals,
@@ -220,13 +216,12 @@ impl TrajectoryAccumulator {
         done_probs: &[f32],
     ) -> Result<()> {
         let n = self.returns.len();
-        if rewards.len() != n || done_probs.len() != n {
-            return Err(WorldError::Invalid(format!(
-                "TrajectoryAccumulator: expected {n} rewards and done_probs, got {} and {}",
-                rewards.len(),
-                done_probs.len()
-            )));
-        }
+        invalid_if!(
+            rewards.len() != n || done_probs.len() != n,
+            "TrajectoryAccumulator: expected {n} rewards and done_probs, got {} and {}",
+            rewards.len(),
+            done_probs.len()
+        );
         let rew_f64 = slice_f32_to_f64(rewards);
         let done_f64 = slice_f32_to_f64(done_probs);
         let alive_f64 = dones_to_alive_f64(&done_f64);
@@ -243,14 +238,13 @@ impl TrajectoryAccumulator {
         terminal_bonus_unweighted: Option<&[f64]>,
     ) -> Result<()> {
         let n = self.returns.len();
-        if rewards.len() != n || done_probs.len() != n || alive_probs.len() != n {
-            return Err(WorldError::Invalid(format!(
-                "TrajectoryAccumulator: expected {n} rewards, done_probs, and alive_probs, got {}, {}, and {}",
-                rewards.len(),
-                done_probs.len(),
-                alive_probs.len()
-            )));
-        }
+        invalid_if!(
+            rewards.len() != n || done_probs.len() != n || alive_probs.len() != n,
+            "TrajectoryAccumulator: expected {n} rewards, done_probs, and alive_probs, got {}, {}, and {}",
+            rewards.len(),
+            done_probs.len(),
+            alive_probs.len()
+        );
         let bonuses = [
             (terminal_bonus_survival_weighted, true, "survival-weighted"),
             (terminal_bonus_unweighted, false, "unweighted"),
@@ -270,11 +264,10 @@ impl TrajectoryAccumulator {
         let mut next_survivals = Vec::with_capacity(n);
         for b in 0..n {
             let (r, d_raw, a_raw) = (rewards[b], done_probs[b], alive_probs[b]);
-            if !r.is_finite() || !d_raw.is_finite() || !a_raw.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite reward ({r}) or done_prob ({d_raw})"
-                )));
-            }
+            invalid_if!(
+                !r.is_finite() || !d_raw.is_finite() || !a_raw.is_finite(),
+                "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite reward ({r}) or done_prob ({d_raw})"
+            );
             let d = d_raw.clamp(0.0, 1.0);
             let a = a_raw.clamp(0.0, 1.0);
             let s = self.survivals[b];
@@ -288,20 +281,18 @@ impl TrajectoryAccumulator {
             for &(tb, surv_weighted, kind) in &bonuses {
                 if let Some(tb) = tb {
                     let bonus = tb[b];
-                    if !bonus.is_finite() {
-                        return Err(WorldError::Invalid(format!(
-                            "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite {kind} terminal bonus ({bonus})"
-                        )));
-                    }
+                    invalid_if!(
+                        !bonus.is_finite(),
+                        "TrajectoryAccumulator: branch {b} step {rollout_step} produced non-finite {kind} terminal bonus ({bonus})"
+                    );
                     term_val += if surv_weighted { next_surv * bonus } else { bonus };
                 }
             }
             let next_ret = self.returns[b] + gamma_t * step_val + gamma_t * term_val;
-            if !next_ret.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "TrajectoryAccumulator: branch {b} step {rollout_step} return overflowed to non-finite"
-                )));
-            }
+            invalid_if!(
+                !next_ret.is_finite(),
+                "TrajectoryAccumulator: branch {b} step {rollout_step} return overflowed to non-finite"
+            );
             next_returns.push(next_ret);
             next_survivals.push(next_surv);
         }
@@ -352,18 +343,16 @@ impl TrajectoryAccumulator {
         actions: &[Action],
         scorer: Option<&mut (dyn BranchScorer + 'a)>,
     ) -> Result<()> {
-        if active_branches != self.returns.len() {
-            return Err(WorldError::Invalid(format!(
-                "TrajectoryAccumulator::accumulate_step: active_branches ({active_branches}) != accumulator len ({})",
-                self.returns.len()
-            )));
-        }
-        if actions.len() < active_branches {
-            return Err(WorldError::Invalid(format!(
-                "TrajectoryAccumulator::accumulate_step: actions len ({}) < active_branches ({active_branches})",
-                actions.len()
-            )));
-        }
+        invalid_if!(
+            active_branches != self.returns.len(),
+            "TrajectoryAccumulator::accumulate_step: active_branches ({active_branches}) != accumulator len ({})",
+            self.returns.len()
+        );
+        invalid_if!(
+            actions.len() < active_branches,
+            "TrajectoryAccumulator::accumulate_step: actions len ({}) < active_branches ({active_branches})",
+            actions.len()
+        );
         let scores = extract_step_scores(step, active_branches)?;
         if let Some(scorer) = scorer {
             let model_dones_f32: Vec<f32> =
@@ -415,11 +404,10 @@ impl TrajectoryAccumulator {
     /// validating that every entry is finite.
     pub(crate) fn finish_f64(self) -> Result<(Vec<f64>, Vec<f64>)> {
         for (b, (&r, &s)) in self.returns.iter().zip(&self.survivals).enumerate() {
-            if !r.is_finite() || !s.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "TrajectoryAccumulator::finish_f64: branch {b} return ({r}) or survival ({s}) is non-finite"
-                )));
-            }
+            invalid_if!(
+                !r.is_finite() || !s.is_finite(),
+                "TrajectoryAccumulator::finish_f64: branch {b} return ({r}) or survival ({s}) is non-finite"
+            );
         }
         Ok((self.returns, self.survivals))
     }
@@ -456,11 +444,10 @@ pub(crate) fn extract_step_scores(
     active_branches: usize,
 ) -> Result<ExtractedStepScores> {
     let b = step.batch_size();
-    if active_branches > b {
-        return Err(WorldError::Invalid(format!(
-            "extract_step_scores: active_branches ({active_branches}) exceeds step batch_size ({b})"
-        )));
-    }
+    invalid_if!(
+        active_branches > b,
+        "extract_step_scores: active_branches ({active_branches}) exceeds step batch_size ({b})"
+    );
     if active_branches == 0 {
         return Ok(ExtractedStepScores {
             rewards: Vec::new(),
@@ -470,18 +457,8 @@ pub(crate) fn extract_step_scores(
     }
 
     // Validate full-batch reward shape, then slice to `0..active_branches` before decoding.
-    let reward_view = match &step.reward_tensor {
-        Some(t) => {
-            if t.dims() != [b, 1] && t.dims() != [b] {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutStep::rewards: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}",
-                    t.dims()
-                )));
-            }
-            Some(narrow_batch(t, b, active_branches)?)
-        }
-        None => None,
-    };
+    let reward_view =
+        step.checked_reward_tensor("rewards")?.map(|t| narrow_batch(t, b, active_branches)).transpose()?;
     let reward_step = BatchedRolloutStep {
         frames: None,
         raw_latents: narrow_batch(&step.raw_latents, b, active_branches)?,
@@ -492,23 +469,13 @@ pub(crate) fn extract_step_scores(
     let rewards = reward_step.rewards()?.unwrap_or_else(|| vec![0.0; active_branches]);
 
     // Decode both `P(terminated)` and `P(running)` directly in `f64` from active-lane logits.
-    let (done_probs_f64, alive_probs_f64) = match &step.done_logits {
+    let (done_probs_f64, alive_probs_f64) = match step.checked_done_logits("done_probs")? {
         Some(t) => {
-            if t.dims() != [b, 2] {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutStep::done_probs: expected done_logits shape [{b}, 2], got {:?}",
-                    t.dims()
-                )));
-            }
             let vals = tensor_to_cpu_f32(&narrow_batch(t, b, active_branches)?)?;
             let mut dones = Vec::with_capacity(active_branches);
             let mut alives = Vec::with_capacity(active_branches);
             for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
-                if !l0.is_finite() || !l1.is_finite() {
-                    return Err(WorldError::Invalid(format!(
-                        "BatchedRolloutStep::done_probs: branch {branch} contains non-finite logits ({l0}, {l1})"
-                    )));
-                }
+                BatchedRolloutStep::check_done_pair("done_probs", branch, l0, l1)?;
                 let diff = f64::from(l0) - f64::from(l1);
                 let (p_done, p_alive) = if diff >= 0.0 {
                     let e = (-diff).exp();

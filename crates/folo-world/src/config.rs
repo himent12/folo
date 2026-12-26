@@ -417,37 +417,34 @@ impl WorldModelConfig {
         const MAX_LATENT_CHANNELS: usize = 512;
         check_pos_usize(self.context_len, "context_len")?;
         check_range_usize(self.latent_channels, 1, MAX_LATENT_CHANNELS, "latent_channels")?;
-        if self.context_len.checked_add(1).and_then(|n| n.checked_mul(self.latent_channels)).is_none() {
-            return Err(WorldError::Invalid("WorldModelConfig: in_channels overflows usize".into()));
-        }
-        if self.latent_channels != 3 && !self.latent_space {
-            return Err(WorldError::Invalid(format!(
-                "WorldModelConfig: latent_channels={} != 3 requires latent_space=true",
-                self.latent_channels
-            )));
-        }
+        invalid_if!(
+            self.context_len.checked_add(1).and_then(|n| n.checked_mul(self.latent_channels)).is_none(),
+            "WorldModelConfig: in_channels overflows usize"
+        );
+        invalid_if!(
+            self.latent_channels != 3 && !self.latent_space,
+            "WorldModelConfig: latent_channels={} != 3 requires latent_space=true",
+            self.latent_channels
+        );
         check_divisible_hw(self.image_size, 8, "image_size")?;
         self.action.validate()?;
         check_unit_f32(self.max_context_noise, "max_context_noise")?;
         let [w, h] = self.image_size;
         let need_grid = (w.max(h) as usize) / 8;
-        if self.max_grid_hw < need_grid {
-            return Err(WorldError::Invalid(format!(
-                "max_grid_hw ({}) must be >= max(W, H) / 8 ({need_grid})",
-                self.max_grid_hw
-            )));
-        }
+        invalid_if!(
+            self.max_grid_hw < need_grid,
+            "max_grid_hw ({}) must be >= max(W, H) / 8 ({need_grid})",
+            self.max_grid_hw
+        );
         let spec = self.scale.spec();
-        if spec.channels[3] == 0
-            || spec.attn_heads == 0
-            || !spec.channels[3].is_multiple_of(spec.attn_heads)
-            || !(spec.channels[3] / spec.attn_heads).is_multiple_of(4)
-        {
-            return Err(WorldError::Invalid(format!(
-                "scale {:?} bottleneck head_dim must be divisible by 4 for RoPE2d",
-                self.scale
-            )));
-        }
+        invalid_if!(
+            spec.channels[3] == 0
+                || spec.attn_heads == 0
+                || !spec.channels[3].is_multiple_of(spec.attn_heads)
+                || !(spec.channels[3] / spec.attn_heads).is_multiple_of(4),
+            "scale {:?} bottleneck head_dim must be divisible by 4 for RoPE2d",
+            self.scale
+        );
         if self.memory_channels > 0 {
             let group_align = spec.groups.min(self.memory_channels);
             if self.memory_channels < 4

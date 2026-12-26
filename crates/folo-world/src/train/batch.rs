@@ -7,7 +7,7 @@ use folo_data::world::SequenceBatch;
 
 use crate::codec::to_device_if_needed;
 use crate::config::{WorldActionConfig, WorldModelConfig};
-use crate::error::{Result, WorldError};
+use crate::error::Result;
 use crate::model::{WorldModel, match_dtype};
 
 /// Build a 1D `U32` batch-row index tensor on `device`.
@@ -102,15 +102,12 @@ pub(super) fn unpack_target_step(
     let [b, t, c, h, w] = batch.shape;
     let l = cfg.context_len;
     let c_z = cfg.latent_channels;
-    if c != c_z || t < offset + l + 1 {
-        return Err(WorldError::Invalid(format!(
-            "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, offset={offset}",
-            batch.shape
-        )));
-    }
-    if batch.frames.is_empty() {
-        return Err(WorldError::Invalid("WorldTrainer requires float frames (`u8_frames = false`)".into()));
-    }
+    invalid_if!(
+        c != c_z || t < offset + l + 1,
+        "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, offset={offset}",
+        batch.shape
+    );
+    invalid_if!(batch.frames.is_empty(), "WorldTrainer requires float frames (`u8_frames = false`)");
 
     let steps = t - 1;
     let frame_elems = c_z * h * w;

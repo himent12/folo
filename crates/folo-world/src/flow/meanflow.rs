@@ -43,20 +43,18 @@ pub fn split_meanflow_target(
     let (b, _, _, _) = u_rm.dims4().map_err(|_| {
         WorldError::Invalid(format!("split_meanflow_target: u_rm must be 4-D, got {:?}", u_rm.dims()))
     })?;
-    if u_mt.dims() != u_rm.dims() {
-        return Err(WorldError::Invalid(format!(
-            "split_meanflow_target: u_mt shape {:?} != u_rm shape {:?}",
-            u_mt.dims(),
-            u_rm.dims()
-        )));
-    }
+    invalid_if!(
+        u_mt.dims() != u_rm.dims(),
+        "split_meanflow_target: u_mt shape {:?} != u_rm shape {:?}",
+        u_mt.dims(),
+        u_rm.dims()
+    );
     for (name, v) in [("r", r), ("m", m), ("t", t)] {
-        if v.dims() != [b] {
-            return Err(WorldError::Invalid(format!(
-                "split_meanflow_target: {name} must have shape [{b}], got {:?}",
-                v.dims()
-            )));
-        }
+        invalid_if!(
+            v.dims() != [b],
+            "split_meanflow_target: {name} must have shape [{b}], got {:?}",
+            v.dims()
+        );
     }
     let _ng = no_grad();
     with_autocast(false, || -> Result<Tensor> {

@@ -119,12 +119,12 @@ impl WorldTrainer {
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
         cfg.validate()?;
-        if cfg.model.latent_space || cfg.model.latent_channels != 3 {
-            return Err(WorldError::Invalid(format!(
-                "WorldTrainer::new trains pixel-space RGB models only (got latent_space={}, latent_channels={}); use WorldTrainer::new_latent with a WorldVae",
-                cfg.model.latent_space, cfg.model.latent_channels
-            )));
-        }
+        invalid_if!(
+            cfg.model.latent_space || cfg.model.latent_channels != 3,
+            "WorldTrainer::new trains pixel-space RGB models only (got latent_space={}, latent_channels={}); use WorldTrainer::new_latent with a WorldVae",
+            cfg.model.latent_space,
+            cfg.model.latent_channels
+        );
         validate_dataset_action_compat(&cfg.model.action, train_ds.action_space())?;
         cfg.augment.validate(train_ds.action_space())?;
         validate_val_dataset(&cfg, train_ds.action_space(), val_ds.as_deref())?;
@@ -154,12 +154,10 @@ impl WorldTrainer {
     ) -> Result<()> {
         cfg.validate()?;
         validate_latent_vae_compat(&cfg.model, vae)?;
-        if cfg.augment.has_pixel_augment() {
-            return Err(WorldError::Invalid(
-                "latent pre-encoded training does not support pixel-space augmentation (disable hsv, photometric, noise, crop, and translate)"
-                    .into(),
-            ));
-        }
+        invalid_if!(
+            cfg.augment.has_pixel_augment(),
+            "latent pre-encoded training does not support pixel-space augmentation (disable hsv, photometric, noise, crop, and translate)"
+        );
         validate_dataset_action_compat(&cfg.model.action, action_space)?;
         cfg.augment.validate(action_space)?;
         validate_val_dataset(cfg, action_space, val_ds)

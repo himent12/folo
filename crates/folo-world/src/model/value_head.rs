@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::blocks::max_reduce_safe;
 use super::{match_dtype, symexp, symexp_f32, symlog, zero_linear};
 use crate::codec::{copy_module_weights, move_module_to, to_device_if_needed};
-use crate::error::{Result, WorldError, check_pos_usize, check_range_usize};
+use crate::error::{Result, WorldError, check_finite_pos_f32, check_pos_usize, check_range_usize};
 use crate::io::{
     build_custom_metadata, check_required_folo_tensor, parse_folo_meta, validate_family_and_spec,
     write_module_to_bytes,
@@ -71,40 +71,32 @@ impl SymlogTwoHot {
     /// Validate `num_bins` (`>= 3` and odd) and `max_symlog` (finite, `> 0.0`, safe under `symexp`,
     /// and producing finite non-zero bin spacing and reciprocal scale).
     pub fn validate(&self) -> Result<()> {
-        if self.num_bins < 3 || self.num_bins.is_multiple_of(2) {
-            return Err(WorldError::Invalid(format!(
-                "SymlogTwoHot: num_bins must be >= 3 and odd so 0.0 is an exact bin center, got {}",
-                self.num_bins
-            )));
-        }
-        if !self.max_symlog.is_finite() || self.max_symlog <= 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "SymlogTwoHot: max_symlog must be finite and > 0.0, got {}",
-                self.max_symlog
-            )));
-        }
+        invalid_if!(
+            self.num_bins < 3 || self.num_bins.is_multiple_of(2),
+            "SymlogTwoHot: num_bins must be >= 3 and odd so 0.0 is an exact bin center, got {}",
+            self.num_bins
+        );
+        check_finite_pos_f32(self.max_symlog, "SymlogTwoHot: max_symlog")?;
         // Ensure `symexp(max_symlog)` stays finite in `f32` with headroom for 1-ULP rounding, and
         // `max_symlog >= 1e-4` so F32 `1 + |x|` and `exp(|y|) - 1` resolve bin centers cleanly.
-        if self.max_symlog < 1e-4 {
-            return Err(WorldError::Invalid(format!(
-                "SymlogTwoHot: max_symlog ({}) is too small for f32 symlog/symexp resolution (must be >= 1e-4)",
-                self.max_symlog
-            )));
-        }
-        if !symexp_f32(self.max_symlog).is_finite() || self.max_symlog > 88.0 {
-            return Err(WorldError::Invalid(format!(
-                "SymlogTwoHot: max_symlog ({}) overflows f32 symexp (must be <= 88.0)",
-                self.max_symlog
-            )));
-        }
+        invalid_if!(
+            self.max_symlog < 1e-4,
+            "SymlogTwoHot: max_symlog ({}) is too small for f32 symlog/symexp resolution (must be >= 1e-4)",
+            self.max_symlog
+        );
+        invalid_if!(
+            !symexp_f32(self.max_symlog).is_finite() || self.max_symlog > 88.0,
+            "SymlogTwoHot: max_symlog ({}) overflows f32 symexp (must be <= 88.0)",
+            self.max_symlog
+        );
         let half_k = ((self.num_bins - 1) / 2) as f32;
         let step = self.bin_step();
-        if !(half_k / self.max_symlog).is_finite() || !step.is_finite() || step <= 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "SymlogTwoHot: max_symlog ({}) is too small for {} bins (derived bin scale overflows f32)",
-                self.max_symlog, self.num_bins
-            )));
-        }
+        invalid_if!(
+            !(half_k / self.max_symlog).is_finite() || !step.is_finite() || step <= 0.0,
+            "SymlogTwoHot: max_symlog ({}) is too small for {} bins (derived bin scale overflows f32)",
+            self.max_symlog,
+            self.num_bins
+        );
         Ok(())
     }
 
@@ -244,13 +236,12 @@ impl SymlogTwoHot {
     ) -> Result<Tensor> {
         self.validate()?;
         let (b, _) = validate_logits(logits, self.num_bins, "SymlogTwoHot::loss")?;
-        if logits.device() != targets.device() {
-            return Err(WorldError::Invalid(format!(
-                "SymlogTwoHot::loss: logits device {:?} != targets device {:?}",
-                logits.device(),
-                targets.device()
-            )));
-        }
+        invalid_if!(
+            logits.device() != targets.device(),
+            "SymlogTwoHot::loss: logits device {:?} != targets device {:?}",
+            logits.device(),
+            targets.device()
+        );
         validate_target_batch(targets, Some(b), "SymlogTwoHot::loss")?;
 
         with_autocast(false, || -> Result<Tensor> {
@@ -283,12 +274,7 @@ fn row_tensor(vals: Vec<f32>, device: Device) -> Result<Tensor> {
 }
 
 fn validate_target_batch(targets: &Tensor, expected_b: Option<usize>, op: &str) -> Result<usize> {
-    if !targets.dtype().is_float() {
-        return Err(WorldError::Invalid(format!(
-            "{op}: targets must be floating-point, got {}",
-            targets.dtype()
-        )));
-    }
+    invalid_if!(!targets.dtype().is_float(), "{op}: targets must be floating-point, got {}", targets.dtype());
     let b = match targets.dims() {
         [b] | [b, 1] if *b >= 1 => *b,
         dims => {
@@ -306,23 +292,12 @@ fn validate_target_batch(targets: &Tensor, expected_b: Option<usize>, op: &str) 
 }
 
 fn validate_logits(logits: &Tensor, num_bins: usize, op: &str) -> Result<(usize, usize)> {
-    if !logits.dtype().is_float() {
-        return Err(WorldError::Invalid(format!(
-            "{op}: logits must be floating-point, got {}",
-            logits.dtype()
-        )));
-    }
+    invalid_if!(!logits.dtype().is_float(), "{op}: logits must be floating-point, got {}", logits.dtype());
     let (b, k) = logits.dims2().map_err(|_| {
         WorldError::Invalid(format!("{op}: expected logits shape [B, {num_bins}], got {:?}", logits.dims()))
     })?;
-    if b == 0 {
-        return Err(WorldError::Invalid(format!("{op}: batch size must be >= 1")));
-    }
-    if k != num_bins {
-        return Err(WorldError::Invalid(format!(
-            "{op}: logits last dim ({k}) != configured num_bins ({num_bins})"
-        )));
-    }
+    invalid_if!(b == 0, "{op}: batch size must be >= 1");
+    invalid_if!(k != num_bins, "{op}: logits last dim ({k}) != configured num_bins ({num_bins})");
     Ok((b, k))
 }
 
@@ -413,23 +388,20 @@ impl WorldValueHeadConfig {
         let mut cur_ch = self.in_channels;
         for (i, &out_ch) in self.channels.iter().enumerate() {
             check_pos_usize(out_ch, &format!("WorldValueHeadConfig: channels[{i}]"))?;
-            if out_ch.checked_mul(cur_ch).and_then(|v| v.checked_mul(9)).is_none() {
-                return Err(WorldError::Invalid(format!(
-                    "WorldValueHeadConfig: stage {i} conv weight [{out_ch}, {cur_ch}, 3, 3] overflows usize"
-                )));
-            }
+            invalid_if!(
+                out_ch.checked_mul(cur_ch).and_then(|v| v.checked_mul(9)).is_none(),
+                "WorldValueHeadConfig: stage {i} conv weight [{out_ch}, {cur_ch}, 3, 3] overflows usize"
+            );
             cur_ch = out_ch;
         }
         let pooled_dim = cur_ch.checked_mul(2).ok_or_else(|| {
             WorldError::Invalid(format!("WorldValueHeadConfig: 2 * last_channels ({cur_ch}) overflows usize"))
         })?;
-        if self.hidden_dim.checked_mul(pooled_dim).is_none()
-            || self.dist.num_bins.checked_mul(self.hidden_dim).is_none()
-        {
-            return Err(WorldError::Invalid(
-                "WorldValueHeadConfig: MLP weight dimensions overflow usize".into(),
-            ));
-        }
+        invalid_if!(
+            self.hidden_dim.checked_mul(pooled_dim).is_none()
+                || self.dist.num_bins.checked_mul(self.hidden_dim).is_none(),
+            "WorldValueHeadConfig: MLP weight dimensions overflow usize"
+        );
         Ok(())
     }
 }
@@ -550,31 +522,27 @@ impl WorldValueHead {
                 x.dims()
             ))
         })?;
-        if b == 0 || h == 0 || w == 0 {
-            return Err(WorldError::Invalid(format!(
-                "WorldValueHead::forward_logits: input dims must be non-zero, got {:?}",
-                x.dims()
-            )));
-        }
-        if c != self.config.in_channels {
-            return Err(WorldError::Invalid(format!(
-                "WorldValueHead::forward_logits: expected {} input channels, got {c}",
-                self.config.in_channels
-            )));
-        }
-        if !x.dtype().is_float() {
-            return Err(WorldError::Invalid(format!(
-                "WorldValueHead::forward_logits: input must be floating-point, got {}",
-                x.dtype()
-            )));
-        }
+        invalid_if!(
+            b == 0 || h == 0 || w == 0,
+            "WorldValueHead::forward_logits: input dims must be non-zero, got {:?}",
+            x.dims()
+        );
+        invalid_if!(
+            c != self.config.in_channels,
+            "WorldValueHead::forward_logits: expected {} input channels, got {c}",
+            self.config.in_channels
+        );
+        invalid_if!(
+            !x.dtype().is_float(),
+            "WorldValueHead::forward_logits: input must be floating-point, got {}",
+            x.dtype()
+        );
         let dev = self.device();
-        if x.device() != dev {
-            return Err(WorldError::Invalid(format!(
-                "WorldValueHead::forward_logits: input device {:?} != model device {dev:?}",
-                x.device()
-            )));
-        }
+        invalid_if!(
+            x.device() != dev,
+            "WorldValueHead::forward_logits: input device {:?} != model device {dev:?}",
+            x.device()
+        );
 
         let mut h_feat = match_dtype(x, self.weight_dtype())?;
         for stage in &self.stages {

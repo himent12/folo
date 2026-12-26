@@ -11,9 +11,8 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, with_autocast};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear, Module};
 
-use super::memory::safe_gn_groups;
+use super::memory::{check_memory_channels, check_memory_features, safe_gn_groups};
 use super::{match_dtype, zero_conv2d};
-use crate::config::MAX_MEMORY_CHANNELS;
 use crate::error::{Result, WorldError};
 
 /// Fast-head chrono timescale for retention decay `alpha = 1 - 1 / tau`.
@@ -139,27 +138,16 @@ impl DeltaMemoryCell {
         num_heads: usize,
         rng: &mut Rng,
     ) -> Result<Self> {
-        if in_channels == 0 || mem_channels == 0 {
-            return Err(WorldError::Invalid(format!(
-                "DeltaMemoryCell: in_channels ({in_channels}) and mem_channels ({mem_channels}) must be > 0"
-            )));
-        }
-        if mem_channels > MAX_MEMORY_CHANNELS {
-            return Err(WorldError::Invalid(format!(
-                "DeltaMemoryCell: mem_channels ({mem_channels}) exceeds maximum {MAX_MEMORY_CHANNELS}"
-            )));
-        }
-        if num_heads == 0 || !mem_channels.is_multiple_of(num_heads) {
-            return Err(WorldError::Invalid(format!(
-                "DeltaMemoryCell: mem_channels ({mem_channels}) must be divisible by num_heads ({num_heads})"
-            )));
-        }
+        check_memory_channels("DeltaMemoryCell", in_channels, mem_channels)?;
+        invalid_if!(
+            num_heads == 0 || !mem_channels.is_multiple_of(num_heads),
+            "DeltaMemoryCell: mem_channels ({mem_channels}) must be divisible by num_heads ({num_heads})"
+        );
         let head_dim = mem_channels / num_heads;
-        if head_dim < 2 {
-            return Err(WorldError::Invalid(format!(
-                "DeltaMemoryCell: head_dim ({head_dim} = {mem_channels} / {num_heads}) must be >= 2"
-            )));
-        }
+        invalid_if!(
+            head_dim < 2,
+            "DeltaMemoryCell: head_dim ({head_dim} = {mem_channels} / {num_heads}) must be >= 2"
+        );
         let three_mem = mem_channels
             .checked_mul(3)
             .ok_or_else(|| WorldError::Invalid("DeltaMemoryCell: mem_channels overflow".into()))?;
@@ -176,11 +164,10 @@ impl DeltaMemoryCell {
                     "DeltaMemoryCell: weight element count overflow for in_channels={in_channels}, mem_channels={mem_channels}"
                 ))
             })?;
-        if total_weight_elems > MAX_DELTA_CELL_WEIGHT_ELEMS {
-            return Err(WorldError::Invalid(format!(
-                "DeltaMemoryCell: weight element count {total_weight_elems} exceeds maximum {MAX_DELTA_CELL_WEIGHT_ELEMS}"
-            )));
-        }
+        invalid_if!(
+            total_weight_elems > MAX_DELTA_CELL_WEIGHT_ELEMS,
+            "DeltaMemoryCell: weight element count {total_weight_elems} exceeds maximum {MAX_DELTA_CELL_WEIGHT_ELEMS}"
+        );
 
         let norm = GroupNorm::new(safe_gn_groups(in_channels), in_channels)?;
         let proj_qkv = Conv2d::try_new(Conv2dConfig::new(in_channels, three_mem, 1).padding(0), rng)?;
@@ -252,36 +239,22 @@ impl DeltaMemoryCell {
     /// Update the associative matrix memory with an optional incoming state `s_prev` (zero-filled
     /// in `F32` when `None`).
     pub fn forward_opt(&self, feat: &Tensor, s_prev: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
-        let (b, c_in, h, w) = feat.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "DeltaMemoryCell: feat must be [B, {}, H_b, W_b], got {:?}",
-                self.in_channels,
-                feat.dims()
-            ))
-        })?;
-        if c_in != self.in_channels {
-            return Err(WorldError::Invalid(format!(
-                "DeltaMemoryCell: feat channels {c_in} != expected {}",
-                self.in_channels
-            )));
-        }
+        let (b, h, w) = check_memory_features("DeltaMemoryCell", feat, self.in_channels)?;
         let expected_s = self.state_shape(b);
         let owned_s0;
         let s_prev_ref = match s_prev {
             Some(sp) => {
-                if sp.dims() != expected_s {
-                    return Err(WorldError::Invalid(format!(
-                        "DeltaMemoryCell: state shape {:?} does not match expected {expected_s:?}",
-                        sp.dims()
-                    )));
-                }
-                if sp.device() != feat.device() {
-                    return Err(WorldError::Invalid(format!(
-                        "DeltaMemoryCell: state device {:?} does not match feat device {:?}",
-                        sp.device(),
-                        feat.device()
-                    )));
-                }
+                invalid_if!(
+                    sp.dims() != expected_s,
+                    "DeltaMemoryCell: state shape {:?} does not match expected {expected_s:?}",
+                    sp.dims()
+                );
+                invalid_if!(
+                    sp.device() != feat.device(),
+                    "DeltaMemoryCell: state device {:?} does not match feat device {:?}",
+                    sp.device(),
+                    feat.device()
+                );
                 sp
             }
             None => {

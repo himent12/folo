@@ -33,12 +33,7 @@ pub(super) fn encode_dataset_episodes(
 
     for ep in 0..ds.len() {
         let n = ds.episode_len(ep);
-        if n < 2 {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainer: episode `{}` has length {n} (< 2)",
-                ds.episode_id(ep)
-            )));
-        }
+        invalid_if!(n < 2, "ValueHeadTrainer: episode `{}` has length {n} (< 2)", ds.episode_id(ep));
         let transitions = ds.get_transitions(ep)?;
         let rewards = transitions.rewards.ok_or_else(|| {
             WorldError::Invalid(format!(
@@ -110,11 +105,10 @@ fn encode_chunk_with_codec(
         Err(e) => return Err(e),
     };
     let vals = tensor_to_cpu_f32(&z)?;
-    if vals.len() != expected_elems {
-        return Err(WorldError::Invalid(format!(
-            "ValueHeadTrainer: codec produced {} elements, expected {expected_elems}",
-            vals.len()
-        )));
-    }
+    invalid_if!(
+        vals.len() != expected_elems,
+        "ValueHeadTrainer: codec produced {} elements, expected {expected_elems}",
+        vals.len()
+    );
     Ok(vals)
 }

@@ -161,11 +161,10 @@ impl<'a> ValueBootstrappedScorer<'a> {
     ) -> Result<Tensor> {
         let active = ctx.active_branches;
         let batch = ctx.step.batch_size();
-        if active > batch {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: active_branches ({active}) exceeds step batch_size ({batch})"
-            )));
-        }
+        invalid_if!(
+            active > batch,
+            "ValueBootstrappedScorer: active_branches ({active}) exceeds step batch_size ({batch})"
+        );
         let need_c = self.value_head.config().in_channels;
         if let Some(post_ctx) = post_context {
             let (_, frame_c, _, _) = ctx.step.raw_latents.dims4()?;
@@ -193,18 +192,16 @@ impl<'a> ValueBootstrappedScorer<'a> {
             let _ng = no_grad();
             tensor_to_cpu_f32(&self.value_head.predict_value(&input)?)?
         };
-        if vals.len() != active {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: value_head returned {} values, expected {active}",
-                vals.len()
-            )));
-        }
+        invalid_if!(
+            vals.len() != active,
+            "ValueBootstrappedScorer: value_head returned {} values, expected {active}",
+            vals.len()
+        );
         for (b, &v) in vals.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "ValueBootstrappedScorer: branch {b} produced non-finite terminal value ({v})"
-                )));
-            }
+            invalid_if!(
+                !v.is_finite(),
+                "ValueBootstrappedScorer: branch {b} produced non-finite terminal value ({v})"
+            );
         }
         Ok(vals)
     }
@@ -222,31 +219,28 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
             inner.as_ref().validate_for_rollout(latent_channels, context_len, device, config)?;
         }
         let expected_steps = checked_terminal_steps(config)?;
-        if self.terminal_horizon_steps != expected_steps {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: terminal_horizon_steps ({}) != active planner horizon * action_repeat ({expected_steps})",
-                self.terminal_horizon_steps
-            )));
-        }
-        if self.discount != config.discount {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: discount ({}) != active planner discount ({})",
-                self.discount, config.discount
-            )));
-        }
+        invalid_if!(
+            self.terminal_horizon_steps != expected_steps,
+            "ValueBootstrappedScorer: terminal_horizon_steps ({}) != active planner horizon * action_repeat ({expected_steps})",
+            self.terminal_horizon_steps
+        );
+        invalid_if!(
+            self.discount != config.discount,
+            "ValueBootstrappedScorer: discount ({}) != active planner discount ({})",
+            self.discount,
+            config.discount
+        );
         let need_c = self.value_head.config().in_channels;
         let max_c = latent_channels.saturating_mul(context_len);
-        if latent_channels == 0 || !need_c.is_multiple_of(latent_channels) || need_c > max_c {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: value_head expects {need_c} input channels, incompatible with world model latent_channels={latent_channels} and context_len={context_len} (max {max_c} channels)"
-            )));
-        }
+        invalid_if!(
+            latent_channels == 0 || !need_c.is_multiple_of(latent_channels) || need_c > max_c,
+            "ValueBootstrappedScorer: value_head expects {need_c} input channels, incompatible with world model latent_channels={latent_channels} and context_len={context_len} (max {max_c} channels)"
+        );
         let head_dev = self.value_head.device();
-        if head_dev != device {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: value_head device {head_dev:?} != world model device {device:?}"
-            )));
-        }
+        invalid_if!(
+            head_dev != device,
+            "ValueBootstrappedScorer: value_head device {head_dev:?} != world model device {device:?}"
+        );
         Ok(())
     }
 
@@ -255,23 +249,21 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
         let (mut rewards, done_probs) = match self.inner.as_mut() {
             Some(inner) => {
                 let (r, d) = inner.as_mut().score_step(ctx)?;
-                if r.len() != active || d.len() != active {
-                    return Err(WorldError::Invalid(format!(
-                        "ValueBootstrappedScorer: inner scorer returned ({}, {}) entries, expected ({active}, {active})",
-                        r.len(),
-                        d.len()
-                    )));
-                }
+                invalid_if!(
+                    r.len() != active || d.len() != active,
+                    "ValueBootstrappedScorer: inner scorer returned ({}, {}) entries, expected ({active}, {active})",
+                    r.len(),
+                    d.len()
+                );
                 (r, d)
             }
             None => {
-                if ctx.model_rewards.len() != active || ctx.model_done_probs.len() != active {
-                    return Err(WorldError::Invalid(format!(
-                        "ValueBootstrappedScorer: ctx model scores had ({}, {}) entries, expected ({active}, {active})",
-                        ctx.model_rewards.len(),
-                        ctx.model_done_probs.len()
-                    )));
-                }
+                invalid_if!(
+                    ctx.model_rewards.len() != active || ctx.model_done_probs.len() != active,
+                    "ValueBootstrappedScorer: ctx model scores had ({}, {}) entries, expected ({active}, {active})",
+                    ctx.model_rewards.len(),
+                    ctx.model_done_probs.len()
+                );
                 (ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec())
             }
         };
@@ -285,11 +277,10 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
         let weight = f64::from(self.value_weight);
         for b in 0..active {
             let (r, d) = (rewards[b], done_probs[b]);
-            if !r.is_finite() || !d.is_finite() {
-                return Err(WorldError::Invalid(format!(
-                    "ValueBootstrappedScorer: branch {b} has non-finite reward ({r}) or done_prob ({d})"
-                )));
-            }
+            invalid_if!(
+                !r.is_finite() || !d.is_finite(),
+                "ValueBootstrappedScorer: branch {b} has non-finite reward ({r}) or done_prob ({d})"
+            );
             let cont = if self.survival_weighting {
                 (1.0 - f64::from(d).clamp(0.0, 1.0)).clamp(0.0, 1.0)
             } else {
@@ -321,29 +312,27 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
                     model_alive_probs_f64,
                     post_context,
                 )?;
-                if s.rewards.len() != active || s.done_probs.len() != active || s.alive_probs.len() != active
-                {
-                    return Err(WorldError::Invalid(format!(
-                        "ValueBootstrappedScorer: inner scorer returned mismatched lengths ({}, {}, {}), expected {active}",
-                        s.rewards.len(),
-                        s.done_probs.len(),
-                        s.alive_probs.len()
-                    )));
-                }
+                invalid_if!(
+                    s.rewards.len() != active
+                        || s.done_probs.len() != active
+                        || s.alive_probs.len() != active,
+                    "ValueBootstrappedScorer: inner scorer returned mismatched lengths ({}, {}, {}), expected {active}",
+                    s.rewards.len(),
+                    s.done_probs.len(),
+                    s.alive_probs.len()
+                );
                 s
             }
             None => {
-                if ctx.model_rewards.len() != active
-                    || model_done_probs_f64.len() != active
-                    || model_alive_probs_f64.len() != active
-                {
-                    return Err(WorldError::Invalid(format!(
-                        "ValueBootstrappedScorer: model score lengths ({}, {}, {}) != active_branches ({active})",
-                        ctx.model_rewards.len(),
-                        model_done_probs_f64.len(),
-                        model_alive_probs_f64.len()
-                    )));
-                }
+                invalid_if!(
+                    ctx.model_rewards.len() != active
+                        || model_done_probs_f64.len() != active
+                        || model_alive_probs_f64.len() != active,
+                    "ValueBootstrappedScorer: model score lengths ({}, {}, {}) != active_branches ({active})",
+                    ctx.model_rewards.len(),
+                    model_done_probs_f64.len(),
+                    model_alive_probs_f64.len()
+                );
                 StepScore {
                     rewards: slice_f32_to_f64(ctx.model_rewards),
                     done_probs: model_done_probs_f64.to_vec(),
@@ -368,12 +357,11 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
         };
         match target_slot {
             Some(prev) => {
-                if prev.len() != active {
-                    return Err(WorldError::Invalid(format!(
-                        "ValueBootstrappedScorer: inner terminal_bonus len ({}) != active_branches ({active})",
-                        prev.len()
-                    )));
-                }
+                invalid_if!(
+                    prev.len() != active,
+                    "ValueBootstrappedScorer: inner terminal_bonus len ({}) != active_branches ({active})",
+                    prev.len()
+                );
                 for (p, b) in prev.iter_mut().zip(&bonus) {
                     *p += *b;
                 }

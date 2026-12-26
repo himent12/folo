@@ -29,11 +29,10 @@ pub struct SwiGluFfn {
 impl SwiGluFfn {
     /// Construct a [`SwiGluFfn`] with embedding width `dim` and SwiGLU inner width `hidden_dim`.
     pub fn new(dim: usize, hidden_dim: usize, rng: &mut Rng) -> Result<Self> {
-        if dim == 0 || hidden_dim == 0 {
-            return Err(WorldError::Invalid(format!(
-                "SwiGluFfn: dim ({dim}) and hidden_dim ({hidden_dim}) must be > 0"
-            )));
-        }
+        invalid_if!(
+            dim == 0 || hidden_dim == 0,
+            "SwiGluFfn: dim ({dim}) and hidden_dim ({hidden_dim}) must be > 0"
+        );
         let two_hidden = hidden_dim
             .checked_mul(2)
             .ok_or_else(|| WorldError::Invalid("SwiGluFfn: 2 * hidden_dim overflow".into()))?;
@@ -54,12 +53,7 @@ impl SwiGluFfn {
 
     /// Apply SwiGLU to `x` (`[..., dim] -> [..., dim]`).
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        if x.rank() < 2 {
-            return Err(WorldError::Invalid(format!(
-                "SwiGluFfn: expected rank >= 2 input, got {:?}",
-                x.dims()
-            )));
-        }
+        invalid_if!(x.rank() < 2, "SwiGluFfn: expected rank >= 2 input, got {:?}", x.dims());
         #[cfg(not(target_arch = "wasm32"))]
         if self.w_gate_up.bias.is_none()
             && self.w_down.bias.is_none()
@@ -192,11 +186,10 @@ impl DiTBlock {
         layer_idx: usize,
         rng: &mut Rng,
     ) -> Result<Self> {
-        if mhc_streams != 0 && !(2..=8).contains(&mhc_streams) {
-            return Err(WorldError::Invalid(format!(
-                "DiTBlock: mhc_streams must be 0 (disabled) or in 2..=8, got {mhc_streams}"
-            )));
-        }
+        invalid_if!(
+            mhc_streams != 0 && !(2..=8).contains(&mhc_streams),
+            "DiTBlock: mhc_streams must be 0 (disabled) or in 2..=8, got {mhc_streams}"
+        );
         let adaln = AdaLNZero::new(cond_dim, embed_dim)?;
         let norm1 = LayerNorm::new(embed_dim)?.affine(false);
         let attn = if diff_attn {
@@ -230,11 +223,10 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        if self.mhc_attn.is_some() || self.mhc_mlp.is_some() {
-            return Err(WorldError::Invalid(
-                "DiTBlock::forward called on mHC-enabled block; use forward_streams on [B, S, N, D]".into(),
-            ));
-        }
+        invalid_if!(
+            self.mhc_attn.is_some() || self.mhc_mlp.is_some(),
+            "DiTBlock::forward called on mHC-enabled block; use forward_streams on [B, S, N, D]"
+        );
         validate_tokens_cond(x, cond, "DiTBlock")?;
         self.forward_projected(x, self.adaln.forward(cond)?, rope2d, grid_h, grid_w)
     }
@@ -339,11 +331,10 @@ impl DiTRewardDoneHead {
     /// Construct a [`DiTRewardDoneHead`] consuming `[B, N, embed_dim]` tokens and `[B, cond_dim]`
     /// conditioning vectors.
     pub fn new(embed_dim: usize, cond_dim: usize, rng: &mut Rng) -> Result<Self> {
-        if embed_dim == 0 || cond_dim == 0 {
-            return Err(WorldError::Invalid(format!(
-                "DiTRewardDoneHead: embed_dim ({embed_dim}) and cond_dim ({cond_dim}) must be > 0"
-            )));
-        }
+        invalid_if!(
+            embed_dim == 0 || cond_dim == 0,
+            "DiTRewardDoneHead: embed_dim ({embed_dim}) and cond_dim ({cond_dim}) must be > 0"
+        );
         let in_dim = embed_dim
             .checked_mul(2)
             .and_then(|d2| d2.checked_add(cond_dim))
@@ -376,9 +367,7 @@ fn validate_tokens_cond(tokens: &Tensor, cond: &Tensor, op: &str) -> Result<()> 
     let (bc, _) = cond.dims2().map_err(|_| {
         WorldError::Invalid(format!("{op}: expected [B, cond_dim] cond, got {:?}", cond.dims()))
     })?;
-    if bt != bc {
-        return Err(WorldError::Invalid(format!("{op}: batch mismatch (tokens {bt}, cond {bc})")));
-    }
+    invalid_if!(bt != bc, "{op}: batch mismatch (tokens {bt}, cond {bc})");
     Ok(())
 }
 
@@ -389,9 +378,7 @@ fn validate_streams_cond(streams: &Tensor, cond: &Tensor, op: &str) -> Result<()
     let (bc, _) = cond.dims2().map_err(|_| {
         WorldError::Invalid(format!("{op}: expected [B, cond_dim] cond, got {:?}", cond.dims()))
     })?;
-    if bs != bc {
-        return Err(WorldError::Invalid(format!("{op}: batch mismatch (streams {bs}, cond {bc})")));
-    }
+    invalid_if!(bs != bc, "{op}: batch mismatch (streams {bs}, cond {bc})");
     Ok(())
 }
 

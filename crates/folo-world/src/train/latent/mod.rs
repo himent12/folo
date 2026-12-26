@@ -89,31 +89,27 @@ pub(super) fn auto_latent_encode_batch(vae: &WorldVae, image_size: [u32; 2]) -> 
 
 /// Validate that a latent-space [`WorldModelConfig`] and [`WorldVae`] are shape-compatible.
 pub(super) fn validate_latent_vae_compat(model_cfg: &WorldModelConfig, vae: &WorldVae) -> Result<()> {
-    if !model_cfg.latent_space {
-        return Err(WorldError::Invalid(
-            "WorldTrainer::new_latent requires model.latent_space = true (use with_latent_channels or with_latent_space(true))".into(),
-        ));
-    }
-    if model_cfg.latent_channels != vae.latent_channels() {
-        return Err(WorldError::Invalid(format!(
-            "WorldTrainer::new_latent: model.latent_channels ({}) != WorldVae latent_channels ({})",
-            model_cfg.latent_channels,
-            vae.latent_channels()
-        )));
-    }
+    invalid_if!(
+        !model_cfg.latent_space,
+        "WorldTrainer::new_latent requires model.latent_space = true (use with_latent_channels or with_latent_space(true))"
+    );
+    invalid_if!(
+        model_cfg.latent_channels != vae.latent_channels(),
+        "WorldTrainer::new_latent: model.latent_channels ({}) != WorldVae latent_channels ({})",
+        model_cfg.latent_channels,
+        vae.latent_channels()
+    );
     let ds = vae.spatial_downsample();
     let [w, h] = model_cfg.image_size;
-    if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
-        return Err(WorldError::Invalid(format!(
-            "WorldTrainer::new_latent: image_size [{w}, {h}] must be divisible by WorldVae downsample {ds}"
-        )));
-    }
+    invalid_if!(
+        !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds),
+        "WorldTrainer::new_latent: image_size [{w}, {h}] must be divisible by WorldVae downsample {ds}"
+    );
     let (lw, lh) = ((w as usize) / ds, (h as usize) / ds);
-    if lw < 8 || lh < 8 || !lw.is_multiple_of(8) || !lh.is_multiple_of(8) {
-        return Err(WorldError::Invalid(format!(
-            "WorldTrainer::new_latent: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 8 and divisible by 8"
-        )));
-    }
+    invalid_if!(
+        lw < 8 || lh < 8 || !lw.is_multiple_of(8) || !lh.is_multiple_of(8),
+        "WorldTrainer::new_latent: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 8 and divisible by 8"
+    );
     Ok(())
 }
 

@@ -36,12 +36,10 @@ impl WorldTrainer {
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
         let ckpt_meta = inspect_world_meta(&ckpt_path)?;
-        if ckpt_meta.model.latent_space {
-            return Err(WorldError::Invalid(
-                "checkpoint is a latent-space world model; use WorldTrainer::resume_latent with a WorldVae"
-                    .into(),
-            ));
-        }
+        invalid_if!(
+            ckpt_meta.model.latent_space,
+            "checkpoint is a latent-space world model; use WorldTrainer::resume_latent with a WorldVae"
+        );
         let train_space = train_ds.action_space().clone();
         let mut trainer = Self::new_with_spec(cfg, ckpt_meta.spec, train_ds, val_ds)?;
         trainer.restore_from_checkpoint(&ckpt_path, &train_space)?;
@@ -58,17 +56,14 @@ impl WorldTrainer {
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
         let ckpt_meta = inspect_world_meta(&ckpt_path)?;
-        if !ckpt_meta.model.latent_space {
-            return Err(WorldError::Invalid(
-                "checkpoint is a pixel-space world model; use WorldTrainer::resume instead of resume_latent"
-                    .into(),
-            ));
-        }
-        if !ckpt_meta.model.same_architecture(&cfg.model) {
-            return Err(WorldError::Invalid(
-                "cannot resume: model architecture/config does not match checkpoint".into(),
-            ));
-        }
+        invalid_if!(
+            !ckpt_meta.model.latent_space,
+            "checkpoint is a pixel-space world model; use WorldTrainer::resume instead of resume_latent"
+        );
+        invalid_if!(
+            !ckpt_meta.model.same_architecture(&cfg.model),
+            "cannot resume: model architecture/config does not match checkpoint"
+        );
         let train_space = train_ds.action_space().clone();
         check_saved_action_space(ckpt_meta.action_space.as_ref(), &train_space)?;
         let mut trainer = Self::new_latent_with_spec(cfg, ckpt_meta.spec, vae, train_ds, val_ds)?;
@@ -103,23 +98,22 @@ impl WorldTrainer {
 
         let want_sched = self.schedule.contract();
         let got_sched = resumed.resumed.schedule.contract();
-        if want_sched.steps_per_epoch != got_sched.steps_per_epoch || want_sched.kind != got_sched.kind {
-            return Err(WorldError::Invalid(format!(
-                "cannot resume: checkpoint schedule ({} epochs x {} steps, {:?}) does not match dataset/config ({} epochs x {} steps, {:?})",
-                got_sched.epochs,
-                got_sched.steps_per_epoch,
-                got_sched.kind,
-                want_sched.epochs,
-                want_sched.steps_per_epoch,
-                want_sched.kind
-            )));
-        }
-        if want_sched.epochs < got_sched.epochs {
-            return Err(WorldError::Invalid(format!(
-                "cannot resume: requested epochs ({}) is smaller than checkpoint schedule epochs ({})",
-                want_sched.epochs, got_sched.epochs
-            )));
-        }
+        invalid_if!(
+            want_sched.steps_per_epoch != got_sched.steps_per_epoch || want_sched.kind != got_sched.kind,
+            "cannot resume: checkpoint schedule ({} epochs x {} steps, {:?}) does not match dataset/config ({} epochs x {} steps, {:?})",
+            got_sched.epochs,
+            got_sched.steps_per_epoch,
+            got_sched.kind,
+            want_sched.epochs,
+            want_sched.steps_per_epoch,
+            want_sched.kind
+        );
+        invalid_if!(
+            want_sched.epochs < got_sched.epochs,
+            "cannot resume: requested epochs ({}) is smaller than checkpoint schedule epochs ({})",
+            want_sched.epochs,
+            got_sched.epochs
+        );
 
         match (self.cfg.amp, resumed.scaler) {
             (true, Some(sc)) => self.scaler = Some(sc),
@@ -135,9 +129,10 @@ impl WorldTrainer {
             }
             (false, None) => self.scaler = None,
         }
-        if !resumed.resumed.rng.streams.contains_key("flow") {
-            return Err(WorldError::Invalid("checkpoint folo.rng is missing required `flow` stream".into()));
-        }
+        invalid_if!(
+            !resumed.resumed.rng.streams.contains_key("flow"),
+            "checkpoint folo.rng is missing required `flow` stream"
+        );
 
         self.schedule = if want_sched.epochs > got_sched.epochs {
             let mut extended = got_sched.clone();

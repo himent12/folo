@@ -2,7 +2,7 @@
 //! [`FlowWorldModel`] with an owned [`WorldVae`] [`SpatialCodec`].
 
 use super::{FlowWorldModel, WorldModel, impl_latent_world_model, validate_latent_vae_pair};
-use crate::error::{Result, WorldError};
+use crate::error::Result;
 use crate::vae::WorldVae;
 
 /// Action-conditioned latent-space flow-matching world model pairing a [`FlowWorldModel`] operating
@@ -38,11 +38,10 @@ impl LatentFlowWorldModel {
             "LatentFlowWorldModel",
             "FlowWorldModel",
         )?;
-        if lw < 8 || lh < 8 || !lw.is_multiple_of(8) || !lh.is_multiple_of(8) {
-            return Err(WorldError::Invalid(format!(
-                "LatentFlowWorldModel: latent spatial size {lw}x{lh} must be >= 8 and divisible by 8"
-            )));
-        }
+        invalid_if!(
+            lw < 8 || lh < 8 || !lw.is_multiple_of(8) || !lh.is_multiple_of(8),
+            "LatentFlowWorldModel: latent spatial size {lw}x{lh} must be >= 8 and divisible by 8"
+        );
         Ok(Self { flow, vae })
     }
 

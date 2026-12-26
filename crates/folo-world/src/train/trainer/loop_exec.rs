@@ -92,15 +92,14 @@ impl WorldTrainer {
             let ds = vae.spatial_downsample();
             let [w, h] = self.cfg.model.image_size;
             let (exp_h, exp_w) = ((h as usize) / ds, (w as usize) / ds);
-            if batch.shape[2] != self.cfg.model.latent_channels
-                || batch.shape[3] != exp_h
-                || batch.shape[4] != exp_w
-            {
-                return Err(WorldError::Invalid(format!(
-                    "step_batch: latent trainer expects [B, T, {}, {exp_h}, {exp_w}], got {:?}",
-                    self.cfg.model.latent_channels, batch.shape
-                )));
-            }
+            invalid_if!(
+                batch.shape[2] != self.cfg.model.latent_channels
+                    || batch.shape[3] != exp_h
+                    || batch.shape[4] != exp_w,
+                "step_batch: latent trainer expects [B, T, {}, {exp_h}, {exp_w}], got {:?}",
+                self.cfg.model.latent_channels,
+                batch.shape
+            );
         }
         let n = batch.len().max(1);
         let steps_per_epoch = self.source.batches_per_epoch().div_ceil(self.cfg.grad_accum_steps) as u64;

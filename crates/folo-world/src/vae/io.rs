@@ -81,15 +81,13 @@ impl WorldVaeMeta {
 
 fn check_meta_matches_vae(model: &WorldVae, meta: &WorldVaeMeta) -> Result<()> {
     meta.validate()?;
-    if !meta.vae.same_architecture(model.config())
-        || meta.vae.latent_scale.to_bits() != model.config().latent_scale.to_bits()
-    {
-        return Err(WorldError::Invalid(format!(
-            "WorldVaeMeta config {:?} does not match actual WorldVae config {:?} (check latent_scale as well as architecture)",
-            meta.vae,
-            model.config()
-        )));
-    }
+    invalid_if!(
+        !meta.vae.same_architecture(model.config())
+            || meta.vae.latent_scale.to_bits() != model.config().latent_scale.to_bits(),
+        "WorldVaeMeta config {:?} does not match actual WorldVae config {:?} (check latent_scale as well as architecture)",
+        meta.vae,
+        model.config()
+    );
     Ok(())
 }
 

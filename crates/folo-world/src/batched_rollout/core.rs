@@ -18,7 +18,7 @@ use super::helpers::{
 };
 use super::state::{BatchedRolloutState, BatchedRolloutStep};
 use crate::codec::{images_batch_to_context_tensor, images_to_context_tensor, to_device_dtype};
-use crate::error::{Result, WorldError};
+use crate::error::{Result, WorldError, check_pos_usize};
 use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 use crate::sampler::SampleConfig;
@@ -41,14 +41,11 @@ impl BatchedRolloutCore {
         batch_size: usize,
         seed: u64,
     ) -> Result<Self> {
-        if batch_size == 0 {
-            return Err(WorldError::Invalid("BatchedRolloutEngine::new: batch_size must be >= 1".into()));
-        }
-        if batch_size > u32::MAX as usize {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::new: batch_size {batch_size} exceeds u32::MAX"
-            )));
-        }
+        check_pos_usize(batch_size, "BatchedRolloutEngine::new: batch_size")?;
+        invalid_if!(
+            batch_size > u32::MAX as usize,
+            "BatchedRolloutEngine::new: batch_size {batch_size} exceeds u32::MAX"
+        );
         sample_cfg.validate_for_codec(model.codec())?;
         model.eval();
         let device = model.device();
@@ -190,12 +187,11 @@ impl BatchedRolloutCore {
         seed: Option<u64>,
     ) -> Result<()> {
         let b = self.state.batch_size;
-        if episodes.len() != b {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutCore::reset_batch_frames_with_actions: got {} episodes for batch_size {b}",
-                episodes.len()
-            )));
-        }
+        invalid_if!(
+            episodes.len() != b,
+            "BatchedRolloutCore::reset_batch_frames_with_actions: got {} episodes for batch_size {b}",
+            episodes.len()
+        );
         let mut frame_slices = Vec::with_capacity(b);
         let mut action_slices = Vec::with_capacity(b);
         for (branch, &(frames, context_actions)) in episodes.iter().enumerate() {
@@ -300,11 +296,10 @@ impl BatchedRolloutCore {
                 context.dims()
             ))
         })?;
-        if cb != b || c != expected_c || h == 0 || w == 0 {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::reset_tensor: shape [{cb}, {c}, {h}, {w}] does not match [{b}, {expected_c}, H>0, W>0]"
-            )));
-        }
+        invalid_if!(
+            cb != b || c != expected_c || h == 0 || w == 0,
+            "BatchedRolloutEngine::reset_tensor: shape [{cb}, {c}, {h}, {w}] does not match [{b}, {expected_c}, H>0, W>0]"
+        );
         checked_shape_bytes(&[b, c, h, w], self.dtype, "BatchedRolloutEngine::reset_tensor")?;
         let _ng = no_grad();
         let ctx = to_device_dtype(ensure_tight_dense(&context)?, self.device, self.dtype)?;
@@ -337,11 +332,10 @@ impl BatchedRolloutCore {
                 context.dims()
             ))
         })?;
-        if cb != 1 || c != expected_c || h == 0 || w == 0 {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::reset_tensor_broadcast: shape [{cb}, {c}, {h}, {w}] does not match [1, {expected_c}, H>0, W>0]"
-            )));
-        }
+        invalid_if!(
+            cb != 1 || c != expected_c || h == 0 || w == 0,
+            "BatchedRolloutEngine::reset_tensor_broadcast: shape [{cb}, {c}, {h}, {w}] does not match [1, {expected_c}, H>0, W>0]"
+        );
         let _ng = no_grad();
         let ctx = to_device_dtype(ensure_tight_dense(&context)?, self.device, self.dtype)?;
         let tiled = tile_batch(&ctx, self.state.batch_size)?;
@@ -358,12 +352,11 @@ impl BatchedRolloutCore {
         mut state: BatchedRolloutState,
     ) -> Result<()> {
         let b = self.state.batch_size;
-        if state.batch_size != b {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::restore_state: state batch_size {} != engine batch_size {b}",
-                state.batch_size
-            )));
-        }
+        invalid_if!(
+            state.batch_size != b,
+            "BatchedRolloutEngine::restore_state: state batch_size {} != engine batch_size {b}",
+            state.batch_size
+        );
         validate_full_state(
             model,
             &state.context,
@@ -386,19 +379,17 @@ impl BatchedRolloutCore {
 
     pub(crate) fn select_branches(&mut self, branch_indices: &[usize]) -> Result<()> {
         let b = self.state.batch_size;
-        if branch_indices.len() != b {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::select_branches: expected {b} indices, got {}",
-                branch_indices.len()
-            )));
-        }
+        invalid_if!(
+            branch_indices.len() != b,
+            "BatchedRolloutEngine::select_branches: expected {b} indices, got {}",
+            branch_indices.len()
+        );
         let mut ids = Vec::with_capacity(b);
         for (slot, &idx) in branch_indices.iter().enumerate() {
-            if idx >= b {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutEngine::select_branches: branch_indices[{slot}] = {idx} out of range 0..{b}"
-                )));
-            }
+            invalid_if!(
+                idx >= b,
+                "BatchedRolloutEngine::select_branches: branch_indices[{slot}] = {idx} out of range 0..{b}"
+            );
             ids.push(idx as u32);
         }
         let _ng = no_grad();
@@ -434,18 +425,16 @@ impl BatchedRolloutCore {
                 latents.dims()
             ))
         })?;
-        if n == 0 || c != c_z || h == 0 || w == 0 {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::decode_latents: shape [{n}, {c}, {h}, {w}] does not match [N>0, {c_z}, H_z>0, W_z>0]"
-            )));
-        }
-        if latents.device() != self.device {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::decode_latents: tensor device {:?} != engine device {:?}",
-                latents.device(),
-                self.device
-            )));
-        }
+        invalid_if!(
+            n == 0 || c != c_z || h == 0 || w == 0,
+            "BatchedRolloutEngine::decode_latents: shape [{n}, {c}, {h}, {w}] does not match [N>0, {c_z}, H_z>0, W_z>0]"
+        );
+        invalid_if!(
+            latents.device() != self.device,
+            "BatchedRolloutEngine::decode_latents: tensor device {:?} != engine device {:?}",
+            latents.device(),
+            self.device
+        );
         let _ng = no_grad();
         with_autocast(false, || -> Result<Tensor> {
             let mut z = ensure_tight_dense(latents)?;
@@ -472,12 +461,11 @@ impl BatchedRolloutCore {
         let _ng = no_grad();
         with_autocast(false, || -> Result<BatchedRolloutStep> {
             let (batch_size, _, h, w) = self.state.context.dims4()?;
-            if batch_size != self.state.batch_size {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutEngine::step_batch: state context batch {batch_size} != engine batch_size {}",
-                    self.state.batch_size
-                )));
-            }
+            invalid_if!(
+                batch_size != self.state.batch_size,
+                "BatchedRolloutEngine::step_batch: state context batch {batch_size} != engine batch_size {}",
+                self.state.batch_size
+            );
             let c_z = model.codec().latent_channels();
             let model_cfg = model.config();
             let use_history = model.supports_action_history() && model_cfg.context_len > 1;
@@ -491,21 +479,19 @@ impl BatchedRolloutCore {
             )?;
 
             let (tile_z0, z0_input) = if let Some(z0) = z0_override {
-                if z0.dims() != [batch_size, c_z, h, w] {
-                    return Err(WorldError::Invalid(format!(
-                        "BatchedRolloutCore::step_batch: z0_override shape {:?} != [{batch_size}, {c_z}, {h}, {w}]",
-                        z0.dims()
-                    )));
-                }
-                if z0.device() != self.device || z0.dtype() != self.dtype {
-                    return Err(WorldError::Invalid(format!(
-                        "BatchedRolloutCore::step_batch: z0_override ({:?}, {}) != engine ({:?}, {})",
-                        z0.device(),
-                        z0.dtype(),
-                        self.device,
-                        self.dtype
-                    )));
-                }
+                invalid_if!(
+                    z0.dims() != [batch_size, c_z, h, w],
+                    "BatchedRolloutCore::step_batch: z0_override shape {:?} != [{batch_size}, {c_z}, {h}, {w}]",
+                    z0.dims()
+                );
+                invalid_if!(
+                    z0.device() != self.device || z0.dtype() != self.dtype,
+                    "BatchedRolloutCore::step_batch: z0_override ({:?}, {}) != engine ({:?}, {})",
+                    z0.device(),
+                    z0.dtype(),
+                    self.device,
+                    self.dtype
+                );
                 (false, ensure_tight_dense(&z0)?)
             } else {
                 let tile_z0 = !cfg.deterministic_init

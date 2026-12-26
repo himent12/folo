@@ -142,11 +142,7 @@ impl RolloutStep {
     /// matching-sign infinities).
     pub fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> {
         let diff = f64::from(done) - f64::from(running);
-        if diff.is_nan() {
-            return Err(WorldError::Invalid(format!(
-                "done_logits produced indeterminate probability: [{running}, {done}]"
-            )));
-        }
+        invalid_if!(diff.is_nan(), "done_logits produced indeterminate probability: [{running}, {done}]");
         let prob = if diff >= 0.0 {
             1.0 / (1.0 + (-diff).exp())
         } else {
@@ -161,9 +157,7 @@ impl RolloutStep {
             return Ok(None);
         };
         let v = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        if v.len() != 2 {
-            return Err(WorldError::Invalid(format!("done_logits expected 2 values, got {}", v.len())));
-        }
+        invalid_if!(v.len() != 2, "done_logits expected 2 values, got {}", v.len());
         Ok(Some([v[0], v[1]]))
     }
 }
@@ -319,11 +313,10 @@ impl<W: WorldModel> RolloutEngine<W> {
                 context.dims()
             ))
         })?;
-        if b != 1 || c != expected_c {
-            return Err(WorldError::Invalid(format!(
-                "RolloutEngine::reset_tensor: shape [{b}, {c}, {h}, {w}] does not match [1, {expected_c}, _, _]"
-            )));
-        }
+        invalid_if!(
+            b != 1 || c != expected_c,
+            "RolloutEngine::reset_tensor: shape [{b}, {c}, {h}, {w}] does not match [1, {expected_c}, _, _]"
+        );
         let ctx = to_device_dtype(context.contiguous()?, self.device, self.dtype)?;
         let memory = init_batched_memory(&self.model, 1, [h, w], self.dtype, self.device)?;
         self.state = RolloutState {
@@ -435,23 +428,19 @@ impl<W: WorldModel> RolloutEngine<W> {
         match (&self.model.config().action, action) {
             (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
                 let i = *idx as usize;
-                if i >= *num_actions {
-                    return Err(WorldError::Invalid(format!(
-                        "discrete action {i} out of range 0..{num_actions}"
-                    )));
-                }
+                invalid_if!(i >= *num_actions, "discrete action {i} out of range 0..{num_actions}");
                 Ok(self.discrete_actions[i].clone())
             }
             (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-                if vals.len() != *dim {
-                    return Err(WorldError::Invalid(format!(
-                        "continuous action length {} != expected dim {dim}",
-                        vals.len()
-                    )));
-                }
-                if vals.iter().any(|v| !v.is_finite()) {
-                    return Err(WorldError::Invalid("continuous action contains non-finite value".into()));
-                }
+                invalid_if!(
+                    vals.len() != *dim,
+                    "continuous action length {} != expected dim {dim}",
+                    vals.len()
+                );
+                invalid_if!(
+                    vals.iter().any(|v| !v.is_finite()),
+                    "continuous action contains non-finite value"
+                );
                 let t = if use_history {
                     let mut with_flag = Vec::with_capacity(*dim + 1);
                     with_flag.extend_from_slice(vals);

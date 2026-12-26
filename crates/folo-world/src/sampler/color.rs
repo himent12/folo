@@ -5,18 +5,15 @@
 use folo_core::{DType, Tensor};
 
 use super::SampleConfig;
-use crate::error::{Result, WorldError};
+use crate::error::Result;
 
 impl SampleConfig {
     pub(super) fn validate_feedback(&self) -> Result<()> {
-        if self.color_feedback && self.motion_feedback {
-            return Err(WorldError::Invalid(
-                "color_feedback and motion_feedback are mutually exclusive".into(),
-            ));
-        }
-        if self.uses_rgb_feedback() && !self.clamp_output {
-            return Err(WorldError::Invalid("RGB feedback requires clamp_output".into()));
-        }
+        invalid_if!(
+            self.color_feedback && self.motion_feedback,
+            "color_feedback and motion_feedback are mutually exclusive"
+        );
+        invalid_if!(self.uses_rgb_feedback() && !self.clamp_output, "RGB feedback requires clamp_output");
         Ok(())
     }
 
@@ -39,9 +36,7 @@ impl SampleConfig {
     }
 
     fn check_rgb(pixel_identity: bool, channels: usize) -> Result<()> {
-        if !pixel_identity || channels != 3 {
-            return Err(WorldError::Invalid("RGB feedback requires an RGB pixel model".into()));
-        }
+        invalid_if!(!pixel_identity || channels != 3, "RGB feedback requires an RGB pixel model");
         Ok(())
     }
 
@@ -58,9 +53,7 @@ impl SampleConfig {
         self.validate_feedback()?;
         let clamp = self.clamp_output && pixel_identity;
         let frame = if self.uses_rgb_feedback() {
-            if !clamp {
-                return Err(WorldError::Invalid("RGB feedback requires a clamped RGB pixel model".into()));
-            }
+            invalid_if!(!clamp, "RGB feedback requires a clamped RGB pixel model");
             feedback(self.motion_feedback, &raw, context)?
         } else if clamp {
             raw.clamp(-1.0, 1.0)?
@@ -72,24 +65,23 @@ impl SampleConfig {
 }
 
 fn feedback(motion: bool, raw: &Tensor, context: &Tensor) -> Result<Tensor> {
-    if folo_core::is_grad_enabled() && (raw.requires_grad() || context.requires_grad()) {
-        return Err(WorldError::Invalid("RGB feedback requires inference without gradients".into()));
-    }
+    invalid_if!(
+        folo_core::is_grad_enabled() && (raw.requires_grad() || context.requires_grad()),
+        "RGB feedback requires inference without gradients"
+    );
     let (b, cc, h, w) = context.dims4()?;
-    if b == 0
-        || h == 0
-        || w == 0
-        || cc < 3
-        || !cc.is_multiple_of(3)
-        || raw.dims() != [b, 3, h, w]
-        || context.device() != raw.device()
-        || !matches!(raw.dtype(), DType::F32 | DType::F16)
-        || context.dtype() != raw.dtype()
-    {
-        return Err(WorldError::Invalid(
-            "RGB feedback expects RGB [B, 3, H, W] and history [B, 3 * L, H, W] on the same device and F32 or F16 dtype".into(),
-        ));
-    }
+    invalid_if!(
+        b == 0
+            || h == 0
+            || w == 0
+            || cc < 3
+            || !cc.is_multiple_of(3)
+            || raw.dims() != [b, 3, h, w]
+            || context.device() != raw.device()
+            || !matches!(raw.dtype(), DType::F32 | DType::F16)
+            || context.dtype() != raw.dtype(),
+        "RGB feedback expects RGB [B, 3, H, W] and history [B, 3 * L, H, W] on the same device and F32 or F16 dtype"
+    );
     if !raw.device().is_cpu() {
         return Ok(if motion {
             folo_gpu::motion_feedback(raw, context)?

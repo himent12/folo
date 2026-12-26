@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32, check_half_open_f32, check_unit_f32,
+    Result, check_finite_nonneg_f32, check_finite_pos_f32, check_half_open_f32, check_unit_f32,
 };
 
 /// Hyperparameters for [`super::FlowObjective`].
@@ -201,15 +201,14 @@ impl FlowObjectiveConfig {
 
     /// Validate every probability, scale, and weight.
     pub fn validate(&self) -> Result<()> {
-        if !self.logit_normal_mean.is_finite()
-            || !self.logit_normal_std.is_finite()
-            || self.logit_normal_std <= 0.0
-        {
-            return Err(WorldError::Invalid(format!(
-                "invalid logit-normal params mean={}, std={}",
-                self.logit_normal_mean, self.logit_normal_std
-            )));
-        }
+        invalid_if!(
+            !self.logit_normal_mean.is_finite()
+                || !self.logit_normal_std.is_finite()
+                || self.logit_normal_std <= 0.0,
+            "invalid logit-normal params mean={}, std={}",
+            self.logit_normal_mean,
+            self.logit_normal_std
+        );
         for (name, p) in [
             ("t_zero_prob", self.t_zero_prob),
             ("context_noise_prob", self.context_noise_prob),

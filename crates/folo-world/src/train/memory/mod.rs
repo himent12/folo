@@ -11,7 +11,7 @@ use self_forcing::{apply_bptt_self_forcing, select_bptt_sf_lanes};
 
 use crate::codec::to_device_dtype;
 use crate::config::WorldModelConfig;
-use crate::error::{Result, WorldError};
+use crate::error::Result;
 use crate::flow::{FlowLossTensors, FlowObjective, apply_context_noise};
 use crate::model::WorldModel;
 use crate::train::batch::unpack_target_step;
@@ -59,12 +59,11 @@ pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
     let device = opts.device;
     let [b, t, _, _, _] = batch.shape;
     let need_t = model_cfg.context_len + bptt_steps;
-    if t < need_t {
-        return Err(WorldError::Invalid(format!(
-            "SequenceBatch temporal length {t} is smaller than context_len ({}) + bptt_steps ({bptt_steps}) = {need_t}",
-            model_cfg.context_len
-        )));
-    }
+    invalid_if!(
+        t < need_t,
+        "SequenceBatch temporal length {t} is smaller than context_len ({}) + bptt_steps ({bptt_steps}) = {need_t}",
+        model_cfg.context_len
+    );
 
     let steps = t - 1;
     let sf_active = opts.self_forcing_prob > 0.0;

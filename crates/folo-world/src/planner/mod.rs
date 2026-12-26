@@ -283,22 +283,21 @@ impl PlannerConfig {
         ] {
             check_pos_usize(val, name)?;
         }
-        if self.horizon.checked_mul(self.action_repeat).is_none() {
-            return Err(WorldError::Invalid(format!(
-                "PlannerConfig: horizon ({}) * action_repeat ({}) overflows usize",
-                self.horizon, self.action_repeat
-            )));
-        }
+        invalid_if!(
+            self.horizon.checked_mul(self.action_repeat).is_none(),
+            "PlannerConfig: horizon ({}) * action_repeat ({}) overflows usize",
+            self.horizon,
+            self.action_repeat
+        );
         check_half_open_f32(self.discount, 1.0, "PlannerConfig: discount")?;
         check_finite_nonneg_f32(self.terminal_penalty, "PlannerConfig: terminal_penalty")?;
         check_finite_pos_f32(self.init_std, "PlannerConfig: init_std")?;
         check_half_open_f32(self.min_std, self.init_std, "PlannerConfig: min_std")?;
-        if !self.momentum.is_finite() || !(0.0..1.0).contains(&self.momentum) {
-            return Err(WorldError::Invalid(format!(
-                "PlannerConfig: momentum must be finite and in [0.0, 1.0), got {}",
-                self.momentum
-            )));
-        }
+        invalid_if!(
+            !self.momentum.is_finite() || !(0.0..1.0).contains(&self.momentum),
+            "PlannerConfig: momentum must be finite and in [0.0, 1.0), got {}",
+            self.momentum
+        );
         check_finite_pos_f32(self.temperature, "PlannerConfig: temperature")?;
 
         match self.kind {
@@ -311,14 +310,13 @@ impl PlannerConfig {
                             self.horizon
                         ))
                     })?;
-                    if total > self.max_branches {
-                        return Err(WorldError::Invalid(format!(
-                            "PlannerConfig: Exhaustive {}^{} = {total} exceeds max_branches ({})",
-                            names.len(),
-                            self.horizon,
-                            self.max_branches
-                        )));
-                    }
+                    invalid_if!(
+                        total > self.max_branches,
+                        "PlannerConfig: Exhaustive {}^{} = {total} exceeds max_branches ({})",
+                        names.len(),
+                        self.horizon,
+                        self.max_branches
+                    );
                 }
                 ActionSpace::Continuous { .. } => {
                     return Err(WorldError::Invalid(
@@ -328,20 +326,19 @@ impl PlannerConfig {
             },
             PlannerKind::BeamSearch => {
                 let k = branch_factor(action_space, self);
-                if self.beam_width.checked_mul(k).is_none() {
-                    return Err(WorldError::Invalid(format!(
-                        "PlannerConfig: beam_width ({}) * branch_factor ({k}) overflows usize",
-                        self.beam_width
-                    )));
-                }
+                invalid_if!(
+                    self.beam_width.checked_mul(k).is_none(),
+                    "PlannerConfig: beam_width ({}) * branch_factor ({k}) overflows usize",
+                    self.beam_width
+                );
             }
             PlannerKind::Cem => {
-                if self.num_elites > self.num_samples {
-                    return Err(WorldError::Invalid(format!(
-                        "PlannerConfig: num_elites ({}) must be <= num_samples ({})",
-                        self.num_elites, self.num_samples
-                    )));
-                }
+                invalid_if!(
+                    self.num_elites > self.num_samples,
+                    "PlannerConfig: num_elites ({}) must be <= num_samples ({})",
+                    self.num_elites,
+                    self.num_samples
+                );
             }
             PlannerKind::Mppi => {}
         }

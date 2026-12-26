@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::augment::VaeAugmentConfig;
 #[cfg(not(target_arch = "wasm32"))]
 use super::loss::VaeLossConfig;
-use crate::error::{Result, WorldError, check_range_usize};
+use crate::error::{Result, check_range_usize};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error::{
     check_divisible_hw, check_finite_nonneg_f32, check_finite_nonneg_f64, check_finite_pos_f64,
@@ -144,41 +144,37 @@ impl WorldVaeConfig {
         const MAX_LATENT_CHANNELS: usize = 512;
         const MAX_BASE_CHANNELS: usize = 1024;
         check_range_usize(self.latent_channels, 1, MAX_LATENT_CHANNELS, "WorldVaeConfig::latent_channels")?;
-        if self.latent_channels.checked_mul(2).is_none() {
-            return Err(WorldError::Invalid(
-                "WorldVaeConfig::latent_channels overflows posterior width".into(),
-            ));
-        }
-        if !matches!(self.downsample, 4 | 8) {
-            return Err(WorldError::Invalid(format!(
-                "WorldVaeConfig::downsample must be 4 or 8, got {}",
-                self.downsample
-            )));
-        }
+        invalid_if!(
+            self.latent_channels.checked_mul(2).is_none(),
+            "WorldVaeConfig::latent_channels overflows posterior width"
+        );
+        invalid_if!(
+            !matches!(self.downsample, 4 | 8),
+            "WorldVaeConfig::downsample must be 4 or 8, got {}",
+            self.downsample
+        );
         check_range_usize(self.base_channels, 1, MAX_BASE_CHANNELS, "WorldVaeConfig::base_channels")?;
-        if self.base_channels.checked_mul(4).is_none()
-            || (self.upsample == VaeUpsample::PixelShuffle && self.base_channels.checked_mul(16).is_none())
-        {
-            return Err(WorldError::Invalid(
-                "WorldVaeConfig::base_channels overflows bottleneck width".into(),
-            ));
-        }
-        if self.groups == 0 || !self.base_channels.is_multiple_of(self.groups) {
-            return Err(WorldError::Invalid(format!(
-                "WorldVaeConfig::base_channels ({}) must be a positive multiple of groups ({})",
-                self.base_channels, self.groups
-            )));
-        }
+        invalid_if!(
+            self.base_channels.checked_mul(4).is_none()
+                || (self.upsample == VaeUpsample::PixelShuffle
+                    && self.base_channels.checked_mul(16).is_none()),
+            "WorldVaeConfig::base_channels overflows bottleneck width"
+        );
+        invalid_if!(
+            self.groups == 0 || !self.base_channels.is_multiple_of(self.groups),
+            "WorldVaeConfig::base_channels ({}) must be a positive multiple of groups ({})",
+            self.base_channels,
+            self.groups
+        );
         validate_latent_scale(self.latent_scale, "WorldVaeConfig::latent_scale")
     }
 }
 
 pub(super) fn validate_latent_scale(scale: f32, label: &str) -> Result<()> {
-    if !scale.is_finite() || scale <= 0.0 || !(1.0f32 / scale).is_finite() {
-        return Err(WorldError::Invalid(format!(
-            "{label} must be finite, > 0.0, and invertible, got {scale}"
-        )));
-    }
+    invalid_if!(
+        !scale.is_finite() || scale <= 0.0 || !(1.0f32 / scale).is_finite(),
+        "{label} must be finite, > 0.0, and invertible, got {scale}"
+    );
     Ok(())
 }
 

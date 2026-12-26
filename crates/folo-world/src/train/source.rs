@@ -80,13 +80,12 @@ pub(super) fn validate_val_dataset(
 ) -> Result<()> {
     if let Some(vds) = val_ds {
         validate_dataset_action_compat(&cfg.model.action, vds.action_space())?;
-        if vds.action_space() != train_space {
-            return Err(WorldError::Invalid(format!(
-                "validation dataset action space {:?} does not match training dataset action space {:?}",
-                vds.action_space(),
-                train_space
-            )));
-        }
+        invalid_if!(
+            vds.action_space() != train_space,
+            "validation dataset action space {:?} does not match training dataset action space {:?}",
+            vds.action_space(),
+            train_space
+        );
     }
     Ok(())
 }

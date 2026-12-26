@@ -10,7 +10,7 @@ use super::batched::{
 };
 use super::{WorldEvalConfig, WorldEvalResult};
 use crate::config::WorldActionConfig;
-use crate::error::{Result, WorldError};
+use crate::error::Result;
 use crate::model::WorldModel;
 use crate::rollout::RolloutEngine;
 
@@ -26,12 +26,11 @@ pub(super) fn evaluate_env<W: WorldModel>(
     let h_steps = cfg.horizon;
     let probe_env = create_env(env_name, env_cfg.clone())?;
     let env_act = WorldActionConfig::from_action_space(&probe_env.action_space())?;
-    if env_act != engine.model().config().action {
-        return Err(WorldError::Invalid(format!(
-            "evaluate_env: environment `{env_name}` action config {env_act:?} does not match model {:?}",
-            engine.model().config().action
-        )));
-    }
+    invalid_if!(
+        env_act != engine.model().config().action,
+        "evaluate_env: environment `{env_name}` action config {env_act:?} does not match model {:?}",
+        engine.model().config().action
+    );
     drop(probe_env);
 
     let mut acc = HorizonAccum::new(h_steps);

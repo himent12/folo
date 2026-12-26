@@ -21,12 +21,12 @@ fn check_in_channels(cfg: &ValueHeadTrainConfig, frame_ch: usize, label: &str) -
     let expected = frame_ch.checked_mul(cfg.context_len).ok_or_else(|| {
         WorldError::Invalid(format!("ValueHeadTrainer: {label} ({frame_ch}) * context_len overflow"))
     })?;
-    if cfg.model.in_channels != expected {
-        return Err(WorldError::Invalid(format!(
-            "ValueHeadTrainer: model.in_channels ({}) != {label} ({frame_ch}) * context_len ({})",
-            cfg.model.in_channels, cfg.context_len
-        )));
-    }
+    invalid_if!(
+        cfg.model.in_channels != expected,
+        "ValueHeadTrainer: model.in_channels ({}) != {label} ({frame_ch}) * context_len ({})",
+        cfg.model.in_channels,
+        cfg.context_len
+    );
     Ok(())
 }
 
@@ -56,9 +56,7 @@ impl ValueHeadTrainer {
         codec: Option<&dyn SpatialCodec>,
     ) -> Result<Self> {
         cfg.validate()?;
-        if ds.is_empty() {
-            return Err(WorldError::Invalid("ValueHeadTrainer: dataset has zero episodes".into()));
-        }
+        invalid_if!(ds.is_empty(), "ValueHeadTrainer: dataset has zero episodes");
         let codec_ref: &dyn SpatialCodec = codec.unwrap_or(&PIXEL_IDENTITY_CODEC);
         check_in_channels(&cfg, codec_ref.latent_channels(), "codec.latent_channels")?;
         check_divisible_hw(cfg.image_size, codec_ref.spatial_downsample(), "ValueHeadTrainer: image_size")?;
@@ -71,9 +69,7 @@ impl ValueHeadTrainer {
     /// re-encoding.
     pub fn from_latent_cache(cfg: ValueHeadTrainConfig, cache: &LatentEpisodeCache) -> Result<Self> {
         cfg.validate()?;
-        if cache.is_empty() {
-            return Err(WorldError::Invalid("ValueHeadTrainer: latent cache has zero episodes".into()));
-        }
+        invalid_if!(cache.is_empty(), "ValueHeadTrainer: latent cache has zero episodes");
         let c_z = cache.latent_channels();
         let [hz, wz] = cache.latent_hw();
         check_in_channels(&cfg, c_z, "cache.latent_channels")?;
@@ -105,27 +101,23 @@ impl ValueHeadTrainer {
     /// Construct a [`ValueHeadTrainer`] from pre-encoded [`ValueEpisode`]s.
     pub fn from_episodes(cfg: ValueHeadTrainConfig, episodes: Vec<ValueEpisode>) -> Result<Self> {
         cfg.validate()?;
-        if episodes.is_empty() {
-            return Err(WorldError::Invalid("ValueHeadTrainer: episodes cannot be empty".into()));
-        }
+        invalid_if!(episodes.is_empty(), "ValueHeadTrainer: episodes cannot be empty");
         let frame_shape = episodes[0].frame_shape;
         check_in_channels(&cfg, frame_shape[0], "frame channels")?;
         let mut total_transitions = 0usize;
         for (i, ep) in episodes.iter().enumerate() {
             ep.validate()?;
-            if ep.frame_shape != frame_shape {
-                return Err(WorldError::Invalid(format!(
-                    "ValueHeadTrainer: episode {i} frame_shape {:?} != {:?}",
-                    ep.frame_shape, frame_shape
-                )));
-            }
+            invalid_if!(
+                ep.frame_shape != frame_shape,
+                "ValueHeadTrainer: episode {i} frame_shape {:?} != {:?}",
+                ep.frame_shape,
+                frame_shape
+            );
             total_transitions = total_transitions
                 .checked_add(ep.num_frames - 1)
                 .ok_or_else(|| WorldError::Invalid("ValueHeadTrainer: transition count overflow".into()))?;
         }
-        if total_transitions == 0 {
-            return Err(WorldError::Invalid("ValueHeadTrainer: dataset has zero transitions".into()));
-        }
+        invalid_if!(total_transitions == 0, "ValueHeadTrainer: dataset has zero transitions");
 
         let mut init_rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x5641_4C01]));
         let mut model = WorldValueHead::new(cfg.model.clone(), &mut init_rng)?;

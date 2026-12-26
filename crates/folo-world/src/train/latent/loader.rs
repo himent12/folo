@@ -44,11 +44,10 @@ impl LatentSequenceLoader {
         augment: SequenceAugmentConfig,
         seed: u64,
     ) -> Result<Self> {
-        if batch_size == 0 || context_len == 0 || rollout_len == 0 {
-            return Err(WorldError::Invalid(
-                "LatentSequenceLoader: batch_size, context_len, and rollout_len must be >= 1".into(),
-            ));
-        }
+        invalid_if!(
+            batch_size == 0 || context_len == 0 || rollout_len == 0,
+            "LatentSequenceLoader: batch_size, context_len, and rollout_len must be >= 1"
+        );
         let t_len = context_len.checked_add(rollout_len).ok_or_else(|| {
             WorldError::Invalid("LatentSequenceLoader: context_len + rollout_len overflow".into())
         })?;
@@ -59,11 +58,10 @@ impl LatentSequenceLoader {
             .ok_or_else(|| {
                 WorldError::Invalid("LatentSequenceLoader: batch frame allocation overflow".into())
             })?;
-        if batch_bytes > isize::MAX as usize {
-            return Err(WorldError::Invalid(
-                "LatentSequenceLoader: batch frame allocation exceeds isize::MAX".into(),
-            ));
-        }
+        invalid_if!(
+            batch_bytes > isize::MAX as usize,
+            "LatentSequenceLoader: batch frame allocation exceeds isize::MAX"
+        );
 
         let mut all_windows = Vec::new();
         for (ep_idx, ep) in cache.episodes.iter().enumerate() {
@@ -82,22 +80,19 @@ impl LatentSequenceLoader {
                     (0..rollout_len).any(|s| d.get(c_last + s).is_some_and(|f| f.as_u8() == 1))
                 });
                 let repeat = if is_term { terminal_oversample } else { 1 };
-                if all_windows.len().checked_add(repeat).is_none_or(|tot| tot > MAX_ALL_WINDOWS) {
-                    return Err(WorldError::Invalid(format!(
-                        "LatentSequenceLoader: expanded window count exceeds maximum {MAX_ALL_WINDOWS}"
-                    )));
-                }
+                invalid_if!(
+                    all_windows.len().checked_add(repeat).is_none_or(|tot| tot > MAX_ALL_WINDOWS),
+                    "LatentSequenceLoader: expanded window count exceeds maximum {MAX_ALL_WINDOWS}"
+                );
                 for _ in 0..repeat {
                     all_windows.push(WindowSpec { ep: ep_idx, c_last });
                 }
             }
         }
-        if all_windows.is_empty() {
-            return Err(WorldError::Invalid(
-                "no episodes are long enough to produce any latent sequence window with the requested context/rollout"
-                    .into(),
-            ));
-        }
+        invalid_if!(
+            all_windows.is_empty(),
+            "no episodes are long enough to produce any latent sequence window with the requested context/rollout"
+        );
 
         let continuous = cache.action_space.is_continuous();
         let action_dim = if continuous { cache.action_space.size() } else { 0 };
