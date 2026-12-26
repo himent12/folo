@@ -503,25 +503,31 @@ impl OmniDynamicsCore {
                 }
                 _ => None,
             };
-            let step = |features: Tensor| -> Result<(Tensor, Tensor)> {
-                let (features, write_gate) = match &gated_prior {
+            let apply_gate = |features: Tensor| -> Result<(Tensor, Option<Tensor>)> {
+                match &gated_prior {
                     Some((gate, ps)) => {
                         let (input, weight) = gate.forward(&features, ps)?;
-                        (input, Some(weight))
+                        Ok((input, Some(weight)))
                     }
-                    None => (features, None),
-                };
-                Ok(cell.forward_gated(&features, Some(&h_in), write_gate.as_ref())?)
+                    None => Ok((features, None)),
+                }
             };
             if paired_noise {
                 // Evaluate opposite noise at B=1 with the same incoming memory to
                 // preserve the split-K reduction order of two sequential trajectories.
-                let (f0, h0) = step(mid1.narrow(0, 0, 1)?)?;
-                let (f1, h1) = step(mid1.narrow(0, 1, 1)?)?;
+                let step = |lane| -> Result<(Tensor, Tensor)> {
+                    let (features, write_gate) = apply_gate(mid1.narrow(0, lane, 1)?)?;
+                    Ok(cell.forward_gated(&features, Some(&h_in), write_gate.as_ref())?)
+                };
+                let (f0, h0) = step(0)?;
+                let (f1, h1) = step(1)?;
                 let fused = Tensor::cat(&[f0, f1], 0)?;
                 (fused, return_memory.then(|| trajectory_midpoint(&h0, &h1)).transpose()?)
             } else {
-                let (fused, next) = step(mid1)?;
+                let (features, write_gate) = apply_gate(mid1)?;
+                // Release the cast or doubled CFG prior before allocating the cell outputs.
+                drop(gated_prior);
+                let (fused, next) = cell.forward_gated(&features, Some(&h_in), write_gate.as_ref())?;
                 (fused, Some(next))
             }
         } else {
