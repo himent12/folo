@@ -320,6 +320,14 @@ export async function until<T>(get: () => T | null | undefined | false, what = '
   return v as T;
 }
 
+/** Wait for the first matching button to exist and become enabled. */
+export function enabledButton(root: ParentNode, selector: string, what: string) {
+  return until(() => {
+    const button = root.querySelector<HTMLButtonElement>(selector);
+    return button && !button.disabled ? button : null;
+  }, what);
+}
+
 export function deferred<T = void>() {
   let resolve!: (v: T) => void, reject!: (e: unknown) => void;
   const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));

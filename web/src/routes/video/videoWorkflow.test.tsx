@@ -1,18 +1,17 @@
 // @vitest-environment happy-dom
 // End-to-end Vitest UI tests for Active learning from video (#/datasets/label/video), LabelJobs entry, and Playground handoff.
-import { flush } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hub, type Api } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
-import type { Prediction, Run, ValReport } from '$lib/api/types';
+import type { ClassMetrics, Prediction, Run, Split, ValReport, ValRequest } from '$lib/api/types';
 import { parse, router, section } from '$lib/router';
 import { backPath } from '$lib/shell/shortcuts';
 import { encodeRgbaToBmp24 } from '$lib/video/scanner';
 import LabelJobs from '../LabelJobs';
 import Playground from '../Playground';
-import { mockVideoMedia, selectFiles, setupVideoElement } from '../playground/testHelpers';
+import { openPlaygroundVideo, selectFiles, videoPrediction } from '../playground/testHelpers';
 import {
-  btn, chooseOpt, click, deferred, openRoute, q, qa, stubDialogEnv, teardownRoute, textOf, typeIn, until,
+  btn, chooseOpt, click, deferred, enabledButton, openRoute, q, qa, stubDialogEnv, teardownRoute, textOf, typeIn, until,
 } from '../routeTestHarness.testing';
 import VideoActiveLearning from '../VideoActiveLearning';
 import { clearPendingVideoHandoff, consumePendingVideoHandoff, setPendingVideoHandoff } from './handoffStore';
@@ -23,51 +22,25 @@ afterEach(() => {
   teardownRoute();
 });
 
-function stubBlobUrls() {
-  let seq = 0;
-  const created: string[] = [];
-  const revoked: string[] = [];
-  vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
-    const url = `blob:video-test/${++seq}`;
-    created.push(url);
-    return url;
-  });
-  vi.spyOn(URL, 'revokeObjectURL').mockImplementation((u) => { revoked.push(u); });
-  return { created, revoked };
-}
+type CourtScore = ClassMetrics & { truths: number };
 
-function makeValReport(opts: {
-  modelId: string;
-  datasetId: string;
-  datasetRevision?: string | null;
-  split: 'train' | 'val' | 'test';
-  imgsz: number;
-  images: number;
-  perClass: { class: number; map50: number; map50_95: number; precision: number; recall: number; truths: number }[];
-}): ValReport {
-  const n = Math.max(1, opts.perClass.length);
-  const mean = (fn: (c: typeof opts.perClass[number]) => number) => opts.perClass.reduce((a, c) => a + fn(c), 0) / n;
+function makeValReport(req: ValRequest, perClass: CourtScore[], images: number, imgsz = req.imgsz ?? 640): ValReport {
+  const split = req.split ?? 'val';
+  const mean = (key: keyof ClassMetrics) => perClass.reduce((sum, c) => sum + c[key], 0) / perClass.length;
+  const threshold = { best_conf: 0.35, best_f1: 0.8 };
+  const precision = mean('precision'), recall = mean('recall');
   return {
-    model_id: opts.modelId,
-    dataset_id: opts.datasetId,
-    dataset_name: 'court-eval',
-    ...(opts.datasetRevision === undefined ? { dataset_revision: `rev:${opts.datasetId}:${opts.split}` } : opts.datasetRevision ? { dataset_revision: opts.datasetRevision } : {}),
-    split: opts.split,
-    imgsz: opts.imgsz,
-    images: opts.images,
+    model_id: req.model_id, dataset_id: req.dataset_id, dataset_name: 'court-eval',
+    dataset_revision: `rev:${req.dataset_id}:${split}`, split, imgsz, images,
     val: {
-      map50: mean((c) => c.map50),
-      map50_95: mean((c) => c.map50_95),
-      precision: mean((c) => c.precision),
-      recall: mean((c) => c.recall),
-      per_class: opts.perClass.map(({ class: cls, map50, map50_95, precision, recall }) => ({ class: cls, map50, map50_95, precision, recall })),
+      map50: mean('map50'), map50_95: mean('map50_95'), precision, recall,
+      per_class: perClass.map(({ truths, ...metrics }) => metrics),
     },
     timing: { total_s: 0.4, per_image_ms: 10 },
     thresholds: {
-      global: { best_conf: 0.35, best_f1: 0.8, precision: mean((c) => c.precision), recall: mean((c) => c.recall) },
-      macro_f1: 0.8,
-      per_class: opts.perClass.map((c) => ({
-        class: c.class, best_conf: 0.35, best_f1: 0.8, precision: c.precision, recall: c.recall, truths: c.truths, preds: c.truths,
+      global: { ...threshold, precision, recall }, macro_f1: 0.8,
+      per_class: perClass.map((c) => ({
+        ...threshold, class: c.class, precision: c.precision, recall: c.recall, truths: c.truths, preds: c.truths,
       })),
     },
   };
@@ -122,25 +95,10 @@ describe('Video active learning: routing, LabelJobs link, and Playground handoff
     expect(consumePendingVideoHandoff()).toBeNull();
 
     // Playground loads a video, exposes "Find review frames", stashes File + modelId, and navigates to /datasets/label/video.
-    mockVideoMedia();
     const goSpy = vi.spyOn(router, 'go').mockImplementation(() => {});
     const pgApi = new MockApi('normal', 0);
-    pgApi.imageUrl = async () => 'data:,';
-    pgApi.predict = async (_input, opts) => ({
-      model_id: opts.model_id, image: { width: 320, height: 180 }, boxes: [],
-      timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 }, device: 'cpu',
-    });
-    const { target: pgTarget } = openRoute('/playground?model=m_hard_s', () => <Playground />, { api: pgApi });
-    const videoInput = await until(() => qa<HTMLInputElement>('input[type="file"]', pgTarget).find((i) => i.accept.startsWith('video/mp4')), 'Playground video input');
-    selectFiles(videoInput, [sampleClip]);
-    const bar = await until(() => q('[data-media-bar="video"]', pgTarget), 'MediaBar video');
-    const decoder = q<HTMLVideoElement>('video.media-decoder', pgTarget)!;
-    const vid = setupVideoElement(decoder, { width: 320, height: 180, duration: 8 });
-    vid.fire('loadedmetadata'); vid.fire('loadeddata'); flush();
-    const reviewBtn = await until(() => {
-      const b = q<HTMLButtonElement>('button[data-video-action="review-frames"]', bar);
-      return b && !b.disabled ? b : null;
-    }, 'Find review frames enabled');
+    const bar = await openPlaygroundVideo(() => <Playground />, pgApi, sampleClip, '/playground?model=m_hard_s');
+    const reviewBtn = await enabledButton(bar, 'button[data-video-action="review-frames"]', 'Find review frames enabled');
     expect(textOf(reviewBtn)).toBe('Find review frames');
     click(reviewBtn);
     expect(goSpy).toHaveBeenCalledWith('/datasets/label/video');
@@ -162,7 +120,9 @@ describe('Video active learning: routing, LabelJobs link, and Playground handoff
 
 describe('Video active learning: multi-clip scan, cancellation, filtering, and upload conflict handling', () => {
   it('supports live progress + real cancellation, full multi-clip triage with empty-frame badge & filters, object URL cleanup, and ReservedTestUploadConflictError banner', async () => {
-    const urls = stubBlobUrls();
+    let seq = 0;
+    const created = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:video-test/${++seq}`);
+    const revoked = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
     const api = new MockApi('normal', 0);
 
     // Phase 1: Real cancellation mid-scan while predict is paused.
@@ -176,13 +136,9 @@ describe('Video active learning: multi-clip scan, cancellation, filtering, and u
         sig?.addEventListener('abort', () => holdCall.reject(new DOMException('Aborted', 'AbortError')), { once: true });
         return holdCall.promise;
       }
-      return {
-        model_id: opts.model_id,
-        image: { width: 800, height: 450 },
-        boxes: [{ class: 0, name: 'bolt', score: 0.9, x1: 180, y1: 160, x2: 240, y2: 230 }],
-        timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 },
-        device: 'cpu',
-      };
+      return videoPrediction(opts.model_id, [
+        { class: 0, name: 'bolt', score: 0.9, x1: 180, y1: 160, x2: 240, y2: 230 },
+      ]);
     });
 
     const { target, unmount } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api });
@@ -232,30 +188,13 @@ describe('Video active learning: multi-clip scan, cancellation, filtering, and u
       const n = (perModelCall.get(opts.model_id) ?? 0) + 1;
       perModelCall.set(opts.model_id, n);
       const isCompare = opts.model_id === altModelId;
-      if (!isCompare) {
-        // Frame 4: sudden empty drop after established interior track on frames 1-3.
-        if (n === 4) {
-          return { model_id: opts.model_id, image: { width: 800, height: 450 }, boxes: [], timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 }, device: 'cpu' };
-        }
-        // Frame 6: borderline confidence -> uncertain.
-        const score = n === 6 ? 0.33 : 0.92;
-        return {
-          model_id: opts.model_id,
-          image: { width: 800, height: 450 },
-          boxes: [{ class: 0, name: 'bolt', score, x1: 220 + n * 4, y1: 180, x2: 270 + n * 4, y2: 240 }],
-          timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 },
-          device: 'cpu',
-        };
-      }
-      // Compare model returns an extra box on frame 15 (far in time from frame 6 so it is perceptually distinct) -> disagreement.
-      const extra = n === 15 ? [{ class: 1, name: 'nut', score: 0.89, x1: 420, y1: 190, x2: 470, y2: 240 }] : [];
-      return {
-        model_id: opts.model_id,
-        image: { width: 800, height: 450 },
-        boxes: [{ class: 0, name: 'bolt', score: 0.91, x1: 220 + n * 4, y1: 180, x2: 270 + n * 4, y2: 240 }, ...extra],
-        timing: { preprocess_ms: 1, inference_ms: 2, postprocess_ms: 1, total_ms: 4 },
-        device: 'cpu',
-      };
+      // Primary drops the track on frame 4, then reports borderline confidence on frame 6.
+      if (!isCompare && n === 4) return videoPrediction(opts.model_id, []);
+      const score = isCompare ? 0.91 : n === 6 ? 0.33 : 0.92;
+      const boxes = [{ class: 0, name: 'bolt', score, x1: 220 + n * 4, y1: 180, x2: 270 + n * 4, y2: 240 }];
+      // Frame 15 is far enough from frame 6 for the disagreement to be perceptually distinct.
+      if (isCompare && n === 15) boxes.push({ class: 1, name: 'nut', score: 0.89, x1: 420, y1: 190, x2: 470, y2: 240 });
+      return videoPrediction(opts.model_id, boxes);
     });
 
     click(q<HTMLButtonElement>('button[data-start-scan]', target)!);
@@ -266,7 +205,7 @@ describe('Video active learning: multi-clip scan, cancellation, filtering, and u
     expect(qa('[data-holdout-section] [data-frame-card]', target).length).toBeGreaterThan(0);
     expect(qa('[data-hard-section] [data-frame-card]', target).length).toBeGreaterThan(0);
     expect(textOf(q('[data-hard-section]', target))).toContain('0 boxes (empty)');
-    expect(urls.created.length).toBeGreaterThan(0);
+    expect(created.mock.calls.length).toBeGreaterThan(0);
 
     // Filter by reason ("Empty frame", "Uncertain", "Disagreement") -> shows matching candidates accurately.
     click(btn(target, /^Empty frame/, '[role="radio"]'));
@@ -328,9 +267,9 @@ describe('Video active learning: multi-clip scan, cancellation, filtering, and u
     expect(q<HTMLAnchorElement>('[data-open-labeling-job]', successBanner)?.getAttribute('href')).toMatch(/^#\/datasets\/label\/lb_/);
 
     // Unmount revokes every preview object URL.
-    const createdBeforeUnmount = [...urls.created];
+    const createdBeforeUnmount = [...created.mock.results];
     unmount();
-    for (const u of createdBeforeUnmount) expect(urls.revoked).toContain(u);
+    for (const { value } of createdBeforeUnmount) expect(revoked).toHaveBeenCalledWith(value);
   });
 });
 
@@ -346,26 +285,17 @@ describe('Video active learning: Step 3 review gate, split preview, and explicit
       for (let i = 0; i < rgba.length; i += 4) { rgba[i] = shade; rgba[i + 1] = (shade + 30) & 255; rgba[i + 2] = (shade + 60) & 255; rgba[i + 3] = 255; }
       return new File([encodeRgbaToBmp24(rgba, 64, 36)], name, { type: 'image/bmp' });
     };
-    const uploaded = await api.addLabelImages(
-      job.id,
-      [
-        makeBmpFile('clip-test-0.bmp', 10),
-        makeBmpFile('clip-test-1.bmp', 45),
-        makeBmpFile('clip-val-0.bmp', 90),
-        makeBmpFile('clip-val-1.bmp', 135),
-        makeBmpFile('clip-train-0.bmp', 180),
-        makeBmpFile('clip-train-1.bmp', 225),
-      ],
-      undefined,
-      [
-        { file: 'clip-test-0.bmp', boxes: [{ class: 0, x1: 5, y1: 5, x2: 20, y2: 20 }], provenance: { clip: 'test.mp4', timestamp_ms: 1000, split_hint: 'test' } },
-        { file: 'clip-test-1.bmp', boxes: [{ class: 0, x1: 10, y1: 5, x2: 25, y2: 20 }], provenance: { clip: 'test.mp4', timestamp_ms: 4000, split_hint: 'test' } },
-        { file: 'clip-val-0.bmp', boxes: [{ class: 0, x1: 5, y1: 10, x2: 22, y2: 25 }], provenance: { clip: 'val.mp4', timestamp_ms: 1000, split_hint: 'val' } },
-        { file: 'clip-val-1.bmp', boxes: [{ class: 0, x1: 12, y1: 10, x2: 28, y2: 25 }], provenance: { clip: 'val.mp4', timestamp_ms: 4000, split_hint: 'val' } },
-        { file: 'clip-train-0.bmp', boxes: [{ class: 0, x1: 8, y1: 8, x2: 24, y2: 24 }], provenance: { clip: 'train.mp4', timestamp_ms: 1000, split_hint: 'train' } },
-        { file: 'clip-train-1.bmp', boxes: [{ class: 0, x1: 16, y1: 8, x2: 32, y2: 24 }], provenance: { clip: 'train.mp4', timestamp_ms: 4000, split_hint: 'train' } },
-      ],
-    );
+    function frame(split: Split, index: 0 | 1, shade: number, [x1, y1, x2, y2]: [number, number, number, number]) {
+      const file = makeBmpFile(`clip-${split}-${index}.bmp`, shade);
+      const provenance = { clip: `${split}.mp4`, timestamp_ms: index === 0 ? 1000 : 4000, split_hint: split };
+      return { file, meta: { file: file.name, boxes: [{ class: 0, x1, y1, x2, y2 }], provenance } };
+    }
+    const frames = [
+      frame('test', 0, 10, [5, 5, 20, 20]), frame('test', 1, 45, [10, 5, 25, 20]),
+      frame('val', 0, 90, [5, 10, 22, 25]), frame('val', 1, 135, [12, 10, 28, 25]),
+      frame('train', 0, 180, [8, 8, 24, 24]), frame('train', 1, 225, [16, 8, 32, 24]),
+    ];
+    const uploaded = await api.addLabelImages(job.id, frames.map((f) => f.file), undefined, frames.map((f) => f.meta));
     // Mark ONLY train & val frames reviewed; leave test frames unreviewed.
     for (const im of uploaded.added) {
       if (im.provenance?.split_hint !== 'test') await api.reviewLabelImage(job.id, im.id, true);
@@ -413,10 +343,7 @@ describe('Video active learning: Step 3 review gate, split preview, and explicit
     expect(createDatasetSpy).toHaveBeenCalledTimes(1);
 
     // Open fine-tune confirmation dialog -> cancelling MUST NOT call createRun.
-    const openConfirmBtn = await until(() => {
-      const b = q<HTMLButtonElement>('button[data-open-finetune-confirm]', target);
-      return b && !b.disabled ? b : null;
-    }, 'Review & start fine-tune button');
+    const openConfirmBtn = await enabledButton(target, 'button[data-open-finetune-confirm]', 'Review & start fine-tune button');
     click(openConfirmBtn);
     const dlgSummary = await until(() => q('dialog[open] [data-finetune-confirm-summary]', target), 'confirmation dialog');
     expect(textOf(dlgSummary)).toContain('untouched test');
@@ -467,54 +394,55 @@ describe('Video active learning: Step 4 honest matched-settings before/after eva
     vi.spyOn(api, 'models').mockResolvedValue([mBefore, mAfter]);
     vi.spyOn(api, 'model').mockImplementation(async (id) => (id === mAfter.id ? mAfter : mBefore));
 
-    let mode: 'improved' | 'regressed' | 'val_only' | 'unmatched' = 'improved';
+    // Each pair has the same ground truth except for the deliberately unmatched run.
+    const scores = {
+      improved: {
+        before: [
+          { class: 0, map50: 0.80, map50_95: 0.60, precision: 0.81, recall: 0.76, truths: 12 },
+          { class: 1, map50: 0.70, map50_95: 0.50, precision: 0.74, recall: 0.68, truths: 8 },
+        ],
+        after: [
+          { class: 0, map50: 0.90, map50_95: 0.72, precision: 0.88, recall: 0.85, truths: 12 },
+          { class: 1, map50: 0.80, map50_95: 0.62, precision: 0.82, recall: 0.78, truths: 8 },
+        ],
+      },
+      regressed: {
+        before: [
+          { class: 0, map50: 0.82, map50_95: 0.64, precision: 0.83, recall: 0.78, truths: 12 },
+          { class: 1, map50: 0.75, map50_95: 0.58, precision: 0.79, recall: 0.71, truths: 8 },
+        ],
+        after: [
+          { class: 0, map50: 0.72, map50_95: 0.50, precision: 0.70, recall: 0.68, truths: 12 },
+          { class: 1, map50: 0.55, map50_95: 0.35, precision: 0.60, recall: 0.52, truths: 8 },
+        ],
+      },
+      val_only: {
+        before: [
+          { class: 0, map50: 0.80, map50_95: 0.61, precision: 0.80, recall: 0.75, truths: 10 },
+          { class: 1, map50: 0.70, map50_95: 0.51, precision: 0.72, recall: 0.67, truths: 6 },
+        ],
+        after: [
+          { class: 0, map50: 0.88, map50_95: 0.70, precision: 0.86, recall: 0.84, truths: 10 },
+          { class: 1, map50: 0.78, map50_95: 0.60, precision: 0.80, recall: 0.76, truths: 6 },
+        ],
+      },
+    };
+    let mode: keyof typeof scores | 'unmatched' = 'improved';
     let valCall = 0;
     const valSpy = vi.spyOn(api, 'valModel').mockImplementation(async (req) => {
-      valCall++;
-      const isAfter = valCall % 2 === 0;
-      const split = req.split ?? 'val';
-      if (mode === 'improved') {
-        return makeValReport({
-          modelId: req.model_id, datasetId: req.dataset_id, split, imgsz: req.imgsz ?? 640, images: 8,
-          perClass: isAfter
-            ? [{ class: 0, map50: 0.90, map50_95: 0.72, precision: 0.88, recall: 0.85, truths: 12 }, { class: 1, map50: 0.80, map50_95: 0.62, precision: 0.82, recall: 0.78, truths: 8 }]
-            : [{ class: 0, map50: 0.80, map50_95: 0.60, precision: 0.81, recall: 0.76, truths: 12 }, { class: 1, map50: 0.70, map50_95: 0.50, precision: 0.74, recall: 0.68, truths: 8 }],
-        });
+      const isAfter = ++valCall % 2 === 0;
+      if (mode !== 'unmatched') {
+        return makeValReport(req, scores[mode][isAfter ? 'after' : 'before'], mode === 'val_only' ? 6 : 8);
       }
-      if (mode === 'regressed') {
-        return makeValReport({
-          modelId: req.model_id, datasetId: req.dataset_id, split, imgsz: req.imgsz ?? 640, images: 8,
-          perClass: isAfter
-            ? [{ class: 0, map50: 0.72, map50_95: 0.50, precision: 0.70, recall: 0.68, truths: 12 }, { class: 1, map50: 0.55, map50_95: 0.35, precision: 0.60, recall: 0.52, truths: 8 }]
-            : [{ class: 0, map50: 0.82, map50_95: 0.64, precision: 0.83, recall: 0.78, truths: 12 }, { class: 1, map50: 0.75, map50_95: 0.58, precision: 0.79, recall: 0.71, truths: 8 }],
-        });
-      }
-      if (mode === 'val_only') {
-        return makeValReport({
-          modelId: req.model_id, datasetId: req.dataset_id, split, imgsz: req.imgsz ?? 640, images: 6,
-          perClass: isAfter
-            ? [{ class: 0, map50: 0.88, map50_95: 0.70, precision: 0.86, recall: 0.84, truths: 10 }, { class: 1, map50: 0.78, map50_95: 0.60, precision: 0.80, recall: 0.76, truths: 6 }]
-            : [{ class: 0, map50: 0.80, map50_95: 0.61, precision: 0.80, recall: 0.75, truths: 10 }, { class: 1, map50: 0.70, map50_95: 0.51, precision: 0.72, recall: 0.67, truths: 6 }],
-        });
-      }
-      // unmatched: server reports mismatched imgsz + ground-truth count on the second call.
-      return makeValReport({
-        modelId: req.model_id, datasetId: req.dataset_id, split,
-        imgsz: isAfter ? 320 : 640,
-        images: isAfter ? 7 : 8,
-        perClass: [
-          { class: 0, map50: 0.85, map50_95: 0.68, precision: 0.85, recall: 0.82, truths: isAfter ? 9 : 12 },
-          { class: 1, map50: 0.75, map50_95: 0.58, precision: 0.76, recall: 0.72, truths: 8 },
-        ],
-      });
+      return makeValReport(req, [
+        { class: 0, map50: 0.85, map50_95: 0.68, precision: 0.85, recall: 0.82, truths: isAfter ? 9 : 12 },
+        { class: 1, map50: 0.75, map50_95: 0.58, precision: 0.76, recall: 0.72, truths: 8 },
+      ], isAfter ? 7 : 8, isAfter ? 320 : 640);
     });
 
     const { target } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api });
     click(btn(target, /4\. Before \/ after eval/, '[role="tab"]'));
-    const runEvalBtn = await until(() => {
-      const b = q<HTMLButtonElement>('button[data-run-eval]', target);
-      return b && !b.disabled ? b : null;
-    }, 'Run matched evaluation button');
+    const runEvalBtn = await enabledButton(target, 'button[data-run-eval]', 'Run matched evaluation button');
 
     // Case 1: Genuine improvement on untouched_test.
     click(runEvalBtn);
