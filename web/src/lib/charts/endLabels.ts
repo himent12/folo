@@ -26,7 +26,8 @@ export function leaderOf(p: Placed, r = 5): { x1: number; y1: number; x2: number
 export const needsLeader = (p: Placed) => leaderOf(p) !== null;
 
 interface Box { x0: number; y0: number; x1: number; y1: number }
-type Pt = { x: number; y: number };
+// A move starts a new subpath within the same series, with no segment from the previous point.
+type Pt = { x: number; y: number; move?: boolean };
 const makeBox = (x0: number, cy: number, w: number): Box => ({ x0, y0: cy - H / 2, x1: x0 + w, y1: cy + H / 2 });
 const expand = (b: Box, m: number): Box => ({ x0: b.x0 - m, y0: b.y0 - m, x1: b.x1 + m, y1: b.y1 + m });
 const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
@@ -67,6 +68,7 @@ class Obstacles {
     curves.forEach((c, k) => {
       const segs = this.segs[k]!, lo = this.lo[k]!, hi = this.hi[k]!;
       for (let i = 1; i < c.length; i++) {
+        if (c[i]!.move) continue;
         const a = c[i - 1]!, b = c[i]!, ax = Math.min(a.x, b.x), bx = Math.max(a.x, b.x);
         const yAt = (x: number) => (b.x === a.x ? NaN : a.y + ((x - a.x) / (b.x - a.x)) * (b.y - a.y));
         for (let j = this.col(ax); j <= this.col(bx); j++) {
@@ -97,6 +99,7 @@ class Obstacles {
     const sum = new Uint32Array(W * (h + 1));
     for (const c of this.curves)
       for (let i = 1; i < c.length; i++) {
+        if (c[i]!.move) continue;
         const a = c[i - 1]!, b = c[i]!, steps = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y));
         for (let s = 0; s <= steps; s++) {
           const f = steps ? s / steps : 0;
@@ -281,7 +284,7 @@ export function placeEndLabels(
 /** Value-memoised `placeEndLabels` (one per chart). */
 export function memoPlaceEndLabels(): typeof placeEndLabels {
   let last: { args: Parameters<typeof placeEndLabels>; out: Placed[] } | undefined;
-  const samePt = (a: Pt, b: Pt) => a.x === b.x && a.y === b.y;
+  const samePt = (a: Pt, b: Pt) => a.x === b.x && a.y === b.y && a.move === b.move;
   const sameEnd = (a: EndPoint, b: EndPoint) => a.id === b.id && a.label === b.label && a.x === b.x && a.y === b.y && a.curve === b.curve && a.w === b.w;
   const sameList = <T>(a: readonly T[], b: readonly T[], eq: (p: T, q: T) => boolean) => a === b || (a.length === b.length && a.every((v, i) => eq(v, b[i]!)));
   const same = (a: Parameters<typeof placeEndLabels>, b: Parameters<typeof placeEndLabels>) =>
