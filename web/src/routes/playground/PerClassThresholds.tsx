@@ -77,11 +77,25 @@ export default function PerClassThresholds(props: {
     }
   }
 
-  function onNumCommit(classId: number, raw: string) {
-    const trimmed = raw.trim();
-    if (!trimmed) { clearImportFeedback(); props.onClearClassConf(classId); return; }
+  const overrideText = (classId: number) =>
+    (Object.prototype.hasOwnProperty.call(props.perClassConf, classId) ? String(props.perClassConf[classId]!) : '');
+
+  function syncNumInput(classId: number, el: HTMLInputElement) {
+    const canonical = overrideText(classId);
+    if (el.validity?.badInput || el.value !== canonical) {
+      // Clear browser-internal badInput text even when canonical is ''.
+      if (el.validity?.badInput && canonical === '') el.value = '0';
+      el.value = canonical;
+    }
+  }
+
+  function onNumCommit(classId: number, el: HTMLInputElement) {
+    if (el.validity?.badInput) { syncNumInput(classId, el); return; }
+    const trimmed = el.value.trim();
+    if (!trimmed) { clearImportFeedback(); props.onClearClassConf(classId); syncNumInput(classId, el); return; }
     const v = Number(trimmed);
     if (Number.isFinite(v)) { clearImportFeedback(); props.onSetClassConf(classId, roundConf(v)); }
+    syncNumInput(classId, el);
   }
 
   return (
@@ -128,7 +142,7 @@ export default function PerClassThresholds(props: {
                     <li class="pc-row" class:overridden={hasOv()} data-class-threshold-row={id()}>
                       <span class="pc-class"><Swatch color={classColor(id())} /><span class="pc-name truncate" title={name()}>{name()}</span></span>
                       <input type="range" class="pc-range" min={0} max={1} step={0.01} aria-label={`${name()} confidence slider`} value={String(eff())} oninput={(e) => { clearImportFeedback(); props.onSetClassConf(id(), roundConf(Number((e.currentTarget as HTMLInputElement).value))); }} />
-                      <input type="number" class="pc-num num" min={0} max={1} step="any" aria-label={`${name()} confidence threshold`} placeholder={formatConfThreshold(props.globalConf)} value={hasOv() ? String(props.perClassConf[id()]!) : ''} onchange={(e) => onNumCommit(id(), (e.currentTarget as HTMLInputElement).value)} />
+                      <input type="number" class="pc-num num" min={0} max={1} step="any" aria-label={`${name()} confidence threshold`} placeholder={formatConfThreshold(props.globalConf)} value={overrideText(id())} onchange={(e) => onNumCommit(id(), e.currentTarget as HTMLInputElement)} onblur={(e) => syncNumInput(id(), e.currentTarget as HTMLInputElement)} />
                       <button type="button" class="pc-clear" disabled={!hasOv()} aria-label={`Reset ${name()} threshold`} title={hasOv() ? `Reset to global (${formatConfThreshold(props.globalConf)})` : 'Using global confidence'} onclick={() => { clearImportFeedback(); props.onClearClassConf(id()); }}>
                         <X size={12} strokeWidth={2} aria-hidden="true" />
                       </button>
