@@ -2,17 +2,21 @@
 //! [`GpuBackend`], plus the IoU-fused GPU helper [`detect_decode_sites_with_iou`].
 
 use folo_core::backend::{ClassSites, Conv2dParams, SiteLevel, UnaryOp, View};
-use folo_core::{DType as CoreDType, Error, Result, Storage, Tensor};
+use folo_core::{DType as CoreDType, Device, Error, Result, Storage, Tensor};
 
-use super::convert::{Core, conv_act, elem, kdt, nchw};
+use super::convert::{Core, conv_act, kdt, nchw};
 use super::storage::Dense;
-use super::{BACKEND_NAME, GpuBackend, context_for, tensor_from_buffer};
+use super::validate::{
+    check_device_eq, check_dtype_eq, check_stats_mask, check_unit_alpha, ctx_ready, detect_output_plan,
+};
+use super::{BACKEND_NAME, GpuBackend, tensor_from_buffer};
+use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::conv;
 use crate::kernels::detect_sites::{
     self, DecodeIouLevel, DecodeLevel, HEADER_WORDS, RECORD_WORDS, SiteLists,
 };
-use crate::kernels::vision::{DETECT_STATS_ENTROPY, DETECT_STATS_MOMENTS, detect_record_words};
+use crate::pool::GpuBuffer;
 use crate::profile;
 
 impl GpuBackend {
@@ -118,6 +122,146 @@ impl GpuBackend {
     }
 }
 
+type SitePart<'a> = (&'a Tensor, &'a Tensor, &'a Tensor, usize, f32, usize);
+
+struct SitesHeader<'a> {
+    first: &'a Tensor,
+    device: Device,
+    dtype: CoreDType,
+    batch: usize,
+    box_ch: usize,
+}
+
+fn inv_site_shape(op: &'static str, t: &Tensor, msg: impl Into<String>) -> Error {
+    Error::InvalidShape { op, shape: t.shape().clone(), msg: msg.into() }
+}
+
+fn validate_sites_header<'a>(
+    op: &'static str,
+    parts: &'a [SitePart<'a>],
+    iou_args: Option<(&[&Tensor], &[&Tensor], f32)>,
+    reg_max: usize,
+    stats_mask: u32,
+) -> Result<SitesHeader<'a>> {
+    let inv_arg = |msg: String| Error::InvalidArgument { op, msg };
+    let Some(&(first, ..)) = parts.first() else { return Err(inv_arg("no levels given".into())) };
+    if parts.len() > 32 {
+        return Err(inv_arg("at most 32 levels supported".into()));
+    }
+    if let Some((ious, classes, alpha)) = iou_args {
+        if ious.len() != parts.len() || classes.len() != parts.len() {
+            return Err(inv_arg(format!(
+                "level count mismatch: {} parts, {} ious, {} classes",
+                parts.len(),
+                ious.len(),
+                classes.len()
+            )));
+        }
+        check_unit_alpha(op, "alpha", alpha)?;
+    }
+    if reg_max == 0 {
+        return Err(inv_arg("reg_max must be non-zero".into()));
+    }
+    check_stats_mask(op, stats_mask)?;
+    let box_ch = reg_max
+        .checked_mul(4)
+        .ok_or_else(|| inv_site_shape(op, first, format!("4 * reg_max overflows (reg_max={reg_max})")))?;
+    let (device, dtype) = (first.device(), first.dtype());
+    if !matches!(dtype, CoreDType::F32 | CoreDType::F16) {
+        return Err(Error::UnsupportedDType { op, dtype });
+    }
+    let [batch, _, _] = *first.dims() else {
+        return Err(inv_site_shape(op, first, "box logits must be [B, 4·reg_max, cap]"));
+    };
+    Ok(SitesHeader { first, device, dtype, batch, box_ch })
+}
+
+fn validate_site_level_base(
+    op: &'static str,
+    hdr: &SitesHeader<'_>,
+    (raw, sites, recs, width): (&Tensor, &Tensor, &Tensor, usize),
+    extra: &[&Tensor],
+    check_width_in_sites: bool,
+    limit_msg: &'static str,
+) -> Result<usize> {
+    for t in [raw, sites, recs].into_iter().chain(extra.iter().copied()) {
+        t.dims()
+            .iter()
+            .try_fold(1u32, |n, &d| n.checked_mul(u32::try_from(d).ok()?))
+            .ok_or_else(|| GpuError::Limit(limit_msg.into()))?;
+        check_device_eq(op, hdr.device, t.device())?;
+    }
+    for t in [raw].into_iter().chain(extra.iter().copied()) {
+        check_dtype_eq(op, hdr.dtype, t.dtype())?;
+    }
+    check_dtype_eq(op, CoreDType::U32, sites.dtype())?;
+    check_dtype_eq(op, CoreDType::U32, recs.dtype())?;
+    let [sb, s1] = *sites.dims() else {
+        return Err(inv_site_shape(op, sites, "sites must be [B, 1 + cap]"));
+    };
+    let cap = s1.saturating_sub(1);
+    if sb != hdr.batch || cap == 0 || (check_width_in_sites && width == 0) {
+        let msg = if check_width_in_sites {
+            format!("sites must be [{}, 1 + cap] with cap, width > 0", hdr.batch)
+        } else {
+            format!("sites must be [{}, 1 + cap] with cap > 0", hdr.batch)
+        };
+        return Err(inv_site_shape(op, sites, msg));
+    }
+    if raw.dims() != [hdr.batch, hdr.box_ch, cap] {
+        return Err(inv_site_shape(
+            op,
+            raw,
+            format!("box logits must be [{}, {}, {cap}]", hdr.batch, hdr.box_ch),
+        ));
+    }
+    if cap.checked_mul(2).is_none_or(|c2| recs.dims() != [hdr.batch, c2]) {
+        return Err(inv_site_shape(op, recs, format!("records must be [{}, 2 * {cap}]", hdr.batch)));
+    }
+    Ok(cap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sites_decode<const K: usize>(
+    hdr: &SitesHeader<'_>,
+    op: &'static str,
+    limit_msg: &'static str,
+    min_bufs: u32,
+    slots: usize,
+    stats_mask: u32,
+    inputs: &[&Tensor],
+    dispatch: impl FnOnce(&GpuContext, &[[Dense<'_>; K]], &wgpu::Buffer) -> std::result::Result<(), GpuError>,
+) -> Result<Option<Tensor>> {
+    let Some(ctx) = ctx_ready(hdr.device, min_bufs, hdr.dtype == CoreDType::F16) else { return Ok(None) };
+    let Some((words, out_bytes)) = detect_output_plan(
+        &ctx,
+        op,
+        hdr.first.shape(),
+        limit_msg,
+        hdr.batch,
+        slots,
+        HEADER_WORDS,
+        0,
+        true,
+        stats_mask,
+        inputs,
+    )?
+    else {
+        return Ok(None);
+    };
+    let backend = GpuBackend::new(ctx, hdr.device);
+    let out = Tensor::with_views(inputs, |views| -> Result<GpuBuffer> {
+        for v in views {
+            backend.check_fits(v, op)?;
+        }
+        let dense = views.iter().map(|v| backend.dense(v)).collect::<Result<Vec<_>>>()?;
+        let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
+        dispatch(&backend.ctx, dense.as_chunks::<K>().0, out.raw()).core()?;
+        Ok(out)
+    })?;
+    Ok(Some(tensor_from_buffer(hdr.device, CoreDType::U32, [hdr.batch, words], out)?))
+}
+
 /// Decodes per-level candidate-first box logits into `U32 [B, 2 + W·Σ cap]` on a `folo-gpu` device,
 /// packing optional inline DFL side moments (`DETECT_STATS_MOMENTS`) and/or mean 4-side Shannon entropy
 /// (`DETECT_STATS_ENTROPY`) into each `detect_record_words(stats_mask)`-word record in one pass.
@@ -129,117 +273,24 @@ pub fn detect_decode_sites_with_stats(
     stats_mask: u32,
 ) -> Result<Option<Tensor>> {
     const OP: &str = "detect_decode_sites_with_stats";
-    let inv_arg = |msg: String| Error::InvalidArgument { op: OP, msg };
-    let inv_shape = |t: &Tensor, msg: String| Error::InvalidShape { op: OP, shape: t.shape().clone(), msg };
-    let check_dt = |t: &Tensor, expected: CoreDType| -> Result<()> {
-        if t.dtype() != expected {
-            Err(Error::DTypeMismatch { op: OP, expected, got: t.dtype() })
-        } else {
-            Ok(())
-        }
-    };
+    const LIMIT_MSG: &str = "detect_decode_sites_with_stats: level or output too large";
+    let hdr = validate_sites_header(OP, parts, None, reg_max, stats_mask)?;
 
-    let Some(&(first, ..)) = parts.first() else { return Err(inv_arg("no levels given".into())) };
-    if parts.len() > 32 {
-        return Err(inv_arg("at most 32 levels supported".into()));
-    }
-    if reg_max == 0 {
-        return Err(inv_arg("reg_max must be non-zero".into()));
-    }
-    if stats_mask > (DETECT_STATS_MOMENTS | DETECT_STATS_ENTROPY) {
-        return Err(inv_arg(format!("invalid stats_mask {stats_mask}")));
-    }
-    let box_ch = reg_max
-        .checked_mul(4)
-        .ok_or_else(|| inv_shape(first, format!("4 * reg_max overflows (reg_max={reg_max})")))?;
-    let (device, dtype) = (first.device(), first.dtype());
-    if !matches!(dtype, CoreDType::F32 | CoreDType::F16) {
-        return Err(Error::UnsupportedDType { op: OP, dtype });
-    }
-    let [b, _, _] = *first.dims() else {
-        return Err(inv_shape(first, "box logits must be [B, 4·reg_max, cap]".into()));
-    };
-
-    let limit = || GpuError::Limit("detect_decode_sites_with_stats: level or output too large".into());
     let (mut slots, mut caps) = (0usize, Vec::with_capacity(parts.len()));
     for &(raw, sites, recs, width, _, _) in parts {
-        for t in [raw, sites, recs] {
-            t.dims()
-                .iter()
-                .try_fold(1u32, |n, &d| n.checked_mul(u32::try_from(d).ok()?))
-                .ok_or_else(limit)?;
-            if t.device() != device {
-                return Err(Error::DeviceMismatch { op: OP, lhs: device, rhs: t.device() });
-            }
-        }
-        check_dt(raw, dtype)?;
-        check_dt(sites, CoreDType::U32)?;
-        check_dt(recs, CoreDType::U32)?;
-        let [sb, s1] = *sites.dims() else {
-            return Err(inv_shape(sites, "sites must be [B, 1 + cap]".into()));
-        };
-        let cap = s1.saturating_sub(1);
-        if sb != b || cap == 0 || width == 0 {
-            return Err(inv_shape(sites, format!("sites must be [{b}, 1 + cap] with cap, width > 0")));
-        }
-        if raw.dims() != [b, box_ch, cap] {
-            return Err(inv_shape(raw, format!("box logits must be [{b}, {box_ch}, {cap}]")));
-        }
-        if cap.checked_mul(2).is_none_or(|c2| recs.dims() != [b, c2]) {
-            return Err(inv_shape(recs, format!("records must be [{b}, 2 * {cap}]")));
-        }
-        slots = slots.checked_add(cap).ok_or_else(|| inv_shape(sites, "total site slots overflow".into()))?;
+        let cap = validate_site_level_base(OP, &hdr, (raw, sites, recs, width), &[], true, LIMIT_MSG)?;
+        slots =
+            slots.checked_add(cap).ok_or_else(|| inv_site_shape(OP, sites, "total site slots overflow"))?;
         caps.push(cap);
     }
 
-    let Some(ctx) = context_for(device) else { return Ok(None) };
-    if dtype == CoreDType::F16 && !ctx.caps().shader_f16 {
-        return Ok(None);
-    }
-    let rec_words = detect_record_words(stats_mask);
-    let words = rec_words.checked_mul(slots).and_then(|n| HEADER_WORDS.checked_add(n));
-    let total_len = words.and_then(|w| b.checked_mul(w));
-    let (words, out_bytes) = match (words, total_len) {
-        (Some(w), Some(tot)) if w.max(tot) <= u32::MAX as usize => {
-            match elem(CoreDType::U32).buffer_bytes(tot) {
-                Ok(bytes) if stats_mask == 0 || super::vision::storage_fits(&ctx, bytes) => (w, bytes),
-                _ if stats_mask != 0 => return Ok(None),
-                Err(e) => return Err(e.into()),
-                Ok(bytes) => (w, bytes),
-            }
-        }
-        _ if stats_mask != 0 => return Ok(None),
-        (None, _) | (_, None) => return Err(inv_shape(first, "candidate output size overflows".into())),
-        (Some(_), Some(_)) => return Err(limit().into()),
-    };
-    if stats_mask != 0 {
-        for &(raw, sites, recs, ..) in parts {
-            for t in [raw, sites, recs] {
-                let Ok(bytes) = elem(t.dtype()).buffer_bytes(t.numel()) else { return Ok(None) };
-                if !super::vision::storage_fits(&ctx, bytes) {
-                    return Ok(None);
-                }
-            }
-        }
-    }
-
-    let _p = profile::scope(|| format!("detect_decode_sites {b}x{slots} rm={reg_max} stats={stats_mask}"));
-    let backend = GpuBackend::new(ctx, device);
     let all_inputs: Vec<&Tensor> =
         parts.iter().flat_map(|&(raw, sites, recs, ..)| [raw, sites, recs]).collect();
-    let out = Tensor::with_views(&all_inputs, |views| -> Result<crate::pool::GpuBuffer> {
-        let mut dense_bufs = Vec::with_capacity(parts.len());
-        for chunk in views.as_chunks::<3>().0 {
-            for v in chunk {
-                backend.check_fits(v, OP)?;
-            }
-            dense_bufs.push([
-                backend.dense(&chunk[0])?,
-                backend.dense(&chunk[1])?,
-                backend.dense(&chunk[2])?,
-            ]);
-        }
-        let dl: Vec<_> = dense_bufs
+    let _p = profile::scope(|| {
+        format!("detect_decode_sites {}x{slots} rm={reg_max} stats={stats_mask}", hdr.batch)
+    });
+    run_sites_decode::<3>(&hdr, OP, LIMIT_MSG, 0, slots, stats_mask, &all_inputs, |ctx, chunks, out| {
+        let dl: Vec<_> = chunks
             .iter()
             .zip(parts)
             .zip(caps)
@@ -253,20 +304,8 @@ pub fn detect_decode_sites_with_stats(
                 start,
             })
             .collect();
-        let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
-        detect_sites::decode_sites_with_stats(
-            &backend.ctx,
-            &dl,
-            b,
-            reg_max,
-            stats_mask,
-            kdt(dtype),
-            out.raw(),
-        )
-        .core()?;
-        Ok(out)
-    })?;
-    Ok(Some(tensor_from_buffer(device, CoreDType::U32, [b, words], out)?))
+        detect_sites::decode_sites_with_stats(ctx, &dl, hdr.batch, reg_max, stats_mask, kdt(hdr.dtype), out)
+    })
 }
 
 /// Decodes per-level candidate-first box logits with fused IoU score modulation and post-fusion strict
@@ -315,162 +354,58 @@ pub fn detect_decode_sites_with_iou_stats(
     stats_mask: u32,
 ) -> Result<Option<Tensor>> {
     const OP: &str = "detect_decode_sites_with_iou";
-    let inv_arg = |msg: String| Error::InvalidArgument { op: OP, msg };
-    let inv_shape = |t: &Tensor, msg: String| Error::InvalidShape { op: OP, shape: t.shape().clone(), msg };
-    let check_dt = |t: &Tensor, expected: CoreDType| -> Result<()> {
-        if t.dtype() != expected {
-            Err(Error::DTypeMismatch { op: OP, expected, got: t.dtype() })
-        } else {
-            Ok(())
-        }
-    };
+    const LIMIT_MSG: &str = "detect_decode_sites_with_iou: level or output too large";
+    let hdr = validate_sites_header(OP, parts, Some((ious, classes, alpha)), reg_max, stats_mask)?;
 
-    let Some(&(first, ..)) = parts.first() else { return Err(inv_arg("no levels given".into())) };
-    if parts.len() > 32 {
-        return Err(inv_arg("at most 32 levels supported".into()));
-    }
-    if ious.len() != parts.len() || classes.len() != parts.len() {
-        return Err(inv_arg(format!(
-            "level count mismatch: {} parts, {} ious, {} classes",
-            parts.len(),
-            ious.len(),
-            classes.len()
-        )));
-    }
-    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
-        return Err(inv_arg(format!("alpha must be in 0..=1, got {alpha}")));
-    }
-    if reg_max == 0 {
-        return Err(inv_arg("reg_max must be non-zero".into()));
-    }
-    if stats_mask > (DETECT_STATS_MOMENTS | DETECT_STATS_ENTROPY) {
-        return Err(inv_arg(format!("invalid stats_mask {stats_mask}")));
-    }
-    let box_ch = reg_max
-        .checked_mul(4)
-        .ok_or_else(|| inv_shape(first, format!("4 * reg_max overflows (reg_max={reg_max})")))?;
-    let (device, dtype) = (first.device(), first.dtype());
-    if !matches!(dtype, CoreDType::F32 | CoreDType::F16) {
-        return Err(Error::UnsupportedDType { op: OP, dtype });
-    }
-    let [b, _, _] = *first.dims() else {
-        return Err(inv_shape(first, "box logits must be [B, 4·reg_max, cap]".into()));
-    };
-
-    let limit = || GpuError::Limit("detect_decode_sites_with_iou: level or output too large".into());
     let (mut slots, mut meta) = (0usize, Vec::with_capacity(parts.len()));
     for ((&(raw, sites, recs, width, _, start), &iou), &cls) in parts.iter().zip(ious).zip(classes) {
-        for t in [raw, sites, recs, iou, cls] {
-            t.dims()
-                .iter()
-                .try_fold(1u32, |n, &d| n.checked_mul(u32::try_from(d).ok()?))
-                .ok_or_else(limit)?;
-            if t.device() != device {
-                return Err(Error::DeviceMismatch { op: OP, lhs: device, rhs: t.device() });
-            }
-        }
-        for t in [raw, iou, cls] {
-            check_dt(t, dtype)?;
-        }
-        for t in [sites, recs] {
-            check_dt(t, CoreDType::U32)?;
-        }
-        let [sb, s1] = *sites.dims() else {
-            return Err(inv_shape(sites, "sites must be [B, 1 + cap]".into()));
-        };
-        let cap = s1.saturating_sub(1);
-        if sb != b || cap == 0 {
-            return Err(inv_shape(sites, format!("sites must be [{b}, 1 + cap] with cap > 0")));
-        }
-        if raw.dims() != [b, box_ch, cap] {
-            return Err(inv_shape(raw, format!("box logits must be [{b}, {box_ch}, {cap}]")));
-        }
-        if cap.checked_mul(2).is_none_or(|c2| recs.dims() != [b, c2]) {
-            return Err(inv_shape(recs, format!("records must be [{b}, 2 * {cap}]")));
-        }
-        if iou.dims() != [b, 1, cap] {
-            return Err(inv_shape(iou, format!("iou logits must be [{b}, 1, {cap}]")));
+        let cap =
+            validate_site_level_base(OP, &hdr, (raw, sites, recs, width), &[iou, cls], false, LIMIT_MSG)?;
+        if iou.dims() != [hdr.batch, 1, cap] {
+            return Err(inv_site_shape(OP, iou, format!("iou logits must be [{}, 1, {cap}]", hdr.batch)));
         }
         if width == 0 {
-            return Err(inv_arg("level width must be non-zero".into()));
+            return Err(Error::InvalidArgument { op: OP, msg: "level width must be non-zero".into() });
         }
         let (nc, hw) = match *cls.dims() {
-            [cb, nc, h, w] if cb == b && nc > 0 && h > 0 && w == width => {
-                (nc, h.checked_mul(w).ok_or_else(|| inv_shape(cls, "level spatial size overflows".into()))?)
-            }
-            [cb, nc, hw] if cb == b && nc > 0 && hw > 0 && hw.is_multiple_of(width) => (nc, hw),
+            [cb, nc, h, w] if cb == hdr.batch && nc > 0 && h > 0 && w == width => (
+                nc,
+                h.checked_mul(w).ok_or_else(|| inv_site_shape(OP, cls, "level spatial size overflows"))?,
+            ),
+            [cb, nc, hw] if cb == hdr.batch && nc > 0 && hw > 0 && hw.is_multiple_of(width) => (nc, hw),
             _ => {
-                return Err(inv_shape(
+                return Err(inv_site_shape(
+                    OP,
                     cls,
-                    format!("classes must be [{b}, nc, H, {width}] or [{b}, nc, H*{width}] with nc, H > 0"),
+                    format!(
+                        "classes must be [{}, nc, H, {width}] or [{}, nc, H*{width}] with nc, H > 0",
+                        hdr.batch, hdr.batch
+                    ),
                 ));
             }
         };
-        slots = slots.checked_add(cap).ok_or_else(|| inv_shape(sites, "total site slots overflow".into()))?;
+        slots =
+            slots.checked_add(cap).ok_or_else(|| inv_site_shape(OP, sites, "total site slots overflow"))?;
         if start.checked_add(hw - 1).is_none_or(|last| last > u32::MAX as usize) {
-            return Err(limit().into());
+            return Err(GpuError::Limit(LIMIT_MSG.into()).into());
         }
         meta.push((cap, hw, nc));
     }
 
-    let Some(ctx) = context_for(device) else { return Ok(None) };
-    if ctx.caps().max_storage_buffers < 6
-        || (dtype == CoreDType::F16 && !ctx.caps().shader_f16)
-        || alpha >= 1.0
-    {
+    if alpha >= 1.0 {
         return Ok(None);
     }
-    let rec_words = detect_record_words(stats_mask);
-    let words = rec_words.checked_mul(slots).and_then(|n| HEADER_WORDS.checked_add(n));
-    let total_len = words.and_then(|w| b.checked_mul(w));
-    let (words, out_bytes) = match (words, total_len) {
-        (Some(w), Some(tot)) if w.max(tot) <= u32::MAX as usize => {
-            match elem(CoreDType::U32).buffer_bytes(tot) {
-                Ok(bytes) if stats_mask == 0 || super::vision::storage_fits(&ctx, bytes) => (w, bytes),
-                _ if stats_mask != 0 => return Ok(None),
-                Err(e) => return Err(e.into()),
-                Ok(bytes) => (w, bytes),
-            }
-        }
-        _ if stats_mask != 0 => return Ok(None),
-        (None, _) | (_, None) => return Err(inv_shape(first, "candidate output size overflows".into())),
-        (Some(_), Some(_)) => return Err(limit().into()),
-    };
-    if stats_mask != 0 {
-        for ((&(raw, sites, recs, ..), &iou), &cls) in parts.iter().zip(ious).zip(classes) {
-            for t in [raw, sites, recs, iou, cls] {
-                let Ok(bytes) = elem(t.dtype()).buffer_bytes(t.numel()) else { return Ok(None) };
-                if !super::vision::storage_fits(&ctx, bytes) {
-                    return Ok(None);
-                }
-            }
-        }
-    }
-
-    let _p =
-        profile::scope(|| format!("detect_decode_sites_iou {b}x{slots} rm={reg_max} stats={stats_mask}"));
-    let backend = GpuBackend::new(ctx, device);
     let all_inputs: Vec<&Tensor> = parts
         .iter()
         .zip(ious)
         .zip(classes)
         .flat_map(|((&(raw, sites, recs, ..), &iou), &cls)| [raw, sites, recs, iou, cls])
         .collect();
-    let out = Tensor::with_views(&all_inputs, |views| -> Result<crate::pool::GpuBuffer> {
-        let mut dense_bufs = Vec::with_capacity(parts.len());
-        for chunk in views.as_chunks::<5>().0 {
-            for v in chunk {
-                backend.check_fits(v, OP)?;
-            }
-            dense_bufs.push([
-                backend.dense(&chunk[0])?,
-                backend.dense(&chunk[1])?,
-                backend.dense(&chunk[2])?,
-                backend.dense(&chunk[3])?,
-                backend.dense(&chunk[4])?,
-            ]);
-        }
-        let dl: Vec<_> = dense_bufs
+    let _p = profile::scope(|| {
+        format!("detect_decode_sites_iou {}x{slots} rm={reg_max} stats={stats_mask}", hdr.batch)
+    });
+    run_sites_decode::<5>(&hdr, OP, LIMIT_MSG, 6, slots, stats_mask, &all_inputs, |ctx, chunks, out| {
+        let dl: Vec<_> = chunks
             .iter()
             .zip(parts)
             .zip(meta)
@@ -490,20 +425,100 @@ pub fn detect_decode_sites_with_iou_stats(
                 }
             })
             .collect();
-        let out = backend.ctx.alloc(out_bytes.max(4)).core()?;
         detect_sites::decode_sites_with_iou_stats(
-            &backend.ctx,
+            ctx,
             &dl,
-            b,
+            hdr.batch,
             reg_max,
             conf,
             alpha,
             stats_mask,
-            kdt(dtype),
-            out.raw(),
+            kdt(hdr.dtype),
+            out,
         )
-        .core()?;
-        Ok(out)
-    })?;
-    Ok(Some(tensor_from_buffer(device, CoreDType::U32, [b, words], out)?))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::backend::DetectDecode;
+    use folo_core::{DType, Device, Error, Tensor};
+
+    use super::{
+        detect_decode_sites_with_iou_stats as decode_iou, detect_decode_sites_with_stats as decode_plain,
+    };
+    use crate::backend::detect_candidates_with_stats;
+
+    #[test]
+    fn site_decode_validation_preserves_error_kinds_and_order() {
+        let raw = Tensor::zeros([2, 64, 8]);
+        let sites = Tensor::zeros_with([2, 9], DType::U32, Device::Cpu).unwrap();
+        let recs = Tensor::zeros_with([2, 16], DType::U32, Device::Cpu).unwrap();
+        let quality = Tensor::zeros([2, 1, 8]);
+        let cls = Tensor::zeros([2, 6, 4, 2]);
+        let bad = Tensor::zeros([2, 2]);
+
+        let valid = [(&raw, &sites, &recs, 2, 8.0, 0)];
+        let zero_w = [(&raw, &sites, &recs, 0, 8.0, 0)];
+        let wrong_sites = [(&raw, &bad, &recs, 2, 8.0, 0)];
+
+        assert!(matches!(decode_plain(&[], 0, 9), Err(Error::InvalidArgument { .. })));
+        assert!(matches!(decode_plain(&valid, 0, 5), Err(Error::InvalidArgument { .. })));
+        assert!(matches!(decode_plain(&valid, usize::MAX, 0), Err(Error::InvalidShape { .. })));
+        // Plain site decoding reports zero width as InvalidShape before raw/recs checks.
+        assert!(matches!(decode_plain(&zero_w, 1, 1), Err(Error::InvalidShape { .. })));
+        assert!(matches!(
+            decode_plain(&wrong_sites, 16, 2),
+            Err(Error::DTypeMismatch { expected: DType::U32, got: DType::F32, .. })
+        ));
+
+        assert!(matches!(decode_iou(&[], &[], &[], 0, 0.5, 2.0, 8), Err(Error::InvalidArgument { .. })));
+        assert!(matches!(decode_iou(&valid, &[], &[], 0, 0.5, 2.0, 8), Err(Error::InvalidArgument { .. })));
+        assert!(matches!(
+            decode_iou(&valid, &[&quality], &[&cls], 0, 0.5, 2.0, 8),
+            Err(Error::InvalidArgument { .. })
+        ));
+        // IoU site decoding checks the IoU tensor shape BEFORE rejecting zero width as InvalidArgument.
+        assert!(matches!(
+            decode_iou(&zero_w, &[&bad], &[&cls], 16, 0.3, 0.5, 3),
+            Err(Error::InvalidShape { .. })
+        ));
+        assert!(matches!(
+            decode_iou(&zero_w, &[&quality], &[&cls], 16, 0.3, 0.5, 3),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            decode_iou(&wrong_sites, &[&quality], &[&cls], 1, 0.3, 0.5, 3),
+            Err(Error::DTypeMismatch { expected: DType::U32, got: DType::F32, .. })
+        ));
+
+        let Some((_ctx, dev)) = crate::tests::alloc_private_dev() else { return };
+        let g_raw = raw.to_device(dev).unwrap();
+        let g_recs = recs.to_device(dev).unwrap();
+        let g_cls = cls.to_device(dev).unwrap();
+        let g_bad = bad.to_device(dev).unwrap();
+        let g_anc = Tensor::ones([3, 8]).to_device(dev).unwrap();
+        let g_wrong = [(&g_raw, &g_bad, &g_recs, 2, 8.0, 0)];
+        let cpu = Tensor::zeros([1, 1, 1]);
+        let p = DetectDecode { num_classes: 6, reg_max: 16, conf: 0.3 };
+
+        // Device mismatch is checked before dtype/shape mismatch on IoU levels.
+        assert!(matches!(
+            decode_iou(&g_wrong, &[&cpu], &[&g_cls], 16, 0.5, 0.5, 1),
+            Err(Error::DeviceMismatch { .. })
+        ));
+        // Dense decode validates iou_alpha, then stats_mask, then device mismatch.
+        assert!(matches!(
+            detect_candidates_with_stats(&g_raw, &g_bad, None, &g_anc, &p, 1.25, 5),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            detect_candidates_with_stats(&g_bad, &cpu, None, &g_anc, &p, 0.0, 5),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            detect_candidates_with_stats(&g_raw, &cpu, None, &g_anc, &p, 0.0, 0),
+            Err(Error::DeviceMismatch { .. })
+        ));
+    }
 }

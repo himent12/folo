@@ -2,11 +2,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use folo_core::backend::View;
-use folo_core::{DType as CoreDType, DeviceStorage, Error, Result, Storage};
+use folo_core::backend::{Backend, View};
+use folo_core::{DType as CoreDType, Device, DeviceStorage, Error, Layout, Result, Shape, Storage, Tensor};
 
-use super::convert::{Core, elem, strided_of};
-use super::{GpuBackend, GpuStorage, core_err};
+use super::convert::{Core, elem, kdt, strided_of};
+use super::validate::check_layout_fits;
+use super::{
+    BACKEND_NAME, GpuBackend, GpuStorage, core_err, dense_buffer, raw_storage_buf, tensor_from_buffer,
+};
+use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::strided;
 use crate::pool::GpuBuffer;
@@ -30,6 +34,104 @@ impl Dense<'_> {
             Dense::Owned(b) => b.raw(),
         }
     }
+}
+
+pub(super) enum OwnedDense {
+    Existing(wgpu::Buffer),
+    Owned(GpuBuffer),
+}
+
+impl OwnedDense {
+    pub(super) fn raw(&self) -> &wgpu::Buffer {
+        match self {
+            Self::Existing(b) => b,
+            Self::Owned(b) => b.raw(),
+        }
+    }
+}
+
+pub(super) fn alloc_min4(ctx: &GpuContext, dt: CoreDType, len: usize) -> Result<GpuBuffer> {
+    ctx.alloc(elem(dt).buffer_bytes(len).core()?.max(4)).core()
+}
+
+pub(super) fn alloc_opt_min4(
+    ctx: &GpuContext,
+    cond: bool,
+    dt: CoreDType,
+    len: usize,
+) -> Result<Option<GpuBuffer>> {
+    cond.then(|| alloc_min4(ctx, dt, len)).transpose()
+}
+
+pub(super) fn dense_raw_view<'a>(ctx: &GpuContext, v: &View<'a>, op: &'static str) -> Result<Dense<'a>> {
+    let src = raw_storage_buf(v.storage).ok_or(Error::NotSupported { op, backend: BACKEND_NAME })?;
+    check_layout_fits(v.layout, v.storage.len(), op)?;
+    if (v.layout.is_contiguous() && v.layout.offset() == 0) || v.layout.numel() == 0 {
+        return Ok(Dense::Borrowed(src));
+    }
+    let dt = v.storage.dtype();
+    let out = alloc_min4(ctx, dt, v.layout.numel())?;
+    strided::gather_strided(ctx, elem(dt), src, &strided_of(v.layout), out.raw()).core()?;
+    Ok(Dense::Owned(out))
+}
+
+pub(super) fn owned_dense_tensor(ctx: &GpuContext, t: &Tensor, op: &'static str) -> Result<OwnedDense> {
+    t.with_view(|v| {
+        Ok(match dense_raw_view(ctx, &v, op)? {
+            Dense::Borrowed(b) => OwnedDense::Existing(b.clone()),
+            Dense::Owned(b) => OwnedDense::Owned(b),
+        })
+    })
+}
+
+/// Returns a dense (contiguous, offset-0) detached GPU tensor and its `wgpu::Buffer`, zero-copy when
+/// `t` is already dense or gathered via `strided::gather_strided` otherwise.
+pub(super) fn detached_dense_tensor(
+    ctx: &GpuContext,
+    dev: Device,
+    t: &Tensor,
+    op: &'static str,
+) -> Result<(Tensor, wgpu::Buffer)> {
+    if let Some(buf) = dense_buffer(t) {
+        return Ok((t.detach(), buf));
+    }
+    let dt = t.dtype();
+    let buf = t.with_view(|v| -> Result<GpuBuffer> {
+        let src = raw_storage_buf(v.storage).ok_or(Error::NotSupported { op, backend: BACKEND_NAME })?;
+        check_layout_fits(v.layout, v.storage.len(), op)?;
+        let n = v.layout.numel();
+        let dense = alloc_min4(ctx, dt, n)?;
+        if n > 0 {
+            strided::gather_strided(ctx, elem(dt), src, &strided_of(v.layout), dense.raw()).core()?;
+        }
+        Ok(dense)
+    })?;
+    let raw = buf.raw().clone();
+    let dense_t = tensor_from_buffer(dev, dt, t.shape().clone(), buf)?;
+    Ok((dense_t, raw))
+}
+
+/// Returns `(offset, row_stride)` when `v` can be read zero-copy as `[batch, width]` rows with
+/// inner stride `inner_stride` (optionally requiring 4-element alignment for `vec4` kernels).
+pub(super) fn strided_row_layout(
+    v: &View<'_>,
+    batch: usize,
+    width: usize,
+    inner_stride: usize,
+    vec4: bool,
+) -> Option<(usize, usize)> {
+    if batch == 0 {
+        return Some((0, width));
+    }
+    let off = v.layout.offset();
+    let row_stride = if batch > 1 { v.layout.strides()[0] } else { 0 };
+    let aligned_ok = !vec4 || (off.is_multiple_of(4) && row_stride.is_multiple_of(4));
+    let span = (batch - 1)
+        .checked_mul(row_stride)
+        .and_then(|s| s.checked_add(width))
+        .and_then(|s| s.checked_add(off));
+    ((width == 1 || inner_stride == 1) && aligned_ok && span.is_some_and(|s| s < (1usize << 31)))
+        .then_some((off, row_stride))
 }
 
 impl GpuBackend {
@@ -122,15 +224,47 @@ impl GpuBackend {
         ))
     }
 
-    pub(super) fn check_fits(&self, v: &View<'_>, op: &'static str) -> Result<()> {
-        if !v.layout.fits(v.storage.len()) {
-            return Err(Error::InvalidShape {
-                op,
-                shape: v.layout.shape().clone(),
-                msg: "layout reaches outside its storage".into(),
-            });
+    pub(super) fn alloc_opt(&self, cond: bool, dtype: CoreDType, len: usize) -> Result<Option<GpuBuffer>> {
+        cond.then(|| self.alloc(dtype, len)).transpose()
+    }
+
+    pub(super) fn zero_buf(&self, buf: &wgpu::Buffer, dtype: CoreDType, elems: usize) -> Result<()> {
+        strided::fill_words(&self.ctx, buf, (elems * kdt(dtype).size()).div_ceil(4), 0, 0).core()
+    }
+
+    pub(super) fn cast_whole(&self, s: &Storage, to: CoreDType) -> Result<Storage> {
+        let whole = Layout::contiguous(Shape::new(&[s.len()]));
+        self.cast(View::new(s, &whole), to)
+    }
+
+    pub(super) fn strided_row_view<'a>(
+        &self,
+        v: &'a View<'a>,
+        batch: usize,
+        width: usize,
+        inner_stride: usize,
+        vec4: bool,
+    ) -> Result<(Dense<'a>, usize, usize)> {
+        if let Some((off, rs)) = strided_row_layout(v, batch, width, inner_stride, vec4) {
+            return Ok((Dense::Borrowed(self.buf(v)?), off, rs));
+        }
+        Ok((self.dense(v)?, 0, width))
+    }
+
+    pub(super) fn check_views<'a, 'b: 'a>(
+        &self,
+        views: impl IntoIterator<Item = &'a View<'b>>,
+        op: &'static str,
+    ) -> Result<()> {
+        for v in views {
+            self.buf(v)?;
+            self.check_fits(v, op)?;
         }
         Ok(())
+    }
+
+    pub(super) fn check_fits(&self, v: &View<'_>, op: &'static str) -> Result<()> {
+        check_layout_fits(v.layout, v.storage.len(), op)
     }
 
     pub(super) fn indices<'a>(&self, v: &View<'a>, op: &'static str) -> Result<(Dense<'a>, bool)> {

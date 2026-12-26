@@ -1,13 +1,14 @@
 //! FOLO v2 Looped-FDR and Birkhoff mHC GPU op wrappers (`try_channel_scale_f32_gate`,
 //! differentiable `try_fdr_summary`, differentiable `try_fdr_film_silu`, and `try_conv1x1_sites_add`).
 
-use folo_core::{DType as CoreDType, Device, Error, Result, Shape, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Device, Error, Result, Tensor, no_grad};
 
-use super::convert::{Core, elem, kdt, strided_of};
+use super::convert::{Core, elem, kdt};
+use super::storage::{alloc_opt_min4, detached_dense_tensor};
+use super::validate::{check_device_eq, check_shape_eq, ctx_ready, storage_bytes_fit};
 use super::vision::storage_fits;
 use super::{BACKEND_NAME, dense_buffer, raw_storage_buf, tensor_from_buffer};
 use crate::context::GpuContext;
-use crate::kernels::strided;
 use crate::kernels::vision::{self, SitesBaseMode};
 use crate::pool::GpuBuffer;
 use crate::profile;
@@ -43,39 +44,6 @@ fn with_dense_bufs<R>(
     }
 }
 
-/// Returns a dense (contiguous, offset-0) detached GPU tensor and its `wgpu::Buffer`, zero-copy when
-/// `t` is already dense or gathered via `strided::gather_strided` otherwise.
-fn dense_gpu_tensor(
-    ctx: &GpuContext,
-    dev: Device,
-    t: &Tensor,
-    op: &'static str,
-) -> Result<(Tensor, wgpu::Buffer)> {
-    if let Some(buf) = dense_buffer(t) {
-        return Ok((t.detach(), buf));
-    }
-    let dt = t.dtype();
-    let buf = t.with_view(|v| -> Result<GpuBuffer> {
-        let src = raw_storage_buf(v.storage).ok_or(Error::NotSupported { op, backend: BACKEND_NAME })?;
-        if !v.layout.fits(v.storage.len()) {
-            return Err(Error::InvalidShape {
-                op,
-                shape: v.layout.shape().clone(),
-                msg: "layout reaches outside its storage".into(),
-            });
-        }
-        let n = v.layout.numel();
-        let dense = ctx.alloc(elem(dt).buffer_bytes(n).core()?.max(4)).core()?;
-        if n > 0 {
-            strided::gather_strided(ctx, elem(dt), src, &strided_of(v.layout), dense.raw()).core()?;
-        }
-        Ok(dense)
-    })?;
-    let raw = buf.raw().clone();
-    let dense_t = tensor_from_buffer(dev, dt, t.shape().clone(), buf)?;
-    Ok((dense_t, raw))
-}
-
 fn prep_grad_tensor(
     ctx: &GpuContext,
     g: &Tensor,
@@ -83,12 +51,8 @@ fn prep_grad_tensor(
     expected: &[usize],
     op: &'static str,
 ) -> Result<Tensor> {
-    if g.device() != dev {
-        return Err(Error::DeviceMismatch { op, lhs: dev, rhs: g.device() });
-    }
-    if g.dims() != expected {
-        return Err(Error::ShapeMismatch { op, lhs: Shape::new(expected), rhs: g.shape().clone() });
-    }
+    check_device_eq(op, dev, g.device())?;
+    check_shape_eq(op, expected, g.shape())?;
     match g.dtype() {
         CoreDType::F32 => Ok(g.detach()),
         CoreDType::F16 if ctx.caps().shader_f16 => Ok(g.detach()),
@@ -121,12 +85,9 @@ pub fn try_channel_scale_f32_gate(x: &Tensor, gate: &Tensor) -> Result<Option<Te
     if (g_dims != [b, c] && g_dims != [b, c, 1, 1]) || x.numel() == 0 {
         return Ok(None);
     }
-    let Some(ctx) = super::context_for(dev) else {
+    let Some(ctx) = ctx_ready(dev, 3, false) else {
         return Ok(None);
     };
-    if ctx.caps().max_storage_buffers < 3 {
-        return Ok(None);
-    }
     let out_bytes = elem(dt).buffer_bytes(x.numel()).core()?;
     let _p = profile::scope(|| format!("channel_scale_f32_gate {b}x{c}x{h}x{w} {dt:?}"));
     with_dense_bufs(&[(x, dt), (gate, CoreDType::F32)], |bufs| {
@@ -162,13 +123,10 @@ pub fn try_fdr_summary(box_logits: &Tensor, reg_max: usize, out_dtype: CoreDType
     if reg_max.checked_mul(4) != Some(c) || b == 0 || h == 0 || w == 0 {
         return Ok(None);
     }
-    let Some(ctx) = super::context_for(dev) else {
+    let track = folo_core::is_grad_enabled() && box_logits.requires_grad();
+    let Some(ctx) = ctx_ready(dev, if track { 3 } else { 2 }, false) else {
         return Ok(None);
     };
-    let track = folo_core::is_grad_enabled() && box_logits.requires_grad();
-    if ctx.caps().max_storage_buffers < if track { 3 } else { 2 } {
-        return Ok(None);
-    }
     let Some(pixels) = b.checked_mul(h).and_then(|n| n.checked_mul(w)) else {
         return Ok(None);
     };
@@ -182,56 +140,46 @@ pub fn try_fdr_summary(box_logits: &Tensor, reg_max: usize, out_dtype: CoreDType
     let has_f16 = ctx.caps().shader_f16;
     let work_in_dt = if track && !has_f16 { CoreDType::F32 } else { in_dt };
     let kernel_out_dt = if out_dtype == CoreDType::F16 && !has_f16 { CoreDType::F32 } else { out_dtype };
-    let (Ok(in_bytes), Ok(out_bytes)) =
-        (elem(work_in_dt).buffer_bytes(in_elems), elem(kernel_out_dt).buffer_bytes(out_elems))
+    let (Some(_), Some(out_bytes)) =
+        (storage_bytes_fit(&ctx, work_in_dt, in_elems), storage_bytes_fit(&ctx, kernel_out_dt, out_elems))
     else {
         return Ok(None);
     };
-    if !storage_fits(&ctx, in_bytes) || !storage_fits(&ctx, out_bytes) {
-        return Ok(None);
-    }
 
-    if !track {
-        let _p =
-            profile::scope(|| format!("fdr_summary {b}x{reg_max}x{h}x{w} {work_in_dt:?}->{kernel_out_dt:?}"));
-        let (_x_dense, x_buf) = dense_gpu_tensor(&ctx, dev, box_logits, OP)?;
-        let out = ctx.alloc(out_bytes).core()?;
-        vision::fdr_summary(&ctx, &x_buf, out.raw(), [b, reg_max, h, w], kdt(work_in_dt), kdt(kernel_out_dt))
-            .core()?;
-        let t = tensor_from_buffer(dev, kernel_out_dt, [b, 8, h, w], out)?;
-        return if kernel_out_dt == out_dtype { Ok(Some(t)) } else { Ok(Some(t.to_dtype(out_dtype)?)) };
-    }
-
-    let x_in = if work_in_dt == in_dt { box_logits.clone() } else { box_logits.to_dtype(work_in_dt)? };
-    let (x_saved, x_buf) = dense_gpu_tensor(&ctx, dev, &x_in, OP)?;
+    let x_cast = if track && work_in_dt != in_dt { Some(box_logits.to_dtype(work_in_dt)?) } else { None };
+    let x_ref = x_cast.as_ref().unwrap_or(box_logits);
+    let (x_saved, x_buf) = detached_dense_tensor(&ctx, dev, x_ref, OP)?;
     let _p =
         profile::scope(|| format!("fdr_summary {b}x{reg_max}x{h}x{w} {work_in_dt:?}->{kernel_out_dt:?}"));
     let out_buf = ctx.alloc(out_bytes).core()?;
     vision::fdr_summary(&ctx, &x_buf, out_buf.raw(), [b, reg_max, h, w], kdt(work_in_dt), kdt(kernel_out_dt))
         .core()?;
-    let out = tensor_from_buffer(dev, kernel_out_dt, [b, 8, h, w], out_buf)?;
-
-    let ctx_bwd = ctx.clone();
-    let tracked = Tensor::custom_op("fdr_summary_gpu", &[&x_in], out, move |g| {
-        let g_work = prep_grad_tensor(&ctx_bwd, g, dev, &[b, 8, h, w], OP_BWD)?;
-        let g_dt = g_work.dtype();
-        let (_g_dense, g_buf) = dense_gpu_tensor(&ctx_bwd, dev, &g_work, OP_BWD)?;
-        let x_b = dense_buffer(&x_saved).ok_or(Error::NotSupported { op: OP_BWD, backend: BACKEND_NAME })?;
-        let d_box = ctx_bwd.alloc(elem(work_in_dt).buffer_bytes(in_elems).core()?).core()?;
-        let _p = profile::scope(|| format!("fdr_summary_bwd {b}x{reg_max}x{h}x{w} {work_in_dt:?}<-{g_dt:?}"));
-        vision::fdr_summary_bwd(
-            &ctx_bwd,
-            &x_b,
-            &g_buf,
-            d_box.raw(),
-            [b, reg_max, h, w],
-            kdt(work_in_dt),
-            kdt(g_dt),
-        )
-        .core()?;
-        Ok(vec![Some(tensor_from_buffer(dev, work_in_dt, [b, c, h, w], d_box)?)])
-    })?;
-    if kernel_out_dt == out_dtype { Ok(Some(tracked)) } else { Ok(Some(tracked.to_dtype(out_dtype)?)) }
+    let mut out = tensor_from_buffer(dev, kernel_out_dt, [b, 8, h, w], out_buf)?;
+    if track {
+        let ctx_bwd = ctx.clone();
+        out = Tensor::custom_op("fdr_summary_gpu", &[x_ref], out, move |g| {
+            let g_work = prep_grad_tensor(&ctx_bwd, g, dev, &[b, 8, h, w], OP_BWD)?;
+            let g_dt = g_work.dtype();
+            let (_g_dense, g_buf) = detached_dense_tensor(&ctx_bwd, dev, &g_work, OP_BWD)?;
+            let x_b =
+                dense_buffer(&x_saved).ok_or(Error::NotSupported { op: OP_BWD, backend: BACKEND_NAME })?;
+            let d_box = ctx_bwd.alloc(elem(work_in_dt).buffer_bytes(in_elems).core()?).core()?;
+            let _p =
+                profile::scope(|| format!("fdr_summary_bwd {b}x{reg_max}x{h}x{w} {work_in_dt:?}<-{g_dt:?}"));
+            vision::fdr_summary_bwd(
+                &ctx_bwd,
+                &x_b,
+                &g_buf,
+                d_box.raw(),
+                [b, reg_max, h, w],
+                kdt(work_in_dt),
+                kdt(g_dt),
+            )
+            .core()?;
+            Ok(vec![Some(tensor_from_buffer(dev, work_in_dt, [b, c, h, w], d_box)?)])
+        })?;
+    }
+    Ok(Some(if kernel_out_dt == out_dtype { out } else { out.to_dtype(out_dtype)? }))
 }
 
 /// Fused differentiable GPU `FdrStepFilm::apply`: computes
@@ -251,12 +199,8 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
     if dev.is_cpu() {
         return Ok(None);
     }
-    if step_gamma.device() != dev {
-        return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: step_gamma.device() });
-    }
-    if bias.device() != dev {
-        return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: bias.device() });
-    }
+    check_device_eq(OP, dev, step_gamma.device())?;
+    check_device_eq(OP, dev, bias.device())?;
     let (h_dt, g_dt, b_dt) = (h.dtype(), step_gamma.dtype(), bias.dtype());
     if !matches!(h_dt, CoreDType::F32 | CoreDType::F16)
         || !matches!(g_dt, CoreDType::F32 | CoreDType::F16)
@@ -270,18 +214,12 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
     if step_gamma.dims() != [c] || bias.dims() != [c] {
         return Ok(None);
     }
-    let Some(ctx) = super::context_for(dev) else {
-        return Ok(None);
-    };
     let any_f16 = h_dt == CoreDType::F16 || g_dt == CoreDType::F16 || b_dt == CoreDType::F16;
-    if any_f16 && !ctx.caps().shader_f16 {
-        return Ok(None);
-    }
     let track = folo_core::is_grad_enabled()
         && (h.requires_grad() || step_gamma.requires_grad() || bias.requires_grad());
-    if ctx.caps().max_storage_buffers < if track { 6 } else { 4 } {
+    let Some(ctx) = ctx_ready(dev, if track { 6 } else { 4 }, any_f16) else {
         return Ok(None);
-    }
+    };
     let Some(hw) = hh.checked_mul(ww) else {
         return Ok(None);
     };
@@ -291,14 +229,13 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
     if total.max(c) > u32::MAX as usize {
         return Ok(None);
     }
-    let (Ok(h_bytes), Ok(g_bytes), Ok(b_bytes)) =
-        (elem(h_dt).buffer_bytes(total), elem(g_dt).buffer_bytes(c), elem(b_dt).buffer_bytes(c))
-    else {
+    let (Some(h_bytes), Some(_), Some(_)) = (
+        storage_bytes_fit(&ctx, h_dt, total),
+        storage_bytes_fit(&ctx, g_dt, c),
+        storage_bytes_fit(&ctx, b_dt, c),
+    ) else {
         return Ok(None);
     };
-    if !storage_fits(&ctx, h_bytes) || !storage_fits(&ctx, g_bytes) || !storage_fits(&ctx, b_bytes) {
-        return Ok(None);
-    }
     if track && total > 0 {
         let plane_u = if hw.is_multiple_of(4) { hw / 4 } else { hw };
         let Some(m_units) = b.checked_mul(plane_u) else {
@@ -316,9 +253,9 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
         }
     }
 
-    let (h_saved, h_buf) = dense_gpu_tensor(&ctx, dev, h, OP)?;
-    let (g_saved, g_buf) = dense_gpu_tensor(&ctx, dev, step_gamma, OP)?;
-    let (b_saved, b_buf) = dense_gpu_tensor(&ctx, dev, bias, OP)?;
+    let (h_saved, h_buf) = detached_dense_tensor(&ctx, dev, h, OP)?;
+    let (g_saved, g_buf) = detached_dense_tensor(&ctx, dev, step_gamma, OP)?;
+    let (b_saved, b_buf) = detached_dense_tensor(&ctx, dev, bias, OP)?;
     let _p = profile::scope(|| format!("fdr_film_silu_fwd {b}x{c}x{hh}x{ww} {h_dt:?}/{g_dt:?}/{b_dt:?}"));
     let y_buf = ctx.alloc(h_bytes.max(4)).core()?;
     if total > 0 {
@@ -343,26 +280,14 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
     Tensor::custom_op("fdr_film_silu_gpu", &[h, step_gamma, bias], out, move |g| {
         let g_work = prep_grad_tensor(&ctx_bwd, g, dev, &[b, c, hh, ww], OP_BWD)?;
         let dy_dt = g_work.dtype();
-        let (_dy_dense, dy_buf) = dense_gpu_tensor(&ctx_bwd, dev, &g_work, OP_BWD)?;
+        let (_dy_dense, dy_buf) = detached_dense_tensor(&ctx_bwd, dev, &g_work, OP_BWD)?;
         let hb = dense_buffer(&h_saved).ok_or(Error::NotSupported { op: OP_BWD, backend: BACKEND_NAME })?;
         let gb = dense_buffer(&g_saved).ok_or(Error::NotSupported { op: OP_BWD, backend: BACKEND_NAME })?;
         let bb = dense_buffer(&b_saved).ok_or(Error::NotSupported { op: OP_BWD, backend: BACKEND_NAME })?;
 
-        let dh_buf = if need_h {
-            Some(ctx_bwd.alloc(elem(h_dt).buffer_bytes(total).core()?.max(4)).core()?)
-        } else {
-            None
-        };
-        let dg_buf = if need_g {
-            Some(ctx_bwd.alloc(elem(g_dt).buffer_bytes(c).core()?.max(4)).core()?)
-        } else {
-            None
-        };
-        let db_buf = if need_b {
-            Some(ctx_bwd.alloc(elem(b_dt).buffer_bytes(c).core()?.max(4)).core()?)
-        } else {
-            None
-        };
+        let dh_buf = alloc_opt_min4(&ctx_bwd, need_h, h_dt, total)?;
+        let dg_buf = alloc_opt_min4(&ctx_bwd, need_g, g_dt, c)?;
+        let db_buf = alloc_opt_min4(&ctx_bwd, need_b, b_dt, c)?;
 
         let _p = profile::scope(|| {
             format!("fdr_film_silu_bwd {b}x{c}x{hh}x{ww} {h_dt:?}<-{dy_dt:?}/{g_dt:?}/{b_dt:?}")
@@ -435,12 +360,9 @@ pub fn try_conv1x1_sites_add(
         Some((t, true)) if t.dims() == [b, c_out, cap] => SitesBaseMode::Sites,
         Some(_) => return Ok(None),
     };
-    let Some(ctx) = super::context_for(dev) else {
+    let Some(ctx) = ctx_ready(dev, 6, false) else {
         return Ok(None);
     };
-    if ctx.caps().max_storage_buffers < 6 {
-        return Ok(None);
-    }
     let (Some(hw), Some(out_elems)) =
         (h.checked_mul(w), b.checked_mul(c_out).and_then(|n| n.checked_mul(cap)))
     else {

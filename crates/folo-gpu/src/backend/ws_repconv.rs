@@ -1,35 +1,15 @@
 //! Fused GPU autograd entry points for FOLO v2 `WsQARepConv3x3::effective_weight` weight-space folding
 //! (`try_ws_repconv_fold`, `ws_repconv_fold`).
 
-use folo_core::{DType as CoreDType, Error, Result, Shape, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Error, Result, Tensor, no_grad};
 
-use super::convert::{Core, elem, kdt, strided_of};
-use super::vision::storage_fits;
-use super::{BACKEND_NAME, context_for, dense_buffer, raw_storage_buf, tensor_from_buffer};
-use crate::kernels::{strided, vision};
+use super::convert::{Core, kdt};
+use super::storage::{Dense, alloc_min4, alloc_opt_min4, dense_raw_view, detached_dense_tensor};
+use super::validate::{check_device_eq, check_dtype_eq, check_shape_eq, ctx_ready, storage_bytes_fit};
+use super::{BACKEND_NAME, tensor_from_buffer};
+use crate::kernels::vision;
 use crate::pool::GpuBuffer;
 use crate::profile;
-
-enum DenseBuf {
-    Existing(wgpu::Buffer),
-    Gather(GpuBuffer),
-}
-
-impl DenseBuf {
-    fn raw(&self) -> &wgpu::Buffer {
-        match self {
-            Self::Existing(b) => b,
-            Self::Gather(b) => b.raw(),
-        }
-    }
-}
-
-fn check_shape_eq(op: &'static str, expected: &[usize], actual: &Shape) -> Result<()> {
-    if actual.dims() != expected {
-        return Err(Error::ShapeMismatch { op, lhs: Shape::new(expected), rhs: actual.clone() });
-    }
-    Ok(())
-}
 
 /// Fused GPU weight-space folding for `WsQARepConv3x3::effective_weight`:
 /// computes `w3x3 + pad(w1x3) + pad(w3x1) + pad(w1x1) + diag_3x3(gamma_id)` in a single WGSL
@@ -56,12 +36,8 @@ pub fn try_ws_repconv_fold(
     }
     let dt = w3x3.dtype();
     for t in [w1x3, w3x1, w1x1].into_iter().chain(gamma_id) {
-        if t.device() != dev {
-            return Err(Error::DeviceMismatch { op: OP, lhs: dev, rhs: t.device() });
-        }
-        if t.dtype() != dt {
-            return Err(Error::DTypeMismatch { op: OP, expected: dt, got: t.dtype() });
-        }
+        check_device_eq(OP, dev, t.device())?;
+        check_dtype_eq(OP, dt, t.dtype())?;
     }
     let (co, ci, kh, kw) = w3x3.dims4().map_err(|_| Error::InvalidShape {
         op: OP,
@@ -92,12 +68,9 @@ pub fn try_ws_repconv_fold(
     if !matches!(dt, CoreDType::F32 | CoreDType::F16) {
         return Ok(None);
     }
-    let Some(ctx) = context_for(dev) else {
+    let Some(ctx) = ctx_ready(dev, 6, dt == CoreDType::F16) else {
         return Ok(None);
     };
-    if ctx.caps().max_storage_buffers < 6 || (dt == CoreDType::F16 && !ctx.caps().shader_f16) {
-        return Ok(None);
-    }
     let Some(pairs) = co.checked_mul(ci) else {
         return Ok(None);
     };
@@ -107,42 +80,18 @@ pub fn try_ws_repconv_fold(
     if elems_3x3 > u32::MAX as usize {
         return Ok(None);
     }
-    let Ok(out_bytes) = elem(dt).buffer_bytes(elems_3x3) else {
+    let Some(out_bytes) = storage_bytes_fit(&ctx, dt, elems_3x3) else {
         return Ok(None);
     };
-    if !storage_fits(&ctx, out_bytes) {
-        return Ok(None);
-    }
 
     let has_gamma_id = gamma_id.is_some();
     let k_dtype = kdt(dt);
-    let mut inputs: Vec<&Tensor> = Vec::with_capacity(4 + usize::from(has_gamma_id));
-    inputs.extend([w3x3, w1x3, w3x1, w1x1]);
-    if let Some(g) = gamma_id {
-        inputs.push(g);
-    }
+    let input_buf = [w3x3, w1x3, w3x1, w1x1, gamma_id.unwrap_or(w3x3)];
+    let inputs = &input_buf[..4 + usize::from(has_gamma_id)];
 
     let _p = profile::scope(|| format!("ws_repconv_fold_fwd {co}x{ci} gid={} {dt:?}", has_gamma_id as u8));
-    let out_buf = Tensor::with_views(&inputs, |views| -> Result<GpuBuffer> {
-        let mut bufs = Vec::with_capacity(views.len());
-        for v in views {
-            let src =
-                raw_storage_buf(v.storage).ok_or(Error::NotSupported { op: OP, backend: BACKEND_NAME })?;
-            if !v.layout.fits(v.storage.len()) {
-                return Err(Error::InvalidShape {
-                    op: OP,
-                    shape: v.layout.shape().clone(),
-                    msg: "layout reaches outside its storage".into(),
-                });
-            }
-            if (v.layout.is_contiguous() && v.layout.offset() == 0) || v.layout.numel() == 0 {
-                bufs.push(DenseBuf::Existing(src.clone()));
-            } else {
-                let gbuf = ctx.alloc(elem(dt).buffer_bytes(v.layout.numel()).core()?.max(4)).core()?;
-                strided::gather_strided(&ctx, elem(dt), src, &strided_of(v.layout), gbuf.raw()).core()?;
-                bufs.push(DenseBuf::Gather(gbuf));
-            }
-        }
+    let out_buf = Tensor::with_views(inputs, |views| -> Result<GpuBuffer> {
+        let bufs = views.iter().map(|v| dense_raw_view(&ctx, v, OP)).collect::<Result<Vec<_>>>()?;
         let out = ctx.alloc(out_bytes.max(4)).core()?;
         if pairs > 0 {
             vision::ws_repconv_fold_fwd(
@@ -151,7 +100,7 @@ pub fn try_ws_repconv_fold(
                 bufs[1].raw(),
                 bufs[2].raw(),
                 bufs[3].raw(),
-                bufs.get(4).map(DenseBuf::raw),
+                bufs.get(4).map(Dense::raw),
                 out.raw(),
                 [co, ci],
                 k_dtype,
@@ -168,10 +117,8 @@ pub fn try_ws_repconv_fold(
         || w1x1.requires_grad()
         || gamma_id.is_some_and(Tensor::requires_grad);
 
-    Tensor::custom_op_no_saved("ws_repconv_fold", &inputs, out, move |g| {
-        if g.device() != dev {
-            return Err(Error::DeviceMismatch { op: OP_BWD, lhs: dev, rhs: g.device() });
-        }
+    Tensor::custom_op_no_saved("ws_repconv_fold", inputs, out, move |g| {
+        check_device_eq(OP_BWD, dev, g.device())?;
         check_shape_eq(OP_BWD, &[co, ci, 3, 3], g.shape())?;
         let g_dt = if g.dtype() == dt {
             g.detach()
@@ -185,40 +132,12 @@ pub fn try_ws_repconv_fold(
             grads.resize_with(4 + usize::from(has_gamma_id), || None);
             return Ok(grads);
         }
-        let (g_dense, g_buf) = match dense_buffer(&g_dt) {
-            Some(buf) => (g_dt, buf),
-            None => {
-                let buf = g_dt.with_view(|v| -> Result<GpuBuffer> {
-                    let src = raw_storage_buf(v.storage)
-                        .ok_or(Error::NotSupported { op: OP_BWD, backend: BACKEND_NAME })?;
-                    if !v.layout.fits(v.storage.len()) {
-                        return Err(Error::InvalidShape {
-                            op: OP_BWD,
-                            shape: v.layout.shape().clone(),
-                            msg: "layout reaches outside its storage".into(),
-                        });
-                    }
-                    let dense = ctx.alloc(elem(dt).buffer_bytes(v.layout.numel()).core()?.max(4)).core()?;
-                    if v.layout.numel() > 0 {
-                        strided::gather_strided(&ctx, elem(dt), src, &strided_of(v.layout), dense.raw())
-                            .core()?;
-                    }
-                    Ok(dense)
-                })?;
-                let raw = buf.raw().clone();
-                let t = tensor_from_buffer(dev, dt, [co, ci, 3, 3], buf)?;
-                (t, raw)
-            }
-        };
+        let (g_dense, g_buf) = detached_dense_tensor(&ctx, dev, &g_dt, OP_BWD)?;
         let elems_3 = pairs * 3;
-        let b_1x3 = ctx.alloc(elem(dt).buffer_bytes(elems_3).core()?.max(4)).core()?;
-        let b_3x1 = ctx.alloc(elem(dt).buffer_bytes(elems_3).core()?.max(4)).core()?;
-        let b_1x1 = ctx.alloc(elem(dt).buffer_bytes(pairs).core()?.max(4)).core()?;
-        let b_gid = if has_gamma_id {
-            Some(ctx.alloc(elem(dt).buffer_bytes(co).core()?.max(4)).core()?)
-        } else {
-            None
-        };
+        let b_1x3 = alloc_min4(&ctx, dt, elems_3)?;
+        let b_3x1 = alloc_min4(&ctx, dt, elems_3)?;
+        let b_1x1 = alloc_min4(&ctx, dt, pairs)?;
+        let b_gid = alloc_opt_min4(&ctx, has_gamma_id, dt, co)?;
         let _p =
             profile::scope(|| format!("ws_repconv_fold_bwd {co}x{ci} gid={} {dt:?}", has_gamma_id as u8));
         if pairs > 0 {

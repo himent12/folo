@@ -4,13 +4,12 @@
 use folo_core::backend::{Backend, Conv2dParams, UnaryOp, View};
 use folo_core::{DType as CoreDType, Error, Result, Shape, Storage};
 
-use super::convert::{Core, conv_act, conv_label, elem, kdt, nchw};
+use super::convert::{Core, conv_act, conv_label, kdt, nchw};
 use super::encode::conv_input;
 use super::storage::Dense;
 use super::{BACKEND_NAME, GpuBackend};
 use crate::kernels::conv::{self, ConvInput, Up2xDesc};
 use crate::kernels::gemm_cat::{CAT_STORAGE_BUFFERS, MAX_CAT_PARTS};
-use crate::kernels::strided::{self, Strided};
 use crate::profile;
 
 impl GpuBackend {
@@ -23,32 +22,6 @@ impl GpuBackend {
             Some(at) => (Dense::Borrowed(self.buf(x)?), at),
             None => (self.dense(x)?, ConvInput { offset: 0, n_stride }),
         })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_chunked_batch(
-        &self,
-        dtype: CoreDType,
-        n: usize,
-        piece: usize,
-        (in_per, out_per): (usize, usize),
-        src: &wgpu::Buffer,
-        dst: &wgpu::Buffer,
-        mut run: impl FnMut(usize, &wgpu::Buffer, &wgpu::Buffer) -> Result<()>,
-    ) -> Result<()> {
-        let (el, eb) = (elem(dtype), kdt(dtype).size() as u64);
-        for n0 in (0..n).step_by(piece) {
-            let pn = piece.min(n - n0);
-            let tx = self.ctx.alloc(((pn * in_per) as u64 * eb).next_multiple_of(4)).core()?;
-            let to = self.ctx.alloc(((pn * out_per) as u64 * eb).next_multiple_of(4)).core()?;
-            let (sv, ov) = (Strided::dense(&[pn * in_per]), Strided::dense(&[pn * out_per]));
-            strided::gather_strided(&self.ctx, el, src, &Strided { offset: n0 * in_per, ..sv }, tx.raw())
-                .core()?;
-            run(pn, tx.raw(), to.raw())?;
-            let out_s = Strided { offset: n0 * out_per, ..ov.clone() };
-            strided::scatter_strided(&self.ctx, el, to.raw(), &ov, dst, &out_s).core()?;
-        }
-        Ok(())
     }
 
     pub(super) fn run_conv2d_up2x(
@@ -78,7 +51,7 @@ impl GpuBackend {
             }
             let y_per = c_out * h * wi * 4;
             let xd = self.dense(&x)?;
-            self.run_chunked_batch(dtype, n, 16_382, (x_per, y_per), xd.raw(), out, |pn, tx, to| {
+            self.run_chunked_batch(u.dtype, n, 16_382, (x_per, y_per), xd.raw(), out, |pn, tx, to| {
                 conv::conv2d_up2x(
                     &self.ctx,
                     Up2xDesc { n: pn, ..u },
@@ -109,7 +82,7 @@ impl GpuBackend {
                 return conv::conv2d_up2x_backward_input(&self.ctx, u, gd.raw(), wd.raw(), out).core();
             }
             let (g_per, x_per) = (c_out * h * wi * 4, c_in * h * wi);
-            self.run_chunked_batch(dtype, n, 65_534, (g_per, x_per), gd.raw(), out, |pn, tg, to| {
+            self.run_chunked_batch(u.dtype, n, 65_534, (g_per, x_per), gd.raw(), out, |pn, tg, to| {
                 conv::conv2d_up2x_backward_input(&self.ctx, Up2xDesc { n: pn, ..u }, tg, wd.raw(), to).core()
             })
         })

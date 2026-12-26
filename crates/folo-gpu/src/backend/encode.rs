@@ -5,6 +5,7 @@ use folo_core::backend::{Backend, Conv2dParams, LetterboxImage, Pool2dParams, Un
 use folo_core::{DType as CoreDType, Error, Layout, Result, Shape, Storage};
 
 use super::convert::{Core, bn_act, elem, kdt, nchw, pool2d, split3, strided_of};
+use super::validate::{check_dim_in_range, check_dtype_eq, check_gpu_float, check_same_shape};
 use super::{BACKEND_NAME, GpuBackend, core_err};
 use crate::error::GpuError;
 use crate::kernels::conv::{Conv2dDesc, ConvInput};
@@ -97,8 +98,7 @@ impl GpuBackend {
         }
         let tmp = self.cast(x, CoreDType::F32)?;
         let out = f(View::new(&tmp, &Layout::contiguous(x.shape().clone())))?;
-        let whole = Layout::contiguous(Shape::new(&[out.len()]));
-        self.cast(View::new(&out, &whole), CoreDType::F16)
+        self.cast_whole(&out, CoreDType::F16)
     }
 
     pub(super) fn run_scatter(
@@ -188,6 +188,33 @@ impl GpuBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_chunked_batch(
+        &self,
+        dtype: crate::DType,
+        n: usize,
+        piece: usize,
+        (in_per, out_per): (usize, usize),
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        mut run: impl FnMut(usize, &wgpu::Buffer, &wgpu::Buffer) -> Result<()>,
+    ) -> Result<()> {
+        let el = if dtype == crate::DType::F16 { Elem::F16 } else { Elem::F32 };
+        let eb = dtype.size() as u64;
+        for n0 in (0..n).step_by(piece) {
+            let pn = piece.min(n - n0);
+            let tx = self.ctx.alloc(((pn * in_per) as u64 * eb).next_multiple_of(4)).core()?;
+            let to = self.ctx.alloc(((pn * out_per) as u64 * eb).next_multiple_of(4)).core()?;
+            let (sv, ov) = (Strided::dense(&[pn * in_per]), Strided::dense(&[pn * out_per]));
+            strided::gather_strided(&self.ctx, el, src, &Strided { offset: n0 * in_per, ..sv }, tx.raw())
+                .core()?;
+            run(pn, tx.raw(), to.raw())?;
+            let out_s = Strided { offset: n0 * out_per, ..ov.clone() };
+            strided::scatter_strided(&self.ctx, el, to.raw(), &ov, dst, &out_s).core()?;
+        }
+        Ok(())
+    }
+
     /// Runs `f(d, x, out)` in batch slices when `N · groups` exceeds 65535 workgroup z-layers.
     pub(super) fn conv_by_batch(
         &self,
@@ -203,27 +230,9 @@ impl GpuBackend {
         if d.n * d.groups <= 65535 || piece == 0 {
             return f(d, x, out).core();
         }
-        let el = if d.dtype == crate::DType::F16 { Elem::F16 } else { Elem::F32 };
-        let eb = d.dtype.size() as u64;
-        for n0 in (0..d.n).step_by(piece) {
-            let pd = Conv2dDesc { n: piece.min(d.n - n0), ..d.clone() };
-            let (tx, to) = (
-                self.ctx.alloc(((pd.n * x_per) as u64 * eb).next_multiple_of(4)).core()?,
-                self.ctx.alloc(((pd.n * out_per) as u64 * eb).next_multiple_of(4)).core()?,
-            );
-            let (xv, ov) = (Strided::dense(&[pd.n * x_per]), Strided::dense(&[pd.n * out_per]));
-            strided::gather_strided(&self.ctx, el, x, &Strided { offset: n0 * x_per, ..xv }, tx.raw())
-                .core()?;
-            f(&pd, tx.raw(), to.raw()).core()?;
-            let dst = Strided { offset: n0 * out_per, ..ov.clone() };
-            strided::scatter_strided(&self.ctx, el, to.raw(), &ov, out, &dst).core()?;
-        }
-        Ok(())
-    }
-
-    /// Encodes `a @ b` for strided views, returning `None` if an operand layout is not GEMM-addressable.
-    pub(super) fn try_matmul(&self, a: &View<'_>, b: &View<'_>, out: &wgpu::Buffer) -> Result<Option<()>> {
-        self.try_matmul_as(a, b, 1.0, a.storage.dtype(), out)
+        self.run_chunked_batch(d.dtype, d.n, piece, (x_per, out_per), x, out, |pn, tx, to| {
+            f(&Conv2dDesc { n: pn, ..d.clone() }, tx, to).core()
+        })
     }
 
     /// Encodes `alpha * (a @ b)` into `out` (`out_dtype` matches `a` or is `F32` for `F16` inputs).
@@ -293,6 +302,39 @@ impl GpuBackend {
         Ok(Some(()))
     }
 
+    pub(super) fn encode_matmul(
+        &self,
+        op: &'static str,
+        a: View<'_>,
+        b: View<'_>,
+        alpha: f32,
+        out_dtype: CoreDType,
+    ) -> Result<Storage> {
+        let r = a.layout.rank();
+        let (m, k, n) = (a.layout.dims()[r - 2], a.layout.dims()[r - 1], b.layout.dims()[r - 1]);
+        let batch: usize = a.layout.dims()[..r - 2].iter().product();
+        let in_dtype = a.storage.dtype();
+        let _p = profile::scope(|| format!("{op} {in_dtype}->{out_dtype} {batch}x{m}x{k}x{n}"));
+        let len = batch * m * n;
+        self.alloc_wrap_nonempty(out_dtype, len, |out| {
+            if k == 0 {
+                self.ctx.clear(out, elem(out_dtype).buffer_bytes(len).core()?);
+                return Ok(());
+            }
+            self.check_fits(&a, op)?;
+            self.check_fits(&b, op)?;
+            if self.try_matmul_as(&a, &b, alpha, out_dtype, out)?.is_none() {
+                let (sa, sb) = (self.copy_strided(a)?, self.copy_strided(b)?);
+                let (la, lb) = (Layout::contiguous(a.shape().clone()), Layout::contiguous(b.shape().clone()));
+                self.try_matmul_as(&View::new(&sa, &la), &View::new(&sb, &lb), alpha, out_dtype, out)?
+                    .ok_or_else(|| {
+                        core_err(GpuError::Limit("matmul batch does not fit one dispatch".into()))
+                    })?;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn run_matmul_as(
         &self,
         a: View<'_>,
@@ -305,9 +347,7 @@ impl GpuBackend {
         if !matches!(in_dtype, CoreDType::F32 | CoreDType::F16) {
             return Err(Error::UnsupportedDType { op: OP, dtype: in_dtype });
         }
-        if b.storage.dtype() != in_dtype {
-            return Err(Error::DTypeMismatch { op: OP, expected: in_dtype, got: b.storage.dtype() });
-        }
+        check_dtype_eq(OP, in_dtype, b.storage.dtype())?;
         if !matches!(out_dtype, CoreDType::F32 | CoreDType::F16) {
             return Err(Error::UnsupportedDType { op: OP, dtype: out_dtype });
         }
@@ -320,40 +360,13 @@ impl GpuBackend {
                 alpha,
                 CoreDType::F32,
             )?;
-            return if out_dtype == CoreDType::F32 {
-                Ok(tmp)
-            } else {
-                let whole = Layout::contiguous(Shape::new(&[tmp.len()]));
-                self.cast(View::new(&tmp, &whole), CoreDType::F16)
-            };
+            return if out_dtype == CoreDType::F32 { Ok(tmp) } else { self.cast_whole(&tmp, CoreDType::F16) };
         }
         if in_dtype == CoreDType::F32 && out_dtype == CoreDType::F16 {
             let tmp = self.run_matmul_as(a, b, alpha, CoreDType::F32)?;
-            let whole = Layout::contiguous(Shape::new(&[tmp.len()]));
-            return self.cast(View::new(&tmp, &whole), CoreDType::F16);
+            return self.cast_whole(&tmp, CoreDType::F16);
         }
-        let r = a.layout.rank();
-        let (m, k, n) = (a.layout.dims()[r - 2], a.layout.dims()[r - 1], b.layout.dims()[r - 1]);
-        let batch: usize = a.layout.dims()[..r - 2].iter().product();
-        let _p = profile::scope(|| format!("matmul_as {in_dtype}->{out_dtype} {batch}x{m}x{k}x{n}"));
-        let len = batch * m * n;
-        self.alloc_wrap_nonempty(out_dtype, len, |out| {
-            if k == 0 {
-                self.ctx.clear(out, elem(out_dtype).buffer_bytes(len).core()?);
-                return Ok(());
-            }
-            self.check_fits(&a, OP)?;
-            self.check_fits(&b, OP)?;
-            if self.try_matmul_as(&a, &b, alpha, out_dtype, out)?.is_none() {
-                let (sa, sb) = (self.copy_strided(a)?, self.copy_strided(b)?);
-                let (la, lb) = (Layout::contiguous(a.shape().clone()), Layout::contiguous(b.shape().clone()));
-                self.try_matmul_as(&View::new(&sa, &la), &View::new(&sb, &lb), alpha, out_dtype, out)?
-                    .ok_or_else(|| {
-                        core_err(GpuError::Limit("matmul batch does not fit one dispatch".into()))
-                    })?;
-            }
-            Ok(())
-        })
+        self.encode_matmul(OP, a, b, alpha, out_dtype)
     }
 
     /// Direct zero-cleared `index_select` or `gather` backward (`F32` and `F16`).
@@ -381,18 +394,14 @@ impl GpuBackend {
         self.check_fits(&idx, op)?;
         self.buf(&grad)?;
         self.buf(&idx)?;
-        if dim >= input_shape.rank() {
-            return Err(Error::DimOutOfRange { op, dim: dim as isize, rank: input_shape.rank() });
-        }
+        check_dim_in_range(op, dim, input_shape.rank())?;
         if is_gather {
             if idx.shape().rank() != input_shape.rank()
                 || idx.shape().dims().iter().enumerate().any(|(i, &s)| i != dim && s != input_shape.dims()[i])
             {
                 return Err(Error::ShapeMismatch { op, lhs: input_shape.clone(), rhs: idx.shape().clone() });
             }
-            if grad.shape() != idx.shape() {
-                return Err(Error::ShapeMismatch { op, lhs: idx.shape().clone(), rhs: grad.shape().clone() });
-            }
+            check_same_shape(op, idx.shape(), grad.shape())?;
         } else {
             if idx.shape().rank() != 1 {
                 return Err(Error::InvalidShape {
@@ -403,46 +412,38 @@ impl GpuBackend {
             }
             let mut exp_dims = input_shape.dims().to_vec();
             exp_dims[dim] = idx.layout.numel();
-            let expected_grad = Shape::from(exp_dims);
-            if grad.shape() != &expected_grad {
-                return Err(Error::ShapeMismatch { op, lhs: expected_grad, rhs: grad.shape().clone() });
-            }
+            check_same_shape(op, &Shape::from(exp_dims), grad.shape())?;
         }
         let dims = split3(input_shape.dims(), dim);
         let len = input_shape.numel();
-        if dtype == CoreDType::F32 {
-            return self.alloc_wrap_nonempty(CoreDType::F32, len, |out| {
-                self.ctx.clear(out, Elem::F32.buffer_bytes(len).core()?);
-                if grad.layout.numel() == 0 {
-                    return Ok(());
-                }
-                let ((id, i64), gd) = (self.indices(&idx, op)?, self.dense(&grad)?);
-                let ix = Indices { buf: id.raw(), i64, len: idx.layout.numel() };
-                if is_gather {
-                    strided::scatter_add(&self.ctx, out, dims, ix, idx.shape().dims()[dim], gd.raw()).core()
-                } else {
-                    strided::index_add(&self.ctx, out, dims, ix, gd.raw()).core()
-                }
-            });
-        }
-        // CoreDType::F16: accumulate in F32 via atomic float add, then cast back to F16.
         if len == 0 || grad.layout.numel() == 0 {
-            return self.alloc_wrap_nonempty(CoreDType::F16, len, |out| {
-                self.ctx.clear(out, Elem::F16.buffer_bytes(len).core()?);
+            return self.alloc_wrap_nonempty(dtype, len, |out| {
+                self.ctx.clear(out, elem(dtype).buffer_bytes(len).core()?);
                 Ok(())
             });
         }
+        let accumulate = |acc: &wgpu::Buffer, src: &wgpu::Buffer| -> Result<()> {
+            let (id, i64) = self.indices(&idx, op)?;
+            let ix = Indices { buf: id.raw(), i64, len: idx.layout.numel() };
+            if is_gather {
+                strided::scatter_add(&self.ctx, acc, dims, ix, idx.shape().dims()[dim], src).core()
+            } else {
+                strided::index_add(&self.ctx, acc, dims, ix, src).core()
+            }
+        };
+        if dtype == CoreDType::F32 {
+            return self.alloc_wrap(CoreDType::F32, len, |out| {
+                self.ctx.clear(out, Elem::F32.buffer_bytes(len).core()?);
+                let gd = self.dense(&grad)?;
+                accumulate(out, gd.raw())
+            });
+        }
+        // CoreDType::F16: accumulate in F32 via atomic float add, then cast back to F16.
         let acc = self.alloc(CoreDType::F32, len)?;
         self.ctx.clear(acc.raw(), Elem::F32.buffer_bytes(len).core()?);
         {
             let grad_f32 = self.cast(grad, CoreDType::F32)?;
-            let ((id, i64), gd) = (self.indices(&idx, op)?, self.storage_buf(&grad_f32)?);
-            let ix = Indices { buf: id.raw(), i64, len: idx.layout.numel() };
-            if is_gather {
-                strided::scatter_add(&self.ctx, acc.raw(), dims, ix, idx.shape().dims()[dim], gd).core()?;
-            } else {
-                strided::index_add(&self.ctx, acc.raw(), dims, ix, gd).core()?;
-            }
+            accumulate(acc.raw(), self.storage_buf(&grad_f32)?)?;
         }
         self.alloc_wrap(CoreDType::F16, len, |out| {
             strided::cast(&self.ctx, acc.raw(), Elem::F32, 0, out, Elem::F16, len).core()
@@ -457,12 +458,8 @@ impl GpuBackend {
     ) -> Result<Storage> {
         let op = "u8_to_float_scale";
         self.check_fits(&input, op)?;
-        if input.storage.dtype() != CoreDType::U8 {
-            return Err(Error::DTypeMismatch { op, expected: CoreDType::U8, got: input.storage.dtype() });
-        }
-        if !(out_dtype == CoreDType::F32 || out_dtype == CoreDType::F16 && self.ctx.caps().shader_f16) {
-            return Err(Error::UnsupportedDType { op, dtype: out_dtype });
-        }
+        check_dtype_eq(op, CoreDType::U8, input.storage.dtype())?;
+        check_gpu_float(&self.ctx, out_dtype, op)?;
         let n = input.layout.numel();
         let _p = profile::scope(|| format!("u8_scale {out_dtype} {n}"));
         self.alloc_wrap_nonempty(out_dtype, n, |out| {
