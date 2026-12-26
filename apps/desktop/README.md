@@ -137,7 +137,7 @@ Each recipe names an existing example to copy.
 - **A control.** An `impl FoloApp` method in a file under `src/controls/` that builds a `Stateful<Div>` with the
   key as its id and passes it through `FoloApp::bind` (`src/controls/mod.rs`), which makes it focusable and
   activatable by click, Enter and Space. Example: `chip` in `src/controls/mod.rs`.
-- **A command-palette command.** Push a `PaletteItem` (group, icon, title, keys, and an `act(...)` closure) in
+- **A command-palette command.** Push a `PaletteItem` (via `push_act!` for actions or `push_nav!` for routes) in
   `palette_items` (`src/overlays/palette.rs`). Example: Toggle full screen. Icons are paths under
   `assets/icons/`, which `build.rs` embeds.
 - **A key binding.** Declare the action in `actions!` and bind it in `bind_keys` (`src/app/mod.rs`; the text

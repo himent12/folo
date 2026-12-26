@@ -97,8 +97,8 @@ pub use forms::{
 pub(crate) use navigation::reveal_bounds_in_scroll;
 pub use navigation::{Route, Section, focus_ring};
 pub use overlay_state::{
-    DeleteTarget, Drag, DsTab, Inspector, LogFilter, Palette, PaletteRow, PlayImage, RunFilter, SampleView,
-    ServerMode, SplitCounts, Toast,
+    DeleteTarget, Drag, DsTab, Inspector, LogFilter, Palette, PaletteRow, PaletteTarget, PlayImage,
+    RunFilter, SampleView, ServerMode, SplitCounts, Toast,
 };
 pub use playground::{IMAGE_FORMATS, PLAY_CONF_FLOOR};
 pub(crate) use playground_compare::{export_default_dir, picked_save};

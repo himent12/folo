@@ -9,7 +9,7 @@ use folo_ui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::app::{Action, FoloApp, PaletteRow, Route, act};
+use crate::app::{Action, FoloApp, PaletteRow, PaletteTarget, Route, act};
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 
@@ -18,14 +18,31 @@ use super::{fill_layer, hstack, overlay_panel};
 enum Target {
     Command(Action),
     Navigate(Route),
+    StopRun(String),
+    Theme(String),
 }
 
 impl Target {
-    // Build navigation callbacks only for the rows that made the result list.
+    // Build navigation and entity callbacks only for the rows that made the result list.
     fn into_action(self) -> Action {
         match self {
             Self::Command(f) => f,
             Self::Navigate(route) => act(move |app, w, cx| app.navigate(route.clone(), w, cx)),
+            Self::StopRun(id) => act(move |app, w, cx| {
+                app.ask_stop(id.clone(), w, cx);
+                cx.notify();
+            }),
+            Self::Theme(id) => act(move |app, _, cx| app.pick_theme(&id, cx)),
+        }
+    }
+
+    fn matches(&self, target: &PaletteTarget) -> bool {
+        match (self, target) {
+            (Self::Navigate(a), PaletteTarget::Route(b)) => a == b,
+            (Self::StopRun(a), PaletteTarget::StopRun(b)) => a == b,
+            (Self::Theme(a), PaletteTarget::Theme(b)) => a == b,
+            (Self::Command(_), PaletteTarget::Command) => true,
+            _ => false,
         }
     }
 }
@@ -52,12 +69,18 @@ impl PaletteItem {
         Self { group, icon, title: title.into(), detail: detail.into(), keys, target }
     }
 
+    fn matches_row(&self, row: &PaletteRow) -> bool {
+        self.group == row.group && self.title == row.title && self.target.matches(&row.target)
+    }
+
     fn row(&self) -> PaletteRow {
-        let route = match &self.target {
-            Target::Command(_) => None,
-            Target::Navigate(route) => Some(route.clone()),
+        let target = match &self.target {
+            Target::Command(_) => PaletteTarget::Command,
+            Target::Navigate(route) => PaletteTarget::Route(route.clone()),
+            Target::StopRun(id) => PaletteTarget::StopRun(id.clone()),
+            Target::Theme(id) => PaletteTarget::Theme(id.clone()),
         };
-        PaletteRow { group: self.group, title: self.title.clone(), route }
+        PaletteRow { group: self.group, title: self.title.clone(), target }
     }
 }
 
@@ -251,15 +274,13 @@ impl FoloApp {
             );
         }
         if let Some(live) = self.store.live_run() {
-            let id = live.id.clone();
-            push_act!(
+            push!(
+                "Actions",
                 "icons/stop.svg",
                 format!("Stop {}", live.name),
                 format!("epoch {} / {}", live.epoch, live.epochs),
-                move |t, w, cx| {
-                    t.ask_stop(id.clone(), w, cx);
-                    cx.notify();
-                }
+                &[],
+                Target::StopRun(live.id.clone())
             );
         }
         if let Route::Run(id) = &self.route
@@ -406,7 +427,7 @@ impl FoloApp {
             return items;
         }
         for e in self.themes.entries() {
-            let (id, dark) = (e.id.clone(), e.mode == crate::theme::Mode::Dark);
+            let dark = e.mode == crate::theme::Mode::Dark;
             let mut detail = if dark { "dark theme" } else { "light theme" }.to_string();
             if e.custom {
                 detail.insert_str(0, "custom ");
@@ -420,7 +441,7 @@ impl FoloApp {
                 format!("Theme: {}", e.name),
                 detail,
                 &[],
-                Target::Command(act(move |this, _, cx| this.pick_theme(&id, cx)))
+                Target::Theme(e.id.clone())
             );
         }
         rank(query, items)
@@ -437,14 +458,21 @@ impl FoloApp {
         let t = theme(cx);
         let items = self.filtered_palette(t.id);
         let n = items.len();
-        let rows: Vec<_> = items.iter().map(PaletteItem::row).collect();
+        let mut selection_moved: Option<usize> = None;
         if let Some(p) = self.palette.as_mut()
-            && p.shown != rows
+            && (p.shown.len() != n || p.shown.iter().zip(&items).any(|(r, it)| !it.matches_row(r)))
         {
+            let rows: Vec<_> = items.iter().map(PaletteItem::row).collect();
+            let prev = p.selected;
             if let Some(was) = p.shown.get(p.selected)
                 && let Some(now) = rows.iter().position(|r| r.same_target(was))
             {
+                if now != prev {
+                    selection_moved = Some(prev);
+                }
                 p.selected = now;
+            } else {
+                p.selected = p.selected.min(n.saturating_sub(1));
             }
             p.shown = rows;
         }
@@ -534,6 +562,12 @@ impl FoloApp {
             list = list.child(div().p(px(24.)).flex().justify_center().child(
                 text(ty::SM, t.text_tertiary).child("No matches. Try a run, model, dataset or benchmark."),
             ));
+        }
+        if let Some(prev) = selection_moved
+            && let Some(&ix) = row_child.get(selected)
+        {
+            let first_in_group = ix > 0 && (selected == 0 || row_child[selected - 1] + 1 != ix);
+            scroll.scroll_to_item(if selected < prev && first_in_group { ix - 1 } else { ix });
         }
         let row_child = Rc::new(row_child);
         let (rc_home, rc_end) = (row_child.clone(), row_child.clone());
@@ -810,6 +844,70 @@ mod tests {
         h.check_eq(|app| app.pal().selected, 0);
         h.press("enter");
         h.check_eq(|app| app.route.clone(), Route::Run(wanted));
+    }
+
+    #[test]
+    fn palette_clamps_after_shrink_and_empty_and_tracks_renames_and_targets() {
+        let row = |group, title: &str, target| PaletteRow { group, title: title.into(), target };
+        assert!(row("Runs", "old", PaletteTarget::Route(Route::Run("r1".into()))).same_target(&row(
+            "Details",
+            "new",
+            PaletteTarget::Route(Route::Run("r1".into()))
+        )));
+        assert!(!row("Actions", "Stop r1", PaletteTarget::StopRun("r1".into())).same_target(&row(
+            "Runs",
+            "r1",
+            PaletteTarget::Route(Route::Run("r1".into()))
+        )));
+        assert!(!row("Themes", "Theme: Dark", PaletteTarget::Theme("dark".into())).same_target(&row(
+            "Themes",
+            "Theme: Dark",
+            PaletteTarget::Theme("custom-dark".into())
+        )));
+        assert!(row("Actions", "Compare runs", PaletteTarget::Command).same_target(&row(
+            "Details",
+            "Compare runs",
+            PaletteTarget::Command
+        )));
+
+        let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Settings);
+        h.settle();
+        let (b_id, runs_orig) = h.upd(|app| {
+            let mut runs = app.store.api.runs().unwrap();
+            runs.retain(|r| r.status != RunStatus::Running);
+            runs.truncate(3);
+            for run in &mut runs {
+                run.name = "evening-orchard".into();
+            }
+            let b_id = runs[1].id.clone();
+            let orig = runs.clone();
+            app.store.runs = Load::Ready(runs);
+            (b_id, orig)
+        });
+        h.press_settle("ctrl-k");
+        h.set_input(|app| app.pal().input.clone(), "evening-orchard");
+        h.settle();
+        h.press_settle("down");
+        h.press_settle("down");
+        h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (3, 2));
+        // Tail item removed: p.selected must clamp to 1 (run B), then still track run B across a swap.
+        h.notify_settle(|app, _| {
+            app.run_list_mut().pop();
+        });
+        h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (2, 1));
+        h.notify_settle(|app, _| app.run_list_mut().swap(0, 1));
+        h.check_eq(|app| app.pal().selected, 0);
+        // Renaming in place keeps selection on run B.
+        h.notify_settle(|app, _| app.run_list_mut()[0].name = "evening-orchard-renamed".into());
+        h.check_eq(|app| app.pal().selected, 0);
+        // Emptying matches clamps p.selected to 0 so repopulation does not jump to an old index.
+        h.notify_settle(|app, _| app.run_list_mut().clear());
+        h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (0, 0));
+        h.notify_settle(|app, _| app.store.runs = Load::Ready(runs_orig.clone()));
+        h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (3, 0));
+        h.press_settle("down");
+        h.press("enter");
+        h.check_eq(|app| app.route.clone(), Route::Run(b_id));
     }
 
     #[test]
