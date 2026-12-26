@@ -126,6 +126,19 @@ impl LoopedStepModulator {
         }
     }
 
+    fn project_steps_inner(&self, op: &str, steps: &Tensor, check_device: bool) -> Result<(Tensor, Tensor)> {
+        if steps.rank() != 1 {
+            return Err(Error::Invalid(format!("{op}: steps must be 1-D [B], got {:?}", steps.dims())));
+        }
+        if !matches!(steps.dtype(), DType::I64 | DType::U32) {
+            return Err(Error::Invalid(format!("{op}: steps must be I64 or U32, got {}", steps.dtype())));
+        }
+        if check_device || steps.device().is_cpu() {
+            self.validate_step_indices_sync(steps)?;
+        }
+        self.project_embedded(&self.step_embed.forward(steps)?)
+    }
+
     /// Compute per-sample `(gamma, beta)` of shape `[B, dim]` for batched integer indices `steps`
     /// (`[B]`, `I64` or `U32`).
     ///
@@ -133,37 +146,13 @@ impl LoopedStepModulator {
     /// execute upload- and readback-free on-device lookup (`ForwardPlans`-safe) and must be pre-validated
     /// in `0..max_steps`; call [`Self::project_steps_checked`] to read back and validate device indices.
     pub fn project_steps(&self, steps: &Tensor) -> Result<(Tensor, Tensor)> {
-        if steps.rank() != 1 {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator::project_steps: steps must be 1-D [B], got {:?}",
-                steps.dims()
-            )));
-        }
-        if !matches!(steps.dtype(), DType::I64 | DType::U32) {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator::project_steps: steps must be I64 or U32, got {}",
-                steps.dtype()
-            )));
-        }
-        if steps.device().is_cpu() {
-            self.validate_step_indices_sync(steps)?;
-        }
-        let emb = self.step_embed.forward(steps)?;
-        self.project_embedded(&emb)
+        self.project_steps_inner("LoopedStepModulator::project_steps", steps, false)
     }
 
     /// Like [`Self::project_steps`], but also reads back and validates device `steps` indices against
     /// `0..max_steps` (returns `Error::Invalid` on out-of-range indices on native GPU as well as CPU).
     pub fn project_steps_checked(&self, steps: &Tensor) -> Result<(Tensor, Tensor)> {
-        if steps.rank() != 1 {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator::project_steps_checked: steps must be 1-D [B], got {:?}",
-                steps.dims()
-            )));
-        }
-        self.validate_step_indices_sync(steps)?;
-        let emb = self.step_embed.forward(steps)?;
-        self.project_embedded(&emb)
+        self.project_steps_inner("LoopedStepModulator::project_steps_checked", steps, true)
     }
 
     fn project_embedded(&self, emb: &Tensor) -> Result<(Tensor, Tensor)> {

@@ -335,24 +335,20 @@ fn musgd_weights_and_polar_geo_resume_through_checkpoint() {
     }
 
     // Stray `optim.<param>.normuon_v` must be rejected when NorMuon is disabled or on an ineligible param.
-    let mut no_nm_map = nm_map.clone();
-    let mut o_val: serde_json::Value = serde_json::from_str(&no_nm_map["folo.optim"]).unwrap();
-    o_val.as_object_mut().unwrap().remove("muon_norm");
-    no_nm_map.insert("folo.optim".into(), o_val.to_string());
-    let f_stray = rewrite(&no_nm_map, &nm_tensors).unwrap();
-    let mut r_stray = new_run(OptimKind::MuSgd, 96);
-    let err = f_stray
-        .resume(&r_stray.model, r_stray.opt.as_mut(), Some(&mut r_stray.ema), Some(classes(3)))
-        .unwrap_err();
-    assert!(err.to_string().contains("normuon_v"), "expected stray normuon_v error, got: {err}");
+    let assert_stray_normuon = |f: ModelFile, seed: u64| {
+        let mut r = new_run(OptimKind::MuSgd, seed);
+        let err = f.resume(&r.model, r.opt.as_mut(), Some(&mut r.ema), Some(classes(3))).unwrap_err();
+        assert!(err.to_string().contains("normuon_v"), "expected normuon_v error, got: {err}");
+        r
+    };
+    let f_stray = patch_optim(&nm_map, &nm_tensors, |o| {
+        o.as_object_mut().unwrap().remove("muon_norm");
+    })
+    .unwrap();
+    let r_stray = assert_stray_normuon(f_stray, 96);
 
     let mut bad_param_tensors = nm_tensors.clone();
     let bias_name = r_stray.opt.groups().iter().find(|g| g.name == "bias").unwrap().params[0].0.clone();
     bad_param_tensors.push((format!("optim.{bias_name}.normuon_v"), Tensor::zeros([1])));
-    let f_bad_param = rewrite(&nm_map, &bad_param_tensors).unwrap();
-    let mut r_bad_param = new_run(OptimKind::MuSgd, 97);
-    let err = f_bad_param
-        .resume(&r_bad_param.model, r_bad_param.opt.as_mut(), Some(&mut r_bad_param.ema), Some(classes(3)))
-        .unwrap_err();
-    assert!(err.to_string().contains("normuon_v"), "expected ineligible normuon_v error, got: {err}");
+    assert_stray_normuon(rewrite(&nm_map, &bad_param_tensors).unwrap(), 97);
 }

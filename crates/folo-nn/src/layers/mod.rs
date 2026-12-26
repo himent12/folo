@@ -40,6 +40,19 @@ pub use rnn::{DEFAULT_NORM_GRU_UPDATE_BIAS, GRUCell, NormGRUCell};
 pub use rope::{ROPE_DEFAULT_BASE, RoPE, RoPE2d};
 pub use simple::{Activation, Concat, Identity, Linear, MaxPool2d, PixelShuffle, PixelUnshuffle, Upsample};
 
+macro_rules! config_setters {
+    ($( $(#[$attr:meta])* $name:ident: $ty:ty; )*) => {
+        $(
+            $(#[$attr])*
+            pub fn $name(mut self, v: $ty) -> Self {
+                self.$name = v;
+                self
+            }
+        )*
+    };
+}
+pub(super) use config_setters;
+
 pub(crate) fn match_dtype(
     t: &folo_core::Tensor,
     target: folo_core::DType,

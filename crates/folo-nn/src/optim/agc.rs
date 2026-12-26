@@ -117,11 +117,13 @@ fn agc_slices(w: &[f32], g: &mut [f32], num_units: usize, clip_factor: f64, eps:
 /// `grad` differ in shape/device, or either tensor is not `F32`.
 pub fn clip_grad_agc_tensor(param: &Tensor, grad: &Tensor, clip_factor: f64, eps: f64) -> Result<AgcStats> {
     validate_agc_params(clip_factor, eps)?;
-    if param.dtype() != DType::F32 {
-        return Err(Error::Invalid(format!("clip_grad_agc: param dtype is {}, expected f32", param.dtype())));
-    }
-    if grad.dtype() != DType::F32 {
-        return Err(Error::Invalid(format!("clip_grad_agc: grad dtype is {}, expected f32", grad.dtype())));
+    for (name, t) in [("param", param), ("grad", grad)] {
+        if t.dtype() != DType::F32 {
+            return Err(Error::Invalid(format!(
+                "clip_grad_agc: {name} dtype is {}, expected f32",
+                t.dtype()
+            )));
+        }
     }
     if param.shape() != grad.shape() {
         return Err(Error::Invalid(format!(

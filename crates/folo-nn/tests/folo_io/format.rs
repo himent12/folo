@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     assert_max_diff, bits, classes, le_f32, m_forward, meta, net, net_fused, parse_independently, perturb,
-    state_bits, tmp,
+    rewrite, state_bits, tmp,
 };
 
 #[test]
@@ -309,33 +309,24 @@ fn weights_file_accepts_optional_unfused_ema_and_validates_strictly() {
     // Reject fused weights with ema.*, ema.__updates, partial ema.*, shape mismatches, and dtype mismatches.
     let mut fused_map = map.clone();
     fused_map.insert("folo.fused".into(), "true".into());
-    let bad = |m: &std::collections::BTreeMap<String, String>, ts: &[(String, Tensor)]| {
-        let mut buf = Vec::new();
-        safetensors::write(&mut buf, Some(m), ts).unwrap();
-        ModelFile::from_bytes(buf).is_err()
-    };
-    assert!(bad(&fused_map, &tensors));
+    assert!(rewrite(&fused_map, &tensors).is_err());
 
     let mut with_counter = tensors.clone();
     with_counter
         .push(("ema.__updates".into(), Tensor::from_vec(vec![4i64], folo_core::Shape::scalar()).unwrap()));
-    assert!(bad(&map, &with_counter));
+    assert!(rewrite(&map, &with_counter).is_err());
+    assert!(rewrite(&map, &tensors[..tensors.len() - 1]).is_err());
 
-    let partial = &tensors[..tensors.len() - 1];
-    assert!(bad(&map, partial));
-
-    let mut bad_shape = tensors.clone();
-    let last = bad_shape.len() - 1;
-    bad_shape[last].1 = Tensor::zeros([1]);
-    assert!(bad(&map, &bad_shape));
-
-    let mut bad_float_dtype = tensors.clone();
-    bad_float_dtype[last].1 = bad_float_dtype[last].1.to_dtype(folo_core::DType::F16).unwrap();
-    assert!(bad(&map, &bad_float_dtype));
-
-    let mut bad_nonfloat_dtype = tensors.clone();
-    let n = bad_nonfloat_dtype[last].1.numel();
-    let shape = bad_nonfloat_dtype[last].1.dims().to_vec();
-    bad_nonfloat_dtype[last].1 = Tensor::from_vec(vec![0u8; n], shape).unwrap();
-    assert!(bad(&map, &bad_nonfloat_dtype));
+    let last = tensors.len() - 1;
+    let n = tensors[last].1.numel();
+    let shape = tensors[last].1.dims().to_vec();
+    for replacement in [
+        Tensor::zeros([1]),
+        tensors[last].1.to_dtype(folo_core::DType::F16).unwrap(),
+        Tensor::from_vec(vec![0u8; n], shape).unwrap(),
+    ] {
+        let mut bad = tensors.clone();
+        bad[last].1 = replacement;
+        assert!(rewrite(&map, &bad).is_err());
+    }
 }

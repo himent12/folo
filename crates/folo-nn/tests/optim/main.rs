@@ -1,5 +1,7 @@
 //! Optimizers, groups, accumulation, clipping, schedule application, MuSGD/orthogonalisation, and EMA.
 
+#[path = "../common/mod.rs"]
+mod common;
 mod ema;
 mod grads;
 mod muon;
@@ -7,8 +9,13 @@ mod normuon;
 mod sched_math;
 mod step;
 
-use folo_core::{Grads, Tensor, no_grad};
+use folo_core::Tensor;
 use folo_nn::{Module, TensorKind};
+
+pub(crate) use common::{
+    assert_bits_eq, bits, close_f64 as close, f32s, gpu, grads_for, grads_map, in_threads, non_contig_pair,
+    paired_grads, param, param_names, to_gpu_leaf, vec1,
+};
 
 pub(crate) const G1: [f32; 2] = [0.5, 0.25];
 pub(crate) const G2: [f32; 2] = [-1.0, 2.0];
@@ -33,67 +40,38 @@ impl Module for VecModule {
     }
 }
 
-pub(crate) fn param_names(v: &[(String, Tensor)]) -> Vec<&str> {
-    v.iter().map(|(n, _)| n.as_str()).collect()
-}
-
-#[track_caller]
-pub(crate) fn close(a: &[f32], b: &[f64], tol: f64) {
-    assert_eq!(a.len(), b.len());
-    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
-        assert!((x as f64 - y).abs() <= tol * (1.0 + y.abs()), "element {i}: {x} vs {y}");
+pub(crate) fn cautious_apply_f64(p: &mut [f64], u: &[f64], ref_g: &[f64], lr: f64) {
+    let same = |ui: f64, gi: f64| (ui > 0.0 && gi > 0.0) || (ui < 0.0 && gi < 0.0);
+    let active = u.iter().zip(ref_g).filter(|&(&ui, &gi)| same(ui, gi)).count();
+    let step = lr * (p.len() as f64) / (active.max(1) as f64);
+    for ((pi, &ui), &gi) in p.iter_mut().zip(u).zip(ref_g) {
+        if same(ui, gi) {
+            *pi -= step * ui;
+        }
     }
 }
 
-pub(crate) fn f32s(t: &Tensor) -> Vec<f32> {
-    t.to_vec::<f32>().unwrap()
-}
-
-pub(crate) fn bits(t: &Tensor) -> Vec<u32> {
-    f32s(t).into_iter().map(f32::to_bits).collect()
-}
-
-#[track_caller]
-pub(crate) fn assert_bits_eq(a: &Tensor, b: &Tensor, msg: &str) {
-    let (ba, bb) = (bits(a), bits(b));
-    assert_eq!(ba.len(), bb.len(), "{msg}: len");
-    assert_eq!(ba, bb, "{msg}");
-}
-
-/// Gradients for `p` from a backward pass of `sum(p * g)`, which is exactly `g`.
-pub(crate) fn grads_for(p: &Tensor, g: &[f32]) -> Grads {
-    let gt = Tensor::from_slice(g, p.shape().clone()).unwrap();
-    p.mul(&gt).unwrap().sum_all().unwrap().backward().unwrap()
-}
-
-pub(crate) fn grads_map(entries: &[(&Tensor, Tensor)]) -> Grads {
-    let mut g = Grads::default();
-    for (p, t) in entries {
-        g.insert(p, t.clone());
+pub(crate) fn sgd_ref_f64(
+    p: &mut [f64],
+    s: &mut [f64],
+    g: &[f64],
+    lr: f64,
+    mu: f64,
+    wd: f64,
+    cautious: bool,
+) {
+    let (mut d, mut u) = (Vec::with_capacity(p.len()), Vec::with_capacity(p.len()));
+    for ((&pi, si), &gi) in p.iter().zip(s.iter_mut()).zip(g) {
+        let di = gi + wd * pi;
+        *si = mu * *si + di;
+        d.push(di);
+        u.push(di + mu * *si);
     }
-    g
-}
-
-pub(crate) fn param(v: &[f32]) -> Tensor {
-    Tensor::from_slice(v, [v.len()]).unwrap().requires_grad_()
-}
-
-pub(crate) fn vec1(v: &[f32]) -> Tensor {
-    Tensor::from_slice(v, [v.len()]).unwrap()
-}
-
-pub(crate) fn in_threads<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
-    rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(f)
-}
-
-pub(crate) fn non_contig_pair(vals: &[f32], rows: usize, cols: usize) -> (Tensor, Tensor) {
-    let fast = Tensor::from_slice(vals, [rows, cols]).unwrap().requires_grad_();
-    let base_t = Tensor::from_slice(vals, [cols, rows]).unwrap().t().unwrap();
-    {
-        let _g = no_grad();
-        base_t.copy_from(&fast.detach()).unwrap();
+    if cautious {
+        cautious_apply_f64(p, &u, &d, lr);
+    } else {
+        for (pi, ui) in p.iter_mut().zip(&u) {
+            *pi -= lr * ui;
+        }
     }
-    let slow = base_t.requires_grad_();
-    assert!(!slow.is_contiguous());
-    (fast, slow)
 }

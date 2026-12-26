@@ -107,18 +107,15 @@ fn ndtri(p: f64) -> f64 {
         [7.784_695_709_041_462e-3, 3.224_671_290_700_398e-1, 2.445_134_137_142_996, 3.754_408_661_907_416];
     const P_LOW: f64 = 0.02425;
     const P_HIGH: f64 = 1.0 - P_LOW;
-    if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= P_HIGH {
+    if (P_LOW..=P_HIGH).contains(&p) {
         let q = p - 0.5;
         let r = q * q;
         (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
             / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
     } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+        let (q, sign) =
+            if p < P_LOW { ((-2.0 * p.ln()).sqrt(), 1.0) } else { ((-2.0 * (1.0 - p).ln()).sqrt(), -1.0) };
+        sign * (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     }
 }
@@ -388,19 +385,25 @@ pub fn pack_lut1_bytes(meta: &Metadata, tensors: &[(String, Tensor)]) -> Result<
     Ok((buf, summary))
 }
 
+fn pack_model_file(file: &ModelFile) -> Result<PackedEntries> {
+    ensure_err!(!file.is_packed(), Metadata, "input file is already LUT1-packed");
+    let tensors = file.inference_tensors()?;
+    pack_lut1_entries(file.metadata(), &tensors)
+}
+
+fn write_packed_file(dest: &Path, (header, entries, mut summary): PackedEntries) -> Result<Lut1Summary> {
+    safetensors::write_file(dest, Some(&header), &entries)?;
+    summary.bytes = std::fs::metadata(dest).map_err(|e| Error::io(dest, e))?.len() as usize;
+    Ok(summary)
+}
+
 /// Pack a fused F16 [`ModelFile`] to `dest` using weight-only LUT1 encoding.
 ///
 /// Rejects files that are already LUT1-packed (`file.is_packed()`). On Windows, `dest` must not
 /// refer to the same file as an open memory-mapped `file`; use [`pack_lut1_path`] to overwrite a
 /// file in place.
 pub fn pack_lut1_file(file: &ModelFile, dest: impl AsRef<Path>) -> Result<Lut1Summary> {
-    ensure_err!(!file.is_packed(), Metadata, "input file is already LUT1-packed");
-    let tensors = file.inference_tensors()?;
-    let (header, entries, mut summary) = pack_lut1_entries(file.metadata(), &tensors)?;
-    let dest = dest.as_ref();
-    safetensors::write_file(dest, Some(&header), &entries)?;
-    summary.bytes = std::fs::metadata(dest).map_err(|e| Error::io(dest, e))?.len() as usize;
-    Ok(summary)
+    write_packed_file(dest.as_ref(), pack_model_file(file)?)
 }
 
 /// Open a fused F16 `.folo` weights file at `src`, pack it to LUT1, and write atomically to `dest`.
@@ -408,13 +411,6 @@ pub fn pack_lut1_file(file: &ModelFile, dest: impl AsRef<Path>) -> Result<Lut1Su
 /// Drops the opened [`ModelFile`] (and its memory mapping) before writing `dest`, so in-place
 /// packing (`src == dest`) works safely on Windows.
 pub fn pack_lut1_path(src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<Lut1Summary> {
-    let file = ModelFile::open(src.as_ref())?;
-    ensure_err!(!file.is_packed(), Metadata, "input file is already LUT1-packed");
-    let tensors = file.inference_tensors()?;
-    let (header, entries, mut summary) = pack_lut1_entries(file.metadata(), &tensors)?;
-    drop(file);
-    let dest = dest.as_ref();
-    safetensors::write_file(dest, Some(&header), &entries)?;
-    summary.bytes = std::fs::metadata(dest).map_err(|e| Error::io(dest, e))?.len() as usize;
-    Ok(summary)
+    let packed = pack_model_file(&ModelFile::open(src.as_ref())?)?;
+    write_packed_file(dest.as_ref(), packed)
 }

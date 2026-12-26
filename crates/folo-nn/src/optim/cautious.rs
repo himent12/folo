@@ -353,19 +353,17 @@ mod tests {
         assert_eq!(bits(&fi), bits(&si));
         assert!(fi.to_vec::<f32>().unwrap()[0] == f32::INFINITY);
 
-        let p = param(&[1.0, 2.0]);
-        assert!(
-            !serde_json::to_string(&AdamW::new(vec![grp(&p)]).unwrap().contract())
-                .unwrap()
-                .contains("cautious")
-        );
         let mk_kind = |k: OptimKind, g: ParamGroup| -> Box<dyn Optimizer> {
-            if k == OptimKind::AdamW {
-                Box::new(AdamW::new(vec![g]).unwrap())
-            } else {
-                Box::new(Sgd::new(vec![g]).unwrap())
+            match k {
+                OptimKind::AdamW => Box::new(AdamW::new(vec![g]).unwrap()),
+                OptimKind::Sgd => Box::new(Sgd::new(vec![g]).unwrap()),
+                OptimKind::MuSgd => Box::new(MuSgd::new(vec![g]).unwrap()),
             }
         };
+        let p = param(&[1.0, 2.0]);
+        for kind in [OptimKind::AdamW, OptimKind::Sgd, OptimKind::MuSgd] {
+            assert!(!serde_json::to_string(&mk_kind(kind, grp(&p)).contract()).unwrap().contains("cautious"));
+        }
         for kind in [OptimKind::AdamW, OptimKind::Sgd] {
             let json = serde_json::to_string(&mk_kind(kind, grp(&p).cautious(true)).contract()).unwrap();
             assert!(json.contains("\"cautious\":true"));
@@ -376,27 +374,19 @@ mod tests {
 
         let w = Tensor::from_slice(&[1.0f32, -2.0, 0.5, 3.0], [2, 2]).unwrap().requires_grad_();
         let b = param(&[3.0, 4.0]);
-        let mut musgd = MuSgd::new(vec![
-            ParamGroup::new("decay", vec![("w".into(), w.clone())]).lr(0.01).cautious(true),
-            ParamGroup::new("bias", vec![("b".into(), b.clone())]).lr(0.01).cautious(true),
-        ])
-        .unwrap();
+        let mk_mu = |c: bool| {
+            MuSgd::new(vec![
+                ParamGroup::new("decay", vec![("w".into(), w.clone())]).lr(0.01).cautious(c),
+                ParamGroup::new("bias", vec![("b".into(), b.clone())]).lr(0.01).cautious(c),
+            ])
+            .unwrap()
+        };
+        let mut musgd = mk_mu(true);
         let musgd_json = serde_json::to_string(&musgd.contract()).unwrap();
         assert!(musgd_json.contains("\"cautious\":true"));
-        let mut musgd2 = MuSgd::new(vec![
-            ParamGroup::new("decay", vec![("w".into(), w)]).lr(0.01),
-            ParamGroup::new("bias", vec![("b".into(), b)]).lr(0.01),
-        ])
-        .unwrap();
+        let mut musgd2 = mk_mu(false);
         musgd2.apply_contract(&serde_json::from_str::<OptimContract>(&musgd_json).unwrap()).unwrap();
         assert!(musgd2.groups()[0].cautious && musgd2.groups()[1].cautious);
-        assert!(
-            !serde_json::to_string(
-                &MuSgd::new(vec![ParamGroup::new("decay", vec![("w".into(), p)])]).unwrap().contract()
-            )
-            .unwrap()
-            .contains("cautious")
-        );
         musgd.step(&grads_for(&musgd.groups()[1].params[0].1, &[1.0, -1.0])).unwrap();
         assert_eq!(musgd.step_count(), 1);
     }

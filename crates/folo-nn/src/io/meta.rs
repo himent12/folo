@@ -63,31 +63,44 @@ pub(super) fn parse_format(extra: &mut BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn take_req(extra: &mut BTreeMap<String, String>, key: &str) -> Result<String> {
+    extra.remove(key).ok_or_else(|| Error::Metadata(format!("missing required key `{key}`")))
+}
+
 pub(super) fn parse_kind(extra: &mut BTreeMap<String, String>) -> Result<FileKind> {
-    let raw = extra
-        .remove("folo.kind")
-        .ok_or_else(|| Error::Metadata("missing required key `folo.kind`".into()))?;
-    match raw.as_str() {
+    match take_req(extra, "folo.kind")?.as_str() {
         "weights" => Ok(FileKind::Weights),
         "checkpoint" => Ok(FileKind::Checkpoint),
         k => Err(Error::Metadata(format!("unknown folo.kind `{k}`"))),
     }
 }
 
-pub(super) fn parse_fused(extra: &mut BTreeMap<String, String>) -> Result<bool> {
-    match extra.remove("folo.fused").as_deref() {
-        None | Some("false") => Ok(false),
-        Some("true") => Ok(true),
-        Some(v) => Err(Error::Metadata(format!("folo.fused must be \"true\" or \"false\", got `{v}`"))),
-    }
+pub(super) struct CommonOpt<M> {
+    pub fused: bool,
+    pub dtype: FloatDType,
+    pub metrics: Option<M>,
+    pub created: Option<String>,
+    pub version: Option<String>,
 }
 
-pub(super) fn parse_dtype(extra: &mut BTreeMap<String, String>) -> Result<FloatDType> {
-    match extra.remove("folo.dtype").as_deref() {
-        None | Some("F32") => Ok(FloatDType::F32),
-        Some("F16") => Ok(FloatDType::F16),
-        Some(v) => Err(Error::Metadata(format!("folo.dtype must be F32 or F16, got `{v}`"))),
-    }
+pub(super) fn parse_common_opt<M: serde::de::DeserializeOwned>(
+    extra: &mut BTreeMap<String, String>,
+) -> Result<CommonOpt<M>> {
+    let fused = match extra.remove("folo.fused").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(v) => {
+            return Err(Error::Metadata(format!("folo.fused must be \"true\" or \"false\", got `{v}`")));
+        }
+    };
+    let dtype = match extra.remove("folo.dtype").as_deref() {
+        None | Some("F32") => FloatDType::F32,
+        Some("F16") => FloatDType::F16,
+        Some(v) => return Err(Error::Metadata(format!("folo.dtype must be F32 or F16, got `{v}`"))),
+    };
+    let metrics = extra.remove("folo.metrics").map(|s| parse_json("folo.metrics", &s)).transpose()?;
+    let (created, version) = (extra.remove("folo.created"), extra.remove("folo.version"));
+    Ok(CommonOpt { fused, dtype, metrics, created, version })
 }
 
 /// `folo.kind`.
@@ -545,18 +558,13 @@ impl Metadata {
             );
         }
         let kind = parse_kind(&mut extra)?;
-        let mut req =
-            |k: &str| extra.remove(k).ok_or_else(|| Error::Metadata(format!("missing required key `{k}`")));
-        let arch = req("folo.arch")?;
-        let config = parse_json("folo.config", &req("folo.config")?)?;
-        let classes = parse_json("folo.classes", &req("folo.classes")?)?;
-        let imgsz = req("folo.imgsz")?
+        let arch = take_req(&mut extra, "folo.arch")?;
+        let config = parse_json("folo.config", &take_req(&mut extra, "folo.config")?)?;
+        let classes = parse_json("folo.classes", &take_req(&mut extra, "folo.classes")?)?;
+        let imgsz = take_req(&mut extra, "folo.imgsz")?
             .parse()
             .map_err(|_| Error::Metadata("folo.imgsz is not a positive integer".into()))?;
-        let fused = parse_fused(&mut extra)?;
-        let dtype = parse_dtype(&mut extra)?;
-        let metrics = extra.remove("folo.metrics").map(|s| parse_json("folo.metrics", &s)).transpose()?;
-        let (created, version) = (extra.remove("folo.created"), extra.remove("folo.version"));
+        let CommonOpt { fused, dtype, metrics, created, version } = parse_common_opt(&mut extra)?;
         let m = Self { kind, arch, config, classes, imgsz, fused, dtype, metrics, created, version, extra };
         m.validate()?;
         Ok(m)
@@ -601,28 +609,34 @@ mod tests {
 
     #[test]
     fn config_v1_v2_and_metadata_rules() {
+        let rt = |cfg: &ModelConfig| {
+            let s = serde_json::to_string(cfg).unwrap();
+            assert_eq!(serde_json::from_str::<ModelConfig>(&s).unwrap(), *cfg);
+            s
+        };
         let c = ModelConfig::new("n", 80).unwrap();
-        let s = serde_json::to_string(&c).unwrap();
-        assert_eq!(serde_json::from_str::<ModelConfig>(&s).unwrap(), c);
-        assert!(!s.contains("iou_head") && !s.contains("spd_stem") && !s.contains("fullpad"));
-        let mut bad = c.clone();
-        bad.width = 0.5;
-        assert!(bad.validate().is_err());
-        bad = c.clone();
-        bad.head = "dual".into();
+        let s = rt(&c);
+        for k in [
+            "iou_head",
+            "spd_stem",
+            "fullpad",
+            "wide_p5",
+            "spatial_pe",
+            "area_attn",
+            "aifi_layers",
+            "fdr_cls_ctx",
+        ] {
+            assert!(!s.contains(k), "v1 json must omit `{k}`");
+        }
+        let mut bad = ModelConfig { head: "dual".into(), ..c.clone() };
         assert!(bad.validate().unwrap_err().to_string().contains("unknown head `dual`"));
         bad.head = "o2o".into();
         assert!(bad.validate().is_ok() && bad.has_o2o() && !c.has_o2o());
-        bad = c.clone();
-        bad.iou_head = Some(true);
-        assert!(bad.validate().is_err());
-        bad = c.clone();
-        bad.fdr_loops = Some(1);
-        assert!(bad.validate().is_err());
-        bad = c.clone();
-        bad.mhc_neck = Some(true);
-        assert!(bad.validate().is_err());
         for bad_v1 in [
+            ModelConfig { width: 0.5, ..c.clone() },
+            ModelConfig { iou_head: Some(true), ..c.clone() },
+            ModelConfig { fdr_loops: Some(1), ..c.clone() },
+            ModelConfig { mhc_neck: Some(true), ..c.clone() },
             ModelConfig { wide_p5: Some(true), ..c.clone() },
             ModelConfig { spatial_pe: Some(true), ..c.clone() },
             ModelConfig { area_attn: Some(true), ..c.clone() },
@@ -631,13 +645,6 @@ mod tests {
         ] {
             assert!(bad_v1.validate().is_err());
         }
-        assert!(
-            !s.contains("wide_p5")
-                && !s.contains("spatial_pe")
-                && !s.contains("area_attn")
-                && !s.contains("aifi_layers")
-                && !s.contains("fdr_cls_ctx")
-        );
         assert!(serde_json::from_str::<ModelConfig>(&s.replace("\"family\"", "\"x\":1,\"family\"")).is_err());
         assert!(Metadata::new(FileKind::Weights, c, vec!["a".into()], 640).is_err());
 
@@ -666,10 +673,7 @@ mod tests {
             (v2.iou_head, v2.plus, v2.spd_stem, v2.fullpad, v2.mal_bias_prior) =
                 (Some(true), Some(false), Some(true), Some(true), Some(true));
             v2.validate().unwrap();
-            assert_eq!(
-                serde_json::from_str::<ModelConfig>(&serde_json::to_string(&v2).unwrap()).unwrap(),
-                v2
-            );
+            rt(&v2);
             let meta = Metadata::new(FileKind::Weights, v2, (0..10).map(|i| format!("c{i}")).collect(), 640)
                 .unwrap();
             assert_eq!(meta.arch, format!("folo2-{scale}"));
@@ -680,34 +684,36 @@ mod tests {
             );
         }
         for spec in [1, 4, FOLO2_SPEC_LEGACY] {
-            let mut bad_v2 = ModelConfig::new_v2("n", 4).unwrap();
-            bad_v2.spec = spec;
-            assert!(bad_v2.validate().is_err());
+            assert!(ModelConfig { spec, ..ModelConfig::new_v2("n", 4).unwrap() }.validate().is_err());
         }
         let v2_default_json = serde_json::to_string(&ModelConfig::new_v2("n", 80).unwrap()).unwrap();
         for k in ["wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx"] {
             assert!(!v2_default_json.contains(k), "default v2 json must omit `{k}`");
         }
         for (scale, wide_max) in [("n", 1024), ("s", 1024), ("m", 896), ("l", 512), ("x", 768)] {
-            let mut v2w = ModelConfig::new_v2(scale, 80).unwrap();
-            v2w.wide_p5 = Some(true);
-            v2w.max_channels = wide_max;
-            v2w.spatial_pe = Some(true);
-            v2w.area_attn = Some(true);
-            v2w.aifi_layers = Some(2);
-            v2w.fdr_cls_ctx = Some(true);
+            let v2w = ModelConfig {
+                wide_p5: Some(true),
+                max_channels: wide_max,
+                spatial_pe: Some(true),
+                area_attn: Some(true),
+                aifi_layers: Some(2),
+                fdr_cls_ctx: Some(true),
+                ..ModelConfig::new_v2(scale, 80).unwrap()
+            };
             v2w.validate().unwrap();
-            assert_eq!(
-                serde_json::from_str::<ModelConfig>(&serde_json::to_string(&v2w).unwrap()).unwrap(),
-                v2w
-            );
+            rt(&v2w);
         }
-        let mut bad_aifi = ModelConfig::new_v2("n", 4).unwrap();
-        bad_aifi.aifi_layers = Some(5);
-        assert!(bad_aifi.validate().is_err());
-        let mut bad_legacy_wide = ModelConfig::new_v2_spec("n", 4, FOLO2_SPEC_LEGACY).unwrap();
-        bad_legacy_wide.wide_p5 = Some(true);
-        assert!(bad_legacy_wide.validate().is_err());
+        assert!(
+            ModelConfig { aifi_layers: Some(5), ..ModelConfig::new_v2("n", 4).unwrap() }.validate().is_err()
+        );
+        assert!(
+            ModelConfig {
+                wide_p5: Some(true),
+                ..ModelConfig::new_v2_spec("n", 4, FOLO2_SPEC_LEGACY).unwrap()
+            }
+            .validate()
+            .is_err()
+        );
 
         let mut ckpt = Metadata::new(
             FileKind::Checkpoint,
@@ -717,18 +723,7 @@ mod tests {
         )
         .unwrap();
         (ckpt.created, ckpt.version) = (Some("2026-11-21T00:00:00Z".into()), Some("0.0.1".into()));
-        const EXPECTED_CKPT_KEYS: [&str; 9] = [
-            "folo.train",
-            "folo.optim",
-            "folo.sched",
-            "folo.ema",
-            "folo.rng",
-            "folo.epoch",
-            "folo.step",
-            "folo.best",
-            "folo.amp",
-        ];
-        ckpt.extra.extend(EXPECTED_CKPT_KEYS.into_iter().map(|k| (k.into(), "1".into())));
+        ckpt.extra.extend(CHECKPOINT_KEYS.into_iter().map(|k| (k.into(), "1".into())));
         ckpt.extra
             .extend([("folo.nonfinite_streak".into(), "2".into()), ("folo.custom".into(), "keep".into())]);
         let w = ckpt.for_weights();
@@ -743,7 +738,7 @@ mod tests {
             ),
             (Some("2"), Some("keep"))
         );
-        assert!(EXPECTED_CKPT_KEYS.iter().all(|k| !w.extra.contains_key(*k)));
+        assert!(CHECKPOINT_KEYS.iter().all(|k| !w.extra.contains_key(*k)));
 
         let mut custom = super::super::CustomMetadata::new(
             super::super::TaskKind::World,
@@ -752,10 +747,10 @@ mod tests {
             serde_json::json!({ "family": "folo-world", "spec": 1 }),
         )
         .unwrap();
-        custom.extra.extend(EXPECTED_CKPT_KEYS.into_iter().map(|k| (k.into(), "1".into())));
+        custom.extra.extend(CHECKPOINT_KEYS.into_iter().map(|k| (k.into(), "1".into())));
         custom.extra.insert("folo.custom".into(), "keep".into());
         let cw = custom.for_weights();
         assert_eq!(cw.extra.get("folo.custom").map(String::as_str), Some("keep"));
-        assert!(EXPECTED_CKPT_KEYS.iter().all(|k| !cw.extra.contains_key(*k)));
+        assert!(CHECKPOINT_KEYS.iter().all(|k| !cw.extra.contains_key(*k)));
     }
 }

@@ -153,6 +153,11 @@ fn cos_rise(u: f64) -> f64 {
     0.5 * (1.0 - (std::f64::consts::PI * u).cos())
 }
 
+#[inline]
+fn lerp_to_one(keep: f64, floor: f64) -> f64 {
+    keep + (1.0 - keep) * floor
+}
+
 impl LrSchedule {
     /// Build a schedule computing `warmup_iters` from `warmup_epochs` via [`warmup_iters`].
     pub fn new(
@@ -357,7 +362,7 @@ impl LrSchedule {
                     WsdTail::Cosine => cos_decay(u),
                     WsdTail::Sqrt => 1.0 - u.sqrt(),
                 };
-                keep + (1.0 - keep) * lrf
+                lerp_to_one(keep, lrf)
             }
             DecayKind::CosineRestarts => {
                 let w = self.c.warmup_iters;
@@ -382,12 +387,10 @@ impl LrSchedule {
                     cur
                 };
                 let u = if len <= 1 { 0.0 } else { rem as f64 / (len - 1) as f64 };
-                let keep = cos_decay(u);
-                keep + (1.0 - keep) * lrf
+                lerp_to_one(cos_decay(u), lrf)
             }
             DecayKind::Polynomial => {
-                let keep = (1.0 - x).powf(self.c.poly_power.unwrap_or(DEFAULT_POLY_POWER));
-                keep + (1.0 - keep) * lrf
+                lerp_to_one((1.0 - x).powf(self.c.poly_power.unwrap_or(DEFAULT_POLY_POWER)), lrf)
             }
             DecayKind::OneCycle => {
                 if total <= 1 {
@@ -396,11 +399,9 @@ impl LrSchedule {
                 let pct = self.c.one_cycle_pct_start.unwrap_or(DEFAULT_ONE_CYCLE_PCT_START);
                 let div = self.c.one_cycle_div_factor.unwrap_or(DEFAULT_ONE_CYCLE_DIV_FACTOR);
                 if x <= pct {
-                    let rise = cos_rise(x / pct);
-                    rise + (1.0 - rise) * (1.0 / div)
+                    lerp_to_one(cos_rise(x / pct), 1.0 / div)
                 } else {
-                    let keep = cos_decay(((x - pct) / (1.0 - pct)).min(1.0));
-                    keep + (1.0 - keep) * lrf
+                    lerp_to_one(cos_decay(((x - pct) / (1.0 - pct)).min(1.0)), lrf)
                 }
             }
         }

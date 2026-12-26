@@ -166,21 +166,14 @@ fn ema_mismatches_non_contiguous_aliasing_and_parallel_safety() {
     assert_eq!((ema.updates(), tracked_bits(ema.module())), (1, before));
 
     // Non-contiguous EMA & non-contiguous source match contiguous bitwise.
+    let single_ema = |dst: Tensor, src: Tensor| {
+        ModelEma::with_params(VecModule::single("w", dst), &VecModule::single("w", src), 0.9, 10.0).unwrap()
+    };
     let base = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]).unwrap();
-    let mut ema_nc = ModelEma::with_params(
-        VecModule::single("w", Tensor::zeros([3, 2]).t().unwrap()),
-        &VecModule::single("w", base.clone()),
-        0.9,
-        10.0,
-    )
-    .unwrap();
-    let mut ema_c = ModelEma::with_params(
-        VecModule::single("w", Tensor::zeros([2, 3])),
-        &VecModule::single("w", base.clone()),
-        0.9,
-        10.0,
-    )
-    .unwrap();
+    let (mut ema_nc, mut ema_c) = (
+        single_ema(Tensor::zeros([3, 2]).t().unwrap(), base.clone()),
+        single_ema(Tensor::zeros([2, 3]), base.clone()),
+    );
     {
         let _g = no_grad();
         base.add_assign(&Tensor::full([2, 3], 1.5)).unwrap();
@@ -191,20 +184,8 @@ fn ema_mismatches_non_contiguous_aliasing_and_parallel_safety() {
 
     let src_t = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2]).unwrap().t().unwrap();
     let (mut s_nc, mut s_c) = (
-        ModelEma::with_params(
-            VecModule::single("w", Tensor::zeros([2, 3])),
-            &VecModule::single("w", Tensor::full([2, 3], 2.0)),
-            0.9,
-            10.0,
-        )
-        .unwrap(),
-        ModelEma::with_params(
-            VecModule::single("w", Tensor::zeros([2, 3])),
-            &VecModule::single("w", Tensor::full([2, 3], 2.0)),
-            0.9,
-            10.0,
-        )
-        .unwrap(),
+        single_ema(Tensor::zeros([2, 3]), Tensor::full([2, 3], 2.0)),
+        single_ema(Tensor::zeros([2, 3]), Tensor::full([2, 3], 2.0)),
     );
     s_nc.update(&VecModule::single("w", src_t.clone())).unwrap();
     s_c.update(&VecModule::single("w", Tensor::from_vec(f32s(&src_t), [2, 3]).unwrap())).unwrap();

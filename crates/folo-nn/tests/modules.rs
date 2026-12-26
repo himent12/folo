@@ -1,26 +1,12 @@
 //! Layers and the Module trait: names, modes, gradient checks, hand-computed BatchNorm values, fusion.
 
 use folo_core::rng::Rng;
-use folo_core::testing::{GradCheck, grad_check_with};
+use folo_core::testing::GradCheck;
 use folo_core::{Tensor, no_grad};
 use folo_nn::*;
 
-fn f32s(t: &Tensor) -> Vec<f32> {
-    t.to_vec::<f32>().unwrap()
-}
-
-fn close(a: &[f32], b: &[f64], tol: f64) {
-    assert_eq!(a.len(), b.len());
-    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
-        assert!((x as f64 - y).abs() <= tol * (1.0 + y.abs()), "element {i}: {x} vs {y}");
-    }
-}
-
-fn assert_max_diff(a: &[f32], b: &[f32], tol: f32, label: &str) {
-    assert_eq!(a.len(), b.len(), "{label}: len mismatch");
-    let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-    assert!(worst <= tol, "{label}: max diff {worst}");
-}
+mod common;
+use common::{assert_max_diff, close_f64 as close, f32s, gc};
 
 fn no_grad_run<R>(f: impl FnOnce() -> R) -> R {
     let _g = no_grad();
@@ -29,13 +15,6 @@ fn no_grad_run<R>(f: impl FnOnce() -> R) -> R {
 
 fn no_grad_fwd(m: &dyn Layer, x: &Tensor) -> Tensor {
     no_grad_run(|| m.forward(x).unwrap())
-}
-
-fn core(e: Error) -> folo_core::Error {
-    match e {
-        Error::Core(c) => c,
-        other => folo_core::Error::InvalidArgument { op: "test", msg: other.to_string() },
-    }
 }
 
 #[test]
@@ -136,17 +115,7 @@ fn conv2d_grad_check_groups_stride_dilation() {
         let mut inputs =
             vec![Tensor::randn([2, cfg.in_channels, 6, 6], 0.0, 1.0, &mut rng), conv.weight.detach()];
         inputs.extend(conv.bias.as_ref().map(Tensor::detach));
-        grad_check_with(
-            |v| {
-                Conv2d::from_tensors(cfg, v[1].clone(), v.get(2).cloned())
-                    .map_err(core)?
-                    .forward(&v[0])
-                    .map_err(core)
-            },
-            &inputs,
-            &opts,
-        )
-        .unwrap_or_else(|e| panic!("{cfg:?}: {e}"));
+        gc(&inputs, &opts, |v| Conv2d::from_tensors(cfg, v[1].clone(), v.get(2).cloned())?.forward(&v[0]));
     }
 }
 
@@ -162,30 +131,22 @@ fn batchnorm_and_conv_block_grad_check_in_train_mode() {
             BN_EPS,
             BN_MOMENTUM,
         )
-        .map_err(core)
     };
     let inputs = [
         Tensor::randn([2, 3, 4, 4], 0.0, 1.0, &mut rng),
         Tensor::rand_uniform([3], 0.5, 1.5, &mut rng),
         Tensor::rand_uniform([3], -0.5, 0.5, &mut rng),
     ];
-    grad_check_with(|v| mk_bn(3, &v[1], &v[2])?.forward(&v[0]).map_err(core), &inputs, &opts).unwrap();
+    gc(&inputs, &opts, |v| mk_bn(3, &v[1], &v[2])?.forward(&v[0]));
 
     let x = Tensor::randn([2, 8, 6, 6], 0.0, 1.0, &mut rng);
     let blk = ConvBnAct::new(8, 8, 3, 2, 2, Activation::Silu, &mut rng);
     let inputs =
         [x, blk.conv.weight.detach(), Tensor::rand_uniform([8], 0.5, 1.5, &mut rng), Tensor::zeros([8])];
-    grad_check_with(
-        |v| {
-            let conv = Conv2d::from_tensors(*blk.conv.config(), v[1].clone(), None).map_err(core)?;
-            ConvBnAct { conv, bn: Some(mk_bn(8, &v[2], &v[3])?), act: Activation::Silu }
-                .forward(&v[0])
-                .map_err(core)
-        },
-        &inputs,
-        &opts,
-    )
-    .unwrap();
+    gc(&inputs, &opts, |v| {
+        let conv = Conv2d::from_tensors(*blk.conv.config(), v[1].clone(), None)?;
+        ConvBnAct { conv, bn: Some(mk_bn(8, &v[2], &v[3])?), act: Activation::Silu }.forward(&v[0])
+    });
 }
 
 #[test]

@@ -10,8 +10,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::meta::{
-    FORMAT_VERSION, FileKind, FloatDType, Metadata, drop_checkpoint_keys, parse_dtype, parse_format,
-    parse_fused, parse_kind, write_optional_meta,
+    CommonOpt, FORMAT_VERSION, FileKind, FloatDType, Metadata, drop_checkpoint_keys, parse_common_opt,
+    parse_format, parse_kind, take_req, write_optional_meta,
 };
 use super::{ensure_err, parse_json, to_json};
 use crate::{Error, Result};
@@ -220,10 +220,7 @@ impl CustomMetadata {
     pub fn from_map(map: &BTreeMap<String, String>) -> Result<Self> {
         let mut extra = map.clone();
         parse_format(&mut extra)?;
-        let raw_task = extra
-            .remove("folo.task")
-            .ok_or_else(|| Error::Metadata("missing required key `folo.task`".into()))?;
-        let task = TaskKind::parse(&raw_task)?;
+        let task = TaskKind::parse(&take_req(&mut extra, "folo.task")?)?;
         ensure_err!(!task.is_detect(), Metadata, "folo.task is `detect`; use Metadata for detection files");
         for forbidden in ["folo.classes", "folo.imgsz"] {
             ensure_err!(
@@ -233,19 +230,10 @@ impl CustomMetadata {
             );
         }
         let kind = parse_kind(&mut extra)?;
-        let arch = extra
-            .remove("folo.arch")
-            .ok_or_else(|| Error::Metadata("missing required key `folo.arch`".into()))?;
-        let raw_config = extra
-            .remove("folo.config")
-            .ok_or_else(|| Error::Metadata("missing required key `folo.config`".into()))?;
-        let config: Value = parse_json("folo.config", &raw_config)?;
+        let arch = take_req(&mut extra, "folo.arch")?;
+        let config: Value = parse_json("folo.config", &take_req(&mut extra, "folo.config")?)?;
         let (family, spec) = extract_family_spec(&config)?;
-        let fused = parse_fused(&mut extra)?;
-        let dtype = parse_dtype(&mut extra)?;
-        let metrics: Option<Value> =
-            extra.remove("folo.metrics").map(|s| parse_json("folo.metrics", &s)).transpose()?;
-        let (created, version) = (extra.remove("folo.created"), extra.remove("folo.version"));
+        let CommonOpt { fused, dtype, metrics, created, version } = parse_common_opt(&mut extra)?;
         let m =
             Self { task, kind, arch, family, spec, config, fused, dtype, metrics, created, version, extra };
         m.validate()?;

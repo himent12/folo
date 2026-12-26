@@ -273,31 +273,34 @@ fn reject_corrupt_payloads_on_demand() {
 
 #[test]
 fn lut1_bits_policy_and_pack_round_trip() {
-    // Depthwise PE convs, 1-D LayerScale/LayerNorm, tiny tensors, and FDR head stay uncompressed F16.
-    assert_eq!(lut1_bits("backbone.hyper.pe.conv.weight", &[256, 1, 5, 5], false), None);
-    assert_eq!(lut1_bits("backbone.area_attn.pe.conv.weight", &[512, 1, 7, 7], false), None);
-    assert_eq!(lut1_bits("backbone.area_attn.gamma1", &[256], false), None);
-    assert_eq!(lut1_bits("backbone.aifi0.norm1.weight", &[512], false), None);
-    assert_eq!(lut1_bits("backbone.aifi0.gamma2", &[512], false), None);
-    assert_eq!(lut1_bits("head.fdr.cls_proj.weight", &[64, 128, 1, 1], false), None);
-    assert_eq!(lut1_bits("head.fdr.in_proj.weight", &[64, 72, 1, 1], false), None);
-    assert_eq!(lut1_bits("head.fdr.box_delta.weight", &[64, 64, 1, 1], false), None);
-    assert_eq!(lut1_bits("head.fdr.cls_delta.weight", &[80, 64, 1, 1], false), None);
-    assert_eq!(lut1_bits("backbone.stem.conv.weight", &[64, 12, 1, 1], false), None);
-
-    // Dense 4-D AreaAttention and 2-D AIFI weights pack cleanly at expected bit depths.
-    assert_eq!(lut1_bits("backbone.area_attn.qkv.conv.weight", &[384, 128, 1, 1], false), Some(6));
-    assert_eq!(lut1_bits("backbone.area_attn.proj.conv.weight", &[128, 128, 1, 1], false), Some(8));
-    assert_eq!(lut1_bits("backbone.area_attn.ffn1.conv.weight", &[512, 256, 1, 1], false), Some(4));
-    assert_eq!(lut1_bits("backbone.aifi0.qkv.weight", &[768, 256], false), Some(4));
-    assert_eq!(lut1_bits("backbone.aifi0.proj.weight", &[256, 256], false), Some(5));
-    assert_eq!(lut1_bits("backbone.aifi0.ffn1.weight", &[1024, 512], false), Some(4));
-    assert_eq!(lut1_bits("head.cls.p3.out.weight", &[80, 128, 1, 1], false), Some(8));
-    assert_eq!(lut1_bits("head.box.p3.conv0.conv.weight", &[64, 256, 3, 3], false), Some(6));
-    // v1 Nano allocation stays unchanged.
-    assert_eq!(lut1_bits("backbone.down2.conv.weight", &[32, 16, 3, 3], true), Some(8));
-    assert_eq!(lut1_bits("backbone.stage5.cv1.conv.weight", &[256, 256, 1, 1], true), Some(6));
-    assert_eq!(lut1_bits("backbone.down5.conv.weight", &[256, 128, 3, 3], true), Some(5));
+    let cases: &[(&str, &[usize], bool, Option<u8>)] = &[
+        // Depthwise PE convs, 1-D LayerScale/LayerNorm, tiny tensors, and FDR head stay uncompressed F16.
+        ("backbone.hyper.pe.conv.weight", &[256, 1, 5, 5], false, None),
+        ("backbone.area_attn.pe.conv.weight", &[512, 1, 7, 7], false, None),
+        ("backbone.area_attn.gamma1", &[256], false, None),
+        ("backbone.aifi0.norm1.weight", &[512], false, None),
+        ("backbone.aifi0.gamma2", &[512], false, None),
+        ("head.fdr.cls_proj.weight", &[64, 128, 1, 1], false, None),
+        ("head.fdr.in_proj.weight", &[64, 72, 1, 1], false, None),
+        ("head.fdr.box_delta.weight", &[64, 64, 1, 1], false, None),
+        ("head.fdr.cls_delta.weight", &[80, 64, 1, 1], false, None),
+        ("backbone.stem.conv.weight", &[64, 12, 1, 1], false, None),
+        // Dense 4-D AreaAttention, 2-D AIFI, head, and v1 Nano weights pack at expected bit depths.
+        ("backbone.area_attn.qkv.conv.weight", &[384, 128, 1, 1], false, Some(6)),
+        ("backbone.area_attn.proj.conv.weight", &[128, 128, 1, 1], false, Some(8)),
+        ("backbone.area_attn.ffn1.conv.weight", &[512, 256, 1, 1], false, Some(4)),
+        ("backbone.aifi0.qkv.weight", &[768, 256], false, Some(4)),
+        ("backbone.aifi0.proj.weight", &[256, 256], false, Some(5)),
+        ("backbone.aifi0.ffn1.weight", &[1024, 512], false, Some(4)),
+        ("head.cls.p3.out.weight", &[80, 128, 1, 1], false, Some(8)),
+        ("head.box.p3.conv0.conv.weight", &[64, 256, 3, 3], false, Some(6)),
+        ("backbone.down2.conv.weight", &[32, 16, 3, 3], true, Some(8)),
+        ("backbone.stage5.cv1.conv.weight", &[256, 256, 1, 1], true, Some(6)),
+        ("backbone.down5.conv.weight", &[256, 128, 3, 3], true, Some(5)),
+    ];
+    for &(name, shape, nano_v1, expected) in cases {
+        assert_eq!(lut1_bits(name, shape, nano_v1), expected, "{name} {shape:?}");
+    }
 
     // Pack and decode 2-D linear, 4-D conv, and all-zero matrices across bit widths.
     let mut rng = folo_core::rng::Rng::seed(101);

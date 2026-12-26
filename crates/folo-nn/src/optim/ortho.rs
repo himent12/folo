@@ -228,13 +228,17 @@ fn tensor_step_x(x: &Tensor, bm: &Tensor, k: f32, inv_a: Option<&Tensor>) -> Res
     }
 }
 
+fn gram(x: &Tensor) -> Result<Tensor> {
+    Ok(x.matmul(&x.transpose(1, 2)?.contiguous()?)?)
+}
+
 fn ortho_cpu_batch(x: &mut Tensor, rmax: usize, ortho: MuonOrtho) -> Result<()> {
     let (batch, use_s4) = (x.dims()[0], ortho.schatten4());
     let stride = x.numel() / batch;
     let (norms, eps_ss) = x.update_f32(|xs| ortho_normalize_batch(xs, batch, stride, use_s4, NS_EPS))?;
     if let Some(cs9) = ortho.cs9_schedule() {
         for (step, &(gamma, delta, eta, xi, c4)) in cs9.iter().enumerate() {
-            let am = x.matmul(&x.transpose(1, 2)?.contiguous()?)?;
+            let am = gram(x)?;
             let aa = am.matmul(&am)?;
             if step == 0 {
                 let mut inv_as = Vec::with_capacity(batch);
@@ -261,7 +265,7 @@ fn ortho_cpu_batch(x: &mut Tensor, rmax: usize, ortho: MuonOrtho) -> Result<()> 
         return Ok(());
     }
     for (step, &(a, b, c)) in ortho.schedule().iter().enumerate() {
-        let am = x.matmul(&x.transpose(1, 2)?.contiguous()?)?;
+        let am = gram(x)?;
         let aa = am.matmul(&am)?;
         if step == 0 && use_s4 {
             let mut inv_as = Vec::with_capacity(batch);
@@ -300,7 +304,7 @@ fn ortho_tensor_batch(mut x: Tensor, rmax: usize, ortho: MuonOrtho) -> Result<Te
         add_diag(&mut eye_v, rmax, 1.0);
         let eye = Tensor::from_vec(eye_v, [1, rmax, rmax])?.to_device(x.device())?;
         for (step, &(gamma, delta, eta, xi, c4)) in cs9.iter().enumerate() {
-            let am = x.matmul(&x.transpose(1, 2)?.contiguous()?)?;
+            let am = gram(&x)?;
             let a2 = am.matmul(&am)?;
             let (bm, inv_a) = if step == 0 {
                 let (inv_a, ia2, ia4) = tensor_inv_alpha(&a2, &norm, eps_s.as_ref(), 3)?;
@@ -316,7 +320,7 @@ fn ortho_tensor_batch(mut x: Tensor, rmax: usize, ortho: MuonOrtho) -> Result<Te
         return Ok(x);
     }
     for (step, &(a, b, c)) in ortho.schedule().iter().enumerate() {
-        let am = x.matmul(&x.transpose(1, 2)?.contiguous()?)?;
+        let am = gram(&x)?;
         let (bm, inv_a) = if step == 0 && use_s4 {
             let (inv_a, ia2, ia4) = tensor_inv_alpha(&am, &norm, eps_s.as_ref(), 2)?;
             (am.mul(&ia2.mul_scalar(b)?)?.add(&am.matmul(&am)?.mul(&ia4.mul_scalar(c)?)?)?, Some(inv_a))

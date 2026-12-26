@@ -119,14 +119,17 @@ pub struct CheckpointMeta {
     pub best: BestState,
 }
 
-pub(crate) fn validate_ema_coverage(file: &FoloFile) -> Result<()> {
-    let model: BTreeSet<&str> = file.names(Namespace::Model).into_iter().collect();
-    let ema_names: BTreeSet<&str> = file
-        .names(Namespace::Ema)
+fn ema_model_names(file: &FoloFile) -> BTreeSet<&str> {
+    file.names(Namespace::Ema)
         .into_iter()
         .filter(|n| !n.starts_with("ema.__"))
         .map(|n| &n["ema.".len()..])
-        .collect();
+        .collect()
+}
+
+pub(crate) fn validate_ema_coverage(file: &FoloFile) -> Result<()> {
+    let model: BTreeSet<&str> = file.names(Namespace::Model).into_iter().collect();
+    let ema_names = ema_model_names(file);
     // ModelEma tracks every floating model tensor (parameters and floating buffers);
     // non-floating buffers (e.g. U32/I64 index buffers) stay in the model namespace only,
     // though legacy custom EmaState checkpoints that also snapshot non-floating model buffers
@@ -252,12 +255,7 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
         );
     }
 
-    let ema_names: BTreeSet<&str> = file
-        .names(Namespace::Ema)
-        .into_iter()
-        .filter(|n| !n.starts_with("ema.__"))
-        .map(|n| &n["ema.".len()..])
-        .collect();
+    let ema_names = ema_model_names(file);
     let ema = meta.extra().get("folo.ema").map(|s| parse_json::<EmaContract>("folo.ema", s)).transpose()?;
     if let Some(p) = ema.as_ref().and_then(|e| e.power) {
         p.validate().map_err(|e| Error::Metadata(format!("folo.ema: {e}")))?;
@@ -373,31 +371,39 @@ pub fn checkpoint_contents_any_with_extras(
     for t in &model {
         super::file::validate_model_tensor_name(&t.name)?;
     }
-    let adapter_tensors = adapters.map(Module::named_tensors).unwrap_or_default();
-    for t in &adapter_tensors {
-        ensure_err!(
-            Namespace::of(&t.name) == Namespace::DistillAdapter && super::file::valid_segments(&t.name),
-            Invalid,
-            "invalid distill_adapter tensor name `{}` (must start with `distill_adapter.`)",
-            t.name
-        );
-        ensure_err!(
-            t.kind == crate::TensorKind::Parameter && t.tensor.dtype() == DType::F32,
-            Invalid,
-            "distill_adapter tensor `{}` must be an F32 parameter",
-            t.name
-        );
-    }
-    let aux_tensors = aux_head.map(Module::named_tensors).unwrap_or_default();
-    for t in &aux_tensors {
-        ensure_err!(
-            Namespace::of(&t.name) == Namespace::AuxHead && super::file::valid_segments(&t.name),
-            Invalid,
-            "invalid aux_head tensor name `{}` (must start with `aux_head.`)",
-            t.name
-        );
-        ensure_err!(t.tensor.dtype() == DType::F32, Invalid, "aux_head tensor `{}` must be F32", t.name);
-    }
+    let validate_extra = |module: Option<&dyn Module>,
+                          ns: Namespace,
+                          label: &str,
+                          params_only: bool|
+     -> Result<Vec<crate::NamedTensor>> {
+        let tensors = module.map(Module::named_tensors).unwrap_or_default();
+        for t in &tensors {
+            ensure_err!(
+                Namespace::of(&t.name) == ns && super::file::valid_segments(&t.name),
+                Invalid,
+                "invalid {label} tensor name `{}` (must start with `{label}.`)",
+                t.name
+            );
+            if params_only {
+                ensure_err!(
+                    t.kind == crate::TensorKind::Parameter && t.tensor.dtype() == DType::F32,
+                    Invalid,
+                    "{label} tensor `{}` must be an F32 parameter",
+                    t.name
+                );
+            } else {
+                ensure_err!(
+                    t.tensor.dtype() == DType::F32,
+                    Invalid,
+                    "{label} tensor `{}` must be F32",
+                    t.name
+                );
+            }
+        }
+        Ok(tensors)
+    };
+    let adapter_tensors = validate_extra(adapters, Namespace::DistillAdapter, "distill_adapter", true)?;
+    let aux_tensors = validate_extra(aux_head, Namespace::AuxHead, "aux_head", false)?;
     let params: BTreeSet<&str> = model
         .iter()
         .chain(&adapter_tensors)
@@ -475,6 +481,14 @@ pub struct Resumed {
     pub report: LoadReport,
 }
 
+fn optim_state_keys(kind: OptimKind) -> &'static [&'static str] {
+    match kind {
+        OptimKind::Sgd => &["momentum_buffer"],
+        OptimKind::AdamW => &["exp_avg", "exp_avg_sq"],
+        OptimKind::MuSgd => &["momentum_buffer", "muon_buffer"],
+    }
+}
+
 impl FoloFile {
     /// Resume training for any task without class-list checking: strictly load model, restore optimizer,
     /// rebuild schedule, and restore EMA.
@@ -487,6 +501,84 @@ impl FoloFile {
         self.resume_inner(model, optimizer, ema, None)
     }
 
+    fn require_checkpoint(&self) -> Result<&CheckpointMeta> {
+        self.checkpoint().ok_or_else(|| Error::Load("not a checkpoint (folo.kind is `weights`)".into()))
+    }
+
+    fn check_ema_presence(&self, c: &CheckpointMeta, has_ema: bool) -> Result<()> {
+        match (has_ema, c.ema.is_some()) {
+            (true, false) => Err(Error::Load("the run has EMA but the checkpoint has none".into())),
+            (false, true) => Err(Error::Load("the checkpoint has EMA but the run has none".into())),
+            _ => Ok(()),
+        }
+    }
+
+    fn copy_named_tensor(&self, t: &crate::NamedTensor) -> Result<()> {
+        let src = self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?;
+        t.tensor.copy_from(&src)?;
+        Ok(())
+    }
+
+    fn extra_namespace_problems(&self, ns: Namespace, live: &[crate::NamedTensor]) -> Vec<String> {
+        let file_set: BTreeSet<&str> = self.names(ns).into_iter().collect();
+        let live_set: BTreeSet<&str> = live.iter().map(|t| t.name.as_str()).collect();
+        let shapes_match = live.iter().all(|t| {
+            self.info(&t.name)
+                .is_some_and(|i| i.shape == t.tensor.dims() && i.dtype.to_core() == Some(DType::F32))
+        });
+        if file_set == live_set && shapes_match {
+            return Vec::new();
+        }
+        let mut problems = Vec::new();
+        for n in live_set.difference(&file_set) {
+            problems.push(format!("missing `{n}`"));
+        }
+        for n in file_set.difference(&live_set) {
+            problems.push(format!("unexpected `{n}`"));
+        }
+        for t in live {
+            if let Some(i) = self.info(&t.name)
+                && i.shape != t.tensor.dims()
+            {
+                problems.push(format!(
+                    "`{}` has shape {:?} in the checkpoint, {:?} in the run",
+                    t.name,
+                    i.shape,
+                    t.tensor.dims()
+                ));
+            }
+        }
+        if problems.is_empty() {
+            problems.push("dtype mismatch".into());
+        }
+        problems
+    }
+
+    fn finish_resume(
+        &self,
+        c: &CheckpointMeta,
+        ema: Option<&mut dyn EmaState>,
+        report: LoadReport,
+    ) -> Result<Resumed> {
+        if let (Some(ema), Some(contract)) = (ema, c.ema) {
+            let t = self
+                .names(Namespace::Ema)
+                .into_iter()
+                .filter(|n| !n.starts_with("ema.__"))
+                .map(|f| Ok((f["ema.".len()..].to_string(), self.tensor(f)?)))
+                .collect::<Result<HashMap<_, _>>>()?;
+            ema.restore(&t, c.ema_updates.expect("validated with folo.ema"), contract)?;
+        }
+        Ok(Resumed {
+            schedule: LrSchedule::from_contract(c.sched.clone())?,
+            rng: c.rng.clone(),
+            epoch: c.epoch,
+            best: c.best,
+            train_config: c.train.clone(),
+            report,
+        })
+    }
+
     pub(super) fn resume_inner(
         &self,
         model: &dyn Module,
@@ -494,22 +586,12 @@ impl FoloFile {
         ema: Option<&mut dyn EmaState>,
         classes: Option<Vec<String>>,
     ) -> Result<Resumed> {
-        let c = self
-            .checkpoint()
-            .ok_or_else(|| Error::Load("not a checkpoint (folo.kind is `weights`)".into()))?;
-        match (&ema, c.ema) {
-            (Some(_), None) => return Err(Error::Load("the run has EMA but the checkpoint has none".into())),
-            (None, Some(_)) => return Err(Error::Load("the checkpoint has EMA but the run has none".into())),
-            _ => {}
-        }
+        let c = self.require_checkpoint()?;
+        self.check_ema_presence(c, ema.is_some())?;
         let report = self.load(model, &LoadOptions { classes, ..LoadOptions::strict(Purpose::Training) })?;
 
         optimizer.apply_contract(&c.optim)?;
-        let states: &[&str] = match optimizer.kind() {
-            OptimKind::Sgd => &["momentum_buffer"],
-            OptimKind::AdamW => &["exp_avg", "exp_avg_sq"],
-            OptimKind::MuSgd => &["momentum_buffer", "muon_buffer"],
-        };
+        let states = optim_state_keys(optimizer.kind());
         let mut state_names: BTreeSet<String> = optimizer
             .groups()
             .iter()
@@ -539,33 +621,7 @@ impl FoloFile {
         }
         ensure_err!(unexpected.is_empty(), Load, "unexpected optimizer state: {}", unexpected.join(", "));
         optimizer.load_state(c.optim.step, &state)?;
-
-        if let (Some(ema), Some(contract)) = (ema, c.ema) {
-            self.restore_ema(ema, c, contract)?;
-        }
-        Ok(Resumed {
-            schedule: LrSchedule::from_contract(c.sched.clone())?,
-            rng: c.rng.clone(),
-            epoch: c.epoch,
-            best: c.best,
-            train_config: c.train.clone(),
-            report,
-        })
-    }
-
-    fn restore_ema(
-        &self,
-        ema: &mut dyn EmaState,
-        c: &CheckpointMeta,
-        contract: crate::ema::EmaContract,
-    ) -> Result<()> {
-        let t = self
-            .names(Namespace::Ema)
-            .into_iter()
-            .filter(|n| !n.starts_with("ema.__"))
-            .map(|f| Ok((f["ema.".len()..].to_string(), self.tensor(f)?)))
-            .collect::<Result<HashMap<_, _>>>()?;
-        ema.restore(&t, c.ema_updates.expect("validated with folo.ema"), contract)
+        self.finish_resume(c, ema, report)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -579,103 +635,48 @@ impl FoloFile {
         classes: Option<Vec<String>>,
         allow_adapter_change: bool,
     ) -> Result<Resumed> {
-        let _ = self
-            .checkpoint()
-            .ok_or_else(|| Error::Load("not a checkpoint (folo.kind is `weights`)".into()))?;
-        let file_aux: BTreeSet<&str> = self.names(Namespace::AuxHead).into_iter().collect();
+        let c = self.require_checkpoint()?;
         let live_aux = aux_head.map(Module::named_tensors).unwrap_or_default();
-        let live_aux_names: BTreeSet<&str> = live_aux.iter().map(|t| t.name.as_str()).collect();
-        let aux_shapes_match = live_aux.iter().all(|t| {
-            self.info(&t.name)
-                .is_some_and(|i| i.shape == t.tensor.dims() && i.dtype.to_core() == Some(DType::F32))
-        });
-        if file_aux != live_aux_names || !aux_shapes_match {
-            let mut problems = Vec::new();
-            for n in live_aux_names.difference(&file_aux) {
-                problems.push(format!("missing `{n}`"));
-            }
-            for n in file_aux.difference(&live_aux_names) {
-                problems.push(format!("unexpected `{n}`"));
-            }
-            for t in &live_aux {
-                if let Some(i) = self.info(&t.name)
-                    && i.shape != t.tensor.dims()
-                {
-                    problems.push(format!(
-                        "`{}` has shape {:?} in the checkpoint, {:?} in the run",
-                        t.name,
-                        i.shape,
-                        t.tensor.dims()
-                    ));
-                }
-            }
-            return Err(Error::Load(format!("aux_head mismatch on resume: {}", problems.join("; "))));
-        }
+        let aux_problems = self.extra_namespace_problems(Namespace::AuxHead, &live_aux);
+        ensure_err!(
+            aux_problems.is_empty(),
+            Load,
+            "aux_head mismatch on resume: {}",
+            aux_problems.join("; ")
+        );
 
-        let file_adapters: BTreeSet<&str> = self.names(Namespace::DistillAdapter).into_iter().collect();
         let live_adapters = adapters.map(Module::named_tensors).unwrap_or_default();
-        let live_names: BTreeSet<&str> = live_adapters.iter().map(|t| t.name.as_str()).collect();
-        let shapes_match = live_adapters.iter().all(|t| {
-            self.info(&t.name)
-                .is_some_and(|i| i.shape == t.tensor.dims() && i.dtype.to_core() == Some(DType::F32))
-        });
-        if file_adapters == live_names && shapes_match {
+        let adapter_problems = self.extra_namespace_problems(Namespace::DistillAdapter, &live_adapters);
+        if adapter_problems.is_empty() {
             let resumed = self.resume_inner(model, optimizer, ema, classes)?;
             let _g = folo_core::no_grad();
             for t in live_adapters.iter().chain(&live_aux) {
-                let src = self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?;
-                t.tensor.copy_from(&src)?;
+                self.copy_named_tensor(t)?;
             }
             return Ok(resumed);
         }
-        if !allow_adapter_change {
-            let mut problems = Vec::new();
-            for n in live_names.difference(&file_adapters) {
-                problems.push(format!("missing `{n}`"));
-            }
-            for n in file_adapters.difference(&live_names) {
-                problems.push(format!("unexpected `{n}`"));
-            }
-            for t in &live_adapters {
-                if let Some(i) = self.info(&t.name)
-                    && i.shape != t.tensor.dims()
-                {
-                    problems.push(format!(
-                        "`{}` has shape {:?} in the checkpoint, {:?} in the run",
-                        t.name,
-                        i.shape,
-                        t.tensor.dims()
-                    ));
-                }
-            }
-            return Err(Error::Load(format!("distill_adapter mismatch on resume: {}", problems.join("; "))));
-        }
+        ensure_err!(
+            allow_adapter_change,
+            Load,
+            "distill_adapter mismatch on resume: {}",
+            adapter_problems.join("; ")
+        );
 
-        let c = self
-            .checkpoint()
-            .ok_or_else(|| Error::Load("not a checkpoint (folo.kind is `weights`)".into()))?;
-        match (&ema, c.ema) {
-            (Some(_), None) => return Err(Error::Load("the run has EMA but the checkpoint has none".into())),
-            (None, Some(_)) => return Err(Error::Load("the checkpoint has EMA but the run has none".into())),
-            _ => {}
-        }
+        self.check_ema_presence(c, ema.is_some())?;
         let report = self.load(model, &LoadOptions { classes, ..LoadOptions::strict(Purpose::Training) })?;
 
         let mut reused_adapters = BTreeSet::new();
         {
             let _g = folo_core::no_grad();
             for t in &live_aux {
-                let src = self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?;
-                t.tensor.copy_from(&src)?;
+                self.copy_named_tensor(t)?;
             }
             for t in &live_adapters {
                 if let Some(info) = self.info(&t.name)
                     && info.shape == t.tensor.dims()
                     && info.dtype.to_core() == Some(DType::F32)
                 {
-                    let src =
-                        self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?;
-                    t.tensor.copy_from(&src)?;
+                    self.copy_named_tensor(t)?;
                     reused_adapters.insert(t.name.as_str());
                 }
             }
@@ -712,9 +713,7 @@ impl FoloFile {
                 .collect();
             ensure_err!(ours == theirs, Load, "optimizer model parameter mismatch in group `{}`", g.name);
             gc.params = g.params.iter().map(|(n, _)| n.clone()).collect();
-            for (n, _) in &g.params {
-                live_param_set.insert(n.as_str());
-            }
+            live_param_set.extend(g.params.iter().map(|(n, _)| n.as_str()));
         }
         adapted_contract.muon_depthwise.retain(|n| live_param_set.contains(n.as_str()));
         adapted_contract.param_steps.retain(|n, _| {
@@ -730,11 +729,7 @@ impl FoloFile {
         }
         optimizer.apply_contract(&adapted_contract)?;
 
-        let states: &[&str] = match optimizer.kind() {
-            OptimKind::Sgd => &["momentum_buffer"],
-            OptimKind::AdamW => &["exp_avg", "exp_avg_sq"],
-            OptimKind::MuSgd => &["momentum_buffer", "muon_buffer"],
-        };
+        let states = optim_state_keys(optimizer.kind());
         let want_normuon = optimizer.kind() == OptimKind::MuSgd
             && adapted_contract.muon_norm.and_then(|m| m.config()).is_some();
         let mut state = HashMap::new();
@@ -742,54 +737,37 @@ impl FoloFile {
             for (pname, param) in &g.params {
                 let is_fresh_adapter = Namespace::of(pname) == Namespace::DistillAdapter
                     && !reused_adapters.contains(pname.as_str());
-                let load_or_zero = |key: String, shape: &[usize]| -> Result<Option<Tensor>> {
+                let mut insert_state = |key: String, shape: &[usize]| -> Result<()> {
                     let full = format!("optim.{key}");
-                    if !is_fresh_adapter {
-                        if self.info(&full).is_some() {
-                            return Ok(Some(self.tensor(&full)?));
-                        }
-                        return Ok(None);
+                    let val = if !is_fresh_adapter {
+                        self.info(&full).is_some().then(|| self.tensor(&full)).transpose()?
+                    } else if c.optim.step == 0 {
+                        None
+                    } else {
+                        Some(Tensor::zeros_with(shape, DType::F32, folo_core::Device::Cpu)?)
+                    };
+                    if let Some(t) = val {
+                        state.insert(key, t);
                     }
-                    if c.optim.step == 0 {
-                        return Ok(None);
-                    }
-                    Ok(Some(Tensor::zeros_with(shape, DType::F32, folo_core::Device::Cpu)?))
+                    Ok(())
                 };
                 for &s in states {
-                    if s == "muon_buffer" && !crate::optim::MuSgd::uses_muon(g, param) {
-                        continue;
-                    }
-                    if s == "momentum_buffer"
-                        && matches!(optimizer.kind(), OptimKind::Sgd | OptimKind::MuSgd)
-                        && g.base_momentum == 0.0
+                    if (s == "muon_buffer" && !crate::optim::MuSgd::uses_muon(g, param))
+                        || (s == "momentum_buffer"
+                            && matches!(optimizer.kind(), OptimKind::Sgd | OptimKind::MuSgd)
+                            && g.base_momentum == 0.0)
                     {
                         continue;
                     }
-                    let key = format!("{pname}.{s}");
-                    if let Some(t) = load_or_zero(key.clone(), param.dims())? {
-                        state.insert(key, t);
-                    }
+                    insert_state(format!("{pname}.{s}"), param.dims())?;
                 }
                 if want_normuon && crate::optim::MuSgd::uses_muon(g, param) {
-                    let key = format!("{pname}.normuon_v");
-                    if let Some(t) = load_or_zero(key.clone(), &[param.dims()[0]])? {
-                        state.insert(key, t);
-                    }
+                    insert_state(format!("{pname}.normuon_v"), &[param.dims()[0]])?;
                 }
             }
         }
         optimizer.load_state(c.optim.step, &state)?;
-        if let (Some(ema), Some(contract)) = (ema, c.ema) {
-            self.restore_ema(ema, c, contract)?;
-        }
-        Ok(Resumed {
-            schedule: LrSchedule::from_contract(c.sched.clone())?,
-            rng: c.rng.clone(),
-            epoch: c.epoch,
-            best: c.best,
-            train_config: c.train.clone(),
-            report,
-        })
+        self.finish_resume(c, ema, report)
     }
 }
 

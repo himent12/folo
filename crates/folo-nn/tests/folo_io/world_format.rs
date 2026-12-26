@@ -11,7 +11,7 @@ use folo_nn::*;
 use folo_test_support::TestDir;
 use serde::{Deserialize, Serialize};
 
-use crate::checkpoint::{Run, default_sched, snapshot, with_parts};
+use crate::checkpoint::{Run, build_opt, default_sched, snapshot, train_steps_shape, with_parts};
 use crate::{
     assert_max_diff, assert_snapshots_eq, bits, classes, meta, net, parse_independently, perturb, state_bits,
 };
@@ -44,12 +44,7 @@ fn world_net(hidden: usize, rng: &mut Rng) -> Sequential {
 fn new_world_run(kind: OptimKind, seed: u64) -> Run {
     let model = world_net(4, &mut Rng::seed(seed));
     let ema = ModelEma::new(world_net(4, &mut Rng::seed(seed + 100)), &model).unwrap();
-    let gs = StandardGroups::from_module(&model).into_groups(0.01, 0.9, 5e-4);
-    let opt: Box<dyn Optimizer> = match kind {
-        OptimKind::AdamW => Box::new(AdamW::new(gs).unwrap()),
-        OptimKind::MuSgd => Box::new(MuSgd::new(gs).unwrap()),
-        OptimKind::Sgd => Box::new(Sgd::new(gs).unwrap()),
-    };
+    let opt = build_opt(kind, &model, MuSgdWeights::default(), false);
     Run {
         acc: GradAccumulator::new(&model.parameters()),
         model,
@@ -61,17 +56,7 @@ fn new_world_run(kind: OptimKind, seed: u64) -> Run {
 }
 
 fn step_world(r: &mut Run, steps: usize) {
-    for _ in 0..steps {
-        let x = Tensor::randn([2, 3, 6, 6], 0.0, 1.0, r.rng.streams.get_mut("data").unwrap());
-        let loss = r.model.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
-        r.acc.add(&loss.backward().unwrap()).unwrap();
-        r.sched.apply(r.opt.as_mut());
-        r.acc.clip_grad_norm(10.0).unwrap();
-        r.opt.step(&r.acc).unwrap();
-        r.ema.update(&r.model).unwrap();
-        r.sched.advance();
-        r.acc.zero();
-    }
+    train_steps_shape(r, [2, 3, 6, 6], 1, steps);
 }
 
 #[test]

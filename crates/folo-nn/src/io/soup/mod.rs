@@ -151,24 +151,17 @@ fn check_metadata_compatible(
         path.display(),
         meta.fused()
     );
-    match (first, meta) {
+    ensure_err!(
+        first.arch() == meta.arch(),
+        Invalid,
+        "incompatible architectures: {} is `{}`, but {} is `{}`",
+        first_path.display(),
+        first.arch(),
+        path.display(),
+        meta.arch()
+    );
+    let configs_match = match (first, meta) {
         (FileMetadata::Detect(a), FileMetadata::Detect(b)) => {
-            ensure_err!(
-                a.arch == b.arch,
-                Invalid,
-                "incompatible architectures: {} is `{}`, but {} is `{}`",
-                first_path.display(),
-                a.arch,
-                path.display(),
-                b.arch
-            );
-            ensure_err!(
-                a.config == b.config,
-                Invalid,
-                "incompatible model configs between {} and {} (all folo.config fields must match)",
-                first_path.display(),
-                path.display()
-            );
             ensure_err!(
                 a.classes == b.classes,
                 Invalid,
@@ -178,27 +171,18 @@ fn check_metadata_compatible(
                 path.display(),
                 b.classes
             );
+            a.config == b.config
         }
-        (FileMetadata::Custom(a), FileMetadata::Custom(b)) => {
-            ensure_err!(
-                a.arch == b.arch,
-                Invalid,
-                "incompatible architectures: {} is `{}`, but {} is `{}`",
-                first_path.display(),
-                a.arch,
-                path.display(),
-                b.arch
-            );
-            ensure_err!(
-                a.config == b.config,
-                Invalid,
-                "incompatible model configs between {} and {} (all folo.config fields must match)",
-                first_path.display(),
-                path.display()
-            );
-        }
+        (FileMetadata::Custom(a), FileMetadata::Custom(b)) => a.config == b.config,
         _ => unreachable!("task equality checked above"),
-    }
+    };
+    ensure_err!(
+        configs_match,
+        Invalid,
+        "incompatible model configs between {} and {} (all folo.config fields must match)",
+        first_path.display(),
+        path.display()
+    );
     Ok(())
 }
 
@@ -242,45 +226,22 @@ fn combine_int_tensor(
     shape: &[usize],
     inputs: &[(&FoloFile, &str)],
 ) -> Result<Tensor> {
+    macro_rules! max_int {
+        ($init:expr, $n:literal, $from:expr) => {{
+            let mut acc = vec![$init; numel];
+            for &(file, fname) in inputs {
+                let (_, bytes) = file.raw_tensor_bytes(fname)?;
+                for (dst, &chunk) in acc.iter_mut().zip(bytes.as_chunks::<$n>().0) {
+                    *dst = (*dst).max($from(chunk));
+                }
+            }
+            Ok(Tensor::from_vec(acc, shape)?)
+        }};
+    }
     match kind {
-        TensorKindAvg::I64 => {
-            let mut acc = vec![i64::MIN; numel];
-            for &(file, fname) in inputs {
-                let (_, bytes) = file.raw_tensor_bytes(fname)?;
-                for (dst, &chunk) in acc.iter_mut().zip(bytes.as_chunks::<8>().0) {
-                    let v = i64::from_le_bytes(chunk);
-                    if v > *dst {
-                        *dst = v;
-                    }
-                }
-            }
-            Ok(Tensor::from_vec(acc, shape)?)
-        }
-        TensorKindAvg::U32 => {
-            let mut acc = vec![0u32; numel];
-            for &(file, fname) in inputs {
-                let (_, bytes) = file.raw_tensor_bytes(fname)?;
-                for (dst, &chunk) in acc.iter_mut().zip(bytes.as_chunks::<4>().0) {
-                    let v = u32::from_le_bytes(chunk);
-                    if v > *dst {
-                        *dst = v;
-                    }
-                }
-            }
-            Ok(Tensor::from_vec(acc, shape)?)
-        }
-        TensorKindAvg::U8 => {
-            let mut acc = vec![0u8; numel];
-            for &(file, fname) in inputs {
-                let (_, bytes) = file.raw_tensor_bytes(fname)?;
-                for (dst, &v) in acc.iter_mut().zip(bytes.iter()) {
-                    if v > *dst {
-                        *dst = v;
-                    }
-                }
-            }
-            Ok(Tensor::from_vec(acc, shape)?)
-        }
+        TensorKindAvg::I64 => max_int!(i64::MIN, 8, i64::from_le_bytes),
+        TensorKindAvg::U32 => max_int!(0u32, 4, u32::from_le_bytes),
+        TensorKindAvg::U8 => max_int!(0u8, 1, |[v]: [u8; 1]| v),
         TensorKindAvg::Float => unreachable!("float passed to combine_int_tensor"),
     }
 }
@@ -295,6 +256,23 @@ struct PreparedSoup {
     float_tensors: usize,
     non_float_tensors: usize,
     fused: bool,
+}
+
+impl PreparedSoup {
+    fn into_summary(self, output: PathBuf, tensors_written: usize, bytes: u64) -> SoupSummary {
+        SoupSummary {
+            output,
+            arch: self.arch,
+            task: self.task,
+            weights: self.weights,
+            sources: self.sources,
+            tensors_written,
+            float_tensors: self.float_tensors,
+            non_float_tensors: self.non_float_tensors,
+            fused: self.fused,
+            bytes,
+        }
+    }
 }
 
 struct ValidatedInputs {
@@ -575,19 +553,7 @@ pub fn soup_files(inputs: &[(PathBuf, f32)], output: &Path, opts: &SoupOptions) 
     }
     safetensors::write_file(output, Some(&prepared.meta_map), &prepared.tensors)?;
     let bytes = std::fs::metadata(output).map_err(|e| Error::io(output, e))?.len();
-
-    Ok(SoupSummary {
-        output: output.to_path_buf(),
-        arch: prepared.arch,
-        task: prepared.task,
-        weights: prepared.weights,
-        sources: prepared.sources,
-        tensors_written,
-        float_tensors: prepared.float_tensors,
-        non_float_tensors: prepared.non_float_tensors,
-        fused: prepared.fused,
-        bytes,
-    })
+    Ok(prepared.into_summary(output.to_path_buf(), tensors_written, bytes))
 }
 
 fn serialize_prepared_to_bytes(prepared: PreparedSoup) -> Result<(Vec<u8>, SoupSummary)> {
@@ -595,22 +561,7 @@ fn serialize_prepared_to_bytes(prepared: PreparedSoup) -> Result<(Vec<u8>, SoupS
     let mut bytes = Vec::new();
     safetensors::write(&mut bytes, Some(&prepared.meta_map), &prepared.tensors)?;
     let byte_len = bytes.len() as u64;
-
-    Ok((
-        bytes,
-        SoupSummary {
-            output: PathBuf::new(),
-            arch: prepared.arch,
-            task: prepared.task,
-            weights: prepared.weights,
-            sources: prepared.sources,
-            tensors_written,
-            float_tensors: prepared.float_tensors,
-            non_float_tensors: prepared.non_float_tensors,
-            fused: prepared.fused,
-            bytes: byte_len,
-        },
-    ))
+    Ok((bytes, prepared.into_summary(PathBuf::new(), tensors_written, byte_len)))
 }
 
 /// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files into an in-memory

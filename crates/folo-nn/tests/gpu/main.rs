@@ -9,13 +9,13 @@ use folo_core::{DType, Device, Error as CoreError, Grads, Tensor, no_grad};
 use folo_nn::optim::*;
 use folo_nn::*;
 
-fn gpu() -> Option<Device> {
-    let ctx = folo_gpu::GpuContext::shared().ok()?;
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        return None;
-    }
-    folo_gpu::init().ok()
-}
+#[path = "../common/mod.rs"]
+mod common;
+
+pub(crate) use common::{
+    assert_bits_eq, close_or_nan_tol, close_tol as close, f32s, gpu, gpu_zeros, paired_grads, randomize_bn,
+    to_dev, to_gpu_leaf,
+};
 
 macro_rules! gpu {
     () => {
@@ -28,47 +28,6 @@ macro_rules! gpu {
 
 mod muon;
 mod optim;
-
-pub(crate) fn f32s(t: &Tensor) -> Vec<f32> {
-    t.to_vec::<f32>().unwrap()
-}
-
-pub(crate) fn bits(t: &Tensor) -> Vec<u32> {
-    f32s(t).into_iter().map(f32::to_bits).collect()
-}
-
-pub(crate) fn to_dev(t: &Tensor, dev: Device) -> Tensor {
-    t.to_device(dev).unwrap()
-}
-
-pub(crate) fn to_gpu_leaf(t: &Tensor, dev: Device) -> Tensor {
-    t.detach().to_device(dev).unwrap().requires_grad_()
-}
-
-pub(crate) fn gpu_zeros(shape: &[usize], dev: Device) -> Tensor {
-    Tensor::zeros_with(shape, DType::F32, dev).unwrap()
-}
-
-pub(crate) fn randomize_bn(bn: &BatchNorm2d, c: usize, rng: &mut Rng) {
-    let _g = no_grad();
-    bn.weight.copy_from(&Tensor::rand_uniform([c], 0.5, 1.5, rng)).unwrap();
-    bn.bias.copy_from(&Tensor::rand_uniform([c], -0.5, 0.5, rng)).unwrap();
-    bn.running_mean.copy_from(&Tensor::rand_uniform([c], -0.3, 0.3, rng)).unwrap();
-    bn.running_var.copy_from(&Tensor::rand_uniform([c], 0.2, 2.0, rng)).unwrap();
-}
-
-#[track_caller]
-pub(crate) fn assert_bits_eq(got: &Tensor, want: &Tensor, what: &str) {
-    assert_eq!((got.dims(), bits(got)), (want.dims(), bits(want)), "{what}");
-}
-
-#[track_caller]
-pub(crate) fn close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, what: &str) {
-    assert_eq!(got.dims(), want.dims(), "{what}: shape");
-    for (i, (&a, &b)) in f32s(got).iter().zip(&f32s(want)).enumerate() {
-        assert!((a - b).abs() <= atol + rtol * b.abs(), "{what}[{i}]: got {a}, want {b}");
-    }
-}
 
 #[track_caller]
 pub(crate) fn close_named(
@@ -84,23 +43,6 @@ pub(crate) fn close_named(
         assert_eq!(g.tensor.device(), dev, "{what} {}", c.name);
         close(&g.tensor, &c.tensor, atol, rtol, &format!("{what} {}", c.name));
     }
-}
-
-pub(crate) fn paired_grads(
-    cpu_ps: &[Tensor],
-    gpu_ps: &[Tensor],
-    dev: Device,
-    mut mk: impl FnMut(usize, &Tensor) -> Option<Tensor>,
-) -> (Grads, Grads) {
-    assert_eq!(cpu_ps.len(), gpu_ps.len());
-    let (mut gc, mut gg) = (Grads::default(), Grads::default());
-    for (i, (pc, pg)) in cpu_ps.iter().zip(gpu_ps).enumerate() {
-        if let Some(g) = mk(i, pc) {
-            gg.insert(pg, to_dev(&g, dev));
-            gc.insert(pc, g);
-        }
-    }
-    (gc, gg)
 }
 
 pub(crate) fn assert_all_kernels_registered() {
@@ -361,31 +303,26 @@ fn fused_batch_norm_and_conv_bn_act_parity() {
     .unwrap();
     let (g1k, b1k) =
         (Tensor::from_slice(&[1.3f32], [1]).unwrap(), Tensor::from_slice(&[-0.2f32], [1]).unwrap());
-    let (x1c, g1c, b1c) =
-        (x1k.detach().requires_grad_(), g1k.detach().requires_grad_(), b1k.detach().requires_grad_());
-    let y1c =
-        BatchNorm2d::from_tensors(g1c.clone(), b1c.clone(), Tensor::zeros([1]), Tensor::ones([1]), 1e-3, 0.1)
-            .unwrap()
-            .forward_act(&x1c, Activation::Silu)
-            .unwrap();
-    let g1_ref = y1c.mul(&wh).unwrap().sum_all().unwrap().backward().unwrap();
-    let (x1g, g1g, b1g) = (to_gpu_leaf(&x1k, dev), to_gpu_leaf(&g1k, dev), to_gpu_leaf(&b1k, dev));
-    let y1g = BatchNorm2d::from_tensors(
-        g1g.clone(),
-        b1g.clone(),
-        gpu_zeros(&[1], dev),
-        to_dev(&Tensor::ones([1]), dev),
-        1e-3,
-        0.1,
-    )
-    .unwrap()
-    .forward_act(&x1g, Activation::Silu)
-    .unwrap();
-    let g1_got = y1g.mul(&to_dev(&wh, dev)).unwrap().sum_all().unwrap().backward().unwrap();
-    close(&y1g, &y1c, 1e-4, 1e-4, "1000 silu y");
-    close(g1_got.get(&x1g).unwrap(), g1_ref.get(&x1c).unwrap(), 1e-4, 1e-4, "1000 silu dx");
-    close(g1_got.get(&g1g).unwrap(), g1_ref.get(&g1c).unwrap(), 1e-4, 1e-4, "1000 silu dg");
-    close(g1_got.get(&b1g).unwrap(), g1_ref.get(&b1c).unwrap(), 1e-4, 1e-4, "1000 silu db");
+    let run_1k = |d: Device| {
+        let (x, g, b) = (to_gpu_leaf(&x1k, d), to_gpu_leaf(&g1k, d), to_gpu_leaf(&b1k, d));
+        let y = BatchNorm2d::from_tensors(
+            g.clone(),
+            b.clone(),
+            gpu_zeros(&[1], d),
+            to_dev(&Tensor::ones([1]), d),
+            1e-3,
+            0.1,
+        )
+        .unwrap()
+        .forward_act(&x, Activation::Silu)
+        .unwrap();
+        let gr = y.mul(&to_dev(&wh, d)).unwrap().sum_all().unwrap().backward().unwrap();
+        (y, gr.get(&x).unwrap().clone(), gr.get(&g).unwrap().clone(), gr.get(&b).unwrap().clone())
+    };
+    let ((yc, dxc, dgc, dbc), (yg, dxg, dgg, dbg)) = (run_1k(Device::Cpu), run_1k(dev));
+    for (got, want, tag) in [(&yg, &yc, "y"), (&dxg, &dxc, "dx"), (&dgg, &dgc, "dg"), (&dbg, &dbc, "db")] {
+        close(got, want, 1e-4, 1e-4, &format!("1000 silu {tag}"));
+    }
 
     let inputs = [
         Tensor::randn([2, 3, 5, 4], 0.3, 1.5, rng),

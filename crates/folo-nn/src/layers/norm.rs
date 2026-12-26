@@ -19,12 +19,21 @@ fn validate_eps(op: &str, eps: f64) -> Result<()> {
     Ok(())
 }
 
-fn validate_param_1d(op: &str, name: &str, t: &Tensor, len: usize) -> Result<()> {
-    if !t.dtype().is_float() {
-        return Err(Error::Invalid(format!("{op}: {name} must be floating-point, got {}", t.dtype())));
+fn validate_opt_1d(op: &str, name: &str, t: &Option<Tensor>, len: usize) -> Result<()> {
+    if let Some(t) = t {
+        if !t.dtype().is_float() {
+            return Err(Error::Invalid(format!("{op}: {name} must be floating-point, got {}", t.dtype())));
+        }
+        if t.dims() != [len] {
+            return Err(Error::Invalid(format!("{op}: {name} shape {:?} does not match [{len}]", t.dims())));
+        }
     }
-    if t.dims() != [len] {
-        return Err(Error::Invalid(format!("{op}: {name} shape {:?} does not match [{len}]", t.dims())));
+    Ok(())
+}
+
+fn validate_positive_dim(op: &str, dim: usize) -> Result<()> {
+    if dim == 0 {
+        return Err(Error::Invalid(format!("{op}: dim must be > 0")));
     }
     Ok(())
 }
@@ -103,6 +112,65 @@ fn visit_affine(
     }
 }
 
+macro_rules! impl_norm_common {
+    ($ty:ident, $op:literal, $dim_field:ident, bias) => {
+        impl $ty {
+            /// Set the numerical stability epsilon (`eps >= 0` and finite).
+            pub fn eps(mut self, eps: f64) -> Result<Self> {
+                validate_eps($op, eps)?;
+                self.eps = eps;
+                Ok(self)
+            }
+            /// Enable or disable learnable `weight` and `bias`.
+            pub fn affine(mut self, on: bool) -> Self {
+                set_affine(&mut self.weight, Some(&mut self.bias), self.$dim_field, on);
+                self
+            }
+            /// Configured epsilon.
+            pub fn epsilon(&self) -> f64 {
+                self.eps
+            }
+            /// True if learnable affine parameters are present.
+            pub fn is_affine(&self) -> bool {
+                self.weight.is_some() || self.bias.is_some()
+            }
+        }
+        impl Module for $ty {
+            fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+                visit_affine(self.weight.as_ref(), self.bias.as_ref(), f);
+            }
+        }
+    };
+    ($ty:ident, $op:literal, $dim_field:ident, weight_only) => {
+        impl $ty {
+            /// Set the numerical stability epsilon (`eps >= 0` and finite).
+            pub fn eps(mut self, eps: f64) -> Result<Self> {
+                validate_eps($op, eps)?;
+                self.eps = eps;
+                Ok(self)
+            }
+            /// Enable or disable the learnable `weight` parameter.
+            pub fn affine(mut self, on: bool) -> Self {
+                set_affine(&mut self.weight, None, self.$dim_field, on);
+                self
+            }
+            /// Configured epsilon.
+            pub fn epsilon(&self) -> f64 {
+                self.eps
+            }
+            /// True if a learnable scale parameter is present.
+            pub fn is_affine(&self) -> bool {
+                self.weight.is_some()
+            }
+        }
+        impl Module for $ty {
+            fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+                visit_affine(self.weight.as_ref(), None, f);
+            }
+        }
+    };
+}
+
 /// Group normalisation over `NCHW` tensors (`[N, C, H, W]`).
 ///
 /// Tensor names (when affine): `weight`, `bias`.
@@ -115,6 +183,8 @@ pub struct GroupNorm {
     num_channels: usize,
     eps: f64,
 }
+
+impl_norm_common!(GroupNorm, "GroupNorm", num_channels, bias);
 
 impl GroupNorm {
     /// `GroupNorm(num_groups, num_channels)` with `eps = 1e-5` and `affine = true`.
@@ -129,19 +199,6 @@ impl GroupNorm {
         })
     }
 
-    /// Set the numerical stability epsilon (`eps >= 0` and finite).
-    pub fn eps(mut self, eps: f64) -> Result<Self> {
-        validate_eps("GroupNorm", eps)?;
-        self.eps = eps;
-        Ok(self)
-    }
-
-    /// Enable or disable learnable per-channel `weight` and `bias`.
-    pub fn affine(mut self, on: bool) -> Self {
-        set_affine(&mut self.weight, Some(&mut self.bias), self.num_channels, on);
-        self
-    }
-
     /// Construct from existing optional `[num_channels]` affine tensors.
     pub fn from_tensors(
         num_groups: usize,
@@ -152,12 +209,8 @@ impl GroupNorm {
     ) -> Result<Self> {
         validate_group_dims(num_groups, num_channels)?;
         validate_eps("GroupNorm", eps)?;
-        if let Some(w) = &weight {
-            validate_param_1d("GroupNorm", "weight", w, num_channels)?;
-        }
-        if let Some(b) = &bias {
-            validate_param_1d("GroupNorm", "bias", b, num_channels)?;
-        }
+        validate_opt_1d("GroupNorm", "weight", &weight, num_channels)?;
+        validate_opt_1d("GroupNorm", "bias", &bias, num_channels)?;
         Ok(Self { weight, bias, num_groups, num_channels, eps })
     }
 
@@ -169,16 +222,6 @@ impl GroupNorm {
     /// Expected channel count `C`.
     pub fn num_channels(&self) -> usize {
         self.num_channels
-    }
-
-    /// Configured epsilon.
-    pub fn epsilon(&self) -> f64 {
-        self.eps
-    }
-
-    /// True if learnable affine parameters are present.
-    pub fn is_affine(&self) -> bool {
-        self.weight.is_some() || self.bias.is_some()
     }
 
     /// Run GroupNorm followed by fused activation (`None`, `Gelu`, or `Silu`).
@@ -209,12 +252,6 @@ impl GroupNorm {
     }
 }
 
-impl Module for GroupNorm {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        visit_affine(self.weight.as_ref(), self.bias.as_ref(), f);
-    }
-}
-
 impl Forward for GroupNorm {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         validate_nchw(x, self.num_channels)?;
@@ -234,12 +271,12 @@ pub struct LayerNorm {
     eps: f64,
 }
 
+impl_norm_common!(LayerNorm, "LayerNorm", dim, bias);
+
 impl LayerNorm {
     /// `LayerNorm(dim)` with `eps = 1e-5` and `affine = true`.
     pub fn new(dim: usize) -> Result<Self> {
-        if dim == 0 {
-            return Err(Error::Invalid("LayerNorm: dim must be > 0".into()));
-        }
+        validate_positive_dim("LayerNorm", dim)?;
         Ok(Self {
             weight: Some(Tensor::ones([dim]).requires_grad_()),
             bias: Some(Tensor::zeros([dim]).requires_grad_()),
@@ -248,47 +285,18 @@ impl LayerNorm {
         })
     }
 
-    /// Set the numerical stability epsilon (`eps >= 0` and finite).
-    pub fn eps(mut self, eps: f64) -> Result<Self> {
-        validate_eps("LayerNorm", eps)?;
-        self.eps = eps;
-        Ok(self)
-    }
-
-    /// Enable or disable learnable `weight` and `bias`.
-    pub fn affine(mut self, on: bool) -> Self {
-        set_affine(&mut self.weight, Some(&mut self.bias), self.dim, on);
-        self
-    }
-
     /// Construct from existing optional `[dim]` affine tensors.
     pub fn from_tensors(dim: usize, weight: Option<Tensor>, bias: Option<Tensor>, eps: f64) -> Result<Self> {
-        if dim == 0 {
-            return Err(Error::Invalid("LayerNorm: dim must be > 0".into()));
-        }
+        validate_positive_dim("LayerNorm", dim)?;
         validate_eps("LayerNorm", eps)?;
-        if let Some(w) = &weight {
-            validate_param_1d("LayerNorm", "weight", w, dim)?;
-        }
-        if let Some(b) = &bias {
-            validate_param_1d("LayerNorm", "bias", b, dim)?;
-        }
+        validate_opt_1d("LayerNorm", "weight", &weight, dim)?;
+        validate_opt_1d("LayerNorm", "bias", &bias, dim)?;
         Ok(Self { weight, bias, dim, eps })
     }
 
     /// Normalised feature dimension.
     pub fn dim(&self) -> usize {
         self.dim
-    }
-
-    /// Configured epsilon.
-    pub fn epsilon(&self) -> f64 {
-        self.eps
-    }
-
-    /// True if learnable affine parameters are present.
-    pub fn is_affine(&self) -> bool {
-        self.weight.is_some() || self.bias.is_some()
     }
 
     /// Run LayerNorm followed by fused per-batch AdaLN modulation `(1 + scale) * y + shift` over
@@ -311,12 +319,6 @@ impl LayerNorm {
     }
 }
 
-impl Module for LayerNorm {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        visit_affine(self.weight.as_ref(), self.bias.as_ref(), f);
-    }
-}
-
 impl Forward for LayerNorm {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         validate_last_dim("LayerNorm", x, self.dim, 1)?;
@@ -334,59 +336,26 @@ pub struct RmsNorm {
     eps: f64,
 }
 
+impl_norm_common!(RmsNorm, "RmsNorm", dim, weight_only);
+
 impl RmsNorm {
     /// `RmsNorm(dim)` with `eps = 1e-6` and `affine = true`.
     pub fn new(dim: usize) -> Result<Self> {
-        if dim == 0 {
-            return Err(Error::Invalid("RmsNorm: dim must be > 0".into()));
-        }
+        validate_positive_dim("RmsNorm", dim)?;
         Ok(Self { weight: Some(Tensor::ones([dim]).requires_grad_()), dim, eps: RMS_NORM_EPS })
-    }
-
-    /// Set the numerical stability epsilon (`eps >= 0` and finite).
-    pub fn eps(mut self, eps: f64) -> Result<Self> {
-        validate_eps("RmsNorm", eps)?;
-        self.eps = eps;
-        Ok(self)
-    }
-
-    /// Enable or disable the learnable `weight` parameter.
-    pub fn affine(mut self, on: bool) -> Self {
-        set_affine(&mut self.weight, None, self.dim, on);
-        self
     }
 
     /// Construct from an existing optional `[dim]` scale tensor.
     pub fn from_tensors(dim: usize, weight: Option<Tensor>, eps: f64) -> Result<Self> {
-        if dim == 0 {
-            return Err(Error::Invalid("RmsNorm: dim must be > 0".into()));
-        }
+        validate_positive_dim("RmsNorm", dim)?;
         validate_eps("RmsNorm", eps)?;
-        if let Some(w) = &weight {
-            validate_param_1d("RmsNorm", "weight", w, dim)?;
-        }
+        validate_opt_1d("RmsNorm", "weight", &weight, dim)?;
         Ok(Self { weight, dim, eps })
     }
 
     /// Normalised feature dimension.
     pub fn dim(&self) -> usize {
         self.dim
-    }
-
-    /// Configured epsilon.
-    pub fn epsilon(&self) -> f64 {
-        self.eps
-    }
-
-    /// True if a learnable scale parameter is present.
-    pub fn is_affine(&self) -> bool {
-        self.weight.is_some()
-    }
-}
-
-impl Module for RmsNorm {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        visit_affine(self.weight.as_ref(), None, f);
     }
 }
 
