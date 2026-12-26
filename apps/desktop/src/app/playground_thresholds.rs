@@ -238,10 +238,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) {
         match res {
-            Ok((json, summary)) => {
-                cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(json));
-                self.toast(Tone::Success, ok_title, Some(summary.into()), cx);
-            }
+            Ok((json, summary)) => self.copy_toast(json, Tone::Success, ok_title, Some(summary.into()), cx),
             Err(e) => self.toast(Tone::Danger, err_title, Some(e.to_string().into()), cx),
         }
     }

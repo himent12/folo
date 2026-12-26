@@ -1,13 +1,13 @@
 //! The Labeling job detail screen (`Route::LabelJob(id)`): header, inline forms, image review
 //! workspace, and agent runner / logs rail.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window};
+use crate::screens::kit::prelude::*;
 
-use super::{empty_panel, hstack, hwrap, job_status, row, sm, unlabeled_count, vstack, w_fix};
+use super::{job_status, row, unlabeled_count};
 use crate::api::LabelImageStatus;
 use crate::app::{FoloApp, Route};
 use crate::controls::Btn;
-use crate::screens::{detail_header, loading_rows, page_header};
+use crate::screens::{detail_header, page_header};
 use crate::theme::{theme, ty};
 use crate::ui::*;
 
@@ -26,15 +26,17 @@ impl FoloApp {
         }
         let Some(jobs) = self.label.jobs.ready() else {
             let header = page_header(&t, "Labeling job", "Loading…", vec![]);
-            let body = panel(&t).child(loading_rows(&t, "label-job", 4)).into_any_element();
-            return self.page_frame(&t, header, body, cx);
+            return self.page_frame(&t, header, loading_panel(&t, "label-job", 4), cx);
         };
         let Some(job) = jobs.iter().find(|j| j.id == id).cloned() else {
             let back = self
                 .kit(window, cx)
-                .sec("label-not-found-back", "All labeling jobs", "icons/arrow-left.svg", |this, w, cx| {
-                    this.navigate(Route::LabelJobs, w, cx)
-                })
+                .nav_sec(
+                    "label-not-found-back",
+                    "All labeling jobs",
+                    "icons/arrow-left.svg",
+                    Route::LabelJobs,
+                )
                 .into_any_element();
             let header = page_header(&t, "Labeling job", "Not found", vec![back]);
             let body = empty_panel(
@@ -108,14 +110,10 @@ impl FoloApp {
         };
         let mut ui = self.kit(window, cx);
         let jid_edit = job.id.clone();
-        let edit_btn = ui.opt(
-            "label-edit",
-            "Edit job",
-            Btn::Secondary,
-            "icons/pencil.svg",
-            edit_why,
-            move |this, w, cx| this.edit_label_job(&jid_edit, w, cx),
-        );
+        let edit_btn =
+            ui.opt_sec("label-edit", "Edit job", "icons/pencil.svg", edit_why, move |this, w, cx| {
+                this.edit_label_job(&jid_edit, w, cx)
+            });
         let made_link = made_ds.map(|(target, label)| {
             ui.sec("label-open-ds", label, "icons/database.svg", move |this, w, cx| {
                 this.navigate(Route::Dataset(target.clone()), w, cx)

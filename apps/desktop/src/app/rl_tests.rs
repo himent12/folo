@@ -222,8 +222,7 @@ struct CountingRlBackend {
     metrics_fetches: AtomicUsize,
     last_amp: std::sync::Mutex<Option<bool>>,
     metrics_override: std::sync::Mutex<Option<RlRunMetrics>>,
-    metrics_entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    metrics_gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    metrics_gate: std::sync::Mutex<Option<Arc<crate::app::test_helpers::CallGate>>>,
     next_events: std::sync::Mutex<Option<RlSubscription>>,
 }
 
@@ -235,11 +234,10 @@ impl CountingRlBackend {
             policies_fetches: AtomicUsize::new(0),
             base_models_fetches: AtomicUsize::new(0),
             metrics_fetches: AtomicUsize::new(0),
-            last_amp: std::sync::Mutex::new(None),
-            metrics_override: std::sync::Mutex::new(None),
-            metrics_entered: std::sync::Mutex::new(None),
-            metrics_gate: std::sync::Mutex::new(None),
-            next_events: std::sync::Mutex::new(None),
+            last_amp: Default::default(),
+            metrics_override: Default::default(),
+            metrics_gate: Default::default(),
+            next_events: Default::default(),
         })
     }
 
@@ -252,17 +250,7 @@ impl CountingRlBackend {
 }
 
 impl Backend for CountingRlBackend {
-    delegate_backend_core! {
-        fn health(&self) -> ApiResult<Health>;
-        fn system(&self) -> ApiResult<SystemResponse>;
-        fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult>;
-        fn rl_agents(&self) -> ApiResult<Vec<LabelAgent>>;
-        fn rl_envs(&self) -> ApiResult<Vec<RlEnv>>;
-        fn rl_env_preview(&self, id: &str, seed: u64) -> ApiResult<Vec<u8>>;
-        fn rl_run(&self, id: &str) -> ApiResult<RlRun>;
-        fn stop_rl_run(&self, id: &str) -> ApiResult<RlRun>;
-        fn delete_rl_run(&self, id: &str) -> ApiResult<()>;
-    }
+    delegate_backend_core!(@health @system @export @rl);
 
     fn rl_base_models(&self) -> ApiResult<Vec<RlBaseModel>> {
         self.base_models_fetches.fetch_add(1, Ordering::SeqCst);
@@ -280,13 +268,7 @@ impl Backend for CountingRlBackend {
 
     fn rl_run_metrics(&self, id: &str) -> ApiResult<RlRunMetrics> {
         self.metrics_fetches.fetch_add(1, Ordering::SeqCst);
-        if let Some(tx) = self.metrics_entered.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-        let gate = self.metrics_gate.lock().unwrap().take();
-        if let Some(rx) = gate {
-            let _ = rx.recv();
-        }
+        crate::app::test_helpers::CallGate::pause_slot(&self.metrics_gate);
         if let Some(ov) = self.metrics_override.lock().unwrap().clone() {
             return Ok(ov);
         }
@@ -317,6 +299,18 @@ fn start_frozen_run(h: &mut AppHarness) -> String {
     h.read(|app| app.rl.active_run_id.clone().expect("active run"))
 }
 
+fn make_rl_iter(iteration: u32, total_iterations: u32, mean_return: f32) -> RlRunIteration {
+    RlRunIteration {
+        iteration,
+        total_iterations,
+        actor_loss: 0.2,
+        critic_loss: 0.3,
+        entropy: 0.8,
+        mean_return,
+        elapsed_s: f64::from(iteration),
+    }
+}
+
 #[test]
 fn rl_terminal_status_event_closes_stream_deduplicates_iterations_and_refreshes() {
     let (api, mut h) = open_counted_rl();
@@ -326,19 +320,10 @@ fn rl_terminal_status_event_closes_stream_deduplicates_iterations_and_refreshes(
 
     let (tx, rx) = channel();
     let (sub, _cancel) = EventStream::new(rx);
-    let make_iter = |it: u32, ret: f32| RlRunIteration {
-        iteration: it,
-        total_iterations: 4,
-        actor_loss: 0.2,
-        critic_loss: 0.3,
-        entropy: 0.8,
-        mean_return: ret,
-        elapsed_s: f64::from(it),
-    };
-    tx.send(RlEvent::Iteration(make_iter(1, 5.0))).unwrap();
-    tx.send(RlEvent::Iteration(make_iter(2, 8.0))).unwrap();
+    tx.send(RlEvent::Iteration(make_rl_iter(1, 4, 5.0))).unwrap();
+    tx.send(RlEvent::Iteration(make_rl_iter(2, 4, 8.0))).unwrap();
     // Reconnect/resync replay of iteration 1 (duplicate, out of order) must not duplicate or regress.
-    tx.send(RlEvent::Iteration(make_iter(1, 5.5))).unwrap();
+    tx.send(RlEvent::Iteration(make_rl_iter(1, 4, 5.5))).unwrap();
     // Terminal Status event must transition run, close subscription, and trigger completion refreshes.
     tx.send(RlEvent::Status(StatusEvent::new(RunStatus::Completed, None))).unwrap();
 
@@ -399,20 +384,11 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
     let (api, mut h) = open_counted_rl();
 
     let run_id = start_frozen_run(&mut h);
-    let make_iter = |it: u32, ret: f32| RlRunIteration {
-        iteration: it,
-        total_iterations: 6,
-        actor_loss: 0.25,
-        critic_loss: 0.35,
-        entropy: 0.85,
-        mean_return: ret,
-        elapsed_s: f64::from(it),
-    };
 
     // Initial live stream delivers iteration 1, then disconnects mid-run without a terminal event.
     let (tx1, rx1) = channel();
     let (sub1, _cancel1) = EventStream::new(rx1);
-    tx1.send(RlEvent::Iteration(make_iter(1, 4.0))).unwrap();
+    tx1.send(RlEvent::Iteration(make_rl_iter(1, 6, 4.0))).unwrap();
     h.act(|app, cx| {
         app.rl.events = Some((run_id.clone(), sub1));
         assert!(app.rl_pump(1, cx));
@@ -423,7 +399,7 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
     drop(tx1);
     *api.metrics_override.lock().unwrap() = Some(RlRunMetrics {
         run_id: run_id.clone(),
-        iterations: vec![make_iter(1, 4.0), make_iter(2, 7.5)],
+        iterations: vec![make_rl_iter(1, 6, 4.0), make_rl_iter(2, 6, 7.5)],
         env_scores: Vec::new(),
     });
     api.reset_counts();
@@ -446,13 +422,10 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
     *api.next_events.lock().unwrap() = Some(sub2);
     *api.metrics_override.lock().unwrap() = Some(RlRunMetrics {
         run_id: run_id.clone(),
-        iterations: vec![make_iter(1, 4.0), make_iter(2, 7.5), make_iter(3, 10.0)],
+        iterations: vec![make_rl_iter(1, 6, 4.0), make_rl_iter(2, 6, 7.5), make_rl_iter(3, 6, 10.0)],
         env_scores: Vec::new(),
     });
-    let (entered_tx, entered_rx) = channel();
-    *api.metrics_entered.lock().unwrap() = Some(entered_tx);
-    let (gate_tx, gate_rx) = channel();
-    *api.metrics_gate.lock().unwrap() = Some(gate_rx);
+    let (entered_rx, gate_tx) = crate::app::test_helpers::CallGate::arm(&api.metrics_gate);
 
     h.upd_cx(|app, cx| {
         app.frozen = false;
@@ -468,7 +441,7 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
     assert_eq!(api.runs_fetches.load(Ordering::SeqCst), 1, "reconnect must refresh rl_runs");
 
     // While the reconnect metrics fetch is still in flight, deliver newer live iteration 4.
-    tx2.send(RlEvent::Iteration(make_iter(4, 13.5))).unwrap();
+    tx2.send(RlEvent::Iteration(make_rl_iter(4, 6, 13.5))).unwrap();
     h.upd_cx(|app, cx| {
         assert!(app.rl.events.is_some(), "reconnected SSE stream must be attached");
         assert!(app.rl_pump(21, cx));

@@ -1,10 +1,8 @@
 //! The image inspector over a dataset grid: image with labels (and run predictions),
 //! zoom/pan, box/label toggles, click-to-zoom labels, Playground handoff, and stepping.
 
-use folo_ui::{
-    AnyElement, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
-    Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{Bounds, KeyDownEvent};
 
 use crate::app::{FoloApp, SampleView, act};
 use crate::store::ImgKind;
@@ -13,7 +11,7 @@ use crate::ui::*;
 use crate::viz::{DrawBox, Fit};
 
 use super::inspector_ui::interrupt_stage_drag;
-use super::{fill_layer, hstack, overlay_panel};
+use super::{fill_layer, overlay_panel};
 
 /// Computes `(zoom, pan)` to center and frame `box_xyxy` inside `bounds` (~45% fit, clamped `1.5×..=8×`).
 pub fn focus_box_transform(
@@ -355,7 +353,7 @@ impl FoloApp {
                         .child(icon("icons/circle-alert.svg", 16., t.warning_text))
                         .child(text(ty::MD, t.text_primary).child("Couldn't open this image")),
                 )
-                .child(text(ty::SM, t.text_secondary).whitespace_normal().child(msg))
+                .child(sm_wrap(t.text_secondary, msg))
                 .child(div().flex().justify_end().gap(px(8.)).pair(close, retry));
             return Some(
                 self.inspector_waiting_root(cx)

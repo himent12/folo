@@ -3,14 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window};
+use crate::screens::kit::prelude::*;
 
+use super::UNDERREPRESENTED_BOXES;
 use super::balance::{BalanceSeverity, ClassBalanceSummary};
 use super::health::{Severity, health_checks};
-use super::{UNDERREPRESENTED_BOXES, hwrap, tip0, xs};
 use crate::api::{Dataset, DatasetStats, IssueCounts, Label, SplitsExt};
-use crate::app::{FoloApp, act, export_default_dir, picked_save};
-use crate::screens::playground::write_export_bytes;
+use crate::app::FoloApp;
+use crate::screens::kit::slugify;
 use crate::theme::theme;
 use crate::ui::*;
 
@@ -68,18 +68,7 @@ pub fn sorted_class_distribution(ds: &Dataset, s: &DatasetStats) -> Vec<DatasetC
 /// Suggested filename for a dataset health report (`<slug>-health-report.csv` / `.json`).
 pub fn dataset_report_filename(ds: &Dataset, ext: &str) -> String {
     let raw = if ds.name.trim().is_empty() { ds.id.as_str() } else { ds.name.as_str() };
-    let slug: String = raw
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
-        .chars()
-        .take(64)
-        .collect();
-    let slug = slug.trim_end_matches('-');
-    let slug = if slug.is_empty() { "dataset" } else { slug };
-    format!("{slug}-health-report.{ext}")
+    format!("{}-health-report.{ext}", slugify(raw, 64, "dataset"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -264,30 +253,7 @@ impl FoloApp {
             counted(ds.splits.total(), "image", "images"),
             counted(ds.classes.len() as u64, "class", "classes")
         );
-        let rx = cx.prompt_for_new_path(&export_default_dir(), Some(&suggested));
-        cx.spawn(async move |this, cx| {
-            let Some(path) = picked_save(&this, rx.await, cx) else { return };
-            let write_path = path.clone();
-            let res = cx
-                .background_executor()
-                .spawn(async move { write_export_bytes(&write_path, content.as_bytes()) })
-                .await;
-            this.update(cx, |this, cx| match res {
-                Ok(()) => {
-                    let (reveal, shown) = (path.clone(), display_path(&path.to_string_lossy()));
-                    this.toast_with(
-                        Tone::Success,
-                        ok_title,
-                        Some(format!("{shown} · {summary}").into()),
-                        Some(("Show in folder".into(), act(move |_, _, cx| cx.reveal_path(&reveal)))),
-                        cx,
-                    );
-                }
-                Err(e) => this.toast(Tone::Danger, "Export failed", Some(e.to_string().into()), cx),
-            })
-            .ok();
-        })
-        .detach();
+        self.save_text_export(Ok((content, suggested, summary)), ok_title, "Export failed", cx);
     }
 
     pub(super) fn dataset_report_export_footer(

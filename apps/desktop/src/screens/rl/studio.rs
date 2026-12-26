@@ -1,15 +1,10 @@
 //! RL Studio tab: base model selector, coding-agent RL environment generator (Claude Code, Codex,
 //! Antigravity), selectable RL environment grid with previews, and training launch + live monitor.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div,
-    px,
-};
+use crate::screens::kit::prelude::*;
 
 use crate::api::*;
 use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::rl::{RL_DIFFICULTY_SPREADS, RL_ENV_COUNTS, RL_PRESETS};
 use crate::screens::overview::kit::*;
 use crate::screens::{image_canvas, loading_rows};
@@ -94,7 +89,6 @@ impl FoloApp {
                         "Auto-transfer enabled — FOLO adapts the backbone/world weights and initializes RL heads during Preparing base.",
                     )
                 };
-                let (sz_val, sz_unit) = bytes(selected.size_bytes);
                 vstack(space::S_3)
                     .p(px(space::S_4))
                     .child(
@@ -114,7 +108,7 @@ impl FoloApp {
                             .child_some(selected.action_space.as_ref(), |sp| {
                                 badge(t, rl_action_space_summary(sp), Tone::Neutral)
                             })
-                            .child(sm_tnum(t.text_tertiary, format!("{sz_val} {sz_unit}"))),
+                            .child(sm_tnum(t.text_tertiary, fmt_pair(bytes(selected.size_bytes)))),
                     )
                     .child(hstack(space::S_2).pair(
                         xs(t.text_tertiary, "Classes:").med(),
@@ -147,17 +141,12 @@ impl FoloApp {
         let agents = self.rl.agents.ready().map(Vec::as_slice);
         let selected_agent = self.rl.selected_agent();
         let has_base = self.rl.selected_base().is_some();
-        let why_disabled = if self.rl.generating {
-            Some("Generating environments…")
-        } else if !has_base {
-            Some("Select a base model first")
-        } else if agents.is_none() {
-            Some("Checking coding agents…")
-        } else if !selected_agent.is_some_and(|a| a.available) {
-            Some("Install Claude Code, Codex, or Antigravity on the server")
-        } else {
-            None
-        };
+        let why_disabled = self
+            .rl
+            .generating
+            .then_some("Generating environments…")
+            .or((!has_base).then_some("Select a base model first"))
+            .or_else(|| agent_unavailable_reason(agents, selected_agent, "Checking coding agents…"));
 
         let mut ui = self.kit(window, cx);
         let mut top_controls = hwrap(space::S_3).items_end();
@@ -211,10 +200,9 @@ impl FoloApp {
             }
         });
 
-        let gen_btn = ui.opt(
+        let gen_btn = ui.opt_pri(
             "rl-generate-envs",
             if self.rl.generating { "Generating…" } else { "Generate environments" },
-            Btn::Primary,
             "icons/sparkles.svg",
             why_disabled,
             |this, _, cx| this.rl_generate_envs(cx),
@@ -237,13 +225,7 @@ impl FoloApp {
                     .child(div().flex_1())
                     .child(gen_btn),
             )
-            .child_some(self.rl.gen_error.clone(), |err| {
-                div()
-                    .p(px(space::S_2))
-                    .rounded(px(radius::MD))
-                    .bg(t.danger_muted)
-                    .child(xs(t.danger_text, err).wrap())
-            })
+            .child_some(self.rl.gen_error.clone(), |err| danger_callout(t, err))
             .child_if(self.rl.last_rationale.is_some() || self.rl.last_usage.is_some(), || {
                 vstack(space::S_1)
                     .p(px(space::S_3))
@@ -267,10 +249,9 @@ impl FoloApp {
         let selected_count = self.rl.selected_env_ids.len();
         let has_envs = self.rl.envs.ready().is_some_and(|l| !l.is_empty());
         let mut ui = self.kit(window, cx);
-        let select_all = ui.opt(
+        let select_all = ui.opt_sec(
             "rl-env-select-all",
             "Select all",
-            Btn::Secondary,
             None,
             (!has_envs).then_some("No environments loaded"),
             |this, _, cx| {
@@ -278,10 +259,9 @@ impl FoloApp {
                 cx.notify();
             },
         );
-        let clear_sel = ui.opt(
+        let clear_sel = ui.opt_sec(
             "rl-env-clear",
             "Clear",
-            Btn::Secondary,
             None,
             (selected_count == 0).then_some("Nothing selected"),
             |this, _, cx| {
@@ -430,10 +410,9 @@ impl FoloApp {
                 cx.notify();
             }
         });
-        let start_btn = ui.opt(
+        let start_btn = ui.opt_pri(
             "rl-start-run",
             if self.rl.starting_run { "Starting…" } else { "Start RL training" },
-            Btn::Primary,
             "icons/zap.svg",
             why_disabled,
             |this, _, cx| this.rl_start_run(cx),
@@ -464,13 +443,7 @@ impl FoloApp {
                     .child(div().flex_1())
                     .child(start_btn),
             )
-            .child_some(self.rl.run_error.clone(), |err| {
-                div()
-                    .p(px(space::S_2))
-                    .rounded(px(radius::MD))
-                    .bg(t.danger_muted)
-                    .child(xs(t.danger_text, err).wrap())
-            })
+            .child_some(self.rl.run_error.clone(), |err| danger_callout(t, err))
             .children(live_monitor);
 
         panel_col(t).pair(panel_header(t, "4 · Train & Monitor"), bar).into_any_element()

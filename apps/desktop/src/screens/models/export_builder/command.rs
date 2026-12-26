@@ -2,29 +2,10 @@
 //! Export & Inference Command Builder (`docs/CLI.md`).
 
 use crate::api::{Head, Model, ModelExportOptions, ModelSource, Split};
+use crate::screens::kit::cli_enum;
 
 /// Server feature flag advertising split dynamic ONNX axes (`dynamic_batch`, `dynamic_hw`).
 pub const FEATURE_EXPORT_DYNAMIC_AXES: &str = "export_dynamic_axes";
-
-macro_rules! cli_enum {
-    ($(#[$meta:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $var:ident => $lbl:literal ),+ $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-        pub enum $name { $($(#[$vm])* $var,)+ }
-        impl $name {
-            pub const ALL: [Self; [$($lbl),+].len()] = [$(Self::$var),+];
-            pub const LABELS: [&'static str; [$($lbl),+].len()] = [$($lbl),+];
-            #[allow(dead_code)]
-            pub fn label(self) -> &'static str { Self::LABELS[self as usize] }
-        }
-    };
-    ($(#[$meta:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $var:ident => ($lbl:literal, $cli:literal) ),+ $(,)? }) => {
-        cli_enum!($(#[$meta])* pub enum $name { $( $(#[$vm])* $var => $lbl ),+ });
-        impl $name {
-            pub fn cli_value(self) -> &'static str { [$($cli),+][self as usize] }
-        }
-    };
-}
 
 cli_enum! {
     /// Active tab of the Model Detail CLI builder.
@@ -258,13 +239,9 @@ pub fn effective_predict_int8_target(m: &Model, state: &ModelCliState) -> Predic
 }
 
 fn quote_or_note(candidate: &str, placeholder: &str, notes: &mut Vec<String>) -> String {
-    match folo_api::json::quote_path(candidate) {
-        Some(quoted) => quoted,
-        None => {
-            notes.push(format!("Replace {placeholder} with this path, quoted for your shell: {candidate}"));
-            placeholder.into()
-        }
-    }
+    let (arg, note) = crate::screens::kit::quote_or_note(candidate, placeholder);
+    notes.extend(note);
+    arg
 }
 
 fn resolve_dataset_arg(run_dataset_path: Option<&str>, notes: &mut Vec<String>) -> String {

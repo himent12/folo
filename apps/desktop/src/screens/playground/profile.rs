@@ -4,13 +4,10 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AccessibleRole, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::AccessibleRole;
 
-use super::{between, card_box, col, hover_bg, label_med, muted_wrap, row, surface, tnum_xs, wrap_row};
+use super::{between, card_box, col, hover_bg, label_med, row, surface, tnum_xs, wrap_row};
 use crate::api::{
     EffectiveInference, InferencePreset, InferenceProfileReport, InferenceProfileRequest, InferenceTask,
     Label, PredictInput, PresetProfileEntry,
@@ -19,7 +16,7 @@ use crate::app::{FoloApp, set_input};
 use crate::controls::{Btn, tip};
 use crate::store::Load;
 use crate::theme::{Theme, radius, theme, ty};
-use crate::ui::{ChildExt, LayoutExt, StyledExt, Tone, badge, flex_cell, icon, text};
+use crate::ui::{ChildExt, LayoutExt, Tone, badge, flex_cell, icon, text};
 
 const QUICK_BUDGETS: [(&str, &str); 3] = [("16.7 ms", "16.7"), ("33.3 ms", "33.3"), ("100 ms", "100")];
 
@@ -167,17 +164,11 @@ fn preset_from_index(i: usize) -> InferencePreset {
 fn render_effective_card(t: &Theme, eff: &EffectiveInference) -> AnyElement {
     let summary = format_effective_summary(eff);
     col(0.)
-        .child(text(ty::XS, t.text_primary).tnum().whitespace_normal().child(summary))
+        .child(xs_tnum(t.text_primary, summary).whitespace_normal())
         .child_if(!eff.overrides.is_empty(), || {
-            text(ty::XS, t.text_tertiary)
-                .whitespace_normal()
-                .child(format!("Overrides: {}", eff.overrides.join(", ")))
+            xs_wrap(t.text_tertiary, format!("Overrides: {}", eff.overrides.join(", ")))
         })
-        .children(
-            eff.notes
-                .iter()
-                .map(|n| text(ty::XS, t.text_tertiary).whitespace_normal().child(format!("• {n}"))),
-        )
+        .children(eff.notes.iter().map(|n| xs_wrap(t.text_tertiary, format!("• {n}"))))
         .into_any_element()
 }
 
@@ -225,45 +216,30 @@ impl FoloApp {
     /// Returns a reason string when `Balanced`/`Accurate` presets cannot run on the active target.
     pub(crate) fn play_presets_unavailable(&self) -> Option<&'static str> {
         if self.play_target.is_some() || !self.store.api.local_inference() {
-            None
-        } else if self.store.health.ready().is_none() {
-            Some(if self.store.health.error().is_some() {
-                "Cannot confirm server preset support. Check the connection."
-            } else {
-                "Checking server preset support…"
-            })
-        } else if self.store.supports_inference_presets() {
-            None
-        } else if self.store.system.needs_fetch() || self.store.system.is_loading() {
-            Some("Checking server preset support…")
-        } else {
-            Some(
-                "This server does not advertise inference presets. Choose Local CPU or GPU, or upgrade folo serve.",
-            )
+            return None;
         }
+        self.play_server_feature_unavailable(
+            self.store.supports_inference_presets(),
+            "Cannot confirm server preset support. Check the connection.",
+            "Checking server preset support…",
+            "This server does not advertise inference presets. Choose Local CPU or GPU, or upgrade folo serve.",
+        )
     }
 
     /// Returns a reason string when automatic preset profiling cannot run on the active target.
     pub(crate) fn play_profile_unavailable(&self) -> Option<&'static str> {
         if self.play_inference.active().is_some() {
-            Some("Auto-profile measures a single pass. Switch Inference to Standard to profile.")
-        } else if self.play_target.is_some() || !self.store.api.local_inference() {
-            None
-        } else if self.store.health.ready().is_none() {
-            Some(if self.store.health.error().is_some() {
-                "Cannot confirm server profiling support. Check the connection."
-            } else {
-                "Checking server profiling support…"
-            })
-        } else if self.store.supports_inference_profile() {
-            None
-        } else if self.store.system.needs_fetch() || self.store.system.is_loading() {
-            Some("Checking server profiling support…")
-        } else {
-            Some(
-                "This server does not support preset profiling. Choose Local CPU or GPU, or upgrade folo serve.",
-            )
+            return Some("Auto-profile measures a single pass. Switch Inference to Standard to profile.");
         }
+        if self.play_target.is_some() || !self.store.api.local_inference() {
+            return None;
+        }
+        self.play_server_feature_unavailable(
+            self.store.supports_inference_profile(),
+            "Cannot confirm server profiling support. Check the connection.",
+            "Checking server profiling support…",
+            "This server does not support preset profiling. Choose Local CPU or GPU, or upgrade folo serve.",
+        )
     }
 
     /// True when connected to an older live server that finished `/system` without `inference_presets`.
@@ -377,7 +353,7 @@ impl FoloApp {
         let key = format!("play-profile-{}", preset.as_str());
         let status = entry.meets_budget.filter(|_| !over).map(|ok| {
             let color = if ok { t.success_text } else { t.warning_text };
-            text(ty::XS, color).med().child(if ok { "OK" } else { "Over" })
+            xs(color, if ok { "OK" } else { "Over" }).med()
         });
         let row_el = hover_bg(
             t,
@@ -404,7 +380,7 @@ impl FoloApp {
         .child(
             row(4.)
                 .grow()
-                .child(text(ty::SM, t.text_primary).med().child(preset.label()))
+                .child(sm(t.text_primary, preset.label()).med())
                 .child_if(is_rec && !over, || badge(t, "Rec", Tone::Success))
                 .child_if(over, || badge(t, "Fastest (over)", Tone::Warning))
                 .child_if(is_active && !is_rec, || badge(t, "Override", Tone::Warning)),
@@ -451,7 +427,7 @@ impl FoloApp {
                     11.,
                     t.text_tertiary,
                 ),
-                text(ty::XS, t.text_secondary).child("Auto-profile"),
+                xs(t.text_secondary, "Auto-profile"),
             )
             .children(rec_badge);
         let toggle = self.kit(window, cx).bind_sm(toggle_el, "play-profile-toggle", |app, _, cx| {
@@ -521,10 +497,9 @@ impl FoloApp {
                         } else {
                             format!("Using {}", rec.label())
                         };
-                        u.opt(
+                        u.opt_sec(
                             "play-profile-apply",
                             lbl,
-                            Btn::Secondary,
                             None,
                             (!is_overridden).then_some("Recommended preset is already active"),
                             move |app, _, cx| {
@@ -557,12 +532,7 @@ impl FoloApp {
                     muted_wrap(&t, "Warming up and measuring Fast, Balanced, and Accurate…")
                         .into_any_element(),
                 ),
-                Load::Failed(err) => Some(
-                    text(ty::XS, t.danger_text)
-                        .whitespace_normal()
-                        .child(err.message.clone())
-                        .into_any_element(),
-                ),
+                Load::Failed(err) => Some(xs_wrap(t.danger_text, err.message.clone()).into_any_element()),
                 Load::Idle => None,
             };
 
@@ -570,17 +540,15 @@ impl FoloApp {
                 .pt(px(4.))
                 .rule_t(&t)
                 .pair(row(6.).pair(flex_cell(budget_input), action_btn), chips)
-                .child_some(prof_unavail, |why| text(ty::XS, t.warning_text).whitespace_normal().child(why))
-                .child_some(self.play_profile.input_error.clone(), |msg| {
-                    text(ty::XS, t.danger_text).whitespace_normal().child(msg)
-                })
+                .child_some(prof_unavail, |why| xs_wrap(t.warning_text, why))
+                .child_some(self.play_profile.input_error.clone(), |msg| xs_wrap(t.danger_text, msg))
                 .children(report_box)
         });
 
         col(4.)
             .pair(between(6.).pair(label_med(&t, "Preset"), toggle), preset_seg)
             .children(eff_card)
-            .child_some(presets_reason, |why| text(ty::XS, t.warning_text).whitespace_normal().child(why))
+            .child_some(presets_reason, |why| xs_wrap(t.warning_text, why))
             .children(profiler_body)
             .into_any_element()
     }
@@ -589,7 +557,6 @@ impl FoloApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::http::HttpBackend;
     use crate::app::{Route, test_helpers::AppHarness};
 
     #[test]
@@ -796,28 +763,23 @@ mod tests {
 
         // Legacy live server lacking inference_presets/inference_profile falls back cleanly.
         h.upd_cx(|app, cx| {
-            let original = app.store.api.clone();
-            let mut health = app.store.health.ready().unwrap().clone();
-            let system = app.store.system.ready().unwrap().clone();
-            app.store.api = Arc::new(HttpBackend::new("http://127.0.0.1:1"));
-            app.store.features.clear();
-            health.mock = false;
-            health.features.clear();
-            app.store.health = Load::Ready(health);
-            app.store.system = Load::Ready(system);
-            app.play_inference.preset = InferencePreset::Accurate;
-            app.reconcile_play_capabilities(cx);
-            assert!(app.play_presets_unavailable().is_some());
-            assert!(app.play_profile_unavailable().is_some());
-            assert_eq!(app.play_inference.preset, InferencePreset::Fast);
-            // Switching to Local CPU re-enables presets and profiling immediately.
-            app.play_target = Some(crate::local::Target::Cpu);
-            assert!(app.play_presets_unavailable().is_none());
-            assert!(app.play_profile_unavailable().is_none());
-            app.play_inference.preset = InferencePreset::Accurate;
-            app.set_play_target(None, cx);
-            assert_eq!(app.play_inference.preset, InferencePreset::Fast);
-            app.store.api = original;
+            super::super::test_util::with_http_api(app, cx, |app, mut health, system, cx| {
+                health.features.clear();
+                app.store.health = Load::Ready(health);
+                app.store.system = Load::Ready(system);
+                app.play_inference.preset = InferencePreset::Accurate;
+                app.reconcile_play_capabilities(cx);
+                assert!(app.play_presets_unavailable().is_some());
+                assert!(app.play_profile_unavailable().is_some());
+                assert_eq!(app.play_inference.preset, InferencePreset::Fast);
+                // Switching to Local CPU re-enables presets and profiling immediately.
+                app.play_target = Some(crate::local::Target::Cpu);
+                assert!(app.play_presets_unavailable().is_none());
+                assert!(app.play_profile_unavailable().is_none());
+                app.play_inference.preset = InferencePreset::Accurate;
+                app.set_play_target(None, cx);
+                assert_eq!(app.play_inference.preset, InferencePreset::Fast);
+            });
         });
     }
 }

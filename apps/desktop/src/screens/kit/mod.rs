@@ -1,0 +1,503 @@
+//! Shared zero-wrapper layout, text, sorting, and formatting helpers used across screens.
+
+mod ui;
+pub use ui::*;
+
+/// Common `folo_ui` types and traits plus ubiquitous `kit` helpers imported across screens and overlays.
+pub mod prelude {
+    pub(crate) use super::elems;
+    pub use super::{
+        ClickBgExt, empty_panel, error_note, hbetween, hstack, hwrap, loading_panel, muted_wrap, sm, sm_tnum,
+        sm_wrap, tip0, titled_loading_panel, vstack, w_fix, xs, xs_tnum, xs_wrap,
+    };
+    pub use folo_ui::prelude::FluentBuilder;
+    pub use folo_ui::{
+        AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+        SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    };
+}
+
+use std::cmp::Ordering;
+use std::fmt::Display;
+use std::rc::Rc;
+
+use folo_ui::{AnyView, Entity, Focusable};
+
+use crate::api::{LabelAgent, LabelUsage, WorldActionSpace};
+use crate::app::FoloApp;
+use crate::theme::{Theme, radius, size, space, ty};
+use crate::ui::{
+    ChildExt, Ellipsis, LayoutExt, StyledExt, Tone, badge, counted, empty_state, icon, int, panel,
+    panel_header, text,
+};
+use prelude::*;
+
+/// Builds a `Vec<AnyElement>` from heterogeneous `IntoElement` items.
+macro_rules! elems {
+    ($($e:expr),* $(,)?) => { vec![$($e.into_any_element()),*] };
+}
+pub(crate) use elems;
+
+/// Defines a small CLI option enum with `ALL`, `LABELS`, `label()`, and optional `cli_value()`.
+macro_rules! cli_enum {
+    ($(#[$meta:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $var:ident => $lbl:literal ),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+        pub enum $name { $($(#[$vm])* $var,)+ }
+        impl $name {
+            pub const ALL: [Self; [$($lbl),+].len()] = [$(Self::$var),+];
+            pub const LABELS: [&'static str; [$($lbl),+].len()] = [$($lbl),+];
+            #[allow(dead_code)]
+            pub fn label(self) -> &'static str { Self::LABELS[self as usize] }
+        }
+    };
+    ($(#[$meta:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $var:ident => ($lbl:literal, $cli:literal) ),+ $(,)? }) => {
+        crate::screens::kit::cli_enum!($(#[$meta])* pub enum $name { $( $(#[$vm])* $var => $lbl ),+ });
+        impl $name {
+            pub fn cli_value(self) -> &'static str { [$($cli),+][self as usize] }
+        }
+    };
+}
+pub(crate) use cli_enum;
+
+pub trait Str: Into<SharedString> {}
+impl<T: Into<SharedString>> Str for T {}
+pub trait AppFn: Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static {}
+impl<F: Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static> AppFn for F {}
+pub trait IdxFn: Fn(&mut FoloApp, usize, &mut Context<FoloApp>) + 'static {}
+impl<F: Fn(&mut FoloApp, usize, &mut Context<FoloApp>) + 'static> IdxFn for F {}
+
+pub type S = Stateful<Div>;
+pub type Opt = Option<&'static str>;
+pub type SelOpts = Vec<(SharedString, Option<SharedString>)>;
+pub(super) type Cx<'b> = Context<'b, FoloApp>;
+
+pub trait ClickBgExt: StatefulInteractiveElement + Styled {
+    fn click_bg(self, t: &Theme) -> Self {
+        self.cursor_pointer().hover(|s| s.bg(t.bg_hover)).active(|s| s.bg(t.bg_active))
+    }
+}
+impl<T: StatefulInteractiveElement + Styled> ClickBgExt for T {}
+
+pub fn col() -> Div {
+    div().col()
+}
+pub fn row(g: f32) -> Div {
+    div().flex_gap(g)
+}
+pub fn vstack(g: f32) -> Div {
+    col().gap(px(g))
+}
+pub fn hstack(g: f32) -> Div {
+    div().row().gap(px(g))
+}
+pub fn hwrap(g: f32) -> Div {
+    hstack(g).flex_wrap()
+}
+pub fn hbetween(g: f32) -> Div {
+    div().wrap_between(g)
+}
+pub fn w_fix(w: f32) -> Div {
+    div().w_fix(w)
+}
+/// Right-aligned tabular numbers in a fixed column.
+pub fn tnum_cell(width: f32, color: Hsla, value: impl Str) -> Div {
+    crate::ui::right_cell(width, sm_tnum(color, value))
+}
+pub fn right_tnum(color: Hsla, width: f32, value: impl Str) -> Div {
+    sm_tnum(color, value).w_fix(width).text_right()
+}
+pub fn epoch_tick(x: f32) -> String {
+    format!("{}", x.round().max(0.) as u32)
+}
+
+pub fn panel_col(t: &Theme) -> Div {
+    panel(t).col().overflow_hidden()
+}
+pub fn hrow(t: &Theme, gap: f32, pad_x: f32) -> Div {
+    hstack(gap).px(px(pad_x)).rule_b(t)
+}
+pub fn table_head(t: &Theme, gap: f32, pad_x: f32) -> Div {
+    hrow(t, gap, pad_x).h(px(36.)).bg(t.bg_hover)
+}
+pub fn panel_sub(t: &Theme, title: &str, sub: impl Str) -> Div {
+    panel(t).child(panel_header(t, title).child(sm(t.text_tertiary, sub)))
+}
+pub fn loading_panel(t: &Theme, id: &str, rows: usize) -> AnyElement {
+    panel(t).child(super::loading_rows(t, id, rows)).into_any_element()
+}
+pub fn titled_loading_panel(t: &Theme, header: Div, id: &str, rows: usize) -> AnyElement {
+    panel_col(t).pair(header, super::loading_rows(t, id, rows)).into_any_element()
+}
+pub fn dense_table_panel(t: &Theme, header: Div, head: Div, rows: Vec<AnyElement>) -> AnyElement {
+    panel_col(t)
+        .child(header)
+        .child(head)
+        .child(vstack(space::S_0_5).py(px(space::S_1)).children(rows))
+        .into_any_element()
+}
+pub fn danger_callout(t: &Theme, msg: impl Str) -> Div {
+    div().p(px(space::S_2)).rounded(px(radius::MD)).bg(t.danger_muted).child(xs_wrap(t.danger_text, msg))
+}
+pub fn sep_v(t: &Theme, h: f32) -> Div {
+    div().w(px(1.)).h(px(h)).bg(t.line_subtle)
+}
+pub fn eval_error_badges(t: &Theme, tp: u32, fp: u32, fn_count: u32) -> Div {
+    hwrap(4.)
+        .child(badge(t, format!("TP {tp}"), if tp > 0 { Tone::Success } else { Tone::Neutral }))
+        .child_if(fp > 0, || badge(t, format!("FP {fp}"), Tone::Danger))
+        .child_if(fn_count > 0, || badge(t, format!("FN {fn_count}"), Tone::Warning))
+}
+pub fn compare_need_two(
+    t: &Theme,
+    chips_bar: AnyElement,
+    title: &str,
+    desc: &str,
+    back_btn: impl IntoElement,
+) -> Div {
+    vstack(16.).pair(
+        chips_bar,
+        panel(t).child(
+            empty_state(t, "icons/git-compare-arrows.svg", title, desc, Tone::Neutral).child(back_btn),
+        ),
+    )
+}
+pub fn compare_make_baseline(ids: &mut Vec<String>, id: &str) -> bool {
+    let Some(pos) = ids.iter().position(|x| x == id) else { return false };
+    let item = ids.remove(pos);
+    ids.insert(0, item);
+    true
+}
+/// Greedily enables optional columns in priority order while they fit within `content - inset`.
+pub fn fit_cols<const N: usize>(
+    content: f32,
+    inset: f32,
+    base: f32,
+    gap: f32,
+    widths: [f32; N],
+) -> [bool; N] {
+    let inner = (content - inset).max(0.);
+    let mut used = base;
+    widths.map(|w| {
+        let ok = used + w + gap <= inner;
+        if ok {
+            used += w + gap;
+        }
+        ok
+    })
+}
+/// Shared unavailable reason for coding-agent actions (Agent Labeling and RL Studio).
+pub fn agent_unavailable_reason(
+    agents: Option<&[LabelAgent]>,
+    selected: Option<&LabelAgent>,
+    loading_msg: &'static str,
+) -> Option<&'static str> {
+    if agents.is_none() {
+        Some(loading_msg)
+    } else if !selected.is_some_and(|a| a.available) {
+        Some("Install Claude Code, Codex, or Antigravity on the server")
+    } else {
+        None
+    }
+}
+/// Inset monospace command box shared by CLI builders.
+pub fn cli_code_box(t: &Theme, cmd: impl Str, pad_x: f32, pad_y: f32) -> Div {
+    div()
+        .pad_xy(pad_x, pad_y)
+        .surface_box(t.bg_inset, t.line_subtle, radius::MD)
+        .child(mono_sm(t.text_primary, cmd).wrap())
+}
+/// Stacked label and control used by the World and RL forms.
+pub fn form_field(t: &Theme, label: &'static str, control: impl IntoElement) -> Div {
+    vstack(space::S_1).pair(text(ty::SM, t.text_secondary).med().child(label), control)
+}
+/// Dense header or data row aligned with inset, rounded rows.
+pub fn dense_table_row(t: &Theme, gap: f32) -> Div {
+    hstack(gap).h(px(size::ROW_DENSE)).mx(px(space::S_1)).px(px(space::S_3)).rule_b(t)
+}
+/// Selected rows keep their highlight on hover and press.
+pub fn selectable_row(t: &Theme, gap: f32, key: String, selected: bool) -> S {
+    let row = hstack(gap)
+        .id(SharedString::from(key))
+        .h(px(size::ROW))
+        .mx(px(space::S_1))
+        .px(px(space::S_3))
+        .rounded(px(radius::MD));
+    if selected { row.bg(t.bg_selected).cursor_pointer() } else { row.click_bg(t) }
+}
+/// Reserve a minimum width for actions without clipping their labels.
+pub fn action_cell(min_width: f32, actions: impl IntoElement) -> Div {
+    div().min_w(px(min_width)).flex_none().flex().justify_end().child(actions)
+}
+pub fn hover_bg<E: StatefulInteractiveElement + Styled>(t: &Theme, el: E) -> E {
+    el.rounded(px(radius::SM)).click_bg(t)
+}
+pub fn dot(c: Hsla) -> Div {
+    dot_px(6., c)
+}
+pub fn dot_px(sz: f32, c: Hsla) -> Div {
+    div().size(px(sz)).flex_none().rounded_full().bg(c)
+}
+pub fn sm(c: Hsla, s: impl Str) -> Div {
+    text(ty::SM, c).child(s.into())
+}
+pub fn sm_tnum(c: Hsla, s: impl Str) -> Div {
+    text(ty::SM, c).tnum().child(s.into())
+}
+pub fn sm_wrap(c: Hsla, s: impl Str) -> Div {
+    text(ty::SM, c).whitespace_normal().child(s.into())
+}
+pub fn muted_wrap(t: &Theme, s: impl Str) -> Div {
+    sm_wrap(t.text_tertiary, s)
+}
+pub fn ell_sm(c: Hsla, s: impl Str) -> Div {
+    text(ty::SM, c).min_w_0().ellipsis().child(s.into())
+}
+pub fn mono_sm(c: Hsla, s: impl Str) -> Div {
+    text(ty::SM, c).mono().child(s.into())
+}
+pub fn xs(c: Hsla, s: impl Str) -> Div {
+    text(ty::XS, c).child(s.into())
+}
+pub fn xs_wrap(c: Hsla, s: impl Str) -> Div {
+    text(ty::XS, c).whitespace_normal().child(s.into())
+}
+pub fn xs_tnum(c: Hsla, s: impl Str) -> Div {
+    text(ty::XS, c).tnum().child(s.into())
+}
+pub fn tip(
+    s: impl Str,
+    key: Option<&'static str>,
+) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static {
+    crate::controls::tip(s, key)
+}
+pub fn tip0(s: impl Str) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static {
+    crate::controls::tip(s, None)
+}
+pub fn empty_panel(
+    t: &Theme,
+    ic: &'static str,
+    title: &str,
+    body: &str,
+    tone: Tone,
+    action: Option<AnyElement>,
+) -> AnyElement {
+    panel(t).child(empty_state(t, ic, title, body, tone).children(action)).into_any_element()
+}
+/// Rounded inline danger notice with icon, message, and optional secondary hint.
+pub fn error_note(t: &Theme, message: impl Str, hint: Option<String>) -> Div {
+    div().top_row(8.).p(px(10.)).rounded(px(radius::MD)).bg(t.danger_muted).pair(
+        icon("icons/circle-alert.svg", 14., t.danger_solid),
+        vstack(2.)
+            .min_w_0()
+            .child(sm_wrap(t.danger_text, message))
+            .child_some(hint, |h| sm_wrap(t.text_secondary, h)),
+    )
+}
+/// Styled `TextInput` container shared by screens, bench forms, and modal dialogs.
+#[allow(clippy::too_many_arguments)]
+pub fn input_box(
+    t: &Theme,
+    app: &FoloApp,
+    input: Entity<crate::input::TextInput>,
+    h: f32,
+    pad_x: f32,
+    text_sz: f32,
+    mono: bool,
+    bad: bool,
+    window: &Window,
+    cx: &Context<FoloApp>,
+) -> Div {
+    let fh = input.read(cx).focus_handle(cx);
+    let border = if bad {
+        t.danger_solid
+    } else if fh.is_focused(window) {
+        t.accent_line
+    } else {
+        t.line_control
+    };
+    div()
+        .relative()
+        .h(px(h))
+        .px(px(pad_x))
+        .row()
+        .surface_box(t.bg_raised, border, radius::MD)
+        .when(mono, |d| d.mono())
+        .text_size(px(text_sz))
+        .when(app.ring(&fh, window), |d| d.child(crate::app::focus_ring(t, radius::MD)))
+        .child(input)
+}
+pub fn text_box(
+    t: &Theme,
+    app: &FoloApp,
+    input: Entity<crate::input::TextInput>,
+    mono: bool,
+    h: f32,
+    window: &Window,
+    cx: &Context<FoloApp>,
+) -> Div {
+    input_box(t, app, input, h, 10., ty::SM.size, mono, false, window, cx)
+}
+pub fn sync_disabled_focus(app: &FoloApp, key: &'static str, dis: bool, w: &mut Window, cx: &mut Cx<'_>) {
+    let dis_key = format!("{key}-disabled");
+    if dis && app.fh(key, cx).is_focused(w) {
+        w.focus(&app.fh(dis_key, cx));
+    } else if !dis && app.fh(&dis_key, cx).is_focused(w) {
+        w.focus(&app.fh(key, cx));
+    }
+}
+pub fn passing_anchor(app: &FoloApp, key: &str, active: bool, cx: &mut Cx<'_>) -> Option<Div> {
+    app.passing_stop(key, active, cx).filter(|_| !active).map(|fh| div().track_focus(&fh))
+}
+pub fn nbsp_count(label: &str, count: impl Display) -> String {
+    format!("{label}\u{a0}{count}")
+}
+pub fn class_name(classes: &[String], c: usize) -> String {
+    classes.get(c).cloned().unwrap_or_else(|| format!("class {c}"))
+}
+/// Joins a `(value, unit)` pair from `count_si` or `bytes` with a space.
+pub fn fmt_pair((v, u): (String, &str)) -> String {
+    format!("{v} {u}")
+}
+/// Shell-quotes `path` or returns `tag` plus a manual replacement note if unsafe to quote.
+pub fn quote_or_note(path: &str, tag: &str) -> (String, Option<String>) {
+    match folo_api::json::quote_path(path) {
+        Some(q) => (q, None),
+        None => (tag.into(), Some(format!("Replace {tag} with this path, quoted for your shell: {path}"))),
+    }
+}
+
+/// Normalizes text to an ASCII lowercase hyphenated slug capped at `max_len` chars.
+pub fn slugify(raw: &str, max_len: usize, fallback: &str) -> String {
+    let (mut out, mut prev_dash) = (String::with_capacity(raw.len()), false);
+    for ch in raw.chars().map(|c| c.to_ascii_lowercase()) {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let mut s: String = out.chars().take(max_len).collect();
+    while s.ends_with('-') {
+        s.pop();
+    }
+    if s.is_empty() { fallback.into() } else { s }
+}
+/// Formats coding-agent call/token/cost usage shared by Agent Labeling and RL.
+pub fn format_usage(u: &LabelUsage) -> String {
+    let mut parts = vec![
+        counted(u.calls, "call", "calls"),
+        format!("{} in / {} out tok", int(u.input_tokens), int(u.output_tokens)),
+    ];
+    if let Some(c) = u.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
+        parts.push(format!("${c:.3}"));
+    }
+    parts.join(" · ")
+}
+/// Formats a world/RL action space badge label.
+pub fn action_space_summary(space: &WorldActionSpace) -> String {
+    match space {
+        WorldActionSpace::Discrete { names } => format!("Discrete ({})", names.len()),
+        WorldActionSpace::Continuous { dim, .. } => format!("Continuous ({dim}D)"),
+        WorldActionSpace::Unknown => "Unknown".into(),
+    }
+}
+/// Compares optional values so `None` always sorts last in both ascending and descending order.
+pub fn cmp_opt<T>(a: Option<T>, b: Option<T>, desc: bool, cmp: impl FnOnce(&T, &T) -> Ordering) -> Ordering {
+    match (a, b) {
+        (Some(av), Some(bv)) if desc => cmp(&bv, &av),
+        (Some(av), Some(bv)) => cmp(&av, &bv),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+pub fn cmp_opt_f32(a: Option<f32>, b: Option<f32>, desc: bool) -> Ordering {
+    cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f32::total_cmp)
+}
+pub fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, desc: bool) -> Ordering {
+    cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f64::total_cmp)
+}
+
+/// Counts how many optional columns (each plus 16px gap) fit alongside `base` + `reserve`.
+pub fn fit_prefix(content: f32, base: &[f32], opt: &[f32], reserve: f32) -> usize {
+    let mut used: f32 = base.iter().map(|w| w + 16.).sum();
+    let mut n = 0;
+    for &w in opt {
+        if used + w + 16. + reserve > content {
+            break;
+        }
+        used += w + 16.;
+        n += 1;
+    }
+    n
+}
+
+/// Total fixed width of `base` columns plus enabled `opt` columns (each with 16px gap).
+pub fn fixed_cols_width(base: &[f32], opt: &[(bool, f32)]) -> f32 {
+    base.iter().map(|w| w + 16.).sum::<f32>()
+        + opt.iter().filter(|(on, _)| *on).map(|(_, w)| w + 16.).sum::<f32>()
+}
+
+/// Keyboard navigation in display order. Share one snapshot across the rendered list,
+/// including across group headings. A lone row has no navigation targets.
+pub(crate) struct RowKeys {
+    prefix: &'static str,
+    ids: Option<Rc<[String]>>,
+}
+
+impl RowKeys {
+    /// Read the ids once, after the caller has sorted and filtered the displayed rows.
+    pub fn new<'a>(prefix: &'static str, ids: impl Iterator<Item = &'a String>) -> Self {
+        let mut ids = ids.peekable();
+        let first = ids.next();
+        let ids = ids.peek().is_some().then(|| first.into_iter().chain(ids).cloned().collect());
+        Self { prefix, ids }
+    }
+
+    /// Only consume navigation keys that have a destination.
+    pub fn at(
+        &self,
+        index: usize,
+    ) -> impl Fn(&mut FoloApp, &folo_ui::KeyDownEvent, &mut Window, &mut Cx<'_>) + use<> {
+        let (prefix, ids) = (self.prefix, self.ids.clone());
+        move |app, event, window, cx| {
+            let Some(ids) = &ids else { return };
+            let m = &event.keystroke.modifiers;
+            if m.control || m.alt || m.platform || m.shift {
+                return;
+            }
+            let next = match event.keystroke.key.as_str() {
+                "down" => index + 1,
+                "up" if index > 0 => index - 1,
+                "home" if index > 0 => 0,
+                "end" if index + 1 < ids.len() => ids.len() - 1,
+                _ => return,
+            };
+            if let Some(id) = ids.get(next) {
+                app.focus_key_and_reveal(&format!("{prefix}-{id}"), window, cx);
+                cx.stop_propagation();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fit_prefix, fixed_cols_width};
+
+    #[test]
+    fn fit_prefix_and_fixed_cols_width_respect_breakpoints() {
+        let base = [100., 80.];
+        let opt = [60., 70., 90.];
+        let base_w = fixed_cols_width(&base, &[]);
+        assert_eq!(base_w, 212.);
+        assert_eq!(fit_prefix(base_w + 100., &base, &opt, 100.), 0);
+        assert_eq!(fit_prefix(base_w + 176., &base, &opt, 100.), 1);
+        assert_eq!(fit_prefix(base_w + 262., &base, &opt, 100.), 2);
+        assert_eq!(fit_prefix(base_w + 368., &base, &opt, 100.), 3);
+        assert_eq!(fixed_cols_width(&base, &[(true, 60.), (false, 70.), (true, 90.)]), base_w + 76. + 106.);
+    }
+}

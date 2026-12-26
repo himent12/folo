@@ -1,13 +1,13 @@
 //! World Models tab: trained world models table, on-demand Evaluate showing PSNR/SSIM/ACS/FPS and
 //! horizon decay metrics, Export (`folo-f16` / `folo-f32`), and Open in Playground action.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::screens::overview::kit::*;
-use crate::screens::{loading_rows, th};
+use crate::screens::th;
 use crate::store::Load;
 use crate::theme::{Theme, radius, space, ty};
 use crate::ui::*;
@@ -18,51 +18,20 @@ use super::{
     world_kpi_row,
 };
 
-/// Responsive column visibility and widths for the Trained World Models table so all model
-/// operations stay visible and unclipped down to narrow sidebar widths (including 1120px).
 struct WorldModelCols {
     gap: f32,
-    arch: bool,
-    actions: bool,
-    psnr: bool,
-    ssim: bool,
-    fps: bool,
-    arch_w: f32,
-    actions_w: f32,
-    psnr_w: f32,
-    ssim_w: f32,
-    fps_w: f32,
+    show: [bool; 5], // arch, psnr, fps, ssim, actions
+    w: [f32; 5],
     ops_w: f32,
 }
 
 impl WorldModelCols {
     fn fit(content: f32) -> Self {
         let wide = content >= 980.;
-        let gap = if wide { space::S_3 } else { space::S_2 };
-        let arch_w = if wide { 92. } else { 84. };
-        let actions_w = 104.;
-        let psnr_w = if wide { 64. } else { 52. };
-        let ssim_w = if wide { 60. } else { 52. };
-        let fps_w = 46.;
-        let ops_w = 480.;
-        // Inner row width: subtract outer mx(4)*2 + px(12)*2 + panel border (2).
-        let inner = (content - 34.).max(0.);
-        let model_min = 148.;
-        let mut used = model_min + ops_w + gap;
-        let mut take = |w: f32| {
-            if used + w + gap <= inner {
-                used += w + gap;
-                true
-            } else {
-                false
-            }
-        };
-        let arch = take(arch_w);
-        let psnr = take(psnr_w);
-        let fps = take(fps_w);
-        let ssim = take(ssim_w);
-        let actions = take(actions_w);
-        Self { gap, arch, actions, psnr, ssim, fps, arch_w, actions_w, psnr_w, ssim_w, fps_w, ops_w }
+        let (gap, ops_w) = (if wide { space::S_3 } else { space::S_2 }, 480.);
+        let w = if wide { [92., 64., 46., 60., 104.] } else { [84., 52., 46., 52., 104.] };
+        let show = fit_cols(content, 34., 148. + ops_w + gap, gap, w);
+        Self { gap, show, w, ops_w }
     }
 }
 
@@ -74,9 +43,9 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let table_panel = match &self.world.models {
-            Load::Loading | Load::Idle => panel_col(t)
-                .pair(panel_header(t, "Trained World Models"), loading_rows(t, "world-models-load", 3))
-                .into_any_element(),
+            Load::Loading | Load::Idle => {
+                titled_loading_panel(t, panel_header(t, "Trained World Models"), "world-models-load", 3)
+            }
             Load::Failed(e) => self.error_panel(e, "world-models-retry", window, cx),
             Load::Ready(list) if list.models.is_empty() => self.world_setup(t, window, cx),
             Load::Ready(list) => {
@@ -91,15 +60,15 @@ impl FoloApp {
                     .collect();
                 let exporting = self.world.exporting_models.clone();
 
-                let cols = WorldModelCols::fit(self.content_width(window));
-                let head = dense_table_row(t, cols.gap)
+                let c = WorldModelCols::fit(self.content_width(window));
+                let head = dense_table_row(t, c.gap)
                     .child(flex_cell(th(t, "Model")))
-                    .child_if(cols.arch, || fixed_cell(cols.arch_w, th(t, "Arch")))
-                    .child_if(cols.actions, || fixed_cell(cols.actions_w, th(t, "Actions")))
-                    .child_if(cols.psnr, || right_cell(cols.psnr_w, th(t, "PSNR")))
-                    .child_if(cols.ssim, || right_cell(cols.ssim_w, th(t, "SSIM")))
-                    .child_if(cols.fps, || right_cell(cols.fps_w, th(t, "FPS")))
-                    .child(action_cell(cols.ops_w, th(t, "Operations")));
+                    .child_if(c.show[0], || fixed_cell(c.w[0], th(t, "Arch")))
+                    .child_if(c.show[4], || fixed_cell(c.w[4], th(t, "Actions")))
+                    .child_if(c.show[1], || right_cell(c.w[1], th(t, "PSNR")))
+                    .child_if(c.show[3], || right_cell(c.w[3], th(t, "SSIM")))
+                    .child_if(c.show[2], || right_cell(c.w[2], th(t, "FPS")))
+                    .child(action_cell(c.ops_w, th(t, "Operations")));
 
                 let rows: Vec<AnyElement> = models
                     .into_iter()
@@ -107,8 +76,6 @@ impl FoloApp {
                         let is_vae = is_world_vae(&m);
                         let is_sel = selected_id.as_deref() == Some(m.id.as_str());
                         let evaluating = eval_loading.iter().any(|id| id == &m.id);
-                        let exp_f16 = exporting.contains(&format!("{}:folo-f16", m.id));
-                        let exp_f32 = exporting.contains(&format!("{}:folo-f32", m.id));
                         let psnr = m
                             .eval
                             .as_ref()
@@ -117,63 +84,35 @@ impl FoloApp {
                         let ssim =
                             m.eval.as_ref().map_or_else(|| "–".into(), |e| format!("{:.3}", e.ssim_1step));
                         let fps = m.eval.as_ref().map_or_else(|| "–".into(), |e| format!("{:.0}", e.fps));
-                        let (sel_id, eval_id, f16_id, f32_id, play_id, rl_id) = (
-                            m.id.clone(),
-                            m.id.clone(),
-                            m.id.clone(),
-                            m.id.clone(),
-                            m.id.clone(),
-                            m.id.clone(),
-                        );
+                        let (sel_id, eval_id, play_id, rl_id) =
+                            (m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone());
                         let rl_on = self.rl_on();
 
                         let mut ui = self.kit(window, cx);
-                        let eval_btn = ui.opt(
+                        let eval_btn = ui.opt_sec(
                             &format!("world-model-eval-{}", m.id),
                             if evaluating { "Evaluating…" } else { "Evaluate" },
-                            Btn::Secondary,
                             "icons/gauge.svg",
-                            if is_vae {
-                                Some("Spatial VAE codec — use in New World Run")
-                            } else if evaluating {
-                                Some("Evaluation running")
-                            } else {
-                                None
-                            },
+                            is_vae
+                                .then_some("Spatial VAE codec — use in New World Run")
+                                .or(evaluating.then_some("Evaluation running")),
                             move |this, _, cx| this.world_eval_model(eval_id.clone(), cx),
                         );
-                        let f16_btn = ui.opt(
-                            &format!("world-model-f16-{}", m.id),
-                            "f16",
-                            Btn::Secondary,
-                            "icons/download.svg",
-                            if is_vae {
-                                Some("Spatial VAE codec")
-                            } else if exp_f16 {
-                                Some("Exporting f16")
-                            } else {
-                                None
-                            },
-                            move |this, _, cx| {
-                                this.world_export_model(f16_id.clone(), WorldExportFormat::FoloF16, cx);
-                            },
-                        );
-                        let f32_btn = ui.opt(
-                            &format!("world-model-f32-{}", m.id),
-                            "f32",
-                            Btn::Secondary,
-                            "icons/download.svg",
-                            if is_vae {
-                                Some("Spatial VAE codec")
-                            } else if exp_f32 {
-                                Some("Exporting f32")
-                            } else {
-                                None
-                            },
-                            move |this, _, cx| {
-                                this.world_export_model(f32_id.clone(), WorldExportFormat::FoloF32, cx);
-                            },
-                        );
+                        let [f16_btn, f32_btn] = [
+                            ("f16", "folo-f16", "Exporting f16", WorldExportFormat::FoloF16),
+                            ("f32", "folo-f32", "Exporting f32", WorldExportFormat::FoloF32),
+                        ]
+                        .map(|(tag, key_sfx, busy_msg, fmt)| {
+                            let mid = m.id.clone();
+                            let busy = exporting.contains(&format!("{}:{key_sfx}", m.id));
+                            ui.opt_sec(
+                                &format!("world-model-{tag}-{}", m.id),
+                                tag,
+                                "icons/download.svg",
+                                is_vae.then_some("Spatial VAE codec").or(busy.then_some(busy_msg)),
+                                move |this, _, cx| this.world_export_model(mid.clone(), fmt, cx),
+                            )
+                        });
                         let play_btn = ui.opt(
                             &format!("world-model-play-{}", m.id),
                             "Playground",
@@ -182,45 +121,39 @@ impl FoloApp {
                             is_vae.then_some("Spatial VAE codec — select as Spatial VAE in New World Run"),
                             move |this, _, cx| this.world_open_model_in_playground(play_id.clone(), cx),
                         );
-                        let rl_btn = ui.opt(
+                        let rl_btn = ui.opt_sec(
                             &format!("world-model-rl-{}", m.id),
                             "RL this model",
-                            Btn::Secondary,
                             "icons/zap.svg",
-                            if is_vae {
-                                Some("Spatial VAE codec")
-                            } else if !rl_on {
-                                Some("Server does not advertise RL")
-                            } else {
-                                None
-                            },
+                            is_vae
+                                .then_some("Spatial VAE codec")
+                                .or((!rl_on).then_some("Server does not advertise RL")),
                             move |this, w, cx| this.open_rl_for_base(format!("world:{rl_id}"), w, cx),
                         );
 
-                        let base_row =
-                            selectable_row(t, cols.gap, format!("world-model-row-{}", m.id), is_sel);
+                        let row_key = format!("world-model-row-{}", m.id);
                         let meta_badges = world_arch_meta_badges(t, m.memory_channels, m.latent_space);
-                        let row_el = base_row
+                        let row_el = selectable_row(t, c.gap, row_key.clone(), is_sel)
                             .child(
                                 hstack(space::S_2)
                                     .grow()
                                     .child(text(ty::BASE, t.text_primary).med().ellipsis().child(m.name))
                                     .children(meta_badges),
                             )
-                            .child_if(cols.arch, || {
-                                fixed_cell(cols.arch_w, sm(t.text_secondary, m.arch.as_str()).ellipsis())
+                            .child_if(c.show[0], || {
+                                fixed_cell(c.w[0], sm(t.text_secondary, m.arch.as_str()).ellipsis())
                             })
-                            .child_if(cols.actions, || {
+                            .child_if(c.show[4], || {
                                 fixed_cell(
-                                    cols.actions_w,
+                                    c.w[4],
                                     sm(t.text_secondary, action_space_summary(&m.action_space)).ellipsis(),
                                 )
                             })
-                            .child_if(cols.psnr, || tnum_cell(cols.psnr_w, t.text_primary, psnr))
-                            .child_if(cols.ssim, || tnum_cell(cols.ssim_w, t.text_secondary, ssim))
-                            .child_if(cols.fps, || tnum_cell(cols.fps_w, t.text_secondary, fps))
+                            .child_if(c.show[1], || tnum_cell(c.w[1], t.text_primary, psnr))
+                            .child_if(c.show[3], || tnum_cell(c.w[3], t.text_secondary, ssim))
+                            .child_if(c.show[2], || tnum_cell(c.w[2], t.text_secondary, fps))
                             .child(action_cell(
-                                cols.ops_w,
+                                c.ops_w,
                                 hstack(space::S_1_5)
                                     .child(eval_btn)
                                     .child(f16_btn)
@@ -228,23 +161,14 @@ impl FoloApp {
                                     .child(rl_btn)
                                     .child(play_btn),
                             ));
-                        ui.bind_any(
-                            row_el,
-                            &format!("world-model-row-{}", m.id),
-                            radius::MD,
-                            move |this, _, cx| {
-                                this.world.selected_model_detail_id = Some(sel_id.clone());
-                                cx.notify();
-                            },
-                        )
+                        ui.bind_any(row_el, &row_key, radius::MD, move |this, _, cx| {
+                            this.world.selected_model_detail_id = Some(sel_id.clone());
+                            cx.notify();
+                        })
                     })
                     .collect();
 
-                panel_col(t)
-                    .child(panel_header(t, "Trained World Models"))
-                    .child(head)
-                    .child(vstack(space::S_0_5).py(px(space::S_1)).children(rows))
-                    .into_any_element()
+                dense_table_panel(t, panel_header(t, "Trained World Models"), head, rows)
             }
         };
 
@@ -267,18 +191,18 @@ impl FoloApp {
 
         let report = match self.world.eval_reports.get(&model.id) {
             Some(Load::Loading) => {
-                return Some(
-                    panel_col(t)
-                        .child(panel_header(t, &format!("Evaluation · {}", model.name)))
-                        .child(loading_rows(t, "world-eval-load", 3))
-                        .into_any_element(),
-                );
+                return Some(titled_loading_panel(
+                    t,
+                    panel_header(t, &format!("Evaluation · {}", model.name)),
+                    "world-eval-load",
+                    3,
+                ));
             }
             Some(Load::Ready(r)) => r,
             _ => model.eval.as_ref()?,
         };
 
-        let (size_val, size_unit) = bytes(model.bytes);
+        let size_bytes = fmt_pair(bytes(model.bytes));
         let kpis = world_kpi_row(
             t,
             &[
@@ -300,7 +224,7 @@ impl FoloApp {
                         hstack(space::S_2)
                             .child(sm_tnum(
                                 t.text_tertiary,
-                                format!("{} · {size_str} · {size_val} {size_unit}", model.arch.as_str()),
+                                format!("{} · {size_str} · {size_bytes}", model.arch.as_str()),
                             ))
                             .children(eval_meta_badges),
                     ),

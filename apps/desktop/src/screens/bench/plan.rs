@@ -1,13 +1,9 @@
 //! A benchmark's Plan tab: its conditions, each previewed on the first image.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::format::{agent_name, pct, plan_intro};
-use super::{hrow, hstack, pad, sm, sm_tnum, table_head, tip0, vpad, vstack};
+use super::{hrow, pad, table_head, vpad};
 use crate::api::{BENCH_SEVERITIES, Bench, BenchEntryStatus, Label};
 use crate::app::FoloApp;
 use crate::bench::preview_severity;

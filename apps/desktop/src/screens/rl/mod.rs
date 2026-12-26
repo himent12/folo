@@ -52,24 +52,9 @@ pub(super) fn run_status_tone(status: RlRunStatus) -> Tone {
     }
 }
 
-pub(super) fn rl_action_space_summary(space: &WorldActionSpace) -> String {
-    match space {
-        WorldActionSpace::Discrete { names } => format!("Discrete ({})", names.len()),
-        WorldActionSpace::Continuous { dim, .. } => format!("Continuous ({dim}D)"),
-        WorldActionSpace::Unknown => "Unknown".into(),
-    }
-}
-
-pub(super) fn rl_usage_summary(u: &LabelUsage) -> String {
-    let mut parts = vec![
-        counted(u.calls, "call", "calls"),
-        format!("{} in / {} out tok", int(u.input_tokens), int(u.output_tokens)),
-    ];
-    if let Some(c) = u.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
-        parts.push(format!("${c:.3}"));
-    }
-    parts.join(" · ")
-}
+pub(super) use crate::screens::kit::{
+    action_space_summary as rl_action_space_summary, format_usage as rl_usage_summary,
+};
 
 type ItemAction = fn(&mut FoloApp, String, &mut Context<FoloApp>);
 
@@ -82,14 +67,15 @@ impl ScreenUi<'_, '_, '_, '_> {
         busy: bool,
         stop: ItemAction,
     ) -> S {
-        let id = id.to_owned();
-        self.opt(
-            &format!("{prefix}-{id}"),
-            if busy { "Stopping…" } else { "Stop" },
+        self.item_action_btn(
+            prefix,
+            id,
+            ("Stopping…", "Stop"),
             Btn::Danger,
             "icons/stop.svg",
-            busy.then_some("Stopping run"),
-            move |app, _, cx| stop(app, id.clone(), cx),
+            busy,
+            "Stopping run",
+            stop,
         )
     }
 
@@ -102,14 +88,15 @@ impl ScreenUi<'_, '_, '_, '_> {
         reason: &'static str,
         delete: ItemAction,
     ) -> S {
-        let id = id.to_owned();
-        self.opt(
-            &format!("{prefix}-{id}"),
-            if busy { "Deleting…" } else { "Delete" },
+        self.item_action_btn(
+            prefix,
+            id,
+            ("Deleting…", "Delete"),
             Btn::Secondary,
             "icons/trash-2.svg",
-            busy.then_some(reason),
-            move |app, _, cx| delete(app, id.clone(), cx),
+            busy,
+            reason,
+            delete,
         )
     }
 }

@@ -1,13 +1,9 @@
 //! Settings › Cloud: the cloud connections and the instances FOLO launched.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::page::COLUMN_MAX;
-use super::{col, dot, hstack, panel_col, retry_anchor, sm, sm_tnum, tip0, vstack};
+use super::{col, dot, panel_col, retry_anchor};
 use crate::api::Label;
 use crate::app::{FoloApp, Route};
 use crate::controls::Btn;
@@ -36,15 +32,8 @@ impl FoloApp {
             self.cloud.connections.error().map(|e| format!("Couldn't load the connections: {}", e.message));
         let mut ui = self.kit(window, cx);
         let mut connect = Some(
-            ui.opt(
-                "cloud-connect",
-                "Connect",
-                Btn::Secondary,
-                "icons/plug.svg",
-                connect_off,
-                FoloApp::open_connect,
-            )
-            .into_any_element(),
+            ui.opt_sec("cloud-connect", "Connect", "icons/plug.svg", connect_off, FoloApp::open_connect)
+                .into_any_element(),
         );
         let providers_retry = show_providers_retry.then(|| {
             ui.retry("cloud-providers-retry", |this, _, cx| this.retry_cloud(cx)).into_any_element()

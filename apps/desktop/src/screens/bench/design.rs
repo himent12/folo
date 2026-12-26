@@ -1,13 +1,12 @@
 //! "Design with an agent" beside the plan: the request, then the proposal.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
 use super::format::pct;
-use super::{col, field, form_body, form_row, hstack, sm, sm_tnum, vstack, with_form_error};
+use super::{col, field, form_body, form_row, with_form_error};
 use crate::api::{Bench, LabelAgentId};
 use crate::app::FoloApp;
 use crate::bench::BenchForm;
-use crate::controls::Btn;
 use crate::screens::kit::tnum_cell;
 use crate::theme::Theme;
 use crate::ui::*;
@@ -73,10 +72,9 @@ impl FoloApp {
                 .map(|c| u.app.bench_condition_name(&c.condition))
                 .collect();
             let cost = d.usage.cost_usd.map_or(String::new(), |c| format!(" · {}", fmt_cost(c)));
-            let use_btn = u.opt(
+            let use_btn = u.opt_pri(
                 "bench-design-use",
                 if applying { "Saving…" } else { "Use this plan" },
-                Btn::Primary,
                 "icons/check.svg",
                 applying.then_some("Saving the plan"),
                 |this, _, cx| this.apply_design(cx),
@@ -114,14 +112,10 @@ impl FoloApp {
             } else {
                 (format!("Ask {who}").into(), None)
             };
-            let ask = u.opt(
-                "bench-design-ask",
-                ask_label,
-                Btn::Primary,
-                "icons/sparkles.svg",
-                ask_off,
-                |this, _, cx| this.ask_design(cx),
-            );
+            let ask =
+                u.opt_pri("bench-design-ask", ask_label, "icons/sparkles.svg", ask_off, |this, _, cx| {
+                    this.ask_design(cx)
+                });
             body = body
                 .child(sm(t.text_secondary, "One request, no tools: the agent reads the description, the classes and a few of the images, and answers with a plan from the catalog. You see it here before anything changes."))
                 .child(

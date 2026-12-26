@@ -18,11 +18,8 @@ pub(crate) use inference::{CANDIDATES, EnhancedFilter, PlayInference};
 
 use std::borrow::Cow;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px, relative,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::relative;
 
 use crate::api::{Model, ScoredBox};
 use crate::app::FoloApp;
@@ -33,7 +30,8 @@ use crate::theme::{Theme, radius, ty};
 use crate::ui::*;
 
 pub(super) use kit::{
-    ell_sm, hover_bg, hstack as row, hwrap as wrap_row, sm_tnum as tnum_sm, vstack as col, xs_tnum as tnum_xs,
+    ell_sm, hover_bg, hstack as row, hwrap as wrap_row, slugify, sm_tnum as tnum_sm, vstack as col,
+    xs_tnum as tnum_xs,
 };
 
 pub(crate) use batch::BatchView;
@@ -78,13 +76,31 @@ pub(super) fn rule_v(t: &Theme) -> Div {
     div().flex_none().w(px(1.)).h(px(16.)).bg(t.line_subtle)
 }
 pub(super) fn label_med(t: &Theme, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, t.text_secondary).med().child(s.into())
+    sm(t.text_secondary, s.into()).med()
 }
-pub(super) fn muted_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
-    kit::sm_wrap(t.text_tertiary, s)
+pub(super) use kit::{muted_wrap, right_tnum};
+
+/// Common threshold/filter metadata flattened into Playground single-image, batch, and compare JSON exports.
+#[derive(serde::Serialize)]
+pub(super) struct PlayExportFilter<'a> {
+    pub(super) conf: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) per_class_conf: Option<&'a std::collections::BTreeMap<u32, f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) iou: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) class_filter: Option<u32>,
 }
-pub(super) fn right_tnum(ink: Hsla, w: f32, s: impl Into<SharedString>) -> Div {
-    tnum_sm(ink, s).w(px(w)).text_right()
+
+impl<'a> PlayExportFilter<'a> {
+    pub(super) fn new(
+        conf: f32,
+        per_class_conf: Option<&'a std::collections::BTreeMap<u32, f32>>,
+        iou: Option<f32>,
+        class_filter: Option<u32>,
+    ) -> Self {
+        Self { conf, per_class_conf: per_class_conf.filter(|m| !m.is_empty()), iou, class_filter }
+    }
 }
 pub(super) fn card_box(bg: Hsla, border: Hsla, pad: f32, gap: f32) -> Div {
     surface(bg, border, radius::MD).col().gap(px(gap)).pad(pad)
@@ -127,29 +143,10 @@ pub(super) fn err_panel(
     col(gap)
         .pad(pad)
         .items_start()
-        .child(text(ty::SM, t.danger_text).whitespace_normal().child(msg))
+        .child(sm_wrap(t.danger_text, msg))
         .child_some(hint, |h| muted_wrap(t, h))
         .child(actions)
         .into_any_element()
-}
-
-/// Normalizes text to an ASCII lowercase hyphenated slug capped at `max_len` chars.
-pub(super) fn slugify(raw: &str, max_len: usize, fallback: &str) -> String {
-    let (mut out, mut prev_dash) = (String::with_capacity(raw.len()), false);
-    for ch in raw.chars().map(|c| c.to_ascii_lowercase()) {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let mut s: String = out.chars().take(max_len).collect();
-    while s.ends_with('-') {
-        s.pop();
-    }
-    if s.is_empty() { fallback.into() } else { s }
 }
 
 impl kit::ScreenUi<'_, '_, '_, '_> {
@@ -265,8 +262,7 @@ impl FoloApp {
 
     pub(super) fn play_model_meta(&self, t: &Theme, m: &Model) -> AnyElement {
         let st = model_storage(m).map_or(String::new(), |s| format!(" · {s}"));
-        text(ty::SM, t.text_tertiary)
-            .child(format!("{} · {} px{st}", self.store.model_arch(m).as_str(), m.imgsz))
+        sm(t.text_tertiary, format!("{} · {} px{st}", self.store.model_arch(m).as_str(), m.imgsz))
             .into_any_element()
     }
 
@@ -383,7 +379,7 @@ impl FoloApp {
                         }
                     }))
                     .child(class_swatch(t, b.class, 8.))
-                    .child(text(ty::SM, t.text_primary).w(px(68.)).ellipsis().child(b.name.clone()))
+                    .child(sm(t.text_primary, b.name.clone()).w(px(68.)).ellipsis())
                     .child(tnum_sm(if hot { t.text_secondary } else { t.text_tertiary }, dims).w_fix(size_w))
                     .child(bar_4px(t.bg_inset, score, t.class_on(b.class, crate::theme::Surface::Panel)))
                     .child(tnum_sm(t.text_primary, format!("{score:.2}")).w(px(36.)).text_right());
@@ -464,5 +460,26 @@ pub(super) mod test_util {
         });
         h.settle_frames(4);
         h
+    }
+    /// Temporarily swaps `app.store.api` to an unreachable `HttpBackend` with `health.mock = false`
+    /// so capability checks can be tested without starting a real server, then restores `api`.
+    pub(super) fn with_http_api(
+        app: &mut crate::app::FoloApp,
+        cx: &mut folo_ui::Context<crate::app::FoloApp>,
+        f: impl FnOnce(
+            &mut crate::app::FoloApp,
+            crate::api::Health,
+            crate::api::SystemInfo,
+            &mut folo_ui::Context<crate::app::FoloApp>,
+        ),
+    ) {
+        let original = app.store.api.clone();
+        let mut health = app.store.health.ready().unwrap().clone();
+        let system = app.store.system.ready().unwrap().clone();
+        app.store.api = std::sync::Arc::new(crate::api::http::HttpBackend::new("http://127.0.0.1:1"));
+        app.store.features.clear();
+        health.mock = false;
+        f(app, health, system, cx);
+        app.store.api = original;
     }
 }

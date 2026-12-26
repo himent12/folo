@@ -1,13 +1,13 @@
 //! RL Runs tab: training run list with status/phase/return telemetry, Stop/Delete actions,
 //! and selected run iteration history + return sparkline.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::charts::sparkline;
 use crate::screens::overview::kit::*;
-use crate::screens::{loading_rows, th};
+use crate::screens::th;
 use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
@@ -22,9 +22,9 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let list_panel = match &self.rl.runs {
-            Load::Idle | Load::Loading => panel_col(t)
-                .pair(panel_header(t, "RL Training Runs"), loading_rows(t, "rl-runs-load", 3))
-                .into_any_element(),
+            Load::Idle | Load::Loading => {
+                titled_loading_panel(t, panel_header(t, "RL Training Runs"), "rl-runs-load", 3)
+            }
             Load::Failed(e) => self.error_panel(e, "rl-runs-retry", window, cx),
             Load::Ready(runs) if runs.is_empty() => empty_panel(
                 t,
@@ -90,11 +90,7 @@ impl FoloApp {
                     })
                     .collect();
 
-                panel_col(t)
-                    .child(panel_header(t, "RL Training Runs"))
-                    .child(head)
-                    .child(vstack(space::S_0_5).py(px(space::S_1)).children(rows))
-                    .into_any_element()
+                dense_table_panel(t, panel_header(t, "RL Training Runs"), head, rows)
             }
         };
 

@@ -2,15 +2,9 @@
 //! is, how it was trained and stored, where it came from, what it was evaluated on, its id, and its
 //! architecture's measured and reference latency.
 
-use folo_ui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{
-    ModelCtx, col, eval_dataset_split, hover_bg, muted, panel_col, row, run_dataset_split, sm, sm_tnum,
-    sm_wrap,
-};
+use super::{ModelCtx, col, eval_dataset_split, hover_bg, muted, panel_col, row, run_dataset_split};
 use crate::api::{
     InferPrecision, InferThroughput, Model, ModelEval, ModelSource, Run, RunStatus, ThroughputSource, time,
 };
@@ -272,8 +266,8 @@ impl FoloApp {
                     .pair(icon("icons/copy.svg", 12., t.text_secondary), sm(t.text_secondary, "Copy"));
                 class_actions.push(
                     u.bind_sm(el, "model-classes-copy", move |this, _, cx| {
-                        cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(classes_text.clone()));
-                        this.toast(
+                        this.copy_toast(
+                            classes_text.clone(),
                             Tone::Neutral,
                             format!("Copied {}", counted(class_count as u64, "class", "classes")),
                             None,

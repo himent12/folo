@@ -4,16 +4,14 @@ pub(crate) mod command;
 #[cfg(test)]
 mod tests;
 
-use folo_ui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Stateful, Styled, Window, div,
-    px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{col, muted, muted_wrap, panel_col, row, sm_tnum, sm_wrap, wrap_between, wrap_row};
+use super::{col, muted, panel_col, row, wrap_between, wrap_row};
 use crate::api::{Head, Model, Split};
 use crate::app::FoloApp;
 use crate::controls::Btn;
-use crate::theme::{Theme, radius, theme};
+use crate::screens::kit::cli_code_box;
+use crate::theme::{Theme, theme};
 use crate::ui::*;
 
 pub use command::{
@@ -98,8 +96,13 @@ impl FoloApp {
             if can_server_export { Btn::Secondary } else { Btn::Primary },
             "icons/copy.svg",
             move |this, _, cx| {
-                cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(copy_cmd.clone()));
-                this.toast(Tone::Success, copy_title, copy_note.clone().map(Into::into), cx);
+                this.copy_toast(
+                    copy_cmd.clone(),
+                    Tone::Success,
+                    copy_title,
+                    copy_note.clone().map(Into::into),
+                    cx,
+                );
             },
         );
         let is_busy_export = matches!(
@@ -162,37 +165,28 @@ impl FoloApp {
         panel_col(&t)
             .child(panel_header(&t, "Export & CLI").child(row(8.).children(header_badge).child(mode_seg)))
             .child(
-                col(12.)
-                    .p(px(16.))
-                    .child(controls)
-                    .child(
-                        div()
-                            .pad_xy(12., 10.)
-                            .surface_box(t.bg_inset, t.line_subtle, radius::MD)
-                            .child(sm_wrap(t.text_primary, built.command).mono()),
-                    )
-                    .child(
-                        wrap_between(12.)
-                            .child(
-                                col(2.)
-                                    .grow_from(200.)
-                                    .child_some(built.hint, |h| muted_wrap(&t, h))
-                                    .child_some(server_unsupported_reason, |r| sm_wrap(t.warning_text, r))
-                                    .child_some(built.quote_note, |n| sm_wrap(t.warning_text, n)),
-                            )
-                            .child(
-                                row(8.)
-                                    .flex_none()
-                                    .child(
-                                        // Zero-gap wrapper keeps Tab order intact when the disabled trigger unmounts.
-                                        div()
-                                            .row()
-                                            .child(copy_btn)
-                                            .children(disabled_anchor.map(|fh| div().track_focus(&fh))),
-                                    )
-                                    .children(server_btn),
-                            ),
-                    ),
+                col(12.).p(px(16.)).child(controls).child(cli_code_box(&t, built.command, 12., 10.)).child(
+                    wrap_between(12.)
+                        .child(
+                            col(2.)
+                                .grow_from(200.)
+                                .child_some(built.hint, |h| muted_wrap(&t, h))
+                                .child_some(server_unsupported_reason, |r| sm_wrap(t.warning_text, r))
+                                .child_some(built.quote_note, |n| sm_wrap(t.warning_text, n)),
+                        )
+                        .child(
+                            row(8.)
+                                .flex_none()
+                                .child(
+                                    // Zero-gap wrapper keeps Tab order intact when the disabled trigger unmounts.
+                                    div()
+                                        .row()
+                                        .child(copy_btn)
+                                        .children(disabled_anchor.map(|fh| div().track_focus(&fh))),
+                                )
+                                .children(server_btn),
+                        ),
+                ),
             )
             .into_any_element()
     }

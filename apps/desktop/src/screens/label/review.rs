@@ -1,13 +1,9 @@
 //! Image review workspace for Agent Labeling: status & class filters, interactive bounding-box
 //! toolbar, conflict/unsaved-edit notices, stage + box rail, and image filmstrip.
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
-use super::{empty_panel, hstack, panel_col, sm, sm_tnum, sync_disabled_focus, tip, vstack, w_fix};
+use super::{panel_col, sync_disabled_focus, tip};
 use crate::api::{LabelImage, LabelImageStatus, LabelJob};
 use crate::app::FoloApp;
 use crate::controls::Btn;

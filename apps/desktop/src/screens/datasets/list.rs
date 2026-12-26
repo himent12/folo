@@ -2,9 +2,10 @@
 
 use std::cmp::Ordering;
 
-use folo_ui::{AnyElement, Context, Focusable, IntoElement, ParentElement, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
+use folo_ui::Focusable;
 
-use super::{empty_panel, hstack, path_contains_ci, row, sm_tnum, vstack};
+use super::{path_contains_ci, row};
 use crate::api::{Dataset, DatasetFormat, Label, SplitsExt};
 use crate::app::FoloApp;
 use crate::screens::page_header;
@@ -75,14 +76,12 @@ pub fn sort_datasets(list: &mut [Dataset], sort: DatasetSort, desc: bool) {
         let primary = match sort {
             DatasetSort::Name => return dir(cmp_name(a, b)),
             DatasetSort::Images => dir(a.splits.total().cmp(&b.splits.total())),
-            DatasetSort::Boxes => {
-                match (a.stats.as_ref().map(|s| s.boxes), b.stats.as_ref().map(|s| s.boxes)) {
-                    (Some(x), Some(y)) => dir(x.cmp(&y)),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => Ordering::Equal,
-                }
-            }
+            DatasetSort::Boxes => crate::screens::kit::cmp_opt(
+                a.stats.as_ref().map(|s| s.boxes),
+                b.stats.as_ref().map(|s| s.boxes),
+                desc,
+                Ord::cmp,
+            ),
             DatasetSort::Classes => dir(a.classes.len().cmp(&b.classes.len())),
         };
         primary.then_with(|| cmp_name(a, b))

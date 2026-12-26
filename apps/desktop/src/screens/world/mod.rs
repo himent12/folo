@@ -36,14 +36,6 @@ fn form_index<T: 'static>(
     }
 }
 
-pub(super) fn action_space_summary(space: &WorldActionSpace) -> String {
-    match space {
-        WorldActionSpace::Discrete { names } => format!("Discrete ({})", names.len()),
-        WorldActionSpace::Continuous { dim, .. } => format!("Continuous ({dim}D)"),
-        WorldActionSpace::Unknown => "Unknown".into(),
-    }
-}
-
 pub(super) fn fmt_world_size(width: Option<u32>, height: Option<u32>, imgsz: u32) -> String {
     let w = width.unwrap_or(imgsz);
     let h = height.unwrap_or(imgsz);

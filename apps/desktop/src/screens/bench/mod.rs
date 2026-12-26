@@ -18,26 +18,23 @@ mod new_loop;
 mod page;
 mod plan;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Div, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
-    ScrollHandle, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::{Entity, ScrollHandle};
 
 use crate::api::{ApiError, Bench, BenchAxis, BenchEntry, BenchEntryImage, BenchReadiness};
 use crate::app::{FoloApp, Route};
 use crate::controls::Btn;
 use crate::input::TextInput;
 use crate::screens::kit::{self, AppFn, S, ScreenUi as BenchUi, Str};
-use crate::screens::{loading_rows, page_header};
-use crate::theme::{Theme, radius, ty};
+use crate::screens::page_header;
+use crate::theme::{Theme, ty};
 use crate::ui::*;
 use crate::viz::DrawBox;
 use error_analysis::ImageErrorStats;
 
 pub use error_analysis::{EntryImageFilter, EntryImageOrder, entry_image_matches_filter};
-pub(crate) use error_analysis::{MATCH_IOU_THRESHOLD, box_iou};
-pub(super) use kit::{cmp_opt, cmp_opt_f32, col, hstack, hwrap, sm, sm_tnum, tip0, vstack, w_fix};
+pub(crate) use error_analysis::{analyze_boxes, box_iou};
+pub(super) use kit::{cmp_opt, cmp_opt_f32, col, hrow, hstack, panel_sub, sm, table_head, vstack};
 
 type BenchAct = fn(&mut crate::bench::BenchState) -> &mut bool;
 
@@ -64,15 +61,6 @@ pub(super) fn form_row() -> Div {
 }
 pub(super) fn field(t: &Theme, l: &str, ctl: impl IntoElement) -> Div {
     vstack(6.).pair(caption(t, l), ctl)
-}
-pub(super) fn hrow(t: &Theme, g: f32, px_: f32) -> Div {
-    hstack(g).px(px(px_)).rule_b(t)
-}
-pub(super) fn table_head(t: &Theme, g: f32, px_: f32) -> Div {
-    hrow(t, g, px_).h(px(36.)).bg(t.bg_hover)
-}
-pub(super) fn panel_sub(t: &Theme, title: &str, sub: impl Str) -> Div {
-    panel(t).child(panel_header(t, title).child(sm(t.text_tertiary, sub)))
 }
 pub(super) fn panel_card_sub(t: &Theme, min_w: f32, title: &str, sub: impl Str) -> Div {
     panel_sub(t, title, sub).grow_from(min_w)
@@ -173,9 +161,7 @@ impl BenchUi<'_, '_, '_, '_> {
         })
     }
     pub(super) fn board_btn(&mut self, k: &str, l: &'static str, bid: String) -> S {
-        self.sec(k, l, "icons/arrow-left.svg", move |this, w, cx| {
-            this.navigate(Route::Bench(bid.clone()), w, cx)
-        })
+        self.nav_sec(k, l, "icons/arrow-left.svg", Route::Bench(bid))
     }
     pub(super) fn text_field(
         &mut self,
@@ -185,32 +171,14 @@ impl BenchUi<'_, '_, '_, '_> {
         bad: bool,
         submit: bool,
     ) -> Div {
-        let fh = input.read(self.cx).focus_handle(self.cx);
-        let border = if bad {
-            t.danger_solid
-        } else if fh.is_focused(self.w) {
-            t.accent_line
-        } else {
-            t.line_control
-        };
-        div()
-            .relative()
-            .w(px(w_px))
-            .h(px(32.))
-            .px(px(10.))
-            .row()
-            .surface_box(t.bg_raised, border, radius::MD)
-            .text_size(px(ty::SM.size))
-            .when(submit, |d| {
-                d.on_key_down(self.cx.listener(|this, ev: &folo_ui::KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.control {
-                        this.submit_new_bench(cx);
-                        cx.stop_propagation();
-                    }
-                }))
+        if submit {
+            self.app.enter_input_box(t, input, 32., ty::SM.size, bad, self.w, self.cx, |this, _, cx| {
+                this.submit_new_bench(cx)
             })
-            .child_if(self.app.ring(&fh, self.w), || crate::app::focus_ring(t, radius::MD))
-            .child(input)
+        } else {
+            kit::input_box(t, self.app, input, 32., 10., ty::SM.size, false, bad, self.w, self.cx)
+        }
+        .w(px(w_px))
     }
 }
 
@@ -250,7 +218,6 @@ impl FoloApp {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let header = page_header(t, title, "", vec![]);
         let err = entries_for
             .and_then(|id| self.bench.entries.get(id).and_then(|l| l.error()))
             .or_else(|| self.bench.list.error())
@@ -259,21 +226,6 @@ impl FoloApp {
         let loading = self.bench.list.is_loading()
             || self.bench_discovering()
             || entries_for.is_some_and(|id| self.bench.entries.get(id).is_none_or(|l| l.is_loading()));
-        let body = if let Some(e) = err {
-            self.error_panel(&e, retry_key, w, cx)
-        } else if loading {
-            panel(t).child(loading_rows(t, skel.0, skel.1)).into_any_element()
-        } else {
-            panel(t)
-                .child(empty_state(
-                    t,
-                    "icons/circle-alert.svg",
-                    not_found,
-                    "It may have been deleted.",
-                    Tone::Neutral,
-                ))
-                .into_any_element()
-        };
-        self.page_frame(t, header, body, cx)
+        self.detail_missing_page(t, title, err.as_ref(), loading, retry_key, skel, not_found, w, cx)
     }
 }

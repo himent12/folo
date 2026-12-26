@@ -1,9 +1,8 @@
 //! A benchmark's page: its header and its tabs.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
 use super::format::{is_generated_bench, source_line};
-use super::{hstack, vstack};
 use crate::api::time;
 use crate::app::FoloApp;
 use crate::bench::BenchTab;
@@ -73,10 +72,9 @@ impl FoloApp {
             } else {
                 let bid = b.id.clone();
                 vec![
-                    u.opt(
+                    u.opt_sec(
                         "bench-del",
                         "Delete",
-                        Btn::Secondary,
                         Some("icons/trash-2.svg"),
                         b.active.then_some("Stop its running entries and loops first"),
                         move |this, w, cx| {

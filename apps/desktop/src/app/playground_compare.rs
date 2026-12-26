@@ -219,12 +219,10 @@ impl FoloApp {
     }
 
     pub(super) fn reconcile_play_model_b(&mut self, cx: &mut Context<Self>) {
-        let missing_id = {
-            let Some(models) = self.store.models.ready() else { return };
-            self.play_compare.model_b.clone().filter(|id| !models.iter().any(|m| m.id == *id))
-        };
-        if let Some(id) = missing_id {
-            let name = self.deleted.get(&id).cloned().unwrap_or(id);
+        if self.store.models.ready().is_none() {
+            return;
+        }
+        if let Some(name) = self.missing_play_model_name(&self.play_compare.model_b) {
             self.drop_play_model_b(Some(name));
         }
         if !self.play_compare.enabled {
@@ -415,8 +413,8 @@ impl FoloApp {
             .collect()
     }
 
-    /// Shared save-path prompt + background writer + success/failure toast for Playground exports.
-    pub(super) fn save_export_file(
+    /// Shared save-path prompt + background writer + success/failure toast for file exports.
+    pub(crate) fn save_export_file(
         &mut self,
         suggested: String,
         ok_title: impl Into<SharedString>,
@@ -433,10 +431,11 @@ impl FoloApp {
             this.update(cx, |this, cx| match res {
                 Ok(detail) => {
                     let (reveal, shown) = (path.clone(), display_path(&path.to_string_lossy()));
+                    let body = if detail.is_empty() { shown } else { format!("{shown} · {detail}") };
                     this.toast_with(
                         Tone::Success,
                         ok_title,
-                        Some(format!("{shown} · {detail}").into()),
+                        Some(body.into()),
                         Some(("Show in folder".into(), act(move |_, _, cx| cx.reveal_path(&reveal)))),
                         cx,
                     );

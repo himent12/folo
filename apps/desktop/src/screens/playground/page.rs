@@ -1,6 +1,6 @@
 //! Playground page layout, visible detection/export helpers, and validation sample selection.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use crate::screens::kit::prelude::*;
 
 use super::{BatchQaFilter, col};
 use crate::api::{ImageInfo, ModelMetrics, PredictResponse, ScoredBox, Split};
@@ -76,13 +76,8 @@ pub(crate) fn detections_json(
         truncated: bool,
         model: &'a str,
         image: &'a str,
-        conf: f32,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        per_class_conf: Option<&'a std::collections::BTreeMap<u32, f32>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        iou: Option<f32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        class_filter: Option<u32>,
+        #[serde(flatten)]
+        filter: super::PlayExportFilter<'a>,
         detections: &'a [&'a ScoredBox],
     }
     Ok(serde_json::to_string_pretty(&Export {
@@ -91,10 +86,7 @@ pub(crate) fn detections_json(
         truncated,
         model,
         image,
-        conf,
-        per_class_conf: per_class_conf.filter(|m| !m.is_empty()),
-        iou,
-        class_filter,
+        filter: super::PlayExportFilter::new(conf, per_class_conf, iou, class_filter),
         detections: boxes,
     })?)
 }
@@ -176,13 +168,12 @@ impl FoloApp {
         let Some(built) = self.build_play_export_json() else { return };
         match built {
             Ok((json, _, summary)) => {
-                cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(json));
                 let title = if self.play_compare.enabled {
                     "Copied A/B compare JSON"
                 } else {
                     "Copied detection JSON"
                 };
-                self.toast(Tone::Success, title, Some(summary.into()), cx);
+                self.copy_toast(json, Tone::Success, title, Some(summary.into()), cx);
             }
             Err(e) => self.toast(Tone::Danger, "JSON export failed", Some(e.to_string().into()), cx),
         }

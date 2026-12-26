@@ -1,13 +1,13 @@
 //! RL Policies tab: saved RL policies trained from runs, with return metrics, size,
 //! "Use as base" handoff back into Studio, and Delete action.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, px};
+use crate::screens::kit::prelude::*;
 
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::rl::RlTab;
 use crate::screens::overview::kit::*;
-use crate::screens::{loading_rows, th};
+use crate::screens::th;
 use crate::store::Load;
 use crate::theme::{Theme, size as tsize, space, ty};
 use crate::ui::*;
@@ -22,9 +22,9 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match &self.rl.policies {
-            Load::Idle | Load::Loading => panel_col(t)
-                .pair(panel_header(t, "Saved RL Policies"), loading_rows(t, "rl-policies-load", 3))
-                .into_any_element(),
+            Load::Idle | Load::Loading => {
+                titled_loading_panel(t, panel_header(t, "Saved RL Policies"), "rl-policies-load", 3)
+            }
             Load::Failed(e) => self.error_panel(e, "rl-policies-retry", window, cx),
             Load::Ready(policies) if policies.is_empty() => empty_panel(
                 t,
@@ -48,7 +48,6 @@ impl FoloApp {
                     .into_iter()
                     .map(|p| {
                         let busy = self.rl.busy_policies.contains(&p.id);
-                        let (sz_val, sz_unit) = bytes(p.size_bytes);
                         let base_id = format!("omni-rl:{}", p.id);
                         let mut ui = self.kit(window, cx);
                         let use_btn = ui.sec(
@@ -95,17 +94,13 @@ impl FoloApp {
                                 t.text_primary,
                                 p.mean_return.map_or_else(|| "–".into(), |v| format!("{v:.2}")),
                             ))
-                            .child(tnum_cell(76., t.text_tertiary, format!("{sz_val} {sz_unit}")))
+                            .child(tnum_cell(76., t.text_tertiary, fmt_pair(bytes(p.size_bytes))))
                             .child(right_cell(188., hstack(space::S_1_5).pair(use_btn, del_btn)))
                             .into_any_element()
                     })
                     .collect();
 
-                panel_col(t)
-                    .child(panel_header(t, "Saved RL Policies"))
-                    .child(head)
-                    .child(vstack(space::S_0_5).py(px(space::S_1)).children(rows))
-                    .into_any_element()
+                dense_table_panel(t, panel_header(t, "Saved RL Policies"), head, rows)
             }
         }
     }

@@ -4,19 +4,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
+use folo_ui::Focusable;
 use folo_vision::{OperatingPoint, ThresholdCalibration};
 use serde_json::Value;
 
 use super::{bar_4px, card_box, center_box, col, hover_bg, row, surface, tnum_xs, wrap_row};
 use crate::api::ScoredBox;
 use crate::app::FoloApp;
-use crate::controls::Btn;
-use crate::theme::{Theme, radius, ty};
+use crate::theme::{Theme, radius};
 use crate::ui::*;
 
 /// Maximum JSON bytes accepted when importing a thresholds file from disk.
@@ -570,13 +566,9 @@ fn thresh_step_btn(
         .center()
         .tooltip(crate::controls::tip(tip_s, None));
     if off {
-        return b
-            .opacity(0.45)
-            .cursor_not_allowed()
-            .child(text(ty::XS, t.text_tertiary).child(glyph))
-            .into_any_element();
+        return b.opacity(0.45).cursor_not_allowed().child(xs(t.text_tertiary, glyph)).into_any_element();
     }
-    u.bind_sm(hover_bg(t, b).child(text(ty::XS, t.text_primary).child(glyph)), &key, move |a, _, cx| {
+    u.bind_sm(hover_bg(t, b).child(xs(t.text_primary, glyph)), &key, move |a, _, cx| {
         let cur = effective_conf(a.play_conf, &a.play_thresholds.per_class, cid);
         a.set_play_class_conf(cid, round_conf((cur + delta).clamp(0.0, 1.0)), cx);
     })
@@ -603,9 +595,7 @@ impl FoloApp {
                     12.,
                     t.text_tertiary,
                 ),
-                text(ty::SM, if ov > 0 || expanded { t.text_primary } else { t.text_secondary })
-                    .med()
-                    .child("Per-class"),
+                sm(if ov > 0 || expanded { t.text_primary } else { t.text_secondary }, "Per-class").med(),
             )
             .children((ov > 0).then(|| badge(t, ov.to_string(), Tone::Accent)));
         self.kit(window, cx)
@@ -664,10 +654,9 @@ impl FoloApp {
                     "Save ThresholdCalibration JSON file for `folo predict --thresholds`",
                     |a, _, cx| a.export_play_thresholds_json(cx),
                 ))
-                .child(u.opt(
+                .child(u.opt_sec(
                     "play-thr-reset-all",
                     "Reset all",
-                    Btn::Secondary,
                     "icons/refresh-cw.svg",
                     reset_disabled,
                     |a, w, cx| {
@@ -694,23 +683,19 @@ impl FoloApp {
                 });
                 card_box(t.bg_inset, t.line_subtle, 8., 6.)
                     .child(input_el)
-                    .child_some(err_msg, |msg| text(ty::XS, t.danger_text).whitespace_normal().child(msg))
+                    .child_some(err_msg, |msg| xs_wrap(t.danger_text, msg))
                     .child(wrap_row(6.).child(apply).child(load).child(cancel))
             });
             (actions, import_box)
         };
 
         let note = self.play_thresholds.import_note.clone().map(|msg| {
-            div()
-                .pad_xy(8., 5.)
-                .rounded(px(radius::SM))
-                .bg(t.accent_muted)
-                .child(text(ty::XS, t.accent_text).whitespace_normal().child(msg))
+            div().pad_xy(8., 5.).rounded(px(radius::SM)).bg(t.accent_muted).child(xs_wrap(t.accent_text, msg))
         });
         let legacy_note = (!self.play_thresholds.per_class.is_empty() && self.play_target.is_none() && !self.store.supports_threshold_calibration()).then(|| {
             surface(t.bg_raised, t.line_subtle, radius::SM)
                 .pad_xy(8., 5.)
-                .child(text(ty::XS, t.text_secondary).whitespace_normal().child("Desktop filters per-class overrides after the server's 300-box cap; switch to Local inference or update folo serve for exact pre-cap filtering."))
+                .child(xs_wrap(t.text_secondary, "Desktop filters per-class overrides after the server's 300-box cap; switch to Local inference or update folo serve for exact pre-cap filtering."))
         });
 
         let filter_query = if classes.len() > 8 {
@@ -768,10 +753,9 @@ impl FoloApp {
                     .when(overridden, |d| d.bg(t.bg_inset))
                     .child(class_swatch(t, cid, 8.))
                     .child(
-                        text(ty::XS, if overridden { t.text_primary } else { t.text_secondary })
+                        xs(if overridden { t.text_primary } else { t.text_secondary }, name)
                             .w_fix(68.)
-                            .ellipsis()
-                            .child(name),
+                            .ellipsis(),
                     )
                     .child(bar_4px(t.line_subtle, eff.clamp(0.0, 1.0), bar_c).min_w(px(24.)))
                     .child(dec)
@@ -792,7 +776,7 @@ impl FoloApp {
             } else {
                 "No classes match that filter."
             };
-            div().pad(4.).child(text(ty::XS, t.text_tertiary).child(msg)).into_any_element()
+            div().pad(4.).child(xs(t.text_tertiary, msg)).into_any_element()
         } else {
             col(2.)
                 .id("play-thr-list")

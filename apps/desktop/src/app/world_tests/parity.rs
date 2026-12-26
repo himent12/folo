@@ -2,7 +2,6 @@
 
 use crate::api::mock::MockBackend;
 use crate::api::*;
-use crate::app::test_helpers::{assert_sprites_unclipped, sprites_in};
 use crate::world::{WorldTab, frame_key_from_url};
 
 use super::{open_world, sess_req, step_req};
@@ -176,7 +175,7 @@ fn world_models_and_runs_fit_without_clipping_at_1120px_full_sidebar() {
         "world-model-f32-wm_arena",
         "world-model-play-wm_arena",
     ]);
-    assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(1120.), "World Models at 1120px");
+    h.assert_unclipped(1120., "World Models at 1120px");
 
     h.activate_settle("world-model-play-wm_arena");
     h.check(|t| t.world.tab == WorldTab::Playground && t.world_session().model_id == "wm_arena");
@@ -192,7 +191,7 @@ fn world_models_and_runs_fit_without_clipping_at_1120px_full_sidebar() {
         "world-run-test-best",
         "world-run-test-last",
     ]);
-    assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(1120.), "World Runs at 1120px");
+    h.assert_unclipped(1120., "World Runs at 1120px");
 
     h.mutate_settle(|t| {
         if let Some(first) = t.world.runs.ready_mut().and_then(|l| l.runs.first_mut()) {
@@ -201,11 +200,7 @@ fn world_models_and_runs_fit_without_clipping_at_1120px_full_sidebar() {
         }
     });
     h.frame();
-    assert_sprites_unclipped(
-        sprites_in(h.scene(), |_| true),
-        Some(1120.),
-        "World Runs W×H+Mem+VAE at 1120px",
-    );
+    h.assert_unclipped(1120., "World Runs W×H+Mem+VAE at 1120px");
 }
 
 #[test]
@@ -235,7 +230,7 @@ fn rl_lab_example_has_keyboard_replay_and_never_trains_on_demo() {
         lab.frames.len()
     });
     assert!(frames > 1);
-    assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(1120.), "RL Lab at 1120px");
+    h.assert_unclipped(1120., "RL Lab at 1120px");
     h.activate_settle("rl-next");
     assert_eq!(h.read(|t| t.world.rl.index), 1);
     h.activate_settle("rl-prev");
@@ -286,7 +281,7 @@ fn rl_lab_preserves_busy_setup_and_recovers_only_disconnected_experiments() {
     });
     h.assert_mounted(&["rl-stop", "rl-env", "rl-budget", "rl-retry", "rl-metric"]);
     h.frame();
-    assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(960.), "RL Lab during world training");
+    h.assert_unclipped(960., "RL Lab during world training");
     let budget = h.read(|t| t.world.rl.budget);
     h.focus("rl-budget");
     h.press_settle("end");

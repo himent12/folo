@@ -1,15 +1,12 @@
 //! Playground batch UI: compact filmstrip, QA filter chips, failure banner, QA-excluded rail, and batch export bar.
 
-use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use crate::screens::kit::prelude::*;
 
 use super::batch::{
     BatchItemStatus, BatchQaFilter, BatchSummary, batch_action_labels, batch_filmstrip_max_tiles,
     batch_tile_label,
 };
-use super::{between, col, muted_wrap, row, section_bar, surface, wrap_row};
+use super::{between, col, row, section_bar, surface, wrap_row};
 use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::theme::{Theme, alpha, radius, ty};
@@ -58,8 +55,8 @@ impl FoloApp {
                 .pair(
                     col(2.)
                         .grow()
-                        .child(text(ty::SM, t.danger_text).child(format!("Could not load {item_name}")))
-                        .child(text(ty::XS, t.text_secondary).whitespace_normal().child(detail)),
+                        .child(sm(t.danger_text, format!("Could not load {item_name}")))
+                        .child(xs_wrap(t.text_secondary, detail)),
                     row(6.).flex_none().pair(retry, next),
                 )
                 .into_any_element(),
@@ -237,7 +234,7 @@ impl FoloApp {
         div()
             .col()
             .flex_none()
-            .child(panel_header(t, title).h(px(32.)).child(text(ty::SM, t.text_tertiary).child(badge_text)))
+            .child(panel_header(t, title).h(px(32.)).child(sm(t.text_tertiary, badge_text)))
             .child(section_bar(t, 8.).child(self.play_batch_export_row(window, cx)))
             .child(div().pad(12.).child(muted_wrap(t, body_text)))
             .into_any_element()
@@ -359,7 +356,7 @@ impl FoloApp {
             });
             row(8.)
                 .h(px(32.))
-                .pair(text(ty::XS, t.text_tertiary).child("No batch images match this QA filter."), show_all)
+                .pair(xs(t.text_tertiary, "No batch images match this QA filter."), show_all)
                 .into_any_element()
         } else {
             let active_pos = active_pos.unwrap_or(0);
@@ -402,18 +399,18 @@ impl FoloApp {
                     .gap(px(6.))
                     .child(div().size(px(6.)).rounded_full().flex_none().bg(dot_color))
                     .child(
-                        text(ty::XS, if is_cur { t.text_primary } else { t.text_secondary })
-                            .mono()
-                            .font_weight(if is_cur { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                            .grow()
-                            .ellipsis()
-                            .child(batch_tile_label(item.name.as_ref()).to_string()),
+                        xs(
+                            if is_cur { t.text_primary } else { t.text_secondary },
+                            batch_tile_label(item.name.as_ref()).to_string(),
+                        )
+                        .mono()
+                        .med()
+                        .grow()
+                        .ellipsis(),
                     )
                     .child(
-                        text(ty::XS, if is_failed { t.danger_text } else { t.text_tertiary })
-                            .tnum()
-                            .flex_none()
-                            .child(count_str),
+                        xs_tnum(if is_failed { t.danger_text } else { t.text_tertiary }, count_str)
+                            .flex_none(),
                     );
                     self.kit(window, cx)
                         .bind_sm(el, &key, move |a, _, cx| a.select_play_batch_item(idx, cx))
@@ -435,7 +432,7 @@ impl FoloApp {
                         row(6.)
                             .min_w_0()
                             .child(prev_btn)
-                            .child(text(ty::SM, t.text_primary).med().tnum().flex_none().child(counter_label))
+                            .child(sm_tnum(t.text_primary, counter_label).med().flex_none())
                             .child(next_btn)
                             .child(
                                 text(
