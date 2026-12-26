@@ -6,76 +6,68 @@ use std::{
     time::Duration,
 };
 
-use super::{draw, draw_one, open, open_sized, quads, sb, solid, sprites};
+use super::{Win, box_div, draw_one, open, open_sized, quads, sb, solid, sprites};
 use crate::{
-    AnchoredFitMode, Animation, AnimationExt, AnyElement, AnyWindowHandle, AppContext, Bounds, BoxShadow,
-    Corner, Div, Edges, HeadlessApp, InteractiveElement, IntoElement, ParentElement, PathBuilder, SpriteKind,
-    Styled, anchored, canvas, deferred, div, ease_out_quint, fill, hsla, point, px, rgb, size, svg,
+    AnchoredFitMode, Animation, AnimationExt, AnyElement, Bounds, BoxShadow, Corner, Div, Edges,
+    InteractiveElement, IntoElement, ParentElement, PathBuilder, SpriteKind, Styled, anchored, canvas,
+    deferred, div, ease_out_quint, fill, hsla, point, px, rgb, size, svg,
 };
 
 #[test]
 fn views_canvas_svg_deferred_anchored_and_animation() {
-    let (mut app, w) = open(|_, _| {
-        div()
-            .size_full()
-            .bg(rgb(0x102030))
-            .child(div().w(px(100.)).h(px(50.)).bg(rgb(0xff0000)))
-            .into_any_element()
-    });
-    let qs = quads(&draw(&mut app, w));
+    let mut win =
+        open(|_, _| div().size_full().bg(rgb(0x102030)).child(box_div(100., 50.).bg(rgb(0xff0000))));
+    let qs = quads(win.draw());
     assert_eq!(
         (qs.len(), qs[0].bounds, qs[1].bounds, solid(&qs[1])),
         (2, sb(0., 0., 400., 300.), sb(0., 0., 100., 50.), rgb(0xff0000).into())
     );
-    assert!(!app.is_dirty(w));
+    assert!(!win.is_dirty());
 
     let renders = Rc::new(Cell::new(0));
     let r2 = renders.clone();
-    let (mut app, w) = open(move |_, _| {
+    let mut win = open(move |_, _| {
         r2.set(r2.get() + 1);
-        div().size_full().into_any_element()
+        div().size_full()
     });
-    draw(&mut app, w);
-    draw(&mut app, w);
+    win.frame();
+    win.frame();
     assert_eq!(renders.get(), 1);
-    app.update(|cx| w.update(cx, |root, _, cx| cx.notify(root.entity_id())).unwrap());
-    assert!(app.is_dirty(w));
-    draw(&mut app, w);
+    win.app.update(|cx| win.handle.update(cx, |root, _, cx| cx.notify(root.entity_id())).unwrap());
+    assert!(win.is_dirty());
+    win.frame();
     assert_eq!(renders.get(), 2);
 
     // Notify during render does not loop forever.
-    let (mut app, w) = open(|_, cx| {
+    let mut win = open(|_, cx| {
         cx.notify();
-        div().size_full().into_any_element()
+        div().size_full()
     });
-    draw(&mut app, w);
-    app.run_until_idle();
-    assert!(!app.is_dirty(w));
+    win.frame();
+    win.app.run_until_idle();
+    assert!(!win.is_dirty());
 
     // Canvas + SVG + Deferred.
     let seen = Rc::new(RefCell::new(None));
     let s2 = seen.clone();
-    let qs = quads(&draw_one(move |_, _| {
+    let qs = quads(&draw_one(move || {
         let s = s2.clone();
-        div()
-            .p(px(10.))
-            .child(
-                canvas(
-                    move |b, _, _| {
-                        *s.borrow_mut() = Some(b);
-                        b.size.width
-                    },
-                    |b, w, win, _| {
-                        win.paint_quad(fill(Bounds::new(b.origin, size(w / 2., px(5.))), rgb(0x00ff00)))
-                    },
-                )
-                .w(px(40.))
-                .h(px(20.))
-                .bg(rgb(0x0000ff))
-                .border_1()
-                .border_color(rgb(0xffffff)),
+        div().p(px(10.)).child(
+            canvas(
+                move |b, _, _| {
+                    *s.borrow_mut() = Some(b);
+                    b.size.width
+                },
+                |b, w, win, _| {
+                    win.paint_quad(fill(Bounds::new(b.origin, size(w / 2., px(5.))), rgb(0x00ff00)))
+                },
             )
-            .into_any_element()
+            .w(px(40.))
+            .h(px(20.))
+            .bg(rgb(0x0000ff))
+            .border_1()
+            .border_color(rgb(0xffffff)),
+        )
     }));
     assert_eq!(*seen.borrow(), Some(Bounds::new(point(px(10.), px(10.)), size(px(40.), px(20.)))));
     assert_eq!(
@@ -84,12 +76,11 @@ fn views_canvas_svg_deferred_anchored_and_animation() {
     );
     assert!(qs[2..].iter().all(|q| q.border_color == rgb(0xffffff).into()));
 
-    let sp = sprites(&draw_one(|_, _| {
+    let sp = sprites(&draw_one(|| {
         div()
             .p(px(4.))
             .child(svg().path("icons/square.svg").size(px(16.)).text_color(rgb(0x00ff00)))
             .child(svg().path("icons/square.svg").size(px(16.)))
-            .into_any_element()
     }));
     assert_eq!(
         (sp.len(), sp[0].bounds, sp[0].kind, sp[0].color),
@@ -98,7 +89,7 @@ fn views_canvas_svg_deferred_anchored_and_animation() {
 
     let obs = Rc::new(RefCell::new(None));
     let o2 = obs.clone();
-    let qs = quads(&draw_one(move |_, _| {
+    let qs = quads(&draw_one(move || {
         let o = o2.clone();
         div()
             .size_full()
@@ -116,7 +107,6 @@ fn views_canvas_svg_deferred_anchored_and_animation() {
                 )
                 .size(px(20.)),
             ))
-            .into_any_element()
     }));
     assert_eq!(
         qs.iter().map(solid).collect::<Vec<_>>(),
@@ -128,16 +118,13 @@ fn views_canvas_svg_deferred_anchored_and_animation() {
     );
 
     // Anchored snapping & corner switch.
-    let qs = quads(&draw_one(|_, _| {
-        div()
-            .size_full()
-            .child(
-                anchored()
-                    .position(point(px(380.), px(290.)))
-                    .snap_to_window_with_margin(px(8.))
-                    .child(div().w(px(100.)).h(px(40.)).bg(rgb(0xff0000))),
-            )
-            .into_any_element()
+    let qs = quads(&draw_one(|| {
+        div().size_full().child(
+            anchored()
+                .position(point(px(380.), px(290.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(box_div(100., 40.).bg(rgb(0xff0000))),
+        )
     }));
     assert_eq!(qs[0].bounds, sb(292., 252., 100., 40.));
     let limits = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(300.)));
@@ -168,29 +155,25 @@ fn views_canvas_svg_deferred_anchored_and_animation() {
     // Standard animation lifecycle + easing/repeat.
     let prog = Rc::new(RefCell::new(Vec::new()));
     let p2 = prog.clone();
-    let (mut app, w) = open(move |_, _| {
+    let mut win = open(move |_, _| {
         let p = p2.clone();
-        div()
-            .id("root")
-            .size_full()
-            .child(div().size(px(10.)).with_animation(
-                "fade",
-                Animation::new(Duration::from_millis(100)),
-                move |el, v| {
-                    p.borrow_mut().push(v);
-                    el.bg(hsla(0., 0., 0., v))
-                },
-            ))
-            .into_any_element()
+        div().id("root").size_full().child(div().size(px(10.)).with_animation(
+            "fade",
+            Animation::new(Duration::from_millis(100)),
+            move |el, v| {
+                p.borrow_mut().push(v);
+                el.bg(hsla(0., 0., 0., v))
+            },
+        ))
     });
-    draw(&mut app, w);
-    assert!(app.is_dirty(w));
-    app.advance_clock(Duration::from_millis(50));
-    draw(&mut app, w);
-    app.advance_clock(Duration::from_millis(60));
-    draw(&mut app, w);
+    win.frame();
+    assert!(win.is_dirty());
+    win.advance_ms(50);
+    win.frame();
+    win.advance_ms(60);
+    win.frame();
     assert_eq!(
-        (prog.borrow().as_slice(), app.is_dirty(w), solid(&quads(&draw(&mut app, w))[0]).a),
+        (prog.borrow().as_slice(), win.is_dirty(), solid(&quads(win.draw())[0]).a),
         (&[0.0, 0.5, 1.0][..], false, 1.0)
     );
     let (p, done) = crate::elements::animation::progress(
@@ -222,7 +205,7 @@ fn animated(
     }
 }
 
-fn opacity_tree(paint_only: bool) -> AnyElement {
+fn opacity_tree(paint_only: bool) -> impl IntoElement {
     let breathe: Rc<dyn Fn(f32) -> f32> = Rc::new(|p| 0.7 + 0.3 * (p * std::f32::consts::TAU).cos());
     let shimmer: Rc<dyn Fn(f32) -> f32> =
         Rc::new(|p| 0.55 + 0.45 * ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5));
@@ -289,33 +272,30 @@ fn opacity_tree(paint_only: bool) -> AnyElement {
             Rc::new(|p| p),
             panel,
         ))
-        .into_any_element()
 }
 
 #[test]
 fn opacity_animation_parity_completion_and_nan_sanitization() {
-    let (mut old, ow) = open_sized(size(px(220.), px(130.)), 1.5, |_, _| opacity_tree(false));
-    let (mut new, nw) = open_sized(size(px(220.), px(130.)), 1.5, |_, _| opacity_tree(true));
-    assert_eq!(old.frame(ow), new.frame(nw));
-    let frame_no = |app: &HeadlessApp, w: AnyWindowHandle| {
-        app.read(|cx| cx.windows.get(&w.id).and_then(|w| w.as_ref()).map_or(0, |w| w.frame_times.frame))
-    };
-    let (mut shown, mut redraws) = (old.frame(ow).clone(), 0);
+    let mut old = open_sized(size(px(220.), px(130.)), 1.5, |_, _| opacity_tree(false));
+    let mut new = open_sized(size(px(220.), px(130.)), 1.5, |_, _| opacity_tree(true));
+    assert_eq!(old.frame(), new.frame());
+    let frame_no = |win: &Win| win.read(|w| w.frame_times.frame);
+    let (mut shown, mut redraws) = (old.frame().clone(), 0);
     for step in 1..=200 {
-        old.advance_clock(Duration::from_millis(13));
-        new.advance_clock(Duration::from_millis(13));
-        assert!(new.wants_frame(nw) && !new.is_dirty(nw));
-        let expected = old.frame(ow).clone();
-        let before = frame_no(&new, nw);
-        let frame = new.frame(nw).clone();
-        if frame_no(&new, nw) != before {
+        old.advance_ms(13);
+        new.advance_ms(13);
+        assert!(new.wants_frame() && !new.is_dirty());
+        let expected = old.frame().clone();
+        let before = frame_no(&new);
+        let frame = new.frame().clone();
+        if frame_no(&new) != before {
             shown = expected.clone();
             redraws += 1;
         }
         assert!(frame == shown, "tick {} ms", step * 13);
         if step % 25 == 0 {
-            new.update(|cx| cx.update_window(nw, |_, w, _| w.refresh())).unwrap();
-            assert!(new.frame(nw) == &expected, "full redraw {} ms", step * 13);
+            new.with(|w, _| w.refresh());
+            assert!(new.frame() == &expected, "full redraw {} ms", step * 13);
             shown = expected;
         }
     }
@@ -323,57 +303,52 @@ fn opacity_animation_parity_completion_and_nan_sanitization() {
 
     let open_anim = |id: &'static str, anim: Animation, curve: fn(f32) -> f32| {
         open_sized(size(px(40.), px(40.)), 1.0, move |_, _| {
-            div()
-                .size_full()
-                .child(div().size(px(20.)).bg(hsla(0., 0., 0., 1.)).with_opacity_animation(
-                    id,
-                    anim.clone(),
-                    curve,
-                ))
-                .into_any_element()
+            div().size_full().child(div().size(px(20.)).bg(hsla(0., 0., 0., 1.)).with_opacity_animation(
+                id,
+                anim.clone(),
+                curve,
+            ))
         })
     };
-    let alpha = |app: &mut HeadlessApp, w: AnyWindowHandle| quads(app.scene(w)).first().map(|q| solid(q).a);
+    let alpha = |win: &mut Win| quads(win.scene()).first().map(|q| solid(q).a);
 
     for (id, ms, curve, want) in
         [("fade", 250u64, (|p: f32| p * 0.5) as fn(f32) -> f32, 0.5f32), ("exact", 100, |p| p * 0.6, 0.6)]
     {
-        let (mut app, w) = open_anim(id, Animation::new(Duration::from_millis(100)), curve);
-        app.frame(w);
-        assert!(app.wants_frame(w));
-        app.advance_clock(Duration::from_millis(ms));
-        app.frame(w);
-        assert!(!app.wants_frame(w) && alpha(&mut app, w) == Some(want));
+        let mut win = open_anim(id, Animation::new(Duration::from_millis(100)), curve);
+        win.frame();
+        assert!(win.wants_frame());
+        win.advance_ms(ms);
+        win.frame();
+        assert!(!win.wants_frame() && alpha(&mut win) == Some(want));
     }
     for anim in [Animation::new(Duration::ZERO), Animation::new(Duration::ZERO).repeat()] {
-        let (mut app, w) = open_anim("zero", anim, |p| p * 0.4);
-        app.frame(w);
-        assert!(!app.wants_frame(w) && alpha(&mut app, w) == Some(0.4));
+        let mut win = open_anim("zero", anim, |p| p * 0.4);
+        win.frame();
+        assert!(!win.wants_frame() && alpha(&mut win) == Some(0.4));
     }
-    let (mut app, w) = open_anim("nan", Animation::new(Duration::from_millis(100)).repeat(), |p| {
+    let mut win = open_anim("nan", Animation::new(Duration::from_millis(100)).repeat(), |p| {
         if p < 0.25 { f32::NAN } else { 0.4 }
     });
-    app.frame(w);
-    assert_eq!(alpha(&mut app, w), Some(1.0));
-    app.advance_clock(Duration::from_millis(50));
-    app.frame(w);
-    assert_eq!(alpha(&mut app, w), Some(0.4));
+    win.frame();
+    assert_eq!(alpha(&mut win), Some(1.0));
+    win.advance_ms(50);
+    win.frame();
+    assert_eq!(alpha(&mut win), Some(0.4));
 }
 
 #[test]
 fn opacity_ticks_preserve_damage_and_reveal_covered_tiles_after_a_pending_draw() {
     let background = Rc::new(Cell::new(0x102030));
     let color = background.clone();
-    let (mut app, window) = open_sized(size(px(192.), px(128.)), 1., move |_, _| {
-        div()
-            .size_full()
-            .bg(rgb(color.get()))
-            .child(div().absolute().left(px(64.)).size(px(128.)).bg(rgb(0xffffff)).with_opacity_animation(
+    let mut win = open_sized(size(px(192.), px(128.)), 1., move |_, _| {
+        div().size_full().bg(rgb(color.get())).child(
+            div().absolute().left(px(64.)).size(px(128.)).bg(rgb(0xffffff)).with_opacity_animation(
                 "cover",
                 Animation::new(Duration::from_secs(1)).repeat(),
                 |p| (1. - 2. * p).abs(),
-            ))
-            .into_any_element()
+            ),
+        )
     });
     let mut reference = crate::raster::Renderer::with_threads(1);
     let mut expected = crate::Framebuffer::new(192, 128);
@@ -382,24 +357,24 @@ fn opacity_ticks_preserve_damage_and_reveal_covered_tiles_after_a_pending_draw()
             // Like a draw during key dispatch or a UI Automation snapshot, this updates the
             // scene without presenting. Even tiles outside the moving group have changed.
             background.set(0x604020);
-            app.update(|cx| cx.update_window(window, |_, w, cx| w.draw(cx))).unwrap();
+            win.with(|w, cx| w.draw(cx));
         }
         if step == 8 {
             reference.invalidate();
-            app.update(|cx| cx.update_window(window, |_, w, _| w.renderer.invalidate())).unwrap();
+            win.with(|w, _| w.renderer.invalidate());
         }
         if step > 0 {
-            app.advance_clock(Duration::from_millis(250));
+            win.advance_ms(250);
         }
-        let actual = app.frame(window).clone();
+        let actual = win.frame().clone();
         assert_eq!(actual.pixel(0, 0), background.get());
         match step % 4 {
             0 => assert_eq!(actual.pixel(191, 127), 0xffffff),
             2 => assert_eq!(actual.pixel(191, 127), background.get()),
             _ => {}
         }
-        let damage = reference.render(app.scene(window), crate::GlyphBlend::IDENTITY, &mut expected);
-        let presented = app.update(|cx| cx.update_window(window, |_, w, _| w.damage.clone())).unwrap();
+        let damage = reference.render(win.scene(), crate::GlyphBlend::IDENTITY, &mut expected);
+        let presented = win.with(|w, _| w.damage.clone());
         assert_eq!(presented, damage, "damage at step {step}");
         assert!(actual == expected, "pixels at step {step}");
     }
@@ -414,7 +389,7 @@ fn bench_opacity_ticks() {
     use std::time::Instant;
 
     for (width, height, rows) in [(1280, 800, 20), (2560, 1440, 38)] {
-        let (mut app, window) = open_sized(size(px(width as f32), px(height as f32)), 1.5, move |_, _| {
+        let mut win = open_sized(size(px(width as f32), px(height as f32)), 1.5, move |_, _| {
             let mut list =
                 div().size_full().flex().flex_col().bg(rgb(0x14151a)).text_color(rgb(0xe6e6eb)).child(
                     div().h(px(48.)).flex().items_center().gap(px(12.)).child("Training runs").child(
@@ -442,10 +417,9 @@ fn bench_opacity_ticks() {
                         .child("2h 16m remaining"),
                 );
             }
-            list.into_any_element()
+            list
         });
-        app.frame(window);
-        let mut scene = app.scene(window).clone();
+        let mut scene = win.draw().clone();
         assert_eq!(scene.opacity_groups.len(), 1);
         let mut renderers = [Renderer::with_threads(1), Renderer::with_threads(1)];
         let mut frames = [(); 2].map(|_| Framebuffer::new(width * 3 / 2, height * 3 / 2));

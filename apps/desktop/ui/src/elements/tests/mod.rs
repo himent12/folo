@@ -7,18 +7,10 @@ mod text;
 use std::borrow::Cow;
 
 use crate::{
-    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, HeadlessApp, HeadlessOptions, IntoElement,
-    Modifiers, MonoSprite, Pixels, PlatformInput, Primitive, Quad, Render, ScaledPixels, Scene, ScrollDelta,
-    ScrollWheelEvent, SharedString, TextBackend, TouchPhase, Window, WindowOptions, point, px, size,
+    Bounds, Context, IntoElement, MonoSprite, Pixels, Primitive, Quad, ScaledPixels, Scene, SharedString,
+    Window, WindowOptions, point, px, size,
+    window::tests::{TestView, Win, box_div, fixed_app},
 };
-
-pub(super) type RenderFn = Box<dyn FnMut(&mut Window, &mut Context<TestView>) -> AnyElement>;
-pub(super) struct TestView(pub(super) RenderFn);
-impl Render for TestView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        (self.0)(window, cx)
-    }
-}
 
 pub(super) struct Assets;
 const SQUARE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect x="0" y="0" width="16" height="16" fill="black"/></svg>"#;
@@ -32,58 +24,40 @@ impl crate::AssetSource for Assets {
     }
 }
 
-pub(super) fn open(
-    render: impl FnMut(&mut Window, &mut Context<TestView>) -> AnyElement + 'static,
-) -> (HeadlessApp, AnyWindowHandle) {
+fn open<E: IntoElement>(render: impl FnMut(&mut Window, &mut Context<TestView>) -> E + 'static) -> Win {
     open_sized(size(px(400.), px(300.)), 1.0, render)
 }
 
-pub(super) fn open_sized(
-    window_size: crate::Size<Pixels>,
-    scale_factor: f32,
-    render: impl FnMut(&mut Window, &mut Context<TestView>) -> AnyElement + 'static,
-) -> (HeadlessApp, AnyWindowHandle) {
-    let mut app =
-        HeadlessApp::new(HeadlessOptions { size: window_size, scale_factor, text: TextBackend::Fixed })
-            .with_assets(Assets);
-    let window = app.update(|cx: &mut App| {
-        let opts = WindowOptions {
-            window_bounds: Some(crate::WindowBounds::Windowed(Bounds::new(
-                point(px(0.), px(0.)),
-                window_size,
-            ))),
-            ..Default::default()
-        };
-        cx.open_window(opts, |_, cx| cx.new(|_| TestView(Box::new(render)))).expect("open window").into()
-    });
-    (app, window)
+fn open_sized<E: IntoElement>(
+    size: crate::Size<Pixels>,
+    scale: f32,
+    render: impl FnMut(&mut Window, &mut Context<TestView>) -> E + 'static,
+) -> Win {
+    let options = WindowOptions {
+        window_bounds: Some(crate::WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size))),
+        ..Default::default()
+    };
+    Win::mount(fixed_app(size, scale).with_assets(Assets), options, render)
 }
 
-pub(super) fn draw(app: &mut HeadlessApp, w: AnyWindowHandle) -> Scene {
-    app.frame(w);
-    app.scene(w).clone()
+impl Win {
+    fn draw(&mut self) -> &Scene {
+        self.frame();
+        self.scene()
+    }
+    fn refresh_draw(&mut self) -> &Scene {
+        self.app.update(|cx| cx.refresh_windows());
+        self.draw()
+    }
+    fn wants_frame(&self) -> bool {
+        self.app.wants_frame(self.handle)
+    }
 }
-pub(super) fn draw_one(
-    render: impl FnMut(&mut Window, &mut Context<TestView>) -> AnyElement + 'static,
-) -> Scene {
-    let (mut app, w) = open(render);
-    draw(&mut app, w)
+
+fn draw_one<E: IntoElement>(mut render: impl FnMut() -> E + 'static) -> Scene {
+    open(move |_, _| render()).draw().clone()
 }
-pub(super) fn refresh_draw(app: &mut HeadlessApp, w: AnyWindowHandle) -> Scene {
-    app.update(|cx| cx.refresh_windows());
-    draw(app, w)
-}
-pub(super) fn wheel(app: &mut HeadlessApp, w: AnyWindowHandle, x: f32, y: f32, dy: f32) {
-    app.simulate_input(
-        w,
-        PlatformInput::ScrollWheel(ScrollWheelEvent {
-            position: point(px(x), px(y)),
-            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
-            modifiers: Modifiers::none(),
-            touch_phase: TouchPhase::Moved,
-        }),
-    );
-}
+
 pub(super) fn quads(scene: &Scene) -> Vec<Quad> {
     scene
         .primitives

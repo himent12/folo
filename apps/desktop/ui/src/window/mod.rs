@@ -16,7 +16,7 @@ mod layout_tree;
 mod primitives;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use dispatch::DispatchNodeId;
 pub use dispatch::{DispatchTree, FocusHandle, FocusId, FocusMap, Focusable, WeakFocusHandle};

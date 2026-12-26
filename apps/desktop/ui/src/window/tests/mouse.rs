@@ -20,27 +20,26 @@ fn drop_enter(w: &mut Win, x: f32, y: f32, name: &str) {
 
 fn drop_target(events: &Log) -> Win {
     let ev = events.clone();
-    Win::open_1x(200., 100., move |_, _| {
+    Win::open_1x(200., 100., move || {
         let ev = ev.clone();
-        div()
-            .size_full()
-            .child(box_div(100., 50.).id("target").bg(color(1)).hover(|s| s.bg(color(2))).on_drop(
+        div().size_full().child(
+            box_div(100., 50.).id("target").bg(color(1)).hover(|s| s.bg(color(2))).on_drop(
                 move |p: &ExternalPaths, _, _| {
                     ev.borrow_mut().push(format!("drop {}", p.paths()[0].display()))
                 },
-            ))
-            .into_any_element()
+            ),
+        )
     })
 }
 
 fn tipped_win(shown: Rc<Cell<bool>>, drops: Rc<Cell<u32>>) -> Win {
-    Win::open_1x(300., 200., move |_, _| {
+    Win::open_1x(300., 200., move || {
         let d = drops.clone();
         let tipped = box_div(50., 20.).id("tipped").tooltip(move |_, cx| {
             let d = d.clone();
             cx.new(|_| Tip(30., 10., Some(d))).into()
         });
-        div().size_full().children(shown.get().then_some(tipped)).into_any_element()
+        div().size_full().children(shown.get().then_some(tipped))
     })
 }
 
@@ -53,11 +52,8 @@ fn show_tip(w: &mut Win) {
 
 #[test]
 fn hover_group_hover_and_cursor_style() {
-    let mut w = Win::open_1x(200., 100., |_, _| {
-        div()
-            .size_full()
-            .child(box_div(50., 20.).id("button").bg(color(1)).hover(|s| s.bg(color(2))))
-            .into_any_element()
+    let mut w = Win::open_1x(200., 100., || {
+        div().size_full().child(box_div(50., 20.).id("button").bg(color(1)).hover(|s| s.bg(color(2))))
     });
     w.move_frame(150., 50.);
     assert!(w.has_quad(color(1)));
@@ -78,15 +74,12 @@ fn hover_group_hover_and_cursor_style() {
     w.frame();
     assert!(w.has_quad(color(1)));
 
-    let mut g = Win::open_1x(200., 100., |_, _| {
-        div()
-            .size_full()
-            .child(
-                box_div(100., 40.)
-                    .group("row")
-                    .child(box_div(10., 10.).bg(color(1)).group_hover("row", |s| s.bg(color(2)))),
-            )
-            .into_any_element()
+    let mut g = Win::open_1x(200., 100., || {
+        div().size_full().child(
+            box_div(100., 40.)
+                .group("row")
+                .child(box_div(10., 10.).bg(color(1)).group_hover("row", |s| s.bg(color(2)))),
+        )
     });
     g.move_frame(150., 80.);
     assert!(g.has_quad(color(1)));
@@ -97,12 +90,8 @@ fn hover_group_hover_and_cursor_style() {
     g.move_frame(150., 80.);
     assert!(g.has_quad(color(1)));
 
-    let mut cur = Win::open_1x(200., 100., |_, _| {
-        div()
-            .size_full()
-            .cursor_pointer()
-            .child(box_div(50., 50.).cursor(CursorStyle::IBeam))
-            .into_any_element()
+    let mut cur = Win::open_1x(200., 100., || {
+        div().size_full().cursor_pointer().child(box_div(50., 50.).cursor(CursorStyle::IBeam))
     });
     for (x, y, want) in [(10., 10., CursorStyle::IBeam), (100., 10., CursorStyle::PointingHand)] {
         cur.move_to(x, y);
@@ -114,17 +103,14 @@ fn hover_group_hover_and_cursor_style() {
 fn click_click_out_capture_bubble_and_occlude() {
     let events = log();
     let ev = events.clone();
-    let mut w = Win::open_1x(200., 100., move |_, _| {
-        let (a, b) = (ev.clone(), push_fn(&ev, "down out"));
-        div()
-            .size_full()
-            .child(
-                box_div(50., 20.)
-                    .id("button")
-                    .on_click(move |e, _, _| a.borrow_mut().push(format!("click {}", e.click_count())))
-                    .on_mouse_down_out(move |_, _, _| b()),
-            )
-            .into_any_element()
+    let mut w = Win::open_1x(200., 100., move || {
+        let clicks = ev.clone();
+        div().size_full().child(
+            box_div(50., 20.)
+                .id("button")
+                .on_click(move |e, _, _| clicks.borrow_mut().push(format!("click {}", e.click_count())))
+                .on_mouse_down_out(record(&ev, "down out")),
+        )
     });
     for ((dx, dy), (ux, uy)) in
         [((10., 10.), (12., 12.)), ((10., 10.), (150., 50.)), ((150., 50.), (10., 10.))]
@@ -137,28 +123,22 @@ fn click_click_out_capture_bubble_and_occlude() {
 
     let stop = Rc::new(Cell::new(false));
     let (ev, st) = (events.clone(), stop.clone());
-    let mut cb = Win::open_1x(200., 100., move |_, _| {
-        let (pc, pb, cc, cbl) = (
-            push_fn(&ev, "parent capture"),
-            push_fn(&ev, "parent bubble"),
-            push_fn(&ev, "child capture"),
-            push_fn(&ev, "child bubble"),
-        );
+    let mut cb = Win::open_1x(200., 100., move || {
+        let child_bubble = push_fn(&ev, "child bubble");
         let st = st.clone();
         div()
             .size_full()
-            .capture_any_mouse_down(move |_, _, _| pc())
-            .on_mouse_down(MouseButton::Left, move |_, _, _| pb())
-            .child(box_div(50., 20.).capture_any_mouse_down(move |_, _, _| cc()).on_mouse_down(
+            .capture_any_mouse_down(record(&ev, "parent capture"))
+            .on_mouse_down(MouseButton::Left, record(&ev, "parent bubble"))
+            .child(box_div(50., 20.).capture_any_mouse_down(record(&ev, "child capture")).on_mouse_down(
                 MouseButton::Left,
                 move |_, _, cx| {
-                    cbl();
+                    child_bubble();
                     if st.get() {
                         cx.stop_propagation();
                     }
                 },
             ))
-            .into_any_element()
     });
     cb.down(10., 10.);
     assert_eq!(take_log(&events), ["parent capture", "child capture", "child bubble", "parent bubble"]);
@@ -167,15 +147,14 @@ fn click_click_out_capture_bubble_and_occlude() {
     assert_eq!(take_log(&events), ["parent capture", "child capture", "child bubble"]);
 
     let ev = events.clone();
-    let mut occ = Win::open_1x(200., 100., move |_, _| {
-        let (u, o) = (push_fn(&ev, "under"), push_fn(&ev, "over"));
+    let mut occ = Win::open_1x(200., 100., move || {
         div()
             .size_full()
             .child(
                 box_div(100., 100.)
                     .bg(color(1))
                     .hover(|s| s.bg(color(2)))
-                    .on_mouse_down(MouseButton::Left, move |_, _, _| u()),
+                    .on_mouse_down(MouseButton::Left, record(&ev, "under")),
             )
             .child(
                 box_div(100., 100.)
@@ -183,9 +162,8 @@ fn click_click_out_capture_bubble_and_occlude() {
                     .left(px(50.))
                     .top_0()
                     .occlude()
-                    .on_mouse_down(MouseButton::Left, move |_, _, _| o()),
+                    .on_mouse_down(MouseButton::Left, record(&ev, "over")),
             )
-            .into_any_element()
     });
     occ.move_frame(75., 50.);
     assert!(occ.has_quad(color(1)));
@@ -196,12 +174,11 @@ fn click_click_out_capture_bubble_and_occlude() {
 
 #[test]
 fn window_controls_file_drops_and_cancelled_press() {
-    let mut wc = Win::open_1x(200., 100., |_, _| {
+    let mut wc = Win::open_1x(200., 100., || {
         div()
             .size_full()
             .child(div().w_full().h(px(30.)).window_control_area(WindowControlArea::Drag))
             .child(box_div(50., 30.).absolute().left(px(150.)).top_0().occlude())
-            .into_any_element()
     });
     for (x, y, want) in [(20., 10., Some(WindowControlArea::Drag)), (170., 10., None), (20., 60., None)] {
         wc.move_to(x, y);
@@ -210,21 +187,18 @@ fn window_controls_file_drops_and_cancelled_press() {
 
     let events = log();
     let ev = events.clone();
-    let mut fd = Win::open_1x(200., 100., move |_, _| {
+    let mut fd = Win::open_1x(200., 100., move || {
         let (a, b) = (ev.clone(), ev.clone());
-        div()
-            .size_full()
-            .child(
-                box_div(100., 50.)
-                    .id("target")
-                    .on_drag_move(move |e: &DragMoveEvent<ExternalPaths>, _, cx| {
-                        a.borrow_mut().push(format!("move {}", e.drag(cx).paths().len()))
-                    })
-                    .on_drop(move |p: &ExternalPaths, _, _| {
-                        b.borrow_mut().push(format!("drop {}", p.paths()[0].display()))
-                    }),
-            )
-            .into_any_element()
+        div().size_full().child(
+            box_div(100., 50.)
+                .id("target")
+                .on_drag_move(move |e: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    a.borrow_mut().push(format!("move {}", e.drag(cx).paths().len()))
+                })
+                .on_drop(move |p: &ExternalPaths, _, _| {
+                    b.borrow_mut().push(format!("drop {}", p.paths()[0].display()))
+                }),
+        )
     });
     drop_enter(&mut fd, 150., 80., "a.png");
     fd.file_drop(FileDropEvent::Pending { position: point(px(20.), px(20.)) });
@@ -256,26 +230,18 @@ fn window_controls_file_drops_and_cancelled_press() {
 
     // Cancelled press clicks/drops nothing and ends drags.
     let ev = events.clone();
-    let mut cp = Win::open_1x(200., 100., move |_, _| {
-        let (ru, ruo, u, c, d) = (
-            push_fn(&ev, "root up"),
-            push_fn(&ev, "root up out"),
-            push_fn(&ev, "up"),
-            push_fn(&ev, "click"),
-            push_fn(&ev, "drop"),
-        );
+    let mut cp = Win::open_1x(200., 100., move || {
         div()
             .size_full()
-            .on_mouse_up(MouseButton::Left, move |_, _, _| ru())
-            .on_mouse_up_out(MouseButton::Left, move |_, _, _| ruo())
+            .on_mouse_up(MouseButton::Left, record(&ev, "root up"))
+            .on_mouse_up_out(MouseButton::Left, record(&ev, "root up out"))
             .child(
                 box_div(50., 20.)
                     .id("button")
-                    .on_mouse_up(MouseButton::Left, move |_, _, _| u())
-                    .on_click(move |_, _, _| c())
-                    .on_drop(move |_: &ExternalPaths, _, _| d()),
+                    .on_mouse_up(MouseButton::Left, record(&ev, "up"))
+                    .on_click(record(&ev, "click"))
+                    .on_drop(record::<ExternalPaths>(&ev, "drop")),
             )
-            .into_any_element()
     });
     cp.move_to(10., 10.);
     cp.down(10., 10.);
@@ -296,16 +262,13 @@ fn window_controls_file_drops_and_cancelled_press() {
 
 #[test]
 fn tooltip_delay_cancel_hide_drop_clamping_and_occlusion() {
-    let mut w = Win::open_1x(300., 200., |_, _| {
-        div()
-            .size_full()
-            .child(
-                box_div(50., 20.)
-                    .id("tipped")
-                    .hover(|s| s.bg(color(3)))
-                    .tooltip(|_, cx| cx.new(|_| Tip(30., 10., None)).into()),
-            )
-            .into_any_element()
+    let mut w = Win::open_1x(300., 200., || {
+        div().size_full().child(
+            box_div(50., 20.)
+                .id("tipped")
+                .hover(|s| s.bg(color(3)))
+                .tooltip(|_, cx| cx.new(|_| Tip(30., 10., None)).into()),
+        )
     });
     w.move_frame(200., 150.);
     w.move_frame(10., 10.);
@@ -355,12 +318,8 @@ fn tooltip_delay_cancel_hide_drop_clamping_and_occlusion() {
     for ((tw, th), want) in
         [((120., 70.), device(80., 30., 120., 70., 1.)), ((260., 140.), device(0., 0., 260., 140., 1.))]
     {
-        let mut c = Win::open_1x(200., 100., move |_, _| {
-            div()
-                .id("target")
-                .size_full()
-                .tooltip(move |_, cx| cx.new(|_| Tip(tw, th, None)).into())
-                .into_any_element()
+        let mut c = Win::open_1x(200., 100., move || {
+            div().id("target").size_full().tooltip(move |_, cx| cx.new(|_| Tip(tw, th, None)).into())
         });
         c.move_to(100., 50.);
         c.advance_ms(500);
@@ -391,7 +350,7 @@ fn tooltip_delay_cancel_hide_drop_clamping_and_occlusion() {
     let (occluded, left_off, drops) =
         (Rc::new(Cell::new(false)), Rc::new(Cell::new(0.0f32)), Rc::new(Cell::new(0u32)));
     let (o, l, d) = (occluded.clone(), left_off.clone(), drops.clone());
-    let mut occ = Win::open_1x(300., 200., move |_, _| {
+    let mut occ = Win::open_1x(300., 200., move || {
         let d = d.clone();
         div()
             .size_full()
@@ -400,7 +359,6 @@ fn tooltip_delay_cancel_hide_drop_clamping_and_occlusion() {
                 cx.new(|_| Tip(30., 10., Some(d))).into()
             }))
             .children(o.get().then(|| div().absolute().top_0().left_0().size_full().occlude()))
-            .into_any_element()
     });
     let check_hidden = |w: &mut Win, expected: u32| {
         w.refresh_frame();
@@ -431,11 +389,8 @@ fn tooltip_delay_cancel_hide_drop_clamping_and_occlusion() {
 
 #[test]
 fn active_style_inline_focus_hover_interleaving_and_hitbox_clipping() {
-    let mut plain = Win::open_1x(200., 100., |_, _| {
-        div()
-            .size_full()
-            .child(box_div(60., 30.).id("plain").bg(color(1)).hover(|s| s.bg(color(2))))
-            .into_any_element()
+    let mut plain = Win::open_1x(200., 100., || {
+        div().size_full().child(box_div(60., 30.).id("plain").bg(color(1)).hover(|s| s.bg(color(2))))
     });
     assert_eq!(
         plain.with(|w, _| (
@@ -450,17 +405,13 @@ fn active_style_inline_focus_hover_interleaving_and_hitbox_clipping() {
 
     let enable_active = Rc::new(Cell::new(true));
     let ea = enable_active.clone();
-    let mut w = Win::open_1x(200., 100., move |_, _| {
+    let mut w = Win::open_1x(200., 100., move || {
         let btn = box_div(60., 30.).id("btn").bg(color(1)).when(ea.get(), |b| b.active(|s| s.bg(color(3))));
-        div()
-            .size_full()
-            .child(btn)
-            .child(
-                box_div(60., 30.).group("g").child(
-                    box_div(20., 20.).id("g-child").bg(color(4)).group_active("g", |s| s.bg(color(5))),
-                ),
-            )
-            .into_any_element()
+        div().size_full().child(btn).child(
+            box_div(60., 30.)
+                .group("g")
+                .child(box_div(20., 20.).id("g-child").bg(color(4)).group_active("g", |s| s.bg(color(5)))),
+        )
     });
     assert!(w.has_quad(color(1)));
     w.down(10., 10.);
@@ -495,7 +446,7 @@ fn active_style_inline_focus_hover_interleaving_and_hitbox_clipping() {
         200.,
         100.,
         |cx| (cx.focus_handle(), cx.focus_handle()),
-        move |(pf, cf), _, _| {
+        move |(pf, cf)| {
             let (lp, lc, lm, pr, st) = (ev.clone(), ev.clone(), ev.clone(), pr.clone(), st.clone());
             div()
                 .size_full()
@@ -528,7 +479,6 @@ fn active_style_inline_focus_hover_interleaving_and_hitbox_clipping() {
                         },
                     ),
                 )
-                .into_any_element()
         },
     );
     iw.with(|win, _| {
@@ -556,7 +506,7 @@ fn active_style_inline_focus_hover_interleaving_and_hitbox_clipping() {
     assert!(take_log(&events).is_empty() && iw.with(|win, cx| win.focused(cx).is_none()));
 
     let ev = events.clone();
-    let mut w2 = Win::open_1x(100., 100., move |_, _| {
+    let mut w2 = Win::open_1x(100., 100., move || {
         let l = ev.clone();
         paint_hook(move |win, _| {
             let (le, ld) = (push_fn(&l, "exit"), push_fn(&l, "drop-exit"));
@@ -578,8 +528,7 @@ fn active_style_inline_focus_hover_interleaving_and_hitbox_clipping() {
 
     // Hitbox clipping, signed-zero mask, and drag cursor exit.
     let ev = events.clone();
-    let mut clip = Win::open_1x(100., 100., move |_, _| {
-        let (off, edge) = (push_fn(&ev, "off"), push_fn(&ev, "edge"));
+    let mut clip = Win::open_1x(100., 100., move || {
         box_div(50., 50.)
             .id("clip-box")
             .overflow_hidden()
@@ -589,7 +538,7 @@ fn active_style_inline_focus_hover_interleaving_and_hitbox_clipping() {
                     .absolute()
                     .left(px(60.))
                     .top(px(10.))
-                    .on_click(move |_, _, _| off()),
+                    .on_click(record(&ev, "off")),
             )
             .child(
                 box_div(20., 20.)
@@ -597,9 +546,8 @@ fn active_style_inline_focus_hover_interleaving_and_hitbox_clipping() {
                     .absolute()
                     .left(px(50.))
                     .top(px(10.))
-                    .on_click(move |_, _, _| edge()),
+                    .on_click(record(&ev, "edge")),
             )
-            .into_any_element()
     });
     assert_eq!(clip.with(|w, _| w.last_frame_times().hitboxes), 1);
     clip.click(65., 15.);
@@ -613,11 +561,11 @@ fn active_style_inline_focus_hover_interleaving_and_hitbox_clipping() {
     assert!(clipped.size.width.0.is_sign_negative() && clipped.size.width.0 == 0.0);
     let rec = Rc::new(Cell::new(None));
     let r2 = rec.clone();
-    let mut sz = Win::open_1x(100., 100., move |w, _| {
+    let mut sz = Win::open(100., 100., 1.0, move |w, _| {
         r2.set(Some(w.with_content_mask(Some(ContentMask { bounds: mask }), |w| {
             w.insert_hitbox(box_b, HitboxBehavior::Normal).id
         })));
-        div().into_any_element()
+        div()
     });
     assert!(
         sz.with(|w, _| w.rendered_frame.hit_test(point(px(0.0), px(5.0))).ids).contains(&rec.get().unwrap())
@@ -625,20 +573,18 @@ fn active_style_inline_focus_hover_interleaving_and_hitbox_clipping() {
 
     let seen: Rc<RefCell<Vec<Option<MouseButton>>>> = Rc::default();
     let s2 = seen.clone();
-    let mut dr = Win::open_1x(200., 100., move |_, _| {
+    let mut dr = Win::open_1x(200., 100., move || {
         let s = s2.clone();
-        div()
-            .size_full()
-            .child(box_div(60., 30.).id("btn").bg(color(1)).hover(|s| s.bg(color(2))))
-            .child(paint_hook(move |win, _| {
+        div().size_full().child(box_div(60., 30.).id("btn").bg(color(1)).hover(|s| s.bg(color(2)))).child(
+            paint_hook(move |win, _| {
                 let s = s.clone();
                 win.on_mouse_event(move |ev: &MouseMoveEvent, p, _, _| {
                     if p.capture() {
                         s.borrow_mut().push(ev.pressed_button);
                     }
                 });
-            }))
-            .into_any_element()
+            }),
+        )
     });
     dr.move_to(10., 10.);
     dr.down(10., 10.);

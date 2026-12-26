@@ -10,7 +10,7 @@ use crate::{
     window::{MeasureKey, layout_tree::LayoutTree},
 };
 
-fn flex_tree(_: &mut Window, _: &mut Context<TestView>) -> AnyElement {
+fn flex_tree(_: &mut Window, _: &mut Context<TestView>) -> Div {
     div()
         .size_full()
         .flex()
@@ -39,7 +39,6 @@ fn flex_tree(_: &mut Window, _: &mut Context<TestView>) -> AnyElement {
                 .bg(color(6))
                 .children((0..3).map(|i| div().h(px(100.)).flex_none().bg(color(7 + i)))),
         )
-        .into_any_element()
 }
 
 #[test]
@@ -106,7 +105,7 @@ fn nested_flex_scale_and_wheel_scroll() {
 
 #[test]
 fn recomputed_bounds_block_remeasure_truncated_text_and_flex_none() {
-    let mut w = Win::open_1x(400., 300., |_, _| div().size_full().into_any_element());
+    let mut w = Win::open_1x(400., 300., || div().size_full());
     w.with(|win, cx| {
         let child = win.request_layout(
             Style {
@@ -168,7 +167,7 @@ fn recomputed_bounds_block_remeasure_truncated_text_and_flex_none() {
         win.layout_engine = Some(engine);
     });
 
-    let mut wt = Win::open_1x(1000., 200., |_, _| {
+    let mut wt = Win::open_1x(1000., 200., || {
         div()
             .size_full()
             .flex()
@@ -201,18 +200,16 @@ fn recomputed_bounds_block_remeasure_truncated_text_and_flex_none() {
                 ),
             )
             .child(div().bg(color(3)).w(px(200.)).h(px(28.)))
-            .into_any_element()
     });
     let (q1, q2) = (wt.quad(color(1)), wt.quad(color(2)));
     assert!(q1.size.width > ScaledPixels(50.) && q2.origin.x > q1.origin.x + q1.size.width);
 
-    let mut w2 = Win::open_1x(200., 40., |_, _| {
+    let mut w2 = Win::open_1x(200., 40., || {
         div()
             .size_full()
             .flex()
             .child(div().flex_1().h_full().bg(color(1)))
             .child(div().flex_1().flex_none().w(px(60.)).h_full().bg(color(2)))
-            .into_any_element()
     });
     assert_eq!(
         (w2.quad(color(1)).size.width, w2.quad(color(2)).size.width, w2.quad(color(2)).origin.x),
@@ -327,7 +324,7 @@ fn build_rand(n: &RandNode, ix: &mut usize) -> AnyElement {
 fn rand_win(model: Rc<RefCell<(RandNode, f32)>>) -> Win {
     Win::open(260., 200., 1.5, move |_, _| {
         let (node, width) = &*model.borrow();
-        div().w(px(*width)).flex().flex_col().child(build_rand(node, &mut 0)).into_any_element()
+        div().w(px(*width)).flex().flex_col().child(build_rand(node, &mut 0))
     })
 }
 
@@ -366,13 +363,12 @@ fn reuse_invalidation_and_cached_style_precedence() {
     assert!(ans == 0 && comp > 0);
 
     // Wide 16-child container reuses layout and clears frame_styles.
-    let mut wide = Win::open_1x(300., 200., |_, _| {
+    let mut wide = Win::open_1x(300., 200., || {
         div()
             .size_full()
             .flex()
             .flex_col()
             .children((0..16).map(|i| div().h(px(10.)).bg(hsla(i as f32 * 0.05, 0.5, 0.5, 1.))))
-            .into_any_element()
     });
     wide.refresh_frame();
     assert_eq!(wide.layout_stats(), (1, 0));
@@ -385,7 +381,6 @@ fn reuse_invalidation_and_cached_style_precedence() {
             .flex()
             .flex_col()
             .child(div().bg(hsla(0.3, 0.6, 0.6, 1.)).child(SharedString::from("loss 0.6123 epoch")))
-            .into_any_element()
     };
     let mut scaled = Win::open(300., 200., 1.0, render);
     scaled.with(|win, cx| win.on_resize(size(px(150.), px(100.)), 2.0, cx));
@@ -446,14 +441,8 @@ fn reuse_invalidation_and_cached_style_precedence() {
 
     // Cached style hover/active precedence + mutation invalidation.
     let (base, hover, active) = (color(1), color(4), color(8));
-    let mut cs = Win::open_1x(200., 100., move |_, _| {
-        div()
-            .id("btn")
-            .size(px(80.))
-            .bg(base)
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(active))
-            .into_any_element()
+    let mut cs = Win::open_1x(200., 100., move || {
+        div().id("btn").size(px(80.)).bg(base).hover(move |s| s.bg(hover)).active(move |s| s.bg(active))
     });
     assert!(cs.has_quad(base));
     cs.move_frame(20., 20.);
