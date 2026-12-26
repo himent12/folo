@@ -32,6 +32,18 @@ export default function Throughput(props: { benchmark?: boolean }) {
   const table = new Resource((s) => hub.api.throughput(s)), rows = computed(() => (table.data ? measuredRows(table.data) : null));
   const empty = computed(() => !!rows.get() && !rows.get()!.training.length && !rows.get()!.inference.length);
   const readFailed = computed(() => table.error !== undefined || table.stale !== undefined);
+  const reading = computed(() => table.loading || table.refreshing), showReload = signal(false);
+  // A retry without cached rows clears Resource.error while loading. Keep the focused control mounted.
+  effect(() => {
+    if (readFailed.get()) showReload.set(true);
+    else if (!reading.get() && showReload.peek()) {
+      if (document.activeElement?.closest('#throughput .tp-reload')) {
+        const heading = document.getElementById('throughput-title');
+        if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
+      }
+      showReload.set(false);
+    }
+  });
   const now = signal(Date.now()), phone = new MediaQuery(media.phone, false);
   effect(() => { const t = setInterval(() => now.set(Date.now()), 30_000); return () => clearInterval(t); });
 
@@ -39,7 +51,7 @@ export default function Throughput(props: { benchmark?: boolean }) {
   const measuring = signal(false), elapsed = signal(0), failure = signal<{ message: string; hint?: string | null } | null>(null);
   let alive = true, measureSeq = 0, started = 0;
   onCleanup(() => { alive = false; measureSeq++; });
-  watchHubReset(() => { measureSeq++; measuring.set(false); failure.set(null); });
+  watchHubReset(() => { measureSeq++; measuring.set(false); failure.set(null); showReload.set(false); });
   effect(() => { if (!measuring.get()) return; const t = setInterval(() => elapsed.set(Math.floor((Date.now() - started) / 1000)), 250); return () => clearInterval(t); });
 
   async function measure() {
@@ -52,8 +64,10 @@ export default function Throughput(props: { benchmark?: boolean }) {
       await table.refresh();
       if (stale()) return;
       const result = `${r.training.arch} at ${r.training.imgsz} px: ${num(r.train_imgs_per_s)} img/s training, ${latencyMs(r.latency_ms)} a prediction.`;
-      if (readFailed.get()) toast.info('Probe complete. Refresh failed.', result);
-      else toast.success('Measured', result);
+      // Recovery can supersede this refresh and settle its promise before the replacement read finishes.
+      if (table.committedSeq === table.requestSeq) toast.success('Measured', result);
+      else if (!reading.get() && readFailed.get()) toast.info('Probe complete. Refresh failed.', result);
+      else toast.info('Probe complete', result);
     } catch (e) {
       if (!stale()) failure.set(e instanceof ApiError ? { message: e.message, hint: e.hint } : { message: e instanceof Error ? e.message : String(e) });
     } finally { if (alive && seq === measureSeq) measuring.set(false); }
@@ -81,10 +95,11 @@ export default function Throughput(props: { benchmark?: boolean }) {
         {phone.current && p.benchmark ? <div class="tp-measure">{measureButton()}</div> : null}
         {measuring.get() ? <p class="tp-status" role="status">Training, then predicting on {table.data ? deviceName(table.data.device_name) : 'this server'}: <span class="tp-clock num">{elapsed.get()} s <span class="faint">of up to 10 s</span></span></p>
           : failure.get() ? <p class="tp-status err" role="alert">{failure.get()!.message}{failure.get()!.hint ? <> <span class="faint">{failure.get()!.hint}</span></> : null}</p> : null}
-        {readFailed.get() ? (
+        {showReload.get() ? (
           <div class="tp-status tp-reload" role="status">
-            <span>{table.data && !empty.get() ? 'Could not refresh measurements. Showing previous results.' : 'Could not read the measurements.'}</span>
-            <Button size="sm" loading={table.refreshing} disabled={measuring.get() || isHubConnecting()} onclick={() => void table.refresh()}>Reload measurements</Button>
+            <span>{reading.get() ? 'Reloading measurements…' : table.data && !empty.get() ? 'Could not refresh measurements. Showing previous results.' : 'Could not read the measurements.'}</span>
+            <Button size="sm" aria-busy={reading.get() || undefined} aria-disabled={reading.get() || undefined}
+              disabled={measuring.get() || isHubConnecting()} onclick={() => { if (!reading.get()) void table.refresh(); }}>Reload measurements</Button>
           </div>
         ) : null}
       </div>

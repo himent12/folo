@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // Consolidated Settings page, unit & panel tests: page sections/jump/scroll-spy/Back scroll/GPU pool/server switch, pure helpers, ConnectionPanel, DiagnosticsPanel, Throughput, Appearance, and Cloud/ConnectDialog.
-import { flush } from 'fw';
+import { flush, signal } from 'fw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
@@ -331,6 +331,47 @@ describe('Settings panels: ConnectionPanel, DiagnosticsPanel, Throughput, and Ap
     await until(() => toastErr.mock.calls.length, 'missing clipboard toast'); expect(toastErr.mock.calls[0]![1]).toBe('Could not copy diagnostics');
   });
 
+  it('keeps a keyboard retry focused and busy through a slow first load and a second failure', async () => {
+    const api = setupHub();
+    const pending = deferred<never>(), failure = new Error('offline');
+    const reads = vi.spyOn(api, 'throughput').mockRejectedValueOnce(failure).mockReturnValueOnce(pending.promise);
+    const { target } = mountView(() => <Throughput />);
+    const retry = await until(() => findByText(target, 'Reload measurements'), 'retry');
+    retry.focus();
+    click(retry);
+    expect(document.activeElement).toBe(retry);
+    expect(retry.getAttribute('aria-busy')).toBe('true');
+    expect(textOf(q('[role="status"]', target))).toContain('Reloading measurements');
+    click(retry);
+    expect(reads).toHaveBeenCalledTimes(2);
+    pending.reject(failure);
+    await until(() => !retry.hasAttribute('aria-busy'), 'retry ready again');
+    expect(document.activeElement).toBe(retry);
+    click(retry);
+    await until(() => q('.tp-row', target), 'measurements');
+    expect(document.activeElement).toBe(q('#throughput-title', target));
+    expect(q('.tp-reload', target)).toBeNull();
+  });
+
+  it('reports only the probe when automatic recovery supersedes the throughput read', async () => {
+    const api = setupHub(), back = signal(0);
+    vi.spyOn(hub, 'back', 'get').mockImplementation(() => back.get());
+    const reads = vi.spyOn(api, 'throughput'), first = deferred<never>(), replacement = deferred<never>();
+    const { target } = mountView(() => <Throughput benchmark />);
+    await until(() => q('.tp-row', target), 'initial measurements');
+    reads.mockReturnValueOnce(first.promise).mockReturnValueOnce(replacement.promise);
+    click(btn(target, 'Measure now'));
+    await until(() => reads.mock.calls.length === 2, 'post-probe read');
+    back.set(1); flush();
+    expect(reads).toHaveBeenCalledTimes(3);
+    await until(() => toast.items.length, 'probe notification');
+    expect(toast.items[0]).toMatchObject({ tone: 'info', title: 'Probe complete', detail: expect.stringContaining('320 px') });
+    replacement.reject(new Error('offline'));
+    await until(() => q('.tp-reload', target), 'stale warning');
+    expect(qa('.tp-row', target)).toHaveLength(3);
+    expect(toast.items).toHaveLength(1);
+  });
+
   it('marks old throughput results after a successful probe and retries only the read', async () => {
     const api = new MockApi('normal', 0);
     const reads = vi.spyOn(api, 'throughput'), probes = vi.spyOn(api, 'benchmark');
@@ -377,6 +418,7 @@ describe('Settings panels: ConnectionPanel, DiagnosticsPanel, Throughput, and Ap
     vi.spyOn(api1, 'benchmark').mockImplementation(async (b) => { await gate.promise; return real(b); });
     const { target: t1 } = await mountBench(api1); click(measureBtn(t1)!); expect([measureBtn(t1)!.getAttribute('aria-busy'), !!q('.tp-status[role="status"]', t1)]).toEqual(['true', true]);
     gate.resolve(); await until(() => rowsOf(t1).length === 4, 'probe row'); expect([q('.tp-status', t1), tab(t1, 'Inference').textContent]).toEqual([null, 'Inference3']);
+    expect(toast.items[0]).toMatchObject({ tone: 'success', title: 'Measured' });
     expect(cellsOf(t1)[0]).toMatchObject({ Architecture: 'folo-n', 'Image size': '320 px', Batch: '16', Precision: 'f32', Source: 'Measured · 1 sample (a probe)' });
 
     nextSub(); const api2 = new MockApi('normal', 0); await api2.createRun({ ...((await api2.runs())[0]!.config as TrainConfig), name: 'busy' });
