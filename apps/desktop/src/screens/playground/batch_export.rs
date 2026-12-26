@@ -4,22 +4,52 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::batch::{BatchItemResult, BatchItemStatus, batch_tile_label};
+use super::batch::{BatchItemStatus, batch_tile_label};
 use super::{box_class_name, safe_score, slugify};
 use crate::api::{PredictResponse, ScoredBox, Timing};
 use crate::app::FoloApp;
 use crate::ui::{counted, plural, push_csv_safe_text};
 
-type BatchExportRows<'a> = (&'a str, &'a str, bool, Vec<(String, &'a BatchItemResult, Vec<&'a ScoredBox>)>);
-
 /// One completed image entry included in a Playground batch export.
+#[derive(serde::Serialize)]
 pub struct BatchImageExport<'a> {
-    pub truncated: bool,
-    pub filename: &'a str,
-    pub width: u32,
-    pub height: u32,
-    pub pred: &'a PredictResponse,
-    pub boxes: &'a [&'a ScoredBox],
+    filename: &'a str,
+    width: u32,
+    height: u32,
+    device: &'a str,
+    cold: bool,
+    timing: &'a Timing,
+    detection_count: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+    detections: Vec<&'a ScoredBox>,
+    // The first result supplies the batch-level effective options.
+    #[serde(skip)]
+    effective: Option<&'a crate::api::EffectiveInference>,
+}
+
+impl<'a> BatchImageExport<'a> {
+    fn new(
+        filename: &'a str,
+        width: u32,
+        height: u32,
+        pred: &'a PredictResponse,
+        boxes: Vec<&'a ScoredBox>,
+        truncated: bool,
+    ) -> Self {
+        Self {
+            filename,
+            width,
+            height,
+            device: &pred.device,
+            cold: pred.cold,
+            timing: &pred.timing,
+            detection_count: boxes.len(),
+            truncated,
+            detections: boxes,
+            effective: pred.effective.as_deref(),
+        }
+    }
 }
 
 /// Suggested filename for a Playground batch export (`.json` or `.csv`).
@@ -50,19 +80,6 @@ pub fn batch_detections_json(
     entries: &[BatchImageExport<'_>],
 ) -> anyhow::Result<String> {
     #[derive(serde::Serialize)]
-    struct ImageEntry<'a> {
-        filename: &'a str,
-        width: u32,
-        height: u32,
-        device: &'a str,
-        cold: bool,
-        timing: &'a Timing,
-        detection_count: usize,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        truncated: bool,
-        detections: &'a [&'a ScoredBox],
-    }
-    #[derive(serde::Serialize)]
     struct BatchExport<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         inference: Option<super::inference::Enhancement>,
@@ -83,24 +100,10 @@ pub fn batch_detections_json(
         total_detections: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         truncated_images: Option<usize>,
-        images: Vec<ImageEntry<'a>>,
+        images: &'a [BatchImageExport<'a>],
     }
-    let images = entries
-        .iter()
-        .map(|e| ImageEntry {
-            filename: e.filename,
-            width: e.width,
-            height: e.height,
-            device: &e.pred.device,
-            cold: e.pred.cold,
-            timing: &e.pred.timing,
-            detection_count: e.boxes.len(),
-            truncated: e.truncated,
-            detections: e.boxes,
-        })
-        .collect();
     let truncated = entries.iter().filter(|e| e.truncated).count();
-    let effective = entries.first().and_then(|e| e.pred.effective.as_deref());
+    let effective = entries.first().and_then(|e| e.effective);
     Ok(serde_json::to_string_pretty(&BatchExport {
         truncated_images: (truncated > 0).then_some(truncated),
         inference,
@@ -114,8 +117,8 @@ pub fn batch_detections_json(
         class_filter,
         total_images,
         exported_images: entries.len(),
-        total_detections: entries.iter().map(|e| e.boxes.len()).sum(),
-        images,
+        total_detections: entries.iter().map(|e| e.detection_count).sum(),
+        images: entries,
     })?)
 }
 
@@ -126,11 +129,11 @@ pub fn batch_detections_csv(entries: &[BatchImageExport<'_>]) -> String {
     out.push_str(if include_flag { ",truncated\n" } else { "\n" });
     let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
     for entry in entries {
-        if entry.truncated && entry.boxes.is_empty() {
+        if entry.truncated && entry.detections.is_empty() {
             push_csv_safe_text(&mut out, entry.filename);
             out.push_str(",,,,,,,,,true\n");
         }
-        for b in entry.boxes {
+        for b in &entry.detections {
             let (s, x1, y1, x2, y2) = (safe_score(b.score), fin(b.x1), fin(b.y1), fin(b.x2), fin(b.y2));
             push_csv_safe_text(&mut out, entry.filename);
             out.push(',');
@@ -200,35 +203,7 @@ pub fn batch_summary_csv(rows: &[BatchSummaryRow]) -> String {
 impl FoloApp {
     /// True when at least one fresh completed batch image is ready for Batch JSON / Batch CSV export.
     pub(crate) fn has_play_batch_export(&self) -> bool {
-        self.play_batch.is_active() && {
-            let e2e = self.play_e2e();
-            self.play_batch.items.iter().any(
-                |it| matches!(&it.status, BatchItemStatus::Done(res) if self.play_res_is_fresh(res, e2e)),
-            )
-        }
-    }
-
-    fn collect_batch_export_rows(&self) -> Option<BatchExportRows<'_>> {
-        if !self.play_batch.is_active() {
-            return None;
-        }
-        let model_id = self.play_model.as_deref()?;
-        let model_name = self.play_shown_model().map(|m| m.name.as_str()).unwrap_or(model_id);
-        let (eff_class, e2e) = (self.play_batch.effective_class(self.play_class), self.play_e2e());
-        let owned: Vec<_> = self
-            .play_batch
-            .items
-            .iter()
-            .filter_map(|item| match &item.status {
-                BatchItemStatus::Done(res) if self.play_res_is_fresh(res, e2e) => Some((
-                    batch_tile_label(item.name.as_ref()).to_string(),
-                    res.as_ref(),
-                    self.play_filter_a(&res.pred.boxes, eff_class),
-                )),
-                _ => None,
-            })
-            .collect();
-        (!owned.is_empty()).then_some((model_name, model_id, e2e, owned))
+        self.play_batch.is_active() && self.batch_view().fresh_items().next().is_some()
     }
 
     fn with_batch_entries<T>(
@@ -236,26 +211,32 @@ impl FoloApp {
         ext: &str,
         f: impl FnOnce(&str, &str, bool, &[BatchImageExport<'_>]) -> T,
     ) -> Option<(T, String, String)> {
-        let (model_name, model_id, e2e, owned) = self.collect_batch_export_rows()?;
-        let entries: Vec<_> = owned
-            .iter()
-            .map(|(fname, res, boxes)| BatchImageExport {
-                filename: fname,
-                truncated: super::inference::possibly_truncated(
-                    res.candidate_cutoff,
-                    self.play_conf,
-                    &res.per_class_conf,
-                ),
-                width: res.width,
-                height: res.height,
-                pred: &res.pred,
-                boxes,
+        if !self.play_batch.is_active() {
+            return None;
+        }
+        let view = self.batch_view();
+        let model_id = view.model_id?;
+        let model_name = self.play_shown_model().map(|m| m.name.as_str()).unwrap_or(model_id);
+        let entries: Vec<_> = view
+            .fresh_items()
+            .map(|(item, res)| {
+                BatchImageExport::new(
+                    batch_tile_label(item.name.as_ref()),
+                    res.width,
+                    res.height,
+                    &res.pred,
+                    view.visible(res).collect(),
+                    res.truncated(view.conf),
+                )
             })
             .collect();
-        let total_dets: usize = entries.iter().map(|e| e.boxes.len()).sum();
+        if entries.is_empty() {
+            return None;
+        }
+        let total_dets: usize = entries.iter().map(|e| e.detection_count).sum();
         let note = if entries.iter().any(|e| e.truncated) { " · Candidate limit reached" } else { "" };
         Some((
-            f(model_name, model_id, e2e, &entries),
+            f(model_name, model_id, view.e2e, &entries),
             batch_export_filename(model_name, entries.len(), ext),
             format!(
                 "{} · {}{note}",
@@ -275,12 +256,8 @@ impl FoloApp {
                     model_id,
                     self.play_conf,
                     Some(&self.play_thresholds.per_class),
-                    (!e2e).then(|| {
-                        entries
-                            .first()
-                            .and_then(|e| e.pred.effective.as_ref())
-                            .map_or(self.play_iou, |e| e.iou)
-                    }),
+                    (!e2e)
+                        .then(|| entries.first().and_then(|e| e.effective).map_or(self.play_iou, |e| e.iou)),
                     self.play_batch.effective_class(self.play_class),
                     self.play_batch.items.len(),
                     entries,
@@ -299,43 +276,32 @@ impl FoloApp {
         if !self.play_batch.is_active() {
             return None;
         }
-        let filtered = self.play_batch_filtered_indices();
-        if filtered.is_empty() {
-            return None;
-        }
+        let view = self.batch_view();
         let model_name = self
             .play_shown_model()
             .map(|m| m.name.as_str())
             .or(self.play_model.as_deref())
             .unwrap_or("model");
-        let (eff_class, e2e) = (self.play_batch.effective_class(self.play_class), self.play_e2e());
-        let rows: Vec<BatchSummaryRow> = filtered
-            .into_iter()
+        let rows: Vec<BatchSummaryRow> = view
+            .indices()
             .map(|idx| {
                 let item = &self.play_batch.items[idx];
                 let filename = batch_tile_label(item.name.as_ref()).to_string();
                 match &item.status {
-                    BatchItemStatus::Done(res) if self.play_res_is_fresh(res, e2e) => {
-                        let vis = self.play_filter_a(&res.pred.boxes, eff_class);
+                    BatchItemStatus::Done(res) if view.matches(res) => {
                         let (mut names, mut top) = (BTreeSet::new(), None::<f32>);
-                        for b in &vis {
-                            names.insert(box_class_name(b).into_owned());
+                        let mut count = 0;
+                        for b in view.visible(res) {
+                            count += 1;
+                            names.insert(box_class_name(b));
                             if b.score.is_finite() {
                                 top = Some(top.map_or(b.score, |p| p.max(b.score)));
                             }
                         }
                         BatchSummaryRow {
                             filename,
-                            status: if super::inference::possibly_truncated(
-                                res.candidate_cutoff,
-                                self.play_conf,
-                                &res.per_class_conf,
-                            ) {
-                                "truncated"
-                            } else {
-                                "done"
-                            },
-                            detection_count: Some(vis.len()),
+                            status: if res.truncated(view.conf) { "truncated" } else { "done" },
+                            detection_count: Some(count),
                             classes: names.into_iter().collect::<Vec<_>>().join("; "),
                             top_confidence: top,
                             total_ms: Some(res.pred.timing.total_ms),
@@ -357,6 +323,9 @@ impl FoloApp {
                 }
             })
             .collect();
+        if rows.is_empty() {
+            return None;
+        }
         Some((
             batch_summary_csv(&rows),
             batch_summary_export_filename(model_name, rows.len()),
@@ -377,7 +346,7 @@ mod tests {
         pred: &'a PredictResponse,
         boxes: &'a [&'a ScoredBox],
     ) -> BatchImageExport<'a> {
-        BatchImageExport { filename, width, height, pred, boxes, truncated: false }
+        BatchImageExport::new(filename, width, height, pred, boxes.to_vec(), false)
     }
 
     #[test]

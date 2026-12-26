@@ -6,7 +6,7 @@ use folo_ui::{
 };
 
 use super::batch::{
-    BatchItemStatus, BatchQaCounts, BatchQaFilter, batch_action_labels, batch_filmstrip_max_tiles,
+    BatchItemStatus, BatchQaFilter, BatchSummary, batch_action_labels, batch_filmstrip_max_tiles,
     batch_tile_label,
 };
 use super::{between, col, muted_wrap, row, section_bar, surface, wrap_row};
@@ -69,7 +69,7 @@ impl FoloApp {
     /// Renders the **Batch JSON**, **Batch CSV**, and **Summary CSV** export buttons with focus continuity.
     pub(super) fn play_batch_export_row(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let has_batch = self.has_play_batch_export();
-        let filtered_n = self.play_batch_filtered_indices().len();
+        let filtered_n = self.batch_view().indices().count();
         let has_summary = self.play_batch.is_active() && filtered_n > 0;
         let compare_on = self.play_compare_on();
         let (_, json_lbl, csv_lbl) = batch_action_labels(compare_on, false);
@@ -131,7 +131,7 @@ impl FoloApp {
     /// Compact QA filter chip row rendered inside the Playground batch filmstrip.
     fn play_batch_qa_filter_row(
         &self,
-        counts: &BatchQaCounts,
+        counts: &BatchSummary,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -170,7 +170,7 @@ impl FoloApp {
             });
             chips.push(chip.into_any_element());
         };
-        add("play-batch-qa-all", "All".into(), BatchQaFilter::All, counts.all, false);
+        add("play-batch-qa-all", "All".into(), BatchQaFilter::All, counts.total, false);
         add(
             "play-batch-qa-det",
             "With detections".into(),
@@ -253,10 +253,11 @@ impl FoloApp {
     ) -> AnyElement {
         let total = self.play_batch.items.len();
         let active = self.play_batch.active.min(total.saturating_sub(1));
-        let (running, has_model, compare_on, e2e) =
-            (self.play_batch.running, self.play_model.is_some(), self.play_compare_on(), self.play_e2e());
-        let eff_class = self.play_batch.effective_class(self.play_class);
-        let summary = self.play_batch_summary(e2e);
+        let (running, has_model, compare_on) =
+            (self.play_batch.running, self.play_model.is_some(), self.play_compare_on());
+        let view = self.batch_view();
+        let classes = self.play_shown_model().map(|m| m.classes.as_slice()).unwrap_or_default();
+        let summary = view.summary(classes);
 
         let run_disabled = !running && !has_model;
         if running && self.fh("play-batch-run-all", cx).is_focused(window) {
@@ -318,12 +319,7 @@ impl FoloApp {
         let status_label = if summary.truncated > 0 {
             format!("{model_prefix}{} / {total} run · {} may be incomplete", summary.done, summary.truncated)
         } else if running {
-            let cur = self
-                .play_batch
-                .items
-                .iter()
-                .position(|it| matches!(it.status, BatchItemStatus::Running))
-                .map_or(summary.done + 1, |i| i + 1);
+            let cur = summary.first_running.unwrap_or(summary.done) + 1;
             format!("{model_prefix}Running {cur} / {total}…")
         } else if summary.failed > 0 {
             format!("{model_prefix}{} / {total} run · {} failed", summary.done, summary.failed)
@@ -337,13 +333,13 @@ impl FoloApp {
             format!("{total} images ready")
         };
 
-        let qa_counts = self.play_batch_qa_counts(e2e);
-        let filtered = self.play_batch_filtered_indices();
-        let qa_filter_row = self.play_batch_qa_filter_row(&qa_counts, window, cx);
+        let filtered = &summary.filtered;
+        let active_pos = filtered.iter().position(|&i| i == active);
+        let qa_filter_row = self.play_batch_qa_filter_row(&summary, window, cx);
         let counter_label = if self.play_batch.qa_filter != BatchQaFilter::All {
             if filtered.is_empty() {
                 format!("0 / 0 ({total} total)")
-            } else if let Some(pos) = filtered.iter().position(|&i| i == active) {
+            } else if let Some(pos) = active_pos {
                 format!("{} / {} ({total} total)", pos + 1, filtered.len())
             } else {
                 format!("{} / {total} · {} match", active + 1, filtered.len())
@@ -366,7 +362,7 @@ impl FoloApp {
                 .pair(text(ty::XS, t.text_tertiary).child("No batch images match this QA filter."), show_all)
                 .into_any_element()
         } else {
-            let active_pos = filtered.iter().position(|&i| i == active).unwrap_or(0);
+            let active_pos = active_pos.unwrap_or(0);
             let start =
                 active_pos.saturating_sub(max_tiles / 2).min(filtered.len().saturating_sub(max_tiles));
             let tiles: Vec<AnyElement> = filtered[start..(start + max_tiles).min(filtered.len())]
@@ -381,8 +377,8 @@ impl FoloApp {
                         BatchItemStatus::Failed(err) => {
                             (t.danger_solid, "!".into(), format!("Failed: {err}"))
                         }
-                        BatchItemStatus::Done(res) if self.play_res_is_fresh(res, e2e) => {
-                            let n = self.play_filter_a(&res.pred.boxes, eff_class).len();
+                        BatchItemStatus::Done(res) if view.matches(res) => {
+                            let n = view.visible(res).count();
                             (t.success_solid, n.to_string(), plural(n, "detection"))
                         }
                         BatchItemStatus::Done(_) => {

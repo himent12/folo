@@ -282,16 +282,7 @@ fn playground_batch_corrupt_basename_iou_hash_and_playtest_r13_compare_guards() 
     h.act(|t, cx| {
         assert!(!t.play_batch.running && t.toasts.is_empty());
         let mid = t.play_model.clone().unwrap();
-        let e2e = t.play_shown_model().is_some_and(|m| t.model_e2e(m));
-        let s = t.play_batch.summary(
-            Some(&mid),
-            t.play_iou_setting(),
-            t.play_target,
-            t.play_conf,
-            &t.play_thresholds.per_class,
-            t.play_class,
-            e2e,
-        );
+        let s = t.batch_view().summary(&[]);
         assert_eq!((s.done, s.failed), (s.total, 0));
         let (last, rgen) = (t.play_batch.items.len() - 1, start_run(t));
         t.play_batch_step_answered(rgen, last, &mid, Err(api_err("decode_failed", "corrupt")), cx);
@@ -568,18 +559,18 @@ fn playground_batch_qa_filters_byclass_sync_and_per_class_thresholds() {
         (BatchQaFilter::ByClass(1), vec![0]),
     ] {
         batch.qa_filter = filter;
-        assert_eq!(
-            batch.filtered_indices(
-                Some("m_44c0"),
-                crate::screens::playground::PlayIou::new(0.70, false),
-                None,
-                0.40,
-                &per_class,
-                None,
-                true
-            ),
-            want
-        );
+        let view = crate::screens::playground::BatchView {
+            batch: &batch,
+            model_id: Some("m_44c0"),
+            iou: crate::screens::playground::PlayIou::new(0.70, false),
+            target: None,
+            conf: 0.40,
+            per_class: &per_class,
+            class: None,
+            e2e: true,
+        };
+        assert_eq!(view.indices().collect::<Vec<_>>(), want);
+        assert_eq!(view.summary(&[]).filtered, want);
     }
 
     h.act(|t, cx| {
