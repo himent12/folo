@@ -214,10 +214,26 @@ describe('G-chord, staggered route preloading & lazy overlays', () => {
     v2.unmount(); expect([cancelSpy.mock.calls.length, idleCallbacks.size]).toEqual([1, 0]);
 
     const origConn = Object.getOwnPropertyDescriptor(navigator, 'connection');
-    Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true } });
+    const connection = Object.assign(new EventTarget(), { saveData: true });
+    Object.defineProperty(navigator, 'connection', { configurable: true, value: connection });
     addCleanup(() => { if (origConn) Object.defineProperty(navigator, 'connection', origConn); else delete (navigator as { connection?: unknown }).connection; });
     const t3 = trackingScreens(['overview', 'datasets', 'runs']);
-    mountApp('#/', { screens: t3.screens }); await vi.advanceTimersByTimeAsync(5000); flush(); expect(t3.loaded).toEqual(['overview']);
+    mountApp('#/', { screens: t3.screens, loadPalette: async () => fakeOverlay('palette') });
+    await vi.advanceTimersByTimeAsync(5000); flush();
+    expect(idleCallbacks.size).toBe(0);
+    const runsLink = q('nav a[href="#/runs"]')!;
+    for (const event of ['pointerover', 'focusin', 'touchstart']) runsLink.dispatchEvent(new Event(event, { bubbles: true }));
+    press('g'); press('Escape'); press('k', { ctrlKey: true }); await vi.advanceTimersByTimeAsync(0); flush();
+    expect(q('.lazy-palette')?.getAttribute('data-open')).toBe('true');
+    expect(t3.loaded).toEqual(['overview']);
+    router.route = parse('#/runs'); await vi.advanceTimersByTimeAsync(0); flush();
+    expect(t3.loaded).toEqual(['overview', 'runs']);
+    expect(main().textContent).toBe('runs');
+    connection.saveData = false; connection.dispatchEvent(new Event('change')); flush();
+    await vi.advanceTimersByTimeAsync(1000); expect(idleCallbacks.size).toBe(1);
+    connection.saveData = true; connection.dispatchEvent(new Event('change')); flush();
+    expect(idleCallbacks.size).toBe(0);
+    expect(t3.loaded).toEqual(['overview', 'runs']);
     vi.useRealTimers();
   });
 

@@ -43,6 +43,9 @@ export interface AppProps {
 
 export default function App(props: AppProps) {
   const screens = untrack(() => props.screens) ?? appScreens;
+  const connection = (navigator as Navigator & { connection?: EventTarget & { saveData?: boolean } }).connection;
+  const saveData = signal(!!connection?.saveData);
+  const preloadDestinations = () => { if (!saveData.peek()) screens.preloadAll(); };
   const paletteOpen = signal(false), paletteComp = signal<Component<CommandPaletteProps> | null>(null);
   const shortcutsOpen = signal(false), shortcutsComp = signal<Component<{ open?: boolean }> | null>(null);
   let pendingQuery = '', mounted = true;
@@ -109,7 +112,7 @@ export default function App(props: AppProps) {
     window.addEventListener('keydown', capture, true);
     return () => window.removeEventListener('keydown', capture, true);
   });
-  effect(() => { if (paletteOpen.get()) screens.preloadAll(); });
+  effect(() => { if (paletteOpen.get()) preloadDestinations(); });
 
   onMount(() => {
     void hub.connect();
@@ -117,16 +120,24 @@ export default function App(props: AppProps) {
     const uninstall = installShortcuts({
       palette: () => (isStalePalette() || !paletteOpen.peek() ? openPalette() : closeOverlay(paletteOpen, false, clearQuery)),
       shortcuts: openShortcuts,
-      gChord: () => screens.preloadAll(),
+      gChord: preloadDestinations,
       escape: () => {
         if (paletteOpen.peek() && !paletteComp.peek()) return (closeOverlay(paletteOpen, false, clearQuery), true);
         if (shortcutsOpen.peek() && !shortcutsComp.peek()) return (shortcutsOpen.set(false), true);
         return false;
       },
     });
-    const intent = (e: Event) => screens.preloadHref((e.target as Element | null)?.closest?.('a[href^="#/"]')?.getAttribute('href'));
+    const updatePreference = () => saveData.set(!!connection?.saveData);
+    connection?.addEventListener?.('change', updatePreference);
+    const intent = (e: Event) => {
+      if (!saveData.peek()) screens.preloadHref((e.target as Element | null)?.closest?.('a[href^="#/"]')?.getAttribute('href'));
+    };
     for (const [ev, opt] of INTENT_EVENTS) document.addEventListener(ev, intent, opt);
-    return () => { forget(); uninstall(); for (const [ev] of INTENT_EVENTS) document.removeEventListener(ev, intent); };
+    return () => {
+      forget(); uninstall();
+      connection?.removeEventListener?.('change', updatePreference);
+      for (const [ev] of INTENT_EVENTS) document.removeEventListener(ev, intent);
+    };
   });
 
   const waiting = (to: Route) => to.name !== 'not-found' && screens.screenOf(to.name) === undefined && !screens.failure(to.name);
@@ -157,7 +168,7 @@ export default function App(props: AppProps) {
 
   const started = computed(() => screen.get().path !== null);
   effect(() => {
-    if (!started.get() || (navigator as { connection?: { saveData?: boolean } }).connection?.saveData) return;
+    if (!started.get() || saveData.get()) return;
     let stop: (() => void) | undefined;
     const t = setTimeout(() => (stop = screens.preloadStaggered()), IDLE_PRELOAD_MS);
     return () => (clearTimeout(t), stop?.());

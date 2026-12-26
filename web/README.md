@@ -157,7 +157,9 @@ its attributes, so the stylesheets keep a clean load's order. Nothing waits for 
 without it (a screen whose own stylesheet failed still says it could not load, and shows without it after Retry while
 the stylesheet is gone, as before), and the stylesheet applies when it arrives. `scripts/load-faults.mjs` (in
 `npm run qa`) holds that. The sidebar, the phone tab bar, the palette's navigation and the `G` shortcuts all come from
-`mainNav` and `settingsNav` in `src/lib/shell/nav.ts`. A screen sets its breadcrumbs with `setCrumbs`
+`mainNav` and `settingsNav` in `src/lib/shell/nav.ts`. When the browser reports Save-Data, Studio skips
+speculative screen loads from idle time, link hover or focus, touch, the command palette and the `G` shortcut.
+Opening a page still loads it on demand. A screen sets its breadcrumbs with `setCrumbs`
 (`src/lib/shell/crumbs.ts`).
 
 ## State and live updates
