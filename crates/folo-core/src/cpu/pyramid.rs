@@ -257,9 +257,9 @@ pub fn try_project_upcat2x_silu(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::test_support::{assert_bits_eq, assert_tensor_bits_eq, to_f32};
+    use crate::cpu::test_support::{assert_bits_eq, assert_tensor_bits_eq};
     #[cfg(not(target_arch = "wasm32"))]
-    use crate::cpu::test_support::{tensor_bits, with_threads_no_grad};
+    use crate::cpu::test_support::{tensor_bits, to_f32, with_threads_no_grad};
     use crate::{Conv2dParams, no_grad, rng::Rng};
 
     #[test]

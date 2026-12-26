@@ -7,7 +7,9 @@ use super::conv::{PartWeights, TASK_MACS, TEST_TASK_MACS, plan};
 use super::kernel::{Epi, MR, NR, Out, QKernel, Tile, kernel_scalar};
 use super::silu::fmadd;
 use super::*;
-use crate::cpu::test_support::{assert_bits_eq, assert_panics_with, assert_same_val, rand_f32, with_threads};
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::test_support::assert_same_val;
+use crate::cpu::test_support::{assert_bits_eq, assert_panics_with, rand_f32, with_threads};
 use crate::rng::Rng;
 
 pub(super) fn c4<'a>(data: &'a [u32], offset: usize, img_stride: usize, c: usize, zero: u8) -> C4<'a> {

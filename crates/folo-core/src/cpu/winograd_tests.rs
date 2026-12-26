@@ -279,12 +279,14 @@ fn winograd4_20x20_dispatch_and_pointwise_packed_a_cache_invalidation() {
         let _g = no_grad();
         let first = run(&w);
         assert_eq!((pointwise_pack_count() - before, &first), (1, &direct_grad));
-        assert_eq!((pointwise_pack_count() - before, run(&w)), (1, first.clone()));
+        let second = run(&w);
+        assert_eq!((pointwise_pack_count() - before, second), (1, first.clone()));
 
         let w2 = Tensor::randn([65, 64, 1, 1], 0.0, 0.1, &mut rng);
         check_weight_cache_writes(&w, &w2, -0.5, &first, |wt| {
             let b0 = pointwise_pack_count();
-            (run(wt), pointwise_pack_count() - b0)
+            let y = run(wt);
+            (y, pointwise_pack_count() - b0)
         });
     }
     let before_grad = pointwise_pack_count();

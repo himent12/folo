@@ -15,6 +15,7 @@ pub(crate) fn tensor_bits(t: &Tensor) -> Vec<u32> {
     bits(&to_f32(t))
 }
 
+#[track_caller]
 pub(crate) fn assert_same_val(got: f32, want: f32, ctx: &str) {
     if want.is_nan() {
         assert!(got.is_nan(), "{ctx}: expected NaN, got {got}");
@@ -23,6 +24,7 @@ pub(crate) fn assert_same_val(got: f32, want: f32, ctx: &str) {
     }
 }
 
+#[track_caller]
 fn check_pair<T: Copy + std::fmt::Display>(got: &[f32], want: &[T], ctx: &str, ok: impl Fn(f32, T) -> bool) {
     assert_eq!(got.len(), want.len(), "{ctx}: len");
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
@@ -30,39 +32,49 @@ fn check_pair<T: Copy + std::fmt::Display>(got: &[f32], want: &[T], ctx: &str, o
     }
 }
 
+#[track_caller]
 pub(crate) fn assert_bits_eq(got: &[f32], want: &[f32], ctx: &str) {
     check_pair(got, want, ctx, |g, w| g.to_bits() == w.to_bits());
 }
+#[track_caller]
 pub(crate) fn assert_same_slice(got: &[f32], want: &[f32], ctx: &str) {
     check_pair(got, want, ctx, |g, w| if w.is_nan() { g.is_nan() } else { g.to_bits() == w.to_bits() });
 }
+#[track_caller]
 pub(crate) fn assert_close_max(got: &[f32], want: &[f32], tol: f32, ctx: &str) {
     check_pair(got, want, ctx, |g, w| (g - w).abs() <= tol * w.abs().max(1.0));
 }
+#[track_caller]
 pub(crate) fn assert_close_rel(got: &[f32], want: &[f32], tol: f32, ctx: &str) {
     check_pair(got, want, ctx, |g, w| (g - w).abs() <= tol * (1.0 + w.abs()));
 }
+#[track_caller]
 pub(crate) fn assert_close_f64_rel(got: &[f32], want: &[f64], tol: f64, ctx: &str) {
     check_pair(got, want, ctx, |g, w| (g as f64 - w).abs() <= tol * (1.0 + w.abs()));
 }
+#[track_caller]
 pub(crate) fn assert_close_aff(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, ctx: &str) {
     check_pair(got, want, ctx, |g, w| (g - w).abs() <= abs_tol + rel_tol * w.abs());
 }
 
+#[track_caller]
 pub(crate) fn assert_bits_eq_nan(got_nan: bool, want_nan: bool, got_bits: u32, want_bits: u32, ctx: &str) {
     assert!(
         if want_nan { got_nan } else { got_bits == want_bits },
         "{ctx}: got {got_bits:#x}, want {want_bits:#x}"
     );
 }
+#[track_caller]
 pub(crate) fn assert_tensor_bits_eq(got: &Tensor, want: &Tensor, ctx: &str) {
     assert_eq!(got.dims(), want.dims(), "{ctx}: dims");
     assert_bits_eq(&to_f32(got), &to_f32(want), ctx);
 }
+#[track_caller]
 pub(crate) fn assert_tensor_same(got: &Tensor, want: &Tensor, ctx: &str) {
     assert_eq!(got.dims(), want.dims(), "{ctx}: dims");
     assert_same_slice(&to_f32(got), &to_f32(want), ctx);
 }
+#[track_caller]
 pub(crate) fn assert_max_err(got: &[f32], want: &[f32], tol: f32, ctx: &str) {
     assert_eq!(got.len(), want.len(), "{ctx}: len");
     assert!(got.iter().all(|v| v.is_finite()) && want.iter().all(|v| v.is_finite()), "{ctx}: non-finite");
@@ -74,7 +86,10 @@ pub(crate) fn assert_max_err(got: &[f32], want: &[f32], tol: f32, ctx: &str) {
 pub(crate) fn with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
     rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn with_threads<R: Send>(_threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    f()
+}
 pub(crate) fn with_threads_no_grad<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
     with_threads(threads, || {
         let _ng = crate::no_grad();
@@ -105,6 +120,7 @@ pub(crate) fn lay(dims: &[usize], strides: &[usize], off: usize) -> Layout {
 pub(crate) fn contig(dims: &[usize]) -> Layout {
     Layout::contiguous(Shape::new(dims))
 }
+#[track_caller]
 pub(crate) fn assert_panics_with(expected: &str, f: impl FnOnce()) {
     let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("expected panic");
     if !expected.is_empty() {
