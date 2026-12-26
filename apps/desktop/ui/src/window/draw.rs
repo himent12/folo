@@ -321,8 +321,14 @@ impl Window {
     /// Renders `rendered_frame.scene` into the framebuffer and presents non-empty damage.
     pub(crate) fn present(&mut self) -> bool {
         let start = Instant::now();
-        self.damage =
-            self.renderer.render(&self.rendered_frame.scene, self.glyph_blend, &mut self.framebuffer);
+        // A draw can precede an animation tick without an intervening present (key dispatch
+        // or accessibility). In that case even a same-length scene needs fresh tile lists.
+        self.damage = self.renderer.render_frame(
+            &self.rendered_frame.scene,
+            self.glyph_blend,
+            &mut self.framebuffer,
+            !self.needs_present,
+        );
         let rastered = Instant::now();
         self.frame_times.raster_us = micros_since(start);
         if !self.damage.is_empty() {

@@ -182,12 +182,15 @@ paint into a `Scene`, then rasterize and present the damage. Three things keep i
   time, so the pixels are the same bytes. The element registers a paint animation (group, start time,
   `Animation`, its closure). When a refresh comes and the window is not dirty, `tick_paint_animations`
   computes every running animation's factor; only if one moved by at least 1/255 (or finished) does it set the
-  factors and re-fade the spans from the base copies (`apply_opacity_groups`), and the renderer repaints only
-  the tiles those primitives touch. No render, layout or paint runs, and every frame shown is the picture of
-  one moment of the animations. A full redraw for any other reason paints the groups again; the elements keep
+  factors and re-fade the spans from the base copies (`apply_opacity_groups`). When only opacity changed since
+  the last presentation, the renderer resolves just those spans and reuses the tile lists. It checks the
+  bounding rectangle of the affected tiles for changes, including whether a fading cover now exposes
+  primitives underneath. If a primitive enters or leaves a tile list (for example at zero opacity), the
+  renderer bins the whole scene again. A resize, invalidation or pending draw also takes the full path.
+  No render, layout or paint runs on an opacity tick. A full redraw paints the groups again and the elements keep
   their start times in element state, so the animations go on where they were. The window asks for refreshes
-  while a paint animation runs (a repeating one never finishes). Tests: `window/tests` and the app's
-  `ui/motion_tests.rs` (every frame equals the `with_animation` version's frame at that moment).
+  while a paint animation runs (a repeating one never finishes). Tests in `elements/tests/layout.rs` and
+  the app's `ui/mod.rs` compare frames with the `with_animation` version and damage with full scene binning.
 - **Layout reuse** (`window/layout_tree.rs`). The elements still add their layout nodes every frame (children
   before parents), but into our own node storage running taffy's algorithms, which keeps what the previous frame
   computed. A new node whose style, kind, measure key (the text element's text and font) and children equal a
