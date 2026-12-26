@@ -4,8 +4,10 @@
 #[cfg(target_arch = "x86_64")]
 use crate::backend::UnaryOp;
 #[cfg(target_arch = "x86_64")]
-use crate::cpu::conv::winograd::has_avx2_fma;
+use crate::cpu::conv::winograd::{DenseRows, dense_epi, has_avx2_fma};
 use crate::cpu::conv::{ChannelEpilogue, ConvGeom};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
 
 use super::{SEG, TileBlock};
 
@@ -211,6 +213,10 @@ pub(super) unsafe fn input_transform(
 ) {
     #[cfg(target_arch = "x86_64")]
     if allow_simd && has_avx2_fma() {
+        if let Some(plan) = DenseRows::<4, true>::new(g, blk) {
+            // SAFETY: the plan describes this block and AVX2+FMA are available.
+            return unsafe { dense_input(planes, ci0, g, blk, v, &plan) };
+        }
         // SAFETY: AVX2+FMA detected; contract forwarded.
         return unsafe { input_transform_avx2(planes, ci0, g, blk, v) };
     }
@@ -224,11 +230,120 @@ pub(super) unsafe fn input_transform(
 }
 
 #[cfg(target_arch = "x86_64")]
+macro_rules! bt8 { ($d:expr) => { bt_1d!($d; splat: |x| _mm256_set1_ps(x), add: _mm256_add_ps, sub: _mm256_sub_ps, fmadd: _mm256_fmadd_ps, fmsub: _mm256_fmsub_ps, fnmadd: _mm256_fnmadd_ps) }; }
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! at8 { ($m:expr) => { at_1d!($m; splat: |x| _mm256_set1_ps(x), add: _mm256_add_ps, sub: _mm256_sub_ps, fmadd: _mm256_fmadd_ps) }; }
+
+/// Six input columns of eight adjacent tiles. The last two overlap the next tile.
+///
+/// # Safety
+/// `sp` points to 34 readable floats, and AVX2 is available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn load8(sp: *const f32) -> [__m256; 6] {
+    // SAFETY: the four vector loads and two broadcasts read exactly the stated span.
+    unsafe {
+        let rot1 = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 0);
+        let (v0, v1, v2, v3) = (
+            _mm256_loadu_ps(sp),
+            _mm256_loadu_ps(sp.add(8)),
+            _mm256_loadu_ps(sp.add(16)),
+            _mm256_loadu_ps(sp.add(24)),
+        );
+        let (p0, p1, p2, p3) = (
+            _mm256_permute2f128_ps::<0x20>(v0, v2),
+            _mm256_permute2f128_ps::<0x31>(v0, v2),
+            _mm256_permute2f128_ps::<0x20>(v1, v3),
+            _mm256_permute2f128_ps::<0x31>(v1, v3),
+        );
+        let (q0, q1, q2, q3) = (
+            _mm256_unpacklo_ps(p0, p1),
+            _mm256_unpackhi_ps(p0, p1),
+            _mm256_unpacklo_ps(p2, p3),
+            _mm256_unpackhi_ps(p2, p3),
+        );
+        let (d0, d1, d2, d3) = (
+            _mm256_shuffle_ps::<0x44>(q0, q2),
+            _mm256_shuffle_ps::<0xEE>(q0, q2),
+            _mm256_shuffle_ps::<0x44>(q1, q3),
+            _mm256_shuffle_ps::<0xEE>(q1, q3),
+        );
+        let d4 =
+            _mm256_blend_ps::<0x80>(_mm256_permutevar8x32_ps(d0, rot1), _mm256_broadcast_ss(&*sp.add(32)));
+        let d5 =
+            _mm256_blend_ps::<0x80>(_mm256_permutevar8x32_ps(d1, rot1), _mm256_broadcast_ss(&*sp.add(33)));
+        [d0, d1, d2, d3, d4, d5]
+    }
+}
+
+/// Transpose four columns back to 32 adjacent pixels.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn interleave8([y0, y1, y2, y3]: [__m256; 4]) -> [__m256; 4] {
+    let (u0, u1, u2, u3) = (
+        _mm256_unpacklo_ps(y0, y1),
+        _mm256_unpackhi_ps(y0, y1),
+        _mm256_unpacklo_ps(y2, y3),
+        _mm256_unpackhi_ps(y2, y3),
+    );
+    let (r0, r1, r2, r3) = (
+        _mm256_shuffle_ps::<0x44>(u0, u2),
+        _mm256_shuffle_ps::<0xEE>(u0, u2),
+        _mm256_shuffle_ps::<0x44>(u1, u3),
+        _mm256_shuffle_ps::<0xEE>(u1, u3),
+    );
+
+    [
+        _mm256_permute2f128_ps::<0x20>(r0, r1),
+        _mm256_permute2f128_ps::<0x20>(r2, r3),
+        _mm256_permute2f128_ps::<0x31>(r0, r1),
+        _mm256_permute2f128_ps::<0x31>(r2, r3),
+    ]
+}
+
+/// # Safety
+/// As for `input_transform`. The input plan must cover `blk`, and AVX2 and FMA must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dense_input(
+    planes: &[&[f32]],
+    ci0: usize,
+    g: &ConvGeom,
+    blk: TileBlock<'_>,
+    v: *mut f32,
+    plan: &DenseRows<4, true>,
+) {
+    let mut rows = [[0f32; 4 * SEG + 2]; 6];
+    for (cl, plane) in planes.iter().enumerate() {
+        plan.load(plane, g.w, &mut rows);
+        let ci = ci0 + cl;
+        for k in (0..blk.tb).step_by(8) {
+            let [left, right] = plan.edges(k);
+            // SAFETY: tb is a multiple of 8 <= SEG. Each row contains 4*tb + 2 pixels
+            // and this task has exclusive access to the (xi, ci) rows of V.
+            unsafe {
+                let tr: [[_; 6]; 6] = std::array::from_fn(|r| {
+                    let sp = rows[r].as_ptr().add(4 * k);
+                    let [d0, d1, d2, d3, d4, d5] = load8(sp);
+                    bt8!([_mm256_and_ps(d0, left), d1, d2, d3, d4, _mm256_and_ps(d5, right)])
+                });
+                for j in 0..6 {
+                    let ys = bt8!(tr.each_ref().map(|row| row[j]));
+                    for (i, y) in ys.into_iter().enumerate() {
+                        _mm256_storeu_ps(v.add(((i * 6 + j) * g.c + ci) * blk.tb + k), y);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn input_transform_avx2(planes: &[&[f32]], ci0: usize, g: &ConvGeom, blk: TileBlock<'_>, v: *mut f32) {
-    use std::arch::x86_64::*;
-    let rot1 = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 0);
-    macro_rules! bt8 { ($d:expr) => { bt_1d!($d; splat: |x| _mm256_set1_ps(x), add: _mm256_add_ps, sub: _mm256_sub_ps, fmadd: _mm256_fmadd_ps, fmsub: _mm256_fmsub_ps, fnmadd: _mm256_fnmadd_ps) }; }
     macro_rules! bt4 { ($d:expr) => { bt_1d!($d; splat: |x| _mm_set1_ps(x), add: _mm_add_ps, sub: _mm_sub_ps, fmadd: _mm_fmadd_ps, fmsub: _mm_fmsub_ps, fnmadd: _mm_fnmadd_ps) }; }
     winograd4_input_body!(
         planes: planes, ci0: ci0, g: g, blk: blk, v: v,
@@ -237,12 +352,7 @@ unsafe fn input_transform_avx2(planes: &[&[f32]], ci0: usize, g: &ConvGeom, blk:
             unsafe {
                 while *k + 8 <= len {
                     let sp = s.as_ptr().add(4 * *k);
-                    let (v0, v1, v2, v3) = (_mm256_loadu_ps(sp), _mm256_loadu_ps(sp.add(8)), _mm256_loadu_ps(sp.add(16)), _mm256_loadu_ps(sp.add(24)));
-                    let (p0, p1, p2, p3) = (_mm256_permute2f128_ps::<0x20>(v0, v2), _mm256_permute2f128_ps::<0x31>(v0, v2), _mm256_permute2f128_ps::<0x20>(v1, v3), _mm256_permute2f128_ps::<0x31>(v1, v3));
-                    let (q0, q1, q2, q3) = (_mm256_unpacklo_ps(p0, p1), _mm256_unpackhi_ps(p0, p1), _mm256_unpacklo_ps(p2, p3), _mm256_unpackhi_ps(p2, p3));
-                    let (d0, d1, d2, d3) = (_mm256_shuffle_ps::<0x44>(q0, q2), _mm256_shuffle_ps::<0xEE>(q0, q2), _mm256_shuffle_ps::<0x44>(q1, q3), _mm256_shuffle_ps::<0xEE>(q1, q3));
-                    let d4 = _mm256_blend_ps::<0x80>(_mm256_permutevar8x32_ps(d0, rot1), _mm256_broadcast_ss(&*sp.add(32)));
-                    let d5 = _mm256_blend_ps::<0x80>(_mm256_permutevar8x32_ps(d1, rot1), _mm256_broadcast_ss(&*sp.add(33)));
+                    let [d0, d1, d2, d3, d4, d5] = load8(sp);
                     tr_r.iter_mut().zip(&bt8!([d0, d1, d2, d3, d4, d5])).for_each(|(dst_j, &col_v)| _mm256_storeu_ps(dst_j.as_mut_ptr().add(*k), col_v));
                     *k += 8;
                 }
@@ -354,6 +464,12 @@ pub(super) unsafe fn output_transform(
 ) {
     #[cfg(target_arch = "x86_64")]
     if allow_simd && has_avx2_fma() {
+        if epi.is_none_or(|e| matches!(e.act, None | Some(UnaryOp::Silu | UnaryOp::Relu)))
+            && let Some(plan) = DenseRows::<4, false>::new(g, blk)
+        {
+            // SAFETY: the plan describes this block and AVX2+FMA are available.
+            return unsafe { dense_output(m, m_stride, os, g, epi, blk, planes, wt, out, &plan) };
+        }
         // SAFETY: AVX2+FMA detected; contract forwarded.
         return unsafe { output_transform_avx2(m, m_stride, os, g, epi, blk, planes, wt, out) };
     }
@@ -370,6 +486,85 @@ pub(super) unsafe fn output_transform(
     );
 }
 
+/// # Safety
+/// As for `output_transform`, with 36 × m_stride × tb values in `m`. The output plan must
+/// cover `blk`, and AVX2 and FMA must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dense_output(
+    m: &[f32],
+    m_stride: usize,
+    os: std::ops::Range<usize>,
+    g: &ConvGeom,
+    epi: Option<ChannelEpilogue<'_>>,
+    blk: TileBlock<'_>,
+    planes: &[&[f32]],
+    wt: &[f32],
+    out: *mut f32,
+    plan: &DenseRows<4, false>,
+) {
+    let zero = _mm256_setzero_ps();
+    let mut rows = [[0.0f32; 4 * SEG]; 4];
+    let offsets = plan.vector_offsets(blk.n());
+    let oc0 = os.start;
+    for oc in os {
+        // SAFETY: this task owns the output block in channel oc.
+        let dst = unsafe { out.add(oc * g.ohw()) };
+        let (act, bv) = dense_epi(epi, oc);
+        let mut bad = 0u64;
+        for k in (0..blk.n()).step_by(8) {
+            // SAFETY: tb is a multiple of 8 <= SEG and m contains all 36 * m_stride rows.
+            unsafe {
+                let sm: [[_; 4]; 6] = std::array::from_fn(|j| {
+                    at8!(std::array::from_fn(|i| {
+                        let off = ((i * 6 + j) * m_stride + (oc - oc0)) * blk.tb + k;
+                        _mm256_loadu_ps(m.as_ptr().add(off))
+                    }))
+                });
+                let mut nf = zero;
+                for (r, row) in rows.iter_mut().enumerate() {
+                    let [y0, y1, y2, y3] = at8!(std::array::from_fn(|i| sm[i][r]));
+                    // A zero product is zero for finite pixels and NaN for either
+                    // infinity or NaN. OR combines the four rows before the lane test.
+                    let check = _mm256_fmadd_ps(
+                        y3,
+                        zero,
+                        _mm256_fmadd_ps(y2, zero, _mm256_fmadd_ps(y1, zero, _mm256_mul_ps(y0, zero))),
+                    );
+                    nf = _mm256_or_ps(nf, check);
+                    let interleaved = interleave8([y0, y1, y2, y3]);
+                    for (j, x) in interleaved.into_iter().enumerate() {
+                        let y = crate::cpu::gemm::apply_bias_act_avx2(x, act, bv);
+                        // Each direct offset covers eight consecutive pixels within this run.
+                        let ptr = match &offsets {
+                            Some(offsets) => dst.add(offsets[k / 2 + j] + r * g.ow),
+                            None => row.as_mut_ptr().add(4 * k + 8 * j),
+                        };
+                        _mm256_storeu_ps(ptr, y);
+                    }
+                }
+                bad |= (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_UNORD_Q>(nf, nf)) as u64) << k;
+            }
+        }
+        if offsets.is_none() {
+            // SAFETY: this task owns the output block in channel oc.
+            unsafe { plan.store(dst, g.ow, &rows) };
+        }
+        while bad != 0 {
+            let k = bad.trailing_zeros() as usize;
+            if k >= blk.n() {
+                break;
+            }
+            let tile = blk.t0 + k;
+            let tw = g.ow / 4;
+            // SAFETY: tile is in this dense block.
+            unsafe { direct_bad_tiles(planes, wt, oc, tile / tw, tile % tw, 1, g, epi, out) };
+            bad &= bad - 1;
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -384,10 +579,8 @@ unsafe fn output_transform_avx2(
     wt: &[f32],
     out: *mut f32,
 ) {
-    use std::arch::x86_64::*;
     let fast_epi = epi.is_none_or(|e| matches!(e.act, None | Some(UnaryOp::Silu | UnaryOp::Relu)));
     let (zero, zero128) = (_mm256_setzero_ps(), _mm_setzero_ps());
-    macro_rules! at8 { ($m:expr) => { at_1d!($m; splat: |x| _mm256_set1_ps(x), add: _mm256_add_ps, sub: _mm256_sub_ps, fmadd: _mm256_fmadd_ps) }; }
     macro_rules! at4 { ($m:expr) => { at_1d!($m; splat: |x| _mm_set1_ps(x), add: _mm_add_ps, sub: _mm_sub_ps, fmadd: _mm_fmadd_ps) }; }
     winograd4_output_body!(
         m: m, m_stride: m_stride, os: os, g: g, epi: epi, blk: blk, planes: planes, wt: wt, out: out,
@@ -437,9 +630,7 @@ unsafe fn output_transform_avx2(
                     let [y0, y1, y2, y3] = at8!(std::array::from_fn(|i| _mm256_loadu_ps(sm_r[i].as_ptr().add(*k))));
                     let nf = _mm256_fmadd_ps(y3, zero, _mm256_fmadd_ps(y2, zero, _mm256_fmadd_ps(y1, zero, _mm256_mul_ps(y0, zero))));
                     *bad |= (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_UNORD_Q>(nf, nf)) as u64) << *k;
-                    let (u0, u1, u2, u3) = (_mm256_unpacklo_ps(y0, y1), _mm256_unpackhi_ps(y0, y1), _mm256_unpacklo_ps(y2, y3), _mm256_unpackhi_ps(y2, y3));
-                    let (r0, r1, r2, r3) = (_mm256_shuffle_ps::<0x44>(u0, u2), _mm256_shuffle_ps::<0xEE>(u0, u2), _mm256_shuffle_ps::<0x44>(u1, u3), _mm256_shuffle_ps::<0xEE>(u1, u3));
-                    store_vs!([_mm256_permute2f128_ps::<0x20>(r0, r1), _mm256_permute2f128_ps::<0x20>(r2, r3), _mm256_permute2f128_ps::<0x31>(r0, r1), _mm256_permute2f128_ps::<0x31>(r2, r3)]);
+                    store_vs!(interleave8([y0, y1, y2, y3]));
                     *k += 8;
                 }
                 if *k + 4 <= len {

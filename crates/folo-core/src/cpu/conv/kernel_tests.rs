@@ -419,11 +419,16 @@ fn winograd_f2_and_f4_reference_determinism_and_simd_parity() {
         (1, 4, [5, 5], 4), (1, 4, [7, 11], 6), (1, 8, [9, 15], 8), (1, 8, [13, 21], 8),
         (1, 8, [17, 27], 12), (1, 8, [19, 31], 8), (1, 8, [21, 35], 12), (1, 8, [25, 46], 8),
         (1, 8, [25, 50], 8), (1, 8, [11, 67], 8), (2, 16, [24, 80], 16),
+        // Five tiles per row. A vector can cross two row boundaries, and the last
+        // block has padded lanes. A block starting mid-row needs both input halos.
+        (1, 16, [20, 20], 13), (1, 16, [36, 40], 12),
     ];
     #[rustfmt::skip]
     let f2_shapes = [
         (1, 16, [15, 15], 8), (1, 16, [16, 17], 12), (1, 16, [19, 31], 8),
         (1, 16, [20, 32], 12), (1, 16, [13, 35], 8), (2, 16, [25, 67], 16),
+        // Full F(2x2) tiles with row ends inside vectors and inside blocks.
+        (1, 16, [12, 10], 13), (1, 16, [20, 20], 12),
     ];
     #[rustfmt::skip]
     let common = [
