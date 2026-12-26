@@ -441,6 +441,10 @@ impl FoloFile {
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
         let &i =
             self.index.get(name).ok_or_else(|| Error::Load(format!("the file has no tensor `{name}`")))?;
+        self.tensor_at(i)
+    }
+
+    fn tensor_at(&self, i: usize) -> Result<Tensor> {
         let info = &self.container.tensors[i];
         let data = self.container.data(&self.bytes, info);
         match self.packed.get(i) {
@@ -527,7 +531,8 @@ impl FoloFile {
                 absent.push(t.name.clone());
                 continue;
             };
-            let info = self.info(fname).expect("indexed");
+            let i = self.index[fname];
+            let info = &self.container.tensors[i];
             let reason = if !opts.strict && classes_differ && (opts.class_output)(&t.name) {
                 Some(SkipReason::ClassMismatch)
             } else if info.shape != t.tensor.dims() {
@@ -540,7 +545,7 @@ impl FoloFile {
                 None
             };
             match reason {
-                None => plan.push((&t.tensor, t.name.as_str(), fname)),
+                None => plan.push((&t.tensor, t.name.as_str(), i, None)),
                 Some(r) => {
                     if opts.strict {
                         problems.push(describe(&t.name, &r));
@@ -564,17 +569,25 @@ impl FoloFile {
         // A malformed late block must fail before changing earlier parameters.
         // Visit only selected weights, without retaining a second decoded model.
         if !self.packed.is_empty() {
-            for &(_, _, fname) in &plan {
-                let i = self.index[fname];
-                if let Some(block) = self.packed[i] {
-                    block.validate(self.container.data(&self.bytes, &self.container.tensors[i]))?;
+            for (_, _, i, checked) in &mut plan {
+                if let Some(block) = &self.packed[*i] {
+                    *checked =
+                        block.validate(self.container.data(&self.bytes, &self.container.tensors[*i]))?;
                 }
             }
         }
         let _g = no_grad();
         let mut loaded = Vec::with_capacity(plan.len());
-        for (dst, name, fname) in plan {
-            dst.copy_from(&self.tensor(fname)?.to_dtype(dst.dtype())?.to_device(dst.device())?)?;
+        for (dst, name, i, checked) in plan {
+            if let Some(block) = checked
+                && dst.device().is_cpu()
+                && dst.dtype() == DType::F32
+                && dst.is_contiguous()
+            {
+                dst.update_f32(|values| block.expand(values))?;
+            } else {
+                dst.copy_from(&self.tensor_at(i)?.to_dtype(dst.dtype())?.to_device(dst.device())?)?;
+            }
             loaded.push(name.to_string());
         }
         skipped.sort_by(|a, b| a.name.cmp(&b.name));

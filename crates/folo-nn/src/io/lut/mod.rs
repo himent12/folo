@@ -1,6 +1,7 @@
 //! Storage for detector weights. The on-disk tensor is a byte vector.
 //! Model loading exposes its logical F16 shape and keeps the physical offsets.
 
+mod fast;
 mod pack;
 #[cfg(test)]
 mod tests;
@@ -144,13 +145,6 @@ impl Packed {
             Self::ZeroStrip => values.resize(info.numel(), f16::ZERO),
         }
         Ok(Tensor::from_vec(values, info.shape.as_slice())?)
-    }
-
-    pub(super) fn validate(self, data: &[u8]) -> Result<()> {
-        match self {
-            Self::Lookup(t) => t.visit(data, |_| {}),
-            Self::ZeroStrip => Ok(()),
-        }
     }
 }
 
