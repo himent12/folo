@@ -196,3 +196,108 @@ fn text_wrapping_truncation_runs_cache_clamp_and_negative_subpixel() {
     assert_eq!((sp.len(), sp[0].bounds.origin.x.0, sp[0].mask.id), (3, -2.0, sp[1].mask.id));
     assert_ne!(sp[0].mask.id, sp[2].mask.id);
 }
+
+#[test]
+fn zero_replay_text_reuse_keep_alive_and_decoration_updates() {
+    use crate::{SharedString, StrikethroughStyle, UnderlineStyle, hsla};
+
+    let hover = Rc::new(Cell::new(false));
+    let view = |hover: Rc<Cell<bool>>| {
+        move |_: &mut crate::Window, _: &mut crate::Context<super::TestView>| {
+            let fg = if hover.get() { rgb(0x33ccff) } else { rgb(0xffffff) };
+            let bg = hover.get().then(|| hsla(0.6, 0.5, 0.3, 1.0));
+            let ul = hover.get().then(|| UnderlineStyle {
+                thickness: px(1.),
+                color: Some(rgb(0xffcc00).into()),
+                wavy: false,
+            });
+            let st = hover
+                .get()
+                .then(|| StrikethroughStyle { thickness: px(1.), color: Some(rgb(0xff3366).into()) });
+            let mut styled_runs = vec![run(4, if hover.get() { 0x00ff88 } else { 0xff0000 }, bg)];
+            styled_runs.push(TextRun {
+                len: 5,
+                font: font("Fixed"),
+                color: fg.into(),
+                background_color: None,
+                underline: ul,
+                strikethrough: st,
+            });
+            let mut plain = text_box(120.).text_color(fg);
+            if let Some(u) = ul {
+                plain.style().text.get_or_insert_default().underline = Some(u);
+            }
+            if let Some(s) = st {
+                plain.style().text.get_or_insert_default().strikethrough = Some(s);
+            }
+            if let Some(b) = bg {
+                plain.style().text.get_or_insert_default().background_color = Some(b);
+            }
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(plain.child("static label"))
+                .child(text_box(40.).text_color(fg).truncate().child(SharedString::from("truncated text")))
+                .child(
+                    text_box(60.)
+                        .text_color(fg)
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .child("alpha beta gamma delta epsilon"),
+                )
+                .child(text_box(120.).text_color(fg).child(StyledText::new("plain styled")))
+                .child(text_box(120.).child(StyledText::new("runs text").with_runs(styled_runs)))
+        }
+    };
+
+    let mut win = open(view(hover.clone()));
+    win.draw();
+    let shaped_after_first = win.read(|w| w.text_system().shaped_line_count());
+    assert!(shaped_after_first >= 5, "expected >= 5 shaped lines, got {shaped_after_first}");
+
+    // Steady reused frames skip shaping completely while keeping cache entries alive in one lock session.
+    for _ in 0..3 {
+        win.refresh_draw();
+        assert_eq!(win.layout_stats(), (1, 0));
+        assert_eq!(win.read(|w| w.text_system().shaped_line_count()), shaped_after_first);
+    }
+
+    // Verify batched keep-alive kept WindowTextSystem's wrapped_lines entry alive across the 3 frames
+    // and that truncate_layouts does not evict entries kept alive by begin_touch_wrapped.
+    let shaped_before_probe = win.read(|w| w.text_system().shaped_line_count());
+    win.with(|w, _| {
+        let idx = w.text_system().layout_index();
+        let probe_run = crate::TextStyle::default().to_run(12);
+        let _ = w.text_system().shape_text(
+            SharedString::from("static label"),
+            px(10.),
+            &[probe_run],
+            Some(px(120.)),
+            None,
+        );
+        w.text_system().truncate_layouts(idx);
+    });
+    assert_eq!(win.read(|w| w.text_system().shaped_line_count()), shaped_before_probe);
+    // Another steady frame after truncate_layouts must finish_frame cleanly without re-shaping.
+    win.refresh_draw();
+    assert_eq!(win.layout_stats(), (1, 0));
+    assert_eq!(win.read(|w| w.text_system().shaped_line_count()), shaped_before_probe);
+
+    // Decoration-only changes (hover colour/bg/underline/strikethrough) reuse layout AND match fresh pixels.
+    hover.set(true);
+    win.refresh_draw();
+    assert_eq!(win.layout_stats(), (1, 0));
+    let hovered_pixels = win.frame().pixels.clone();
+    let mut fresh_hovered = open(view(Rc::new(Cell::new(true))));
+    assert!(hovered_pixels == fresh_hovered.frame().pixels);
+
+    // Returning to unhovered matches a fresh unhovered window byte-for-byte.
+    hover.set(false);
+    win.refresh_draw();
+    assert_eq!(win.layout_stats(), (1, 0));
+    let unhovered_pixels = win.frame().pixels.clone();
+    let mut fresh_unhovered = open(view(Rc::new(Cell::new(false))));
+    assert!(unhovered_pixels == fresh_unhovered.frame().pixels);
+}

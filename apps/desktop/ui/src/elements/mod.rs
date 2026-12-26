@@ -12,7 +12,7 @@ mod input_handler;
 mod overlay;
 #[cfg(test)]
 mod tests;
-mod text;
+pub(crate) mod text;
 mod uniform_list;
 
 pub use animation::*;
