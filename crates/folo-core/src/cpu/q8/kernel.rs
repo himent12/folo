@@ -30,8 +30,8 @@ pub type TileF32 = [[f32; NR]; MR];
 pub(crate) type QKernel = unsafe fn(usize, *const i32, *const *const u32, usize, &mut Tile);
 
 /// Split a packed 4×`i8` weight word into even (`[b0, b2]`) and odd (`[b1, b3]`) sign-extended 16-bit pairs
-/// for exact non-VNNI `vpmaddwd` / `i32x4_dot_i16x8` accumulation.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+/// for exact `i32x4_dot_i16x8` accumulation.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 pub(super) fn split_w_i8(w: i32) -> (i32, i32) {
     let b = w.to_le_bytes();

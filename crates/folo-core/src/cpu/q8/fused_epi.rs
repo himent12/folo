@@ -185,9 +185,54 @@ pub(super) use dispatch_vecs;
 /// 4-row × `1..=3`-vector int8 dot-product step across AVX-VNNI, AVX-512 VNNI (256-bit VL & 512-bit ZMM),
 /// and exact AVX2 (`vpmaddwd`), accumulating into `c: [[vec; 3]; 4]`.
 macro_rules! dp_4x3 {
-    (avxvnni, $($rest:tt)*) => {
-        $crate::cpu::q8::fused_epi::dp_4x3!(@vnni _mm256_set1_epi32, _mm256_dpbusd_avx_epi32, $($rest)*);
-    };
+    (avxvnni, $vecs:expr, $b0:ident, $b1:ident, $b2:ident, $ap:expr, $c:ident) => {{
+        if $vecs == 3 {
+            // A full tile uses every YMM register. LLVM interleaves loads from the
+            // next tap with this one's broadcasts, spilling inputs in the hot loop.
+            // Reuse one register for all four weights. Force VEX encoding because
+            // AVX-VNNI does not imply AVX-512 VNNI.
+            // SAFETY: the caller checked AVX-VNNI and guarantees four readable
+            // i32s at `$ap`. Only the declared registers and these weights are used.
+            std::arch::asm!(
+                "vpbroadcastd {w}, dword ptr [{a}]",
+                "{{vex}} vpdpbusd {c00}, {b0}, {w}",
+                "{{vex}} vpdpbusd {c01}, {b1}, {w}",
+                "{{vex}} vpdpbusd {c02}, {b2}, {w}",
+                "vpbroadcastd {w}, dword ptr [{a} + 4]",
+                "{{vex}} vpdpbusd {c10}, {b0}, {w}",
+                "{{vex}} vpdpbusd {c11}, {b1}, {w}",
+                "{{vex}} vpdpbusd {c12}, {b2}, {w}",
+                "vpbroadcastd {w}, dword ptr [{a} + 8]",
+                "{{vex}} vpdpbusd {c20}, {b0}, {w}",
+                "{{vex}} vpdpbusd {c21}, {b1}, {w}",
+                "{{vex}} vpdpbusd {c22}, {b2}, {w}",
+                "vpbroadcastd {w}, dword ptr [{a} + 12]",
+                "{{vex}} vpdpbusd {c30}, {b0}, {w}",
+                "{{vex}} vpdpbusd {c31}, {b1}, {w}",
+                "{{vex}} vpdpbusd {c32}, {b2}, {w}",
+                a = in(reg) $ap,
+                b0 = in(ymm_reg) $b0, b1 = in(ymm_reg) $b1, b2 = in(ymm_reg) $b2,
+                w = out(ymm_reg) _,
+                c00 = inout(ymm_reg) $c[0][0],
+                c01 = inout(ymm_reg) $c[0][1],
+                c02 = inout(ymm_reg) $c[0][2],
+                c10 = inout(ymm_reg) $c[1][0],
+                c11 = inout(ymm_reg) $c[1][1],
+                c12 = inout(ymm_reg) $c[1][2],
+                c20 = inout(ymm_reg) $c[2][0],
+                c21 = inout(ymm_reg) $c[2][1],
+                c22 = inout(ymm_reg) $c[2][2],
+                c30 = inout(ymm_reg) $c[3][0],
+                c31 = inout(ymm_reg) $c[3][1],
+                c32 = inout(ymm_reg) $c[3][2],
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        } else {
+            $crate::cpu::q8::fused_epi::dp_4x3!(
+                @vnni _mm256_set1_epi32, _mm256_dpbusd_avx_epi32, $vecs, $b0, $b1, $b2, $ap, $c
+            );
+        }
+    }};
     (avx512vnni, $($rest:tt)*) => {
         $crate::cpu::q8::fused_epi::dp_4x3!(@vnni _mm256_set1_epi32, _mm256_dpbusd_epi32, $($rest)*);
     };
@@ -211,14 +256,19 @@ macro_rules! dp_4x3 {
     }};
     (avx2, $vecs:expr, $b0:ident, $b1:ident, $b2:ident, $ap:expr, $c:ident) => {{
         let (ap_ptr, m_ff) = ($ap, _mm256_set1_epi16(0x00FF));
-        let w = [0, 1, 2, 3].map(|r| $crate::cpu::q8::kernel::split_w_i8(*ap_ptr.add(r)));
+        // Broadcast first. Each i16 now holds two signed weight bytes.
+        // Shift the even byte into the sign position before extending it.
+        let w = [0, 1, 2, 3].map(|r| {
+            let pair = _mm256_set1_epi32(*ap_ptr.add(r));
+            (_mm256_srai_epi16::<8>(_mm256_slli_epi16::<8>(pair)), _mm256_srai_epi16::<8>(pair))
+        });
         macro_rules! __col_step {
             ($b:expr, $j:literal) => {
                 let (b_ev, b_od) = (_mm256_and_si256($b, m_ff), _mm256_srli_epi16::<8>($b));
                 macro_rules! __row {
                     ($r:literal) => {
-                        $c[$r][$j] = _mm256_add_epi32($c[$r][$j], _mm256_madd_epi16(b_ev, _mm256_set1_epi32(w[$r].0)));
-                        $c[$r][$j] = _mm256_add_epi32($c[$r][$j], _mm256_madd_epi16(b_od, _mm256_set1_epi32(w[$r].1)));
+                        $c[$r][$j] = _mm256_add_epi32($c[$r][$j], _mm256_madd_epi16(b_ev, w[$r].0));
+                        $c[$r][$j] = _mm256_add_epi32($c[$r][$j], _mm256_madd_epi16(b_od, w[$r].1));
                     };
                 }
                 __row!(0);
