@@ -142,6 +142,37 @@ describe('TileGrid', () => {
     };
   };
 
+  it('keeps keyboard focus on the same image when a resize reuses or removes its cell', async () => {
+    const g = setupGridEnv(), onopen = vi.fn(), { target } = g.mountGrid({ onopen });
+    const cell = (i: number) => target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
+    const resize = async (width: number) => {
+      g.setWidth(width);
+      window.dispatchEvent(new Event('resize'));
+      await vi.advanceTimersByTimeAsync(20);
+      flush();
+    };
+
+    cell(4).focus();
+    await resize(360); // Four columns to two. The old cell now shows image 2.
+    expect(document.activeElement).toBe(cell(4));
+    expect(cell(4).tabIndex).toBe(0);
+    fireKey(cell(4), 'Enter');
+    expect(onopen).toHaveBeenCalledWith(4);
+
+    await resize(800);
+    cell(3).focus();
+    await resize(360); // The fourth column disappears.
+    expect(document.activeElement).toBe(cell(3));
+    fireKey(cell(3), 'ArrowDown');
+    await tick();
+    expect(document.activeElement).toBe(cell(5));
+
+    const outside = hostEl('button');
+    outside.focus();
+    await resize(800);
+    expect(document.activeElement).toBe(outside);
+  });
+
   it('handles directional overscan, clamping, rAF scroll/resize coalescing, toolbar caching, and stable tabIdx', async () => {
     const g = setupGridEnv(), tb = hostEl('div'); tb.className = 'toolbar';
     const qsSpy = vi.spyOn(document, 'querySelector'), cafSpy = vi.spyOn(window, 'cancelAnimationFrame');

@@ -113,6 +113,21 @@ export default function TileGrid(props: TileGridProps) {
     await tick();
     el.querySelector<HTMLElement>(`[data-i="${j}"]`)?.focus({ preventScroll: true });
   }
+  // A reflow can reuse the focused cell for another image or remove its row entirely.
+  // Capture focus before reconciliation, then reveal the same index in the new layout.
+  let refocus = false;
+  effect.pre(() => {
+    void cols.get(); void rowH.get();
+    const active = document.activeElement;
+    refocus = !!active?.matches('[role="gridcell"]') && !!el?.contains(active);
+  });
+  effect(() => {
+    void cols.get(); void rowH.get();
+    if (!refocus) return;
+    refocus = false;
+    if (document.activeElement === document.body || el?.contains(document.activeElement))
+      untrack(() => void moveTo(focusIdx.peek()));
+  });
   effect(() => { if (props.reveal) untrack(() => void moveTo(props.reveal!.i)); });
 
   function onkeydown(e: KeyboardEvent) {
