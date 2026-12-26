@@ -117,16 +117,8 @@ fn build_aligned_episode(
     src_path: &Path,
 ) -> Result<RawEpisode> {
     let ctx = format!("{} (episode {id})", crate::paths::shown(src_path));
-    let aligned = align_records_to_frames(&parsed.records, frames.len(), cfg.fps, &cfg.mapping, &ctx)?;
-    Ok(RawEpisode {
-        id,
-        frame_paths: frames,
-        aligned_records: aligned,
-        meta_json,
-        dim_names: parsed.dim_names,
-        has_rewards: parsed.has_rewards,
-        has_dones: parsed.has_dones,
-    })
+    let log = align_records_to_frames(parsed, frames.len(), cfg, &ctx)?;
+    Ok(RawEpisode { id, frame_paths: frames, log, meta_json })
 }
 
 fn parse_episodes_jsonl_file(
@@ -250,15 +242,7 @@ fn parse_episodes_jsonl_file(
                     )));
                 }
                 recs.truncate(frames.len() - 1);
-                RawEpisode {
-                    id,
-                    frame_paths: frames,
-                    aligned_records: recs,
-                    meta_json,
-                    dim_names: parsed.dim_names,
-                    has_rewards: parsed.has_rewards,
-                    has_dones: parsed.has_dones,
-                }
+                RawEpisode { id, frame_paths: frames, log: ParsedLog { records: recs, ..parsed }, meta_json }
             } else {
                 let frames = frame_paths.ok_or_else(|| {
                     lbl_err(
@@ -468,11 +452,13 @@ fn try_import_grouped_flat_log(src_dir: &Path, cfg: &WorldImportConfig) -> Resul
             raws.push(RawEpisode {
                 id,
                 frame_paths: frames,
-                aligned_records: recs,
+                log: ParsedLog {
+                    records: recs,
+                    dim_names: parsed.dim_names.clone(),
+                    has_rewards: parsed.has_rewards,
+                    has_dones: parsed.has_dones,
+                },
                 meta_json: None,
-                dim_names: parsed.dim_names.clone(),
-                has_rewards: parsed.has_rewards,
-                has_dones: parsed.has_dones,
             });
         }
         return Ok(Some(raws));

@@ -330,63 +330,38 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
 
     let pre = tmp.join("pre_frames");
     write_frames(&pre, 10, 24, 18, 5);
-    let stub = create_ffmpeg_stub(&tmp, &pre);
+    let mut config = VideoImportConfig {
+        import: WorldImportConfig {
+            fps: 10.0,
+            target_size: Some([16, 16]),
+            val_fraction: 0.34,
+            seed: 7,
+            ..Default::default()
+        },
+        ffmpeg_bin: Some(create_ffmpeg_stub(&tmp, &pre)),
+        episode_len: Some(4),
+        chunk_overlap: 0,
+        episode_prefix: Some("rec".into()),
+    };
     let ov = tmp.join("ov");
-    let rv = import_video_with_log(
-        &vid,
-        &vlog,
-        &ov,
-        &VideoImportConfig {
-            import: WorldImportConfig {
-                fps: 10.0,
-                target_size: Some([16, 16]),
-                val_fraction: 0.34,
-                seed: 7,
-                ..Default::default()
-            },
-            ffmpeg_bin: Some(stub),
-            episode_len: Some(4),
-            chunk_overlap: 0,
-            episode_prefix: Some("rec".into()),
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        (rv.episodes, rv.frames.iter().sum::<usize>(), rv.transitions.iter().sum::<usize>()),
-        ([2, 1, 0], 10, 7)
-    );
-    assert!(!ov.join(".folo-ffmpeg-frames").exists());
-    assert_clean(&ov);
-
-    // Passive video import (zero action log) synthesizes canonical single-action "noop" dataset
-    // with automatic flip symmetry, chunked episodes, `"passive": true` metadata, and scratch cleanup.
+    let logged = import_video_with_log(&vid, &vlog, &ov, &config).unwrap();
     let ov_passive = tmp.join("ov_passive");
-    let stub_p = create_ffmpeg_stub(&tmp, &pre);
-    let rp = import_video_passive(
-        &vid,
-        &ov_passive,
-        &VideoImportConfig {
-            import: WorldImportConfig {
-                fps: 10.0,
-                target_size: Some([16, 16]),
-                val_fraction: 0.34,
-                seed: 7,
-                ..Default::default()
-            },
-            ffmpeg_bin: Some(stub_p),
-            episode_len: Some(4),
-            chunk_overlap: 0,
-            episode_prefix: Some("passive_rec".into()),
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        (rp.episodes, rp.frames.iter().sum::<usize>(), rp.transitions.iter().sum::<usize>()),
-        ([2, 1, 0], 10, 7)
-    );
-    assert_eq!(rp.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![0] }));
-    assert!(!ov_passive.join(".folo-ffmpeg-frames").exists());
-    assert_clean(&ov_passive);
+    config.episode_prefix = Some("passive_rec".into());
+    let passive = import_video_passive(&vid, &ov_passive, &config).unwrap();
+    for (dir, report) in [(&ov, &logged), (&ov_passive, &passive)] {
+        assert_eq!(
+            (report.episodes, report.frames.iter().sum::<usize>(), report.transitions.iter().sum::<usize>()),
+            ([2, 1, 0], 10, 7)
+        );
+        assert!(!dir.join(".folo-ffmpeg-frames").exists());
+        assert_clean(dir);
+    }
+
+    let dl = open_world(&ov).unwrap();
+    assert!(dl.train.has_rewards() && dl.train.has_dones());
+    let logged_meta = dl.train.get_meta_json(0).unwrap().unwrap();
+    assert!(!logged_meta.contains("\"passive\""));
+    assert_eq!(passive.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![0] }));
     let dp = open_world(&ov_passive).unwrap();
     assert_eq!(dp.manifest.action_space, ActionSpace::Discrete { names: vec!["noop".into()] });
     assert!(!dp.train.has_rewards() && !dp.train.has_dones());
