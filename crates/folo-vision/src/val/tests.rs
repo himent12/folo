@@ -215,6 +215,13 @@ fn validate_matches_serial_cpu_and_gpu() {
 
     let conf = NmsConfig::val().conf;
     check_against_serial(&model, &ds, conf, BoxFusion::Sebf, ScoreRule::DflRank);
+
+    // Make P3 survive and P4/P5 fall below the floor, independent of the random features.
+    for (i, level) in model.head.levels.iter().enumerate() {
+        let cls = &level.cls_branch.out;
+        folo_nn::init::constant_(&cls.weight, 0.0).unwrap();
+        folo_nn::init::constant_(cls.bias.as_ref().unwrap(), if i == 0 { 1.0 } else { -8.0 }).unwrap();
+    }
     check_against_serial(&model, &ds, 0.5, BoxFusion::None, ScoreRule::None);
 
     let Some(device) = gpu() else { return };
