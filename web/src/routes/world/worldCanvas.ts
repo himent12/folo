@@ -1,16 +1,13 @@
 // Canvas frame drawing, RGBA-to-dataURL conversion, action labels, keyboard mappings, and shared World helpers.
 import { effect, untrack, type Signal } from 'fw';
 import type { WorldAction, WorldActionSpace, WorldCheckpointKind, WorldOdeSolver } from '$lib/api/types';
+import { toast } from '$lib/ui/toast';
 
 export const SOLVER_OPTIONS: { value: WorldOdeSolver; label: string }[] = [
   { value: 'euler', label: 'Euler' }, { value: 'midpoint', label: 'Midpoint' }, { value: 'heun', label: 'Heun' }, { value: 'unipc2', label: 'UniPC-2' },
 ];
-export const CHECKPOINT_OPTIONS: { value: WorldCheckpointKind; label: string }[] = [
-  { value: 'best', label: 'best' }, { value: 'last', label: 'last' },
-];
-export const ROLLOUT_METRIC_OPTIONS: { value: 'psnr' | 'ssim'; label: string }[] = [
-  { value: 'psnr', label: 'PSNR' }, { value: 'ssim', label: 'SSIM' },
-];
+export const CHECKPOINT_OPTIONS: { value: WorldCheckpointKind; label: string }[] = [{ value: 'best', label: 'best' }, { value: 'last', label: 'last' }];
+export const ROLLOUT_METRIC_OPTIONS: { value: 'psnr' | 'ssim'; label: string }[] = [{ value: 'psnr', label: 'PSNR' }, { value: 'ssim', label: 'SSIM' }];
 
 /** Keep explicit missing measurements between readings. A skipped evaluation has no row at all. */
 export function rolloutPoints<T>(rows: T[], x: (row: T) => number, value: (row: T) => number | null | undefined) {
@@ -23,8 +20,18 @@ export function rolloutPoints<T>(rows: T[], x: (row: T) => number, value: (row: 
   while (points.length && !Number.isFinite(points.at(-1)!.y)) points.pop();
   return points;
 }
-
 export const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+export async function removeWorldItem(
+  del: () => Promise<unknown>, id: string, selectedId: Signal<string | null>,
+  onRefresh: () => void, success: string, errTitle: string, onRemoved?: () => void,
+) {
+  try {
+    await del();
+    if (selectedId.peek() === id) { onRemoved?.(); selectedId.set(null); }
+    onRefresh(); toast.info(success);
+  } catch (err) { toast.error(err, errTitle); }
+}
 
 export function parseWholeInt(raw: string): number | null {
   const t = raw.trim();
@@ -40,9 +47,8 @@ export function rowSelectKey(e: KeyboardEvent, select: () => void) {
 export function autoSelectFirst(list: () => { id: string }[], selectedId: Signal<string | null>, keep?: (id: string) => boolean) {
   effect(() => {
     const items = list(), cur = untrack(() => selectedId.get());
-    if (items.length) {
-      if (!cur || (!items.some((x) => x.id === cur) && !keep?.(cur))) selectedId.set(items[0]!.id);
-    } else if (cur && !keep?.(cur)) selectedId.set(null);
+    if (items.length) { if (!cur || (!items.some((x) => x.id === cur) && !keep?.(cur))) selectedId.set(items[0]!.id); }
+    else if (cur && !keep?.(cur)) selectedId.set(null);
   });
 }
 
@@ -72,9 +78,7 @@ export function drawUrlToCanvas(canvas: HTMLCanvasElement, src: string, width: n
       try {
         if (canvas.width !== width) canvas.width = width;
         if (canvas.height !== height) canvas.height = height;
-        ctx.imageSmoothingEnabled = false;
-        ctx.globalCompositeOperation = 'copy';
-        ctx.drawImage(img, 0, 0, width, height);
+        ctx.imageSmoothingEnabled = false; ctx.globalCompositeOperation = 'copy'; ctx.drawImage(img, 0, 0, width, height);
         resolve(true);
       } catch { resolve(false); }
     };
@@ -104,15 +108,12 @@ export function formatAction(space: WorldActionSpace | null | undefined, action:
 }
 
 /** Summarizes an action space into a concise human-readable label. */
-export function formatActionSpace(space: WorldActionSpace): string {
-  return space.kind === 'discrete' ? `Discrete (${space.names.length})` : space.kind === 'continuous' ? `Continuous (${space.dim}D)` : 'Unknown';
-}
+export const formatActionSpace = (space: WorldActionSpace): string =>
+  space.kind === 'discrete' ? `Discrete (${space.names.length})` : space.kind === 'continuous' ? `Continuous (${space.dim}D)` : 'Unknown';
 
 const KEY_RES: [string[], RegExp][] = [
-  [['arrowup', 'w'], /^(up|north|forward|accelerate)$/i],
-  [['arrowdown', 's'], /^(down|south|back|backward|brake)$/i],
-  [['arrowleft', 'a'], /^(left|west|steer_left)$/i],
-  [['arrowright', 'd'], /^(right|east|steer_right)$/i],
+  [['arrowup', 'w'], /^(up|north|forward|accelerate)$/i], [['arrowdown', 's'], /^(down|south|back|backward|brake)$/i],
+  [['arrowleft', 'a'], /^(left|west|steer_left)$/i], [['arrowright', 'd'], /^(right|east|steer_right)$/i],
 ];
 
 /** Maps a keyboard event key to a discrete action index based on action names (`up`/`down`/`left`/`right`/`noop`). */
@@ -126,7 +127,6 @@ export function keyToDiscreteAction(key: string, names: readonly string[]): numb
 }
 
 const diagonal = /^(up|down)_(left|right)$/;
-
 /** Keep custom action names intact while spelling out the built-in Arena controls. */
 export const actionLabel = (name: string): string => (name === 'noop' ? 'No-op' : diagonal.test(name) ? name.replace('_', ' ') : name);
 
@@ -143,8 +143,7 @@ export function actionKeys(names: readonly string[]) {
     const match = keys.find((k) => k.index === index && k.slot !== 'center') ?? keys.find((k) => k.index === index);
     const slot = match?.slot ?? (vertical && diagonal.test(name) && names.indexOf(name) === index ? name : undefined);
     return {
-      name: actionLabel(name), index, slot,
-      hint: match?.hint ?? (index < 9 ? String(index + 1) : ''),
+      name: actionLabel(name), index, slot, hint: match?.hint ?? (index < 9 ? String(index + 1) : ''),
       row: !vertical || slot?.startsWith('up') ? 1 : slot?.startsWith('down') ? 3 : 2,
     };
   });
@@ -161,23 +160,16 @@ export function defaultCounterfactualActions(space: WorldActionSpace): { id: str
   }
   if (space.kind === 'continuous') {
     const mk = (vals: number[]) => Array.from({ length: space.dim }, (_, i) => Math.max(space.low[i] ?? -1, Math.min(space.high[i] ?? 1, vals[i] ?? 0)));
-    return [
-      { id: 'left', label: 'Steer left', action: mk([-0.75, 0.5]) },
-      { id: 'straight', label: 'Straight', action: mk([0, 0.6]) },
-      { id: 'right', label: 'Steer right', action: mk([0.75, 0.5]) },
-    ];
+    return [{ id: 'left', label: 'Steer left', action: mk([-0.75, 0.5]) }, { id: 'straight', label: 'Straight', action: mk([0, 0.6]) }, { id: 'right', label: 'Steer right', action: mk([0.75, 0.5]) }];
   }
   return [];
 }
 
 /** Formats PSNR in dB or an em-dash when null / undefined (exact zero MSE). */
-export const formatPsnr = (psnr: number | null | undefined): string =>
-  (typeof psnr === 'number' && Number.isFinite(psnr) ? `${psnr.toFixed(2)} dB` : '—');
-
+export const formatPsnr = (psnr: number | null | undefined): string => (typeof psnr === 'number' && Number.isFinite(psnr) ? `${psnr.toFixed(2)} dB` : '—');
 /** Resolves effective `[width, height]` from optional rectangular fields and square fallback `imgsz`. */
 export const resolveWorldSize = (width: number | null | undefined, height: number | null | undefined, fallback: number): [number, number] =>
   [typeof width === 'number' && width > 0 ? width : fallback, typeof height === 'number' && height > 0 ? height : fallback];
-
 /** Formats rectangular or square world frame dimensions as `W×H`. */
 export const formatWorldSize = (width: number | null | undefined, height: number | null | undefined, fallback: number): string =>
   resolveWorldSize(width, height, fallback).join('×');

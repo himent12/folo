@@ -164,29 +164,19 @@ export class MockWorld {
   #makeDataset(id: string, name: string, envId: string, episodes: number, steps: number, resolution: number, valFrac: number, seed: number, createdMs: number): MockWorldDataset {
     const env = envById(envId);
     if (!env) throw new ApiError(404, 'world_env_not_found', `Unknown world environment '${envId}'.`);
-    const val = Math.max(1, Math.round(episodes * valFrac));
-    const train = Math.max(1, episodes - val);
-    const totalFrames = episodes * (steps + 1);
-    const space = env.action_space;
-    const actionCounts = space.kind === 'discrete'
-      ? space.names.map((_, i) => Math.round((episodes * steps) / space.names.length) + (i === 0 ? 12 : -3))
-      : [];
+    const val = Math.max(1, Math.round(episodes * valFrac)), train = Math.max(1, episodes - val), totalFrames = episodes * (steps + 1), space = env.action_space;
+    const actionCounts = space.kind === 'discrete' ? space.names.map((_, i) => Math.round((episodes * steps) / space.names.length) + (i === 0 ? 12 : -3)) : [];
     const record: WorldDataset = {
-      id, name, path: `mock://${name}`, format: 'packed', env: env.id, resolution, fps: env.fps,
-      action_space: structuredClone(space), episodes, frames: totalFrames,
-      splits: { train, val, test: 0 }, has_rewards: true, has_dones: true, created: iso(createdMs),
-      stats: {
-        episodes, frames: totalFrames, min_episode_len: steps + 1, max_episode_len: steps + 1,
-        mean_episode_len: steps + 1, action_counts: actionCounts, bytes: totalFrames * resolution * resolution * 2,
-      },
+      id, name, path: `mock://${name}`, format: 'packed', env: env.id, resolution, fps: env.fps, action_space: structuredClone(space),
+      episodes, frames: totalFrames, splits: { train, val, test: 0 }, has_rewards: true, has_dones: true, created: iso(createdMs),
+      stats: { episodes, frames: totalFrames, min_episode_len: steps + 1, max_episode_len: steps + 1, mean_episode_len: steps + 1, action_counts: actionCounts, bytes: totalFrames * resolution * resolution * 2 },
     };
     return { record, env: env.id, stepsPerEpisode: steps, seed };
   }
 
   #progress(r: MockWorldRun, now: number): { status: WorldRun['status']; epoch: number; step: number; stepInEpoch: number; eta_s: number | null } {
     if (r.terminal) return { status: r.terminal.status, epoch: r.terminal.atEpoch, step: r.terminal.atEpoch * r.stepsPerEpoch, stepInEpoch: 0, eta_s: null };
-    const totalEp = Math.min(r.config.epochs, r.liveSeedEpoch + Math.max(0, now - this.#t0) / r.epochMs);
-    const done = Math.floor(totalEp);
+    const totalEp = Math.min(r.config.epochs, r.liveSeedEpoch + Math.max(0, now - this.#t0) / r.epochMs), done = Math.floor(totalEp);
     if (done >= r.config.epochs) return { status: 'completed', epoch: r.config.epochs, step: r.config.epochs * r.stepsPerEpoch, stepInEpoch: 0, eta_s: null };
     const stepInEpoch = Math.floor((totalEp - done) * r.stepsPerEpoch);
     return { status: 'running', epoch: Math.max(1, done + 1), step: done * r.stepsPerEpoch + stepInEpoch, stepInEpoch, eta_s: Math.round(((r.config.epochs - totalEp) * r.epochMs) / 1000) };
@@ -208,25 +198,18 @@ export class MockWorld {
   #publishRunModel(r: MockWorldRun, now: number): void {
     if (r.modelPublished) return;
     r.modelPublished = true;
-    if (this.#models.some((m) => m.id === r.modelId)) return;
-    this.#models.unshift(this.#modelFromRun(r, now));
+    if (!this.#models.some((m) => m.id === r.modelId)) this.#models.unshift(this.#modelFromRun(r, now));
   }
 
   #syncCompletion(r: MockWorldRun, now: number) {
     const p = this.#progress(r, now);
-    if (p.status === 'completed') {
-      if (!r.terminal) r.terminal = { status: 'completed', atEpoch: r.config.epochs, at: now };
-      this.#publishRunModel(r, now);
-    }
+    if (p.status === 'completed') { if (!r.terminal) r.terminal = { status: 'completed', atEpoch: r.config.epochs, at: now }; this.#publishRunModel(r, now); }
     return p;
   }
 
   #toRun(r: MockWorldRun, now: number): WorldRun {
-    const p = this.#syncCompletion(r, now);
-    const doneEpochs = p.status === 'completed' ? r.config.epochs : Math.max(0, p.epoch - (p.status === 'running' ? 1 : 0));
-    const bestEpoch = doneEpochs > 0 ? runEpochAt(r, doneEpochs) : null;
-    const hasBest = bestEpoch !== null;
-    const hasCheckpoint = hasBest || p.status === 'completed' || (p.status === 'stopped' && p.epoch > 0);
+    const p = this.#syncCompletion(r, now), doneEpochs = p.status === 'completed' ? r.config.epochs : Math.max(0, p.epoch - (p.status === 'running' ? 1 : 0));
+    const bestEpoch = doneEpochs > 0 ? runEpochAt(r, doneEpochs) : null, hasBest = bestEpoch !== null;
     return {
       id: r.id, name: r.name, status: p.status, config: structuredClone(r.config), created: iso(r.createdAt),
       started: r.startedAt ? iso(r.startedAt) : null, finished: r.terminal ? iso(r.terminal.at) : p.status === 'completed' ? iso(now) : null,
@@ -234,9 +217,7 @@ export class MockWorld {
       best: bestEpoch ? { epoch: bestEpoch.epoch, val_psnr_1step: bestEpoch.val_psnr_1step, val_ssim_1step: bestEpoch.val_ssim_1step, acs_acc: bestEpoch.acs_acc } : null,
       device: r.device, model_id: p.status === 'completed' && this.#models.some((m) => m.id === r.modelId) ? r.modelId : null,
       error: r.terminal?.error ?? null, queue_position: null, dataset_name: r.datasetName,
-      ...(r.cloud ? { cloud: structuredClone(r.cloud) } : {}),
-      has_checkpoint: hasCheckpoint,
-      has_best: hasBest,
+      ...(r.cloud ? { cloud: structuredClone(r.cloud) } : {}), has_checkpoint: hasBest || p.status === 'completed' || (p.status === 'stopped' && p.epoch > 0), has_best: hasBest,
     };
   }
 
@@ -268,28 +249,20 @@ export class MockWorld {
   deleteDataset(id: string): void { this.#findDataset(id); this.#datasets = this.#datasets.filter((d) => d.record.id !== id); }
 
   #episodeInfo(ds: MockWorldDataset, idx: number) {
-    const split: Split = idx < ds.record.splits.train ? 'train' : 'val';
-    const epId = `ep_${String(idx).padStart(4, '0')}`;
-    const r = rng(hash(`${ds.record.id}:${epId}:${ds.seed}`));
+    const split: Split = idx < ds.record.splits.train ? 'train' : 'val', epId = `ep_${String(idx).padStart(4, '0')}`;
+    const r = rng(hash(`${ds.record.id}:${epId}:${ds.seed}`)), space = ds.record.action_space;
     let cur = initSim(ds.env, ds.seed + idx * 17);
     const frames: SimState[] = [cur], actions: WorldAction[] = [], rewards: number[] = [], dones: boolean[] = [];
-    const space = ds.record.action_space;
     for (let t = 0; t < Math.min(ds.stepsPerEpisode, 32); t++) {
-      const action: WorldAction = space.kind === 'discrete'
-        ? Math.floor(r() * space.names.length)
-        : space.kind === 'continuous'
-          ? space.low.map((lo, k) => r2(lo + r() * (space.high[k]! - lo)))
-          : 0;
+      const action: WorldAction = space.kind === 'discrete' ? Math.floor(r() * space.names.length) : space.kind === 'continuous' ? space.low.map((lo, k) => r2(lo + r() * (space.high[k]! - lo))) : 0;
       const res = stepSim(cur, action);
-      actions.push(action); rewards.push(res.reward); dones.push(res.done); frames.push(res.next);
-      cur = res.next;
+      actions.push(action); rewards.push(res.reward); dones.push(res.done); frames.push(res.next); cur = res.next;
     }
     return { id: epId, split, actions, rewards, dones, frames };
   }
 
   datasetEpisodes(id: string, q: { split?: Split; offset?: number; limit?: number } = {}): WorldEpisodePage {
-    const ds = this.#findDataset(id);
-    const all: WorldEpisodeSummary[] = [];
+    const ds = this.#findDataset(id), all: WorldEpisodeSummary[] = [];
     for (let i = 0; i < Math.min(ds.record.episodes, 60); i++) {
       const split: Split = i < ds.record.splits.train ? 'train' : 'val';
       if (q.split && split !== q.split) continue;
@@ -310,28 +283,17 @@ export class MockWorld {
     if (url.startsWith('data:') || url.startsWith('blob:')) return url;
     const sessMatch = /^\/api\/world\/sessions\/([^/]+)\/frames\/(\d+)$/.exec(url);
     if (sessMatch) {
-      const sess = this.#sessions.get(decodeURIComponent(sessMatch[1]!));
-      const idx = Number(sessMatch[2]);
-      if (sess) {
-        if (idx === sess.currentFrameIndex && sess.currentFrameDataUrl) return sess.currentFrameDataUrl;
-        const hit = sess.frames.get(idx);
-        if (hit) return hit;
-      }
+      const sess = this.#sessions.get(decodeURIComponent(sessMatch[1]!)), idx = Number(sessMatch[2]);
+      const hit = sess && (idx === sess.currentFrameIndex && sess.currentFrameDataUrl ? sess.currentFrameDataUrl : sess.frames.get(idx));
+      if (hit) return hit;
     }
     const epMatch = /^\/api\/world\/datasets\/([^/]+)\/episodes\/([^/]+)\/frames\/(\d+)$/.exec(url);
     if (epMatch) {
-      const ds = this.#datasets.find((d) => d.record.id === decodeURIComponent(epMatch[1]!));
-      const em = /^ep_(\d+)$/.exec(decodeURIComponent(epMatch[2]!));
-      if (ds && em) {
-        const ep = this.#episodeInfo(ds, Number(em[1]));
-        return renderSimFrameDataUrl(ep.frames[clamp(Number(epMatch[3]), 0, ep.frames.length - 1)]!, ds.record.resolution);
-      }
+      const ds = this.#datasets.find((d) => d.record.id === decodeURIComponent(epMatch[1]!)), em = /^ep_(\d+)$/.exec(decodeURIComponent(epMatch[2]!));
+      if (ds && em) { const ep = this.#episodeInfo(ds, Number(em[1])); return renderSimFrameDataUrl(ep.frames[clamp(Number(epMatch[3]), 0, ep.frames.length - 1)]!, ds.record.resolution); }
     }
     const sampMatch = /^\/api\/world\/runs\/([^/]+)\/samples\/([^/]+)\.png$/.exec(url);
-    if (sampMatch) {
-      const run = this.#runs.find((r) => r.id === decodeURIComponent(sampMatch[1]!));
-      return renderFilmstripDataUrl(run?.env ?? 'arena', hash(sampMatch[2]!), Math.min(6, run?.config.rollout_horizon ?? 6));
-    }
+    if (sampMatch) { const run = this.#runs.find((r) => r.id === decodeURIComponent(sampMatch[1]!)); return renderFilmstripDataUrl(run?.env ?? 'arena', hash(sampMatch[2]!), Math.min(6, run?.config.rollout_horizon ?? 6)); }
     return renderSimFrameDataUrl(initSim('arena', hash(url)), 64);
   }
 
@@ -339,8 +301,7 @@ export class MockWorld {
   run = (id: string, now: number): WorldRun => this.#toRun(this.#findRun(id), now);
 
   createRun(body: CreateWorldRun, now: number, cloud?: RunCloud | null): WorldRun {
-    const ds = this.#findDataset(body.dataset_id), arch: WorldArch = body.arch ?? 'folo-world-n';
-    const name = body.name?.trim() || `${ds.record.name}-${arch.replace('folo-world-', '')}`;
+    const ds = this.#findDataset(body.dataset_id), arch: WorldArch = body.arch ?? 'folo-world-n', name = body.name?.trim() || `${ds.record.name}-${arch.replace('folo-world-', '')}`;
     const baseImgsz = body.imgsz ?? ds.record.resolution, width = body.width ?? baseImgsz, height = body.height ?? baseImgsz;
     for (const [k, v] of [['width', width], ['height', height]] as const) {
       checkInt(v, 8, 512, `${k}: must be a multiple of 8 in 8..=512.`, badConfig);
@@ -350,15 +311,13 @@ export class MockWorld {
     checkInt(memoryChannels, 0, 512, 'memory_channels: must be 0 or a multiple of 4 in 4..=512.', badConfig);
     if (memoryChannels > 0 && memoryChannels % 4 !== 0) throw badConfig('memory_channels: must be 0 or a multiple of 4 in 4..=512.');
     checkInt(bpttSteps, 1, 64, 'bptt_steps: must be in 1..=64.', badConfig);
-    if (body.self_forcing_prob != null && (!Number.isFinite(body.self_forcing_prob) || body.self_forcing_prob < 0 || body.self_forcing_prob > 1))
-      throw badConfig('self_forcing_prob: must be finite and in [0, 1].');
+    if (body.self_forcing_prob != null && (!Number.isFinite(body.self_forcing_prob) || body.self_forcing_prob < 0 || body.self_forcing_prob > 1)) throw badConfig('self_forcing_prob: must be finite and in [0, 1].');
     if (body.terminal_oversample != null) checkInt(body.terminal_oversample, 1, 64, 'terminal_oversample: must be in 1..=64.', badConfig);
     const vaeId = body.vae_id?.trim() || null;
     const config: WorldTrainConfig = {
       name, dataset_id: ds.record.id, arch, epochs: body.epochs ?? 50, batch: body.batch ?? 16, imgsz: Math.max(width, height), width, height,
       ...(memoryChannels > 0 ? { memory_channels: memoryChannels } : {}), ...(bpttSteps > 1 ? { bptt_steps: bpttSteps } : {}),
-      ...(body.self_forcing_prob != null ? { self_forcing_prob: body.self_forcing_prob } : {}),
-      ...(body.terminal_oversample != null ? { terminal_oversample: body.terminal_oversample } : {}),
+      ...(body.self_forcing_prob != null ? { self_forcing_prob: body.self_forcing_prob } : {}), ...(body.terminal_oversample != null ? { terminal_oversample: body.terminal_oversample } : {}),
       ...(body.cache_ram ? { cache_ram: true } : {}), ...(body.flip_augment ? { flip_augment: true } : {}),
       ...(vaeId ? { vae_id: vaeId } : {}), ...(body.compute ? { compute: structuredClone(body.compute) } : {}),
       context_frames: body.context_frames ?? 4, rollout_horizon: body.rollout_horizon ?? 8, denoise_steps: body.denoise_steps ?? 4,
@@ -368,11 +327,9 @@ export class MockWorld {
     };
     const id = shortId('wrun', `${name}:${now}:${this.#nextId++}`);
     const run: MockWorldRun = {
-      id, name, config, datasetName: ds.record.name, env: ds.env, createdAt: now, startedAt: now,
-      epochMs: 8_000, stepsPerEpoch: 16, modelId: `wm_${id.slice(5)}`,
+      id, name, config, datasetName: ds.record.name, env: ds.env, createdAt: now, startedAt: now, epochMs: 8_000, stepsPerEpoch: 16, modelId: `wm_${id.slice(5)}`,
       device: cloud ? `${cloud.offer.gpu} (${cloud.provider})` : config.device === 'cpu' ? 'cpu (AMD Ryzen 9 7950X)' : GPU_DEV,
-      ...(cloud ? { cloud: structuredClone(cloud) } : {}),
-      liveSeedEpoch: 1, lastEmittedStep: 16, lastEmittedEpoch: 1,
+      ...(cloud ? { cloud: structuredClone(cloud) } : {}), liveSeedEpoch: 1, lastEmittedStep: 16, lastEmittedEpoch: 1,
     };
     this.#runs.unshift(run);
     return this.#toRun(run, now);
@@ -393,28 +350,24 @@ export class MockWorld {
   }
 
   runMetrics(id: string, now: number): WorldRunMetrics {
-    const r = this.#findRun(id), p = this.#progress(r, now);
-    const done = p.status === 'completed' ? r.config.epochs : Math.max(1, p.epoch - (p.status === 'running' ? 1 : 0));
-    const epochs: WorldEpoch[] = [];
-    for (let e = 1; e <= done; e++) epochs.push(runEpochAt(r, e));
-    return { steps: runStepsUpTo(r, done, p.stepInEpoch), epochs };
+    const r = this.#findRun(id), p = this.#progress(r, now), done = p.status === 'completed' ? r.config.epochs : Math.max(1, p.epoch - (p.status === 'running' ? 1 : 0));
+    return { steps: runStepsUpTo(r, done, p.stepInEpoch), epochs: Array.from({ length: done }, (_, i) => runEpochAt(r, i + 1)) };
   }
 
   runSamples(id: string, now: number): WorldRunSamples {
-    const r = this.#findRun(id), p = this.#progress(r, now);
-    const ep = Math.max(1, p.status === 'completed' ? r.config.epochs : p.epoch);
-    const basePsnr = runEpochAt(r, ep).val_psnr_1step ?? 25;
-    const horizon = Math.min(6, r.config.rollout_horizon);
-    const samples: WorldSample[] = [0, 1].map((i) => ({
-      epoch: ep, sample_id: `samp_e${ep}_${i}`, episode_id: `ep_${String(i).padStart(4, '0')}`,
-      start_frame: 4 + i * 6, horizon,
-      psnr_per_step: Array.from({ length: horizon }, (_, k) => r2(Math.max(16, basePsnr - k * 0.85 - i * 0.4))),
-      filmstrip_url: `/api/world/runs/${encodeURIComponent(id)}/samples/samp_e${ep}_${i}.png`,
-    }));
-    return { epoch: ep, samples };
+    const r = this.#findRun(id), p = this.#progress(r, now), ep = Math.max(1, p.status === 'completed' ? r.config.epochs : p.epoch);
+    const basePsnr = runEpochAt(r, ep).val_psnr_1step ?? 25, horizon = Math.min(6, r.config.rollout_horizon);
+    return {
+      epoch: ep,
+      samples: [0, 1].map((i) => ({
+        epoch: ep, sample_id: `samp_e${ep}_${i}`, episode_id: `ep_${String(i).padStart(4, '0')}`, start_frame: 4 + i * 6, horizon,
+        psnr_per_step: Array.from({ length: horizon }, (_, k) => r2(Math.max(16, basePsnr - k * 0.85 - i * 0.4))),
+        filmstrip_url: `/api/world/runs/${encodeURIComponent(id)}/samples/samp_e${ep}_${i}.png`,
+      })),
+    };
   }
 
-  subscribeRun(id: string, h: WorldEventHandlers): () => void { return this.#hub.subscribe(id, h); }
+  subscribeRun = (id: string, h: WorldEventHandlers): (() => void) => this.#hub.subscribe(id, h);
 
   tickRun(id: string, now: number): void {
     const r = this.#runs.find((x) => x.id === id);
@@ -422,23 +375,17 @@ export class MockWorld {
     const p = this.#progress(r, now);
     if (p.status === 'running' && p.step > r.lastEmittedStep) {
       r.lastEmittedStep = p.step;
-      const steps = runStepsUpTo(r, Math.max(0, p.epoch - 1), p.stepInEpoch);
-      const last = steps[steps.length - 1];
+      const last = runStepsUpTo(r, Math.max(0, p.epoch - 1), p.stepInEpoch).at(-1);
       if (last) this.#hub.emit(id, (h) => h.step?.(last));
     }
     const done = p.status === 'completed' ? r.config.epochs : Math.max(0, p.epoch - 1);
     while (r.lastEmittedEpoch < done) {
       r.lastEmittedEpoch++;
-      const e = runEpochAt(r, r.lastEmittedEpoch);
+      const e = runEpochAt(r, r.lastEmittedEpoch), samp = this.runSamples(id, now).samples[0];
       this.#hub.emit(id, (h) => h.epoch?.(e));
-      const samp = this.runSamples(id, now).samples[0];
       if (samp) this.#hub.emit(id, (h) => h.sample?.(samp));
     }
-    if (p.status === 'completed' && !r.terminal) {
-      r.terminal = { status: 'completed', atEpoch: r.config.epochs, at: now };
-      this.#publishRunModel(r, now);
-      this.#hub.emit(id, (h) => h.status?.({ status: 'completed', error: null }));
-    }
+    if (p.status === 'completed' && !r.terminal) { r.terminal = { status: 'completed', atEpoch: r.config.epochs, at: now }; this.#publishRunModel(r, now); this.#hub.emit(id, (h) => h.status?.({ status: 'completed', error: null })); }
   }
 
   models = (now = Date.now()): WorldModel[] => (this.#syncAll(now), structuredClone(this.#models).sort(byCreatedDesc));
@@ -467,33 +414,18 @@ export class MockWorld {
       return { env: init.env, state: initSim(init.env, init.seed ?? 0) };
     }
     if (init.kind === 'dataset_frame') {
-      const ds = this.#findDataset(init.dataset_id);
-      const em = /^ep_(\d+)$/.exec(init.episode_id);
-      const ep = this.#episodeInfo(ds, em ? Number(em[1]) : 0);
+      const ds = this.#findDataset(init.dataset_id), em = /^ep_(\d+)$/.exec(init.episode_id), ep = this.#episodeInfo(ds, em ? Number(em[1]) : 0);
       return { env: ds.env, state: ep.frames[clamp(init.frame ?? 0, 0, ep.frames.length - 1)]! };
     }
-    const space = m.action_space;
-    const fallbackEnv = space.kind === 'continuous' ? 'drive' : space.kind === 'discrete' && space.names.length === 3 ? 'breakout' : 'arena';
+    const s = m.action_space, fallbackEnv = s.kind === 'continuous' ? 'drive' : s.kind === 'discrete' && s.names.length === 3 ? 'breakout' : 'arena';
     return { env: fallbackEnv, state: initSim(fallbackEnv, 0) };
   }
 
   #buildFrame(sess: MockWorldSession, state: SimState, format: WorldStepFormat, live: boolean): WorldStepFrame {
-    const idx = sess.frameIndex++;
-    const [width, height] = dims(sess.model);
-    const dataUrl = renderSimFrameDataUrl(state, width, height);
-    if (live) {
-      sess.currentFrameIndex = idx;
-      sess.currentFrameDataUrl = dataUrl;
-    }
+    const idx = sess.frameIndex++, [width, height] = dims(sess.model), dataUrl = renderSimFrameDataUrl(state, width, height);
+    if (live) { sess.currentFrameIndex = idx; sess.currentFrameDataUrl = dataUrl; }
     sess.frames.set(idx, dataUrl);
-    if (sess.frames.size > 96) {
-      for (const oldest of sess.frames.keys()) {
-        if (oldest !== sess.currentFrameIndex) {
-          sess.frames.delete(oldest);
-          break;
-        }
-      }
-    }
+    if (sess.frames.size > 96) for (const oldest of sess.frames.keys()) if (oldest !== sess.currentFrameIndex) { sess.frames.delete(oldest); break; }
     const base: WorldStepFrame = { index: idx, width, height };
     if (format === 'none') return base;
     if (format === 'base64') { const c = dataUrl.indexOf(','); return { ...base, png_base64: c >= 0 ? dataUrl.slice(c + 1) : dataUrl }; }
@@ -518,11 +450,9 @@ export class MockWorld {
 
   createSession(body: CreateWorldSession, now: number): WorldSession {
     const modelId = body.model_id?.trim() ?? '', runId = body.run_id?.trim() ?? '';
-    if (!modelId && !runId) throw badBody('Specify either `model_id` or `run_id`.');
-    if (modelId && runId) throw badBody('Specify either `model_id` or `run_id`, not both.');
+    if ((!modelId && !runId) || (modelId && runId)) throw badBody(!modelId ? 'Specify either `model_id` or `run_id`.' : 'Specify either `model_id` or `run_id`, not both.');
     if (!runId && body.checkpoint != null) throw badBody('`checkpoint` is only valid when `run_id` is specified.');
-    if (body.checkpoint != null && body.checkpoint !== 'best' && body.checkpoint !== 'last')
-      throw badConfig(`checkpoint must be 'best' or 'last', got '${String(body.checkpoint)}'.`);
+    if (body.checkpoint != null && body.checkpoint !== 'best' && body.checkpoint !== 'last') throw badConfig(`checkpoint must be 'best' or 'last', got '${String(body.checkpoint)}'.`);
     let m: WorldModel;
     if (runId) {
       const r = this.#findRun(runId), wr = this.#toRun(r, now), ckpt = body.checkpoint ?? (wr.has_best ? 'best' : 'last');
@@ -530,11 +460,7 @@ export class MockWorld {
       m = this.#modelFromRun(r, now, ckpt === 'last' ? `${r.modelId}-last` : r.modelId, ckpt);
     } else m = this.#findModel(modelId);
     const { env, state } = this.#envForModel(m, body.init), id = shortId('ws', `${m.id}:${env}:${now}:${this.#nextId++}`);
-    const sess: MockWorldSession = {
-      id, model: m, env, init: structuredClone(body.init), denoiseSteps: body.denoise_steps ?? m.denoise_steps,
-      solver: body.solver ?? m.solver, seed: body.seed ?? 0, created: iso(now), state, step: 0, frameIndex: 0,
-      currentFrameIndex: 0, currentFrameDataUrl: '', frames: new Map(),
-    };
+    const sess: MockWorldSession = { id, model: m, env, init: structuredClone(body.init), denoiseSteps: body.denoise_steps ?? m.denoise_steps, solver: body.solver ?? m.solver, seed: body.seed ?? 0, created: iso(now), state, step: 0, frameIndex: 0, currentFrameIndex: 0, currentFrameDataUrl: '', frames: new Map() };
     this.#sessions.set(id, sess);
     return this.#sessionToApi(sess, this.#buildFrame(sess, state, body.format ?? 'url', true));
   }
@@ -545,24 +471,16 @@ export class MockWorld {
   }
 
   stepSession(id: string, body: WorldStepRequest): WorldStepResponse {
-    const s = this.#findSession(id);
-    this.#validateAction(s.model.action_space, body.action);
-    const steps = clamp(body.steps ?? 1, 1, 32);
-    s.solver = body.solver ?? s.solver;
-    s.denoiseSteps = body.denoise_steps ?? s.denoiseSteps;
+    const s = this.#findSession(id); this.#validateAction(s.model.action_space, body.action);
+    const steps = clamp(body.steps ?? 1, 1, 32); s.solver = body.solver ?? s.solver; s.denoiseSteps = body.denoise_steps ?? s.denoiseSteps;
     let reward = 0, done = false;
     for (let i = 0; i < steps; i++) { const res = stepSim(s.state, body.action); s.state = res.next; s.step++; reward = res.reward; done = res.done; }
     const jitter = 0.92 + ((hash(`${id}:${s.step}`) % 17) / 100);
-    return {
-      session_id: s.id, step: s.step, frame: this.#buildFrame(s, s.state, body.format ?? 'url', true),
-      reward: s.model.predict_reward ? reward : null, done: s.model.predict_done ? done : null,
-      latency_ms: r2(stepMsOf(s.model.arch, s.solver, s.denoiseSteps) * steps * jitter),
-    };
+    return { session_id: s.id, step: s.step, frame: this.#buildFrame(s, s.state, body.format ?? 'url', true), reward: s.model.predict_reward ? reward : null, done: s.model.predict_done ? done : null, latency_ms: r2(stepMsOf(s.model.arch, s.solver, s.denoiseSteps) * steps * jitter) };
   }
 
   resetSession(id: string, body: WorldResetRequest = {}): WorldSession {
-    const s = this.#findSession(id);
-    const nextInit = body.init ?? (body.seed != null && s.init.kind === 'env_seed' ? { ...s.init, seed: body.seed } : s.init);
+    const s = this.#findSession(id), nextInit = body.init ?? (body.seed != null && s.init.kind === 'env_seed' ? { ...s.init, seed: body.seed } : s.init);
     const { env, state } = this.#envForModel(s.model, nextInit);
     s.env = env; s.init = structuredClone(nextInit); s.state = state; s.step = 0;
     if (body.seed != null) s.seed = body.seed;
@@ -575,11 +493,7 @@ export class MockWorld {
     const branches: WorldRolloutBranch[] = body.branches.map((actions, idx) => {
       let branchState: SimState = { ...s.state };
       const frames: WorldStepFrame[] = [], rewards: number[] = [], dones: boolean[] = [];
-      for (const act of actions) {
-        this.#validateAction(s.model.action_space, act);
-        const res = stepSim(branchState, act);
-        branchState = res.next; frames.push(this.#buildFrame(s, branchState, format, false)); rewards.push(res.reward); dones.push(res.done); totalActions++;
-      }
+      for (const act of actions) { this.#validateAction(s.model.action_space, act); const res = stepSim(branchState, act); branchState = res.next; frames.push(this.#buildFrame(s, branchState, format, false)); rewards.push(res.reward); dones.push(res.done); totalActions++; }
       return { index: idx, frames, ...(s.model.predict_reward ? { rewards } : {}), ...(s.model.predict_done ? { dones } : {}) };
     });
     return { session_id: s.id, start_step: s.step, branches, latency_ms: r2(Math.max(1, totalActions) * stepMsOf(s.model.arch, solver, denoiseSteps)) };

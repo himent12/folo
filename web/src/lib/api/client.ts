@@ -206,6 +206,8 @@ const enc = encodeURIComponent;
 const sanitizeFile = (name: string) => name.replace(/[^A-Za-z0-9._-]/g, '_');
 const isAbort = (e: unknown) => e instanceof DOMException && e.name === 'AbortError';
 const NET_HINT = 'Is folo serve running? Check the server URL in Settings.';
+const PREDICT_SCALAR_KEYS = ['preset', 'conf', 'iou', 'max_det', 'rect', 'fusion', 'fusion_iou', 'score', 'nms_kind', 'iou_alpha', 'refine_edges'] as const;
+const PREDICT_JSON_KEYS = ['tile', 'tta'] as const;
 type ErrShape = { error?: { code?: string; message?: string; hint?: string } } | undefined;
 
 export const attachmentName = (header: string | null): string | null => (/filename="?([^";]+)"?/i.exec(header ?? '')?.[1]?.trim() || null);
@@ -365,16 +367,12 @@ export class HttpApi {
     if (input.kind === 'file') {
       const fd = new FormData();
       fd.set('image', input.file); fd.set('model_id', opts.model_id);
-      for (const k of ['preset', 'conf', 'iou', 'max_det', 'rect', 'fusion', 'fusion_iou', 'score', 'nms_kind', 'iou_alpha', 'refine_edges'] as const) {
-        if (opts[k] !== undefined) fd.set(k, String(opts[k]));
-      }
-      for (const k of ['tile', 'tta'] as const) if (opts[k] !== undefined) fd.set(k, JSON.stringify(opts[k]));
+      for (const k of PREDICT_SCALAR_KEYS) if (opts[k] !== undefined) fd.set(k, String(opts[k]));
+      for (const k of PREDICT_JSON_KEYS) if (opts[k] !== undefined) fd.set(k, JSON.stringify(opts[k]));
       return this.#post<Prediction>('/predict', fd, signal);
     }
     const body: Record<string, unknown> = { model_id: opts.model_id, dataset_id: input.dataset_id, image_id: input.image_id };
-    for (const k of ['preset', 'conf', 'iou', 'max_det', 'rect', 'fusion', 'fusion_iou', 'score', 'nms_kind', 'iou_alpha', 'refine_edges', 'tile', 'tta'] as const) {
-      if (opts[k] !== undefined) body[k] = opts[k];
-    }
+    for (const k of [...PREDICT_SCALAR_KEYS, ...PREDICT_JSON_KEYS]) if (opts[k] !== undefined) body[k] = opts[k];
     return this.#post<Prediction>('/predict', body, signal);
   }
 

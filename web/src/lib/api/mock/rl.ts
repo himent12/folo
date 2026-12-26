@@ -73,31 +73,22 @@ export function renderEnvPreviewDataUrl(env: Pick<RlEnv, 'id' | 'name' | 'diffic
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-interface MockRlRunState {
-  id: string;
-  name: string;
-  config: Required<Pick<RlRunConfig, 'base_model_id' | 'env_ids' | 'preset' | 'iterations' | 'episodes_per_env' | 'dyna_rounds' | 'horizon' | 'batch_size' | 'adapt_epochs' | 'device' | 'amp' | 'ranked' | 'seed'>> & Pick<RlRunConfig, 'name' | 'objectives'>;
-  base: RlBaseModel;
-  envNames: string[];
-  createdAt: number;
-  startedAt: number;
-  stepMs: number;
-  transfer: RlTransferSummary;
-  needsAdapt: boolean;
-  stoppedAt?: number;
-  failedError?: string;
-  policyId?: string;
-  lastEmittedPhase: RlRunPhase | null;
-  lastEmittedIter: number;
-  emittedEval: boolean;
-  emittedTerminal: boolean;
-}
+const envPreview = (id: string) => `/api/rl/envs/${encodeURIComponent(id)}/preview`;
+const RL_TRANSFER_NOTE: Record<RlBaseModelKind, [number, string]> = {
+  detect: [36, 'Transferred vision backbone weights; initialized world dynamics & actor-critic heads.'],
+  world: [44, 'Transferred world dynamics backbone; initialized detection prior & actor-critic heads.'],
+  omni: [52, 'Loaded unified Omni weights directly; initialized actor-critic heads.'],
+  'omni-rl': [56, 'Resumed full Omni-RL actor-critic policy weights.'],
+};
 
-export interface MockRlSources {
-  detectModels: () => Model[];
-  worldModels: () => WorldModel[];
-  agents: () => LabelAgent[];
+interface MockRlRunState {
+  id: string; name: string;
+  config: Required<Pick<RlRunConfig, 'base_model_id' | 'env_ids' | 'preset' | 'iterations' | 'episodes_per_env' | 'dyna_rounds' | 'horizon' | 'batch_size' | 'adapt_epochs' | 'device' | 'amp' | 'ranked' | 'seed'>> & Pick<RlRunConfig, 'name' | 'objectives'>;
+  base: RlBaseModel; envNames: string[]; createdAt: number; startedAt: number; stepMs: number;
+  transfer: RlTransferSummary; needsAdapt: boolean; stoppedAt?: number; failedError?: string; policyId?: string;
+  lastEmittedPhase: RlRunPhase | null; lastEmittedIter: number; emittedEval: boolean; emittedTerminal: boolean;
 }
+export interface MockRlSources { detectModels: () => Model[]; worldModels: () => WorldModel[]; agents: () => LabelAgent[]; }
 
 export class MockRl {
   #t0: number;
@@ -117,9 +108,7 @@ export class MockRl {
 
   #seed() {
     const t0 = this.#t0;
-    const mkEnv = (e: Omit<RlEnv, 'preview_url'>): RlEnv => ({
-      ...e, preview_url: `/api/rl/envs/${encodeURIComponent(e.id)}/preview`,
-    });
+    const mkEnv = (e: Omit<RlEnv, 'preview_url'>): RlEnv => ({ ...e, preview_url: envPreview(e.id) });
     this.#envs = [
       mkEnv({
         id: 'builtin_arena_chase', name: 'Arena Chase', description: 'Navigate a 2D arena to capture moving targets while dodging patrolling hazards.',
@@ -269,7 +258,7 @@ export class MockRl {
       fps: 15, max_steps: 120, action_space: base?.action_space ? structuredClone(base.action_space) : DEFAULT_ACTIONS,
       classes: base?.classes.length ? [...base.classes] : ['actor', 'target'],
       objectives: req.objectives ? structuredClone(req.objectives) : [{ kind: 'neural_reward', weight: 1.0 }],
-      spec: structuredClone(req.spec), preview_url: `/api/rl/envs/${encodeURIComponent(id)}/preview`, created: iso(now),
+      spec: structuredClone(req.spec), preview_url: envPreview(id), created: iso(now),
     };
     this.#envs.unshift(env);
     return structuredClone(env);
@@ -308,7 +297,7 @@ export class MockRl {
           ...(classes[2] ? [{ kind: 'avoid' as const, actor_class: primary, hazard_class: classes[2], min_dist_norm: 0.14, penalty: 1.5 }] : []),
         ],
         spec: { kind: 'procedural_2d', archetype: arch.tag, seed_offset: i, difficulty, classes },
-        preview_url: `/api/rl/envs/${encodeURIComponent(id)}/preview`, created: iso(now + i),
+        preview_url: envPreview(id), created: iso(now + i),
       };
       this.#envs.unshift(env);
       generated.push(structuredClone(env));
@@ -400,36 +389,25 @@ export class MockRl {
     };
   }
 
-  runs(now: number): RlRun[] { return this.#runs.map((r) => this.#serializeRun(r, now)).sort(byCreatedDesc); }
-  run(id: string, now: number): RlRun { return this.#serializeRun(mustFind(this.#runs, (r) => r.id === id, 'rl_run_not_found', `No RL run '${id}'.`), now); }
+  #findRun = (id: string) => mustFind(this.#runs, (r) => r.id === id, 'rl_run_not_found', `No RL run '${id}'.`);
+  runs = (now: number): RlRun[] => this.#runs.map((r) => this.#serializeRun(r, now)).sort(byCreatedDesc);
+  run = (id: string, now: number): RlRun => this.#serializeRun(this.#findRun(id), now);
 
   createRun(cfg: RlRunConfig, now: number): RlRun {
     const base = this.#findBase(cfg.base_model_id);
     if (!cfg.env_ids?.length) throw badBody('field `env_ids`: select at least one RL environment');
     const envNames = cfg.env_ids.map((id) => this.env(id).name);
-    const preset: RlPreset = cfg.preset ?? 'balanced';
-    const iterations = cfg.iterations ?? PRESET_ITER_DEFAULTS[preset];
+    const preset: RlPreset = cfg.preset ?? 'balanced', iterations = cfg.iterations ?? PRESET_ITER_DEFAULTS[preset];
     checkInt(iterations, 1, 500, 'field `iterations`: must be in 1..=500');
-    const id = shortId('rlrun', `${base.id}:${now}:${this.#nextId++}`);
-    const name = cfg.name?.trim() || `${base.name}-rl-${this.#nextId}`;
-    const needsAdapt = !base.ready_for_direct_rl;
-    const totalTensors = 56;
-    const loadedTensors = base.kind === 'detect' ? 36 : base.kind === 'world' ? 44 : base.kind === 'omni' ? 52 : 56;
-    const note =
-      base.kind === 'detect' ? 'Transferred vision backbone weights; initialized world dynamics & actor-critic heads.'
-        : base.kind === 'world' ? 'Transferred world dynamics backbone; initialized detection prior & actor-critic heads.'
-        : base.kind === 'omni' ? 'Loaded unified Omni weights directly; initialized actor-critic heads.'
-        : 'Resumed full Omni-RL actor-critic policy weights.';
+    const id = shortId('rlrun', `${base.id}:${now}:${this.#nextId++}`), name = cfg.name?.trim() || `${base.name}-rl-${this.#nextId}`;
+    const needsAdapt = !base.ready_for_direct_rl, [loadedTensors, note] = RL_TRANSFER_NOTE[base.kind];
     const state: MockRlRunState = {
-      id, name, base, envNames, createdAt: now, startedAt: now,
-      stepMs: this.#fastTicks ? 25 : 220,
-      needsAdapt,
-      transfer: { source_task: base.kind, loaded_tensors: loadedTensors, total_tensors: totalTensors, note },
+      id, name, base, envNames, createdAt: now, startedAt: now, stepMs: this.#fastTicks ? 25 : 220, needsAdapt,
+      transfer: { source_task: base.kind, loaded_tensors: loadedTensors, total_tensors: 56, note },
       config: {
         name, base_model_id: base.id, env_ids: [...cfg.env_ids], preset, iterations,
-        episodes_per_env: cfg.episodes_per_env ?? 4, dyna_rounds: cfg.dyna_rounds ?? 2,
-        horizon: cfg.horizon ?? 6, batch_size: cfg.batch_size ?? 8,
-        adapt_epochs: cfg.adapt_epochs ?? (needsAdapt ? 2 : 0),
+        episodes_per_env: cfg.episodes_per_env ?? 4, dyna_rounds: cfg.dyna_rounds ?? 2, horizon: cfg.horizon ?? 6,
+        batch_size: cfg.batch_size ?? 8, adapt_epochs: cfg.adapt_epochs ?? (needsAdapt ? 2 : 0),
         device: cfg.device ?? 'auto', amp: !!cfg.amp, ranked: !!cfg.ranked, seed: cfg.seed ?? 42,
         ...(cfg.objectives?.length ? { objectives: structuredClone(cfg.objectives) } : {}),
       },
@@ -440,8 +418,7 @@ export class MockRl {
   }
 
   stopRun(id: string, now: number): RlRun {
-    const r = mustFind(this.#runs, (x) => x.id === id, 'rl_run_not_found', `No RL run '${id}'.`);
-    const cur = this.#progress(r, now);
+    const r = this.#findRun(id), cur = this.#progress(r, now);
     if (cur.status !== 'running' && cur.status !== 'queued') throw conflict('rl_run_not_running', `RL run '${r.name}' is already ${cur.status}.`);
     r.stoppedAt = now;
     this.tickRun(id, now);
@@ -449,15 +426,13 @@ export class MockRl {
   }
 
   deleteRun(id: string, now: number): void {
-    const r = mustFind(this.#runs, (x) => x.id === id, 'rl_run_not_found', `No RL run '${id}'.`);
-    const cur = this.#progress(r, now);
+    const r = this.#findRun(id), cur = this.#progress(r, now);
     if (cur.status === 'running' || cur.status === 'queued') throw conflict('rl_run_active', `RL run '${r.name}' is ${cur.status}.`, 'Stop it first.');
     this.#runs = this.#runs.filter((x) => x.id !== id);
   }
 
   runMetrics(id: string, now: number): RlRunMetrics {
-    const r = mustFind(this.#runs, (x) => x.id === id, 'rl_run_not_found', `No RL run '${id}'.`);
-    const p = this.#progress(r, now);
+    const r = this.#findRun(id), p = this.#progress(r, now);
     return { run_id: r.id, iterations: p.iters, env_scores: p.scores };
   }
 

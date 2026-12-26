@@ -51,24 +51,21 @@ export default function RunCompare() {
     runsUpdated: s.runs.updated ?? undefined, runsStale: s.runsStale.peek(),
     metrics: s.metrics.data, sameData: s.sameData.peek(), startOf: s.startOf,
   });
-  function onDownloadCsv() { const msg = exportRunCompareCsv(exportInput()); if (msg) announce(msg); }
-  async function onCopyMarkdown() {
+  const onDownloadCsv = () => { const msg = exportRunCompareCsv(exportInput()); if (msg) announce(msg); };
+  const onCopyMarkdown = async () => {
     const msg = await copyRunCompareMarkdown(exportInput());
-    if (!msg || !isAlive()) return;
-    markCopiedMd();
-    announce(msg);
-  }
+    if (msg && isAlive()) { markCopiedMd(); announce(msg); }
+  };
   const canExport = computed(() => s.chosen.get().length >= 2);
   const exportItems: MenuItem[] = [
     { label: 'Copy Markdown', icon: Copy, onclick: () => void onCopyMarkdown() },
-    { label: 'Download CSV', icon: Download, onclick: () => onDownloadCsv() },
+    { label: 'Download CSV', icon: Download, onclick: onDownloadCsv },
   ];
 
   pageKeys((k) => {
     if (document.querySelector('[aria-expanded="true"][aria-haspopup], [role="menu"]')) return false;
     const list = s.chosen.peek();
-    if (list.length < 2 || k < '1' || k > '4') return false;
-    const target = list[Number(k) - 1];
+    const target = list.length >= 2 && k >= '1' && k <= '4' ? list[Number(k) - 1] : undefined;
     if (!target) return false;
     s.hovered.set(null);
     s.pinned.set((p) => (p === target.id ? null : target.id));
@@ -76,119 +73,85 @@ export default function RunCompare() {
   });
 
   onDocument('keydown', (e) => {
-    if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || isTyping(e)) return;
-    if (!keyPrefs.singleKeys || isEscapeBlocked()) return;
+    if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || isTyping(e) || !keyPrefs.singleKeys || isEscapeBlocked()) return;
     const p = s.pinned.peek();
     if (p !== null && s.chosen.peek().some((x) => x.id === p)) (e.preventDefault(), s.pinned.set(null));
   });
 
-  const missingNotice = () =>
-    s.dropped.get().length ? (
+  const missingNotice = () => {
+    const dropped = s.dropped.get();
+    return dropped.length ? (
       <p class="caveat stale-note" role="status" data-missing-runs>
         <span>
-          {s.dropped.get().length === 1 ? 'Removed missing run from this comparison: ' : `Removed ${s.dropped.get().length} missing runs from this comparison: `}
-          <For each={s.dropped.get()} key={(id) => id}>{(id, i) => <>{i() > 0 ? ', ' : null}<Ident value={id()} /></>}</For>.
+          {dropped.length === 1 ? 'Removed missing run from this comparison: ' : `Removed ${dropped.length} missing runs from this comparison: `}
+          <For each={dropped} key={(id) => id}>{(id, i) => <>{i() > 0 ? ', ' : null}<Ident value={id()} /></>}</For>.
         </span>{' '}
         <Button size="sm" variant="ghost" onclick={() => s.dropped.set([])}>Dismiss</Button>
       </p>
     ) : null;
+  };
 
   const chips = () => (
-    <RunChips
-      baselineId={s.baselineId.get() ?? s.chosen.get()[0]?.id}
-      hint={s.hint.get()}
-      readoutAt={s.readoutAt.get()}
-      bind:managing={s.managing}
-      chosen={s.chosen.get()}
-      valueOf={s.valueOf}
-      endOf={s.endOf}
-      startOf={s.startOf}
-      bind:pinned={s.pinned}
-      bind:hovered={s.hovered}
-      fill={s.fill}
-      slotOf={s.slotOf}
-      ids={s.ids.get()}
-      setIds={s.setIds}
-      narrow={s.narrow()}
-      candidates={s.candidates.get()}
-      metricErrorOf={(id) => s.metricErrors.get()[id]}
-      retryingOf={(id) => !!s.retryingMetric.get()[id]}
-      onRetryMetric={(id) => void s.fetchRunMetrics(id)}
-    />
+    <RunChips baselineId={s.baselineId.get() ?? s.chosen.get()[0]?.id} hint={s.hint.get()} readoutAt={s.readoutAt.get()}
+      bind:managing={s.managing} chosen={s.chosen.get()} valueOf={s.valueOf} endOf={s.endOf} startOf={s.startOf}
+      bind:pinned={s.pinned} bind:hovered={s.hovered} fill={s.fill} slotOf={s.slotOf} ids={s.ids.get()} setIds={s.setIds}
+      narrow={s.narrow()} candidates={s.candidates.get()} metricErrorOf={(id) => s.metricErrors.get()[id]}
+      retryingOf={(id) => !!s.retryingMetric.get()[id]} onRetryMetric={(id) => void s.fetchRunMetrics(id)} />
   );
 
-  const plot = () => (
-    <>
-      {s.metrics.stale !== undefined && s.metrics.data ? (
-        <p class="caveat stale-note" role="status">
-          Could not refresh these runs' metrics: the curves may be behind. Trying again…{' '}
-          <Button size="sm" variant="ghost" onclick={() => void s.metrics.refresh()}>Retry</Button>
-        </p>
-      ) : s.failedRuns.get().length && s.metrics.data ? (
-        <p class="caveat stale-note" role="status">
-          <span>
-            {s.failedWithCache.get()
-              ? `Could not refresh these runs' metrics (${s.failedRuns.get().map((r) => r.name).join(', ')}): the curves may be behind. Trying again…`
-              : `Could not load metrics for ${s.failedRuns.get().map((r) => r.name).join(', ')}. Other runs are shown.`}
-          </span>{' '}
-          <For each={s.failedRuns.get()} key={(r) => r.id}>
-            {(r) => (
+  const plot = () => {
+    const failed = s.failedRuns.get(), fit = s.fit.get(), isEpoch = s.x.get() === 'epoch';
+    return (
+      <>
+        {s.metrics.stale !== undefined && s.metrics.data ? (
+          <p class="caveat stale-note" role="status">
+            Could not refresh these runs' metrics: the curves may be behind. Trying again…{' '}
+            <Button size="sm" variant="ghost" onclick={() => void s.metrics.refresh()}>Retry</Button>
+          </p>
+        ) : failed.length && s.metrics.data ? (
+          <p class="caveat stale-note" role="status">
+            <span>
+              {s.failedWithCache.get()
+                ? `Could not refresh these runs' metrics (${failed.map((r) => r.name).join(', ')}): the curves may be behind. Trying again…`
+                : `Could not load metrics for ${failed.map((r) => r.name).join(', ')}. Other runs are shown.`}
+            </span>{' '}
+            <For each={failed} key={(r) => r.id}>{(r) => (
               <Button size="sm" variant="ghost" loading={!!s.retryingMetric.get()[r().id]} onclick={() => void s.fetchRunMetrics(r().id)}>
-                {s.failedRuns.get().length === 1 ? 'Retry' : `Retry ${r().name}`}
+                {failed.length === 1 ? 'Retry' : `Retry ${r().name}`}
               </Button>
-            )}
-          </For>
-        </p>
-      ) : null}
-      {s.metrics.error ? (
-        <ErrorState error={s.metrics.error} compact retry={() => s.metrics.refresh()} title="Could not load these runs' metrics" />
-      ) : !s.metrics.data || !s.runs.data ? (
-        <ChartSkeleton height={s.height.get()} legend={false} />
-      ) : (
-        <Key when={s.metricId.get()}>
-          <div class="swap" in:fade={{ duration: motion(160) }}>
-            <LineChart
-              series={s.series.get()}
-              height={s.height.get()}
-              xDomain={s.xDomain.get()}
-              xInteger={s.x.get() === 'epoch'}
-              yDomain={s.fit.get()?.domain}
-              yTickValues={s.fit.get()?.ticks}
-              yDecimals={s.fit.get()?.decimals}
-              curve="monotone"
-              valueFormat={(v) => metric(v)}
-              xFormat={(v) => (s.x.get() === 'epoch' ? String(Math.round(v)) : `${Math.round(v)}%`)}
-              xTitle={(v) => (s.x.get() === 'epoch' ? `Epoch ${Math.round(v)}` : `${v.toFixed(0)}% through`)}
-              yLabel={s.yCaption.get()}
-              bind:cursor={s.cursor}
-              bind:hint={s.hint}
-              legend={false}
-              highlight={s.highlight.get()}
-              recede
-              endDots
-              endLabels
-              label={`${s.metricDef.get().label} for the compared runs`}
-            />
-          </div>
-        </Key>
-      )}
-    </>
-  );
+            )}</For>
+          </p>
+        ) : null}
+        {s.metrics.error ? (
+          <ErrorState error={s.metrics.error} compact retry={() => s.metrics.refresh()} title="Could not load these runs' metrics" />
+        ) : !s.metrics.data || !s.runs.data ? (
+          <ChartSkeleton height={s.height.get()} legend={false} />
+        ) : (
+          <Key when={s.metricId.get()}>
+            <div class="swap" in:fade={{ duration: motion(160) }}>
+              <LineChart series={s.series.get()} height={s.height.get()} xDomain={s.xDomain.get()} xInteger={isEpoch}
+                yDomain={fit?.domain} yTickValues={fit?.ticks} yDecimals={fit?.decimals} curve="monotone"
+                valueFormat={(v) => metric(v)} xFormat={(v) => (isEpoch ? String(Math.round(v)) : `${Math.round(v)}%`)}
+                xTitle={(v) => (isEpoch ? `Epoch ${Math.round(v)}` : `${v.toFixed(0)}% through`)}
+                yLabel={s.yCaption.get()} bind:cursor={s.cursor} bind:hint={s.hint} legend={false}
+                highlight={s.highlight.get()} recede endDots endLabels label={`${s.metricDef.get().label} for the compared runs`} />
+            </div>
+          </Key>
+        )}
+      </>
+    );
+  };
 
   return (
-    <Page
-      title="Compare runs"
-      inlineActions
+    <Page title="Compare runs" inlineActions
       sub={s.narrow() ? undefined : () => <span>Overlay the curves of up to four runs. Colours follow the run, not its rank.</span>}
-      actions={canExport.get() ? () => <Menu icon={Download} text={s.narrow() ? undefined : 'Export'} label="Export run comparison" items={exportItems} /> : undefined}
-    >
+      actions={canExport.get() ? () => <Menu icon={Download} text={s.narrow() ? undefined : 'Export'} label="Export run comparison" items={exportItems} /> : undefined}>
       <p class="sr-only" role="status" aria-live="polite">{liveNote.get()}</p>
       {s.runsStale.get() && s.runs.updated !== null ? (
-        <Callout tone="warning" icon={TriangleAlert} title="Run updates paused"
-          actions={() => (
-            <Button size="sm" aria-disabled={s.runs.refreshing || undefined} aria-busy={s.runs.refreshing || undefined}
-              onclick={() => { if (!s.runs.refreshing) void s.runs.refresh(); }}>Retry</Button>
-          )}>
+        <Callout tone="warning" icon={TriangleAlert} title="Run updates paused" actions={() => (
+          <Button size="sm" aria-disabled={s.runs.refreshing || undefined} aria-busy={s.runs.refreshing || undefined}
+            onclick={() => { if (!s.runs.refreshing) void s.runs.refresh(); }}>Retry</Button>
+        )}>
           {`Runs last refreshed ${asOf(s.runs.updated, now.current)}. The comparison and exports may be out of date.`}
         </Callout>
       ) : null}
@@ -199,12 +162,8 @@ export default function RunCompare() {
       ) : s.ids.get().length === 0 ? (
         <section class="compare c-state" aria-label="Curves" style:min-height={`${s.height.get()}px`}>
           {missingNotice()}
-          <EmptyState
-            icon={GitCompare}
-            title="Pick runs to compare"
-            description="Add two to four runs, or select them on the Runs page."
-            actions={() => <>{s.candidates.get().length ? <AddRun candidates={s.candidates.get()} ids={s.ids.get()} setIds={s.setIds} /> : <Button href={href('/runs')}>Go to Runs</Button>}</>}
-          />
+          <EmptyState icon={GitCompare} title="Pick runs to compare" description="Add two to four runs, or select them on the Runs page."
+            actions={() => <>{s.candidates.get().length ? <AddRun candidates={s.candidates.get()} ids={s.ids.get()} setIds={s.setIds} /> : <Button href={href('/runs')}>Go to Runs</Button>}</>} />
         </section>
       ) : (
         <>
@@ -216,9 +175,7 @@ export default function RunCompare() {
                   <span class="c-metric"><Select label="Metric" bind:value={s.metricId} options={METRIC_OPTIONS} /></span>
                   <span class="c-xi">
                     <span class="c-x"><Select label="X axis" bind:value={s.xBind} options={X_PHONE} /></span>
-                    {s.x.get() === 'progress' ? (
-                      <span class="i-slot"><InfoButton chart label="About the progress axis" text={s.progressWhy.get()} how={PROGRESS_HOW} /></span>
-                    ) : null}
+                    {s.x.get() === 'progress' ? <span class="i-slot"><InfoButton chart label="About the progress axis" text={s.progressWhy.get()} how={PROGRESS_HOW} /></span> : null}
                   </span>
                 </header>
                 <InfoRegion slot={axisInfo} />
@@ -259,25 +216,11 @@ export default function RunCompare() {
             )}
           </section>
           {s.chosen.get().length ? (
-            <CompareTable
-              runsUpdated={s.runs.updated ?? undefined}
-              runsStale={s.runsStale.get()}
-              fill={s.fill}
-              chosen={s.chosen.get()}
-              ids={s.ids.get()}
-              narrow={s.narrow()}
-              datasets={s.datasets}
-              metrics={s.metrics}
-              sameData={s.sameData.get()}
-              startOf={s.startOf}
-              bind:showSame={s.showSame}
-              bind:allRuns={s.allRuns}
-              bind:otherAt={s.otherAt}
-              bind:baselineId={s.baselineId}
-              onCopyMarkdown={() => void onCopyMarkdown()}
-              onDownloadCsv={onDownloadCsv}
-              copiedMd={copiedMd.get()}
-            />
+            <CompareTable runsUpdated={s.runs.updated ?? undefined} runsStale={s.runsStale.get()} fill={s.fill}
+              chosen={s.chosen.get()} ids={s.ids.get()} narrow={s.narrow()} datasets={s.datasets} metrics={s.metrics}
+              sameData={s.sameData.get()} startOf={s.startOf} bind:showSame={s.showSame} bind:allRuns={s.allRuns}
+              bind:otherAt={s.otherAt} bind:baselineId={s.baselineId} onCopyMarkdown={() => void onCopyMarkdown()}
+              onDownloadCsv={onDownloadCsv} copiedMd={copiedMd.get()} />
           ) : null}
         </>
       )}
