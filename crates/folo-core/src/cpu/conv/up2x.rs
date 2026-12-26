@@ -419,37 +419,30 @@ fn sum_plane(q: &[f32], out: &mut [f32], h: usize, w: usize, bias: f32, zeros: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::test_support::{assert_close_rel, sparse_tensor, to_f32, with_threads_no_grad};
     use crate::{no_grad, rng::Rng};
 
     fn check(x: &Tensor, w: &Tensor, b: Option<&Tensor>, tol: f32) -> Result<Vec<f32>> {
-        let want = x.conv2d_up2x(w, b)?;
-        let y = try_project_up2x(x, w, b)?.expect("eligible projection");
+        let (want, y) = (x.conv2d_up2x(w, b)?, try_project_up2x(x, w, b)?.expect("eligible projection"));
         assert_eq!(y.dims(), want.dims());
-        let result = y.to_vec::<f32>()?;
-        for (i, (got, expected)) in result.iter().zip(want.to_vec::<f32>()?).enumerate() {
-            assert!(
-                (got - expected).abs() <= tol * (1. + expected.abs()),
-                "element {i}: {got} vs {expected}"
-            );
-        }
+        let result = to_f32(&y);
+        assert_close_rel(&result, &to_f32(&want), tol, "up2x");
         Ok(result)
+    }
+    fn eligible(x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<bool> {
+        Ok(try_project_up2x(x, w, b)?.is_some())
     }
 
     #[test]
     fn paired_impulses_cover_every_tap_and_cross_tile_boundaries() -> Result<()> {
         let _guard = no_grad();
-        let mut data = vec![0.; 64 * 16 * 16];
-        for (i, j) in [0, 1, 15, 2 * 16 + 1, 7 * 16 + 8, 15 * 16, 255].into_iter().enumerate() {
-            data[j] = (i + 1) as f32;
-        }
-        let x = Tensor::from_vec(data, [1, 64, 16, 16])?;
-        let mut bank = vec![0.; 64 * 64 * 9];
-        for i in 0..9 {
-            bank[i * 64 * 9 + i] = 1.;
-        }
-        let w = Tensor::from_vec(bank, [64, 64, 3, 3])?;
+        let x = sparse_tensor(
+            [1, 64, 16, 16],
+            &[(0, 1.), (1, 2.), (15, 3.), (2 * 16 + 1, 4.), (7 * 16 + 8, 5.), (15 * 16, 6.), (255, 7.)],
+        );
+        let bank: Vec<(usize, f32)> = (0..9).map(|i| (i * 64 * 9 + i, 1.)).collect();
         assert!(Grid { c: 64, o: 64, h: 16, w: 16 }.pairs());
-        check(&x, &w, None, 0.)?;
+        check(&x, &sparse_tensor([64, 64, 3, 3], &bank), None, 0.)?;
         Ok(())
     }
 
@@ -459,15 +452,9 @@ mod tests {
         let x = Tensor::randn([2, 64, 24, 16], 0., 0.7, &mut rng).transpose(2, 3)?;
         let storage = Tensor::randn([2, 65, 64, 3, 3], 0., 0.04, &mut rng);
         let [a, b] = [0, 1].map(|i| storage.narrow(0, i, 1).unwrap().reshape([65, 64, 3, 3]).unwrap());
-        let w = a.transpose(2, 3)?;
-        let bias = Tensor::randn([65], 0., 0.1, &mut rng);
+        let (w, bias) = (a.transpose(2, 3)?, Tensor::randn([65], 0., 0.1, &mut rng));
         assert!(try_project_up2x(&x, &w, Some(&bias))?.is_none());
-        let run = |threads| {
-            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-                let _guard = no_grad();
-                check(&x, &w, Some(&bias), 9e-6)
-            })
-        };
+        let run = |threads| with_threads_no_grad(threads, || check(&x, &w, Some(&bias), 9e-6));
         let y = run(1)?;
         assert_eq!(y, run(4)?);
         let _guard = no_grad();
@@ -479,20 +466,20 @@ mod tests {
 
     #[test]
     fn dense_remainder_shapes_and_shared_storage_are_safe() -> Result<()> {
-        let _guard = no_grad();
-        let mut rng = Rng::seed(9743);
+        let (_guard, mut rng) = (no_grad(), Rng::seed(9743));
         let all = Tensor::randn([2, 3, 65], 0., 0.14, &mut rng);
         let w = all.narrow(2, 0, 9)?.reshape([2, 3, 3, 3])?;
         let bias = all.narrow(1, 0, 1)?.narrow(2, 0, 1)?.reshape([2])?;
         for [h, wid] in [[1, 65], [65, 1], [5, 13]] {
             check(&all.reshape([2, 3, h, wid])?, &w, Some(&bias), 2e-6)?;
         }
-        let x = Tensor::randn([1, 64, 18, 18], 0., 0.21, &mut rng);
-        let w = Tensor::randn([64, 64, 3, 3], 0., 0.04, &mut rng);
+        let (x, w) = (
+            Tensor::randn([1, 64, 18, 18], 0., 0.21, &mut rng),
+            Tensor::randn([64, 64, 3, 3], 0., 0.04, &mut rng),
+        );
         assert!(!Grid { c: 64, o: 64, h: 18, w: 18 }.pairs());
         check(&x, &w, None, 9e-6)?;
-        assert!(try_project_up2x(&x, &w, Some(&bias))?.is_none());
-        assert!(try_project_up2x(&x, &w, Some(&Tensor::full([64], f32::NAN)))?.is_none());
+        assert!(!eligible(&x, &w, Some(&bias))? && !eligible(&x, &w, Some(&Tensor::full([64], f32::NAN)))?);
         Ok(())
     }
 
@@ -500,13 +487,11 @@ mod tests {
     fn split_rows_and_channel_panels_agree_with_full_grid() {
         for g in [Grid { c: 64, o: 65, h: 16, w: 16 }, Grid { c: 64, o: 65, h: 10, w: 32 }] {
             assert!(g.band_rows(70000) > 0 && g.band_rows(70000) < g.h / 2);
-            let wide = Grid { c: 96, o: 64, h: 96, w: 320 };
-            assert!(wide.band_rows(SCRATCH) < wide.h / 2);
+            assert!(Grid { c: 96, o: 64, h: 96, w: 320 }.band_rows(SCRATCH) < 48);
             let mut rng = Rng::seed(541);
-            let values = |rng: &mut Rng, n| Tensor::randn([n], 0., 0.15, rng).to_vec::<f32>().unwrap();
-            let src = values(&mut rng, g.c * g.h * g.w);
-            let weight = values(&mut rng, 9 * g.c * g.o);
-            let bias = values(&mut rng, g.o);
+            let values = |rng: &mut Rng, n| to_f32(&Tensor::randn([n], 0., 0.15, rng));
+            let (src, weight, bias) =
+                (values(&mut rng, g.c * g.h * g.w), values(&mut rng, 9 * g.c * g.o), values(&mut rng, g.o));
             for paired in [false, true] {
                 let filter = Filter::new(&weight, g, paired).unwrap();
                 let run = |limit| {
@@ -515,8 +500,7 @@ mod tests {
                     out
                 };
                 let full = run(SCRATCH);
-                assert_eq!(run(70000), full);
-                assert_eq!(run(102400), full);
+                assert_eq!((run(70000), run(102400)), (full.clone(), full));
             }
         }
     }
@@ -524,44 +508,30 @@ mod tests {
     #[test]
     fn scale_screen_tracks_every_strip_channel_and_cached_value() -> Result<()> {
         let _guard = no_grad();
-        let mut terms = vec![0f32; 64 * 64 * 9];
-        // The second nonzero channel exposes the first to another rounding step.
-        terms[4] = 1.;
-        terms[13] = 1.;
-        let w = Tensor::from_vec(terms, [64, 64, 3, 3])?;
-        let mut x = vec![0.; 64 * 16 * 16];
-        x[0] = 260.;
-        let input = Tensor::from_vec(x.clone(), [1, 64, 16, 16])?;
-        assert!(try_project_up2x(&input, &w, None)?.is_some());
-        x[511] = 260.;
-        let active = Tensor::from_vec(x, [1, 64, 16, 16])?;
-        assert!(try_project_up2x(&active, &w, None)?.is_none());
-        let mut huge = vec![0.; 64 * 64 * 9];
-        huge[0] = f32::MAX;
-        huge[2] = -f32::MAX;
-        w.copy_from(&Tensor::from_vec(huge, [64, 64, 3, 3])?)?;
-        assert!(try_project_up2x(&Tensor::zeros(input.dims()), &w, None)?.is_none());
+        let w = sparse_tensor([64, 64, 3, 3], &[(4, 1.), (13, 1.)]);
+        let input = sparse_tensor([1, 64, 16, 16], &[(0, 260.)]);
+        assert!(eligible(&input, &w, None)?);
+        assert!(!eligible(&sparse_tensor([1, 64, 16, 16], &[(0, 260.), (511, 260.)]), &w, None)?);
+        w.copy_from(&sparse_tensor([64, 64, 3, 3], &[(0, f32::MAX), (2, -f32::MAX)]))?;
+        assert!(!eligible(&Tensor::zeros(input.dims()), &w, None)?);
         w.copy_from(&Tensor::zeros(w.dims()))?;
-        assert!(try_project_up2x(&input, &w, None)?.is_some());
-        assert!(try_project_up2x(&Tensor::full(input.dims(), f32::NAN), &w, None)?.is_none());
+        assert!(eligible(&input, &w, None)? && !eligible(&Tensor::full(input.dims(), f32::NAN), &w, None)?);
         Ok(())
     }
 
     #[test]
     fn batched_projection_matches_independent_samples_for_paired_and_dense_grids() -> Result<()> {
         let mut rng = Rng::seed(105);
-        let weights = Tensor::randn([64, 64, 3, 3], 0., 0.03, &mut rng);
-        let bias = Tensor::randn([64], 0., 0.1, &mut rng);
+        let (weights, bias) =
+            (Tensor::randn([64, 64, 3, 3], 0., 0.03, &mut rng), Tensor::randn([64], 0., 0.1, &mut rng));
         let run = |x: &Tensor| try_project_up2x(x, &weights, Some(&bias))?.unwrap().to_vec::<f32>();
         for (h, w) in [(9, 16), (16, 16)] {
             let x = Tensor::randn([4, 64, h, w], 0., 0.3, &mut rng);
-            rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| -> Result<()> {
-                let _guard = no_grad();
+            with_threads_no_grad(4, || -> Result<()> {
                 let out = run(&x)?;
                 for (i, image) in out.chunks_exact(64 * 4 * h * w).enumerate() {
                     assert_eq!(image, run(&x.narrow(0, i, 1)?)?);
                 }
-                // A single unsafe image rejects the batch.
                 x.narrow(0, 3, 1)?.copy_from(&Tensor::full([1, 64, h, w], f32::NAN))?;
                 assert!(try_project_up2x(&x, &weights, Some(&bias))?.is_none());
                 Ok(())
@@ -572,62 +542,46 @@ mod tests {
 
     #[test]
     fn many_small_channels_after_a_large_term_fall_back_before_cancellation() -> Result<()> {
-        let _guard = no_grad();
-        let mut src = vec![0.; 256 * 16 * 16];
-        let mut taps = vec![0.; 64 * 256 * 9];
-        let tiny = 1. / 131_072.;
+        let (_guard, tiny) = (no_grad(), 1. / 131_072.);
+        let (mut src, mut taps) = (vec![0.; 256 * 16 * 16], vec![0.; 64 * 256 * 9]);
         for i in 0..256 {
-            src[256 * i] = if i == 0 { 400. } else { tiny };
-            taps[i * 9 + 5] = 1.;
+            (src[256 * i], taps[i * 9 + 5]) = (if i == 0 { 400. } else { tiny }, 1.);
             if i > 0 {
                 taps[i * 9 + 3] = 1.;
             }
         }
-        let x = Tensor::from_vec(src, [1, 256, 16, 16])?;
-        let w = Tensor::from_vec(taps, [64, 256, 3, 3])?;
-        // Each addition of 2^-17 after 400 rounds back to 400. At
-        // column 1 the large contribution cancels and only the small
-        // left taps remain. Ordinary convolution never adds the 400.
+        let (x, w) = (Tensor::from_vec(src, [1, 256, 16, 16])?, Tensor::from_vec(taps, [64, 256, 3, 3])?);
         assert!(Grid { c: 256, o: 64, h: 16, w: 16 }.pairs());
-        assert_eq!(x.conv2d_up2x(&w, None)?.to_vec::<f32>()?[1], 255. * tiny);
-        assert!(try_project_up2x(&x, &w, None)?.is_none());
-        // The nine-plane path has channel reductions too.
-        let odd = x.narrow(3, 0, 15)?;
-        assert!(try_project_up2x(&odd, &w, None)?.is_none());
+        assert_eq!(to_f32(&x.conv2d_up2x(&w, None)?)[1], 255. * tiny);
+        assert!(!eligible(&x, &w, None)? && !eligible(&x.narrow(3, 0, 15)?, &w, None)?);
         Ok(())
     }
 
     #[test]
     fn split_k_product_buffers_cannot_exceed_the_projection_budget() -> Result<()> {
-        let _guard = no_grad();
-        // Eight 8 MiB shares. The 62 * 9 planes per image fit on their
-        // own, but the split-K partial sums would exceed each share.
-        let zero = Tensor::zeros([1]);
-        let x = zero.broadcast_to([8, 8192, 16, 16])?;
-        let w = zero.broadcast_to([62, 8192, 3, 3])?;
-        assert!(try_project_up2x(&x, &w, None)?.is_none());
-
-        // Check both sides of the decision with a small nine-tap grid.
+        let (_guard, zero) = (no_grad(), Tensor::zeros([1]));
+        assert!(!eligible(
+            &zero.broadcast_to([8, 8192, 16, 16])?,
+            &zero.broadcast_to([62, 8192, 3, 3])?,
+            None
+        )?);
         for c in [MIN_SPLIT_K - 1, MIN_SPLIT_K] {
-            let x = zero.broadcast_to([1, c, 8, 8])?;
-            let w = zero.broadcast_to([1, c, 3, 3])?;
-            assert_eq!(try_project_up2x(&x, &w, None)?.is_some(), c < MIN_SPLIT_K);
+            assert_eq!(
+                eligible(&zero.broadcast_to([1, c, 8, 8])?, &zero.broadcast_to([1, c, 3, 3])?, None)?,
+                c < MIN_SPLIT_K
+            );
         }
         Ok(())
     }
 
     #[test]
     fn scale_screen_counts_only_contributing_channels_and_checks_the_whole_dot() {
-        let filter = Filter { data: Vec::new(), peak: vec![1.; 256 * MR] };
-        let mut peaks = vec![0.; 256];
+        let (filter, mut peaks) = (Filter { data: Vec::new(), peak: vec![1.; 256 * MR] }, vec![0.; 256]);
         peaks[0] = 260.;
         assert!(filter.safe(&peaks));
-        // An early term exceeds the roundoff threshold even though
-        // the total bound on the transformed dot is below 1/512.
         peaks.fill(0.00001);
         peaks[0] = 4.;
         assert!(!filter.safe(&peaks));
-        // Each term passes alone. The entire reduction does not.
         peaks.fill(1.);
         assert!(!filter.safe(&peaks));
         peaks.fill(0.05);
@@ -637,16 +591,11 @@ mod tests {
     #[test]
     fn extreme_values_request_the_original_graph() -> Result<()> {
         let _guard = no_grad();
-        let mut input = vec![0.; 64 * 16 * 16];
-        input[0] = 1.;
-        input[1] = 67108864.;
-        let x = Tensor::from_vec(input, [1, 64, 16, 16])?;
-        let mut bank = vec![0.; 64 * 64 * 9];
-        bank[0] = 1.;
-        let w = Tensor::from_vec(bank, [64, 64, 3, 3])?;
-        assert!(try_project_up2x(&x, &w, None)?.is_none());
-        let w = Tensor::full([64, 64, 3, 3], f32::MAX);
-        assert!(try_project_up2x(&x, &w, None)?.is_none());
+        let x = sparse_tensor([1, 64, 16, 16], &[(0, 1.), (1, 67108864.)]);
+        assert!(
+            !eligible(&x, &sparse_tensor([64, 64, 3, 3], &[(0, 1.)]), None)?
+                && !eligible(&x, &Tensor::full([64, 64, 3, 3], f32::MAX), None)?
+        );
         Ok(())
     }
 }

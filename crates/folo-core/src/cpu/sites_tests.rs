@@ -4,16 +4,16 @@ use super::conv::{
     ConvGeom, ConvInput, ConvPart, transform_weights, transform_weights4, winograd_calls, winograd_forward,
     winograd_forward_at, winograd4_calls, winograd4_forward, winograd4_forward_at,
 };
+use super::test_support::{tensor_bits, to_f32, with_threads};
+use super::winograd_tests::conv_tri;
 use crate::rng::Rng;
 use crate::{Conv2dParams, Tensor, UnaryOp, no_grad};
 
-const P3: Conv2dParams = Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
+pub(super) const P3: Conv2dParams =
+    Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
 const P1: Conv2dParams = Conv2dParams { stride: [1, 1], padding: [0, 0], dilation: [1, 1], groups: 1 };
 
-fn bits(t: &Tensor) -> Vec<u32> {
-    t.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
-}
-fn at_tensor(at: &[u32]) -> Tensor {
+pub(super) fn at_tensor(at: &[u32]) -> Tensor {
     Tensor::from_vec(at.to_vec(), [at.len()]).unwrap()
 }
 
@@ -32,7 +32,7 @@ fn sites(n: usize, oh: usize, ow: usize, extra: usize, rng: &mut Rng) -> Vec<u32
     v
 }
 
-fn assert_sites_bits(got: &[u32], want: &[u32], o: usize, oh: usize, ow: usize, at: &[u32]) {
+pub(super) fn assert_sites_bits(got: &[u32], want: &[u32], o: usize, oh: usize, ow: usize, at: &[u32]) {
     for &s in at {
         let (img, pix) = (s as usize / (oh * ow), s as usize % (oh * ow));
         for oc in 0..o {
@@ -56,28 +56,20 @@ fn check_mode(
         .unwrap();
     let (ran, (_, o, oh, ow)) = (winograd_calls()[1] - before, y.dims4().unwrap());
     assert_eq!(y.dims(), dense_out.dims());
-    assert_sites_bits(&bits(&y), &bits(&dense_out), o, oh, ow, at);
+    assert_sites_bits(&tensor_bits(&y), &tensor_bits(&dense_out), o, oh, ow, at);
     ran
 }
 
 #[test]
 fn sites_dense_parity_fallback_and_validation() {
     let mut rng = Rng::seed(3);
-    for (n, c, o, h, w, expect_f4) in [
-        (2, 64, 64, 13, 11, false),
-        (1, 96, 64, 20, 20, false),
-        (1, 128, 64, 20, 20, true),
-        (2, 32, 32, 35, 37, false),
-        (2, 64, 32, 35, 37, true),
-        (1, 16, 32, 80, 44, true),
-        (3, 64, 64, 1, 7, false),
-        (1, 64, 72, 11, 11, false),
-    ] {
-        let (x, wt, b) = (
-            Tensor::randn([n, c, h, w], 0.0, 1.0, &mut rng),
-            Tensor::randn([o, c, 3, 3], 0.0, 0.05, &mut rng),
-            Tensor::randn([o], 0.0, 0.1, &mut rng),
-        );
+    #[rustfmt::skip]
+    let shapes = [
+        (2, 64, 64, 13, 11, false), (1, 96, 64, 20, 20, false), (1, 128, 64, 20, 20, true), (2, 32, 32, 35, 37, false),
+        (2, 64, 32, 35, 37, true), (1, 16, 32, 80, 44, true), (3, 64, 64, 1, 7, false), (1, 64, 72, 11, 11, false),
+    ];
+    for (n, c, o, h, w, expect_f4) in shapes {
+        let (x, wt, b) = conv_tri([n, c, o, h, w, 3], 0.05, &mut rng);
         let (at, before4) = (sites(n, h, w, 9, &mut rng), winograd4_calls()[1]);
         assert_eq!(check_mode(&x, &wt, Some(&b), &P3, Some(UnaryOp::Silu), &at, true), 1);
         assert_eq!(winograd4_calls()[1] - before4, usize::from(expect_f4) * 2);
@@ -100,14 +92,10 @@ fn sites_dense_parity_fallback_and_validation() {
             );
         } else {
             let _g = no_grad();
-            let dense =
-                x.conv2d_act(&wt, Some(&b), &P3, Some(UnaryOp::Silu)).unwrap().to_vec::<f32>().unwrap();
+            let dense = to_f32(&x.conv2d_act(&wt, Some(&b), &P3, Some(UnaryOp::Silu)).unwrap());
             let (b2, b4) = (winograd_calls()[1], winograd4_calls()[1]);
-            let y = x
-                .conv2d_act_at(&wt, Some(&b), &P3, Some(UnaryOp::Silu), &at_tensor(&at))
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap();
+            let y =
+                to_f32(&x.conv2d_act_at(&wt, Some(&b), &P3, Some(UnaryOp::Silu), &at_tensor(&at)).unwrap());
             assert_eq!((winograd_calls()[1] - b2, winograd4_calls()[1] - b4), (1, 0));
             for &s in &at {
                 let (img, pix) = (s as usize / (h * w), s as usize % (h * w));
@@ -119,11 +107,7 @@ fn sites_dense_parity_fallback_and_validation() {
         }
     }
     for (n, c, o, h, w) in [(1, 64, 64, 20, 20), (2, 37, 13, 9, 7), (1, 300, 70, 5, 6)] {
-        let (x, wt, b) = (
-            Tensor::randn([n, c, h, w], 0.0, 1.0, &mut rng),
-            Tensor::randn([o, c, 1, 1], 0.0, 0.1, &mut rng),
-            Tensor::randn([o], 0.0, 0.1, &mut rng),
-        );
+        let (x, wt, b) = conv_tri([n, c, o, h, w, 1], 0.1, &mut rng);
         let at = sites(n, h, w, 11, &mut rng);
         for (bo, act) in [(Some(&b), None), (Some(&b), Some(UnaryOp::Silu)), (None, Some(UnaryOp::Relu))] {
             assert_eq!(check_mode(&x, &wt, bo, &P1, act, &at, false), 0);
@@ -141,8 +125,7 @@ fn sites_dense_parity_fallback_and_validation() {
     ] {
         assert_eq!(check_mode(&x, wt, None, &p, act, &sites(2, oh, ow, 4, &mut rng), false), 0);
     }
-    let _g = no_grad();
-    let (xb, wb) = (Tensor::zeros([1, 64, 4, 4]), Tensor::zeros([64, 64, 3, 3]));
+    let (_g, xb, wb) = (no_grad(), Tensor::zeros([1, 64, 4, 4]), Tensor::zeros([64, 64, 3, 3]));
     assert!(
         xb.conv2d_act_at(&wb, None, &P3, None, &at_tensor(&[16])).is_err()
             && xb.conv2d_act_at(&wb, None, &P3, None, &Tensor::zeros([1])).is_err()
@@ -160,7 +143,7 @@ fn winograd_sites_isolation_and_tile_exclusivity() {
     let at_t = at_tensor(&[site]);
     let run_at = |x_vec: Vec<f32>| {
         let (x, b4) = (Tensor::from_vec(x_vec, [1, c, h, w]).unwrap(), winograd4_calls()[1]);
-        let out = bits(&x.conv2d_act_at(&wt, None, &P3, None, &at_t).unwrap());
+        let out = tensor_bits(&x.conv2d_act_at(&wt, None, &P3, None, &at_t).unwrap());
         assert_eq!(winograd4_calls()[1] - b4, 0);
         (0..o).map(|oc| out[oc * h * w + site as usize]).collect::<Vec<_>>()
     };
@@ -176,14 +159,14 @@ fn winograd_sites_isolation_and_tile_exclusivity() {
     for (c, o, h, w, tiled_f4) in
         [(64usize, 64usize, 20usize, 20usize, false), (64, 32, 35, 37, false), (64, 32, 35, 37, true)]
     {
-        let x_vec = Tensor::randn([1, c, h, w], 0.0, 1.0, &mut rng).to_vec::<f32>().unwrap();
+        let x_vec = to_f32(&Tensor::randn([1, c, h, w], 0.0, 1.0, &mut rng));
         let (wt, b) =
             (Tensor::randn([o, c, 3, 3], 0.0, 0.05, &mut rng), Tensor::randn([o], 0.0, 0.1, &mut rng));
         let chosen = [(0usize, 0usize), (4, 4), (5, 7), (h - 1, w - 1)];
         let at_vec: Vec<u32> = chosen.iter().map(|&(y, x)| (y * w + x) as u32).collect();
         let at_t = at_tensor(&at_vec);
         let run = |xi: &Tensor, dense: bool| {
-            bits(
+            tensor_bits(
                 &match (tiled_f4, dense) {
                     (true, true) => xi.conv2d_act(&wt, Some(&b), &P3, Some(UnaryOp::Silu)),
                     (true, false) => xi.conv2d_act_at_tiles(&wt, Some(&b), &P3, Some(UnaryOp::Silu), &at_t),
@@ -219,15 +202,14 @@ fn winograd_sites_isolation_and_tile_exclusivity() {
     }
 
     // Tile-list write exclusivity for Winograd F(2x2) and F(4x4).
-    let check_tiles = |seed: u64,
-                       (n, c, o, h, w): (usize, usize, usize, usize, usize),
-                       tile: usize,
-                       extra: (u32, u32),
-                       f4: bool| {
+    for (seed, (n, c, o, h, w), tile, extra, f4) in [
+        (6u64, (2usize, 64usize, 48usize, 15usize, 13usize), 2usize, (5u32, 3u32), false),
+        (7, (2, 32, 32, 29, 27), 4, (4, 2), true),
+    ] {
         let mut rng = Rng::seed(seed);
         let (x, wt) = (
-            Tensor::randn([n, c, h, w], 0.0, 1.0, &mut rng).to_vec::<f32>().unwrap(),
-            Tensor::randn([o, c, 3, 3], 0.0, 0.05, &mut rng).to_vec::<f32>().unwrap(),
+            to_f32(&Tensor::randn([n, c, h, w], 0.0, 1.0, &mut rng)),
+            to_f32(&Tensor::randn([o, c, 3, 3], 0.0, 0.05, &mut rng)),
         );
         let (g, inp) = (
             ConvGeom { n, c, h, w, o, kh: 3, kw: 3, oh: h, ow: w, p: P3 },
@@ -235,10 +217,11 @@ fn winograd_sites_isolation_and_tile_exclusivity() {
         );
         let (tw, all, mut dense) =
             (w.div_ceil(tile), h.div_ceil(tile) * w.div_ceil(tile), vec![0f32; n * o * h * w]);
+        let u = if f4 { transform_weights4(&wt, o, c) } else { transform_weights(&wt, o, c) };
         if f4 {
-            winograd4_forward(inp, &wt, &transform_weights4(&wt, o, c), &mut dense, &g, None);
+            winograd4_forward(inp, &wt, &u, &mut dense, &g, None);
         } else {
-            winograd_forward(inp, &transform_weights(&wt, o, c), &mut dense, &g, None);
+            winograd_forward(inp, &u, &mut dense, &g, None);
         }
         let list = vec![
             0,
@@ -253,19 +236,11 @@ fn winograd_sites_isolation_and_tile_exclusivity() {
         let lists = vec![list.clone(), Vec::new()];
         for threads in [1, 3, rayon::current_num_threads()] {
             let mut out = vec![f32::NAN; n * o * h * w];
-            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+            with_threads(threads, || {
                 if f4 {
-                    winograd4_forward_at(
-                        inp,
-                        &wt,
-                        &transform_weights4(&wt, o, c),
-                        &mut out,
-                        &g,
-                        None,
-                        &lists,
-                    );
+                    winograd4_forward_at(inp, &wt, &u, &mut out, &g, None, &lists);
                 } else {
-                    winograd_forward_at(inp, &transform_weights(&wt, o, c), &mut out, &g, None, &lists);
+                    winograd_forward_at(inp, &u, &mut out, &g, None, &lists);
                 }
             });
             for (i, (&got, &want)) in out.iter().zip(&dense).enumerate() {
@@ -278,7 +253,5 @@ fn winograd_sites_isolation_and_tile_exclusivity() {
                 }
             }
         }
-    };
-    check_tiles(6, (2, 64, 48, 15, 13), 2, (5, 3), false);
-    check_tiles(7, (2, 32, 32, 29, 27), 4, (4, 2), true);
+    }
 }

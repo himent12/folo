@@ -122,64 +122,52 @@ pub fn try_swiglu_ffn(x: &Tensor, gate_up: &Tensor, down: &Tensor) -> Result<Opt
 mod tests {
     use super::*;
     use crate::cpu::gemm::gemm;
+    use crate::cpu::test_support::{assert_bits_eq, to_f32, with_threads_no_grad};
     use crate::{no_grad, rng::Rng};
 
     fn linear(x: &Tensor, w: &Tensor) -> Result<Tensor> {
-        let (d, k) = w.dims2()?;
+        let ((d, k), (a, b)) = (w.dims2()?, (to_f32(x), to_f32(w)));
         let n = x.numel() / k;
-        let (a, b) = (x.to_vec::<f32>()?, w.to_vec::<f32>()?);
         let mut out = vec![0.; n * d];
         gemm(n, d, k, &Strided::lhs(&a, 0, k, 1), &Strided::rhs(&b, 0, 1, k), &mut out, d, false, true);
         Tensor::from_vec(out, [n, d])
     }
 
     fn check(x: &Tensor, a: &Tensor, b: &Tensor) -> Result<Vec<f32>> {
-        let want = linear(&linear(x, a)?.swiglu_split()?, b)?;
-        let got = try_swiglu_ffn(x, a, b)?.expect("eligible projection");
+        let (want, got) =
+            (linear(&linear(x, a)?.swiglu_split()?, b)?, try_swiglu_ffn(x, a, b)?.expect("eligible"));
         assert_eq!(got.dims(), x.dims());
-        let out = got.to_vec::<f32>()?;
-        for (i, (u, v)) in out.iter().zip(want.to_vec::<f32>()?).enumerate() {
-            assert_eq!(u.to_bits(), v.to_bits(), "mismatch at {i}: {u} vs {v}");
-        }
+        let out = to_f32(&got);
+        assert_bits_eq(&out, &to_f32(&want), "swiglu");
         Ok(out)
     }
 
     #[test]
     fn k_block_tails_strides_and_workers_match_two_projection_graph() -> Result<()> {
-        let mut rng = Rng::seed(5922);
-        // Two reduction blocks on the input and three on the output. The
-        // hidden width and output width end on different micro-panel tails.
-        let (d, h) = (269, 680);
+        let (mut rng, d, h) = (Rng::seed(5922), 269, 680);
         let x = Tensor::randn([2, d, 40], 0., 1., &mut rng).transpose(1, 2)?;
-        let saved = x.to_vec::<f32>()?;
-        let a = Tensor::randn([2 * h, d], 0., 0.05, &mut rng);
-        let b = Tensor::randn([d, h], 0., 0.03, &mut rng);
+        let (saved, a, b) = (
+            to_f32(&x),
+            Tensor::randn([2 * h, d], 0., 0.05, &mut rng),
+            Tensor::randn([d, h], 0., 0.03, &mut rng),
+        );
         assert!(try_swiglu_ffn(&x, &a, &b)?.is_none());
-        let run = |t| {
-            rayon::ThreadPoolBuilder::new().num_threads(t).build().unwrap().install(|| {
-                let _ng = no_grad();
-                check(&x, &a, &b)
-            })
-        };
-        let y = run(1)?;
-        assert_eq!(y, run(4)?);
-        assert_eq!(saved, x.to_vec::<f32>()?);
+        let y = with_threads_no_grad(1, || check(&x, &a, &b))?;
+        assert_eq!((y, saved), (with_threads_no_grad(4, || check(&x, &a, &b))?, to_f32(&x)));
         Ok(())
     }
 
     #[test]
     fn both_cached_projections_follow_storage_writes_and_view_offsets() -> Result<()> {
-        let _ng = no_grad();
-        let mut rng = Rng::seed(7028);
-        let (d, h) = (128, 344);
-        let x = Tensor::randn([64, d], 0., 0.5, &mut rng);
-        let packed = Tensor::randn([4 * h, d], 0., 0.05, &mut rng);
-        let a = packed.narrow(0, 0, 2 * h)?;
-        let c = packed.narrow(0, 2 * h, 2 * h)?;
-        let b = Tensor::randn([d, h], 0., 0.03, &mut rng);
+        let (_ng, mut rng, d, h) = (no_grad(), Rng::seed(7028), 128, 344);
+        let (x, packed, b) = (
+            Tensor::randn([64, d], 0., 0.5, &mut rng),
+            Tensor::randn([4 * h, d], 0., 0.05, &mut rng),
+            Tensor::randn([d, h], 0., 0.03, &mut rng),
+        );
+        let (a, c) = (packed.narrow(0, 0, 2 * h)?, packed.narrow(0, 2 * h, 2 * h)?);
         let y = check(&x, &a, &b)?;
-        let z = check(&x, &c, &b)?;
-        assert_ne!(y, z);
+        assert_ne!(y, check(&x, &c, &b)?);
         a.copy_from(&c.contiguous()?.mul_scalar(0.5)?)?;
         assert_ne!(check(&x, &a, &b)?, y);
         b.copy_from(&Tensor::zeros(b.dims()))?;
@@ -189,19 +177,14 @@ mod tests {
 
     #[test]
     fn packed_panels_remain_usable_across_a_reverse_order_update() -> Result<()> {
-        let _ng = no_grad();
-        let d = 128;
-        let x = Tensor::ones([64, d]);
-        let gate = Tensor::ones([2 * d, d]);
-        let down = Tensor::ones([d, d]);
-        let first = gate.with_view(|v| weights(&v, 2 * d, d))?;
-        let second = down.with_view(|v| weights(&v, d, d))?;
+        let (_ng, d) = (no_grad(), 128);
+        let (x, gate, down) = (Tensor::ones([64, d]), Tensor::ones([2 * d, d]), Tensor::ones([d, d]));
+        let (first, second) =
+            (gate.with_view(|v| weights(&v, 2 * d, d))?, down.with_view(|v| weights(&v, d, d))?);
         down.update_f32(|v| {
             v.fill(0.5);
             gate.update_f32(|w| w.fill(0.))
         })??;
-        // The prior reader can finish with its owned panels. A new one
-        // sees the invalidated caches and the updated matrices.
         assert!(first.iter().chain(second.iter()).all(|&v| v == 1.));
         assert!(check(&x, &gate, &down)?.iter().all(|&v| v == 0.));
         Ok(())
@@ -209,18 +192,16 @@ mod tests {
 
     #[test]
     fn unsupported_token_counts_and_views_fall_back() -> Result<()> {
-        let _ng = no_grad();
-        let (d, h) = (128, 344);
-        let x = Tensor::zeros([80, d]);
-        let a = Tensor::zeros([2 * h, d]);
-        let b = Tensor::zeros([d, h]);
+        let (_ng, d, h) = (no_grad(), 128, 344);
+        let (x, a, b) = (Tensor::zeros([80, d]), Tensor::zeros([2 * h, d]), Tensor::zeros([d, h]));
         for n in [0, 32, 70, 79] {
             assert!(try_swiglu_ffn(&x.narrow(0, 0, n)?, &a, &b)?.is_none());
         }
         assert!(try_swiglu_ffn(&x, &a, &Tensor::zeros([h, d]).t()?)?.is_none());
         assert!(try_swiglu_ffn(&x, &a.narrow(0, 0, 2 * h - 2)?, &Tensor::zeros([d, h - 1]))?.is_none());
-        let huge = Tensor::zeros([1, d]).broadcast_to([NR + (1 << 24) / d, d])?;
-        assert!(try_swiglu_ffn(&huge, &a, &b)?.is_none());
+        assert!(
+            try_swiglu_ffn(&Tensor::zeros([1, d]).broadcast_to([NR + (1 << 24) / d, d])?, &a, &b)?.is_none()
+        );
         assert!(try_swiglu_ffn(&x, &a, &b.to_dtype(DType::F16)?)?.is_none());
         assert!(try_swiglu_ffn(&x, &a.narrow(0, 0, h)?, &b)?.is_none());
         Ok(())

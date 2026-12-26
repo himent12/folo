@@ -675,50 +675,29 @@ mod tests {
     use crate::Tensor;
     use crate::backend::{Conv2dParams, UnaryOp};
     use crate::cpu::conv::ConvPart;
-    use crate::cpu::conv::kernel_tests::geom;
-    use crate::cpu::gemm::BiasAct;
+    use crate::cpu::conv::kernel_tests::{check_dw_vs_scalar, epi, geom, iso};
     use crate::rng::Rng;
 
     #[test]
     fn depthwise_k3s1_s2_and_relu_silu_match_scalar() {
         let mut rng = Rng::seed(77);
-        for (n, c, hw, k, s, pad, dil) in [
-            (1, 8, [17, 19], [3, 3], 1, 1, 1),
-            (2, 16, [40, 40], [3, 3], 1, 1, 1),
-            (1, 8, [3, 5], [3, 3], 1, 0, 1),
-            (1, 8, [33, 35], [3, 3], 2, 1, 1),
-            (2, 12, [41, 39], [5, 5], 2, 2, 1),
-            (1, 6, [17, 21], [3, 3], 2, 2, 2),
+        #[rustfmt::skip]
+        let cases = [
+            (1, 8, [17, 19], [3, 3], 1, 1, 1), (2, 16, [40, 40], [3, 3], 1, 1, 1), (1, 8, [3, 5], [3, 3], 1, 0, 1),
+            (1, 8, [33, 35], [3, 3], 2, 1, 1), (2, 12, [41, 39], [5, 5], 2, 2, 1), (1, 6, [17, 21], [3, 3], 2, 2, 2),
             (1, 8, [25, 27], [5, 5], 1, 2, 1),
-        ] {
-            let g = geom(
-                n,
-                c,
-                hw,
-                c,
-                k,
-                Conv2dParams { stride: [s, s], padding: [pad, pad], dilation: [dil, dil], groups: c },
-            );
+        ];
+        for (n, c, hw, k, s, pad, dil) in cases {
+            let g = geom(n, c, hw, c, k, iso(s, pad, dil, c));
             let (x, wt, bias): (Vec<f32>, Vec<f32>, Vec<f32>) = (
                 (0..n * c * hw[0] * hw[1]).map(|_| rng.normal()).collect(),
                 (0..c * k[0] * k[1]).map(|_| rng.normal() * 0.3).collect(),
                 (0..c).map(|_| rng.normal() * 0.2).collect(),
             );
-            let part = [ConvPart::contiguous(&x, c, hw[0] * hw[1])];
-            let input = ConvInput { parts: &part };
             for act in [None, Some(UnaryOp::Relu), Some(UnaryOp::Silu)] {
                 for acc in [false, true] {
                     let init: Vec<f32> = (0..n * c * g.ohw()).map(|_| rng.normal() * 0.5).collect();
-                    let (mut got, mut want) = (init.clone(), init);
-                    let epi = Some(BiasAct { bias: Some(&bias), act });
-                    depthwise_forward(input, &wt, &mut got, &g, acc, epi);
-                    depthwise_forward_scalar(input, &wt, &mut want, &g, acc, epi);
-                    for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
-                        assert!(
-                            (a - b).abs() <= 1e-4 * b.abs().max(1.0),
-                            "dw ({n},{c},{hw:?}) k={k:?} s={s} at {i}: {a} vs {b}"
-                        );
-                    }
+                    check_dw_vs_scalar(&x, &wt, &g, init, acc, epi(Some(&bias), act), Some(1e-4));
                 }
             }
         }
@@ -737,21 +716,10 @@ mod tests {
             .unwrap();
         crate::testing::grad_check(|xs| xs[0].conv2d(&xs[1], None, 2, 2, 1, 8), &[x, w5]).unwrap();
 
-        let g = geom(
-            1,
-            2,
-            [6, 6],
-            2,
-            [3, 3],
-            Conv2dParams { stride: [2, 2], padding: [1, 1], dilation: [1, 1], groups: 2 },
-        );
-        let (xdata, mut wt) = (vec![1.0f32; 72], vec![0.5f32; 18]);
+        let g = geom(1, 2, [6, 6], 2, [3, 3], iso(2, 1, 1, 2));
+        let mut wt = vec![0.5f32; 18];
         wt[0] = f32::INFINITY;
-        let part = [ConvPart::contiguous(&xdata, 2, 36)];
-        let (mut got, mut want) = (vec![0.0; 2 * g.ohw()], vec![0.0; 2 * g.ohw()]);
-        depthwise_forward(ConvInput { parts: &part }, &wt, &mut got, &g, false, None);
-        depthwise_forward_scalar(ConvInput { parts: &part }, &wt, &mut want, &g, false, None);
-        got.iter().zip(&want).for_each(|(a, b)| assert_eq!(a.to_bits(), b.to_bits()));
+        check_dw_vs_scalar(&[1.0f32; 72], &wt, &g, vec![0.0; 2 * g.ohw()], false, None, None);
 
         let p_big = Conv2dParams {
             stride: [1, 1],
@@ -761,10 +729,15 @@ mod tests {
         };
         let [oh_b, ow_b] = p_big.output_hw(3, 1, 2, 1).unwrap();
         let g_big = ConvGeom { n: 1, c: 2, h: 3, w: 1, o: 2, kh: 2, kw: 1, oh: oh_b, ow: ow_b, p: p_big };
-        let (x_big, wt_big) = (vec![1.0f32; 6], vec![f32::INFINITY, 1.0, 1.0, 1.0]);
-        let part_big = [ConvPart::contiguous(&x_big, 2, 3)];
         let mut out_big = vec![0.0; 2 * oh_b * ow_b];
-        depthwise_forward(ConvInput { parts: &part_big }, &wt_big, &mut out_big, &g_big, false, None);
+        depthwise_forward(
+            ConvInput { parts: &[ConvPart::contiguous(&[1.0f32; 6], 2, 3)] },
+            &[f32::INFINITY, 1.0, 1.0, 1.0],
+            &mut out_big,
+            &g_big,
+            false,
+            None,
+        );
         assert_eq!(out_big, vec![0.0; 2 * oh_b * ow_b]);
 
         #[cfg(target_arch = "x86_64")]

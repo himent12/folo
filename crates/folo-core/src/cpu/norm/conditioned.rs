@@ -277,25 +277,19 @@ pub(crate) fn adaln(x: &Tensor, scale: &Tensor, shift: &Tensor, eps: f32) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::test_support::{assert_tensor_bits_eq, with_threads_no_grad};
     use crate::{NormAct, no_grad, rng::Rng};
-
-    fn same(got: &Tensor, want: &Tensor) -> Result<()> {
-        assert_eq!(got.dims(), want.dims());
-        for (i, (a, b)) in got.to_vec::<f32>()?.into_iter().zip(want.to_vec::<f32>()?).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "mismatch at {i}: {a} vs {b}");
-        }
-        Ok(())
-    }
 
     #[test]
     fn affine_group_normalization_uses_each_samples_strided_modulation() -> Result<()> {
         let mut rng = Rng::seed(82035);
         let x = Tensor::randn([3, 16, 15, 19], 0., 0.8, &mut rng).transpose(2, 3)?;
-        let g = Tensor::randn([16], 1., 0.3, &mut rng);
-        let b = Tensor::randn([16], 0., 0.3, &mut rng);
-        let pair = Tensor::randn([3, 32], 0., 0.3, &mut rng);
-        let a = pair.narrow(1, 0, 16)?;
-        let t = pair.narrow(1, 16, 16)?;
+        let (g, b, pair) = (
+            Tensor::randn([16], 1., 0.3, &mut rng),
+            Tensor::randn([16], 0., 0.3, &mut rng),
+            Tensor::randn([3, 32], 0., 0.3, &mut rng),
+        );
+        let (a, t) = (pair.narrow(1, 0, 16)?, pair.narrow(1, 16, 16)?);
         let run = |film: bool| {
             x.group_norm_film_act(
                 4,
@@ -311,9 +305,12 @@ mod tests {
         for film in [false, true] {
             let reference = run(film)?;
             let _guard = no_grad();
-            let direct = group_gelu(&x, 4, &g, &b, film.then_some((&a, &t)), 1e-4)?.unwrap();
-            same(&direct, &reference)?;
-            same(&run(film)?, &reference)?;
+            assert_tensor_bits_eq(
+                &group_gelu(&x, 4, &g, &b, film.then_some((&a, &t)), 1e-4)?.unwrap(),
+                &reference,
+                "direct",
+            );
+            assert_tensor_bits_eq(&run(film)?, &reference, "auto");
         }
         let _guard = no_grad();
         assert!(group_gelu(&x.to_dtype(DType::F16)?, 4, &g, &b, None, 1e-4)?.is_none());
@@ -326,19 +323,16 @@ mod tests {
         let mut rng = Rng::seed(104);
         let x = Tensor::randn([3, 131, 128], 0., 1., &mut rng).narrow(2, 1, 127)?;
         let pair = Tensor::randn([3, 1, 6 * 127], 0., 0.3, &mut rng);
-        let scale = pair.narrow(2, 127, 127)?;
-        let shift = pair.narrow(2, 0, 127)?;
+        let (scale, shift) = (pair.narrow(2, 127, 127)?, pair.narrow(2, 0, 127)?);
         let run = || x.layer_norm_adaln(None, None, Some(&scale), Some(&shift), 1e-5);
         let expected = run()?;
         assert!(adaln(&x, &scale, &shift, 1e-5)?.is_none());
         for threads in [1, 4] {
-            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(
-                || -> Result<()> {
-                    let _guard = no_grad();
-                    same(&adaln(&x, &scale, &shift, 1e-5)?.unwrap(), &expected)?;
-                    same(&run()?, &expected)
-                },
-            )?;
+            with_threads_no_grad(threads, || -> Result<()> {
+                assert_tensor_bits_eq(&adaln(&x, &scale, &shift, 1e-5)?.unwrap(), &expected, "adaln");
+                assert_tensor_bits_eq(&run()?, &expected, "adaln auto");
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -348,18 +342,15 @@ mod tests {
         let mut rng = Rng::seed(153);
         let input = Tensor::randn([3, 129, 256], 0., 1., &mut rng);
         let x = input.narrow(0, 1, 2)?;
-        let scale = x.narrow(1, 0, 1)?;
-        let shift = x.narrow(1, 128, 1)?;
+        let (scale, shift) = (x.narrow(1, 0, 1)?, x.narrow(1, 128, 1)?);
         let expected = x.layer_norm_adaln(None, None, Some(&scale), Some(&shift), 1e-5)?;
         let _guard = no_grad();
-        same(&adaln(&x, &scale, &shift, 1e-5)?.unwrap(), &expected)?;
+        assert_tensor_bits_eq(&adaln(&x, &scale, &shift, 1e-5)?.unwrap(), &expected, "offset");
 
-        let stamp = generation(&x).unwrap();
-        let old_version = x.storage_version();
+        let (stamp, old_version) = (generation(&x).unwrap(), x.storage_version());
         {
             let _write = input.cell().write_unversioned();
-            assert!(generation(&x).is_none());
-            assert!(copy_tile(&x, input.numel() / 3, &mut [0.]).is_none());
+            assert!(generation(&x).is_none() && copy_tile(&x, input.numel() / 3, &mut [0.]).is_none());
         }
         assert_eq!(x.storage_version(), old_version);
         assert!(transform(&x, &stamp, 256, 1e-5, |_, _, _, _| {})?.is_none());
@@ -383,22 +374,21 @@ mod tests {
         // Odd channel counts and widths leave partial SIMD lanes and change
         // the group boundary between independent batches.
         let mut rng = Rng::seed(610);
-        let shape = [2, 15, 31, 41];
-        let x = Tensor::randn(shape, 0., 1., &mut rng).mul_scalar(1e20)?;
-        let g = Tensor::randn([15], 1., 0.05, &mut rng);
-        let b = Tensor::randn([15], 0., 0.1, &mut rng);
-        let s = Tensor::randn([2, 15, 1, 1], 0., 0.1, &mut rng);
-        let t = Tensor::randn([2, 15], 0., 0.1, &mut rng);
+        let x = Tensor::randn([2, 15, 31, 41], 0., 1., &mut rng).mul_scalar(1e20)?;
+        let (g, b, s, t) = (
+            Tensor::randn([15], 1., 0.05, &mut rng),
+            Tensor::randn([15], 0., 0.1, &mut rng),
+            Tensor::randn([2, 15, 1, 1], 0., 0.1, &mut rng),
+            Tensor::randn([2, 15], 0., 0.1, &mut rng),
+        );
         let run = |shift| x.group_norm_film_act(5, Some(&g), Some(&b), Some(&s), shift, 1e-5, NormAct::Gelu);
         let (want, one) = (run(Some(&t))?, run(None)?);
         for threads in [1, 4] {
-            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(
-                || -> Result<()> {
-                    let _guard = no_grad();
-                    same(&run(Some(&t))?, &want)?;
-                    same(&run(None)?, &one)
-                },
-            )?;
+            with_threads_no_grad(threads, || -> Result<()> {
+                assert_tensor_bits_eq(&run(Some(&t))?, &want, "shift");
+                assert_tensor_bits_eq(&run(None)?, &one, "no shift");
+                Ok(())
+            })?;
         }
         Ok(())
     }

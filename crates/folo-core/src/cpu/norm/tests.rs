@@ -1,4 +1,5 @@
 use super::*;
+use crate::cpu::test_support::{assert_close_max, wave};
 
 fn ref_norm(
     x: &[f32],
@@ -16,14 +17,8 @@ fn ref_norm(
             1.0 / (row.iter().map(|&v| (v as f64 - m).powi(2)).sum::<f64>() / d as f64 + eps as f64).sqrt();
         (mean[o], rstd[o]) = (m as f32, r as f32);
         for j in 0..d {
-            let mut val = (row[j] as f64 - m) * r;
-            if let Some(w) = w {
-                val *= w[j] as f64;
-            }
-            if let Some(b) = b {
-                val += b[j] as f64;
-            }
-            y[o * d + j] = val as f32;
+            y[o * d + j] = ((row[j] as f64 - m) * r * w.map_or(1.0, |w| w[j] as f64)
+                + b.map_or(0.0, |b| b[j] as f64)) as f32;
         }
     }
     (y, mean, rstd)
@@ -56,26 +51,19 @@ fn ref_norm_bwd(
     (rdx, rdw.into_iter().map(|v| v as f32).collect(), rdb.into_iter().map(|v| v as f32).collect())
 }
 
-fn assert_close(a: &[f32], b: &[f32], tol: f32, ctx: &str) {
-    assert_eq!(a.len(), b.len(), "{ctx}: len mismatch");
-    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
-        assert!((x - y).abs() <= tol * y.abs().max(1.0), "{ctx}[{i}]: got {x} vs {y}");
-    }
-}
-
 fn assert_opt(got: Option<Vec<f32>>, want: &[f32], expect: bool, ctx: &str) {
     assert_eq!(got.is_some(), expect, "{ctx}");
     if let Some(v) = got {
-        assert_close(&v, want, 2e-4, ctx);
+        assert_close_max(&v, want, 2e-4, ctx);
     }
 }
 
 fn make_inputs(outer: usize, d: usize, (fx, fg, fw, fb): (f32, f32, f32, f32)) -> [Vec<f32>; 4] {
     [
         (0..outer * d).map(|i| ((i as f32) * fx).sin() * 2.5 + 0.7).collect(),
-        (0..outer * d).map(|i| ((i as f32) * fg).cos() * 1.5).collect(),
+        wave(outer * d, fg, 1.5, true),
         (0..d).map(|j| 0.5 + ((j as f32) * fw).sin() * 0.4).collect(),
-        (0..d).map(|j| ((j as f32) * fb).cos() * 0.3).collect(),
+        wave(d, fb, 0.3, true),
     ]
 }
 
@@ -89,13 +77,13 @@ fn layer_norm_and_rms_norm_match_f64_reference() {
             let ((y, mean, rstd), (ry, rm, rr)) =
                 (layer_norm(&x, wo, bo, outer, d, eps), ref_norm(&x, wo, bo, (outer, d), eps, true));
             for (a, b, t) in [(&y, &ry, "ln fwd"), (&mean, &rm, "ln mean"), (&rstd, &rr, "ln rstd")] {
-                assert_close(a, b, 1e-4, t);
+                assert_close_max(a, b, 1e-4, t);
             }
             let ((dx, dw, db), (rdx, rdw, rdb)) = (
                 layer_norm_backward(&x, &g, wo, &mean, &rstd, outer, d, use_w, use_b),
                 ref_norm_bwd(&x, &g, wo, &rm, &rr, (outer, d), true),
             );
-            assert_close(&dx, &rdx, 2e-4, "ln dx");
+            assert_close_max(&dx, &rdx, 2e-4, "ln dx");
             assert_opt(dw, &rdw, use_w, "ln dw");
             assert_opt(db, &rdb, use_b, "ln db");
         }
@@ -103,18 +91,19 @@ fn layer_norm_and_rms_norm_match_f64_reference() {
             let wo = use_w.then_some(w.as_slice());
             let ((y, rstd), (ry, _, rr)) =
                 (rms_norm(&x, wo, outer, d, eps), ref_norm(&x, wo, None, (outer, d), eps, false));
-            for (a, b, t) in [(&y, &ry, "rms fwd"), (&rstd, &rr, "rms rstd")] {
-                assert_close(a, b, 1e-4, t);
-            }
+            assert_close_max(&y, &ry, 1e-4, "rms fwd");
+            assert_close_max(&rstd, &rr, 1e-4, "rms rstd");
             let ((dx, dw), (rdx, rdw, _)) = (
                 rms_norm_backward(&x, &g, wo, &rstd, outer, d, use_w),
                 ref_norm_bwd(&x, &g, wo, &[], &rr, (outer, d), false),
             );
-            assert_close(&dx, &rdx, 2e-4, "rms dx");
+            assert_close_max(&dx, &rdx, 2e-4, "rms dx");
             assert_opt(dw, &rdw, use_w, "rms dw");
         }
     }
 }
+
+type BwdTriple = (Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>);
 
 fn scalar_norm_bwd<const LN: bool>(
     x: &[f32],
@@ -124,7 +113,7 @@ fn scalar_norm_bwd<const LN: bool>(
     rstd: &[f32],
     (outer, d): (usize, usize),
     (need_w, need_b): (bool, bool),
-) -> (Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>) {
+) -> BwdTriple {
     let (mut dx, mut dw, mut db) =
         (vec![0.0f32; outer * d], need_w.then(|| vec![0.0f32; d]), (LN && need_b).then(|| vec![0.0f32; d]));
     for o in 0..outer {
@@ -142,17 +131,15 @@ fn scalar_norm_bwd<const LN: bool>(
     (dx, dw, db)
 }
 
-type BwdTriple = (Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>);
-
 fn check_bwd(got: BwdTriple, sc: BwdTriple, r: (&[f32], &[f32], &[f32]), (nw, nb): (bool, bool), tag: &str) {
-    assert_close(&got.0, &sc.0, 1e-5, tag);
+    assert_close_max(&got.0, &sc.0, 1e-5, tag);
     if let (Some(a), Some(b)) = (&got.1, &sc.1) {
-        assert_close(a, b, 1e-5, tag);
+        assert_close_max(a, b, 1e-5, tag);
     }
     if let (Some(a), Some(b)) = (&got.2, &sc.2) {
-        assert_close(a, b, 1e-5, tag);
+        assert_close_max(a, b, 1e-5, tag);
     }
-    assert_close(&got.0, r.0, 2e-4, tag);
+    assert_close_max(&got.0, r.0, 2e-4, tag);
     assert_opt(got.1, r.1, nw, tag);
     if !r.2.is_empty() {
         assert_opt(got.2, r.2, nb, tag);
@@ -162,10 +149,9 @@ fn check_bwd(got: BwdTriple, sc: BwdTriple, r: (&[f32], &[f32], &[f32]), (nw, nb
 #[test]
 fn norm_backward_all_param_combos_tails_and_grad_check() {
     use crate::{Tensor, rng::Rng};
-
     let ov = [f32::from_bits(0x7199_e7b6), f32::from_bits(0x7126_236b), f32::from_bits(0x6b8b_0a7b)];
     assert_eq!(rms_norm(&ov, None, 1, 3, 0.0).1[0].to_bits(), 0x0da2_4270, "rms_rstd_f64 bit-exact parity");
-    for &d in &[1usize, 7, 8, 9, 15, 16, 17, 32, 33] {
+    for d in [1usize, 7, 8, 9, 15, 16, 17, 32, 33] {
         let (outer, [x, g, w, b]) = (3usize, make_inputs(3, d, (0.31, 0.19, 0.13, 0.09)));
         let ((_, mean, rln), (_, rrms)) =
             (layer_norm(&x, Some(&w), Some(&b), outer, d, 1e-5), rms_norm(&x, Some(&w), outer, d, 1e-5));
@@ -177,18 +163,27 @@ fn norm_backward_all_param_combos_tails_and_grad_check() {
             );
             for nw in [false, true] {
                 for nb in [false, true] {
-                    let got = layer_norm_backward(&x, &g, wo, &mean, &rln, outer, d, nw, nb);
-                    let sc = scalar_norm_bwd::<true>(&x, &g, wo, &mean, &rln, (outer, d), (nw, nb));
-                    check_bwd(got, sc, (&r_ln.0, &r_ln.1, &r_ln.2), (nw, nb), "ln");
+                    check_bwd(
+                        layer_norm_backward(&x, &g, wo, &mean, &rln, outer, d, nw, nb),
+                        scalar_norm_bwd::<true>(&x, &g, wo, &mean, &rln, (outer, d), (nw, nb)),
+                        (&r_ln.0, &r_ln.1, &r_ln.2),
+                        (nw, nb),
+                        "ln",
+                    );
                 }
                 let (dx, dw) = rms_norm_backward(&x, &g, wo, &rrms, outer, d, nw);
-                let sc = scalar_norm_bwd::<false>(&x, &g, wo, &[], &rrms, (outer, d), (nw, false));
-                check_bwd((dx, dw, None), sc, (&r_rms.0, &r_rms.1, &[]), (nw, false), "rms");
+                check_bwd(
+                    (dx, dw, None),
+                    scalar_norm_bwd::<false>(&x, &g, wo, &[], &rrms, (outer, d), (nw, false)),
+                    (&r_rms.0, &r_rms.1, &[]),
+                    (nw, false),
+                    "rms",
+                );
             }
         }
     }
     let mut rng = Rng::seed(404);
-    for &d in &[23usize, 32] {
+    for d in [23usize, 32] {
         let [x, w, b] = [
             Tensor::randn([3, d], 0.0, 1.0, &mut rng).requires_grad_(),
             Tensor::randn([d], 1.0, 0.2, &mut rng).requires_grad_(),
@@ -203,12 +198,12 @@ fn norm_backward_all_param_combos_tails_and_grad_check() {
         crate::testing::grad_check(|v| v[0].rms_norm(Some(&v[1]), 1e-5), &[x.clone(), w]).unwrap();
         crate::testing::grad_check(|v| v[0].rms_norm(None, 1e-5), &[x]).unwrap();
     }
-    // Gradual-underflow signed-zero preservation: 16-lane reduction must seed from +0.0.
-    let (x, eps) = (vec![0.25f32; 17], 0.9375f32);
-    let mut g = vec![-f32::from_bits(1); 17];
+    let (x, eps, mut g) = (vec![0.25f32; 17], 0.9375f32, vec![-f32::from_bits(1); 17]);
     g[16] = -0.0;
     let (_, rrms) = rms_norm(&x, None, 1, 17, eps);
     let (dx, _) = rms_norm_backward(&x, &g, None, &rrms, 1, 17, false);
-    let (sc_dx, _, _) = scalar_norm_bwd::<false>(&x, &g, None, &[], &rrms, (1, 17), (false, false));
-    assert_eq!(dx[16].to_bits(), sc_dx[16].to_bits());
+    assert_eq!(
+        dx[16].to_bits(),
+        scalar_norm_bwd::<false>(&x, &g, None, &[], &rrms, (1, 17), (false, false)).0[16].to_bits()
+    );
 }

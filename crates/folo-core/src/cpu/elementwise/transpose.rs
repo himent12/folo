@@ -776,94 +776,62 @@ pub(crate) fn copy_strided_f32(src: &[f32], layout: &Layout) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::super::copy_strided;
-    use super::super::tests::assert_bits_eq;
     use super::*;
     use crate::Tensor;
+    use crate::cpu::test_support::{assert_bits_eq, lay, to_f32};
 
     fn pattern(n: usize) -> Vec<f32> {
         (0..n).map(|i| ((i as u32).wrapping_mul(2654435761) >> 8) as f32 * 0.001 - 500.0).collect()
     }
 
+    fn check_transpose_2d(src: &[f32], srs: usize, drs: usize, rows: usize, cols: usize, fill: f32) {
+        let mut dst = vec![fill; cols * drs];
+        transpose_f32_2d(src, srs, &mut dst, drs, rows, cols);
+        for j in 0..cols {
+            for i in 0..rows {
+                assert_eq!(
+                    dst[j * drs + i].to_bits(),
+                    src[i * srs + j].to_bits(),
+                    "({rows}x{cols}) ({i},{j})"
+                );
+            }
+        }
+    }
+
     #[test]
     fn transpose_2d_c3_c4_and_tall_parallel_bit_exact() {
-        for &(r, c) in &[
-            (3, 1),
-            (3, 7),
-            (3, 8),
-            (3, 33),
-            (3, 64 * 64),
-            (1, 3),
-            (7, 3),
-            (8, 3),
-            (33, 3),
-            (256 * 256, 3),
-            (4, 9),
-            (4, 64 * 64),
-            (9, 4),
-            (256 * 256, 4),
-            (16, 4096),
-            (4096, 16),
-            (48, 2048),
-            (2048, 48),
-            (13, 37),
-            (129, 257),
-            (512, 512),
-        ] {
-            let src = pattern(r * c);
-            let mut got = vec![f32::NAN; r * c];
-            transpose_f32_2d(&src, c, &mut got, r, r, c);
-            for i in 0..r {
-                for j in 0..c {
-                    assert_eq!(got[j * r + i].to_bits(), src[i * c + j].to_bits(), "({r}x{c}) ({i},{j})");
-                }
-            }
+        #[rustfmt::skip]
+        let shapes = [
+            (3, 1), (3, 7), (3, 8), (3, 33), (3, 64 * 64), (1, 3), (7, 3), (8, 3), (33, 3), (256 * 256, 3),
+            (4, 9), (4, 64 * 64), (9, 4), (256 * 256, 4), (16, 4096), (4096, 16), (48, 2048), (2048, 48),
+            (13, 37), (129, 257), (512, 512),
+        ];
+        for (r, c) in shapes {
+            check_transpose_2d(&pattern(r * c), c, r, r, c, f32::NAN);
         }
     }
 
     #[test]
     fn transpose_2d_strided_c4_bit_exact() {
-        let (src_rs, src_rows) = (11, 29);
-        let src = pattern(src_rows * src_rs);
-        let mut got = vec![f32::NAN; 4 * 35];
-        transpose_f32_2d(&src[2..], src_rs, &mut got, 35, src_rows, 4);
-        for j in 0..4 {
-            for i in 0..src_rows {
-                assert_eq!(got[j * 35 + i].to_bits(), src[2 + i * src_rs + j].to_bits());
-            }
-        }
-        let (dst_rs, src_cols) = (7, 27);
-        let src2 = pattern(4 * 40);
-        let mut got2 = vec![f32::NAN; src_cols * dst_rs];
-        transpose_f32_2d(&src2[3..], 40, &mut got2, dst_rs, 4, src_cols);
-        for j in 0..src_cols {
-            for i in 0..4 {
-                assert_eq!(got2[j * dst_rs + i].to_bits(), src2[3 + i * 40 + j].to_bits());
-            }
-        }
+        check_transpose_2d(&pattern(29 * 11)[2..], 11, 35, 29, 4, f32::NAN);
+        check_transpose_2d(&pattern(4 * 40)[3..], 40, 7, 4, 27, f32::NAN);
     }
 
     #[test]
     fn nchw_nhwc_and_4d_block_transposes_bit_exact() {
+        #[rustfmt::skip]
         let cases: &[(&[usize], &[usize])] = &[
-            (&[1, 3, 128, 128], &[0, 2, 3, 1]),
-            (&[1, 128, 128, 3], &[0, 3, 1, 2]),
-            (&[2, 4, 65, 63], &[0, 2, 3, 1]),
-            (&[2, 65, 63, 4], &[0, 3, 1, 2]),
-            (&[1, 16, 80, 80], &[0, 2, 3, 1]),
-            (&[1, 80, 80, 16], &[0, 3, 1, 2]),
-            (&[4, 32, 32, 32], &[0, 2, 3, 1]),
-            (&[1, 128, 8, 64], &[0, 2, 1, 3]),
-            (&[1, 8, 128, 64], &[0, 2, 1, 3]),
-            (&[2, 65, 12, 32], &[0, 2, 1, 3]),
-            (&[5, 17, 7, 13], &[0, 2, 1, 3]),
-            (&[1, 512, 4, 64], &[0, 2, 1, 3]),
-            (&[1, 4, 512, 64], &[0, 2, 1, 3]),
-            (&[2, 32, 64, 64], &[0, 2, 1, 3]),
+            (&[1, 3, 128, 128], &[0, 2, 3, 1]), (&[1, 128, 128, 3], &[0, 3, 1, 2]),
+            (&[2, 4, 65, 63], &[0, 2, 3, 1]), (&[2, 65, 63, 4], &[0, 3, 1, 2]),
+            (&[1, 16, 80, 80], &[0, 2, 3, 1]), (&[1, 80, 80, 16], &[0, 3, 1, 2]),
+            (&[4, 32, 32, 32], &[0, 2, 3, 1]), (&[1, 128, 8, 64], &[0, 2, 1, 3]),
+            (&[1, 8, 128, 64], &[0, 2, 1, 3]), (&[2, 65, 12, 32], &[0, 2, 1, 3]),
+            (&[5, 17, 7, 13], &[0, 2, 1, 3]), (&[1, 512, 4, 64], &[0, 2, 1, 3]),
+            (&[1, 4, 512, 64], &[0, 2, 1, 3]), (&[2, 32, 64, 64], &[0, 2, 1, 3]),
             (&[1, 64, 32, 19], &[0, 2, 1, 3]),
         ];
         for &(shape, perm) in cases {
-            let src = pattern(shape.iter().product());
-            let layout = Layout::contiguous(shape).permute(perm);
+            let (src, layout) = (pattern(shape.iter().product()), Layout::contiguous(shape).permute(perm));
             assert_bits_eq(
                 &copy_strided_f32(&src, &layout),
                 &copy_strided(&src, &layout),
@@ -877,46 +845,28 @@ mod tests {
                 .block_transpose_plane()
                 .is_some()
         );
-        assert_eq!(
-            view.contiguous().unwrap().to_vec::<f32>().unwrap(),
-            copy_strided(&x.to_vec::<f32>().unwrap(), view.layout())
-        );
+        assert_eq!(to_f32(&view.contiguous().unwrap()), copy_strided(&to_f32(&x), view.layout()));
 
-        for (rows, cols, sp, dp) in [
-            (1, 1, 0, 0),
-            (7, 9, 0, 0),
-            (8, 8, 0, 0),
-            (13, 29, 3, 5),
-            (32, 32, 0, 0),
-            (37, 41, 7, 2),
-            (73, 19, 1, 4),
-            (257, 193, 5, 3),
-        ] {
+        #[rustfmt::skip]
+        let t2d = [(1, 1, 0, 0), (7, 9, 0, 0), (8, 8, 0, 0), (13, 29, 3, 5), (32, 32, 0, 0), (37, 41, 7, 2), (73, 19, 1, 4), (257, 193, 5, 3)];
+        for (rows, cols, sp, dp) in t2d {
             let (srs, drs) = (cols + sp, rows + dp);
             let mut src: Vec<f32> = (0..rows * srs).map(|i| (i as f32) * 0.5 - 10.0).collect();
             if src.len() > 3 {
                 (src[0], src[1], src[2]) = (-0.0, f32::from_bits(0x7fc0_1234), f32::NEG_INFINITY);
             }
-            let mut dst = vec![-999.0f32; cols * drs];
-            transpose_f32_2d(&src, srs, &mut dst, drs, rows, cols);
-            for j in 0..cols {
-                for i in 0..rows {
-                    assert_eq!(dst[j * drs + i].to_bits(), src[i * srs + j].to_bits());
-                }
-            }
+            check_transpose_2d(&src, srs, drs, rows, cols, -999.0);
         }
-        for (dims, strides, off, blen) in [
-            (&[5, 37, 29][..], &[37 * 29, 1, 37][..], 0, 5 * 37 * 29),
-            (&[193, 211], &[1, 193], 7, 193 * 211 + 10),
-            (&[2, 181, 191], &[181 * 191, 1, 181], 0, 2 * 181 * 191),
-            (&[6, 73, 83], &[73 * 83, 1, 73], 0, 6 * 73 * 83),
+        #[rustfmt::skip]
+        let strided_cases: &[(&[usize], &[usize], usize, usize)] = &[
+            (&[5, 37, 29], &[37 * 29, 1, 37], 0, 5 * 37 * 29), (&[193, 211], &[1, 193], 7, 193 * 211 + 10),
+            (&[2, 181, 191], &[181 * 191, 1, 181], 0, 2 * 181 * 191), (&[6, 73, 83], &[73 * 83, 1, 73], 0, 6 * 73 * 83),
             (&[2, 17, 13, 19], &[19 * 17 * 13, 13, 1, 17 * 13], 0, 2 * 19 * 17 * 13),
             (&[2, 19, 17, 13], &[17 * 13 * 19, 1, 13 * 19, 19], 0, 2 * 17 * 13 * 19),
-            (&[15, 11], &[1, 3], 2, 15 + 10 * 3 + 4),
-            (&[4, 17], &[1, 0], 1, 10),
-            (&[0, 12], &[12, 1], 5, 0),
-        ] {
-            let l = Layout::new(crate::Shape::new(dims), strides.into(), off);
+            (&[15, 11], &[1, 3], 2, 15 + 10 * 3 + 4), (&[4, 17], &[1, 0], 1, 10), (&[0, 12], &[12, 1], 5, 0),
+        ];
+        for &(dims, strides, off, blen) in strided_cases {
+            let l = lay(dims, strides, off);
             let mut src: Vec<f32> = (0..blen).map(|i| (i as f32) * 0.25 - 3.0).collect();
             if blen > 2 {
                 (src[0], src[1]) = (-0.0, f32::from_bits(0x7fc0_beef));

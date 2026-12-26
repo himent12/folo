@@ -257,14 +257,15 @@ pub fn try_project_upcat2x_silu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::test_support::{assert_bits_eq, assert_tensor_bits_eq, to_f32};
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::cpu::test_support::{tensor_bits, with_threads_no_grad};
     use crate::{Conv2dParams, no_grad, rng::Rng};
 
     #[test]
     fn projection_views_share_one_read_and_decline_a_busy_storage() -> Result<()> {
         let x = Tensor::from_vec(vec![1., 2., 3., 4., 5., 6.], [3, 2])?;
-        let a = x.narrow(1, 0, 1)?;
-        let b = x.narrow(1, 1, 1)?;
-        let bias = Tensor::zeros([3]);
+        let (a, b, bias) = (x.narrow(1, 0, 1)?, x.narrow(1, 1, 1)?, Tensor::zeros([3]));
         let read = || projection_inputs([&a, &bias, &b]);
         let [left, _, right] = read()?.unwrap();
         {
@@ -272,8 +273,7 @@ mod tests {
             assert!(read()?.is_none());
         }
         x.fill_assign(0.)?;
-        assert_eq!(*left, [1., 3., 5.]);
-        assert_eq!(*right, [2., 4., 6.]);
+        assert_eq!((&*left, &*right), (&[1., 3., 5.][..], &[2., 4., 6.][..]));
         Ok(())
     }
 
@@ -281,36 +281,31 @@ mod tests {
     #[test]
     fn three_k_blocks_preserve_the_two_internal_boundaries() -> Result<()> {
         let mut rng = Rng::seed(7113);
-        let pools = [1, 4].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
         for (lo, extra, out) in [(384, 0, 256), (256, 64, 128)] {
             let low = Tensor::randn([1, lo, 12, 8], 0., 0.35, &mut rng).transpose(2, 3)?;
             let fine = Tensor::randn([1, 256 + extra, 16, 24], 0., 0.45, &mut rng);
             let skip = fine.narrow(1, 0, 256)?;
             let detail = (extra > 0).then(|| fine.narrow(1, 256, extra)).transpose()?;
-            let wt = Tensor::randn([out, lo + 256 + extra, 1, 1], 0., 0.15, &mut rng);
-            let b = Tensor::randn([out], 0., 0.35, &mut rng);
+            let (wt, b) = (
+                Tensor::randn([out, lo + 256 + extra, 1, 1], 0., 0.15, &mut rng),
+                Tensor::randn([out], 0., 0.35, &mut rng),
+            );
             let op = || try_project_upcat2x_silu(&low, &skip, detail.as_ref(), &wt, &b);
             assert!(op()?.is_none());
             let _guard = no_grad();
             let up = low.upsample_nearest2d(2)?;
             let parts = [&up, &skip, detail.as_ref().unwrap_or(&skip)];
-            let expected = Tensor::conv2d_act_cat(
+            let expected = to_f32(&Tensor::conv2d_act_cat(
                 &parts[..2 + usize::from(extra > 0)],
                 &wt,
                 Some(&b),
                 &Conv2dParams::default(),
                 Some(UnaryOp::Silu),
-            )?
-            .to_vec::<f32>()?;
-            for pool in &pools {
-                let actual = pool.install(|| {
-                    let _guard = no_grad();
-                    op().unwrap().unwrap()
-                });
+            )?);
+            for threads in [1, 4] {
+                let actual = with_threads_no_grad(threads, || op().unwrap().unwrap());
                 assert_eq!(actual.dims(), &[1, out, 16, 24]);
-                assert!(
-                    actual.to_vec::<f32>()?.iter().zip(&expected).all(|(x, y)| x.to_bits() == y.to_bits())
-                );
+                assert_bits_eq(&to_f32(&actual), &expected, "three_k_blocks");
             }
             assert!(try_project_upcat2x_silu(&low, &skip, Some(&skip), &wt, &b)?.is_none());
             assert!(
@@ -323,7 +318,6 @@ mod tests {
 
     #[test]
     fn large_pools_keep_small_parallel_projections_in_one_gemm() {
-        // (output channels, fine-map stride, prefix channels, total channels)
         for (out, stride, lo, cin) in [(128, 16, 256, 384), (64, 8, 128, 256)] {
             let sites = |w: usize, h: usize| (w / stride) * (h / stride);
             assert!(worth_splitting(out, sites(320, 320), lo, cin, 8));
@@ -336,16 +330,14 @@ mod tests {
 
     #[test]
     fn both_prefix_positions_are_bit_exact_including_row_tails_and_strides() -> Result<()> {
-        let _guard = no_grad();
-        let mut rng = Rng::seed(2316);
-        #[cfg(not(target_arch = "wasm32"))]
-        let pools = [1, 4].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
+        let (_guard, mut rng) = (no_grad(), Rng::seed(2316));
         for (lo, hi, out) in [(128, 128, 64), (256, 128, 128), (13, 18, 7), (24, 17, 11)] {
-            // Both projections in each detector case exceed the parallel work threshold.
             let coarse = Tensor::randn([1, lo, 12, 16], 0., 0.45, &mut rng).transpose(2, 3)?;
             let fine = Tensor::randn([1, hi, 32, 24], 0., 0.45, &mut rng);
-            let weight = Tensor::randn([out, lo + hi, 1, 1], 0., 0.15, &mut rng);
-            let bias = Tensor::randn([out], 0., 0.25, &mut rng);
+            let (weight, bias) = (
+                Tensor::randn([out, lo + hi, 1, 1], 0., 0.15, &mut rng),
+                Tensor::randn([out], 0., 0.25, &mut rng),
+            );
             for act in [None, Some(UnaryOp::Silu), Some(UnaryOp::Sigmoid)] {
                 let up = coarse.upsample_nearest2d(2)?;
                 let reference = Tensor::conv2d_act_cat(
@@ -356,17 +348,14 @@ mod tests {
                     act,
                 )?;
                 let check = || -> Result<()> {
-                    // Gradient mode is thread-local, including on pool workers.
                     let _guard = no_grad();
                     let got = try_project_upcat2x(&coarse, &fine, &weight, &bias, act)?.unwrap();
-                    assert_eq!(got.dims(), reference.dims());
-                    let bits = |x: &Tensor| x.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits);
-                    assert!(bits(&got).eq(bits(&reference)), "{lo}+{hi} → {out}, {act:?}");
+                    assert_tensor_bits_eq(&got, &reference, &format!("{lo}+{hi} -> {out}, {act:?}"));
                     Ok(())
                 };
                 #[cfg(not(target_arch = "wasm32"))]
-                for pool in &pools {
-                    pool.install(check)?;
+                for threads in [1, 4] {
+                    with_threads_no_grad(threads, check)?;
                 }
                 #[cfg(target_arch = "wasm32")]
                 check()?;
@@ -377,25 +366,40 @@ mod tests {
 
     #[test]
     fn unsupported_shapes_and_gradients_stay_on_the_original_path() -> Result<()> {
-        let low = Tensor::zeros([1, 16, 8, 8]).requires_grad_();
-        let skip = Tensor::zeros([1, 8, 16, 16]);
-        let w = Tensor::zeros([7, 24, 1, 1]);
-        let b = Tensor::zeros([7]);
+        let (low, skip) = (Tensor::zeros([1, 16, 8, 8]).requires_grad_(), Tensor::zeros([1, 8, 16, 16]));
+        let (w, b) = (Tensor::zeros([7, 24, 1, 1]), Tensor::zeros([7]));
         assert!(try_project_upcat2x(&low, &skip, &w, &b, None)?.is_none());
         let _guard = no_grad();
         assert!(try_project_upcat2x(&low, &skip, &w, &b, None)?.is_some());
-        let wide = Tensor::zeros([17, 24, 1, 1]);
-        assert!(try_project_upcat2x(&low, &skip, &wide, &Tensor::zeros([17]), None)?.is_none());
-        let large = Tensor::zeros([1, 250, 16, 16]);
-        let crossing = Tensor::zeros([7, 266, 1, 1]);
-        assert!(try_project_upcat2x(&low, &large, &crossing, &b, None)?.is_none());
+        assert!(
+            try_project_upcat2x(&low, &skip, &Tensor::zeros([17, 24, 1, 1]), &Tensor::zeros([17]), None)?
+                .is_none()
+        );
+        assert!(
+            try_project_upcat2x(
+                &low,
+                &Tensor::zeros([1, 250, 16, 16]),
+                &Tensor::zeros([7, 266, 1, 1]),
+                &b,
+                None
+            )?
+            .is_none()
+        );
         assert!(try_project_upcat2x(&low, &low, &w, &b, None)?.is_none());
-        let batch2 = low.broadcast_to([2, 16, 8, 8])?;
-        let skip2 = skip.broadcast_to([2, 8, 16, 16])?;
-        assert!(try_project_upcat2x(&batch2, &skip2, &w, &b, None)?.is_none());
-        let odd = Tensor::zeros([1, 16, 9, 9]);
-        let skip_odd = Tensor::zeros([1, 8, 18, 18]);
-        assert!(try_project_upcat2x(&odd, &skip_odd, &w, &b, None)?.is_none());
+        assert!(
+            try_project_upcat2x(
+                &low.broadcast_to([2, 16, 8, 8])?,
+                &skip.broadcast_to([2, 8, 16, 16])?,
+                &w,
+                &b,
+                None
+            )?
+            .is_none()
+        );
+        assert!(
+            try_project_upcat2x(&Tensor::zeros([1, 16, 9, 9]), &Tensor::zeros([1, 8, 18, 18]), &w, &b, None)?
+                .is_none()
+        );
         assert!(try_project_upcat2x(&low, &skip, &w, &b.to_dtype(DType::F16)?, None)?.is_none());
         Ok(())
     }
@@ -404,32 +408,27 @@ mod tests {
     #[test]
     fn pyramid_is_bitwise_deterministic_across_1_4_8_28_threads() -> Result<()> {
         let mut rng = Rng::seed(8811);
-        let pools = [1, 4, 8, 28].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
-        // P4 (384+256 -> 256 at 20x20 -> 40x40) and P3 (256+256+64 -> 128 at 40x40 -> 80x80) both pass
-        // `worth_splitting` on 1, 4, 8, and 28 threads.
         for (lo, extra, out, h, w) in [(384usize, 0usize, 256usize, 20usize, 20usize), (256, 64, 128, 40, 40)]
         {
             let coarse = Tensor::randn([1, lo, h, w], 0., 0.35, &mut rng);
             let fine = Tensor::randn([1, 256, 2 * h, 2 * w], 0., 0.45, &mut rng);
             let detail = (extra > 0).then(|| Tensor::randn([1, extra, 2 * h, 2 * w], 0., 0.3, &mut rng));
-            let wt = Tensor::randn([out, lo + 256 + extra, 1, 1], 0., 0.1, &mut rng);
-            let b = Tensor::randn([out], 0., 0.25, &mut rng);
-            let run = |pool: &rayon::ThreadPool| -> Vec<u32> {
-                pool.install(|| {
-                    let _g = no_grad();
-                    try_project_upcat2x_silu(&coarse, &fine, detail.as_ref(), &wt, &b)
-                        .unwrap()
-                        .expect("eligible on all thread counts")
-                        .to_vec::<f32>()
-                        .unwrap()
-                        .into_iter()
-                        .map(f32::to_bits)
-                        .collect()
+            let (wt, b) = (
+                Tensor::randn([out, lo + 256 + extra, 1, 1], 0., 0.1, &mut rng),
+                Tensor::randn([out], 0., 0.25, &mut rng),
+            );
+            let run = |threads| {
+                with_threads_no_grad(threads, || {
+                    tensor_bits(
+                        &try_project_upcat2x_silu(&coarse, &fine, detail.as_ref(), &wt, &b)
+                            .unwrap()
+                            .expect("eligible"),
+                    )
                 })
             };
-            let want = run(&pools[0]);
-            for (idx, pool) in pools.iter().enumerate().skip(1) {
-                assert_eq!(run(pool), want, "lo={lo} extra={extra} pool={idx}");
+            let want = run(1);
+            for threads in [4, 8, 28] {
+                assert_eq!(run(threads), want, "lo={lo} extra={extra} threads={threads}");
             }
         }
         Ok(())
@@ -439,25 +438,21 @@ mod tests {
     fn upsample_add2x_matches_scalar_bitwise_across_widths_and_threads() {
         let mut rng = Rng::seed(9911);
         for &(rows, w) in &[(3usize, 1usize), (7, 7), (16, 8), (19, 13), (32, 20), (512, 20)] {
-            let prefix: Vec<f32> = (0..rows * w).map(|_| rng.normal()).collect();
-            let init: Vec<f32> = (0..rows * 4 * w).map(|_| rng.normal()).collect();
+            let (prefix, init): (Vec<f32>, Vec<f32>) = (
+                (0..rows * w).map(|_| rng.normal()).collect(),
+                (0..rows * 4 * w).map(|_| rng.normal()).collect(),
+            );
             let mut want = init.clone();
             for (src, pair) in prefix.chunks_exact(w).zip(want.chunks_exact_mut(4 * w)) {
                 let (a, b) = pair.split_at_mut(2 * w);
                 for ((&v, l), r) in src.iter().zip(a.as_chunks_mut::<2>().0).zip(b.as_chunks_mut::<2>().0) {
-                    l[0] += v;
-                    l[1] += v;
-                    r[0] += v;
-                    r[1] += v;
+                    (l[0], l[1], r[0], r[1]) = (l[0] + v, l[1] + v, r[0] + v, r[1] + v);
                 }
             }
-            for &par in &[false, true] {
+            for par in [false, true] {
                 let mut got = init.clone();
                 upsample_add2x(&prefix, &mut got, w, par);
-                assert!(
-                    got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()),
-                    "rows={rows} w={w} par={par}"
-                );
+                assert_bits_eq(&got, &want, &format!("rows={rows} w={w} par={par}"));
             }
         }
     }

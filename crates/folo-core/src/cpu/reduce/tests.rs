@@ -1,8 +1,9 @@
 use super::*;
+use crate::cpu::test_support::{assert_bits_eq, wave};
 
 #[test]
 fn minmax_sum_var_and_arg_avx2_match_scalar_and_reference() {
-    let mut xs: Vec<f32> = (0..1037).map(|i| ((i as f32) * 0.37).sin() * 100.0).collect();
+    let mut xs = wave(1037, 0.37, 100.0, false);
     let zeros: Vec<f32> = (0..37).map(|i| if i % 2 == 0 { -0.0 } else { 0.0 }).collect();
     let zeros_pos: Vec<f32> = (0..37).map(|i| if i % 2 == 0 { 0.0 } else { -0.0 }).collect();
     for op in [ReduceOp::Max, ReduceOp::Min] {
@@ -19,7 +20,7 @@ fn minmax_sum_var_and_arg_avx2_match_scalar_and_reference() {
         }
     }
     let (outer, d, inner) = (2, 7, 29);
-    let mut grid: Vec<f32> = (0..outer * d * inner).map(|i| ((i as f32) * 0.23).cos() * 5.0).collect();
+    let mut grid = wave(outer * d * inner, 0.23, 5.0, true);
     (grid[inner + 3], grid[3 * inner + 17], grid[4 * inner + 17]) = (f32::from_bits(0x7fc0_1234), -0.0, 0.0);
     for op in [ReduceOp::Max, ReduceOp::Min] {
         let got = reduce_f32(op, &grid, (outer, d, inner));
@@ -36,43 +37,21 @@ fn minmax_sum_var_and_arg_avx2_match_scalar_and_reference() {
     // Sum + col_sum bitwise parity.
     let ref_sum16 = |x: &[f32]| -> f32 {
         let (mut acc, (chunks, rest)) = ([0f32; 16], x.as_chunks::<16>());
-        for c in chunks {
-            for i in 0..16 {
-                acc[i] += c[i];
-            }
-        }
-        for (i, &v) in rest.iter().enumerate() {
-            acc[i] += v;
-        }
+        chunks.iter().for_each(|c| (0..16).for_each(|i| acc[i] += c[i]));
+        rest.iter().enumerate().for_each(|(i, &v)| acc[i] += v);
         acc.into_iter().sum()
     };
     for len in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 255, 257, 1039] {
-        let s1: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.41).sin() * 17.5).collect();
+        let (s1, s2) = (wave(len, 0.41, 17.5, false), wave(len, 0.19, 3.25, true));
         assert_eq!(sum_slice(&s1).to_bits(), ref_sum16(&s1).to_bits());
-        let s2: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.19).cos() * 3.25).collect();
         let (mut got, mut want) = (s1.clone(), s1);
         col_sum_slice(&mut got, &s2);
         want.iter_mut().zip(&s2).for_each(|(a, &b)| *a += b);
-        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_bits_eq(&got, &want, "col_sum");
     }
+    #[rustfmt::skip]
     let mut special = vec![
-        -0.0f32,
-        0.0,
-        1.0,
-        -1.0,
-        f32::INFINITY,
-        2.0,
-        -0.0,
-        0.0,
-        3.0,
-        4.0,
-        5.0,
-        6.0,
-        7.0,
-        8.0,
-        9.0,
-        10.0,
-        11.0,
+        -0.0f32, 0.0, 1.0, -1.0, f32::INFINITY, 2.0, -0.0, 0.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0,
     ];
     assert_eq!(sum_slice(&special).to_bits(), ref_sum16(&special).to_bits());
     special[9] = f32::NAN;
@@ -123,21 +102,12 @@ fn minmax_sum_var_and_arg_avx2_match_scalar_and_reference() {
         }
         out
     };
-    for &(outer, d, inner) in &[
-        (0, 5, 3),
-        (2, 1, 7),
-        (3, 1, 1),
-        (4, 15, 1),
-        (4, 16, 1),
-        (4, 17, 1),
-        (4, 33, 1),
-        (64, 577, 1),
-        (1, 19, 17),
-        (1, 37, 256),
-        (1, 37, 257),
-        (1, 80, 600),
-        (3, 29, 275),
-    ] {
+    #[rustfmt::skip]
+    let arg_cases = [
+        (0, 5, 3), (2, 1, 7), (3, 1, 1), (4, 15, 1), (4, 16, 1), (4, 17, 1), (4, 33, 1), (64, 577, 1),
+        (1, 19, 17), (1, 37, 256), (1, 37, 257), (1, 80, 600), (3, 29, 275),
+    ];
+    for (outer, d, inner) in arg_cases {
         let mut x: Vec<f32> = (0..outer * d * inner).map(|i| (((i * 29) % 23) as f32) - 11.0).collect();
         if !x.is_empty() && d >= 16 {
             let last = x.len() - 1;
@@ -166,34 +136,31 @@ fn minmax_sum_var_and_arg_avx2_match_scalar_and_reference() {
 
 #[test]
 fn topk_bounded_k_matches_full_sort_with_nans_ties_and_signed_zeros() {
-    let ref_topk = |x: &[f32], rows: usize, d: usize, k: usize, largest: bool| {
+    let check_topk = |x: &[f32], rows: usize, d: usize, k: usize, largest: bool| {
         let key = |v: f32| if v == 0.0 { 0.0 } else { v };
         let cmp = |a: &(f32, usize), b: &(f32, usize)| {
             (if largest { key(b.0).total_cmp(&key(a.0)) } else { key(a.0).total_cmp(&key(b.0)) })
                 .then(a.1.cmp(&b.1))
         };
-        let (mut vals, mut idxs) = (Vec::with_capacity(rows * k), Vec::with_capacity(rows * k));
+        let (mut wv, mut wi) = (Vec::with_capacity(rows * k), Vec::with_capacity(rows * k));
         for r in 0..rows {
             let mut items: Vec<(f32, usize)> = x[r * d..(r + 1) * d].iter().copied().zip(0..).collect();
             items.sort_unstable_by(cmp);
             for &(v, i) in items.iter().take(k) {
-                vals.push(v);
-                idxs.push(i as i64);
+                wv.push(v);
+                wi.push(i as i64);
             }
         }
-        (vals, idxs)
+        let (gv, gi) = topk(x, rows, d, k, largest);
+        assert_eq!(gi, wi);
+        assert_bits_eq(&gv, &wv, "topk");
     };
     let (rows, d) = (6, 257);
     let mut x: Vec<f32> = (0..rows * d).map(|i| (((i * 37) % 19) as f32) - 9.0).collect();
+    #[rustfmt::skip]
     let specials = [
-        0.0,
-        -0.0,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::from_bits(0x7fc0_0001),
-        f32::from_bits(0x7fc0_0002),
-        f32::from_bits(0xffc0_0001),
-        f32::from_bits(0xffc0_0002),
+        0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(0x7fc0_0001),
+        f32::from_bits(0x7fc0_0002), f32::from_bits(0xffc0_0001), f32::from_bits(0xffc0_0002),
     ];
     for r in 0..rows {
         for (j, &s) in specials.iter().enumerate() {
@@ -202,14 +169,9 @@ fn topk_bounded_k_matches_full_sort_with_nans_ties_and_signed_zeros() {
     }
     for k in [0, 1, 2, 3, 10, 32, 100, d] {
         for largest in [true, false] {
-            let ((gv, gi), (wv, wi)) = (topk(&x, rows, d, k, largest), ref_topk(&x, rows, d, k, largest));
-            assert_eq!(gi, wi);
-            assert!(gv.iter().zip(&wv).all(|(a, b)| a.to_bits() == b.to_bits()));
+            check_topk(&x, rows, d, k, largest);
         }
     }
     assert_eq!(topk(&[], 0, 10, 3, true), (vec![], vec![]));
-    let px: Vec<f32> = (0..64 * 600).map(|i| ((i as f32) * 0.17).sin()).collect();
-    let ((gv, gi), (wv, wi)) = (topk(&px, 64, 600, 12, true), ref_topk(&px, 64, 600, 12, true));
-    assert_eq!(gi, wi);
-    assert!(gv.iter().zip(&wv).all(|(a, b)| a.to_bits() == b.to_bits()));
+    check_topk(&wave(64 * 600, 0.17, 1.0, false), 64, 600, 12, true);
 }

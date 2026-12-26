@@ -165,30 +165,24 @@ impl Tile<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::test_support::{assert_tensor_same, sparse_tensor, to_f32, with_threads_no_grad};
     use crate::{no_grad, rng::Rng};
 
     fn params(out_bnhd: bool) -> FlashAttnParams {
         FlashAttnParams { scale: -0.135, out_bnhd, save_lse: false, causal: false, past_len: 0 }
     }
 
-    fn same(a: &Tensor, b: &Tensor) -> Result<()> {
-        assert_eq!(a.dims(), b.dims());
-        for (i, (x, y)) in a.to_vec::<f32>()?.into_iter().zip(b.to_vec::<f32>()?).enumerate() {
-            assert!(x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()), "at {i}: {x:?} vs {y:?}");
-        }
-        Ok(())
-    }
-
     #[test]
     fn snapshots_release_shared_storage_and_keep_the_pre_update_values() -> Result<()> {
         let x = Tensor::arange(0., 24., 1.)?.reshape([3, 8])?;
-        let a = x.narrow(1, 2, 4)?.transpose(0, 1)?;
-        let b = x.narrow(0, 1, 1)?.broadcast_to([3, 8])?;
+        let (a, b) = (x.narrow(1, 2, 4)?.transpose(0, 1)?, x.narrow(0, 1, 1)?.broadcast_to([3, 8])?);
         let [flat, transposed, repeated] = snapshots_f32([&x, &a, &b], "attention")?;
         let _ng = no_grad();
         x.mul_scalar_assign(-1.)?;
-        assert_eq!(flat[23], 23.);
-        assert_eq!(&transposed[..], &[2., 10., 18., 3., 11., 19., 4., 12., 20., 5., 13., 21.]);
+        assert_eq!(
+            (flat[23], &transposed[..]),
+            (23., &[2., 10., 18., 3., 11., 19., 4., 12., 20., 5., 13., 21.][..])
+        );
         assert!(repeated.chunks(8).all(|row| row == &flat[8..16]));
         Ok(())
     }
@@ -205,11 +199,10 @@ mod tests {
             let call = || Tensor::flash_attn_with(&q, &k, &v, p.scale, false, 0, layout);
             let reference = call()?;
             for workers in [1, 4] {
-                let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
-                pool.install(|| -> Result<()> {
-                    let _guard = no_grad();
-                    same(&reference, &forward(inputs, p)?.unwrap())?;
-                    same(&reference, &call()?)
+                with_threads_no_grad(workers, || -> Result<()> {
+                    assert_tensor_same(&forward(inputs, p)?.unwrap(), &reference, "direct");
+                    assert_tensor_same(&call()?, &reference, "auto");
+                    Ok(())
                 })?;
             }
         }
@@ -224,13 +217,23 @@ mod tests {
             let [a, b] = [0, 1].map(|_| Tensor::randn([d], 1., 0.15, &mut rng));
             let [th, tw] = [9, 8].map(|dim| Tensor::randn([dim, d / 4], 0., 0.5, &mut rng));
             let (ch, sh, cw, sw) = (th.cos()?, th.sin()?, tw.cos()?, tw.sin()?);
-            let rope = Some((&ch, &sh, &cw, &sw, 9, 8));
             let call = || {
-                qkv.fused_qkv_flash_attn(2, true, Some(&a), Some(&b), 1e-6, 1e-6, rope, 0.125, false, true)
+                qkv.fused_qkv_flash_attn(
+                    2,
+                    true,
+                    Some(&a),
+                    Some(&b),
+                    1e-6,
+                    1e-6,
+                    Some((&ch, &sh, &cw, &sw, 9, 8)),
+                    0.125,
+                    false,
+                    true,
+                )
             };
             let reference = call()?;
             let _guard = no_grad();
-            same(&reference, &call()?)?;
+            assert_tensor_same(&call()?, &reference, "fused_qkv");
         }
         Ok(())
     }
@@ -247,23 +250,20 @@ mod tests {
         let _guard = no_grad();
         let got = Tensor::flash_attn_with(&q, &k, &v, p.scale, false, 0, true)?;
         assert_eq!(got.dtype(), F16);
-        same(&reference.to_dtype(F16)?.to_dtype(F32)?, &got.to_dtype(F32)?)
+        assert_tensor_same(&got.to_dtype(F32)?, &reference.to_dtype(F16)?.to_dtype(F32)?, "half");
+        Ok(())
     }
 
     #[test]
     fn extreme_logits_and_nan_queries_do_not_leak_to_other_lanes() -> Result<()> {
         let mut rng = Rng::seed(75134);
-        let mut q = vec![0f32; 64 * 16];
-        q[16] = f32::NAN;
-        q[2 * 16] = 1e20;
-        q[3 * 16] = -1e20;
-        let q = Tensor::from_vec(q, [1, 1, 64, 16])?;
+        let q = sparse_tensor([1, 1, 64, 16], &[(16, f32::NAN), (2 * 16, 1e20), (3 * 16, -1e20)]);
         let [k, v] = [0, 1].map(|_| Tensor::randn([1, 1, 64, 16], 0., 0.5, &mut rng));
         let reference = Tensor::flash_attn(&q, &k, &v, 1., false)?;
         let _guard = no_grad();
         let got = Tensor::flash_attn(&q, &k, &v, 1., false)?;
-        same(&reference, &got)?;
-        for (i, row) in got.to_vec::<f32>()?.as_chunks::<16>().0.iter().enumerate() {
+        assert_tensor_same(&got, &reference, "extreme");
+        for (i, row) in to_f32(&got).as_chunks::<16>().0.iter().enumerate() {
             assert!(row.iter().all(|x| if i == 1 { x.is_nan() } else { x.is_finite() }));
         }
         Ok(())
@@ -271,9 +271,7 @@ mod tests {
 
     #[test]
     fn masks_saved_statistics_and_partial_tiles_use_reference() -> Result<()> {
-        let _guard = no_grad();
-        let p = params(false);
-        let q = Tensor::zeros([1, 1, 64, 48]);
+        let (_guard, p, q) = (no_grad(), params(false), Tensor::zeros([1, 1, 64, 48]));
         for flags in [FlashAttnParams { causal: true, ..p }, FlashAttnParams { save_lse: true, ..p }] {
             assert!(forward([&q; 3], flags)?.is_none());
         }

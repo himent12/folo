@@ -259,9 +259,9 @@ pub(crate) fn mul_scalar_inplace(dst: &mut [f32], dst_layout: &Layout, c: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::assert_same_slice;
     use super::*;
     use crate::cpu::PAR_MIN;
+    use crate::cpu::test_support::{assert_same_slice, contig, rand_f32, to_f32};
     use crate::rng::Rng;
     use crate::{Shape, Tensor, no_grad};
 
@@ -277,13 +277,12 @@ mod tests {
             InplaceOp::AddScaled(0.0),
         ];
         for n in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 33, PAR_MIN + 19] {
-            let mut a: Vec<f32> = (0..n).map(|_| rng.uniform(-5.0, 5.0)).collect();
-            let mut b: Vec<f32> = (0..n).map(|_| rng.uniform(-5.0, 5.0)).collect();
+            let (mut a, mut b) = (rand_f32(&mut rng, n, -5.0, 5.0), rand_f32(&mut rng, n, -5.0, 5.0));
             if n >= 8 {
                 (a[0], b[0], a[1], b[1], a[2], b[3], a[4], b[4]) =
                     (-0.0, -0.0, f32::INFINITY, 2.0, f32::NAN, f32::NEG_INFINITY, 1e-38, 1e-38);
             }
-            let l = Layout::contiguous(Shape::new(&[n]));
+            let l = contig(&[n]);
             for op in ops {
                 let (mut got, mut want) = (a.clone(), a.clone());
                 binary_inplace(op, &mut got, &l, &b, &l);
@@ -292,14 +291,14 @@ mod tests {
             }
         }
 
-        let base_a: Vec<f32> = (0..12 * 37).map(|_| rng.uniform(-3.0, 3.0)).collect();
-        let row_b: Vec<f32> = (0..37).map(|_| rng.uniform(-2.0, 2.0)).collect();
-        let col_b: Vec<f32> = (0..12).map(|_| rng.uniform(-2.0, 2.0)).collect();
-        let l_full = Layout::contiguous(Shape::new(&[12, 37]));
+        let (base_a, row_b, col_b) = (
+            rand_f32(&mut rng, 12 * 37, -3.0, 3.0),
+            rand_f32(&mut rng, 37, -2.0, 2.0),
+            rand_f32(&mut rng, 12, -2.0, 2.0),
+        );
+        let l_full = contig(&[12, 37]);
         let l_t = l_full.transpose(0, 1);
-        let bc = |s: &[usize], to: &[usize]| {
-            Layout::contiguous(Shape::new(s)).broadcast_to(&Shape::new(to), "t").unwrap()
-        };
+        let bc = |s: &[usize], to: &[usize]| contig(s).broadcast_to(&Shape::new(to), "t").unwrap();
         let cases: &[(&str, &Layout, &[f32], Layout)] = &[
             ("bc_row", &l_full, &row_b, bc(&[1, 37], &[12, 37])),
             ("bc_col", &l_full, &col_b, bc(&[12, 1], &[12, 37])),
@@ -310,10 +309,10 @@ mod tests {
             for (name, dl, src, sl) in cases {
                 let (mut got, mut want) = (base_a.clone(), base_a.clone());
                 binary_inplace(op, &mut got, dl, src, sl);
-                let dims = dl.dims();
                 for flat in 0..dl.numel() {
                     let (mut rem, mut di, mut si) = (flat, dl.offset(), sl.offset());
-                    for (&d, (&ds, &ss)) in dims.iter().zip(dl.strides().iter().zip(sl.strides())).rev() {
+                    for (&d, (&ds, &ss)) in dl.dims().iter().zip(dl.strides().iter().zip(sl.strides())).rev()
+                    {
                         let idx = rem % d;
                         rem /= d;
                         di += idx * ds;
@@ -337,7 +336,7 @@ mod tests {
                     t.mul_scalar_assign(c).unwrap();
                 }
             }
-            assert_same_slice(&t.to_vec::<f32>().unwrap(), &want, label);
+            assert_same_slice(&to_f32(&t), &want, label);
         }
     }
 }

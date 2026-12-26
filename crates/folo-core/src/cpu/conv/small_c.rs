@@ -399,19 +399,19 @@ unsafe fn small_c_row_avx2(
 #[cfg(test)]
 mod small_c_tests {
     use super::*;
-    use crate::backend::{Conv2dParams, UnaryOp};
-    use crate::cpu::conv::kernel_tests::{data, geom};
+    use crate::backend::UnaryOp;
+    use crate::cpu::conv::kernel_tests::{epi, geom, params};
     use crate::cpu::conv::shifted::ShiftedRows;
     use crate::cpu::conv::{ConvPart, conv2d_forward};
-    use crate::cpu::gemm::{BiasAct, RowPtrs, Strided, gemm_rows};
+    use crate::cpu::gemm::{RowPtrs, Strided, gemm_rows};
+    use crate::cpu::test_support::{assert_bits_eq, hash_data};
 
-    fn gemm_path(x: &[f32], wt: &[f32], out: &mut [f32], g: &ConvGeom, epi: Option<ChannelEpilogue<'_>>) {
+    fn check_small_c(x: &[f32], wt: &[f32], g: &ConvGeom, ep: Option<ChannelEpilogue<'_>>, tag: &str) {
         let (kdim, ohw, hw) = (g.kdim(), g.ohw(), g.h * g.w);
-        let part = [ConvPart::contiguous(x, g.c, hw)];
-        let x = ConvInput { parts: &part };
-        for (img, out_img) in out.chunks_mut(g.o * ohw).enumerate() {
-            let planes = x.planes(img, hw);
-            let sr = ShiftedRows::new(&planes, g, true);
+        let (mut want, mut got) = (vec![f32::NAN; g.n * g.o * ohw], vec![f32::NAN; g.n * g.o * ohw]);
+        let input = ConvInput { parts: &[ConvPart::contiguous(x, g.c, hw)] };
+        for (img, out_img) in want.chunks_mut(g.o * ohw).enumerate() {
+            let sr = ShiftedRows::new(&input.planes(img, hw), g, true);
             gemm_rows(
                 g.o,
                 kdim,
@@ -420,62 +420,50 @@ mod small_c_tests {
                 out_img,
                 sr.map,
                 rayon::current_num_threads(),
-                epi,
+                ep,
             );
         }
+        conv2d_forward(x, wt, &mut got, g, false, ep);
+        assert_bits_eq(&got, &want, tag);
     }
 
     #[test]
     fn small_c_matches_the_gemm_path_bit_for_bit() {
-        let p = |stride, padding, dilation| Conv2dParams { stride, padding, dilation, groups: 1 };
-        for (i, (n, c, hw, o, k, prm)) in [
-            (1, 3, [640, 640], 16, [3, 3], p([2, 2], [1, 1], [1, 1])),
-            (2, 3, [320, 384], 16, [3, 3], p([2, 2], [1, 1], [1, 1])),
-            (2, 3, [33, 35], 7, [3, 3], p([2, 2], [1, 1], [1, 1])),
-            (1, 3, [17, 19], 1, [3, 3], p([2, 2], [1, 1], [1, 1])),
-            (1, 1, [37, 29], 5, [3, 3], p([1, 1], [1, 1], [1, 1])),
-            (3, 2, [19, 23], 7, [5, 3], p([2, 1], [2, 0], [1, 2])),
-            (1, 4, [33, 65], 9, [3, 3], p([3, 2], [0, 1], [1, 1])),
-            (2, 3, [8, 8], 4, [3, 3], p([1, 1], [3, 3], [1, 1])),
-            (1, 3, [70, 70], 33, [7, 7], p([2, 2], [3, 3], [1, 1])),
-            (1, 3, [5, 200], 2, [1, 3], p([1, 4], [0, 1], [1, 1])),
-            (1, 2, [1, 1], 2, [5, 5], p([1, 1], [2, 2], [1, 1])),
-            (2, 1, [4, 3], 3, [5, 7], p([1, 1], [2, 3], [1, 1])),
+        let p = |s, pad, d| params(s, pad, d, 1);
+        #[rustfmt::skip]
+        let cases = [
+            (1, 3, [640, 640], 16, [3, 3], p([2, 2], [1, 1], [1, 1])), (2, 3, [320, 384], 16, [3, 3], p([2, 2], [1, 1], [1, 1])),
+            (2, 3, [33, 35], 7, [3, 3], p([2, 2], [1, 1], [1, 1])), (1, 3, [17, 19], 1, [3, 3], p([2, 2], [1, 1], [1, 1])),
+            (1, 1, [37, 29], 5, [3, 3], p([1, 1], [1, 1], [1, 1])), (3, 2, [19, 23], 7, [5, 3], p([2, 1], [2, 0], [1, 2])),
+            (1, 4, [33, 65], 9, [3, 3], p([3, 2], [0, 1], [1, 1])), (2, 3, [8, 8], 4, [3, 3], p([1, 1], [3, 3], [1, 1])),
+            (1, 3, [70, 70], 33, [7, 7], p([2, 2], [3, 3], [1, 1])), (1, 3, [5, 200], 2, [1, 3], p([1, 4], [0, 1], [1, 1])),
+            (1, 2, [1, 1], 2, [5, 5], p([1, 1], [2, 2], [1, 1])), (2, 1, [4, 3], 3, [5, 7], p([1, 1], [2, 3], [1, 1])),
             (1, 3, [3, 2], 2, [3, 5], p([2, 2], [1, 3], [1, 1])),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        for (i, (n, c, hw, o, k, prm)) in cases.into_iter().enumerate() {
             let g = geom(n, c, hw, o, k, prm);
             assert!(uses_small_c(&g), "case {i}");
-            let (x, wt) = (data(n * c * hw[0] * hw[1], 1 + i as u32), data(o * g.kdim(), 100 + i as u32));
+            let (x, wt) =
+                (hash_data(n * c * hw[0] * hw[1], 1 + i as u32), hash_data(o * g.kdim(), 100 + i as u32));
             let bias: Vec<f32> = (0..o).map(|c| c as f32 * 0.25 - 1.0).collect();
             let b = Some(&bias[..]);
-            for epi in [
+            for ep in [
                 None,
-                Some(BiasAct { bias: None, act: Some(UnaryOp::Silu) }),
-                Some(BiasAct { bias: b, act: None }),
-                Some(BiasAct { bias: b, act: Some(UnaryOp::Silu) }),
-                Some(BiasAct { bias: b, act: Some(UnaryOp::Relu) }),
+                epi(None, Some(UnaryOp::Silu)),
+                epi(b, None),
+                epi(b, Some(UnaryOp::Silu)),
+                epi(b, Some(UnaryOp::Relu)),
             ] {
-                let (mut want, mut got) = (vec![f32::NAN; n * o * g.ohw()], vec![f32::NAN; n * o * g.ohw()]);
-                gemm_path(&x, &wt, &mut want, &g, epi);
-                conv2d_forward(&x, &wt, &mut got, &g, false, epi);
-                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "case {i} ({g:?})");
+                check_small_c(&x, &wt, &g, ep, &format!("case {i} ({g:?})"));
             }
         }
 
         // Mixed zero/non-zero biases with identity activation must preserve `-0.0` accumulators.
         let g = geom(1, 1, [2, 2], 4, [3, 3], p([2, 2], [1, 1], [1, 1]));
-        let x = [0.0f32, 0.0, 0.0, 0.25];
-        let mut wt = vec![0.0f32; 4 * 9];
+        let (x, mut wt) = ([0.0f32, 0.0, 0.0, 0.25], vec![0.0f32; 4 * 9]);
         (wt[8], wt[17]) = (-f32::from_bits(1), -f32::from_bits(1));
         for bias in [[0.0f32, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]] {
-            let epi = Some(BiasAct { bias: Some(&bias), act: None });
-            let (mut want, mut got) = (vec![f32::NAN; 4 * g.ohw()], vec![f32::NAN; 4 * g.ohw()]);
-            gemm_path(&x, &wt, &mut want, &g, epi);
-            conv2d_forward(&x, &wt, &mut got, &g, false, epi);
-            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+            check_small_c(&x, &wt, &g, epi(Some(&bias), None), "neg zero");
         }
     }
 }
