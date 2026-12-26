@@ -198,8 +198,9 @@ impl OmniDetectHead {
             .transpose()?;
         let (p2_level, o2o_p2, p2_stride) = if config.p2_head {
             let c2 = spec.encoder[2];
+            let p2 = make_level(c2, rng)?;
             let o2o2 = config.o2o_head.then(|| make_o2o(c2, rng)).transpose()?;
-            (Some(make_level(c2, rng)?), o2o2, Some(4u32 * (config.perception_downsample() as u32)))
+            (Some(p2), o2o2, Some(4u32 * (config.perception_downsample() as u32)))
         } else {
             (None, None, None)
         };

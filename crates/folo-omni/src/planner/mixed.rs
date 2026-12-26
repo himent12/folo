@@ -413,7 +413,8 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             prop_root.seed = mix_seed(&[root_state.seed, iter_tag, pol_offset as u64, 0x504F_4C50]);
             ctx.engine.restore_state(&prop_root)?;
 
-            let mut pol_seqs: Vec<Vec<Action>> = vec![Vec::with_capacity(horizon); chunk_n_pol];
+            let mut pol_seqs: Vec<Vec<Action>> =
+                (0..chunk_n_pol).map(|_| Vec::with_capacity(horizon)).collect();
             for h in 0..horizon {
                 step_actions.clear();
                 let chosen = choose_policy_step_actions(
@@ -474,7 +475,7 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
         }
         engine.restore_state(&chunk_root)?;
 
-        let mut pol_seqs: Vec<Vec<Action>> = vec![Vec::with_capacity(horizon); chunk_n_pol];
+        let mut pol_seqs: Vec<Vec<Action>> = (0..chunk_n_pol).map(|_| Vec::with_capacity(horizon)).collect();
         let mut acc = OmniTrajectoryAccumulator::new(chunk_len, config)?;
 
         for h in 0..horizon {

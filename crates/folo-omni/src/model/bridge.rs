@@ -698,7 +698,7 @@ pub(crate) fn refine_ctx_for_dynamics(
 #[cfg(test)]
 mod tests {
     use folo_core::rng::Rng;
-    use folo_core::{DType, Tensor, no_grad, with_autocast};
+    use folo_core::{DType, Tensor, with_autocast};
     use folo_nn::Module;
 
     use super::{ObjectPriorInjector, OmniPerceptionContext};
@@ -719,6 +719,7 @@ mod tests {
         }
     }
 
+    #[track_caller]
     fn sq_loss_backward(sp: &Tensor, cd: &Tensor, scale: f32) -> folo_core::Grads {
         let term = |t: &Tensor| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap();
         let l = term(sp).add(&term(cd)).unwrap();
@@ -737,7 +738,7 @@ mod tests {
         let adapter = super::FuturePyramidAdapter::new(&cfg, &mut rng)?;
         let d3 = Tensor::randn([1, spec.dynamics[3], 8, 8], 0., 0.5, &mut rng);
         let cond = Tensor::randn([1, spec.cond_dim], 0., 0.5, &mut rng);
-        let _guard = no_grad();
+        let _guard = folo_core::no_grad();
         let got = adapter.forward(&d3, &cond)?;
         let (scale, shift) = adapter.film.project(&cond)?;
         let h = adapter.norm.forward_film_act(&d3, Some(&scale), Some(&shift), NormAct::Silu)?;
@@ -750,6 +751,7 @@ mod tests {
         Ok(())
     }
 
+    #[track_caller]
     fn perturb_prior(inj: &ObjectPriorInjector, std: f32, rng: &mut Rng) {
         folo_core::with_no_grad(|| {
             for (n, p) in inj.named_parameters() {
@@ -760,6 +762,7 @@ mod tests {
         });
     }
 
+    #[track_caller]
     fn copy_params(src: &dyn Module, dst: &dyn Module) {
         folo_core::with_no_grad(|| {
             for ((_, a), (_, b)) in src.named_parameters().into_iter().zip(dst.named_parameters()) {
@@ -809,12 +812,14 @@ mod tests {
         assert_close(&sp_amp, &sp_c, 3e-2, 3e-2, "gpu amp sp");
         assert_close(&cd_amp, &cd_c, 3e-2, 3e-2, "gpu amp cd");
         let g_amp = sq_loss_backward(&sp_amp, &cd_amp, 65_536.0);
-        assert!(inj_g.named_parameters().iter().any(|(_, p)| {
-            let g = g_amp.get(p).unwrap();
+        let mut any_nonzero = false;
+        for (_, p) in inj_g.named_parameters() {
+            let g = g_amp.get(&p).unwrap();
             let v = to_cpu_f32(g);
             assert!(g.dtype() == DType::F32 && v.iter().all(|x| x.is_finite()));
-            v.iter().any(|x| x.abs() > 0.0)
-        }));
+            any_nonzero |= v.iter().any(|x| x.abs() > 0.0);
+        }
+        assert!(any_nonzero);
         let (sp_mix, cd_mix) = folo_core::with_no_grad(|| inj_g.forward(&ctx_to(DType::F16, false)).unwrap());
         assert_eq!((sp_mix.dtype(), cd_mix.dtype()), (DType::F32, DType::F32));
         inj_g.to_dtype(DType::F16).unwrap();

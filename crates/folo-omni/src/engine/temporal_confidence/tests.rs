@@ -183,7 +183,13 @@ fn strict_causality_invariance_under_arbitrary_future_mutations() {
 
     let run_stream = |mut frames: Vec<Vec<Detection>>| -> Vec<(Vec<DetBits>, ConfidenceFilterStats)> {
         let mut filter = rec_filter();
-        frames.iter_mut().map(|d| (detection_bits(d), filter.update(d, wh).unwrap())).collect()
+        frames
+            .iter_mut()
+            .map(|d| {
+                let stats = filter.update(d, wh).unwrap();
+                (detection_bits(d), stats)
+            })
+            .collect()
     };
     let (mut stream_a, mut stream_b) = (prefix.clone(), prefix);
     stream_a.extend(future_a);

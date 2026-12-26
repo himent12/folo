@@ -723,9 +723,8 @@ impl<M: OmniModel> RolloutPlan<'_, M> {
 }
 
 pub(crate) fn to_cpu_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
-    let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? };
-    let t = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu)? };
-    Ok(t.to_vec::<f32>()?)
+    let cpu = if t.device().is_cpu() { t.clone() } else { t.to_device(Device::Cpu)? };
+    host_tensor_to_f32_vec(&cpu)
 }
 
 pub(crate) fn upload_or_encode_frame_gpu<M: OmniModel>(

@@ -32,11 +32,10 @@ use serde::{Deserialize, Serialize};
 pub use photometric::{VenueColorCalibrator, VenueColorProfile};
 
 use super::helpers::{self, validate_rgb24_image as validate_rgb_image};
-use super::{OmniModel, cast_dtype_device, check_tensor_spec};
+use super::{OmniModel, cast_dtype_device, check_tensor_spec, to_cpu_f32_vec};
 use crate::error::{
     OmniError, Result, builder_setters, check_nonneg_f32, check_pos_f32, check_range_usize, ensure_omni,
 };
-use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{FoloOmniModel, OmniNeckFeatures};
 
 /// Probability clamp epsilon used when computing binary Shannon entropy `-p ln p - (1 - p) ln(1 - p)`.
@@ -314,11 +313,6 @@ impl Drop for AdaptTransaction<'_> {
             self.restore_flags_and_mode();
         }
     }
-}
-
-fn to_cpu_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
-    let cpu = if t.device().is_cpu() { t.clone() } else { t.to_device(Device::Cpu)? };
-    host_tensor_to_f32_vec(&cpu)
 }
 
 fn scalar_f32(t: &Tensor, caller: &str) -> Result<f32> {

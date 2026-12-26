@@ -310,9 +310,18 @@ fn generate_diverse_noise_cpu_f32(
             out
         }
         DiverseNoiseStrategy::Antithetic => {
-            let mut base = vec![0.0f32; k.div_ceil(2) * d];
-            rng.fill_normal(&mut base, 0.0, 1.0);
-            pair_antithetic_rows(&base, k, d)
+            let mut out = vec![0.0f32; k * d];
+            for p in 0..(k / 2) {
+                let (pos, neg) = out[2 * p * d..(2 * p + 2) * d].split_at_mut(d);
+                rng.fill_normal(pos, 0.0, 1.0);
+                for (o, &v) in neg.iter_mut().zip(pos.iter()) {
+                    *o = -v;
+                }
+            }
+            if k % 2 == 1 {
+                rng.fill_normal(&mut out[(k - 1) * d..k * d], 0.0, 1.0);
+            }
+            out
         }
         DiverseNoiseStrategy::Orthogonal => generate_orthogonal_f32(k, d, rng),
         DiverseNoiseStrategy::AntitheticOrthogonal => {
@@ -564,12 +573,14 @@ pub fn sample_diverse_futures<M: OmniModel>(
             .then(|| null_action_batch_tensor(&model_cfg.action, k, use_history, dtype, device))
             .transpose()?;
 
-        let mut branch_detections: Vec<Vec<Vec<Detection>>> = vec![Vec::with_capacity(horizon); k];
-        let mut branch_rewards: Option<Vec<Vec<f32>>> = has_rd.then(|| vec![Vec::with_capacity(horizon); k]);
+        let mut branch_detections: Vec<Vec<Vec<Detection>>> =
+            (0..k).map(|_| Vec::with_capacity(horizon)).collect();
+        let mut branch_rewards: Option<Vec<Vec<f32>>> =
+            has_rd.then(|| (0..k).map(|_| Vec::with_capacity(horizon)).collect());
         let mut branch_done_probs: Option<Vec<Vec<f32>>> =
-            has_rd.then(|| vec![Vec::with_capacity(horizon); k]);
+            has_rd.then(|| (0..k).map(|_| Vec::with_capacity(horizon)).collect());
         let mut branch_frames: Option<Vec<Vec<Image>>> =
-            cfg.decode_frames.then(|| vec![Vec::with_capacity(horizon); k]);
+            cfg.decode_frames.then(|| (0..k).map(|_| Vec::with_capacity(horizon)).collect());
 
         let state_dim = c_z * h * w;
         let mut mean_noise_abs_cosine = 0.0f32;
