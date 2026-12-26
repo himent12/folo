@@ -32,10 +32,10 @@ pub(crate) fn filter_benches<'a>(list: &'a [Bench], filter: BenchListFilter, que
         })
         .filter(|b| {
             q.is_empty()
-                || b.name.to_lowercase().contains(&q)
-                || b.id.to_lowercase().contains(&q)
-                || source_line(b).to_lowercase().contains(&q)
-                || b.best.as_ref().is_some_and(|best| best.name.to_lowercase().contains(&q))
+                || contains_query(&b.name, &q)
+                || contains_query(&b.id, &q)
+                || contains_query(&source_line(b), &q)
+                || b.best.as_ref().is_some_and(|best| contains_query(&best.name, &q))
         })
         .collect()
 }
