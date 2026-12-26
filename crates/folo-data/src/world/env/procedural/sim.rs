@@ -104,6 +104,10 @@ pub(crate) struct SimState {
 impl SimState {
     pub(crate) fn reset(&mut self, spec: &ProceduralEnvSpec, seed: u64) {
         let pr = spec.player.radius;
+        let (mut entities, mut projectiles) =
+            (std::mem::take(&mut self.entities), std::mem::take(&mut self.projectiles));
+        entities.clear();
+        projectiles.clear();
         *self = Self {
             rng: SmRng::new(seed),
             done: DoneFlag::Running,
@@ -112,6 +116,8 @@ impl SimState {
             player_facing: [0.0, -1.0],
             player_hp: spec.player.hp,
             next_id: 1,
+            entities,
+            projectiles,
             ..Self::default()
         };
         let (mut vx, mut vy) = (0.0, 0.0);

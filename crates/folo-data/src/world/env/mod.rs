@@ -291,7 +291,7 @@ pub(crate) fn circle_aabb_hit_normal(
             (dx / d, dy / d)
         } else {
             [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
-                [nearest_aabb_face(cx as f64, cy as f64, x0 as f64, y0 as f64, x1 as f64, y1 as f64) as usize]
+                [nearest_aabb_face_f32(cx, cy, x0, y0, x1, y1).unwrap_or(3) as usize]
         }
     })
 }
@@ -467,18 +467,24 @@ impl PxBounds {
 }
 
 #[inline]
-pub(crate) fn nearest_aabb_face(cx: f64, cy: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> u8 {
-    let (dl, dr, dt, db) = ((cx - x0).abs(), (x1 - cx).abs(), (cy - y0).abs(), (y1 - cy).abs());
-    let m = dl.min(dr).min(dt).min(db);
-    if m == dl {
-        0
-    } else if m == dr {
-        1
-    } else if m == dt {
-        2
-    } else {
-        3
-    }
+fn nearest_face_4(d: [f64; 4]) -> Option<u8> {
+    let m = d[0].min(d[1]).min(d[2]).min(d[3]);
+    d.into_iter().position(|v| v == m).map(|i| i as u8)
+}
+
+#[inline]
+pub(crate) fn nearest_aabb_face_f32(cx: f32, cy: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<u8> {
+    nearest_face_4([
+        (cx - x0).abs() as f64,
+        (x1 - cx).abs() as f64,
+        (cy - y0).abs() as f64,
+        (y1 - cy).abs() as f64,
+    ])
+}
+
+#[inline]
+pub(crate) fn nearest_aabb_face_f64(cx: f64, cy: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> u8 {
+    nearest_face_4([(cx - x0).abs(), (x1 - cx).abs(), (cy - y0).abs(), (y1 - cy).abs()]).unwrap_or(3)
 }
 
 #[inline]

@@ -711,8 +711,10 @@ impl FepShard {
     /// Parses episode `ep`'s block header and section offsets in O(1) time.
     pub fn episode(&self, ep: usize) -> Result<ParsedEpisodeBlock<'_>> {
         let entry = self.episode_index(ep)?;
-        let start = to_usize(entry.offset, &format!("episode {ep} offset overflows usize"))?;
-        let length = to_usize(entry.length, &format!("episode {ep} length overflows usize"))?;
+        let start = usize::try_from(entry.offset)
+            .map_err(|_| ferr(format!("episode {ep} offset overflows usize")))?;
+        let length = usize::try_from(entry.length)
+            .map_err(|_| ferr(format!("episode {ep} length overflows usize")))?;
         let end = add_u(start, length, "episode end overflow")?;
         let block =
             self.bytes.get(start..end).ok_or_else(|| ferr(format!("episode {ep} block out of bounds")))?;

@@ -5,7 +5,7 @@ use super::spec::{
     ProceduralContactEffect, ProceduralEnvSpec, ProceduralMotion, ProceduralRole, ProceduralWall,
 };
 use crate::synthetic::math;
-use crate::world::env::{bounce_in_bounds, dist2, nearest_aabb_face};
+use crate::world::env::{bounce_in_bounds, dist2, nearest_aabb_face_f32, nearest_aabb_face_f64};
 use crate::world::types::{DoneFlag, event};
 use std::f32::consts::{PI, TAU};
 
@@ -391,7 +391,7 @@ pub(crate) fn swept_circle_wall(
     } else {
         // Circle center is inside the unexpanded wall AABB (only possible at t == 0).
         [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
-            [nearest_aabb_face(px, py, wx0, wy0, wx1, wy1) as usize]
+            [nearest_aabb_face_f64(px, py, wx0, wy0, wx1, wy1) as usize]
     };
     Some(SweptWallHit { t, nx, ny })
 }
@@ -481,20 +481,20 @@ pub(crate) fn push_circle_outside_wall(
         }
         (ux, uy)
     } else {
-        match nearest_aabb_face(*cx as f64, *cy as f64, wx0 as f64, wy0 as f64, wx1 as f64, wy1 as f64) {
-            0 => {
+        match nearest_aabb_face_f32(*cx, *cy, wx0, wy0, wx1, wy1) {
+            Some(0) => {
                 *cx = wx0 - target;
                 (-1.0, 0.0)
             }
-            1 => {
+            Some(1) => {
                 *cx = wx1 + target;
                 (1.0, 0.0)
             }
-            2 => {
+            Some(2) => {
                 *cy = wy0 - target;
                 (0.0, -1.0)
             }
-            3 => {
+            Some(3) => {
                 *cy = wy1 + target;
                 (0.0, 1.0)
             }
@@ -528,10 +528,10 @@ pub(crate) fn resolve_circle_wall(
             *vy -= vn * uy;
         }
     } else {
-        match nearest_aabb_face(*cx as f64, *cy as f64, x0 as f64, y0 as f64, x1 as f64, y1 as f64) {
-            0 => (*cx, *vx) = ((x0 - r - 1e-4).clamp(r, 1.0 - r), vx.min(0.0)),
-            1 => (*cx, *vx) = ((x1 + r + 1e-4).clamp(r, 1.0 - r), vx.max(0.0)),
-            2 => (*cy, *vy) = ((y0 - r - 1e-4).clamp(r, 1.0 - r), vy.min(0.0)),
+        match nearest_aabb_face_f32(*cx, *cy, x0, y0, x1, y1) {
+            Some(0) => (*cx, *vx) = ((x0 - r - 1e-4).clamp(r, 1.0 - r), vx.min(0.0)),
+            Some(1) => (*cx, *vx) = ((x1 + r + 1e-4).clamp(r, 1.0 - r), vx.max(0.0)),
+            Some(2) => (*cy, *vy) = ((y0 - r - 1e-4).clamp(r, 1.0 - r), vy.min(0.0)),
             _ => (*cy, *vy) = ((y1 + r + 1e-4).clamp(r, 1.0 - r), vy.max(0.0)),
         }
     }
