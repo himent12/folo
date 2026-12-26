@@ -30,7 +30,7 @@ use super::{
 
 const DEFAULT_ROLLOUT_STEPS: usize = 8;
 
-/// Shared batch validators used across `world` and `omni` subcommands.
+/// Validate that every `(flag, value)` pair is at least `1`.
 pub(crate) fn check_pos_all(pairs: &[(&str, usize)]) -> Result<(), CliError> {
     for &(flag, val) in pairs {
         check_pos(flag, val as u64)?;
@@ -38,6 +38,7 @@ pub(crate) fn check_pos_all(pairs: &[(&str, usize)]) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Validate that every present `(flag, Some(value))` pair is at least `1`.
 pub(crate) fn check_pos_opt(pairs: &[(&str, Option<usize>)]) -> Result<(), CliError> {
     for &(flag, opt) in pairs {
         if let Some(v) = opt {
@@ -47,6 +48,7 @@ pub(crate) fn check_pos_opt(pairs: &[(&str, Option<usize>)]) -> Result<(), CliEr
     Ok(())
 }
 
+/// Validate that every `(flag, value)` pair is finite and in `0..=1`.
 pub(crate) fn check_unit_all(pairs: &[(&str, f32)]) -> Result<(), CliError> {
     for &(flag, val) in pairs {
         check_unit_f32(flag, val)?;
@@ -54,6 +56,7 @@ pub(crate) fn check_unit_all(pairs: &[(&str, f32)]) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Validate that every `(flag, value)` pair is finite and non-negative.
 pub(crate) fn check_non_neg_all(pairs: &[(&str, f32)]) -> Result<(), CliError> {
     for &(flag, val) in pairs {
         check_non_neg_f32(flag, val)?;
@@ -61,6 +64,7 @@ pub(crate) fn check_non_neg_all(pairs: &[(&str, f32)]) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Validate that every present `(flag, Some(path))` pair is non-empty.
 pub(crate) fn check_opt_paths(pairs: &[(&str, Option<&Path>)]) -> Result<(), CliError> {
     for &(flag, opt) in pairs {
         if let Some(p) = opt {
@@ -222,10 +226,12 @@ pub(crate) fn push_context_window(
     }
 }
 
+/// Format an optional value with `f`, returning `"n/a"` when `None`.
 pub(crate) fn fmt_opt<T>(v: Option<T>, f: impl FnOnce(T) -> String) -> String {
     v.map_or_else(|| "n/a".into(), f)
 }
 
+/// Shallow-merge fields from `extra` into `base` when both are JSON objects.
 pub(crate) fn merge_json(mut base: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
     if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
@@ -235,6 +241,7 @@ pub(crate) fn merge_json(mut base: serde_json::Value, extra: serde_json::Value) 
     base
 }
 
+/// Validate world ODE sampling arguments and parse `--schedule`.
 pub(crate) fn check_world_sample_args(
     denoise_steps: Option<usize>,
     schedule: &str,
@@ -248,6 +255,7 @@ pub(crate) fn check_world_sample_args(
     Ok(sched)
 }
 
+/// Build the common JSON fields describing a world-model sampling run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn world_sample_json(
     model: &Path,
@@ -308,6 +316,7 @@ pub(crate) struct RolloutInputs {
     pub(crate) action_space: ActionSpace,
 }
 
+/// Roll out a built-in environment to collect context frames, actions, and ground truth.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_env_rollout(
     env_id: &str,
@@ -362,6 +371,7 @@ pub(crate) fn prepare_env_rollout(
     Ok(RolloutInputs { ctx_frames, ctx_actions, actions, gt_frames: Some(gt_frames), action_space: space })
 }
 
+/// Load context frames, actions, and optional ground truth from a world dataset episode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_dataset_rollout(
     data_path: &Path,
@@ -580,6 +590,7 @@ fn run_rollout_steps<W: WorldModel>(
     Ok((pred_frames, total_step_ms))
 }
 
+/// Resize `img` to `target_size` only when its dimensions differ.
 pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
     if [img.width, img.height] == target_size {
         img
@@ -588,6 +599,7 @@ pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
     }
 }
 
+/// Return the canonical lowercase label for a [`DoneFlag`].
 pub(crate) fn done_label(d: DoneFlag) -> &'static str {
     match d {
         DoneFlag::Running => "running",

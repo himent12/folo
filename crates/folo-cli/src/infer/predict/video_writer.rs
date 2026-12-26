@@ -169,9 +169,10 @@ impl Drop for TempVideoSlot {
 struct ActiveEncoder {
     width: u32,
     height: u32,
-    slot: TempVideoSlot,
     stdin: Option<ChildStdin>,
     guard: ChildProcessGuard,
+    // Declared last so `stdin` and `guard` drop (killing/reaping ffmpeg) before removing the temp dir.
+    slot: TempVideoSlot,
 }
 
 /// Lazily spawned, atomic `ffmpeg` RGB24-to-video encoder for `folo predict --save-video`.
@@ -185,7 +186,6 @@ pub(super) struct VideoWriter {
     ffmpeg_bin: PathBuf,
     fps: f64,
     active: Option<ActiveEncoder>,
-    published: bool,
 }
 
 impl VideoWriter {
@@ -197,7 +197,7 @@ impl VideoWriter {
 
     pub(super) fn new(dst: PathBuf, ffmpeg_bin: PathBuf, fps: f64) -> Self {
         let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
-        Self { dst, ffmpeg_bin, fps, active: None, published: false }
+        Self { dst, ffmpeg_bin, fps, active: None }
     }
 
     /// Sets the target output frame rate before encoding starts, or rejects mismatched rates across multiple
@@ -274,7 +274,7 @@ impl VideoWriter {
         })?;
         let stdin = child.stdin.take();
         let guard = ChildProcessGuard::new(child, None);
-        self.active = Some(ActiveEncoder { width, height, slot, stdin, guard });
+        self.active = Some(ActiveEncoder { width, height, stdin, guard, slot });
         Ok(())
     }
 
@@ -317,7 +317,6 @@ impl VideoWriter {
     /// Returns `Ok(None)` when zero frames were written (leaving no empty file behind).
     pub(super) fn finish(mut self) -> Result<Option<PathBuf>, CliError> {
         let Some(mut enc) = self.active.take() else {
-            self.published = true;
             return Ok(None);
         };
         drop(enc.stdin.take());
@@ -347,7 +346,6 @@ impl VideoWriter {
         folo_nn::io::rename_over(&enc.slot.path, &self.dst)
             .map_err(|e| io_err(format!("cannot publish --save-video {}: {e}", json::path(&self.dst))))?;
         drop(enc);
-        self.published = true;
         Ok(Some(self.dst.clone()))
     }
 }

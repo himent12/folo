@@ -76,10 +76,15 @@ fn pair<'a>(flag: &str, s: &'a str) -> Result<(&'a str, &'a str), CliError> {
     })
 }
 
-fn finalize_secret(key: &str, label: &str, raw: String, exceed_verb: &str) -> Result<String, CliError> {
-    if raw.len() as u64 > MAX_SECRET_BYTES {
+fn check_secret_size(key: &str, label: &str, len: usize, exceed_verb: &str) -> Result<(), CliError> {
+    if len as u64 > MAX_SECRET_BYTES {
         return Err(usage(format!("--secret {key}: {label} {exceed_verb} the 1 MiB secret size limit")));
     }
+    Ok(())
+}
+
+fn finalize_secret(key: &str, label: &str, raw: String, exceed_verb: &str) -> Result<String, CliError> {
+    check_secret_size(key, label, raw.len(), exceed_verb)?;
     let val = raw.trim_end_matches(['\r', '\n']).to_string();
     if val.trim().is_empty() {
         return Err(usage(format!("--secret {key}: {label} was empty")));
@@ -107,6 +112,8 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
             .take(MAX_SECRET_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(io_err)?;
+        let label = format!("file '{path}'");
+        check_secret_size(key, &label, buf.len(), "exceeds")?;
         let raw = String::from_utf8(buf).map_err(|e| {
             CliError::new(
                 ExitCode::Runtime,
@@ -114,7 +121,7 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
                 format!("--secret {key} file '{path}' is not UTF-8: {e}"),
             )
         })?;
-        return finalize_secret(key, &format!("file '{path}'"), raw, "exceeds");
+        return finalize_secret(key, &label, raw, "exceeds");
     }
     if source == "-" {
         if std::mem::replace(stdin_used, true) {
@@ -385,6 +392,15 @@ mod tests {
                 .exit,
             ExitCode::Usage
         );
+        // An oversized file (> 1 MiB) whose bytes are non-UTF-8 (or straddle the cap) must fail with Usage.
+        let big_file = dir.join("oversized.bin");
+        let mut big = vec![b'a'; MAX_SECRET_BYTES as usize];
+        big.extend_from_slice(&[0xE2, 0x82, 0xAC]);
+        std::fs::write(&big_file, &big).unwrap();
+        let e =
+            secret("credentials_key", &format!("file:{}", big_file.display()), &mut stdin_used).unwrap_err();
+        assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "usage"));
+        assert!(e.message.contains("secret size limit"), "{}", e.message);
     }
 
     #[test]
