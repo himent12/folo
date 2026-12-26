@@ -17,13 +17,14 @@ use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::dynamics::{DynamicsInput, EncoderMidOutput, ObjGrounding, TrunkPath};
 use crate::model::ops::{match_dtype, spatial_max_safe};
 use crate::model::{
-    FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, OmniVelocityOpts,
+    FoloOmniModel, FuturePyramid, OmniDetectHead, OmniNeckFeatures, OmniPerceptionContext, OmniVelocityOpts,
     OmniVelocityOutput, PreparedObjectPrior, each_module_tensor,
 };
 
 pub(crate) use candidates::{
-    can_use_gpu_candidate_decode, decode_cands_with_tail, finish_gpu_candidate_tensors,
-    gpu_detect_candidates_in_plan, host_tensor_to_f32_vec, slice_candidate_prefix,
+    can_use_gpu_candidate_decode, candidate_tail_slice, checked_candidate_count, decode_cands_with_tail,
+    finish_gpu_candidate_tensors, gpu_detect_candidates_in_plan, host_tensor_to_f32_vec,
+    slice_candidate_prefix,
 };
 
 const OMNI_ANCHORS_NS: u8 = 11;
@@ -32,7 +33,7 @@ const PLAN_HEAD_TAG: u64 = 0;
 const PLAN_CANDS_TAG: u64 = 1;
 
 #[inline]
-fn device_cache_key(dev: Device) -> u64 {
+pub(crate) fn device_cache_key(dev: Device) -> u64 {
     match dev {
         Device::Cpu => 0,
         Device::Gpu(id) => (id as u64) + 1,
@@ -47,6 +48,13 @@ pub(crate) fn pack_strides_key(strides: &[u32]) -> (u64, u64) {
 }
 
 #[inline]
+fn plan_mode_flags(eval_o2o: bool, strides_len: usize) -> u64 {
+    u64::from(eval_o2o)
+        | (u64::from(crate::model::fused_omni_ops_enabled()) << 1)
+        | ((strides_len as u64) << 2)
+}
+
+#[inline]
 fn head_plan_key(
     eval_o2o: bool,
     has_iou: bool,
@@ -57,9 +65,7 @@ fn head_plan_key(
     let (s01, s23) = pack_strides_key(strides);
     [
         PLAN_HEAD_TAG,
-        u64::from(eval_o2o)
-            | (u64::from(crate::model::fused_omni_ops_enabled()) << 1)
-            | ((strides.len() as u64) << 2),
+        plan_mode_flags(eval_o2o, strides.len()),
         u64::from(has_iou),
         u64::from(dtype == DType::F16),
         pixel_hw[0] as u64,
@@ -70,31 +76,18 @@ fn head_plan_key(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn cands_plan_key(
-    eval_o2o: bool,
-    use_iou: bool,
-    dtype: DType,
-    pixel_hw: [usize; 2],
-    floor: f32,
-    eff_iou_alpha: f32,
-    strides: &[u32],
-    num_classes: usize,
-) -> [u64; 10] {
-    let (s01, s23) = pack_strides_key(strides);
+fn cands_plan_key(spec: &GpuDetectSpec, dtype: DType, pixel_hw: [usize; 2]) -> [u64; 10] {
     [
         PLAN_CANDS_TAG,
-        u64::from(eval_o2o)
-            | (u64::from(crate::model::fused_omni_ops_enabled()) << 1)
-            | ((strides.len() as u64) << 2),
-        u64::from(use_iou),
+        plan_mode_flags(spec.eval_o2o, spec.strides.len()),
+        u64::from(spec.use_iou),
         u64::from(dtype == DType::F16),
         pixel_hw[0] as u64,
         pixel_hw[1] as u64,
-        (floor.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32),
-        s01,
-        s23,
-        num_classes as u64,
+        (spec.floor.to_bits() as u64) | ((spec.eff_iou_alpha.to_bits() as u64) << 32),
+        spec.strides_key.0,
+        spec.strides_key.1,
+        spec.num_classes as u64,
     ]
 }
 
@@ -143,6 +136,72 @@ pub(crate) fn validated_total_anchors_for_hw(pixel_hw: [usize; 2], strides: &[u3
         .checked_mul(total)
         .ok_or_else(|| OmniError::Invalid("OmniDetectHead: anchor table size overflows usize".into()))?;
     Ok(total)
+}
+
+pub(crate) struct GpuDetectSpec {
+    pub strides: Vec<u32>,
+    pub reg_max: usize,
+    pub num_classes: usize,
+    pub num_anchors: usize,
+    pub eval_o2o: bool,
+    pub head_mode: HeadMode,
+    pub use_iou: bool,
+    pub eff_iou_alpha: f32,
+    pub floor: f32,
+    pub anchors: Tensor,
+    pub strides_key: (u64, u64),
+}
+
+impl GpuDetectSpec {
+    pub(crate) fn prepare(
+        head: &OmniDetectHead,
+        device: Device,
+        pixel_hw: [usize; 2],
+        strides: Vec<u32>,
+        nms: &NmsConfig,
+        iou_alpha: f32,
+    ) -> Result<Self> {
+        let num_anchors = validated_total_anchors_for_hw(pixel_hw, &strides)?;
+        let eval_o2o = head.head_mode() == HeadMode::O2o;
+        let head_mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
+        let use_iou = head.has_iou_head && iou_alpha > 0.0;
+        let eff_iou_alpha = if use_iou { iou_alpha } else { 0.0 };
+        let floor = nms.candidate_conf_for(head_mode);
+        let anchors = cached_omni_anchors_tensor(device, pixel_hw, &strides)?;
+        let strides_key = pack_strides_key(&strides);
+        Ok(Self {
+            strides,
+            reg_max: head.reg_max,
+            num_classes: head.num_classes,
+            num_anchors,
+            eval_o2o,
+            head_mode,
+            use_iou,
+            eff_iou_alpha,
+            floor,
+            anchors,
+            strides_key,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn conf_alpha_bits(&self) -> u64 {
+        (self.floor.to_bits() as u64)
+            | ((crate::engine::helpers::canonical_f32_bits(self.eff_iou_alpha) as u64) << 32)
+    }
+
+    pub(crate) fn extract_candidates(&self, head: &HeadOutputV2) -> Result<Option<Tensor>> {
+        gpu_detect_candidates_in_plan(
+            &head.box_raw,
+            &head.cls_raw,
+            head.iou_raw.as_ref(),
+            &self.anchors,
+            self.reg_max,
+            self.num_classes,
+            self.floor,
+            self.eff_iou_alpha,
+        )
+    }
 }
 
 /// Upload an interleaved RGB `u8` [`Image`] directly to `device` as a dense `[H, W, 3]` `U8` tensor.
@@ -313,12 +372,7 @@ impl FoloOmniModel {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn predict_velocity_omni_cfg_batched(
         &self,
-        x_2b: &Tensor,
-        context_2b: &Tensor,
-        t_2b: &Tensor,
-        tau_2b: &Tensor,
-        action_2b: &Tensor,
-        memory_2b: Option<&Tensor>,
+        input: DynamicsInput<'_>,
         prior_spatial_2b: Option<&Tensor>,
         prior_cond_2b: Option<&Tensor>,
         grounding_cond: Option<&Tensor>,
@@ -327,14 +381,6 @@ impl FoloOmniModel {
         compute_reward_done: bool,
         return_memory: bool,
     ) -> Result<OmniVelocityOutput> {
-        let input = DynamicsInput {
-            x_t: x_2b,
-            context: context_2b,
-            t: t_2b,
-            tau: tau_2b,
-            action: action_2b,
-            memory: memory_2b,
-        };
         let dyn_out = self.dynamics.forward_cfg_batched(
             input,
             prior_spatial_2b,
@@ -385,19 +431,12 @@ impl FoloOmniModel {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn predict_future_and_memory_only(
         &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
+        input: DynamicsInput<'_>,
         prepared_prior: Option<&PreparedObjectPrior>,
         emit_future: bool,
     ) -> Result<(Option<FuturePyramid>, Option<Tensor>)> {
-        let input = DynamicsInput { x_t, context, t, tau, action, memory };
         let path = if emit_future { TrunkPath::Bottleneck } else { TrunkPath::Memory };
         let EncoderMidOutput { d3, cond_eff, memory_out, .. } = self.dynamics.forward_encoder_mid(
             input,
@@ -409,19 +448,12 @@ impl FoloOmniModel {
         Ok((future, memory_out))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn predict_prior_and_reward_only(
         &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
+        input: DynamicsInput<'_>,
         prepared_prior: Option<&PreparedObjectPrior>,
         compute_reward_done: bool,
     ) -> Result<PredictedPriorOutput> {
-        let input = DynamicsInput { x_t, context, t, tau, action, memory };
         let out = self.dynamics.forward_prior_and_reward(
             input,
             prepared_prior.map(|p| &p.spatial),
@@ -515,50 +547,33 @@ impl FoloOmniModel {
         if !can_use_gpu_candidate_decode(dev, nms, iou_alpha, &self.detect_head) {
             return Ok(None);
         }
-        let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
-        let mode = self.detect_head.head_mode();
-        let use_iou = self.detect_head.has_iou_head && iou_alpha > 0.0;
-        let eff_iou_alpha = if use_iou { iou_alpha } else { 0.0 };
-        let anchors_t = cached_omni_anchors_tensor(dev, pixel_hw, strides)?;
-        let floor = nms.candidate_conf_for(mode);
-        let plan_key = cands_plan_key(
-            mode == HeadMode::O2o,
-            use_iou,
-            dtype,
-            pixel_hw,
-            floor,
-            eff_iou_alpha,
-            strides,
-            self.detect_head.num_classes,
-        );
+        let spec =
+            GpuDetectSpec::prepare(&self.detect_head, dev, pixel_hw, strides.to_vec(), nms, iou_alpha)?;
+        let plan_key = cands_plan_key(&spec, dtype, pixel_hw);
         let list_ext = |f: &mut dyn FnMut(&Tensor)| {
             if include_backbone_ext {
                 each_module_tensor(&self.encoder, f);
                 each_module_tensor(&self.neck, f);
             }
             each_module_tensor(&self.detect_head, f);
-            f(&anchors_t);
+            f(&spec.anchors);
         };
         let mut outs = plans.run_many::<OmniError>(&plan_key, inputs, &list_ext, |ins| {
             let head = run_head(ins)?;
-            let Some(cands) = gpu_detect_candidates_in_plan(
-                &head.box_raw,
-                &head.cls_raw,
-                head.iou_raw.as_ref(),
-                &anchors_t,
-                self.detect_head.reg_max,
-                self.detect_head.num_classes,
-                floor,
-                eff_iou_alpha,
-            )?
-            else {
+            let Some(cands) = spec.extract_candidates(&head)? else {
                 return Ok(Vec::new());
             };
             Ok(vec![cands])
         })?;
         outs.pop()
             .map(|cands| {
-                finish_gpu_candidate_tensors(&cands, num_anchors, mode, nms, self.detect_head.dfl_margin)
+                finish_gpu_candidate_tensors(
+                    &cands,
+                    spec.num_anchors,
+                    spec.head_mode,
+                    nms,
+                    self.detect_head.dfl_margin,
+                )
             })
             .transpose()
     }

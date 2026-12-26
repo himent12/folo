@@ -121,52 +121,33 @@ fn greedy_nn_class_distance(pts_a: &[[f64; 2]], pts_b: &[[f64; 2]]) -> f64 {
         return 1.0;
     }
 
-    struct PairCand {
-        dist: f64,
-        lo: [f64; 2],
-        hi: [f64; 2],
-        i: usize,
-        j: usize,
-    }
-
-    let mut pairs: Vec<PairCand> = Vec::with_capacity(m * n);
+    let mut pairs = Vec::with_capacity(m * n);
     for (i, &pa) in pts_a.iter().enumerate() {
         for (j, &pb) in pts_b.iter().enumerate() {
-            let dist = euclid_2d(pa, pb);
             let (lo, hi) = if cmp_point(pa, pb).is_le() { (pa, pb) } else { (pb, pa) };
-            pairs.push(PairCand { dist, lo, hi, i, j });
+            pairs.push((euclid_2d(pa, pb), lo, hi, i, j));
         }
     }
     pairs.sort_by(|x, y| {
-        x.dist
-            .total_cmp(&y.dist)
-            .then_with(|| cmp_point(x.lo, y.lo))
-            .then_with(|| cmp_point(x.hi, y.hi))
-            .then_with(|| x.i.min(x.j).cmp(&y.i.min(y.j)))
-            .then_with(|| x.i.max(x.j).cmp(&y.i.max(y.j)))
+        x.0.total_cmp(&y.0)
+            .then_with(|| cmp_point(x.1, y.1))
+            .then_with(|| cmp_point(x.2, y.2))
+            .then_with(|| (x.3.min(x.4), x.3.max(x.4)).cmp(&(y.3.min(y.4), y.3.max(y.4))))
     });
 
-    let mut used_a = vec![false; m];
-    let mut used_b = vec![false; n];
-    let mut matched = 0usize;
-    let target_matches = m.min(n);
-    let mut total_dist = 0.0f64;
-
-    for cand in pairs {
+    let (mut used_a, mut used_b) = (vec![false; m], vec![false; n]);
+    let (mut matched, target_matches, mut total_dist) = (0usize, m.min(n), 0.0f64);
+    for (dist, _, _, i, j) in pairs {
         if matched == target_matches {
             break;
         }
-        if !used_a[cand.i] && !used_b[cand.j] {
-            used_a[cand.i] = true;
-            used_b[cand.j] = true;
-            total_dist += cand.dist;
+        if !used_a[i] && !used_b[j] {
+            (used_a[i], used_b[j]) = (true, true);
+            total_dist += dist;
             matched += 1;
         }
     }
-
-    let unmatched = denom - matched;
-    total_dist += unmatched as f64;
-    clean_f64(total_dist / (denom as f64))
+    clean_f64((total_dist + (denom - matched) as f64) / (denom as f64))
 }
 
 fn group_step_centroids(dets: &[Detection], inv_w: f64, inv_h: f64) -> BTreeMap<u32, Vec<[f64; 2]>> {
@@ -184,15 +165,16 @@ fn step_detection_distance(a: &BTreeMap<u32, Vec<[f64; 2]>>, b: &BTreeMap<u32, V
     if a.is_empty() && b.is_empty() {
         return 0.0;
     }
-    let mut classes: BTreeSet<u32> = BTreeSet::new();
-    classes.extend(a.keys().copied());
-    classes.extend(b.keys().copied());
-    let mut sum = 0.0f64;
-    for cls in &classes {
-        let pa = a.get(cls).map(Vec::as_slice).unwrap_or(&[]);
-        let pb = b.get(cls).map(Vec::as_slice).unwrap_or(&[]);
-        sum += greedy_nn_class_distance(pa, pb);
-    }
+    let classes: BTreeSet<u32> = a.keys().chain(b.keys()).copied().collect();
+    let sum: f64 = classes
+        .iter()
+        .map(|cls| {
+            greedy_nn_class_distance(
+                a.get(cls).map_or(&[], Vec::as_slice),
+                b.get(cls).map_or(&[], Vec::as_slice),
+            )
+        })
+        .sum();
     clean_f64(sum / (classes.len() as f64))
 }
 
@@ -206,21 +188,16 @@ pub fn trajectory_distance(branch_a: &FutureBranch, branch_b: &FutureBranch, res
     if h == 0 {
         return 0.0;
     }
-    let inv_w = 1.0 / (resolution[0].max(1) as f64);
-    let inv_h = 1.0 / (resolution[1].max(1) as f64);
-    let mut sum = 0.0f64;
-    for step in 0..h {
-        match (branch_a.steps.get(step), branch_b.steps.get(step)) {
-            (Some(sa), Some(sb)) => {
-                let ga = group_step_centroids(&sa.detections, inv_w, inv_h);
-                let gb = group_step_centroids(&sb.detections, inv_w, inv_h);
-                sum += step_detection_distance(&ga, &gb);
-            }
-            _ => {
-                sum += 1.0;
-            }
-        }
-    }
+    let (inv_w, inv_h) = (1.0 / (resolution[0].max(1) as f64), 1.0 / (resolution[1].max(1) as f64));
+    let sum: f64 = (0..h)
+        .map(|step| match (branch_a.steps.get(step), branch_b.steps.get(step)) {
+            (Some(sa), Some(sb)) => step_detection_distance(
+                &group_step_centroids(&sa.detections, inv_w, inv_h),
+                &group_step_centroids(&sb.detections, inv_w, inv_h),
+            ),
+            _ => 1.0,
+        })
+        .sum();
     clean_f64(sum / (h as f64))
 }
 
@@ -287,38 +264,25 @@ pub fn cluster_trajectories(
     }
 
     // Indices inside `clusters` are canonical positions `0..k` (already sorted by `branch_id`).
+    let dist_ref = &dist;
     let mut clusters: Vec<Vec<usize>> = (0..k).map(|i| vec![i]).collect();
     while clusters.len() >= 2 {
-        let mut best: Option<(usize, usize, f64, usize, usize)> = None;
-        for p in 0..clusters.len() {
-            for q in (p + 1)..clusters.len() {
-                let key_p = branches[order[clusters[p][0]]].branch_id;
-                let key_q = branches[order[clusters[q][0]]].branch_id;
-                let (lo_key, hi_key, first_c, second_c) = if key_p <= key_q {
-                    (key_p, key_q, &clusters[p], &clusters[q])
+        let best = (0..clusters.len())
+            .flat_map(|p| ((p + 1)..clusters.len()).map(move |q| (p, q)))
+            .map(|(p, q)| {
+                let (kp, kq) =
+                    (branches[order[clusters[p][0]]].branch_id, branches[order[clusters[q][0]]].branch_id);
+                let (lo_key, hi_key, first_c, second_c) = if kp <= kq {
+                    (kp, kq, &clusters[p], &clusters[q])
                 } else {
-                    (key_q, key_p, &clusters[q], &clusters[p])
+                    (kq, kp, &clusters[q], &clusters[p])
                 };
-                let mut sum = 0.0f64;
-                for &i in first_c {
-                    for &j in second_c {
-                        sum += dist[i][j];
-                    }
-                }
+                let sum: f64 =
+                    first_c.iter().flat_map(|&i| second_c.iter().map(move |&j| dist_ref[i][j])).sum();
                 let avg = sum / ((clusters[p].len() * clusters[q].len()) as f64);
-                let better = match best {
-                    None => true,
-                    Some((_, _, bd, bkp, bkq)) => match avg.total_cmp(&bd) {
-                        std::cmp::Ordering::Less => true,
-                        std::cmp::Ordering::Greater => false,
-                        std::cmp::Ordering::Equal => (lo_key, hi_key) < (bkp, bkq),
-                    },
-                };
-                if better {
-                    best = Some((p, q, avg, lo_key, hi_key));
-                }
-            }
-        }
+                (p, q, avg, lo_key, hi_key)
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| (a.3, a.4).cmp(&(b.3, b.4))));
         let Some((p, q, avg, _, _)) = best else {
             break;
         };
@@ -333,37 +297,28 @@ pub fn cluster_trajectories(
     let mut modes: Vec<OutcomeMode> = clusters
         .into_iter()
         .map(|members| {
-            let mut medoid = members[0];
-            let mut best_sum = f64::INFINITY;
-            for &cand in &members {
-                let s: f64 = members.iter().map(|&other| dist[cand][other]).sum();
-                let cand_id = branches[order[cand]].branch_id;
-                let medoid_id = branches[order[medoid]].branch_id;
-                let better = match s.total_cmp(&best_sum) {
-                    std::cmp::Ordering::Less => true,
-                    std::cmp::Ordering::Greater => false,
-                    std::cmp::Ordering::Equal => (cand_id, cand) < (medoid_id, medoid),
-                };
-                if better {
-                    best_sum = s;
-                    medoid = cand;
-                }
-            }
+            let (medoid, best_sum) = members
+                .iter()
+                .map(|&cand| (cand, members.iter().map(|&other| dist[cand][other]).sum::<f64>()))
+                .min_by(|&(c1, s1), &(c2, s2)| {
+                    s1.total_cmp(&s2).then_with(|| {
+                        (branches[order[c1]].branch_id, c1).cmp(&(branches[order[c2]].branch_id, c2))
+                    })
+                })
+                .expect("non-empty cluster");
             let intra_mode_spread =
                 if members.len() <= 1 { 0.0 } else { clean_f64(best_sum / (members.len() as f64)) };
-            let probability = clean_f64((members.len() as f64) / (k as f64));
             let medoid_orig = order[medoid];
-            let steps = branches[medoid_orig].steps.clone();
             let mut member_branches: Vec<usize> =
-                members.into_iter().map(|pos| branches[order[pos]].branch_id).collect();
+                members.iter().map(|&pos| branches[order[pos]].branch_id).collect();
             member_branches.sort_unstable();
             OutcomeMode {
                 mode_id: 0,
-                probability,
+                probability: clean_f64((members.len() as f64) / (k as f64)),
                 medoid_branch: branches[medoid_orig].branch_id,
                 member_branches,
                 intra_mode_spread,
-                steps,
+                steps: branches[medoid_orig].steps.clone(),
             }
         })
         .collect();
@@ -380,14 +335,21 @@ pub fn cluster_trajectories(
     modes
 }
 
-fn mean_and_pop_std(vals: &[f64]) -> (Option<f64>, Option<f64>) {
+fn mean_and_var(vals: &[f64]) -> Option<(f64, f64)> {
     if vals.is_empty() {
-        return (None, None);
+        return None;
     }
-    let n = vals.len() as f64;
-    let mean = vals.iter().sum::<f64>() / n;
-    let var = vals.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / n;
-    (Some(clean_f64(mean)), Some(clean_f64(var.max(0.0).sqrt())))
+    let inv_n = 1.0 / (vals.len() as f64);
+    let mean = vals.iter().sum::<f64>() * inv_n;
+    let var = vals.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() * inv_n;
+    Some((mean, var.max(0.0)))
+}
+
+fn mean_and_pop_std(vals: &[f64]) -> (Option<f64>, Option<f64>) {
+    match mean_and_var(vals) {
+        Some((m, v)) => (Some(clean_f64(m)), Some(clean_f64(v.sqrt()))),
+        None => (None, None),
+    }
 }
 
 /// Compute RMS per-element latent spread across `num_futures` flattened equal-length branch
@@ -398,20 +360,13 @@ pub fn compute_latent_spread(flat_latents: &[f32], num_futures: usize) -> f64 {
     }
     let stride = flat_latents.len() / num_futures;
     let inv_k = 1.0 / (num_futures as f64);
-    let mut sum_var = 0.0f64;
-    for e in 0..stride {
-        let mut mean = 0.0f64;
-        for b in 0..num_futures {
-            mean += flat_latents[b * stride + e] as f64;
-        }
-        mean *= inv_k;
-        let mut var = 0.0f64;
-        for b in 0..num_futures {
-            let d = flat_latents[b * stride + e] as f64 - mean;
-            var += d * d;
-        }
-        sum_var += var * inv_k;
-    }
+    let sum_var: f64 = (0..stride)
+        .map(|e| {
+            let mean = (0..num_futures).map(|b| flat_latents[b * stride + e] as f64).sum::<f64>() * inv_k;
+            (0..num_futures).map(|b| (flat_latents[b * stride + e] as f64 - mean).powi(2)).sum::<f64>()
+                * inv_k
+        })
+        .sum();
     clean_f64((sum_var / (stride as f64)).max(0.0).sqrt())
 }
 
@@ -432,12 +387,8 @@ pub fn compute_horizon_consensus(
 
     let mut out = Vec::with_capacity(h);
     for step_idx in 0..h {
-        let mut all_classes: BTreeSet<u32> = BTreeSet::new();
-        for b in branches {
-            for det in &b.steps[step_idx].detections {
-                all_classes.insert(det.class);
-            }
-        }
+        let all_classes: BTreeSet<u32> =
+            branches.iter().flat_map(|b| b.steps[step_idx].detections.iter().map(|d| d.class)).collect();
 
         let mut classes = Vec::with_capacity(all_classes.len());
         for cls in all_classes {
@@ -457,19 +408,16 @@ pub fn compute_horizon_consensus(
             }
             let present = centroids.len();
             let presence_prob = clean_f64((present as f64) * inv_k);
-            let (mean_centroid, centroid_std, centroid_spread) = if present == 0 {
-                ([0.0, 0.0], [0.0, 0.0], 0.0)
-            } else {
-                let inv_p = 1.0 / (present as f64);
-                let mx = centroids.iter().map(|c| c[0]).sum::<f64>() * inv_p;
-                let my = centroids.iter().map(|c| c[1]).sum::<f64>() * inv_p;
-                let vx = centroids.iter().map(|c| (c[0] - mx) * (c[0] - mx)).sum::<f64>() * inv_p;
-                let vy = centroids.iter().map(|c| (c[1] - my) * (c[1] - my)).sum::<f64>() * inv_p;
-                (
+            let xs: Vec<f64> = centroids.iter().map(|c| c[0]).collect();
+            let ys: Vec<f64> = centroids.iter().map(|c| c[1]).collect();
+            let (mean_centroid, centroid_std, centroid_spread) = match (mean_and_var(&xs), mean_and_var(&ys))
+            {
+                (Some((mx, vx)), Some((my, vy))) => (
                     [clean_f64(mx), clean_f64(my)],
-                    [clean_f64(vx.max(0.0).sqrt()), clean_f64(vy.max(0.0).sqrt())],
-                    clean_f64((vx + vy).max(0.0).sqrt()),
-                )
+                    [clean_f64(vx.sqrt()), clean_f64(vy.sqrt())],
+                    clean_f64((vx + vy).sqrt()),
+                ),
+                _ => ([0.0, 0.0], [0.0, 0.0], 0.0),
             };
             classes.push(ClassHorizonConsensus {
                 class_id: cls,

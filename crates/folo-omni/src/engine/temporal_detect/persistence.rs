@@ -12,7 +12,9 @@ use folo_vision::boxes::Xyxy;
 use folo_vision::nms::Detection;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, builder_setters, check_prob_f32, check_range_usize, ensure_omni};
+use crate::error::{
+    Result, builder_setters, check_nonneg_f32, check_prob_f32, check_range_usize, ensure_omni,
+};
 
 /// Maximum supported consecutive occluded frames before a [`PersistentObjectSlot`] is retired
 /// (`1800` frames = 30 seconds at 60 FPS).
@@ -97,11 +99,7 @@ impl TemporalPersistenceConfig {
         );
         check_range_usize(C, "max_slots", self.max_slots, 1, MAX_PERSISTENCE_SLOTS)?;
         check_prob_f32(C, "match_iou", self.match_iou)?;
-        ensure_omni!(
-            self.reid_max_dist_ratio.is_finite() && self.reid_max_dist_ratio >= 0.0,
-            "{C}: reid_max_dist_ratio ({}) must be finite and >= 0.0",
-            self.reid_max_dist_ratio
-        );
+        check_nonneg_f32(C, "reid_max_dist_ratio", self.reid_max_dist_ratio)?;
         check_prob_f32(C, "velocity_ema", self.velocity_ema)?;
         check_prob_f32(C, "velocity_damping", self.velocity_damping)?;
         check_prob_f32(C, "min_init_conf", self.min_init_conf)?;
@@ -244,15 +242,7 @@ impl PersistentSlotBank {
                 Some(Detection { bbox, score: d.score, class: d.class })
             })
             .collect();
-        dets.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.class.cmp(&b.class))
-                .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
-                .then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1))
-                .then_with(|| a.bbox.x2.total_cmp(&b.bbox.x2))
-                .then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2))
-        });
+        dets.sort_by(super::super::tta::cmp_detection_desc);
 
         let n_slots = self.slots.len();
         let n_dets = dets.len();
@@ -260,6 +250,23 @@ impl PersistentSlotBank {
             self.slots.iter().map(|s| predict_box(s.bbox, s.velocity_px, frame_hw)).collect();
         let mut slot_match: Vec<Option<usize>> = vec![None; n_slots];
         let mut det_used: Vec<bool> = vec![false; n_dets];
+
+        let greedy_assign = |mut pairs: Vec<(usize, usize, f32)>,
+                             descending: bool,
+                             slot_match: &mut [Option<usize>],
+                             det_used: &mut [bool]| {
+            pairs.sort_by(|a, b| {
+                (if descending { b.2.total_cmp(&a.2) } else { a.2.total_cmp(&b.2) })
+                    .then_with(|| self.slots[a.0].slot_id.cmp(&self.slots[b.0].slot_id))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            for (si, di, _) in pairs {
+                if slot_match[si].is_none() && !det_used[di] {
+                    slot_match[si] = Some(di);
+                    det_used[di] = true;
+                }
+            }
+        };
 
         // 2. Primary greedy same-class IoU matching against velocity-predicted boxes.
         let mut iou_pairs: Vec<(usize, usize, f32)> = Vec::new();
@@ -275,17 +282,7 @@ impl PersistentSlotBank {
                 }
             }
         }
-        iou_pairs.sort_by(|a, b| {
-            b.2.total_cmp(&a.2)
-                .then_with(|| self.slots[a.0].slot_id.cmp(&self.slots[b.0].slot_id))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        for (si, di, _) in iou_pairs {
-            if slot_match[si].is_none() && !det_used[di] {
-                slot_match[si] = Some(di);
-                det_used[di] = true;
-            }
-        }
+        greedy_assign(iou_pairs, true, &mut slot_match, &mut det_used);
 
         // 3. Fallback same-class center-distance re-identification for unmatched slots.
         if self.cfg.reid_max_dist_ratio > 0.0 {
@@ -311,17 +308,7 @@ impl PersistentSlotBank {
                     }
                 }
             }
-            dist_pairs.sort_by(|a, b| {
-                a.2.total_cmp(&b.2)
-                    .then_with(|| self.slots[a.0].slot_id.cmp(&self.slots[b.0].slot_id))
-                    .then_with(|| a.1.cmp(&b.1))
-            });
-            for (si, di, _) in dist_pairs {
-                if slot_match[si].is_none() && !det_used[di] {
-                    slot_match[si] = Some(di);
-                    det_used[di] = true;
-                }
-            }
+            greedy_assign(dist_pairs, false, &mut slot_match, &mut det_used);
         }
 
         // 4. Update matched slots and coast unmatched slots (evicting past `max_occluded_frames`).
@@ -435,116 +422,80 @@ mod tests {
         let mut bank = PersistentSlotBank::new(cfg).unwrap();
         let hw = [128, 128];
 
-        // Object moves +2 px/frame in x over frames 0..3.
         let s0 = bank.update(&[det(10.0, 20.0, 30.0, 40.0, 0, 0.9)], 0, hw);
-        assert_eq!(s0.len(), 1);
         let id = s0[0].slot_id;
         let _ = bank.update(&[det(12.0, 20.0, 32.0, 40.0, 0, 0.9)], 1, hw);
-        let s2 = bank.update(&[det(14.0, 20.0, 34.0, 40.0, 0, 0.9)], 2, hw);
-        assert_eq!(s2.len(), 1);
-        assert_eq!(s2[0].slot_id, id);
-        assert!(s2[0].velocity_px[0] > 1.0, "expected positive vx, got {:?}", s2[0].velocity_px);
+        let mut last = bank.update(&[det(14.0, 20.0, 34.0, 40.0, 0, 0.9)], 2, hw);
+        assert!(s0.len() == 1 && last.len() == 1 && last[0].slot_id == id && last[0].velocity_px[0] > 1.0);
 
-        // Full occlusion for 900 frames: slot coasts smoothly with damped velocity and stays in bounds.
-        let mut last = s2;
         for f in 3..=902u64 {
             last = bank.update(&[], f, hw);
-            assert_eq!(last.len(), 1);
-            assert_eq!(last[0].slot_id, id);
-            assert!(!last[0].visible);
-            assert_eq!(last[0].occluded_frames, f - 2);
+            assert!(
+                last.len() == 1
+                    && last[0].slot_id == id
+                    && !last[0].visible
+                    && last[0].occluded_frames == f - 2
+            );
             assert!(last[0].bbox.x1 >= 0.0 && last[0].bbox.x2 <= 128.0);
         }
-        assert!(last[0].velocity_px[0].abs() < 1e-6, "velocity should damp to ~0 over 900 frames");
+        assert!(last[0].velocity_px[0].abs() < 1e-6);
 
-        // Reappear near coasted position on frame 903 -> preserves slot_id.
         let coasted = last[0].bbox;
-        let reid =
-            bank.update(&[det(coasted.x1 + 3.0, coasted.y1, coasted.x2 + 3.0, coasted.y2, 0, 0.85)], 903, hw);
-        assert_eq!(reid.len(), 1);
-        assert_eq!(reid[0].slot_id, id);
-        assert!(reid[0].visible && reid[0].occluded_frames == 0 && reid[0].last_seen_frame == 903);
-
-        // Different class must spawn a separate slot rather than hijacking class 0.
-        let two = bank.update(
-            &[
-                det(coasted.x1 + 3.0, coasted.y1, coasted.x2 + 3.0, coasted.y2, 0, 0.85),
-                det(coasted.x1 + 3.0, coasted.y1, coasted.x2 + 3.0, coasted.y2, 1, 0.80),
-            ],
-            904,
-            hw,
+        let c0 = det(coasted.x1 + 3.0, coasted.y1, coasted.x2 + 3.0, coasted.y2, 0, 0.85);
+        let reid = bank.update(&[c0], 903, hw);
+        assert!(
+            reid.len() == 1
+                && reid[0].slot_id == id
+                && reid[0].visible
+                && reid[0].occluded_frames == 0
+                && reid[0].last_seen_frame == 903
         );
-        assert_eq!(two.len(), 2);
-        assert_eq!((two[0].class_id, two[1].class_id), (0, 1));
 
-        // Disjoint-but-near fallback re-ID: occlude slot 1, then reappear > 1 box width away
-        // (zero IoU) within reid_max_dist_ratio -> must still preserve class-1 slot_id!
+        let c1 = det(coasted.x1 + 3.0, coasted.y1, coasted.x2 + 3.0, coasted.y2, 1, 0.80);
+        let two = bank.update(&[c0, c1], 904, hw);
+        assert!(two.len() == 2 && (two[0].class_id, two[1].class_id) == (0, 1));
+
         let c1_id = two[1].slot_id;
-        let _ =
-            bank.update(&[det(coasted.x1 + 3.0, coasted.y1, coasted.x2 + 3.0, coasted.y2, 0, 0.85)], 905, hw);
-        let shifted = det(coasted.x1 + 26.0, coasted.y1, coasted.x2 + 26.0, coasted.y2, 1, 0.82);
+        let _ = bank.update(&[c0], 905, hw);
         let reid_near = bank.update(
-            &[det(coasted.x1 + 3.0, coasted.y1, coasted.x2 + 3.0, coasted.y2, 0, 0.85), shifted],
+            &[c0, det(coasted.x1 + 26.0, coasted.y1, coasted.x2 + 26.0, coasted.y2, 1, 0.82)],
             906,
             hw,
         );
-        assert_eq!(reid_near.len(), 2);
-        assert_eq!(reid_near[1].slot_id, c1_id, "disjoint-but-near re-ID must preserve slot_id");
+        assert!(reid_near.len() == 2 && reid_near[1].slot_id == c1_id);
 
-        // Eviction under max_slots == 2: occlude class 1, spawn a 3rd high-conf class-2 object,
-        // and verify the occluded slot is evicted (while low-conf < min_init_conf is ignored).
-        let _ =
-            bank.update(&[det(coasted.x1 + 3.0, coasted.y1, coasted.x2 + 3.0, coasted.y2, 0, 0.85)], 907, hw);
-        let after_low = bank.update(
-            &[
-                det(coasted.x1 + 3.0, coasted.y1, coasted.x2 + 3.0, coasted.y2, 0, 0.85),
-                det(90.0, 90.0, 110.0, 110.0, 2, 0.05),
-            ],
-            908,
-            hw,
-        );
-        assert!(after_low.iter().any(|s| s.slot_id == c1_id), "below min_init_conf must not evict");
-        let after_evict = bank.update(
-            &[
-                det(coasted.x1 + 3.0, coasted.y1, coasted.x2 + 3.0, coasted.y2, 0, 0.85),
-                det(90.0, 90.0, 110.0, 110.0, 2, 0.90),
-            ],
-            909,
-            hw,
-        );
-        assert_eq!(after_evict.len(), 2);
+        let _ = bank.update(&[c0], 907, hw);
         assert!(
-            !after_evict.iter().any(|s| s.slot_id == c1_id),
-            "occluded slot must be evicted at max_slots"
+            bank.update(&[c0, det(90.0, 90.0, 110.0, 110.0, 2, 0.05)], 908, hw)
+                .iter()
+                .any(|s| s.slot_id == c1_id)
         );
-        assert!(after_evict.iter().any(|s| s.class_id == 2 && s.visible));
+        let after_evict = bank.update(&[c0, det(90.0, 90.0, 110.0, 110.0, 2, 0.90)], 909, hw);
+        assert!(
+            after_evict.len() == 2
+                && !after_evict.iter().any(|s| s.slot_id == c1_id)
+                && after_evict.iter().any(|s| s.class_id == 2 && s.visible)
+        );
     }
 
     #[test]
     fn persistent_slot_bank_clips_border_boxes_and_rejects_disjoint_zero_iou_match() {
         let hw = [100, 100];
-
-        // 1. Stationary border-straddling box `[-30, 10]` must clip to `[0, 10]` and keep its ID
-        //    even with reid_max_dist_ratio == 0.0.
-        let cfg_clip = TemporalPersistenceConfig::default().with_reid_max_dist_ratio(0.0);
-        let mut bank_clip = PersistentSlotBank::new(cfg_clip).unwrap();
+        let mut bank_clip =
+            PersistentSlotBank::new(TemporalPersistenceConfig::default().with_reid_max_dist_ratio(0.0))
+                .unwrap();
         let a0 = bank_clip.update(&[det(-30.0, 20.0, 10.0, 40.0, 0, 0.9)], 0, hw);
-        assert_eq!(a0.len(), 1);
-        assert_eq!((a0[0].bbox.x1, a0[0].bbox.x2), (0.0, 10.0));
         let a1 = bank_clip.update(&[det(-30.0, 20.0, 10.0, 40.0, 0, 0.9)], 1, hw);
-        assert_eq!(a1.len(), 1);
-        assert_eq!(a1[0].slot_id, a0[0].slot_id, "clipped stationary edge box must retain ID");
-        // Completely out-of-frame zero-area box after clipping is ignored.
         let a2 = bank_clip.update(&[det(-30.0, 20.0, -5.0, 40.0, 1, 0.95)], 2, hw);
-        assert_eq!(a2.len(), 1);
+        assert!(a0.len() == 1 && (a0[0].bbox.x1, a0[0].bbox.x2) == (0.0, 10.0));
+        assert!(a1.len() == 1 && a1[0].slot_id == a0[0].slot_id && a2.len() == 1);
 
-        // 2. match_iou == 0.0 with reid_max_dist_ratio == 0.0 must NEVER match disjoint boxes.
-        let cfg_zero = TemporalPersistenceConfig::default().with_match_iou(0.0).with_reid_max_dist_ratio(0.0);
-        let mut bank_zero = PersistentSlotBank::new(cfg_zero).unwrap();
+        let mut bank_zero = PersistentSlotBank::new(
+            TemporalPersistenceConfig::default().with_match_iou(0.0).with_reid_max_dist_ratio(0.0),
+        )
+        .unwrap();
         let z0 = bank_zero.update(&[det(0.0, 0.0, 10.0, 10.0, 0, 0.9)], 0, hw);
         let z1 = bank_zero.update(&[det(80.0, 80.0, 90.0, 90.0, 0, 0.9)], 1, hw);
-        assert_eq!(z1.len(), 2, "disjoint detection must spawn new slot instead of hijacking zero-IoU slot");
-        assert!(!z1[0].visible && z1[1].visible);
-        assert_ne!(z1[1].slot_id, z0[0].slot_id);
+        assert!(z1.len() == 2 && !z1[0].visible && z1[1].visible && z1[1].slot_id != z0[0].slot_id);
     }
 }

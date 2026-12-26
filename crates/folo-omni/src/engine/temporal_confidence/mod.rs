@@ -223,25 +223,37 @@ impl TemporalConfidenceConfig {
     /// Validate all configuration invariants (even when `enabled == false`).
     pub fn validate(&self) -> Result<()> {
         const CTX: &str = "TemporalConfidenceConfig";
-        check_prob_f32(CTX, "prior_decay", self.prior_decay)?;
+        for (name, v) in [
+            ("prior_decay", self.prior_decay),
+            ("gap_radius_frac", self.gap_radius_frac),
+            ("min_assoc_conf", self.min_assoc_conf),
+            ("spawn_conf", self.spawn_conf),
+            ("miss_decay", self.miss_decay),
+            ("velocity_damping", self.velocity_damping),
+            ("strong_confirm_score", self.strong_confirm_score),
+            ("stationary_record_conf", self.stationary_record_conf),
+        ] {
+            check_prob_f32(CTX, name, v)?;
+        }
+        for (name, v) in [
+            ("continuity_gain", self.continuity_gain),
+            ("assoc_cost_score_weight", self.assoc_cost_score_weight),
+            ("miss_penalty", self.miss_penalty),
+            ("tentative_penalty", self.tentative_penalty),
+            ("stationary_penalty_per_repeat", self.stationary_penalty_per_repeat),
+            ("stationary_penalty_cap", self.stationary_penalty_cap),
+        ] {
+            check_nonneg_f32(CTX, name, v)?;
+        }
+        for (name, v) in [("base_radius_frac", self.base_radius_frac), ("velocity_ema", self.velocity_ema)] {
+            check_unit_open_lo_f32(CTX, name, v)?;
+        }
         check_pos_f32(CTX, "obs_weight", self.obs_weight)?;
-        check_nonneg_f32(CTX, "continuity_gain", self.continuity_gain)?;
-        check_unit_open_lo_f32(CTX, "base_radius_frac", self.base_radius_frac)?;
-        check_prob_f32(CTX, "gap_radius_frac", self.gap_radius_frac)?;
-        check_prob_f32(CTX, "min_assoc_conf", self.min_assoc_conf)?;
-        check_nonneg_f32(CTX, "assoc_cost_score_weight", self.assoc_cost_score_weight)?;
-        check_prob_f32(CTX, "spawn_conf", self.spawn_conf)?;
-        check_prob_f32(CTX, "miss_decay", self.miss_decay)?;
-        check_nonneg_f32(CTX, "miss_penalty", self.miss_penalty)?;
-        check_unit_open_lo_f32(CTX, "velocity_ema", self.velocity_ema)?;
-        check_prob_f32(CTX, "velocity_damping", self.velocity_damping)?;
         ensure_omni!(
             self.min_confirm_hits >= 1,
             "{CTX}: min_confirm_hits must be >= 1, got {}",
             self.min_confirm_hits
         );
-        check_prob_f32(CTX, "strong_confirm_score", self.strong_confirm_score)?;
-        check_nonneg_f32(CTX, "tentative_penalty", self.tentative_penalty)?;
         ensure_omni!(
             self.stationary_radius_frac.is_finite() && (0.0..=0.5).contains(&self.stationary_radius_frac),
             "{CTX}: stationary_radius_frac must be finite and in [0.0, 0.5], got {}",
@@ -252,14 +264,13 @@ impl TemporalConfidenceConfig {
             "{CTX}: stationary_window ({}) exceeds maximum {MAX_STATIONARY_WINDOW}",
             self.stationary_window
         );
-        check_nonneg_f32(CTX, "stationary_penalty_per_repeat", self.stationary_penalty_per_repeat)?;
-        check_nonneg_f32(CTX, "stationary_penalty_cap", self.stationary_penalty_cap)?;
-        check_prob_f32(CTX, "stationary_record_conf", self.stationary_record_conf)?;
-        if let Some(max_area) = self.stationary_max_area_frac {
-            check_unit_open_lo_f32(CTX, "stationary_max_area_frac", max_area)?;
-        }
-        if let Some(max_area) = self.max_area_frac {
-            check_unit_open_lo_f32(CTX, "max_area_frac", max_area)?;
+        for (name, opt) in [
+            ("stationary_max_area_frac", self.stationary_max_area_frac),
+            ("max_area_frac", self.max_area_frac),
+        ] {
+            if let Some(max_area) = opt {
+                check_unit_open_lo_f32(CTX, name, max_area)?;
+            }
         }
         ensure_omni!(
             self.log_odds_clamp.is_finite()
@@ -380,15 +391,14 @@ fn predict_track_center(track: &TrackState, velocity_damping: f64) -> [f64; 2] {
     [track.pos[0] + track.vel[0] * factor, track.pos[1] + track.vel[1] * factor]
 }
 
+use super::tta::cmp_detection_desc as cmp_detections_desc;
+
 #[inline]
-fn cmp_detections_desc(a: &Detection, b: &Detection) -> std::cmp::Ordering {
-    b.score
-        .total_cmp(&a.score)
-        .then_with(|| a.class.cmp(&b.class))
-        .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
-        .then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1))
-        .then_with(|| a.bbox.x2.total_cmp(&b.bbox.x2))
-        .then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2))
+fn cmp_bbox_arr(a: [f32; 4], b: [f32; 4]) -> std::cmp::Ordering {
+    a[0].total_cmp(&b[0])
+        .then_with(|| a[1].total_cmp(&b[1]))
+        .then_with(|| a[2].total_cmp(&b[2]))
+        .then_with(|| a[3].total_cmp(&b[3]))
 }
 
 fn validate_update_inputs(detections: &[Detection], frame_wh: [u32; 2]) -> Result<()> {
@@ -612,86 +622,86 @@ impl TemporalConfidenceFilter {
         let damp = f64::from(self.cfg.velocity_damping);
 
         // 4. Snapshot raw inputs and compute causal track predictions from state <= t - 1.
-        let grace = self.cfg.stationary_grace;
-        let mut raw_scores = Vec::with_capacity(n_dets);
-        let mut centers = Vec::with_capacity(n_dets);
-        let mut eligible = Vec::with_capacity(n_dets);
-        let mut stationary_eligible = Vec::with_capacity(n_dets);
-        let mut repeats = Vec::with_capacity(n_dets);
-        let mut established_stationary = Vec::with_capacity(n_dets);
-        let mut detections_scored = 0usize;
-
-        for d in detections.iter() {
-            let raw = f64::from(d.score);
-            let cx = 0.5 * (f64::from(d.bbox.x1) + f64::from(d.bbox.x2));
-            let cy = 0.5 * (f64::from(d.bbox.y1) + f64::from(d.bbox.y2));
-            let box_area =
-                (f64::from(d.bbox.x2) - f64::from(d.bbox.x1)) * (f64::from(d.bbox.y2) - f64::from(d.bbox.y1));
-            let area_frac = box_area / frame_area;
-            let is_elig = self.is_target_class(d.class)
-                && self.cfg.max_area_frac.is_none_or(|max_f| area_frac <= f64::from(max_f));
-            let is_stat_elig = is_elig
-                && self.cfg.stationary_window > 0
-                && stat_radius > 0.0
-                && self.cfg.stationary_max_area_frac.is_none_or(|max_f| area_frac <= f64::from(max_f));
-            let (rep, est_stat) = if is_stat_elig {
-                self.count_stationary_repeats(d.class, [cx, cy], stat_radius, grace)
-            } else {
-                (0, false)
-            };
-            if is_elig {
-                detections_scored += 1;
-            }
-            raw_scores.push(raw);
-            centers.push([cx, cy]);
-            eligible.push(is_elig);
-            stationary_eligible.push(is_stat_elig);
-            repeats.push(rep);
-            established_stationary.push(est_stat);
+        struct DetMeta {
+            raw: f64,
+            center: [f64; 2],
+            eligible: bool,
+            stat_eligible: bool,
+            repeats: usize,
+            est_stationary: bool,
         }
+        let cfg = &self.cfg;
+        let grace = cfg.stationary_grace;
+        let mut detections_scored = 0usize;
+        let meta: Vec<DetMeta> = detections
+            .iter()
+            .map(|d| {
+                let cx = 0.5 * (f64::from(d.bbox.x1) + f64::from(d.bbox.x2));
+                let cy = 0.5 * (f64::from(d.bbox.y1) + f64::from(d.bbox.y2));
+                let area_frac = ((f64::from(d.bbox.x2) - f64::from(d.bbox.x1))
+                    * (f64::from(d.bbox.y2) - f64::from(d.bbox.y1)))
+                    / frame_area;
+                let eligible = self.is_target_class(d.class)
+                    && cfg.max_area_frac.is_none_or(|max_f| area_frac <= f64::from(max_f));
+                let stat_eligible = eligible
+                    && cfg.stationary_window > 0
+                    && stat_radius > 0.0
+                    && cfg.stationary_max_area_frac.is_none_or(|max_f| area_frac <= f64::from(max_f));
+                let (repeats, est_stationary) = if stat_eligible {
+                    self.count_stationary_repeats(d.class, [cx, cy], stat_radius, grace)
+                } else {
+                    (0, false)
+                };
+                detections_scored += usize::from(eligible);
+                DetMeta {
+                    raw: f64::from(d.score),
+                    center: [cx, cy],
+                    eligible,
+                    stat_eligible,
+                    repeats,
+                    est_stationary,
+                }
+            })
+            .collect();
 
         let pred_centers: Vec<[f64; 2]> = self.tracks.iter().map(|k| predict_track_center(k, damp)).collect();
 
         // 5. Deterministic greedy 1-to-1 kinematic association (strictly guarding against sub-threshold
         //    clutter or stationary distractors hijacking moving tracks).
         let max_assoc_repeats = grace.saturating_add(1);
-        let min_assoc = f64::from(self.cfg.min_assoc_conf);
-        let score_weight = f64::from(self.cfg.assoc_cost_score_weight);
-        let base_r = f64::from(self.cfg.base_radius_frac);
-        let gap_r = f64::from(self.cfg.gap_radius_frac);
+        let (min_assoc, score_weight, base_r, gap_r) = (
+            f64::from(cfg.min_assoc_conf),
+            f64::from(cfg.assoc_cost_score_weight),
+            f64::from(cfg.base_radius_frac),
+            f64::from(cfg.gap_radius_frac),
+        );
         let mut cands: Vec<AssocCandidate> = Vec::new();
         for (ti, trk) in self.tracks.iter().enumerate() {
             let gate = (base_r + gap_r * f64::from(trk.gap)) * scale;
             let p_pred = pred_centers[ti];
-            for (di, d) in detections.iter().enumerate() {
-                if !eligible[di] || d.class != trk.class || raw_scores[di] < min_assoc {
+            for (di, (d, m)) in detections.iter().zip(&meta).enumerate() {
+                if !m.eligible || d.class != trk.class || m.raw < min_assoc {
                     continue;
                 }
-                let c = centers[di];
-                let d_pred = (c[0] - p_pred[0]).hypot(c[1] - p_pred[1]);
-                let d_pos = (c[0] - trk.pos[0]).hypot(c[1] - trk.pos[1]);
-                if repeats[di] > grace {
-                    // Only allow a repeat-heavy detection to match if (a) it is retiring its own
-                    // stationary track at the same spot (`d_pos <= stat_radius`, `repeats == grace + 1`),
-                    // or (b) a moving track arrived at a coordinate without sustained stationary
-                    // occupancy (e.g. an oscillating target revisiting an earlier position).
-                    let retire_own_stationary = d_pos <= stat_radius && repeats[di] <= max_assoc_repeats;
-                    let moving_revisit = d_pos > stat_radius && !established_stationary[di] && trk.has_moved;
+                let d_pred = (m.center[0] - p_pred[0]).hypot(m.center[1] - p_pred[1]);
+                let d_pos = (m.center[0] - trk.pos[0]).hypot(m.center[1] - trk.pos[1]);
+                if m.repeats > grace {
+                    let retire_own_stationary = d_pos <= stat_radius && m.repeats <= max_assoc_repeats;
+                    let moving_revisit = d_pos > stat_radius && !m.est_stationary && trk.has_moved;
                     if !retire_own_stationary && !moving_revisit {
                         continue;
                     }
                 }
                 let dist = d_pred.min(d_pos);
                 if dist <= gate {
-                    let cost = (dist / gate) - score_weight * raw_scores[di];
                     cands.push(AssocCandidate {
                         track_idx: ti,
                         det_idx: di,
                         dist,
                         d_pos,
                         gate,
-                        cost,
-                        raw_score: raw_scores[di],
+                        cost: (dist / gate) - score_weight * m.raw,
+                        raw_score: m.raw,
                         track_id: trk.track_id,
                         bbox: d.bbox.to_array(),
                     });
@@ -703,10 +713,7 @@ impl TemporalConfidenceFilter {
                 .total_cmp(&b.cost)
                 .then_with(|| b.raw_score.total_cmp(&a.raw_score))
                 .then_with(|| a.track_id.cmp(&b.track_id))
-                .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
-                .then_with(|| a.bbox[1].total_cmp(&b.bbox[1]))
-                .then_with(|| a.bbox[2].total_cmp(&b.bbox[2]))
-                .then_with(|| a.bbox[3].total_cmp(&b.bbox[3]))
+                .then_with(|| cmp_bbox_arr(a.bbox, b.bbox))
                 .then_with(|| a.det_idx.cmp(&b.det_idx))
         });
 
@@ -722,68 +729,63 @@ impl TemporalConfidenceFilter {
         }
 
         // 6. Motion- and stationary-gated Bayesian log-odds + confirmation hysteresis updates (in f64).
-        let obs_w = f64::from(self.cfg.obs_weight);
-        let prior_decay = f64::from(self.cfg.prior_decay);
-        let cont_gain = f64::from(self.cfg.continuity_gain);
-        let miss_decay = f64::from(self.cfg.miss_decay);
-        let miss_pen = f64::from(self.cfg.miss_penalty);
-        let vel_ema = f64::from(self.cfg.velocity_ema);
-        let strong_conf = f64::from(self.cfg.strong_confirm_score);
-        let tent_pen = f64::from(self.cfg.tentative_penalty);
-        let stat_pen_step = f64::from(self.cfg.stationary_penalty_per_repeat);
-        let stat_pen_cap = f64::from(self.cfg.stationary_penalty_cap);
-        let record_conf = f64::from(self.cfg.stationary_record_conf);
-        let spawn_conf = f64::from(self.cfg.spawn_conf);
-        let require_motion = self.cfg.require_motion_for_boost;
-        let clamp = f64::from(self.cfg.log_odds_clamp);
-        let grace = self.cfg.stationary_grace;
+        let (obs_w, prior_decay, cont_gain, miss_decay, miss_pen, vel_ema) = (
+            f64::from(cfg.obs_weight),
+            f64::from(cfg.prior_decay),
+            f64::from(cfg.continuity_gain),
+            f64::from(cfg.miss_decay),
+            f64::from(cfg.miss_penalty),
+            f64::from(cfg.velocity_ema),
+        );
+        let (strong_conf, tent_pen, stat_pen_step, stat_pen_cap, record_conf, spawn_conf, clamp) = (
+            f64::from(cfg.strong_confirm_score),
+            f64::from(cfg.tentative_penalty),
+            f64::from(cfg.stationary_penalty_per_repeat),
+            f64::from(cfg.stationary_penalty_cap),
+            f64::from(cfg.stationary_record_conf),
+            f64::from(cfg.spawn_conf),
+            f64::from(cfg.log_odds_clamp),
+        );
+        let require_motion = cfg.require_motion_for_boost;
 
         let mut stationary_penalized = 0usize;
         let mut matched_moving = vec![false; n_dets];
         let mut next_tracks: Vec<TrackState> = Vec::with_capacity(n_tracks + n_dets);
+        let mut eval_obs = |di: usize, moving_revisit: bool| -> (f64, f64, bool) {
+            let obs_lo = obs_w * logit_clamped(meta[di].raw);
+            let excess = if moving_revisit { 0 } else { meta[di].repeats.saturating_sub(grace) };
+            let stat_pen = (stat_pen_step * (excess as f64)).min(stat_pen_cap);
+            stationary_penalized += usize::from(stat_pen > 0.0);
+            (obs_lo, stat_pen, excess > 0)
+        };
+        let emit_score = |log_odds: f64, confirmed_active: bool| -> f32 {
+            let emit_lo = log_odds - if confirmed_active { 0.0 } else { tent_pen };
+            (sigmoid_f64(emit_lo) as f32).clamp(0.0, 1.0)
+        };
 
         for (ti, mut trk) in self.tracks.drain(..).enumerate() {
             if let Some((di, dist, d_pos, gate)) = track_match[ti] {
-                let raw = raw_scores[di];
-                let obs_lo = obs_w * logit_clamped(raw);
+                let m = &meta[di];
                 let moved_step = d_pos > stat_radius;
-                let moving_revisit = moved_step && !established_stationary[di];
-                let excess = if moving_revisit { 0 } else { repeats[di].saturating_sub(grace) };
-                let stat_pen = (stat_pen_step * (excess as f64)).min(stat_pen_cap);
-                let is_stationary = excess > 0;
-                if moved_step && !is_stationary {
-                    matched_moving[di] = true;
-                }
-                if stat_pen > 0.0 {
-                    stationary_penalized += 1;
-                }
-                let moved = !require_motion || !stationary_eligible[di] || moved_step;
-                let allow_boost = !is_stationary && moved;
+                let (obs_lo, stat_pen, is_stationary) = eval_obs(di, moved_step && !m.est_stationary);
+                matched_moving[di] |= moved_step && !is_stationary;
+                let allow_boost = !is_stationary && (!require_motion || !m.stat_eligible || moved_step);
                 let carry = if allow_boost { prior_decay * trk.log_odds.max(0.0) } else { 0.0 };
                 let boost = if allow_boost { cont_gain * (1.0 - dist / gate).clamp(0.0, 1.0) } else { 0.0 };
                 trk.log_odds = (carry + obs_lo + boost - stat_pen).clamp(-clamp, clamp);
 
                 let dt = f64::from(trk.gap) + 1.0;
-                let c = centers[di];
-                let inst_vx = (c[0] - trk.pos[0]) / dt;
-                let inst_vy = (c[1] - trk.pos[1]) / dt;
                 trk.vel = [
-                    vel_ema * inst_vx + (1.0 - vel_ema) * trk.vel[0],
-                    vel_ema * inst_vy + (1.0 - vel_ema) * trk.vel[1],
+                    vel_ema * ((m.center[0] - trk.pos[0]) / dt) + (1.0 - vel_ema) * trk.vel[0],
+                    vel_ema * ((m.center[1] - trk.pos[1]) / dt) + (1.0 - vel_ema) * trk.vel[1],
                 ];
-                trk.pos = c;
+                trk.pos = m.center;
                 trk.hits = trk.hits.saturating_add(1);
                 trk.gap = 0;
-                if moved_step {
-                    trk.has_moved = true;
-                }
-
-                if allow_boost && (trk.hits >= self.cfg.min_confirm_hits || raw >= strong_conf) {
-                    trk.confirmed = true;
-                }
-                let emit_lo = trk.log_odds - if trk.confirmed && !is_stationary { 0.0 } else { tent_pen };
-                detections[di].score = (sigmoid_f64(emit_lo) as f32).clamp(0.0, 1.0);
-
+                trk.has_moved |= moved_step;
+                trk.confirmed |=
+                    allow_boost && (trk.hits >= self.cfg.min_confirm_hits || m.raw >= strong_conf);
+                detections[di].score = emit_score(trk.log_odds, trk.confirmed && !is_stationary);
                 if !is_stationary {
                     next_tracks.push(trk);
                 }
@@ -798,40 +800,27 @@ impl TemporalConfidenceFilter {
 
         // Score unmatched eligible detections and collect track-spawn candidates.
         let mut spawn_cands: Vec<(usize, f64, bool)> = Vec::new();
-        for di in 0..n_dets {
-            if !eligible[di] || det_matched[di] {
+        for (di, m) in meta.iter().enumerate() {
+            if !m.eligible || det_matched[di] {
                 continue;
             }
-            let raw = raw_scores[di];
-            let obs_lo = obs_w * logit_clamped(raw);
-            let excess = repeats[di].saturating_sub(grace);
-            let stat_pen = (stat_pen_step * (excess as f64)).min(stat_pen_cap);
-            let is_stationary = excess > 0;
-            if stat_pen > 0.0 {
-                stationary_penalized += 1;
-            }
+            let (obs_lo, stat_pen, is_stationary) = eval_obs(di, false);
             let init_lo = (obs_lo - stat_pen).clamp(-clamp, clamp);
-            let one_hit_ok = self.cfg.min_confirm_hits <= 1 && (!require_motion || !stationary_eligible[di]);
-            let confirmed = !is_stationary && (raw >= strong_conf || one_hit_ok);
-            let emit_lo = init_lo - if confirmed { 0.0 } else { tent_pen };
-            detections[di].score = (sigmoid_f64(emit_lo) as f32).clamp(0.0, 1.0);
-
-            if !is_stationary && raw >= spawn_conf {
+            let one_hit_ok = self.cfg.min_confirm_hits <= 1 && (!require_motion || !m.stat_eligible);
+            let confirmed = !is_stationary && (m.raw >= strong_conf || one_hit_ok);
+            detections[di].score = emit_score(init_lo, confirmed);
+            if !is_stationary && m.raw >= spawn_conf {
                 spawn_cands.push((di, init_lo, confirmed));
             }
         }
 
-        // Spawn tracks in deterministic geometry + raw-score order so input permutations yield
-        // identical track IDs and eviction outcomes.
         spawn_cands.sort_by(|&(ai, _, _), &(bi, _, _)| {
             let (a, b) = (&detections[ai], &detections[bi]);
-            raw_scores[bi]
-                .total_cmp(&raw_scores[ai])
+            meta[bi]
+                .raw
+                .total_cmp(&meta[ai].raw)
                 .then_with(|| a.class.cmp(&b.class))
-                .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
-                .then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1))
-                .then_with(|| a.bbox.x2.total_cmp(&b.bbox.x2))
-                .then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2))
+                .then_with(|| cmp_bbox_arr(a.bbox.to_array(), b.bbox.to_array()))
                 .then_with(|| ai.cmp(&bi))
         });
         for (di, init_lo, confirmed) in spawn_cands {
@@ -840,7 +829,7 @@ impl TemporalConfidenceFilter {
             next_tracks.push(TrackState {
                 track_id,
                 class: detections[di].class,
-                pos: centers[di],
+                pos: meta[di].center,
                 vel: [0.0, 0.0],
                 log_odds: init_lo,
                 hits: 1,
@@ -850,8 +839,6 @@ impl TemporalConfidenceFilter {
             });
         }
 
-        // Enforce max_tracks cap: evict oldest coasting / lowest log-odds tracks first with
-        // deterministic tie-breaking on track_id.
         if next_tracks.len() > self.cfg.max_tracks {
             next_tracks.sort_by(|a, b| {
                 a.gap
@@ -869,22 +856,20 @@ impl TemporalConfidenceFilter {
 
         // 7. Commit stationary snapshot strictly AFTER scoring frame t, reusing popped buffer capacity.
         if self.cfg.stationary_window > 0 {
-            let mut snap = if self.history.len() >= self.cfg.stationary_window {
-                let mut recycled = self.history.pop_front().unwrap_or_default();
-                recycled.clear();
-                recycled
-            } else {
-                Vec::new()
-            };
+            let mut snap = (self.history.len() >= self.cfg.stationary_window)
+                .then(|| self.history.pop_front())
+                .flatten()
+                .map(|mut v| {
+                    v.clear();
+                    v
+                })
+                .unwrap_or_default();
             while self.history.len() >= self.cfg.stationary_window {
                 self.history.pop_front();
             }
-            for di in 0..n_dets {
-                // Skip detections that just stepped past `stat_radius` along a live track so a
-                // zigzagging moving object cannot populate stationary history around its own path.
-                if stationary_eligible[di] && !matched_moving[di] && raw_scores[di] >= record_conf {
-                    let c = centers[di];
-                    snap.push((detections[di].class, c[0], c[1]));
+            for (di, m) in meta.iter().enumerate() {
+                if m.stat_eligible && !matched_moving[di] && m.raw >= record_conf {
+                    snap.push((detections[di].class, m.center[0], m.center[1]));
                 }
             }
             self.history.push_back(snap);

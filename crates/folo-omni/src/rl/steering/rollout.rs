@@ -1,12 +1,12 @@
 //! Evaluate candidate policies from pixels on reproducible simulator starts.
 //! Never use simulator boxes, class names or event flags to choose an action.
 
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Tensor};
 use folo_data::world::{ActionSpace, Environment, Policy, PolicyKind, ScriptedPolicy, StepOut};
 use folo_data::{Image, Rng, mix_seed};
 use folo_world::images_to_context_tensor;
 
-use crate::engine::OmniModel;
+use crate::engine::{OmniModel, to_cpu_f32_vec};
 use crate::error::{Result, ensure_omni};
 use crate::rl::features::{object_relations, policy_class_map};
 use crate::rl::{OmniActorCritic, OmniRlFeatureMode};
@@ -89,7 +89,7 @@ impl<M: OmniModel> Trials<'_, M> {
             scores.push(score);
             if let Some(traces) = paths.as_deref_mut() {
                 let features = self.features(&images)?;
-                let data = features.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+                let data = to_cpu_f32_vec(&features)?;
                 let mut path = Vec::with_capacity(images.len() * nc.min(MAX_CLASSES));
                 for row in data.chunks_exact(features.dims()[1]) {
                     for j in 0..nc.min(MAX_CLASSES) {
@@ -133,7 +133,7 @@ impl<M: OmniModel> Trials<'_, M> {
                         ac.forward_actor(&f.to_dtype(ac.weight_dtype())?)?.greedy_actions(&self.space)?
                     }
                     Controllers::Candidates(p) => {
-                        let buf = f.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+                        let buf = to_cpu_f32_vec(&f)?;
                         buf.chunks_exact(f.dims()[1])
                             .enumerate()
                             .map(|(i, row)| p[(first + i) / starts].action(&self.space, row, &mut states[i]))

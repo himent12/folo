@@ -472,49 +472,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reward_for_proximity_favors_motion_towards_either_side() {
-        let space = ActionSpace::Discrete { names: vec!["left".into(), "right".into()] };
-        let config = OmniActorCriticConfig {
+    fn dummy_cached_ep(
+        actions_discrete: Vec<u32>,
+        actions_continuous: Vec<f32>,
+        reward: f32,
+        features: Vec<f32>,
+        fdim: usize,
+    ) -> CachedRlEpisode {
+        let ep = OmniRlEpisode {
+            num_frames: 2,
+            frame_shape: [1, 1, 1],
+            frames: vec![0., 0.],
+            actions_discrete,
+            actions_continuous,
+            rewards: Some(vec![reward]),
+            dones: vec![DoneFlag::Running],
+        };
+        CachedRlEpisode::new(ep, features, fdim, OmniRlFeatureMode::ObjectRelations, None, 1.)
+    }
+
+    fn lr_space() -> ActionSpace {
+        ActionSpace::Discrete { names: vec!["left".into(), "right".into()] }
+    }
+
+    fn lr_cfg(hidden_dim: usize) -> OmniActorCriticConfig {
+        OmniActorCriticConfig {
             action: WorldActionConfig::Discrete { num_actions: 2 },
             feature_dim: 19,
             feature_mode: OmniRlFeatureMode::ObjectRelations,
-            hidden_dim: 4,
+            hidden_dim,
             num_layers: 1,
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn reward_for_proximity_favors_motion_towards_either_side() {
+        let space = lr_space();
         let make = |delta: f32| {
-            let mut features = vec![0.; 19];
-            features[16] = delta;
-            features[18] = delta.abs();
-            features
+            let mut f = vec![0.; 19];
+            (f[16], f[18]) = (delta, delta.abs());
+            f
         };
-        let mut motion = Motion::new(2, &space);
-        let mut moments = Vec::new();
-        // Equal coverage of both actions at both distances, so cloning is uninformative.
+        let (mut motion, mut moments) = (Motion::new(2, &space), Vec::new());
         for d in [0.125, 0.875] {
             for (a, shift) in [(0, -0.1), (1, 0.1)] {
-                let mut row = make(d);
-                let mut next = make(d - shift);
+                let (mut row, mut next) = (make(d), make(d - shift));
                 next[0] = shift;
                 row.extend(next);
-                let ep = OmniRlEpisode {
-                    num_frames: 2,
-                    frame_shape: [1, 1, 1],
-                    frames: vec![0., 0.],
-                    actions_discrete: vec![a],
-                    actions_continuous: vec![],
-                    rewards: Some(vec![1. - d]),
-                    dones: vec![DoneFlag::Running],
-                };
-                let cached = CachedRlEpisode::new(ep, row, 19, config.feature_mode, None, 1.);
+                let cached = dummy_cached_ep(vec![a], vec![], 1. - d, row, 19);
                 motion.observe((&cached).into(), 2, &space);
                 moments.push(EpisodeMoments::new((&cached).into(), 3));
             }
         }
         let (weights, reversal) = motion.scores(&moments, 2, &space).unwrap();
         assert!(reversal.is_none());
-        let ac = OmniActorCritic::new(config, &mut Rng::seed(1)).unwrap();
+        let ac = OmniActorCritic::new(lr_cfg(4), &mut Rng::seed(1)).unwrap();
         ac.actor.set_motion_scores(&weights, 1, None).unwrap();
         let input = Tensor::from_vec([make(-0.4), make(0.4)].concat(), [2, 19]).unwrap();
         assert_eq!(
@@ -526,50 +539,32 @@ mod tests {
 
     #[test]
     fn reversed_motion_can_override_an_attractive_pair() {
-        let space = ActionSpace::Discrete { names: vec!["left".into(), "right".into()] };
+        let space = lr_space();
         let mut motion = Motion::new(2, &space);
-        // Class one normally moves left under action zero and right under action one.
-        motion.cross[2] = -0.1;
-        motion.cross[3] = 0.1;
+        (motion.cross[2], motion.cross[3]) = (-0.1, 0.1);
         let mut change = [[0.; 2]; MAX_GEOSPATIAL_PAIRWISE_CLASSES];
-        change[1][0] = 0.1;
-        // It is to the right of class zero. Asking it to move left moves it farther right.
-        for n in 1..=16 {
-            motion.responses.observe(n, 0, change, &[0.5, 0., 0.5]);
-            if n == 1 {
-                assert!(motion.reversal(2, None).is_none());
+        let mut feed = |motion: &mut Motion,
+                        range: std::ops::RangeInclusive<u64>,
+                        act: usize,
+                        dx: f32,
+                        rel: &[f32; 3]| {
+            change[1][0] = dx;
+            for n in range {
+                motion.responses.observe(n, act, change, rel);
+                if n == 1 {
+                    assert!(motion.reversal(2, None).is_none());
+                }
             }
-        }
-        // A slower rightward command can have a negative centered response.
-        // Repeated rightward motion alone must not activate a reversal.
-        for n in 17..=32 {
-            motion.responses.observe(n, 0, change, &[-0.5, 0., 0.5]);
-        }
-        assert!(motion.reversal(2, None).is_none());
-        change[1][0] = 0.15;
-        for n in 33..=96 {
-            motion.responses.observe(n, 1, change, &[0.5, 0., 0.5]);
-        }
-        // Only the other action has shown movement in its usual direction.
-        assert!(motion.reversal(2, None).is_none());
-        change[1][0] = -0.1;
-        for n in 97..=160 {
-            motion.responses.observe(n, 0, change, &[-0.5, 0., 0.5]);
-        }
-        for n in 161..=176 {
-            motion.responses.observe(n, 1, change, &[-0.5, 0., 0.5]);
-        }
-        let reversal = motion.reversal(2, None).unwrap();
-        let config = OmniActorCriticConfig {
-            action: WorldActionConfig::Discrete { num_actions: 2 },
-            feature_dim: 19,
-            feature_mode: OmniRlFeatureMode::ObjectRelations,
-            hidden_dim: 14,
-            num_layers: 1,
-            ..Default::default()
         };
-        let ac = OmniActorCritic::new(config, &mut Rng::seed(1)).unwrap();
-        // Without a penalty, positive dx favors left and negative dx favors right.
+        feed(&mut motion, 1..=16, 0, 0.1, &[0.5, 0., 0.5]);
+        feed(&mut motion, 17..=32, 0, 0.1, &[-0.5, 0., 0.5]);
+        assert!(motion.reversal(2, None).is_none());
+        feed(&mut motion, 33..=96, 1, 0.15, &[0.5, 0., 0.5]);
+        assert!(motion.reversal(2, None).is_none());
+        feed(&mut motion, 97..=160, 0, -0.1, &[-0.5, 0., 0.5]);
+        feed(&mut motion, 161..=176, 1, -0.1, &[-0.5, 0., 0.5]);
+        let reversal = motion.reversal(2, None).unwrap();
+        let ac = OmniActorCritic::new(lr_cfg(14), &mut Rng::seed(1)).unwrap();
         ac.actor.set_motion_scores(&[1., -1., 0., 0.], 1, Some(&reversal)).unwrap();
         let mut rows = vec![0.; 38];
         rows[16..19].copy_from_slice(&[0.5, 0., 0.5]);
@@ -585,26 +580,7 @@ mod tests {
     fn constant_returns_cannot_be_normalized_into_a_preference() {
         let episodes: Vec<_> = [0., 0., 0., 0., 0.25, 0.25]
             .into_iter()
-            .map(|x| {
-                let episode = OmniRlEpisode {
-                    num_frames: 2,
-                    frame_shape: [1, 1, 1],
-                    frames: vec![0., 0.],
-                    actions_discrete: vec![0],
-                    actions_continuous: vec![],
-                    rewards: Some(vec![5.]),
-                    dones: vec![DoneFlag::Running],
-                };
-                let cached = CachedRlEpisode::new(
-                    episode,
-                    vec![x, 0.],
-                    1,
-                    OmniRlFeatureMode::ObjectRelations,
-                    None,
-                    1.,
-                );
-                EpisodeMoments::new((&cached).into(), 1)
-            })
+            .map(|x| EpisodeMoments::new((&dummy_cached_ep(vec![0], vec![], 5., vec![x, 0.], 1)).into(), 1))
             .collect();
         assert_eq!(EpisodeMoments::slopes(&episodes), (vec![0.], vec![false]));
     }
@@ -617,18 +593,8 @@ mod tests {
         // A rare change of control affects only the vertical displacement. The
         // fixed horizontal drift is a difference of two representable f32 values.
         for (count, delta) in [(1, 1. / 8192.), (4095, 0.)] {
-            let episode = OmniRlEpisode {
-                num_frames: 2,
-                frame_shape: [1, 1, 1],
-                frames: vec![0., 0.],
-                actions_discrete: vec![],
-                actions_continuous: vec![0.75 + delta],
-                rewards: Some(vec![1.]),
-                dones: vec![DoneFlag::Running],
-            };
             let features = vec![2_f32.powi(-44), 0., 0., 0., 0.125, 0., delta, 0.];
-            let cached =
-                CachedRlEpisode::new(episode, features, 4, OmniRlFeatureMode::ObjectRelations, None, 1.);
+            let cached = dummy_cached_ep(vec![], vec![0.75 + delta], 1., features, 4);
             for _ in 0..count {
                 motion.observe((&cached).into(), 2, &space);
             }

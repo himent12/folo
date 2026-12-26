@@ -21,12 +21,10 @@ use folo_vision::boxes::Xyxy;
 use folo_vision::nms::{Detection, NmsConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{
-    OmniError, Result, builder_setters, check_ge1, check_prob_f32, check_unit_open_lo_f32, ensure_omni,
-};
+use crate::error::{OmniError, Result, builder_setters, check_ge1, check_unit_open_lo_f32, ensure_omni};
 
 use super::OmniModel;
-use super::helpers::{check_wasm_gpu_readback, encode_single_frame, validate_omni_model_codec};
+use super::helpers::{check_wasm_gpu_readback, validate_omni_model_codec, validate_rgb24_image};
 
 /// Minimum exclusive centered crop ratio allowed in [`OmniTtaConfig::crop_scales`].
 pub const MIN_CROP_SCALE: f32 = 0.25;
@@ -234,6 +232,17 @@ fn validate_detection_finite(det: &Detection, caller: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_crop_in_bounds(crop: TtaCropRect, img_w: u32, img_h: u32, label: &str) -> Result<()> {
+    ensure_omni!(
+        crop.width > 0
+            && crop.height > 0
+            && crop.x.checked_add(crop.width).is_some_and(|e| e <= img_w)
+            && crop.y.checked_add(crop.height).is_some_and(|e| e <= img_h),
+        "{label}: crop {crop:?} out of bounds for {img_w}x{img_h}"
+    );
+    Ok(())
+}
+
 /// Map one detection from a resized `[view_w, view_h]` augmented view (optionally horizontally
 /// flipped) back into original `[img_w, img_h]` pixel coordinates, remapping class IDs via
 /// `flip_class_map` when `flipped` is `true`.
@@ -255,13 +264,7 @@ pub fn unmap_view_detection(
         vw > 0 && vh > 0 && img_w > 0 && img_h > 0,
         "unmap_view_detection: view_size {view_size:?} and image_size {image_size:?} must be non-zero"
     );
-    ensure_omni!(
-        crop.width > 0
-            && crop.height > 0
-            && crop.x.checked_add(crop.width).is_some_and(|e| e <= img_w)
-            && crop.y.checked_add(crop.height).is_some_and(|e| e <= img_h),
-        "unmap_view_detection: crop {crop:?} out of bounds for {img_w}x{img_h}"
-    );
+    check_crop_in_bounds(crop, img_w, img_h, "unmap_view_detection")?;
     let class = if flipped {
         match flip_class_map {
             Some(map) => {
@@ -404,14 +407,8 @@ pub fn fuse_tta_views_with_crops(
         "fuse_tta_views_with_crops: view_crops len ({}) != views len ({num_views})",
         view_crops.len()
     );
-    for (vi, crop) in view_crops.iter().enumerate() {
-        ensure_omni!(
-            crop.width > 0
-                && crop.height > 0
-                && crop.x.checked_add(crop.width).is_some_and(|e| e <= img_w)
-                && crop.y.checked_add(crop.height).is_some_and(|e| e <= img_h),
-            "fuse_tta_views_with_crops: view_crops[{vi}] ({crop:?}) out of bounds for {img_w}x{img_h}"
-        );
+    for (vi, &crop) in view_crops.iter().enumerate() {
+        check_crop_in_bounds(crop, img_w, img_h, &format!("fuse_tta_views_with_crops: view_crops[{vi}]"))?;
     }
     check_unit_open_lo_f32("fuse_tta_views_with_crops", "fusion_iou", fusion_iou)?;
     ensure_omni!(
@@ -420,20 +417,28 @@ pub fn fuse_tta_views_with_crops(
     );
 
     let (fw, fh) = (f64::from(img_w), f64::from(img_h));
-    let total_raw: usize = views.iter().map(Vec::len).sum();
-    let mut entries: Vec<(usize, Detection)> = Vec::with_capacity(total_raw);
+    let clip_box = |b: [f64; 4]| -> Option<Xyxy> {
+        let [x1, y1, x2, y2] = [
+            b[0].clamp(0.0, fw) as f32,
+            b[1].clamp(0.0, fh) as f32,
+            b[2].clamp(0.0, fw) as f32,
+            b[3].clamp(0.0, fh) as f32,
+        ];
+        (x2 > x1 && y2 > y1).then_some(Xyxy::new(x1, y1, x2, y2))
+    };
+    let mut entries: Vec<(usize, Detection)> = Vec::with_capacity(views.iter().map(Vec::len).sum());
     for (view_idx, dets) in views.iter().enumerate() {
         for &det in dets {
             validate_detection_finite(&det, "fuse_tta_views_with_crops")?;
-            if det.score == 0.0 {
-                continue;
-            }
-            let x1 = f64::from(det.bbox.x1).clamp(0.0, fw) as f32;
-            let y1 = f64::from(det.bbox.y1).clamp(0.0, fh) as f32;
-            let x2 = f64::from(det.bbox.x2).clamp(0.0, fw) as f32;
-            let y2 = f64::from(det.bbox.y2).clamp(0.0, fh) as f32;
-            if x2 > x1 && y2 > y1 {
-                entries.push((view_idx, Detection { bbox: Xyxy::new(x1, y1, x2, y2), ..det }));
+            if det.score != 0.0
+                && let Some(bbox) = clip_box([
+                    f64::from(det.bbox.x1),
+                    f64::from(det.bbox.y1),
+                    f64::from(det.bbox.x2),
+                    f64::from(det.bbox.y2),
+                ])
+            {
+                entries.push((view_idx, Detection { bbox, ..det }));
             }
         }
     }
@@ -514,44 +519,14 @@ pub fn fuse_tta_views_with_crops(
         if !score.is_finite() || score <= 0.0 {
             continue;
         }
-        let x1 = c.fused_box[0].clamp(0.0, fw) as f32;
-        let y1 = c.fused_box[1].clamp(0.0, fh) as f32;
-        let x2 = c.fused_box[2].clamp(0.0, fw) as f32;
-        let y2 = c.fused_box[3].clamp(0.0, fh) as f32;
-        if x2 > x1 && y2 > y1 {
-            out.push(Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class: c.class });
+        if let Some(bbox) = clip_box(c.fused_box) {
+            out.push(Detection { bbox, score, class: c.class });
         }
     }
 
     out.sort_unstable_by(cmp_detection_desc);
     out.truncate(max_det);
     Ok(out)
-}
-
-fn validate_image(image: &Image, caller: &str) -> Result<()> {
-    ensure_omni!(
-        image.width > 0 && image.height > 0,
-        "{caller}: image dimensions must be non-zero, got {}x{}",
-        image.width,
-        image.height
-    );
-    let expected = (image.width as usize)
-        .checked_mul(image.height as usize)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or_else(|| {
-        OmniError::Invalid(format!(
-            "{caller}: image dimensions {}x{} overflow buffer length",
-            image.width, image.height
-        ))
-    })?;
-    ensure_omni!(
-        image.data.len() == expected,
-        "{caller}: image buffer length {} != {}x{}x3 ({expected})",
-        image.data.len(),
-        image.width,
-        image.height
-    );
-    Ok(())
 }
 
 fn crop_image(image: &Image, rect: TtaCropRect) -> Image {
@@ -576,43 +551,25 @@ fn build_flipped_nms<'a>(nms: &'a NmsConfig, flip_class_map: Option<&[u32]>) -> 
     }
     let mut flipped = nms.clone();
     if let Some(ref orig_classes) = nms.classes {
-        let mut mapped = Vec::new();
-        for (flip_c, &orig_c) in map.iter().enumerate() {
-            if orig_classes.contains(&orig_c) {
-                mapped.push(flip_c as u32);
-            }
-        }
-        flipped.classes = Some(mapped);
+        flipped.classes = Some(
+            map.iter()
+                .enumerate()
+                .filter_map(|(fc, oc)| orig_classes.contains(oc).then_some(fc as u32))
+                .collect(),
+        );
     }
     if nms.per_class_conf.is_some() {
-        let mut mapped = BTreeMap::new();
-        for (flip_c, &orig_c) in map.iter().enumerate() {
-            let thr = nms.conf_for_class(orig_c);
-            if thr.to_bits() != nms.conf.to_bits() {
-                mapped.insert(flip_c as u32, thr);
-            }
-        }
+        let mapped: BTreeMap<u32, f32> = map
+            .iter()
+            .enumerate()
+            .filter_map(|(fc, &oc)| {
+                let thr = nms.conf_for_class(oc);
+                (thr.to_bits() != nms.conf.to_bits()).then_some((fc as u32, thr))
+            })
+            .collect();
         flipped.per_class_conf = (!mapped.is_empty()).then_some(mapped);
     }
     Cow::Owned(flipped)
-}
-
-fn detect_view_image<M: OmniModel>(
-    model: &M,
-    view: &Image,
-    nms: &NmsConfig,
-    iou_alpha: f32,
-) -> Result<Vec<Detection>> {
-    let omni = model.omni_model();
-    let _ng = no_grad();
-    if model.codec().is_pixel_identity() {
-        omni.detect_image(view, nms, iou_alpha)
-    } else {
-        let z = encode_single_frame(model, view, omni.device(), omni.weight_dtype(), "detect_image_tta")?;
-        let (head, _, _) = omni.forward_vision_inner(&z, None, true)?;
-        let mut batch = head.detections(nms, iou_alpha)?;
-        Ok(batch.pop().unwrap_or_default())
-    }
 }
 
 /// Run multi-scale and horizontal-flip Test-Time Augmentation over any [`OmniModel`]
@@ -640,23 +597,9 @@ pub fn detect_image_tta<M: OmniModel>(
     cfg: &OmniTtaConfig,
 ) -> Result<OmniTtaOutput> {
     check_wasm_gpu_readback(model.omni_model().device(), "detect_image_tta")?;
-    validate_image(image, "detect_image_tta")?;
+    validate_rgb24_image(image, "detect_image_tta")?;
     validate_omni_model_codec(model, "detect_image_tta")?;
-    check_prob_f32("detect_image_tta", "iou_alpha", iou_alpha)?;
-    ensure_omni!(
-        nms.conf.is_finite() && nms.iou.is_finite(),
-        "detect_image_tta: nms conf ({}) and iou ({}) must be finite",
-        nms.conf,
-        nms.iou
-    );
-    if let Some(ref map) = nms.per_class_conf {
-        for (&cls, &thr) in map {
-            ensure_omni!(
-                thr.is_finite() && (0.0..=1.0).contains(&thr),
-                "detect_image_tta: nms.per_class_conf[{cls}] must be finite and in [0.0, 1.0], got {thr}"
-            );
-        }
-    }
+    super::tiled::validate_nms_and_alpha_for(nms, iou_alpha, "detect_image_tta")?;
     let num_classes = model.omni_model().config().num_classes;
     cfg.validate_for_classes(num_classes)?;
 
@@ -684,36 +627,6 @@ pub fn detect_image_tta<M: OmniModel>(
         cfg.min_view_votes
     );
 
-    // Single canonical full-frame view fast path (matches `detect_image` after clipping & sorting).
-    if !cfg.flip_lr && crop_rects.len() == 1 && crop_rects[0] == full_rect {
-        if image_size == model_size {
-            let raw = detect_view_image(model, image, nms, iou_alpha)?;
-            let (fw, fh) = (image.width as f32, image.height as f32);
-            let mut dets = Vec::with_capacity(raw.len());
-            for d in raw {
-                validate_detection_finite(&d, "detect_image_tta")?;
-                let c = d.bbox.clip(fw, fh);
-                if c.x2 > c.x1 && c.y2 > c.y1 {
-                    dets.push(Detection { bbox: c, ..d });
-                }
-            }
-            dets.sort_unstable_by(cmp_detection_desc);
-            dets.truncate(nms.max_det);
-            return Ok(OmniTtaOutput { detections: dets, num_views: 1, image_size });
-        }
-        let resized = resize_frame(image, model_size, ResizeMode::Stretch);
-        let raw = detect_view_image(model, &resized, nms, iou_alpha)?;
-        let mut dets = Vec::with_capacity(raw.len());
-        for d in raw {
-            if let Some(mapped) = unmap_view_detection(d, full_rect, model_size, image_size, false, None)? {
-                dets.push(mapped);
-            }
-        }
-        dets.sort_unstable_by(cmp_detection_desc);
-        dets.truncate(nms.max_det);
-        return Ok(OmniTtaOutput { detections: dets, num_views: 1, image_size });
-    }
-
     let has_full_view = crop_rects.contains(&full_rect);
     let flipped_nms = cfg.flip_lr.then(|| build_flipped_nms(nms, cfg.flip_class_map.as_deref()));
     let mut per_view_dets: Vec<Vec<Detection>> = Vec::with_capacity(num_views);
@@ -729,37 +642,28 @@ pub fn detect_image_tta<M: OmniModel>(
             Cow::Owned(resize_frame(&cropped, model_size, ResizeMode::Stretch))
         };
 
-        let raw = detect_view_image(model, &view_img, nms, iou_alpha)?;
-        let mut mapped = Vec::with_capacity(raw.len());
-        for d in raw {
-            if let Some(m) = unmap_view_detection(d, rect, model_size, image_size, false, None)?
-                && !(is_zoomed_with_full && touches_interior_crop_edge(m.bbox, rect, image_size))
-            {
-                mapped.push(m);
-            }
-        }
-        per_view_dets.push(mapped);
-        per_view_crops.push(rect);
-
-        if let Some(ref f_nms) = flipped_nms {
-            let flipped_img = view_img.oriented(2);
-            let raw_flip = detect_view_image(model, &flipped_img, f_nms, iou_alpha)?;
-            let mut mapped_flip = Vec::with_capacity(raw_flip.len());
-            for d in raw_flip {
-                if let Some(m) = unmap_view_detection(
-                    d,
-                    rect,
-                    model_size,
-                    image_size,
-                    true,
-                    cfg.flip_class_map.as_deref(),
-                )? && !(is_zoomed_with_full && touches_interior_crop_edge(m.bbox, rect, image_size))
+        let mut push_view = |img: &Image, view_nms: &NmsConfig, flipped: bool| -> Result<()> {
+            let raw = {
+                let _ng = no_grad();
+                model.detect_image(img, view_nms, iou_alpha)?
+            };
+            let fcm = flipped.then_some(cfg.flip_class_map.as_deref()).flatten();
+            let mut mapped = Vec::with_capacity(raw.len());
+            for d in raw {
+                if let Some(m) = unmap_view_detection(d, rect, model_size, image_size, flipped, fcm)?
+                    && !(is_zoomed_with_full && touches_interior_crop_edge(m.bbox, rect, image_size))
                 {
-                    mapped_flip.push(m);
+                    mapped.push(m);
                 }
             }
-            per_view_dets.push(mapped_flip);
+            per_view_dets.push(mapped);
             per_view_crops.push(rect);
+            Ok(())
+        };
+        push_view(&view_img, nms, false)?;
+        if let Some(ref f_nms) = flipped_nms {
+            let flipped_img = view_img.oriented(2);
+            push_view(&flipped_img, f_nms, true)?;
         }
     }
 

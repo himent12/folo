@@ -11,10 +11,12 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use crate::engine::helpers::{PrevN3Tag, perception_weights_sig};
 use crate::engine::{BatchedOmniState, OmniRolloutState};
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
+use crate::model::fast_infer::device_cache_key;
 use crate::model::ops::{match_dtype, spatial_max_safe, upsample_to};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext};
 
 use super::config::{MAX_GEOSPATIAL_PAIRWISE_CLASSES, OmniRlFeatureMode};
+use super::dist::move_to;
 
 const GEOSPATIAL_EPS: f32 = 1e-6;
 const OMNI_RL_COORD_GRID_NS: u8 = 12;
@@ -24,14 +26,6 @@ const OMNI_RL_GEO_CACHE_CAP: usize = 64;
 thread_local! {
     static CPU_COORD_GRID_CACHE: RefCell<HashMap<(usize, [usize; 4]), Tensor>> = RefCell::new(HashMap::new());
     static CPU_PAIRWISE_IDX_CACHE: RefCell<HashMap<(usize, bool), (Tensor, Tensor)>> = RefCell::new(HashMap::new());
-}
-
-#[inline]
-fn device_cache_key(dev: Device) -> u64 {
-    match dev {
-        Device::Cpu => 0,
-        Device::Gpu(id) => (id as u64) + 1,
-    }
 }
 
 fn cached_cpu_or_gpu<K, V>(
@@ -119,8 +113,8 @@ fn cached_coord_grid_1d(len: usize, shape: [usize; 4], device: Device) -> Result
             let denom = (len - 1) as f64;
             (0..len).map(|i| (-1.0 + 2.0 * (i as f64) / denom) as f32).collect()
         };
-        let t = Tensor::from_vec(vals, shape)?;
-        Ok(if device.is_cpu() { t } else { t.to_device(device)? }.detach())
+        let t = move_to(Tensor::from_vec(vals, shape)?, device)?;
+        Ok(t.detach())
     })
 }
 
@@ -137,12 +131,8 @@ fn cached_pairwise_indices(k: usize, device: Device, flat: bool) -> Result<(Tens
                 idx_j.push(if flat { j * k + i } else { j } as u32);
             }
         }
-        let mut ti = Tensor::from_vec(idx_i, [num_pairs])?;
-        let mut tj = Tensor::from_vec(idx_j, [num_pairs])?;
-        if !device.is_cpu() {
-            ti = ti.to_device(device)?;
-            tj = tj.to_device(device)?;
-        }
+        let ti = move_to(Tensor::from_vec(idx_i, [num_pairs])?, device)?;
+        let tj = move_to(Tensor::from_vec(idx_j, [num_pairs])?, device)?;
         Ok((ti.detach(), tj.detach()))
     })
 }
@@ -540,6 +530,20 @@ pub fn extract_rl_features_from_batched_state(
     extract_rl_features_from_batched_state_mode(omni, state, active_branches, OmniRlFeatureMode::LegacyPool)
 }
 
+fn extract_batched_mapped(
+    omni: &FoloOmniModel,
+    state: &BatchedOmniState,
+    mode: OmniRlFeatureMode,
+    mut map: impl FnMut(&Tensor) -> Result<Tensor>,
+) -> Result<OmniRlFeatures> {
+    let ctx_in = map(&state.context)?;
+    let mem_in = state.memory.as_ref().map(&mut map).transpose()?;
+    let prev_n3_in = reusable_prev_n3(omni, &state.context, &state.prev_n3, state.prev_n3_tag)
+        .map(&mut map)
+        .transpose()?;
+    extract_from_context_and_mem(omni, &ctx_in, prev_n3_in.as_ref(), mem_in.as_ref(), mode)
+}
+
 /// Extract `[active_branches, feature_dim]` RL state features from [`BatchedOmniState`] under `mode`.
 pub fn extract_rl_features_from_batched_state_mode(
     omni: &FoloOmniModel,
@@ -552,13 +556,9 @@ pub fn extract_rl_features_from_batched_state_mode(
     validate_memory_for_model(omni, state.memory.as_ref(), b, CALLER)?;
     let active = active_branches.unwrap_or(b);
     ensure_omni!(active > 0 && active <= b, "{CALLER}: active_branches ({active}) out of range 1..={b}");
-    let slice =
-        |t: &Tensor| -> Result<Tensor> { Ok(if active == b { t.clone() } else { t.narrow(0, 0, active)? }) };
-    let ctx_in = slice(&state.context)?;
-    let mem_in = state.memory.as_ref().map(slice).transpose()?;
-    let prev_n3_in =
-        reusable_prev_n3(omni, &state.context, &state.prev_n3, state.prev_n3_tag).map(slice).transpose()?;
-    extract_from_context_and_mem(omni, &ctx_in, prev_n3_in.as_ref(), mem_in.as_ref(), mode)
+    extract_batched_mapped(omni, state, mode, |t| {
+        Ok(if active == b { t.clone() } else { t.narrow(0, 0, active)? })
+    })
 }
 
 pub(crate) fn extract_rl_features_for_batched_slots(
@@ -581,15 +581,8 @@ pub(crate) fn extract_rl_features_for_batched_slots(
             Ok(s as u32)
         })
         .collect::<Result<_>>()?;
-    let dev = state.context.device();
-    let idx = Tensor::from_vec(ids, [slots.len()])?;
-    let idx = if dev.is_cpu() { idx } else { idx.to_device(dev)? };
-    let ctx_in = state.context.index_select(0, &idx)?;
-    let mem_in = state.memory.as_ref().map(|m| m.index_select(0, &idx)).transpose()?;
-    let prev_n3_in = reusable_prev_n3(omni, &state.context, &state.prev_n3, state.prev_n3_tag)
-        .map(|p| p.index_select(0, &idx))
-        .transpose()?;
-    extract_from_context_and_mem(omni, &ctx_in, prev_n3_in.as_ref(), mem_in.as_ref(), mode)
+    let idx = move_to(Tensor::from_vec(ids, [slots.len()])?, state.context.device())?;
+    extract_batched_mapped(omni, state, mode, |t| Ok(t.index_select(0, &idx)?))
 }
 
 pub(crate) fn extract_rl_features_from_states(

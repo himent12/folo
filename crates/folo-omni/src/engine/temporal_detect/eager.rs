@@ -63,6 +63,56 @@ pub(super) fn build_prepared_prior_from_neck(
 }
 
 impl<M: OmniModel> TemporalDetectEngine<M> {
+    pub(super) fn roll_action_history(
+        &self,
+        prev_action_tensor: Option<&Tensor>,
+        null_step: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let context_len = self.rollout.model().config().context_len;
+        let use_history = self.rollout.model().supports_action_history() && context_len > 1;
+        let prev_hist = &self.rollout.state().action_history;
+        if !use_history {
+            return Ok(prev_hist.clone());
+        }
+        let step_tok = match prev_action_tensor.or(null_step) {
+            Some(t) => t.clone(),
+            None => self.rollout.null_action_step_tensor(true)?,
+        };
+        let tail = prev_hist.narrow(1, 1, context_len - 1)?;
+        ensure_tight_dense(&Tensor::cat(&[tail, step_tok], 1)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_next_rollout_state(
+        &self,
+        next_context: Tensor,
+        next_action_history: Tensor,
+        next_live_memory: Option<Tensor>,
+        last_future: Option<crate::model::FuturePyramid>,
+        resolved_prev_n3: Option<Tensor>,
+        philox_inc: u64,
+    ) -> OmniRolloutState {
+        let omni = self.rollout.omni_model();
+        let prev_state = self.rollout.state();
+        let state_prev_n3 = if omni.object_prior.is_some() && omni.config().context_len >= 2 {
+            resolved_prev_n3
+        } else {
+            None
+        };
+        let state_prev_n3_tag = state_prev_n3.as_ref().map(|_| self.rollout.make_prev_n3_tag(&next_context));
+        OmniRolloutState {
+            context: next_context,
+            action_history: next_action_history,
+            memory: next_live_memory,
+            last_future,
+            prev_n3: state_prev_n3,
+            prev_n3_tag: state_prev_n3_tag,
+            step: prev_state.step + 1,
+            seed: prev_state.seed,
+            philox_counter: prev_state.philox_counter + philox_inc,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_eager_step(
         &mut self,
@@ -117,6 +167,20 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         })
     }
 
+    fn encode_percept_neck(
+        &self,
+        frame: &Image,
+        frame_latent: &Tensor,
+    ) -> Result<(OmniNeckFeatures, Tensor)> {
+        let omni = self.rollout.omni_model();
+        let frame_percept = if omni.config().pixel_perception {
+            image_to_neg_one_tensor(frame, self.rollout.device(), self.rollout.dtype())?
+        } else {
+            frame_latent.clone()
+        };
+        encode_neck_and_scene(omni, &frame_percept)
+    }
+
     pub(super) fn run_cold_start_frame(
         &mut self,
         prepared_frame: &Image,
@@ -124,32 +188,28 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         frame_index: u64,
         caller: &str,
     ) -> Result<TemporalDetectOutput> {
-        let device = self.rollout.device();
-        let dtype = self.rollout.dtype();
-        let frame_latent = encode_single_frame(self.rollout.model(), prepared_frame, device, dtype, caller)?;
+        let frame_latent = encode_single_frame(
+            self.rollout.model(),
+            prepared_frame,
+            self.rollout.device(),
+            self.rollout.dtype(),
+            caller,
+        )?;
 
         let _ng = no_grad();
         with_autocast(false, || -> Result<TemporalDetectOutput> {
             let omni = self.rollout.omni_model();
             let [img_w, img_h] = omni.config().image_size;
-            let pixel_hw = [img_h, img_w];
-
-            let frame_percept = if omni.config().pixel_perception {
-                image_to_neg_one_tensor(prepared_frame, device, dtype)?
-            } else {
-                frame_latent.clone()
-            };
-            let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &frame_percept)?;
+            let (neck_raw, scene_vec) = self.encode_percept_neck(prepared_frame, &frame_latent)?;
             let (head, cls_maps_det) =
-                omni.detect_head.forward_with_cls_maps_mode(&neck_raw, pixel_hw, true)?;
+                omni.detect_head.forward_with_cls_maps_mode(&neck_raw, [img_h, img_w], true)?;
             let detections = head.detections(&self.nms, self.iou_alpha)?.pop().unwrap_or_default();
 
             let context_len = omni.config().context_len;
             let init_ctx = if context_len == 1 {
                 frame_latent
             } else {
-                let parts: Vec<Tensor> = (0..context_len).map(|_| frame_latent.clone()).collect();
-                Tensor::cat(&parts, 1)?
+                Tensor::cat(&vec![frame_latent; context_len], 1)?
             };
 
             let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
@@ -192,13 +252,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         frame: &Image,
         prev_action_tensor: Option<&Tensor>,
     ) -> Result<TemporalDetectOutput> {
-        let device = self.rollout.device();
-        let dtype = self.rollout.dtype();
         let frame_latent = encode_single_frame(
             self.rollout.model(),
             frame,
-            device,
-            dtype,
+            self.rollout.device(),
+            self.rollout.dtype(),
             "TemporalDetectEngine::detect_next",
         )?;
         let context_len = self.rollout.model().config().context_len;
@@ -208,68 +266,43 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         with_autocast(false, || -> Result<TemporalDetectOutput> {
             let omni = self.rollout.omni_model();
             let [img_w, img_h] = omni.config().image_size;
-            let pixel_hw = [img_h, img_w];
-
-            let frame_percept = if omni.config().pixel_perception {
-                image_to_neg_one_tensor(frame, device, dtype)?
-            } else {
-                frame_latent.clone()
-            };
-            let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &frame_percept)?;
+            let (neck_raw, scene_vec) = self.encode_percept_neck(frame, &frame_latent)?;
             let prev_state = self.rollout.state();
-            let next_action_history = if use_history {
-                let step_tok = match prev_action_tensor {
-                    Some(t) => t.clone(),
-                    None => self.rollout.null_action_step_tensor(true)?,
-                };
-                let tail = prev_state.action_history.narrow(1, 1, context_len - 1)?;
-                ensure_tight_dense(&Tensor::cat(&[tail, step_tok], 1)?)?
-            } else {
-                prev_state.action_history.clone()
-            };
+            let next_action_history = self.roll_action_history(prev_action_tensor, None)?;
 
             let want_fusion = self.use_predictive_fusion && omni.predictive_gate.is_some();
             let has_memory = prev_state.memory.is_some();
-            let (action_prior, next_live_memory) = if let Some(act_t) = prev_action_tensor {
-                let full_prev_action = if use_history { &next_action_history } else { act_t };
-                if want_fusion || has_memory {
-                    let prev_pp = self.resolve_prev_prepared_prior(&prev_state.context)?;
-                    self.advance_action_transition(
-                        &prev_state.context,
-                        full_prev_action,
-                        prev_state.memory.as_ref(),
-                        prev_pp.as_ref(),
-                        want_fusion,
-                    )?
+            let has_act = prev_action_tensor.is_some();
+            let need_null_mem = has_memory && self.pending_null_memory.is_none();
+            let need_null_prior = want_fusion && self.pending_prior.is_none();
+            let run_transition =
+                if has_act { want_fusion || has_memory } else { need_null_mem || need_null_prior };
+            let (action_prior, next_live_memory) = if run_transition {
+                let owned_null;
+                let full_prev_action = if use_history {
+                    &next_action_history
+                } else if let Some(act_t) = prev_action_tensor {
+                    act_t
                 } else {
-                    (None, None)
-                }
+                    owned_null = self.rollout.null_action_step_tensor(false)?;
+                    &owned_null
+                };
+                let prev_pp = self.resolve_prev_prepared_prior(&prev_state.context)?;
+                let (fp, computed_mem) = self.advance_action_transition(
+                    &prev_state.context,
+                    full_prev_action,
+                    prev_state.memory.as_ref(),
+                    prev_pp.as_ref(),
+                    if has_act { want_fusion } else { need_null_prior },
+                )?;
+                let next_mem = if !has_act && has_memory && !need_null_mem {
+                    self.pending_null_memory.clone()
+                } else {
+                    computed_mem
+                };
+                (fp, next_mem)
             } else {
-                let need_null_mem = has_memory && self.pending_null_memory.is_none();
-                let need_null_prior = want_fusion && self.pending_prior.is_none();
-                if need_null_mem || need_null_prior {
-                    let null_act = if use_history {
-                        next_action_history.clone()
-                    } else {
-                        self.rollout.null_action_step_tensor(false)?
-                    };
-                    let prev_pp = self.resolve_prev_prepared_prior(&prev_state.context)?;
-                    let (fp, computed_mem) = self.advance_action_transition(
-                        &prev_state.context,
-                        &null_act,
-                        prev_state.memory.as_ref(),
-                        prev_pp.as_ref(),
-                        need_null_prior,
-                    )?;
-                    let next_mem = if has_memory && !need_null_mem {
-                        self.pending_null_memory.clone()
-                    } else {
-                        computed_mem
-                    };
-                    (fp, next_mem)
-                } else {
-                    (None, if has_memory { self.pending_null_memory.clone() } else { None })
-                }
+                (None, (!has_act && has_memory).then(|| self.pending_null_memory.clone()).flatten())
             };
 
             let active_prior = action_prior.as_ref().or(self.pending_prior.as_ref());
@@ -284,7 +317,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 false,
             )?;
             let (head, cls_maps_det) =
-                omni.detect_head.forward_with_cls_maps_mode(&neck_for_det, pixel_hw, true)?;
+                omni.detect_head.forward_with_cls_maps_mode(&neck_for_det, [img_h, img_w], true)?;
             let detections = head.detections(&self.nms, self.iou_alpha)?.pop().unwrap_or_default();
 
             let resolved_prev_n3 = self.resolve_prev_n3(&prev_state.context)?;
@@ -310,21 +343,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             } else {
                 ensure_tight_dense(&frame_latent)?
             };
-            let state_prev_n3 =
-                if omni.object_prior.is_some() && context_len >= 2 { resolved_prev_n3 } else { None };
-            let state_prev_n3_tag =
-                state_prev_n3.as_ref().map(|_| self.rollout.make_prev_n3_tag(&next_context));
-            let candidate_state = OmniRolloutState {
-                context: next_context,
-                action_history: next_action_history,
-                memory: next_live_memory,
-                last_future: None,
-                prev_n3: state_prev_n3,
-                prev_n3_tag: state_prev_n3_tag,
-                step: prev_state.step + 1,
-                seed: prev_state.seed,
-                philox_counter: prev_state.philox_counter,
-            };
+            let candidate_state = self.build_next_rollout_state(
+                next_context,
+                next_action_history,
+                next_live_memory,
+                None,
+                resolved_prev_n3,
+                0,
+            );
             let next_frame_index = self.frame_index + 1;
             self.finish_eager_step(
                 neck_for_feedback,

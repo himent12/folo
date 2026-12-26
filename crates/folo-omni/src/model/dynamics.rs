@@ -30,7 +30,7 @@ use crate::error::{OmniError, Result, ensure_omni};
 
 /// Borrowed inputs to one dynamics evaluation, before any optional object prior.
 #[derive(Clone, Copy)]
-pub(super) struct DynamicsInput<'a> {
+pub(crate) struct DynamicsInput<'a> {
     pub x_t: &'a Tensor,
     pub context: &'a Tensor,
     pub t: &'a Tensor,
@@ -278,6 +278,30 @@ impl OmniDynamicsCore {
         Ok(self.forward_encoder_mid(input, prior_spatial, prior_cond, TrunkPath::Memory)?.memory_out)
     }
 
+    fn validate_x_and_context(
+        &self,
+        x_t: &Tensor,
+        context: &Tensor,
+        caller: &str,
+    ) -> Result<(usize, usize, usize)> {
+        let c_z = self.latent_channels;
+        let (b, cx, h, w) = x_t.dims4().map_err(|_| {
+            OmniError::Invalid(format!("{caller}: x_t must be [B, {c_z}, H, W], got {:?}", x_t.dims()))
+        })?;
+        ensure_omni!(cx == c_z, "{caller}: x_t must have {c_z} channels, got {cx}");
+        ensure_omni!(
+            h >= 8 && w >= 8 && h.is_multiple_of(8) && w.is_multiple_of(8),
+            "{caller}: spatial size {h}x{w} must be >= 8 and divisible by 8"
+        );
+        let expected_cc = c_z * self.context_len;
+        ensure_omni!(
+            context.dims() == [b, expected_cc, h, w],
+            "{caller}: context shape {:?} does not match expected [{b}, {expected_cc}, {h}, {w}]",
+            context.dims()
+        );
+        Ok((b, h, w))
+    }
+
     /// Roll [`SpatialMemoryCell`] forward `gap_steps` consecutive occluded/background steps under
     /// `no_grad()` in O(1) autograd VRAM, computing the UNet encoder + `mid_res1` bottleneck ONCE
     /// for the fixed occluded context and iterating `SpatialMemoryCell::forward` `gap_steps` times.
@@ -301,27 +325,8 @@ impl OmniDynamicsCore {
             return Ok(memory.detach());
         }
         let _ng = folo_core::no_grad();
-        let c_z = self.latent_channels;
-        let (b, cx, h, w) = x_t.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "OmniDynamicsCore::roll_memory_gap_no_grad: x_t must be [B, {c_z}, H, W], got {:?}",
-                x_t.dims()
-            ))
-        })?;
-        ensure_omni!(
-            cx == c_z,
-            "OmniDynamicsCore::roll_memory_gap_no_grad: x_t must have {c_z} channels, got {cx}"
-        );
-        ensure_omni!(
-            h >= 8 && w >= 8 && h.is_multiple_of(8) && w.is_multiple_of(8),
-            "OmniDynamicsCore::roll_memory_gap_no_grad: spatial size {h}x{w} must be >= 8 and divisible by 8"
-        );
-        let expected_cc = c_z * self.context_len;
-        ensure_omni!(
-            context.dims() == [b, expected_cc, h, w],
-            "OmniDynamicsCore::roll_memory_gap_no_grad: context shape {:?} != [{b}, {expected_cc}, {h}, {w}]",
-            context.dims()
-        );
+        let (b, h, w) =
+            self.validate_x_and_context(x_t, context, "OmniDynamicsCore::roll_memory_gap_no_grad")?;
         let expected_mem = [b, self.memory_channels, h / 8, w / 8];
         ensure_omni!(
             memory.dims() == expected_mem,
@@ -400,29 +405,7 @@ impl OmniDynamicsCore {
         path: TrunkPath,
     ) -> Result<EncoderMidOutput> {
         let DynamicsInput { x_t, context, t, tau, action, memory } = input;
-        let c_z = self.latent_channels;
-        let (b, cx, h, w) = x_t.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "OmniDynamicsCore: x_t must be [B, {c_z}, H, W], got {:?}",
-                x_t.dims()
-            ))
-        })?;
-        ensure_omni!(cx == c_z, "OmniDynamicsCore: x_t must have {c_z} channels, got {cx}");
-        ensure_omni!(
-            h >= 8 && w >= 8 && h.is_multiple_of(8) && w.is_multiple_of(8),
-            "OmniDynamicsCore: spatial size {h}x{w} must be >= 8 and divisible by 8"
-        );
-        let expected_cc = c_z * self.context_len;
-        let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "OmniDynamicsCore: context must be [B, {expected_cc}, H, W], got {:?}",
-                context.dims()
-            ))
-        })?;
-        ensure_omni!(
-            (bc, cc, hc, wc) == (b, expected_cc, h, w),
-            "OmniDynamicsCore: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"
-        );
+        let (b, h, w) = self.validate_x_and_context(x_t, context, "OmniDynamicsCore")?;
         ensure_omni!(
             self.spatial_memory.is_some() || memory.is_none(),
             "OmniDynamicsCore: received memory tensor for stateless model (memory_channels = 0)"

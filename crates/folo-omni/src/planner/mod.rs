@@ -241,6 +241,25 @@ pub struct OmniPlanner<M: OmniModel> {
     plan_step: u64,
 }
 
+macro_rules! plan_pair {
+    (
+        $(#[$doc:meta])*
+        pub fn $plan_fn:ident($($arg:ident: $ty:ty),* $(,)?) -> Result<PlanResult>;
+        $(#[$rdoc:meta])*
+        pub fn $rep_fn:ident -> Result<OmniPlanReport> = $body:expr;
+    ) => {
+        $(#[$doc])*
+        pub fn $plan_fn(&mut self, $($arg: $ty),*) -> Result<PlanResult> {
+            self.$rep_fn($($arg),*).map(|r| r.plan)
+        }
+        $(#[$rdoc])*
+        pub fn $rep_fn(&mut self, $($arg: $ty),*) -> Result<OmniPlanReport> {
+            let f = $body;
+            f(self, $($arg),*)
+        }
+    };
+}
+
 impl<M: OmniModel> OmniPlanner<M> {
     /// Compute the recommended [`BatchedOmniRolloutEngine`] batch size for `(config, action_space)`.
     pub fn recommended_batch_size(config: &PlannerConfig, action_space: &ActionSpace) -> Result<usize> {
@@ -433,136 +452,63 @@ impl<M: OmniModel> OmniPlanner<M> {
         self.warm_start.as_ref().map(OmniWarmStart::nominal_sequence)
     }
 
-    /// Plan from a single-stream [`OmniRolloutState`] (using the attached [`WorldValueHead`] and/or
-    /// [`OmniActorCritic`] if set). Transactional on error.
-    pub fn plan_from_state(&mut self, state: &OmniRolloutState) -> Result<PlanResult> {
-        self.plan_from_state_report(state).map(|r| r.plan)
+    plan_pair! {
+        /// Plan from a single-stream [`OmniRolloutState`] (using the attached [`WorldValueHead`] and/or
+        /// [`OmniActorCritic`] if set). Transactional on error.
+        pub fn plan_from_state(state: &OmniRolloutState) -> Result<PlanResult>;
+        /// Plan from a single-stream [`OmniRolloutState`], returning [`OmniPlanReport`] with epistemic
+        /// uncertainty diagnostics (`critic_std`, `flow_return_std`, `mean_horizon_reliability`,
+        /// `reliable`). Transactional on error.
+        pub fn plan_from_state_report -> Result<OmniPlanReport> = |this: &mut Self, s| this.plan_from_state_inner(s, None, None);
     }
-
-    /// Plan from a single-stream [`OmniRolloutState`], returning [`OmniPlanReport`] with epistemic
-    /// uncertainty diagnostics (`critic_std`, `flow_return_std`, `mean_horizon_reliability`,
-    /// `reliable`). Transactional on error.
-    pub fn plan_from_state_report(&mut self, state: &OmniRolloutState) -> Result<OmniPlanReport> {
-        self.plan_from_state_inner(state, None, None)
+    plan_pair! {
+        /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`WorldValueHead`]
+        /// for terminal bootstrapping (`gamma^H * S_H * value_weight * V(s_H)`). Transactional on error.
+        pub fn plan_from_state_with_value_head(state: &OmniRolloutState, value_head: &WorldValueHead) -> Result<PlanResult>;
+        /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`WorldValueHead`],
+        /// returning [`OmniPlanReport`] with uncertainty diagnostics. Transactional on error.
+        pub fn plan_from_state_with_value_head_report -> Result<OmniPlanReport> = |this: &mut Self, s, vh| this.plan_from_state_inner(s, Some(vh), None);
     }
-
-    /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`WorldValueHead`]
-    /// for terminal bootstrapping (`gamma^H * S_H * value_weight * V(s_H)`). Transactional on error.
-    pub fn plan_from_state_with_value_head(
-        &mut self,
-        state: &OmniRolloutState,
-        value_head: &WorldValueHead,
-    ) -> Result<PlanResult> {
-        self.plan_from_state_with_value_head_report(state, value_head).map(|r| r.plan)
+    plan_pair! {
+        /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`OmniActorCritic`]
+        /// for TD-MPC2 policy proposals, BeamSearch prior guidance, and ensemble critic terminal
+        /// bootstrapping (taking terminal-value precedence over any attached [`WorldValueHead`]).
+        /// Transactional on error.
+        pub fn plan_from_state_with_actor_critic(state: &OmniRolloutState, actor_critic: &OmniActorCritic) -> Result<PlanResult>;
+        /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`OmniActorCritic`],
+        /// returning [`OmniPlanReport`] with uncertainty diagnostics. Transactional on error.
+        pub fn plan_from_state_with_actor_critic_report -> Result<OmniPlanReport> = |this: &mut Self, s, ac| this.plan_from_state_inner(s, None, Some(ac));
     }
-
-    /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`WorldValueHead`],
-    /// returning [`OmniPlanReport`] with uncertainty diagnostics. Transactional on error.
-    pub fn plan_from_state_with_value_head_report(
-        &mut self,
-        state: &OmniRolloutState,
-        value_head: &WorldValueHead,
-    ) -> Result<OmniPlanReport> {
-        self.plan_from_state_inner(state, Some(value_head), None)
+    plan_pair! {
+        /// Plan directly from recent RGB context [`Image`]s (oldest to newest, no prior action history).
+        pub fn plan_from_context_frames(frames: &[Image]) -> Result<PlanResult>;
+        /// Plan directly from recent RGB context [`Image`]s (oldest to newest, no prior action history),
+        /// returning [`OmniPlanReport`] with uncertainty diagnostics.
+        pub fn plan_from_context_frames_report -> Result<OmniPlanReport> = |this: &mut Self, f| this.plan_from_frames_inner(f, &[], None, None);
     }
-
-    /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`OmniActorCritic`]
-    /// for TD-MPC2 policy proposals, BeamSearch prior guidance, and ensemble critic terminal
-    /// bootstrapping (taking terminal-value precedence over any attached [`WorldValueHead`]).
-    /// Transactional on error.
-    pub fn plan_from_state_with_actor_critic(
-        &mut self,
-        state: &OmniRolloutState,
-        actor_critic: &OmniActorCritic,
-    ) -> Result<PlanResult> {
-        self.plan_from_state_with_actor_critic_report(state, actor_critic).map(|r| r.plan)
+    plan_pair! {
+        /// Plan directly from recent RGB context [`Image`]s and chronological `context_actions`.
+        pub fn plan_from_context_frames_with_actions(frames: &[Image], context_actions: &[Action]) -> Result<PlanResult>;
+        /// Plan directly from recent RGB context [`Image`]s and chronological `context_actions`,
+        /// returning [`OmniPlanReport`] with uncertainty diagnostics.
+        pub fn plan_from_context_frames_with_actions_report -> Result<OmniPlanReport> = |this: &mut Self, f, a| this.plan_from_frames_inner(f, a, None, None);
     }
-
-    /// Plan from a single-stream [`OmniRolloutState`] using an explicit borrowed [`OmniActorCritic`],
-    /// returning [`OmniPlanReport`] with uncertainty diagnostics. Transactional on error.
-    pub fn plan_from_state_with_actor_critic_report(
-        &mut self,
-        state: &OmniRolloutState,
-        actor_critic: &OmniActorCritic,
-    ) -> Result<OmniPlanReport> {
-        self.plan_from_state_inner(state, None, Some(actor_critic))
+    plan_pair! {
+        /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
+        /// borrowed [`WorldValueHead`] for terminal bootstrapping.
+        pub fn plan_from_context_frames_with_value_head(frames: &[Image], context_actions: &[Action], value_head: &WorldValueHead) -> Result<PlanResult>;
+        /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
+        /// borrowed [`WorldValueHead`], returning [`OmniPlanReport`] with uncertainty diagnostics.
+        pub fn plan_from_context_frames_with_value_head_report -> Result<OmniPlanReport> = |this: &mut Self, f, a, vh| this.plan_from_frames_inner(f, a, Some(vh), None);
     }
-
-    /// Plan directly from recent RGB context [`Image`]s (oldest to newest, no prior action history).
-    pub fn plan_from_context_frames(&mut self, frames: &[Image]) -> Result<PlanResult> {
-        self.plan_from_context_frames_report(frames).map(|r| r.plan)
-    }
-
-    /// Plan directly from recent RGB context [`Image`]s (oldest to newest, no prior action history),
-    /// returning [`OmniPlanReport`] with uncertainty diagnostics.
-    pub fn plan_from_context_frames_report(&mut self, frames: &[Image]) -> Result<OmniPlanReport> {
-        self.plan_from_context_frames_with_actions_report(frames, &[])
-    }
-
-    /// Plan directly from recent RGB context [`Image`]s and chronological `context_actions`.
-    pub fn plan_from_context_frames_with_actions(
-        &mut self,
-        frames: &[Image],
-        context_actions: &[Action],
-    ) -> Result<PlanResult> {
-        self.plan_from_context_frames_with_actions_report(frames, context_actions).map(|r| r.plan)
-    }
-
-    /// Plan directly from recent RGB context [`Image`]s and chronological `context_actions`,
-    /// returning [`OmniPlanReport`] with uncertainty diagnostics.
-    pub fn plan_from_context_frames_with_actions_report(
-        &mut self,
-        frames: &[Image],
-        context_actions: &[Action],
-    ) -> Result<OmniPlanReport> {
-        self.plan_from_frames_inner(frames, context_actions, None, None)
-    }
-
-    /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
-    /// borrowed [`WorldValueHead`] for terminal bootstrapping.
-    pub fn plan_from_context_frames_with_value_head(
-        &mut self,
-        frames: &[Image],
-        context_actions: &[Action],
-        value_head: &WorldValueHead,
-    ) -> Result<PlanResult> {
-        self.plan_from_context_frames_with_value_head_report(frames, context_actions, value_head)
-            .map(|r| r.plan)
-    }
-
-    /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
-    /// borrowed [`WorldValueHead`], returning [`OmniPlanReport`] with uncertainty diagnostics.
-    pub fn plan_from_context_frames_with_value_head_report(
-        &mut self,
-        frames: &[Image],
-        context_actions: &[Action],
-        value_head: &WorldValueHead,
-    ) -> Result<OmniPlanReport> {
-        self.plan_from_frames_inner(frames, context_actions, Some(value_head), None)
-    }
-
-    /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
-    /// borrowed [`OmniActorCritic`] for Policy-Guided GPU MPC (taking terminal-value precedence
-    /// over any attached [`WorldValueHead`]).
-    pub fn plan_from_context_frames_with_actor_critic(
-        &mut self,
-        frames: &[Image],
-        context_actions: &[Action],
-        actor_critic: &OmniActorCritic,
-    ) -> Result<PlanResult> {
-        self.plan_from_context_frames_with_actor_critic_report(frames, context_actions, actor_critic)
-            .map(|r| r.plan)
-    }
-
-    /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
-    /// borrowed [`OmniActorCritic`], returning [`OmniPlanReport`] with uncertainty diagnostics.
-    pub fn plan_from_context_frames_with_actor_critic_report(
-        &mut self,
-        frames: &[Image],
-        context_actions: &[Action],
-        actor_critic: &OmniActorCritic,
-    ) -> Result<OmniPlanReport> {
-        self.plan_from_frames_inner(frames, context_actions, None, Some(actor_critic))
+    plan_pair! {
+        /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
+        /// borrowed [`OmniActorCritic`] for Policy-Guided GPU MPC (taking terminal-value precedence
+        /// over any attached [`WorldValueHead`]).
+        pub fn plan_from_context_frames_with_actor_critic(frames: &[Image], context_actions: &[Action], actor_critic: &OmniActorCritic) -> Result<PlanResult>;
+        /// Plan directly from recent RGB context [`Image`]s and `context_actions` with an explicit
+        /// borrowed [`OmniActorCritic`], returning [`OmniPlanReport`] with uncertainty diagnostics.
+        pub fn plan_from_context_frames_with_actor_critic_report -> Result<OmniPlanReport> = |this: &mut Self, f, a, ac| this.plan_from_frames_inner(f, a, None, Some(ac));
     }
 
     fn effective_plan_step(&self) -> u64 {
@@ -667,17 +613,16 @@ impl<M: OmniModel> OmniPlanner<M> {
         };
         let mut rng = Rng::seed(mix_seed(&[self.config.planner.seed, effective_step, 0x4D50_4352]));
 
-        let (result, next_ws) = dispatch_plan(
-            &mut self.engine,
+        let mut plan_ctx = PlanCtx {
+            engine: &mut self.engine,
             root_state,
-            &self.action_space,
-            &self.config,
-            &self.scorer,
-            active_vh,
-            active_ac,
-            &mut rng,
-            shifted_ws.as_ref(),
-        )?;
+            action_space: &self.action_space,
+            config: &self.config,
+            scorer: &self.scorer,
+            value_head: active_vh,
+            actor_critic: active_ac,
+        };
+        let (result, next_ws) = dispatch_plan(&mut plan_ctx, &mut rng, shifted_ws.as_ref())?;
 
         self.plan_step = effective_step;
         if self.config.planner.warm_start {
@@ -691,71 +636,37 @@ impl<M: OmniModel> OmniPlanner<M> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct PlanCtx<'a, M: OmniModel> {
+    pub engine: &'a mut BatchedOmniRolloutEngine<M>,
+    pub root_state: &'a BatchedOmniState,
+    pub action_space: &'a ActionSpace,
+    pub config: &'a OmniPlannerConfig,
+    pub scorer: &'a ObjectAwareBranchScorer,
+    pub value_head: Option<&'a WorldValueHead>,
+    pub actor_critic: Option<&'a OmniActorCritic>,
+}
+
 fn dispatch_plan<M: OmniModel>(
-    engine: &mut BatchedOmniRolloutEngine<M>,
-    root_state: &BatchedOmniState,
-    action_space: &ActionSpace,
-    config: &OmniPlannerConfig,
-    scorer: &ObjectAwareBranchScorer,
-    active_vh: Option<&WorldValueHead>,
-    active_ac: Option<&OmniActorCritic>,
+    ctx: &mut PlanCtx<'_, M>,
     rng: &mut Rng,
     shifted_ws: Option<&OmniWarmStart>,
 ) -> Result<(OmniPlanReport, Option<OmniWarmStart>)> {
-    match config.planner.kind {
-        PlannerKind::Exhaustive => {
-            let res =
-                plan_exhaustive(engine, root_state, action_space, config, scorer, active_vh, active_ac)?;
-            Ok((res, None))
-        }
+    if ctx.config.planner.kind == PlannerKind::Exhaustive {
+        return Ok((plan_exhaustive(ctx)?, None));
+    }
+    let (res, new_ws) = match ctx.config.planner.kind {
         PlannerKind::BeamSearch => {
             let ws_slice = match shifted_ws {
                 Some(OmniWarmStart::Beam { nominal }) => Some(nominal.as_slice()),
                 _ => None,
             };
-            let (res, new_ws) = plan_beam(
-                engine,
-                root_state,
-                action_space,
-                config,
-                scorer,
-                active_vh,
-                active_ac,
-                rng,
-                ws_slice,
-            )?;
-            Ok((res, Some(new_ws)))
+            plan_beam(ctx, rng, ws_slice)?
         }
-        PlannerKind::Cem => {
-            let (res, new_ws) = plan_cem(
-                engine,
-                root_state,
-                action_space,
-                config,
-                scorer,
-                active_vh,
-                active_ac,
-                rng,
-                shifted_ws,
-            )?;
-            Ok((res, Some(new_ws)))
-        }
-        PlannerKind::Mppi => {
-            let (res, new_ws) = plan_mppi(
-                engine,
-                root_state,
-                action_space,
-                config,
-                scorer,
-                active_vh,
-                active_ac,
-                rng,
-                shifted_ws,
-            )?;
-            Ok((res, Some(new_ws)))
-        }
-    }
+        PlannerKind::Cem => plan_cem(ctx, rng, shifted_ws)?,
+        PlannerKind::Mppi => plan_mppi(ctx, rng, shifted_ws)?,
+        PlannerKind::Exhaustive => unreachable!(),
+    };
+    Ok((res, Some(new_ws)))
 }
 
 /// Stateless Policy-Guided MPC helper operating over a borrowed [`BatchedOmniRolloutEngine`]
@@ -786,17 +697,16 @@ pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
         engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
         let root_state = engine.fork_state();
         let mut rng = Rng::seed(mix_seed(&[config.planner.seed, seed, 0x4D50_4352]));
-        let (report, _) = dispatch_plan(
+        let mut plan_ctx = PlanCtx {
             engine,
-            &root_state,
+            root_state: &root_state,
             action_space,
             config,
-            &scorer,
-            None,
+            scorer: &scorer,
+            value_head: None,
             actor_critic,
-            &mut rng,
-            None,
-        )?;
+        };
+        let (report, _) = dispatch_plan(&mut plan_ctx, &mut rng, None)?;
         Ok(report.plan)
     })();
     engine.set_noise_mode(prev_noise);
@@ -827,57 +737,21 @@ fn validate_action_space_matches_model(space: &ActionSpace, model_action: &World
 mod tests {
     use folo_api::OmniPlanObjective;
     use folo_core::rng::Rng;
-    use folo_core::{Tensor, no_grad};
-    use folo_data::Image;
     use folo_data::world::ActionSpace;
     use folo_nn::Module;
-    use folo_world::{OdeSolver, PlannerConfig, SampleConfig, WorldActionConfig};
+    use folo_world::{OdeSolver, PlannerConfig, SampleConfig};
 
     use super::{OmniPlannerConfig, plan_with_borrowed_engine};
-    use crate::config::{OmniModelConfig, OmniScale};
     use crate::engine::{BatchedOmniRolloutEngine, BatchedPriorMode};
     use crate::model::FoloOmniModel;
-
-    fn make_img(phase: u8) -> Image {
-        let mut data = Vec::with_capacity(32 * 32 * 3);
-        for y in 0..32u32 {
-            for x in 0..32u32 {
-                data.extend_from_slice(&[
-                    ((x * 7 + phase as u32 * 19) & 0xFF) as u8,
-                    ((y * 11 + phase as u32 * 31) & 0xFF) as u8,
-                    (((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8,
-                ]);
-            }
-        }
-        Image { width: 32, height: 32, data }
-    }
+    use crate::test_util::{make_img, perturb_zero_inits, tiny_disc_cfg};
 
     #[test]
     fn plan_with_borrowed_engine_forces_full_encode_when_fast_future_prior_is_false() {
         let mut rng = Rng::seed(9021);
-        let cfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_memory_channels(8)
-        .with_reward_done(true)
-        .with_object_prior(true);
+        let cfg = tiny_disc_cfg(3).with_memory_channels(8).with_reward_done(true).with_object_prior(true);
         let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-        {
-            let _ng = no_grad();
-            for (name, p) in model.named_parameters() {
-                if ["spatial_proj.", "cond_fc2.", "out_conv.", "film.proj.", "fuse_out."]
-                    .iter()
-                    .any(|k| name.contains(k))
-                    || name.ends_with(".gamma")
-                {
-                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.2, &mut rng)).unwrap();
-                }
-            }
-        }
+        perturb_zero_inits(&model, 0.2, true, &mut rng);
         model.eval();
 
         let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);

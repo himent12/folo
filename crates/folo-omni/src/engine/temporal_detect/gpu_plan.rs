@@ -16,35 +16,36 @@
 
 use std::cell::Cell;
 
-use folo_core::backend::DETECT_RECORD_WORDS;
-use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
-use folo_vision::model::HeadMode;
 use folo_world::{SampleConfig, symexp_f32};
 
 use crate::error::{OmniError, Result, ensure_omni};
+use crate::model::dynamics::DynamicsInput;
 use crate::model::fast_infer::{
-    cached_omni_anchors_tensor, decode_cands_with_tail, gpu_detect_candidates_in_plan,
-    host_tensor_to_f32_vec, pack_strides_key, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
-    upload_rgb8_image_gpu, validated_total_anchors_for_hw,
+    GpuDetectSpec, candidate_tail_slice, checked_candidate_count, decode_cands_with_tail,
+    host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
 };
 use crate::model::{FuturePyramid, PreparedObjectPrior};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{
-    canonical_f32_bits, done_prob_from_logits, encode_single_frame, ensure_tight_dense, memory_dtype,
+    canonical_f32_bits, done_prob_from_logits, ensure_tight_dense, fuse_neck_in_plan, memory_dtype,
 };
-use super::super::rollout::OmniRolloutState;
 use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
     OmniModel, cast_dtype, push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot,
-    validate_memory_out,
+    upload_or_encode_frame_gpu, validate_memory_out,
 };
+use super::anticipate::sample_prior_z0;
 use super::{
     PriorEvalTuple, TemporalDetectEngine, TemporalDetectOutput, build_prepared_prior_from_neck,
     can_use_one_step_prior_shortcut, encode_neck_and_scene,
 };
+
+fn pack_flags(bits: &[bool]) -> u64 {
+    bits.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_prior_step<M: OmniModel>(
@@ -64,12 +65,7 @@ pub(super) fn eval_prior_step<M: OmniModel>(
         let tau_v = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
         let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?;
         let po = model.omni_model().predict_prior_and_reward_only(
-            z0,
-            context,
-            &t0,
-            &tau,
-            full_action,
-            memory,
+            DynamicsInput { x_t: z0, context, t: &t0, tau: &tau, action: full_action, memory },
             prepared_prior,
             compute_rd,
         )?;
@@ -131,19 +127,16 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         };
 
         let is_pixel_identity = self.rollout.model().codec().is_pixel_identity();
-        let frame_input = if is_pixel_identity {
-            let Some(u8_t) = upload_rgb8_image_gpu(frame, device)? else {
-                return Ok(None);
-            };
-            u8_t
-        } else {
-            encode_single_frame(
-                self.rollout.model(),
-                frame,
-                device,
-                dtype,
-                "TemporalDetectEngine::detect_next",
-            )?
+        let Some(frame_input) = upload_or_encode_frame_gpu(
+            self.rollout.model(),
+            frame,
+            is_pixel_identity,
+            device,
+            dtype,
+            "TemporalDetectEngine::detect_next",
+        )?
+        else {
+            return Ok(None);
         };
 
         let _ng = no_grad();
@@ -155,21 +148,22 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let use_history = model.supports_action_history() && context_len > 1;
             let [img_w, img_h] = omni.config().image_size;
             let pixel_hw = [img_h, img_w];
-            let det_strides = omni.detect_head.active_strides(true);
-            let ant_strides = &omni.detect_head.strides;
-            let reg_max = omni.detect_head.reg_max;
-            let num_classes = omni.detect_head.num_classes;
-            let det_num_anchors = validated_total_anchors_for_hw(pixel_hw, &det_strides)?;
-            let ant_num_anchors = validated_total_anchors_for_hw(pixel_hw, ant_strides)?;
-            let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
-            let head_mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
-            let use_iou = omni.detect_head.has_iou_head && self.iou_alpha > 0.0;
-            let eff_iou_alpha = if use_iou { self.iou_alpha } else { 0.0 };
-            let floor = self.nms.candidate_conf_for(head_mode);
-            let det_anchors_t = cached_omni_anchors_tensor(device, pixel_hw, &det_strides)?;
-            let ant_anchors_t = cached_omni_anchors_tensor(device, pixel_hw, ant_strides)?;
-            let (det_s01, det_s23) = pack_strides_key(&det_strides);
-            let (ant_s01, ant_s23) = pack_strides_key(ant_strides);
+            let det = GpuDetectSpec::prepare(
+                &omni.detect_head,
+                device,
+                pixel_hw,
+                omni.detect_head.active_strides(true),
+                &self.nms,
+                self.iou_alpha,
+            )?;
+            let ant = GpuDetectSpec::prepare(
+                &omni.detect_head,
+                device,
+                pixel_hw,
+                omni.detect_head.strides.to_vec(),
+                &self.nms,
+                self.iou_alpha,
+            )?;
 
             let prev_state = self.rollout.state();
             let (_, _, h_op, w_op) = prev_state.context.dims4()?;
@@ -208,12 +202,15 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 need_null_step.then(|| self.rollout.null_action_step_tensor(use_history)).transpose()?;
             let stochastic_z0 = (emit_anticipated && !sample_cfg.deterministic_init)
                 .then(|| {
-                    let mut rng = Rng::seed(folo_data::mix_seed(&[
+                    sample_prior_z0(
                         prev_state.seed,
                         prev_state.philox_counter,
-                        0x5445_4D50,
-                    ]));
-                    Tensor::randn_on([1, c_z, h_op, w_op], 0.0, 1.0, dtype, device, &mut rng)
+                        c_z,
+                        [h_op, w_op],
+                        dtype,
+                        device,
+                        false,
+                    )
                 })
                 .transpose()?;
 
@@ -228,13 +225,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 None
             };
 
-            let next_action_history = if use_history {
-                let step_tok = prev_action_tensor.or(null_step_tensor.as_ref()).expect("step_tok");
-                let tail = prev_state.action_history.narrow(1, 1, context_len - 1)?;
-                ensure_tight_dense(&Tensor::cat(&[tail, step_tok.clone()], 1)?)?
-            } else {
-                prev_state.action_history.clone()
-            };
+            let next_action_history =
+                self.roll_action_history(prev_action_tensor, null_step_tensor.as_ref())?;
             let emit_no_prior_obs = self.reliability_policy.enabled && !use_reliability_gate;
 
             let externals = self.rollout.externals();
@@ -243,11 +235,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
             let list_det_ext = |f: &mut dyn FnMut(&Tensor)| {
                 externals.iter().for_each(&mut *f);
-                f(&det_anchors_t);
+                f(&det.anchors);
             };
             let list_ant_ext = |f: &mut dyn FnMut(&Tensor)| {
                 externals.iter().for_each(&mut *f);
-                f(&ant_anchors_t);
+                f(&ant.anchors);
             };
 
             // Stage 1: Optional action/null dynamics transition in `self.dynamics_plans`.
@@ -265,14 +257,16 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     let ci = push_opt_input(&mut t_inputs, Some(&pp.cond)).expect("cond");
                     (si, ci)
                 });
-                let trans_flags: u64 = (u64::from(transition_emit_future))
-                    | (u64::from(has_memory) << 1)
-                    | (u64::from(use_history) << 2)
-                    | (u64::from(prev_prior_idxs.is_some()) << 3)
-                    | (u64::from(dtype == DType::F16) << 4)
-                    | (u64::from(need_prev_prior_spatial) << 5)
-                    | (u64::from(mem_dt == DType::F32) << 6)
-                    | (u64::from(crate::model::fused_omni_ops_enabled()) << 7);
+                let trans_flags = pack_flags(&[
+                    transition_emit_future,
+                    has_memory,
+                    use_history,
+                    prev_prior_idxs.is_some(),
+                    dtype == DType::F16,
+                    need_prev_prior_spatial,
+                    mem_dt == DType::F32,
+                    crate::model::fused_omni_ops_enabled(),
+                ]);
                 let trans_key: TransitionPlanKey = [
                     STAGE_TRANSITION,
                     trans_flags,
@@ -306,12 +300,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                                 grounding: None,
                             });
                             omni.predict_future_and_memory_only(
-                                &z0,
-                                prev_ctx,
-                                &t0,
-                                &tau,
-                                full_act,
-                                prev_mem,
+                                DynamicsInput {
+                                    x_t: &z0,
+                                    context: prev_ctx,
+                                    t: &t0,
+                                    tau: &tau,
+                                    action: full_act,
+                                    memory: prev_mem,
+                                },
                                 prev_pp.as_ref(),
                                 true,
                             )?
@@ -382,29 +378,31 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let prev_n3_idx = push_opt_input(&mut d_inputs, resolved_prev_n3.as_ref());
             let rel_params_idx = push_opt_input(&mut d_inputs, rel_params.as_ref());
 
-            let detect_flags: u64 = (u64::from(is_pixel_identity))
-                | (u64::from(used_prior) << 1)
-                | (u64::from(prev_n3_idx.is_some()) << 2)
-                | (u64::from(eval_o2o) << 3)
-                | (u64::from(use_iou) << 4)
-                | (u64::from(has_rd) << 5)
-                | (u64::from(omni.object_prior.is_some()) << 6)
-                | (u64::from(omni.predictive_gate.is_some()) << 7)
-                | (u64::from(feedback_fused_neck) << 8)
-                | (u64::from(use_reliability_gate) << 9)
-                | (u64::from(emit_no_prior_obs) << 10)
-                | (u64::from(crate::model::fused_omni_ops_enabled()) << 11)
-                | (u64::from(det_strides.len() == 4) << 12);
+            let detect_flags = pack_flags(&[
+                is_pixel_identity,
+                used_prior,
+                prev_n3_idx.is_some(),
+                det.eval_o2o,
+                det.use_iou,
+                has_rd,
+                omni.object_prior.is_some(),
+                omni.predictive_gate.is_some(),
+                feedback_fused_neck,
+                use_reliability_gate,
+                emit_no_prior_obs,
+                crate::model::fused_omni_ops_enabled(),
+                det.strides.len() == 4,
+            ]);
             let detect_key: DetectPlanKey = [
                 detect_flags,
                 u64::from(dtype == DType::F16),
                 context_len as u64,
                 pixel_hw[0] as u64,
                 pixel_hw[1] as u64,
-                (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32),
-                num_classes as u64,
-                det_s01,
-                det_s23,
+                det.conf_alpha_bits(),
+                det.num_classes as u64,
+                det.strides_key.0,
+                det.strides_key.1,
                 h_op as u64,
                 w_op as u64,
             ];
@@ -423,36 +421,16 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                         f4: ins[i4].clone(),
                         f5: ins[i5].clone(),
                     });
-                    let (neck_for_det, telemetry_t) =
-                        match (want_fusion, &omni.predictive_gate, prior_fp.as_ref(), rel_params_idx) {
-                            (true, Some(gate), Some(prior), Some(rpi)) => {
-                                let (fused, tele) =
-                                    gate.forward_gated_with_telemetry(&neck_raw, prior, ins[rpi])?;
-                                (fused, Some(tele))
-                            }
-                            (true, Some(gate), Some(prior), None) => (gate.forward(&neck_raw, prior)?, None),
-                            _ => {
-                                let obs_t = if emit_no_prior_obs {
-                                    Some(crate::uncertainty::surprise::neck_obs_l1_device(&neck_raw)?)
-                                } else {
-                                    None
-                                };
-                                (neck_raw.clone(), obs_t)
-                            }
-                        };
+                    let (neck_for_det, telemetry_t) = fuse_neck_in_plan(
+                        want_fusion.then_some(omni.predictive_gate.as_ref()).flatten(),
+                        &neck_raw,
+                        prior_fp.as_ref(),
+                        rel_params_idx.map(|i| ins[i]),
+                        emit_no_prior_obs,
+                    )?;
                     let (det_head, cls_maps_det) =
                         omni.detect_head.forward_with_cls_maps_mode(&neck_for_det, pixel_hw, true)?;
-                    let Some(det_cands) = gpu_detect_candidates_in_plan(
-                        &det_head.box_raw,
-                        &det_head.cls_raw,
-                        det_head.iou_raw.as_ref(),
-                        &det_anchors_t,
-                        reg_max,
-                        num_classes,
-                        floor,
-                        eff_iou_alpha,
-                    )?
-                    else {
+                    let Some(det_cands) = det.extract_candidates(&det_head)? else {
                         return Ok(Vec::new());
                     };
                     drop(det_head);
@@ -463,7 +441,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                         neck_for_feedback,
                         cls_maps_det,
                         scene_vec,
-                        (feedback_fused || !used_prior) && !eval_o2o,
+                        (feedback_fused || !used_prior) && !det.eval_o2o,
                         prev_n3_idx.map(|pi| ins[pi]),
                         has_rd,
                     )?;
@@ -548,29 +526,31 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 });
                 let stoch_z0_idx = push_opt_input(&mut a_inputs, stochastic_z0.as_ref());
                 let (sched_tag, sched_param_bits) = sample_cfg.schedule.plan_key_parts();
-                let ant_flags: u64 = (u64::from(has_memory))
-                    | (u64::from(use_history) << 1)
-                    | (u64::from(pp_idxs.is_some()) << 2)
-                    | (u64::from(pp_idxs.is_some_and(|(_, _, gi)| gi.is_some())) << 3)
-                    | (u64::from(stoch_z0_idx.is_some()) << 4)
-                    | (u64::from(eval_o2o) << 5)
-                    | (u64::from(use_iou) << 6)
-                    | (u64::from(has_rd) << 7)
-                    | (u64::from(sample_cfg.deterministic_init) << 8)
-                    | (u64::from(sample_cfg.clamp_output) << 9)
-                    | (u64::from(dtype == DType::F16) << 10)
-                    | (u64::from(mem_dt == DType::F32) << 11)
-                    | (u64::from(sample_cfg.color_feedback) << 12)
-                    | (u64::from(sample_cfg.antithetic_mean) << 13)
-                    | (u64::from(sample_cfg.motion_feedback) << 14)
-                    | (u64::from(crate::model::fused_omni_ops_enabled()) << 15);
+                let ant_flags = pack_flags(&[
+                    has_memory,
+                    use_history,
+                    pp_idxs.is_some(),
+                    pp_idxs.is_some_and(|(_, _, gi)| gi.is_some()),
+                    stoch_z0_idx.is_some(),
+                    ant.eval_o2o,
+                    ant.use_iou,
+                    has_rd,
+                    sample_cfg.deterministic_init,
+                    sample_cfg.clamp_output,
+                    dtype == DType::F16,
+                    mem_dt == DType::F32,
+                    sample_cfg.color_feedback,
+                    sample_cfg.antithetic_mean,
+                    sample_cfg.motion_feedback,
+                    crate::model::fused_omni_ops_enabled(),
+                ]);
                 let ant_key: AnticipatePlanKey = [
                     STAGE_ANTICIPATE,
                     ant_flags,
                     context_len as u64,
                     pixel_hw[0] as u64,
                     pixel_hw[1] as u64,
-                    (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32),
+                    ant.conf_alpha_bits(),
                     sample_cfg.solver.plan_tag(),
                     sample_cfg.num_steps as u64,
                     canonical_f32_bits(sample_cfg.cfg_scale) as u64,
@@ -578,9 +558,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     canonical_f32_bits(sample_cfg.cfg_rescale) as u64,
                     sched_tag,
                     sched_param_bits,
-                    num_classes as u64,
-                    ant_s01,
-                    ant_s23,
+                    ant.num_classes as u64,
+                    ant.strides_key.0,
+                    ant.strides_key.1,
                     h_op as u64,
                     w_op as u64,
                 ];
@@ -624,17 +604,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                                 pixel_hw,
                                 true,
                             )?;
-                            let Some(ant_cands) = gpu_detect_candidates_in_plan(
-                                &ant_head.box_raw,
-                                &ant_head.cls_raw,
-                                ant_head.iou_raw.as_ref(),
-                                &ant_anchors_t,
-                                reg_max,
-                                num_classes,
-                                floor,
-                                eff_iou_alpha,
-                            )?
-                            else {
+                            let Some(ant_cands) = ant.extract_candidates(&ant_head)? else {
                                 return Ok(Vec::new());
                             };
                             drop(ant_head);
@@ -688,12 +658,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
 
             // ONE single GPU->CPU submission downloading ALL host-needed tensors together.
-            const W: usize = DETECT_RECORD_WORDS;
             let (det_cands_slice, det_cap, det_row_words) =
-                slice_candidate_prefix(&det_cands, det_num_anchors)?;
+                slice_candidate_prefix(&det_cands, det.num_anchors)?;
             let (ant_cands_slice, ant_cap, ant_row_words) = match ant_cands.as_ref() {
                 Some(t) => {
-                    let (s, c, rw) = slice_candidate_prefix(t, ant_num_anchors)?;
+                    let (s, c, rw) = slice_candidate_prefix(t, ant.num_anchors)?;
                     (Some(s), c, rw)
                 }
                 None => (None, 0, 0),
@@ -701,14 +670,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
             let mut dl: Vec<&Tensor> = Vec::with_capacity(4);
             dl.push(&det_cands_slice);
-            if let Some(ref t) = ant_cands_slice {
-                dl.push(t);
-            }
-            if let Some(ref t) = reward_done_f32 {
-                dl.push(t);
-            }
-            if let Some(ref t) = telemetry_t {
-                dl.push(t);
+            for opt in [ant_cands_slice.as_ref(), reward_done_f32.as_ref(), telemetry_t.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                dl.push(opt);
             }
             let mut host = folo_gpu::download_many(&gpu_ctx, &dl)?.into_iter();
             let det_cands_h = host.next().expect("det_cands host").to_vec::<u32>()?;
@@ -725,38 +691,22 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .map(|_| host_tensor_to_f32_vec(&host.next().expect("telemetry host")))
                 .transpose()?;
 
-            let det_n = det_cands_h[0] as usize;
-            ensure_omni!(
-                det_n <= det_num_anchors,
-                "detect_candidates: {det_n} candidates for {det_num_anchors} anchors"
-            );
+            let det_n = checked_candidate_count(&det_cands_h, det.num_anchors, "detect_candidates")?;
             let ant_n = ant_cands_h
                 .as_ref()
-                .map(|v| {
-                    let n = v[0] as usize;
-                    ensure_omni!(
-                        n <= ant_num_anchors,
-                        "detect_candidates: {n} anticipated candidates for {ant_num_anchors} anchors"
-                    );
-                    Ok(n)
-                })
+                .map(|v| checked_candidate_count(v, ant.num_anchors, "detect_candidates"))
                 .transpose()?;
 
-            let det_tail_t = (det_n > det_cap)
-                .then(|| det_cands.narrow(1, det_row_words, W * (det_n - det_cap)))
-                .transpose()?;
-            let ant_tail_t = match (&ant_cands, ant_n) {
-                (Some(ac), Some(n)) if n > ant_cap => Some(ac.narrow(1, ant_row_words, W * (n - ant_cap))?),
-                _ => None,
-            };
+            let det_tail_t = candidate_tail_slice(&det_cands, det_n, det_cap, det_row_words)?;
+            let ant_tail_t = ant_cands
+                .as_ref()
+                .zip(ant_n)
+                .map(|(ac, n)| candidate_tail_slice(ac, n, ant_cap, ant_row_words))
+                .transpose()?
+                .flatten();
             let (det_tail_h, ant_tail_h) = if det_tail_t.is_some() || ant_tail_t.is_some() {
-                let mut tail_dl: Vec<&Tensor> = Vec::with_capacity(2);
-                if let Some(ref t) = det_tail_t {
-                    tail_dl.push(t);
-                }
-                if let Some(ref t) = ant_tail_t {
-                    tail_dl.push(t);
-                }
+                let tail_dl: Vec<&Tensor> =
+                    [det_tail_t.as_ref(), ant_tail_t.as_ref()].into_iter().flatten().collect();
                 let mut th = folo_gpu::download_many(&gpu_ctx, &tail_dl)?.into_iter();
                 (
                     det_tail_t.as_ref().map(|_| th.next().expect("det tail").to_vec::<u32>()).transpose()?,
@@ -772,7 +722,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 det_tail_h.as_deref(),
                 det_n,
                 det_cap,
-                head_mode,
+                det.head_mode,
                 &self.nms,
                 dfl_margin,
             );
@@ -782,7 +732,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     ant_tail_h.as_deref(),
                     n,
                     ant_cap,
-                    head_mode,
+                    ant.head_mode,
                     &self.nms,
                     dfl_margin,
                 ),
@@ -805,21 +755,14 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 cond: pp.cond,
                 grounding: None,
             });
-            let state_prev_n3 =
-                if omni.object_prior.is_some() && context_len >= 2 { resolved_prev_n3 } else { None };
-            let state_prev_n3_tag =
-                state_prev_n3.as_ref().map(|_| self.rollout.make_prev_n3_tag(&next_context));
-            let candidate_state = OmniRolloutState {
-                context: next_context,
-                action_history: next_action_history,
-                memory: next_live_memory,
-                last_future: next_future.clone(),
-                prev_n3: state_prev_n3,
-                prev_n3_tag: state_prev_n3_tag,
-                step: prev_state.step + 1,
-                seed: prev_state.seed,
-                philox_counter: prev_state.philox_counter + u64::from(emit_anticipated),
-            };
+            let candidate_state = self.build_next_rollout_state(
+                next_context,
+                next_action_history,
+                next_live_memory,
+                next_future.clone(),
+                resolved_prev_n3,
+                u64::from(emit_anticipated),
+            );
             let next_frame_index = self.frame_index + 1;
             let (uncertainty, final_used_prior) = resolve_planned_telemetry(
                 tele_h,

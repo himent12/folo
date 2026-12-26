@@ -14,7 +14,7 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
 use folo_world::{SampleConfig, WorldActionConfig, neg_one_tensor_to_image, symexp_f32};
 
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, ensure_omni};
 use crate::model::action_prior::decode_action_step_tensor;
 use crate::model::{FoloOmniModel, FuturePyramid};
 
@@ -26,7 +26,8 @@ use super::helpers::{
 };
 use super::{
     AutonomousForecastMode, OmniModel, RolloutMasks, RolloutPlan, RolloutSource, cast_dtype_device,
-    download_reward_and_done_scalar, map_future_pyramid, validate_context_shape, validate_state_common,
+    download_reward_and_done_scalar, map_future_pyramid, to_cpu_f32_vec, validate_context_shape,
+    validate_state_common,
 };
 
 /// Immutable device-resident snapshot of an [`OmniRolloutEngine`]'s context ring, action history
@@ -107,8 +108,7 @@ impl OmniRolloutStep {
             return Ok(None);
         };
         check_wasm_gpu_readback(t.device(), "OmniRolloutStep::reward")?;
-        let v = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        Ok(Some(symexp_f32(v.first().copied().unwrap_or(0.0))))
+        Ok(Some(symexp_f32(to_cpu_f32_vec(t)?.first().copied().unwrap_or(0.0))))
     }
 
     /// Download and decode the 2-class done logits into a [`DoneFlag`], if predicted.
@@ -175,7 +175,7 @@ impl OmniRolloutStep {
             return Ok(None);
         };
         check_wasm_gpu_readback(t.device(), "OmniRolloutStep::done_logits")?;
-        let v = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+        let v = to_cpu_f32_vec(t)?;
         ensure_omni!(v.len() == 2, "done_logits expected 2 values, got {}", v.len());
         Ok(Some([v[0], v[1]]))
     }
@@ -238,42 +238,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         })
     }
 
-    /// Borrow the underlying [`OmniModel`].
-    pub fn model(&self) -> &M {
-        &self.model
-    }
-
-    /// Borrow the underlying [`FoloOmniModel`].
-    pub fn omni_model(&self) -> &FoloOmniModel {
-        self.model.omni_model()
-    }
-
-    /// Execution device of the model and state tensors.
-    pub fn device(&self) -> Device {
-        self.device
-    }
-
-    /// Weight / activation dtype of the model and state tensors.
-    pub fn dtype(&self) -> DType {
-        self.dtype
-    }
-
-    /// Active sampling configuration.
-    pub fn sample_config(&self) -> &SampleConfig {
-        &self.sample_cfg
-    }
-
-    /// Update the active sampling configuration.
-    pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
-        cfg.validate_for_codec(self.model.codec())?;
-        self.sample_cfg = cfg;
-        Ok(())
-    }
-
-    /// Current rollout state.
-    pub fn state(&self) -> &OmniRolloutState {
-        &self.state
-    }
+    super::rollout_engine_common_methods!(OmniRolloutState);
 
     pub(crate) fn state_mut(&mut self) -> &mut OmniRolloutState {
         &mut self.state
@@ -291,16 +256,6 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
     pub fn set_plans_enabled(&self, on: bool) {
         self.plans_enabled.store(on, Ordering::Relaxed);
         self.plans.set_enabled(on);
-    }
-
-    /// Number of GPU rollout steps answered from a cached [`ForwardPlans`] command list.
-    pub fn plan_replays(&self) -> u64 {
-        self.plans.replays()
-    }
-
-    /// Reason the last GPU plan recording was declined, if any.
-    pub fn plan_refusal(&self) -> Option<String> {
-        self.plans.refusal()
     }
 
     /// Reset the context window from RGB [`Image`]s (oldest to newest), clearing action history to
@@ -388,11 +343,6 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         })
     }
 
-    /// Snapshot the current state for O(1) counterfactual branching.
-    pub fn fork_state(&self) -> OmniRolloutState {
-        self.state.clone()
-    }
-
     /// Restore a previously snapshotted [`OmniRolloutState`] with strict shape, dtype, and device
     /// validation across `context`, `action_history`, optional `memory`, and optional `last_future`.
     pub fn restore_state(&mut self, state: &OmniRolloutState) -> Result<()> {
@@ -440,6 +390,18 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         Ok(())
     }
 
+    fn use_action_history(&self) -> bool {
+        self.model.supports_action_history() && self.model.config().context_len > 1
+    }
+
+    fn resolve_autonomous(
+        &self,
+        mode: AutonomousForecastMode,
+        caller: &str,
+    ) -> Result<Option<super::ActionForecastSampling>> {
+        mode.resolve(self.model.omni_model().action_prior.is_some(), caller)
+    }
+
     /// Advance the rollout by one step using `action` and the engine's active [`SampleConfig`].
     pub fn step(&mut self, action: &Action) -> Result<OmniRolloutStep> {
         let cfg = self.sample_cfg;
@@ -448,8 +410,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
 
     /// Advance the rollout by one step using `action` and an explicit per-step [`SampleConfig`].
     pub fn step_with_config(&mut self, action: &Action, cfg: &SampleConfig) -> Result<OmniRolloutStep> {
-        let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
-        let action_tensor = self.prepare_action_tensor(action, use_history)?;
+        let action_tensor = self.prepare_action_tensor(action, self.use_action_history())?;
         self.step_tensor_with_config(action_tensor, cfg, true)
     }
 
@@ -466,8 +427,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
     /// Advance the rollout by one unconditioned step using an explicit [`SampleConfig`] (skipping
     /// 2× CFG batching and CFG rescale even when `cfg.cfg_scale != 1.0`).
     pub fn step_unconditioned_with_config(&mut self, cfg: &SampleConfig) -> Result<OmniRolloutStep> {
-        let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
-        let null_tensor = self.null_action_step_tensor(use_history)?;
+        let null_tensor = self.null_action_step_tensor(self.use_action_history())?;
         self.step_tensor_with_config(null_tensor, cfg, false)
     }
 
@@ -487,10 +447,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         &mut self,
         mode: AutonomousForecastMode,
     ) -> Result<(OmniRolloutStep, Option<Action>)> {
-        if mode
-            .resolve(self.model.omni_model().action_prior.is_some(), "OmniRolloutEngine::step_autonomous")?
-            .is_none()
-        {
+        if self.resolve_autonomous(mode, "OmniRolloutEngine::step_autonomous")?.is_none() {
             return Ok((self.step_unconditioned()?, None));
         }
         let (step, action_tensor) = self.step_autonomous_on_device(mode)?;
@@ -513,10 +470,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         &mut self,
         mode: AutonomousForecastMode,
     ) -> Result<(OmniRolloutStep, Option<Tensor>)> {
-        let Some(sampling) = mode.resolve(
-            self.model.omni_model().action_prior.is_some(),
-            "OmniRolloutEngine::step_autonomous_on_device",
-        )?
+        let Some(sampling) = self.resolve_autonomous(mode, "OmniRolloutEngine::step_autonomous_on_device")?
         else {
             return Ok((self.step_unconditioned()?, None));
         };
@@ -541,10 +495,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         horizon: usize,
         mode: AutonomousForecastMode,
     ) -> Result<Vec<(OmniRolloutStep, Option<Tensor>)>> {
-        let _ = mode.resolve(
-            self.model.omni_model().action_prior.is_some(),
-            "OmniRolloutEngine::rollout_autonomous_on_device",
-        )?;
+        let _ = self.resolve_autonomous(mode, "OmniRolloutEngine::rollout_autonomous_on_device")?;
         (0..horizon).map(|_| self.step_autonomous_on_device(mode)).collect()
     }
 
@@ -554,10 +505,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         horizon: usize,
         mode: AutonomousForecastMode,
     ) -> Result<Vec<(OmniRolloutStep, Option<Action>)>> {
-        let _ = mode.resolve(
-            self.model.omni_model().action_prior.is_some(),
-            "OmniRolloutEngine::rollout_autonomous",
-        )?;
+        let _ = self.resolve_autonomous(mode, "OmniRolloutEngine::rollout_autonomous")?;
         (0..horizon).map(|_| self.step_autonomous(mode)).collect()
     }
 
@@ -641,36 +589,22 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
     }
 
     pub(crate) fn prepare_action_tensor(&self, action: &Action, use_history: bool) -> Result<Tensor> {
-        match (&self.model.config().action, action) {
-            (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
-                let i = *idx as usize;
-                ensure_omni!(i < *num_actions, "discrete action {i} out of range 0..{num_actions}");
-                Ok(self.discrete_actions[i].clone())
-            }
-            (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-                ensure_omni!(
-                    vals.len() == *dim,
-                    "continuous action length {} != expected dim {dim}",
-                    vals.len()
-                );
-                ensure_omni!(
-                    vals.iter().all(|v| v.is_finite()),
-                    "continuous action contains non-finite value"
-                );
-                let t = if use_history {
-                    let mut with_flag = Vec::with_capacity(*dim + 1);
-                    with_flag.extend_from_slice(vals);
-                    with_flag.push(1.0);
-                    Tensor::from_vec(with_flag, [1, 1, *dim + 1])?
-                } else {
-                    Tensor::from_slice(vals, [1, *dim])?
-                };
-                cast_dtype_device(t, self.dtype, self.device)
-            }
-            (cfg, act) => {
-                Err(OmniError::Invalid(format!("action {act:?} does not match model action config {cfg:?}")))
-            }
+        if let (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) =
+            (&self.model.config().action, action)
+        {
+            let i = *idx as usize;
+            ensure_omni!(i < *num_actions, "discrete action {i} out of range 0..{num_actions}");
+            return Ok(self.discrete_actions[i].clone());
         }
+        super::helpers::prepare_action_batch_tensor(
+            &self.model.config().action,
+            std::slice::from_ref(action),
+            1,
+            use_history,
+            self.dtype,
+            self.device,
+            "OmniRolloutEngine::step",
+        )
     }
 
     /// Single-step null action tensor (pre-cached on device for discrete actions; zero tensor with

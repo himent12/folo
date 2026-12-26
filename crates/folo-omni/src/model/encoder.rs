@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
+use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_core::{NormAct, Tensor};
 use folo_nn::{Forward, MaxPool2d, Module, RoPE2d};
 use folo_vision::model::v2::space_to_depth_2x2;
 use folo_world::BottleneckAttnBlock;
 
-use super::fused_gpu::group_norm_film_act_infer;
+use super::neck::conv_gn_silu_cat;
 use super::ops::{ConvGnSilu, GnResBlock, run_attn_block_windowed, run_gn_res_block, spatial_max_safe};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
@@ -74,20 +74,7 @@ impl OmniSppf {
         let y1 = self.pool.forward(&y0)?;
         let y2 = self.pool.forward(&y1)?;
         let y3 = self.pool.forward(&y2)?;
-        if x.device().is_gpu() {
-            let p = self.cv2.conv.config().params();
-            let h = Tensor::conv2d_act_cat(
-                &[&y0, &y1, &y2, &y3],
-                &self.cv2.conv.weight,
-                self.cv2.conv.bias.as_ref(),
-                &p,
-                None,
-            )?;
-            group_norm_film_act_infer(&self.cv2.norm, &h, None, None, NormAct::Silu)
-        } else {
-            let cat = Tensor::cat(&[y0, y1, y2, y3], 1)?;
-            self.cv2.forward(&cat)
-        }
+        conv_gn_silu_cat(&self.cv2, &[&y0, &y1, &y2, &y3])
     }
 }
 
@@ -228,20 +215,16 @@ impl OmniPerceptionEncoder {
 
     fn forward_from_s2(&self, s2: Tensor, need_scene_vec: bool) -> Result<NeckInputs> {
         let ckpt = self.grad_checkpoint;
-        let mut p3 = self.down3.forward(&s2)?;
-        for blk in &self.stage3 {
-            p3 = run_gn_res_block(blk, &p3, ckpt)?;
-        }
-
-        let mut p4 = self.down4.forward(&p3)?;
-        for blk in &self.stage4 {
-            p4 = run_gn_res_block(blk, &p4, ckpt)?;
-        }
-
-        let mut p5 = self.down5.forward(&p4)?;
-        for blk in &self.stage5 {
-            p5 = run_gn_res_block(blk, &p5, ckpt)?;
-        }
+        let run_stage = |down: &ConvGnSilu, blocks: &[Arc<GnResBlock>], x: &Tensor| -> Result<Tensor> {
+            let mut h = down.forward(x)?;
+            for blk in blocks {
+                h = run_gn_res_block(blk, &h, ckpt)?;
+            }
+            Ok(h)
+        };
+        let p3 = run_stage(&self.down3, &self.stage3, &s2)?;
+        let p4 = run_stage(&self.down4, &self.stage4, &p3)?;
+        let mut p5 = run_stage(&self.down5, &self.stage5, &p4)?;
         p5 = self.sppf.forward(&p5)?;
         p5 = run_attn_block_windowed(&self.p5_attn, &self.p5_rope, &p5, self.attn_window, 0, ckpt)?;
 
@@ -341,17 +324,15 @@ impl Module for OmniPerceptionEncoder {
         f("stage1", self.stage1.as_ref());
         f("down2", &self.down2);
         f("stage2", self.stage2.as_ref());
-        f("down3", &self.down3);
-        for (i, blk) in self.stage3.iter().enumerate() {
-            f(&format!("stage3.{i}"), blk.as_ref());
-        }
-        f("down4", &self.down4);
-        for (i, blk) in self.stage4.iter().enumerate() {
-            f(&format!("stage4.{i}"), blk.as_ref());
-        }
-        f("down5", &self.down5);
-        for (i, blk) in self.stage5.iter().enumerate() {
-            f(&format!("stage5.{i}"), blk.as_ref());
+        for (dn, down, sn, blocks) in [
+            ("down3", &self.down3, "stage3", &self.stage3),
+            ("down4", &self.down4, "stage4", &self.stage4),
+            ("down5", &self.down5, "stage5", &self.stage5),
+        ] {
+            f(dn, down);
+            for (i, blk) in blocks.iter().enumerate() {
+                f(&format!("{sn}.{i}"), blk.as_ref());
+            }
         }
         f("sppf", &self.sppf);
         f("p5_rope", self.p5_rope.as_ref());

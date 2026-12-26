@@ -78,6 +78,17 @@ pub struct OmniVelocityOutput {
     pub future_pyramid: Option<FuturePyramid>,
 }
 
+impl From<OmniVelocityOutput> for VelocityOutput {
+    fn from(out: OmniVelocityOutput) -> Self {
+        Self {
+            velocity: out.velocity,
+            reward: out.reward,
+            done_logits: out.done_logits,
+            memory_out: out.memory_out,
+        }
+    }
+}
+
 /// Unified Vision + World Model (`FoloOmniModel`).
 ///
 /// Combines a pure GroupNorm + SiLU perception pyramid ([`OmniPerceptionEncoder`]), lossless
@@ -117,6 +128,23 @@ pub struct FoloOmniModel {
 pub(crate) fn each_module_tensor(m: &dyn Module, f: &mut dyn FnMut(&Tensor)) {
     m.visit_tensors(&mut |_, t, _| f(t));
     m.visit_children(&mut |_, child| each_module_tensor(child, f));
+}
+
+pub(super) fn detect_image_letterboxed_with(
+    image: &Image,
+    image_size: [usize; 2],
+    caller: &str,
+    detect: impl FnOnce(&Image) -> Result<Vec<Detection>>,
+) -> Result<Vec<Detection>> {
+    let (prepared, lb) = crate::engine::preprocess::prepare_frame_for_policy(
+        image,
+        image_size,
+        crate::engine::OmniResizePolicy::Letterbox,
+        caller,
+    )?;
+    let mut dets = detect(&prepared)?;
+    crate::engine::preprocess::unmap_detections(&mut dets, lb.as_ref());
+    Ok(dets)
 }
 
 #[derive(Default)]
@@ -224,6 +252,14 @@ impl FoloOmniModel {
         self.detect_head.set_head_mode(mode)
     }
 
+    fn check_vision_hw(h: usize, w: usize, label: &str) -> Result<()> {
+        ensure_omni!(
+            h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32),
+            "{label}: spatial size {h}x{w} must be >= 32 and divisible by 32"
+        );
+        Ok(())
+    }
+
     fn check_vision_input(&self, x: &Tensor) -> Result<[usize; 2]> {
         let in_ch = self.config.perception_in_channels();
         let (_, c, h, w) = x.dims4().map_err(|_| {
@@ -233,25 +269,17 @@ impl FoloOmniModel {
             ))
         })?;
         ensure_omni!(c == in_ch, "FoloOmniModel::forward_vision: expected {in_ch} channels, got {c}");
-        if h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
-            let space =
-                if self.config.latent_space && !self.config.pixel_perception { " (latent)" } else { "" };
-            return Err(OmniError::Invalid(format!(
-                "FoloOmniModel::forward_vision{space}: spatial size {h}x{w} must be >= 32 and divisible by 32"
-            )));
-        }
+        let space = if self.config.latent_space && !self.config.pixel_perception { " (latent)" } else { "" };
+        Self::check_vision_hw(h, w, &format!("FoloOmniModel::forward_vision{space}"))?;
         let ds = self.config.perception_downsample();
-        let px_h = h.checked_mul(ds).ok_or_else(|| {
-            OmniError::Invalid(format!(
-                "FoloOmniModel::forward_vision: pixel height {h} * {ds} overflows usize"
-            ))
-        })?;
-        let px_w = w.checked_mul(ds).ok_or_else(|| {
-            OmniError::Invalid(format!(
-                "FoloOmniModel::forward_vision: pixel width {w} * {ds} overflows usize"
-            ))
-        })?;
-        Ok([px_h, px_w])
+        let px = |dim: usize, name: &str| {
+            dim.checked_mul(ds).ok_or_else(|| {
+                OmniError::Invalid(format!(
+                    "FoloOmniModel::forward_vision: pixel {name} {dim} * {ds} overflows usize"
+                ))
+            })
+        };
+        Ok([px(h, "height")?, px(w, "width")?])
     }
 
     pub(crate) fn encode_neck_raw(&self, image_neg1_to_1: &Tensor) -> Result<([usize; 2], OmniNeckFeatures)> {
@@ -324,15 +352,6 @@ impl FoloOmniModel {
         self.forward_vision_inner(image_neg1_to_1, Some(prior), false)
     }
 
-    fn check_pixel_image_hw(&self, image: &Image) -> Result<[usize; 2]> {
-        let (h, w) = (image.height as usize, image.width as usize);
-        ensure_omni!(
-            h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32),
-            "FoloOmniModel::forward_vision: spatial size {h}x{w} must be >= 32 and divisible by 32"
-        );
-        Ok([h, w])
-    }
-
     pub(super) fn detect_image_inner(
         &self,
         image: &Image,
@@ -345,29 +364,26 @@ impl FoloOmniModel {
             "FoloOmniModel::detect_image: latent-space models must run via LatentOmniModel::detect_image"
         );
         #[cfg(target_arch = "wasm32")]
-        if !self.device().is_cpu() {
-            return Err(OmniError::Invalid(
-                "FoloOmniModel::detect_image: synchronous GPU readback is unsupported on wasm32 WebGPU; call forward_vision (or forward_vision_with_prior) and download asynchronously"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            self.device().is_cpu(),
+            "FoloOmniModel::detect_image: synchronous GPU readback is unsupported on wasm32 WebGPU; call forward_vision (or forward_vision_with_prior) and download asynchronously"
+        );
         let _g = no_grad();
         let dev = self.device();
         if prior.is_none() && !dev.is_cpu() {
-            let pixel_hw = self.check_pixel_image_hw(image)?;
+            let pixel_hw = [image.height as usize, image.width as usize];
+            Self::check_vision_hw(pixel_hw[0], pixel_hw[1], "FoloOmniModel::forward_vision")?;
             if let Some(u8_img) = fast_infer::upload_rgb8_image_gpu(image, dev)? {
                 if let Some(dets) = self.detect_image_gpu_planned(&u8_img, pixel_hw, nms, iou_alpha)? {
                     return Ok(dets);
                 }
                 let head = self.forward_vision_eval_u8_planned(&u8_img, pixel_hw)?;
-                let mut batch = head.detections(nms, iou_alpha)?;
-                return Ok(batch.pop().unwrap_or_default());
+                return Ok(head.detections(nms, iou_alpha)?.pop().unwrap_or_default());
             }
         }
         let x = image_to_neg_one_tensor(image, dev, self.weight_dtype())?;
         let head = self.forward_vision_inner(&x, prior, true)?.0;
-        let mut batch = head.detections(nms, iou_alpha)?;
-        Ok(batch.pop().unwrap_or_default())
+        Ok(head.detections(nms, iou_alpha)?.pop().unwrap_or_default())
     }
 
     /// Detect objects on an RGB [`Image`] (pixel-space models only; converts RGB `u8` -> `[-1, 1]`
@@ -390,15 +406,12 @@ impl FoloOmniModel {
         nms: &NmsConfig,
         iou_alpha: f32,
     ) -> Result<Vec<Detection>> {
-        let (prepared, lb) = crate::engine::preprocess::prepare_frame_for_policy(
+        detect_image_letterboxed_with(
             image,
             self.config.image_size,
-            crate::engine::OmniResizePolicy::Letterbox,
             "FoloOmniModel::detect_image_letterboxed",
-        )?;
-        let mut dets = self.detect_image(&prepared, nms, iou_alpha)?;
-        crate::engine::preprocess::unmap_detections(&mut dets, lb.as_ref());
-        Ok(dets)
+            |img| self.detect_image(img, nms, iou_alpha),
+        )
     }
 
     /// Detect objects on an RGB [`Image`] while fusing a world-predicted [`FuturePyramid`] via
@@ -471,10 +484,9 @@ impl FoloOmniModel {
         prev_n3: Option<&Tensor>,
         include_p2: bool,
     ) -> Result<(OmniPerceptionContext, Option<Tensor>)> {
-        let c_in = self.config.perception_in_channels();
-        let l = self.config.context_len;
+        let (c_in, l) = (self.config.perception_in_channels(), self.config.context_len);
         let expected_cc = c_in * l;
-        let (b, cc, h, w) = context.dims4().map_err(|_| {
+        let (_, cc, h, w) = context.dims4().map_err(|_| {
             OmniError::Invalid(format!(
                 "FoloOmniModel::extract_perception_context: expected [B, {expected_cc}, H, W], got {:?}",
                 context.dims()
@@ -484,20 +496,14 @@ impl FoloOmniModel {
             cc == expected_cc,
             "FoloOmniModel::extract_perception_context: context has {cc} channels, expected {expected_cc}"
         );
-        ensure_omni!(
-            h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32),
-            "FoloOmniModel::extract_perception_context: spatial size {h}x{w} must be >= 32 and divisible by 32"
-        );
+        Self::check_vision_hw(h, w, "FoloOmniModel::extract_perception_context")?;
 
         let ctx_cast = ops::match_dtype(context, self.weight_dtype())?;
         let c_last = if l >= 2 { ctx_cast.narrow(1, c_in * (l - 1), c_in)? } else { ctx_cast.clone() };
-        let eff_prev_n3 = if l >= 2 { prev_n3 } else { None };
-        let c_prev = if l >= 2 && eff_prev_n3.is_none() {
-            Some(ctx_cast.narrow(1, c_in * (l - 2), c_in)?)
-        } else {
-            None
-        };
-        let _ = b;
+        let eff_prev_n3 = prev_n3.filter(|_| l >= 2);
+        let c_prev = (l >= 2 && eff_prev_n3.is_none())
+            .then(|| ctx_cast.narrow(1, c_in * (l - 2), c_in))
+            .transpose()?;
         self.extract_perception_context_from_frames_opt(&c_last, c_prev.as_ref(), eff_prev_n3, include_p2)
     }
 
@@ -521,23 +527,8 @@ impl FoloOmniModel {
     ) -> Result<(OmniPerceptionContext, Option<Tensor>)> {
         let (b, _, _, _) = c_last.dims4()?;
         let last_cast = ops::match_dtype(c_last, self.weight_dtype())?;
-        let (neck_last, delta_n3, scene_vec) = if let Some(n3_prev) = prev_n3 {
-            let pyr_last = self.encoder.forward_neck_inputs(&last_cast)?;
-            let neck_last = self.neck.forward_from_inputs_opt(&pyr_last, include_p2)?;
-            let scene_vec = pyr_last.scene_vec;
-            drop((pyr_last.s2, pyr_last.p3, pyr_last.p4, pyr_last.p5));
-            let n3_prev_c = ops::match_dtype(n3_prev, neck_last.n3.dtype())?;
-            ensure_omni!(
-                n3_prev_c.dims() == neck_last.n3.dims(),
-                "FoloOmniModel::extract_perception_context_with_prev_n3: prev_n3 shape {:?} != n3 shape {:?}",
-                n3_prev_c.dims(),
-                neck_last.n3.dims()
-            );
-            let delta_n3 = neck_last.n3.sub(&n3_prev_c)?;
-            (neck_last, delta_n3, scene_vec)
-        } else if let Some(prev_f) = c_prev {
-            let prev_cast = ops::match_dtype(prev_f, self.weight_dtype())?;
-            let pair = Tensor::cat(&[prev_cast, last_cast], 0)?;
+        let (neck_last, delta_n3, scene_vec) = if let Some(prev_f) = c_prev.filter(|_| prev_n3.is_none()) {
+            let pair = Tensor::cat(&[ops::match_dtype(prev_f, self.weight_dtype())?, last_cast], 0)?;
             let pyr_pair = self.encoder.forward_neck_inputs(&pair)?;
             let (neck_last, n3_prev) =
                 self.neck.forward_pair_inputs_last_with_prev_n3_opt(&pyr_pair, b, include_p2)?;
@@ -550,23 +541,31 @@ impl FoloOmniModel {
             let neck = self.neck.forward_from_inputs_opt(&pyr, include_p2)?;
             let scene_vec = pyr.scene_vec;
             drop((pyr.s2, pyr.p3, pyr.p4, pyr.p5));
-            let delta_n3 = Tensor::zeros_with(neck.n3.dims(), neck.n3.dtype(), neck.n3.device())?;
+            let delta_n3 = match prev_n3 {
+                Some(n3_prev) => {
+                    let n3_prev_c = ops::match_dtype(n3_prev, neck.n3.dtype())?;
+                    ensure_omni!(
+                        n3_prev_c.dims() == neck.n3.dims(),
+                        "FoloOmniModel::extract_perception_context_with_prev_n3: prev_n3 shape {:?} != n3 shape {:?}",
+                        n3_prev_c.dims(),
+                        neck.n3.dims()
+                    );
+                    neck.n3.sub(&n3_prev_c)?
+                }
+                None => Tensor::zeros_with(neck.n3.dims(), neck.n3.dtype(), neck.n3.device())?,
+            };
             (neck, delta_n3, scene_vec)
         };
 
         let [cls3, cls4, cls5] = self.detect_head.forward_cls_maps_only(&neck_last)?;
-        let s3 = cls3.sigmoid()?;
-        let s4 = cls4.sigmoid()?;
-        let s5 = cls5.sigmoid()?;
-
         Ok((
             OmniPerceptionContext {
                 n3: neck_last.n3,
                 n4: neck_last.n4,
                 n5: neck_last.n5,
-                s3,
-                s4,
-                s5,
+                s3: cls3.sigmoid()?,
+                s4: cls4.sigmoid()?,
+                s5: cls5.sigmoid()?,
                 delta_n3,
                 scene_vec,
             },
@@ -715,53 +714,35 @@ impl FoloOmniModel {
         )?;
         let fp = self.future_adapter.forward(&enc.d3, &enc.cond_eff)?;
 
-        // `vel_sub` is only consumed as a detached causal high-`t` reference; run the UNet decoder
-        // under `no_grad()` so `temporal_prior_grad = true` never retains unused decoder activations.
         let vel_sub = {
             let _ng = no_grad();
-            let d3_det = enc.d3.detach();
-            let cond_det = enc.cond_eff.detach();
-            let skips_det: Vec<Tensor> = enc.skips.into_iter().map(|sk| sk.detach()).collect();
             let c_z = self.config.latent_channels;
             let c_last_full = context.narrow(1, c_z * (self.config.context_len - 1), c_z)?;
-            if k == b && subset_idx.iter().enumerate().all(|(i, &v)| v as usize == i) {
-                self.dynamics
-                    .decode_velocity(
-                        &d3_det,
-                        &cond_det,
-                        skips_det,
-                        None,
-                        x_t,
-                        &c_last_full,
-                        t,
-                        tau,
-                        None,
-                        false,
-                    )?
-                    .0
-            } else {
-                let dev = x_t.device();
-                let idx_cpu = Tensor::from_slice(subset_idx, [k])?;
-                let idx_dev = if dev.is_cpu() { idx_cpu } else { idx_cpu.to_device(dev)? };
-                let skips_sub = skips_det
-                    .into_iter()
-                    .map(|sk| sk.index_select(0, &idx_dev))
-                    .collect::<folo_core::Result<Vec<_>>>()?;
-                self.dynamics
-                    .decode_velocity(
-                        &d3_det.index_select(0, &idx_dev)?,
-                        &cond_det.index_select(0, &idx_dev)?,
-                        skips_sub,
-                        None,
-                        &x_t.index_select(0, &idx_dev)?,
-                        &c_last_full.index_select(0, &idx_dev)?,
-                        &t.index_select(0, &idx_dev)?,
-                        &tau.index_select(0, &idx_dev)?,
-                        None,
-                        false,
-                    )?
-                    .0
-            }
+            let is_identity = k == b && subset_idx.iter().enumerate().all(|(i, &v)| v as usize == i);
+            let idx_dev = (!is_identity)
+                .then(|| Tensor::from_slice(subset_idx, [k])?.to_device(x_t.device()))
+                .transpose()?;
+            let sel = |t: &Tensor| -> Result<Tensor> {
+                Ok(match &idx_dev {
+                    Some(idx) => t.index_select(0, idx)?,
+                    None => t.clone(),
+                })
+            };
+            let skips_sub = enc.skips.into_iter().map(|sk| sel(&sk.detach())).collect::<Result<Vec<_>>>()?;
+            self.dynamics
+                .decode_velocity(
+                    &sel(&enc.d3.detach())?,
+                    &sel(&enc.cond_eff.detach())?,
+                    skips_sub,
+                    None,
+                    &sel(x_t)?,
+                    &sel(&c_last_full)?,
+                    &sel(t)?,
+                    &sel(tau)?,
+                    None,
+                    false,
+                )?
+                .0
         };
         Ok((fp, vel_sub))
     }
@@ -833,21 +814,20 @@ impl FoloOmniModel {
         let mut copy = Self::new(self.config.clone(), &mut Rng::seed(0))?;
         copy.detect_head.set_head_mode(self.detect_head.head_mode())?;
         copy.detect_head.o2o_detach = self.detect_head.o2o_detach;
-        let dt = self.weight_dtype();
-        let dev = self.device();
+        let (dt, dev) = (self.weight_dtype(), self.device());
         if dt != DType::F32 {
             copy.to_dtype(dt)?;
         }
         if !dev.is_cpu() {
             copy.to_device(dev)?;
         }
-        {
-            let _g = no_grad();
+        folo_core::with_no_grad(|| -> Result<()> {
             for (dst, src) in copy.named_tensors().iter().zip(self.named_tensors()) {
                 debug_assert_eq!(dst.name, src.name);
                 dst.tensor.copy_from(&src.tensor)?;
             }
-        }
+            Ok(())
+        })?;
         if !self.is_training() {
             copy.eval();
         }
@@ -922,22 +902,16 @@ impl WorldModel for FoloOmniModel {
         action: &Tensor,
         memory: Option<&Tensor>,
     ) -> folo_world::Result<VelocityOutput> {
-        let out = self
-            .predict_velocity_omni(x_t, context, t, tau, action, memory, None, false)
-            .map_err(omni_to_world_err)?;
-        Ok(VelocityOutput {
-            velocity: out.velocity,
-            reward: out.reward,
-            done_logits: out.done_logits,
-            memory_out: out.memory_out,
-        })
+        self.predict_velocity_omni(x_t, context, t, tau, action, memory, None, false)
+            .map(Into::into)
+            .map_err(omni_to_world_err)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use folo_core::Tensor;
     use folo_core::rng::Rng;
-    use folo_core::{Tensor, no_grad};
     use folo_nn::Module;
 
     use super::FoloOmniModel;
@@ -949,38 +923,37 @@ mod tests {
             let mut rng = Rng::seed(101 + memory_channels as u64);
             let cfg = tiny_disc_cfg(3).with_object_prior(object_prior).with_memory_channels(memory_channels);
             let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-            {
-                let _ng = no_grad();
+            folo_core::with_no_grad(|| {
                 for (name, p) in model.named_parameters() {
                     if name.contains("spatial_proj.") || name.contains("cond_fc2.") {
                         p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.2, &mut rng)).unwrap();
                     }
                 }
-            }
-            let x_t = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng);
-            let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng);
-            let t = Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap();
-            let tau = Tensor::zeros([2]);
-            let act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
+            });
+            let (x_t, ctx) = (
+                Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng),
+                Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng),
+            );
+            let (t, tau, act) = (
+                Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap(),
+                Tensor::zeros([2]),
+                Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap(),
+            );
             let mem =
                 (memory_channels > 0).then(|| Tensor::randn([2, memory_channels, 4, 4], 0.0, 0.3, &mut rng));
             let pctx = object_prior.then(|| model.extract_perception_context(&ctx).unwrap());
-
             let full = model
                 .predict_velocity_omni(&x_t, &ctx, &t, &tau, &act, mem.as_ref(), pctx.as_ref(), true)
                 .unwrap()
                 .future_pyramid
-                .expect("future_pyramid emitted");
+                .unwrap();
             let fast = model
                 .predict_future_pyramid_only(&x_t, &ctx, &t, &tau, &act, mem.as_ref(), pctx.as_ref())
                 .unwrap();
-
-            for (lvl, a, b) in
-                [("f3", &full.f3, &fast.f3), ("f4", &full.f4, &fast.f4), ("f5", &full.f5, &fast.f5)]
-            {
-                let va: Vec<u32> = a.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-                let vb: Vec<u32> = b.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-                assert_eq!(va, vb, "object_prior={object_prior}, mem={memory_channels}, {lvl} mismatch");
+            let bits =
+                |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            for (a, b) in [(&full.f3, &fast.f3), (&full.f4, &fast.f4), (&full.f5, &fast.f5)] {
+                assert_eq!(bits(a), bits(b));
             }
         }
     }

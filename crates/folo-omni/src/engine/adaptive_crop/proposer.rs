@@ -14,6 +14,7 @@ use folo_vision::fusion::BoxFusion;
 use folo_vision::tile::{TileConfig, TileMergeMetric, TileRect, compute_tiles};
 use serde::{Deserialize, Serialize};
 
+use super::super::helpers::validate_rgb24_dims_len;
 use crate::error::{
     OmniError, Result, builder_setters, check_ge1, check_nonneg_f32, check_pos_f32, check_prob_f32,
     check_range_usize, check_unit_open_lo_f32, ensure_omni,
@@ -250,28 +251,38 @@ impl AdaptiveCropConfig {
             "{CTX}: cell_size_work must be >= 1, got {}",
             self.cell_size_work
         );
-        check_pos_f32(CTX, "pixel_cap", self.pixel_cap)?;
-        check_unit_open_lo_f32(CTX, "ema_alpha", self.ema_alpha)?;
-        check_nonneg_f32(CTX, "ema_penalty", self.ema_penalty)?;
-        check_unit_open_lo_f32(CTX, "sublinear_gamma", self.sublinear_gamma)?;
-        check_nonneg_f32(CTX, "compact_weight", self.compact_weight)?;
-        check_pos_f32(CTX, "compact_eps", self.compact_eps)?;
+        for (name, v) in [("pixel_cap", self.pixel_cap), ("compact_eps", self.compact_eps)] {
+            check_pos_f32(CTX, name, v)?;
+        }
+        for (name, v) in [
+            ("ema_alpha", self.ema_alpha),
+            ("sublinear_gamma", self.sublinear_gamma),
+            ("crop_edge_max_frac", self.crop_edge_max_frac),
+            ("full_frame_protect_area_ratio", self.full_frame_protect_area_ratio),
+        ] {
+            check_unit_open_lo_f32(CTX, name, v)?;
+        }
+        for (name, v) in [
+            ("ema_penalty", self.ema_penalty),
+            ("compact_weight", self.compact_weight),
+            ("min_window_salience", self.min_window_salience),
+        ] {
+            check_nonneg_f32(CTX, name, v)?;
+        }
         ensure_omni!(
             self.compact_ratio_cap.is_finite() && self.compact_ratio_cap >= 1.0,
             "{CTX}: compact_ratio_cap must be finite and >= 1.0, got {}",
             self.compact_ratio_cap
         );
-        check_nonneg_f32(CTX, "min_window_salience", self.min_window_salience)?;
         ensure_omni!(
             self.sweep_overlap.is_finite() && (0.0..0.9).contains(&self.sweep_overlap),
             "{CTX}: sweep_overlap must be finite and in [0.0, 0.9), got {}",
             self.sweep_overlap
         );
-        check_prob_f32(CTX, "max_sweep_iou", self.max_sweep_iou)?;
+        for (name, v) in [("max_sweep_iou", self.max_sweep_iou), ("merge_threshold", self.merge_threshold)] {
+            check_prob_f32(CTX, name, v)?;
+        }
         check_ge1(CTX, "batch_crops", self.batch_crops)?;
-        check_unit_open_lo_f32(CTX, "crop_edge_max_frac", self.crop_edge_max_frac)?;
-        check_unit_open_lo_f32(CTX, "full_frame_protect_area_ratio", self.full_frame_protect_area_ratio)?;
-        check_prob_f32(CTX, "merge_threshold", self.merge_threshold)?;
         check_ge1(CTX, "max_det", self.max_det)?;
         Ok(())
     }
@@ -503,11 +514,18 @@ impl AdaptiveCropProposer {
         }
     }
 
+    #[inline]
+    fn pixel_motion_floored(&self, idx: usize, three_frame: bool) -> u8 {
+        let c = self.curr_luma[idx];
+        let d1 = c.abs_diff(self.prev_luma[idx]);
+        let diff = if three_frame { d1.min(c.abs_diff(self.prev2_luma[idx])) } else { d1 };
+        diff.saturating_sub(self.cfg.noise_floor)
+    }
+
     fn compute_motion_salience(&mut self) {
         let (w_work, h_work) = (self.w_work, self.h_work);
         let (gw, gh) = (self.gw, self.gh);
         let cell_sz = self.cfg.cell_size_work as usize;
-        let noise_floor = self.cfg.noise_floor;
         let pixel_cap = self.cfg.pixel_cap;
         let ema_alpha = self.cfg.ema_alpha;
         let ema_keep = 1.0 - ema_alpha;
@@ -526,11 +544,7 @@ impl AdaptiveCropProposer {
                 for y in y0..y1 {
                     let row_off = y * w_work;
                     for x in x0..x1 {
-                        let idx = row_off + x;
-                        let c = self.curr_luma[idx];
-                        let d1 = c.abs_diff(self.prev_luma[idx]);
-                        let diff = if three_frame { d1.min(c.abs_diff(self.prev2_luma[idx])) } else { d1 };
-                        let floored = diff.saturating_sub(noise_floor);
+                        let floored = self.pixel_motion_floored(row_off + x, three_frame);
                         if floored > 0 {
                             sum += f32::from(floored).min(pixel_cap);
                         }
@@ -552,7 +566,7 @@ impl AdaptiveCropProposer {
         let compact_eps = self.cfg.compact_eps;
         let ratio_cap = self.cfg.compact_ratio_cap;
         if r > 0 {
-            build_prefix_sum_f32(&self.ema_clean, gw, gh, &mut self.prefix);
+            build_prefix_sum(&self.ema_clean, gw, gh, &mut self.prefix);
         }
         let p_stride = gw + 1;
         for cy in 0..gh {
@@ -608,10 +622,6 @@ impl AdaptiveCropProposer {
                 .then_with(|| a.center_px[1].total_cmp(&b.center_px[1]))
         });
 
-        let max_x = (width - cw) as f64;
-        let max_y = (height - ch) as f64;
-        let half_w = 0.5 * (cw as f64);
-        let half_h = 0.5 * (ch as f64);
         let max_iou = self.cfg.max_sweep_iou;
         let pad = self.cfg.core_pad_cells;
 
@@ -620,9 +630,14 @@ impl AdaptiveCropProposer {
                 break;
             }
             let tr = self.sorted_tracks[idx];
-            let rx = (f64::from(tr.center_px[0]) - half_w).round().clamp(0.0, max_x) as u32;
-            let ry = (f64::from(tr.center_px[1]) - half_h).round().clamp(0.0, max_y) as u32;
-            let rect = TileRect { x: rx, y: ry, width: cw, height: ch };
+            let rect = centered_clamped_rect(
+                f64::from(tr.center_px[0]),
+                f64::from(tr.center_px[1]),
+                cw,
+                ch,
+                width,
+                height,
+            );
             if self.proposals.iter().any(|p| tile_rect_iou(p.rect, rect) > max_iou) {
                 continue;
             }
@@ -648,13 +663,9 @@ impl AdaptiveCropProposer {
         let core_h = crop_cells_y.saturating_sub(pad2).clamp(1, gh);
         let min_sal = f64::from(self.cfg.min_window_salience);
         let p_stride = gw + 1;
-        let max_x = (width - cw) as f64;
-        let max_y = (height - ch) as f64;
-        let half_w = 0.5 * (cw as f64);
-        let half_h = 0.5 * (ch as f64);
 
         while self.proposals.len() < self.cfg.max_crops {
-            build_prefix_sum_f64(&self.residual, gw, gh, &mut self.prefix);
+            build_prefix_sum(&self.residual, gw, gh, &mut self.prefix);
             let mut best_sum = -1.0f64;
             let mut best_y0 = 0usize;
             let mut best_x0 = 0usize;
@@ -689,20 +700,13 @@ impl AdaptiveCropProposer {
                 let wx1 = ((best_x0 + core_w) * cell_sz).min(self.w_work);
                 let wy0 = best_y0 * cell_sz;
                 let wy1 = ((best_y0 + core_h) * cell_sz).min(self.h_work);
-                let noise_floor = self.cfg.noise_floor;
                 let pixel_cap = f64::from(self.cfg.pixel_cap);
                 let three_frame = self.cfg.diff_mode == MotionDiffMode::ThreeFrameMin;
-                let mut w_sum = 0.0f64;
-                let mut x_acc = 0.0f64;
-                let mut y_acc = 0.0f64;
+                let (mut w_sum, mut x_acc, mut y_acc) = (0.0f64, 0.0f64, 0.0f64);
                 for wy in wy0..wy1 {
                     let row_off = wy * self.w_work;
                     for wx in wx0..wx1 {
-                        let idx = row_off + wx;
-                        let c = self.curr_luma[idx];
-                        let d1 = c.abs_diff(self.prev_luma[idx]);
-                        let diff = if three_frame { d1.min(c.abs_diff(self.prev2_luma[idx])) } else { d1 };
-                        let floored = diff.saturating_sub(noise_floor);
+                        let floored = self.pixel_motion_floored(row_off + wx, three_frame);
                         if floored > 0 {
                             let w = f64::from(floored).min(pixel_cap);
                             w_sum += w;
@@ -721,9 +725,7 @@ impl AdaptiveCropProposer {
                     }
                 }
             }
-            let rx = (core_cx - half_w).round().clamp(0.0, max_x) as u32;
-            let ry = (core_cy - half_h).round().clamp(0.0, max_y) as u32;
-            let rect = TileRect { x: rx, y: ry, width: cw, height: ch };
+            let rect = centered_clamped_rect(core_cx, core_cy, cw, ch, width, height);
             // Also clear the actual clamped crop's inner core and reject exact border duplicates.
             zero_crop_core_residual(&mut self.residual, gw, gh, rect, width, height, cell_px, pad);
             if self.proposals.iter().any(|p| p.rect == rect) {
@@ -759,22 +761,15 @@ impl AdaptiveCropProposer {
     }
 }
 
+#[inline]
+fn centered_clamped_rect(cx: f64, cy: f64, cw: u32, ch: u32, width: u32, height: u32) -> TileRect {
+    let rx = (cx - 0.5 * (cw as f64)).round().clamp(0.0, (width - cw) as f64) as u32;
+    let ry = (cy - 0.5 * (ch as f64)).round().clamp(0.0, (height - ch) as f64) as u32;
+    TileRect { x: rx, y: ry, width: cw, height: ch }
+}
+
 fn validate_rgb24_and_tracks(rgb: &[u8], width: u32, height: u32, tracks: &[CropTrackHint]) -> Result<()> {
-    ensure_omni!(
-        width > 0 && height > 0,
-        "AdaptiveCropProposer: image dimensions must be positive, got {width}x{height}"
-    );
-    let expected =
-        (width as usize).checked_mul(height as usize).and_then(|p| p.checked_mul(3)).ok_or_else(|| {
-            OmniError::Invalid(format!(
-                "AdaptiveCropProposer: image dimensions {width}x{height} overflow RGB24 byte length"
-            ))
-        })?;
-    ensure_omni!(
-        rgb.len() == expected,
-        "AdaptiveCropProposer: RGB24 buffer has {} bytes, expected {width}x{height}x3 ({expected})",
-        rgb.len()
-    );
+    validate_rgb24_dims_len(rgb.len(), width, height, "AdaptiveCropProposer")?;
     for (i, tr) in tracks.iter().enumerate() {
         ensure_omni!(
             tr.center_px[0].is_finite() && tr.center_px[1].is_finite() && tr.priority.is_finite(),
@@ -828,7 +823,7 @@ fn inset_cell_span(
 }
 
 #[inline]
-fn build_prefix_sum_f32(src: &[f32], gw: usize, gh: usize, prefix: &mut [f64]) {
+fn build_prefix_sum<T: Copy + Into<f64>>(src: &[T], gw: usize, gh: usize, prefix: &mut [f64]) {
     let stride = gw + 1;
     prefix[..stride].fill(0.0);
     for y in 0..gh {
@@ -838,24 +833,7 @@ fn build_prefix_sum_f32(src: &[f32], gw: usize, gh: usize, prefix: &mut [f64]) {
         prefix[p_row] = 0.0;
         let mut row_acc = 0.0f64;
         for x in 0..gw {
-            row_acc += f64::from(src[s_row + x]);
-            prefix[p_row + x + 1] = prefix[p_prev + x + 1] + row_acc;
-        }
-    }
-}
-
-#[inline]
-fn build_prefix_sum_f64(src: &[f64], gw: usize, gh: usize, prefix: &mut [f64]) {
-    let stride = gw + 1;
-    prefix[..stride].fill(0.0);
-    for y in 0..gh {
-        let p_prev = y * stride;
-        let p_row = p_prev + stride;
-        let s_row = y * gw;
-        prefix[p_row] = 0.0;
-        let mut row_acc = 0.0f64;
-        for x in 0..gw {
-            row_acc += src[s_row + x];
+            row_acc += src[s_row + x].into();
             prefix[p_row + x + 1] = prefix[p_prev + x + 1] + row_acc;
         }
     }

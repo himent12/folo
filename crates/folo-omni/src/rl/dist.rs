@@ -4,6 +4,7 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::{Action, ActionSpace};
+use folo_world::WorldActionConfig;
 
 use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
@@ -13,14 +14,48 @@ const HALF_LN_TWO_PI: f32 = 0.918_938_5;
 const HALF_ONE_PLUS_LN_TWO_PI: f32 = 1.418_938_5;
 const TANH_F32_SAT_U: f64 = 9.010_913_347_279_288;
 
+pub(in crate::rl) use crate::engine::to_cpu_f32_vec;
+
 #[inline]
-fn move_to(t: Tensor, dev: Device) -> Result<Tensor> {
+pub(in crate::rl) fn move_to(t: Tensor, dev: Device) -> Result<Tensor> {
     Ok(if t.device() == dev { t } else { t.to_device(dev)? })
 }
 
-#[inline]
-fn to_cpu_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
-    Ok(move_to(t.clone(), Device::Cpu)?.to_vec::<f32>()?)
+pub(in crate::rl) fn unpack_actions(
+    actions: &[Action],
+    action_cfg: &WorldActionConfig,
+    caller: &str,
+) -> Result<(Vec<u32>, Vec<f32>)> {
+    match action_cfg {
+        WorldActionConfig::Discrete { num_actions } => {
+            let ids = actions
+                .iter()
+                .enumerate()
+                .map(|(i, act)| {
+                    let Action::Discrete(a) = *act else {
+                        bail_omni!("{caller}: actions[{i}] is continuous for discrete policy");
+                    };
+                    ensure_omni!(
+                        (a as usize) < *num_actions,
+                        "{caller}: actions[{i}] = {a} out of range 0..{num_actions}"
+                    );
+                    Ok(a)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((ids, Vec::new()))
+        }
+        WorldActionConfig::Continuous { dim } => {
+            let mut flat = Vec::with_capacity(actions.len() * dim);
+            for (i, act) in actions.iter().enumerate() {
+                let Action::Continuous(vals) = act else {
+                    bail_omni!("{caller}: actions[{i}] is discrete for continuous policy");
+                };
+                ensure_omni!(vals.len() == *dim, "{caller}: actions[{i}] dim ({}) != {dim}", vals.len());
+                flat.extend_from_slice(vals);
+            }
+            Ok((Vec::new(), flat))
+        }
+    }
 }
 
 #[inline]
@@ -196,34 +231,13 @@ impl OmniPolicyDist {
                     "{C}: ActionSpace size ({}) != logits ({num_actions})",
                     names.len()
                 );
-                let ids: Vec<u32> = actions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, act)| {
-                        let Action::Discrete(a) = *act else {
-                            bail_omni!("{C}: actions[{i}] is continuous for discrete policy");
-                        };
-                        ensure_omni!(
-                            (a as usize) < num_actions,
-                            "{C}: actions[{i}] = {a} out of range 0..{num_actions}"
-                        );
-                        Ok(a)
-                    })
-                    .collect::<Result<_>>()?;
-                let idx_t = move_to(Tensor::from_vec(ids, [b, 1])?, dev)?;
-                self.log_prob_discrete(&idx_t)
+                let (ids, _) = unpack_actions(actions, &WorldActionConfig::Discrete { num_actions }, C)?;
+                self.log_prob_discrete(&move_to(Tensor::from_vec(ids, [b, 1])?, dev)?)
             }
             (Self::Continuous { mean, .. }, ActionSpace::Continuous { dim, .. }) => {
                 let d = mean.dims()[1];
                 ensure_omni!(*dim == d, "{C}: ActionSpace dim ({dim}) != mean dim ({d})");
-                let mut flat = Vec::with_capacity(b * d);
-                for (i, act) in actions.iter().enumerate() {
-                    let Action::Continuous(vals) = act else {
-                        bail_omni!("{C}: actions[{i}] is discrete for continuous policy");
-                    };
-                    ensure_omni!(vals.len() == d, "{C}: actions[{i}] dim ({}) != {d}", vals.len());
-                    flat.extend_from_slice(vals);
-                }
+                let (_, flat) = unpack_actions(actions, &WorldActionConfig::Continuous { dim: d }, C)?;
                 self.log_prob_continuous_slice(&flat, b, action_space, C)
             }
             _ => bail_omni!("{C}: policy distribution kind does not match ActionSpace"),

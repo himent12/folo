@@ -240,15 +240,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.prev_n3.as_ref()
     }
 
-    /// Active NMS post-processing config.
-    pub fn nms_config(&self) -> &NmsConfig {
-        &self.nms
-    }
-
-    /// Update the active NMS post-processing config.
-    pub fn set_nms_config(&mut self, nms: NmsConfig) {
-        self.nms = nms;
-    }
+    super::stream_runner_common_methods!();
 
     /// Active IoU score fusion exponent.
     pub fn iou_alpha(&self) -> f32 {
@@ -277,11 +269,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.use_predictive_fusion
     }
 
-    /// Toggle World → Vision [`crate::PredictiveFusionGate`] blending for clean A/B comparisons.
-    pub fn set_use_predictive_fusion(&mut self, on: bool) {
-        self.use_predictive_fusion = on;
-    }
-
     /// Whether speculative null-action next-frame anticipation is computed on each frame.
     pub fn emit_anticipated(&self) -> bool {
         self.emit_anticipated
@@ -302,42 +289,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.emit_reward_done = on;
     }
 
-    /// Active incoming-frame resize policy (default [`OmniResizePolicy::Strict`]).
-    pub fn resize_policy(&self) -> OmniResizePolicy {
-        self.resize_policy
-    }
-
-    /// Update the incoming-frame resize policy for arbitrary-resolution video streams.
-    pub fn set_resize_policy(&mut self, policy: OmniResizePolicy) {
-        self.resize_policy = policy;
-    }
-
-    /// Builder-style setter validating and enabling/configuring the opt-in streaming scene-cut guard.
-    pub fn with_scene_cut_guard(mut self, cfg: SceneCutGuardConfig) -> Result<Self> {
-        self.set_scene_cut_guard(cfg)?;
-        Ok(self)
-    }
-
-    /// Validate and update the active [`SceneCutGuardConfig`].
-    pub fn set_scene_cut_guard(&mut self, cfg: SceneCutGuardConfig) -> Result<()> {
-        self.cut_guard.set_config(cfg)
-    }
-
-    /// Active [`SceneCutGuardConfig`].
-    pub fn scene_cut_guard_config(&self) -> &SceneCutGuardConfig {
-        self.cut_guard.config()
-    }
-
-    /// Scene-cut event triggered on the most recent committed step, if any.
-    pub fn last_scene_cut(&self) -> Option<SceneCutEvent> {
-        self.cut_guard.last_cut()
-    }
-
-    /// Total automatic scene-cut resets triggered since creation or the last manual [`Self::reset`].
-    pub fn scene_cut_count(&self) -> usize {
-        self.cut_guard.cut_count()
-    }
-
     builder_setters! {
         /// Builder-style toggle for `use_predictive_fusion`.
         with_predictive_fusion(use_predictive_fusion: bool);
@@ -345,24 +296,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         with_emit_anticipated(emit_anticipated: bool);
         /// Builder-style toggle for `emit_reward_done`.
         with_emit_reward_done(emit_reward_done: bool);
-        /// Builder-style setter for `resize_policy`.
-        with_resize_policy(resize_policy: OmniResizePolicy);
-        /// Builder-style setter for predictive fusion reliability gating policy.
-        with_reliability_policy(reliability_policy: FusionReliabilityPolicy);
         /// Builder-style setter for post-hoc confidence and horizon calibration.
         with_calibration(calibration: OmniCalibration);
-    }
-
-    /// Active predictive fusion reliability gating policy.
-    pub fn reliability_policy(&self) -> &FusionReliabilityPolicy {
-        &self.reliability_policy
-    }
-
-    /// Update and validate the active predictive fusion reliability gating policy.
-    pub fn set_reliability_policy(&mut self, policy: FusionReliabilityPolicy) -> Result<()> {
-        policy.validate()?;
-        self.reliability_policy = policy;
-        Ok(())
     }
 
     /// Active post-hoc confidence and horizon calibration parameters.
@@ -452,23 +387,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     /// disabled).
     pub fn temporal_confidence_predictions(&self) -> Vec<PredictedTrackHint> {
         self.temporal_confidence.as_ref().map_or_else(Vec::new, TemporalConfidenceFilter::active_predictions)
-    }
-
-    /// Enable world-prior-guided multi-object tracking ([`OmniTracker`]) on host-decoded detections.
-    pub fn with_tracker(mut self, cfg: OmniTrackConfig) -> Result<Self> {
-        self.tracker = Some(OmniTracker::new(cfg)?);
-        Ok(self)
-    }
-
-    /// Enable, reconfigure, or disable (`None`) the attached [`OmniTracker`].
-    pub fn set_tracker(&mut self, cfg: Option<OmniTrackConfig>) -> Result<()> {
-        self.tracker = cfg.map(OmniTracker::new).transpose()?;
-        Ok(())
-    }
-
-    /// Borrow the attached [`OmniTracker`], if tracking is enabled.
-    pub fn tracker(&self) -> Option<&OmniTracker> {
-        self.tracker.as_ref()
     }
 
     pub(super) fn step_tracker(

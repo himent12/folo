@@ -9,6 +9,7 @@
 use folo_data::Image;
 use serde::{Deserialize, Serialize};
 
+use super::helpers::validate_rgb24_image;
 use crate::error::{Result, builder_setters, check_ge1, check_unit_open_lo_f32, ensure_omni};
 
 /// Number of uniform bins per RGB channel (`256 / 16 = 16` values per bin).
@@ -232,6 +233,21 @@ impl StreamCutGuard {
         &self.config
     }
 
+    fn clear_shot_state(&mut self, drop_buf: bool) {
+        self.prev_dims = None;
+        if drop_buf {
+            self.prev_rgb = Vec::new();
+        } else {
+            self.prev_rgb.clear();
+        }
+        self.prev_hist = [0; HIST_TOTAL];
+        self.delta_ring = [0.0; MEDIAN_WINDOW];
+        self.delta_len = 0;
+        self.delta_head = 0;
+        self.frames_since_cut = 0;
+        self.last_cut = None;
+    }
+
     /// Validate and replace the active [`SceneCutGuardConfig`].
     ///
     /// Disabling the guard releases cached frame bytes and clears stale tracking state so
@@ -241,14 +257,7 @@ impl StreamCutGuard {
         config.validate()?;
         self.generation = self.generation.wrapping_add(1);
         if !config.enabled {
-            self.prev_dims = None;
-            self.prev_rgb = Vec::new();
-            self.prev_hist = [0; HIST_TOTAL];
-            self.delta_ring = [0.0; MEDIAN_WINDOW];
-            self.delta_len = 0;
-            self.delta_head = 0;
-            self.frames_since_cut = 0;
-            self.last_cut = None;
+            self.clear_shot_state(true);
         }
         self.config = config;
         Ok(())
@@ -258,16 +267,9 @@ impl StreamCutGuard {
     /// while preserving [`Self::config`].
     pub fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.prev_dims = None;
-        self.prev_rgb.clear();
-        self.prev_hist = [0; HIST_TOTAL];
-        self.delta_ring = [0.0; MEDIAN_WINDOW];
-        self.delta_len = 0;
-        self.delta_head = 0;
+        self.clear_shot_state(false);
         self.frames_observed = 0;
-        self.frames_since_cut = 0;
         self.cut_count = 0;
-        self.last_cut = None;
     }
 
     /// Most recent committed step's [`SceneCutEvent`] (`None` if the last step did not cut or
@@ -322,49 +324,36 @@ impl StreamCutGuard {
         if !self.config.enabled {
             return Ok(CutEvaluation::disabled());
         }
-        let curr_pixels = validate_rgb_image(frame)?;
+        let curr_pixels = validate_rgb24_image(frame, "StreamCutGuard")?;
         let curr_dims = (frame.width, frame.height);
         let (curr_hist, frame_hash) = compute_rgb_hist_and_hash(&frame.data);
+        let mut eval = CutEvaluation {
+            active: true,
+            generation: self.generation,
+            dims: curr_dims,
+            frame_hash,
+            curr_hist,
+            ..CutEvaluation::disabled()
+        };
 
         let Some(prev_dims) = self.prev_dims else {
-            return Ok(CutEvaluation {
-                active: true,
-                generation: self.generation,
-                dims: curr_dims,
-                frame_hash,
-                curr_hist,
-                l1_delta: None,
-                hist_delta: None,
-                resolution_changed: false,
-                event: None,
-                record_delta: None,
-                clear_history: false,
-            });
+            return Ok(eval);
         };
 
         if prev_dims != curr_dims {
             let prev_pixels = (prev_dims.0 as usize).saturating_mul(prev_dims.1 as usize);
             let hist_delta = hist_tv_distance(&self.prev_hist, prev_pixels, &curr_hist, curr_pixels);
-            let l1_delta = 1.0f32;
-            let event = self.config.reset_on_resolution_change.then_some(SceneCutEvent {
+            eval.l1_delta = Some(1.0);
+            eval.hist_delta = Some(hist_delta);
+            eval.resolution_changed = true;
+            eval.event = self.config.reset_on_resolution_change.then_some(SceneCutEvent {
                 frame_index,
-                l1_delta,
+                l1_delta: 1.0,
                 hist_delta,
                 resolution_changed: true,
             });
-            return Ok(CutEvaluation {
-                active: true,
-                generation: self.generation,
-                dims: curr_dims,
-                frame_hash,
-                curr_hist,
-                l1_delta: Some(l1_delta),
-                hist_delta: Some(hist_delta),
-                resolution_changed: true,
-                event,
-                record_delta: None,
-                clear_history: true,
-            });
+            eval.clear_history = true;
+            return Ok(eval);
         }
 
         let l1_delta = rgb_l1_delta(&self.prev_rgb, &frame.data);
@@ -376,26 +365,17 @@ impl StreamCutGuard {
             && l1_delta >= self.config.l1_threshold
             && hist_delta >= self.config.hist_threshold
             && adaptive_ok;
-        let event = triggered.then_some(SceneCutEvent {
+        eval.l1_delta = Some(l1_delta);
+        eval.hist_delta = Some(hist_delta);
+        eval.event = triggered.then_some(SceneCutEvent {
             frame_index,
             l1_delta,
             hist_delta,
             resolution_changed: false,
         });
-
-        Ok(CutEvaluation {
-            active: true,
-            generation: self.generation,
-            dims: curr_dims,
-            frame_hash,
-            curr_hist,
-            l1_delta: Some(l1_delta),
-            hist_delta: Some(hist_delta),
-            resolution_changed: false,
-            event,
-            record_delta: (!triggered).then_some(l1_delta),
-            clear_history: triggered,
-        })
+        eval.record_delta = (!triggered).then_some(l1_delta);
+        eval.clear_history = triggered;
+        Ok(eval)
     }
 
     /// Commit a [`CutEvaluation`] produced by [`Self::evaluate`] for the same `frame`.
@@ -469,7 +449,7 @@ impl StreamCutGuard {
         if !self.config.enabled {
             return Ok(PreparedGuardReset { active: false, dims: (0, 0), hist: [0; HIST_TOTAL] });
         }
-        validate_rgb_image(initial_frame)?;
+        validate_rgb24_image(initial_frame, "StreamCutGuard")?;
         Ok(PreparedGuardReset {
             active: true,
             dims: (initial_frame.width, initial_frame.height),
@@ -491,43 +471,14 @@ impl StreamCutGuard {
     }
 }
 
-fn validate_rgb_image(frame: &Image) -> Result<usize> {
-    ensure_omni!(
-        frame.width > 0 && frame.height > 0,
-        "StreamCutGuard: frame dimensions {}x{} must be non-zero",
-        frame.width,
-        frame.height
-    );
-    let pixels = (frame.width as usize).checked_mul(frame.height as usize).ok_or_else(|| {
-        crate::error::OmniError::Invalid(format!(
-            "StreamCutGuard: frame dimensions {}x{} overflow pixel count",
-            frame.width, frame.height
-        ))
-    })?;
-    let expected_bytes = pixels.checked_mul(3).ok_or_else(|| {
-        crate::error::OmniError::Invalid(format!(
-            "StreamCutGuard: frame dimensions {}x{} overflow RGB24 byte count",
-            frame.width, frame.height
-        ))
-    })?;
-    ensure_omni!(
-        frame.data.len() == expected_bytes,
-        "StreamCutGuard: frame buffer length {} does not match {}x{}x3 ({expected_bytes})",
-        frame.data.len(),
-        frame.width,
-        frame.height
-    );
-    Ok(pixels)
+#[inline]
+fn fnv1a_step(hash: u64, b: u8) -> u64 {
+    (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
 }
 
 #[inline]
 fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    bytes.iter().copied().fold(0xcbf2_9ce4_8422_2325u64, fnv1a_step)
 }
 
 #[inline]
@@ -538,10 +489,7 @@ fn compute_rgb_hist_and_hash(rgb: &[u8]) -> ([u64; HIST_TOTAL], u64) {
         hist[(px[0] >> 4) as usize] += 1;
         hist[HIST_BINS + (px[1] >> 4) as usize] += 1;
         hist[2 * HIST_BINS + (px[2] >> 4) as usize] += 1;
-        for &b in px {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
+        hash = px.iter().copied().fold(hash, fnv1a_step);
     }
     (hist, hash)
 }
@@ -603,40 +551,43 @@ mod tests {
     #[test]
     fn config_defaults_validation_and_serde() {
         let def = SceneCutGuardConfig::default();
-        assert!(!def.enabled);
-        assert_eq!(def.l1_threshold, 0.35);
-        assert_eq!(def.hist_threshold, 0.45);
-        assert_eq!(def.adaptive_ratio, 2.5);
-        assert_eq!(def.min_shot_len, 4);
-        assert!(def.reset_on_resolution_change);
+        assert_eq!(
+            def,
+            SceneCutGuardConfig {
+                enabled: false,
+                l1_threshold: 0.35,
+                hist_threshold: 0.45,
+                adaptive_ratio: 2.5,
+                min_shot_len: 4,
+                reset_on_resolution_change: true,
+            }
+        );
         def.validate().unwrap();
-
         let rec = SceneCutGuardConfig::recommended();
-        assert!(rec.enabled);
-        assert_eq!(rec.clone().with_enabled(false), def);
+        assert!(rec.enabled && rec.clone().with_enabled(false) == def);
         rec.validate().unwrap();
+        assert_eq!(serde_json::from_str::<SceneCutGuardConfig>(r#"{"enabled":true}"#).unwrap(), rec);
+        assert_eq!(
+            serde_json::from_str::<SceneCutGuardConfig>(&serde_json::to_string(&rec).unwrap()).unwrap(),
+            rec
+        );
 
-        let partial: SceneCutGuardConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
-        assert_eq!(partial, rec);
-        let json = serde_json::to_string(&rec).unwrap();
-        let roundtrip: SceneCutGuardConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(roundtrip, rec);
-
+        let d = |f: fn(SceneCutGuardConfig) -> SceneCutGuardConfig| f(def.clone());
         for bad in [
-            def.clone().with_l1_threshold(0.0),
-            def.clone().with_l1_threshold(-0.1),
-            def.clone().with_l1_threshold(1.01),
-            def.clone().with_l1_threshold(f32::NAN),
-            def.clone().with_l1_threshold(f32::INFINITY),
-            def.clone().with_hist_threshold(0.0),
-            def.clone().with_hist_threshold(-0.5),
-            def.clone().with_hist_threshold(1.5),
-            def.clone().with_hist_threshold(f32::NAN),
-            def.clone().with_hist_threshold(f32::NEG_INFINITY),
-            def.clone().with_adaptive_ratio(0.99),
-            def.clone().with_adaptive_ratio(f32::NAN),
-            def.clone().with_adaptive_ratio(f32::INFINITY),
-            def.clone().with_min_shot_len(0),
+            d(|c| c.with_l1_threshold(0.0)),
+            d(|c| c.with_l1_threshold(-0.1)),
+            d(|c| c.with_l1_threshold(1.01)),
+            d(|c| c.with_l1_threshold(f32::NAN)),
+            d(|c| c.with_l1_threshold(f32::INFINITY)),
+            d(|c| c.with_hist_threshold(0.0)),
+            d(|c| c.with_hist_threshold(-0.5)),
+            d(|c| c.with_hist_threshold(1.5)),
+            d(|c| c.with_hist_threshold(f32::NAN)),
+            d(|c| c.with_hist_threshold(f32::NEG_INFINITY)),
+            d(|c| c.with_adaptive_ratio(0.99)),
+            d(|c| c.with_adaptive_ratio(f32::NAN)),
+            d(|c| c.with_adaptive_ratio(f32::INFINITY)),
+            d(|c| c.with_min_shot_len(0)),
         ] {
             assert!(bad.validate().is_err(), "expected invalid config to fail: {bad:?}");
         }
@@ -644,112 +595,82 @@ mod tests {
 
     #[test]
     fn exact_l1_hist_tv_and_rolling_median() {
-        let black = solid(16, 8, [0, 0, 0]);
-        let white = solid(16, 8, [255, 255, 255]);
-        let mid = solid(16, 8, [51, 51, 51]); // 51 / 255 == 0.2 exact
-
-        assert_eq!(rgb_l1_delta(&black.data, &black.data), 0.0);
-        assert_eq!(rgb_l1_delta(&black.data, &white.data), 1.0);
+        let (black, white, mid) =
+            (solid(16, 8, [0, 0, 0]), solid(16, 8, [255, 255, 255]), solid(16, 8, [51, 51, 51]));
+        assert_eq!(
+            (rgb_l1_delta(&black.data, &black.data), rgb_l1_delta(&black.data, &white.data)),
+            (0.0, 1.0)
+        );
         assert!((rgb_l1_delta(&black.data, &mid.data) - 0.2).abs() < 1e-6);
 
-        let hb = compute_rgb_hist(&black.data);
-        let hw = compute_rgb_hist(&white.data);
-        let hm = compute_rgb_hist(&mid.data);
-        assert_eq!(hist_tv_distance(&hb, 128, &hb, 128), 0.0);
-        assert_eq!(hist_tv_distance(&hb, 128, &hw, 128), 1.0);
-        assert_eq!(hist_tv_distance(&hb, 128, &hm, 128), 1.0);
+        let (hb, hw, hm) =
+            (compute_rgb_hist(&black.data), compute_rgb_hist(&white.data), compute_rgb_hist(&mid.data));
+        assert_eq!(
+            (
+                hist_tv_distance(&hb, 128, &hb, 128),
+                hist_tv_distance(&hb, 128, &hw, 128),
+                hist_tv_distance(&hb, 128, &hm, 128)
+            ),
+            (0.0, 1.0, 1.0)
+        );
+        assert_eq!(
+            hist_tv_distance(&hb, 128, &compute_rgb_hist(&solid(64, 32, [0, 0, 0]).data), 64 * 32),
+            0.0
+        );
 
-        // Cross-resolution TV distance on identical solid colour is 0.0.
-        let black_big = solid(64, 32, [0, 0, 0]);
-        let hbig = compute_rgb_hist(&black_big.data);
-        assert_eq!(hist_tv_distance(&hb, 128, &hbig, 64 * 32), 0.0);
-
-        // Rolling median determinism over odd/even counts and ring wraparound.
         let mut g = StreamCutGuard::new(SceneCutGuardConfig::recommended().with_min_shot_len(100)).unwrap();
-        let vals = [0u8, 10, 30, 30, 50, 60, 60, 70, 90, 95];
-        for v in vals {
+        for v in [0u8, 10, 30, 30, 50, 60, 60, 70, 90, 95] {
             assert!(g.observe(&solid(8, 8, [v, v, v])).unwrap().is_none());
         }
-        // Last 8 deltas: [20, 0, 20, 10, 0, 10, 20, 5] / 255 -> sorted [0, 0, 5, 10, 10, 20, 20, 20] / 255
-        // Median = 10 / 255
-        let expected = 10.0f32 / 255.0;
-        assert!((g.rolling_median_delta() - expected).abs() < 1e-6);
+        assert!((g.rolling_median_delta() - 10.0f32 / 255.0).abs() < 1e-6);
     }
 
     #[test]
     fn transactional_evaluate_and_disabled_noop() {
         let mut disabled = StreamCutGuard::disabled();
-        // Disabled path skips validation and never mutates state.
         let bogus = Image { width: 0, height: 0, data: Vec::new() };
         let ev = disabled.evaluate(&bogus).unwrap();
         assert!(!ev.is_cut() && ev.l1_delta().is_none());
         disabled.commit(&bogus, ev);
-        assert_eq!(disabled.frames_observed(), 0);
-        assert_eq!(disabled.cut_count(), 0);
+        assert_eq!((disabled.frames_observed(), disabled.cut_count()), (0, 0));
 
         let mut g = StreamCutGuard::new(SceneCutGuardConfig::recommended().with_min_shot_len(1)).unwrap();
-        let a = solid(16, 16, [10, 20, 30]);
-        let b = solid(16, 16, [240, 230, 220]);
-        assert!(g.observe(&a).unwrap().is_none());
-        assert_eq!(g.frames_observed(), 1);
+        let (a, b) = (solid(16, 16, [10, 20, 30]), solid(16, 16, [240, 230, 220]));
+        assert!(g.observe(&a).unwrap().is_none() && g.frames_observed() == 1);
 
-        // Evaluate cut without committing: guard state must remain completely untouched.
         let pending = g.evaluate(&b).unwrap();
-        assert!(pending.is_cut());
-        assert_eq!(pending.event().unwrap().frame_index, 1);
-        assert_eq!(g.frames_observed(), 1);
-        assert_eq!(g.cut_count(), 0);
-        assert!(g.last_cut().is_none());
+        assert!(pending.is_cut() && pending.event().unwrap().frame_index == 1);
+        assert_eq!((g.frames_observed(), g.cut_count(), g.last_cut()), (1, 0, None));
+        assert!(
+            g.evaluate(&Image { width: 16, height: 16, data: vec![0; 10] }).is_err()
+                && g.frames_observed() == 1
+        );
 
-        // Invalid frame errors without mutating guard.
-        let bad = Image { width: 16, height: 16, data: vec![0; 10] };
-        assert!(g.evaluate(&bad).is_err());
-        assert_eq!(g.frames_observed(), 1);
-
-        // Now commit the pending evaluation.
         g.commit(&b, pending);
-        assert_eq!(g.frames_observed(), 2);
-        assert_eq!(g.cut_count(), 1);
-        assert_eq!(g.last_cut(), pending.event());
-
-        // Re-committing a stale token or committing after disable/reset must be a strict no-op.
+        assert_eq!((g.frames_observed(), g.cut_count(), g.last_cut()), (2, 1, pending.event()));
         g.commit(&b, pending);
-        assert_eq!(g.frames_observed(), 2);
-        assert_eq!(g.cut_count(), 1);
+        assert_eq!((g.frames_observed(), g.cut_count()), (2, 1));
 
         let pending2 = g.evaluate(&a).unwrap();
         g.set_config(SceneCutGuardConfig::default()).unwrap();
         g.commit(&a, pending2);
-        assert_eq!(g.cut_count(), 1);
-        assert!(g.last_cut().is_none());
-        assert_eq!(g.frames_since_cut(), 0);
+        assert_eq!((g.cut_count(), g.last_cut(), g.frames_since_cut()), (1, None, 0));
     }
 
     #[test]
     fn adaptive_rolling_median_gates_moderate_jumps_and_allows_spikes_or_hard_floor() {
-        // Build a high-motion baseline alternating 0 <-> 64 (l1 = 64/255 ≈ 0.251).
         let mut g = StreamCutGuard::new(
             SceneCutGuardConfig::recommended().with_min_shot_len(4).with_adaptive_ratio(2.0),
         )
         .unwrap();
-        let f0 = solid(8, 8, [0, 0, 0]);
-        let f64 = solid(8, 8, [64, 64, 64]);
+        let (f0, f64) = (solid(8, 8, [0, 0, 0]), solid(8, 8, [64, 64, 64]));
         for i in 0..5 {
             assert!(g.observe(if i % 2 == 0 { &f0 } else { &f64 }).unwrap().is_none());
         }
-        // Baseline median ≈ 0.251; threshold 2.0 * 0.251 ≈ 0.502.
-        // Jump from 0 -> 102 gives l1 = 0.40 (>= l1_threshold 0.35, < 0.502 and < HARD_CUT_L1_FLOOR 0.55)
-        // and hist_delta = 1.0 (>= 0.45): MUST be suppressed by adaptive ratio!
-        let f102 = solid(8, 8, [102, 102, 102]);
-        let ev_suppressed = g.evaluate(&f102).unwrap();
-        assert!(!ev_suppressed.is_cut(), "moderate jump under high-motion baseline must be suppressed");
-        // Jump from 0 -> 135 gives l1 = 135/255 ≈ 0.529 (> 2.0 * 0.251 ≈ 0.502, still < 0.55): MUST trigger!
-        let f135 = solid(8, 8, [135, 135, 135]);
-        assert!(g.evaluate(&f135).unwrap().is_cut(), "spike above adaptive_ratio * baseline must trigger");
-        // Hard-cut floor (>= 0.55) triggers even under extreme adaptive_ratio = 10.0.
+        assert!(!g.evaluate(&solid(8, 8, [102, 102, 102])).unwrap().is_cut());
+        assert!(g.evaluate(&solid(8, 8, [135, 135, 135])).unwrap().is_cut());
         g.set_config(SceneCutGuardConfig::recommended().with_min_shot_len(4).with_adaptive_ratio(10.0))
             .unwrap();
-        let f150 = solid(8, 8, [150, 150, 150]); // 150/255 ≈ 0.588 >= 0.55
-        assert!(g.evaluate(&f150).unwrap().is_cut(), "l1 >= HARD_CUT_L1_FLOOR must bypass adaptive ratio");
+        assert!(g.evaluate(&solid(8, 8, [150, 150, 150])).unwrap().is_cut());
     }
 }

@@ -296,10 +296,29 @@ mod tests {
         }
     }
 
+    fn make_ep(
+        num_frames: usize,
+        actions_discrete: Vec<u32>,
+        actions_continuous: Vec<f32>,
+        dones: Vec<DoneFlag>,
+        features: Vec<f32>,
+        fdim: usize,
+        scored: Option<Vec<f32>>,
+    ) -> CachedRlEpisode {
+        let ep = OmniRlEpisode {
+            num_frames,
+            frame_shape: [1; 3],
+            frames: vec![0.; num_frames],
+            actions_discrete,
+            actions_continuous,
+            rewards: None,
+            dones,
+        };
+        CachedRlEpisode::new(ep, features, fdim, OmniRlFeatureMode::ObjectRelations, scored, 1.)
+    }
+
     #[test]
     fn replay_distinguishes_approach_from_avoidance_and_leaves_unseen_actions_alone() {
-        // Two classes, only x moves. Action 2 closes a positive gap, action 0 widens it.
-        // The last frame after the reset must not change either action's motion estimate.
         let gaps = [0.5, 0.25, 0., 0.25, 0.5, 0.25, 0., 0.25, -1.];
         let mut features = vec![0.0; 19 * gaps.len()];
         for (row, d) in features.as_chunks_mut::<19>().0.iter_mut().zip(gaps) {
@@ -307,20 +326,10 @@ mod tests {
         }
         let mut dones = vec![DoneFlag::Running; 8];
         dones[7] = DoneFlag::Truncated;
-        let episode = OmniRlEpisode {
-            num_frames: gaps.len(),
-            frame_shape: [1; 3],
-            frames: vec![0.; gaps.len()],
-            actions_discrete: vec![2, 2, 0, 0, 2, 2, 0, 0],
-            actions_continuous: vec![],
-            rewards: None,
-            dones,
-        };
         let mut replay =
-            [CachedRlEpisode::new(episode, features, 19, OmniRlFeatureMode::ObjectRelations, None, 1.)];
+            [make_ep(gaps.len(), vec![2, 2, 0, 0, 2, 2, 0, 0], vec![], dones, features, 19, None)];
         let mut roots = vec![0.0f32; 3 * 19];
-        roots[16] = 1.;
-        roots[19 + 16] = -1.;
+        (roots[16], roots[35]) = (1., -1.);
         let roots = Tensor::from_vec(roots, [3, 19]).unwrap();
         for sign in [1., -1., 0.] {
             replay[0].scored_rewards = Some(gaps[..8].iter().map(|d| 5. - sign * d).collect());
@@ -330,19 +339,15 @@ mod tests {
                 continue;
             }
             let prior = prior.unwrap();
-            let cfg = policy_config(19, 3);
-            // An unobserved action cannot safely be assigned a zero logit.
-            assert!(prior.actor(cfg, Device::Cpu).unwrap().is_none());
+            assert!(prior.actor(policy_config(19, 3), Device::Cpu).unwrap().is_none());
             let targets = prior.targets(&roots, 3).unwrap();
             let labels = targets.labels.to_vec::<f32>().unwrap();
             let best = usize::from(sign > 0.);
-            assert!(labels[best] > 0.99 && labels[3 - best] > 0.99);
-            assert_eq!(&labels[4..], &[0., 0.]);
+            assert!(labels[best] > 0.99 && labels[3 - best] > 0.99 && labels[4..] == [0., 0.]);
             let logits = Tensor::zeros([4, 3]);
             let loss = |x: &Tensor| {
                 targets.loss(&OmniPolicyDist::Discrete { logits: x.clone(), unimix: 0.01 }).unwrap()
             };
-            // Only the supported pair contributes at each non-tied real root.
             assert!((loss(&logits).item::<f32>().unwrap() - 2.0 * std::f32::consts::LN_2 / 3.0).abs() < 1e-6);
             grad_check_with(|xs| Ok(loss(&xs[0])), &[logits], &GradCheck::default()).unwrap();
         }
@@ -350,67 +355,50 @@ mod tests {
 
     #[test]
     fn only_action_dependent_motion_changes_the_preferred_turn() {
-        // A moves toward B on average with command 0. The vertical position
-        // of C can change that response, or merely predict common drift.
         for (changes_effect, scale) in [(false, 1.), (false, 0.00016), (true, 1.)] {
-            let mut replay = Vec::new();
-            for sample in 0..512 {
-                let action = (sample % 2) as u32;
-                let sign = if action == 0 { 1.0 } else { -1.0 };
-                // Shared drift, but one command sees mostly neutral poses.
-                // Independent ridge fits would shrink its slope much more.
-                let mut cue = if sample / 2 % 2 == 0 { 0.5 } else { -0.5 };
-                if !changes_effect && action == 1 && sample >= 4 {
-                    cue = 0.;
-                }
-                let gap = 0.5 + 0.25 * ((sample / 4 % 2) as f32);
-                let drift = 0.4 * cue * if changes_effect { sign } else { 1.0 };
-                let next = gap - 0.02 * sign - drift;
-                let mut features = vec![0.; 3 * 33];
-                for (row, d) in features.as_chunks_mut::<33>().0.iter_mut().zip([gap, next]) {
-                    row[0] = -d * 0.5;
-                    row[1] = d * 0.5;
-                    row[24] = 1.; // local A→B, x
-                    if scale < 1. {
-                        // A much larger independent x axis must not hide shared drift on y.
-                        row[25] = if sample / 8 % 2 == 0 { 0.5 } else { -0.5 };
+            let replay: Vec<_> = (0..512)
+                .map(|sample| {
+                    let action = (sample % 2) as u32;
+                    let sign = if action == 0 { 1.0 } else { -1.0 };
+                    let mut cue = if sample / 2 % 2 == 0 { 0.5 } else { -0.5 };
+                    if !changes_effect && action == 1 && sample >= 4 {
+                        cue = 0.;
                     }
-                    row[28] = cue * scale; // local A→C, y
-                }
-                let ep = OmniRlEpisode {
-                    num_frames: 3,
-                    frame_shape: [1; 3],
-                    frames: vec![0.; 3],
-                    actions_discrete: vec![action; 2],
-                    actions_continuous: vec![],
-                    rewards: None,
-                    dones: vec![DoneFlag::Running, DoneFlag::Truncated],
-                };
-                let mut cached =
-                    CachedRlEpisode::new(ep, features, 33, OmniRlFeatureMode::ObjectRelations, None, 1.);
-                cached.scored_rewards = Some(vec![-gap, -next]);
-                replay.push(cached);
-            }
+                    let gap = 0.5 + 0.25 * ((sample / 4 % 2) as f32);
+                    let next = gap - 0.02 * sign - 0.4 * cue * if changes_effect { sign } else { 1.0 };
+                    let mut features = vec![0.; 3 * 33];
+                    for (row, d) in features.as_chunks_mut::<33>().0.iter_mut().zip([gap, next]) {
+                        (row[0], row[1], row[24], row[28]) = (-d * 0.5, d * 0.5, 1., cue * scale);
+                        if scale < 1. {
+                            row[25] = if sample / 8 % 2 == 0 { 0.5 } else { -0.5 };
+                        }
+                    }
+                    make_ep(
+                        3,
+                        vec![action; 2],
+                        vec![],
+                        vec![DoneFlag::Running, DoneFlag::Truncated],
+                        features,
+                        33,
+                        Some(vec![-gap, -next]),
+                    )
+                })
+                .collect();
             let prior = RelationPrior::fit(&replay, 3, &discrete(2), 0., Device::Cpu).unwrap().unwrap();
             assert_eq!(prior.conditional.is_some(), changes_effect);
             let mut query = vec![0.; 2 * 33];
             for (x, y) in query.as_chunks_mut::<33>().0.iter_mut().zip([0.5, -0.5]) {
-                x[24] = 1.;
-                x[28] = y * scale;
+                (x[24], x[28]) = (1., y * scale);
             }
             let roots = Tensor::from_vec(query, [2, 33]).unwrap();
             let p = prior.targets(&roots, 2).unwrap().labels.to_vec::<f32>().unwrap();
-            assert!(p[0] > p[1]);
-            assert_eq!(p[3] > p[2], changes_effect);
-
-            let cfg = policy_config(33, 2);
-            let actor = prior.actor(cfg, Device::Cpu).unwrap().unwrap();
+            assert!(p[0] > p[1] && (p[3] > p[2]) == changes_effect);
+            let actor = prior.actor(policy_config(33, 2), Device::Cpu).unwrap().unwrap();
             let OmniPolicyDist::Discrete { logits, .. } = actor.forward_actor(&roots).unwrap() else {
                 panic!("expected a discrete policy");
             };
             let values = logits.to_vec::<f32>().unwrap();
-            assert!(values[0] > values[1]);
-            assert_eq!(values[3] > values[2], changes_effect);
+            assert!(values[0] > values[1] && (values[3] > values[2]) == changes_effect);
         }
     }
 
@@ -422,45 +410,33 @@ mod tests {
             low: vec![2., -2.],
             high: vec![6., 2.],
         };
-        // Motion is linear in the first control, whose midpoint is 4. The
-        // second stays at its maximum and should receive no auxiliary gradient.
         for balanced in [false, true] {
-            let mut replay = Vec::new();
-            for k in 0..32 {
-                let u = if k % 2 == 0 { 1. } else { -1. };
-                let sign = if k / 2 % 2 == 0 { 1. } else { -1. };
-                let gap = sign * (0.5 + 0.25 * ((k / 4 % 2) as f32));
-                let next = gap - u * 0.125;
-                let mut feats = vec![0.; 19 * 3];
-                feats[1] = gap;
-                feats[16] = if balanced { sign } else { 1. };
-                feats[19 + 1] = next;
-                let ep = OmniRlEpisode {
-                    num_frames: 3,
-                    frame_shape: [1; 3],
-                    frames: vec![0.; 3],
-                    actions_discrete: vec![],
-                    actions_continuous: vec![4. + u, 2., 4., 2.],
-                    rewards: None,
-                    dones: vec![DoneFlag::Running, DoneFlag::Terminated],
-                };
-                replay.push(CachedRlEpisode::new(
-                    ep,
-                    feats,
-                    19,
-                    OmniRlFeatureMode::ObjectRelations,
-                    Some(vec![-gap.abs(), -next.abs()]),
-                    1.,
-                ));
-            }
+            let replay: Vec<_> = (0..32)
+                .map(|k| {
+                    let u = if k % 2 == 0 { 1. } else { -1. };
+                    let sign = if k / 2 % 2 == 0 { 1. } else { -1. };
+                    let gap = sign * (0.5 + 0.25 * ((k / 4 % 2) as f32));
+                    let next = gap - u * 0.125;
+                    let mut feats = vec![0.; 19 * 3];
+                    (feats[1], feats[16], feats[20]) = (gap, if balanced { sign } else { 1. }, next);
+                    make_ep(
+                        3,
+                        vec![],
+                        vec![4. + u, 2., 4., 2.],
+                        vec![DoneFlag::Running, DoneFlag::Terminated],
+                        feats,
+                        19,
+                        Some(vec![-gap.abs(), -next.abs()]),
+                    )
+                })
+                .collect();
             let prior = RelationPrior::fit(&replay, 2, &space, 0., Device::Cpu).unwrap();
             if !balanced {
                 assert!(prior.is_none());
                 continue;
             }
             let mut features = vec![0.; 38];
-            features[16] = 1.;
-            features[35] = -1.;
+            (features[16], features[35]) = (1., -1.);
             let targets = prior.unwrap().targets(&Tensor::from_vec(features, [2, 19]).unwrap(), 2).unwrap();
             assert_eq!(targets.actions.to_vec::<u32>().unwrap(), [0]);
             let labels = targets.labels.to_vec::<f32>().unwrap();

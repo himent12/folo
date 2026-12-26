@@ -19,21 +19,23 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::Action;
-use folo_vision::nms::{Detection, NmsConfig, NmsKind};
-use folo_world::{SampleConfig, WorldActionConfig};
+use folo_vision::nms::{Detection, NmsConfig};
+use folo_world::SampleConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{
-    OmniError, Result, bail_omni, builder_setters, check_ge1, check_prob_f32, check_range_usize, ensure_omni,
-};
+use crate::error::{OmniError, Result, builder_setters, check_ge1, check_range_usize, ensure_omni};
 
 use super::helpers::{
     check_wasm_gpu_readback, checked_shape_bytes, done_and_alive_probs_f64, empty_action_history,
-    encode_context_frames, encode_prev_n3_from_context, future_pyramid_pixel_hw, init_memory, neg_one_to_u8,
-    null_action_batch_tensor, prepare_action_batch_tensor, tile_batch, validate_omni_model_codec,
+    encode_context_frames, encode_prev_n3_from_context, future_pyramid_pixel_hw, init_memory,
+    neg_one_f32_slice_to_images, null_action_batch_tensor, prepare_action_batch_tensor, tile_batch,
+    validate_omni_model_codec,
 };
 use super::sampler::sample_next_frame_omni_cached_cfg;
-use super::{OmniModel, cast_dtype_device, decode_symlog_rewards, download_pair_f32, validate_memory_out};
+use super::{
+    OmniModel, cast_dtype_device, decode_symlog_rewards, download_pair_f32, to_cpu_f32_vec,
+    validate_memory_out,
+};
 
 /// Minimum L2 norm accepted before redrawing or falling back to an orthogonal standard basis vector.
 const ORTHO_NORM_EPS: f64 = 1e-12;
@@ -246,25 +248,17 @@ fn generate_orthogonal_f32(k: usize, d: usize, rng: &mut Rng) -> Vec<f32> {
 
             // Orthogonalize against previous unit vectors in this block (2-pass MGS in f64).
             let mut ortho_attempts = 0usize;
-            let mut residual_norm;
             loop {
-                if norm_f64(&work) <= ORTHO_NORM_EPS {
-                    if ortho_attempts >= MAX_ORTHO_REDRAWS {
-                        fallback_orthogonal_unit(&mut work, &q_buf, row, d);
+                if norm_f64(&work) > ORTHO_NORM_EPS {
+                    mgs_project_out(&mut work, &q_buf, row, d);
+                    let residual_norm = norm_f64(&work);
+                    if residual_norm.is_finite() && residual_norm > ORTHO_NORM_EPS {
+                        let inv = 1.0 / residual_norm;
+                        for val in &mut work {
+                            *val *= inv;
+                        }
                         break;
                     }
-                    let _ = draw_gaussian_f64(&mut draw_f32, &mut work, rng);
-                    ortho_attempts += 1;
-                    continue;
-                }
-                mgs_project_out(&mut work, &q_buf, row, d);
-                residual_norm = norm_f64(&work);
-                if residual_norm.is_finite() && residual_norm > ORTHO_NORM_EPS {
-                    let inv = 1.0 / residual_norm;
-                    for val in &mut work {
-                        *val *= inv;
-                    }
-                    break;
                 }
                 if ortho_attempts >= MAX_ORTHO_REDRAWS {
                     fallback_orthogonal_unit(&mut work, &q_buf, row, d);
@@ -285,6 +279,23 @@ fn generate_orthogonal_f32(k: usize, d: usize, rng: &mut Rng) -> Vec<f32> {
     out
 }
 
+fn pair_antithetic_rows(base: &[f32], k: usize, d: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; k * d];
+    for p in 0..(k / 2) {
+        let src = &base[p * d..(p + 1) * d];
+        let even = (2 * p) * d;
+        out[even..even + d].copy_from_slice(src);
+        for (o, &v) in out[even + d..even + 2 * d].iter_mut().zip(src) {
+            *o = -v;
+        }
+    }
+    if k % 2 == 1 {
+        let last = k.div_ceil(2) - 1;
+        out[(k - 1) * d..k * d].copy_from_slice(&base[last * d..(last + 1) * d]);
+    }
+    out
+}
+
 /// Generate a flat CPU `F32` buffer of length `k * d` according to `strategy`.
 fn generate_diverse_noise_cpu_f32(
     k: usize,
@@ -299,43 +310,14 @@ fn generate_diverse_noise_cpu_f32(
             out
         }
         DiverseNoiseStrategy::Antithetic => {
-            let mut out = vec![0.0f32; k * d];
-            let pairs = k / 2;
-            for p in 0..pairs {
-                let first_start = (2 * p) * d;
-                let second_start = first_start + d;
-                rng.fill_normal(&mut out[first_start..second_start], 0.0, 1.0);
-                let (left, right) = out.split_at_mut(second_start);
-                let src = &left[first_start..second_start];
-                let dst = &mut right[..d];
-                for (o, &v) in dst.iter_mut().zip(src) {
-                    *o = -v;
-                }
-            }
-            if k % 2 == 1 {
-                rng.fill_normal(&mut out[(k - 1) * d..k * d], 0.0, 1.0);
-            }
-            out
+            let mut base = vec![0.0f32; k.div_ceil(2) * d];
+            rng.fill_normal(&mut base, 0.0, 1.0);
+            pair_antithetic_rows(&base, k, d)
         }
         DiverseNoiseStrategy::Orthogonal => generate_orthogonal_f32(k, d, rng),
         DiverseNoiseStrategy::AntitheticOrthogonal => {
-            let m = k.div_ceil(2);
-            let base = generate_orthogonal_f32(m, d, rng);
-            let mut out = vec![0.0f32; k * d];
-            let pairs = k / 2;
-            for p in 0..pairs {
-                let src = &base[p * d..(p + 1) * d];
-                let even_start = (2 * p) * d;
-                let odd_start = even_start + d;
-                out[even_start..odd_start].copy_from_slice(src);
-                for (o, &v) in out[odd_start..odd_start + d].iter_mut().zip(src) {
-                    *o = -v;
-                }
-            }
-            if k % 2 == 1 {
-                out[(k - 1) * d..k * d].copy_from_slice(&base[(m - 1) * d..m * d]);
-            }
-            out
+            let base = generate_orthogonal_f32(k.div_ceil(2), d, rng);
+            pair_antithetic_rows(&base, k, d)
         }
     }
 }
@@ -349,27 +331,6 @@ fn validate_ortho_scratch(k: usize, d: usize, strategy: DiverseNoiseStrategy, ca
             .and_then(|n| n.checked_mul(std::mem::size_of::<f64>()))
             .is_some_and(|b| b <= isize::MAX as usize);
         ensure_omni!(ok, "{caller}: orthogonal f64 scratch buffer [{max_block}, {d}] overflows");
-    }
-    Ok(())
-}
-
-fn validate_nms_config(nms: &NmsConfig, caller: &str) -> Result<()> {
-    check_prob_f32(caller, "nms.conf", nms.conf)?;
-    check_prob_f32(caller, "nms.iou", nms.iou)?;
-    check_prob_f32(caller, "nms.fusion_iou", nms.fusion_iou)?;
-    if let NmsKind::SoftGaussian { sigma } | NmsKind::MatrixGaussian { sigma } = nms.nms_kind {
-        ensure_omni!(
-            sigma.is_finite() && sigma > 0.0,
-            "{caller}: nms sigma must be finite and > 0, got {sigma}"
-        );
-    }
-    if let Some(ref map) = nms.per_class_conf {
-        for (&cls, &thr) in map {
-            ensure_omni!(
-                thr.is_finite() && (0.0..=1.0).contains(&thr),
-                "{caller}: nms.per_class_conf[{cls}] must be finite in [0, 1], got {thr}"
-            );
-        }
     }
     Ok(())
 }
@@ -410,33 +371,37 @@ pub fn sample_diverse_noise(
     cast_dtype_device(t, dtype, device)
 }
 
+fn mean_unordered_pairs(k: usize, mut f: impl FnMut(usize, usize) -> Option<f64>) -> f64 {
+    let (mut sum, mut count) = (0.0f64, 0usize);
+    for i in 0..k {
+        for j in (i + 1)..k {
+            if let Some(v) = f(i, j) {
+                sum += v;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
 /// Mean absolute cosine similarity across all unordered pairs `(i, j)` (`0 <= i < j < k`) of
 /// flattened rows in `buf` (`k * d`). Returns `0.0` for `k <= 1`.
 fn compute_mean_abs_cosine(buf: &[f32], k: usize, d: usize) -> f32 {
     if k <= 1 || d == 0 {
         return 0.0;
     }
-    let norms: Vec<f64> = (0..k)
-        .map(|i| {
-            let row = &buf[i * d..(i + 1) * d];
-            row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt()
+    let row = |i: usize| &buf[i * d..(i + 1) * d];
+    let norms: Vec<f64> =
+        (0..k).map(|i| row(i).iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt()).collect();
+    mean_unordered_pairs(k, |i, j| {
+        let denom = norms[i] * norms[j];
+        Some(if denom > 0.0 {
+            let dot: f64 = row(i).iter().zip(row(j)).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+            (dot / denom).abs().min(1.0)
+        } else {
+            0.0
         })
-        .collect();
-    let mut sum = 0.0f64;
-    let mut pairs = 0usize;
-    for i in 0..k {
-        let ri = &buf[i * d..(i + 1) * d];
-        for j in (i + 1)..k {
-            let denom = norms[i] * norms[j];
-            if denom > 0.0 {
-                let rj = &buf[j * d..(j + 1) * d];
-                let dot: f64 = ri.iter().zip(rj).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
-                sum += (dot / denom).abs().min(1.0);
-            }
-            pairs += 1;
-        }
-    }
-    if pairs == 0 { 0.0 } else { (sum / pairs as f64) as f32 }
+    }) as f32
 }
 
 /// Mean pairwise L2 distance across all unordered pairs `(i, j)` (`0 <= i < j < k`) of flattened
@@ -444,10 +409,8 @@ fn compute_mean_abs_cosine(buf: &[f32], k: usize, d: usize) -> f32 {
 fn compute_mean_pairwise_l2(buf: &[f32], k: usize, d: usize) -> Result<f32> {
     ensure_omni!(
         buf.len() == k.saturating_mul(d),
-        "sample_diverse_futures: state buffer len {} != {} * {}",
-        buf.len(),
-        k,
-        d
+        "sample_diverse_futures: state buffer len {} != {k} * {d}",
+        buf.len()
     );
     ensure_omni!(
         buf.iter().all(|v| v.is_finite()),
@@ -456,25 +419,11 @@ fn compute_mean_pairwise_l2(buf: &[f32], k: usize, d: usize) -> Result<f32> {
     if k <= 1 || d == 0 {
         return Ok(0.0);
     }
-    let mut sum = 0.0f64;
-    let mut pairs = 0usize;
-    for i in 0..k {
-        let ri = &buf[i * d..(i + 1) * d];
-        for j in (i + 1)..k {
-            let rj = &buf[j * d..(j + 1) * d];
-            let sq: f64 = ri
-                .iter()
-                .zip(rj)
-                .map(|(&a, &b)| {
-                    let diff = f64::from(a) - f64::from(b);
-                    diff * diff
-                })
-                .sum();
-            sum += sq.sqrt();
-            pairs += 1;
-        }
-    }
-    let mean = if pairs == 0 { 0.0 } else { (sum / pairs as f64) as f32 };
+    let row = |i: usize| &buf[i * d..(i + 1) * d];
+    let mean = mean_unordered_pairs(k, |i, j| {
+        let sq: f64 = row(i).iter().zip(row(j)).map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum();
+        Some(sq.sqrt())
+    }) as f32;
     ensure_omni!(mean.is_finite(), "sample_diverse_futures: mean_pairwise_l2 overflowed finite f32 range");
     Ok(mean)
 }
@@ -499,88 +448,24 @@ fn compute_box_centroid_dispersion(branch_final_dets: &[&[Detection]]) -> f32 {
                 .collect()
         })
         .collect();
-
-    let directed_mean_nn = |src: &[[f64; 2]], dst: &[[f64; 2]]| -> f64 {
-        let mut total = 0.0f64;
-        for &[sx, sy] in src {
-            let mut best_sq = f64::INFINITY;
-            for &[dx, dy] in dst {
-                let vx = sx - dx;
-                let vy = sy - dy;
-                let sq = vx * vx + vy * vy;
-                if sq < best_sq {
-                    best_sq = sq;
-                }
-            }
-            total += best_sq.sqrt();
-        }
-        total / (src.len() as f64)
+    let directed = |src: &[[f64; 2]], dst: &[[f64; 2]]| -> f64 {
+        src.iter()
+            .map(|&[sx, sy]| {
+                dst.iter()
+                    .map(|&[dx, dy]| (sx - dx).powi(2) + (sy - dy).powi(2))
+                    .fold(f64::INFINITY, f64::min)
+                    .sqrt()
+            })
+            .sum::<f64>()
+            / (src.len() as f64)
     };
-
-    let mut sum = 0.0f64;
-    let mut valid_pairs = 0usize;
-    for i in 0..k {
-        if centroids[i].is_empty() {
-            continue;
-        }
-        for j in (i + 1)..k {
-            if centroids[j].is_empty() {
-                continue;
-            }
-            let d_ij = directed_mean_nn(&centroids[i], &centroids[j]);
-            let d_ji = directed_mean_nn(&centroids[j], &centroids[i]);
-            sum += 0.5 * (d_ij + d_ji);
-            valid_pairs += 1;
-        }
-    }
-    if valid_pairs == 0 { 0.0 } else { (sum / valid_pairs as f64) as f32 }
+    mean_unordered_pairs(k, |i, j| {
+        (!centroids[i].is_empty() && !centroids[j].is_empty())
+            .then(|| 0.5 * (directed(&centroids[i], &centroids[j]) + directed(&centroids[j], &centroids[i])))
+    }) as f32
 }
 
-fn validate_action_slice(action_cfg: &WorldActionConfig, actions: &[Action], caller: &str) -> Result<()> {
-    for (step, act) in actions.iter().enumerate() {
-        match (action_cfg, act) {
-            (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
-                ensure_omni!(
-                    (*idx as usize) < *num_actions,
-                    "{caller}: actions[{step}] discrete action {idx} out of range 0..{num_actions}"
-                );
-            }
-            (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-                ensure_omni!(
-                    vals.len() == *dim,
-                    "{caller}: actions[{step}] continuous length {} != expected dim {dim}",
-                    vals.len()
-                );
-                ensure_omni!(
-                    vals.iter().all(|v| v.is_finite()),
-                    "{caller}: actions[{step}] contains non-finite value"
-                );
-            }
-            (cfg, other) => {
-                bail_omni!("{caller}: actions[{step}] {other:?} does not match model action config {cfg:?}");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn decode_rgb_f32_batch_to_images(vals: &[f32], k: usize, h: usize, w: usize) -> Vec<Image> {
-    let plane = h * w;
-    let stride = 3 * plane;
-    let mut images = Vec::with_capacity(k);
-    for chunk in vals.chunks_exact(stride) {
-        let (r, rest) = chunk.split_at(plane);
-        let (g, bl) = rest.split_at(plane);
-        let mut rgb = vec![0u8; stride];
-        for i in 0..plane {
-            rgb[i * 3] = neg_one_to_u8(r[i]);
-            rgb[i * 3 + 1] = neg_one_to_u8(g[i]);
-            rgb[i * 3 + 2] = neg_one_to_u8(bl[i]);
-        }
-        images.push(Image { width: w as u32, height: h as u32, data: rgb });
-    }
-    images
-}
+use super::helpers::validate_action_slice;
 
 /// Sample `cfg.num_futures` variance-reduced parallel future trajectories over `cfg.horizon` steps
 /// in a single batched pass per horizon step on `model.device()` (CPU or GPU).
@@ -615,8 +500,7 @@ pub fn sample_diverse_futures<M: OmniModel>(
             ),
         "{CALLER}: antithetic_mean would duplicate opposite future branches. Choose independent or orthogonal futures or disable averaging"
     );
-    validate_nms_config(nms, CALLER)?;
-    check_prob_f32(CALLER, "iou_alpha", iou_alpha)?;
+    super::tiled::validate_nms_and_alpha_for(nms, iou_alpha, CALLER)?;
     ensure_omni!(!context_frames.is_empty(), "{CALLER}: context_frames must not be empty");
 
     let model_cfg = model.config();
@@ -680,14 +564,12 @@ pub fn sample_diverse_futures<M: OmniModel>(
             .then(|| null_action_batch_tensor(&model_cfg.action, k, use_history, dtype, device))
             .transpose()?;
 
-        let mut branch_detections: Vec<Vec<Vec<Detection>>> =
-            (0..k).map(|_| Vec::with_capacity(horizon)).collect();
-        let mut branch_rewards: Option<Vec<Vec<f32>>> =
-            has_rd.then(|| (0..k).map(|_| Vec::with_capacity(horizon)).collect());
+        let mut branch_detections: Vec<Vec<Vec<Detection>>> = vec![Vec::with_capacity(horizon); k];
+        let mut branch_rewards: Option<Vec<Vec<f32>>> = has_rd.then(|| vec![Vec::with_capacity(horizon); k]);
         let mut branch_done_probs: Option<Vec<Vec<f32>>> =
-            has_rd.then(|| (0..k).map(|_| Vec::with_capacity(horizon)).collect());
+            has_rd.then(|| vec![Vec::with_capacity(horizon); k]);
         let mut branch_frames: Option<Vec<Vec<Image>>> =
-            cfg.decode_frames.then(|| (0..k).map(|_| Vec::with_capacity(horizon)).collect());
+            cfg.decode_frames.then(|| vec![Vec::with_capacity(horizon); k]);
 
         let state_dim = c_z * h * w;
         let mut mean_noise_abs_cosine = 0.0f32;
@@ -743,7 +625,7 @@ pub fn sample_diverse_futures<M: OmniModel>(
 
             // Validate pre-clamp `raw_frame` finiteness on EVERY step before carrying state forward
             // or decoding RGB so pixel clamping can never mask ±Inf/NaN divergence.
-            let raw_host = sampled.raw_frame.to_device(Device::Cpu)?.to_dtype(DType::F32)?.to_vec::<f32>()?;
+            let raw_host = to_cpu_f32_vec(&sampled.raw_frame)?;
             ensure_omni!(
                 raw_host.iter().all(|v| v.is_finite()),
                 "{CALLER}: predicted raw_frame at step {step_idx} contains non-finite values"
@@ -808,13 +690,12 @@ pub fn sample_diverse_futures<M: OmniModel>(
                     fb == k && fc == 3 && fh > 0 && fw > 0,
                     "{CALLER}: decoded RGB frame shape [{fb}, {fc}, {fh}, {fw}] invalid"
                 );
-                let vals = rgb_neg1.to_device(Device::Cpu)?.to_dtype(DType::F32)?.to_vec::<f32>()?;
+                let vals = to_cpu_f32_vec(&rgb_neg1)?;
                 ensure_omni!(
                     vals.iter().all(|v| v.is_finite()),
                     "{CALLER}: decoded RGB frame at step {step_idx} contains non-finite values"
                 );
-                let step_imgs = decode_rgb_f32_batch_to_images(&vals, k, fh, fw);
-                for (branch, img) in step_imgs.into_iter().enumerate() {
+                for (branch, img) in neg_one_f32_slice_to_images(&vals, fh, fw).into_iter().enumerate() {
                     frames_out[branch].push(img);
                 }
                 if is_last && is_pixel_identity {
@@ -849,11 +730,7 @@ pub fn sample_diverse_futures<M: OmniModel>(
 
         let final_vals = match final_state_f32 {
             Some(v) => v,
-            None => final_state_tensor
-                .expect("final state tensor recorded")
-                .to_device(Device::Cpu)?
-                .to_dtype(DType::F32)?
-                .to_vec::<f32>()?,
+            None => to_cpu_f32_vec(&final_state_tensor.expect("final state tensor recorded"))?,
         };
         let mean_pairwise_l2 = compute_mean_pairwise_l2(&final_vals, k, state_dim)?;
         let final_det_refs: Vec<&[Detection]> =
@@ -890,17 +767,16 @@ mod tests {
     #[test]
     fn config_defaults_and_serde_roundtrip() {
         let cfg = DiverseFutureConfig::default();
-        assert_eq!(cfg.num_futures, 4);
-        assert_eq!(cfg.horizon, 1);
-        assert_eq!(cfg.strategy, DiverseNoiseStrategy::AntitheticOrthogonal);
-        assert_eq!(cfg.seed, 0);
-        assert!(!cfg.decode_frames);
+        assert_eq!(
+            (cfg.num_futures, cfg.horizon, cfg.strategy, cfg.seed, cfg.decode_frames),
+            (4, 1, DiverseNoiseStrategy::AntitheticOrthogonal, 0, false)
+        );
         cfg.validate().unwrap();
-
         let json = serde_json::to_string(&cfg).unwrap();
-        assert!(json.contains("\"antithetic_orthogonal\""));
-        let round: DiverseFutureConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(round, cfg);
+        assert!(
+            json.contains("\"antithetic_orthogonal\"")
+                && serde_json::from_str::<DiverseFutureConfig>(&json).unwrap() == cfg
+        );
     }
 
     #[test]
@@ -910,15 +786,18 @@ mod tests {
         assert!(compute_mean_pairwise_l2(&[f32::NAN, 0.0, 0.0], 1, 3).is_err());
         assert!(compute_mean_pairwise_l2(&[2e38f32, -2e38f32], 2, 1).is_err());
         let ortho = [1.0f32, 0.0, 0.0, 1.0];
-        assert!(compute_mean_abs_cosine(&ortho, 2, 2) < 1e-6);
-        assert!((compute_mean_pairwise_l2(&ortho, 2, 2).unwrap() - 2.0f32.sqrt()).abs() < 1e-6);
+        assert!(
+            compute_mean_abs_cosine(&ortho, 2, 2) < 1e-6
+                && (compute_mean_pairwise_l2(&ortho, 2, 2).unwrap() - 2.0f32.sqrt()).abs() < 1e-6
+        );
 
-        let d0 = vec![Detection { bbox: Xyxy::new(0.0, 0.0, 10.0, 10.0), score: 0.9, class: 0 }];
-        let d1 = vec![Detection { bbox: Xyxy::new(3.0, 4.0, 13.0, 14.0), score: 0.9, class: 0 }];
-        let empty: Vec<Detection> = Vec::new();
-        assert_eq!(compute_box_centroid_dispersion(&[d0.as_slice()]), 0.0);
-        assert_eq!(compute_box_centroid_dispersion(&[d0.as_slice(), empty.as_slice()]), 0.0);
-        assert!((compute_box_centroid_dispersion(&[d0.as_slice(), d1.as_slice()]) - 5.0).abs() < 1e-5);
+        let d0 = [Detection { bbox: Xyxy::new(0.0, 0.0, 10.0, 10.0), score: 0.9, class: 0 }];
+        let d1 = [Detection { bbox: Xyxy::new(3.0, 4.0, 13.0, 14.0), score: 0.9, class: 0 }];
+        assert_eq!(
+            (compute_box_centroid_dispersion(&[&d0[..]]), compute_box_centroid_dispersion(&[&d0[..], &[]])),
+            (0.0, 0.0)
+        );
+        assert!((compute_box_centroid_dispersion(&[&d0[..], &d1[..]]) - 5.0).abs() < 1e-5);
     }
 
     #[test]

@@ -4,12 +4,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, ensure_omni};
+use crate::error::{Result, check_pos_f32, check_prob_f32, check_unit_open_hi_f32, ensure_omni};
 
-fn check_unit_f32(val: f32, label: &str, caller: &str) -> Result<()> {
+fn check_alive_prob(a: f32, h: usize, b: usize, caller: &str) -> Result<()> {
     ensure_omni!(
-        val.is_finite() && (0.0..=1.0).contains(&val),
-        "{caller}: {label} must be finite and in [0.0, 1.0], got {val}"
+        a.is_finite() && (0.0..=1.0).contains(&a),
+        "{caller}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}"
     );
     Ok(())
 }
@@ -24,8 +24,8 @@ pub fn compute_imagination_lambda_returns(
     lambda: f32,
 ) -> Result<Vec<Vec<f32>>> {
     const C: &str = "compute_imagination_lambda_returns";
-    check_unit_f32(gamma, "gamma", C)?;
-    check_unit_f32(lambda, "lambda", C)?;
+    check_prob_f32(C, "gamma", gamma)?;
+    check_prob_f32(C, "lambda", lambda)?;
     ensure_omni!(
         rewards.len() == alive_probs.len(),
         "{C}: rewards horizon ({}) != alive_probs horizon ({})",
@@ -69,10 +69,7 @@ pub fn compute_imagination_lambda_returns(
                 rewards[h][b]
             );
             let a = alive_probs[h][b];
-            ensure_omni!(
-                a.is_finite() && (0.0..=1.0).contains(&a),
-                "{C}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}"
-            );
+            check_alive_prob(a, h, b, C)?;
         }
     }
     for (h, row) in bootstrap_values.iter().enumerate() {
@@ -104,7 +101,7 @@ pub fn compute_imagination_lambda_returns(
 /// Compute DreamerV3 cumulative imagined survival/discount weights `w_h` (`[H][B]`).
 pub fn compute_survival_weights(alive_probs: &[Vec<f32>], gamma: f32) -> Result<Vec<Vec<f32>>> {
     const C: &str = "compute_survival_weights";
-    check_unit_f32(gamma, "gamma", C)?;
+    check_prob_f32(C, "gamma", gamma)?;
     let horizon = alive_probs.len();
     if horizon == 0 {
         return Ok(Vec::new());
@@ -122,10 +119,7 @@ pub fn compute_survival_weights(alive_probs: &[Vec<f32>], gamma: f32) -> Result<
         );
         for b in 0..batch {
             let a = alive_probs[h][b];
-            ensure_omni!(
-                a.is_finite() && (0.0..=1.0).contains(&a),
-                "{C}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}"
-            );
+            check_alive_prob(a, h, b, C)?;
             weights[h][b] = cur[b] as f32;
             cur[b] = (cur[b] * g * f64::from(a)).clamp(0.0, 1.0);
         }
@@ -177,30 +171,21 @@ impl ReturnNormalizer {
 
     /// Validate all normalizer parameters and state.
     pub fn validate(&self) -> Result<()> {
+        const C: &str = "ReturnNormalizer";
+        check_unit_open_hi_f32(C, "decay", self.decay)?;
+        check_pos_f32(C, "floor", self.floor)?;
+        check_prob_f32(C, "low_quantile", self.low_quantile)?;
+        check_prob_f32(C, "high_quantile", self.high_quantile)?;
         ensure_omni!(
-            self.decay.is_finite() && (0.0..1.0).contains(&self.decay),
-            "ReturnNormalizer: decay must be finite and in [0.0, 1.0), got {}",
-            self.decay
-        );
-        ensure_omni!(
-            self.floor.is_finite() && self.floor > 0.0,
-            "ReturnNormalizer: floor must be finite and > 0.0, got {}",
-            self.floor
-        );
-        ensure_omni!(
-            self.low_quantile.is_finite()
-                && self.high_quantile.is_finite()
-                && (0.0..=1.0).contains(&self.low_quantile)
-                && (0.0..=1.0).contains(&self.high_quantile)
-                && self.low_quantile < self.high_quantile,
-            "ReturnNormalizer: quantiles [{}, {}] must be finite in [0, 1] with low < high",
+            self.low_quantile < self.high_quantile,
+            "{C}: quantiles [{}, {}] require low < high",
             self.low_quantile,
             self.high_quantile
         );
         let span = (f64::from(self.ema_hi) - f64::from(self.ema_lo)) as f32;
         ensure_omni!(
             self.ema_lo.is_finite() && self.ema_hi.is_finite() && span.is_finite(),
-            "ReturnNormalizer: non-finite EMA bounds/span ({}, {})",
+            "{C}: non-finite EMA bounds/span ({}, {})",
             self.ema_lo,
             self.ema_hi
         );

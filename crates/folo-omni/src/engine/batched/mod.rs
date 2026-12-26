@@ -139,46 +139,16 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             .then(|| self.cached_future_weights_sig())
     }
 
-    /// Borrow the underlying [`OmniModel`].
-    pub fn model(&self) -> &M {
-        &self.model
-    }
+    super::rollout_engine_common_methods!(BatchedOmniState);
 
     /// Consume the engine and return the underlying [`OmniModel`].
     pub fn into_model(self) -> M {
         self.model
     }
 
-    /// Borrow the underlying [`FoloOmniModel`].
-    pub fn omni_model(&self) -> &FoloOmniModel {
-        self.model.omni_model()
-    }
-
-    /// Execution device.
-    pub fn device(&self) -> Device {
-        self.device
-    }
-
-    /// Weight/activation dtype.
-    pub fn dtype(&self) -> DType {
-        self.dtype
-    }
-
     /// Number of parallel trajectories `B`.
     pub fn batch_size(&self) -> usize {
         self.state.batch_size
-    }
-
-    /// Active ODE sampling configuration.
-    pub fn sample_config(&self) -> &SampleConfig {
-        &self.sample_cfg
-    }
-
-    /// Update the active ODE sampling configuration.
-    pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
-        cfg.validate_for_codec(self.model.codec())?;
-        self.sample_cfg = cfg;
-        Ok(())
     }
 
     /// Update the base Philox seed on the current batched state.
@@ -212,22 +182,12 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         self
     }
 
-    /// Current batched rollout state.
-    pub fn state(&self) -> &BatchedOmniState {
-        &self.state
-    }
-
     /// Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).
     pub fn set_plans_enabled(&self, on: bool) {
         self.plans_enabled.store(on, Ordering::Relaxed);
         self.plans.set_enabled(on);
         self.perception_plans.set_enabled(on);
         self.future_head_plans.set_enabled(on);
-    }
-
-    /// Number of GPU batched rollout steps answered from a cached [`ForwardPlans`] command list.
-    pub fn plan_replays(&self) -> u64 {
-        self.plans.replays()
     }
 
     /// Number of GPU Stage-1 perception/prior passes answered from a cached [`ForwardPlans`] replay.
@@ -243,11 +203,6 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     /// Number of GPU `decode_branch_detections` calls answered from a cached [`ForwardPlans`] replay.
     pub fn future_head_plan_replays(&self) -> u64 {
         self.future_head_plans.replays()
-    }
-
-    /// Reason the last GPU plan recording was declined, if any.
-    pub fn plan_refusal(&self) -> Option<String> {
-        self.plans.refusal()
     }
 
     fn finish_broadcast_reset(
@@ -341,6 +296,22 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         self.reset_tensor_with_history(context, ah, seed)
     }
 
+    fn prepare_reset_context(
+        &self,
+        context: &Tensor,
+        expected_b: usize,
+        caller: &str,
+    ) -> Result<(Tensor, usize, usize)> {
+        let b = self.state.batch_size;
+        let expected_c = self.model.codec().latent_channels() * self.model.config().context_len;
+        let min_div = if self.model.omni_model().config().pixel_perception { 8 } else { 32 };
+        let (h, w) = validate_context_shape(context, expected_b, expected_c, min_div, caller)?;
+        checked_shape_bytes(&[b, expected_c, h, w], self.dtype, caller)?;
+        let _ng = no_grad();
+        let ctx = cast_dtype_device(ensure_tight_dense(context)?, self.dtype, self.device)?;
+        Ok((ctx, h, w))
+    }
+
     /// Reset directly from pre-batched `[B, C_z * L, H_op, W_op]` context and matching `action_history`.
     pub(crate) fn reset_tensor_with_history(
         &mut self,
@@ -348,28 +319,11 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         action_history: Tensor,
         seed: Option<u64>,
     ) -> Result<()> {
-        let cfg = self.model.config();
         let b = self.state.batch_size;
-        let expected_c = self.model.codec().latent_channels() * cfg.context_len;
-        let min_div = if self.model.omni_model().config().pixel_perception { 8 } else { 32 };
-        let (h, w) = validate_context_shape(
-            &context,
-            b,
-            expected_c,
-            min_div,
-            "BatchedOmniRolloutEngine::reset_tensor",
-        )?;
-        checked_shape_bytes(&[b, expected_c, h, w], self.dtype, "BatchedOmniRolloutEngine::reset_tensor")?;
+        let caller = "BatchedOmniRolloutEngine::reset_tensor";
+        let (ctx, h, w) = self.prepare_reset_context(&context, b, caller)?;
         let _ng = no_grad();
-        let ctx = cast_dtype_device(ensure_tight_dense(&context)?, self.dtype, self.device)?;
-        let memory = init_memory(
-            &self.model,
-            b,
-            [h, w],
-            self.dtype,
-            self.device,
-            "BatchedOmniRolloutEngine::reset_tensor",
-        )?;
+        let memory = init_memory(&self.model, b, [h, w], self.dtype, self.device, caller)?;
         let prev_n3 = encode_prev_n3_from_context(&self.model, &ctx, self.dtype)?;
         let prev_n3_tag =
             prev_n3.as_ref().map(|_| make_prev_n3_tag(self.engine_id, &ctx, self.model.omni_model()));
@@ -388,38 +342,17 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
 
     /// Reset from a single `[1, C_z * L, H_op, W_op]` tensor by tiling across all `B` branches.
     pub fn reset_tensor_broadcast(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
+        let caller = "BatchedOmniRolloutEngine::reset_tensor_broadcast";
+        let (ctx, _, _) = self.prepare_reset_context(&context, 1, caller)?;
         let cfg = self.model.config();
-        let b = self.state.batch_size;
-        let expected_c = self.model.codec().latent_channels() * cfg.context_len;
-        let min_div = if self.model.omni_model().config().pixel_perception { 8 } else { 32 };
-        let (h, w) = validate_context_shape(
-            &context,
-            1,
-            expected_c,
-            min_div,
-            "BatchedOmniRolloutEngine::reset_tensor_broadcast",
-        )?;
-        checked_shape_bytes(
-            &[b, expected_c, h, w],
+        let action_history = empty_action_history(
+            &cfg.action,
+            self.state.batch_size,
+            cfg.context_len,
             self.dtype,
-            "BatchedOmniRolloutEngine::reset_tensor_broadcast",
+            self.device,
         )?;
-        let ctx = {
-            let _ng = no_grad();
-            cast_dtype_device(ensure_tight_dense(&context)?, self.dtype, self.device)?
-        };
-        let action_history = empty_action_history(&cfg.action, b, cfg.context_len, self.dtype, self.device)?;
-        self.finish_broadcast_reset(
-            &ctx,
-            action_history,
-            seed,
-            "BatchedOmniRolloutEngine::reset_tensor_broadcast",
-        )
-    }
-
-    /// Snapshot the current batched state in O(1).
-    pub fn fork_state(&self) -> BatchedOmniState {
-        self.state.clone()
+        self.finish_broadcast_reset(&ctx, action_history, seed, caller)
     }
 
     /// Restore a previously snapshotted [`BatchedOmniState`] with strict validation.
@@ -474,32 +407,30 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             || self.state.prev_future_f3_tag.is_some())
         .then(|| self.cached_future_weights_sig());
         let omni = self.model.omni_model();
-        let live_ctx_tag = make_broadcast_root_tag(self.engine_id, &self.state.context);
         let next_broadcast = (self.state.broadcast_root
-            && self.state.broadcast_root_tag == Some(live_ctx_tag))
+            && self.state.broadcast_root_tag
+                == Some(make_broadcast_root_tag(self.engine_id, &self.state.context)))
             || branch_indices.windows(2).all(|w| w[0] == w[1]);
         let next_broadcast_tag =
             next_broadcast.then(|| make_broadcast_root_tag(self.engine_id, &next_context));
 
-        let next_future_tag = if self.state.has_valid_last_future(self.engine_id, future_weights_sig)
-            && let Some(sig) = future_weights_sig
+        let next_future_tag = future_weights_sig
+            .filter(|_| self.state.has_valid_last_future(self.engine_id, future_weights_sig))
+            .and_then(|sig| {
+                next_future
+                    .as_ref()
+                    .map(|fp| FuturePyramidTag::new_with_sig(self.engine_id, &next_context, fp, sig))
+            });
+        let (next_prev_future_f3, next_prev_future_f3_tag) = match future_weights_sig
+            .filter(|_| self.state.has_valid_prev_future_f3(self.engine_id, future_weights_sig))
         {
-            next_future
-                .as_ref()
-                .map(|fp| FuturePyramidTag::new_with_sig(self.engine_id, &next_context, fp, sig))
-        } else {
-            None
-        };
-        let (next_prev_future_f3, next_prev_future_f3_tag) =
-            if self.state.has_valid_prev_future_f3(self.engine_id, future_weights_sig)
-                && let Some(sig) = future_weights_sig
-            {
+            Some(sig) => {
                 let gathered = gather(self.state.prev_future_f3.as_ref().expect("checked"))?;
                 let tag = PrevFutureF3Tag::new_with_sig(self.engine_id, &next_context, &gathered, sig);
                 (Some(gathered), Some(tag))
-            } else {
-                (None, None)
-            };
+            }
+            None => (None, None),
+        };
 
         let cur_tag = make_prev_n3_tag(self.engine_id, &self.state.context, omni);
         let (next_prev_n3, next_prev_n3_tag) = if let Some(p) = &self.state.prev_n3
@@ -514,17 +445,20 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             (encoded, tag)
         };
 
-        self.state.context = next_context;
-        self.state.action_history = next_action_history;
-        self.state.memory = next_memory;
-        self.state.last_future = next_future;
-        self.state.last_future_tag = next_future_tag;
-        self.state.prev_n3 = next_prev_n3;
-        self.state.prev_n3_tag = next_prev_n3_tag;
-        self.state.prev_future_f3 = next_prev_future_f3;
-        self.state.prev_future_f3_tag = next_prev_future_f3_tag;
-        self.state.broadcast_root = next_broadcast;
-        self.state.broadcast_root_tag = next_broadcast_tag;
+        self.state = BatchedOmniState {
+            context: next_context,
+            action_history: next_action_history,
+            memory: next_memory,
+            last_future: next_future,
+            last_future_tag: next_future_tag,
+            prev_n3: next_prev_n3,
+            prev_n3_tag: next_prev_n3_tag,
+            prev_future_f3: next_prev_future_f3,
+            prev_future_f3_tag: next_prev_future_f3_tag,
+            broadcast_root: next_broadcast,
+            broadcast_root_tag: next_broadcast_tag,
+            ..self.state
+        };
         Ok(())
     }
 

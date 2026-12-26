@@ -5,19 +5,17 @@ use std::cmp::Ordering;
 
 use folo_core::rng::Rng;
 use folo_data::world::{Action, ActionSpace};
-use folo_world::{PlanResult, WorldValueHead};
+use folo_world::PlanResult;
 
-use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel};
+use crate::engine::OmniModel;
 use crate::error::Result;
-use crate::rl::OmniActorCritic;
 
 use super::mixed::{RootPolicyCache, evaluate_mixed_omni_trajectories};
-use super::objectives::ObjectAwareBranchScorer;
 use super::scoring::{
     PolicyRolloutOutput, checked_f64_to_f32, compute_mean_horizon_reliability, compute_plan_reliable,
     evaluate_omni_trajectories,
 };
-use super::{OmniPlanReport, OmniPlannerConfig};
+use super::{OmniPlanReport, OmniPlannerConfig, PlanCtx};
 
 #[derive(Debug, Clone)]
 pub(crate) enum OmniWarmStart {
@@ -297,18 +295,15 @@ pub(crate) fn inv_norm_cdf(p: f64) -> f64 {
     const P_HIGH: f64 = 1.0 - P_LOW;
 
     let pc = p.clamp(1e-15, 1.0 - 1e-15);
-    if pc < P_LOW {
-        let q = (-2.0 * pc.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if pc <= P_HIGH {
+    if (P_LOW..=P_HIGH).contains(&pc) {
         let q = pc - 0.5;
         let r = q * q;
         (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
             / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
     } else {
-        let q = (-2.0 * (1.0 - pc).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+        let (tail, sign) = if pc < P_LOW { (pc, 1.0) } else { (1.0 - pc, -1.0) };
+        let q = (-2.0 * tail.ln()).sqrt();
+        sign * (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     }
 }
@@ -332,37 +327,12 @@ fn sample_continuous_exp(
     if num_perturbed == 0 {
         return seqs;
     }
-    if !qmc_sampling {
-        for _ in 0..num_perturbed {
-            seqs.push(
-                means
-                    .iter()
-                    .enumerate()
-                    .map(|(t, m)| {
-                        Action::Continuous(
-                            (0..dim)
-                                .map(|d| {
-                                    let v =
-                                        f64::from(m[d]) + f64::from(std_at(t, d)) * f64::from(rng.normal());
-                                    (v as f32).clamp(low[d], high[d])
-                                })
-                                .collect(),
-                        )
-                    })
-                    .collect(),
-            );
-        }
-        return seqs;
-    }
-
-    // Randomized Quasi-Monte-Carlo (Cranley-Patterson shifted Halton + Acklam inverse-normal):
-    // every coordinate marginally obeys N(mean, std^2) while jointly forming a low-discrepancy net.
-    // Note: for high-dimensional horizons (`total_dim = horizon * dim > 16`) with small sample counts
-    // (`num_perturbed < primes[j]`), unscrambled radical-inverse Halton can show linear correlation
-    // across adjacent high-prime axes; scrambled Halton/Sobol is a future option for very high-D plans.
-    let total_dim = means.len().saturating_mul(dim);
-    let primes = halton_primes(total_dim);
-    let shifts: Vec<f64> = (0..total_dim).map(|_| f64::from(rng.uniform(0.0, 1.0))).collect();
+    let qmc_state = qmc_sampling.then(|| {
+        let total_dim = means.len().saturating_mul(dim);
+        let primes = halton_primes(total_dim);
+        let shifts: Vec<f64> = (0..total_dim).map(|_| f64::from(rng.uniform(0.0, 1.0))).collect();
+        (primes, shifts)
+    });
     for k in 0..num_perturbed {
         let halton_idx = k + 1;
         seqs.push(
@@ -373,12 +343,16 @@ fn sample_continuous_exp(
                     Action::Continuous(
                         (0..dim)
                             .map(|d| {
-                                let j = t * dim + d;
-                                let raw = radical_inverse(halton_idx, primes[j]) + shifts[j];
-                                let u = (raw - raw.floor()).clamp(1e-12, 1.0 - 1e-12);
-                                let z = inv_norm_cdf(u);
-                                let v = f64::from(m[d]) + f64::from(std_at(t, d)) * z;
-                                (v as f32).clamp(low[d], high[d])
+                                let z = match &qmc_state {
+                                    Some((primes, shifts)) => {
+                                        let j = t * dim + d;
+                                        let raw = radical_inverse(halton_idx, primes[j]) + shifts[j];
+                                        inv_norm_cdf((raw - raw.floor()).clamp(1e-12, 1.0 - 1e-12))
+                                    }
+                                    None => f64::from(rng.normal()),
+                                };
+                                ((f64::from(m[d]) + f64::from(std_at(t, d)) * z) as f32)
+                                    .clamp(low[d], high[d])
                             })
                             .collect(),
                     )
@@ -404,18 +378,28 @@ struct SamplingRun {
     branches_evaluated: usize,
 }
 
-struct SamplingCtx<'a, M: OmniModel> {
-    engine: &'a mut BatchedOmniRolloutEngine<M>,
-    root_state: &'a BatchedOmniState,
-    action_space: &'a ActionSpace,
-    config: &'a OmniPlannerConfig,
-    scorer: &'a ObjectAwareBranchScorer,
-    value_head: Option<&'a WorldValueHead>,
-    actor_critic: Option<&'a OmniActorCritic>,
+impl SamplingRun {
+    fn into_report(self, label: &str, config: &OmniPlannerConfig) -> Result<OmniPlanReport> {
+        finalize_plan_report(
+            label,
+            self.best_seq,
+            self.best_return,
+            self.best_survival,
+            self.best_critic_std,
+            self.best_flow_return_std,
+            self.branches_evaluated,
+            self.imagined_steps,
+            config,
+        )
+    }
+}
+
+struct SamplingCtx<'a, 'b, M: OmniModel> {
+    plan: &'a mut PlanCtx<'b, M>,
     rng: &'a mut Rng,
 }
 
-impl<M: OmniModel> SamplingCtx<'_, M> {
+impl<M: OmniModel> SamplingCtx<'_, '_, M> {
     fn run<S>(
         &mut self,
         keep_last: bool,
@@ -423,12 +407,12 @@ impl<M: OmniModel> SamplingCtx<'_, M> {
         mut sample_exp: impl FnMut(&S, usize, usize, &mut Rng) -> Vec<Vec<Action>>,
         mut update_dist: impl FnMut(&mut S, usize, &[Vec<Action>], &[f64]),
     ) -> Result<SamplingRun> {
-        let pcfg = &self.config.planner;
-        let root_cache = if let Some(ac) = self.actor_critic
-            && self.config.policy_prior_fraction > 0.0
-            && self.root_state.broadcast_root
+        let pcfg = &self.plan.config.planner;
+        let root_cache = if let Some(ac) = self.plan.actor_critic
+            && self.plan.config.policy_prior_fraction > 0.0
+            && self.plan.root_state.broadcast_root
         {
-            Some(RootPolicyCache::build(self.engine, self.root_state, self.action_space, ac)?)
+            Some(RootPolicyCache::build(self.plan.engine, self.plan.root_state, self.plan.action_space, ac)?)
         } else {
             None
         };
@@ -451,9 +435,9 @@ impl<M: OmniModel> SamplingCtx<'_, M> {
         for iter in 0..pcfg.iterations {
             let n_pol = policy_proposal_count(
                 pcfg.num_samples,
-                self.config.policy_prior_fraction,
+                self.plan.config.policy_prior_fraction,
                 iter,
-                self.actor_critic.is_some(),
+                self.plan.actor_critic.is_some(),
             );
             let n_exp = pcfg.num_samples.saturating_sub(n_pol);
             let exp_sequences = sample_exp(state, iter, n_exp, self.rng);
@@ -466,13 +450,7 @@ impl<M: OmniModel> SamplingCtx<'_, M> {
                 flow_return_stds,
                 imagined_steps: steps,
             } = evaluate_mixed_omni_trajectories(
-                self.engine,
-                self.root_state,
-                self.action_space,
-                self.config,
-                self.scorer,
-                self.value_head,
-                self.actor_critic,
+                self.plan,
                 root_cache.as_ref(),
                 n_pol,
                 exp_sequences,
@@ -554,22 +532,16 @@ pub(crate) fn finalize_plan_report(
 
 /// Cross-Entropy Method (CEM) for discrete categorical or bounded continuous action spaces,
 /// supporting TD-MPC2 policy-guided candidate proposals when `actor_critic` is attached.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_cem<M: OmniModel>(
-    engine: &mut BatchedOmniRolloutEngine<M>,
-    root_state: &BatchedOmniState,
-    action_space: &ActionSpace,
-    config: &OmniPlannerConfig,
-    scorer: &ObjectAwareBranchScorer,
-    value_head: Option<&WorldValueHead>,
-    actor_critic: Option<&OmniActorCritic>,
+pub(super) fn plan_cem<M: OmniModel>(
+    plan: &mut PlanCtx<'_, M>,
     rng: &mut Rng,
     warm_start: Option<&OmniWarmStart>,
 ) -> Result<(OmniPlanReport, OmniWarmStart)> {
+    let config = plan.config;
     let pcfg = &config.planner;
     let (horizon, num_elites) = (pcfg.horizon, pcfg.num_elites);
-    let mut ctx =
-        SamplingCtx { engine, root_state, action_space, config, scorer, value_head, actor_critic, rng };
+    let action_space = plan.action_space;
+    let mut ctx = SamplingCtx { plan, rng };
 
     let (run, ws) = match action_space {
         ActionSpace::Discrete { names } => {
@@ -627,20 +599,18 @@ pub(crate) fn plan_cem<M: OmniModel>(
                     let (mom, alpha, inv_elites) =
                         (f64::from(pcfg.momentum), 1.0 - f64::from(pcfg.momentum), 1.0 / num_elites as f64);
                     for t in 0..horizon {
-                        let mut e_mean = vec![0.0f64; dim];
+                        let (mut e_mean, mut e_var) = (vec![0.0f64; dim], vec![0.0f64; dim]);
                         for &idx in &order[..num_elites] {
                             if let Action::Continuous(ref vals) = sequences[idx][t] {
-                                for d in 0..dim {
-                                    e_mean[d] += f64::from(vals[d]) * inv_elites;
+                                for (m, &v) in e_mean.iter_mut().zip(vals) {
+                                    *m += f64::from(v) * inv_elites;
                                 }
                             }
                         }
-                        let mut e_var = vec![0.0f64; dim];
                         for &idx in &order[..num_elites] {
                             if let Action::Continuous(ref vals) = sequences[idx][t] {
-                                for d in 0..dim {
-                                    let diff = f64::from(vals[d]) - e_mean[d];
-                                    e_var[d] += diff * diff * inv_elites;
+                                for ((var, &v), &m) in e_var.iter_mut().zip(vals).zip(&e_mean) {
+                                    *var += (f64::from(v) - m).powi(2) * inv_elites;
                                 }
                             }
                         }
@@ -657,38 +627,21 @@ pub(crate) fn plan_cem<M: OmniModel>(
             (run, OmniWarmStart::CemContinuous { means: state.0 })
         }
     };
-    let res = finalize_plan_report(
-        "Cem",
-        run.best_seq,
-        run.best_return,
-        run.best_survival,
-        run.best_critic_std,
-        run.best_flow_return_std,
-        run.branches_evaluated,
-        run.imagined_steps,
-        config,
-    )?;
-    Ok((res, ws))
+    Ok((run.into_report("Cem", config)?, ws))
 }
 
 /// Model Predictive Path Integral (MPPI) with numerically stable `f64` softmax importance weighting
 /// and optional TD-MPC2 policy-guided proposals.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_mppi<M: OmniModel>(
-    engine: &mut BatchedOmniRolloutEngine<M>,
-    root_state: &BatchedOmniState,
-    action_space: &ActionSpace,
-    config: &OmniPlannerConfig,
-    scorer: &ObjectAwareBranchScorer,
-    value_head: Option<&WorldValueHead>,
-    actor_critic: Option<&OmniActorCritic>,
+pub(super) fn plan_mppi<M: OmniModel>(
+    plan: &mut PlanCtx<'_, M>,
     rng: &mut Rng,
     warm_start: Option<&OmniWarmStart>,
 ) -> Result<(OmniPlanReport, OmniWarmStart)> {
+    let config = plan.config;
     let pcfg = &config.planner;
     let horizon = pcfg.horizon;
-    let mut ctx =
-        SamplingCtx { engine, root_state, action_space, config, scorer, value_head, actor_critic, rng };
+    let action_space = plan.action_space;
+    let mut ctx = SamplingCtx { plan, rng };
 
     let (mut run, cand_seq, mut ws) = match action_space {
         ActionSpace::Discrete { names } => {
@@ -760,64 +713,43 @@ pub(crate) fn plan_mppi<M: OmniModel>(
         }
     };
 
-    let (cand_ret, cand_surv, cand_critic_std, cand_flow_std) =
-        if let Some(pos) = run.last_sequences.iter().position(|s| *s == cand_seq) {
-            (
-                run.last_returns[pos],
-                run.last_survivals[pos],
-                run.last_critic_stds.as_ref().map(|v| v[pos]),
-                run.last_flow_return_stds.as_ref().map(|v| v[pos]),
-            )
-        } else {
-            let verify = evaluate_omni_trajectories(
-                ctx.engine,
-                ctx.root_state,
-                std::slice::from_ref(&cand_seq),
-                ctx.config,
-                ctx.scorer,
-                ctx.value_head,
-                ctx.actor_critic,
-                pcfg.iterations as u64,
-            )?;
-            run.imagined_steps = run.imagined_steps.saturating_add(verify.imagined_steps);
-            run.branches_evaluated = run.branches_evaluated.saturating_add(1);
-            (
-                verify.returns[0],
-                verify.survivals[0],
-                verify.critic_stds.as_ref().map(|v| v[0]),
-                verify.flow_return_stds.as_ref().map(|v| v[0]),
-            )
-        };
+    let pick = |rets: &[f64], survs: &[f64], cs: Option<&[f64]>, fs: Option<&[f64]>, i: usize| {
+        (rets[i], survs[i], cs.map(|v| v[i]), fs.map(|v| v[i]))
+    };
+    let (cand_ret, cand_surv, cand_critic_std, cand_flow_std) = if let Some(pos) =
+        run.last_sequences.iter().position(|s| *s == cand_seq)
+    {
+        pick(
+            &run.last_returns,
+            &run.last_survivals,
+            run.last_critic_stds.as_deref(),
+            run.last_flow_return_stds.as_deref(),
+            pos,
+        )
+    } else {
+        let v =
+            evaluate_omni_trajectories(ctx.plan, std::slice::from_ref(&cand_seq), pcfg.iterations as u64)?;
+        run.imagined_steps = run.imagined_steps.saturating_add(v.imagined_steps);
+        run.branches_evaluated = run.branches_evaluated.saturating_add(1);
+        pick(&v.returns, &v.survivals, v.critic_stds.as_deref(), v.flow_return_stds.as_deref(), 0)
+    };
 
-    let (action_sequence, final_ret, final_surv, final_critic_std, final_flow_std) =
-        if cand_ret >= run.best_return {
-            (cand_seq, cand_ret, cand_surv, cand_critic_std, cand_flow_std)
-        } else {
-            if let OmniWarmStart::MppiContinuous { nominal } = &mut ws {
-                let dim = nominal.first().map_or(0, Vec::len);
-                *nominal = run
-                    .best_seq
-                    .iter()
-                    .map(|a| match a {
-                        Action::Continuous(v) => v.clone(),
-                        Action::Discrete(_) => vec![0.0; dim],
-                    })
-                    .collect();
-            }
-            (run.best_seq, run.best_return, run.best_survival, run.best_critic_std, run.best_flow_return_std)
-        };
-    let res = finalize_plan_report(
-        "Mppi",
-        action_sequence,
-        final_ret,
-        final_surv,
-        final_critic_std,
-        final_flow_std,
-        run.branches_evaluated,
-        run.imagined_steps,
-        config,
-    )?;
-    Ok((res, ws))
+    if cand_ret >= run.best_return {
+        run.best_seq = cand_seq;
+        (run.best_return, run.best_survival, run.best_critic_std, run.best_flow_return_std) =
+            (cand_ret, cand_surv, cand_critic_std, cand_flow_std);
+    } else if let OmniWarmStart::MppiContinuous { nominal } = &mut ws {
+        let dim = nominal.first().map_or(0, Vec::len);
+        *nominal = run
+            .best_seq
+            .iter()
+            .map(|a| match a {
+                Action::Continuous(v) => v.clone(),
+                Action::Discrete(_) => vec![0.0; dim],
+            })
+            .collect();
+    }
+    Ok((run.into_report("Mppi", config)?, ws))
 }
 
 #[cfg(test)]
@@ -830,23 +762,13 @@ mod tests {
     #[test]
     fn halton_radical_inverse_and_acklam_inv_norm_cdf_accuracy() {
         let primes = halton_primes(70);
-        assert_eq!(&primes[..6], &[2, 3, 5, 7, 11, 13]);
-        assert_eq!(primes[64], 313);
-        assert_eq!(primes[69], 349);
-
-        // Exact Van der Corput base-2 and base-3 sequences.
-        let b2: Vec<f64> = (1..=7).map(|k| radical_inverse(k, 2)).collect();
-        let want2 = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875];
-        for (a, b) in b2.into_iter().zip(want2) {
-            assert!((a - b).abs() < 1e-15);
+        assert_eq!((&primes[..6], primes[64], primes[69]), (&[2, 3, 5, 7, 11, 13][..], 313, 349));
+        for (k, w) in (1..=7).zip([0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875]) {
+            assert!((radical_inverse(k, 2) - w).abs() < 1e-15);
         }
-        let b3: Vec<f64> = (1..=5).map(|k| radical_inverse(k, 3)).collect();
-        let want3 = [1.0 / 3.0, 2.0 / 3.0, 1.0 / 9.0, 4.0 / 9.0, 7.0 / 9.0];
-        for (a, b) in b3.into_iter().zip(want3) {
-            assert!((a - b).abs() < 1e-15);
+        for (k, w) in (1..=5).zip([1. / 3., 2. / 3., 1. / 9., 4. / 9., 7. / 9.]) {
+            assert!((radical_inverse(k, 3) - w).abs() < 1e-15);
         }
-
-        // Exact odd symmetry & reference standard normal quantiles (< 1e-8).
         assert_eq!(inv_norm_cdf(0.5), 0.0);
         for &(p, want) in &[
             (0.001, -3.090_232_306_167_813),
@@ -859,62 +781,46 @@ mod tests {
             (0.999, 3.090_232_306_167_813),
         ] {
             let got = inv_norm_cdf(p);
-            assert!((got - want).abs() < 1e-8, "p={p}: got={got} want={want}");
-            let sym = inv_norm_cdf(1.0 - p);
-            assert!((got + sym).abs() < 1e-8, "odd symmetry failed at p={p}: {got} vs {sym}");
+            assert!((got - want).abs() < 1e-8 && (got + inv_norm_cdf(1.0 - p)).abs() < 1e-8);
         }
     }
 
     #[test]
     fn qmc_halton_cuts_monte_carlo_variance_at_same_budget() {
-        // Evaluate a smooth 4-D continuous control quadratic objective over H=2, D=2 at fixed N=64
-        // samples across 128 independent RNG seeds and verify QMC slashes estimator variance.
-        let means = vec![vec![0.0f32, 0.0], vec![0.0, 0.0]];
-        let low = [-4.0f32, -4.0];
-        let high = [4.0f32, 4.0];
-        let target = [0.6f64, -0.4, -0.3, 0.5];
+        let (means, low, high, target) =
+            (vec![vec![0.0f32, 0.0]; 2], [-4.0f32, -4.0], [4.0f32, 4.0], [0.6f64, -0.4, -0.3, 0.5]);
         let eval_seq = |seq: &[Action]| -> f64 {
-            let mut cost = 0.0f64;
-            for (t, act) in seq.iter().enumerate() {
-                if let Action::Continuous(v) = act {
-                    for d in 0..2 {
-                        let diff = f64::from(v[d]) - target[t * 2 + d];
-                        cost += diff * diff;
+            let cost: f64 = seq
+                .iter()
+                .enumerate()
+                .map(|(t, act)| match act {
+                    Action::Continuous(v) => {
+                        (0..2).map(|d| (f64::from(v[d]) - target[t * 2 + d]).powi(2)).sum()
                     }
-                }
-            }
+                    _ => 0.0,
+                })
+                .sum();
             (-0.5 * cost).exp()
         };
-
-        let trials = 128usize;
-        let budget = 65usize; // 1 nominal + 64 perturbed samples
-        let mut mc_means = Vec::with_capacity(trials);
-        let mut qmc_means = Vec::with_capacity(trials);
-        for s in 0..trials {
-            let mut r_mc = Rng::seed(10_000 + s as u64);
-            let mut r_qmc = Rng::seed(10_000 + s as u64);
-            let mc_seqs = sample_continuous_exp(&means, |_, _| 0.8, &low, &high, budget, false, &mut r_mc);
-            let qmc_seqs = sample_continuous_exp(&means, |_, _| 0.8, &low, &high, budget, true, &mut r_qmc);
-            // Skip index 0 (identical nominal mean) when measuring perturbation estimator variance.
-            let m_mc: f64 = mc_seqs[1..].iter().map(|s| eval_seq(s)).sum::<f64>() / (budget - 1) as f64;
-            let m_qmc: f64 = qmc_seqs[1..].iter().map(|s| eval_seq(s)).sum::<f64>() / (budget - 1) as f64;
-            mc_means.push(m_mc);
-            qmc_means.push(m_qmc);
-        }
-        let stats = |xs: &[f64]| -> (f64, f64) {
+        let run_trials = |qmc: bool| -> (f64, f64) {
+            let xs: Vec<f64> = (0..128usize)
+                .map(|s| {
+                    let seqs = sample_continuous_exp(
+                        &means,
+                        |_, _| 0.8,
+                        &low,
+                        &high,
+                        65,
+                        qmc,
+                        &mut Rng::seed(10_000 + s as u64),
+                    );
+                    seqs[1..].iter().map(|seq| eval_seq(seq)).sum::<f64>() / 64.0
+                })
+                .collect();
             let mu = xs.iter().sum::<f64>() / xs.len() as f64;
-            let var = xs.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / xs.len() as f64;
-            (mu, var)
+            (mu, xs.iter().map(|&x| (x - mu).powi(2)).sum::<f64>() / xs.len() as f64)
         };
-        let (mu_mc, var_mc) = stats(&mc_means);
-        let (mu_qmc, var_qmc) = stats(&qmc_means);
-        assert!(
-            (mu_mc - mu_qmc).abs() < 0.02,
-            "randomized QMC must remain unbiased: mu_mc={mu_mc:.5} vs mu_qmc={mu_qmc:.5}"
-        );
-        assert!(
-            var_qmc < var_mc * 0.4,
-            "expected QMC Halton to cut Monte-Carlo variance >2.5x: var_qmc={var_qmc:.6e} vs var_mc={var_mc:.6e}"
-        );
+        let ((mu_mc, var_mc), (mu_qmc, var_qmc)) = (run_trials(false), run_trials(true));
+        assert!((mu_mc - mu_qmc).abs() < 0.02 && var_qmc < var_mc * 0.4);
     }
 }
