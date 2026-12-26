@@ -18,6 +18,12 @@ use serde::{Deserialize, Deserializer};
 use crate::device::RequestedPrecision;
 use crate::error::{FfiError, FfiResult};
 
+fn parse_options<'a, T: Deserialize<'a> + Default>(raw: Option<&'a str>, kind: &str) -> FfiResult<T> {
+    let Some(json) = raw else { return Ok(T::default()) };
+    serde_json::from_str(json)
+        .map_err(|e| FfiError::invalid_config(format!("invalid {kind} options JSON: {e}")))
+}
+
 /// Matrix-NMS candidate cap matching `folo-server` and `folo-wasm`.
 pub(crate) const MAX_MATRIX_NMS_CANDIDATES: usize = 1024;
 
@@ -40,28 +46,14 @@ fn parse_class_id_key(key: &str) -> Option<u32> {
     key.parse::<u32>().ok()
 }
 
-fn deserialize_opt_preset<'de, D>(deserializer: D) -> Result<Option<InferencePreset>, D::Error>
+fn deserialize_opt_enum<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: std::str::FromStr,
+    T::Err: fmt::Display,
 {
     let Some(s) = Option::<String>::deserialize(deserializer)? else { return Ok(None) };
-    s.parse::<InferencePreset>().map(Some).map_err(de::Error::custom)
-}
-
-fn deserialize_opt_task<'de, D>(deserializer: D) -> Result<Option<InferenceTask>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(s) = Option::<String>::deserialize(deserializer)? else { return Ok(None) };
-    s.parse::<InferenceTask>().map(Some).map_err(de::Error::custom)
-}
-
-fn deserialize_opt_head<'de, D>(deserializer: D) -> Result<Option<HeadMode>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(s) = Option::<String>::deserialize(deserializer)? else { return Ok(None) };
-    s.parse::<HeadMode>().map(Some).map_err(de::Error::custom)
+    s.parse().map(Some).map_err(de::Error::custom)
 }
 
 fn deserialize_opt_fusion<'de, D>(deserializer: D) -> Result<Option<BoxFusion>, D::Error>
@@ -197,9 +189,7 @@ pub(crate) struct LoadOptions {
 
 impl LoadOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
-        let Some(json) = raw else { return Ok(Self::default()) };
-        let opts: Self = serde_json::from_str(json)
-            .map_err(|e| FfiError::invalid_config(format!("invalid load options JSON: {e}")))?;
+        let opts: Self = parse_options(raw, "load")?;
         if let Some(sz) = opts.imgsz
             && (sz == 0 || !sz.is_multiple_of(32) || sz > 8192)
         {
@@ -226,14 +216,14 @@ impl LoadOptions {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PredictOptions {
-    #[serde(default, deserialize_with = "deserialize_opt_preset")]
+    #[serde(default, deserialize_with = "deserialize_opt_enum")]
     pub(crate) preset: Option<InferencePreset>,
     pub(crate) conf: Option<f32>,
     pub(crate) iou: Option<f32>,
     pub(crate) imgsz: Option<u32>,
     pub(crate) max_det: Option<usize>,
     pub(crate) rect: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_opt_head")]
+    #[serde(default, deserialize_with = "deserialize_opt_enum")]
     pub(crate) head: Option<HeadMode>,
     #[serde(default, deserialize_with = "deserialize_opt_fusion")]
     pub(crate) fusion: Option<BoxFusion>,
@@ -257,9 +247,7 @@ pub(crate) struct PredictOptions {
 
 impl PredictOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
-        let Some(json) = raw else { return Ok(Self::default()) };
-        serde_json::from_str(json)
-            .map_err(|e| FfiError::invalid_config(format!("invalid predict options JSON: {e}")))
+        parse_options(raw, "predict")
     }
 
     pub(crate) fn resolve(
@@ -267,30 +255,22 @@ impl PredictOptions {
         profile: &CheckpointProfile,
         default_imgsz: u32,
     ) -> FfiResult<(ResolvedInference, Option<BTreeMap<u32, f32>>)> {
-        let nms_kind = match (self.nms_kind, self.nms_sigma) {
-            (Some(NmsKind::SoftGaussian { .. }), Some(sigma)) => {
-                if !sigma.is_finite() || sigma <= 0.0 {
-                    return Err(FfiError::invalid_config(format!(
-                        "nms_sigma must be finite and > 0, got {sigma}"
-                    )));
-                }
-                Some(NmsKind::SoftGaussian { sigma })
-            }
-            (Some(NmsKind::MatrixGaussian { .. }), Some(sigma)) => {
-                if !sigma.is_finite() || sigma <= 0.0 {
-                    return Err(FfiError::invalid_config(format!(
-                        "nms_sigma must be finite and > 0, got {sigma}"
-                    )));
-                }
-                Some(NmsKind::MatrixGaussian { sigma })
-            }
-            (Some(_), Some(_)) | (None, Some(_)) => {
+        let mut nms_kind = self.nms_kind;
+        if let Some(sigma) = self.nms_sigma {
+            let Some(NmsKind::SoftGaussian { sigma: current } | NmsKind::MatrixGaussian { sigma: current }) =
+                &mut nms_kind
+            else {
                 return Err(FfiError::invalid_config(
                     "nms_sigma only applies when nms_kind is soft_gaussian or matrix_gaussian",
                 ));
+            };
+            if !sigma.is_finite() || sigma <= 0.0 {
+                return Err(FfiError::invalid_config(format!(
+                    "nms_sigma must be finite and > 0, got {sigma}"
+                )));
             }
-            (kind, None) => kind,
-        };
+            *current = sigma;
+        }
 
         let per_class_conf = match &self.per_class_conf {
             Some(map) => {
@@ -331,15 +311,15 @@ impl PredictOptions {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ProfileOptions {
     pub(crate) budget_ms: Option<f64>,
-    #[serde(default, deserialize_with = "deserialize_opt_preset")]
+    #[serde(default, deserialize_with = "deserialize_opt_enum")]
     pub(crate) override_preset: Option<InferencePreset>,
-    #[serde(default, deserialize_with = "deserialize_opt_task")]
+    #[serde(default, deserialize_with = "deserialize_opt_enum")]
     pub(crate) task: Option<InferenceTask>,
     pub(crate) imgsz: Option<u32>,
     pub(crate) rect: Option<bool>,
     pub(crate) conf: Option<f32>,
     pub(crate) max_det: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_opt_head")]
+    #[serde(default, deserialize_with = "deserialize_opt_enum")]
     pub(crate) head: Option<HeadMode>,
     pub(crate) warmup: Option<usize>,
     pub(crate) repeats: Option<usize>,
@@ -347,9 +327,7 @@ pub(crate) struct ProfileOptions {
 
 impl ProfileOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
-        let Some(json) = raw else { return Ok(Self::default()) };
-        serde_json::from_str(json)
-            .map_err(|e| FfiError::invalid_config(format!("invalid profile options JSON: {e}")))
+        parse_options(raw, "profile")
     }
 
     pub(crate) fn to_profile_config(&self, default_imgsz: u32, model_imgsz: u32) -> FfiResult<ProfileConfig> {
@@ -393,11 +371,7 @@ pub(crate) struct TrackerOptions {
 
 impl TrackerOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<TrackConfig> {
-        let opts: Self = match raw {
-            Some(json) => serde_json::from_str(json)
-                .map_err(|e| FfiError::invalid_config(format!("invalid tracker options JSON: {e}")))?,
-            None => Self::default(),
-        };
+        let opts: Self = parse_options(raw, "tracker")?;
         let d = TrackConfig::default();
         let high_thresh = opts.high_thresh.unwrap_or(d.high_thresh);
         let low_thresh = opts.low_thresh.unwrap_or_else(|| d.low_thresh.min(high_thresh));
@@ -437,15 +411,13 @@ pub(crate) struct ExportOptions {
     #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) decode: bool,
     pub(crate) max_det: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_opt_head")]
+    #[serde(default, deserialize_with = "deserialize_opt_enum")]
     pub(crate) head: Option<HeadMode>,
 }
 
 impl ExportOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
-        let Some(json) = raw else { return Ok(Self::default()) };
-        serde_json::from_str(json)
-            .map_err(|e| FfiError::invalid_config(format!("invalid export options JSON: {e}")))
+        parse_options(raw, "export")
     }
 }
 
@@ -456,34 +428,22 @@ mod tests {
 
     #[test]
     fn rejects_unknown_keys_and_invalid_enums_and_accepts_null_booleans() {
-        assert_eq!(
-            LoadOptions::parse(Some(r#"{"devcie":"cpu"}"#)).unwrap_err().status,
-            FoloStatus::InvalidConfig
-        );
-        assert_eq!(
-            LoadOptions::parse(Some(r#"{"imgsz":33}"#)).unwrap_err().status,
-            FoloStatus::InvalidConfig
-        );
-        assert_eq!(
-            PredictOptions::parse(Some(r#"{"preset":"turbo"}"#)).unwrap_err().status,
-            FoloStatus::InvalidConfig
-        );
-        assert_eq!(
-            PredictOptions::parse(Some(r#"{"fusion":"bogus"}"#)).unwrap_err().status,
-            FoloStatus::InvalidConfig
-        );
-        assert_eq!(
-            PredictOptions::parse(Some(r#"{"score":"bogus"}"#)).unwrap_err().status,
-            FoloStatus::InvalidConfig
-        );
-        assert_eq!(
-            PredictOptions::parse(Some(r#"{"unknown":1}"#)).unwrap_err().status,
-            FoloStatus::InvalidConfig
-        );
-        assert_eq!(
-            PredictOptions::parse(Some(r#"{"per_class_conf":{"-1":0.5}}"#)).unwrap_err().status,
-            FoloStatus::InvalidConfig
-        );
+        for raw in [r#"{"devcie":"cpu"}"#, r#"{"imgsz":33}"#] {
+            assert_eq!(LoadOptions::parse(Some(raw)).unwrap_err().status, FoloStatus::InvalidConfig, "{raw}");
+        }
+        for raw in [
+            r#"{"preset":"turbo"}"#,
+            r#"{"fusion":"bogus"}"#,
+            r#"{"score":"bogus"}"#,
+            r#"{"unknown":1}"#,
+            r#"{"per_class_conf":{"-1":0.5}}"#,
+        ] {
+            assert_eq!(
+                PredictOptions::parse(Some(raw)).unwrap_err().status,
+                FoloStatus::InvalidConfig,
+                "{raw}"
+            );
+        }
         assert_eq!(
             TrackerOptions::parse(Some(r#"{"min_hits":0}"#)).unwrap_err().status,
             FoloStatus::InvalidConfig

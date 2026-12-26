@@ -117,6 +117,12 @@ pub struct FoloImageView {
     pub stride_bytes: usize,
 }
 
+impl FoloImageView {
+    pub(crate) fn packed(data: *const u8, data_len: usize, width: u32, height: u32, channels: u32) -> Self {
+        Self { data, data_len, width, height, channels, stride_bytes: 0 }
+    }
+}
+
 /// One active tracked object emitted by ByteTrack.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -431,36 +437,6 @@ pub(crate) unsafe fn image_from_view(view: &FoloImageView) -> FfiResult<Image> {
     Ok(Image { width: view.width, height: view.height, data })
 }
 
-/// Validates and copies a tightly-packed HWC RGB `u8` buffer into an owned [`Image`].
-///
-/// # Safety
-/// If `data` is non-null, it must be valid for reads of `data_len` bytes.
-pub(crate) unsafe fn image_from_rgb(
-    data: *const u8,
-    data_len: usize,
-    width: u32,
-    height: u32,
-) -> FfiResult<Image> {
-    let view = FoloImageView { data, data_len, width, height, channels: 3, stride_bytes: 0 };
-    // SAFETY: Forwarded from caller.
-    unsafe { image_from_view(&view) }
-}
-
-/// Validates and strips a tightly-packed HWC RGBA `u8` buffer into an owned RGB [`Image`].
-///
-/// # Safety
-/// If `data` is non-null, it must be valid for reads of `data_len` bytes.
-pub(crate) unsafe fn image_from_rgba(
-    data: *const u8,
-    data_len: usize,
-    width: u32,
-    height: u32,
-) -> FfiResult<Image> {
-    let view = FoloImageView { data, data_len, width, height, channels: 4, stride_bytes: 0 };
-    // SAFETY: Forwarded from caller.
-    unsafe { image_from_view(&view) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,54 +445,25 @@ mod tests {
     #[test]
     fn image_view_checks_null_zero_overflow_channels_and_stride() {
         let buf = [10u8, 20, 30, 255, 40, 50, 60, 128];
-        let err = unsafe {
-            image_from_view(&FoloImageView {
-                data: std::ptr::null(),
-                data_len: 3,
-                width: 1,
-                height: 1,
-                channels: 3,
-                stride_bytes: 0,
-            })
-        }
-        .unwrap_err();
+        let view = FoloImageView::packed(buf.as_ptr(), buf.len(), 2, 1, 3);
+        let missing = FoloImageView::packed(std::ptr::null(), 3, 1, 1, 3);
+        let err = unsafe { image_from_view(&missing) }.unwrap_err();
         assert_eq!(err.status, FoloStatus::NullPointer);
 
-        let err = unsafe { image_from_rgb(buf.as_ptr(), 0, 0, 1) }.unwrap_err();
-        assert_eq!(err.status, FoloStatus::InvalidImage);
-        let err = unsafe { image_from_rgb(buf.as_ptr(), 0, 1, 0) }.unwrap_err();
-        assert_eq!(err.status, FoloStatus::InvalidImage);
-
-        let err = unsafe {
-            image_from_view(&FoloImageView {
-                data: buf.as_ptr(),
-                data_len: buf.len(),
-                width: 2,
-                height: 1,
-                channels: 2,
-                stride_bytes: 0,
-            })
+        for invalid in [
+            FoloImageView::packed(buf.as_ptr(), 0, 0, 1, 3),
+            FoloImageView::packed(buf.as_ptr(), 0, 1, 0, 3),
+            FoloImageView { channels: 2, ..view },
+            FoloImageView { width: u32::MAX, height: u32::MAX, ..view },
+            FoloImageView { stride_bytes: 5, ..view },
+        ] {
+            // SAFETY: All views point into the live buffer and declare at most its length.
+            let err = unsafe { image_from_view(&invalid) }.unwrap_err();
+            assert_eq!(err.status, FoloStatus::InvalidImage, "{invalid:?}");
         }
-        .unwrap_err();
-        assert_eq!(err.status, FoloStatus::InvalidImage);
 
-        let err = unsafe { image_from_rgb(buf.as_ptr(), buf.len(), u32::MAX, u32::MAX) }.unwrap_err();
-        assert_eq!(err.status, FoloStatus::InvalidImage);
-
-        let err = unsafe {
-            image_from_view(&FoloImageView {
-                data: buf.as_ptr(),
-                data_len: buf.len(),
-                width: 2,
-                height: 1,
-                channels: 3,
-                stride_bytes: 5,
-            })
-        }
-        .unwrap_err();
-        assert_eq!(err.status, FoloStatus::InvalidImage);
-
-        let img = unsafe { image_from_rgba(buf.as_ptr(), buf.len(), 2, 1) }.unwrap();
+        let rgba = FoloImageView { channels: 4, ..view };
+        let img = unsafe { image_from_view(&rgba) }.unwrap();
         assert_eq!((img.width, img.height), (2, 1));
         assert_eq!(img.data, vec![10, 20, 30, 40, 50, 60]);
 
