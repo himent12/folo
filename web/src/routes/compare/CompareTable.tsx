@@ -20,7 +20,7 @@ import Ident from '$lib/ui/Ident';
 import Meta from '$lib/ui/Meta';
 import Note from '$lib/ui/Note';
 import Panel from '$lib/ui/Panel';
-import StatusBadge from '$lib/ui/StatusBadge';
+import StatusBadge, { statusWord } from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
 import { escMd, finite } from '../routeUi';
 import {
@@ -31,19 +31,23 @@ import { DATA_CAVEAT } from './state';
 
 type CompareSettingRow = [string, (r: Run) => Setting];
 interface RunCompareExportInput {
+  runsUpdated?: number; runsStale?: boolean;
   chosen: readonly Run[]; baselineId: string | null; datasets: readonly Dataset[] | undefined;
   metrics: ReadonlyMap<string, RunMetrics> | undefined; sameData: boolean; startOf: (r: Run) => string | null;
 }
 
 const EXPORT_KEY = 'run-compare-export', SETTING_COL = 152, PAIR_SETTING_COL = 104, RUN_COL_MIN = 136;
+const staleAsOf = (input: RunCompareExportInput) =>
+  input.runsStale && input.runsUpdated !== undefined ? new Date(input.runsUpdated).toISOString() : null;
 const boldMd = (s: string) => (s.trim() ? `**${escMd(s.trim())}**` : escMd(s));
 const dsNameOf = (id: string, datasets: readonly Dataset[] | undefined, runs: readonly Run[]) =>
   datasets?.find((d) => d.id === id)?.name ?? runs.find((r) => r.config.dataset_id === id)?.dataset?.name ?? id;
 
 // Progress and elapsed time are outcomes. They don't make otherwise identical settings differ.
-const progressRows: [string, (run: Run) => string][] = [
+// Use the same run snapshot for the table and both exports, even when polling fails.
+const progressRows: [string, (run: Run, runsUpdated?: number) => string][] = [
   ['Epochs', (r) => `${r.epoch} / ${r.epochs}`],
-  ['Duration', (r) => r.started ? duration(trainingSeconds(r)) : '—'],
+  ['Duration', (r, runsUpdated) => r.started ? duration(trainingSeconds(r, runsUpdated)) : '—'],
 ];
 
 function buildCompareSettingRows(datasets: readonly Dataset[] | undefined, startOf: (r: Run) => string | null): CompareSettingRow[] {
@@ -111,8 +115,13 @@ export function buildRunCompareCsv(input: RunCompareExportInput): { filenameBase
   push('result', 'Precision (best-F1)', ordered.map((r) => finite(bestEpochVal(r, input.metrics)?.precision)));
   push('result', 'Recall (best-F1)', ordered.map((r) => finite(bestEpochVal(r, input.metrics)?.recall)));
   push('result', 'Best-F1 conf', ordered.map((r) => { const v = bestEpochVal(r, input.metrics); return !v || (v.precision === 0 && v.recall === 0) ? null : finite(v.best_f1_conf); }));
-  for (const [label, fn] of progressRows) push('result', label, ordered.map(fn).map((v) => v === '—' ? null : v));
+  for (const [label, fn] of progressRows) push('result', label, ordered.map((r) => fn(r, input.runsUpdated)).map((v) => v === '—' ? null : v));
   for (const [label, fn] of buildCompareSettingRows(input.datasets, input.startOf)) push('setting', label, ordered.map((r) => settingText(fn(r))));
+  const refreshed = staleAsOf(input);
+  if (refreshed) {
+    push('metadata', 'Run list stale', ordered.map(() => 'yes'));
+    push('metadata', 'Run list last refreshed', ordered.map(() => refreshed));
+  }
   return { filenameBase: `runs-compare-${ordered[0]?.name ?? 'runs'}-${ordered.length}`, headers, rows };
 }
 
@@ -124,6 +133,8 @@ export function buildRunCompareMarkdown(input: RunCompareExportInput): string {
   const cols = labels.map((name, i) => (i === 0 ? `${escMd(name)} (baseline)` : escMd(name)));
   const head = (lead: string) => [`| ${[lead, ...cols].join(' | ')} |`, `| ${['---', ...labels.map(() => '---')].join(' | ')} |`];
   const lines = ['# Run comparison', '', `${ordered.length} ${ordered.length === 1 ? 'run' : 'runs'} · baseline: ${boldMd(labels[0]!)}`];
+  const refreshed = staleAsOf(input);
+  if (refreshed) lines.push('', `> Run list stale. Last refreshed ${refreshed}.`);
   if (!input.sameData && ordered.length > 1) lines.push('', `> These runs use different datasets. ${escMd(DATA_CAVEAT)}`);
   lines.push(
     '', '## Results', '', ...head('Measure'),
@@ -131,7 +142,7 @@ export function buildRunCompareMarkdown(input: RunCompareExportInput): string {
     `| Best mAP50-95 | ${ordered.map((r) => { const m = marks.get(r.id), val = r.best && m ? r.best.map50_95.toFixed(m.decimals) : metric(r.best?.map50_95); return m?.word ? `**${escMd(val)}** (${escMd(m.word)})` : escMd(val); }).join(' | ')} |`,
     `| Best epoch | ${ordered.map((r) => (r.best ? String(r.best.epoch) : '—')).join(' | ')} |`,
     `| Precision · recall | ${ordered.map((r) => escMd(formatPrSummary(r, input.metrics))).join(' | ')} |`,
-    ...progressRows.map(([label, fn]) => `| ${label} | ${ordered.map((r) => escMd(fn(r))).join(' | ')} |`),
+    ...progressRows.map(([label, fn]) => `| ${label} | ${ordered.map((r) => escMd(fn(r, input.runsUpdated))).join(' | ')} |`),
   );
   const evalRows = buildCompareSettingRows(input.datasets, input.startOf).map(([label, fn]) => {
     const values = ordered.map((r) => settingText(fn(r)));
@@ -173,6 +184,7 @@ export async function copyRunCompareMarkdown(input: RunCompareExportInput): Prom
 
 /** Side-by-side comparison table panel for Compare runs. */
 export default function CompareTable(props: {
+  runsUpdated?: number; runsStale: boolean;
   fill?: (id: string) => string;
   chosen: Run[]; ids: string[]; narrow: boolean; datasets: Resource<Dataset[]>; metrics: Resource<Map<string, RunMetrics>>;
   sameData: boolean; startOf: (r: Run) => string | null; showSame?: boolean; allRuns?: boolean; otherAt?: number;
@@ -310,7 +322,12 @@ export default function CompareTable(props: {
             </tr>
           </thead>
           <tbody>
-            <tr><td class="k">Status</td><For each={shown.get()} key={(r) => r.id}>{(r) => <td><StatusBadge run={r()} plain /></td>}</For></tr>
+            <tr>
+              <td class="k">{props.runsStale ? 'Last known status' : 'Status'}</td>
+              <For each={shown.get()} key={(r) => r.id}>
+                {(r) => <td><StatusBadge run={r()} plain lastKnown={props.runsStale ? statusWord(r()) : undefined} /></td>}
+              </For>
+            </tr>
             <tr>
               <td class="k">Best mAP50-95<span class="k-sub">any epoch</span></td>
               <For each={shown.get()} key={(r) => r.id}>
@@ -336,7 +353,7 @@ export default function CompareTable(props: {
               </For>
             </tr>
             <For each={progressRows} key={(row) => row[0]}>{(row) => (
-              <tr><td class="k">{row()[0]}</td><For each={shown.get()} key={(r) => r.id}>{(r) => <td class="num">{row()[1](r())}</td>}</For></tr>
+              <tr><td class="k">{row()[0]}</td><For each={shown.get()} key={(r) => r.id}>{(r) => <td class="num">{row()[1](r(), props.runsUpdated)}</td>}</For></tr>
             )}</For>
             <For each={diffRows.get()} key={(row) => row[0]}>{(row) => settingRow(row, true)}</For>
             {sameRows.get().length ? (

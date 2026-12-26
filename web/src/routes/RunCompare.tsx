@@ -5,6 +5,7 @@ import Download from '$icons/download';
 import GitCompare from '$icons/git-compare-arrows';
 import TriangleAlert from '$icons/triangle-alert';
 import { computed, css, fade, For, Key, onDocument } from 'fw';
+import { asOf, Now } from '$lib/api/freshness';
 import ChartSkeleton from '$lib/charts/ChartSkeleton';
 import { fitFloor } from '$lib/charts/domain';
 import LineChart from '$lib/charts/LineChart';
@@ -38,6 +39,7 @@ export default function RunCompare() {
   setCrumbs({ label: 'Runs', path: '/runs' }, { label: 'Compare' });
 
   const s = compareState();
+  const now = new Now(() => s.runsStale.get());
   const axisInfo = provideInfoSlot('cmp-axis-info');
   const datasetNotice = () => !s.sameData.get() && s.chosen.get().length > 1
     ? <Callout icon={TriangleAlert} tone="warning" runIn title="Different datasets" label="Run comparison">{DATA_CAVEAT}</Callout> : null;
@@ -46,6 +48,7 @@ export default function RunCompare() {
   const { liveNote, announce, isAlive } = useAnnounce();
   const exportInput = () => ({
     chosen: s.chosen.peek(), baselineId: s.baselineId.peek(), datasets: s.datasets.data,
+    runsUpdated: s.runs.updated ?? undefined, runsStale: s.runsStale.peek(),
     metrics: s.metrics.data, sameData: s.sameData.peek(), startOf: s.startOf,
   });
   function onDownloadCsv() { const msg = exportRunCompareCsv(exportInput()); if (msg) announce(msg); }
@@ -98,6 +101,7 @@ export default function RunCompare() {
       bind:managing={s.managing}
       chosen={s.chosen.get()}
       valueOf={s.valueOf}
+      endOf={s.endOf}
       startOf={s.startOf}
       bind:pinned={s.pinned}
       bind:hovered={s.hovered}
@@ -179,6 +183,15 @@ export default function RunCompare() {
       actions={canExport.get() ? () => <Menu icon={Download} text={s.narrow() ? undefined : 'Export'} label="Export run comparison" items={exportItems} /> : undefined}
     >
       <p class="sr-only" role="status" aria-live="polite">{liveNote.get()}</p>
+      {s.runsStale.get() && s.runs.updated !== null ? (
+        <Callout tone="warning" icon={TriangleAlert} title="Run updates paused"
+          actions={() => (
+            <Button size="sm" aria-disabled={s.runs.refreshing || undefined} aria-busy={s.runs.refreshing || undefined}
+              onclick={() => { if (!s.runs.refreshing) void s.runs.refresh(); }}>Retry</Button>
+          )}>
+          {`Runs last refreshed ${asOf(s.runs.updated, now.current)}. The comparison and exports may be out of date.`}
+        </Callout>
+      ) : null}
       {s.runs.error && !s.runs.data ? (
         <section class="compare c-state" aria-label="Curves" style:min-height={`${s.height.get()}px`}>
           <ErrorState error={s.runs.error} retry={() => s.runs.refresh()} compact />
@@ -247,6 +260,8 @@ export default function RunCompare() {
           </section>
           {s.chosen.get().length ? (
             <CompareTable
+              runsUpdated={s.runs.updated ?? undefined}
+              runsStale={s.runsStale.get()}
               fill={s.fill}
               chosen={s.chosen.get()}
               ids={s.ids.get()}

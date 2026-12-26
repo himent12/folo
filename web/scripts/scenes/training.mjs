@@ -172,6 +172,7 @@ const cmp = (/** @type {string} */ name, /** @type {Partial<Scene>} */ extra = {
 /** @type {Scene[]} */
 export const runCompareScenes = [
   cmp('run-compare', { viewports: VP_ALL_S }),
+  cmp('run-compare-stale', { search: 'scenario=stale-lists', viewports: ['small', 'tablet'], setup: waitPark('.callout button') }),
   cmp('run-compare-axis-info', { fullPage: false, viewports: VP_M, setup: async (page) => (await until(page, '.chip .key'), await btnClick(page, 'About the progress axis'), park(page)) }),
   cmp('run-compare-yaxis-phone', { viewports: VP_M, setup: async (page) => (await until(page, '.chip .key'), await page.locator('details.about > summary').click(), await page.locator('.about-axis').getByRole('radio', { name: 'Fit' }).click(), park(page)) }),
   cmp('run-compare-epoch', { fullPage: false, viewports: VP_DTM, setup: async (page, { vp }) => (await until(page, '.chip .key'), vp === 'mobile' ? await page.getByRole('combobox', { name: 'X axis' }).selectOption('epoch') : await page.getByRole('radio', { name: 'By epoch' }).click(), park(page)) }),

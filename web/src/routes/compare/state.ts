@@ -1,8 +1,9 @@
 // Constants, metric definitions, reactive state, polling, metrics recovery, and chart derivation for Compare runs (`../RunCompare.tsx`).
 import { computed, effect, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
+import { workerSilent } from '$lib/api/progress';
 import { Resource } from '$lib/api/resource';
-import { pollTogether, reuse } from '$lib/api/share';
+import { pollTogether, raceAbort, reuse } from '$lib/api/share';
 import type { Epoch, Run, RunMetrics } from '$lib/api/types';
 import { fitFloorNote, niceDomain, unitDomain, unitFitDomain, unitTop, UNIT_ZOOM_BELOW, UNIT_ZOOM_NOTE, withLabelRow } from '$lib/charts/domain';
 import { nearest, type Pt } from '$lib/charts/downsample';
@@ -16,6 +17,8 @@ import { epochsDone } from '../run/runModel';
 
 /** Polling cadence (ms) while any compared run is active or catching up. */
 export const COMPARE_POLL_MS = 3000;
+/** Time allowed for each Compare run list or metrics read. */
+export const COMPARE_READ_TIMEOUT_MS = 10_000;
 /** Maximum runs compared simultaneously. */
 export const MAX = 4;
 /** Tooltip explaining percentage-of-plan progress alignment. */
@@ -74,6 +77,26 @@ function dropKey<T>(sig: Signal<Record<string, T>>, key: string): Record<string,
   return next;
 }
 
+// Abort just Compare's subscription to a shared read. Resource ignores ordinary
+// cancellation, so report an expired deadline as a failed refresh instead.
+async function readWithin<T>(signal: AbortSignal, subject: string, read: (s: AbortSignal) => Promise<T>): Promise<T> {
+  const deadline = new AbortController();
+  const within = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(), COMPARE_READ_TIMEOUT_MS);
+  try {
+    // Individual metrics retries can bypass shared reads. Bound even a reader that ignores abort.
+    return await raceAbort(read(within), within);
+  } catch (error) {
+    if (deadline.signal.aborted && !signal.aborted) throw new Error(`${subject} took too long to load.`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const readRuns = (signal: AbortSignal) => readWithin(signal, 'The run list', (s) => hub.api.runs(s));
+const readMetrics = (id: string, signal: AbortSignal) => readWithin(signal, 'Run metrics', (s) => hub.api.runMetrics(id, s));
+
 /** Reactive state controller for the Compare runs page. */
 export function compareState() {
   const ids = computed(() => [...new Set((router.route.query.get('ids') ?? '').split(',').filter(Boolean))].slice(0, MAX), {
@@ -83,7 +106,17 @@ export function compareState() {
 
   let borrowed = false, confirming = false, confirmSeq = 0, seriesRev = 0, metricsGen = 0, alive = true;
   const confirmed = signal(0);
-  const runs = new Resource((s) => hub.api.runs(s), { startFrom: () => { const src = watched.source; if (src) borrowed = true; return src; } });
+  const runs = new Resource(readRuns, { startFrom: () => {
+    const src = watched.source;
+    // A pending loan bypasses readRuns and would inherit the shell's unbounded wait.
+    if (!src || src.loading) return;
+    borrowed = true;
+    return src;
+  } });
+  // A successful probe starts a refresh. Only a committed list can confirm the cached status.
+  const heldThrough = signal<number | null>(null);
+  effect(() => { if (hub.offline) heldThrough.set(runs.committedSeq); });
+  const runsStale = computed(() => runs.stale !== undefined || hub.offline || runs.committedSeq === heldThrough.get());
   const datasets = new Resource((s) => hub.api.datasets(s)), models = new Resource((s) => hub.api.models(s));
   const runById = computed(() => new Map<string, Run>((runs.data ?? []).map((r) => [r.id, r])));
   const chosen = computed(() => ids.get().map((id) => runById.get().get(id)).filter((r): r is Run => !!r));
@@ -154,7 +187,7 @@ export function compareState() {
       readAt.set(empty, { ids: '', byRun: new Map() });
       return empty;
     }
-    const settled = await Promise.allSettled(list.map((id) => hub.api.runMetrics(id, s)));
+    const settled = await Promise.allSettled(list.map((id) => readMetrics(id, s)));
     if (s.aborted) throw new DOMException('Aborted', 'AbortError');
     const read = new Map<string, RunMetrics>(), byRun = new Map<string, string | null>(), errs: Record<string, unknown> = {};
     let firstErr: unknown, failedCount = 0, saw404 = false;
@@ -194,7 +227,7 @@ export function compareState() {
     retryingMetric.set({ ...retryingMetric.peek(), [id]: true });
     const staleCall = () => !alive || ctrl.signal.aborted || hub.epoch !== epoch || gen !== metricsGen || !ids.peek().includes(id);
     try {
-      const m = await hub.api.runMetrics(id, ctrl.signal);
+      const m = await readMetrics(id, ctrl.signal);
       if (staleCall()) return;
       const prev = metrics.data, next = new Map(prev ?? []), cached = prev?.get(id);
       next.set(id, cached ? reuse(cached, m) : m);
@@ -298,12 +331,16 @@ export function compareState() {
           : { epochs: eps, axis, metric: def.id, denom, points, rev: ++seriesRev };
         seriesCache.set(r.id, cached);
       }
-      return { id: r.id, label: r.name, color: color(r.id), pattern: SLOT_PATTERN[slotOf(r.id)], end: runEnd(r.status) ?? undefined, points: cached.points, rev: cached.rev };
+      const mark = runEnd(r.status);
+      const held = mark === 'live' && (runsStale.get() || workerSilent(r)
+        || metrics.stale !== undefined || metrics.error !== undefined || metricErrors.get()[r.id] !== undefined);
+      return { id: r.id, label: r.name, color: color(r.id), pattern: SLOT_PATTERN[slotOf(r.id)], end: held ? undefined : mark ?? undefined, points: cached.points, rev: cached.rev };
     });
     for (const id of seriesCache.keys()) if (!activeIds.has(id)) seriesCache.delete(id);
     return out;
   });
   const seriesById = computed(() => new Map<string, Series>(series.get().map((s) => [s.id, s])));
+  const endOf = (id: string) => seriesById.get().get(id)?.end;
   const extent = computed(
     (): [number, number] | null => {
       let lo = Infinity, hi = -Infinity;
@@ -369,9 +406,9 @@ export function compareState() {
   const candidates = computed(() => (runs.data ?? []).filter((r) => !ids.get().includes(r.id) && r.status !== 'queued'));
 
   return {
-    ids, setIds, runs, datasets, metrics, chosen, dropped, metricErrors, retryingMetric, failedRuns, failedWithCache,
+    ids, setIds, runs, runsStale, datasets, metrics, chosen, dropped, metricErrors, retryingMetric, failedRuns, failedWithCache,
     fetchRunMetrics, narrow, cursor, hint, x, progressWhy, xQual, slotOf, fill, metricId, metricDef, series, fit,
     floorNote, yCaption, yAxis, setY, height, valueOf, hovered, pinned, highlight, readoutAt, xDomain, sameData,
-    startOf, setX, xBind, showSame, managing, allRuns, otherAt, baselineId, candidates,
+    startOf, endOf, setX, xBind, showSame, managing, allRuns, otherAt, baselineId, candidates,
   };
 }
