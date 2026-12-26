@@ -86,6 +86,12 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             _ => false,
         })
     });
+    let seed = |obj: &mut serde_json::Map<String, serde_json::Value>,
+                entries: &[(&str, serde_json::Value)]| {
+        for (k, val) in entries {
+            obj.entry(*k).or_insert_with(|| val.clone());
+        }
+    };
     // Seed skip-if-none keys so `--set` can address them while keeping default checkpoint JSON clean.
     if let Some(root) = v.as_object_mut() {
         for key in [
@@ -106,41 +112,53 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         ] {
             root.entry(key).or_insert(serde_json::Value::Null);
         }
-        root.entry("save_every_steps").or_insert_with(|| json!(0u64));
-        root.entry("keep_last_epochs").or_insert_with(|| json!(0u32));
-        root.entry("repeat_factor_t").or_insert_with(|| json!(0.0f32));
-        root.entry("transfer_match_classes").or_insert_with(|| json!(false));
-        root.entry("aux_head_gain").or_insert_with(|| json!(0.0));
+        seed(
+            root,
+            &[
+                ("save_every_steps", json!(0u64)),
+                ("keep_last_epochs", json!(0u32)),
+                ("repeat_factor_t", json!(0.0f32)),
+                ("transfer_match_classes", json!(false)),
+                ("aux_head_gain", json!(0.0)),
+            ],
+        );
         if sets_vfm_dir {
             root.entry("distill").or_insert_with(|| {
                 serde_json::to_value(folo_vision::DistillConfig::default()).expect("distill serializes")
             });
         }
         if let Some(loss) = root.get_mut("loss").and_then(serde_json::Value::as_object_mut) {
-            loss.entry("golsd_weight").or_insert_with(|| json!(0.0));
-            loss.entry("golsd_temp").or_insert_with(|| json!(2.0));
-            loss.entry("pseudo_weight_gamma").or_insert_with(|| json!(0.0));
+            seed(
+                loss,
+                &[
+                    ("golsd_weight", json!(0.0)),
+                    ("golsd_temp", json!(2.0)),
+                    ("pseudo_weight_gamma", json!(0.0)),
+                ],
+            );
             if let Some(tal) = loss.get_mut("tal").and_then(serde_json::Value::as_object_mut) {
                 tal.entry("stal_min_px").or_insert_with(|| json!(0.0));
             }
         }
         if let Some(musgd) = root.get_mut("musgd").and_then(serde_json::Value::as_object_mut) {
-            musgd.entry("normuon_beta2").or_insert(serde_json::Value::Null);
-            musgd.entry("cautious").or_insert_with(|| json!(false));
+            seed(musgd, &[("normuon_beta2", serde_json::Value::Null), ("cautious", json!(false))]);
         }
         if let Some(distill) = root.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
-            distill.entry("teacher_weights").or_insert(serde_json::Value::Null);
-            distill.entry("bckd_gamma").or_insert_with(|| json!(0.0));
-            distill.entry("gt_verify").or_insert_with(|| json!(false));
-            distill.entry("cross_kd_gain").or_insert_with(|| json!(0.0));
-            distill.entry("cwd_gain").or_insert_with(|| json!(0.0));
-            distill
-                .entry("cwd_temperature")
-                .or_insert_with(|| json!(folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE));
-            distill.entry("vfm_dir").or_insert(serde_json::Value::Null);
-            distill.entry("vfm_gain").or_insert_with(|| json!(0.0));
-            distill.entry("vfm_p4_gain").or_insert_with(|| json!(0.0));
-            distill.entry("iou_gain").or_insert_with(|| json!(0.0));
+            seed(
+                distill,
+                &[
+                    ("teacher_weights", serde_json::Value::Null),
+                    ("bckd_gamma", json!(0.0)),
+                    ("gt_verify", json!(false)),
+                    ("cross_kd_gain", json!(0.0)),
+                    ("cwd_gain", json!(0.0)),
+                    ("cwd_temperature", json!(folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE)),
+                    ("vfm_dir", serde_json::Value::Null),
+                    ("vfm_gain", json!(0.0)),
+                    ("vfm_p4_gain", json!(0.0)),
+                    ("iou_gain", json!(0.0)),
+                ],
+            );
         }
     }
     for s in sets {
@@ -290,144 +308,128 @@ mod tests {
         assert!(bad.validate().is_err());
     }
 
+    fn check_skip_default_key(
+        mk_base: impl Fn() -> TrainConfig,
+        key: &str,
+        valid: &[&str],
+        default_val: &str,
+        bad_validate: &[&str],
+        bad_parse: &[&str],
+    ) -> (TrainConfig, TrainConfig) {
+        let json_has = |cfg: &TrainConfig| {
+            let mut slot = serde_json::to_value(cfg).unwrap();
+            for p in key.split('.') {
+                match slot.get(p) {
+                    Some(next) => slot = next.clone(),
+                    None => return false,
+                }
+            }
+            true
+        };
+        let base = mk_base();
+        assert!(!json_has(&base), "{key} should be omitted by default");
+        let mut cur = base;
+        let mut first = None;
+        for &val in valid {
+            cur = apply_sets(cur, &[format!("{key}={val}")]).unwrap();
+            cur.validate().unwrap();
+            if first.is_none() {
+                first = Some(cur.clone());
+            }
+        }
+        let cleared = apply_sets(cur, &[format!("{key}={default_val}")]).unwrap();
+        cleared.validate().unwrap();
+        assert!(!json_has(&cleared), "{key}={default_val} should omit key");
+        for &bad in bad_validate {
+            let out = apply_sets(mk_base(), &[format!("{key}={bad}")]).unwrap();
+            assert_eq!(out.validate().unwrap_err().code(), "invalid_config", "{key}={bad}");
+        }
+        for &bad in bad_parse {
+            let err = apply_sets(mk_base(), &[format!("{key}={bad}")]).unwrap_err();
+            assert_eq!(err.code, "invalid_config", "{key}={bad}");
+        }
+        (first.unwrap(), cleared)
+    }
+
     #[test]
     fn apply_sets_supports_save_every_steps() {
-        let base = TrainConfig::for_arch("folo-n");
-        assert!(serde_json::to_value(&base).unwrap().get("save_every_steps").is_none());
-
-        let cfg = apply_sets(base, &["save_every_steps=5".into()]).unwrap();
-        assert_eq!(cfg.save_every_steps, 5);
-        cfg.validate().unwrap();
-
-        let disabled = apply_sets(cfg, &["save_every_steps=0".into()]).unwrap();
-        assert_eq!(disabled.save_every_steps, 0);
-        assert!(serde_json::to_value(&disabled).unwrap().get("save_every_steps").is_none());
-
-        for bad in
-            ["save_every_steps=-1", "save_every_steps=1.5", "save_every_steps=nope", "save_every_steps=null"]
-        {
-            let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
-            assert_eq!(err.code, "invalid_config", "{bad}");
-        }
+        let (cfg, cleared) = check_skip_default_key(
+            || TrainConfig::for_arch("folo-n"),
+            "save_every_steps",
+            &["5"],
+            "0",
+            &[],
+            &["-1", "1.5", "nope", "null"],
+        );
+        assert_eq!((cfg.save_every_steps, cleared.save_every_steps), (5, 0));
     }
 
     #[test]
     fn apply_sets_supports_transfer_match_classes() {
-        let base = TrainConfig::for_arch("folo2-n");
-        assert!(!base.transfer_match_classes);
-        assert!(serde_json::to_value(&base).unwrap().get("transfer_match_classes").is_none());
-
-        let enabled = apply_sets(base, &["transfer_match_classes=true".into()]).unwrap();
-        assert!(enabled.transfer_match_classes);
-        enabled.validate().unwrap();
-
-        let disabled = apply_sets(enabled, &["transfer_match_classes=false".into()]).unwrap();
-        assert!(!disabled.transfer_match_classes);
-        assert!(serde_json::to_value(&disabled).unwrap().get("transfer_match_classes").is_none());
+        let (enabled, disabled) = check_skip_default_key(
+            || TrainConfig::for_arch("folo2-n"),
+            "transfer_match_classes",
+            &["true"],
+            "false",
+            &[],
+            &[],
+        );
+        assert!(enabled.transfer_match_classes && !disabled.transfer_match_classes);
     }
 
     #[test]
     fn apply_sets_supports_aux_head_gain() {
-        let base = TrainConfig::for_arch("folo2-n");
-        assert!(serde_json::to_value(&base).unwrap().get("aux_head_gain").is_none());
-        let cfg = apply_sets(base, &["aux_head_gain=0.3".into()]).unwrap();
-        assert!((cfg.aux_head_gain - 0.3).abs() < 1e-6);
-        cfg.validate().unwrap();
-
-        let cleared = apply_sets(cfg, &["aux_head_gain=0.0".into()]).unwrap();
-        assert_eq!(cleared.aux_head_gain, 0.0);
-        assert!(serde_json::to_value(&cleared).unwrap().get("aux_head_gain").is_none());
-
+        let (cfg, cleared) = check_skip_default_key(
+            || TrainConfig::for_arch("folo2-n"),
+            "aux_head_gain",
+            &["0.3"],
+            "0.0",
+            &[],
+            &[],
+        );
+        assert!((cfg.aux_head_gain - 0.3).abs() < 1e-6 && cleared.aux_head_gain == 0.0);
         let v1_bad = apply_sets(TrainConfig::for_arch("folo-n"), &["aux_head_gain=0.3".into()]).unwrap();
         assert!(v1_bad.validate().is_err());
     }
 
     #[test]
     fn apply_sets_supports_pseudo_weight_gamma() {
-        let base = TrainConfig::for_arch("folo-n");
-        assert!(serde_json::to_value(&base).unwrap()["loss"].get("pseudo_weight_gamma").is_none());
-
-        let cfg = apply_sets(base, &["loss.pseudo_weight_gamma=1.0".into()]).unwrap();
-        assert_eq!(cfg.loss.pseudo_weight_gamma, 1.0);
+        let (cfg, cleared) = check_skip_default_key(
+            || TrainConfig::for_arch("folo-n"),
+            "loss.pseudo_weight_gamma",
+            &["1.0", "10.0"],
+            "0.0",
+            &["-0.1", "10.1"],
+            &["NaN", "nope", "null"],
+        );
+        assert_eq!((cfg.loss.pseudo_weight_gamma, cleared.loss.pseudo_weight_gamma), (1.0, 0.0));
         assert_eq!(serde_json::to_value(&cfg).unwrap()["loss"]["pseudo_weight_gamma"], json!(1.0));
-        cfg.validate().unwrap();
-
-        let max_cfg = apply_sets(cfg.clone(), &["loss.pseudo_weight_gamma=10.0".into()]).unwrap();
-        assert_eq!(max_cfg.loss.pseudo_weight_gamma, 10.0);
-        max_cfg.validate().unwrap();
-
-        let disabled = apply_sets(cfg, &["loss.pseudo_weight_gamma=0.0".into()]).unwrap();
-        assert_eq!(disabled.loss.pseudo_weight_gamma, 0.0);
-        assert!(serde_json::to_value(&disabled).unwrap()["loss"].get("pseudo_weight_gamma").is_none());
-        disabled.validate().unwrap();
-
-        for bad in ["loss.pseudo_weight_gamma=-0.1", "loss.pseudo_weight_gamma=10.1"] {
-            let out = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap();
-            assert!(out.validate().is_err(), "{bad}");
-        }
-        for bad in
-            ["loss.pseudo_weight_gamma=NaN", "loss.pseudo_weight_gamma=nope", "loss.pseudo_weight_gamma=null"]
-        {
-            let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
-            assert_eq!(err.code, "invalid_config", "{bad}");
-        }
     }
 
     #[test]
     fn apply_sets_supports_keep_last_epochs() {
-        let base = TrainConfig::for_arch("folo-n");
-        assert_eq!(base.keep_last_epochs, 0);
-        assert!(serde_json::to_value(&base).unwrap().get("keep_last_epochs").is_none());
-
-        let cfg = apply_sets(base, &["keep_last_epochs=5".into()]).unwrap();
-        assert_eq!(cfg.keep_last_epochs, 5);
-        cfg.validate().unwrap();
-
-        let max = apply_sets(cfg.clone(), &["keep_last_epochs=100".into()]).unwrap();
-        assert_eq!(max.keep_last_epochs, 100);
-        max.validate().unwrap();
-
-        let disabled = apply_sets(max, &["keep_last_epochs=0".into()]).unwrap();
-        assert_eq!(disabled.keep_last_epochs, 0);
-        assert!(serde_json::to_value(&disabled).unwrap().get("keep_last_epochs").is_none());
-
-        for bad in
-            ["keep_last_epochs=-1", "keep_last_epochs=1.5", "keep_last_epochs=nope", "keep_last_epochs=null"]
-        {
-            let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
-            assert_eq!(err.code, "invalid_config", "{bad}");
-        }
-
-        let over = apply_sets(TrainConfig::for_arch("folo-n"), &["keep_last_epochs=101".into()]).unwrap();
-        assert_eq!(over.validate().unwrap_err().code(), "invalid_config");
+        let (cfg, cleared) = check_skip_default_key(
+            || TrainConfig::for_arch("folo-n"),
+            "keep_last_epochs",
+            &["5", "100"],
+            "0",
+            &["101"],
+            &["-1", "1.5", "nope", "null"],
+        );
+        assert_eq!((cfg.keep_last_epochs, cleared.keep_last_epochs), (5, 0));
     }
 
     #[test]
     fn apply_sets_supports_repeat_factor_t() {
-        let base = TrainConfig::for_arch("folo-n");
-        assert_eq!(base.repeat_factor_t, 0.0);
-        assert!(serde_json::to_value(&base).unwrap().get("repeat_factor_t").is_none());
-
-        let cfg = apply_sets(base, &["repeat_factor_t=0.005".into()]).unwrap();
-        assert!((cfg.repeat_factor_t - 0.005).abs() < 1e-7);
-        cfg.validate().unwrap();
-
-        let one = apply_sets(cfg.clone(), &["repeat_factor_t=1.0".into()]).unwrap();
-        assert_eq!(one.repeat_factor_t, 1.0);
-        one.validate().unwrap();
-
-        let disabled = apply_sets(one, &["repeat_factor_t=0.0".into()]).unwrap();
-        assert_eq!(disabled.repeat_factor_t, 0.0);
-        assert!(serde_json::to_value(&disabled).unwrap().get("repeat_factor_t").is_none());
-
-        for bad in ["repeat_factor_t=-0.1", "repeat_factor_t=1.5"] {
-            let out = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap();
-            assert_eq!(out.validate().unwrap_err().code(), "invalid_config", "{bad}");
-        }
-        for bad in ["repeat_factor_t=NaN", "repeat_factor_t=nope", "repeat_factor_t=null"] {
-            let err = apply_sets(TrainConfig::for_arch("folo-n"), &[bad.into()]).unwrap_err();
-            assert_eq!(err.code, "invalid_config", "{bad}");
-        }
+        let (cfg, cleared) = check_skip_default_key(
+            || TrainConfig::for_arch("folo-n"),
+            "repeat_factor_t",
+            &["0.005", "1.0"],
+            "0.0",
+            &["-0.1", "1.5"],
+            &["NaN", "nope", "null"],
+        );
+        assert!((cfg.repeat_factor_t - 0.005).abs() < 1e-7 && cleared.repeat_factor_t == 0.0);
     }
 
     #[test]
@@ -436,39 +438,16 @@ mod tests {
             distill: Some(folo_vision::DistillConfig::new("t1.folo,t2.folo")),
             ..TrainConfig::for_arch("folo2-n")
         };
-        let base = with_teachers();
-        assert!(serde_json::to_value(&base).unwrap()["distill"].get("teacher_weights").is_none());
-
-        let cfg = apply_sets(base, &["distill.teacher_weights=[0.6,0.4]".into()]).unwrap();
-        let d = cfg.distill.as_ref().unwrap();
-        assert_eq!(d.teacher_weights.as_deref(), Some(&[0.6f32, 0.4][..]));
-        assert_eq!(
-            serde_json::to_value(&cfg).unwrap()["distill"]["teacher_weights"],
-            json!([0.6f32, 0.4f32])
+        let (cfg, cleared) = check_skip_default_key(
+            with_teachers,
+            "distill.teacher_weights",
+            &["[0.6,0.4]"],
+            "null",
+            &["[]", "[0.0,1.0]", "[-0.5,1.0]"],
+            &["nope", "0.5", r#"[0.6,"bad"]"#],
         );
-        cfg.validate().unwrap();
-
-        let cleared = apply_sets(cfg, &["distill.teacher_weights=null".into()]).unwrap();
+        assert_eq!(cfg.distill.as_ref().unwrap().teacher_weights.as_deref(), Some(&[0.6f32, 0.4][..]));
         assert_eq!(cleared.distill.as_ref().unwrap().teacher_weights, None);
-        assert!(serde_json::to_value(&cleared).unwrap()["distill"].get("teacher_weights").is_none());
-        cleared.validate().unwrap();
-
-        for bad in [
-            "distill.teacher_weights=[]",
-            "distill.teacher_weights=[0.0,1.0]",
-            "distill.teacher_weights=[-0.5,1.0]",
-        ] {
-            let out = apply_sets(with_teachers(), &[bad.into()]).unwrap();
-            assert_eq!(out.validate().unwrap_err().code(), "invalid_config", "{bad}");
-        }
-        for bad in [
-            "distill.teacher_weights=nope",
-            "distill.teacher_weights=0.5",
-            r#"distill.teacher_weights=[0.6,"bad"]"#,
-        ] {
-            let err = apply_sets(with_teachers(), &[bad.into()]).unwrap_err();
-            assert_eq!(err.code, "invalid_config", "{bad}");
-        }
         let no_distill =
             apply_sets(TrainConfig::for_arch("folo2-n"), &["distill.teacher_weights=[0.6,0.4]".into()])
                 .unwrap_err();

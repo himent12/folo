@@ -24,16 +24,47 @@ use super::{
     check_bound_f64, check_bound_u64, check_non_empty_path, check_unit_f32, invalid_config,
     open_world_dataset, parse_size, world_data_error,
 };
+use crate::world::rollout::merge_json;
 
 const VIDEO_EXTENSIONS: &[&str] =
     &["mp4", "mkv", "webm", "avi", "mov", "m4v", "flv", "ts", "mpg", "mpeg", "ogv"];
 
+fn check_out_dir(out: &Path, example: &str) -> Result<(), CliError> {
+    check_non_empty_path("--out directory", out)
+        .map_err(|e| e.hint(format!("pass a target folder path, e.g. `{example}`")))
+}
+
+fn split_counts(c: [usize; 3], with_total: bool) -> serde_json::Value {
+    let mut obj = json!({ "train": c[0], "val": c[1], "test": c[2] });
+    if with_total {
+        obj["total"] = json!(c[0] + c[1] + c[2]);
+    }
+    obj
+}
+
+fn prep_done(
+    src: &Path,
+    path: &Path,
+    manifest_path: &Path,
+    storage: &str,
+    manifest: &folo_data::world::WorldManifest,
+    secs: f64,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    merge_json(
+        json!({
+            "event": "done", "src": json::path(src), "path": json::path(path),
+            "manifest_path": json::path(manifest_path), "storage": storage, "codec": manifest.codec,
+            "resolution": manifest.resolution, "fps": manifest.fps, "seconds": secs,
+        }),
+        extra,
+    )
+}
+
 // ---- pack --------------------------------------------------------------------------------------------------------
 
 pub(super) fn pack(args: WorldPackArgs, out: Out) -> Result<(), CliError> {
-    check_non_empty_path("--out directory", &args.out).map_err(|e| {
-        e.hint("pass a target folder path, e.g. `folo world pack --data ./frames_ds --out ./packed_ds`")
-    })?;
+    check_out_dir(&args.out, "folo world pack --data ./frames_ds --out ./packed_ds")?;
     check_bound_u64("--jpeg-quality", u64::from(args.jpeg_quality), bounds::JPEG_QUALITY, "in 1..=100")?;
     if !args.data.exists() {
         return Err(not_found_err(
@@ -50,36 +81,24 @@ pub(super) fn pack(args: WorldPackArgs, out: Out) -> Result<(), CliError> {
         .map_err(|e| world_data_error(e, &args.out))?;
     let secs = t0.elapsed().as_secs_f64();
 
-    let manifest_path = args.out.join(WORLD_MANIFEST_FILE);
-    let shards_train = manifest.splits.train.len();
-    let shards_val = manifest.splits.val.len();
-    let shards_test = manifest.splits.test.len();
-    out.record(&json!({
-        "event": "done",
-        "src": json::path(&args.data),
-        "path": json::path(&args.out),
-        "manifest_path": json::path(&manifest_path),
-        "storage": "packed",
-        "codec": manifest.codec,
-        "resolution": manifest.resolution,
-        "fps": manifest.fps,
-        "action_space": manifest.action_space,
-        "shards": {
-            "train": shards_train,
-            "val": shards_val,
-            "test": shards_test,
-            "total": shards_train + shards_val + shards_test,
-        },
-        "seconds": secs,
-    }));
+    let shards = [manifest.splits.train.len(), manifest.splits.val.len(), manifest.splits.test.len()];
+    out.record(&prep_done(
+        &args.data,
+        &args.out,
+        &args.out.join(WORLD_MANIFEST_FILE),
+        "packed",
+        &manifest,
+        secs,
+        json!({ "action_space": manifest.action_space, "shards": split_counts(shards, true) }),
+    ));
     out.human(format!(
         "packed {} -> {} ({:?}, {} train / {} val / {} test shards) in {secs:.2}s",
         json::path(&args.data),
         json::path(&args.out),
         manifest.codec,
-        shards_train,
-        shards_val,
-        shards_test,
+        shards[0],
+        shards[1],
+        shards[2],
     ));
     Ok(())
 }
@@ -87,9 +106,7 @@ pub(super) fn pack(args: WorldPackArgs, out: Out) -> Result<(), CliError> {
 // ---- split -------------------------------------------------------------------------------------------------------
 
 pub(super) fn split(args: WorldSplitArgs, out: Out) -> Result<(), CliError> {
-    check_non_empty_path("--out directory", &args.out).map_err(|e| {
-        e.hint("pass a target folder path, e.g. `folo world split --data ./ds --out ./ds_split`")
-    })?;
+    check_out_dir(&args.out, "folo world split --data ./ds --out ./ds_split")?;
     check_unit_f32("--val-fraction", args.val_fraction)?;
     check_unit_f32("--test-fraction", args.test_fraction)?;
     if args.val_fraction + args.test_fraction > 1.0 + 1e-5 {
@@ -120,36 +137,23 @@ pub(super) fn split(args: WorldSplitArgs, out: Out) -> Result<(), CliError> {
         .map_err(|e| world_data_error(e, &args.out))?;
     let secs = t0.elapsed().as_secs_f64();
 
-    let manifest_path = args.out.join(WORLD_MANIFEST_FILE);
-    let ep_train = indices.train.len();
-    let ep_val = indices.val.len();
-    let ep_test = indices.test.len();
-    out.record(&json!({
-        "event": "done",
-        "src": json::path(&args.data),
-        "path": json::path(&args.out),
-        "manifest_path": json::path(&manifest_path),
-        "storage": "packed",
-        "codec": manifest.codec,
-        "resolution": manifest.resolution,
-        "fps": manifest.fps,
-        "seed": args.seed,
-        "episodes": {
-            "train": ep_train,
-            "val": ep_val,
-            "test": ep_test,
-            "total": total_episodes,
-        },
-        "shards": {
-            "train": manifest.splits.train.len(),
-            "val": manifest.splits.val.len(),
-            "test": manifest.splits.test.len(),
-        },
-        "seconds": secs,
-    }));
+    let eps = [indices.train.len(), indices.val.len(), indices.test.len()];
+    let shards = [manifest.splits.train.len(), manifest.splits.val.len(), manifest.splits.test.len()];
+    out.record(&prep_done(
+        &args.data,
+        &args.out,
+        &args.out.join(WORLD_MANIFEST_FILE),
+        "packed",
+        &manifest,
+        secs,
+        json!({ "seed": args.seed, "episodes": split_counts(eps, true), "shards": split_counts(shards, false) }),
+    ));
     out.human(format!(
-        "split {} ({total_episodes} episodes -> {ep_train} train / {ep_val} val / {ep_test} test) into {} in {secs:.2}s",
+        "split {} ({total_episodes} episodes -> {} train / {} val / {} test) into {} in {secs:.2}s",
         json::path(&args.data),
+        eps[0],
+        eps[1],
+        eps[2],
         json::path(&args.out),
     ));
     Ok(())
@@ -175,8 +179,7 @@ impl ResolvedImportMode {
 }
 
 pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
-    check_non_empty_path("--out directory", &args.out)
-        .map_err(|e| e.hint("pass a target folder path, e.g. `folo world import --src ./rec --out ./ds`"))?;
+    check_out_dir(&args.out, "folo world import --src ./rec --out ./ds")?;
     check_bound_f64("--fps", f64::from(args.fps), bounds::POSITIVE_FLOAT, "and > 0")?;
     check_unit_f32("--val-fraction", args.val_fraction)?;
     if let Some(len) = args.episode_len {
@@ -294,40 +297,20 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
     };
     let ep_total: usize = report.episodes.iter().sum();
     let fr_total: usize = report.frames.iter().sum();
-    let tr_total: usize = report.transitions.iter().sum();
-
-    out.record(&json!({
-        "event": "done",
-        "mode": reported_mode.as_str(),
-        "src": json::path(&args.src),
-        "path": json::path(&report.root),
-        "manifest_path": json::path(&report.manifest_path),
-        "storage": storage_str,
-        "codec": report.manifest.codec,
-        "resolution": report.manifest.resolution,
-        "fps": report.manifest.fps,
-        "action_space": report.manifest.action_space,
-        "episodes": {
-            "train": report.episodes[0],
-            "val": report.episodes[1],
-            "test": report.episodes[2],
-            "total": ep_total,
-        },
-        "frames": {
-            "train": report.frames[0],
-            "val": report.frames[1],
-            "test": report.frames[2],
-            "total": fr_total,
-        },
-        "transitions": {
-            "train": report.transitions[0],
-            "val": report.transitions[1],
-            "test": report.transitions[2],
-            "total": tr_total,
-        },
-        "inferred_flip_action_map": report.inferred_flip_action_map,
-        "seconds": secs,
-    }));
+    out.record(&prep_done(
+        &args.src,
+        &report.root,
+        &report.manifest_path,
+        storage_str,
+        &report.manifest,
+        secs,
+        json!({
+            "mode": reported_mode.as_str(), "action_space": report.manifest.action_space,
+            "episodes": split_counts(report.episodes, true), "frames": split_counts(report.frames, true),
+            "transitions": split_counts(report.transitions, true),
+            "inferred_flip_action_map": report.inferred_flip_action_map,
+        }),
+    ));
     out.human(format!(
         "imported {ep_total} episode(s) ({} train / {} val / {} test, {fr_total} frames, {storage_str}, {:?}) from {} into {} in {secs:.2}s",
         report.episodes[0],

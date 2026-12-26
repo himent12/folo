@@ -14,18 +14,21 @@ use folo_vision::nms::NmsConfig;
 use folo_world::{PlannerConfig, SampleConfig, WorldActionConfig};
 use serde_json::{Value, json};
 
-use crate::cli::{OmniPlanArgs, OmniStrategyArg, bounds};
+use crate::cli::{OmniPlanArgs, OmniStrategyArg};
 use crate::output::{CliError, Out};
 use crate::world::plan::{SharedWorldModel, build_planner_config_common};
-use crate::world::rollout::fit_frame;
+use crate::world::rollout::{
+    check_discount_and_penalty, check_opt_paths, check_pos_all, check_pos_opt, check_unit_all, fit_frame,
+    push_context_window,
+};
 use crate::world::{
-    check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32, describe_action_space, device_label,
-    invalid_config, probe_env_action_space, resolve_world_device, solver_name, validate_env_name,
+    check_non_neg_f32, describe_action_space, device_label, invalid_config, probe_env_action_space,
+    solver_name, validate_env_name,
 };
 
 use super::{
-    LoadedOmniModel, check_omni_action_space_compat, describe_action, load_omni_model, load_omni_policy,
-    load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
+    check_omni_action_space_compat, describe_action, load_omni_model, load_omni_policy, load_rgb_image,
+    model_size_u32, omni_error, request_tc_and_device, resolve_omni_action_space, with_omni_model,
 };
 
 #[derive(Debug, Clone)]
@@ -51,17 +54,27 @@ enum OmniPlanEnv<M: OmniModel + 'static> {
 
 pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     validate_plan_args(&args)?;
-
     let env_name = args.env.as_deref().map(validate_env_name).transpose()?;
-    if args.tensor_cores {
-        folo_gpu::context::request_tensor_cores();
-    }
-    let device = resolve_world_device("omni plan", &args.device)?;
+    let device = request_tc_and_device("omni plan", args.tensor_cores, &args.device)?;
     let (loaded, meta) = load_omni_model(&args.model, args.vae.as_deref(), device, "omni plan")?;
-    match loaded {
-        LoadedOmniModel::Pixel(model) => plan_with_model(model, meta, args, env_name, device, out),
-        LoadedOmniModel::Latent(model) => plan_with_model(model, meta, args, env_name, device, out),
+    with_omni_model!(loaded, |model| plan_with_model(model, meta, args, env_name, device, out))
+}
+
+fn check_policy_space(
+    policy_path: &std::path::Path,
+    policy_space: &ActionSpace,
+    expected: &ActionSpace,
+    label: &str,
+) -> Result<(), CliError> {
+    if policy_space != expected {
+        return Err(invalid_config(format!(
+            "policy {} action space ({}) does not match {label} action space ({})",
+            json::path(policy_path),
+            describe_action_space(policy_space),
+            describe_action_space(expected),
+        )));
     }
+    Ok(())
 }
 
 fn plan_with_model<M: OmniModel + 'static>(
@@ -89,27 +102,18 @@ fn plan_with_model<M: OmniModel + 'static>(
             meta.model.action.is_continuous(),
         )?;
         check_omni_action_space_compat(&meta, &space, &format!("environment `{env_id}`"))?;
-        if let Some((policy_path, (_, ref ac_meta))) = loaded_policy
-            && ac_meta.action_space != space
-        {
-            return Err(invalid_config(format!(
-                "policy {} action space ({}) does not match environment `{env_id}` action space ({})",
-                json::path(policy_path),
-                describe_action_space(&ac_meta.action_space),
-                describe_action_space(&space),
-            )));
+        if let Some((policy_path, (_, ref ac_meta))) = loaded_policy {
+            check_policy_space(
+                policy_path,
+                &ac_meta.action_space,
+                &space,
+                &format!("environment `{env_id}`"),
+            )?;
         }
         (space, "env")
     } else if let Some((policy_path, (_, ref ac_meta))) = loaded_policy {
         if let Some(ref model_space) = meta.action_space {
-            if ac_meta.action_space != *model_space {
-                return Err(invalid_config(format!(
-                    "policy {} action space ({}) does not match model action space ({})",
-                    json::path(policy_path),
-                    describe_action_space(&ac_meta.action_space),
-                    describe_action_space(model_space),
-                )));
-            }
+            check_policy_space(policy_path, &ac_meta.action_space, model_space, "model")?;
             (model_space.clone(), "image")
         } else {
             let policy_act_cfg = WorldActionConfig::from_action_space(&ac_meta.action_space)
@@ -205,14 +209,14 @@ fn plan_with_model<M: OmniModel + 'static>(
                 let st = env.step(&res.best_action);
                 let env_reward = f64::from(st.reward);
                 total_return += env_reward;
-                ctx_frames.push(fit_frame(st.frame, *target_size));
-                ctx_actions.push(res.best_action.clone());
-                while ctx_frames.len() > *ctx_len {
-                    ctx_frames.remove(0);
-                }
-                while ctx_actions.len() > ctx_frames.len().saturating_sub(1) {
-                    ctx_actions.remove(0);
-                }
+                push_context_window(
+                    ctx_frames,
+                    ctx_actions,
+                    st.frame,
+                    res.best_action.clone(),
+                    *ctx_len,
+                    *target_size,
+                );
                 ("env_reward", json!(env_reward), st.done.is_done(), format!("  env_rew={env_reward:+.3}"))
             }
             OmniPlanEnv::Image { engine } => {
@@ -302,47 +306,22 @@ fn plan_with_model<M: OmniModel + 'static>(
 }
 
 fn validate_plan_args(args: &OmniPlanArgs) -> Result<(), CliError> {
-    if let Some(ref vae) = args.vae {
-        check_non_empty_path("--vae", vae)?;
-    }
-    if let Some(ref policy) = args.policy {
-        check_non_empty_path("--policy", policy)?;
-    }
-    check_pos("--horizon", args.horizon as u64)?;
-    check_pos("--steps", args.steps as u64)?;
-    for (flag, opt) in [
+    check_opt_paths(&[("--vae", args.vae.as_deref()), ("--policy", args.policy.as_deref())])?;
+    check_pos_all(&[("--horizon", args.horizon), ("--steps", args.steps)])?;
+    check_pos_opt(&[
         ("--samples", args.samples),
         ("--beam-width", args.beam_width),
         ("--iterations", args.iterations),
         ("--elites", args.elites),
         ("--denoise-steps", args.denoise_steps),
-    ] {
-        if let Some(v) = opt {
-            check_pos(flag, v as u64)?;
-        }
-    }
-    if !bounds::WORLD_DISCOUNT.contains_f64(args.discount)
-        || (args.discount as f32) <= 0.0
-        || (args.discount as f32) > 1.0
-    {
-        return Err(invalid_config(format!(
-            "--discount must be finite and in (0, 1], got {}",
-            args.discount
-        )));
-    }
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(args.terminal_penalty)
-        || !(args.terminal_penalty as f32).is_finite()
-    {
-        return Err(invalid_config(format!(
-            "--terminal-penalty must be finite and >= 0, got {}",
-            args.terminal_penalty
-        )));
-    }
-    check_unit_f32("--policy-prior-fraction", args.policy_prior_fraction)?;
+    ])?;
+    check_discount_and_penalty(args.discount, args.terminal_penalty)?;
     check_non_neg_f32("--policy-prior-weight", args.policy_prior_weight)?;
-    check_unit_f32("--conf", args.conf)?;
-    check_unit_f32("--iou", args.iou)?;
-    Ok(())
+    check_unit_all(&[
+        ("--policy-prior-fraction", args.policy_prior_fraction),
+        ("--conf", args.conf),
+        ("--iou", args.iou),
+    ])
 }
 
 fn build_planner_config(
@@ -399,32 +378,40 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
         }
         let parts: Vec<&str> = trimmed.split(':').map(str::trim).collect();
         let kind = parts[0].to_ascii_lowercase().replace('_', "-");
+        let opt_w = |rest: &[&str], label: &str, expected: &str| -> Result<f32, CliError> {
+            match rest {
+                [] => Ok(1.0),
+                [w] => parse_finite_f32(w, raw, label),
+                _ => Err(bad_objective(raw, expected)),
+            }
+        };
         let obj = match kind.as_str() {
             "neural-reward" => OmniPlanObjective::NeuralReward {
-                weight: match parts.as_slice() {
-                    [_] => 1.0f32,
-                    [_, w] => parse_finite_f32(w, raw, "weight")?,
-                    _ => return Err(bad_objective(raw, "expected `neural-reward[:weight]`")),
-                },
+                weight: opt_w(&parts[1..], "weight", "expected `neural-reward[:weight]`")?,
             },
             "approach" => {
-                let (actor, target, weight) = match parts.as_slice() {
-                    [_, a, t] => (*a, *t, 1.0f32),
-                    [_, a, t, w] => (*a, *t, parse_finite_f32(w, raw, "weight")?),
-                    _ => return Err(bad_objective(raw, "expected `approach:<actor>:<target>[:weight]`")),
+                let [_, a, t, rest @ ..] = parts.as_slice() else {
+                    return Err(bad_objective(raw, "expected `approach:<actor>:<target>[:weight]`"));
                 };
-                OmniPlanObjective::Approach { actor_class: actor.into(), target_class: target.into(), weight }
+                let weight = opt_w(rest, "weight", "expected `approach:<actor>:<target>[:weight]`")?;
+                OmniPlanObjective::Approach { actor_class: (*a).into(), target_class: (*t).into(), weight }
             }
             "avoid" => {
-                let (actor, hazard, min_dist_norm, penalty) = match parts.as_slice() {
-                    [_, a, h] => (*a, *h, 0.25f32, 1.0f32),
-                    [_, a, h, w] => (*a, *h, 0.25f32, parse_finite_f32(w, raw, "weight")?),
-                    [_, a, h, d, p] => {
+                let [_, a, h, rest @ ..] = parts.as_slice() else {
+                    return Err(bad_objective(
+                        raw,
+                        "expected `avoid:<actor>:<hazard>[:weight]` or `avoid:<actor>:<hazard>:<min_dist>:<penalty>`",
+                    ));
+                };
+                let (min_dist_norm, penalty) = match rest {
+                    [] => (0.25, 1.0),
+                    [w] => (0.25, parse_finite_f32(w, raw, "weight")?),
+                    [d, p] => {
                         let dist = parse_finite_f32(d, raw, "min_dist_norm")?;
                         if dist <= 0.0 || dist > 1.5 {
                             return Err(bad_objective(raw, "avoid min_dist_norm must be in (0, 1.5]"));
                         }
-                        (*a, *h, dist, parse_finite_f32(p, raw, "penalty")?)
+                        (dist, parse_finite_f32(p, raw, "penalty")?)
                     }
                     _ => {
                         return Err(bad_objective(
@@ -434,55 +421,46 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                     }
                 };
                 OmniPlanObjective::Avoid {
-                    actor_class: actor.into(),
-                    hazard_class: hazard.into(),
+                    actor_class: (*a).into(),
+                    hazard_class: (*h).into(),
                     min_dist_norm,
                     penalty,
                 }
             }
             "align-axis" | "align-x" | "align-y" => {
-                let (actor, target, axis, weight) = if kind == "align-axis" {
-                    match parts.as_slice() {
-                        [_, a, t, ax] => (*a, *t, parse_axis(ax, raw)?, 1.0f32),
-                        [_, a, t, ax, w] => {
-                            (*a, *t, parse_axis(ax, raw)?, parse_finite_f32(w, raw, "weight")?)
-                        }
-                        _ => {
-                            return Err(bad_objective(
-                                raw,
-                                "expected `align-axis:<actor>:<target>:<x|y>[:weight]`",
-                            ));
-                        }
-                    }
+                let (a, t, axis, rest, expected) = if kind == "align-axis" {
+                    let [_, a, t, ax, rest @ ..] = parts.as_slice() else {
+                        return Err(bad_objective(
+                            raw,
+                            "expected `align-axis:<actor>:<target>:<x|y>[:weight]`",
+                        ));
+                    };
+                    (
+                        *a,
+                        *t,
+                        parse_axis(ax, raw)?,
+                        rest,
+                        "expected `align-axis:<actor>:<target>:<x|y>[:weight]`",
+                    )
                 } else {
+                    let [_, a, t, rest @ ..] = parts.as_slice() else {
+                        return Err(bad_objective(raw, "expected `align-x:<actor>:<target>[:weight]`"));
+                    };
                     let axis = if kind == "align-x" { OmniAxis::X } else { OmniAxis::Y };
-                    match parts.as_slice() {
-                        [_, a, t] => (*a, *t, axis, 1.0f32),
-                        [_, a, t, w] => (*a, *t, axis, parse_finite_f32(w, raw, "weight")?),
-                        _ => return Err(bad_objective(raw, "expected `align-x:<actor>:<target>[:weight]`")),
-                    }
+                    (*a, *t, axis, rest, "expected `align-x:<actor>:<target>[:weight]`")
                 };
-                OmniPlanObjective::AlignAxis {
-                    actor_class: actor.into(),
-                    target_class: target.into(),
-                    axis,
-                    weight,
-                }
+                let weight = opt_w(rest, "weight", expected)?;
+                OmniPlanObjective::AlignAxis { actor_class: a.into(), target_class: t.into(), axis, weight }
             }
             "keep-visible" => {
-                let (class_name, bonus) = match parts.as_slice() {
-                    [_, c] => (*c, 1.0f32),
-                    [_, c, b] => (*c, parse_finite_f32(b, raw, "bonus")?),
-                    _ => return Err(bad_objective(raw, "expected `keep-visible:<class>[:bonus]`")),
+                let [_, c, rest @ ..] = parts.as_slice() else {
+                    return Err(bad_objective(raw, "expected `keep-visible:<class>[:bonus]`"));
                 };
-                OmniPlanObjective::KeepVisible { class_name: class_name.into(), bonus }
+                let bonus = opt_w(rest, "bonus", "expected `keep-visible:<class>[:bonus]`")?;
+                OmniPlanObjective::KeepVisible { class_name: (*c).into(), bonus }
             }
             "survive" => {
-                let weight = match parts.as_slice() {
-                    [_] => 1.0f32,
-                    [_, w] => parse_finite_f32(w, raw, "weight")?,
-                    _ => return Err(bad_objective(raw, "expected `survive[:weight]`")),
-                };
+                let weight = opt_w(&parts[1..], "weight", "expected `survive[:weight]`")?;
                 if weight < 0.0 {
                     return Err(bad_objective(raw, "survive weight must be >= 0"));
                 }

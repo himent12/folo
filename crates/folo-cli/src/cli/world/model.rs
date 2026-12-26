@@ -4,9 +4,7 @@ use std::path::PathBuf;
 
 use super::super::SplitArg;
 use super::super::bounds::define_args;
-use super::{
-    ForecastNoiseArg, WorldOptimizerArg, WorldPlannerArg, WorldPolicyArg, WorldScaleArg, WorldSolverArg,
-};
+use super::{WorldOptimizerArg, WorldPlannerArg, WorldPolicyArg, WorldScaleArg, WorldSolverArg};
 
 define_args! {
     /// `folo world train`.
@@ -145,9 +143,7 @@ define_args! {
         /// With `--data`: dataset split to evaluate (`val`, `train`, or `test`) [default: val].
         #[arg(long, value_enum, requires = "data", conflicts_with = "env")]
         pub split: Option<SplitArg>,
-        /// Built-in environment name to evaluate on (run `folo world envs` to list all available environments).
-        #[arg(long, value_name = "ENV")]
-        pub env: Option<String>,
+        @opt_env("Built-in environment name to evaluate on (run `folo world envs` to list all available environments)."),
         /// Autoregressive rollout horizon in steps [>= 1].
         #[arg(long, default_value_t = 8)]
         pub horizon: usize,
@@ -157,20 +153,10 @@ define_args! {
         /// Number of episodes/windows evaluated in parallel via `BatchedRolloutEngine` [>= 1] (`1` uses single-stream `RolloutEngine`).
         #[arg(long, value_name = "N", default_value_t = folo_world::DEFAULT_EVAL_BATCH_SIZE)]
         pub eval_batch_size: usize,
-        /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
-        #[arg(long, conflicts_with = "vae")]
-        pub color_feedback: bool,
-        /// Correct RGB forecasts from local motion and texture in up to two prior frames (pixel models only).
-        #[arg(long, conflicts_with_all = ["color_feedback", "vae"])]
-        pub motion_feedback: bool,
-        /// Flow initialization. Antithetic uses two solves per step for a single averaged forecast.
-        #[arg(long, value_enum, default_value = "gaussian")]
-        pub forecast_noise: ForecastNoiseArg,
+        @forecast_feedback,
         @world_ode_full,
         @device,
-        /// Deterministic evaluation seed.
-        #[arg(long, default_value_t = 42)]
-        pub seed: u64,
+        @seed_u64(42, "Deterministic evaluation seed."),
     }
 }
 
@@ -189,13 +175,9 @@ define_args! {
         #[arg(long, default_value_t = 4)]
         pub episodes: u32,
         @world_ode,
-        /// Classifier-free guidance scale [>= 0] (`1.0` disables CFG).
-        #[arg(long, default_value_t = 1.0)]
-        pub cfg: f32,
+        @cfg_f32,
         @device,
-        /// Deterministic benchmark seed.
-        #[arg(long, default_value_t = 42)]
-        pub seed: u64,
+        @seed_u64(42, "Deterministic benchmark seed."),
     }
 }
 
@@ -205,9 +187,7 @@ define_args! {
     pub struct WorldRolloutArgs {
         @world_model,
         @world_vae,
-        /// Built-in environment name to seed the context window and ground truth (run `folo world envs` to list all available environments).
-        #[arg(long, value_name = "ENV")]
-        pub env: Option<String>,
+        @opt_env("Built-in environment name to seed the context window and ground truth (run `folo world envs` to list all available environments)."),
         /// World dataset folder or `world.yaml` path to seed the context window and ground truth.
         #[arg(long, value_name = "DIR")]
         pub data: Option<PathBuf>,
@@ -230,20 +210,10 @@ define_args! {
         /// Optional PNG path to write a horizontal rollout filmstrip (ground-truth top row + predicted bottom row when GT is available).
         #[arg(long, value_name = "PATH")]
         pub out: Option<PathBuf>,
-        /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
-        #[arg(long, conflicts_with = "vae")]
-        pub color_feedback: bool,
-        /// Correct RGB forecasts from local motion and texture in up to two prior frames (pixel models only).
-        #[arg(long, conflicts_with_all = ["color_feedback", "vae"])]
-        pub motion_feedback: bool,
-        /// Flow initialization. Antithetic uses two solves per step for a single averaged forecast.
-        #[arg(long, value_enum, default_value = "gaussian")]
-        pub forecast_noise: ForecastNoiseArg,
+        @forecast_feedback,
         @world_ode_full,
         @device,
-        /// Deterministic rollout seed.
-        #[arg(long, default_value_t = 0)]
-        pub seed: u64,
+        @seed_u64(0, "Deterministic rollout seed."),
     }
 }
 
@@ -302,8 +272,6 @@ define_args! {
         #[arg(long, default_value_t = 1.0)]
         pub cfg: f64,
         @device,
-        /// Deterministic master RNG seed.
-        #[arg(long, default_value_t = 0)]
-        pub seed: u64,
+        @seed_u64(0, "Deterministic master RNG seed."),
     }
 }

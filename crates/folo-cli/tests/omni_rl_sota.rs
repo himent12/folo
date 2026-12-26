@@ -8,8 +8,9 @@ mod common;
 use std::path::Path;
 
 use common::{
-    assert_match, cmd_err, cmd_lines, cmd_ok, invalid_config, omni_train, rl_resume, rl_train, s,
-    save_tiny_omni, save_tiny_policy, save_tiny_vae, synth_arena, varr, write_rgb,
+    assert_invalid_configs, assert_match, cmd_err, cmd_lines, cmd_ok, events_of, first_event, invalid_config,
+    omni_resume, omni_train, rl_resume, rl_train, s, save_tiny_omni, save_tiny_policy, save_tiny_vae,
+    synth_arena, varr, write_rgb,
 };
 use folo_data::ImageFormat;
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
@@ -89,12 +90,13 @@ fn omni_rl_train_and_policy_guided_plan() {
     let (bad1_p, bad2_p) = (dir.join("bad.folo"), dir.join("bad2.folo"));
     invalid_config(&latent_rl(&model, &vae_path, &ds, &bad1_p), "--iterations 1 --device cpu");
     invalid_config(&rl_train(&model, &ds, &bad2_p), "--objective survive:1.0 --iterations 1 --device cpu");
-    for flags in [
-        "--policy-prior-fraction 1.5 --horizon 1 --device cpu",
-        "--policy-prior-weight -0.1 --horizon 1 --device cpu",
-    ] {
-        invalid_config(&["omni", "plan", "--model", s(&model), "--env", "arena"], flags);
-    }
+    assert_invalid_configs(
+        &["omni", "plan", "--model", s(&model), "--env", "arena"],
+        &[
+            "--policy-prior-fraction 1.5 --horizon 1 --device cpu",
+            "--policy-prior-weight -0.1 --horizon 1 --device cpu",
+        ],
+    );
 }
 
 #[test]
@@ -110,7 +112,7 @@ fn omni_train_sota_best_metric_freeze_and_aux_vision() {
         &aux_train(&ds, &aux_yolo, None, &run_dir),
         "--scale tiny-test --mode joint --device cpu --epochs 1 --batch 4 --context 2 --sota --motion-flow-weight 1.5 --jepa-cosine-weight 0.4 --context-corrupt-prob 0.2 --freeze-encoder-epochs 1 --encoder-lr-scale 0.5 --dynamics-lr-scale 1.2 --best-metric joint-composite --aux-vision-every 1 --aux-vision-weight 0.5 --val-every 1 --seed 9",
     );
-    let ep_ev = lines.iter().find(|v| v["event"] == "epoch").unwrap();
+    let ep_ev = first_event(&lines, "epoch");
     assert!(ep_ev["val_psnr_1step"].is_number() && ep_ev["val_map50"].is_number());
     let done = lines.last().unwrap();
     assert_match(
@@ -149,10 +151,7 @@ fn omni_train_and_rl_train_latent_with_vae() {
     assert!(last_ckpt.is_file() && best_weights.is_file());
 
     // Resuming latent checkpoint requires --vae.
-    invalid_config(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_dir), "--resume", s(&last_ckpt)],
-        "--device cpu --steps 1",
-    );
+    invalid_config(&omni_resume(&ds, &run_dir, &last_ckpt), "--device cpu --steps 1");
     latent_train.extend(["--resume", s(&last_ckpt)]);
     let resumed = cmd_ok(&latent_train, "--device cpu --steps 1");
     assert_match(&resumed, json!({"event": "done", "latent_space": true, "steps_completed": 2}));
@@ -211,7 +210,7 @@ fn omni_detect_no_anticipate_and_conflict_error() {
 
     let base = ["omni", "detect", "--model", s(&model), "--frames", s(&frames_dir)];
     let lines = cmd_lines(&base, "--no-anticipate --conf 0.001 --device cpu");
-    let fe: Vec<_> = lines.iter().filter(|v| v["event"] == "frame").collect();
+    let fe = events_of(&lines, "frame");
     assert_eq!(fe.len(), 2);
     assert!(fe.iter().all(|f| varr(&f["anticipated_detections"]).is_empty()));
     assert_match(
@@ -370,10 +369,7 @@ fn omni_train_world_self_supervised_aux_vision_and_bidirectional_resume() {
 
     // Omitting --aux-vision on resume fails before creating --output.
     let clean_out = dir.join("never_claimed_out");
-    invalid_config(
-        &["omni", "train", "--dataset", s(&unboxed_ds), "--resume", s(&aux_ckpt), "--output", s(&clean_out)],
-        "--device cpu --steps 1",
-    );
+    invalid_config(&omni_resume(&unboxed_ds, &clean_out, &aux_ckpt), "--device cpu --steps 1");
     assert!(!clean_out.exists());
 
     // Re-passing --aux-vision succeeds and preserves sota: true.

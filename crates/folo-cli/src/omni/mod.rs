@@ -79,6 +79,29 @@ pub(super) enum LoadedOmniModel {
     Latent(LatentOmniModel),
 }
 
+/// Dispatch an expression generically over either pixel- or latent-space [`LoadedOmniModel`].
+macro_rules! with_omni_model {
+    ($loaded:expr, |$m:ident| $body:expr) => {
+        match $loaded {
+            crate::omni::LoadedOmniModel::Pixel($m) => $body,
+            crate::omni::LoadedOmniModel::Latent($m) => $body,
+        }
+    };
+}
+pub(super) use with_omni_model;
+
+pub(super) fn request_tc_and_device(cmd: &str, tensor_cores: bool, dev: &str) -> Result<Device, CliError> {
+    if tensor_cores {
+        folo_gpu::context::request_tensor_cores();
+    }
+    crate::world::resolve_world_device(cmd, dev)
+}
+
+pub(super) fn entry_name_for(path: &Path, meta: &OmniWeightsMeta) -> String {
+    path.file_stem()
+        .map_or_else(|| meta.model.scale.as_str().to_string(), |s| s.to_string_lossy().into_owned())
+}
+
 /// Validate that `--vae` presence matches whether the checkpoint operates in latent space
 /// (`latent_space` / `latent_downsample > 1`).
 pub(super) fn check_omni_vae_presence(

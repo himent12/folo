@@ -183,44 +183,10 @@ fn start(
     let suffix = arch.strip_prefix("folo-").unwrap_or(&arch);
     let name = explicit_name.unwrap_or_else(|| format!("{ds_name}-{suffix}"));
     let mut base = config_of(args, name.clone(), absolute(data_arg), arch, weights_head);
-    let mut teacher_count = None;
-    if let Some(t) = &args.teacher {
-        let (teacher, count) = resolve_teacher_setting_with_count(t)?;
-        teacher_count = Some(count);
-        base.distill = Some(folo_vision::DistillConfig::new(teacher));
-    }
-    if let Some(v) = &args.vfm_dir {
-        let resolved = resolve_vfm_dir_setting(v)?;
-        base.distill = Some(match base.distill.take() {
-            Some(mut d) => {
-                d.vfm_dir = Some(resolved);
-                if d.vfm_gain == 0.0 && d.vfm_p4_gain == 0.0 {
-                    d.vfm_gain = folo_vision::loss::DEFAULT_VFM_GAIN;
-                }
-                d
-            }
-            None => folo_vision::DistillConfig::new_vfm(resolved, folo_vision::loss::DEFAULT_VFM_GAIN),
-        });
-    }
+    let teacher_count = apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref())?;
     let prev_teacher = base.distill.as_ref().map(|d| d.teacher.clone());
     let mut cfg = apply_sets(base, &args.set)?;
-    if let Some(d) = cfg.distill.as_mut() {
-        if d.has_teacher() && prev_teacher.as_deref() != Some(d.teacher.as_str()) {
-            let (teacher, count) = resolve_teacher_setting_with_count(&d.teacher)?;
-            d.teacher = teacher;
-            teacher_count = Some(count);
-        }
-        if let Some(raw_vfm) = d.vfm_dir.clone()
-            && !raw_vfm.trim().is_empty()
-        {
-            d.vfm_dir = Some(resolve_vfm_dir_setting(&raw_vfm)?);
-        }
-        if d.has_teacher()
-            && let Some(count) = teacher_count
-        {
-            d.normalized_teacher_weights(count).map_err(|e| engine_error("train", e))?;
-        }
-    }
+    finalize_distill_after_sets(&mut cfg, prev_teacher.as_deref(), teacher_count, false)?;
     if let Some(target) = args.auto_batch_target {
         check_auto_batch_target(target)?;
         if !cfg.auto_batch {
@@ -252,6 +218,67 @@ fn start(
             Err(engine_error("train", e))
         }
     }
+}
+
+/// Applies CLI `--teacher` and `--vfm-dir` flags onto `base.distill`, returning any resolved teacher count.
+pub(super) fn apply_distill_cli_flags(
+    base: &mut folo_vision::TrainConfig,
+    teacher: Option<&str>,
+    vfm_dir: Option<&str>,
+) -> Result<Option<usize>, CliError> {
+    let mut teacher_count = None;
+    if let Some(t) = teacher {
+        let (resolved, count) = resolve_teacher_setting_with_count(t)?;
+        teacher_count = Some(count);
+        base.distill = Some(match base.distill.take() {
+            Some(d) => folo_vision::DistillConfig { teacher: resolved, ..d },
+            None => folo_vision::DistillConfig::new(resolved),
+        });
+    }
+    if let Some(v) = vfm_dir {
+        let resolved = resolve_vfm_dir_setting(v)?;
+        base.distill = Some(match base.distill.take() {
+            Some(mut d) => {
+                d.vfm_dir = Some(resolved);
+                if d.vfm_gain == 0.0 && d.vfm_p4_gain == 0.0 {
+                    d.vfm_gain = folo_vision::loss::DEFAULT_VFM_GAIN;
+                }
+                d
+            }
+            None => folo_vision::DistillConfig::new_vfm(resolved, folo_vision::loss::DEFAULT_VFM_GAIN),
+        });
+    }
+    Ok(teacher_count)
+}
+
+/// Re-resolves teacher/VFM paths changed via `--set distill.*` and validates teacher weights.
+pub(super) fn finalize_distill_after_sets(
+    cfg: &mut folo_vision::TrainConfig,
+    prev_teacher: Option<&str>,
+    mut teacher_count: Option<usize>,
+    validate_distill: bool,
+) -> Result<(), CliError> {
+    if let Some(d) = cfg.distill.as_mut() {
+        if d.has_teacher() && prev_teacher != Some(d.teacher.as_str()) {
+            let (teacher, count) = resolve_teacher_setting_with_count(&d.teacher)?;
+            d.teacher = teacher;
+            teacher_count = Some(count);
+        }
+        if let Some(raw_vfm) = d.vfm_dir.clone()
+            && !raw_vfm.trim().is_empty()
+        {
+            d.vfm_dir = Some(resolve_vfm_dir_setting(&raw_vfm)?);
+        }
+        if validate_distill {
+            d.validate().map_err(invalid_config)?;
+        }
+        if d.has_teacher()
+            && let Some(count) = teacher_count
+        {
+            d.normalized_teacher_weights(count).map_err(|e| engine_error("train", e))?;
+        }
+    }
+    Ok(())
 }
 
 /// `p` made absolute (so a resume from another folder finds the dataset).

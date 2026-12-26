@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
 
+use super::bounds::{define_args, impl_enum_map};
+
 const TTA_ARGS: [&str; 3] = ["tta", "tta_scales", "no_tta_hflip"];
 const TILE_ARGS: [&str; 5] = ["tile", "tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"];
 const VIEW_ARGS: [&str; 5] =
@@ -80,6 +82,9 @@ pub enum SplitArg {
     Test,
 }
 impl_enum_from!(SplitArg => folo_data::Split { Train, Val, Test });
+impl_enum_map!(SplitArg, "Canonical lowercase split name.", as_str -> &'static str {
+    Train => "train", Val => "val", Test => "test",
+});
 
 /// Precision of `val` and `predict`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -102,6 +107,9 @@ pub enum QuantMethodArg {
     /// The range of least expected squared error (rounding inside, clipping outside).
     Mse,
 }
+impl_enum_map!(QuantMethodArg, "Canonical lowercase CLI name.", as_str -> &'static str {
+    Percentile => "percentile", Minmax => "minmax", Mse => "mse",
+});
 
 /// Selective-`f32` layer-skip policy for `folo quantize` (docs/MODEL.md §9.6).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -115,6 +123,9 @@ pub enum F32PolicyArg {
     /// Quantize every eligible conv to int8 unless named with `--f32-conv`.
     None,
 }
+impl_enum_map!(F32PolicyArg, "Canonical lowercase CLI name.", as_str -> &'static str {
+    Auto => "auto", P5Tail => "p5-tail", None => "none",
+});
 
 /// Inference preset controlling the latency/accuracy trade-off (`docs/VISION.md`, `docs/BENCHMARKS.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -239,8 +250,8 @@ pub struct QuantizeArgs {
     pub output: Option<PathBuf>,
 }
 
+define_args! {
 /// `folo val`.
-#[derive(Debug, Args)]
 pub struct ValArgs {
     /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n) to evaluate (EMA weights when the file has them).
     #[arg(long)]
@@ -283,62 +294,22 @@ pub struct ValArgs {
     /// Each size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs four times by default.
     #[arg(long,value_delimiter=',',value_name="A,B,C,D",conflicts_with_all=["imgsz","paired_imgsz"])]
     pub pyramid_sizes: Vec<u32>,
-    /// Refine scores and edges after matching. Trained on FOLO-n COCO v6 with
-    /// --pyramid-sizes 576,640,832,1152 --score dfl-rank --fusion sebf --iou 0.78 --max-det 1000.
-    /// Other settings use the same readout. No extra model passes.
-    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"])]
-    pub refine_pyramid: bool,
-    /// Run the largest fourth view when the first two views suggest small objects or lack
-    /// a confident detection. Includes --refine-pyramid and runs at least three passes.
-    /// Requires --pyramid-sizes with the largest side last. Tuned for 576,640,832,1152.
-    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"])]
-    pub adaptive_pyramid: bool,
-    /// Run exactly two views. From four strictly increasing --pyramid-sizes, run the first
-    /// and choose one more from its detections. Positions two and four are mirrored.
-    /// Includes --refine-pyramid. Tuned for 576,640,832,1152 on FOLO-n COCO v6.
-    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz","adaptive_pyramid"])]
-    pub adaptive_pair: bool,
+    @infer_pyramid(["imgsz", "paired_imgsz"], ["imgsz", "paired_imgsz", "adaptive_pyramid"]),
     /// Horizontal-flip Test-Time Augmentation: evaluate both original and horizontally flipped
     /// views (2 views on single-scale, 2 × K views with --pyramid-sizes / --paired-imgsz) and
     /// merge detections symmetrically.
     #[arg(long)]
     pub tta_hflip: bool,
-    /// Refine up to 32 boxes after one detector pass using RGB contrast near their edges.
-    /// Keeps scores and classes unchanged. Fitted on COCO with Nano at 640 px, SEBF and DFL-Rank.
-    /// Overrides --preset when given.
-    #[arg(long, conflicts_with_all = VIEW_ARGS)]
-    pub refine_edges: bool,
-    /// Disable RGB edge refinement even when `--preset accurate` would otherwise enable it.
-    #[arg(long, conflicts_with = "refine_edges")]
-    pub no_refine_edges: bool,
-    /// With `--refine-edges`: skip RGB edge refinement for detections whose area exceeds this fraction of the
-    /// image area `(0, 1]` (keeps large objects untouched while refining small and medium boxes).
-    #[arg(long, value_name = "FRAC", allow_negative_numbers = true, requires = "refine_edges")]
-    pub edge_max_area_frac: Option<f32>,
-    /// With `--refine-edges`: runtime JSON Box-Edges coefficient table emitted by
-    /// `bench/fusion/train_edges.py --json` (replaces the built-in COCO table).
-    #[arg(
-        long,
-        value_name = "FILE",
-        requires = "refine_edges",
-        conflicts_with_all = VIEW_ARGS.into_iter().chain(["no_refine_edges"])
-    )]
-    pub edge_table: Option<PathBuf>,
-    /// Inference preset (`fast`, `balanced`, `accurate`); explicit flags override individual preset settings.
-    #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
-    pub preset: PresetArg,
+    @infer_edges(VIEW_ARGS, VIEW_ARGS.into_iter().chain(["no_refine_edges"])),
+    @infer_preset,
     /// Confidence threshold [0..=1] (low for mAP).
     #[arg(long, default_value_t = 0.001)]
     pub conf: f32,
-    /// NMS IoU threshold [0..=1] [default: from --preset: 0.78 with dfl-rank/dfl-loop, else 0.70].
-    #[arg(long)]
-    pub iou: Option<f32>,
+    @infer_iou,
     /// Maximum detections per image [>= 1] (COCO's AP reads the best 100 of them).
     #[arg(long, default_value_t = 300)]
     pub max_det: u32,
-    /// Post-NMS box fusion options.
-    #[command(flatten)]
-    pub fusion: FusionArgs,
+    @infer_fusion,
     /// Score of each kept box (docs/MODEL.md §9.4): `elc` updates log-odds from exclusive NMS suppressor mass,
     /// `dfl-consensus` adds scale-free fused DFL precision, `dfl-repulse` combines power-weighted exclusive
     /// consensus, DFL Shannon entropy, cross-stride agreement and greedy log-survival soft repulsion (best with
@@ -348,25 +319,12 @@ pub struct ValArgs {
     /// `consensus` scales probabilities by cluster mass (changes the score scale) [default: from --preset].
     #[arg(long, value_enum)]
     pub score: Option<ScoreArg>,
-    /// FOLO v2 IoU-head pre-NMS score fusion exponent in [0, 1) (`0` disables pre-NMS IoU fusion and keeps raw
-    /// class scores intact for `--score dfl-rank`; default `0.5`).
-    #[arg(long, default_value_t = folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA)]
-    pub iou_alpha: f32,
-    /// Post-rank IoU logit calibration blend weight in [0..=1] for `--score dfl-rank` on IoU-head models
-    /// (`sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))`; requires `--iou-alpha 0`; `0` disables).
-    #[arg(long, default_value_t = 0.0)]
-    pub iou_rank_blend: f32,
-    /// Runtime JSON DFL-Rank readout table (25-feature base or 27-feature IoU-aware from `bench/fusion/train_rank.py`);
-    /// requires `--score dfl-rank` (and `--iou-alpha 0` on an `iou_head` model for 27-feature tables).
-    #[arg(long, value_name = "FILE")]
-    pub rank_table: Option<PathBuf>,
+    @infer_iou_rank,
     /// Head to evaluate [default: the model's: o2o, without NMS, for a model trained with --head o2o]; `o2m`
     /// evaluates such a model's one-to-many branch with NMS.
     #[arg(long, value_enum)]
     pub head: Option<HeadArg>,
-    /// Device and precision options.
-    #[command(flatten)]
-    pub runtime: InferRuntimeArgs,
+    @infer_runtime,
     /// Data loader worker threads [default: min(cores, 16)].
     #[arg(long)]
     pub workers: Option<usize>,
@@ -396,13 +354,12 @@ pub struct ValArgs {
     /// With --diagnostics / --worst: background IoU threshold in error diagnosis [0..=1] (`<= --diag-tp-iou`) [default: 0.1].
     #[arg(long, value_name = "IOU")]
     pub diag_bg_iou: Option<f32>,
-    /// Argument ids passed explicitly on the command line (populated by `main::parse`, not a CLI flag).
-    #[arg(skip)]
-    pub explicit: Vec<String>,
+    @infer_explicit,
+}
 }
 
+define_args! {
 /// `folo predict`.
-#[derive(Debug, Args)]
 #[command(group(clap::ArgGroup::new("input").required(true).args(["sources", "stdin_rgb24"])))]
 pub struct PredictArgs {
     /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n; EMA weights when the file has them).
@@ -425,9 +382,7 @@ pub struct PredictArgs {
     /// Maximum number of processed frames to emit before stopping [>= 1].
     #[arg(long, value_name = "N")]
     pub max_frames: Option<usize>,
-    /// Inference preset (`fast`, `balanced`, `accurate`); explicit flags override individual preset settings.
-    #[arg(long, value_enum, default_value_t = PresetArg::Balanced)]
-    pub preset: PresetArg,
+    @infer_preset,
     /// Per-image decoded latency budget in milliseconds (> 0; covers preprocess + inference + postprocess, excluding
     /// image file decoding and `--save` writing): profiles `fast`, `balanced`, and `accurate` on this device and
     /// checkpoint before running and selects the highest-accuracy feasible preset (unless `--preset` is passed explicitly).
@@ -440,18 +395,14 @@ pub struct PredictArgs {
     /// Mutually exclusive with --conf.
     #[arg(long, value_name = "FILE", conflicts_with = "conf")]
     pub thresholds: Option<PathBuf>,
-    /// NMS IoU threshold [0..=1] [default: from --preset: 0.78 with dfl-rank/dfl-loop, else 0.70].
-    #[arg(long)]
-    pub iou: Option<f32>,
+    @infer_iou,
     /// Maximum detections per image [>= 1].
     #[arg(long, default_value_t = 300)]
     pub max_det: u32,
     /// Batch size for multi-image inference [>= 1] (must stay at 1 with --auto-size).
     #[arg(long, default_value_t = 1)]
     pub batch: u32,
-    /// Post-NMS box fusion options.
-    #[command(flatten)]
-    pub fusion: FusionArgs,
+    @infer_fusion,
     /// Score of each kept box (docs/MODEL.md §9.4). `elc`, `dfl-consensus`, `dfl-repulse`, `dfl-cgr`, `dfl-cgr-diou`,
     /// `dfl-loop` (four feedback rounds) and `dfl-rank` (loop plus a COCO-trained scorer) update
     /// log-odds from exclusive suppressor mass (plus DFL precision / entropy and soft repulsion) while preserving
@@ -460,18 +411,7 @@ pub struct PredictArgs {
     /// `consensus` scales probabilities by cluster mass (changes the score scale) [default: from --preset].
     #[arg(long, value_enum)]
     pub score: Option<ScoreArg>,
-    /// FOLO v2 IoU-head pre-NMS score fusion exponent in [0, 1) (`0` disables pre-NMS IoU fusion and keeps raw
-    /// class scores intact for `--score dfl-rank`; default `0.5`).
-    #[arg(long, default_value_t = folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA)]
-    pub iou_alpha: f32,
-    /// Post-rank IoU logit calibration blend weight in [0..=1] for `--score dfl-rank` on IoU-head models
-    /// (`sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))`; requires `--iou-alpha 0`; `0` disables).
-    #[arg(long, default_value_t = 0.0)]
-    pub iou_rank_blend: f32,
-    /// Runtime JSON DFL-Rank readout table (25-feature base or 27-feature IoU-aware from `bench/fusion/train_rank.py`);
-    /// requires `--score dfl-rank` (and `--iou-alpha 0` on an `iou_head` model for 27-feature tables).
-    #[arg(long, value_name = "FILE")]
-    pub rank_table: Option<PathBuf>,
+    @infer_iou_rank,
     /// Head to predict with [default: the model's: o2o, without NMS, for a model trained with --head o2o]; `o2m`
     /// uses such a model's one-to-many branch with NMS.
     #[arg(long, value_enum)]
@@ -492,47 +432,19 @@ pub struct PredictArgs {
     /// Each pass collects to min(--conf, 0.10), then applies --conf to the merged scores.
     #[arg(long,value_delimiter=',',value_name="A,B,C,D",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
     pub pyramid_sizes: Vec<u32>,
-    /// Refine scores and edges after matching. Trained on FOLO-n COCO v6 with
-    /// --pyramid-sizes 576,640,832,1152 --score dfl-rank --fusion sebf --iou 0.78 --max-det 1000.
-    /// Other settings use the same readout. No extra model passes.
-    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
-    pub refine_pyramid: bool,
-    /// Run the largest fourth view when the first two views suggest small objects or lack
-    /// a confident detection. Includes --refine-pyramid and runs at least three passes.
-    /// Requires --pyramid-sizes with the largest side last. Tuned for 576,640,832,1152.
-    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
-    pub adaptive_pyramid: bool,
-    /// Run exactly two views. From four strictly increasing --pyramid-sizes, run the first
-    /// and choose one more from its detections. Positions two and four are mirrored.
-    /// Includes --refine-pyramid. Tuned for 576,640,832,1152 on FOLO-n COCO v6.
-    #[arg(long,requires="pyramid_sizes",conflicts_with_all=["imgsz","paired_imgsz","adaptive_pyramid"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
-    pub adaptive_pair: bool,
+    @infer_pyramid(
+        ["imgsz", "paired_imgsz"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS),
+        ["imgsz", "paired_imgsz", "adaptive_pyramid"].into_iter().chain(TILE_ARGS).chain(TTA_ARGS)
+    ),
     /// Horizontal-flip Test-Time Augmentation: evaluate both original and horizontally flipped
     /// views (2 views on single-scale, 2 × K views with --pyramid-sizes / --paired-imgsz) and
     /// merge detections symmetrically. Conflicts with --tile, --tta, and --budget-ms.
     #[arg(long, conflicts_with_all = TILE_ARGS.into_iter().chain(TTA_ARGS).chain(["budget_ms"]))]
     pub tta_hflip: bool,
-    /// Refine up to 32 boxes after one detector pass using RGB contrast near their edges.
-    /// Keeps scores and classes unchanged. Fitted on COCO with Nano at 640 px, SEBF and DFL-Rank.
-    /// Overrides --preset when given.
-    #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
-    pub refine_edges: bool,
-    /// Disable RGB edge refinement even when `--preset accurate` would otherwise enable it.
-    #[arg(long, conflicts_with = "refine_edges")]
-    pub no_refine_edges: bool,
-    /// With `--refine-edges`: skip RGB edge refinement for detections whose area exceeds this fraction of the
-    /// image area `(0, 1]` (keeps large objects untouched while refining small and medium boxes).
-    #[arg(long, value_name = "FRAC", allow_negative_numbers = true, requires = "refine_edges")]
-    pub edge_max_area_frac: Option<f32>,
-    /// With `--refine-edges`: runtime JSON Box-Edges coefficient table emitted by
-    /// `bench/fusion/train_edges.py --json` (replaces the built-in COCO table).
-    #[arg(
-        long,
-        value_name = "FILE",
-        requires = "refine_edges",
-        conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["no_refine_edges"])
-    )]
-    pub edge_table: Option<PathBuf>,
+    @infer_edges(
+        VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS),
+        VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["no_refine_edges"])
+    ),
     /// Choose a rectangle using the image aspect ratio, then trim padding. Runs one
     /// detector pass with at most --imgsz squared pixels and long side at most 1.5× --imgsz.
     #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS))]
@@ -541,9 +453,7 @@ pub struct PredictArgs {
     /// 960² pixels for Nano or 640² for Small. Replaces --imgsz. One detector pass.
     #[arg(long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["imgsz", "fit_area"]))]
     pub auto_size: bool,
-    /// Device and precision options.
-    #[command(flatten)]
-    pub runtime: InferRuntimeArgs,
+    @infer_runtime,
     /// SAHI tiled inference: square tile size in pixels [>= 1] (clamped to the image size). Slices large images
     /// into overlapping windows and merges detections across tiles. Mutually exclusive with --tta.
     #[arg(long, value_name = "PX", conflicts_with_all = TTA_ARGS)]
@@ -608,13 +518,12 @@ pub struct PredictArgs {
     /// [default: `ffmpeg` on PATH].
     #[arg(long, value_name = "PATH", env = "FOLO_FFMPEG")]
     pub ffmpeg: Option<PathBuf>,
-    /// Argument ids passed explicitly on the command line (populated by `main::parse`, not a CLI flag).
-    #[arg(skip)]
-    pub explicit: Vec<String>,
+    @infer_explicit,
+}
 }
 
+define_args! {
 /// `folo profile`.
-#[derive(Debug, Args)]
 pub struct ProfileArgs {
     /// Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n; EMA weights when the file has them).
     #[arg(long)]
@@ -656,9 +565,8 @@ pub struct ProfileArgs {
     /// Timed repeats per preset [1..=500] [default: 10 on CPU, 20 on GPU].
     #[arg(long)]
     pub repeats: Option<usize>,
-    /// Device and precision options.
-    #[command(flatten)]
-    pub runtime: InferRuntimeArgs,
+    @infer_runtime,
+}
 }
 
 /// Cross-tile overlap metric for SAHI tiled inference (`folo predict --tile`).
@@ -746,44 +654,40 @@ mod tests {
     use crate::cli::{Cli, Command};
     use clap::Parser;
 
+    fn parse(base: &[&str], extra: &str) -> Result<Command, clap::Error> {
+        Cli::try_parse_from(base.iter().copied().chain(extra.split_whitespace())).map(|c| c.command)
+    }
+
+    const VAL: &[&str] = &["folo", "val", "--model", "folo-n", "--data", "unused"];
+    const PRED: &[&str] = &["folo", "predict", "--model", "folo-n", "img.jpg"];
+
     #[test]
     fn batch_default_changes_only_for_image_selected_canvases() {
-        let val = ["folo", "val", "--model", "folo-n", "--data", "unused"];
         for (options, batch) in
             [("", 32), ("--fit-area", 32), ("--auto-size --refine-edges", 1), ("--batch 2 --auto-size", 2)]
         {
-            let args = val.into_iter().chain(options.split_whitespace());
-            let Command::Val(v) = Cli::try_parse_from(args).unwrap().command else { unreachable!() };
+            let Command::Val(v) = parse(VAL, options).unwrap() else { unreachable!() };
             assert_eq!(v.batch, batch);
         }
     }
 
     #[test]
     fn tta_hflip_parses_and_enforces_conflicts_on_val_and_predict() {
-        let val = ["folo", "val", "--model", "folo-n", "--data", "unused"];
-        let Command::Val(v0) = Cli::try_parse_from(val).unwrap().command else { unreachable!() };
-        assert!(!v0.tta_hflip);
-        for extra in [
+        let ok_cases = [
             "--tta-hflip",
             "--tta-hflip --refine-edges",
             "--pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid",
-        ] {
-            let args = val.into_iter().chain(extra.split_whitespace());
-            let Command::Val(v) = Cli::try_parse_from(args).unwrap().command else { unreachable!() };
-            assert!(v.tta_hflip, "val {extra}");
-        }
-
-        let pred = ["folo", "predict", "--model", "folo-n", "img.jpg"];
-        let Command::Predict(p0) = Cli::try_parse_from(pred).unwrap().command else { unreachable!() };
-        assert!(!p0.tta_hflip);
-        for extra in [
-            "--tta-hflip",
-            "--tta-hflip --refine-edges",
-            "--pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid",
-        ] {
-            let args = pred.into_iter().chain(extra.split_whitespace());
-            let Command::Predict(p) = Cli::try_parse_from(args).unwrap().command else { unreachable!() };
-            assert!(p.tta_hflip, "predict {extra}");
+        ];
+        for (label, base) in [("val", VAL), ("predict", PRED)] {
+            let hflip = |extra| match parse(base, extra).unwrap() {
+                Command::Val(v) => v.tta_hflip,
+                Command::Predict(p) => p.tta_hflip,
+                _ => unreachable!(),
+            };
+            assert!(!hflip(""), "{label} default");
+            for extra in ok_cases {
+                assert!(hflip(extra), "{label} {extra}");
+            }
         }
         for bad in [
             "--tta-hflip --tta",
@@ -792,51 +696,38 @@ mod tests {
             "--tta-hflip --tile 512",
             "--tta-hflip --budget-ms 10",
         ] {
-            let args = pred.into_iter().chain(bad.split_whitespace());
-            assert!(Cli::try_parse_from(args).is_err(), "expected conflict for `{bad}`");
+            assert!(parse(PRED, bad).is_err(), "expected conflict for `{bad}`");
         }
     }
 
     #[test]
     fn edge_table_requires_refine_edges_and_enforces_multiview_conflicts() {
-        let val = ["folo", "val", "--model", "folo-n", "--data", "unused"];
-        let Command::Val(v) =
-            Cli::try_parse_from(val.into_iter().chain(["--refine-edges", "--edge-table", "e.json"]))
-                .unwrap()
-                .command
-        else {
-            unreachable!()
-        };
-        assert_eq!(v.edge_table.as_deref(), Some(std::path::Path::new("e.json")));
-        for bad in [
+        let shared_bad = [
             "--edge-table e.json",
             "--refine-edges --edge-table e.json --paired-imgsz 640",
             "--refine-edges --edge-table e.json --pyramid-sizes 576,640,832,1152",
             "--no-refine-edges --edge-table e.json",
+        ];
+        for (label, base, extra_bad) in [
+            ("val", VAL, &[][..]),
+            (
+                "predict",
+                PRED,
+                &[
+                    "--refine-edges --edge-table e.json --tile 512",
+                    "--refine-edges --edge-table e.json --tta",
+                ][..],
+            ),
         ] {
-            let args = val.into_iter().chain(bad.split_whitespace());
-            assert!(Cli::try_parse_from(args).is_err(), "val expected error for `{bad}`");
-        }
-
-        let pred = ["folo", "predict", "--model", "folo-n", "img.jpg"];
-        let Command::Predict(p) =
-            Cli::try_parse_from(pred.into_iter().chain(["--refine-edges", "--edge-table", "e.json"]))
-                .unwrap()
-                .command
-        else {
-            unreachable!()
-        };
-        assert_eq!(p.edge_table.as_deref(), Some(std::path::Path::new("e.json")));
-        for bad in [
-            "--edge-table e.json",
-            "--refine-edges --edge-table e.json --paired-imgsz 640",
-            "--refine-edges --edge-table e.json --pyramid-sizes 576,640,832,1152",
-            "--refine-edges --edge-table e.json --tile 512",
-            "--refine-edges --edge-table e.json --tta",
-            "--no-refine-edges --edge-table e.json",
-        ] {
-            let args = pred.into_iter().chain(bad.split_whitespace());
-            assert!(Cli::try_parse_from(args).is_err(), "predict expected error for `{bad}`");
+            let got = match parse(base, "--refine-edges --edge-table e.json").unwrap() {
+                Command::Val(v) => v.edge_table,
+                Command::Predict(p) => p.edge_table,
+                _ => unreachable!(),
+            };
+            assert_eq!(got.as_deref(), Some(std::path::Path::new("e.json")), "{label}");
+            for &bad in shared_bad.iter().chain(extra_bad) {
+                assert!(parse(base, bad).is_err(), "{label} expected error for `{bad}`");
+            }
         }
     }
 }

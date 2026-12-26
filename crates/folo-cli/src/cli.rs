@@ -271,6 +271,8 @@ pub enum OptimizerArg {
 }
 
 impl_enum_from!(OptimizerArg => folo_vision::train::OptimizerChoice { Auto, Sgd, Adamw, Musgd });
+impl_enum_from!(OptimizerArg => folo_api::Optimizer { Auto, Sgd, Adamw, Musgd });
+impl_enum_from!(HeadArg => folo_api::Head { O2m, O2o });
 impl_enum_from!(SplitArg => folo_api::Split { Train, Val, Test });
 impl_enum_from!(AgentArg => folo_api::LabelAgentId { Claude, Codex, Antigravity });
 impl_enum_from!(EffortArg => folo_api::LabelEffort { Low, Medium, High });

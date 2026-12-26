@@ -32,20 +32,11 @@ pub fn run(cmd: DatasetCommand, out: Out) -> Result<(), CliError> {
 }
 
 pub(crate) fn format_of(f: FormatArg) -> Format {
-    match f {
-        FormatArg::Auto => Format::Auto,
-        FormatArg::Yolo => Format::Yolo,
-        FormatArg::Coco => Format::Coco,
-        FormatArg::Voc => Format::Voc,
-    }
+    f.into()
 }
 
 pub(super) fn target_format_of(f: TargetFormatArg) -> Format {
-    match f {
-        TargetFormatArg::Yolo => Format::Yolo,
-        TargetFormatArg::Coco => Format::Coco,
-        TargetFormatArg::Voc => Format::Voc,
-    }
+    f.into()
 }
 
 pub(super) fn format_name(f: Format) -> &'static str {

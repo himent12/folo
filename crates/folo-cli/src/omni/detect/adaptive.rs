@@ -24,7 +24,9 @@ use crate::cli::bounds;
 use crate::output::CliError;
 use crate::world::{check_bound_u64, check_non_empty_path, check_unit_f32, invalid_config};
 
-use super::super::{LoadedOmniModel, attach_omni_vae, load_omni_model_any_with_extra, omni_error};
+use super::super::{
+    LoadedOmniModel, attach_omni_vae, load_omni_model_any_with_extra, omni_error, with_omni_model,
+};
 
 const CROP_SIDE_MIN: u32 = 16;
 const CROP_SIDE_MAX: u32 = 4096;
@@ -432,11 +434,7 @@ impl AdaptiveCropState {
     /// Reset temporal proposer, post-merge confidence filter, cached causal hints, and source
     /// cut-guard history for a new clip.
     pub(super) fn reset_for_clip(&mut self) {
-        self.runner.reset();
-        if let Some(ref mut tc) = self.post_tc {
-            tc.reset();
-        }
-        self.prev_hints.clear();
+        self.reset_for_cut();
         self.prev_orig_size = None;
         self.cut_guard.reset();
     }
@@ -459,37 +457,21 @@ impl AdaptiveCropState {
         is_clip_start: bool,
     ) -> Result<SourceCutCheck, CliError> {
         let orig_size = [orig_frame.width, orig_frame.height];
-        let prepare =
-            |guard: &StreamCutGuard, buf: &mut Vec<u8>| -> Result<(CutEvaluation, Option<Image>), CliError> {
-                match downsample_cut_thumb(orig_frame, buf) {
-                    Cow::Borrowed(img) => {
-                        let eval = guard.evaluate(img).map_err(|e| omni_error("omni detect", e))?;
-                        Ok((eval, None))
-                    }
-                    Cow::Owned(img) => {
-                        let eval = guard.evaluate(&img).map_err(|e| omni_error("omni detect", e))?;
-                        Ok((eval, Some(img)))
-                    }
-                }
-            };
-        if is_clip_start {
+        let size_changed = !is_clip_start && self.prev_orig_size.is_some_and(|prev| prev != orig_size);
+        if is_clip_start || size_changed {
             self.reset_for_clip();
-            let (eval, thumb) = prepare(&self.cut_guard, &mut self.cut_thumb_buf)?;
-            return Ok(SourceCutCheck { triggered: false, eval, thumb });
         }
-        let size_changed = self.prev_orig_size.is_some_and(|prev| prev != orig_size);
-        if size_changed {
-            self.runner.reset();
-            if let Some(ref mut tc) = self.post_tc {
-                tc.reset();
+        let (eval, thumb) = match downsample_cut_thumb(orig_frame, &mut self.cut_thumb_buf) {
+            Cow::Borrowed(img) => {
+                (self.cut_guard.evaluate(img).map_err(|e| omni_error("omni detect", e))?, None)
             }
-            self.prev_hints.clear();
-            self.cut_guard.reset();
-            let (eval, thumb) = prepare(&self.cut_guard, &mut self.cut_thumb_buf)?;
-            return Ok(SourceCutCheck { triggered: true, eval, thumb });
-        }
-        let (eval, thumb) = prepare(&self.cut_guard, &mut self.cut_thumb_buf)?;
-        Ok(SourceCutCheck { triggered: eval.is_cut(), eval, thumb })
+            Cow::Owned(img) => {
+                let eval = self.cut_guard.evaluate(&img).map_err(|e| omni_error("omni detect", e))?;
+                (eval, Some(img))
+            }
+        };
+        let triggered = if is_clip_start { false } else { size_changed || eval.is_cut() };
+        Ok(SourceCutCheck { triggered, eval, thumb })
     }
 
     /// Commit a [`SourceCutCheck`] after the frame succeeds so the cut baseline stays transactional.
@@ -517,33 +499,22 @@ impl AdaptiveCropState {
         }
         self.prev_orig_size = Some(orig_size);
 
-        let mut out = match self.crop_model.as_ref() {
-            Some(LoadedOmniModel::Pixel(cm)) => self.runner.run_on_frame(
-                cm,
-                orig_frame,
-                full_frame_dets_orig,
-                &self.prev_hints,
-                &self.crop_nms,
-                self.iou_alpha,
-            ),
-            Some(LoadedOmniModel::Latent(cm)) => self.runner.run_on_frame(
-                cm,
-                orig_frame,
-                full_frame_dets_orig,
-                &self.prev_hints,
-                &self.crop_nms,
-                self.iou_alpha,
-            ),
-            None => self.runner.run_on_frame(
+        let (runner, prev_hints, crop_nms, iou_alpha) =
+            (&mut self.runner, &self.prev_hints, &self.crop_nms, self.iou_alpha);
+        let res = match self.crop_model.as_ref() {
+            Some(cm) => with_omni_model!(cm, |m| {
+                runner.run_on_frame(m, orig_frame, full_frame_dets_orig, prev_hints, crop_nms, iou_alpha)
+            }),
+            None => runner.run_on_frame(
                 primary_model,
                 orig_frame,
                 full_frame_dets_orig,
-                &self.prev_hints,
-                &self.crop_nms,
-                self.iou_alpha,
+                prev_hints,
+                crop_nms,
+                iou_alpha,
             ),
-        }
-        .map_err(|e| omni_error("omni detect", e))?;
+        };
+        let mut out = res.map_err(|e| omni_error("omni detect", e))?;
         if let Some(ref mut tc) = self.post_tc {
             // Carry explicit merge-cluster provenance (`true` for full-frame clusters, including
             // Vote/DFL-fused or border-clipped overview boxes; `false` for crop-only clusters)
@@ -583,111 +554,48 @@ impl AdaptiveCropState {
     ) {
         self.prev_hints.clear();
         let allow_class = |cls: u32| self.crop_classes.as_ref().is_none_or(|allow| allow.contains(&cls));
+        let proj = RoiProjector::new(from_size, overview_roi, orig_size);
 
         if let Some(ref tc) = self.post_tc {
             // Feed strictly causal velocity-extrapolated predictions from confirmed moving tracks
             // (including briefly coasting tracks; stationary distractors are excluded) for classes
             // managed by `post_tc`, while preserving `--track` hints for any unmanaged classes.
-            let tc_manages_class =
+            let tc_manages =
                 |cls: u32| tc.config().target_classes.as_ref().is_none_or(|cs| cs.contains(&cls));
             if track_enabled {
-                let (ox, oy, rw, rh) = match overview_roi {
-                    Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
-                    None => (0.0, 0.0, orig_size[0] as f32, orig_size[1] as f32),
-                };
-                let sx = rw / from_size[0].max(1) as f32;
-                let sy = rh / from_size[1].max(1) as f32;
-                let (min_x, max_x) = (ox, (ox + rw).min(orig_size[0] as f32));
-                let (min_y, max_y) = (oy, (oy + rh).min(orig_size[1] as f32));
-                for tr in tracks {
-                    if !allow_class(tr.class_id)
-                        || tc_manages_class(tr.class_id)
-                        || !tr.score.is_finite()
-                        || !tr.bbox.x1.is_finite()
-                        || !tr.bbox.y1.is_finite()
-                        || !tr.bbox.x2.is_finite()
-                        || !tr.bbox.y2.is_finite()
-                    {
-                        continue;
-                    }
-                    let x1 = (ox + tr.bbox.x1 * sx).clamp(min_x, max_x);
-                    let y1 = (oy + tr.bbox.y1 * sy).clamp(min_y, max_y);
-                    let x2 = (ox + tr.bbox.x2 * sx).clamp(min_x, max_x);
-                    let y2 = (oy + tr.bbox.y2 * sy).clamp(min_y, max_y);
-                    if x2 > x1 && y2 > y1 {
-                        self.prev_hints.push(CropTrackHint {
-                            center_px: [0.5 * (x1 + x2), 0.5 * (y1 + y2)],
-                            class_id: tr.class_id,
-                            priority: tr.score,
-                        });
-                    }
-                }
+                push_projected_track_hints(&mut self.prev_hints, tracks, &proj, |c| {
+                    allow_class(c) && !tc_manages(c)
+                });
             }
             let (max_x, max_y) = (orig_size[0] as f32, orig_size[1] as f32);
             for pred in tc.active_predictions() {
-                if !allow_class(pred.class_id)
-                    || !pred.confidence.is_finite()
-                    || !pred.predicted_center_px[0].is_finite()
-                    || !pred.predicted_center_px[1].is_finite()
+                if allow_class(pred.class_id)
+                    && pred.confidence.is_finite()
+                    && pred.predicted_center_px[0].is_finite()
+                    && pred.predicted_center_px[1].is_finite()
                 {
-                    continue;
+                    self.prev_hints.push(CropTrackHint {
+                        center_px: [
+                            pred.predicted_center_px[0].clamp(0.0, max_x),
+                            pred.predicted_center_px[1].clamp(0.0, max_y),
+                        ],
+                        class_id: pred.class_id,
+                        priority: pred.confidence,
+                    });
                 }
-                self.prev_hints.push(CropTrackHint {
-                    center_px: [
-                        pred.predicted_center_px[0].clamp(0.0, max_x),
-                        pred.predicted_center_px[1].clamp(0.0, max_y),
-                    ],
-                    class_id: pred.class_id,
-                    priority: pred.confidence,
-                });
             }
             return;
         }
 
         if track_enabled {
-            let (ox, oy, rw, rh) = match overview_roi {
-                Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
-                None => (0.0, 0.0, orig_size[0] as f32, orig_size[1] as f32),
-            };
-            let sx = rw / from_size[0].max(1) as f32;
-            let sy = rh / from_size[1].max(1) as f32;
-            let (min_x, max_x) = (ox, (ox + rw).min(orig_size[0] as f32));
-            let (min_y, max_y) = (oy, (oy + rh).min(orig_size[1] as f32));
-            for tr in tracks {
-                if !allow_class(tr.class_id)
-                    || !tr.score.is_finite()
-                    || !tr.bbox.x1.is_finite()
-                    || !tr.bbox.y1.is_finite()
-                    || !tr.bbox.x2.is_finite()
-                    || !tr.bbox.y2.is_finite()
-                {
-                    continue;
-                }
-                let x1 = (ox + tr.bbox.x1 * sx).clamp(min_x, max_x);
-                let y1 = (oy + tr.bbox.y1 * sy).clamp(min_y, max_y);
-                let x2 = (ox + tr.bbox.x2 * sx).clamp(min_x, max_x);
-                let y2 = (oy + tr.bbox.y2 * sy).clamp(min_y, max_y);
-                if x2 > x1 && y2 > y1 {
-                    self.prev_hints.push(CropTrackHint {
-                        center_px: [0.5 * (x1 + x2), 0.5 * (y1 + y2)],
-                        class_id: tr.class_id,
-                        priority: tr.score,
-                    });
-                }
-            }
+            push_projected_track_hints(&mut self.prev_hints, tracks, &proj, allow_class);
         }
 
         // When `--crop-classes` targets specific classes (e.g. a small ball missed by full-frame),
         // feed merged detections of those classes from frame `t` as causal hints for frame `t + 1`.
         if let Some(ref allow) = self.crop_classes {
             for d in merged_dets_orig {
-                if allow.contains(&d.class)
-                    && d.score.is_finite()
-                    && d.bbox.x1.is_finite()
-                    && d.bbox.y1.is_finite()
-                    && d.bbox.x2.is_finite()
-                    && d.bbox.y2.is_finite()
-                {
+                if allow.contains(&d.class) && finite_box(d.bbox, d.score) {
                     self.prev_hints.push(CropTrackHint {
                         center_px: [0.5 * (d.bbox.x1 + d.bbox.x2), 0.5 * (d.bbox.y1 + d.bbox.y2)],
                         class_id: d.class,
@@ -695,6 +603,76 @@ impl AdaptiveCropState {
                     });
                 }
             }
+        }
+    }
+}
+
+fn finite_box(bbox: Xyxy, score: f32) -> bool {
+    score.is_finite()
+        && bbox.x1.is_finite()
+        && bbox.y1.is_finite()
+        && bbox.x2.is_finite()
+        && bbox.y2.is_finite()
+}
+
+/// Affine box projector from model overview coordinates (optionally cropped from `overview_roi`)
+/// into full source-frame pixel coordinates `orig_size`.
+pub(super) struct RoiProjector {
+    ox: f32,
+    oy: f32,
+    sx: f32,
+    sy: f32,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+}
+
+impl RoiProjector {
+    pub(super) fn new(from_size: [u32; 2], overview_roi: Option<[u32; 4]>, orig_size: [u32; 2]) -> Self {
+        let (ox, oy, rw, rh) = match overview_roi {
+            Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
+            None => (0.0, 0.0, orig_size[0] as f32, orig_size[1] as f32),
+        };
+        Self {
+            ox,
+            oy,
+            sx: rw / from_size[0].max(1) as f32,
+            sy: rh / from_size[1].max(1) as f32,
+            min_x: ox,
+            max_x: (ox + rw).min(orig_size[0] as f32),
+            min_y: oy,
+            max_y: (oy + rh).min(orig_size[1] as f32),
+        }
+    }
+
+    pub(super) fn project_box(&self, bbox: Xyxy, score: f32) -> Option<Xyxy> {
+        if !finite_box(bbox, score) {
+            return None;
+        }
+        let x1 = (self.ox + bbox.x1 * self.sx).clamp(self.min_x, self.max_x);
+        let y1 = (self.oy + bbox.y1 * self.sy).clamp(self.min_y, self.max_y);
+        let x2 = (self.ox + bbox.x2 * self.sx).clamp(self.min_x, self.max_x);
+        let y2 = (self.oy + bbox.y2 * self.sy).clamp(self.min_y, self.max_y);
+        (x2 > x1 && y2 > y1).then_some(Xyxy::new(x1, y1, x2, y2))
+    }
+}
+
+fn push_projected_track_hints(
+    hints: &mut Vec<CropTrackHint>,
+    tracks: &[TrackedDetection],
+    proj: &RoiProjector,
+    allow: impl Fn(u32) -> bool,
+) {
+    for tr in tracks {
+        if allow(tr.class_id)
+            && let Some(b) = proj.project_box(tr.bbox, tr.score)
+        {
+            hints.push(CropTrackHint {
+                center_px: [0.5 * (b.x1 + b.x2), 0.5 * (b.y1 + b.y2)],
+                class_id: tr.class_id,
+                priority: tr.score,
+            });
         }
     }
 }
@@ -707,38 +685,13 @@ pub(super) fn project_detections_to_orig(
     overview_roi: Option<[u32; 4]>,
     orig_size: [u32; 2],
 ) -> Vec<Detection> {
-    let (ox, oy, rw, rh) = match overview_roi {
-        Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
-        None => {
-            if from_size == orig_size {
-                return dets.to_vec();
-            }
-            (0.0, 0.0, orig_size[0] as f32, orig_size[1] as f32)
-        }
-    };
-    let sx = rw / from_size[0].max(1) as f32;
-    let sy = rh / from_size[1].max(1) as f32;
-    let (min_x, max_x) = (ox, (ox + rw).min(orig_size[0] as f32));
-    let (min_y, max_y) = (oy, (oy + rh).min(orig_size[1] as f32));
+    if overview_roi.is_none() && from_size == orig_size {
+        return dets.to_vec();
+    }
+    let proj = RoiProjector::new(from_size, overview_roi, orig_size);
     dets.iter()
         .filter_map(|d| {
-            if !(d.score.is_finite()
-                && d.bbox.x1.is_finite()
-                && d.bbox.y1.is_finite()
-                && d.bbox.x2.is_finite()
-                && d.bbox.y2.is_finite())
-            {
-                return None;
-            }
-            let x1 = (ox + d.bbox.x1 * sx).clamp(min_x, max_x);
-            let y1 = (oy + d.bbox.y1 * sy).clamp(min_y, max_y);
-            let x2 = (ox + d.bbox.x2 * sx).clamp(min_x, max_x);
-            let y2 = (oy + d.bbox.y2 * sy).clamp(min_y, max_y);
-            (x2 > x1 && y2 > y1).then_some(Detection {
-                bbox: Xyxy::new(x1, y1, x2, y2),
-                score: d.score,
-                class: d.class,
-            })
+            Some(Detection { bbox: proj.project_box(d.bbox, d.score)?, score: d.score, class: d.class })
         })
         .collect()
 }

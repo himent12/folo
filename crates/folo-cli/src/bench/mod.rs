@@ -27,6 +27,47 @@ use crate::serve_lock::{self, Acquire, ServeLock};
 const POLL_HERE: Duration = Duration::from_millis(100);
 const POLL_SERVER: Duration = Duration::from_millis(500);
 
+/// Resolved connection endpoint before constructing an HTTP client/store or local `RealStore`.
+pub(crate) enum ResolvedStore {
+    Http { url: String, data_dir: PathBuf, tls_ca: Option<folo_client::TlsCa> },
+    Local { data_dir: PathBuf, lock: ServeLock },
+}
+
+pub(crate) fn resolve_store(
+    server: Option<&str>,
+    data_dir: Option<PathBuf>,
+    token: Option<&str>,
+    tls_ca: Option<&Path>,
+    help_hint: Option<&str>,
+) -> Result<ResolvedStore, CliError> {
+    let tls_ca = serve_lock::load_tls_ca(tls_ca)?;
+    if let Some(url) = server {
+        folo_client::check_base_url(url).map_err(|why| {
+            let err = usage_err(format!(
+                "--server (or FOLO_SERVER) must be a valid http:// or https:// URL of a `folo serve` ({why})"
+            ));
+            match help_hint {
+                Some(h) => err.hint(h),
+                None => err,
+            }
+        })?;
+        return Ok(ResolvedStore::Http {
+            url: url.into(),
+            data_dir: data_dir.unwrap_or_else(crate::default_data_dir),
+            tls_ca,
+        });
+    }
+    let dir = crate::data_dir(data_dir)?;
+    match serve_lock::acquire(&dir) {
+        Ok(Acquire::Held(lock)) => Ok(ResolvedStore::Local { data_dir: dir, lock }),
+        Ok(Acquire::InUse { url: Some(url) }) if serve_lock::serves(&url, &dir, token, tls_ca.as_ref()) => {
+            Ok(ResolvedStore::Http { url, data_dir: dir, tls_ca })
+        }
+        Ok(Acquire::InUse { url }) => Err(data_dir_in_use(&dir, url.as_deref())),
+        Err(e) => Err(data_dir_lock_failed(&dir, e)),
+    }
+}
+
 /// Shared connection resolution for commands backed by `folo serve` or an in-process data dir.
 pub(crate) enum StoreTarget {
     Http { store: Arc<HttpStore>, data_dir: PathBuf },
@@ -38,42 +79,41 @@ pub(crate) fn connect_store(
     data_dir: Option<PathBuf>,
     token: Option<&str>,
     tls_ca: Option<&Path>,
-    bad_url: impl FnOnce(String) -> CliError,
+    help_hint: Option<&str>,
 ) -> Result<StoreTarget, CliError> {
-    let tls_ca = serve_lock::load_tls_ca(tls_ca)?;
-    let http = |url: &str, dir: PathBuf| StoreTarget::Http {
-        store: Arc::new(HttpStore::with_tls_ca(url, token, tls_ca.as_ref())),
-        data_dir: dir,
-    };
-    if let Some(url) = server {
-        folo_client::check_base_url(url).map_err(|why| bad_url(why.to_string()))?;
-        return Ok(http(url, data_dir.unwrap_or_else(crate::default_data_dir)));
+    Ok(match resolve_store(server, data_dir, token, tls_ca, help_hint)? {
+        ResolvedStore::Http { url, data_dir, tls_ca } => StoreTarget::Http {
+            store: Arc::new(HttpStore::with_tls_ca(&url, token, tls_ca.as_ref())),
+            data_dir,
+        },
+        ResolvedStore::Local { data_dir, lock } => StoreTarget::Local { data_dir, lock },
+    })
+}
+
+/// Converts an API error body into a [`CliError`], mapping bad-input API codes to `usage`.
+pub(crate) fn map_api_body_error(
+    mut code: String,
+    message: String,
+    mut hint: Option<String>,
+    help_hint: &str,
+) -> CliError {
+    if matches!(
+        code.as_str(),
+        "invalid_arguments" | "invalid_body" | "invalid_query" | "invalid_path" | "bad_request"
+    ) {
+        code = "usage".into();
+        hint.get_or_insert_with(|| help_hint.into());
     }
-    let dir = crate::data_dir(data_dir)?;
-    match serve_lock::acquire(&dir) {
-        Ok(Acquire::Held(lock)) => Ok(StoreTarget::Local { data_dir: dir, lock }),
-        Ok(Acquire::InUse { url: Some(url) }) if serve_lock::serves(&url, &dir, token, tls_ca.as_ref()) => {
-            Ok(http(&url, dir))
-        }
-        Ok(Acquire::InUse { url }) => Err(data_dir_in_use(&dir, url.as_deref())),
-        Err(e) => Err(data_dir_lock_failed(&dir, e)),
+    let err = CliError::new(ExitCode::of(&code), &code, message);
+    match hint {
+        Some(h) => err.hint(h),
+        None => err,
     }
 }
 
 /// Converts a store/server error to a [`CliError`], mapping bad-input API codes to `usage`.
-pub(crate) fn cli_store_error(mut e: folo_server::error::Error, help_hint: &str) -> CliError {
-    if matches!(
-        e.body.code.as_str(),
-        "invalid_arguments" | "invalid_body" | "invalid_query" | "invalid_path" | "bad_request"
-    ) {
-        e.body.code = "usage".into();
-        e.body.hint.get_or_insert_with(|| help_hint.into());
-    }
-    let err = CliError::new(ExitCode::of(&e.body.code), &e.body.code, e.body.message);
-    match e.body.hint {
-        Some(h) => err.hint(h),
-        None => err,
-    }
+pub(crate) fn cli_store_error(e: folo_server::error::Error, help_hint: &str) -> CliError {
+    map_api_body_error(e.body.code, e.body.message, e.body.hint, help_hint)
 }
 
 /// Emits `value` as a JSON record with `"event": event` added.
@@ -161,17 +201,12 @@ impl Drop for Session {
 }
 
 fn open(conn: &BenchServerArgs, device: Option<&str>) -> Result<Session, CliError> {
-    let bad = |why| {
-        usage(format!(
-            "--server (or FOLO_SERVER) must be a valid http:// or https:// URL of a `folo serve` ({why})"
-        ))
-    };
     match connect_store(
         conn.server.as_deref(),
         conn.data_dir.clone(),
         conn.token.as_deref(),
         conn.tls_ca.as_deref(),
-        bad,
+        Some("see `folo bench --help`"),
     )? {
         StoreTarget::Http { store, .. } => {
             Ok(Session { benchmarks: Benchmarks::Http(store.clone()), store, local: None })

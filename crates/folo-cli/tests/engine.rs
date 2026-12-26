@@ -56,6 +56,7 @@ fn folo_with(args: &[&str], cache: Option<&Path>) -> (i32, Vec<Value>, String) {
     run_cmd_json(&mut cmd)
 }
 
+#[track_caller]
 fn run_ok_in(prefix: &[&str], flags: &str, cache: Option<&Path>) -> Vec<Value> {
     let mut a = argv(prefix, flags);
     a.push("--json");
@@ -63,12 +64,15 @@ fn run_ok_in(prefix: &[&str], flags: &str, cache: Option<&Path>) -> Vec<Value> {
     assert_eq!(code, 0, "{a:?}: {stderr}");
     lines
 }
+#[track_caller]
 fn run_ok(prefix: &[&str], flags: &str) -> Vec<Value> {
     run_ok_in(prefix, flags, None)
 }
+#[track_caller]
 fn run_last(prefix: &[&str], flags: &str) -> Value {
     run_ok(prefix, flags).pop().unwrap()
 }
+#[track_caller]
 fn run_err_in(prefix: &[&str], flags: &str, exit: i32, want: &str, cache: Option<&Path>) -> Value {
     let mut a = argv(prefix, flags);
     a.push("--json");
@@ -77,6 +81,7 @@ fn run_err_in(prefix: &[&str], flags: &str, exit: i32, want: &str, cache: Option
     assert_eq!((code, e["code"].as_str()), (exit, Some(want)), "{a:?}: {e}");
     e
 }
+#[track_caller]
 fn run_err(prefix: &[&str], flags: &str, exit: i32, want: &str) -> Value {
     run_err_in(prefix, flags, exit, want, None)
 }

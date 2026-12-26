@@ -29,6 +29,27 @@ pub fn vstr(v: &Value) -> String {
 pub fn varr(v: &Value) -> &[Value] {
     v.as_array().unwrap_or_else(|| panic!("not an array: {v}"))
 }
+pub fn events_of<'a>(lines: &'a [Value], event: &str) -> Vec<&'a Value> {
+    lines.iter().filter(|v| v["event"] == event).collect()
+}
+pub fn first_event<'a>(lines: &'a [Value], event: &str) -> &'a Value {
+    lines
+        .iter()
+        .find(|v| v["event"] == event)
+        .unwrap_or_else(|| panic!("missing event `{event}` in {lines:?}"))
+}
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> T {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+#[track_caller]
+pub fn assert_no_temp_files(dir: &Path) {
+    let entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(folo_nn::io::TEMP_PREFIX))
+        .collect();
+    assert!(entries.is_empty(), "leftover temp files in {}: {entries:?}", dir.display());
+}
 
 pub fn write_files(root: &Path, files: &[(&str, &[u8])]) {
     for &(rel, bytes) in files {
@@ -53,6 +74,7 @@ pub fn argv<'a>(prefix: &[&'a str], flags: &'a str) -> Vec<&'a str> {
 }
 
 /// Recursively asserts that every key/value in `expected` matches `actual`.
+#[track_caller]
 pub fn assert_match(actual: &Value, expected: Value) {
     match (actual, &expected) {
         (Value::Object(a), Value::Object(e)) => {
@@ -99,6 +121,7 @@ pub fn run_cmd_json(cmd: &mut Command) -> (i32, Vec<Value>, String) {
     (code, json_lines(&stdout), stderr)
 }
 
+#[track_caller]
 pub fn folo_ok(args: &[&str]) -> Value {
     let (code, lines, stderr) = run_cmd_json(folo_cmd().args(args));
     let last = lines.into_iter().last().unwrap_or_else(|| panic!("empty stdout for {args:?}\n{stderr}"));
@@ -139,6 +162,21 @@ pub fn invalid_config(prefix: &[&str], flags: &str) -> Value {
     cmd_err(prefix, flags, 2, "invalid_config")
 }
 
+#[track_caller]
+pub fn assert_invalid_configs(prefix: &[&str], cases: &[&str]) {
+    for flags in cases {
+        invalid_config(prefix, flags);
+    }
+}
+
+#[track_caller]
+pub fn assert_cmd_errs(cases: &[(&[&str], &str, i32, &str)]) {
+    for &(prefix, flags, exit, code) in cases {
+        cmd_err(prefix, flags, exit, code);
+    }
+}
+
+#[track_caller]
 pub fn cmd_ok(prefix: &[&str], flags: &str) -> Value {
     folo_ok(&with_json(prefix, flags))
 }
@@ -158,9 +196,19 @@ pub fn omni_train<'a>(dataset: &'a Path, output: &'a Path) -> [&'a str; 6] {
     ["omni", "train", "--dataset", s(dataset), "--output", s(output)]
 }
 
+/// Arguments for resuming an omni training run.
+pub fn omni_resume<'a>(dataset: &'a Path, output: &'a Path, resume: &'a Path) -> [&'a str; 8] {
+    ["omni", "train", "--dataset", s(dataset), "--output", s(output), "--resume", s(resume)]
+}
+
 /// Arguments for a world training run.
 pub fn world_train<'a>(data: &'a Path, output: &'a Path) -> [&'a str; 6] {
     ["world", "train", "--data", s(data), "--out", s(output)]
+}
+
+/// Arguments for resuming a world training run.
+pub fn world_resume<'a>(data: &'a Path, resume: &'a Path, out: &'a Path) -> [&'a str; 8] {
+    ["world", "train", "--data", s(data), "--resume", s(resume), "--out", s(out)]
 }
 
 /// Arguments for policy training from weights or a checkpoint.
@@ -185,6 +233,7 @@ pub fn omni_detect<'a>(model: &'a Path, input: &'a str, path: &'a Path) -> [&'a 
     ["omni", "detect", "--model", s(model), input, s(path)]
 }
 
+#[track_caller]
 pub fn synth_cli(dir: &Path, images: usize, imgsz: usize, flags: &str) -> Vec<Value> {
     let (n, sz) = (images.to_string(), imgsz.to_string());
     let (code, lines, stderr) =
@@ -311,6 +360,7 @@ impl JsonPipe {
 }
 
 /// With the reader gone the producer must exit even if its input is still open.
+#[track_caller]
 pub fn assert_closed_reader(cmd: &mut Command) {
     let mut child = ChildGuard::new(
         cmd.args(["--stdin-rgb24", "2x1"])
@@ -442,6 +492,7 @@ pub fn mcp_folo_info(mut cmd: Command, timeout: Duration) -> String {
     info
 }
 
+#[track_caller]
 pub fn assert_mcp_mode(info: &str, mode: &str) {
     let (esc, raw) = (format!(r#"\"mode\":\"{mode}\""#), format!(r#""mode":"{mode}""#));
     assert!(info.contains(&esc) || info.contains(&raw), "{info}");
@@ -535,6 +586,28 @@ pub fn edit_folo_meta(path: &Path, f: impl FnOnce(&mut serde_json::Map<String, V
     std::fs::write(path, out).unwrap();
 }
 
+pub fn insert_meta_keys(path: &Path, pairs: &[(&str, &str)]) {
+    edit_folo_meta(path, |meta| {
+        for &(k, v) in pairs {
+            meta.insert(k.into(), Value::String(v.into()));
+        }
+    });
+}
+
+pub fn spawn_http_once(path: &str, response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}{path}"), handle)
+}
+
 pub fn read_folo_meta(path: &Path) -> BTreeMap<String, String> {
     let bytes = std::fs::read(path).unwrap();
     let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
@@ -555,6 +628,14 @@ pub fn described_arg<'a>(doc: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing argument {name} in {doc}"))
 }
 
+#[track_caller]
+pub fn assert_described_args(doc: &Value, checks: &[(&str, Value)]) {
+    for (name, expected) in checks {
+        assert_match(described_arg(doc, name), expected.clone());
+    }
+}
+
+#[track_caller]
 pub fn assert_describe_has(path: &[&str], field: &str, wants: &[&str]) -> Value {
     let mut args = vec!["describe"];
     args.extend_from_slice(path);
@@ -570,6 +651,12 @@ pub fn assert_describe_has(path: &[&str], field: &str, wants: &[&str]) -> Value 
     desc
 }
 
+#[track_caller]
+pub fn assert_describe_words(path: &[&str], field: &str, words: &str) -> Value {
+    let wants: Vec<&str> = words.split_whitespace().collect();
+    assert_describe_has(path, field, &wants)
+}
+
 /// The preset with the smallest measured median latency.
 pub fn fastest_preset(report: &Value) -> Option<&str> {
     varr(&report["presets"])
@@ -579,9 +666,97 @@ pub fn fastest_preset(report: &Value) -> Option<&str> {
         .as_str()
 }
 
+#[track_caller]
 pub fn assert_near(v: &Value, want: f64, tol: f64) {
     let got = v.as_f64().unwrap_or_else(|| panic!("expected number, got {v}"));
-    assert!((got - want).abs() < tol, "expected {want} +/- {tol}, got {got}");
+    assert!(
+        got.is_finite() && want.is_finite() && (got - want).abs() < tol,
+        "expected {want} +/- {tol}, got {got}"
+    );
+}
+
+pub fn tiny_omni(path: &Path, env: &str, ctx: usize) {
+    let _ = save_tiny_omni(path, env, ctx, false, true, false, None, 7);
+}
+
+pub fn save_custom_tiny_omni(path: &Path, class_names: &[&str], num_classes: usize, seed: u64) {
+    let mut cfg = folo_omni::OmniModelConfig::new(
+        folo_omni::OmniScale::TinyTest,
+        [32, 32],
+        num_classes,
+        2,
+        folo_world::WorldActionConfig::Discrete { num_actions: 4 },
+    );
+    if !class_names.is_empty() {
+        cfg = cfg.with_class_names(class_names.iter().map(|s| (*s).to_string()).collect());
+    }
+    let model = folo_omni::FoloOmniModel::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).unwrap();
+    let meta = folo_omni::OmniWeightsMeta::new(cfg, folo_world::OdeSolver::Euler, 1, None).unwrap();
+    folo_omni::save_omni_weights(path, &model, &meta, None).unwrap();
+}
+
+pub fn save_tiny_v2_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) {
+    let cfg = folo_vision::FoloV2Config::new("n", classes.len()).unwrap();
+    let mut m = folo_vision::FoloV2Model::with_rng(cfg, &mut folo_core::rng::Rng::seed(seed)).unwrap();
+    m.set_classes(classes.iter().map(|c| (*c).into()).collect()).unwrap();
+    m.set_imgsz(imgsz);
+    m.save(path).unwrap();
+}
+
+pub fn save_tiny_latent_omni_and_vae(
+    omni_path: &Path,
+    vae_path: &Path,
+    env_name: Option<&str>,
+    class_names: Option<Vec<String>>,
+    downsample: usize,
+    latent_channels: usize,
+    seed: u64,
+) {
+    let size = 32 * downsample;
+    let vae = save_vae(vae_path, seed + 100, 0.5, latent_channels, downsample);
+    let (space, act_cfg, classes) = if let Some(env_name) = env_name {
+        let env = folo_data::world::create_env(
+            env_name,
+            folo_data::world::EnvConfig {
+                resolution: [size as u32, size as u32],
+                max_steps: 16,
+                ..Default::default()
+            },
+        )
+        .expect("create env");
+        let space = env.action_space();
+        let act_cfg = folo_world::WorldActionConfig::from_action_space(&space).expect("action config");
+        let classes = class_names.unwrap_or_else(|| {
+            folo_data::world::env_entity_classes(env_name)
+                .expect("classes")
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect()
+        });
+        (Some(space), act_cfg, classes)
+    } else {
+        (None, folo_world::WorldActionConfig::Discrete { num_actions: 4 }, class_names.unwrap_or_default())
+    };
+    let mut cfg = folo_omni::OmniModelConfig::new(
+        folo_omni::OmniScale::TinyTest,
+        [size, size],
+        classes.len().max(1),
+        2,
+        act_cfg,
+    )
+    .with_latent(latent_channels, downsample)
+    .with_class_names(classes);
+    if space.is_some() {
+        cfg = cfg.with_reward_done(true);
+    }
+    let model = folo_omni::FoloOmniModel::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).unwrap();
+    let meta = folo_omni::OmniWeightsMeta::new(cfg, folo_world::OdeSolver::Euler, 1, space).unwrap();
+    folo_omni::save_omni_weights(omni_path, &model, &meta, None).unwrap();
+    let fp = folo_omni::vae_fingerprint(&vae).unwrap();
+    insert_meta_keys(
+        omni_path,
+        &[("folo.omni.vae_latent_scale", "0.5"), ("folo.omni.vae_fingerprint", &fp.to_string())],
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

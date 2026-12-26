@@ -14,7 +14,7 @@ use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
 use super::video_writer::VideoWriter;
-use super::{PredictSession, finalize_done_record, format_boxes_json, image_line, save_frame, timing_obj};
+use super::{PredictSession, format_boxes_json, image_line, save_frame};
 
 /// Collects every image under `sources` (recursively in name order), paired with its relative path.
 pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, CliError> {
@@ -189,32 +189,22 @@ pub(super) fn run_images(
     let saved_video = video_writer.map(VideoWriter::finish).transpose()?.flatten();
     let done = images.len() - failed;
     let mean = session.timing.mean(done);
-    let mut done_rec = json!({
-        "event": "done", "images": done, "failed": failed, "boxes": boxes,
-        "preset": session.effective.preset, "effective": session.effective,
-        "iou_alpha": session.resolved.iou_alpha,
-        "mean_timing": timing_obj(mean), "first_timing": session.timing.first.map(timing_obj),
-        "seconds": t_all.elapsed().as_secs_f64(), "saved_to": args.save.as_ref().map(record_path),
-    });
-    if args.save_video.is_some() {
-        done_rec["saved_video"] = json!(saved_video.as_ref().map(record_path));
-    }
-    finalize_done_record(&session, args, Some(out), &mut done_rec, unique_tracks.len());
+    let done_rec = session.build_done_record(
+        args,
+        mean,
+        t_all.elapsed().as_secs_f64(),
+        saved_video.as_deref(),
+        json!({ "images": done, "failed": failed, "boxes": boxes }),
+        Some(out),
+        unique_tracks.len(),
+    );
     out.record(&done_rec);
     print_effective_human(out, &session.effective);
-    let track_note = if session.tracker.is_some() {
-        format!(", {} unique track(s)", unique_tracks.len())
-    } else {
-        String::new()
-    };
-    let thresh_note = session.thresholds_human_note();
+    let (track_note, tail) =
+        session.footer_notes(args, unique_tracks.len(), "images", saved_video.as_deref());
     let warm = if done > 1 { "; the first image, with warm-up, left out" } else { "" };
-    let saved_note =
-        args.save.as_ref().map_or(String::new(), |d| format!("; annotated images in {}", json::path(d)));
-    let video_note =
-        saved_video.as_ref().map_or(String::new(), |p| format!("; annotated video in {}", json::path(p)));
     out.human(format!(
-        "{done} images, {boxes} boxes{track_note}; mean {:.1} ms (pre {:.1}, inference {:.1}, post {:.1}{warm}){thresh_note}{saved_note}{video_note}",
+        "{done} images, {boxes} boxes{track_note}; mean {:.1} ms (pre {:.1}, inference {:.1}, post {:.1}{warm}){tail}",
         mean[3], mean[0], mean[1], mean[2]
     ));
     if failed == images.len() {

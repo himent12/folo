@@ -17,7 +17,7 @@ use std::time::Instant;
 use folo_api::{EffectiveInference, json};
 use folo_data::ImageFormat;
 use folo_vision::preset::{
-    FAST_IOU, MultiViewMode, PresetOverrides, ProfileConfig, ResolvedInference, resolve_inference,
+    MultiViewMode, PresetOverrides, ProfileConfig, ResolvedInference, resolve_inference,
 };
 use folo_vision::tta::DEFAULT_TTA_SCALES;
 use folo_vision::{
@@ -35,13 +35,13 @@ use crate::output::{CliError, Out, record_path};
 use super::profile::{check_budget_ms, print_profile_human};
 use super::thresholds::LoadedThresholds;
 use super::{
-    ViewCounts, Views, check_edge_max_area_frac, check_fusion_iou, check_infer_args, check_iou_args,
-    check_pos, class_name, ensure_parent, has_explicit, invalid_config, load_edge_table, load_rank_table,
-    open_model, precision_of, write_atomic,
+    ViewCounts, Views, check_pos, class_name, ensure_parent, has_explicit, invalid_config, open_model,
+    precision_of, prepare_common_infer, write_atomic,
 };
 use images::{collect_images, run_images};
 use mjpeg::{HttpConnect, MjpegSource};
 use rgb24::Rgb24StdinSource;
+pub(crate) use rgb24::read_rgb24_record;
 use stream::{StreamOpenFn, StreamOpener, run_stream};
 use track::{build_track_config, track_det_conf};
 use video::{FfmpegVideoSource, probe_ffmpeg, resolve_ffmpeg_bin};
@@ -79,6 +79,51 @@ impl PredictSession {
                 )
             }
         })
+    }
+
+    fn footer_notes(
+        &self,
+        args: &PredictArgs,
+        unique_tracks: usize,
+        saved_label: &str,
+        saved_video: Option<&Path>,
+    ) -> (String, String) {
+        let track_note =
+            if self.tracker.is_some() { format!(", {unique_tracks} unique track(s)") } else { String::new() };
+        let saved_note = args
+            .save
+            .as_ref()
+            .map_or(String::new(), |d| format!("; annotated {saved_label} in {}", json::path(d)));
+        let video_note =
+            saved_video.map_or(String::new(), |p| format!("; annotated video in {}", json::path(p)));
+        (track_note, format!("{}{saved_note}{video_note}", self.thresholds_human_note()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_done_record(
+        &self,
+        args: &PredictArgs,
+        mean: [f64; 4],
+        elapsed_secs: f64,
+        saved_video: Option<&Path>,
+        extra: Value,
+        human: Option<Out>,
+        unique_tracks: usize,
+    ) -> Value {
+        let mut done_rec = crate::world::rollout::merge_json(
+            extra,
+            json!({
+                "event": "done", "preset": self.effective.preset, "effective": self.effective,
+                "iou_alpha": self.resolved.iou_alpha, "mean_timing": timing_obj(mean),
+                "first_timing": self.timing.first.map(timing_obj), "seconds": elapsed_secs,
+                "saved_to": args.save.as_ref().map(record_path),
+            }),
+        );
+        if args.save_video.is_some() {
+            done_rec["saved_video"] = json!(saved_video.map(record_path));
+        }
+        finalize_done_record(self, args, human, &mut done_rec, unique_tracks);
+        done_rec
     }
 }
 
@@ -500,33 +545,15 @@ struct Prepared {
 }
 
 fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, Prepared), CliError> {
-    check_fusion_iou(args.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
-    check_iou_args("predict", args.iou_alpha, args.iou_rank_blend)?;
-    check_edge_max_area_frac("predict", args.edge_max_area_frac)?;
-    let rank_table = load_rank_table("predict", args.rank_table.as_deref(), args.score, args.iou_alpha)?;
-    let edge_table = load_edge_table("predict", args.edge_table.as_deref(), args.refine_edges)?;
-    check_infer_args(
-        "predict",
-        args.conf,
-        args.iou.unwrap_or(FAST_IOU),
-        args.max_det,
-        args.imgsz,
-        bounds::INFER_IMGSZ,
-        Some(args.batch),
-    )?;
+    let (views, mut overrides) =
+        prepare_common_infer!("predict", *args, bounds::INFER_IMGSZ, args.square.then_some(false))?;
     check_pos("predict", "--vid-stride", args.vid_stride as u64)?;
     if let Some(limit) = args.max_frames {
         check_pos("predict", "--max-frames", limit as u64)?;
     }
-    if args.auto_size && args.batch != 1 {
-        return Err(invalid_config("predict", "--auto-size requires --batch 1"));
-    }
     if let Some(budget_ms) = args.budget_ms {
         check_budget_ms("predict", budget_ms)?;
     }
-    super::check_paired_size("predict", args.imgsz, args.paired_imgsz)?;
-    let pyramid =
-        super::pyramid_sizes("predict", &args.pyramid_sizes, args.adaptive_pyramid, args.adaptive_pair)?;
     let options = build_predict_options(args)?;
     let tracking = build_track_config(args)?;
     if let Some(ffmpeg) = args.ffmpeg.as_deref()
@@ -549,16 +576,6 @@ fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, Prepared), CliE
     if let PredictInput::Images = &input {
         check_save_outside(args.save.as_deref(), &args.sources)?;
     }
-    let views = Views {
-        auto_size: args.auto_size,
-        fit_area: args.fit_area,
-        paired: args.paired_imgsz,
-        pyramid,
-        refine_pyramid: args.refine_pyramid,
-        adaptive_pyramid: args.adaptive_pyramid,
-        adaptive_pair: args.adaptive_pair,
-        tta_hflip: args.tta_hflip,
-    };
     let standard = if options.tile.is_some() {
         MultiViewMode::Tile
     } else if options.tta.is_some() {
@@ -566,25 +583,7 @@ fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, Prepared), CliE
     } else {
         MultiViewMode::SinglePass
     };
-    let overrides = PresetOverrides {
-        imgsz: args.imgsz,
-        rect: args.square.then_some(false),
-        conf: has_explicit(&args.explicit, "conf").then_some(args.conf),
-        iou: args.iou,
-        max_det: has_explicit(&args.explicit, "max_det").then_some(args.max_det as usize),
-        head: args.head.map(Into::into),
-        fusion: args.fusion.fusion.map(Into::into),
-        fusion_iou: args.fusion.fusion_iou,
-        score: args.score.map(Into::into),
-        iou_alpha: has_explicit(&args.explicit, "iou_alpha").then_some(args.iou_alpha),
-        iou_rank_blend: has_explicit(&args.explicit, "iou_rank_blend").then_some(args.iou_rank_blend),
-        rank_table,
-        refine_edges: super::profile::toggle(args.refine_edges, args.no_refine_edges),
-        edge_max_area_frac: args.edge_max_area_frac,
-        edge_table,
-        multi_view: views.mode(standard),
-        ..PresetOverrides::default()
-    };
+    overrides.multi_view = views.mode(standard);
     Ok((input, Prepared { views, overrides, options, tracking }))
 }
 

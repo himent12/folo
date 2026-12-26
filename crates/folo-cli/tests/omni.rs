@@ -20,8 +20,9 @@ mod temporal_confidence;
 use std::path::Path;
 
 use common::{
-    assert_describe_has, assert_match, cmd_err, cmd_json, cmd_lines, cmd_ok, described_arg, invalid_config,
-    omni_detect, omni_train, s, save_tiny_omni, synth_arena, synth_cli, varr, write_rgb,
+    assert_cmd_errs, assert_describe_words, assert_described_args, assert_match, cmd_err, cmd_json,
+    cmd_lines, cmd_ok, described_arg, events_of, first_event, invalid_config, omni_detect, omni_resume,
+    omni_train, read_json, s, save_tiny_omni, synth_arena, synth_cli, tiny_omni, varr, write_rgb,
 };
 use folo_api::{OmniEvalReport, OmniRealWorldScorecard};
 use folo_core::rng::Rng;
@@ -31,201 +32,71 @@ use folo_test_support::TestDir;
 use folo_world::WorldActionConfig;
 use serde_json::json;
 
-fn tiny_omni(path: &Path, env: &str, ctx: usize) {
-    let _ = save_tiny_omni(path, env, ctx, false, true, false, None, 7);
-}
-
 #[test]
 fn describe_omni_covers_every_subcommand_and_flag() {
-    assert_describe_has(
-        &["omni"],
-        "subcommands",
-        &[
-            "synth",
-            "train",
-            "rl-train",
-            "rl-fit",
-            "detect",
-            "diagnose",
-            "rollout",
-            "plan",
-            "bench",
-            "readiness",
-            "export",
-        ],
-    );
-    assert_describe_has(
-        &["omni", "readiness"],
-        "args",
-        &["baseline", "weights", "env", "episodes", "seed", "conf", "iou", "device", "out"],
-    );
-    let train = assert_describe_has(
+    for &(path, field, wants) in &[
+        (
+            &["omni"][..],
+            "subcommands",
+            "synth train rl-train rl-fit detect diagnose rollout plan bench readiness export",
+        ),
+        (&["omni", "readiness"], "args", "baseline weights env episodes seed conf iou device out"),
+        (
+            &["omni", "rollout"],
+            "args",
+            "model vae env image dataset device color_feedback motion_feedback forecast_noise refine_forecast_boxes",
+        ),
+        (
+            &["omni", "plan"],
+            "args",
+            "model vae strategy horizon samples objectives policy policy_prior_fraction policy_prior_weight env image device",
+        ),
+        (&["omni", "rl-fit"], "args", "weights vae dataset output device tensor_cores"),
+        (
+            &["omni", "rl-train"],
+            "args",
+            "weights vae dataset output resume objectives iterations batch_size horizon gamma lambda actor_lr critic_lr offline_critic_weight bc_weight steps solver hidden_dim critics amp no_amp seed device",
+        ),
+    ] {
+        assert_describe_words(path, field, wants);
+    }
+    let train = assert_describe_words(
         &["omni", "train"],
         "args",
-        &[
-            "dataset",
-            "output",
-            "scale",
-            "mode",
-            "device",
-            "steps",
-            "batch",
-            "lr",
-            "resume",
-            "transfer_from",
-            "rare_class_oversample",
-            "sota",
-            "motion_flow_weight",
-            "jepa_cosine_weight",
-            "jepa_use_ema_target",
-            "no_jepa_use_ema_target",
-            "context_corrupt_prob",
-            "freeze_encoder_epochs",
-            "encoder_lr_scale",
-            "dynamics_lr_scale",
-            "best_metric",
-            "aux_vision",
-            "aux_vision_every",
-            "aux_vision_weight",
-            "vae",
-            "p2_head",
-            "seed",
-            "amp",
-        ],
+        "dataset output scale mode device steps batch lr resume transfer_from rare_class_oversample sota motion_flow_weight jepa_cosine_weight jepa_use_ema_target no_jepa_use_ema_target context_corrupt_prob freeze_encoder_epochs encoder_lr_scale dynamics_lr_scale best_metric aux_vision aux_vision_every aux_vision_weight vae p2_head seed amp",
     );
-    let detect = assert_describe_has(
+    let detect = assert_describe_words(
         &["omni", "detect"],
         "args",
-        &[
-            "model",
-            "vae",
-            "image",
-            "frames",
-            "stdin_rgb24",
-            "reset_tags",
-            "dataset",
-            "predictive_fusion",
-            "anticipate",
-            "no_anticipate",
-            "temporal_confidence",
-            "conf",
-            "iou",
-            "device",
-        ],
+        "model vae image frames stdin_rgb24 reset_tags dataset predictive_fusion anticipate no_anticipate temporal_confidence conf iou device",
     );
-    assert_describe_has(
-        &["omni", "rollout"],
-        "args",
-        &[
-            "model",
-            "vae",
-            "env",
-            "image",
-            "dataset",
-            "device",
-            "color_feedback",
-            "motion_feedback",
-            "forecast_noise",
-            "refine_forecast_boxes",
-        ],
-    );
-    assert_describe_has(
-        &["omni", "plan"],
-        "args",
-        &[
-            "model",
-            "vae",
-            "strategy",
-            "horizon",
-            "samples",
-            "objectives",
-            "policy",
-            "policy_prior_fraction",
-            "policy_prior_weight",
-            "env",
-            "image",
-            "device",
-        ],
-    );
-    assert_describe_has(
-        &["omni", "rl-fit"],
-        "args",
-        &["weights", "vae", "dataset", "output", "device", "tensor_cores"],
-    );
-    assert_describe_has(
-        &["omni", "rl-train"],
-        "args",
-        &[
-            "weights",
-            "vae",
-            "dataset",
-            "output",
-            "resume",
-            "objectives",
-            "iterations",
-            "batch_size",
-            "horizon",
-            "gamma",
-            "lambda",
-            "actor_lr",
-            "critic_lr",
-            "offline_critic_weight",
-            "bc_weight",
-            "steps",
-            "solver",
-            "hidden_dim",
-            "critics",
-            "amp",
-            "no_amp",
-            "seed",
-            "device",
-        ],
-    );
-    let bench = assert_describe_has(
+    let bench = assert_describe_words(
         &["omni", "bench"],
         "args",
-        &["model", "vae", "env", "episodes", "horizon", "eval_autonomous", "eval_passive_stress"],
+        "model vae env episodes horizon eval_autonomous eval_passive_stress",
     );
-    let diagnose = assert_describe_has(
+    let diagnose = assert_describe_words(
         &["omni", "diagnose"],
         "args",
+        "model vae dataset split conf nms_conf iou max_det center_radius nwd_scale iou_alpha stal_min_px min_box_size nwd_weight batch max_images device out",
+    );
+    assert_described_args(
+        &diagnose,
         &[
-            "model",
-            "vae",
-            "dataset",
-            "split",
-            "conf",
-            "nms_conf",
-            "iou",
-            "max_det",
-            "center_radius",
-            "nwd_scale",
-            "iou_alpha",
-            "stal_min_px",
-            "min_box_size",
-            "nwd_weight",
-            "batch",
-            "max_images",
-            "device",
-            "out",
+            ("nwd_scale", json!({"bounds": {"exclusive_minimum": 0.0}})),
+            ("stal_min_px", json!({"bounds": {"minimum": 0.0}})),
+            ("batch", json!({"bounds": {"minimum": 1}})),
         ],
     );
-    assert_match(described_arg(&diagnose, "nwd_scale"), json!({"bounds": {"exclusive_minimum": 0.0}}));
-    assert_match(described_arg(&diagnose, "stal_min_px"), json!({"bounds": {"minimum": 0.0}}));
-    assert_match(described_arg(&diagnose, "batch"), json!({"bounds": {"minimum": 1}}));
-    assert_match(
-        described_arg(&train, "rare_class_oversample"),
-        json!({"bounds": {"minimum": 1, "maximum": 16}}),
-    );
-    assert_match(described_arg(&train, "dfl_margin"), json!({"bounds": {"minimum": 0, "maximum": 4}}));
-    assert_match(described_arg(&train, "mal_gamma"), json!({"bounds": {"minimum": 0.0, "maximum": 5.0}}));
-    assert_match(
-        described_arg(&train, "box_nwd_weight"),
-        json!({"bounds": {"minimum": 0.0, "maximum": 1.0}}),
-    );
-    assert_match(
-        described_arg(&train, "tal_nwd_weight"),
-        json!({"bounds": {"minimum": 0.0, "maximum": 1.0}}),
+    assert_described_args(
+        &train,
+        &[
+            ("rare_class_oversample", json!({"bounds": {"minimum": 1, "maximum": 16}})),
+            ("dfl_margin", json!({"bounds": {"minimum": 0, "maximum": 4}})),
+            ("mal_gamma", json!({"bounds": {"minimum": 0.0, "maximum": 5.0}})),
+            ("box_nwd_weight", json!({"bounds": {"minimum": 0.0, "maximum": 1.0}})),
+            ("tal_nwd_weight", json!({"bounds": {"minimum": 0.0, "maximum": 1.0}})),
+        ],
     );
     assert_match(described_arg(&detect, "reset_tags"), json!({"requires": ["--stdin-rgb24"]}));
     for (desc, name) in [
@@ -313,14 +184,8 @@ fn omni_train_joint_resume_transfer_and_modes() {
     let best_before_resume = std::fs::read(&best_weights).unwrap();
 
     // Resume in place: step reports 1/1 (total 3) and preserves existing best.folo.
-    let res_lines = cmd_lines(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&run1), "--resume", s(&last_ckpt)],
-        "--device cpu --steps 1",
-    );
-    assert_match(
-        res_lines.iter().find(|v| v["event"] == "step").unwrap(),
-        json!({"step": 1, "target_steps": 1, "total_step": 3}),
-    );
+    let res_lines = cmd_lines(&omni_resume(&ds, &run1, &last_ckpt), "--device cpu --steps 1");
+    assert_match(first_event(&res_lines, "step"), json!({"step": 1, "target_steps": 1, "total_step": 3}));
     assert_match(res_lines.last().unwrap(), json!({"event": "done", "steps_completed": 3}));
     assert_eq!(std::fs::read(&best_weights).unwrap(), best_before_resume);
 
@@ -367,8 +232,7 @@ fn omni_train_rare_class_oversample_epochs_steps_and_resume() {
     synth_arena("omni", &ds, "--episodes 3 --steps 5 --size 32 --val-fraction 0.0 --seed 21");
 
     let sidecar_path = ds.join("train_boxes.json");
-    let mut sidecar: WorldBoxSidecar =
-        serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+    let mut sidecar: WorldBoxSidecar = read_json(&sidecar_path);
     let first_ep = sidecar.episodes.keys().next().unwrap().clone();
     for (ep_id, frames) in &mut sidecar.episodes {
         for (fi, boxes) in frames.iter_mut().enumerate() {
@@ -401,7 +265,7 @@ fn omni_train_rare_class_oversample_epochs_steps_and_resume() {
     );
     assert_match(&st, json!({"rare_class_oversample": 4, "steps_completed": 2}));
     let st_ckpt = run_st.join("weights/last.folo");
-    let res_args = ["omni", "train", "--dataset", s(&ds), "--output", s(&run_st), "--resume", s(&st_ckpt)];
+    let res_args = omni_resume(&ds, &run_st, &st_ckpt);
     invalid_config(&res_args, "--device cpu --steps 1 --rare-class-oversample 2");
     assert_match(
         &cmd_ok(&res_args, "--device cpu --steps 1 --rare-class-oversample 4"),
@@ -448,11 +312,8 @@ fn omni_train_rare_class_oversample_epochs_steps_and_resume() {
     let ref_out = ref_trainer.run_steps(1, None, None).unwrap();
     assert_eq!((ref_out.steps_completed, ref_out.steps_skipped), (steps_before + 1, 0));
 
-    let ga_lines = cmd_lines(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_ga), "--resume", s(&ga_ckpt)],
-        "--device cpu --steps 1",
-    );
-    let step_evs: Vec<_> = ga_lines.iter().filter(|v| v["event"] == "step").collect();
+    let ga_lines = cmd_lines(&omni_resume(&ds, &run_ga, &ga_ckpt), "--device cpu --steps 1");
+    let step_evs = events_of(&ga_lines, "step");
     assert_eq!(step_evs.len(), 1);
     assert_match(step_evs[0], json!({"total_step": steps_before + 1, "skipped": false}));
     assert_match(ga_lines.last().unwrap(), json!({"steps_completed": steps_before + 1, "steps_skipped": 0}));
@@ -485,7 +346,7 @@ fn omni_detect_single_temporal_and_anticipate() {
         &omni_detect(&model, "--frames", &frames_dir),
         "--predictive-fusion on --anticipate 2 --actions 1,2 --device cpu",
     );
-    let fe: Vec<_> = lines.iter().filter(|v| v["event"] == "frame").collect();
+    let fe = events_of(&lines, "frame");
     assert_eq!((fe.len(), &fe[0]["used_prior"], &fe[1]["used_prior"]), (2, &json!(false), &json!(true)));
     let done = lines.last().unwrap();
     assert_match(done, json!({"event": "done", "mode": "temporal", "predictive_fusion": true}));
@@ -502,16 +363,12 @@ fn omni_detect_single_temporal_and_anticipate() {
     // Non-model-sized image (64x48 on 32x32 model): single and temporal emit identical scaled boxes.
     let rect_img = dir.join("rect_64x48.png");
     write_rgb(&rect_img, 64, 48, [80, 140, 200]);
-    let (sc, sl, se) =
-        cmd_json(&omni_detect(&model, "--image", &rect_img), "--conf 0.001 --iou 0.7 --device cpu");
-    let (tc, tl, te) = cmd_json(
+    let sl = cmd_lines(&omni_detect(&model, "--image", &rect_img), "--conf 0.001 --iou 0.7 --device cpu");
+    let tl = cmd_lines(
         &omni_detect(&model, "--image", &rect_img),
         "--anticipate 1 --conf 0.001 --iou 0.7 --device cpu",
     );
-    assert!(sc == 0 && tc == 0, "{se}\n{te}");
-    let sf = sl.iter().find(|v| v["event"] == "frame").unwrap();
-    let tf = tl.iter().find(|v| v["event"] == "frame").unwrap();
-    let ta = tl.iter().find(|v| v["event"] == "anticipate").unwrap();
+    let (sf, tf, ta) = (first_event(&sl, "frame"), first_event(&tl, "frame"), first_event(&tl, "anticipate"));
     assert_eq!(
         (&sf["image"], &tf["image"], &ta["image"]),
         (&json!([64, 48]), &json!([64, 48]), &json!([64, 48]))
@@ -557,7 +414,7 @@ fn omni_detect_single_temporal_and_anticipate() {
         &omni_detect(&cal_model_p, "--image", &img),
         "--anticipate 2 --conf 0.001 --iou 0.7 --device cpu",
     );
-    let ant_evs: Vec<_> = cl.iter().filter(|v| v["event"] == "anticipate").collect();
+    let ant_evs = events_of(&cl, "anticipate");
     assert_eq!(ant_evs.len(), 2);
     let r1 = ant_evs[0]["uncertainty"]["reliability"].as_f64().expect("h=1 anticipate uncertainty");
     let r2 = ant_evs[1]["uncertainty"]["reliability"].as_f64().expect("h=2 anticipate uncertainty");
@@ -580,7 +437,7 @@ fn omni_rollout_env_and_image_with_saved_frames() {
         &["omni", "rollout", "--model", s(&model), "--env", "arena"],
         "--actions 1,2,3 --horizon 3 --solver heun --denoise-steps 1 --device cpu",
     );
-    let steps: Vec<_> = lines.iter().filter(|v| v["event"] == "step").collect();
+    let steps = events_of(&lines, "step");
     assert_eq!(steps.len(), 3);
     for st in steps {
         assert!(
@@ -685,7 +542,7 @@ fn omni_plan_strategies_and_objectives() {
             &["omni", "plan", "--model", s(&model), "--image", s(&img), "--strategy", strategy],
             &format!("{extra} --denoise-steps 1 --steps 1 --device cpu"),
         );
-        assert!(lines.iter().find(|v| v["event"] == "decision").unwrap()["imagined_reward"].is_number());
+        assert!(first_event(&lines, "decision")["imagined_reward"].is_number());
         let done = lines.last().unwrap();
         assert_match(done, json!({"event": "done", "strategy": strategy}));
         assert!(done["mean_planning_ms"].as_f64().unwrap() >= 0.0);
@@ -722,8 +579,7 @@ fn omni_bench_and_export() {
             && report.world.psnr_1.is_some()
             && report.speed.rollout_fps >= 0.0
     );
-    let saved: OmniEvalReport =
-        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    let saved: OmniEvalReport = read_json(&report_path);
     assert_eq!(saved.fingerprint, report.fingerprint);
 
     let (auto_code, auto_lines, auto_stderr) = cmd_json(
@@ -894,9 +750,9 @@ fn omni_error_codes_and_invalid_args() {
     let (out_d, out_fp) = (dir.join("out"), dir.join("out.folo"));
     let (ms, bs, out_s, out_f) = (s(&model), s(&bogus), s(&out_d), s(&out_fp));
 
-    for (prefix, flags, exit, code) in [
+    assert_cmd_errs(&[
         (
-            &["omni", "synth", "--env", "nonexistent", "--out", out_s][..],
+            &["omni", "synth", "--env", "nonexistent", "--out", out_s],
             "--episodes 1 --steps 2 --size 32",
             3,
             "world_env_not_found",
@@ -939,7 +795,5 @@ fn omni_error_codes_and_invalid_args() {
         ),
         (&["omni", "detect", "--model", ms], "", 2, "usage"),
         (&["omni", "export", "--model", ms, "--info", "--output", out_f], "", 2, "usage"),
-    ] {
-        cmd_err(prefix, flags, exit, code);
-    }
+    ]);
 }

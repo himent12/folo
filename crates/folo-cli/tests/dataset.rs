@@ -19,9 +19,11 @@ fn synth(t: &TestDir, name: &str, flags: &str) -> PathBuf {
     dir
 }
 
+#[track_caller]
 fn ds_ok(sub: &str, p: &Path, flags: &str) -> Value {
     cmd_ok(&["dataset", sub, s(p)], flags)
 }
+#[track_caller]
 fn ds_err(sub: &str, p: &Path, f: &str, exit: i32, code: &str) -> Value {
     cmd_err(&["dataset", sub, s(p)], f, exit, code)
 }

@@ -16,19 +16,17 @@ use std::time::Instant;
 use folo_api::json;
 use folo_core::{DType, Device};
 use folo_data::{Dataset, Split};
-use folo_nn::io::{
-    FoloFile, Metadata, ModelFile, Purpose, SoupOptions, SoupSummary, Source, soup_to_bytes_allow_single,
-    validate_soup_inputs,
-};
+use folo_nn::io::{FoloFile, Metadata, SoupOptions, SoupSummary, Source, validate_soup_inputs};
 use folo_vision::Detector;
 use folo_vision::predict::f16_unavailable;
-use folo_vision::train::{BnRecalReport, can_place, default_workers, recalibrate_bn_stats, resolve_device};
+use folo_vision::train::{BnRecalReport, default_workers};
 use folo_vision::val::{ValConfig, validate_detector};
 use serde_json::{Value, json};
 
 use super::{
-    RecalInfo, RecalProvenance, check_greedy_imgsz, check_recal_imgsz, check_recal_report,
-    finalize_and_save_detector, precheck_detectors, soup_nn_err,
+    RecalInfo, RecalProvenance, check_soup_imgsz, empty_split_err, finalize_and_save_detector,
+    open_non_empty_split, precheck_detectors, recalibrate_on_device, resolve_soup_device, soup_nn_err,
+    soup_to_detector,
 };
 use crate::bench::rt_err;
 use crate::cli::FormatArg;
@@ -112,64 +110,24 @@ fn json_metric(v: f64) -> Value {
 impl GreedyReport {
     /// Structured JSON for `--json` stdout output (normalized forward-slash paths).
     pub(super) fn to_json(&self) -> Value {
-        let candidates: Vec<Value> = self
-            .candidates
-            .iter()
-            .map(|c| {
-                json!({
-                    "index": c.index,
-                    "path": json::path(&c.path),
-                    "source": c.source.as_str(),
-                    "map50_95": json_metric(c.map50_95),
-                    "map50": json_metric(c.map50),
-                    "rank": c.rank,
-                })
-            })
-            .collect();
-        let trials: Vec<Value> = self
-            .trials
-            .iter()
-            .map(|t| {
-                json!({
-                    "step": t.step,
-                    "candidate_index": t.candidate_index,
-                    "path": json::path(&t.path),
-                    "soup_size": t.soup_size,
-                    "map50_95": json_metric(t.map50_95),
-                    "map50": json_metric(t.map50),
-                    "delta_map50_95": json_metric(t.delta_map50_95),
-                    "accepted": t.accepted,
-                })
-            })
-            .collect();
-        let selected: Vec<String> = self.selected_paths.iter().map(json::path).collect();
-        json!({
-            "data": json::path(&self.greedy_data),
-            "min_delta": self.min_delta,
-            "imgsz": self.imgsz,
-            "batch": self.batch,
-            "eval_dtype": self.eval_dtype,
-            "val_images": self.val_images,
-            "total_candidates": self.candidates.len(),
-            "candidates": candidates,
-            "trials": trials,
-            "selected": selected,
-            "selected_indices": self.selected_indices,
-            "best_single_map50_95": self.best_single_map50_95,
-            "final_map50_95": self.final_map50_95,
-            "delta_map50_95": self.delta_map50_95,
-        })
+        self.serialize(false)
     }
 
     /// Compact provenance stored inside the output `.folo` header's `folo.soup.greedy` (basenames only).
     fn to_provenance_json(&self) -> Value {
+        self.serialize(true)
+    }
+
+    fn serialize(&self, provenance: bool) -> Value {
+        let fmt_path = |p: &Path| if provenance { file_label(p) } else { json::path(p) };
+        let (cand_key, trial_key) = if provenance { ("name", "candidate") } else { ("path", "path") };
         let candidates: Vec<Value> = self
             .candidates
             .iter()
             .map(|c| {
                 json!({
                     "index": c.index,
-                    "name": file_label(&c.path),
+                    cand_key: fmt_path(&c.path),
                     "source": c.source.as_str(),
                     "map50_95": json_metric(c.map50_95),
                     "map50": json_metric(c.map50),
@@ -184,7 +142,7 @@ impl GreedyReport {
                 json!({
                     "step": t.step,
                     "candidate_index": t.candidate_index,
-                    "candidate": file_label(&t.path),
+                    trial_key: fmt_path(&t.path),
                     "soup_size": t.soup_size,
                     "map50_95": json_metric(t.map50_95),
                     "map50": json_metric(t.map50),
@@ -193,8 +151,8 @@ impl GreedyReport {
                 })
             })
             .collect();
-        let selected: Vec<String> = self.selected_paths.iter().map(|p| file_label(p)).collect();
-        json!({
+        let selected: Vec<String> = self.selected_paths.iter().map(|p| fmt_path(p)).collect();
+        let mut doc = json!({
             "min_delta": self.min_delta,
             "imgsz": self.imgsz,
             "batch": self.batch,
@@ -207,7 +165,12 @@ impl GreedyReport {
             "best_single_map50_95": self.best_single_map50_95,
             "final_map50_95": self.final_map50_95,
             "delta_map50_95": self.delta_map50_95,
-        })
+        });
+        if !provenance {
+            doc["data"] = json!(json::path(&self.greedy_data));
+            doc["total_candidates"] = json!(self.candidates.len());
+        }
+        doc
     }
 }
 
@@ -242,19 +205,6 @@ fn should_accept_trial(trial_ap: f64, best_ap: f64, min_delta: f64) -> bool {
     trial_ap.is_finite() && best_ap.is_finite() && trial_ap > best_ap + min_delta
 }
 
-fn empty_split_err(data: &Path, split_name: &str, purpose: &str, has_issues: bool) -> CliError {
-    let hint = if has_issues {
-        json::cli_command(
-            "run `folo dataset check {data}` to inspect missing/corrupt images or malformed labels",
-            &[("data", data)],
-        )
-    } else {
-        format!("pass a dataset with a non-empty `{split_name}` split")
-    };
-    rt_err("invalid_dataset", format!("{} has no {split_name} images for {purpose}", json::path(data)))
-        .hint(hint)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_and_score_subset(
     resolved: &[PathBuf],
@@ -270,41 +220,21 @@ fn build_and_score_subset(
     recal: Option<&RecalRuntime>,
 ) -> Result<(BuiltWinner, f64, f64), CliError> {
     let subset: Vec<(PathBuf, f32)> = indices.iter().map(|&i| (resolved[i].clone(), 1.0)).collect();
-    let unfused_opts = SoupOptions { use_ema, fuse_bn: false };
-    let (bytes, summary) = soup_to_bytes_allow_single(&subset, &unfused_opts).map_err(soup_nn_err)?;
+    let (mut detector, meta, summary) = soup_to_detector(&subset, use_ema, true, false)?;
 
-    let file = ModelFile::from_bytes(bytes).map_err(soup_nn_err)?;
-    let meta = file.metadata().clone();
-    let (mut detector, _) = Detector::from_file(&file, Purpose::Inference).map_err(soup_nn_err)?;
-    drop(file);
-
-    let recal_report = if let Some(rc) = recal {
-        if detector.is_fused() {
-            return Err(rt_err(
-                "invalid_weights",
-                "cannot recalibrate BatchNorm on a fused detector: Conv+BN layers are already folded",
-            ));
-        }
-        if !device.is_cpu() {
-            detector.to_device(device).map_err(|e| engine_error("weights soup", e.into()))?;
-        }
-        let report = recalibrate_bn_stats(
-            &detector,
+    let recal_report = match recal {
+        Some(rc) => Some(recalibrate_on_device(
+            &mut detector,
+            device,
             Arc::clone(&rc.train_ds),
             eval_imgsz,
-            batch as usize,
+            batch,
             workers,
             rc.seed,
             rc.batches,
-        )
-        .map_err(|e| engine_error("weights soup", e))?;
-        check_recal_report(&report)?;
-        if !device.is_cpu() {
-            detector.to_device(Device::Cpu).map_err(|e| engine_error("weights soup", e.into()))?;
-        }
-        Some(report)
-    } else {
-        None
+            true,
+        )?),
+        None => None,
     };
 
     // Fuse and cast on a detached CPU F32 clone before uploading so the cached winning detector keeps
@@ -321,9 +251,11 @@ fn build_and_score_subset(
         .map_err(|e| engine_error("weights soup", e))?;
     drop(eval_det);
 
-    let map50_95 = f64::from(val_res.report.map50_95);
-    let map50 = f64::from(val_res.report.map50);
-    Ok((BuiltWinner { detector, meta, summary, recal_report }, map50_95, map50))
+    Ok((
+        BuiltWinner { detector, meta, summary, recal_report },
+        f64::from(val_res.report.map50_95),
+        f64::from(val_res.report.map50),
+    ))
 }
 
 pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result<GreedyOutcome, CliError> {
@@ -340,11 +272,7 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
         None => {
             for (path, &sz) in resolved.iter().zip(&stored_imgszs) {
                 let from = format!("{}'s stored imgsz (pass --imgsz)", json::path(path));
-                if require_unfused {
-                    check_recal_imgsz(sz, &from)?;
-                } else {
-                    check_greedy_imgsz(sz, &from)?;
-                }
+                check_soup_imgsz(sz, require_unfused, &from)?;
             }
             stored_imgszs[0]
         }
@@ -369,39 +297,11 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
             }
             (ds.val, Some(ds.train))
         }
-        Some(rc) => {
-            let (val_ds, _) = open_dataset_splits_path(cfg.greedy_data, fmt, &[Split::Val])?;
-            if val_ds.val.is_empty() {
-                return Err(empty_split_err(
-                    cfg.greedy_data,
-                    "val",
-                    "greedy model soup",
-                    !val_ds.report.issues.is_empty(),
-                ));
-            }
-            let (train_ds, _) = open_dataset_splits_path(&rc.data, fmt, &[Split::Train])?;
-            if train_ds.train.is_empty() {
-                return Err(empty_split_err(
-                    &rc.data,
-                    "train",
-                    "BatchNorm recalibration",
-                    !train_ds.report.issues.is_empty(),
-                ));
-            }
-            (val_ds.val, Some(train_ds.train))
-        }
-        None => {
-            let (val_ds, _) = open_dataset_splits_path(cfg.greedy_data, fmt, &[Split::Val])?;
-            if val_ds.val.is_empty() {
-                return Err(empty_split_err(
-                    cfg.greedy_data,
-                    "val",
-                    "greedy model soup",
-                    !val_ds.report.issues.is_empty(),
-                ));
-            }
-            (val_ds.val, None)
-        }
+        Some(rc) => (
+            open_non_empty_split(cfg.greedy_data, fmt, Split::Val, "greedy model soup")?,
+            Some(open_non_empty_split(&rc.data, fmt, Split::Train, "BatchNorm recalibration")?),
+        ),
+        None => (open_non_empty_split(cfg.greedy_data, fmt, Split::Val, "greedy model soup")?, None),
     };
 
     let val_classes = val_part.class_names().len();
@@ -425,9 +325,7 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
 
     // 3. Initialize device and evaluation precision (`--half` applies only to GPU validation; recalibration
     //    and saved weights always stay F32).
-    crate::engine::init_device(cfg.device_spec);
-    let device = resolve_device(cfg.device_spec).map_err(|e| engine_error("weights soup", e))?;
-    can_place(device).map_err(|e| engine_error("weights soup", e))?;
+    let device = resolve_soup_device(cfg.device_spec)?;
     let half_fallback = cfg.half.then(|| f16_unavailable(device)).flatten();
     if let Some(why) = &half_fallback {
         eprintln!("note: --half: {why}");

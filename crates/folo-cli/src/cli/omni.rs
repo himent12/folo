@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand, ValueEnum};
 
 use super::bounds::{define_args, impl_enum_map};
-use super::{ForecastNoiseArg, SplitArg, WorldPolicyArg, WorldSolverArg};
+use super::{SplitArg, WorldPolicyArg, WorldSolverArg};
 
 /// `folo omni`: unified Vision + World Model (`FoloOmniModel`) workflows — box-annotated synthetic
 /// datasets, joint/vision-only/self-supervised training, single-frame & temporal predictive
@@ -301,66 +301,32 @@ define_args! {
         /// Enable deterministic EMA running-scale balancing between flow and detection losses in `joint` mode.
         #[arg(long)]
         pub adaptive_task_balance: bool,
-        /// Location loss for current-frame classes with boxes smaller than one finest detection cell (P3 stride 8 by default, or P2 stride 4 with `--p2-head`; default 0).
-        #[arg(long, value_name = "W")]
-        pub subcell_weight: Option<f32>,
-        /// STAL minimum GT scale in pixels for tiny-object TAL assignment [>= 0] (`0` disables; applies when the geometric mean of the `dfl_margin`-expanded GT width and height is below the threshold).
-        #[arg(long, value_name = "PX")]
-        pub stal_min_px: Option<f32>,
-        /// Candidate selection widens GT sides shorter than this in pixels about their center [>= 0] (`0` disables; default `16`).
-        #[arg(long, value_name = "PX")]
-        pub min_box_size: Option<f32>,
+        @opt_f32(subcell_weight, "W", "Location loss for current-frame classes with boxes smaller than one finest detection cell (P3 stride 8 by default, or P2 stride 4 with `--p2-head`; default 0)."),
+        @opt_f32(stal_min_px, "PX", "STAL minimum GT scale in pixels for tiny-object TAL assignment [>= 0] (`0` disables; applies when the geometric mean of the `dfl_margin`-expanded GT width and height is below the threshold)."),
+        @opt_f32(min_box_size, "PX", "Candidate selection widens GT sides shorter than this in pixels about their center [>= 0] (`0` disables; default `16`)."),
         /// Detection classification loss kind (`bce`, `vfl`, or `qfl`; `vfl`/`qfl` require `--mal-gamma 0`).
         #[arg(long, value_enum)]
         pub cls_loss: Option<OmniClsLossArg>,
-        /// MAL focal exponent `gamma` for `bce` classification loss [0..=5] (`0` disables; incompatible with `vfl`/`qfl`).
-        #[arg(long, value_name = "G")]
-        pub mal_gamma: Option<f32>,
-        /// Varifocal Loss negative weighting factor `alpha` [> 0] (active when `--cls-loss vfl`).
-        #[arg(long, value_name = "A")]
-        pub vfl_alpha: Option<f32>,
-        /// Varifocal Loss focusing exponent `gamma` [>= 0] (active when `--cls-loss vfl`).
-        #[arg(long, value_name = "G")]
-        pub vfl_gamma: Option<f32>,
-        /// Quality Focal Loss focusing exponent `beta` (`0` disables, or `>= 1.0`; active when `--cls-loss qfl`).
-        #[arg(long, value_name = "B")]
-        pub qfl_beta: Option<f32>,
-        /// Normalized Wasserstein Distance weight blended into the box regression loss [0..=1].
-        #[arg(long, value_name = "W")]
-        pub box_nwd_weight: Option<f32>,
-        /// Normalized Wasserstein Distance weight blended into TAL assignment IoU [0..=1].
-        #[arg(long, value_name = "W")]
-        pub tal_nwd_weight: Option<f32>,
-        /// Weight applied to the separate geometric IoU localization-quality head loss [>= 0].
-        #[arg(long, value_name = "W")]
-        pub iou_loss_weight: Option<f32>,
-        /// Motion-aware Rectified Flow salience boost `lambda_motion` [>= 0] (`0` disables).
-        #[arg(long, value_name = "W")]
-        pub motion_flow_weight: Option<f32>,
-        /// 2-octave spectral Laplacian pyramid `x1`-space flow loss weight [>= 0] (`0` disables).
-        #[arg(long, value_name = "W")]
-        pub laplacian_flow_weight: Option<f32>,
-        /// Two-point Straight-Flow trajectory rectification MSE loss weight [>= 0] (`0` disables).
-        #[arg(long, value_name = "W")]
-        pub flow_straightness_weight: Option<f32>,
-        /// Straight-through soft gradient scale `alpha` in [0..=1] on Vision->World perception priors (`1.0` = unscaled).
-        #[arg(long, value_name = "SCALE")]
-        pub prior_grad_scale: Option<f32>,
-        /// Probability of 100%-coverage small/minority entity knockout on corrupted boxed frames [0..=1] (`0` disables).
-        #[arg(long, value_name = "P")]
-        pub small_entity_knockout_prob: Option<f32>,
-        /// V-JEPA directional channel cosine distance weight inside `future_feat` loss [>= 0] (`0` disables).
-        #[arg(long, value_name = "W")]
-        pub jepa_cosine_weight: Option<f32>,
+        @opt_f32(mal_gamma, "G", "MAL focal exponent `gamma` for `bce` classification loss [0..=5] (`0` disables; incompatible with `vfl`/`qfl`)."),
+        @opt_f32(vfl_alpha, "A", "Varifocal Loss negative weighting factor `alpha` [> 0] (active when `--cls-loss vfl`)."),
+        @opt_f32(vfl_gamma, "G", "Varifocal Loss focusing exponent `gamma` [>= 0] (active when `--cls-loss vfl`)."),
+        @opt_f32(qfl_beta, "B", "Quality Focal Loss focusing exponent `beta` (`0` disables, or `>= 1.0`; active when `--cls-loss qfl`)."),
+        @opt_f32(box_nwd_weight, "W", "Normalized Wasserstein Distance weight blended into the box regression loss [0..=1]."),
+        @opt_f32(tal_nwd_weight, "W", "Normalized Wasserstein Distance weight blended into TAL assignment IoU [0..=1]."),
+        @opt_f32(iou_loss_weight, "W", "Weight applied to the separate geometric IoU localization-quality head loss [>= 0]."),
+        @opt_f32(motion_flow_weight, "W", "Motion-aware Rectified Flow salience boost `lambda_motion` [>= 0] (`0` disables)."),
+        @opt_f32(laplacian_flow_weight, "W", "2-octave spectral Laplacian pyramid `x1`-space flow loss weight [>= 0] (`0` disables)."),
+        @opt_f32(flow_straightness_weight, "W", "Two-point Straight-Flow trajectory rectification MSE loss weight [>= 0] (`0` disables)."),
+        @opt_f32(prior_grad_scale, "SCALE", "Straight-through soft gradient scale `alpha` in [0..=1] on Vision->World perception priors (`1.0` = unscaled)."),
+        @opt_f32(small_entity_knockout_prob, "P", "Probability of 100%-coverage small/minority entity knockout on corrupted boxed frames [0..=1] (`0` disables)."),
+        @opt_f32(jepa_cosine_weight, "W", "V-JEPA directional channel cosine distance weight inside `future_feat` loss [>= 0] (`0` disables)."),
         /// Use the frozen EMA shadow teacher encoder+neck as the V-JEPA `future_feat` target network.
         #[arg(long, conflicts_with = "no_jepa_use_ema_target")]
         pub jepa_use_ema_target: bool,
         /// Disable the frozen EMA shadow teacher V-JEPA target network (overrides `--sota` / `--sota-v2`).
         #[arg(long, conflicts_with = "jepa_use_ema_target")]
         pub no_jepa_use_ema_target: bool,
-        /// Probability of also corrupting `c_last` alongside corrupted `x1` for 2-frame blackout recovery [0..=1].
-        #[arg(long, value_name = "P")]
-        pub context_corrupt_prob: Option<f32>,
+        @opt_f32(context_corrupt_prob, "P", "Probability of also corrupting `c_last` alongside corrupted `x1` for 2-frame blackout recovery [0..=1]."),
         /// Number of initial epochs (`0..N`) during which `encoder.*` and `neck.*` stay frozen [>= 0].
         #[arg(long, value_name = "N", default_value_t = 0)]
         pub freeze_encoder_epochs: u32,
@@ -413,18 +379,12 @@ define_args! {
     /// `folo omni rl-train`.
     #[command(allow_negative_numbers = true)]
     pub struct OmniRlTrainArgs {
-        /// Path to a frozen `.folo` (`folo.task = "omni"`) world model weights or checkpoint file.
-        #[arg(long, value_name = "PATH")]
-        pub weights: PathBuf,
-        /// Optional frozen `WorldVae` `.folo` file (required when `--weights` is a latent-space omni model; rejected for pixel models).
-        #[arg(long, value_name = "PATH")]
-        pub vae: Option<PathBuf>,
-        /// World dataset folder or `world.yaml` providing real seed trajectories (and optional offline rewards/actions).
-        #[arg(long, visible_alias = "data", value_name = "DIR")]
-        pub dataset: PathBuf,
-        /// Output `.folo` (`folo.task = "omni-rl"`) path for saving the trained `OmniActorCritic` policy.
-        #[arg(long, visible_alias = "out", value_name = "PATH")]
-        pub output: PathBuf,
+        @omni_rl_io(
+            "Path to a frozen `.folo` (`folo.task = \"omni\"`) world model weights or checkpoint file.",
+            "Optional frozen `WorldVae` `.folo` file (required when `--weights` is a latent-space omni model; rejected for pixel models).",
+            "World dataset folder or `world.yaml` providing real seed trajectories (and optional offline rewards/actions).",
+            "Output `.folo` (`folo.task = \"omni-rl\"`) path for saving the trained `OmniActorCritic` policy."
+        ),
         /// Optional existing `omni-rl` `.folo` policy file to warm-start `OmniActorCritic` from.
         #[arg(long, value_name = "PATH")]
         pub resume: Option<PathBuf>,
@@ -517,18 +477,12 @@ define_args! {
 define_args! {
     /// `folo omni rl-fit`.
     pub struct OmniRlFitArgs {
-        /// Frozen Omni world with a trained detector and at least two classes.
-        #[arg(long, value_name = "PATH")]
-        pub weights: PathBuf,
-        /// Matching frozen WorldVae file, required for latent worlds only.
-        #[arg(long, value_name = "PATH")]
-        pub vae: Option<PathBuf>,
-        /// World dataset folder or world.yaml with rewards and varied actions in its training split.
-        #[arg(long, visible_alias = "data", value_name = "DIR")]
-        pub dataset: PathBuf,
-        /// Greedy .folo policy with an untrained critic. Save outside loose replay splits.
-        #[arg(long, visible_alias = "out", value_name = "PATH")]
-        pub output: PathBuf,
+        @omni_rl_io(
+            "Frozen Omni world with a trained detector and at least two classes.",
+            "Matching frozen WorldVae file, required for latent worlds only.",
+            "World dataset folder or world.yaml with rewards and varied actions in its training split.",
+            "Greedy .folo policy with an untrained critic. Save outside loose replay splits."
+        ),
         @omni_tc,
         @device,
     }
@@ -539,8 +493,7 @@ define_args! {
     #[command(allow_negative_numbers = true)]
     #[command(group(clap::ArgGroup::new("input").required(true).args(["image", "frames", "stdin_rgb24", "dataset"])))]
     pub struct OmniDetectArgs {
-        @omni_model,
-        @omni_vae,
+        @omni_io,
         /// Single RGB image file (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`) for single-image detection.
         #[arg(long, value_name = "PATH")]
         pub image: Option<PathBuf>,
@@ -557,12 +510,11 @@ define_args! {
         /// World dataset folder or `world.yaml` path to stream an episode through `TemporalDetectEngine`.
         #[arg(long, visible_alias = "data", value_name = "DIR")]
         pub dataset: Option<PathBuf>,
-        /// With `--dataset`: dataset split to read the episode from (`val`, `train`, or `test`) [default: val].
-        #[arg(long, value_enum, requires = "dataset", conflicts_with_all = ["image", "frames", "stdin_rgb24"])]
-        pub split: Option<SplitArg>,
-        /// With `--dataset`: 0-based episode index inside the chosen split [default: 0].
-        #[arg(long, requires = "dataset", conflicts_with_all = ["image", "frames", "stdin_rgb24"])]
-        pub episode: Option<usize>,
+        @omni_split_ep(
+            "With `--dataset`: dataset split to read the episode from (`val`, `train`, or `test`) [default: val].",
+            "With `--dataset`: 0-based episode index inside the chosen split [default: 0].",
+            ["image", "frames", "stdin_rgb24"]
+        ),
         /// Maximum number of frames to process from `--frames`, `--stdin-rgb24` or `--dataset` [>= 1].
         #[arg(long, value_name = "N")]
         pub max_frames: Option<usize>,
@@ -584,12 +536,7 @@ define_args! {
         /// [default: next logged actions for `--dataset`, else action `0` / zeros].
         #[arg(long, value_name = "SPEC", allow_hyphen_values = true)]
         pub actions: Option<String>,
-        /// Detection confidence threshold [0..=1].
-        #[arg(long, default_value_t = 0.25)]
-        pub conf: f32,
-        /// NMS IoU threshold [0..=1].
-        #[arg(long, default_value_t = 0.7)]
-        pub iou: f32,
+        @omni_conf_iou("Detection confidence threshold [0..=1].", 0.25, "NMS IoU threshold [0..=1]."),
         /// Maximum detections kept per frame [>= 1].
         #[arg(long, default_value_t = 300)]
         pub max_det: usize,
@@ -627,11 +574,8 @@ define_args! {
         /// Optional source-pixel overview ROI (`x1,y1,x2,y2`) cropped for the primary model and reprojected into full source coordinates (decoupled from `--adaptive-crops`, which still searches the full source frame).
         #[arg(long, value_name = "X1,Y1,X2,Y2")]
         pub overview_roi: Option<String>,
-        @device,
-        @omni_tc,
-        /// Deterministic RNG seed for temporal priors and anticipation.
-        #[arg(long, default_value_t = 0)]
-        pub seed: u64,
+        @omni_dev_tc,
+        @omni_seed("Deterministic RNG seed for temporal priors and anticipation."),
     }
 }
 
@@ -639,23 +583,19 @@ define_args! {
     /// `folo omni rollout`.
     #[command(group(clap::ArgGroup::new("source").required(true).args(["env", "image", "dataset"])))]
     pub struct OmniRolloutArgs {
-        @omni_model,
-        @omni_vae,
-        /// Built-in environment name to reset and warm up the context window.
-        #[arg(long, value_name = "ENV")]
-        pub env: Option<String>,
+        @omni_io,
+        @opt_env("Built-in environment name to reset and warm up the context window."),
         /// Single RGB image file to seed the context window (repeated across `context_len`).
         #[arg(long, value_name = "PATH")]
         pub image: Option<PathBuf>,
         /// World dataset folder or `world.yaml` path to seed the context window from an episode.
         #[arg(long, visible_alias = "data", value_name = "DIR")]
         pub dataset: Option<PathBuf>,
-        /// With `--dataset`: dataset split to read the seed episode from (`val`, `train`, or `test`) [default: val].
-        #[arg(long, value_enum, requires = "dataset", conflicts_with_all = ["env", "image"])]
-        pub split: Option<SplitArg>,
-        /// With `--dataset`: 0-based episode index inside the chosen split [default: 0].
-        #[arg(long, requires = "dataset", conflicts_with_all = ["env", "image"])]
-        pub episode: Option<usize>,
+        @omni_split_ep(
+            "With `--dataset`: dataset split to read the seed episode from (`val`, `train`, or `test`) [default: val].",
+            "With `--dataset`: 0-based episode index inside the chosen split [default: 0].",
+            ["env", "image"]
+        ),
         /// With `--env` and no `--actions`: scripted policy generating rollout actions [default: mixed].
         #[arg(long, value_enum, requires = "env", conflicts_with_all = ["image", "dataset"])]
         pub policy: Option<WorldPolicyArg>,
@@ -670,34 +610,20 @@ define_args! {
         #[arg(long, visible_alias = "out", value_name = "DIR")]
         pub out_dir: Option<PathBuf>,
         @omni_ode,
-        /// Classifier-free guidance scale [>= 0] (`1.0` disables CFG).
-        #[arg(long, default_value_t = 1.0)]
-        pub cfg: f32,
-        /// Use previous-frame colors to suppress small RGB fluctuations (pixel models only).
-        #[arg(long, conflicts_with = "vae")]
-        pub color_feedback: bool,
-        /// Correct RGB forecasts from local motion and texture in up to two prior frames (pixel models only).
-        #[arg(long, conflicts_with_all = ["color_feedback", "vae"])]
-        pub motion_feedback: bool,
-        /// Flow initialization. Antithetic uses two solves per step for a single averaged forecast.
-        #[arg(long, value_enum, default_value = "gaussian")]
-        pub forecast_noise: ForecastNoiseArg,
+        @cfg_f32,
+        @forecast_feedback,
         /// Use earlier forecasts to smooth sizes, widen uncertain boxes and discount later
         /// scores. Applies --conf before and after refinement. Only affects anticipated
         /// detections, starting at the second step.
         #[arg(long)]
         pub refine_forecast_boxes: bool,
-        /// Confidence threshold for decoding anticipated future detections [0..=1].
-        #[arg(long, default_value_t = 0.25)]
-        pub conf: f32,
-        /// NMS IoU threshold for decoding anticipated future detections [0..=1].
-        #[arg(long, default_value_t = 0.7)]
-        pub iou: f32,
-        @device,
-        @omni_tc,
-        /// Deterministic rollout seed.
-        #[arg(long, default_value_t = 0)]
-        pub seed: u64,
+        @omni_conf_iou(
+            "Confidence threshold for decoding anticipated future detections [0..=1].",
+            0.25,
+            "NMS IoU threshold for decoding anticipated future detections [0..=1]."
+        ),
+        @omni_dev_tc,
+        @omni_seed("Deterministic rollout seed."),
     }
 }
 
@@ -706,11 +632,8 @@ define_args! {
     #[command(allow_negative_numbers = true)]
     #[command(group(clap::ArgGroup::new("source").required(true).args(["env", "image"])))]
     pub struct OmniPlanArgs {
-        @omni_model,
-        @omni_vae,
-        /// Built-in environment name for closed-loop object-aware MPC.
-        #[arg(long, value_name = "ENV")]
-        pub env: Option<String>,
+        @omni_io,
+        @opt_env("Built-in environment name for closed-loop object-aware MPC."),
         /// Single RGB image file to seed imagined object-aware MPC planning.
         #[arg(long, value_name = "PATH")]
         pub image: Option<PathBuf>,
@@ -761,28 +684,21 @@ define_args! {
         /// (`fast_future_rl_features = true`), skipping encoder+neck re-encoding during Policy-Guided MPC.
         #[arg(long)]
         pub fast_future_rl: bool,
-        /// Detection confidence threshold used when scoring imagined object detections [0..=1].
-        #[arg(long, default_value_t = 0.25)]
-        pub conf: f32,
-        /// Detection NMS IoU threshold used when scoring imagined object detections [0..=1].
-        #[arg(long, default_value_t = 0.7)]
-        pub iou: f32,
-        @device,
-        @omni_tc,
-        /// Deterministic master RNG seed.
-        #[arg(long, default_value_t = 0)]
-        pub seed: u64,
+        @omni_conf_iou(
+            "Detection confidence threshold used when scoring imagined object detections [0..=1].",
+            0.25,
+            "Detection NMS IoU threshold used when scoring imagined object detections [0..=1]."
+        ),
+        @omni_dev_tc,
+        @omni_seed("Deterministic master RNG seed."),
     }
 }
 
 define_args! {
     /// `folo omni bench`.
     pub struct OmniBenchArgs {
-        @omni_model,
-        @omni_vae,
-        /// Built-in environment name to benchmark on [default: inferred from the model's classes and action space].
-        #[arg(long, value_name = "ENV")]
-        pub env: Option<String>,
+        @omni_io,
+        @opt_env("Built-in environment name to benchmark on [default: inferred from the model's classes and action space]."),
         /// Number of ground-truth evaluation episodes [>= 1].
         #[arg(long, default_value_t = 4)]
         pub episodes: usize,
@@ -812,19 +728,14 @@ define_args! {
         #[arg(long)]
         pub eval_passive_stress: bool,
         @omni_ode,
-        /// Detection confidence threshold for mAP scoring [0..=1].
-        #[arg(long, default_value_t = 0.001)]
-        pub conf: f32,
-        /// NMS IoU threshold for detection decoding [0..=1].
-        #[arg(long, default_value_t = 0.7)]
-        pub iou: f32,
+        @omni_conf_iou(
+            "Detection confidence threshold for mAP scoring [0..=1].",
+            0.001,
+            "NMS IoU threshold for detection decoding [0..=1]."
+        ),
         @device,
-        /// Optional JSON file path to save the structured `OmniEvalReport` atomically (must not already exist).
-        #[arg(long, visible_alias = "output", value_name = "PATH")]
-        pub out: Option<PathBuf>,
-        /// Deterministic benchmark seed.
-        #[arg(long, default_value_t = 0)]
-        pub seed: u64,
+        @omni_out("Optional JSON file path to save the structured `OmniEvalReport` atomically (must not already exist)."),
+        @omni_seed("Deterministic benchmark seed."),
     }
 }
 
@@ -854,26 +765,19 @@ define_args! {
         /// Path to a saved `.folo` (`folo.task = "omni"`) weights or checkpoint file to grade.
         #[arg(long, visible_alias = "model", value_name = "PATH")]
         pub weights: Option<PathBuf>,
-        /// Built-in environment name [default: `arena` for baselines, or inferred from `--weights`].
-        #[arg(long, value_name = "ENV")]
-        pub env: Option<String>,
+        @opt_env("Built-in environment name [default: `arena` for baselines, or inferred from `--weights`]."),
         /// Number of unseen evaluation episodes per readiness probe [>= 1].
         #[arg(long, default_value_t = 2)]
         pub episodes: usize,
-        /// Deterministic master RNG seed.
-        #[arg(long, default_value_t = 0)]
-        pub seed: u64,
+        @omni_seed("Deterministic master RNG seed."),
         @omni_ode,
-        /// Detection confidence threshold for `--weights` mAP scoring [0..=1].
-        #[arg(long, default_value_t = 0.001)]
-        pub conf: f32,
-        /// NMS IoU threshold for `--weights` detection decoding [0..=1].
-        #[arg(long, default_value_t = 0.7)]
-        pub iou: f32,
+        @omni_conf_iou(
+            "Detection confidence threshold for `--weights` mAP scoring [0..=1].",
+            0.001,
+            "NMS IoU threshold for `--weights` detection decoding [0..=1]."
+        ),
         @device,
-        /// Optional JSON file path to save the structured `OmniRealWorldScorecard` atomically (must not already exist).
-        #[arg(long, visible_alias = "output", value_name = "PATH")]
-        pub out: Option<PathBuf>,
+        @omni_out("Optional JSON file path to save the structured `OmniRealWorldScorecard` atomically (must not already exist)."),
     }
 }
 
@@ -881,8 +785,7 @@ define_args! {
     /// `folo omni diagnose`.
     #[command(allow_negative_numbers = true)]
     pub struct OmniDiagnoseArgs {
-        @omni_model,
-        @omni_vae,
+        @omni_io,
         /// Box-annotated world dataset (`world.yaml` + `<split>_boxes.json`) or static vision dataset (YOLO/COCO/VOC).
         #[arg(long, value_name = "DIR")]
         pub dataset: PathBuf,
@@ -926,9 +829,7 @@ define_args! {
         #[arg(long, value_name = "N")]
         pub max_images: Option<usize>,
         @device,
-        /// Optional JSON file path to save the structured `OmniDiagnoseReport` atomically (must not already exist).
-        #[arg(long, visible_alias = "output", value_name = "PATH")]
-        pub out: Option<PathBuf>,
+        @omni_out("Optional JSON file path to save the structured `OmniDiagnoseReport` atomically (must not already exist)."),
     }
 }
 

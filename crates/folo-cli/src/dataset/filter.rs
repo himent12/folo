@@ -21,26 +21,37 @@ fn invalid_filter(message: impl Into<String>) -> CliError {
         .hint("see `folo describe dataset filter --json` for the accepted flags and ranges")
 }
 
+fn check_opt_f32(
+    pairs: &[(&str, Option<f32>)],
+    b: bounds::NumericBounds,
+    desc: &str,
+) -> Result<(), CliError> {
+    for &(flag, val) in pairs {
+        if let Some(v) = val
+            && !b.contains_f64(f64::from(v))
+        {
+            return Err(invalid_filter(format!("{flag} must be {desc}, got {v}")));
+        }
+    }
+    Ok(())
+}
+
 fn build_filter_config(args: &FilterArgs) -> Result<FilterConfig, CliError> {
-    for (flag, val) in [("--min-box-area", args.min_box_area), ("--max-box-area", args.max_box_area)] {
-        if let Some(v) = val
-            && !bounds::UNIT_INTERVAL.contains_f64(f64::from(v))
-        {
-            return Err(invalid_filter(format!("{flag} must be in 0..=1, got {v}")));
-        }
-    }
-    for (flag, val) in [
-        ("--min-box-width", args.min_box_width),
-        ("--max-box-width", args.max_box_width),
-        ("--min-box-height", args.min_box_height),
-        ("--max-box-height", args.max_box_height),
-    ] {
-        if let Some(v) = val
-            && !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(v))
-        {
-            return Err(invalid_filter(format!("{flag} must be finite and >= 0, got {v}")));
-        }
-    }
+    check_opt_f32(
+        &[("--min-box-area", args.min_box_area), ("--max-box-area", args.max_box_area)],
+        bounds::UNIT_INTERVAL,
+        "in 0..=1",
+    )?;
+    check_opt_f32(
+        &[
+            ("--min-box-width", args.min_box_width),
+            ("--max-box-width", args.max_box_width),
+            ("--min-box-height", args.min_box_height),
+            ("--max-box-height", args.max_box_height),
+        ],
+        bounds::NON_NEGATIVE_FLOAT,
+        "finite and >= 0",
+    )?;
     for (flag, val) in [
         ("--min-image-width", args.min_image_width),
         ("--max-image-width", args.max_image_width),

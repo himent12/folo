@@ -7,7 +7,7 @@ mod adaptive;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::io::{self, Read};
+use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -28,48 +28,58 @@ use serde_json::json;
 use crate::bench::rt_err;
 use crate::cli::{OmniDetectArgs, SplitArg};
 use crate::output::{CliError, Out};
-use crate::world::rollout::parse_actions;
+use crate::world::rollout::{check_opt_paths, check_pos_opt, check_unit_all, parse_actions};
 use crate::world::{
-    check_non_empty_path, check_pos, check_unit_f32, device_label, extract_transition_action, invalid_config,
-    list_frame_files, open_world_dataset, open_world_episode, resolve_world_device, world_data_error,
+    check_pos, device_label, extract_transition_action, invalid_config, list_frame_files, open_world_dataset,
+    open_world_episode, world_data_error,
 };
 
 use super::{
-    LoadedOmniModel, check_omni_action_space_compat, default_action, detections_to_scored_boxes,
-    load_omni_model, load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
+    check_omni_action_space_compat, default_action, detections_to_scored_boxes, load_omni_model,
+    load_rgb_image, model_size_u32, omni_error, request_tc_and_device, resolve_omni_action_space,
+    with_omni_model,
 };
 use adaptive::{
-    AdaptiveCropState, crop_overview_image, parse_overview_roi, project_detections_to_orig,
+    AdaptiveCropState, RoiProjector, crop_overview_image, parse_overview_roi, project_detections_to_orig,
     proposals_to_json, stats_to_json, validate_adaptive_args,
 };
 
 pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
-    if let Some(ref vae) = args.vae {
-        check_non_empty_path("--vae", vae)?;
-    }
-    if let Some(mf) = args.max_frames {
-        check_pos("--max-frames", mf as u64)?;
-    }
+    check_opt_paths(&[("--vae", args.vae.as_deref())])?;
+    check_pos_opt(&[("--max-frames", args.max_frames)])?;
     if args.no_anticipate && args.anticipate > 0 {
         return Err(invalid_config(format!(
             "--no-anticipate cannot be combined with --anticipate {} (> 0)",
             args.anticipate
         )));
     }
-    check_unit_f32("--conf", args.conf)?;
-    check_unit_f32("--iou", args.iou)?;
+    check_unit_all(&[("--conf", args.conf), ("--iou", args.iou)])?;
     check_pos("--max-det", args.max_det as u64)?;
     validate_adaptive_args(&args)?;
 
-    if args.tensor_cores {
-        folo_gpu::context::request_tensor_cores();
-    }
-    let device = resolve_world_device("omni detect", &args.device)?;
+    let device = request_tc_and_device("omni detect", args.tensor_cores, &args.device)?;
     let (loaded, meta) = load_omni_model(&args.model, args.vae.as_deref(), device, "omni detect")?;
-    match loaded {
-        LoadedOmniModel::Pixel(model) => detect_with_model(model, meta, args, device, out),
-        LoadedOmniModel::Latent(model) => detect_with_model(model, meta, args, device, out),
+    with_omni_model!(loaded, |model| detect_with_model(model, meta, args, device, out))
+}
+
+fn attach_adaptive_json(rec: &mut serde_json::Value, crop_out: Option<&folo_omni::AdaptiveCropOutput>) {
+    if let Some(co) = crop_out {
+        rec["adaptive_crops"] = json!(proposals_to_json(&co.proposals));
+        rec["crop_stats"] = stats_to_json(&co.stats);
     }
+}
+
+fn filter_and_project(
+    dets: &[folo_vision::nms::Detection],
+    conf: f32,
+    max_det: usize,
+    from_size: [u32; 2],
+    overview_roi: Option<[u32; 4]>,
+    orig_size: [u32; 2],
+) -> Vec<folo_vision::nms::Detection> {
+    let mut filtered: Vec<_> = dets.iter().filter(|d| d.score >= conf).cloned().collect();
+    filtered.truncate(max_det);
+    project_detections_to_orig(&filtered, from_size, overview_roi, orig_size)
 }
 
 fn detect_with_model<M: OmniModel>(
@@ -133,37 +143,24 @@ fn detect_with_model<M: OmniModel>(
             "detections": boxes,
             "step_ms": step_ms,
         });
-        if let Some(ref co) = crop_out {
-            frame_rec["adaptive_crops"] = json!(proposals_to_json(&co.proposals));
-            frame_rec["crop_stats"] = stats_to_json(&co.stats);
-        }
+        attach_adaptive_json(&mut frame_rec, crop_out.as_ref());
         out.record(&frame_rec);
 
-        let mut done_rec = json!({
-            "event": "done",
-            "mode": "single",
-            "model": json::path(&args.model),
-            "vae": args.vae.as_deref().map(json::path),
-            "latent_space": meta.model.latent_space,
-            "scale": meta.model.scale.as_str(),
-            "device": device_label(device),
-            "predictive_fusion": args.predictive_fusion.is_on(),
-            "emit_anticipated": !args.no_anticipate,
-            "emit_reward_done": !args.no_reward_done,
-            "tensor_cores": args.tensor_cores,
-            "frames": 1,
-            "total_detections": boxes.len(),
-            "anticipate_horizon": 0,
-            "mean_ms": step_ms,
-            "detections": boxes,
-            "anticipated": Vec::<OmniForecastStep>::new(),
-            "seconds": secs,
-        });
-        if let Some(ref ad) = adaptive {
-            done_rec["adaptive_crops_budget"] = json!(ad.budget());
-            done_rec["total_crops"] = json!(ad.total_crops());
-            done_rec["mean_crops_per_frame"] = json!(ad.total_crops() as f64);
-        }
+        let done_rec = build_detect_done_record(
+            &args,
+            &meta,
+            device,
+            "single",
+            None,
+            1,
+            boxes.len(),
+            0,
+            step_ms,
+            &boxes,
+            &[],
+            secs,
+            adaptive.as_ref(),
+        );
         out.record(&done_rec);
         let crop_note = adaptive.as_ref().map_or(String::new(), |ad| format!("  crops={}", ad.total_crops()));
         out.human(format!(
@@ -323,15 +320,22 @@ fn detect_with_model<M: OmniModel>(
                 .map_err(|e| omni_error("omni detect", e))?
         };
 
-        let mut filtered_dets: Vec<_> =
-            step_out.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
-        filtered_dets.truncate(args.max_det);
-        let mut filtered_ant: Vec<_> =
-            step_out.anticipated_detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
-        filtered_ant.truncate(args.max_det);
-
-        let full_orig = project_detections_to_orig(&filtered_dets, target_size, overview_roi, item.orig_size);
-        let ant_orig = project_detections_to_orig(&filtered_ant, target_size, overview_roi, item.orig_size);
+        let full_orig = filter_and_project(
+            &step_out.detections,
+            args.conf,
+            args.max_det,
+            target_size,
+            overview_roi,
+            item.orig_size,
+        );
+        let ant_orig = filter_and_project(
+            &step_out.anticipated_detections,
+            args.conf,
+            args.max_det,
+            target_size,
+            overview_roi,
+            item.orig_size,
+        );
 
         let (boxes, crop_out) = if let Some(ref mut ad) = adaptive {
             let co = ad.run_frame(engine.model(), orig_frame, &full_orig)?;
@@ -382,10 +386,7 @@ fn detect_with_model<M: OmniModel>(
             frame_rec["clip_index"] = json!(clip_index);
             frame_rec["tracks"] = json!(trs);
         }
-        if let Some(ref co) = crop_out {
-            frame_rec["adaptive_crops"] = json!(proposals_to_json(&co.proposals));
-            frame_rec["crop_stats"] = stats_to_json(&co.stats);
-        }
+        attach_adaptive_json(&mut frame_rec, crop_out.as_ref());
         emit(&frame_rec)?;
         if !stream_json {
             let track_col =
@@ -428,11 +429,14 @@ fn detect_with_model<M: OmniModel>(
         }
         .map_err(|e| omni_error("omni detect", e))?;
         for step in forecast {
-            let mut filtered_step: Vec<_> =
-                step.detections.iter().filter(|d| d.score >= args.conf).cloned().collect();
-            filtered_step.truncate(args.max_det);
-            let step_orig =
-                project_detections_to_orig(&filtered_step, target_size, overview_roi, last_orig_size);
+            let step_orig = filter_and_project(
+                &step.detections,
+                args.conf,
+                args.max_det,
+                target_size,
+                overview_roi,
+                last_orig_size,
+            );
             let boxes = detections_to_scored_boxes(&step_orig, &class_names, last_orig_size, last_orig_size);
             let wire = OmniForecastStep {
                 horizon: step.horizon as u32,
@@ -462,38 +466,25 @@ fn detect_with_model<M: OmniModel>(
 
     let mean_ms = total_ms / frames_processed.max(1) as f64;
     let secs = t0.elapsed().as_secs_f64();
-    let mut done_rec = json!({
-        "event": "done",
-        "mode": "temporal",
-        "source": source_kind,
-        "model": json::path(&args.model),
-        "vae": args.vae.as_deref().map(json::path),
-        "latent_space": meta.model.latent_space,
-        "scale": meta.model.scale.as_str(),
-        "device": device_label(device),
-        "predictive_fusion": args.predictive_fusion.is_on(),
-        "emit_anticipated": !args.no_anticipate,
-        "emit_reward_done": !args.no_reward_done,
-        "tensor_cores": args.tensor_cores,
-        "frames": frames_processed,
-        "total_detections": total_detections,
-        "anticipate_horizon": anticipated_steps.len(),
-        "mean_ms": mean_ms,
-        "detections": last_detections,
-        "anticipated": anticipated_steps,
-        "seconds": secs,
-    });
+    let mut done_rec = build_detect_done_record(
+        &args,
+        &meta,
+        device,
+        "temporal",
+        Some(source_kind),
+        frames_processed,
+        total_detections,
+        anticipated_steps.len(),
+        mean_ms,
+        &last_detections,
+        &anticipated_steps,
+        secs,
+        adaptive.as_ref(),
+    );
     if args.track {
         done_rec["tracked"] = json!(true);
         done_rec["unique_tracks"] = json!(unique_tracks.len());
         done_rec["tracks"] = json!(last_tracks);
-    }
-    if let Some(ref ad) = adaptive {
-        let mean_crops =
-            if frames_processed == 0 { 0.0 } else { ad.total_crops() as f64 / frames_processed as f64 };
-        done_rec["adaptive_crops_budget"] = json!(ad.budget());
-        done_rec["total_crops"] = json!(ad.total_crops());
-        done_rec["mean_crops_per_frame"] = json!(mean_crops);
     }
     if args.temporal_confidence {
         done_rec["temporal_confidence"] = json!(true);
@@ -514,6 +505,54 @@ fn detect_with_model<M: OmniModel>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_detect_done_record(
+    args: &OmniDetectArgs,
+    meta: &OmniWeightsMeta,
+    device: Device,
+    mode: &str,
+    source: Option<&str>,
+    frames: usize,
+    total_detections: usize,
+    anticipate_horizon: usize,
+    mean_ms: f64,
+    detections: &[ScoredBox],
+    anticipated: &[OmniForecastStep],
+    seconds: f64,
+    adaptive: Option<&AdaptiveCropState>,
+) -> serde_json::Value {
+    let mut rec = json!({
+        "event": "done",
+        "mode": mode,
+        "model": json::path(&args.model),
+        "vae": args.vae.as_deref().map(json::path),
+        "latent_space": meta.model.latent_space,
+        "scale": meta.model.scale.as_str(),
+        "device": device_label(device),
+        "predictive_fusion": args.predictive_fusion.is_on(),
+        "emit_anticipated": !args.no_anticipate,
+        "emit_reward_done": !args.no_reward_done,
+        "tensor_cores": args.tensor_cores,
+        "frames": frames,
+        "total_detections": total_detections,
+        "anticipate_horizon": anticipate_horizon,
+        "mean_ms": mean_ms,
+        "detections": detections,
+        "anticipated": anticipated,
+        "seconds": seconds,
+    });
+    if let Some(src) = source {
+        rec["source"] = json!(src);
+    }
+    if let Some(ad) = adaptive {
+        let mean_crops = if frames == 0 { 0.0 } else { ad.total_crops() as f64 / frames as f64 };
+        rec["adaptive_crops_budget"] = json!(ad.budget());
+        rec["total_crops"] = json!(ad.total_crops());
+        rec["mean_crops_per_frame"] = json!(mean_crops);
+    }
+    rec
+}
+
 fn tracks_to_json(
     tracks: &[TrackedDetection],
     class_names: &[String],
@@ -521,47 +560,19 @@ fn tracks_to_json(
     overview_roi: Option<[u32; 4]>,
     to_size: [u32; 2],
 ) -> Vec<serde_json::Value> {
-    let (ox, oy, rw, rh) = match overview_roi {
-        Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
-        None => (0.0, 0.0, to_size[0] as f32, to_size[1] as f32),
-    };
-    let sx = rw / from_size[0].max(1) as f32;
-    let sy = rh / from_size[1].max(1) as f32;
-    let (min_x, max_x) = (ox, (ox + rw).min(to_size[0] as f32));
-    let (min_y, max_y) = (oy, (oy + rh).min(to_size[1] as f32));
+    let proj = RoiProjector::new(from_size, overview_roi, to_size);
     tracks
         .iter()
         .filter_map(|tr| {
-            if !(tr.score.is_finite()
-                && tr.bbox.x1.is_finite()
-                && tr.bbox.y1.is_finite()
-                && tr.bbox.x2.is_finite()
-                && tr.bbox.y2.is_finite())
-            {
-                return None;
-            }
-            let (x1, y1) =
-                ((ox + tr.bbox.x1 * sx).clamp(min_x, max_x), (oy + tr.bbox.y1 * sy).clamp(min_y, max_y));
-            let (x2, y2) =
-                ((ox + tr.bbox.x2 * sx).clamp(min_x, max_x), (oy + tr.bbox.y2 * sy).clamp(min_y, max_y));
-            if !(x2 > x1 && y2 > y1) {
-                return None;
-            }
+            let b = proj.project_box(tr.bbox, tr.score)?;
             let name = class_names
                 .get(tr.class_id as usize)
                 .cloned()
                 .unwrap_or_else(|| format!("class_{}", tr.class_id));
             Some(json!({
-                "track_id": tr.track_id,
-                "age": tr.age,
-                "hits": tr.hits,
-                "class": tr.class_id,
-                "name": name,
-                "score": tr.score,
-                "x1": x1,
-                "y1": y1,
-                "x2": x2,
-                "y2": y2,
+                "track_id": tr.track_id, "age": tr.age, "hits": tr.hits,
+                "class": tr.class_id, "name": name, "score": tr.score,
+                "x1": b.x1, "y1": b.y1, "x2": b.x2, "y2": b.y2,
             }))
         })
         .collect()
@@ -605,7 +616,9 @@ impl FrameStream {
                 (Cow::Owned(load_rgb_image(path)?), None, false)
             }
             Self::Stdin { image, tagged } => {
-                let Some(reset) = read_rgb24(&mut io::stdin().lock(), &mut image.data, *tagged, idx)? else {
+                let Some(reset) =
+                    crate::infer::read_rgb24_record(&mut io::stdin().lock(), &mut image.data, *tagged, idx)?
+                else {
                     return Ok(None);
                 };
                 (Cow::Borrowed(&*image), None, reset)
@@ -641,45 +654,4 @@ impl FrameStream {
         };
         Ok(Some(StreamedFrame { resized, orig, orig_size, prev_action, reset }))
     }
-}
-
-/// Read one record into the reusable pixel buffer. Only EOF before the record is clean.
-/// The returned bit requests a temporal reset on this frame.
-fn read_rgb24(
-    input: &mut impl Read,
-    pixels: &mut [u8],
-    tagged: bool,
-    idx: usize,
-) -> Result<Option<bool>, CliError> {
-    let read_error = |e| rt_err("io_error", format!("reading RGB24 frame {idx} from stdin: {e}"));
-    let mut tag = [0];
-    if tagged {
-        match input.read_exact(&mut tag) {
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(read_error(e)),
-            Ok(()) if tag[0] > 1 => {
-                return Err(rt_err(
-                    "image_decode_failed",
-                    format!("invalid reset tag {} for RGB24 frame {idx}, expected 0 or 1", tag[0]),
-                ));
-            }
-            Ok(()) => {}
-        }
-    }
-    let mut filled = 0;
-    while filled < pixels.len() {
-        match input.read(&mut pixels[filled..]) {
-            Ok(0) if filled == 0 && !tagged => return Ok(None),
-            Ok(0) => {
-                return Err(rt_err(
-                    "image_decode_failed",
-                    format!("truncated RGB24 frame {idx} on stdin: got {filled} of {} bytes", pixels.len()),
-                ));
-            }
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(read_error(e)),
-        }
-    }
-    Ok(Some(tag[0] == 1))
 }

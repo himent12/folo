@@ -97,6 +97,19 @@ fn is_missing_windows_batch(path: &Path) -> bool {
         && !path.is_file()
 }
 
+/// Maps an `ffmpeg` spawn/run `io::Error` into `ffmpeg_not_found`, `interrupted`, or `stream_error`.
+pub(super) fn map_ffmpeg_spawn_err(e: std::io::Error, ffmpeg_bin: &Path, ctx: &str) -> CliError {
+    match e.kind() {
+        ErrorKind::NotFound => ffmpeg_not_found_err(ffmpeg_bin),
+        ErrorKind::Interrupted => rt_err("interrupted", "video process cancelled"),
+        _ => rt_err("stream_error", format!("{ctx}: {e}")),
+    }
+}
+
+pub(super) fn non_empty_suffix(detail: &str) -> String {
+    if detail.is_empty() { String::new() } else { format!(": {detail}") }
+}
+
 /// Checks that `ffmpeg` exists and is runnable before starting video decode or `--save-video` encoding.
 pub(super) fn probe_ffmpeg(ffmpeg_bin: &Path) -> Result<(), CliError> {
     if is_missing_windows_batch(ffmpeg_bin) {
@@ -109,15 +122,10 @@ pub(super) fn probe_ffmpeg(ffmpeg_bin: &Path) -> Result<(), CliError> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                ffmpeg_not_found_err(ffmpeg_bin)
-            } else {
-                rt_err("stream_error", format!("could not run ffmpeg `{}`: {e}", json::path(ffmpeg_bin)))
-            }
+            map_ffmpeg_spawn_err(e, ffmpeg_bin, &format!("could not run ffmpeg `{}`", json::path(ffmpeg_bin)))
         })?;
     if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+        let suffix = non_empty_suffix(String::from_utf8_lossy(&out.stderr).trim());
         return Err(rt_err(
             "stream_error",
             format!(
@@ -539,16 +547,11 @@ impl FfmpegVideoSource {
             .stderr(Stdio::piped());
 
         let mut child = cancel_slot.spawn(&mut cmd).map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                ffmpeg_not_found_err(ffmpeg_bin)
-            } else if e.kind() == ErrorKind::Interrupted {
-                rt_err("interrupted", "video process cancelled")
-            } else {
-                rt_err(
-                    "stream_error",
-                    format!("could not start ffmpeg `{}` for {safe_label}: {e}", json::path(ffmpeg_bin)),
-                )
-            }
+            map_ffmpeg_spawn_err(
+                e,
+                ffmpeg_bin,
+                &format!("could not start ffmpeg `{}` for {safe_label}", json::path(ffmpeg_bin)),
+            )
         })?;
         let stdout = child.stdout.take();
         let guard = ChildProcessGuard::new(child, Some(cancel_slot));
@@ -586,8 +589,8 @@ impl FfmpegVideoSource {
         if status.success() {
             return Ok(None);
         }
-        let detail = sanitize_ffmpeg_stderr(&stderr, self.raw_url.as_deref(), &self.safe_label);
-        let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+        let suffix =
+            non_empty_suffix(&sanitize_ffmpeg_stderr(&stderr, self.raw_url.as_deref(), &self.safe_label));
         Err(rt_err(
             "stream_error",
             format!("ffmpeg exited with {status} while decoding {}{suffix}", self.safe_label),

@@ -4,7 +4,7 @@
 mod common;
 
 use common::{
-    assert_describe_has, assert_match, cmd_err, cmd_lines, cmd_ok, folo, s, save_tiny_vae, save_tiny_world,
+    assert_describe_words, assert_match, cmd_err, cmd_lines, cmd_ok, folo, s, save_tiny_vae, save_tiny_world,
     varr, write_rgb,
 };
 use folo_test_support::TestDir;
@@ -12,26 +12,10 @@ use serde_json::json;
 
 #[test]
 fn world_plan_describe_and_discrete_env_frames_synthetic_e2e() {
-    let desc = assert_describe_has(
+    let desc = assert_describe_words(
         &["world", "plan"],
         "args",
-        &[
-            "model",
-            "vae",
-            "env",
-            "frames",
-            "planner",
-            "horizon",
-            "branches",
-            "beam_width",
-            "iterations",
-            "discount",
-            "steps",
-            "episodes",
-            "compare_random",
-            "device",
-            "seed",
-        ],
+        "model vae env frames planner horizon branches beam_width iterations discount steps episodes compare_random device seed",
     );
     assert_eq!(desc["name"], "plan");
 

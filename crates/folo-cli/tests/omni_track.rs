@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::{
-    assert_describe_has, assert_match, cmd_lines, cmd_ok, described_arg, invalid_config, omni_detect, s,
-    save_tiny_omni, varr, vs, write_rgb,
+use crate::common::{
+    assert_describe_has, assert_match, cmd_lines, cmd_ok, described_arg, events_of, invalid_config,
+    omni_detect, read_json, s, tiny_omni, varr, vs, write_rgb,
 };
 use folo_bench::omni::TrackerComparisonReport;
 use folo_test_support::TestDir;
@@ -27,7 +27,7 @@ fn describe_omni_includes_track_and_baseline_flags() {
 fn omni_detect_track_and_bench_baseline_tracker_smoke() {
     let dir = TestDir::new("cli-omni-track-bench");
     let model = dir.join("tiny_omni.folo");
-    let _ = save_tiny_omni(&model, "breakout", 2, false, true, false, None, 7);
+    tiny_omni(&model, "breakout", 2);
 
     // 1. `folo omni detect --track --track-buffer 12` over frame directory emits persistent tracks.
     let frames_dir = dir.join("frames");
@@ -37,7 +37,7 @@ fn omni_detect_track_and_bench_baseline_tracker_smoke() {
         &omni_detect(&model, "--frames", &frames_dir),
         "--track --track-buffer 12 --conf 0.001 --iou 0.7 --device cpu",
     );
-    let frame_evs: Vec<_> = lines.iter().filter(|v| v["event"] == "frame").collect();
+    let frame_evs = events_of(&lines, "frame");
     assert_eq!(frame_evs.len(), 2);
     for fe in &frame_evs {
         let trs = varr(&fe["tracks"]);
@@ -64,8 +64,7 @@ fn omni_detect_track_and_bench_baseline_tracker_smoke() {
     assert_eq!(cmp.omni.report.stress_detection.len(), 2);
     assert_eq!(cmp.omni.report.stress_detection[1].condition, "sustained_occlusion");
     assert_eq!(cmp.baseline.object_acs_accuracy, Some(0.0));
-    let saved: TrackerComparisonReport =
-        serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    let saved: TrackerComparisonReport = read_json(&out_json);
     assert_eq!(saved.omni.report.fingerprint, cmp.omni.report.fingerprint);
 
     // 3. `--detector` without `--baseline tracker` is cleanly rejected as invalid_config.

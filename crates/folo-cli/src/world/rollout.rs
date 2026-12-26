@@ -10,12 +10,13 @@ use folo_data::world::{
     resize_frame,
 };
 use folo_data::{Image, Rng, Split, mix_seed};
-use folo_world::{LatentFlowWorldModel, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel};
+use folo_world::{OdeSolver, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel, WorldWeightsMeta};
 use image::{ImageFormat, Rgb, RgbImage};
+use serde::Serialize;
 use serde_json::json;
 
 use crate::bench::{io_err, rt_err};
-use crate::cli::{SplitArg, WorldPolicyArg, WorldRolloutArgs};
+use crate::cli::{ForecastNoiseArg, SplitArg, WorldPolicyArg, WorldRolloutArgs, WorldSolverArg, bounds};
 use crate::output::{CliError, ExitCode, Out};
 use crate::output_file::OutputFile;
 
@@ -28,6 +29,275 @@ use super::{
 };
 
 const DEFAULT_ROLLOUT_STEPS: usize = 8;
+
+/// Shared batch validators used across `world` and `omni` subcommands.
+pub(crate) fn check_pos_all(pairs: &[(&str, usize)]) -> Result<(), CliError> {
+    for &(flag, val) in pairs {
+        check_pos(flag, val as u64)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_pos_opt(pairs: &[(&str, Option<usize>)]) -> Result<(), CliError> {
+    for &(flag, opt) in pairs {
+        if let Some(v) = opt {
+            check_pos(flag, v as u64)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_unit_all(pairs: &[(&str, f32)]) -> Result<(), CliError> {
+    for &(flag, val) in pairs {
+        check_unit_f32(flag, val)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_non_neg_all(pairs: &[(&str, f32)]) -> Result<(), CliError> {
+    for &(flag, val) in pairs {
+        check_non_neg_f32(flag, val)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_opt_paths(pairs: &[(&str, Option<&Path>)]) -> Result<(), CliError> {
+    for &(flag, opt) in pairs {
+        if let Some(p) = opt {
+            check_non_empty_path(flag, p)?;
+        }
+    }
+    Ok(())
+}
+
+/// Dispatch a block over either a pixel-space `FlowWorldModel` or a VAE-wrapped `LatentFlowWorldModel`.
+macro_rules! with_world_model {
+    ($cmd:expr, $model:expr, $vae:expr, |$m:ident| $body:expr) => {
+        match $vae {
+            Some(vae) => {
+                let $m = folo_world::LatentFlowWorldModel::new($model, vae)
+                    .map_err(|e| crate::world::world_error($cmd, e))?;
+                $body
+            }
+            None => {
+                let $m = $model;
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_world_model;
+
+/// Clamped `[0, 100]` dB PSNR between a predicted frame and ground truth, if computable.
+pub(crate) fn clamped_psnr(frame: &Image, gt: &Image) -> Option<f64> {
+    psnr(frame, gt).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 })
+}
+
+/// Shared upfront check for an optional `--out` file path that must never overwrite an existing entry.
+pub(crate) fn check_new_out_file(path: Option<&Path>, hint: &str) -> Result<(), CliError> {
+    if let Some(out_path) = path {
+        check_non_empty_path("--out", out_path)?;
+        if std::fs::symlink_metadata(out_path).is_ok() {
+            return Err(
+                rt_err("output_exists", format!("{} already exists", json::path(out_path))).hint(hint)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `path`, creating parent directories as needed.
+pub(crate) fn write_bytes_atomic(command: &'static str, path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    ensure_parent_dir(path)?;
+    let mut output = OutputFile::new_explicit(command, path.to_path_buf())?;
+    output.write_bytes(bytes)?;
+    output.publish()?;
+    Ok(())
+}
+
+/// Encode an RGB [`Image`] as PNG and publish it atomically to `path`.
+pub(crate) fn write_image_png_atomic(
+    command: &'static str,
+    path: &Path,
+    img: &Image,
+) -> Result<(), CliError> {
+    let rgb = RgbImage::from_raw(img.width, img.height, img.data.clone())
+        .ok_or_else(|| rt_err("internal", "predicted frame buffer size mismatch"))?;
+    let mut buf = Cursor::new(Vec::new());
+    rgb.write_to(&mut buf, ImageFormat::Png)
+        .map_err(|e| io_err(format!("failed to encode PNG {}: {e}", json::path(path))))?;
+    write_bytes_atomic(command, path, &buf.into_inner())
+}
+
+/// Atomically serialize `value` as pretty JSON (optionally normalized via `folo_api::json::to_value`)
+/// to `path`, creating parent directories as needed.
+pub(crate) fn write_pretty_json_atomic<T: Serialize>(
+    command: &'static str,
+    path: &Path,
+    value: &T,
+    normalize_api: bool,
+) -> Result<(), CliError> {
+    let bytes = if normalize_api {
+        let v = json::to_value(value)
+            .map_err(|e| rt_err("internal", format!("failed to normalize JSON report: {e}")))?;
+        let mut b = serde_json::to_vec_pretty(&v)
+            .map_err(|e| rt_err("internal", format!("failed to serialize JSON report: {e}")))?;
+        b.push(b'\n');
+        b
+    } else {
+        serde_json::to_vec_pretty(value)
+            .map_err(|e| rt_err("internal", format!("failed to serialize JSON report: {e}")))?
+    };
+    write_bytes_atomic(command, path, &bytes)
+}
+
+/// Reject `--color-feedback` / `--motion-feedback` when the model is not a 3-channel RGB pixel model.
+pub(crate) fn check_rgb_feedback(
+    color_feedback: bool,
+    motion_feedback: bool,
+    latent_space: bool,
+    latent_channels: usize,
+) -> Result<(), CliError> {
+    if (color_feedback || motion_feedback) && (latent_space || latent_channels != 3) {
+        return Err(invalid_config(if motion_feedback {
+            "--motion-feedback requires an RGB pixel model"
+        } else {
+            "--color-feedback requires an RGB pixel model"
+        }));
+    }
+    Ok(())
+}
+
+/// Build a [`SampleConfig`] for `world eval` / `world rollout` / `omni rollout` with feedback & CFG options.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_feedback_sample(
+    solver_override: Option<WorldSolverArg>,
+    default_solver: OdeSolver,
+    denoise_override: Option<usize>,
+    default_denoise: usize,
+    forecast_noise: ForecastNoiseArg,
+    color_feedback: bool,
+    motion_feedback: bool,
+    cfg: f32,
+) -> (OdeSolver, usize, SampleConfig) {
+    let solver = solver_override.map_or(default_solver, |s| s.to_solver());
+    let denoise_steps = denoise_override.unwrap_or(default_denoise);
+    let sample = forecast_noise
+        .apply(SampleConfig::new(solver, denoise_steps))
+        .with_color_feedback(color_feedback)
+        .with_motion_feedback(motion_feedback)
+        .with_cfg_scale(normalize_zero(cfg));
+    (solver, denoise_steps, sample)
+}
+
+/// Shared validation of `--discount` and `--terminal-penalty` in `f32` precision for MPC planners.
+pub(crate) fn check_discount_and_penalty(discount: f64, terminal_penalty: f64) -> Result<(), CliError> {
+    if !bounds::WORLD_DISCOUNT.contains_f64(discount) || (discount as f32) <= 0.0 || (discount as f32) > 1.0 {
+        return Err(invalid_config(format!("--discount must be finite and in (0, 1], got {discount}")));
+    }
+    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(terminal_penalty) || !(terminal_penalty as f32).is_finite() {
+        return Err(invalid_config(format!(
+            "--terminal-penalty must be finite and >= 0 in f32, got {terminal_penalty}"
+        )));
+    }
+    Ok(())
+}
+
+/// Append a stepped environment frame and action into the bounded context window used by MPC planners.
+pub(crate) fn push_context_window(
+    ctx_frames: &mut Vec<Image>,
+    ctx_actions: &mut Vec<Action>,
+    frame: Image,
+    action: Action,
+    ctx_len: usize,
+    target_size: [u32; 2],
+) {
+    ctx_frames.push(fit_frame(frame, target_size));
+    ctx_actions.push(action);
+    while ctx_frames.len() > ctx_len {
+        ctx_frames.remove(0);
+    }
+    while ctx_actions.len() > ctx_frames.len().saturating_sub(1) {
+        ctx_actions.remove(0);
+    }
+}
+
+pub(crate) fn fmt_opt<T>(v: Option<T>, f: impl FnOnce(T) -> String) -> String {
+    v.map_or_else(|| "n/a".into(), f)
+}
+
+pub(crate) fn merge_json(mut base: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+    if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            b.insert(k.clone(), v.clone());
+        }
+    }
+    base
+}
+
+pub(crate) fn check_world_sample_args(
+    denoise_steps: Option<usize>,
+    schedule: &str,
+    cfg: f32,
+    cfg_rescale: f32,
+) -> Result<folo_world::TimeSchedule, CliError> {
+    check_pos_opt(&[("--denoise-steps", denoise_steps)])?;
+    let sched = parse_schedule(schedule)?;
+    check_non_neg_f32("--cfg", cfg)?;
+    check_unit_f32("--cfg-rescale", cfg_rescale)?;
+    Ok(sched)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn world_sample_json(
+    model: &Path,
+    vae: Option<&Path>,
+    latent_space: bool,
+    source_kind: &str,
+    data: Option<&Path>,
+    env: Option<&str>,
+    device: folo_core::Device,
+    solver: OdeSolver,
+    denoise_steps: usize,
+    sample: &SampleConfig,
+    forecast_noise: ForecastNoiseArg,
+) -> serde_json::Value {
+    json!({
+        "model": json::path(model), "vae": vae.map(json::path), "latent_space": latent_space,
+        "source": source_kind, "data": data.map(json::path), "env": env,
+        "device": device_label(device), "solver": solver_name(solver), "denoise_steps": denoise_steps,
+        "schedule": format_schedule(sample.schedule), "cfg": sample.cfg_scale,
+        "cfg_rescale": sample.cfg_rescale, "color_feedback": sample.color_feedback,
+        "motion_feedback": sample.motion_feedback, "forecast_noise": forecast_noise,
+    })
+}
+
+/// Shared validation & [`SampleConfig`] setup for `world eval` and `world rollout`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_world_sample(
+    meta: &WorldWeightsMeta,
+    solver: Option<WorldSolverArg>,
+    denoise_steps: Option<usize>,
+    schedule: folo_world::TimeSchedule,
+    forecast_noise: ForecastNoiseArg,
+    color_feedback: bool,
+    motion_feedback: bool,
+    cfg: f32,
+    cfg_rescale: f32,
+) -> Result<(OdeSolver, usize, SampleConfig), CliError> {
+    check_rgb_feedback(color_feedback, motion_feedback, meta.model.latent_space, meta.model.latent_channels)?;
+    let (solver, steps, sample) = build_feedback_sample(
+        solver,
+        meta.default_solver,
+        denoise_steps,
+        meta.default_denoise_steps,
+        forecast_noise,
+        color_feedback,
+        motion_feedback,
+        cfg,
+    );
+    Ok((solver, steps, sample.with_schedule(schedule).with_cfg_rescale(normalize_zero(cfg_rescale))))
+}
 
 /// Prepared context, actions, and optional ground-truth frames shared by `world rollout` and `omni rollout`.
 pub(crate) struct RolloutInputs {
@@ -161,45 +431,24 @@ pub(crate) fn prepare_dataset_rollout(
 }
 
 pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> {
-    if let Some(steps) = args.steps {
-        check_pos("--steps", steps as u64)?;
-    }
-    if let Some(steps) = args.denoise_steps {
-        check_pos("--denoise-steps", steps as u64)?;
-    }
-    let schedule = parse_schedule(&args.schedule)?;
-    check_non_neg_f32("--cfg", args.cfg)?;
-    check_unit_f32("--cfg-rescale", args.cfg_rescale)?;
-    if let Some(ref out_path) = args.out {
-        check_non_empty_path("--out", out_path)?;
-        if std::fs::symlink_metadata(out_path).is_ok() {
-            return Err(rt_err("output_exists", format!("{} already exists", json::path(out_path)))
-                .hint("pick a new --out path, or delete the existing file first"));
-        }
-    }
+    check_pos_opt(&[("--steps", args.steps)])?;
+    let schedule = check_world_sample_args(args.denoise_steps, &args.schedule, args.cfg, args.cfg_rescale)?;
+    check_new_out_file(args.out.as_deref(), "pick a new --out path, or delete the existing file first")?;
     let env_name = args.env.as_deref().map(validate_env_name).transpose()?;
     let device = resolve_world_device("world rollout", &args.device)?;
     let (model, meta) = load_world_model(&args.model, device)?;
 
-    let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
-    let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
-    if (args.color_feedback || args.motion_feedback)
-        && (meta.model.latent_space || meta.model.latent_channels != 3)
-    {
-        return Err(crate::world::invalid_config(if args.motion_feedback {
-            "--motion-feedback requires an RGB pixel model"
-        } else {
-            "--color-feedback requires an RGB pixel model"
-        }));
-    }
-    let sample = args
-        .forecast_noise
-        .apply(SampleConfig::new(solver, denoise_steps))
-        .with_color_feedback(args.color_feedback)
-        .with_motion_feedback(args.motion_feedback)
-        .with_cfg_scale(normalize_zero(args.cfg))
-        .with_schedule(schedule)
-        .with_cfg_rescale(normalize_zero(args.cfg_rescale));
+    let (solver, denoise_steps, sample) = prepare_world_sample(
+        &meta,
+        args.solver,
+        args.denoise_steps,
+        schedule,
+        args.forecast_noise,
+        args.color_feedback,
+        args.motion_feedback,
+        args.cfg,
+        args.cfg_rescale,
+    )?;
     let vae = load_vae_for_world_model(&meta, &args.model, args.vae.as_deref(), device, "rolling out")?;
 
     let (inputs, source_kind) = if let Some(ref env_id) = env_name {
@@ -232,25 +481,16 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
         (inp, "dataset")
     };
 
-    let (pred_frames, total_step_ms) = match vae {
-        Some(vae) => {
-            let latent =
-                LatentFlowWorldModel::new(model, vae).map_err(|e| world_error("world rollout", e))?;
-            let mut engine =
-                RolloutEngine::new(latent, sample, args.seed).map_err(|e| world_error("world rollout", e))?;
-            run_rollout_steps(&mut engine, &inputs, args.seed, out)?
-        }
-        None => {
-            let mut engine =
-                RolloutEngine::new(model, sample, args.seed).map_err(|e| world_error("world rollout", e))?;
-            run_rollout_steps(&mut engine, &inputs, args.seed, out)?
-        }
-    };
+    let (pred_frames, total_step_ms) = with_world_model!("world rollout", model, vae, |m| {
+        let mut engine =
+            RolloutEngine::new(m, sample, args.seed).map_err(|e| world_error("world rollout", e))?;
+        run_rollout_steps(&mut engine, &inputs, args.seed, out)?
+    });
 
     let (mut filmstrip_size, mut saved_path) = (None, None);
     if let Some(ref out_path) = args.out {
         let (png_bytes, dims) = build_filmstrip_png(&pred_frames, inputs.gt_frames.as_deref())?;
-        write_png_bytes_atomic("world rollout", out_path, &png_bytes)?;
+        write_bytes_atomic("world rollout", out_path, &png_bytes)?;
         filmstrip_size = Some(dims);
         saved_path = Some(out_path.clone());
     }
@@ -258,30 +498,27 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
     let n = inputs.actions.len().max(1) as f64;
     let mean_step_ms = total_step_ms / n;
     let fps = if mean_step_ms > 0.0 { 1000.0 / mean_step_ms } else { 0.0 };
-    out.record(&json!({
-        "event": "done",
-        "model": json::path(&args.model),
-        "vae": args.vae.as_deref().map(json::path),
-        "latent_space": meta.model.latent_space,
-        "source": source_kind,
-        "env": env_name,
-        "data": args.data.as_deref().map(json::path),
-        "device": device_label(device),
-        "solver": solver_name(solver),
-        "denoise_steps": denoise_steps,
-        "schedule": format_schedule(sample.schedule),
-        "cfg": sample.cfg_scale,
-        "cfg_rescale": sample.cfg_rescale,
-        "color_feedback": sample.color_feedback,
-            "motion_feedback": sample.motion_feedback,
-        "forecast_noise": args.forecast_noise,
-        "steps": inputs.actions.len(),
-        "mean_step_ms": mean_step_ms,
-        "fps": fps,
-        "has_ground_truth": inputs.gt_frames.is_some(),
-        "filmstrip_path": saved_path.as_deref().map(json::path),
-        "filmstrip_size": filmstrip_size,
-    }));
+    let base = world_sample_json(
+        &args.model,
+        args.vae.as_deref(),
+        meta.model.latent_space,
+        source_kind,
+        args.data.as_deref(),
+        env_name.as_deref(),
+        device,
+        solver,
+        denoise_steps,
+        &sample,
+        args.forecast_noise,
+    );
+    out.record(&merge_json(
+        base,
+        json!({
+            "event": "done", "steps": inputs.actions.len(), "mean_step_ms": mean_step_ms, "fps": fps,
+            "has_ground_truth": inputs.gt_frames.is_some(),
+            "filmstrip_path": saved_path.as_deref().map(json::path), "filmstrip_size": filmstrip_size,
+        }),
+    ));
     if let Some(ref p) = saved_path {
         let [fw, fh] = filmstrip_size.unwrap_or([0, 0]);
         out.human(format!(
@@ -323,9 +560,7 @@ fn run_rollout_steps<W: WorldModel>(
         let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
         total_step_ms += step_ms;
 
-        let step_psnr = inputs.gt_frames.as_deref().and_then(|gts| {
-            psnr(&frame, &gts[i]).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 })
-        });
+        let step_psnr = inputs.gt_frames.as_deref().and_then(|gts| clamped_psnr(&frame, &gts[i]));
         let done_str = done.map(done_label);
         out.record(&json!({
             "event": "step",
@@ -548,16 +783,4 @@ fn build_filmstrip_png(preds: &[Image], gt: Option<&[Image]>) -> Result<(Vec<u8>
         .write_to(&mut buf, ImageFormat::Png)
         .map_err(|e| io_err(format!("failed to encode filmstrip PNG: {e}")))?;
     Ok((buf.into_inner(), [total_w, total_h]))
-}
-
-pub(crate) fn write_png_bytes_atomic(
-    command: &'static str,
-    path: &Path,
-    bytes: &[u8],
-) -> Result<(), CliError> {
-    ensure_parent_dir(path)?;
-    let mut output = OutputFile::new_explicit(command, path.to_path_buf())?;
-    output.write_bytes(bytes)?;
-    output.publish()?;
-    Ok(())
 }

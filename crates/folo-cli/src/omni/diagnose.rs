@@ -19,43 +19,41 @@ use crate::bench::rt_err;
 use crate::cli::bounds::POSITIVE_FLOAT;
 use crate::cli::{OmniDiagnoseArgs, SplitArg};
 use crate::output::{CliError, Out};
-use crate::output_file::OutputFile;
+use crate::world::rollout::{
+    check_new_out_file, check_non_neg_all, check_opt_paths, check_pos_all, check_pos_opt, check_unit_all,
+    write_pretty_json_atomic,
+};
 use crate::world::{
-    check_bound_f64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32, ensure_parent_dir,
-    invalid_config, open_world_dataset, resolve_world_device, world_data_error,
+    check_bound_f64, check_unit_f32, invalid_config, open_world_dataset, resolve_world_device,
+    world_data_error,
 };
 
 use super::{LoadedOmniModel, load_omni_model, omni_error};
 
 pub(super) fn diagnose(args: OmniDiagnoseArgs, out: Out) -> Result<(), CliError> {
-    check_non_empty_path("--model", &args.model)?;
-    check_non_empty_path("--dataset", &args.dataset)?;
-    if let Some(ref vae) = args.vae {
-        check_non_empty_path("--vae", vae)?;
-    }
-    check_unit_f32("--conf", args.conf)?;
-    check_unit_f32("--nms-conf", args.nms_conf)?;
-    check_unit_f32("--iou", args.iou)?;
-    check_pos("--max-det", args.max_det as u64)?;
-    check_non_neg_f32("--center-radius", args.center_radius)?;
-    check_bound_f64("--nwd-scale", f64::from(args.nwd_scale), POSITIVE_FLOAT, "> 0")?;
+    check_opt_paths(&[
+        ("--model", Some(args.model.as_path())),
+        ("--dataset", Some(args.dataset.as_path())),
+        ("--vae", args.vae.as_deref()),
+    ])?;
+    check_unit_all(&[
+        ("--conf", args.conf),
+        ("--nms-conf", args.nms_conf),
+        ("--iou", args.iou),
+        ("--nwd-weight", args.nwd_weight),
+    ])?;
     if let Some(a) = args.iou_alpha {
         check_unit_f32("--iou-alpha", a)?;
     }
-    check_non_neg_f32("--stal-min-px", args.stal_min_px)?;
-    check_non_neg_f32("--min-box-size", args.min_box_size)?;
-    check_unit_f32("--nwd-weight", args.nwd_weight)?;
-    check_pos("--batch", args.batch as u64)?;
-    if let Some(m) = args.max_images {
-        check_pos("--max-images", m as u64)?;
-    }
-    if let Some(ref out_path) = args.out {
-        check_non_empty_path("--out", out_path)?;
-        if std::fs::symlink_metadata(out_path).is_ok() {
-            return Err(rt_err("output_exists", format!("{} already exists", json::path(out_path)))
-                .hint("pick a new --out JSON path, or delete the existing file first"));
-        }
-    }
+    check_non_neg_all(&[
+        ("--center-radius", args.center_radius),
+        ("--stal-min-px", args.stal_min_px),
+        ("--min-box-size", args.min_box_size),
+    ])?;
+    check_bound_f64("--nwd-scale", f64::from(args.nwd_scale), POSITIVE_FLOAT, "> 0")?;
+    check_pos_all(&[("--max-det", args.max_det), ("--batch", args.batch)])?;
+    check_pos_opt(&[("--max-images", args.max_images)])?;
+    check_new_out_file(args.out.as_deref(), "pick a new --out JSON path, or delete the existing file first")?;
 
     let device = resolve_world_device("omni diagnose", &args.device)?;
     let (loaded, _meta) = load_omni_model(&args.model, args.vae.as_deref(), device, "omni diagnose")?;
@@ -80,20 +78,12 @@ pub(super) fn diagnose(args: OmniDiagnoseArgs, out: Out) -> Result<(), CliError>
         device,
     };
 
-    let split_name = match args.split {
-        SplitArg::Train => "train",
-        SplitArg::Val => "val",
-        SplitArg::Test => "test",
-    };
+    let split_name = args.split.as_str();
 
     let is_world = folo_data::world::is_world_dataset(&args.dataset);
     let report = if is_world {
         let world_ds = open_world_dataset(&args.dataset)?;
-        let split_ds: &dyn WorldDataset = match args.split {
-            SplitArg::Train => &world_ds.train,
-            SplitArg::Val => &world_ds.val,
-            SplitArg::Test => &world_ds.test,
-        };
+        let split_ds: &dyn WorldDataset = world_ds.split(args.split.into());
         if split_ds.is_empty() {
             return Err(rt_err(
                 "invalid_dataset",
@@ -157,24 +147,11 @@ pub(super) fn diagnose(args: OmniDiagnoseArgs, out: Out) -> Result<(), CliError>
     };
 
     if let Some(ref out_path) = args.out {
-        write_json_file(out_path, &report)?;
+        write_pretty_json_atomic("omni diagnose", out_path, &report, true)?;
     }
 
     out.record(&report);
     print_report(out, &report, args.out.as_deref());
-    Ok(())
-}
-
-fn write_json_file(path: &Path, report: &OmniDiagnoseReport) -> Result<(), CliError> {
-    ensure_parent_dir(path)?;
-    let value = json::to_value(report)
-        .map_err(|e| rt_err("internal", format!("failed to normalize diagnose report: {e}")))?;
-    let mut bytes = serde_json::to_vec_pretty(&value)
-        .map_err(|e| rt_err("internal", format!("failed to serialize diagnose report: {e}")))?;
-    bytes.push(b'\n');
-    let mut output = OutputFile::new_explicit("omni diagnose", path.to_path_buf())?;
-    output.write_bytes(&bytes)?;
-    output.publish()?;
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 //! `folo weights`: published pretrained weights downloaded from a GitHub release into a local cache, and
 //! name → path resolution behind `folo train --weights <name>` and `--model <name>` (docs/CLI.md, Weights).
 
-mod download;
+pub(crate) mod download;
 mod soup;
 
 use std::io::Read;

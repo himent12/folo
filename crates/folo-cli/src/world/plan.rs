@@ -13,17 +13,20 @@ use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, Environment, cr
 use folo_data::{Image, mix_seed};
 use folo_nn::Module;
 use folo_world::{
-    LatentFlowWorldModel, PlannerConfig, PlannerKind, RolloutEngine, SampleConfig, SpatialCodec,
-    VelocityOutput, WorldModel, WorldModelConfig, WorldPlanner, WorldWeightsMeta,
+    PlannerConfig, PlannerKind, RolloutEngine, SampleConfig, SpatialCodec, VelocityOutput, WorldModel,
+    WorldModelConfig, WorldPlanner, WorldWeightsMeta,
 };
 use serde_json::json;
 
 use crate::cli::{WorldPlanArgs, WorldPlannerArg, bounds};
 use crate::output::{CliError, Out};
 
-use super::rollout::fit_frame;
+use super::rollout::{
+    check_discount_and_penalty, check_pos_all, check_pos_opt, fit_frame, push_context_window,
+    with_world_model,
+};
 use super::{
-    check_action_space_compat, check_pos, device_label, invalid_config, list_frame_files, load_rgb_image,
+    check_action_space_compat, device_label, invalid_config, list_frame_files, load_rgb_image,
     load_vae_for_world_model, load_world_model, probe_env_action_space, resolve_default_action_space,
     resolve_world_device, solver_name, validate_env_name, world_error,
 };
@@ -205,23 +208,9 @@ pub(super) fn plan(args: WorldPlanArgs, out: Out) -> Result<(), CliError> {
         .map(|paths| load_seed_frames(paths, meta.model.context_len, target_size))
         .transpose()?;
 
-    let summary = match vae {
-        Some(vae) => {
-            let latent = LatentFlowWorldModel::new(model, vae).map_err(|e| world_error("world plan", e))?;
-            run_plan_workload(
-                SharedWorldModel::new(latent),
-                sample,
-                &action_space,
-                planner_arg,
-                planner_cfg.clone(),
-                env_name.as_deref(),
-                seed_frames.as_deref(),
-                &args,
-                out,
-            )?
-        }
-        None => run_plan_workload(
-            SharedWorldModel::new(model),
+    let summary = with_world_model!("world plan", model, vae, |m| {
+        run_plan_workload(
+            SharedWorldModel::new(m),
             sample,
             &action_space,
             planner_arg,
@@ -230,8 +219,8 @@ pub(super) fn plan(args: WorldPlanArgs, out: Out) -> Result<(), CliError> {
             seed_frames.as_deref(),
             &args,
             out,
-        )?,
-    };
+        )?
+    });
 
     emit_summary(
         &args,
@@ -250,25 +239,19 @@ pub(super) fn plan(args: WorldPlanArgs, out: Out) -> Result<(), CliError> {
 }
 
 fn validate_plan_args(args: &WorldPlanArgs) -> Result<(), CliError> {
-    for (flag, val) in [
+    check_pos_all(&[
         ("--horizon", args.horizon),
         ("--action-repeat", args.action_repeat),
         ("--steps", args.steps),
         ("--episodes", args.episodes),
-    ] {
-        check_pos(flag, val as u64)?;
-    }
-    for (flag, opt) in [
+    ])?;
+    check_pos_opt(&[
         ("--branches", args.branches),
         ("--beam-width", args.beam_width),
         ("--iterations", args.iterations),
         ("--elites", args.elites),
         ("--denoise-steps", args.denoise_steps),
-    ] {
-        if let Some(v) = opt {
-            check_pos(flag, v as u64)?;
-        }
-    }
+    ])?;
     if !bounds::POSITIVE_FLOAT.contains_f64(args.temperature)
         || (args.temperature as f32) <= 0.0
         || !(args.temperature as f32).is_finite()
@@ -278,19 +261,9 @@ fn validate_plan_args(args: &WorldPlanArgs) -> Result<(), CliError> {
             args.temperature
         )));
     }
-    if !bounds::WORLD_DISCOUNT.contains_f64(args.discount)
-        || (args.discount as f32) <= 0.0
-        || (args.discount as f32) > 1.0
-    {
-        return Err(invalid_config(format!(
-            "--discount must be finite and in (0, 1], got {}",
-            args.discount
-        )));
-    }
-    for (flag, v) in [("--terminal-penalty", args.terminal_penalty), ("--cfg", args.cfg)] {
-        if !bounds::NON_NEGATIVE_FLOAT.contains_f64(v) || !(v as f32).is_finite() {
-            return Err(invalid_config(format!("{flag} must be finite and >= 0 in f32, got {v}")));
-        }
+    check_discount_and_penalty(args.discount, args.terminal_penalty)?;
+    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(args.cfg) || !(args.cfg as f32).is_finite() {
+        return Err(invalid_config(format!("--cfg must be finite and >= 0 in f32, got {}", args.cfg)));
     }
     Ok(())
 }
@@ -400,22 +373,10 @@ impl<W: WorldModel + 'static> PlanEnv<W> {
         match self {
             Self::Real { env, ctx_frames, ctx_actions, ctx_len, target_size, .. } => {
                 let st = env.step(act);
-                ctx_frames.push(fit_frame(st.frame, *target_size));
-                ctx_actions.push(act.clone());
-                while ctx_frames.len() > *ctx_len {
-                    ctx_frames.remove(0);
-                }
-                while ctx_actions.len() > ctx_frames.len().saturating_sub(1) {
-                    ctx_actions.remove(0);
-                }
+                push_context_window(ctx_frames, ctx_actions, st.frame, act.clone(), *ctx_len, *target_size);
                 Ok((f64::from(st.reward), st.done.is_done()))
             }
-            Self::Imagined { engine, .. } => {
-                let st = engine.step(act).map_err(|e| world_error("world plan", e))?;
-                let rew = st.reward().map_err(|e| world_error("world plan", e))?.unwrap_or(0.0);
-                let done = st.done().map_err(|e| world_error("world plan", e))?;
-                Ok((f64::from(rew), matches!(done, Some(DoneFlag::Terminated | DoneFlag::Truncated))))
-            }
+            Self::Imagined { engine, .. } => step_imagined_engine(engine, act),
         }
     }
 
@@ -427,57 +388,55 @@ impl<W: WorldModel + 'static> PlanEnv<W> {
         steps: usize,
         action_repeat: usize,
     ) -> Result<f64, CliError> {
-        let mut r_rng = Rng::seed(rand_seed);
-        let (mut r_ret, mut r_steps) = (0.0f64, 0usize);
+        type StepFn<'a> = Box<dyn FnMut(&Action) -> Result<(f64, bool), CliError> + 'a>;
+        let run_loop = |mut step_once: StepFn<'_>| -> Result<f64, CliError> {
+            let mut r_rng = Rng::seed(rand_seed);
+            let (mut r_ret, mut r_steps) = (0.0f64, 0usize);
+            while r_steps < steps {
+                let act = sample_uniform_action(action_space, &mut r_rng);
+                let mut done = false;
+                for _ in 0..action_repeat.min(steps - r_steps) {
+                    let (rew, term) = step_once(&act)?;
+                    r_ret += rew;
+                    r_steps += 1;
+                    if term {
+                        done = true;
+                        break;
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            Ok(r_ret)
+        };
         match self {
             Self::Real { env_id, env_cfg, .. } => {
                 let mut env =
                     create_env(env_id, env_cfg.clone()).map_err(|e| invalid_config(e.to_string()))?;
                 let _ = env.reset(ep_seed);
-                while r_steps < steps {
-                    let act = sample_uniform_action(action_space, &mut r_rng);
-                    let mut done = false;
-                    for _ in 0..action_repeat.min(steps - r_steps) {
-                        let st = env.step(&act);
-                        r_ret += f64::from(st.reward);
-                        r_steps += 1;
-                        if st.done.is_done() {
-                            done = true;
-                            break;
-                        }
-                    }
-                    if done {
-                        break;
-                    }
-                }
+                run_loop(Box::new(move |act| {
+                    let st = env.step(act);
+                    Ok((f64::from(st.reward), st.done.is_done()))
+                }))
             }
             Self::Imagined { engine, init_state, .. } => {
                 let st0 = init_state.take().expect("init_state set on reset");
                 engine.restore_state(st0).map_err(|e| world_error("world plan", e))?;
-                while r_steps < steps {
-                    let act = sample_uniform_action(action_space, &mut r_rng);
-                    let mut done = false;
-                    for _ in 0..action_repeat.min(steps - r_steps) {
-                        let st = engine.step(&act).map_err(|e| world_error("world plan", e))?;
-                        r_ret +=
-                            f64::from(st.reward().map_err(|e| world_error("world plan", e))?.unwrap_or(0.0));
-                        r_steps += 1;
-                        if matches!(
-                            st.done().map_err(|e| world_error("world plan", e))?,
-                            Some(DoneFlag::Terminated | DoneFlag::Truncated)
-                        ) {
-                            done = true;
-                            break;
-                        }
-                    }
-                    if done {
-                        break;
-                    }
-                }
+                run_loop(Box::new(|act| step_imagined_engine(engine, act)))
             }
         }
-        Ok(r_ret)
     }
+}
+
+fn step_imagined_engine<W: WorldModel + 'static>(
+    engine: &mut RolloutEngine<SharedWorldModel<W>>,
+    act: &Action,
+) -> Result<(f64, bool), CliError> {
+    let st = engine.step(act).map_err(|e| world_error("world plan", e))?;
+    let rew = st.reward().map_err(|e| world_error("world plan", e))?.unwrap_or(0.0);
+    let done = st.done().map_err(|e| world_error("world plan", e))?;
+    Ok((f64::from(rew), matches!(done, Some(DoneFlag::Terminated | DoneFlag::Truncated))))
 }
 
 #[allow(clippy::too_many_arguments)]

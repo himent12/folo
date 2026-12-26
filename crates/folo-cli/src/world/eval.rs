@@ -10,8 +10,8 @@ use folo_bench::world::{
 use folo_data::Split;
 use folo_data::world::{Action, ENV_NAMES, EnvConfig, WorldDataset, create_env};
 use folo_world::{
-    FlowWorldModel, LatentFlowWorldModel, RolloutEngine, SampleConfig, WorldEvalConfig, WorldEvalResult,
-    WorldEvaluator, WorldModel, WorldWeightsMeta,
+    FlowWorldModel, RolloutEngine, SampleConfig, WorldEvalConfig, WorldEvalResult, WorldEvaluator,
+    WorldModel, WorldWeightsMeta,
 };
 use serde_json::json;
 
@@ -19,48 +19,40 @@ use crate::bench::rt_err;
 use crate::cli::{SplitArg, WorldBenchArgs, WorldEvalArgs};
 use crate::output::{CliError, Out};
 
+use super::rollout::{
+    check_pos_all, check_pos_opt, check_world_sample_args, fmt_opt, merge_json, prepare_world_sample,
+    with_world_model, world_sample_json,
+};
 use super::{
-    check_action_space_compat, check_non_neg_f32, check_pos, check_unit_f32, device_label, format_schedule,
-    invalid_config, load_vae_for_world_model, load_world_model, normalize_zero, open_world_dataset,
-    parse_schedule, probe_env_action_space, resolve_world_device, solver_name, validate_bench_env_name,
-    validate_env_name, world_error,
+    check_action_space_compat, check_non_neg_f32, device_label, invalid_config, load_vae_for_world_model,
+    load_world_model, open_world_dataset, probe_env_action_space, resolve_world_device, solver_name,
+    validate_bench_env_name, validate_env_name, world_error,
 };
 
 // ---- eval --------------------------------------------------------------------------------------------------------
 
 pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
-    check_pos("--horizon", args.horizon as u64)?;
-    check_pos("--episodes", args.episodes as u64)?;
-    check_pos("--eval-batch-size", args.eval_batch_size as u64)?;
-    if let Some(steps) = args.denoise_steps {
-        check_pos("--denoise-steps", steps as u64)?;
-    }
-    let schedule = parse_schedule(&args.schedule)?;
-    check_non_neg_f32("--cfg", args.cfg)?;
-    check_unit_f32("--cfg-rescale", args.cfg_rescale)?;
+    check_pos_all(&[
+        ("--horizon", args.horizon),
+        ("--episodes", args.episodes),
+        ("--eval-batch-size", args.eval_batch_size),
+    ])?;
+    let schedule = check_world_sample_args(args.denoise_steps, &args.schedule, args.cfg, args.cfg_rescale)?;
     let env_name = args.env.as_deref().map(validate_env_name).transpose()?;
 
     let device = resolve_world_device("world eval", &args.device)?;
     let (model, meta) = load_world_model(&args.model, device)?;
-    let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
-    let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
-    if (args.color_feedback || args.motion_feedback)
-        && (meta.model.latent_space || meta.model.latent_channels != 3)
-    {
-        return Err(crate::world::invalid_config(if args.motion_feedback {
-            "--motion-feedback requires an RGB pixel model"
-        } else {
-            "--color-feedback requires an RGB pixel model"
-        }));
-    }
-    let sample = args
-        .forecast_noise
-        .apply(SampleConfig::new(solver, denoise_steps))
-        .with_color_feedback(args.color_feedback)
-        .with_motion_feedback(args.motion_feedback)
-        .with_cfg_scale(normalize_zero(args.cfg))
-        .with_schedule(schedule)
-        .with_cfg_rescale(normalize_zero(args.cfg_rescale));
+    let (solver, denoise_steps, sample) = prepare_world_sample(
+        &meta,
+        args.solver,
+        args.denoise_steps,
+        schedule,
+        args.forecast_noise,
+        args.color_feedback,
+        args.motion_feedback,
+        args.cfg,
+        args.cfg_rescale,
+    )?;
     let eval_cfg = WorldEvalConfig {
         sample,
         horizon: args.horizon,
@@ -74,50 +66,41 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
 
     let t0 = Instant::now();
     let vae = load_vae_for_world_model(&meta, &args.model, args.vae.as_deref(), device, "evaluating")?;
-    let (source_kind, split_name, res) = if let Some(vae) = vae {
-        let latent_model = LatentFlowWorldModel::new(model, vae).map_err(|e| world_error("world eval", e))?;
+    let (source_kind, split_name, res) = with_world_model!("world eval", model, vae, |m| {
         let mut engine =
-            RolloutEngine::new(latent_model, sample, args.seed).map_err(|e| world_error("world eval", e))?;
+            RolloutEngine::new(m, sample, args.seed).map_err(|e| world_error("world eval", e))?;
         run_eval(&mut engine, &meta, &args, env_name.as_deref(), &eval_cfg)?
-    } else {
-        let mut engine =
-            RolloutEngine::new(model, sample, args.seed).map_err(|e| world_error("world eval", e))?;
-        run_eval(&mut engine, &meta, &args, env_name.as_deref(), &eval_cfg)?
-    };
+    });
     let secs = t0.elapsed().as_secs_f64();
 
-    out.record(&json!({
-        "model": json::path(&args.model),
-        "vae": args.vae.as_deref().map(json::path),
-        "latent_space": meta.model.latent_space,
-        "scale": meta.model.scale.as_str(),
-        "source": source_kind,
-        "data": args.data.as_deref().map(json::path),
-        "split": split_name,
-        "env": env_name,
-        "device": device_label(device),
-        "solver": solver_name(solver),
-        "denoise_steps": denoise_steps,
-        "schedule": format_schedule(sample.schedule),
-        "cfg": sample.cfg_scale,
-        "cfg_rescale": sample.cfg_rescale,
-        "color_feedback": sample.color_feedback,
-            "motion_feedback": sample.motion_feedback,
-        "forecast_noise": args.forecast_noise,
-        "eval_batch_size": eval_cfg.eval_batch_size,
-        "horizon": args.horizon,
-        "episodes": res.episodes_evaluated,
-        "seed": args.seed,
-        "report": res.report,
-        "mean_centroid_err_px": res.mean_centroid_err_px,
-        "entity_presence_recall": res.entity_presence_recall,
-        "mean_motion_delta_error": res.mean_motion_delta_error,
-        "seconds": secs,
-    }));
+    let base = world_sample_json(
+        &args.model,
+        args.vae.as_deref(),
+        meta.model.latent_space,
+        source_kind,
+        args.data.as_deref(),
+        env_name.as_deref(),
+        device,
+        solver,
+        denoise_steps,
+        &sample,
+        args.forecast_noise,
+    );
+    out.record(&merge_json(
+        base,
+        json!({
+            "scale": meta.model.scale.as_str(), "split": split_name,
+            "eval_batch_size": eval_cfg.eval_batch_size, "horizon": args.horizon,
+            "episodes": res.episodes_evaluated, "seed": args.seed, "report": res.report,
+            "mean_centroid_err_px": res.mean_centroid_err_px,
+            "entity_presence_recall": res.entity_presence_recall,
+            "mean_motion_delta_error": res.mean_motion_delta_error, "seconds": secs,
+        }),
+    ));
 
     let r = &res.report;
-    let psnr1 = r.psnr_1step.map_or_else(|| "n/a".into(), |v| format!("{v:.2} dB"));
-    let cl_delta = r.copy_last_delta_psnr.map_or_else(|| "n/a".into(), |v| format!("{v:+.2} dB"));
+    let psnr1 = fmt_opt(r.psnr_1step, |v| format!("{v:.2} dB"));
+    let cl_delta = fmt_opt(r.copy_last_delta_psnr, |v| format!("{v:+.2} dB"));
     out.human(format!(
         "world eval  {}  ({source_kind}, {}, {}x{}, {} {} steps) in {secs:.2}s",
         meta.model.scale.as_str(),
@@ -133,22 +116,29 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
         r.acs_acc, r.acs_div, res.mean_motion_delta_error, r.step_ms, r.fps
     ));
     if res.mean_centroid_err_px.is_some() || res.entity_presence_recall.is_some() {
-        let ce = res.mean_centroid_err_px.map_or_else(|| "n/a".into(), |v| format!("{v:.2} px"));
-        let vis = res.entity_presence_recall.map_or_else(|| "n/a".into(), |v| format!("{v:.3}"));
-        out.human(format!("  entity   centroid_err {ce}   presence_recall {vis}"));
+        out.human(format!(
+            "  entity   centroid_err {}   presence_recall {}",
+            fmt_opt(res.mean_centroid_err_px, |v| format!("{v:.2} px")),
+            fmt_opt(res.entity_presence_recall, |v| format!("{v:.3}")),
+        ));
     }
     if r.reward_mae.is_some() || r.done_f1.is_some() {
-        let rm = r.reward_mae.map_or_else(|| "n/a".into(), |v| format!("{v:.4}"));
-        let df = r.done_f1.map_or_else(|| "n/a".into(), |v| format!("{v:.3}"));
-        out.human(format!("  heads    reward_mae {rm}   done_f1 {df}"));
+        out.human(format!(
+            "  heads    reward_mae {}   done_f1 {}",
+            fmt_opt(r.reward_mae, |v| format!("{v:.4}")),
+            fmt_opt(r.done_f1, |v| format!("{v:.3}")),
+        ));
     }
     if !r.rollout.is_empty() {
         out.human(format!("  {:>7} {:>8} {:>7} {:>9} {:>9}", "horizon", "PSNR", "SSIM", "MSE", "delta_L1"));
         for h in &r.rollout {
-            let p = h.psnr.map_or_else(|| "n/a".into(), |v| format!("{v:.2}"));
             out.human(format!(
                 "  {:>7} {:>8} {:>7.3} {:>9.5} {:>9.4}",
-                h.horizon, p, h.ssim, h.mse, h.delta_l1
+                h.horizon,
+                fmt_opt(h.psnr, |v| format!("{v:.2}")),
+                h.ssim,
+                h.mse,
+                h.delta_l1
             ));
         }
     }
@@ -245,11 +235,8 @@ impl WorldEntry for FlowWorldBenchEntry {
 }
 
 pub(super) fn bench(args: WorldBenchArgs, out: Out) -> Result<(), CliError> {
-    check_pos("--horizon", u64::from(args.horizon))?;
-    check_pos("--episodes", u64::from(args.episodes))?;
-    if let Some(steps) = args.denoise_steps {
-        check_pos("--denoise-steps", steps as u64)?;
-    }
+    check_pos_all(&[("--horizon", args.horizon as usize), ("--episodes", args.episodes as usize)])?;
+    check_pos_opt(&[("--denoise-steps", args.denoise_steps)])?;
     check_non_neg_f32("--cfg", args.cfg)?;
 
     let explicit_envs: Vec<String> =
@@ -338,7 +325,7 @@ pub(super) fn bench(args: WorldBenchArgs, out: Out) -> Result<(), CliError> {
     ));
     out.human(format!(
         "  axis 2 ACS       acc {}  div {:.4}  gt_div {:.4}  ratio {:.3}",
-        s.acs_accuracy.map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+        fmt_opt(s.acs_accuracy, |v| format!("{v:.3}")),
         s.acs_divergence,
         s.gt_divergence,
         s.divergence_ratio,
@@ -346,14 +333,14 @@ pub(super) fn bench(args: WorldBenchArgs, out: Out) -> Result<(), CliError> {
     out.human(format!(
         "  axis 3 entity    presence_f1 {:.3}  centroid_err {}  tracked {}",
         s.presence_accuracy,
-        s.mean_centroid_err_px.map_or_else(|| "n/a".into(), |v| format!("{v:.2} px")),
+        fmt_opt(s.mean_centroid_err_px, |v| format!("{v:.2} px")),
         s.tracked_samples,
     ));
     if s.reward_mae.is_some() || s.done_f1.is_some() {
         out.human(format!(
             "  axis 4 heads     reward_mae {}  done_f1 {}",
-            s.reward_mae.map_or_else(|| "n/a".into(), |v| format!("{v:.4}")),
-            s.done_f1.map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+            fmt_opt(s.reward_mae, |v| format!("{v:.4}")),
+            fmt_opt(s.done_f1, |v| format!("{v:.3}")),
         ));
     } else {
         out.human("  axis 4 heads     n/a (model has no reward/done heads)");
@@ -375,7 +362,7 @@ fn infer_compatible_envs(meta: &WorldWeightsMeta) -> Result<Vec<String>, CliErro
     if matched.is_empty() {
         return Err(invalid_config(format!(
             "no built-in environment matches model action space {:?}",
-            meta.action_space.as_ref().map(super::describe_action_space).unwrap_or_else(|| format!("{:?}", meta.model.action))
+            crate::output_file::action_description(meta.action_space.as_ref(), &meta.model.action)
         ))
         .hint("4-axis benchmark envs support discrete(9)=arena, discrete(3)=breakout, discrete(5)=drive, continuous(2)=arena/drive, continuous(1)=breakout; use `folo world eval --env <ENV>` for arcade/3D environments"));
     }

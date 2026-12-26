@@ -51,6 +51,21 @@ struct Refused {
     status: u16,
 }
 
+/// Shared `ureq::Agent` configured with FOLO's user agent and resolve/connect/read timeouts.
+pub(crate) fn http_agent(connect: Duration, read: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .user_agent(format!("folo/{}", env!("CARGO_PKG_VERSION")))
+        .timeout_resolve(Some(connect))
+        .timeout_connect(Some(connect))
+        .timeout_send_request(Some(read))
+        .timeout_per_write(Some(read))
+        .timeout_recv_response(Some(read))
+        .timeout_per_read(Some(read))
+        .build()
+        .into()
+}
+
 /// Downloads `files` of release `tag` into `dir` over HTTPS, falling back to `gh` on 401/403/404.
 pub fn release_files(
     base: &str,
@@ -60,17 +75,7 @@ pub fn release_files(
     dir: &Path,
     out: Out,
 ) -> Result<Via, CliError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .user_agent(format!("folo/{}", env!("CARGO_PKG_VERSION")))
-        .timeout_resolve(Some(CONNECT_TIMEOUT))
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_send_request(Some(READ_TIMEOUT))
-        .timeout_per_write(Some(READ_TIMEOUT))
-        .timeout_recv_response(Some(READ_TIMEOUT))
-        .timeout_per_read(Some(READ_TIMEOUT))
-        .build()
-        .into();
+    let agent = http_agent(CONNECT_TIMEOUT, READ_TIMEOUT);
     let mut refused = None;
     for f in files {
         refused = fetch(&agent, &format!("{base}/{tag}/{f}"), f, &dir.join(f), out)?;

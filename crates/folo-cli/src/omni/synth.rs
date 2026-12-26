@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::cli::OmniSynthArgs;
 use crate::output::{CliError, Out};
-use crate::world::synth::{prepare_world_synth_config, run_staged};
+use crate::world::synth::{prepare_world_synth_config, run_staged, synth_done_json};
 use crate::world::{invalid_config, world_data_error};
 
 pub(super) fn synth(args: OmniSynthArgs, out: Out) -> Result<(), CliError> {
@@ -56,33 +56,14 @@ pub(super) fn synth(args: OmniSynthArgs, out: Out) -> Result<(), CliError> {
         }
     }
     let total_boxes = train_boxes + val_boxes;
-    let [ep_train, ep_val] = written.episodes;
-    let [fr_train, fr_val] = written.frames;
-
-    out.record(&json!({
-        "event": "done",
-        "path": json::path(&written.root),
-        "manifest_path": json::path(&written.manifest_path),
-        "environment": env_name,
-        "format": "packed",
-        "codec": written.manifest.codec,
-        "include_boxes": true,
-        "resolution": written.manifest.resolution,
-        "fps": written.manifest.fps,
-        "seed": cfg.seed,
-        "action_space": written.manifest.action_space,
-        "classes": classes,
-        "episodes": { "train": ep_train, "val": ep_val, "total": ep_train + ep_val },
-        "frames": { "train": fr_train, "val": fr_val, "total": fr_train + fr_val },
-        "boxes": {
-            "train": train_boxes,
-            "val": val_boxes,
-            "total": total_boxes,
-            "per_class": per_class,
-        },
-        "shards": { "train": written.shards[0], "val": written.shards[1] },
-        "seconds": secs,
-    }));
+    let ([ep_train, ep_val], [fr_train, fr_val]) = (written.episodes, written.frames);
+    let mut rec = synth_done_json(&written, &env_name, "packed", cfg.seed, secs);
+    rec["include_boxes"] = json!(true);
+    rec["classes"] = json!(classes);
+    rec["boxes"] = json!({
+        "train": train_boxes, "val": val_boxes, "total": total_boxes, "per_class": per_class,
+    });
+    out.record(&rec);
     out.human(format!(
         "wrote {} box-annotated {env_name} episodes ({ep_train} train / {ep_val} val, {} frames, {total_boxes} boxes across {} classes) to {} in {secs:.2}s",
         ep_train + ep_val,

@@ -18,7 +18,7 @@ use super::super::profile::print_effective_human;
 use super::mjpeg::is_truncated_jpeg;
 use super::video::CancelSlot;
 use super::video_writer::VideoWriter;
-use super::{PredictSession, finalize_done_record, format_boxes_json, image_line, save_frame, timing_obj};
+use super::{PredictSession, format_boxes_json, image_line, save_frame};
 
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
@@ -509,53 +509,35 @@ pub(super) fn run_stream_with_stop(
         0.0
     };
     let primary_source = source_labels.first().cloned().unwrap_or_default();
-    let mut done_rec = json!({
-        "event": "done",
-        "stream": true,
-        "source": primary_source,
-        "frames": frames_processed,
-        "source_frames": source_frames_seen,
-        "failed": failed,
-        "boxes": boxes,
-        "fps": fps,
-        "tracks": track_counter.total(),
-        "stopped_early": stopped_early,
-        "stop_reason": stop_reason,
-        "vid_stride": vid_stride,
-        "preset": session.effective.preset,
-        "effective": session.effective,
-        "iou_alpha": session.resolved.iou_alpha,
-        "mean_timing": timing_obj(mean),
-        "first_timing": session.timing.first.map(timing_obj),
-        "seconds": elapsed_secs,
-        "saved_to": args.save.as_ref().map(record_path),
+    let mut extra = json!({
+        "stream": true, "source": primary_source, "frames": frames_processed,
+        "source_frames": source_frames_seen, "failed": failed, "boxes": boxes, "fps": fps,
+        "tracks": track_counter.total(), "stopped_early": stopped_early,
+        "stop_reason": stop_reason, "vid_stride": vid_stride,
     });
     if multi_source {
-        done_rec["sources"] = json!(source_labels);
+        extra["sources"] = json!(source_labels);
     }
     if let Some(limit) = max_frames {
-        done_rec["max_frames"] = json!(limit);
+        extra["max_frames"] = json!(limit);
     }
-    if args.save_video.is_some() {
-        done_rec["saved_video"] = json!(saved_video.as_ref().map(record_path));
-    }
-    finalize_done_record(&session, args, (!out.json).then_some(out), &mut done_rec, track_counter.total());
+    let done_rec = session.build_done_record(
+        args,
+        mean,
+        elapsed_secs,
+        saved_video.as_deref(),
+        extra,
+        (!out.json).then_some(out),
+        track_counter.total(),
+    );
     emit(&done_rec)?;
     if !out.json {
         print_effective_human(out, &session.effective);
-        let track_note = if session.tracker.is_some() {
-            format!(", {} unique track(s)", track_counter.total())
-        } else {
-            String::new()
-        };
+        let (track_note, tail) =
+            session.footer_notes(args, track_counter.total(), "frames", saved_video.as_deref());
         let stop_note = if stopped_early { " (stopped early)" } else { "" };
-        let thresh_note = session.thresholds_human_note();
-        let saved_note =
-            args.save.as_ref().map_or(String::new(), |d| format!("; annotated frames in {}", json::path(d)));
-        let video_note =
-            saved_video.as_ref().map_or(String::new(), |p| format!("; annotated video in {}", json::path(p)));
         out.human(format!(
-            "{frames_processed} frames ({source_frames_seen} read, {fps:.1} fps), {boxes} boxes{track_note}{stop_note}; mean {:.1} ms{thresh_note}{saved_note}{video_note}",
+            "{frames_processed} frames ({source_frames_seen} read, {fps:.1} fps), {boxes} boxes{track_note}{stop_note}; mean {:.1} ms{tail}",
             mean[3]
         ));
     }

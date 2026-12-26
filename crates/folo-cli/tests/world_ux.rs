@@ -5,8 +5,9 @@
 mod common;
 
 use common::{
-    argv, assert_describe_has, assert_match, assert_near, cmd_err, cmd_lines, cmd_ok, folo_cmd,
-    invalid_config, run_cmd, run_cmd_json, s, save_tiny_model, synth_arena, varr, vs, world_train, write_rgb,
+    argv, assert_cmd_errs, assert_describe_has, assert_match, assert_near, cmd_err, cmd_lines, cmd_ok,
+    events_of, folo_cmd, invalid_config, run_cmd, run_cmd_json, s, save_tiny_model, synth_arena, varr, vs,
+    world_resume, world_train, write_rgb,
 };
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
@@ -66,9 +67,9 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
 
     let det_model = dir.join("detect.folo");
     save_tiny_model(&det_model, &["circle"], Some(64), 0);
-    for (prefix, flags, exit, code) in [
+    assert_cmd_errs(&[
         (
-            &["world", "vae", "export", "--model", s(&vae_best), "--out", s(&vae_best)][..],
+            &["world", "vae", "export", "--model", s(&vae_best), "--out", s(&vae_best)],
             "--dtype f16",
             2,
             "usage",
@@ -86,9 +87,7 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
             2,
             "invalid_config",
         ),
-    ] {
-        cmd_err(prefix, flags, exit, code);
-    }
+    ]);
 
     let train_done = cmd_ok(
         &["world", "train", "--data", s(&ds), "--vae", s(&vae_best), "--out", s(&world_run)],
@@ -105,10 +104,7 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
         json!({"latent_space": true, "latent_channels": 4, "memory_channels": 4}),
     );
 
-    invalid_config(
-        &["world", "train", "--data", s(&ds), "--resume", s(&world_last), "--out", s(&world_run)],
-        "--epochs 2 --device cpu",
-    );
+    invalid_config(&world_resume(&ds, &world_last, &world_run), "--epochs 2 --device cpu");
     assert_eq!(
         cmd_ok(
             &[
@@ -121,7 +117,7 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
                 "--resume",
                 s(&world_last),
                 "--out",
-                s(&world_run),
+                s(&world_run)
             ],
             "--epochs 2 --device cpu",
         )["epochs_completed"],
@@ -156,7 +152,7 @@ fn world_vae_train_inspect_export_and_latent_memory_bptt_pipeline() {
         &["world", "rollout", "--model", s(&world_best), "--vae", s(&vae_best), "--out", s(&strip)],
         "--env arena --actions up,right --denoise-steps 2 --device cpu --seed 1",
     );
-    assert_eq!(rlines.iter().filter(|v| v["event"] == "step").count(), 2);
+    assert_eq!(events_of(&rlines, "step").len(), 2);
     assert_match(
         rlines.last().unwrap(),
         json!({"event": "done", "latent_space": true, "steps": 2, "filmstrip_size": [64, 64]}),
@@ -270,9 +266,9 @@ fn world_pack_split_and_import_frames_csv() {
 
     let fake_video = dir.join("clip.mp4");
     std::fs::write(&fake_video, b"not a real mp4").unwrap();
-    for (prefix, flags, exit, code) in [
+    assert_cmd_errs(&[
         (
-            &["world", "pack", "--data", s(&imported_frames), "--out", s(&packed_raw)][..],
+            &["world", "pack", "--data", s(&imported_frames), "--out", s(&packed_raw)],
             "--codec raw",
             1,
             "output_exists",
@@ -289,9 +285,7 @@ fn world_pack_split_and_import_frames_csv() {
             2,
             "usage",
         ),
-    ] {
-        cmd_err(prefix, flags, exit, code);
-    }
+    ]);
 }
 
 #[test]
@@ -336,7 +330,7 @@ fn world_pixel_vae_mismatch_and_resume_flag_checks() {
         invalid_config(prefix, flags);
     }
 
-    let res_base = ["world", "train", "--data", s(&ds), "--resume", s(&last), "--out", s(&run_dir)];
+    let res_base = world_resume(&ds, &last, &run_dir);
     for bad in ["--memory-channels 4", "--bptt-steps 2", "--flip-augment"] {
         invalid_config(&res_base, &format!("--epochs 2 --no-val {bad} --device cpu"));
     }
@@ -430,7 +424,7 @@ fn world_vae_train_progress_events_calibrated_scale_and_cache_ram() {
         &["world", "vae", "train", "--data", s(&ds), "--out", s(&run_json)],
         "--downsample 4 --latent-channels 4 --base-channels 8 --groups 4 --size 32 --epochs 2 --batch 8 --lr 1e-3 --cache ram --device cpu --seed 5",
     );
-    let ep_evs: Vec<&Value> = lines.iter().filter(|v| v["event"] == "epoch").collect();
+    let ep_evs = events_of(&lines, "epoch");
     assert_eq!(ep_evs.len(), 2);
     for (idx, ev) in ep_evs.iter().enumerate() {
         assert_match(ev, json!({"epoch": (idx + 1) as u64, "epochs": 2}));
@@ -512,7 +506,7 @@ fn world_sota_flags_train_resume_eval_rollout_and_arcade_3d_envs() {
     let (last_ckpt, best_wt) = (run_dir.join("weights/last.folo"), run_dir.join("weights/best.folo"));
     assert!(last_ckpt.is_file() && best_wt.is_file());
 
-    let res_base = ["world", "train", "--data", s(&pong_ds), "--resume", s(&last_ckpt), "--out", s(&run_dir)];
+    let res_base = world_resume(&pong_ds, &last_ckpt, &run_dir);
     check_sota(&cmd_ok(&res_base, "--epochs 2 --no-val --device cpu"), 2);
 
     let res_ovr = cmd_ok(

@@ -6,8 +6,9 @@
 mod common;
 
 use common::{
-    assert_match, assert_near, cmd_json, cmd_lines, cmd_ok, invalid_config, omni_detect, omni_train,
-    rl_resume, rl_train, s, save_tiny_model, save_tiny_omni, synth_arena, write_rgb,
+    assert_match, assert_near, cmd_json, cmd_lines, cmd_ok, events_of, first_event, invalid_config,
+    omni_detect, omni_resume, omni_train, rl_resume, rl_train, s, save_tiny_model, save_tiny_omni,
+    synth_arena, write_rgb,
 };
 use folo_test_support::TestDir;
 use serde_json::json;
@@ -30,10 +31,7 @@ fn omni_train_sota_v2_adaptive_balance_and_low_coverage_transfer_warning() {
     let last_ckpt = run_dir.join("weights/last.folo");
     assert!(last_ckpt.is_file());
 
-    let resumed = cmd_ok(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_dir), "--resume", s(&last_ckpt)],
-        "--device cpu --steps 1",
-    );
+    let resumed = cmd_ok(&omni_resume(&ds, &run_dir, &last_ckpt), "--device cpu --steps 1");
     assert_match(&resumed, json!({"event": "done", "sota_v2": true, "adaptive_task_balance": true}));
 
     // Low-coverage transfer warning surfaced once in stderr + `transfer` event + `done.transfer`.
@@ -56,7 +54,7 @@ fn omni_train_sota_v2_adaptive_balance_and_low_coverage_transfer_warning() {
     );
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(stderr.matches("warning: low warm-start transfer coverage").count(), 1, "{stderr}");
-    let xfer = lines.iter().find(|v| v["event"] == "transfer").unwrap();
+    let xfer = first_event(&lines, "transfer");
     assert!(
         xfer["coverage"].as_f64().unwrap() < 0.25
             && xfer["low_coverage_warning"].as_str().is_some_and(|w| w.contains("BatchNorm2d"))
@@ -169,7 +167,7 @@ fn omni_rl_train_sota_geospatial_q_critic_fast_plan_detect_and_rollout() {
         &omni_detect(&model, "--frames", &frames_dir),
         "--no-reward-done --tensor-cores --conf 0.001 --device cpu",
     );
-    for fe in lines.iter().filter(|v| v["event"] == "frame") {
+    for fe in events_of(&lines, "frame") {
         assert!(fe["reward"].is_null() && fe["done_prob"].is_null(), "{fe}");
     }
     assert_match(
