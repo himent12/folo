@@ -70,7 +70,7 @@ export default function Playground() {
   // Late-bound controller hooks to break circular init order between source, compare, media, tracking, batch, and export.
   const late = {
     compareRunOn: (): RunOn | null => null, comparePredB: (): Prediction | null => null, modelBId: (): string | null => null,
-    syncModelUrl: null as ((id: string) => void) | null, clearCompare: () => {}, stopMedia: () => {}, clearBatch: () => {},
+    syncModelUrl: null as ((id: string) => void) | null, clearCompare: (_resetHidden: boolean) => {}, stopMedia: () => {}, clearBatch: () => {},
     loadBatchFiles: (_files: File[]) => {}, loadVideoFile: (_f: File) => {}, startWebcam: () => {},
     liveStream: () => false, unsyncedVideo: () => false, cancelSinglePredict: () => {},
     tracking: null as TrackingController | null,
@@ -99,7 +99,7 @@ export default function Playground() {
   const resetFrame = (nextPred: Prediction | null, nextKey: string | null, resetHidden: boolean) => {
     pred.set(nextPred); predSourceKey.set(nextKey); error.set(null); weightsMissing.set(false); hover.set(null); picked.set(null);
     if (resetHidden) hidden.set(new Set());
-    late.clearCompare();
+    late.clearCompare(resetHidden);
   };
 
   const {
@@ -223,7 +223,8 @@ export default function Playground() {
     localWeights, compare: cmp.compare, o2o: () => o2o.get(), conf, iou, maxDet, perClassConf, hidden, classes: () => classes.get(),
     source, pred, predSourceKey, predicting, error, weightsMissing, hover, picked, choose, cancelSinglePredict: () => late.cancelSinglePredict(),
     onSingleFile: (s) => setSource(s), onActivateFrame: (s, cached, bump) => setBatchFrame(s, cached, bump),
-    onEnterBatch: () => { late.stopMedia(); hidden.set(new Set()); }, dropLocal: (id, f, e) => dropLocal(id, f, e, badFile),
+    onEnterBatch: () => { late.stopMedia(); hidden.set(new Set()); cmp.hiddenBNames.set(new Set()); },
+    dropLocal: (id, f, e) => dropLocal(id, f, e, badFile),
   });
   late.clearBatch = batch.clear; late.loadBatchFiles = (files) => void batch.loadFiles(files);
 

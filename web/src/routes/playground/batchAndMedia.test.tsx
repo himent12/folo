@@ -42,10 +42,10 @@ const WEBM_10FPS = new Uint8Array([
   0xa3, 0x85, 0x81, 0x00, 0x00, 0x80, 0x00, 0xa3, 0x85, 0x81, 0x00, 0x64, 0x80, 0x00, 0xa3, 0x85, 0x81, 0x00, 0xc8, 0x80, 0x00,
 ]);
 
-async function setupBatch(predictImpl?: Api['predict']) {
+async function setupBatch(predictImpl?: Api['predict'], path = '#/playground?model=m_hard_s') {
   vi.stubGlobal('createImageBitmap', async () => ({ width: 320, height: 240, close: () => {} }));
-  const dl = mockDownloads('blob:batch-'), res = mountPlaygroundView(pg, { path: '#/playground?model=m_hard_s', predict: predictImpl });
-  await until(() => res.target.querySelector('.model-pick'), 'model picker');
+  const dl = mockDownloads('blob:batch-'), res = mountPlaygroundView(pg, { path, predict: predictImpl });
+  await until(() => res.target.querySelector('.model-pick, #compare-meta-B'), 'model picker');
   return {
     ...res, dl,
     pickFiles: (files: File[]) => selectFiles(q<HTMLInputElement>(res.target, 'input[type="file"][multiple]'), files),
@@ -96,6 +96,29 @@ function mountTracker(engine: BrowserEngine, opts: {
 afterEach(cleanupPlayground);
 
 describe('Playground multi-image batch filmstrip & QA filter', () => {
+  it('keeps B-only class visibility within the batch and resets it for a new batch', async () => {
+    const { target, pickFiles, nextBtn, prevBtn } = await setupBatch(async (_, opts) => makePred(
+      [makeBox(0, opts.model_id === 'm_fast_n' ? 'bolt' : 'circle', 0.9)], { model_id: opts.model_id },
+    ), '#/playground?model=m_shapes_n&compare=1&modelB=m_fast_n');
+    const countB = () => qa(target, '.ab-sum .k-vals > span')[2]?.textContent?.trim();
+    const ready = () => until(() => target.querySelector('.ab-sum .delta'), 'both models answered');
+    pickFiles([makeImageFile('one.png'), makeImageFile('two.png')]);
+    await ready();
+    click(btn(target, 'Model B', '[role="radio"]'));
+    click(btn(target, 'Classes', '[role="tab"]'));
+    click(await until(() => findBtn(target, 'bolt', '#pg-panel ul.counts button'), 'bolt class'));
+    expect(countB()).toBe('B 0');
+    for (const step of [nextBtn, prevBtn]) {
+      click(step());
+      await ready();
+      expect(countB()).toBe('B 0');
+    }
+    pickFiles([makeImageFile('other.png'), makeImageFile('another.png')]);
+    await until(() => target.querySelector('.src-name')?.textContent === 'other.png', 'new batch');
+    await ready();
+    expect(countB()).toBe('B 1');
+  });
+
   it('loads multiple images, runs Run All, steps with buttons/keyboard, exports JSON/CSV, and supports Compare A/B', async () => {
     const files = [makeImageFile('img-1.png'), makeImageFile('img-22.png'), makeImageFile('img-333.png')];
     const countsBySize = new Map([[files[0]!.size, 1], [files[1]!.size, 3], [files[2]!.size, 2]]);
