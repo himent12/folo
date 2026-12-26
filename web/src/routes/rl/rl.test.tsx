@@ -6,7 +6,7 @@ import { MockApi } from '$lib/api/mock';
 import { RL_FEATURE, type RlRun, type RlRunIteration, type RlRunMetrics } from '$lib/api/types';
 import Model from '../Model';
 import Rl from '../Rl';
-import { btn, click, openRoute, q, qa, teardownRoute, textOf, typeIn, until } from '../routeTestHarness.testing';
+import { btn, click, fireKey, openRoute, q, qa, teardownRoute, textOf, typeIn, until } from '../routeTestHarness.testing';
 import World from '../World';
 import LiveRunMonitor from './LiveRunMonitor';
 
@@ -31,6 +31,29 @@ async function monitor(api: MockApi, run: RlRun, ready: string) {
 }
 
 describe('FOLO Studio RL (#/rl)', () => {
+  it('keeps one tab stop and moves selection and focus within the filtered base models', async () => {
+    const { target } = openRoute('/rl', () => <Rl />, { api: 'normal', features: [RL_FEATURE] });
+    const cards = () => qa<HTMLButtonElement>('[data-base-model]', target);
+    const stops = () => cards().filter((card) => card.tabIndex === 0).map((card) => card.dataset.baseModel);
+    const selected = () => q<HTMLButtonElement>('[data-base-model][aria-checked="true"]', target);
+    await until(() => selected(), 'first model selected');
+    expect(stops()).toEqual([selected()!.dataset.baseModel]);
+    selected()!.focus();
+    fireKey(selected()!, 'ArrowRight');
+    await until(() => selected() === cards()[1], 'next model selected');
+    expect(document.activeElement).toBe(selected());
+    expect(stops()).toEqual([selected()!.dataset.baseModel]);
+    click(btn(target, 'Vision'));
+    expect(selected()).toBeNull();
+    expect(stops()).toEqual([cards()[0]!.dataset.baseModel]);
+    cards()[0]!.focus();
+    fireKey(cards()[0]!, 'ArrowUp');
+    await until(() => selected() === cards().at(-1), 'wrap to last filtered model');
+    expect(document.activeElement).toBe(selected());
+    expect(stops()).toEqual([selected()!.dataset.baseModel]);
+    expect(selected()!.dataset.baseModel).toMatch(/^detect:/);
+  });
+
   it('renders base models across detect, world, omni, and omni-rl, and gates unsupported servers', async () => {
     const { target: tNo } = openRoute('/rl', () => <Rl />, { api: 'no-rl' });
     await until(() => textOf(tNo).includes('Reinforcement learning is not enabled on this server'), 'unsupported rl');

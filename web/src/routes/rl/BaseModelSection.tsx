@@ -17,6 +17,7 @@ import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field';
 import Ident from '$lib/ui/Ident';
 import Input from '$lib/ui/Input';
+import { rovingKey, rovingTarget } from '$lib/ui/internal';
 import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
@@ -56,6 +57,12 @@ export default function BaseModelSection(props: {
     return f === 'all' ? props.models : props.models.filter((m) => m.kind === f);
   });
   const selected = computed(() => props.models.find((m) => m.id === props.selectedId) ?? null);
+  const choices = computed(() => visible.get().map(({ id }) => ({ value: id })));
+  const tabTarget = computed(() => rovingTarget(choices.get(), props.selectedId ?? ''));
+  const onModelKey = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    rovingKey(e, e.currentTarget as HTMLElement, '[data-base-model]', choices.get(), props.selectedId ?? '', props.onSelect, true);
+  };
 
   async function submitRegister(e: Event) {
     e.preventDefault();
@@ -140,9 +147,9 @@ export default function BaseModelSection(props: {
             description={props.models.length ? 'Try another filter or register a .folo checkpoint from disk.' : 'Train a Vision detector or World model, or register a .folo checkpoint above.'}
           />
         ) : (
-          <div class="card-grid" role="radiogroup" aria-label="RL base models">
+          <div class="card-grid" role="radiogroup" aria-label="RL base models" onkeydown={onModelKey}>
             <For each={visible.get()} key={(m) => m.id}>
-              {(m) => {
+              {(m, index) => {
                 const isSel = () => props.selectedId === m().id;
                 const mode = () => transferSummaryCopy(m());
                 return (
@@ -150,6 +157,7 @@ export default function BaseModelSection(props: {
                     type="button"
                     role="radio"
                     aria-checked={isSel()}
+                    tabindex={index() === tabTarget.get() ? 0 : -1}
                     class="model-card"
                     class:selected={isSel()}
                     data-base-model={m().id}

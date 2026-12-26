@@ -529,7 +529,8 @@ and no UI kit.
 It talks only to [API.md](API.md); `web/src/lib/api/` holds the typed client and a dev mock, `web/src/routes/` the
 screens (each route split into its own chunk, with a single responsive DOM tree on list screens and a lazy-loaded
 `CommandPalette`). Key UX and performance features include `G`-chord navigation and `?` keyboard shortcuts (plus `1`–`4`/`B`
-in Compare, `1`–`9` quick classes and 200-step undo/redo in Labeling, and modal/popover focus return with ARIA live
+in Compare, `1`–`9` quick classes and 200-step undo/redo in Labeling, arrow keys and Home/End for the visible RL
+base models, and modal/popover focus return with ARIA live
 regions), URL-synced list views and filters, guided setup in `overview/GettingStarted.tsx`, interactive Dataset
 class-balance chips with windowed grid preloading and
 decode cancellation, persisted Run chart smoothing/log-Y with synced crosshair, CSV/JSON table exports for Models and
