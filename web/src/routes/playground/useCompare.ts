@@ -118,6 +118,8 @@ export function createCompareController(input: CompareControllerInput) {
   const predictingB = signal(false), errorB = signal<unknown>(null), weightsMissingB = signal(false), retryTickB = signal(0);
   const hoverB = signal<Det | null>(null), pickedB = signal<Det | null>(null), hiddenBNames = signal<Set<string>>(new Set());
   const zoom = createZoomState();
+  let activeCtrlB: AbortController | null = null;
+  const cancelPredictB = () => { activeCtrlB?.abort(); activeCtrlB = null; predictingB.set(false); };
 
   let reuseSwapA: string | null = null, reuseSwapB: string | null = null, lastModelBId: string | null = null, lastPrecB: BrowserPrecision | null = null;
   const infOf = (on: RunOn) => (input.inferenceFor ? input.inferenceFor(on) : DEFAULT_INFERENCE_CONFIG);
@@ -201,25 +203,30 @@ export function createCompareController(input: CompareControllerInput) {
       });
     }
     const reused = untrack(() => { const hit = reuseSwapB !== null && reuseSwapB === swapKey(id, s, on, infKey, pKey); reuseSwapB = null; return hit; });
-    if (reused) return untrack(() => { predictingB.set(false); errorB.set(null); weightsMissingB.set(false); });
+    // As for A, clear the replaced target's error without dispatching on the old frame.
+    if (reused || untrack(() => input.isUnsyncedVideoPreview?.())) {
+      predictingB.set(false); errorB.set(null); weightsMissingB.set(false);
+      return;
+    }
 
-    const ctrl = new AbortController(), precChanged = on !== 'server' && lastPrecB !== null && lastPrecB !== prec;
+    const ctrl = (activeCtrlB = new AbortController()), precChanged = on !== 'server' && lastPrecB !== null && lastPrecB !== prec;
     lastPrecB = on !== 'server' ? prec : null;
     dispatchPrediction({
       engine: input.engine, model: id, source: s, on, file, conf: untrack(() => input.conf.peek()), perClassConf: untrack(() => perClassConfB.get()),
       precision: prec, inference: inf, infKey, presetKey: pKey, iouOverride: iouOv, serverPresets, precChanged, ctrl, pred: predB, predSourceKey: predBSourceKey,
       predicting: predictingB, error: errorB, weightsMissing: weightsMissingB, hover: hoverB, picked: pickedB,
+      onSettled: () => { if (activeCtrlB === ctrl) activeCtrlB = null; },
       onSuccess: () => input.badFileB.set(null),
       onFailure: (kind, e) => { if (kind === 'drop-local') input.dropLocalB(id, file!, e); else if (kind === 'weights-missing') weightsMissingB.set(true); else { input.badFileB.set(null); errorB.set(e); } },
     });
-    return () => ctrl.abort();
+    return () => { ctrl.abort(); if (activeCtrlB === ctrl) activeCtrlB = null; };
   });
 
   askAllWhenCut({
     pred: predB, conf: () => input.conf.get(), perClassConf: () => perClassConfB.get(),
     model: () => (compare.get() ? modelBId.get() : null), source: () => (compare.get() ? input.source.get() : null),
     runOn: () => runOnB.get(), precision: input.precisionFor ? () => untrack(() => input.precisionFor!(runOnB.peek())) : undefined,
-    file: () => activeFileB.peek(), busy: () => predictingB.get() || !!input.isLiveStream?.(), engine: input.engine,
+    file: () => activeFileB.peek(), busy: () => predictingB.get() || !!input.isLiveStream?.() || !!input.isUnsyncedVideoPreview?.(), engine: input.engine,
     inference: () => untrack(() => infOf(runOnB.peek())), iouOverride: input.iouOverride, serverPresets: input.serverPresets,
     weightsMissing: () => weightsMissingB.set(true),
   });
@@ -276,7 +283,7 @@ export function createCompareController(input: CompareControllerInput) {
     compare, compareView, splitPct, inspectSide, pickedModelB, modelB, modelBId, o2oB, metaB, runOnB,
     predB, predBSourceKey, predictingB, errorB, weightsMissingB, retryTickB, hoverB, pickedB,
     hiddenBNames, allHiddenNames, zoom, resultB, keptB, classesB, perClassConfB, hiddenB, onlyB, rowsB,
-    countsB, maxCountB, selectedIdxB, activeIdxB, summary, compareJson,
-    toggleCompare, toggleHiddenBName, swapModels, consumeReuseA, clearResults,
+    countsB, maxCountB, selectedIdxB, activeIdxB, freshPredA, freshPredB, summary, compareJson,
+    toggleCompare, toggleHiddenBName, swapModels, consumeReuseA, clearResults, cancelPredictB,
   };
 }

@@ -363,7 +363,7 @@ export interface SinglePredictInput {
   conf: Signal<number>; perClassConf?: Signal<PerClassConfMap>; engine: BrowserEngine;
   inference?: () => InferenceConfig; precision?: () => BrowserPrecision; iouOverride?: () => number | null;
   serverPresets?: () => boolean; dropLocal: (id: string, f: File, e: unknown) => void;
-  isLiveStream?: () => boolean; isBatchRunningAll?: () => boolean;
+  isLiveStream?: () => boolean; isUnsyncedVideoPreview?: () => boolean; isBatchRunningAll?: () => boolean;
   getCachedBatchPred?: (model: string, s: Source, runOn: RunOn, inferenceKey?: string, presetKey?: string) => Prediction | null;
   wasBatchStopped?: (s: Source) => boolean;
   onBatchResult?: (s: Source, model: string, runOn: RunOn, pred: Prediction | null, error: unknown, inferenceKey?: string, presetKey?: string) => void;
@@ -384,6 +384,12 @@ export function useSinglePredict(o: SinglePredictInput): () => boolean {
     const retry = o.retryTick.get(), explicitRetry = retry !== lastRetry;
     lastRetry = retry;
     if (o.isBatchRunningAll?.()) return;
+    // A target change can clear an error, but the previous JPEG is no longer a valid input.
+    // Read without subscribing so a pause retains its failure and Retry action.
+    if (s && untrack(() => o.isUnsyncedVideoPreview?.())) {
+      o.predicting.set(false); o.error.set(null); o.weightsMissing.set(false);
+      return;
+    }
 
     if (!id || !s || untrack(() => o.restored(id, s, on, infKey, pKey) || !!o.consumeReuse?.(id, s, on))) {
       return untrack(() => {
@@ -426,7 +432,7 @@ export function useSinglePredict(o: SinglePredictInput): () => boolean {
     pred: o.pred, conf: () => o.conf.get(), perClassConf: o.perClassConf ? () => o.perClassConf!.get() : undefined,
     model: o.modelId, source: () => o.source.get(), runOn: () => o.runOn.get(),
     precision: o.precision ? () => untrack(() => o.precision!()) : undefined, file: () => activeFile.peek(),
-    busy: () => o.predicting.get() || !!o.isLiveStream?.() || !!o.isBatchRunningAll?.(), engine: o.engine,
+    busy: () => o.predicting.get() || !!o.isLiveStream?.() || !!o.isUnsyncedVideoPreview?.() || !!o.isBatchRunningAll?.(), engine: o.engine,
     inference: () => (o.inference ? untrack(() => o.inference!()) : DEFAULT_INFERENCE_CONFIG),
     iouOverride: o.iouOverride, serverPresets: o.serverPresets,
     weightsMissing: () => o.weightsMissing.set(true),

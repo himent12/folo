@@ -151,7 +151,7 @@ export function DatasetPicker(props: { open?: boolean; onpick: (d: Dataset, img:
 
 interface ImagePanelProps {
   notice: 'file' | 'error' | null; noticeEl?: HTMLElement | undefined; badFile: { name: string; why: string | null } | null;
-  model: Model | null; chooseWeights: () => void; browse: () => void; runOn?: 'server' | Backend; error: unknown; retryTick?: number;
+  model: Model | null; chooseWeights: () => void; browse: () => void; runOn?: 'server' | Backend; error: unknown; onRetry?: () => void;
   oom: boolean; browserOff: string | null; smaller: Model | null; localBackend: Backend; chooseModel: (id: string) => void;
   ondragover: (e: DragEvent) => void; ondragleave: (e: DragEvent) => void; ondrop: (e: DragEvent) => void;
   source: Source | null; seg?: Seg; onSeg: (v: Seg) => void; runOnNote: string | null; sourceName: string; shortName: string;
@@ -175,7 +175,7 @@ export default function ImagePanel(props: ImagePanelProps) {
   const singleZoom = createZoomState();
   effect(() => { if (!props.source || !props.dims || props.imageError || props.compareStage) { resetZoomState(singleZoom, false); singleZoom.clipping.set(false); } });
   const noticeEl = bindable(props, 'noticeEl') as Signal<HTMLElement | undefined>, runOn = bindable(props, 'runOn', 'server');
-  const retryTick = bindable(props, 'retryTick', 0), seg = bindable(props, 'seg', 'file'), pickerOpen = bindable(props, 'pickerOpen', false);
+  const seg = bindable(props, 'seg', 'file'), pickerOpen = bindable(props, 'pickerOpen', false);
   const hover = bindable(props, 'hover', null), conf = bindable(props, 'conf', DEFAULTS.conf), iou = bindable(props, 'iou', DEFAULTS.iou);
   const moreBtn = bindable(props, 'moreBtn') as Signal<HTMLElement | undefined>, moreOpen = bindable(props, 'moreOpen', false);
   const sheetEl = bindable(props, 'sheetEl') as Signal<HTMLElement | undefined>;
@@ -218,7 +218,9 @@ export default function ImagePanel(props: ImagePanelProps) {
           {props.runOnNote && !hasStageContent() ? <span class="vbar-note" aria-hidden="true">{props.runOnNote}</span> : null}
           {props.source ? (
             <>
-              <span class="src-name mono truncate" title={props.sourceName}>{props.shortName}</span>
+              {props.unsyncedPreview && props.mediaLabel
+                ? <span class="src-name mono truncate" title={props.mediaLabel}>{props.mediaLabel}</span>
+                : <span class="src-name mono truncate" title={props.sourceName}>{props.shortName}</span>}
               {props.dims ? <span class="src-dims num">{props.dims.width}×{props.dims.height}</span> : null}
               <span class="vbar-gap"></span>
               {props.rail ? (
@@ -277,7 +279,7 @@ export default function ImagePanel(props: ImagePanelProps) {
                 </div>
               ) : (
                 <ErrorState
-                  error={props.error} title="Prediction failed" retry={() => retryTick.set((t) => t + 1)} compact
+                  error={props.error} title="Prediction failed" retry={props.onRetry} compact
                   hint={!props.oom ? undefined : props.browserOff ? (props.smaller ? 'Use a smaller model.' : undefined) : props.smaller ? 'Run it in this browser, or use a smaller model.' : 'Run it in this browser instead.'}
                   actions={() => (
                     <>

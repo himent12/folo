@@ -348,6 +348,28 @@ function mountVideoTrackHarness(opts: { onToBlob?: (cb: BlobCallback) => void } 
   return { media, tracking, pred, fakeVideo, vid, videoEv: { currentTarget: fakeVideo } as unknown as Event & { currentTarget: HTMLVideoElement }, getFrames: () => frameSeqCounter };
 }
 
+it.each(['success', 'failure'])('keeps the replacement encoder in flight after a stale %s', async (outcome) => {
+  const callbacks: BlobCallback[] = [], jpeg = new Blob(['jpg'], { type: 'image/jpeg' });
+  const { media, videoEv, getFrames } = mountVideoTrackHarness({ onToBlob: (cb) => callbacks.push(cb) });
+  media.loadVideo(new File(['v'], 'clip.mp4', { type: 'video/mp4' }));
+  media.videoEvents.onloadeddata(videoEv);
+  const stale = callbacks.shift()!;
+  const replacement = media.detectCurrentFrame();
+  const current = callbacks.shift()!;
+  stale(outcome === 'success' ? jpeg : null);
+  await tick(); flush();
+  media.seekTo(0, true); // Request the same frame again while the replacement is encoding.
+  expect(callbacks).toHaveLength(0);
+  expect(media.awaitingCapture.get()).toBe(true);
+  expect(media.videoErr.get()).toBeNull();
+  current(jpeg);
+  expect(await replacement).toBe(true);
+  await until(() => callbacks.length === 1, 'queued same-frame capture');
+  expect(getFrames()).toBe(1);
+  callbacks.shift()!(jpeg);
+  await until(() => getFrames() === 2, 'last capture');
+});
+
 describe('Playtest R26-R28 regressions', () => {
   it('R26-R27: DatasetCurateCli width, sub-0.01 ClassList, PerClassThresholds feedback, mock Track IDs probe, 3-decimal calibrated sliders & compareMarkdown NaN', async () => {
     const ds: Dataset = { id: 'ds_1', name: 'shapes-playtest', path: 'D:/folo-build/test-tmp/playtest-r26/datasets/shapes-playtest', format: 'yolo', classes: ['circle', 'square'], created: '2026-11-27T00:00:00Z', splits: { train: 12, val: 6, test: 0 } };
@@ -464,12 +486,15 @@ describe('Playtest R26-R28 regressions', () => {
     expect([m !== null, Number(m![1]) > 0, Number(m![1]) < 60, Number(m![2])]).toEqual([true, true, true, 6]);
     cleanupPlayground();
 
-    const h1 = mountVideoTrackHarness(); h1.media.autoDetect.set(false); h1.media.loadVideo(new File(['v'], 'clip.mp4', { type: 'video/mp4' }));
+    const h1 = mountVideoTrackHarness();
+    h1.media.autoDetect.set(false); flush(); // Auto was already off before loading this clip.
+    h1.media.loadVideo(new File(['v'], 'clip.mp4', { type: 'video/mp4' }));
     h1.media.videoEvents.onloadedmetadata(h1.videoEv); h1.media.videoEvents.onloadeddata(h1.videoEv); h1.tracking.setEnabled(true);
     await until(() => h1.tracking.getObservations().length === 1, 'frame 1 tracked');
     h1.media.stepFrame(1); h1.media.videoEvents.onseeked(h1.videoEv); await h1.media.detectCurrentFrame();
     await until(() => h1.tracking.getObservations().length === 2, 'frame 2 tracked'); expect(h1.tracking.getObservations().map((o) => o.frame)).toEqual([1, 2]);
     h1.media.seekTo(2.0, false); h1.media.videoEvents.onseeked(h1.videoEv); flush();
+    expect(h1.media.awaitingCapture.get()).toBe(false);
     expect([h1.media.lastFrameMeta.get(), h1.media.frameSynced.get(), h1.tracking.getObservations().length]).toEqual([null, false, 0]);
     h1.tracking.setEnabled(false); flush(); h1.tracking.setEnabled(true); await tick(); flush(); expect(h1.tracking.getObservations()).toHaveLength(0);
     await h1.media.detectCurrentFrame(); await until(() => h1.tracking.getObservations().length === 1, 'post-seek frame 1');
@@ -494,6 +519,7 @@ describe('Playtest R26-R28 regressions', () => {
     h2.vid.setTime(2.0); h2.media.playing.set(true); holdNextBlob = true; void h2.media.detectCurrentFrame();
     await until(() => releaseBlob !== null, 'in-flight playback encode'); const midBlob = releaseBlob!; releaseBlob = null; const framesBeforeAutoOff = h2.getFrames();
     h2.media.autoDetect.set(false); flush(); expect(h2.media.frameSynced.get()).toBe(false); midBlob(); await tick(); flush();
+    expect(h2.media.awaitingCapture.get()).toBe(false);
     expect([h2.getFrames(), h2.media.frameSynced.get()]).toEqual([framesBeforeAutoOff, false]);
   });
 });
