@@ -2,7 +2,6 @@
 import type { LabelImage, LabelImagesAdded, LabelJob, Split, SystemInfo } from '$lib/api/types';
 import { createLoopedStressSource, createSyntheticVideoSource, type SyntheticVideoSource } from '$lib/video/fixtures';
 import { describeEffectiveMismatch, effectiveSettingsMatch } from '$lib/video/effective';
-import { planFrameUploads } from '$lib/video/handoff';
 import type { BeforeAfterVerdict, EvalSplitRole } from '$lib/video/ranking';
 import type { ClipRole } from '$lib/video/sampling';
 import type { ScanPhase, SelectedVideoFrame, VideoFrameSource } from '$lib/video/scanner';
@@ -75,36 +74,6 @@ export interface PartialUploadRecovery {
   readonly remainingSelectedFrames: readonly SelectedVideoFrame[];
   readonly unsentCount: number;
   readonly cause: unknown;
-}
-
-/**
- * Orders frames identically to `uploadVideoSelectionToJob` (reserved test holdout first,
- * deduplicated by `candidate.id`, with matching case-insensitive filename disambiguation),
- * partitions into the acknowledged prefix and unsent tail after `UploadIncomplete`, and
- * identifies any reserved test frames that were skipped in acknowledged chunks.
- */
-export function partitionIncompleteUpload(
-  selectedFrames: readonly SelectedVideoFrame[],
-  representativeFrames: readonly SelectedVideoFrame[],
-  unsent: number,
-  skipped: readonly LabelImagesAdded['skipped'][number][],
-): {
-  remainingRepresentativeFrames: SelectedVideoFrame[];
-  remainingSelectedFrames: SelectedVideoFrame[];
-  skippedTestFrames: LabelImagesAdded['skipped'][number][];
-} {
-  const ordered = planFrameUploads(selectedFrames, representativeFrames);
-  const clampedUnsent = Math.max(0, Math.min(ordered.length, Math.floor(unsent)));
-  const splitAt = ordered.length - clampedUnsent;
-  const sentReservedNames = new Set(
-    ordered.slice(0, splitAt).filter((x) => x.isReservedTest).map((x) => x.fileName),
-  );
-  const tail = ordered.slice(splitAt);
-  return {
-    remainingRepresentativeFrames: tail.filter((x) => x.isReservedTest).map((x) => x.frame),
-    remainingSelectedFrames: tail.filter((x) => !x.isReservedTest).map((x) => x.frame),
-    skippedTestFrames: skipped.filter((s) => sentReservedNames.has(s.file)),
-  };
 }
 
 export interface ClipEntry {

@@ -14,7 +14,7 @@ import { addClasses } from '$lib/ui/ClassChips';
 import { toast } from '$lib/ui/toast';
 import { DEFAULT_DHASH_THRESHOLD } from '$lib/video/dhash';
 import {
-  ReservedTestUploadConflictError, uploadVideoSelectionToJob, type UploadVideoSelectionResult,
+  partitionIncompleteUpload, ReservedTestUploadConflictError, uploadVideoSelectionToJob, type UploadVideoSelectionResult,
 } from '$lib/video/handoff';
 import { DEFAULT_REVIEW_BUDGET } from '$lib/video/ranking';
 import { DEFAULT_SAMPLING_CONFIG, type ClipRole } from '$lib/video/sampling';
@@ -31,7 +31,7 @@ import {
 import { consumePendingVideoHandoff } from './handoffStore';
 import {
   clampFloat, clampInt, createDemoLoopedStressClip, createDemoThreeClips, hasVideoFeature, isAbort, NONE_OPTION,
-  partitionIncompleteUpload, suggestVideoJobName, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE, videoFeatureState,
+  suggestVideoJobName, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE, videoFeatureState,
   type ClipEntry, type PartialUploadRecovery, type ReasonFilter, type RuntimeChoice, type ScanModelMeta,
   type SplitFilter, type VideoStep,
 } from './helpers';

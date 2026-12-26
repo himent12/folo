@@ -206,7 +206,7 @@ export function toUploadMeta(frame: SelectedVideoFrame | CandidateFrame, opts?: 
 }
 
 /** Compute the same test-first order and case-insensitive filenames for upload and partial retry. */
-export function planFrameUploads(
+function planFrameUploads(
   selectedFrames: readonly SelectedVideoFrame[],
   representativeFrames: readonly SelectedVideoFrame[],
 ) {
@@ -233,6 +233,34 @@ export function planFrameUploads(
     if (frame.candidate.splitHint !== 'test') pushOrdered(frame, false);
   }
   return ordered;
+}
+
+/**
+ * Recover the unsent tail in upload order and surface skipped holdouts from acknowledged chunks.
+ * Rebuild filenames with the full plan so collisions across the chunk boundary resolve identically.
+ */
+export function partitionIncompleteUpload(
+  selectedFrames: readonly SelectedVideoFrame[],
+  representativeFrames: readonly SelectedVideoFrame[],
+  unsent: number,
+  skipped: readonly SkippedImage[],
+): {
+  remainingRepresentativeFrames: SelectedVideoFrame[];
+  remainingSelectedFrames: SelectedVideoFrame[];
+  skippedTestFrames: SkippedImage[];
+} {
+  const ordered = planFrameUploads(selectedFrames, representativeFrames);
+  const clampedUnsent = Math.max(0, Math.min(ordered.length, Math.floor(unsent)));
+  const splitAt = ordered.length - clampedUnsent;
+  const sentReservedNames = new Set(
+    ordered.slice(0, splitAt).filter((x) => x.isReservedTest).map((x) => x.fileName),
+  );
+  const tail = ordered.slice(splitAt);
+  return {
+    remainingRepresentativeFrames: tail.filter((x) => x.isReservedTest).map((x) => x.frame),
+    remainingSelectedFrames: tail.filter((x) => !x.isReservedTest).map((x) => x.frame),
+    skippedTestFrames: skipped.filter((s) => sentReservedNames.has(s.file)),
+  };
 }
 
 /**
