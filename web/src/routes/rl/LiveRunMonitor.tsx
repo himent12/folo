@@ -1,7 +1,7 @@
 // Live SSE monitor for an RL training run: pipeline phases, transfer summary, return/loss sparklines, and per-env scores.
 import CircleAlert from '$icons/circle-alert';
 import Square from '$icons/square';
-import { computed, css, effect, For, onCleanup, signal, untrack, type ReadSignal } from 'fw';
+import { computed, css, effect, For, signal, untrack, type ReadSignal } from 'fw';
 import { hub } from '$lib/api/index';
 import type { RlEnvScore, RlRun, RlRunDone, RlRunIteration, RlRunMetrics, RlRunPhase, RlTransferSummary } from '$lib/api/types';
 import Sparkline from '$lib/charts/Sparkline';
@@ -58,6 +58,8 @@ export default function LiveRunMonitor(props: {
 
   effect(() => {
     const id = runId.get();
+    void hub.epoch;
+    const connecting = hub.mode === 'connecting';
     const initial = untrack(() => props.run);
     const seq = ++loadSeq;
     closeStream?.();
@@ -77,9 +79,17 @@ export default function LiveRunMonitor(props: {
 
     const ac = new AbortController();
     const seenPhases = new Set<RlRunPhase>([initial.phase]);
+    if (hub.mode === 'mock' && initial.phase === 'collecting_episodes') seenPhases.add('adapting_dynamics');
+    else if (hub.mode !== 'mock' && initial.phase === 'adapting_dynamics') seenPhases.add('collecting_episodes');
     let terminalClosed = false;
     let terminalNotified = isRlTerminal(initial.status);
+    let backfilledIter = isRlTerminal(initial.status) ? initial.iteration : 0;
     const currentIteration = () => Math.max(runIteration.peek(), iterations.peek().at(-1)?.iteration ?? 0);
+    const isPhaseRegressed = (cur: RlRunPhase, next: RlRunPhase) => {
+      const curTier = rlPhaseTier(cur);
+      const nextTier = rlPhaseTier(next);
+      return nextTier < curTier || (nextTier === curTier && next !== cur && seenPhases.has(next));
+    };
     const stopStream = () => {
       terminalClosed = true;
       closeStream?.();
@@ -122,10 +132,7 @@ export default function LiveRunMonitor(props: {
 
       const curTier = rlPhaseTier(curPhase);
       const incTier = rlPhaseTier(nextPhase);
-      const phaseRegressed =
-        !statusAdvanced &&
-        !incTerminal &&
-        (incTier < curTier || (incTier === curTier && nextPhase !== curPhase && seenPhases.has(nextPhase)));
+      const phaseRegressed = !statusAdvanced && !incTerminal && isPhaseRegressed(curPhase, nextPhase);
       const phaseAdvanced =
         !lockedTerminal &&
         !statusRegressed &&
@@ -137,7 +144,6 @@ export default function LiveRunMonitor(props: {
 
       runIteration.set((prev) => Math.max(prev, r.iteration));
       if (r.transfer) transfer.set(r.transfer);
-      if (r.policy_id) policyId.set(r.policy_id);
       if (r.best_return !== undefined && r.best_return !== null) {
         bestReturn.set((prev) => (prev === null ? r.best_return! : Math.max(prev, r.best_return!)));
       }
@@ -147,10 +153,13 @@ export default function LiveRunMonitor(props: {
           meanReturn.set(r.mean_return);
         }
         if (r.env_scores.length && scores.peek().length === 0) scores.set(r.env_scores);
-        if (r.error !== undefined && r.error !== null && errorMsg.peek() === null) errorMsg.set(r.error);
+        if (!lockedTerminal && r.error !== undefined && r.error !== null && errorMsg.peek() === null) {
+          errorMsg.set(r.error);
+        }
         return;
       }
 
+      if (r.policy_id) policyId.set(r.policy_id);
       const staleProgress = !statusAdvanced && (phaseRegressed || iterRegressed);
 
       if (statusAdvanced || !staleProgress) {
@@ -180,6 +189,7 @@ export default function LiveRunMonitor(props: {
       else if (r.error === null && r.status !== 'failed' && !staleProgress) errorMsg.set(null);
     };
     const reconcile = (notifyOnTerminal: boolean) => {
+      if (hub.mode === 'connecting') return;
       void Promise.all([
         hub.api.rlRun(id, ac.signal).catch(() => null),
         hub.api.rlRunMetrics(id, ac.signal).catch(() => null),
@@ -197,14 +207,15 @@ export default function LiveRunMonitor(props: {
     };
     const applyExternal = (incoming: RlRun) => {
       if (seq !== loadSeq || ac.signal.aborted) return;
-      const wasTerminal = isRlTerminal(status.peek());
       applyRunSnapshot(incoming);
       if (isRlTerminal(incoming.status)) {
         stopStream();
         terminalNotified = true;
         stopping.set(false);
         const latestIter = iterations.peek().at(-1)?.iteration ?? 0;
-        if (!wasTerminal && incoming.iteration > latestIter) {
+        const missingMetrics = incoming.iteration > latestIter || iterations.peek().length < incoming.iteration;
+        if (!connecting && hub.mode !== 'connecting' && incoming.iteration > backfilledIter && missingMetrics) {
+          backfilledIter = incoming.iteration;
           void hub.api.rlRunMetrics(id, ac.signal).then((m) => {
             if (seq !== loadSeq || ac.signal.aborted) return;
             applyMetricsSnapshot(m, true);
@@ -215,17 +226,20 @@ export default function LiveRunMonitor(props: {
     const session = { id, lastInitial: initial as RlRun | null, applyExternal };
     activeSession = session;
 
-    void hub.api.rlRunMetrics(id, ac.signal).then((m) => {
-      if (seq !== loadSeq || ac.signal.aborted) return;
-      applyMetricsSnapshot(m);
-    }).catch(() => {});
+    if (!connecting) {
+      void hub.api.rlRunMetrics(id, ac.signal).then((m) => {
+        if (seq !== loadSeq || ac.signal.aborted) return;
+        applyMetricsSnapshot(m);
+      }).catch(() => {});
+    }
 
-    if (!isRlTerminal(initial.status)) {
+    if (!connecting && !isRlTerminal(initial.status)) {
       // Dedicated terminal events carry their result. A status-only event still needs reconciliation.
       const finish = (next: 'done' | 'failed' | 'stopped', apply?: () => void) => {
-        if (seq !== loadSeq) return;
+        if (seq !== loadSeq || terminalClosed) return;
         status.set(next);
         phase.set(next);
+        seenPhases.add(next);
         phaseDetail.set(null);
         apply?.();
         stopStream();
@@ -249,14 +263,20 @@ export default function LiveRunMonitor(props: {
           }
         },
         phase: (ev) => {
-          if (seq !== loadSeq || terminalClosed) return;
-          if (status.peek() === 'queued' && ev.phase !== 'queued' && !isRlTerminal(ev.phase)) {
+          if (seq !== loadSeq || terminalClosed || isRlTerminal(status.peek())) return;
+          if (isPhaseRegressed(phase.peek(), ev.phase)) {
+            if (ev.transfer && !transfer.peek()) transfer.set(ev.transfer);
+            return;
+          }
+          const terminalPhase = isRlTerminal(ev.phase);
+          if (!terminalPhase && status.peek() === 'queued' && ev.phase !== 'queued') {
             status.set('running');
           }
           phase.set(ev.phase);
           seenPhases.add(ev.phase);
           if (ev.detail !== undefined) phaseDetail.set(ev.detail ?? null);
           if (ev.transfer) transfer.set(ev.transfer);
+          if (terminalPhase) reconcile(true);
         },
         iteration: (it) => {
           if (seq !== loadSeq || terminalClosed) return;
@@ -307,8 +327,6 @@ export default function LiveRunMonitor(props: {
     });
   });
 
-  onCleanup(() => { closeStream?.(); closeStream = null; });
-
   const totalIters = computed(() => Math.max(1, props.run.total_iterations || props.run.config.iterations || 1));
   const doneIters = computed(() =>
     Math.max(props.run.iteration, runIteration.get(), iterations.get().length, iterations.get().at(-1)?.iteration ?? 0),
@@ -329,16 +347,17 @@ export default function LiveRunMonitor(props: {
     if (stopping.peek()) return;
     const id = props.run.id;
     const name = props.run.name;
+    const session = activeSession;
     stopping.set(true);
     try {
       const updated = await hub.api.stopRlRun(id);
-      if (updated && activeSession?.id === updated.id) activeSession.applyExternal(updated);
+      if (updated && session && activeSession === session) session.applyExternal(updated);
       props.onRefresh();
-      toast.info(`Stopping ${name}…`);
+      toast.info(updated?.status === 'stopped' ? `Stopped ${name}.` : `Stopping ${name}…`);
     } catch (err) {
       toast.error(err, 'Could not stop RL run');
     } finally {
-      stopping.set(false);
+      if (activeSession === session) stopping.set(false);
     }
   }
 

@@ -718,5 +718,170 @@ describe('FOLO Studio RL (#/rl)', () => {
     m2.setRun({ ...doneNoPolicy, policy_id: 'rlpol_attached_later' });
     expect(textOf(m2.target)).toContain('Continue RL');
     expect(textOf(m2.target)).toContain('Download policy.folo');
+
+    // Conflicting terminal snapshot must not attach error onto a done run
+    m2.setRun({ ...doneNoPolicy, status: 'failed', phase: 'failed', error: 'Conflicting error' });
+    expect(textOf(q('.badge', m2.target))).toBe('Done');
+    expect(textOf(m2.target)).not.toContain('Conflicting error');
+  });
+
+  it('guards SSE phase against regression and triggers reconcile on terminal phase events', async () => {
+    const api = new MockApi('normal', 0);
+    const seed = (await api.rlRuns())[0]!;
+    const runningRun: RlRun = {
+      ...seed,
+      id: 'rlrun_phase_guard',
+      name: 'phase-guard-run',
+      status: 'running',
+      phase: 'collecting_episodes',
+      phase_detail: 'Collecting 4 episodes/env',
+      iteration: 0,
+      total_iterations: 2,
+      mean_return: null,
+      best_return: null,
+      env_scores: [],
+      policy_id: null,
+      error: null,
+      finished: null,
+    };
+    const finishedRun: RlRun = {
+      ...runningRun,
+      status: 'done',
+      phase: 'done',
+      phase_detail: null,
+      iteration: 2,
+      mean_return: 13.5,
+      best_return: 13.5,
+      policy_id: 'rlpol_phase_reconciled',
+    };
+    const runSpy = vi.spyOn(api, 'rlRun').mockResolvedValue(finishedRun);
+    vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: runningRun.id, iterations: [], env_scores: [] });
+    const { target, events, closeSpy, onRefresh } = await monitor(api, runningRun, 'subscribed');
+
+    // In mock mode, mounting on collecting_episodes seeds adapting_dynamics as already seen, so both tier-1 and tier-2 regressions are ignored
+    events().phase?.({ phase: 'preparing_base', detail: 'Stale prep' });
+    events().phase?.({ phase: 'adapting_dynamics', detail: 'Stale adapt' });
+    expect(textOf(q('.badge', target))).toBe('Collecting episodes');
+    expect(textOf(q('.prog-head', target))).toContain('Collecting 4 episodes/env');
+
+    // Advance forward to training_rl, then ignore out-of-order regression back to collecting_episodes
+    events().phase?.({ phase: 'training_rl', detail: 'Training iter 1/2' });
+    await until(() => textOf(q('.badge', target)) === 'Training RL', 'advanced to training_rl');
+    events().phase?.({ phase: 'collecting_episodes', detail: 'Out-of-order collect' });
+    expect(textOf(q('.badge', target))).toBe('Training RL');
+    expect(textOf(q('.prog-head', target))).toContain('Training iter 1/2');
+
+    // Terminal SSE phase without a done/status event reconciles status, attaches policy_id, closes SSE, and refreshes once
+    events().phase?.({ phase: 'done', detail: 'Finalizing' });
+    await until(() => textOf(q('.badge', target)) === 'Done', 'reconciled to Done from terminal phase');
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(textOf(target)).toContain('Continue RL');
+  });
+
+  it('prevents cross-session stopRun races when switching runs mid-stop and formats stop toast accurately', async () => {
+    const api = new MockApi('normal', 0);
+    const seed = (await api.rlRuns())[0]!;
+    const runA: RlRun = {
+      ...seed, id: 'rlrun_stop_a', name: 'stop-race-a', status: 'running', phase: 'training_rl',
+      phase_detail: 'Iter 1/4', iteration: 1, total_iterations: 4, policy_id: null, error: null, finished: null,
+    };
+    const runB: RlRun = {
+      ...seed, id: 'rlrun_stop_b', name: 'stop-race-b', status: 'running', phase: 'training_rl',
+      phase_detail: 'Iter 1/4', iteration: 1, total_iterations: 4, policy_id: null, error: null, finished: null,
+    };
+    const stopA = deferred<RlRun>();
+    const stopB = deferred<RlRun>();
+    vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: runA.id, iterations: [], env_scores: [] });
+    vi.spyOn(api, 'stopRlRun')
+      .mockReturnValueOnce(stopA.promise)
+      .mockReturnValueOnce(stopB.promise);
+    const { target, closeSpy, setRun } = await monitor(api, runA, 'subscribed run A');
+
+    // Click Stop on Run A, then switch to Run B and click Stop on Run B while Run A's request is still in flight
+    click(btn(target, 'Stop'));
+    expect(btn(target, 'Stop').disabled).toBe(true);
+    setRun(runB);
+    expect(btn(target, 'Stop').disabled).toBe(false);
+    click(btn(target, 'Stop'));
+    expect(btn(target, 'Stop').disabled).toBe(true);
+
+    // Resolving Run A's stop must not clobber Run B's running status or clear Run B's stopping spinner
+    stopA.resolve({ ...runA, status: 'stopped', phase: 'stopped', phase_detail: null });
+    await flushMicro();
+    expect(textOf(q('.badge', target))).toBe('Training RL');
+    expect(btn(target, 'Stop').disabled).toBe(true);
+    expect(toast.items.some((t) => String(t.title).includes('Stopped stop-race-a.'))).toBe(true);
+
+    // Resolving Run B's stop reconciles Run B cleanly and closes its stream
+    stopB.resolve({ ...runB, status: 'stopped', phase: 'stopped', phase_detail: null });
+    await until(() => textOf(q('.badge', target)) === 'Stopped', 'run B reconciled to Stopped');
+    expect(qa('button', target).some((b) => textOf(b) === 'Stop')).toBe(false);
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('backfills missed terminal iteration metrics into KPIs after SSE done and handles A -> B -> A switching + post-close SSE frames', async () => {
+    const api = new MockApi('normal', 0);
+    const seed = (await api.rlRuns())[0]!;
+    const runA: RlRun = {
+      ...seed, id: 'rlrun_bf_a', name: 'backfill-a', status: 'running', phase: 'training_rl',
+      phase_detail: 'Iter 0/2', iteration: 0, total_iterations: 2,
+      mean_return: null, best_return: null, env_scores: [], policy_id: null, error: null, finished: null,
+    };
+    const runB: RlRun = {
+      ...runA, id: 'rlrun_bf_b', name: 'backfill-b',
+    };
+    const iter1: RlRunIteration = { iteration: 1, total_iterations: 2, actor_loss: 0.4, critic_loss: 0.5, entropy: 0.9, mean_return: 7.2, elapsed_s: 1.0 };
+    const iter2: RlRunIteration = { iteration: 2, total_iterations: 2, actor_loss: 0.111, critic_loss: 0.222, entropy: 0.777, mean_return: 14.2, elapsed_s: 2.0 };
+    let metricsPayload: RlRunMetrics = { run_id: runA.id, iterations: [], env_scores: [] };
+    const metricsSpy = vi.spyOn(api, 'rlRunMetrics').mockImplementation(async () => structuredClone(metricsPayload));
+    const { target, events, eventsSpy, closeSpy, setRun } = await monitor(api, runA, 'subscribed A');
+
+    // Stream iter 1 then SSE done (missing iter 2); external done snapshot triggers single backfill into KPIs + sparklines
+    events().iteration?.(iter1);
+    events().done?.({ mean_return: 14.2, best_return: 14.2, policy_id: 'rlpol_bf_a' });
+    await until(() => textOf(q('.badge', target)) === 'Done', 'A done via SSE');
+    expect(metricsSpy).toHaveBeenCalledTimes(1);
+
+    metricsPayload = { run_id: runA.id, iterations: [iter1, iter2], env_scores: [] };
+    setRun({ ...runA, status: 'done', phase: 'done', phase_detail: null, iteration: 2, mean_return: 14.2, best_return: 14.2, policy_id: 'rlpol_bf_a' });
+    await until(() => q('.sparks', target) !== null && textOf(target).includes('0.111'), 'missed iter 2 backfilled into KPIs');
+    expect(textOf(target)).toContain('0.222');
+    expect(textOf(target)).toContain('0.777');
+    expect(metricsSpy).toHaveBeenCalledTimes(2);
+
+    // Repeat same-iteration terminal update must not trigger a duplicate metrics fetch
+    setRun({ ...runA, status: 'done', phase: 'done', phase_detail: null, iteration: 2, mean_return: 14.2, best_return: 14.2, policy_id: 'rlpol_bf_a' });
+    await flushMicro();
+    expect(metricsSpy).toHaveBeenCalledTimes(2);
+
+    // Switch A -> B -> A: stale A handlers are ignored on B, returning to A opens a fresh stream, and late frames after stop are dropped
+    const staleHandlersA = events();
+    setRun(runB);
+    expect(eventsSpy).toHaveBeenCalledTimes(2);
+    const handlersB = events();
+    staleHandlersA.failed?.({ error: 'Stale A failure' });
+    expect(textOf(q('.badge', target))).toBe('Training RL');
+    expect(textOf(target)).not.toContain('Stale A failure');
+
+    setRun(runA);
+    expect(eventsSpy).toHaveBeenCalledTimes(3);
+    expect(closeSpy).toHaveBeenCalledTimes(2); // A1 closed on done, B closed on switch back to A
+    const freshHandlersA = events();
+    handlersB.failed?.({ error: 'Stale B failure' });
+    expect(textOf(target)).not.toContain('Stale B failure');
+
+    setRun({ ...runA, status: 'stopped', phase: 'stopped', phase_detail: null });
+    expect(closeSpy).toHaveBeenCalledTimes(3);
+    expect(textOf(q('.badge', target))).toBe('Stopped');
+    freshHandlersA.phase?.({ phase: 'evaluating', detail: 'Late phase' });
+    freshHandlersA.iteration?.(iter2);
+    freshHandlersA.done?.({ mean_return: 99, best_return: 99, policy_id: 'rlpol_late_drop' });
+    freshHandlersA.failed?.({ error: 'Late failure' });
+    expect(textOf(q('.badge', target))).toBe('Stopped');
+    expect(textOf(target)).not.toContain('Late phase');
+    expect(textOf(target)).not.toContain('Continue RL');
+    expect(textOf(target)).not.toContain('Late failure');
   });
 });
