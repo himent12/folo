@@ -3,10 +3,13 @@
 //! from each level's class map, and the fused `BoxBranchV2` (`2 × WS-QARepConv3x3` + `1×1 out`) runs only at
 //! surviving candidate sites via [`Tensor::conv2d_act_at_tiles`] / [`Tensor::conv2d_act_at`].
 
+mod box_delta;
+
 use folo_core::{DType, Device, Tensor, with_no_grad};
 use folo_nn::{Error, Forward, Module, Result};
 use rayon::prelude::*;
 
+use self::box_delta::{BoxDelta, dot};
 use super::blocks::WsQARepConv3x3;
 use super::fdr::LoopedFdrHead;
 use super::iou::{DEFAULT_IOU_FUSION_ALPHA, fuse_one_cls_iou, iou_pre_conf};
@@ -457,14 +460,6 @@ impl FoloV2Model {
             None
         };
 
-        let dot = |w: &[f32], x: &[f32]| -> f32 {
-            let mut acc = 0.0f32;
-            for (&wv, &xv) in w.iter().zip(x) {
-                acc = wv.mul_add(xv, acc);
-            }
-            acc
-        };
-
         let per_cls = nc * hw;
         let res = feat_box.with_f32_slice(|fs| {
             bx0.with_f32_slice(|bs0| {
@@ -472,6 +467,7 @@ impl FoloV2Model {
                     cls.with_f32_slice(|cs| {
                         bw_box.with_slice(|wb| {
                             BorrowedF32::with_opt_slice(bb_box.as_ref(), |bb| {
+                                let mut delta = BoxDelta::new(wb, bb);
                                 let mut h_px = vec![0.0f32; c_box];
                                 let mut f_px = if has_iou { vec![0.0f32; c_box] } else { Vec::new() };
                                 let mut bx1_px = vec![0.0f32; ch_box];
@@ -513,11 +509,7 @@ impl FoloV2Model {
                                                 } else {
                                                     (p_cls, raw_class)
                                                 };
-                                                for oc in 0..ch_box {
-                                                    let w_row = &wb[oc * c_box..(oc + 1) * c_box];
-                                                    let bv = bb.map_or(0.0, |b| b[oc]);
-                                                    bx1_px[oc] = b_img[oc * hw + j] + bv + dot(w_row, &h_px);
-                                                }
+                                                delta.apply(&h_px, b_img, hw, j, &mut bx1_px);
                                                 let k = offset + j;
                                                 let point =
                                                     [(j % w_dim) as f32 + 0.5, (j / w_dim) as f32 + 0.5];

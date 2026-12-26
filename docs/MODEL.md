@@ -2309,7 +2309,11 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   supports `fdr_loops <= 1`: when `fdr_loops == 1`, `box_delta`, `iou_out`, and `iou_delta` are evaluated strictly at
   surviving candidate sites (via sparse site evaluation on CPU — where `o2o` also skips `box_branch` + `fdr.step_hidden(0)`
   on levels with no surviving candidates — and via `folo_gpu::try_conv1x1_sites_add` on GPU). Only `fdr_loops >= 2`
-  falls back to dense evaluation.
+  falls back to dense evaluation. For `reg_max = 16` on x86-64 CPUs with AVX2 and FMA, the first surviving site
+  at a level triggers a temporary transpose of the `box_delta` weights. The CPU computes the 64 outputs in parallel
+  across channels, preserving the input order of each dot product and the sum `(base + bias) + dot`. The transpose
+  is discarded when the level releases its weight borrow. The scalar projection handles other bin counts and CPUs
+  and recomputes any site with a NaN result.
 
 ### 11.5 Unified FOLO Training Recipe (`TrainConfig::for_arch`)
 
