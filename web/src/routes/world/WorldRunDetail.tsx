@@ -16,7 +16,7 @@ import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
-import HorizonTable from './HorizonTable';
+import HorizonTable, { WorldCaps } from './HorizonTable';
 import { CHECKPOINT_OPTIONS, formatPsnr, formatWorldSize, ROLLOUT_METRIC_OPTIONS, rolloutPoints } from './worldCanvas';
 
 export type WorldPlaygroundTarget = { kind: 'model'; modelId: string } | { kind: 'run'; runId: string; checkpoint: WorldCheckpointKind };
@@ -89,9 +89,8 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
             <StatusBadge run={props.run} />
             <Ident value={props.run.config.arch} />
             <Badge>{formatWorldSize(props.run.config.width, props.run.config.height, props.run.config.imgsz)}</Badge>
-            {(props.run.config.memory_channels ?? 0) > 0 ? <Badge>{`mem ${props.run.config.memory_channels}ch`}</Badge> : null}
+            <WorldCaps mem={props.run.config.memory_channels} latent={Boolean(props.run.config.vae_id)} />
             {(props.run.config.bptt_steps ?? 1) > 1 ? <Badge>{`BPTT ${props.run.config.bptt_steps}`}</Badge> : null}
-            {props.run.config.vae_id ? <Badge tone="accent">Latent</Badge> : null}
             <span class="sampler">{`${props.run.config.solver} · ${props.run.config.denoise_steps} steps`}</span>
             {props.run.cloud || props.run.config.compute ? (
               <Badge tone="info">

@@ -40,57 +40,35 @@ export default function ModelCompare() {
 function ComparisonPage() {
   const s = modelCompareState(), phone = new MediaQuery(media.phone, false);
   const { announce, liveNote, isAlive } = useAnnounce();
-  const ready = () => s.ids.get().length >= 2;
-  const candidates = computed(() => s.choices.get().filter((c) => !s.ids.get().includes(c.model.id)));
+  const ready = () => s.ids.get().length >= 2, candidates = computed(() => s.choices.get().filter((c) => !s.ids.get().includes(c.model.id)));
   const candidateGroups = computed(() => {
     const groups = new Map<string, ReturnType<typeof candidates.get>>();
-    for (const c of candidates.get()) {
-      if (!groups.has(c.group)) groups.set(c.group, []);
-      groups.get(c.group)!.push(c);
-    }
+    for (const c of candidates.get()) (groups.get(c.group) ?? (groups.set(c.group, []), groups.get(c.group)!)).push(c);
     return [...groups];
   });
-  const paired = () => phone.current && s.ids.get().length > 2;
-  const other = () => Math.max(1, s.ids.get().indexOf(s.peer.get() ?? ''));
-  const slots = computed(() => paired() ? [0, other()] : s.ids.get().map((_, i) => i));
-  const step = (d: number) => {
-    const ids = s.ids.peek(), n = ids.length - 1;
-    s.setIds(ids, ids[1 + (other() - 1 + d + n) % n]!);
-  };
+  const paired = () => phone.current && s.ids.get().length > 2, other = () => Math.max(1, s.ids.get().indexOf(s.peer.get() ?? ''));
+  const slots = computed(() => (paired() ? [0, other()] : s.ids.get().map((_, i) => i)));
+  const step = (d: number) => { const ids = s.ids.peek(), n = ids.length - 1; s.setIds(ids, ids[1 + (other() - 1 + d + n) % n]!); };
   function choose(next: string[], show: string | null, focus?: number | 'add' | 'baseline') {
-    s.setIds(next, show);
-    s.missing.set([]);
+    s.setIds(next, show); s.missing.set([]);
     announce(`${next.length} models. Baseline is ${s.data.peek().names[0]}.`);
-    if (focus != null) void tick().then(() => {
-      if (!isAlive()) return;
-      const target = document.getElementById(`compare-model-${focus}`);
-      (target ?? document.getElementById(`compare-model-${next.length - 1}`))?.focus();
-    });
+    if (focus != null) void tick().then(() => { if (isAlive()) (document.getElementById(`compare-model-${focus}`) ?? document.getElementById(`compare-model-${next.length - 1}`))?.focus(); });
   }
-  function baseline(id: string) {
-    const ids = s.ids.peek();
-    if (id !== ids[0]) choose([id, ...ids.filter((v) => v !== id)], ids[0]!, 'baseline');
-  }
+  const baseline = (id: string) => { const ids = s.ids.peek(); if (id !== ids[0]) choose([id, ...ids.filter((v) => v !== id)], ids[0]!, 'baseline'); };
   pageKeys((key) => {
     if (key.toLowerCase() !== 'b' || !ready() || isEscapeBlocked()) return false;
-    const [base, ...rest] = s.ids.peek();
-    choose([...rest, base!], base!);
-    return true;
+    const [base, ...rest] = s.ids.peek(); choose([...rest, base!], base!); return true;
   });
 
   function exportReport(format: 'md' | 'csv', copy = false) {
     if (!s.canExport()) return;
-    const data = s.data.peek(), text = report(data, format), label = format === 'md' ? 'Markdown' : 'CSV';
-    const detail = `Comparison of ${data.models.length} models.`;
+    const data = s.data.peek(), text = report(data, format), label = format === 'md' ? 'Markdown' : 'CSV', detail = `Comparison of ${data.models.length} models.`;
     if (copy) void copyWithToast(text, `${label} copied`, `Could not copy ${label}`, detail);
-    else if (downloadText(text, safeFilename(`${data.names.join('-vs-')}-compare`, format), `text/${format === 'md' ? 'markdown' : 'csv'};charset=utf-8`))
-      toast.success(`${label} downloaded`, detail);
+    else if (downloadText(text, safeFilename(`${data.names.join('-vs-')}-compare`, format), `text/${format === 'md' ? 'markdown' : 'csv'};charset=utf-8`)) toast.success(`${label} downloaded`, detail);
   }
   const exports: MenuItem[] = [
-    { label: 'Download CSV', icon: Download, onclick: () => exportReport('csv') },
-    { label: 'Download Markdown', icon: Download, onclick: () => exportReport('md') },
-    { label: 'Copy CSV', icon: Copy, onclick: () => exportReport('csv', true) },
-    { label: 'Copy Markdown', icon: Copy, onclick: () => exportReport('md', true) },
+    { label: 'Download CSV', icon: Download, onclick: () => exportReport('csv') }, { label: 'Download Markdown', icon: Download, onclick: () => exportReport('md') },
+    { label: 'Copy CSV', icon: Copy, onclick: () => exportReport('csv', true) }, { label: 'Copy Markdown', icon: Copy, onclick: () => exportReport('md', true) },
   ];
   const actions = () => (
     <>
@@ -104,9 +82,7 @@ function ComparisonPage() {
           }}>
             <option value="">Add model</option>
             <Index each={candidateGroups.get()}>{(group) => (
-              <optgroup label={group()[0]}>
-                <For each={group()[1]} key={(c) => c.model.id}>{(c) => <option value={c().model.id}>{c().label}</option>}</For>
-              </optgroup>
+              <optgroup label={group()[0]}><For each={group()[1]} key={(c) => c.model.id}>{(c) => <option value={c().model.id}>{c().label}</option>}</For></optgroup>
             )}</Index>
           </select>
         </label>
@@ -114,38 +90,21 @@ function ComparisonPage() {
       <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export model comparison" items={exports} disabled={!s.canExport()} />
     </>
   );
-  const facts = () => (
-    <>
-      <span>{s.ids.get().length} of 4 selected</span>
-      {keyPrefs.singleKeys ? <span class="keys"><Kbd keys="B" subtle /> Next baseline</span> : null}
-    </>
-  );
+  const facts = () => (<><span>{s.ids.get().length} of 4 selected</span>{keyPrefs.singleKeys ? <span class="keys"><Kbd keys="B" subtle /> Next baseline</span> : null}</>);
   const ModelPickers = () => (
     <div class="models" role="group" aria-label="Models to compare" style={{ '--n': s.ids.get().length }}>
       <Index each={s.selected.get()}>
         {(choice, i) => {
           const id = () => choice().model.id;
-          const options = computed(() => s.choices.get().filter((c) => c.model.id === id() || !s.ids.get().includes(c.model.id))
-            .map((c) => ({ value: c.model.id, label: c.label, short: c.short, group: c.group })));
-          const value = {
-            get: id,
-            set: (v: string) => {
-              const next = [...s.ids.peek()];
-              if (!v || next.includes(v)) return;
-              next[i] = v;
-              choose(next, i ? v : s.peer.peek());
-            },
-          };
+          const options = computed(() => s.choices.get().filter((c) => c.model.id === id() || !s.ids.get().includes(c.model.id)).map((c) => ({ value: c.model.id, label: c.label, short: c.short, group: c.group })));
+          const value = { get: id, set: (v: string) => { const next = [...s.ids.peek()]; if (!v || next.includes(v)) return; next[i] = v; choose(next, i ? v : s.peer.peek()); } };
           return (
             <div class="slot">
               <div class="tools">
                 <button type="button" class="base" id={i === 0 ? 'compare-model-baseline' : undefined} aria-pressed={i === 0} aria-label={`${i === 0 ? 'Baseline' : 'Set baseline'} for ${choice().short}`} onclick={() => baseline(id())}>
                   {i === 0 || phone.current ? 'Baseline' : 'Set baseline'}
                 </button>
-                {s.ids.get().length > 2 ? <Button variant="ghost" size="sm" icon={X} aria-label={`Remove ${choice().short}`} onclick={() => {
-                  const next = s.ids.peek().filter((v) => v !== id());
-                  choose(next, s.peer.peek(), Math.min(next.length - 1, i));
-                }} /> : null}
+                {s.ids.get().length > 2 ? <Button variant="ghost" size="sm" icon={X} aria-label={`Remove ${choice().short}`} onclick={() => { const next = s.ids.peek().filter((v) => v !== id()); choose(next, s.peer.peek(), Math.min(next.length - 1, i)); }} /> : null}
               </div>
               <Select id={`compare-model-${i}`} label={i ? `Model ${i + 1}` : 'Baseline model'} bind:value={value} options={options.get()} />
             </div>
@@ -160,25 +119,14 @@ function ComparisonPage() {
         <ErrorState title="Could not load models" error={s.models.error} retry={() => s.models.refresh()} />
       ) : (s.models.data && s.models.data.length < 2) ? (
         <Panel pad="none"><EmptyState icon={GitCompare} title="Two models needed" description="Finish a training run or import weights to compare at least two models." actions={() => <Button href={href('/models')}>All models</Button>} /></Panel>
-      ) : (
-        <div role="status" aria-label="Loading models"><Skeleton w="100%" h="108px" /><Skeleton w="100%" h="320px" /></div>
-      )}>
+      ) : <div role="status" aria-label="Loading models"><Skeleton w="100%" h="108px" /><Skeleton w="100%" h="320px" /></div>}>
         <ModelPickers />
-        {s.missing.get().length ? <div role="status" class="notice">
-          <span>Updated the selection. Unavailable models: {s.missing.get().join(', ')}.</span>
-          <Button size="sm" variant="ghost" onclick={() => s.missing.set([])}>Dismiss</Button>
-        </div> : null}
-        {s.models.stale || s.contextError() ? <div class="notice" role="status">
-          <span>{s.models.stale ? 'Could not refresh the models. These scores may be out of date.' : 'Could not load all run and dataset information.'}</span>
-          <Button size="sm" onclick={s.retryContext}>Retry</Button>
-        </div> : null}
+        {s.missing.get().length ? <div role="status" class="notice"><span>Updated the selection. Unavailable models: {s.missing.get().join(', ')}.</span><Button size="sm" variant="ghost" onclick={() => s.missing.set([])}>Dismiss</Button></div> : null}
+        {s.models.stale || s.contextError() ? <div class="notice" role="status"><span>{s.models.stale ? 'Could not refresh the models. These scores may be out of date.' : 'Could not load all run and dataset information.'}</span><Button size="sm" onclick={s.retryContext}>Retry</Button></div> : null}
         {s.data.get().caution ? <Callout icon={TriangleAlert} tone="warning" title="Compare with caution" label="Evaluation context">{s.data.get().caution}</Callout> : null}
         {s.data.get().pending ? <div class="notice" role="status"><Spinner /> Loading per-class evaluations…</div> : null}
         <For each={s.columns.get().filter((c) => c.failure)} key={(c) => c.choice.model.id}>
-          {(c) => <div class="notice" role="status">
-            <span>{c().choice.short} · {c().failure}.</span>
-            <Button size="sm" aria-label={`Retry evaluation for ${c().choice.short}`} onclick={() => s.retry(c().choice.model)}>Retry</Button>
-          </div>}
+          {(c) => <div class="notice" role="status"><span>{c().choice.short} · {c().failure}.</span><Button size="sm" aria-label={`Retry evaluation for ${c().choice.short}`} onclick={() => s.retry(c().choice.model)}>Retry</Button></div>}
         </For>
         {paired() ? (
           <div class="pager">

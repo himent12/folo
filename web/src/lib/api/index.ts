@@ -59,24 +59,11 @@ function placeholder(): Api {
 }
 
 class Hub {
-  #mode = signal<Mode>('connecting');
-  #reason = signal<'forced' | null>(null);
-  #unreachable = signal(false);
-  #refused = signal<string | null>(null);
-  #demoError = signal<unknown>(null);
-  #demoSlow = signal(false);
-  #version = signal<string | null>(null);
-  #features = signal<readonly string[] | null>(null);
-  #serverMock = signal<boolean | null>(null);
-  #api = signal<Api>(placeholder());
-  #shared = computed(() => shareApi(this.#api.get()));
-  #epoch = signal(0);
-  #reach = new Reach();
-  #access = new Access();
-  #asks = 0;
-  #attempt = 0;
-  #ctrl: AbortController | null = null;
-  #target: string | null = null;
+  #mode = signal<Mode>('connecting'); #reason = signal<'forced' | null>(null); #unreachable = signal(false);
+  #refused = signal<string | null>(null); #demoError = signal<unknown>(null); #demoSlow = signal(false);
+  #version = signal<string | null>(null); #features = signal<readonly string[] | null>(null); #serverMock = signal<boolean | null>(null);
+  #api = signal<Api>(placeholder()); #shared = computed(() => shareApi(this.#api.get())); #epoch = signal(0);
+  #reach = new Reach(); #access = new Access(); #asks = 0; #attempt = 0; #ctrl: AbortController | null = null; #target: string | null = null;
 
   get mode(): Mode { return this.#mode.get(); }
   set mode(v: Mode) { this.#mode.set(v); }
@@ -110,23 +97,12 @@ class Hub {
   get server(): string { return forcedMock || this.mode === 'mock' ? 'mock' : this.serverUrl; }
 
   #clearTransient(): void {
-    this.#asks++;
-    this.#unreachable.set(false);
-    this.#refused.set(null);
-    this.#demoError.set(null);
-    this.#demoSlow.set(false);
-    this.#reach.reset(null);
-    this.#access.reset(null);
+    this.#asks++; this.#unreachable.set(false); this.#refused.set(null); this.#demoError.set(null); this.#demoSlow.set(false);
+    this.#reach.reset(null); this.#access.reset(null);
   }
 
   /** Cancels any active handshake, probes, and feature learning, and clears transient failure state. */
-  disconnect(): void {
-    this.#attempt++;
-    this.#ctrl?.abort();
-    this.#ctrl = null;
-    this.#target = null;
-    this.#clearTransient();
-  }
+  disconnect(): void { this.#attempt++; this.#ctrl?.abort(); this.#ctrl = null; this.#target = null; this.#clearTransient(); }
 
   /** Connects to the configured server (or `?mock=1`), retrying in the background while unreachable. */
   async connect(): Promise<void> {

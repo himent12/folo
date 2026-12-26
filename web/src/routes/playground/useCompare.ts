@@ -124,10 +124,7 @@ export function createCompareController(input: CompareControllerInput) {
   let reuseSwapA: string | null = null, reuseSwapB: string | null = null, lastModelBId: string | null = null, lastPrecB: BrowserPrecision | null = null;
   const infOf = (on: RunOn) => (input.inferenceFor ? input.inferenceFor(on) : DEFAULT_INFERENCE_CONFIG);
   const iouOverrideFor = (isO2o: boolean) => () => (isO2o ? null : (input.iouOverride?.() ?? null));
-  const presetKeyOf = (on: RunOn, inf: InferenceConfig, isO2o: boolean): string => {
-    const serverPresets = input.serverPresets ? input.serverPresets() : true;
-    return presetPlan(on, inf, serverPresets, input.engine, iouOverrideFor(isO2o)).pKey;
-  };
+  const presetKeyOf = (on: RunOn, inf: InferenceConfig, isO2o: boolean) => presetPlan(on, inf, input.serverPresets, input.engine, iouOverrideFor(isO2o)).pKey;
   const swapKey = (id: string, s: Source, on: RunOn, infKey: string, pKey: string = DEFAULT_INFERENCE_PRESET) => `${id}|${sourceImageKey(s)}|${on}|${infKey}|${pKey}`;
 
   const modelB = computed((): Model | null => {
@@ -196,8 +193,7 @@ export function createCompareController(input: CompareControllerInput) {
   effect(() => {
     const onCompare = compare.get(), id = modelBId.get(), s = input.source.get(), on = runOnB.get(), file = activeFileB.get();
     const inf = effectiveInfB.get(), infKey = inferenceConfigKey(inf);
-    const serverPresets = input.serverPresets ? input.serverPresets() : true;
-    const isO2oB = o2oB.get();
+    const serverPresets = input.serverPresets ? input.serverPresets() : true, isO2oB = o2oB.get();
     const { iouOv, pKey } = presetPlan(on, inf, serverPresets, input.engine, () => iouOverrideB.get());
     const prec: BrowserPrecision = on !== 'server' && input.precisionFor ? input.precisionFor(on) : 'auto';
     void retryTickB.get();

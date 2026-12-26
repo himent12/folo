@@ -25,40 +25,23 @@ export class LiveBench extends LiveBase {
   get resyncError(): unknown { return this.#resyncError.get(); }
   get listed(): boolean { return this.#listed.get(); }
 
-  #seq = 0;
-  #heard = new Map<string, number>();
-  #loaded = 0;
+  #seq = 0; #loaded = 0; #heard = new Map<string, number>();
   #inflight = new Set<{ sent: number; entries: Map<string, BenchEntry | null>; loops: Map<string, BenchLoop | null> }>();
 
   #resetState(loading: boolean, error?: unknown) {
-    this.viewSeq++;
-    this.#heard.clear();
-    this.#loaded = ++this.#seq;
-    untrack(() => {
-      this.#bench.set(undefined);
-      this.#entries.set([]);
-      this.#loops.set([]);
-      this.#resyncError.set(undefined);
-      this.#listed.set(false);
-      this.resetCommon(loading, error);
-    });
+    this.viewSeq++; this.#heard.clear(); this.#loaded = ++this.#seq;
+    untrack(() => { this.#bench.set(undefined); this.#entries.set([]); this.#loops.set([]); this.#resyncError.set(undefined); this.#listed.set(false); this.resetCommon(loading, error); });
   }
 
   constructor(id: () => string | null) {
     super();
     this.watchEntity(id, {
-      feature: BENCH_FEATURE,
-      hasData: () => this.#bench.peek() !== undefined,
-      reset: () => this.#resetState(false),
+      feature: BENCH_FEATURE, hasData: () => this.#bench.peek() !== undefined, reset: () => this.#resetState(false),
       mount: (benchId) => {
         this.#resetState(true);
         const api = hub.api;
-        let resync: ReturnType<typeof setTimeout> | undefined;
-        let [issued, applied] = [0, 0];
-        const sess = this.beginSession({
-          onGone: (e) => this.#resetState(false, e),
-          onStop: () => { clearTimeout(resync); resync = undefined; },
-        });
+        let resync: ReturnType<typeof setTimeout> | undefined, issued = 0, applied = 0;
+        const sess = this.beginSession({ onGone: (e) => this.#resetState(false, e), onStop: () => { clearTimeout(resync); resync = undefined; } });
 
         const load = async () => {
           if (sess.closed) return;
@@ -72,16 +55,9 @@ export class LiveBench extends LiveBase {
             if (this.entitySeq === seq || !this.bench) this.#bench.set(bench);
             this.#entries.set(rankEntries(applyById(entries, flight.entries)));
             this.#loops.set(applyById(loops, flight.loops).sort(byCreatedDesc));
-            this.#loaded = flight.sent;
-            this.loading = false;
-            this.#listed.set(true);
-            this.error = undefined;
-            this.#resyncError.set(undefined);
+            this.#loaded = flight.sent; this.loading = false; this.#listed.set(true); this.error = undefined; this.#resyncError.set(undefined);
             sess.noteLoaded();
-          } catch (e) {
-            if (sess.closed || my < applied) return;
-            throw e;
-          } finally { this.#inflight.delete(flight); }
+          } catch (e) { if (!sess.closed && my >= applied) throw e; } finally { this.#inflight.delete(flight); }
         };
 
         const sync = sess.syncWith(load, (e) => { if (!this.listed) { this.error = e; this.loading = false; } else this.#resyncError.set(e); });
@@ -99,11 +75,9 @@ export class LiveBench extends LiveBase {
           loop: (l) => { if (!sess.closed) { alive(); change('loops', l, l.id); this.#loops.set(applyById(this.#loops.peek(), [[l.id, l]]).sort(byCreatedDesc)); } },
           removed: ({ id: rid }) => {
             if (sess.closed) return;
-            alive();
-            change('entries', null, rid);
+            alive(); change('entries', null, rid);
             for (const f of this.#inflight) f.loops.set(rid, null);
-            this.#entries.set(this.#entries.peek().filter((e) => e.id !== rid));
-            this.#loops.set(this.#loops.peek().filter((l) => l.id !== rid));
+            this.#entries.set(this.#entries.peek().filter((e) => e.id !== rid)); this.#loops.set(this.#loops.peek().filter((l) => l.id !== rid));
           },
           reconnect: () => { if (!sess.closed) sync(); },
         })));
@@ -117,14 +91,8 @@ export class LiveBench extends LiveBase {
   mark = (): number => this.#seq;
   act = (call: () => Promise<Bench>): Promise<Bench> => this.actItem(call, () => this.bench, (b) => this.#bench.set(b));
 
-  #put<T extends { id: string }>(
-    getMap: (f: { entries: Map<string, BenchEntry | null>; loops: Map<string, BenchLoop | null> }) => Map<string, T | null>,
-    sig: { get(): T[]; set(v: T[]): void },
-    sort: (xs: T[]) => T[],
-    item: T,
-    since: number,
-  ) {
-    for (const f of this.#inflight) { const m = getMap(f); if (f.sent <= since && !m.has(item.id)) m.set(item.id, item); }
+  #put<T extends { id: string }>(kind: 'entries' | 'loops', sig: { get(): T[]; set(v: T[]): void }, sort: (xs: T[]) => T[], item: T, since: number) {
+    for (const f of this.#inflight) { const m = f[kind] as Map<string, T | null>; if (f.sent <= since && !m.has(item.id)) m.set(item.id, item); }
     if ((this.#heard.get(item.id) ?? 0) <= since && this.#loaded <= since) sig.set(sort(applyById(sig.get(), [[item.id, item]])));
   }
   #drop(kind: 'entries' | 'loops', id: string) {
@@ -132,8 +100,8 @@ export class LiveBench extends LiveBase {
     if (kind === 'entries') this.#entries.set(this.entries.filter((e) => e.id !== id));
     else this.#loops.set(this.loops.filter((l) => l.id !== id));
   }
-  putEntry = (e: BenchEntry, since: number) => this.#put((f) => f.entries, this.#entries, rankEntries, e, since);
+  putEntry = (e: BenchEntry, since: number) => this.#put('entries', this.#entries, rankEntries, e, since);
   dropEntry = (id: string) => this.#drop('entries', id);
-  putLoop = (l: BenchLoop, since: number) => this.#put((f) => f.loops, this.#loops, (xs) => xs.sort(byCreatedDesc), l, since);
+  putLoop = (l: BenchLoop, since: number) => this.#put('loops', this.#loops, (xs) => xs.sort(byCreatedDesc), l, since);
   dropLoop = (id: string) => this.#drop('loops', id);
 }

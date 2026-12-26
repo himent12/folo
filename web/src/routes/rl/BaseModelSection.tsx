@@ -26,64 +26,39 @@ import { CardClasses, CardSkeletons, cardList, formRequest } from './Controls';
 import { BASE_KIND_LABEL, BASE_KIND_TONE, formatActionSpace, transferSummaryCopy } from './state';
 
 type KindFilter = 'all' | RlBaseModelKind;
-
 const KIND_OPTIONS: { value: KindFilter; label: string }[] = [
-  { value: 'all', label: 'All' },
-  { value: 'detect', label: 'Vision' },
-  { value: 'world', label: 'World' },
-  { value: 'omni', label: 'Omni' },
-  { value: 'omni-rl', label: 'RL Policy' },
+  { value: 'all', label: 'All' }, { value: 'detect', label: 'Vision' }, { value: 'world', label: 'World' }, { value: 'omni', label: 'Omni' }, { value: 'omni-rl', label: 'RL Policy' },
 ];
 
 export default function BaseModelSection(props: {
-  source: Resource<RlBaseModel[]>;
-  selectedId: string | null;
-  onSelect: (id: string) => void;
-  onRegistered: (model: RlBaseModel) => void;
+  source: Resource<RlBaseModel[]>; selectedId: string | null; onSelect: (id: string) => void; onRegistered: (model: RlBaseModel) => void;
 }) {
   const { filter, items: models, visible, retry } = cardList<RlBaseModel, KindFilter>(props.source, (m) => m.kind);
-  const regOpen = signal(false);
-  const regPath = signal('');
-  const regName = signal('');
-  const regVae = signal('');
+  const regOpen = signal(false), regPath = signal(''), regName = signal(''), regVae = signal('');
   const { busy, error, submit } = formRequest();
 
   const selected = computed(() => models.get().find((m) => m.id === props.selectedId) ?? null);
   const choices = computed(() => visible.get().map(({ id }) => ({ value: id })));
   const tabTarget = computed(() => rovingTarget(choices.get(), props.selectedId ?? ''));
   const onModelKey = (e: KeyboardEvent) => {
-    if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
-    rovingKey(e, e.currentTarget as HTMLElement, '[data-base-model]', choices.get(), props.selectedId ?? '', props.onSelect, true);
+    if (!e.defaultPrevented && !e.isComposing && !e.ctrlKey && !e.metaKey && !e.altKey)
+      rovingKey(e, e.currentTarget as HTMLElement, '[data-base-model]', choices.get(), props.selectedId ?? '', props.onSelect, true);
   };
 
   function submitRegister(e: Event) {
     e.preventDefault();
     const path = regPath.peek().trim();
     if (!path) return;
-    void submit(() => hub.api.registerRlBaseModel({
-      path,
-      name: regName.peek().trim() || null,
-      vae_path: regVae.peek().trim() || null,
-    }), (model) => {
-      regPath.set('');
-      regName.set('');
-      regVae.set('');
-      regOpen.set(false);
+    void submit(() => hub.api.registerRlBaseModel({ path, name: regName.peek().trim() || null, vae_path: regVae.peek().trim() || null }), (model) => {
+      regPath.set(''); regName.set(''); regVae.set(''); regOpen.set(false);
       props.onRegistered(model);
       toast.success('Checkpoint registered', `${model.name} is ready for RL.`);
     });
   }
 
   return (
-    <Panel
-      title="1. Choose base model"
-      meta={selected.get() ? `Selected: ${selected.get()!.name}` : `${num(models.get().length)} available`}
-      actions={() => (
-        <Button size="sm" variant="ghost" icon={regOpen.get() ? ChevronDown : Plus} onclick={() => regOpen.set(!regOpen.get())}>
-          Register .folo checkpoint
-        </Button>
-      )}
-    >
+    <Panel title="1. Choose base model" meta={selected.get() ? `Selected: ${selected.get()!.name}` : `${num(models.get().length)} available`}
+      actions={() => <Button size="sm" variant="ghost" icon={regOpen.get() ? ChevronDown : Plus} onclick={() => regOpen.set(!regOpen.get())}>Register .folo checkpoint</Button>}>
       <div class="base-wrap">
         {regOpen.get() ? (
           <form class="reg-form" onsubmit={submitRegister}>
@@ -91,18 +66,12 @@ export default function BaseModelSection(props: {
               <Field label="Checkpoint path (.folo)" for="rl-reg-path" hint="Server-local path to any FOLO detect, world, or omni .folo weights file.">
                 <Input id="rl-reg-path" bind:value={regPath} placeholder="D:/folo/models/my-model.folo" required />
               </Field>
-              <Field label="Display name" for="rl-reg-name" hint="Optional; defaults to file name.">
-                <Input id="rl-reg-name" bind:value={regName} placeholder="my-omni-base" />
-              </Field>
-              <Field label="Spatial VAE path" for="rl-reg-vae" hint="Optional; for latent-space world/omni checkpoints.">
-                <Input id="rl-reg-vae" bind:value={regVae} placeholder="D:/folo/models/vae.folo" />
-              </Field>
+              <Field label="Display name" for="rl-reg-name" hint="Optional; defaults to file name."><Input id="rl-reg-name" bind:value={regName} placeholder="my-omni-base" /></Field>
+              <Field label="Spatial VAE path" for="rl-reg-vae" hint="Optional; for latent-space world/omni checkpoints."><Input id="rl-reg-vae" bind:value={regVae} placeholder="D:/folo/models/vae.folo" /></Field>
             </div>
             {error.get() ? <ErrorState error={error.get()} title="Could not register checkpoint" compact /> : null}
             <div class="reg-acts">
-              <Button size="sm" variant="primary" icon={FolderOpen} type="submit" loading={busy.get()} disabled={!regPath.get().trim()}>
-                Register checkpoint
-              </Button>
+              <Button size="sm" variant="primary" icon={FolderOpen} type="submit" loading={busy.get()} disabled={!regPath.get().trim()}>Register checkpoint</Button>
               <Button size="sm" variant="ghost" onclick={() => regOpen.set(false)}>Cancel</Button>
             </div>
           </form>
@@ -110,42 +79,24 @@ export default function BaseModelSection(props: {
 
         <div class="toolbar">
           <Segmented<KindFilter> wrap size="sm" label="Filter base models by family" bind:value={filter} options={KIND_OPTIONS} />
-          {selected.get() ? (
-            <div class="mode-pill">
-              <Badge tone={transferSummaryCopy(selected.get()!).tone}>{transferSummaryCopy(selected.get()!).label}</Badge>
-            </div>
-          ) : null}
+          {selected.get() ? <div class="mode-pill"><Badge tone={transferSummaryCopy(selected.get()!).tone}>{transferSummaryCopy(selected.get()!).label}</Badge></div> : null}
         </div>
 
         {props.source.error && !models.get().length ? (
           <ErrorState error={props.source.error} title="Could not load RL base models" retry={retry} compact />
         ) : !props.source.data ? (
-          <div class="card-grid" aria-hidden="true">
-            <CardSkeletons height="120px" />
-          </div>
+          <div class="card-grid" aria-hidden="true"><CardSkeletons height="120px" /></div>
         ) : visible.get().length === 0 ? (
-          <EmptyState
-            icon={Box}
-            title={models.get().length ? 'No base models in this family' : 'No base models found'}
-            description={models.get().length ? 'Try another filter or register a .folo checkpoint from disk.' : 'Train a Vision detector or World model, or register a .folo checkpoint above.'}
-          />
+          <EmptyState icon={Box} title={models.get().length ? 'No base models in this family' : 'No base models found'}
+            description={models.get().length ? 'Try another filter or register a .folo checkpoint from disk.' : 'Train a Vision detector or World model, or register a .folo checkpoint above.'} />
         ) : (
           <div class="card-grid" role="radiogroup" aria-label="RL base models" onkeydown={onModelKey}>
             <For each={visible.get()} key={(m) => m.id}>
               {(m, index) => {
-                const isSel = () => props.selectedId === m().id;
-                const mode = () => transferSummaryCopy(m(), true);
+                const isSel = () => props.selectedId === m().id, mode = () => transferSummaryCopy(m(), true);
                 return (
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={isSel()}
-                    tabindex={index() === tabTarget.get() ? 0 : -1}
-                    class="model-card"
-                    class:selected={isSel()}
-                    data-base-model={m().id}
-                    onclick={() => props.onSelect(m().id)}
-                  >
+                  <button type="button" role="radio" aria-checked={isSel()} tabindex={index() === tabTarget.get() ? 0 : -1}
+                    class="model-card" class:selected={isSel()} data-base-model={m().id} onclick={() => props.onSelect(m().id)}>
                     <div class="card-top">
                       <span class="model-name">{m().name}</span>
                       <span class="card-badges">
@@ -155,16 +106,12 @@ export default function BaseModelSection(props: {
                     </div>
                     <div class="card-meta num">
                       <Meta>
-                        <Ident value={m().arch} />
-                        <span>{`${m().resolution[0]}×${m().resolution[1]}`}</span>
-                        <span>{formatActionSpace(m().action_space)}</span>
-                        <span>{bytes(m().size_bytes, prefs.units)}</span>
+                        <Ident value={m().arch} /><span>{`${m().resolution[0]}×${m().resolution[1]}`}</span>
+                        <span>{formatActionSpace(m().action_space)}</span><span>{bytes(m().size_bytes, prefs.units)}</span>
                       </Meta>
                     </div>
                     <CardClasses classes={m().classes} label="Classes" showMore />
-                    <div class="card-foot">
-                      <Badge tone={mode().tone}>{mode().label}</Badge>
-                    </div>
+                    <div class="card-foot"><Badge tone={mode().tone}>{mode().label}</Badge></div>
                   </button>
                 );
               }}

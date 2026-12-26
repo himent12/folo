@@ -261,8 +261,7 @@ export function useWasmAvailability(runOn: Signal<RunOn>, needRealWasm?: () => b
     if (hub.api.mock ? !needRealWasm?.() : fromServer.get() !== null || (servedHere.get() && system.loading)) return;
     let live = true;
     const askProbe = () => void probeWasm().then((v) => live && probed.set(v));
-    askProbe();
-    window.addEventListener('online', askProbe);
+    askProbe(); window.addEventListener('online', askProbe);
     return () => { live = false; window.removeEventListener('online', askProbe); };
   });
 
@@ -272,39 +271,31 @@ export function useWasmAvailability(runOn: Signal<RunOn>, needRealWasm?: () => b
   effect(() => { if (browserOff.get() && untrack(() => runOn.get()) !== 'server') runOn.set('server'); });
 
   const runOnNote = computed(() => (!browserOff.get() && !webgpu ? 'No WebGPU in this browser' : null));
-  const serverPredictOptions = computed(() => {
-    if (hub.api.mock || hub.serverMock === true || hub.offline) return false;
-    return hub.features !== null ? hub.features.includes('predict_options') : !!system.data?.features?.includes('predict_options');
-  });
-  const serverPresets = computed(() => {
+  const serverPredictOptions = computed(() =>
+    hub.api.mock || hub.serverMock === true || hub.offline ? false : (hub.features !== null ? hub.features.includes('predict_options') : !!system.data?.features?.includes('predict_options')));
+  const hasServerFeature = (feat: string) => computed(() => {
     if (hub.offline) return false;
     const feats = hub.features ?? system.data?.features ?? null;
-    return feats === null ? true : feats.includes(FEATURE_INFERENCE_PRESETS);
+    return feats === null || feats.includes(feat);
   });
-  const serverProfile = computed(() => {
-    if (hub.offline) return false;
-    const feats = hub.features ?? system.data?.features ?? null;
-    return feats === null ? true : feats.includes(FEATURE_INFERENCE_PROFILE);
-  });
-  return { system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions, serverPresets, serverProfile };
+  return {
+    system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions,
+    serverPresets: hasServerFeature(FEATURE_INFERENCE_PRESETS), serverProfile: hasServerFeature(FEATURE_INFERENCE_PROFILE),
+  };
 }
 
 export function useLocalWeights(input: { modelAId: () => string | null; modelBId: () => string | null; isDestroyed: () => boolean }) {
   const localWeights = signal(new Map<string, File>()), weightsMissing = signal(false), weightsTarget = signal<'a' | 'b'>('a');
-  const badFile = signal<BadWeightsFile | null>(null), badFileB = signal<BadWeightsFile | null>(null);
-  const weightPickSeq = new Map<string, number>();
+  const badFile = signal<BadWeightsFile | null>(null), badFileB = signal<BadWeightsFile | null>(null), weightPickSeq = new Map<string, number>();
 
   async function pickWeights(e: Event & { currentTarget: HTMLInputElement }) {
-    const f = e.currentTarget.files?.[0];
-    e.currentTarget.value = '';
+    const f = e.currentTarget.files?.[0]; e.currentTarget.value = '';
     const side = weightsTarget.peek(), id = side === 'b' ? input.modelBId() : input.modelAId();
     if (!f || !id) return;
-    const seq = (weightPickSeq.get(id) ?? 0) + 1;
-    weightPickSeq.set(id, seq);
+    const seq = (weightPickSeq.get(id) ?? 0) + 1; weightPickSeq.set(id, seq);
     const valid = await looksLikeFolo(f);
     if (input.isDestroyed() || weightPickSeq.get(id) !== seq) return;
-    const isSame = side === 'b' ? input.modelBId() === id : input.modelAId() === id;
-    const targetBad = side === 'b' ? badFileB : badFile;
+    const isSame = side === 'b' ? input.modelBId() === id : input.modelAId() === id, targetBad = side === 'b' ? badFileB : badFile;
     if (!valid) { if (isSame) targetBad.set({ name: f.name, why: null }); return; }
     if (isSame) targetBad.set(null);
     localWeights.set(new Map(localWeights.peek()).set(id, f));
@@ -338,8 +329,7 @@ export function usePlaygroundSource(input: UseSourceInput) {
     untrack(() => imageError.set(false));
     if (!s) return src.set(null);
     if (s.kind === 'file') return src.set(s.url);
-    let live = true;
-    src.set(null);
+    let live = true; src.set(null);
     hub.api.imageUrl(s.ds.id, s.img.id).then(
       (u) => { if (live) src.set(retry > 0 && !/^(blob|data):/.test(u) ? `${u}${u.includes('?') ? '&' : '?'}retry=${retry}` : u); },
       () => { if (live) imageError.set(true); },
@@ -410,10 +400,9 @@ export function usePlaygroundSource(input: UseSourceInput) {
     },
     onpaste: (e: ClipboardEvent) => {
       if (document.querySelector('dialog[open]') || !input.hasModels()) return;
-      const item = [...(e.clipboardData?.items ?? [])].find((i) => i.kind === 'file' && i.type.startsWith('image/'));
-      const file = item?.getAsFile() ?? [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'));
-      if (!file) return;
-      e.preventDefault(); void setFile(file, 'pasted image');
+      const file = [...(e.clipboardData?.items ?? [])].find((i) => i.kind === 'file' && i.type.startsWith('image/'))?.getAsFile()
+        ?? [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'));
+      if (file) { e.preventDefault(); void setFile(file, 'pasted image'); }
     },
     ondrop: (e: DragEvent) => { e.preventDefault(); dragging.set(false); setFiles([...(e.dataTransfer?.files ?? [])]); },
     ondragover: (e: DragEvent) => { if (!e.dataTransfer?.types.includes('Files')) return; e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; dragging.set(true); },
@@ -425,10 +414,8 @@ export function usePlaygroundSource(input: UseSourceInput) {
 // --- Detection selection, table row focus navigation, and narrow sheet state ---
 
 export function usePlaygroundSheet(narrow: MediaQuery, phone: MediaQuery, hasSource: () => boolean) {
-  const tablet = computed(() => narrow.current && !phone.current);
-  const moreOpen = signal(false), sheetEl = signal<HTMLElement>(), moreBtn = signal<HTMLElement>();
-  const sheetShown = computed(() => moreOpen.get() && narrow.current && hasSource());
-  const sheetTitle = computed(() => (tablet.get() ? 'More settings' : 'Thresholds'));
+  const tablet = computed(() => narrow.current && !phone.current), moreOpen = signal(false), sheetEl = signal<HTMLElement>(), moreBtn = signal<HTMLElement>();
+  const sheetShown = computed(() => moreOpen.get() && narrow.current && hasSource()), sheetTitle = computed(() => (tablet.get() ? 'More settings' : 'Thresholds'));
 
   effect(() => { if (sheetShown.get()) sheetEl.get()?.focus(); });
   effect(() => { if (!narrow.current) untrack(() => moreOpen.set(false)); });
@@ -439,7 +426,7 @@ export function usePlaygroundSheet(narrow: MediaQuery, phone: MediaQuery, hasSou
     return () => document.removeEventListener('pointerdown', away);
   });
 
-  function closeSheet() { moreOpen.set(false); moreBtn.peek()?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true }); }
+  const closeSheet = () => { moreOpen.set(false); moreBtn.peek()?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true }); };
   return { tablet, moreOpen, sheetEl, moreBtn, sheetShown, sheetTitle, closeSheet };
 }
 
@@ -460,10 +447,7 @@ export function usePlaygroundSelection(o: {
   const rowEl = (i: number) => o.tbody.peek()?.querySelector<HTMLTableRowElement>(`tr[data-det="${i}"]`) ?? null;
 
   // The image and table share one inspection readout. Keep exactly one active selection.
-  function setPicked(side: 'a' | 'b', box: Det | null) {
-    o.pickedA.set(side === 'a' ? box : null);
-    o.pickedB.set(side === 'b' ? box : null);
-  }
+  const setPicked = (side: 'a' | 'b', box: Det | null) => { o.pickedA.set(side === 'a' ? box : null); o.pickedB.set(side === 'b' ? box : null); };
 
   function pickFromSide(side: 'a' | 'b', i: number) {
     const b = (side === 'b' ? o.keptB : o.keptA)()[i];
@@ -471,8 +455,7 @@ export function usePlaygroundSelection(o: {
     const needSide = side === 'b' ? o.inspectSide.peek() !== 'b' : o.compare.peek() && o.inspectSide.peek() !== 'a';
     const switched = needSide || o.tab.peek() !== 'detections';
     if (needSide) o.inspectSide.set(side);
-    const sig = side === 'b' ? o.pickedB : o.pickedA;
-    const next = sig.peek() === b ? null : b;
+    const next = (side === 'b' ? o.pickedB : o.pickedA).peek() === b ? null : b;
     setPicked(side, next);
     if (!next) return;
     if (o.tab.peek() !== 'detections') o.tab.set('detections');
@@ -483,8 +466,7 @@ export function usePlaygroundSelection(o: {
   function onrowkey(e: KeyboardEvent, k: number) {
     const list = tableRows.peek(), to = nextRowIndex(e.key, k, list.length);
     if (to === null) return;
-    e.preventDefault();
-    if (list[to]) rowEl(list[to]!.i)?.focus();
+    e.preventDefault(); if (list[to]) rowEl(list[to]!.i)?.focus();
   }
 
   const clearPicked = () => { o.pickedA.set(null); o.pickedB.set(null); };

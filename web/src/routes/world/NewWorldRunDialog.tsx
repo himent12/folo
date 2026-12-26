@@ -102,52 +102,52 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
     const v = parseWholeInt(raw);
     return v === null || v < min || v > max || v % step !== 0 ? fail(msg, adv) : v;
   };
+  const numField = (label: string, id: string, sig: typeof formEpochs, o: { min: number; max: number; step?: number | 'any'; optional?: boolean; hint?: string; placeholder?: string; suffix?: string }) => (
+    <Field label={label} for={id} optional={o.optional} hint={o.hint}>
+      <Input id={id} type="number" min={o.min} max={o.max} step={o.step} placeholder={o.placeholder} suffix={o.suffix} value={sig.get()} oninput={onInput(sig)} />
+    </Field>
+  );
 
   async function submitCreate(e: SubmitEvent) {
     e.preventDefault();
     if (createBusy.peek()) return;
     if (!formDatasetId.peek()) return void fail('Select a world dataset first.');
-    const epochs = checkInt(formEpochs.peek(), 1, 10_000, 'Epochs must be an integer between 1 and 10,000.');
-    const batch = epochs !== null ? checkInt(formBatch.peek(), 1, 1024, 'Batch size must be an integer between 1 and 1,024.') : null;
-    const width = batch !== null ? checkInt(formWidth.peek(), 8, 512, 'Width must be a multiple of 8 between 8 and 512 px.', 8) : null;
-    const height = width !== null ? checkInt(formHeight.peek(), 8, 512, 'Height must be a multiple of 8 between 8 and 512 px.', 8) : null;
-    const contextFrames = height !== null ? checkInt(formContext.peek(), 1, 16, 'Context frames must be an integer between 1 and 16.') : null;
-    const denoiseSteps = contextFrames !== null ? checkInt(formDenoise.peek(), 1, 128, 'Denoise steps must be an integer between 1 and 128.') : null;
-    const bpttSteps = denoiseSteps !== null ? checkInt(formBptt.peek(), 1, 64, 'BPTT steps must be an integer between 1 and 64.', 1, true) : null;
-    if (epochs === null || batch === null || width === null || height === null || contextFrames === null || denoiseSteps === null || bpttSteps === null) return;
-
-    let selfForcingProb: number | undefined;
-    const sfRaw = formSelfForcing.peek().trim();
-    if (sfRaw !== '') {
-      const sf = Number(sfRaw);
-      if (!Number.isFinite(sf) || sf < 0 || sf > 1) return void fail('Self-forcing probability must be a number between 0 and 1.', true);
-      selfForcingProb = sf;
+    const ints: number[] = [];
+    for (const [sig, min, max, msg, step, adv] of [
+      [formEpochs, 1, 10_000, 'Epochs must be an integer between 1 and 10,000.'],
+      [formBatch, 1, 1024, 'Batch size must be an integer between 1 and 1,024.'],
+      [formWidth, 8, 512, 'Width must be a multiple of 8 between 8 and 512 px.', 8],
+      [formHeight, 8, 512, 'Height must be a multiple of 8 between 8 and 512 px.', 8],
+      [formContext, 1, 16, 'Context frames must be an integer between 1 and 16.'],
+      [formDenoise, 1, 128, 'Denoise steps must be an integer between 1 and 128.'],
+      [formBptt, 1, 64, 'BPTT steps must be an integer between 1 and 64.', 1, true],
+    ] as const) {
+      const v = checkInt(sig.peek(), min, max, msg, step, adv);
+      if (v === null) return;
+      ints.push(v);
     }
-    let terminalOversample: number | undefined;
+    const [epochs, batch, width, height, contextFrames, denoiseSteps, bpttSteps] = ints as [number, number, number, number, number, number, number];
+    const sfRaw = formSelfForcing.peek().trim(), sfNum = sfRaw ? Number(sfRaw) : undefined;
+    if (sfNum !== undefined && (!Number.isFinite(sfNum) || sfNum < 0 || sfNum > 1)) return void fail('Self-forcing probability must be a number between 0 and 1.', true);
     const termRaw = formTerminalOversample.peek().trim();
-    if (termRaw !== '') {
-      const t = checkInt(termRaw, 1, 64, 'Terminal oversample must be an integer between 1 and 64.', 1, true);
-      if (t === null) return;
-      terminalOversample = t;
-    }
+    const terminalOversample = termRaw ? checkInt(termRaw, 1, 64, 'Terminal oversample must be an integer between 1 and 64.', 1, true) : undefined;
+    if (terminalOversample === null) return;
 
     let compute: Compute | undefined;
     if (onCloud.peek()) {
-      const offer = selectedOffer.peek();
+      const offer = selectedOffer.peek(), hours = Number(cloudHours.peek());
       if (!offer) return void fail('Pick a cloud GPU offer first.');
-      const hours = Number(cloudHours.peek());
       if (!Number.isFinite(hours) || !validHours(hours)) return void fail(`Stop-after limit must be between ${MIN_HOURS} and ${MAX_HOURS} hours.`);
       compute = { connection_id: cloudTarget.peek(), offer_id: offer.id, max_hours: hours };
     }
-    const memoryChannels = Number(formMemory.peek()) || 0;
-    const vaeId = onCloud.peek() ? '' : formVaeId.peek().trim();
+    const memoryChannels = Number(formMemory.peek()) || 0, vaeId = onCloud.peek() ? '' : formVaeId.peek().trim();
     const payload: CreateWorldRun = {
       dataset_id: formDatasetId.peek(), name: formName.peek().trim() || undefined, arch: formArch.peek(),
       epochs, batch, imgsz: Math.max(width, height), width, height, context_frames: contextFrames,
       solver: formSolver.peek(), denoise_steps: denoiseSteps, predict_reward: formReward.peek(), predict_done: formDone.peek(),
       ...(memoryChannels > 0 ? { memory_channels: memoryChannels } : {}),
       ...(bpttSteps > 1 ? { bptt_steps: bpttSteps } : {}),
-      ...(selfForcingProb !== undefined ? { self_forcing_prob: selfForcingProb } : {}),
+      ...(sfNum !== undefined ? { self_forcing_prob: sfNum } : {}),
       ...(terminalOversample !== undefined ? { terminal_oversample: terminalOversample } : {}),
       ...(formCacheRam.peek() ? { cache_ram: true } : {}),
       ...(formFlipAugment.peek() ? { flip_augment: true } : {}),
@@ -164,58 +164,35 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
 
   return (
     <Dialog size="lg" open={props.open} onclose={() => props.onOpenChange(false)} title="New world run" status={status} footer={() => (
-      <>
-        <Button variant="ghost" onclick={() => props.onOpenChange(false)}>Cancel</Button>
-        <Button variant="primary" type="submit" form="world-run-form" loading={createBusy.get()}>Start training</Button>
-      </>
+      <><Button variant="ghost" onclick={() => props.onOpenChange(false)}>Cancel</Button><Button variant="primary" type="submit" form="world-run-form" loading={createBusy.get()}>Start training</Button></>
     )}>
       <form id="world-run-form" class="dialog-form" onsubmit={(e) => void submitCreate(e)}>
         <div class="two-col source">
-          <Field label="World dataset" for="wrun-ds">
-            <Select id="wrun-ds" label="World dataset" value={formDatasetId.get()} options={datasetOptions.get()} onchange={(v) => formDatasetId.set(v)} />
-          </Field>
-          <Field label="Run name" for="wrun-name" optional>
-            <Input id="wrun-name" placeholder="Use dataset and architecture" value={formName.get()} oninput={onInput(formName)} />
-          </Field>
+          <Field label="World dataset" for="wrun-ds"><Select id="wrun-ds" label="World dataset" value={formDatasetId.get()} options={datasetOptions.get()} onchange={(v) => formDatasetId.set(v)} /></Field>
+          <Field label="Run name" for="wrun-name" optional><Input id="wrun-name" placeholder="Use dataset and architecture" value={formName.get()} oninput={onInput(formName)} /></Field>
         </div>
         <section class="group">
           <h3>Model and frames</h3>
-          <Field label="Architecture">
-            <Segmented<WorldArch> wrap label="World model architecture" size="sm" value={formArch.get()} onchange={(v) => formArch.set(v)} options={ARCH_OPTIONS} />
-          </Field>
+          <Field label="Architecture"><Segmented<WorldArch> wrap label="World model architecture" size="sm" value={formArch.get()} onchange={(v) => formArch.set(v)} options={ARCH_OPTIONS} /></Field>
           <Field label="Resolution presets" hint="Multiples of 8 between 8 and 512 px.">
             <div class="res-stack">
               <div class="preset-row" role="group" aria-label="Resolution presets">
                 <For each={WORLD_SIZE_PRESETS} key={(p) => p.label}>
                   {(p) => {
                     const active = () => Number(formWidth.get()) === p().width && Number(formHeight.get()) === p().height;
-                    return (
-                      <button type="button" class="preset-chip num" class:on={active()} aria-pressed={active()}
-                        onclick={() => { formWidth.set(String(p().width)); formHeight.set(String(p().height)); }}>{p().label}</button>
-                    );
+                    return <button type="button" class="preset-chip num" class:on={active()} aria-pressed={active()} onclick={() => { formWidth.set(String(p().width)); formHeight.set(String(p().height)); }}>{p().label}</button>;
                   }}
                 </For>
               </div>
-              <div class="two-col">
-                <Field label="Width (px)" for="wrun-width"><Input id="wrun-width" type="number" min={8} max={512} step={8} value={formWidth.get()} oninput={onInput(formWidth)} /></Field>
-                <Field label="Height (px)" for="wrun-height"><Input id="wrun-height" type="number" min={8} max={512} step={8} value={formHeight.get()} oninput={onInput(formHeight)} /></Field>
-              </div>
+              <div class="two-col">{numField('Width (px)', 'wrun-width', formWidth, { min: 8, max: 512, step: 8 })}{numField('Height (px)', 'wrun-height', formHeight, { min: 8, max: 512, step: 8 })}</div>
             </div>
           </Field>
         </section>
         <section class="group">
           <h3>Training</h3>
-          <div class="two-col">
-            <Field label="Epochs" for="wrun-ep"><Input id="wrun-ep" type="number" min={1} max={10000} value={formEpochs.get()} oninput={onInput(formEpochs)} /></Field>
-            <Field label="Batch size" for="wrun-batch"><Input id="wrun-batch" type="number" min={1} max={1024} value={formBatch.get()} oninput={onInput(formBatch)} /></Field>
-          </div>
-          <div class="two-col">
-            <Field label="Context frames" for="wrun-ctx"><Input id="wrun-ctx" type="number" min={1} max={16} value={formContext.get()} oninput={onInput(formContext)} /></Field>
-            <Field label="Denoise steps" for="wrun-denoise"><Input id="wrun-denoise" type="number" min={1} max={128} value={formDenoise.get()} oninput={onInput(formDenoise)} /></Field>
-          </div>
-          <Field label="ODE solver">
-            <Segmented<WorldOdeSolver> wrap label="ODE solver" size="sm" value={formSolver.get()} onchange={(v) => formSolver.set(v)} options={SOLVER_OPTIONS} />
-          </Field>
+          <div class="two-col">{numField('Epochs', 'wrun-ep', formEpochs, { min: 1, max: 10000 })}{numField('Batch size', 'wrun-batch', formBatch, { min: 1, max: 1024 })}</div>
+          <div class="two-col">{numField('Context frames', 'wrun-ctx', formContext, { min: 1, max: 16 })}{numField('Denoise steps', 'wrun-denoise', formDenoise, { min: 1, max: 128 })}</div>
+          <Field label="ODE solver"><Segmented<WorldOdeSolver> wrap label="ODE solver" size="sm" value={formSolver.get()} onchange={(v) => formSolver.set(v)} options={SOLVER_OPTIONS} /></Field>
           <div class="switches prediction">
             <Switch label="Predict reward" checked={formReward.get()} onchange={(v) => formReward.set(v)} />
             <Switch label="Predict episode end" checked={formDone.get()} onchange={(v) => formDone.set(v)} />
@@ -224,17 +201,9 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
 
         {cloudOn.get() ? (
           <div class="cloud-box">
-            <Field label="Run on" for="wrun-runon">
-              <Select id="wrun-runon" label="Run on" value={cloudTarget.get()} options={runOnOptions.get()} onchange={chooseTarget} />
-            </Field>
+            <Field label="Run on" for="wrun-runon"><Select id="wrun-runon" label="Run on" value={cloudTarget.get()} options={runOnOptions.get()} onchange={chooseTarget} /></Field>
             {selectedConn.get() ? (
-              <p class="cloud-hint num">
-                <Meta>
-                  {selectedConn.get()!.name !== selectedProvider.get() ? <span>{selectedProvider.get()}</span> : null}
-                  {selectedConn.get()!.account ? <span>{selectedConn.get()!.account}</span> : null}
-                  {selectedConn.get()!.balance_usd !== null ? <span>{`Balance ${usd(selectedConn.get()!.balance_usd)}`}</span> : null}
-                </Meta>
-              </p>
+              <p class="cloud-hint num"><Meta>{selectedConn.get()!.name !== selectedProvider.get() ? <span>{selectedProvider.get()}</span> : null}{selectedConn.get()!.account ? <span>{selectedConn.get()!.account}</span> : null}{selectedConn.get()!.balance_usd !== null ? <span>{`Balance ${usd(selectedConn.get()!.balance_usd)}`}</span> : null}</Meta></p>
             ) : connections.data && !connections.data.length ? (
               <p class="cloud-hint">Connect a cloud in <a class="hint-link" href={href('/settings?section=cloud')}>Settings</a> to train on a rented GPU.</p>
             ) : <p class="cloud-hint">This server’s own GPU or CPU.</p>}
@@ -243,53 +212,30 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
               <div class="two-col">
                 <Field label="Cloud GPU" for="wrun-offer">
                   {offers.error && !offerList.get() ? (
-                    <div class="offer-err">
-                      <span class="err-inline">{sentence(errMsg(offers.error), true)}</span>
-                      <Button size="sm" icon={RotateCcw} onclick={retryOffers}>Retry</Button>
-                    </div>
+                    <div class="offer-err"><span class="err-inline">{sentence(errMsg(offers.error), true)}</span><Button size="sm" icon={RotateCcw} onclick={retryOffers}>Retry</Button></div>
                   ) : (
-                    <Select id="wrun-offer" label="Cloud GPU" value={cloudOfferId.get() ?? ''} options={offerOptions.get()} disabled={!offerList.get()}
-                      onchange={(v) => { cloudOfferId.set(v); cloudOfferChosen.set(true); }} />
+                    <Select id="wrun-offer" label="Cloud GPU" value={cloudOfferId.get() ?? ''} options={offerOptions.get()} disabled={!offerList.get()} onchange={(v) => { cloudOfferId.set(v); cloudOfferChosen.set(true); }} />
                   )}
                 </Field>
-                <Field label="Stop after" for="wrun-hours" hint={stopAfterHint(selectedProvisions.get(), maxCostUsd.get())}>
-                  <Input id="wrun-hours" type="number" min={MIN_HOURS} max={MAX_HOURS} step={0.25} suffix="hours" value={cloudHours.get()} oninput={onInput(cloudHours)} />
-                </Field>
+                {numField('Stop after', 'wrun-hours', cloudHours, { min: MIN_HOURS, max: MAX_HOURS, step: 0.25, suffix: 'hours', hint: stopAfterHint(selectedProvisions.get(), maxCostUsd.get()) })}
               </div>
             ) : null}
           </div>
         ) : null}
 
         <details class="advanced" open={advancedOpen.get()} ontoggle={(e) => advancedOpen.set((e.currentTarget as HTMLDetailsElement).open)}>
-          <summary>
-            <ChevronRight size={14} aria-hidden="true" /><span>Advanced settings</span>
-            <span class="faint">Memory, BPTT, self-forcing, cache and VAE</span>
-          </summary>
+          <summary><ChevronRight size={14} aria-hidden="true" /><span>Advanced settings</span><span class="faint">Memory, BPTT, self-forcing, cache and VAE</span></summary>
           <div class="adv-body">
-            <Field label="Recurrent spatial memory" hint="Keep these channels between rollout steps.">
-              <Segmented<string> wrap label="Recurrent spatial memory channels" size="sm" value={formMemory.get()} onchange={(v) => formMemory.set(v)} options={MEMORY_OPTIONS} />
-            </Field>
+            <Field label="Recurrent spatial memory" hint="Keep these channels between rollout steps."><Segmented<string> wrap label="Recurrent spatial memory channels" size="sm" value={formMemory.get()} onchange={(v) => formMemory.set(v)} options={MEMORY_OPTIONS} /></Field>
             <div class="two-col">
-              <Field label="BPTT steps" for="wrun-bptt" hint="1–64 rollout steps per batch">
-                <Input id="wrun-bptt" type="number" min={1} max={64} value={formBptt.get()} oninput={onInput(formBptt)} />
-              </Field>
-              <Field label="Self-forcing probability" for="wrun-sf" optional hint="0–1, or leave blank for the default">
-                <Input id="wrun-sf" type="number" min={0} max={1} step="any" placeholder="Default" value={formSelfForcing.get()} oninput={onInput(formSelfForcing)} />
-              </Field>
+              {numField('BPTT steps', 'wrun-bptt', formBptt, { min: 1, max: 64, hint: '1–64 rollout steps per batch' })}
+              {numField('Self-forcing probability', 'wrun-sf', formSelfForcing, { min: 0, max: 1, step: 'any', optional: true, placeholder: 'Default', hint: '0–1, or leave blank for the default' })}
             </div>
             <div class="two-col">
-              <Field label="Terminal oversample" for="wrun-term" optional hint="1–64× for done frames">
-                <Input id="wrun-term" type="number" min={1} max={64} step={1} placeholder="Default" value={formTerminalOversample.get()} oninput={onInput(formTerminalOversample)} />
-              </Field>
-              <Field label="Spatial VAE" for="wrun-vae" optional
-                hint={onCloud.get() ? 'Cloud runs train in pixel space.' : vaeSuggestions.get().length ? 'Choose a VAE or leave blank for pixel space.' : 'Leave empty for pixel space'}>
-                <Input id="wrun-vae" disabled={onCloud.get()} list={!onCloud.get() && vaeSuggestions.get().length ? 'wrun-vae-options' : undefined}
-                  placeholder={onCloud.get() ? 'Local only' : 'VAE ID'} value={onCloud.get() ? '' : formVaeId.get()} oninput={onInput(formVaeId)} />
-                {vaeSuggestions.get().length ? (
-                  <datalist id="wrun-vae-options">
-                    <For each={vaeSuggestions.get()} key={(m) => m.id}>{(m) => <option value={m().id}>{m().name}</option>}</For>
-                  </datalist>
-                ) : null}
+              {numField('Terminal oversample', 'wrun-term', formTerminalOversample, { min: 1, max: 64, step: 1, optional: true, placeholder: 'Default', hint: '1–64× for done frames' })}
+              <Field label="Spatial VAE" for="wrun-vae" optional hint={onCloud.get() ? 'Cloud runs train in pixel space.' : vaeSuggestions.get().length ? 'Choose a VAE or leave blank for pixel space.' : 'Leave empty for pixel space'}>
+                <Input id="wrun-vae" disabled={onCloud.get()} list={!onCloud.get() && vaeSuggestions.get().length ? 'wrun-vae-options' : undefined} placeholder={onCloud.get() ? 'Local only' : 'VAE ID'} value={onCloud.get() ? '' : formVaeId.get()} oninput={onInput(formVaeId)} />
+                {vaeSuggestions.get().length ? <datalist id="wrun-vae-options"><For each={vaeSuggestions.get()} key={(m) => m.id}>{(m) => <option value={m().id}>{m().name}</option>}</For></datalist> : null}
               </Field>
             </div>
             <div class="switches">

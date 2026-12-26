@@ -27,16 +27,13 @@ class ProbeLoop {
   protected onBack: (() => void) | null = null;
 
   get back(): number { return this.#back.get(); }
+  protected clearTimer(): void { clearTimeout(this.timer); this.timer = undefined; }
   protected cancelProbe(clearTimer = true): void {
-    const ctrl = this.ctrl;
-    this.ctrl = null;
-    ctrl?.abort();
-    if (clearTimer) { clearTimeout(this.timer); this.timer = undefined; }
+    const ctrl = this.ctrl; this.ctrl = null; ctrl?.abort();
+    if (clearTimer) this.clearTimer();
   }
   protected resetLoop(onBack?: () => void): void { this.onBack = onBack ?? null; this.attempt = 0; this.cancelProbe(); }
-  protected scheduleRetry(fn: () => void): void {
-    this.timer = setTimeout(() => { this.timer = undefined; fn(); }, probeDelay(this.attempt++));
-  }
+  protected scheduleRetry(fn: () => void): void { this.timer = setTimeout(() => { this.timer = undefined; fn(); }, probeDelay(this.attempt++)); }
   protected notifyBack(): void { this.#back.set(this.#back.peek() + 1); this.onBack?.(); }
   protected startProbe(): [AbortController, AbortSignal] {
     const ctrl = (this.ctrl = new AbortController());
@@ -56,50 +53,30 @@ export class Reach extends ProbeLoop implements Reachability {
   get offline(): boolean { return this.#offline.get(); }
 
   reset(probe: Probe | null, onBack?: () => void): void {
-    this.#gen++;
-    this.#probe = probe;
-    this.#probing = false;
-    this.resetLoop(onBack);
-    this.#offline.set(false);
-    this.#settle(false);
+    this.#gen++; this.#probe = probe; this.#probing = false; this.resetLoop(onBack); this.#offline.set(false); this.#settle(false);
   }
 
   ok(): void {
-    this.#gen++;
-    this.#probing = false;
-    this.cancelProbe(false);
-    this.#settle(true);
+    this.#gen++; this.#probing = false; this.cancelProbe(false); this.#settle(true);
     if (!this.#offline.peek()) return;
-    this.attempt = 0;
-    clearTimeout(this.timer);
-    this.timer = undefined;
-    this.#offline.set(false);
-    this.notifyBack();
+    this.attempt = 0; this.clearTimer(); this.#offline.set(false); this.notifyBack();
   }
 
-  failed(): void {
-    if (!this.#probe || this.#offline.peek() || this.#probing) return;
-    void this.#check();
-  }
+  failed(): void { if (this.#probe && !this.#offline.peek() && !this.#probing) void this.#check(); }
 
   async #check(): Promise<void> {
     const probe = this.#probe;
     if (!probe) return;
-    const gen = this.#gen;
-    const [ctrl, sig] = this.startProbe();
+    const gen = this.#gen, [ctrl, sig] = this.startProbe();
     this.#probing = true;
     try {
-      await probe(sig, () => { if (gen !== this.#gen) return; this.endProbe(ctrl); this.ok(); });
+      await probe(sig, () => { if (gen === this.#gen) { this.endProbe(ctrl); this.ok(); } });
       this.endProbe(ctrl);
-      if (gen !== this.#gen) return;
-      this.#probing = false;
-      this.ok();
+      if (gen === this.#gen) { this.#probing = false; this.ok(); }
     } catch {
       this.endProbe(ctrl);
       if (gen !== this.#gen) return;
-      this.#probing = false;
-      this.#offline.set(true);
-      this.#settle(false);
+      this.#probing = false; this.#offline.set(true); this.#settle(false);
       this.scheduleRetry(() => void this.#check());
     }
   }
@@ -112,11 +89,7 @@ export class Reach extends ProbeLoop implements Reachability {
     return answer;
   }
 
-  #settle(up: boolean): void {
-    const waiters = this.#waiters;
-    this.#waiters = [];
-    for (const w of waiters) w(up);
-  }
+  #settle(up: boolean): void { const waiters = this.#waiters; this.#waiters = []; for (const w of waiters) w(up); }
 }
 
 /** Serializes token checks on 401/403 refusals and retries with backoff while refused until Studio is let in. */
@@ -131,18 +104,12 @@ export class Access extends ProbeLoop implements AccessWatch {
   get checks(): number { return this.#checks; }
 
   reset(check: Check | null, onBack?: () => void): void {
-    this.#checks++;
-    this.#check = check;
-    this.#out = this.#again = false;
-    this.resetLoop(onBack);
-    this.#refusal.set(null);
+    this.#checks++; this.#check = check; this.#out = this.#again = false; this.resetLoop(onBack); this.#refusal.set(null);
   }
 
   recheck(force = false): void {
     if (!this.#check || (!force && this.#refusal.peek() === null)) return;
-    this.cancelProbe();
-    this.attempt = 0;
-    void this.#run();
+    this.cancelProbe(); this.attempt = 0; void this.#run();
   }
 
   refused(seen: number): void {
@@ -154,10 +121,8 @@ export class Access extends ProbeLoop implements AccessWatch {
   async #run(): Promise<void> {
     const check = this.#check;
     if (!check) return;
-    const mine = ++this.#checks;
-    const [ctrl, sig] = this.startProbe();
-    this.#out = true;
-    this.#again = false;
+    const mine = ++this.#checks, [ctrl, sig] = this.startProbe();
+    this.#out = true; this.#again = false;
     const answer = await check(sig).catch(() => null);
     this.endProbe(ctrl);
     if (mine !== this.#checks) return;

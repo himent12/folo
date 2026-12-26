@@ -15,9 +15,9 @@ interface AnnotatedLayer { boxes: readonly ViewBox[]; truth?: readonly ViewBox[]
 interface ExportBase { source: Source; src: string | null; width: number; height: number; filenameBase: string }
 interface ExportComparePngOptions extends ExportBase { view: CompareViewMode; splitPct: number; layerA: AnnotatedLayer; layerB: AnnotatedLayer }
 
-const EXPORT_KEY = 'playground-export';
+export const EXPORT_KEY = 'playground-export';
 const canvasFont = (weight: number, sizePx: number) => `${weight} ${Math.max(12, Math.round(sizePx))}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 export const exportFilename = (base: string, ext: 'png' | 'json'): string => {
   const jsonName = safeFilename(base, 'json');

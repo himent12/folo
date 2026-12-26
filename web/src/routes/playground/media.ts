@@ -115,18 +115,17 @@ export function createFpsTracker(windowSize = 10) {
 let captureCanvas: HTMLCanvasElement | null = null;
 export function resetCaptureCanvas(): void { if (captureCanvas) { captureCanvas.width = captureCanvas.height = 0; captureCanvas = null; } }
 
-export async function captureVideoFrame(video: HTMLVideoElement, opts: { mime?: 'image/jpeg' | 'image/png'; quality?: number } = {}): Promise<{ blob: Blob; width: number; height: number }> {
+export function captureVideoFrame(video: HTMLVideoElement, opts: { mime?: 'image/jpeg' | 'image/png'; quality?: number } = {}): Promise<{ blob: Blob; width: number; height: number }> {
   const { videoWidth: width, videoHeight: height } = video;
-  if (!width || !height || video.readyState < 2) throw new Error('Video frame is not ready yet.');
+  if (!width || !height || video.readyState < 2) return Promise.reject(new Error('Video frame is not ready yet.'));
   captureCanvas ??= document.createElement('canvas');
   if (captureCanvas.width !== width || captureCanvas.height !== height) { captureCanvas.width = width; captureCanvas.height = height; }
   const ctx = captureCanvas.getContext('2d');
-  if (!ctx) throw new Error('2D canvas is unavailable in this browser.');
+  if (!ctx) return Promise.reject(new Error('2D canvas is unavailable in this browser.'));
   ctx.drawImage(video, 0, 0, width, height);
-  const blob = await new Promise<Blob>((resolve, reject) =>
-    captureCanvas!.toBlob((b) => (b ? resolve(b) : reject(new Error('Could not encode video frame.'))), opts.mime ?? 'image/jpeg', opts.quality ?? 0.92),
+  return new Promise((resolve, reject) =>
+    captureCanvas!.toBlob((b) => (b ? resolve({ blob: b, width, height }) : reject(new Error('Could not encode video frame.'))), opts.mime ?? 'image/jpeg', opts.quality ?? 0.92),
   );
-  return { blob, width, height };
 }
 
 // --- Zero-dependency container header probe for local video frame duration (WebM/Matroska & MP4/MOV) ---
@@ -157,9 +156,7 @@ function readUintBe(buf: Uint8Array, pos: number, len: number): number {
 
 function readEbmlId(buf: Uint8Array, pos: number, end: number): { id: number; next: number } | null {
   if (pos >= end) return null;
-  for (let len = 1, mask = 0x80; mask >= 0x10; len++, mask >>= 1) {
-    if (buf[pos]! & mask) return pos + len <= end ? { id: readUintBe(buf, pos, len), next: pos + len } : null;
-  }
+  for (let len = 1, mask = 0x80; mask >= 0x10; len++, mask >>= 1) if (buf[pos]! & mask) return pos + len <= end ? { id: readUintBe(buf, pos, len), next: pos + len } : null;
   return null;
 }
 
@@ -249,7 +246,6 @@ export function parseWebmFrameStep(buf: Uint8Array): number | null {
 
 const readU32 = (buf: Uint8Array, pos: number) => ((buf[pos]! << 24) | (buf[pos + 1]! << 16) | (buf[pos + 2]! << 8) | buf[pos + 3]!) >>> 0;
 const readFourCC = (buf: Uint8Array, pos: number) => String.fromCharCode(buf[pos]!, buf[pos + 1]!, buf[pos + 2]!, buf[pos + 3]!);
-
 interface BoxHeader { type: string; headerLen: number; size: number; bodyStart: number; end: number }
 
 function readBox(buf: Uint8Array, pos: number, limit: number, maxSize = limit - pos): BoxHeader | null {
@@ -262,11 +258,7 @@ function readBox(buf: Uint8Array, pos: number, limit: number, maxSize = limit - 
 }
 
 function walkBoxes(buf: Uint8Array, start: number, end: number, fn: (box: BoxHeader) => boolean | void): void {
-  for (let pos = start; pos < end;) {
-    const box = readBox(buf, pos, end);
-    if (!box || box.end <= pos || fn(box) === false) break;
-    pos = box.end;
-  }
+  for (let pos = start; pos < end;) { const box = readBox(buf, pos, end); if (!box || box.end <= pos || fn(box) === false) break; pos = box.end; }
 }
 
 function parseSttsDelta(buf: Uint8Array, start: number, end: number): number | null {
@@ -299,11 +291,9 @@ function parseMoovFrameStep(buf: Uint8Array, start: number, end: number): number
           const ver = buf[mb.bodyStart]!;
           if (ver === 0) timescale = readU32(buf, mb.bodyStart + 12);
           else if (ver === 1 && mb.bodyStart + 24 <= mb.end) timescale = readU32(buf, mb.bodyStart + 20);
-        } else if (mb.type === 'minf') {
-          walkBoxes(buf, mb.bodyStart, mb.end, (stbl) => {
-            if (stbl.type === 'stbl') walkBoxes(buf, stbl.bodyStart, stbl.end, (sb) => { if (sb.type === 'stts') sampleDelta = parseSttsDelta(buf, sb.bodyStart, sb.end); });
-          });
-        }
+        } else if (mb.type === 'minf') walkBoxes(buf, mb.bodyStart, mb.end, (stbl) => {
+          if (stbl.type === 'stbl') walkBoxes(buf, stbl.bodyStart, stbl.end, (sb) => { if (sb.type === 'stts') sampleDelta = parseSttsDelta(buf, sb.bodyStart, sb.end); });
+        });
       });
       if (isVideo && timescale > 0 && sampleDelta !== null && isValidFrameStep(sampleDelta / timescale)) { found = sampleDelta / timescale; return false; }
     });
@@ -314,9 +304,7 @@ function parseMoovFrameStep(buf: Uint8Array, start: number, end: number): number
 
 export function parseMp4FrameStep(buf: Uint8Array): number | null {
   let found: number | null = null;
-  walkBoxes(buf, 0, buf.length, (box) => {
-    if (box.type === 'moov') { const step = parseMoovFrameStep(buf, box.bodyStart, box.end); if (step !== null) { found = step; return false; } }
-  });
+  walkBoxes(buf, 0, buf.length, (box) => { if (box.type === 'moov') { const step = parseMoovFrameStep(buf, box.bodyStart, box.end); if (step !== null) { found = step; return false; } } });
   return found;
 }
 
@@ -329,8 +317,7 @@ export async function probeVideoFrameStep(file: Blob): Promise<number | null> {
     const fromHead = parseMp4FrameStep(head);
     if (fromHead !== null || file.size <= head.length) return fromHead;
     for (let i = 0, offset = 0; i < MAX_TOP_BOXES && offset + 8 <= file.size; i++) {
-      const hdr = new Uint8Array(await file.slice(offset, Math.min(file.size, offset + 16)).arrayBuffer());
-      const box = readBox(hdr, 0, hdr.length, file.size - offset);
+      const hdr = new Uint8Array(await file.slice(offset, Math.min(file.size, offset + 16)).arrayBuffer()), box = readBox(hdr, 0, hdr.length, file.size - offset);
       if (!box) break;
       if (box.type === 'moov') {
         const moovBody = new Uint8Array(await file.slice(offset + box.headerLen, offset + box.headerLen + Math.min(box.size - box.headerLen, MAX_MOOV_BYTES)).arrayBuffer());
@@ -378,7 +365,6 @@ export function useMediaSession(input: UseMediaSessionInput) {
 
   const clearLiveTimer = () => { if (liveTimer !== null) { clearTimeout(liveTimer); liveTimer = null; } };
   const clearFps = () => { tracker.reset(); fps.set(0); latencyMs.set(0); };
-
   const isCurrentWebcam = (seq: number) => alive && seq === camSeq && mode.peek() === 'webcam';
   const resetVideoTrackState = () => { lastEmittedVideoTime = null; videoFrameCount = 0; lastFrameMeta.set(null); input.onTrackReset?.(); };
   const cancelFrameObserver = () => { if (rVfcId !== null) { (videoEl.peek() as VideoWithFrameCallback | undefined)?.cancelVideoFrameCallback?.(rVfcId); rVfcId = null; } };
@@ -411,26 +397,12 @@ export function useMediaSession(input: UseMediaSessionInput) {
   }
 
   const scrubThrottle = createFrameThrottle({ minIntervalMs: SCRUB_THROTTLE_MS, onTrigger: () => void captureAndEmit(false) });
-
   const sameTime = (a: number | undefined, b: number | null) => a !== undefined && b !== null && Math.abs(a - b) <= 0.0005;
   const atCapturedFrame = () => sameTime(videoEl.peek()?.currentTime, lastEmittedVideoTime);
   // A superseded encoder cannot be aborted. Only the current capture may release its throttle.
-  function cancelCapture() {
-    captureSeq++; waitingForInference = false; awaitingCapture.set(false);
-    scrubThrottle.cancel(); clearLiveTimer();
-  }
-
-  function beginSeek() {
-    cancelCapture();
-    input.onFrameObsolete?.();
-    seeking.set(true); awaitingCapture.set(true);
-    if (!autoDetect.peek()) frameSynced.set(false);
-  }
-
-  function discardStaleVideoFrame() {
-    awaitingCapture.set(false);
-    if (!atCapturedFrame()) frameSynced.set(false);
-  }
+  const cancelCapture = () => { captureSeq++; waitingForInference = false; awaitingCapture.set(false); scrubThrottle.cancel(); clearLiveTimer(); };
+  const beginSeek = () => { cancelCapture(); input.onFrameObsolete?.(); seeking.set(true); awaitingCapture.set(true); if (!autoDetect.peek()) frameSynced.set(false); };
+  const discardStaleVideoFrame = () => { awaitingCapture.set(false); if (!atCapturedFrame()) frameSynced.set(false); };
 
   async function captureAndEmit(live: boolean): Promise<boolean> {
     const el = videoEl.peek(), m = mode.peek();
@@ -442,14 +414,9 @@ export function useMediaSession(input: UseMediaSessionInput) {
       const frame = await captureVideoFrame(el, { mime: 'image/jpeg', quality: live ? 0.88 : 0.94 });
       if (!alive || seq !== captureSeq || mode.peek() !== m) return false;
       if (m === 'video') {
-        if (el.paused && !sameTime(capturedTime, el.currentTime)) {
-          cancelCapture(); discardStaleVideoFrame(); return false;
-        }
+        if (el.paused && !sameTime(capturedTime, el.currentTime)) { cancelCapture(); discardStaleVideoFrame(); return false; }
         videoDims.set({ width: frame.width, height: frame.height }); videoErr.set(null); frameSynced.set(true);
-        if (!sameTime(capturedTime, lastEmittedVideoTime)) {
-          lastEmittedVideoTime = capturedTime; frameSeq.set((n) => n + 1);
-          lastFrameMeta.set({ frame: ++videoFrameCount, timestampMs: Math.max(0, Math.round(capturedTime * 1000)) });
-        }
+        if (!sameTime(capturedTime, lastEmittedVideoTime)) { lastEmittedVideoTime = capturedTime; frameSeq.set((n) => n + 1); lastFrameMeta.set({ frame: ++videoFrameCount, timestampMs: Math.max(0, Math.round(capturedTime * 1000)) }); }
       } else {
         camDims.set({ width: frame.width, height: frame.height }); frameSeq.set((n) => n + 1);
         lastFrameMeta.set({ frame: ++camFrameCount, timestampMs: camStartMs > 0 ? Math.max(0, Math.round(capturedPerfMs - camStartMs)) : 0 });
@@ -486,18 +453,12 @@ export function useMediaSession(input: UseMediaSessionInput) {
       scrubThrottle.cancel(); clearLiveTimer(); clearFps();
       const m = mode.peek();
       if (m === 'webcam' && camActive.peek() && !camPaused.peek()) { camPaused.set(true); videoEl.peek()?.pause(); }
-      else if (m === 'video') {
-        if (playing.peek()) { playing.set(false); videoEl.peek()?.pause(); }
-        discardStaleVideoFrame();
-      }
+      else if (m === 'video') { if (playing.peek()) { playing.set(false); videoEl.peek()?.pause(); } discardStaleVideoFrame(); }
       return;
     }
     scrubThrottle.endFlight();
     if (isLiveNow()) {
-      if (input.hasValidResult()) {
-        const snap = tracker.record(input.lastLatencyMs() ?? Math.max(0, performance.now() - frameSentAt));
-        fps.set(snap.fps); latencyMs.set(snap.latencyMs);
-      }
+      if (input.hasValidResult()) { const snap = tracker.record(input.lastLatencyMs() ?? Math.max(0, performance.now() - frameSentAt)); fps.set(snap.fps); latencyMs.set(snap.latencyMs); }
       scheduleNextLiveTick();
     }
   }
@@ -508,21 +469,15 @@ export function useMediaSession(input: UseMediaSessionInput) {
   // A replacement model or compute target can unblock an auto-paused preview.
   // Observe only the blocked state so capture completion and failures cannot rearm themselves.
   effect(() => {
-    if (inferenceBlocked.get()) return;
-    if (mode.peek() === 'video' && autoDetect.peek() && !playing.peek() && videoReady.peek()
-      && !seeking.peek() && !awaitingCapture.peek() && !frameSynced.peek() && !videoErr.peek()) {
+    if (!inferenceBlocked.get() && mode.peek() === 'video' && autoDetect.peek() && !playing.peek() && videoReady.peek() && !seeking.peek() && !awaitingCapture.peek() && !frameSynced.peek() && !videoErr.peek())
       untrack(() => scrubThrottle.schedule(true));
-    }
   });
   effect(() => {
     const auto = autoDetect.get();
     if (mode.peek() !== 'video') return;
     untrack(() => {
-      if (!auto) {
-        const moving = playing.peek() || awaitingCapture.peek();
-        cancelCapture(); clearFps();
-        if (moving) { input.onFrameObsolete?.(); frameSynced.set(false); }
-      } else if (playing.peek()) { tracker.reset(); scheduleNextLiveTick(); }
+      if (!auto) { const moving = playing.peek() || awaitingCapture.peek(); cancelCapture(); clearFps(); if (moving) { input.onFrameObsolete?.(); frameSynced.set(false); } }
+      else if (playing.peek()) { tracker.reset(); scheduleNextLiveTick(); }
       else if (videoReady.peek() && !seeking.peek() && !frameSynced.peek()) scrubThrottle.schedule(true);
     });
   });
@@ -537,8 +492,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
 
   function clearVideoState() {
     videoSeq++; cancelFrameObserver();
-    containerStepKnown = initialVideoCaptured = false;
-    lastFrameMediaTime = lastEmittedVideoTime = null; lastPresentedFrames = -1; rVfcDeltas = [];
+    containerStepKnown = initialVideoCaptured = false; lastFrameMediaTime = lastEmittedVideoTime = null; lastPresentedFrames = -1; rVfcDeltas = [];
     const el = videoEl.peek(), old = videoUrl.peek();
     if (el && mode.peek() === 'video') { el.pause(); el.removeAttribute('src'); el.load(); }
     if (old) URL.revokeObjectURL(old);
@@ -557,8 +511,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
     resetSession('video');
     const seq = ++videoSeq; videoFileState.set(file); videoName.set(file.name); videoUrl.set(URL.createObjectURL(file));
     void probeVideoFrameStep(file).then((step) => {
-      if (!alive || seq !== videoSeq || mode.peek() !== 'video' || step === null || !isValidFrameStep(step)) return;
-      containerStepKnown = true; cancelFrameObserver(); frameStep.set(step);
+      if (alive && seq === videoSeq && mode.peek() === 'video' && step !== null && isValidFrameStep(step)) { containerStepKnown = true; cancelFrameObserver(); frameStep.set(step); }
     });
   }
 
@@ -602,14 +555,11 @@ export function useMediaSession(input: UseMediaSessionInput) {
   function seekTo(sec: number, immediate = false, preserveTracks = false) {
     if (mode.peek() !== 'video') return;
     lastFrameMediaTime = null; lastPresentedFrames = -1;
-    const clamped = clampMediaTime(sec, duration.peek()); currentTime.set(clamped);
-    const el = videoEl.peek();
+    const clamped = clampMediaTime(sec, duration.peek()), el = videoEl.peek();
+    currentTime.set(clamped);
     if (!el || !Number.isFinite(clamped)) return;
-    if (Math.abs(el.currentTime - clamped) > 0.001) {
-      beginSeek(); pendingForwardStep = preserveTracks;
-      if (!preserveTracks) resetVideoTrackState();
-      el.currentTime = clamped;
-    } else if (autoDetect.peek()) scrubThrottle.schedule(immediate);
+    if (Math.abs(el.currentTime - clamped) > 0.001) { beginSeek(); pendingForwardStep = preserveTracks; if (!preserveTracks) resetVideoTrackState(); el.currentTime = clamped; }
+    else if (autoDetect.peek()) scrubThrottle.schedule(immediate);
   }
 
   function stepFrame(delta: -1 | 1) {
@@ -623,11 +573,8 @@ export function useMediaSession(input: UseMediaSessionInput) {
     if (mode.peek() !== 'video' || !videoReady.peek()) return;
     const el = videoEl.peek(); if (!el) return;
     if (!el.paused) return el.pause();
-    if (duration.peek() > 0 && el.currentTime >= duration.peek() - 0.01) {
-      cancelCapture(); pendingForwardStep = false; resetVideoTrackState(); awaitingCapture.set(true); el.currentTime = 0; currentTime.set(0);
-    }
-    clearFps();
-    void el.play().catch(() => {});
+    if (duration.peek() > 0 && el.currentTime >= duration.peek() - 0.01) { cancelCapture(); pendingForwardStep = false; resetVideoTrackState(); awaitingCapture.set(true); el.currentTime = 0; currentTime.set(0); }
+    clearFps(); void el.play().catch(() => {});
   }
 
   const syncDims = (v: HTMLVideoElement, target: typeof videoDims) => { if (v.videoWidth > 0 && v.videoHeight > 0) target.set({ width: v.videoWidth, height: v.videoHeight }); };
@@ -642,9 +589,8 @@ export function useMediaSession(input: UseMediaSessionInput) {
     if (seeking.peek()) return; // The seek already invalidated the capture. Wait for its decoded frame.
     cancelCapture();
     if (!atCapturedFrame()) input.onFrameObsolete?.();
-    if (videoReady.peek() && autoDetect.peek() && !untrack(() => input.isInferenceBlocked())) {
-      scrubThrottle.schedule(true);
-    } else discardStaleVideoFrame();
+    if (videoReady.peek() && autoDetect.peek() && !untrack(() => input.isInferenceBlocked())) scrubThrottle.schedule(true);
+    else discardStaleVideoFrame();
   };
 
   type VidEv = Event & { currentTarget: HTMLVideoElement };
@@ -658,9 +604,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
       const wasForward = pendingForwardStep; pendingForwardStep = false;
       if (!wasForward) resetVideoTrackState();
       seeking.set(false); currentTime.set(v.currentTime); videoReady.set(v.videoWidth > 0 && v.readyState >= 2); previewTick.set((t) => t + 1);
-      if (!autoDetect.peek()) { frameSynced.set(false); awaitingCapture.set(false); }
-      else if (!playing.peek()) scrubThrottle.schedule(false);
-      else scheduleNextLiveTick();
+      if (!autoDetect.peek()) { frameSynced.set(false); awaitingCapture.set(false); } else if (!playing.peek()) scrubThrottle.schedule(false); else scheduleNextLiveTick();
     },
     ontimeupdate: ({ currentTarget: v }: VidEv) => { if (mode.peek() === 'video') currentTime.set(v.currentTime); },
     onplay: ({ currentTarget: v }: VidEv) => {
@@ -684,11 +628,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
     videoErr, autoDetect, videoDims, frameSynced, previewTick, camActive, camStarting, camPaused, camErr, camDims,
     canCamera, liveStreaming, fps, latencyMs, sessionSeq, frameSeq, lastFrameMeta, videoEvents,
     loadVideo, startWebcam, stopWebcam: () => stopAll(true), stopAll, toggleCamPause, seekTo, stepFrame, togglePlay,
-    detectCurrentFrame: () => {
-      if (mode.peek() === 'none' || seeking.peek()) return Promise.resolve(false);
-      cancelCapture();
-      return captureAndEmit(false);
-    },
+    detectCurrentFrame: () => (mode.peek() === 'none' || seeking.peek() ? Promise.resolve(false) : (cancelCapture(), captureAndEmit(false))),
   };
 }
 export type MediaSession = ReturnType<typeof useMediaSession>;

@@ -92,14 +92,13 @@ export function presetCacheKey(preset: InferencePreset | null | undefined, iouOv
 }
 
 // Fast single-pass and legacy targets keep loose candidates for immediate slider filtering.
-export function presetPlan(on: RunOn, inf: InferenceConfig, serverPresets: boolean, engine: BrowserEngine, override?: () => number | null) {
+export function presetPlan(on: RunOn, inf: InferenceConfig, serverPresets: boolean | (() => boolean) | undefined, engine: BrowserEngine, override?: () => number | null) {
   // Detector loading discovers support during the first prediction. BrowserEngine downgrades
   // that request itself, so observing capability changes here would restart the download.
-  const supported = on === 'server' || hub.api.mock ? serverPresets : untrack(() => engine.capabilities.profile !== false);
+  const sp = typeof serverPresets === 'function' ? serverPresets() : serverPresets !== false;
+  const supported = on === 'server' || hub.api.mock ? sp : untrack(() => engine.capabilities.profile !== false);
   const preset = supported ? normalizeInferencePreset(inf.preset) : undefined;
-  const enhanced = inf.mode !== 'standard';
-  const engineNms = supported && (preset !== 'fast' || enhanced);
-  const iouOv = engineNms ? override?.() ?? null : null;
+  const enhanced = inf.mode !== 'standard', engineNms = supported && (preset !== 'fast' || enhanced), iouOv = engineNms ? override?.() ?? null : null;
   return { preset, engineNms, iouOv, pKey: presetCacheKey(preset ?? 'fast', iouOv, enhanced) };
 }
 
@@ -379,8 +378,7 @@ export function useSinglePredict(o: SinglePredictInput): () => boolean {
   effect(() => {
     const id = o.modelId(), s = o.source.get(), on = o.runOn.get(), file = activeFile.get();
     const inf = o.inference ? o.inference() : DEFAULT_INFERENCE_CONFIG, infKey = inferenceConfigKey(inf);
-    const serverPresets = o.serverPresets ? o.serverPresets() : true;
-    const isO2o = o.o2o ? o.o2o() : false;
+    const serverPresets = o.serverPresets ? o.serverPresets() : true, isO2o = o.o2o ? o.o2o() : false;
     const { iouOv, pKey } = presetPlan(on, inf, serverPresets, o.engine, () => (isO2o ? null : (o.iouOverride?.() ?? null)));
     const prec: BrowserPrecision = on !== 'server' && o.precision ? o.precision() : 'auto';
     const retry = o.retryTick.get(), explicitRetry = retry !== lastRetry;
