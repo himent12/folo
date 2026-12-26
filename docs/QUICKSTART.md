@@ -239,6 +239,9 @@ folo serve                      # http://127.0.0.1:7878
 - **Server folders.** In Studio or Desktop, enter the path as the server sees it. Desktop’s **Browse**
   fills in a folder on this computer. Choose **Auto** (which detects YOLO, COCO, and Pascal VOC folders), **YOLO**, or
   **COCO**, and optionally give the dataset a name. A rejected path stays in the form so you can correct it.
+- **Share an image in Studio.** Open a dataset image and copy the address from your browser. The link keeps
+  the split and class filters. If Studio can't load the image list, choose **Retry** in the inspector to look
+  for the same image again. If the search finishes without a match, Studio returns to the filtered grid.
 - **Track training in Studio.** If a run list refresh fails or takes more than twelve seconds, the sidebar
   shows **Last known** and retries automatically. Training can continue in the meantime. If the run's
   live stream is still updating, the sidebar keeps showing its progress.

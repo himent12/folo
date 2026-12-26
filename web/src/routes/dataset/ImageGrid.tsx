@@ -97,14 +97,15 @@ export class ImagePager {
     return gen === this.#gen ? loaded?.[i % PAGE] : undefined;
   }
 
-  /** Finds an image id in this filter: cached index, numeric id guess, page 0, then scan. Returns -1 if absent. */
-  async find(id: string): Promise<number> {
+  /** Finds an image in this filter. Returns -1 if absent or cancelled, rejects on a failed lookup. */
+  async find(id: string, signal?: AbortSignal): Promise<number> {
+    const stopped = () => this.#disposed || signal?.aborted;
     const freshHit = () => { const h = this.#index.get(id); return h !== undefined && this.#fresh(Math.floor(h / PAGE)) ? h : -1; };
-    if (this.#disposed) return -1;
+    if (stopped()) return -1;
     const hit = this.#index.get(id);
     if (hit !== undefined) {
       if (!this.#fresh(Math.floor(hit / PAGE))) await this.#load(Math.floor(hit / PAGE));
-      if (this.#disposed) return -1;
+      if (stopped()) return -1;
       const now = freshHit();
       if (now >= 0) return now;
     }
@@ -113,7 +114,7 @@ export class ImagePager {
       const guess = Number(n[1]) - this.splitStart;
       if (guess >= 0) {
         await this.at(guess).catch(() => undefined);
-        if (this.#disposed) return -1;
+        if (stopped()) return -1;
         const g = freshHit();
         if (g >= 0) return g;
       }
@@ -121,23 +122,26 @@ export class ImagePager {
     if (this.total === null) {
       const initGen = this.#gen;
       await this.#load(0);
-      if (this.#disposed) return -1;
-      if (initGen !== this.#gen) return this.find(id);
+      if (stopped()) return -1;
+      if (initGen !== this.#gen) return this.find(id, signal);
+      // A failed grid read leaves the count unknown. Only a successful read can prove absence.
+      if (this.total === null) throw this.error;
       const hit0 = freshHit();
       if (hit0 >= 0) return hit0;
     }
-    const total = this.total ?? 0;
+    // The grid shares page loads. Only the scan belongs to this lookup.
+    const scan = signal ? AbortSignal.any([this.#ctrl.signal, signal]) : this.#ctrl.signal;
+    const total = this.total;
     for (let off = 0; off < total; off += SCAN) {
-      if (this.#disposed) return -1;
       const pages = Array.from({ length: SCAN / PAGE }, (_, k) => off / PAGE + k).filter((p) => p * PAGE < total);
       if (pages.every((p) => this.#fresh(p))) continue;
       const gen = this.#gen;
-      const res = await hub.api.datasetImages(this.datasetId, this.#query(off, SCAN), this.#ctrl.signal).catch((e: unknown) => {
-        if (this.#disposed || gen !== this.#gen) return undefined;
+      const res = await hub.api.datasetImages(this.datasetId, this.#query(off, SCAN), scan).catch((e: unknown) => {
+        if (stopped() || gen !== this.#gen) return undefined;
         throw e;
       });
-      if (this.#disposed) return -1;
-      if (!res || gen !== this.#gen) return this.find(id);
+      if (stopped()) return -1;
+      if (!res || gen !== this.#gen) return this.find(id, signal);
       const sliceOf = (p: number) => res.images.slice((p - off / PAGE) * PAGE, (p - off / PAGE + 1) * PAGE);
       const found = res.images.findIndex((im) => im.id === id);
       if (found >= 0) { const idx = off + found; this.#store(Math.floor(idx / PAGE), sliceOf(Math.floor(idx / PAGE)), res.total); return idx; }
