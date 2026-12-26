@@ -37,7 +37,7 @@ export { sleep } from './util';
 
 export type Scenario =
   | 'normal' | 'empty' | 'error' | 'loading' | 'oom' | 'gpu-unplugged' | 'short-run'
-  | 'tensor-cores-off' | 'no-tensor-cores' | 'finishing' | 'train-split' | 'no-throughput'
+  | 'tensor-cores-off' | 'no-tensor-cores' | 'finishing' | 'train-split' | 'long-dataset-name' | 'no-throughput'
   | 'amp-refused' | 'stale' | 'stale-lists' | 'no-wasm' | 'no-labeling' | 'all-agents'
   | 'no-bench' | 'bench-agent-fails' | 'bench-loop-gen0' | 'bench-failed-only'
   | 'no-world' | 'no-rl'
@@ -322,8 +322,10 @@ export class MockServer {
       worldModels: () => world.models(Date.now()),
       agents: () => mockAgents(true),
     }, scenario === 'empty', latency === 0);
+    const datasets = scenario === 'empty' ? [] : specs.map((d) => scenario === 'long-dataset-name' && d.id === 'ds_fasteners'
+      ? { ...d, name: 'assembly_line_04_fasteners_production_inspection_validation_2026_12_26' } : d);
     this.state = {
-      t0, runs, datasets: scenario === 'empty' ? [] : [...specs], nextId: 1,
+      t0, runs, datasets, nextId: 1,
       queue: runs.filter((p) => p.startedAt === null && !p.terminal).sort((a, b) => a.createdAt - b.createdAt).map((p) => p.id),
       throughput: new MockThroughput(t0), created: new Set(), label, bench,
       world, rl, cloudOn,

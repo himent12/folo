@@ -387,11 +387,11 @@ css`
     .bench summary { flex-wrap: wrap; row-gap: 0; }
     .rows { display: block; }
     .ds-pick { display: flex; }
-    .m-group { display: flex; align-items: center; gap: var(--space-2); height: 32px; padding: 0 var(--space-4); background: var(--bg-raised); border-bottom: 1px solid var(--line-subtle); font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-secondary); }
+    .m-group { display: flex; align-items: center; gap: var(--space-2); min-height: 32px; padding: var(--space-1) var(--space-4); background: var(--bg-raised); border-bottom: 1px solid var(--line-subtle); font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-secondary); }
     section + section .m-group { border-top: 1px solid var(--line-subtle); }
     section:first-child .m-group { border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
     .m-group .faint { font-weight: var(--weight-regular); }
-    .g-head { min-width: 0; }
+    .g-head { min-width: 0; overflow-wrap: anywhere; }
     .g-head .faint { margin-left: var(--space-2); }
     li + li { border-top: 1px solid var(--line-subtle); }
     li a, .row-sk { display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
@@ -404,6 +404,6 @@ css`
     .m-side, .m-side .map { display: grid; justify-items: end; }
     .m-side { flex-shrink: 0; }
     .m-side .best { margin-right: 0; line-height: var(--type-sm-line); }
-    .m-col { margin-left: auto; font-weight: var(--weight-regular); color: var(--text-tertiary); }
+    .m-col { white-space: nowrap; margin-left: auto; font-weight: var(--weight-regular); color: var(--text-tertiary); }
   }
 `;
