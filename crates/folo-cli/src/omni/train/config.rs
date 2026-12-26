@@ -18,6 +18,7 @@ use folo_omni::{
 use crate::bench::not_found_err;
 use crate::cli::{OmniClsLossArg, OmniTrainArgs, bounds};
 use crate::output::CliError;
+use crate::world::train::TrainFlags;
 use crate::world::{
     check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
     invalid_config, parse_size,
@@ -173,64 +174,35 @@ pub(super) fn is_sota_v2_objective(obj: &OmniObjectiveConfig) -> bool {
 }
 
 fn apply_objective_overrides(args: &OmniTrainArgs, obj: &mut OmniObjectiveConfig) {
-    if let Some(w) = args.subcell_weight {
-        obj.subcell_weight = w;
-    }
-    if let Some(px) = args.stal_min_px {
-        obj.loss_cfg.tal.stal_min_px = px;
-    }
-    if let Some(px) = args.min_box_size {
-        obj.loss_cfg.tal.min_box_size = px;
+    let loss = &mut obj.loss_cfg;
+    for (target, value) in [
+        (&mut obj.subcell_weight, args.subcell_weight),
+        (&mut loss.tal.stal_min_px, args.stal_min_px),
+        (&mut loss.tal.min_box_size, args.min_box_size),
+        (&mut loss.mal_gamma, args.mal_gamma),
+        (&mut loss.vfl_alpha, args.vfl_alpha),
+        (&mut loss.vfl_gamma, args.vfl_gamma),
+        (&mut loss.qfl_beta, args.qfl_beta),
+        (&mut loss.nwd_weight, args.box_nwd_weight),
+        (&mut loss.tal.nwd_weight, args.tal_nwd_weight),
+        (&mut obj.iou_loss_weight, args.iou_loss_weight),
+        (&mut obj.motion_flow_weight, args.motion_flow_weight),
+        (&mut obj.laplacian_flow_weight, args.laplacian_flow_weight),
+        (&mut obj.flow_straightness_weight, args.flow_straightness_weight),
+        (&mut obj.prior_grad_scale, args.prior_grad_scale),
+        (&mut obj.small_entity_knockout_prob, args.small_entity_knockout_prob),
+        (&mut obj.jepa_cosine_weight, args.jepa_cosine_weight),
+        (&mut obj.context_corrupt_prob, args.context_corrupt_prob),
+    ] {
+        if let Some(v) = value {
+            *target = v;
+        }
     }
     if let Some(cls) = args.cls_loss {
-        obj.loss_cfg.cls_loss = cls.to_cls_loss_kind();
+        loss.cls_loss = cls.to_cls_loss_kind();
     }
-    if let Some(g) = args.mal_gamma {
-        obj.loss_cfg.mal_gamma = g;
-    }
-    if let Some(a) = args.vfl_alpha {
-        obj.loss_cfg.vfl_alpha = a;
-    }
-    if let Some(g) = args.vfl_gamma {
-        obj.loss_cfg.vfl_gamma = g;
-    }
-    if let Some(b) = args.qfl_beta {
-        obj.loss_cfg.qfl_beta = b;
-    }
-    if let Some(w) = args.box_nwd_weight {
-        obj.loss_cfg.nwd_weight = w;
-    }
-    if let Some(w) = args.tal_nwd_weight {
-        obj.loss_cfg.tal.nwd_weight = w;
-    }
-    if let Some(w) = args.iou_loss_weight {
-        obj.iou_loss_weight = w;
-    }
-    if let Some(w) = args.motion_flow_weight {
-        obj.motion_flow_weight = w;
-    }
-    if let Some(w) = args.laplacian_flow_weight {
-        obj.laplacian_flow_weight = w;
-    }
-    if let Some(w) = args.flow_straightness_weight {
-        obj.flow_straightness_weight = w;
-    }
-    if let Some(s) = args.prior_grad_scale {
-        obj.prior_grad_scale = s;
-    }
-    if let Some(p) = args.small_entity_knockout_prob {
-        obj.small_entity_knockout_prob = p;
-    }
-    if let Some(w) = args.jepa_cosine_weight {
-        obj.jepa_cosine_weight = w;
-    }
-    if args.jepa_use_ema_target {
-        obj.jepa_use_ema_target = true;
-    } else if args.no_jepa_use_ema_target {
-        obj.jepa_use_ema_target = false;
-    }
-    if let Some(p) = args.context_corrupt_prob {
-        obj.context_corrupt_prob = p;
+    if args.jepa_use_ema_target || args.no_jepa_use_ema_target {
+        obj.jepa_use_ema_target = args.jepa_use_ema_target;
     }
 }
 
@@ -239,41 +211,80 @@ pub(super) fn build_fresh_train_config(
     mode: OmniTrainMode,
     device: Device,
 ) -> OmniTrainConfig {
-    let epochs = args.epochs.unwrap_or(if args.steps.is_some() { 1 } else { DEFAULT_EPOCHS });
-    let val_every = if args.no_val || args.steps.is_some() { 0 } else { args.val_every };
-    let mut objective = if args.sota_v2 {
-        OmniObjectiveConfig::sota_v2()
-    } else if args.sota {
-        OmniObjectiveConfig::sota()
-    } else {
-        OmniObjectiveConfig::default()
-    };
-    apply_objective_overrides(args, &mut objective);
-    let aux_vision_every =
-        if args.aux_vision.is_some() { args.aux_vision_every.unwrap_or(DEFAULT_AUX_VISION_EVERY) } else { 0 };
-    let aux_vision_weight = args.aux_vision_weight.unwrap_or(1.0);
-
-    OmniTrainConfig {
+    let mut cfg = OmniTrainConfig {
         mode,
-        epochs,
-        batch_size: args.batch,
-        lr0: args.lr,
+        epochs: if args.steps.is_some() { 1 } else { DEFAULT_EPOCHS },
         encoder_lr_scale: args.encoder_lr_scale,
         dynamics_lr_scale: args.dynamics_lr_scale,
         freeze_encoder_epochs: args.freeze_encoder_epochs,
-        use_ema: !args.no_ema,
-        amp: args.amp,
-        val_every,
-        seed: args.seed,
         rare_class_oversample: args.rare_class_oversample,
-        aux_vision_every,
-        aux_vision_weight,
-        adaptive_task_balance: args.adaptive_task_balance,
+        aux_vision_every: if args.aux_vision.is_some() {
+            args.aux_vision_every.unwrap_or(DEFAULT_AUX_VISION_EVERY)
+        } else {
+            0
+        },
+        aux_vision_weight: args.aux_vision_weight.unwrap_or(1.0),
         best_metric: args.best_metric.to_omni_best_metric(),
-        objective,
         device,
         ..OmniTrainConfig::default()
+    };
+    apply_training_flags(args, &mut cfg, TrainFlags::All);
+    if args.steps.is_some() {
+        cfg.val_every = 0;
     }
+    cfg
+}
+
+fn apply_training_flags(args: &OmniTrainArgs, cfg: &mut OmniTrainConfig, flags: TrainFlags<'_>) {
+    if args.sota_v2 {
+        cfg.objective = OmniObjectiveConfig::sota_v2();
+    } else if args.sota {
+        cfg.objective = OmniObjectiveConfig::sota();
+    }
+    apply_objective_overrides(args, &mut cfg.objective);
+    cfg.epochs = args.epochs.unwrap_or(cfg.epochs);
+    flags.set("adaptive_task_balance", &mut cfg.adaptive_task_balance, args.adaptive_task_balance);
+    flags.set("batch", &mut cfg.batch_size, args.batch);
+    flags.set("lr", &mut cfg.lr0, args.lr);
+    flags.set("no_ema", &mut cfg.use_ema, !args.no_ema);
+    flags.set("amp", &mut cfg.amp, args.amp);
+    flags.set("seed", &mut cfg.seed, args.seed);
+    if args.no_val {
+        cfg.val_every = 0;
+    } else {
+        flags.set("val_every", &mut cfg.val_every, args.val_every);
+    }
+}
+
+fn check_fixed_model<T: PartialEq + std::fmt::Display>(
+    flags: &TrainFlags<'_>,
+    id: &str,
+    field: &str,
+    requested: T,
+    saved: T,
+) -> Result<(), CliError> {
+    if flags.includes(id) && requested != saved {
+        let flag = id.replace('_', "-");
+        return Err(invalid_config(format!(
+            "cannot change `--{flag}` ({requested}) when resuming a checkpoint with {field}={saved}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_fixed_training<T: PartialEq + std::fmt::Display>(
+    flags: &TrainFlags<'_>,
+    id: &str,
+    requested: T,
+    saved: T,
+) -> Result<(), CliError> {
+    if flags.includes(id) && requested != saved {
+        let flag = id.replace('_', "-");
+        return Err(invalid_config(format!(
+            "cannot change `--{flag}` ({requested}) when resuming a checkpoint trained with {id}={saved}"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn apply_resume_overrides(
@@ -282,18 +293,18 @@ pub(super) fn apply_resume_overrides(
     saved_model: &OmniModelConfig,
     device: Device,
 ) -> Result<OmniTrainConfig, CliError> {
-    let is_explicit = |id: &str| args.explicit.iter().any(|k| k == id);
+    let flags = TrainFlags::Explicit(&args.explicit);
     let reject = |flag: &str, got: String, ctx: String| {
         Err(invalid_config(format!("cannot change `{flag}` ({got}) when resuming a {ctx}")))
     };
-    if is_explicit("scale") && args.scale.to_omni_scale() != saved_model.scale {
+    if flags.includes("scale") && args.scale.to_omni_scale() != saved_model.scale {
         return reject(
             "--scale",
             args.scale.to_omni_scale().as_str().into(),
             format!("`{}` checkpoint", saved_model.scale.as_str()),
         );
     }
-    if is_explicit("size")
+    if flags.includes("size")
         && let Some(ref sz) = args.size
     {
         let p = parse_size(sz, 32, MAX_OMNI_TRAIN_SIZE, 32)?;
@@ -305,63 +316,32 @@ pub(super) fn apply_resume_overrides(
             );
         }
     }
-    if is_explicit("context") && args.context != saved_model.context_len {
-        return reject(
-            "--context",
-            args.context.to_string(),
-            format!("checkpoint with context_len={}", saved_model.context_len),
-        );
-    }
-    if is_explicit("memory_channels") && args.memory_channels != saved_model.memory_channels {
-        return reject(
-            "--memory-channels",
-            args.memory_channels.to_string(),
-            format!("checkpoint with memory_channels={}", saved_model.memory_channels),
-        );
-    }
-    if is_explicit("dfl_margin") && args.dfl_margin != saved_model.dfl_margin {
-        return reject(
-            "--dfl-margin",
-            args.dfl_margin.to_string(),
-            format!("checkpoint with dfl_margin={}", saved_model.dfl_margin),
-        );
-    }
-    if is_explicit("p2_head") && args.p2_head != saved_model.p2_head {
-        return reject(
-            "--p2-head",
-            args.p2_head.to_string(),
-            format!("checkpoint with p2_head={}", saved_model.p2_head),
-        );
-    }
-    if is_explicit("rare_class_oversample") && args.rare_class_oversample != saved.rare_class_oversample {
-        return reject(
-            "--rare-class-oversample",
-            args.rare_class_oversample.to_string(),
-            format!("checkpoint trained with rare_class_oversample={}", saved.rare_class_oversample),
-        );
-    }
-    if is_explicit("freeze_encoder_epochs") && args.freeze_encoder_epochs != saved.freeze_encoder_epochs {
-        return reject(
-            "--freeze-encoder-epochs",
-            args.freeze_encoder_epochs.to_string(),
-            format!("checkpoint trained with freeze_encoder_epochs={}", saved.freeze_encoder_epochs),
-        );
-    }
-    if is_explicit("encoder_lr_scale") && args.encoder_lr_scale != saved.encoder_lr_scale {
-        return reject(
-            "--encoder-lr-scale",
-            args.encoder_lr_scale.to_string(),
-            format!("checkpoint trained with encoder_lr_scale={}", saved.encoder_lr_scale),
-        );
-    }
-    if is_explicit("dynamics_lr_scale") && args.dynamics_lr_scale != saved.dynamics_lr_scale {
-        return reject(
-            "--dynamics-lr-scale",
-            args.dynamics_lr_scale.to_string(),
-            format!("checkpoint trained with dynamics_lr_scale={}", saved.dynamics_lr_scale),
-        );
-    }
-    if is_explicit("best_metric") && args.best_metric.to_omni_best_metric() != saved.best_metric {
+    // Compare in CLI validation order, before any mutable overrides are applied.
+    check_fixed_model(&flags, "context", "context_len", args.context, saved_model.context_len)?;
+    check_fixed_model(
+        &flags,
+        "memory_channels",
+        "memory_channels",
+        args.memory_channels,
+        saved_model.memory_channels,
+    )?;
+    check_fixed_model(&flags, "dfl_margin", "dfl_margin", args.dfl_margin, saved_model.dfl_margin)?;
+    check_fixed_model(&flags, "p2_head", "p2_head", args.p2_head, saved_model.p2_head)?;
+    check_fixed_training(
+        &flags,
+        "rare_class_oversample",
+        args.rare_class_oversample,
+        saved.rare_class_oversample,
+    )?;
+    check_fixed_training(
+        &flags,
+        "freeze_encoder_epochs",
+        args.freeze_encoder_epochs,
+        saved.freeze_encoder_epochs,
+    )?;
+    check_fixed_training(&flags, "encoder_lr_scale", args.encoder_lr_scale, saved.encoder_lr_scale)?;
+    check_fixed_training(&flags, "dynamics_lr_scale", args.dynamics_lr_scale, saved.dynamics_lr_scale)?;
+    if flags.includes("best_metric") && args.best_metric.to_omni_best_metric() != saved.best_metric {
         return reject(
             "--best-metric",
             args.best_metric.as_str().into(),
@@ -386,38 +366,7 @@ pub(super) fn apply_resume_overrides(
             format!("checkpoint trained with aux_vision_weight={}", saved.aux_vision_weight),
         );
     }
-    if is_explicit("sota_v2") {
-        saved.objective = OmniObjectiveConfig::sota_v2();
-    } else if is_explicit("sota") {
-        saved.objective = OmniObjectiveConfig::sota();
-    }
-    if is_explicit("adaptive_task_balance") {
-        saved.adaptive_task_balance = args.adaptive_task_balance;
-    }
-    apply_objective_overrides(args, &mut saved.objective);
-    if let Some(ep) = args.epochs {
-        saved.epochs = ep;
-    }
-    if is_explicit("batch") {
-        saved.batch_size = args.batch;
-    }
-    if is_explicit("lr") {
-        saved.lr0 = args.lr;
-    }
-    if is_explicit("no_ema") {
-        saved.use_ema = !args.no_ema;
-    }
-    if is_explicit("amp") {
-        saved.amp = args.amp;
-    }
-    if is_explicit("seed") {
-        saved.seed = args.seed;
-    }
-    if is_explicit("no_val") && args.no_val {
-        saved.val_every = 0;
-    } else if is_explicit("val_every") {
-        saved.val_every = args.val_every;
-    }
+    apply_training_flags(args, &mut saved, flags);
     saved.device = device;
     Ok(saved)
 }

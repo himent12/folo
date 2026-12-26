@@ -23,11 +23,11 @@ use crate::cli::{
 use crate::output::{CliError, Out};
 use crate::output_file::OutputFile;
 
-use super::train::{check_out_dir_safety, claim_run_dir};
+use super::train::{TRAIN_DATA_HINT, claim_output, training_device};
 use super::{
     check_bound_f64, check_bound_u64, check_non_empty_path, check_pos, count_model_params, device_label,
-    ensure_parent_dir, format_bytes, invalid_config, open_world_dataset, parse_size, require_non_empty_train,
-    resolve_world_device, run_weights_json, watch_run_stop, world_error, world_file_error,
+    ensure_parent_dir, format_bytes, invalid_config, open_training_dataset, parse_size, run_weights_json,
+    watch_run_stop, world_error, world_file_error,
 };
 
 pub(super) fn run(cmd: WorldVaeCommand, out: Out) -> Result<(), CliError> {
@@ -70,21 +70,8 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
         check_non_empty_path("--out directory", dir)?;
     }
 
-    if args.amp {
-        folo_gpu::context::request_tensor_cores();
-    }
-    let device = resolve_world_device("world vae train", &args.device)?;
-    if args.amp {
-        folo_vision::train::amp_support(device)
-            .map_err(|e| crate::engine::engine_error("world vae train", e))?;
-    }
-
-    let loaded = open_world_dataset(&args.data)?;
-    require_non_empty_train(
-        &loaded,
-        &args.data,
-        "generate a world dataset with `folo world synth` or add episodes to the `train` split",
-    )?;
+    let device = training_device("world vae train", &args.device, args.amp, false)?;
+    let loaded = open_training_dataset(&args.data, TRAIN_DATA_HINT)?;
     let val_ds: Option<Arc<dyn WorldDataset>> =
         (!loaded.val.is_empty()).then(|| Arc::new(loaded.val) as Arc<dyn WorldDataset>);
     let train_ds: Arc<dyn WorldDataset> = Arc::new(loaded.train);
@@ -106,13 +93,7 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
         ..WorldVaeTrainConfig::default()
     };
 
-    let claim = match &args.out {
-        Some(dir) => {
-            check_out_dir_safety(dir, None)?;
-            Some(claim_run_dir(dir)?)
-        }
-        None => None,
-    };
+    let claim = claim_output(args.out.as_deref(), None)?;
     let stop = watch_run_stop(
         args.out.as_deref(),
         "stopping world VAE training after the current batch (interrupt again to abort)…",
