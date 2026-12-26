@@ -82,6 +82,15 @@ describe('AgentPanel, LabelTile, ImagesArea, and Uploads', () => {
     expect(rule('src/routes/LabelJobs.tsx', '.name-cell, .agent-cell')).toContain('max-width: 0');
   });
 
+  it('enables wrapping on AgentFields Segmented controls so 320px phones do not overflow', async () => {
+    await mountPanel((job) => ({ ...job, status: 'idle', run: null }));
+    const cliGroup = q<HTMLElement>('[role="radiogroup"][aria-label="Agent CLI"]', env.target);
+    const effortGroup = q<HTMLElement>('[role="radiogroup"][aria-label="Effort"]', env.target);
+    expect(cliGroup.classList.contains('wrap')).toBe(true);
+    expect(effortGroup.classList.contains('wrap')).toBe(true);
+    expect(qa('[role="radio"]', cliGroup).map((el) => el.textContent?.trim())).toEqual(['Claude Code', 'Codex', 'Antigravity']);
+  });
+
   it('renders LabelTile state chips and compositor-only live pulse animation', () => {
     const img = (o: Partial<LabelImage>) => makeLabelImage({ status: 'labeled', boxes: [{ class: 0, x1: 1, y1: 1, x2: 9, y2: 9 }], source: 'agent', ...o });
     hub.api = { labelImageUrl: async () => 'data:,' } as unknown as Api;

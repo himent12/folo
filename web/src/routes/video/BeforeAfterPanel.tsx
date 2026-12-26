@@ -229,10 +229,11 @@ export default function BeforeAfterPanel(props: { s: VideoWorkflowState }) {
 }
 
 css`
-  .eval-wrap, .report-wrap, .stack { display: grid; gap: var(--space-4); }
+  .eval-wrap, .report-wrap, .stack { display: grid; gap: var(--space-4); min-width: 0; }
   .eval-wrap { gap: var(--space-5); }
   .summary { color: var(--text-primary); font-weight: var(--weight-medium); }
-  .effective-settings { font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .effective-settings { min-width: 0; font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .effective-settings :global(.ui-meta) > span { display: inline-flex; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .table-scroll { overflow-x: auto; border: 1px solid var(--line-subtle); border-radius: var(--radius-md); }
   .class-cards { display: grid; border: 1px solid var(--line-subtle); border-radius: var(--radius-md); overflow: hidden; }
   .class-card { display: grid; gap: var(--space-1); padding: var(--space-3); border-bottom: 1px solid var(--line-subtle); }

@@ -148,7 +148,7 @@ export default function ReviewQueuePanel(props: { s: VideoWorkflowState }) {
                 {s.availableScanClips.get().length > 1 ? (
                   <span class="clip-pick"><Select label="Filter by source clip" size="sm" value={s.clipFilter.get()} onchange={(v) => s.clipFilter.set(v)} options={clipOptions.get()} /></span>
                 ) : null}
-                <Segmented label="Filter by split" size="sm" bind:value={s.splitFilter} options={splitOptions.get()} />
+                <Segmented label="Filter by split" wrap size="sm" bind:value={s.splitFilter} options={splitOptions.get()} />
               </div>
             </div>
 
@@ -301,7 +301,7 @@ css`
   .section-head { display: grid; gap: 2px; }
   .hint-line { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .empty-inline { color: var(--text-secondary); padding: var(--space-3) 0; }
-  .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(256px, 1fr)); gap: var(--space-3); }
+  .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(256px, 100%), 1fr)); gap: var(--space-3); }
   .frame-card { display: flex; flex-direction: column; border-radius: var(--radius-md); border: 1px solid var(--line-panel); background: var(--bg-panel); overflow: hidden; transition: opacity var(--dur-fast) var(--ease-standard); }
   .frame-card.holdout { border-color: color-mix(in srgb, var(--accent-line) 45%, var(--line-panel)); }
   .frame-card.excluded { opacity: 0.55; }

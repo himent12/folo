@@ -95,5 +95,7 @@ css`
   .step-body { min-width: 0; }
   @media (max-width: 767px) {
     .workflow :global(.tabs) { flex-wrap: wrap; gap: 0 var(--space-3); overflow-x: visible; }
+    .workflow :global(.tabs button) { max-width: 100%; min-width: 0; }
+    .workflow :global(.tabs .meta) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   }
 `;
