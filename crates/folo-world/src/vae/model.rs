@@ -5,8 +5,9 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, Upsample};
 
+use super::augment::check_vae_spatial_divisible;
 use super::config::{VaeUpsample, WorldVaeConfig, validate_latent_scale};
-use crate::codec::{SpatialCodec, copy_module_weights, move_module_to};
+use crate::codec::{SpatialCodec, clone_module_structure, copy_module_weights};
 use crate::error::{Result, WorldError};
 use crate::model::{fused_ops, match_dtype};
 
@@ -205,9 +206,11 @@ impl WorldVae {
 
     /// Create an independent [`WorldVae`] with the same config, device, and dtype (useful for EMA).
     pub fn clone_structure(&self, seed: u64) -> Result<Self> {
-        let mut copy = Self::new(self.config.clone(), &mut Rng::seed(seed))?;
-        move_module_to(&mut copy, self.weight_dtype(), self.device())?;
-        Ok(copy)
+        clone_module_structure(
+            || Self::new(self.config.clone(), &mut Rng::seed(seed)),
+            self.weight_dtype(),
+            self.device(),
+        )
     }
 
     /// Create an independent [`WorldVae`] with identical weights, config, device, and dtype.
@@ -229,11 +232,7 @@ impl WorldVae {
             ))
         })?;
         invalid_if!(c != 3, "WorldVae::encode_dist: expected 3 channels, got {c}");
-        let ds = self.config.downsample;
-        invalid_if!(
-            h < ds || w < ds || !h.is_multiple_of(ds) || !w.is_multiple_of(ds),
-            "WorldVae::encode_dist: spatial size {h}x{w} must be >= {ds} and divisible by {ds}"
-        );
+        check_vae_spatial_divisible(h, w, self.config.downsample, "WorldVae::encode_dist")?;
 
         let x = rgb_01.mul_scalar(2.0)?.sub_scalar(1.0)?;
         let mut h = self.enc_stem.forward(&match_dtype(&x, self.enc_stem.weight.dtype())?)?;

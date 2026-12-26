@@ -155,46 +155,10 @@ impl FlowObjectiveConfig {
         self
     }
 
-    /// Set `shortcut_consistency_weight` (`0.0` disables).
-    pub fn with_shortcut_consistency_weight(mut self, weight: f32) -> Self {
-        self.shortcut_consistency_weight = weight;
-        self
-    }
-
-    /// Set `shortcut_dt` (teacher half-step size in `(0.0, 0.5]`).
-    pub fn with_shortcut_dt(mut self, dt: f32) -> Self {
-        self.shortcut_dt = dt;
-        self
-    }
-
-    /// Set `shortcut_batch_fraction` (sub-batch fraction in `(0.0, 1.0]`).
-    pub fn with_shortcut_batch_fraction(mut self, fraction: f32) -> Self {
-        self.shortcut_batch_fraction = fraction;
-        self
-    }
-
     /// Configure Split-MeanFlow algebraic interval-splitting consistency loss parameters.
     pub fn with_meanflow(mut self, weight: f32, batch_fraction: f32, split_ratio: f32) -> Self {
         self.meanflow_weight = weight;
         self.meanflow_batch_fraction = batch_fraction;
-        self.meanflow_split_ratio = split_ratio;
-        self
-    }
-
-    /// Set `meanflow_weight` (`0.0` disables Split-MeanFlow).
-    pub fn with_meanflow_weight(mut self, weight: f32) -> Self {
-        self.meanflow_weight = weight;
-        self
-    }
-
-    /// Set `meanflow_batch_fraction` (sub-batch fraction in `(0.0, 1.0]`).
-    pub fn with_meanflow_batch_fraction(mut self, fraction: f32) -> Self {
-        self.meanflow_batch_fraction = fraction;
-        self
-    }
-
-    /// Set `meanflow_split_ratio` (split margin `s` in `(0.0, 0.5]`, sampling `lambda in [s, 1 - s]`).
-    pub fn with_meanflow_split_ratio(mut self, split_ratio: f32) -> Self {
         self.meanflow_split_ratio = split_ratio;
         self
     }
@@ -235,3 +199,18 @@ impl FlowObjectiveConfig {
         Ok(())
     }
 }
+
+impl_with_setters!(FlowObjectiveConfig {
+    /// Set `shortcut_consistency_weight` (`0.0` disables).
+    with_shortcut_consistency_weight(weight: f32) => shortcut_consistency_weight,
+    /// Set `shortcut_dt` (teacher half-step size in `(0.0, 0.5]`).
+    with_shortcut_dt(dt: f32) => shortcut_dt,
+    /// Set `shortcut_batch_fraction` (sub-batch fraction in `(0.0, 1.0]`).
+    with_shortcut_batch_fraction(fraction: f32) => shortcut_batch_fraction,
+    /// Set `meanflow_weight` (`0.0` disables Split-MeanFlow).
+    with_meanflow_weight(weight: f32) => meanflow_weight,
+    /// Set `meanflow_batch_fraction` (sub-batch fraction in `(0.0, 1.0]`).
+    with_meanflow_batch_fraction(fraction: f32) => meanflow_batch_fraction,
+    /// Set `meanflow_split_ratio` (split margin `s` in `(0.0, 0.5]`, sampling `lambda in [s, 1 - s]`).
+    with_meanflow_split_ratio(split_ratio: f32) => meanflow_split_ratio,
+});

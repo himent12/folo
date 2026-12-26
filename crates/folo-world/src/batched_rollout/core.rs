@@ -1,19 +1,15 @@
 //! Model-borrowing core ([`BatchedRolloutCore`]) backing both [`super::BatchedRolloutEngine`]
 //! and [`crate::eval::WorldEvaluator`]'s batched GPU evaluation loops without requiring `W: Clone`.
 
-use std::collections::HashMap;
-
-use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::Action;
-use folo_gpu::ForwardPlans;
 
 use super::BatchedNoiseMode;
 use super::helpers::{
-    PlanSlotKey, build_batched_action_history, build_single_action_history, checked_shape_bytes,
+    RolloutPlanRunner, build_batched_action_history, build_single_action_history, checked_shape_bytes,
     empty_batched_action_history, encode_context_rgb, ensure_tight_dense, init_batched_memory,
-    prepare_action_batch_tensor, run_planned_rollout_step, tile_batch, validate_context_actions_len,
+    prepare_action_batch_tensor, sample_step_z0, select_state_rows, tile_batch, validate_context_actions_len,
     validate_full_state, validate_rollout_model,
 };
 use super::state::{BatchedRolloutState, BatchedRolloutStep};
@@ -27,11 +23,7 @@ pub(crate) struct BatchedRolloutCore {
     sample_cfg: SampleConfig,
     noise_mode: BatchedNoiseMode,
     state: BatchedRolloutState,
-    plans: ForwardPlans,
-    slot_masks: HashMap<PlanSlotKey, u8>,
-    externals: Vec<Tensor>,
-    device: Device,
-    dtype: DType,
+    runner: RolloutPlanRunner,
 }
 
 impl BatchedRolloutCore {
@@ -48,8 +40,8 @@ impl BatchedRolloutCore {
         );
         sample_cfg.validate_for_codec(model.codec())?;
         model.eval();
-        let device = model.device();
-        let dtype = model.weight_dtype();
+        let runner = RolloutPlanRunner::new(model);
+        let (device, dtype) = (runner.device, runner.dtype);
         let cfg = model.config();
         let (c_z, _ds, latent_h, latent_w) = validate_rollout_model(model, "BatchedRolloutEngine::new")?;
         let ctx_c = c_z.checked_mul(cfg.context_len).ok_or_else(|| {
@@ -64,7 +56,6 @@ impl BatchedRolloutCore {
         let action_history =
             empty_batched_action_history(&cfg.action, batch_size, cfg.context_len, dtype, device)?;
         let memory = init_batched_memory(model, batch_size, [latent_h, latent_w], dtype, device)?;
-        let externals: Vec<Tensor> = model.named_tensors().into_iter().map(|nt| nt.tensor).collect();
 
         Ok(Self {
             sample_cfg,
@@ -78,11 +69,7 @@ impl BatchedRolloutCore {
                 seed,
                 rng_counter: 0,
             },
-            plans: ForwardPlans::new(),
-            slot_masks: HashMap::new(),
-            externals,
-            device,
-            dtype,
+            runner,
         })
     }
 
@@ -91,11 +78,11 @@ impl BatchedRolloutCore {
     }
 
     pub(crate) fn device(&self) -> Device {
-        self.device
+        self.runner.device
     }
 
     pub(crate) fn dtype(&self) -> DType {
-        self.dtype
+        self.runner.dtype
     }
 
     pub(crate) fn sample_config(&self) -> &SampleConfig {
@@ -125,15 +112,15 @@ impl BatchedRolloutCore {
     }
 
     pub(crate) fn set_plans_enabled(&self, on: bool) {
-        self.plans.set_enabled(on);
+        self.runner.set_plans_enabled(on);
     }
 
     pub(crate) fn plan_replays(&self) -> u64 {
-        self.plans.replays()
+        self.runner.plan_replays()
     }
 
     pub(crate) fn plan_refusal(&self) -> Option<String> {
-        self.plans.refusal()
+        self.runner.plan_refusal()
     }
 
     pub(crate) fn reset_broadcast<W: WorldModel>(
@@ -150,31 +137,20 @@ impl BatchedRolloutCore {
         )?;
         let cfg = model.config();
         let ctx_rgb =
-            images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device, self.dtype)?;
-        let single_ctx = encode_context_rgb(model, ctx_rgb, 1, self.device, self.dtype, false)?;
+            images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device(), self.dtype())?;
+        let single_ctx = encode_context_rgb(model, ctx_rgb, 1, self.device(), self.dtype(), false)?;
         let _ng = no_grad();
         let single_ah = build_single_action_history(
             &cfg.action,
             cfg.context_len,
             context_actions,
-            self.dtype,
-            self.device,
+            self.dtype(),
+            self.device(),
         )?;
         let b = self.state.batch_size;
         let context = tile_batch(&single_ctx, b)?;
         let action_history = tile_batch(&single_ah, b)?;
-        let (_, _, h, w) = context.dims4()?;
-        let memory = init_batched_memory(model, b, [h, w], self.dtype, self.device)?;
-        self.state = BatchedRolloutState {
-            context,
-            action_history,
-            memory,
-            batch_size: b,
-            step: 0,
-            seed: seed.unwrap_or(self.state.seed),
-            rng_counter: 0,
-        };
-        Ok(())
+        self.set_fresh_state(model, context, action_history, seed)
     }
 
     /// Encode `B` distinct episodes' visual contexts and chronological action histories in a single
@@ -208,20 +184,31 @@ impl BatchedRolloutCore {
             &frame_slices,
             cfg.context_len,
             cfg.image_size,
-            self.device,
-            self.dtype,
+            self.device(),
+            self.dtype(),
         )?;
-        let context = encode_context_rgb(model, ctx_rgb, b, self.device, self.dtype, true)?;
+        let context = encode_context_rgb(model, ctx_rgb, b, self.device(), self.dtype(), true)?;
         let _ng = no_grad();
         let action_history = build_batched_action_history(
             &cfg.action,
             cfg.context_len,
             &action_slices,
-            self.dtype,
-            self.device,
+            self.dtype(),
+            self.device(),
         )?;
+        self.set_fresh_state(model, context, action_history, seed)
+    }
+
+    fn set_fresh_state<W: WorldModel>(
+        &mut self,
+        model: &W,
+        context: Tensor,
+        action_history: Tensor,
+        seed: Option<u64>,
+    ) -> Result<()> {
+        let b = self.state.batch_size;
         let (_, _, h, w) = context.dims4()?;
-        let memory = init_batched_memory(model, b, [h, w], self.dtype, self.device)?;
+        let memory = init_batched_memory(model, b, [h, w], self.dtype(), self.device())?;
         self.state = BatchedRolloutState {
             context,
             action_history,
@@ -245,8 +232,8 @@ impl BatchedRolloutCore {
             &state.action_history,
             &state.memory,
             1,
-            self.device,
-            self.dtype,
+            self.device(),
+            self.dtype(),
             "BatchedRolloutEngine::reset_from_rollout_state",
         )?;
 
@@ -281,41 +268,51 @@ impl BatchedRolloutCore {
         Ok(())
     }
 
-    pub(crate) fn reset_tensor<W: WorldModel>(
+    fn reset_tensor_impl<W: WorldModel>(
         &mut self,
         model: &W,
         context: Tensor,
+        expect_b: usize,
         seed: Option<u64>,
+        caller: &str,
     ) -> Result<()> {
         let cfg = model.config();
         let b = self.state.batch_size;
         let expected_c = model.codec().latent_channels() * cfg.context_len;
         let (cb, c, h, w) = context.dims4().map_err(|_| {
             WorldError::Invalid(format!(
-                "BatchedRolloutEngine::reset_tensor: expected [{b}, {expected_c}, H, W], got {:?}",
+                "{caller}: expected [{expect_b}, {expected_c}, H, W], got {:?}",
                 context.dims()
             ))
         })?;
         invalid_if!(
-            cb != b || c != expected_c || h == 0 || w == 0,
-            "BatchedRolloutEngine::reset_tensor: shape [{cb}, {c}, {h}, {w}] does not match [{b}, {expected_c}, H>0, W>0]"
+            cb != expect_b || c != expected_c || h == 0 || w == 0,
+            "{caller}: shape [{cb}, {c}, {h}, {w}] does not match [{expect_b}, {expected_c}, H>0, W>0]"
         );
-        checked_shape_bytes(&[b, c, h, w], self.dtype, "BatchedRolloutEngine::reset_tensor")?;
+        checked_shape_bytes(&[b, c, h, w], self.dtype(), caller)?;
         let _ng = no_grad();
-        let ctx = to_device_dtype(ensure_tight_dense(&context)?, self.device, self.dtype)?;
+        let mut ctx = to_device_dtype(ensure_tight_dense(&context)?, self.device(), self.dtype())?;
+        if expect_b == 1 && b > 1 {
+            ctx = tile_batch(&ctx, b)?;
+        }
         let action_history =
-            empty_batched_action_history(&cfg.action, b, cfg.context_len, self.dtype, self.device)?;
-        let memory = init_batched_memory(model, b, [h, w], self.dtype, self.device)?;
-        self.state = BatchedRolloutState {
-            context: ctx,
-            action_history,
-            memory,
-            batch_size: b,
-            step: 0,
-            seed: seed.unwrap_or(self.state.seed),
-            rng_counter: 0,
-        };
-        Ok(())
+            empty_batched_action_history(&cfg.action, b, cfg.context_len, self.dtype(), self.device())?;
+        self.set_fresh_state(model, ctx, action_history, seed)
+    }
+
+    pub(crate) fn reset_tensor<W: WorldModel>(
+        &mut self,
+        model: &W,
+        context: Tensor,
+        seed: Option<u64>,
+    ) -> Result<()> {
+        self.reset_tensor_impl(
+            model,
+            context,
+            self.state.batch_size,
+            seed,
+            "BatchedRolloutEngine::reset_tensor",
+        )
     }
 
     pub(crate) fn reset_tensor_broadcast<W: WorldModel>(
@@ -324,22 +321,7 @@ impl BatchedRolloutCore {
         context: Tensor,
         seed: Option<u64>,
     ) -> Result<()> {
-        let cfg = model.config();
-        let expected_c = model.codec().latent_channels() * cfg.context_len;
-        let (cb, c, h, w) = context.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "BatchedRolloutEngine::reset_tensor_broadcast: expected [1, {expected_c}, H, W], got {:?}",
-                context.dims()
-            ))
-        })?;
-        invalid_if!(
-            cb != 1 || c != expected_c || h == 0 || w == 0,
-            "BatchedRolloutEngine::reset_tensor_broadcast: shape [{cb}, {c}, {h}, {w}] does not match [1, {expected_c}, H>0, W>0]"
-        );
-        let _ng = no_grad();
-        let ctx = to_device_dtype(ensure_tight_dense(&context)?, self.device, self.dtype)?;
-        let tiled = tile_batch(&ctx, self.state.batch_size)?;
-        self.reset_tensor(model, tiled, seed)
+        self.reset_tensor_impl(model, context, 1, seed, "BatchedRolloutEngine::reset_tensor_broadcast")
     }
 
     pub(crate) fn fork_state(&self) -> BatchedRolloutState {
@@ -363,8 +345,8 @@ impl BatchedRolloutCore {
             &state.action_history,
             &state.memory,
             b,
-            self.device,
-            self.dtype,
+            self.device(),
+            self.dtype(),
             "BatchedRolloutEngine::restore_state",
         )?;
         let _ng = no_grad();
@@ -384,26 +366,20 @@ impl BatchedRolloutCore {
             "BatchedRolloutEngine::select_branches: expected {b} indices, got {}",
             branch_indices.len()
         );
-        let mut ids = Vec::with_capacity(b);
         for (slot, &idx) in branch_indices.iter().enumerate() {
             invalid_if!(
                 idx >= b,
                 "BatchedRolloutEngine::select_branches: branch_indices[{slot}] = {idx} out of range 0..{b}"
             );
-            ids.push(idx as u32);
         }
-        let _ng = no_grad();
-        let mut idx_tensor = Tensor::from_vec(ids, [b])?;
-        if !self.device.is_cpu() {
-            idx_tensor = idx_tensor.to_device(self.device)?;
-        }
-        let next_context = ensure_tight_dense(&self.state.context.index_select(0, &idx_tensor)?)?;
-        let next_action_history =
-            ensure_tight_dense(&self.state.action_history.index_select(0, &idx_tensor)?)?;
-        let next_memory = match &self.state.memory {
-            Some(mem) => Some(ensure_tight_dense(&mem.index_select(0, &idx_tensor)?)?),
-            None => None,
-        };
+        let (next_context, next_action_history, next_memory) = select_state_rows(
+            &self.state.context,
+            &self.state.action_history,
+            self.state.memory.as_ref(),
+            branch_indices,
+            self.device(),
+            true,
+        )?;
         self.state.context = next_context;
         self.state.action_history = next_action_history;
         self.state.memory = next_memory;
@@ -430,16 +406,16 @@ impl BatchedRolloutCore {
             "BatchedRolloutEngine::decode_latents: shape [{n}, {c}, {h}, {w}] does not match [N>0, {c_z}, H_z>0, W_z>0]"
         );
         invalid_if!(
-            latents.device() != self.device,
+            latents.device() != self.device(),
             "BatchedRolloutEngine::decode_latents: tensor device {:?} != engine device {:?}",
             latents.device(),
-            self.device
+            self.device()
         );
         let _ng = no_grad();
         with_autocast(false, || -> Result<Tensor> {
             let mut z = ensure_tight_dense(latents)?;
-            if z.dtype() != self.dtype {
-                z = z.to_dtype(self.dtype)?;
+            if z.dtype() != self.dtype() {
+                z = z.to_dtype(self.dtype())?;
             }
             if codec.is_pixel_identity() {
                 if cfg.clamp_output { Ok(z.clamp(-1.0, 1.0)?) } else { Ok(z) }
@@ -474,8 +450,8 @@ impl BatchedRolloutCore {
                 actions,
                 batch_size,
                 use_history,
-                self.dtype,
-                self.device,
+                self.dtype(),
+                self.device(),
             )?;
 
             let (tile_z0, z0_input) = if let Some(z0) = z0_override {
@@ -485,38 +461,40 @@ impl BatchedRolloutCore {
                     z0.dims()
                 );
                 invalid_if!(
-                    z0.device() != self.device || z0.dtype() != self.dtype,
+                    z0.device() != self.device() || z0.dtype() != self.dtype(),
                     "BatchedRolloutCore::step_batch: z0_override ({:?}, {}) != engine ({:?}, {})",
                     z0.device(),
                     z0.dtype(),
-                    self.device,
-                    self.dtype
+                    self.device(),
+                    self.dtype()
                 );
                 (false, ensure_tight_dense(&z0)?)
             } else {
                 let tile_z0 = !cfg.deterministic_init
                     && matches!(self.noise_mode, BatchedNoiseMode::Shared)
                     && batch_size > 1;
-                let z0_input = if cfg.deterministic_init {
-                    Tensor::zeros_with([batch_size, c_z, h, w], self.dtype, self.device)?
-                } else {
-                    let mut step_rng = Rng::seed(folo_data::mix_seed(&[
-                        self.state.seed,
-                        self.state.rng_counter,
-                        0x574F_524C,
-                    ]));
-                    let noise_b =
-                        if matches!(self.noise_mode, BatchedNoiseMode::Shared) { 1 } else { batch_size };
-                    Tensor::randn_on([noise_b, c_z, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?
-                };
+                let noise_b =
+                    if !cfg.deterministic_init && matches!(self.noise_mode, BatchedNoiseMode::Shared) {
+                        1
+                    } else {
+                        batch_size
+                    };
+                let z0_input = sample_step_z0(
+                    noise_b,
+                    c_z,
+                    h,
+                    w,
+                    self.state.seed,
+                    self.state.rng_counter,
+                    cfg.deterministic_init,
+                    self.dtype(),
+                    self.device(),
+                )?;
                 (tile_z0, z0_input)
             };
 
-            let out = run_planned_rollout_step(
+            let out = self.runner.step(
                 model,
-                &self.plans,
-                &mut self.slot_masks,
-                &self.externals,
                 &self.state.context,
                 &self.state.action_history,
                 self.state.memory.as_ref(),
@@ -524,10 +502,7 @@ impl BatchedRolloutCore {
                 &action_tensor,
                 cfg,
                 batch_size,
-                h,
-                w,
-                self.device,
-                self.dtype,
+                [h, w],
                 use_history,
                 decode_frames,
                 tile_z0,

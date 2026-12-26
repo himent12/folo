@@ -124,6 +124,50 @@ impl WorldWeightsMeta {
     }
 }
 
+macro_rules! impl_simple_folo_meta {
+    (
+        $meta:ty,
+        $model:ty,
+        $cfg:ty,
+        $field:ident,
+        $family:ident,
+        $spec:ident,
+        $task_kind:ident,
+        $label:literal
+    ) => {
+        impl $meta {
+            /// Construct validated metadata.
+            pub fn new($field: $cfg) -> crate::error::Result<Self> {
+                let meta = Self { family: $family.to_string(), spec: $spec, $field };
+                meta.validate()?;
+                Ok(meta)
+            }
+
+            /// Construct validated metadata directly from a live model instance.
+            pub fn from_model(model: &$model) -> crate::error::Result<Self> {
+                Self::new(model.config().clone())
+            }
+
+            /// Validate family, spec version, and model configuration.
+            pub fn validate(&self) -> crate::error::Result<()> {
+                crate::io::validate_family_and_spec(&self.family, $family, self.spec, $spec, $label)?;
+                self.$field.validate()
+            }
+
+            /// Build a validated `folo-nn` [`folo_nn::io::CustomMetadata`] header for `kind`.
+            pub fn to_custom_metadata(
+                &self,
+                kind: folo_nn::io::FileKind,
+                metrics: Option<serde_json::Value>,
+            ) -> crate::error::Result<folo_nn::io::CustomMetadata> {
+                self.validate()?;
+                crate::io::build_custom_metadata($task_kind(), kind, self.$field.arch_name(), self, metrics)
+            }
+        }
+    };
+}
+pub(crate) use impl_simple_folo_meta;
+
 pub(crate) fn validate_family_and_spec(
     family: &str,
     expected_family: &str,
@@ -155,6 +199,18 @@ pub(crate) fn write_module_to_bytes(fm: &FileMetadata, module: &dyn Module) -> R
     let mut buf = Vec::new();
     write_weights_any(&mut buf, fm, module)?;
     Ok(buf)
+}
+
+pub(crate) fn load_folo_module<M: Module, Meta>(
+    file: &FoloFile,
+    parse: impl FnOnce(&FoloFile) -> Result<Meta>,
+    validate_and_build: impl FnOnce(&FoloFile, &Meta) -> Result<M>,
+) -> Result<(M, Meta)> {
+    let meta = parse(file)?;
+    let model = validate_and_build(file, &meta)?;
+    file.load_for_inference(&model)?;
+    model.eval();
+    Ok((model, meta))
 }
 
 pub(crate) fn parse_folo_meta<'a, M: serde::de::DeserializeOwned>(
@@ -209,15 +265,22 @@ fn check_meta_matches_model(model: &FlowWorldModel, meta: &WorldWeightsMeta) -> 
     Ok(())
 }
 
+fn checked_weights_metadata(
+    model: &FlowWorldModel,
+    meta: &WorldWeightsMeta,
+    metrics: Option<serde_json::Value>,
+) -> Result<FileMetadata> {
+    check_meta_matches_model(model, meta)?;
+    Ok(FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?))
+}
+
 /// Serialise `model` and `meta` into an in-memory `.folo` (`TaskKind::World`) byte buffer (`wasm32`-safe).
 pub fn write_world_weights_to_bytes(
     model: &FlowWorldModel,
     meta: &WorldWeightsMeta,
     metrics: Option<serde_json::Value>,
 ) -> Result<Vec<u8>> {
-    check_meta_matches_model(model, meta)?;
-    let fm = FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?);
-    write_module_to_bytes(&fm, model)
+    write_module_to_bytes(&checked_weights_metadata(model, meta, metrics)?, model)
 }
 
 /// Parse an in-memory `.folo` (`TaskKind::World`) weights or checkpoint buffer into an eval-mode
@@ -233,27 +296,28 @@ fn parse_world_meta(file: &FoloFile) -> Result<(&CustomMetadata, WorldWeightsMet
 }
 
 fn load_from_opened_file(file: &FoloFile) -> Result<(FlowWorldModel, WorldWeightsMeta)> {
-    let (_, meta) = parse_world_meta(file)?;
-    let c0 = meta.model.scale.spec_for_format(meta.spec).channels[0];
-    for (name, want_shape) in [
-        ("in_conv.weight", [c0, meta.model.in_channels(), 3, 3]),
-        ("out_conv.weight", [meta.model.latent_channels, c0, 3, 3]),
-    ] {
-        let ema_name = format!("ema.{name}");
-        if let Some(info) = file.info(&ema_name).or_else(|| file.info(name))
-            && info.shape.as_slice() != want_shape
-        {
-            return Err(WorldError::Invalid(format!(
-                "world tensor `{name}` has shape {:?}, expected {want_shape:?} for {:?}",
-                info.shape, meta.model
-            )));
-        }
-    }
-
-    let model = FlowWorldModel::new_for_spec(meta.model.clone(), meta.spec, &mut Rng::seed(0))?;
-    file.load_for_inference(&model)?;
-    model.eval();
-    Ok((model, meta))
+    load_folo_module(
+        file,
+        |f| Ok(parse_world_meta(f)?.1),
+        |f, meta| {
+            let c0 = meta.model.scale.spec_for_format(meta.spec).channels[0];
+            for (name, want_shape) in [
+                ("in_conv.weight", [c0, meta.model.in_channels(), 3, 3]),
+                ("out_conv.weight", [meta.model.latent_channels, c0, 3, 3]),
+            ] {
+                let ema_name = format!("ema.{name}");
+                if let Some(info) = f.info(&ema_name).or_else(|| f.info(name))
+                    && info.shape.as_slice() != want_shape
+                {
+                    return Err(WorldError::Invalid(format!(
+                        "world tensor `{name}` has shape {:?}, expected {want_shape:?} for {:?}",
+                        info.shape, meta.model
+                    )));
+                }
+            }
+            FlowWorldModel::new_for_spec(meta.model.clone(), meta.spec, &mut Rng::seed(0))
+        },
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -269,7 +333,10 @@ mod native {
     use folo_nn::optim::Optimizer;
     use folo_nn::{EmaState, LrSchedule};
 
-    use super::{WorldWeightsMeta, check_meta_matches_model, load_from_opened_file, parse_world_meta};
+    use super::{
+        WorldWeightsMeta, check_meta_matches_model, checked_weights_metadata, load_from_opened_file,
+        parse_world_meta,
+    };
     use crate::error::{Result, WorldError};
     use crate::model::FlowWorldModel;
 
@@ -280,17 +347,14 @@ mod native {
         meta: &WorldWeightsMeta,
         metrics: Option<serde_json::Value>,
     ) -> Result<()> {
-        check_meta_matches_model(model, meta)?;
-        let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
-        save_weights_any(path, &FileMetadata::from(cm), model)?;
+        save_weights_any(path, &checked_weights_metadata(model, meta, metrics)?, model)?;
         Ok(())
     }
 
     /// Open a `.folo` (`TaskKind::World`) weights or checkpoint file from disk into an eval-mode
     /// [`FlowWorldModel`].
     pub fn load_world_weights(path: impl AsRef<Path>) -> Result<(FlowWorldModel, WorldWeightsMeta)> {
-        let file = FoloFile::open(path)?;
-        load_from_opened_file(&file)
+        load_from_opened_file(&FoloFile::open(path)?)
     }
 
     /// Export unfused `F16` inference weights (`folo.dtype = "F16"`, `folo.task = "world"`) atomically to `path`.
@@ -302,9 +366,13 @@ mod native {
         meta: &WorldWeightsMeta,
         metrics: Option<serde_json::Value>,
     ) -> Result<()> {
-        check_meta_matches_model(model, meta)?;
-        let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
-        export_module_any(path, &FileMetadata::from(cm), model, FloatDType::F16, false)?;
+        export_module_any(
+            path,
+            &checked_weights_metadata(model, meta, metrics)?,
+            model,
+            FloatDType::F16,
+            false,
+        )?;
         Ok(())
     }
 

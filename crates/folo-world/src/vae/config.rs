@@ -15,10 +15,7 @@ use super::augment::VaeAugmentConfig;
 use super::loss::VaeLossConfig;
 use crate::error::{Result, check_range_usize};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::error::{
-    check_divisible_hw, check_finite_nonneg_f32, check_finite_nonneg_f64, check_finite_pos_f64,
-    check_half_open_01_f64, check_pos_usize,
-};
+use crate::error::{check_divisible_hw, check_pos_usize};
 
 /// Spatial 2× upsampling operator used by each decoder stage in [`super::WorldVae`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,31 +75,6 @@ impl WorldVaeConfig {
     /// Construct a [`WorldVaeConfig`] with the given `latent_channels` and spatial `downsample` (`4` or `8`).
     pub fn new(latent_channels: usize, downsample: usize) -> Self {
         Self { latent_channels, downsample, ..Self::default() }
-    }
-
-    /// Set the base convolutional channel width.
-    pub fn with_base_channels(mut self, base_channels: usize) -> Self {
-        self.base_channels = base_channels;
-        self
-    }
-
-    /// Set the latent normalization scale factor (`> 0.0`).
-    pub fn with_latent_scale(mut self, latent_scale: f32) -> Self {
-        self.latent_scale = latent_scale;
-        self
-    }
-
-    /// Set the [`folo_nn::GroupNorm`] group count (must divide `base_channels`).
-    pub fn with_groups(mut self, groups: usize) -> Self {
-        self.groups = groups;
-        self
-    }
-
-    /// Set the decoder 2× spatial upsampling strategy ([`VaeUpsample::Nearest`] or
-    /// [`VaeUpsample::PixelShuffle`]).
-    pub fn with_upsample(mut self, upsample: VaeUpsample) -> Self {
-        self.upsample = upsample;
-        self
     }
 
     /// Canonical informational `folo.arch` label (e.g. `"folo-world-vae-d8c8"`).
@@ -169,6 +141,18 @@ impl WorldVaeConfig {
         validate_latent_scale(self.latent_scale, "WorldVaeConfig::latent_scale")
     }
 }
+
+impl_with_setters!(WorldVaeConfig {
+    /// Set the base convolutional channel width.
+    with_base_channels(base_channels: usize) => base_channels,
+    /// Set the latent normalization scale factor (`> 0.0`).
+    with_latent_scale(latent_scale: f32) => latent_scale,
+    /// Set the [`folo_nn::GroupNorm`] group count (must divide `base_channels`).
+    with_groups(groups: usize) => groups,
+    /// Set the decoder 2× spatial upsampling strategy ([`VaeUpsample::Nearest`] or
+    /// [`VaeUpsample::PixelShuffle`]).
+    with_upsample(upsample: VaeUpsample) => upsample,
+});
 
 pub(super) fn validate_latent_scale(scale: f32, label: &str) -> Result<()> {
     invalid_if!(
@@ -297,30 +281,6 @@ impl Default for WorldVaeTrainConfig {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WorldVaeTrainConfig {
-    /// Enable or disable automatic mixed precision (`f16` autocast + [`folo_nn::amp::GradScaler`]).
-    pub fn with_amp(mut self, amp: bool) -> Self {
-        self.amp = amp;
-        self
-    }
-
-    /// Enable or disable `PC-PEMA` shadow weights for evaluation and best-weight export.
-    pub fn with_ema(mut self, use_ema: bool) -> Self {
-        self.use_ema = use_ema;
-        self
-    }
-
-    /// Set the linear KL warmup duration in epochs (`0` disables warmup).
-    pub fn with_kl_warmup_epochs(mut self, kl_warmup_epochs: u32) -> Self {
-        self.kl_warmup_epochs = kl_warmup_epochs;
-        self
-    }
-
-    /// Set the training-batch domain augmentation configuration.
-    pub fn with_augment(mut self, augment: VaeAugmentConfig) -> Self {
-        self.augment = augment;
-        self
-    }
-
     /// Compute the linearly warmed-up KL weight for 0-based `epoch`.
     ///
     /// When `kl_warmup_epochs == 0` or `loss.kl_weight <= 0.0`, returns `loss.kl_weight` unchanged.
@@ -344,14 +304,26 @@ impl WorldVaeTrainConfig {
         check_divisible_hw(self.image_size, self.vae.downsample, "WorldVaeTrainConfig::image_size")?;
         check_pos_usize(self.epochs as usize, "WorldVaeTrainConfig::epochs")?;
         check_pos_usize(self.batch_size, "WorldVaeTrainConfig::batch_size")?;
-        check_finite_pos_f64(self.lr0, "lr0")?;
-        check_half_open_01_f64(self.lrf, "lrf")?;
-        check_finite_nonneg_f64(self.weight_decay, "weight_decay")?;
-        check_half_open_01_f64(self.wsd_decay_fraction, "wsd_decay_fraction")?;
-        check_finite_nonneg_f32(self.grad_clip, "grad_clip")?;
-        if self.use_ema {
-            self.ema_power.validate()?;
-        }
-        Ok(())
+        crate::train::validate_wsd_optim_params(
+            self.lr0,
+            self.lrf,
+            self.weight_decay,
+            self.wsd_decay_fraction,
+            self.grad_clip,
+            self.use_ema,
+            &self.ema_power,
+        )
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+impl_with_setters!(WorldVaeTrainConfig {
+    /// Enable or disable automatic mixed precision (`f16` autocast + [`folo_nn::amp::GradScaler`]).
+    with_amp(amp: bool) => amp,
+    /// Enable or disable `PC-PEMA` shadow weights for evaluation and best-weight export.
+    with_ema(use_ema: bool) => use_ema,
+    /// Set the linear KL warmup duration in epochs (`0` disables warmup).
+    with_kl_warmup_epochs(kl_warmup_epochs: u32) => kl_warmup_epochs,
+    /// Set the training-batch domain augmentation configuration.
+    with_augment(augment: VaeAugmentConfig) => augment,
+});

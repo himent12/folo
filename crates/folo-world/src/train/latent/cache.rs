@@ -5,7 +5,8 @@ use folo_data::world::{ActionSpace, EpisodeTransitions, WorldDataset};
 
 use super::vae_fingerprint;
 use crate::codec::{
-    SpatialCodec, tensor_to_cpu_f32, to_device_if_needed, unpack_rgb24_to_chw_01, with_dataset_rgb24,
+    SpatialCodec, checked_latent_frame_elems, tensor_to_cpu_f32, to_device_if_needed,
+    unpack_dataset_rgb_chunk,
 };
 use crate::error::{Result, WorldError, check_divisible_hw, check_pos_usize};
 use crate::vae::WorldVae;
@@ -97,14 +98,7 @@ impl LatentEpisodeCache {
         check_divisible_hw(image_size, down, "LatentEpisodeCache: image_size")?;
         let hz = (h as usize) / down;
         let wz = (w as usize) / down;
-        let frame_elems = c_z
-            .checked_mul(hz)
-            .and_then(|v| v.checked_mul(wz))
-            .ok_or_else(|| WorldError::Invalid("LatentEpisodeCache: latent frame size overflow".into()))?;
-        let rgb_frame_bytes = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|hw| hw.checked_mul(3))
-            .ok_or_else(|| WorldError::Invalid("LatentEpisodeCache: RGB frame size overflow".into()))?;
+        let frame_elems = checked_latent_frame_elems(c_z, hz, wz, "LatentEpisodeCache")?;
 
         let device = vae.device();
         let _ng = no_grad();
@@ -123,21 +117,14 @@ impl LatentEpisodeCache {
             for start in (0..n).step_by(encode_batch_size) {
                 let end = (start + encode_batch_size).min(n);
                 let chunk_len = end - start;
-                let mut rgb_buf = vec![0.0f32; chunk_len * rgb_frame_bytes];
-                let mut rgb_flip_buf =
-                    if include_flipped { vec![0.0f32; chunk_len * rgb_frame_bytes] } else { Vec::new() };
-
-                for (bi, fi) in (start..end).enumerate() {
-                    let dst = &mut rgb_buf[bi * rgb_frame_bytes..(bi + 1) * rgb_frame_bytes];
-                    with_dataset_rgb24(ds, ep, fi, image_size, "LatentEpisodeCache", |rgb| {
-                        unpack_rgb24_to_chw_01(rgb, w as usize, h as usize, false, dst);
-                        if include_flipped {
-                            let dst_f = &mut rgb_flip_buf[bi * rgb_frame_bytes..(bi + 1) * rgb_frame_bytes];
-                            unpack_rgb24_to_chw_01(rgb, w as usize, h as usize, true, dst_f);
-                        }
-                    })?;
-                }
-
+                let (rgb_buf, rgb_flip_buf) = unpack_dataset_rgb_chunk(
+                    ds,
+                    ep,
+                    start..end,
+                    image_size,
+                    "LatentEpisodeCache",
+                    include_flipped,
+                )?;
                 let expected_elems = chunk_len * frame_elems;
                 latents.extend_from_slice(&encode_rgb_chunk(
                     vae,

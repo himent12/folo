@@ -9,7 +9,7 @@ use folo_nn::{
     MultiHeadAttentionConfig, RoPE2d, SinusoidalTimeEmbedding,
 };
 
-use super::{fused_ops, match_dtype};
+use super::{fused_ops, match_dtype, project_reward_done};
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError, check_pos_usize};
 
@@ -133,46 +133,11 @@ impl ActionEncoder {
     pub fn forward(&self, action: &Tensor, batch: usize) -> Result<Tensor> {
         match self {
             Self::DiscreteV1 { emb, num_actions, context_len } => {
-                check_discrete_dtype(action)?;
-                let ids = match action.dims() {
-                    [b] if *b == batch => action.clone(),
-                    [b, 1] if *b == batch => action.reshape([batch])?,
-                    [b, l] if *b == batch && *l == *context_len => {
-                        action.narrow(1, context_len - 1, 1)?.reshape([batch])?
-                    }
-                    dims => {
-                        return Err(WorldError::Invalid(format!(
-                            "discrete action must have shape [{batch}], [{batch}, 1], or [{batch}, {context_len}], got {dims:?} (num_actions={num_actions})"
-                        )));
-                    }
-                };
+                let ids = prepare_discrete_action(action, batch, *num_actions, *context_len, false)?;
                 Ok(emb.forward(&ids)?)
             }
             Self::Discrete { emb, proj, num_actions, context_len, slot_dim } => {
-                check_discrete_dtype(action)?;
-                let seq = match action.dims() {
-                    [b, l] if *b == batch && *l == *context_len => action.clone(),
-                    [b] | [b, 1] if *b == batch => {
-                        let cur =
-                            if action.rank() == 1 { action.reshape([batch, 1])? } else { action.clone() };
-                        if *context_len == 1 {
-                            cur
-                        } else {
-                            let pad = Tensor::full_with(
-                                [batch, context_len - 1],
-                                *num_actions as f64,
-                                cur.dtype(),
-                                cur.device(),
-                            )?;
-                            Tensor::cat(&[pad, cur], 1)?
-                        }
-                    }
-                    dims => {
-                        return Err(WorldError::Invalid(format!(
-                            "discrete action must have shape [{batch}, {context_len}], [{batch}], or [{batch}, 1], got {dims:?} (num_actions={num_actions})"
-                        )));
-                    }
-                };
+                let seq = prepare_discrete_action(action, batch, *num_actions, *context_len, true)?;
                 let embedded = emb
                     .forward(&seq.reshape([batch * context_len])?)?
                     .reshape([batch, context_len * slot_dim])?;
@@ -193,6 +158,45 @@ impl ActionEncoder {
                 Ok(fc2.forward(&fc1.forward(&with_flag)?.gelu()?)?)
             }
         }
+    }
+}
+
+fn prepare_discrete_action(
+    action: &Tensor,
+    batch: usize,
+    num_actions: usize,
+    context_len: usize,
+    want_seq: bool,
+) -> Result<Tensor> {
+    check_discrete_dtype(action)?;
+    match action.dims() {
+        [b, l] if *b == batch && *l == context_len => {
+            if want_seq {
+                Ok(action.clone())
+            } else {
+                Ok(action.narrow(1, context_len - 1, 1)?.reshape([batch])?)
+            }
+        }
+        [b] | [b, 1] if *b == batch => {
+            if !want_seq {
+                return Ok(if action.rank() == 1 { action.clone() } else { action.reshape([batch])? });
+            }
+            let cur = if action.rank() == 1 { action.reshape([batch, 1])? } else { action.clone() };
+            if context_len == 1 {
+                Ok(cur)
+            } else {
+                let pad = Tensor::full_with(
+                    [batch, context_len - 1],
+                    num_actions as f64,
+                    cur.dtype(),
+                    cur.device(),
+                )?;
+                Ok(Tensor::cat(&[pad, cur], 1)?)
+            }
+        }
+        dims => Err(WorldError::Invalid(format!(
+            "discrete action must have shape [{batch}, {context_len}], [{batch}], or [{batch}, 1], got {dims:?} (num_actions={num_actions})"
+        ))),
     }
 }
 
@@ -298,15 +302,13 @@ impl CondEmbed {
         format_spec: u32,
         rng: &mut Rng,
     ) -> Result<Self> {
-        let time_emb = SinusoidalTimeEmbedding::new(time_dim)?;
-        let time_fc1 = Linear::new(time_dim, cond_dim, true, rng);
-        let time_fc2 = Linear::new(cond_dim, cond_dim, true, rng);
-        let tau_emb = SinusoidalTimeEmbedding::new(time_dim)?;
-        let tau_fc1 = Linear::new(time_dim, cond_dim, true, rng);
-        let tau_fc2 = Linear::new(cond_dim, cond_dim, true, rng);
+        let mlp = |in_d, rng: &mut Rng| {
+            (Linear::new(in_d, cond_dim, true, rng), Linear::new(cond_dim, cond_dim, true, rng))
+        };
+        let (time_emb, (time_fc1, time_fc2)) = (SinusoidalTimeEmbedding::new(time_dim)?, mlp(time_dim, rng));
+        let (tau_emb, (tau_fc1, tau_fc2)) = (SinusoidalTimeEmbedding::new(time_dim)?, mlp(time_dim, rng));
         let action = ActionEncoder::new_with_spec(action_cfg, cond_dim, context_len, format_spec, rng)?;
-        let out_fc1 = Linear::new(cond_dim, cond_dim, true, rng);
-        let out_fc2 = Linear::new(cond_dim, cond_dim, true, rng);
+        let (out_fc1, out_fc2) = mlp(cond_dim, rng);
         Ok(Self { time_emb, time_fc1, time_fc2, tau_emb, tau_fc1, tau_fc2, action, out_fc1, out_fc2 })
     }
 
@@ -594,10 +596,7 @@ impl RewardDoneHead {
                 Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_c], 1)?
             }
         };
-        let h = self.fc1.forward(&joined)?.gelu()?;
-        let reward = self.reward_out.forward(&h)?;
-        let done_logits = self.done_out.forward(&h)?;
-        Ok((reward, done_logits))
+        project_reward_done(&self.fc1, &self.reward_out, &self.done_out, &joined)
     }
 }
 

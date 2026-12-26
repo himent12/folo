@@ -6,7 +6,7 @@ use folo_data::world::SequenceBatch;
 
 use crate::error::Result;
 use crate::model::{WorldModel, match_dtype};
-use crate::train::batch::{lane_indices_tensor, merge_selected_lanes, predict_self_forcing_frame};
+use crate::train::batch::run_selected_self_forcing_step;
 
 /// Deterministically select eligible non-boundary, unpadded batch lanes for BPTT Self-Forcing.
 pub(super) fn select_bptt_sf_lanes(
@@ -47,56 +47,33 @@ pub(super) fn apply_bptt_self_forcing<W: WorldModel + ?Sized>(
     selected_lanes: &[u32],
     rng: &mut Rng,
 ) -> Result<Tensor> {
-    let (b, cc, h, w) = gt_ctx.dims4()?;
-    let k_sel = selected_lanes.len();
-    debug_assert!(k_sel >= 1 && k_sel <= b);
+    let (b, cc, _, _) = gt_ctx.dims4()?;
     let cfg = model.config();
-    let l = cfg.context_len;
-    let c_z = cfg.latent_channels;
+    let (l, c_z) = (cfg.context_len, cfg.latent_channels);
+    debug_assert!(!selected_lanes.is_empty() && selected_lanes.len() <= b);
     debug_assert_eq!(cc, c_z * l);
-    let device = gt_ctx.device();
 
     let _ng = no_grad();
-    let all_selected = k_sel == b;
-    let (in_ctx, in_act, in_h) = if all_selected {
-        (prev_ctx.clone(), prev_act.clone(), prev_h_in.cloned())
-    } else {
-        let idx = lane_indices_tensor(selected_lanes, device)?;
-        (
-            prev_ctx.index_select(0, &idx)?,
-            prev_act.index_select(0, &idx)?,
-            prev_h_in.map(|hm| hm.index_select(0, &idx)).transpose()?,
-        )
-    };
-    let x_self = predict_self_forcing_frame(
+    let gt_last_f32 =
+        with_autocast(false, || match_dtype(&gt_ctx.narrow(1, c_z * (l - 1), c_z)?, DType::F32))?;
+    let next_last = run_selected_self_forcing_step(
         model,
-        &in_ctx,
-        &in_act,
-        in_h.as_ref(),
-        k_sel,
-        c_z,
-        h,
-        w,
+        gt_last_f32,
+        prev_ctx,
+        prev_act,
+        prev_h_in,
+        selected_lanes,
         None,
-        cfg.latent_space,
-        device,
         rng,
     )?;
-
-    with_autocast(false, || -> Result<Tensor> {
-        let next_last = if all_selected {
-            x_self
-        } else {
-            let gt_last_f32 = match_dtype(&gt_ctx.narrow(1, c_z * (l - 1), c_z)?, DType::F32)?;
-            merge_selected_lanes(gt_last_f32, x_self, selected_lanes, b, device)?
-        };
-        if l == 1 {
-            Ok(next_last)
-        } else {
+    if l == 1 {
+        Ok(next_last)
+    } else {
+        with_autocast(false, || {
             let prefix_f32 = match_dtype(&gt_ctx.narrow(1, 0, c_z * (l - 1))?, DType::F32)?;
             Ok(Tensor::cat(&[prefix_f32, next_last], 1)?)
-        }
-    })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -198,23 +175,17 @@ mod tests {
         }
 
         let make_batch = |b: usize, t: usize, c_z: usize, dones: Vec<u8>, step_mask: Vec<u8>| {
-            let plane = c_z * 64;
             let frames =
-                (0..b * t).flat_map(|i| std::iter::repeat_n(-0.8 + i as f32 * 0.05, plane)).collect();
-            SequenceBatch {
+                (0..b * t).flat_map(|i| std::iter::repeat_n(-0.8 + i as f32 * 0.05, c_z * 64)).collect();
+            crate::train::test_helpers::mk_seq_batch(
+                [b, t, c_z, 8, 8],
                 frames,
-                frames_u8: Vec::new(),
-                shape: [b, t, c_z, 8, 8],
-                actions_discrete: vec![1u32; b * (t - 1)],
-                actions_continuous: Vec::new(),
-                action_dim: 0,
-                rewards: Vec::new(),
+                vec![1u32; b * (t - 1)],
+                Vec::new(),
+                0,
                 dones,
-                frame_mask: vec![1u8; b * t],
                 step_mask,
-                meta: Vec::new(),
-                frame_boxes: None,
-            }
+            )
         };
         let obj = FlowObjective::new(FlowObjectiveConfig {
             context_noise_prob: 0.0,

@@ -2,8 +2,9 @@
 //! Forcing per-frame context noise augmentation helpers.
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+use folo_core::{DType, Tensor, no_grad, with_autocast};
 
+use super::{ConsistencyInputs, ConsistencySlice, lerp_x_t};
 use crate::error::{Result, WorldError, check_finite_nonneg_f32};
 use crate::model::{WorldModel, match_dtype};
 
@@ -63,83 +64,38 @@ pub fn apply_context_noise(
 
 /// Evaluate the detached 2-half-step teacher target `0.5 * (v_1 + v_2)` and differentiable student
 /// velocity `v_pred` on a deterministic leading `[0..k]` sub-batch slice, entirely on device.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_shortcut_predictions<W: WorldModel + ?Sized>(
     student: &W,
     teacher: &W,
-    x1_f32: &Tensor,
-    z0: &Tensor,
-    ctx_noisy: &Tensor,
-    tau_dev: &Tensor,
-    action_in: &Tensor,
-    memory: Option<&Tensor>,
-    batch: usize,
+    inputs: &ConsistencyInputs<'_>,
     dt: f32,
     batch_fraction: f32,
-    device: Device,
     rng: &mut Rng,
 ) -> Result<(Tensor, Tensor)> {
-    let k = ((batch as f64) * (batch_fraction as f64)).ceil().clamp(1.0, batch as f64) as usize;
-    let slice_b = |t: &Tensor| -> Result<Tensor> {
-        if k == batch { Ok(t.clone()) } else { Ok(t.narrow(0, 0, k)?.contiguous()?) }
-    };
-
-    let x1_sc = slice_b(x1_f32)?;
-    let z0_sc = slice_b(z0)?;
-    let ctx_sc = slice_b(ctx_noisy)?;
-    let tau_sc = slice_b(tau_dev)?;
-    let act_sc = slice_b(action_in)?;
-
+    let sub = ConsistencySlice::slice(inputs, batch_fraction)?;
     let (t_sc, x_t_sc) = with_autocast(false, || -> Result<(Tensor, Tensor)> {
         // Keep `t_mid = t_sc + dt <= 0.95` so small `dt < 0.05` never enters the models'
         // `max(1 - t, 0.05)` denominator floor, while matching `1 - 2 * dt` for all `dt >= 0.05`.
         let max_t = (1.0f32 - 2.0 * dt).min(0.95 - dt).max(0.0);
         let t_sc = if max_t == 0.0 {
-            Tensor::zeros_with([k], DType::F32, device)?
+            Tensor::zeros_with([sub.k], DType::F32, inputs.device)?
         } else {
-            Tensor::rand_uniform_on([k], 0.0, max_t, DType::F32, device, rng)?
+            Tensor::rand_uniform_on([sub.k], 0.0, max_t, DType::F32, inputs.device, rng)?
         };
-        let t_4d = t_sc.reshape([k, 1, 1, 1])?;
-        let one_minus = t_4d.rsub_scalar(1.0)?;
-        let x_t_sc = one_minus.mul(&z0_sc)?.add(&t_4d.mul(&x1_sc)?)?;
+        let (x_t_sc, _) = lerp_x_t(&sub.z0, &sub.x1, &t_sc, sub.k)?;
         Ok((t_sc, x_t_sc))
     })?;
-
-    // Teacher two-step integration strictly under `no_grad()` so gradients never enter teacher.
-    let v_target = {
-        let _ng = no_grad();
-        let mem_sc_det = memory.map(|m| slice_b(&m.detach())).transpose()?;
-        let out1 = teacher.predict_velocity_with_memory(
-            &x_t_sc,
-            &ctx_sc,
-            &t_sc,
-            &tau_sc,
-            &act_sc,
-            mem_sc_det.as_ref(),
-        )?;
-        let (v1_f32, x_mid, t_mid) = with_autocast(false, || -> Result<(Tensor, Tensor, Tensor)> {
-            let v1 = match_dtype(&out1.velocity, DType::F32)?;
-            let x_mid = x_t_sc.add(&v1.mul_scalar(dt)?)?;
-            let t_mid = t_sc.add_scalar(dt)?;
-            Ok((v1, x_mid, t_mid))
-        })?;
-        let out2 = teacher.predict_velocity_with_memory(
-            &x_mid,
-            &ctx_sc,
-            &t_mid,
-            &tau_sc,
-            &act_sc,
-            mem_sc_det.as_ref(),
-        )?;
-        with_autocast(false, || -> Result<Tensor> {
-            let v2 = match_dtype(&out2.velocity, DType::F32)?;
-            Ok(v1_f32.add(&v2)?.mul_scalar(0.5)?.detach())
-        })?
-    };
-
-    // Student prediction WITH grad (under caller's active autocast state for AMP F16).
-    let mem_sc = memory.map(slice_b).transpose()?;
-    let sc_pred =
-        student.predict_velocity_with_memory(&x_t_sc, &ctx_sc, &t_sc, &tau_sc, &act_sc, mem_sc.as_ref())?;
-    Ok((sc_pred.velocity, v_target))
+    sub.eval_two_step(
+        student,
+        teacher,
+        &x_t_sc,
+        &t_sc,
+        |v1| Ok((x_t_sc.add(&v1.mul_scalar(dt)?)?, t_sc.add_scalar(dt)?)),
+        |v1, v2_raw| {
+            with_autocast(false, || {
+                let v2 = match_dtype(v2_raw, DType::F32)?;
+                Ok(v1.add(&v2)?.mul_scalar(0.5)?.detach())
+            })
+        },
+    )
 }

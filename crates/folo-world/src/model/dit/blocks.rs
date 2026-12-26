@@ -11,7 +11,7 @@ use folo_nn::{
 };
 
 use super::super::blocks::max_reduce_safe;
-use super::super::{fused_ops, match_dtype, world_to_nn_err};
+use super::super::{fused_ops, match_dtype, project_reward_done, world_to_nn_err};
 use crate::error::{Result, WorldError};
 
 /// Bias-free SwiGLU feed-forward network (`w_down(silu(gate) * up)` with fused `w_gate_up`).
@@ -227,7 +227,7 @@ impl DiTBlock {
             self.mhc_attn.is_some() || self.mhc_mlp.is_some(),
             "DiTBlock::forward called on mHC-enabled block; use forward_streams on [B, S, N, D]"
         );
-        validate_tokens_cond(x, cond, "DiTBlock")?;
+        validate_batch_cond(x, cond, 3, "[B, N, D] tokens", "DiTBlock")?;
         self.forward_projected(x, self.adaln.forward(cond)?, rope2d, grid_h, grid_w)
     }
 
@@ -241,8 +241,27 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        validate_streams_cond(streams, cond, "DiTBlock::forward_streams")?;
+        validate_batch_cond(streams, cond, 4, "[B, S, N, D] streams", "DiTBlock::forward_streams")?;
         self.forward_streams_projected(streams, self.adaln.forward(cond)?, rope2d, grid_h, grid_w)
+    }
+
+    fn attn_branch(
+        &self,
+        x: &Tensor,
+        m: &folo_nn::AdaLNZeroMod,
+        rope2d: &RoPE2d,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Tensor> {
+        let h = self.norm1.forward_adaln(x, Some(&m.scale_msa), Some(&m.shift_msa))?;
+        let out = self.attn.forward_rope2d(&h, rope2d, grid_h, grid_w)?;
+        Ok(AdaLNZero::gate(&out, &m.gate_msa)?)
+    }
+
+    fn ffn_branch(&self, x: &Tensor, m: &folo_nn::AdaLNZeroMod) -> Result<Tensor> {
+        let h = self.norm2.forward_adaln(x, Some(&m.scale_mlp), Some(&m.shift_mlp))?;
+        let out = self.ffn.forward(&h)?;
+        Ok(AdaLNZero::gate(&out, &m.gate_mlp)?)
     }
 
     pub(super) fn forward_projected(
@@ -253,17 +272,10 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        let h_msa = self.norm1.forward_adaln(x, Some(&m.scale_msa), Some(&m.shift_msa))?;
-        let attn_out = self.attn.forward_rope2d(&h_msa, rope2d, grid_h, grid_w)?;
-        let attn_gated = AdaLNZero::gate(&attn_out, &m.gate_msa)?;
+        let attn_gated = self.attn_branch(x, &m, rope2d, grid_h, grid_w)?;
         let x = match_dtype(x, attn_gated.dtype())?.add(&attn_gated)?;
-
-        let h_mlp = self.norm2.forward_adaln(&x, Some(&m.scale_mlp), Some(&m.shift_mlp))?;
-        let ffn_out = self.ffn.forward(&h_mlp)?;
-        let ffn_gated = AdaLNZero::gate(&ffn_out, &m.gate_mlp)?;
-        let x = match_dtype(&x, ffn_gated.dtype())?.add(&ffn_gated)?;
-
-        Ok(x)
+        let ffn_gated = self.ffn_branch(&x, &m)?;
+        Ok(match_dtype(&x, ffn_gated.dtype())?.add(&ffn_gated)?)
     }
 
     pub(super) fn forward_streams_projected(
@@ -278,17 +290,9 @@ impl DiTBlock {
             return Err(WorldError::Invalid("DiTBlock::forward_streams requires mhc_streams >= 2".into()));
         };
         let streams = mhc_attn.forward_tokens(streams, |x_in| {
-            let h_msa = self.norm1.forward_adaln(x_in, Some(&m.scale_msa), Some(&m.shift_msa))?;
-            let attn_out =
-                self.attn.forward_rope2d(&h_msa, rope2d, grid_h, grid_w).map_err(world_to_nn_err)?;
-            AdaLNZero::gate(&attn_out, &m.gate_msa)
+            self.attn_branch(x_in, &m, rope2d, grid_h, grid_w).map_err(world_to_nn_err)
         })?;
-        let streams = mhc_mlp.forward_tokens(&streams, |x_in| {
-            let h_mlp = self.norm2.forward_adaln(x_in, Some(&m.scale_mlp), Some(&m.shift_mlp))?;
-            let ffn_out = self.ffn.forward(&h_mlp).map_err(world_to_nn_err)?;
-            AdaLNZero::gate(&ffn_out, &m.gate_mlp)
-        })?;
-        Ok(streams)
+        Ok(mhc_mlp.forward_tokens(&streams, |x_in| self.ffn_branch(x_in, &m).map_err(world_to_nn_err))?)
     }
 }
 
@@ -347,38 +351,23 @@ impl DiTRewardDoneHead {
 
     /// Predict `(reward_symlog [B, 1], done_logits [B, 2])` from `tokens [B, N, D]` and `cond [B, cond_dim]`.
     pub fn forward(&self, tokens: &Tensor, cond: &Tensor) -> Result<(Tensor, Tensor)> {
-        validate_tokens_cond(tokens, cond, "DiTRewardDoneHead")?;
+        validate_batch_cond(tokens, cond, 3, "[B, N, D] tokens", "DiTRewardDoneHead")?;
         let tok_mean = tokens.mean([1], false)?;
         let target_dt = tok_mean.dtype();
         let tok_max = max_reduce_safe(tokens, [1], target_dt)?;
         let cond_c = match_dtype(cond, target_dt)?;
         let joined = Tensor::cat(&[tok_mean, tok_max, cond_c], 1)?;
-        let h = self.fc1.forward(&joined)?.gelu()?;
-        let reward = self.reward_out.forward(&h)?;
-        let done_logits = self.done_out.forward(&h)?;
-        Ok((reward, done_logits))
+        project_reward_done(&self.fc1, &self.reward_out, &self.done_out, &joined)
     }
 }
 
-fn validate_tokens_cond(tokens: &Tensor, cond: &Tensor, op: &str) -> Result<()> {
-    let (bt, _, _) = tokens.dims3().map_err(|_| {
-        WorldError::Invalid(format!("{op}: expected [B, N, D] tokens, got {:?}", tokens.dims()))
-    })?;
+fn validate_batch_cond(x: &Tensor, cond: &Tensor, rank: usize, desc: &str, op: &str) -> Result<()> {
+    invalid_if!(x.rank() != rank, "{op}: expected {desc}, got {:?}", x.dims());
+    let bx = x.dims()[0];
     let (bc, _) = cond.dims2().map_err(|_| {
         WorldError::Invalid(format!("{op}: expected [B, cond_dim] cond, got {:?}", cond.dims()))
     })?;
-    invalid_if!(bt != bc, "{op}: batch mismatch (tokens {bt}, cond {bc})");
-    Ok(())
-}
-
-fn validate_streams_cond(streams: &Tensor, cond: &Tensor, op: &str) -> Result<()> {
-    let (bs, _, _, _) = streams.dims4().map_err(|_| {
-        WorldError::Invalid(format!("{op}: expected [B, S, N, D] streams, got {:?}", streams.dims()))
-    })?;
-    let (bc, _) = cond.dims2().map_err(|_| {
-        WorldError::Invalid(format!("{op}: expected [B, cond_dim] cond, got {:?}", cond.dims()))
-    })?;
-    invalid_if!(bs != bc, "{op}: batch mismatch (streams {bs}, cond {bc})");
+    invalid_if!(bx != bc, "{op}: batch mismatch ({desc} {bx}, cond {bc})");
     Ok(())
 }
 

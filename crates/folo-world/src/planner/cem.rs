@@ -223,6 +223,158 @@ impl DistState {
             Self::Continuous { means, .. } => DistWarmStart::Continuous { means },
         }
     }
+
+    /// Update discrete categorical probabilities or continuous Gaussian parameters from weighted
+    /// trajectory indices `(seq_idx, weight)` (`sum(weights) == 1.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_weighted(
+        &mut self,
+        action_space: &ActionSpace,
+        sequences: &[Vec<Action>],
+        weighted: &[(usize, f64)],
+        momentum: f32,
+        min_std: f32,
+        floor_scale: f32,
+        update_std: bool,
+    ) {
+        match (self, action_space) {
+            (Self::Discrete { probs, num_actions, uniform }, _) => {
+                let mom = f64::from(momentum);
+                let alpha = 1.0 - mom;
+                let floor = floor_scale * *uniform;
+                for (t, p_t) in probs.iter_mut().enumerate() {
+                    let mut counts = vec![0.0f64; *num_actions];
+                    for &(idx, w) in weighted {
+                        if let Action::Discrete(a) = sequences[idx][t] {
+                            counts[a as usize] += w;
+                        }
+                    }
+                    for a in 0..*num_actions {
+                        let blended = if momentum == 0.0 {
+                            counts[a] as f32
+                        } else {
+                            (mom * f64::from(p_t[a]) + alpha * counts[a]) as f32
+                        };
+                        p_t[a] = blended.max(floor);
+                    }
+                    normalize_probs(p_t);
+                }
+            }
+            (Self::Continuous { means, stds, dim }, ActionSpace::Continuous { low, high, .. }) => {
+                let mom = f64::from(momentum);
+                let alpha = 1.0 - mom;
+                for t in 0..means.len() {
+                    let mut e_mean = vec![0.0f64; *dim];
+                    for &(idx, w) in weighted {
+                        if let Action::Continuous(ref vals) = sequences[idx][t] {
+                            for d in 0..*dim {
+                                e_mean[d] += w * f64::from(vals[d]);
+                            }
+                        }
+                    }
+                    if update_std {
+                        let mut e_var = vec![0.0f64; *dim];
+                        for &(idx, w) in weighted {
+                            if let Action::Continuous(ref vals) = sequences[idx][t] {
+                                for d in 0..*dim {
+                                    let diff = f64::from(vals[d]) - e_mean[d];
+                                    e_var[d] += w * diff * diff;
+                                }
+                            }
+                        }
+                        for d in 0..*dim {
+                            let updated_std = mom * f64::from(stds[t][d]) + alpha * e_var[d].sqrt();
+                            stds[t][d] = updated_std.clamp(f64::from(min_std), f64::from(f32::MAX)) as f32;
+                        }
+                    }
+                    for d in 0..*dim {
+                        let updated_mean = if momentum == 0.0 {
+                            e_mean[d]
+                        } else {
+                            mom * f64::from(means[t][d]) + alpha * e_mean[d]
+                        };
+                        means[t][d] = (updated_mean as f32).clamp(low[d], high[d]);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+pub(crate) struct BestTracker {
+    pub ret: f64,
+    pub surv: f64,
+    pub seq: Vec<Action>,
+    pub imagined_steps: usize,
+    pub branches_evaluated: usize,
+}
+
+impl BestTracker {
+    pub(crate) fn new() -> Self {
+        Self { ret: f64::NEG_INFINITY, surv: 1.0, seq: Vec::new(), imagined_steps: 0, branches_evaluated: 0 }
+    }
+
+    pub(crate) fn consider(&mut self, ret: f64, surv: f64, seq: &[Action]) {
+        if self.seq.is_empty() || ret > self.ret {
+            self.ret = ret;
+            self.surv = surv;
+            self.seq = seq.to_vec();
+        }
+    }
+}
+
+pub(crate) struct DistRunOutput {
+    pub state: DistState,
+    pub best: BestTracker,
+    pub last_sequences: Vec<Vec<Action>>,
+    pub last_returns: Vec<f64>,
+    pub last_survivals: Vec<f64>,
+}
+
+/// Shared iterative distribution-optimization driver for CEM and MPPI.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_dist_iterations<'a, W: WorldModel>(
+    engine: &mut BatchedRolloutEngine<W>,
+    root_state: &BatchedRolloutState,
+    action_space: &ActionSpace,
+    config: &PlannerConfig,
+    rng: &mut Rng,
+    warm_start: Option<&DistWarmStart>,
+    scorer: &mut Option<&mut (dyn BranchScorer + 'a)>,
+    mut on_iter: impl FnMut(usize, &[f64], &mut DistState, &[Vec<Action>]),
+    use_sigma_decay: bool,
+) -> Result<DistRunOutput> {
+    let num_samples = config.num_samples;
+    let mut state = DistState::new(action_space, config.horizon, config.init_std, warm_start);
+    let mut best = BestTracker::new();
+    let (mut last_sequences, mut last_returns, mut last_survivals) = (Vec::new(), Vec::new(), Vec::new());
+
+    for iter in 0..config.iterations {
+        let sigma =
+            use_sigma_decay.then(|| (config.init_std * 0.7_f32.powi(iter as i32)).max(config.min_std));
+        let sequences = state.sample(action_space, num_samples, sigma, rng);
+        let eval = evaluate_trajectories(
+            engine,
+            root_state,
+            &sequences,
+            config,
+            iter as u64,
+            scorer.as_deref_mut(),
+        )?;
+        best.imagined_steps = best.imagined_steps.saturating_add(eval.imagined_steps);
+        best.branches_evaluated = best.branches_evaluated.saturating_add(num_samples);
+        for (idx, &ret) in eval.returns.iter().enumerate() {
+            best.consider(ret, eval.survivals[idx], &sequences[idx]);
+        }
+        on_iter(iter, &eval.returns, &mut state, &sequences);
+        if iter + 1 == config.iterations {
+            last_sequences = sequences;
+            last_returns = eval.returns;
+            last_survivals = eval.survivals;
+        }
+    }
+    Ok(DistRunOutput { state, best, last_sequences, last_returns, last_survivals })
 }
 
 /// Run Cross-Entropy Method trajectory optimization over `config.iterations` rounds.
@@ -236,99 +388,38 @@ pub(crate) fn plan_cem<'a, W: WorldModel>(
     warm_start: Option<&DistWarmStart>,
     mut scorer: Option<&mut (dyn BranchScorer + 'a)>,
 ) -> Result<(PlanResult, DistWarmStart)> {
-    let horizon = config.horizon;
-    let num_samples = config.num_samples;
-    let num_elites = config.num_elites;
-    let mut state = DistState::new(action_space, horizon, config.init_std, warm_start);
-
-    let mut best_return = f64::NEG_INFINITY;
-    let mut best_survival = 1.0f64;
-    let mut best_seq: Vec<Action> = Vec::new();
-    let mut imagined_steps = 0usize;
-    let mut branches_evaluated = 0usize;
-
-    for iter in 0..config.iterations {
-        let sequences = state.sample(action_space, num_samples, None, rng);
-
-        let eval = evaluate_trajectories(
-            engine,
-            root_state,
-            &sequences,
-            config,
-            iter as u64,
-            scorer.as_deref_mut(),
-        )?;
-        imagined_steps = imagined_steps.saturating_add(eval.imagined_steps);
-        branches_evaluated = branches_evaluated.saturating_add(num_samples);
-
-        let mut order: Vec<usize> = (0..num_samples).collect();
-        order.sort_by(|&a, &b| cmp_desc_f64(eval.returns[a], eval.returns[b]).then_with(|| a.cmp(&b)));
-
-        let iter_best = order[0];
-        if best_seq.is_empty() || eval.returns[iter_best] > best_return {
-            best_return = eval.returns[iter_best];
-            best_survival = eval.survivals[iter_best];
-            best_seq = sequences[iter_best].clone();
-        }
-
-        match (&mut state, action_space) {
-            (DistState::Discrete { probs, num_actions, uniform }, _) => {
-                let alpha = 1.0 - config.momentum;
-                let inv_elites = 1.0 / num_elites as f32;
-                let floor = if iter + 1 < config.iterations { 0.15 * *uniform } else { 1e-4 * *uniform };
-                for (t, p_t) in probs.iter_mut().enumerate() {
-                    let mut counts = vec![0.0f32; *num_actions];
-                    for &idx in &order[..num_elites] {
-                        if let Action::Discrete(a) = sequences[idx][t] {
-                            counts[a as usize] += inv_elites;
-                        }
-                    }
-                    for a in 0..*num_actions {
-                        p_t[a] = (config.momentum * p_t[a] + alpha * counts[a]).max(floor);
-                    }
-                    normalize_probs(p_t);
-                }
-            }
-            (DistState::Continuous { means, stds, dim }, ActionSpace::Continuous { low, high, .. }) => {
-                let mom = f64::from(config.momentum);
-                let alpha = 1.0 - mom;
-                let inv_elites = 1.0 / num_elites as f64;
-                for t in 0..horizon {
-                    let mut e_mean = vec![0.0f64; *dim];
-                    for &idx in &order[..num_elites] {
-                        if let Action::Continuous(ref vals) = sequences[idx][t] {
-                            for d in 0..*dim {
-                                e_mean[d] += f64::from(vals[d]) * inv_elites;
-                            }
-                        }
-                    }
-                    let mut e_var = vec![0.0f64; *dim];
-                    for &idx in &order[..num_elites] {
-                        if let Action::Continuous(ref vals) = sequences[idx][t] {
-                            for d in 0..*dim {
-                                let diff = f64::from(vals[d]) - e_mean[d];
-                                e_var[d] += diff * diff * inv_elites;
-                            }
-                        }
-                    }
-                    for d in 0..*dim {
-                        let updated_mean = mom * f64::from(means[t][d]) + alpha * e_mean[d];
-                        let updated_std = mom * f64::from(stds[t][d]) + alpha * e_var[d].sqrt();
-                        means[t][d] = (updated_mean as f32).clamp(low[d], high[d]);
-                        stds[t][d] = updated_std.clamp(f64::from(config.min_std), f64::from(f32::MAX)) as f32;
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
+    let DistRunOutput { state, best, .. } = run_dist_iterations(
+        engine,
+        root_state,
+        action_space,
+        config,
+        rng,
+        warm_start,
+        &mut scorer,
+        |iter, returns, state, sequences| {
+            let mut order: Vec<usize> = (0..config.num_samples).collect();
+            order.sort_by(|&a, &b| cmp_desc_f64(returns[a], returns[b]).then_with(|| a.cmp(&b)));
+            let inv = 1.0 / config.num_elites as f64;
+            let weighted: Vec<(usize, f64)> = order[..config.num_elites].iter().map(|&i| (i, inv)).collect();
+            let floor = if iter + 1 < config.iterations { 0.15 } else { 1e-4 };
+            state.update_weighted(
+                action_space,
+                sequences,
+                &weighted,
+                config.momentum,
+                config.min_std,
+                floor,
+                true,
+            );
+        },
+        false,
+    )?;
     let result = finalize_plan_result(
-        best_seq,
-        best_return,
-        best_survival,
-        branches_evaluated,
-        imagined_steps,
+        best.seq,
+        best.ret,
+        best.surv,
+        best.branches_evaluated,
+        best.imagined_steps,
         "Cem",
     )?;
     Ok((result, state.into_warm_start()))

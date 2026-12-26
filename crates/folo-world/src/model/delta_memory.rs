@@ -12,7 +12,7 @@ use folo_core::{DType, Tensor, with_autocast};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear, Module};
 
 use super::memory::{check_memory_channels, check_memory_features, safe_gn_groups};
-use super::{match_dtype, zero_conv2d};
+use super::{match_dtype, prepare_spatial_memory_input, residual_fuse_out, zero_conv2d};
 use crate::error::{Result, WorldError};
 
 /// Fast-head chrono timescale for retention decay `alpha = 1 - 1 / tau`.
@@ -240,28 +240,13 @@ impl DeltaMemoryCell {
     /// in `F32` when `None`).
     pub fn forward_opt(&self, feat: &Tensor, s_prev: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
         let (b, h, w) = check_memory_features("DeltaMemoryCell", feat, self.in_channels)?;
-        let expected_s = self.state_shape(b);
-        let owned_s0;
-        let s_prev_ref = match s_prev {
-            Some(sp) => {
-                invalid_if!(
-                    sp.dims() != expected_s,
-                    "DeltaMemoryCell: state shape {:?} does not match expected {expected_s:?}",
-                    sp.dims()
-                );
-                invalid_if!(
-                    sp.device() != feat.device(),
-                    "DeltaMemoryCell: state device {:?} does not match feat device {:?}",
-                    sp.device(),
-                    feat.device()
-                );
-                sp
-            }
-            None => {
-                owned_s0 = Tensor::zeros_with(expected_s, DType::F32, feat.device())?;
-                &owned_s0
-            }
-        };
+        let s_prev_t = prepare_spatial_memory_input(
+            s_prev,
+            self.state_shape(b),
+            DType::F32,
+            feat.device(),
+            "DeltaMemoryCell",
+        )?;
 
         let feat_norm = self.norm.forward(feat)?;
         let qkv = self.proj_qkv.forward(&feat_norm)?;
@@ -281,7 +266,7 @@ impl DeltaMemoryCell {
             let qkv_f32 = match_dtype(&qkv, DType::F32)?;
             let write_f32 = match_dtype(&write_logits, DType::F32)?;
             let gates_f32 = match_dtype(&gate_logits, DType::F32)?;
-            let s_prev_f32 = match_dtype(s_prev_ref, DType::F32)?;
+            let s_prev_f32 = match_dtype(&s_prev_t, DType::F32)?;
 
             let q_raw = qkv_f32.narrow(1, 0, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
             let k_raw = qkv_f32.narrow(1, c_mem, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
@@ -320,11 +305,7 @@ impl DeltaMemoryCell {
         })?;
 
         let o_comp = match_dtype(&o_f32, comp_dt)?;
-        let o_norm = self.out_norm.forward(&o_comp)?;
-        let feat_c = match_dtype(feat, o_norm.dtype())?;
-        let fuse_p = self.fuse_out.config().params();
-        let feat_out =
-            o_norm.conv2d_add(&self.fuse_out.weight, self.fuse_out.bias.as_ref(), &feat_c, &fuse_p)?;
+        let feat_out = residual_fuse_out(&self.out_norm, &self.fuse_out, &o_comp, feat)?;
         Ok((feat_out, s_next_4d))
     }
 }

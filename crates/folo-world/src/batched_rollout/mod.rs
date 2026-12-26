@@ -237,11 +237,7 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         &mut self,
         actions_per_step: &[impl AsRef<[Action]>],
     ) -> Result<Vec<BatchedRolloutStep>> {
-        let mut out = Vec::with_capacity(actions_per_step.len());
-        for actions in actions_per_step {
-            out.push(self.step_batch(actions.as_ref())?);
-        }
-        Ok(out)
+        self.rollout_batch_impl(actions_per_step, true)
     }
 
     /// Roll out a horizon of batched action slices in latent space without pixel decoding
@@ -250,10 +246,18 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         &mut self,
         actions_per_step: &[impl AsRef<[Action]>],
     ) -> Result<Vec<BatchedRolloutStep>> {
-        let mut out = Vec::with_capacity(actions_per_step.len());
-        for actions in actions_per_step {
-            out.push(self.step_batch_latents(actions.as_ref())?);
-        }
-        Ok(out)
+        self.rollout_batch_impl(actions_per_step, false)
+    }
+
+    fn rollout_batch_impl(
+        &mut self,
+        actions_per_step: &[impl AsRef<[Action]>],
+        decode_frames: bool,
+    ) -> Result<Vec<BatchedRolloutStep>> {
+        let cfg = *self.core.sample_config();
+        actions_per_step
+            .iter()
+            .map(|a| self.core.step_batch_inner(&self.model, a.as_ref(), None, &cfg, decode_frames))
+            .collect()
     }
 }

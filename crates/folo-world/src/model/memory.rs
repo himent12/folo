@@ -8,7 +8,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, UnaryOp};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module};
 
-use super::{match_dtype, zero_conv2d};
+use super::{match_dtype, prepare_spatial_memory_input, residual_fuse_out, zero_conv2d};
 use crate::config::MAX_MEMORY_CHANNELS;
 use crate::error::{Result, WorldError};
 
@@ -229,35 +229,14 @@ impl SpatialMemoryCell {
         write_gate: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
         let (b, h, w) = check_memory_features("SpatialMemoryCell", feat, self.in_channels)?;
-        let owned_h0;
-        let h_prev_ref = match h_prev {
-            Some(hp) => {
-                let (bh, c_mem, hh, wh) = hp.dims4().map_err(|_| {
-                    WorldError::Invalid(format!(
-                        "SpatialMemoryCell: h_prev must be [{b}, {}, {h}, {w}], got {:?}",
-                        self.mem_channels,
-                        hp.dims()
-                    ))
-                })?;
-                invalid_if!(
-                    (bh, c_mem, hh, wh) != (b, self.mem_channels, h, w),
-                    "SpatialMemoryCell: h_prev shape [{bh}, {c_mem}, {hh}, {wh}] does not match expected [{b}, {}, {h}, {w}]",
-                    self.mem_channels
-                );
-                invalid_if!(
-                    hp.device() != feat.device(),
-                    "SpatialMemoryCell: h_prev device {:?} does not match feat device {:?}",
-                    hp.device(),
-                    feat.device()
-                );
-                hp
-            }
-            None => {
-                let init_dt = if self.max_horizon_steps > 0 { DType::F32 } else { feat.dtype() };
-                owned_h0 = Tensor::zeros_with([b, self.mem_channels, h, w], init_dt, feat.device())?;
-                &owned_h0
-            }
-        };
+        let chrono = self.max_horizon_steps > 0;
+        let h_prev_t = prepare_spatial_memory_input(
+            h_prev,
+            [b, self.mem_channels, h, w],
+            if chrono { DType::F32 } else { feat.dtype() },
+            feat.device(),
+            "SpatialMemoryCell",
+        )?;
         if let Some(wg) = write_gate {
             let (bw, cw, hw, ww) = wg.dims4().map_err(|_| {
                 WorldError::Invalid(format!(
@@ -282,117 +261,74 @@ impl SpatialMemoryCell {
         let feat_norm = self.norm.forward(feat)?;
         let feat_proj = self.proj_in.forward(&feat_norm)?;
         let comp_dt = feat_proj.dtype();
-        let h_in = match_dtype(h_prev_ref, comp_dt)?;
+        let h_in = match_dtype(&h_prev_t, comp_dt)?;
         let is_gpu = feat.device().is_gpu();
+        let c = self.mem_channels;
+
         // Gate zero-copy `conv2d_act_cat` + fused activation on GPU: on CPU, `conv2d_act_cat`
         // dispatches Winograd / fused epilogue only under `no_grad()`, breaking bit-exact parity
         // with grad-enabled CPU passes across CPU ISAs.
-        let (z_f32_opt, z_raw_opt, h_cand) = if is_gpu {
+        let (z, h_cand) = if is_gpu {
             let gates_p = self.gates_conv.config().params();
-            if self.max_horizon_steps > 0 {
-                // Keep update-gate logits in F32 before sigmoid so tiny slow-lane rates
-                // (e.g. logit <= -20 or huge chrono horizons) never underflow to exact 0.0 in F16.
-                let gates = Tensor::conv2d_act_cat(
-                    &[&feat_proj, &h_in],
-                    &self.gates_conv.weight,
-                    self.gates_conv.bias.as_ref(),
-                    &gates_p,
-                    None,
-                )?;
-                let r = gates.narrow(1, 0, self.mem_channels)?.sigmoid()?;
-                let z_f32 = match_dtype(&gates.narrow(1, self.mem_channels, self.mem_channels)?, DType::F32)?
-                    .sigmoid()?;
-                let h_in_r = match_dtype(&h_in, r.dtype())?;
-                let rh = r.mul(&h_in_r)?;
-                let feat_proj_c = match_dtype(&feat_proj, rh.dtype())?;
-                let cand_p = self.cand_conv.config().params();
-                let h_cand = Tensor::conv2d_act_cat(
-                    &[&feat_proj_c, &rh],
-                    &self.cand_conv.weight,
-                    self.cand_conv.bias.as_ref(),
-                    &cand_p,
-                    Some(UnaryOp::Tanh),
-                )?;
-                (Some(z_f32), None, h_cand)
+            // Keep update-gate logits in F32 before sigmoid when chrono-initialized so tiny
+            // slow-lane rates never underflow to exact 0.0 in F16.
+            let act = (!chrono).then_some(UnaryOp::Sigmoid);
+            let gates = Tensor::conv2d_act_cat(
+                &[&feat_proj, &h_in],
+                &self.gates_conv.weight,
+                self.gates_conv.bias.as_ref(),
+                &gates_p,
+                act,
+            )?;
+            let r_raw = gates.narrow(1, 0, c)?;
+            let z_raw = gates.narrow(1, c, c)?;
+            let (r, z) = if chrono {
+                (r_raw.sigmoid()?, match_dtype(&z_raw, DType::F32)?.sigmoid()?)
             } else {
-                let gates = Tensor::conv2d_act_cat(
-                    &[&feat_proj, &h_in],
-                    &self.gates_conv.weight,
-                    self.gates_conv.bias.as_ref(),
-                    &gates_p,
-                    Some(UnaryOp::Sigmoid),
-                )?;
-                let r = gates.narrow(1, 0, self.mem_channels)?;
-                let z = gates.narrow(1, self.mem_channels, self.mem_channels)?;
-                let h_in_r = match_dtype(&h_in, r.dtype())?;
-                let rh = r.mul(&h_in_r)?;
-                let feat_proj_c = match_dtype(&feat_proj, rh.dtype())?;
-                let cand_p = self.cand_conv.config().params();
-                let h_cand = Tensor::conv2d_act_cat(
-                    &[&feat_proj_c, &rh],
-                    &self.cand_conv.weight,
-                    self.cand_conv.bias.as_ref(),
-                    &cand_p,
-                    Some(UnaryOp::Tanh),
-                )?;
-                (None, Some(z), h_cand)
-            }
+                (r_raw, z_raw)
+            };
+            let rh = r.mul(&match_dtype(&h_in, r.dtype())?)?;
+            let feat_proj_c = match_dtype(&feat_proj, rh.dtype())?;
+            let cand_p = self.cand_conv.config().params();
+            let h_cand = Tensor::conv2d_act_cat(
+                &[&feat_proj_c, &rh],
+                &self.cand_conv.weight,
+                self.cand_conv.bias.as_ref(),
+                &cand_p,
+                Some(UnaryOp::Tanh),
+            )?;
+            (z, h_cand)
         } else {
             let gate_in = Tensor::cat(&[feat_proj.clone(), h_in.clone()], 1)?;
             let gates = self.gates_conv.forward(&gate_in)?;
-            let r = gates.narrow(1, 0, self.mem_channels)?.sigmoid()?;
-            let z_logits = gates.narrow(1, self.mem_channels, self.mem_channels)?;
-            let (z_f32_opt, z_raw_opt) = if self.max_horizon_steps > 0 {
-                (Some(match_dtype(&z_logits, DType::F32)?.sigmoid()?), None)
-            } else {
-                (None, Some(z_logits.sigmoid()?))
-            };
+            let r = gates.narrow(1, 0, c)?.sigmoid()?;
+            let z_logits = gates.narrow(1, c, c)?;
+            let z =
+                if chrono { match_dtype(&z_logits, DType::F32)?.sigmoid()? } else { z_logits.sigmoid()? };
             let rh = r.mul(&match_dtype(&h_in, r.dtype())?)?;
             let cand_in = Tensor::cat(&[match_dtype(&feat_proj, rh.dtype())?, rh], 1)?;
             let h_cand = self.cand_conv.forward(&cand_in)?.tanh()?;
-            (z_f32_opt, z_raw_opt, h_cand)
+            (z, h_cand)
         };
 
+        let carry_dt = if chrono { DType::F32 } else { h_cand.dtype() };
+        let h_base = if chrono { match_dtype(&h_prev_t, DType::F32)? } else { match_dtype(&h_in, carry_dt)? };
+        let h_cand_c = match_dtype(&h_cand, carry_dt)?;
+        let z_c = match_dtype(&z, carry_dt)?;
+        let z_eff = match write_gate {
+            Some(wg) => z_c.mul(&match_dtype(wg, carry_dt)?)?,
+            None => z_c,
+        };
         // Algebraically identical to `(1 - z_eff) * h_prev + z_eff * h_cand`: during GPU `no_grad`
         // inference use `h_prev + z_eff * (h_cand - h_prev)` to eliminate the `1 - z_eff` dispatch,
         // while keeping the exact grad-invariant formula on CPU and when autograd is enabled.
-        let (h_next, h_for_norm) = if self.max_horizon_steps > 0 {
-            let z_f32 = z_f32_opt.expect("chrono z_f32");
-            let z_eff = match write_gate {
-                Some(wg) => z_f32.mul(&match_dtype(wg, DType::F32)?)?,
-                None => z_f32,
-            };
-            let h_prev_f32 = match_dtype(h_prev_ref, DType::F32)?;
-            let h_cand_f32 = match_dtype(&h_cand, DType::F32)?;
-            let h_next = if !is_gpu || folo_core::is_grad_enabled() {
-                z_eff.rsub_scalar(1.0)?.mul(&h_prev_f32)?.add(&z_eff.mul(&h_cand_f32)?)?
-            } else {
-                h_prev_f32.add(&z_eff.mul(&h_cand_f32.sub(&h_prev_f32)?)?)?
-            };
-            let h_for_norm = match_dtype(&h_next, comp_dt)?;
-            (h_next, h_for_norm)
+        let h_next = if !is_gpu || folo_core::is_grad_enabled() {
+            z_eff.rsub_scalar(1.0)?.mul(&h_base)?.add(&z_eff.mul(&h_cand_c)?)?
         } else {
-            let z = z_raw_opt.expect("legacy z");
-            let z_c = match_dtype(&z, h_cand.dtype())?;
-            let z_eff = match write_gate {
-                Some(wg) => z_c.mul(&match_dtype(wg, h_cand.dtype())?)?,
-                None => z_c,
-            };
-            let h_in_c = match_dtype(&h_in, h_cand.dtype())?;
-            let h_next = if !is_gpu || folo_core::is_grad_enabled() {
-                z_eff.rsub_scalar(1.0)?.mul(&h_in_c)?.add(&z_eff.mul(&h_cand)?)?
-            } else {
-                h_in_c.add(&z_eff.mul(&h_cand.sub(&h_in_c)?)?)?
-            };
-            let h_for_norm = h_next.clone();
-            (h_next, h_for_norm)
+            h_base.add(&z_eff.mul(&h_cand_c.sub(&h_base)?)?)?
         };
-
-        let h_norm = self.out_norm.forward(&h_for_norm)?;
-        let feat_c = match_dtype(feat, h_norm.dtype())?;
-        let fuse_p = self.fuse_out.config().params();
-        let feat_out =
-            h_norm.conv2d_add(&self.fuse_out.weight, self.fuse_out.bias.as_ref(), &feat_c, &fuse_p)?;
+        let h_for_norm = if chrono { match_dtype(&h_next, comp_dt)? } else { h_next.clone() };
+        let feat_out = residual_fuse_out(&self.out_norm, &self.fuse_out, &h_for_norm, feat)?;
         Ok((feat_out, h_next))
     }
 }
@@ -417,21 +353,78 @@ mod tests {
     use super::{SpatialMemoryCell, match_dtype};
     use crate::codec::{copy_module_weights, move_module_to, tensor_to_cpu_f32};
 
+    #[track_caller]
     fn assert_close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
         assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
         for (i, (a, b)) in
             tensor_to_cpu_f32(got).unwrap().into_iter().zip(tensor_to_cpu_f32(want).unwrap()).enumerate()
         {
-            assert!((a - b).abs() <= tol + tol * b.abs(), "{label}[{i}]: {a} vs {b} (tol={tol})");
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= tol + tol * b.abs(),
+                "{label}[{i}]: {a} vs {b} (tol={tol})"
+            );
+        }
+    }
+
+    fn test_gpu_device() -> Option<Device> {
+        folo_gpu::GpuContext::shared().ok().and_then(|ctx| {
+            (ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
+                .then(|| folo_gpu::init().ok())
+                .flatten()
+        })
+    }
+
+    fn randomize_fuse_out(cell: &SpatialMemoryCell, std: f32, rng: &mut Rng) {
+        let _ng = no_grad();
+        cell.fuse_out.weight.copy_from(&Tensor::randn(cell.fuse_out.weight.dims(), 0.0, std, rng)).unwrap();
+        if let Some(ref b) = cell.fuse_out.bias {
+            b.copy_from(&Tensor::randn(b.dims(), 0.0, 0.2, rng)).unwrap();
         }
     }
 
     fn clone_cell_to(src: &SpatialMemoryCell, dev: Device, dt: DType) -> SpatialMemoryCell {
-        let mut dst =
-            SpatialMemoryCell::new(src.in_channels(), src.mem_channels(), &mut Rng::seed(0)).unwrap();
+        let mut dst = SpatialMemoryCell::new_with_horizon(
+            src.in_channels(),
+            src.mem_channels(),
+            src.max_horizon_steps(),
+            &mut Rng::seed(0),
+        )
+        .unwrap();
         copy_module_weights(&dst, src).unwrap();
         move_module_to(&mut dst, dt, dev).unwrap();
         dst
+    }
+
+    #[track_caller]
+    fn assert_amp_grads_finite(
+        cell: &SpatialMemoryCell,
+        y: &Tensor,
+        h: &Tensor,
+        wy: &Tensor,
+        wh: &Tensor,
+        check_f32_dtype: bool,
+        tag: &str,
+    ) {
+        let grads = y
+            .to_dtype(DType::F32)
+            .unwrap()
+            .mul(wy)
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&match_dtype(h, DType::F32).unwrap().mul(wh).unwrap().mean_all().unwrap())
+            .unwrap()
+            .mul_scalar(65_536.0)
+            .unwrap()
+            .backward()
+            .unwrap();
+        for (name, p) in cell.named_parameters() {
+            let g = grads.get(&p).unwrap_or_else(|| panic!("{tag} missing grad {name}"));
+            if check_f32_dtype {
+                assert_eq!(g.dtype(), DType::F32);
+            }
+            assert!(tensor_to_cpu_f32(g).unwrap().iter().all(|v| v.is_finite()));
+        }
     }
 
     fn ref_memory_forward(cell: &SpatialMemoryCell, feat: &Tensor, h_prev: &Tensor) -> (Tensor, Tensor) {
@@ -460,17 +453,7 @@ mod tests {
     fn spatial_memory_cell_fused_parity_cpu_gpu_f16_amp_and_trace() {
         let mut rng = Rng::seed(1501);
         let cell_cpu = SpatialMemoryCell::new(16, 8, &mut rng).unwrap();
-        {
-            let _ng = no_grad();
-            cell_cpu
-                .fuse_out
-                .weight
-                .copy_from(&Tensor::randn(cell_cpu.fuse_out.weight.dims(), 0.0, 0.3, &mut rng))
-                .unwrap();
-            if let Some(ref b) = cell_cpu.fuse_out.bias {
-                b.copy_from(&Tensor::randn(b.dims(), 0.0, 0.2, &mut rng)).unwrap();
-            }
-        }
+        randomize_fuse_out(&cell_cpu, 0.3, &mut rng);
 
         // 1. CPU grad vs no_grad vs unfused reference bit-exact parity (B=1 & B=2).
         for batch in [1usize, 2] {
@@ -539,19 +522,12 @@ mod tests {
         }
 
         // 3. GPU F32, GPU F16, AMP (GradScaler), and isolated GPU fusion trace.
-        let Some(dev) = folo_gpu::GpuContext::shared().ok().and_then(|ctx| {
-            (ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-                .then(|| folo_gpu::init().ok())
-                .flatten()
-        }) else {
-            return;
-        };
+        let Some(dev) = test_gpu_device() else { return };
         let cell_gpu = clone_cell_to(&cell_cpu, dev, DType::F32);
         let (f1_g, f2_g, h0_g) =
             (f1.to_device(dev).unwrap(), f2.to_device(dev).unwrap(), h0.to_device(dev).unwrap());
         let (wy_g, wh_g) = (wy.to_device(dev).unwrap(), wh.to_device(dev).unwrap());
 
-        // Trace GPU no_grad dispatches on a private GpuContext.
         let (pctx, pdev) = (folo_gpu::GpuContext::new().unwrap(), Device::Gpu(8));
         folo_gpu::register(pctx.clone(), pdev).unwrap();
         let cell_trace = clone_cell_to(&cell_cpu, pdev, DType::F32);
@@ -579,7 +555,6 @@ mod tests {
             );
         }
 
-        // GPU F32 2-step BPTT backward parity.
         let (_, _, y2_gt, h2_gt, f1_gt, h0_gt, g_gt) =
             run_bptt(&|x, h| cell_gpu.forward(x, h).unwrap(), &f1_g, &f2_g, &h0_g, &wy_g, &wh_g);
         assert_close(&y2_gt, &y2_r, 3e-4, "gpu train y2");
@@ -600,24 +575,7 @@ mod tests {
             assert_eq!((y1_a.dtype(), h1_a.dtype()), (DType::F16, DType::F16));
             assert_close(&y1_a, &y1_r, 3e-2, "amp y1");
             assert_close(&h1_a, &h1_r, 3e-2, "amp h1");
-            let g_a = y1_a
-                .to_dtype(DType::F32)
-                .unwrap()
-                .mul(&wy_g)
-                .unwrap()
-                .mean_all()
-                .unwrap()
-                .add(&h1_a.to_dtype(DType::F32).unwrap().mul(&wh_g).unwrap().mean_all().unwrap())
-                .unwrap()
-                .mul_scalar(65_536.0)
-                .unwrap()
-                .backward()
-                .unwrap();
-            for (name, p) in cell_gpu.named_parameters() {
-                let g = g_a.get(&p).unwrap_or_else(|| panic!("amp missing grad {name}"));
-                assert_eq!(g.dtype(), DType::F32);
-                assert!(tensor_to_cpu_f32(g).unwrap().iter().all(|v| v.is_finite()));
-            }
+            assert_amp_grads_finite(&cell_gpu, &y1_a, &h1_a, &wy_g, &wh_g, true, "amp");
 
             let cell_f16 = clone_cell_to(&cell_cpu, dev, DType::F16);
             let _ng = no_grad();
@@ -659,10 +617,7 @@ mod tests {
 
     fn zero_blank_biases(cell: &SpatialMemoryCell) {
         let _ng = no_grad();
-        if let Some(ref b) = cell.proj_in.bias {
-            b.copy_from(&Tensor::zeros(b.dims())).unwrap();
-        }
-        if let Some(ref b) = cell.cand_conv.bias {
+        for b in [cell.proj_in.bias.as_ref(), cell.cand_conv.bias.as_ref()].into_iter().flatten() {
             b.copy_from(&Tensor::zeros(b.dims())).unwrap();
         }
     }
@@ -679,16 +634,11 @@ mod tests {
         let cb = tensor_to_cpu_f32(cell_chrono.gates_conv.bias.as_ref().unwrap()).unwrap();
         let lb = tensor_to_cpu_f32(cell_legacy.gates_conv.bias.as_ref().unwrap()).unwrap();
         assert!(lb[16..].iter().all(|&v| (v - -1.5).abs() < 1e-6));
-        assert!((cb[16] - -(3.0f32).ln()).abs() < 1e-4, "fast tau=4 bias: {}", cb[16]);
-        assert!((cb[23] - -(23.0f32).ln()).abs() < 1e-4, "fast tau=24 bias: {}", cb[23]);
-        assert!((cb[24] - -(23.0f32).ln()).abs() < 1e-4, "slow tau=24 bias: {}", cb[24]);
-        assert!((cb[31] - -(899.0f32).ln()).abs() < 1e-4, "slow tau=900 bias: {}", cb[31]);
-        for w in cb[16..].windows(2) {
-            assert!(w[1] <= w[0] + 1e-6, "chrono update biases must be non-increasing: {:?}", &cb[16..]);
+        for (i, tau) in [(16, 3.0f32), (23, 23.0), (24, 23.0), (31, 899.0)] {
+            assert!((cb[i] - -tau.ln()).abs() < 1e-4, "bias[{i}]={}", cb[i]);
         }
+        assert!(cb[16..].windows(2).all(|w| w[1] <= w[0] + 1e-6));
 
-        // Zero additive blank-input biases so `h = 0` is an exact blank fixed point, then unroll
-        // 300 blank/zero steps starting from a seeded memory state `h0`.
         zero_blank_biases(&cell_chrono);
         zero_blank_biases(&cell_legacy);
         let mut rng = Rng::seed(4202);
@@ -710,29 +660,20 @@ mod tests {
         }
         let legacy_norm: f32 = slow_slice(&h_legacy).iter().map(|v| v * v).sum::<f32>().sqrt()
             / h0_slow.iter().map(|v| v * v).sum::<f32>().sqrt();
-        let sim_chrono = cosine_sim(&h0_slow, &slow_slice(&h_chrono));
-        let sim_gated = cosine_sim(&h0_slow, &slow_slice(&h_gated));
-        assert!(legacy_norm < 1e-5, "legacy -1.5 bias should decay below 1e-5, got {legacy_norm}");
-        assert!(sim_chrono > 0.50, "chrono 900 slow-lane 300-step cosine sim {sim_chrono} <= 0.50");
-        assert!(sim_gated > 0.90, "chrono 900 + write_gate=0.05 cosine sim {sim_gated} <= 0.90");
+        assert!(legacy_norm < 1e-5, "legacy_norm={legacy_norm}");
+        assert!(cosine_sim(&h0_slow, &slow_slice(&h_chrono)) > 0.50);
+        assert!(cosine_sim(&h0_slow, &slow_slice(&h_gated)) > 0.90);
 
         // 2. Finite-difference gradient check on `forward_gated` (feat, h_prev, write_gate).
         let mut g_rng = Rng::seed(4203);
         let cell_g = SpatialMemoryCell::new_with_horizon(8, 4, 300, &mut g_rng).unwrap();
-        {
-            let _ng = no_grad();
-            cell_g.fuse_out.weight.copy_from(&Tensor::randn([8, 4, 1, 1], 0.0, 0.35, &mut g_rng)).unwrap();
-            if let Some(ref b) = cell_g.fuse_out.bias {
-                b.copy_from(&Tensor::randn([8], 0.0, 0.2, &mut g_rng)).unwrap();
-            }
-        }
+        randomize_fuse_out(&cell_g, 0.35, &mut g_rng);
         let feat = Tensor::randn([1, 8, 2, 2], 0.0, 0.4, &mut g_rng).requires_grad_();
         let h_in = Tensor::randn([1, 4, 2, 2], 0.0, 0.4, &mut g_rng).requires_grad_();
         let wg = Tensor::rand_uniform([1, 1, 2, 2], 0.1, 0.9, &mut g_rng).requires_grad_();
         let wf = Tensor::randn([1, 8, 2, 2], 0.0, 0.5, &mut g_rng);
         let wh = Tensor::randn([1, 4, 2, 2], 0.0, 0.5, &mut g_rng);
 
-        // Also check `h_prev = None` works cleanly.
         let (y_none, h_none) = cell_g.forward_gated(&feat.detach(), None, Some(&wg.detach())).unwrap();
         assert_eq!(
             (y_none.dims(), h_none.dims(), h_none.dtype()),
@@ -745,8 +686,7 @@ mod tests {
         };
         let grads = eval(&feat, &h_in, &wg).backward().unwrap();
         for (name, p) in cell_g.named_parameters() {
-            let v = grads.get(&p).unwrap().to_vec::<f32>().unwrap();
-            assert!(v.iter().all(|x| x.is_finite()), "non-finite grad on {name}");
+            assert!(grads.get(&p).unwrap().to_vec::<f32>().unwrap().iter().all(|x| x.is_finite()), "{name}");
         }
         let eps = 1e-3f32;
         for (label, target, kind) in [("feat", &feat, 0u8), ("h_in", &h_in, 1u8), ("write_gate", &wg, 2u8)] {
@@ -760,21 +700,13 @@ mod tests {
                     Tensor::from_vec(p, target.dims()).unwrap(),
                     Tensor::from_vec(m, target.dims()).unwrap(),
                 );
-                let (lp, lm) = match kind {
-                    0 => (
-                        eval(&tp, &h_in.detach(), &wg.detach()).item::<f32>().unwrap(),
-                        eval(&tm, &h_in.detach(), &wg.detach()).item::<f32>().unwrap(),
-                    ),
-                    1 => (
-                        eval(&feat.detach(), &tp, &wg.detach()).item::<f32>().unwrap(),
-                        eval(&feat.detach(), &tm, &wg.detach()).item::<f32>().unwrap(),
-                    ),
-                    _ => (
-                        eval(&feat.detach(), &h_in.detach(), &tp).item::<f32>().unwrap(),
-                        eval(&feat.detach(), &h_in.detach(), &tm).item::<f32>().unwrap(),
-                    ),
+                let run_one = |t: &Tensor| match kind {
+                    0 => eval(t, &h_in.detach(), &wg.detach()),
+                    1 => eval(&feat.detach(), t, &wg.detach()),
+                    _ => eval(&feat.detach(), &h_in.detach(), t),
                 };
-                let fd = (lp - lm) / (2.0 * eps);
+                let fd =
+                    (run_one(&tp).item::<f32>().unwrap() - run_one(&tm).item::<f32>().unwrap()) / (2.0 * eps);
                 assert!(
                     (ana[idx] - fd).abs() < 5e-3 + 2e-2 * fd.abs(),
                     "{label}[{idx}]: {} vs {fd}",
@@ -784,20 +716,11 @@ mod tests {
         }
 
         // 3. GPU F16 / AMP strict F32 state carry check.
-        let Some(dev) = folo_gpu::GpuContext::shared().ok().and_then(|ctx| {
-            (ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-                .then(|| folo_gpu::init().ok())
-                .flatten()
-        }) else {
-            return;
-        };
+        let Some(dev) = test_gpu_device() else { return };
         if !folo_core::backend::computes_f16(dev) {
             return;
         }
-        let mut cell_f16 = SpatialMemoryCell::new_with_horizon(8, 4, 300, &mut Rng::seed(0)).unwrap();
-        copy_module_weights(&cell_f16, &cell_g).unwrap();
-        move_module_to(&mut cell_f16, DType::F16, dev).unwrap();
-        // Exercise B = 2 (non-contiguous narrow view in F16 -> F32 cast and [B, 1, H, W] broadcast).
+        let cell_f16 = clone_cell_to(&cell_g, dev, DType::F16);
         let feat_b2 = Tensor::cat(&[feat.detach(), feat.detach().mul_scalar(-0.5).unwrap()], 0).unwrap();
         let h_in_b2 = Tensor::cat(&[h_in.detach(), h_in.detach().mul_scalar(0.25).unwrap()], 0).unwrap();
         let wg_b2 = Tensor::cat(&[wg.detach(), wg.detach().mul_scalar(0.5).unwrap()], 0).unwrap();
@@ -814,56 +737,45 @@ mod tests {
             assert_eq!((yf.dtype(), hf.dtype()), (DType::F16, DType::F32));
             assert_close(&yf, &y_ref, 3e-2, "gpu f16 chrono y (B=2)");
             assert_close(&hf, &h_ref, 3e-2, "gpu f16 chrono h_f32 (B=2)");
-        }
-        // Extreme slow-lane update (logit -20, sigmoid ~2e-9 < F16 min subnormal 6e-8) from zero
-        // previous state with nonzero candidate must NOT underflow to exact 0.0 under F16!
-        {
-            let _ng = no_grad();
+
+            // Extreme slow-lane update (logit -20, sigmoid ~2e-9) must NOT underflow under F16.
             let mut slow = SpatialMemoryCell::new_with_horizon(4, 2, 100_000_000, &mut Rng::seed(7)).unwrap();
             slow.gates_conv.weight.copy_from(&Tensor::zeros(slow.gates_conv.weight.dims())).unwrap();
-            if let Some(b) = slow.gates_conv.bias.as_ref() {
-                b.copy_from(&Tensor::from_vec(vec![0.0f32, 0.0, -20.0, -20.0], [4]).unwrap()).unwrap();
-            }
+            slow.gates_conv
+                .bias
+                .as_ref()
+                .unwrap()
+                .copy_from(&Tensor::from_vec(vec![0.0f32, 0.0, -20.0, -20.0], [4]).unwrap())
+                .unwrap();
             slow.cand_conv.weight.copy_from(&Tensor::zeros(slow.cand_conv.weight.dims())).unwrap();
-            if let Some(b) = slow.cand_conv.bias.as_ref() {
-                b.copy_from(&Tensor::from_vec(vec![1.0f32, 1.0], [2]).unwrap()).unwrap();
-            }
+            slow.cand_conv
+                .bias
+                .as_ref()
+                .unwrap()
+                .copy_from(&Tensor::from_vec(vec![1.0f32, 1.0], [2]).unwrap())
+                .unwrap();
             move_module_to(&mut slow, DType::F16, dev).unwrap();
             let f16 = Tensor::ones([1, 4, 2, 2]).to_dtype(DType::F16).unwrap().to_device(dev).unwrap();
             let h0 = Tensor::zeros_with([1, 2, 2, 2], DType::F32, dev).unwrap();
             let (_, h1) = slow.forward_gated(&f16, Some(&h0), None).unwrap();
             assert_eq!(h1.dtype(), DType::F32);
-            let h1_vals = tensor_to_cpu_f32(&h1).unwrap();
-            assert!(
-                h1_vals.iter().all(|&v| v > 1e-10 && v.is_finite()),
-                "F16 chrono update gate with logit -20 must preserve nonzero F32 update, got {h1_vals:?}"
-            );
+            assert!(tensor_to_cpu_f32(&h1).unwrap().iter().all(|&v| v > 1e-10 && v.is_finite()));
         }
-        let mut cell_amp = SpatialMemoryCell::new_with_horizon(8, 4, 300, &mut Rng::seed(0)).unwrap();
-        copy_module_weights(&cell_amp, &cell_g).unwrap();
-        move_module_to(&mut cell_amp, DType::F32, dev).unwrap();
+        let cell_amp = clone_cell_to(&cell_g, dev, DType::F32);
         let f_amp = feat.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_();
         let h_amp = h_in.detach().to_device(dev).unwrap().requires_grad_();
         let wg_amp = wg.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_();
         let (ya, ha) =
             with_autocast(true, || cell_amp.forward_gated(&f_amp, Some(&h_amp), Some(&wg_amp)).unwrap());
         assert_eq!((ya.dtype(), ha.dtype()), (DType::F16, DType::F32));
-        let ga = ya
-            .to_dtype(DType::F32)
-            .unwrap()
-            .mul(&wf.to_device(dev).unwrap())
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&ha.mul(&wh.to_device(dev).unwrap()).unwrap().mean_all().unwrap())
-            .unwrap()
-            .mul_scalar(65_536.0)
-            .unwrap()
-            .backward()
-            .unwrap();
-        for (name, p) in cell_amp.named_parameters() {
-            let g = ga.get(&p).unwrap_or_else(|| panic!("amp chrono missing grad {name}"));
-            assert!(tensor_to_cpu_f32(g).unwrap().iter().all(|v| v.is_finite()));
-        }
+        assert_amp_grads_finite(
+            &cell_amp,
+            &ya,
+            &ha,
+            &wf.to_device(dev).unwrap(),
+            &wh.to_device(dev).unwrap(),
+            false,
+            "amp chrono",
+        );
     }
 }

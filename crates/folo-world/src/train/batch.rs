@@ -54,6 +54,50 @@ pub(super) fn predict_self_forcing_frame<W: WorldModel + ?Sized>(
     })
 }
 
+/// Run detached 1-step `t = 0` self-forcing on compacted `selected_lanes` and merge the resulting
+/// frames into `gt_frame` (`[B, C_z, H, W]`, `F32`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_selected_self_forcing_step<W: WorldModel + ?Sized>(
+    model: &W,
+    gt_frame: Tensor,
+    src_ctx: &Tensor,
+    src_act: &Tensor,
+    src_h: Option<&Tensor>,
+    selected_lanes: &[u32],
+    amp: Option<bool>,
+    rng: &mut Rng,
+) -> Result<Tensor> {
+    let (b, c_z, h, w) = gt_frame.dims4()?;
+    let k_sel = selected_lanes.len();
+    let device = gt_frame.device();
+    let all_selected = k_sel == b;
+    let (in_ctx, in_act, in_h) = if all_selected {
+        (src_ctx.clone(), src_act.clone(), src_h.cloned())
+    } else {
+        let idx = lane_indices_tensor(selected_lanes, device)?;
+        (
+            src_ctx.index_select(0, &idx)?,
+            src_act.index_select(0, &idx)?,
+            src_h.map(|hm| hm.index_select(0, &idx)).transpose()?,
+        )
+    };
+    let x_self = predict_self_forcing_frame(
+        model,
+        &in_ctx,
+        &in_act,
+        in_h.as_ref(),
+        k_sel,
+        c_z,
+        h,
+        w,
+        amp,
+        model.config().latent_space,
+        device,
+        rng,
+    )?;
+    if all_selected { Ok(x_self) } else { merge_selected_lanes(gt_frame, x_self, selected_lanes, b, device) }
+}
+
 /// Merge `updates` (for batch rows `lanes`) into `base` (of batch size `b`) via a single
 /// `cat + index_select` without `0 * Inf/NaN` arithmetic.
 pub(super) fn merge_selected_lanes(
@@ -113,11 +157,7 @@ pub(super) fn unpack_target_step(
     let frame_elems = c_z * h * w;
     let ctx_elems = l * frame_elems;
     let act_step = offset + l - 1;
-    let target_ep_starts = if isolate_boundaries {
-        interior_ep_start_slots(batch, b, l, steps, offset)
-    } else {
-        vec![0usize; b]
-    };
+    let target_ep_starts = ep_start_slots(batch, b, l, steps, offset, isolate_boundaries);
     let mut ctx_buf = Vec::with_capacity(b * ctx_elems);
     let mut x1_buf = Vec::with_capacity(b * frame_elems);
     for (bi, &ep_start) in target_ep_starts.iter().enumerate() {
@@ -207,11 +247,7 @@ pub(super) fn unpack_batch(
             }
         }
         if any_valid {
-            let init_ep_starts = if isolate_boundaries {
-                interior_ep_start_slots(batch, b, l, steps, start_off)
-            } else {
-                vec![0usize; b]
-            };
+            let init_ep_starts = ep_start_slots(batch, b, l, steps, start_off, isolate_boundaries);
             let mut init_buf = Vec::with_capacity(b * ctx_elems);
             for (bi, &ep_start) in init_ep_starts.iter().enumerate() {
                 let base = bi * t * frame_elems + start_off * frame_elems;
@@ -220,11 +256,7 @@ pub(super) fn unpack_batch(
             let init_ctx = to_device_if_needed(Tensor::from_vec(init_buf, [b, c_z * l, h, w])?, device)?;
             let mut actions = Vec::with_capacity(sf_steps);
             for k in 0..sf_steps {
-                let step_ep_starts = if isolate_boundaries {
-                    interior_ep_start_slots(batch, b, l, steps, start_off + k)
-                } else {
-                    vec![0usize; b]
-                };
+                let step_ep_starts = ep_start_slots(batch, b, l, steps, start_off + k, isolate_boundaries);
                 let a_k = to_device_if_needed(
                     pack_action_window(
                         batch,
@@ -323,33 +355,16 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
         let next_frame = if selected_lanes.is_empty() {
             gt_f32
         } else {
-            let k_sel = selected_lanes.len();
-            let all_selected = k_sel == b;
-            let (in_ctx, in_act) = if all_selected {
-                (cur_ctx.clone(), chain.actions[step].clone())
-            } else {
-                let idx = lane_indices_tensor(&selected_lanes, device)?;
-                (cur_ctx.index_select(0, &idx)?, chain.actions[step].index_select(0, &idx)?)
-            };
-            let x_self = predict_self_forcing_frame(
+            run_selected_self_forcing_step(
                 model,
-                &in_ctx,
-                &in_act,
+                gt_f32,
+                &cur_ctx,
+                &chain.actions[step],
                 None,
-                k_sel,
-                c_z,
-                h,
-                w,
+                &selected_lanes,
                 Some(amp),
-                cfg.latent_space,
-                device,
                 rng,
-            )?;
-            if all_selected {
-                x_self
-            } else {
-                merge_selected_lanes(gt_f32, x_self, &selected_lanes, b, device)?
-            }
+            )?
         };
 
         let tail = cur_ctx.narrow(1, c_z, c_z * (l - 1))?;
@@ -368,17 +383,16 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
     Ok(cur_ctx)
 }
 
-/// For each batch lane, find the first post-boundary slot (`0..l`) within context window `offset`
-/// when an interior `dones != 0` occurs before the window's final action slot (`l - 1`).
-fn interior_ep_start_slots(
+fn ep_start_slots(
     batch: &SequenceBatch,
     b: usize,
     l: usize,
     steps: usize,
     offset: usize,
+    isolate_boundaries: bool,
 ) -> Vec<usize> {
     let mut ep_starts = vec![0usize; b];
-    if l > 1 && batch.dones.len() >= b * steps {
+    if isolate_boundaries && l > 1 && batch.dones.len() >= b * steps {
         for (bi, start_slot) in ep_starts.iter_mut().enumerate() {
             let mut s0 = 0usize;
             for slot in 0..(l - 1) {
@@ -425,38 +439,36 @@ fn pack_action_window(
     ep_start_slots: &[usize],
     force_last_valid: bool,
 ) -> Result<Tensor> {
+    let for_each_slot = |f: &mut dyn FnMut(usize, bool)| {
+        for (bi, &ep_start) in ep_start_slots.iter().enumerate() {
+            for slot in 0..l {
+                let idx = bi * steps + offset + slot;
+                let valid = slot >= ep_start
+                    && ((force_last_valid && slot + 1 == l)
+                        || batch.step_mask.get(idx).copied().unwrap_or(1) != 0);
+                f(idx, valid);
+            }
+        }
+    };
     match *action_cfg {
         WorldActionConfig::Discrete { num_actions } => {
             let null_idx = num_actions as u32;
             let mut a = Vec::with_capacity(b * l);
-            for (bi, &ep_start) in ep_start_slots.iter().enumerate() {
-                for slot in 0..l {
-                    let idx = bi * steps + offset + slot;
-                    let valid = slot >= ep_start
-                        && ((force_last_valid && slot + 1 == l)
-                            || batch.step_mask.get(idx).copied().unwrap_or(1) != 0);
-                    a.push(if valid { batch.actions_discrete[idx] } else { null_idx });
-                }
-            }
+            for_each_slot(&mut |idx, valid| {
+                a.push(if valid { batch.actions_discrete[idx] } else { null_idx })
+            });
             Ok(Tensor::from_vec(a, [b, l])?)
         }
         WorldActionConfig::Continuous { dim } => {
             let mut a = Vec::with_capacity(b * l * (dim + 1));
-            for (bi, &ep_start) in ep_start_slots.iter().enumerate() {
-                for slot in 0..l {
-                    let idx = bi * steps + offset + slot;
-                    let valid = slot >= ep_start
-                        && ((force_last_valid && slot + 1 == l)
-                            || batch.step_mask.get(idx).copied().unwrap_or(1) != 0);
-                    if valid {
-                        let off = idx * dim;
-                        a.extend_from_slice(&batch.actions_continuous[off..off + dim]);
-                        a.push(1.0);
-                    } else {
-                        a.extend(std::iter::repeat_n(0.0f32, dim + 1));
-                    }
+            for_each_slot(&mut |idx, valid| {
+                if valid {
+                    a.extend_from_slice(&batch.actions_continuous[idx * dim..(idx + 1) * dim]);
+                    a.push(1.0);
+                } else {
+                    a.extend(std::iter::repeat_n(0.0f32, dim + 1));
                 }
-            }
+            });
             Ok(Tensor::from_vec(a, [b, l, dim + 1])?)
         }
     }
@@ -469,34 +481,9 @@ mod tests {
     use super::*;
     use crate::config::{WorldModelConfig, WorldScale};
     use crate::model::{FlowWorldModel, VelocityOutput};
+    use crate::train::test_helpers::mk_seq_batch as mk_batch;
     use folo_core::is_grad_enabled;
     use folo_nn::Module;
-
-    fn mk_batch(
-        shape: [usize; 5],
-        frames: Vec<f32>,
-        disc: Vec<u32>,
-        cont: Vec<f32>,
-        action_dim: usize,
-        dones: Vec<u8>,
-        step_mask: Vec<u8>,
-    ) -> SequenceBatch {
-        let [b, t, _, _, _] = shape;
-        SequenceBatch {
-            frames,
-            frames_u8: Vec::new(),
-            shape,
-            actions_discrete: disc,
-            actions_continuous: cont,
-            action_dim,
-            rewards: vec![0.0; b * (t - 1)],
-            dones,
-            frame_mask: vec![1; b * t],
-            step_mask,
-            meta: Vec::new(),
-            frame_boxes: None,
-        }
-    }
 
     #[test]
     fn unpack_batch_masks_padded_step_mask_and_two_step_sf_and_latent_unclamped() {

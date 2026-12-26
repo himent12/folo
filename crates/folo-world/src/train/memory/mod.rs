@@ -250,24 +250,19 @@ mod tests {
         // Step k=0 uses act_step = 1: lane 0 = Running(0), lane 1 = Terminated(1), lane 2 = Truncated(2).
         let mut frames = vec![0.0f32; 3 * 4 * 3 * 8 * 8];
         rng.fill_normal(&mut frames, 0.0, 0.4);
-        let batch = SequenceBatch {
+        let batch = crate::train::test_helpers::mk_seq_batch(
+            [3, 4, 3, 8, 8],
             frames,
-            frames_u8: Vec::new(),
-            shape: [3, 4, 3, 8, 8],
-            actions_discrete: vec![0, 1, 0, 0, 1, 0, 0, 1, 0],
-            actions_continuous: Vec::new(),
-            action_dim: 0,
-            rewards: Vec::new(),
-            dones: vec![
+            vec![0, 1, 0, 0, 1, 0, 0, 1, 0],
+            Vec::new(),
+            0,
+            vec![
                 0, 0, 0, // lane 0: Running at act_step=1
                 0, 1, 0, // lane 1: Terminated at act_step=1
                 0, 2, 0, // lane 2: Truncated at act_step=1
             ],
-            frame_mask: vec![1; 3 * 4],
-            step_mask: vec![1; 3 * 3],
-            meta: Vec::new(),
-            frame_boxes: None,
-        };
+            vec![1; 3 * 3],
+        );
 
         let obj = FlowObjective::new(FlowObjectiveConfig {
             context_noise_prob: 0.0,

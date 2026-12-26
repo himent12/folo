@@ -1,8 +1,5 @@
 //! World-model scale presets, action-space descriptors, and validated model configuration.
 
-use std::fmt;
-use std::str::FromStr;
-
 use folo_api::{WorldActionSpace, WorldArch};
 use folo_data::world::ActionSpace;
 use serde::{Deserialize, Serialize};
@@ -145,19 +142,7 @@ impl WorldScale {
     }
 }
 
-impl fmt::Display for WorldScale {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for WorldScale {
-    type Err = WorldError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        Self::parse(s)
-    }
-}
+impl_display_from_str!(WorldScale);
 
 /// Action conditioning interface of a world model.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -245,7 +230,7 @@ pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
 
-fn is_zero_usize(v: &usize) -> bool {
+pub(crate) fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
@@ -344,55 +329,12 @@ impl WorldModelConfig {
         Self { scale, context_len, image_size, action, max_grid_hw: min_grid.max(32), ..Self::default() }
     }
 
-    /// Enable or disable the auxiliary symlog reward & done head.
-    pub fn with_reward_done(mut self, on: bool) -> Self {
-        self.predict_reward_done = on;
-        self
-    }
-
-    /// Enable or disable activation checkpointing during training.
-    pub fn with_grad_checkpoint(mut self, on: bool) -> Self {
-        self.grad_checkpoint = on;
-        self
-    }
-
-    /// Set the recurrent spatial bottleneck memory channel count (`0` disables recurrent memory).
-    pub fn with_memory_channels(mut self, channels: usize) -> Self {
-        self.memory_channels = channels;
-        self
-    }
-
-    /// Select the recurrent bottleneck memory architecture ([`MemoryKind::ConvGru`] or
-    /// [`MemoryKind::DeltaNet`]). Requires `memory_channels > 0` when non-default.
-    pub fn with_memory_kind(mut self, kind: MemoryKind) -> Self {
-        self.memory_kind = kind;
-        self
-    }
-
-    /// Set the maximum context noise level `tau_max` in `[0.0, 1.0]`.
-    pub fn with_max_context_noise(mut self, tau_max: f32) -> Self {
-        self.max_context_noise = tau_max;
-        self
-    }
-
-    /// Set the precomputed 2-D RoPE maximum bottleneck grid side.
-    pub fn with_max_grid_hw(mut self, max_grid_hw: usize) -> Self {
-        self.max_grid_hw = max_grid_hw;
-        self
-    }
-
     /// Configure this model to operate in a [`crate::SpatialCodec`] latent space with `latent_channels`
     /// channels per frame (`sets latent_space = true` so rollout engines require a paired codec even when
     /// `latent_channels == 3`).
     pub fn with_latent_channels(mut self, latent_channels: usize) -> Self {
         self.latent_channels = latent_channels;
         self.latent_space = true;
-        self
-    }
-
-    /// Explicitly mark whether this model operates in a [`crate::SpatialCodec`] latent space.
-    pub fn with_latent_space(mut self, on: bool) -> Self {
-        self.latent_space = on;
         self
     }
 
@@ -481,3 +423,21 @@ impl WorldModelConfig {
         self.latent_channels * self.context_len
     }
 }
+
+impl_with_setters!(WorldModelConfig {
+    /// Enable or disable the auxiliary symlog reward & done head.
+    with_reward_done(on: bool) => predict_reward_done,
+    /// Enable or disable activation checkpointing during training.
+    with_grad_checkpoint(on: bool) => grad_checkpoint,
+    /// Set the recurrent spatial bottleneck memory channel count (`0` disables recurrent memory).
+    with_memory_channels(channels: usize) => memory_channels,
+    /// Select the recurrent bottleneck memory architecture ([`MemoryKind::ConvGru`] or
+    /// [`MemoryKind::DeltaNet`]). Requires `memory_channels > 0` when non-default.
+    with_memory_kind(kind: MemoryKind) => memory_kind,
+    /// Set the maximum context noise level `tau_max` in `[0.0, 1.0]`.
+    with_max_context_noise(tau_max: f32) => max_context_noise,
+    /// Set the precomputed 2-D RoPE maximum bottleneck grid side.
+    with_max_grid_hw(max_grid_hw: usize) => max_grid_hw,
+    /// Explicitly mark whether this model operates in a [`crate::SpatialCodec`] latent space.
+    with_latent_space(on: bool) => latent_space,
+});

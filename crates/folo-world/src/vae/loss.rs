@@ -1,10 +1,12 @@
 //! Reconstruction + spatial-gradient + patch SSIM + Laplacian sharpness + KL divergence objective
 //! for [`super::WorldVae`].
 
-use folo_core::{DType, Device, Tensor, with_autocast};
+use folo_core::{DType, Tensor, with_autocast};
 use serde::{Deserialize, Serialize};
 
+use crate::codec::download_packed_scalars;
 use crate::error::{Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32};
+use crate::flow::{charbonnier_mean, charbonnier_mean_from_sq};
 use crate::model::match_dtype;
 
 /// Maximum PSNR reported in dB when MSE approaches zero.
@@ -156,12 +158,11 @@ impl VaeLoss {
             let l1_t = charbonnier_mean_from_sq(&sq, eps, eps_sq)?;
 
             let grad_t = if cfg.grad_weight > 0.0 && h >= 2 && w >= 2 {
-                let pred_dx = recon_f32.narrow(3, 1, w - 1)?.sub(&recon_f32.narrow(3, 0, w - 1)?)?;
-                let tgt_dx = target_f32.narrow(3, 1, w - 1)?.sub(&target_f32.narrow(3, 0, w - 1)?)?;
-                let pred_dy = recon_f32.narrow(2, 1, h - 1)?.sub(&recon_f32.narrow(2, 0, h - 1)?)?;
-                let tgt_dy = target_f32.narrow(2, 1, h - 1)?.sub(&target_f32.narrow(2, 0, h - 1)?)?;
-                let dx_l = charbonnier_mean(&pred_dx.sub(&tgt_dx)?, eps, eps_sq)?;
-                let dy_l = charbonnier_mean(&pred_dy.sub(&tgt_dy)?, eps, eps_sq)?;
+                // dx(recon) - dx(target) == dx(diff), algebraically equivalent with half the narrows.
+                let dx = diff.narrow(3, 1, w - 1)?.sub(&diff.narrow(3, 0, w - 1)?)?;
+                let dy = diff.narrow(2, 1, h - 1)?.sub(&diff.narrow(2, 0, h - 1)?)?;
+                let dx_l = charbonnier_mean(&dx, eps, eps_sq)?;
+                let dy_l = charbonnier_mean(&dy, eps, eps_sq)?;
                 Some(dx_l.add(&dy_l)?.mul_scalar(0.5)?)
             } else {
                 None
@@ -225,41 +226,19 @@ impl VaeLoss {
             let total =
                 total.ok_or_else(|| WorldError::Invalid("VaeLoss produced no active terms".into()))?;
 
-            // Single packed GPU->CPU readback for all scalar breakdown values (avoids extra syncs).
-            let mut packed = Vec::with_capacity(7);
-            for t in [&l1_t, &mse_t, &kl_t, &total] {
-                packed.push(t.detach().reshape([1])?);
-            }
-            let mut push_opt = |opt_t: &Option<Tensor>| -> Result<Option<usize>> {
-                match opt_t {
-                    Some(t) => {
-                        let idx = packed.len();
-                        packed.push(t.detach().reshape([1])?);
-                        Ok(Some(idx))
-                    }
-                    None => Ok(None),
-                }
-            };
-            let grad_idx = push_opt(&grad_t)?;
-            let ssim_idx = push_opt(&ssim_t)?;
-            let lap_idx = push_opt(&laplacian_t)?;
-            let vals = Tensor::cat(&packed, 0)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-            let (l1, mse, kl, total_value) = (vals[0], vals[1], vals[2], vals[3]);
-            let grad = grad_idx.map_or(0.0, |i| vals[i]);
-            let ssim_loss = ssim_idx.map_or(0.0, |i| vals[i]);
-            let laplacian = lap_idx.map_or(0.0, |i| vals[i]);
+            let [l1, mse, kl, total_value, grad, ssim_loss, laplacian] = download_packed_scalars([
+                Some(&l1_t),
+                Some(&mse_t),
+                Some(&kl_t),
+                Some(&total),
+                grad_t.as_ref(),
+                ssim_t.as_ref(),
+                laplacian_t.as_ref(),
+            ])?;
             let psnr = mse_to_psnr(mse);
             Ok(Self { total, l1, mse, grad, ssim_loss, laplacian, kl, total_value, psnr })
         })
     }
-}
-
-fn charbonnier_mean_from_sq(sq: &Tensor, eps: f32, eps_sq: f32) -> Result<Tensor> {
-    Ok(sq.add_scalar(eps_sq)?.sqrt()?.sub_scalar(eps)?.mean_all()?)
-}
-
-fn charbonnier_mean(diff: &Tensor, eps: f32, eps_sq: f32) -> Result<Tensor> {
-    charbonnier_mean_from_sq(&diff.square()?, eps, eps_sq)
 }
 
 /// Clamp finite negative rounding noise to `0.0` while preserving `NaN` (since `maximum_scalar`

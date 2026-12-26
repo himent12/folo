@@ -18,6 +18,7 @@ use crate::batched_rollout::{
 use crate::codec::tensor_to_cpu_f32;
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
+use crate::rollout::softmax_done_pair_f64;
 
 use super::PlannerConfig;
 
@@ -476,18 +477,9 @@ pub(crate) fn extract_step_scores(
             let mut alives = Vec::with_capacity(active_branches);
             for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
                 BatchedRolloutStep::check_done_pair("done_probs", branch, l0, l1)?;
-                let diff = f64::from(l0) - f64::from(l1);
-                let (p_done, p_alive) = if diff >= 0.0 {
-                    let e = (-diff).exp();
-                    let denom = 1.0 + e;
-                    (e / denom, 1.0 / denom)
-                } else {
-                    let e = diff.exp();
-                    let denom = 1.0 + e;
-                    (1.0 / denom, e / denom)
-                };
-                dones.push(p_done.clamp(0.0, 1.0));
-                alives.push(p_alive.clamp(0.0, 1.0));
+                let (p_done, p_alive) = softmax_done_pair_f64(l0, l1)?;
+                dones.push(p_done);
+                alives.push(p_alive);
             }
             (dones, alives)
         }
@@ -535,6 +527,15 @@ pub(crate) fn rollout_repeat_steps<'a, W: WorldModel>(
     Ok(())
 }
 
+#[inline]
+pub(crate) fn pad_actions_to_batch(step_actions: &mut Vec<Action>, batch_size: usize) {
+    if let Some(pad_action) = step_actions.first().cloned() {
+        while step_actions.len() < batch_size {
+            step_actions.push(pad_action.clone());
+        }
+    }
+}
+
 /// Evaluate `sequences` (each of length `config.horizon`) in chunks of `engine.batch_size()`
 /// starting from `root_state`, using `step_batch_latents` (zero pixel/VAE decoding).
 ///
@@ -579,10 +580,7 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
             for seq in chunk {
                 step_actions.push(seq[h].clone());
             }
-            let pad_action = step_actions[0].clone();
-            while step_actions.len() < batch_size {
-                step_actions.push(pad_action.clone());
-            }
+            pad_actions_to_batch(&mut step_actions, batch_size);
             rollout_repeat_steps(
                 engine,
                 &mut acc,

@@ -2,19 +2,16 @@
 //! O(1) counterfactual state branching ([`RolloutState`]), and [`folo_gpu::ForwardPlans::run_many`]
 //! command-list replay for zero-upload GPU stepping.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::{Action, DoneFlag};
-use folo_gpu::ForwardPlans;
 
 use crate::batched_rollout::helpers::{
-    PlanSlotKey, build_single_action_history, empty_batched_action_history, encode_context_rgb,
-    init_batched_memory, run_planned_rollout_step, validate_context_actions_len, validate_full_state,
-    validate_rollout_model,
+    RolloutPlanRunner, build_single_action_history, empty_batched_action_history, encode_context_rgb,
+    init_batched_memory, prepare_action_batch_tensor, sample_step_z0, validate_context_actions_len,
+    validate_full_state, validate_rollout_model,
 };
 use crate::codec::{
     images_to_context_tensor, neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite,
@@ -65,6 +62,35 @@ pub struct RolloutStep {
     pub step: u64,
 }
 
+/// Decode raw `[running, done]` logits into `(P(terminated), P(running))` in `f64` with full
+/// numerical stability across extreme finite `f32` logit magnitudes.
+#[inline]
+pub(crate) fn softmax_done_pair_f64(running: f32, done: f32) -> Result<(f64, f64)> {
+    let diff = f64::from(done) - f64::from(running);
+    invalid_if!(diff.is_nan(), "done_logits produced indeterminate probability: [{running}, {done}]");
+    let (p_done, p_alive) = if diff >= 0.0 {
+        let e = (-diff).exp();
+        let denom = 1.0 + e;
+        (1.0 / denom, e / denom)
+    } else {
+        let e = diff.exp();
+        let denom = 1.0 + e;
+        (e / denom, 1.0 / denom)
+    };
+    Ok((p_done.clamp(0.0, 1.0), p_alive.clamp(0.0, 1.0)))
+}
+
+/// Decode raw `[running, done]` logits into `Option<DoneFlag>` (`None` on indeterminate `NaN` or
+/// matching-sign infinities).
+#[inline]
+pub(crate) fn decode_done_flag_checked(running: f32, done: f32) -> Option<DoneFlag> {
+    if (f64::from(done) - f64::from(running)).is_nan() {
+        None
+    } else {
+        Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running })
+    }
+}
+
 impl RolloutStep {
     /// Download and convert [`Self::frame`] into an RGB [`Image`].
     pub fn frame_image(&self) -> Result<Image> {
@@ -109,13 +135,7 @@ impl RolloutStep {
     /// logits (`NaN` or matching-sign infinities) as an unavailable metric (`Ok(Some(None))`)
     /// rather than aborting evaluation, while still failing on invalid tensor shapes.
     pub(crate) fn done_checked(&self) -> Result<Option<Option<DoneFlag>>> {
-        let Some([running, done]) = self.done_logit_pair()? else {
-            return Ok(None);
-        };
-        if (f64::from(done) - f64::from(running)).is_nan() {
-            return Ok(Some(None));
-        }
-        Ok(Some(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running })))
+        Ok(self.done_logit_pair()?.map(|[running, done]| decode_done_flag_checked(running, done)))
     }
 
     /// Download and compute the numerically stable 2-class softmax termination probability
@@ -141,15 +161,7 @@ impl RolloutStep {
     /// computing probabilities. Returns an error on indeterminate differences (`NaN`, or
     /// matching-sign infinities).
     pub fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> {
-        let diff = f64::from(done) - f64::from(running);
-        invalid_if!(diff.is_nan(), "done_logits produced indeterminate probability: [{running}, {done}]");
-        let prob = if diff >= 0.0 {
-            1.0 / (1.0 + (-diff).exp())
-        } else {
-            let e = diff.exp();
-            e / (1.0 + e)
-        };
-        Ok((prob as f32).clamp(0.0, 1.0))
+        Ok((softmax_done_pair_f64(running, done)?.0 as f32).clamp(0.0, 1.0))
     }
 
     fn done_logit_pair(&self) -> Result<Option<[f32; 2]>> {
@@ -171,13 +183,9 @@ pub struct RolloutEngine<W: WorldModel> {
     model: W,
     sample_cfg: SampleConfig,
     state: RolloutState,
-    plans: ForwardPlans,
+    runner: RolloutPlanRunner,
     plans_enabled: AtomicBool,
-    slot_masks: HashMap<PlanSlotKey, u8>,
-    externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
-    device: Device,
-    dtype: DType,
 }
 
 impl<W: WorldModel> RolloutEngine<W> {
@@ -187,14 +195,13 @@ impl<W: WorldModel> RolloutEngine<W> {
     pub fn new(model: W, sample_cfg: SampleConfig, seed: u64) -> Result<Self> {
         sample_cfg.validate_for_codec(model.codec())?;
         model.eval();
-        let device = model.device();
-        let dtype = model.weight_dtype();
+        let runner = RolloutPlanRunner::new(&model);
+        let (device, dtype) = (runner.device, runner.dtype);
         let cfg = model.config();
         let (c_z, _ds, latent_h, latent_w) = validate_rollout_model(&model, "RolloutEngine::new")?;
         let context = Tensor::zeros_with([1, c_z * cfg.context_len, latent_h, latent_w], dtype, device)?;
         let action_history = empty_batched_action_history(&cfg.action, 1, cfg.context_len, dtype, device)?;
         let memory = init_batched_memory(&model, 1, [latent_h, latent_w], dtype, device)?;
-        let externals: Vec<Tensor> = model.named_tensors().into_iter().map(|nt| nt.tensor).collect();
         let use_history = model.supports_action_history() && cfg.context_len > 1;
         let discrete_actions = build_discrete_action_cache(&cfg.action, use_history, device)?;
 
@@ -202,13 +209,9 @@ impl<W: WorldModel> RolloutEngine<W> {
             model,
             sample_cfg,
             state: RolloutState { context, action_history, memory, step: 0, seed, rng_counter: 0 },
-            plans: ForwardPlans::new(),
+            runner,
             plans_enabled: AtomicBool::new(true),
-            slot_masks: HashMap::new(),
-            externals,
             discrete_actions,
-            device,
-            dtype,
         })
     }
 
@@ -237,7 +240,7 @@ impl<W: WorldModel> RolloutEngine<W> {
     /// Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).
     pub fn set_plans_enabled(&self, on: bool) {
         self.plans_enabled.store(on, Ordering::Relaxed);
-        self.plans.set_enabled(on);
+        self.runner.set_plans_enabled(on);
     }
 
     pub(crate) fn plans_enabled(&self) -> bool {
@@ -246,12 +249,12 @@ impl<W: WorldModel> RolloutEngine<W> {
 
     /// Number of GPU rollout steps answered from a cached [`ForwardPlans`] command list.
     pub fn plan_replays(&self) -> u64 {
-        self.plans.replays()
+        self.runner.plan_replays()
     }
 
     /// Reason the last GPU plan recording was declined, if any.
     pub fn plan_refusal(&self) -> Option<String> {
-        self.plans.refusal()
+        self.runner.plan_refusal()
     }
 
     /// Reset the context window from RGB [`Image`]s (oldest to newest), encoding them through
@@ -278,16 +281,11 @@ impl<W: WorldModel> RolloutEngine<W> {
             "RolloutEngine::reset_frames_with_actions",
         )?;
         let cfg = self.model.config();
-        let ctx_rgb =
-            images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device, self.dtype)?;
-        let ctx = encode_context_rgb(&self.model, ctx_rgb, 1, self.device, self.dtype, false)?;
-        let action_history = build_single_action_history(
-            &cfg.action,
-            cfg.context_len,
-            context_actions,
-            self.dtype,
-            self.device,
-        )?;
+        let (dev, dt) = (self.runner.device, self.runner.dtype);
+        let ctx_rgb = images_to_context_tensor(frames, cfg.context_len, cfg.image_size, dev, dt)?;
+        let ctx = encode_context_rgb(&self.model, ctx_rgb, 1, dev, dt, false)?;
+        let action_history =
+            build_single_action_history(&cfg.action, cfg.context_len, context_actions, dt, dev)?;
         self.reset_tensor_with_history(ctx, action_history, seed)
     }
 
@@ -295,8 +293,13 @@ impl<W: WorldModel> RolloutEngine<W> {
     /// action history to null tokens.
     pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
         let cfg = self.model.config();
-        let action_history =
-            empty_batched_action_history(&cfg.action, 1, cfg.context_len, self.dtype, self.device)?;
+        let action_history = empty_batched_action_history(
+            &cfg.action,
+            1,
+            cfg.context_len,
+            self.runner.dtype,
+            self.runner.device,
+        )?;
         self.reset_tensor_with_history(context, action_history, seed)
     }
 
@@ -317,8 +320,8 @@ impl<W: WorldModel> RolloutEngine<W> {
             b != 1 || c != expected_c,
             "RolloutEngine::reset_tensor: shape [{b}, {c}, {h}, {w}] does not match [1, {expected_c}, _, _]"
         );
-        let ctx = to_device_dtype(context.contiguous()?, self.device, self.dtype)?;
-        let memory = init_batched_memory(&self.model, 1, [h, w], self.dtype, self.device)?;
+        let ctx = to_device_dtype(context.contiguous()?, self.runner.device, self.runner.dtype)?;
+        let memory = init_batched_memory(&self.model, 1, [h, w], self.runner.dtype, self.runner.device)?;
         self.state = RolloutState {
             context: ctx,
             action_history,
@@ -343,8 +346,8 @@ impl<W: WorldModel> RolloutEngine<W> {
             &state.action_history,
             &state.memory,
             1,
-            self.device,
-            self.dtype,
+            self.runner.device,
+            self.runner.dtype,
             "RolloutEngine::restore_state",
         )?;
         self.state = state;
@@ -364,20 +367,21 @@ impl<W: WorldModel> RolloutEngine<W> {
         with_autocast(false, || -> Result<RolloutStep> {
             let (_, _, h, w) = self.state.context.dims4()?;
             let c_z = self.model.codec().latent_channels();
-            let z0 = if cfg.deterministic_init {
-                Tensor::zeros_with([1, c_z, h, w], self.dtype, self.device)?
-            } else {
-                let mut step_rng =
-                    Rng::seed(folo_data::mix_seed(&[self.state.seed, self.state.rng_counter, 0x574F_524C]));
-                Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?
-            };
+            let z0 = sample_step_z0(
+                1,
+                c_z,
+                h,
+                w,
+                self.state.seed,
+                self.state.rng_counter,
+                cfg.deterministic_init,
+                self.runner.dtype,
+                self.runner.device,
+            )?;
             let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
             let action_tensor = self.prepare_action_tensor(action, use_history)?;
-            let out = run_planned_rollout_step(
+            let out = self.runner.step(
                 &self.model,
-                &self.plans,
-                &mut self.slot_masks,
-                &self.externals,
                 &self.state.context,
                 &self.state.action_history,
                 self.state.memory.as_ref(),
@@ -385,10 +389,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                 &action_tensor,
                 cfg,
                 1,
-                h,
-                w,
-                self.device,
-                self.dtype,
+                [h, w],
                 use_history,
                 true,
                 false,
@@ -425,36 +426,21 @@ impl<W: WorldModel> RolloutEngine<W> {
     }
 
     fn prepare_action_tensor(&self, action: &Action, use_history: bool) -> Result<Tensor> {
-        match (&self.model.config().action, action) {
-            (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
-                let i = *idx as usize;
-                invalid_if!(i >= *num_actions, "discrete action {i} out of range 0..{num_actions}");
-                Ok(self.discrete_actions[i].clone())
-            }
-            (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-                invalid_if!(
-                    vals.len() != *dim,
-                    "continuous action length {} != expected dim {dim}",
-                    vals.len()
-                );
-                invalid_if!(
-                    vals.iter().any(|v| !v.is_finite()),
-                    "continuous action contains non-finite value"
-                );
-                let t = if use_history {
-                    let mut with_flag = Vec::with_capacity(*dim + 1);
-                    with_flag.extend_from_slice(vals);
-                    with_flag.push(1.0);
-                    Tensor::from_vec(with_flag, [1, 1, *dim + 1])?
-                } else {
-                    Tensor::from_slice(vals, [1, *dim])?
-                };
-                to_device_dtype(t, self.device, self.dtype)
-            }
-            (cfg, act) => {
-                Err(WorldError::Invalid(format!("action {act:?} does not match model action config {cfg:?}")))
-            }
+        if let (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) =
+            (&self.model.config().action, action)
+        {
+            let i = *idx as usize;
+            invalid_if!(i >= *num_actions, "discrete action {i} out of range 0..{num_actions}");
+            return Ok(self.discrete_actions[i].clone());
         }
+        prepare_action_batch_tensor(
+            &self.model.config().action,
+            std::slice::from_ref(action),
+            1,
+            use_history,
+            self.runner.dtype,
+            self.runner.device,
+        )
     }
 }
 

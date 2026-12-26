@@ -53,6 +53,45 @@ macro_rules! invalid_if {
     };
 }
 
+macro_rules! impl_with_setters {
+    ($ty:ty {
+        $(
+            $(#[$meta:meta])*
+            $fn_name:ident ( $arg:ident : $arg_ty:ty ) => $($field:ident).+
+        ),* $(,)?
+    }) => {
+        impl $ty {
+            $(
+                $(#[$meta])*
+                pub fn $fn_name(mut self, $arg: $arg_ty) -> Self {
+                    self.$($field).+ = $arg;
+                    self
+                }
+            )*
+        }
+    };
+}
+
+macro_rules! impl_display_from_str {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl std::fmt::Display for $ty {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str(self.as_str())
+                }
+            }
+
+            impl std::str::FromStr for $ty {
+                type Err = $crate::error::WorldError;
+
+                fn from_str(s: &str) -> $crate::error::Result<Self> {
+                    Self::parse(s)
+                }
+            }
+        )+
+    };
+}
+
 pub mod batched_rollout;
 pub mod codec;
 pub mod config;

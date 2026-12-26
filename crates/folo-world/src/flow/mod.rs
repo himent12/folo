@@ -8,7 +8,7 @@ mod meanflow;
 mod shortcut;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, with_autocast};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 
 pub use config::FlowObjectiveConfig;
 pub use meanflow::split_meanflow_target;
@@ -17,6 +17,7 @@ pub use shortcut::apply_context_noise;
 use meanflow::compute_meanflow_predictions;
 use shortcut::compute_shortcut_predictions;
 
+use crate::codec::to_device_if_needed;
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, match_dtype, symlog};
@@ -58,50 +59,109 @@ pub(crate) struct FlowLossTensors {
 impl FlowLossTensors {
     /// Download `[velocity, reward, done, shortcut, meanflow, total]` in a single packed GPU->CPU
     /// transfer, avoiding extra GPU allocations when optional terms are absent.
-    pub(crate) fn download_scalars(&self, device: Device) -> Result<[f32; 6]> {
-        let vals = with_autocast(false, || -> Result<Vec<f32>> {
-            let zero = || Tensor::zeros_with([1], DType::F32, device);
-            let vel = self.velocity.detach().reshape([1])?;
-            let rew = match &self.reward {
-                Some(r) => r.detach().reshape([1])?,
-                None => zero()?,
-            };
-            let done = match &self.done {
-                Some(d) => d.detach().reshape([1])?,
-                None => zero()?,
-            };
-            let tot = self.total.detach().reshape([1])?;
-            let mut parts = Vec::with_capacity(6);
-            parts.push(vel);
-            parts.push(rew);
-            parts.push(done);
-            if let Some(s) = &self.shortcut {
-                parts.push(s.detach().reshape([1])?);
-            }
-            if let Some(m) = &self.meanflow {
-                parts.push(m.detach().reshape([1])?);
-            }
-            parts.push(tot);
-            let packed = Tensor::cat(&parts, 0)?;
-            Ok(packed.to_device(Device::Cpu)?.to_vec::<f32>()?)
-        })?;
-        let mut idx = 3usize;
-        let shortcut = if self.shortcut.is_some() {
-            let v = vals[idx];
-            idx += 1;
-            v
-        } else {
-            0.0
-        };
-        let meanflow = if self.meanflow.is_some() {
-            let v = vals[idx];
-            idx += 1;
-            v
-        } else {
-            0.0
-        };
-        Ok([vals[0], vals[1], vals[2], shortcut, meanflow, vals[idx]])
+    pub(crate) fn download_scalars(&self, _device: Device) -> Result<[f32; 6]> {
+        crate::codec::download_packed_scalars([
+            Some(&self.velocity),
+            self.reward.as_ref(),
+            self.done.as_ref(),
+            self.shortcut.as_ref(),
+            self.meanflow.as_ref(),
+            Some(&self.total),
+        ])
     }
+}
+
+pub(super) struct ConsistencyInputs<'a> {
+    pub x1_f32: &'a Tensor,
+    pub z0: &'a Tensor,
+    pub ctx_noisy: &'a Tensor,
+    pub tau_dev: &'a Tensor,
+    pub action_in: &'a Tensor,
+    pub memory: Option<&'a Tensor>,
+    pub batch: usize,
+    pub device: Device,
+}
+
+pub(super) struct ConsistencySlice {
+    pub k: usize,
+    pub x1: Tensor,
+    pub z0: Tensor,
+    pub ctx: Tensor,
+    pub tau: Tensor,
+    pub act: Tensor,
+    pub mem_det: Option<Tensor>,
+    pub mem: Option<Tensor>,
+}
+
+impl ConsistencySlice {
+    pub(super) fn slice(inputs: &ConsistencyInputs<'_>, batch_fraction: f32) -> Result<Self> {
+        let batch = inputs.batch;
+        let k = ((batch as f64) * (batch_fraction as f64)).ceil().clamp(1.0, batch as f64) as usize;
+        let slice_b = |t: &Tensor| -> Result<Tensor> {
+            if k == batch { Ok(t.clone()) } else { Ok(t.narrow(0, 0, k)?.contiguous()?) }
+        };
+        let mem_det = inputs.memory.map(|m| slice_b(&m.detach())).transpose()?;
+        let mem = inputs.memory.map(slice_b).transpose()?;
+        Ok(Self {
+            k,
+            x1: slice_b(inputs.x1_f32)?,
+            z0: slice_b(inputs.z0)?,
+            ctx: slice_b(inputs.ctx_noisy)?,
+            tau: slice_b(inputs.tau_dev)?,
+            act: slice_b(inputs.action_in)?,
+            mem_det,
+            mem,
+        })
+    }
+
+    pub(super) fn eval_two_step<W: WorldModel + ?Sized>(
+        &self,
+        student: &W,
+        teacher: &W,
+        x_start: &Tensor,
+        t_start: &Tensor,
+        step_mid: impl FnOnce(&Tensor) -> Result<(Tensor, Tensor)>,
+        combine: impl FnOnce(&Tensor, &Tensor) -> Result<Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
+        let target = {
+            let _ng = no_grad();
+            let out1 = teacher.predict_velocity_with_memory(
+                x_start,
+                &self.ctx,
+                t_start,
+                &self.tau,
+                &self.act,
+                self.mem_det.as_ref(),
+            )?;
+            let v1_f32 = with_autocast(false, || match_dtype(&out1.velocity, DType::F32))?;
+            let (x_mid, t_mid) = with_autocast(false, || step_mid(&v1_f32))?;
+            let out2 = teacher.predict_velocity_with_memory(
+                &x_mid,
+                &self.ctx,
+                &t_mid,
+                &self.tau,
+                &self.act,
+                self.mem_det.as_ref(),
+            )?;
+            combine(&v1_f32, &out2.velocity)?
+        };
+        let pred = student.predict_velocity_with_memory(
+            x_start,
+            &self.ctx,
+            t_start,
+            &self.tau,
+            &self.act,
+            self.mem.as_ref(),
+        )?;
+        Ok((pred.velocity, target))
+    }
+}
+
+pub(super) fn lerp_x_t(z0: &Tensor, x1: &Tensor, t: &Tensor, batch: usize) -> Result<(Tensor, Tensor)> {
+    let t_4d = t.reshape([batch, 1, 1, 1])?;
+    let one_minus_t = t_4d.rsub_scalar(1.0)?;
+    let x_t = one_minus_t.mul(z0)?.add(&t_4d.mul(x1)?)?;
+    Ok((x_t, one_minus_t))
 }
 
 /// Linear Rectified Flow training objective.
@@ -288,14 +348,12 @@ impl FlowObjective {
                 }
             })
             .collect();
-        let t_dev = to_device_f32(&t_vals, [b], device)?;
-        let t_4d = t_dev.reshape([b, 1, 1, 1])?;
-        let one_minus_t = t_4d.rsub_scalar(1.0)?;
+        let t_dev = to_device_if_needed(Tensor::from_vec(t_vals, [b])?, device)?;
 
         // 2. Linear interpolant x_t = (1 - t) * z0 + t * x1, target velocity v* = x1 - z0.
         let x1_f32 = match_dtype(x1, DType::F32)?;
         let z0 = Tensor::randn_on([b, c, h, w], 0.0, 1.0, DType::F32, device, rng)?;
-        let x_t = one_minus_t.mul(&z0)?.add(&t_4d.mul(&x1_f32)?)?;
+        let (x_t, one_minus_t) = lerp_x_t(&z0, &x1_f32, &t_dev, b)?;
         let v_target = x1_f32.sub(&z0)?;
 
         // 3. Context noise augmentation: tau ~ U(0, tau_cap) with prob context_noise_prob.
@@ -309,7 +367,7 @@ impl FlowObjective {
                 }
             }
         }
-        let tau_dev = to_device_f32(&tau_vals, [b], device)?;
+        let tau_dev = to_device_if_needed(Tensor::from_vec(tau_vals, [b])?, device)?;
         let ctx_f32 = match_dtype(context, DType::F32)?;
         let ctx_noisy = if any_noise {
             let eps_c = Tensor::randn_on(ctx_f32.dims(), 0.0, 1.0, DType::F32, device, rng)?;
@@ -336,63 +394,55 @@ impl FlowObjective {
             model.predict_velocity_with_memory(&x_t, &ctx_noisy, &t_dev, &tau_dev, &action_in, memory)?;
         let memory_out = pred.memory_out;
 
-        // 5b. Optional Rectified-Flow Self-Consistency / Shortcut distillation (all ops on-device,
-        //     teacher 2-step target under `no_grad()`, student forward under caller's autocast).
-        let shortcut_pair = if cfg.shortcut_consistency_weight > 0.0 {
-            Some(compute_shortcut_predictions(
-                model,
-                teacher.unwrap_or(model),
-                &x1_f32,
-                &z0,
-                &ctx_noisy,
-                &tau_dev,
-                &action_in,
-                memory,
-                b,
-                cfg.shortcut_dt,
-                cfg.shortcut_batch_fraction,
-                device,
-                rng,
-            )?)
-        } else {
-            None
+        let consistency_in = ConsistencyInputs {
+            x1_f32: &x1_f32,
+            z0: &z0,
+            ctx_noisy: &ctx_noisy,
+            tau_dev: &tau_dev,
+            action_in: &action_in,
+            memory,
+            batch: b,
+            device,
         };
-
-        // 5c. Optional Split-MeanFlow algebraic interval-splitting consistency (zero JVP overhead,
-        //     pure first-order autograd on device, teacher strictly under `no_grad()`).
-        let meanflow_pair = if cfg.meanflow_weight > 0.0 {
-            Some(compute_meanflow_predictions(
-                model,
-                teacher.unwrap_or(model),
-                &x1_f32,
-                &z0,
-                &ctx_noisy,
-                &tau_dev,
-                &action_in,
-                memory,
-                b,
-                cfg.meanflow_batch_fraction,
-                cfg.meanflow_split_ratio,
-                device,
-                rng,
-            )?)
-        } else {
-            None
-        };
+        let teacher_ref = teacher.unwrap_or(model);
+        let shortcut_pair = (cfg.shortcut_consistency_weight > 0.0)
+            .then(|| {
+                compute_shortcut_predictions(
+                    model,
+                    teacher_ref,
+                    &consistency_in,
+                    cfg.shortcut_dt,
+                    cfg.shortcut_batch_fraction,
+                    rng,
+                )
+            })
+            .transpose()?;
+        let meanflow_pair = (cfg.meanflow_weight > 0.0)
+            .then(|| {
+                compute_meanflow_predictions(
+                    model,
+                    teacher_ref,
+                    &consistency_in,
+                    cfg.meanflow_batch_fraction,
+                    cfg.meanflow_split_ratio,
+                    rng,
+                )
+            })
+            .transpose()?;
 
         // 6. Compute losses in F32 with autocast off for numerical stability under AMP (staying on device).
         let loss = with_autocast(false, || -> Result<FlowLossTensors> {
             let v_pred = match_dtype(&pred.velocity, DType::F32)?;
             let diff = v_pred.sub(&v_target)?;
             let need_x1_err = cfg.x1_loss_weighting || cfg.l1_loss_weight > 0.0 || cfg.edge_loss_weight > 0.0;
-            let x1_err = if need_x1_err { Some(diff.mul(&one_minus_t)?) } else { None };
+            let x1_err = need_x1_err.then(|| diff.mul(&one_minus_t)).transpose()?;
             let mut vel_loss = if cfg.x1_loss_weighting {
                 x1_err.as_ref().expect("computed").square()?.mean_all()?
             } else {
                 diff.square()?.mean_all()?
             };
             if cfg.l1_loss_weight > 0.0 {
-                let charb_l1 = charbonnier_mean(x1_err.as_ref().expect("computed"))?;
+                let charb_l1 = charbonnier_mean(x1_err.as_ref().expect("computed"), 1e-2, 1e-4)?;
                 vel_loss = vel_loss.add(&charb_l1.mul_scalar(cfg.l1_loss_weight)?)?;
             }
             if cfg.edge_loss_weight > 0.0 && (h > 1 || w > 1) {
@@ -401,23 +451,9 @@ impl FlowObjective {
             }
             let mut total = vel_loss.clone();
 
-            let shortcut_opt = if let Some((v_pred_sc, v_target_sc)) = shortcut_pair {
-                let v_pred_f32 = match_dtype(&v_pred_sc, DType::F32)?;
-                let sc_loss = v_pred_f32.sub(&v_target_sc)?.square()?.mean_all()?;
-                total = total.add(&sc_loss.mul_scalar(cfg.shortcut_consistency_weight)?)?;
-                Some(sc_loss)
-            } else {
-                None
-            };
-
-            let meanflow_opt = if let Some((u_pred_mf, u_target_mf)) = meanflow_pair {
-                let u_pred_f32 = match_dtype(&u_pred_mf, DType::F32)?;
-                let mf_loss = u_pred_f32.sub(&u_target_mf)?.square()?.mean_all()?;
-                total = total.add(&mf_loss.mul_scalar(cfg.meanflow_weight)?)?;
-                Some(mf_loss)
-            } else {
-                None
-            };
+            let shortcut_opt =
+                add_consistency_mse(&mut total, shortcut_pair, cfg.shortcut_consistency_weight)?;
+            let meanflow_opt = add_consistency_mse(&mut total, meanflow_pair, cfg.meanflow_weight)?;
 
             let mut rew_loss_opt = None;
             if let (Some(r_pred), Some(r_tgt)) = (pred.reward, reward_target)
@@ -426,11 +462,7 @@ impl FlowObjective {
                 let r_pred_f32 = match_dtype(&r_pred, DType::F32)?;
                 let r_tgt_f32 = match_dtype(r_tgt, DType::F32)?.reshape([b, 1])?;
                 let r_sq = r_pred_f32.sub(&symlog(&r_tgt_f32)?)?.square()?;
-                let r_loss = if cfg.aux_low_t_weighting {
-                    r_sq.mul(&one_minus_t.reshape([b, 1])?)?.mean_all()?
-                } else {
-                    r_sq.mean_all()?
-                };
+                let r_loss = reduce_aux_loss(r_sq, cfg.aux_low_t_weighting, &one_minus_t.reshape([b, 1])?)?;
                 total = total.add(&r_loss.mul_scalar(cfg.reward_loss_weight)?)?;
                 rew_loss_opt = Some(r_loss);
             }
@@ -442,11 +474,7 @@ impl FlowObjective {
                 let log_probs = match_dtype(&d_logits, DType::F32)?.log_softmax(-1)?;
                 let weighted_oh = build_binary_one_hot_weighted(d_tgt, b, cfg.done_pos_weight, device)?;
                 let per_sample_ce = weighted_oh.mul(&log_probs)?.sum([1], false)?.neg()?;
-                let ce = if cfg.aux_low_t_weighting {
-                    per_sample_ce.mul(&one_minus_t.reshape([b])?)?.mean_all()?
-                } else {
-                    per_sample_ce.mean_all()?
-                };
+                let ce = reduce_aux_loss(per_sample_ce, cfg.aux_low_t_weighting, &one_minus_t.reshape([b])?)?;
                 total = total.add(&ce.mul_scalar(cfg.done_loss_weight)?)?;
                 done_loss_opt = Some(ce);
             }
@@ -464,12 +492,29 @@ impl FlowObjective {
     }
 }
 
-/// Zero-anchored smooth Charbonnier / Pseudo-Huber L1 loss `mean(sqrt(err^2 + 1e-4) - 1e-2)`.
-///
-/// Quadratic below `|err| ~ 0.01` (~1.27 RGB levels, preventing background chatter) and linear above,
-/// with exact `0.0` value at `err == 0`.
-fn charbonnier_mean(err: &Tensor) -> Result<Tensor> {
-    Ok(err.square()?.add_scalar(1e-4)?.sqrt()?.sub_scalar(1e-2)?.mean_all()?)
+fn add_consistency_mse(
+    total: &mut Tensor,
+    pair: Option<(Tensor, Tensor)>,
+    weight: f32,
+) -> Result<Option<Tensor>> {
+    let Some((pred, target)) = pair else { return Ok(None) };
+    let loss = match_dtype(&pred, DType::F32)?.sub(&target)?.square()?.mean_all()?;
+    *total = total.add(&loss.mul_scalar(weight)?)?;
+    Ok(Some(loss))
+}
+
+fn reduce_aux_loss(per_sample: Tensor, low_t_weighting: bool, weight: &Tensor) -> Result<Tensor> {
+    Ok(if low_t_weighting { per_sample.mul(weight)?.mean_all()? } else { per_sample.mean_all()? })
+}
+
+/// Zero-anchored smooth Charbonnier / Pseudo-Huber L1 loss `mean(sqrt(sq + eps^2) - eps)`.
+pub(crate) fn charbonnier_mean_from_sq(sq: &Tensor, eps: f32, eps_sq: f32) -> Result<Tensor> {
+    Ok(sq.add_scalar(eps_sq)?.sqrt()?.sub_scalar(eps)?.mean_all()?)
+}
+
+/// Zero-anchored smooth Charbonnier L1 loss over raw error `err`.
+pub(crate) fn charbonnier_mean(err: &Tensor, eps: f32, eps_sq: f32) -> Result<Tensor> {
+    charbonnier_mean_from_sq(&err.square()?, eps, eps_sq)
 }
 
 /// Edge-preserving spatial-gradient MSE loss on linear finite differences
@@ -496,11 +541,6 @@ fn spatial_gradient_mse(x1_err: &Tensor, h: usize, w: usize) -> Result<Tensor> {
     Ok(if count > 1.0 { total.mul_scalar(1.0 / count)? } else { total })
 }
 
-fn to_device_f32(vals: &[f32], shape: impl Into<folo_core::Shape>, device: Device) -> Result<Tensor> {
-    let t = Tensor::from_slice(vals, shape)?;
-    Ok(if device.is_cpu() { t } else { t.to_device(device)? })
-}
-
 fn apply_cfg_dropout(
     action: &Tensor,
     cfg: &WorldActionConfig,
@@ -513,15 +553,8 @@ fn apply_cfg_dropout(
     if drop_prob <= 0.0 {
         return Ok(action.clone());
     }
-    let mut dropped = vec![false; batch];
-    let mut any = false;
-    for flag in &mut dropped {
-        if rng.next_f32() < drop_prob {
-            *flag = true;
-            any = true;
-        }
-    }
-    if !any {
+    let dropped: Vec<bool> = (0..batch).map(|_| rng.next_f32() < drop_prob).collect();
+    if !dropped.iter().any(|&d| d) {
         return Ok(action.clone());
     }
     match *cfg {
@@ -533,14 +566,10 @@ fn apply_cfg_dropout(
             );
             let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
             let drop_idx = match action.dims() {
-                [b] if *b == batch => {
-                    let t = Tensor::from_vec(drop_u32, [1, batch])?;
-                    if device.is_cpu() { t } else { t.to_device(device)? }
-                }
+                [b] if *b == batch => to_device_if_needed(Tensor::from_vec(drop_u32, [1, batch])?, device)?,
                 [b, l] if *b == batch && (*l == context_len || *l == 1) => {
-                    let t = Tensor::from_vec(drop_u32, [1, batch, 1])?;
-                    let t = if device.is_cpu() { t } else { t.to_device(device)? };
-                    t.broadcast_to([1, batch, *l])?
+                    to_device_if_needed(Tensor::from_vec(drop_u32, [1, batch, 1])?, device)?
+                        .broadcast_to([1, batch, *l])?
                 }
                 dims => {
                     return Err(WorldError::Invalid(format!(
@@ -548,11 +577,9 @@ fn apply_cfg_dropout(
                     )));
                 }
             };
-            let action_dev =
-                if action.device() == device { action.clone() } else { action.to_device(device)? };
+            let action_dev = to_device_if_needed(action.clone(), device)?;
             let null_act = Tensor::full_with(action.dims(), num_actions as f64, action.dtype(), device)?;
-            let stacked = Tensor::stack(&[action_dev, null_act], 0)?;
-            Ok(stacked.gather(0, &drop_idx)?.squeeze(0)?)
+            Ok(Tensor::stack(&[action_dev, null_act], 0)?.gather(0, &drop_idx)?.squeeze(0)?)
         }
         WorldActionConfig::Continuous { dim } => {
             let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
@@ -570,10 +597,10 @@ fn apply_cfg_dropout(
                 }
             };
             let mask = if is_seq {
-                let m = to_device_f32(&keep, [batch, 1, 1], device)?;
+                let m = to_device_if_needed(Tensor::from_vec(keep, [batch, 1, 1])?, device)?;
                 if needs_flag { m.broadcast_to([batch, context_len, 1])?.contiguous()? } else { m }
             } else {
-                to_device_f32(&keep, [batch, 1], device)?
+                to_device_if_needed(Tensor::from_vec(keep, [batch, 1])?, device)?
             };
             let mask = match_dtype(&mask, action.dtype())?;
             let masked = action.mul(&mask)?;
@@ -602,11 +629,11 @@ fn build_binary_one_hot_weighted(
         "done_target length {} does not match batch size {batch}",
         done_target.numel()
     );
-    let on_dev =
-        if done_target.device() == device { done_target.clone() } else { done_target.to_device(device)? };
-    let flat = on_dev.contiguous()?.reshape([batch, 1])?.to_dtype(DType::F32)?;
-    let zero = Tensor::zeros_with([1, 1], DType::F32, device)?;
-    let is_done = flat.ne(&zero)?;
+    let flat = to_device_if_needed(done_target.clone(), device)?
+        .contiguous()?
+        .reshape([batch, 1])?
+        .to_dtype(DType::F32)?;
+    let is_done = flat.ne(&Tensor::zeros_with([1, 1], DType::F32, device)?)?;
     let col0 = is_done.rsub_scalar(1.0)?;
     let col1 = if pos_weight == 1.0 { is_done } else { is_done.mul_scalar(pos_weight)? };
     Ok(Tensor::cat(&[col0, col1], 1)?)

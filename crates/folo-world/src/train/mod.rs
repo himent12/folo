@@ -11,13 +11,18 @@ mod source;
 mod trainer;
 pub mod value;
 
-use folo_core::Tensor;
-use folo_core::rng::Rng;
-use folo_nn::LrSchedule;
-use folo_nn::amp::GradScaler;
-use folo_nn::optim::{GradAccumulator, Optimizer};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::error::Result;
+use folo_core::rng::Rng;
+use folo_core::{Device, Tensor};
+use folo_nn::amp::GradScaler;
+use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
+use folo_nn::{EmaPowerConfig, LrSchedule, Module};
+
+use crate::error::{
+    Result, check_finite_nonneg_f32, check_finite_nonneg_f64, check_finite_pos_f64, check_half_open_01_f64,
+};
 
 pub use config::{WorldOptimizerChoice, WorldTrainConfig};
 pub use latent::{CachedLatentEpisode, DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache};
@@ -26,6 +31,49 @@ pub use value::{
     DEFAULT_VALUE_TARGET_EMA_DECAY, ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig,
     ValueHeadTrainReport, ValueHeadTrainer, compute_lambda_returns,
 };
+
+pub(crate) fn validate_wsd_optim_params(
+    lr0: f64,
+    lrf: f64,
+    weight_decay: f64,
+    wsd_decay_fraction: f64,
+    grad_clip: f32,
+    use_ema: bool,
+    ema_power: &EmaPowerConfig,
+) -> Result<()> {
+    check_finite_pos_f64(lr0, "lr0")?;
+    check_half_open_01_f64(lrf, "lrf")?;
+    check_finite_nonneg_f64(weight_decay, "weight_decay")?;
+    check_half_open_01_f64(wsd_decay_fraction, "wsd_decay_fraction")?;
+    check_finite_nonneg_f32(grad_clip, "grad_clip")?;
+    if use_ema {
+        ema_power.validate()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn init_adamw(model: &dyn Module, lr: f64, weight_decay: f64) -> Result<AdamW> {
+    let groups = StandardGroups::from_module(model).into_groups(lr, 0.9, weight_decay);
+    Ok(AdamW::new(groups)?)
+}
+
+pub(crate) fn prepare_train_model<M: Module>(model: &mut M, device: Device) -> Result<()> {
+    if !device.is_cpu() {
+        model.to_device(device)?;
+    }
+    model.train();
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn should_run_eval(has_val: bool, eval_every: u32, epochs_done: u32, total_epochs: u32) -> bool {
+    has_val && eval_every > 0 && (epochs_done.is_multiple_of(eval_every) || epochs_done == total_epochs)
+}
+
+#[inline]
+pub(crate) fn is_stop_requested(stop: &Option<Arc<AtomicBool>>) -> bool {
+    stop.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+}
 
 pub(crate) fn build_wsd_schedule(
     epochs: u32,
@@ -121,4 +169,35 @@ pub(crate) fn backward_and_step(
         }
     }
     unscale_and_step(acc, scaler, optimizer, schedule, finite_loss, 1.0, grad_clip, on_step)
+}
+
+#[cfg(test)]
+pub(super) mod test_helpers {
+    use folo_data::world::SequenceBatch;
+
+    pub(super) fn mk_seq_batch(
+        shape: [usize; 5],
+        frames: Vec<f32>,
+        actions_discrete: Vec<u32>,
+        actions_continuous: Vec<f32>,
+        action_dim: usize,
+        dones: Vec<u8>,
+        step_mask: Vec<u8>,
+    ) -> SequenceBatch {
+        let [b, t, _, _, _] = shape;
+        SequenceBatch {
+            frames,
+            frames_u8: Vec::new(),
+            shape,
+            actions_discrete,
+            actions_continuous,
+            action_dim,
+            rewards: vec![0.0; b * (t - 1)],
+            dones,
+            frame_mask: vec![1; b * t],
+            step_mask,
+            meta: Vec::new(),
+            frame_boxes: None,
+        }
+    }
 }

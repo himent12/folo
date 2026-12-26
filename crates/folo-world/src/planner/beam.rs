@@ -15,7 +15,7 @@ use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 
 use super::cem::finalize_plan_result;
-use super::scoring::{BranchScorer, TrajectoryAccumulator, rollout_repeat_steps};
+use super::scoring::{BranchScorer, TrajectoryAccumulator, pad_actions_to_batch, rollout_repeat_steps};
 use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32, sample_continuous_perturbation};
 
 /// Persisted warm-start nominal action sequence for continuous beam search.
@@ -84,6 +84,59 @@ pub(crate) fn plan_beam<'a, W: WorldModel>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn score_beam_batch<'a, W: WorldModel>(
+    engine: &mut BatchedRolloutEngine<W>,
+    init_returns: Vec<f64>,
+    init_survivals: Vec<f64>,
+    step_actions: &mut Vec<Action>,
+    active: usize,
+    h: usize,
+    config: &PlannerConfig,
+    scorer: &mut Option<&mut (dyn BranchScorer + 'a)>,
+    imagined_steps: &mut usize,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    pad_actions_to_batch(step_actions, engine.batch_size());
+    let mut acc = TrajectoryAccumulator::from_initial(
+        init_returns,
+        init_survivals,
+        config.discount,
+        config.terminal_penalty,
+        config.survival_weighting,
+    )?;
+    rollout_repeat_steps(
+        engine,
+        &mut acc,
+        step_actions,
+        active,
+        h,
+        config.action_repeat,
+        scorer,
+        imagined_steps,
+    )?;
+    acc.finish_f64()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_for_beam(
+    p_idx: usize,
+    actions: &[Action],
+    h: usize,
+    action_space: &ActionSpace,
+    k: usize,
+    init_std: f32,
+    warm_start: Option<&BeamWarmStart>,
+    rng: &mut Rng,
+) -> Vec<Action> {
+    let nominal_hint = (p_idx == 0).then(|| warm_start.and_then(|ws| ws.nominal.get(h))).flatten();
+    expand_actions(action_space, k, init_std, nominal_hint, actions.last(), rng)
+}
+
+#[inline]
+fn cmp_candidate(ret_a: f64, idx_a: usize, ret_b: f64, idx_b: usize) -> Ordering {
+    cmp_desc_f64(ret_a, ret_b).then_with(|| idx_a.cmp(&idx_b))
+}
+
 /// Zero-extract on-device Beam Search using [`BatchedRolloutEngine::select_branches`] at every step.
 #[allow(clippy::too_many_arguments)]
 fn plan_beam_in_place<'a, W: WorldModel>(
@@ -98,7 +151,6 @@ fn plan_beam_in_place<'a, W: WorldModel>(
 ) -> Result<(PlanResult, BeamWarmStart)> {
     let batch_size = engine.batch_size();
     let horizon = config.horizon;
-    let repeat = config.action_repeat;
     engine.restore_state(root_state.clone())?;
 
     let mut beams = vec![FastBeam { slot: 0, actions: Vec::with_capacity(horizon), ret: 0.0, surv: 1.0 }];
@@ -108,22 +160,16 @@ fn plan_beam_in_place<'a, W: WorldModel>(
     let mut step_actions = Vec::with_capacity(batch_size);
 
     for h in 0..horizon {
-        let num_parents = beams.len();
-        let num_candidates = num_parents * k;
+        let num_candidates = beams.len() * k;
         branches_evaluated = branches_evaluated.saturating_add(num_candidates);
 
         // On step 0, all B slots already hold identical copies of `root_state`, so skip gathering.
         if h > 0 {
             gather_indices.clear();
             for beam in &beams {
-                for _ in 0..k {
-                    gather_indices.push(beam.slot);
-                }
+                gather_indices.extend(std::iter::repeat_n(beam.slot, k));
             }
-            let pad_slot = beams[0].slot;
-            while gather_indices.len() < batch_size {
-                gather_indices.push(pad_slot);
-            }
+            gather_indices.resize(batch_size, beams[0].slot);
             engine.select_branches(&gather_indices)?;
         }
 
@@ -133,9 +179,8 @@ fn plan_beam_in_place<'a, W: WorldModel>(
         step_actions.clear();
 
         for (p_idx, beam) in beams.iter().enumerate() {
-            let parent_last = beam.actions.last();
-            let nominal_hint = if p_idx == 0 { warm_start.and_then(|ws| ws.nominal.get(h)) } else { None };
-            let children = expand_actions(action_space, k, config.init_std, nominal_hint, parent_last, rng);
+            let children =
+                expand_for_beam(p_idx, &beam.actions, h, action_space, k, config.init_std, warm_start, rng);
             for act in children {
                 cand_returns.push(beam.ret);
                 cand_survivals.push(beam.surv);
@@ -143,39 +188,26 @@ fn plan_beam_in_place<'a, W: WorldModel>(
                 step_actions.push(act);
             }
         }
-        let pad_action = step_actions[0].clone();
-        while step_actions.len() < batch_size {
-            step_actions.push(pad_action.clone());
-        }
 
-        let mut acc = TrajectoryAccumulator::from_initial(
+        let (rets, survs) = score_beam_batch(
+            engine,
             cand_returns,
             cand_survivals,
-            config.discount,
-            config.terminal_penalty,
-            config.survival_weighting,
-        )?;
-        rollout_repeat_steps(
-            engine,
-            &mut acc,
-            &step_actions,
+            &mut step_actions,
             num_candidates,
             h,
-            repeat,
+            config,
             &mut scorer,
             &mut imagined_steps,
         )?;
 
-        let rets = acc.returns_f64();
-        let survs = acc.survivals_f64();
         let mut order: Vec<usize> = (0..num_candidates).collect();
-        order.sort_by(|&a, &b| cmp_desc_f64(rets[a], rets[b]).then_with(|| a.cmp(&b)));
+        order.sort_by(|&a, &b| cmp_candidate(rets[a], a, rets[b], b));
 
         let keep = num_candidates.min(config.beam_width);
         let mut next_beams = Vec::with_capacity(keep);
         for &cand_idx in &order[..keep] {
-            let parent_idx = cand_idx / k;
-            let mut seq = beams[parent_idx].actions.clone();
+            let mut seq = beams[cand_idx / k].actions.clone();
             seq.push(cand_actions[cand_idx].clone());
             next_beams.push(FastBeam {
                 slot: cand_idx,
@@ -205,7 +237,6 @@ fn plan_beam_chunked<'a, W: WorldModel>(
 ) -> Result<(PlanResult, BeamWarmStart)> {
     let batch_size = engine.batch_size();
     let horizon = config.horizon;
-    let repeat = config.action_repeat;
     let initial_single = root_state.branch_state(0)?;
 
     let mut beams = vec![ChunkedBeam {
@@ -227,9 +258,8 @@ fn plan_beam_chunked<'a, W: WorldModel>(
         let need_child_states = h + 1 < horizon;
 
         for (p_idx, beam) in beams.iter().enumerate() {
-            let parent_last = beam.actions.last();
-            let nominal_hint = if p_idx == 0 { warm_start.and_then(|ws| ws.nominal.get(h)) } else { None };
-            let children = expand_actions(action_space, k, config.init_std, nominal_hint, parent_last, rng);
+            let children =
+                expand_for_beam(p_idx, &beam.actions, h, action_space, k, config.init_std, warm_start, rng);
             branches_evaluated = branches_evaluated.saturating_add(children.len());
 
             for (chunk_idx, act_chunk) in children.chunks(batch_size).enumerate() {
@@ -245,38 +275,25 @@ fn plan_beam_chunked<'a, W: WorldModel>(
 
                 step_actions.clear();
                 step_actions.extend(act_chunk.iter().cloned());
-                let pad_action = step_actions[0].clone();
-                while step_actions.len() < batch_size {
-                    step_actions.push(pad_action.clone());
-                }
-
-                let mut acc = TrajectoryAccumulator::from_initial(
+                let (rets, survs) = score_beam_batch(
+                    engine,
                     vec![beam.ret; chunk_len],
                     vec![beam.surv; chunk_len],
-                    config.discount,
-                    config.terminal_penalty,
-                    config.survival_weighting,
-                )?;
-                rollout_repeat_steps(
-                    engine,
-                    &mut acc,
-                    &step_actions,
+                    &mut step_actions,
                     chunk_len,
                     h,
-                    repeat,
+                    config,
                     &mut scorer,
                     &mut imagined_steps,
                 )?;
 
-                let rets = acc.returns_f64();
-                let survs = acc.survivals_f64();
                 for slot in 0..chunk_len {
                     let order_idx = cand_order_idx;
                     cand_order_idx += 1;
                     let ret = rets[slot];
                     let enters = top_beams.len() < config.beam_width
                         || top_beams.last().is_some_and(|(w_idx, w_beam)| {
-                            cmp_desc_f64(ret, w_beam.ret).then_with(|| order_idx.cmp(w_idx)) == Ordering::Less
+                            cmp_candidate(ret, order_idx, w_beam.ret, *w_idx) == Ordering::Less
                         });
                     if enters {
                         let state = if need_child_states {
@@ -290,8 +307,7 @@ fn plan_beam_chunked<'a, W: WorldModel>(
                         let pos = top_beams
                             .iter()
                             .position(|(b_idx, b_beam)| {
-                                cmp_desc_f64(ret, b_beam.ret).then_with(|| order_idx.cmp(b_idx))
-                                    == Ordering::Less
+                                cmp_candidate(ret, order_idx, b_beam.ret, *b_idx) == Ordering::Less
                             })
                             .unwrap_or(top_beams.len());
                         top_beams.insert(pos, (order_idx, cand));

@@ -7,7 +7,7 @@ mod loop_exec;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use folo_api::{WorldEvent, WorldLoss};
 use folo_core::rng::Rng;
@@ -227,10 +227,7 @@ impl WorldTrainer {
 
         let mut init_rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x1717_0001]));
         let mut model = FlowWorldModel::new_for_spec(cfg.model.clone(), format_spec, &mut init_rng)?;
-        if !cfg.device.is_cpu() {
-            model.to_device(cfg.device)?;
-        }
-        model.train();
+        crate::train::prepare_train_model(&mut model, cfg.device)?;
 
         let ema = if cfg.use_ema {
             let shadow = model.clone_structure(cfg.seed.wrapping_add(1))?;
@@ -359,7 +356,7 @@ impl WorldTrainer {
     }
 
     fn is_stopped(&self) -> bool {
-        self.stop.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+        crate::train::is_stop_requested(&self.stop)
     }
 
     fn emit(&mut self, event: WorldEvent) {

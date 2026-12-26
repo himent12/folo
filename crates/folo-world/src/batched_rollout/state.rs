@@ -12,7 +12,7 @@ use crate::codec::{
 };
 use crate::error::{Result, WorldError};
 use crate::model::symexp_f32;
-use crate::rollout::RolloutState;
+use crate::rollout::{RolloutState, decode_done_flag_checked, softmax_done_pair_f64};
 
 /// Snapshot of a [`crate::BatchedRolloutEngine`]'s device-resident batched context buffer, action
 /// history ring, optional recurrent spatial memory state, batch size, step count, and Philox RNG
@@ -139,23 +139,7 @@ impl BatchedRolloutStep {
     /// Returns [`WorldError::Invalid`] if `done_logits` has an unexpected shape or contains any
     /// non-finite (`NaN`/`±inf`) logit.
     pub fn done_probs(&self) -> Result<Option<Vec<f32>>> {
-        let Some(vals) = self.download_done_logits("done_probs")? else {
-            return Ok(None);
-        };
-        let mut probs = Vec::with_capacity(vals.len() / 2);
-        for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
-            Self::check_done_pair("done_probs", branch, l0, l1)?;
-            // Compute in f64 so `l0 - l1` cannot overflow even at extreme finite f32 magnitudes.
-            let diff = f64::from(l0) - f64::from(l1);
-            let p = if diff >= 0.0 {
-                let e = (-diff).exp();
-                e / (1.0 + e)
-            } else {
-                1.0 / (1.0 + diff.exp())
-            };
-            probs.push(p as f32);
-        }
-        Ok(Some(probs))
+        self.map_done_pairs("done_probs", true, |l0, l1| Ok(softmax_done_pair_f64(l0, l1)?.0 as f32))
     }
 
     /// Download 2-class done logits for all `B` branches in a single CPU transfer and decode each
@@ -164,15 +148,32 @@ impl BatchedRolloutStep {
     /// Returns [`WorldError::Invalid`] if `done_logits` has an unexpected shape or contains any
     /// non-finite (`NaN`/`±inf`) logit.
     pub fn dones(&self) -> Result<Option<Vec<DoneFlag>>> {
-        let Some(vals) = self.download_done_logits("dones")? else {
+        self.map_done_pairs("dones", true, |l0, l1| {
+            Ok(if l1 > l0 { DoneFlag::Terminated } else { DoneFlag::Running })
+        })
+    }
+
+    fn map_done_pairs<T>(
+        &self,
+        caller: &str,
+        require_finite: bool,
+        mut f: impl FnMut(f32, f32) -> Result<T>,
+    ) -> Result<Option<Vec<T>>> {
+        let Some(vals) = self.download_done_logits(caller)? else {
             return Ok(None);
         };
-        let mut flags = Vec::with_capacity(vals.len() / 2);
-        for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
-            Self::check_done_pair("dones", branch, l0, l1)?;
-            flags.push(if l1 > l0 { DoneFlag::Terminated } else { DoneFlag::Running });
-        }
-        Ok(Some(flags))
+        vals.as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(branch, &[l0, l1])| {
+                if require_finite {
+                    Self::check_done_pair(caller, branch, l0, l1)?;
+                }
+                f(l0, l1)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
     }
 
     /// Download and convert the decoded RGB frame for trajectory `branch` (`0..B`) into an [`Image`].
@@ -261,7 +262,7 @@ impl BatchedRolloutStep {
         )))
     }
 
-    fn download_frames_f32(&self, caller: &str) -> Result<(usize, usize, usize, Vec<f32>)> {
+    fn checked_frames_4d(&self, caller: &str) -> Result<(&Tensor, usize, usize, usize)> {
         let frames = self.decoded_frames(caller)?;
         let (b, c, h, w) = frames.dims4().map_err(|_| {
             WorldError::Invalid(format!(
@@ -273,6 +274,11 @@ impl BatchedRolloutStep {
             b == 0 || c != 3 || h == 0 || w == 0,
             "BatchedRolloutStep::{caller}: shape [{b}, {c}, {h}, {w}] does not match [B>0, 3, H>0, W>0]"
         );
+        Ok((frames, b, h, w))
+    }
+
+    fn download_frames_f32(&self, caller: &str) -> Result<(usize, usize, usize, Vec<f32>)> {
+        let (frames, b, h, w) = self.checked_frames_4d(caller)?;
         Ok((b, h, w, tensor_to_cpu_f32(frames)?))
     }
 
@@ -280,18 +286,7 @@ impl BatchedRolloutStep {
     /// branch with evaluator semantics (`None` on indeterminate `NaN` / matching-sign infinities,
     /// `Some(DoneFlag)` otherwise, matching [`crate::RolloutStep::done_checked`]).
     pub(crate) fn dones_checked(&self) -> Result<Option<Vec<Option<DoneFlag>>>> {
-        let Some(vals) = self.download_done_logits("dones_checked")? else {
-            return Ok(None);
-        };
-        let mut out = Vec::with_capacity(vals.len() / 2);
-        for &[running, done] in vals.as_chunks::<2>().0 {
-            if (f64::from(done) - f64::from(running)).is_nan() {
-                out.push(None);
-            } else {
-                out.push(Some(if done > running { DoneFlag::Terminated } else { DoneFlag::Running }));
-            }
-        }
-        Ok(Some(out))
+        self.map_done_pairs("dones_checked", false, |r, d| Ok(decode_done_flag_checked(r, d)))
     }
 
     #[inline]
@@ -321,14 +316,7 @@ impl BatchedRolloutStep {
     }
 
     fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> {
-        let frames = self.decoded_frames(caller)?;
-        let (b, c, _, _) = frames.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "BatchedRolloutStep::{caller}: expected frames shape [B, 3, H, W], got {:?}",
-                frames.dims()
-            ))
-        })?;
-        invalid_if!(c != 3, "BatchedRolloutStep::{caller}: expected 3 channels, got {c}");
+        let (frames, b, _, _) = self.checked_frames_4d(caller)?;
         invalid_if!(branch >= b, "BatchedRolloutStep::{caller}: branch {branch} out of range 0..{b}");
         Ok(frames)
     }

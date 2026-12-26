@@ -1,11 +1,12 @@
 //! Episode decoding and optional [`SpatialCodec`] pre-encoding for [`super::ValueHeadTrainer`].
 
 use folo_core::{Device, Error as CoreError, Tensor, no_grad, with_autocast};
-use folo_data::world::{DoneFlag, WorldDataset};
+use folo_data::world::WorldDataset;
 
-use super::{ValueEpisode, ValueHeadTrainConfig};
+use super::{ValueEpisode, ValueHeadTrainConfig, extract_value_transitions};
 use crate::codec::{
-    SpatialCodec, tensor_to_cpu_f32, to_device_if_needed, unpack_rgb24_to_chw_01, with_dataset_rgb24,
+    SpatialCodec, checked_latent_frame_elems, tensor_to_cpu_f32, to_device_if_needed,
+    unpack_dataset_rgb_chunk,
 };
 use crate::error::{Result, WorldError};
 
@@ -18,14 +19,7 @@ pub(super) fn encode_dataset_episodes(
     let down = codec.spatial_downsample();
     let c_z = codec.latent_channels();
     let (hz, wz) = ((h as usize) / down, (w as usize) / down);
-    let frame_elems = c_z
-        .checked_mul(hz)
-        .and_then(|v| v.checked_mul(wz))
-        .ok_or_else(|| WorldError::Invalid("ValueHeadTrainer: latent frame size overflow".into()))?;
-    let rgb_frame_bytes = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|hw| hw.checked_mul(3))
-        .ok_or_else(|| WorldError::Invalid("ValueHeadTrainer: RGB frame size overflow".into()))?;
+    let frame_elems = checked_latent_frame_elems(c_z, hz, wz, "ValueHeadTrainer")?;
 
     let _ng = no_grad();
     let mut encode_device = if codec.is_pixel_identity() { Device::Cpu } else { cfg.device };
@@ -35,25 +29,20 @@ pub(super) fn encode_dataset_episodes(
         let n = ds.episode_len(ep);
         invalid_if!(n < 2, "ValueHeadTrainer: episode `{}` has length {n} (< 2)", ds.episode_id(ep));
         let transitions = ds.get_transitions(ep)?;
-        let rewards = transitions.rewards.ok_or_else(|| {
-            WorldError::Invalid(format!(
-                "ValueHeadTrainer: episode `{}` is missing rewards",
-                ds.episode_id(ep)
-            ))
-        })?;
-        let dones = transitions.dones.unwrap_or_else(|| vec![DoneFlag::Running; n - 1]);
+        let (rewards, dones) = extract_value_transitions(
+            ds.episode_id(ep),
+            n,
+            transitions.rewards,
+            transitions.dones,
+            "episode",
+        )?;
 
         let mut encoded_frames = Vec::with_capacity(n * frame_elems);
         for start in (0..n).step_by(cfg.encode_batch_size) {
             let end = (start + cfg.encode_batch_size).min(n);
             let chunk_len = end - start;
-            let mut rgb_buf = vec![0.0f32; chunk_len * rgb_frame_bytes];
-            for (bi, fi) in (start..end).enumerate() {
-                let dst = &mut rgb_buf[bi * rgb_frame_bytes..(bi + 1) * rgb_frame_bytes];
-                with_dataset_rgb24(ds, ep, fi, cfg.image_size, "ValueHeadTrainer", |rgb| {
-                    unpack_rgb24_to_chw_01(rgb, w as usize, h as usize, false, dst);
-                })?;
-            }
+            let (rgb_buf, _) =
+                unpack_dataset_rgb_chunk(ds, ep, start..end, cfg.image_size, "ValueHeadTrainer", false)?;
             let z_vals = encode_chunk_with_codec(
                 codec,
                 rgb_buf,

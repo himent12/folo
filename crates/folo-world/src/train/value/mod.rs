@@ -200,24 +200,6 @@ impl ValueHeadTrainConfig {
         Self { model, image_size, ..Self::default() }
     }
 
-    /// Set the training device.
-    pub fn with_device(mut self, device: Device) -> Self {
-        self.device = device;
-        self
-    }
-
-    /// Set the number of epochs.
-    pub fn with_epochs(mut self, epochs: usize) -> Self {
-        self.epochs = epochs;
-        self
-    }
-
-    /// Set the minibatch size.
-    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
-        self.batch_size = batch_size;
-        self
-    }
-
     /// Set `(gamma, lambda)` for TD(λ) return computation.
     pub fn with_td_lambda(mut self, gamma: f32, lambda: f32) -> Self {
         self.gamma = gamma;
@@ -225,34 +207,10 @@ impl ValueHeadTrainConfig {
         self
     }
 
-    /// Set the slow target EMA decay (`0.98` by default).
-    pub fn with_target_ema_decay(mut self, decay: f32) -> Self {
-        self.target_ema_decay = decay;
-        self
-    }
-
     /// Set the peak learning rate and schedule kind.
     pub fn with_lr(mut self, lr: f32, schedule: ValueHeadLrSchedule) -> Self {
         self.lr = lr;
         self.lr_schedule = schedule;
-        self
-    }
-
-    /// Enable or disable `F16` AMP + `GradScaler`.
-    pub fn with_amp(mut self, amp: bool) -> Self {
-        self.amp = amp;
-        self
-    }
-
-    /// Set the deterministic seed.
-    pub fn with_seed(mut self, seed: u64) -> Self {
-        self.seed = seed;
-        self
-    }
-
-    /// Set the number of stacked frames `L >= 1` per input state.
-    pub fn with_context_len(mut self, context_len: usize) -> Self {
-        self.context_len = context_len;
         self
     }
 
@@ -277,6 +235,23 @@ impl ValueHeadTrainConfig {
         check_finite_pos_f32(self.grad_clip, "ValueHeadTrainConfig: grad_clip")
     }
 }
+
+impl_with_setters!(ValueHeadTrainConfig {
+    /// Set the training device.
+    with_device(device: Device) => device,
+    /// Set the number of epochs.
+    with_epochs(epochs: usize) => epochs,
+    /// Set the minibatch size.
+    with_batch_size(batch_size: usize) => batch_size,
+    /// Set the slow target EMA decay (`0.98` by default).
+    with_target_ema_decay(decay: f32) => target_ema_decay,
+    /// Enable or disable `F16` AMP + `GradScaler`.
+    with_amp(amp: bool) => amp,
+    /// Set the deterministic seed.
+    with_seed(seed: u64) => seed,
+    /// Set the number of stacked frames `L >= 1` per input state.
+    with_context_len(context_len: usize) => context_len,
+});
 
 /// One pre-encoded episode of latent (or pixel) frames plus transitions for [`ValueHeadTrainer`].
 #[derive(Debug, Clone)]
@@ -337,6 +312,19 @@ impl ValueEpisode {
         let off = frame_idx * elems;
         &self.frames[off..off + elems]
     }
+}
+
+pub(super) fn extract_value_transitions(
+    id: &str,
+    num_frames: usize,
+    rewards: Option<Vec<f32>>,
+    dones: Option<Vec<DoneFlag>>,
+    kind: &str,
+) -> Result<(Vec<f32>, Vec<DoneFlag>)> {
+    let rewards = rewards
+        .ok_or_else(|| WorldError::Invalid(format!("ValueHeadTrainer: {kind} `{id}` is missing rewards")))?;
+    let dones = dones.unwrap_or_else(|| vec![DoneFlag::Running; num_frames.saturating_sub(1)]);
+    Ok((rewards, dones))
 }
 
 /// Metrics summary returned by [`ValueHeadTrainer::train`].

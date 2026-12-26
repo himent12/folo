@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{WorldActionConfig, WorldModelConfig};
 use crate::error::{
-    Result, WorldError, check_finite_nonneg_f32, check_finite_nonneg_f64, check_finite_pos_f64,
-    check_half_open_01_f64, check_pos_usize, check_range_usize, check_unit_f32,
+    Result, WorldError, check_finite_nonneg_f32, check_pos_usize, check_range_usize, check_unit_f32,
 };
 use crate::flow::FlowObjectiveConfig;
 use crate::model::FlowWorldModel;
@@ -182,23 +181,6 @@ impl Default for WorldTrainConfig {
 }
 
 impl WorldTrainConfig {
-    /// Set the linear Self-Forcing probability ramp duration in epochs after `warmup_iters`.
-    pub fn with_self_forcing_ramp_epochs(mut self, epochs: u32) -> Self {
-        self.self_forcing_ramp_epochs = epochs;
-        self
-    }
-
-    /// Set the number of chained single-step Self-Forcing rollout steps (`1..=model.context_len`).
-    pub fn with_self_forcing_steps(mut self, steps: usize) -> Self {
-        self.self_forcing_steps = steps;
-        self
-    }
-
-    /// Set the Diffusion Forcing per-context-frame Gaussian noise standard deviation (`0.0` disables).
-    pub fn with_context_noise_std(mut self, std: f32) -> Self {
-        self.context_noise_std = std;
-        self
-    }
     /// Validate every training, model, objective, and sampling hyperparameter.
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
@@ -206,16 +188,17 @@ impl WorldTrainConfig {
         self.sample.validate_for_model(&self.model)?;
         check_pos_usize(self.epochs as usize, "epochs")?;
         check_pos_usize(self.batch_size, "batch_size")?;
-        check_finite_pos_f64(self.lr0, "lr0")?;
-        check_half_open_01_f64(self.lrf, "lrf")?;
-        check_finite_nonneg_f64(self.weight_decay, "weight_decay")?;
-        check_half_open_01_f64(self.wsd_decay_fraction, "wsd_decay_fraction")?;
-        check_finite_nonneg_f32(self.grad_clip, "grad_clip")?;
+        super::validate_wsd_optim_params(
+            self.lr0,
+            self.lrf,
+            self.weight_decay,
+            self.wsd_decay_fraction,
+            self.grad_clip,
+            self.use_ema,
+            &self.ema_power,
+        )?;
         check_pos_usize(self.grad_accum_steps, "grad_accum_steps")?;
         check_pos_usize(self.bptt_steps, "bptt_steps")?;
-        if self.use_ema {
-            self.ema_power.validate()?;
-        }
         invalid_if!(
             self.eval_every > 0 && (self.eval_episodes == 0 || self.eval_horizon == 0),
             "eval_episodes and eval_horizon must be >= 1 when eval_every > 0"
@@ -249,6 +232,15 @@ impl WorldTrainConfig {
         Ok(opt)
     }
 }
+
+impl_with_setters!(WorldTrainConfig {
+    /// Set the linear Self-Forcing probability ramp duration in epochs after `warmup_iters`.
+    with_self_forcing_ramp_epochs(epochs: u32) => self_forcing_ramp_epochs,
+    /// Set the number of chained single-step Self-Forcing rollout steps (`1..=model.context_len`).
+    with_self_forcing_steps(steps: usize) => self_forcing_steps,
+    /// Set the Diffusion Forcing per-context-frame Gaussian noise standard deviation (`0.0` disables).
+    with_context_noise_std(std: f32) => context_noise_std,
+});
 
 /// True if `aug` enables any pixel-space or horizontal flip augmentation.
 pub(super) fn is_augment_active(aug: &SequenceAugmentConfig) -> bool {
@@ -301,61 +293,61 @@ pub(super) fn validate_dataset_action_compat(
 }
 
 pub(super) fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &WorldTrainConfig) -> Result<()> {
-    let check = |ok: bool, msg: &str| -> Result<()> {
-        if ok { Ok(()) } else { Err(WorldError::Invalid(format!("cannot resume: {msg}"))) }
-    };
-    check(saved.model.same_architecture(&cur.model), "model config does not match saved checkpoint")?;
-    check(saved.seed == cur.seed, "seed does not match saved checkpoint")?;
-    check(
-        (saved.batch_size, saved.grad_accum_steps, saved.bptt_steps)
-            == (cur.batch_size, cur.grad_accum_steps, cur.bptt_steps),
-        "batch_size/grad_accum_steps/bptt_steps does not match saved checkpoint",
-    )?;
-    check(saved.amp == cur.amp, "amp does not match saved checkpoint")?;
-    check(
+    let checks = [
+        (saved.model.same_architecture(&cur.model), "model config"),
+        (saved.seed == cur.seed, "seed"),
         (
-            saved.optimizer,
-            saved.lr0,
-            saved.lrf,
-            saved.weight_decay,
-            saved.warmup_iters,
-            saved.wsd_decay_fraction,
-            saved.wsd_tail,
-            saved.grad_clip,
-        ) == (
-            cur.optimizer,
-            cur.lr0,
-            cur.lrf,
-            cur.weight_decay,
-            cur.warmup_iters,
-            cur.wsd_decay_fraction,
-            cur.wsd_tail,
-            cur.grad_clip,
+            (saved.batch_size, saved.grad_accum_steps, saved.bptt_steps)
+                == (cur.batch_size, cur.grad_accum_steps, cur.bptt_steps),
+            "batch_size/grad_accum_steps/bptt_steps",
         ),
-        "optimizer, LR schedule, or grad_clip does not match saved checkpoint",
-    )?;
-    check(
-        saved.use_ema == cur.use_ema && (!saved.use_ema || saved.ema_power == cur.ema_power),
-        "EMA configuration does not match saved checkpoint",
-    )?;
-    check(saved.flow == cur.flow, "FlowObjectiveConfig does not match saved checkpoint")?;
-    check(saved.augment == cur.augment, "augment config does not match saved checkpoint")?;
-    check(
+        (saved.amp == cur.amp, "amp"),
         (
-            saved.terminal_oversample,
-            saved.self_forcing_prob.to_bits(),
-            saved.self_forcing_ramp_epochs,
-            saved.self_forcing_steps,
-        ) == (
-            cur.terminal_oversample,
-            cur.self_forcing_prob.to_bits(),
-            cur.self_forcing_ramp_epochs,
-            cur.self_forcing_steps,
+            (
+                saved.optimizer,
+                saved.lr0,
+                saved.lrf,
+                saved.weight_decay,
+                saved.warmup_iters,
+                saved.wsd_decay_fraction,
+                saved.wsd_tail,
+                saved.grad_clip,
+            ) == (
+                cur.optimizer,
+                cur.lr0,
+                cur.lrf,
+                cur.weight_decay,
+                cur.warmup_iters,
+                cur.wsd_decay_fraction,
+                cur.wsd_tail,
+                cur.grad_clip,
+            ),
+            "optimizer, LR schedule, or grad_clip",
         ),
-        "terminal_oversample/self_forcing (prob/ramp/steps) does not match saved checkpoint",
-    )?;
-    check(
-        saved.context_noise_std == cur.context_noise_std,
-        "context_noise_std does not match saved checkpoint",
-    )
+        (
+            saved.use_ema == cur.use_ema && (!saved.use_ema || saved.ema_power == cur.ema_power),
+            "EMA configuration",
+        ),
+        (saved.flow == cur.flow, "FlowObjectiveConfig"),
+        (saved.augment == cur.augment, "augment config"),
+        (
+            (
+                saved.terminal_oversample,
+                saved.self_forcing_prob.to_bits(),
+                saved.self_forcing_ramp_epochs,
+                saved.self_forcing_steps,
+            ) == (
+                cur.terminal_oversample,
+                cur.self_forcing_prob.to_bits(),
+                cur.self_forcing_ramp_epochs,
+                cur.self_forcing_steps,
+            ),
+            "terminal_oversample/self_forcing (prob/ramp/steps)",
+        ),
+        (saved.context_noise_std == cur.context_noise_std, "context_noise_std"),
+    ];
+    for (ok, field) in checks {
+        invalid_if!(!ok, "cannot resume: {field} does not match saved checkpoint");
+    }
+    Ok(())
 }

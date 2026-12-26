@@ -114,6 +114,17 @@ pub(crate) fn move_module_to(m: &mut dyn Module, dt: DType, dev: Device) -> Resu
     Ok(())
 }
 
+/// Construct a module via `build` and move it to `(dtype, device)`.
+pub(crate) fn clone_module_structure<M: Module>(
+    build: impl FnOnce() -> Result<M>,
+    dtype: DType,
+    device: Device,
+) -> Result<M> {
+    let mut copy = build()?;
+    move_module_to(&mut copy, dtype, device)?;
+    Ok(copy)
+}
+
 /// Deep-copy all named parameter/buffer tensors from `src` into `dst` under `no_grad()`.
 pub(crate) fn copy_module_weights(dst: &dyn Module, src: &dyn Module) -> Result<()> {
     let _g = no_grad();
@@ -160,6 +171,73 @@ pub(crate) fn unpack_rgb24_to_chw_01(rgb: &[u8], w: usize, h: usize, flip_lr: bo
             }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn checked_rgb_frame_elems(size: [u32; 2], op: &str) -> Result<usize> {
+    (size[0] as usize)
+        .checked_mul(size[1] as usize)
+        .and_then(|hw| hw.checked_mul(3))
+        .ok_or_else(|| WorldError::Invalid(format!("{op}: RGB frame size overflow")))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn checked_latent_frame_elems(c: usize, h: usize, w: usize, op: &str) -> Result<usize> {
+    c.checked_mul(h)
+        .and_then(|v| v.checked_mul(w))
+        .ok_or_else(|| WorldError::Invalid(format!("{op}: latent frame size overflow")))
+}
+
+/// Download optional scalar tensors in a single packed GPU->CPU transfer, returning `0.0` for `None`.
+pub(crate) fn download_packed_scalars<const N: usize>(slots: [Option<&Tensor>; N]) -> Result<[f32; N]> {
+    let mut out = [0.0f32; N];
+    let mut indices = [None; N];
+    let vals = folo_core::with_autocast(false, || -> Result<Vec<f32>> {
+        let mut parts = Vec::with_capacity(N);
+        for (slot_i, opt) in slots.into_iter().enumerate() {
+            if let Some(t) = opt {
+                indices[slot_i] = Some(parts.len());
+                parts.push(t.detach().reshape([1])?);
+            }
+        }
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(Tensor::cat(&parts, 0)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
+    })?;
+    for (slot_i, idx) in indices.into_iter().enumerate() {
+        if let Some(i) = idx {
+            out[slot_i] = vals[i];
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn unpack_dataset_rgb_chunk(
+    ds: &dyn folo_data::world::WorldDataset,
+    ep: usize,
+    range: std::ops::Range<usize>,
+    target_size: [u32; 2],
+    op: &str,
+    include_flipped: bool,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let [w, h] = target_size;
+    let rgb_elems = checked_rgb_frame_elems(target_size, op)?;
+    let chunk_len = range.len();
+    let mut rgb_buf = vec![0.0f32; chunk_len * rgb_elems];
+    let mut flip_buf = if include_flipped { vec![0.0f32; chunk_len * rgb_elems] } else { Vec::new() };
+    for (bi, fi) in range.enumerate() {
+        let dst = &mut rgb_buf[bi * rgb_elems..(bi + 1) * rgb_elems];
+        with_dataset_rgb24(ds, ep, fi, target_size, op, |rgb| {
+            unpack_rgb24_to_chw_01(rgb, w as usize, h as usize, false, dst);
+            if include_flipped {
+                let dst_f = &mut flip_buf[bi * rgb_elems..(bi + 1) * rgb_elems];
+                unpack_rgb24_to_chw_01(rgb, w as usize, h as usize, true, dst_f);
+            }
+        })?;
+    }
+    Ok((rgb_buf, flip_buf))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -230,20 +308,20 @@ fn pack_episode_context(
     let src_start = frames.len().saturating_sub(context_len);
     for slot in 0..context_len {
         let img = if slot < pad { &frames[0] } else { &frames[src_start + (slot - pad)] };
-        if img.width != ew || img.height != eh {
-            let ctx = branch_idx.map_or(String::new(), |i| format!(" of branch {i}"));
-            return Err(WorldError::Invalid(format!(
-                "context frame {slot}{ctx} has resolution {}x{}, expected {ew}x{eh}",
-                img.width, img.height
-            )));
-        }
-        if img.data.len() != frame_elems {
-            let ctx = branch_idx.map_or(String::new(), |i| format!(" of branch {i}"));
-            return Err(WorldError::Invalid(format!(
-                "context frame {slot}{ctx} buffer length {} does not match {ew}x{eh}x3",
-                img.data.len()
-            )));
-        }
+        let ctx = || branch_idx.map_or(String::new(), |i| format!(" of branch {i}"));
+        invalid_if!(
+            img.width != ew || img.height != eh,
+            "context frame {slot}{} has resolution {}x{}, expected {ew}x{eh}",
+            ctx(),
+            img.width,
+            img.height
+        );
+        invalid_if!(
+            img.data.len() != frame_elems,
+            "context frame {slot}{} buffer length {} does not match {ew}x{eh}x3",
+            ctx(),
+            img.data.len()
+        );
         pack_rgb_neg_one(&img.data, &mut ep_dst[slot * frame_elems..(slot + 1) * frame_elems], plane);
     }
     Ok(())
