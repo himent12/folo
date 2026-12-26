@@ -228,25 +228,16 @@ fn reductions_softmax_and_norms() {
 fn checkpoint_grads_and_semantics() -> Result<()> {
     let (x, w1, b1, w2) = (randn(&[2, 4], 110), randn(&[4, 4], 111), randn(&[4], 112), randn(&[4, 3], 113));
 
-    gc(
-        |v| {
-            let (w1, b1) = (v[1].clone(), v[2].clone());
-            checkpoint(&[&v[0]], &[w1.clone(), b1.clone()], move |xs| xs[0].matmul(&w1)?.add(&b1)?.gelu())
-        },
-        &[x.clone(), w1.clone(), b1.clone()],
-    );
+    fn block(x: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor> {
+        let (w, b) = (w.clone(), b.clone());
+        checkpoint(&[x], &[w.clone(), b.clone()], move |xs| xs[0].matmul(&w)?.add(&b)?.gelu())
+    }
+    gc(|v| block(&v[0], &v[1], &v[2]), &[x.clone(), w1.clone(), b1.clone()]);
     gc(
         |v| {
             let (w1, b1, w2) = (v[1].clone(), v[2].clone(), v[3].clone());
-            let (w1a, b1a, w2a) = (w1.clone(), b1.clone(), w2.clone());
-            let h = checkpoint(&[&v[0]], &[w1.clone(), b1.clone(), w2.clone()], move |xs| {
-                let (w1i, b1i) = (w1a.clone(), b1a.clone());
-                let mid = checkpoint(&[&xs[0]], &[w1i.clone(), b1i.clone()], move |ys| {
-                    ys[0].matmul(&w1i)?.add(&b1i)?.gelu()
-                })?;
-                mid.matmul(&w2a)
-            })?;
-            h.add(&v[0].matmul(&w1)?.matmul(&w2)?)
+            let h = checkpoint(&[&v[0]], &v[1..], move |xs| block(&xs[0], &w1, &b1)?.matmul(&w2))?;
+            h.add(&v[0].matmul(&v[1])?.matmul(&v[3])?)
         },
         &[x.clone(), w1.clone(), b1.clone(), w2.clone()],
     );

@@ -2,13 +2,41 @@ use super::adaln::layer_norm_adaln_backward_composite;
 use super::group_film::group_norm_film_act_backward_composite;
 use crate::backend::{Backend, NormAct, View};
 use crate::cpu::CpuBackend;
-use crate::ops::test_mock::{MockF16Backend, assert_close};
+use crate::ops::test_mock::{MockF16Backend, assert_close, f16_backward, leaf};
 use crate::rng::Rng;
 use crate::testing::grad_check;
-use crate::{CpuStorage, DType, Device, Error, Layout, Result, Storage, Tensor};
+use crate::{CpuStorage, DType, Device, Error, Grads, Layout, Result, Storage, Tensor};
 
 fn v1(t: &Tensor) -> Vec<f32> {
     t.to_vec::<f32>().unwrap()
+}
+
+fn empty_norm(shape: &[usize], channels: usize) -> [Tensor; 3] {
+    [Tensor::zeros(shape), Tensor::ones([channels]), Tensor::zeros([channels])].map(Tensor::requires_grad_)
+}
+
+fn check_empty(y: &Tensor, shape: &[usize], channels: usize, w: &Tensor, b: &Tensor) -> Result<Grads> {
+    let grads = y.backward_with(&Tensor::zeros(shape))?;
+    assert_eq!(y.dims(), shape);
+    for p in [w, b] {
+        assert_eq!(v1(grads.get(p).unwrap()), vec![0.0; channels]);
+    }
+    Ok(grads)
+}
+
+fn check_empty_composite(comp: &[Option<Tensor>], shape: &[usize], channels: usize) {
+    assert_eq!(comp[0].as_ref().unwrap().dims(), shape);
+    for grad in &comp[1..3] {
+        assert_eq!(v1(grad.as_ref().unwrap()), vec![0.0; channels]);
+    }
+}
+
+// Both group norm fixtures have two images and two groups per image.
+fn group_stats(x: &Tensor, width: usize) -> Result<Tensor> {
+    let xg = x.reshape([4, width])?;
+    let mean = xg.mean(-1, false)?.reshape([4, 1])?;
+    let rstd = xg.sub(&mean)?.square()?.mean(-1, false)?.add_scalar(1e-5)?.rsqrt()?.reshape([4, 1])?;
+    Tensor::cat(&[&mean, &rstd, &Tensor::ones([4, 1])], 1)
 }
 
 #[test]
@@ -34,17 +62,10 @@ fn norm_validation_aliasing_composite_and_edge_cases() -> Result<()> {
         assert!(r.is_err());
     }
 
-    let (empty, w, b) = (
-        Tensor::zeros([0, 6]).requires_grad_(),
-        Tensor::ones([6]).requires_grad_(),
-        Tensor::zeros([6]).requires_grad_(),
-    );
+    let shape = [0, 6];
+    let [empty, w, b] = empty_norm(&shape, 6);
     let y = empty.layer_norm(Some(&w), Some(&b), 1e-5)?;
-    let g = y.backward_with(&Tensor::zeros([0, 6]))?;
-    assert_eq!(
-        (y.dims(), v1(g.get(&w).unwrap()), v1(g.get(&b).unwrap())),
-        (&[0, 6][..], vec![0.0; 6], vec![0.0; 6])
-    );
+    check_empty(&y, &shape, 6, &w, &b)?;
 
     let v = Tensor::from_slice(&[1.0f32, 2., 3., 4.], [4])?.requires_grad_();
     assert_eq!(v.layer_norm(Some(&v), Some(&v), 1e-5)?.sum_all()?.backward()?.get(&v).unwrap().dims(), &[4]);
@@ -149,29 +170,19 @@ fn group_norm_validation_empty_batch_and_composite_backward() -> Result<()> {
         Err(Error::DTypeMismatch { .. })
     ));
 
-    let (empty, w, b) = (
-        Tensor::zeros([0, 6, 3, 4]).requires_grad_(),
-        Tensor::ones([6]).requires_grad_(),
-        Tensor::zeros([6]).requires_grad_(),
-    );
+    let shape = [0, 6, 3, 4];
+    let [empty, w, b] = empty_norm(&shape, 6);
     let y = empty.group_norm(2, Some(&w), Some(&b), 1e-5)?;
-    let g = y.backward_with(&Tensor::zeros([0, 6, 3, 4]))?;
-    assert_eq!(
-        (y.dims(), v1(g.get(&w).unwrap()), v1(g.get(&b).unwrap())),
-        (&[0, 6, 3, 4][..], vec![0.0; 6], vec![0.0; 6])
-    );
+    check_empty(&y, &shape, 6, &w, &b)?;
 
     let (w, b, go) = (
         Tensor::randn([6], 1.0, 0.3, &mut rng).requires_grad_(),
         Tensor::randn([6], 0.0, 0.2, &mut rng).requires_grad_(),
         Tensor::randn([2, 6, 3, 4], 0.0, 1.0, &mut rng),
     );
-    let xl = x.detach().requires_grad_();
+    let xl = leaf(&x);
     let gr = xl.group_norm(2, Some(&w), Some(&b), 1e-5)?.backward_with(&go)?;
-    let xg = x.reshape([4, 36])?;
-    let mean = xg.mean(-1, false)?.reshape([4, 1])?;
-    let rstd = xg.sub(&mean)?.square()?.mean(-1, false)?.add_scalar(1e-5)?.rsqrt()?.reshape([4, 1])?;
-    let stats = Tensor::cat(&[&mean, &rstd, &Tensor::ones([4, 1])], 1)?;
+    let stats = group_stats(&x, 36)?;
     let comp =
         super::group_norm_backward_composite(&x, &go, 2, Some(&w), Some(&b), &stats, (true, true, true))?;
     for (i, want) in [gr.get(&xl).unwrap(), gr.get(&w).unwrap(), gr.get(&b).unwrap()].into_iter().enumerate()
@@ -185,22 +196,15 @@ fn group_norm_validation_empty_batch_and_composite_backward() -> Result<()> {
     assert_close(comp_aff[2].as_ref().unwrap(), gr.get(&b).unwrap(), 1e-5, "gn_aff_b");
 
     let empty_comp = super::group_norm_backward_composite(
-        &Tensor::zeros([0, 6, 3, 4]),
-        &Tensor::zeros([0, 6, 3, 4]),
+        &Tensor::zeros(shape),
+        &Tensor::zeros(shape),
         2,
         Some(&w),
         Some(&b),
         &Tensor::zeros([0, 3]),
         (true, true, true),
     )?;
-    assert_eq!(
-        (
-            empty_comp[0].as_ref().unwrap().dims(),
-            v1(empty_comp[1].as_ref().unwrap()),
-            v1(empty_comp[2].as_ref().unwrap())
-        ),
-        (&[0, 6, 3, 4][..], vec![0.0; 6], vec![0.0; 6])
-    );
+    check_empty_composite(&empty_comp, &shape, 6);
     Ok(())
 }
 
@@ -228,103 +232,63 @@ fn group_norm_film_act_validation_gradcheck_and_composite_backward() -> Result<(
         Err(Error::DTypeMismatch { .. })
     ));
 
-    let xg = x.reshape([4, 12])?;
-    let mean = xg.mean(-1, false)?.reshape([4, 1])?;
-    let rstd = xg.sub(&mean)?.square()?.mean(-1, false)?.add_scalar(1e-5)?.rsqrt()?.reshape([4, 1])?;
-    let stats = Tensor::cat(&[&mean, &rstd, &Tensor::ones([4, 1])], 1)?;
+    let composite = |[x, w, b, scale, shift]: [&Tensor; 5], grad: &Tensor, stats: &Tensor, act| {
+        group_norm_film_act_backward_composite(
+            x,
+            grad,
+            2,
+            Some(w),
+            Some(b),
+            Some(scale),
+            Some(shift),
+            stats,
+            act,
+            [true; 5],
+        )
+    };
+    let stats = group_stats(&x, 12)?;
     let (fs4, fb4) = (fs.reshape([2, 4, 1, 1])?, fb.reshape([2, 4, 1, 1])?);
     for act in [NormAct::None, NormAct::Gelu, NormAct::Silu] {
         grad_check(
             |xs| xs[0].group_norm_act(2, Some(&xs[1]), Some(&xs[2]), 1e-5, act),
             &[x.clone(), w.clone(), b.clone()],
         )?;
-        for (s_in, b_in) in [(&fs, &fb), (&fs4, &fb4)] {
-            grad_check(
-                |xs| {
-                    xs[0].group_norm_film_act(
-                        2,
-                        Some(&xs[1]),
-                        Some(&xs[2]),
-                        Some(&xs[3]),
-                        Some(&xs[4]),
-                        1e-5,
-                        act,
-                    )
-                },
-                &[x.clone(), w.clone(), b.clone(), s_in.clone(), b_in.clone()],
-            )?;
+        let film = |xs: &[Tensor]| {
+            let (w, b, scale, shift) = (&xs[1], &xs[2], &xs[3], &xs[4]);
+            xs[0].group_norm_film_act(2, Some(w), Some(b), Some(scale), Some(shift), 1e-5, act)
+        };
+        for (scale, shift) in [(&fs, &fb), (&fs4, &fb4)] {
+            grad_check(film, &[x.clone(), w.clone(), b.clone(), scale.clone(), shift.clone()])?;
         }
-        let (xl, wl, bl, fsl, fbl) = (
-            x.detach().requires_grad_(),
-            w.detach().requires_grad_(),
-            b.detach().requires_grad_(),
-            fs.detach().requires_grad_(),
-            fb.detach().requires_grad_(),
-        );
-        let gr = xl
-            .group_norm_film_act(2, Some(&wl), Some(&bl), Some(&fsl), Some(&fbl), 1e-5, act)?
-            .backward_with(&go)?;
-        let comp = group_norm_film_act_backward_composite(
-            &x,
-            &go,
-            2,
-            Some(&w),
-            Some(&b),
-            Some(&fs),
-            Some(&fb),
-            &stats,
-            act,
-            [true; 5],
-        )?;
-        for (i, want) in [&xl, &wl, &bl, &fsl, &fbl].into_iter().map(|t| gr.get(t).unwrap()).enumerate() {
+        let inputs = [&x, &w, &b, &fs, &fb];
+        let leaves = inputs.map(leaf);
+        let gr = film(&leaves)?.backward_with(&go)?;
+        let comp = composite(inputs, &go, &stats, act)?;
+        for (i, want) in leaves.iter().map(|t| gr.get(t).unwrap()).enumerate() {
             let got = comp[i].as_ref().unwrap();
             assert_eq!(got.dims(), want.dims());
             assert_close(got, want, 1e-5, "gn_film_comp");
         }
     }
 
-    let (empty, wl, bl, fsl, fbl) = (
-        Tensor::zeros([0, 4, 2, 3]).requires_grad_(),
-        Tensor::ones([4]).requires_grad_(),
-        Tensor::zeros([4]).requires_grad_(),
-        Tensor::zeros([0, 4]).requires_grad_(),
-        Tensor::zeros([0, 4, 1, 1]).requires_grad_(),
-    );
+    let shape = [0, 4, 2, 3];
+    let [empty, wl, bl] = empty_norm(&shape, 4);
+    let fsl = Tensor::zeros([0, 4]).requires_grad_();
+    let fbl = Tensor::zeros([0, 4, 1, 1]).requires_grad_();
     let y0 =
         empty.group_norm_film_act(2, Some(&wl), Some(&bl), Some(&fsl), Some(&fbl), 1e-5, NormAct::Gelu)?;
-    let g0 = y0.backward_with(&Tensor::zeros([0, 4, 2, 3]))?;
-    assert_eq!(
-        (
-            y0.dims(),
-            v1(g0.get(&wl).unwrap()),
-            v1(g0.get(&bl).unwrap()),
-            g0.get(&fsl).unwrap().dims(),
-            g0.get(&fbl).unwrap().dims()
-        ),
-        (&[0, 4, 2, 3][..], vec![0.0; 4], vec![0.0; 4], &[0, 4][..], &[0, 4, 1, 1][..])
-    );
-    let comp0 = group_norm_film_act_backward_composite(
-        &empty,
-        &Tensor::zeros([0, 4, 2, 3]),
-        2,
-        Some(&wl),
-        Some(&bl),
-        Some(&fsl),
-        Some(&fbl),
+    let g0 = check_empty(&y0, &shape, 4, &wl, &bl)?;
+    assert_eq!(g0.get(&fsl).unwrap().dims(), &[0, 4]);
+    assert_eq!(g0.get(&fbl).unwrap().dims(), &[0, 4, 1, 1]);
+    let comp0 = composite(
+        [&empty, &wl, &bl, &fsl, &fbl],
+        &Tensor::zeros(shape),
         &Tensor::zeros([0, 3]),
         NormAct::Silu,
-        [true; 5],
     )?;
-    assert_eq!(
-        (
-            comp0[0].as_ref().unwrap().dims(),
-            v1(comp0[1].as_ref().unwrap()),
-            v1(comp0[2].as_ref().unwrap()),
-            comp0[3].as_ref().unwrap().dims(),
-            comp0[4].as_ref().unwrap().dims()
-        ),
-        (&[0, 4, 2, 3][..], vec![0.0; 4], vec![0.0; 4], &[0, 4][..], &[0, 4, 1, 1][..])
-    );
+    check_empty_composite(&comp0, &shape, 4);
+    assert_eq!(comp0[3].as_ref().unwrap().dims(), &[0, 4]);
+    assert_eq!(comp0[4].as_ref().unwrap().dims(), &[0, 4, 1, 1]);
     Ok(())
 }
 
@@ -349,76 +313,37 @@ fn f16_backend_with_f32_only_norm_hooks_falls_back_cleanly() -> Result<()> {
         Tensor::randn([2, 6], 0.0, 0.2, &mut rng),
     );
     let (x3, g3) = (r_f16(&[2, 3, 6], &mut rng)?, Tensor::randn([2, 3, 6], 0.0, 1.0, &mut rng));
-    let lift = |t: &Tensor, dt: DType| -> Result<Tensor> {
-        Ok(t.to_device(dev)?.to_dtype(dt)?.detach().requires_grad_())
-    };
+    fn check<const N: usize>(
+        dev: Device,
+        tag: &str,
+        x: &Tensor,
+        g: &Tensor,
+        params: [&Tensor; N],
+        op: impl Fn(&Tensor, [&Tensor; N]) -> Result<Tensor>,
+    ) -> Result<()> {
+        let lift = |t: &Tensor, dt| -> Result<Tensor> { Ok(leaf(&t.to_device(dev)?.to_dtype(dt)?)) };
+        let input = lift(x, DType::F16)?;
+        let weights = params.iter().map(|p| lift(p, DType::F32)).collect::<Result<Vec<_>>>()?;
+        let y = op(&input, std::array::from_fn(|i| &weights[i]))?;
+        let gr = f16_backward(dev, &y, &op(x, params)?, g, 3e-3, tag)?;
+        assert_eq!(gr.get(&input).unwrap().dtype(), DType::F16, "{tag} dx");
+        for p in &weights {
+            assert_eq!(gr.get(p).unwrap().dtype(), DType::F32, "{tag} dp");
+        }
+        Ok(())
+    }
 
-    let check =
-        |y: Tensor, y_ref: Tensor, g: &Tensor, x_l: &Tensor, params: &[&Tensor], tag: &str| -> Result<()> {
-            assert_eq!(y.dtype(), DType::F16, "{tag}");
-            assert_close(&y, &y_ref, 3e-3, tag);
-            let gr = y.backward_with(&g.to_device(dev)?.to_dtype(DType::F16)?)?;
-            assert_eq!(gr.get(x_l).unwrap().dtype(), DType::F16, "{tag} dx");
-            for p in params {
-                assert_eq!(gr.get(p).unwrap().dtype(), DType::F32, "{tag} dp");
-            }
-            Ok(())
-        };
-
-    let (x_ln, w_ln, b_ln) = (lift(&x2, DType::F16)?, lift(&w2, DType::F32)?, lift(&b2, DType::F32)?);
-    check(
-        x_ln.layer_norm(Some(&w_ln), Some(&b_ln), 1e-5)?,
-        x2.layer_norm(Some(&w2), Some(&b2), 1e-5)?,
-        &g2,
-        &x_ln,
-        &[&w_ln, &b_ln],
-        "ln",
-    )?;
-
-    let (x_r, w_r) = (lift(&x2, DType::F16)?, lift(&w2, DType::F32)?);
-    check(x_r.rms_norm(Some(&w_r), 1e-5)?, x2.rms_norm(Some(&w2), 1e-5)?, &g2, &x_r, &[&w_r], "rms")?;
-
-    let (x_g, w_g, b_g) = (lift(&x4, DType::F16)?, lift(&w2, DType::F32)?, lift(&b2, DType::F32)?);
-    check(
-        x_g.group_norm(2, Some(&w_g), Some(&b_g), 1e-5)?,
-        x4.group_norm(2, Some(&w2), Some(&b2), 1e-5)?,
-        &g4,
-        &x_g,
-        &[&w_g, &b_g],
-        "gn",
-    )?;
-
-    let (x_f, w_f, b_f, fs_f, fb_f) = (
-        lift(&x4, DType::F16)?,
-        lift(&w2, DType::F32)?,
-        lift(&b2, DType::F32)?,
-        lift(&fs2, DType::F32)?,
-        lift(&fb2, DType::F32)?,
-    );
-    check(
-        x_f.group_norm_film_act(2, Some(&w_f), Some(&b_f), Some(&fs_f), Some(&fb_f), 1e-5, NormAct::Gelu)?,
-        x4.group_norm_film_act(2, Some(&w2), Some(&b2), Some(&fs2), Some(&fb2), 1e-5, NormAct::Gelu)?,
-        &g4,
-        &x_f,
-        &[&w_f, &b_f, &fs_f, &fb_f],
-        "gn_film",
-    )?;
-
-    let (x_a, w_a, b_a, sc_a, sh_a) = (
-        lift(&x3, DType::F16)?,
-        lift(&w2, DType::F32)?,
-        lift(&b2, DType::F32)?,
-        lift(&fs2, DType::F32)?,
-        lift(&fb2, DType::F32)?,
-    );
-    check(
-        x_a.layer_norm_adaln(Some(&w_a), Some(&b_a), Some(&sc_a), Some(&sh_a), 1e-5)?,
-        x3.layer_norm_adaln(Some(&w2), Some(&b2), Some(&fs2), Some(&fb2), 1e-5)?,
-        &g3,
-        &x_a,
-        &[&w_a, &b_a, &sc_a, &sh_a],
-        "adaln",
-    )?;
+    let affine = [&w2, &b2];
+    let conditioned = [&w2, &b2, &fs2, &fb2];
+    check(dev, "ln", &x2, &g2, affine, |x, [w, b]| x.layer_norm(Some(w), Some(b), 1e-5))?;
+    check(dev, "rms", &x2, &g2, [&w2], |x, [w]| x.rms_norm(Some(w), 1e-5))?;
+    check(dev, "gn", &x4, &g4, affine, |x, [w, b]| x.group_norm(2, Some(w), Some(b), 1e-5))?;
+    check(dev, "gn_film", &x4, &g4, conditioned, |x, [w, b, scale, shift]| {
+        x.group_norm_film_act(2, Some(w), Some(b), Some(scale), Some(shift), 1e-5, NormAct::Gelu)
+    })?;
+    check(dev, "adaln", &x3, &g3, conditioned, |x, [w, b, scale, shift]| {
+        x.layer_norm_adaln(Some(w), Some(b), Some(scale), Some(shift), 1e-5)
+    })?;
     Ok(())
 }
 
@@ -441,25 +366,13 @@ fn layer_norm_adaln_validation_empty_strided_and_grad_check() -> Result<()> {
     ));
 
     for (x_shape, m_shape) in [([0, 3, 6], [0, 6]), ([2, 0, 6], [2, 6])] {
-        let (ex, ew, eb, esc, esh) = (
-            Tensor::zeros(x_shape).requires_grad_(),
-            Tensor::ones([6]).requires_grad_(),
-            Tensor::zeros([6]).requires_grad_(),
-            Tensor::zeros(m_shape).requires_grad_(),
-            Tensor::zeros(m_shape).requires_grad_(),
-        );
+        let [ex, ew, eb] = empty_norm(&x_shape, 6);
+        let [esc, esh] = [m_shape; 2].map(|shape| Tensor::zeros(shape).requires_grad_());
         let ey = ex.layer_norm_adaln(Some(&ew), Some(&eb), Some(&esc), Some(&esh), 1e-5)?;
-        let egr = ey.backward_with(&Tensor::zeros(x_shape))?;
-        assert_eq!(
-            (
-                ey.dims(),
-                v1(egr.get(&ew).unwrap()),
-                v1(egr.get(&eb).unwrap()),
-                v1(egr.get(&esc).unwrap()),
-                v1(egr.get(&esh).unwrap())
-            ),
-            (&x_shape[..], vec![0.0; 6], vec![0.0; 6], vec![0.0; m_shape[0] * 6], vec![0.0; m_shape[0] * 6])
-        );
+        let egr = check_empty(&ey, &x_shape, 6, &ew, &eb)?;
+        for p in [&esc, &esh] {
+            assert_eq!(v1(egr.get(p).unwrap()), vec![0.0; m_shape[0] * 6]);
+        }
     }
 
     let (w, b, proj6, coeff) = (
@@ -507,13 +420,7 @@ fn layer_norm_adaln_validation_empty_strided_and_grad_check() -> Result<()> {
         &[x2, sc.clone(), sh.clone()],
     )?;
 
-    let (xr, wr, br, scr, shr) = (
-        x.detach().requires_grad_(),
-        w.detach().requires_grad_(),
-        b.detach().requires_grad_(),
-        sc.detach().requires_grad_(),
-        sh.detach().requires_grad_(),
-    );
+    let [xr, wr, br, scr, shr] = [&x, &w, &b, &sc, &sh].map(leaf);
     let gr =
         xr.layer_norm_adaln(Some(&wr), Some(&br), Some(&scr), Some(&shr), 1e-5)?.backward_with(&coeff)?;
     let mean = x.mean(-1, true)?;
