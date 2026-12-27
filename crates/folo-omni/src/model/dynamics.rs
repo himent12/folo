@@ -11,7 +11,7 @@ use std::sync::Arc;
 use folo_core::UnaryOp;
 use folo_core::rng::Rng;
 use folo_core::{DType, NormAct, Tensor};
-use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d};
+use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, RoPE2d};
 use folo_world::sampler::trajectory_midpoint;
 use folo_world::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, SpatialMemoryCell};
 
@@ -785,40 +785,21 @@ impl OmniDynamicsCore {
     }
 }
 
-impl Module for OmniDynamicsCore {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("in_conv", &self.in_conv);
-        f("cond_embed", &self.cond_embed);
-        for (i, lvl) in self.down_levels.iter().enumerate() {
-            f(&format!("down.{i}"), lvl);
-        }
-        f("mid.res1", self.mid_res1.as_ref());
-        if let Some(gate) = &self.memory_gate {
-            f("mid.memory_gate", gate);
-        }
-        if let Some(mem) = &self.spatial_memory {
-            f("mid.memory", mem);
-        }
-        f("mid.rope2d", self.rope2d.as_ref());
-        for (i, attn) in self.mid_attn.iter().enumerate() {
-            f(&format!("mid.attn.{i}"), attn);
-        }
-        f("mid.res2", self.mid_res2.as_ref());
-        for (i, lvl) in self.up_levels.iter().enumerate() {
-            f(&format!("up.{i}"), lvl);
-        }
-        f("out_norm", &self.out_norm);
-        f("out_film", &self.out_film);
-        f("out_conv", &self.out_conv);
-        if let Some(head) = &self.reward_done_head {
-            f("reward_done_head", head);
-        }
-    }
-}
+folo_nn::impl_module_children!(OmniDynamicsCore =>
+    in_conv, cond_embed,
+    (each "down.": down_levels),
+    (deref "mid.res1": mid_res1), (opt "mid.memory_gate": memory_gate),
+    (opt "mid.memory": spatial_memory), (deref "mid.rope2d": rope2d),
+    (each "mid.attn.": mid_attn),
+    (deref "mid.res2": mid_res2),
+    (each "up.": up_levels),
+    out_norm, out_film, out_conv, (opt reward_done_head),
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use folo_nn::Module;
 
     #[test]
     fn training_checks_the_original_decoder_weight_before_backward() -> Result<()> {

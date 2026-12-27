@@ -68,12 +68,7 @@ impl SwiGluFfn {
     }
 }
 
-impl Module for SwiGluFfn {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("w_gate_up", &self.w_gate_up);
-        f("w_down", &self.w_down);
-    }
-}
+folo_nn::impl_module_children!(SwiGluFfn => w_gate_up, w_down);
 
 /// Self-attention backend inside [`DiTBlock`]: standard [`MultiHeadAttention`] (default) or
 /// opt-in [`DiffMultiHeadAttention`] (`DiTWorldConfig::diff_attn = true`).
@@ -408,13 +403,7 @@ fn validate_batch_cond(x: &Tensor, cond: &Tensor, rank: usize, op: &str) -> Resu
     Ok(())
 }
 
-impl Module for DiTRewardDoneHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("fc1", &self.fc1);
-        f("reward_out", &self.reward_out);
-        f("done_out", &self.done_out);
-    }
-}
+folo_nn::impl_module_children!(DiTRewardDoneHead => fc1, reward_out, done_out);
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {

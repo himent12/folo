@@ -81,12 +81,7 @@ impl OmniSppf {
     }
 }
 
-impl Module for OmniSppf {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cv1", &self.cv1);
-        f("cv2", &self.cv2);
-    }
-}
+folo_nn::impl_module_children!(OmniSppf => cv1, cv2);
 
 /// Pure GroupNorm + SiLU perception pyramid encoder (zero BatchNorm drift at `B = 1`).
 ///

@@ -3,7 +3,6 @@
 
 use folo_core::{Tensor, no_grad};
 use folo_data::Image;
-use folo_nn::Module;
 use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{
@@ -63,7 +62,7 @@ pub(crate) fn validate_latent_omni_vae_compat(
 /// Latent-space unified Vision + World model pairing a latent-mode [`FoloOmniModel`]
 /// (`config.latent_space == true`) with an owned [`WorldVae`] [`SpatialCodec`].
 ///
-/// Mirrors [`folo_world::LatentFlowWorldModel`]: registers both `omni` and `vae` as [`Module`]
+/// Mirrors [`folo_world::LatentFlowWorldModel`]: registers both `omni` and `vae` as [`folo_nn::Module`]
 /// children and returns `&self.vae` from [`WorldModel::codec`].
 pub struct LatentOmniModel {
     omni: FoloOmniModel,
@@ -223,12 +222,7 @@ impl LatentOmniModel {
     }
 }
 
-impl Module for LatentOmniModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("omni", &self.omni);
-        f("vae", &self.vae);
-    }
-}
+folo_nn::impl_module_children!(LatentOmniModel => omni, vae);
 
 impl WorldModel for LatentOmniModel {
     fn config(&self) -> &WorldModelConfig {

@@ -8,6 +8,61 @@ use folo_core::{DType, Device, Tensor};
 
 use crate::{Error, Result};
 
+/// Implement [`Module`] for a type whose state is entirely in its child modules.
+///
+/// List children in checkpoint order. An identifier uses its own name. Use `("name": field)` for
+/// a different path, `(opt field)` or `(opt "name": field)` for an optional child, and `(flat field)`
+/// to visit a child's children without a prefix. `(each "layer.": layers)` appends the zero-based index.
+/// `(deref "name": field)` and `(each deref "layer.": layers)` call `as_ref()` on a shared child.
+///
+/// ```
+/// use folo_nn::{Linear, impl_module_children};
+/// struct Block { input: Linear, extra: Option<Linear> }
+/// impl_module_children!(Block => input, (opt "output": extra));
+/// ```
+#[macro_export]
+macro_rules! impl_module_children {
+    ($ty:ty => $($item:tt),+ $(,)?) => {
+        impl $crate::Module for $ty {
+            fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn $crate::Module)) {
+                $($crate::impl_module_children!(@visit self, f, $item);)+
+            }
+        }
+    };
+    (@visit $s:ident, $f:ident, $field:ident) => {
+        $f(stringify!($field), &$s.$field);
+    };
+    (@visit $s:ident, $f:ident, ($name:literal: $field:ident)) => {
+        $f($name, &$s.$field);
+    };
+    (@visit $s:ident, $f:ident, (opt $field:ident)) => {
+        if let Some(child) = &$s.$field {
+            $f(stringify!($field), child);
+        }
+    };
+    (@visit $s:ident, $f:ident, (opt $name:literal: $field:ident)) => {
+        if let Some(child) = &$s.$field {
+            $f($name, child);
+        }
+    };
+    (@visit $s:ident, $f:ident, (deref $name:literal: $field:ident)) => {
+        $f($name, $s.$field.as_ref());
+    };
+    (@visit $s:ident, $f:ident, (flat $field:ident)) => {
+        $crate::Module::visit_children(&$s.$field, $f);
+    };
+    (@visit $s:ident, $f:ident, (each $prefix:literal: $field:ident)) => {
+        for (i, child) in $s.$field.iter().enumerate() {
+            $f(&format!(concat!($prefix, "{}"), i), child);
+        }
+    };
+    (@visit $s:ident, $f:ident, (each deref $prefix:literal: $field:ident)) => {
+        for (i, child) in $s.$field.iter().enumerate() {
+            $f(&format!(concat!($prefix, "{}"), i), child.as_ref());
+        }
+    };
+}
+
 /// Whether a tensor is learned (parameter) or non-learnable state (buffer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TensorKind {

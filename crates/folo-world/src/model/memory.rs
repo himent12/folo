@@ -6,7 +6,7 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, UnaryOp};
-use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module};
+use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm};
 
 use super::{match_dtype, match_dtype_into, residual_fuse_out, zero_conv2d};
 use crate::config::MAX_MEMORY_CHANNELS;
@@ -387,16 +387,9 @@ impl SpatialMemoryCell {
     }
 }
 
-impl Module for SpatialMemoryCell {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm", &self.norm);
-        f("proj_in", &self.proj_in);
-        f("gates_conv", &self.gates_conv);
-        f("cand_conv", &self.cand_conv);
-        f("out_norm", &self.out_norm);
-        f("fuse_out", &self.fuse_out);
-    }
-}
+folo_nn::impl_module_children!(SpatialMemoryCell =>
+    norm, proj_in, gates_conv, cand_conv, out_norm, fuse_out,
+);
 
 #[cfg(test)]
 mod tests {

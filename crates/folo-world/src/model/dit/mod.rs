@@ -1,5 +1,5 @@
 //! Native Diffusion Transformer (DiT) world model backbone ([`DiTWorldModel`]) and latent-space
-//! wrapper ([`LatentDiTWorldModel`]) implementing [`WorldModel`] and [`Module`].
+//! wrapper ([`LatentDiTWorldModel`]) implementing [`WorldModel`] and [`folo_nn::Module`].
 //!
 //! Built directly on `folo-nn`'s [`folo_nn::AdaLNZero`], [`folo_nn::RoPE2d`],
 //! [`folo_nn::MultiHeadAttention`] (`qk_norm = true`), [`folo_nn::LayerNorm`], [`folo_nn::FiLM`],
@@ -8,7 +8,7 @@
 //! token-pooled symlog reward & done heads.
 //!
 //! Every parameter and precomputed table (`SinusoidalTimeEmbedding::freqs`, `RoPE2d::{cos_h, sin_h,
-//! cos_w, sin_w}`) is registered via [`Module`], so moving the model to GPU performs zero host
+//! cos_w, sin_w}`) is registered via [`folo_nn::Module`], so moving the model to GPU performs zero host
 //! uploads during forward passes, compiles cleanly to `wasm32-unknown-unknown`, and replays under
 //! [`folo_gpu::ForwardPlans::run_many`].
 
@@ -20,8 +20,7 @@ use std::sync::Arc;
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, is_grad_enabled};
 use folo_nn::{
-    Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, LoopedStepModulator, ManifoldHyperConnect,
-    Module, RoPE2d,
+    Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, LoopedStepModulator, ManifoldHyperConnect, RoPE2d,
 };
 
 use super::blocks::CondEmbed;
@@ -88,7 +87,7 @@ fn validate_scalar_cond(name: &str, t: &Tensor, batch: usize) -> Result<()> {
     }
 }
 
-/// Native Diffusion Transformer (DiT) world model implementing [`WorldModel`] and [`Module`].
+/// Native Diffusion Transformer (DiT) world model implementing [`WorldModel`] and [`folo_nn::Module`].
 ///
 /// Architecture:
 /// - **Patchify stem**: `Conv2d(C_z * (1 + L) -> D, kernel = p, stride = p)` mapping
@@ -209,28 +208,11 @@ impl DiTWorldModel {
     }
 }
 
-impl Module for DiTWorldModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("patch_embed", &self.patch_embed);
-        f("cond_embed", &self.cond_embed);
-        f("rope2d", self.rope2d.as_ref());
-        if let Some(lm) = &self.loop_mod {
-            f("loop_mod", lm);
-        }
-        for (i, blk) in self.blocks.iter().enumerate() {
-            f(&format!("blocks.{i}"), blk.as_ref());
-        }
-        if let Some(mem) = &self.spatial_memory {
-            f("spatial_memory", mem);
-        }
-        f("final_norm", &self.final_norm);
-        f("final_film", &self.final_film);
-        f("final_proj", &self.final_proj);
-        if let Some(head) = &self.reward_done_head {
-            f("reward_done_head", head);
-        }
-    }
-}
+folo_nn::impl_module_children!(DiTWorldModel =>
+    patch_embed, cond_embed, (deref "rope2d": rope2d), (opt loop_mod),
+    (each deref "blocks.": blocks),
+    (opt spatial_memory), final_norm, final_film, final_proj, (opt reward_done_head),
+);
 
 impl WorldModel for DiTWorldModel {
     fn config(&self) -> &WorldModelConfig {

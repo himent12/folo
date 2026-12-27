@@ -342,19 +342,9 @@ impl CondEmbed {
     }
 }
 
-impl Module for CondEmbed {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("time_emb", &self.time_emb);
-        f("time_fc1", &self.time_fc1);
-        f("time_fc2", &self.time_fc2);
-        f("tau_emb", &self.tau_emb);
-        f("tau_fc1", &self.tau_fc1);
-        f("tau_fc2", &self.tau_fc2);
-        f("action", &self.action);
-        f("out_fc1", &self.out_fc1);
-        f("out_fc2", &self.out_fc2);
-    }
-}
+folo_nn::impl_module_children!(CondEmbed =>
+    time_emb, time_fc1, time_fc2, tau_emb, tau_fc1, tau_fc2, action, out_fc1, out_fc2,
+);
 
 /// AdaGN residual block: `GroupNorm -> GELU -> Conv3x3 -> GroupNorm -> FiLM(AdaGN) -> GELU -> Conv3x3 + skip`.
 pub struct AdaGnResBlock {
@@ -496,18 +486,7 @@ impl AdaGnResBlock {
     }
 }
 
-impl Module for AdaGnResBlock {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm1", &self.norm1);
-        f("conv1", &self.conv1);
-        f("norm2", &self.norm2);
-        f("film", &self.film);
-        f("conv2", &self.conv2);
-        if let Some(skip) = &self.skip {
-            f("skip", skip);
-        }
-    }
-}
+folo_nn::impl_module_children!(AdaGnResBlock => norm1, conv1, norm2, film, conv2, (opt skip));
 
 /// Bottleneck 2-D spatial self-attention block with QK-RMSNorm and 2-D RoPE.
 pub struct BottleneckAttnBlock {
@@ -544,12 +523,7 @@ impl BottleneckAttnBlock {
     }
 }
 
-impl Module for BottleneckAttnBlock {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm", &self.norm);
-        f("attn", &self.attn);
-    }
-}
+folo_nn::impl_module_children!(BottleneckAttnBlock => norm, attn);
 
 /// Pooling & feature-tap layout for [`RewardDoneHead`] across `.folo` world format specs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -698,13 +672,7 @@ pub(crate) fn max_reduce_safe<const N: usize>(
     match_dtype(&raw, target_dt)
 }
 
-impl Module for RewardDoneHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("fc1", &self.fc1);
-        f("reward_out", &self.reward_out);
-        f("done_out", &self.done_out);
-    }
-}
+folo_nn::impl_module_children!(RewardDoneHead => fc1, reward_out, done_out);
 
 #[cfg(test)]
 mod tests {

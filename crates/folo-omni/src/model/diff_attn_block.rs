@@ -7,8 +7,7 @@ use std::sync::Arc;
 use folo_core::rng::Rng;
 use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
 use folo_nn::{
-    DiffMultiHeadAttention, DiffMultiHeadAttentionConfig, Forward, GroupNorm, Module, RoPE2d,
-    checkpoint_module,
+    DiffMultiHeadAttention, DiffMultiHeadAttentionConfig, Forward, GroupNorm, RoPE2d, checkpoint_module,
 };
 
 use super::fused_gpu::{can_fuse_qk_rmsnorm_rope2d, group_norm_film_act_infer, qk_rmsnorm_rope2d_infer};
@@ -403,24 +402,14 @@ fn build_window_attn_mask(
     })
 }
 
-impl Module for DiffBottleneckAttnBlock {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm", &self.norm);
-        f("attn", &self.attn);
-    }
-}
+folo_nn::impl_module_children!(DiffBottleneckAttnBlock => norm, attn);
 
 struct DiffAttnCheckpointPair {
     block: Arc<DiffBottleneckAttnBlock>,
     rope: Arc<RoPE2d>,
 }
 
-impl Module for DiffAttnCheckpointPair {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("block", self.block.as_ref());
-        f("rope", self.rope.as_ref());
-    }
-}
+folo_nn::impl_module_children!(DiffAttnCheckpointPair => (deref "block": block), (deref "rope": rope));
 
 /// Run a [`DiffBottleneckAttnBlock`] with optional windowed 2-D RoPE attention and activation checkpointing.
 pub(crate) fn run_diff_attn_block_windowed(

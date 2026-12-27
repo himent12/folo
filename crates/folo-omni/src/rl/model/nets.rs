@@ -93,12 +93,7 @@ fn forward_mlp_trunk(layers: &[MlpLayer], x: &Tensor, simnorm_groups: usize) -> 
     Ok(h)
 }
 
-impl Module for MlpLayer {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("linear", &self.linear);
-        f("norm", &self.norm);
-    }
-}
+folo_nn::impl_module_children!(MlpLayer => linear, norm);
 
 enum PolicyOutHead {
     Discrete { out: Linear },
@@ -524,11 +519,7 @@ impl OmniQCriticNet {
     }
 }
 
-impl Module for OmniQCriticNet {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        self.core.visit_children(f);
-    }
-}
+folo_nn::impl_module_children!(OmniQCriticNet => (flat core));
 
 /// Ensemble of `num_critics` independent discrete action-value distributional [`OmniQCriticNet`]s
 /// outputting `[B, num_actions, num_bins]` symlog two-hot Q-distributions per critic.

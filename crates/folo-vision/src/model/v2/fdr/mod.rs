@@ -498,21 +498,9 @@ impl LoopedFdrHead {
     }
 }
 
-impl Module for LoopedFdrHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("in_proj", &self.in_proj);
-        if let Some(cp) = &self.cls_proj {
-            f("cls_proj", cp);
-        }
-        f("dw_conv", &self.dw_conv);
-        self.steps.visit_children(f);
-        f("box_delta", &self.box_delta);
-        f("cls_delta", &self.cls_delta);
-        if let Some(iou) = &self.iou_delta {
-            f("iou_delta", iou);
-        }
-    }
-}
+folo_nn::impl_module_children!(LoopedFdrHead =>
+    in_proj, (opt cls_proj), dw_conv, (flat steps), box_delta, cls_delta, (opt iou_delta),
+);
 
 /// Seed the FDR head with nontrivial test weights.
 #[cfg(test)]

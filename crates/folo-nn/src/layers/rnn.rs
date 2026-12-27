@@ -6,7 +6,7 @@ use folo_core::rng::Rng;
 use crate::layers::match_dtype;
 use crate::layers::norm::LayerNorm;
 use crate::layers::simple::Linear;
-use crate::module::{Forward, Module};
+use crate::module::Forward;
 use crate::{Error, Result};
 
 /// Default update-gate bias for [`NormGRUCell`] (`-1.0`, DreamerV3 convention favouring state retention).
@@ -129,12 +129,7 @@ impl GRUCell {
     }
 }
 
-impl Module for GRUCell {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("ih", &self.ih);
-        f("hh", &self.hh);
-    }
-}
+crate::impl_module_children!(GRUCell => ih, hh);
 
 /// DreamerV3-style `LayerNorm`-stabilised GRU cell (`step(&x, h) -> h_next`).
 ///
@@ -239,9 +234,4 @@ impl NormGRUCell {
     }
 }
 
-impl Module for NormGRUCell {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("proj", &self.proj);
-        f("norm", &self.norm);
-    }
-}
+crate::impl_module_children!(NormGRUCell => proj, norm);

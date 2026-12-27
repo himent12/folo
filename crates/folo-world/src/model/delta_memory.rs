@@ -9,7 +9,7 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, with_autocast};
-use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear, Module};
+use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear};
 
 use super::memory::{check_memory_channels, check_memory_features, safe_gn_groups};
 use super::{match_dtype, match_dtype_into, residual_fuse_out, zero_conv2d};
@@ -353,13 +353,6 @@ impl DeltaMemoryCell {
     }
 }
 
-impl Module for DeltaMemoryCell {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm", &self.norm);
-        f("proj_qkv", &self.proj_qkv);
-        f("write_attn", &self.write_attn);
-        f("proj_gates", &self.proj_gates);
-        f("out_norm", &self.out_norm);
-        f("fuse_out", &self.fuse_out);
-    }
-}
+folo_nn::impl_module_children!(DeltaMemoryCell =>
+    norm, proj_qkv, write_attn, proj_gates, out_norm, fuse_out,
+);
