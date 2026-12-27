@@ -13,19 +13,6 @@ fn approx(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-5
 }
 
-fn cimg(id: impl Into<serde_json::Value>, f: &str, w: u32, h: u32) -> serde_json::Value {
-    json!({"id": id.into(), "file_name": f, "width": w, "height": h})
-}
-
-fn write_coco(
-    p: &std::path::Path,
-    imgs: serde_json::Value,
-    anns: serde_json::Value,
-    cats: serde_json::Value,
-) {
-    write_json(p, &json!({"images": imgs, "annotations": anns, "categories": cats}));
-}
-
 #[test]
 fn yolo_yaml_with_lists_segments_and_broken_files() {
     let t = TempDir::new("yolo");
@@ -51,11 +38,15 @@ fn yolo_yaml_with_lists_segments_and_broken_files() {
     assert_eq!(ds.format, Format::Yolo);
     assert_ds(&ds, &["cat", "dog", "bird"], [3, 2, 0]);
     let rep = &ds.report;
-    assert_eq!(rep.broken_labels(), 2, "{rep:#?}");
-    assert_eq!(rep.count(IssueKind::CorruptImage), 1);
-    assert_eq!(rep.count(IssueKind::MissingImage), 1);
-    assert_eq!(rep.count(IssueKind::LabelWarning), 1, "duplicate in v1");
-
+    assert_eq!(
+        (
+            rep.broken_labels(),
+            rep.count(IssueKind::CorruptImage),
+            rep.count(IssueKind::MissingImage),
+            rep.count(IssueKind::LabelWarning)
+        ),
+        (2, 1, 1, 1)
+    );
     let train = &ds.train;
     let names: Vec<_> = train.entries().iter().map(|e| e.image.file_name().unwrap().to_owned()).collect();
     assert_eq!(names, ["a.png", "b.png", "c.png"]);
@@ -68,18 +59,21 @@ fn yolo_yaml_with_lists_segments_and_broken_files() {
             && approx(poly.w, 0.4)
             && approx(poly.h, 0.4)
     );
-    assert!(train.boxes(2).is_empty());
-    assert_eq!(train.image_size(0), Some((40, 20)));
+    assert!(train.boxes(2).is_empty() && train.image_size(0) == Some((40, 20)) && ds.val.boxes(0).len() == 1);
     let s = train.get(0).unwrap();
     assert_eq!((s.image.width, s.image.height), (40, 20));
-    assert_eq!(ds.val.boxes(0).len(), 1);
 
     let stats = ds.stats();
-    assert_eq!((stats.boxes, stats.empty_images, stats.broken_labels), (4, 2, 2));
-    assert_eq!(stats.class_counts, vec![1, 2, 1]);
+    assert_eq!(
+        (stats.boxes, stats.empty_images, stats.broken_labels, &stats.class_counts),
+        (4, 2, 2, &vec![1, 2, 1])
+    );
     assert_eq!(stats.boxes_per_image_hist.counts, vec![2, 2, 1, 0, 0, 0]);
-    let json = serde_json::to_string(&stats).unwrap();
-    assert!(json.contains("\"box_size_hist\":{\"edges\":[0.0,0.01,0.02,0.05,0.1,0.2,0.5,1.0]"), "{json}");
+    assert!(
+        serde_json::to_string(&stats)
+            .unwrap()
+            .contains("\"box_size_hist\":{\"edges\":[0.0,0.01,0.02,0.05,0.1,0.2,0.5,1.0]")
+    );
 }
 
 #[test]
@@ -94,8 +88,7 @@ fn yolo_names_map_roboflow_paths_and_no_verify() {
     write(&r.join("train/labels/x.txt"), "2 0.5 0.5 0.5 0.5\n");
     write_png(&r.join("valid/images/y.png"), 10, 10, [1, 2, 3]);
     let ds = open(r.join("data.yaml")).unwrap();
-    assert_eq!(ds.classes, ["a", "b", "c"]);
-    assert_eq!(ds.split_sizes(), [1, 1, 0]);
+    assert_ds(&ds, &["a", "b", "c"], [1, 1, 0]);
     assert_eq!(ds.train.boxes(0)[0].class, 2);
     let ds = open_with(r, &OpenOptions { verify_images: false, ..Default::default() }).unwrap();
     assert_eq!((ds.train.image_size(0), ds.train.boxes(0).len()), (None, 1));
@@ -106,11 +99,10 @@ fn yolo_names_map_roboflow_paths_and_no_verify() {
 #[test]
 fn a_file_read_in_the_wrong_format_says_so_in_plain_words() {
     let t = TempDir::new("wrong-format");
-    let r = t.path();
-    write(&r.join("instances_train.json"), "{}");
-    write(&r.join("data.yaml"), "names: [a]\n");
+    write(&t.join("instances_train.json"), "{}");
+    write(&t.join("data.yaml"), "names: [a]\n");
     let msg = |p: &str, format| {
-        open_with(r.join(p), &OpenOptions { format, ..Default::default() }).unwrap_err().to_string()
+        open_with(t.join(p), &OpenOptions { format, ..Default::default() }).unwrap_err().to_string()
     };
     let json = msg("instances_train.json", Format::Yolo);
     assert!(json.contains("is a COCO .json file, not YOLO") && !json.contains("Yolo"), "{json}");
@@ -121,25 +113,21 @@ fn a_file_read_in_the_wrong_format_says_so_in_plain_words() {
 fn yaml_extension_case_does_not_matter() {
     for name in ["Shapes.YAML", "shapes.Yml"] {
         let t = TempDir::new("yolo-yaml-case");
-        let r = t.path();
-        write_yolo_item(r, "train", "1.png", 8, 8, [0; 3], Some("1 0.5 0.5 0.5 0.5\n"));
-        write(&r.join(name), "train: images/train\nval: images/train\nnames: [ring, cross]\n");
-        assert_ds(&open(r).unwrap(), &["ring", "cross"], [1, 1, 0]);
+        write_yolo_item(t.path(), "train", "1.png", 8, 8, [0; 3], Some("1 0.5 0.5 0.5 0.5\n"));
+        write(&t.join(name), "train: images/train\nval: images/train\nnames: [ring, cross]\n");
+        assert_ds(&open(t.path()).unwrap(), &["ring", "cross"], [1, 1, 0]);
     }
 }
 
 #[test]
 fn yolo_dir_without_yaml() {
     let t = TempDir::new("yolo-dir");
-    let r = t.path();
-    write_yolo_item(r, "train", "1.png", 8, 8, [0; 3], Some("3 0.5 0.5 0.5 0.5\n"));
-    write_yolo_item(r, "val", "2.png", 8, 8, [0; 3], None);
-    let ds = open(r).unwrap();
-    assert_eq!(ds.classes, ["class0", "class1", "class2", "class3"]);
-    assert_eq!(ds.split_sizes(), [1, 1, 0]);
-    write(&r.join("classes.txt"), "w\nx\ny\nz\nextra\n");
-    assert_eq!(open(r).unwrap().classes.len(), 5);
-    assert!(open_with(r, &OpenOptions { format: Format::Coco, ..Default::default() }).is_err());
+    write_yolo_item(t.path(), "train", "1.png", 8, 8, [0; 3], Some("3 0.5 0.5 0.5 0.5\n"));
+    write_yolo_item(t.path(), "val", "2.png", 8, 8, [0; 3], None);
+    assert_ds(&open(t.path()).unwrap(), &["class0", "class1", "class2", "class3"], [1, 1, 0]);
+    write(&t.join("classes.txt"), "w\nx\ny\nz\nextra\n");
+    assert_eq!(open(t.path()).unwrap().classes.len(), 5);
+    assert!(open_with(t.path(), &OpenOptions { format: Format::Coco, ..Default::default() }).is_err());
 }
 
 #[test]
@@ -152,52 +140,40 @@ fn coco_instances_with_category_remap() {
     }
     write_png(&r.join("images/val2017/9.png"), 20, 20, [5; 3]);
     let cats = json!([{"id": 7, "name": "dog"}, {"id": 1, "name": "cat"}, {"id": 3, "name": "bird"}]);
-    write_json(
+    write_coco(
         &r.join("annotations/instances_train2017.json"),
-        &json!({
-            "images": [
-                {"id": 1, "file_name": "1.png", "width": 100, "height": 50},
-                {"id": 2, "file_name": "2.png", "width": 64, "height": 64},
-                {"id": 3, "file_name": "3.png", "width": 64, "height": 64},
-                {"id": 4, "file_name": "4.png"},
-                {"id": 5, "file_name": "5.png", "width": 64, "height": 64}
-            ],
-            "annotations": [
-                {"id": 1, "image_id": 1, "category_id": 7, "bbox": [10, 5, 20, 10], "iscrowd": 0},
-                {"id": 2, "image_id": 1, "category_id": 1, "bbox": [90, 40, 30, 30]},
-                {"id": 3, "image_id": 1, "category_id": 3, "bbox": [0, 0, 100, 50], "iscrowd": 1},
-                {"id": 4, "image_id": 2, "category_id": 3, "bbox": [1, 2, 3]},
-                {"id": 5, "image_id": 3, "category_id": 99, "bbox": [1, 2, 3, 4]},
-                {"id": 6, "image_id": 4, "category_id": 3, "bbox": [0, 0, 32, 16]},
-                {"id": 7, "image_id": 5, "category_id": 3, "bbox": [10, null, 20, 30, 40]}
-            ],
-            "categories": cats
-        }),
+        json!([cimg(1, "1.png", 100, 50), cimg(2, "2.png", 64, 64), cimg(3, "3.png", 64, 64), {"id": 4, "file_name": "4.png"}, cimg(5, "5.png", 64, 64)]),
+        json!([
+            {"id": 1, "image_id": 1, "category_id": 7, "bbox": [10, 5, 20, 10], "iscrowd": 0},
+            {"id": 2, "image_id": 1, "category_id": 1, "bbox": [90, 40, 30, 30]},
+            {"id": 3, "image_id": 1, "category_id": 3, "bbox": [0, 0, 100, 50], "iscrowd": 1},
+            {"id": 4, "image_id": 2, "category_id": 3, "bbox": [1, 2, 3]},
+            {"id": 5, "image_id": 3, "category_id": 99, "bbox": [1, 2, 3, 4]},
+            {"id": 6, "image_id": 4, "category_id": 3, "bbox": [0, 0, 32, 16]},
+            {"id": 7, "image_id": 5, "category_id": 3, "bbox": [10, null, 20, 30, 40]}
+        ]),
+        cats.clone(),
     );
-    write_json(
+    write_coco(
         &r.join("annotations/instances_val2017.json"),
-        &json!({
-            "images": [{"id": "a", "file_name": "9.png", "width": 20, "height": 20}],
-            "annotations": [{"image_id": "a", "category_id": 7, "bbox": [0, 0, 10, 10]}],
-            "categories": cats
-        }),
+        json!([cimg("a", "9.png", 20, 20)]),
+        json!([{"image_id": "a", "category_id": 7, "bbox": [0, 0, 10, 10]}]),
+        cats,
     );
 
     let ds = open(r).unwrap();
     assert_eq!(ds.format, Format::Coco);
-    assert_eq!(ds.classes, ["cat", "bird", "dog"]);
-    assert_eq!(ds.split_sizes(), [2, 1, 0], "{:#?}", ds.report);
-    assert_eq!(ds.report.broken_labels(), 3, "bad bbox, unknown category, bbox with null");
+    assert_ds(&ds, &["cat", "bird", "dog"], [2, 1, 0]);
+    assert_eq!(ds.report.broken_labels(), 3);
     let b = ds.train.boxes(0);
-    assert_eq!(b.len(), 2, "crowd box skipped");
-    assert_eq!(b[0].class, 2);
+    assert_eq!((b.len(), b[0].class, b[1].class), (2, 2, 0));
     assert!(approx(b[0].cx, 0.2) && approx(b[0].cy, 0.2) && approx(b[0].w, 0.2) && approx(b[0].h, 0.2));
-    assert_eq!(b[1].class, 0);
     assert!(approx(b[1].w, 0.1) && approx(b[1].h, 0.2) && approx(b[1].cx, 0.95));
     assert_eq!(ds.train.image_size(1), Some((64, 64)));
-    assert_eq!(ds.train.boxes(1)[0], BBox::new(1, 0.25, 0.125, 0.5, 0.25));
-    assert_eq!(ds.val.boxes(0)[0].class, 2);
-    assert_eq!(ds.stats().class_counts, vec![1, 1, 2]);
+    assert_eq!(
+        (ds.train.boxes(1)[0], ds.val.boxes(0)[0].class, ds.stats().class_counts),
+        (BBox::new(1, 0.25, 0.125, 0.5, 0.25), 2, vec![1, 1, 2])
+    );
 }
 
 #[test]
@@ -209,37 +185,49 @@ fn labels_beside_images_below_a_folder_called_images() {
     write(&beside.join("train/a.txt"), line);
     write(&beside.join("data.yaml"), "train: train\nnames: [bird]\n");
     let ds = open(&beside).unwrap();
-    assert_eq!(ds.train.boxes(0).len(), 1, "labels beside the image");
-    assert_eq!(ds.train.entries()[0].label.as_deref(), Some(beside.join("train/a.txt").as_path()));
-    assert!(ds.sources.contains(&t.join("labels/birds")), "creating the mirror changes the dataset");
+    assert_eq!(
+        (ds.train.boxes(0).len(), ds.train.entries()[0].label.as_deref()),
+        (1, Some(beside.join("train/a.txt").as_path()))
+    );
+    assert!(ds.sources.contains(&t.join("labels/birds")));
     assert!(folo_data::check::check(&beside, &Default::default()).unwrap().issues.is_empty());
     write(&t.join("labels/dogs/train/b.txt"), line);
-    assert_eq!(open(&beside).unwrap().train.boxes(0).len(), 1, "an unrelated labels folder");
+    assert_eq!(open(&beside).unwrap().train.boxes(0).len(), 1);
 }
 
 #[test]
 fn label_layouts_that_pair_images_with_labels() {
     let t = TempDir::new("labels-paired");
     let line = "0 0.5 0.5 0.2 0.2\n";
-    for (dir, img, lbl, yaml, open_rel) in [
-        ("images/standard", "images/train/a.png", "labels/train/a.txt", "data.yaml", "."),
-        ("rooted", "images/train/a.png", "labels/train/a.txt", "data.yaml", "."),
+    for (dir, img, lbl, yaml, content, open_rel) in [
+        (
+            "images/standard",
+            "images/train/a.png",
+            "labels/train/a.txt",
+            "data.yaml",
+            "train: images/train\nnames: [x]\n",
+            ".",
+        ),
+        (
+            "rooted",
+            "images/train/a.png",
+            "labels/train/a.txt",
+            "data.yaml",
+            "path: images\ntrain: train\nnames: [x]\n",
+            ".",
+        ),
         (
             "mirrored",
             "images/set/train/a.png",
             "labels/set/train/a.txt",
             "images/set/data.yaml",
+            "train: train\nnames: [x]\n",
             "images/set",
         ),
     ] {
         let base = t.join(dir);
         write_png(&base.join(img), 8, 8, [0; 3]);
         write(&base.join(lbl), line);
-        let content = match dir {
-            "images/standard" => "train: images/train\nnames: [x]\n",
-            "rooted" => "path: images\ntrain: train\nnames: [x]\n",
-            _ => "train: train\nnames: [x]\n",
-        };
         write(&base.join(yaml), content);
         assert_eq!(open(base.join(open_rel)).unwrap().train.boxes(0).len(), 1, "{dir}");
     }
@@ -247,7 +235,7 @@ fn label_layouts_that_pair_images_with_labels() {
     write_png(&mirrored.join("train/b.png"), 8, 8, [0; 3]);
     write(&mirrored.join("train/b.txt"), line);
     let ds = open(&mirrored).unwrap();
-    assert_eq!((ds.train.boxes(0).len(), ds.train.boxes(1).len()), (1, 0), "the stray file is not read");
+    assert_eq!((ds.train.boxes(0).len(), ds.train.boxes(1).len()), (1, 0));
 }
 
 #[cfg(unix)]
@@ -265,15 +253,15 @@ fn mirrored_labels_through_a_linked_yaml_folder() {
 
 fn assert_coco_splits(tag: &str, cases: &[(&str, Split)]) {
     let t = TempDir::new(tag);
-    let doc = json!({
-        "images": [{"id": 1, "file_name": "a.png", "width": 8, "height": 8}],
-        "annotations": [{"image_id": 1, "category_id": 1, "bbox": [1, 1, 4, 4]}],
-        "categories": [{"id": 1, "name": "thing"}]
-    });
     for (i, &(path, split)) in cases.iter().enumerate() {
         let json_path = t.join(i.to_string()).join(path);
         write_png(&json_path.with_file_name("a.png"), 8, 8, [0; 3]);
-        write_json(&json_path, &doc);
+        write_coco(
+            &json_path,
+            json!([cimg(1, "a.png", 8, 8)]),
+            json!([{"image_id": 1, "category_id": 1, "bbox": [1, 1, 4, 4]}]),
+            json!([{"id": 1, "name": "thing"}]),
+        );
         let ds = open(&json_path).unwrap();
         assert_eq!(ds.split(split).len(), 1, "{path} should be {split}: {:?}", ds.split_sizes());
     }
@@ -341,34 +329,31 @@ fn coco_split_ordinary_words_are_not_splits() {
 #[test]
 fn coco_integral_float_ids_match_integer_ids() {
     let t = TempDir::new("coco-float-id");
-    let r = t.path();
     for f in ["a.png", "b.png"] {
-        write_png(&r.join("train").join(f), 10, 10, [0; 3]);
+        write_png(&t.join("train").join(f), 10, 10, [0; 3]);
     }
     write_coco(
-        &r.join("train/_annotations.coco.json"),
+        &t.join("train/_annotations.coco.json"),
         json!([cimg(1, "a.png", 10, 10), cimg(2.0, "b.png", 10, 10)]),
-        json!([
-            {"image_id": 1.0, "category_id": 0, "bbox": [0, 0, 5, 5]},
-            {"image_id": 2, "category_id": 0, "bbox": [5, 5, 5, 5]}
-        ]),
+        json!([{"image_id": 1.0, "category_id": 0, "bbox": [0, 0, 5, 5]}, {"image_id": 2, "category_id": 0, "bbox": [5, 5, 5, 5]}]),
         json!([{"id": 0, "name": "thing"}]),
     );
-    let ds = open(r).unwrap();
-    assert!(ds.report.issues.is_empty(), "{:#?}", ds.report);
-    assert_eq!(ds.split_sizes(), [2, 0, 0]);
-    assert_eq!((ds.train.boxes(0).len(), ds.train.boxes(1).len()), (1, 1));
+    let ds = open(t.path()).unwrap();
+    assert!(
+        ds.report.issues.is_empty()
+            && ds.split_sizes() == [2, 0, 0]
+            && (ds.train.boxes(0).len(), ds.train.boxes(1).len()) == (1, 1)
+    );
 }
 
 #[test]
 fn coco_integral_float_category_ids_match_integer_ids() {
     let t = TempDir::new("coco-float-category");
-    let r = t.path();
     for name in ["a", "b", "c", "d"] {
-        write_png(&r.join(format!("train/{name}.png")), 10, 10, [0; 3]);
+        write_png(&t.join(format!("train/{name}.png")), 10, 10, [0; 3]);
     }
     write_coco(
-        &r.join("train/_annotations.coco.json"),
+        &t.join("train/_annotations.coco.json"),
         json!([
             cimg(1, "a.png", 10, 10),
             cimg(2, "b.png", 10, 10),
@@ -383,9 +368,8 @@ fn coco_integral_float_category_ids_match_integer_ids() {
         ]),
         json!([{"id": 7, "name": "seven"}, {"id": 9.0, "name": "nine"}]),
     );
-    let ds = open(r).unwrap();
-    assert_eq!(ds.classes, ["seven", "nine"], "{:#?}", ds.report);
-    assert_eq!(ds.split_sizes(), [2, 0, 0], "{:#?}", ds.report);
+    let ds = open(t.path()).unwrap();
+    assert_ds(&ds, &["seven", "nine"], [2, 0, 0]);
     assert_eq!((ds.train.boxes(0)[0].class, ds.train.boxes(1)[0].class), (0, 1));
     let broken: Vec<&str> = ds
         .report
@@ -394,18 +378,17 @@ fn coco_integral_float_category_ids_match_integer_ids() {
         .filter(|i| i.kind == IssueKind::BrokenLabel)
         .map(|i| i.message.as_str())
         .collect();
-    assert_eq!(broken.len(), 2, "{broken:?}");
-    assert!(broken.iter().all(|m| m.ends_with("category_id is missing or not a whole number")), "{broken:?}");
+    assert_eq!(broken.len(), 2);
+    assert!(broken.iter().all(|m| m.ends_with("category_id is missing or not a whole number")));
 }
 
 #[test]
 fn coco_crowd_flag_in_every_spelling() {
     let t = TempDir::new("coco-crowd");
-    let r = t.path();
-    write_png(&r.join("train/a.png"), 10, 10, [0; 3]);
+    write_png(&t.join("train/a.png"), 10, 10, [0; 3]);
     let ann = |iscrowd: serde_json::Value, x: u32| json!({"image_id": 1, "category_id": 1, "bbox": [x, 0, 1, 5], "iscrowd": iscrowd});
     write_coco(
-        &r.join("train/_annotations.coco.json"),
+        &t.join("train/_annotations.coco.json"),
         json!([cimg(1, "a.png", 10, 10)]),
         json!([
             ann(1.into(), 0),
@@ -418,61 +401,57 @@ fn coco_crowd_flag_in_every_spelling() {
         ]),
         json!([{"id": 1, "name": "thing"}]),
     );
-    let ds = open(r).unwrap();
-    let left: Vec<u32> = ds.train.boxes(0).iter().map(|b| (b.cx * 10.0 - 0.5).round() as u32).collect();
+    let left: Vec<u32> =
+        open(t.path()).unwrap().train.boxes(0).iter().map(|b| (b.cx * 10.0 - 0.5).round() as u32).collect();
     assert_eq!(left, [3, 4, 5, 6]);
 }
 
 #[test]
 fn coco_duplicate_image_ids_are_reported() {
     let t = TempDir::new("coco-dup-id");
-    let r = t.path();
     for f in ["a.png", "b.png"] {
-        write_png(&r.join("train").join(f), 10, 10, [0; 3]);
+        write_png(&t.join("train").join(f), 10, 10, [0; 3]);
     }
     write_coco(
-        &r.join("train/_annotations.coco.json"),
+        &t.join("train/_annotations.coco.json"),
         json!([cimg(7, "a.png", 10, 10), cimg(7, "b.png", 10, 10)]),
         json!([{"image_id": 7, "category_id": 0, "bbox": [0, 0, 5, 5]}]),
         json!([{"id": 0, "name": "thing"}]),
     );
-    let ds = open(r).unwrap();
-    assert_eq!(ds.split_sizes(), [1, 0, 0], "{:#?}", ds.report);
-    assert!(ds.train.entries()[0].image.ends_with("a.png"));
-    assert_eq!(ds.train.boxes(0).len(), 1);
+    let ds = open(t.path()).unwrap();
+    assert!(
+        ds.split_sizes() == [1, 0, 0]
+            && ds.train.entries()[0].image.ends_with("a.png")
+            && ds.train.boxes(0).len() == 1
+    );
     let issue = ds.report.issues.iter().find(|i| i.message.contains("b.png")).expect("duplicate reported");
-    assert_eq!(issue.kind, IssueKind::Other);
-    assert!(issue.message.contains("a.png") && issue.message.contains('7'), "{}", issue.message);
+    assert!(issue.kind == IssueKind::Other && issue.message.contains("a.png") && issue.message.contains('7'));
 }
 
 #[test]
 fn coco_roboflow_layout_and_single_json() {
     let t = TempDir::new("coco-rf");
-    let r = t.path();
-    let j = |f: &str| {
-        json!({
-            "images": [{"id": 0, "file_name": f, "width": 10, "height": 10}],
-            "annotations": [{"image_id": 0, "category_id": 0, "bbox": [0, 0, 5, 5]}],
-            "categories": [{"id": 0, "name": "thing"}]
-        })
-    };
     for (dir, img) in [("train", "a.png"), ("valid", "b.png")] {
-        write_png(&r.join(format!("{dir}/{img}")), 10, 10, [0; 3]);
-        write_json(&r.join(format!("{dir}/_annotations.coco.json")), &j(img));
+        write_png(&t.join(format!("{dir}/{img}")), 10, 10, [0; 3]);
+        write_coco(
+            &t.join(format!("{dir}/_annotations.coco.json")),
+            json!([cimg(0, img, 10, 10)]),
+            json!([{"image_id": 0, "category_id": 0, "bbox": [0, 0, 5, 5]}]),
+            json!([{"id": 0, "name": "thing"}]),
+        );
     }
-    let ds = open(r).unwrap();
+    let ds = open(t.path()).unwrap();
     assert_eq!((ds.format, ds.split_sizes()), (Format::Coco, [1, 1, 0]));
-    assert_eq!(open(r.join("valid/_annotations.coco.json")).unwrap().split_sizes(), [0, 1, 0]);
-    write(&r.join("valid/_annotations.coco.json"), "{ not json");
-    let ds = open(r).unwrap();
+    assert_eq!(open(t.join("valid/_annotations.coco.json")).unwrap().split_sizes(), [0, 1, 0]);
+    write(&t.join("valid/_annotations.coco.json"), "{ not json");
+    let ds = open(t.path()).unwrap();
     assert_eq!((ds.split_sizes(), ds.report.broken_labels()), ([1, 0, 0], 1));
 }
 
 #[test]
 fn unknown_layout_is_an_error() {
     let t = TempDir::new("empty");
-    assert!(open(t.path()).is_err());
-    assert!(open(t.join("nope")).is_err());
+    assert!(open(t.path()).is_err() && open(t.join("nope")).is_err());
 }
 
 #[test]
@@ -482,16 +461,17 @@ fn jpeg_exif_orientation_is_applied() {
     let jpeg = encode(&img, ImageFormat::Jpeg(95)).unwrap();
     assert_eq!(jpeg_exif_orientation(&jpeg), None);
     let t = TempDir::new("exif");
-    let red = |p: [u8; 3]| p[0] > 200 && p[2] < 60;
-    let blue = |p: [u8; 3]| p[2] > 200 && p[0] < 60;
+    let (red, blue) = (|p: [u8; 3]| p[0] > 200 && p[2] < 60, |p: [u8; 3]| p[2] > 200 && p[0] < 60);
     for (o, be) in [(6u16, false), (6, true), (8, false), (3, true)] {
         let bytes = with_exif_orientation(&jpeg, o, be);
         assert_eq!(jpeg_exif_orientation(&bytes), Some(o as u8));
         let p = t.join(format!("o{o}{be}.jpg"));
         write(&p, &bytes);
         let d = read_image(&p).unwrap();
-        assert_eq!((d.width, d.height), if o != 3 { (32, 64) } else { (64, 32) });
-        assert_eq!(probe_size(&p).unwrap(), (d.width, d.height));
+        assert_eq!(
+            ((d.width, d.height), probe_size(&p).unwrap()),
+            (if o != 3 { (32, 64) } else { (64, 32) }, (d.width, d.height))
+        );
         match o {
             6 => assert!(red(d.pixel(16, 8)) && blue(d.pixel(16, 56))),
             8 => assert!(blue(d.pixel(16, 8)) && red(d.pixel(16, 56))),
@@ -515,84 +495,82 @@ fn exif_after_large_app_segments() {
     let t = TempDir::new("exif-far");
     let p = t.join("far.jpg");
     write(&p, &bytes);
-    assert_eq!(probe_size(&p).unwrap(), (20, 40));
     let d = read_image(&p).unwrap();
-    assert_eq!((d.width, d.height), (20, 40));
+    assert_eq!((probe_size(&p).unwrap(), (d.width, d.height)), ((20, 40), (20, 40)));
 }
 
 #[test]
 fn coco_image_dir_found_past_missing_files() {
     let t = TempDir::new("coco-missing");
-    let r = t.path();
-    let images: Vec<_> =
-        (0..40).map(|i| json!({"id": i, "file_name": format!("{i}.png"), "width": 8, "height": 8})).collect();
+    let images: Vec<_> = (0..40).map(|i| cimg(i, &format!("{i}.png"), 8, 8)).collect();
     for i in 36..40 {
-        write_png(&r.join(format!("images/train2017/{i}.png")), 8, 8, [0; 3]);
+        write_png(&t.join(format!("images/train2017/{i}.png")), 8, 8, [0; 3]);
     }
-    write_json(
-        &r.join("annotations/instances_train2017.json"),
-        &json!({"images": images, "annotations": [], "categories": [{"id": 1, "name": "x"}]}),
+    write_coco(
+        &t.join("annotations/instances_train2017.json"),
+        json!(images),
+        json!([]),
+        json!([{"id": 1, "name": "x"}]),
     );
-    let ds = open(r).unwrap();
+    let ds = open(t.path()).unwrap();
     assert_eq!((ds.train.len(), ds.report.count(IssueKind::MissingImage)), (4, 36));
 }
 
 #[test]
 fn absurd_class_counts_are_rejected_not_allocated() {
     let t = TempDir::new("yolo-huge");
-    let r = t.path();
-    write_yolo_item(r, "train", "a.png", 8, 8, [0; 3], Some("1000000000 0.5 0.5 0.2 0.2\n"));
-    write_yolo_item(r, "train", "b.png", 8, 8, [0; 3], Some("1 0.5 0.5 0.2 0.2\n"));
-    let ds = open(r).unwrap();
+    write_yolo_ds(
+        t.path(),
+        "",
+        &[
+            ("train", "a.png", (8, 8), [0; 3], Some("1000000000 0.5 0.5 0.2 0.2\n")),
+            ("train", "b.png", (8, 8), [0; 3], Some("1 0.5 0.5 0.2 0.2\n")),
+        ],
+    );
+    let ds = open(t.path()).unwrap();
     assert_eq!((ds.classes.len(), ds.report.broken_labels()), (2, 1));
-    write(&r.join("data.yaml"), "train: images/train\nnc: 4000000000\n");
-    assert!(open(r).is_err());
+    write(&t.join("data.yaml"), "train: images/train\nnc: 4000000000\n");
+    assert!(open(t.path()).is_err());
 }
 
 #[test]
 fn coco_ground_truth_paths_match_the_loader() {
     let t = TempDir::new("coco-gt-paths");
-    let r = t.path();
     let names = ["a.png", "dir/a.png", "x/y/z/w/d.png"];
     for n in names {
-        write_png(&r.join("val2017").join(n), 16, 16, [10; 3]);
+        write_png(&t.join("val2017").join(n), 16, 16, [10; 3]);
     }
-    let images: Vec<_> = names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| json!({"id": i + 10, "file_name": n, "width": 16, "height": 16}))
-        .collect();
-    write_json(
-        &r.join("annotations/instances_val2017.json"),
-        &json!({
-            "images": images,
-            "annotations": [{"id": 1, "image_id": 11, "category_id": 1, "bbox": [1, 1, 5, 5], "area": 20, "iscrowd": 1}],
-            "categories": [{"id": 1, "name": "x"}]
-        }),
+    let images: Vec<_> = names.iter().enumerate().map(|(i, n)| cimg(i + 10, n, 16, 16)).collect();
+    write_coco(
+        &t.join("annotations/instances_val2017.json"),
+        json!(images),
+        json!([{"id": 1, "image_id": 11, "category_id": 1, "bbox": [1, 1, 5, 5], "area": 20, "iscrowd": 1}]),
+        json!([{"id": 1, "name": "x"}]),
     );
-    let ds = open(r).unwrap();
-    let gt = folo_data::open_coco_ground_truth(r, Split::Val).unwrap();
+    let (ds, gt) =
+        (open(t.path()).unwrap(), folo_data::open_coco_ground_truth(t.path(), Split::Val).unwrap());
     assert_eq!(ds.val.len(), 3);
     for e in ds.val.entries() {
         let hits: Vec<_> =
             gt.images.iter().filter(|im| im.path.as_deref() == Some(e.image.as_path())).collect();
-        assert_eq!(hits.len(), 1, "{}", e.image.display());
-        assert!(e.image.ends_with(&hits[0].file_name));
+        assert!(hits.len() == 1 && e.image.ends_with(&hits[0].file_name));
     }
     let crowd = &gt.images.iter().find(|im| im.id == 11).unwrap().annotations[0];
     assert!(crowd.iscrowd && crowd.area == 20.0 && crowd.bbox == [1.0, 1.0, 5.0, 5.0]);
-    assert!(folo_data::open_coco_ground_truth(r, Split::Train).is_err());
+    assert!(folo_data::open_coco_ground_truth(t.path(), Split::Train).is_err());
 }
 
 #[test]
 fn coco_ground_truth_of_a_yolo_dataset_says_it_is_yolo() {
     let t = TempDir::new("coco-gt-of-yolo");
-    let r = t.path();
-    write_yolo_item(r, "val", "a.png", 8, 8, [0; 3], Some("0 0.5 0.5 0.2 0.2\n"));
-    write(&r.join("data.yaml"), "val: images/val\nnames: [a]\n");
+    write_yolo_ds(
+        t.path(),
+        "val: images/val\nnames: [a]\n",
+        &[("val", "a.png", (8, 8), [0; 3], Some("0 0.5 0.5 0.2 0.2\n"))],
+    );
     for err in [
-        folo_data::open_coco_ground_truth(r, Split::Val).unwrap_err().to_string(),
-        folo_data::coco_annotation_files(r).unwrap_err().to_string(),
+        folo_data::open_coco_ground_truth(t.path(), Split::Val).unwrap_err().to_string(),
+        folo_data::coco_annotation_files(t.path()).unwrap_err().to_string(),
     ] {
         assert!(
             err.contains("is a YOLO dataset, not a COCO one") && !err.contains(folo_data::UNDETECTED),
@@ -612,14 +590,18 @@ fn coco_ground_truth_of_a_yolo_dataset_says_it_is_yolo() {
 fn open_splits_reads_only_the_asked_splits() {
     let t = TempDir::new("splits");
     let y = t.join("yolo");
-    write(&y.join("data.yaml"), "train: images/train\nval: images/val\ntest: images/test\nnames: [a, b]\n");
-    write_yolo_item(&y, "train", "1.png", 8, 8, [0; 3], None);
+    write_yolo_ds(
+        &y,
+        "train: images/train\nval: images/val\ntest: images/test\nnames: [a, b]\n",
+        &[
+            ("train", "1.png", (8, 8), [0; 3], None),
+            ("val", "3.png", (12, 10), [0; 3], Some("1 0.5 0.5 0.5 0.5\n")),
+            ("test", "4.png", (8, 8), [0; 3], None),
+        ],
+    );
     write(&y.join("images/train/2.jpg"), b"\xFF\xD8 not a jpeg");
-    write_yolo_item(&y, "val", "3.png", 12, 10, [0; 3], Some("1 0.5 0.5 0.5 0.5\n"));
-    write_yolo_item(&y, "test", "4.png", 8, 8, [0; 3], None);
     let opts = OpenOptions::default();
-    let full = open(&y).unwrap();
-    let val = open_splits(&y, &opts, &[Split::Val]).unwrap();
+    let (full, val) = (open(&y).unwrap(), open_splits(&y, &opts, &[Split::Val]).unwrap());
     assert_eq!(
         (&val.classes, val.split_sizes(), val.val.entries()),
         (&full.classes, [0, 1, 0], full.val.entries())
@@ -637,29 +619,23 @@ fn open_splits_reads_only_the_asked_splits() {
 
     let c = t.join("coco");
     write_png(&c.join("val2017/9.png"), 20, 20, [5; 3]);
-    let train = json!({
-        "images": [{"id": 1, "file_name": "missing.png", "width": 10, "height": 10}],
-        "annotations": [{"image_id": 1, "category_id": 2, "bbox": [0, 0, 5, 5]}],
-        "categories": [{"id": 2, "name": "zebra"}, {"id": 7, "name": "dog"}]
-    });
-    write_json(&c.join("annotations/instances_train2017.json"), &train);
-    write_json(
+    let train_doc = json!({"images": [cimg(1, "missing.png", 10, 10)], "annotations": [{"image_id": 1, "category_id": 2, "bbox": [0, 0, 5, 5]}], "categories": [{"id": 2, "name": "zebra"}, {"id": 7, "name": "dog"}]});
+    write_json(&c.join("annotations/instances_train2017.json"), &train_doc);
+    write_coco(
         &c.join("annotations/instances_val2017.json"),
-        &json!({
-            "images": [{"id": "a", "file_name": "9.png", "width": 20, "height": 20}],
-            "annotations": [{"image_id": "a", "category_id": 7, "bbox": [0, 0, 10, 10]}],
-            "categories": [{"id": 7, "name": "dog"}]
-        }),
+        json!([cimg("a", "9.png", 20, 20)]),
+        json!([{"image_id": "a", "category_id": 7, "bbox": [0, 0, 10, 10]}]),
+        json!([{"id": 7, "name": "dog"}]),
     );
-    let full = open(&c).unwrap();
-    assert_eq!(full.report.count(IssueKind::MissingImage), 1);
-    let only = open_splits(&c, &opts, &[Split::Val]).unwrap();
-    assert_eq!(only.classes, ["zebra", "dog"]);
+    let (full, only) = (open(&c).unwrap(), open_splits(&c, &opts, &[Split::Val]).unwrap());
+    assert_eq!(
+        (full.report.count(IssueKind::MissingImage), only.report.count(IssueKind::MissingImage)),
+        (1, 0)
+    );
     assert_eq!(
         (&only.classes, only.split_sizes(), only.val.entries(), only.val.boxes(0)[0].class),
-        (&full.classes, [0, 1, 0], full.val.entries(), 1)
+        (&vec!["zebra".into(), "dog".into()], [0, 1, 0], full.val.entries(), 1)
     );
-    assert_eq!(only.report.count(IssueKind::MissingImage), 0);
     for text in [
         r#"{"images": {"not": "an array"}, "categories": [{"id": 1, "name": "cat"}]}"#,
         r#"{"images": [], "images": [], "categories": [{"id": 1, "name": "cat"}]}"#,
@@ -671,7 +647,7 @@ fn open_splits_reads_only_the_asked_splits() {
         assert_eq!((&only.classes, only.val.entries()), (&full.classes, full.val.entries()), "{text}");
     }
     std::fs::remove_file(c.join("annotations/instances_val2017.json")).unwrap();
-    write_json(&c.join("annotations/instances_train2017.json"), &train);
+    write_json(&c.join("annotations/instances_train2017.json"), &train_doc);
     let only = open_splits(&c, &opts, &[Split::Val]).unwrap();
     assert_eq!((only.split_sizes(), only.classes.len()), ([0, 0, 0], 2));
 }
@@ -680,16 +656,27 @@ fn open_splits_reads_only_the_asked_splits() {
 fn utf8_bom_is_ignored() {
     const BOM: &str = "\u{feff}";
     let t = TempDir::new("bom");
-    let r = t.path();
-    write(&r.join("data.yaml"), format!("{BOM}train: images/train\nval: val.txt\nnames: ['cat', 'dog']\n"));
-    write_yolo_item(r, "train", "a.png", 20, 20, [10; 3], Some(&format!("{BOM}1 0.5 0.5 0.5 0.5\r\n")));
-    write_yolo_item(r, "val", "v.png", 20, 20, [10; 3], None);
-    write(&r.join("val.txt"), format!("{BOM}images/val/v.png\r\n"));
-    let ds = open(r).unwrap();
-    assert_eq!((ds.report.broken_labels(), ds.split_sizes()), (0, [1, 1, 0]), "{:#?}", ds.report);
-    assert_eq!(ds.train.boxes(0), &[BBox::new(1, 0.5, 0.5, 0.5, 0.5)]);
-    let c = folo_data::check::check(r, &Default::default()).unwrap();
-    assert!(c.issues.iter().all(|i| i.kind != folo_data::check::CheckKind::BrokenLabel), "{:#?}", c.issues);
+    write_yolo_ds(
+        t.path(),
+        &format!("{BOM}train: images/train\nval: val.txt\nnames: ['cat', 'dog']\n"),
+        &[
+            ("train", "a.png", (20, 20), [10; 3], Some(&format!("{BOM}1 0.5 0.5 0.5 0.5\r\n"))),
+            ("val", "v.png", (20, 20), [10; 3], None),
+        ],
+    );
+    write(&t.join("val.txt"), format!("{BOM}images/val/v.png\r\n"));
+    let ds = open(t.path()).unwrap();
+    assert_eq!(
+        (ds.report.broken_labels(), ds.split_sizes(), ds.train.boxes(0)),
+        (0, [1, 1, 0], &[BBox::new(1, 0.5, 0.5, 0.5, 0.5)][..])
+    );
+    assert!(
+        folo_data::check::check(t.path(), &Default::default())
+            .unwrap()
+            .issues
+            .iter()
+            .all(|i| i.kind != folo_data::check::CheckKind::BrokenLabel)
+    );
 
     let d = TempDir::new("bom-dir");
     write_yolo_item(d.path(), "train", "a.png", 20, 20, [10; 3], Some("0 0.5 0.5 0.5 0.5\n"));
@@ -700,26 +687,25 @@ fn utf8_bom_is_ignored() {
 #[test]
 fn yolo_empty_split_paths_do_not_scan_dataset_root() {
     let t = TempDir::new("yolo-empty-split");
-    let r = t.path();
-    write_yolo_item(r, "train", "a.png", 16, 16, [10, 20, 30], Some("0 0.5 0.5 0.4 0.4\n"));
-    write_yolo_item(r, "val", "v.png", 16, 16, [30, 20, 10], Some("0 0.5 0.5 0.4 0.4\n"));
-    write(
-        &r.join("data.yaml"),
+    write_yolo_ds(
+        t.path(),
         "path: \"\"\ntrain: [images/train, \"\"]\nval: images/val\ntest: \"\"\nnames: [thing]\n",
+        &[
+            ("train", "a.png", (16, 16), [10, 20, 30], Some("0 0.5 0.5 0.4 0.4\n")),
+            ("val", "v.png", (16, 16), [30, 20, 10], Some("0 0.5 0.5 0.4 0.4\n")),
+        ],
     );
-    let ds = open(r).unwrap();
-    assert_eq!(ds.split_sizes(), [1, 1, 0], "{:#?}", ds.report);
-    assert!(ds.report.issues.is_empty(), "{:#?}", ds.report);
-    let report = folo_data::check::check(r, &Default::default()).unwrap();
-    assert_eq!(report.splits, [1, 1, 0]);
-    assert!(report.is_clean(), "{:?}", report.issues);
+    let ds = open(t.path()).unwrap();
+    assert!(ds.split_sizes() == [1, 1, 0] && ds.report.issues.is_empty());
+    let report = folo_data::check::check(t.path(), &Default::default()).unwrap();
+    assert!(report.splits == [1, 1, 0] && report.is_clean());
 
     write(
-        &r.join("data.yaml"),
+        &t.join("data.yaml"),
         "train: images/train\nval: missing_split\ntest: [\"\", \"   \"]\nnames: [thing]\n",
     );
-    let ds = open(r).unwrap();
-    assert_eq!(ds.split_sizes(), [1, 0, 0], "{:#?}", ds.report);
+    let ds = open(t.path()).unwrap();
+    assert_eq!(ds.split_sizes(), [1, 0, 0]);
     assert!(
         ds.report.issues.iter().any(|i| i.kind == IssueKind::Other && i.message.contains("missing_split"))
     );

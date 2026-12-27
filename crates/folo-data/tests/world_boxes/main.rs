@@ -1,27 +1,31 @@
+#[path = "../common/mod.rs"]
+mod common;
 mod export;
-#[path = "../common/sequence.rs"]
-mod sequence;
-#[path = "../common/world_dataset.rs"]
-mod world_dataset;
 
+use common::assert_f32_bits_eq;
+use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch};
+use common::world::{
+    box_rect, count_box_hits, discrete_episode, discrete_world_ds, write_discrete_world_manifest,
+    write_loose_ep,
+};
+use common::world_dataset::TestWorld;
 use folo_data::check::{CheckOptions, check};
 use folo_data::world::{
-    ALL_ENV_NAMES, Action, ActionSpace, EntityState, EnvConfig, EpisodeTransitions, FlipActionMap, FrameBox,
-    FrameCodec, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind, ResizeMode, ScriptedPolicy,
-    SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, StartPadding, WorldBoxSidecar, WorldDataset,
-    WorldSplitConfig, WorldSynthConfig, create_env, entities_to_frame_boxes, env_entity_classes,
+    ALL_ENV_NAMES, Action, EntityState, EnvConfig, FlipActionMap, FrameBox, FrameCodec, InMemoryWorldDataset,
+    Policy, PolicyKind, ResizeMode, ScriptedPolicy, SequenceAugmentConfig, SequenceLoader,
+    SequenceLoaderConfig, StartPadding, WorldBoxSidecar, WorldDataset, WorldSplitConfig, WorldSplits,
+    WorldStorage, WorldSynthConfig, create_env, entities_to_frame_boxes, env_entity_classes,
     export_world_split_to_yolo, load_world_boxes, open_world, pack_frames_to_fep, pack_world,
     packed_world_len, render_object_mask, save_world_boxes, split_world_dataset, world_boxes_path,
     write_world_synth,
 };
-use folo_data::{CacheMode, Image, ImageFormat, Rng, Split, open, write_image};
+use folo_data::{CacheMode, Image, ImageFormat, Rng, Split, open};
 use folo_test_support::TestDir;
-use sequence::{assert_batches_bit_exact, collect_epoch, load_epoch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use world_dataset::TestWorld;
 
+#[track_caller]
 fn assert_valid_boxes(env: &str, classes: &[&str], boxes: &[FrameBox], ctx: &str) {
     for b in boxes {
         assert!((b.class_id as usize) < classes.len(), "{env} ({ctx}): class_id OOB");
@@ -37,11 +41,6 @@ fn assert_valid_boxes(env: &str, classes: &[&str], boxes: &[FrameBox], ctx: &str
     }
 }
 
-fn px_rgb(img: &Image, x: usize, y: usize) -> [u8; 3] {
-    let o = (y * img.width as usize + x) * 3;
-    [img.data[o], img.data[o + 1], img.data[o + 2]]
-}
-
 fn l1_rgb(a: [u8; 3], b: [u8; 3]) -> i32 {
     (a[0] as i32 - b[0] as i32).abs() + (a[1] as i32 - b[1] as i32).abs() + (a[2] as i32 - b[2] as i32).abs()
 }
@@ -51,7 +50,7 @@ fn color_bbox(img: &Image, rgb: [u8; 3], tol: i32, y_min: usize) -> Option<[usiz
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
     for y in y_min..h {
         for x in 0..w {
-            if l1_rgb(px_rgb(img, x, y), rgb) <= tol {
+            if l1_rgb(img.pixel(x as u32, y as u32), rgb) <= tol {
                 x0 = x0.min(x);
                 y0 = y0.min(y);
                 x1 = x1.max(x);
@@ -62,11 +61,7 @@ fn color_bbox(img: &Image, rgb: [u8; 3], tol: i32, y_min: usize) -> Option<[usiz
     (x0 <= x1 && y0 <= y1).then_some([x0, y0, x1 + 1, y1 + 1])
 }
 
-fn box_rect(b: &FrameBox, w: u32, h: u32) -> [f32; 4] {
-    let (wf, hf) = (w as f32, h as f32);
-    [(b.cx - b.w * 0.5) * wf, (b.cy - b.h * 0.5) * hf, (b.cx + b.w * 0.5) * wf, (b.cy + b.h * 0.5) * hf]
-}
-
+#[track_caller]
 fn assert_rect_near(bx: [f32; 4], px: [usize; 4], tol: [f32; 4], ctx: &str) {
     for i in 0..4 {
         assert!((bx[i] - px[i] as f32).abs() <= tol[i], "{ctx}[{i}]: {bx:?} vs {px:?}");
@@ -74,25 +69,32 @@ fn assert_rect_near(bx: [f32; 4], px: [usize; 4], tol: [f32; 4], ctx: &str) {
 }
 
 fn make_loose_world(root: &Path, splits: &[&str]) {
-    let mut sy = String::new();
+    let mut ws = WorldSplits::default();
     for (si, &s) in splits.iter().enumerate() {
-        let ep = root.join("episodes").join(s).join(format!("{s}-ep0"));
-        std::fs::create_dir_all(ep.join("frames")).unwrap();
-        for f in 0..2u8 {
-            let img = Image { width: 32, height: 32, data: vec![40 + (si as u8) * 50 + f * 25; 32 * 32 * 3] };
-            write_image(&img, &ep.join(format!("frames/{f:06}.png")), ImageFormat::Png).unwrap();
+        let frames: Vec<_> = (0..2u8)
+            .map(|f| {
+                Some(Image { width: 32, height: 32, data: vec![40 + (si as u8) * 50 + f * 25; 32 * 32 * 3] })
+            })
+            .collect();
+        write_loose_ep(
+            &root.join(format!("episodes/{s}/{s}-ep0")),
+            &frames,
+            "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n",
+            None,
+        );
+        let rel = format!("episodes/{s}");
+        match s {
+            "train" => ws.train.push(rel),
+            "val" => ws.val.push(rel),
+            _ => ws.test.push(rel),
         }
-        std::fs::write(ep.join("steps.jsonl"), "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n")
-            .unwrap();
-        sy.push_str(&format!("  {s}:\n    - episodes/{s}\n"));
-        let mut eps = BTreeMap::new();
-        eps.insert(
+        let eps = BTreeMap::from([(
             format!("{s}-ep0"),
             vec![
                 vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.25 }],
                 vec![FrameBox { class_id: 1, cx: 0.3, cy: 0.6, w: 0.2, h: 0.3 }],
             ],
-        );
+        )]);
         save_world_boxes(
             root,
             s,
@@ -100,10 +102,7 @@ fn make_loose_world(root: &Path, splits: &[&str]) {
         )
         .unwrap();
     }
-    std::fs::write(
-        root.join("world.yaml"),
-        format!("format_version: 1\nstorage: frames\ncodec: png\nfps: 15.0\nresolution: [32, 32]\naction_space:\n  kind: discrete\n  names: [noop]\nhas_rewards: true\nhas_dones: true\nsplits:\n{sy}"),
-    ).unwrap();
+    write_discrete_world_manifest(root, WorldStorage::Frames, FrameCodec::Png, [32, 32], &["noop"], true, ws);
 }
 
 fn synth_boxed(
@@ -204,8 +203,7 @@ fn all_ten_envs_boxes_mask_and_sidecar_validation() {
         mk(6, "star", f32::NAN, 50.0, 5.0, true),
     ];
     let boxes = entities_to_frame_boxes(&ents, [100, 100], &["player", "star"]);
-    assert_eq!(boxes.len(), 2);
-    assert_eq!((boxes[0].class_id, boxes[1].class_id), (0, 1));
+    assert_eq!((boxes.len(), boxes[0].class_id, boxes[1].class_id), (2, 0, 1));
     assert!(
         (boxes[0].cx - 0.25).abs() < 1e-6
             && (boxes[1].cx - 0.05).abs() < 1e-6
@@ -227,7 +225,7 @@ fn all_ten_envs_boxes_mask_and_sidecar_validation() {
         }
     }
     let fa = render_object_mask(&[bm], 16, 16, 4.0);
-    assert!(fa.iter().zip(render_object_mask(&[bm], 16, 16, 4.0)).all(|(x, y)| x.to_bits() == y.to_bits()));
+    assert_f32_bits_eq(&fa, &render_object_mask(&[bm], 16, 16, 4.0), "feathered mask determinism");
     assert!(
         (fa[5 * 16 + 8] - 0.875 * 0.875).abs() < 1e-6
             && fa[5 * 16 + 8] > fa[5 * 16 + 9]
@@ -257,11 +255,10 @@ fn all_ten_envs_boxes_mask_and_sidecar_validation() {
     let dir = TestDir::new("world-boxes-sidecar");
     assert!(load_world_boxes(dir.path(), "train").unwrap().is_none());
     assert!(load_world_boxes(dir.path(), "../evil").is_err());
-    let mut eps = BTreeMap::new();
-    eps.insert(
+    let eps = BTreeMap::from([(
         "ep-000".into(),
         vec![vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 }], vec![]],
-    );
+    )]);
     let sc = WorldBoxSidecar { classes: vec!["player".into(), "star".into()], episodes: eps };
     save_world_boxes(dir.path(), "train", &sc).unwrap();
     assert_eq!(load_world_boxes(dir.path(), "train").unwrap().unwrap(), sc);
@@ -271,11 +268,10 @@ fn all_ten_envs_boxes_mask_and_sidecar_validation() {
     let mut bad2 = sc;
     bad2.episodes.get_mut("ep-000").unwrap()[0][0].cx = 1.5;
     assert!(save_world_boxes(dir.path(), "val", &bad2).is_err());
-    std::fs::write(
-        dir.path().join("test_boxes.json"),
+    common::write(
+        &dir.path().join("test_boxes.json"),
         r#"{"classes":["player"],"episodes":{"ep-000":[[],[]],"ep-000":[[],[]]}}"#,
-    )
-    .unwrap();
+    );
     assert!(load_world_boxes(dir.path(), "test").unwrap_err().to_string().contains("duplicate episode key"));
 }
 
@@ -284,11 +280,12 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     let cid = |env: &str, cls: &str| {
         env_entity_classes(env).unwrap().iter().position(|&c| c == cls).unwrap() as u32
     };
+    let mk_env = |name: &str, max_steps: u32| {
+        create_env(name, EnvConfig { resolution: [128, 128], max_steps, ..Default::default() }).unwrap()
+    };
 
     // breakout: wide paddle, 24 rectangular bricks, square ball.
-    let mut env =
-        create_env("breakout", EnvConfig { resolution: [128, 128], max_steps: 20, ..Default::default() })
-            .unwrap();
+    let mut env = mk_env("breakout", 20);
     let out = env.reset(7);
     let boxes = env.render_boxes();
     let paddle = boxes.iter().find(|b| b.class_id == cid("breakout", "paddle")).unwrap();
@@ -302,8 +299,7 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     let bricks: Vec<_> = boxes.iter().filter(|b| b.class_id == cid("breakout", "brick")).collect();
     assert_eq!(bricks.len(), 24);
     assert!(bricks.iter().all(|b| b.w > b.h * 1.5
-        && *px_rgb(&out.frame, (b.cx * 128.0) as usize, (b.cy * 128.0) as usize).iter().max().unwrap()
-            > 180));
+        && *out.frame.pixel((b.cx * 128.0) as u32, (b.cy * 128.0) as u32).iter().max().unwrap() > 180));
     let ball = boxes.iter().find(|b| b.class_id == cid("breakout", "ball")).unwrap();
     assert!((ball.w - ball.h).abs() < 1e-5);
     assert_rect_near(
@@ -314,9 +310,7 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     );
 
     // pong: tall paddles & ball.
-    let mut env =
-        create_env("pong", EnvConfig { resolution: [128, 128], max_steps: 20, ..Default::default() })
-            .unwrap();
+    let mut env = mk_env("pong", 20);
     let out = env.reset(11);
     let boxes = env.render_boxes();
     for (cls, rgb, tall) in [
@@ -332,9 +326,7 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     }
 
     // shooter: tall player_bullet, player ship, 8 wide aliens.
-    let mut env =
-        create_env("shooter", EnvConfig { resolution: [128, 128], max_steps: 40, ..Default::default() })
-            .unwrap();
+    let mut env = mk_env("shooter", 40);
     let _ = env.reset(5);
     let out = env.step(&Action::Discrete(3));
     let boxes = env.render_boxes();
@@ -358,14 +350,11 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     assert!(
         aliens
             .iter()
-            .all(|a| a.w > a.h
-                && px_rgb(&out.frame, (a.cx * 128.0) as usize, (a.cy * 128.0) as usize)[0] > 180)
+            .all(|a| a.w > a.h && out.frame.pixel((a.cx * 128.0) as u32, (a.cy * 128.0) as u32)[0] > 180)
     );
 
     // fps3d: visible enemy matches red pixels, hides when turned away, omits player/aim & HUD band, wall occlusion.
-    let mut env =
-        create_env("fps3d", EnvConfig { resolution: [128, 128], max_steps: 64, ..Default::default() })
-            .unwrap();
+    let mut env = mk_env("fps3d", 64);
     let out = env.reset(0);
     let (e_cid, p_cid, a_cid) = (cid("fps3d", "enemy"), cid("fps3d", "player"), cid("fps3d", "aim"));
     let ib = env.render_boxes();
@@ -376,18 +365,10 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
         .min_by(|a, b| (a.cx - 0.5).abs().total_cmp(&(b.cx - 0.5).abs()))
         .unwrap();
     assert!((front.cx - 0.5).abs() < 0.15 && (front.cy - 0.5).abs() < 0.2);
-    let has_red = |img: &Image, b: &FrameBox| -> usize {
-        let r = box_rect(b, 128, 128);
-        let mut hits = 0;
-        for y in (r[1].floor() as usize).max(12)..(r[3].ceil() as usize).min(128) {
-            for x in (r[0].floor() as usize)..(r[2].ceil() as usize).min(128) {
-                let [rr, gg, bb] = px_rgb(img, x, y);
-                if rr > 110 && rr as i32 - gg as i32 > 50 && rr as i32 - bb as i32 > 50 {
-                    hits += 1;
-                }
-            }
-        }
-        hits
+    let has_red = |img: &Image, b: &FrameBox| {
+        count_box_hits(img, b, 12, |[r, g, bl]| {
+            r > 110 && r as i32 - g as i32 > 50 && r as i32 - bl as i32 > 50
+        })
     };
     assert!(has_red(&out.frame, front) >= 20);
     let mut turned = out;
@@ -397,8 +378,7 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     assert_eq!(turned.info.entities.iter().filter(|e| e.kind == "enemy" && e.active).count(), 4);
     let turned_e: Vec<_> = env.render_boxes().into_iter().filter(|b| b.class_id == e_cid).collect();
     assert!(turned_e.len() < 4 && turned_e.iter().all(|b| has_red(&turned.frame, b) > 0));
-    let mut saw_occ = false;
-    let hud_cutoff = (128usize / 16 + 2) as f32;
+    let (mut saw_occ, hud_cutoff) = (false, (128usize / 16 + 2) as f32);
     for seed in 0..6u64 {
         let _ = env.reset(seed);
         let rb = env.render_boxes();
@@ -408,9 +388,7 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     assert!(saw_occ);
 
     // flight3d: reticle, tall pillars, fired bolt pixels, and offscreen culling.
-    let mut env =
-        create_env("flight3d", EnvConfig { resolution: [128, 128], max_steps: 64, ..Default::default() })
-            .unwrap();
+    let mut env = mk_env("flight3d", 64);
     let (fp_cid, pil_cid, blt_cid) =
         (cid("flight3d", "player"), cid("flight3d", "pillar"), cid("flight3d", "bolt"));
     let (mut saw_pil, mut saw_blt, mut saw_cull) = (false, false, false);
@@ -432,26 +410,19 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
             }
         }
         for s in 0..24 {
-            let act = if s == 1 {
-                Action::Discrete(5)
+            let act = Action::Discrete(if s == 1 {
+                5
             } else if s % 3 != 0 {
-                Action::Discrete(1)
+                1
             } else {
-                Action::Discrete(0)
-            };
+                0
+            });
             let out = env.step(&act);
             let bs = env.render_boxes();
             saw_cull |= bs.len() < out.info.entities.iter().filter(|e| e.active).count();
             for b in &bs {
                 if b.class_id == blt_cid && s == 1 {
-                    let r = box_rect(b, 128, 128);
-                    let hits = ((r[1].floor() as usize)..(r[3].ceil() as usize).min(128))
-                        .flat_map(|y| {
-                            ((r[0].floor() as usize)..(r[2].ceil() as usize).min(128)).map(move |x| (x, y))
-                        })
-                        .filter(|&(x, y)| l1_rgb(px_rgb(&out.frame, x, y), [215, 250, 65]) <= 30)
-                        .count();
-                    assert!(hits > 0);
+                    assert!(count_box_hits(&out.frame, b, 0, |c| l1_rgb(c, [215, 250, 65]) <= 30) > 0);
                     saw_blt = true;
                 }
             }
@@ -463,9 +434,7 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     assert!(saw_pil && saw_blt && saw_cull);
 
     // racer3d: omits checkpoint, chase car matches red pixels, rivals & boost pads align.
-    let mut env =
-        create_env("racer3d", EnvConfig { resolution: [128, 128], max_steps: 80, ..Default::default() })
-            .unwrap();
+    let mut env = mk_env("racer3d", 80);
     let (rp_cid, cp_cid, rv_cid, bs_cid) = (
         cid("racer3d", "player"),
         cid("racer3d", "checkpoint"),
@@ -498,17 +467,9 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
                     saw_rv = true;
                 }
                 if b.class_id == bs_cid {
-                    let r = box_rect(b, 128, 128);
-                    let hits = ((r[1].floor() as usize)..(r[3].ceil() as usize).min(128))
-                        .flat_map(|y| {
-                            ((r[0].floor() as usize)..(r[2].ceil() as usize).min(128)).map(move |x| (x, y))
-                        })
-                        .filter(|&(x, y)| {
-                            let c = px_rgb(&out.frame, x, y);
-                            l1_rgb(c, [45, 240, 250]) <= 30 || l1_rgb(c, [252, 224, 65]) <= 30
-                        })
-                        .count();
-                    saw_bs |= hits > 0;
+                    saw_bs |= count_box_hits(&out.frame, b, 0, |c| {
+                        l1_rgb(c, [45, 240, 250]) <= 30 || l1_rgb(c, [252, 224, 65]) <= 30
+                    }) > 0;
                 }
             }
             if out.done.is_done() {
@@ -659,27 +620,33 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
 
     // Loose episode with per-frame varying dims under Letterbox (cached & uncached).
     let d_var = TestDir::new("wb-var-dims");
-    let ep_d = d_var.path().join("episodes/train/ep_mixed");
-    std::fs::create_dir_all(ep_d.join("frames")).unwrap();
     let mk_rect = |w, h, r: [i64; 4]| {
         let mut im = Image::new(w, h, [0; 3]);
         im.fill_rect(r[0], r[1], r[2], r[3], [255; 3]);
-        im
+        Some(im)
     };
-    write_image(&mk_rect(64, 64, [16, 16, 48, 48]), &ep_d.join("frames/000000.png"), ImageFormat::Png)
-        .unwrap();
-    write_image(&mk_rect(128, 64, [0, 16, 32, 48]), &ep_d.join("frames/000001.png"), ImageFormat::Png)
-        .unwrap();
-    std::fs::write(ep_d.join("steps.jsonl"), "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n").unwrap();
-    std::fs::write(d_var.path().join("world.yaml"), "format_version: 1\nstorage: frames\ncodec: png\nfps: 15.0\nresolution: [64, 64]\naction_space:\n  kind: discrete\n  names: [noop]\nhas_rewards: true\nhas_dones: true\nsplits:\n  train:\n    - episodes/train\n").unwrap();
-    let mut eps = BTreeMap::new();
-    eps.insert(
+    write_loose_ep(
+        &d_var.path().join("episodes/train/ep_mixed"),
+        &[mk_rect(64, 64, [16, 16, 48, 48]), mk_rect(128, 64, [0, 16, 32, 48])],
+        "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n",
+        None,
+    );
+    write_discrete_world_manifest(
+        d_var.path(),
+        WorldStorage::Frames,
+        FrameCodec::Png,
+        [64, 64],
+        &["noop"],
+        true,
+        WorldSplits { train: vec!["episodes/train".into()], val: vec![], test: vec![] },
+    );
+    let eps = BTreeMap::from([(
         "ep_mixed".into(),
         vec![
             vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.5, h: 0.5 }],
             vec![FrameBox { class_id: 0, cx: 0.125, cy: 0.5, w: 0.25, h: 0.5 }],
         ],
-    );
+    )]);
     save_world_boxes(d_var.path(), "train", &WorldBoxSidecar { classes: vec!["obj".into()], episodes: eps })
         .unwrap();
     let loaded = open_world(d_var.path()).unwrap();
@@ -712,26 +679,8 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
     }
 
     // Custom sidecar validation & duplicate episode ID rejection.
-    let ep0 = || InMemoryEpisode {
-        id: "ep0".into(),
-        frames: vec![Image::new(16, 16, [0; 3]); 2],
-        transitions: EpisodeTransitions {
-            actions_discrete: vec![0],
-            actions_continuous: vec![],
-            rewards: None,
-            dones: None,
-        },
-        meta_json: None,
-    };
-    let inner = InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: ActionSpace::Discrete { names: vec!["noop".into()] },
-        fps: 15.0,
-        resolution: [16, 16],
-        has_rewards: false,
-        has_dones: false,
-        episodes: vec![ep0()],
-    };
+    let ep0 = || discrete_episode("ep0", vec![Image::new(16, 16, [0; 3]); 2], vec![0], None, None, None);
+    let inner = (*discrete_world_ds([16, 16], &["noop"], false, false, vec![ep0()])).clone();
     let lcfg = SequenceLoaderConfig {
         batch_size: 1,
         context_len: 1,

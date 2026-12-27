@@ -24,23 +24,8 @@ use crate::image::{Image, Sample};
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE};
 use crate::resize::{resize, resize_plan};
 use crate::rng::Rng;
+use crate::test_util::{assert_f32_bits_eq, noisy_bytes, noisy_image};
 use crate::warp::{Affine, Plane, PlaneTiles, Tile, warp_plane, warp_plane_fused};
-
-fn noisy_bytes(seed: u64, n: usize) -> Vec<u8> {
-    let mut rng = Rng::new(seed);
-    (0..n).map(|_| rng.below(256) as u8).collect()
-}
-
-fn noisy_image(seed: u64, w: u32, h: u32) -> Image {
-    Image { width: w, height: h, data: noisy_bytes(seed, w as usize * h as usize * 3) }
-}
-
-fn assert_f32_bits_eq(got: &[f32], want: &[f32], ctx: &str) {
-    assert_eq!(got.len(), want.len(), "{ctx}: len mismatch");
-    for (i, (a, b)) in got.iter().zip(want).enumerate() {
-        assert_eq!(a.to_bits(), b.to_bits(), "{ctx}[{i}]");
-    }
-}
 
 fn planes<T: Copy>(w: usize, fill: T, f: impl FnOnce(&mut [T], &mut [T], &mut [T])) -> [Vec<T>; 3] {
     let mut p: [Vec<T>; 3] = std::array::from_fn(|_| vec![fill; w]);

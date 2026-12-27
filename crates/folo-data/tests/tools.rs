@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{TempDir, assert_boxes_close, write, write_json, write_png, write_yolo_item};
+use common::{
+    TempDir, assert_splits_boxes_close, cimg, link_folder, write, write_coco, write_png, write_yolo_item,
+};
 use folo_data::check::{CheckKind, CheckOptions, Severity, check};
 use folo_data::convert::convert;
 use folo_data::synthetic::{SyntheticConfig, shapes_for, write_yolo};
@@ -164,25 +166,6 @@ fn check_never_calls_a_label_training_reads_an_orphan() {
     );
 }
 
-#[cfg(windows)]
-fn link_folder(link: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
-    let o = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .args([link, target].map(|p| p.to_string_lossy().replace('/', "\\")))
-        .output()
-        .map_err(|e| e.to_string())?;
-    o.status.success().then_some(()).ok_or_else(|| {
-        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
-            .trim()
-            .to_string()
-    })
-}
-
-#[cfg(unix)]
-fn link_folder(link: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
-    std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string())
-}
-
 #[test]
 fn check_treats_linked_label_folders_as_one() {
     let t = TempDir::new("check-orphans-linked");
@@ -228,7 +211,7 @@ fn synthetic_datasets_check_clean_and_convert_round_trip() {
         ..Default::default()
     };
     write_yolo(&cfg, &t.join("yolo"), ImageFormat::Png).unwrap();
-    let report = check(t.join("yolo"), &CheckOptions::default()).unwrap();
+    let report = check_default(t.join("yolo"));
     assert!(report.is_clean() && report.images() == 12);
 
     let yolo = open(t.join("yolo")).unwrap();
@@ -243,13 +226,7 @@ fn synthetic_datasets_check_clean_and_convert_round_trip() {
     let yolo2 = convert(&back, &t.join("yolo2"), Format::Yolo).unwrap();
     assert_eq!(yolo2.boxes, coco.boxes);
     let again = open(t.join("yolo2")).unwrap();
-    for split in [Split::Train, Split::Val] {
-        let (a, b) = (yolo.split(split), again.split(split));
-        assert_eq!(a.len(), b.len());
-        for i in 0..a.len() {
-            assert_boxes_close(a.boxes(i), b.boxes(i), 1e-4);
-        }
-    }
+    assert_splits_boxes_close(&yolo, &again, &[Split::Train, Split::Val], 1e-4);
     assert!(convert(&yolo, &t.join("coco"), Format::Yolo).is_err());
 }
 
@@ -268,13 +245,11 @@ fn shape_assignment_rules() {
 fn coco_test_only(t: &TempDir, declared: (u32, u32)) -> std::path::PathBuf {
     let root = t.join("coco");
     write_png(&root.join("images/test/a.png"), 16, 16, [10, 200, 10]);
-    write_json(
+    write_coco(
         &root.join("annotations/instances_test.json"),
-        &json!({
-            "images": [{ "id": 1, "file_name": "a.png", "width": declared.0, "height": declared.1 }],
-            "annotations": [{ "id": 1, "image_id": 1, "category_id": 3, "bbox": [2, 2, 8, 8], "iscrowd": 0 }],
-            "categories": [{ "id": 3, "name": "thing" }],
-        }),
+        json!([cimg(1, "a.png", declared.0, declared.1)]),
+        json!([{"id": 1, "image_id": 1, "category_id": 3, "bbox": [2, 2, 8, 8], "iscrowd": 0}]),
+        json!([{"id": 3, "name": "thing"}]),
     );
     root
 }
@@ -292,7 +267,7 @@ fn check_reports_coco_size_mismatches() {
         );
     }
     let t = TempDir::new("coco-size-ok");
-    assert!(check(coco_test_only(&t, (16, 16)), &CheckOptions::default()).unwrap().is_clean());
+    assert!(check_default(coco_test_only(&t, (16, 16))).is_clean());
 }
 
 #[test]
@@ -326,16 +301,11 @@ fn convert_gives_extensionless_images_a_readable_extension() {
         &root.join("images/train/odd.bin"),
         folo_data::encode(&folo_data::Image::new(16, 16, [200, 10, 10]), ImageFormat::Jpeg(90)).unwrap(),
     );
-    write_json(
+    write_coco(
         &root.join("annotations/instances_train.json"),
-        &json!({
-            "images": [
-                { "id": 1, "file_name": "plain", "width": 16, "height": 16 },
-                { "id": 2, "file_name": "odd.bin", "width": 16, "height": 16 },
-            ],
-            "annotations": [{ "id": 1, "image_id": 1, "category_id": 1, "bbox": [2, 2, 8, 8], "iscrowd": 0 }],
-            "categories": [{ "id": 1, "name": "thing" }],
-        }),
+        json!([cimg(1, "plain", 16, 16), cimg(2, "odd.bin", 16, 16)]),
+        json!([{"id": 1, "image_id": 1, "category_id": 1, "bbox": [2, 2, 8, 8], "iscrowd": 0}]),
+        json!([{"id": 1, "name": "thing"}]),
     );
     let ds = open(&root).unwrap();
     assert_eq!(ds.split_sizes(), [2, 0, 0]);

@@ -59,9 +59,8 @@ fn a_seed_writes_the_golden_files() {
     let files = sorted_files(t.path());
     let mut h = 0xCBF2_9CE4_8422_2325u64;
     for name in &files {
-        for &b in name.as_bytes().iter().chain(&std::fs::read(t.join(name)).unwrap()) {
-            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3);
-        }
+        h = common::fnv1a_step(h, name.as_bytes());
+        h = common::fnv1a_step(h, &std::fs::read(t.join(name)).unwrap());
     }
     assert_eq!(files.len(), 13, "{files:?}");
     assert_eq!(h, 0x8088ee73020d4c72, "the written dataset changed: if intended, re-bless with 0x{h:016x}");

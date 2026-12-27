@@ -121,15 +121,8 @@ fn mosaic_drops_outer_edge_sliver_and_planar_matches_apply_bit_exact() {
                     )
                     .unwrap();
                 assert_eq!(rng_apply.next_u64(), rng_planar.next_u64(), "rng stream diverged for {aug:?}");
-                assert_eq!(meta.boxes.len(), want.sample.boxes.len());
                 assert_eq!(meta.weights, want.sample.weights);
-                for (gb, wb) in meta.boxes.iter().zip(&want.sample.boxes) {
-                    assert_eq!(gb.class, wb.class);
-                    assert_eq!(
-                        [gb.cx.to_bits(), gb.cy.to_bits(), gb.w.to_bits(), gb.h.to_bits()],
-                        [wb.cx.to_bits(), wb.cy.to_bits(), wb.w.to_bits(), wb.h.to_bits()],
-                    );
-                }
+                crate::test_util::assert_boxes_bit_exact(&meta.boxes, &want.sample.boxes, "planar boxes");
                 let pixels = want.sample.image.data.as_chunks::<3>().0;
                 assert_eq!(pixels.len(), plane);
                 for (i, px) in pixels.iter().enumerate() {

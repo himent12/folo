@@ -69,6 +69,20 @@ thread_local! {
     static VFM_SCRATCH: RefCell<(Vec<u8>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
+fn with_vfm_scratch<R>(rec_bytes: usize, channels: usize, f: impl FnOnce(&mut [u8], &mut [f32]) -> R) -> R {
+    VFM_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let (rec_buf, tmp) = &mut *scratch;
+        if rec_bytes > 0 && rec_buf.len() != rec_bytes {
+            rec_buf.resize(rec_bytes, 0);
+        }
+        if tmp.len() < channels {
+            tmp.resize(channels, 0.0);
+        }
+        f(&mut rec_buf[..rec_bytes], &mut tmp[..channels])
+    })
+}
+
 /// Validate that `size` has stride-32 P5 (and therefore stride-16 P4) grid dimensions (`>= 32`, multiple of 32).
 pub(crate) fn check_vfm_output_size([ow, oh]: [u32; 2]) -> Result<(usize, usize)> {
     if ow < VFM_P5_STRIDE
@@ -218,15 +232,7 @@ pub(crate) fn warp_vfm_from_tiles(
         .then(|| map_tiles_to_grid(tiles, &inv, out_size, VFM_P4_STRIDE, flip_ud, flip_lr, &mut tile_used));
 
     let (grid_h, grid_w, rec_bytes) = (ctx.store.grid_h(), ctx.store.grid_w(), ctx.store.record_bytes());
-    VFM_SCRATCH.with(|cell| -> Result<()> {
-        let mut scratch = cell.borrow_mut();
-        let (rec_buf, tmp) = &mut *scratch;
-        if rec_buf.len() != rec_bytes {
-            rec_buf.resize(rec_bytes, 0);
-        }
-        if tmp.len() < c {
-            tmp.resize(c, 0.0);
-        }
+    with_vfm_scratch(rec_bytes, c, |rec_buf, tmp| -> Result<()> {
         let mut last_loc: Option<VfmLoc> = None;
         let mut last_scale = 0.0f32;
         for (ti, tile) in tiles.iter().enumerate() {
@@ -336,15 +342,7 @@ pub(crate) fn apply_copy_paste_vfm(
     };
     let (c, grid_h, grid_w, rec_bytes) =
         (dst.p5.channels, ctx.store.grid_h(), ctx.store.grid_w(), ctx.store.record_bytes());
-    VFM_SCRATCH.with(|cell| -> Result<()> {
-        let mut scratch = cell.borrow_mut();
-        let (rec_buf, tmp) = &mut *scratch;
-        if rec_buf.len() != rec_bytes {
-            rec_buf.resize(rec_bytes, 0);
-        }
-        if tmp.len() < c {
-            tmp.resize(c, 0.0);
-        }
+    with_vfm_scratch(rec_bytes, c, |rec_buf, tmp| -> Result<()> {
         let scale = ctx.store.read_record_raw(loc, rec_buf)?;
         let q = &rec_buf[4..];
         fill_paste_cells(q, scale, [grid_h, grid_w, c], &uv_p5, tmp, &mut dst.p5);
@@ -360,24 +358,19 @@ fn blend_mixup_sample(a: &mut VfmSample, b: &VfmSample, wa: u32) {
     let (c, hw) = (a.channels, a.gh * a.gw);
     let lam = wa as f32 / 256.0;
     let lam_b = 1.0 - lam;
-    VFM_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let tmp = &mut scratch.1;
-        if tmp.len() < c {
-            tmp.resize(c, 0.0);
-        }
+    with_vfm_scratch(0, c, |_, tmp| {
         for p in 0..hw {
             match (a.mask[p] > 0.0, b.mask[p] > 0.0) {
                 (true, true) => {
                     let mut norm_sq = 0.0f32;
-                    for (ch, slot) in tmp.iter_mut().enumerate().take(c) {
+                    for (ch, slot) in tmp.iter_mut().enumerate() {
                         let off = ch * hw + p;
                         let val = lam * a.target[off] + lam_b * b.target[off];
                         *slot = val;
                         norm_sq += val * val;
                     }
                     let inv = 1.0 / norm_sq.sqrt().max(1e-6);
-                    for (ch, &val) in tmp[..c].iter().enumerate() {
+                    for (ch, &val) in tmp.iter().enumerate() {
                         a.target[ch * hw + p] = val * inv;
                     }
                     a.mask[p] = 1.0;
@@ -404,37 +397,34 @@ pub(crate) fn blend_mixup_vfm(a: &mut VfmSamples, b: &VfmSamples, wa: u32) {
     }
 }
 
-fn flip_sample_in_place(vfm: &mut VfmSample, flip_ud: bool, flip_lr: bool) {
-    let (c, gh, gw) = (vfm.channels, vfm.gh, vfm.gw);
-    let hw = gh * gw;
+fn flip_plane(plane: &mut [f32], gh: usize, gw: usize, flip_ud: bool, flip_lr: bool) {
     if flip_ud {
-        for ch in 0..c {
-            let plane = &mut vfm.target[ch * hw..(ch + 1) * hw];
-            for gy in 0..gh / 2 {
-                let (top, bot) = plane.split_at_mut((gh - 1 - gy) * gw);
-                top[gy * gw..(gy + 1) * gw].swap_with_slice(&mut bot[..gw]);
-            }
-        }
         for gy in 0..gh / 2 {
-            let (top, bot) = vfm.mask.split_at_mut((gh - 1 - gy) * gw);
+            let (top, bot) = plane.split_at_mut((gh - 1 - gy) * gw);
             top[gy * gw..(gy + 1) * gw].swap_with_slice(&mut bot[..gw]);
         }
     }
     if flip_lr {
-        for ch in 0..c {
-            let plane = &mut vfm.target[ch * hw..(ch + 1) * hw];
-            for row in plane.chunks_exact_mut(gw) {
-                row.reverse();
-            }
-        }
-        for row in vfm.mask.chunks_exact_mut(gw) {
+        for row in plane.chunks_exact_mut(gw) {
             row.reverse();
         }
     }
 }
 
+fn flip_sample_in_place(vfm: &mut VfmSample, flip_ud: bool, flip_lr: bool) {
+    let (gh, gw) = (vfm.gh, vfm.gw);
+    let hw = gh * gw;
+    for plane in vfm.target.chunks_exact_mut(hw) {
+        flip_plane(plane, gh, gw, flip_ud, flip_lr);
+    }
+    flip_plane(&mut vfm.mask, gh, gw, flip_ud, flip_lr);
+}
+
 /// Flip aligned P5 (and optional P4) VFM samples vertically and/or horizontally in place.
 pub(crate) fn flip_vfm_in_place(vfm: &mut VfmSamples, flip_ud: bool, flip_lr: bool) {
+    if !flip_ud && !flip_lr {
+        return;
+    }
     flip_sample_in_place(&mut vfm.p5, flip_ud, flip_lr);
     if let Some(p4) = vfm.p4.as_mut() {
         flip_sample_in_place(p4, flip_ud, flip_lr);

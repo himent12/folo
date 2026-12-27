@@ -533,6 +533,37 @@ pub(crate) fn exact_max_hamming(hashes: &[u64]) -> u32 {
         .reduce(|| 0, u32::max)
 }
 
+pub(crate) fn intern<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, usize>,
+    vec: &mut Vec<V>,
+    key: K,
+    init: impl FnOnce() -> V,
+) -> usize {
+    *map.entry(key).or_insert_with(|| {
+        let id = vec.len();
+        vec.push(init());
+        id
+    })
+}
+
+/// Interns `(member_id, dhash)` pairs into unique hash buckets and connects them via `Dsu` within `threshold`.
+pub(crate) fn cluster_dhashes<M>(
+    items: impl IntoIterator<Item = (M, u64)>,
+    threshold: u32,
+) -> (Vec<u64>, Vec<Vec<M>>, Dsu) {
+    let (mut hash_to_id, mut unique_hashes, mut buckets) = (HashMap::new(), Vec::new(), Vec::new());
+    for (member, h) in items {
+        let hid = intern(&mut hash_to_id, &mut buckets, h, || {
+            unique_hashes.push(h);
+            Vec::new()
+        });
+        buckets[hid].push(member);
+    }
+    let mut dsu = Dsu::new(unique_hashes.len());
+    connect_hashes(&unique_hashes, threshold, &mut dsu);
+    (unique_hashes, buckets, dsu)
+}
+
 fn cluster_perceptual(
     entries: &[PerceptualEntry],
     threshold: u32,
@@ -541,27 +572,13 @@ fn cluster_perceptual(
         return (Vec::new(), Vec::new());
     }
 
-    let mut hash_to_node: HashMap<u64, usize> = HashMap::new();
-    let (mut unique_hashes, mut node_entries) = (Vec::new(), Vec::new());
-    for (entry_idx, e) in entries.iter().enumerate() {
-        let node = *hash_to_node.entry(e.dhash).or_insert_with(|| {
-            unique_hashes.push(e.dhash);
-            node_entries.push(Vec::new());
-            unique_hashes.len() - 1
-        });
-        node_entries[node].push(entry_idx);
-    }
-
-    let mut dsu = Dsu::new(unique_hashes.len());
-    connect_hashes(&unique_hashes, threshold, &mut dsu);
+    let (unique_hashes, node_entries, mut dsu) =
+        cluster_dhashes(entries.iter().enumerate().map(|(i, e)| (i, e.dhash)), threshold);
 
     let mut root_to_comp: HashMap<usize, usize> = HashMap::new();
     let mut comps: Vec<(Vec<usize>, Vec<u64>)> = Vec::new();
     for (node, members) in node_entries.into_iter().enumerate() {
-        let comp = *root_to_comp.entry(dsu.find(node)).or_insert_with(|| {
-            comps.push((Vec::new(), Vec::new()));
-            comps.len() - 1
-        });
+        let comp = intern(&mut root_to_comp, &mut comps, dsu.find(node), || (Vec::new(), Vec::new()));
         comps[comp].0.extend(members);
         comps[comp].1.push(unique_hashes[node]);
     }

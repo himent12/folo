@@ -28,7 +28,7 @@ use crate::par;
 use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
 use crate::simd::PlanarDst;
-use crate::vfm::{VfmContext, VfmLoc, check_vfm_output_size, collate_vfm_dual};
+use crate::vfm::{VfmContext, VfmLoc, VfmSamples, check_vfm_output_size, collate_vfm_dual};
 use crossbeam_channel::{Receiver, bounded, unbounded};
 use pool::{BatchAlloc, BatchBufPool, Slot};
 use std::collections::BTreeMap;
@@ -683,6 +683,33 @@ fn push_sample_meta(
     });
 }
 
+fn assemble_batch(
+    images: Vec<f32>,
+    images_u8: Vec<u8>,
+    shape: [usize; 4],
+    targets: Vec<[f32; 6]>,
+    target_weights: Option<Vec<f32>>,
+    meta: Vec<ImageMeta>,
+    vfm_samples: &[Option<VfmSamples>],
+) -> Batch {
+    let ((vfm_target, vfm_mask, vfm_shape), (vfm_p4_target, vfm_p4_mask, vfm_p4_shape)) =
+        collate_vfm_dual(vfm_samples);
+    Batch {
+        images,
+        images_u8,
+        shape,
+        targets,
+        target_weights,
+        meta,
+        vfm_target,
+        vfm_mask,
+        vfm_shape,
+        vfm_p4_target,
+        vfm_p4_mask,
+        vfm_p4_shape,
+    }
+}
+
 /// Assembles a [`Batch`] from completed [`DoneSample`]s without copying pixel data.
 fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     let n = items.len();
@@ -701,22 +728,7 @@ fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     let (w, h) = (w_u32 as usize, h_u32 as usize);
     let (images, images_u8) = alloc.into_vecs();
     debug_assert_eq!(images.len().max(images_u8.len()), n * 3 * h * w);
-    let ((vfm_target, vfm_mask, vfm_shape), (vfm_p4_target, vfm_p4_mask, vfm_p4_shape)) =
-        collate_vfm_dual(&vfm_samples);
-    Batch {
-        images,
-        images_u8,
-        shape: [n, 3, h, w],
-        targets,
-        target_weights,
-        meta,
-        vfm_target,
-        vfm_mask,
-        vfm_shape,
-        vfm_p4_target,
-        vfm_p4_mask,
-        vfm_p4_shape,
-    }
+    assemble_batch(images, images_u8, [n, 3, h, w], targets, target_weights, meta, &vfm_samples)
 }
 
 /// Iterator over one epoch's batches. Dropping it stops the workers and joins them.
@@ -796,24 +808,15 @@ impl Iterator for EpochIter {
                         shared.batch_pool.put_vecs(images, images_u8);
                         Err(e)
                     }
-                    None => {
-                        let ((vfm_target, vfm_mask, vfm_shape), (vfm_p4_target, vfm_p4_mask, vfm_p4_shape)) =
-                            collate_vfm_dual(&vfm_samples);
-                        Ok(Batch {
-                            images,
-                            images_u8,
-                            shape: [n, 3, h, w],
-                            targets,
-                            target_weights,
-                            meta,
-                            vfm_target,
-                            vfm_mask,
-                            vfm_shape,
-                            vfm_p4_target,
-                            vfm_p4_mask,
-                            vfm_p4_shape,
-                        })
-                    }
+                    None => Ok(assemble_batch(
+                        images,
+                        images_u8,
+                        [n, 3, h, w],
+                        targets,
+                        target_weights,
+                        meta,
+                        &vfm_samples,
+                    )),
                 }
             }
             Inner::Threads { rx, .. } => match rx.as_ref()?.recv() {

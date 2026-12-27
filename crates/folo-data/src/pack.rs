@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use crate::convert::image_extension;
-use crate::dataset::soft_scores::{SOFT_SCORES_FILE, format_sidecar_row, validate_entry_weights};
+use crate::convert::{append_sidecar_row, image_extension};
+use crate::dataset::soft_scores::{SOFT_SCORES_FILE, validate_entry_weights};
 use crate::dataset::{Dataset, LoadedDataset};
 use crate::error::{DataError, Result};
 use crate::{BBox, Split};
@@ -106,10 +106,7 @@ fn visit(ds: &LoadedDataset, mut f: impl FnMut(&str, Content) -> Result<()>) -> 
             label.clear();
             write_label(&mut label, &e.boxes);
             f(&format!("labels/{split}/{i:0digits$}.txt"), Content::Text(&label))?;
-            if let Some(ws) = e.weights.as_deref().filter(|w| !w.is_empty()) {
-                sidecar.push_str(&format_sidecar_row(&img_rel, ws)?);
-                sidecar.push('\n');
-            }
+            append_sidecar_row(&mut sidecar, e.weights.as_deref(), || &img_rel)?;
         }
     }
     if !sidecar.is_empty() {

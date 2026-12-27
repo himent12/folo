@@ -231,7 +231,7 @@ fn rfs_constant_epoch_distinct_duplicate_aug_worker_and_shard_parity() {
 #[test]
 fn rfs_composes_with_vfm_p4_target_weights_multi_scale_and_drop_last() {
     use crate::bbox::BBox;
-    use crate::vfm::{VfmMeta, VfmStore};
+    use crate::vfm::VfmStore;
     use folo_test_support::TestDir;
 
     struct PathWeightedDs {
@@ -266,46 +266,24 @@ fn rfs_composes_with_vfm_p4_target_weights_multi_scale_and_drop_last() {
 
     let root = TestDir::new("loader-rfs-vfm");
     let bank_dir = root.join("bank");
-    std::fs::create_dir_all(&bank_dir).unwrap();
     // 16 images: 15 common class 0, 1 rare class 1 -> at t=0.25, r_1 = sqrt(0.25 * 16) = 2.0 => raw epoch_len = 17.
-    let n = 16usize;
-    let (gh, gw, ch) = (4usize, 4usize, 4usize);
-    let record_bytes = 4 + gh * gw * ch;
-    let mut files = Vec::with_capacity(n);
-    let mut bin = Vec::with_capacity(n * record_bytes);
+    let (n, gh, gw, ch) = (16usize, 4usize, 4usize, 4usize);
+    let mut owned_recs = Vec::with_capacity(n);
     let mut samples = Vec::with_capacity(n);
     let mut paths = Vec::with_capacity(n);
     for i in 0..n {
         let rel = format!("img_{i:02}.jpg");
-        files.push(rel.clone());
         paths.push(root.join(&rel));
-        bin.extend_from_slice(&(0.05_f32).to_le_bytes());
-        for j in 0..(gh * gw * ch) {
-            bin.push((((i * 11 + j * 3) % 100) as i8 + 10) as u8);
-        }
-        let class = if i == 15 { 1 } else { 0 };
-        let weight = if i % 2 == 0 { 0.75 } else { 1.0 };
+        let q: Vec<i8> = (0..(gh * gw * ch)).map(|j| ((i * 11 + j * 3) % 100) as i8 + 10).collect();
+        owned_recs.push((rel, 0.05_f32, q));
         samples.push(Sample {
             image: Image::new(64, 64, [(i * 13) as u8, 80, 160]),
-            boxes: vec![BBox::new(class, 0.5, 0.5, 0.4, 0.4)],
-            weights: Some(vec![weight]),
+            boxes: vec![BBox::new(u32::from(i == 15), 0.5, 0.5, 0.4, 0.4)],
+            weights: Some(vec![if i % 2 == 0 { 0.75 } else { 1.0 }]),
         });
     }
-    let meta = VfmMeta {
-        version: 1,
-        model: "test-vfm".into(),
-        license: "Apache-2.0".into(),
-        grid_h: gh,
-        grid_w: gw,
-        channels: ch,
-        dtype: "i8".into(),
-        layout: "hwc".into(),
-        count: n,
-        record_bytes,
-        files,
-    };
-    std::fs::write(bank_dir.join("meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
-    std::fs::write(bank_dir.join("features.bin"), bin).unwrap();
+    let recs: Vec<_> = owned_recs.iter().map(|(f, s, q)| (f.as_str(), *s, q.clone())).collect();
+    crate::test_util::write_vfm_bank(&bank_dir, gh, gw, ch, &recs);
     let store = Arc::new(VfmStore::open(&bank_dir).unwrap());
 
     let ds: Arc<dyn Dataset> =

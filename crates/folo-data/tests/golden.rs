@@ -21,9 +21,7 @@ impl Fnv {
         Fnv(0xCBF2_9CE4_8422_2325)
     }
     fn bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0100_0000_01B3);
-        }
+        self.0 = common::fnv1a_step(self.0, bytes);
     }
     fn f32s(&mut self, v: &[f32]) {
         v.iter().for_each(|x| self.bytes(&x.to_bits().to_le_bytes()));

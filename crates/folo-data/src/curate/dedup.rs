@@ -4,8 +4,8 @@ use super::merge::{check_yolo_split_counts, write_yolo_splits};
 use super::{CollisionPolicy, default_true};
 use crate::Split;
 use crate::audit::{
-    DEFAULT_DHASH_THRESHOLD, DecodedDhash, Dsu, ScannedContent, UnreadableImage, connect_hashes,
-    exact_max_hamming, scan_dataset_images,
+    DEFAULT_DHASH_THRESHOLD, DecodedDhash, Dsu, ScannedContent, UnreadableImage, cluster_dhashes,
+    exact_max_hamming, intern, scan_dataset_images,
 };
 use crate::dataset::{ImageEntry, LoadReport, LoadedDataset, open};
 use crate::error::{DataError, Result};
@@ -191,19 +191,6 @@ struct ReadableNode {
     boxes: usize,
 }
 
-fn intern<K: Eq + std::hash::Hash, V>(
-    map: &mut HashMap<K, usize>,
-    vec: &mut Vec<V>,
-    key: K,
-    init: impl FnOnce() -> V,
-) -> usize {
-    *map.entry(key).or_insert_with(|| {
-        let id = vec.len();
-        vec.push(init());
-        id
-    })
-}
-
 fn cluster_nodes(
     nodes: &[ReadableNode],
     subset: &[usize],
@@ -225,29 +212,24 @@ fn cluster_nodes(
     }
 
     if perceptual {
-        let (mut hash_to_id, mut unique_hashes, mut hash_members) = (HashMap::new(), Vec::new(), Vec::new());
-        for (local_i, &node_i) in subset.iter().enumerate() {
-            let Some(h) = nodes[node_i].dhash else { continue };
-            let hid = intern(&mut hash_to_id, &mut hash_members, h, || {
-                unique_hashes.push(h);
-                Vec::new()
-            });
-            hash_members[hid].push(local_i);
-        }
-        let mut hash_dsu = Dsu::new(unique_hashes.len());
-        if unique_hashes.len() >= 2 {
-            connect_hashes(&unique_hashes, threshold, &mut hash_dsu);
-        }
+        let (_, hash_members, mut hash_dsu) = cluster_dhashes(
+            subset
+                .iter()
+                .enumerate()
+                .filter_map(|(local_i, &node_i)| nodes[node_i].dhash.map(|h| (local_i, h))),
+            threshold,
+        );
         let mut root_rep: HashMap<usize, usize> = HashMap::new();
         for (hid, members) in hash_members.iter().enumerate() {
             let first = members[0];
             for &m in &members[1..] {
                 dsu.union(first, m);
             }
-            if let Some(&prev) = root_rep.get(&hash_dsu.find(hid)) {
+            let root = hash_dsu.find(hid);
+            if let Some(&prev) = root_rep.get(&root) {
                 dsu.union(prev, first);
             } else {
-                root_rep.insert(hash_dsu.find(hid), first);
+                root_rep.insert(root, first);
             }
         }
     }

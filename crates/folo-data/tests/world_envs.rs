@@ -1,20 +1,27 @@
+mod common;
+
+use common::fnv1a_step;
 use folo_data::Rng;
 use folo_data::world::{
-    ALL_ENV_NAMES, ARCADE_ENV_NAMES, Action, ActionSpace, DoneFlag, ENV_NAMES, EnvConfig, FlipActionMap,
-    FrameCodec, GAME_3D_ENV_NAMES, Policy, PolicyKind, ScriptedPolicy, StepOut, WorldDataset,
-    WorldSynthConfig, check_world, create_env, event, infer_flip_action_map, l1, mean_tracking_error,
-    motion_delta_error, motion_delta_l1, mse, open_world, psnr, ssim, track_entities_by_color,
-    visibility_recall, write_world_synth,
+    ALL_ENV_NAMES, ARCADE_ENV_NAMES, Action, ActionSpace, DoneFlag, ENV_NAMES, EnvConfig, Environment,
+    FlipActionMap, GAME_3D_ENV_NAMES, Policy, PolicyKind, ScriptedPolicy, StepOut, WorldDataset, check_world,
+    create_env, event, infer_flip_action_map, l1, mean_tracking_error, motion_delta_error, motion_delta_l1,
+    mse, open_world, psnr, ssim, track_entities_by_color, visibility_recall,
 };
+use folo_data::world::{FrameCodec, WorldSynthConfig, write_world_synth};
 use folo_test_support::TestDir;
 use std::collections::HashSet;
 
-fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
+#[track_caller]
+fn assert_frozen(env: &mut dyn Environment, last: &StepOut, want: DoneFlag) {
+    let noop = env.action_space().default_action();
+    for _ in 0..2 {
+        let after = env.step(&noop);
+        assert_eq!(
+            (after.reward, after.done, after.info, after.frame.data),
+            (0.0, want, last.info.clone(), last.frame.data.clone())
+        );
     }
-    h
 }
 
 fn run_policy(
@@ -99,7 +106,10 @@ fn registry_golden_digests_and_byte_exact_determinism() {
         let digest = |seed| {
             let (_, _, _, _, tr) = run_policy(name, [64, 64], cont, core_pol.clone(), seed, 0x1234_5678, 24);
             tr.iter().fold((0xcbf2_9ce4_8422_2325, 0xcbf2_9ce4_8422_2325), |(ph, ih), o| {
-                (fnv1a(ph, &o.frame.data), fnv1a(ih, serde_json::to_string(&o.info).unwrap().as_bytes()))
+                (
+                    fnv1a_step(ph, &o.frame.data),
+                    fnv1a_step(ih, serde_json::to_string(&o.info).unwrap().as_bytes()),
+                )
             })
         };
         let a = digest(42);
@@ -128,8 +138,7 @@ fn registry_golden_digests_and_byte_exact_determinism() {
             let (_, _, _, _, tr) = run_policy(name, [64, 64], cont, mixed.clone(), seed, 0x55AA_1234, 24);
             tr.into_iter().map(|o| (o.frame.data, o.reward, o.done)).collect::<Vec<_>>()
         };
-        let a = trace(42);
-        let b = trace(43);
+        let (a, b) = (trace(42), trace(43));
         assert_eq!(a, trace(42), "{name} {cont:?} byte-exact determinism");
         assert!(a.iter().zip(&b).any(|(x, y)| x.0 != y.0), "{name} {cont:?} seed pixel divergence");
     }
@@ -205,8 +214,7 @@ fn all_envs_clone_box_branching_resolutions_tracking_and_metrics() {
                     "flight3d" => Action::Discrete(2),
                     _ => Action::Continuous(vec![0.8, 1.0]),
                 };
-                let s1 = env.step(&act);
-                let s2 = env.step(&act);
+                let (s1, s2) = (env.step(&act), env.step(&act));
                 assert!(l1(&s0.frame, &s2.frame).unwrap() > 0.015, "{name} at {res:?} unresponsive");
                 assert!(
                     s1.info
@@ -296,13 +304,7 @@ fn sanitize_malformed_actions_termination_freeze_and_fep_roundtrip() {
             last = env_t.step(&noop);
         }
         assert_eq!(last.done, DoneFlag::Truncated);
-        for _ in 0..2 {
-            let after = env_t.step(&noop);
-            assert_eq!(
-                (after.reward, after.done, after.info, after.frame.data),
-                (0.0, DoneFlag::Truncated, last.info.clone(), last.frame.data.clone())
-            );
-        }
+        assert_frozen(&mut *env_t, &last, DoneFlag::Truncated);
     }
 
     // Genuine DoneFlag::Terminated reachability + post-Terminated freeze + .fep synth round-trip.
@@ -336,14 +338,7 @@ fn sanitize_malformed_actions_termination_freeze_and_fep_roundtrip() {
         if ARCADE_ENV_NAMES.contains(&name) {
             assert!(neg_r, "{name} expected negative terminal penalty");
         }
-        let noop = env.action_space().default_action();
-        for _ in 0..2 {
-            let after = env.step(&noop);
-            assert_eq!(
-                (after.reward, after.done, after.info, after.frame.data),
-                (0.0, DoneFlag::Terminated, last.info.clone(), last.frame.data.clone())
-            );
-        }
+        assert_frozen(&mut *env, &last, DoneFlag::Terminated);
 
         let out_dir = tmp.path().join(name);
         let cfg = WorldSynthConfig {
@@ -383,18 +378,14 @@ fn paired_exploration_changes_controls_but_preserves_each_pair_mean() {
         assert!(space.contains(&act));
         act.as_continuous().unwrap()[0]
     };
-    // Random warm-ups must also respect the wide bounds and retain the
-    // seeded draw on the ordinary axis.
     let mut warm = ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0.2 });
     assert_eq!(take(&mut warm, &mut Rng::new(42)), Rng::new(42).uniform(-3., 1.));
-    let first = take(&mut pol, &mut rng);
-    let second = take(&mut pol, &mut rng);
+    let (first, second) = (take(&mut pol, &mut rng), take(&mut pol, &mut rng));
     let mean = (first + second) * 0.5;
     assert!((mean + 1.).abs() >= 0.5);
     let third = take(&mut pol, &mut rng);
     assert_ne!(first, third);
     assert!((mean - 0.5 * (third + take(&mut pol, &mut rng))).abs() < 1e-6);
-    // Reset in the middle of a pair. Neither the direction nor its partner should leak.
     take(&mut pol, &mut rng);
     pol.reset();
     assert_eq!(take(&mut pol, &mut Rng::new(42)), first);
@@ -405,7 +396,6 @@ fn paired_exploration_changes_controls_but_preserves_each_pair_mean() {
 
 #[test]
 fn expert_policies_outperform_random_and_hit_game_objectives() {
-    // Core experts score + random/mixed action coverage.
     for (name, seed, steps) in [("arena", 3, 90), ("breakout", 5, 90), ("drive", 9, 120)] {
         let (_, _, out, _, _) = run_policy(name, [96, 96], None, PolicyKind::Expert, seed, 1, steps);
         assert!(out.info.score >= 1.0, "{name} expert score {}", out.info.score);
@@ -615,8 +605,10 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     }
     assert_eq!(flt.step(&Action::Continuous(vec![-1.0, 1.0, -1.0])).info.events & event::GOAL, 0);
     let _ = flt.reset(0);
-    let b1 = flt.step(&Action::Continuous(vec![1.0, 0.0, 1.0]));
-    let b2 = flt.step(&Action::Continuous(vec![1.0, 0.0, -1.0]));
+    let (b1, b2) = (
+        flt.step(&Action::Continuous(vec![1.0, 0.0, 1.0])),
+        flt.step(&Action::Continuous(vec![1.0, 0.0, -1.0])),
+    );
     let bolt1 = b1.info.entities.iter().find(|e| e.kind == "bolt").unwrap();
     let bolt2 = b2.info.entities.iter().find(|e| e.id == bolt1.id).unwrap();
     assert!((bolt2.vx - (bolt2.x - bolt1.x)).abs() < 1e-4 && (bolt2.vy - (bolt2.y - bolt1.y)).abs() < 1e-4);
