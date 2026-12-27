@@ -215,8 +215,15 @@ class TestWbfJsonl(WbfCase):
         with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
             wbf.fuse_jsonl_records([[_pred_rec("/data/000000000999.jpg", [jbox(0, 100.0, 0.0, 180.0, 0.0, 0.5)])]], val_annotations=val_ann)
 
-        uni_fused, uni_sum = wbf.fuse_jsonl_records([[_pred_rec("/data/\u00b2.jpg", [jbox(0, 10.0, 10.0, 50.0, 50.0, 0.9)])]], val_annotations=val_ann)
+        records = [[_pred_rec("/data/\u00b2.jpg", [jbox(0, 10.0, 10.0, 50.0, 50.0, 0.9)])]]
+        uni_fused, uni_sum = wbf.fuse_jsonl_records(records, val_annotations=val_ann)
         self.assertEqual((uni_sum["val_overlap_images"], len(uni_fused), uni_fused[0]["file"]), (0, 1, "/data/\u00b2.jpg"))
+        blocklist = self.root / "forbidden.txt"
+        blocklist.write_text("\u00b2.jpg\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
+            wbf.fuse_jsonl_records(records, forbidden_ids_path=blocklist)
+        filtered, summary = wbf.fuse_jsonl_records(records, forbidden_ids_path=blocklist, exclude_val=True)
+        self.assertEqual((filtered, summary["val_overlap_images"]), ([], 1))
 
         bom_jsonl, bom_coco = self.root / "bom.jsonl", self.root / "bom.json"
         bom_jsonl.write_bytes(("\ufeff   " + json.dumps(_pred_rec("/data/1.jpg", [jbox(0, 10, 10, 50, 50, 0.9)])) + "\n").encode("utf-8"))
