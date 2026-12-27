@@ -78,28 +78,46 @@ pub struct MockRl {
     policies: Arc<RwLock<Vec<MockPolicyEntry>>>,
 }
 
+/// The mock server uses the same arena model for its built-in and registered Omni checkpoints.
+fn arena_omni(
+    source_id: String,
+    name: String,
+    path: String,
+    size_bytes: u64,
+    created: String,
+) -> RlBaseModel {
+    RlBaseModel {
+        id: ["omni:", &source_id].concat(),
+        source_id,
+        kind: RlBaseModelKind::Omni,
+        name,
+        arch: "folo-omni-n".into(),
+        classes: vec!["player".into(), "target".into(), "hazard".into()],
+        resolution: [64, 64],
+        action_space: Some(arena_actions()),
+        predict_reward_done: true,
+        size_bytes,
+        created,
+        path: Some(path),
+        ready_for_direct_rl: true,
+    }
+}
+
+fn arena_actions() -> WorldActionSpace {
+    WorldActionSpace::Discrete { names: ["stay", "up", "down", "left", "right"].map(String::from).into() }
+}
+
 impl MockRl {
     /// Creates a seeded [`MockRl`] with representative `detect`, `world`, and `omni` base models.
     pub fn new() -> Self {
-        let discrete_5 = WorldActionSpace::Discrete {
-            names: vec!["stay".into(), "up".into(), "down".into(), "left".into(), "right".into()],
-        };
         let seeded_bases = vec![
-            RlBaseModel {
-                id: "omni:om_mock1".into(),
-                source_id: "om_mock1".into(),
-                kind: RlBaseModelKind::Omni,
-                name: "folo-omni-n-arena".into(),
-                arch: "folo-omni-n".into(),
-                classes: vec!["player".into(), "target".into(), "hazard".into()],
-                resolution: [64, 64],
-                action_space: Some(discrete_5.clone()),
-                predict_reward_done: true,
-                size_bytes: 4_850_112,
-                created: "2026-01-12T10:00:00Z".into(),
-                path: Some("mock://models/folo-omni-n-arena.folo".into()),
-                ready_for_direct_rl: true,
-            },
+            arena_omni(
+                "om_mock1".into(),
+                "folo-omni-n-arena".into(),
+                "mock://models/folo-omni-n-arena.folo".into(),
+                4_850_112,
+                "2026-01-12T10:00:00Z".into(),
+            ),
             RlBaseModel {
                 id: "world:wm_mock1".into(),
                 source_id: "wm_mock1".into(),
@@ -108,7 +126,7 @@ impl MockRl {
                 arch: "folo-world-n".into(),
                 classes: Vec::new(),
                 resolution: [64, 64],
-                action_space: Some(discrete_5),
+                action_space: Some(arena_actions()),
                 predict_reward_done: true,
                 size_bytes: 3_412_480,
                 created: "2026-01-11T09:00:00Z".into(),
@@ -206,23 +224,7 @@ impl RlStore for MockRl {
         let source_id = unique_id("om", fnv1a(path.as_bytes()) ^ unix_now().to_bits(), |c| {
             guard.iter().any(|m| m.source_id == c)
         });
-        let model = RlBaseModel {
-            id: format!("omni:{source_id}"),
-            source_id,
-            kind: RlBaseModelKind::Omni,
-            name,
-            arch: "folo-omni-n".into(),
-            classes: vec!["player".into(), "target".into(), "hazard".into()],
-            resolution: [64, 64],
-            action_space: Some(WorldActionSpace::Discrete {
-                names: vec!["stay".into(), "up".into(), "down".into(), "left".into(), "right".into()],
-            }),
-            predict_reward_done: true,
-            size_bytes: 4_194_304,
-            created: rfc3339(unix_now()),
-            path: Some(path.to_string()),
-            ready_for_direct_rl: true,
-        };
+        let model = arena_omni(source_id, name, path.to_owned(), 4_194_304, rfc3339(unix_now()));
         guard.push(model.clone());
         Ok(model)
     }

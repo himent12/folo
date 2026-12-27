@@ -235,23 +235,6 @@ impl MockWorlds {
         })
         .collect();
 
-        let runs = vec![
-            seeded_completed_run(
-                "wrun_a101",
-                "arena-world-n",
-                &datasets[0],
-                "wm_arena",
-                "2026-11-06T08:00:00Z",
-            ),
-            seeded_completed_run(
-                "wrun_b202",
-                "breakout-world-n",
-                &datasets[1],
-                "wm_breakout",
-                "2026-11-07T09:00:00Z",
-            ),
-        ];
-
         let model_specs = [
             (
                 0,
@@ -262,7 +245,7 @@ impl MockWorlds {
                 3_420_000,
                 13_698_432,
                 "2026-11-06T08:12:00Z",
-                Some("wrun_a101"),
+                Some(("wrun_a101", "2026-11-06T08:00:00Z")),
                 (28.4, 0.91, 4.6, 0.94, 0.085),
             ),
             (
@@ -274,7 +257,7 @@ impl MockWorlds {
                 3_415_000,
                 13_678_432,
                 "2026-11-07T09:15:00Z",
-                Some("wrun_b202"),
+                Some(("wrun_b202", "2026-11-07T09:00:00Z")),
                 (27.1, 0.89, 3.9, 0.91, 0.072),
             ),
             (
@@ -290,63 +273,54 @@ impl MockWorlds {
                 (26.2, 0.87, 3.4, 0.88, 0.068),
             ),
         ];
-        let models: Vec<MockModelEntry> = model_specs
-            .into_iter()
-            .map(
-                |(
-                    di,
-                    id,
-                    name,
+        let mut runs = Vec::with_capacity(2);
+        let mut models = Vec::with_capacity(model_specs.len());
+        for (di, id, name, arch, solver, params, bytes, created, run, metrics) in model_specs {
+            let ds = &datasets[di];
+            let run_id = run.map(|(rid, started)| {
+                runs.push(seeded_completed_run(rid, name, ds, id, started));
+                rid.to_owned()
+            });
+            let (psnr_1, ssim_1, delta_psnr, acs_acc, acs_div) = metrics;
+            models.push(MockModelEntry {
+                model: WorldModel {
+                    id: id.into(),
+                    name: name.into(),
                     arch,
+                    imgsz: 64,
+                    context_frames: 4,
+                    denoise_steps: 4,
                     solver,
+                    action_space: ds.meta.action_space.clone(),
+                    predict_reward: true,
+                    predict_done: true,
                     params,
                     bytes,
-                    created,
+                    created: created.into(),
                     run_id,
-                    (psnr_1, ssim_1, delta_psnr, acs_acc, acs_div),
-                )| {
-                    let ds = &datasets[di];
-                    MockModelEntry {
-                        model: WorldModel {
-                            id: id.into(),
-                            name: name.into(),
-                            arch,
-                            imgsz: 64,
-                            context_frames: 4,
-                            denoise_steps: 4,
-                            solver,
-                            action_space: ds.meta.action_space.clone(),
-                            predict_reward: true,
-                            predict_done: true,
-                            params,
-                            bytes,
-                            created: created.into(),
-                            run_id: run_id.map(Into::into),
-                            dataset_id: Some(ds.meta.id.clone()),
-                            eval: Some(mock_eval_report(MockEvalCurve {
-                                psnr_1,
-                                ssim_1,
-                                delta_psnr,
-                                acs_acc,
-                                acs_div,
-                                has_reward: true,
-                                has_done: true,
-                                horizon: 4,
-                            })),
-                            precision: Some(ModelPrecision::F32),
-                            path: None,
-                            width: Some(64),
-                            height: Some(64),
-                            memory_channels: 0,
-                            latent_space: false,
-                        },
-                        env_name: ds.env_name.clone(),
-                        is_vae: false,
-                        vae_config: None,
-                    }
+                    dataset_id: Some(ds.meta.id.clone()),
+                    eval: Some(mock_eval_report(MockEvalCurve {
+                        psnr_1,
+                        ssim_1,
+                        delta_psnr,
+                        acs_acc,
+                        acs_div,
+                        has_reward: true,
+                        has_done: true,
+                        horizon: 4,
+                    })),
+                    precision: Some(ModelPrecision::F32),
+                    path: None,
+                    width: Some(64),
+                    height: Some(64),
+                    memory_channels: 0,
+                    latent_space: false,
                 },
-            )
-            .collect();
+                env_name: ds.env_name.clone(),
+                is_vae: false,
+                vae_config: None,
+            });
+        }
 
         Self {
             datasets: RwLock::new(datasets),
