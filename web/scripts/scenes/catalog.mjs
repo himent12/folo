@@ -11,6 +11,49 @@ const openAdd = async (/** @type {Page} */ page) => (await page.getByRole('butto
 const openInspector = async (/** @type {Page} */ page) => (await page.locator('.cell img.loaded').first().waitFor(), await page.locator('.cell').nth(1).click(), page.locator('dialog[open] .stage img.loaded').waitFor());
 const gridLoaded = async (/** @type {Page} */ page, ms = 400) => (await page.locator('.cell img.loaded').nth(6).waitFor(), page.waitForTimeout(ms));
 
+// Exercise the mounted Statistics card with counts too long for the four-column layout.
+// Limit the fixture to QA so screenshots keep their actual dataset values.
+async function checkSplitCounts(/** @type {Page} */ page) {
+  const label = page.locator('.kpi .splits .wide');
+  const errors = await label.evaluateHandle((el) => {
+    const errors = /** @type {string[]} */ ([]);
+    window.addEventListener('error', (e) => { if (e.message.includes('ResizeObserver')) errors.push(e.message); });
+    const values = ['1,212,100', '102,400', '50,500'];
+    const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let node = texts.nextNode(); node; node = texts.nextNode()) {
+      node.textContent = (node.textContent ?? '').replace(/\d[\d,]*/g, () => values.shift() ?? '');
+    }
+    if (values.length) throw new Error('Missing split counts');
+    return errors;
+  });
+  for (const width of [1280, 1920, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    const result = await label.evaluate(async (el) => {
+      // The QA clock is paused. Wait for native layout before inspecting painted rows.
+      await new Promise((resolve) => {
+        const observer = new ResizeObserver(() => { observer.disconnect(); resolve(null); });
+        observer.observe(el);
+      });
+      const [train, rest] = Array.from(el.querySelectorAll('.seg'), (s) => s.getBoundingClientRect());
+      const clip = el.closest('.splits'), dot = el.querySelector('.sep')?.getBoundingClientRect();
+      if (!clip || !train || !rest || !dot) throw new Error('Missing split groups or separator');
+      const box = clip.getBoundingClientRect();
+      const tolerance = 0.5, wrapped = rest.top > train.top + tolerance;
+      const separator = wrapped ? dot.right <= box.left + tolerance
+        : dot.left >= train.right - tolerance && dot.right <= rest.left + tolerance;
+      const clipped = clip.scrollWidth > clip.clientWidth + 1 || clip.scrollHeight > clip.clientHeight + 1 ||
+        [train, rest].some((r) => r.left < box.left - tolerance || r.right > box.right + tolerance ||
+          r.top < box.top - tolerance || r.bottom > box.bottom + tolerance);
+      return { wrapped, separator, clipped };
+    });
+    if (result.wrapped !== (width === 1280) || !result.separator || result.clipped) {
+      throw new Error(`Dataset split layout at ${width}px: ${JSON.stringify(result)}`);
+    }
+  }
+  const messages = await errors.jsonValue();
+  if (messages.length) throw new Error(messages.join(', '));
+}
+
 /** @type {Scene[]} */
 export const datasetScenes = [
   { name: 'datasets', path: '/datasets', viewports: VP_DLM },
@@ -25,7 +68,10 @@ export const datasetScenes = [
   { name: 'datasets-class-balance', path: '/datasets', viewports: VP_DM, fullPage: false, setup: async (page) => { const s = page.locator('.cs-btn:visible').first(); await s.waitFor(); await s.click(); await park(page); } },
   { name: 'datasets-add', path: '/datasets', fullPage: false, setup: openAdd },
   { name: 'datasets-add-focus', path: '/datasets', fullPage: false, viewports: VP_DM, setup: async (page) => (await openAdd(page), await tabClick(page, 'Generate sample set', false), tabTo(page, 'dialog[open] .chips input')) },
-  { name: 'dataset-stats', path: '/datasets/ds_shapes_hard?tab=stats', viewports: VP_ALL },
+  {
+    name: 'dataset-stats', path: '/datasets/ds_shapes_hard?tab=stats', viewports: VP_ALL, qaViewports: VP_WIDE,
+    setup: async (page, { vp }) => { if (vp === 'wide') await checkSplitCounts(page); },
+  },
   { name: 'dataset-stats-box-size', path: '/datasets/ds_shapes_hard?tab=stats', fullPage: true, viewports: VP_DM, setup: async (page) => (await clickWhen(page, 'button[aria-label="How box size is measured"]'), await park(page), page.clock.runFor(300)) },
   { name: 'dataset-health-open', path: '/datasets/ds_shapes_hard?tab=stats', fullPage: false, viewports: VP_ALL, setup: async (page) => { await until(page, '#ds-health summary'); for (const s of await page.locator('#ds-health summary').all()) await s.click(); await park(page); } },
   { name: 'dataset-issues', path: '/datasets/ds_shapes_hard?tab=stats', fullPage: true, viewports: VP_ALL, setup: async (page) => (await clickWhen(page, '#ds-health summary'), await btnClick(page, 'Show the warnings'), await until(page, '#ds-health .evidence .fix'), page.clock.runFor(500)) },

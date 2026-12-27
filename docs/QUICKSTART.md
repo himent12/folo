@@ -242,6 +242,9 @@ folo serve                      # http://127.0.0.1:7878
 - **Share an image in Studio.** Open a dataset image and copy the address from your browser. The link keeps
   the split and class filters. If Studio can't load the image list, choose **Retry** in the inspector to look
   for the same image again. If the search finishes without a match, Studio returns to the filtered grid.
+- **Dataset statistics in Studio.** Open **Statistics** to check the number of images and boxes, class balance
+  and label quality. On wider screens the image count includes the train, validation and test split below it.
+  Long counts wrap onto a second line.
 - **Browse dataset images.** In Desktop, open a dataset and use the arrow keys to move between thumbnails
   in **Images**. The focused thumbnail stays in view when you resize the window. Press **Enter** to inspect
   that image and **Esc** to return to the grid.

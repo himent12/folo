@@ -283,12 +283,6 @@ const ICONS = { danger: CircleAlert, warning: TriangleAlert, info: Info, ok: Cir
 const SEV_WORD: Record<Severity, string> = { danger: 'Error', warning: 'Warning', info: 'Note', ok: 'OK' };
 const evidenceNoun = (sev: IssueSeverity) => (sev === 'error' ? 'files' : sev === 'warning' ? 'warnings' : 'images');
 
-function wrapWhenNarrow(node: HTMLElement) {
-  const ro = new ResizeObserver(() => { node.classList.remove('wrap'); node.classList.toggle('wrap', node.scrollWidth > node.clientWidth + 1); });
-  ro.observe(node);
-  return { destroy: () => ro.disconnect() };
-}
-
 export default function StatsTab(props: {
   dataset: Dataset; stats: DatasetStats; counts?: IssueCounts; version?: number;
   activeClass?: number; activeSplit?: 'all' | Split;
@@ -392,8 +386,11 @@ export default function StatsTab(props: {
       <section class="kpis" aria-label="Summary">
         <div class="kpi">
           <span class="k-label">Images</span><span class="k-value num">{num(images.get())}</span>
-          <span class="k-sub num splits" use:wrapWhenNarrow>
-            <span class="wide"><span class="seg">{num(props.dataset.splits.train)} train<span class="sep">{' · '}</span></span><span class="seg">{num(props.dataset.splits.val)} val · {num(props.dataset.splits.test)} test</span></span>
+          <span class="k-sub num splits" data-fact>
+            <span class="wide">
+              <span class="seg">{num(props.dataset.splits.train)} train</span>
+              <span class="seg"><span class="sep">{' · '}</span>{num(props.dataset.splits.val)} val · {num(props.dataset.splits.test)} test</span>
+            </span>
             <span class="narrow">{listsBroken.get() ? `${num(props.dataset.splits.train)} train` : classCount.get()}</span>
           </span>
         </div>
@@ -556,9 +553,13 @@ css`
   .kpi .k-sub:not(.splits) { white-space: normal; text-wrap: pretty; }
   .k-label, .k-sub { font-size: var(--type-sm-size); line-height: 16px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .k-value { font-size: var(--type-2xl-size); line-height: 32px; letter-spacing: var(--type-2xl-tracking); font-weight: var(--weight-semibold); }
-  .stats .splits:global(.wrap) { white-space: normal; }
-  .stats .splits:global(.wrap) .seg { display: block; }
-  .stats .splits:global(.wrap) .sep, .narrow { display: none; }
+  .narrow { display: none; }
+  @media (min-width: 1024px) {
+    .kpi .splits .wide { display: flex; flex-wrap: wrap; column-gap: var(--space-3); white-space: normal; }
+    .kpi .splits .seg { position: relative; overflow-wrap: anywhere; }
+    /* The dot occupies the gap. At the start of a new line it falls outside the clipped label. */
+    .kpi .splits .sep { position: absolute; right: 100%; width: var(--space-3); text-align: center; }
+  }
   .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
   .bars { padding: 0 var(--space-2) var(--space-2); }
   .bars button { width: 100%; display: grid; grid-template-columns: 10px minmax(72px, 160px) minmax(0, 1fr) 64px 48px 12px; align-items: center; gap: var(--space-3); height: 36px; padding: 0 var(--space-2); border-radius: var(--radius-md); text-align: left; transition: background-color var(--dur-fast) var(--ease-standard); }

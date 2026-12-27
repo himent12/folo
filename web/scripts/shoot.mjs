@@ -330,7 +330,7 @@ try {
     const viewports = scene.viewports ?? ['desktop', 'mobile'];
     if (!qa) { for (const theme of themes) for (const vp of viewports) if (picked(`${scene.name}--${themeId ?? theme}--${vp}`)) shotJobs.push(() => shoot(scene, theme, vp).then(() => {})); continue; }
     const first = themes.includes('dark') ? 'dark' : themes[0];
-    for (const vp of viewports.filter((v) => qaSizes.includes(v))) {
+    for (const vp of (scene.qaViewports ?? viewports).filter((v) => qaSizes.includes(v))) {
       if (!picked(`${scene.name}--${themeId ?? first}--${vp}`)) continue;
       const touch = (vp === 'mobile' || vp === 'small') && scene.touch !== false;
       qaJobs.push(async () => { if ((await shoot(scene, first, vp, touch)) && first === 'dark' && themes.includes('light')) await shoot(scene, 'light', vp, touch); });
