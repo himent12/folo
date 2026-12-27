@@ -110,8 +110,9 @@ impl Trainer {
                 c.trim_pool_to_budget(c.dynamic_shape_pool_budget());
             }
             prev_hw = Some((bh, bw));
-            let tw =
-                (loss_cfg.pseudo_weight_gamma > 0.0).then_some(batch.target_weights.as_deref()).flatten();
+            let tw = (loss_cfg.pseudo_weight_gamma > 0.0 || loss_cfg.pseudo_ignore_below > 0.0)
+                .then_some(batch.target_weights.as_deref())
+                .flatten();
             let mut targets = targets_from_normalized_with_weights(&batch.targets, tw, n, bw, bh)?;
             // The distance for each side is d + margin. Keep the border even at
             // the edge of the canvas so decoding can undo it without moving the centre.
@@ -532,6 +533,59 @@ impl Clock {
             (if phase == 1 { self.step[other] } else { self.wall[other] }) / self.batches[other] as f64
         } else {
             0.0
+        }
+    }
+}
+
+// Only inspect labels already in memory. Custom datasets may supply scores later in get().
+pub(super) fn log_soft_scores(
+    train: &dyn folo_data::Dataset,
+    gamma: f32,
+    ignore_below: f32,
+    logs: &mut Vec<(LogLevel, String)>,
+) {
+    let (mut total, mut soft, mut ignored) = (0, 0, 0);
+    for i in 0..train.len() {
+        let boxes = train.boxes(i).len();
+        total += boxes;
+        if let Some(scores) = train.weights(i) {
+            for &s in scores.iter().take(boxes).filter(|s| s.is_finite()) {
+                if crate::assign::is_pseudo_ignore(s, ignore_below) {
+                    ignored += 1;
+                } else if gamma > 0.0 && crate::assign::pseudo_gt_weight(s, gamma) < 1.0 {
+                    soft += 1;
+                }
+            }
+        }
+    }
+    if gamma > 0.0 {
+        logs.push((
+            LogLevel::Info,
+            format!("With loss.pseudo_weight_gamma {gamma}, available soft scores downweight {soft}/{total} training boxes"),
+        ));
+        if soft == 0 {
+            logs.push((
+                LogLevel::Warn,
+                "loss.pseudo_weight_gamma is enabled, but training labels show no soft weights below 1.0. \
+                 Check YOLO soft_scores.jsonl or COCO score fields. Custom datasets may supply scores only in get()."
+                    .into(),
+            ));
+        }
+    }
+    if ignore_below > 0.0 {
+        logs.push((
+            LogLevel::Info,
+            format!(
+                "With loss.pseudo_ignore_below {ignore_below}, available soft scores mask {ignored}/{total} training boxes as ignore regions"
+            ),
+        ));
+        if ignored == 0 {
+            logs.push((
+                LogLevel::Warn,
+                "loss.pseudo_ignore_below is enabled, but training labels show no soft scores below the threshold. \
+                 Check YOLO soft_scores.jsonl or COCO score fields. Custom datasets may supply scores only in get()."
+                    .into(),
+            ));
         }
     }
 }

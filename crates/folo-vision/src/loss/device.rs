@@ -9,34 +9,85 @@ use super::{
     BatchAssignment, BoxLossKind, ClsLossKind, ImageTargets, LossConfig, LossItems, LossOutput, check_inputs,
     check_targets, nan_loss,
 };
-use crate::assign::pseudo_gt_weight;
+use crate::assign::{is_pseudo_ignore, pseudo_gt_weight};
 use crate::boxes::Xyxy;
 use crate::decode::Anchors;
 
-type GpuTargetTable<'a> = (Vec<[f32; 4]>, &'a [u32], Option<Vec<f32>>);
+struct GpuTargetTable<'a> {
+    boxes: Vec<[f32; 4]>,
+    labels: std::borrow::Cow<'a, [u32]>,
+    weights: Option<Vec<f32>>,
+    ignore_boxes: Vec<[f32; 4]>,
+    ignore_labels: Vec<u32>,
+}
 
-fn gpu_targets(targets: &[ImageTargets], pseudo_weight_gamma: f32) -> Vec<GpuTargetTable<'_>> {
-    let active = pseudo_weight_gamma > 0.0 && targets.iter().any(|t| t.weights.is_some());
+fn gpu_targets(
+    targets: &[ImageTargets],
+    pseudo_weight_gamma: f32,
+    pseudo_ignore_below: f32,
+) -> Vec<GpuTargetTable<'_>> {
+    let active_w = pseudo_weight_gamma > 0.0 && targets.iter().any(|t| t.weights.is_some());
+    let active_ign = pseudo_ignore_below > 0.0 && targets.iter().any(|t| t.weights.is_some());
     targets
         .iter()
         .map(|t| {
-            let boxes = t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect();
-            let weights = active.then(|| {
-                t.weights
-                    .as_ref()
-                    .map(|ws| ws.iter().map(|&s| pseudo_gt_weight(s, pseudo_weight_gamma)).collect())
-            });
-            (boxes, &t.labels[..], weights.flatten())
+            let split = active_ign
+                && t.weights
+                    .as_deref()
+                    .is_some_and(|ws| ws.iter().any(|&s| is_pseudo_ignore(s, pseudo_ignore_below)));
+            if split {
+                let ws = t.weights.as_deref().expect("checked");
+                let (mut boxes, mut labels, mut weights, mut ignore_boxes, mut ignore_labels) =
+                    (Vec::new(), Vec::new(), active_w.then(Vec::new), Vec::new(), Vec::new());
+                for ((b, &l), &s) in t.boxes.iter().zip(&t.labels).zip(ws) {
+                    let arr = [b.x1, b.y1, b.x2, b.y2];
+                    if is_pseudo_ignore(s, pseudo_ignore_below) {
+                        ignore_boxes.push(arr);
+                        ignore_labels.push(l);
+                    } else {
+                        boxes.push(arr);
+                        labels.push(l);
+                        if let Some(w_out) = weights.as_mut() {
+                            w_out.push(pseudo_gt_weight(s, pseudo_weight_gamma));
+                        }
+                    }
+                }
+                GpuTargetTable {
+                    boxes,
+                    labels: std::borrow::Cow::Owned(labels),
+                    weights,
+                    ignore_boxes,
+                    ignore_labels,
+                }
+            } else {
+                let boxes = t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect();
+                let weights = active_w
+                    .then(|| {
+                        t.weights
+                            .as_ref()
+                            .map(|ws| ws.iter().map(|&s| pseudo_gt_weight(s, pseudo_weight_gamma)).collect())
+                    })
+                    .flatten();
+                GpuTargetTable {
+                    boxes,
+                    labels: std::borrow::Cow::Borrowed(&t.labels),
+                    weights,
+                    ignore_boxes: Vec::new(),
+                    ignore_labels: Vec::new(),
+                }
+            }
         })
         .collect()
 }
 fn image_gts<'a>(tables: &'a [GpuTargetTable<'a>]) -> Vec<folo_gpu::detect::ImageGt<'a>> {
     tables
         .iter()
-        .map(|(boxes, labels, weights)| folo_gpu::detect::ImageGt {
-            boxes,
-            labels,
-            weights: weights.as_deref(),
+        .map(|t| folo_gpu::detect::ImageGt {
+            boxes: &t.boxes,
+            labels: &t.labels,
+            weights: t.weights.as_deref(),
+            ignore_boxes: &t.ignore_boxes,
+            ignore_labels: &t.ignore_labels,
         })
         .collect()
 }
@@ -95,7 +146,7 @@ pub(crate) fn encode_detection_loss_device(
 ) -> Result<(folo_gpu::detect::DeviceLoss, folo_gpu::detect::Assignment)> {
     let (b, nc, _) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
     check_targets(targets, b, nc)?;
-    with_device_targets(anchors, targets, cfg.pseudo_weight_gamma, |anchors, gts| {
+    with_device_targets(anchors, targets, cfg.pseudo_weight_gamma, cfg.pseudo_ignore_below, |anchors, gts| {
         folo_gpu::detect::detection_loss_with_assignment(
             box_raw,
             cls_raw,
@@ -111,9 +162,10 @@ pub fn with_device_targets<R>(
     anchors: &Anchors,
     targets: &[ImageTargets],
     pseudo_weight_gamma: f32,
+    pseudo_ignore_below: f32,
     dispatch: impl FnOnce(&folo_gpu::detect::AnchorTable<'_>, &[folo_gpu::detect::ImageGt<'_>]) -> R,
 ) -> R {
-    let tables = gpu_targets(targets, pseudo_weight_gamma);
+    let tables = gpu_targets(targets, pseudo_weight_gamma, pseudo_ignore_below);
     dispatch(&anchor_table(anchors), &image_gts(&tables))
 }
 
@@ -164,6 +216,7 @@ pub fn assignment_from_device_slices(
     num_anchors: usize,
     num_classes: usize,
     targets: &[ImageTargets],
+    pseudo_ignore_below: f32,
     g: usize,
     k: usize,
     picks: &[u32],
@@ -178,16 +231,31 @@ pub fn assignment_from_device_slices(
             ..BatchAssignment::default()
         };
     }
+    let active_idx: Option<Vec<Vec<usize>>> =
+        (pseudo_ignore_below > 0.0 && targets.iter().any(|t| t.weights.is_some())).then(|| {
+            targets
+                .iter()
+                .map(|t| match t.weights.as_deref() {
+                    Some(ws) => ws
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, &w)| (!is_pseudo_ignore(w, pseudo_ignore_below)).then_some(j))
+                        .collect(),
+                    None => (0..t.boxes.len()).collect(),
+                })
+                .collect()
+        });
     let mut fg: Vec<(u32, u32, u32, f32, Xyxy)> = (0..batch * g * k)
         .filter(|&s| slots[2 * s + 1] == 1)
         .map(|s| {
             let (i, gi) = (s / (g * k), (s / k) % g);
+            let orig = active_idx.as_ref().map_or(gi, |idx| idx[i][gi]);
             (
                 i as u32,
                 picks[3 * s],
-                targets[i].labels[gi],
+                targets[i].labels[orig],
                 f32::from_bits(slots[2 * s]),
-                targets[i].boxes[gi],
+                targets[i].boxes[orig],
             )
         })
         .collect();
@@ -203,6 +271,7 @@ pub fn assignment_from_device_slices(
         label: Vec::with_capacity(n),
         score: Vec::with_capacity(n),
         target: Vec::with_capacity(n),
+        ignore_cls: Vec::new(),
     };
     for (i, a, l, t, bx) in fg {
         out.image.push(i);
@@ -220,24 +289,58 @@ pub(super) fn unpack_device_assignment(
     num_anchors: usize,
     num_classes: usize,
     targets: &[ImageTargets],
+    pseudo_ignore_below: f32,
 ) -> Result<BatchAssignment> {
-    let (picks, slots) = if let Some(ctx) = folo_gpu::context_for(asg.picks.device()) {
-        let mut dl = folo_gpu::download_many(&ctx, &[&asg.picks, &asg.slots])?;
-        let slots = dl.pop().expect("slots").to_vec::<u32>()?;
-        (dl.pop().expect("picks").to_vec::<u32>()?, slots)
+    let want_ignore = pseudo_ignore_below > 0.0 && targets.iter().any(|t| t.weights.is_some());
+    let (picks, slots, dense) = if let Some(ctx) = folo_gpu::context_for(asg.picks.device()) {
+        if want_ignore {
+            let mut dl = folo_gpu::download_many(&ctx, &[&asg.picks, &asg.slots, &asg.dense])?;
+            let dense = dl.pop().expect("dense").to_vec::<u32>()?;
+            let slots = dl.pop().expect("slots").to_vec::<u32>()?;
+            (dl.pop().expect("picks").to_vec::<u32>()?, slots, Some(dense))
+        } else {
+            let mut dl = folo_gpu::download_many(&ctx, &[&asg.picks, &asg.slots])?;
+            let slots = dl.pop().expect("slots").to_vec::<u32>()?;
+            (dl.pop().expect("picks").to_vec::<u32>()?, slots, None)
+        }
     } else {
-        (asg.picks.to_vec::<u32>()?, asg.slots.to_vec::<u32>()?)
+        (
+            asg.picks.to_vec::<u32>()?,
+            asg.slots.to_vec::<u32>()?,
+            want_ignore.then(|| asg.dense.to_vec::<u32>()).transpose()?,
+        )
     };
-    Ok(assignment_from_device_slices(
+    let mut out = assignment_from_device_slices(
         batch,
         num_anchors,
         num_classes,
         targets,
+        pseudo_ignore_below,
         asg.desc.g,
         asg.desc.k,
         &picks,
         &slots,
-    ))
+    );
+    if let Some(dense) = dense {
+        let ba = batch * num_anchors;
+        for i in 0..batch {
+            let img_base = i * num_classes;
+            let cell_base = i * num_anchors;
+            for a in 0..num_anchors {
+                let cell = cell_base + a;
+                let code = dense[cell];
+                if code == u32::MAX {
+                    for c in 0..num_classes {
+                        out.ignore_cls.push((img_base + c) * num_anchors + a);
+                    }
+                } else if code > 0 && f32::from_bits(dense[ba + cell]) < 0.0 {
+                    out.ignore_cls.push((img_base + (code - 1) as usize) * num_anchors + a);
+                }
+            }
+        }
+        out.ignore_cls.sort_unstable();
+    }
+    Ok(out)
 }
 
 /// [`assign_batch`] on a folo-gpu device, downloaded into [`BatchAssignment`] form (for tests and tools).
@@ -252,7 +355,7 @@ pub fn assign_batch_device(
 ) -> Result<BatchAssignment> {
     let (b, nc, n_a) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
     check_targets(targets, b, nc)?;
-    let tables = gpu_targets(targets, cfg.pseudo_weight_gamma);
+    let tables = gpu_targets(targets, cfg.pseudo_weight_gamma, cfg.pseudo_ignore_below);
     let asg = folo_gpu::detect::assign(
         box_raw,
         cls_raw,
@@ -272,5 +375,5 @@ pub fn assign_batch_device(
             ..Default::default()
         });
     }
-    unpack_device_assignment(&asg, b, n_a, nc, targets)
+    unpack_device_assignment(&asg, b, n_a, nc, targets, cfg.pseudo_ignore_below)
 }

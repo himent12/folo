@@ -18,7 +18,10 @@ fn det_bce_thread(wid: vec3<u32>, lid: u32) -> vec2<f32> {
             let x = CLS[row * na + a];
             bad = bad || !is_finite_f(x);
             let cell = b * na + a;
-            let t = select(0.0, bitcast<f32>(DENSE[pu(3u) + cell]), DENSE[cell] == c + 1u);
+            let d_lbl = DENSE[cell];
+            let d_val = bitcast<f32>(DENSE[pu(3u) + cell]);
+            if (d_lbl == 0xffffffffu || (d_lbl == c + 1u && d_val < 0.0)) { continue; }
+            let t = select(0.0, d_val, d_lbl == c + 1u);
             let sp = softplus_f(x);
             var elem = 0.0;
             if (cls_kind == 0u) {

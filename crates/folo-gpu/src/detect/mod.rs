@@ -110,16 +110,24 @@ pub struct AnchorTable<'a> {
     pub strides: &'a [f32],
 }
 
-/// Ground truth of one image: `xyxy` boxes in input pixels, class labels, and optional per-box weights.
-#[derive(Clone, Copy, Debug)]
+/// Ground truth of one image: active `xyxy` boxes in input pixels, class labels, optional per-box weights,
+/// and optional uncertain pseudo-label ignore boxes whose covered non-positive anchors are excluded from
+/// classification loss and gradient.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ImageGt<'a> {
-    /// Boxes.
+    /// Active ground-truth boxes.
     pub boxes: &'a [[f32; 4]],
-    /// Class of each box.
+    /// Class of each active box.
     pub labels: &'a [u32],
     /// Optional per-box supervision weight in `[0, 1]` scaling each matched anchor's TAL target score.
     /// `None` means all boxes have weight `1.0` (zero-overhead fast path when every image is `None`).
     pub weights: Option<&'a [f32]>,
+    /// Optional uncertain ignore boxes (`xyxy` in input pixels). Non-positive anchors inside an ignore box
+    /// contribute zero classification loss and gradient for its class (or all classes if 2+ distinct ignore
+    /// classes overlap at the same anchor); active TAL positives take precedence.
+    pub ignore_boxes: &'a [[f32; 4]],
+    /// Class of each ignore box (same length as `ignore_boxes`).
+    pub ignore_labels: &'a [u32],
 }
 
 /// Assigner result on the device.
@@ -324,6 +332,16 @@ fn check(
         if let Some(&l) = g.labels.iter().find(|&&l| l as usize >= nc) {
             return Err(err(format!("image {i}: class {l} >= nc {nc}")));
         }
+        if g.ignore_boxes.len() != g.ignore_labels.len() {
+            return Err(err(format!(
+                "image {i}: {} ignore boxes but {} ignore labels",
+                g.ignore_boxes.len(),
+                g.ignore_labels.len()
+            )));
+        }
+        if let Some(&l) = g.ignore_labels.iter().find(|&&l| l as usize >= nc) {
+            return Err(err(format!("image {i}: ignore class {l} >= nc {nc}")));
+        }
         if let Some(ws) = g.weights {
             if ws.len() != g.boxes.len() {
                 return Err(err(format!("image {i}: {} boxes but {} weights", g.boxes.len(), ws.len())));
@@ -384,6 +402,47 @@ fn gt_tail_words(d: &DetectDesc, gts: &[ImageGt<'_>]) -> Vec<u32> {
     tail
 }
 
+fn ignore_dense_init(d: &DetectDesc, anchors: &AnchorTable<'_>, gts: &[ImageGt<'_>]) -> Vec<u32> {
+    let ba = d.b * d.a;
+    let mut dense = vec![0u32; 2 * ba];
+    let neg_one = (-1.0f32).to_bits();
+    let (eps, min_size) = (d.eps, d.min_box_size);
+    let widen = |lo: f32, hi: f32| {
+        if hi - lo < min_size {
+            let c = (lo + hi) * 0.5;
+            (c - min_size * 0.5, c + min_size * 0.5)
+        } else {
+            (lo, hi)
+        }
+    };
+    let pts_px: Vec<[f32; 2]> =
+        anchors.points.iter().zip(anchors.strides).map(|(&[x, y], &s)| [x * s, y * s]).collect();
+    for (i, g) in gts.iter().enumerate() {
+        if g.ignore_boxes.is_empty() {
+            continue;
+        }
+        let base = i * d.a;
+        for (bx, &lbl) in g.ignore_boxes.iter().zip(g.ignore_labels) {
+            let ((x1, x2), (y1, y2)) = (widen(bx[0], bx[2]), widen(bx[1], bx[3]));
+            let code = lbl + 1;
+            for (a, &[px, py]) in pts_px.iter().enumerate() {
+                if px - x1 > eps && x2 - px > eps && py - y1 > eps && y2 - py > eps {
+                    let cell = base + a;
+                    let cur = dense[cell];
+                    if cur == 0 {
+                        dense[cell] = code;
+                        dense[ba + cell] = neg_one;
+                    } else if cur != code {
+                        dense[cell] = u32::MAX;
+                        dense[ba + cell] = neg_one;
+                    }
+                }
+            }
+        }
+    }
+    dense
+}
+
 fn assign_impl(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -413,7 +472,17 @@ fn assign_impl(
     let (picks, pick) = bufs.alloc(DType::U32, &[d.b, d.g, d.k, 3], false)?;
     let (_own, own) = bufs.alloc(DType::U32, &[2, d.b, d.a], true)?;
     let (slots, slot) = bufs.alloc(DType::U32, &[d.b, d.g, d.k, 2], false)?;
-    let (dense_t, dense_b) = bufs.alloc(DType::U32, &[2, d.b, d.a], true)?;
+    let has_ignore = gts.iter().any(|g| !g.ignore_boxes.is_empty());
+    let (dense_t, dense_b) = if has_ignore {
+        let init = ignore_dense_init(&d, anchors, gts);
+        let bytes = (init.len() * 4).max(4) as u64;
+        let buf = bufs.ctx.alloc(bytes).map_err(gpu)?;
+        bufs.ctx.write(&buf, 0, bytemuck::cast_slice(&init)).map_err(gpu)?;
+        let raw = buf.raw().clone();
+        (tensor_from_buffer(device, DType::U32, [2, d.b, d.a], buf)?, raw)
+    } else {
+        bufs.alloc(DType::U32, &[2, d.b, d.a], true)?
+    };
     let (misc, misc_b) = bufs.alloc(DType::U32, &[4], true)?;
     let (_gt_info, gt_info_b) = if d.stal_min_px > 0.0 && d.slots() > 0 {
         let (t, b) = bufs.alloc(DType::U32, &[d.b, d.g], false)?;

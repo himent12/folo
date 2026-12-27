@@ -118,8 +118,12 @@ fn gpu_soft_weighted_tal_and_loss_parity_unweighted_fast_path_and_validation() {
     let cx32 = on_dev(&Tensor::zeros([1, 2, anc32.len()]), dev);
     let tal_s = gpu_loss_settings(&LossConfig::default(), folo_gpu::detect::ClsLossKind::Bce).tal;
     for bad_w in [&[0.5f32, 0.5][..], &[-0.1][..], &[1.1][..], &[f32::NAN][..]] {
-        let gts =
-            [folo_gpu::detect::ImageGt { boxes: &[[4., 4., 24., 24.]], labels: &[0], weights: Some(bad_w) }];
+        let gts = [folo_gpu::detect::ImageGt {
+            boxes: &[[4., 4., 24., 24.]],
+            labels: &[0],
+            weights: Some(bad_w),
+            ..Default::default()
+        }];
         assert!(folo_gpu::detect::assign(&bx32, &cx32, &at32, &gts, 16, &tal_s).is_err(), "{bad_w:?}");
     }
 }
@@ -169,10 +173,111 @@ fn gpu_amp_soft_weighted_loss_and_trainer_smoke() {
 
     // 2. End-to-end GPU AMP Trainer run on a soft-weighted YOLO dataset (`folo2-n` + `pseudo_weight_gamma=1.0`).
     let dir = TestDir::new("gpu-amp-soft");
-    let (_, td, _, _) = write_soft_yolo_dataset(dir.path(), 6, 0.34, 93, 0.5);
+    let (_, td, _, _) = write_soft_yolo_dataset(dir.path(), 6, 0.34, 93, 0.35);
     let mut tcfg = TrainConfig { arch: "folo2-n".into(), ..gpu_train_cfg(1, 2, 2, true) };
     tcfg.imgsz = 64;
     tcfg.loss.pseudo_weight_gamma = 1.0;
+    tcfg.loss.pseudo_ignore_below = 0.5;
     let sum = Trainer::new(tcfg, td, TrainOptions::default()).unwrap().run().unwrap();
     assert!(sum.epochs[0].train_loss.total.is_finite());
+}
+
+#[test]
+fn gpu_pseudo_ignore_below_matches_cpu_across_losses_and_edge_cases() {
+    let (dev, _lock) = gpu!();
+    let (anc, bx, cx, base_tgts) = case(606, 64, 3);
+    // Mix: image 0 has real (1.0) + overlapping low-conf ignore boxes (0.15, 0.22) + mid pseudo (0.6);
+    // image 1 has ALL boxes below threshold (0 active GTs); image 2 is empty; image 3 has unweighted None.
+    let mut tgts = base_tgts.clone();
+    tgts[0].boxes.push(Xyxy::new(10.0, 10.0, 42.0, 42.0));
+    tgts[0].labels.push(1);
+    tgts[0].boxes.push(Xyxy::new(14.0, 14.0, 46.0, 46.0));
+    tgts[0].labels.push(2);
+    let n0 = tgts[0].len();
+    tgts[0].weights = Some(
+        (0..n0)
+            .map(|j| if j >= n0 - 2 { [0.15, 0.22][j - (n0 - 2)] } else { [1.0, 0.6, 0.2][j % 3] })
+            .collect(),
+    );
+    tgts[1].weights = Some(vec![0.12; tgts[1].len()]);
+    tgts[2].weights = None;
+    tgts[3].weights = None;
+
+    let (bd, cd) = (on_dev(&bx, dev), on_dev(&cx, dev));
+    for (tag, cfg) in [
+        ("bce_ign", LossConfig { pseudo_ignore_below: 0.3, ..LossConfig::default() }),
+        (
+            "bce_ign_soft",
+            LossConfig { pseudo_ignore_below: 0.3, pseudo_weight_gamma: 0.75, ..LossConfig::default() },
+        ),
+        ("mal_ign", LossConfig { mal_gamma: 2.0, pseudo_ignore_below: 0.3, ..LossConfig::default() }),
+        (
+            "vfl_ign",
+            LossConfig {
+                cls_loss: ClsLossKind::Vfl,
+                pseudo_ignore_below: 0.3,
+                pseudo_weight_gamma: 1.0,
+                ..LossConfig::default()
+            },
+        ),
+        (
+            "qfl_ign_o2o",
+            LossConfig { cls_loss: ClsLossKind::Qfl, pseudo_ignore_below: 0.3, ..LossConfig::o2o() },
+        ),
+    ] {
+        let _r = check_parity(dev, &anc, (&bx, &cx), &tgts, &cfg, MATH_OPTS, tag);
+        let gpu_asg = assign_batch_device(&bd, &cd, &anc, &tgts, &cfg).unwrap();
+        let cpu_asg = assign_batch(&bx, &cx, &anc, &tgts, &cfg).unwrap();
+        assert_eq!(gpu_asg.anchor, cpu_asg.anchor, "{tag}: anchors");
+        assert_eq!(gpu_asg.ignore_cls, cpu_asg.ignore_cls, "{tag}: ignore_cls");
+        assert!(!gpu_asg.ignore_cls.is_empty(), "{tag}: expected non-empty ignore_cls");
+    }
+
+    // All-ignored batch (`d.g == 0` on GPU) still masks ignored anchors and matches CPU loss & grad.
+    let all_ign_tgts: Vec<ImageTargets> =
+        base_tgts.iter().map(|t| ImageTargets { weights: Some(vec![0.1; t.len()]), ..t.clone() }).collect();
+    let cfg_ign = LossConfig { pseudo_ignore_below: 0.3, ..LossConfig::default() };
+    let (bd_all, cd_all) = (on_dev(&bx, dev).requires_grad_(), on_dev(&cx, dev).requires_grad_());
+    let (bc_all, cc_all) = (bx.detach().requires_grad_(), cx.detach().requires_grad_());
+    let lg_all = detection_loss(&bd_all, &cd_all, &anc, &all_ign_tgts, &cfg_ign).unwrap();
+    let lc_all = detection_loss(&bc_all, &cc_all, &anc, &all_ign_tgts, &cfg_ign).unwrap();
+    assert_eq!((lg_all.num_fg, lc_all.num_fg), (0, 0));
+    assert!((lg_all.items.cls - lc_all.items.cls).abs() <= 1e-4 * lc_all.items.cls.abs().max(1.0));
+    let (gg_all, gc_all) = (lg_all.total.backward().unwrap(), lc_all.total.backward().unwrap());
+    let (dcls_g, dcls_c) = (f32s(gg_all.get(&cd_all).unwrap()), f32s(gc_all.get(&cc_all).unwrap()));
+    for (k, (&g, &c)) in dcls_g.iter().zip(&dcls_c).enumerate() {
+        assert!((g - c).abs() <= 1e-4 + 1e-4 * c.abs(), "all_ignored dcls[{k}]: {g} vs {c}");
+    }
+    let cpu_all_asg = assign_batch(&bx, &cx, &anc, &all_ign_tgts, &cfg_ign).unwrap();
+    assert!(!cpu_all_asg.ignore_cls.is_empty());
+    for &idx in &cpu_all_asg.ignore_cls {
+        assert_eq!(dcls_g[idx], 0.0, "all_ignored GPU grad[{idx}] must be 0");
+    }
+
+    // NaN logit at an ignored index still flags non-finite on GPU.
+    let cpu_asg = assign_batch(&bx, &cx, &anc, &tgts, &cfg_ign).unwrap();
+    let mut cx_nan_v = f32s(&cx);
+    cx_nan_v[cpu_asg.ignore_cls[0]] = f32::NAN;
+    let cx_nan_d = on_dev(&Tensor::from_vec(cx_nan_v, cx.shape()).unwrap(), dev);
+    let out_nan = detection_loss(&bd, &cx_nan_d, &anc, &tgts, &cfg_ign).unwrap();
+    assert!(!out_nan.is_finite());
+
+    // Direct folo_gpu::detect validation rejects mismatched ignore lengths and out-of-range ignore classes.
+    let anc32 = make_anchors(32, 32, &[8], 0.5);
+    let at32 = folo_gpu::detect::AnchorTable { points: &anc32.points, strides: &anc32.strides };
+    let bx32 = on_dev(&Tensor::zeros([1, 64, anc32.len()]), dev);
+    let cx32 = on_dev(&Tensor::zeros([1, 2, anc32.len()]), dev);
+    let tal_s = gpu_loss_settings(&LossConfig::default(), folo_gpu::detect::ClsLossKind::Bce).tal;
+    let bad_len = [folo_gpu::detect::ImageGt {
+        ignore_boxes: &[[4., 4., 24., 24.]],
+        ignore_labels: &[],
+        ..Default::default()
+    }];
+    let bad_cls = [folo_gpu::detect::ImageGt {
+        ignore_boxes: &[[4., 4., 24., 24.]],
+        ignore_labels: &[2],
+        ..Default::default()
+    }];
+    assert!(folo_gpu::detect::assign(&bx32, &cx32, &at32, &bad_len, 16, &tal_s).is_err());
+    assert!(folo_gpu::detect::assign(&bx32, &cx32, &at32, &bad_cls, 16, &tal_s).is_err());
 }

@@ -473,6 +473,7 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
         label: vec![0],
         score: vec![0.5],
         target: vec![xy(p5[0] - 3.3, p5[1] - 1.0, p5[0] + 15.2, p5[1] + 2.0).scale(8., 8.)],
+        ignore_cls: Vec::new(),
         inputs_finite: true,
     };
     let mut dreg = vec![0f32; 4 * R * a32.len()];

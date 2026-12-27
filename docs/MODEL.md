@@ -774,6 +774,18 @@ With positive `loss.pseudo_weight_gamma`, startup and resume report how many tra
 unit weight and warn if none do. This check reads only `Dataset::weights` and box counts, so it cannot see
 scores a custom dataset supplies only in `get()`.
 
+**Uncertain pseudo-label ignore regions (opt-in `loss.pseudo_ignore_below > 0`, default `0.0`, validated in `[0, 1)`).**
+When a dataset carries per-box confidence scores and `loss.pseudo_ignore_below = τ > 0`, boxes with `score_g < τ`
+are removed from active TAL positive assignment and treated as uncertain ignore regions instead of background
+negatives. Any non-positive anchor falling inside a widened ignore box (`candidate_box(b, tal.min_box_size)` with
+margin `tal.eps`) is excluded from classification loss and gradient (`0` loss, `0` gradient) for that box's class
+(or for all classes when two or more distinct ignore classes cover the same anchor); active TAL positives always
+take precedence and receive normal supervision. This applies identically across BCE, MAL, VFL, and QFL on both
+CPU and GPU (using the existing `DENSE` target buffer with negative sentinel values and zero extra GPU buffers),
+and combines cleanly with `loss.pseudo_weight_gamma` for boxes with `score_g >= τ`. Startup and resume report how
+many training boxes fall below `loss.pseudo_ignore_below` and warn if none do. When `loss.pseudo_ignore_below == 0.0`,
+both CPU and GPU execute the unchanged zero-overhead fast path.
+
 ### 7.4 Terms
 Over the whole batch (all images, all anchors, all classes):
 ```
@@ -924,6 +936,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `loss.golsd_weight` | 0.0 | opt-in weight `>= 0` of Global Optimal Localization Self-Distillation (GO-LSD, §7.4) on `FoloV2Model` `aux_box_raw` when `v2_fdr_loops >= 1` |
 | `loss.golsd_temp` | 2.0 | softmax distillation temperature `T > 0` for GO-LSD (§7.4) |
 | `loss.pseudo_weight_gamma` | 0.0 | opt-in exponent `γ ∈ [0, 10]` for soft-weighted pseudo-label training (`w_g = score_g^γ` scaling TAL `target_scores` on CPU and GPU, §7.3; `0` disables with zero overhead and is omitted on serialization) |
+| `loss.pseudo_ignore_below` | 0.0 | opt-in confidence threshold `τ ∈ [0, 1)` below which soft-scored pseudo-boxes (`score < τ`) mask covered non-positive anchors out of classification loss and gradient instead of acting as positives or background negatives (§7.3; `0` disables with zero overhead and is omitted on serialization) |
 | `backbone_lr_scale` | 1.0 | opt-in differential LR multiplier (`> 0`) on `backbone.*` parameters (splits any optimizer group containing `backbone.*` parameters into `<group>.backbone` — leaving head-only `.cls` groups intact — and scales `bias.backbone`'s warmup start; default `1.0` keeps standard groups unchanged) |
 | `freeze_backbone_epochs` | 0 | opt-in count of initial epochs (`0..freeze_backbone_epochs`) during which `backbone.*` parameters have `requires_grad = false` and backbone BatchNorms stay in eval mode (EMA BatchNorm recalibration also keeps `backbone.*` frozen in eval mode during these epochs) |
 | `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad`, `v2_mhc_neck`, `v2_wide_p5`, `v2_spatial_pe`, `v2_area_attn`, `v2_fdr_cls_ctx` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`) |

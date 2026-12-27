@@ -270,6 +270,7 @@ mod tests {
             label: vec![0; 6],
             score: vec![1.0, 0.75, 0.5, 1.0, 0.25, 0.9],
             target: vec![Xyxy::new(0., 0., 10., 10.); 6],
+            ignore_cls: Vec::new(),
             inputs_finite: true,
         };
         let dense_val = go_lsd_loss(&early, &final_t, &fg_mask, 2.0).unwrap().item::<f32>().unwrap();

@@ -19,7 +19,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     if (i >= pu(2u)) { return; }
     let na = pu(0u); let row = i / na; let a = i - row * na; let b = row / pu(1u); let c = row - b * pu(1u);
     let cell = b * na + a;
-    let t = select(0.0, bitcast<f32>(DENSE[pu(3u) + cell]), DENSE[cell] == c + 1u);
+    let d_lbl = DENSE[cell]; let d_val = bitcast<f32>(DENSE[pu(3u) + cell]);
+    if (d_lbl == 0xffffffffu || (d_lbl == c + 1u && d_val < 0.0)) { DX[i] = 0.0; return; }
+    let t = select(0.0, d_val, d_lbl == c + 1u);
     let x = CLS[i]; let p = sigmoid_f(x);
     let gamma = pf(4u); let cls_kind = pu(5u); let p0 = pf(6u); let p1 = pf(7u);
     var g_x = 0.0;

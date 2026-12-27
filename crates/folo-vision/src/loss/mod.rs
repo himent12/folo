@@ -144,6 +144,10 @@ pub struct LossConfig {
     /// Exponent `γ` in `[0, 10]` for soft-weighted pseudo-label training (`w_g = score_g^γ`; `0.0` = disabled).
     #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub pseudo_weight_gamma: f32,
+    /// Confidence threshold `τ` in `[0, 1)` below which soft-scored pseudo-boxes (`score < τ`) are masked as
+    /// uncertain classification ignore regions instead of positive targets or background negatives (`0.0` = off).
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
+    pub pseudo_ignore_below: f32,
 }
 
 fn default_golsd_temp() -> f32 {
@@ -181,6 +185,7 @@ impl Default for LossConfig {
             golsd_weight: 0.0,
             golsd_temp: 2.0,
             pseudo_weight_gamma: 0.0,
+            pseudo_ignore_below: 0.0,
         }
     }
 }
@@ -237,6 +242,7 @@ impl LossConfig {
                 self.pseudo_weight_gamma,
                 (0.0..=10.0).contains(&self.pseudo_weight_gamma),
             ),
+            ("pseudo_ignore_below", self.pseudo_ignore_below, (0.0..1.0).contains(&self.pseudo_ignore_below)),
         ];
         for (name, v, ok) in checks {
             if !(v.is_finite() && ok) {
@@ -406,6 +412,9 @@ pub struct BatchAssignment {
     pub score: Vec<f32>,
     /// Assigned gt box in input pixels.
     pub target: Vec<Xyxy>,
+    /// Flat `[B, NC, A]` indices `(image * nc + class) * n_a + anchor` excluded from classification loss and
+    /// gradient (sorted, unique, disjoint from foreground anchors). Empty when `pseudo_ignore_below == 0.0`.
+    pub ignore_cls: Vec<usize>,
     /// Whether every value of `box_raw` and `cls_raw` was finite.
     pub inputs_finite: bool,
 }
@@ -545,12 +554,18 @@ impl DistillAssignment {
         n_a: usize,
         nc: usize,
         targets: &[ImageTargets],
+        pseudo_ignore_below: f32,
     ) -> Result<std::borrow::Cow<'a, BatchAssignment>> {
         match self {
             Self::Host(a) => Ok(std::borrow::Cow::Borrowed(a)),
-            Self::Device(asg) => {
-                Ok(std::borrow::Cow::Owned(device::unpack_device_assignment(asg, b, n_a, nc, targets)?))
-            }
+            Self::Device(asg) => Ok(std::borrow::Cow::Owned(device::unpack_device_assignment(
+                asg,
+                b,
+                n_a,
+                nc,
+                targets,
+                pseudo_ignore_below,
+            )?)),
         }
     }
 }

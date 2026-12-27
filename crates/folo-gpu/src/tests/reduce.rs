@@ -245,9 +245,9 @@ fn detect_cached_anchors_and_subgroup_loss_match_portable() {
         ImageGt {
             boxes: &[[16.0, 16.0, 96.0, 88.0], [120.0, 40.0, 220.0, 160.0]],
             labels: &[0, 2],
-            weights: None,
+            ..Default::default()
         },
-        ImageGt { boxes: &[[32.0, 48.0, 160.0, 180.0]], labels: &[1], weights: None },
+        ImageGt { boxes: &[[32.0, 48.0, 160.0, 180.0]], labels: &[1], ..Default::default() },
     ];
     let tal = TalSettings {
         topk: 10,

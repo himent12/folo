@@ -394,6 +394,7 @@ mod tests {
                 Xyxy::new(0.0, 8.0, 56.0, 60.0),
                 Xyxy::new(12.0, 16.0, 60.0, 62.0),
             ],
+            ignore_cls: Vec::new(),
             inputs_finite: true,
         };
         let gain = 1.25f32;

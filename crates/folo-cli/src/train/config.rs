@@ -135,6 +135,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
                     ("golsd_weight", json!(0.0)),
                     ("golsd_temp", json!(2.0)),
                     ("pseudo_weight_gamma", json!(0.0)),
+                    ("pseudo_ignore_below", json!(0.0)),
                 ],
             );
             if let Some(tal) = loss.get_mut("tal").and_then(serde_json::Value::as_object_mut) {
@@ -399,6 +400,20 @@ mod tests {
         );
         assert_eq!((cfg.loss.pseudo_weight_gamma, cleared.loss.pseudo_weight_gamma), (1.0, 0.0));
         assert_eq!(serde_json::to_value(&cfg).unwrap()["loss"]["pseudo_weight_gamma"], json!(1.0));
+    }
+
+    #[test]
+    fn apply_sets_supports_pseudo_ignore_below() {
+        let (cfg, cleared) = check_skip_default_key(
+            || TrainConfig::for_arch("folo-n"),
+            "loss.pseudo_ignore_below",
+            &["0.25", "0.75"],
+            "0.0",
+            &["-0.1", "1.0", "1.5"],
+            &["NaN", "nope", "null"],
+        );
+        assert_eq!((cfg.loss.pseudo_ignore_below, cleared.loss.pseudo_ignore_below), (0.25, 0.0));
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["loss"]["pseudo_ignore_below"], json!(0.25));
     }
 
     #[test]

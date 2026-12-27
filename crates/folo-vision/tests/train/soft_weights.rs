@@ -395,3 +395,129 @@ fn trainer_soft_weights_end_to_end_determinism_fast_path_and_resume() {
     let d_v2_b = run_dir("soft-v2-b");
     run_and_assert_resume_bit_exact(cfg_v2, &soft_td, d_v2_a.path(), d_v2_b.path(), "soft-v2");
 }
+
+#[test]
+fn pseudo_ignore_below_contracts_gradients_and_trainer_resume() {
+    use folo_vision::assign::is_pseudo_ignore;
+
+    assert!(!is_pseudo_ignore(0.0, 0.0) && !is_pseudo_ignore(0.2, 0.0));
+    assert!(is_pseudo_ignore(0.0, 0.3) && is_pseudo_ignore(0.29, 0.3));
+    assert!(!is_pseudo_ignore(0.3, 0.3) && !is_pseudo_ignore(1.0, 0.3));
+    for bad in [-0.01, 1.0, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let cfg = LossConfig { pseudo_ignore_below: bad, ..LossConfig::default() };
+        assert!(cfg.validate_params().is_err(), "expected error for pseudo_ignore_below={bad}");
+    }
+    for ok in [0.0, 0.1, 0.3, 0.99] {
+        LossConfig { pseudo_ignore_below: ok, ..LossConfig::default() }.validate_params().unwrap();
+    }
+
+    // 1. Single-class ignore masks only that class; overlapping 2-class ignore masks all classes;
+    //    active positive takes precedence over overlapping ignore; all-ignored image produces 0 fg + masked cls;
+    //    NaN logit inside an ignored cell still triggers non-finite loss.
+    let anchors = make_anchors(32, 32, &[8, 16], 0.5);
+    let (b, nc, r, a) = (2usize, 3usize, 4usize, anchors.len());
+    let mut rng = Rng::seed(4242);
+    let bx = Tensor::rand_uniform([b, 4 * r, a], -1.5, 1.5, &mut rng);
+    let cx = Tensor::rand_uniform([b, nc, a], -2.0, 2.0, &mut rng);
+    let tgts = [
+        ImageTargets {
+            boxes: vec![
+                Xyxy::new(2.0, 2.0, 22.0, 22.0),   // active (score 1.0, cls 0)
+                Xyxy::new(10.0, 10.0, 30.0, 30.0), // ignore (score 0.2, cls 1)
+                Xyxy::new(14.0, 14.0, 30.0, 30.0), // ignore (score 0.15, cls 2) -> overlaps cls 1
+            ],
+            labels: vec![0, 1, 2],
+            weights: Some(vec![1.0, 0.2, 0.15]),
+        },
+        ImageTargets {
+            // Image 1: ALL boxes below threshold -> 0 active GTs, only ignore mask.
+            boxes: vec![Xyxy::new(4.0, 4.0, 28.0, 28.0)],
+            labels: vec![1],
+            weights: Some(vec![0.18]),
+        },
+    ];
+    let cfg = LossConfig {
+        reg_max: r,
+        pseudo_ignore_below: 0.3,
+        pseudo_weight_gamma: 0.5,
+        ..LossConfig::default()
+    };
+    let asg = assign_batch(&bx, &cx, &anchors, &tgts, &cfg).unwrap();
+    assert!(asg.inputs_finite && !asg.anchor.is_empty() && !asg.ignore_cls.is_empty());
+    // Active positives come exclusively from image 0, class 0 (the only box >= 0.3).
+    assert!(asg.image.iter().all(|&im| im == 0));
+    assert!(asg.label.iter().all(|&l| l == 0));
+    // No ignored index overlaps any foreground anchor of any class on image 0.
+    let fg_anchors_0: std::collections::HashSet<usize> = asg.anchor.iter().map(|&k| k as usize).collect();
+    for &idx in &asg.ignore_cls {
+        let img = idx / (nc * a);
+        let anc = idx % a;
+        if img == 0 {
+            assert!(!fg_anchors_0.contains(&anc), "positive anchor {anc} must override ignore");
+        }
+    }
+    // Image 1 has single-class ignore (cls 1 only), so cls 0 and cls 2 on image 1 are never ignored.
+    let img1_ignored_cls: std::collections::HashSet<usize> =
+        asg.ignore_cls.iter().filter(|&&idx| idx / (nc * a) == 1).map(|&idx| (idx / a) % nc).collect();
+    assert_eq!(img1_ignored_cls, std::collections::HashSet::from([1]));
+
+    // 2. Ignored cells get exact 0.0 gradient and pass finite-difference gradient checks across BCE/MAL/VFL/QFL.
+    for (tag, lcfg) in [
+        ("bce", cfg),
+        ("mal", LossConfig { mal_gamma: 2.0, ..cfg }),
+        ("vfl", LossConfig { cls_loss: ClsLossKind::Vfl, ..cfg }),
+        ("qfl", LossConfig { cls_loss: ClsLossKind::Qfl, ..cfg }),
+    ] {
+        let a_fix = assign_batch(&bx, &cx, &anchors, &tgts, &lcfg).unwrap();
+        let (bl, cl) = (bx.detach().requires_grad_(), cx.detach().requires_grad_());
+        let out = loss_with_assignment(&bl, &cl, &anchors, &a_fix, &lcfg).unwrap();
+        let g = out.total.backward().unwrap();
+        let dcls = f32s(g.get(&cl).unwrap());
+        for &idx in &a_fix.ignore_cls {
+            assert_eq!(dcls[idx], 0.0, "{tag}: ignored idx {idx} had non-zero grad {}", dcls[idx]);
+        }
+        let check = GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 64, ..Default::default() };
+        grad_check_with(
+            |xs| Ok(loss_with_assignment(&xs[0], &xs[1], &anchors, &a_fix, &lcfg)?.total),
+            &[bx.clone(), cx.clone()],
+            &check,
+        )
+        .unwrap_or_else(|e| panic!("{tag} grad_check failed: {e}"));
+    }
+
+    // 3. NaN logit at an ignored index still produces non-finite loss (matches GPU finiteness guard).
+    let mut cx_nan_v = f32s(&cx);
+    cx_nan_v[asg.ignore_cls[0]] = f32::NAN;
+    let cx_nan = Tensor::from_vec(cx_nan_v, [b, nc, a]).unwrap();
+    let out_nan = detection_loss(&bx, &cx_nan, &anchors, &tgts, &cfg).unwrap();
+    assert!(!out_nan.is_finite());
+
+    // 4. End-to-end Trainer startup log + bit-exact resume with pseudo_ignore_below enabled.
+    let dir = TestDir::new("pseudo-ignore-trainer");
+    let (_, soft_td, soft, total) = write_soft_yolo_dataset(dir.path(), 6, 0.34, 41, 0.35);
+    assert!(soft > 0 && soft < total);
+    let mut tcfg = TrainConfig { batch: 2, nbs: 4, ..micro_config(2) };
+    tcfg.loss.pseudo_ignore_below = 0.5;
+    tcfg.loss.pseudo_weight_gamma = 0.5;
+    let d_a = run_dir("ign-a");
+    let d_b = run_dir("ign-b");
+    let (log_a, log_b) =
+        run_and_assert_resume_bit_exact(tcfg, &soft_td, d_a.path(), d_b.path(), "pseudo-ign");
+    for log in [&log_a, &log_b] {
+        let msgs: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|ev| match ev {
+                RunEvent::Log(line) if line.message.contains("pseudo_ignore_below") => {
+                    Some(line.message.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            msgs.iter().any(|m| m.contains(&format!("{soft}/{total} training boxes"))),
+            "missing ignore count log: {msgs:?}"
+        );
+    }
+}

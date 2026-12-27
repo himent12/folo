@@ -170,9 +170,26 @@ fn loss_impl_wiou(
     if keys.windows(2).any(|w| w[0] == w[1]) {
         return Err(invalid("assignment lists an anchor of an image more than once"));
     }
+    let total_cls = b * nc * n_a;
+    let ign_cls: Vec<usize> = if asg.ignore_cls.is_empty() {
+        Vec::new()
+    } else {
+        if let Some(&bad) = asg.ignore_cls.iter().find(|&&i| i >= total_cls) {
+            return Err(invalid(format!("assignment ignore_cls entry {bad} is out of range ({total_cls})")));
+        }
+        let mut ign = asg.ignore_cls.clone();
+        ign.sort_unstable();
+        ign.dedup();
+        if !idx_cls.is_empty() {
+            let mut fg_sorted = idx_cls.clone();
+            fg_sorted.sort_unstable();
+            ign.retain(|i| fg_sorted.binary_search(i).is_err());
+        }
+        ign
+    };
     let on_dev = |t: Tensor| t.to_device(dev);
     let t = on_dev(Tensor::from_slice(&asg.score, [n])?)?;
-    let cls_sum = cls_loss_sum(cls_raw, idx_cls, &asg.score, cfg, fused)?;
+    let cls_sum = cls_loss_sum(cls_raw, idx_cls, &asg.score, ign_cls, cfg, fused)?;
 
     let (wb, wd, mean_iou_loss) = if n == 0 {
         (Tensor::zeros_with([], DType::F32, dev)?, Tensor::zeros_with([], DType::F32, dev)?, None)

@@ -222,6 +222,7 @@ pub(crate) fn to_gpu_gts<'a>(
             boxes: b,
             labels: &t.labels,
             weights: t.weights.as_deref(),
+            ..Default::default()
         })
         .collect()
 }
@@ -337,7 +338,7 @@ fn gpu_loss_edge_cases_fallback_jacobians_and_validation() {
     let gts: Vec<_> = boxes
         .iter()
         .zip(&tgts)
-        .map(|(b, t)| folo_gpu::detect::ImageGt { boxes: b, labels: &t.labels, weights: None })
+        .map(|(b, t)| folo_gpu::detect::ImageGt { boxes: b, labels: &t.labels, ..Default::default() })
         .collect();
     let at = folo_gpu::detect::AnchorTable { points: &anc.points, strides: &anc.strides };
     let s = gpu_loss_settings(&cfg, folo_gpu::detect::ClsLossKind::Bce);
@@ -456,7 +457,7 @@ fn gpu_loss_edge_cases_fallback_jacobians_and_validation() {
             &on_dev(&bx32, dev),
             &on_dev(&cx32, dev),
             &at32,
-            &[folo_gpu::detect::ImageGt { boxes: &[[2., 2., 26., 26.]], labels: &[0], weights: None }],
+            &[folo_gpu::detect::ImageGt { boxes: &[[2., 2., 26., 26.]], labels: &[0], ..Default::default() }],
             &gpu_loss_settings(&LossConfig { mal_gamma: 1.0, ..cfg }, folo_gpu::detect::ClsLossKind::Vfl)
         )
         .is_err()
