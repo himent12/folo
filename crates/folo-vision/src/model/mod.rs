@@ -306,8 +306,16 @@ impl FoloModel {
         };
         let strides = [config.strides[0], config.strides[1], config.strides[2]];
         let (nc, reg_max, o2o) = (config.num_classes, config.reg_max as usize, config.has_o2o());
-        let head =
-            Detect::with_box_branch([c16, c19, c22], strides, nc, reg_max, o2o, config.compact_box, i)?;
+        let head = Detect::with_head_widths(
+            [c16, c19, c22],
+            strides,
+            nc,
+            reg_max,
+            o2o,
+            config.compact_box,
+            config.cls_channels,
+            i,
+        )?;
         let classes = (0..config.num_classes).map(|c| format!("class{c}")).collect();
         let head_mode = if o2o { HeadMode::O2o } else { HeadMode::O2m };
         Ok(FoloModel {

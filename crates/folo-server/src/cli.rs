@@ -481,6 +481,7 @@ pub fn with_recorded_v2_recipe(
     if !inherited {
         pin!(opt "compact_box", r.compact_box, d.compact_box);
     }
+    pin!(opt "cls_channels", r.cls_channels, d.cls_channels);
     pin!(opt "v2_plus", r.v2_plus, d.v2_plus);
     pin!(opt "v2_iou_head", r.v2_iou_head, d.v2_iou_head);
     pin!(opt "v2_spd_stem", r.v2_spd_stem, d.v2_spd_stem);

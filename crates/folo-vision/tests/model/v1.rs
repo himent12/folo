@@ -56,6 +56,50 @@ fn compact_box_preserves_bin_geometry_and_dense_candidate_parity() {
 }
 
 #[test]
+fn cls_channels_enables_full_head_365_to_80_nano_transfer() {
+    let _guard = no_grad();
+    let default_cfg = ModelConfig::new("n", 80).unwrap();
+    assert!(!serde_json::to_string(&default_cfg).unwrap().contains("cls_channels"));
+    for bad in [
+        ModelConfig { cls_channels: Some(0), ..default_cfg.clone() },
+        ModelConfig { cls_channels: Some(4097), ..default_cfg.clone() },
+        ModelConfig { cls_channels: Some(80), ..ModelConfig::new_v2("n", 80).unwrap() },
+    ] {
+        assert!(bad.validate().unwrap_err().to_string().contains("cls_channels"));
+    }
+
+    // Pretrain 365-class compact folo-n with cls_channels=80 matching 80-class COCO's default c_cls=80.
+    let mut src_cfg = ModelConfig::new("n", 365).unwrap();
+    src_cfg.compact_box = true;
+    src_cfg.cls_channels = Some(80);
+    let mut src = FoloModel::with_rng(src_cfg.clone(), &mut CoreRng::seed(2319)).unwrap();
+    let src_classes: Vec<String> = (0..365).map(|i| format!("c{i}")).collect();
+    src.set_classes(src_classes).unwrap();
+    let src_path = scratch("o365-cls80");
+    src.save(&src_path).unwrap();
+    let reopened = FoloModel::open(&src_path).unwrap();
+    assert_eq!(reopened.config(), &src_cfg);
+    assert_eq!(reopened.head.c_cls, 80);
+
+    // Transfer into canonical 80-class compact folo-n (cls_channels=None): every cls conv + matched class row transfers.
+    let mut dst_cfg = ModelConfig::new("n", 80).unwrap();
+    dst_cfg.compact_box = true;
+    let mut dst = FoloModel::with_rng(dst_cfg, &mut CoreRng::seed(2320)).unwrap();
+    let dst_classes: Vec<String> = (0..80).map(|i| format!("c{i}")).collect();
+    dst.set_classes(dst_classes).unwrap();
+    let src_file = ModelFile::open(&src_path).unwrap();
+    let (load, class_match) = dst.transfer_from_with_options(&src_file, false, true).unwrap();
+    let cm = class_match.expect("semantic class match report");
+    assert!(load.skipped.iter().all(|s| s.name.ends_with(".out.weight") || s.name.ends_with(".out.bias")));
+    assert_eq!(cm.matched_classes, 80);
+    assert_eq!(cm.target_classes, 80);
+    assert_eq!(cm.tensors_sliced, 6);
+    dst.eval();
+    dst.fuse().unwrap();
+    assert_eq!(dst.num_parameters(), 2_358_736);
+}
+
+#[test]
 fn nano_downsampling_uses_the_same_kernel_when_traced() {
     let m = fused_v1("n", 3, HeadMode::O2m, 2318, true);
     let x = rand_img_tensor(1, 384, 640, 2319);

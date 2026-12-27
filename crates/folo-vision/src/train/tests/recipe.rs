@@ -148,6 +148,50 @@ fn compact_box_training_resumes_and_transfers_with_explicit_override() {
 }
 
 #[test]
+fn cls_channels_training_resumes_transfers_and_validates() {
+    let data = synthetic_data(4, &["circle", "square"], 31, 0.5);
+    let mut cfg = small_cfg(OptimizerChoice::Musgd);
+    cfg.compact_box = Some(true);
+    cfg.cls_channels = Some(80);
+    let req = AutoBatchRequest::from_train_config(&cfg, 365, 100, None, None, None).unwrap();
+    let mut expected_mc = ModelConfig::new("n", 365).unwrap();
+    expected_mc.compact_box = true;
+    expected_mc.cls_channels = Some(80);
+    let exact_params = crate::model::FoloModel::new(expected_mc).unwrap().num_parameters();
+    assert_eq!(estimate_training_footprint(&req).unwrap().model_params, exact_params);
+
+    let resumed = assert_bit_exact_resume(cfg.clone(), data.clone(), "cls-ch-resume", |mid| {
+        assert_eq!(mid.model().config().cls_channels, Some(80));
+        assert_eq!(mid.ema_model().unwrap().config().cls_channels, Some(80));
+    });
+    let dir = TestDir::new("cls-ch-transfer");
+    let path = dir.join("cls80.folo");
+    resumed.save_checkpoint(&path).unwrap();
+
+    // Transfer to 2-class dataset (default c_cls=64 != 80) inherits Some(80) unless overridden.
+    for setting in [None, Some(64)] {
+        let mut tcfg = cfg.clone();
+        tcfg.cls_channels = setting;
+        let tr = Trainer::new(
+            tcfg,
+            data.clone(),
+            TrainOptions { weights: Some(path.clone()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(tr.model().config().cls_channels, setting.or(Some(80)));
+        assert_eq!(tr.ema_model().unwrap().config(), tr.model().config());
+    }
+    // Validation rejects out-of-range and folo2.
+    for (arch, val) in [("folo-n", 0), ("folo-n", 4097), ("folo2-n", 80)] {
+        let mut bad = cfg.clone();
+        bad.arch = arch.into();
+        bad.compact_box = None;
+        bad.cls_channels = Some(val);
+        assert!(bad.validate().unwrap_err().to_string().contains("cls_channels"));
+    }
+}
+
+#[test]
 fn v2_arch_overrides_and_iou_loss_gain_build_and_train() {
     let data = synthetic_data(4, &["circle", "square"], 31, 0.5);
     let mut cfg = tiny_v2_cfg();

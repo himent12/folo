@@ -135,7 +135,7 @@ the validation record and prediction summary include `"refine_edges":true` (plus
 `"edge_max_area_frac"`, `"edge_table"`, and `"edge_table_fingerprint"` when those flags are set).
 
 For the [compact Nano box head](MODEL.md#compact-nano-box-head), use
-`folo train --data DATA --model folo-n --set compact_box=true`. A compact
+`folo train --data DATA --model folo-n --set compact_box=true` (and optionally `--set cls_channels=80` on v1 models to pin the classification branch width across class counts such as Objects365 to COCO transfer). A compact
 `--weights` checkpoint selects it automatically on FOLO-n. Set
 `--set compact_box=false` to transfer the matching layers into the standard
 head. Prediction, validation and export take the architecture from the file.

@@ -183,6 +183,15 @@ impl Trainer {
             {
                 cfg.compact_box.get_or_insert(true);
             }
+            if let Some(w) = file.metadata().config.cls_channels
+                && !cfg.is_v2()
+            {
+                let c_p3 =
+                    crate::model::Scaling::of(&ModelConfig::new(cfg.scale()?, data.classes.len())?).ch(256);
+                if w != crate::model::head::Detect::cls_width(c_p3, data.classes.len(), None) {
+                    cfg.cls_channels.get_or_insert(w);
+                }
+            }
         }
         let v2_mc = opened.as_ref().and_then(|(_, file)| {
             let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);
@@ -465,6 +474,7 @@ impl Trainer {
         if !is_resume {
             mconf.dfl_margin = cfg.dfl_margin.unwrap_or_default();
             mconf.compact_box = cfg.compact_box.unwrap_or_default();
+            mconf.cls_channels = cfg.cls_channels;
         }
         let vfm_store = cfg
             .distill
