@@ -135,12 +135,11 @@ pub(crate) fn validate_gemm_buffers<'a>(
 ) -> Result<Option<&'a wgpu::Buffer>> {
     let (ar, ac) = if d.trans_a { (d.k, d.m) } else { (d.m, d.k) };
     let (br, bc) = if d.trans_b { (d.n, d.k) } else { (d.k, d.n) };
-    if d.lda < ac || d.ldb < bc || d.ldc < d.n {
-        return Err(shape_err(format!("gemm: leading dimensions too small in {d:?}")));
-    }
-    if d.batch.1 == 0 {
-        return Err(shape_err("gemm: inner batch count must be non-zero"));
-    }
+    shape_error_if!(
+        d.lda < ac || d.ldb < bc || d.ldc < d.n,
+        format!("gemm: leading dimensions too small in {d:?}")
+    );
+    shape_error_if!(d.batch.1 == 0, "gemm: inner batch count must be non-zero");
     if d.m == 0 || d.n == 0 || d.batch.0 == 0 {
         return Ok(None);
     }

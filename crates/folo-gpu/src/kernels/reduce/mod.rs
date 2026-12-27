@@ -19,7 +19,7 @@ use var::{VAR_COLS, VAR_ROWS};
 use super::{WGSL_MAIN_1D, check_buf, emit_binds, prod, use_subgroups, wg256_entry};
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{Result, shape_err};
+use crate::error::Result;
 use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -262,9 +262,7 @@ fn reduce_dispatch(
 
 /// Splits `shape` around `dim` into `(outer, r, inner)`.
 pub fn split_dim(shape: &[usize], dim: usize) -> Result<(usize, usize, usize)> {
-    if dim >= shape.len() {
-        return Err(shape_err(format!("dim {dim} out of range for {shape:?}")));
-    }
+    shape_error_if!(dim >= shape.len(), format!("dim {dim} out of range for {shape:?}"));
     Ok((shape[..dim].iter().product(), shape[dim], shape[dim + 1..].iter().product()))
 }
 
@@ -487,9 +485,7 @@ pub fn topk(
     k: usize,
     largest: bool,
 ) -> Result<()> {
-    if k > d {
-        return Err(shape_err(format!("topk: k = {k} exceeds the row length {d}")));
-    }
+    shape_error_if!(k > d, format!("topk: k = {k} exceeds the row length {d}"));
     check_buf(x, prod(&[rows, d])?, DType::F32, "topk input")?;
     check_buf(values, prod(&[rows, k])?, DType::F32, "topk values")?;
     check_buf(indices, prod(&[rows, k, 2])?, DType::F32, "topk indices")?;

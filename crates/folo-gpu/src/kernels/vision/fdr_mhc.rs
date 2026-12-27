@@ -50,9 +50,7 @@ pub(super) fn fdr_summary_dims(
     [b, reg_max, h, w]: [usize; 4],
     op: &str,
 ) -> Result<(usize, usize, usize, usize)> {
-    if reg_max < 2 {
-        return Err(shape_err(format!("{op}: reg_max must be >= 2, got {reg_max}")));
-    }
+    shape_error_if!(reg_max < 2, format!("{op}: reg_max must be >= 2, got {reg_max}"));
     let hw = prod(&[h, w])?;
     let pixels = prod(&[b, hw])?;
     let in_ch = prod(&[4, reg_max])?;
@@ -274,9 +272,7 @@ fn gen_conv1x1_sites_add(spec: &Spec) -> String {
 
 /// Check that a kernel's logical length fits the FDR shader's u32 index space.
 pub(super) fn check_u32_len(n: usize, op: &'static str) -> Result<()> {
-    if n > u32::MAX as usize {
-        return Err(GpuError::Limit(format!("{op}: size {n} exceeds u32")));
-    }
+    limit_error_if!(n > u32::MAX as usize, format!("{op}: size {n} exceeds u32"));
     Ok(())
 }
 
@@ -290,29 +286,23 @@ pub(super) fn check_storage_buf_fit(
     label: &str,
 ) -> Result<()> {
     let limit = ctx.caps().max_storage_buffer_binding_size;
-    if buf.size() > limit {
-        return Err(GpuError::Limit(format!(
-            "{label}: buffer size {} exceeds max_storage_buffer_binding_size {limit}",
-            buf.size()
-        )));
-    }
+    limit_error_if!(
+        buf.size() > limit,
+        format!("{label}: buffer size {} exceeds max_storage_buffer_binding_size {limit}", buf.size())
+    );
     check_buf(buf, elems, dtype, label)?;
     if packed_half {
-        if !buf.size().is_multiple_of(4) {
-            return Err(shape_err(format!(
-                "{label}: packed f16 buffer size {} must be a multiple of 4",
-                buf.size()
-            )));
-        }
+        shape_error_if!(
+            !buf.size().is_multiple_of(4),
+            format!("{label}: packed f16 buffer size {} must be a multiple of 4", buf.size())
+        );
         let need = (elems.div_ceil(2) as u64)
             .checked_mul(4)
             .ok_or_else(|| shape_err(format!("{label}: packed f16 byte size overflow")))?;
-        if buf.size() < need {
-            return Err(shape_err(format!(
-                "{label}: packed f16 buffer has {} bytes, need {need}",
-                buf.size()
-            )));
-        }
+        shape_error_if!(
+            buf.size() < need,
+            format!("{label}: packed f16 buffer has {} bytes, need {need}", buf.size())
+        );
     }
     Ok(())
 }
@@ -402,12 +392,11 @@ pub fn conv1x1_sites_add(
 ) -> Result<()> {
     const OP: &str = "conv1x1_sites_add";
     check_storage_slots(ctx, 6, OP)?;
-    if c_in == 0 || c_out == 0 || cap == 0 {
-        return Err(shape_err(format!("{OP}: invalid dims c_in={c_in} c_out={c_out} cap={cap}")));
-    }
-    if b > 0 && hw == 0 {
-        return Err(shape_err(format!("{OP}: hw must be > 0 when b={b}")));
-    }
+    shape_error_if!(
+        c_in == 0 || c_out == 0 || cap == 0,
+        format!("{OP}: invalid dims c_in={c_in} c_out={c_out} cap={cap}")
+    );
+    shape_error_if!(b > 0 && hw == 0, format!("{OP}: hw must be > 0 when b={b}"));
     let in_elems = prod(&[b, c_in, hw])?;
     let w_elems = prod(&[c_out, c_in])?;
     let out_elems = prod(&[b, c_out, cap])?;

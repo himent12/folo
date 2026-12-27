@@ -159,9 +159,10 @@ pub fn permute(
         let groups = [c.div_ceil(32) as u32, r.div_ceil(32) as u32, u32::try_from(b).unwrap_or(u32::MAX)];
         return ctx.dispatch(&k, &[x, y], &Params::new().uz(r)?.uz(c)?, groups);
     }
-    if dims.len() > MAX_RANK {
-        return Err(shape_err(format!("permute: rank {} after coalescing exceeds {MAX_RANK}", dims.len())));
-    }
+    shape_error_if!(
+        dims.len() > MAX_RANK,
+        format!("permute: rank {} after coalescing exceeds {MAX_RANK}", dims.len())
+    );
     let k = ctx.kernel(&PERMUTE, Spec::new().u32("RANK", dims.len() as u32).f16(f16))?;
     let p = super::strided::push_dims_all(Params::new().uz(n)?, &dims, &[&st])?;
     ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d(n as u64, 256)?)
@@ -226,9 +227,7 @@ pub fn upsample_nearest2d(
     if n == 0 {
         return Ok(());
     }
-    if h == 0 || w == 0 {
-        return Err(shape_err("upsample: empty input plane"));
-    }
+    shape_error_if!(h == 0 || w == 0, "upsample: empty input plane");
     let f16 = dtype == DType::F16;
     if h.checked_mul(2) == Some(oh)
         && w.checked_mul(2) == Some(ow)
@@ -239,9 +238,10 @@ pub fn upsample_nearest2d(
         let k = ctx.kernel(&UPSAMPLE_2X_VEC4, Spec::new().f16(f16))?;
         return ctx.dispatch(&k, &[x, y], &Params::new().uz(units)?.uz(w2)?, ctx.grid_1d(units as u64, 256)?);
     }
-    if (oh as u64) * (h as u64) > u32::MAX as u64 || (ow as u64) * (w as u64) > u32::MAX as u64 {
-        return Err(shape_err(format!("upsample {h}x{w} -> {oh}x{ow} is too large")));
-    }
+    shape_error_if!(
+        (oh as u64) * (h as u64) > u32::MAX as u64 || (ow as u64) * (w as u64) > u32::MAX as u64,
+        format!("upsample {h}x{w} -> {oh}x{ow} is too large")
+    );
     let k = ctx.kernel(&UPSAMPLE, Spec::new().f16(f16))?;
     ctx.dispatch(
         &k,
@@ -276,18 +276,20 @@ pub fn space_to_depth_2x2(
     w: usize,
     dtype: DType,
 ) -> Result<()> {
-    if !h.is_multiple_of(2) || !w.is_multiple_of(2) {
-        return Err(shape_err(format!("space_to_depth_2x2: spatial dims ({h}, {w}) must be even")));
-    }
+    shape_error_if!(
+        !h.is_multiple_of(2) || !w.is_multiple_of(2),
+        format!("space_to_depth_2x2: spatial dims ({h}, {w}) must be even")
+    );
     let n = prod(&[b, c, h, w])?;
     check_buf(x, n, dtype, "space_to_depth_2x2 input")?;
     check_buf(y, n, dtype, "space_to_depth_2x2 output")?;
     if n == 0 {
         return Ok(());
     }
-    if u32::try_from(n).is_err() {
-        return Err(shape_err(format!("space_to_depth_2x2: {n} elements exceeds u32 index range")));
-    }
+    shape_error_if!(
+        u32::try_from(n).is_err(),
+        format!("space_to_depth_2x2: {n} elements exceeds u32 index range")
+    );
     let (oh, ow) = (h / 2, w / 2);
     let (def, units, p3) = match (dtype, ow.is_multiple_of(2)) {
         (DType::F32, true) => (&SPD2X2_F32_VEC2, b * c * oh * (ow / 2), ow / 2),

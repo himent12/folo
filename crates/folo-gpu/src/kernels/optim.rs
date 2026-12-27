@@ -487,9 +487,7 @@ pub fn optimizer_step_many(ctx: &GpuContext, u: &OptimUpdate, items: &[ManyItem<
         check_optim_bufs(it.p, it.g, it.s0, it.s1, it.n)?;
     }
     let (mode, flag, nesterov, base) = update_params(u, ns > 0, 0)?;
-    if mode == 2 && ns != 2 {
-        return Err(shape_err("optimizer_step: AdamW needs exp_avg and exp_avg_sq"));
-    }
+    shape_error_if!(mode == 2 && ns != 2, "optimizer_step: AdamW needs exp_avg and exp_avg_sq");
     dispatch_partitioned(
         ctx,
         items,
@@ -517,9 +515,7 @@ fn optimizer_step_cautious_many(
     items: &[ManyItem<'_>],
     ns: usize,
 ) -> Result<()> {
-    if ns > 1 {
-        return Err(shape_err("optimizer_step_many: cautious SGD accepts at most one state buffer"));
-    }
+    shape_error_if!(ns > 1, "optimizer_step_many: cautious SGD accepts at most one state buffer");
     for it in items {
         check_optim_bufs(it.p, it.g, it.s0, it.s1, it.n)?;
     }
@@ -824,9 +820,10 @@ pub fn optimizer_step(
     let vec4 = n.is_multiple_of(4);
     let units = if vec4 { n / 4 } else { n };
     let (mode, flag, nesterov, p_) = update_params(u, s0.is_some(), units)?;
-    if mode == 2 && (s0.is_none() || s1.is_none()) {
-        return Err(shape_err("optimizer_step: AdamW needs exp_avg and exp_avg_sq"));
-    }
+    shape_error_if!(
+        mode == 2 && (s0.is_none() || s1.is_none()),
+        "optimizer_step: AdamW needs exp_avg and exp_avg_sq"
+    );
     let k = ctx.kernel(
         &OPTIM,
         Spec::new().u32("MODE", mode).bool("FLAG", flag).bool("NESTEROV", nesterov).bool("VEC4", vec4),

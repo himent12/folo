@@ -355,27 +355,25 @@ impl DetectDesc {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        if !(1..=MAX_TOPK).contains(&self.k) {
-            return Err(shape_err(format!("detect: topk {} must be in 1..={MAX_TOPK}", self.k)));
-        }
-        if !(2..=MAX_REG_MAX).contains(&self.reg_max) {
-            return Err(shape_err(format!("detect: reg_max {} must be in 2..={MAX_REG_MAX}", self.reg_max)));
-        }
-        if !(self.stal_min_px.is_finite() && self.stal_min_px >= 0.0) {
-            return Err(shape_err(format!(
-                "detect: stal_min_px {} must be finite and >= 0",
-                self.stal_min_px
-            )));
-        }
+        shape_error_if!(
+            !(1..=MAX_TOPK).contains(&self.k),
+            format!("detect: topk {} must be in 1..={MAX_TOPK}", self.k)
+        );
+        shape_error_if!(
+            !(2..=MAX_REG_MAX).contains(&self.reg_max),
+            format!("detect: reg_max {} must be in 2..={MAX_REG_MAX}", self.reg_max)
+        );
+        shape_error_if!(
+            !(self.stal_min_px.is_finite() && self.stal_min_px >= 0.0),
+            format!("detect: stal_min_px {} must be finite and >= 0", self.stal_min_px)
+        );
         let ov = || shape_err("detect: problem size overflow");
         let mul = |ds: &[usize]| prod(ds).map_err(|_| ov());
         let b_nc = mul(&[self.b, self.nc])?;
-        if self.g > 65535 || self.b > 65535 || b_nc > 65535 {
-            return Err(shape_err(format!(
-                "detect: {} images x {} gts x {} classes exceed one dispatch",
-                self.b, self.g, self.nc
-            )));
-        }
+        shape_error_if!(
+            self.g > 65535 || self.b > 65535 || b_nc > 65535,
+            format!("detect: {} images x {} gts x {} classes exceed one dispatch", self.b, self.g, self.nc)
+        );
         let bg = mul(&[self.b, self.g])?;
         let per_gt = if self.has_gt_weights { 6 } else { 5 };
         let meta = mul(&[self.a, 3])?
@@ -387,9 +385,7 @@ impl DetectDesc {
                 .into_iter()
                 .max()
                 .unwrap();
-        if words >= u32::MAX as usize / 4 {
-            return Err(shape_err("detect: problem too large for 32-bit indexing"));
-        }
+        shape_error_if!(words >= u32::MAX as usize / 4, "detect: problem too large for 32-bit indexing");
         Ok(())
     }
 
@@ -487,12 +483,13 @@ pub fn assign(
     let k = ctx.kernel(&TARGETS, tspec)?;
     ctx.dispatch(&k, &[pick, own, meta, slot, dense], &p, [d.g as u32, d.b as u32, 1])?;
     if has_stal {
-        if (ctx.caps().max_workgroup_storage as usize) < STAL_RESCUE_WORKGROUP_STORAGE {
-            return Err(shape_err(format!(
+        shape_error_if!(
+            (ctx.caps().max_workgroup_storage as usize) < STAL_RESCUE_WORKGROUP_STORAGE,
+            format!(
                 "detect: tal_stal_rescue requires {STAL_RESCUE_WORKGROUP_STORAGE} bytes of workgroup memory, device has {}",
                 ctx.caps().max_workgroup_storage
-            )));
-        }
+            )
+        );
         let gt_info = gt_info.ok_or_else(|| shape_err("detect: stal_min_px > 0 requires gt_info buffer"))?;
         check_buf(gt_info, d.b * d.g, DType::F32, "tal_stal_rescue gt_info")?;
         let mut rspec = Spec::new().u32("K", d.k as u32);
@@ -641,9 +638,10 @@ pub fn dfl_stats(
     dtype: DType,
 ) -> Result<()> {
     check_dtype(ctx, dtype, "dfl_stats")?;
-    if anchors == 0 || rm == 0 || rm > MAX_REG_MAX || !(want_moments || want_ent) {
-        return Err(shape_err("dfl_stats: invalid reg_max, anchors, or flags"));
-    }
+    shape_error_if!(
+        anchors == 0 || rm == 0 || rm > MAX_REG_MAX || !(want_moments || want_ent),
+        "dfl_stats: invalid reg_max, anchors, or flags"
+    );
     let ch = (if want_moments { 8 } else { 0 }) + usize::from(want_ent);
     let ov = || shape_err("dfl_stats: too large");
     let ba = prod(&[batch, anchors]).map_err(|_| ov())?;
@@ -685,9 +683,7 @@ fn dispatch_candidates(
     {
         return Err(GpuError::DType { op, dtype: dt });
     }
-    if anchors == 0 || nc == 0 || cap == 0 {
-        return Err(shape_err(format!("{op}: empty head or capacity")));
-    }
+    shape_error_if!(anchors == 0 || nc == 0 || cap == 0, format!("{op}: empty head or capacity"));
     let ov = || shape_err(format!("{op}: too large"));
     let ba = prod(&[batch, anchors]).map_err(|_| ov())?;
     let dec = prod(&[ba, 4 + nc]).map_err(|_| ov())?;

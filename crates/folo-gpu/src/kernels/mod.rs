@@ -495,12 +495,10 @@ pub(crate) fn wg256_reduce_sums(
 
 /// Fails unless `ctx` supports at least `need` storage buffer bindings per compute stage.
 pub(crate) fn check_storage_slots(ctx: &GpuContext, need: u32, op: &'static str) -> Result<()> {
-    if ctx.caps().max_storage_buffers < need {
-        return Err(GpuError::Limit(format!(
-            "{op}: requires {need} storage buffers, adapter supports {}",
-            ctx.caps().max_storage_buffers
-        )));
-    }
+    limit_error_if!(
+        ctx.caps().max_storage_buffers < need,
+        format!("{op}: requires {need} storage buffers, adapter supports {}", ctx.caps().max_storage_buffers)
+    );
     Ok(())
 }
 
@@ -523,9 +521,7 @@ pub(crate) fn check_buf(
 
 /// Fails unless `elems` fits in `u32` (required for 32-bit WGSL indexing).
 pub(crate) fn check_u32_span(elems: usize, op: &str) -> Result<()> {
-    if elems > u32::MAX as usize {
-        return Err(GpuError::Limit(format!("{op}: {elems} units exceed u32 indexing")));
-    }
+    limit_error_if!(elems > u32::MAX as usize, format!("{op}: {elems} units exceed u32 indexing"));
     Ok(())
 }
 

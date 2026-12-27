@@ -23,7 +23,7 @@ use super::{
 };
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result, shape_err};
+use crate::error::{GpuError, Result};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 pub(crate) use fused::fused_fits;
 use fused::{
@@ -133,17 +133,19 @@ impl<'a> BnView<'a> {
 
     fn validate(&self, d: &BnDesc, what: &'static str) -> Result<()> {
         let image = prod(&[d.c, d.hw])?;
-        if self.n_stride < image {
-            return Err(shape_err(format!("{what}: batch stride {} < image size {image}", self.n_stride)));
-        }
+        shape_error_if!(
+            self.n_stride < image,
+            format!("{what}: batch stride {} < image size {image}", self.n_stride)
+        );
         let span = (d.n - 1)
             .checked_mul(self.n_stride)
             .and_then(|s| s.checked_add(image))
             .and_then(|s| s.checked_add(self.offset))
             .ok_or_else(|| GpuError::Limit(format!("{what}: strided span overflows usize")))?;
-        if span >= (1usize << 31) {
-            return Err(GpuError::Limit(format!("{what}: strided span {span} exceeds 31-bit indexing")));
-        }
+        limit_error_if!(
+            span >= (1usize << 31),
+            format!("{what}: strided span {span} exceeds 31-bit indexing")
+        );
         check_buf(self.buf, span, d.dtype, what)
     }
 }
@@ -241,12 +243,11 @@ impl BnDesc {
         super::gemm::check_dtype(ctx, self.dtype, "batch_norm")?;
         let total = prod(&[self.n, self.c, self.hw])?;
         let m = self.n * self.hw;
-        if m == 0 || self.c == 0 {
-            return Err(shape_err(format!("batch_norm: empty problem {self:?}")));
-        }
-        if total >= (1usize << 31) || self.c > 65535 {
-            return Err(GpuError::Limit(format!("batch_norm: {self:?} is too large for one dispatch")));
-        }
+        shape_error_if!(m == 0 || self.c == 0, format!("batch_norm: empty problem {self:?}"));
+        limit_error_if!(
+            total >= (1usize << 31) || self.c > 65535,
+            format!("batch_norm: {self:?} is too large for one dispatch")
+        );
         Ok((total, m))
     }
 

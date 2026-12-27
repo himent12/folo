@@ -497,14 +497,14 @@ impl GpuContext {
         let align = UNIFORM_SLOT.max(self.inner.caps.uniform_align as u64);
         let size = self.uniform_bytes(ops)?;
         let uniform = if size > 0 {
-            if size > self.inner.caps.max_buffer_size {
-                return Err(GpuError::Limit(self.limit_diagnostic(size, AllocationKind::Buffer)));
-            }
-            if size > u32::MAX as u64 || usize::try_from(size).is_err() {
-                return Err(GpuError::Limit(format!(
-                    "freeze: uniform buffer of {size} bytes exceeds dynamic offset limit"
-                )));
-            }
+            limit_error_if!(
+                size > self.inner.caps.max_buffer_size,
+                self.limit_diagnostic(size, AllocationKind::Buffer)
+            );
+            limit_error_if!(
+                size > u32::MAX as u64 || usize::try_from(size).is_err(),
+                format!("freeze: uniform buffer of {size} bytes exceeds dynamic offset limit")
+            );
             Some(self.try_create_buf_oom(
                 "folo-gpu plan params",
                 size,

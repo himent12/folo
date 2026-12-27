@@ -8,7 +8,7 @@ use super::vision::{
 use super::{check_buf, prod};
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result, shape_err};
+use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -82,9 +82,7 @@ pub fn class_sites(
 ) -> Result<()> {
     check_dtype(ctx, dtype, "class_sites")?;
     let hw = prod(&[l.h, l.w])?;
-    if hw == 0 || l.nc == 0 || l.cap == 0 || l.fcap == 0 {
-        return Err(shape_err("class_sites: empty level"));
-    }
+    shape_error_if!(hw == 0 || l.nc == 0 || l.cap == 0 || l.fcap == 0, "class_sites: empty level");
     let bhw = prod(&[l.b, hw])?;
     let (sites_n, fields_n) = (prod(&[l.b, l.cap + 1])?, prod(&[l.b, l.fcap + 1])?);
     check_buf(cls, prod(&[bhw, l.nc])?, dtype, "class_sites classes")?;
@@ -92,9 +90,10 @@ pub fn class_sites(
     check_buf(recs, prod(&[l.b, 2 * l.cap])?, DType::F32, "class_sites records")?;
     check_buf(field, fields_n, DType::F32, "class_sites field")?;
     check_buf(mark, bhw, DType::F32, "class_sites mark")?;
-    if (bhw * l.nc).max(sites_n).max(fields_n) > u32::MAX as usize {
-        return Err(GpuError::Limit("class_sites: level too large".into()));
-    }
+    limit_error_if!(
+        (bhw * l.nc).max(sites_n).max(fields_n) > u32::MAX as usize,
+        "class_sites: level too large".into()
+    );
     if l.b == 0 {
         return Ok(());
     }
@@ -124,9 +123,7 @@ pub fn scatter_sites(
     if n == 0 {
         return Ok(());
     }
-    if dst_n.max(n) > u32::MAX as usize {
-        return Err(GpuError::Limit("scatter_sites: map too large".into()));
-    }
+    limit_error_if!(dst_n.max(n) > u32::MAX as usize, "scatter_sites: map too large".into());
     let k = ctx.kernel(&SCATTER, Spec::new().f16(dtype == DType::F16))?;
     ctx.dispatch(
         &k,
@@ -163,12 +160,14 @@ fn decode_header(
     out: &wgpu::Buffer,
 ) -> Result<(usize, usize, usize)> {
     check_dtype(ctx, dtype, op)?;
-    if n_levels == 0 || n_levels > 32 || rm == 0 {
-        return Err(shape_err(format!("{op}: 1 to 32 levels and reg_max > 0")));
-    }
-    if stats_mask > (DETECT_STATS_MOMENTS | DETECT_STATS_ENTROPY) {
-        return Err(shape_err(format!("{op}: invalid stats_mask {stats_mask}")));
-    }
+    shape_error_if!(
+        n_levels == 0 || n_levels > 32 || rm == 0,
+        format!("{op}: 1 to 32 levels and reg_max > 0")
+    );
+    shape_error_if!(
+        stats_mask > (DETECT_STATS_MOMENTS | DETECT_STATS_ENTROPY),
+        format!("{op}: invalid stats_mask {stats_mask}")
+    );
     let rec_words = detect_record_words(stats_mask);
     let box_ch = prod(&[4, rm])?;
     let words = rec_words
@@ -225,16 +224,15 @@ pub fn decode_sites_with_stats(
     let (box_ch, words, total) =
         decode_header(ctx, "decode_sites", (levels.len(), slots, b, rm, stats_mask), dtype, out)?;
     for l in levels {
-        if l.cap == 0 || l.w == 0 {
-            return Err(shape_err("decode_sites: empty level"));
-        }
+        shape_error_if!(l.cap == 0 || l.w == 0, "decode_sites: empty level");
         check_buf(l.raw, prod(&[b, box_ch, l.cap])?, dtype, "decode_sites logits")?;
         check_buf(l.sites, prod(&[b, l.cap + 1])?, DType::F32, "decode_sites sites")?;
         check_buf(l.recs, prod(&[b, 2 * l.cap])?, DType::F32, "decode_sites records")?;
     }
-    if total.max(prod(&[b, box_ch, slots])?) > u32::MAX as usize {
-        return Err(GpuError::Limit("decode_sites: output too large".into()));
-    }
+    limit_error_if!(
+        total.max(prod(&[b, box_ch, slots])?) > u32::MAX as usize,
+        "decode_sites: output too large".into()
+    );
     if b == 0 {
         return Ok(());
     }
@@ -308,12 +306,11 @@ pub fn decode_sites_with_iou_stats(
     out: &wgpu::Buffer,
 ) -> Result<()> {
     let op = "decode_sites_with_iou";
-    if ctx.caps().max_storage_buffers < 6 {
-        return Err(GpuError::Limit(format!("{op} requires at least 6 storage buffers")));
-    }
-    if !iou_alpha.is_finite() || !(0.0..1.0).contains(&iou_alpha) {
-        return Err(shape_err(format!("{op}: iou_alpha must be in [0, 1), got {iou_alpha}")));
-    }
+    limit_error_if!(ctx.caps().max_storage_buffers < 6, format!("{op} requires at least 6 storage buffers"));
+    shape_error_if!(
+        !iou_alpha.is_finite() || !(0.0..1.0).contains(&iou_alpha),
+        format!("{op}: iou_alpha must be in [0, 1), got {iou_alpha}")
+    );
     let slots = levels
         .iter()
         .try_fold(0usize, |acc, l| acc.checked_add(l.cap))
@@ -322,9 +319,10 @@ pub fn decode_sites_with_iou_stats(
         decode_header(ctx, op, (levels.len(), slots, b, rm, stats_mask), dtype, out)?;
     let mut max_idx = total.max(words).max(rm);
     for l in levels {
-        if l.cap == 0 || l.w == 0 || l.hw == 0 || l.nc == 0 || !l.hw.is_multiple_of(l.w) {
-            return Err(shape_err(format!("{op}: invalid or empty level")));
-        }
+        shape_error_if!(
+            l.cap == 0 || l.w == 0 || l.hw == 0 || l.nc == 0 || !l.hw.is_multiple_of(l.w),
+            format!("{op}: invalid or empty level")
+        );
         let cap1 = l.cap.checked_add(1).ok_or_else(|| GpuError::Limit(format!("{op}: cap overflows")))?;
         let (sites_n, recs_n, raw_n, iou_n, cls_n) = (
             prod(&[b, cap1])?,
@@ -344,9 +342,7 @@ pub fn decode_sites_with_iou_stats(
             .ok_or_else(|| GpuError::Limit(format!("{op}: anchor index overflows")))?;
         max_idx = max_idx.max(sites_n).max(recs_n).max(raw_n).max(cls_n).max(l.hw).max(l.nc).max(last_anchor);
     }
-    if max_idx > u32::MAX as usize {
-        return Err(GpuError::Limit(format!("{op}: level or output too large")));
-    }
+    limit_error_if!(max_idx > u32::MAX as usize, format!("{op}: level or output too large"));
     if b == 0 {
         return Ok(());
     }

@@ -546,9 +546,7 @@ pub(super) fn vec4_x_prelude(f16: bool) -> String {
 
 pub(super) fn check_grid_2d(ctx: &GpuContext, gx: usize, gy: usize, op: &str) -> Result<[u32; 3]> {
     let lim = ctx.caps().max_workgroups_per_dim as usize;
-    if gx > lim || gy > lim {
-        return Err(GpuError::Limit(format!("{op}: grid ({gx}, {gy}) exceeds workgroup limit {lim}")));
-    }
+    limit_error_if!(gx > lim || gy > lim, format!("{op}: grid ({gx}, {gy}) exceeds workgroup limit {lim}"));
     Ok([gx as u32, gy as u32, 1])
 }
 
@@ -558,12 +556,10 @@ pub(super) fn validate_common(
     op: &'static str,
 ) -> Result<(FlashAttnConfig, usize, usize)> {
     check_dtype(ctx, cfg.dtype, op)?;
-    if cfg.head_dim == 0 || cfg.head_dim > GEN_MAX_HD {
-        return Err(GpuError::Limit(format!(
-            "{op}: head_dim {} outside supported 1..={GEN_MAX_HD}",
-            cfg.head_dim
-        )));
-    }
+    limit_error_if!(
+        cfg.head_dim == 0 || cfg.head_dim > GEN_MAX_HD,
+        format!("{op}: head_dim {} outside supported 1..={GEN_MAX_HD}", cfg.head_dim)
+    );
     if !cfg.scale.is_finite() {
         return Err(GpuError::Shape(format!("{op}: scale must be finite (got {})", cfg.scale)));
     }

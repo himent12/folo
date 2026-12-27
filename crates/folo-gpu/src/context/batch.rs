@@ -363,9 +363,7 @@ impl GpuContext {
             return Ok([groups as u32, 1, 1]);
         }
         let y = groups.div_ceil(max);
-        if y > max {
-            return Err(GpuError::Limit(format!("{threads} threads do not fit one dispatch")));
-        }
+        limit_error_if!(y > max, format!("{threads} threads do not fit one dispatch"));
         Ok([max as u32, y as u32, 1])
     }
 }

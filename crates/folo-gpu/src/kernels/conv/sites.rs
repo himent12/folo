@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use super::{Conv2dDesc, ConvInput, split};
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result, shape_err};
+use crate::error::{GpuError, Result};
 use crate::kernels::gemm::{BatchStrides, check_dtype};
 use crate::kernels::{check_buf, coop, prod};
 
@@ -97,9 +97,10 @@ pub fn conv2d_sites(
     y: &wgpu::Buffer,
 ) -> Result<()> {
     check_dtype(ctx, d.dtype, "conv2d_sites")?;
-    if d.groups != 1 || d.n > 65535 {
-        return Err(shape_err("conv2d_sites: grouped convs and batches over 65535 images are not supported"));
-    }
+    shape_error_if!(
+        d.groups != 1 || d.n > 65535,
+        "conv2d_sites: grouped convs and batches over 65535 images are not supported"
+    );
     let (oh, ow) = d.check_operands((x, at.offset, at.n_stride), weight, bias, d.dtype)?;
     check_buf(sites, prod(&[d.n, cap + 1])?, DType::F32, "conv2d_sites sites")?;
     let out_elems = prod(&[d.n, d.c_out, cap])?;

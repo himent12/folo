@@ -13,6 +13,23 @@
 //! # Ok::<(), folo_gpu::GpuError>(())
 //! ```
 
+// Keep diagnostics lazy: format a message only if a validation check fails.
+macro_rules! shape_error_if {
+    ($condition:expr, $message:expr $(,)?) => {
+        if $condition {
+            return Err($crate::error::shape_err($message));
+        }
+    };
+}
+
+macro_rules! limit_error_if {
+    ($condition:expr, $message:expr $(,)?) => {
+        if $condition {
+            return Err($crate::GpuError::Limit($message));
+        }
+    };
+}
+
 pub mod backend;
 pub mod context;
 pub mod detect;

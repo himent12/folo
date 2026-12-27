@@ -290,12 +290,10 @@ impl GpuContext {
             .checked_mul(4)
             .ok_or_else(|| GpuError::Limit("cached_anchors: anchor table byte overflow".into()))?
             .max(wgpu::COPY_BUFFER_ALIGNMENT);
-        if bytes > self.inner.caps.max_buffer_size {
-            return Err(GpuError::Limit(format!(
-                "cached_anchors: {}",
-                self.limit_diagnostic(bytes, AllocationKind::Buffer)
-            )));
-        }
+        limit_error_if!(
+            bytes > self.inner.caps.max_buffer_size,
+            format!("cached_anchors: {}", self.limit_diagnostic(bytes, AllocationKind::Buffer))
+        );
         let mut hasher = Fx::default();
         hasher.write_usize(points.len());
         for (p, s) in points.iter().zip(strides) {
@@ -384,9 +382,10 @@ impl GpuContext {
         mapped: bool,
     ) -> Result<wgpu::Buffer> {
         self.check_lost()?;
-        if size > self.inner.caps.max_buffer_size {
-            return Err(GpuError::Limit(self.limit_diagnostic(size, alloc_kind(usage))));
-        }
+        limit_error_if!(
+            size > self.inner.caps.max_buffer_size,
+            self.limit_diagnostic(size, alloc_kind(usage))
+        );
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _guard = lock_unpoison(&self.inner.oom_alloc_lock);

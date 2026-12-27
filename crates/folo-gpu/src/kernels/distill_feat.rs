@@ -478,9 +478,7 @@ static VFM_COMBINE: KernelDef = KernelDef::generated("vfm_combine", &[R, RW, RW]
 static VFM_BWD: KernelDef = KernelDef::generated("vfm_bwd", &[R, R, R, R, R, RW], gen_vfm_bwd);
 
 fn check_u32_span(elems: usize, op: &'static str) -> Result<()> {
-    if elems > u32::MAX as usize {
-        return Err(GpuError::Limit(format!("{op}: tensor span {elems} exceeds u32")));
-    }
+    limit_error_if!(elems > u32::MAX as usize, format!("{op}: tensor span {elems} exceeds u32"));
     Ok(())
 }
 

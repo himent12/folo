@@ -13,7 +13,7 @@
 
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result, shape_err};
+use crate::error::Result;
 use crate::kernels::gemm::check_dtype;
 use crate::kernels::{check_buf, check_storage_slots, emit_binds, prod, scalar_io};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
@@ -31,9 +31,7 @@ pub(super) static WS_REPCONV_FOLD_BWD: KernelDef =
     KernelDef::generated("ws_repconv_fold_bwd", &[R, RW, RW, RW, RW], gen_bwd);
 
 fn check_u32_span(elems: usize, op: &'static str) -> Result<()> {
-    if elems > u32::MAX as usize {
-        return Err(GpuError::Limit(format!("{op}: tensor span {elems} exceeds u32")));
-    }
+    limit_error_if!(elems > u32::MAX as usize, format!("{op}: tensor span {elems} exceeds u32"));
     Ok(())
 }
 
@@ -139,9 +137,10 @@ pub fn ws_repconv_fold_fwd(
     const OP: &str = "ws_repconv_fold_fwd";
     check_storage_slots(ctx, 6, OP)?;
     check_dtype(ctx, dtype, OP)?;
-    if gamma_id.is_some() && co != ci {
-        return Err(shape_err(format!("{OP}: gamma_id requires co == ci (got co={co}, ci={ci})")));
-    }
+    shape_error_if!(
+        gamma_id.is_some() && co != ci,
+        format!("{OP}: gamma_id requires co == ci (got co={co}, ci={ci})")
+    );
     let pairs = prod(&[co, ci])?;
     let elems_3x3 = prod(&[pairs, 9])?;
     let elems_3 = prod(&[pairs, 3])?;
@@ -184,9 +183,10 @@ pub fn ws_repconv_fold_bwd(
     const OP: &str = "ws_repconv_fold_bwd";
     check_storage_slots(ctx, 5, OP)?;
     check_dtype(ctx, dtype, OP)?;
-    if dgamma_id.is_some() && co != ci {
-        return Err(shape_err(format!("{OP}: dgamma_id requires co == ci (got co={co}, ci={ci})")));
-    }
+    shape_error_if!(
+        dgamma_id.is_some() && co != ci,
+        format!("{OP}: dgamma_id requires co == ci (got co={co}, ci={ci})")
+    );
     let pairs = prod(&[co, ci])?;
     let elems_3x3 = prod(&[pairs, 9])?;
     let elems_3 = prod(&[pairs, 3])?;
@@ -215,6 +215,7 @@ pub fn ws_repconv_fold_bwd(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GpuError;
     use crate::pipeline::portable_wgsl;
     use crate::tests::{ctx, read_pod, upload_pod};
     use folo_core::rng::Rng;

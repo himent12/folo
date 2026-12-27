@@ -16,7 +16,7 @@ use super::{
 };
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result};
+use crate::error::Result;
 use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -296,12 +296,12 @@ fn validate_cfg(ctx: &GpuContext, cfg: PeakSuppressConfig, op: &'static str) -> 
     let hw = prod(&[cfg.h, cfg.w])?;
     let total = prod(&[cfg.b, cfg.c, hw])?;
     let gate_n = prod(&[cfg.b, hw])?;
-    if cfg.h.max(cfg.w) > (i32::MAX as usize - 32)
-        || hw >= u32::MAX as usize
-        || total.max(gate_n).max(cfg.c) > u32::MAX as usize
-    {
-        return Err(GpuError::Limit(format!("{op}: tensor too large for 32-bit indexing")));
-    }
+    limit_error_if!(
+        cfg.h.max(cfg.w) > (i32::MAX as usize - 32)
+            || hw >= u32::MAX as usize
+            || total.max(gate_n).max(cfg.c) > u32::MAX as usize,
+        format!("{op}: tensor too large for 32-bit indexing")
+    );
     Ok((total, gate_n))
 }
 
@@ -336,9 +336,7 @@ pub fn peak_suppress_forward(
     }
     let (tiles_x, tiles_y) = (cfg.w.div_ceil(16), cfg.h.div_ceil(16));
     let total_tiles = prod(&[cfg.b, cfg.c, tiles_y, tiles_x])?;
-    if total_tiles > u32::MAX as usize {
-        return Err(GpuError::Limit(format!("{OP}: tile count exceeds u32")));
-    }
+    limit_error_if!(total_tiles > u32::MAX as usize, format!("{OP}: tile count exceeds u32"));
     let k = ctx.kernel(&PEAK_SUPPRESS_FWD, ps_spec(cfg, None))?;
     let p = tile_params(total_tiles, cfg, tiles_x, tiles_y)?;
     ctx.dispatch(&k, &[cls, alpha, gate, out], &p, ctx.grid_1d(total_tiles as u64, 1)?)
@@ -396,9 +394,7 @@ pub fn peak_suppress_backward(
     let (tiles_x, tiles_y) = (cfg.w.div_ceil(16), cfg.h.div_ceil(16));
     let tiles_per_c = prod(&[cfg.b, tiles_y, tiles_x])?;
     let total_tiles = prod(&[cfg.c, tiles_per_c])?;
-    if total_tiles > u32::MAX as usize {
-        return Err(GpuError::Limit(format!("{OP}: tile count exceeds u32")));
-    }
+    limit_error_if!(total_tiles > u32::MAX as usize, format!("{OP}: tile count exceeds u32"));
     let base_spec = ps_spec(cfg, Some(grad_dtype));
     let sg = use_subgroups(ctx);
 
@@ -464,6 +460,7 @@ mod tests {
     use folo_core::rng::Rng;
 
     use super::*;
+    use crate::GpuError;
     use crate::tests::{assert_close, read_pod, sg_guard, upload_pod};
 
     fn f32_cfg(b: usize, c: usize, h: usize, w: usize) -> PeakSuppressConfig {
