@@ -624,10 +624,14 @@ pub(super) fn dispatch_bwd_dq_coop(
     cfg: FlashAttnConfig,
 ) -> Result<()> {
     let br = pick_outer(ctx, cfg, cfg.n_q, false);
-    let spec = flash_base_spec(cfg, false)
-        .u32("HD", cfg.head_dim as u32)
-        .u32("OUTER", br)
-        .bool("DOUBLE_BUF", pick_dq_double_buf(ctx, cfg, br));
+    let spec = flash_base_spec(
+        Spec::new()
+            .u32("HD", cfg.head_dim as u32)
+            .u32("OUTER", br)
+            .bool("DOUBLE_BUF", pick_dq_double_buf(ctx, cfg, br)),
+        cfg,
+        false,
+    );
     dispatch_flash_bwd(ctx, &FLASH_BWD_DQ_COOP, spec, bwd_in, &[dq], cfg, None, cfg.n_q.div_ceil(br as usize))
 }
 
@@ -639,9 +643,7 @@ pub(super) fn dispatch_bwd_dkv_coop(
     cfg: FlashAttnConfig,
 ) -> Result<()> {
     let bc = pick_outer(ctx, cfg, cfg.n_kv, true);
-    let spec = flash_base_spec(cfg, false)
-        .u32("HD", cfg.head_dim as u32)
-        .u32("OUTER", bc)
+    let spec = flash_base_spec(Spec::new().u32("HD", cfg.head_dim as u32).u32("OUTER", bc), cfg, false)
         .bool("NEED_DK", dk.is_some())
         .bool("NEED_DV", dv.is_some());
     let d = ctx.dummy();

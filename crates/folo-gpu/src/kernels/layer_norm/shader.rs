@@ -32,6 +32,7 @@ fn param_read_preludes(s: &Spec, vec: bool, specs: &[(&str, &str, &str)]) -> Str
     specs.iter().map(|&(ty, ld, key)| param_read_prelude(ty, ld, vec, f16 && s.get_bool(key))).collect()
 }
 
+/// Subgroup sum and maximum reductions for numerically scaled normalization.
 pub(in crate::kernels) const REDUCE_EXTRA_SG: &str = "\
 fn reduce_sum_max(lid: u32, sgid: u32, lane: u32, s: f32, mx: f32) -> vec2<f32> {\n\
     let rs = subgroupAdd(s); let rm = subgroupMax(mx); let sg = min(sgid, 7u);\n\
@@ -47,6 +48,7 @@ fn reduce_sum3(lid: u32, sgid: u32, lane: u32, a: f32, b: f32, c: f32) -> vec3<f
     for (var m = 4u; m > 0u; m >>= 1u) { va += subgroupShuffleXor(va, m); vb += subgroupShuffleXor(vb, m); vc += subgroupShuffleXor(vc, m); }\n\
     return vec3<f32>(va, vb, vc);\n}\n";
 
+/// Workgroup reductions for adapters without subgroups.
 pub(in crate::kernels) const REDUCE_EXTRA_PORTABLE: &str = "\
 fn reduce_sum_max(lid: u32, sgid: u32, lane: u32, s: f32, mx: f32) -> vec2<f32> {\n\
     sh_a[lid] = s; sh_b[lid] = mx; workgroupBarrier();\n\
@@ -57,6 +59,7 @@ fn reduce_sum3(lid: u32, sgid: u32, lane: u32, a: f32, b: f32, c: f32) -> vec3<f
     for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { sh_a[lid] += sh_a[lid + step]; sh_b[lid] += sh_b[lid + step]; sh_c[lid] += sh_c[lid + step]; } workgroupBarrier(); }\n\
     let res = vec3<f32>(sh_a[0], sh_b[0], sh_c[0]); workgroupBarrier(); return res;\n}\n";
 
+/// Lane-wise reductions and arithmetic for the vectorized row kernels.
 pub(in crate::kernels) const LANE_HELPERS: &str = "\
 fn lane_amax(v: vec4<f32>) -> f32 { let a = abs(v); if (VEC) { return max(max(a.x, a.y), max(a.z, a.w)); } return a.x; }\n\
 fn is_finite1(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) < 0x7f800000u; }\n\
@@ -137,6 +140,7 @@ pub(super) fn gen_col_reduce_32x8(spec: &Spec, two_out: bool, adaln: bool) -> St
     )
 }
 
+/// Emit the shared row-normalization declarations and reduction helpers.
 pub(in crate::kernels) fn row_norm_common(
     s: &Spec,
     rms_false: bool,

@@ -134,6 +134,7 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     split::SPLIT_DEFS[8],
 ];
 
+/// Optional channel weights, bias and sample-dependent FiLM transforms.
 #[derive(Clone, Copy)]
 pub(super) struct GnAffine<'a> {
     pub w: Option<(&'a wgpu::Buffer, DType)>,
@@ -142,6 +143,7 @@ pub(super) struct GnAffine<'a> {
     pub fb: Option<FilmBuf<'a>>,
 }
 
+/// Group sizes, vectorization and activation choices for one normalization dispatch.
 #[derive(Clone, Copy)]
 pub(super) struct GnGeom {
     pub ng: usize,
@@ -184,30 +186,31 @@ impl GnGeom {
 }
 
 impl<'a> GnAffine<'a> {
+    /// Return whether either sample-dependent transform is present.
     pub(super) fn has_film(&self) -> bool {
         self.fs.is_some() || self.fb.is_some()
     }
 
+    /// Supply the channel weight and bias bindings, substituting dummy buffers when absent.
     pub(super) fn wb_bufs(&self, ctx: &'a GpuContext) -> (&'a wgpu::Buffer, &'a wgpu::Buffer) {
         (self.w.map_or(ctx.dummy(), |(b, _)| b), self.b.map_or(ctx.dummy(), |(b, _)| b))
     }
 
+    /// Supply the FiLM scale and shift bindings, substituting dummy buffers when absent.
     pub(super) fn film_bufs(&self, ctx: &'a GpuContext) -> (&'a wgpu::Buffer, &'a wgpu::Buffer) {
         (self.fs.map_or(ctx.dummy(), |f| f.buf), self.fb.map_or(ctx.dummy(), |f| f.buf))
     }
 
-    pub(super) fn spec_f16(&self, spec: Spec, include_b: bool, include_film: bool) -> Spec {
-        spec_opt_flags(
-            spec,
-            &[
-                ("W_F16", self.w.is_some_and(|(_, dt)| dt == DType::F16)),
-                ("B_F16", include_b && self.b.is_some_and(|(_, dt)| dt == DType::F16)),
-                ("FS_F16", include_film && self.fs.is_some_and(|f| f.dtype == DType::F16)),
-                ("FB_F16", include_film && self.fb.is_some_and(|f| f.dtype == DType::F16)),
-            ],
-        )
+    fn dtype_flags(&self) -> [(&'static str, bool); 4] {
+        [
+            ("W_F16", self.w.is_some_and(|(_, dt)| dt == DType::F16)),
+            ("B_F16", self.b.is_some_and(|(_, dt)| dt == DType::F16)),
+            ("FS_F16", self.fs.is_some_and(|f| f.dtype == DType::F16)),
+            ("FB_F16", self.fb.is_some_and(|f| f.dtype == DType::F16)),
+        ]
     }
 
+    /// Build a forward key, omitting cache selection for split kernels.
     pub(super) fn fwd_spec(&self, g: &GnGeom, cache: Option<bool>, sg: bool) -> Spec {
         let has_film = self.has_film();
         let mut spec = Spec::new()
@@ -222,29 +225,32 @@ impl<'a> GnAffine<'a> {
         if has_film || g.act != GroupNormAct::None {
             spec = spec.u32("ACT", g.act.code());
         }
+        // Warm-up lists preserve the field order of each kernel, including optional types.
+        let [w, b, fs, fb] = self.dtype_flags();
+        spec = spec_opt_flags(spec, &[w, b]);
         if has_film {
             spec = spec.bool("HAS_FS", self.fs.is_some()).bool("HAS_FB", self.fb.is_some());
+            spec = spec_opt_flags(spec, &[fs, fb]);
         }
-        self.spec_f16(spec, true, has_film)
+        spec
     }
 
-    pub(super) fn append_bwd_dx_tail(&self, mut spec: Spec, act: GroupNormAct) -> Spec {
+    /// Append the input-gradient flags in the order recorded by the warm-up cache.
+    pub(super) fn append_bwd_dx_tail(&self, spec: Spec, act: GroupNormAct) -> Spec {
+        let [w, b, fs, fb] = self.dtype_flags();
+        let mut spec = spec_opt_flags(spec, &[w]);
         let has_film = self.has_film();
-        if has_film {
-            spec = spec
-                .u32("ACT", act.code())
-                .bool("HAS_B", self.b.is_some())
-                .bool("HAS_FS", self.fs.is_some())
-                .bool("HAS_FB", self.fb.is_some());
-            return self.spec_f16(spec, true, true);
-        }
-        if act != GroupNormAct::None {
+        if has_film || act != GroupNormAct::None {
             spec = spec.u32("ACT", act.code()).bool("HAS_B", self.b.is_some());
-            return self.spec_f16(spec, true, false);
+            if has_film {
+                spec = spec.bool("HAS_FS", self.fs.is_some()).bool("HAS_FB", self.fb.is_some());
+            }
+            spec = spec_opt_flags(spec, &[b, fs, fb]);
         }
-        self.spec_f16(spec, false, false)
+        spec
     }
 
+    /// Append FiLM offsets and strides to the parameter block.
     pub(super) fn push_film(&self, p: Params) -> Result<Params> {
         push_uz(
             p,
@@ -543,7 +549,7 @@ pub fn group_norm_film_act_backward(
         check_u32_span(part_len, op)?;
         check_u32_span(prod(&[splits, chunk])?, op)?;
         let part = ctx.alloc(DType::F32.bytes(part_len))?;
-        let nc_spec = aff.spec_f16(
+        let nc_spec = spec_opt_flags(
             Spec::new()
                 .u32("ACT", act.code())
                 .u32("MASK", mask)
@@ -554,8 +560,7 @@ pub fn group_norm_film_act_backward(
                 .bool("VEC4", dwb_vec4)
                 .f16(half)
                 .subgroups(sg),
-            true,
-            true,
+            &aff.dtype_flags(),
         );
         let k_nc = ctx.kernel(&GN_FILM_BWD_NC, nc_spec)?;
         let p_nc = aff.push_film(push_uz(Params::new(), &[n, c, hw_u, cpg, num_groups, splits, chunk])?)?;
@@ -631,10 +636,10 @@ pub fn group_norm_film_act_backward(
     let with_act = act != GroupNormAct::None;
     let mut base_spec = Spec::new().bool("VEC4", dwb_vec4).f16(half).subgroups(sg);
     if with_act {
-        base_spec = aff.spec_f16(
+        let [w, b, ..] = aff.dtype_flags();
+        base_spec = spec_opt_flags(
             base_spec.u32("ACT", act.code()).bool("HAS_W", weight.is_some()).bool("HAS_B", bias.is_some()),
-            true,
-            false,
+            &[w, b],
         );
     }
     let (outs, def, spec) = match (dweight, dbias) {

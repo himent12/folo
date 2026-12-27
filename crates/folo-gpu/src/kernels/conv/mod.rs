@@ -210,6 +210,7 @@ impl Conv2dDesc {
     }
 }
 
+/// Check that the convolution input buffer covers the requested strided view.
 pub(crate) fn check_strided_input(
     (op, input_label): (&str, &str),
     x: &wgpu::Buffer,

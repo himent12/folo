@@ -200,6 +200,7 @@ pub(crate) fn try_stride1_maxpool(
     Ok(false)
 }
 
+/// Emit the compute entry point for a two-dimensional pooling tile.
 pub(crate) fn wgsl_tile_main(wx: u32, wy: u32) -> String {
     format!(
         "@compute @workgroup_size({wx}, {wy}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\

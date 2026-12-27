@@ -421,6 +421,7 @@ pub(crate) fn push_dims(mut p: Params, at: usize, v: &[usize], fill: usize) -> R
     Ok(p)
 }
 
+/// Pack the dimensions and each view's strides into one parameter block.
 pub(crate) fn push_dims_all(mut p: Params, dims: &[usize], strides: &[&[usize]]) -> Result<Params> {
     p = push_dims(p, 4, dims, 1)?;
     for (i, st) in strides.iter().enumerate() {
@@ -711,6 +712,7 @@ fn scatter_add_impl(
     ctx.dispatch(&k, &[src, idx.buf, out], &p, ctx.grid_1d(n as u64, 256)?)
 }
 
+/// Validate the storage required by a strided element format.
 pub(crate) fn check_buf_elems(buf: &wgpu::Buffer, elems: usize, elem: Elem, what: &str) -> Result<()> {
     let need = elem.buffer_bytes(elems)?;
     if buf.size() < need {

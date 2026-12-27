@@ -497,13 +497,11 @@ fn cwd_level_setup(
     check_bufs(&[(student, total, s_dtype), (teacher, total, t_dtype)], op)?;
     let vec4 = hw.is_multiple_of(4);
     let units = if vec4 { hw / 4 } else { hw };
-    let spec = spec_f16_flags(
-        Spec::new()
+    let spec =
+        spec_f16_flags(Spec::new(), &[("S_F16", s_dtype == DType::F16), ("T_F16", t_dtype == DType::F16)])
             .bool("VEC4", vec4)
             .u32("CACHE_N", select_cwd_cache_n(units))
-            .subgroups(use_subgroups(ctx)),
-        &[("S_F16", s_dtype == DType::F16), ("T_F16", t_dtype == DType::F16)],
-    );
+            .subgroups(use_subgroups(ctx));
     Ok((rows, units, total, spec))
 }
 
@@ -534,13 +532,14 @@ fn vfm_setup(
     let plane_units = if vec4 { hw / 4 } else { hw };
     let total_units = prod(&[b, plane_units])?;
     let mut spec = spec_f16_flags(
-        Spec::new().bool("VEC4", vec4),
+        Spec::new(),
         &[
             ("P_F16", dtypes[0] == DType::F16),
             ("T_F16", dtypes[1] == DType::F16),
             ("M_F16", dtypes[2] == DType::F16),
         ],
-    );
+    )
+    .bool("VEC4", vec4);
     if let Some(sub) = sg {
         spec = spec.subgroups(sub);
     }

@@ -727,6 +727,7 @@ pub(crate) fn run_split_sum_pair(
     Ok(())
 }
 
+/// Reject compile-time non-finite bitcasts in generated portable shaders.
 #[cfg(test)]
 #[track_caller]
 pub(crate) fn assert_no_const_nonfinite(wgsl: &str, tag: &str) {
@@ -735,6 +736,7 @@ pub(crate) fn assert_no_const_nonfinite(wgsl: &str, tag: &str) {
     }
 }
 
+/// Check finite elementwise agreement and report the failing index.
 #[cfg(test)]
 #[track_caller]
 pub(crate) fn assert_close_slice(got: &[f32], want: &[f32], tol: f32, tag: &str) {

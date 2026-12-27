@@ -398,9 +398,11 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
     s
 }
 
+/// Run the cooperative-matrix attention forward pass.
 pub(super) fn dispatch_fwd_coop(ctx: &GpuContext, bufs: FwdBufs<'_>, cfg: FlashAttnConfig) -> Result<()> {
     let (br, bc) = pick_tile(ctx, cfg);
-    let spec = flash_base_spec(cfg, false).u32("HD", cfg.head_dim as u32).u32("BR", br).u32("BC", bc);
+    let spec =
+        flash_base_spec(Spec::new().u32("HD", cfg.head_dim as u32).u32("BR", br).u32("BC", bc), cfg, false);
     dispatch_flash_fwd(
         ctx,
         [&FLASH_FWD_COOP, &FLASH_FWD_COOP_LSE],

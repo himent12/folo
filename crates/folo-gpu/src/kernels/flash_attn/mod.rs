@@ -33,15 +33,22 @@ use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{KernelDef, Params, Spec};
 use std::fmt::Write as _;
 
+/// Padding in the cooperative attention shared-memory layout.
 pub(super) const COOP_PAD: u32 = 8;
+/// Padded row stride of the score tile, in f32 elements.
 pub(super) const COOP_STRIDE_S: u32 = 36; // 32 + 4 f32s (144 B): 16-B aligned for coopStoreT, bank-conflict-free swizzle.
+/// Per-subgroup storage for a padded 16-row score tile.
 pub(super) const COOP_SS_ELEMS_PER_SG: u32 = 16 * COOP_STRIDE_S; // 576 f32s
+/// Pairwise sum of four shared dot-product partials in the required addition order.
 pub(super) const SH_DOT4: &str = "(sh_dot[db] + sh_dot[db + 1u]) + (sh_dot[db + 2u] + sh_dot[db + 3u])";
 
+/// Forward input and output bindings, including optional saved log-sum-exp values.
 pub(super) type FwdBufs<'a> =
     (&'a wgpu::Buffer, &'a wgpu::Buffer, &'a wgpu::Buffer, &'a wgpu::Buffer, Option<&'a wgpu::Buffer>);
+/// Backward read bindings in shader order.
 pub(super) type BwdIn<'a> = [&'a wgpu::Buffer; 6];
 
+/// Describe the read-only bindings used by the backward attention kernels.
 pub(super) fn bwd_reads(ty: &'static str) -> [(&'static str, &'static str); 6] {
     [("Q", ty), ("K", ty), ("V", ty), ("DO", ty), ("LSE", "f32"), ("D", "f32")]
 }
@@ -94,6 +101,7 @@ pub(super) fn emit_coop_matmul_t(
     );
 }
 
+/// Stage saved row statistics for the backward pass.
 pub(super) fn emit_load_ls_ds(count: u32) -> String {
     format!(
         "    if (tid < {count}u) {{\n\
@@ -103,6 +111,7 @@ pub(super) fn emit_load_ls_ds(count: u32) -> String {
     )
 }
 
+/// Emit the bounded component loop used by the general attention kernels.
 pub(super) fn emit_gen_u_loop(s: &mut String, ind: &str, max_u: u32, body: &str) {
     let _ = writeln!(s, "{ind}for (var u = 0u; u < {max_u}u; u += 1u) {{ let d = tid + u * 64u; {body} }}");
 }
@@ -112,6 +121,7 @@ fn clamp_hd(spec: &Spec) -> u32 {
     if (16..=128).contains(&hd) && hd.is_multiple_of(16) { hd } else { 64 }
 }
 
+/// Restrict the requested outer block to a supported tile size.
 pub(super) fn clamp_outer_blk(spec: &Spec, key: &str) -> u32 {
     match spec.get_u32(key, 16) {
         16 | 32 | 64 => spec.get_u32(key, 16),
@@ -119,6 +129,7 @@ pub(super) fn clamp_outer_blk(spec: &Spec, key: &str) -> u32 {
     }
 }
 
+/// Check precision, device features and the shared-memory budget for cooperative attention.
 pub(super) fn coop_eligible(ctx: &GpuContext, cfg: FlashAttnConfig, min_smem: u32) -> bool {
     ctx.tensor_cores()
         && cfg.dtype == DType::F16
@@ -128,6 +139,7 @@ pub(super) fn coop_eligible(ctx: &GpuContext, cfg: FlashAttnConfig, min_smem: u3
         && min_smem <= ctx.caps().max_workgroup_storage
 }
 
+/// Select a cooperative outer tile within the workgroup storage limit.
 pub(super) fn pick_coop_outer(
     ctx: &GpuContext,
     cfg: FlashAttnConfig,
@@ -216,16 +228,18 @@ pub(super) fn emit_coop_header(
     );
 }
 
-pub(super) fn flash_base_spec(cfg: FlashAttnConfig, with_x_f16: bool) -> Spec {
-    let s = Spec::new().bool("CAUSAL", cfg.causal).bool("OUT_BNHD", cfg.out_bnhd);
-    if with_x_f16 {
+/// Append layout flags after the tile fields to match persisted warm-up keys.
+pub(super) fn flash_base_spec(tile: Spec, cfg: FlashAttnConfig, with_x_f16: bool) -> Spec {
+    let spec = if with_x_f16 {
         let x_f16 = cfg.dtype == DType::F16;
-        s.bool("X_F16", x_f16).f16(x_f16)
+        tile.bool("X_F16", x_f16).f16(x_f16)
     } else {
-        s.f16(true).coop(true).subgroups(true)
-    }
+        tile.f16(true).coop(true).subgroups(true)
+    };
+    spec.bool("CAUSAL", cfg.causal).bool("OUT_BNHD", cfg.out_bnhd)
 }
 
+/// Compute the row offset for the requested attention output layout.
 pub(super) fn bnhd_off(out_bnhd: bool, row: &str, stride: &str) -> String {
     if out_bnhd {
         format!("((bi * n_q + {row}) * heads + hi) * {stride}")
@@ -348,6 +362,7 @@ pub(super) fn dispatch_flash(
     ctx.dispatch(&kern, bufs, &p, grid)
 }
 
+/// Choose the kernel variant according to whether the caller saves log-sum-exp values.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_flash_fwd(
     ctx: &GpuContext,
@@ -365,6 +380,7 @@ pub(super) fn dispatch_flash_fwd(
     }
 }
 
+/// Bind inputs and requested gradient outputs in the order expected by the backward kernel.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_flash_bwd(
     ctx: &GpuContext,
@@ -536,6 +552,7 @@ pub(super) fn scalar_x_prelude(f16: bool) -> String {
     scalar_io("XE", "XL", Some("XOUT"), f16)
 }
 
+/// Emit vector load and store conversions for attention inputs.
 pub(super) fn vec4_x_prelude(f16: bool) -> String {
     typed_io("XV", "XVL", Some("XVOUT"), f16, true)
 }
@@ -637,7 +654,7 @@ pub fn flash_attn_forward(
 mod tests {
     use super::*;
     use crate::kernels::assert_close_slice;
-    use crate::tests::{Rng, read_pod, sg_guard, upload_pod};
+    use crate::tests::{read_pod, sg_guard, upload_pod};
 
     fn test_cfg(
         b: usize,
@@ -666,15 +683,21 @@ mod tests {
     fn portable_no_subgroup_scalar_matches_subgroup_path() {
         let Some(ctx) = crate::tests::ctx() else { return };
         // Cover separate_kv (hd=48, REGS=3), shared KVs (hd=96, REGS=6), and BR=32 (n=136 > 128, hd=64).
-        let mut rng = Rng::new(1);
         for &(n, hd, causal, out_bnhd) in
             &[(36usize, 48usize, false, true), (25, 96, true, false), (136, 64, true, true)]
         {
             let (b, heads) = (1usize, 2usize);
             let (q_elems, lse_elems) = (b * heads * n * hd, b * heads * n);
-            let mut mk =
-                || upload_pod(&ctx, &(0..q_elems).map(|_| rng.uniform(-0.7, 0.7)).collect::<Vec<_>>());
-            let (qb, kb, vb, gob) = (mk(), mk(), mk(), mk());
+            // Restart each buffer's original input stream for every shape.
+            let [qb, kb, vb, gob] = [1u32, 2, 3, 4].map(|mut x| {
+                let values: Vec<f32> = (0..q_elems)
+                    .map(|_| {
+                        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ((x >> 9) as f32 / (1u32 << 23) as f32) * 1.4 - 0.7
+                    })
+                    .collect();
+                upload_pod(&ctx, &values)
+            });
             let cfg = test_cfg(b, heads, n, n, hd, causal, out_bnhd);
             let run = |portable| {
                 let _g = sg_guard(portable);

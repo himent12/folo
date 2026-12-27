@@ -546,28 +546,32 @@ fn optimizer_step_cautious_many(
     let j_max = MANY.min((ctx.caps().max_storage_buffers as usize).saturating_sub(1) / (2 + ns)).max(1);
     let active = ctx.alloc(DType::F32.bytes(live.len()))?;
     ctx.clear(active.raw(), (live.len() * 4) as u64);
+    let mut bufs = Vec::with_capacity((2 + ns) * j_max + 1);
     for (ci, chunk) in live.chunks(j_max).enumerate() {
         let j = chunk.len();
         let mut ns_arr = [0usize; MANY];
-        chunk.iter().enumerate().for_each(|(i, it)| ns_arr[i] = it.n);
-        let wgs_u64: u64 = chunk.iter().map(|it| (it.n as u64).div_ceil(256)).sum();
+        let mut wgs_u64 = 0u64;
+        bufs.clear();
+        for (i, it) in chunk.iter().enumerate() {
+            ns_arr[i] = it.n;
+            wgs_u64 += (it.n as u64).div_ceil(256);
+            bufs.extend([it.p, it.g].into_iter().chain(it.s0));
+        }
+        bufs.push(active.raw());
         let wgs_u32 = u32::try_from(wgs_u64).map_err(|_| GpuError::Limit("too many elements".into()))?;
         let base = push_f(Params::new().u(wgs_u32), &[lr, mu, wd]).uz(ci * j_max)?.f(f32::NAN);
         let (p, wgs) = many_params_wg(base, &ns_arr[..j], 256)?;
         let grid = ctx.grid_1d(wgs * 256, 256)?;
-        let mut bufs: Vec<_> = chunk.iter().flat_map(|it| [it.p, it.g].into_iter().chain(it.s0)).collect();
-        bufs.push(active.raw());
-        let sp_cnt = Spec::new()
+        let common = Spec::new()
             .u32("J", j as u32)
             .u32("NS", ns as u32)
             .bool("DECOUPLED", decoupled)
-            .bool("FLAG", flag)
-            .bool("NESTEROV", nesterov);
-        let (k_cnt, k_app) = (
-            ctx.kernel(many_def(7 + ns as u32, j), sp_cnt.clone())?,
-            ctx.kernel(many_def(9 + ns as u32, j), sp_cnt.bool("CAUTIOUS_WD", cautious_wd))?,
-        );
+            .bool("FLAG", flag);
+        let count = common.clone().bool("NESTEROV", nesterov);
+        let k_cnt = ctx.kernel(many_def(7 + ns as u32, j), count)?;
         ctx.dispatch(&k_cnt, &bufs, &p, grid)?;
+        let apply = common.bool("CAUTIOUS_WD", cautious_wd).bool("NESTEROV", nesterov);
+        let k_app = ctx.kernel(many_def(9 + ns as u32, j), apply)?;
         ctx.dispatch(&k_app, &bufs, &p, grid)?;
     }
     Ok(())

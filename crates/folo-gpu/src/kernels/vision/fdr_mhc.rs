@@ -45,6 +45,7 @@ pub enum SitesBaseMode {
     Sites = 2,
 }
 
+/// Check the four-sided regression layout and derive the input and output sizes.
 pub(super) fn fdr_summary_dims(
     [b, reg_max, h, w]: [usize; 4],
     op: &str,
@@ -125,6 +126,7 @@ pub(super) fn emit_fdr_summary_body(
     )
 }
 
+/// Pack the pixel count, spatial size and regression bin count for FDR kernels.
 pub(super) fn fdr_summary_params(pixels: usize, hw: usize, reg_max: usize) -> Result<Params> {
     Ok(push_uz(Params::new(), &[pixels, hw, reg_max])?
         .f(1.0 / (reg_max - 1) as f32)
@@ -384,11 +386,10 @@ pub fn fdr_summary(
     check_u32_span(in_elems.max(out_elems), OP)?;
 
     let spec = spec_f16_flags(
-        Spec::new()
-            .bool("IN_PACKED_HALF", in_packed)
-            .u32("R", if reg_max <= MAX_REG_MAX { reg_max as u32 } else { 0 }),
+        Spec::new().bool("IN_PACKED_HALF", in_packed),
         &[("IN_F16", in_dtype == DType::F16 && !in_packed), ("OUT_F16", out_dtype == DType::F16)],
-    );
+    )
+    .u32("R", if reg_max <= MAX_REG_MAX { reg_max as u32 } else { 0 });
     let k = ctx.kernel(&FDR_SUMMARY, spec)?;
     let p = fdr_summary_params(pixels, hw, reg_max)?;
     ctx.dispatch(&k, &[box_logits, out], &p, ctx.grid_1d(pixels as u64, 256)?)
@@ -490,8 +491,11 @@ mod tests {
             [(false, false, false), (false, true, false), (false, true, true), (true, false, false)]
         {
             for r in [0u32, 16] {
-                let sp = Spec::new().bool("IN_PACKED_HALF", in_packed).u32("R", r);
-                portable_wgsl(&FDR_SUMMARY, spec_f16_flags(sp, &[("IN_F16", in_f16), ("OUT_F16", out_f16)]));
+                let sp = Spec::new().bool("IN_PACKED_HALF", in_packed);
+                portable_wgsl(
+                    &FDR_SUMMARY,
+                    spec_f16_flags(sp, &[("IN_F16", in_f16), ("OUT_F16", out_f16)]).u32("R", r),
+                );
             }
         }
         for (packed, f16) in [(false, false), (false, true), (true, false)] {

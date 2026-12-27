@@ -270,10 +270,12 @@ fn gen_fwd_gen(spec: &Spec, save_lse: bool) -> String {
     s
 }
 
+/// Run the tiled scalar attention forward pass.
 pub(super) fn dispatch_fwd_scalar(ctx: &GpuContext, bufs: FwdBufs<'_>, cfg: FlashAttnConfig) -> Result<()> {
     let (sg, regs) = (use_subgroups(ctx), pick_regs(cfg.head_dim));
     let (br, bc) = (if cfg.n_q <= 128 { 16u32 } else { 32 }, if sg && regs <= 4 { 32u32 } else { 16 });
-    let spec = flash_base_spec(cfg, true).u32("REGS", regs).u32("BR", br).u32("BC", bc).subgroups(sg);
+    let spec =
+        flash_base_spec(Spec::new().u32("REGS", regs).u32("BR", br).u32("BC", bc), cfg, true).subgroups(sg);
     dispatch_flash_fwd(
         ctx,
         [&FLASH_FWD_SCALAR, &FLASH_FWD_SCALAR_LSE],
@@ -285,11 +287,12 @@ pub(super) fn dispatch_fwd_scalar(ctx: &GpuContext, bufs: FwdBufs<'_>, cfg: Flas
     )
 }
 
+/// Run the general attention kernel for dimensions outside the scalar tile set.
 pub(super) fn dispatch_fwd_gen(ctx: &GpuContext, bufs: FwdBufs<'_>, cfg: FlashAttnConfig) -> Result<()> {
     dispatch_flash_fwd(
         ctx,
         [&FLASH_FWD_GEN, &FLASH_FWD_GEN_LSE],
-        flash_base_spec(cfg, true),
+        flash_base_spec(Spec::new(), cfg, true),
         bufs,
         cfg,
         Some(cfg.head_dim),

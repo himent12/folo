@@ -62,6 +62,7 @@ pub fn conv2d(
     Ok((oh, ow))
 }
 
+/// Encode the partial convolutions and their reduction into the same command stream.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_conv_split(
     ctx: &GpuContext,
@@ -161,6 +162,7 @@ fn dispatch_stride2_dx(
     Ok(true)
 }
 
+/// Encode one phase of the stride-two convolution input gradient.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_conv_backward_input_phase(
     ctx: &GpuContext,

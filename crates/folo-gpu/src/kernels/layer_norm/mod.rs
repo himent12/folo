@@ -75,6 +75,7 @@ pub(super) fn check_eps(eps: f32, op: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// Construct the shared specialization for row normalization.
 pub(super) fn row_norm_spec(
     ctx: &GpuContext,
     rms: Option<bool>,

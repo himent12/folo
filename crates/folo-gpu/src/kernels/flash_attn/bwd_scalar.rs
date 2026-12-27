@@ -438,7 +438,8 @@ pub(super) fn dispatch_bwd_dq_scalar(
 ) -> Result<()> {
     let (sg, regs) = (use_subgroups(ctx), pick_regs(cfg.head_dim));
     let (br, bc) = (if sg && cfg.n_q > 128 { 32u32 } else { 16 }, if sg && regs <= 4 { 32u32 } else { 16 });
-    let spec = flash_base_spec(cfg, true).u32("REGS", regs).u32("BR", br).u32("BC", bc).subgroups(sg);
+    let spec =
+        flash_base_spec(Spec::new().u32("REGS", regs).u32("BR", br).u32("BC", bc), cfg, true).subgroups(sg);
     dispatch_flash_bwd(
         ctx,
         &FLASH_BWD_DQ_SCALAR,
@@ -465,10 +466,7 @@ pub(super) fn dispatch_bwd_dkv_scalar(
     } else {
         16
     };
-    let spec = flash_base_spec(cfg, true)
-        .u32("REGS", regs)
-        .u32("BR", br)
-        .u32("BC", bq)
+    let spec = flash_base_spec(Spec::new().u32("REGS", regs).u32("BR", br).u32("BC", bq), cfg, true)
         .bool("NEED_DK", dk.is_some())
         .bool("NEED_DV", dv.is_some())
         .subgroups(sg);
@@ -494,7 +492,7 @@ pub(super) fn dispatch_bwd_dq_gen(
     dispatch_flash_bwd(
         ctx,
         &FLASH_BWD_DQ_GEN,
-        flash_base_spec(cfg, true),
+        flash_base_spec(Spec::new(), cfg, true),
         bwd_in,
         &[dq],
         cfg,
@@ -510,7 +508,8 @@ pub(super) fn dispatch_bwd_dkv_gen(
     dv: Option<&wgpu::Buffer>,
     cfg: FlashAttnConfig,
 ) -> Result<()> {
-    let spec = flash_base_spec(cfg, true).bool("NEED_DK", dk.is_some()).bool("NEED_DV", dv.is_some());
+    let spec =
+        flash_base_spec(Spec::new(), cfg, true).bool("NEED_DK", dk.is_some()).bool("NEED_DV", dv.is_some());
     let d = ctx.dummy();
     dispatch_flash_bwd(
         ctx,

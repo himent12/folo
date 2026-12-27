@@ -109,17 +109,20 @@ fn qkv_base_spec(
     w_k: Option<&wgpu::Buffer>,
     t: u32,
     sg: bool,
+    grads: Option<&QkvGradIn<'_>>,
 ) -> Spec {
     let (x_f16, wq_f16, wk_f16, t_f16) = qkv_f16_flags(cfg, rope);
-    spec_f16_flags(
-        Spec::new()
-            .u32("GRP", t)
-            .bool("HAS_QK_NORM", cfg.qk_norm)
-            .bool("HAS_WQ", cfg.qk_norm && w_q.is_some())
-            .bool("HAS_WK", cfg.qk_norm && w_k.is_some()),
-        &[("X_F16", x_f16), ("WQ_F16", wq_f16), ("WK_F16", wk_f16), ("T_F16", t_f16)],
-    )
-    .subgroups(sg)
+    let mut spec = Spec::new()
+        .u32("GRP", t)
+        .bool("HAS_QK_NORM", cfg.qk_norm)
+        .bool("HAS_WQ", cfg.qk_norm && w_q.is_some())
+        .bool("HAS_WK", cfg.qk_norm && w_k.is_some());
+    if let Some(g) = grads {
+        spec =
+            spec.bool("HAS_DQ", g.dq.is_some()).bool("HAS_DK", g.dk.is_some()).bool("HAS_DV", g.dv.is_some());
+    }
+    spec_f16_flags(spec, &[("X_F16", x_f16), ("WQ_F16", wq_f16), ("WK_F16", wk_f16), ("T_F16", t_f16)])
+        .subgroups(sg)
 }
 
 fn check_qkv_weights(
@@ -205,7 +208,7 @@ pub fn qkv_qk_norm_rope2d_fwd(
 
     let t = pick_t(cfg.head_dim);
     let sg = cfg.qk_norm && t <= 32 && use_subgroups(ctx);
-    let k = ctx.kernel(def, qkv_base_spec(cfg, rope, w_q, w_k, t, sg))?;
+    let k = ctx.kernel(def, qkv_base_spec(cfg, rope, w_q, w_k, t, sg, None))?;
     let dummy = ctx.dummy();
     let p = push_uz(Params::new(), &[total_items, cfg.n, cfg.heads, cfg.head_dim])?
         .f(cfg.eps_q)
@@ -272,10 +275,7 @@ pub fn qkv_qk_norm_rope2d_bwd(
         let t = pick_t(cfg.head_dim);
         let sg =
             cfg.qk_norm && (grads_in.dq.is_some() || grads_in.dk.is_some()) && t <= 32 && use_subgroups(ctx);
-        let spec = qkv_base_spec(cfg, rope, w_q, w_k, t, sg)
-            .bool("HAS_DQ", grads_in.dq.is_some())
-            .bool("HAS_DK", grads_in.dk.is_some())
-            .bool("HAS_DV", grads_in.dv.is_some());
+        let spec = qkv_base_spec(cfg, rope, w_q, w_k, t, sg, Some(&grads_in));
         let k = ctx.kernel(def, spec)?;
         let p = Params::new().uz(total_items)?.uz(cfg.n)?.uz(cfg.heads)?.uz(cfg.head_dim)?.uz(grid_w)?;
         dispatch_with_rope(

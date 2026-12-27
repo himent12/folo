@@ -106,6 +106,7 @@ fn alloc_split_part(
     Ok((ctx.alloc(DType::F32.bytes(part_elems))?, [splits as u32, ng as u32, 1]))
 }
 
+/// Compute statistics in parallel chunks before normalizing each group.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_fwd_split(
     ctx: &GpuContext,

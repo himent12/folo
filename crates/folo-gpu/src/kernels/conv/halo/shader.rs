@@ -84,6 +84,7 @@ let right = vec4<f32>(b.yw, c.yw);
     }
 }
 
+/// Generate the strip convolution kernel for this tile, residual and activation.
 pub(super) fn strip_shader(shape: Strip, res: bool, silu: bool) -> String {
     let Strip { rows, cols, channels, lanes, stride, rgb } = shape;
     let (vectors, step) = (cols / 4, channels / lanes);

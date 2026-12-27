@@ -10,6 +10,7 @@ use super::{MANY, STRIDE};
 use crate::kernels::{WGSL_MAIN_1D, wgsl_tree256_sum};
 use crate::pipeline::{Access, KernelDef, Source, Spec};
 
+/// Emit Muon storage bindings beginning at the supplied binding number.
 pub(super) fn mbinds_at(start: usize, bs: &[(&str, bool, &str)]) -> String {
     let mut s = String::new();
     for (i, &(n, rw, t)) in bs.iter().enumerate() {
@@ -19,10 +20,12 @@ pub(super) fn mbinds_at(start: usize, bs: &[(&str, bool, &str)]) -> String {
     s
 }
 
+/// Reserve binding zero for parameters and emit the remaining bindings.
 pub(super) fn mbinds(bs: &[(&str, bool, &str)]) -> String {
     mbinds_at(1, bs)
 }
 
+/// Repeat one binding layout for every matrix in the dispatch.
 pub(super) fn emit_many_binds(
     s: &mut String,
     j: usize,
@@ -113,8 +116,10 @@ fn gen_gather(spec: &Spec) -> String {
     s
 }
 
+/// Scalar update shared by depthwise Muon kernels.
 pub(super) const DW_U: &str = "fn dw_u(g: f32, m: f32, omu: f32, mu: f32) -> f32 { var u = m; if (NESTEROV) { u = (g * omu) * 1.0 + m * mu; } return u; }\n";
 
+/// Emit the polar update for a depthwise filter row.
 pub(super) fn emit_dw_row_polar(s: &mut String, t: usize, row_expr: &str, eps: &str) {
     let _ = write!(
         s,
@@ -122,6 +127,7 @@ pub(super) fn emit_dw_row_polar(s: &mut String, t: usize, row_expr: &str, eps: &
     );
 }
 
+/// Build the per-matrix update kernel with any additional read binding.
 pub(super) fn emit_apply(j: usize, extra_bind: Option<(&str, &str)>, body: &str, step_expr: &str) -> String {
     let mut s = String::new();
     let mut tail = vec![("X", false, "f32")];

@@ -187,9 +187,10 @@ pub fn fdr_summary_bwd(
     check_u32_span(in_elems.max(out_elems), OP)?;
 
     let spec = spec_f16_flags(
-        Spec::new().u32("R", if reg_max <= MAX_REG_MAX { reg_max as u32 } else { 0 }),
+        Spec::new(),
         &[("IN_F16", box_dtype == DType::F16), ("GRAD_F16", grad_dtype == DType::F16)],
-    );
+    )
+    .u32("R", if reg_max <= MAX_REG_MAX { reg_max as u32 } else { 0 });
     let k = ctx.kernel(&FDR_SUMMARY_BWD, spec)?;
     let p = fdr_summary_params(pixels, hw, reg_max)?;
     ctx.dispatch(&k, &[box_logits, grad_out, d_box], &p, ctx.grid_1d(pixels as u64, 256)?)
@@ -420,10 +421,10 @@ pub fn fdr_film_silu_bwd(
     let sg = use_subgroups(ctx);
     let d = ctx.dummy();
     let dispatch_reduce = |part_raw: &wgpu::Buffer, n_tiles: usize| -> Result<()> {
-        let spec = spec_f16_flags(
-            Spec::new().bool("NEED_DG", need_dg).bool("NEED_DB", need_db).subgroups(sg),
-            &[("G_F16", g_f16), ("B_F16", b_f16)],
-        );
+        let spec = spec_f16_flags(Spec::new(), &[("G_F16", g_f16), ("B_F16", b_f16)])
+            .bool("NEED_DG", need_dg)
+            .bool("NEED_DB", need_db)
+            .subgroups(sg);
         let k = ctx.kernel(&FDR_FILM_SILU_BWD_REDUCE, spec)?;
         let p = push_uz(Params::new(), &[c, n_tiles])?;
         ctx.dispatch(
@@ -446,9 +447,11 @@ pub fn fdr_film_silu_bwd(
     let plane_u = if vec4 { hw / 4 } else { hw };
     let total_u = prod(&[b, c, plane_u])?;
     let base_part_spec = spec_f16_flags(
-        Spec::new().bool("VEC4", vec4).bool("NEED_DH", need_dh).bool("NEED_PARAM", need_param),
+        Spec::new().bool("VEC4", vec4),
         &[("H_F16", h_f16), ("DY_F16", dy_f16), ("G_F16", g_f16), ("B_F16", b_f16)],
-    );
+    )
+    .bool("NEED_DH", need_dh)
+    .bool("NEED_PARAM", need_param);
 
     if !need_param {
         let k = ctx.kernel(&FDR_FILM_SILU_BWD_DX_PART, base_part_spec)?;
@@ -504,7 +507,7 @@ mod tests {
         for (in_f16, grad_f16) in [(false, false), (true, false), (false, true), (true, true)] {
             for &r in &[0u32, 4, 16, 24, 32] {
                 let s =
-                    spec_f16_flags(Spec::new().u32("R", r), &[("IN_F16", in_f16), ("GRAD_F16", grad_f16)]);
+                    spec_f16_flags(Spec::new(), &[("IN_F16", in_f16), ("GRAD_F16", grad_f16)]).u32("R", r);
                 let src = portable_wgsl(&FDR_SUMMARY_BWD, s);
                 assert!(!src.contains("workgroupBarrier"), "unexpected barrier:\n{src}");
                 assert_eq!(src.contains("enable f16"), in_f16 || grad_f16);
@@ -524,13 +527,12 @@ mod tests {
                     &[(true, false, false), (true, true, false), (true, true, true), (false, true, false)]
                 {
                     let sb = spec_f16_flags(
-                        Spec::new()
-                            .bool("VEC4", vec4)
-                            .bool("NEED_DH", need_dh)
-                            .bool("NEED_PARAM", need_param)
-                            .subgroups(sg),
+                        Spec::new().bool("VEC4", vec4),
                         &[("H_F16", h_f16), ("DY_F16", h_f16), ("G_F16", g_f16), ("B_F16", b_f16)],
-                    );
+                    )
+                    .bool("NEED_DH", need_dh)
+                    .bool("NEED_PARAM", need_param)
+                    .subgroups(sg);
                     let bwd = render(&FDR_FILM_SILU_BWD_DX_PART, &sb);
                     assert_eq!(bwd.contains("subgroup"), sg, "subgroup mismatch in dx_part:\n{bwd}");
                     assert_eq!(bwd.contains("workgroupBarrier"), need_param);
@@ -543,10 +545,10 @@ mod tests {
             (true, false, false, false, false),
             (false, true, true, false, true),
         ] {
-            let sr = spec_f16_flags(
-                Spec::new().bool("NEED_DG", need_dg).bool("NEED_DB", need_db).subgroups(sg),
-                &[("G_F16", g_f16), ("B_F16", b_f16)],
-            );
+            let sr = spec_f16_flags(Spec::new(), &[("G_F16", g_f16), ("B_F16", b_f16)])
+                .bool("NEED_DG", need_dg)
+                .bool("NEED_DB", need_db)
+                .subgroups(sg);
             let red = render(&FDR_FILM_SILU_BWD_REDUCE, &sr);
             assert_eq!(red.contains("subgroup"), sg, "subgroup mismatch in reduce:\n{red}");
             assert_eq!(red.contains("enable f16"), g_f16 || b_f16);

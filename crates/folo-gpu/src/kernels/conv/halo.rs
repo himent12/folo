@@ -235,6 +235,7 @@ pub(super) mod tests {
     use crate::kernels::gemm::pick_config_conv;
     use crate::tests::{Rng, conv_desc, draw, f16_dtypes, private_gpu, sq, trace_names, upload_tensor};
 
+    /// Compare a seeded halo convolution case against the detector reference.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_halo_case(
         ctx: &GpuContext,
