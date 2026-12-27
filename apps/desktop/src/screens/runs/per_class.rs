@@ -313,28 +313,41 @@ mod tests {
             }
             cx.notify();
         });
-        let (viewport_h, max_off, el_count) = h.read(|t| {
-            let h = f32::from(t.per_class_scroll.bounds().size.height);
-            let m = f32::from(t.per_class_scroll.max_offset().height);
-            (h, m, t.per_class_scroll.bounds())
+        let (viewport_h, max_off, top_children) = h.read(|t| {
+            (
+                f32::from(t.per_class_scroll.bounds().size.height),
+                f32::from(t.per_class_scroll.max_offset().height),
+                t.per_class_scroll.children_count(),
+            )
         });
-        let _ = el_count;
         assert!(viewport_h > 0.0, "per_class_scroll should be laid out");
+        assert!(
+            top_children > 0 && top_children < 40,
+            "expected off-screen rows to be culled at top, mounted {top_children} children for 80 classes"
+        );
         let expected_max = (80.0 * ROW - viewport_h).max(0.0);
         assert!(
             (max_off - expected_max).abs() <= 1.0,
             "virtualised scroll height mismatch: max_off={max_off} expected={expected_max} (viewport_h={viewport_h})"
         );
 
-        // Scroll to the bottom and ensure offset clamps cleanly without changing total height.
+        // Scroll to the bottom and ensure offset clamps cleanly, height is unchanged, and rows stay culled.
         h.drive_settle(|this, _w, cx| {
             this.per_class_scroll.set_offset(folo_ui::point(px(0.), px(-expected_max)));
             cx.notify();
         });
-        let (scrolled_y, after_max) = h.read(|t| {
-            (f32::from(-t.per_class_scroll.offset().y), f32::from(t.per_class_scroll.max_offset().height))
+        let (scrolled_y, after_max, bottom_children) = h.read(|t| {
+            (
+                f32::from(-t.per_class_scroll.offset().y),
+                f32::from(t.per_class_scroll.max_offset().height),
+                t.per_class_scroll.children_count(),
+            )
         });
         assert!((scrolled_y - expected_max).abs() <= 1.0, "scrolled_y={scrolled_y} expected={expected_max}");
         assert!((after_max - expected_max).abs() <= 1.0, "after_max={after_max} expected={expected_max}");
+        assert!(
+            bottom_children > 0 && bottom_children < 40,
+            "expected off-screen rows to stay culled at bottom, mounted {bottom_children} children for 80 classes"
+        );
     }
 }

@@ -573,6 +573,9 @@ impl VirtualList {
         let mut children = Vec::new();
         let mut next = 0usize;
         for range in ranges.iter() {
+            if range.is_empty() {
+                continue;
+            }
             let end = range.end.min(total);
             if end <= next {
                 continue;

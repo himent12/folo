@@ -68,11 +68,10 @@ pub(super) fn cm_column_slots(
     let cum_x0_r = cum_x0.round();
     let (w, ml) = ((width_px * sf).max(0.0), MISSED_ML * sf);
     let mut slots = Vec::with_capacity(columns);
-    let push_slot = |slots: &mut Vec<ColSlotGeo>, loc_x: f32, uw: f32| {
-        let cum_x = cum_x0 + loc_x;
-        let loc_r = cum_x.round() - cum_x0_r;
+    let push_slot = |slots: &mut Vec<ColSlotGeo>, cum_x: f32, uw: f32, edge_lo: f32, edge_hi: f32| {
+        let loc_r = edge_lo - cum_x0_r;
         let final_x = x0 + loc_r;
-        let final_w = (cum_x + uw).round() - cum_x.round();
+        let final_w = (edge_hi - edge_lo).max(0.0);
         slots.push(ColSlotGeo { cum_x, unrounded_w: uw, loc_x_px: px(loc_r / sf), final_x, final_w });
     };
     match missed_w {
@@ -80,17 +79,25 @@ pub(super) fn cm_column_slots(
             let mw_p = (f32::from(mw) * sf).max(0.0);
             let k = (columns - 1).max(1);
             let step = (w - ml - mw_p).max(0.0) / k as f32;
+            let mut prev_edge = cum_x0_r;
             for j in 0..columns - 1 {
-                push_slot(&mut slots, j as f32 * step, step);
+                let next_edge = (cum_x0 + (j + 1) as f32 * step).round();
+                push_slot(&mut slots, cum_x0 + j as f32 * step, step, prev_edge, next_edge);
+                prev_edge = next_edge;
             }
-            push_slot(&mut slots, (w - mw_p).max(0.0), mw_p);
+            let last_cum = cum_x0 + (w - mw_p).max(0.0);
+            push_slot(&mut slots, last_cum, mw_p, last_cum.round(), (last_cum + mw_p).round());
         }
         None => {
             let step = (w - ml).max(0.0) / columns as f32;
-            for j in 0..columns {
-                let loc_x = j as f32 * step + if j + 1 == columns { ml } else { 0.0 };
-                push_slot(&mut slots, loc_x, step);
+            let mut prev_edge = cum_x0_r;
+            for j in 0..columns - 1 {
+                let next_edge = (cum_x0 + (j + 1) as f32 * step).round();
+                push_slot(&mut slots, cum_x0 + j as f32 * step, step, prev_edge, next_edge);
+                prev_edge = next_edge;
             }
+            let last_cum = cum_x0 + (columns - 1) as f32 * step + ml;
+            push_slot(&mut slots, last_cum, step, last_cum.round(), (last_cum + step).round());
         }
     }
     slots
@@ -326,6 +333,7 @@ mod tests {
                 (100.0, 408.0, 5, Some(px(80.0))),
                 (100.0, 406.0, 6, None),
                 (101.0, 503.0, 7, Some(px(64.0))),
+                (420.0, 514.0, 9, None),
             ] {
                 let s = cm_column_slots(left, width, cols, missed, sf);
                 for j in 0..cols.saturating_sub(2) {
