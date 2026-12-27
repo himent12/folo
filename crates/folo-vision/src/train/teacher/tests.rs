@@ -79,7 +79,7 @@ fn teacher_supports_cross_kd_and_cross_forward_grad_flow() {
     let err = load_cpu(&v1_t_cfg, &student_det).err().unwrap().to_string();
     assert!(err.contains("requires a FOLO v2 teacher"), "{err}");
 
-    // FOLO v1 student (both standard and compact_box=true) supports CrossKD from a FOLO v2 teacher.
+    // FOLO v1 student (compact_box=true) supports adapted CrossKD from a FOLO v2 teacher.
     let mut compact_mc = folo_nn::io::ModelConfig::new("n", 3).unwrap();
     compact_mc.compact_box = true;
     let v1_compact = FoloModel::with_rng(compact_mc, &mut rng).unwrap();

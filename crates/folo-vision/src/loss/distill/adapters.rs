@@ -1,5 +1,5 @@
 //! Training-only `1×1` linear projection adapters ([`DistillAdapters`]) for CWD neck feature
-//! distillation and cross-scale FOLO v2 CrossKD (`docs/MODEL.md` §8.9).
+//! distillation, CrossKD (`folo2-*` teacher with `folo-*` or `folo2-*` student), and VFM P5/P4 KD (`docs/MODEL.md` §8.9).
 //!
 //! All adapter tensors live under the `distill_adapter.*` namespace ([`folo_nn::io::Namespace::DistillAdapter`]),
 //! so checkpoints persist adapter weights and optimizer state bit-exactly for `--resume` while
