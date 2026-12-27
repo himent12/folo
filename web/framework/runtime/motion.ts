@@ -7,8 +7,8 @@ export interface TransitionConfig { delay?: number; duration?: number; easing?: 
 export type TransitionFn<P = unknown> = (node: Element, params: P, options: { direction: 'in' | 'out' | 'both' }) => TransitionConfig;
 
 export const linear: EasingFunction = (t) => t;
-export const cubicOut: EasingFunction = (t) => { const f = t - 1; return f * f * f + 1; };
-export const cubicInOut: EasingFunction = (t) => (t < 0.5 ? 4 * t * t * t : 0.5 * (2 * t - 2) ** 3 + 1);
+export const cubicOut: EasingFunction = (t) => (t - 1) ** 3 + 1;
+export const cubicInOut: EasingFunction = (t) => (t < 0.5 ? 4 * t ** 3 : 0.5 * (2 * t - 2) ** 3 + 1);
 const splitUnit = (value: number | string): [number, string] => {
   const m = typeof value === 'string' && value.match(/^\s*(-?[\d.]+)([^\s]*)\s*$/);
   return m ? [parseFloat(m[1]!), m[2] || 'px'] : [value as number, 'px'];
@@ -23,9 +23,8 @@ export function fade(node: Element, { delay = 0, duration = 400, easing = linear
 }
 /** Slides from an offset while fading (port of svelte/transition `fly`). */
 export function fly(node: Element, { delay = 0, duration = 400, easing = cubicOut, x = 0, y = 0, opacity = 0 }: FlyParams = {}): TransitionConfig {
-  const style = getComputedStyle(node), targetOpacity = +style.opacity;
-  const transform = style.transform === 'none' ? '' : style.transform, od = targetOpacity * (1 - opacity);
-  const [xv, xu] = splitUnit(x), [yv, yu] = splitUnit(y);
+  const style = getComputedStyle(node), targetOpacity = +style.opacity, transform = style.transform === 'none' ? '' : style.transform;
+  const od = targetOpacity * (1 - opacity), [xv, xu] = splitUnit(x), [yv, yu] = splitUnit(y);
   return { delay, duration, easing, css: (t, u) => `\n\t\t\ttransform: ${transform} translate(${(1 - t) * xv}${xu}, ${(1 - t) * yv}${yu});\n\t\t\topacity: ${targetOpacity - od * u}` };
 }
 
@@ -54,12 +53,10 @@ function collect(value: unknown, out: Node[], inRun = false): void {
 
 /** Internal: holds `value`'s top nodes in the DOM until all outro transitions in `list` finish. */
 export function leaveBranch(list: BranchTransitions, value: unknown): boolean {
-  if (list === null || list.length === 0) return false;
-  const outs = list.filter((m) => m.out);
-  if (outs.length === 0) return false;
-  const nodes: Node[] = [];
-  collect(value, nodes);
-  if (nodes.length === 0) return false;
+  const outs = list?.filter((m) => m.out) ?? [];
+  if (!outs.length) return false;
+  const nodes: Node[] = []; collect(value, nodes);
+  if (!nodes.length) return false;
   let remaining = outs.length, started = false, finished = false, cancelled = false;
   const dones: (() => void)[] = [], aborts: (() => void)[] = [];
   const start = () => {
@@ -80,16 +77,13 @@ const noop = () => {};
 function toKeyframe(css: string): Keyframe {
   const keyframe: Keyframe = {};
   for (const part of css.split(';')) {
-    const colon = part.indexOf(':');
-    if (colon <= 0) continue;
-    const property = part.slice(0, colon).trim();
-    if (property) keyframe[property.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())] = part.slice(colon + 1).trim();
+    const colon = part.indexOf(':'), prop = colon > 0 ? part.slice(0, colon).trim() : '';
+    if (prop) keyframe[prop.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())] = part.slice(colon + 1).trim();
   }
   return keyframe;
 }
 
 function animate(el: Element, options: TransitionConfig, counterpart: Animation | undefined, t2: number, onFinish: () => void, shouldAbort?: () => boolean): Animation {
-  const isIntro = t2 === 1;
   let aborted = false;
   counterpart?.deactivate();
   if (!options.duration && !options.delay) { onFinish(); return { abort: noop, deactivate: noop, t: () => t2 }; }
@@ -99,19 +93,15 @@ function animate(el: Element, options: TransitionConfig, counterpart: Animation 
     if (aborted || shouldAbort?.()) { aborted = true; return; }
     if (typeof el.animate !== 'function') { getT = () => t2; tick?.(t2, 1 - t2); finish(); return; }
     const first: Keyframe[] = [];
-    if (isIntro && counterpart === undefined) { tick?.(0, 1); if (css) { const k = toKeyframe(css(0, 1)); first.push(k, k); } }
+    if (t2 === 1 && counterpart === undefined) { tick?.(0, 1); if (css) { const k = toKeyframe(css(0, 1)); first.push(k, k); } }
     animation = el.animate(first, { duration: delay, fill: 'forwards' });
     animation.finished?.catch(noop);
     animation.onfinish = () => {
       if (aborted) return;
       animation!.cancel();
-      const t1 = counterpart?.t() ?? 1 - t2;
-      counterpart?.abort();
+      const t1 = counterpart?.t() ?? 1 - t2; counterpart?.abort();
       const delta = t2 - t1, duration = (options.duration ?? 0) * Math.abs(delta), frames: Keyframe[] = [];
-      if (duration > 0 && css) {
-        const n = Math.ceil(duration / (1000 / 60));
-        for (let i = 0; i <= n; i++) { const t = t1 + delta * easing(i / n); frames.push(toKeyframe(css(t, 1 - t))); }
-      }
+      if (duration > 0 && css) for (let i = 0, n = Math.ceil(duration / (1000 / 60)); i <= n; i++) { const t = t1 + delta * easing(i / n); frames.push(toKeyframe(css(t, 1 - t))); }
       if (duration > 0) getT = () => t1 + delta * easing((animation!.currentTime as number) / duration);
       animation = el.animate(frames, { duration, fill: 'forwards' });
       animation.finished?.catch(noop);
@@ -128,9 +118,8 @@ function animate(el: Element, options: TransitionConfig, counterpart: Animation 
 const IN = 1, OUT = 2;
 /** Internal: `transition:fn` (3), `in:fn` (1), or `out:fn` (2) on `el`. */
 export function transition<P>(el: Element, fn: TransitionFn<P>, params: (() => P) | undefined, flags: number): void {
-  const direction = flags === (IN | OUT) ? 'both' : flags & IN ? 'in' : 'out';
+  const direction = flags === (IN | OUT) ? 'both' : flags & IN ? 'in' : 'out', html = el as HTMLElement, inert = html.inert;
   let options: TransitionConfig | undefined, introAnim: Animation | undefined, outroAnim: Animation | undefined;
-  const html = el as HTMLElement, inert = html.inert;
   const getOptions = () => (options ??= untrack(() => fn(el, (params?.() ?? {}) as P, { direction })));
   const manager: Manager = {};
   if (flags & OUT) {
@@ -165,11 +154,6 @@ function schedule(): void {
   scheduledWithRaf = typeof requestAnimationFrame === 'function';
   scheduled = scheduledWithRaf ? requestAnimationFrame(runTasks) : setTimeout(runTasks, 16);
 }
-function cancelScheduled(): void {
-  if (scheduled === null || (scheduledWithRaf && typeof cancelAnimationFrame !== 'function')) return;
-  const id = scheduled; scheduled = null;
-  if (scheduledWithRaf) cancelAnimationFrame(id as number); else clearTimeout(id);
-}
 function runTasks(): void {
   scheduled = null; running = true;
   let error: unknown, hasError = false;
@@ -186,61 +170,51 @@ function loop(c: (now: number) => boolean): TaskHandle {
   let task: Task;
   const promise = new Promise<void>((f) => tasks.add((task = { c, f })));
   schedule();
-  return { promise, abort() { if (tasks.delete(task) && tasks.size === 0) cancelScheduled(); } };
+  return { promise, abort() {
+    if (!tasks.delete(task) || tasks.size !== 0 || scheduled === null || (scheduledWithRaf && typeof cancelAnimationFrame !== 'function')) return;
+    const id = scheduled; scheduled = null;
+    if (scheduledWithRaf) cancelAnimationFrame(id as number); else clearTimeout(id);
+  } };
 }
 
+const isDate = (v: unknown): v is Date => Object.prototype.toString.call(v) === '[object Date]';
 function interpolator<T>(a: T, b: T): (t: number) => T {
   // eslint-disable-next-line no-self-compare
   if (a === b || a !== a) return () => a;
   const type = typeof a;
   if (type !== typeof b || Array.isArray(a) !== Array.isArray(b)) throw new Error('Cannot interpolate values of different type');
-  if (Array.isArray(a)) {
-    const arr = (b as unknown[]).map((bi, i) => interpolator((a as unknown[])[i], bi));
-    return ((t: number) => arr.map((fn) => fn(t))) as (t: number) => T;
-  }
+  if (Array.isArray(a)) { const fns = (b as unknown[]).map((bi, i) => interpolator((a as unknown[])[i], bi)); return ((t: number) => fns.map((fn) => fn(t))) as (t: number) => T; }
   if (type === 'object') {
     if (!a || !b) throw new Error('Object cannot be null');
-    if (Object.prototype.toString.call(a) === '[object Date]' && Object.prototype.toString.call(b) === '[object Date]') {
-      const an = (a as unknown as Date).getTime(), delta = (b as unknown as Date).getTime() - an;
-      return ((t: number) => new Date(an + t * delta)) as (t: number) => T;
-    }
+    if (isDate(a) && isDate(b)) { const an = a.getTime(), d = b.getTime() - an; return ((t: number) => new Date(an + t * d)) as (t: number) => T; }
     const fns = Object.keys(b as object).map((k) => [k, interpolator((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])] as const);
-    return ((t: number) => { const out: Record<string, unknown> = {}; for (const [k, fn] of fns) out[k] = fn(t); return out; }) as (t: number) => T;
+    return ((t: number) => Object.fromEntries(fns.map(([k, fn]) => [k, fn(t)]))) as (t: number) => T;
   }
-  if (type === 'number') { const delta = (b as number) - (a as number); return ((t: number) => (a as number) + t * delta) as (t: number) => T; }
-  return () => b;
+  return type === 'number' ? (((t: number) => (a as number) + t * ((b as number) - (a as number))) as (t: number) => T) : () => b;
 }
 
 /** A value that eases toward its target (port of svelte/motion `Tween`). */
 export class Tween<T> {
   #current: Signal<T>; #target: Signal<T>; #defaults: TweenOptions<T>; #task: TaskHandle | null = null;
-  constructor(value: T, options: TweenOptions<T> = {}) {
-    this.#current = signal(value); this.#target = signal(value); this.#defaults = options;
-    onCleanup(() => this.#abort());
-  }
+  constructor(value: T, options: TweenOptions<T> = {}) { this.#current = signal(value); this.#target = signal(value); this.#defaults = options; onCleanup(() => this.#abort()); }
   #abort(): void { const task = this.#task; this.#task = null; task?.abort(); }
   /** A tween that follows `fn()` (port of `Tween.of`). */
   static of<U>(fn: () => U, options?: TweenOptions<U>): Tween<U> {
     let init!: U, initSeq = 0, disposed = false, tween: Tween<U> | undefined;
     onCleanup(() => { disposed = true; });
-    renderEffect(() => {
-      const seq = ++initSeq, v = fn();
-      if (tween === undefined) { if (seq === initSeq) init = v; } else if (!disposed) void tween.set(v);
-    });
+    renderEffect(() => { const seq = ++initSeq, v = fn(); if (tween === undefined) { if (seq === initSeq) init = v; } else if (!disposed) void tween.set(v); });
     return (tween = new Tween(init, options));
   }
   /** Eases to `value`; resolves when settled. */
   set(value: T, options?: TweenOptions<T>): Promise<void> {
-    const prevTarget = this.#target.peek();
-    this.#target.set(value);
-    const hasCustomInterpolate = (options?.interpolate ?? this.#defaults.interpolate) !== undefined;
-    if (this.#task === null && !hasCustomInterpolate && Object.is(this.#current.peek(), value)) return Promise.resolve();
-    if (this.#task !== null && options === undefined && Object.is(prevTarget, value)) return this.#task.promise;
+    const prevTarget = this.#target.peek(); this.#target.set(value);
     const o = options ? { ...this.#defaults, ...options } : this.#defaults;
-    const delay = o.delay ?? 0, easing = o.easing ?? linear, interpolate = o.interpolate ?? interpolator;
+    if (this.#task === null && o.interpolate === undefined && Object.is(this.#current.peek(), value)) return Promise.resolve();
+    if (this.#task !== null && options === undefined && Object.is(prevTarget, value)) return this.#task.promise;
+    const easing = o.easing ?? linear, interpolate = o.interpolate ?? interpolator;
     let duration = o.duration ?? 400;
     if (typeof duration === 'number' && !(duration > 0)) { this.#abort(); this.#current.set(value); return Promise.resolve(); }
-    const start = now() + delay;
+    const start = now() + (o.delay ?? 0);
     let fn: (t: number) => T, started = false, aborted = false, activePrev = this.#task;
     const abortPrev = () => { const p = activePrev; activePrev = null; p?.abort(); };
     const complete = () => { this.#current.set(value); if (this.#task === handle) this.#task = null; return false; };
@@ -249,24 +223,22 @@ export class Tween<T> {
         if (aborted) return false;
         if (t < start) return true;
         if (!started) {
-          started = true;
-          const prev = this.#current.peek();
+          started = true; const prev = this.#current.peek();
           if (typeof duration === 'function') duration = duration(prev, value);
           if (aborted) return false;
           abortPrev();
           if (aborted) return false;
           if (!(t - start < (duration as number))) return complete();
           fn = interpolate(prev, value);
-          if (aborted) return false;
         }
         const elapsed = t - start;
+        if (aborted) return false;
         if (!(elapsed < (duration as number))) return complete();
-        const eased = easing(elapsed / (duration as number));
+        const p = easing(elapsed / (duration as number));
         if (aborted) return false;
-        const next = fn(eased);
+        const next = fn(p);
         if (aborted) return false;
-        this.#current.set(next);
-        return true;
+        this.#current.set(next); return true;
       } catch (e) { if (this.#task === handle) this.#task = null; handle.abort(); throw e; }
     });
     const handle: TaskHandle = { promise: raw.promise, abort() { aborted = true; raw.abort(); abortPrev(); } };

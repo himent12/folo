@@ -4,10 +4,9 @@ const PREFIXED = /-(?:webkit|moz|ms)-(backdrop-filter|mask-image|user-select|app
 /** Rules of `css` that declare a prefixed property without its unprefixed twin, as "selector: -webkit-prop". @param {string} css @returns {string[]} */
 export function missingTwins(css) {
   const out = [];
-  for (const [, sel, body] of css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
-    if (/::-(?:webkit|moz|ms)-/.test(sel)) continue;
-    for (const p of body.matchAll(PREFIXED)) if (!new RegExp(`(?:^|[;\\s])${p[1]}\\s*:`).test(body)) out.push(`${sel.trim()}: ${p[0].replace(/\s*:$/, '')}`);
-  }
+  for (const [, sel, body] of css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]*)\{([^{}]*)\}/g))
+    if (!/::-(?:webkit|moz|ms)-/.test(sel))
+      for (const p of body.matchAll(PREFIXED)) if (!new RegExp(`(?:^|[;\\s])${p[1]}\\s*:`).test(body)) out.push(`${sel.trim()}: ${p[0].replace(/\s*:$/, '')}`);
   return out;
 }
 

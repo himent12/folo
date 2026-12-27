@@ -13,23 +13,21 @@ const TIERS = Object.entries(JSON.parse(readFileSync(resolve(root, '..', 'design
 const MIN_OK = new Set(TIERS), MAX_OK = new Set(TIERS.map((v) => v - 1));
 
 const locate = (file, line) => (file ? `${relative(root, file).replaceAll('\\', '/')}:${line}` : `line ${line}`);
-const blank = (c) => c.replace(/[^\n]/g, ' ');
-const blankStyles = (text) => text.replace(STYLE, blank);
+const blank = (c) => c.replace(/[^\n]/g, ' '), blankStyles = (text) => text.replace(STYLE, blank);
 const blankComments = (text, js = false) => {
   const out = text.replace(/\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->/g, blank);
   return js ? out.replace(/(^|[^:'"`\\])(\/\/[^\n]*)/gm, (_, pre, c) => pre + blank(c)) : out;
 };
 const lineOf = (s, i) => s.slice(0, i).split('\n').length;
 
-function* walk(dir, ext = ['.tsx']) {
+function* walk(dir) {
   for (const name of readdirSync(dir)) {
     const p = join(dir, name);
-    if (statSync(p).isDirectory()) yield* walk(p, ext);
-    else if (ext.some((e) => name.endsWith(e)) && !/\.test\.tsx$|\.testing\.tsx$/.test(name)) yield p;
+    if (statSync(p).isDirectory()) yield* walk(p);
+    else if (/\.(?:tsx?|css)$/.test(name) && !/\.(?:test|testing)\.tsx?$|^tokens\.(?:ts|css)$/.test(name)) yield p;
   }
 }
 
-/** Removes calc()/min()/max()/clamp() groups containing var(), keeping the rest of the value. */
 function dropVarMath(value) {
   let out = '';
   for (let i = 0; i < value.length; ) {
@@ -38,8 +36,7 @@ function dropVarMath(value) {
     let depth = 0, j = i + m[0].length - 1;
     for (; j < value.length; j++) if (value[j] === '(') depth++; else if (value[j] === ')' && --depth === 0) break;
     const g = value.slice(i, j + 1);
-    out += g.includes('var(') ? ' ' : g;
-    i = j + 1;
+    out += g.includes('var(') ? ' ' : g; i = j + 1;
   }
   return out;
 }
@@ -54,10 +51,7 @@ export function lintCss(css, file, startLine = 1) {
     if ([...exempt].some((k) => k >= first && k <= last)) continue;
     const where = locate(file, startLine + first), clean = dropVarMath(value);
     if (size) { if (/\d*\.?\d+px\b/.test(clean)) problems.push(`${where}  ${prop}: ${value.trim()}  (use a --type-*-size token)`); continue; }
-    for (const px of clean.matchAll(/(-?\d*\.?\d+)px\b/g)) {
-      const v = Math.abs(Number(px[1]));
-      if (!ALLOWED.has(v)) problems.push(`${where}  ${prop}: ${value.trim().replace(/\s+/g, ' ')}  (${v}px is off the grid)`);
-    }
+    for (const px of clean.matchAll(/(-?\d*\.?\d+)px\b/g)) { const v = Math.abs(Number(px[1])); if (!ALLOWED.has(v)) problems.push(`${where}  ${prop}: ${value.trim().replace(/\s+/g, ' ')}  (${v}px is off the grid)`); }
   }
   return problems;
 }
@@ -103,8 +97,7 @@ export function lintSmallText(text, file, { css = false } = {}) {
       if (!given.some((r) => SMALL_REASONS[r]?.includes(step)))
         problems.push(`${locate(file, k + 1)}  ${m[0]}  (${given.length ? `"small: ${given.join('", "')}" does not allow ${step}` : `unannotated ${step === 'xs' ? 11 : 10} px text`})`);
     }
-    const outside = style ? blankComments(style[k], true) : '';
-    for (const d of outside.matchAll(/font(?:-size)?\s*[=:]\s*["'`]?([^;\n"'`]*)/g))
+    for (const d of (style ? blankComments(style[k], true) : '').matchAll(/font(?:-size)?\s*[=:]\s*["'`]?([^;\n"'`]*)/g))
       if (/\b\d+(?:\.\d+)?px/.test(d[1])) problems.push(`${locate(file, k + 1)}  ${d[0].trim()}  (a font size in px outside a stylesheet; use a --type-*-size token)`);
   });
   return problems;
@@ -115,17 +108,14 @@ export function lintAll() {
   const problems = [];
   for (const file of walk(src)) {
     const text = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-    for (const m of text.matchAll(STYLE)) {
-      if (m[2] === undefined) continue;
-      const startLine = lineOf(text, m.index + (m[1] ?? '').length), styles = m[2].replace(/\\(`|\\|\$\{)/g, '$1');
-      problems.push(...lintCss(styles, file, startLine), ...lintMedia(styles, file, startLine));
+    if (file.endsWith('.css')) { problems.push(...lintCss(text, file), ...lintMedia(text, file), ...lintSmallText(text, file, { css: true })); continue; }
+    if (file.endsWith('.tsx')) {
+      for (const m of text.matchAll(STYLE)) if (m[2] !== undefined) {
+        const startLine = lineOf(text, m.index + (m[1] ?? '').length), styles = m[2].replace(/\\(`|\\|\$\{)/g, '$1');
+        problems.push(...lintCss(styles, file, startLine), ...lintMedia(styles, file, startLine));
+      }
     }
-    problems.push(...lintScriptMedia(blankStyles(text), file), ...lintSmallText(text, file));
-  }
-  for (const file of walk(src, ['.ts', '.css'])) {
-    if (/\.test\.ts$|[\\/]tokens\.(?:ts|css)$/.test(file)) continue;
-    const text = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-    problems.push(...(file.endsWith('.css') ? [...lintCss(text, file), ...lintMedia(text, file), ...lintSmallText(text, file, { css: true })] : [...lintScriptMedia(text, file), ...lintSmallText(text, file)]));
+    problems.push(...lintScriptMedia(file.endsWith('.tsx') ? blankStyles(text) : text, file), ...lintSmallText(text, file));
   }
   return problems;
 }

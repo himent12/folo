@@ -1,27 +1,17 @@
 // JSX types for fw (`jsx: "preserve"`, global `JSX` namespace) over vendored Svelte 5 element types.
-
 import type { SvelteHTMLElements } from './vendor/svelte-elements';
 import type { Action, Bindable, Ref, StyleValue } from './runtime/attrs';
 import type { TransitionFn } from './runtime/motion';
 
 type Tags = HTMLElementTagNameMap & Omit<SVGElementTagNameMap, keyof HTMLElementTagNameMap> & { a: HTMLAnchorElement; title: HTMLTitleElement };
 type ElementOf<K> = K extends keyof Tags ? Tags[K] : Element;
-type UseValue<E extends Element> = Action<E, any> | readonly [Action<E, any>, unknown?] | readonly (Action<E, any> | readonly [Action<E, any>, unknown?])[];
+type UseItem<E extends Element> = Action<E, any> | readonly [Action<E, any>, unknown?];
+type SizeSetter = { set(v: number): void };
 
 interface FwAttributes<E extends Element> {
-  children?: JSX.Element;
-  ref?: Ref<E>;
-  use?: UseValue<E>;
-  style?: StyleValue | null;
-  'bind:this'?: Ref<E>;
-  'bind:value'?: Bindable<any>;
-  'bind:checked'?: Bindable<boolean>;
-  'bind:group'?: Bindable<any>;
-  'bind:open'?: Bindable<boolean>;
-  'bind:clientWidth'?: { set(v: number): void };
-  'bind:clientHeight'?: { set(v: number): void };
-  'bind:offsetWidth'?: { set(v: number): void };
-  'bind:offsetHeight'?: { set(v: number): void };
+  children?: JSX.Element; ref?: Ref<E>; use?: UseItem<E> | readonly UseItem<E>[]; style?: StyleValue | null;
+  'bind:this'?: Ref<E>; 'bind:value'?: Bindable<any>; 'bind:checked'?: Bindable<boolean>; 'bind:group'?: Bindable<any>; 'bind:open'?: Bindable<boolean>;
+  'bind:clientWidth'?: SizeSetter; 'bind:clientHeight'?: SizeSetter; 'bind:offsetWidth'?: SizeSetter; 'bind:offsetHeight'?: SizeSetter;
   [directive: `class:${string}`]: unknown;
   [directive: `style:${string}`]: string | number | null | undefined | false;
   [directive: `use:${string}`]: unknown;
@@ -38,11 +28,7 @@ type LastOf<U> = UnionToIntersection<U extends unknown ? () => U : never> extend
 type Count<U, N extends unknown[] = []> = [U] extends [never] ? N['length'] : N['length'] extends 7 ? 7 : Count<Exclude<U, LastOf<U>>, [...N, 0]>;
 type EitherRequired<P, R extends keyof P> = { [K in R]: (x: { [Q in K]: P[K] } | { [Q in K as Q extends string ? `bind:${Q}` : never]: BindTarget<P[K]> }) => void }[R] extends (x: infer I) => void ? I : never;
 type BindProps<P> = { [K in BindKeys<P> as K extends string ? `bind:${K}` : never]?: BindTarget<P[K]> };
-type Bindified<P> = [RequiredKeys<P>] extends [never]
-  ? P & BindProps<P>
-  : Count<RequiredKeys<P>> extends 7
-    ? P & BindProps<P>
-    : Omit<P, RequiredKeys<P>> & BindProps<P> & EitherRequired<P, RequiredKeys<P>>;
+type Bindified<P> = [RequiredKeys<P>] extends [never] ? P & BindProps<P> : Count<RequiredKeys<P>> extends 7 ? P & BindProps<P> : Omit<P, RequiredKeys<P>> & BindProps<P> & EitherRequired<P, RequiredKeys<P>>;
 
 declare global {
   namespace JSX {

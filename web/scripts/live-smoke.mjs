@@ -2,7 +2,7 @@
 //   FOLO_API=http://127.0.0.1:7979 npm run live-smoke -- <out dir> [--epochs 3] [--watch 120] [--weights <.folo>]
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { launchBrowser, opt, positionalArgs, rootFrom, serveVite, watchPage } from './entries.mjs';
+import { fetchJson, launchBrowser, opt, positionalArgs, reportProblems, rootFrom, serveVite, watchPage } from './entries.mjs';
 
 const root = rootFrom(import.meta.url), api = process.env.FOLO_API ?? 'http://127.0.0.1:7878', args = process.argv.slice(2);
 const out = resolve(root, positionalArgs(args, ['--epochs', '--watch', '--weights'])[0] ?? 'shots/live');
@@ -11,7 +11,7 @@ if (!(epochs > 0)) throw new Error('--epochs: expected a positive number');
 if (!(watchS >= 0)) throw new Error('--watch: expected a non-negative number');
 mkdirSync(out, { recursive: true });
 
-const ds = (await fetch(`${api}/api/datasets`).then((r) => r.json())).datasets[0];
+const ds = (await fetchJson(`${api}/api/datasets`)).datasets[0];
 if (!ds) throw new Error(`No dataset on ${api}; create one first (see the header of this script).`);
 
 const server = await serveVite({ root, port: 5196 }), browser = await launchBrowser({ fallback: false, args: ['--enable-unsafe-webgpu'] });
@@ -45,17 +45,15 @@ try {
     const status = (await page.locator('main .badge-slot .badge').first().textContent())?.trim() ?? '', s = Math.round((Date.now() - t0) / 1000);
     await shot(page, `desktop-run-${s}s-${status.toLowerCase()}`);
     if (status !== last) console.log(`  ${s}s: ${status}`);
-    last = status;
-    if (['Completed', 'Failed', 'Stopped'].includes(status)) break;
+    if (['Completed', 'Failed', 'Stopped'].includes((last = status))) break;
   }
 
-  const models = (await fetch(`${api}/api/models`).then((r) => r.json())).models, pgUrl = `${server.base}/#/playground${models[0] ? `?model=${models[0].id}` : ''}`;
+  const models = (await fetchJson(`${api}/api/models`)).models, pgUrl = `${server.base}/#/playground${models[0] ? `?model=${models[0].id}` : ''}`;
   for (const [vp, viewport] of /** @type {const} */ ([['desktop', { width: 1440, height: 900 }], ['mobile', { width: 390, height: 844 }]])) {
     const p = vp === 'desktop' ? page : await open(viewport);
     const paths = ['/', '/runs', runPath, '/models', `/datasets/${ds.id}?tab=stats`, ...(models[0] ? [`/models/${models[0].id}`] : [])];
     for (const path of vp === 'desktop' ? paths.filter((x) => x !== runPath) : paths) {
-      await p.goto(`${server.base}/#${path}`, { waitUntil: 'networkidle' });
-      await p.waitForTimeout(2000);
+      await p.goto(`${server.base}/#${path}`, { waitUntil: 'networkidle' }); await p.waitForTimeout(2000);
       await shot(p, `${vp}-${path.replace(/[/?=#]+/g, '_').replace(/^_/, '') || 'overview'}`);
     }
     await p.goto(pgUrl, { waitUntil: 'networkidle' });
@@ -65,8 +63,7 @@ try {
   }
 
   if (weights) {
-    await page.goto(`${server.base}/#/models`, { waitUntil: 'networkidle' });
-    await page.goto(pgUrl, { waitUntil: 'networkidle' });
+    await page.goto(`${server.base}/#/models`, { waitUntil: 'networkidle' }); await page.goto(pgUrl, { waitUntil: 'networkidle' });
     await page.locator('button.sample').first().click();
     await page.waitForFunction(() => !document.querySelector('.busy'), null, { timeout: 60_000 });
     for (const backend of ['WebGPU', 'CPU']) {
@@ -82,5 +79,4 @@ try {
 } finally { await browser.close(); await server.close(); }
 
 console.log(`${n} shots -> ${out}`);
-if (problems.length) (console.log(`${problems.length} problems:\n  ${problems.join('\n  ')}`), process.exit(1));
-console.log('no page errors, console errors or failed API calls');
+reportProblems(problems, 'no page errors, console errors or failed API calls', { exit: true });

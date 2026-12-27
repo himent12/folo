@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { cpus, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { brotliCompressSync, constants as zc, gzipSync } from 'node:zlib';
-import { buildApps, isMain, launchBrowser, median, opt, rootFrom, serveVite, spawnFolo } from './entries.mjs';
+import { buildApps, defaultOut, fetchJson, isMain, launchBrowser, median, opt, rootFrom, serveVite, spawnFolo, timeStamp } from './entries.mjs';
 
 export const isStream = (/** @type {string} */ u) => { try { return /\/events$/.test(new URL(u).pathname); } catch { return false; } };
 /** @typedef {{ id: string, hop: number, ts: number, url: string, kind: 'sent' | 'bytes', n: number, loader: string }} WireEvent
@@ -56,8 +56,7 @@ export function wireOf(cdp, now = Date.now) {
     touch(e.requestId); wire.inflight.delete(e.requestId);
     let had = 0, hop = 0;
     for (const x of wire.events) if (x.id === e.requestId) { if (x.kind === 'sent') hop = had; else had += x.n; }
-    const more = e.encodedDataLength - (had - hop);
-    if (more > 0) push(e.requestId, e.timestamp, 'bytes', more);
+    if (e.encodedDataLength > had - hop) push(e.requestId, e.timestamp, 'bytes', e.encodedDataLength - (had - hop));
   });
   cdp.on('Network.loadingFailed', (e) => { if (urlOf.has(e.requestId)) (touch(e.requestId), wire.inflight.delete(e.requestId)); });
   return wire;
@@ -66,49 +65,35 @@ export function wireOf(cdp, now = Date.now) {
 /** Waits until no non-stream request is inflight and none has moved for `quiet` ms (up to `max` ms). @param {Pick<Wire, 'inflight' | 'streams' | 'last'>} wire @param {(ms: number) => Promise<unknown>} sleep */
 export async function settleRequests(wire, sleep, quiet = 500, max = 15_000, now = Date.now) {
   const out = () => [...wire.inflight].filter(([id, u]) => !wire.streams.has(id) && !isStream(u));
-  for (const end = now() + max; now() < end; ) {
-    if (!out().length && now() - wire.last >= quiet) return;
-    await sleep(25);
-  }
+  for (const end = now() + max; now() < end; ) { if (!out().length && now() - wire.last >= quiet) return; await sleep(25); }
   throw new Error(`the requests never went quiet within ${max / 1000} s: ${out().slice(0, 5).map(([, u]) => new URL(u).pathname).join(', ')}`);
 }
 
 if (isMain(import.meta.url)) {
-  const root = rootFrom(import.meta.url), args = process.argv.slice(2);
+  const root = rootFrom(import.meta.url), args = process.argv.slice(2), check = (/** @type {unknown} */ ok, /** @type {string} */ m) => { if (!ok) throw new Error(m); };
   const baselineDist = opt(args, '--baseline-dist'), ref = opt(args, '--ref'), appArg = opt(args, '--app') ?? (baselineDist || ref ? 'both' : 'app');
-  if (!['app', 'base', 'both'].includes(appArg)) throw new Error(`--app ${appArg}: expected app, base or both`);
-  if (appArg !== 'app' && !baselineDist && !ref) throw new Error(`--app ${appArg} needs a baseline: --baseline-dist <dir> or --ref <git ref>`);
-  const runs = Math.max(1, Number(opt(args, '--runs') ?? 5)), longRuns = Math.max(1, Number(opt(args, '--long-runs') ?? Math.min(runs, 2)));
-  const cycles = Math.max(1, Number(opt(args, '--cycles') ?? 20)), liveSecs = Math.max(1, Number(opt(args, '--live-secs') ?? 15));
+  check(['app', 'base', 'both'].includes(appArg), `--app ${appArg}: expected app, base or both`);
+  check(appArg === 'app' || baselineDist || ref, `--app ${appArg} needs a baseline: --baseline-dist <dir> or --ref <git ref>`);
+  const numOpt = (/** @type {string} */ f, /** @type {number} */ d) => Math.max(1, Number(opt(args, f) ?? d));
+  const runs = numOpt('--runs', 5), longRuns = numOpt('--long-runs', Math.min(runs, 2)), cycles = numOpt('--cycles', 20), liveSecs = numOpt('--live-secs', 15);
   let api = opt(args, '--api');
   const folo = opt(args, '--folo'), baseFolo = opt(args, '--base-folo') ?? folo, servedArg = opt(args, '--served');
-  if (api && folo) throw new Error('--api and --folo: pick one');
-  const served = servedArg ? Object.fromEntries(servedArg.split(',').map((kv) => {
-    const [k, v] = kv.split('=');
-    if ((k !== 'base' && k !== 'app') || !v) throw new Error(`--served ${servedArg}: expected base=<url>,app=<url>`);
-    return [k, v.replace(/\/$/, '')];
-  })) : null;
-  if (served && (api || folo)) throw new Error('--served with --api or --folo: pick one');
+  check(!(api && folo), '--api and --folo: pick one');
+  const served = servedArg ? Object.fromEntries(servedArg.split(',').map((kv) => { const [k, v] = kv.split('='); check((k === 'base' || k === 'app') && v, `--served ${servedArg}: expected base=<url>,app=<url>`); return [k, v.replace(/\/$/, '')]; })) : null;
+  check(!(served && (api || folo)), '--served with --api or --folo: pick one');
   const phases = new Set((opt(args, '--only') ?? 'bundle,cold,nav,live,large').split(',').map((s) => s.trim())), netArg = opt(args, '--net');
-  const net = netArg ? (() => {
-    const [rtt, mbps] = netArg.split(',').map(Number);
-    if (!(rtt >= 0) || !(mbps > 0)) throw new Error(`--net ${netArg}: expected <rtt ms>,<Mbit/s>`);
-    return { offline: false, latency: rtt, downloadThroughput: (mbps * 1e6) / 8, uploadThroughput: (mbps * 1e6) / 8 };
-  })() : null;
-  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-  const outDir = resolve(opt(args, '--out') ?? (existsSync('D:/') ? `D:/folo-build/ui-fast-runtime/perf/${stamp}` : join(root, 'shots/perf', stamp)));
+  const net = netArg ? (() => { const [rtt, mbps] = netArg.split(',').map(Number); check(rtt >= 0 && mbps > 0, `--net ${netArg}: expected <rtt ms>,<Mbit/s>`); return { offline: false, latency: rtt, downloadThroughput: (mbps * 1e6) / 8, uploadThroughput: (mbps * 1e6) / 8 }; })() : null;
+  const outDir = resolve(opt(args, '--out') ?? defaultOut(root, `perf/${timeStamp()}`)), started = Date.now(), VIEW = { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 };
   mkdirSync(outDir, { recursive: true });
-  const started = Date.now(), VIEW = { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 };
   /** @typedef {'base' | 'app'} App */ /** @typedef {{ key: string, label: string, path: string, ready: string }} Screen */
   const apps = /** @type {App[]} */ (appArg === 'both' ? ['base', 'app'] : [appArg]);
 
   async function screens() {
     let run = 'run_7d1e', dataset = 'ds_fasteners';
     if (api) {
-      const rs = /** @type {{ runs: { id: string, status: string }[] }} */ (await (await fetch(`${api}/api/runs`)).json()).runs;
-      run = (rs.find((r) => r.status === 'running') ?? rs[0])?.id ?? run;
-      const ds = /** @type {{ datasets: { id: string, images: number }[] }} */ (await (await fetch(`${api}/api/datasets`)).json()).datasets;
-      dataset = ds.sort((a, b) => b.images - a.images)[0]?.id ?? dataset;
+      const rs = (await fetchJson(`${api}/api/runs`)).runs, ds = (await fetchJson(`${api}/api/datasets`)).datasets;
+      run = (rs.find((/** @type {{ status: string }} */ r) => r.status === 'running') ?? rs[0])?.id ?? run;
+      dataset = ds.sort((/** @type {{ images: number }} */ a, /** @type {{ images: number }} */ b) => b.images - a.images)[0]?.id ?? dataset;
     }
     /** @type {Screen[]} */ const list = [
       { key: 'overview', label: 'Overview', path: '/', ready: 'table[aria-label="Recent runs"][aria-busy="false"] tbody tr' },
@@ -124,8 +109,7 @@ if (isMain(import.meta.url)) {
   }
 
   function buildRef(/** @type {string} */ gitRef) {
-    const tree = resolve(outDir, '.base-tree'), into = resolve(outDir, '.base-dist');
-    const git = (/** @type {string[]} */ a) => execFileSync('git', a, { cwd: root, stdio: 'inherit' });
+    const tree = resolve(outDir, '.base-tree'), into = resolve(outDir, '.base-dist'), git = (/** @type {string[]} */ a) => execFileSync('git', a, { cwd: root, stdio: 'inherit' });
     rmSync(tree, { recursive: true, force: true }); git(['worktree', 'add', '--detach', tree, gitRef]);
     try {
       const env = { ...process.env }; delete env.NODE_ENV;
@@ -138,7 +122,7 @@ if (isMain(import.meta.url)) {
   /** @type {Record<App, string>} */ const dists = { app: resolve(outDir, '.dist'), base: baselineDist ? resolve(baselineDist) : '' };
   if (apps.includes('app')) await buildApps(root, dists.app);
   if (apps.includes('base') && ref) dists.base = buildRef(ref);
-  if (apps.includes('base') && !existsSync(join(dists.base, 'index.html'))) throw new Error(`no index.html in the baseline build ${dists.base}`);
+  check(!apps.includes('base') || existsSync(join(dists.base, 'index.html')), `no index.html in the baseline build ${dists.base}`);
   const baseLabel = ref ? `\`${ref}\` (built from its web/)` : baselineDist ? `\`${baselineDist}\`` : '';
 
   /** @type {{ close(): Promise<void> }[]} */ const servers = [];
@@ -151,10 +135,9 @@ if (isMain(import.meta.url)) {
   async function startServers() {
     if (served) {
       for (const a of apps) {
-        if (!served[a]) throw new Error(`--served names no server for ${a}`);
+        check(served[a], `--served names no server for ${a}`);
         bases[a] = served[a];
-        if ((await (await fetch(`${served[a]}/`)).text()) !== readFileSync(join(dists[a], 'index.html'), 'utf8'))
-          throw new Error(`--served ${a}=${served[a]} serves another build than ${dists[a]} (its index.html differs)`);
+        check((await (await fetch(`${served[a]}/`)).text()) === readFileSync(join(dists[a], 'index.html'), 'utf8'), `--served ${a}=${served[a]} serves another build than ${dists[a]} (its index.html differs)`);
       }
       api = served[apps[0]]; return;
     }
@@ -178,14 +161,15 @@ if (isMain(import.meta.url)) {
   }
   const metrics = async (/** @type {import('playwright-core').CDPSession} */ cdp) => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((/** @type {{ name: string, value: number }} */ m) => [m.name, m.value]));
   const afterGc = async (/** @type {import('playwright-core').CDPSession} */ cdp) => (await cdp.send('HeapProfiler.collectGarbage'), await cdp.send('HeapProfiler.collectGarbage'), { heapMB: (await cdp.send('Runtime.getHeapUsage')).usedSize / 2 ** 20, m: await metrics(cdp) });
-  async function waitReady(/** @type {import('playwright-core').Page} */ page, timeout = 30_000) {
+  const readPerf = (/** @type {import('playwright-core').Page} */ page) => page.evaluate(() => { const P = /** @type {any} */ (window).__perf; return { ready: /** @type {number} */ (P.ready), raf: /** @type {number} */ (P.raf), lt: /** @type {number} */ (P.longtasks.length) }; });
+  async function openReady(/** @type {import('playwright-core').Page} */ page, /** @type {App} */ app, /** @type {string} */ path, timeout = 30_000) {
+    await page.goto(url(app, path), { waitUntil: 'commit' });
     try { await page.waitForFunction(() => /** @type {any} */ (window).__perf.ready !== null, null, { timeout, polling: 16 }); }
     catch (e) {
       const what = await page.evaluate(() => `${location.hash} waits for ${/** @type {any} */ (window).__perf?.sel}; the page shows: ${(document.querySelector('main') ?? document.body).innerText.replace(/\s+/g, ' ').slice(0, 160)}`).catch(() => '');
       throw new Error(`${e instanceof Error ? e.message.split('\n')[0] : e} (${what})`);
     }
   }
-  const openReady = async (/** @type {import('playwright-core').Page} */ page, /** @type {App} */ app, /** @type {string} */ path) => (await page.goto(url(app, path), { waitUntil: 'commit' }), waitReady(page));
   /** @template T @param {string} sel @param {boolean} cache @param {(ctx: { page: import('playwright-core').Page, cdp: import('playwright-core').CDPSession, wire: Wire }) => Promise<T>} fn */
   async function withPage(sel, cache, fn) {
     const context = await browser.newContext(VIEW);
@@ -209,14 +193,14 @@ if (isMain(import.meta.url)) {
 
   const cold = (/** @type {App} */ app, /** @type {Screen} */ screen) => withPage(screen.ready, false, async ({ page, cdp, wire }) => {
     await openReady(page, app, screen.path);
-    const m = await metrics(cdp), at = m.NavigationStart + (await page.evaluate(() => /** @type {any} */ (window).__perf.ready)) / 1000;
+    const m = await metrics(cdp), at = m.NavigationStart + (await readPerf(page)).ready / 1000;
     const t = await page.evaluate(async () => {
       const P = /** @type {any} */ (window).__perf;
       const fcp = await new Promise((done) => { new PerformanceObserver((l) => { const e = l.getEntries().find((x) => x.name === 'first-contentful-paint'); if (e) done(e.startTime); }).observe({ type: 'paint', buffered: true }); setTimeout(() => done(null), 2000); });
       return { fcp: /** @type {number | null} */ (fcp), ready: P.ready, longtasks: P.longtasks.filter((/** @type {[number, number]} */ l) => l[0] < P.ready), elements: document.querySelectorAll('*').length };
     });
     const g = await afterGc(cdp), got = wire.upTo(at), doc = wire.events.find((e) => e.kind === 'sent');
-    if (!doc || doc.ts < m.NavigationStart || doc.ts > at) throw new Error(`the page's clock and CDP's disagree (navigation ${m.NavigationStart}, document request ${doc?.ts}, mark ${at})`);
+    check(doc && doc.ts >= m.NavigationStart && doc.ts <= at, `the page's clock and CDP's disagree (navigation ${m.NavigationStart}, document request ${doc?.ts}, mark ${at})`);
     return {
       fcp: t.fcp, ready: t.ready, script: m.ScriptDuration * 1000, task: m.TaskDuration * 1000, layout: m.LayoutDuration * 1000, recalc: m.RecalcStyleDuration * 1000,
       longTasks: t.longtasks.length, longTaskMs: t.longtasks.reduce((/** @type {number} */ s, /** @type {[number, number]} */ l) => s + l[1], 0),
@@ -228,10 +212,10 @@ if (isMain(import.meta.url)) {
     await openReady(page, app, screen.path); await settleRequests(wire, (ms) => page.waitForTimeout(ms));
     await page.goto('about:blank'); wire.reset();
     await openReady(page, app, screen.path);
-    const start = (await metrics(cdp)).NavigationStart, at = start + (await page.evaluate(() => /** @type {any} */ (window).__perf.ready)) / 1000;
+    const start = (await metrics(cdp)).NavigationStart, { ready } = await readPerf(page), at = start + ready / 1000;
     await page.waitForTimeout(250);
-    const got = wire.upTo(at, start), t = await page.evaluate(() => ({ ready: /** @type {any} */ (window).__perf.ready, fcp: performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? null }));
-    return { fcp: t.fcp, ready: t.ready, requests: got.requests, kb: got.bytes / 1024 };
+    const got = wire.upTo(at, start), fcp = await page.evaluate(() => performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? null);
+    return { fcp, ready, requests: got.requests, kb: got.bytes / 1024 };
   });
 
   const navOrder = ['runs', 'run', 'dataset', 'models', 'playground', 'benchmarks', 'settings', 'overview'];
@@ -259,18 +243,17 @@ if (isMain(import.meta.url)) {
 
   const live = (/** @type {App} */ app, /** @type {Screen} */ screen) => withPage(screen.ready, false, async ({ page, cdp }) => {
     await openReady(page, app, screen.path); await page.waitForTimeout(2000);
-    const g0 = await afterGc(cdp), readP = () => page.evaluate(() => ({ raf: /** @type {any} */ (window).__perf.raf, lt: /** @type {any} */ (window).__perf.longtasks.length }));
-    const p0 = await readP(), m0 = await metrics(cdp), t0 = Date.now();
+    const g0 = await afterGc(cdp), p0 = await readPerf(page), m0 = await metrics(cdp), t0 = Date.now();
     await page.waitForTimeout(liveSecs * 1000);
-    const m1 = await metrics(cdp), secs = (Date.now() - t0) / 1000, p1 = await readP(), g1 = await afterGc(cdp);
+    const m1 = await metrics(cdp), secs = (Date.now() - t0) / 1000, p1 = await readPerf(page), g1 = await afterGc(cdp);
     return { busyPct: ((m1.TaskDuration - m0.TaskDuration) / secs) * 100, scriptMsPerS: ((m1.ScriptDuration - m0.ScriptDuration) * 1000) / secs, layoutsPerS: (m1.LayoutCount - m0.LayoutCount) / secs, recalcsPerS: (m1.RecalcStyleCount - m0.RecalcStyleCount) / secs, rafPerS: (p1.raf - p0.raf) / secs, longTasks: p1.lt - p0.lt, heapGrowthMB: g1.heapMB - g0.heapMB, nodesGrowth: g1.m.Nodes - g0.m.Nodes, listenersGrowth: g1.m.JSEventListeners - g0.m.JSEventListeners };
   });
 
   const large = (/** @type {App} */ app) => withPage(byKey.dataset.ready, false, async ({ page }) => {
     await openReady(page, app, byKey.dataset.path);
-    const firstTiles = await page.evaluate(() => /** @type {any} */ (window).__perf.ready);
+    const { ready: firstTiles } = await readPerf(page);
     await page.waitForTimeout(500); await page.mouse.move(VIEW.viewport.width / 2 + 100, VIEW.viewport.height / 2);
-    const lt0 = await page.evaluate(() => /** @type {any} */ (window).__perf.longtasks.length), t0 = Date.now();
+    const lt0 = (await readPerf(page)).lt, t0 = Date.now();
     let steps = 0, maxTiles = 0;
     for (; steps < 600; steps++) {
       await page.mouse.wheel(0, 800);
@@ -283,15 +266,14 @@ if (isMain(import.meta.url)) {
       maxTiles = Math.max(maxTiles, /** @type {any} */ (s).tiles);
       if (/** @type {any} */ (s).end) break;
     }
-    const ms = Date.now() - t0, lt1 = await page.evaluate(() => /** @type {any} */ (window).__perf.longtasks.length);
+    const ms = Date.now() - t0, lt1 = (await readPerf(page)).lt;
     return { firstTiles, scrollMs: ms, steps: steps + 1, msPerStep: ms / (steps + 1), longTasks: lt1 - lt0, maxTiles };
   });
 
   const sizes = (/** @type {string} */ dist, /** @type {string[]} */ paths) => {
     let raw = 0, g = 0, b = 0;
     for (const p of paths) {
-      const f = join(dist, p.replace(/^\//, ''));
-      if (!existsSync(f)) throw new Error(`${p} is not in the build ${dist}`);
+      const f = join(dist, p.replace(/^\//, '')); check(existsSync(f), `${p} is not in the build ${dist}`);
       const buf = readFileSync(f);
       raw += buf.length; g += gzipSync(buf, { level: 9 }).length; b += brotliCompressSync(buf, { params: { [zc.BROTLI_PARAM_QUALITY]: 11 } }).length;
     }
@@ -341,7 +323,7 @@ if (isMain(import.meta.url)) {
     }
     for (const u of loadedUrls) for (const a of apps) {
       const p = u.startsWith(`${bases[a]}/`) ? new URL(u).pathname : '';
-      if (p.startsWith('/assets/') && !existsSync(join(dists[a], p.slice(1)))) throw new Error(`--served ${a}=${bases[a]} loaded ${p}, which is not in the build ${dists[a]}`);
+      check(!p.startsWith('/assets/') || existsSync(join(dists[a], p.slice(1))), `--served ${a}=${bases[a]} loaded ${p}, which is not in the build ${dists[a]}`);
     }
   } finally { await browser?.close(); for (const s of servers) await s.close(); }
 
@@ -353,7 +335,11 @@ if (isMain(import.meta.url)) {
   const head = ['| metric | base | app | change |', '|---|---:|---:|---:|'];
   const row = (/** @type {string} */ name, /** @type {(app: App) => number[] | undefined} */ get, /** @type {number} */ d) =>
     md.push(`| ${name} | ${apps.includes('base') ? cellOf(get('base'), d) : '–'} | ${apps.includes('app') ? cellOf(get('app'), d) : '–'} | ${change(get('base'), get('app'))} |`);
-  const fieldRows = (/** @type {(app: App, k: string) => number[] | undefined} */ get, /** @type {readonly [string, string, number][]} */ specs) => { for (const [label, key, d] of specs) row(label, (a) => get(a, key), d); };
+  const table = (/** @type {string[]} */ title, /** @type {readonly [string, string, number][]} */ specs, /** @type {(app: App, k: string) => number[] | undefined} */ get, /** @type {(() => void) | undefined} */ pre = undefined) => {
+    md.push(...title, ...head); pre?.();
+    for (const [label, key, d] of specs) row(label, (a) => get(a, key), d);
+    md.push('');
+  };
 
   md.push(
     `# Studio perf: ${apps.join(' vs ')}`, '',
@@ -369,60 +355,53 @@ if (isMain(import.meta.url)) {
 
   if (phases.has('bundle') || phases.has('cold')) {
     const em = Object.fromEntries(apps.map((a) => [a, emitted(a)]));
+    const bSpecs = /** @type {const} */ ([
+      ['entry JS (HTML script + modulepreload), KB raw', (/** @type {any} */ x) => x.entryJs.raw / 1024, 1], ['entry JS, KB gzip', (/** @type {any} */ x) => x.entryJs.gzip / 1024, 1], ['entry JS, KB brotli', (/** @type {any} */ x) => x.entryJs.brotli / 1024, 1],
+      ['entry CSS, KB raw', (/** @type {any} */ x) => x.entryCss.raw / 1024, 1], ['entry CSS, KB gzip', (/** @type {any} */ x) => x.entryCss.gzip / 1024, 1],
+      ['JS requested before Overview shows, KB raw', (/** @type {any} */ x) => x.startupJs.raw / 1024, 1], ['JS requested before Overview shows, KB brotli', (/** @type {any} */ x) => x.startupJs.brotli / 1024, 1],
+      ['JS files requested before Overview shows', (/** @type {any} */ x) => x.startupJs.files, 0], ['requests sent before Overview shows (all)', (/** @type {any} */ x) => x.startupRequests, 0],
+    ]);
     md.push('## Bundle', '', ...head);
-    for (const [label, pick, d] of /** @type {[string, (x: any) => number, number][]} */ ([
-      ['entry JS (HTML script + modulepreload), KB raw', (x) => x.entryJs.raw / 1024, 1], ['entry JS, KB gzip', (x) => x.entryJs.gzip / 1024, 1], ['entry JS, KB brotli', (x) => x.entryJs.brotli / 1024, 1],
-      ['entry CSS, KB raw', (x) => x.entryCss.raw / 1024, 1], ['entry CSS, KB gzip', (x) => x.entryCss.gzip / 1024, 1],
-      ['JS requested before Overview shows, KB raw', (x) => x.startupJs.raw / 1024, 1], ['JS requested before Overview shows, KB brotli', (x) => x.startupJs.brotli / 1024, 1],
-      ['JS files requested before Overview shows', (x) => x.startupJs.files, 0], ['requests sent before Overview shows (all)', (x) => x.startupRequests, 0],
-    ])) row(label, (a) => (bundles[a] ? [pick(bundles[a])] : undefined), d);
+    for (const [label, pick, d] of bSpecs) row(label, (a) => (bundles[a] ? [pick(bundles[a])] : undefined), d);
     md.push('', `In-browser mock in the startup JS: ${apps.map((a) => `${a} ${bundles[a] ? (bundles[a].mockInStartup ? '**yes**' : 'no') : '?'}`).join(', ')}. ` +
       `All emitted: ${apps.map((a) => `${a} JS ${fmt(em[a].js.raw / 1024, 1)} KB raw / ${fmt(em[a].js.gzip / 1024, 1)} gzip / ${fmt(em[a].js.brotli / 1024, 1)} brotli in ${em[a].js.files} files, CSS ${fmt(em[a].css.raw / 1024, 1)} KB raw / ${fmt(em[a].css.gzip / 1024, 1)} gzip in ${em[a].css.files} files`).join('; ')}.`, '');
   }
+  const vals = (/** @type {any[]} */ xs, /** @type {string} */ k) => xs?.map((v) => v[k]).filter((x) => x !== null);
   if (phases.has('cold')) {
     md.push('## Cold load (fresh context, cache off)', '');
-    /** @type {readonly [string, string, number][]} */ const coldSpecs = [
+    /** @type {readonly [string, string, number][]} */ const specs = [
       ['first contentful paint', 'fcp', 0], ['content shown (+1 frame)', 'ready', 0], ['ScriptDuration', 'script', 0], ['TaskDuration', 'task', 0], ['LayoutDuration', 'layout', 1], ['RecalcStyleDuration', 'recalc', 1],
       ['long tasks', 'longTasks', 0], ['long tasks, ms', 'longTaskMs', 0], ['JS heap after GC, MB', 'heapMB', 2], ['DOM elements', 'elements', 0], ['DOM nodes (CDP)', 'nodes', 0], ['JS event listeners', 'listeners', 0],
       ['requests sent by content shown (on the wire)', 'requests', 0], ['KB received by content shown (on the wire)', 'kb', 1],
     ];
-    for (const s of SCREENS) (md.push(`### ${s.label} \`#${s.path}\``, '', `Content: \`${s.ready}\``, '', ...head), fieldRows((a, k) => raw[a].cold[s.key]?.map((/** @type {any} */ v) => v[k]).filter((/** @type {any} */ x) => x !== null), coldSpecs), md.push(''));
+    for (const s of SCREENS) table([`### ${s.label} \`#${s.path}\``, '', `Content: \`${s.ready}\``, ''], specs, (a, k) => vals(raw[a].cold[s.key], k));
   }
   if (phases.has('warm')) {
     md.push('## Warm load (a reload of the same build, the first load having filled the cache)', '', 'Not a return visit after a release: a new build renames almost every chunk (on main too), and those are fetched again.', '', ...head);
-    for (const s of SCREENS) fieldRows((a, k) => raw[a].warm[s.key]?.map((/** @type {any} */ v) => v[k]).filter((/** @type {any} */ x) => x !== null), [
-      [`${s.label}: first contentful paint`, 'fcp', 0], [`${s.label}: content shown (+1 frame)`, 'ready', 0], [`${s.label}: requests sent by content shown (on the wire)`, 'requests', 0], [`${s.label}: KB received by content shown (on the wire)`, 'kb', 1],
-    ]);
+    for (const s of SCREENS) for (const [label, k, d] of /** @type {const} */ ([['first contentful paint', 'fcp', 0], ['content shown (+1 frame)', 'ready', 0], ['requests sent by content shown (on the wire)', 'requests', 0], ['KB received by content shown (on the wire)', 'kb', 1]]))
+      row(`${s.label}: ${label}`, (a) => vals(raw[a].warm[s.key], k), d);
     md.push('');
   }
-  if (phases.has('nav')) {
-    md.push(`## Navigation (${cycles} cycles through the screens, from a loaded Overview)`, '', ...head);
+  if (phases.has('nav')) table([`## Navigation (${cycles} cycles through the screens, from a loaded Overview)`, ''], [
+    ['heap after GC after cycle 1, MB', 'heapFirstMB', 2], ['heap after GC at the end, MB', 'heapEndMB', 2], [`heap growth over ${cycles - 1} cycles, MB (leak)`, 'heapGrowthMB', 2],
+    ['DOM nodes after cycle 1', 'nodesFirst', 0], ['DOM nodes at the end', 'nodesEnd', 0], ['listeners after cycle 1', 'listenersFirst', 0], ['listeners at the end', 'listenersEnd', 0],
+  ], (a, k) => vals(raw[a].nav, k), () => {
     row('any screen, ms', (a) => raw[a].nav.flatMap((/** @type {any} */ n) => Object.values(n.times).flat()), 1);
     for (const s of navOrder.filter((k) => byKey[k])) row(`→ ${byKey[s].label}, ms`, (a) => raw[a].nav.flatMap((/** @type {any} */ n) => n.times[s]), 1);
-    fieldRows((a, k) => raw[a].nav.map((/** @type {any} */ v) => v[k]), [
-      ['heap after GC after cycle 1, MB', 'heapFirstMB', 2], ['heap after GC at the end, MB', 'heapEndMB', 2], [`heap growth over ${cycles - 1} cycles, MB (leak)`, 'heapGrowthMB', 2],
-      ['DOM nodes after cycle 1', 'nodesFirst', 0], ['DOM nodes at the end', 'nodesEnd', 0], ['listeners after cycle 1', 'listenersFirst', 0], ['listeners at the end', 'listenersEnd', 0],
-    ]);
-    md.push('');
-  }
+  });
   if (phases.has('live')) {
-    /** @type {readonly [string, string, number][]} */ const liveSpecs = [
+    /** @type {readonly [string, string, number][]} */ const specs = [
       ['main thread busy, %', 'busyPct', 1], ['script, ms/s', 'scriptMsPerS', 1], ['layouts/s', 'layoutsPerS', 1], ['style recalcs/s', 'recalcsPerS', 1],
       ['app rAF callbacks/s', 'rafPerS', 1], ['long tasks', 'longTasks', 0], ['heap growth after GC, MB', 'heapGrowthMB', 2], ['DOM node growth', 'nodesGrowth', 0], ['listener growth', 'listenersGrowth', 0],
     ];
-    for (const k of /** @type {const} */ (['run', 'overview'])) (md.push(`## Live: ${liveSecs} s on ${byKey[k].label}`, '', ...head), fieldRows((a, f) => raw[a].live[k].map((/** @type {any} */ v) => v[f]), liveSpecs), md.push(''));
+    for (const k of /** @type {const} */ (['run', 'overview'])) table([`## Live: ${liveSecs} s on ${byKey[k].label}`, ''], specs, (a, f) => vals(raw[a].live[k], f));
   }
-  if (phases.has('large')) {
-    md.push(`## Large list: ${byKey.dataset.label} image grid, wheel-scrolled to the end`, '', ...head);
-    fieldRows((a, f) => raw[a].large.map((/** @type {any} */ v) => v[f]), [
-      ['first tiles shown, ms', 'firstTiles', 0], ['scroll to the end, ms', 'scrollMs', 0], ['wheel steps (800 px)', 'steps', 0],
-      ['ms per wheel step (+1 frame)', 'msPerStep', 1], ['long tasks while scrolling', 'longTasks', 0], ['most tiles mounted at once', 'maxTiles', 0],
-    ]);
-    md.push('');
-  }
+  if (phases.has('large')) table([`## Large list: ${byKey.dataset.label} image grid, wheel-scrolled to the end`, ''], [
+    ['first tiles shown, ms', 'firstTiles', 0], ['scroll to the end, ms', 'scrollMs', 0], ['wheel steps (800 px)', 'steps', 0],
+    ['ms per wheel step (+1 frame)', 'msPerStep', 1], ['long tasks while scrolling', 'longTasks', 0], ['most tiles mounted at once', 'maxTiles', 0],
+  ], (a, f) => vals(raw[a].large, f));
 
   writeFileSync(join(outDir, 'perf.json'), JSON.stringify({ apps, runs, longRuns, cycles, liveSecs, api: api ?? null, screens: SCREENS, bundles, emitted: Object.fromEntries(apps.map((a) => [a, emitted(a)])), raw }, null, 1));
   writeFileSync(join(outDir, 'perf.md'), md.join('\n'));
-  console.log(md.join('\n'));
-  console.log(`\nperf: ${Math.round((Date.now() - started) / 1000)} s -> ${join(outDir, 'perf.md')}`);
+  console.log(`${md.join('\n')}\n\nperf: ${Math.round((Date.now() - started) / 1000)} s -> ${join(outDir, 'perf.md')}`);
 }

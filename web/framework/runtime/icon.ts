@@ -1,5 +1,4 @@
 // Lucide icons as components (`$icons/<name>` built from framework/icons/lucide.json).
-
 import { renderEffect } from './core';
 import { setAttribute } from './attrs';
 import { isProxy } from './component';
@@ -19,13 +18,8 @@ export type IconComponent = (props: IconProps) => JSX.Element;
 const NS = 'http://www.w3.org/2000/svg';
 const OWN = new Set(['color', 'size', 'width', 'height', 'strokeWidth', 'absoluteStrokeWidth', 'nonScalingStroke', 'class', 'children', 'iconNode', 'icon']);
 const isA11yKey = (k: string) => k.startsWith('aria-') || k === 'role' || k === 'title';
-
-function hasReactiveProps(p: Record<PropertyKey, unknown>): boolean {
-  if (isProxy(p)) return true;
-  for (const k of Object.getOwnPropertyNames(p)) if (Object.getOwnPropertyDescriptor(p, k)?.get !== undefined) return true;
-  return false;
-}
-
+const hasReactiveProps = (p: Record<PropertyKey, unknown>) =>
+  isProxy(p) || Object.getOwnPropertyNames(p).some((k) => Object.getOwnPropertyDescriptor(p, k)?.get !== undefined);
 const setEventOrAttr = (svg: SVGElement, k: string, v: unknown) =>
   k[0] === 'o' && k[1] === 'n' && typeof v === 'function' ? setEvent(svg, k.slice(2), v) : setAttribute(svg, k, v);
 
@@ -49,45 +43,30 @@ export function createIcon(icon: IconData): IconComponent {
         body.appendChild(child);
       }
     }
-    const p = props as Record<string, unknown>, nonScaling = Boolean(p.nonScalingStroke);
-    const svg = body.cloneNode(!nonScaling) as SVGElement;
+    const p = props as Record<string, unknown>, nonScaling = Boolean(p.nonScalingStroke), svg = body.cloneNode(!nonScaling) as SVGElement;
     if (nonScaling) {
       for (let c = body.firstChild; c !== null; c = c.nextSibling) {
         const clone = c.cloneNode(false) as SVGElement;
-        clone.setAttribute('vector-effect', 'non-scaling-stroke');
-        svg.appendChild(clone);
+        clone.setAttribute('vector-effect', 'non-scaling-stroke'); svg.appendChild(clone);
       }
     }
-    const resolveCore = () => {
-      const size = p.size ?? 24, sw = p.strokeWidth ?? 2;
-      return {
-        width: p.width ?? size, height: p.height ?? size, stroke: p.color || 'currentColor',
-        'stroke-width': p.absoluteStrokeWidth ? (Number(sw) * box) / Number(size) : sw,
-        class: p.class ? `${classes} ${p.class}` : classes,
-      };
-    };
-    if (!hasReactiveProps(p)) {
-      const core = resolveCore();
-      for (const k in core) if (core[k as keyof typeof core] !== baseDefaults[k]) setAttribute(svg, k, core[k as keyof typeof core]);
-      let a11y = 'children' in p;
-      const hasAriaHidden = 'aria-hidden' in p;
-      if (hasAriaHidden) svg.removeAttribute('aria-hidden');
-      for (const k in p) { if (!OWN.has(k)) { if (isA11yKey(k)) a11y = true; setEventOrAttr(svg, k, p[k]); } }
-      if (a11y && !hasAriaHidden) svg.removeAttribute('aria-hidden');
-      return svg;
-    }
     let prev: Record<string, unknown> = defaults;
-    renderEffect(() => {
-      const rest: Record<string, unknown> = {};
+    const sync = () => {
+      const rest: Record<string, unknown> = {}, size = p.size ?? 24, sw = p.strokeWidth ?? 2;
       let a11y = 'children' in p;
       for (const k in p) if (!OWN.has(k)) { rest[k] = p[k]; if (isA11yKey(k)) a11y = true; }
-      const next: Record<string, unknown> = { ...baseDefaults, ...resolveCore(), ...(a11y ? {} : { 'aria-hidden': 'true' }), ...rest };
+      const next: Record<string, unknown> = {
+        ...baseDefaults, width: p.width ?? size, height: p.height ?? size, stroke: p.color || 'currentColor',
+        'stroke-width': p.absoluteStrokeWidth ? (Number(sw) * box) / Number(size) : sw, class: p.class ? `${classes} ${p.class}` : classes,
+        ...(a11y ? {} : { 'aria-hidden': 'true' }), ...rest,
+      };
       const hadExplicitAria = prev === defaults && 'aria-hidden' in rest;
       if (hadExplicitAria) svg.removeAttribute('aria-hidden');
       for (const k in prev) if (!(k in next)) svg.removeAttribute(k);
       for (const k in next) { const v = next[k]; if (v !== prev[k] || (hadExplicitAria && k === 'aria-hidden')) setEventOrAttr(svg, k, v); }
       prev = next;
-    });
+    };
+    if (hasReactiveProps(p)) renderEffect(sync); else sync();
     return svg;
   };
 }

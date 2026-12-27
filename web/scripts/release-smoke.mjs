@@ -3,7 +3,7 @@
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { launchBrowser, opt, spawnFolo, watchPage } from './entries.mjs';
+import { fetchJson, launchBrowser, opt, reportProblems, spawnFolo, watchPage } from './entries.mjs';
 
 const args = process.argv.slice(2), folo = opt(args, '--folo'), weights = opt(args, '--weights');
 if (!folo || !weights) (console.error('usage: node web/scripts/release-smoke.mjs --folo <folo binary> --weights <model.folo> [--backends server,webgpu,cpu] [--shots <dir>] [--keep]'), process.exit(2));
@@ -14,8 +14,7 @@ const shotsArg = opt(args, '--shots'), shots = shotsArg ? resolve(shotsArg) : un
 if (shots) mkdirSync(shots, { recursive: true });
 
 const dataDir = mkdtempSync(join(tmpdir(), 'folo-release-smoke-'));
-mkdirSync(join(dataDir, 'models'));
-copyFileSync(weights, join(dataDir, 'models', basename(weights)));
+mkdirSync(join(dataDir, 'models')); copyFileSync(weights, join(dataDir, 'models', basename(weights)));
 
 /** @type {string[]} */ const problems = [];
 /** @type {{ close(): Promise<void> } | undefined} */ let server;
@@ -27,13 +26,8 @@ try {
   console.log(`folo serve ${base} (web_source: ${listening.web_source})`);
   if (listening.web_source !== 'embedded') problems.push(`web_source is ${listening.web_source}, not the embedded Studio`);
 
-  const api = async (/** @type {string} */ path, /** @type {RequestInit | undefined} */ init = undefined) => {
-    const r = await fetch(`${base}/api${path}`, init);
-    if (!r.ok) throw new Error(`${init?.method ?? 'GET'} /api${path}: ${r.status} ${await r.text()}`);
-    return r.json();
-  };
-  await api('/datasets/synthetic', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'release-smoke', images: 10, classes: ['circle', 'square', 'triangle'], imgsz: 320, seed: 1 }) });
-  const model = (await api('/models')).models[0];
+  await fetchJson(`${base}/api/datasets/synthetic`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'release-smoke', images: 10, classes: ['circle', 'square', 'triangle'], imgsz: 320, seed: 1 }) });
+  const model = (await fetchJson(`${base}/api/models`)).models[0];
   if (!model) throw new Error(`folo serve lists no model for ${weights}`);
   console.log(`model ${model.id} (${model.name}, ${model.arch})`);
 
@@ -62,5 +56,4 @@ try {
   await browser?.close(); await server?.close();
   if (!args.includes('--keep')) rmSync(dataDir, { recursive: true, force: true }); else console.log(`data dir kept: ${dataDir}`);
 }
-if (problems.length) (console.log(`${problems.length} problems:\n  ${problems.join('\n  ')}`), process.exit(1));
-console.log('the embedded Playground ran on every backend; no page errors, console errors or failed requests');
+reportProblems(problems, 'the embedded Playground ran on every backend; no page errors, console errors or failed requests', { exit: true });

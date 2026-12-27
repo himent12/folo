@@ -2,7 +2,7 @@
 //   FOLO_API=http://127.0.0.1:7979 npm run label-smoke -- <out dir> --images <folder> [--agent claude|codex|antigravity] [--classes person,car] [--count 6]
 import { mkdirSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { launchBrowser, opt, positionalArgs, rootFrom, serveVite, watchPage } from './entries.mjs';
+import { fetchJson, launchBrowser, opt, positionalArgs, reportProblems, rootFrom, serveVite, watchPage } from './entries.mjs';
 
 const root = rootFrom(import.meta.url), api = process.env.FOLO_API ?? 'http://127.0.0.1:7878', args = process.argv.slice(2);
 const out = resolve(root, positionalArgs(args, ['--agent', '--classes', '--images', '--count'])[0] ?? 'shots/label-live');
@@ -13,7 +13,7 @@ const files = readdirSync(folder).filter((f) => /\.(jpe?g|png|bmp|webp)$/i.test(
 if (files.length < 2) throw new Error(`${folder} needs at least 2 images`);
 mkdirSync(out, { recursive: true });
 
-const found = (await fetch(`${api}/api/label/agents`).then((r) => r.json())).agents.find((/** @type {{ id: string }} */ a) => a.id === agent);
+const found = (await fetchJson(`${api}/api/label/agents`)).agents.find((/** @type {{ id: string }} */ a) => a.id === agent);
 if (!found?.available) throw new Error(`${agentName} is not available on ${api}: ${found?.hint ?? 'the server has no agent labeling'}`);
 
 const server = await serveVite({ root, port: 5197 }), browser = await launchBrowser({ fallback: false });
@@ -23,7 +23,7 @@ const shot = (/** @type {import('playwright-core').Page} */ page, /** @type {str
 const idIn = (/** @type {import('playwright-core').Page} */ page, /** @type {string} */ prefix) => new RegExp(`${prefix}_[0-9a-f]+`).exec(page.url())?.[0] ?? '';
 async function idle(/** @type {import('playwright-core').Page} */ page, /** @type {string} */ id, timeoutS = 300) {
   for (const t0 = Date.now(); Date.now() - t0 < timeoutS * 1000; await page.waitForTimeout(500)) {
-    const j = await fetch(`${api}/api/label/jobs/${id}`).then((r) => r.json());
+    const j = await fetchJson(`${api}/api/label/jobs/${id}`);
     if (j.status === 'idle') return j;
   }
   throw new Error(`the run of ${id} did not end within ${timeoutS} s`);
@@ -60,44 +60,38 @@ try {
   await page.getByRole('button', { name: 'Label all again' }).waitFor({ timeout: 15_000 });
   await shot(page, 'labeled');
 
-  const boxed = (await fetch(`${api}/api/label/jobs/${id}/images`).then((r) => r.json())).images.find((/** @type {{ boxes: unknown[] }} */ i) => i.boxes.length > 0);
+  const boxed = (await fetchJson(`${api}/api/label/jobs/${id}/images`)).images.find((/** @type {{ boxes: unknown[] }} */ i) => i.boxes.length > 0);
   if (!boxed) problems.push('the agent drew no box at all');
   else {
     await page.goto(`${server.base}/#/datasets/label/${id}?image=${boxed.id}`, { waitUntil: 'networkidle' });
     const editor = page.locator('dialog[open]').first();
-    await editor.locator('ul.boxes button').first().click();
-    await shot(page, 'editor');
+    await editor.locator('ul.boxes button').first().click(); await shot(page, 'editor');
     await editor.getByRole('button', { name: 'Delete box' }).click();
     await editor.getByRole('button', { name: 'Save', exact: true }).click();
     await page.waitForFunction(async ({ url, want }) => (await fetch(url).then((r) => r.json())).images.some((/** @type {{ source: string, boxes: unknown[] }} */ i) => i.source === 'manual' && i.boxes.length === want), { url: `/api/label/jobs/${id}/images`, want: boxed.boxes.length - 1 }, { timeout: 15_000 });
     await editor.getByLabel('Ask the agent again').fill('Keep the boxes tight around the visible part.');
     await editor.getByRole('button', { name: `Ask ${agentName}` }).click();
-    await page.waitForTimeout(1500);
-    await shot(page, 'asked-again');
+    await page.waitForTimeout(1500); await shot(page, 'asked-again');
     done = await idle(page, id);
     if (done.run.total !== 1 || done.run.outcome !== 'completed') problems.push(`asking again: ${JSON.stringify(done.run)}`);
     await page.keyboard.press('Escape');
   }
 
   await page.goto(`${server.base}/#/datasets/label/${id}`, { waitUntil: 'networkidle' });
-  await page.getByRole('button', { name: 'Create dataset' }).first().click();
-  await shot(page, 'create-dataset');
+  await page.getByRole('button', { name: 'Create dataset' }).first().click(); await shot(page, 'create-dataset');
   await page.locator('dialog[open]').getByRole('button', { name: 'Create dataset' }).click();
   await page.getByRole('button', { name: 'Open dataset' }).click({ timeout: 30_000 });
   await page.waitForURL(/#\/datasets\/ds_/, { timeout: 15_000 });
-  await page.waitForLoadState('networkidle'); await page.waitForTimeout(1500);
-  await shot(page, 'dataset');
-  const ds = await fetch(`${api}/api/datasets/${idIn(page, 'ds')}`).then((r) => r.json());
+  await page.waitForLoadState('networkidle'); await page.waitForTimeout(1500); await shot(page, 'dataset');
+  const ds = await fetchJson(`${api}/api/datasets/${idIn(page, 'ds')}`);
   console.log(`dataset: ${ds.name} at ${ds.path}: ${ds.splits.train} train, ${ds.splits.val} val, ${ds.stats.boxes} boxes`);
   if (ds.splits.train + ds.splits.val !== files.length) problems.push(`the dataset has ${ds.splits.train + ds.splits.val} of ${files.length} images`);
 
   const phone = await (await browser.newContext({ viewport: { width: 390, height: 844 }, colorScheme: 'light' })).newPage();
   phone.on('pageerror', (e) => problems.push(`phone pageerror: ${e.message}`));
   await phone.goto(`${server.base}/#/datasets/label/${id}`, { waitUntil: 'networkidle' });
-  await phone.waitForTimeout(1500);
-  await shot(phone, 'phone-job');
+  await phone.waitForTimeout(1500); await shot(phone, 'phone-job');
 } finally { await browser.close(); await server.close(); }
 
 console.log(`${n} shots -> ${out}`);
-if (problems.length) (console.log(`${problems.length} problems:\n  ${problems.join('\n  ')}`), process.exit(1));
-console.log('no page errors, console errors or failed API calls');
+reportProblems(problems, 'no page errors, console errors or failed API calls', { exit: true });

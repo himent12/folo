@@ -12,19 +12,14 @@ function listen(node: EventTarget, type: string): void {
   let counts = roots.get(node);
   if (counts === undefined) roots.set(node, (counts = new Map()));
   const n = counts.get(type);
-  if (n === undefined) { node.addEventListener(type, propagate, { passive: PASSIVE.has(type) }); counts.set(type, 1); }
-  else counts.set(type, n + 1);
+  if (n === undefined) { node.addEventListener(type, propagate, { passive: PASSIVE.has(type) }); counts.set(type, 1); } else counts.set(type, n + 1);
 }
 function unlisten(node: EventTarget, type: string): void {
   const counts = roots.get(node), n = counts?.get(type);
   if (counts === undefined || n === undefined) return;
-  if (n <= 1) { node.removeEventListener(type, propagate); counts.delete(type); if (counts.size === 0) roots.delete(node); }
-  else counts.set(type, n - 1);
+  if (n <= 1) { node.removeEventListener(type, propagate); counts.delete(type); if (counts.size === 0) roots.delete(node); } else counts.set(type, n - 1);
 }
-function addRootType(root: EventTarget, types: Set<string>, type: string): void {
-  if (types.has(type)) return;
-  types.add(type); listen(root, type); listen(document, type);
-}
+const addRootType = (root: EventTarget, types: Set<string>, type: string) => { if (!types.has(type)) { types.add(type); listen(root, type); listen(document, type); } };
 
 /** Internal: makes `root` handle delegated events; returns an idempotent undo. */
 export function delegateRoot(root: EventTarget): () => void {
@@ -35,20 +30,13 @@ export function delegateRoot(root: EventTarget): () => void {
   return () => {
     if (undone) return;
     undone = true;
-    if (--entry.refs === 0) {
-      for (const t of entry.types) { unlisten(root, t); unlisten(document, t); }
-      entry.types.clear(); rootEntries.delete(root);
-    }
+    if (--entry.refs === 0) { for (const t of entry.types) { unlisten(root, t); unlisten(document, t); } entry.types.clear(); rootEntries.delete(root); }
   };
 }
 
 /** Internal: ensures delegated listeners exist for `types` (emitted once per compiled module). */
 export function delegateEvents(types: string[]): void {
-  for (const t of types) {
-    if (registered.has(t)) continue;
-    registered.add(t);
-    for (const [root, entry] of rootEntries) addRootType(root, entry.types, t);
-  }
+  for (const t of types) if (!registered.has(t)) { registered.add(t); for (const [root, entry] of rootEntries) addRootType(root, entry.types, t); }
 }
 
 function hasHigherDelegatedTarget(path: EventTarget[], handlerElement: EventTarget, type: string): boolean {
@@ -111,18 +99,15 @@ export function on<E extends Event = Event>(target: EventTarget, type: string, h
   let removed = false;
   const fn = function (this: EventTarget, e: Event) { return runWithOwner(null, () => handler.call(this, e as E)); };
   const add = () => { if (!removed) target.addEventListener(type, fn, options); };
-  if (target instanceof Element && (type.startsWith('pointer') || type.startsWith('touch') || type === 'wheel')) queueMicrotask(add);
-  else add();
+  if (target instanceof Element && (type.startsWith('pointer') || type.startsWith('touch') || type === 'wheel')) queueMicrotask(add); else add();
   const off = () => { removed = true; target.removeEventListener(type, fn, options); };
   onCleanup(off);
   return off;
 }
 /** A window listener for the current component's life (port of `<svelte:window on...>`). */
-export const onWindow = <K extends keyof WindowEventMap>(type: K, handler: (e: WindowEventMap[K]) => unknown, options?: AddEventListenerOptions | boolean) =>
-  on(window, type, handler as (e: Event) => unknown, options);
+export const onWindow = <K extends keyof WindowEventMap>(type: K, handler: (e: WindowEventMap[K]) => unknown, options?: AddEventListenerOptions | boolean) => on(window, type, handler as (e: Event) => unknown, options);
 /** A document listener for the current component's life (port of `<svelte:document on...>`). */
-export const onDocument = <K extends keyof DocumentEventMap>(type: K, handler: (e: DocumentEventMap[K]) => unknown, options?: AddEventListenerOptions | boolean) =>
-  on(document, type, handler as (e: Event) => unknown, options);
+export const onDocument = <K extends keyof DocumentEventMap>(type: K, handler: (e: DocumentEventMap[K]) => unknown, options?: AddEventListenerOptions | boolean) => on(document, type, handler as (e: Event) => unknown, options);
 /** Internal: attaches an element `on<type>` attribute (delegated or direct). */
 export function setEvent(el: Element, type: string, handler: unknown, capture?: boolean): void {
   if (!capture && DELEGATED.has(type)) return setDelegated(el, type, handler);
