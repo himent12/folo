@@ -47,7 +47,7 @@ fn img_prim(bounds: Bounds<ScaledPixels>, image: Arc<RenderImage>, r: f32, opaci
 
 #[test]
 fn missing_image_frame_is_transparent_during_job_selection() {
-    let mut prim = img_prim(full(), image(&mut Rng(8), 16, 16, false), 0., 1.);
+    let mut prim = img_prim(full(), image(&mut Rng::new(8), 16, 16, false), 0., 1.);
     let Primitive::Image(sprite) = &mut prim else { unreachable!() };
     sprite.frame = 1;
     let bg = Primitive::Quad(quad(full(), rgb(0x336699)));
@@ -211,8 +211,8 @@ fn blending_gradients_glyphs_svg_and_images() {
     }
 
     // 2:1 SVG 2x2 average, 1:1 image copy, rounded image SDF, and zoomed image crop budget.
-    let mut rng = Rng(8);
-    let data: Vec<u8> = (0..256).map(|_| rng.i(0, 256) as u8).collect();
+    let mut rng = Rng::new(8);
+    let data: Vec<u8> = (0..256).map(|_| rng.int(0, 256) as u8).collect();
     let fb = render(
         [Primitive::MonoSprite(MonoSprite {
             bounds: rect(10., 20., 8., 8.),

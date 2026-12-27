@@ -146,7 +146,7 @@ fn mask_and_glyph_caches_budget_idle_eviction_and_borrowed_lookup() {
 
 #[test]
 fn renderer_cache_budget_and_png_round_trip() {
-    let (mut rng, budget) = (Rng(77), 2 << 20);
+    let (mut rng, budget) = (Rng::new(77), 2 << 20);
     let mut r = Renderer::with_threads(1);
     r.set_cache_budget(budget);
     let (mut fb, mut peak) = (Framebuffer::new(400, 300), 0);

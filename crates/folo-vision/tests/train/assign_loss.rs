@@ -1,7 +1,7 @@
 //! Task-aligned assigner (`docs/MODEL.md` §7.3) and detection loss (`docs/MODEL.md` §7.4) tests against an
 //! independent `f64` reference, gradient checks, edge cases, and determinism.
 
-use crate::common::{Rng, f32s, tensor_bits};
+use crate::common::{Rng, bbox, f32s, jitter, targets, tensor_bits};
 use folo_core::Tensor;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_vision::Xyxy;
@@ -49,7 +49,7 @@ fn random_head(rng: &mut Rng, b: usize, nc: usize, a: usize, cls: (f32, f32)) ->
     )
 }
 fn random_targets(rng: &mut Rng, counts: &[usize], nc: usize, size: f32) -> Vec<ImageTargets> {
-    rng.targets(counts.iter().copied(), nc, size, 0.1 * size, 0.6 * size)
+    targets(rng, counts.iter().copied(), nc, size, 0.1 * size, 0.6 * size)
 }
 
 // ---- Assigner rules (docs/MODEL.md §7.3 & §10.3) ----
@@ -296,12 +296,12 @@ fn check_against_reference(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Anchors
 fn ciou_values_and_gradients_with_alpha_constant() {
     let (mut rng, mut a, mut b) = (Rng::new(7), Vec::new(), Vec::new());
     for i in 0..400 {
-        let p = rng.bbox(100.0, 0.5, 60.0);
+        let p = bbox(&mut rng, 100.0, 0.5, 60.0);
         let q = match i % 4 {
-            0 => rng.jitter(&p, 0.3),
+            0 => jitter(&mut rng, &p, 0.3),
             1 => p,
             2 => xy(p.x1 + 0.1 * p.width(), p.y1 + 0.2 * p.height(), p.x2 - 0.1 * p.width(), p.y2),
-            _ => rng.bbox(100.0, 0.5, 20.0).translate(150.0, 0.0),
+            _ => bbox(&mut rng, 100.0, 0.5, 20.0).translate(150.0, 0.0),
         };
         a.push(p);
         b.push(q);
@@ -312,8 +312,8 @@ fn ciou_values_and_gradients_with_alpha_constant() {
     }
 
     let (mut rng, n) = (Rng::new(8), 64);
-    let p: Vec<_> = (0..n).map(|_| rng.bbox(50.0, 2.0, 30.0)).collect();
-    let q: Vec<_> = p.iter().map(|a| rng.jitter(a, 0.6)).collect();
+    let p: Vec<_> = (0..n).map(|_| bbox(&mut rng, 50.0, 2.0, 30.0)).collect();
+    let q: Vec<_> = p.iter().map(|a| jitter(&mut rng, a, 0.6)).collect();
     let (pt, qt) = (flat_boxes(&p).requires_grad_(), flat_boxes(&q).requires_grad_());
     let grads = ciou(&pt, &qt).unwrap().sum_all().unwrap().backward().unwrap();
     let (gp, gq) = (f32s(grads.get(&pt).unwrap()), f32s(grads.get(&qt).unwrap()));

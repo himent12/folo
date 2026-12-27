@@ -5,7 +5,10 @@
 
 mod common;
 
-use common::{bench_med_min as bench, detections::Rng};
+use common::{
+    bench_med_min as bench,
+    detections::{Rng, bbox, jitter},
+};
 use folo_vision::assign::{TalConfig, assign};
 use folo_vision::cocoeval::{CocoEval, CocoTruth};
 use folo_vision::decode::{decode_head, make_anchors, sigmoid};
@@ -56,7 +59,7 @@ fn main() {
         bench(&format!("{label} -> {}", run().len()), iters, run);
     }
 
-    let rb: Vec<Xyxy> = (0..a).map(|_| rng.bbox(640.0, 8.0, 160.0)).collect();
+    let rb: Vec<Xyxy> = (0..a).map(|_| bbox(&mut rng, 640.0, 8.0, 160.0)).collect();
     let rs: Vec<f32> = (0..a).map(|_| rng.f32()).collect();
     let rc: Vec<u32> = (0..a).map(|_| rng.below(nc) as u32).collect();
     for (label, max_det, agnostic) in [
@@ -67,7 +70,7 @@ fn main() {
         bench(label, 50, || batched_nms(&rb, &rs, &rc, 0.7, max_det, agnostic));
     }
 
-    let gts: Vec<Xyxy> = (0..20).map(|_| rng.bbox(640.0, 16.0, 320.0)).collect();
+    let gts: Vec<Xyxy> = (0..20).map(|_| bbox(&mut rng, 640.0, 16.0, 320.0)).collect();
     let labels: Vec<u32> = (0..20).map(|_| rng.below(nc) as u32).collect();
     let pts = anchors.points_px();
     let probs: Vec<f32> = cls.iter().map(|&x| sigmoid(x)).collect();
@@ -78,20 +81,20 @@ fn main() {
     let images: Vec<(Vec<Detection>, Vec<Truth>)> = (0..5000)
         .map(|_| {
             let truths: Vec<Truth> = (0..1 + rng.below(12))
-                .map(|_| Truth { bbox: rng.bbox(640.0, 8.0, 300.0), class: rng.below(nc) as u32 })
+                .map(|_| Truth { bbox: bbox(&mut rng, 640.0, 8.0, 300.0), class: rng.below(nc) as u32 })
                 .collect();
             let mut preds: Vec<Detection> = Vec::new();
             for t in &truths {
                 for _ in 0..3 {
                     preds.push(Detection {
-                        bbox: rng.jitter(&t.bbox, 0.1),
+                        bbox: jitter(&mut rng, &t.bbox, 0.1),
                         score: rng.f32(),
                         class: t.class,
                     });
                 }
             }
             preds.extend((0..rng.below(80)).map(|_| Detection {
-                bbox: rng.bbox(640.0, 8.0, 300.0),
+                bbox: bbox(&mut rng, 640.0, 8.0, 300.0),
                 score: rng.f32() * 0.5,
                 class: rng.below(nc) as u32,
             }));
@@ -285,11 +288,11 @@ fn clustered_fusion() {
         let (mut rng, mut boxes, mut scores, mut classes, mut owners, mut kept) =
             (Rng::new(0xF053), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for i in 0..count {
-            let base = rng.bbox(640., 14., 105.);
+            let base = bbox(&mut rng, 640., 14., 105.);
             let class = rng.below(nc) as u32;
             kept.push(boxes.len());
             for j in 0..5 {
-                boxes.push(if j == 0 { base } else { rng.jitter(&base, 0.09) });
+                boxes.push(if j == 0 { base } else { jitter(&mut rng, &base, 0.09) });
                 scores.push(if j == 0 { rng.range(0.7, 1.) } else { rng.range(0.1, 0.65) });
                 classes.push(class);
                 owners.push(i as u32);

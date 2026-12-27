@@ -5,7 +5,7 @@
 mod detections;
 pub mod gpu;
 
-pub use detections::Rng;
+pub use detections::{Rng, bbox, jitter, targets};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

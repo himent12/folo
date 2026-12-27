@@ -7,7 +7,11 @@ mod common;
 
 use std::time::Instant;
 
-use common::{bench_med_min as bench, detections::Rng, env, env_flag, gpu_init, ms, stats_f64};
+use common::{
+    bench_med_min as bench,
+    detections::{Rng, bbox, targets},
+    env, env_flag, gpu_init, ms, stats_f64,
+};
 use folo_core::Tensor;
 use folo_core::backend::synchronize;
 use folo_vision::assign::TalConfig;
@@ -47,7 +51,7 @@ fn bench_gpu_stal() {
                     let (x, y) = (rng.range(0.0, 640.0 - w), rng.range(0.0, 640.0 - h));
                     Xyxy::new(x, y, x + w, y + h)
                 } else {
-                    rng.bbox(640.0, 24.0, 240.0)
+                    bbox(&mut rng, 640.0, 24.0, 240.0)
                 };
                 boxes.push(bx);
                 labels.push(rng.below(nc) as u32);
@@ -142,7 +146,7 @@ fn main() {
     let cls: Vec<f32> = (0..b * nc * a).map(|_| rng.range(-12.0, -6.0)).collect();
     let box_raw = Tensor::from_vec(reg, [b, 4 * reg_max, a]).unwrap().requires_grad_();
     let cls_raw = Tensor::from_vec(cls, [b, nc, a]).unwrap().requires_grad_();
-    let targets = rng.targets(std::iter::repeat_n(gts, b), nc, 640.0, 12.0, 320.0);
+    let targets = targets(&mut rng, std::iter::repeat_n(gts, b), nc, 640.0, 12.0, 320.0);
     let cfg = LossConfig::default();
 
     let out = detection_loss(&box_raw, &cls_raw, &anchors, &targets, &cfg).unwrap();

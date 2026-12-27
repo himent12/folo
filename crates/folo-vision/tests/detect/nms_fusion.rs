@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::batch_det_bits;
-use crate::common::{Rng, assert_bits_eq, det_bits, fused_v1, json_f32s, rand_image, rand_img_tensor};
+use crate::common::{Rng, assert_bits_eq, bbox, det_bits, fused_v1, json_f32s, rand_image, rand_img_tensor};
 use folo_core::{Tensor, no_grad};
 use folo_nn::Module;
 use folo_vision::boxes::box_iou;
@@ -268,7 +268,7 @@ fn naive(
 
 fn random_case(rng: &mut Rng, n: usize, nc: usize, quantise: bool) -> (Vec<Xyxy>, Vec<f32>, Vec<u32>) {
     (
-        (0..n).map(|_| rng.bbox(640.0, 4.0, 160.0)).collect(),
+        (0..n).map(|_| bbox(rng, 640.0, 4.0, 160.0)).collect(),
         (0..n)
             .map(|_| {
                 let s = rng.f32();
@@ -404,7 +404,7 @@ fn post_process_and_consensus_match_naive() {
     let mut rng = Rng::new(42);
     for case in 0..40 {
         let (a, nc) = ([10, 300, 2000, 5000][case % 4], [1, 3, 20][case % 3]);
-        let boxes: Vec<_> = (0..a).map(|_| rng.bbox(640.0, 4.0, 200.0)).collect();
+        let boxes: Vec<_> = (0..a).map(|_| bbox(&mut rng, 640.0, 4.0, 200.0)).collect();
         let scores: Vec<_> = (0..a * nc).map(|_| rng.f32().powi(4)).collect();
         let cfg = NmsConfig {
             conf: [0.001, 0.05, 0.25][case % 3],

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::common::{Rng, det, json_bbox, json_preds, sorted_json_paths, truth as gt};
+use crate::common::{Rng, bbox, det, jitter, json_bbox, json_preds, sorted_json_paths, truth as gt};
 use folo_vision::Detection;
 use folo_vision::cocoeval::{CocoEval, CocoTruth};
 use folo_vision::metrics::{EvalConfig, EvalReport, Evaluator, Truth};
@@ -164,7 +164,7 @@ fn evaluator_multimage_ties_caps_coco_area_and_random_invariants() {
     let (mut rng, mut perfect, mut noisy) = (Rng::new(3), Evaluator::new(5), Evaluator::new(5));
     for _ in 0..50 {
         let ts: Vec<_> = (0..rng.below(8))
-            .map(|_| Truth { bbox: rng.bbox(640., 10., 200.), class: rng.below(5) as u32 })
+            .map(|_| Truth { bbox: bbox(&mut rng, 640., 10., 200.), class: rng.below(5) as u32 })
             .collect();
         let ps: Vec<_> = ts
             .iter()
@@ -174,10 +174,10 @@ fn evaluator_multimage_ties_caps_coco_area_and_random_invariants() {
         perfect.add_image(&ps, &ts);
         let mut nps: Vec<_> = ts
             .iter()
-            .map(|t| Detection { bbox: rng.jitter(&t.bbox, 0.15), score: rng.f32(), class: t.class })
+            .map(|t| Detection { bbox: jitter(&mut rng, &t.bbox, 0.15), score: rng.f32(), class: t.class })
             .collect();
         nps.extend((0..rng.below(5)).map(|_| Detection {
-            bbox: rng.bbox(640., 10., 200.),
+            bbox: bbox(&mut rng, 640., 10., 200.),
             score: rng.f32(),
             class: rng.below(5) as u32,
         }));

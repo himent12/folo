@@ -15,6 +15,61 @@ use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// Deterministic SplitMix64 stream for test inputs and benchmark fixtures.
+/// Each draw advances once, including integer selections that use a simple remainder.
+pub struct FixtureRng(u64);
+
+impl FixtureRng {
+    /// Start with the exact seed. The first draw advances before mixing.
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// Advance one SplitMix64 step.
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Use the high 24 bits for a value in `[0, 1)`.
+    pub fn f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Scale one draw to the supplied interval.
+    pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.f32()
+    }
+
+    /// Fill a vector with successive draws.
+    pub fn vec(&mut self, n: usize, lo: f32, hi: f32) -> Vec<f32> {
+        (0..n).map(|_| self.range(lo, hi)).collect()
+    }
+
+    /// Reduce a draw modulo a nonzero upper bound.
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+
+    /// Draw an integer from a nonempty half-open interval.
+    pub fn int(&mut self, lo: i32, hi: i32) -> i32 {
+        lo + self.below((hi - lo) as usize) as i32
+    }
+
+    /// Select a copy of an element from a nonempty slice.
+    pub fn pick<T: Copy>(&mut self, v: &[T]) -> T {
+        v[self.below(v.len())]
+    }
+
+    /// Test whether the next draw is a multiple of `n`.
+    pub fn one_in(&mut self, n: u64) -> bool {
+        self.next_u64().is_multiple_of(n)
+    }
+}
+
 /// The environment variable naming the folder test directories go in (default: the system temp dir).
 pub const ROOT_ENV: &str = "FOLO_TEST_TMP";
 
