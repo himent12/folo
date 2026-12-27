@@ -6,7 +6,9 @@ fn rect(x: f32) -> Xyxy {
     Xyxy::new(x, 0., x + 32., 24.)
 }
 
-fn sample_scene() -> ([Xyxy; 4], [f32; 4], [u32; 4], [f32; 4], [f32; 4], [Candidate; 4]) {
+type RankScene = ([Xyxy; 4], [f32; 4], [u32; 4], [f32; 4], [f32; 4], [Candidate; 4]);
+
+fn sample_scene() -> RankScene {
     let boxes = [rect(0.), rect(1.), rect(8.), rect(0.)];
     let scores = [0.91, 0.68, 0.73, 0.53];
     let classes = [2, 2, 2, 5];
@@ -456,9 +458,10 @@ fn neighbors_soa_matches_independent_scalar_reference_including_large_coordinate
             &senders,
         )
     };
-    for i in 0..fused.len() {
+    assert_eq!(probs.len(), fused.len());
+    for (i, &prob) in probs.iter().enumerate() {
         let got = call_soa(i);
-        let want = reference_neighbors(i, probs[i], &fused, &kept, &classes, &sender_pairs);
+        let want = reference_neighbors(i, prob, &fused, &kept, &classes, &sender_pairs);
         assert_eq!(got, want, "box {i} mismatch: got={got:?} want={want:?}");
     }
     // Specifically verify the large-coordinate pair does NOT produce `None` (no `inf - inf` NaN).

@@ -728,11 +728,15 @@ mod tests {
             let _g = no_grad();
             let zero = |c: &folo_nn::Conv2d| {
                 c.weight.fill_assign(0.0).unwrap();
-                c.bias.as_ref().map(|b| b.fill_assign(0.0).unwrap());
+                if let Some(b) = &c.bias {
+                    b.fill_assign(0.0).unwrap();
+                }
             };
             if let Some(fdr) = m.head.fdr.as_mut() {
                 zero(&fdr.cls_delta);
-                fdr.iou_delta.as_ref().map(zero);
+                if let Some(iou) = &fdr.iou_delta {
+                    zero(iou);
+                }
             }
             let cb = Tensor::from_slice(&cls_b, [5]).unwrap();
             for lv in &m.head.levels {

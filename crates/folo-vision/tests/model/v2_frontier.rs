@@ -253,7 +253,7 @@ fn hyper_context_spatial_pe_sensitivity_fuse_and_grad_check() {
     let x = unif(&mut rng, [1, 16, 4, 4], 0.5);
     let rev_rows = |t: &Tensor| {
         let mut v = f32s(t);
-        for chunk in v.chunks_exact_mut(4) {
+        for chunk in v.as_chunks_mut::<4>().0 {
             chunk.reverse();
         }
         v

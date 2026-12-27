@@ -782,15 +782,15 @@ mod tests {
 
         // 3. GPU F32 + F16 parity (skipped when no hardware GPU)
         let Some((dev, ctx)) = hardware_gpu() else { return };
-        (mhc.to_device(dev).unwrap(), pad3.to_device(dev).unwrap(), pad4.to_device(dev).unwrap());
+        mhc.to_device(dev).unwrap();
+        pad3.to_device(dev).unwrap();
+        pad4.to_device(dev).unwrap();
         let (f_gpu, gsg) = (f_cpu.map(|t| t.to_device(dev).unwrap()), g_scene.to_device(dev).unwrap());
         check3(&run_fused(&mhc, &pad3, &pad4, &f_gpu, &gsg), &ref_outs, 1e-4, "gpu f32 fullpad x mhc");
         if ctx.caps().shader_f16 {
-            (
-                mhc.to_dtype(DType::F16).unwrap(),
-                pad3.to_dtype(DType::F16).unwrap(),
-                pad4.to_dtype(DType::F16).unwrap(),
-            );
+            mhc.to_dtype(DType::F16).unwrap();
+            pad3.to_dtype(DType::F16).unwrap();
+            pad4.to_dtype(DType::F16).unwrap();
             let (f16_in, gs16) =
                 (f_gpu.map(|t| t.to_dtype(DType::F16).unwrap()), gsg.to_dtype(DType::F16).unwrap());
             let fused_f16 = run_fused(&mhc, &pad3, &pad4, &f16_in, &gs16);

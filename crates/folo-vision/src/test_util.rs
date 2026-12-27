@@ -170,13 +170,12 @@ pub(crate) fn make_v2_test_model(
                 && t.name.ends_with(".iou_out.bias")
             {
                 Some(t.tensor.zeros_like().unwrap().add_scalar(ib).unwrap())
-            } else if !randomize_extras && t.name.contains("pad_p") && t.name.ends_with(".weight") {
-                Some(Tensor::rand_uniform(t.tensor.shape().clone(), -0.15, 0.15, &mut rng))
-            } else if randomize_extras
-                && t.name.contains("head.fdr.")
-                && (t.name.ends_with(".weight")
-                    || t.name.ends_with(".bias")
-                    || t.name.ends_with(".step_gamma"))
+            } else if (!randomize_extras && t.name.contains("pad_p") && t.name.ends_with(".weight"))
+                || (randomize_extras
+                    && t.name.contains("head.fdr.")
+                    && (t.name.ends_with(".weight")
+                        || t.name.ends_with(".bias")
+                        || t.name.ends_with(".step_gamma")))
             {
                 Some(Tensor::rand_uniform(t.tensor.shape().clone(), -0.15, 0.15, &mut rng))
             } else if randomize_extras

@@ -105,6 +105,8 @@ struct FoldedDwKey {
 }
 
 type FoldedDwEntry = (FoldedDwKey, Option<(Tensor, Tensor)>);
+// Box, optional class and IoU logits, and the intermediate boxes for auxiliary loss.
+type RefinedLogits = (Tensor, Option<Tensor>, Option<Tensor>, Vec<Tensor>);
 
 /// Weight-shared Looped Fine-Grained Distribution Refinement adapter attached to [`super::LazyAlignHead`].
 ///
@@ -420,7 +422,7 @@ impl LoopedFdrHead {
         mut cls_logits: Option<Tensor>,
         mut iou_logits: Option<Tensor>,
         record_aux: bool,
-    ) -> Result<(Tensor, Option<Tensor>, Option<Tensor>, Vec<Tensor>)> {
+    ) -> Result<RefinedLogits> {
         let cls_ctx = self.project_cls_ctx(feat_cls)?;
         let mut aux = Vec::with_capacity(if record_aux { self.loops } else { 0 });
         for k in 0..self.loops {

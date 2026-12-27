@@ -48,6 +48,9 @@ pub struct LazyAlignHead {
 /// Combined raw outputs returned by [`LazyAlignHead::forward_with_cross_features_and_aux`].
 pub type CrossHeadAuxOutputs = (Tensor, Tensor, Option<Tensor>, Vec<Tensor>, CrossKdFeatures);
 
+// Keep box and IoU logits paired for cat_box_iou, followed by class and auxiliary logits.
+type FlatLevel = ((Tensor, Option<Tensor>), Tensor, Vec<Tensor>);
+
 impl LazyAlignHead {
     /// Construct a `LazyAlignHead` for P3/P4/P5 input channels `in_channels`.
     #[allow(clippy::too_many_arguments)]
@@ -257,14 +260,12 @@ impl LazyAlignHead {
 
     fn flatten_level(
         &self,
-        b: usize,
-        h: usize,
-        w: usize,
+        [b, h, w]: [usize; 3],
         bx: Tensor,
         cx: Tensor,
         ix: Option<Tensor>,
         aux_lv: Vec<Tensor>,
-    ) -> Result<((Tensor, Option<Tensor>), Tensor, Vec<Tensor>)> {
+    ) -> Result<FlatLevel> {
         let bx = Self::flatten_4d(&bx, [b, 4 * self.reg_max, h, w], "box_logits")?;
         let cx = Self::flatten_4d(&cx, [b, self.num_classes, h, w], "cls_logits")?;
         let ix = ix.map(|t| Self::flatten_4d(&t, [b, 1, h, w], "iou_logits")).transpose()?;
@@ -277,7 +278,7 @@ impl LazyAlignHead {
 
     fn assemble_fdr_outputs(
         &self,
-        per_level: Vec<((Tensor, Option<Tensor>), Tensor, Vec<Tensor>)>,
+        per_level: Vec<FlatLevel>,
         n_aux: usize,
     ) -> Result<(Tensor, Tensor, Option<Tensor>, Vec<Tensor>)> {
         let (mut box_outs, mut cls_outs) = (Vec::with_capacity(3), Vec::with_capacity(3));
@@ -324,7 +325,7 @@ impl LazyAlignHead {
                 iou0.clone(),
                 record_aux,
             )?;
-            self.flatten_level(b, h, w, bx, cx, ix, aux_lv)
+            self.flatten_level([b, h, w], bx, cx, ix, aux_lv)
         })?;
         self.assemble_fdr_outputs(per_level, if record_aux { fdr.loops } else { 0 })
     }
@@ -364,7 +365,7 @@ impl LazyAlignHead {
                 }
                 None => (bx0, cx0, iou0, Vec::new()),
             };
-            per_level.push(self.flatten_level(b, h, w, bx, cx, ix, aux_lv)?);
+            per_level.push(self.flatten_level([b, h, w], bx, cx, ix, aux_lv)?);
             box_mids.push(mid);
             cls_aligned.push(aligned);
         }
