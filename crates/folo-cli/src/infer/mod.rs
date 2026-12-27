@@ -814,7 +814,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
             coco_text = Some(s.summary());
         }
     }
-    let diag_out = diag_settings.map(|s| diag::compute(part, &ds.root, &r.detections, s));
+    let diag_out = diag_settings.map(|s| s.diagnose(part, &ds.root, &r.detections, args.coco));
     let per_class: Vec<_> = m
         .per_class
         .iter()
@@ -842,7 +842,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         record["thresholds_saved"] = json!(record_path(path));
     }
     if let Some(d) = &diag_out {
-        record["diagnostics"] = d.json.clone();
+        record["diagnostics"] = json!(d);
     }
     out.record(&record);
     profile::print_effective_human(out, &effective);
@@ -865,7 +865,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         out.human(text.trim_end());
     }
     if let Some(d) = diag_out {
-        for line in d.lines {
+        for line in diag::human_lines(&d) {
             out.human(line);
         }
     }

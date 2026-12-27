@@ -261,7 +261,7 @@ pub fn val_with_spec(
         validate_detector(&model, dataset_arc, &cfg)
     }
     .map_err(engine_error)?;
-    let diagnostics = diag.map(|d| compute_diagnostics(part, &ds.root, &r.detections, d));
+    let diagnostics = diag.map(|d| d.diagnose(part, &ds.root, &r.detections, false));
     let thresholds = Some(r.thresholds().clone());
     let images = r.report.num_images;
     let dataset_revision = hashed.finish(&ds.classes, split, images);
@@ -461,41 +461,48 @@ pub(crate) fn summarize_diagnostics(diags: Vec<ImageDiagnostics>, cfg: ValDiagCo
     }
 }
 
-fn compute_diagnostics(
-    part: &folo_data::FileDataset,
-    root: &Path,
-    detections: &[(usize, Vec<folo_vision::Detection>)],
-    cfg: ValDiagConfig,
-) -> ValDiagnostics {
-    let entries = part.entries();
-    let diags: Vec<ImageDiagnostics> = detections
-        .iter()
-        .filter_map(|(img_idx, preds)| {
-            let entry = entries.get(*img_idx)?;
-            let (w, h) = entry.size.or_else(|| folo_data::probe_size(&entry.image).ok()).unwrap_or((1, 1));
-            let (fw, fh) = (w as f32, h as f32);
-            let truths: Vec<Truth> = entry
-                .boxes
-                .iter()
-                .map(|b| {
-                    let (cx, cy, hw, hh) = (b.cx * fw, b.cy * fh, b.w * fw * 0.5, b.h * fh * 0.5);
-                    Truth { bbox: Xyxy::new(cx - hw, cy - hh, cx + hw, cy + hh), class: b.class }
-                })
-                .collect();
-            let id = folo_data::paths::relative_to(&entry.image, root);
-            Some(diagnose_image(
-                *img_idx as u64,
-                Some(id),
-                preds,
-                &truths,
-                cfg.conf,
-                cfg.tp_iou,
-                cfg.bg_iou,
-                false,
-            ))
-        })
-        .collect();
-    summarize_diagnostics(diags, cfg)
+impl ValDiagConfig {
+    /// Compute a report from retained detections using the caller's matching convention.
+    /// Each front end validates its own limits before validation begins.
+    #[doc(hidden)]
+    pub fn diagnose(
+        self,
+        part: &folo_data::FileDataset,
+        root: &Path,
+        detections: &[(usize, Vec<folo_vision::Detection>)],
+        coco_compatible: bool,
+    ) -> ValDiagnostics {
+        let entries = part.entries();
+        let diags: Vec<ImageDiagnostics> = detections
+            .iter()
+            .filter_map(|(img_idx, preds)| {
+                let entry = entries.get(*img_idx)?;
+                let (w, h) =
+                    entry.size.or_else(|| folo_data::probe_size(&entry.image).ok()).unwrap_or((1, 1));
+                let (fw, fh) = (w as f32, h as f32);
+                let truths: Vec<Truth> = entry
+                    .boxes
+                    .iter()
+                    .map(|b| {
+                        let (cx, cy, hw, hh) = (b.cx * fw, b.cy * fh, b.w * fw * 0.5, b.h * fh * 0.5);
+                        Truth { bbox: Xyxy::new(cx - hw, cy - hh, cx + hw, cy + hh), class: b.class }
+                    })
+                    .collect();
+                let id = folo_data::paths::relative_to(&entry.image, root);
+                Some(diagnose_image(
+                    *img_idx as u64,
+                    Some(id),
+                    preds,
+                    &truths,
+                    self.conf,
+                    self.tp_iou,
+                    self.bg_iou,
+                    coco_compatible,
+                ))
+            })
+            .collect();
+        summarize_diagnostics(diags, self)
+    }
 }
 
 /// Converts a `folo_vision::EvalReport` into the `/eval` API response shape.
