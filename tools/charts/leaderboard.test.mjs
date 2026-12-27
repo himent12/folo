@@ -18,6 +18,7 @@ const entry = {
   name: 'Nano',
 };
 const cli = (rows) => ({ ...meta, leaderboard: rows });
+const svgTexts = (svg) => [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
 
 test('the CLI and Studio agree on eligibility, composite scores and mAP intervals', () => {
   const rows = [
@@ -80,7 +81,7 @@ test('bound wide labels without losing the accessible name', () => {
     for (const narrow of [true, false]) {
       const { svg } = leaderboard(cli([{ ...entry, name }]), { mode: 'dark', narrow });
       assert.ok(svg.includes(name));
-      const labels = [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
+      const labels = svgTexts(svg);
       assert.ok(labels.some((s) => s.includes('…')));
       assert.ok(!labels.some((s) => s.includes(letter.repeat(narrow ? 20 : 11))));
       if (letter === '🚀') assert.ok(!labels.some((s) => s.includes(letter.repeat(narrow ? 15 : 8))));
@@ -90,8 +91,7 @@ test('bound wide labels without losing the accessible name', () => {
 
 test('do not strand a one-character suffix on a second line', () => {
   const names = ['fasteners-n-best', 'yolo26n-pond-int8', 'yolo26n-pond-raw'];
-  const { svg } = leaderboard(cli(names.map((name) => ({ ...entry, name }))));
-  const labels = [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
+  const labels = svgTexts(leaderboard(cli(names.map((name) => ({ ...entry, name })))).svg);
   assert.ok(labels.includes('fasteners-n-best'));
   assert.ok(!labels.some((s) => s.length === 1));
 });
@@ -124,9 +124,7 @@ test('wrapped and shortened labels keep complete graphemes', () => {
   for (const glyph of ['👩🏽‍💻', '🇺🇸', 'e\u0301']) {
     const name = glyph.repeat(30);
     for (const narrow of [true, false]) {
-      const { svg } = leaderboard(cli([{ ...entry, name }]), { narrow });
-      const labels = [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
-      const parts = labels.filter((s) => s.includes(glyph));
+      const parts = svgTexts(leaderboard(cli([{ ...entry, name }]), { narrow }).svg).filter((s) => s.includes(glyph));
       assert.equal(parts.length, narrow ? 1 : 2);
       for (const part of parts) assert.equal(part.replaceAll(glyph, '').replaceAll('…', ''), '');
     }

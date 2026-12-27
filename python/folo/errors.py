@@ -130,5 +130,11 @@ def error_for_status(
     return cls(text, status=status, code=code)
 
 
+def _status_error(status: FoloStatus, message: str) -> FoloError:
+    return _STATUS_MAP[status](message, status=status, code=status.name.lower())
+
+
 def _invalid_config(message: str) -> FoloInvalidConfigError:
-    return FoloInvalidConfigError(message, status=FoloStatus.INVALID_CONFIG, code="invalid_config")
+    err = _status_error(FoloStatus.INVALID_CONFIG, message)
+    assert isinstance(err, FoloInvalidConfigError)
+    return err

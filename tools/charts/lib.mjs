@@ -60,6 +60,16 @@ export function figure({ mode, narrow = false, palette }, { title, subtitle, des
       `<path d="M${n(x)} ${n(base)}V${n(y + r)}q0 ${-n(r)} ${n(r)} ${-n(r)}h${n(width - 2 * r)}q${n(r)} 0 ${n(r)} ${n(r)}V${n(base)}Z" fill="${fill}"${edge ? ` fill-opacity=".22" stroke="${fill}" stroke-width="1.5"` : ''}/>`,
     );
   };
+  const yAxis = (ticks, y, left, end, gap = narrow ? 8 : 12, axisAt = ticks[0]) => {
+    for (const v of ticks) {
+      line(left, y(v), end, y(v), v === axisAt ? axis : grid);
+      text(left - gap, y(v) + 5, v, tick, muted, 400, 'end');
+    }
+  };
+  const whisker = (x1, x2, y, stroke, width, capWidth = 2, capStart = true) => {
+    line(x1, y, x2, y, stroke, width);
+    for (const cx of capStart ? [x1, x2] : [x2]) line(cx, y - 6, cx, y + 6, stroke, capWidth);
+  };
   const tick = narrow ? 13 : 15,
     body = narrow ? 14 : 17;
   const top = narrow ? 84 : 106;
@@ -111,6 +121,8 @@ export function figure({ mode, narrow = false, palette }, { title, subtitle, des
     rect,
     point,
     column,
+    yAxis,
+    whisker,
     finish,
     out,
   };

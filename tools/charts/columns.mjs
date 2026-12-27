@@ -31,10 +31,7 @@ export function columns(opts, spec) {
     else g.rect(x, ky - 9, 14, 14, key(s), 2);
     text(x + 21, ky + 3, s.label, narrow ? 13 : 16, g.ink, 500);
   });
-  for (const v of ticks) {
-    line(left, y(v), end, y(v), v === 0 ? g.axis : g.grid);
-    text(left - (narrow ? 7 : 12), y(v) + 5, v, tick, g.muted, 400, 'end');
-  }
+  g.yAxis(ticks, y, left, end, narrow ? 7 : 12, 0);
   groups.forEach((group, i) => {
     const mid = left + (i + 0.5) * band;
     if (group.values.length !== series.length) throw new Error('Missing column');

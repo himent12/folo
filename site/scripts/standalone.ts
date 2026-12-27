@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { build } from 'vite';
-import { BLOB_URL, DIST_DIR, REPO_DIR, SITE_DIR } from './config.ts';
+import { BLOB_URL, DIST_DIR, SITE_DIR, chartDataUri } from './config.ts';
 import { detectorComparison } from './detectors.ts';
 import { LOGO } from './layout.ts';
 import { escapeHtml } from './markdown.ts';
@@ -24,9 +24,6 @@ const css = bundle.output.find((file) => file.type === 'asset' && file.fileName.
 if (entry?.type !== 'chunk' || css?.type !== 'asset') throw new Error('Missing detector code or styles');
 
 const style = (file: string) => readFileSync(resolve(SITE_DIR, 'src/styles', file + '.css'), 'utf8');
-const fallback = (suffix: string) =>
-  'data:image/svg+xml;base64,' +
-  readFileSync(resolve(REPO_DIR, 'docs/img/charts/models-v2-' + suffix + '.svg')).toString('base64');
 const data = escapeHtml(JSON.stringify(detectorComparison()));
 const html = `<!doctype html>
 <html lang="en">
@@ -52,10 +49,10 @@ footer a { text-decoration: underline; text-underline-offset: 3px; }
 <header>${LOGO}<h1>FOLO models-v2 and YOLO26</h1></header>
 <div class="prose">
 <p><picture>
-  <source media="screen and (prefers-color-scheme: dark) and (max-width: 639px)" srcset="${fallback('narrow-dark')}">
-  <source media="screen and (max-width: 639px)" srcset="${fallback('narrow-light')}">
-  <source media="screen and (prefers-color-scheme: dark)" srcset="${fallback('dark')}">
-  <img src="${fallback('light')}" data-detectors="${data}" alt="COCO AP with edge refinement versus download size. FOLO Nano scores 40.36 and Small 45.73. With the default end-to-end head, YOLO26n scores 40.28 and YOLO26s 47.73.">
+  <source media="screen and (prefers-color-scheme: dark) and (max-width: 639px)" srcset="${chartDataUri('narrow-dark')}">
+  <source media="screen and (max-width: 639px)" srcset="${chartDataUri('narrow-light')}">
+  <source media="screen and (prefers-color-scheme: dark)" srcset="${chartDataUri('dark')}">
+  <img src="${chartDataUri('light')}" data-detectors="${data}" alt="COCO AP with edge refinement versus download size. FOLO Nano scores 40.36 and Small 45.73. With the default end-to-end head, YOLO26n scores 40.28 and YOLO26s 47.73.">
 </picture></p>
 </div>
 <footer>

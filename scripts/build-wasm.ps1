@@ -20,9 +20,10 @@ $want = $m.Groups[1].Value
 
 $candidates = @('wasm-bindgen') + $(if ($env:FOLO_TOOLS) { Join-Path $env:FOLO_TOOLS 'bin\wasm-bindgen.exe' })
 $bindgen = $candidates | ForEach-Object { (Get-Command $_ -ErrorAction SilentlyContinue).Source } | Where-Object { $_ } | Select-Object -First 1
-if (-not $bindgen) { throw "build-wasm.ps1: wasm-bindgen not found; install it with: cargo install wasm-bindgen-cli --version $want --locked" }
+$installHint = "cargo install wasm-bindgen-cli --version $want --locked"
+if (-not $bindgen) { throw "build-wasm.ps1: wasm-bindgen not found; install it with: $installHint" }
 $have = ((& $bindgen --version) -split ' ')[1]
-if ($have -ne $want) { throw "build-wasm.ps1: $bindgen is $have but Cargo.lock has wasm-bindgen $want; install the matching CLI: cargo install wasm-bindgen-cli --version $want --locked" }
+if ($have -ne $want) { throw "build-wasm.ps1: $bindgen is $have but Cargo.lock has wasm-bindgen $want; install the matching CLI: $installHint" }
 
 $env:RUSTFLAGS = (($env:RUSTFLAGS, '-C target-feature=+simd128') -join ' ').Trim()
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }

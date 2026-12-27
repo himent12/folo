@@ -28,24 +28,22 @@ bindgen=""
 for c in wasm-bindgen "${FOLO_TOOLS:-.}/bin/wasm-bindgen"; do
   if command -v "$c" >/dev/null 2>&1; then bindgen=$c; break; fi
 done
-[ -n "$bindgen" ] || { echo "build-wasm.sh: wasm-bindgen not found; install it with: cargo install wasm-bindgen-cli --version $want --locked" >&2; exit 1; }
+install_hint="cargo install wasm-bindgen-cli --version $want --locked"
+[ -n "$bindgen" ] || { echo "build-wasm.sh: wasm-bindgen not found; install it with: $install_hint" >&2; exit 1; }
 have=$("$bindgen" --version | awk '{print $2}')
 if [ "$have" != "$want" ]; then
   echo "build-wasm.sh: $bindgen is $have but Cargo.lock has wasm-bindgen $want; install the matching CLI:" >&2
-  echo "  cargo install wasm-bindgen-cli --version $want --locked" >&2
+  echo "  $install_hint" >&2
   exit 1
 fi
 
 RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+simd128"
 export RUSTFLAGS
 target_dir=${CARGO_TARGET_DIR:-$root/target}
-if [ "$profile" = release ]; then
-  cargo build --manifest-path "$root/Cargo.toml" $locked --release --target "$target" -p folo-wasm
-  wasm="$target_dir/$target/release/folo_wasm.wasm"
-else
-  cargo build --manifest-path "$root/Cargo.toml" $locked --target "$target" -p folo-wasm
-  wasm="$target_dir/$target/debug/folo_wasm.wasm"
-fi
+rel_flag=""; out_profile=debug
+[ "$profile" = release ] && { rel_flag=--release; out_profile=release; }
+cargo build --manifest-path "$root/Cargo.toml" $locked $rel_flag --target "$target" -p folo-wasm
+wasm="$target_dir/$target/$out_profile/folo_wasm.wasm"
 
 mkdir -p "$out"
 "$bindgen" --target web --out-dir "$out" "$wasm"

@@ -21,10 +21,7 @@ export function downloads(opts, { rows }) {
   const x = scale(0, 22, left, end),
     y = scale(36, 50, bottom, top);
   text(pad, g.top + 9, 'AP ↑', tick, g.secondary, 500);
-  for (let v = 36; v <= 50; v += 2) {
-    line(left, y(v), end, y(v), v === 36 ? g.axis : g.grid);
-    text(left - (tiny ? 8 : 14), y(v) + 5, v, tick, g.muted, 400, 'end');
-  }
+  g.yAxis([36, 38, 40, 42, 44, 46, 48, 50], y, left, end, tiny ? 8 : 14);
   for (const v of [0, 5, 10, 15, 20]) {
     line(x(v), top, x(v), bottom, g.grid, 1, '3 5');
     text(x(v), bottom + 23, v, tick, g.muted, 400, 'middle');

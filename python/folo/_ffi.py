@@ -9,20 +9,31 @@ import os
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
 
 from .errors import (
     FoloAbiMismatchError,
-    FoloInternalError,
-    FoloInvalidHandleError,
-    FoloInvalidUtf8Error,
     FoloLibraryNotFoundError,
     FoloStatus,
     _invalid_config,
+    _status_error,
     error_for_status,
 )
 
 EXPECTED_ABI_VERSION = 1
+_MAX_U32 = 0xFFFFFFFF
+PathLike = Union[str, os.PathLike[str]]
+_H = TypeVar("_H", bound="_NativeHandle")
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _require_bool(val: Any, *, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise _invalid_config(f"{name} must be a bool, got {type(val).__name__}")
+    return val
 
 
 class CFoloDetection(ctypes.Structure):
@@ -131,11 +142,7 @@ def encode_cstr(value: Optional[str], *, name: str = "string") -> Optional[bytes
     try:
         return value.encode("utf-8")
     except UnicodeEncodeError as exc:
-        raise FoloInvalidUtf8Error(
-            f"{name} is not valid UTF-8: {exc}",
-            status=FoloStatus.INVALID_UTF8,
-            code="invalid_utf8",
-        ) from exc
+        raise _status_error(FoloStatus.INVALID_UTF8, f"{name} is not valid UTF-8: {exc}") from exc
 
 
 def _options(**values: Any) -> Dict[str, Any]:
@@ -240,15 +247,14 @@ class FoloLib:
 
     def _bind_symbols(self) -> None:
         lib = self._cdll
-        c_void_p = ctypes.c_void_p
-        c_char_p = ctypes.c_char_p
-        c_int32 = ctypes.c_int32
-        c_uint32 = ctypes.c_uint32
-        c_size_t = ctypes.c_size_t
-        p_void_p = ctypes.POINTER(c_void_p)
-        p_pred_p = ctypes.POINTER(ctypes.POINTER(CFoloPrediction))
-        p_batch_p = ctypes.POINTER(ctypes.POINTER(CFoloBatchPrediction))
-        p_tracks_p = ctypes.POINTER(ctypes.POINTER(CFoloTrackList))
+        vp, cp, i32, u32, sz = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_uint32, ctypes.c_size_t
+        p_vp, p_img, p_det = ctypes.POINTER(vp), ctypes.POINTER(CFoloImageView), ctypes.POINTER(CFoloDetection)
+        p_pred, p_batch, p_trk = (
+            ctypes.POINTER(CFoloPrediction),
+            ctypes.POINTER(CFoloBatchPrediction),
+            ctypes.POINTER(CFoloTrackList),
+        )
+        pp_pred, pp_batch, pp_trk = ctypes.POINTER(p_pred), ctypes.POINTER(p_batch), ctypes.POINTER(p_trk)
 
         def bind(name: str, argtypes: List[Any], restype: Any) -> Any:
             try:
@@ -257,87 +263,40 @@ class FoloLib:
                 raise FoloLibraryNotFoundError(
                     f"loaded library {self.path} is missing required symbol `{name}`"
                 ) from exc
-            fn.argtypes = argtypes
-            fn.restype = restype
+            fn.argtypes, fn.restype = argtypes, restype
             return fn
 
         # Version, diagnostics, and heap string cleanup
-        self.folo_abi_version = bind("folo_abi_version", [], c_uint32)
-        self.folo_version = bind("folo_version", [], c_char_p)
-        self.folo_last_error = bind("folo_last_error", [], c_char_p)
-        self.folo_last_error_code = bind("folo_last_error_code", [], c_char_p)
+        self.folo_abi_version = bind("folo_abi_version", [], u32)
+        self.folo_version = bind("folo_version", [], cp)
+        self.folo_last_error = bind("folo_last_error", [], cp)
+        self.folo_last_error_code = bind("folo_last_error_code", [], cp)
         self.folo_clear_error = bind("folo_clear_error", [], None)
-        self.folo_string_free = bind("folo_string_free", [c_void_p], None)
-
+        self.folo_string_free = bind("folo_string_free", [vp], None)
         # Devices
-        self.folo_devices_json = bind("folo_devices_json", [p_void_p], c_int32)
-
+        self.folo_devices_json = bind("folo_devices_json", [p_vp], i32)
         # Detector lifecycle, inference, and profiling
-        self.folo_detector_load = bind("folo_detector_load", [c_char_p, c_char_p, p_void_p], c_int32)
-        self.folo_detector_info_json = bind("folo_detector_info_json", [c_void_p, p_void_p], c_int32)
-        self.folo_detector_free = bind("folo_detector_free", [c_void_p], None)
-
-        self.folo_detector_predict_file = bind(
-            "folo_detector_predict_file", [c_void_p, c_char_p, c_char_p, p_pred_p], c_int32
-        )
-        self.folo_detector_predict_rgb = bind(
-            "folo_detector_predict_rgb",
-            [c_void_p, c_void_p, c_size_t, c_uint32, c_uint32, c_char_p, p_pred_p],
-            c_int32,
-        )
-        self.folo_detector_predict_rgba = bind(
-            "folo_detector_predict_rgba",
-            [c_void_p, c_void_p, c_size_t, c_uint32, c_uint32, c_char_p, p_pred_p],
-            c_int32,
-        )
-        self.folo_detector_predict_image = bind(
-            "folo_detector_predict_image",
-            [c_void_p, ctypes.POINTER(CFoloImageView), c_char_p, p_pred_p],
-            c_int32,
-        )
-        self.folo_detector_predict_batch_files = bind(
-            "folo_detector_predict_batch_files",
-            [c_void_p, ctypes.POINTER(c_char_p), c_size_t, c_char_p, p_batch_p],
-            c_int32,
-        )
-        self.folo_detector_predict_batch_rgb = bind(
-            "folo_detector_predict_batch_rgb",
-            [c_void_p, ctypes.POINTER(CFoloImageView), c_size_t, c_char_p, p_batch_p],
-            c_int32,
-        )
-        self.folo_prediction_free = bind(
-            "folo_prediction_free", [ctypes.POINTER(CFoloPrediction)], None
-        )
-        self.folo_batch_prediction_free = bind(
-            "folo_batch_prediction_free", [ctypes.POINTER(CFoloBatchPrediction)], None
-        )
-
-        self.folo_detector_profile_file = bind(
-            "folo_detector_profile_file", [c_void_p, c_char_p, c_char_p, p_void_p], c_int32
-        )
-        self.folo_detector_profile_rgb = bind(
-            "folo_detector_profile_rgb",
-            [c_void_p, c_void_p, c_size_t, c_uint32, c_uint32, c_char_p, p_void_p],
-            c_int32,
-        )
-
+        self.folo_detector_load = bind("folo_detector_load", [cp, cp, p_vp], i32)
+        self.folo_detector_info_json = bind("folo_detector_info_json", [vp, p_vp], i32)
+        self.folo_detector_free = bind("folo_detector_free", [vp], None)
+        self.folo_detector_predict_file = bind("folo_detector_predict_file", [vp, cp, cp, pp_pred], i32)
+        self.folo_detector_predict_rgb = bind("folo_detector_predict_rgb", [vp, vp, sz, u32, u32, cp, pp_pred], i32)
+        self.folo_detector_predict_rgba = bind("folo_detector_predict_rgba", [vp, vp, sz, u32, u32, cp, pp_pred], i32)
+        self.folo_detector_predict_image = bind("folo_detector_predict_image", [vp, p_img, cp, pp_pred], i32)
+        self.folo_detector_predict_batch_files = bind("folo_detector_predict_batch_files", [vp, ctypes.POINTER(cp), sz, cp, pp_batch], i32)
+        self.folo_detector_predict_batch_rgb = bind("folo_detector_predict_batch_rgb", [vp, p_img, sz, cp, pp_batch], i32)
+        self.folo_prediction_free = bind("folo_prediction_free", [p_pred], None)
+        self.folo_batch_prediction_free = bind("folo_batch_prediction_free", [p_batch], None)
+        self.folo_detector_profile_file = bind("folo_detector_profile_file", [vp, cp, cp, p_vp], i32)
+        self.folo_detector_profile_rgb = bind("folo_detector_profile_rgb", [vp, vp, sz, u32, u32, cp, p_vp], i32)
         # ByteTrack multi-object tracker
-        self.folo_tracker_new = bind("folo_tracker_new", [c_char_p, p_void_p], c_int32)
-        self.folo_tracker_update = bind(
-            "folo_tracker_update",
-            [c_void_p, ctypes.POINTER(CFoloDetection), c_size_t, p_tracks_p],
-            c_int32,
-        )
-        self.folo_tracker_reset = bind("folo_tracker_reset", [c_void_p], c_int32)
-        self.folo_tracker_free = bind("folo_tracker_free", [c_void_p], None)
-        self.folo_track_list_free = bind(
-            "folo_track_list_free", [ctypes.POINTER(CFoloTrackList)], None
-        )
-
+        self.folo_tracker_new = bind("folo_tracker_new", [cp, p_vp], i32)
+        self.folo_tracker_update = bind("folo_tracker_update", [vp, p_det, sz, pp_trk], i32)
+        self.folo_tracker_reset = bind("folo_tracker_reset", [vp], i32)
+        self.folo_tracker_free = bind("folo_tracker_free", [vp], None)
+        self.folo_track_list_free = bind("folo_track_list_free", [p_trk], None)
         # Model export
-        self.folo_export = bind(
-            "folo_export", [c_char_p, c_char_p, c_char_p, c_char_p, p_void_p], c_int32
-        )
+        self.folo_export = bind("folo_export", [cp, cp, cp, cp, p_vp], i32)
 
     def check(self, rc: int) -> None:
         """Raises the matching :class:`FoloError` subclass if ``rc != FOLO_OK``."""
@@ -353,11 +312,7 @@ class FoloLib:
         """Borrow a result inside its caller's matching try/finally free."""
         self.check(rc)
         if not ptr:
-            raise FoloInternalError(
-                f"native {operation} returned NULL pointer",
-                status=FoloStatus.INTERNAL,
-                code="internal",
-            )
+            raise _status_error(FoloStatus.INTERNAL, f"native {operation} returned NULL pointer")
         return ptr.contents
 
     def _call_json(self, fn: Callable[..., int], *args: Any) -> Dict[str, Any]:
@@ -411,14 +366,20 @@ class _NativeHandle:
         self._kind = kind
         self._free = free
 
+    def _open(self, fn: Callable[..., int], *args: Any) -> None:
+        handle = ctypes.c_void_p()
+        self._lib.check(fn(*args, ctypes.byref(handle)))
+        self._handle = handle
+
     def _require_handle_unlocked(self) -> ctypes.c_void_p:
         if self._handle is None or not self._handle.value:
-            raise FoloInvalidHandleError(
-                f"{self._kind} handle has been closed",
-                status=FoloStatus.INVALID_HANDLE,
-                code="invalid_handle",
-            )
+            raise _status_error(FoloStatus.INVALID_HANDLE, f"{self._kind} handle has been closed")
         return self._handle
+
+    def __enter__(self: _H) -> _H:
+        with self._lock:
+            self._require_handle_unlocked()
+        return self
 
     @property
     def closed(self) -> bool:

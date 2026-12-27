@@ -1,42 +1,23 @@
 // Keep the browser payload small. Load the raw records only while building the documentation.
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { REPO_DIR } from './config.ts';
+import { readRepoJson } from './config.ts';
 
 export const detectorSources = ['tools/charts/data.json', 'bench/baselines/results-matched-cpu1.json'];
 
 interface Model {
-  model: string;
-  bytes: number;
-  params: number;
-  gflops: number;
-  rank?: number[];
-  edges?: number[];
-  nms?: number[];
-  e2e?: number[];
+  model: string; bytes: number; params: number; gflops: number;
+  rank?: number[]; edges?: number[]; nms?: number[]; e2e?: number[];
 }
 interface TimingRecord {
-  device: string;
-  cpu: string;
-  precision: string;
-  rayon_threads: number;
-  torch_threads: number;
-  imgsz: number;
-  rect: boolean;
-  batch: number;
-  conf: number;
-  max_det: number;
-  folo: { fusion: string; score: string; iou: number };
-  yolo_nms_iou: number;
-  val2017: number[];
+  device: string; cpu: string; precision: string; rayon_threads: number; torch_threads: number;
+  imgsz: number; rect: boolean; batch: number; conf: number; max_det: number;
+  folo: { fusion: string; score: string; iou: number }; yolo_nms_iou: number; val2017: number[];
   measurements: Record<string, { calls: number; median_ms: number; p90_ms: number; round_medians_ms: number[] }>;
 }
 
 /** Package only the metrics needed for the plot, table and client-side exports. */
 export function detectorComparison() {
-  const read = (file: string) => JSON.parse(readFileSync(resolve(REPO_DIR, file), 'utf8'));
-  const { metrics, rows } = read(detectorSources[0]).detectors as { metrics: string[]; rows: Model[] };
-  const run: TimingRecord = read(detectorSources[1]);
+  const { metrics, rows } = readRepoJson<{ detectors: { metrics: string[]; rows: Model[] } }>(detectorSources[0]).detectors;
+  const run = readRepoJson<TimingRecord>(detectorSources[1]);
   if (
     run.device !== 'cpu' ||
     !run.cpu.includes('i7-14700KF') ||
@@ -60,20 +41,12 @@ export function detectorComparison() {
   const models = rows.flatMap((row) => {
     const { model, bytes, params, gflops } = row;
     const folo = model.startsWith('folo-');
-    const modes = folo ? (['rank', 'edges'] as const) : (['e2e', 'nms'] as const);
-    return modes.map((mode) => {
-      const key = `${model}/${mode}`;
-      const time = run.measurements[key];
+    return (folo ? (['rank', 'edges'] as const) : (['e2e', 'nms'] as const)).map((mode) => {
+      const key = `${model}/${mode}`, time = run.measurements[key];
       if (!time) throw new Error(`Missing CPU measurements for ${key}`);
       const costs = [bytes / 1e6, params / 1e6, gflops, time.median_ms, time.p90_ms];
-      const rounds = time.round_medians_ms;
-      const scores = row[mode];
-      if (
-        time.calls !== 512 ||
-        rounds.length !== 8 ||
-        scores?.length !== metrics.length ||
-        ![...scores, ...costs, ...rounds].every(Number.isFinite)
-      ) {
+      const rounds = time.round_medians_ms, scores = row[mode];
+      if (time.calls !== 512 || rounds.length !== 8 || scores?.length !== metrics.length || ![...scores, ...costs, ...rounds].every(Number.isFinite)) {
         throw new Error(`Incomplete benchmark data for ${key}`);
       }
       return { model, folo, mode, scores, costs, roundMin: Math.min(...rounds), roundMax: Math.max(...rounds) };

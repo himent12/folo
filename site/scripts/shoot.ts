@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 import { preview } from 'vite';
-import { DIST_DIR, SITE_DIR } from './config.ts';
+import { DIST_DIR, SITE_DIR, browserOptions } from './config.ts';
 
 const args = process.argv.slice(2), full = args.includes('--full'), pages = args.filter((a) => !a.startsWith('--'));
 const targets = pages.length ? pages : ['', 'cli/'], outDir = resolve(SITE_DIR, 'shots');
@@ -12,7 +12,7 @@ mkdirSync(outDir, { recursive: true });
 
 const server = await preview({ root: DIST_DIR, build: { outDir: DIST_DIR }, preview: { port: 4179, strictPort: false }, configFile: false, logLevel: 'error' });
 const base = (server.resolvedUrls?.local[0] ?? 'http://localhost:4179/').replace(/\/?$/, '/');
-const browser = await chromium.launch({ channel: 'chrome' });
+const browser = await chromium.launch(browserOptions());
 try {
   for (const [vp, size] of Object.entries(VIEWPORTS)) {
     for (const theme of ['dark', 'light'] as const) {

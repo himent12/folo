@@ -183,6 +183,11 @@ class TestImageNormalization(unittest.TestCase):
             bytes([3, 2, 1, 255, 6, 5, 4, 128]),
         )
 
+        padded_bgra = bytearray(bgr4[:4] + b"\xaa\xbb" + bgr4[4:])
+        swapped = _memory(folo.ImageInput(padded_bgra, 1, 2, 4, stride_bytes=6, bgr=True))
+        self.assertEqual(_pixels(swapped), _pixels(norm_bgra))
+        self.assertEqual(padded_bgra, bgr4[:4] + b"\xaa\xbb" + bgr4[4:])
+
         # Duck-typed __array_interface__ zero-copy (contiguous, offset, row-strided, and bgr=True without tobytes)
         buf = bytearray(rgb)
         fake_arr = _FakeArray(buf, (2, 2, 3), "|u1", strides=None)
@@ -228,40 +233,27 @@ class TestImageNormalization(unittest.TestCase):
         self.assertEqual(_pixels(norm_mv3d_bgr), bytes(expected_bgr))
 
         # Non-contiguous 2-D padded byte memoryview preserves per-row padding width when packed
-        rows4_pad = bytearray(4 * 8)
-        for r in range(4):
-            rows4_pad[r * 8 : r * 8 + 6] = rows4[r * 6 : r * 6 + 6]
-            rows4_pad[r * 8 + 6 : r * 8 + 8] = bytes([0xAA, 0xBB])
+        rows4_pad = _helpers.pad_rows(bytes(rows4), 6, 4, 8, fill=bytes([0xAA, 0xBB]))
         mv_2d_pad = memoryview(rows4_pad).cast("B", shape=(4, 8))[::2]
         self.assertFalse(mv_2d_pad.c_contiguous)
         for declared_stride in (8, 16):
             norm_pad_rgb = _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride))
-            self.assertEqual(norm_pad_rgb.stride_bytes, 8)
-            self.assertEqual(norm_pad_rgb.to_tight_rgb_bytes(), (expected_rgb, 2, 2))
-
-            norm_pad_bgr = _memory(
-                folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride, bgr=True)
-            )
-            self.assertEqual(norm_pad_bgr.stride_bytes, 0)
-            self.assertEqual(_pixels(norm_pad_bgr), bytes(expected_bgr))
+            self.assertEqual((norm_pad_rgb.stride_bytes, norm_pad_rgb.to_tight_rgb_bytes()), (8, (expected_rgb, 2, 2)))
+            norm_pad_bgr = _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride, bgr=True))
+            self.assertEqual((norm_pad_bgr.stride_bytes, _pixels(norm_pad_bgr)), (0, bytes(expected_bgr)))
         # Explicit tight (stride_bytes=0) still rejects a padded 2-D view cleanly
         with self.assertRaises(FoloInvalidImageError):
             _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=0))
 
         # Row-strided duck array (row stride 10 > 6) stays zero-copy!
-        padded = bytearray(20)
-        padded[0:6] = rgb[0:6]
-        padded[10:16] = rgb[6:12]
+        padded = _helpers.pad_rows(rgb, 6, 2, 10)
         strided_arr = _FakeArray(padded, (2, 2, 3), "|u1", strides=(10, 3, 1))
         norm_strided = _memory(strided_arr)
-        self.assertEqual(norm_strided.ptr, strided_arr.__array_interface__["data"][0])
-        self.assertEqual(norm_strided.stride_bytes, 10)
-        tight_bytes, w, h = norm_strided.to_tight_rgb_bytes()
-        self.assertEqual((tight_bytes, w, h), (rgb, 2, 2))
+        self.assertEqual((norm_strided.ptr, norm_strided.stride_bytes), (strided_arr.__array_interface__["data"][0], 10))
+        self.assertEqual(norm_strided.to_tight_rgb_bytes(), (rgb, 2, 2))
 
         swapped = _memory(strided_arr, bgr=True)
-        self.assertEqual(swapped.stride_bytes, 0)
-        self.assertEqual(_pixels(swapped), bytes([2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9]))
+        self.assertEqual((swapped.stride_bytes, _pixels(swapped)), (0, bytes([2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9])))
 
         # Explicit tight stride with trailing bytes trims cleanly in to_tight_rgb_bytes()
         norm_trailing = _memory(folo.ImageInput(rgb + b"\x99\x88\x77\x66", 2, 2, 3, stride_bytes=6))
@@ -286,6 +278,15 @@ class TestImageNormalization(unittest.TestCase):
                 data.append(1)
             del norm
             data.append(1)
+
+    def test_short_strided_buffer_diagnostics(self) -> None:
+        for bgr, expected in (
+            (False, "strided image buffer too short: expected >= 14 bytes, got 12"),
+            (True, "image buffer length (12) is smaller than required (14 bytes)"),
+        ):
+            with self.subTest(bgr=bgr), self.assertRaises(FoloInvalidImageError) as ctx:
+                normalize_source(folo.ImageInput(bytes(12), 2, 2, stride_bytes=8, bgr=bgr))
+            self.assertEqual(ctx.exception.message, expected)
 
     def test_invalid_image_inputs_rejected(self) -> None:
         for bad in (
@@ -377,84 +378,48 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
             r2 = trk.update([(12.0, 11.0, 52.0, 51.0, 0.85, 7)])
             self.assertEqual(len(r2), 1)
             self.assertEqual(r2[0].hits, 2)
-            with self.assertRaises(FoloInvalidConfigError):
-                trk.update("not-a-list")  # type: ignore[arg-type]
-            with self.assertRaises(FoloInvalidConfigError):
-                trk.update([(0.0, 0.0, 10.0, 10.0, 0.9, 2**32)])
-            with self.assertRaises(FoloInvalidConfigError):
-                trk.update([(0.0, 0.0, 10.0, 10.0, "bad", 0)])  # type: ignore[list-item]
-            with self.assertRaises(FoloInvalidConfigError):
-                trk.update([folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.9, True)])  # type: ignore[arg-type]
-            with self.assertRaises(FoloInvalidConfigError):
-                trk.update([folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.9, 1.5)])  # type: ignore[arg-type]
-            with self.assertRaises(FoloInvalidConfigError):
-                trk.update([(0.0, 0.0, 10.0, 10.0, 0.9, 0)], class_names="person")  # type: ignore[arg-type]
+            for bad_args, bad_kwargs in (
+                (("not-a-list",), {}),
+                (([(0.0, 0.0, 10.0, 10.0, 0.9, 2**32)],), {}),
+                (([(0.0, 0.0, 10.0, 10.0, "bad", 0)],), {}),
+                (([folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.9, True)],), {}),  # type: ignore[arg-type]
+                (([folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.9, 1.5)],), {}),  # type: ignore[arg-type]
+                (([(0.0, 0.0, 10.0, 10.0, 0.9, 0)],), {"class_names": "person"}),
+            ):
+                with self.assertRaises(FoloInvalidConfigError):
+                    trk.update(*bad_args, **bad_kwargs)  # type: ignore[arg-type]
 
     def test_profile_report_schema_and_strict_bool_options(self) -> None:
         raw = {
-            "arch": "folo-n",
-            "device": "cpu",
-            "precision": "f32",
-            "task": "predict",
-            "probe_size": {"width": 640, "height": 426},
-            "probe_source": "image",
-            "warmup": 1,
-            "repeats": 3,
-            "budget_ms": 50.0,
-            "recommended": "balanced",
-            "selected": "balanced",
-            "overridden": False,
-            "meets_budget": True,
-            "reason": "fits budget",
-            "presets": [
-                {
-                    "preset": "balanced",
-                    "median_ms": 20.0,
-                    "p90_ms": 22.0,
-                    "p95_ms": 23.0,
-                    "min_ms": 19.0,
-                    "max_ms": 24.0,
-                    "preprocess_ms": 1.0,
-                    "inference_ms": 18.0,
-                    "postprocess_ms": 1.0,
-                    "mean_detections": 18.0,
-                    "meets_budget": True,
-                    "effective": {
-                        "preset": "balanced",
-                        "task": "predict",
-                        "checkpoint_profile": "coco_o2m",
-                        "imgsz": 640,
-                        "rect": True,
-                        "conf": 0.25,
-                        "iou": 0.78,
-                        "max_det": 300,
-                        "multi_label": False,
-                        "head": "o2m",
-                        "fusion": "sebf",
-                        "fusion_iou": 0.78,
-                        "score": "dfl-rank",
-                        "nms_kind": "soft_gaussian",
-                        "nms_sigma": 0.5,
-                        "iou_alpha": 0.0,
-                        "refine_edges": False,
-                    },
-                }
-            ],
+            "arch": "folo-n", "device": "cpu", "precision": "f32", "task": "predict",
+            "probe_size": {"width": 640, "height": 426}, "probe_source": "image",
+            "warmup": 1, "repeats": 3, "budget_ms": 50.0, "recommended": "balanced",
+            "selected": "balanced", "overridden": False, "meets_budget": True, "reason": "fits budget",
+            "presets": [{
+                "preset": "balanced", "median_ms": 20.0, "p90_ms": 22.0, "p95_ms": 23.0,
+                "min_ms": 19.0, "max_ms": 24.0, "preprocess_ms": 1.0, "inference_ms": 18.0,
+                "postprocess_ms": 1.0, "mean_detections": 18.0, "meets_budget": True,
+                "effective": {
+                    "preset": "balanced", "task": "predict", "checkpoint_profile": "coco_o2m",
+                    "imgsz": 640, "rect": True, "conf": 0.25, "iou": 0.78, "max_det": 300,
+                    "multi_label": False, "head": "o2m", "fusion": "sebf", "fusion_iou": 0.78,
+                    "score": "dfl-rank", "nms_kind": "soft_gaussian", "nms_sigma": 0.5,
+                    "iou_alpha": 0.0, "refine_edges": False,
+                },
+            }],
         }
+        self.assertIs(type(folo.ProfileReport.from_dict({"budget_ms": 50}).budget_ms), int)
         rep = folo.ProfileReport.from_dict(raw)
-        self.assertEqual(rep.arch, "folo-n")
-        self.assertEqual((rep.probe_width, rep.probe_height), (640, 426))
-        self.assertEqual(rep.checkpoint_profile, "coco_o2m")
+        self.assertEqual((rep.arch, rep.probe_width, rep.probe_height, rep.checkpoint_profile), ("folo-n", 640, 426, "coco_o2m"))
         self.assertEqual(len(rep.presets), 1)
         e = rep.presets[0]
-        self.assertAlmostEqual(e.fps, 50.0)
-        self.assertAlmostEqual(e.p95_ms, 23.0)
-        self.assertAlmostEqual(e.preprocess_ms, 1.0)
-        self.assertAlmostEqual(e.inference_ms, 18.0)
-        self.assertAlmostEqual(e.postprocess_ms, 1.0)
-        self.assertAlmostEqual(e.mean_detections, 18.0)
+        for got, want in (
+            (e.fps, 50.0), (e.p95_ms, 23.0), (e.preprocess_ms, 1.0),
+            (e.inference_ms, 18.0), (e.postprocess_ms, 1.0), (e.mean_detections, 18.0),
+            (e.effective.nms_sigma or 0.0, 0.5),
+        ):
+            self.assertAlmostEqual(got, want)
         self.assertTrue(e.meets_budget)
-        self.assertAlmostEqual(e.effective.nms_sigma or 0.0, 0.5)
 
         # Non-bool flags and duplicate per_class_conf keys are rejected cleanly
         with self.assertRaises(FoloInvalidConfigError):
@@ -463,20 +428,16 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
             folo.Detector("a.folo", device="cpu", tensor_cores="yes")  # type: ignore[arg-type]
 
     def test_detector_load_error_mapping(self) -> None:
-        with self.assertRaises(FoloInvalidConfigError) as ctx:
-            folo.Detector("", device="cpu")
-        self.assertEqual(ctx.exception.status, FoloStatus.INVALID_CONFIG)
-
-        with self.assertRaises(FoloIoError) as ctx_io:
-            folo.Detector("/nonexistent/does_not_exist.folo", device="cpu")
-        self.assertEqual(ctx_io.exception.status, FoloStatus.IO)
-
-        with self.assertRaises(FoloDeviceNotFoundError) as ctx_dev:
-            folo.Detector("/nonexistent/does_not_exist.folo", device="gpu:9999")
-        self.assertEqual(ctx_dev.exception.status, FoloStatus.DEVICE_NOT_FOUND)
-
-        with self.assertRaises(FoloInvalidConfigError):
-            folo.Detector("/nonexistent/does_not_exist.folo", device="cpu", precision="bf16")
+        missing = "/nonexistent/does_not_exist.folo"
+        for args, kwargs, exc_cls, status in (
+            (("",), {"device": "cpu"}, FoloInvalidConfigError, FoloStatus.INVALID_CONFIG),
+            ((missing,), {"device": "cpu"}, FoloIoError, FoloStatus.IO),
+            ((missing,), {"device": "gpu:9999"}, FoloDeviceNotFoundError, FoloStatus.DEVICE_NOT_FOUND),
+            ((missing,), {"device": "cpu", "precision": "bf16"}, FoloInvalidConfigError, FoloStatus.INVALID_CONFIG),
+        ):
+            with self.assertRaises(exc_cls) as ctx:
+                folo.Detector(*args, **kwargs)
+            self.assertEqual(ctx.exception.status, status)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,6 @@ const getHighlighter = () => (highlighter ??= createHighlighter({ themes: [creat
 
 export const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 export const attr = (tok: Token, name: string) => String(tok.attrGet(name) ?? '');
-export const copyButton = () => COPY_BTN;
 export const inlineText = (tok: Token): string =>
   !tok.children ? tok.content : tok.children.map((c) => (c.type === 'text' || c.type === 'code_inline' ? c.content : c.type === 'softbreak' || c.type === 'hardbreak' ? ' ' : '')).join('');
 const genHtml = (Ctor: new (t: string, tag: string, n: 0) => Token, content: string) => { const t = new Ctor('html_inline', '', 0); t.meta = { generated: true }; t.content = content; return t; };

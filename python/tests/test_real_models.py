@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List
 
 import _helpers
 
@@ -15,23 +14,6 @@ import folo
 
 
 _PRESETS = (("fast", "fast"), ("balanced", "default"), ("accurate", "accurate"))
-
-
-def _assert_boxes_match_golden(
-    tc: unittest.TestCase,
-    got: folo.PredictionResult,
-    want_boxes: List[Dict[str, Any]],
-    *,
-    label: str,
-) -> None:
-    tc.assertEqual(len(got.boxes), len(want_boxes), f"{label}: box count mismatch")
-    for idx, (a, b) in enumerate(zip(got.boxes, want_boxes)):
-        tc.assertEqual(a.class_id, int(b["class"]), f"{label}[{idx}] class_id")
-        if "name" in b:
-            tc.assertEqual(a.class_name, str(b["name"]), f"{label}[{idx}] class_name")
-        tc.assertAlmostEqual(a.conf, float(b["score"]), places=5, msg=f"{label}[{idx}] conf")
-        for coord in ("x1", "y1", "x2", "y2"):
-            tc.assertAlmostEqual(getattr(a, coord), float(b[coord]), places=4, msg=f"{label}[{idx}] {coord}")
 
 
 class TestRealPublishedModels(unittest.TestCase):
@@ -69,37 +51,27 @@ class TestRealPublishedModels(unittest.TestCase):
                     golden_path = assets / f"{model_name}-{golden_tag}-expect.json"
                     if golden_path.is_file():
                         golden = _helpers.prediction_boxes(golden_path.read_text(encoding="utf-8"))
-                        _assert_boxes_match_golden(
-                            self, res, golden, label=f"{model_name}/{preset}/golden"
-                        )
+                        _helpers.assert_boxes_match_json(self, res.boxes, golden, label=f"{model_name}/{preset}/golden")
 
                     # Check against live `folo predict --json` if CLI binary is present
                     if cli is not None:
                         boxes = _helpers.cli_boxes(cli, weights, img_path, preset)
-                        _assert_boxes_match_golden(self, res, boxes, label=f"{model_name}/{preset}/cli")
+                        _helpers.assert_boxes_match_json(self, res.boxes, boxes, label=f"{model_name}/{preset}/cli")
 
                     # NumPy & PIL interop must match predict_file bit-for-bit on real COCO image!
                     if preset == "balanced":
-                        try:
-                            from PIL import Image as PilImage  # type: ignore[import-not-found]
-                        except ImportError:
-                            PilImage = None
+                        PilImage = _helpers.optional_import("PIL.Image")
                         if PilImage is not None:
                             pil_img = PilImage.open(img_path).convert("RGB")
-                            res_pil = det.predict(pil_img, preset="balanced")
-                            self.assertEqual(res_pil.boxes, res.boxes)
-                            try:
-                                import numpy as np  # type: ignore[import-not-found]
-                            except ImportError:
-                                np = None
+                            self.assertEqual(det.predict(pil_img, preset="balanced").boxes, res.boxes)
+                            np = _helpers.optional_import("numpy")
                             if np is not None:
                                 arr = np.asarray(pil_img, dtype=np.uint8)
-                                res_np = det.predict(arr, preset="balanced")
-                                self.assertEqual(res_np.boxes, res.boxes)
-                                res_bgr = det.predict(
-                                    np.ascontiguousarray(arr[:, :, ::-1]), preset="balanced", bgr=True
+                                self.assertEqual(det.predict(arr, preset="balanced").boxes, res.boxes)
+                                self.assertEqual(
+                                    det.predict(np.ascontiguousarray(arr[:, :, ::-1]), preset="balanced", bgr=True).boxes,
+                                    res.boxes,
                                 )
-                                self.assertEqual(res_bgr.boxes, res.boxes)
 
                 # Feed real detections into Tracker and verify stable track_id across repeated frames
                 bal = det.predict(img_path, preset="balanced")
@@ -141,32 +113,26 @@ class TestRealPublishedModels(unittest.TestCase):
         assets = self._require_assets()
         img_path = assets / "coco_139_rgb.png"
         tmp = _helpers.make_temp_dir("real-export-soak")
-        try:
-            for model_name in ("folo-n", "folo-s"):
-                src = assets / f"{model_name}.folo"
-                dst = tmp / f"{model_name}-f16.folo"
-                exp = folo.export(src, "folo-f16", dst)
-                self.assertTrue(exp.coco_fit, f"{model_name} folo.coco_fit must survive export")
-                with folo.Detector(dst, device="cpu", precision="f32") as reloaded:
-                    self.assertTrue(reloaded.info.coco_fit)
-                    self.assertEqual(reloaded.info.checkpoint_profile, "coco_o2m")
+        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        for model_name in ("folo-n", "folo-s"):
+            src = assets / f"{model_name}.folo"
+            dst = tmp / f"{model_name}-f16.folo"
+            exp = folo.export(src, "folo-f16", dst)
+            self.assertTrue(exp.coco_fit, f"{model_name} folo.coco_fit must survive export")
+            with folo.Detector(dst, device="cpu", precision="f32") as reloaded:
+                self.assertTrue(reloaded.info.coco_fit)
+                self.assertEqual(reloaded.info.checkpoint_profile, "coco_o2m")
 
-            # 200-call memory-lifecycle soak test on real folo-n.folo (GPU if available, else CPU at 320px)
-            has_gpu = any(d.kind == "gpu" for d in folo.devices().devices)
-            dev = "gpu:0" if has_gpu else "cpu"
-            imgsz = 640 if has_gpu else 320
-            with folo.Detector(assets / "folo-n.folo", device=dev, precision="f32") as det, folo.Tracker() as trk:
-                raw_img = _helpers.synthetic_rgb_bytes(320, 240)
-                for i in range(200):
-                    if i % 20 == 0:
-                        res = det.predict(img_path, preset="fast", imgsz=imgsz)
-                    else:
-                        res = det.predict((raw_img, 320, 240, 3), preset="fast", imgsz=imgsz)
-                    trk.update(res)
-                    if i % 50 == 49:
-                        trk.reset()
-        finally:
-            _helpers.remove_temp_dir(tmp)
+        # 200-call memory-lifecycle soak test on real folo-n.folo (GPU if available, else CPU at 320px)
+        has_gpu = any(d.kind == "gpu" for d in folo.devices().devices)
+        dev, imgsz = ("gpu:0", 640) if has_gpu else ("cpu", 320)
+        with folo.Detector(assets / "folo-n.folo", device=dev, precision="f32") as det, folo.Tracker() as trk:
+            raw_img = _helpers.synthetic_rgb_bytes(320, 240)
+            for i in range(200):
+                src_img = img_path if i % 20 == 0 else (raw_img, 320, 240, 3)
+                trk.update(det.predict(src_img, preset="fast", imgsz=imgsz))
+                if i % 50 == 49:
+                    trk.reset()
 
 
 if __name__ == "__main__":
