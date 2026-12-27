@@ -60,8 +60,9 @@ pub struct DistillConfig {
     /// GT-Verified DFL KD (`false` = legacy `max_c p_T` weighting).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gt_verify: bool,
-    /// Box + Cls CrossKD gain multiplier (`0.0` = disabled; zero-adapter when head widths match,
-    /// training-only `1×1` adapters across mismatched `folo2` scales; docs/MODEL.md §8.9, §11.1).
+    /// Box + Cls CrossKD gain multiplier (`0.0` = disabled; requires a `folo2-*` teacher with a `folo-*` or
+    /// `folo2-*` student; zero-adapter when head widths match, training-only `1×1` adapters otherwise;
+    /// docs/MODEL.md §8.9, §11.1).
     #[serde(skip_serializing_if = "crate::is_zero_f32")]
     pub cross_kd_gain: f32,
     /// Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain on `[P3, P4, P5]` neck

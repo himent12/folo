@@ -423,6 +423,40 @@ impl FoloModel {
         Ok((out, pyr.expect("pyramid requested")))
     }
 
+    /// Run the detector forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` for CrossKD
+    /// (plus optional CWD / VFM without redundant backbone or neck compute).
+    pub fn forward_with_pyramid_and_cross_features(
+        &self,
+        x: &Tensor,
+    ) -> Result<(HeadOutput, [Tensor; 3], v2::CrossKdFeatures)> {
+        let run = || -> Result<(HeadOutput, [Tensor; 3], v2::CrossKdFeatures)> {
+            let (h, w) = self.check_input(x)?;
+            let pyramid = self.features(x, None)?;
+            let feats = [&pyramid[0], &pyramid[1], &pyramid[2]];
+            let (b_raw, c_raw, cross) = self.head.forward_with_cross(feats)?;
+            let (mode, box_raw, cls_raw, o2o) = if self.is_training() {
+                (HeadMode::O2m, b_raw, c_raw, self.head.forward_o2o(feats)?)
+            } else if self.head_mode == HeadMode::O2o
+                && let Some((ob, oc)) = self.head.forward_o2o(feats)?
+            {
+                (HeadMode::O2o, ob, oc, None)
+            } else {
+                (HeadMode::O2m, b_raw, c_raw, None)
+            };
+            let out = HeadOutput {
+                box_raw,
+                cls_raw,
+                mode,
+                o2o,
+                anchors: self.anchors(h, w),
+                reg_max: self.head.reg_max,
+                num_classes: self.head.num_classes,
+            };
+            Ok((out, pyramid, cross))
+        };
+        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+    }
+
     fn forward_head_inner(
         &self,
         x: &Tensor,

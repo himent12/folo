@@ -11,7 +11,7 @@ use folo_nn::io::{LoadReport, Metadata, ModelConfig, ModelFile, Purpose};
 use folo_nn::{Mode, Module, Result};
 
 use crate::boxes::Xyxy;
-use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Config, FoloV2Model, HeadOutputV2};
+use crate::model::v2::{CrossKdFeatures, DEFAULT_IOU_FUSION_ALPHA, FoloV2Config, FoloV2Model, HeadOutputV2};
 use crate::model::{FoloModel, HeadMode, HeadOutput, quant};
 use crate::nms::{Detection, NmsConfig};
 
@@ -328,6 +328,31 @@ impl Detector {
     /// Run forward pass using active `head_mode()`, also returning the `[P3, P4, P5]` neck features.
     pub fn forward_with_pyramid(&self, x: &Tensor) -> Result<(DetectorOutput, [Tensor; 3])> {
         self.forward_head_with_pyramid(x, self.head_mode())
+    }
+
+    /// Channel widths `(c_box, c_cls)` of intermediate head features returned for CrossKD.
+    pub fn cross_kd_widths(&self) -> (usize, usize) {
+        match self {
+            Detector::V1(m) => m.head.cross_kd_widths(),
+            Detector::V2(m) => (m.head.c_box, m.head.c_cls),
+        }
+    }
+
+    /// Run forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` for CrossKD.
+    pub fn forward_with_pyramid_and_cross_features(
+        &self,
+        x: &Tensor,
+    ) -> Result<(DetectorOutput, [Tensor; 3], CrossKdFeatures)> {
+        match self {
+            Detector::V1(m) => {
+                let (out, pyr, cross) = m.forward_with_pyramid_and_cross_features(x)?;
+                Ok((DetectorOutput::from_v1(out), pyr, cross))
+            }
+            Detector::V2(m) => {
+                let (out, pyr, cross) = m.forward_with_pyramid_and_cross_features(x)?;
+                Ok((DetectorOutput::from_v2(out), pyr, cross))
+            }
+        }
     }
 
     /// Run forward pass selecting `mode` in eval mode.

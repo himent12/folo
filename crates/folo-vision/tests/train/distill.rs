@@ -332,6 +332,67 @@ fn folo2_cwd_and_cross_scale_cross_kd_resume_and_zero_export_cost() {
 }
 
 #[test]
+fn folo_v1_compact_student_cross_kd_from_v2_teacher_resume_and_zero_export_cost() {
+    let dir = TestDir::new("distill-v1-cross-kd");
+    let teacher_s = fused_teacher(&dir, "s", 109, false);
+    let tiny_data = synth_train_data(&shapes_cfg(2, 1, 64, 17, &["circle", "square"]));
+    let mut distill = DistillConfig::new(&teacher_s);
+    distill.cwd_gain = 0.5;
+    distill.cross_kd_gain = 0.5;
+    let cfg = TrainConfig {
+        arch: "folo-n".into(),
+        compact_box: Some(true),
+        batch: 2,
+        nbs: 2,
+        workers: 0,
+        distill: Some(distill),
+        ..micro(2)
+    };
+
+    let (dir_a, dir_b) = (dir.join("a"), dir.join("b"));
+    let (msgs_a, msgs_b) = check_adapter_resume(
+        cfg,
+        &tiny_data,
+        &dir_a,
+        &dir_b,
+        "folo2-s -> folo-n compact CWD + CrossKD",
+        |ad| assert!(ad.has_cwd() && ad.has_cross_kd()),
+    );
+    assert!(
+        msgs_a.iter().any(|l| l.contains("cwd_gain 0.5") && l.contains("cross_kd_gain 0.5 (1x1 adapted)"))
+    );
+    assert!(msgs_a.iter().any(|l| l.starts_with("epoch 1: distillation cls") && l.contains("cwd ")));
+    assert!(msgs_b.iter().any(|l| l.starts_with("epoch 2: distillation cls") && l.contains("cwd ")));
+
+    let ckpt = dir_a.join("weights/last.folo");
+    let names = adapter_names(&ckpt);
+    for prefix in ["distill_adapter.cwd.", "distill_adapter.cross_box.", "distill_adapter.cross_cls."] {
+        assert!(names.iter().any(|n| n.starts_with(prefix)), "missing {prefix}");
+    }
+    let exported = dir.join("v1_compact_exported.folo");
+    folo_nn::io::FoloFile::open(&ckpt)
+        .unwrap()
+        .export(&exported, folo_nn::io::FloatDType::F32, false)
+        .unwrap();
+    assert_no_adapters(&exported);
+    let mut ref_mc = folo_nn::io::ModelConfig::new("n", 2).unwrap();
+    ref_mc.compact_box = true;
+    let ref_model = folo_vision::FoloModel::new(ref_mc).unwrap();
+    let loaded = folo_vision::model::Detector::open(&exported).unwrap();
+    assert_eq!(folo_nn::Module::num_parameters(&loaded), folo_nn::Module::num_parameters(&ref_model));
+    assert!(
+        loaded
+            .forward(&folo_core::Tensor::rand_uniform(
+                [1, 3, 64, 64],
+                0.0,
+                1.0,
+                &mut folo_core::rng::Rng::seed(107)
+            ))
+            .is_ok()
+    );
+}
+
+#[test]
 fn multi_teacher_ensemble_training_and_cwd_resume_override() {
     let dir = TestDir::new("distill-ensemble");
     let t1 = fused_teacher(&dir, "n", 201, false);
