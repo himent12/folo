@@ -781,6 +781,42 @@ impl Tensor {
             None => Ok(f(&crate::cpu::elementwise::copy_strided(data, &self.0.layout))),
         }
     }
+
+    /// Consume `self` and return its backing `Vec<f32>` with zero copies when `self` has unique,
+    /// tight, contiguous CPU `F32` ownership outside autograd; otherwise return `Err(self)` untouched.
+    ///
+    /// Succeeds only when autograd recording is disabled (`!is_grad_enabled()`), `!self.requires_grad()`,
+    /// `self` is a CPU `F32` tensor at offset `0` with a contiguous layout, both the tensor handle
+    /// (`TensorInner`) and its backing storage cell have no other strong or weak references
+    /// (`Arc::get_mut`), and the backing `Vec<f32>` length equals `self.numel()` (rejecting
+    /// prefix-narrowed views without mutating storage version or caches). When returning `Ok(vec)`,
+    /// the tensor wrapper and any attached derived/F16 caches are dropped immediately with no storage
+    /// locks held. Wrap `vec` back into a tensor with zero copies via [`Tensor::from_vec`].
+    pub fn try_into_unique_cpu_f32(mut self) -> std::result::Result<Vec<f32>, Self> {
+        if crate::is_grad_enabled()
+            || !self.device().is_cpu()
+            || self.dtype() != DType::F32
+            || self.layout().offset() != 0
+            || !self.layout().is_contiguous()
+        {
+            return Err(self);
+        }
+        let expected_len = self.numel();
+        let Some(inner) = Arc::get_mut(&mut self.0) else {
+            return Err(self);
+        };
+        if inner.node.is_some() || *inner.requires_grad.get_mut() {
+            return Err(self);
+        }
+        let Some(cell) = Arc::get_mut(&mut inner.storage) else {
+            return Err(self);
+        };
+        let Some(vec) = cell.try_take_cpu_f32(expected_len) else {
+            return Err(self);
+        };
+        drop(self);
+        Ok(vec)
+    }
 }
 
 impl std::fmt::Debug for Tensor {
@@ -854,6 +890,75 @@ mod tests {
         assert_eq!(Tensor::prewarm_f16_caches(&[&full, &sub_med])?, 1);
         assert!(full.has_f16_cache());
         assert_eq!(full.to_f16_cached()?.to_dtype(DType::F32)?.to_vec::<f32>()?, vec![2.0; 16]);
+        Ok(())
+    }
+
+    #[test]
+    fn try_into_unique_cpu_f32_enforces_exclusive_tight_ownership() -> Result<()> {
+        // Unique contiguous CPU F32 outside autograd succeeds with zero copy.
+        let src = vec![1.0f32, 2.0, 3.0, 4.0];
+        let src_ptr = src.as_ptr() as usize;
+        let t = Tensor::from_vec(src, [2, 2])?;
+        // Grad enabled rejects without mutating.
+        let t = t.try_into_unique_cpu_f32().expect_err("must reject when grad is enabled");
+        let _ng = crate::no_grad();
+        let owned = t.try_into_unique_cpu_f32().expect("unique CPU F32 under no_grad must succeed");
+        assert_eq!(owned.as_ptr() as usize, src_ptr, "must reuse backing Vec with zero copy");
+        assert_eq!(owned, vec![1.0, 2.0, 3.0, 4.0]);
+
+        // Cloned handle and detached view reject without mutating.
+        let base = Tensor::from_vec(owned, [2, 2])?;
+        let cloned = base.clone();
+        let cloned = cloned.try_into_unique_cpu_f32().expect_err("must reject cloned Tensor");
+        drop(cloned);
+        let detached = base.detach();
+        let detached = detached.try_into_unique_cpu_f32().expect_err("must reject shared storage");
+        drop(detached);
+
+        // Autograd Weak<TensorInner> edge rejects even when strong_count == 1 and storage_ref_count == 1.
+        let w = Tensor::ones([4]).requires_grad_();
+        let leaf = Tensor::from_slice(&[10.0f32, 20.0, 30.0, 40.0], [4])?;
+        let recorded = crate::with_grad(|| w.add(&leaf))?;
+        assert!(!leaf.requires_grad() && leaf.is_exclusive());
+        let leaf = leaf.try_into_unique_cpu_f32().expect_err("must reject Weak<TensorInner> autograd ref");
+        drop(recorded);
+        let leaf_vec = leaf.try_into_unique_cpu_f32().expect("dropping Weak ref restores uniqueness");
+        assert_eq!(leaf_vec, vec![10.0, 20.0, 30.0, 40.0]);
+
+        // Prefix-narrowed oversized view (offset == 0, contiguous) rejects without bumping version or clearing caches.
+        let full = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [4])?;
+        let _f16 = full.to_f16_cached()?;
+        let prefix = full.narrow(0, 0, 2)?;
+        drop(full);
+        let cached_derived = prefix.derived_f32(42, |s| s.to_vec())?;
+        assert!(prefix.layout().offset() == 0 && prefix.is_contiguous() && prefix.has_f16_cache());
+        let (ver_before, gen_before) = (prefix.storage_version(), prefix.storage_write_generation());
+        let prefix = prefix.try_into_unique_cpu_f32().expect_err("must reject oversized backing storage");
+        assert_eq!(prefix.storage_version(), ver_before, "failed extraction must not bump version");
+        assert_eq!(
+            prefix.storage_write_generation(),
+            gen_before,
+            "failed extraction must not bump write_gen"
+        );
+        assert!(prefix.has_f16_cache(), "failed extraction must not clear F16 cache");
+        let cached_after = prefix.derived_f32(42, |_| panic!("derived cache must remain intact"))?;
+        assert!(Arc::ptr_eq(&cached_after, &cached_derived));
+        assert_eq!(*cached_after, vec![1.0, 2.0]);
+        drop(cached_derived);
+
+        // Non-zero offset, non-contiguous, non-F32, and requires_grad all reject untouched.
+        let tail = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [4])?.narrow(0, 2, 2)?;
+        let tail = tail.try_into_unique_cpu_f32().expect_err("must reject non-zero offset");
+        assert_eq!(tail.to_vec::<f32>()?, vec![3.0, 4.0]);
+
+        let non_contig = Tensor::zeros([2, 3]).t()?;
+        assert!(non_contig.try_into_unique_cpu_f32().is_err());
+
+        let f16_t = Tensor::zeros_with([4], DType::F16, Device::Cpu)?;
+        assert!(f16_t.try_into_unique_cpu_f32().is_err());
+
+        let req = Tensor::zeros([4]).requires_grad_();
+        assert!(req.try_into_unique_cpu_f32().is_err());
         Ok(())
     }
 }

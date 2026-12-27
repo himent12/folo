@@ -262,6 +262,11 @@ pub fn take_buffer(n: usize) -> Vec<f32> {
     alloc_uninit(n)
 }
 
+/// Return an owned `Vec<f32>` to the CPU buffer cache (drops immediately if ineligible or cache is full).
+pub fn recycle_buffer(buf: Vec<f32>) {
+    recycle(buf);
+}
+
 /// Run `f` on a worker of folo-core's dedicated CPU rayon pool, preserving the calling thread's grad mode and
 /// autocast state. Runs inline when already on a rayon worker or when the pool has one thread.
 pub fn in_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
