@@ -1,11 +1,12 @@
 //! Playground multi-image / folder batch state, folder scanner, and QA filter logic.
 
+use crate::app::Cx;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use folo_ui::{Context, SharedString};
+use folo_ui::SharedString;
 
 use super::thresholds::{matching_boxes, thresholds_match};
 use crate::api::{ApiError, ApiResult, PredictResponse, ScoredBox};
@@ -409,7 +410,7 @@ impl<'a> BatchView<'a> {
 impl FoloApp {
     /// Updates the Single-mode class filter (or clears both `play_class` and any active
     /// `BatchQaFilter::ByClass`), clears stale hover state, and reconciles the staged batch item.
-    pub(crate) fn set_play_single_class(&mut self, class: Option<u32>, cx: &mut Context<Self>) {
+    pub(crate) fn set_play_single_class(&mut self, class: Option<u32>, cx: &mut Cx<'_>) {
         self.play_class = class;
         if matches!(self.play_batch.qa_filter, BatchQaFilter::ByClass(_)) {
             self.play_batch.qa_filter = BatchQaFilter::All;

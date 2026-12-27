@@ -3,13 +3,10 @@
 
 use crate::screens::kit::prelude::*;
 
-use super::{flex_panel, right_tnum, scroll_key_offset, tnum_sm};
+use super::{flex_panel, scroll_key_offset, tnum_sm};
 use crate::api::{Epoch, Run};
-use crate::app::FoloApp;
 use crate::screens::{loading_rows, th};
-use crate::store::{Load, RunData};
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
+use crate::store::RunData;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ClassRow {
@@ -71,13 +68,7 @@ fn beside_min_h(rows: usize) -> f32 {
 }
 
 impl FoloApp {
-    pub(super) fn per_class_panel(
-        &mut self,
-        r: &Run,
-        beside: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn per_class_panel(&mut self, r: &Run, beside: bool, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let names = self.run_classes(r);
         let state = per_class_state(self.store.run_data.get(&r.id));
@@ -88,26 +79,26 @@ impl FoloApp {
         let empty = |title, msg, tone| toned_empty_state(&t, "icons/chart-line.svg", title, msg, tone);
         let body = match state {
             PerClass::Failed(message) => {
-                let retry = self.kit(window, cx).retry("per-class-retry", |this, _, cx| this.retry_all(cx));
-                empty("Per-class metrics unavailable", &message, Tone::Danger).child(retry).into_any_element()
+                let retry = self.kit(w, cx).retry("per-class-retry", |this, _, cx| this.retry_all(cx));
+                empty("Per-class metrics unavailable", &message, Tone::Danger).child(retry).any()
             }
             PerClass::NoEval => {
                 empty("No evaluation yet", "Each class's AP appears after the first epoch.", Tone::Neutral)
-                    .into_any_element()
+                    .any()
             }
             PerClass::NoMetrics(_) => {
                 empty("No per-class metrics", "The server sent none with this run's epochs.", Tone::Neutral)
-                    .into_any_element()
+                    .any()
             }
-            PerClass::Rows(_, rows) => self.per_class_list(&rows, &names, beside, window, cx),
-            PerClass::Loading => loading_rows(&t, "per-class", 6).into_any_element(),
+            PerClass::Rows(_, rows) => self.per_class_list(&rows, &names, beside, w, cx),
+            PerClass::Loading => loading_rows(&t, "per-class", 6).any(),
         };
         let export_footer = self.ready_run_data(&r.id).filter(|d| !d.metrics.epochs.is_empty()).map(|d| {
             self.run_metrics_export_footer(
                 r,
                 d.metrics.epochs.len(),
                 d.metrics.epochs.last().is_some_and(|e| !e.val.per_class.is_empty()),
-                window,
+                w,
                 cx,
             )
         });
@@ -119,7 +110,7 @@ impl FoloApp {
                 body,
             )
             .children(export_footer)
-            .into_any_element()
+            .any()
     }
 
     fn per_class_list(
@@ -127,23 +118,20 @@ impl FoloApp {
         rows: &[ClassRow],
         names: &[String],
         beside: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let fh = self.fh("per-class-scroll", cx);
-        let ring = self.ring(&fh, window);
+        let ring = self.ring(&fh, w);
         if ring {
             self.hint_keys("↑ ↓ a row · PgUp / PgDn a screen · Home / End the first and last classes");
         }
-        let head = hstack(12.)
-            .h(px(HEAD))
-            .flex_none()
-            .px(px(16.))
-            .rule_b(&t)
-            .child(flex_cell(th(&t, "Class")))
-            .child(right_cell(AP_W, th(&t, "AP50-95")))
-            .child(right_cell(DELTA_W, th(&t, "Δ prev")));
+        let head = hstack(12.).h(px(HEAD)).flex_none().px(px(16.)).rule_b(&t).trio(
+            flex_cell(th(&t, "Class")),
+            right_cell(AP_W, th(&t, "AP50-95")),
+            right_cell(DELTA_W, th(&t, "Δ prev")),
+        );
         let row = |c: &ClassRow| -> AnyElement {
             let name = names.get(c.class as usize).cloned().unwrap_or_else(|| format!("class {}", c.class));
             hstack(12.)
@@ -151,18 +139,20 @@ impl FoloApp {
                 .flex_none()
                 .px(px(16.))
                 .rule_b(&t)
-                .child(hstack(8.).grow().pair(
-                    class_swatch(&t, c.class, 8.),
-                    text(ty::BASE, t.text_primary).med().min_w_0().ellipsis().child(name),
-                ))
-                .child(text(ty::BASE, t.text_primary).med().tnum().w_fix(AP_W).text_right().child(f3(c.ap)))
-                .child(right_tnum(t.text_secondary, DELTA_W, c.delta.map_or("–".into(), delta_text)))
-                .into_any_element()
+                .trio(
+                    hstack(8.).grow().pair(
+                        class_swatch(&t, c.class, 8.),
+                        text(ty::BASE, t.text_primary).med().min_w_0().ellipsis().child(name),
+                    ),
+                    text(ty::BASE, t.text_primary).med().tnum().w_fix(AP_W).text_right().child(f3(c.ap)),
+                    right_tnum(t.text_secondary, DELTA_W, c.delta.map_or("–".into(), delta_text)),
+                )
+                .any()
         };
         let scroll = self.per_class_scroll.clone();
         let vlist = crate::screens::kit::VirtualList { row_h: ROW, gap: 0., pad: 0., overscan: 2 };
-        let accessible = window.accessibility_requested();
-        let fallback_h = if beside { f32::from(window.viewport_size().height).min(480.) } else { 360. };
+        let accessible = w.accessibility_requested();
+        let fallback_h = if beside { f32::from(w.viewport_size().height).min(480.) } else { 360. };
         let vis = vlist.window_for(rows.len(), &scroll, fallback_h, accessible);
         let children = vlist.mount_ranges(rows.len(), [vis.clone()], |idx| row(&rows[idx]));
         let sync = vlist.sync_viewport(rows.len(), &scroll, vis, accessible);
@@ -190,7 +180,7 @@ impl FoloApp {
             .col()
             .pair(head, list)
             .child_if(ring, || crate::app::focus_ring(&t, radius::SM))
-            .into_any_element()
+            .any()
     }
 }
 
@@ -297,9 +287,7 @@ mod tests {
                 recall: 0.8,
             })
             .collect();
-        h.drive_settle(|this, w, cx| {
-            this.navigate(Route::Run(rid.into()), w, cx);
-        });
+        h.drive_settle(|this, w, cx| this.navigate(Route::Run(rid.into()), w, cx));
         h.drive_settle(|this, _w, cx| {
             if let Some(r) = this.store.runs.ready_mut().and_then(|v| v.iter_mut().find(|r| r.id == rid))
                 && let Some(snap) = r.dataset.as_mut()

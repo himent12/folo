@@ -7,10 +7,7 @@ use crate::screens::kit::prelude::*;
 use super::page::{hero_height, two_columns};
 use super::{col, gpu_meter_data, mem_meter_data, ov_panel};
 use crate::api::{Run, RunExt, time};
-use crate::app::{FoloApp, Route, act};
 use crate::charts::{End, LineChart, Series, line_chart};
-use crate::theme::{theme, ty};
-use crate::ui::*;
 
 // Match Studio's liveHorizon: step the right edge through 5, 10, 20, 50, … so the
 // chart stays legible without rescaling after every point.
@@ -29,7 +26,7 @@ fn live_extent(observed: u32, planned: u32) -> u32 {
 }
 
 impl FoloApp {
-    pub(super) fn live_panel(&mut self, r: &Run, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn live_panel(&mut self, r: &Run, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let stale = self.store.run_is_stale(r);
         let eta = if stale { None } else { r.eta_s };
         let hero_h = hero_height(window);
@@ -73,8 +70,8 @@ impl FoloApp {
                         text(ty::BASE, t.text_secondary)
                             .child("Accuracy appears after the first validation."),
                     )
-                    .into_any_element(),
-                div().into_any_element(),
+                    .any(),
+                div().any(),
                 step.map(|s| s.imgs_per_s).filter(|v| v.is_finite()).or(ips_latest),
                 None,
             ),
@@ -138,12 +135,14 @@ impl FoloApp {
                     .child_some(epoch.as_ref().filter(|_| hover.is_none()), |e| {
                         sm_tnum(t.text_tertiary, format!("Latest · ep {}", e.epoch))
                     })
-                    .child(legend_value(&t, "mAP50-95", t.chart_series[0], false, v(&d.map50_95)))
-                    .child(legend_value(&t, "mAP50", t.chart_series[1], true, v(&d.map50)))
+                    .pair(
+                        legend_value(&t, "mAP50-95", t.chart_series[0], false, v(&d.map50_95)),
+                        legend_value(&t, "mAP50", t.chart_series[1], true, v(&d.map50)),
+                    )
                     .children(
                         best.as_ref().map(|b| best_legend(&t, format!("{} @ {}", sv(b.map50_95), b.epoch))),
                     )
-                    .into_any_element();
+                    .any();
                 let last = d.map50_95.last().map_or(0., |p| p.0);
                 let chart = self.chart_group(
                     "ov-chart",
@@ -161,12 +160,9 @@ impl FoloApp {
                     epoch.map(|e| e.val.map50_95),
                 )
             }
-            None => (
-                div().h(px(hero_h + 16.)).child(skeleton(&t, "ov-charts")).into_any_element(),
-                div().into_any_element(),
-                None,
-                None,
-            ),
+            None => {
+                (div().h(px(hero_h + 16.)).child(skeleton(&t, "ov-charts")).any(), div().any(), None, None)
+            }
         };
         let best_line =
             best.map(|b| format!("best {} @ {}", fmt_score(b.map50_95), b.epoch)).unwrap_or_default();
@@ -190,8 +186,10 @@ impl FoloApp {
                 .child(
                     vstack(if block { 8. } else { 4. })
                         .min_w_0()
-                        .child(hstack(6.).pair(icon(icons[i], 14., t.text_secondary), kpi_label(&t, label)))
-                        .child(value)
+                        .pair(
+                            hstack(6.).pair(icon(icons[i], 14., t.text_secondary), kpi_label(&t, label)),
+                            value,
+                        )
                         .child_some(detail, |s| kpi_note(&t).child(s)),
                 )
         };
@@ -203,29 +201,25 @@ impl FoloApp {
             .child(tile(
                 0,
                 "Epoch",
-                metric(&t, r.epoch.to_string(), &format!("/ {}", r.epochs), value_size, KPI_UNIT)
-                    .into_any_element(),
+                metric(&t, r.epoch.to_string(), &format!("/ {}", r.epochs), value_size, KPI_UNIT).any(),
                 Some(format!("{}% complete", r.progress_percent())),
             ))
-            .child(tile(
-                1,
-                if stale { "mAP50-95 · last" } else { "mAP50-95 · latest" },
-                text(value_size, t.text_primary).tnum().child(latest_score(map_now)).into_any_element(),
-                Some(best_line),
-            ))
-            .child(tile(
-                2,
-                if stale { "Last throughput" } else { "Throughput" },
-                metric(&t, ips.map_or("–".into(), |v| format!("{v:.0}")), "img/s", value_size, KPI_UNIT)
-                    .into_any_element(),
-                ips_avg.map(|a| format!("avg {a:.0}")),
-            ))
-            .child(tile(
-                3,
-                "Time left",
-                duration_metric(&t, eta, value_size, KPI_UNIT).into_any_element(),
-                elapsed,
-            ));
+            .trio(
+                tile(
+                    1,
+                    if stale { "mAP50-95 · last" } else { "mAP50-95 · latest" },
+                    text(value_size, t.text_primary).tnum().child(latest_score(map_now)).any(),
+                    Some(best_line),
+                ),
+                tile(
+                    2,
+                    if stale { "Last throughput" } else { "Throughput" },
+                    metric(&t, ips.map_or("–".into(), |v| format!("{v:.0}")), "img/s", value_size, KPI_UNIT)
+                        .any(),
+                    ips_avg.map(|a| format!("avg {a:.0}")),
+                ),
+                tile(3, "Time left", duration_metric(&t, eta, value_size, KPI_UNIT).any(), elapsed),
+            );
         let footer = if stale { None } else { self.system_footer(cx) };
         let range = (observed > 0 && extent < r.epochs).then(|| {
             let all = format!("All {}", r.epochs);
@@ -234,40 +228,40 @@ impl FoloApp {
                     this.run_x_fit = Some(fit);
                     this.chart_hover = None;
                 })
-                .into_any_element()
+                .any()
         });
         let section =
             chart_section(&t, self.map_title(r), "by epoch", range, legend_el, chart, hero_h < 140.);
         ov_panel(&t)
-            .child(
+            .pair(
                 hstack(10.)
                     .h(px(52.))
                     .px(px(16.))
-                    .child(
+                    .trio(
                         text(ty::LG, t.text_primary)
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .semi()
                             .flex_shrink()
                             .min_w(px(80.))
                             .ellipsis()
                             .child(r.name.clone()),
+                        status_badge(&t, r, &r.id, stale),
+                        div().grow().overflow_hidden().child(self.run_subtitle(
+                            &t,
+                            r,
+                            ty::SM,
+                            t.text_tertiary,
+                            "hero",
+                        )),
                     )
-                    .child(status_badge(&t, r, &r.id, stale))
-                    .child(div().grow().overflow_hidden().child(self.run_subtitle(
-                        &t,
-                        r,
-                        ty::SM,
-                        t.text_tertiary,
-                        "hero",
-                    )))
                     .child(open),
+                div().h(px(4.)).bg(t.bg_active).child(
+                    div().h_full().w(folo_ui::relative(r.progress().clamp(0., 1.))).bg(if stale {
+                        t.text_tertiary
+                    } else {
+                        t.accent_fill()
+                    }),
+                ),
             )
-            .child(div().h(px(4.)).bg(t.bg_active).child(
-                div().h_full().w(folo_ui::relative(r.progress().clamp(0., 1.))).bg(if stale {
-                    t.text_tertiary
-                } else {
-                    t.accent_fill()
-                }),
-            ))
             .map(|d| {
                 if block {
                     d.child(div().w_full().flex().pair(
@@ -282,19 +276,18 @@ impl FoloApp {
                 }
             })
             .children(footer)
-            .into_any_element()
+            .any()
     }
 
-    fn system_footer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn system_footer(&mut self, cx: &mut Cx<'_>) -> Option<AnyElement> {
         let t = theme(cx);
         let s = self.store.system.ready()?.clone();
         let meter = |glyph, label: SharedString, value: String, frac: f32, color: Hsla| {
-            hstack(8.)
-                .flex_none()
-                .child(icon(glyph, 14., t.text_tertiary))
-                .child(sm(t.text_secondary, label).nw())
-                .child(div().w(px(48.)).child(progress(&t, frac, color, 4.)))
-                .child(sm_tnum(t.text_primary, value).nw())
+            hstack(8.).flex_none().child(icon(glyph, 14., t.text_tertiary)).trio(
+                sm(t.text_secondary, label).nw(),
+                div().w(px(48.)).child(progress(&t, frac, color, 4.)),
+                sm_tnum(t.text_primary, value).nw(),
+            )
         };
         let mut row = div()
             .min_h(px(40.))
@@ -309,9 +302,9 @@ impl FoloApp {
             row = row.child(match g.util {
                 Some(u) => {
                     let (l, v, f, c) = gpu_meter_data(&t, g, u);
-                    meter("icons/microchip.svg", l, v, f, c).into_any_element()
+                    meter("icons/microchip.svg", l, v, f, c).any()
                 }
-                None => sm(t.text_tertiary, gpu_label(g)).nw().into_any_element(),
+                None => sm(t.text_tertiary, gpu_label(g)).nw().any(),
             });
         }
         let (mem, mem_text) = mem_meter_data(&s);
@@ -325,7 +318,7 @@ impl FoloApp {
             ),
             meter("icons/layers.svg", "Memory".into(), mem_text, mem, t.text_tertiary),
         );
-        Some(row.into_any_element())
+        Some(row.any())
     }
 }
 

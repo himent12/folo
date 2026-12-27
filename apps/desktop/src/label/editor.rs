@@ -377,50 +377,39 @@ impl LabelEditor {
         }
     }
 
-    /// Clears all draft, history, and drag state (on job switch, route exit, or backend reset).
-    pub fn reset(&mut self) {
-        let next_gen = self.draft_gen + 1;
-        *self = Self { draw_class: self.draw_class, draft_gen: next_gen, ..Self::default() };
-    }
-
-    /// True when bound to `(job_id, image_id)`.
-    pub fn is_for(&self, job_id: &str, image_id: &str) -> bool {
-        self.job_id.as_deref() == Some(job_id) && self.image_id.as_deref() == Some(image_id)
-    }
-
-    /// True when the local working copy differs from the server's `base`.
-    pub fn is_dirty(&self) -> bool {
-        self.image_id.is_some() && !same_boxes(&self.draft, &self.base)
-    }
-
-    /// True when bound to `(job_id, image_id)` and holding unsaved edits.
-    pub fn is_dirty_for(&self, job_id: &str, image_id: &str) -> bool {
-        self.is_for(job_id, image_id) && !same_boxes(&self.draft, &self.base)
-    }
-
-    /// True when the undo stack is non-empty.
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-    }
-
-    /// True when the redo stack is non-empty.
-    pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
-    }
-
-    /// The revision of `base`, sent as `UpdateLabelImage::expect` so stale overwrites are caught.
-    pub fn base_revision(&self) -> String {
-        label_box_revision(&self.base)
-    }
-
-    /// The revision of the current `draft`, used to bind box selection safely.
-    pub fn draft_revision(&self) -> String {
-        label_box_revision(&self.draft)
-    }
-
-    /// Active drawing class clamped to `0..num_classes`.
-    pub fn clamped_draw_class(&self, num_classes: usize) -> u32 {
-        if num_classes == 0 { 0 } else { self.draw_class.min((num_classes - 1) as u32) }
+    crate::impl_fns! {
+        /// Clears all draft, history, and drag state (on job switch, route exit, or backend reset).
+        pub fn reset(&mut self) => *self = Self { draw_class: self.draw_class, draft_gen: self.draft_gen + 1, ..Self::default() };
+        /// True when bound to `(job_id, image_id)`.
+        pub fn is_for(&self, job_id: &str, image_id: &str) -> bool => self.job_id.as_deref() == Some(job_id) && self.image_id.as_deref() == Some(image_id);
+        /// True when the local working copy differs from the server's `base`.
+        pub fn is_dirty(&self) -> bool => self.image_id.is_some() && !same_boxes(&self.draft, &self.base);
+        /// True when bound to `(job_id, image_id)` and holding unsaved edits.
+        pub fn is_dirty_for(&self, job_id: &str, image_id: &str) -> bool => self.is_for(job_id, image_id) && !same_boxes(&self.draft, &self.base);
+        /// True when the undo stack is non-empty.
+        pub fn can_undo(&self) -> bool => !self.undo.is_empty();
+        /// True when the redo stack is non-empty.
+        pub fn can_redo(&self) -> bool => !self.redo.is_empty();
+        /// The revision of `base`, sent as `UpdateLabelImage::expect` so stale overwrites are caught.
+        pub fn base_revision(&self) -> String => label_box_revision(&self.base);
+        /// The revision of the current `draft`, used to bind box selection safely.
+        pub fn draft_revision(&self) -> String => label_box_revision(&self.draft);
+        /// Active drawing class clamped to `0..num_classes`.
+        pub fn clamped_draw_class(&self, num_classes: usize) -> u32 => if num_classes == 0 { 0 } else { self.draw_class.min((num_classes - 1) as u32) };
+        /// Appends a newly drawn box to `draft` and returns its index.
+        pub fn add_box(&mut self, bbox: BBox) -> usize => { self.edit_draft(|next| next.push(bbox)); self.draft.len() - 1 };
+        /// Appends `boxes` to `draft` as one atomic undo step and returns how many were added.
+        pub fn add_boxes_atomic(&mut self, boxes: Vec<BBox>) -> usize => { let added = boxes.len(); if added > 0 && self.edit_draft(|next| next.extend(boxes)) { added } else { 0 } };
+        /// Duplicates `draft[index]` with smart edge-aware offset, pushing one undo step.
+        pub fn duplicate_box(&mut self, index: usize, img_w: f32, img_h: f32) -> Option<usize> => Some(self.add_box(super::review::duplicate_box_coords(*self.draft.get(index)?, img_w, img_h)?));
+        /// Updates `draft[index].class = class`. Returns `true` if the class actually changed.
+        pub fn reclassify_box(&mut self, index: usize, class: u32) -> bool => self.draft.get(index).is_some_and(|b| b.class != class) && self.edit_draft(|next| next[index].class = class);
+        /// Replaces `draft[index]` with `next_box` (used by Move and Resize), pushing one undo step.
+        pub fn update_box(&mut self, index: usize, next_box: BBox) -> bool => index < self.draft.len() && self.edit_draft(|next| next[index] = next_box);
+        /// End the current key gesture when focus, selection, or editability changes.
+        pub(crate) fn end_nudge(&mut self) => self.repeat = None;
+        /// Deletes `draft[index]`. Returns `true` if a box was removed.
+        pub fn delete_box(&mut self, index: usize) -> bool => index < self.draft.len() && self.edit_draft(|next| _ = next.remove(index));
     }
 
     /// Synchronizes the editor with the currently displayed server `image`.
@@ -474,40 +463,6 @@ impl LabelEditor {
         self.push_edit(next)
     }
 
-    /// Appends a newly drawn box to `draft` and returns its index.
-    pub fn add_box(&mut self, bbox: BBox) -> usize {
-        self.edit_draft(|next| next.push(bbox));
-        self.draft.len() - 1
-    }
-
-    /// Appends `boxes` to `draft` as one atomic undo step and returns how many were added.
-    pub fn add_boxes_atomic(&mut self, boxes: Vec<BBox>) -> usize {
-        let added = boxes.len();
-        if added > 0 && self.edit_draft(|next| next.extend(boxes)) { added } else { 0 }
-    }
-
-    /// Duplicates `draft[index]` with smart edge-aware offset, pushing one undo step.
-    pub fn duplicate_box(&mut self, index: usize, img_w: f32, img_h: f32) -> Option<usize> {
-        let dup = super::review::duplicate_box_coords(*self.draft.get(index)?, img_w, img_h)?;
-        Some(self.add_box(dup))
-    }
-
-    /// Updates `draft[index].class = class`. Returns `true` if the class actually changed.
-    pub fn reclassify_box(&mut self, index: usize, class: u32) -> bool {
-        self.draft.get(index).is_some_and(|b| b.class != class)
-            && self.edit_draft(|next| next[index].class = class)
-    }
-
-    /// Replaces `draft[index]` with `next_box` (used by Move and Resize), pushing one undo step.
-    pub fn update_box(&mut self, index: usize, next_box: BBox) -> bool {
-        index < self.draft.len() && self.edit_draft(|next| next[index] = next_box)
-    }
-
-    /// End the current key gesture when focus, selection, or editability changes.
-    pub(crate) fn end_nudge(&mut self) {
-        self.repeat = None;
-    }
-
     /// Move or resize one selected box. A held arrow is a single undoable gesture.
     pub(super) fn nudge(
         &mut self,
@@ -544,11 +499,6 @@ impl LabelEditor {
             self.repeat = Some(gesture);
         }
         true
-    }
-
-    /// Deletes `draft[index]`. Returns `true` if a box was removed.
-    pub fn delete_box(&mut self, index: usize) -> bool {
-        index < self.draft.len() && self.edit_draft(|next| _ = next.remove(index))
     }
 
     fn step_history(&mut self, undo: bool) -> bool {

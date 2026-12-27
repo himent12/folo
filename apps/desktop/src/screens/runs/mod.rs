@@ -37,11 +37,9 @@ use crate::charts::{End, HoverFn, LineChart};
 use crate::screens::kit;
 use crate::store::RunData;
 use crate::theme::Theme;
-use crate::ui::{LayoutExt, fmt_aug, panel};
 
 pub(super) use kit::{
-    ClickBgExt, dot_px, ell_sm, fit_prefix, fixed_cols_width, hstack, mono_sm, nbsp_count, passing_anchor,
-    sm_tnum as tnum_sm, sm_wrap as wrap_sm, vstack,
+    ClickBgExt, dot_px, hstack, passing_anchor, sm_tnum as tnum_sm, sm_wrap as wrap_sm, vstack,
 };
 
 /// EMA smoothing factor shared by Run Detail and Multi-Run Compare loss curves (Studio's default).
@@ -58,23 +56,23 @@ pub(crate) fn duration_of(r: &Run, now: i64) -> Option<f64> {
 pub(super) fn flex_panel(t: &Theme) -> Div {
     panel(t).grow().col()
 }
-pub(super) use crate::screens::kit::{epoch_tick, right_tnum};
+pub(super) use crate::screens::kit::epoch_tick;
 pub(super) fn pad_row(t: &Theme, gap: f32, x: f32, y: f32) -> Div {
     hstack(gap).pad_xy(x, y).rule_b(t)
 }
-pub(super) fn hover_bg(t: &Theme, d: Stateful<Div>) -> Stateful<Div> {
+pub(super) fn hover_bg(t: &Theme, d: Stateful<Div>) -> S {
     d.click_bg(t)
 }
 pub(super) fn two_col(a: AnyElement, b: AnyElement, fa: f32, fb: f32, stack: bool, wrap_stack: bool) -> Div {
     if stack {
         if wrap_stack {
-            return vstack(16.).child(div().flex().child(a)).child(div().flex().child(b));
+            return vstack(16.).pair(div().flex().child(a), div().flex().child(b));
         }
-        return vstack(16.).child(a).child(b);
+        return vstack(16.).pair(a, b);
     }
     let cell =
         |e: AnyElement, f: f32| div().flex().min_w_0().flex_grow().flex_basis(folo_ui::relative(f)).child(e);
-    div().flex().gap(px(16.)).child(cell(a, fa)).child(cell(b, fb))
+    div().flex().gap(px(16.)).pair(cell(a, fa), cell(b, fb))
 }
 
 /// A log axis over positive values `lo..=hi` (5 % headroom, at least one doubling tall).
@@ -157,13 +155,8 @@ pub(super) fn chart_card(
     plot_pb: f32,
     footer: Option<Div>,
 ) -> Div {
-    let mut inner = div()
-        .w_full()
-        .col()
-        .min_w_0()
-        .child(head)
-        .child(legend_row)
-        .child(div().px(px(12.)).pb(px(plot_pb)).child(plot));
+    let mut inner =
+        div().w_full().col().min_w_0().trio(head, legend_row, div().px(px(12.)).pb(px(plot_pb)).child(plot));
     if let Some(f) = footer {
         inner = inner.child(div().px(px(16.)).pb(px(8.)).child(f));
     }
@@ -238,7 +231,7 @@ impl FoloApp {
             .map_or_else(|| id.to_string(), |m| m.name.clone())
     }
 
-    pub(super) fn passing_anchor(&self, key: &str, active: bool, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn passing_anchor(&self, key: &str, active: bool, cx: &mut Cx<'_>) -> Option<Div> {
         passing_anchor(self, key, active, cx)
     }
 }

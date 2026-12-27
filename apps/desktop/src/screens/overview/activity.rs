@@ -2,13 +2,8 @@
 //! detail screens' streams and request benchmark details only while work is active.
 use crate::screens::kit::prelude::*;
 
-use super::ClickBgExt;
 use crate::api::{BenchEntryStatus, BenchLoopStatus, CloudInstanceStatus, Label, LabelJobStatus};
-use crate::app::{FoloApp, Route};
 use crate::bench::{BenchTab, Reload};
-use crate::store::Load;
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
 
 struct Work {
     key: String,
@@ -38,7 +33,7 @@ impl Work {
 
 impl FoloApp {
     /// Start with list requests only. The five-second pump refreshes visible work in place.
-    pub(crate) fn ensure_overview_work(&mut self, refresh: bool, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_overview_work(&mut self, refresh: bool, cx: &mut Cx<'_>) {
         if self.route != Route::Overview
             || self.hold_loading
             || self.store.unreachable()
@@ -182,7 +177,7 @@ impl FoloApp {
         links
     }
 
-    pub(super) fn overview_work(&self, w: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn overview_work(&self, w: &Window, cx: &mut Cx<'_>) -> Option<AnyElement> {
         let items = self.active_work();
         let mut stale = vec![];
         if self.label_on() && self.label.jobs_refresh_failed {
@@ -217,24 +212,30 @@ impl FoloApp {
                         },
                         folo_ui::AccessibleRole::Link { current: false },
                     )
-                    .id(SharedString::from(item.key.clone()))
+                    .id(item.key.clone())
                     .click_bg(&t)
-                    .rounded(px(radius::MD))
+                    .rad(radius::MD)
                     .min_w_0()
                     .pad_xy(12., 10.)
-                    .child(
+                    .trio(
                         hstack(6.)
-                            .child(icon(
-                                if item.alert { "icons/triangle-alert.svg" } else { "icons/activity.svg" },
-                                14.,
-                                color,
-                            ))
-                            .child(sm(color, item.kind).med())
-                            .child(div().flex_1())
+                            .trio(
+                                icon(
+                                    if item.alert {
+                                        "icons/triangle-alert.svg"
+                                    } else {
+                                        "icons/activity.svg"
+                                    },
+                                    14.,
+                                    color,
+                                ),
+                                sm(color, item.kind).med(),
+                                div().flex_1(),
+                            )
                             .child(icon("icons/arrow-right.svg", 14., t.text_tertiary)),
-                    )
-                    .child(text(ty::MD, t.text_primary).med().ellipsis().child(item.name))
-                    .child(sm(t.text_secondary, item.detail).ellipsis());
+                        text(ty::MD, t.text_primary).med().ellipsis().child(item.name),
+                        sm(t.text_secondary, item.detail).ellipsis(),
+                    );
                 self.kit(w, cx).bind_any(link, &item.key, radius::MD, move |app, w, cx| {
                     if let Some(instance) = &item.instance {
                         app.open_cloud_settings(Some(instance.clone()), w, cx);
@@ -246,7 +247,7 @@ impl FoloApp {
                     }
                 })
             });
-            section = section.child(panel(&t).p(px(4.)).grid().grid_cols(cols as u16).children(tiles));
+            section = section.child(panel(&t).pad(4.).grid().grid_cols(cols as u16).children(tiles));
         }
         if !stale.is_empty() {
             let sources = match stale.as_slice() {
@@ -255,6 +256,6 @@ impl FoloApp {
             };
             section = section.child(sm(t.warning_text, format!("Could not refresh {sources}. Retrying…")));
         }
-        Some(section.into_any_element())
+        Some(section.any())
     }
 }

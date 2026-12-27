@@ -2,10 +2,8 @@
 //! cached SVG icon tinted with the text colour). Owner tag: `"elements"`.
 
 use super::{impl_interactive_element, paint_style};
-use crate::{
-    App, Bounds, Hitbox, Interactivity, Pixels, Refineable, SharedString, Style, StyleRefinement, Styled,
-    Window, element::impl_simple_element,
-};
+use crate::element::impl_simple_element;
+use crate::*;
 
 /// A canvas: `prepaint` runs with the laid-out bounds and returns a value `paint` gets.
 pub fn canvas<T>(

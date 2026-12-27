@@ -4,14 +4,10 @@ use crate::screens::kit::prelude::*;
 
 use super::{col, ov_panel, ov_table_head, ov_table_row};
 use crate::api::{Run, time};
-use crate::app::{FoloApp, Route};
 use crate::screens::{loading_rows, th};
-use crate::store::Load;
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
 
 impl FoloApp {
-    pub(super) fn recent_runs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn recent_runs(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let RecentCols { name: name_w, meta: meta_col, created } = RecentCols::fit(self.main_w(window));
         let meta_w = meta_col.unwrap_or(0.);
@@ -21,9 +17,11 @@ impl FoloApp {
             .child(th(&t, "Run").w_fix(name_w))
             .child_if(meta_col.is_some(), || th(&t, "Architecture · dataset").w_fix(meta_w))
             .child(th(&t, "Status").w_fix(STATUS_W))
-            .child(th(&t, "Progress").w_fix(PROG_W))
-            .child(div().flex_1())
-            .child(right_cell(BEST_W, th(&t, "Best mAP50-95")))
+            .trio(
+                th(&t, "Progress").w_fix(PROG_W),
+                div().flex_1(),
+                right_cell(BEST_W, th(&t, "Best mAP50-95")),
+            )
             .child_if(created, || right_cell(WHEN_W, th(&t, "Created")));
         let body = match &self.store.runs {
             Load::Ready(runs) if runs.is_empty() => div()
@@ -33,7 +31,7 @@ impl FoloApp {
                     "No runs yet",
                     "Runs you start appear here with their progress and best mAP.",
                 ))
-                .into_any_element(),
+                .any(),
             Load::Ready(runs) => {
                 let runs: Vec<Run> = runs.iter().take(5).cloned().collect();
                 col()
@@ -79,12 +77,12 @@ impl FoloApp {
                         let row = ov_table_row(&t, &key, focus_text)
                             .child(
                                 w_fix(name_w)
-                                    .id(SharedString::from(format!("ov-rn-{}", r.id)))
+                                    .id(format!("ov-rn-{}", r.id))
                                     .map(|d| {
                                         if meta_col.is_none() {
-                                            d.tooltip(tip0(format!("{} · {}", r.name, self.run_meta(&r))))
+                                            d.tip(format!("{} · {}", r.name, self.run_meta(&r)))
                                         } else if may_overflow(&r.name, ty::SM.size, name_w) {
-                                            d.tooltip(tip0(r.name.clone()))
+                                            d.tip(r.name.clone())
                                         } else {
                                             d
                                         }
@@ -105,18 +103,14 @@ impl FoloApp {
                                 ))
                             })
                             .child(fixed_cell(STATUS_W, status_dot(&t, &r, &format!("ov-{}", r.id), stale)))
-                            .child(progress_el)
-                            .child(div().flex_1())
-                            .child(best)
+                            .trio(progress_el, div().flex_1(), best)
                             .when(created, |d| {
                                 let when = created_at.map_or(String::new(), |c| time::ago(c, now));
                                 d.child(right_cell(
                                     WHEN_W,
                                     sm_tnum(t.text_tertiary, when)
-                                        .id(SharedString::from(format!("ov-rc-{}", r.id)))
-                                        .when_some(created_at, |d, c| {
-                                            d.tooltip(tip0(time::local_datetime(c)))
-                                        })
+                                        .id(format!("ov-rc-{}", r.id))
+                                        .when_some(created_at, |d, c| d.tip(time::local_datetime(c)))
                                         .nw(),
                                 ))
                             });
@@ -124,14 +118,14 @@ impl FoloApp {
                             this.navigate(Route::Run(id.clone()), w, cx)
                         })
                     }))
-                    .into_any_element()
+                    .any()
             }
-            _ => loading_rows(&t, "ov-runs", 5).into_any_element(),
+            _ => loading_rows(&t, "ov-runs", 5).any(),
         };
-        ov_panel(&t).pair(panel_header(&t, "Recent runs").child(all), body).into_any_element()
+        ov_panel(&t).pair(panel_header(&t, "Recent runs").child(all), body).any()
     }
 
-    pub(super) fn top_models(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn top_models(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let all = self.view_all("ov-models-all", "All models", Route::Models, window, cx);
         let body = match &self.store.models {
@@ -142,7 +136,7 @@ impl FoloApp {
                     "No models yet",
                     "Finished runs save their best weights here.",
                 ))
-                .into_any_element(),
+                .any(),
             Load::Ready(models) => 'card: {
                 let mut best: Vec<(String, crate::api::Model)> = Vec::new();
                 for m in models.iter().filter(|m| m.metrics.is_some()) {
@@ -167,7 +161,7 @@ impl FoloApp {
                     };
                     break 'card div()
                         .child(empty_state(&t, "icons/box.svg", "Nothing to compare yet", msg))
-                        .into_any_element();
+                        .any();
                 }
                 let wide = !self.tables_beside(window);
                 let panel_w = if wide { self.content_width(window) } else { self.side_w(window) };
@@ -197,16 +191,14 @@ impl FoloApp {
                             .ring(&self.fh(key.clone(), cx), window)
                             .then(|| format!("{} · {ds_name}", m.name));
                         let row = ov_table_row(&t, &key, focus_text)
-                            .child(
+                            .pair(
                                 w_fix(ds_w)
-                                    .id(SharedString::from(format!("ov-md-{}", m.id)))
-                                    .when(ds_w < ds_text_w.ceil() + 1., |d| d.tooltip(tip0(ds_name.clone())))
+                                    .id(format!("ov-md-{}", m.id))
+                                    .when(ds_w < ds_text_w.ceil() + 1., |d| d.tip(ds_name.clone()))
                                     .child(sm(t.text_secondary, ds_name.clone()).w_full().ellipsis()),
-                            )
-                            .child(
                                 hstack(6.)
-                                    .id(SharedString::from(format!("ov-mn-{}", m.id)))
-                                    .tooltip(tip0(format!("{} · {ds_name}", m.name)))
+                                    .id(format!("ov-mn-{}", m.id))
+                                    .tip(format!("{} · {ds_name}", m.name))
                                     .grow()
                                     .child(sm(t.text_primary, m.name.clone()).med().min_w_0().ellipsis()),
                             )
@@ -231,20 +223,20 @@ impl FoloApp {
                             this.navigate(Route::Model(id.clone()), w, cx)
                         })
                     }))
-                    .into_any_element()
+                    .any()
             }
             Load::Failed(e) => {
                 let retry =
                     self.kit(window, cx).retry("ov-models-retry", |this, _, cx| this.retry_models(cx));
                 vstack(8.)
-                    .p(px(16.))
+                    .pad(16.)
                     .items_start()
                     .pair(sm(t.danger_text, e.message.clone()).wrap(), retry)
-                    .into_any_element()
+                    .any()
             }
-            _ => loading_rows(&t, "ov-models", 5).into_any_element(),
+            _ => loading_rows(&t, "ov-models", 5).any(),
         };
-        ov_panel(&t).pair(panel_header(&t, "Best models").child(all), body).into_any_element()
+        ov_panel(&t).pair(panel_header(&t, "Best models").child(all), body).any()
     }
 }
 

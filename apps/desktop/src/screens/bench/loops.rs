@@ -4,14 +4,8 @@ use crate::screens::kit::prelude::*;
 
 use super::cells::name_with_badges;
 use super::format::loop_trend;
-use super::hrow;
 use crate::api::{Bench, BenchLoop, BenchLoopStatus, BenchLoopVerdict, Label, time};
-use crate::app::FoloApp;
-use crate::screens::kit::tnum_cell;
 use crate::screens::loading_rows;
-use crate::store::Load;
-use crate::theme::Theme;
-use crate::ui::*;
 
 impl FoloApp {
     pub(super) fn bench_loops(
@@ -20,10 +14,10 @@ impl FoloApp {
         b: &Bench,
         loops: &Load<Vec<BenchLoop>>,
         w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let form = self.bench.new_loop.is_some().then(|| self.new_loop_form(t, b, w, cx));
-        vstack(16.).children(form).child(self.bench_loops_table(t, b, loops, w, cx)).into_any_element()
+        vstack(16.).children(form).child(self.bench_loops_table(t, b, loops, w, cx)).any()
     }
 
     fn bench_loops_table(
@@ -32,8 +26,8 @@ impl FoloApp {
         b: &Bench,
         loops: &Load<Vec<BenchLoop>>,
         w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = *t;
         let retry_anchor = self.retry_anchor("bench-loops-retry", loops.error().is_some(), cx);
         let now = self.store.api.now();
@@ -55,7 +49,7 @@ impl FoloApp {
                     .child(header)
                     .children(retry_anchor)
                     .child(empty_state(&t, "icons/repeat.svg", "No loops yet", "A loop asks whether a model's own labels can train a better one: it labels a pool of images, a student trains on those labels alone, and this benchmark grades the student."))
-                    .into_any_element();
+                    .any();
             }
             Load::Ready(l) => l.clone(),
             Load::Failed(e) => {
@@ -67,14 +61,14 @@ impl FoloApp {
                     &e.message,
                     move |this, _, cx| this.retry_bench_loops(&bid, cx),
                 );
-                return panel(&t).pair(header, err).into_any_element();
+                return panel(&t).pair(header, err).any();
             }
             _ => {
                 return panel(&t)
                     .child(header)
                     .children(retry_anchor)
                     .child(loading_rows(&t, "loops", 3))
-                    .into_any_element();
+                    .any();
             }
         };
         let rows: Vec<AnyElement> = list
@@ -111,7 +105,7 @@ impl FoloApp {
                 let name_el = name_with_badges(&t, w, &l.name, Some(status), &verdict, name_w, &key);
                 let mut u = self.kit(w, cx);
                 let actions: AnyElement = if busy {
-                    sm(t.text_tertiary, "…").into_any_element()
+                    sm(t.text_tertiary, "…").any()
                 } else if confirming {
                     u.del_confirm(&key)
                 } else if l.status == BenchLoopStatus::Running {
@@ -119,11 +113,11 @@ impl FoloApp {
                     u.ico(&format!("{key}-stop"), "icons/stop.svg", "Stop this loop", move |this, _, cx| {
                         this.stop_bench_loop(&bid, &lid, cx)
                     })
-                    .into_any_element()
+                    .any()
                 } else if l.status.is_active() {
-                    div().into_any_element()
+                    div().any()
                 } else {
-                    u.del_icon(&key, "Delete this loop", b.id.clone(), l.id.clone()).into_any_element()
+                    u.del_icon(&key, "Delete this loop", b.id.clone(), l.id.clone()).any()
                 };
                 let ago = time::parse(&l.created).map_or(String::new(), |c| time::ago(c, now));
                 hrow(&t, 16., 16.)
@@ -137,12 +131,14 @@ impl FoloApp {
                             sm(t.text_tertiary, state).ellipsis()
                         },
                     ))
-                    .child(sm_tnum(t.text_secondary, loop_trend(l)).w_fix(220.))
-                    .child(tnum_cell(84., t.text_tertiary, ago))
-                    .child(right_cell(116., actions))
-                    .into_any_element()
+                    .trio(
+                        sm_tnum(t.text_secondary, loop_trend(l)).w_fix(220.),
+                        tnum_cell(84., t.text_tertiary, ago),
+                        right_cell(116., actions),
+                    )
+                    .any()
             })
             .collect();
-        panel(&t).overflow_hidden().child(header).children(retry_anchor).children(rows).into_any_element()
+        panel(&t).overflow_hidden().child(header).children(retry_anchor).children(rows).any()
     }
 }

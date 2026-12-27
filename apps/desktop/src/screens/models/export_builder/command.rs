@@ -53,6 +53,7 @@ cli_enum! {
 pub const MODEL_CLI_CONF: (f32, f32, f32) = (0.05, 0.95, 0.05);
 pub const MODEL_CLI_IOU: (f32, f32, f32) = (0.30, 0.95, 0.05);
 
+crate::struct_defaults! {
 /// Interactive configuration state for the Model Detail Export & CLI builder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelCliState {
@@ -66,43 +67,17 @@ pub struct ModelCliState {
     pub quant_method: QuantMethod,
     pub quant_f32_policy: QuantF32Policy,
     pub quant_f32_macs: QuantF32MacBudget,
-    pub val_split: Split,
-    pub val_save_thresholds: bool,
+    pub val_split: Split = Split::Val,
+    pub val_save_thresholds: bool = true,
     pub predict_sahi: bool,
     pub predict_tta: bool,
     pub predict_track: bool,
     pub predict_use_thresholds: bool,
     pub predict_precision: PredictPrecision,
     pub predict_int8_target: Option<PredictInt8Target>,
-    pub predict_conf: f32,
-    pub predict_iou: f32,
+    pub predict_conf: f32 = 0.25,
+    pub predict_iou: f32 = 0.70,
 }
-
-impl Default for ModelCliState {
-    fn default() -> Self {
-        Self {
-            mode: ModelCliMode::Export,
-            export_format: CliExportFormat::Onnx,
-            onnx_dynamic_batch: false,
-            onnx_dynamic_hw: false,
-            onnx_decode: false,
-            onnx_half: false,
-            onnx_head_o2m: false,
-            quant_method: QuantMethod::Percentile,
-            quant_f32_policy: QuantF32Policy::Auto,
-            quant_f32_macs: QuantF32MacBudget::Pct5,
-            val_split: Split::Val,
-            val_save_thresholds: true,
-            predict_sahi: false,
-            predict_tta: false,
-            predict_track: false,
-            predict_use_thresholds: false,
-            predict_precision: PredictPrecision::F32,
-            predict_int8_target: None,
-            predict_conf: 0.25,
-            predict_iou: 0.70,
-        }
-    }
 }
 
 /// Whether the current server can execute `opts` directly and deliver the artifact.

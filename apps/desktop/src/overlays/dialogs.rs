@@ -5,10 +5,7 @@ use crate::screens::kit::prelude::*;
 use folo_ui::{Focusable, KeyDownEvent};
 
 use crate::api::{Run, RunExt};
-use crate::app::{DeleteTarget, FoloApp, act};
-use crate::controls::Btn;
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
+use crate::app::DeleteTarget;
 
 use super::{danger_wrap, dialog_body, dialog_ok_footer, dialog_para, field_label, help_wrap};
 
@@ -47,12 +44,7 @@ fn stop_text(finished: Option<Option<u32>>, never_started: bool, waiting: bool) 
 }
 
 impl FoloApp {
-    pub(super) fn close_dialog(
-        &mut self,
-        names: &[String],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn close_dialog(&mut self, names: &[String], window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let mut body = dialog_body(None);
         if !names.is_empty() || !self.world.rl.busy() {
@@ -81,12 +73,7 @@ impl FoloApp {
         )
     }
 
-    pub(super) fn stop_dialog(
-        &mut self,
-        id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn stop_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let run = self.store.run(id).cloned();
         let name = run.as_ref().map_or_else(|| id.to_string(), |r| r.name.clone());
@@ -135,8 +122,8 @@ impl FoloApp {
         &mut self,
         target: &DeleteTarget,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let (title, confirm_label, body) = match target {
             DeleteTarget::Run(id) => {
@@ -155,7 +142,7 @@ impl FoloApp {
                         plural(n, "model")
                     ),
                 };
-                (format!("Delete {name}?"), "Delete run", dialog_para(&t, text_body).into_any_element())
+                (format!("Delete {name}?"), "Delete run", dialog_para(&t, text_body).any())
             }
             DeleteTarget::Dataset(id) => {
                 let body = self.remove_dataset_body(id, window, cx);
@@ -196,7 +183,7 @@ impl FoloApp {
         self.store.written_by_server(d) && !runs.iter().any(|r| r.status.is_active())
     }
 
-    fn remove_dataset_body(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn remove_dataset_body(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let (ds, name, deletable) = (
             self.store.dataset_summary(id).cloned(),
@@ -251,9 +238,7 @@ impl FoloApp {
                     .on_click(cx.listener(move |this, _, w, cx| on_label(this, w, cx)))
                     .grow()
                     .pair(
-                        text(ty::BASE, t.text_primary)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(format!("Also delete the {images}")),
+                        text(ty::BASE, t.text_primary).med().child(format!("Also delete the {images}")),
                         help_wrap(&t, "FOLO made them in its own data folder. This can't be undone."),
                     ),
                 switch,
@@ -265,7 +250,7 @@ impl FoloApp {
             .child_some(impact, |s| dialog_para(&t, s))
             .children(switch_row)
             .child_some(active, |s| dialog_para(&t, s))
-            .into_any_element()
+            .any()
     }
 
     /// Split the public login example out of provider help. Leave unfamiliar text inline.
@@ -280,7 +265,7 @@ impl FoloApp {
         .then(|| (format!("{}{after}", before.trim_end()), command))
     }
 
-    fn colab_setup(&self, command: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn colab_setup(&self, command: &str, window: &Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let expanded = self.cloud.connect.as_ref().is_some_and(|form| form.show_command);
         let toggle = self.kit(window, cx).sec(
@@ -301,9 +286,9 @@ impl FoloApp {
             "Setup command copied",
         );
         vstack(8.)
-            .p(px(8.))
+            .pad(8.)
             .bg(t.bg_inset)
-            .rounded(px(radius::MD))
+            .rad(radius::MD)
             .child(
                 hstack(8.)
                     .justify_between()
@@ -312,18 +297,18 @@ impl FoloApp {
             .when(expanded, |d| {
                 // Wrap the preview at scope boundaries. Copy the original single line.
                 let display = command.replace(" --scopes=", "\n--scopes=").replace(",https:", ",\n  https:");
-                d.child(sm_wrap(t.text_primary, display).font_family(crate::theme::MONO))
+                d.child(sm_wrap(t.text_primary, display).mono())
             })
-            .into_any_element()
+            .any()
     }
 
-    pub(super) fn connect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn connect_dialog(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let providers = self.cloud.providers.ready().cloned().unwrap_or_default();
-        let Some(f) = self.cloud.connect.as_ref() else { return div().into_any_element() };
+        let Some(f) = self.cloud.connect.as_ref() else { return div().any() };
         let (chosen, inputs, name, submitting, error) =
             (f.provider, f.fields.clone(), f.name.clone(), f.submitting, f.error.clone());
-        let Some(p) = providers.get(chosen).cloned() else { return div().into_any_element() };
+        let Some(p) = providers.get(chosen).cloned() else { return div().any() };
         let names: Vec<&str> = providers.iter().map(|p| p.name.as_str()).collect();
         let provider_disabled: Vec<Option<SharedString>> = (0..providers.len())
             .map(|i| {
@@ -342,7 +327,7 @@ impl FoloApp {
         let input_box = |this: &Self, input, index, bad, mono, cx: &mut Context<Self>| {
             this.dialog_input_box(&t, input, 32., 10., ty::BASE.size, bad, window, cx)
                 .w_full()
-                .when(mono, |d| d.font_family(crate::theme::MONO).text_size(px(ty::SM.size)))
+                .when(mono, |d| d.mono().text_size(px(ty::SM.size)))
                 .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
                     if ev.keystroke.key != "enter" || ev.keystroke.modifiers.control {
                         return;
@@ -358,7 +343,7 @@ impl FoloApp {
                     }
                     cx.stop_propagation();
                 }))
-                .into_any_element()
+                .any()
         };
         let opt_hdr = |label: SharedString, optional: bool| {
             hstack(0.)
@@ -388,7 +373,7 @@ impl FoloApp {
                         .id("cc-docs")
                         .flex_none()
                         .px(px(4.))
-                        .rounded(px(radius::SM))
+                        .rad(radius::SM)
                         .cursor_pointer()
                         .hover(|s| s.bg(t.bg_hover))
                         .child(hstack(4.).pair(
@@ -397,7 +382,7 @@ impl FoloApp {
                         ));
                     self.kit(window, cx)
                         .bind_sm(link, "cc-docs", move |_, _, cx| cx.open_url(&url))
-                        .tooltip(crate::controls::tip(tip_url, None))
+                        .tip(tip_url)
                 });
                 vstack(6.)
                     .pair(opt_hdr(field.label.clone().into(), !field.required), control)
@@ -412,7 +397,7 @@ impl FoloApp {
                             .children(docs)
                     })
                     .child_some(setup, |(_, command)| self.colab_setup(command, window, cx))
-                    .into_any_element()
+                    .any()
             })
             .collect();
         let name_box = input_box(self, name, last, false, false, cx);
@@ -466,8 +451,8 @@ impl FoloApp {
         confirm: (&str, &'static str, Option<&'static str>, Option<&'static str>),
         on_confirm: impl crate::screens::kit::AppFn,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let body = dialog_body(Some(12.)).child(para).child_some(error, |e| error_note(t, e.message, e.hint));
         self.danger_confirm(
             t,
@@ -483,9 +468,9 @@ impl FoloApp {
         )
     }
 
-    pub(super) fn disconnect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn disconnect_dialog(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
-        let Some(c) = self.cloud.disconnect.as_ref() else { return div().into_any_element() };
+        let Some(c) = self.cloud.disconnect.as_ref() else { return div().any() };
         let (busy, error, conn) = (c.busy, c.error.clone(), self.connection(&c.id).cloned());
         let name = conn.as_ref().map_or_else(|| c.id.clone(), |c| c.name.clone());
         let secret = conn
@@ -494,7 +479,7 @@ impl FoloApp {
             .and_then(|p| p.fields.iter().find(|f| f.secret))
             .map_or_else(|| "credentials".to_string(), |f| crate::cloud::in_sentence(&f.label));
         let para = text(ty::BASE, t.text_secondary)
-            .whitespace_normal()
+            .wrap()
             .child(format!("FOLO forgets the {secret}. Runs and models stay."));
         self.cloud_confirm_dialog(
             &t,
@@ -515,9 +500,9 @@ impl FoloApp {
         )
     }
 
-    pub(super) fn terminate_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn terminate_dialog(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
-        let Some(c) = self.cloud.terminate.as_ref() else { return div().into_any_element() };
+        let Some(c) = self.cloud.terminate.as_ref() else { return div().any() };
         let (busy, error) = (c.busy, c.error.clone());
         let inst = self.cloud.instances.ready().and_then(|l| l.iter().find(|i| i.id == c.id)).cloned();
         let what = inst.as_ref().map_or_else(
@@ -553,16 +538,14 @@ impl FoloApp {
         )
     }
 
-    pub(super) fn synth_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn synth_dialog(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let f = self.synth.as_ref().unwrap();
         let (name, images, imgsz, classes, submitting, error) =
             (f.name.clone(), f.images.clone(), f.imgsz, f.classes, f.submitting, f.error.clone());
         let (name_err, images_err) = crate::app::synth_errors(&name.read(cx).text(), &images.read(cx).text());
         let input_box = |this: &Self, input, bad, w: f32, cx: &mut Context<Self>| {
-            this.dialog_enter_box(&t, input, 32., bad, window, cx, FoloApp::submit_synth)
-                .w(px(w))
-                .into_any_element()
+            this.dialog_enter_box(&t, input, 32., bad, window, cx, FoloApp::submit_synth).w(px(w)).any()
         };
         let row = |name: &'static str, control: AnyElement, help: SharedString, bad: Option<&'static str>| {
             hstack(16.).justify_between().pair(
@@ -593,14 +576,11 @@ impl FoloApp {
         );
         let body = dialog_body(Some(16.))
             .child(row("Name", name_box, "Folder under the server's data dir".into(), name_err))
-            .child(row("Images", images_box, "Split 80 / 20 into train and val".into(), images_err))
-            .child(row("Image size", size_seg.into_any_element(), "Square JPEGs".into(), None))
-            .child(row(
-                "Classes",
-                class_seg.into_any_element(),
-                crate::app::SYNTH_CLASSES[classes].join(", ").into(),
-                None,
-            ))
+            .trio(
+                row("Images", images_box, "Split 80 / 20 into train and val".into(), images_err),
+                row("Image size", size_seg.any(), "Square JPEGs".into(), None),
+                row("Classes", class_seg.any(), crate::app::SYNTH_CLASSES[classes].join(", ").into(), None),
+            )
             .child_some(error, |e| {
                 hstack(8.)
                     .pair(icon("icons/circle-alert.svg", 14., t.danger_solid), sm(t.danger_text, e.message))

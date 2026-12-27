@@ -4,14 +4,8 @@
 use crate::screens::kit::prelude::*;
 
 use super::tnum_sm;
-use crate::api::{
-    CloudInstance, CloudPhase, Label, LogLevel, LogLine, Run, RunCloud, RunExt, RunStatus, time,
-};
-use crate::app::FoloApp;
+use crate::api::*;
 use crate::cloud::PhaseState;
-use crate::controls::tip;
-use crate::theme::{Theme, radius, theme, ty};
-use crate::ui::*;
 
 /// Default automatic preemption retry budget in `folo-server` (`MAX_PREEMPTION_RETRIES = 3`, `docs/CLOUD.md`).
 pub const DEFAULT_MAX_PREEMPTION_RETRIES: u32 = 3;
@@ -437,8 +431,8 @@ impl FoloApp {
         c: &RunCloud,
         now: i64,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let provider = self.provider_name(&c.provider);
         let (released, live) = (c.phase == CloudPhase::Released, r.status.is_active());
@@ -457,13 +451,12 @@ impl FoloApp {
             let (done, current) = (state == PhaseState::Done, state == PhaseState::Now);
             let dot_base = || div().size(px(8.)).flex_none().rounded_full();
             let (dot_el, label_col) = match state {
-                PhaseState::Now => (
-                    dot(t.accent_fill(), 8., live, format!("cloud-{}", r.id)).into_any_element(),
-                    t.text_primary,
-                ),
-                PhaseState::Failed => (dot_base().bg(t.danger_text).into_any_element(), t.danger_text),
-                PhaseState::Done => (dot_base().bg(t.text_secondary).into_any_element(), t.text_secondary),
-                _ => (dot_base().border_1().border_color(t.line_strong).into_any_element(), t.text_tertiary),
+                PhaseState::Now => {
+                    (dot(t.accent_fill(), 8., live, format!("cloud-{}", r.id)).any(), t.text_primary)
+                }
+                PhaseState::Failed => (dot_base().bg(t.danger_text).any(), t.danger_text),
+                PhaseState::Done => (dot_base().bg(t.text_secondary).any(), t.text_secondary),
+                _ => (dot_base().border_col(t.line_strong).any(), t.text_tertiary),
             };
             vstack(6.)
                 .flex_1()
@@ -477,10 +470,10 @@ impl FoloApp {
                             t.line_default
                         })
                     }),
-                    text(ty::SM, label_col).when(current, |d| d.med()).whitespace_nowrap().child(p.label()),
+                    text(ty::SM, label_col).when(current, |d| d.med()).nw().child(p.label()),
                 )
                 .when_some(c.progress.filter(|_| current), |d, p| {
-                    d.child(tnum_sm(t.text_secondary, fmt_transfer(&p)).whitespace_nowrap())
+                    d.child(tnum_sm(t.text_secondary, fmt_transfer(&p)).nw())
                         .child_some(transfer_frac(&p), |f| {
                             div().w(px(96.)).child(progress(&t, f, t.accent_fill(), 2.))
                         })
@@ -495,7 +488,7 @@ impl FoloApp {
                 })
                 .pair(caption(&t, label), val)
         };
-        let value = |s: String| tnum_sm(t.text_primary, s).ellipsis().into_any_element();
+        let value = |s: String| tnum_sm(t.text_primary, s).ellipsis().any();
         let line = if swarm { format!("{width} × {}", offer_line(&c.offer)) } else { offer_line(&c.offer) };
         let settings_link =
             |key: &'static str, el: folo_ui::Stateful<folo_ui::Div>, cx: &mut Context<Self>| {
@@ -504,7 +497,7 @@ impl FoloApp {
                     el.accessible("Cloud settings", folo_ui::AccessibleRole::Button)
                         .px(px(4.))
                         .mx(px(-4.))
-                        .rounded(px(radius::SM))
+                        .rad(radius::SM)
                         .cursor_pointer()
                         .hover(|s| s.bg(t.bg_hover)),
                     key,
@@ -528,20 +521,14 @@ impl FoloApp {
             let el = div()
                 .id("cloud-instance")
                 .max_w_full()
-                .tooltip(tip(format!("{line} — Open in Settings › Cloud"), None))
-                .child(hstack(4.).child(sm(t.text_primary, line).min_w_0().ellipsis()).child(icon(
-                    "icons/chevron-right.svg",
-                    12.,
-                    t.text_secondary,
-                )));
-            settings_link("cloud-instance", el, cx).into_any_element()
+                .tip(format!("{line} — Open in Settings › Cloud"))
+                .child(hstack(4.).pair(
+                    sm(t.text_primary, line).min_w_0().ellipsis(),
+                    icon("icons/chevron-right.svg", 12., t.text_secondary),
+                ));
+            settings_link("cloud-instance", el, cx).any()
         } else {
-            div()
-                .id("cloud-instance-plain")
-                .max_w_full()
-                .tooltip(tip(line.clone(), None))
-                .child(value(line))
-                .into_any_element()
+            div().id("cloud-instance-plain").max_w_full().tip(line.clone()).child(value(line)).any()
         };
 
         let cost = crate::cloud::panel_cost(c, ledger, unverified);
@@ -564,11 +551,8 @@ impl FoloApp {
             };
             notice_line(&t, mark, words, col, true)
         });
-        let spot_fact = div()
-            .id("cloud-spot-fact")
-            .tooltip(tip(spot.fact_tooltip(), None))
-            .child(value(spot.fact_value()))
-            .into_any_element();
+        let spot_fact =
+            div().id("cloud-spot-fact").tip(spot.fact_tooltip()).child(value(spot.fact_value())).any();
         let title = if swarm {
             format!("Colab · {width} GPUs")
         } else {
@@ -579,8 +563,10 @@ impl FoloApp {
         panel(&t)
             .col()
             .overflow_hidden()
-            .child(panel_header(&t, &title))
-            .child(div().flex_gap(8.).px(px(16.)).pt(px(14.)).pb(px(12.)).children(steps))
+            .pair(
+                panel_header(&t, &title),
+                div().flex_gap(8.).px(px(16.)).pt(px(14.)).pb(px(12.)).children(steps),
+            )
             .children(warn.map(strip))
             .children(spot_banner.map(strip))
             .child(
@@ -593,23 +579,21 @@ impl FoloApp {
                     .rule_t(&t)
                     .child(fact(if swarm { "GPU swarm" } else { "Instance" }, None, instance))
                     .child(fact("Cost", Some(120.), value(cost)))
-                    .child(fact(&limit_label, Some(184.), tnum_sm(t.text_primary, limit).into_any_element()))
-                    .child(fact("Last checkpoint copy", Some(140.), value(synced)))
-                    .child(fact(
-                        if swarm { "Swarm retries" } else { "Spot auto-resume" },
-                        Some(170.),
-                        spot_fact,
-                    )),
+                    .trio(
+                        fact(&limit_label, Some(184.), tnum_sm(t.text_primary, limit).any()),
+                        fact("Last checkpoint copy", Some(140.), value(synced)),
+                        fact(if swarm { "Swarm retries" } else { "Spot auto-resume" }, Some(170.), spot_fact),
+                    ),
             )
-            .into_any_element()
+            .any()
     }
 }
 
 fn notice_line(t: &Theme, mark: &'static str, words: String, icon_color: Hsla, wrap: bool) -> folo_ui::Div {
-    div()
-        .top_row(8.)
-        .child(div().pt(px(2.)).flex_none().child(icon(mark, 14., icon_color)))
-        .child(text(ty::SM, t.text_secondary).grow().when(wrap, |d| d.whitespace_normal()).child(words))
+    div().top_row(8.).pair(
+        div().pt(px(2.)).flex_none().child(icon(mark, 14., icon_color)),
+        text(ty::SM, t.text_secondary).grow().when(wrap, |d| d.wrap()).child(words),
+    )
 }
 
 #[cfg(test)]

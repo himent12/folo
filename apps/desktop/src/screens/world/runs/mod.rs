@@ -12,11 +12,9 @@ use crate::screens::kit::prelude::*;
 
 use crate::api::Label;
 use crate::app::FoloApp;
-use crate::screens::overview::kit::*;
 use crate::screens::th;
 use crate::store::Load;
 use crate::theme::{Theme, radius, space, ty};
-use crate::ui::*;
 
 use super::{fmt_world_size, world_arch_meta_badges, world_cloud_badge};
 
@@ -41,12 +39,7 @@ impl WorldRunCols {
 }
 
 impl FoloApp {
-    pub(super) fn world_runs_tab(
-        &mut self,
-        t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn world_runs_tab(&mut self, t: &Theme, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let has_datasets = self.world.datasets.ready().is_some_and(|l| !l.datasets.is_empty());
         let needs_dataset = self.world.datasets.ready().is_some_and(|l| l.datasets.is_empty());
         let new_btn = if needs_dataset {
@@ -64,13 +57,13 @@ impl FoloApp {
                         .or((!has_datasets).then_some("Create a world dataset first")),
                     FoloApp::world_open_new_run_form,
                 )
-                .into_any_element()
+                .any()
         };
 
         let new_run_form = self.world_new_run_form_panel(t, window, cx);
         let incomplete = self.world.runs_stale.then(|| {
             if self.world.runs_polling {
-                return sm(t.text_secondary, "Refreshing run history…").into_any_element();
+                return sm(t.text_secondary, "Refreshing run history…").any();
             }
             let retry = self.kit(window, cx).retry("world-runs-retry", |this, _, cx| {
                 this.refresh_world_runs(cx);
@@ -81,7 +74,7 @@ impl FoloApp {
                     sm(t.danger_text, "Couldn’t refresh run history. Some runs may be missing.").wrap(),
                     retry,
                 )
-                .into_any_element()
+                .any()
         });
         let hdr = || panel_header(t, "World Training Runs").child(new_btn);
         let table_panel = match &self.world.runs {
@@ -101,7 +94,7 @@ impl FoloApp {
                         },
                     ),
                 )
-                .into_any_element(),
+                .any(),
             Load::Ready(list) => {
                 let runs = list.runs.clone();
                 let selected_id = self.world.selected_run_id.clone();
@@ -112,8 +105,7 @@ impl FoloApp {
                     .child_if(c.show[2], || fixed_cell(c.w[2], th(t, "Arch")))
                     .child_if(c.show[1], || fixed_cell(c.w[1], th(t, "Size")))
                     .child_if(c.show[3], || fixed_cell(c.w[3], th(t, "Dataset")))
-                    .child(fixed_cell(c.status_w, th(t, "Status")))
-                    .child(right_cell(c.epoch_w, th(t, "Epoch")))
+                    .pair(fixed_cell(c.status_w, th(t, "Status")), right_cell(c.epoch_w, th(t, "Epoch")))
                     .child_if(c.show[0], || right_cell(c.w[0], th(t, "PSNR")))
                     .child(action_cell(c.actions_w, th(t, "Actions")));
 
@@ -181,12 +173,14 @@ impl FoloApp {
                             .child_if(c.show[3], || {
                                 fixed_cell(c.w[3], sm(t.text_secondary, ds_name).ellipsis())
                             })
-                            .child(fixed_cell(c.status_w, status))
-                            .child(tnum_cell(
-                                c.epoch_w,
-                                t.text_secondary,
-                                format!("{} / {}", run.epoch, run.epochs),
-                            ))
+                            .pair(
+                                fixed_cell(c.status_w, status),
+                                tnum_cell(
+                                    c.epoch_w,
+                                    t.text_secondary,
+                                    format!("{} / {}", run.epoch, run.epochs),
+                                ),
+                            )
                             .child_if(c.show[0], || tnum_cell(c.w[0], t.text_primary, psnr))
                             .child(action_cell(
                                 c.actions_w,
@@ -209,6 +203,6 @@ impl FoloApp {
             .children(incomplete)
             .child(table_panel)
             .children(metrics_panel)
-            .into_any_element()
+            .any()
     }
 }

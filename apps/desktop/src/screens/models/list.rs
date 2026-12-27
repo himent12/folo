@@ -5,15 +5,11 @@ use crate::screens::kit::prelude::*;
 use folo_ui::Focusable;
 
 use super::groups::{best_mark, best_word, eval_set, group_models, same_as_best};
-use super::{col, fit_prefix, fixed_cols_width, fmt_pair, hover_bg, muted, row, row_rule, wrap_row};
+use super::{col, hover_bg, muted, row, row_rule, wrap_row};
 use crate::api::{Arch, Model, time};
-use crate::app::{FoloApp, Route};
 use crate::arch::ArchFamily;
-use crate::controls::{focus_tip, tip};
-use crate::screens::kit::RowKeys;
+use crate::controls::focus_tip;
 use crate::screens::{FirstStep, page_header, th};
-use crate::theme::{Theme, theme, ty};
-use crate::ui::*;
 
 /// Filters `models` by optional architecture family, optional scale, and case-insensitive substring
 /// query across model name, id, architecture (`folo-*` / `folo2-*`), source run name, evaluation
@@ -59,7 +55,7 @@ pub fn filter_models<'a>(
 }
 
 impl FoloApp {
-    pub fn models(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn models(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let models = self.store.models.ready().map(Vec::as_slice);
         let all = models.unwrap_or_default();
@@ -111,14 +107,14 @@ impl FoloApp {
                             t.model_compare.from_filter.clone_from(&selection);
                         },
                     )
-                    .into_any_element(),
+                    .any(),
                 );
             }
             header_actions.push(
                 u.sec("models-open", "Open Playground", "icons/scan-eye.svg", |t, w, cx| {
                     t.navigate(Route::Playground, w, cx)
                 })
-                .into_any_element(),
+                .any(),
             );
         }
         let header = page_header(&t, "Models", subtitle, header_actions);
@@ -135,8 +131,10 @@ impl FoloApp {
             .h(px(36.))
             .pair(th(&t, "Model").grow_from(MODEL_NAME_MIN), th(&t, "Architecture").w_fix(ARCH_W))
             .child_if(c.classes, || self.sort_th("classes", "Classes", 64., true, window, cx))
-            .child(self.sort_th("size", "Size", 84., true, window, cx))
-            .child(self.sort_th("map", "mAP50-95", MAP_W, true, window, cx))
+            .pair(
+                self.sort_th("size", "Size", 84., true, window, cx),
+                self.sort_th("map", "mAP50-95", MAP_W, true, window, cx),
+            )
             .child_if(c.map50, || self.sort_th("map50", "mAP50", 72., true, window, cx))
             .child_if(c.source, || th(&t, "Source run").w_fix(SOURCE_W))
             .child(self.sort_th("created", "Created", 84., true, window, cx));
@@ -170,12 +168,9 @@ impl FoloApp {
                 );
                 let search = self.search_field("models-search", self.model_search.clone(), 240., window, cx);
                 let toolbar = wrap_row(12.)
-                    .child(fam_seg)
-                    .child(arch_seg)
-                    .child(div().grow_from(8.))
+                    .trio(fam_seg, arch_seg, div().grow_from(8.))
                     .child_if(is_filtered, || {
-                        sm_tnum(t.text_tertiary, format!("{shown} of {}", plural(total, "model")))
-                            .whitespace_nowrap()
+                        sm_tnum(t.text_tertiary, format!("{shown} of {}", plural(total, "model"))).nw()
                     })
                     .child(search);
 
@@ -185,7 +180,6 @@ impl FoloApp {
                             (this.models_family_filter, this.models_arch_filter) = (None, None);
                             this.model_search.update(cx, |i, cx| i.set_text("", cx));
                             w.focus(&this.model_search.read(cx).focus_handle(cx));
-                            cx.notify();
                         });
                     panel(&t)
                         .overflow_hidden()
@@ -199,7 +193,7 @@ impl FoloApp {
                             )
                             .child(clear),
                         )
-                        .into_any_element()
+                        .any()
                 } else {
                     let keys =
                         RowKeys::new("model-row", groups.iter().flat_map(|g| g.rows.iter().map(|m| &m.id)));
@@ -214,7 +208,7 @@ impl FoloApp {
                             .map(|(m, &same)| (!same).then(|| m.metrics.map(|x| x.map50_95)).flatten())
                             .collect();
                         let mark = g.set.ranked.then(|| best_mark(&contenders, 3, 6));
-                        out.push(group_head(&t, &g.set.label, g.rows.len(), g.set.ranked).into_any_element());
+                        out.push(group_head(&t, &g.set.label, g.rows.len(), g.set.ranked).any());
                         for (j, (m, same)) in g.rows.iter().zip(same_flags).enumerate() {
                             let word = mark.as_ref().and_then(|b| {
                                 if b.best.contains(&j) {
@@ -230,9 +224,9 @@ impl FoloApp {
                             i += 1;
                         }
                     }
-                    panel(&t).overflow_hidden().child(head).children(out).into_any_element()
+                    panel(&t).overflow_hidden().child(head).children(out).any()
                 };
-                col(12.).pair(toolbar, table).into_any_element()
+                col(12.).pair(toolbar, table).any()
             }
         };
         self.page_frame(&t, header, body, cx)
@@ -251,8 +245,8 @@ impl FoloApp {
         now: i64,
         strong: &dyn Fn(&str) -> bool,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let published = m.source == Some(crate::api::ModelSource::Published);
         let run = m.run_id.as_ref().and_then(|r| self.store.run(r)).map(|r| r.name.clone());
@@ -272,48 +266,43 @@ impl FoloApp {
         };
         let (ma, at) = (self.store.model_arch(m), time::parse(&m.created));
         let el = row_rule(&t, 16.)
-            .id(SharedString::from(key.clone()))
+            .id(key.clone())
             .child_some(focus_text, |s| focus_tip(&t, s, 36.))
             .h(px(36.))
-            .cursor_pointer()
-            .hover(|s| s.bg(t.bg_hover))
-            .active(|s| s.bg(t.bg_active))
+            .click_bg(&t)
             .on_key_down(cx.listener(keys.at(i)))
-            .child(
+            .pair(
                 div()
-                    .id(SharedString::from(format!("m-name-{}", m.id)))
+                    .id(format!("m-name-{}", m.id))
                     .grow_from(MODEL_NAME_MIN)
                     .when(about.is_some() || may_overflow(&m.name, ty::SM.size, name_w), |d| {
-                        d.tooltip(tip(full.clone(), None))
+                        d.tip(full.clone())
                     })
                     .child(sm(t.text_primary, m.name.clone()).med().w(px(name_w)).ellipsis()),
-            )
-            .child(
                 row(5.)
                     .w_fix(ARCH_W)
-                    .child(
-                        sm(if ma.is_v2() { t.accent_text } else { t.text_secondary }, ma.as_str())
-                            .whitespace_nowrap(),
-                    )
+                    .child(sm(if ma.is_v2() { t.accent_text } else { t.text_secondary }, ma.as_str()).nw())
                     .child_if(ma.is_v2() && !e2e, || badge(&t, "v2", Tone::Accent))
                     .child_if(e2e, || e2e_tag(&t, format!("e2e-m-{}", m.id))),
             )
             .child_if(c.classes, || right_cell(64., sm_tnum(t.text_secondary, m.classes.len().to_string())))
-            .child(right_cell(
-                84.,
-                div()
-                    .id(SharedString::from(format!("m-size-{}", m.id)))
-                    .when_some(model_storage(m), |d, s| d.tooltip(tip(format!("Stored as {s}"), None)))
-                    .child(sm_tnum(t.text_secondary, fmt_pair(bytes(m.bytes))).whitespace_nowrap()),
-            ))
-            .child(right_cell(
-                MAP_W,
-                row(8.).children(best.map(|w| muted(&t, w).whitespace_nowrap())).child(score(
-                    m.metrics.map(|x| x.map50_95),
-                    decimals,
-                    strong("map"),
-                )),
-            ))
+            .pair(
+                right_cell(
+                    84.,
+                    div()
+                        .id(format!("m-size-{}", m.id))
+                        .when_some(model_storage(m), |d, s| d.tip(format!("Stored as {s}")))
+                        .child(sm_tnum(t.text_secondary, fmt_pair(bytes(m.bytes))).nw()),
+                ),
+                right_cell(
+                    MAP_W,
+                    row(8.).children(best.map(|w| muted(&t, w).nw())).child(score(
+                        m.metrics.map(|x| x.map50_95),
+                        decimals,
+                        strong("map"),
+                    )),
+                ),
+            )
             .child_if(c.map50, || right_cell(72., score(m.metrics.map(|x| x.map50), 3, strong("map50"))))
             .child_if(c.source, || {
                 sm(
@@ -326,13 +315,13 @@ impl FoloApp {
             .child(right_cell(
                 84.,
                 sm_tnum(t.text_tertiary, at.map_or(String::new(), |c| time::ago(c, now)))
-                    .id(SharedString::from(format!("mc-{}", m.id)))
-                    .when_some(at, |d, c| d.tooltip(tip(time::local_datetime(c), None)))
-                    .whitespace_nowrap(),
+                    .id(format!("mc-{}", m.id))
+                    .when_some(at, |d, c| d.tip(time::local_datetime(c)))
+                    .nw(),
             ));
         self.kit(window, cx)
             .bind(el, &key, 0., move |this, w, cx| this.navigate(Route::Model(id.clone()), w, cx))
-            .into_any_element()
+            .any()
     }
 
     fn sort_th(
@@ -342,8 +331,8 @@ impl FoloApp {
         w: f32,
         right: bool,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         self.sort_th_on(self.models_sort, |a| &mut a.models_sort, "sort", key, label, w, right, window, cx)
     }
 
@@ -359,8 +348,8 @@ impl FoloApp {
         w: f32,
         right: bool,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let on = current.filter(|s| s.0 == key);
         let mark = || match on {
@@ -372,28 +361,23 @@ impl FoloApp {
             None => icon("icons/chevrons-up-down.svg", 12., t.text_disabled),
         };
         let id = format!("{prefix}-{key}");
-        let el = hover_bg(&t, row(2.).id(SharedString::from(id.clone())))
+        let el = hover_bg(&t, row(2.).id(id.clone()))
             .w_fix(w)
             .h(px(24.))
             .when(right, |d| d.justify_end())
-            .tooltip(tip(format!("Sort by {label}"), None))
+            .tip(format!("Sort by {label}"))
             .child_if(right, mark)
-            .child(
-                sm(if on.is_some() { t.text_primary } else { t.text_secondary }, label)
-                    .med()
-                    .whitespace_nowrap(),
-            )
+            .child(sm(if on.is_some() { t.text_primary } else { t.text_secondary }, label).med().nw())
             .child_if(!right, mark);
         self.kit(window, cx)
-            .bind_sm(el, &id, move |this, _, cx| {
+            .bind_sm(el, &id, move |this, _, _| {
                 let sort = field(this);
                 *sort = match *sort {
                     Some((k, desc)) if k == key => Some((key, !desc)),
                     _ => Some((key, true)),
                 };
-                cx.notify();
             })
-            .into_any_element()
+            .any()
     }
 }
 
@@ -407,27 +391,17 @@ fn group_head(t: &Theme, label: &str, n: usize, ranked: bool) -> folo_ui::Div {
     row_rule(t, 8.)
         .h(px(32.))
         .bg(t.bg_raised)
-        .child(sm(t.text_secondary, label.to_string()).med().ellipsis())
-        .child(sm_tnum(t.text_tertiary, n.to_string()))
-        .child_if(!ranked, || muted(t, "not ranked").whitespace_nowrap())
+        .pair(
+            sm(t.text_secondary, label.to_string()).med().ellipsis(),
+            sm_tnum(t.text_tertiary, n.to_string()),
+        )
+        .child_if(!ranked, || muted(t, "not ranked").nw())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ModelCols {
-    map50: bool,
-    classes: bool,
-    source: bool,
-}
-
-impl ModelCols {
-    const BASE: [f32; 4] = [ARCH_W, 84., MAP_W, 84.];
-
-    fn fit(content: f32) -> Self {
-        let n = fit_prefix(content, &Self::BASE, &[72., 64., SOURCE_W], MODEL_NAME_MIN + MODEL_SLACK);
-        Self { map50: n >= 1, classes: n >= 2, source: n >= 3 }
-    }
-
-    fn fixed(&self) -> f32 {
-        fixed_cols_width(&Self::BASE, &[(self.map50, 72.), (self.classes, 64.), (self.source, SOURCE_W)])
+crate::screens::kit::cols_spec! {
+    struct ModelCols {
+        base: [ARCH_W, 84., MAP_W, 84.],
+        min: MODEL_NAME_MIN + MODEL_SLACK,
+        optional: [map50: 72., classes: 64., source: SOURCE_W],
     }
 }

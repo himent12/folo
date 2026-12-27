@@ -7,11 +7,8 @@ use folo_ui::KeyDownEvent;
 use super::error_analysis::{DetMatch, ImageErrorStats};
 use super::{entry_draw_boxes, vpad, when_reveal, wrap_gap};
 use crate::api::{Bench, BenchEntry, BenchEntryImage};
-use crate::app::FoloApp;
 use crate::bench::EntryImageReveal;
 use crate::screens::image_canvas;
-use crate::theme::{Theme, radius};
-use crate::ui::*;
 use crate::viz::Fit;
 
 impl FoloApp {
@@ -24,8 +21,8 @@ impl FoloApp {
         items: &[(usize, &BenchEntryImage, ImageErrorStats)],
         idx: usize,
         w: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let (_, im, stats) = &items[idx];
         let (show_truth, show_preds, errors_only) = (
             !self.bench.entry_inspect_hide_truth,
@@ -48,11 +45,10 @@ impl FoloApp {
         let stage = div()
             .grow_from(320.)
             .h(px(340.))
-            .rounded(px(radius::MD))
+            .rad(radius::MD)
             .overflow_hidden()
             .bg(t.bg_inset)
-            .border_1()
-            .border_color(t.line_subtle)
+            .border_col(t.line_subtle)
             .child(painted);
 
         let (n, side_fh) = (items.len(), self.fh("eimg-detail-side", cx));
@@ -74,10 +70,9 @@ impl FoloApp {
         let mut u = self.kit(w, cx);
         let mut step_btn = |key, ic, tip, target_id: String| {
             let (bid, eid) = (b.id.clone(), e.id.clone());
-            u.ico(key, ic, tip, move |this, _, cx| {
+            u.ico(key, ic, tip, move |this, _, _| {
                 this.bench.selected_entry_image = Some((bid.clone(), eid.clone(), target_id.clone()));
                 this.bench.entry_inspect_scroll.set_offset(folo_ui::point(px(0.), px(0.)));
-                cx.notify();
             })
         };
         let prev = step_btn(
@@ -107,7 +102,6 @@ impl FoloApp {
             };
             let fh = this.fh(key, cx);
             w.focus(&fh);
-            cx.notify();
         });
         let truth_chip = u.flag_chip(
             "eimg-toggle-truth",
@@ -150,11 +144,13 @@ impl FoloApp {
                 };
                 hstack(6.)
                     .py(px(3.))
-                    .child(class_swatch(t, d.class, 8.))
-                    .child(sm(t.text_primary, class_name(d.class)).grow().ellipsis())
+                    .pair(
+                        class_swatch(t, d.class, 8.),
+                        sm(t.text_primary, class_name(d.class)).grow().ellipsis(),
+                    )
                     .child_if(e.scored, || sm_tnum(t.text_primary, format!("{:.2}", d.score)))
                     .child(badge(t, tag, tone).flex_none())
-                    .into_any_element()
+                    .any()
             })
             .collect();
         let truth_rows: Vec<AnyElement> = im
@@ -167,12 +163,12 @@ impl FoloApp {
                 hstack(6.)
                     .py(px(3.))
                     .child(class_swatch(t, x.class, 8.))
-                    .child(sm(t.text_secondary, class_name(x.class)).grow().ellipsis())
-                    .child(sm_tnum(
-                        t.text_tertiary,
-                        format!("{:.0}×{:.0}", (x.x2 - x.x1).max(0.), (x.y2 - x.y1).max(0.)),
-                    ))
-                    .child(
+                    .trio(
+                        sm(t.text_secondary, class_name(x.class)).grow().ellipsis(),
+                        sm_tnum(
+                            t.text_tertiary,
+                            format!("{:.0}×{:.0}", (x.x2 - x.x1).max(0.), (x.y2 - x.y1).max(0.)),
+                        ),
                         badge(
                             t,
                             if matched { "TP" } else { "FN" },
@@ -180,7 +176,7 @@ impl FoloApp {
                         )
                         .flex_none(),
                     )
-                    .into_any_element()
+                    .any()
             })
             .collect();
 
@@ -225,36 +221,36 @@ impl FoloApp {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .child(
+            .trio(
                 hwrap(6.)
-                    .child(badge(t, format!("{} × {}", im.image.width, im.image.height), Tone::Neutral))
-                    .child(stat_badge("TP", stats.tp, Tone::Success))
-                    .child(stat_badge("FP", stats.fp, Tone::Danger))
+                    .trio(
+                        badge(t, format!("{} × {}", im.image.width, im.image.height), Tone::Neutral),
+                        stat_badge("TP", stats.tp, Tone::Success),
+                        stat_badge("FP", stats.fp, Tone::Danger),
+                    )
                     .child(stat_badge("FN", stats.fn_count, Tone::Warning))
                     .child_some(stats.mean_iou, |iou| badge(t, format!("IoU {iou:.2}"), Tone::Info)),
-            )
-            .child(section_list("Detections", "No detections above threshold.", det_rows))
-            .child(section_list("Ground truth", "No ground-truth labels.", truth_rows));
+                section_list("Detections", "No detections above threshold.", det_rows),
+                section_list("Ground truth", "No ground-truth labels.", truth_rows),
+            );
         let side = w_fix(270.)
             .relative()
-            .rounded(px(radius::SM))
+            .rad(radius::SM)
             .child_if(side_ring, || crate::app::focus_ring(t, radius::SM))
             .child(side_list)
             .children(side_chrome);
 
         let bar = hwrap(8.)
             .child(prev)
-            .child(next)
-            .child(sm_tnum(t.text_tertiary, format!("{} of {n}", idx + 1)))
-            .child(sm(t.text_primary, im.image.file.clone()).mono().med().grow_from(120.).ellipsis())
+            .trio(
+                next,
+                sm_tnum(t.text_tertiary, format!("{} of {n}", idx + 1)),
+                sm(t.text_primary, im.image.file.clone()).mono().med().grow_from(120.).ellipsis(),
+            )
             .children(retry_btn)
             .child(truth_chip)
-            .child(preds_chip)
-            .child(errors_chip)
-            .child(close);
+            .trio(preds_chip, errors_chip, close);
         let outer = vpad(10., 16., 12.).relative().rule_b(t).bg(t.bg_raised);
-        when_reveal(outer, should_scroll, page_scroll)
-            .pair(bar, wrap_gap(16.).pair(stage, side))
-            .into_any_element()
+        when_reveal(outer, should_scroll, page_scroll).pair(bar, wrap_gap(16.).pair(stage, side)).any()
     }
 }

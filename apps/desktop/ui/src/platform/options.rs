@@ -4,25 +4,26 @@
 
 use crate::{Bounds, DisplayId, Pixels, Point, SharedString, Size};
 
+crate::struct_defaults! {
 /// The variables that can be configured when creating a new window.
 #[derive(Debug)]
 pub struct WindowOptions {
     /// The bounds and mode of the window (`None`: the display's default bounds, windowed).
     pub window_bounds: Option<WindowBounds>,
     /// The titlebar configuration of the window.
-    pub titlebar: Option<TitlebarOptions>,
+    pub titlebar: Option<TitlebarOptions> = Some(TitlebarOptions::default()),
     /// Whether the window should be focused when created.
-    pub focus: bool,
+    pub focus: bool = true,
     /// Whether the window should be shown when created.
-    pub show: bool,
+    pub show: bool = true,
     /// The kind of window to create.
-    pub kind: WindowKind,
+    pub kind: WindowKind = WindowKind::Normal,
     /// Whether the window should be movable by the user.
-    pub is_movable: bool,
+    pub is_movable: bool = true,
     /// Whether the window should be resizable by the user.
-    pub is_resizable: bool,
+    pub is_resizable: bool = true,
     /// Whether the window should be minimized by the user.
-    pub is_minimizable: bool,
+    pub is_minimizable: bool = true,
     /// The display to create the window on (`None`: the primary display).
     pub display_id: Option<DisplayId>,
     /// The appearance of the window background.
@@ -32,26 +33,9 @@ pub struct WindowOptions {
     /// Window minimum size.
     pub window_min_size: Option<Size<Pixels>>,
 }
-
-impl Default for WindowOptions {
-    fn default() -> Self {
-        Self {
-            window_bounds: None,
-            titlebar: Some(TitlebarOptions::default()),
-            focus: true,
-            show: true,
-            kind: WindowKind::Normal,
-            is_movable: true,
-            is_resizable: true,
-            is_minimizable: true,
-            display_id: None,
-            window_background: WindowBackgroundAppearance::default(),
-            app_id: None,
-            window_min_size: None,
-        }
-    }
 }
 
+crate::struct_defaults! {
 /// The variables a platform backend gets to open a window (resolved from `WindowOptions`).
 #[derive(Debug)]
 pub struct WindowParams {
@@ -60,23 +44,24 @@ pub struct WindowParams {
     /// The titlebar configuration of the window.
     pub titlebar: Option<TitlebarOptions>,
     /// The kind of window to create.
-    pub kind: WindowKind,
+    pub kind: WindowKind = WindowKind::Normal,
     /// Whether the window should be movable by the user.
-    pub is_movable: bool,
+    pub is_movable: bool = true,
     /// Whether the window should be resizable by the user.
-    pub is_resizable: bool,
+    pub is_resizable: bool = true,
     /// Whether the window should be minimized by the user.
-    pub is_minimizable: bool,
+    pub is_minimizable: bool = true,
     /// Whether the window should be focused when created.
-    pub focus: bool,
+    pub focus: bool = true,
     /// Whether the window should be shown when created.
-    pub show: bool,
+    pub show: bool = true,
     /// The display to create the window on.
     pub display_id: Option<DisplayId>,
     /// Window minimum size.
     pub window_min_size: Option<Size<Pixels>>,
     /// Application identifier of the window (GPUI sets it after creation; winit needs it up front).
     pub app_id: Option<String>,
+}
 }
 
 /// Represents the status of how a window should be opened.

@@ -5,13 +5,11 @@ use crate::screens::kit::prelude::*;
 
 use super::{flex_panel, tnum_sm};
 use crate::api::{Run, Sample};
-use crate::app::{FoloApp, SampleView};
+use crate::app::SampleView;
 use crate::controls::{focus_tip, tip};
 use crate::screens::bench::analyze_boxes;
 use crate::screens::image_canvas;
-use crate::store::{ImgKind, Load};
-use crate::theme::{Theme, radius, theme};
-use crate::ui::*;
+use crate::store::ImgKind;
 use crate::viz::{DrawBox, Fit};
 
 pub(crate) const SAMPLE_CONF: (f32, f32, f32) = (0.25, 0.95, 0.05);
@@ -149,12 +147,7 @@ pub(crate) fn sample_epochs(latest: u32) -> Vec<u32> {
 }
 
 impl FoloApp {
-    pub(super) fn samples_panel(
-        &mut self,
-        r: &Run,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn samples_panel(&mut self, r: &Run, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let images = if self.eval_split(r) == "train" { "training" } else { "validation" };
         let views = [SampleView::Both, SampleView::Predictions, SampleView::Truth];
@@ -184,7 +177,6 @@ impl FoloApp {
                     this.store.samples_refresh_error.remove(&rid);
                     this.ensure_samples(&rid, cx);
                 }
-                cx.notify();
             })
         });
 
@@ -208,7 +200,7 @@ impl FoloApp {
                     "No evaluation yet",
                     &format!("Predictions on up to 8 fixed {images} images appear after the first epoch."),
                 ))
-                .into_any_element(),
+                .any(),
             Some(Load::Ready(s)) => {
                 let (all_samples, epoch) = (s.samples.clone(), s.epoch);
                 let total = all_samples.len();
@@ -260,12 +252,11 @@ impl FoloApp {
                 .into_iter()
                 .map(|(key, label, filter, cnt, help)| {
                     self.kit(window, cx)
-                        .chip(key, label, active_filter == filter, None, Some(cnt), move |this, _, cx| {
-                            this.sample_error_filter = filter;
-                            cx.notify();
+                        .chip(key, label, active_filter == filter, None, Some(cnt), move |this, _, _| {
+                            this.sample_error_filter = filter
                         })
-                        .tooltip(tip(help, None))
-                        .into_any_element()
+                        .tip(help)
+                        .any()
                 })
                 .collect();
                 let sort_seg = self.kit(window, cx).enum_seg(
@@ -310,7 +301,7 @@ impl FoloApp {
                         let mut square = div()
                             .w_full()
                             .relative()
-                            .rounded(px(radius::MD))
+                            .rad(radius::MD)
                             .overflow_hidden()
                             .bg(t.bg_inset)
                             .child(painted)
@@ -327,39 +318,34 @@ impl FoloApp {
                         let tile = div()
                             .id(gkey.clone())
                             .grow()
-                            .rounded(px(radius::MD))
+                            .rad(radius::MD)
                             .cursor_pointer()
-                            .tooltip(tip(
-                                format!(
-                                    "TP {} · FP {} · FN {} · Open in the inspector",
-                                    stats.tp, stats.fp, stats.fn_count
-                                ),
-                                None,
+                            .tip(format!(
+                                "TP {} · FP {} · FN {} · Open in the inspector",
+                                stats.tp, stats.fp, stats.fn_count
                             ))
-                            .child(
+                            .pair(
                                 square.relative().child(
                                     div()
-                                        .id(SharedString::from(format!("smp-edge-{n}")))
+                                        .id(format!("smp-edge-{n}"))
                                         .absolute()
                                         .inset_0()
-                                        .rounded(px(radius::MD))
+                                        .rad(radius::MD)
                                         .border_2()
                                         .border_color(folo_ui::transparent_black())
-                                        .group_hover(gkey.clone(), |s| {
-                                            s.border_1().border_color(t.line_strong)
-                                        })
+                                        .group_hover(gkey.clone(), |s| s.border_col(t.line_strong))
                                         .group_active(gkey.clone(), |s| {
                                             s.border_2().border_color(t.text_secondary)
                                         }),
                                 ),
+                                div().w_full().pt(px(6.)).child(sample_error_badges(&t, stats)),
                             )
-                            .child(div().w_full().pt(px(6.)).child(sample_error_badges(&t, stats)))
                             .group(gkey);
                         self.kit(window, cx)
                             .bind(tile, &key, radius::MD, move |this, w, cx| {
                                 this.open_sample(ds.clone(), image.clone(), run.clone(), w, cx)
                             })
-                            .into_any_element()
+                            .any()
                     })
                     .collect();
 
@@ -370,9 +356,8 @@ impl FoloApp {
                             this.sample_error_filter = SampleErrorFilter::All;
                             let fh = this.fh("smp-filter-all", cx);
                             w.focus(&fh);
-                            cx.notify();
                         });
-                        hbetween(12.).pad_xy(12., 20.).rounded(px(radius::MD)).bg(t.bg_inset).pair(
+                        hbetween(12.).pad_xy(12., 20.).rad(radius::MD).bg(t.bg_inset).pair(
                             sm_wrap(
                                 t.text_tertiary,
                                 format!("No samples match this filter at confidence ≥ {conf:.2}."),
@@ -390,7 +375,7 @@ impl FoloApp {
                 };
                 if !tiles.is_empty() {
                     while !tiles.len().is_multiple_of(PER_ROW) {
-                        tiles.push(div().grow().into_any_element());
+                        tiles.push(div().grow().any());
                     }
                 }
                 let (mut rows, mut it) = (Vec::new(), tiles.into_iter().peekable());
@@ -418,10 +403,8 @@ impl FoloApp {
                     } else {
                         format!("Show all {matched_total} samples")
                     };
-                    self.kit(window, cx).plain("smp-more", &label, |app, _, cx| {
-                        app.sample_show_all = !app.sample_show_all;
-                        cx.notify();
-                    })
+                    self.kit(window, cx)
+                        .plain("smp-more", &label, |app, _, _| app.sample_show_all = !app.sample_show_all)
                 });
                 vstack(8.)
                     .pad(16.)
@@ -440,7 +423,7 @@ impl FoloApp {
                             )
                             .children(refresh_notice),
                     )
-                    .into_any_element()
+                    .any()
             }
             Some(Load::Failed(e)) => {
                 let (msg, rid) = (e.message.clone(), r.id.clone());
@@ -456,28 +439,27 @@ impl FoloApp {
                         flex_cell(sq)
                     }))
                 }))
-                .into_any_element(),
+                .any(),
         };
 
-        let tools = hbetween(12.)
-            .px(px(16.))
-            .pt(px(10.))
-            .child(div().grow_from(180.).flex().flex_wrap().gap(px(12.)).children(
+        let tools = hbetween(12.).px(px(16.)).pt(px(10.)).pair(
+            div().grow_from(180.).flex().flex_wrap().gap(px(12.)).children(
                 classes.into_iter().enumerate().map(|(i, name)| {
                     hstack(6.).pair(class_swatch(&t, i as u32, 8.), sm(t.text_secondary, name))
                 }),
-            ))
-            .child(
-                hstack(8.)
-                    .id("sample-conf-field")
-                    .relative()
-                    .flex_none()
-                    .tooltip(tip(conf_tip.clone(), Some("← →")))
-                    .child_if(conf_ring, || focus_tip(&t, format!("{conf_tip} · ← → adjust"), 20.))
-                    .child(sm(t.text_tertiary, "Min confidence"))
-                    .child(div().w(px(120.)).child(slider))
-                    .child(tnum_sm(t.text_primary, format!("{conf:.2}")).w(px(28.))),
-            );
+            ),
+            hstack(8.)
+                .id("sample-conf-field")
+                .relative()
+                .flex_none()
+                .tooltip(tip(conf_tip.clone(), Some("← →")))
+                .child_if(conf_ring, || focus_tip(&t, format!("{conf_tip} · ← → adjust"), 20.))
+                .trio(
+                    sm(t.text_tertiary, "Min confidence"),
+                    div().w(px(120.)).child(slider),
+                    tnum_sm(t.text_primary, format!("{conf:.2}")).w(px(28.)),
+                ),
+        );
         flex_panel(&t)
             .pair(
                 panel_header(
@@ -489,15 +471,15 @@ impl FoloApp {
             )
             .children(retry_anchor)
             .child(body)
-            .into_any_element()
+            .any()
     }
 }
 
-fn sample_error_badges(t: &Theme, st: &SampleErrorStats) -> AnyElement {
+fn sample_error_badges(t: &Theme, st: &SampleErrorStats) -> El {
     if !st.has_errors() && st.tp == 0 {
-        return div().row().child(badge(t, "Clean", Tone::Neutral)).into_any_element();
+        return div().row().child(badge(t, "Clean", Tone::Neutral)).any();
     }
-    crate::screens::kit::eval_error_badges(t, st.tp, st.fp, st.fn_count).into_any_element()
+    crate::screens::kit::eval_error_badges(t, st.tp, st.fp, st.fn_count).any()
 }
 
 fn shown_of(shown: usize, total: usize, images: &str) -> String {

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use folo_ui::{Context, Window};
+use folo_ui::Window;
 
 use crate::api::*;
 use crate::screens::playground::{
@@ -18,7 +18,7 @@ use super::playground::{
     OpenRequest, batch_item_meta, execute_predict, fetch_dataset_play_image, normalize_box_names,
     read_local_play_image,
 };
-use super::{FoloApp, PlayImage, Route};
+use super::{Cx, FoloApp, PlayImage, Route};
 
 type BatchInput = (PredictInput, Option<(u32, u32)>, Option<u64>);
 
@@ -73,7 +73,7 @@ pub(super) fn picked_paths(
 
 impl FoloApp {
     /// Prompts for a folder of images to load into Playground as a batch.
-    pub fn pick_play_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn pick_play_folder(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.prompt_play_paths(
             folo_ui::PathPromptOptions {
                 files: false,
@@ -103,21 +103,21 @@ impl FoloApp {
         req: OpenRequest,
         empty_title: &'static str,
         scan: impl FnOnce() -> ApiResult<(Vec<PathBuf>, usize)> + Send + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
         if req.ticket != self.play_open_seq {
             return;
         }
         self.play_batch.load_gen += 1;
         let load_gen = self.play_batch.load_gen;
-        self.spawn_bg_window(window, cx, scan, move |this, scanned, window, cx| {
+        self.spawn_bg_window(w, cx, scan, move |this, scanned, w, cx| {
             if this.play_batch.load_gen != load_gen || req.ticket != this.play_open_seq {
                 return;
             }
             match scanned {
                 Ok((paths, truncated)) if !paths.is_empty() => {
-                    this.apply_file_batch(paths, truncated, req, window, cx)
+                    this.apply_file_batch(paths, truncated, req, w, cx)
                 }
                 Ok(_) => this.toast_detail(
                     Tone::Neutral,
@@ -135,14 +135,14 @@ impl FoloApp {
         &mut self,
         paths: Vec<PathBuf>,
         req: OpenRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
         if paths.is_empty() || req.ticket != self.play_open_seq {
             return;
         }
         if paths.len() == 1 && !paths[0].is_dir() {
-            return self.open_play_file(paths.into_iter().next().unwrap(), req, window, cx);
+            return self.open_play_file(paths.into_iter().next().unwrap(), req, w, cx);
         }
         if paths.iter().any(|p| p.is_dir()) {
             let empty_title = if paths.len() == 1 {
@@ -171,11 +171,11 @@ impl FoloApp {
                     truncate_batch(&mut out, &mut truncated);
                     Ok((out, truncated))
                 },
-                window,
+                w,
                 cx,
             );
         }
-        self.apply_file_batch(paths, 0, req, window, cx);
+        self.apply_file_batch(paths, 0, req, w, cx);
     }
 
     fn apply_file_batch(
@@ -183,14 +183,14 @@ impl FoloApp {
         paths: Vec<PathBuf>,
         mut truncated: usize,
         req: OpenRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
         if paths.is_empty() || req.ticket != self.play_open_seq {
             return;
         }
         if paths.len() == 1 {
-            return self.open_play_file(paths.into_iter().next().unwrap(), req, window, cx);
+            return self.open_play_file(paths.into_iter().next().unwrap(), req, w, cx);
         }
         let (mut supported, mut rejected) = (paths, 0usize);
         supported.retain(|p| {
@@ -219,7 +219,7 @@ impl FoloApp {
             );
         }
         if single {
-            return self.open_play_file(supported.into_iter().next().unwrap(), req, window, cx);
+            return self.open_play_file(supported.into_iter().next().unwrap(), req, w, cx);
         }
         truncate_batch(&mut supported, &mut truncated);
         if truncated > 0 {
@@ -230,7 +230,7 @@ impl FoloApp {
                 cx,
             );
         }
-        self.navigate(Route::Playground, window, cx);
+        self.navigate(Route::Playground, w, cx);
         self.apply_open_request_model(req.model);
         let labels = disambiguate_file_labels(&supported);
         let items = supported
@@ -246,7 +246,7 @@ impl FoloApp {
     }
 
     /// Loads up to 6 validation images from the active sample dataset as a Playground batch.
-    pub fn load_play_demo_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn load_play_demo_batch(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if let Some(why) = self.open_image_blocked() {
             return self.toast_detail(Tone::Neutral, "Can't load a batch yet", why, cx);
         }
@@ -284,7 +284,7 @@ impl FoloApp {
         );
     }
 
-    fn install_dataset_batch(&mut self, ds_id: &str, imgs: &[ImageInfo], cx: &mut Context<Self>) {
+    fn install_dataset_batch(&mut self, ds_id: &str, imgs: &[ImageInfo], cx: &mut Cx<'_>) {
         let samples = pick_val_samples(imgs, 6);
         if samples.len() < 2 {
             return self.toast_detail(
@@ -309,7 +309,7 @@ impl FoloApp {
         self.install_play_batch(items, cx);
     }
 
-    pub(crate) fn install_play_batch(&mut self, items: Vec<PlayBatchItem>, cx: &mut Context<Self>) {
+    pub(crate) fn install_play_batch(&mut self, items: Vec<PlayBatchItem>, cx: &mut Cx<'_>) {
         self.play_batch.clear();
         (self.play_batch.items, self.play_batch.active) = (items, 0);
         self.load_active_batch_item(cx);
@@ -344,7 +344,7 @@ impl FoloApp {
     }
 
     /// Selects item `idx` in the batch filmstrip and stages it on Playground.
-    pub fn select_play_batch_item(&mut self, idx: usize, cx: &mut Context<Self>) {
+    pub fn select_play_batch_item(&mut self, idx: usize, cx: &mut Cx<'_>) {
         if idx >= self.play_batch.items.len() {
             return;
         }
@@ -360,7 +360,7 @@ impl FoloApp {
     }
 
     /// Keeps the staged batch item inside the active QA filter; returns `true` if switched.
-    pub(crate) fn reconcile_play_batch_active(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn reconcile_play_batch_active(&mut self, cx: &mut Cx<'_>) -> bool {
         if !self.play_batch.is_active() || self.play_batch.qa_filter == BatchQaFilter::All {
             return false;
         }
@@ -379,7 +379,7 @@ impl FoloApp {
         true
     }
 
-    pub fn set_play_batch_qa_filter(&mut self, filter: BatchQaFilter, cx: &mut Context<Self>) {
+    pub fn set_play_batch_qa_filter(&mut self, filter: BatchQaFilter, cx: &mut Cx<'_>) {
         self.play_batch.qa_filter = filter;
         if matches!(filter, BatchQaFilter::ByClass(_)) {
             self.play_class = None;
@@ -390,7 +390,7 @@ impl FoloApp {
         }
     }
 
-    pub fn step_play_batch(&mut self, delta: i32, cx: &mut Context<Self>) {
+    pub fn step_play_batch(&mut self, delta: i32, cx: &mut Cx<'_>) {
         if self.play_batch.items.len() < 2 {
             return;
         }
@@ -407,7 +407,7 @@ impl FoloApp {
         idx: usize,
         thumb: Option<ImgKey>,
         r: ApiResult<PlayImage>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         if seq != self.play_load_seq || batch_id != self.play_batch.batch_id {
             if seq == self.play_load_seq {
@@ -439,7 +439,7 @@ impl FoloApp {
         }
     }
 
-    fn load_active_batch_item(&mut self, cx: &mut Context<Self>) {
+    fn load_active_batch_item(&mut self, cx: &mut Cx<'_>) {
         let idx = self.play_batch.active;
         let Some(item) = self.play_batch.items.get(idx).cloned() else { return };
         self.play_load_seq += 1;
@@ -471,7 +471,7 @@ impl FoloApp {
         }
     }
 
-    fn stage_batch_image(&mut self, batch_id: u64, idx: usize, img: PlayImage, cx: &mut Context<Self>) {
+    fn stage_batch_image(&mut self, batch_id: u64, idx: usize, img: PlayImage, cx: &mut Cx<'_>) {
         if self.play_batch.batch_id != batch_id
             || self.play_batch.active != idx
             || idx >= self.play_batch.items.len()
@@ -523,7 +523,7 @@ impl FoloApp {
     }
 
     /// Starts sequential Run All across pending/failed/stale items (or every item if `force_rerun`).
-    pub fn start_play_batch(&mut self, force_rerun: bool, cx: &mut Context<Self>) {
+    pub fn start_play_batch(&mut self, force_rerun: bool, cx: &mut Cx<'_>) {
         if !self.play_batch.is_active() {
             return;
         }
@@ -544,7 +544,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    fn run_play_batch_step(&mut self, run_gen: u64, idx: usize, cx: &mut Context<Self>) {
+    fn run_play_batch_step(&mut self, run_gen: u64, idx: usize, cx: &mut Cx<'_>) {
         if !self.play_batch.running
             || self.play_batch.run_gen != run_gen
             || idx >= self.play_batch.items.len()
@@ -607,7 +607,7 @@ impl FoloApp {
         idx: usize,
         model_id: &str,
         r: ApiResult<BatchItemResult>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         if !self.play_batch.running || self.play_batch.run_gen != run_gen {
             return;
@@ -663,7 +663,7 @@ impl FoloApp {
         built: Option<anyhow::Result<(String, String, String)>>,
         empty: (&'static str, &'static str),
         titles: (&'static str, &'static str),
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         match built {
             Some(res) => self.save_text_export(res, titles.0, titles.1, cx),
@@ -671,7 +671,7 @@ impl FoloApp {
         }
     }
 
-    pub fn export_play_batch_json(&mut self, cx: &mut Context<Self>) {
+    pub fn export_play_batch_json(&mut self, cx: &mut Cx<'_>) {
         let built = self.build_play_batch_export_json();
         self.export_batch_text(
             built,
@@ -681,7 +681,7 @@ impl FoloApp {
         );
     }
 
-    pub fn export_play_batch_csv(&mut self, cx: &mut Context<Self>) {
+    pub fn export_play_batch_csv(&mut self, cx: &mut Cx<'_>) {
         let built = self.build_play_batch_export_csv().map(Ok);
         self.export_batch_text(
             built,
@@ -691,7 +691,7 @@ impl FoloApp {
         );
     }
 
-    pub fn export_play_batch_summary_csv(&mut self, cx: &mut Context<Self>) {
+    pub fn export_play_batch_summary_csv(&mut self, cx: &mut Cx<'_>) {
         let built = self.build_play_batch_summary_csv().map(Ok);
         self.export_batch_text(
             built,

@@ -7,12 +7,9 @@ use crate::screens::kit::prelude::*;
 use folo_ui::KeyDownEvent;
 
 use super::health::{Finding, findings_text, health_line};
-use super::{ClickBgExt, row};
+use super::row;
 use crate::api::{Dataset, Histogram};
-use crate::app::FoloApp;
 use crate::charts::{HoverFn, histogram};
-use crate::theme::{radius, theme};
-use crate::ui::*;
 
 impl FoloApp {
     /// The Statistics tab: health summary, stat strip, class balance, histograms, and CLI builder.
@@ -21,8 +18,8 @@ impl FoloApp {
         ds: &Dataset,
         health: &[Finding],
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let Some(s) = ds.stats.clone() else {
             return empty_panel(
@@ -36,7 +33,7 @@ impl FoloApp {
         let max = s.class_counts.iter().copied().max().unwrap_or(1).max(1) as f32;
         let total: u64 = s.class_counts.iter().sum();
         let active_class = self.class_filter(&ds.id);
-        let class_rows = vstack(4.).p(px(12.)).children(ds.classes.iter().enumerate().map(|(i, name)| {
+        let class_rows = vstack(4.).pad(12.).children(ds.classes.iter().enumerate().map(|(i, name)| {
             let c = s.class_counts.get(i).copied().unwrap_or(0);
             let selected = active_class == Some(i as u32);
             let clickable = c > 0 || selected;
@@ -49,31 +46,27 @@ impl FoloApp {
                 format!("Filter images by {name}")
             };
             let row = hstack(12.)
-                .id(SharedString::from(key.clone()))
+                .id(key.clone())
                 .pad_xy(6., 5.)
-                .rounded(px(radius::SM))
+                .rad(radius::SM)
                 .when(selected, |d| d.bg(t.bg_selected))
                 .when(clickable, |d| d.click_bg(&t))
-                .tooltip(tip0(tip_text))
+                .tip(tip_text)
                 .child(hstack(8.).w(px(96.)).pair(
                     class_swatch(&t, i as u32, 8.),
                     sm(if selected { t.text_primary } else { t.text_secondary }, name.clone()).ellipsis(),
                 ))
-                .child(
-                    div().flex_1().h(px(16.)).rounded(px(3.)).bg(t.bg_inset).child(
+                .trio(
+                    div().flex_1().h(px(16.)).rad(3.).bg(t.bg_inset).child(
                         div()
                             .h_full()
                             .w(folo_ui::relative(c as f32 / max))
-                            .rounded(px(3.))
+                            .rad(3.)
                             .bg(t.class_on(i as u32, crate::theme::Surface::Panel)),
                     ),
-                )
-                .child(
                     sm_tnum(if c > 0 { t.text_primary } else { t.text_tertiary }, int(c))
                         .w(px(56.))
                         .text_right(),
-                )
-                .child(
                     sm_tnum(t.text_tertiary, format!("{:.0}%", c as f32 / total.max(1) as f32 * 100.))
                         .w(px(40.))
                         .text_right(),
@@ -90,7 +83,7 @@ impl FoloApp {
                     this.focus_images_tab("ds-class", w, cx);
                 })
             } else {
-                row.into_any_element()
+                row.any()
             }
         }));
         let view = cx.entity().downgrade();
@@ -126,7 +119,7 @@ impl FoloApp {
             );
             panel(&t).grow().pair(
                 panel_header(&t, title).child(sm(t.text_tertiary, sub)),
-                self.hist_group(kb_key, hover_key, h.counts.len(), div().p(px(16.)).child(plot), window, cx),
+                self.hist_group(kb_key, hover_key, h.counts.len(), div().pad(16.).child(plot), window, cx),
             )
         };
         let size_card = hist_card(
@@ -172,7 +165,7 @@ impl FoloApp {
                     .pb(px(28.))
                     .child(health_el)
                     .child(self.dataset_strip_stats(ds, window, cx))
-                    .child(
+                    .trio(
                         panel(&t)
                             .child(panel_header(&t, "Class balance").child(sm_tnum(
                                 t.text_tertiary,
@@ -185,11 +178,11 @@ impl FoloApp {
                             .child(self.dataset_balance_strip(&t, ds, &s, window, cx))
                             .child(class_rows)
                             .child(self.dataset_report_export_footer(ds, window, cx)),
-                    )
-                    .child(row(16.).pair(size_card, per_card))
-                    .child(self.dataset_curate_cli_panel(ds, window, cx)),
+                        row(16.).pair(size_card, per_card),
+                        self.dataset_curate_cli_panel(ds, window, cx),
+                    ),
             )
-            .into_any_element()
+            .any()
     }
 
     fn hist_group(
@@ -198,15 +191,15 @@ impl FoloApp {
         hover_key: &'static str,
         bins: usize,
         content: folo_ui::Div,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let fh = self.fh(key.to_string(), cx);
-        let ring = self.ring(&fh, window);
+        let ring = self.ring(&fh, w);
         let n = bins.max(1);
         content
-            .id(SharedString::from(key.to_string()))
+            .id(key.to_string())
             .track_focus(&fh)
             .relative()
             .on_action(cx.listener(move |this, _: &crate::app::Dismiss, _, cx| {
@@ -235,7 +228,7 @@ impl FoloApp {
                 cx.notify();
             }))
             .child_if(ring, || crate::app::focus_ring(&t, radius::LG))
-            .into_any_element()
+            .any()
     }
 }
 

@@ -1,19 +1,18 @@
 //! RL Lab keeps measured simulator rewards beside the actual replay. The learning
 //! curve has its own axis and labels because imagined returns are estimates.
 
+use crate::screens::kit::prelude::*;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px, relative};
+use folo_ui::relative;
 
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::charts::{LineChart, Series, line_chart};
-use crate::controls::Btn;
 use crate::screens::image_canvas;
 use crate::screens::kit::*;
 use crate::theme::{Theme, radius, size as tsize, ty};
-use crate::ui::*;
 use crate::viz::Fit;
 use crate::world::rl::METRICS;
 
@@ -40,7 +39,7 @@ fn env_name(value: WorldRlEnvironment) -> &'static str {
 }
 
 impl FoloApp {
-    pub(super) fn rl_tab(&mut self, t: &Theme, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn rl_tab(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El {
         self.ensure_rl_lab(cx);
         let mut body = vstack(16.).child(self.rl_setup(t, w, cx));
         let lab = &self.world.rl;
@@ -57,10 +56,10 @@ impl FoloApp {
             body = body.child(hwrap(8.).child(sm(t.danger_text, message)).children(retry));
         }
         if lab.recovering() {
-            return body.into_any_element();
+            return body.any();
         }
         let Some(run) = lab.current.clone() else {
-            return body.into_any_element();
+            return body.any();
         };
         let (label, tone) = if lab.example {
             ("Recorded example", Tone::Info)
@@ -82,9 +81,11 @@ impl FoloApp {
         body = body.child(
             hstack(8.)
                 .child(badge(t, label, tone))
-                .child(text(ty::LG, t.text_primary).med().child(env_name(cfg.environment)))
-                .child(sm(t.text_secondary, format!("Seed {} · {} iterations", cfg.seed, cfg.iterations)))
-                .child(div().grow())
+                .trio(
+                    text(ty::LG, t.text_primary).med().child(env_name(cfg.environment)),
+                    sm(t.text_secondary, format!("Seed {} · {} iterations", cfg.seed, cfg.iterations)),
+                    div().grow(),
+                )
                 .children(export),
         );
         if let Some(report) = &run.report {
@@ -115,15 +116,14 @@ impl FoloApp {
                 body = body.child(self.rl_curve(t, &run, w, cx));
             }
         }
-        body.into_any_element()
+        body.any()
     }
 
-    fn rl_setup(&self, t: &Theme, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn rl_setup(&self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El {
         if !self.rl_available() {
             return vstack(4.)
-                .child(text(ty::LG, t.text_primary).med().child("Reinforcement learning"))
-                .child(sm(t.text_secondary, "Explore a recorded experiment. To train your own policy, connect to a FOLO server with RL Lab enabled."))
-                .into_any_element();
+                .pair(text(ty::LG, t.text_primary).med().child("Reinforcement learning"), sm(t.text_secondary, "Explore a recorded experiment. To train your own policy, connect to a FOLO server with RL Lab enabled."))
+                .any();
         }
         let lab = &self.world.rl;
         let setup = panel_col(t)
@@ -135,9 +135,8 @@ impl FoloApp {
             hstack(0.)
                 .h(px(tsize::CONTROL_LG))
                 .px(px(10.))
-                .rounded(px(radius::MD))
-                .border_1()
-                .border_color(t.line_control)
+                .rad(radius::MD)
+                .border_col(t.line_control)
                 .bg(t.bg_inset)
                 .child(sm_tnum(t.text_secondary, seed.read(cx).text().to_owned()))
         } else {
@@ -152,16 +151,14 @@ impl FoloApp {
             &["Arena", "Breakout"],
             usize::from(breakout),
             &disabled[..2],
-            |app, i, cx| {
+            |app, i, _| {
                 app.world.rl.environment =
                     if i == 0 { WorldRlEnvironment::Arena } else { WorldRlEnvironment::Breakout };
-                cx.notify();
             },
         );
         let iterations =
-            ui.seg_with("rl-budget", &["4", "8", "16", "32"], lab.budget, &disabled, |app, i, cx| {
-                app.world.rl.budget = i;
-                cx.notify();
+            ui.seg_with("rl-budget", &["4", "8", "16", "32"], lab.budget, &disabled, |app, i, _| {
+                app.world.rl.budget = i
             });
         let run = if lab.running() {
             ui.opt_sec(
@@ -185,13 +182,10 @@ impl FoloApp {
             )
         };
         let row = hwrap(16.)
-            .p(px(16.))
+            .pad(16.)
             .items_end()
-            .child(form_field(t, "Environment", env))
-            .child(form_field(t, "Iterations", iterations))
-            .child(form_field(t, "Seed", input))
-            .child(div().grow())
-            .child(run);
+            .pair(form_field(t, "Environment", env), form_field(t, "Iterations", iterations))
+            .trio(form_field(t, "Seed", input), div().grow(), run);
         let hint = if invalid {
             "Enter a seed from 0 to 4294967295."
         } else if breakout {
@@ -207,10 +201,10 @@ impl FoloApp {
                     .pb(px(12.))
                     .child(sm(if invalid { t.danger_text } else { t.text_secondary }, hint)),
             )
-            .into_any_element()
+            .any()
     }
 
-    fn rl_replay(&self, t: &Theme, report: &WorldRlReport, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn rl_replay(&self, t: &Theme, report: &WorldRlReport, w: &mut Window, cx: &mut Cx<'_>) -> Div {
         let lab = &self.world.rl;
         let count = lab.frames.len();
         let index = lab.index;
@@ -223,7 +217,7 @@ impl FoloApp {
         let panel = panel_col(t).child(panel_header(t, "Policy replay").child(sm(t.text_secondary, episode)));
         let (Some(image), Some(frame)) = (lab.frames.get(index), report.replay.get(index)) else {
             return panel
-                .child(div().p(px(16.)).child(sm(t.text_secondary, "No replay frames were recorded.")));
+                .child(div().pad(16.).child(sm(t.text_secondary, "No replay frames were recorded.")));
         };
         let size = image.size(0);
         let mut action = frame.action.replace('_', " ");
@@ -246,10 +240,7 @@ impl FoloApp {
             "Previous",
             "icons/chevron-left.svg",
             (index == 0).then_some("First step"),
-            |app, _, cx| {
-                app.world.rl.seek(app.world.rl.index.saturating_sub(1));
-                cx.notify();
-            },
+            |app, _, _| app.world.rl.seek(app.world.rl.index.saturating_sub(1)),
         );
         let end = index + 1 == count;
         let toggle = ui.opt_sec(
@@ -263,20 +254,14 @@ impl FoloApp {
             },
             if lab.playing { "icons/pause.svg" } else { "icons/play.svg" },
             (count < 2).then_some("Only one frame"),
-            |app, _, cx| {
-                app.world.rl.toggle_play();
-                cx.notify();
-            },
+            |app, _, _| app.world.rl.toggle_play(),
         );
         let next = ui.opt_sec(
             "rl-next",
             "Next",
             "icons/chevron-right.svg",
             end.then_some("Final step"),
-            |app, _, cx| {
-                app.world.rl.seek(app.world.rl.index + 1);
-                cx.notify();
-            },
+            |app, _, _| app.world.rl.seek(app.world.rl.index + 1),
         );
         let reward_jump = ui.opt_sec(
             "rl-next-reward",
@@ -305,38 +290,39 @@ impl FoloApp {
                 .pt(px(offset))
                 .border_b_2()
                 .border_color(if i == index { t.text_primary } else { folo_ui::transparent_black() })
-                .child(div().h(px(height)).w_full().rounded(px(1.)).bg(color))
+                .child(div().h(px(height)).w_full().rad(1.).bg(color))
         }));
         let readout = |name, value: String| {
             vstack(4.)
                 .pair(sm(t.text_secondary, name), text(ty::MD, t.text_primary).med().tnum().child(value))
         };
-        panel
-            .child(div().h(px(264.)).bg(t.bg_inset).p(px(12.)).child(stage))
-            .child(
-                vstack(4.)
-                    .p(px(16.))
-                    .rule_b(t)
-                    .child(hstack(8.).justify_between().pair(
+        panel.trio(
+            div().h(px(264.)).bg(t.bg_inset).pad(12.).child(stage),
+            vstack(4.)
+                .pad(16.)
+                .rule_b(t)
+                .trio(
+                    hstack(8.).justify_between().pair(
                         sm(t.text_secondary, "Step"),
                         sm_tnum(t.text_primary, format!("{} / {count}", index + 1)),
-                    ))
-                    .child(slider)
-                    .child(hstack(12.).pair(marks, reward_jump))
-                    .child(hstack(8.).mt(px(8.)).justify_center().child(previous).child(toggle).child(next)),
-            )
-            .child(
-                hstack(12.)
-                    .p(px(16.))
-                    .justify_between()
-                    .child(readout("Action", action))
-                    .child(readout("Reward", signed(frame.reward)))
-                    .child(readout("Total", signed(report.replay[..=index].iter().map(|f| f.reward).sum())))
-                    .child(readout("Done", if frame.done { "Yes" } else { "No" }.to_string())),
-            )
+                    ),
+                    slider,
+                    hstack(12.).pair(marks, reward_jump),
+                )
+                .child(hstack(8.).mt(px(8.)).justify_center().child(previous).child(toggle).child(next)),
+            hstack(12.)
+                .pad(16.)
+                .justify_between()
+                .trio(
+                    readout("Action", action),
+                    readout("Reward", signed(frame.reward)),
+                    readout("Total", signed(report.replay[..=index].iter().map(|f| f.reward).sum())),
+                )
+                .child(readout("Done", if frame.done { "Yes" } else { "No" }.to_string())),
+        )
     }
 
-    fn rl_curve(&self, t: &Theme, run: &WorldRlExperiment, w: &Window, cx: &mut Context<Self>) -> Div {
+    fn rl_curve(&self, t: &Theme, run: &WorldRlExperiment, w: &Window, cx: &mut Cx<'_>) -> Div {
         let metric = if run.curve.is_empty() { 4 } else { self.world.rl.metric };
         let label = METRICS[metric];
         let world = metric == 4;
@@ -414,11 +400,11 @@ impl FoloApp {
         });
         panel_col(t).pair(
             panel_header(t, "Learning curve").child(fixed_cell(168., picker)),
-            vstack(8.)
-                .p(px(16.))
-                .child(legend_value(t, label, t.chart_series[0], false, Some(latest)))
-                .child(line_chart(t, chart))
-                .child(hwrap(8.).justify_between().child(sm(t.text_secondary, note).wrap()).children(steps)),
+            vstack(8.).pad(16.).trio(
+                legend_value(t, label, t.chart_series[0], false, Some(latest)),
+                line_chart(t, chart),
+                hwrap(8.).justify_between().child(sm(t.text_secondary, note).wrap()).children(steps),
+            ),
         )
     }
 }
@@ -448,42 +434,27 @@ fn returns(t: &Theme, r: &WorldRlReport) -> Div {
     let bars = rows.into_iter().enumerate().map(|(i, (name, value))| {
         let ink = if i == 0 { t.text_primary } else { t.text_secondary };
         let fill = if i == 0 { t.chart_series[0] } else { t.text_tertiary };
-        hstack(8.)
-            .child(fixed_cell(104., text(ty::BASE, ink).child(name)))
-            .child(
+        hstack(8.).trio(
+            fixed_cell(104., text(ty::BASE, ink).child(name)),
+            div().grow().relative().h(px(8.)).rad(radius::SM).bg(t.bg_active).pair(
                 div()
-                    .grow()
-                    .relative()
-                    .h(px(8.))
-                    .rounded(px(radius::SM))
-                    .bg(t.bg_active)
-                    .child(
-                        div()
-                            .absolute()
-                            .left(relative(zero.min(scale(value))))
-                            .top_0()
-                            .h_full()
-                            .w(relative((scale(value) - zero).abs()))
-                            .rounded(px(radius::SM))
-                            .bg(fill),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(relative(zero))
-                            .top(px(-2.))
-                            .h(px(12.))
-                            .w(px(1.))
-                            .bg(t.line_strong),
-                    ),
-            )
-            .child(right_cell(72., text(ty::BASE, ink).tnum().child(signed(value))))
+                    .absolute()
+                    .left(relative(zero.min(scale(value))))
+                    .top_0()
+                    .h_full()
+                    .w(relative((scale(value) - zero).abs()))
+                    .rad(radius::SM)
+                    .bg(fill),
+                div().absolute().left(relative(zero)).top(px(-2.)).h(px(12.)).w(px(1.)).bg(t.line_strong),
+            ),
+            right_cell(72., text(ty::BASE, ink).tnum().child(signed(value))),
+        )
     });
     panel_col(t).pair(panel_header(t, "Simulator returns").child(badge(
             t,
             if delta == 0. { "No change".to_owned() } else { format!("{} vs. start", signed(delta)) },
             tone,
-        )), vstack(12.).p(px(16.)).children(bars).child(sm(
+        )), vstack(12.).pad(16.).children(bars).child(sm(
             t.text_secondary,
             format!(
                 "Mean total reward from the same {} unseen starts, up to {} steps each. Higher is better.",

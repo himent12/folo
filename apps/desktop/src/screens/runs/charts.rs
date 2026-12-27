@@ -10,11 +10,8 @@ use super::{
     run_end, tnum_sm, two_col,
 };
 use crate::api::{Optimizer, Run, RunExt, RunStatus, time};
-use crate::app::FoloApp;
 use crate::charts::{LineChart, Marker, Series, line_chart};
 use crate::controls::tip;
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
 
 const CHARTS: [&str; 5] = ["run-map", "run-loss", "run-pr", "run-lr", "run-ips"];
 const FIRST_CHART: &str = CHARTS[0];
@@ -38,9 +35,9 @@ impl FoloApp {
         &mut self,
         r: &Run,
         d: &crate::store::Derived,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let stale = self.store.run_is_stale(r);
         let live = !stale && r.status == RunStatus::Running;
@@ -115,7 +112,7 @@ impl FoloApp {
             c
         };
 
-        let short = window.viewport_size().height < px(700.);
+        let short = w.viewport_size().height < px(700.);
         let (primary_h, secondary_h) = if short { (128., 110.) } else { (220., 140.) };
         let (smooth_on, log_on) = (self.run_chart_opts.loss_smooth, self.run_chart_opts.loss_log_y);
         let ema = if smooth_on { LOSS_EMA } else { 0.0 };
@@ -239,33 +236,25 @@ impl FoloApp {
                 } else {
                     "Show this series"
                 };
-                let el = hover_bg(
-                    &t,
-                    hstack(5.)
-                        .id(SharedString::from(key.clone()))
-                        .h(px(20.))
-                        .px(px(6.))
-                        .rounded(px(radius::SM)),
-                )
-                .tooltip(tip(tip_txt, None))
-                .pair(
-                    if on {
-                        line_swatch(color, i == 1, i == 2, if i == 3 { 3. } else { 2. })
-                    } else {
-                        div().w(px(10.)).h(px(6.)).rounded(px(2.)).border_1().border_color(color)
-                    },
-                    sm(if on { t.text_secondary } else { t.text_tertiary }, name.to_string()),
-                )
-                .child_some(value, |val| tnum_sm(t.text_primary, val));
-                self.kit(window, cx)
-                    .bind_sm(el, &key, move |this, _, cx| {
+                let el = hover_bg(&t, hstack(5.).id(key.clone()).h(px(20.)).px(px(6.)).rad(radius::SM))
+                    .tip(tip_txt)
+                    .pair(
+                        if on {
+                            line_swatch(color, i == 1, i == 2, if i == 3 { 3. } else { 2. })
+                        } else {
+                            div().w(px(10.)).h(px(6.)).rad(2.).border_col(color)
+                        },
+                        sm(if on { t.text_secondary } else { t.text_tertiary }, name.to_string()),
+                    )
+                    .child_some(value, |val| tnum_sm(t.text_primary, val));
+                self.kit(w, cx)
+                    .bind_sm(el, &key, move |this, _, _| {
                         let n = this.loss_parts.iter().filter(|b| **b).count();
                         if !(this.loss_parts[i] && n == 1) {
                             this.loss_parts[i] = !this.loss_parts[i];
                         }
-                        cx.notify();
                     })
-                    .into_any_element()
+                    .any()
             })
             .collect();
 
@@ -279,11 +268,7 @@ impl FoloApp {
                 (false, true) => "No validation results recorded.",
                 (false, false) => "No steps recorded for this metric.",
             };
-            div()
-                .h(px(spec.height))
-                .center()
-                .child(text(ty::BASE, t.text_secondary).child(message))
-                .into_any_element()
+            div().h(px(spec.height)).center().child(text(ty::BASE, t.text_secondary).child(message)).any()
         };
         let card = |title: &str, sub: &str, extra: AnyElement, chart: AnyElement| {
             panel(&t).grow().child(chart_section(&t, title, sub, None, extra, chart, short))
@@ -309,25 +294,28 @@ impl FoloApp {
             } else {
                 "Showing raw per-step loss without smoothing"
             },
-            window,
+            w,
             cx,
         );
-        let loss_legend =
-            hstack(2.).id("loss-ema").ml(px(-6.)).children(legend).child(loss_help).into_any_element();
+        let loss_legend = hstack(2.).id("loss-ema").ml(px(-6.)).children(legend).child(loss_help).any();
         let map_legend = hstack(12.)
-            .child(legend_value(&t, "mAP50-95", t.chart_series[0], false, v("run-map", &d.map50_95, mpv)))
-            .child(legend_value(&t, "mAP50", t.chart_series[1], true, v("run-map", &d.map50, mpv)))
+            .pair(
+                legend_value(&t, "mAP50-95", t.chart_series[0], false, v("run-map", &d.map50_95, mpv)),
+                legend_value(&t, "mAP50", t.chart_series[1], true, v("run-map", &d.map50, mpv)),
+            )
             .child_some(r.best.as_ref(), |b| best_legend(&t, format!("{} @ {}", mpv(b.map50_95), b.epoch)))
-            .into_any_element();
+            .any();
         let pr_legend = hstack(12.)
-            .child(legend_value(&t, "precision", t.chart_series[2], false, v("run-pr", &d.precision, prv)))
-            .child(legend_value(&t, "recall", t.chart_series[3], true, v("run-pr", &d.recall, prv)))
-            .into_any_element();
+            .pair(
+                legend_value(&t, "precision", t.chart_series[2], false, v("run-pr", &d.precision, prv)),
+                legend_value(&t, "recall", t.chart_series[3], true, v("run-pr", &d.recall, prv)),
+            )
+            .any();
         let lr_value =
             crate::charts::value_at(&d.lr, hover_of("run-lr"), 0., total).map(|x| lr_sci(x as f64));
-        let lr_legend = legend_value(&t, "lr", t.text_tertiary, false, lr_value).into_any_element();
-        let ips_legend = legend_value(&t, "throughput", t.chart_series[4], false, v("run-ips", &d.ips, ipsv))
-            .into_any_element();
+        let lr_legend = legend_value(&t, "lr", t.text_tertiary, false, lr_value).any();
+        let ips_legend =
+            legend_value(&t, "throughput", t.chart_series[4], false, v("run-ips", &d.ips, ipsv)).any();
 
         let resolved = r.resolved.as_ref().map(|s| {
             let opt = resolved_opt_name(s.optimizer, "an unknown optimizer");
@@ -361,32 +349,32 @@ impl FoloApp {
             )
         };
 
-        let stack = window.viewport_size().width < px(1120.);
+        let stack = w.viewport_size().width < px(1120.);
         let pair_a = stack && short;
         let row = |a: AnyElement, b: AnyElement, ga: f32, gb: f32| {
             two_col(a, b, ga.abs(), gb, stack && !(pair_a && ga < 0.), false)
         };
         let show_x_switch = r.epoch > 0 && self.run_x_so_far(r) < r.epochs as f32;
         let (x_switch, loss_smooth_seg, loss_scale_seg) = {
-            let mut ui = self.kit(window, cx);
+            let mut ui = self.kit(w, cx);
             let x_switch = show_x_switch.then(|| {
                 let all = format!("All {}", r.epochs);
                 ui.seg("run-x-fit", &["So far", &all], usize::from(planned), |this, i, _| {
                     this.run_x_fit = Some(i == 0)
                 })
                 .tooltip(tip("The x axis of every chart: the epochs trained, or the planned run", None))
-                .into_any_element()
+                .any()
             });
             let smooth = ui
                 .seg_bool("run-loss-smooth", ["Smooth", "Raw"], smooth_on, |this, on| {
                     this.run_chart_opts.loss_smooth = on
                 })
-                .tooltip(tip("EMA 0.98 smoothed curves or raw per-step loss", None));
+                .tip("EMA 0.98 smoothed curves or raw per-step loss");
             let scale = ui
                 .seg_bool("run-loss-scale", ["Log", "Lin"], log_on, |this, on| {
                     this.run_chart_opts.loss_log_y = on
                 })
-                .tooltip(tip("Logarithmic or linear y axis for Training loss", None));
+                .tip("Logarithmic or linear y axis for Training loss");
             (x_switch, smooth, scale)
         };
         let zoom = |q: &str, max: f32| {
@@ -428,21 +416,22 @@ impl FoloApp {
             4.,
             Some(sm_tnum(t.text_tertiary, loss_caption).ellipsis()),
         );
-        let even_primary = pair_a || window.viewport_size().width < px(1200.);
-        let grid = vstack(16.)
-            .child(row(
-                map_card.into_any_element(),
-                loss_card.into_any_element(),
+        let even_primary = pair_a || w.viewport_size().width < px(1200.);
+        let grid = vstack(16.).trio(
+            row(
+                map_card.any(),
+                loss_card.any(),
                 if even_primary { -0.5 } else { -0.6 },
                 if even_primary { 0.5 } else { 0.4 },
-            ))
-            .child(row(
-                card("Precision / Recall", &pr_caption, pr_legend, plot(pr, true)).into_any_element(),
-                card("Learning rate", &lr_caption, lr_legend, plot(lr, false)).into_any_element(),
+            ),
+            row(
+                card("Precision / Recall", &pr_caption, pr_legend, plot(pr, true)).any(),
+                card("Learning rate", &lr_caption, lr_legend, plot(lr, false)).any(),
                 0.6,
                 0.4,
-            ))
-            .child(card("Throughput", &ips_caption, ips_legend, plot(ips, false)).into_any_element());
+            ),
+            card("Throughput", &ips_caption, ips_legend, plot(ips, false)).any(),
+        );
 
         let recorded = d.loss[3]
             .last()
@@ -471,10 +460,10 @@ impl FoloApp {
             end,
             crate::controls::Cursor::Run,
             grid,
-            window,
+            w,
             cx,
         );
-        if self.ring(&self.fh("run-charts", cx), window) {
+        if self.ring(&self.fh("run-charts", cx), w) {
             self.hint_keys("← → inspect · ↑ ↓ another chart · Shift ×10 · Home / End · PgUp / PgDn scroll the page · Esc clears");
         }
         charts

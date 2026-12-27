@@ -9,10 +9,7 @@ use super::UNDERREPRESENTED_BOXES;
 use super::balance::{BalanceSeverity, ClassBalanceSummary};
 use super::health::{Severity, health_checks};
 use crate::api::{Dataset, DatasetStats, IssueCounts, Label, SplitsExt};
-use crate::app::FoloApp;
 use crate::screens::kit::slugify;
-use crate::theme::theme;
-use crate::ui::*;
 
 /// One row of the sorted per-class distribution in a dataset health report.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -199,7 +196,7 @@ pub fn build_dataset_health_json(
 }
 
 impl FoloApp {
-    pub fn export_dataset_health_csv(&mut self, ds_id: &str, cx: &mut Context<Self>) {
+    pub fn export_dataset_health_csv(&mut self, ds_id: &str, cx: &mut Cx<'_>) {
         self.export_dataset_report(
             ds_id,
             "csv",
@@ -210,7 +207,7 @@ impl FoloApp {
         );
     }
 
-    pub fn export_dataset_health_json(&mut self, ds_id: &str, cx: &mut Context<Self>) {
+    pub fn export_dataset_health_json(&mut self, ds_id: &str, cx: &mut Cx<'_>) {
         self.export_dataset_report(
             ds_id,
             "json",
@@ -228,7 +225,7 @@ impl FoloApp {
         ok_title: &'static str,
         err_title: &'static str,
         build: impl FnOnce(&Dataset, &DatasetStats, Option<&IssueCounts>) -> anyhow::Result<String>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let Some(ds) = self.store.dataset.get(ds_id).and_then(|l| l.ready()).cloned() else { return };
         let Some(stats) = ds.stats.as_ref() else {
@@ -256,34 +253,31 @@ impl FoloApp {
         self.save_text_export(Ok((content, suggested, summary)), ok_title, "Export failed", cx);
     }
 
-    pub(super) fn dataset_report_export_footer(
-        &self,
-        ds: &Dataset,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn dataset_report_export_footer(&self, ds: &Dataset, w: &Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let (did_csv, did_json) = (ds.id.clone(), ds.id.clone());
-        let mut ui = self.kit(window, cx);
+        let mut ui = self.kit(w, cx);
         let csv_btn = ui
             .sec("ds-export-health-csv", "Health report CSV", "icons/download.svg", move |this, _, cx| {
                 this.export_dataset_health_csv(&did_csv, cx)
             })
-            .tooltip(tip0("Save summary metrics, split breakdown, sorted class distribution, and health findings as CSV"));
+            .tip("Save summary metrics, split breakdown, sorted class distribution, and health findings as CSV");
         let json_btn = ui
             .sec("ds-export-health-json", "Health report JSON", "icons/file-text.svg", move |this, _, cx| {
                 this.export_dataset_health_json(&did_json, cx)
             })
-            .tooltip(tip0("Save structured dataset health, class balance, and check issues as JSON"));
+            .tip("Save structured dataset health, class balance, and check issues as JSON");
         hwrap(8.)
             .w_full()
             .flex_none()
             .rule_t(&t)
             .pad_xy(12., 8.)
             .justify_between()
-            .child(xs(t.text_tertiary, "Export health & class-balance report"))
-            .child(hwrap(6.).pair(csv_btn, json_btn))
-            .into_any_element()
+            .pair(
+                xs(t.text_tertiary, "Export health & class-balance report"),
+                hwrap(6.).pair(csv_btn, json_btn),
+            )
+            .any()
     }
 }
 

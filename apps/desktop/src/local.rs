@@ -13,10 +13,7 @@ use folo_vision::preset::{
 };
 use folo_vision::{Detector, PredictConfig, Predictor};
 
-use crate::api::{
-    ApiError, ApiResult, Backend, ImageData, ImageSize, InferenceProfileReport, InferenceProfileRequest,
-    InferenceTask, PredictInput, PredictRequest, PredictResponse, Weights,
-};
+use crate::api::*;
 
 pub mod arch {
     //! Canonical model architectures across FOLO v1 (`folo-n..x`) and FOLO v2 (`folo2-n..x`).

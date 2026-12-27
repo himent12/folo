@@ -2,26 +2,17 @@
 
 use crate::screens::kit::prelude::*;
 
-use super::{field, form_body, form_row, panel_sub, with_form_error};
+use super::{field, form_body, form_row, with_form_error};
 use crate::api::Bench;
-use crate::app::FoloApp;
 use crate::bench::{
     BenchForm, LOOP_EPOCHS, LOOP_GENERATIONS, SourceChoice, SourcePick, loop_pool_likely_empty,
     loop_pool_overlaps,
 };
-use crate::theme::Theme;
-use crate::ui::*;
 
 impl FoloApp {
     /// The New loop form: the teacher, the pool it labels, how many generations and how long each
     /// student trains (its architecture and image size are the teacher's).
-    pub(super) fn new_loop_form(
-        &mut self,
-        t: &Theme,
-        b: &Bench,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn new_loop_form(&mut self, t: &Theme, b: &Bench, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = *t;
         let teachers = self.bench_teachers(b);
         let others: Vec<_> = self
@@ -40,7 +31,7 @@ impl FoloApp {
             .collect();
         let models: Vec<_> = teachers.iter().chain(&others).cloned().collect();
         let sources = self.bench_sources();
-        let Some(f) = self.bench.new_loop.as_ref() else { return div().into_any_element() };
+        let Some(f) = self.bench.new_loop.as_ref() else { return div().any() };
         let (teacher, generations, epochs, submitting, error) =
             (f.teacher.clone(), f.generations, f.epochs, f.submitting, f.error.clone());
         let choice = self.source_choice(&sources, f.pool.as_ref());
@@ -70,11 +61,10 @@ impl FoloApp {
             teacher_opts,
             teacher_i.unwrap_or(models.len()),
             &off,
-            move |this, i, cx| {
+            move |this, i, _| {
                 if let Some(f) = this.bench.new_loop.as_mut() {
                     (f.teacher, f.error) = (ids.get(i).cloned(), None);
                 }
-                cx.notify();
             },
         );
         let pool_select =
@@ -84,17 +74,15 @@ impl FoloApp {
                 }
                 cx.notify();
             });
-        let gen_ctl = u.seg_nums("bench-loop-gens", &LOOP_GENERATIONS, "", generations, |this, i, cx| {
+        let gen_ctl = u.seg_nums("bench-loop-gens", &LOOP_GENERATIONS, "", generations, |this, i, _| {
             if let Some(f) = this.bench.new_loop.as_mut() {
                 f.generations = i.min(LOOP_GENERATIONS.len() - 1);
             }
-            cx.notify();
         });
-        let ep_ctl = u.seg_nums("bench-loop-epochs", &LOOP_EPOCHS, "", epochs, |this, i, cx| {
+        let ep_ctl = u.seg_nums("bench-loop-epochs", &LOOP_EPOCHS, "", epochs, |this, i, _| {
             if let Some(f) = this.bench.new_loop.as_mut() {
                 f.epochs = i.min(LOOP_EPOCHS.len() - 1);
             }
-            cx.notify();
         });
         let picked = choice.index().map(|i| &sources[i]);
         let pool_images = picked.map(SourcePick::pool_images);
@@ -171,15 +159,15 @@ impl FoloApp {
             this.close_bench_form(BenchForm::NewLoop, w, cx)
         });
         let body = form_body().pair(
-            form_row()
-                .child(field(&t, "Teacher", div().w(px(220.)).child(teacher_select)))
-                .child(field(&t, "Pool it labels", div().w(px(220.)).child(pool_select)))
-                .child(field(&t, "Generations", gen_ctl))
-                .child(field(&t, "Epochs per student", ep_ctl)),
+            form_row().child(field(&t, "Teacher", div().w(px(220.)).child(teacher_select))).trio(
+                field(&t, "Pool it labels", div().w(px(220.)).child(pool_select)),
+                field(&t, "Generations", gen_ctl),
+                field(&t, "Epochs per student", ep_ctl),
+            ),
             sm(note_color, note),
         );
         panel_sub(&t, "New loop", "Does a model's own labeling train a better model?")
             .child(with_form_error(body, &t, error, false).child(div().flex_gap(8.).pair(start, cancel)))
-            .into_any_element()
+            .any()
     }
 }

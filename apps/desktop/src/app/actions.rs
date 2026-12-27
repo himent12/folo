@@ -1,13 +1,13 @@
 //! Server mutations: generate/register datasets, resume/reorder/stop/delete runs, and export models.
 
-use folo_ui::{Context, Focusable, Window};
+use folo_ui::{Focusable, Window};
 
 use crate::api::*;
 use crate::ui::*;
 
 use super::forms::{SYNTH_CLASSES, SYNTH_IMGSZ, SynthForm, parse_images};
 use super::lists::List;
-use super::{DeleteTarget, FoloApp, Route, ServerMode, act, text_input};
+use super::{Cx, DeleteTarget, FoloApp, Route, ServerMode, act, text_input};
 
 impl FoloApp {
     fn run_mut(&mut self, id: &str) -> Option<&mut Run> {
@@ -18,7 +18,7 @@ impl FoloApp {
         &mut self,
         title: &'static str,
         body: &'static str,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> bool {
         if self.server_mode == ServerMode::Mock {
             self.toast_detail(Tone::Info, title, body, cx);
@@ -27,7 +27,7 @@ impl FoloApp {
         true
     }
 
-    fn replace_run(&mut self, run: Run, cx: &mut Context<Self>) {
+    fn replace_run(&mut self, run: Run, cx: &mut Cx<'_>) {
         if let Some(slot) = self.store.runs.ready_mut().and_then(|l| l.iter_mut().find(|r| r.id == run.id)) {
             *slot = run;
         }
@@ -35,7 +35,7 @@ impl FoloApp {
     }
 
     /// Opens the Generate synthetic dataset dialog (or explains why it needs `folo serve`).
-    pub fn open_synth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_synth(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if !self.require_server(
             "Synthetic datasets need folo serve",
             "Run `folo dataset synth`, or connect to folo serve in Settings.",
@@ -65,7 +65,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn close_synth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_synth(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if let Some(f) = self.synth.take().filter(|f| f.submitting) {
             self.toast_detail(
                 Tone::Info,
@@ -78,7 +78,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn submit_synth(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit_synth(&mut self, _window: &mut Window, cx: &mut Cx<'_>) {
         let Some(f) = self.synth.as_mut().filter(|f| !f.submitting) else { return };
         let name = f.name.read(cx).text().trim().to_string();
         let (Some(images), false) = (parse_images(&f.images.read(cx).text()), name.is_empty()) else {
@@ -117,7 +117,7 @@ impl FoloApp {
         );
     }
 
-    pub(super) fn dataset_added(&mut self, ds: Dataset, verb: &str, cx: &mut Context<Self>) {
+    pub(super) fn dataset_added(&mut self, ds: Dataset, verb: &str, cx: &mut Cx<'_>) {
         let (id, name, unusable) = (ds.id.clone(), ds.name.clone(), ds.splits.total() == 0);
         self.deleted.remove(&id);
         let body = format!("{} · {}", counted(ds.splits.total(), "image", "images"), ds.classes.join(", "));
@@ -146,7 +146,7 @@ impl FoloApp {
     }
 
     /// Resumes a stopped or failed run from its last checkpoint.
-    pub fn resume_run(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn resume_run(&mut self, id: String, cx: &mut Cx<'_>) {
         let again = self.store.run(&id).is_some_and(|r| !r.can_continue());
         self.fetch(
             cx,
@@ -177,7 +177,7 @@ impl FoloApp {
     }
 
     /// Moves a queued run in the training queue (`queue_control`).
-    pub fn move_queued(&mut self, id: String, action: QueueAction, cx: &mut Context<Self>) {
+    pub fn move_queued(&mut self, id: String, action: QueueAction, cx: &mut Cx<'_>) {
         let req = QueueRequest { action: Some(action), position: None };
         self.fetch(
             cx,
@@ -203,7 +203,7 @@ impl FoloApp {
     }
 
     /// Executes the confirmed deletion of a run or dataset.
-    pub fn delete_confirmed(&mut self, cx: &mut Context<Self>) {
+    pub fn delete_confirmed(&mut self, cx: &mut Cx<'_>) {
         let Some(target) = self.confirm_delete.take() else { return };
         let (name, files, images) = match &target {
             DeleteTarget::Run(id) => (self.store.run(id).map_or(id.clone(), |r| r.name.clone()), false, None),
@@ -253,7 +253,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    fn forget_run(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn forget_run(&mut self, id: &str, cx: &mut Cx<'_>) {
         if let Some(r) = self.store.run(id) {
             self.deleted.insert(id.to_string(), r.name.clone());
         }
@@ -286,7 +286,7 @@ impl FoloApp {
         self.finish_forget(List::Models, cx);
     }
 
-    fn finish_forget(&mut self, list: List, cx: &mut Context<Self>) {
+    fn finish_forget(&mut self, list: List, cx: &mut Cx<'_>) {
         self.changed_here(list, cx);
         self.close_menus();
         if let Some((_, dest)) = super::navigation::deleted_route(&self.deleted, &self.route) {
@@ -294,7 +294,7 @@ impl FoloApp {
         }
     }
 
-    fn forget_dataset(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn forget_dataset(&mut self, id: &str, cx: &mut Cx<'_>) {
         if let Some(d) = self.store.dataset_summary(id) {
             self.deleted.insert(id.to_string(), d.name.clone());
         }
@@ -306,7 +306,7 @@ impl FoloApp {
     }
 
     /// Removes a queued run that has not started yet.
-    pub fn remove_queued(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn remove_queued(&mut self, id: String, cx: &mut Cx<'_>) {
         self.confirm_stop = None;
         let (name, rid) = (self.store.run(&id).map_or(id.clone(), |r| r.name.clone()), id.clone());
         self.fetch(
@@ -328,7 +328,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn stop_run(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn stop_run(&mut self, id: String, cx: &mut Cx<'_>) {
         self.confirm_stop = None;
         let rid = id.clone();
         let prev = self.run_mut(&id).map(|r| std::mem::replace(&mut r.status, RunStatus::Stopping));
@@ -363,16 +363,11 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn export_model(&mut self, id: String, format: &'static str, cx: &mut Context<Self>) {
+    pub fn export_model(&mut self, id: String, format: &'static str, cx: &mut Cx<'_>) {
         self.export_model_with_options(id, ModelExportOptions::plain(format), cx);
     }
 
-    pub fn export_model_with_options(
-        &mut self,
-        id: String,
-        opts: ModelExportOptions,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn export_model_with_options(&mut self, id: String, opts: ModelExportOptions, cx: &mut Cx<'_>) {
         self.export_open = false;
         let format = opts.format;
         if self.hold_loading || !self.exporting.insert((id.clone(), format)) {

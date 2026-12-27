@@ -164,14 +164,12 @@ pub fn model_compare_filename(models: &[&Model], ext: &str) -> String {
         [] => format!("models-compare.{ext}"),
         [a] => format!("{}-compare.{ext}", slug_part(&a.name, 40)),
         [a, b] => format!("{}-vs-{}-compare.{ext}", slug_part(&a.name, 28), slug_part(&b.name, 28)),
-        [a, b, rest @ ..] => {
-            format!(
-                "{}-vs-{}-plus-{}-compare.{ext}",
-                slug_part(&a.name, 24),
-                slug_part(&b.name, 24),
-                rest.len()
-            )
-        }
+        [a, b, rest @ ..] => format!(
+            "{}-vs-{}-plus-{}-compare.{ext}",
+            slug_part(&a.name, 24),
+            slug_part(&b.name, 24),
+            rest.len()
+        ),
     }
 }
 

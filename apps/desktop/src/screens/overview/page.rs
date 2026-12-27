@@ -4,14 +4,11 @@ use crate::screens::kit::prelude::*;
 
 use super::row;
 use crate::api::RunStatus;
-use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::screens::page_header;
-use crate::theme::{size, theme, ty};
-use crate::ui::*;
+use crate::theme::size;
 
 impl FoloApp {
-    pub fn overview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn overview(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let n_ds = self.store.datasets.ready().map(Vec::len);
         let n_models = self.store.models.ready().map(Vec::len);
@@ -78,7 +75,7 @@ impl FoloApp {
                     FoloApp::pick_image,
                 )
                 .h(px(size::CONTROL_LG))
-                .into_any_element();
+                .any();
             let new_run = ui
                 .opt_tip(
                     "ov-new",
@@ -90,7 +87,7 @@ impl FoloApp {
                     FoloApp::start_new_run,
                 )
                 .h(px(size::CONTROL_LG))
-                .into_any_element();
+                .any();
             vec![open, new_run]
         };
         let header =

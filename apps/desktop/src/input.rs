@@ -65,12 +65,13 @@ pub(crate) enum PublicField {
     Number(&'static str),
 }
 
-pub struct TextInput {
+crate::struct_defaults! {
+pub struct TextInput => pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
     public_field: std::cell::Cell<Option<PublicField>>,
-    focus_handle: FocusHandle,
+    focus_handle: FocusHandle = cx.focus_handle().tab_stop(true),
     content: SharedString,
-    placeholder: SharedString,
-    selected_range: Range<usize>,
+    placeholder: SharedString = placeholder.into(),
+    selected_range: Range<usize> = 0..0,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
@@ -80,42 +81,29 @@ pub struct TextInput {
     /// Masked secret: bullets on screen, no copy/cut, word navigation treats value as one word.
     masked: bool,
 }
+}
 
 const BULLET: char = '•';
 
-fn mask(s: &str) -> String {
-    std::iter::repeat_n(BULLET, s.chars().count()).collect()
-}
-fn masked_offset(s: &str, offset: usize) -> usize {
-    s.get(..offset).map_or(s.chars().count(), |h| h.chars().count()) * BULLET.len_utf8()
-}
-fn unmasked_offset(s: &str, offset: usize) -> usize {
-    s.char_indices().nth(offset / BULLET.len_utf8()).map_or(s.len(), |(i, _)| i)
+crate::impl_fns! {
+    fn mask(s: &str) -> String => std::iter::repeat_n(BULLET, s.chars().count()).collect();
+    fn masked_offset(s: &str, offset: usize) -> usize => s.get(..offset).map_or(s.chars().count(), |h| h.chars().count()) * BULLET.len_utf8();
+    fn unmasked_offset(s: &str, offset: usize) -> usize => s.char_indices().nth(offset / BULLET.len_utf8()).map_or(s.len(), |(i, _)| i);
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
 
 impl TextInput {
-    pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
-        Self {
-            public_field: Default::default(),
-            focus_handle: cx.focus_handle().tab_stop(true),
-            content: SharedString::default(),
-            placeholder: placeholder.into(),
-            selected_range: 0..0,
-            selection_reversed: false,
-            marked_range: None,
-            last_layout: None,
-            last_bounds: None,
-            is_selecting: false,
-            scroll_x: px(0.),
-            masked: false,
-        }
-    }
-
-    /// Bind the public label of this field for its next render. Masked inputs always stay private.
-    pub(crate) fn label_for_render(&self, field: Option<PublicField>) {
-        self.public_field.set(field);
+    crate::impl_fns! {
+        /// Bind the public label of this field for its next render. Masked inputs always stay private.
+        pub(crate) fn label_for_render(&self, field: Option<PublicField>) => self.public_field.set(field);
+        pub fn masked(mut self) -> Self => { self.masked = true; self };
+        pub fn text(&self) -> SharedString => self.content.clone();
+        #[cfg(test)] pub(crate) fn last_bounds(&self) -> Option<Bounds<Pixels>> => self.last_bounds;
+        #[cfg(test)] pub(crate) fn selection(&self) -> Range<usize> => self.selected_range.clone();
+        fn shown(&self, offset: usize) -> usize => if self.masked { masked_offset(&self.content, offset) } else { offset };
+        fn unshown(&self, offset: usize) -> usize => if self.masked { unmasked_offset(&self.content, offset) } else { offset };
+        fn move_end_or_propagate(&mut self, offset: usize, cx: &mut Context<Self>) => if self.content.is_empty() { cx.propagate() } else { self.move_to(offset, cx) };
     }
 
     fn accessible_role(&self) -> Option<(&'static str, folo_ui::AccessibleRole)> {
@@ -141,28 +129,6 @@ impl TextInput {
         })
     }
 
-    pub fn masked(mut self) -> Self {
-        self.masked = true;
-        self
-    }
-    pub fn text(&self) -> SharedString {
-        self.content.clone()
-    }
-    #[cfg(test)]
-    pub(crate) fn last_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.last_bounds
-    }
-    #[cfg(test)]
-    pub(crate) fn selection(&self) -> Range<usize> {
-        self.selected_range.clone()
-    }
-    fn shown(&self, offset: usize) -> usize {
-        if self.masked { masked_offset(&self.content, offset) } else { offset }
-    }
-    fn unshown(&self, offset: usize) -> usize {
-        if self.masked { unmasked_offset(&self.content, offset) } else { offset }
-    }
-
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
         (self.selected_range, self.selection_reversed, self.marked_range) =
@@ -175,10 +141,6 @@ impl TextInput {
             self.select_to(target, cx);
         }
         self.replace_text_in_range(None, "", window, cx);
-    }
-
-    fn move_end_or_propagate(&mut self, offset: usize, cx: &mut Context<Self>) {
-        if self.content.is_empty() { cx.propagate() } else { self.move_to(offset, cx) }
     }
 
     fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
@@ -493,14 +455,7 @@ impl Element for TextElement {
         } else {
             (content, style.color)
         };
-        let run = TextRun {
-            len: display_text.len(),
-            font: style.font(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let run = TextRun::plain(display_text.len(), style.font(), color);
         let runs = match marked_range {
             Some(m) => [
                 TextRun { len: m.start, ..run.clone() },

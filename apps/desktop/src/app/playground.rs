@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use folo_ui::{Context, SharedString, Window};
+use folo_ui::{SharedString, Window};
 
 use crate::api::*;
 use crate::screens::playground::{CANDIDATES, EnhancedFilter, PlayPredMeta, thresholds_match};
 use crate::store::*;
 use crate::ui::*;
 
-use super::{FoloApp, PlayImage, Route};
+use super::{Cx, FoloApp, PlayImage, Route};
 
 /// Starting confidence when the checkpoint has no recommended operating point.
 pub(super) const DEFAULT_PLAY_CONF: f32 = 0.25;
@@ -215,7 +215,7 @@ impl FoloApp {
         (*s.pred, *s.pred_for, *s.meta, *s.pending, *s.dim) = (Load::Idle, None, None, false, false);
     }
 
-    pub(super) fn rerun_stage_predict(&mut self, is_b: bool, cx: &mut Context<Self>) {
+    pub(super) fn rerun_stage_predict(&mut self, is_b: bool, cx: &mut Cx<'_>) {
         let s = self.pred_slot_mut(is_b);
         (*s.pred_for, *s.meta, *s.dim) = (None, None, false);
         self.start_stage_predict(is_b, cx);
@@ -280,7 +280,7 @@ impl FoloApp {
     }
 
     /// Starts Model A (`is_b = false`) or Model B (`is_b = true`) inference on the staged image.
-    pub(super) fn start_stage_predict(&mut self, is_b: bool, cx: &mut Context<Self>) {
+    pub(super) fn start_stage_predict(&mut self, is_b: bool, cx: &mut Cx<'_>) {
         if self.defer_enhanced_prediction() {
             return;
         }
@@ -377,7 +377,7 @@ impl FoloApp {
         }
     }
 
-    pub(crate) fn run_stage_predict(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn run_stage_predict(&mut self, cx: &mut Cx<'_>) {
         self.run_predict(cx);
         if self.play_compare.enabled {
             self.run_predict_b(cx);
@@ -399,7 +399,7 @@ impl FoloApp {
     }
 
     /// Reruns Model A and/or Model B when their fetched thresholds no longer match current settings.
-    pub(super) fn rerun_stale_thresholds(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn rerun_stale_thresholds(&mut self, cx: &mut Cx<'_>) {
         if !thresholds_match(
             &self.play_fetched_per_class,
             self.play_fetched_floor,
@@ -414,12 +414,7 @@ impl FoloApp {
     }
 
     /// Checks whether an `OpenRequest` can open (its page model still exists and inference is allowed).
-    pub(super) fn check_open_request(
-        &mut self,
-        req: &OpenRequest,
-        single: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(super) fn check_open_request(&mut self, req: &OpenRequest, single: bool, cx: &mut Cx<'_>) -> bool {
         if let Some((id, name)) = &req.model
             && self.store.models.ready().is_some_and(|m| !m.iter().any(|m| m.id == *id))
         {
@@ -463,20 +458,18 @@ impl FoloApp {
         &mut self,
         options: folo_ui::PathPromptOptions,
         blocked_title: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        on_paths: impl FnOnce(&mut Self, Vec<PathBuf>, OpenRequest, &mut Window, &mut Context<Self>) + 'static,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+        on_paths: impl FnOnce(&mut Self, Vec<PathBuf>, OpenRequest, &mut Window, &mut Cx<'_>) + 'static,
     ) {
         if let Some(why) = self.open_image_blocked() {
             return self.toast_detail(Tone::Neutral, blocked_title, why, cx);
         }
-        let (req, handle, rx) = (self.open_request(), window.window_handle(), cx.prompt_for_paths(options));
+        let (req, handle, rx) = (self.open_request(), w.window_handle(), cx.prompt_for_paths(options));
         cx.spawn(async move |this, cx| {
             if let Some(paths) = super::playground_batch::picked_paths(&this, rx.await, cx) {
                 handle
-                    .update(cx, |_, window, cx| {
-                        this.update(cx, |this, cx| on_paths(this, paths, req, window, cx))
-                    })
+                    .update(cx, |_, w, cx| this.update(cx, |this, cx| on_paths(this, paths, req, w, cx)))
                     .ok();
             }
         })
@@ -484,7 +477,7 @@ impl FoloApp {
     }
 
     /// Chooses a dataset image for the Playground, superseding any earlier open/drop request.
-    pub fn play_dataset_image(&mut self, dataset: &str, image_id: &str, cx: &mut Context<Self>) {
+    pub fn play_dataset_image(&mut self, dataset: &str, image_id: &str, cx: &mut Cx<'_>) {
         self.play_open_seq += 1;
         self.clear_play_batch();
         self.load_play_dataset_image(dataset, image_id, cx);
@@ -510,7 +503,7 @@ impl FoloApp {
         }
     }
 
-    fn load_play_dataset_image(&mut self, dataset: &str, image_id: &str, cx: &mut Context<Self>) {
+    fn load_play_dataset_image(&mut self, dataset: &str, image_id: &str, cx: &mut Cx<'_>) {
         let (d, i) = (dataset.to_string(), image_id.to_string());
         let file = self.store.images.get(dataset).and_then(|l| l.ready()).and_then(|list| {
             list.iter().find(|m| m.id == image_id).map(|m| crate::screens::datasets::file_name(&m.file))
@@ -539,7 +532,7 @@ impl FoloApp {
         );
     }
 
-    pub fn play_zoom_by(&mut self, f: f32, cx: &mut Context<Self>) {
+    pub fn play_zoom_by(&mut self, f: f32, cx: &mut Cx<'_>) {
         (self.play_zoom, self.play_pan) = crate::viz::zoom_step(self.play_zoom, self.play_pan, f);
         self.play_drag = None;
         cx.notify();
@@ -556,7 +549,7 @@ impl FoloApp {
     }
 
     /// Puts a new image on the Playground stage and starts inference.
-    pub(super) fn set_play_image(&mut self, img: PlayImage, cx: &mut Context<Self>) {
+    pub(super) fn set_play_image(&mut self, img: PlayImage, cx: &mut Cx<'_>) {
         if let Some(old) = self.reset_stage(Some(img)) {
             cx.drop_image(old, None);
         }
@@ -569,7 +562,7 @@ impl FoloApp {
         &mut self,
         img: PlayImage,
         res: crate::screens::playground::BatchItemResult,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         self.play_pred_seq += 1;
         let _ = crate::local::Ticket::take(&self.play_line);
@@ -587,7 +580,7 @@ impl FoloApp {
     pub(super) fn forget_play_dataset(
         &mut self,
         dataset: &str,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> Option<Arc<folo_ui::RenderImage>> {
         self.play_batch.load_gen += 1;
         if self.play_batch.items.iter().any(|it| {
@@ -616,7 +609,7 @@ impl FoloApp {
     }
 
     /// Chooses where Playground runs the model, and reruns it there.
-    pub fn set_play_target(&mut self, target: Option<crate::local::Target>, cx: &mut Context<Self>) {
+    pub fn set_play_target(&mut self, target: Option<crate::local::Target>, cx: &mut Cx<'_>) {
         if self.play_target == target {
             return;
         }
@@ -644,7 +637,7 @@ impl FoloApp {
     }
 
     /// A change to the inference method affects every cached box, including a hidden comparison.
-    pub(crate) fn refresh_play_inference(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_play_inference(&mut self, cx: &mut Cx<'_>) {
         self.invalidate_play_batch();
         self.play_pred_seq += 1;
         self.play_compare.pred_b_seq += 1;
@@ -665,7 +658,7 @@ impl FoloApp {
     }
 
     /// Probes for a local inference GPU once off the UI thread.
-    pub fn probe_local_gpu(&mut self, cx: &mut Context<Self>) {
+    pub fn probe_local_gpu(&mut self, cx: &mut Cx<'_>) {
         if !matches!(self.local_gpu, Load::Idle) || !self.store.api.local_inference() {
             return;
         }
@@ -686,7 +679,7 @@ impl FoloApp {
     }
 
     /// Selects Playground model `id` and runs inference on the staged image.
-    pub fn pick_play_model(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn pick_play_model(&mut self, id: String, cx: &mut Cx<'_>) {
         self.select_play_model(id);
         self.run_predict(cx);
         if self.play_compare.enabled && self.play_image.is_some() && self.pred_b_needs_rerun() {
@@ -731,7 +724,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn toast_deleted_model(&mut self, gone: Option<String>, body: String, cx: &mut Context<Self>) {
+    pub(super) fn toast_deleted_model(&mut self, gone: Option<String>, body: String, cx: &mut Cx<'_>) {
         if let Some(gone) = gone.filter(|_| self.play_image.is_some() || self.route == Route::Playground) {
             self.toast_detail(Tone::Neutral, format!("{gone} was deleted"), body, cx);
         }
@@ -745,7 +738,7 @@ impl FoloApp {
     }
 
     /// Reconciles Model A (and Model B) against the current model catalog after loads or deletes.
-    pub(super) fn reconcile_play_model(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reconcile_play_model(&mut self, cx: &mut Cx<'_>) {
         if self.store.models.ready().is_none() {
             return;
         }
@@ -785,7 +778,7 @@ impl FoloApp {
     }
 
     /// Reruns Model A from scratch, showing Loading meanwhile.
-    pub fn rerun_predict(&mut self, cx: &mut Context<Self>) {
+    pub fn rerun_predict(&mut self, cx: &mut Cx<'_>) {
         self.rerun_stage_predict(false, cx);
     }
 
@@ -798,7 +791,7 @@ impl FoloApp {
     }
 
     /// Sets the global confidence threshold, invalidating mismatched batch work and refetching if needed.
-    pub fn set_play_conf(&mut self, conf: f32, cx: &mut Context<Self>) {
+    pub fn set_play_conf(&mut self, conf: f32, cx: &mut Cx<'_>) {
         let changed = (self.play_conf - conf).abs() > f32::EPSILON;
         self.play_conf = conf;
         self.play_thresholds.model_global = false;
@@ -814,7 +807,7 @@ impl FoloApp {
     }
 
     /// Commits a Playground NMS IoU change: invalidates mismatched batch work and reruns predictions.
-    pub(crate) fn on_play_iou_changed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn on_play_iou_changed(&mut self, cx: &mut Cx<'_>) {
         if (self.play_iou - self.play_iou_committed).abs() <= 1e-4
             && (self.play_iou_override || self.play_differing_ious() == [None, None])
         {
@@ -833,7 +826,7 @@ impl FoloApp {
     }
 
     /// Runs inference for Model A on the staged image (server or local GPU/CPU).
-    pub fn run_predict(&mut self, cx: &mut Context<Self>) {
+    pub fn run_predict(&mut self, cx: &mut Cx<'_>) {
         self.start_stage_predict(false, cx);
     }
 
@@ -854,7 +847,7 @@ impl FoloApp {
     }
 
     /// Prompts for one or more local image files to open in Playground.
-    pub fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn pick_image(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.prompt_play_paths(
             folo_ui::PathPromptOptions {
                 files: true,
@@ -883,8 +876,8 @@ impl FoloApp {
         &mut self,
         path: PathBuf,
         req: OpenRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
         if req.ticket != self.play_open_seq {
             return;
@@ -893,27 +886,27 @@ impl FoloApp {
             path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default().into();
         let read =
             cx.background_executor().spawn(async move { read_local_play_image(&path, name, None, true) });
-        self.open_decoding(req, read, window, cx);
+        self.open_decoding(req, read, w, cx);
     }
 
     pub(super) fn open_decoding(
         &mut self,
         req: OpenRequest,
         read: impl std::future::Future<Output = ApiResult<PlayImage>> + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
         self.play_load_seq += 1;
-        let (seq, handle) = (self.play_load_seq, window.window_handle());
+        let (seq, handle) = (self.play_load_seq, w.window_handle());
         self.play_loading = Some(None);
         cx.spawn(async move |this, cx| {
             let r = read.await;
             handle
-                .update(cx, |_, window, cx| {
+                .update(cx, |_, w, cx| {
                     this.update(cx, |this, cx| {
                         if seq == this.play_load_seq {
                             this.play_loading = None;
-                            this.open_answered(req, r, window, cx);
+                            this.open_answered(req, r, w, cx);
                         }
                         cx.notify();
                     })
@@ -927,8 +920,8 @@ impl FoloApp {
         &mut self,
         req: OpenRequest,
         image: ApiResult<PlayImage>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
         if req.ticket != self.play_open_seq {
             return;
@@ -940,7 +933,7 @@ impl FoloApp {
         if !self.check_open_request(&req, true, cx) {
             return;
         }
-        self.navigate(Route::Playground, window, cx);
+        self.navigate(Route::Playground, w, cx);
         self.apply_open_request_model(req.model);
         self.clear_play_batch();
         self.set_play_image(image, cx);

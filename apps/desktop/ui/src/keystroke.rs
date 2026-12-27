@@ -160,37 +160,23 @@ impl Keystroke {
 }
 
 impl KeybindingKeystroke {
-    /// Creates a new keybinding keystroke from the given keystroke.
-    pub fn from_keystroke(inner: Keystroke) -> Self {
-        Self { inner }
-    }
-    /// Returns the underlying [`Keystroke`].
-    pub fn inner(&self) -> &Keystroke {
-        &self.inner
-    }
-    /// Returns the modifiers.
-    pub fn modifiers(&self) -> &Modifiers {
-        &self.inner.modifiers
-    }
-    /// Returns the key.
-    pub fn key(&self) -> &str {
-        &self.inner.key
-    }
-    /// Sets the modifiers.
-    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
-        self.inner.modifiers = modifiers;
-    }
-    /// Sets the key.
-    pub fn set_key(&mut self, key: String) {
-        self.inner.key = key;
-    }
-    /// Produces a representation of this key that [`Keystroke::parse`] understands.
-    pub fn unparse(&self) -> String {
-        unparse(&self.inner.modifiers, &self.inner.key)
-    }
-    /// Removes `key_char`.
-    pub fn remove_key_char(&mut self) {
-        self.inner.key_char = None;
+    crate::impl_fns! {
+        /// Creates a new keybinding keystroke from the given keystroke.
+        pub fn from_keystroke(inner: Keystroke) -> Self => Self { inner };
+        /// Returns the underlying [`Keystroke`].
+        pub fn inner(&self) -> &Keystroke => &self.inner;
+        /// Returns the modifiers.
+        pub fn modifiers(&self) -> &Modifiers => &self.inner.modifiers;
+        /// Returns the key.
+        pub fn key(&self) -> &str => &self.inner.key;
+        /// Sets the modifiers.
+        pub fn set_modifiers(&mut self, modifiers: Modifiers) => self.inner.modifiers = modifiers;
+        /// Sets the key.
+        pub fn set_key(&mut self, key: String) => self.inner.key = key;
+        /// Produces a representation of this key that [`Keystroke::parse`] understands.
+        pub fn unparse(&self) -> String => unparse(&self.inner.modifiers, &self.inner.key);
+        /// Removes `key_char`.
+        pub fn remove_key_char(&mut self) => self.inner.key_char = None;
     }
 }
 
@@ -258,21 +244,15 @@ macro_rules! mod_ctors {
 }
 
 impl Modifiers {
-    /// Returns whether any modifier key is pressed.
-    pub fn modified(&self) -> bool {
-        self.control || self.alt || self.shift || self.platform || self.function
-    }
-    /// Whether the semantically 'secondary' modifier key is pressed.
-    pub fn secondary(&self) -> bool {
-        if cfg!(target_os = "macos") { self.platform } else { self.control }
-    }
-    /// Returns how many modifier keys are pressed.
-    pub fn number_of_modifiers(&self) -> u8 {
-        self.control as u8 + self.alt as u8 + self.shift as u8 + self.platform as u8 + self.function as u8
-    }
-    /// Checks if this [`Modifiers`] is a subset of `other`.
-    pub fn is_subset_of(&self, other: &Modifiers) -> bool {
-        (*other & *self) == *self
+    crate::impl_fns! {
+        /// Returns whether any modifier key is pressed.
+        pub fn modified(&self) -> bool => self.control || self.alt || self.shift || self.platform || self.function;
+        /// Whether the semantically 'secondary' modifier key is pressed.
+        pub fn secondary(&self) -> bool => if cfg!(target_os = "macos") { self.platform } else { self.control };
+        /// Returns how many modifier keys are pressed.
+        pub fn number_of_modifiers(&self) -> u8 => self.control as u8 + self.alt as u8 + self.shift as u8 + self.platform as u8 + self.function as u8;
+        /// Checks if this [`Modifiers`] is a subset of `other`.
+        pub fn is_subset_of(&self, other: &Modifiers) -> bool => (*other & *self) == *self;
     }
 }
 

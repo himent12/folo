@@ -9,9 +9,6 @@ use crate::screens::kit::prelude::*;
 
 use super::{cmp_opt_f64, col, row, row_rule};
 use crate::api::{ClassMetrics, Model, ModelEval};
-use crate::app::FoloApp;
-use crate::theme::theme;
-use crate::ui::*;
 
 const COL_W: [f32; 4] = [56., 66., 68., 56.];
 const ROW: f32 = 32.;
@@ -34,7 +31,7 @@ pub(super) fn visible_row_range(total: usize, scroll_y: f32, viewport_h: f32) ->
 }
 
 fn row_spacer(rows: usize) -> Option<AnyElement> {
-    (rows > 0).then(|| div().h(px(rows as f32 * ROW)).flex_none().into_any_element())
+    (rows > 0).then(|| div().h(px(rows as f32 * ROW)).flex_none().any())
 }
 
 /// Order row indices so equal metrics keep ascending class IDs and non-finite values
@@ -82,8 +79,8 @@ impl FoloApp {
         focused_class: Option<u32>,
         beside: bool,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let pin = self.pr_pin;
         let nums = |vals: [f32; 4], ink: folo_ui::Hsla| {
@@ -116,12 +113,10 @@ impl FoloApp {
             row_rule(&t, 8.)
                 .h(px(ROW))
                 .flex_none()
-                .child(
-                    row(8.)
-                        .grow()
-                        .child(fixed_cell(10., line_swatch(t.text_primary, false, false, 2.)))
-                        .child(sm(t.text_primary, "All classes").med().min_w_0().ellipsis()),
-                )
+                .child(row(8.).grow().pair(
+                    fixed_cell(10., line_swatch(t.text_primary, false, false, 2.)),
+                    sm(t.text_primary, "All classes").med().min_w_0().ellipsis(),
+                ))
                 .children(nums([mm.map50, mm.map50_95, mm.precision, mm.recall], t.text_primary))
         });
 
@@ -162,7 +157,7 @@ impl FoloApp {
             // inside the port while keeping each cell aligned with its heading.
             let el = row_rule(&t, 8.)
                 .px(px(12.))
-                .id(SharedString::from(key.clone()))
+                .id(key.clone())
                 .when(accessible, |d| {
                     let state = if pinned { "Pinned" } else { "Not pinned" };
                     let value = format!(
@@ -180,7 +175,7 @@ impl FoloApp {
                 .h(px(ROW))
                 .flex_none()
                 .cursor_pointer()
-                .tooltip(crate::controls::tip(tip_txt, None))
+                .tip(tip_txt)
                 .when(on && !pinned, |d| d.bg(t.bg_hover))
                 .when(pinned, |d| d.bg(t.bg_selected))
                 .hover(|s| s.bg(t.bg_hover))
@@ -201,13 +196,11 @@ impl FoloApp {
                 .child(
                     row(8.)
                         .grow()
-                        .child(fixed_cell(10., class_swatch(&t, class, 8.)))
-                        .child(
+                        .trio(
+                            fixed_cell(10., class_swatch(&t, class, 8.)),
                             sm_tnum(t.text_tertiary, (u64::from(class) + 1).to_string())
                                 .w_fix(num_w)
                                 .text_right(),
-                        )
-                        .child(
                             sm(if on || pinned { t.text_primary } else { t.text_secondary }, name)
                                 .min_w_0()
                                 .ellipsis(),
@@ -216,11 +209,10 @@ impl FoloApp {
                 )
                 .children(nums([c.map50, c.map50_95, c.precision, c.recall], t.text_secondary));
             app.kit(window, cx)
-                .bind_sm(el, &key, move |this, _, cx| {
-                    this.pr_pin = (this.pr_pin != Some(class)).then_some(class);
-                    cx.notify();
+                .bind_sm(el, &key, move |this, _, _| {
+                    this.pr_pin = (this.pr_pin != Some(class)).then_some(class)
                 })
-                .into_any_element()
+                .any()
         };
 
         // Tab follows paint order. Keep both entry points, the neighbours of the focused row,
@@ -281,7 +273,7 @@ impl FoloApp {
         };
         let list = div()
             .id("pc-scroll")
-            .p(px(SCROLL_PAD))
+            .pad(SCROLL_PAD)
             .col()
             .overflow_y_scroll()
             .track_scroll(&self.pc_scroll)
@@ -302,7 +294,7 @@ impl FoloApp {
                     muted_wrap(&t, "Dot: precision and recall at the best F1 threshold."),
                 ),
             )
-            .into_any_element()
+            .any()
     }
 }
 

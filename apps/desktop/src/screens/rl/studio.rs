@@ -4,13 +4,9 @@
 use crate::screens::kit::prelude::*;
 
 use crate::api::*;
-use crate::app::FoloApp;
 use crate::rl::{RL_DIFFICULTY_SPREADS, RL_ENV_COUNTS, RL_PRESETS};
 use crate::screens::overview::kit::*;
 use crate::screens::{image_canvas, loading_rows};
-use crate::store::Load;
-use crate::theme::{Theme, radius, space, ty};
-use crate::ui::*;
 use crate::viz::Fit;
 
 use super::{
@@ -18,28 +14,18 @@ use super::{
 };
 
 impl FoloApp {
-    pub(super) fn rl_studio_tab(
-        &mut self,
-        t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let base_card = self.rl_base_model_card(t, window, cx);
-        let gen_card = self.rl_agent_generator_card(t, window, cx);
-        let envs_card = self.rl_envs_card(t, window, cx);
-        let train_card = self.rl_train_and_monitor_card(t, window, cx);
+    pub(super) fn rl_studio_tab(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El {
+        let base_card = self.rl_base_model_card(t, w, cx);
+        let gen_card = self.rl_agent_generator_card(t, w, cx);
+        let envs_card = self.rl_envs_card(t, w, cx);
+        let train_card = self.rl_train_and_monitor_card(t, w, cx);
 
-        vstack(space::S_4)
-            .child(base_card)
-            .child(gen_card)
-            .child(envs_card)
-            .child(train_card)
-            .into_any_element()
+        vstack(space::S_4).child(base_card).trio(gen_card, envs_card, train_card).any()
     }
 
-    fn rl_base_model_card(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn rl_base_model_card(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
         let body: AnyElement = match &self.rl.base_models {
-            Load::Idle | Load::Loading => loading_rows(t, "rl-base-load", 2).into_any_element(),
+            Load::Idle | Load::Loading => loading_rows(t, "rl-base-load", 2).any(),
             Load::Failed(e) => self.error_panel(e, "rl-base-retry", window, cx),
             Load::Ready(models) if models.is_empty() => empty_state(
                 t,
@@ -47,7 +33,7 @@ impl FoloApp {
                 "No base models available",
                 "Train a detector or world model first, or register a `.folo` checkpoint via the API.",
             )
-            .into_any_element(),
+            .any(),
             Load::Ready(models) => {
                 let selected = self.rl.selected_base().cloned().unwrap_or_else(|| models[0].clone());
                 let sel_idx = models.iter().position(|m| m.id == selected.id).unwrap_or(0);
@@ -89,16 +75,14 @@ impl FoloApp {
                     )
                 };
                 vstack(space::S_3)
-                    .p(px(space::S_4))
-                    .child(
+                    .pad(space::S_4)
+                    .trio(
                         hwrap(space::S_3)
-                            .child(div().w(px(320.)).max_w_full().child(form_field(
-                                t,
-                                "Base model",
-                                base_sel,
-                            )))
-                            .child(badge(t, selected.kind.label(), base_kind_tone(selected.kind)))
-                            .child(badge(t, selected.arch.clone(), Tone::Neutral))
+                            .trio(
+                                div().w(px(320.)).max_w_full().child(form_field(t, "Base model", base_sel)),
+                                badge(t, selected.kind.label(), base_kind_tone(selected.kind)),
+                                badge(t, selected.arch.clone(), Tone::Neutral),
+                            )
                             .child(badge(
                                 t,
                                 format!("{}×{}", selected.resolution[0], selected.resolution[1]),
@@ -108,14 +92,12 @@ impl FoloApp {
                                 badge(t, rl_action_space_summary(sp), Tone::Neutral)
                             })
                             .child(sm_tnum(t.text_tertiary, fmt_pair(bytes(selected.size_bytes)))),
-                    )
-                    .child(hstack(space::S_2).pair(
-                        xs(t.text_tertiary, "Classes:").med(),
-                        xs(t.text_secondary, classes_text).wrap(),
-                    ))
-                    .child(
+                        hstack(space::S_2).pair(
+                            xs(t.text_tertiary, "Classes:").med(),
+                            xs(t.text_secondary, classes_text).wrap(),
+                        ),
                         hstack(space::S_2)
-                            .p(px(space::S_2))
+                            .pad(space::S_2)
                             .surface_box(
                                 if transfer_tone == Tone::Success { t.success_muted } else { t.bg_raised },
                                 t.line_subtle,
@@ -130,13 +112,13 @@ impl FoloApp {
                                 xs(t.text_secondary, transfer_note).wrap(),
                             ),
                     )
-                    .into_any_element()
+                    .any()
             }
         };
-        panel_col(t).pair(panel_header(t, "1 · Base Model"), body).into_any_element()
+        panel_col(t).pair(panel_header(t, "1 · Base Model"), body).any()
     }
 
-    fn rl_agent_generator_card(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn rl_agent_generator_card(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
         let agents = self.rl.agents.ready().map(Vec::as_slice);
         let selected_agent = self.rl.selected_agent();
         let has_base = self.rl.selected_base().is_some();
@@ -173,10 +155,7 @@ impl FoloApp {
         top_controls = top_controls.child(form_field(t, "Effort", effort_seg));
 
         if self.rl.supports_fast() {
-            let fast_sw = ui.switch("rl-fast", self.rl.fast, |this, _, cx| {
-                this.rl.fast = !this.rl.fast;
-                cx.notify();
-            });
+            let fast_sw = ui.switch("rl-fast", self.rl.fast, |this, _, _| this.rl.fast = !this.rl.fast);
             top_controls = top_controls.child(form_field(t, "Fast", fast_sw));
         }
 
@@ -211,23 +190,22 @@ impl FoloApp {
         let unavailable_hint = selected_agent.filter(|a| !a.available).and_then(|a| a.hint.clone());
 
         let body = vstack(space::S_3)
-            .p(px(space::S_4))
+            .pad(space::S_4)
             .child(top_controls)
             .child_some(unavailable_hint, |hint| xs(t.warning_text, hint).wrap())
             .child_some(self.rl.agents.error().cloned(), |e| xs(t.danger_text, e.message).wrap())
             .pair(
                 form_field(t, "Training goal / curriculum prompt", goal_box),
-                hwrap(space::S_3)
-                    .items_end()
-                    .child(form_field(t, "Count", count_seg))
-                    .child(form_field(t, "Difficulty spread", spread_seg))
-                    .child(div().flex_1())
-                    .child(gen_btn),
+                hwrap(space::S_3).items_end().child(form_field(t, "Count", count_seg)).trio(
+                    form_field(t, "Difficulty spread", spread_seg),
+                    div().flex_1(),
+                    gen_btn,
+                ),
             )
             .child_some(self.rl.gen_error.clone(), |err| danger_callout(t, err))
             .child_if(self.rl.last_rationale.is_some() || self.rl.last_usage.is_some(), || {
                 vstack(space::S_1)
-                    .p(px(space::S_3))
+                    .pad(space::S_3)
                     .surface_box(t.bg_raised, t.line_subtle, radius::MD)
                     .child_some(self.rl.last_rationale.clone(), |r| sm(t.text_primary, r).wrap())
                     .child_some(self.rl.last_usage.as_ref(), |u| {
@@ -241,10 +219,10 @@ impl FoloApp {
                     .child(xs(t.text_tertiary, "Claude Code · Codex · Antigravity")),
                 body,
             )
-            .into_any_element()
+            .any()
     }
 
-    fn rl_envs_card(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn rl_envs_card(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
         let selected_count = self.rl.selected_env_ids.len();
         let has_envs = self.rl.envs.ready().is_some_and(|l| !l.is_empty());
         let mut ui = self.kit(window, cx);
@@ -253,50 +231,43 @@ impl FoloApp {
             "Select all",
             None,
             (!has_envs).then_some("No environments loaded"),
-            |this, _, cx| {
-                this.rl.select_all_envs();
-                cx.notify();
-            },
+            |this, _, _| this.rl.select_all_envs(),
         );
         let clear_sel = ui.opt_sec(
             "rl-env-clear",
             "Clear",
             None,
             (selected_count == 0).then_some("Nothing selected"),
-            |this, _, cx| {
-                this.rl.clear_env_selection();
-                cx.notify();
-            },
+            |this, _, _| this.rl.clear_env_selection(),
         );
-        let head = panel_header(t, "3 · RL Environments").child(
-            hstack(space::S_2)
-                .child(badge(
-                    t,
-                    format!("{selected_count} selected"),
-                    if selected_count > 0 { Tone::Accent } else { Tone::Neutral },
-                ))
-                .child(select_all)
-                .child(clear_sel),
-        );
+        let head = panel_header(t, "3 · RL Environments").child(hstack(space::S_2).trio(
+            badge(
+                t,
+                format!("{selected_count} selected"),
+                if selected_count > 0 { Tone::Accent } else { Tone::Neutral },
+            ),
+            select_all,
+            clear_sel,
+        ));
 
         let body: AnyElement = match &self.rl.envs {
-            Load::Idle | Load::Loading => loading_rows(t, "rl-envs-load", 3).into_any_element(),
+            Load::Idle | Load::Loading => loading_rows(t, "rl-envs-load", 3).any(),
             Load::Failed(e) => self.error_panel(e, "rl-envs-retry", window, cx),
             Load::Ready(envs) if envs.is_empty() => empty_state(t, "icons/sparkles.svg", "No RL environments yet", "Use the coding-agent generator above to synthesize procedural environments for your base model.")
-            .into_any_element(),
+            .any(),
             Load::Ready(envs) => {
                 let rows: Vec<AnyElement> = envs
                     .iter()
                     .map(|env| self.rl_env_row(t, env, window, cx))
                     .collect();
-                vstack(space::S_2).p(px(space::S_3)).children(rows).into_any_element()
+                vstack(space::S_2).pad(space::S_3).children(rows).any()
             }
         };
 
-        panel_col(t).pair(head, body).into_any_element()
+        panel_col(t).pair(head, body).any()
     }
 
-    fn rl_env_row(&self, t: &Theme, env: &RlEnv, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn rl_env_row(&self, t: &Theme, env: &RlEnv, window: &Window, cx: &mut Cx<'_>) -> El {
         let checked = self.rl.selected_env_ids.contains(&env.id);
         let preview = self.rl.preview_images.get(&env.id).cloned();
         let deleting = self.rl.busy_envs.contains(&env.id);
@@ -311,9 +282,8 @@ impl FoloApp {
         let checkbox = div()
             .size(px(18.))
             .flex_none()
-            .rounded(px(radius::SM))
-            .border_1()
-            .border_color(if checked { t.accent_solid } else { t.line_strong })
+            .rad(radius::SM)
+            .border_col(if checked { t.accent_solid } else { t.line_strong })
             .bg(if checked { t.accent_fill() } else { t.bg_raised })
             .center()
             .child_if(checked, || icon("icons/check.svg", 12., t.on_accent_fill()));
@@ -321,10 +291,9 @@ impl FoloApp {
         let thumb = div()
             .size(px(64.))
             .flex_none()
-            .rounded(px(radius::MD))
+            .rad(radius::MD)
             .overflow_hidden()
-            .border_1()
-            .border_color(t.line_subtle)
+            .border_col(t.line_subtle)
             .bg(t.bg_app)
             .child(image_canvas(
                 t,
@@ -351,37 +320,31 @@ impl FoloApp {
         let info = vstack(space::S_1)
             .grow()
             .child(
-                hwrap(space::S_2)
-                    .child(text(ty::BASE, t.text_primary).med().child(env.name.clone()))
-                    .child(badge(t, env.source.label(), source_tone(env.source)))
-                    .child(badge(t, env.difficulty.label(), difficulty_tone(env.difficulty)))
-                    .child(xs_tnum(t.text_tertiary, meta_line)),
+                hwrap(space::S_2).child(text(ty::BASE, t.text_primary).med().child(env.name.clone())).trio(
+                    badge(t, env.source.label(), source_tone(env.source)),
+                    badge(t, env.difficulty.label(), difficulty_tone(env.difficulty)),
+                    xs_tnum(t.text_tertiary, meta_line),
+                ),
             )
             .child_if(!env.description.is_empty(), || sm(t.text_secondary, env.description.clone()).wrap())
             .child_some(env.rationale.clone(), |rat| xs(t.text_tertiary, format!("Rationale: {rat}")).wrap())
             .child_some(provenance, |p| xs(t.accent_text, p));
 
         let row = hstack(space::S_3)
-            .id(SharedString::from(key.clone()))
-            .p(px(space::S_3))
-            .rounded(px(radius::MD))
-            .border_1()
-            .border_color(if checked { t.accent_line } else { t.line_subtle })
+            .id(key.clone())
+            .pad(space::S_3)
+            .rad(radius::MD)
+            .border_col(if checked { t.accent_line } else { t.line_subtle })
             .bg(if checked { t.bg_selected } else { t.bg_raised })
             .cursor_pointer()
             .hover(|s| s.border_color(t.line_strong))
-            .child(checkbox)
-            .child(thumb)
-            .child(info)
+            .trio(checkbox, thumb, info)
             .children(del_btn);
 
-        ui.bind_any(row, &key, radius::MD, move |this, _, cx| {
-            this.rl.toggle_env(&toggle_id);
-            cx.notify();
-        })
+        ui.bind_any(row, &key, radius::MD, move |this, _, _| this.rl.toggle_env(&toggle_id))
     }
 
-    fn rl_train_and_monitor_card(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn rl_train_and_monitor_card(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
         let preset_idx = RL_PRESETS.iter().position(|&p| p == self.rl.preset).unwrap_or(1);
         let preset_labels: Vec<&str> = RL_PRESETS.iter().map(|p| p.label()).collect();
         let has_base = self.rl.selected_base().is_some();
@@ -424,31 +387,22 @@ impl FoloApp {
             self.rl.active_run().cloned().map(|run| self.rl_live_run_panel(t, &run, window, cx));
 
         let bar = vstack(space::S_3)
-            .p(px(space::S_4))
+            .pad(space::S_4)
             .child(
-                hwrap(space::S_3)
-                    .items_end()
-                    .child(form_field(t, "Recipe preset", preset_seg))
-                    .child(
-                        vstack(space::S_1)
-                            .pair(xs(t.text_tertiary, "Budget").med(), sm_tnum(t.text_secondary, budget)),
-                    )
-                    .child(div().flex_1())
-                    .child(start_btn),
+                hwrap(space::S_3).items_end().child(form_field(t, "Recipe preset", preset_seg)).trio(
+                    vstack(space::S_1)
+                        .pair(xs(t.text_tertiary, "Budget").med(), sm_tnum(t.text_secondary, budget)),
+                    div().flex_1(),
+                    start_btn,
+                ),
             )
             .child_some(self.rl.run_error.clone(), |err| danger_callout(t, err))
             .children(live_monitor);
 
-        panel_col(t).pair(panel_header(t, "4 · Train & Monitor"), bar).into_any_element()
+        panel_col(t).pair(panel_header(t, "4 · Train & Monitor"), bar).any()
     }
 
-    pub(super) fn rl_live_run_panel(
-        &self,
-        t: &Theme,
-        run: &RlRun,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn rl_live_run_panel(&self, t: &Theme, run: &RlRun, w: &Window, cx: &mut Cx<'_>) -> El {
         let ratio = if run.total_iterations > 0 {
             (run.iteration as f32 / run.total_iterations as f32).clamp(0.0, 1.0)
         } else {
@@ -457,22 +411,24 @@ impl FoloApp {
         let active = !run.status.is_terminal();
         let busy = self.rl.busy_runs.contains(&run.id);
         let stop_btn =
-            active.then(|| self.kit(window, cx).stop_run_btn("rl-stop", &run.id, busy, Self::rl_stop_run));
+            active.then(|| self.kit(w, cx).stop_run_btn("rl-stop", &run.id, busy, Self::rl_stop_run));
 
         let mean_str = run.mean_return.map_or_else(|| "–".into(), |v| format!("{v:.2}"));
         let best_str = run.best_return.map_or_else(|| "–".into(), |v| format!("{v:.2}"));
 
         vstack(space::S_3)
-            .p(px(space::S_3))
+            .pad(space::S_3)
             .surface_box(t.bg_raised, t.line_default, radius::MD)
             .child(
                 hwrap(space::S_2)
                     .child(text(ty::BASE, t.text_primary).med().child(run.name.clone()))
                     .child(badge(t, run.status.label(), run_status_tone(run.status)))
                     .child(badge(t, run.phase.label(), Tone::Neutral))
-                    .child(badge(t, run.base_model_kind.label(), base_kind_tone(run.base_model_kind)))
-                    .child(sm(t.text_secondary, run.base_model_name.clone()))
-                    .child(div().flex_1())
+                    .trio(
+                        badge(t, run.base_model_kind.label(), base_kind_tone(run.base_model_kind)),
+                        sm(t.text_secondary, run.base_model_name.clone()),
+                        div().flex_1(),
+                    )
                     .children(stop_btn),
             )
             .child_some(run.phase_detail.clone(), |detail| xs(t.text_secondary, detail).wrap())
@@ -501,11 +457,13 @@ impl FoloApp {
                     hstack(space::S_1_5)
                         .pad_xy(space::S_2, space::S_1)
                         .surface_box(t.bg_panel, t.line_subtle, radius::SM)
-                        .child(xs(t.text_secondary, sc.env_name.clone()))
-                        .child(xs_tnum(t.text_primary, format!("{:.2}", sc.mean_return)).med())
+                        .pair(
+                            xs(t.text_secondary, sc.env_name.clone()),
+                            xs_tnum(t.text_primary, format!("{:.2}", sc.mean_return)).med(),
+                        )
                 }))
             })
             .child_some(run.error.clone(), |err| xs(t.danger_text, err).wrap())
-            .into_any_element()
+            .any()
     }
 }

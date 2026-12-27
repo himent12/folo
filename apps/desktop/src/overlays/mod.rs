@@ -11,11 +11,8 @@ mod register;
 use crate::screens::kit::prelude::*;
 use folo_ui::{App, DispatchPhase, Entity, MouseButton, MouseDownEvent, MouseUpEvent, canvas};
 
-use crate::app::{Action, FoloApp, act};
-use crate::controls::Btn;
+use crate::app::Action;
 use crate::input::TextInput;
-use crate::theme::{Theme, radius, theme, ty};
-use crate::ui::*;
 
 pub use dialogs::closing_stops;
 pub use new_run_footer::estimate_arch;
@@ -73,60 +70,18 @@ impl OverlayPresses {
 
 pub(super) use crate::screens::kit::{hstack, vstack};
 
-pub(super) fn fill_layer() -> Div {
-    div().inset_fill()
-}
-
-pub(super) fn two_col(a: impl IntoElement, b: impl IntoElement) -> Div {
-    div().flex_gap(16.).pair(flex_cell(a), flex_cell(b))
-}
-
-pub(super) fn muted_box(t: &Theme, h: f32, pad_x: f32, child: impl IntoElement) -> Div {
-    div()
-        .h(px(h))
-        .px(px(pad_x))
-        .row()
-        .rounded(px(radius::MD))
-        .border_1()
-        .border_color(t.line_subtle)
-        .child(child)
-}
-
-pub(super) fn overlay_panel(t: &Theme, id: &'static str) -> Stateful<Div> {
-    div().id(id).occlude().col().surface_box(t.bg_overlay, t.line_default, radius::XL).shadow(t.shadow_lg())
-}
-
-pub(super) fn field_label(t: &Theme, s: impl Into<SharedString>) -> Div {
-    sm(t.text_secondary, s.into()).med()
-}
-
-pub(super) fn help_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
-    sm_wrap(t.text_tertiary, s.into())
-}
-
-pub(super) fn danger_wrap(t: &Theme, s: impl Into<SharedString>) -> Div {
-    sm_wrap(t.danger_text, s.into())
-}
-
-pub(super) fn dialog_body(gap: Option<f32>) -> Div {
-    div().px(px(20.)).pb(px(20.)).when_some(gap, |d, g| d.col().gap(px(g)))
-}
-
-pub(super) fn dialog_para(t: &Theme, s: impl Into<SharedString>) -> Div {
-    text(ty::BASE, t.text_secondary).full_min0().whitespace_normal().child(s.into())
-}
-
-pub(super) fn dialog_footer(t: &Theme) -> Div {
-    hstack(8.)
-        .pad_xy(20., 14.)
-        .border_t_1()
-        .border_color(t.line_default)
-        .bg(t.bg_raised)
-        .rounded_b(px(radius::XL - 1.))
-}
-
-pub(super) fn dialog_ok_footer(t: &Theme, cancel: impl IntoElement, ok: impl IntoElement) -> Div {
-    dialog_footer(t).justify_end().pair(cancel, ok)
+crate::impl_fns! {
+    pub(super) fn fill_layer() -> Div => div().inset_fill();
+    pub(super) fn two_col(a: impl IntoElement, b: impl IntoElement) -> Div => div().flex_gap(16.).pair(flex_cell(a), flex_cell(b));
+    pub(super) fn muted_box(t: &Theme, h: f32, pad_x: f32, child: impl IntoElement) -> Div => div().h(px(h)).px(px(pad_x)).row().rad(radius::MD).border_col(t.line_subtle).child(child);
+    pub(super) fn overlay_panel(t: &Theme, id: &'static str) -> S => div().id(id).occlude().col().surface_box(t.bg_overlay, t.line_default, radius::XL).shadow(t.shadow_lg());
+    pub(super) fn field_label(t: &Theme, s: impl Into<SharedString>) -> Div => sm(t.text_secondary, s.into()).med();
+    pub(super) fn help_wrap(t: &Theme, s: impl Into<SharedString>) -> Div => sm_wrap(t.text_tertiary, s.into());
+    pub(super) fn danger_wrap(t: &Theme, s: impl Into<SharedString>) -> Div => sm_wrap(t.danger_text, s.into());
+    pub(super) fn dialog_body(gap: Option<f32>) -> Div => div().px(px(20.)).pb(px(20.)).when_some(gap, |d, g| d.col().gap(px(g)));
+    pub(super) fn dialog_para(t: &Theme, s: impl Into<SharedString>) -> Div => text(ty::BASE, t.text_secondary).full_min0().wrap().child(s.into());
+    pub(super) fn dialog_footer(t: &Theme) -> Div => hstack(8.).pad_xy(20., 14.).border_t_1().border_color(t.line_default).bg(t.bg_raised).rounded_b(px(radius::XL - 1.));
+    pub(super) fn dialog_ok_footer(t: &Theme, cancel: impl IntoElement, ok: impl IntoElement) -> Div => dialog_footer(t).justify_end().pair(cancel, ok);
 }
 
 impl FoloApp {
@@ -136,7 +91,7 @@ impl FoloApp {
     }
 
     /// Renders all active overlays (toasts, inspector, dialogs, command palette) in stacking order.
-    pub fn overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub fn overlays(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> Vec<AnyElement> {
         let mut out = Vec::new();
         if !self.toasts.is_empty() {
             out.push(self.toasts_view(window, cx));
@@ -187,7 +142,7 @@ impl FoloApp {
     }
 
     /// Capture-phase tracker feeding `overlay_presses` for every mouse press/release in the window.
-    pub(crate) fn press_tracker(cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn press_tracker(cx: &mut Cx<'_>) -> El {
         let view = cx.entity().downgrade();
         let track = move |click_count, down, cx: &mut App| {
             let after = view.clone();
@@ -225,10 +180,10 @@ impl FoloApp {
             },
         )
         .absolute()
-        .into_any_element()
+        .any()
     }
 
-    fn guard_presses(cx: &mut Context<Self>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    fn guard_presses(cx: &mut Cx<'_>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
             if !this.overlay_presses.admits(ev.click_count) {
                 cx.stop_propagation();
@@ -245,13 +200,13 @@ impl FoloApp {
         pad_x: f32,
         text_sz: f32,
         bad: bool,
-        window: &Window,
-        cx: &Context<Self>,
+        w: &Window,
+        cx: &Cx<'_>,
     ) -> Div {
-        if window.accessibility_requested() {
+        if w.accessibility_requested() {
             input.read(cx).label_for_render(self.dialog_field(&input));
         }
-        crate::screens::kit::input_box(t, self, input, h, pad_x, text_sz, false, bad, window, cx)
+        crate::screens::kit::input_box(t, self, input, h, pad_x, text_sz, false, bad, w, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -261,14 +216,14 @@ impl FoloApp {
         input: Entity<TextInput>,
         h: f32,
         bad: bool,
-        window: &Window,
-        cx: &Context<Self>,
+        w: &Window,
+        cx: &Cx<'_>,
         on_enter: impl crate::screens::kit::AppFn,
     ) -> Div {
-        if window.accessibility_requested() {
+        if w.accessibility_requested() {
             input.read(cx).label_for_render(self.dialog_field(&input));
         }
-        self.enter_input_box(t, input, h, ty::BASE.size, bad, window, cx, on_enter)
+        self.enter_input_box(t, input, h, ty::BASE.size, bad, w, cx, on_enter)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -287,12 +242,11 @@ impl FoloApp {
         ),
         on_confirm: impl crate::screens::kit::AppFn,
         on_close: Action,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let cancel =
-            self.button(cancel_key, cancel_label, Btn::Secondary, None, window, cx, on_close.clone());
-        let confirm = self.kit(window, cx).opt(
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
+        let cancel = self.button(cancel_key, cancel_label, Btn::Secondary, None, w, cx, on_close.clone());
+        let confirm = self.kit(w, cx).opt(
             confirm_key,
             confirm_label,
             Btn::DangerCommit,
@@ -308,50 +262,41 @@ impl FoloApp {
             None,
             body,
             dialog_ok_footer(t, cancel, confirm),
-            window,
+            w,
             cx,
             on_close,
         )
     }
 
-    fn scrim(
-        &self,
-        t: &Theme,
-        id: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-        on_click: Action,
-    ) -> Stateful<Div> {
-        fill_layer()
-            .id(id)
-            .child(
-                div()
-                    .id("fill")
-                    .size_full()
-                    .bg(t.bg_scrim)
-                    .occlude()
-                    .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                        if !this.overlay_presses.admits(ev.click_count) {
-                            return cx.stop_propagation();
-                        }
-                        if this.menu_open.is_some() || this.export_open {
-                            this.menu_open = None;
-                            this.menu_trigger.set(None);
-                            this.menu_typeahead.clear();
-                            this.export_open = false;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, w, cx| {
-                            on_click(this, w, cx);
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(self.caption_controls(window, cx))
+    fn scrim(&self, t: &Theme, id: &'static str, window: &Window, cx: &mut Cx<'_>, on_click: Action) -> S {
+        fill_layer().id(id).pair(
+            div()
+                .id("fill")
+                .size_full()
+                .bg(t.bg_scrim)
+                .occlude()
+                .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if !this.overlay_presses.admits(ev.click_count) {
+                        return cx.stop_propagation();
+                    }
+                    if this.menu_open.is_some() || this.export_open {
+                        this.menu_open = None;
+                        this.menu_trigger.set(None);
+                        this.menu_typeahead.clear();
+                        this.export_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, w, cx| {
+                        on_click(this, w, cx);
+                        cx.notify();
+                    }),
+                ),
+            self.caption_controls(window, cx),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -364,16 +309,17 @@ impl FoloApp {
         subtitle: Option<SharedString>,
         body: impl IntoElement,
         footer: impl IntoElement,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
         on_close: Action,
-    ) -> AnyElement {
+    ) -> El {
         let close_btn =
-            self.icon_button("dialog-close", "icons/x.svg", "Close (Esc)", window, cx, on_close.clone());
+            self.icon_button("dialog-close", "icons/x.svg", "Close (Esc)", w, cx, on_close.clone());
         let scrolled = self.dialog_scroll.offset().y < px(-1.);
-        let pad_y = if window.viewport_size().height < px(720.) { 10. } else { 16. };
+        let pad_y = if w.viewport_size().height < px(720.) { 10. } else { 16. };
         crate::ui::appear(
-            fill_layer().child(self.scrim(t, "dialog-scrim", window, cx, on_close)).child(
+            fill_layer().pair(
+                self.scrim(t, "dialog-scrim", w, cx, on_close),
                 fill_layer().center().child(
                     overlay_panel(t, id)
                         .w(px(width))
@@ -395,7 +341,7 @@ impl FoloApp {
                                         .grow()
                                         .child(
                                             text(ty::XL, t.text_primary)
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .semi()
                                                 .ellipsis()
                                                 .child(title.into()),
                                         )
@@ -436,7 +382,7 @@ impl FoloApp {
         )
     }
 
-    fn toasts_view(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn toasts_view(&mut self, window: &Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let toasts: Vec<_> = self
             .toasts
@@ -459,12 +405,10 @@ impl FoloApp {
                     .id(key)
                     .px(px(6.))
                     .h(px(22.))
-                    .rounded(px(radius::SM))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.bg_hover))
-                    .active(|s| s.bg(t.bg_active))
+                    .rad(radius::SM)
+                    .click_bg(&t)
                     .child(sm(t.text_secondary, label));
-                this.bind(el, key, radius::SM, window, cx, a).into_any_element()
+                this.bind(el, key, radius::SM, window, cx, a).any()
             };
         let mut stack_ctrls = (older > 0).then(|| {
             let show_label: SharedString = if expanded {
@@ -551,37 +495,29 @@ impl FoloApp {
                             }
                         }))
                         .col()
-                        .p(px(12.))
+                        .pad(12.)
                         .surface_box(t.bg_overlay, t.line_strong, radius::LG)
                         .shadow(t.shadow_lg())
                         .child(
-                            div()
-                                .top_row(10.)
-                                .child(div().pt(px(2.)).child(icon(
+                            div().top_row(10.).trio(
+                                div().pt(px(2.)).child(icon(
                                     icon_path,
                                     16.,
                                     if tone == Tone::Neutral { t.text_secondary } else { dotc },
-                                )))
-                                .child(
-                                    vstack(2.)
-                                        .grow()
-                                        .child(
-                                            text(ty::BASE, t.text_primary)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(title),
-                                        )
-                                        .child_some(body, |b| sm(t.text_secondary, b)),
-                                )
-                                .child(
-                                    self.kit(window, cx)
-                                        .ico(
-                                            &format!("toast-x-{id}"),
-                                            "icons/x.svg",
-                                            "Dismiss",
-                                            move |this, _, cx| this.dismiss_toast(id, cx),
-                                        )
-                                        .size(px(24.)),
-                                ),
+                                )),
+                                vstack(2.)
+                                    .grow()
+                                    .child(text(ty::BASE, t.text_primary).med().child(title))
+                                    .child_some(body, |b| sm(t.text_secondary, b)),
+                                self.kit(window, cx)
+                                    .ico(
+                                        &format!("toast-x-{id}"),
+                                        "icons/x.svg",
+                                        "Dismiss",
+                                        move |this, _, cx| this.dismiss_toast(id, cx),
+                                    )
+                                    .size(px(24.)),
+                            ),
                         )
                         .child_if(action_btn.is_some() || ctrls.is_some(), || {
                             hstack(8.)
@@ -594,7 +530,7 @@ impl FoloApp {
                     &format!("toast-in-{id}"),
                 )
             }))
-            .into_any_element()
+            .any()
     }
 }
 

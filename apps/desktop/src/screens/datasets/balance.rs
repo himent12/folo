@@ -6,9 +6,7 @@ use crate::screens::kit::prelude::*;
 
 use super::{UNDERREPRESENTED_BOXES, fmt_share};
 use crate::api::{Dataset, DatasetStats, SplitsExt};
-use crate::app::{DsTab, FoloApp};
-use crate::theme::{Theme, theme};
-use crate::ui::*;
+use crate::app::DsTab;
 
 const SKEW_WARN: f64 = 5.0;
 const SKEW_SEVERE: f64 = 20.0;
@@ -136,7 +134,7 @@ fn trunc_name(s: &str, max_chars: usize) -> String {
 }
 
 impl FoloApp {
-    fn clear_hidden_gallery_filters(&mut self, ds_id: &str, cx: &mut Context<Self>) {
+    fn clear_hidden_gallery_filters(&mut self, ds_id: &str, cx: &mut Cx<'_>) {
         self.ds_split = None;
         if self.ds_img_dataset.as_deref() == Some(ds_id) && !self.ds_img_query.is_empty() {
             self.ds_img_query.clear();
@@ -145,21 +143,15 @@ impl FoloApp {
     }
 
     /// Jumps straight to the Images tab filtered to `class_idx` on dataset `ds_id`.
-    pub fn jump_dataset_class(
-        &mut self,
-        ds_id: String,
-        class_idx: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn jump_dataset_class(&mut self, ds_id: String, class_idx: u32, w: &mut Window, cx: &mut Cx<'_>) {
         self.clear_hidden_gallery_filters(&ds_id, cx);
         self.clear_empty_for(&ds_id);
         self.ds_class = Some((ds_id, class_idx));
-        self.focus_images_tab("ds-class", window, cx);
+        self.focus_images_tab("ds-class", w, cx);
     }
 
     /// Jumps straight to the Images tab filtered to empty (unlabeled) images on dataset `ds_id`.
-    pub fn jump_dataset_empty(&mut self, ds_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn jump_dataset_empty(&mut self, ds_id: String, window: &mut Window, cx: &mut Cx<'_>) {
         self.clear_hidden_gallery_filters(&ds_id, cx);
         self.clear_class_for(&ds_id);
         self.ds_empty_of = Some(ds_id);
@@ -175,7 +167,7 @@ impl FoloApp {
         &self,
         ds: &Dataset,
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> Option<AnyElement> {
         let s = ds.stats.as_ref()?;
         if self.content_width(window) < 880. {
@@ -204,12 +196,12 @@ impl FoloApp {
                     }
                 },
             )
-            .tooltip(tip0(format!(
+            .tip(format!(
                 "Rarest class: {} ({}, {} of boxes) · click to filter all splits",
                 r.name,
                 counted(r.count, "box", "boxes"),
                 fmt_share(r.share),
-            )))
+            ))
         });
         let empty_pill = (summary.empty_images > 0).then(|| {
             let did = ds.id.clone();
@@ -229,11 +221,11 @@ impl FoloApp {
                     }
                 },
             )
-            .tooltip(tip0(format!(
+            .tip(format!(
                 "{} ({}) without boxes · click to inspect across all splits",
                 counted(summary.empty_images, "empty image", "empty images"),
                 fmt_share(summary.empty_share),
-            )))
+            ))
         });
         if ratio.is_none() && unlabeled.is_none() && rarest_pill.is_none() && empty_pill.is_none() {
             return None;
@@ -246,7 +238,7 @@ impl FoloApp {
                 .child_some(unlabeled, |(label, tone)| badge(&t, label, tone))
                 .children(rarest_pill)
                 .children(empty_pill)
-                .into_any_element(),
+                .any(),
         )
     }
 
@@ -257,8 +249,8 @@ impl FoloApp {
         ds: &Dataset,
         s: &DatasetStats,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let summary = ClassBalanceSummary::compute(ds, s);
         let ratio_el = match summary.ratio_badge() {
             Some((label, tone)) => {
@@ -284,16 +276,14 @@ impl FoloApp {
                 ui.sec("ds-balance-rarest", "Inspect rarest", "icons/list-filter.svg", move |this, w, cx| {
                     this.jump_dataset_class(did.clone(), idx, w, cx)
                 });
-            hwrap(8.)
-                .min_w_0()
-                .child(sm(t.text_tertiary, "Rarest"))
-                .child(class_swatch(t, r.index, 8.))
-                .child(sm(t.text_primary, trunc_name(&r.name, 22)).med().max_w(px(180.)).ellipsis())
-                .child(sm_tnum(
+            hwrap(8.).min_w_0().child(sm(t.text_tertiary, "Rarest")).child(class_swatch(t, r.index, 8.)).trio(
+                sm(t.text_primary, trunc_name(&r.name, 22)).med().max_w(px(180.)).ellipsis(),
+                sm_tnum(
                     t.text_tertiary,
                     format!("{} ({})", counted(r.count, "box", "boxes"), fmt_share(r.share)),
-                ))
-                .child(btn)
+                ),
+                btn,
+            )
         });
 
         let (empty_label, empty_tone) = if summary.total_images == 0 {
@@ -323,10 +313,11 @@ impl FoloApp {
             let suffix = if extra > 0 { format!(" +{extra} more") } else { String::new() };
             let full_tip =
                 summary.zero_classes.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
-            div()
-                .id("ds-balance-zero-note")
-                .tooltip(tip0(format!("Classes with 0 boxes: {full_tip}")))
-                .child(badge(t, format!("0 boxes: {}{suffix}", names.join(", ")), Tone::Danger))
+            div().id("ds-balance-zero-note").tip(format!("Classes with 0 boxes: {full_tip}")).child(badge(
+                t,
+                format!("0 boxes: {}{suffix}", names.join(", ")),
+                Tone::Danger,
+            ))
         });
         let few_note = (summary.underrepresented_count > 0).then(|| {
             let cls = counted(summary.underrepresented_count as u64, "class", "classes");
@@ -345,7 +336,7 @@ impl FoloApp {
                     .children(rarest_el)
                     .child(hwrap(8.).child(badge(t, empty_label, empty_tone)).children(empty_btn)),
             )
-            .into_any_element()
+            .any()
     }
 }
 

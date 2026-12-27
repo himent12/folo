@@ -1,22 +1,17 @@
 //! RL data fetching, agent environment synthesis, preview decoding, training launch,
 //! live SSE streaming, and backend-switch cleanup.
 
-use std::sync::mpsc::TryRecvError;
-
 use folo_ui::{Context, Window};
 
 use crate::api::*;
-use crate::app::{FoloApp, Route};
-use crate::store::{Load, world_frame_image};
+use crate::app::{Cx, FoloApp, Route};
+use crate::store::{Load, drain_rx, upsert_by_id, world_frame_image};
 use crate::ui::Tone;
 
 use super::state::{RlState, RlTab};
 
 fn upsert_run(runs: &mut Vec<RlRun>, run: RlRun) {
-    match runs.iter_mut().find(|r| r.id == run.id) {
-        Some(slot) => *slot = run,
-        None => runs.insert(0, run),
-    }
+    upsert_by_id(runs, run, |r| r.id.as_str(), true);
 }
 
 /// Merges fetched `incoming` metrics into `existing` (deduplicated and sorted by `iteration`),
@@ -52,7 +47,7 @@ pub(crate) fn auto_amp_supported(capabilities: Option<&Capabilities>) -> bool {
 impl FoloApp {
     /// True when the connected server advertises the `rl` feature.
     pub fn rl_on(&self) -> bool {
-        self.store.features.iter().any(|f| f == FEATURE_RL)
+        self.store.has_feature(FEATURE_RL)
     }
 
     fn fetch_rl<T: Send + 'static>(
@@ -69,8 +64,43 @@ impl FoloApp {
         });
     }
 
+    fn rl_fetch_if_needed<T: Send + 'static>(
+        &mut self,
+        slot: fn(&mut RlState) -> &mut Load<T>,
+        req: fn(&dyn Backend) -> ApiResult<T>,
+        done: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if slot(&mut self.rl).needs_fetch() {
+            *slot(&mut self.rl) = Load::Loading;
+            self.fetch_rl(cx, req, done);
+        }
+    }
+
+    fn rl_busy_op<T: Send + 'static>(
+        &mut self,
+        id: String,
+        set: fn(&mut RlState) -> &mut std::collections::HashSet<String>,
+        err_title: &'static str,
+        call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
+        on_ok: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hold_loading || !set(&mut self.rl).insert(id.clone()) {
+            return;
+        }
+        cx.notify();
+        self.fetch_rl(cx, call, move |this, r, cx| {
+            set(&mut this.rl).remove(&id);
+            match r {
+                Ok(v) => on_ok(this, v, cx),
+                Err(e) => this.toast_detail(Tone::Danger, err_title, e.message, cx),
+            }
+        });
+    }
+
     /// Drops cached RL state, closes any SSE stream, and releases preview textures.
-    pub fn clear_rl(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_rl(&mut self, cx: &mut Cx<'_>) {
         let textures = self.rl.take_textures();
         if !textures.is_empty() {
             cx.defer(move |cx| {
@@ -84,17 +114,11 @@ impl FoloApp {
 
     /// Resets unreachable RL loads after reconnect.
     pub fn forget_unreachable_rl(&mut self) {
-        let unreachable = |e: &ApiError| e.code == "server_unreachable";
-        fn reset<T>(l: &mut Load<T>, pred: fn(&ApiError) -> bool) {
-            if l.error().is_some_and(pred) {
-                *l = Load::Idle;
-            }
-        }
-        reset(&mut self.rl.agents, unreachable);
-        reset(&mut self.rl.base_models, unreachable);
-        reset(&mut self.rl.envs, unreachable);
-        reset(&mut self.rl.runs, unreachable);
-        reset(&mut self.rl.policies, unreachable);
+        self.rl.agents.reset_unreachable();
+        self.rl.base_models.reset_unreachable();
+        self.rl.envs.reset_unreachable();
+        self.rl.runs.reset_unreachable();
+        self.rl.policies.reset_unreachable();
         self.rl.preview_failed.clear();
     }
 
@@ -110,7 +134,7 @@ impl FoloApp {
     }
 
     /// Pre-selects `base_model_id` (e.g. `detect:<id>` or `world:<id>`) and opens `Route::Rl`.
-    pub fn open_rl_for_base(&mut self, base_model_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_rl_for_base(&mut self, base_model_id: String, window: &mut Window, cx: &mut Cx<'_>) {
         self.rl.selected_base_id = Some(base_model_id);
         self.rl.on_base_model_changed();
         self.rl.tab = RlTab::Studio;
@@ -120,60 +144,56 @@ impl FoloApp {
     }
 
     /// Loads RL agents, base models, environments, runs, and policies once `rl` is advertised.
-    pub fn ensure_rl(&mut self, cx: &mut Context<Self>) {
+    pub fn ensure_rl(&mut self, cx: &mut Cx<'_>) {
         if !self.rl_on() || self.hold_loading {
             return;
         }
-        if self.rl.agents.needs_fetch() {
-            self.rl.agents = Load::Loading;
-            self.fetch_rl(
-                cx,
-                |api| api.rl_agents(),
-                |this, r, _| {
-                    if let Ok(list) = &r {
-                        this.sync_default_rl_agent(list);
-                    }
-                    this.rl.agents = r.into();
-                },
-            );
-        }
-        if self.rl.base_models.needs_fetch() {
-            self.rl.base_models = Load::Loading;
-            self.fetch_rl(
-                cx,
-                |api| api.rl_base_models(),
-                |this, r, _| {
-                    if let Ok(list) = &r
-                        && this.rl.selected_base_id.is_none()
+        self.rl_fetch_if_needed(
+            |s| &mut s.agents,
+            Backend::rl_agents,
+            |this, r, _| {
+                if let Ok(list) = &r {
+                    this.sync_default_rl_agent(list);
+                }
+                this.rl.agents = r.into();
+            },
+            cx,
+        );
+        self.rl_fetch_if_needed(
+            |s| &mut s.base_models,
+            Backend::rl_base_models,
+            |this, r, _| {
+                if let Ok(list) = &r
+                    && this.rl.selected_base_id.is_none()
+                {
+                    this.rl.selected_base_id = list.first().map(|m| m.id.clone());
+                }
+                this.rl.base_models = r.into();
+                if !this.rl.env_selection_touched && this.rl.envs.ready().is_some() {
+                    this.rl.select_default_env();
+                }
+            },
+            cx,
+        );
+        if self.rl.envs.needs_fetch() {
+            self.rl_fetch_if_needed(
+                |s| &mut s.envs,
+                Backend::rl_envs,
+                |this, r, cx| {
+                    let ids: Vec<String> =
+                        r.as_ref().map_or_else(|_| Vec::new(), |l| l.iter().map(|e| e.id.clone()).collect());
+                    this.rl.envs = r.into();
+                    if !ids.is_empty()
+                        && !this.rl.env_selection_touched
+                        && this.rl.selected_env_ids.is_empty()
                     {
-                        this.rl.selected_base_id = list.first().map(|m| m.id.clone());
-                    }
-                    this.rl.base_models = r.into();
-                    if !this.rl.env_selection_touched && this.rl.envs.ready().is_some() {
                         this.rl.select_default_env();
                     }
-                },
-            );
-        }
-        if self.rl.envs.needs_fetch() {
-            self.rl.envs = Load::Loading;
-            self.fetch_rl(
-                cx,
-                |api| api.rl_envs(),
-                |this, r, cx| {
-                    if let Ok(list) = &r {
-                        let ids: Vec<String> = list.iter().map(|e| e.id.clone()).collect();
-                        this.rl.envs = r.into();
-                        if !this.rl.env_selection_touched && this.rl.selected_env_ids.is_empty() {
-                            this.rl.select_default_env();
-                        }
-                        for id in ids {
-                            this.rl_ensure_env_preview(id, cx);
-                        }
-                    } else {
-                        this.rl.envs = r.into();
+                    for id in ids {
+                        this.rl_ensure_env_preview(id, cx);
                     }
                 },
+                cx,
             );
         } else if let Some(envs) = self.rl.envs.ready() {
             let missing: Vec<String> = envs
@@ -189,43 +209,41 @@ impl FoloApp {
                 self.rl_ensure_env_preview(id, cx);
             }
         }
-        if self.rl.runs.needs_fetch() {
-            self.rl.runs = Load::Loading;
-            self.fetch_rl(
-                cx,
-                |api| api.rl_runs(),
-                |this, r, cx| {
-                    if let Ok(list) = &r {
-                        if this.rl.active_run_id.is_none() {
-                            this.rl.active_run_id = list
-                                .iter()
-                                .find(|run| !run.status.is_terminal())
-                                .or_else(|| list.first())
-                                .map(|run| run.id.clone());
-                        }
-                        let active = this.rl.active_run_id.clone();
-                        this.rl.runs = r.into();
-                        if let Some(rid) = active {
-                            this.rl_fetch_run_metrics(rid, cx);
-                        }
-                    } else {
-                        this.rl.runs = r.into();
-                    }
-                },
-            );
-        }
-        if self.rl.policies.needs_fetch() {
-            self.rl.policies = Load::Loading;
-            self.fetch_rl(cx, |api| api.rl_policies(), |this, r, _| this.rl.policies = r.into());
-        }
+        self.rl_fetch_if_needed(
+            |s| &mut s.runs,
+            Backend::rl_runs,
+            |this, r, cx| {
+                if let Ok(list) = &r
+                    && this.rl.active_run_id.is_none()
+                {
+                    this.rl.active_run_id = list
+                        .iter()
+                        .find(|run| !run.status.is_terminal())
+                        .or_else(|| list.first())
+                        .map(|run| run.id.clone());
+                }
+                let ok = r.is_ok();
+                this.rl.runs = r.into();
+                if ok && let Some(rid) = this.rl.active_run_id.clone() {
+                    this.rl_fetch_run_metrics(rid, cx);
+                }
+            },
+            cx,
+        );
+        self.rl_fetch_if_needed(
+            |s| &mut s.policies,
+            Backend::rl_policies,
+            |this, r, _| this.rl.policies = r.into(),
+            cx,
+        );
     }
 
-    pub fn rl_set_tab(&mut self, tab: RlTab, cx: &mut Context<Self>) {
+    pub fn rl_set_tab(&mut self, tab: RlTab, cx: &mut Cx<'_>) {
         self.rl.tab = tab;
         cx.notify();
     }
 
-    pub fn rl_ensure_env_preview(&mut self, env_id: String, cx: &mut Context<Self>) {
+    pub fn rl_ensure_env_preview(&mut self, env_id: String, cx: &mut Cx<'_>) {
         if self.hold_loading
             || self.rl.preview_images.contains_key(&env_id)
             || !self.rl.preview_loading.insert(env_id.clone())
@@ -263,27 +281,28 @@ impl FoloApp {
     }
 
     /// Invokes the selected coding agent (`Claude Code`, `Codex`, or `Antigravity`) to generate RL envs.
-    pub fn rl_generate_envs(&mut self, cx: &mut Context<Self>) {
+    pub fn rl_generate_envs(&mut self, cx: &mut Cx<'_>) {
         if self.hold_loading || self.rl.generating {
             return;
         }
-        let Some(base) = self.rl.selected_base().cloned() else {
-            self.rl.gen_error = Some("Select a base model first.".into());
-            cx.notify();
-            return;
+        let err = if self.rl.selected_base().is_none() {
+            Some("Select a base model first.".into())
+        } else if let Some(agent) = self.rl.selected_agent() {
+            (!agent.available).then(|| {
+                agent
+                    .hint
+                    .clone()
+                    .unwrap_or_else(|| format!("{} is not available on this server.", agent.name))
+            })
+        } else {
+            Some("No coding agent available on this server.".into())
         };
-        let Some(agent) = self.rl.selected_agent().cloned() else {
-            self.rl.gen_error = Some("No coding agent available on this server.".into());
-            cx.notify();
-            return;
-        };
-        if !agent.available {
-            self.rl.gen_error = Some(
-                agent.hint.unwrap_or_else(|| format!("{} is not available on this server.", agent.name)),
-            );
-            cx.notify();
-            return;
+        if let Some(msg) = err {
+            self.rl.gen_error = Some(msg);
+            return cx.notify();
         }
+        let (base, agent) =
+            (self.rl.selected_base().unwrap().clone(), self.rl.selected_agent().unwrap().clone());
         let req = GenerateRlEnvsRequest {
             agent: agent.id,
             model: self.rl.selected_model_id(),
@@ -352,39 +371,30 @@ impl FoloApp {
         );
     }
 
-    pub fn rl_delete_env(&mut self, env_id: String, cx: &mut Context<Self>) {
-        if self.hold_loading || !self.rl.busy_envs.insert(env_id.clone()) {
-            return;
-        }
-        let id = env_id.clone();
-        cx.notify();
-        self.fetch_rl(
-            cx,
-            move |api| api.delete_rl_env(&id),
-            move |this, r, cx| {
-                this.rl.busy_envs.remove(&env_id);
-                match r {
-                    Ok(()) => {
-                        if let Some(list) = this.rl.envs.ready_mut() {
-                            list.retain(|e| e.id != env_id);
-                        }
-                        this.rl.selected_env_ids.remove(&env_id);
-                        this.rl.previews.remove(&env_id);
-                        if let Some(img) = this.rl.preview_images.remove(&env_id) {
-                            cx.drop_image(img, None);
-                        }
-                        this.toast(Tone::Neutral, "Deleted RL environment", None, cx);
-                    }
-                    Err(e) => {
-                        this.toast_detail(Tone::Danger, "Could not delete environment", e.message, cx);
-                    }
+    pub fn rl_delete_env(&mut self, env_id: String, cx: &mut Cx<'_>) {
+        let req_id = env_id.clone();
+        self.rl_busy_op(
+            env_id.clone(),
+            |s| &mut s.busy_envs,
+            "Could not delete environment",
+            move |api| api.delete_rl_env(&req_id),
+            move |this, (), cx| {
+                if let Some(list) = this.rl.envs.ready_mut() {
+                    list.retain(|e| e.id != env_id);
                 }
+                this.rl.selected_env_ids.remove(&env_id);
+                this.rl.previews.remove(&env_id);
+                if let Some(img) = this.rl.preview_images.remove(&env_id) {
+                    cx.drop_image(img, None);
+                }
+                this.toast(Tone::Neutral, "Deleted RL environment", None, cx);
             },
+            cx,
         );
     }
 
     /// Launches a multi-environment RL training run from the current Studio configuration.
-    pub fn rl_start_run(&mut self, cx: &mut Context<Self>) {
+    pub fn rl_start_run(&mut self, cx: &mut Cx<'_>) {
         if self.hold_loading || self.rl.starting_run {
             return;
         }
@@ -461,7 +471,7 @@ impl FoloApp {
         );
     }
 
-    pub fn rl_select_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+    pub fn rl_select_run(&mut self, run_id: String, cx: &mut Cx<'_>) {
         self.rl.active_run_id = Some(run_id.clone());
         self.rl.active_metrics = None;
         self.rl.events = None;
@@ -479,7 +489,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn rl_fetch_run_metrics(&mut self, run_id: String, cx: &mut Context<Self>) {
+    pub fn rl_fetch_run_metrics(&mut self, run_id: String, cx: &mut Cx<'_>) {
         if self.hold_loading {
             return;
         }
@@ -497,117 +507,86 @@ impl FoloApp {
         );
     }
 
-    pub fn rl_stop_run(&mut self, run_id: String, cx: &mut Context<Self>) {
-        if self.hold_loading || !self.rl.busy_runs.insert(run_id.clone()) {
-            return;
-        }
-        let id = run_id.clone();
-        cx.notify();
-        self.fetch_rl(
-            cx,
-            move |api| api.stop_rl_run(&id),
-            move |this, r, cx| {
-                this.rl.busy_runs.remove(&run_id);
-                match r {
-                    Ok(run) => {
-                        let name = run.name.clone();
-                        if let Some(list) = this.rl.runs.ready_mut() {
-                            upsert_run(list, run);
-                        }
-                        this.toast(Tone::Neutral, format!("Stopped {name}"), None, cx);
-                    }
-                    Err(e) => {
-                        this.toast_detail(Tone::Danger, "Could not stop RL run", e.message, cx);
-                    }
+    pub fn rl_stop_run(&mut self, run_id: String, cx: &mut Cx<'_>) {
+        let req_id = run_id.clone();
+        self.rl_busy_op(
+            run_id,
+            |s| &mut s.busy_runs,
+            "Could not stop RL run",
+            move |api| api.stop_rl_run(&req_id),
+            |this, run, cx| {
+                let name = run.name.clone();
+                if let Some(list) = this.rl.runs.ready_mut() {
+                    upsert_run(list, run);
                 }
+                this.toast(Tone::Neutral, format!("Stopped {name}"), None, cx);
             },
+            cx,
         );
     }
 
-    pub fn rl_delete_run(&mut self, run_id: String, cx: &mut Context<Self>) {
-        if self.hold_loading || !self.rl.busy_runs.insert(run_id.clone()) {
-            return;
-        }
-        let id = run_id.clone();
-        cx.notify();
-        self.fetch_rl(
-            cx,
-            move |api| api.delete_rl_run(&id),
-            move |this, r, cx| {
-                this.rl.busy_runs.remove(&run_id);
-                match r {
-                    Ok(()) => {
-                        if let Some(list) = this.rl.runs.ready_mut() {
-                            list.retain(|r| r.id != run_id);
-                        }
-                        if this.rl.active_run_id.as_deref() == Some(run_id.as_str()) {
-                            this.rl.active_run_id =
-                                this.rl.runs.ready().and_then(|l| l.first()).map(|r| r.id.clone());
-                            this.rl.active_metrics = None;
-                            this.rl.events = None;
-                        }
-                        this.toast(Tone::Neutral, "Deleted RL run", None, cx);
-                    }
-                    Err(e) => {
-                        this.toast_detail(Tone::Danger, "Could not delete RL run", e.message, cx);
-                    }
+    pub fn rl_delete_run(&mut self, run_id: String, cx: &mut Cx<'_>) {
+        let req_id = run_id.clone();
+        self.rl_busy_op(
+            run_id.clone(),
+            |s| &mut s.busy_runs,
+            "Could not delete RL run",
+            move |api| api.delete_rl_run(&req_id),
+            move |this, (), cx| {
+                if let Some(list) = this.rl.runs.ready_mut() {
+                    list.retain(|r| r.id != run_id);
                 }
+                if this.rl.active_run_id.as_deref() == Some(run_id.as_str()) {
+                    this.rl.active_run_id =
+                        this.rl.runs.ready().and_then(|l| l.first()).map(|r| r.id.clone());
+                    (this.rl.active_metrics, this.rl.events) = (None, None);
+                }
+                this.toast(Tone::Neutral, "Deleted RL run", None, cx);
             },
+            cx,
         );
     }
 
-    pub fn rl_delete_policy(&mut self, policy_id: String, cx: &mut Context<Self>) {
-        if self.hold_loading || !self.rl.busy_policies.insert(policy_id.clone()) {
-            return;
-        }
-        let id = policy_id.clone();
-        cx.notify();
-        self.fetch_rl(
-            cx,
-            move |api| api.delete_rl_policy(&id),
-            move |this, r, cx| {
-                this.rl.busy_policies.remove(&policy_id);
-                match r {
-                    Ok(()) => {
-                        if let Some(list) = this.rl.policies.ready_mut() {
-                            list.retain(|p| p.id != policy_id);
-                        }
-                        this.rl_refresh_base_models(cx);
-                        this.toast(Tone::Neutral, "Deleted RL policy", None, cx);
-                    }
-                    Err(e) => {
-                        this.toast_detail(Tone::Danger, "Could not delete RL policy", e.message, cx);
-                    }
+    pub fn rl_delete_policy(&mut self, policy_id: String, cx: &mut Cx<'_>) {
+        let req_id = policy_id.clone();
+        self.rl_busy_op(
+            policy_id.clone(),
+            |s| &mut s.busy_policies,
+            "Could not delete RL policy",
+            move |api| api.delete_rl_policy(&req_id),
+            move |this, (), cx| {
+                if let Some(list) = this.rl.policies.ready_mut() {
+                    list.retain(|p| p.id != policy_id);
                 }
+                this.rl_refresh_base_models(cx);
+                this.toast(Tone::Neutral, "Deleted RL policy", None, cx);
             },
+            cx,
         );
     }
 
-    fn rl_refresh_base_models(&mut self, cx: &mut Context<Self>) {
-        self.fetch_rl(
-            cx,
-            |api| api.rl_base_models(),
-            |this, r, _| {
-                if let Ok(list) = r {
-                    this.rl.base_models = Load::Ready(list);
-                }
-            },
-        );
+    fn rl_refresh_slot<T: Send + 'static>(
+        &mut self,
+        slot: fn(&mut RlState) -> &mut Load<T>,
+        req: fn(&dyn Backend) -> ApiResult<T>,
+        cx: &mut Context<Self>,
+    ) {
+        self.fetch_rl(cx, req, move |this, r, _| {
+            if let Ok(list) = r {
+                *slot(&mut this.rl) = Load::Ready(list);
+            }
+        });
     }
 
-    fn rl_refresh_policies(&mut self, cx: &mut Context<Self>) {
-        self.fetch_rl(
-            cx,
-            |api| api.rl_policies(),
-            |this, r, _| {
-                if let Ok(list) = r {
-                    this.rl.policies = Load::Ready(list);
-                }
-            },
-        );
+    fn rl_refresh_base_models(&mut self, cx: &mut Cx<'_>) {
+        self.rl_refresh_slot(|s| &mut s.base_models, Backend::rl_base_models, cx);
     }
 
-    fn rl_refresh_runs(&mut self, cx: &mut Context<Self>) {
+    fn rl_refresh_policies(&mut self, cx: &mut Cx<'_>) {
+        self.rl_refresh_slot(|s| &mut s.policies, Backend::rl_policies, cx);
+    }
+
+    fn rl_refresh_runs(&mut self, cx: &mut Cx<'_>) {
         self.fetch_rl(
             cx,
             |api| api.rl_runs(),
@@ -648,7 +627,7 @@ impl FoloApp {
         );
     }
 
-    fn rl_subscribe_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+    fn rl_subscribe_run(&mut self, run_id: String, cx: &mut Cx<'_>) {
         if self.frozen || self.hold_loading || self.rl.subscribing.as_deref() == Some(run_id.as_str()) {
             return;
         }
@@ -673,27 +652,19 @@ impl FoloApp {
     }
 
     /// Called from the app's 100 ms pump: drains live RL SSE events and refreshes completed runs/policies.
-    pub fn rl_pump(&mut self, tick: u64, cx: &mut Context<Self>) -> bool {
+    pub fn rl_pump(&mut self, tick: u64, cx: &mut Cx<'_>) -> bool {
         if !self.rl_on() {
             self.rl.events = None;
             self.rl.subscribing = None;
             return false;
         }
-        let mut changed = false;
-        let mut ended = false;
         let mut completed_id: Option<String> = None;
         let stream_id = self.rl.events.as_ref().map(|(id, _)| id.clone());
+        let mut events = Vec::new();
+        let (changed, ended) =
+            self.rl.events.as_ref().map_or((false, false), |(_, rx)| drain_rx(rx, |ev| events.push(ev)));
         if let Some(run_id) = stream_id.as_deref() {
-            loop {
-                let ev = match self.rl.events.as_ref().map(|(_, rx)| rx.try_recv()) {
-                    Some(Ok(ev)) => ev,
-                    Some(Err(TryRecvError::Empty)) | None => break,
-                    Some(Err(TryRecvError::Disconnected)) => {
-                        ended = true;
-                        break;
-                    }
-                };
-                changed = true;
+            for ev in events {
                 self.apply_rl_event(run_id, ev, &mut completed_id, cx);
             }
         }
@@ -726,30 +697,24 @@ impl FoloApp {
         run_id: &str,
         ev: RlEvent,
         completed_id: &mut Option<String>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let run_mut = self.rl.runs.ready_mut().and_then(|l| l.iter_mut().find(|r| r.id == run_id));
         match ev {
             RlEvent::Status(s) => {
                 if let Some(r) = run_mut {
-                    r.status = match s.status {
-                        RunStatus::Queued => RlRunStatus::Queued,
-                        RunStatus::Running | RunStatus::Stopping => RlRunStatus::Running,
-                        RunStatus::Completed => RlRunStatus::Done,
-                        RunStatus::Failed => RlRunStatus::Failed,
-                        RunStatus::Stopped => RlRunStatus::Stopped,
-                    };
-                    match s.status {
-                        RunStatus::Completed => r.phase = RlRunPhase::Done,
+                    (r.status, r.phase) = match s.status {
+                        RunStatus::Queued => (RlRunStatus::Queued, r.phase),
+                        RunStatus::Running | RunStatus::Stopping => (RlRunStatus::Running, r.phase),
+                        RunStatus::Completed => (RlRunStatus::Done, RlRunPhase::Done),
                         RunStatus::Failed => {
-                            r.phase = RlRunPhase::Failed;
                             if s.error.is_some() {
                                 r.error = s.error.clone();
                             }
+                            (RlRunStatus::Failed, RlRunPhase::Failed)
                         }
-                        RunStatus::Stopped => r.phase = RlRunPhase::Stopped,
-                        RunStatus::Queued | RunStatus::Running | RunStatus::Stopping => {}
-                    }
+                        RunStatus::Stopped => (RlRunStatus::Stopped, RlRunPhase::Stopped),
+                    };
                 }
                 if !s.status.is_active() {
                     *completed_id = Some(run_id.to_string());
@@ -769,25 +734,22 @@ impl FoloApp {
             RlEvent::Iteration(it) => {
                 if let Some(r) = run_mut {
                     if it.iteration >= r.iteration {
-                        r.iteration = it.iteration;
-                        r.total_iterations = it.total_iterations;
-                        r.mean_return = Some(it.mean_return);
+                        (r.iteration, r.total_iterations, r.mean_return) =
+                            (it.iteration, it.total_iterations, Some(it.mean_return));
                     }
                     r.best_return = Some(r.best_return.map_or(it.mean_return, |b| b.max(it.mean_return)));
                 }
                 if self.rl.active_run_id.as_deref() == Some(run_id) {
-                    let metrics = self.rl.active_metrics.get_or_insert_with(|| RlRunMetrics {
+                    let m = self.rl.active_metrics.get_or_insert_with(|| RlRunMetrics {
                         run_id: run_id.to_string(),
                         iterations: Vec::new(),
                         env_scores: Vec::new(),
                     });
-                    if let Some(slot) =
-                        metrics.iterations.iter_mut().find(|prev| prev.iteration == it.iteration)
-                    {
+                    if let Some(slot) = m.iterations.iter_mut().find(|p| p.iteration == it.iteration) {
                         *slot = it;
                     } else {
-                        let pos = metrics.iterations.partition_point(|prev| prev.iteration < it.iteration);
-                        metrics.iterations.insert(pos, it);
+                        let pos = m.iterations.partition_point(|p| p.iteration < it.iteration);
+                        m.iterations.insert(pos, it);
                     }
                 }
             }
@@ -802,42 +764,41 @@ impl FoloApp {
                 }
             }
             RlEvent::Done(d) => {
-                let name = if let Some(r) = run_mut {
-                    r.status = RlRunStatus::Done;
-                    r.phase = RlRunPhase::Done;
-                    if d.mean_return.is_some() {
-                        r.mean_return = d.mean_return;
-                    }
-                    if d.best_return.is_some() {
-                        r.best_return = d.best_return;
-                    }
-                    if d.policy_id.is_some() {
-                        r.policy_id = d.policy_id.clone();
-                    }
-                    r.name.clone()
-                } else {
-                    run_id.to_string()
-                };
+                let name = run_mut.map_or_else(
+                    || run_id.to_string(),
+                    |r| {
+                        (r.status, r.phase) = (RlRunStatus::Done, RlRunPhase::Done);
+                        r.mean_return = d.mean_return.or(r.mean_return);
+                        r.best_return = d.best_return.or(r.best_return);
+                        if d.policy_id.is_some() {
+                            r.policy_id = d.policy_id.clone();
+                        }
+                        r.name.clone()
+                    },
+                );
                 *completed_id = Some(run_id.to_string());
-                let detail = d.policy_id.map(|p| format!("Saved policy {p}").into());
-                self.toast(Tone::Success, format!("{name} finished"), detail, cx);
+                self.toast(
+                    Tone::Success,
+                    format!("{name} finished"),
+                    d.policy_id.map(|p| format!("Saved policy {p}").into()),
+                    cx,
+                );
             }
             RlEvent::Failed(f) => {
-                let name = if let Some(r) = run_mut {
-                    r.status = RlRunStatus::Failed;
-                    r.phase = RlRunPhase::Failed;
-                    r.error = Some(f.error.clone());
-                    r.name.clone()
-                } else {
-                    run_id.to_string()
-                };
+                let name = run_mut.map_or_else(
+                    || run_id.to_string(),
+                    |r| {
+                        (r.status, r.phase, r.error) =
+                            (RlRunStatus::Failed, RlRunPhase::Failed, Some(f.error.clone()));
+                        r.name.clone()
+                    },
+                );
                 *completed_id = Some(run_id.to_string());
                 self.toast_detail(Tone::Danger, format!("{name} failed"), f.error, cx);
             }
             RlEvent::Stopped => {
                 if let Some(r) = run_mut {
-                    r.status = RlRunStatus::Stopped;
-                    r.phase = RlRunPhase::Stopped;
+                    (r.status, r.phase) = (RlRunStatus::Stopped, RlRunPhase::Stopped);
                 }
                 *completed_id = Some(run_id.to_string());
             }

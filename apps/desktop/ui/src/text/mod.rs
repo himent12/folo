@@ -69,38 +69,6 @@ pub(crate) mod fx_hash {
     pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 }
 
-/// Generates a borrowed lookup-key trait (`PartialEq`/`Eq`/`Hash`/`Borrow`) so a `HashMap` can be
-/// queried with a zero-allocation borrowed view `$ref_ty` without cloning `$owned`.
-macro_rules! impl_borrowed_key {
-    ($vis:vis trait $trait_name:ident, $method:ident, $owned:ty, $ref_ty:ty, borrow $borrow_for:ty => |$b:ident| $b_expr:expr) => {
-        $vis trait $trait_name {
-            fn $method(&self) -> $ref_ty;
-        }
-        impl PartialEq for dyn $trait_name + '_ {
-            fn eq(&self, other: &Self) -> bool { self.$method() == other.$method() }
-        }
-        impl Eq for dyn $trait_name + '_ {}
-        impl std::hash::Hash for dyn $trait_name + '_ {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.$method().hash(state); }
-        }
-        impl $trait_name for $ref_ty {
-            fn $method(&self) -> $ref_ty { *self }
-        }
-        impl PartialEq for $owned {
-            fn eq(&self, other: &Self) -> bool { self.$method() == other.$method() }
-        }
-        impl std::hash::Hash for $owned {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.$method().hash(state); }
-        }
-        impl<'a> std::borrow::Borrow<dyn $trait_name + 'a> for $borrow_for {
-            fn borrow(&self) -> &(dyn $trait_name + 'a) {
-                let $b = self;
-                $b_expr
-            }
-        }
-    };
-}
-
 /// Gamma ratios for brightening / darkening edges (GPUI's `get_gamma_ratios`, after Windows Terminal's
 /// `dwrite.cpp`): the gamma rounded to a tenth in 1.0..=2.2, normalized.
 pub(crate) fn gamma_ratios(gamma: f32) -> [f32; 4] {

@@ -3,17 +3,13 @@
 use crate::screens::kit::prelude::*;
 use folo_ui::Focusable;
 
-use super::{ClickBgExt, job_status, run_agent_summary};
+use super::{job_status, run_agent_summary};
 use crate::api::{LabelJob, time};
-use crate::app::{FoloApp, Route};
 use crate::label::{LabelJobFilter, filter_label_jobs};
-use crate::screens::kit::RowKeys;
 use crate::screens::{page_header, th};
-use crate::theme::theme;
-use crate::ui::*;
 
 impl FoloApp {
-    pub fn label_jobs_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn label_jobs_screen(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         self.ensure_label_jobs(cx);
         if std::mem::take(&mut self.label.list_stale) && self.label.jobs.ready().is_some() {
@@ -46,7 +42,7 @@ impl FoloApp {
                     .pri("label-new", "New labeling job", Some("icons/plus.svg"), |this, w, cx| {
                         this.open_new_label_job(w, cx)
                     })
-                    .into_any_element(),
+                    .any(),
             ]
         } else {
             Vec::new()
@@ -92,10 +88,9 @@ impl FoloApp {
                 },
             );
             let reset_btn = filters_active.then(|| {
-                ui.plain("label-filter-reset", "Reset", |this, _, cx| this.reset_label_list_filters(cx))
-                    .into_any_element()
+                ui.plain("label-filter-reset", "Reset", |this, _, cx| this.reset_label_list_filters(cx)).any()
             });
-            hwrap(8.).child(seg).child(div().flex_1()).child(search).children(reset_btn)
+            hwrap(8.).trio(seg, div().flex_1(), search).children(reset_btn)
         });
 
         let head = hstack(16.)
@@ -103,9 +98,11 @@ impl FoloApp {
             .h(px(36.))
             .rule_b(&t)
             .child(th(&t, "Job").grow_from(160.))
-            .child(right_cell(72., th(&t, "Images")))
-            .child(fixed_cell(156., th(&t, "Labeled")))
-            .child(fixed_cell(108., th(&t, "Status")))
+            .trio(
+                right_cell(72., th(&t, "Images")),
+                fixed_cell(156., th(&t, "Labeled")),
+                fixed_cell(108., th(&t, "Status")),
+            )
             .child_if(show_agent, || fixed_cell(164., th(&t, "Last agent")))
             .child_if(show_created, || right_cell(84., th(&t, "Created")));
 
@@ -116,7 +113,7 @@ impl FoloApp {
                 let cta = self
                     .kit(window, cx)
                     .pri("label-empty-new", "New labeling job", "icons/plus.svg", FoloApp::open_new_label_job)
-                    .into_any_element();
+                    .any();
                 empty_panel(
                     &t,
                     "icons/sparkles.svg",
@@ -145,7 +142,7 @@ impl FoloApp {
                             )
                             .child(reset),
                         )
-                        .into_any_element()
+                        .any()
                 } else {
                     let keys = RowKeys::new("label-row", shown.iter().map(|job| &job.id));
                     let rows: Vec<AnyElement> = (0..shown.len())
@@ -161,7 +158,7 @@ impl FoloApp {
                             let bar_color =
                                 if job.status.is_active() { t.accent_fill() } else { t.text_tertiary };
                             let row = hstack(16.)
-                                .id(SharedString::from(key.clone()))
+                                .id(key.clone())
                                 .px(px(16.))
                                 .h(px(44.))
                                 .rule_b(&t)
@@ -181,17 +178,17 @@ impl FoloApp {
                                         xs(t.text_tertiary, job.classes.join(", ")).ellipsis(),
                                     ),
                                 )
-                                .child(right_cell(72., sm_tnum(t.text_secondary, int(job.counts.images))))
-                                .child(
-                                    hstack(8.)
-                                        .w_fix(156.)
-                                        .child(sm_tnum(t.text_secondary, int(job.counts.labeled)).w(px(44.)))
-                                        .child(div().flex_1().child(progress(&t, ratio, bar_color, 4.))),
+                                .trio(
+                                    right_cell(72., sm_tnum(t.text_secondary, int(job.counts.images))),
+                                    hstack(8.).w_fix(156.).pair(
+                                        sm_tnum(t.text_secondary, int(job.counts.labeled)).w(px(44.)),
+                                        div().flex_1().child(progress(&t, ratio, bar_color, 4.)),
+                                    ),
+                                    hstack(6.).w_fix(108.).pair(
+                                        status_mark(st_kind, st_kind.hue(&t), format!("label-st-{}", job.id)),
+                                        badge(&t, st_label, st_tone),
+                                    ),
                                 )
-                                .child(hstack(6.).w_fix(108.).pair(
-                                    status_mark(st_kind, st_kind.hue(&t), format!("label-st-{}", job.id)),
-                                    badge(&t, st_label, st_tone),
-                                ))
                                 .when(show_agent, |d| {
                                     let agent_text: SharedString = job.run.as_ref().map_or_else(
                                         || "No run yet".into(),
@@ -220,7 +217,7 @@ impl FoloApp {
                             })
                         })
                         .collect();
-                    panel(&t).overflow_hidden().child(head).children(rows).into_any_element()
+                    panel(&t).overflow_hidden().child(head).children(rows).any()
                 }
             }
         };
@@ -228,7 +225,7 @@ impl FoloApp {
         self.page_frame(&t, header, body, cx)
     }
 
-    fn reset_label_list_filters(&mut self, cx: &mut Context<Self>) {
+    fn reset_label_list_filters(&mut self, cx: &mut Cx<'_>) {
         self.label.list_filter = LabelJobFilter::All;
         self.label_search.update(cx, |i, cx| i.set_text("", cx));
         cx.notify();

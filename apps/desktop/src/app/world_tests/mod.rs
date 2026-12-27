@@ -20,10 +20,11 @@ use crate::app::{FoloApp, Route};
 use crate::theme::Mode;
 use crate::world::WorldTab;
 
+crate::struct_defaults! {
 /// Configurable `Backend` wrapper over `MockBackend` for deterministic world tests.
-pub(super) struct WorldSpyBackend {
-    pub(super) inner: Arc<MockBackend>,
-    pub(super) amp_available: AtomicBool,
+pub(super) struct WorldSpyBackend => fn init(amp_available: bool) {
+    pub(super) inner: Arc<MockBackend> = crate::app::test_helpers::mock(),
+    pub(super) amp_available: AtomicBool = AtomicBool::new(amp_available),
     pub(super) created_runs: Mutex<Vec<WorldTrainConfig>>,
     pub(super) created_sessions: Mutex<Vec<String>>,
     pub(super) created_session_reqs: Mutex<Vec<CreateWorldSession>>,
@@ -47,35 +48,11 @@ pub(super) struct WorldSpyBackend {
     pub(super) models_poll_count: AtomicUsize,
     pub(super) metrics_poll_count: AtomicUsize,
 }
+}
 
 impl WorldSpyBackend {
     pub(super) fn new(amp_available: bool) -> Arc<Self> {
-        Arc::new(Self {
-            inner: crate::app::test_helpers::mock(),
-            amp_available: AtomicBool::new(amp_available),
-            created_runs: Default::default(),
-            created_sessions: Default::default(),
-            created_session_reqs: Default::default(),
-            deleted_sessions: Default::default(),
-            fail_next_create: Default::default(),
-            fail_next_frame: Default::default(),
-            fail_next_run_metrics: Default::default(),
-            fail_next_run_metrics_unreachable: Default::default(),
-            fail_next_runs: Default::default(),
-            episode_gate: Default::default(),
-            frame_requests: Default::default(),
-            fail_next_episode_frame: Default::default(),
-            create_gate: Default::default(),
-            rollout_gate: Default::default(),
-            metrics_gate: Default::default(),
-            runs_gate: Default::default(),
-            runs_override: Default::default(),
-            models_override: Default::default(),
-            metrics_override: Default::default(),
-            runs_poll_count: Default::default(),
-            models_poll_count: Default::default(),
-            metrics_poll_count: Default::default(),
-        })
+        Arc::new(Self::init(amp_available))
     }
 }
 

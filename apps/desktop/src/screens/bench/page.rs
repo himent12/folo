@@ -4,15 +4,12 @@ use crate::screens::kit::prelude::*;
 
 use super::format::{is_generated_bench, source_line};
 use crate::api::time;
-use crate::app::FoloApp;
 use crate::bench::BenchTab;
-use crate::controls::{Btn, Tab};
+use crate::controls::Tab;
 use crate::screens::detail_header;
-use crate::theme::{theme, ty};
-use crate::ui::*;
 
 impl FoloApp {
-    pub fn bench_view(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn bench_view(&mut self, id: &str, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         self.ensure_bench(id, cx);
         if self.bench_unsupported() {
@@ -56,9 +53,8 @@ impl FoloApp {
                     u.plain("bench-del-cancel", "Keep it", |this, w, cx| {
                         this.bench.confirm_delete = None;
                         this.focus_key("bench-del", w, cx);
-                        cx.notify();
                     })
-                    .into_any_element(),
+                    .any(),
                     u.opt(
                         "bench-del-confirm",
                         "Delete benchmark and entries",
@@ -67,7 +63,7 @@ impl FoloApp {
                         None,
                         |this, _, cx| this.confirm_bench_delete(cx),
                     )
-                    .into_any_element(),
+                    .any(),
                 ]
             } else {
                 let bid = b.id.clone();
@@ -80,10 +76,9 @@ impl FoloApp {
                         move |this, w, cx| {
                             this.bench.confirm_delete = Some((bid.clone(), None));
                             this.focus_key("bench-del-cancel", w, cx);
-                            cx.notify();
                         },
                     )
-                    .into_any_element(),
+                    .any(),
                 ]
             };
             let n_entries = entries.ready().map_or(b.entries as usize, |l| l.len());
@@ -327,16 +322,7 @@ mod tests {
             assert!(t.fh("bench-board-retry", cx).is_focused(w));
             w.focus_next();
             assert!(t.fh("bench-sort-score", cx).is_focused(w));
-            t.bench
-                .entries
-                .get(bid)
-                .and_then(|l| l.ready())
-                .unwrap()
-                .iter()
-                .find(|e| e.status == BenchEntryStatus::Done)
-                .unwrap()
-                .id
-                .clone()
+            t.bench_done_entry(bid)
         });
 
         h.notify_frame(|t, _| {

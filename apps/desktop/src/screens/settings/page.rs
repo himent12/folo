@@ -3,12 +3,8 @@
 use crate::screens::kit::prelude::*;
 
 use super::{col, dot, help_rich, panel_col, settings_row, text_box};
-use crate::app::{FoloApp, ServerMode};
-use crate::controls::Btn;
+use crate::app::ServerMode;
 use crate::screens::page_header;
-use crate::store::Load;
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
 
 pub(super) const COLUMN_MAX: f32 = 880.;
 
@@ -51,7 +47,7 @@ pub(crate) fn studio_url(
 
 impl FoloApp {
     /// Land on the Cloud section immediately. The matching instance may still be loading.
-    pub(crate) fn open_cloud_settings(&mut self, id: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_cloud_settings(&mut self, id: Option<String>, w: &mut Window, cx: &mut Cx<'_>) {
         self.navigate(crate::app::Route::Settings, w, cx);
         if self.route == crate::app::Route::Settings && self.cloud_on() {
             // Connection is always the first section, Cloud the second when enabled.
@@ -62,7 +58,7 @@ impl FoloApp {
         }
     }
 
-    pub fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn settings(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         // The run link is the non-destructive control in the matching row. Never
         // steal focus back if the user moved on while the ledger was loading.
@@ -83,8 +79,7 @@ impl FoloApp {
         let row = |title: &str, help: &str, control: AnyElement| {
             settings_row(&t, title, help_rich(&t, help), control)
         };
-        let url =
-            text_box(&t, self, self.server_url.clone(), true, 32., window, cx).w(px(232.)).into_any_element();
+        let url = text_box(&t, self, self.server_url.clone(), true, 32., window, cx).w(px(232.)).any();
         let fail_hint = self.store.health.error().and_then(|e| e.hint.clone());
         let status = match &self.store.health {
             Load::Ready(h) => hstack(8.).pair(
@@ -109,13 +104,10 @@ impl FoloApp {
                 }
             },
         );
-        let connect = ui
-            .sec("set-connect", "Connect", "icons/plug.svg", |this, _, cx| this.connect_server(cx))
-            .into_any_element();
-        let spawn = ui.switch("set-spawn", self.spawn_server, |this, _, cx| {
-            this.spawn_server = !this.spawn_server;
-            cx.notify();
-        });
+        let connect =
+            ui.sec("set-connect", "Connect", "icons/plug.svg", |this, _, cx| this.connect_server(cx)).any();
+        let spawn =
+            ui.switch("set-spawn", self.spawn_server, |this, _, _| this.spawn_server = !this.spawn_server);
         let studio_controls = if let Some(url) = studio_target {
             let open_url = url.clone();
             let open_btn =
@@ -131,7 +123,7 @@ impl FoloApp {
                     cx,
                 );
             });
-            hstack(8.).pair(open_btn, copy_btn).into_any_element()
+            hstack(8.).pair(open_btn, copy_btn).any()
         } else {
             let reason = if self.server_mode == ServerMode::Mock {
                 "Connect to folo serve to open FOLO Studio"
@@ -143,15 +135,15 @@ impl FoloApp {
                 "FOLO Studio links are disabled when the server URL contains embedded credentials"
             };
             ui.dis("set-studio-open", "Open in browser", Btn::Secondary, "icons/external-link.svg", reason)
-                .into_any_element()
+                .any()
         };
         let connection = panel_col(&t)
             .child(panel_header(&t, "Connection").child(status))
             .child_some(fail_hint, |h| {
                 div().pad_xy(16., 8.).rule_b(&t).child(sm(t.text_tertiary, h))
             })
-            .child(row("Data source", "Built-in demo data runs inside the app; `folo serve` is the FOLO engine over HTTP.", mode_seg.into_any_element()))
-            .child(row(
+            .child(row("Data source", "Built-in demo data runs inside the app; `folo serve` is the FOLO engine over HTTP.", mode_seg.any()))
+            .trio(row(
                 "Server address",
                 if self.server_mode == ServerMode::Mock {
                     "Address of `folo serve`. Connect switches the data source to it."
@@ -166,14 +158,12 @@ impl FoloApp {
                         }
                     }))
                     .pair(url, connect)
-                    .into_any_element(),
-            ))
-            .child(row(
+                    .any(),
+            ), row(
                 "Start a local server automatically",
                 "When no server is running at the address above, launch `folo serve` on a free port and stop it on exit.",
-                spawn.into_any_element(),
-            ))
-            .child(row("FOLO Studio", "Web UI served by `folo serve` for browser access.", studio_controls));
+                spawn.any(),
+            ), row("FOLO Studio", "Web UI served by `folo serve` for browser access.", studio_controls));
 
         let appearance = self.appearance_panel(window, cx);
         let actions: [(&str, &[&str]); 10] = [
@@ -207,7 +197,7 @@ impl FoloApp {
                 .pair(key_col("Actions", &actions), key_col("Go to", &GO_TO_KEYS)),
         );
         let about = panel(&t).child(
-            hstack(14.).p(px(16.)).pair(
+            hstack(14.).pad(16.).pair(
                 crate::app::logo(&t, 28.),
                 vstack(2.).pair(
                     text(ty::BASE, t.text_primary)
@@ -219,7 +209,7 @@ impl FoloApp {
         );
         // Each section is one direct scroll child, including its optional subpanels. Use the
         // layout engine's measured positions even when data, themes or the window change size.
-        let mut sections = vec![("Connection", "set-server", connection.into_any_element())];
+        let mut sections = vec![("Connection", "set-server", connection.any())];
         if self.cloud_on() {
             let cloud =
                 vstack(16.).child(self.cloud_panel(window, cx)).children(self.instances_panel(window, cx));
@@ -228,14 +218,14 @@ impl FoloApp {
             } else {
                 "cloud-connect-disabled"
             };
-            sections.push(("Cloud", target, cloud.into_any_element()));
+            sections.push(("Cloud", target, cloud.any()));
         }
         sections.push(("Diagnostics", "set-check-system", self.diagnostics_panel(window, cx)));
         if self.store.features.iter().any(|f| f == "throughput") {
             sections.push(("Throughput", "tp-reload", self.throughput_panel(window, cx)));
         }
-        sections.push(("Appearance", "set-theme", appearance.into_any_element()));
-        sections.push(("Shortcuts", "set-jump-Shortcuts", vstack(16.).pair(keys, about).into_any_element()));
+        sections.push(("Appearance", "set-theme", appearance.any()));
+        sections.push(("Shortcuts", "set-jump-Shortcuts", vstack(16.).pair(keys, about).any()));
 
         let mut links = hstack(4.).child(sm(t.text_tertiary, "Jump to").mr(px(4.)));
         let mut scroll =
@@ -272,14 +262,12 @@ impl FoloApp {
             }
             let key = format!("set-jump-{name}");
             let link = hstack(4.)
-                .id(SharedString::from(key.clone()))
+                .id(key.clone())
                 .accessible(name, folo_ui::AccessibleRole::Button)
                 .h(px(28.))
                 .px(px(8.))
-                .rounded(px(radius::SM))
-                .cursor_pointer()
-                .hover(|s| s.bg(t.bg_hover))
-                .active(|s| s.bg(t.bg_active))
+                .rad(radius::SM)
+                .click_bg(&t)
                 .child(sm(t.text_primary, name).med());
             links = links.child(self.kit(window, cx).bind_sm(link, &key, move |this, w, cx| {
                 this.close_menus();
@@ -287,7 +275,6 @@ impl FoloApp {
                 this.store.reveal_diagnostics = name == "Diagnostics";
                 this.page_scroll.scroll_to_top_of_item(i);
                 this.focus_key(target, w, cx);
-                cx.notify();
             }));
             scroll = scroll.child(
                 div()
@@ -298,12 +285,8 @@ impl FoloApp {
                     .child(div().w_full().max_w(px(COLUMN_MAX)).mx_auto().child(content)),
             );
         }
-        let header = page_header(
-            &t,
-            "Settings",
-            "Preferences are stored on this computer.",
-            vec![links.into_any_element()],
-        );
+        let header =
+            page_header(&t, "Settings", "Preferences are stored on this computer.", vec![links.any()]);
         col()
             .size_full()
             .pair(
@@ -319,7 +302,7 @@ impl FoloApp {
                     .child(scroll.child(div().flex_none().h(px(32.))))
                     .children(self.scroll_chrome(self.page_scroll.clone(), t.bg_app, 0., 0., cx)),
             )
-            .into_any_element()
+            .any()
     }
 }
 
@@ -356,9 +339,7 @@ mod tests {
         assert!(h.is_focused("set-server"));
         assert_eq!(h.read(|t| t.page_scroll.offset().y), px(0.));
 
-        h.mutate_settle(|this| {
-            this.store.features.clear();
-        });
+        h.mutate_settle(|this| this.store.features.clear());
         assert!(!h.is_mounted("set-jump-Cloud") && !h.is_mounted("set-jump-Throughput"));
         h.activate_settle("set-jump-Appearance");
         assert!(h.is_focused("set-theme"));

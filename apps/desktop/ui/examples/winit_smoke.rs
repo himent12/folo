@@ -137,15 +137,9 @@ mod smoke {
                 appears_transparent: true,
                 traffic_light_position: None,
             }),
-            kind: WindowKind::Normal,
-            is_movable: true,
-            is_resizable: true,
-            is_minimizable: true,
-            focus: true,
-            show: true,
-            display_id: None,
             window_min_size: Some(size(px(400.), px(300.))),
             app_id: Some("folo-ui-smoke".into()),
+            ..Default::default()
         };
         let opened = Instant::now();
         let window = match platform.open_window(params) {

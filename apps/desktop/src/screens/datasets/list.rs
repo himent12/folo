@@ -7,33 +7,14 @@ use folo_ui::Focusable;
 
 use super::{path_contains_ci, row};
 use crate::api::{Dataset, DatasetFormat, Label, SplitsExt};
-use crate::app::FoloApp;
 use crate::screens::page_header;
 use crate::theme::{size as tsize, theme};
-use crate::ui::*;
 
-/// How the Datasets index is ordered.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum DatasetSort {
-    #[default]
-    Name,
-    Images,
-    Boxes,
-    Classes,
+crate::screens::kit::cli_enum! {
+    /// How the Datasets index is ordered.
+    pub enum DatasetSort { #[default] Name => "Name", Images => "Images", Boxes => "Boxes", Classes => "Classes" }
 }
-
 impl DatasetSort {
-    pub const ALL: [Self; 4] = [Self::Name, Self::Images, Self::Boxes, Self::Classes];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Name => "Name",
-            Self::Images => "Images",
-            Self::Boxes => "Boxes",
-            Self::Classes => "Classes",
-        }
-    }
-
     /// Natural initial direction when picking a sort column: A–Z for Name, largest-first for counts.
     pub fn default_desc(self) -> bool {
         !matches!(self, Self::Name)
@@ -99,7 +80,7 @@ impl FoloApp {
         format!("{} · {}", plural(l.len(), "dataset"), counted(images, "image", "images"))
     }
 
-    pub fn datasets(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn datasets(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let list = self.store.datasets.ready().cloned();
         let subtitle = match &list {
@@ -113,11 +94,11 @@ impl FoloApp {
                 ui.sec("ds-synth", "Generate synthetic", Some("icons/zap.svg"), |this, w, cx| {
                     this.open_synth(w, cx)
                 })
-                .into_any_element(),
+                .any(),
                 ui.pri("ds-add", "Add dataset", Some("icons/folder-open.svg"), |this, w, cx| {
                     this.add_dataset_folder(w, cx)
                 })
-                .into_any_element(),
+                .any(),
             ]
         };
         let header = page_header(&t, "Datasets", subtitle, actions);
@@ -128,7 +109,7 @@ impl FoloApp {
         let body = match list {
             None => row(16.)
                 .children((0..3).map(|i| div().flex_1().h(px(200.)).child(skeleton(&t, format!("dsc{i}")))))
-                .into_any_element(),
+                .any(),
             Some(l) if l.is_empty() => empty_panel(
                 &t,
                 "icons/images.svg",
@@ -164,11 +145,10 @@ impl FoloApp {
                     let desc = self.ds_sort_desc;
                     let mut ui = self.kit(window, cx);
                     (
-                        ui.seg("ds-format-filter", &label_refs, sel, move |this, i, cx| {
-                            this.ds_format_filter = formats[i].0;
-                            cx.notify();
+                        ui.seg("ds-format-filter", &label_refs, sel, move |this, i, _| {
+                            this.ds_format_filter = formats[i].0
                         }),
-                        ui.seg("ds-sort", &sort_labels, sort_sel, |this, i, cx| {
+                        ui.seg("ds-sort", &sort_labels, sort_sel, |this, i, _| {
                             let picked = DatasetSort::ALL[i];
                             if this.ds_sort == picked {
                                 this.ds_sort_desc = !this.ds_sort_desc;
@@ -176,7 +156,6 @@ impl FoloApp {
                                 this.ds_sort = picked;
                                 this.ds_sort_desc = picked.default_desc();
                             }
-                            cx.notify();
                         }),
                         ui.ico(
                             "ds-sort-dir",
@@ -186,19 +165,15 @@ impl FoloApp {
                             } else {
                                 "Ascending · click for descending"
                             },
-                            |this, _, cx| {
-                                this.ds_sort_desc = !this.ds_sort_desc;
-                                cx.notify();
-                            },
+                            |this, _, _| this.ds_sort_desc = !this.ds_sort_desc,
                         ),
                     )
                 };
-                let mut toolbar = div()
-                    .min_h(px(tsize::CONTROL_LG))
-                    .wrap_gaps(12., 8.)
-                    .child(seg)
-                    .child(hstack(4.).flex_none().pair(sort_seg, sort_dir))
-                    .child(div().flex_1());
+                let mut toolbar = div().min_h(px(tsize::CONTROL_LG)).wrap_gaps(12., 8.).trio(
+                    seg,
+                    hstack(4.).flex_none().pair(sort_seg, sort_dir),
+                    div().flex_1(),
+                );
                 if is_filtered {
                     toolbar = toolbar.child(
                         sm_tnum(
@@ -217,9 +192,8 @@ impl FoloApp {
                             this.ds_format_filter = None;
                             this.ds_search.update(cx, |i, cx| i.set_text("", cx));
                             w.focus(&this.ds_search.read(cx).focus_handle(cx));
-                            cx.notify();
                         })
-                        .into_any_element();
+                        .any();
                     empty_panel(
                         &t,
                         "icons/list-filter.svg",
@@ -233,17 +207,14 @@ impl FoloApp {
                     let slot = || div().flex_grow().flex_basis(px(0.)).min_w_0();
                     let mut rows = Vec::new();
                     while it.peek().is_some() {
-                        let mut r: Vec<AnyElement> = it
-                            .by_ref()
-                            .take(per_row)
-                            .map(|c| slot().flex().child(c).into_any_element())
-                            .collect();
-                        r.resize_with(per_row, || slot().into_any_element());
+                        let mut r: Vec<AnyElement> =
+                            it.by_ref().take(per_row).map(|c| slot().flex().child(c).any()).collect();
+                        r.resize_with(per_row, || slot().any());
                         rows.push(row(16.).children(r));
                     }
-                    vstack(16.).children(rows).into_any_element()
+                    vstack(16.).children(rows).any()
                 };
-                vstack(16.).pair(toolbar, content).into_any_element()
+                vstack(16.).pair(toolbar, content).any()
             }
         };
         self.page_frame(&t, header, body, cx)

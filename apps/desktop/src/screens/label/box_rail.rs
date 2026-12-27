@@ -5,10 +5,6 @@ use folo_ui::AccessibleRole;
 
 use super::{cls_name, col, sync_disabled_focus};
 use crate::api::{BBox, LabelImage, LabelImageStatus, LabelJob};
-use crate::app::FoloApp;
-use crate::controls::Btn;
-use crate::theme::{Theme, radius};
-use crate::ui::*;
 
 impl FoloApp {
     #[allow(clippy::too_many_arguments)]
@@ -22,8 +18,8 @@ impl FoloApp {
         sel_box: Option<usize>,
         disabled: bool,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let (jid, img_id) = (job.id.clone(), active.id.clone());
         let confirming_img = self.label.confirm_delete_image.as_ref() == Some(&(jid.clone(), img_id.clone()));
         let add_off = self.label_add_box_blocked(&jid, active);
@@ -78,12 +74,12 @@ impl FoloApp {
                     .px(px(8.))
                     .h(px(30.))
                     .flex_none()
-                    .rounded(px(radius::SM))
+                    .rad(radius::SM)
                     .cursor_pointer()
                     .when(is_sel, |d| d.bg(t.bg_active))
                     .when(!is_sel, |d| d.hover(|s| s.bg(t.bg_hover)))
-                    .child(div().size(px(8.)).rounded(px(2.)).flex_none().bg(t.class(b.class)))
-                    .child(
+                    .trio(
+                        div().size(px(8.)).rad(2.).flex_none().bg(t.class(b.class)),
                         sm(
                             if is_sel { t.text_primary } else { t.text_secondary },
                             cls_name(&job.classes, b.class),
@@ -91,8 +87,8 @@ impl FoloApp {
                         .font_weight(if is_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                         .grow()
                         .ellipsis(),
-                    )
-                    .child(xs_tnum(t.text_tertiary, coords));
+                        xs_tnum(t.text_tertiary, coords),
+                    );
                 let (img_for_row, rev_for_row) = (img_id.clone(), draft_rev.to_string());
                 ui.bind_any(row, &format!("label-box-{i}"), radius::SM, move |this, w, cx| {
                     this.toggle_label_box(img_for_row.clone(), i, rev_for_row.clone());
@@ -101,7 +97,6 @@ impl FoloApp {
                         this.label.editor.tool = crate::label::EditTool::Select;
                         this.focus_key_and_reveal("label-stage", w, cx);
                     }
-                    cx.notify();
                 })
             })
             .collect();
@@ -119,7 +114,7 @@ impl FoloApp {
                     let key = format!("label-recls-{ci}");
                     let on = ci == active_cls;
                     let row = hstack(8.)
-                        .id(SharedString::from(key.clone()))
+                        .id(key.clone())
                         .when(accessible, |d| {
                             let value = if on { "selected" } else { "not selected" };
                             d.accessible(
@@ -129,13 +124,15 @@ impl FoloApp {
                         })
                         .h(px(28.))
                         .px(px(8.))
-                        .rounded(px(radius::SM))
+                        .rad(radius::SM)
                         .cursor_pointer()
                         .when(on, |d| d.bg(t.bg_selected))
                         .hover(|s| s.bg(t.bg_hover))
                         .active(|s| s.bg(t.bg_active))
-                        .child(class_swatch(t, ci as u32, 8.))
-                        .child(sm(t.text_primary, name.clone()).grow().ellipsis())
+                        .pair(
+                            class_swatch(t, ci as u32, 8.),
+                            sm(t.text_primary, name.clone()).grow().ellipsis(),
+                        )
                         .child_if(on, || icon("icons/check.svg", 14., t.text_primary))
                         .child(kbd(t, (ci + 1).to_string()))
                         .tooltip(super::tip0(name.clone()));
@@ -143,7 +140,7 @@ impl FoloApp {
                         this.set_label_draw_class(&j, &i, ci as u32, cx)
                     })
                 });
-                return vstack(4.).flex_none().p(px(8.)).rule_t(t).child(overline(t, heading)).children(rows);
+                return vstack(4.).flex_none().pad(8.).rule_t(t).child(overline(t, heading)).children(rows);
             }
             let active_key_badge = (active_cls < 9).then(|| kbd(t, format!("{}", active_cls + 1)));
             let options = job
@@ -170,11 +167,11 @@ impl FoloApp {
             if short {
                 return hstack(8.)
                     .flex_none()
-                    .p(px(8.))
+                    .pad(8.)
                     .rule_t(t)
                     .pair(overline(t, heading).flex_none(), flex_cell(picker_body));
             }
-            vstack(6.).flex_none().p(px(8.)).rule_t(t).pair(
+            vstack(6.).flex_none().pad(8.).rule_t(t).pair(
                 hstack(6.).justify_between().child(overline(t, heading)).children(active_key_badge),
                 picker_body,
             )
@@ -184,23 +181,21 @@ impl FoloApp {
             .size_full()
             .surface_box(t.bg_raised, t.line_subtle, radius::MD)
             .overflow_hidden()
-            .child(
+            .pair(
                 div().px(px(10.)).h(px(40.)).flex_none().row().justify_between().rule_b(t).pair(
                     hstack(6.)
                         .pair(overline(t, "Boxes"), xs_tnum(t.text_tertiary, draft_boxes.len().to_string())),
                     add_box,
                 ),
-            )
-            .child(
                 vstack(2.)
                     .id("label-boxes-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.label.boxes_scroll)
-                    .p(px(6.))
+                    .pad(6.)
                     .child_if(rows.is_empty(), || {
-                        div().p(px(12.)).child(
+                        div().pad(12.).child(
                             xs(
                                 t.text_tertiary,
                                 if active.status == LabelImageStatus::Labeled {
@@ -215,7 +210,7 @@ impl FoloApp {
                     .children(rows),
             )
             .children(class_picker)
-            .child(div().flex_none().p(px(6.)).rule_t(t).flex().justify_end().child(remove_img_btn))
-            .into_any_element()
+            .child(div().flex_none().pad(6.).rule_t(t).flex().justify_end().child(remove_img_btn))
+            .any()
     }
 }

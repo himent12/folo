@@ -22,57 +22,36 @@ use crate::screens::kit::prelude::*;
 use folo_ui::{Entity, ScrollHandle};
 
 use crate::api::{ApiError, Bench, BenchAxis, BenchEntry, BenchEntryImage, BenchReadiness};
-use crate::app::{FoloApp, Route};
-use crate::controls::Btn;
 use crate::input::TextInput;
 use crate::screens::kit::{self, AppFn, S, ScreenUi as BenchUi, Str};
 use crate::screens::page_header;
-use crate::theme::{Theme, ty};
-use crate::ui::*;
 use crate::viz::DrawBox;
 use error_analysis::ImageErrorStats;
 
 pub use error_analysis::{EntryImageFilter, EntryImageOrder, entry_image_matches_filter};
 pub(crate) use error_analysis::{analyze_boxes, box_iou};
-pub(super) use kit::{cmp_opt, cmp_opt_f32, col, hrow, hstack, panel_sub, sm, table_head, vstack};
+pub(super) use kit::{cmp_opt, cmp_opt_f32, col, hstack, panel_sub, sm, vstack};
 
 type BenchAct = fn(&mut crate::bench::BenchState) -> &mut bool;
 
-pub(super) fn grow() -> Div {
-    div().grow()
-}
-pub(super) fn pad(x: f32, y: f32) -> Div {
-    div().pad_xy(x, y)
-}
-pub(super) fn id_div(k: impl Str) -> S {
-    div().id(k.into())
-}
-pub(super) fn wrap_gap(g: f32) -> Div {
-    div().flex().flex_wrap().gap(px(g))
-}
-pub(super) fn vpad(g: f32, x: f32, y: f32) -> Div {
-    vstack(g).pad_xy(x, y)
-}
-pub(super) fn form_body() -> Div {
-    vstack(14.).p(px(16.))
-}
-pub(super) fn form_row() -> Div {
-    wrap_gap(16.).items_start()
-}
-pub(super) fn field(t: &Theme, l: &str, ctl: impl IntoElement) -> Div {
-    vstack(6.).pair(caption(t, l), ctl)
-}
-pub(super) fn panel_card_sub(t: &Theme, min_w: f32, title: &str, sub: impl Str) -> Div {
-    panel_sub(t, title, sub).grow_from(min_w)
+crate::impl_fns! {
+    pub(super) fn grow() -> Div => div().grow();
+    pub(super) fn pad(x: f32, y: f32) -> Div => div().pad_xy(x, y);
+    pub(super) fn id_div(k: impl Str) -> S => div().id(k.into());
+    pub(super) fn wrap_gap(g: f32) -> Div => div().flex().flex_wrap().gap(px(g));
+    pub(super) fn vpad(g: f32, x: f32, y: f32) -> Div => vstack(g).pad_xy(x, y);
+    pub(super) fn form_body() -> Div => vstack(14.).pad(16.);
+    pub(super) fn form_row() -> Div => wrap_gap(16.).items_start();
+    pub(super) fn field(t: &Theme, l: &str, ctl: impl IntoElement) -> Div => vstack(6.).pair(caption(t, l), ctl);
+    pub(super) fn panel_card_sub(t: &Theme, min_w: f32, title: &str, sub: impl Str) -> Div => panel_sub(t, title, sub).grow_from(min_w);
 }
 pub(super) fn with_form_error(d: Div, t: &Theme, err: Option<ApiError>, wrap: bool) -> Div {
     d.when_some(err, |d, e| {
-        d.child(
-            hstack(6.)
-                .child(icon("icons/circle-alert.svg", 14., t.danger_text))
-                .child(sm(t.danger_text, e.message).when(wrap, |x| x.whitespace_normal())),
-        )
-        .child_some(e.hint, |h| sm(t.text_tertiary, h).when(wrap, |x| x.whitespace_normal()))
+        d.child(hstack(6.).pair(
+            icon("icons/circle-alert.svg", 14., t.danger_text),
+            sm(t.danger_text, e.message).when(wrap, |x| x.wrap()),
+        ))
+        .child_some(e.hint, |h| sm(t.text_tertiary, h).when(wrap, |x| x.wrap()))
     })
 }
 pub(super) fn when_reveal(d: Div, should: bool, scroll: ScrollHandle) -> Div {
@@ -130,34 +109,31 @@ pub(super) fn entry_draw_boxes(
 
 impl BenchUi<'_, '_, '_, '_> {
     pub(super) fn flag_chip(&mut self, k: &str, l: impl Str, on: bool, tip: &'static str, f: BenchAct) -> S {
-        self.chip_tip(k, l, on, tip, move |this, _, cx| {
+        self.chip_tip(k, l, on, tip, move |this, _, _| {
             let v = f(&mut this.bench);
             *v = !*v;
-            cx.notify();
         })
     }
     pub(super) fn retry_empty(&mut self, t: &Theme, k: &str, title: &str, msg: &str, f: impl AppFn) -> Div {
         let retry = self.retry(k, f);
         toned_empty_state(t, "icons/circle-alert.svg", title, msg, Tone::Danger).child(retry)
     }
-    pub(super) fn del_confirm(&mut self, k: &str) -> AnyElement {
+    pub(super) fn del_confirm(&mut self, k: &str) -> El {
         let del_key = format!("{k}-del");
         let keep = self.plain(&format!("{k}-keep"), "Keep", move |this, w, cx| {
             this.bench.confirm_delete = None;
             this.focus_key(&del_key, w, cx);
-            cx.notify();
         });
         let del = self.opt(&format!("{k}-del-ok"), "Delete", Btn::DangerCommit, None, None, |this, _, cx| {
             this.confirm_bench_delete(cx)
         });
-        div().flex_gap(4.).pair(keep, del).into_any_element()
+        div().flex_gap(4.).pair(keep, del).any()
     }
     pub(super) fn del_icon(&mut self, k: &str, tip: &'static str, bid: String, item: String) -> S {
         let keep_key = format!("{k}-keep");
         self.ico(&format!("{k}-del"), "icons/trash-2.svg", tip, move |this, w, cx| {
             this.bench.confirm_delete = Some((bid.clone(), Some(item.clone())));
             this.focus_key(&keep_key, w, cx);
-            cx.notify();
         })
     }
     pub(super) fn board_btn(&mut self, k: &str, l: &'static str, bid: String) -> S {
@@ -183,28 +159,11 @@ impl BenchUi<'_, '_, '_, '_> {
 }
 
 impl FoloApp {
-    pub(super) fn bench_ready(&self, id: &str) -> Option<&Bench> {
-        self.bench.list.ready().and_then(|l| l.iter().find(|b| b.id == id))
-    }
-    pub(super) fn is_confirming(&self, bid: &str, item: Option<&str>) -> bool {
-        self.bench.confirm_delete.as_ref().is_some_and(|(x, i)| x == bid && i.as_deref() == item)
-    }
-    pub(super) fn retry_anchor(&self, k: &str, err_shown: bool, cx: &mut Context<Self>) -> Option<Div> {
-        kit::passing_anchor(self, k, err_shown, cx)
-    }
-    pub(super) fn bench_unsupported_page(
-        &self,
-        t: &Theme,
-        title: &'static str,
-        w: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.page_frame(
-            t,
-            page_header(t, title, "Not available on this server", vec![]),
-            self.bench_unsupported_panel(t, w, cx),
-            cx,
-        )
+    crate::impl_fns! {
+        pub(super) fn bench_ready(&self, id: &str) -> Option<&Bench> => self.bench.list.ready().and_then(|l| l.iter().find(|b| b.id == id));
+        pub(super) fn is_confirming(&self, bid: &str, item: Option<&str>) -> bool => self.bench.confirm_delete.as_ref().is_some_and(|(x, i)| x == bid && i.as_deref() == item);
+        pub(super) fn retry_anchor(&self, k: &str, err_shown: bool, cx: &mut Cx<'_>) -> Option<Div> => kit::passing_anchor(self, k, err_shown, cx);
+        pub(super) fn bench_unsupported_page(&self, t: &Theme, title: &'static str, w: &Window, cx: &mut Cx<'_>) -> El => self.page_frame(t, page_header(t, title, "Not available on this server", vec![]), self.bench_unsupported_panel(t, w, cx), cx);
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bench_missing_page(
@@ -216,8 +175,8 @@ impl FoloApp {
         not_found: &str,
         entries_for: Option<&str>,
         w: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let err = entries_for
             .and_then(|id| self.bench.entries.get(id).and_then(|l| l.error()))
             .or_else(|| self.bench.list.error())

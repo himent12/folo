@@ -7,10 +7,7 @@
 
 use super::fx_hash::FxHashMap;
 use super::types::{AsFontKeyRef, FontKeyRef};
-use crate::{
-    Bounds, DevicePixels, Font, FontId, FontMetrics, GlyphBlend, GlyphId, LineWrapper, Pixels,
-    PlatformTextSystem, RenderGlyphParams, Size, font, px,
-};
+use crate::*;
 use anyhow::{Context as _, Result, anyhow};
 use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;

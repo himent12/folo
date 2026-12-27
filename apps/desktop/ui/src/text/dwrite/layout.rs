@@ -4,15 +4,12 @@
 //! (`CreateGlyphRunAnalysis`, `DWRITE_TEXTURE_ALIASED_1x1`, and COLR colour layer composition).
 
 use super::{DirectWriteState, apply_contrast_and_gamma_correction, get_font_identifier_and_font_struct};
-use crate::{
-    Bounds, DevicePixels, FontRun, GlyphBlend, GlyphId, LineLayout, Pixels, RenderGlyphParams,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph, ShapedRun, Size, point, px, size,
-};
+use crate::*;
+use ::windows::Win32::Foundation::{E_NOTIMPL, RECT};
+use ::windows::Win32::Graphics::DirectWrite::*;
+use ::windows::core::{BOOL, HSTRING, IUnknown, Interface, Ref, implement};
 use anyhow::{Context as _, Result, bail};
 use std::ffi::c_void;
-use windows::Win32::Foundation::{E_NOTIMPL, RECT};
-use windows::Win32::Graphics::DirectWrite::*;
-use windows::core::{BOOL, HSTRING, IUnknown, Interface, Ref, implement};
 
 pub(super) fn text_renderer(locale: &str) -> IDWriteTextRenderer {
     TextRenderer { locale: locale.to_owned() }.into()
@@ -334,19 +331,19 @@ struct RendererContext<'t, 'a, 'b> {
 
 #[allow(non_snake_case)]
 impl IDWritePixelSnapping_Impl for TextRenderer_Impl {
-    fn IsPixelSnappingDisabled(&self, _: *const c_void) -> windows::core::Result<BOOL> {
+    fn IsPixelSnappingDisabled(&self, _: *const c_void) -> ::windows::core::Result<BOOL> {
         Ok(BOOL(0))
     }
     fn GetCurrentTransform(
         &self,
         _: *const c_void,
         transform: *mut DWRITE_MATRIX,
-    ) -> windows::core::Result<()> {
+    ) -> ::windows::core::Result<()> {
         // SAFETY: DirectWrite passes a valid out pointer.
         unsafe { *transform = scale_transform(1.0) };
         Ok(())
     }
-    fn GetPixelsPerDip(&self, _: *const c_void) -> windows::core::Result<f32> {
+    fn GetPixelsPerDip(&self, _: *const c_void) -> ::windows::core::Result<f32> {
         Ok(1.0)
     }
 }
@@ -362,7 +359,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         glyphrun: *const DWRITE_GLYPH_RUN,
         glyphrundescription: *const DWRITE_GLYPH_RUN_DESCRIPTION,
         _: Ref<IUnknown>,
-    ) -> windows::core::Result<()> {
+    ) -> ::windows::core::Result<()> {
         if glyphrun.is_null() || glyphrundescription.is_null() || clientdrawingcontext.is_null() {
             return Ok(());
         }
@@ -443,7 +440,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         _: f32,
         _: *const DWRITE_UNDERLINE,
         _: Ref<IUnknown>,
-    ) -> windows::core::Result<()> {
+    ) -> ::windows::core::Result<()> {
         Err(E_NOTIMPL.into())
     }
     fn DrawStrikethrough(
@@ -453,7 +450,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         _: f32,
         _: *const DWRITE_STRIKETHROUGH,
         _: Ref<IUnknown>,
-    ) -> windows::core::Result<()> {
+    ) -> ::windows::core::Result<()> {
         Err(E_NOTIMPL.into())
     }
     fn DrawInlineObject(
@@ -465,7 +462,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         _: BOOL,
         _: BOOL,
         _: Ref<IUnknown>,
-    ) -> windows::core::Result<()> {
+    ) -> ::windows::core::Result<()> {
         Err(E_NOTIMPL.into())
     }
 }

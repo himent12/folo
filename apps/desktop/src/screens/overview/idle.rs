@@ -4,37 +4,33 @@ use crate::screens::kit::prelude::*;
 
 use super::page::{hero_height, two_columns};
 use super::{gpu_meter_data, mem_meter_data};
-use crate::app::FoloApp;
-use crate::theme::theme;
-use crate::ui::*;
 
 impl FoloApp {
-    pub(super) fn idle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn idle_panel(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         if self.store.runs.is_loading() {
             let hero_h = hero_height(window);
             let pad_y = if hero_h < 140. { 12. } else { 16. };
-            let chart = vstack(4.)
-                .child(div().h(px(20.)).w(px(120.)).child(skeleton(&t, "hero-chart-title")))
-                .child(div().mt(px(2.)).h(px(18.)).w(px(220.)).child(skeleton(&t, "hero-chart-legend")))
-                .child(div().h(px(hero_h + 10.)).child(skeleton(&t, "hero-chart")));
+            let chart = vstack(4.).trio(
+                div().h(px(20.)).w(px(120.)).child(skeleton(&t, "hero-chart-title")),
+                div().mt(px(2.)).h(px(18.)).w(px(220.)).child(skeleton(&t, "hero-chart-legend")),
+                div().h(px(hero_h + 10.)).child(skeleton(&t, "hero-chart")),
+            );
             let sk = |k: String| skeleton(&t, k);
             let body = if two_columns(window) {
-                div()
-                    .flex()
-                    .child(div().w_fix(self.side_w(window) - 1.).grid().grid_cols(2).children((0..4).map(
-                        |c| {
-                            div()
-                                .min_w_0()
-                                .h(px(72. + 2. * pad_y))
-                                .pad_xy(16., pad_y)
-                                .when(c % 2 == 1, |d| d.border_l_1())
-                                .when(c >= 2, |d| d.border_t_1())
-                                .border_color(t.line_subtle)
-                                .child(sk(format!("hero-kpi-{c}")))
-                        },
-                    )))
-                    .child(chart.grow().pad_xy(16., pad_y).rule_l(&t))
+                div().flex().pair(
+                    div().w_fix(self.side_w(window) - 1.).grid().grid_cols(2).children((0..4).map(|c| {
+                        div()
+                            .min_w_0()
+                            .h(px(72. + 2. * pad_y))
+                            .pad_xy(16., pad_y)
+                            .when(c % 2 == 1, |d| d.border_l_1())
+                            .when(c >= 2, |d| d.border_t_1())
+                            .border_color(t.line_subtle)
+                            .child(sk(format!("hero-kpi-{c}")))
+                    })),
+                    chart.grow().pad_xy(16., pad_y).rule_l(&t),
+                )
             } else {
                 vstack(if hero_h < 140. { 8. } else { 16. }).pad_xy(16., pad_y).pair(
                     div().grid().grid_cols(4).children((0..4).map(|c| {
@@ -57,12 +53,14 @@ impl FoloApp {
                         .px(px(16.))
                         .child(div().w(px(260.)).h(px(18.)).child(skeleton(&t, "hero-title"))),
                 )
-                .child(div().h(px(3.)).bg(t.bg_active))
-                .child(body)
-                .child(hstack(24.).h(px(40.)).px(px(16.)).rule_t(&t).children(
-                    (0..3).map(|i| div().w(px(150.)).h(px(10.)).child(sk(format!("hero-meter-{i}")))),
-                ))
-                .into_any_element();
+                .trio(
+                    div().h(px(3.)).bg(t.bg_active),
+                    body,
+                    hstack(24.).h(px(40.)).px(px(16.)).rule_t(&t).children(
+                        (0..3).map(|i| div().w(px(150.)).h(px(10.)).child(sk(format!("hero-meter-{i}")))),
+                    ),
+                )
+                .any();
         }
         let has_ds = self.store.datasets.ready().is_some_and(|d| !d.is_empty());
         let ds_failed = self.store.datasets.error().is_some();
@@ -96,14 +94,14 @@ impl FoloApp {
                 )
                 .children(action),
             )
-            .into_any_element()
+            .any()
     }
 
-    pub(super) fn system_strip(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn system_strip(&mut self, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let Some(s) = self.store.system.ready().cloned() else {
             let Some(e) = self.store.system.error() else {
-                return panel(&t).h(px(48.)).child(skeleton(&t, "sys-strip")).into_any_element();
+                return panel(&t).h(px(48.)).child(skeleton(&t, "sys-strip")).any();
             };
             let what = if e.code == "server_unreachable" {
                 "Server unreachable: no live CPU, memory or GPU figures"
@@ -116,18 +114,18 @@ impl FoloApp {
                 .row()
                 .gap(px(8.))
                 .pair(icon("icons/circle-alert.svg", 14., t.text_tertiary), sm(t.text_secondary, what))
-                .into_any_element();
+                .any();
         };
         if self.store.health.error().is_some() {
-            return sm(t.text_tertiary, "Hardware readings unavailable while disconnected")
-                .into_any_element();
+            return sm(t.text_tertiary, "Hardware readings unavailable while disconnected").any();
         }
         let cell_base = || hstack(10.).grow().px(px(16.));
         let cell = |label: SharedString, value: String, frac: f32, color: Hsla| {
-            cell_base()
-                .child(sm(t.text_secondary, label).min_w_0().ellipsis())
-                .child(div().grow_from(36.).child(progress(&t, frac, color, 4.)))
-                .child(sm_tnum(t.text_primary, value).flex_none().nw())
+            cell_base().trio(
+                sm(t.text_secondary, label).min_w_0().ellipsis(),
+                div().grow_from(36.).child(progress(&t, frac, color, 4.)),
+                sm_tnum(t.text_primary, value).flex_none().nw(),
+            )
         };
         let mut row = hstack(0.).h(px(48.));
         if let Some(g) = s.gpus.first() {
@@ -137,18 +135,20 @@ impl FoloApp {
                         let (l, v, f, c) = gpu_meter_data(&t, g, u);
                         cell(l, v, f, c)
                     }
-                    None => cell_base()
-                        .child(sm(t.text_secondary, gpu_label(g)).min_w_0().ellipsis().flex_1())
-                        .child(sm(t.text_tertiary, "Load —").flex_none().nw()),
+                    None => cell_base().pair(
+                        sm(t.text_secondary, gpu_label(g)).min_w_0().ellipsis().flex_1(),
+                        sm(t.text_tertiary, "Load —").flex_none().nw(),
+                    ),
                 },
                 vline(&t),
             );
         }
         let (mem, mem_text) = mem_meter_data(&s);
-        row = row
-            .child(cell("CPU".into(), format!("{:.0}%", s.cpu.util * 100.), s.cpu.util, t.text_tertiary))
-            .child(vline(&t))
-            .child(cell("Memory".into(), mem_text, mem, t.text_tertiary));
-        panel(&t).child(row).into_any_element()
+        row = row.trio(
+            cell("CPU".into(), format!("{:.0}%", s.cpu.util * 100.), s.cpu.util, t.text_tertiary),
+            vline(&t),
+            cell("Memory".into(), mem_text, mem, t.text_tertiary),
+        );
+        panel(&t).child(row).any()
     }
 }

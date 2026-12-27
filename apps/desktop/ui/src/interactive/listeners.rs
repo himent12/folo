@@ -7,13 +7,8 @@ use std::{
     time::Duration,
 };
 
-use crate::{
-    AnyTooltip, App, AsyncApp, Bounds, ClickEvent, DispatchPhase, Hitbox, HitboxId, InteractiveElementState,
-    Interactivity, KeyUpEvent, KeyboardButton, KeyboardClickEvent, MouseButton, MouseClickEvent,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Overflow, Pixels, ScrollWheelEvent, Style, Task, TooltipId,
-    Window,
-    interactive::{ClickListener, ElementClickedState, TooltipBuilder, TooltipVisibility},
-};
+use crate::interactive::{ClickListener, ElementClickedState, TooltipBuilder, TooltipVisibility};
+use crate::*;
 
 const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
 

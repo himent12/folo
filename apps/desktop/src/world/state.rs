@@ -42,24 +42,14 @@ pub enum WorldTab {
 }
 
 impl WorldTab {
+    const ALL: [Self; 5] = [Self::Playground, Self::Datasets, Self::Runs, Self::Models, Self::Rl];
+
     pub fn index(self) -> usize {
-        match self {
-            Self::Playground => 0,
-            Self::Datasets => 1,
-            Self::Runs => 2,
-            Self::Models => 3,
-            Self::Rl => 4,
-        }
+        self as usize
     }
 
     pub fn from_index(i: usize) -> Self {
-        match i {
-            1 => Self::Datasets,
-            2 => Self::Runs,
-            3 => Self::Models,
-            4 => Self::Rl,
-            _ => Self::Playground,
-        }
+        Self::ALL.get(i).copied().unwrap_or(Self::Playground)
     }
 }
 
@@ -75,18 +65,24 @@ pub struct WorldSynthForm {
     pub error: Option<ApiError>,
 }
 
+crate::struct_defaults! {
 /// Inline form to launch a new world model training run (rectangular W×H, SOTA memory/BPTT/
 /// self-forcing/terminal/RAM/flip/VAE controls, and optional cloud compute target).
-pub struct WorldNewRunForm {
-    pub seq: u64,
-    pub name: Entity<TextInput>,
+pub struct WorldNewRunForm => pub(super) fn new(
+    seq: u64,
+    [name, width_input, height_input, vae_id, hours_input]: [Entity<TextInput>; 5],
+    max_hours: f32,
+    subs: Vec<Subscription>,
+) {
+    pub seq: u64 = seq,
+    pub name: Entity<TextInput> = name,
     pub dataset_idx: usize,
     pub arch_idx: usize,
-    pub epochs_idx: usize,
-    pub width: u32,
-    pub height: u32,
-    pub width_input: Entity<TextInput>,
-    pub height_input: Entity<TextInput>,
+    pub epochs_idx: usize = 1,
+    pub width: u32 = 64,
+    pub height: u32 = 64,
+    pub width_input: Entity<TextInput> = width_input,
+    pub height_input: Entity<TextInput> = height_input,
     pub width_invalid: bool,
     pub height_invalid: bool,
     pub solver_idx: usize,
@@ -97,15 +93,16 @@ pub struct WorldNewRunForm {
     pub terminal_oversample_idx: usize,
     pub cache_ram: bool,
     pub flip_augment: bool,
-    pub vae_id: Entity<TextInput>,
+    pub vae_id: Entity<TextInput> = vae_id,
     pub run_on: Option<String>,
     pub offer: Option<String>,
-    pub max_hours: f32,
-    pub hours_input: Entity<TextInput>,
+    pub max_hours: f32 = max_hours,
+    pub hours_input: Entity<TextInput> = hours_input,
     pub hours_invalid: bool,
     pub submitting: bool,
     pub error: Option<ApiError>,
-    pub _subs: Vec<Subscription>,
+    pub _subs: Vec<Subscription> = subs,
+}
 }
 
 /// One decoded counterfactual branch in the Playground comparison view.
@@ -133,6 +130,7 @@ pub struct SessionFrame {
     pub image: Arc<RenderImage>,
 }
 
+crate::struct_defaults! {
 /// All World Models UI state held per connected server.
 pub struct WorldState {
     pub epoch: u64,
@@ -148,10 +146,10 @@ pub struct WorldState {
     /// When set (`(run_id, checkpoint)` where checkpoint is `"best"` or `"last"`), Playground
     /// starts/restarts sessions directly from that world training run's checkpoint.
     pub active_run_source: Option<(String, String)>,
-    pub selected_env: String,
-    pub seed: u64,
-    pub solver: WorldOdeSolver,
-    pub denoise_steps: u32,
+    pub selected_env: String = "arena".into(),
+    pub seed: u64 = 42,
+    pub solver: WorldOdeSolver = WorldOdeSolver::Euler,
+    pub denoise_steps: u32 = 4,
     pub session: Option<WorldSession>,
     pub session_backend: Option<Arc<dyn Backend>>,
     pub session_frame: Option<SessionFrame>,
@@ -200,62 +198,6 @@ pub struct WorldState {
 
     pub form_seq: u64,
 }
-
-impl Default for WorldState {
-    fn default() -> Self {
-        Self {
-            epoch: 0,
-            tab: WorldTab::Playground,
-            rl: Default::default(),
-            envs: Load::Idle,
-            datasets: Load::Idle,
-            runs: Load::Idle,
-            models: Load::Idle,
-            selected_model_id: None,
-            active_run_source: None,
-            selected_env: "arena".into(),
-            seed: 42,
-            solver: WorldOdeSolver::Euler,
-            denoise_steps: 4,
-            session: None,
-            session_backend: None,
-            session_frame: None,
-            session_busy: false,
-            session_error: None,
-            last_reward: None,
-            last_done: None,
-            last_latency_ms: None,
-            latency_history: Vec::new(),
-            reward_history: Vec::new(),
-            continuous_values: Vec::new(),
-            rollout: None,
-            rollout_busy: false,
-            rollout_error: None,
-            session_seq: 0,
-            rollout_seq: 0,
-            selected_dataset_id: None,
-            inspector: Default::default(),
-            synth_form: None,
-            deleting_datasets: HashSet::new(),
-            selected_run_id: None,
-            run_metrics: HashMap::new(),
-            new_run_form: None,
-            busy_runs: HashSet::new(),
-            runs_polling: false,
-            runs_refresh_queued: false,
-            runs_stale: false,
-            metrics_polling: HashSet::new(),
-            metrics_stale: HashSet::new(),
-            metrics_refresh_queued: HashSet::new(),
-            metrics_seq: 0,
-            metrics_ticket: HashMap::new(),
-            selected_model_detail_id: None,
-            eval_reports: HashMap::new(),
-            exporting_models: HashSet::new(),
-            models_polling: false,
-            form_seq: 0,
-        }
-    }
 }
 
 impl WorldState {

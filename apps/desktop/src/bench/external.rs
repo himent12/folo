@@ -2,12 +2,13 @@
 //! against the benchmark before upload, chunking large files into bounded pass-by-pass parts,
 //! and submitting single-shot or multi-part external entries.
 
+use crate::app::Cx;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use folo_ui::{AppContext, Context, Focusable, Window};
+use folo_ui::{AppContext, Focusable, Window};
 use serde::Deserialize;
 
 use super::ExternalEntryForm;
@@ -464,34 +465,22 @@ pub fn upload_external_predictions(
 
 impl FoloApp {
     /// Opens the inline External Predictions import form on `bench_id`'s leaderboard.
-    pub fn open_external_entry(&mut self, bench_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_external_entry(&mut self, bench_id: &str, window: &mut Window, cx: &mut Cx<'_>) {
         self.bench.form_seq += 1;
         let file_path = cx.new(|cx| TextInput::new("Path to predictions .json or .jsonl", cx));
         let fh = file_path.read(cx).focus_handle(cx);
-        self.bench.external = Some(ExternalEntryForm {
-            bench: bench_id.to_string(),
-            seq: self.bench.form_seq,
+        self.bench.external = Some(ExternalEntryForm::new(
+            bench_id.to_string(),
+            self.bench.form_seq,
             file_path,
-            checked_path: None,
-            name: cx.new(|cx| TextInput::new("e.g. yolo26n", cx)),
-            suggested_name: None,
-            scored: true,
-            scored_edited: false,
-            reading: false,
-            file_name: None,
-            file_bytes: 0,
-            check: None,
-            submitting: false,
-            cancel: None,
-            error: None,
-            show_how: false,
-        });
+            cx.new(|cx| TextInput::new("e.g. yolo26n", cx)),
+        ));
         window.focus(&fh);
         cx.notify();
     }
 
     /// Opens the native file picker for a predictions JSON/JSONL file.
-    pub fn pick_external_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn pick_external_file(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         let Some(seq) = self.bench.external.as_ref().map(|f| f.seq) else { return };
         let handle = window.window_handle();
         let rx = cx.prompt_for_paths(folo_ui::PathPromptOptions {
@@ -517,7 +506,7 @@ impl FoloApp {
     }
 
     /// Reads, parses, and validates the predictions file at `path` off the UI thread.
-    pub fn load_external_file_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub fn load_external_file_path(&mut self, path: PathBuf, cx: &mut Cx<'_>) {
         let Some(bid) = self.bench.external.as_ref().filter(|f| !f.submitting).map(|f| f.bench.clone())
         else {
             return;
@@ -604,7 +593,7 @@ impl FoloApp {
     }
 
     /// Reads the currently typed file path in the External Predictions form and validates it.
-    pub fn check_typed_external_file(&mut self, cx: &mut Context<Self>) {
+    pub fn check_typed_external_file(&mut self, cx: &mut Cx<'_>) {
         let Some(path) = self.bench.external.as_ref().map(|f| f.file_path.read(cx).text().trim().to_string())
         else {
             return;
@@ -620,7 +609,7 @@ impl FoloApp {
     }
 
     /// Updates whether the external entry uses confidences, re-validating when enabling on a checked file.
-    pub fn set_external_scored(&mut self, scored: bool, cx: &mut Context<Self>) {
+    pub fn set_external_scored(&mut self, scored: bool, cx: &mut Cx<'_>) {
         let should_recheck = {
             let Some(f) = self.bench.external.as_mut().filter(|f| !f.submitting) else { return };
             let was_scored = std::mem::replace(&mut f.scored, scored);
@@ -646,7 +635,7 @@ impl FoloApp {
     }
 
     /// Submits the validated External Predictions entry to `/api/bench`.
-    pub fn submit_external_entry(&mut self, cx: &mut Context<Self>) {
+    pub fn submit_external_entry(&mut self, cx: &mut Cx<'_>) {
         let Some(f) = self.bench.external.as_mut().filter(|f| !f.submitting && !f.reading) else { return };
         let validated = (|| -> Result<(String, Arc<Vec<BenchPrediction>>), String> {
             let cur = f.file_path.read(cx).text().trim().to_string();

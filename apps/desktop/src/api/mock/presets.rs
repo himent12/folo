@@ -2,7 +2,7 @@
 
 use crate::api::*;
 
-use super::{MockBackend, err};
+use super::{MockBackend, ensure, err};
 
 const MAX_PROFILE_IMGSZ: u32 = 2048;
 const MAX_PROFILE_MAX_DET: u32 = 3_000;
@@ -10,91 +10,75 @@ const MAX_PROFILE_WARMUP: u32 = 20;
 const MAX_PROFILE_REPEATS: u32 = 100;
 const MAX_PROFILE_PIXEL_PASSES: u64 = 640 * 640 * 256;
 
+fn bad(msg: impl Into<String>) -> ApiError {
+    err("invalid_body", msg)
+}
+
 fn check_profile_request(req: &InferenceProfileRequest) -> ApiResult<()> {
-    if let Some(b) = req.budget_ms
-        && (!b.is_finite() || b <= 0.0)
-    {
-        return Err(err("invalid_body", format!("field `budget_ms`: must be finite and > 0, got {b}")));
-    }
-    if req.override_preset == Some(InferencePreset::Unknown) {
-        return Err(err("invalid_body", "field `override_preset`: expected fast, balanced, or accurate"));
-    }
-    if req.task == Some(InferenceTask::Unknown) {
-        return Err(err("invalid_body", "field `task`: expected predict or val"));
-    }
-    if let Some(s) = req.imgsz
-        && (!s.is_multiple_of(32) || !(32..=MAX_PROFILE_IMGSZ).contains(&s))
-    {
-        return Err(err(
-            "invalid_body",
-            format!("field `imgsz`: must be a multiple of 32 in 32..={MAX_PROFILE_IMGSZ}, got {s}"),
-        ));
-    }
-    if let Some(c) = req.conf
-        && !(0.0..=1.0).contains(&c)
-    {
-        return Err(err("invalid_body", format!("field `conf`: must be in 0..=1, got {c}")));
-    }
-    if let Some(m) = req.max_det
-        && (m == 0 || m > MAX_PROFILE_MAX_DET)
-    {
-        return Err(err(
-            "invalid_body",
-            format!("field `max_det`: must be in 1..={MAX_PROFILE_MAX_DET}, got {m}"),
-        ));
-    }
-    if let Some(w) = req.warmup
-        && w > MAX_PROFILE_WARMUP
-    {
-        return Err(err(
-            "invalid_body",
-            format!("field `warmup`: must be at most {MAX_PROFILE_WARMUP}, got {w}"),
-        ));
-    }
-    if let Some(r) = req.repeats
-        && (r == 0 || r > MAX_PROFILE_REPEATS)
-    {
-        return Err(err(
-            "invalid_body",
-            format!("field `repeats`: must be in 1..={MAX_PROFILE_REPEATS}, got {r}"),
-        ));
-    }
+    ensure!(
+        req.budget_ms.is_none_or(|b| b.is_finite() && b > 0.0),
+        bad(format!("field `budget_ms`: must be finite and > 0, got {}", req.budget_ms.unwrap()))
+    );
+    ensure!(
+        req.override_preset != Some(InferencePreset::Unknown),
+        bad("field `override_preset`: expected fast, balanced, or accurate")
+    );
+    ensure!(req.task != Some(InferenceTask::Unknown), bad("field `task`: expected predict or val"));
+    ensure!(
+        req.imgsz.is_none_or(|s| s.is_multiple_of(32) && (32..=MAX_PROFILE_IMGSZ).contains(&s)),
+        bad(format!(
+            "field `imgsz`: must be a multiple of 32 in 32..={MAX_PROFILE_IMGSZ}, got {}",
+            req.imgsz.unwrap()
+        ))
+    );
+    ensure!(
+        req.conf.is_none_or(|c| (0.0..=1.0).contains(&c)),
+        bad(format!("field `conf`: must be in 0..=1, got {}", req.conf.unwrap()))
+    );
+    ensure!(
+        req.max_det.is_none_or(|m| (1..=MAX_PROFILE_MAX_DET).contains(&m)),
+        bad(format!("field `max_det`: must be in 1..={MAX_PROFILE_MAX_DET}, got {}", req.max_det.unwrap()))
+    );
+    ensure!(
+        req.warmup.is_none_or(|w| w <= MAX_PROFILE_WARMUP),
+        bad(format!("field `warmup`: must be at most {MAX_PROFILE_WARMUP}, got {}", req.warmup.unwrap()))
+    );
+    ensure!(
+        req.repeats.is_none_or(|r| (1..=MAX_PROFILE_REPEATS).contains(&r)),
+        bad(format!("field `repeats`: must be in 1..={MAX_PROFILE_REPEATS}, got {}", req.repeats.unwrap()))
+    );
     if let Some(s) = req.imgsz {
         check_profile_workload(s, req)?;
     }
-    match (&req.dataset_id, &req.image_id) {
-        (None, None) => {}
-        (Some(ds), Some(im)) if !ds.trim().is_empty() && !im.trim().is_empty() => {}
-        _ => {
-            return Err(err(
-                "invalid_body",
-                "field `dataset_id`: dataset_id and image_id must both be non-empty when profiling on a dataset image",
-            ));
-        }
-    }
+    ensure!(
+        matches!((&req.dataset_id, &req.image_id), (None, None))
+            || matches!(
+                (&req.dataset_id, &req.image_id),
+                (Some(ds), Some(im)) if !ds.trim().is_empty() && !im.trim().is_empty()
+            ),
+        bad(
+            "field `dataset_id`: dataset_id and image_id must both be non-empty when profiling on a dataset image"
+        )
+    );
     Ok(())
 }
 
 fn check_profile_workload(model_imgsz: u32, req: &InferenceProfileRequest) -> ApiResult<()> {
     let imgsz = req.imgsz.unwrap_or(model_imgsz);
-    if !imgsz.is_multiple_of(32) || !(32..=MAX_PROFILE_IMGSZ).contains(&imgsz) {
-        return Err(err(
-            "invalid_body",
-            format!(
-                "field `imgsz`: effective imgsz must be a multiple of 32 in 32..={MAX_PROFILE_IMGSZ}, got {imgsz}"
-            ),
-        ));
-    }
+    ensure!(
+        imgsz.is_multiple_of(32) && (32..=MAX_PROFILE_IMGSZ).contains(&imgsz),
+        bad(format!(
+            "field `imgsz`: effective imgsz must be a multiple of 32 in 32..={MAX_PROFILE_IMGSZ}, got {imgsz}"
+        ))
+    );
     let passes = req.warmup.unwrap_or(5) as u64 + req.repeats.unwrap_or(20) as u64;
     let pixel_passes = (imgsz as u64).saturating_mul(imgsz as u64).saturating_mul(passes);
-    if pixel_passes > MAX_PROFILE_PIXEL_PASSES {
-        return Err(err(
-            "invalid_body",
-            format!(
-                "field `repeats`: combined profiling workload ({imgsz}x{imgsz} x {passes} passes) exceeds the server limit ({MAX_PROFILE_PIXEL_PASSES} pixel-passes)"
-            ),
-        ));
-    }
+    ensure!(
+        pixel_passes <= MAX_PROFILE_PIXEL_PASSES,
+        bad(format!(
+            "field `repeats`: combined profiling workload ({imgsz}x{imgsz} x {passes} passes) exceeds the server limit ({MAX_PROFILE_PIXEL_PASSES} pixel-passes)"
+        ))
+    );
     Ok(())
 }
 

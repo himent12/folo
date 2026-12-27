@@ -1,14 +1,9 @@
 //! A paged episode selector, image, transport and transition readout for the Datasets tab.
 
-use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
-
 use crate::api::*;
-use crate::app::FoloApp;
+use crate::screens::kit::prelude::*;
 use crate::screens::kit::*;
 use crate::screens::{image_canvas, loading_rows};
-use crate::store::Load;
-use crate::theme::{Theme, radius, ty};
-use crate::ui::*;
 use crate::viz::Fit;
 use crate::world::EPISODE_PAGE_SIZE;
 
@@ -46,12 +41,7 @@ fn fact(t: &Theme, label: &'static str, value: String) -> Div {
 }
 
 impl FoloApp {
-    pub(super) fn world_episode_panel(
-        &self,
-        t: &Theme,
-        w: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(super) fn world_episode_panel(&self, t: &Theme, w: &Window, cx: &mut Cx<'_>) -> Option<AnyElement> {
         let id = self.world.selected_dataset_id.as_ref()?;
         let ds = self.world.datasets.ready()?.datasets.iter().find(|d| &d.id == id)?;
         let state = &self.world.inspector;
@@ -80,14 +70,14 @@ impl FoloApp {
             Load::Idle | Load::Loading => loading_rows(t, "world-ep-load", 3),
             Load::Failed(e) => {
                 let mut ui = self.kit(w, cx);
-                let mut row = hwrap(8.).p(px(16.)).child(sm(t.danger_text, e.message.clone()).wrap());
+                let mut row = hwrap(8.).pad(16.).child(sm(t.danger_text, e.message.clone()).wrap());
                 if offset > 0 {
                     row = row.child(previous_page(&mut ui));
                 }
                 row.child(ui.retry("world-ep-retry", move |app, _, cx| app.world_episode_page(offset, cx)))
             }
             Load::Ready(page) if page.episodes.is_empty() => {
-                div().p(px(16.)).child(sm(t.text_secondary, "No episodes recorded."))
+                div().pad(16.).child(sm(t.text_secondary, "No episodes recorded."))
             }
             Load::Ready(page) => {
                 let mut ui = self.kit(w, cx);
@@ -120,15 +110,14 @@ impl FoloApp {
                         (end >= page.total).then_some("Last page"),
                         move |app, _, cx| app.world_episode_page(end, cx),
                     );
-                    controls = controls.child(
-                        hstack(8.)
-                            .child(previous)
-                            .child(sm_tnum(
-                                t.text_secondary,
-                                format!("{}–{} / {}", int(offset + 1), int(end), int(page.total)),
-                            ))
-                            .child(next),
-                    );
+                    controls = controls.child(hstack(8.).trio(
+                        previous,
+                        sm_tnum(
+                            t.text_secondary,
+                            format!("{}–{} / {}", int(offset + 1), int(end), int(page.total)),
+                        ),
+                        next,
+                    ));
                 }
                 let content = match &state.detail {
                     Load::Idle | Load::Loading => loading_rows(t, "world-ep-detail-load", 3),
@@ -140,10 +129,10 @@ impl FoloApp {
                     ),
                     Load::Ready(ep) => self.episode_content(t, ds, ep, w, cx),
                 };
-                vstack(16.).p(px(16.)).pair(controls, content)
+                vstack(16.).pad(16.).pair(controls, content)
             }
         };
-        Some(panel.child(body).into_any_element())
+        Some(panel.child(body).any())
     }
 
     fn episode_content(
@@ -152,7 +141,7 @@ impl FoloApp {
         ds: &WorldDataset,
         ep: &WorldEpisodeDetail,
         w: &Window,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> Div {
         let state = &self.world.inspector;
         let (index, last) = (state.index, state.last());
@@ -164,7 +153,7 @@ impl FoloApp {
                 image_canvas(t, Some(img.clone()), dimensions, vec![], Fit::Contain, false, false)
             }
             Load::Failed(e) => vstack(8.)
-                .p(px(12.))
+                .pad(12.)
                 .items_center()
                 .pair(
                     sm(t.danger_text, e.message.clone()).wrap(),
@@ -172,13 +161,13 @@ impl FoloApp {
                         app.world_seek_frame(app.world.inspector.index, cx)
                     }),
                 )
-                .into_any_element(),
-            Load::Idle | Load::Loading => sm(t.text_tertiary, "Loading frame…").into_any_element(),
+                .any(),
+            Load::Idle | Load::Loading => sm(t.text_tertiary, "Loading frame…").any(),
         };
         let stage = div()
             .size(px(192.))
             .flex_none()
-            .rounded(px(radius::MD))
+            .rad(radius::MD)
             .overflow_hidden()
             .bg(t.bg_inset)
             .center()
@@ -201,9 +190,10 @@ impl FoloApp {
             |app, _, cx| app.world_seek_frame(app.world.inspector.index + 1, cx),
         );
         let summary = &state.page.ready().unwrap().episodes[state.selected];
-        let mut meta = hwrap(8.)
-            .child(badge(t, ep.split.label(), Tone::Neutral))
-            .child(sm(t.text_secondary, format!("{} frames", int(ep.frames as u64))));
+        let mut meta = hwrap(8.).pair(
+            badge(t, ep.split.label(), Tone::Neutral),
+            sm(t.text_secondary, format!("{} frames", int(ep.frames as u64))),
+        );
         if let Some(total) = summary.total_reward {
             meta = meta.child(sm_tnum(t.text_secondary, format!("Return {total:+.2}")));
         }
@@ -214,11 +204,10 @@ impl FoloApp {
         );
         let reward = transition.and_then(|i| ep.rewards.as_ref()?.get(i));
         let done = transition.and_then(|i| ep.dones.as_ref()?.get(i));
-        let facts = hstack(20.)
-            .items_start()
-            .child(fact(t, "Action", action))
-            .child(fact(t, "Reward", reward.map_or_else(|| "—".into(), |x| format!("{x:.3}"))))
-            .child(fact(
+        let facts = hstack(20.).items_start().trio(
+            fact(t, "Action", action),
+            fact(t, "Reward", reward.map_or_else(|| "—".into(), |x| format!("{x:.3}"))),
+            fact(
                 t,
                 "Done",
                 match done {
@@ -227,15 +216,14 @@ impl FoloApp {
                     None => "—",
                 }
                 .into(),
-            ));
-        let controls = hstack(8.).child(prev).child(div().grow().children(slider)).child(next);
-        let details = vstack(12.)
-            .grow()
-            .min_w(px(368.))
-            .child(meta)
-            .child(sm_tnum(t.text_secondary, format!("Frame {index} / {last}")))
-            .child(controls)
-            .child(facts);
+            ),
+        );
+        let controls = hstack(8.).trio(prev, div().grow().children(slider), next);
+        let details = vstack(12.).grow().min_w(px(368.)).child(meta).trio(
+            sm_tnum(t.text_secondary, format!("Frame {index} / {last}")),
+            controls,
+            facts,
+        );
         hwrap(24.).pair(stage, details)
     }
 }

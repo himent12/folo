@@ -9,24 +9,20 @@ mod layout;
 pub use layout::unpremultiply_like_gpui;
 
 use crate::text::font_name_with_fallbacks;
-use crate::{
-    Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
-    FontWeight, GlyphBlend, GlyphId, LineLayout, Pixels, PlatformTextSystem, Point, RenderGlyphParams,
-    SharedString, Size,
+use crate::*;
+use ::windows::Win32::Globalization::GetUserDefaultLocaleName;
+use ::windows::Win32::Graphics::DirectWrite::*;
+use ::windows::Win32::Graphics::Gdi::LOGFONTW;
+use ::windows::Win32::System::SystemServices::LOCALE_NAME_MAX_LENGTH;
+use ::windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETICONTITLELOGFONT, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
+use ::windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
 use anyhow::{Context as _, Result, anyhow};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use windows::Win32::Globalization::GetUserDefaultLocaleName;
-use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::Graphics::Gdi::LOGFONTW;
-use windows::Win32::System::SystemServices::LOCALE_NAME_MAX_LENGTH;
-use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETICONTITLELOGFONT, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-};
-use windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
 
 const DEFAULT_LOCALE_NAME: PCWSTR = w!("en-US");
 

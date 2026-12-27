@@ -8,11 +8,7 @@ use std::sync::mpsc::channel;
 use super::test_helpers::{AppHarness, mock};
 use super::{Route, Section};
 use crate::api::mock::MockBackend;
-use crate::api::{
-    Backend, FEATURE_AGENT_LABELING, ImportLabelImages, LabelEvent, LabelImageStatus, LabelJobStatus,
-    LabelOutcome, LabelScope, LabelSource, LabelSubscription, LogLevel, LogLine, UpdateLabelImage,
-    label_box_revision,
-};
+use crate::api::*;
 use crate::label::{
     LabelImageFilter, LabelJobFilter, SelectedBox, filter_label_images, filter_label_jobs, merge_log_lines,
     parse_class_list, route_label, validate_new_job,

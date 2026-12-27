@@ -11,9 +11,7 @@ use serde_json::Value;
 
 use super::{bar_4px, card_box, center_box, col, hover_bg, row, surface, text_box, tnum_xs, wrap_row};
 use crate::api::ScoredBox;
-use crate::app::FoloApp;
 use crate::theme::{Theme, radius, size as tsize};
-use crate::ui::*;
 
 /// Maximum JSON bytes accepted when importing a thresholds file from disk.
 pub const MAX_THRESHOLDS_JSON_BYTES: u64 = 4 * 1024 * 1024;
@@ -552,7 +550,7 @@ fn thresh_step_btn(
     name: &str,
     delta: f32,
     off: bool,
-) -> AnyElement {
+) -> El {
     let (tag, glyph, tip_s) = if delta < 0.0 {
         ("dec", "−", format!("Lower {name} threshold (−0.05)"))
     } else {
@@ -568,34 +566,26 @@ fn thresh_step_btn(
     };
     let key = format!("play-cls-thr-{tag}-{cid}");
     let b = surface(t.bg_raised, if off { t.line_subtle } else { t.line_control }, radius::SM)
-        .id(SharedString::from(key.clone()))
+        .id(key.clone())
         .size(px(20.))
         .center()
-        .tooltip(crate::controls::tip(tip_s, None));
+        .tip(tip_s);
     if off {
-        return b.opacity(0.45).cursor_not_allowed().child(xs(t.text_tertiary, glyph)).into_any_element();
+        return b.opacity(0.45).cursor_not_allowed().child(xs(t.text_tertiary, glyph)).any();
     }
     u.bind_sm(hover_bg(t, b).child(xs(t.text_primary, glyph)), &key, move |a, _, cx| {
         let cur = effective_conf(a.play_conf, &a.play_thresholds.per_class, cid);
         a.set_play_class_conf(cid, round_conf((cur + delta).clamp(0.0, 1.0)), cx);
     })
-    .into_any_element()
+    .any()
 }
 
 impl FoloApp {
     /// Compact inline toggle placed on the left of the row below the Confidence slider.
-    pub(super) fn play_per_class_toggle(
-        &mut self,
-        t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn play_per_class_toggle(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let (ov, expanded) = (self.play_thresholds.override_count(), self.play_thresholds.expanded);
         let el = hover_bg(t, row(4.).id("play-per-class-toggle").h(px(22.)).ml(px(-4.)).px(px(4.)))
-            .tooltip(crate::controls::tip(
-                "Adjust per-class confidence thresholds or import/export calibrated JSON",
-                None,
-            ))
+            .tip("Adjust per-class confidence thresholds or import/export calibrated JSON")
             .pair(
                 icon(
                     if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
@@ -605,12 +595,11 @@ impl FoloApp {
                 sm(if ov > 0 || expanded { t.text_primary } else { t.text_secondary }, "Per-class").med(),
             )
             .children((ov > 0).then(|| badge(t, ov.to_string(), Tone::Accent)));
-        self.kit(window, cx)
-            .bind_sm(el, "play-per-class-toggle", |a, _, cx| {
-                a.play_thresholds.expanded = !a.play_thresholds.expanded;
-                cx.notify();
+        self.kit(w, cx)
+            .bind_sm(el, "play-per-class-toggle", |a, _, _| {
+                a.play_thresholds.expanded = !a.play_thresholds.expanded
             })
-            .into_any_element()
+            .any()
     }
 
     /// Expanded per-class threshold drawer (actions, JSON import/export, class list).
@@ -618,7 +607,7 @@ impl FoloApp {
         &mut self,
         t: &Theme,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> Option<AnyElement> {
         if !self.play_thresholds.expanded {
             return None;
@@ -648,33 +637,34 @@ impl FoloApp {
                         if a.play_thresholds.import_open {
                             w.focus(&a.play_thresh_json.read(cx).focus_handle(cx));
                         }
-                        cx.notify();
                     },
                 ))
-                .child(u.sec_tip(
-                    "play-thr-copy",
-                    "Copy",
-                    "icons/copy.svg",
-                    "Copy ThresholdCalibration JSON (compatible with `folo predict --thresholds`)",
-                    |a, _, cx| a.copy_play_thresholds_json(cx),
-                ))
-                .child(u.sec_tip(
-                    "play-thr-export",
-                    "Export",
-                    "icons/download.svg",
-                    "Save ThresholdCalibration JSON file for `folo predict --thresholds`",
-                    |a, _, cx| a.export_play_thresholds_json(cx),
-                ))
-                .child(u.opt_sec(
-                    "play-thr-reset-all",
-                    "Reset all",
-                    "icons/refresh-cw.svg",
-                    reset_disabled,
-                    |a, w, cx| {
-                        a.reset_all_play_class_conf(cx);
-                        a.focus_key("play-per-class-toggle", w, cx);
-                    },
-                ));
+                .trio(
+                    u.sec_tip(
+                        "play-thr-copy",
+                        "Copy",
+                        "icons/copy.svg",
+                        "Copy ThresholdCalibration JSON (compatible with `folo predict --thresholds`)",
+                        |a, _, cx| a.copy_play_thresholds_json(cx),
+                    ),
+                    u.sec_tip(
+                        "play-thr-export",
+                        "Export",
+                        "icons/download.svg",
+                        "Save ThresholdCalibration JSON file for `folo predict --thresholds`",
+                        |a, _, cx| a.export_play_thresholds_json(cx),
+                    ),
+                    u.opt_sec(
+                        "play-thr-reset-all",
+                        "Reset all",
+                        "icons/refresh-cw.svg",
+                        reset_disabled,
+                        |a, w, cx| {
+                            a.reset_all_play_class_conf(cx);
+                            a.focus_key("play-per-class-toggle", w, cx);
+                        },
+                    ),
+                );
             let import_box = import_open.then(|| {
                 let apply = u.pri("play-thr-apply", "Apply", None, |a, w, cx| {
                     let raw = a.play_thresh_json.read(cx).text();
@@ -690,18 +680,17 @@ impl FoloApp {
                     a.play_thresh_import_seq += 1;
                     (a.play_thresholds.import_open, a.play_thresholds.import_error) = (false, None);
                     a.focus_key("play-thr-import", w, cx);
-                    cx.notify();
                 });
                 card_box(t.bg_inset, t.line_subtle, 8., 6.)
                     .children(input_el)
                     .child_some(err_msg, |msg| xs_wrap(t.danger_text, msg))
-                    .child(wrap_row(6.).child(apply).child(load).child(cancel))
+                    .child(wrap_row(6.).trio(apply, load, cancel))
             });
             (actions, import_box)
         };
 
         let note = self.play_thresholds.import_note.clone().map(|msg| {
-            div().pad_xy(8., 5.).rounded(px(radius::SM)).bg(t.accent_muted).child(xs_wrap(t.accent_text, msg))
+            div().pad_xy(8., 5.).rad(radius::SM).bg(t.accent_muted).child(xs_wrap(t.accent_text, msg))
         });
         let legacy_note = (!self.play_thresholds.per_class.is_empty() && self.play_target.is_none() && !self.store.supports_threshold_calibration()).then(|| {
             surface(t.bg_raised, t.line_subtle, radius::SM)
@@ -739,7 +728,7 @@ impl FoloApp {
             } else {
                 "No classes match that filter."
             };
-            div().pad(4.).child(xs(t.text_tertiary, msg)).into_any_element()
+            div().pad(4.).child(xs(t.text_tertiary, msg)).any()
         } else {
             let vlist = crate::screens::kit::VirtualList { row_h: 28., gap: 2., pad: 0., overscan: 2 };
             let accessible = window.accessibility_requested();
@@ -771,7 +760,7 @@ impl FoloApp {
                 let inc = thresh_step_btn(&mut u, t, cid, name, 0.05, at_max);
                 let rst = overridden.then(|| {
                     let k = format!("play-cls-thr-rst-{cid}");
-                    let el = hover_bg(t, center_box().id(SharedString::from(k.clone())).size(px(20.)))
+                    let el = hover_bg(t, center_box().id(k.clone()).size(px(20.)))
                         .tooltip(crate::controls::tip(
                             format!("Reset {name} to global ({})", fmt_threshold(global_conf)),
                             None,
@@ -790,24 +779,24 @@ impl FoloApp {
                     .h(px(28.))
                     .flex_none()
                     .px(px(6.))
-                    .rounded(px(radius::SM))
+                    .rad(radius::SM)
                     .when(overridden, |d| d.bg(t.bg_inset))
-                    .child(class_swatch(t, cid, 8.))
-                    .child(
+                    .trio(
+                        class_swatch(t, cid, 8.),
                         xs(if overridden { t.text_primary } else { t.text_secondary }, name.clone())
                             .w_fix(68.)
                             .ellipsis(),
+                        bar_4px(t.line_subtle, eff.clamp(0.0, 1.0), bar_c).min_w(px(24.)),
                     )
-                    .child(bar_4px(t.line_subtle, eff.clamp(0.0, 1.0), bar_c).min_w(px(24.)))
-                    .child(dec)
-                    .child(
+                    .trio(
+                        dec,
                         tnum_xs(if overridden { t.accent_text } else { t.text_tertiary }, fmt_threshold(eff))
                             .w_fix(34.)
                             .text_right(),
+                        inc,
                     )
-                    .child(inc)
                     .children(rst)
-                    .into_any_element()
+                    .any()
             });
             let sync = vlist.sync_viewport(total, &self.play_thresh_scroll, vis, accessible);
             col(2.)
@@ -818,7 +807,7 @@ impl FoloApp {
                 .track_scroll(&self.play_thresh_scroll)
                 .children(rows)
                 .children(sync)
-                .into_any_element()
+                .any()
         };
 
         Some(
@@ -829,7 +818,7 @@ impl FoloApp {
                 .children(legacy_note)
                 .children(filter_box)
                 .child(list_body)
-                .into_any_element(),
+                .any(),
         )
     }
 }

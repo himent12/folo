@@ -4,29 +4,26 @@ use crate::screens::kit::prelude::*;
 
 use super::{arch_badge, col, eval_dataset_split, hover_bg, model_eval, row, run_dataset_split};
 use crate::api::{Model, ModelEval, ModelMetrics, time};
-use crate::app::{FoloApp, Route};
-use crate::controls::tip;
 use crate::screens::{detail_header, page_header};
-use crate::store::Load;
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
 
 impl FoloApp {
-    pub fn model_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn model_view(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let Some(m) = self.store.model(id).cloned() else {
             let header = page_header(&t, "Model", "", vec![]);
             let missing = |title: &str, msg: &str, tone: Tone, btn: AnyElement| {
                 panel(&t)
-                    .child(toned_empty_state(&t, "icons/circle-alert.svg", title, msg, tone))
-                    .child(div().pb(px(24.)).flex().justify_center().child(btn))
-                    .into_any_element()
+                    .pair(
+                        toned_empty_state(&t, "icons/circle-alert.svg", title, msg, tone),
+                        div().pb(px(24.)).flex().justify_center().child(btn),
+                    )
+                    .any()
             };
             let body = if self.store.models.is_loading() {
                 loading_panel(&t, "model", 5)
             } else if let Some(e) = self.store.models.error().cloned() {
                 let btn = self.kit(window, cx).retry("model-retry", |t, _, cx| t.retry_models(cx));
-                missing("Models didn't load", &e.message, Tone::Danger, btn.into_any_element())
+                missing("Models didn't load", &e.message, Tone::Danger, btn.any())
             } else {
                 let btn = self.kit(window, cx).nav_sec(
                     "model-all",
@@ -34,12 +31,7 @@ impl FoloApp {
                     "icons/arrow-left.svg",
                     Route::Models,
                 );
-                missing(
-                    "Model not found",
-                    "It may have been deleted or moved.",
-                    Tone::Neutral,
-                    btn.into_any_element(),
-                )
+                missing("Model not found", "It may have been deleted or moved.", Tone::Neutral, btn.any())
             };
             return self.page_frame(&t, header, body, cx);
         };
@@ -52,8 +44,10 @@ impl FoloApp {
         let (e2e, ma) = (self.model_e2e(&m), self.store.model_arch(&m));
         let title = row(10.)
             .full_min0()
-            .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(m.name.clone()))
-            .child(unshrunk(arch_badge(&t, ma)))
+            .pair(
+                text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(m.name.clone()),
+                unshrunk(arch_badge(&t, ma)),
+            )
             .child_if(e2e, || unshrunk(e2e_tag(&t, "e2e-model-head")));
         let mut subtitle = row(6.).child(text(ty::BASE, t.text_secondary).child(format!(
             "{} px · {}{}{} · created {created}",
@@ -66,16 +60,17 @@ impl FoloApp {
             subtitle = subtitle.child(
                 div()
                     .id("model-about")
-                    .when_some(m.about.clone(), |d, a| d.tooltip(tip(a, None)))
+                    .when_some(m.about.clone(), |d, a| d.tip(a))
                     .child(text(ty::BASE, t.text_tertiary).child("· published weights")),
             );
         }
         if let Some(r) = run {
             let rid = r.id.clone();
-            let link = hover_bg(&t, row(4.).id("model-run-link").px(px(4.)).ml(px(-6.)))
-                .child(text(ty::BASE, t.text_tertiary).child("· from"))
-                .child(text(ty::BASE, t.text_primary).child(r.name))
-                .child(icon("icons/arrow-up-right.svg", 12., t.text_tertiary));
+            let link = hover_bg(&t, row(4.).id("model-run-link").px(px(4.)).ml(px(-6.))).trio(
+                text(ty::BASE, t.text_tertiary).child("· from"),
+                text(ty::BASE, t.text_primary).child(r.name),
+                icon("icons/arrow-up-right.svg", 12., t.text_tertiary),
+            );
             subtitle =
                 subtitle.child(self.kit(window, cx).bind_sm(link, "model-run-link", move |t, w, cx| {
                     t.navigate(Route::Run(rid.clone()), w, cx)
@@ -92,7 +87,7 @@ impl FoloApp {
                     u.sec("model-compare", "Compare", "icons/git-compare-arrows.svg", move |t, w, cx| {
                         t.open_model_compare(Some(cmp_id.clone()), w, cx)
                     })
-                    .into_any_element(),
+                    .any(),
                 );
             }
             if rl_on {
@@ -101,8 +96,8 @@ impl FoloApp {
                     u.sec("model-rl", "RL this model", "icons/zap.svg", move |t, w, cx| {
                         t.open_rl_for_base(format!("detect:{rl_id}"), w, cx)
                     })
-                    .tooltip(tip("Generate RL environments and train a policy from this detector", None))
-                    .into_any_element(),
+                    .tip("Generate RL environments and train a policy from this detector")
+                    .any(),
                 );
             }
             let mid = m.id.clone();
@@ -110,8 +105,8 @@ impl FoloApp {
                 .pri("model-try", "Try in Playground", "icons/scan-eye.svg", move |t, w, cx| {
                     t.open_model_in_playground(mid.clone(), false, w, cx);
                 })
-                .tooltip(tip("Inspect predictions with the current Playground settings", None))
-                .into_any_element();
+                .tip("Inspect predictions with the current Playground settings")
+                .any();
             acts.extend([export_btn, try_btn]);
             acts
         };
@@ -135,7 +130,7 @@ impl FoloApp {
                 .flex_basis(folo_ui::relative(basis))
                 .min_w_0()
                 .pad_xy(16., 14.)
-                .child(col(4.).min_w_0().child(kpi_label(&t, label)).child(body).child(note))
+                .child(col(4.).min_w_0().trio(kpi_label(&t, label), body, note))
         };
         let aligned =
             |inner: Div| div().h(px(KPI_HEADLINE.line)).flex().items_end().child(inner.pb(px(lift)));
@@ -150,42 +145,42 @@ impl FoloApp {
         let ((p, pu), (b, bu)) = (count_si(m.params), bytes(m.bytes));
         let kpis = panel(&t)
             .flex()
-            .child(tile(
-                0.255,
-                "mAP50-95",
-                text(KPI_HEADLINE, t.text_primary)
-                    .h(px(KPI_HEADLINE.line))
-                    .tnum()
-                    .child(mm.as_ref().map_or("–".into(), |x| f3(x.map50_95))),
-                kpi_note(&t).whitespace_nowrap().ellipsis().child(match &head_ds {
-                    Some((d, split)) => format!("IoU 0.50–0.95 · {}", split_label(d, split, None)),
-                    None => "IoU 0.50–0.95".into(),
-                }),
-            ))
-            .child(vline(&t))
-            .child(small(
-                0.144,
-                "mAP50",
-                mm.as_ref().map_or("–".into(), |x| f3(x.map50)),
-                "",
-                "IoU 0.50".into(),
-            ))
-            .child(vline(&t))
-            .child(tile(
-                0.235,
-                "Precision / Recall",
-                aligned(metric_pair(
-                    &t,
-                    KPI_VALUE,
-                    mm.as_ref().map_or("–".into(), |x| format!("{:.3}", x.precision)),
-                    mm.as_ref().map_or("–".into(), |x| format!("{:.3}", x.recall)),
-                )),
-                kpi_note(&t).whitespace_normal().child(op_point),
-            ))
-            .child(vline(&t))
-            .child(small(0.144, "Parameters", p, pu, format!("{:.1} GFLOPs", m.flops_g).into()))
-            .child(vline(&t))
-            .child(small(0.144, "File size", b, bu, ".folo".into()));
+            .trio(
+                tile(
+                    0.255,
+                    "mAP50-95",
+                    text(KPI_HEADLINE, t.text_primary)
+                        .h(px(KPI_HEADLINE.line))
+                        .tnum()
+                        .child(mm.as_ref().map_or("–".into(), |x| f3(x.map50_95))),
+                    kpi_note(&t).nw().ellipsis().child(match &head_ds {
+                        Some((d, split)) => format!("IoU 0.50–0.95 · {}", split_label(d, split, None)),
+                        None => "IoU 0.50–0.95".into(),
+                    }),
+                ),
+                vline(&t),
+                small(0.144, "mAP50", mm.as_ref().map_or("–".into(), |x| f3(x.map50)), "", "IoU 0.50".into()),
+            )
+            .trio(
+                vline(&t),
+                tile(
+                    0.235,
+                    "Precision / Recall",
+                    aligned(metric_pair(
+                        &t,
+                        KPI_VALUE,
+                        mm.as_ref().map_or("–".into(), |x| format!("{:.3}", x.precision)),
+                        mm.as_ref().map_or("–".into(), |x| format!("{:.3}", x.recall)),
+                    )),
+                    kpi_note(&t).wrap().child(op_point),
+                ),
+                vline(&t),
+            )
+            .trio(
+                small(0.144, "Parameters", p, pu, format!("{:.1} GFLOPs", m.flops_g).into()),
+                vline(&t),
+                small(0.144, "File size", b, bu, ".folo".into()),
+            );
 
         let export_cli = self.export_cli_panel(&m, window, cx);
         let eval = self.store.evals.get(id).cloned();
@@ -210,15 +205,15 @@ impl FoloApp {
                         "Evaluation isn't available on this server",
                         "Its PR curves and confusion matrix need a server that evaluates models. `folo val` prints its metrics in a terminal.",
                     ))
-                    .into_any_element(),
+                    .any(),
             ],
             Some(Load::Failed(e)) => vec![self.error_panel(&e, "eval-retry", window, cx)],
-            _ => vec![div().h(px(360.)).child(skeleton(&t, "eval")).into_any_element()],
+            _ => vec![div().h(px(360.)).child(skeleton(&t, "eval")).any()],
         };
         self.page_frame(&t, header, col(16.).child(kpis).children(mid).pair(details, export_cli), cx)
     }
 
-    fn export_menu(&mut self, m: &Model, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn export_menu(&mut self, m: &Model, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let open = self.export_open;
         let any_busy = self.exporting.iter().any(|(id, _)| id == &m.id);
@@ -257,10 +252,7 @@ impl FoloApp {
                 "model-export",
                 if any_busy { "Exporting…" } else { "Export" },
                 "icons/download.svg",
-                move |this, _, cx| {
-                    open_menu(this, !this.export_open, first_usable);
-                    cx.notify();
-                },
+                move |this, _, _| open_menu(this, !this.export_open, first_usable),
             )
             .capture_key_down(cx.listener(move |this, ev: &folo_ui::KeyDownEvent, _, cx| {
                 if this.export_open && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
@@ -320,15 +312,15 @@ impl FoloApp {
                             cx.notify();
                         }
                     }))
-                    .p(px(4.))
+                    .pad(4.)
                     .surface_box(t.bg_overlay, t.line_default, radius::LG)
                     .shadow(t.shadow_lg())
                     .children(options.into_iter().enumerate().map(|(i, (fmt, label, detail))| {
                         let (id, busy) = (mid.clone(), is_busy(fmt));
                         col(2.)
-                            .id(SharedString::from(format!("export-{fmt}")))
+                            .id(format!("export-{fmt}"))
                             .pad_xy(10., 8.)
-                            .rounded(px(radius::MD))
+                            .rad(radius::MD)
                             .when(busy, |d| d.cursor_not_allowed().opacity(0.65))
                             .when(!busy, |d| {
                                 d.cursor_pointer()
@@ -357,12 +349,12 @@ impl FoloApp {
                                     }),
                                 sm_tnum(t.text_tertiary, detail),
                             )
-                            .into_any_element()
+                            .any()
                     })),
             )
             .with_priority(2)
         });
-        div().relative().child(trigger).children(menu).into_any_element()
+        div().relative().child(trigger).children(menu).any()
     }
 }
 

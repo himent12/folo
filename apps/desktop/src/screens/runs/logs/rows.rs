@@ -13,7 +13,7 @@ use folo_ui::{
 use super::{level_tag, log_fields};
 use crate::api::{LogLevel, LogLine, time};
 use crate::theme::{Theme, ty};
-use crate::ui::LayoutExt;
+use crate::ui::{AnyExt, LayoutExt};
 
 const LOG_PAD_Y: f32 = 2.;
 const LOG_LINE_H: f32 = 17.;
@@ -99,11 +99,13 @@ fn build_log_row(t: &Theme, row: &FormattedLog, fixed_h: Option<Pixels>) -> AnyE
                 .flex()
                 .flex_wrap()
                 .gap_x(px(LOG_FIELD_GAP))
-                .children(row.fields.iter().map(|(f, long)| {
-                    div().max_w_full().when(!*long, |d| d.whitespace_nowrap()).child(f.clone())
-                })),
+                .children(
+                    row.fields
+                        .iter()
+                        .map(|(f, long)| div().max_w_full().when(!*long, |d| d.nw()).child(f.clone())),
+                ),
         )
-        .into_any_element()
+        .any()
 }
 
 /// Recover the unrounded logical height of a measured log row from `layout_as_root`'s
@@ -405,11 +407,10 @@ mod tests {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let t = theme(cx);
                 let body = if self.virtualized {
-                    VirtualLogRows { view: Rc::clone(&self.view), t, fallback_width: px(520.) }
-                        .into_any_element()
+                    VirtualLogRows { view: Rc::clone(&self.view), t, fallback_width: px(520.) }.any()
                 } else {
                     let v = self.view.borrow();
-                    div().children(v.rows.iter().map(|r| build_log_row(&t, r, None))).into_any_element()
+                    div().children(v.rows.iter().map(|r| build_log_row(&t, r, None))).any()
                 };
                 let scroller = div()
                     .id("test-log-scroll")

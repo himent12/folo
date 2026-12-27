@@ -8,15 +8,11 @@ use std::sync::Arc;
 use crate::screens::kit::prelude::*;
 use folo_ui::AccessibleRole;
 
-use super::{class_name, row, wrap_between, wrap_row};
+use super::{row, wrap_between, wrap_row};
 use crate::api::{Model, ModelEval, PrCurve, Split};
-use crate::app::FoloApp;
 use crate::charts::{HoverFn, LineChart, Series, line_chart};
-use crate::controls::{Btn, tip};
+use crate::controls::tip;
 use crate::screens::playground::{calibrated_classes, fmt_threshold};
-use crate::store::Load;
-use crate::theme::{radius, theme};
-use crate::ui::*;
 
 const PLOT_H: f32 = 300.;
 
@@ -77,7 +73,7 @@ fn pr_readout(
 
 impl FoloApp {
     /// Class id of the currently focused per-class table row (`pc-row-<class>`), if any.
-    pub(super) fn focused_pc_class(&self, window: &Window, cx: &Context<Self>) -> Option<u32> {
+    pub(super) fn focused_pc_class(&self, window: &Window, cx: &Cx<'_>) -> Option<u32> {
         let active = window.focused(cx)?;
         self.focus.borrow().iter().find_map(|(k, fh)| {
             (fh == &active).then(|| k.as_ref().strip_prefix("pc-row-")?.parse::<u32>().ok()).flatten()
@@ -97,8 +93,8 @@ impl FoloApp {
         ev: &Arc<ModelEval>,
         prepared: &Arc<super::eval_cache::PreparedEval>,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let focused_class = self.focused_pc_class(window, cx);
         let iso = self.pr_isolated(ev, focused_class);
@@ -160,7 +156,7 @@ impl FoloApp {
                     }
                     None => rest.map_or("–".into(), |a| format!("AP50 {a:.3}")),
                 };
-                row(6.).child(swatch).child(sm(t.text_secondary, label)).child(sm_tnum(t.text_primary, v))
+                row(6.).trio(swatch, sm(t.text_secondary, label), sm_tnum(t.text_primary, v))
             };
         let mut legend = div().wrap_gaps(16., 4.).min_h(px(28.)).px(px(16.)).pt(px(8.)).child(reading(
             "All classes".into(),
@@ -178,7 +174,7 @@ impl FoloApp {
         if let Some(r) = hover {
             legend = legend.child(sm_tnum(t.text_tertiary, format!("at recall {r:.2}")));
         }
-        let plot = div().col().min_w_0().child(legend).child(self.chart_group(
+        let plot = div().col().min_w_0().pair(legend, self.chart_group(
             "pr-chart",
             0.01,
             1.0,
@@ -232,9 +228,9 @@ impl FoloApp {
                             t.calibrate_model_thresholds(mid.clone(), dsid.clone(), cal_split, cx)
                         },
                     )
-                    .tooltip(tip("Run per-class optimal F1 confidence sweep via POST /api/val", None))
+                    .tip("Run per-class optimal F1 confidence sweep via POST /api/val")
                 }
-                .into_any_element()
+                .any()
             });
             let mid = m.id.clone();
             let open_pg_btn = (cal_ready || best_conf.is_some()).then(|| {
@@ -253,7 +249,7 @@ impl FoloApp {
                     },
                     None,
                 ))
-                .into_any_element()
+                .any()
             });
             (cal_btn, open_pg_btn)
         };
@@ -270,7 +266,7 @@ impl FoloApp {
                             "Calibration found no useful confidence threshold on this split."
                         },
                     ))
-                    .into_any_element(),
+                    .any(),
             ),
             Some(Load::Ready(cal)) => {
                 let mid_copy = m.id.clone();
@@ -283,16 +279,15 @@ impl FoloApp {
                 let count = calibrated_classes(&cal).count();
                 let extra = count.saturating_sub(6);
                 let chips = calibrated_classes(&cal).take(6).map(|ct| {
-                    row(4.)
-                        .pad_xy(6., 2.)
-                        .surface_box(t.bg_inset, t.line_subtle, radius::SM)
-                        .child(div().size(px(6.)).rounded_full().bg(t.class_stroke(ct.class)))
-                        .child(xs(t.text_secondary, name(ct.class)))
-                        .child(xs_tnum(t.text_primary, fmt_threshold(ct.best_conf)))
+                    row(4.).pad_xy(6., 2.).surface_box(t.bg_inset, t.line_subtle, radius::SM).trio(
+                        div().size(px(6.)).rounded_full().bg(t.class_stroke(ct.class)),
+                        xs(t.text_secondary, name(ct.class)),
+                        xs_tnum(t.text_primary, fmt_threshold(ct.best_conf)),
+                    )
                 });
                 Some(
                     bar_style(wrap_between(10.), t.bg_raised)
-                        .child(
+                        .pair(
                             wrap_row(8.)
                                 .child(
                                     sm_tnum(
@@ -310,9 +305,9 @@ impl FoloApp {
                                 .child_if(count < cal.per_class.len(), || {
                                     sm_wrap(t.text_secondary, "Classes with zero F1 use the global cutoff.")
                                 }),
+                            copy_btn,
                         )
-                        .child(copy_btn)
-                        .into_any_element(),
+                        .any(),
                 )
             }
             Some(Load::Failed(err)) => {
@@ -329,7 +324,7 @@ impl FoloApp {
                                 .grow(),
                         )
                         .children(retry_btn)
-                        .into_any_element(),
+                        .any(),
                 )
             }
             _ => None,
@@ -364,7 +359,7 @@ impl FoloApp {
                         .child(table),
                 )
             })
-            .into_any_element()
+            .any()
     }
 }
 

@@ -11,15 +11,12 @@ mod tables;
 use crate::screens::kit::prelude::*;
 
 use crate::api::{GpuInfo, SystemInfo};
-use crate::theme::{Theme, radius};
-use crate::ui::{LayoutExt, bytes, gpu_label};
 
 #[cfg(test)]
 pub(crate) use datasets::card_facts;
 pub(crate) use datasets::dataset_problem;
 
 pub(in crate::screens) use crate::screens::kit;
-pub(super) use kit::*;
 
 pub(super) fn ov_panel(t: &Theme) -> Div {
     panel_col(t).grow()
@@ -29,12 +26,12 @@ pub(super) fn ov_table_head(t: &Theme) -> Div {
 }
 pub(super) fn ov_table_row(t: &Theme, key: &str, focus_text: Option<String>) -> S {
     hstack(12.)
-        .id(SharedString::from(key.to_string()))
+        .id(key.to_string())
         .when_some(focus_text, |d, s| d.child(crate::controls::focus_tip(t, s, 36.)))
         .h(px(36.))
         .mx(px(4.))
         .px(px(12.))
-        .rounded(px(radius::MD))
+        .rad(radius::MD)
         .click_bg(t)
 }
 pub(super) fn mem_meter_data(s: &SystemInfo) -> (f32, String) {

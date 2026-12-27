@@ -214,8 +214,9 @@ fn rl_default_and_select_all_respect_action_space_compatibility() {
     });
 }
 
-struct CountingRlBackend {
-    inner: Arc<crate::api::mock::MockBackend>,
+crate::struct_defaults! {
+struct CountingRlBackend => fn init() {
+    inner: Arc<crate::api::mock::MockBackend> = crate::app::test_helpers::mock(),
     runs_fetches: AtomicUsize,
     policies_fetches: AtomicUsize,
     base_models_fetches: AtomicUsize,
@@ -225,27 +226,19 @@ struct CountingRlBackend {
     metrics_gate: std::sync::Mutex<Option<Arc<crate::app::test_helpers::CallGate>>>,
     next_events: std::sync::Mutex<Option<RlSubscription>>,
 }
+}
 
 impl CountingRlBackend {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
-            inner: crate::app::test_helpers::mock(),
-            runs_fetches: AtomicUsize::new(0),
-            policies_fetches: AtomicUsize::new(0),
-            base_models_fetches: AtomicUsize::new(0),
-            metrics_fetches: AtomicUsize::new(0),
-            last_amp: Default::default(),
-            metrics_override: Default::default(),
-            metrics_gate: Default::default(),
-            next_events: Default::default(),
-        })
+        Arc::new(Self::init())
     }
 
     fn reset_counts(&self) {
-        self.runs_fetches.store(0, Ordering::SeqCst);
-        self.policies_fetches.store(0, Ordering::SeqCst);
-        self.base_models_fetches.store(0, Ordering::SeqCst);
-        self.metrics_fetches.store(0, Ordering::SeqCst);
+        for c in
+            [&self.runs_fetches, &self.policies_fetches, &self.base_models_fetches, &self.metrics_fetches]
+        {
+            c.store(0, Ordering::SeqCst);
+        }
     }
 }
 

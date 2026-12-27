@@ -8,11 +8,6 @@ use super::{
     run_agent_summary, unlabeled_count,
 };
 use crate::api::*;
-use crate::app::FoloApp;
-use crate::controls::Btn;
-use crate::store::Load;
-use crate::theme::{Theme, radius};
-use crate::ui::*;
 
 impl FoloApp {
     pub(super) fn label_agent_rail(
@@ -20,18 +15,17 @@ impl FoloApp {
         t: &Theme,
         job: &LabelJob,
         stacked: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let agent = self.label_agent_card(t, job, stacked, window, cx);
-        let details =
-            vstack(12.).pair(self.label_info_card(t, job), self.label_logs_card(t, &job.id, window, cx));
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
+        let agent = self.label_agent_card(t, job, stacked, w, cx);
+        let details = vstack(12.).pair(self.label_info_card(t, job), self.label_logs_card(t, &job.id, w, cx));
         if stacked {
             super::row(16.).items_start().pair(flex_cell(agent), details.grow())
         } else {
             vstack(12.).pair(agent, details)
         }
-        .into_any_element()
+        .any()
     }
 
     fn label_agent_card(
@@ -40,8 +34,8 @@ impl FoloApp {
         job: &LabelJob,
         stacked: bool,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let agents = self.label.agents.ready().map(Vec::as_slice);
         let section = if job.status.is_active()
             && let Some(run) = &job.run
@@ -62,7 +56,7 @@ impl FoloApp {
                 move |this, _, cx| this.stop_label_run(&jid, cx),
             );
             vstack(10.)
-                .p(px(14.))
+                .pad(14.)
                 .child(
                     div()
                         .row()
@@ -78,12 +72,14 @@ impl FoloApp {
                             xs_tnum(t.danger_text, format!("{} failed", int(run.failed)))
                         }),
                 )
-                .child(progress(t, ratio, t.accent_fill(), 4.))
-                .child(xs(
-                    t.text_secondary,
-                    format!("{} · {} effort", run_agent_summary(run, agents), run.effort.as_str()),
-                ))
-                .child(stop_btn)
+                .trio(
+                    progress(t, ratio, t.accent_fill(), 4.),
+                    xs(
+                        t.text_secondary,
+                        format!("{} · {} effort", run_agent_summary(run, agents), run.effort.as_str()),
+                    ),
+                    stop_btn,
+                )
         } else {
             let selected_agent = agents.and_then(|list| {
                 self.label
@@ -120,14 +116,14 @@ impl FoloApp {
                 why_disabled,
                 move |this, _, cx| this.start_label_run(&jid, scope, cx),
             );
-            let mut run_col = vstack(10.).p(px(14.));
+            let mut run_col = vstack(10.).pad(14.);
             if let Some(run) = &job.run
                 && run.outcome == Some(LabelOutcome::Failed)
             {
                 run_col = run_col.child(
                     vstack(4.)
-                        .p(px(10.))
-                        .rounded(px(radius::MD))
+                        .pad(10.)
+                        .rad(radius::MD)
                         .bg(t.danger_muted)
                         .child(sm(t.danger_text, format!("{} stopped", run.agent.display_name())).med())
                         .child_some(run.error.clone(), |e| xs(t.danger_text, e).wrap())
@@ -147,7 +143,7 @@ impl FoloApp {
                     if !a.available
                         && let Some(hint) = &a.hint
                     {
-                        run_col = run_col.child(xs(t.warning_text, hint.clone()).whitespace_normal());
+                        run_col = run_col.child(xs(t.warning_text, hint.clone()).wrap());
                     }
                     if !a.models.is_empty() {
                         let model_sel = ui.agent_model("label-model", a, self.label.model_idx, |app, i| {
@@ -165,9 +161,8 @@ impl FoloApp {
                         a.models.get(self.label.model_idx - 1).is_some_and(|m| m.fast)
                     };
                     if can_fast {
-                        let fast_sw = ui.switch("label-fast", self.label.fast, |this, _, cx| {
-                            this.label.fast = !this.label.fast;
-                            cx.notify();
+                        let fast_sw = ui.switch("label-fast", self.label.fast, |this, _, _| {
+                            this.label.fast = !this.label.fast
                         });
                         run_col = run_col.child(
                             hstack(8.)
@@ -180,10 +175,9 @@ impl FoloApp {
                             "label-scope",
                             &["Unlabeled", "All"],
                             usize::from(self.label.scope == LabelScope::All),
-                            |this, i, cx| {
+                            |this, i, _| {
                                 this.label.scope =
                                     if i == 1 { LabelScope::All } else { LabelScope::Unlabeled };
-                                cx.notify();
                             },
                         );
                         run_col = run_col.child(field_xs(t, "Scope", scope_seg));
@@ -198,8 +192,8 @@ impl FoloApp {
             if let Some(err) = &self.label.start_error {
                 run_col = run_col.child(
                     div()
-                        .p(px(8.))
-                        .rounded(px(radius::SM))
+                        .pad(8.)
+                        .rad(radius::SM)
                         .bg(t.danger_muted)
                         .child(xs(t.danger_text, err.message.clone()).wrap()),
                 );
@@ -218,14 +212,13 @@ impl FoloApp {
                 |this, w, cx| {
                     this.page_scroll.set_offset(Default::default());
                     this.focus_key("label-jump-agent", w, cx);
-                    cx.notify();
                 },
             )
         });
-        panel_col(t).pair(panel_header(t, "Agent").children(back), section).into_any_element()
+        panel_col(t).pair(panel_header(t, "Agent").children(back), section).any()
     }
 
-    fn label_info_card(&self, t: &Theme, job: &LabelJob) -> AnyElement {
+    fn label_info_card(&self, t: &Theme, job: &LabelJob) -> El {
         let empty = job.instructions.is_empty();
         let instr: SharedString = if empty {
             "No extra instructions — the agent uses class names alone.".into()
@@ -235,7 +228,7 @@ impl FoloApp {
         panel_col(t)
             .pair(
                 panel_header(t, "Classes & instructions"),
-                vstack(10.).p(px(14.)).pair(
+                vstack(10.).pad(14.).pair(
                     div()
                         .flex()
                         .flex_wrap()
@@ -244,17 +237,11 @@ impl FoloApp {
                     xs(if empty { t.text_tertiary } else { t.text_secondary }, instr).wrap(),
                 ),
             )
-            .into_any_element()
+            .any()
     }
 
-    fn label_logs_card(
-        &self,
-        t: &Theme,
-        job_id: &str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let empty = |msg| div().p(px(12.)).child(xs(t.text_tertiary, msg)).into_any_element();
+    fn label_logs_card(&self, t: &Theme, job_id: &str, w: &Window, cx: &mut Cx<'_>) -> El {
+        let empty = |msg| div().pad(12.).child(xs(t.text_tertiary, msg)).any();
         let logs = self.label.logs.get(job_id);
         let retry_anchor =
             passing_anchor(self, "label-logs-retry", logs.is_some_and(|l| l.error().is_some()), cx);
@@ -262,12 +249,12 @@ impl FoloApp {
             Some(Load::Failed(err)) => {
                 let jid = job_id.to_string();
                 let retry = self
-                    .kit(window, cx)
+                    .kit(w, cx)
                     .retry("label-logs-retry", move |this, _, cx| this.retry_label_logs(&jid, cx));
                 vstack(8.)
-                    .p(px(12.))
+                    .pad(12.)
                     .pair(xs(t.danger_text, err.message.clone()).wrap(), div().row().child(retry))
-                    .into_any_element()
+                    .any()
             }
             Some(Load::Ready(list)) if list.is_empty() => empty("No log entries yet."),
             Some(Load::Ready(list)) => vstack(4.)
@@ -275,7 +262,7 @@ impl FoloApp {
                 .max_h(px(160.))
                 .overflow_y_scroll()
                 .track_scroll(&self.label.logs_scroll)
-                .p(px(10.))
+                .pad(10.)
                 .children(list.iter().rev().take(40).rev().map(|line| {
                     let color = match line.level {
                         LogLevel::Error => t.danger_text,
@@ -285,13 +272,9 @@ impl FoloApp {
                     };
                     xs(color, line.message.clone()).mono().wrap()
                 }))
-                .into_any_element(),
+                .any(),
             None | Some(Load::Idle | Load::Loading) => empty("Loading logs…"),
         };
-        panel_col(t)
-            .child(panel_header(t, "Activity log"))
-            .children(retry_anchor)
-            .child(body)
-            .into_any_element()
+        panel_col(t).child(panel_header(t, "Activity log")).children(retry_anchor).child(body).any()
     }
 }

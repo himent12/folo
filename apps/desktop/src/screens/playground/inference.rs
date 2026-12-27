@@ -9,10 +9,7 @@ use folo_vision::{PredictOptions, TileConfig, TtaConfig};
 
 use super::{between, col, hover_bg, label_med, row};
 use crate::api::ScoredBox;
-use crate::app::FoloApp;
 use crate::screens::bench::box_iou;
-use crate::theme::theme;
-use crate::ui::*;
 
 /// Match Studio's enhanced candidate pool. Fusion uses even the low-confidence boxes.
 pub(crate) const CANDIDATES: u32 = 30_000;
@@ -84,34 +81,20 @@ enum Mode {
     Tta,
 }
 
+crate::struct_defaults! {
 /// Remember each mode's tuning when switching back to it. Only active settings go on the wire.
 #[derive(Clone, Copy)]
 pub(crate) struct PlayInference {
-    pub(crate) preset: crate::api::InferencePreset,
+    pub(crate) preset: crate::api::InferencePreset = crate::api::InferencePreset::Balanced,
     pub(super) expanded: bool,
     resume_on_health: bool,
     mode: Mode,
-    size: usize,
-    overlap: usize,
-    full_image: bool,
-    multi: bool,
-    flip: bool,
+    size: usize = 2,
+    overlap: usize = 2,
+    full_image: bool = true,
+    multi: bool = true,
+    flip: bool = true,
 }
-
-impl Default for PlayInference {
-    fn default() -> Self {
-        Self {
-            preset: crate::api::InferencePreset::Balanced,
-            expanded: false,
-            resume_on_health: false,
-            mode: Mode::Standard,
-            size: 2,
-            overlap: 2,
-            full_image: true,
-            multi: true,
-            flip: true,
-        }
-    }
 }
 
 /// Public prediction metadata, independent of the device that produced the result.
@@ -229,7 +212,7 @@ impl FoloApp {
     }
 
     /// A reconnect can point to a mock or older server. Discard results from the former method.
-    pub(crate) fn reconcile_play_capabilities(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reconcile_play_capabilities(&mut self, cx: &mut Cx<'_>) {
         if self.simulated_predictions() && self.play_target.take().is_some() {
             self.play_inference.standard();
             self.refresh_play_inference(cx);
@@ -253,7 +236,7 @@ impl FoloApp {
         }
     }
 
-    fn change_inference(&mut self, update: impl FnOnce(&mut PlayInference), cx: &mut Context<Self>) {
+    fn change_inference(&mut self, update: impl FnOnce(&mut PlayInference), cx: &mut Cx<'_>) {
         let before = self.play_inference.active();
         update(&mut self.play_inference);
         if self.play_inference_unavailable().is_some() {
@@ -266,11 +249,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub(super) fn play_inference_controls(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn play_inference_controls(&mut self, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let opts = self.play_inference;
         let summary = opts.active().map(Enhancement::label).unwrap_or_else(|| "Standard".into());
@@ -281,21 +260,22 @@ impl FoloApp {
                 12.,
                 t.text_tertiary,
             ))
-            .child(label_med(&t, "Inference"))
-            .child(folo_ui::div().flex_1())
-            .child(sm(if opts.mode == Mode::Standard { t.text_tertiary } else { t.accent_text }, summary));
-        let toggle = self.kit(window, cx).bind_sm(header, "play-inference", |app, _, cx| {
-            app.play_inference.expanded = !app.play_inference.expanded;
-            cx.notify();
+            .trio(
+                label_med(&t, "Inference"),
+                folo_ui::div().flex_1(),
+                sm(if opts.mode == Mode::Standard { t.text_tertiary } else { t.accent_text }, summary),
+            );
+        let toggle = self.kit(w, cx).bind_sm(header, "play-inference", |app, _, _| {
+            app.play_inference.expanded = !app.play_inference.expanded
         });
         let mut body = col(8.).child(toggle);
         if !opts.expanded {
-            return body.into_any_element();
+            return body.any();
         }
 
         let reason = self.play_inference_unavailable();
         let why = reason.map(SharedString::from);
-        let mut ui = self.kit(window, cx);
+        let mut ui = self.kit(w, cx);
         body = body.child(ui.seg_fill(
             "play-method",
             &["Standard", "SAHI", "TTA"],
@@ -325,66 +305,64 @@ impl FoloApp {
                 .w_full(),
             ),
             Mode::Sahi => body
-                .child(label_med(&t, "Tile size (px)"))
-                .child(ui.seg_fill(
-                    "play-tile-size",
-                    &["320", "512", "640", "1024"],
-                    opts.size,
-                    &[],
-                    change(|cfg, i| cfg.size = i),
-                ))
-                .child(label_med(&t, "Overlap"))
-                .child(ui.seg_fill(
-                    "play-overlap",
-                    &["0%", "10%", "20%", "30%"],
-                    opts.overlap,
-                    &[],
-                    change(|cfg, i| cfg.overlap = i),
-                ))
-                .child(toggle(
-                    "Full image pass",
-                    ui.switch("play-full", opts.full_image, |app, _, cx| {
-                        app.change_inference(|cfg| cfg.full_image = !cfg.full_image, cx);
-                    }),
-                ))
-                .child(
+                .trio(
+                    label_med(&t, "Tile size (px)"),
+                    ui.seg_fill(
+                        "play-tile-size",
+                        &["320", "512", "640", "1024"],
+                        opts.size,
+                        &[],
+                        change(|cfg, i| cfg.size = i),
+                    ),
+                    label_med(&t, "Overlap"),
+                )
+                .trio(
+                    ui.seg_fill(
+                        "play-overlap",
+                        &["0%", "10%", "20%", "30%"],
+                        opts.overlap,
+                        &[],
+                        change(|cfg, i| cfg.overlap = i),
+                    ),
+                    toggle(
+                        "Full image pass",
+                        ui.switch("play-full", opts.full_image, |app, _, cx| {
+                            app.change_inference(|cfg| cfg.full_image = !cfg.full_image, cx);
+                        }),
+                    ),
                     muted_wrap(
                         &t,
                         "Overlapping tiles help find small objects. A full pass also catches larger ones.",
                     )
                     .w_full(),
                 ),
-            Mode::Tta => body
-                .child(label_med(&t, "Scales"))
-                .child(ui.seg_fill(
+            Mode::Tta => body.child(label_med(&t, "Scales")).trio(
+                ui.seg_fill(
                     "play-scales",
                     &["3 scales", "1.0× only"],
                     usize::from(!opts.multi),
                     &[],
                     change(|cfg, i| cfg.multi = i == 0),
-                ))
-                .child(toggle(
+                ),
+                toggle(
                     "Horizontal flip",
                     ui.switch("play-flip", opts.flip, |app, _, cx| {
                         app.change_inference(|cfg| cfg.flip = !cfg.flip, cx);
                     }),
-                ))
-                .child(
-                    muted_wrap(
-                        &t,
-                        match (opts.multi, opts.flip) {
-                            (true, true) => {
-                                "Fuse detections at 0.83×, 1× and 1.17× and their mirrored views."
-                            }
-                            (true, false) => "Fuse detections at 0.83×, 1× and 1.17×.",
-                            (false, true) => "Fuse detections from the original and mirrored image.",
-                            (false, false) => "One view. Add a scale or flip to combine detections.",
-                        },
-                    )
-                    .w_full(),
                 ),
+                muted_wrap(
+                    &t,
+                    match (opts.multi, opts.flip) {
+                        (true, true) => "Fuse detections at 0.83×, 1× and 1.17× and their mirrored views.",
+                        (true, false) => "Fuse detections at 0.83×, 1× and 1.17×.",
+                        (false, true) => "Fuse detections from the original and mirrored image.",
+                        (false, false) => "One view. Add a scale or flip to combine detections.",
+                    },
+                )
+                .w_full(),
+            ),
         }
-        .into_any_element()
+        .any()
     }
 }
 

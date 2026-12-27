@@ -1,17 +1,13 @@
 //! Selects: dropdown trigger, listbox popup, and incremental keyboard typeahead.
 
+use crate::screens::kit::prelude::*;
 use std::time::{Duration, Instant};
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseMoveEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, relative,
-};
+use folo_ui::{ClickEvent, KeyDownEvent, MouseMoveEvent, relative};
 
 use super::{has_cmd_mods, tip};
-use crate::app::{FoloApp, focus_ring};
+use crate::app::focus_ring;
 use crate::theme::{radius, size as tsize, theme, ty};
-use crate::ui::*;
 
 pub(super) fn resolve_disabled(
     n: usize,
@@ -245,11 +241,11 @@ impl FoloApp {
         current: SharedString,
         options: Vec<(SharedString, Option<SharedString>)>,
         selected: usize,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
         on_select: OnSelect,
-    ) -> AnyElement {
-        self.select_full(key, current, options, selected, &[], &[], false, window, cx, on_select)
+    ) -> El {
+        self.select_full(key, current, options, selected, &[], &[], false, w, cx, on_select)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -263,9 +259,9 @@ impl FoloApp {
         classes: &[Option<u32>],
         compact: bool,
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
         on_select: OnSelect,
-    ) -> AnyElement {
+    ) -> El {
         let t = theme(cx);
         let trigger_h = if compact { tsize::CONTROL_MD } else { tsize::CONTROL_LG };
         let class_of = |i: usize| classes.get(i).copied().flatten();
@@ -417,11 +413,11 @@ impl FoloApp {
                     .shadow(t.shadow_lg())
                     .child(
                         div()
-                            .id(SharedString::from(format!("{key}-menu")))
+                            .id(format!("{key}-menu"))
                             .max_h(px(max_h.max(64.)))
                             .overflow_y_scroll()
                             .track_scroll(&menu_scroll)
-                            .p(px(4.))
+                            .pad(4.)
                             .col()
                             .gap(px(1.))
                             .children(options.into_iter().enumerate().map(|(i, (label, detail))| {
@@ -429,13 +425,13 @@ impl FoloApp {
                                     (on_select.clone(), i == selected, i == hl, off[i].clone());
                                 let (dead, has_detail) = (why.is_some(), detail.is_some());
                                 div()
-                                    .id(SharedString::from(format!("{key}-opt-{i}")))
+                                    .id(format!("{key}-opt-{i}"))
                                     .flex_none()
                                     .h(px(32.))
                                     .px(px(8.))
                                     .row()
                                     .gap(px(8.))
-                                    .rounded(px(radius::SM))
+                                    .rad(radius::SM)
                                     .when_some(why, |d, w| d.tooltip(tip(w, None)))
                                     .when(on && !lit, |d| d.bg(t.bg_selected))
                                     .when(lit && !on, |d| d.bg(t.bg_hover))
@@ -490,7 +486,7 @@ impl FoloApp {
             )
             .with_priority(2)
         });
-        div().relative().w_full().child(trigger).children(menu).into_any_element()
+        div().relative().w_full().child(trigger).children(menu).any()
     }
 }
 

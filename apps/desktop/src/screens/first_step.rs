@@ -1,9 +1,9 @@
 //! What an empty Runs or Models page asks for first: a dataset, then a run. The empty state says
 //! it and carries the button that does it.
 
-use folo_ui::{AnyElement, Context, IntoElement, Window};
+use folo_ui::{AnyElement, IntoElement, Window};
 
-use crate::app::{FoloApp, Route};
+use crate::app::{Cx, FoloApp, Route};
 
 /// The step a person on an empty server takes next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,13 +27,13 @@ pub fn first_step(datasets: Option<usize>, runs: Option<usize>) -> FirstStep {
 
 impl FoloApp {
     /// Open the folder picker on the Datasets page, including from empty states.
-    pub(in crate::screens) fn add_first_dataset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::screens) fn add_first_dataset(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         self.navigate(Route::Datasets, w, cx);
         self.add_dataset_folder(w, cx);
     }
 
     /// Open a fresh training form without preselecting a dataset.
-    pub(in crate::screens) fn start_new_run(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::screens) fn start_new_run(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         self.open_new_run(None, w, cx);
     }
 
@@ -48,15 +48,15 @@ impl FoloApp {
         &self,
         key: &str,
         step: FirstStep,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
     ) -> Option<AnyElement> {
         let button = match step {
             FirstStep::AddDataset => {
-                self.kit(window, cx).pri(key, "Add dataset", "icons/plus.svg", FoloApp::add_first_dataset)
+                self.kit(w, cx).pri(key, "Add dataset", "icons/plus.svg", FoloApp::add_first_dataset)
             }
             FirstStep::NewRun => {
-                self.kit(window, cx).pri(key, "New run", "icons/plus.svg", FoloApp::start_new_run)
+                self.kit(w, cx).pri(key, "New run", "icons/plus.svg", FoloApp::start_new_run)
             }
             FirstStep::Wait => return None,
         };

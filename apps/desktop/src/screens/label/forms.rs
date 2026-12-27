@@ -4,10 +4,7 @@ use crate::screens::kit::prelude::*;
 
 use super::{AppFn, class_pill, field_sm, panel_col, text_box};
 use crate::api::{ApiError, LabelJob};
-use crate::app::FoloApp;
 use crate::label::{LABEL_VAL_FRACTIONS, parse_class_list};
-use crate::theme::Theme;
-use crate::ui::*;
 
 impl FoloApp {
     fn folder_row(
@@ -16,11 +13,11 @@ impl FoloApp {
         input: folo_ui::Entity<crate::input::TextInput>,
         browse_key: &'static str,
         on_browse: impl AppFn,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
     ) -> Div {
-        let path_el = text_box(t, self, input, true, 34., window, cx).w_full();
-        let browse = self.kit(window, cx).sec(browse_key, "Browse…", "icons/folder-open.svg", on_browse);
+        let path_el = text_box(t, self, input, true, 34., w, cx).w_full();
+        let browse = self.kit(w, cx).sec(browse_key, "Browse…", "icons/folder-open.svg", on_browse);
         hstack(8.).pair(flex_cell(path_el), browse)
     }
 
@@ -37,11 +34,11 @@ impl FoloApp {
         actions_pt: f32,
         on_cancel: impl AppFn,
         on_submit: impl AppFn,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let compact = prefix == "label-edit" && window.viewport_size().height < px(700.);
-        let mut ui = self.kit(window, cx);
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
+        let compact = prefix == "label-edit" && w.viewport_size().height < px(700.);
+        let mut ui = self.kit(w, cx);
         let cancel = ui.plain(&format!("{prefix}-cancel"), "Cancel", on_cancel);
         let submit = ui.opt_pri(
             &format!("{prefix}-submit"),
@@ -57,21 +54,16 @@ impl FoloApp {
             .when(!compact && actions_pt > 0., |d| d.items_center().pt(px(actions_pt)))
             .pair(cancel, submit);
         let header = panel_header(t, title);
-        let fields = body.p(px(16.)).children(err.map(|e| error_note(t, e.message.clone(), e.hint.clone())));
+        let fields = body.pad(16.).children(err.map(|e| error_note(t, e.message.clone(), e.hint.clone())));
         if compact {
-            panel_col(t).pair(header.child(actions), fields).into_any_element()
+            panel_col(t).pair(header.child(actions), fields).any()
         } else {
-            panel_col(t).pair(header, fields.child(actions)).into_any_element()
+            panel_col(t).pair(header, fields.child(actions)).any()
         }
     }
 
-    pub(super) fn new_label_job_form(
-        &self,
-        t: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(form) = self.label.new_job.as_ref() else { return div().into_any_element() };
+    pub(super) fn new_label_job_form(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
+        let Some(form) = self.label.new_job.as_ref() else { return div().any() };
         let edit = form.editing.is_some();
         let compact = edit && window.viewport_size().height < px(700.);
         let classes_preview = parse_class_list(&form.classes.read(cx).text());
@@ -91,12 +83,10 @@ impl FoloApp {
         });
         // Keep the review canvas in view on short windows. Fields wrap if space runs out.
         let instructions = field_sm(t, "Instructions for the agent (optional)", instr_el);
-        let fields = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(12.))
-            .child(field_sm(t, "Name", name_el).grow_from(200.))
-            .child(field_sm(t, "Classes (comma-separated)", classes_el).grow_from(260.));
+        let fields = div().flex().flex_wrap().gap(px(12.)).pair(
+            field_sm(t, "Name", name_el).grow_from(200.),
+            field_sm(t, "Classes (comma-separated)", classes_el).grow_from(260.),
+        );
         let mut below = None;
         let fields = if compact {
             fields.child(instructions.grow_from(260.))
@@ -140,13 +130,8 @@ impl FoloApp {
         )
     }
 
-    pub(super) fn add_label_folder_form(
-        &self,
-        t: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(form) = self.label.add_folder.as_ref() else { return div().into_any_element() };
+    pub(super) fn add_label_folder_form(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
+        let Some(form) = self.label.add_folder.as_ref() else { return div().any() };
         let (path_inp, err, sub) = (form.path.clone(), form.error.clone(), form.submitting);
         let folder = self.folder_row(
             t,
@@ -185,9 +170,9 @@ impl FoloApp {
         t: &Theme,
         job: &LabelJob,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(form) = self.label.export_ds.as_ref() else { return div().into_any_element() };
+        cx: &mut Cx<'_>,
+    ) -> El {
+        let Some(form) = self.label.export_ds.as_ref() else { return div().any() };
         let name_el = text_box(t, self, form.name.clone(), false, 34., window, cx).w_full();
         let val_idx = form.val_idx.min(LABEL_VAL_FRACTIONS.len() - 1);
         let labeled = job.counts.labeled;

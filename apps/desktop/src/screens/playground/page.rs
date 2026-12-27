@@ -4,11 +4,7 @@ use crate::screens::kit::prelude::*;
 
 use super::{BatchQaFilter, col};
 use crate::api::{ImageInfo, ModelMetrics, PredictResponse, ScoredBox, Split};
-use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::screens::page_header;
-use crate::theme::theme;
-use crate::ui::{Tone, counted, operating_conf};
 use crate::viz::DrawBox;
 
 /// Picks up to `cap` validation images for the Playground sample strip: annotated images first, then
@@ -164,7 +160,7 @@ impl FoloApp {
     }
 
     /// Copies the currently filtered Playground detections (Single or Compare A/B) as formatted JSON.
-    pub(crate) fn copy_play_json(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn copy_play_json(&mut self, cx: &mut Cx<'_>) {
         let Some(built) = self.build_play_export_json() else { return };
         match built {
             Ok((json, _, summary)) => {
@@ -179,7 +175,7 @@ impl FoloApp {
         }
     }
 
-    pub fn playground(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn playground(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let no_models = self.store.models.ready().is_some_and(|m| m.is_empty());
         let blocked = self.open_image_blocked();
@@ -211,7 +207,7 @@ impl FoloApp {
                 ("Open a folder of images as a batch", None),
                 Self::pick_play_folder,
             );
-            vec![mode.into_any_element(), images.into_any_element(), folder.into_any_element()]
+            vec![mode.any(), images.any(), folder.any()]
         };
         let subtitle = if no_models {
             "Run a model on any image."
@@ -231,9 +227,8 @@ impl FoloApp {
             .size_full()
             .px(px(self.gutter()))
             .py(px(20.))
-            .child(header)
-            .child(div().flex_1().min_h_0().flex().gap(px(16.)).child(stage).children(side))
-            .into_any_element()
+            .pair(header, div().flex_1().min_h_0().flex().gap(px(16.)).child(stage).children(side))
+            .any()
     }
 
     fn active_det(
@@ -241,16 +236,16 @@ impl FoloApp {
         prefix: &str,
         n: usize,
         hover: Option<usize>,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
     ) -> Option<usize> {
-        let focused = (0..n).find(|i| self.fh(format!("{prefix}-{i}"), cx).is_focused(window));
+        let focused = (0..n).find(|i| self.fh(format!("{prefix}-{i}"), cx).is_focused(w));
         let hover = hover.filter(|&i| i < n);
         if self.kb { focused.or(hover) } else { hover.or(focused) }
     }
 
     /// The detection being inspected: under the pointer, or a keyboard-focused row.
-    pub fn play_active(&self, window: &Window, cx: &mut Context<Self>) -> Option<usize> {
+    pub fn play_active(&self, window: &Window, cx: &mut Cx<'_>) -> Option<usize> {
         let n = self
             .play_pred
             .ready()
@@ -259,7 +254,7 @@ impl FoloApp {
     }
 
     /// The Model B detection being inspected in Compare mode.
-    pub fn play_active_b(&self, window: &Window, cx: &mut Context<Self>) -> Option<usize> {
+    pub fn play_active_b(&self, window: &Window, cx: &mut Cx<'_>) -> Option<usize> {
         let n = self.play_compare.pred_b.ready().map_or(0, |p| self.filter_detections_b(&p.boxes).len());
         self.active_det("det-b", n, self.play_compare.hover_b, window, cx)
     }
@@ -348,9 +343,7 @@ mod tests {
 
         let mut h = AppHarness::open_keys(1280., 800., crate::theme::Mode::Dark);
         let classes: Vec<String> = (0..80).map(|i| format!("part_{i:02}")).collect();
-        h.drive_settle(|this, w, cx| {
-            this.navigate(Route::Playground, w, cx);
-        });
+        h.drive_settle(|this, w, cx| this.navigate(Route::Playground, w, cx));
         h.drive_settle(|this, _w, cx| {
             if let Some(models) = this.store.models.ready_mut() {
                 for m in models.iter_mut() {

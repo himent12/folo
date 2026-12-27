@@ -8,9 +8,7 @@ use folo_ui::{Bounds, FocusHandle, KeyDownEvent, Point, canvas, uniform_list};
 
 use super::{col, row};
 use crate::api::{Dataset, ImageInfo, Split, SplitsExt};
-use crate::app::{FoloApp, act};
 use crate::theme::{radius, size as tsize, theme};
-use crate::ui::*;
 
 const GAP: f32 = 8.;
 const TILE_SIZES: [f32; 3] = [120., 168., 240.];
@@ -27,12 +25,7 @@ pub(crate) struct GridFocus {
 }
 
 impl FoloApp {
-    pub(super) fn image_browser(
-        &mut self,
-        ds: &Dataset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn image_browser(&mut self, ds: &Dataset, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let id = ds.id.clone();
         if self.ds_img_dataset.as_deref() != Some(id.as_str()) {
@@ -77,7 +70,7 @@ impl FoloApp {
         let narrow = window.viewport_size().width < px(1120.);
         let picker = w_fix(if narrow { 104. } else { 116. })
             .id("ds-class-pick")
-            .tooltip(tip0("Show only images with a box of this class"))
+            .tip("Show only images with a box of this class")
             .child(self.kit(window, cx).compact_select(
                 "ds-class",
                 current,
@@ -142,19 +135,19 @@ impl FoloApp {
                     .mb(px(12.))
                     .pad_xy(12., 8.)
                     .surface_box(t.warning_muted, crate::theme::alpha(t.warning_solid, 0.35), radius::MD)
-                    .child(icon("icons/circle-alert.svg", 14., t.warning_text))
-                    .child(
+                    .trio(
+                        icon("icons/circle-alert.svg", 14., t.warning_text),
                         div()
                             .id("ds-page-error")
                             .grow()
-                            .tooltip(tip0(msg.clone()))
+                            .tip(msg.clone())
                             .child(sm(t.warning_text, msg).ellipsis()),
+                        retry,
                     )
-                    .child(retry)
-                    .into_any_element(),
+                    .any(),
             )
         } else {
-            self.passing_stop("ds-page-retry", false, cx).map(|fh| div().track_focus(&fh).into_any_element())
+            self.passing_stop("ds-page-retry", false, cx).map(|fh| div().track_focus(&fh).any())
         };
         let img_search = self.search_field(
             "ds-img-search",
@@ -180,11 +173,10 @@ impl FoloApp {
                     sort_opts,
                     sort_sel,
                     &[],
-                    move |this, i, cx| {
+                    move |this, i, _| {
                         this.ds_img_dataset = Some(sort_ds.clone());
                         this.ds_img_sort = super::ImageSort::ALL[i];
                         this.reset_grid_scroll();
-                        cx.notify();
                     },
                 ),
             ))
@@ -208,7 +200,6 @@ impl FoloApp {
                     this.ds_scroll_anchor = None;
                     let fh = this.fh("ds-class", cx);
                     w.focus(&fh);
-                    cx.notify();
                 })
             });
             let reset_btn = filters_active.then(|| {
@@ -216,21 +207,18 @@ impl FoloApp {
                 ui.plain("ds-img-reset", "Reset", move |this, _, cx| {
                     this.reset_dataset_image_filters(&reset_id, cx)
                 })
-                .tooltip(tip0("Reset split, class, search and sort"))
-                .into_any_element()
+                .tip("Reset split, class, search and sort")
+                .any()
             });
             let boxes_switch = ui.toggle_switch("ds-boxes", boxes_on, |this| &mut this.ds_boxes);
             let size_seg = ui
-                .seg("ds-size", &["S", "M", "L"], size_at, |this, i, cx| {
+                .seg("ds-size", &["S", "M", "L"], size_at, |this, i, _| {
                     this.ds_tile = TILE_SIZES[i.min(2)];
                     this.ds_hover_tile = None;
-                    cx.notify();
                 })
-                .tooltip(tip0("Thumbnail size"));
-            let fit_seg = ui.seg("ds-fit", &["Fit", "Fill"], usize::from(ds_fill), |this, i, cx| {
-                this.ds_fill = i == 1;
-                cx.notify();
-            });
+                .tip("Thumbnail size");
+            let fit_seg =
+                ui.seg("ds-fit", &["Fit", "Fill"], usize::from(ds_fill), |this, i, _| this.ds_fill = i == 1);
             (seg, empty_chip, reset_btn, boxes_switch, size_seg, fit_seg)
         };
         let toolbar = div()
@@ -246,19 +234,16 @@ impl FoloApp {
                 div()
                     .id("ds-count")
                     .min_w_0()
-                    .tooltip(tip0(l.clone()))
+                    .tip(l.clone())
                     .child(sm_tnum(t.text_tertiary, l).nw().ellipsis())
             })
-            .child(
-                hstack(6.)
-                    .ml_auto()
-                    .flex_none()
-                    .child(hstack(6.).flex_none().pair(sm(t.text_secondary, "Boxes"), boxes_switch))
-                    .child(size_seg)
-                    .child(fit_seg),
-            );
+            .child(hstack(6.).ml_auto().flex_none().trio(
+                hstack(6.).flex_none().pair(sm(t.text_secondary, "Boxes"), boxes_switch),
+                size_seg,
+                fit_seg,
+            ));
         let body = if loading || (more && count == 0) {
-            div().flex_1().child(skeleton(&t, "grid")).into_any_element()
+            div().flex_1().child(skeleton(&t, "grid")).any()
         } else if count == 0 {
             if !more
                 && failed_page.is_none()
@@ -297,11 +282,7 @@ impl FoloApp {
                     w.focus(&folo_ui::Focusable::focus_handle(this.ds_img_search.read(cx), cx));
                 })
             });
-            panel(&t)
-                .flex_1()
-                .center()
-                .child(empty_state(&t, ic, title, body).children(empty_reset))
-                .into_any_element()
+            panel(&t).flex_1().center().child(empty_state(&t, ic, title, body).children(empty_reset)).any()
         } else {
             let cols = self.grid_cols();
             let width = f32::from(self.grid_width.get());
@@ -419,7 +400,7 @@ impl FoloApp {
                             );
                             let dsid = ds_id.clone();
                             let el = w_fix(cell_w)
-                                .id(SharedString::from(key.clone()))
+                                .id(key.clone())
                                 .tooltip({
                                     let (app, ds_id, img_id, class_names) =
                                         (app.clone(), ds_id.clone(), img_id.clone(), class_names.clone());
@@ -444,7 +425,7 @@ impl FoloApp {
                                     crate::controls::focus_tip(&t, tile_tip(meta, &class_names), row_h - GAP)
                                 })
                                 .h_full()
-                                .rounded(px(radius::MD))
+                                .rad(radius::MD)
                                 .cursor_pointer()
                                 .border_1()
                                 .border_color(folo_ui::transparent_black())
@@ -467,7 +448,7 @@ impl FoloApp {
                                     div()
                                         .absolute()
                                         .inset_0()
-                                        .rounded(px(radius::MD))
+                                        .rad(radius::MD)
                                         .overflow_hidden()
                                         .bg(if this.ds_fill {
                                             t.bg_inset
@@ -522,7 +503,7 @@ impl FoloApp {
                                 act(move |this, w, cx| this.open_inspector(dsid.to_string(), idx, w, cx)),
                             ));
                         }
-                        out.push(line.into_any_element());
+                        out.push(line.any());
                     }
                     out
                 }),
@@ -568,7 +549,7 @@ impl FoloApp {
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .child(
+                .pair(
                     canvas(
                         move |b, window, _| {
                             if b.size.width > px(0.)
@@ -585,11 +566,11 @@ impl FoloApp {
                     .left_0()
                     .right_0()
                     .h(px(1.)),
+                    grid,
                 )
-                .child(grid)
-                .into_any_element()
+                .any()
         };
-        col().flex_1().min_h_0().child(toolbar).children(failed_banner).child(body).into_any_element()
+        col().flex_1().min_h_0().child(toolbar).children(failed_banner).child(body).any()
     }
 
     pub(crate) fn grid_cols(&self) -> usize {

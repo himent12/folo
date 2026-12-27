@@ -4,16 +4,10 @@ use std::fmt::Display;
 use std::rc::Rc;
 
 use crate::api::{ApiError, CloudAvailability, CloudConnection, CloudConnectionStatus, CloudOffer};
-use crate::app::{FoloApp, Route, act};
-use crate::controls::Btn;
-use crate::theme::{Theme, radius};
-use crate::ui::{LayoutExt, Tone, fmt_price, offer_line, offer_summary, short_gpu};
+use crate::ui::{fmt_price, offer_line, offer_summary, short_gpu};
 
 use super::prelude::*;
-use super::{
-    AppFn, Cx, IdxFn, Opt, S, SelOpts, Str, empty_panel, hstack, loading_panel, nbsp_count, sm_wrap, tip,
-    tip0,
-};
+use super::{AppFn, IdxFn, Opt, tip, tip0};
 
 fn on_index(f: impl IdxFn) -> crate::controls::OnSelect {
     Rc::new(move |app, i, _, cx| f(app, i, cx))
@@ -27,125 +21,45 @@ pub struct ScreenUi<'a, 'w, 'c, 'b> {
 }
 
 impl ScreenUi<'_, '_, '_, '_> {
-    /// Styled button with an app-bound click handler.
-    pub fn btn(&mut self, k: &str, l: impl Str, kind: Btn, ic: impl Into<Opt>, f: impl AppFn) -> S {
-        self.app.button(k, l, kind, ic.into(), self.w, self.cx, act(f))
-    }
-    /// Secondary button with an app-bound click handler.
-    pub fn sec(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, f: impl AppFn) -> S {
-        self.btn(k, l, Btn::Secondary, ic, f)
-    }
-    /// Secondary button with a plain tooltip.
-    pub fn sec_tip(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, msg: impl Str, f: impl AppFn) -> S {
-        self.sec(k, l, ic, f).tooltip(tip0(msg))
-    }
-    /// Primary button with an app-bound click handler.
-    pub fn pri(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, f: impl AppFn) -> S {
-        self.btn(k, l, Btn::Primary, ic, f)
-    }
-    /// Secondary button disabled with a tooltip when `off` is `Some`.
-    pub fn opt_sec(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, off: Opt, f: impl AppFn) -> S {
-        self.opt(k, l, Btn::Secondary, ic, off, f)
-    }
-    /// Primary button disabled with a tooltip when `off` is `Some`.
-    pub fn opt_pri(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, off: Opt, f: impl AppFn) -> S {
-        self.opt(k, l, Btn::Primary, ic, off, f)
-    }
-    /// Secondary button that navigates to `route`.
-    pub fn nav_sec(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, route: Route) -> S {
-        self.sec(k, l, ic, move |this, w, cx| this.navigate(route.clone(), w, cx))
-    }
-    /// Icon-only button that navigates to `route`.
-    pub fn nav_ico(&mut self, k: &str, ic: &'static str, hint: &'static str, route: Route) -> S {
-        self.ico(k, ic, hint, move |this, w, cx| this.navigate(route.clone(), w, cx))
-    }
-    /// Iconless secondary button.
-    pub fn plain(&mut self, k: &str, l: impl Str, f: impl AppFn) -> S {
-        self.sec(k, l, None, f)
-    }
-    /// Secondary "Retry" button with a refresh icon.
-    pub fn retry(&mut self, k: &str, f: impl AppFn) -> S {
-        self.sec(k, "Retry", "icons/refresh-cw.svg", f)
-    }
-    /// Disabled button explaining why it is unavailable.
-    pub fn dis(&mut self, k: &str, l: impl Str, kind: Btn, ic: impl Into<Opt>, why: &'static str) -> S {
-        self.app.button_disabled(k, l, kind, ic.into(), why, self.w, self.cx)
-    }
-    /// Button that renders disabled when `off` is `Some(reason)`.
-    pub fn opt(&mut self, k: &str, l: impl Str, kind: Btn, ic: impl Into<Opt>, off: Opt, f: impl AppFn) -> S {
-        match off {
-            Some(why) => self.dis(k, l, kind, ic, why),
-            None => self.btn(k, l, kind, ic, f),
-        }
-    }
-    /// Button with an optional disabled reason, or a tooltip `(label, shortcut)` when enabled.
-    pub fn opt_tip(
-        &mut self,
-        k: &str,
-        l: impl Str,
-        kind: Btn,
-        ic: impl Into<Opt>,
-        off: Opt,
-        h: (impl Str, Opt),
-        f: impl AppFn,
-    ) -> S {
-        match off {
-            Some(why) => self.dis(k, l, kind, ic, why),
-            None => self.btn(k, l, kind, ic, f).tooltip(tip(h.0, h.1)),
-        }
-    }
-    /// Icon-only button with a tooltip/accessible hint.
-    pub fn ico(&mut self, k: &str, ic: &'static str, hint: &'static str, f: impl AppFn) -> S {
-        self.app.icon_button(k, ic, hint, self.w, self.cx, act(f))
-    }
-    /// Segmented control with all options enabled.
-    pub fn seg(&mut self, k: &str, items: &[&str], sel: usize, f: impl IdxFn) -> S {
-        self.seg_with(k, items, sel, &[], f)
-    }
-    /// The disabled reasons follow the same order as the segment labels.
-    pub fn seg_with(
-        &mut self,
-        k: &str,
-        items: &[&str],
-        sel: usize,
-        off: &[Option<SharedString>],
-        f: impl IdxFn,
-    ) -> S {
-        self.app.segmented(k, items, sel, false, off, self.w, self.cx, on_index(f))
-    }
-    /// Stretch segments across the field.
-    pub fn seg_fill(
-        &mut self,
-        k: &str,
-        items: &[&str],
-        sel: usize,
-        off: &[Option<SharedString>],
-        f: impl IdxFn,
-    ) -> S {
-        self.app.segmented(k, items, sel, true, off, self.w, self.cx, on_index(f))
-    }
-    /// Tabs with a page-local index handler.
-    pub fn tabs(
-        &mut self,
-        key: &str,
-        tabs: Vec<crate::controls::Tab>,
-        selected: usize,
-        f: impl IdxFn,
-    ) -> Div {
-        self.app.tabs(key, tabs, selected, self.w, self.cx, on_index(f))
-    }
-    /// Two-option boolean segmented control where index 0 means `true`.
-    pub fn seg_bool(
-        &mut self,
-        k: &str,
-        opts: [&str; 2],
-        first: bool,
-        f: impl Fn(&mut FoloApp, bool) + 'static,
-    ) -> S {
-        self.seg(k, &opts, usize::from(!first), move |this, i, cx| {
-            f(this, i == 0);
-            cx.notify();
-        })
+    crate::impl_fns! {
+        /// Styled button with an app-bound click handler.
+        pub fn btn(&mut self, k: &str, l: impl Str, kind: Btn, ic: impl Into<Opt>, f: impl AppFn) -> S => self.app.button(k, l, kind, ic.into(), self.w, self.cx, act(f));
+        /// Secondary button with an app-bound click handler.
+        pub fn sec(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, f: impl AppFn) -> S => self.btn(k, l, Btn::Secondary, ic, f);
+        /// Secondary button with a plain tooltip.
+        pub fn sec_tip(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, msg: impl Str, f: impl AppFn) -> S => self.sec(k, l, ic, f).tooltip(tip0(msg));
+        /// Primary button with an app-bound click handler.
+        pub fn pri(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, f: impl AppFn) -> S => self.btn(k, l, Btn::Primary, ic, f);
+        /// Secondary button disabled with a tooltip when `off` is `Some`.
+        pub fn opt_sec(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, off: Opt, f: impl AppFn) -> S => self.opt(k, l, Btn::Secondary, ic, off, f);
+        /// Primary button disabled with a tooltip when `off` is `Some`.
+        pub fn opt_pri(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, off: Opt, f: impl AppFn) -> S => self.opt(k, l, Btn::Primary, ic, off, f);
+        /// Secondary button that navigates to `route`.
+        pub fn nav_sec(&mut self, k: &str, l: impl Str, ic: impl Into<Opt>, route: Route) -> S => self.sec(k, l, ic, move |this, w, cx| this.navigate(route.clone(), w, cx));
+        /// Icon-only button that navigates to `route`.
+        pub fn nav_ico(&mut self, k: &str, ic: &'static str, hint: &'static str, route: Route) -> S => self.ico(k, ic, hint, move |this, w, cx| this.navigate(route.clone(), w, cx));
+        /// Iconless secondary button.
+        pub fn plain(&mut self, k: &str, l: impl Str, f: impl AppFn) -> S => self.sec(k, l, None, f);
+        /// Secondary "Retry" button with a refresh icon.
+        pub fn retry(&mut self, k: &str, f: impl AppFn) -> S => self.sec(k, "Retry", "icons/refresh-cw.svg", f);
+        /// Disabled button explaining why it is unavailable.
+        pub fn dis(&mut self, k: &str, l: impl Str, kind: Btn, ic: impl Into<Opt>, why: &'static str) -> S => self.app.button_disabled(k, l, kind, ic.into(), why, self.w, self.cx);
+        /// Button that renders disabled when `off` is `Some(reason)`.
+        pub fn opt(&mut self, k: &str, l: impl Str, kind: Btn, ic: impl Into<Opt>, off: Opt, f: impl AppFn) -> S => match off { Some(why) => self.dis(k, l, kind, ic, why), None => self.btn(k, l, kind, ic, f) };
+        /// Button with an optional disabled reason, or a tooltip `(label, shortcut)` when enabled.
+        pub fn opt_tip(&mut self, k: &str, l: impl Str, kind: Btn, ic: impl Into<Opt>, off: Opt, h: (impl Str, Opt), f: impl AppFn) -> S => match off { Some(why) => self.dis(k, l, kind, ic, why), None => self.btn(k, l, kind, ic, f).tooltip(tip(h.0, h.1)) };
+        /// Icon-only button with a tooltip/accessible hint.
+        pub fn ico(&mut self, k: &str, ic: &'static str, hint: &'static str, f: impl AppFn) -> S => self.app.icon_button(k, ic, hint, self.w, self.cx, act(f));
+        /// Segmented control with all options enabled.
+        pub fn seg(&mut self, k: &str, items: &[&str], sel: usize, f: impl IdxFn) -> S => self.seg_with(k, items, sel, &[], f);
+        /// The disabled reasons follow the same order as the segment labels.
+        pub fn seg_with(&mut self, k: &str, items: &[&str], sel: usize, off: &[Option<SharedString>], f: impl IdxFn) -> S => self.app.segmented(k, items, sel, false, off, self.w, self.cx, on_index(f));
+        /// Stretch segments across the field.
+        pub fn seg_fill(&mut self, k: &str, items: &[&str], sel: usize, off: &[Option<SharedString>], f: impl IdxFn) -> S => self.app.segmented(k, items, sel, true, off, self.w, self.cx, on_index(f));
+        /// Tabs with a page-local index handler.
+        pub fn tabs(&mut self, key: &str, tabs: Vec<crate::controls::Tab>, selected: usize, f: impl IdxFn) -> Div => self.app.tabs(key, tabs, selected, self.w, self.cx, on_index(f));
+        /// Two-option boolean segmented control where index 0 means `true`.
+        pub fn seg_bool(&mut self, k: &str, opts: [&str; 2], first: bool, f: impl Fn(&mut FoloApp, bool) + 'static) -> S => self.seg(k, &opts, usize::from(!first), move |this, i, _| f(this, i == 0));
     }
     /// Segmented control formatted from numeric values plus a shared suffix.
     pub fn seg_nums(&mut self, k: &str, v: &[u32], suf: &str, i: usize, f: impl IdxFn) -> S {
@@ -163,10 +77,7 @@ impl ScreenUi<'_, '_, '_, '_> {
         f: impl Fn(&mut FoloApp, T) + 'static,
     ) -> S {
         let sel = all.iter().position(|v| *v == cur).unwrap_or(0);
-        self.seg(k, labels, sel, move |this, i, cx| {
-            f(this, all[i.min(all.len() - 1)]);
-            cx.notify();
-        })
+        self.seg(k, labels, sel, move |this, i, _| f(this, all[i.min(all.len() - 1)]))
     }
     /// Keep the labels and corresponding values in the same order without temporary vectors.
     pub fn count_seg<T: Copy + PartialEq + 'static, N: Display, const LEN: usize>(
@@ -183,16 +94,15 @@ impl ScreenUi<'_, '_, '_, '_> {
             set(app, values[i], cx)
         })
     }
-    /// Select dropdown invoking `f` with the picked option index.
-    pub fn select(
-        &mut self,
-        k: &'static str,
-        cur: SharedString,
-        o: SelOpts,
-        sel: usize,
-        f: impl IdxFn,
-    ) -> AnyElement {
-        self.app.select(k, cur, o, sel, self.w, self.cx, on_index(f))
+    crate::impl_fns! {
+        /// Select dropdown invoking `f` with the picked option index.
+        pub fn select(&mut self, k: &'static str, cur: SharedString, o: SelOpts, sel: usize, f: impl IdxFn) -> El => self.app.select(k, cur, o, sel, self.w, self.cx, on_index(f));
+        /// Select dropdown supporting per-option disabled reasons.
+        pub fn sel_with(&mut self, k: &'static str, l: SharedString, opts: SelOpts, cur: usize, off: &[Option<SharedString>], f: impl IdxFn) -> El => self.app.select_full(k, l, opts, cur, off, &[], false, self.w, self.cx, on_index(f));
+        /// Compact menu with optional class colors beside its rows.
+        pub fn compact_select(&mut self, key: &'static str, label: SharedString, options: SelOpts, selected: usize, classes: &[Option<u32>], f: impl IdxFn) -> El => self.app.select_full(key, label, options, selected, &[], classes, true, self.w, self.cx, on_index(f));
+        /// Toggle switch with an app-bound click handler.
+        pub fn switch(&mut self, k: &'static str, on: bool, f: impl AppFn) -> S => self.app.switch(k, on, self.w, self.cx, act(f));
     }
     /// Select dropdown keyed by string IDs, delivering the chosen ID to `on_pick`.
     pub fn select_id(
@@ -203,47 +113,18 @@ impl ScreenUi<'_, '_, '_, '_> {
         opts: SelOpts,
         sel: usize,
         on_pick: impl Fn(&mut FoloApp, String, &mut Cx<'_>) + 'static,
-    ) -> AnyElement {
+    ) -> El {
         self.select(k, cur, opts, sel, move |this, i, cx| {
             if let Some(id) = ids.get(i).cloned() {
                 on_pick(this, id, cx);
             }
         })
     }
-    /// Select dropdown supporting per-option disabled reasons.
-    pub fn sel_with(
-        &mut self,
-        k: &'static str,
-        l: SharedString,
-        opts: SelOpts,
-        cur: usize,
-        off: &[Option<SharedString>],
-        f: impl IdxFn,
-    ) -> AnyElement {
-        self.app.select_full(k, l, opts, cur, off, &[], false, self.w, self.cx, on_index(f))
-    }
-    /// Compact menu with optional class colors beside its rows.
-    pub fn compact_select(
-        &mut self,
-        key: &'static str,
-        label: SharedString,
-        options: SelOpts,
-        selected: usize,
-        classes: &[Option<u32>],
-        f: impl IdxFn,
-    ) -> AnyElement {
-        self.app.select_full(key, label, options, selected, &[], classes, true, self.w, self.cx, on_index(f))
-    }
-    /// Toggle switch with an app-bound click handler.
-    pub fn switch(&mut self, k: &'static str, on: bool, f: impl AppFn) -> S {
-        self.app.switch(k, on, self.w, self.cx, act(f))
-    }
-    /// Toggle switch that flips a boolean field on `FoloApp` and notifies.
+    /// Toggle switch that flips a boolean field on `FoloApp`.
     pub fn toggle_switch(&mut self, k: &'static str, on: bool, field: fn(&mut FoloApp) -> &mut bool) -> S {
-        self.switch(k, on, move |this, _, cx| {
+        self.switch(k, on, move |this, _, _| {
             let v = field(this);
             *v = !*v;
-            cx.notify();
         })
     }
     /// Item-scoped action button that switches label and disables while `busy`.
@@ -268,53 +149,23 @@ impl ScreenUi<'_, '_, '_, '_> {
             move |app, _, cx| action(app, id.clone(), cx),
         )
     }
-    /// Filter/toggle chip with optional class color dot and count badge.
-    pub fn chip(
-        &mut self,
-        k: &str,
-        l: impl Str,
-        on: bool,
-        dot: Option<u32>,
-        n: Option<u64>,
-        f: impl AppFn,
-    ) -> S {
-        self.app.chip(k, l, on, dot, n, self.w, self.cx, act(f))
-    }
-    /// Text-only chip with its selected state supplied by the screen.
-    pub fn toggle_chip(&mut self, k: &str, l: impl Str, on: bool, f: impl AppFn) -> S {
-        self.chip(k, l, on, None, None, f)
-    }
-    /// Text-only toggle chip with a plain tooltip.
-    pub fn chip_tip(&mut self, k: &str, l: impl Str, on: bool, msg: impl Str, f: impl AppFn) -> S {
-        self.toggle_chip(k, l, on, f).tooltip(tip0(msg))
-    }
-    /// Make a stateful element focusable and activatable with a focus ring radius `rad`.
-    pub fn bind(&mut self, el: S, k: &str, rad: f32, f: impl AppFn) -> S {
-        self.app.bind(el, k, rad, self.w, self.cx, act(f))
-    }
-    /// Focus-bind a stateful element using `radius::SM`.
-    pub fn bind_sm(&mut self, el: S, k: &str, f: impl AppFn) -> S {
-        self.bind(el, k, radius::SM, f)
-    }
-    /// Focus-bind a stateful element and erase it to `AnyElement`.
-    pub fn bind_any(&mut self, el: S, k: &str, rad: f32, f: impl AppFn) -> AnyElement {
-        self.bind(el, k, rad, f).into_any_element()
-    }
-    /// Secondary copy button that writes `txt` to the clipboard and shows `toast`.
-    pub fn copy_btn(&mut self, k: &str, l: &'static str, txt: String, toast: &'static str) -> S {
-        self.sec(k, l, "icons/copy.svg", move |this, _, cx| {
-            this.copy_toast(txt.clone(), Tone::Neutral, toast, None, cx);
-        })
-    }
-    /// Inline danger-tinted error row paired with a Retry button.
-    pub fn failed_row(&mut self, t: &Theme, msg: impl Str, k: &str, f: impl AppFn) -> AnyElement {
-        let retry = self.retry(k, f);
-        hstack(16.)
-            .p(px(16.))
-            .justify_between()
-            .child(sm_wrap(t.danger_text, msg).grow())
-            .child(retry)
-            .into_any_element()
+    crate::impl_fns! {
+        /// Filter/toggle chip with optional class color dot and count badge.
+        pub fn chip(&mut self, k: &str, l: impl Str, on: bool, dot: Option<u32>, n: Option<u64>, f: impl AppFn) -> S => self.app.chip(k, l, on, dot, n, self.w, self.cx, act(f));
+        /// Text-only chip with its selected state supplied by the screen.
+        pub fn toggle_chip(&mut self, k: &str, l: impl Str, on: bool, f: impl AppFn) -> S => self.chip(k, l, on, None, None, f);
+        /// Text-only toggle chip with a plain tooltip.
+        pub fn chip_tip(&mut self, k: &str, l: impl Str, on: bool, msg: impl Str, f: impl AppFn) -> S => self.toggle_chip(k, l, on, f).tip(msg);
+        /// Make a stateful element focusable and activatable with a focus ring radius `rad`.
+        pub fn bind(&mut self, el: S, k: &str, rad: f32, f: impl AppFn) -> S => self.app.bind(el, k, rad, self.w, self.cx, act(f));
+        /// Focus-bind a stateful element using `radius::SM`.
+        pub fn bind_sm(&mut self, el: S, k: &str, f: impl AppFn) -> S => self.bind(el, k, radius::SM, f);
+        /// Focus-bind a stateful element and erase it to `AnyElement`.
+        pub fn bind_any(&mut self, el: S, k: &str, rad: f32, f: impl AppFn) -> El => self.bind(el, k, rad, f).any();
+        /// Secondary copy button that writes `txt` to the clipboard and shows `toast`.
+        pub fn copy_btn(&mut self, k: &str, l: &'static str, txt: String, toast: &'static str) -> S => self.sec(k, l, "icons/copy.svg", move |this, _, cx| this.copy_toast(txt.clone(), Tone::Neutral, toast, None, cx));
+        /// Inline danger-tinted error row paired with a Retry button.
+        pub fn failed_row(&mut self, t: &Theme, msg: impl Str, k: &str, f: impl AppFn) -> El => { let retry = self.retry(k, f); hstack(16.).pad(16.).justify_between().pair(sm_wrap(t.danger_text, msg).grow(), retry).any() };
     }
     /// Cloud "Run on" selector shared by the New Run dialog and World New Run form.
     pub fn cloud_run_on_select(
@@ -426,7 +277,7 @@ impl FoloApp {
     }
 
     pub(crate) fn on_scroll_close_menus(
-        cx: &Context<Self>,
+        cx: &Cx<'_>,
     ) -> impl Fn(&folo_ui::ScrollWheelEvent, &mut Window, &mut folo_ui::App) + 'static {
         cx.listener(|this, _, window, cx| {
             if window.default_prevented() && this.close_menus() {
@@ -445,7 +296,7 @@ impl FoloApp {
         text_sz: f32,
         bad: bool,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &Cx<'_>,
         on_enter: impl AppFn,
     ) -> Div {
         super::input_box(t, self, input, h, 10., text_sz, false, bad, window, cx).on_key_down(cx.listener(
@@ -468,12 +319,12 @@ impl FoloApp {
         retry_key: &str,
         skel: (&str, usize),
         not_found: &str,
-        window: &Window,
+        w: &Window,
         cx: &mut Cx<'_>,
     ) -> AnyElement {
         let header = super::super::page_header(t, title, "", vec![]);
         let body = if let Some(e) = err {
-            self.error_panel(e, retry_key, window, cx)
+            self.error_panel(e, retry_key, w, cx)
         } else if loading {
             loading_panel(t, skel.0, skel.1)
         } else {
@@ -489,14 +340,12 @@ impl FoloApp {
         key: &'static str,
         heading: &'static str,
         body_text: &'static str,
-        window: &Window,
+        w: &Window,
         cx: &mut Cx<'_>,
     ) -> AnyElement {
         let header = super::super::page_header(t, title, "Not available on this server", vec![]);
-        let settings = self
-            .kit(window, cx)
-            .nav_sec(key, "Connection settings", "icons/settings.svg", Route::Settings)
-            .into_any_element();
+        let settings =
+            self.kit(w, cx).nav_sec(key, "Connection settings", "icons/settings.svg", Route::Settings).any();
         let body = empty_panel(t, "icons/lock.svg", heading, body_text, Some(settings));
         self.page_frame(t, header, body, cx)
     }

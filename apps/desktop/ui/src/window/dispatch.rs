@@ -24,25 +24,15 @@ use crate::{Action, App, DispatchPhase, KeyContext, Keymap, Keystroke, Window};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FocusId(pub(crate) u64);
 
+#[rustfmt::skip]
 impl FocusId {
     /// Whether this id is the window's focused element.
-    pub fn is_focused(&self, window: &Window) -> bool {
-        window.focus == Some(*self)
-    }
-
+    pub fn is_focused(&self, w: &Window) -> bool { w.focus == Some(*self) }
     /// Whether the focused element is this one or a descendant of it in the last frame.
-    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
-        window.focused_id(cx).is_some_and(|focused| self.contains(focused, window))
-    }
-
+    pub fn contains_focused(&self, w: &Window, cx: &App) -> bool { w.focused_id(cx).is_some_and(|f| self.contains(f, w)) }
     /// Whether this element is the focused one or inside it in the last frame.
-    pub fn within_focused(&self, window: &Window, cx: &App) -> bool {
-        window.focused_id(cx).is_some_and(|focused| focused.contains(*self, window))
-    }
-
-    pub(crate) fn contains(&self, other: FocusId, window: &Window) -> bool {
-        window.rendered_frame.dispatch_tree.focus_contains(*self, other)
-    }
+    pub fn within_focused(&self, w: &Window, cx: &App) -> bool { w.focused_id(cx).is_some_and(|f| f.contains(*self, w)) }
+    pub(crate) fn contains(&self, other: FocusId, w: &Window) -> bool { w.rendered_frame.dispatch_tree.focus_contains(*self, other) }
 }
 
 pub(crate) struct FocusRef {
@@ -125,30 +115,21 @@ impl FocusHandle {
             .map_or((self.tab_index, self.tab_stop), |e| (e.tab_index, e.tab_stop))
     }
 
+    #[rustfmt::skip]
     /// A weak handle.
-    pub fn downgrade(&self) -> WeakFocusHandle {
-        WeakFocusHandle { id: self.id, handles: Arc::downgrade(&self.handles) }
-    }
-
+    pub fn downgrade(&self) -> WeakFocusHandle { WeakFocusHandle { id: self.id, handles: Arc::downgrade(&self.handles) } }
+    #[rustfmt::skip]
     /// Focuses this handle in `window`.
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(self)
-    }
-
+    pub fn focus(&self, window: &mut Window) { window.focus(self) }
+    #[rustfmt::skip]
     /// Whether it is the window's focused handle.
-    pub fn is_focused(&self, window: &Window) -> bool {
-        self.id.is_focused(window)
-    }
-
+    pub fn is_focused(&self, window: &Window) -> bool { self.id.is_focused(window) }
+    #[rustfmt::skip]
     /// Whether the focused element is this one or inside it.
-    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
-        self.id.contains_focused(window, cx)
-    }
-
+    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool { self.id.contains_focused(window, cx) }
+    #[rustfmt::skip]
     /// Whether this element is inside the focused one.
-    pub fn within_focused(&self, window: &Window, cx: &App) -> bool {
-        self.id.within_focused(window, cx)
-    }
+    pub fn within_focused(&self, window: &Window, cx: &App) -> bool { self.id.within_focused(window, cx) }
 }
 
 impl Clone for FocusHandle {

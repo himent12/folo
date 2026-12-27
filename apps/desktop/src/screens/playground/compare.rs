@@ -89,6 +89,7 @@ impl PlayPredMeta {
     }
 }
 
+crate::struct_defaults! {
 /// All Model B and comparison state held by `FoloApp` for Playground A/B compare.
 pub struct PlayCompareState {
     pub enabled: bool,
@@ -102,7 +103,7 @@ pub struct PlayCompareState {
     pub pred_b_for: Option<(u64, String)>,
     pub pred_b_meta: Option<PlayPredMeta>,
     pub pred_b_seq: u64,
-    pub fetched_floor_b: f32,
+    pub fetched_floor_b: f32 = 0.05,
     pub fetched_per_class_b: BTreeMap<u32, f32>,
     pub line_b: Arc<AtomicU64>,
     pub side_tab: CompareSideTab,
@@ -111,31 +112,6 @@ pub struct PlayCompareState {
     pub hover_b_from_stage: bool,
     pub view_b: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
-
-impl Default for PlayCompareState {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            pred_a_meta: None,
-            model_b: None,
-            model_b_run: None,
-            model_b_gone: None,
-            pred_b: Load::Idle,
-            pred_b_pending: false,
-            pred_b_dim: false,
-            pred_b_for: None,
-            pred_b_meta: None,
-            pred_b_seq: 0,
-            fetched_floor_b: 0.05,
-            fetched_per_class_b: BTreeMap::new(),
-            line_b: Arc::new(AtomicU64::new(0)),
-            side_tab: CompareSideTab::Summary,
-            class_filter: CompareClassFilter::All,
-            hover_b: None,
-            hover_b_from_stage: false,
-            view_b: Rc::new(Cell::new(None)),
-        }
-    }
 }
 
 impl PlayCompareState {

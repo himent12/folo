@@ -14,12 +14,8 @@ use super::confusion_grid::{
 };
 use super::confusion_ink::{FLOOR, Kind, cell_fill, share_pct};
 use super::eval_cache::PreparedEval;
-use super::{class_name, col, eval_dataset_split, hover_bg, muted, panel_col, row, run_dataset_split};
+use super::{col, eval_dataset_split, hover_bg, muted, panel_col, row, run_dataset_split};
 use crate::api::{Model, ModelEval};
-use crate::app::FoloApp;
-use crate::controls::tip;
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
 
 const LABEL_W: f32 = 84.;
 const CELL_MAX: f32 = 88.;
@@ -61,7 +57,7 @@ impl Page {
 
 impl FoloApp {
     // Leaving the grid or entering a gap only clears a pointer-owned reading.
-    fn hover_matrix_cell(&mut self, cell: Option<(usize, usize)>, cx: &mut Context<Self>) {
+    fn hover_matrix_cell(&mut self, cell: Option<(usize, usize)>, cx: &mut Cx<'_>) {
         if cell.is_none() && !self.cm_hovered {
             return;
         }
@@ -83,7 +79,7 @@ impl FoloApp {
         self.cm_hovered = false;
     }
 
-    fn matrix_pages(&self, page: Page, rows: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn matrix_pages(&self, page: Page, rows: bool, window: &Window, cx: &mut Cx<'_>) -> El {
         let mut u = self.kit(window, cx);
         let axis = if rows { "Rows" } else { "Columns" };
         let mut button = |next| {
@@ -94,7 +90,7 @@ impl FoloApp {
                 (false, true) => ("cm-next-cols", "Next predicted classes"),
             };
             let arrow = if next { "icons/chevron-right.svg" } else { "icons/chevron-left.svg" };
-            u.ico(key, arrow, hint, move |this, _, cx| {
+            u.ico(key, arrow, hint, move |this, _, _| {
                 if rows {
                     this.cm_anchor.0 = page.step(next);
                 } else {
@@ -102,13 +98,12 @@ impl FoloApp {
                 }
                 this.cm_cell = None;
                 this.cm_hovered = false;
-                cx.notify();
             })
         };
         let range = format!("{axis} {}–{} of {}", page.start + 1, page.end(), page.classes);
         let prev = button(false);
         let next = button(true);
-        row(4.).child(prev).child(sm_tnum(theme(cx).text_secondary, range)).child(next).into_any_element()
+        row(4.).trio(prev, sm_tnum(theme(cx).text_secondary, range), next).any()
     }
 
     pub(super) fn confusion_panel(
@@ -117,8 +112,8 @@ impl FoloApp {
         ev: &Arc<ModelEval>,
         prepared: &Arc<PreparedEval>,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let norm = self.confusion_norm;
         let eval_ds = eval_dataset_split(ev)
@@ -128,16 +123,18 @@ impl FoloApp {
             .zip(ev.confusion_iou)
             .map(|(c, i)| format!(" · conf {} · IoU {:.2}", fmt_conf(c), i))
             .unwrap_or_default();
-        let seg = self.kit(window, cx).seg("cm-norm", &["Row %", "Counts"], usize::from(!norm), |t, i, _| {
-            t.confusion_norm = i == 0;
-        });
+        let seg = self
+            .kit(window, cx)
+            .seg("cm-norm", &["Row %", "Counts"], usize::from(!norm), |t, i, _| t.confusion_norm = i == 0);
         let n = ev.confusion.len();
         if !prepared.cm_valid {
             return panel_col(&t)
                 .grow()
-                .child(panel_header(&t, "Confusion matrix"))
-                .child(muted(&t, "No confusion counts for this evaluation.").pad_xy(16., 12.))
-                .into_any_element();
+                .pair(
+                    panel_header(&t, "Confusion matrix"),
+                    muted(&t, "No confusion counts for this evaluation.").pad_xy(16., 12.),
+                )
+                .any();
         }
         let classes = n - 1;
         let body_w = self.content_width(window) - 32.;
@@ -203,14 +200,14 @@ impl FoloApp {
                             l.chars().next().map(String::from).unwrap_or_default().into()
                         }
                     };
-                    col_slot(div().id(SharedString::from(format!("cm-col-{i}"))).px(cell_px), i == n - 1)
+                    col_slot(div().id(format!("cm-col-{i}")).px(cell_px), i == n - 1)
                         .flex()
                         .justify_center()
-                        .when(!fits, |d| d.tooltip(tip(l.clone(), None)))
+                        .when(!fits, |d| d.tip(l.clone()))
                         .child(
                             sm(if i == n - 1 { t.text_tertiary } else { t.text_secondary }, shown)
                                 .med()
-                                .whitespace_nowrap()
+                                .nw()
                                 .when(!fits, |d| {
                                     d.when_some(col_w, |d, w| d.max_w(w + px(4.)).overflow_hidden())
                                 }),
@@ -321,37 +318,27 @@ impl FoloApp {
             div()
                 .w(px(14.))
                 .h(px(10.))
-                .rounded(px(2.))
+                .rad(2.)
                 .bg(cell_fill(&t, v))
-                .when(v == 0., |d| d.border_1().border_color(t.line_subtle))
+                .when(v == 0., |d| d.border_col(t.line_subtle))
         };
         let tick = |s: &'static str| sm_tnum(t.text_tertiary, s);
-        let key = col(6.)
-            .full_min0()
-            .child(
-                row(6.)
-                    .child(muted(&t, "Share of the row").mr(px(4.)))
-                    .child(swatch(0.))
-                    .child(tick("0").mr(px(4.)))
-                    .children(
-                        [(0.005, "<1%"), (FLOOR[0], "1%"), (FLOOR[1], "5%")]
-                            .into_iter()
-                            .map(|(v, s)| row(4.).mr(px(4.)).pair(swatch(v), tick(s))),
-                    ),
-            )
-            .child(
-                row(6.)
-                    .child(tick("10%"))
-                    .child(div().flex().h(px(10.)).w(px(96.)).rounded(px(2.)).overflow_hidden().children(
-                        (0..12).map(|i| {
-                            div()
-                                .flex_1()
-                                .h_full()
-                                .bg(cell_fill(&t, FLOOR[2] + (1. - FLOOR[2]) * i as f32 / 11.))
-                        }),
-                    ))
-                    .child(tick("100%")),
-            );
+        let key = col(6.).full_min0().pair(
+            row(6.)
+                .trio(muted(&t, "Share of the row").mr(px(4.)), swatch(0.), tick("0").mr(px(4.)))
+                .children(
+                    [(0.005, "<1%"), (FLOOR[0], "1%"), (FLOOR[1], "5%")]
+                        .into_iter()
+                        .map(|(v, s)| row(4.).mr(px(4.)).pair(swatch(v), tick(s))),
+                ),
+            row(6.).trio(
+                tick("10%"),
+                div().flex().h(px(10.)).w(px(96.)).rad(2.).overflow_hidden().children((0..12).map(|i| {
+                    div().flex_1().h_full().bg(cell_fill(&t, FLOOR[2] + (1. - FLOOR[2]) * i as f32 / 11.))
+                })),
+                tick("100%"),
+            ),
+        );
         let fh = self.fh("cm-grid", cx);
         let ring = self.ring(&fh, window);
         let grid = col(2.)
@@ -404,17 +391,17 @@ impl FoloApp {
             .w_full()
             .max_w(px(LABEL_W + 6. + columns as f32 * (CELL_MAX + 2.)))
             .child(div().full_min0().min_h(px(36.)).child(reading))
-            .child(div().row().pair(
-                muted(&t, "Actual ↓").w(px(LABEL_W)).pr(px(8.)).text_right(),
-                muted(&t, "Predicted →").flex_1(),
-            ))
-            .child(header_row)
-            .child(grid);
+            .trio(
+                div().row().pair(
+                    muted(&t, "Actual ↓").w(px(LABEL_W)).pr(px(8.)).text_right(),
+                    muted(&t, "Predicted →").flex_1(),
+                ),
+                header_row,
+                grid,
+            );
         let matrix = col(2.)
             .full_min0()
-            .child(matrix_table)
-            .child(div().full_min0().pt(px(10.)).child(key))
-            .child(div().full_min0().pt(px(4.)).child(muted_wrap(&t, if norm {
+            .trio(matrix_table, div().full_min0().pt(px(10.)).child(key), div().full_min0().pt(px(4.)).child(muted_wrap(&t, if norm {
                 "Percentages use the full row, including misses. The last row shows false positives by predicted class."
             } else {
                 "Counts include missed objects. The last row shows unmatched detections."
@@ -428,9 +415,7 @@ impl FoloApp {
                     muted_wrap(
                         &t,
                         match &eval_ds {
-                            Some((d, split)) => {
-                                format!("{}{cm_rule}", split_label(d, split, Some(ev.images as u64)))
-                            }
+                            Some((d, split)) => format!("{}{cm_rule}", split_label(d, split, Some(ev.images as u64))),
                             None => format!(
                                 "Evaluation · {}{cm_rule}",
                                 counted(ev.images as u64, "image", "images")
@@ -465,7 +450,7 @@ impl FoloApp {
                         .child(rail),
                 ),
             )
-            .into_any_element()
+            .any()
     }
 
     fn confusion_rail(
@@ -475,8 +460,8 @@ impl FoloApp {
         labels: &[SharedString],
         paired: bool,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let name = |i: usize| -> SharedString {
             labels.get(i).cloned().unwrap_or_else(|| class_name(&[], i).into())
@@ -500,16 +485,15 @@ impl FoloApp {
                     format!("{}%", share_pct(e.v)),
                     format!("{} of {}", int(e.count as u64), int(e.total as u64)),
                 );
-                let el = hover_bg(
-                    &t,
-                    row(8.).id(SharedString::from(key.clone())).h(px(30.)).px(px(6.)).mx(px(-6.)),
-                )
-                .when(self.cm_cell == Some((e.r, e.c)), |d| d.bg(t.bg_selected))
-                .tooltip(tip(format!("{what}: {of}, {pct} · show in the matrix"), None))
-                .child(class_swatch(&t, e.r as u32, 8.))
-                .child(sm(t.text_primary, what).grow().ellipsis())
-                .child(sm_tnum(t.text_tertiary, of).flex_none())
-                .child(sm_tnum(t.text_primary, pct).w_fix(36.).text_right());
+                let el = hover_bg(&t, row(8.).id(key.clone()).h(px(30.)).px(px(6.)).mx(px(-6.)))
+                    .when(self.cm_cell == Some((e.r, e.c)), |d| d.bg(t.bg_selected))
+                    .tip(format!("{what}: {of}, {pct} · show in the matrix"))
+                    .child(class_swatch(&t, e.r as u32, 8.))
+                    .trio(
+                        sm(t.text_primary, what).grow().ellipsis(),
+                        sm_tnum(t.text_tertiary, of).flex_none(),
+                        sm_tnum(t.text_primary, pct).w_fix(36.).text_right(),
+                    );
                 let cell = (e.r, e.c);
                 let classes = ev.confusion.len() - 1;
                 list = list.child(self.kit(window, cx).bind_sm(el, &key, move |this, w, cx| {
@@ -520,7 +504,6 @@ impl FoloApp {
                         this.reveal_cell(cell, classes);
                         this.focus_key("cm-grid", w, cx);
                     }
-                    cx.notify();
                 }));
             }
             groups = groups.child(list.when(paired, |d| d.w_fix(RAIL_W)));
@@ -536,7 +519,7 @@ impl FoloApp {
                 muted(&t, "of all objects missed overall."),
             ));
         }
-        stack.into_any_element()
+        stack.any()
     }
 }
 

@@ -7,11 +7,7 @@ use std::panic;
 use smallvec::SmallVec;
 
 use super::{children_bounds_size, impl_into_element};
-use crate::{
-    AnyElement, App, Axis, Bounds, Corner, Display, Edges, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Point, Position, Size, Style, Window,
-    point,
-};
+use crate::*;
 
 /// A new anchored element.
 pub fn anchored() -> Anchored {
@@ -219,9 +215,7 @@ impl Deferred {
 crate::element::impl_simple_element!(
     for () Deferred,
     state = ((), ()),
-    request_layout(this, _, window, cx) => {
-        (this.child.as_mut().expect("deferred lays out once").request_layout(window, cx), ())
-    },
+    request_layout(this, _, window, cx) => (this.child.as_mut().expect("deferred lays out once").request_layout(window, cx), ()),
     prepaint(this, _, _, _, window, _) => {
         let child = this.child.take().expect("deferred prepaints once");
         let offset = window.element_offset();

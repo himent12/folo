@@ -7,13 +7,9 @@
 
 use std::{sync::OnceLock, time::Instant};
 
-use crate::{
-    Animation, AnyElement, App, AvailableSpace, Bounds, IntoElement, Pixels, Point, RequestFrameOptions,
-    Size, Window,
-    elements::progress,
-    point, px,
-    window::{Frame, HitTest, SharedInputHandler, WindowInputHandler},
-};
+use crate::elements::progress;
+use crate::window::{Frame, HitTest, SharedInputHandler, WindowInputHandler};
+use crate::*;
 
 /// Microseconds spent in each phase of one frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

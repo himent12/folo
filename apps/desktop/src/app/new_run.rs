@@ -14,7 +14,7 @@ use super::forms::{
     ARCHS, BATCHES, IMGSZ, NewRunForm, OPTIMIZERS, ParsedDevice, again_run_name, auto_close_mosaic,
     batch_index, carry_over, free_model_run_name, parse_device, parse_epochs, parse_lr, run_name_error,
 };
-use super::{Action, FoloApp, Route, act, set_input, text_input};
+use super::{Action, Cx, FoloApp, Route, act, set_input, text_input};
 
 fn sub_nr(
     entity: &Entity<TextInput>,
@@ -42,7 +42,7 @@ impl FoloApp {
         self.cloud_on() && f.run_on.is_some()
     }
 
-    fn probe_new_run_sources(&mut self, run_id: Option<&str>, weights: Option<&str>, cx: &mut Context<Self>) {
+    fn probe_new_run_sources(&mut self, run_id: Option<&str>, weights: Option<&str>, cx: &mut Cx<'_>) {
         if let Some(rid) = run_id {
             self.probe_run_arch(rid, cx);
         }
@@ -56,7 +56,7 @@ impl FoloApp {
         title: &'static str,
         body: impl Into<folo_ui::SharedString>,
         action: (&'static str, Action),
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         if !self.toasts.iter().any(|t| &*t.title == title) {
             self.toast_with(tone, title, Some(body.into()), Some((action.0.into(), action.1)), cx);
@@ -96,7 +96,7 @@ impl FoloApp {
             .unwrap_or_else(|| "That dataset".into())
     }
 
-    pub fn close_new_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_new_run(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.new_run_draft = self.new_run.take().and_then(|f| self.keep_draft(f));
         self.restore_focus(window);
         cx.notify();
@@ -107,10 +107,10 @@ impl FoloApp {
         &mut self,
         config: &TrainConfig,
         note: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
-        self.open_new_run_from_arch(config, ModelArch::v1(config.arch), note, window, cx);
+        self.open_new_run_from_arch(config, ModelArch::v1(config.arch), note, w, cx);
     }
 
     /// Opens the New run dialog prefilled from an existing run, resolving its canonical arch.
@@ -119,10 +119,10 @@ impl FoloApp {
         run: &Run,
         config: &TrainConfig,
         note: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
-        self.open_new_run_from_arch(config, self.store.run_arch(run), note, window, cx);
+        self.open_new_run_from_arch(config, self.store.run_arch(run), note, w, cx);
         if let Some(f) = self.new_run.as_mut() {
             (f.source_run_id, f.arch_touched) = (Some(run.id.clone()), false);
         }
@@ -136,10 +136,10 @@ impl FoloApp {
         config: &TrainConfig,
         arch: ModelArch,
         note: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
-        self.open_new_run(Some(&config.dataset_id), window, cx);
+        self.open_new_run(Some(&config.dataset_id), w, cx);
         let name =
             again_run_name(&config.name, self.store.runs.ready().map(Vec::as_slice).unwrap_or_default());
         let cloud_on = self.cloud_on();
@@ -192,7 +192,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn open_new_run(&mut self, dataset: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_new_run(&mut self, dataset: Option<&str>, window: &mut Window, cx: &mut Cx<'_>) {
         if self.store.datasets.ready().is_none_or(|d| d.is_empty()) {
             if let Some(err) = self.store.datasets.error().cloned() {
                 self.toast_once_with(
@@ -315,64 +315,20 @@ impl FoloApp {
                 None => (f.lr_invalid, f.advanced) = (true, true),
             }),
         ];
-        self.new_run = Some(NewRunForm {
-            name,
-            name_suggested: Some(suggested),
-            dataset: ds_id,
-            arch_family,
-            arch,
-            epochs,
-            batch: batch_index(16),
-            custom_batch: None,
-            imgsz,
-            custom_imgsz: None,
-            device: 0,
-            custom_device: None,
-            optimizer: 0,
-            optimizer_unknown: false,
-            lr0: 0.01,
-            mosaic: 1.0,
-            mixup: 0.0,
-            fliplr: 0.5,
-            close_mosaic: close as f32,
-            scale: 0.5,
-            note: None,
-            weights: None,
-            weights_name: None,
-            base: None,
-            source_run_id: None,
-            arch_touched: false,
-            epochs_input,
-            lr_input,
-            close_input,
-            close_invalid: false,
-            close_auto: true,
-            amp: false,
-            e2e: false,
-            advanced: false,
-            run_on: None,
-            swarm_size: 1,
-            preempt_retries: crate::cloud::DEFAULT_RETRIES,
-            offer: None,
-            max_hours: folo_api::DEFAULT_MAX_HOURS,
-            hours_input,
-            hours_invalid: false,
-            hours_edited: false,
-            compute_error: None,
-            want_offer: None,
-            epochs_invalid: false,
-            lr_invalid: false,
-            _subs: subs,
-            submitting: false,
-            error: None,
-        });
+        self.new_run = Some(NewRunForm::new(
+            [name, epochs_input, lr_input, close_input, hours_input],
+            suggested,
+            ds_id,
+            (arch_family, arch, epochs, batch_index(16), imgsz, close as f32),
+            subs,
+        ));
         self.nr_recheck_dataset(cx);
         window.focus(&fh);
         cx.notify();
     }
 
     /// Re-suggests the run name for the form's dataset and architecture, unless typed by hand.
-    pub fn resuggest_run_name(&mut self, cx: &mut Context<Self>) {
+    pub fn resuggest_run_name(&mut self, cx: &mut Cx<'_>) {
         let Some(f) = self.new_run.as_mut() else { return };
         let Some(ds) = self.store.dataset_summary(&f.dataset) else { return };
         let name = free_model_run_name(
@@ -388,7 +344,7 @@ impl FoloApp {
     }
 
     /// Reconciles an open New run form after an async `x-folo-arch` or `/cli` probe completes.
-    pub(super) fn sync_new_run_arch_after_probe(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_new_run_arch_after_probe(&mut self, cx: &mut Cx<'_>) {
         let desired = {
             let Some(f) = self.new_run.as_ref() else { return };
             f.weights.as_deref().and_then(|wid| self.store.model_archs.get(wid).copied()).or_else(|| {
@@ -502,7 +458,7 @@ impl FoloApp {
         (ds.splits.train == 0).then(|| format!("{} has no training images. Pick another dataset.", ds.name))
     }
 
-    pub fn nr_recheck_dataset(&mut self, cx: &mut Context<Self>) {
+    pub fn nr_recheck_dataset(&mut self, cx: &mut Cx<'_>) {
         let Some(id) = self.new_run.as_ref().map(|f| f.dataset.clone()) else { return };
         if self.store.dataset_summary(&id).is_none_or(|d| d.splits.train > 0) {
             return;
@@ -564,7 +520,7 @@ impl FoloApp {
         Some((key, config, arch))
     }
 
-    pub fn ensure_estimate(&mut self, cx: &mut Context<Self>) {
+    pub fn ensure_estimate(&mut self, cx: &mut Cx<'_>) {
         if !self.store.features.iter().any(|f| f == "run_estimate") {
             return;
         }
@@ -592,13 +548,7 @@ impl FoloApp {
         });
     }
 
-    fn request_estimate(
-        &mut self,
-        key: String,
-        config: TrainConfig,
-        arch: ModelArch,
-        cx: &mut Context<Self>,
-    ) {
+    fn request_estimate(&mut self, key: String, config: TrainConfig, arch: ModelArch, cx: &mut Cx<'_>) {
         self.fetch(
             cx,
             move |api| api.estimate_run_with_arch(&config, arch.wire_override()),
@@ -616,7 +566,7 @@ impl FoloApp {
         );
     }
 
-    fn toast_run_created(&mut self, id: &str, name: &str, cx: &mut Context<Self>) {
+    fn toast_run_created(&mut self, id: &str, name: &str, cx: &mut Cx<'_>) {
         let run = self.store.run(id).cloned();
         let cloud = run.as_ref().and_then(|r| Some(self.cloud_device(r, r.cloud.as_ref()?)));
         let runs = self.store.runs.ready().map(Vec::as_slice).unwrap_or_default();
@@ -656,7 +606,7 @@ impl FoloApp {
         self.toast_with(tone, title, Some(body.into()), action, cx);
     }
 
-    pub fn submit_new_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit_new_run(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         let config = self.form_config(cx);
         let retries = self.preemption_retries();
         let blocked = self.nr_common_blocked()

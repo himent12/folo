@@ -29,25 +29,39 @@ pub enum Load<T> {
     Failed(ApiError),
 }
 
+#[rustfmt::skip]
 impl<T> Load<T> {
-    pub fn ready(&self) -> Option<&T> {
-        if let Load::Ready(v) = self { Some(v) } else { None }
-    }
+    pub fn ready(&self) -> Option<&T> { if let Load::Ready(v) = self { Some(v) } else { None } }
+    pub fn ready_mut(&mut self) -> Option<&mut T> { if let Load::Ready(v) = self { Some(v) } else { None } }
+    pub fn is_loading(&self) -> bool { matches!(self, Load::Idle | Load::Loading) }
+    pub fn error(&self) -> Option<&ApiError> { if let Load::Failed(e) = self { Some(e) } else { None } }
+    pub fn needs_fetch(&self) -> bool { matches!(self, Load::Idle) }
+    pub fn reset_if(&mut self, pred: impl FnOnce(&ApiError) -> bool) { if self.error().is_some_and(pred) { *self = Load::Idle; } }
+    pub fn reset_failed(&mut self) { self.reset_if(|_| true); }
+    pub fn reset_unreachable(&mut self) { self.reset_if(|e| e.code == "server_unreachable"); }
+}
 
-    pub fn ready_mut(&mut self) -> Option<&mut T> {
-        if let Load::Ready(v) = self { Some(v) } else { None }
+/// Inserts or replaces an item matching `id` in `list` (`front = true` prepends new items).
+pub(crate) fn upsert_by_id<T>(list: &mut Vec<T>, item: T, id: impl Fn(&T) -> &str, front: bool) {
+    match list.iter_mut().find(|x| id(x) == id(&item)) {
+        Some(slot) => *slot = item,
+        None if front => list.insert(0, item),
+        None => list.push(item),
     }
+}
 
-    pub fn is_loading(&self) -> bool {
-        matches!(self, Load::Idle | Load::Loading)
-    }
-
-    pub fn error(&self) -> Option<&ApiError> {
-        if let Load::Failed(e) = self { Some(e) } else { None }
-    }
-
-    pub fn needs_fetch(&self) -> bool {
-        matches!(self, Load::Idle)
+/// Drains buffered events from `rx`, returning `(received_any, disconnected)`.
+pub(crate) fn drain_rx<T>(rx: &std::sync::mpsc::Receiver<T>, mut on_event: impl FnMut(T)) -> (bool, bool) {
+    let mut any = false;
+    loop {
+        match rx.try_recv() {
+            Ok(ev) => {
+                any = true;
+                on_event(ev);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return (any, false),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return (any, true),
+        }
     }
 }
 
@@ -75,8 +89,9 @@ pub fn better_model(a: &Model, b: &Model) -> Ordering {
     score(b).total_cmp(&score(a)).then_with(|| rank(a).cmp(&rank(b))).then_with(|| a.created.cmp(&b.created))
 }
 
-pub struct Store {
-    pub api: Arc<dyn Backend>,
+crate::struct_defaults! {
+pub struct Store => fn defaults(api: Arc<dyn Backend>) {
+    pub api: Arc<dyn Backend> = api,
     pub health: Load<Health>,
     pub system: Load<SystemInfo>,
     /// Duration of the last successful system request on this connection.
@@ -121,51 +136,11 @@ pub struct Store {
     /// Bumped on cache clear so pre-retry probe callbacks are ignored.
     pub arch_probe_gen: u64,
 }
+}
 
 impl Store {
     pub fn new(api: Arc<dyn Backend>) -> Self {
-        let mut store = Self {
-            api,
-            health: Load::Idle,
-            system: Load::Idle,
-            system_latency: None,
-            system_check_requested: false,
-            diagnostics_copy_status: None,
-            reveal_diagnostics: false,
-            capabilities: None,
-            data_dir: None,
-            features: Vec::new(),
-            datasets: Load::Idle,
-            dataset: Default::default(),
-            images: Default::default(),
-            previews: Default::default(),
-            models: Load::Idle,
-            evals: Default::default(),
-            calibrations: Default::default(),
-            issues: Default::default(),
-            runs: Load::Idle,
-            run_data: Default::default(),
-            samples: Default::default(),
-            samples_stale: Default::default(),
-            samples_refreshing: Default::default(),
-            samples_refresh_error: Default::default(),
-            logs: Default::default(),
-            log_rev: 0,
-            pending: Default::default(),
-            resumed: Default::default(),
-            lengths: Default::default(),
-            images_px: Default::default(),
-            image_queue: Default::default(),
-            gpu_util: Default::default(),
-            last_gpu_count: None,
-            run_archs: Default::default(),
-            model_archs: Default::default(),
-            probed_model_archs: Default::default(),
-            probed_run_archs: Default::default(),
-            probing_model_archs: Default::default(),
-            probing_run_archs: Default::default(),
-            arch_probe_gen: 0,
-        };
+        let mut store = Self::defaults(api);
         store.sync_known_archs();
         store
     }
@@ -182,50 +157,38 @@ impl Store {
         self.probing_run_archs.clear();
     }
 
-    fn has_feature(&self, name: &str) -> bool {
-        self.features.iter().any(|f| f == name)
-    }
-
-    pub fn supports_folo2(&self) -> bool {
-        self.has_feature(crate::arch::FEATURE_FOLO2_ARCH)
-    }
-
-    pub fn supports_run_cli(&self) -> bool {
-        self.has_feature("run_cli")
-    }
-
-    /// Server accepts tiled inference and test-time augmentation on both prediction endpoints.
-    pub fn supports_predict_options(&self) -> bool {
-        const KEY: &str = "predict_options";
-        // Health usually resolves ahead of the first hardware probe. Once available,
-        // /system is authoritative, including if a new server dropped this feature.
-        self.has_feature(KEY)
+    /// True when `key` is advertised by `/system`, or by `/health` before `/system` has loaded.
+    fn has_feature_or_health(&self, key: &str) -> bool {
+        self.has_feature(key)
             || (self.system.ready().is_none()
-                && self.health.ready().is_some_and(|h| h.features.iter().any(|f| f == KEY)))
+                && self.health.ready().is_some_and(|h| h.features.iter().any(|f| f == key)))
     }
 
-    pub fn supports_threshold_calibration(&self) -> bool {
-        self.has_feature(FEATURE_THRESHOLD_CALIBRATION)
-    }
-
-    /// Server accepts `preset` / `refine_edges` and returns `effective` settings on `/api/predict` & `/api/val`.
-    pub fn supports_inference_presets(&self) -> bool {
-        self.has_feature(FEATURE_INFERENCE_PRESETS)
-            || (self.system.ready().is_none()
-                && self
-                    .health
-                    .ready()
-                    .is_some_and(|h| h.features.iter().any(|f| f == FEATURE_INFERENCE_PRESETS)))
-    }
-
-    /// Server exposes `POST /api/models/{id}/profile` for latency-budget preset profiling.
-    pub fn supports_inference_profile(&self) -> bool {
-        self.has_feature(FEATURE_INFERENCE_PROFILE)
-            || (self.system.ready().is_none()
-                && self
-                    .health
-                    .ready()
-                    .is_some_and(|h| h.features.iter().any(|f| f == FEATURE_INFERENCE_PROFILE)))
+    crate::impl_fns! {
+        pub fn has_feature(&self, name: &str) -> bool => self.features.iter().any(|f| f == name);
+        pub fn supports_folo2(&self) -> bool => self.has_feature(crate::arch::FEATURE_FOLO2_ARCH);
+        pub fn supports_run_cli(&self) -> bool => self.has_feature("run_cli");
+        /// Server accepts tiled inference and test-time augmentation on both prediction endpoints.
+        pub fn supports_predict_options(&self) -> bool => self.has_feature_or_health("predict_options");
+        pub fn supports_threshold_calibration(&self) -> bool => self.has_feature(FEATURE_THRESHOLD_CALIBRATION);
+        /// Server accepts `preset` / `refine_edges` and returns `effective` settings on `/api/predict` & `/api/val`.
+        pub fn supports_inference_presets(&self) -> bool => self.has_feature_or_health(FEATURE_INFERENCE_PRESETS);
+        /// Server exposes `POST /api/models/{id}/profile` for latency-budget preset profiling.
+        pub fn supports_inference_profile(&self) -> bool => self.has_feature_or_health(FEATURE_INFERENCE_PROFILE);
+        pub fn run(&self, id: &str) -> Option<&Run> => self.runs.ready()?.iter().find(|r| r.id == id);
+        pub(super) fn run_mut(&mut self, id: &str) -> Option<&mut Run> => self.runs.ready_mut()?.iter_mut().find(|r| r.id == id);
+        pub fn live_run(&self) -> Option<&Run> => self.runs.ready()?.iter().find(|r| r.status == RunStatus::Running);
+        pub fn model(&self, id: &str) -> Option<&Model> => self.models.ready()?.iter().find(|m| m.id == id);
+        /// Dataset id a model was trained on (via its source run).
+        pub fn model_dataset(&self, m: &Model) -> Option<&str> => m.run_id.as_ref().and_then(|r| self.run(r)).map(|r| r.config.dataset_id.as_str());
+        pub fn dataset_summary(&self, id: &str) -> Option<&Dataset> => self.datasets.ready()?.iter().find(|d| d.id == id);
+        /// Whether the dataset lives under `<data_dir>/datasets/` (safe to delete files with `?files=true`).
+        pub fn written_by_server(&self, d: &Dataset) -> bool => written_by_server(&d.path, self.data_dir.as_deref());
+        /// A healthy server may still have lost contact with the worker. Only
+        /// ongoing runs have live estimates to withhold while either is silent.
+        pub fn run_is_stale(&self, run: &Run) -> bool => run.status.is_active() && (self.health.error().is_some() || run.cloud.as_ref().is_some_and(|c| c.unanswered_since.is_some()));
+        pub fn unreachable(&self) -> bool => matches!(&self.health, Load::Failed(e) if e.code == "server_unreachable");
+        pub fn bad_address(&self) -> bool => matches!(&self.health, Load::Failed(e) if e.is_bad_address());
     }
 
     /// Pull canonical `folo2-*` run/model architectures known to the backend into the store cache.
@@ -279,27 +242,6 @@ impl Store {
             .unwrap_or_else(|| ModelArch::v1(m.arch))
     }
 
-    pub fn run(&self, id: &str) -> Option<&Run> {
-        self.runs.ready()?.iter().find(|r| r.id == id)
-    }
-
-    pub(super) fn run_mut(&mut self, id: &str) -> Option<&mut Run> {
-        self.runs.ready_mut()?.iter_mut().find(|r| r.id == id)
-    }
-
-    pub fn live_run(&self) -> Option<&Run> {
-        self.runs.ready()?.iter().find(|r| r.status == RunStatus::Running)
-    }
-
-    pub fn model(&self, id: &str) -> Option<&Model> {
-        self.models.ready()?.iter().find(|m| m.id == id)
-    }
-
-    /// Dataset id a model was trained on (via its source run).
-    pub fn model_dataset(&self, m: &Model) -> Option<&str> {
-        m.run_id.as_ref().and_then(|r| self.run(r)).map(|r| r.config.dataset_id.as_str())
-    }
-
     /// Best model among those trained on `dataset` if any, else overall.
     pub fn best_model(&self, dataset: Option<&str>) -> Option<&Model> {
         let models = self.models.ready()?;
@@ -308,10 +250,6 @@ impl Store {
             .filter(|m| dataset.is_some_and(|d| self.model_dataset(m) == Some(d)))
             .min_by(|a, b| better_model(a, b))
             .or_else(|| models.iter().min_by(|a, b| better_model(a, b)))
-    }
-
-    pub fn dataset_summary(&self, id: &str) -> Option<&Dataset> {
-        self.datasets.ready()?.iter().find(|d| d.id == id)
     }
 
     /// Dataset display name for a run (falls back to recorded name + `"(removed)"` once datasets load).
@@ -337,27 +275,6 @@ impl Store {
             on().find(|r| r.dataset.is_some()).or_else(|| on().next())
         });
         run.map_or(id.to_string(), |r| self.run_dataset_name(r))
-    }
-
-    /// Whether the dataset lives under `<data_dir>/datasets/` (safe to delete files with `?files=true`).
-    pub fn written_by_server(&self, d: &Dataset) -> bool {
-        written_by_server(&d.path, self.data_dir.as_deref())
-    }
-
-    /// A healthy server may still have lost contact with the worker. Only
-    /// ongoing runs have live estimates to withhold while either is silent.
-    pub fn run_is_stale(&self, run: &Run) -> bool {
-        run.status.is_active()
-            && (self.health.error().is_some()
-                || run.cloud.as_ref().is_some_and(|cloud| cloud.unanswered_since.is_some()))
-    }
-
-    pub fn unreachable(&self) -> bool {
-        matches!(&self.health, Load::Failed(e) if e.code == "server_unreachable")
-    }
-
-    pub fn bad_address(&self) -> bool {
-        matches!(&self.health, Load::Failed(e) if e.is_bad_address())
     }
 
     /// Update `health` from periodic `/system` refresh results (`err = None` triggers re-check after failure).

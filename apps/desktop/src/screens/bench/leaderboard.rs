@@ -8,15 +8,11 @@ use super::format::{
     agent_name, axis_compact, axis_short, axis_text, contestant_line, entry_frac, partial_why, pct, ranks,
     score_text,
 };
-use super::{axis_val, cmp_opt_f32, col, id_div, table_head};
+use super::{axis_val, cmp_opt_f32, col, id_div};
 use crate::api::{Bench, BenchAxis, BenchEntry, BenchEntryStatus, Label};
-use crate::app::{FoloApp, Route};
 use crate::bench::{BenchForm, Contender, model_fits};
-use crate::screens::kit::tnum_cell;
 use crate::screens::{loading_rows, th};
-use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, ty};
-use crate::ui::*;
 
 // Keep the interval beside its estimate. It applies to mAP, not the weighted score.
 const MAP_W: f32 = 92.;
@@ -140,15 +136,15 @@ pub(crate) fn progress_tooltip(e: &BenchEntry, cond_name: Option<&str>) -> Strin
     }
 }
 
-fn stack_delta(main: Div, delta: Option<Div>) -> AnyElement {
+fn stack_delta(main: Div, delta: Option<Div>) -> El {
     match delta {
-        Some(d) => col().items_end().pair(main, d).into_any_element(),
-        None => main.into_any_element(),
+        Some(d) => col().items_end().pair(main, d).any(),
+        None => main.any(),
     }
 }
 
 impl FoloApp {
-    fn toggle_expanded_error(&mut self, bid: &str, eid: &str, cx: &mut Context<Self>) {
+    fn toggle_expanded_error(&mut self, bid: &str, eid: &str, cx: &mut Cx<'_>) {
         let pair = (bid.to_string(), eid.to_string());
         if !self.bench.expanded_errors.remove(&pair) {
             self.bench.expanded_errors.insert(pair);
@@ -182,8 +178,8 @@ impl FoloApp {
         b: &Bench,
         entries: &Load<Vec<BenchEntry>>,
         w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = *t;
         let contenders = self.bench_contenders(b);
         let (has_models, has_agents) = (
@@ -246,11 +242,9 @@ impl FoloApp {
                     })
                     .collect();
                 let label = opts.get(picked_i).map_or_else(|| "Model".into(), |o| o.0.clone());
-                let select =
-                    u.sel_with("bench-run-model", label, opts, picked_i, &off, move |this, i, cx| {
-                        this.bench.run_model = list.get(i).cloned();
-                        cx.notify();
-                    });
+                let select = u.sel_with("bench-run-model", label, opts, picked_i, &off, move |this, i, _| {
+                    this.bench.run_model = list.get(i).cloned()
+                });
                 let bid = b.id.clone();
                 let run = u.opt_pri(
                     "bench-run",
@@ -287,9 +281,7 @@ impl FoloApp {
             let head = table_head(&t, bc.gap, bc.pad_x)
                 .h(px(42.))
                 .child(right_cell(bc.rank_w, th(&t, "#")))
-                .child(th(&t, "Entry").grow_from(bc.entry_min_w))
-                .child(score_th)
-                .child(right_cell(MAP_W, map_head))
+                .trio(th(&t, "Entry").grow_from(bc.entry_min_w), score_th, right_cell(MAP_W, map_head))
                 .children(axis_ths)
                 .child(w_fix(bc.actions_w));
             let score_key = self.help_icon(
@@ -310,7 +302,7 @@ impl FoloApp {
                     &e.message,
                     move |this, _, cx| this.retry_bench_entries(&bid, cx),
                 );
-                panel(&t).pair(head_row, err).into_any_element()
+                panel(&t).pair(head_row, err).any()
             }
             Load::Ready(list) if list.is_empty() => panel(&t)
                 .child(head_row)
@@ -321,7 +313,7 @@ impl FoloApp {
                     "No entries yet",
                     empty_leaderboard_copy(has_models, has_agents),
                 ))
-                .into_any_element(),
+                .any(),
             Load::Ready(list) => {
                 let mut ranked: Vec<(BenchEntry, Option<usize>)> =
                     list.iter().cloned().zip(ranks(b, list)).collect();
@@ -345,16 +337,14 @@ impl FoloApp {
                     let clear_pin = pinned.as_ref().map(|p| {
                         hstack(8.).pair(
                             sm(t.text_secondary, format!("Baseline: {}", p.name)),
-                            u.plain("bench-pin-clear", "Clear baseline", |this, _, cx| {
-                                this.bench.pinned_entry = None;
-                                cx.notify();
+                            u.plain("bench-pin-clear", "Clear baseline", |this, _, _| {
+                                this.bench.pinned_entry = None
                             }),
                         )
                     });
                     let reset_sort = sort.map(|_| {
-                        u.plain("bench-sort-reset", "Reset order", |this, _, cx| {
-                            this.bench.leaderboard_sort = None;
-                            cx.notify();
+                        u.plain("bench-sort-reset", "Reset order", |this, _, _| {
+                            this.bench.leaderboard_sort = None
                         })
                     });
                     hwrap(8.).children(clear_pin).children(reset_sort)
@@ -369,20 +359,19 @@ impl FoloApp {
                         hwrap(12.).pad_xy(16., 10.)
                             .justify_between()
                             .child(vstack(4.).grow_from(220.)
-                                .child(sm(t.text_secondary, "Score axes (0–1) · Accuracy · Robustness · Self-labeling · Calibration · Localization").whitespace_normal())
-                                .child(sm(t.text_tertiary, "Intervals describe mAP on unchanged images. Overlap can make close results hard to distinguish. Partial entries rank after complete ones.").whitespace_normal()))
+                                .pair(sm(t.text_secondary, "Score axes (0–1) · Accuracy · Robustness · Self-labeling · Calibration · Localization").wrap(), sm(t.text_tertiary, "Intervals describe mAP on unchanged images. Overlap can make close results hard to distinguish. Partial entries rank after complete ones.").wrap()))
                             .children(footer_actions),
                     )
-                    .into_any_element()
+                    .any()
             }
             _ => panel(&t)
                 .child(head_row)
                 .children(retry_anchor)
                 .pair(head, loading_rows(&t, "board", 4))
-                .into_any_element(),
+                .any(),
         };
         match external_form {
-            Some(form) => vstack(16.).pair(form, board).into_any_element(),
+            Some(form) => vstack(16.).pair(form, board).any(),
             None => board,
         }
     }
@@ -397,8 +386,8 @@ impl FoloApp {
         pinned: Option<&BenchEntry>,
         bc: BoardCols,
         w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = *t;
         let fixed_w = bc.rank_w + bc.score_w + MAP_W + bc.axis_w.iter().sum::<f32>() + bc.actions_w;
         let name_w =
@@ -435,8 +424,8 @@ impl FoloApp {
                 let cond_name = e.progress.condition.as_deref().map(|c| self.bench_condition_name(c));
                 let at = entry_cond_label(e, cond_name.as_deref());
                 hstack(8.)
-                    .id(SharedString::from(format!("{key}-prog")))
-                    .tooltip(tip0(progress_tooltip(e, cond_name.as_deref())))
+                    .id(format!("{key}-prog"))
+                    .tip(progress_tooltip(e, cond_name.as_deref()))
                     .min_w_0()
                     .pair(
                         fixed_cell(
@@ -454,31 +443,28 @@ impl FoloApp {
                         ),
                         sm_tnum(t.text_tertiary, format!("{} · {at}", pct(entry_frac(e)))).grow().ellipsis(),
                     )
-                    .into_any_element()
+                    .any()
             }
             BenchEntryStatus::Failed => {
                 let msg = err_full.clone().unwrap_or_else(|| "Failed".into());
                 id_div(format!("{key}-err-line"))
                     .min_w_0()
-                    .tooltip(tip0(msg.clone()))
+                    .tip(msg.clone())
                     .child(sm(t.danger_text, msg).ellipsis())
-                    .into_any_element()
+                    .any()
             }
             _ => {
                 let mut s = contestant_line(e);
                 if let Some(sp) = &e.speed {
                     s += &format!(" · {:.1} ms/image", sp.ms_per_image);
                 }
-                sm(t.text_tertiary, s).ellipsis().into_any_element()
+                sm(t.text_tertiary, s).ellipsis().any()
             }
         };
         let score: AnyElement = match &e.score {
-            None => sm(t.text_tertiary, "–").into_any_element(),
+            None => sm(t.text_tertiary, "–").any(),
             Some(s) => stack_delta(
-                text(ty::MD, t.text_primary)
-                    .tnum()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(score_text(s.total)),
+                text(ty::MD, t.text_primary).tnum().semi().child(score_text(s.total)),
                 compare_base
                     .and_then(|base| base.score.as_ref())
                     .map(|bs| delta_el(&t, s.total, bs.total, 1, true)),
@@ -486,7 +472,7 @@ impl FoloApp {
         };
         let mut u = self.kit(w, cx);
         let actions: AnyElement = if busy {
-            sm(t.text_tertiary, "…").into_any_element()
+            sm(t.text_tertiary, "…").any()
         } else if confirming {
             u.del_confirm(&key)
         } else if e.status.is_active() && e.status != BenchEntryStatus::Stopping {
@@ -494,38 +480,37 @@ impl FoloApp {
             u.ico(&format!("{key}-stop"), "icons/stop.svg", "Stop this entry", move |this, _, cx| {
                 this.stop_bench_entry(&bid, &eid, cx)
             })
-            .into_any_element()
+            .any()
         } else if e.status.is_active() {
-            div().into_any_element()
+            div().any()
         } else {
             let pin_btn = (done && e.score.is_some()).then(|| {
                 let (bid, eid, pin_key) = (b.id.clone(), e.id.clone(), format!("{key}-pin"));
                 let tip_label = if is_pinned { "Unpin baseline" } else { "Pin as baseline" };
                 let ring = u.app.ring(&u.app.fh(pin_key.clone(), u.cx), u.w);
                 let el = div()
-                    .id(SharedString::from(pin_key.clone()))
+                    .id(pin_key.clone())
                     .size(px(tsize::CONTROL_MD))
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .rounded(px(radius::MD))
+                    .rad(radius::MD)
                     .cursor_pointer()
                     .when(is_pinned, |d| d.bg(t.accent_muted))
                     .hover(move |s| s.bg(if is_pinned { t.accent_muted } else { t.bg_hover }))
                     .active(move |s| s.bg(t.bg_active))
-                    .tooltip(tip0(tip_label))
+                    .tip(tip_label)
                     .child_if(ring, || crate::controls::focus_tip(&t, tip_label, tsize::CONTROL_MD))
                     .child(icon(
                         "icons/pin.svg",
                         15.,
                         if is_pinned { t.accent_text } else { t.text_secondary },
                     ));
-                u.bind(el, &pin_key, radius::MD, move |this, _, cx| {
+                u.bind(el, &pin_key, radius::MD, move |this, _, _| {
                     let target = (bid.clone(), eid.clone());
                     this.bench.pinned_entry =
                         (this.bench.pinned_entry.as_ref() != Some(&target)).then_some(target);
-                    cx.notify();
                 })
             });
             let err_btn = (failed && has_err_detail).then(|| {
@@ -538,7 +523,7 @@ impl FoloApp {
                 )
             });
             let del_btn = u.del_icon(&key, "Delete this entry", b.id.clone(), e.id.clone());
-            hstack(4.).children(pin_btn).children(err_btn).child(del_btn).into_any_element()
+            hstack(4.).children(pin_btn).children(err_btn).child(del_btn).any()
         };
         let faded = !done || stale;
         let map_cell = match measured_map(e) {
@@ -559,15 +544,17 @@ impl FoloApp {
         };
         let clickable = done || (failed && has_err_detail && !confirming && !busy);
         let row = hstack(bc.gap)
-            .id(SharedString::from(key.clone()))
+            .id(key.clone())
             .px(px(bc.pad_x))
             .h(px(52.))
             .when(!err_expanded, |d| d.border_b_1().border_color(t.line_subtle))
-            .when(clickable, |d| d.cursor_pointer().hover(|s| s.bg(t.bg_hover)).active(|s| s.bg(t.bg_active)))
+            .when(clickable, |d| d.click_bg(&t))
             .child(tnum_cell(bc.rank_w, t.text_tertiary, rank.map_or_else(|| "–".into(), |r| r.to_string())))
-            .child(vstack(2.).grow_from(bc.entry_min_w).pair(name_line, detail))
-            .child(right_cell(bc.score_w, score))
-            .child(map_cell)
+            .trio(
+                vstack(2.).grow_from(bc.entry_min_w).pair(name_line, detail),
+                right_cell(bc.score_w, score),
+                map_cell,
+            )
             .children(BenchAxis::ALL.iter().zip(bc.axis_w).map(|(a, cw)| {
                 let v = axis_val(e, *a);
                 let main = sm_tnum(
@@ -593,9 +580,9 @@ impl FoloApp {
                     this.toggle_expanded_error(&bid, &eid, cx)
                 }
             })
-            .into_any_element()
+            .any()
         } else {
-            row.into_any_element()
+            row.any()
         };
         if !err_expanded {
             return row_el;
@@ -611,9 +598,9 @@ impl FoloApp {
                     .bg(t.danger_muted)
                     .rule_b(&t)
                     .top_row(12.)
-                    .pair(sm(t.danger_text, msg).grow().whitespace_normal(), copy_btn),
+                    .pair(sm(t.danger_text, msg).grow().wrap(), copy_btn),
             )
-            .into_any_element()
+            .any()
     }
 }
 

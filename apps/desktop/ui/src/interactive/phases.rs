@@ -5,13 +5,8 @@ use std::{collections::HashMap, rc::Rc};
 
 use smallvec::SmallVec;
 
-use crate::{
-    App, Bounds, Display, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId,
-    InteractiveElementState, Interactivity, LayoutId, Overflow, Pixels, Point, Refineable, SharedString,
-    Size, Style, StyleRefinement, Visibility, Window,
-    interactive::{ElementClickedState, listeners::set_tooltip_on_window},
-    px, size,
-};
+use crate::interactive::{ElementClickedState, listeners::set_tooltip_on_window};
+use crate::*;
 
 fn with_state<R>(
     global_id: Option<&GlobalElementId>,
@@ -36,6 +31,74 @@ impl Interactivity {
         })
     }
 
+    #[inline(always)]
+    fn cache_frame_style(&mut self, style: Style, clicked: Option<ElementClickedState>, window: &mut Window) {
+        if window.drawing
+            && let Ok(index) = u32::try_from(window.frame_styles.len())
+        {
+            window.frame_styles.push(style);
+            self.cached_style = Some(index);
+            if let Some(c) = clicked
+                && (c.is_clicked() || self.extras.is_some())
+            {
+                self.extras_mut().cached_clicked = c;
+            }
+        } else {
+            self.cached_style = None;
+        }
+    }
+
+    #[inline(always)]
+    fn restore_cached_style(&mut self, reused_index: Option<usize>, style: Style, window: &mut Window) {
+        if let Some(index) = reused_index
+            && index < window.frame_styles.len()
+        {
+            window.frame_styles[index] = style;
+            self.cached_style = u32::try_from(index).ok();
+        }
+    }
+
+    #[inline(always)]
+    fn take_or_base_style(&mut self, window: &mut Window) -> (Option<usize>, Style) {
+        let reused = self.take_cached_style_index(ElementClickedState::default(), window);
+        let style = match reused {
+            Some(index) => std::mem::take(&mut window.frame_styles[index]),
+            None => {
+                let mut s = Style::default();
+                s.refine(&self.base_style);
+                s
+            }
+        };
+        (reused, style)
+    }
+
+    #[inline(always)]
+    fn paint_styled(
+        bounds: Bounds<Pixels>,
+        style: &Style,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+        f: impl FnOnce(&mut Window),
+    ) {
+        window.with_element_opacity(style.opacity, |window| {
+            let paint = window.style_paint();
+            style.paint_before_children(bounds, &paint, &mut window.next_frame.scene);
+            window.with_text_style_ref(style.text_style(), |window| {
+                window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), |window| {
+                    if let Some(hitbox) = hitbox
+                        && let Some(cursor) = style.mouse_cursor
+                        && window.active_drag.is_none()
+                    {
+                        window.set_cursor_style(cursor, hitbox);
+                    }
+                    f(window);
+                });
+            });
+            let paint = window.style_paint();
+            style.paint_after_children(bounds, &paint, &mut window.next_frame.scene);
+        });
+    }
+
     /// Borrowed-style variant of [`Self::request_layout`]: computes the base+active style once and
     /// caches it in `Window::frame_styles` for `prepaint` and `paint` while drawing.
     pub(crate) fn request_layout_ref(
@@ -50,14 +113,7 @@ impl Interactivity {
             let mut style = Style::default();
             style.refine(&self.base_style);
             let layout_id = f(&style, window, cx);
-            if window.drawing
-                && let Ok(index) = u32::try_from(window.frame_styles.len())
-            {
-                window.frame_styles.push(style);
-                self.cached_style = Some(index);
-            } else {
-                self.cached_style = None;
-            }
+            self.cache_frame_style(style, None, window);
             return layout_id;
         }
         with_state(global_id, window, |mut element_state, window| {
@@ -101,17 +157,7 @@ impl Interactivity {
             let clicked = element_clicked_state(element_state.as_ref());
             let style = self.compute_style_internal(None, element_state.as_ref(), window);
             let layout_id = f(&style, window, cx);
-            if window.drawing
-                && let Ok(index) = u32::try_from(window.frame_styles.len())
-            {
-                window.frame_styles.push(style);
-                self.cached_style = Some(index);
-                if clicked.is_clicked() || self.extras.is_some() {
-                    self.extras_mut().cached_clicked = clicked;
-                }
-            } else {
-                self.cached_style = None;
-            }
+            self.cache_frame_style(style, Some(clicked), window);
             (layout_id, element_state)
         })
     }
@@ -189,15 +235,7 @@ impl Interactivity {
         self.dispatch_node = needs_dispatch.then(|| window.push_dispatch_node());
 
         if global_id.is_none() && self.extras.is_none() {
-            let reused_index = self.take_cached_style_index(ElementClickedState::default(), window);
-            let style = match reused_index {
-                Some(index) => std::mem::take(&mut window.frame_styles[index]),
-                None => {
-                    let mut s = Style::default();
-                    s.refine(&self.base_style);
-                    s
-                }
-            };
+            let (reused_index, style) = self.take_or_base_style(window);
             let result = window.with_text_style_ref(style.text_style(), |window| {
                 window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), |window| {
                     let hitbox = style
@@ -207,12 +245,7 @@ impl Interactivity {
                     f(&style, Point::default(), hitbox, window, cx)
                 })
             });
-            if let Some(index) = reused_index
-                && index < window.frame_styles.len()
-            {
-                window.frame_styles[index] = style;
-                self.cached_style = u32::try_from(index).ok();
-            }
+            self.restore_cached_style(reused_index, style, window);
             if self.dispatch_node.is_some() {
                 window.pop_dispatch_node();
             }
@@ -259,12 +292,7 @@ impl Interactivity {
                     f(&style, scroll_offset, hitbox, window, cx)
                 })
             });
-            if let Some(index) = reused_index
-                && index < window.frame_styles.len()
-            {
-                window.frame_styles[index] = style;
-                self.cached_style = u32::try_from(index).ok();
-            }
+            self.restore_cached_style(reused_index, style, window);
             (result, element_state)
         });
         if self.dispatch_node.is_some() {
@@ -365,36 +393,15 @@ impl Interactivity {
         };
 
         if global_id.is_none() && self.extras.is_none() {
-            let reused_index = self.take_cached_style_index(ElementClickedState::default(), window);
-            let style = match reused_index {
-                Some(index) => std::mem::take(&mut window.frame_styles[index]),
-                None => {
-                    let mut s = Style::default();
-                    s.refine(&self.base_style);
-                    s
-                }
-            };
+            let (_, style) = self.take_or_base_style(window);
             if style.visibility != Visibility::Hidden {
-                window.with_element_opacity(style.opacity, |window| {
-                    let paint = window.style_paint();
-                    style.paint_before_children(bounds, &paint, &mut window.next_frame.scene);
-                    window.with_text_style_ref(style.text_style(), |window| {
-                        window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), |window| {
-                            if let Some(hitbox) = hitbox {
-                                if let Some(cursor) = style.mouse_cursor
-                                    && window.active_drag.is_none()
-                                {
-                                    window.set_cursor_style(cursor, hitbox);
-                                }
-                                if self.base_style.mouse_cursor.is_some() {
-                                    window.on_hover_refresh(hitbox.id, hitbox.is_hovered(window));
-                                }
-                            }
-                            f(&style, window, cx);
-                        });
-                    });
-                    let paint = window.style_paint();
-                    style.paint_after_children(bounds, &paint, &mut window.next_frame.scene);
+                Self::paint_styled(bounds, &style, hitbox, window, |window| {
+                    if let Some(hitbox) = hitbox
+                        && self.base_style.mouse_cursor.is_some()
+                    {
+                        window.on_hover_refresh(hitbox.id, hitbox.is_hovered(window));
+                    }
+                    f(&style, window, cx);
                 });
             }
             if pushed_dispatch {
@@ -418,44 +425,31 @@ impl Interactivity {
             if let Some(focus_handle) = self.extras().and_then(|e| e.tracked_focus_handle.as_ref()) {
                 window.insert_tab_stop(focus_handle);
             }
-            window.with_element_opacity(style.opacity, |window| {
-                let paint = window.style_paint();
-                style.paint_before_children(bounds, &paint, &mut window.next_frame.scene);
-                window.with_text_style_ref(style.text_style(), |window| {
-                    window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), |window| {
-                        if let Some(hitbox) = hitbox {
-                            if let Some(cursor) = style.mouse_cursor
-                                && window.active_drag.is_none()
-                            {
-                                window.set_cursor_style(cursor, hitbox);
-                            }
-                            if let Some(group) = self.extras().and_then(|e| e.group.clone()) {
-                                window.group_hitboxes.push(group, hitbox.id);
-                            }
-                            if let Some(area) = self.extras().and_then(|e| e.window_control) {
-                                window.insert_window_control_hitbox(area, hitbox.clone());
-                            }
-                            #[cfg(windows)]
-                            if let Some(extras) = self.extras.as_deref_mut()
-                                && let (Some(control), Some(handle)) =
-                                    (extras.accessible.take(), &extras.tracked_focus_handle)
-                            {
-                                window.record_control(hitbox, handle, control, &extras.click_listeners);
-                            }
-                            self.paint_mouse_listeners(hitbox, element_state.as_mut(), window);
-                            self.paint_scroll_listener(hitbox, &style, window);
-                        }
-                        self.paint_keyboard_listeners(window);
-                        f(&style, window, cx);
-                        if hitbox.is_some()
-                            && let Some(group) = self.extras().and_then(|e| e.group.as_ref())
-                        {
-                            window.group_hitboxes.pop(group);
-                        }
-                    });
-                });
-                let paint = window.style_paint();
-                style.paint_after_children(bounds, &paint, &mut window.next_frame.scene);
+            Self::paint_styled(bounds, &style, hitbox, window, |window| {
+                if let Some(hitbox) = hitbox {
+                    if let Some(group) = self.extras().and_then(|e| e.group.clone()) {
+                        window.group_hitboxes.push(group, hitbox.id);
+                    }
+                    if let Some(area) = self.extras().and_then(|e| e.window_control) {
+                        window.insert_window_control_hitbox(area, hitbox.clone());
+                    }
+                    #[cfg(windows)]
+                    if let Some(extras) = self.extras.as_deref_mut()
+                        && let (Some(control), Some(handle)) =
+                            (extras.accessible.take(), &extras.tracked_focus_handle)
+                    {
+                        window.record_control(hitbox, handle, control, &extras.click_listeners);
+                    }
+                    self.paint_mouse_listeners(hitbox, element_state.as_mut(), window);
+                    self.paint_scroll_listener(hitbox, &style, window);
+                }
+                self.paint_keyboard_listeners(window);
+                f(&style, window, cx);
+                if hitbox.is_some()
+                    && let Some(group) = self.extras().and_then(|e| e.group.as_ref())
+                {
+                    window.group_hitboxes.pop(group);
+                }
             });
             ((), element_state)
         });

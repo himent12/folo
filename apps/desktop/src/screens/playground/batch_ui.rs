@@ -7,10 +7,7 @@ use super::batch::{
     batch_tile_label,
 };
 use super::{between, col, row, section_bar, surface, wrap_row};
-use crate::app::FoloApp;
-use crate::controls::Btn;
-use crate::theme::{Theme, alpha, radius, ty};
-use crate::ui::*;
+use crate::theme::alpha;
 
 /// Maximum per-class QA filter chips displayed in the filmstrip before truncating (active class is always kept).
 const MAX_QA_CLASS_CHIPS: usize = 8;
@@ -20,8 +17,8 @@ impl FoloApp {
     pub(super) fn play_batch_failed_banner(
         &self,
         t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) -> Option<AnyElement> {
         if !self.play_batch.is_active() {
             return None;
@@ -40,7 +37,7 @@ impl FoloApp {
             None => msg.clone(),
         };
         let item_name = item.name.clone();
-        let mut u = self.kit(window, cx);
+        let mut u = self.kit(w, cx);
         let retry = u.retry("play-batch-retry-active", move |a, _, cx| a.select_play_batch_item(idx, cx));
         let next = u.sec("play-batch-skip-next", "Next image", "icons/chevron-right.svg", |a, _, cx| {
             a.step_play_batch(1, cx)
@@ -53,18 +50,18 @@ impl FoloApp {
                 .justify_between()
                 .gap(px(10.))
                 .pair(
-                    col(2.)
-                        .grow()
-                        .child(sm(t.danger_text, format!("Could not load {item_name}")))
-                        .child(xs_wrap(t.text_secondary, detail)),
+                    col(2.).grow().pair(
+                        sm(t.danger_text, format!("Could not load {item_name}")),
+                        xs_wrap(t.text_secondary, detail),
+                    ),
                     row(6.).flex_none().pair(retry, next),
                 )
-                .into_any_element(),
+                .any(),
         )
     }
 
     /// Renders the **Batch JSON**, **Batch CSV**, and **Summary CSV** export buttons with focus continuity.
-    pub(super) fn play_batch_export_row(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn play_batch_export_row(&self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let has_batch = self.has_play_batch_export();
         let filtered_n = self.batch_view().indices().count();
         let has_summary = self.play_batch.is_active() && filtered_n > 0;
@@ -122,16 +119,11 @@ impl FoloApp {
                     Self::export_play_batch_summary_csv,
                 ),
             ])
-            .into_any_element()
+            .any()
     }
 
     /// Compact QA filter chip row rendered inside the Playground batch filmstrip.
-    fn play_batch_qa_filter_row(
-        &self,
-        counts: &BatchSummary,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn play_batch_qa_filter_row(&self, counts: &BatchSummary, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let cur = self.play_batch.qa_filter;
         let mut shown: Vec<(u32, String, usize)> =
             counts.by_class.iter().take(MAX_QA_CLASS_CHIPS).cloned().collect();
@@ -165,7 +157,7 @@ impl FoloApp {
                     app.focus_key("play-batch-qa-all", w, cx);
                 }
             });
-            chips.push(chip.into_any_element());
+            chips.push(chip.any());
         };
         add("play-batch-qa-all", "All".into(), BatchQaFilter::All, counts.total, false);
         add(
@@ -186,7 +178,7 @@ impl FoloApp {
                 unmount,
             );
         }
-        wrap_row(4.).children(chips).into_any_element()
+        wrap_row(4.).children(chips).any()
     }
 
     /// Side-rail body shown when an active batch QA filter excludes the staged frame.
@@ -195,9 +187,9 @@ impl FoloApp {
         t: &Theme,
         title: &'static str,
         zero_match: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
         const RAIL_KEYS: &[&str] = &[
             "play-boxes",
             "play-labels",
@@ -213,10 +205,10 @@ impl FoloApp {
         ];
         if self.focus.borrow().iter().any(|(k, fh)| {
             let s = k.as_ref();
-            fh.is_focused(window)
+            fh.is_focused(w)
                 && (RAIL_KEYS.contains(&s) || s.starts_with("play-class-") || s.starts_with("det-"))
         }) {
-            window.focus(&self.fh("play-batch-qa-all", cx));
+            w.focus(&self.fh("play-batch-qa-all", cx));
         }
         let (badge_text, body_text) = if zero_match {
             (
@@ -234,10 +226,12 @@ impl FoloApp {
         div()
             .col()
             .flex_none()
-            .child(panel_header(t, title).h(px(32.)).child(sm(t.text_tertiary, badge_text)))
-            .child(section_bar(t, 8.).child(self.play_batch_export_row(window, cx)))
-            .child(div().pad(12.).child(muted_wrap(t, body_text)))
-            .into_any_element()
+            .trio(
+                panel_header(t, title).h(px(32.)).child(sm(t.text_tertiary, badge_text)),
+                section_bar(t, 8.).child(self.play_batch_export_row(w, cx)),
+                div().pad(12.).child(muted_wrap(t, body_text)),
+            )
+            .any()
     }
 
     /// Compact batch filmstrip rendered below the Playground stage when 2+ images are loaded.
@@ -246,8 +240,8 @@ impl FoloApp {
         t: &Theme,
         stage_w: f32,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let total = self.play_batch.items.len();
         let active = self.play_batch.active.min(total.saturating_sub(1));
         let (running, has_model, compare_on) =
@@ -279,15 +273,12 @@ impl FoloApp {
                 u.ico("play-batch-next", "icons/chevron-right.svg", "Next image (→ or ])", |a, _, cx| {
                     a.step_play_batch(1, cx)
                 });
-            let clear = u.ico("play-batch-clear", "icons/x.svg", "Close batch strip", |a, _, cx| {
-                a.clear_play_batch();
-                cx.notify();
-            });
+            let clear =
+                u.ico("play-batch-clear", "icons/x.svg", "Close batch strip", |a, _, _| a.clear_play_batch());
             let act_btn = if running {
                 u.btn("play-batch-cancel", "Cancel", Btn::Danger, "icons/square.svg", |a, _, cx| {
                     a.cancel_play_batch();
                     a.toast(Tone::Neutral, "Batch run cancelled", None, cx);
-                    cx.notify();
                 })
                 .tooltip(crate::controls::tip("Cancel remaining batch inference", Some("Esc")))
             } else {
@@ -357,7 +348,7 @@ impl FoloApp {
             row(8.)
                 .h(px(32.))
                 .pair(xs(t.text_tertiary, "No batch images match this QA filter."), show_all)
-                .into_any_element()
+                .any()
         } else {
             let active_pos = active_pos.unwrap_or(0);
             let start =
@@ -388,7 +379,7 @@ impl FoloApp {
                         if is_cur { t.accent_solid } else { alpha(t.line_default, 0.8) },
                         radius::SM,
                     )
-                    .id(SharedString::from(key.clone()))
+                    .id(key.clone())
                     .tooltip(crate::controls::tip(format!("{} · {tip_detail}", item.name.as_ref()), None))
                     .w_fix(124.)
                     .h(px(32.))
@@ -397,8 +388,8 @@ impl FoloApp {
                     .hover(|s| s.border_color(if is_cur { t.accent_solid } else { t.line_strong }))
                     .row()
                     .gap(px(6.))
-                    .child(div().size(px(6.)).rounded_full().flex_none().bg(dot_color))
-                    .child(
+                    .trio(
+                        div().size(px(6.)).rounded_full().flex_none().bg(dot_color),
                         xs(
                             if is_cur { t.text_primary } else { t.text_secondary },
                             batch_tile_label(item.name.as_ref()).to_string(),
@@ -407,17 +398,15 @@ impl FoloApp {
                         .when(is_cur, |d| d.med())
                         .grow()
                         .ellipsis(),
-                    )
-                    .child(
                         xs_tnum(if is_failed { t.danger_text } else { t.text_tertiary }, count_str)
                             .flex_none(),
                     );
                     self.kit(window, cx)
                         .bind_sm(el, &key, move |a, _, cx| a.select_play_batch_item(idx, cx))
-                        .into_any_element()
+                        .any()
                 })
                 .collect();
-            row(6.).overflow_hidden().children(tiles).into_any_element()
+            row(6.).overflow_hidden().children(tiles).any()
         };
 
         col(6.)
@@ -426,33 +415,28 @@ impl FoloApp {
             .bg(t.bg_panel)
             .rule_t(t)
             .pad_xy(12., 8.)
-            .child(
-                between(8.)
-                    .child(
-                        row(6.)
+            .trio(
+                between(8.).pair(
+                    row(6.)
+                        .min_w_0()
+                        .child(prev_btn)
+                        .child(sm_tnum(t.text_primary, counter_label).med().flex_none())
+                        .child(next_btn)
+                        .child(
+                            text(
+                                ty::XS,
+                                if summary.failed > 0 && !running { t.danger_text } else { t.text_tertiary },
+                            )
+                            .tnum()
                             .min_w_0()
-                            .child(prev_btn)
-                            .child(sm_tnum(t.text_primary, counter_label).med().flex_none())
-                            .child(next_btn)
-                            .child(
-                                text(
-                                    ty::XS,
-                                    if summary.failed > 0 && !running {
-                                        t.danger_text
-                                    } else {
-                                        t.text_tertiary
-                                    },
-                                )
-                                .tnum()
-                                .min_w_0()
-                                .ellipsis()
-                                .child(status_label),
-                            ),
-                    )
-                    .child(row(6.).flex_none().pair(run_action, clear_btn)),
+                            .ellipsis()
+                            .child(status_label),
+                        ),
+                    row(6.).flex_none().pair(run_action, clear_btn),
+                ),
+                qa_filter_row,
+                tile_row,
             )
-            .child(qa_filter_row)
-            .child(tile_row)
-            .into_any_element()
+            .any()
     }
 }

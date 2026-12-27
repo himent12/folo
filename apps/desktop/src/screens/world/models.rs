@@ -4,13 +4,7 @@
 use crate::screens::kit::prelude::*;
 
 use crate::api::*;
-use crate::app::FoloApp;
-use crate::controls::Btn;
-use crate::screens::overview::kit::*;
 use crate::screens::th;
-use crate::store::Load;
-use crate::theme::{Theme, radius, space, ty};
-use crate::ui::*;
 use crate::world::is_world_vae;
 
 use super::{
@@ -36,12 +30,7 @@ impl WorldModelCols {
 }
 
 impl FoloApp {
-    pub(super) fn world_models_tab(
-        &mut self,
-        t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn world_models_tab(&mut self, t: &Theme, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let table_panel = match &self.world.models {
             Load::Loading | Load::Idle => {
                 titled_loading_panel(t, panel_header(t, "Trained World Models"), "world-models-load", 3)
@@ -157,13 +146,10 @@ impl FoloApp {
                                 hstack(space::S_1_5)
                                     .child(eval_btn)
                                     .child(f16_btn)
-                                    .child(f32_btn)
-                                    .child(rl_btn)
-                                    .child(play_btn),
+                                    .trio(f32_btn, rl_btn, play_btn),
                             ));
-                        ui.bind_any(row_el, &row_key, radius::MD, move |this, _, cx| {
-                            this.world.selected_model_detail_id = Some(sel_id.clone());
-                            cx.notify();
+                        ui.bind_any(row_el, &row_key, radius::MD, move |this, _, _| {
+                            this.world.selected_model_detail_id = Some(sel_id.clone())
                         })
                     })
                     .collect();
@@ -174,7 +160,7 @@ impl FoloApp {
 
         let eval_panel = self.world_model_eval_panel(t);
 
-        vstack(space::S_4).child(table_panel).children(eval_panel).into_any_element()
+        vstack(space::S_4).child(table_panel).children(eval_panel).any()
     }
 
     fn world_model_eval_panel(&self, t: &Theme) -> Option<AnyElement> {
@@ -219,7 +205,7 @@ impl FoloApp {
         let eval_meta_badges = world_arch_meta_badges(t, model.memory_channels, model.latent_space);
         Some(
             panel_col(t)
-                .child(
+                .trio(
                     panel_header(t, &format!("Evaluation & Horizon Decay · {}", model.name)).child(
                         hstack(space::S_2)
                             .child(sm_tnum(
@@ -228,11 +214,11 @@ impl FoloApp {
                             ))
                             .children(eval_meta_badges),
                     ),
+                    div().pad_xy(space::S_4, space::S_3).rule_b(t).child(kpis),
+                    horizon_head,
                 )
-                .child(div().pad_xy(space::S_4, space::S_3).rule_b(t).child(kpis))
-                .child(horizon_head)
                 .children(horizon_rows)
-                .into_any_element(),
+                .any(),
         )
     }
 }

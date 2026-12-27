@@ -19,12 +19,8 @@ use std::{
     sync::Arc,
 };
 
-use crate::{
-    Action, AnyView, App, Bounds, ClickEvent, DispatchPhase, ElementId, FocusHandle, Hitbox, HitboxBehavior,
-    KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Overflow, Pixels,
-    Point, ScrollWheelEvent, SharedString, Size, Stateful, StyleRefinement, TooltipId, Window,
-    WindowControlArea, window::DispatchNodeId,
-};
+use crate::window::DispatchNodeId;
+use crate::*;
 
 pub(crate) type MouseDownListener =
     Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>;
@@ -267,64 +263,34 @@ pub(crate) struct ScrollHandleState {
 #[derive(Clone, Debug, Default)]
 pub struct ScrollHandle(pub(crate) Rc<RefCell<ScrollHandleState>>);
 
+#[rustfmt::skip]
 impl ScrollHandle {
     /// A new handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+    pub fn new() -> Self { Self::default() }
     /// Whether `self` and `other` point to the same underlying scroll state.
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
-    }
-
+    pub fn ptr_eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
     /// The current offset.
-    pub fn offset(&self) -> Point<Pixels> {
-        *self.0.borrow().offset.borrow()
-    }
-
+    pub fn offset(&self) -> Point<Pixels> { *self.0.borrow().offset.borrow() }
     /// Sets the offset (clamped at the next prepaint) and clears any queued deferred scroll request.
     pub fn set_offset(&self, position: Point<Pixels>) {
-        let mut state = self.0.borrow_mut();
-        state.active_item = None;
-        state.scroll_to_bottom = false;
-        *state.offset.borrow_mut() = position;
+        let mut s = self.0.borrow_mut();
+        (s.active_item, s.scroll_to_bottom) = (None, false);
+        *s.offset.borrow_mut() = position;
     }
-
     /// The largest offset (content size plus padding minus container size, two decimals).
-    pub fn max_offset(&self) -> Size<Pixels> {
-        self.0.borrow().max_offset
-    }
-
+    pub fn max_offset(&self) -> Size<Pixels> { self.0.borrow().max_offset }
     /// The container's bounds last frame.
-    pub fn bounds(&self) -> Bounds<Pixels> {
-        self.0.borrow().bounds
-    }
-
+    pub fn bounds(&self) -> Bounds<Pixels> { self.0.borrow().bounds }
     /// The bounds of child `ix` last frame.
-    pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
-        self.0.borrow().child_bounds.get(ix).copied()
-    }
-
+    pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> { self.0.borrow().child_bounds.get(ix).copied() }
     /// Scrolls the least that makes child `ix` visible, at the next frame.
-    pub fn scroll_to_item(&self, ix: usize) {
-        self.0.borrow_mut().active_item = Some((ix, ScrollToStrategy::FirstVisible));
-    }
-
+    pub fn scroll_to_item(&self, ix: usize) { self.0.borrow_mut().active_item = Some((ix, ScrollToStrategy::FirstVisible)); }
     /// Scrolls child `ix` to the top, at the next frame.
-    pub fn scroll_to_top_of_item(&self, ix: usize) {
-        self.0.borrow_mut().active_item = Some((ix, ScrollToStrategy::Top));
-    }
-
+    pub fn scroll_to_top_of_item(&self, ix: usize) { self.0.borrow_mut().active_item = Some((ix, ScrollToStrategy::Top)); }
     /// Scrolls to the end at the next frame.
-    pub fn scroll_to_bottom(&self) {
-        self.0.borrow_mut().scroll_to_bottom = true;
-    }
-
+    pub fn scroll_to_bottom(&self) { self.0.borrow_mut().scroll_to_bottom = true; }
     /// How many children the container had last frame.
-    pub fn children_count(&self) -> usize {
-        self.0.borrow().child_bounds.len()
-    }
+    pub fn children_count(&self) -> usize { self.0.borrow().child_bounds.len() }
 }
 
 impl ScrollHandleState {

@@ -3,11 +3,7 @@
 //! `LineLayout` queries and wrap boundaries, `WrappedLineLayout`, `ShapedLine`, `WrappedLine`,
 //! `DecorationRun`, and `TextAlign`.
 
-use crate::{
-    Bounds, FontId, GlyphPainter, Hsla, LineLayout, LineWrapper, Pixels, Point, ShapedGlyph, ShapedRun,
-    SharedString, Size, StrikethroughStyle, TextSystem, UnderlineStyle, paint_line, paint_line_background,
-    point, px,
-};
+use crate::*;
 use anyhow::Result;
 use smallvec::SmallVec;
 use std::ops::{ControlFlow, Deref, DerefMut};

@@ -11,7 +11,8 @@ mod report;
 mod stats;
 mod strip;
 
-use folo_ui::{Context, Window};
+use crate::app::Cx;
+use folo_ui::Window;
 
 use crate::app::{DsTab, FoloApp};
 pub(super) use crate::screens::overview::kit::*;
@@ -59,16 +60,11 @@ impl FoloApp {
         self.grid_scroll.scroll_to_item(0, folo_ui::ScrollStrategy::Top);
     }
 
-    pub(super) fn focus_images_tab(
-        &mut self,
-        focus_key: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn focus_images_tab(&mut self, focus_key: &'static str, w: &mut Window, cx: &mut Cx<'_>) {
         self.ds_tab = DsTab::Images;
         self.reset_grid_scroll();
         let fh = self.fh(focus_key, cx);
-        window.focus(&fh);
+        w.focus(&fh);
         cx.notify();
     }
 }

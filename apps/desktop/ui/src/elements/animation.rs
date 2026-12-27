@@ -8,10 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    AnyElement, App, ElementId, GlobalElementId, IntoElement, Window, element::impl_simple_element,
-    window::PaintAnimation,
-};
+use crate::*;
+use crate::{element::impl_simple_element, window::PaintAnimation};
 
 /// An animation: duration, repeat, easing.
 #[derive(Clone)]

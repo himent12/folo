@@ -3,11 +3,8 @@
 
 use crate::screens::kit::prelude::*;
 
-use crate::app::{FoloApp, Route};
 use crate::screens::kit::*;
-use crate::store::Load;
 use crate::theme::{Theme, size as tsize, space};
-use crate::ui::*;
 use crate::world::{
     WORLD_ARCHS, WORLD_BPTT_OPTIONS, WORLD_EPOCHS_OPTIONS, WORLD_MEMORY_OPTIONS, WORLD_SELF_FORCING_OPTIONS,
     WORLD_SIZE_PRESETS, WORLD_SOLVERS, WORLD_TERMINAL_OVERSAMPLE_OPTIONS, WorldNewRunForm,
@@ -19,10 +16,10 @@ fn numeric_box(
     input: folo_ui::Entity<crate::input::TextInput>,
     invalid: bool,
     width: f32,
-    window: &Window,
-    cx: &Context<FoloApp>,
+    w: &Window,
+    cx: &Cx<'_>,
 ) -> folo_ui::Div {
-    text_box(t, app, input, false, tsize::CONTROL_MD, window, cx)
+    text_box(t, app, input, false, tsize::CONTROL_MD, w, cx)
         .w(px(width))
         .tnum()
         .when(invalid, |d| d.border_color(t.danger_solid))
@@ -38,7 +35,7 @@ impl ScreenUi<'_, '_, '_, '_> {
         slot: fn(&mut WorldNewRunForm) -> &mut bool,
     ) -> folo_ui::Div {
         let (switch, color, label) = if let Some(reason) = disabled {
-            (self.app.switch_disabled(key, self.cx).tooltip(tip0(reason)), t.text_tertiary, "Unavailable")
+            (self.app.switch_disabled(key, self.cx).tip(reason), t.text_tertiary, "Unavailable")
         } else {
             let switch = self.switch(key, on, move |app, _, cx| {
                 if let Some(form) = app.world.new_run_form.as_mut() {
@@ -57,8 +54,8 @@ impl FoloApp {
     pub(super) fn world_new_run_form_panel(
         &mut self,
         t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) -> Option<AnyElement> {
         self.world_sync_compute(cx);
         let cloud_on = self.cloud_on();
@@ -68,7 +65,7 @@ impl FoloApp {
         let is_cloud = cloud_on && f.run_on.is_some();
         let amp_available = self.world_amp_available() || is_cloud;
         let amp_on = f.amp && amp_available;
-        sync_disabled_focus(self, "world-run-amp", !amp_available, window, cx);
+        sync_disabled_focus(self, "world-run-amp", !amp_available, w, cx);
 
         let cur_ds = datasets.get(ds_idx).map_or_else(|| "Select dataset".into(), |d| d.name.clone());
         let ds_opts: SelOpts = datasets
@@ -78,15 +75,15 @@ impl FoloApp {
             })
             .collect();
         let name_box =
-            text_box(t, self, f.name.clone(), false, tsize::CONTROL_LG, window, cx).w(px(tsize::SIDEBAR));
-        let width_box = numeric_box(t, self, f.width_input.clone(), f.width_invalid, 72., window, cx);
-        let height_box = numeric_box(t, self, f.height_input.clone(), f.height_invalid, 72., window, cx);
+            text_box(t, self, f.name.clone(), false, tsize::CONTROL_LG, w, cx).w(px(tsize::SIDEBAR));
+        let width_box = numeric_box(t, self, f.width_input.clone(), f.width_invalid, 72., w, cx);
+        let height_box = numeric_box(t, self, f.height_input.clone(), f.height_invalid, 72., w, cx);
         let vae_control: AnyElement = if is_cloud {
             div()
                 .h(px(tsize::CONTROL_MD))
                 .row()
                 .child(sm(t.text_tertiary, "Local only (cloud runs train in pixel space)"))
-                .into_any_element()
+                .any()
         } else {
             let vae_ids: Vec<String> = self
                 .world
@@ -96,14 +93,13 @@ impl FoloApp {
                     l.models.iter().filter(|m| crate::world::is_world_vae(m)).map(|m| m.id.clone()).collect()
                 })
                 .unwrap_or_default();
-            let box_el =
-                text_box(t, self, f.vae_id.clone(), false, tsize::CONTROL_MD, window, cx).w(px(300.));
+            let box_el = text_box(t, self, f.vae_id.clone(), false, tsize::CONTROL_MD, w, cx).w(px(300.));
             if vae_ids.is_empty() {
-                box_el.into_any_element()
+                box_el.any()
             } else {
                 vstack(space::S_1)
                     .pair(box_el, sm(t.text_tertiary, format!("Registered VAEs: {}", vae_ids.join(", "))))
-                    .into_any_element()
+                    .any()
             }
         };
 
@@ -111,23 +107,22 @@ impl FoloApp {
             .iter()
             .position(|&(pw, ph)| !f.width_invalid && !f.height_invalid && pw == f.width && ph == f.height)
             .unwrap_or(WORLD_SIZE_PRESETS.len());
-        let compute_section = cloud_on.then(|| self.world_compute_section(t, f, window, cx));
+        let compute_section = cloud_on.then(|| self.world_compute_section(t, f, w, cx));
         let amp_reason = (!amp_available).then(|| {
             self.amp_blocked("auto")
                 .unwrap_or_else(|| "Mixed precision isn't available on this server".into())
         });
 
-        let mut ui = self.kit(window, cx);
+        let mut ui = self.kit(w, cx);
         let amp_control = ui.run_switch(t, "world-run-amp", amp_on, amp_reason, |f| &mut f.amp);
         let cache_ram_ctl = ui.run_switch(t, "world-run-cache-ram", f.cache_ram, None, |f| &mut f.cache_ram);
         let flip_aug_ctl =
             ui.run_switch(t, "world-run-flip-augment", f.flip_augment, None, |f| &mut f.flip_augment);
 
-        let ds_sel = ui.select("world-run-ds-sel", cur_ds.into(), ds_opts, ds_idx, |app, i, cx| {
+        let ds_sel = ui.select("world-run-ds-sel", cur_ds.into(), ds_opts, ds_idx, |app, i, _| {
             if let Some(form) = app.world.new_run_form.as_mut() {
                 form.dataset_idx = i;
             }
-            cx.notify();
         });
         form_segments!(ui, f, new_run_form;
             arch_seg: "world-run-arch", arch_idx, WORLD_ARCHS, ["folo-world-n", "folo-world-s", "folo-world-m"];
@@ -162,13 +157,7 @@ impl FoloApp {
         );
 
         let size_control = vstack(space::S_1)
-            .child(
-                hstack(space::S_2)
-                    .child(size_seg)
-                    .child(width_box)
-                    .child(sm(t.text_tertiary, "×"))
-                    .child(height_box),
-            )
+            .child(hstack(space::S_2).child(size_seg).trio(width_box, sm(t.text_tertiary, "×"), height_box))
             .child_if(f.width_invalid || f.height_invalid, || {
                 sm(t.danger_text, "Width and height must be multiples of 8 (8–512)")
             });
@@ -181,42 +170,44 @@ impl FoloApp {
                 .child_some(f.error.clone(), |e| {
                     div().pad_xy(space::S_4, space::S_2).rule_b(t).child(sm(t.danger_text, e.message))
                 })
-                .child(
+                .pair(
                     hwrap(space::S_4)
                         .pad_xy(space::S_4, space::S_3)
                         .rule_b(t)
-                        .child(div().w(px(tsize::SIDEBAR)).child(form_field(t, "Dataset", ds_sel)))
-                        .child(form_field(t, "Run Name", name_box))
-                        .child(form_field(t, "Architecture", arch_seg))
-                        .child(form_field(t, "Epochs", ep_seg))
-                        .child(form_field(t, "ODE Solver", solver_seg))
-                        .child(form_field(t, "Frame Resolution (W × H)", size_control)),
-                )
-                .child(
+                        .trio(
+                            div().w(px(tsize::SIDEBAR)).child(form_field(t, "Dataset", ds_sel)),
+                            form_field(t, "Run Name", name_box),
+                            form_field(t, "Architecture", arch_seg),
+                        )
+                        .trio(
+                            form_field(t, "Epochs", ep_seg),
+                            form_field(t, "ODE Solver", solver_seg),
+                            form_field(t, "Frame Resolution (W × H)", size_control),
+                        ),
                     hwrap(space::S_4)
                         .pad_xy(space::S_4, space::S_3)
                         .when(compute_section.is_some(), |d| d.rule_b(t))
-                        .child(form_field(t, "Recurrent Memory", mem_seg))
-                        .child(form_field(t, "BPTT Steps", bptt_seg))
-                        .child(form_field(t, "Self-Forcing Prob", sf_seg))
-                        .child(form_field(t, "Terminal Oversample", term_seg))
-                        .child(form_field(t, "RAM Cache", cache_ram_ctl))
-                        .child(form_field(t, "Flip Augment", flip_aug_ctl))
-                        .child(form_field(t, "Mixed Precision", amp_control))
-                        .child(form_field(t, "Spatial VAE (vae_id)", vae_control)),
+                        .trio(
+                            form_field(t, "Recurrent Memory", mem_seg),
+                            form_field(t, "BPTT Steps", bptt_seg),
+                            form_field(t, "Self-Forcing Prob", sf_seg),
+                        )
+                        .trio(
+                            form_field(t, "Terminal Oversample", term_seg),
+                            form_field(t, "RAM Cache", cache_ram_ctl),
+                            form_field(t, "Flip Augment", flip_aug_ctl),
+                        )
+                        .pair(
+                            form_field(t, "Mixed Precision", amp_control),
+                            form_field(t, "Spatial VAE (vae_id)", vae_control),
+                        ),
                 )
                 .children(compute_section)
-                .into_any_element(),
+                .any(),
         )
     }
 
-    fn world_compute_section(
-        &self,
-        t: &Theme,
-        f: &WorldNewRunForm,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn world_compute_section(&self, t: &Theme, f: &WorldNewRunForm, window: &Window, cx: &mut Cx<'_>) -> El {
         let connections = self.cloud.connections.ready().cloned().unwrap_or_default();
         let cloud = f.run_on.as_deref().and_then(|id| connections.iter().find(|c| c.id == id).cloned());
         let run_on_sel = self.kit(window, cx).cloud_run_on_select(
@@ -249,7 +240,7 @@ impl FoloApp {
                 });
                 row = row.child(div().pt(px(20.)).child(bound));
             }
-            return row.into_any_element();
+            return row.any();
         };
 
         let offers = self.cloud.offers.get(&conn.id).cloned().unwrap_or(Load::Loading);
@@ -273,9 +264,9 @@ impl FoloApp {
                 let retry = self
                     .kit(window, cx)
                     .retry("world-offers-retry", move |this, _, cx| this.ensure_offers(&id, true, cx));
-                hstack(space::S_2).pair(sm(t.danger_text, e.message.clone()), retry).into_any_element()
+                hstack(space::S_2).pair(sm(t.danger_text, e.message.clone()), retry).any()
             }
-            _ => sm(t.text_tertiary, "Loading GPU offers…").into_any_element(),
+            _ => sm(t.text_tertiary, "Loading GPU offers…").any(),
         };
 
         let hours_box = numeric_box(t, self, f.hours_input.clone(), f.hours_invalid, 76., window, cx);
@@ -287,8 +278,10 @@ impl FoloApp {
             sm(t.text_tertiary, "hours")
         };
 
-        row.child(div().w(px(tsize::SIDEBAR + 40.)).child(form_field(t, "Cloud GPU", gpu_ctl)))
-            .child(form_field(t, "Stop after (h)", hstack(space::S_2).pair(hours_box, stop_note)))
-            .into_any_element()
+        row.pair(
+            div().w(px(tsize::SIDEBAR + 40.)).child(form_field(t, "Cloud GPU", gpu_ctl)),
+            form_field(t, "Stop after (h)", hstack(space::S_2).pair(hours_box, stop_note)),
+        )
+        .any()
     }
 }

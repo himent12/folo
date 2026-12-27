@@ -9,7 +9,6 @@ use folo_ui::{App, Bounds, Entity, FocusHandle, Focusable, ScrollHandle};
 use crate::input::TextInput;
 use crate::store::*;
 use crate::theme::{Theme, size as tsize};
-use crate::ui::Tone;
 
 use super::{Action, FoloApp, RunFilter, set_input};
 
@@ -90,7 +89,7 @@ macro_rules! app_routes {
         }
 
         impl FoloApp {
-            pub(super) fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+            pub(super) fn page(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
                 match self.route.clone() {
                     $($( Route::$route $(($($arg),+))? => self.$page($( $(&$arg,)+ )? window, cx), )+)+
                 }
@@ -198,14 +197,14 @@ fn input_focused(input: &Entity<TextInput>, window: &Window, cx: &App) -> bool {
 type PressListener = Box<dyn Fn(&folo_ui::MouseDownEvent, &mut Window, &mut App)>;
 
 impl FoloApp {
-    pub(super) fn reset_run_filters(&mut self, filter: RunFilter, cx: &mut Context<Self>) {
+    pub(super) fn reset_run_filters(&mut self, filter: RunFilter, cx: &mut Cx<'_>) {
         self.run_filter = filter;
         self.run_family_filter = None;
         self.run_arch_filter = None;
         set_input(&self.run_search.clone(), "", cx);
     }
 
-    pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) {
         let route = match deleted_route(&self.deleted, &route) {
             Some((name, list)) => {
                 self.toast(Tone::Neutral, gone_title(&name, &route), None, cx);
@@ -248,7 +247,7 @@ impl FoloApp {
         }
     }
 
-    fn step_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn step_history(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) -> bool {
         while let Some(r) = if forward { self.forward_history.pop() } else { self.history.pop() } {
             if r != self.route && !self.route_gone(&r) {
                 let prev = std::mem::replace(&mut self.route, r);
@@ -260,7 +259,7 @@ impl FoloApp {
         false
     }
 
-    pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn back(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if self.label_route_has_renderable_dirty_draft() {
             self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Back);
             return cx.notify();
@@ -276,7 +275,7 @@ impl FoloApp {
         }
     }
 
-    pub fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn forward(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if self.label_route_has_renderable_dirty_draft()
             && self.forward_history.iter().any(|r| r != &self.route && !self.route_gone(r))
         {
@@ -298,7 +297,7 @@ impl FoloApp {
         }
     }
 
-    fn after_navigate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn after_navigate(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.cloud.reveal_instance = None;
         if matches!(self.route, Route::Run(_)) && self.cloud.preemption.error().is_some() {
             self.cloud.preemption = Load::Idle;
@@ -377,7 +376,7 @@ impl FoloApp {
         self.dialog_open() || self.inspector.is_some()
     }
 
-    pub(super) fn nav_shortcut(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn nav_shortcut(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) {
         if !self.modal_open() {
             self.palette = None;
             self.navigate(route, window, cx);
@@ -385,11 +384,11 @@ impl FoloApp {
     }
 
     /// Returns a stable focus handle for `key`; tab order follows paint order.
-    pub fn fh(&self, key: impl Into<SharedString>, cx: &mut Context<Self>) -> FocusHandle {
+    pub fn fh(&self, key: impl Into<SharedString>, cx: &mut Cx<'_>) -> FocusHandle {
         self.focus.borrow_mut().entry(key.into()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone()
     }
 
-    pub fn passing_stop(&self, key: &str, shown: bool, cx: &mut Context<Self>) -> Option<FocusHandle> {
+    pub fn passing_stop(&self, key: &str, shown: bool, cx: &mut Cx<'_>) -> Option<FocusHandle> {
         if !shown && !self.focus.borrow().contains_key(key) {
             return None;
         }
@@ -402,11 +401,11 @@ impl FoloApp {
     pub fn ring(&self, fh: &FocusHandle, window: &Window) -> bool {
         self.kb && fh.is_focused(window)
     }
-    pub fn focus_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_key(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) {
         window.focus(&self.fh(key.to_string(), cx));
     }
 
-    pub fn focus_key_and_reveal(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_key_and_reveal(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) {
         self.kb = true;
         self.focus_key(key, window, cx);
         REVEAL
@@ -420,7 +419,7 @@ impl FoloApp {
         key: impl Into<SharedString>,
         radius: f32,
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
         action: Action,
     ) -> folo_ui::Stateful<folo_ui::Div> {
         let t = crate::theme::theme(cx);
@@ -442,7 +441,7 @@ impl FoloApp {
             .when(ring, |d| d.child(focus_ring(&t, radius)))
     }
 
-    pub(super) fn leave_kb(&self, cx: &mut Context<Self>) -> PressListener {
+    pub(super) fn leave_kb(&self, cx: &mut Cx<'_>) -> PressListener {
         Box::new(cx.listener(|this, _: &folo_ui::MouseDownEvent, _, cx| {
             if this.kb {
                 this.kb = false;
@@ -530,7 +529,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) {
         if self.modal_open() || self.palette.is_some() {
             return;
         }
@@ -561,7 +560,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub(super) fn cycle_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cycle_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) {
         let containers = if self.inspector.is_some() {
             vec![self.insp_list_scroll.clone()]
         } else if self.new_run.is_some()
@@ -611,7 +610,7 @@ fn scroll_bounds_into_view(
     top_m: Pixels,
     bottom_m: Pixels,
     tall_top_uses_margin: bool,
-    window: &mut Window,
+    w: &mut Window,
 ) -> Option<Pixels> {
     let (vp, margin) = (h.bounds(), px(8.));
     let tall = b.size.height + top_m + bottom_m > vp.size.height;
@@ -634,7 +633,7 @@ fn scroll_bounds_into_view(
         let y = (off.y - dy).clamp(-h.max_offset().height, px(0.));
         if (f32::from(y) - f32::from(off.y)).abs() > 0.5 {
             h.set_offset(folo_ui::point(off.x, y));
-            window.request_animation_frame();
+            w.request_animation_frame();
             return Some(off.y - y);
         }
     }
@@ -679,7 +678,7 @@ pub fn focus_ring(t: &Theme, radius: f32) -> folo_ui::Div {
         .left(px(-off))
         .right(px(-off))
         .bottom(px(-off))
-        .rounded(px(radius + off))
+        .rad(radius + off)
         .border_2()
         .border_color(t.focus)
         .child(folo_ui::canvas(|b, window, _| reveal(b, window), |_, _, _, _| {}).size_full())

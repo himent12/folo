@@ -1,9 +1,8 @@
 //! Fresh, independent evaluations for the selected checkpoints. The model detail cache has
 //! no dataset revision, so it cannot establish whether two AP reports are comparable.
 
+use crate::app::Cx;
 use std::collections::HashMap;
-
-use folo_ui::Context;
 
 use crate::api::{ApiResult, Backend, Model, ModelEval, ModelSource};
 use crate::app::{FoloApp, ServerMode};
@@ -91,7 +90,7 @@ impl ModelCompareState {
 }
 
 impl FoloApp {
-    pub(super) fn ensure_comparison(&mut self, models: &[Model], cx: &mut Context<Self>) {
+    pub(super) fn ensure_comparison(&mut self, models: &[Model], cx: &mut Cx<'_>) {
         if models.len() < 2 {
             self.model_compare.clear_reports();
         } else if self.model_compare.keep_selection(&self.store, models) {
@@ -101,7 +100,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn read_comparison(&mut self, model: &Model, cx: &mut Context<Self>) {
+    pub(super) fn read_comparison(&mut self, model: &Model, cx: &mut Cx<'_>) {
         let dataset = dataset_id(&self.store, model).map(str::to_owned);
         let demo = self.server_mode == ServerMode::Mock;
         self.model_compare.ticket += 1;

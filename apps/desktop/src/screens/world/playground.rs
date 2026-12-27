@@ -7,13 +7,9 @@ use std::sync::Arc;
 use crate::screens::kit::prelude::*;
 
 use crate::api::*;
-use crate::app::FoloApp;
 use crate::charts::sparkline;
 use crate::screens::image_canvas;
-use crate::screens::overview::kit::*;
-use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
-use crate::ui::*;
 use crate::viz::Fit;
 use crate::world::{WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_SOLVERS, is_world_vae};
 
@@ -45,19 +41,16 @@ fn action_pad(names: &[String]) -> Option<[Option<usize>; 9]> {
 }
 
 impl FoloApp {
-    pub(super) fn world_playground_tab(
-        &mut self,
-        t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn world_playground_tab(&mut self, t: &Theme, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let has_run_or_session = self.world.active_run_source.is_some() || self.world.session.is_some();
         let models = match &self.world.models {
             Load::Loading | Load::Idle if !has_run_or_session => {
                 return panel_col(t)
-                    .child(panel_header(t, "World Playground"))
-                    .child(crate::screens::loading_rows(t, "world-play-load", 4))
-                    .into_any_element();
+                    .pair(
+                        panel_header(t, "World Playground"),
+                        crate::screens::loading_rows(t, "world-play-load", 4),
+                    )
+                    .any();
             }
             Load::Failed(err) if !has_run_or_session => {
                 let err = err.clone();
@@ -147,31 +140,24 @@ impl FoloApp {
                     }
                 },
             );
-            let env_seg = ui.seg("world-env-seg", &super::WORLD_ENV_LABELS, env_idx, |this, i, cx| {
-                this.world.selected_env = WORLD_ENV_OPTIONS[i % WORLD_ENV_OPTIONS.len()].into();
-                cx.notify();
+            let env_seg = ui.seg("world-env-seg", &super::WORLD_ENV_LABELS, env_idx, |this, i, _| {
+                this.world.selected_env = WORLD_ENV_OPTIONS[i % WORLD_ENV_OPTIONS.len()].into()
             });
-            let solver_seg = ui.seg("world-solver-seg", &WORLD_SOLVER_LABELS, solver_idx, |this, i, cx| {
-                this.world.solver = WORLD_SOLVERS[i % WORLD_SOLVERS.len()];
-                cx.notify();
+            let solver_seg = ui.seg("world-solver-seg", &WORLD_SOLVER_LABELS, solver_idx, |this, i, _| {
+                this.world.solver = WORLD_SOLVERS[i % WORLD_SOLVERS.len()]
             });
-            let denoise_seg = ui.seg("world-denoise-seg", &["1", "2", "4"], denoise_idx, |this, i, cx| {
-                this.world.denoise_steps = WORLD_DENOISE_STEPS[i % WORLD_DENOISE_STEPS.len()];
-                cx.notify();
+            let denoise_seg = ui.seg("world-denoise-seg", &["1", "2", "4"], denoise_idx, |this, i, _| {
+                this.world.denoise_steps = WORLD_DENOISE_STEPS[i % WORLD_DENOISE_STEPS.len()]
             });
-            let seed_dec = ui.plain("world-seed-dec", "−", |this, _, cx| {
-                this.world.seed = this.world.seed.saturating_sub(1);
-                cx.notify();
+            let seed_dec = ui.plain("world-seed-dec", "−", |this, _, _| {
+                this.world.seed = this.world.seed.saturating_sub(1)
             });
-            let seed_inc = ui.plain("world-seed-inc", "+", |this, _, cx| {
-                this.world.seed = this.world.seed.saturating_add(1);
-                cx.notify();
+            let seed_inc = ui.plain("world-seed-inc", "+", |this, _, _| {
+                this.world.seed = this.world.seed.saturating_add(1)
             });
-            let seed_rand =
-                ui.ico("world-seed-rand", "icons/repeat.svg", "Next seed (+17)", |this, _, cx| {
-                    this.world.seed = this.world.seed.wrapping_add(17) % 10_000;
-                    cx.notify();
-                });
+            let seed_rand = ui.ico("world-seed-rand", "icons/repeat.svg", "Next seed (+17)", |this, _, _| {
+                this.world.seed = this.world.seed.wrapping_add(17) % 10_000
+            });
             let start_label = if has_session { "Restart with settings" } else { "Start session" };
             let start_btn = ui.opt_pri(
                 "world-start-session",
@@ -205,25 +191,27 @@ impl FoloApp {
                                 .max_w(px(tsize::SIDEBAR)),
                         )
                         .child(form_field(t, "Environment", env_seg))
-                        .child(form_field(
-                            t,
-                            "Seed",
-                            hstack(space::S_1)
-                                .child(seed_dec)
-                                .child(
-                                    div()
-                                        .h(px(tsize::CONTROL_MD))
-                                        .min_w(px(space::S_12))
-                                        .px(px(space::S_2))
-                                        .surface_box(t.bg_inset, t.line_subtle, radius::MD)
-                                        .center()
-                                        .child(sm_tnum(t.text_primary, seed_val.to_string())),
-                                )
-                                .child(seed_inc)
-                                .child(seed_rand),
-                        ))
-                        .child(form_field(t, "ODE solver", solver_seg))
-                        .child(form_field(t, "Denoise steps", denoise_seg)),
+                        .trio(
+                            form_field(
+                                t,
+                                "Seed",
+                                hstack(space::S_1)
+                                    .child(seed_dec)
+                                    .child(
+                                        div()
+                                            .h(px(tsize::CONTROL_MD))
+                                            .min_w(px(space::S_12))
+                                            .px(px(space::S_2))
+                                            .surface_box(t.bg_inset, t.line_subtle, radius::MD)
+                                            .center()
+                                            .child(sm_tnum(t.text_primary, seed_val.to_string())),
+                                    )
+                                    .child(seed_inc)
+                                    .child(seed_rand),
+                            ),
+                            form_field(t, "ODE solver", solver_seg),
+                            form_field(t, "Denoise steps", denoise_seg),
+                        ),
                 )
         };
 
@@ -268,18 +256,19 @@ impl FoloApp {
             )
             .child(fixed_cell(
                 space::S_16 * 2.5,
-                vstack(space::S_1).child(kpi_label(t, "Latency history")).child(
+                vstack(space::S_1).pair(
+                    kpi_label(t, "Latency history"),
                     div()
                         .w_full()
                         .h(px(tsize::CONTROL_LG))
-                        .rounded(px(radius::SM))
+                        .rad(radius::SM)
                         .bg(t.bg_inset)
                         .px(px(space::S_1))
                         .row()
                         .child(if lat_points.len() >= 2 {
                             sparkline(t, lat_points, t.chart_series[0], tsize::CONTROL_MD, has_session)
                         } else {
-                            sm(t.text_tertiary, "Step to plot").into_any_element()
+                            sm(t.text_tertiary, "Step to plot").any()
                         }),
                 ),
             )),
@@ -380,7 +369,7 @@ impl FoloApp {
                 },
                 Tone::Warning,
             )
-            .into_any_element()
+            .any()
         } else {
             empty_state(
                 t,
@@ -388,7 +377,7 @@ impl FoloApp {
                 "Ready to simulate",
                 "Start a session, then choose an action to advance one frame.",
             )
-            .into_any_element()
+            .any()
         };
 
         let active_run_action_space = active_run.as_ref().and_then(|r| {
@@ -440,13 +429,13 @@ impl FoloApp {
                         }
                         grid = grid.child(line);
                     }
-                    grid.into_any_element()
+                    grid.any()
                 } else {
                     hwrap(space::S_2)
                         .children(
                             names.into_iter().enumerate().map(|(idx, name)| action_button(idx, name.into())),
                         )
-                        .into_any_element()
+                        .any()
                 }
             }
             WorldActionSpace::Continuous { dim, names, low, high } => {
@@ -459,11 +448,10 @@ impl FoloApp {
                     let cur = continuous_vals.get(axis).copied().unwrap_or(0.0).clamp(lo, hi);
                     let label = names.get(axis).cloned().unwrap_or_else(|| format!("Axis {axis}"));
                     let mut axis_btn = |suf: &str, lbl: &'static str, op: fn(f32) -> f32| {
-                        ui.plain(&format!("world-cont-{suf}-{axis}"), lbl, move |this, _, cx| {
+                        ui.plain(&format!("world-cont-{suf}-{axis}"), lbl, move |this, _, _| {
                             if let Some(slot) = this.world.continuous_values.get_mut(axis) {
                                 *slot = op(*slot).clamp(lo, hi);
                             }
-                            cx.notify();
                         })
                     };
                     let dec = axis_btn("dec", "−0.25", |v| v - 0.25);
@@ -471,12 +459,12 @@ impl FoloApp {
                     let inc = axis_btn("inc", "+0.25", |v| v + 0.25);
                     rows.push(
                         hstack(space::S_2)
-                            .child(div().w(px(space::S_16 + space::S_6)).child(sm(t.text_secondary, label)))
-                            .child(dec)
-                            .child(zero)
-                            .child(inc)
-                            .child(sm_tnum(t.text_primary, format!("{cur:+.2}")))
-                            .into_any_element(),
+                            .pair(
+                                div().w(px(space::S_16 + space::S_6)).child(sm(t.text_secondary, label)),
+                                dec,
+                            )
+                            .trio(zero, inc, sm_tnum(t.text_primary, format!("{cur:+.2}")))
+                            .any(),
                     );
                 }
                 let step_btn = ui.opt_sec(
@@ -489,12 +477,9 @@ impl FoloApp {
                         this.world_step(WorldAction::Continuous(vals), cx);
                     },
                 );
-                vstack(space::S_2)
-                    .children(rows)
-                    .child(div().pt(px(space::S_1)).child(step_btn))
-                    .into_any_element()
+                vstack(space::S_2).children(rows).child(div().pt(px(space::S_1)).child(step_btn)).any()
             }
-            WorldActionSpace::Unknown => sm(t.text_tertiary, "Unsupported action space").into_any_element(),
+            WorldActionSpace::Unknown => sm(t.text_tertiary, "Unsupported action space").any(),
         };
 
         let compare_btn = self
@@ -509,12 +494,12 @@ impl FoloApp {
                     .or(rollout_busy.then_some("Rollout in flight")),
                 |this, _, cx| this.world_compare_counterfactuals(cx),
             )
-            .into_any_element();
+            .any();
 
         let frame = div()
             .h(px(if short && session_err.is_some() { (frame_height - 44.).max(188.) } else { frame_height }))
             .bg(t.bg_inset)
-            .p(px(if short { space::S_2 } else { space::S_3 }))
+            .pad(if short { space::S_2 } else { space::S_3 })
             .child(stage_canvas);
         let stage = if pad.is_some() {
             let title = text(ty::MD, t.text_primary).med().child("Actions");
@@ -522,14 +507,15 @@ impl FoloApp {
                 vstack(space::S_3)
                     .pair(hstack(space::S_2).justify_between().pair(title, compare_btn), action_controls)
             } else {
-                vstack(space::S_4)
-                    .child(title)
-                    .child(action_controls)
-                    .child(hstack(space::S_2).justify_center().child(compare_btn))
+                vstack(space::S_4).trio(
+                    title,
+                    action_controls,
+                    hstack(space::S_2).justify_center().child(compare_btn),
+                )
             };
             div().flex().pair(
                 frame.grow(),
-                controls.rule_l(t).p(px(if short { space::S_3 } else { space::S_5 })).justify_center(),
+                controls.rule_l(t).pad(if short { space::S_3 } else { space::S_5 }).justify_center(),
             )
         } else {
             vstack(0.).pair(
@@ -570,21 +556,18 @@ impl FoloApp {
         // Counterfactual comparison panel (non-mutating branches)
         let rollout_panel = self.world_rollout_panel(t);
 
-        vstack(space::S_4)
-            .child(controls_panel)
-            .child(stage_panel)
-            .child(kpi_strip)
-            .children(rollout_panel)
-            .into_any_element()
+        vstack(space::S_4).trio(controls_panel, stage_panel, kpi_strip).children(rollout_panel).any()
     }
 
     fn world_rollout_panel(&self, t: &Theme) -> Option<AnyElement> {
         if let Some(err) = &self.world.rollout_error {
             return Some(
                 panel_col(t)
-                    .child(panel_header(t, "Counterfactual branches"))
-                    .child(div().p(px(space::S_4)).child(sm(t.danger_text, err.message.clone())))
-                    .into_any_element(),
+                    .pair(
+                        panel_header(t, "Counterfactual branches"),
+                        div().pad(space::S_4).child(sm(t.danger_text, err.message.clone())),
+                    )
+                    .any(),
             );
         }
         let view = self.world.rollout.as_ref()?;
@@ -608,17 +591,11 @@ impl FoloApp {
                 div()
                     .grow()
                     .bg(t.bg_raised)
-                    .border_1()
-                    .border_color(t.line_subtle)
-                    .rounded(px(radius::MD))
+                    .border_col(t.line_subtle)
+                    .rad(radius::MD)
                     .overflow_hidden()
                     .pair(
-                        div()
-                            .w_full()
-                            .h(px(space::S_16 * 2.5))
-                            .bg(t.bg_inset)
-                            .p(px(space::S_2))
-                            .child(preview),
+                        div().w_full().h(px(space::S_16 * 2.5)).bg(t.bg_inset).pad(space::S_2).child(preview),
                         vstack(space::S_1).pad_xy(space::S_3, space::S_2).pair(
                             sm(t.text_primary, br.label.clone()).med().ellipsis(),
                             hstack(space::S_2)
@@ -626,7 +603,7 @@ impl FoloApp {
                                 .pair(sm_tnum(t.text_secondary, rew), done_badge),
                         ),
                     )
-                    .into_any_element()
+                    .any()
             })
             .collect();
 
@@ -637,9 +614,9 @@ impl FoloApp {
                         t.text_tertiary,
                         format!("From step {} · {:.1} ms", view.start_step, view.latency_ms),
                     )),
-                    row(space::S_3).p(px(space::S_4)).children(cards),
+                    row(space::S_3).pad(space::S_4).children(cards),
                 )
-                .into_any_element(),
+                .any(),
         )
     }
 }

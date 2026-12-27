@@ -5,15 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use folo_ui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, Pixels, ScrollHandle, SharedString,
-    Subscription, Window,
+    App, AppContext, Entity, FocusHandle, Focusable, Pixels, ScrollHandle, SharedString, Subscription, Window,
 };
 
 use crate::api::*;
 use crate::input::{InputEvent, TextInput};
 use crate::ui::*;
 
-use super::{Action, FoloApp, Route};
+use super::{Action, Cx, FoloApp, Route};
 
 /// What the delete confirmation targets.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -225,7 +224,7 @@ impl FoloApp {
         tone: Tone,
         title: impl Into<SharedString>,
         body: Option<SharedString>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         self.toast_with(tone, title, body, None, cx);
     }
@@ -236,12 +235,12 @@ impl FoloApp {
         tone: Tone,
         title: impl Into<SharedString>,
         body: impl Into<SharedString>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         self.toast(tone, title, Some(body.into()), cx);
     }
 
-    pub(crate) fn toast_api_err(&mut self, e: ApiError, cx: &mut Context<Self>) {
+    pub(crate) fn toast_api_err(&mut self, e: ApiError, cx: &mut Cx<'_>) {
         self.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx);
     }
 
@@ -251,7 +250,7 @@ impl FoloApp {
         title: impl Into<SharedString>,
         body: Option<SharedString>,
         action: Option<(SharedString, Action)>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         self.toast_seq += 1;
         let id = self.toast_seq;
@@ -289,12 +288,12 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Cx<'_>) {
         self.toasts.retain(|t| t.id != id);
         cx.notify();
     }
 
-    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if self.palette.is_some() {
             return self.close_palette(window, cx);
         }
@@ -328,7 +327,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_palette(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.palette = None;
         self.restore_focus(window);
         cx.notify();
@@ -388,14 +387,14 @@ impl FoloApp {
         self.focus_mounted_or_root(target, window);
     }
 
-    pub fn ask_stop(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask_stop(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) {
         self.remember_focus(window, cx);
         self.confirm_stop = Some(id);
         window.focus(&self.fh("stop-cancel", cx));
         cx.notify();
     }
 
-    pub fn ask_delete(&mut self, target: DeleteTarget, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask_delete(&mut self, target: DeleteTarget, window: &mut Window, cx: &mut Cx<'_>) {
         self.remember_focus(window, cx);
         self.palette = None;
         self.close_menus();
@@ -405,13 +404,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn open_inspector(
-        &mut self,
-        dataset: String,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn open_inspector(&mut self, dataset: String, index: usize, w: &mut Window, cx: &mut Cx<'_>) {
         self.ds_scroll_anchor = None;
         self.close_menus();
         self.inspector = Some(Inspector {
@@ -431,8 +424,8 @@ impl FoloApp {
             sample_snapshot: None,
             shortcuts_open: false,
         });
-        self.inspector_return = window.focused(cx);
-        window.focus(&self.inspector_focus);
+        self.inspector_return = w.focused(cx);
+        w.focus(&self.inspector_focus);
         cx.notify();
     }
 
@@ -441,8 +434,8 @@ impl FoloApp {
         dataset: String,
         image: String,
         run: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
         let view = self.sample_view;
         let snapshot = self.store.samples.get(&run).and_then(|l| l.ready()).map(|set| {
@@ -456,14 +449,14 @@ impl FoloApp {
                 if ordered.iter().any(|s| s.image_id == image) { ordered } else { set.samples.clone() };
             SampleSnapshot { epoch: set.epoch, conf: self.sample_conf, samples }
         });
-        self.open_inspector(dataset.clone(), 0, window, cx);
+        self.open_inspector(dataset.clone(), 0, w, cx);
         if let Some(i) = self.inspector.as_mut() {
             (i.want, i.sample, i.sample_snapshot) = (Some(image), Some((run, view)), snapshot);
         }
         self.ensure_dataset(&dataset, cx);
     }
 
-    pub(crate) fn take_inspector(&mut self, cx: &mut Context<Self>) -> Option<Inspector> {
+    pub(crate) fn take_inspector(&mut self, cx: &mut Cx<'_>) -> Option<Inspector> {
         let closed = self.inspector.take();
         if let Some(i) = &closed
             && self.ds_recheck.contains(&i.dataset)
@@ -473,7 +466,7 @@ impl FoloApp {
         closed
     }
 
-    pub fn close_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_inspector(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         let grid_target = self.inspector.as_ref().and_then(|i| {
             if i.sample.is_some() || self.route != Route::Dataset(i.dataset.clone()) {
                 return None;
@@ -509,7 +502,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if self.close_menus() {
         } else if self.confirm_close.is_some() {
             self.keep_open(window, cx);

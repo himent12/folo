@@ -5,17 +5,13 @@ use std::sync::Arc;
 use crate::screens::kit::prelude::*;
 
 use super::{
-    delta_color, duration_of, flex_panel, fmt_optimizer_name, head_label, mono_sm, mosaic_label,
-    precision_label, tnum_sm, two_col,
+    delta_color, duration_of, flex_panel, fmt_optimizer_name, head_label, mosaic_label, precision_label,
+    tnum_sm, two_col,
 };
 use crate::api::{Head, QueueAction, Run, RunExt, RunStatus, time};
-use crate::app::{DeleteTarget, FoloApp, Route};
+use crate::app::DeleteTarget;
 use crate::charts::sparkline;
-use crate::controls::Btn;
 use crate::screens::{detail_header, loading_rows};
-use crate::store::Load;
-use crate::theme::{Theme, radius, theme, ty};
-use crate::ui::*;
 
 const DEMO_NO_RESUME: &str = "Demo data can't resume runs";
 
@@ -43,7 +39,7 @@ impl FoloApp {
         from_samples.max(fallback)
     }
 
-    fn resume_button(&self, r: &Run, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn resume_button(&self, r: &Run, window: &Window, cx: &mut Cx<'_>) -> El {
         let rid = r.id.clone();
         let again = !r.can_continue() || self.last_finished_epoch(r) == Some(0);
         let label = match self.last_finished_epoch(r).map(|e| e + 1) {
@@ -54,18 +50,17 @@ impl FoloApp {
         let ic = if again { "icons/refresh-cw.svg" } else { "icons/play.svg" };
         let mut ui = self.kit(window, cx);
         if self.store.health.ready().is_some_and(|h| h.mock) {
-            return ui.dis("run-resume", label, Btn::Secondary, ic, DEMO_NO_RESUME).into_any_element();
+            return ui.dis("run-resume", label, Btn::Secondary, ic, DEMO_NO_RESUME).any();
         }
         let why = if again {
             "No epoch finished: starts over with the same config"
         } else {
             "Continues from the last saved checkpoint"
         };
-        ui.sec_tip("run-resume", label, ic, why, move |this, _, cx| this.resume_run(rid.clone(), cx))
-            .into_any_element()
+        ui.sec_tip("run-resume", label, ic, why, move |this, _, cx| this.resume_run(rid.clone(), cx)).any()
     }
 
-    pub fn run_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn run_view(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let Some(r) = self.store.run(id).cloned() else {
             let err = self.store.runs.error().cloned();
@@ -109,17 +104,16 @@ impl FoloApp {
                             "Move it to the front of the queue",
                             move |this, _, cx| this.move_queued(rid.clone(), QueueAction::Top, cx),
                         )
-                        .into_any_element(),
+                        .any(),
                     );
                 }
                 let rid = r.id.clone();
                 let lbl = if waiting { "Remove from queue" } else { "Stop run" };
                 actions.push(
                     ui.btn("run-stop", lbl, Btn::Danger, "icons/stop.svg", move |this, w, cx| {
-                        this.ask_stop(rid.clone(), w, cx);
-                        cx.notify();
+                        this.ask_stop(rid.clone(), w, cx)
                     })
-                    .into_any_element(),
+                    .any(),
                 );
             }
             RunStatus::Completed | RunStatus::Stopped => {
@@ -136,7 +130,7 @@ impl FoloApp {
                         "Open New run prefilled with this run's configuration",
                         move |this, w, cx| this.open_new_run_from_run(&run_clone, &cfg, None, w, cx),
                     )
-                    .into_any_element(),
+                    .any(),
                 );
                 if let Some(mid) = r.model_id.clone() {
                     let m2 = mid.clone();
@@ -146,13 +140,13 @@ impl FoloApp {
                             this.navigate(Route::Playground, w, cx);
                             this.pick_play_model(m2.clone(), cx);
                         })
-                        .into_any_element(),
+                        .any(),
                     );
                     actions.push(
                         ui.pri("run-model", "Open model", "icons/box.svg", move |this, w, cx| {
                             this.navigate(Route::Model(mid.clone()), w, cx)
                         })
-                        .into_any_element(),
+                        .any(),
                     );
                 }
             }
@@ -188,7 +182,7 @@ impl FoloApp {
                         move |this, w, cx| this.open_new_run_from_run(&run_retry, &cfg, note.clone(), w, cx),
                     )
                     .accessible(retry_name, folo_ui::AccessibleRole::Button)
-                    .into_any_element(),
+                    .any(),
                 );
             }
             RunStatus::Stopping => {}
@@ -215,7 +209,7 @@ impl FoloApp {
             };
             let has_delete = delete.is_some();
             if let Some(d) = delete {
-                actions.insert(0, d.into_any_element());
+                actions.insert(0, d.any());
             }
             if has_compare {
                 let rid = r.id.clone();
@@ -228,7 +222,7 @@ impl FoloApp {
                         "Compare this run against other runs side by side",
                         move |this, w, cx| this.open_run_compare(Some(&rid), w, cx),
                     )
-                    .into_any_element(),
+                    .any(),
                 );
             }
         }
@@ -236,8 +230,10 @@ impl FoloApp {
         let spot_badge = r.cloud.as_ref().and_then(|c| self.run_spot_recovery(&r, c).header_badge());
         let title = hstack(12.)
             .full_min0()
-            .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(r.name.clone()))
-            .child(unshrunk(status_badge(&t, &r, &format!("hdr-{}", r.id), self.store.run_is_stale(&r))))
+            .pair(
+                text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(r.name.clone()),
+                unshrunk(status_badge(&t, &r, &format!("hdr-{}", r.id), self.store.run_is_stale(&r))),
+            )
             .child_some(spot_badge, |(ic, label, tone)| unshrunk(badge_icon(&t, ic, label, tone)))
             .child_if(r.cloud.as_ref().is_some_and(|c| c.unanswered_since.is_some()), || {
                 unshrunk(badge_icon(&t, "icons/wifi-off.svg", "Worker not answering", Tone::Warning))
@@ -312,9 +308,10 @@ impl FoloApp {
             }
             Some(Ok((d, ips, last, prev))) => {
                 let window_w = f32::from(window.viewport_size().width);
-                body = body
-                    .child(self.kpi_strip(&r, &ips, last.as_ref(), prev, now, window_w, short, cx))
-                    .child(self.run_charts(&r, &d, window, cx));
+                body = body.pair(
+                    self.kpi_strip(&r, &ips, last.as_ref(), prev, now, window_w, short, cx),
+                    self.run_charts(&r, &d, window, cx),
+                );
             }
             Some(Err(Some(e))) => {
                 body = body.child(self.error_panel_for(
@@ -326,9 +323,10 @@ impl FoloApp {
                 ));
             }
             _ => {
-                body = body
-                    .child(panel(&t).h(px(96.)).child(loading_rows(&t, "kpi", 2)))
-                    .child(div().h(px(560.)).child(skeleton(&t, "charts")));
+                body = body.pair(
+                    panel(&t).h(px(96.)).child(loading_rows(&t, "kpi", 2)),
+                    div().h(px(560.)).child(skeleton(&t, "charts")),
+                );
             }
         }
 
@@ -343,7 +341,7 @@ impl FoloApp {
         let ckpt_cli = self.run_checkpoint_cli_panel(&r, window, cx);
         let logs = self.logs_panel(&r, !stack, ckpt_cli.is_some(), window, cx);
         let logs_col = match ckpt_cli {
-            Some(cli) => vstack(16.).grow().pair(logs, cli).into_any_element(),
+            Some(cli) => vstack(16.).grow().pair(logs, cli).any(),
             None => logs,
         };
         let config = self.config_panel(&r, &ds_name, window, cx);
@@ -351,7 +349,7 @@ impl FoloApp {
         self.page_frame(&t, header, body, cx)
     }
 
-    fn failure_banner(&self, r: &Run, short: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn failure_banner(&self, r: &Run, short: bool, window: &Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let oom = is_gpu_oom(r.error_code.as_deref(), r.error.as_deref());
         let expanded = self.run_error_details.as_deref() == Some(&r.id);
@@ -362,10 +360,7 @@ impl FoloApp {
                     "run-error-details",
                     if expanded { "Hide details" } else { "Technical details" },
                     if expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" },
-                    move |a, _, cx| {
-                        a.run_error_details = (!expanded).then(|| id.clone());
-                        cx.notify();
-                    },
+                    move |a, _, _| a.run_error_details = (!expanded).then(|| id.clone()),
                 )
                 .h(px(24.))
         });
@@ -386,8 +381,8 @@ impl FoloApp {
             .flex_gap(12.)
             .pad_xy(14., if short { 10. } else { 14. })
             .surface_box(t.danger_muted, crate::theme::alpha(t.danger_solid, 0.35), radius::LG)
-            .child(icon("icons/circle-x.svg", 18., t.danger_solid))
-            .child(
+            .pair(
+                icon("icons/circle-x.svg", 18., t.danger_solid),
                 vstack(4.)
                     .grow()
                     .child(
@@ -412,7 +407,7 @@ impl FoloApp {
                     })
                     .child_if(!oom, || sm(t.text_secondary, hint)),
             )
-            .into_any_element()
+            .any()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -425,8 +420,8 @@ impl FoloApp {
         now: i64,
         window_w: f32,
         short: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let (narrow, compact) = (window_w < 1000., short);
         let big = if narrow { ty::XL } else { KPI_VALUE };
@@ -479,15 +474,16 @@ impl FoloApp {
             "mAP50-95 · last evaluated"
         };
         let tiles = vec![
-            vstack(6.)
-                .child(kpi_label(&t, "Epoch"))
-                .child(metric(&t, shown_epoch.to_string(), &format!("/ {}", r.epochs), big, KPI_UNIT))
-                .child(div().pt(px(if compact { 4. } else { 6. })).child(progress(
+            vstack(6.).trio(
+                kpi_label(&t, "Epoch"),
+                metric(&t, shown_epoch.to_string(), &format!("/ {}", r.epochs), big, KPI_UNIT),
+                div().pt(px(if compact { 4. } else { 6. })).child(progress(
                     &t,
                     r.progress(),
                     if live { t.accent_fill() } else { t.text_tertiary },
                     3.,
-                ))),
+                )),
+            ),
             stat_sized(
                 &t,
                 map_label,
@@ -499,21 +495,22 @@ impl FoloApp {
                         .map(|b| kpi_note(&t).child(format!("best {} @ {}", fmt_score(b.map50_95), b.epoch)))
                 }),
             ),
-            vstack(6.)
-                .child(kpi_label(&t, "Precision / Recall"))
-                .child(metric_pair(
+            vstack(6.).trio(
+                kpi_label(&t, "Precision / Recall"),
+                metric_pair(
                     &t,
                     big,
                     last.map_or("–".into(), |e| format!("{:.3}", e.val.precision)),
                     last.map_or("–".into(), |e| format!("{:.3}", e.val.recall)),
-                ))
-                .child(kpi_note(&t).ellipsis().child(pr_caption(
+                ),
+                kpi_note(&t).ellipsis().child(pr_caption(
                     last.and_then(|e| operating_conf(e.val.best_f1_conf, e.val.precision, e.val.recall)),
                     self.eval_split(r),
                     false,
-                ))),
-            vstack(6.)
-                .child(kpi_label(
+                )),
+            ),
+            vstack(6.).trio(
+                kpi_label(
                     &t,
                     if stale {
                         "Last throughput"
@@ -522,45 +519,28 @@ impl FoloApp {
                     } else {
                         "Final throughput"
                     },
-                ))
-                .child(
+                ),
+                div().flex().items_end().gap(px(10.)).pair(
+                    metric(&t, ips_now.map_or("–".into(), |v| format!("{v:.0}")), "img/s", big, KPI_UNIT),
                     div()
-                        .flex()
-                        .items_end()
-                        .gap(px(10.))
-                        .child(metric(
-                            &t,
-                            ips_now.map_or("–".into(), |v| format!("{v:.0}")),
-                            "img/s",
-                            big,
-                            KPI_UNIT,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(40.))
-                                .max_w(px(if narrow { 240. } else { 160. }))
-                                .h(px(28.))
-                                .pb(px(4.))
-                                .when(smooth.len() > 2, |d| {
-                                    d.child(sparkline(
-                                        &t,
-                                        Arc::new(smooth.clone()),
-                                        t.text_secondary,
-                                        24.,
-                                        live,
-                                    ))
-                                }),
-                        ),
-                )
-                .child(kpi_note(&t).child(
+                        .flex_1()
+                        .min_w(px(40.))
+                        .max_w(px(if narrow { 240. } else { 160. }))
+                        .h(px(28.))
+                        .pb(px(4.))
+                        .when(smooth.len() > 2, |d| {
+                            d.child(sparkline(&t, Arc::new(smooth.clone()), t.text_secondary, 24., live))
+                        }),
+                ),
+                kpi_note(&t).child(
                     ips_avg.map_or(String::new(), |a| format!("avg {a:.0} · last {} steps", ips.len())),
-                )),
-            vstack(6.)
-                .min_w_0()
-                .child(kpi_label(&t, time_label))
-                .child(duration_metric(&t, time_secs, big, KPI_UNIT))
-                .child(kpi_note(&t).child(time_detail)),
+                ),
+            ),
+            vstack(6.).min_w_0().trio(
+                kpi_label(&t, time_label),
+                duration_metric(&t, time_secs, big, KPI_UNIT),
+                kpi_note(&t).child(time_detail),
+            ),
         ];
         let tile = |content: folo_ui::Div| {
             div()
@@ -588,10 +568,10 @@ impl FoloApp {
             }
             rows.push(row);
         }
-        panel(&t).col().children(rows).into_any_element()
+        panel(&t).col().children(rows).any()
     }
 
-    fn copy_run_cli(&mut self, id: String, cx: &mut Context<Self>) {
+    fn copy_run_cli(&mut self, id: String, cx: &mut Cx<'_>) {
         let rid = id.clone();
         self.fetch(
             cx,
@@ -615,16 +595,16 @@ impl FoloApp {
         );
     }
 
-    fn config_panel(&self, r: &Run, ds_name: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn config_panel(&self, r: &Run, ds_name: &str, window: &Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let (c, a) = (&r.config, &r.config.augment);
-        let mv = |s: String| sci(ty::SM, t.text_primary, s).into_any_element();
+        let mv = |s: String| sci(ty::SM, t.text_primary, s).any();
         let arch = self.store.run_arch(r);
         let arch_el = hstack(6.)
             .justify_end()
             .child(mv(arch.as_str().into()))
             .child_if(arch.is_v2(), || badge(&t, "v2", Tone::Accent))
-            .into_any_element();
+            .any();
         let weights = c.weights.as_deref().map_or("none".into(), |w| self.model_name_or_id(w));
         let lr0 = r.resolved.as_ref().map_or(c.lr0 as f64, |s| s.lr0);
         let close_n = r.close_mosaic_epochs();
@@ -694,11 +674,11 @@ impl FoloApp {
                 ),
                 columns.pad_xy(16., 8.),
             )
-            .into_any_element()
+            .any()
     }
 }
 
-fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: String) -> AnyElement {
+fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: String) -> El {
     panel(t)
         .row()
         .gap(px(12.))
@@ -709,7 +689,7 @@ fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: Strin
                 .grow()
                 .pair(text(ty::BASE, t.text_primary).med().child(title), sm(t.text_secondary, detail)),
         )
-        .into_any_element()
+        .any()
 }
 
 fn is_gpu_oom(code: Option<&str>, message: Option<&str>) -> bool {

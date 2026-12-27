@@ -21,19 +21,13 @@ pub const SANS: &str = "Geist";
 pub const MONO: &str = "Geist Mono";
 const MAX_FILE: u64 = 1 << 20;
 
-/// `0xRRGGBBAA` to a colour.
-pub fn rgba32(v: u32) -> Hsla {
-    folo_ui::rgba(v).into()
-}
-
-/// Replace `c`'s alpha with `a`.
-pub fn alpha(c: Hsla, a: f32) -> Hsla {
-    Hsla { a, ..c }
-}
-
-/// Scale `c`'s own opacity by `f` (for translucent tokens such as `line.*`).
-pub fn fade(c: Hsla, f: f32) -> Hsla {
-    Hsla { a: c.a * f, ..c }
+crate::impl_fns! {
+    /// `0xRRGGBBAA` to a colour.
+    pub fn rgba32(v: u32) -> Hsla => folo_ui::rgba(v).into();
+    /// Replace `c`'s alpha with `a`.
+    pub fn alpha(c: Hsla, a: f32) -> Hsla => Hsla { a, ..c };
+    /// Scale `c`'s own opacity by `f` (for translucent tokens such as `line.*`).
+    pub fn fade(c: Hsla, f: f32) -> Hsla => Hsla { a: c.a * f, ..c };
 }
 
 /// Composite `top` over `base` (both may be translucent).
@@ -126,65 +120,32 @@ pub enum Surface {
 }
 
 impl Theme {
-    /// The mode's default built-in theme (Dark or Light).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn new(mode: Mode) -> Self {
-        Self::builtin(mode.default_theme()).expect("tokens.json has the default themes (build.rs checks)")
-    }
-
-    /// Look up a built-in theme by `id`.
-    pub fn builtin(id: &str) -> Option<Self> {
-        let b = tokens::THEMES.iter().find(|b| b.id == id)?;
-        Some(Self { mode: b.mode, id: ThemeId::new(b.id)?, c: (b.colors)() })
-    }
-
-    pub fn is_dark(&self) -> bool {
-        self.mode == Mode::Dark
-    }
-
-    /// Subtle shading past the latest sample. Preserve the theme's translucent hover tint.
-    pub fn chart_future(&self) -> Hsla {
-        fade(self.bg_hover, 0.42)
-    }
-
-    /// Class `i`'s colour for `surface`: raw palette on photos, darkened stroke on light panels.
-    pub fn class_on(&self, i: u32, surface: Surface) -> Hsla {
-        match surface {
-            Surface::Photo => self.class(i),
-            Surface::Panel => self.class_stroke(i),
-        }
-    }
-
-    /// Class colour for thin strokes on a panel (darkened in light mode for ≥ 3:1 contrast).
-    pub fn class_stroke(&self, i: u32) -> Hsla {
-        let c = self.class(i);
-        if self.is_dark() { c } else { over(c, alpha(rgba32(0x000000FF), 0.38)) }
-    }
-
-    /// Near-black or white text, whichever has higher WCAG contrast on `bg`.
-    pub fn readable_on(&self, bg: Hsla) -> Hsla {
-        let (dark, light) = (rgba32(0x0A0B0DFF), rgba32(0xFFFFFFFF));
-        if contrast(bg, dark) >= contrast(bg, light) { dark } else { light }
-    }
-
-    /// Accent colour for non-text fills (olive `accent.line` in light mode for ≥ 3:1 contrast).
-    pub fn accent_fill(&self) -> Hsla {
-        if self.is_dark() { self.accent_solid } else { self.accent_line }
-    }
-
-    /// Text on [`Self::accent_fill`]: `accent.on`, or `text.inverse` in light mode when more readable.
-    pub fn on_accent_fill(&self) -> Hsla {
-        let fill = self.accent_fill();
-        if !self.is_dark() && contrast(self.text_inverse, fill) > contrast(self.accent_on, fill) {
-            self.text_inverse
-        } else {
-            self.accent_on
-        }
-    }
-
-    /// Detection class `i` (theme independent: boxes sit on photos).
-    pub fn class(&self, i: u32) -> Hsla {
-        rgba32(tokens::CLASS_PALETTE[i as usize % tokens::CLASS_PALETTE.len()])
+    crate::impl_fns! {
+        /// The mode's default built-in theme (Dark or Light).
+        #[cfg_attr(not(test), allow(dead_code))] pub fn new(mode: Mode) -> Self => Self::builtin(mode.default_theme()).expect("tokens.json has the default themes (build.rs checks)");
+        /// Look up a built-in theme by `id`.
+        pub fn builtin(id: &str) -> Option<Self> => { let b = tokens::THEMES.iter().find(|b| b.id == id)?; Some(Self { mode: b.mode, id: ThemeId::new(b.id)?, c: (b.colors)() }) };
+        pub fn is_dark(&self) -> bool => self.mode == Mode::Dark;
+        /// Subtle shading past the latest sample. Preserve the theme's translucent hover tint.
+        pub fn chart_future(&self) -> Hsla => fade(self.bg_hover, 0.42);
+        /// Class `i`'s colour for `surface`: raw palette on photos, darkened stroke on light panels.
+        pub fn class_on(&self, i: u32, surface: Surface) -> Hsla => match surface { Surface::Photo => self.class(i), Surface::Panel => self.class_stroke(i) };
+        /// Class colour for thin strokes on a panel (darkened in light mode for ≥ 3:1 contrast).
+        pub fn class_stroke(&self, i: u32) -> Hsla => { let c = self.class(i); if self.is_dark() { c } else { over(c, alpha(rgba32(0x000000FF), 0.38)) } };
+        /// Near-black or white text, whichever has higher WCAG contrast on `bg`.
+        pub fn readable_on(&self, bg: Hsla) -> Hsla => { let (dark, light) = (rgba32(0x0A0B0DFF), rgba32(0xFFFFFFFF)); if contrast(bg, dark) >= contrast(bg, light) { dark } else { light } };
+        /// Accent colour for non-text fills (olive `accent.line` in light mode for ≥ 3:1 contrast).
+        pub fn accent_fill(&self) -> Hsla => if self.is_dark() { self.accent_solid } else { self.accent_line };
+        /// Text on [`Self::accent_fill`]: `accent.on`, or `text.inverse` in light mode when more readable.
+        pub fn on_accent_fill(&self) -> Hsla => { let fill = self.accent_fill(); if !self.is_dark() && contrast(self.text_inverse, fill) > contrast(self.accent_on, fill) { self.text_inverse } else { self.accent_on } };
+        /// Detection class `i` (theme independent: boxes sit on photos).
+        pub fn class(&self, i: u32) -> Hsla => rgba32(tokens::CLASS_PALETTE[i as usize % tokens::CLASS_PALETTE.len()]);
+        /// Elevation for menus, popovers, the palette and dialogs.
+        pub fn shadow_lg(&self) -> Vec<BoxShadow> => self.shadow(tokens::shadow::DARK_LG, tokens::shadow::LIGHT_LG);
+        pub fn shadow_md(&self) -> Vec<BoxShadow> => self.shadow(tokens::shadow::DARK_MD, tokens::shadow::LIGHT_MD);
+        pub fn shadow_sm(&self) -> Vec<BoxShadow> => self.shadow(tokens::shadow::DARK_SM, tokens::shadow::LIGHT_SM);
+        /// Loss component colours `(box, cls, dfl, total)`.
+        pub fn loss_colors(&self) -> [Hsla; 4] => { let s = self.chart_series; [s[1], s[4], s[3], self.text_primary] };
     }
 
     fn shadow(
@@ -201,25 +162,6 @@ impl Theme {
                 spread_radius: px(spread),
             })
             .collect()
-    }
-
-    /// Elevation for menus, popovers, the palette and dialogs.
-    pub fn shadow_lg(&self) -> Vec<BoxShadow> {
-        self.shadow(tokens::shadow::DARK_LG, tokens::shadow::LIGHT_LG)
-    }
-
-    pub fn shadow_md(&self) -> Vec<BoxShadow> {
-        self.shadow(tokens::shadow::DARK_MD, tokens::shadow::LIGHT_MD)
-    }
-
-    pub fn shadow_sm(&self) -> Vec<BoxShadow> {
-        self.shadow(tokens::shadow::DARK_SM, tokens::shadow::LIGHT_SM)
-    }
-
-    /// Loss component colours `(box, cls, dfl, total)`.
-    pub fn loss_colors(&self) -> [Hsla; 4] {
-        let s = self.chart_series;
-        [s[1], s[4], s[3], self.text_primary]
     }
 }
 
@@ -479,25 +421,14 @@ impl Catalog {
         c
     }
 
-    pub fn entries(&self) -> &[ThemeEntry] {
-        &self.entries
-    }
-
-    pub fn of_mode(&self, mode: Mode) -> impl Iterator<Item = &ThemeEntry> {
-        self.entries.iter().filter(move |e| e.mode == mode)
-    }
-
-    pub fn get(&self, id: &str) -> Option<&ThemeEntry> {
-        self.entries.iter().find(|e| e.id == id)
-    }
-
-    #[cfg(test)]
-    pub fn custom_count(&self) -> usize {
-        self.custom().count()
-    }
-
-    pub fn custom(&self) -> impl Iterator<Item = &ThemeEntry> {
-        self.entries.iter().filter(|e| e.custom)
+    crate::impl_fns! {
+        pub fn entries(&self) -> &[ThemeEntry] => &self.entries;
+        pub fn of_mode(&self, mode: Mode) -> impl Iterator<Item = &ThemeEntry> => self.entries.iter().filter(move |e| e.mode == mode);
+        pub fn get(&self, id: &str) -> Option<&ThemeEntry> => self.entries.iter().find(|e| e.id == id);
+        #[cfg(test)] pub fn custom_count(&self) -> usize => self.custom().count();
+        pub fn custom(&self) -> impl Iterator<Item = &ThemeEntry> => self.entries.iter().filter(|e| e.custom);
+        /// Resolve `prefs` into the active [`Theme`] given OS appearance `system_dark`.
+        pub fn resolve(&self, prefs: &ThemePrefs, system_dark: bool) -> Theme => self.entry_for(prefs, prefs.mode_now(system_dark)).theme();
     }
 
     /// Summary tags for a custom theme (`["Dark", "based on Midnight"]`, omitting default bases).
@@ -516,11 +447,6 @@ impl Catalog {
             .find(|e| e.id == id)
             .or_else(|| self.get(mode.default_theme()))
             .expect("the default themes are built in")
-    }
-
-    /// Resolve `prefs` into the active [`Theme`] given OS appearance `system_dark`.
-    pub fn resolve(&self, prefs: &ThemePrefs, system_dark: bool) -> Theme {
-        self.entry_for(prefs, prefs.mode_now(system_dark)).theme()
     }
 }
 

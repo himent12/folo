@@ -32,8 +32,8 @@ use crate::theme::Theme;
 use crate::ui::{Tone, badge};
 
 pub(super) use kit::{
-    ScreenUi as ModelCtx, class_name, cmp_opt_f64, fit_prefix, fixed_cols_width, fmt_pair,
-    hbetween as wrap_between, hover_bg, hstack as row, hwrap as wrap_row, sm, vstack as col,
+    ScreenUi as ModelCtx, cmp_opt_f64, fmt_pair, hbetween as wrap_between, hover_bg, hstack as row,
+    hwrap as wrap_row, sm, vstack as col,
 };
 
 /// Use the same operating point for the chart caption and Playground handoff.

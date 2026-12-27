@@ -15,22 +15,20 @@ mod stage;
 #[cfg(test)]
 pub(crate) use filmstrip::filmstrip_max_tiles;
 
-use folo_ui::{AnyElement, Context, Div, IntoElement, Styled, Window, div, px};
-
 use crate::api::*;
-use crate::app::FoloApp;
+use crate::screens::kit::prelude::*;
 pub(super) use crate::screens::overview::kit::*;
-use crate::theme::{Theme, radius};
-use crate::ui::*;
 
 pub(super) fn cls_name(classes: &[String], cls: u32) -> String {
     class_name(classes, cls as usize)
 }
 pub(super) fn class_pill(t: &Theme, idx: usize, name: &str) -> Div {
-    hstack(5.).h(px(22.)).px(px(8.)).rounded(px(radius::SM)).bg(t.bg_active).pair(
-        div().size(px(7.)).rounded(px(2.)).bg(t.class(idx as u32)),
-        xs(t.text_primary, name.to_string()),
-    )
+    hstack(5.)
+        .h(px(22.))
+        .px(px(8.))
+        .rad(radius::SM)
+        .bg(t.bg_active)
+        .pair(div().size(px(7.)).rad(2.).bg(t.class(idx as u32)), xs(t.text_primary, name.to_string()))
 }
 pub(super) fn field_sm(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div {
     vstack(4.).pair(sm(t.text_secondary, label).med(), ctl)
@@ -80,7 +78,7 @@ impl ScreenUi<'_, '_, '_, '_> {
         current: Option<&LabelAgent>,
         missing: &'static str,
         set: impl Fn(&mut FoloApp, LabelAgentId, LabelEffort) + 'static,
-    ) -> AnyElement {
+    ) -> El {
         let options: SelOpts =
             agents.iter().map(|a| (a.name.clone().into(), (!a.available).then(|| missing.into()))).collect();
         let index = current.and_then(|s| agents.iter().position(|a| a.id == s.id)).unwrap_or(0);
@@ -101,7 +99,7 @@ impl ScreenUi<'_, '_, '_, '_> {
         agent: &LabelAgent,
         index: usize,
         set: impl Fn(&mut FoloApp, usize) + 'static,
-    ) -> AnyElement {
+    ) -> El {
         let default = agent
             .default_model
             .as_ref()
@@ -110,10 +108,7 @@ impl ScreenUi<'_, '_, '_, '_> {
         options.push((default, None));
         options.extend(agent.models.iter().map(|m| (m.label.clone().into(), None)));
         let index = index.min(options.len() - 1);
-        self.select(key, options[index].0.clone(), options, index, move |app, i, cx| {
-            set(app, i);
-            cx.notify();
-        })
+        self.select(key, options[index].0.clone(), options, index, move |app, i, _| set(app, i))
     }
 
     /// Choose the reasoning effort, preserving each screen's fallback for an unknown value.
@@ -126,10 +121,7 @@ impl ScreenUi<'_, '_, '_, '_> {
     ) -> S {
         let choices = [LabelEffort::Low, LabelEffort::Medium, LabelEffort::High];
         let selected = choices.iter().position(|&v| v == current).unwrap_or(fallback);
-        self.seg(key, &["Low", "Medium", "High"], selected, move |app, i, cx| {
-            set(app, choices[i.min(2)]);
-            cx.notify();
-        })
+        self.seg(key, &["Low", "Medium", "High"], selected, move |app, i, _| set(app, choices[i.min(2)]))
     }
 }
 
@@ -142,19 +134,14 @@ impl FoloApp {
             .cloned()
     }
 
-    pub(super) fn label_unsupported_frame(
-        &self,
-        t: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn label_unsupported_frame(&self, t: &Theme, w: &Window, cx: &mut Cx<'_>) -> El {
         self.unsupported_frame(
             t,
             "Labeling",
             "label-settings",
             "This server has no agent labeling",
             "Agent labeling needs a real folo serve (not folo serve --mock), or the built-in demo. Start folo serve without --mock or switch data source in Settings.",
-            window,
+            w,
             cx,
         )
     }

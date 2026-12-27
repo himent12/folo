@@ -8,13 +8,9 @@ use crate::screens::kit::prelude::*;
 use folo_ui::{Bounds, MouseMoveEvent, RenderImage, canvas};
 
 use super::{
-    center_box, col, ell_sm, pick_val_samples, row, rule_v, stage_frame, surface, tnum_sm, toolbar_bar,
-    wrap_row,
+    center_box, col, pick_val_samples, row, rule_v, stage_frame, surface, tnum_sm, toolbar_bar, wrap_row,
 };
-use crate::app::{FoloApp, IMAGE_FORMATS, act};
-use crate::store::Load;
-use crate::theme::{Theme, radius, theme, ty};
-use crate::ui::*;
+use crate::app::IMAGE_FORMATS;
 use crate::viz::{DrawBox, Fit, hit_box, paint_image_with_boxes, to_image};
 
 /// Active Playground pointer drag anchor: `(origin_pointer, origin_pan)`.
@@ -59,30 +55,30 @@ impl FoloApp {
         &self,
         help_tip: &'static str,
         zoom: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) -> Div {
-        if zoom <= 1.0 && self.fh("play-fit", cx).is_focused(window) {
-            window.focus(&self.fh("play-zoom-in", cx));
+        if zoom <= 1.0 && self.fh("play-fit", cx).is_focused(w) {
+            w.focus(&self.fh("play-zoom-in", cx));
         }
-        let help = self.help_icon("play-view-help", help_tip, window, cx);
+        let help = self.help_icon("play-view-help", help_tip, w, cx);
         let readout = self.zoom_readout(
             "play-fit",
             zoom,
-            window,
+            w,
             cx,
             act(|this, _, cx| {
                 (this.play_zoom, this.play_pan, this.play_drag) = (1.0, (0., 0.), None);
                 cx.notify();
             }),
         );
-        let mut u = self.kit(window, cx);
+        let mut u = self.kit(w, cx);
         let out = u.ico("play-zoom-out", "icons/zoom-out.svg", "Zoom out (−)", |a, _, cx| {
             a.play_zoom_by(1.0 / 1.4, cx)
         });
         let zin =
             u.ico("play-zoom-in", "icons/zoom-in.svg", "Zoom in (+)", |a, _, cx| a.play_zoom_by(1.4, cx));
-        row(2.).child(div().pr(px(4.)).child(help)).child(out).child(readout).child(zin)
+        row(2.).child(div().pr(px(4.)).child(help)).trio(out, readout, zin)
     }
 
     /// Shared interactive canvas pane with wheel zoom, drag pan, detection hit-testing, focus ring,
@@ -92,8 +88,8 @@ impl FoloApp {
         t: &Theme,
         args: CanvasPaneArgs,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let (tt, fh) = (*t, self.fh(args.id, cx));
         let (focused, ring) = (fh.is_focused(window), self.ring(&fh, window));
         let (paint_cell, wheel_cell, bounds_cell) =
@@ -106,7 +102,7 @@ impl FoloApp {
             (args.dims, args.zoom, args.pan, args.is_b, args.pad_px, args.show_labels, args.image);
 
         div()
-            .id(SharedString::from(args.id))
+            .id(args.id)
             .track_focus(&fh)
             .relative()
             .flex_1()
@@ -222,25 +218,25 @@ impl FoloApp {
                 d
             })
             .children(args.overlay)
-            .into_any_element()
+            .any()
     }
 
     pub(super) fn stage(
         &mut self,
         comparison: Option<&super::compare::CompareSummary>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let no_models = self.store.models.ready().is_some_and(|m| m.is_empty());
         if self.play_image.is_none() {
-            return self.stage_empty(&t, no_models, window, cx);
+            return self.stage_empty(&t, no_models, w, cx);
         }
         if self.play_stage_excluded_by_qa() {
             let zero_match = self.play_batch_qa_zero_match();
-            let stage_w = self.play_stage_width(window);
-            let batch_strip = self.play_batch_filmstrip(&t, stage_w, window, cx);
-            let err_banner = (!zero_match).then(|| self.play_batch_failed_banner(&t, window, cx)).flatten();
+            let stage_w = self.play_stage_width(w);
+            let batch_strip = self.play_batch_filmstrip(&t, stage_w, w, cx);
+            let err_banner = (!zero_match).then(|| self.play_batch_failed_banner(&t, w, cx)).flatten();
             let (icon_path, title, subtitle) = if zero_match {
                 (
                     "icons/list-filter.svg",
@@ -270,13 +266,13 @@ impl FoloApp {
                 )
                 .children(err_banner)
                 .child(batch_strip)
-                .into_any_element();
+                .any();
         }
         if let Some(summary) = comparison {
-            return self.compare_stage(summary, window, cx);
+            return self.compare_stage(summary, w, cx);
         }
 
-        let active = self.play_active(window, cx);
+        let active = self.play_active(w, cx);
         let img = self.play_image.as_ref().unwrap();
         let (dims, image, name) =
             ((img.width as f32, img.height as f32), img.image.clone(), img.name.clone());
@@ -285,13 +281,13 @@ impl FoloApp {
             Some((p, f)) => (Some(p.to_string()), f.to_string()),
             None => (None, name.to_string()),
         };
-        let file_w = f32::from(crate::charts::mono_width(window, &file, ty::SM.size));
+        let file_w = f32::from(crate::charts::mono_width(w, &file, ty::SM.size));
         let full_w = file_w
-            + prefix_all.as_ref().map_or(0., |p| {
-                f32::from(crate::charts::text_width(window, &format!("{p} / "), ty::SM.size))
-            })
+            + prefix_all
+                .as_ref()
+                .map_or(0., |p| f32::from(crate::charts::text_width(w, &format!("{p} / "), ty::SM.size)))
             + 6.;
-        let stage_w = self.play_stage_width(window);
+        let stage_w = self.play_stage_width(w);
         let bar_gap = if stage_w < 520. { 8. } else { 10. };
         let sim = self.play_target.is_none() && self.simulated_predictions();
         let latency_label = self.play_pred.ready().map(|p| {
@@ -319,7 +315,7 @@ impl FoloApp {
                 format!("{n} {noun} ≥ {}", fmt_conf(self.play_conf))
             }
         });
-        let mut measure = |s: &str| f32::from(crate::charts::text_width(window, s, ty::SM.size));
+        let mut measure = |s: &str| f32::from(crate::charts::text_width(w, s, ty::SM.size));
         let min_file = file_w.min(52.);
         let mut avail = (stage_w - (189. + 4. * bar_gap)).max(0.);
         let mut take_fit = |needed: bool, cost: f32| {
@@ -370,7 +366,7 @@ impl FoloApp {
         let zoom_bar = self.play_zoom_bar(
             "Scroll, + or − zoom · drag, or arrows when zoomed, pan · 0 fits the image",
             zoom,
-            window,
+            w,
             cx,
         );
         let batch_active = self.play_batch.is_active();
@@ -397,10 +393,10 @@ impl FoloApp {
                 hint,
                 overlay: None,
             },
-            window,
+            w,
             cx,
         );
-        let batch_strip = batch_active.then(|| self.play_batch_filmstrip(&t, stage_w, window, cx));
+        let batch_strip = batch_active.then(|| self.play_batch_filmstrip(&t, stage_w, w, cx));
         let file_el = self
             .disclose(
                 div().id("play-file-name"),
@@ -409,13 +405,13 @@ impl FoloApp {
                 file_tip,
                 28.,
                 true,
-                window,
+                w,
                 cx,
             )
             .flex_none()
             .child(sm(t.text_primary, file).mono().w(px(file_w.min(file_budget).ceil())).ellipsis());
         stage_frame(&t)
-            .child(
+            .pair(
                 toolbar_bar(&t, bar_gap)
                     .pair(
                         unshrunk(icon("icons/image.svg", 14., t.text_tertiary)),
@@ -440,20 +436,14 @@ impl FoloApp {
                         d.pair(rule_v(&t), row(6.).flex_none().child(tnum_sm(t.text_secondary, cnt)))
                     })
                     .pair(rule_v(&t), zoom_bar.flex_none()),
+                canvas_pane,
             )
-            .child(canvas_pane)
-            .children(self.play_batch_failed_banner(&t, window, cx))
+            .children(self.play_batch_failed_banner(&t, w, cx))
             .children(batch_strip)
-            .into_any_element()
+            .any()
     }
 
-    fn stage_empty(
-        &mut self,
-        t: &Theme,
-        no_models: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn stage_empty(&mut self, t: &Theme, no_models: bool, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let no_datasets = self.store.datasets.ready().is_some_and(|d| d.is_empty());
         let datasets_failed = self.store.datasets.error().is_some();
         let datasets_loading = self.store.datasets.ready().is_none() && !datasets_failed;
@@ -463,8 +453,8 @@ impl FoloApp {
             Some(Load::Failed(_)) => false,
             _ => true,
         });
-        self.sync_disabled_focus("play-pick", !(!models_failed && no_models && datasets_loading), window, cx);
-        let mut ui = self.kit(window, cx);
+        self.sync_disabled_focus("play-pick", !(!models_failed && no_models && datasets_loading), w, cx);
+        let mut ui = self.kit(w, cx);
         let (headline, body, pick) = if models_failed || (no_models && datasets_failed) {
             let (title, label, retry): (_, _, fn(&mut Self, &mut Context<Self>)) = if models_failed {
                 ("The model list didn't load", "Retry", Self::retry_models)
@@ -529,30 +519,24 @@ impl FoloApp {
                     },
                 ))
                 .child(
-                    col(16.)
-                        .items_center()
-                        .child(crate::app::logo(t, 40.))
-                        .child(
-                            col(4.).items_center().pair(
-                                text(ty::LG, t.text_primary).child(headline),
-                                sm(t.text_secondary, body),
-                            ),
-                        )
-                        .child(
-                            wrap_row(10.)
-                                .justify_center()
-                                .child(pick)
-                                .children(demo_batch_btn)
-                                .child_if(!no_models && !models_failed, || {
-                                    row(6.).pair(sm(t.text_tertiary, "or press"), shortcut(t, &["Ctrl", "O"]))
-                                }),
-                        ),
+                    col(16.).items_center().trio(
+                        crate::app::logo(t, 40.),
+                        col(4.)
+                            .items_center()
+                            .pair(text(ty::LG, t.text_primary).child(headline), sm(t.text_secondary, body)),
+                        wrap_row(10.)
+                            .justify_center()
+                            .child(pick)
+                            .children(demo_batch_btn)
+                            .child_if(!no_models && !models_failed, || {
+                                row(6.).pair(sm(t.text_tertiary, "or press"), shortcut(t, &["Ctrl", "O"]))
+                            }),
+                    ),
                 )
                 .max_h(px(420.));
-        let stage_w = self.play_stage_width(window);
-        let batch_strip =
-            self.play_batch.is_active().then(|| self.play_batch_filmstrip(t, stage_w, window, cx));
-        let err_banner = self.play_batch_failed_banner(t, window, cx);
-        col(10.).grow().children(batch_strip).children(err_banner).child(zone).into_any_element()
+        let stage_w = self.play_stage_width(w);
+        let batch_strip = self.play_batch.is_active().then(|| self.play_batch_filmstrip(t, stage_w, w, cx));
+        let err_banner = self.play_batch_failed_banner(t, w, cx);
+        col(10.).grow().children(batch_strip).children(err_banner).child(zone).any()
     }
 }

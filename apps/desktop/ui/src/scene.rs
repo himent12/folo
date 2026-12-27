@@ -296,31 +296,21 @@ pub enum FillRule {
     EvenOdd,
 }
 
+crate::struct_defaults! {
 /// How a path is stroked (lyon's `StrokeOptions` as GPUI's `PathBuilder` uses them).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrokeStyle {
     /// Line width in device pixels.
-    pub width: ScaledPixels,
+    pub width: ScaledPixels = ScaledPixels(1.),
     /// Cap at open ends.
     pub cap: LineCap,
     /// Join between segments.
     pub join: LineJoin,
     /// Miter limit (lyon's default 4).
-    pub miter_limit: f32,
+    pub miter_limit: f32 = 4.,
     /// Alternating on/off dash lengths in device pixels (`None`: solid).
     pub dash: Option<Vec<ScaledPixels>>,
 }
-
-impl Default for StrokeStyle {
-    fn default() -> Self {
-        Self {
-            width: ScaledPixels(1.),
-            cap: LineCap::Butt,
-            join: LineJoin::Miter,
-            miter_limit: 4.,
-            dash: None,
-        }
-    }
 }
 
 /// The shape at the open ends of a stroke.

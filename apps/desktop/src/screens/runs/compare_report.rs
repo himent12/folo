@@ -1,6 +1,6 @@
 //! One snapshot of the current baseline, results and settings for both run comparison exports.
 
-use folo_ui::Context;
+use crate::app::Cx;
 
 use super::compare_data::{HyperparamRow, best_map_winners, hyperparam_rows_with_arch, same_dataset};
 use super::duration_of;
@@ -99,7 +99,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn export_run_comparison(&mut self, markdown: bool, cx: &mut Context<Self>) {
+    pub(super) fn export_run_comparison(&mut self, markdown: bool, cx: &mut Cx<'_>) {
         // Resolve the current selection at click time. If a run vanished, never promote a
         // different baseline silently or write a report with fewer columns than expected.
         let selected: Option<Vec<_>> =

@@ -6,15 +6,15 @@ mod diagnostics;
 mod page;
 mod throughput;
 
-use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, div, px};
+use folo_ui::{AnyElement, Context, Div, ParentElement, Styled, div, px};
 
 use crate::app::FoloApp;
 pub(super) use crate::screens::overview::kit::*;
 use crate::theme::{Theme, ty};
-use crate::ui::{ChildExt, LayoutExt, rich, text};
+use crate::ui::{AnyExt, ChildExt, LayoutExt, rich, text};
 
 pub(super) fn help_rich(t: &Theme, s: &str) -> AnyElement {
-    rich(t, ty::SM, t.text_tertiary, s).text_left().into_any_element()
+    rich(t, ty::SM, t.text_tertiary, s).text_left().any()
 }
 
 pub(super) fn settings_row(t: &Theme, title: &str, help: AnyElement, control: AnyElement) -> Div {

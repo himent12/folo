@@ -22,15 +22,11 @@ use crate::screens::kit::prelude::*;
 use folo_ui::relative;
 
 use crate::api::{Model, ScoredBox};
-use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::screens::kit;
 use crate::screens::th;
-use crate::theme::{Theme, radius, ty};
-use crate::ui::*;
 
 pub(super) use kit::{
-    ell_sm, hover_bg, hstack as row, hwrap as wrap_row, slugify, sm_tnum as tnum_sm, text_box, vstack as col,
+    hover_bg, hstack as row, hwrap as wrap_row, slugify, sm_tnum as tnum_sm, text_box, vstack as col,
     xs_tnum as tnum_xs,
 };
 
@@ -78,7 +74,7 @@ pub(super) fn rule_v(t: &Theme) -> Div {
 pub(super) fn label_med(t: &Theme, s: impl Into<SharedString>) -> Div {
     sm(t.text_secondary, s.into()).med()
 }
-pub(super) use kit::{muted_wrap, right_tnum};
+pub(super) use kit::muted_wrap;
 
 /// Common threshold/filter metadata flattened into Playground single-image, batch, and compare JSON exports.
 #[derive(serde::Serialize)]
@@ -125,7 +121,7 @@ pub(super) fn safe_score(s: f32) -> f32 {
 pub(super) fn box_class_name(b: &ScoredBox) -> Cow<'_, str> {
     if b.name.trim().is_empty() { Cow::Owned(format!("class {}", b.class)) } else { Cow::Borrowed(&b.name) }
 }
-pub(super) fn stage_frame(t: &Theme) -> Stateful<Div> {
+pub(super) fn stage_frame(t: &Theme) -> S {
     surface(folo_ui::transparent_black(), t.line_default, radius::LG)
         .id("stage")
         .grow()
@@ -139,14 +135,14 @@ pub(super) fn err_panel(
     msg: String,
     hint: Option<String>,
     actions: AnyElement,
-) -> AnyElement {
+) -> El {
     col(gap)
         .pad(pad)
         .items_start()
         .child(sm_wrap(t.danger_text, msg))
         .child_some(hint, |h| muted_wrap(t, h))
         .child(actions)
-        .into_any_element()
+        .any()
 }
 
 impl kit::ScreenUi<'_, '_, '_, '_> {
@@ -157,10 +153,10 @@ impl kit::ScreenUi<'_, '_, '_, '_> {
         lbl: impl Into<SharedString>,
         mr: f32,
         f: impl kit::AppFn,
-    ) -> AnyElement {
+    ) -> El {
         let el =
             hover_bg(t, div().id(k).px(px(4.)).when(mr != 0., |d| d.mr(px(mr))).child(inline_link(t, lbl)));
-        self.bind(el, k, radius::SM, f).into_any_element()
+        self.bind(el, k, radius::SM, f).any()
     }
 
     /// An export action shows its hint only when the data is available.
@@ -215,10 +211,10 @@ impl FoloApp {
         &self,
         key: &'static str,
         enabled: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
-        kit::sync_disabled_focus(self, key, !enabled, window, cx);
+        kit::sync_disabled_focus(self, key, !enabled, w, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -228,10 +224,10 @@ impl FoloApp {
         models: &[Model],
         selected: Option<&Model>,
         empty_label: SharedString,
-        window: &Window,
-        cx: &mut Context<Self>,
-        on_pick: impl Fn(&mut FoloApp, String, &mut Context<FoloApp>) + 'static,
-    ) -> AnyElement {
+        w: &Window,
+        cx: &mut Cx<'_>,
+        on_pick: impl Fn(&mut FoloApp, String, &mut Cx<'_>) + 'static,
+    ) -> El {
         let sel = selected.and_then(|m| models.iter().position(|x| x.id == m.id)).unwrap_or(0);
         let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
         let items = models
@@ -245,7 +241,7 @@ impl FoloApp {
                 )
             })
             .collect();
-        self.kit(window, cx)
+        self.kit(w, cx)
             .select(
                 key,
                 selected.map_or(empty_label, |m| m.name.clone().into()),
@@ -257,40 +253,31 @@ impl FoloApp {
                     }
                 },
             )
-            .into_any_element()
+            .any()
     }
 
-    pub(super) fn play_model_meta(&self, t: &Theme, m: &Model) -> AnyElement {
+    pub(super) fn play_model_meta(&self, t: &Theme, m: &Model) -> El {
         let st = model_storage(m).map_or(String::new(), |s| format!(" · {s}"));
-        sm(t.text_tertiary, format!("{} · {} px{st}", self.store.model_arch(m).as_str(), m.imgsz))
-            .into_any_element()
+        sm(t.text_tertiary, format!("{} · {} px{st}", self.store.model_arch(m).as_str(), m.imgsz)).any()
     }
 
     /// Shared `Boxes` / `Labels` overlay toggle bar for Single and Compare rails.
-    pub(super) fn play_overlay_chips(
-        &self,
-        t: &Theme,
-        wrap: bool,
-        w: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn play_overlay_chips(&self, t: &Theme, wrap: bool, w: &Window, cx: &mut Cx<'_>) -> Div {
         let mut u = self.kit(w, cx);
-        let boxes = u.toggle_chip("play-boxes", "Boxes", self.play_boxes, |a, _, cx| {
+        let boxes = u.toggle_chip("play-boxes", "Boxes", self.play_boxes, |a, _, _| {
             a.play_boxes = !a.play_boxes;
             if !a.play_boxes {
                 a.clear_play_hover();
                 a.play_compare.clear_hover();
             }
-            cx.notify();
         });
         let labels =
-            u.toggle_chip("play-labels", "Labels", self.play_boxes && self.play_labels, |a, _, cx| {
+            u.toggle_chip("play-labels", "Labels", self.play_boxes && self.play_labels, |a, _, _| {
                 if !a.play_boxes {
                     (a.play_boxes, a.play_labels) = (true, true);
                 } else {
                     a.play_labels = !a.play_labels;
                 }
-                cx.notify();
             });
         section_bar(t, 6.).flex().when(wrap, |d| d.flex_wrap()).items_center().gap(px(6.)).pair(boxes, labels)
     }
@@ -306,15 +293,14 @@ impl FoloApp {
         size_w: f32,
         use_disclose: bool,
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> (Option<Div>, Vec<AnyElement>) {
         let header = (!vis.is_empty()).then(|| {
-            row(8.)
-                .h(px(20.))
-                .px(px(8.))
-                .child(th(t, "Class").w_fix(84.))
-                .child(th(t, "Size (px)").w_fix(size_w))
-                .child(th(t, "Confidence").flex_1().text_right())
+            row(8.).h(px(20.)).px(px(8.)).trio(
+                th(t, "Class").w_fix(84.),
+                th(t, "Size (px)").w_fix(size_w),
+                th(t, "Confidence").flex_1().text_right(),
+            )
         });
         let (prefix, n_vis) = (if is_b { "det-b" } else { "det" }, vis.len());
         let rows = vis
@@ -322,7 +308,7 @@ impl FoloApp {
             .enumerate()
             .map(|(i, b)| {
                 let (hot, key, score) = (active == Some(i), format!("{prefix}-{i}"), safe_score(b.score));
-                let base = div().id(SharedString::from(key.clone()));
+                let base = div().id(key.clone());
                 let el = if use_disclose {
                     self.disclose(
                         base,
@@ -344,7 +330,7 @@ impl FoloApp {
                     .px(px(8.))
                     .row()
                     .gap(px(8.))
-                    .rounded(px(radius::SM))
+                    .rad(radius::SM)
                     .when(hot, |d| d.bg(t.bg_active).child(select_bar(t)))
                     .hover(|s| s.bg(t.bg_hover))
                     .active(|s| s.bg(t.bg_active))
@@ -378,19 +364,22 @@ impl FoloApp {
                             cx.notify();
                         }
                     }))
-                    .child(class_swatch(t, b.class, 8.))
-                    .child(sm(t.text_primary, b.name.clone()).w(px(68.)).ellipsis())
-                    .child(tnum_sm(if hot { t.text_secondary } else { t.text_tertiary }, dims).w_fix(size_w))
-                    .child(bar_4px(t.bg_inset, score, t.class_on(b.class, crate::theme::Surface::Panel)))
-                    .child(tnum_sm(t.text_primary, format!("{score:.2}")).w(px(36.)).text_right());
+                    .pair(
+                        class_swatch(t, b.class, 8.),
+                        sm(t.text_primary, b.name.clone()).w(px(68.)).ellipsis(),
+                    )
+                    .trio(
+                        tnum_sm(if hot { t.text_secondary } else { t.text_tertiary }, dims).w_fix(size_w),
+                        bar_4px(t.bg_inset, score, t.class_on(b.class, crate::theme::Surface::Panel)),
+                        tnum_sm(t.text_primary, format!("{score:.2}")).w(px(36.)).text_right(),
+                    );
                 self.kit(window, cx)
-                    .bind_sm(el, &key, move |a, _, cx| {
+                    .bind_sm(el, &key, move |a, _, _| {
                         let (hover, from_stage) = a.hover_slot(is_b);
                         *from_stage = false;
                         *hover = (*hover != Some(i)).then_some(i);
-                        cx.notify();
                     })
-                    .into_any_element()
+                    .any()
             })
             .collect();
         (header, rows)

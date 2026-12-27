@@ -6,9 +6,7 @@ use crate::api::{Label, RunStatus, SplitsExt};
 use crate::screens::kit::prelude::*;
 use folo_ui::{KeyDownEvent, MouseMoveEvent};
 
-use crate::app::{Action, FoloApp, PaletteRow, PaletteTarget, Route, act};
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
+use crate::app::{Action, PaletteRow, PaletteTarget};
 
 use super::{fill_layer, overlay_panel};
 
@@ -449,7 +447,7 @@ impl FoloApp {
         self.palette_items(shown, q)
     }
 
-    pub(super) fn palette_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn palette_view(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         self.ensure_benches(cx);
         self.ensure_label_jobs(cx);
         let t = theme(cx);
@@ -477,13 +475,8 @@ impl FoloApp {
         let (searching, selected) = (!p.query.trim().is_empty(), p.selected.min(n.saturating_sub(1)));
         let (input, scroll, scroll_bar) = (p.input.clone(), p.scroll.clone(), p.scroll.clone());
         let mut actions = Vec::with_capacity(n);
-        let mut list = div()
-            .id("palette-list")
-            .max_h(px(400.))
-            .overflow_y_scroll()
-            .track_scroll(&scroll)
-            .col()
-            .p(px(6.));
+        let mut list =
+            div().id("palette-list").max_h(px(400.)).overflow_y_scroll().track_scroll(&scroll).col().pad(6.);
         let (mut row_child, mut children, mut last_group) = (Vec::with_capacity(n), 0usize, "");
         for (i, it) in items.into_iter().enumerate() {
             if it.group != last_group {
@@ -508,7 +501,7 @@ impl FoloApp {
                     .flex_none()
                     .h(px(36.))
                     .px(px(10.))
-                    .rounded(px(radius::MD))
+                    .rad(radius::MD)
                     .cursor_pointer()
                     .when(on, |d| d.bg(t.accent_muted))
                     .active(|s| s.bg(crate::theme::over(t.bg_active, t.bg_hover)))
@@ -524,26 +517,24 @@ impl FoloApp {
                         this.close_palette(w, cx);
                         action(this, w, cx);
                     }))
-                    .child(icon(
-                        it.icon,
-                        16.,
-                        if danger {
-                            t.danger_text
-                        } else if on {
-                            t.accent_text
-                        } else {
-                            t.text_tertiary
-                        },
-                    ))
-                    .child(
+                    .trio(
+                        icon(
+                            it.icon,
+                            16.,
+                            if danger {
+                                t.danger_text
+                            } else if on {
+                                t.accent_text
+                            } else {
+                                t.text_tertiary
+                            },
+                        ),
                         text(ty::BASE, if danger { t.danger_text } else { t.text_primary })
                             .flex_shrink()
                             .min_w(px(80.))
                             .max_w(px(360.))
                             .ellipsis()
                             .child(it.title),
-                    )
-                    .child(
                         sm(if on { t.text_secondary } else { t.text_tertiary }, it.detail).grow().ellipsis(),
                     )
                     .child_if(!it.keys.is_empty(), || shortcut(&t, it.keys))
@@ -555,7 +546,7 @@ impl FoloApp {
         if n == 0 {
             list = list.child(
                 div()
-                    .p(px(24.))
+                    .pad(24.)
                     .flex()
                     .justify_center()
                     .child(sm(t.text_tertiary, "No matches. Try a run, model, dataset or benchmark.")),
@@ -626,7 +617,7 @@ impl FoloApp {
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .child(
+                    .trio(
                         hstack(12.)
                             .h(px(52.))
                             .px(px(16.))
@@ -635,23 +626,21 @@ impl FoloApp {
                             .child(icon("icons/search.svg", 16., t.text_tertiary))
                             .child(input)
                             .child(kbd(&t, "Esc")),
-                    )
-                    .child(div().relative().child(list).children(self.scroll_chrome(
-                        scroll_bar,
-                        t.bg_overlay,
-                        0.,
-                        0.,
-                        cx,
-                    )))
-                    .child(
+                        div().relative().child(list).children(self.scroll_chrome(
+                            scroll_bar,
+                            t.bg_overlay,
+                            0.,
+                            0.,
+                            cx,
+                        )),
                         hstack(14.)
                             .h(px(36.))
                             .px(px(14.))
                             .rule_t(&t)
                             .bg(t.bg_raised)
                             .rounded_b(px(radius::XL - 1.))
-                            .child(hint(shortcut(&t, &["↑", "↓"]).into_any_element(), "navigate"))
-                            .child(hint(kbd(&t, "Enter").into_any_element(), "open"))
+                            .child(hint(shortcut(&t, &["↑", "↓"]).any(), "navigate"))
+                            .child(hint(kbd(&t, "Enter").any(), "open"))
                             .child(div().flex_1())
                             .child(sm_tnum(
                                 t.text_tertiary,
@@ -664,9 +653,11 @@ impl FoloApp {
                     ),
             );
         fill_layer()
-            .child(self.scrim(&t, "palette-scrim", window, cx, act(|this, w, cx| this.close_palette(w, cx))))
-            .child(crate::ui::appear(panel_el, "palette-in"))
-            .into_any_element()
+            .pair(
+                self.scrim(&t, "palette-scrim", window, cx, act(|this, w, cx| this.close_palette(w, cx))),
+                crate::ui::appear(panel_el, "palette-in"),
+            )
+            .any()
     }
 }
 

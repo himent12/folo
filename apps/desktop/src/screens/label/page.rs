@@ -5,14 +5,10 @@ use crate::screens::kit::prelude::*;
 
 use super::{job_status, row, unlabeled_count};
 use crate::api::LabelImageStatus;
-use crate::app::{FoloApp, Route};
-use crate::controls::Btn;
 use crate::screens::{detail_header, page_header};
-use crate::theme::{theme, ty};
-use crate::ui::*;
 
 impl FoloApp {
-    pub fn label_job_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn label_job_view(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         self.ensure_label_job(id, cx);
 
@@ -37,7 +33,7 @@ impl FoloApp {
                     "icons/arrow-left.svg",
                     Route::LabelJobs,
                 )
-                .into_any_element();
+                .any();
             let header = page_header(&t, "Labeling job", "Not found", vec![back]);
             let body = empty_panel(
                 &t,
@@ -59,11 +55,11 @@ impl FoloApp {
             imgs.iter().filter(|i| i.status == LabelImageStatus::Labeled && i.reviewed).count() as u64
         });
         let (st_label, st_tone, st_kind) = job_status(&job);
-        let title_row = hstack(8.)
-            .min_w_0()
-            .child(text(ty::X2XL, t.text_primary).ellipsis().child(job.name.clone()))
-            .child(status_mark(st_kind, st_kind.hue(&t), format!("label-hd-{}", job.id)))
-            .child(badge(&t, st_label, st_tone));
+        let title_row = hstack(8.).min_w_0().trio(
+            text(ty::X2XL, t.text_primary).ellipsis().child(job.name.clone()),
+            status_mark(st_kind, st_kind.hue(&t), format!("label-hd-{}", job.id)),
+            badge(&t, st_label, st_tone),
+        );
 
         let mut facts = vec![
             counted(job.counts.images, "image", "images"),
@@ -165,16 +161,11 @@ impl FoloApp {
                     this.page_scroll.scroll_to_bottom();
                     this.focus_key_and_reveal("label-jump-review", w, cx);
                 })
-                .into_any_element(),
+                .any(),
             );
         }
         if !editing {
-            actions.extend([
-                edit_btn.into_any_element(),
-                add_btn.into_any_element(),
-                export_btn.into_any_element(),
-                del_btn.into_any_element(),
-            ]);
+            actions.extend([edit_btn.any(), add_btn.any(), export_btn.any(), del_btn.any()]);
         }
         let header = detail_header(&t, title_row, subtitle, actions);
 

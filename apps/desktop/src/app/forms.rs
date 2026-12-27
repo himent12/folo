@@ -1,7 +1,8 @@
 //! The New run and Generate synthetic forms: state, offered choices, Start-from weights priority,
 //! and parsing/carry-over.
 
-use folo_ui::{Context, Entity, Subscription};
+use super::Cx;
+use folo_ui::{Entity, Subscription};
 
 use crate::api::*;
 use crate::arch::{ArchFamily, ModelArch};
@@ -178,56 +179,64 @@ pub fn free_run_name(dataset: &str, arch: Arch, runs: &[Run]) -> String {
     free_model_run_name(dataset, ModelArch::v1(arch), runs)
 }
 
-pub struct NewRunForm {
-    pub name: Entity<TextInput>,
-    pub name_suggested: Option<String>,
-    pub dataset: String,
-    pub arch_family: ArchFamily,
-    pub arch: usize,
-    pub epochs: f32,
-    pub batch: usize,
+crate::struct_defaults! {
+pub struct NewRunForm => pub(super) fn new(
+    [name, epochs_input, lr_input, close_input, hours_input]: [Entity<TextInput>; 5],
+    suggested: String,
+    dataset: String,
+    (arch_family, arch, epochs, batch, imgsz, close_mosaic): (ArchFamily, usize, f32, usize, usize, f32),
+    subs: Vec<Subscription>,
+) {
+    pub name: Entity<TextInput> = name,
+    pub name_suggested: Option<String> = Some(suggested),
+    pub dataset: String = dataset,
+    pub arch_family: ArchFamily = arch_family,
+    pub arch: usize = arch,
+    pub epochs: f32 = epochs,
+    pub batch: usize = batch,
     pub custom_batch: Option<u32>,
-    pub imgsz: usize,
+    pub imgsz: usize = imgsz,
     pub custom_imgsz: Option<u32>,
     pub device: usize,
     pub custom_device: Option<String>,
     pub optimizer: usize,
     pub optimizer_unknown: bool,
-    pub lr0: f32,
-    pub mosaic: f32,
+    pub lr0: f32 = 0.01,
+    pub mosaic: f32 = 1.0,
     pub mixup: f32,
-    pub fliplr: f32,
-    pub close_mosaic: f32,
-    pub scale: f32,
+    pub fliplr: f32 = 0.5,
+    pub close_mosaic: f32 = close_mosaic,
+    pub scale: f32 = 0.5,
     pub note: Option<String>,
     pub weights: Option<String>,
     pub weights_name: Option<String>,
     pub base: Option<TrainConfig>,
     pub source_run_id: Option<String>,
     pub arch_touched: bool,
-    pub epochs_input: Entity<TextInput>,
-    pub lr_input: Entity<TextInput>,
+    pub epochs_input: Entity<TextInput> = epochs_input,
+    pub lr_input: Entity<TextInput> = lr_input,
     pub epochs_invalid: bool,
     pub lr_invalid: bool,
-    pub close_input: Entity<TextInput>,
+    pub close_input: Entity<TextInput> = close_input,
     pub close_invalid: bool,
-    pub close_auto: bool,
+    pub close_auto: bool = true,
     pub amp: bool,
     pub e2e: bool,
     pub advanced: bool,
     pub run_on: Option<String>,
-    pub swarm_size: u32,
-    pub preempt_retries: u32,
+    pub swarm_size: u32 = 1,
+    pub preempt_retries: u32 = crate::cloud::DEFAULT_RETRIES,
     pub offer: Option<String>,
-    pub max_hours: f32,
-    pub hours_input: Entity<TextInput>,
+    pub max_hours: f32 = folo_api::DEFAULT_MAX_HOURS,
+    pub hours_input: Entity<TextInput> = hours_input,
     pub hours_invalid: bool,
     pub hours_edited: bool,
     pub compute_error: Option<(crate::cloud::ComputeField, String)>,
     pub want_offer: Option<String>,
-    pub(super) _subs: Vec<Subscription>,
+    pub(super) _subs: Vec<Subscription> = subs,
     pub submitting: bool,
     pub error: Option<ApiError>,
+}
 }
 
 impl NewRunForm {
@@ -463,7 +472,7 @@ impl FoloApp {
     }
 
     /// Picks a Start from option, switching architecture family/scale to match.
-    pub fn pick_start(&mut self, c: &StartChoice, cx: &mut Context<Self>) {
+    pub fn pick_start(&mut self, c: &StartChoice, cx: &mut Cx<'_>) {
         let Some(f) = self.new_run.as_mut() else { return };
         f.weights = c.id.clone();
         f.weights_name = c.id.as_ref().map(|_| c.label.clone());
@@ -488,7 +497,7 @@ impl FoloApp {
     }
 
     /// Sets the scale index by hand (no-op if unchanged).
-    pub fn nr_set_arch(&mut self, arch: usize, cx: &mut Context<Self>) {
+    pub fn nr_set_arch(&mut self, arch: usize, cx: &mut Cx<'_>) {
         let Some(f) = self.new_run.as_mut().filter(|f| f.arch != arch) else { return };
         f.arch = arch;
         f.arch_touched = true;
@@ -496,7 +505,7 @@ impl FoloApp {
     }
 
     /// Sets the architecture family (`FOLO v1` / `FOLO v2`) by hand.
-    pub fn nr_set_arch_family(&mut self, family: ArchFamily, cx: &mut Context<Self>) {
+    pub fn nr_set_arch_family(&mut self, family: ArchFamily, cx: &mut Cx<'_>) {
         let Some(f) = self.new_run.as_mut().filter(|f| f.arch_family != family) else { return };
         f.arch_family = family;
         f.arch_touched = true;
@@ -504,7 +513,7 @@ impl FoloApp {
     }
 
     /// Clears incompatible weights after a manual architecture change and updates the suggested name.
-    pub fn nr_arch_changed(&mut self, cx: &mut Context<Self>) {
+    pub fn nr_arch_changed(&mut self, cx: &mut Cx<'_>) {
         let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
         if let Some(f) = self.new_run.as_ref()
             && let Some(w) = f.weights.as_deref()

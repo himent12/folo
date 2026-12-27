@@ -11,12 +11,8 @@ use super::error_analysis::{
 use super::format::images_shown;
 use super::{entry_draw_boxes, when_reveal, wrap_gap};
 use crate::api::{Bench, BenchAccuracy, BenchEntry};
-use crate::app::FoloApp;
 use crate::bench::EntryImageReveal;
 use crate::screens::image_canvas;
-use crate::store::Load;
-use crate::theme::{Theme, radius};
-use crate::ui::*;
 use crate::viz::Fit;
 
 impl FoloApp {
@@ -29,8 +25,8 @@ impl FoloApp {
         e: &BenchEntry,
         accuracy: &BenchAccuracy,
         w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = *t;
         let order = self.bench.entry_image_order;
         self.bench.image_sort = order.server_sort();
@@ -61,7 +57,6 @@ impl FoloApp {
                     }
                 }
                 this.ensure_entry_images(&bid, &eid, cx);
-                cx.notify();
             },
         );
         let header = panel_header(&t, "Images").child(seg);
@@ -86,20 +81,20 @@ impl FoloApp {
                     .pair(
                         header,
                         hstack(16.)
-                            .p(px(16.))
+                            .pad(16.)
                             .justify_between()
                             .pair(sm(t.danger_text, err.message).grow(), retry),
                     )
-                    .into_any_element();
+                    .any();
             }
             _ => {
                 return panel(&t)
                     .child(header)
                     .children(retry_anchor)
-                    .child(wrap_gap(8.).p(px(16.)).children(
+                    .child(wrap_gap(8.).pad(16.).children(
                         (0..8).map(|i| div().w(px(152.)).h(px(152.)).child(skeleton(&t, format!("eimg{i}")))),
                     ))
-                    .into_any_element();
+                    .any();
             }
         };
 
@@ -159,23 +154,23 @@ impl FoloApp {
                         if is_selected { t.accent_line } else { folo_ui::transparent_black() },
                         radius::MD,
                     )
-                    .child(div().size_full().rounded(px(radius::MD)).overflow_hidden().child(painted));
+                    .child(div().size_full().rad(radius::MD).overflow_hidden().child(painted));
                 let retry_key = format!("eimg-retry-{}", im.image.id);
                 let retry_stop = (!failed).then(|| self.passing_stop(&retry_key, false, cx)).flatten();
                 let mut u = self.kit(w, cx);
                 let frame = if failed {
                     u.app.passing_stop(&retry_key, true, u.cx);
                     let (bid, iid) = (b.id.clone(), im.image.id.clone());
-                    let el = frame.id(SharedString::from(retry_key.clone())).cursor_pointer();
+                    let el = frame.id(retry_key.clone()).cursor_pointer();
                     u.bind(el, &retry_key, radius::MD, move |this, _, cx| {
                         this.retry_bench_image(&bid, &iid, None, cx)
                     })
-                    .into_any_element()
+                    .any()
                 } else {
                     let open_key = format!("eimg-open-{}", im.image.id);
                     let (bid, eid, iid) = (b.id.clone(), e.id.clone(), im.image.id.clone());
                     let el = frame
-                        .id(SharedString::from(open_key.clone()))
+                        .id(open_key.clone())
                         .cursor_pointer()
                         .hover(|s| s.border_color(if is_selected { t.accent_line } else { t.line_strong }))
                         .active(|s| s.border_color(t.accent_line));
@@ -193,9 +188,8 @@ impl FoloApp {
                             let fh = this.fh("eimg-prev", cx);
                             w.focus(&fh);
                         }
-                        cx.notify();
                     })
-                    .into_any_element()
+                    .any()
                 };
                 let tip_text = if failed {
                     format!("{} · {} · Retry", im.image.file, crate::screens::TILE_UNAVAILABLE)
@@ -212,12 +206,12 @@ impl FoloApp {
                     reveal_tile.as_deref() == Some(im.image.id.as_str()),
                     page_scroll.clone(),
                 )
-                .id(SharedString::from(format!("eimg-{}", im.image.id)))
-                .tooltip(tip0(tip_text))
+                .id(format!("eimg-{}", im.image.id))
+                .tip(tip_text)
                 .child(frame)
                 .child_some(retry_stop, |fh| div().track_focus(&fh))
                 .child(tile_error_badges(&t, stats))
-                .into_any_element()
+                .any()
             })
             .collect();
 
@@ -232,14 +226,13 @@ impl FoloApp {
         let (bid, eid) = (b.id.clone(), e.id.clone());
         let mut u = self.kit(w, cx);
         let empty_filter = tiles.is_empty().then(|| {
-            let clear = u.plain("entry-img-clear-filter", "Show all images", |this, _, cx| {
-                (this.bench.entry_image_filter, this.bench.entry_grid_min_h) = (EntryImageFilter::All, None);
-                cx.notify();
+            let clear = u.plain("entry-img-clear-filter", "Show all images", |this, _, _| {
+                (this.bench.entry_image_filter, this.bench.entry_grid_min_h) = (EntryImageFilter::All, None)
             });
-            hwrap(12.).p(px(16.)).justify_between().pair(
-                sm(t.text_tertiary, "No loaded images match this error filter.").whitespace_normal(),
-                clear,
-            )
+            hwrap(12.)
+                .pad(16.)
+                .justify_between()
+                .pair(sm(t.text_tertiary, "No loaded images match this error filter.").wrap(), clear)
         });
         let shown_summary = match (active_filter, order.is_client_subsort(), more) {
             (EntryImageFilter::All, true, true) => format!(
@@ -283,7 +276,7 @@ impl FoloApp {
                     ),
                 )
                 .grow_from(220.)
-                .whitespace_normal(),
+                .wrap(),
             )
             .child_some(more_error, |err| sm(t.danger_text, err.message))
             .children(more_btn);
@@ -299,23 +292,11 @@ impl FoloApp {
             )
             .children(inspector)
             .children(empty_filter)
-            .child_if(!tiles.is_empty(), || wrap_gap(12.).p(px(16.)).children(tiles));
-        panel(&t)
-            .child(header)
-            .children(retry_anchor)
-            .child(filter_bar)
-            .child(results_body)
-            .child(footer)
-            .into_any_element()
+            .child_if(!tiles.is_empty(), || wrap_gap(12.).pad(16.).children(tiles));
+        panel(&t).child(header).children(retry_anchor).trio(filter_bar, results_body, footer).any()
     }
 
-    fn set_entry_image_filter(
-        &mut self,
-        bid: &str,
-        eid: &str,
-        filter: EntryImageFilter,
-        cx: &mut Context<Self>,
-    ) {
+    fn set_entry_image_filter(&mut self, bid: &str, eid: &str, filter: EntryImageFilter, cx: &mut Cx<'_>) {
         if filter == EntryImageFilter::All {
             self.bench.entry_grid_min_h = None;
         } else if self.bench.entry_image_filter != filter {
@@ -347,8 +328,8 @@ impl FoloApp {
         entry_id: &str,
         counts: FilterCounts,
         w: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let (active, show_truth, show_preds) = (
             self.bench.entry_image_filter,
             !self.bench.entry_inspect_hide_truth,
@@ -394,15 +375,15 @@ impl FoloApp {
             .rule_b(t)
             .justify_between()
             .pair(chips_row, hstack(6.).pair(gt_toggle, pred_toggle))
-            .into_any_element()
+            .any()
     }
 }
 
 /// Compact per-tile TP / FP / FN badge strip computed directly from each image's error stats.
-fn tile_error_badges(t: &Theme, st: &ImageErrorStats) -> AnyElement {
+fn tile_error_badges(t: &Theme, st: &ImageErrorStats) -> El {
     crate::screens::kit::eval_error_badges(t, st.tp, st.fp, st.fn_count)
         .child_if(!st.has_errors() && st.tp == 0, || badge(t, "Clean", Tone::Neutral))
-        .into_any_element()
+        .any()
 }
 
 #[cfg(test)]

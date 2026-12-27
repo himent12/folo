@@ -4,19 +4,11 @@
 use crate::screens::kit::prelude::*;
 
 use super::list::names_summary;
-use super::{ClickBgExt, row};
+use super::row;
 use crate::api::{Dataset, SplitsExt};
-use crate::app::FoloApp;
-use crate::theme::{Theme, theme, ty};
-use crate::ui::*;
 
 impl FoloApp {
-    pub(super) fn dataset_strip_stats(
-        &self,
-        ds: &Dataset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn dataset_strip_stats(&self, ds: &Dataset, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let (step, pad) = (ty::X2XL, 12.);
         let stat =
@@ -35,8 +27,10 @@ impl FoloApp {
             .rounded_full()
             .overflow_hidden()
             .gap(px(2.))
-            .child(div().h_full().w(folo_ui::relative(ds.splits.train as f32 / total)).bg(split_c[0]))
-            .child(div().h_full().w(folo_ui::relative(ds.splits.val as f32 / total)).bg(split_c[1]))
+            .pair(
+                div().h_full().w(folo_ui::relative(ds.splits.train as f32 / total)).bg(split_c[0]),
+                div().h_full().w(folo_ui::relative(ds.splits.val as f32 / total)).bg(split_c[1]),
+            )
             .child_if(ds.splits.test > 0, || div().h_full().flex_1().bg(split_c[2]));
         let legend = row(10.).children(
             [
@@ -106,7 +100,7 @@ impl FoloApp {
                 this.focus_images_tab(target, w, cx);
             })
         } else {
-            empty_el.into_any_element()
+            empty_el.any()
         };
 
         let broken_body = if broken > 0 {
@@ -132,7 +126,7 @@ impl FoloApp {
             )
         };
         let broken_el = action_tile("ds-broken-tile", broken > 0, false, broken_body)
-            .when(broken > 0, |d| d.tooltip(tip0(broken_tip())));
+            .when(broken > 0, |d| d.tip(broken_tip()));
         let broken_tile = if broken > 0 {
             let (cmd, how) = check_command(&ds.path);
             self.kit(window, cx).bind_any(broken_el, "ds-broken-tile", 0., move |this, _, cx| {
@@ -145,37 +139,37 @@ impl FoloApp {
                 );
             })
         } else {
-            broken_el.into_any_element()
+            broken_el.any()
         };
 
         panel(&t)
             .flex()
-            .child(div().flex_none().w(px(img_w)).pad_xy(tile_px, pad).child(stat(
-                "Images",
-                int(ds.splits.total()),
-                Some(vstack(6.).pair(detail_line(split_bar), legend)),
-            )))
-            .child(vline(&t))
-            .child(tile(stat(
-                "Boxes",
-                int(boxes),
-                Some(kpi_note(&t).child(format!("{:.1} per image", boxes as f32 / total))),
-            )))
-            .child(vline(&t))
-            .child(
+            .trio(
+                div().flex_none().w(px(img_w)).pad_xy(tile_px, pad).child(stat(
+                    "Images",
+                    int(ds.splits.total()),
+                    Some(vstack(6.).pair(detail_line(split_bar), legend)),
+                )),
+                vline(&t),
+                tile(stat(
+                    "Boxes",
+                    int(boxes),
+                    Some(kpi_note(&t).child(format!("{:.1} per image", boxes as f32 / total))),
+                )),
+            )
+            .trio(
+                vline(&t),
                 tile(stat(
                     "Classes",
                     ds.classes.len().to_string(),
                     Some(kpi_note(&t).min_w_0().w_full().ellipsis().child(names_summary(&ds.classes, 24))),
                 ))
                 .id("ds-classes-tile")
-                .when(!ds.classes.is_empty(), |d| d.tooltip(tip0(ds.classes.join(", ")))),
+                .when(!ds.classes.is_empty(), |d| d.tip(ds.classes.join(", "))),
+                vline(&t),
             )
-            .child(vline(&t))
-            .child(empty_tile)
-            .child(vline(&t))
-            .child(broken_tile)
-            .into_any_element()
+            .trio(empty_tile, vline(&t), broken_tile)
+            .any()
     }
 }
 
@@ -210,11 +204,10 @@ fn severity_detail(t: &Theme, c: &crate::api::IssueCounts) -> Div {
 }
 
 fn copy_cmd(t: &Theme, label: &'static str) -> Div {
-    hstack(4.).min_w_0().child(sm(t.text_secondary, label).min_w_0().ellipsis()).child(unshrunk(icon(
-        "icons/copy.svg",
-        12.,
-        t.text_secondary,
-    )))
+    hstack(4.).min_w_0().pair(
+        sm(t.text_secondary, label).min_w_0().ellipsis(),
+        unshrunk(icon("icons/copy.svg", 12., t.text_secondary)),
+    )
 }
 
 #[cfg(test)]

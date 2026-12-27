@@ -2,14 +2,12 @@
 
 use crate::screens::kit::prelude::*;
 
-use super::{field, form_body, form_row, panel_sub, with_form_error};
-use crate::app::{FoloApp, SYNTH_CLASSES};
+use super::{field, form_body, form_row, with_form_error};
+use crate::app::SYNTH_CLASSES;
 use crate::bench::{
     BENCH_GEN_IMGSZ, BENCH_SPLITS, BenchForm, BenchSourceKind, SourceChoice, SourceId, SourcePick,
     validate_generated_bench,
 };
-use crate::theme::Theme;
-use crate::ui::*;
 
 impl FoloApp {
     /// A picker of image sources: the datasets (their split counts beside them), then labeling jobs.
@@ -19,9 +17,9 @@ impl FoloApp {
         sources: &[SourcePick],
         choice: SourceChoice,
         w: &Window,
-        cx: &mut Context<Self>,
-        pick: impl Fn(&mut Self, SourceId, &mut Context<Self>) + 'static,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+        pick: impl Fn(&mut Self, SourceId, &mut Cx<'_>) + 'static,
+    ) -> El {
         let label: SharedString = match choice {
             SourceChoice::At(i) => sources[i].name().to_string().into(),
             SourceChoice::Missing => "No datasets or labeling jobs".into(),
@@ -56,10 +54,10 @@ impl FoloApp {
         )
     }
 
-    pub(super) fn new_bench_form(&mut self, t: &Theme, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn new_bench_form(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = *t;
         let (generated_on, sources) = (self.bench_generated_on(), self.bench_sources());
-        let Some(f) = self.bench.new_bench.as_ref() else { return div().into_any_element() };
+        let Some(f) = self.bench.new_bench.as_ref() else { return div().any() };
         let (source_kind, split, gen_imgsz, gen_vary_aspect, submitting, error) =
             (f.source_kind, f.split, f.gen_imgsz, f.gen_vary_aspect, f.submitting, f.error.clone());
         let choice = self.source_choice(&sources, f.source.as_ref());
@@ -135,7 +133,7 @@ impl FoloApp {
                     .child_some(kind_ctl, |k| field(&t, "Source", k))
                     .child(field(&t, "Images from", div().w(px(240.)).child(src_select)))
                     .child_some(split_ctl, |s| field(&t, "Split", s))
-                    .into_any_element();
+                    .any();
                 (row, note, why_off)
             } else {
                 let imgsz_i = gen_imgsz.min(BENCH_GEN_IMGSZ.len() - 1);
@@ -211,30 +209,21 @@ impl FoloApp {
                     vstack(4.).pair(caption(&t, l), ctl).child_some(err, |m| xs(t.danger_text, m))
                 };
                 let rows = vstack(12.)
-                    .child(
+                    .pair(
                         form_row()
                             .child(field(&t, "Name", name))
                             .child_some(kind_ctl, |k| field(&t, "Source", k))
                             .pair(
-                                ferr(
-                                    "Images",
-                                    images_ctl.into_any_element(),
-                                    errs.images.map(str::to_string),
-                                ),
-                                ferr("Seed", seed_ctl.into_any_element(), errs.seed.map(str::to_string)),
+                                ferr("Images", images_ctl.any(), errs.images.map(str::to_string)),
+                                ferr("Seed", seed_ctl.any(), errs.seed.map(str::to_string)),
                             ),
+                        form_row().trio(
+                            field(&t, "Image size", size_ctl),
+                            field(&t, "Aspect ratio", vary_ctl),
+                            ferr("Classes (comma-separated, 1–8)", preset_row.any(), errs.classes),
+                        ),
                     )
-                    .child(
-                        form_row()
-                            .child(field(&t, "Image size", size_ctl))
-                            .child(field(&t, "Aspect ratio", vary_ctl))
-                            .child(ferr(
-                                "Classes (comma-separated, 1–8)",
-                                preset_row.into_any_element(),
-                                errs.classes,
-                            )),
-                    )
-                    .into_any_element();
+                    .any();
                 (rows, note, why_off)
             };
 
@@ -251,7 +240,7 @@ impl FoloApp {
         let body = form_body().pair(source_fields, sm(t.text_secondary, note));
         panel_sub(&t, "New benchmark", "Default plan: twelve conditions at three severities")
             .child(with_form_error(body, &t, error, false).child(div().flex_gap(8.).pair(create, cancel)))
-            .into_any_element()
+            .any()
     }
 }
 

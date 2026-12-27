@@ -894,47 +894,32 @@ impl MockBackend {
         f.ds.splits = Splits { train: train as u64, val: val as u64, test: 0 };
         self
     }
-    pub fn with_background_first(mut self, id: &str, n: usize) -> Self {
-        self.dataset_mut(id).images.iter_mut().take(n).for_each(|im| im.boxes.clear());
-        self
-    }
-    pub fn with_no_training_images(mut self, id: &str) -> Self {
-        self.dataset_mut(id).ds.splits.train = 0;
-        self
-    }
-    pub fn fail_metrics_once(&self) {
-        self.faults.fail_metrics.store(true, Ordering::SeqCst);
-    }
-    pub fn fail_events_once(&self) {
-        self.faults.fail_events.store(true, Ordering::SeqCst);
-    }
-    pub fn fail_instances_once(&self) {
-        self.faults.fail_instances.store(true, Ordering::SeqCst);
-    }
-    pub fn fail_images_once_from(&self, offset: u32) {
-        self.fail_images_from_with(offset, unreachable_err(), true);
-    }
-    pub fn fail_images_from_with(&self, offset: u32, error: ApiError, once: bool) {
-        *self.faults.fail_images_from.lock().unwrap() = Some((offset, error, once));
-    }
-    pub fn clear_fail_images(&self) {
-        *self.faults.fail_images_from.lock().unwrap() = None;
-    }
-    pub fn image_lists(&self) -> Vec<(String, ImageQuery)> {
-        self.faults.image_lists.lock().unwrap().clone()
-    }
-    pub fn system_calls(&self) -> usize {
-        self.faults.system_calls.load(Ordering::SeqCst)
-    }
-    pub fn fail_pixels(&self, on: bool) {
-        self.faults.fail_pixels.store(on, Ordering::SeqCst);
-    }
-    pub fn break_dataset(&self, id: &str, code: &str, message: &str) {
-        self.faults.broken.lock().unwrap().insert(id.into(), (code.into(), message.into()));
-    }
-    pub fn mend_dataset(&self, id: &str) {
-        self.faults.broken.lock().unwrap().remove(id);
-    }
+    #[rustfmt::skip]
+    pub fn with_background_first(mut self, id: &str, n: usize) -> Self { self.dataset_mut(id).images.iter_mut().take(n).for_each(|im| im.boxes.clear()); self }
+    #[rustfmt::skip]
+    pub fn with_no_training_images(mut self, id: &str) -> Self { self.dataset_mut(id).ds.splits.train = 0; self }
+    #[rustfmt::skip]
+    pub fn fail_metrics_once(&self) { self.faults.fail_metrics.store(true, Ordering::SeqCst); }
+    #[rustfmt::skip]
+    pub fn fail_events_once(&self) { self.faults.fail_events.store(true, Ordering::SeqCst); }
+    #[rustfmt::skip]
+    pub fn fail_instances_once(&self) { self.faults.fail_instances.store(true, Ordering::SeqCst); }
+    #[rustfmt::skip]
+    pub fn fail_images_once_from(&self, offset: u32) { self.fail_images_from_with(offset, unreachable_err(), true); }
+    #[rustfmt::skip]
+    pub fn fail_images_from_with(&self, offset: u32, error: ApiError, once: bool) { *self.faults.fail_images_from.lock().unwrap() = Some((offset, error, once)); }
+    #[rustfmt::skip]
+    pub fn clear_fail_images(&self) { *self.faults.fail_images_from.lock().unwrap() = None; }
+    #[rustfmt::skip]
+    pub fn image_lists(&self) -> Vec<(String, ImageQuery)> { self.faults.image_lists.lock().unwrap().clone() }
+    #[rustfmt::skip]
+    pub fn system_calls(&self) -> usize { self.faults.system_calls.load(Ordering::SeqCst) }
+    #[rustfmt::skip]
+    pub fn fail_pixels(&self, on: bool) { self.faults.fail_pixels.store(on, Ordering::SeqCst); }
+    #[rustfmt::skip]
+    pub fn break_dataset(&self, id: &str, code: &str, message: &str) { self.faults.broken.lock().unwrap().insert(id.into(), (code.into(), message.into())); }
+    #[rustfmt::skip]
+    pub fn mend_dataset(&self, id: &str) { self.faults.broken.lock().unwrap().remove(id); }
     pub fn set_dataset_revision(&self, id: &str, rev: Option<&str>) {
         let mut map = self.faults.revisions.lock().unwrap();
         if let Some(r) = rev {
@@ -943,7 +928,6 @@ impl MockBackend {
             map.remove(id);
         }
     }
-    pub fn restore(&self, id: &str) {
-        self.faults.removed.lock().unwrap().remove(id);
-    }
+    #[rustfmt::skip]
+    pub fn restore(&self, id: &str) { self.faults.removed.lock().unwrap().remove(id); }
 }

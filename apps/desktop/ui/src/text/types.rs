@@ -213,7 +213,7 @@ impl FontKeyRef<'_> {
     }
 }
 
-impl_borrowed_key!(
+crate::impl_borrowed_key!(
     pub(crate) trait AsFontKeyRef,
     as_font_key_ref,
     Font,
@@ -355,6 +355,13 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any).
     pub strikethrough: Option<StrikethroughStyle>,
+}
+
+impl TextRun {
+    /// Plain undecorated run with the given byte length, font, and color.
+    pub fn plain(len: usize, font: Font, color: Hsla) -> Self {
+        Self { len, font, color, background_color: None, underline: None, strikethrough: None }
+    }
 }
 
 /// An identifier for a specific glyph, as returned by `PlatformTextSystem::layout_line`.

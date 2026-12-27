@@ -4,23 +4,14 @@
 use crate::screens::kit::prelude::*;
 
 use crate::api::*;
-use crate::app::FoloApp;
 use crate::charts::sparkline;
-use crate::screens::overview::kit::*;
 use crate::screens::th;
-use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
-use crate::ui::*;
 
 use super::{base_kind_tone, run_status_tone};
 
 impl FoloApp {
-    pub(super) fn rl_runs_tab(
-        &mut self,
-        t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn rl_runs_tab(&mut self, t: &Theme, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let list_panel = match &self.rl.runs {
             Load::Idle | Load::Loading => {
                 titled_loading_panel(t, panel_header(t, "RL Training Runs"), "rl-runs-load", 3)
@@ -37,12 +28,16 @@ impl FoloApp {
                 let runs = runs.clone();
                 let selected_id = self.rl.active_run().map(|r| r.id.clone());
                 let head = dense_table_row(t, space::S_3)
-                    .child(flex_cell(th(t, "Run")))
-                    .child(fixed_cell(96., th(t, "Status")))
-                    .child(fixed_cell(132., th(t, "Phase")))
-                    .child(right_cell(76., th(t, "Iters")))
-                    .child(right_cell(84., th(t, "Return")))
-                    .child(right_cell(140., th(t, "Actions")));
+                    .trio(
+                        flex_cell(th(t, "Run")),
+                        fixed_cell(96., th(t, "Status")),
+                        fixed_cell(132., th(t, "Phase")),
+                    )
+                    .trio(
+                        right_cell(76., th(t, "Iters")),
+                        right_cell(84., th(t, "Return")),
+                        right_cell(140., th(t, "Actions")),
+                    );
 
                 let rows: Vec<AnyElement> = runs
                     .into_iter()
@@ -59,30 +54,32 @@ impl FoloApp {
                         };
                         let key = format!("rl-run-row-{}", run.id);
                         let row = selectable_row(t, space::S_3, key.clone(), sel)
-                            .child(
-                                hstack(space::S_2)
-                                    .grow()
-                                    .child(text(ty::BASE, t.text_primary).med().ellipsis().child(run.name))
-                                    .child(badge(
+                            .trio(
+                                hstack(space::S_2).grow().trio(
+                                    text(ty::BASE, t.text_primary).med().ellipsis().child(run.name),
+                                    badge(
                                         t,
                                         run.base_model_kind.label(),
                                         base_kind_tone(run.base_model_kind),
-                                    ))
-                                    .child(xs(t.text_tertiary, format!("{} envs", run.env_ids.len()))),
+                                    ),
+                                    xs(t.text_tertiary, format!("{} envs", run.env_ids.len())),
+                                ),
+                                fixed_cell(96., badge(t, run.status.label(), run_status_tone(run.status))),
+                                fixed_cell(132., sm(t.text_secondary, run.phase.label()).ellipsis()),
                             )
-                            .child(fixed_cell(96., badge(t, run.status.label(), run_status_tone(run.status))))
-                            .child(fixed_cell(132., sm(t.text_secondary, run.phase.label()).ellipsis()))
-                            .child(tnum_cell(
-                                76.,
-                                t.text_secondary,
-                                format!("{}/{}", run.iteration, run.total_iterations),
-                            ))
-                            .child(tnum_cell(
-                                84.,
-                                t.text_primary,
-                                run.mean_return.map_or_else(|| "–".into(), |v| format!("{v:.2}")),
-                            ))
-                            .child(right_cell(140., act_btn));
+                            .trio(
+                                tnum_cell(
+                                    76.,
+                                    t.text_secondary,
+                                    format!("{}/{}", run.iteration, run.total_iterations),
+                                ),
+                                tnum_cell(
+                                    84.,
+                                    t.text_primary,
+                                    run.mean_return.map_or_else(|| "–".into(), |v| format!("{v:.2}")),
+                                ),
+                                right_cell(140., act_btn),
+                            );
                         ui.bind_any(row, &key, radius::MD, move |this, _, cx| {
                             this.rl_select_run(sel_id.clone(), cx);
                         })
@@ -115,33 +112,41 @@ impl FoloApp {
                             .h(px(tsize::ROW_DENSE))
                             .px(px(space::S_3))
                             .rule_b(t)
-                            .child(fixed_cell(60., sm_tnum(t.text_primary, format!("#{}", it.iteration))))
-                            .child(tnum_cell(88., t.text_primary, format!("{:.2}", it.mean_return)))
-                            .child(tnum_cell(88., t.text_secondary, format!("{:.3}", it.actor_loss)))
-                            .child(tnum_cell(88., t.text_secondary, format!("{:.3}", it.critic_loss)))
-                            .child(tnum_cell(80., t.text_secondary, format!("{:.3}", it.entropy)))
-                            .child(tnum_cell(76., t.text_tertiary, format!("{:.1}s", it.elapsed_s)))
+                            .trio(
+                                fixed_cell(60., sm_tnum(t.text_primary, format!("#{}", it.iteration))),
+                                tnum_cell(88., t.text_primary, format!("{:.2}", it.mean_return)),
+                                tnum_cell(88., t.text_secondary, format!("{:.3}", it.actor_loss)),
+                            )
+                            .trio(
+                                tnum_cell(88., t.text_secondary, format!("{:.3}", it.critic_loss)),
+                                tnum_cell(80., t.text_secondary, format!("{:.3}", it.entropy)),
+                                tnum_cell(76., t.text_tertiary, format!("{:.1}s", it.elapsed_s)),
+                            )
                     })
                     .collect();
                 panel_col(t)
-                    .child(panel_header(t, "Iteration Metrics").child(spark))
-                    .child(
+                    .pair(
+                        panel_header(t, "Iteration Metrics").child(spark),
                         hstack(space::S_3)
                             .h(px(tsize::ROW_DENSE))
                             .px(px(space::S_3))
                             .rule_b(t)
-                            .child(fixed_cell(60., th(t, "Iter")))
-                            .child(right_cell(88., th(t, "Return")))
-                            .child(right_cell(88., th(t, "Actor loss")))
-                            .child(right_cell(88., th(t, "Critic loss")))
-                            .child(right_cell(80., th(t, "Entropy")))
-                            .child(right_cell(76., th(t, "Elapsed"))),
+                            .trio(
+                                fixed_cell(60., th(t, "Iter")),
+                                right_cell(88., th(t, "Return")),
+                                right_cell(88., th(t, "Actor loss")),
+                            )
+                            .trio(
+                                right_cell(88., th(t, "Critic loss")),
+                                right_cell(80., th(t, "Entropy")),
+                                right_cell(76., th(t, "Elapsed")),
+                            ),
                     )
                     .children(rows)
             });
-            vstack(space::S_3).child(live).children(history).into_any_element()
+            vstack(space::S_3).child(live).children(history).any()
         });
 
-        vstack(space::S_4).child(list_panel).children(detail).into_any_element()
+        vstack(space::S_4).child(list_panel).children(detail).any()
     }
 }

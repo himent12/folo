@@ -12,7 +12,6 @@ use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::screens::kit::cli_code_box;
 use crate::theme::{Theme, theme};
-use crate::ui::*;
 
 pub use command::{
     CliExportFormat, MODEL_CLI_CONF, MODEL_CLI_IOU, ModelCliMode, ModelCliState, PredictInt8Target,
@@ -34,23 +33,13 @@ fn cli_chips(
 ) -> Vec<Stateful<Div>> {
     specs
         .into_iter()
-        .map(|(k, lbl, on, tip_txt, f)| {
-            u.chip_tip(k, lbl, on, tip_txt, move |t, _, cx| {
-                f(&mut t.model_cli);
-                cx.notify();
-            })
-        })
+        .map(|(k, lbl, on, tip_txt, f)| u.chip_tip(k, lbl, on, tip_txt, move |t, _, _| f(&mut t.model_cli)))
         .collect()
 }
 
 impl FoloApp {
     /// Interactive Export & Inference CLI Command Builder panel on the Model Detail screen.
-    pub(super) fn export_cli_panel(
-        &mut self,
-        m: &Model,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn export_cli_panel(&mut self, m: &Model, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let run_ds_path = m
             .run_id
@@ -139,7 +128,7 @@ impl FoloApp {
                     u.dis("model-cli-server-export", "Export ONNX now", Btn::Secondary, ic, reason)
                 }
             }
-            .into_any_element()
+            .any()
         });
         let c = &self.model_cli;
         let header_badge = match c.mode {
@@ -165,7 +154,7 @@ impl FoloApp {
         panel_col(&t)
             .child(panel_header(&t, "Export & CLI").child(row(8.).children(header_badge).child(mode_seg)))
             .child(
-                col(12.).p(px(16.)).child(controls).child(cli_code_box(&t, built.command, 12., 10.)).child(
+                col(12.).pad(16.).child(controls).child(cli_code_box(&t, built.command, 12., 10.)).child(
                     wrap_between(12.)
                         .child(
                             col(2.)
@@ -188,7 +177,7 @@ impl FoloApp {
                         ),
                 ),
             )
-            .into_any_element()
+            .any()
     }
 
     fn export_cli_quant_opts(
@@ -197,10 +186,10 @@ impl FoloApp {
         prefix: &'static str,
         gap: f32,
         mark_target: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
     ) -> Div {
-        let mut u = self.kit(window, cx);
+        let mut u = self.kit(w, cx);
         macro_rules! qseg {
             ($sfx:literal, $ty:ty, $field:ident) => {
                 u.enum_seg(
@@ -227,14 +216,8 @@ impl FoloApp {
             .children(macs_ctl)
     }
 
-    fn export_cli_export_controls(
-        &self,
-        t: &Theme,
-        m: &Model,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let fmt_seg = self.kit(window, cx).enum_seg(
+    fn export_cli_export_controls(&self, t: &Theme, m: &Model, w: &Window, cx: &mut Cx<'_>) -> El {
+        let fmt_seg = self.kit(w, cx).enum_seg(
             "model-cli-fmt",
             &CliExportFormat::ALL,
             &CliExportFormat::LABELS,
@@ -243,7 +226,7 @@ impl FoloApp {
         );
         let extra: Option<AnyElement> = match self.model_cli.export_format {
             CliExportFormat::Onnx => {
-                let mut u = self.kit(window, cx);
+                let mut u = self.kit(w, cx);
                 let c = &self.model_cli;
                 let base: [ChipSpec; 4] = [
                     (
@@ -282,17 +265,14 @@ impl FoloApp {
                     "Export this o2o model's one-to-many branch instead (--head o2m)",
                     (|s: &mut ModelCliState| s.onnx_head_o2m = !s.onnx_head_o2m) as fn(&mut ModelCliState),
                 ));
-                Some(wrap_row(6.).children(cli_chips(&mut u, base.into_iter().chain(o2m))).into_any_element())
+                Some(wrap_row(6.).children(cli_chips(&mut u, base.into_iter().chain(o2m))).any())
             }
             CliExportFormat::Int8Quantize => {
-                Some(self.export_cli_quant_opts(t, "model-cli", 12., true, window, cx).into_any_element())
+                Some(self.export_cli_quant_opts(t, "model-cli", 12., true, w, cx).any())
             }
             _ => None,
         };
-        wrap_between(10.)
-            .child(row(8.).pair(muted(t, "Format").med(), fmt_seg))
-            .children(extra)
-            .into_any_element()
+        wrap_between(10.).child(row(8.).pair(muted(t, "Format").med(), fmt_seg)).children(extra).any()
     }
 
     fn export_cli_precision_controls(
@@ -301,10 +281,10 @@ impl FoloApp {
         m: &Model,
         prec_key: &'static str,
         int8_prefix: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
     ) -> Div {
-        let prec_seg = self.kit(window, cx).enum_seg(
+        let prec_seg = self.kit(w, cx).enum_seg(
             prec_key,
             &PredictPrecision::ALL,
             &PredictPrecision::LABELS,
@@ -313,7 +293,7 @@ impl FoloApp {
         );
         let int8_ctl = (self.model_cli.predict_precision == PredictPrecision::Int8).then(|| {
             let effective_target = effective_predict_int8_target(m, &self.model_cli);
-            let t_seg = self.kit(window, cx).enum_seg(
+            let t_seg = self.kit(w, cx).enum_seg(
                 &format!("{int8_prefix}-int8-target"),
                 &PredictInt8Target::ALL,
                 &PredictInt8Target::LABELS,
@@ -321,63 +301,38 @@ impl FoloApp {
                 |this, v| this.model_cli.predict_int8_target = Some(v),
             );
             let quant_opts = (effective_target == PredictInt8Target::QuantizedOutput)
-                .then(|| self.export_cli_quant_opts(t, int8_prefix, 10., false, window, cx));
+                .then(|| self.export_cli_quant_opts(t, int8_prefix, 10., false, w, cx));
             wrap_row(10.).child(labeled(t, "Checkpoint", t_seg)).children(quant_opts)
         });
         wrap_row(12.).child(labeled(t, "Precision", prec_seg)).children(int8_ctl)
     }
 
-    fn export_cli_split_seg(
-        &self,
-        key: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        self.kit(window, cx).enum_seg(key, &SPLITS, &SPLIT_LABELS, self.model_cli.val_split, |this, v| {
+    fn export_cli_split_seg(&self, key: &'static str, w: &Window, cx: &mut Cx<'_>) -> S {
+        self.kit(w, cx).enum_seg(key, &SPLITS, &SPLIT_LABELS, self.model_cli.val_split, |this, v| {
             this.model_cli.val_split = v
         })
     }
 
-    fn export_cli_validate_controls(
-        &self,
-        t: &Theme,
-        m: &Model,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let split_seg = self.export_cli_split_seg("model-cli-val-split", window, cx);
-        let save_thresholds = self.kit(window, cx).chip_tip(
+    fn export_cli_validate_controls(&self, t: &Theme, m: &Model, w: &Window, cx: &mut Cx<'_>) -> El {
+        let split_seg = self.export_cli_split_seg("model-cli-val-split", w, cx);
+        let save_thresholds = self.kit(w, cx).chip_tip(
             "model-cli-save-thresholds",
             "Save thresholds (--save-thresholds)",
             self.model_cli.val_save_thresholds,
             "Write calibrated per-class optimal F1 thresholds JSON for `folo predict --thresholds` and Playground",
-            |this, _, cx| {
-                this.model_cli.val_save_thresholds = !this.model_cli.val_save_thresholds;
-                cx.notify();
-            },
+            |this, _, _| this.model_cli.val_save_thresholds = !this.model_cli.val_save_thresholds,
         );
         wrap_between(10.)
-            .child(wrap_row(10.).pair(labeled(t, "Split", split_seg), save_thresholds))
-            .child(self.export_cli_precision_controls(
-                t,
-                m,
-                "model-cli-val-prec",
-                "model-cli-val",
-                window,
-                cx,
-            ))
-            .into_any_element()
+            .pair(
+                wrap_row(10.).pair(labeled(t, "Split", split_seg), save_thresholds),
+                self.export_cli_precision_controls(t, m, "model-cli-val-prec", "model-cli-val", w, cx),
+            )
+            .any()
     }
 
-    fn export_cli_predict_controls(
-        &self,
-        t: &Theme,
-        m: &Model,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn export_cli_predict_controls(&self, t: &Theme, m: &Model, w: &Window, cx: &mut Cx<'_>) -> El {
         let chips = {
-            let mut u = self.kit(window, cx);
+            let mut u = self.kit(w, cx);
             let c = &self.model_cli;
             let specs: [ChipSpec; 4] = [
                 (
@@ -421,33 +376,30 @@ impl FoloApp {
             ];
             cli_chips(&mut u, specs)
         };
-        let prec_ctl =
-            self.export_cli_precision_controls(t, m, "model-cli-prec", "model-cli-predict", window, cx);
+        let prec_ctl = self.export_cli_precision_controls(t, m, "model-cli-prec", "model-cli-predict", w, cx);
         let slider_row = |key, label, val, (lo, hi, step), cx: &mut Context<Self>| {
-            let s = self.slider(key, val, lo, hi, step, window, cx);
-            row(8.)
-                .child(muted(t, label))
-                .child(div().w(px(100.)).child(s))
-                .child(sm_tnum(t.text_primary, command::fmt_thresh(val)).w(px(30.)))
+            let s = self.slider(key, val, lo, hi, step, w, cx);
+            row(8.).trio(
+                muted(t, label),
+                div().w(px(100.)).child(s),
+                sm_tnum(t.text_primary, command::fmt_thresh(val)).w(px(30.)),
+            )
         };
         let conf_control: AnyElement = if self.model_cli.predict_use_thresholds {
-            let s_seg = self.export_cli_split_seg("model-cli-predict-thr-split", window, cx);
-            wrap_row(8.)
-                .child(muted(t, "Calibration split"))
-                .child(s_seg)
-                .child(muted(t, "(replaces --conf)"))
-                .into_any_element()
+            let s_seg = self.export_cli_split_seg("model-cli-predict-thr-split", w, cx);
+            wrap_row(8.).trio(muted(t, "Calibration split"), s_seg, muted(t, "(replaces --conf)")).any()
         } else {
-            slider_row("model-cli-conf", "Confidence", self.model_cli.predict_conf, MODEL_CLI_CONF, cx)
-                .into_any_element()
+            slider_row("model-cli-conf", "Confidence", self.model_cli.predict_conf, MODEL_CLI_CONF, cx).any()
         };
         let iou_control = predict_uses_iou(m, &self.model_cli).then(|| {
             let label = if m.head == Head::O2o && self.model_cli.predict_tta { "Merge IoU" } else { "IoU" };
             slider_row("model-cli-iou", label, self.model_cli.predict_iou, MODEL_CLI_IOU, cx)
         });
         col(10.)
-            .child(wrap_between(10.).pair(wrap_row(6.).children(chips), prec_ctl))
-            .child(wrap_row(20.).child(conf_control).children(iou_control))
-            .into_any_element()
+            .pair(
+                wrap_between(10.).pair(wrap_row(6.).children(chips), prec_ctl),
+                wrap_row(20.).child(conf_control).children(iou_control),
+            )
+            .any()
     }
 }

@@ -16,11 +16,7 @@ use folo_ui::{
 
 use super::{DeleteTarget, FoloApp, Inspector, NewRunForm, Palette, Route, ServerMode};
 use crate::api::mock::{Held, MockBackend};
-use crate::api::{
-    ApiError, BBox, Backend, BenchEntry, BenchEntryStatus, Dataset, ImageInfo, ImageSize, LabelImage,
-    LabelJob, Model, PredictResponse, Run, RunEvent, RunSamples, RunStatus, Sample, ScoredBox, SplitsExt,
-    Subscription, Timing,
-};
+use crate::api::*;
 use crate::input::TextInput;
 use crate::screens::playground::{BatchItemResult, BatchItemStatus, PlayBatchItem, PlayBatchSource};
 use crate::store::{ImgKey, ImgSlot, Load, RunData};

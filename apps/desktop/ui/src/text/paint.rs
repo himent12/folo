@@ -2,10 +2,7 @@
 //! Painting shaped lines through `GlyphPainter`: baseline, alignment, wrap boundaries, decoration runs
 //! and per-run colours, matching GPUI's `paint_line` / `paint_line_background`.
 
-use crate::{
-    Bounds, DecorationRun, FontId, GlyphId, Half, Hsla, LineLayout, Pixels, Point, ShapedGlyph, Size,
-    StrikethroughStyle, TextAlign, TextSystem, UnderlineStyle, WrapBoundary, black, point, px, size,
-};
+use crate::*;
 use anyhow::Result;
 
 /// Where painted text goes: the window implements it (`text/` does not depend on `window/`).

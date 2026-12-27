@@ -4,7 +4,6 @@
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc::TryRecvError,
 };
 use std::time::Duration;
 
@@ -17,7 +16,7 @@ use crate::ui::*;
 #[cfg(test)]
 pub(crate) use super::datasets::{DatasetScrollAnchor, IMAGE_PAGE};
 use super::lists::List;
-use super::{FoloApp, Route};
+use super::{Cx, FoloApp, Route};
 
 #[derive(Debug, PartialEq, Eq)]
 struct StepVisibleSig {
@@ -83,7 +82,7 @@ impl FoloApp {
         }
     }
 
-    fn retry_list_reset(&mut self, list: List, cx: &mut Context<Self>) {
+    fn retry_list_reset(&mut self, list: List, cx: &mut Cx<'_>) {
         self.list_tickets.restart(list);
         match list {
             List::Models => self.store.probing_model_archs.clear(),
@@ -96,16 +95,16 @@ impl FoloApp {
     }
 
     /// Retries a failed model list from scratch.
-    pub fn retry_models(&mut self, cx: &mut Context<Self>) {
+    pub fn retry_models(&mut self, cx: &mut Cx<'_>) {
         self.retry_list_reset(List::Models, cx);
     }
 
     /// Retries a failed dataset list from scratch.
-    pub fn retry_datasets(&mut self, cx: &mut Context<Self>) {
+    pub fn retry_datasets(&mut self, cx: &mut Cx<'_>) {
         self.retry_list_reset(List::Datasets, cx);
     }
 
-    pub fn ensure_core(&mut self, cx: &mut Context<Self>) {
+    pub fn ensure_core(&mut self, cx: &mut Cx<'_>) {
         for list in [List::Runs, List::Datasets, List::Models] {
             if self.list_state(list).0 {
                 self.set_list_loading(list);
@@ -133,7 +132,7 @@ impl FoloApp {
     }
 
     /// Refreshes `/system` in place (at most one request in flight at a time).
-    pub(crate) fn refresh_system(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_system(&mut self, cx: &mut Cx<'_>) {
         if self.system_out {
             return;
         }
@@ -143,7 +142,7 @@ impl FoloApp {
         self.fetch_system(cx);
     }
 
-    fn fetch_system(&mut self, cx: &mut Context<Self>) {
+    fn fetch_system(&mut self, cx: &mut Cx<'_>) {
         self.system_out = true;
         self.system_seq += 1;
         let seq = self.system_seq;
@@ -205,7 +204,7 @@ impl FoloApp {
         );
     }
 
-    fn fetch_run_metrics(&mut self, id: &str, in_place: bool, cx: &mut Context<Self>) {
+    fn fetch_run_metrics(&mut self, id: &str, in_place: bool, cx: &mut Cx<'_>) {
         let spe = self.store.run(id).map_or(1, |r| r.steps_per_epoch);
         let ticket = self.history_ticket(id, "metrics");
         let (rid, key) = (id.to_string(), id.to_string());
@@ -240,7 +239,7 @@ impl FoloApp {
         );
     }
 
-    pub fn ensure_run_data(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn ensure_run_data(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.probe_run_arch(id, cx);
         if self.store.run_data.get(id).is_none_or(|l| l.needs_fetch()) {
             self.store.run_data.insert(id.to_string(), Load::Loading);
@@ -263,7 +262,7 @@ impl FoloApp {
         self.history_seq
     }
 
-    pub fn ensure_samples(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn ensure_samples(&mut self, id: &str, cx: &mut Cx<'_>) {
         let stale_failed = self.sample_epoch.is_none()
             && matches!(self.store.samples.get(id), Some(Load::Failed(_)))
             && self.store.samples_stale.remove(id);
@@ -313,7 +312,7 @@ impl FoloApp {
     }
 
     /// Retries a run's validation samples after a failed load or background refresh.
-    pub fn retry_samples(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn retry_samples(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.store.samples_refresh_error.remove(id);
         if self.sample_epoch.is_none() && matches!(self.store.samples.get(id), Some(Load::Ready(_))) {
             self.store.samples_stale.insert(id.to_string());
@@ -325,7 +324,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn ensure_logs(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn ensure_logs(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.store.logs.get(id).is_none_or(|l| l.needs_fetch()) {
             return;
         }
@@ -348,13 +347,13 @@ impl FoloApp {
     }
 
     /// Retries a run's logs after a failed load.
-    pub fn retry_logs(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn retry_logs(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.store.logs.remove(id);
         self.ensure_logs(id, cx);
         cx.notify();
     }
 
-    pub fn ensure_eval(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn ensure_eval(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.store.evals.get(id).is_none_or(|l| l.needs_fetch()) {
             return;
         }
@@ -372,7 +371,7 @@ impl FoloApp {
         );
     }
 
-    fn refresh_all_lists(&mut self, dedup: bool, cx: &mut Context<Self>) {
+    fn refresh_all_lists(&mut self, dedup: bool, cx: &mut Cx<'_>) {
         for list in [List::Datasets, List::Models, List::Runs] {
             let (_, ready, failed) = self.list_state(list);
             if failed {
@@ -385,17 +384,17 @@ impl FoloApp {
     }
 
     /// Reloads the dataset, model, and run lists in place (retrying failed lists in place).
-    pub fn refresh_lists(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_lists(&mut self, cx: &mut Cx<'_>) {
         self.refresh_all_lists(false, cx);
     }
 
     /// Periodic 5 s background poll of the lists, deduplicated against in-flight fetches.
-    pub(super) fn poll_lists(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn poll_lists(&mut self, cx: &mut Cx<'_>) {
         self.refresh_all_lists(true, cx);
     }
 
     /// Handles a terminal status on a run's stream: toasts, refreshes runs/models, reloads full history.
-    pub(super) fn run_ended(&mut self, id: &str, status: RunStatus, cx: &mut Context<Self>) {
+    pub(super) fn run_ended(&mut self, id: &str, status: RunStatus, cx: &mut Cx<'_>) {
         let name = self.store.run(id).map_or(id.to_string(), |r| r.name.clone());
         match status {
             RunStatus::Completed => {
@@ -424,26 +423,24 @@ impl FoloApp {
     }
 
     /// Reloads full metric history for `id` in place over the live thinned history.
-    pub(super) fn reload_run_history(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn reload_run_history(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.fetch_run_metrics(id, true, cx);
     }
 
     /// Reloads the run list in place and subscribes to any active runs.
-    pub fn refresh_runs(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_runs(&mut self, cx: &mut Cx<'_>) {
         self.fetch_list(List::Runs, cx);
     }
 
     // ---- Decoded image fetching, queue scheduling, and bounded per-image retry timers ----
 
-    /// Returns a decoded image if cached, or queues its background fetch.
-    pub fn image(
+    /// Returns a decoded image from the cache if ready, else queues `call` off the UI thread.
+    pub(crate) fn cached_image(
         &mut self,
-        dataset: &str,
-        image: &str,
-        kind: ImgKind,
-        cx: &mut Context<Self>,
+        key: ImgKey,
+        call: impl FnOnce(&dyn Backend) -> ApiResult<ImageData> + Send + 'static,
+        cx: &mut Cx<'_>,
     ) -> Option<Arc<folo_ui::RenderImage>> {
-        let key = ImgKey { dataset: dataset.to_string(), image: image.to_string(), kind };
         match self.store.images_px.get(&key) {
             Some(ImgSlot::Ready(img)) => return Some(img.clone()),
             Some(_) => {
@@ -452,13 +449,24 @@ impl FoloApp {
             }
             None => {}
         }
-        if self.hold_loading || !self.store.images_px.begin(&key) {
-            return None;
+        if !self.hold_loading && self.store.images_px.begin(&key) {
+            self.load_cached_image(key, call, cx);
         }
-        let thumb = (kind == ImgKind::Thumb).then_some(320);
-        let (ds, im) = (key.dataset.clone(), key.image.clone());
-        self.load_cached_image(key, move |api| api.image(&ds, &im, thumb), cx);
         None
+    }
+
+    /// Returns a decoded image if cached, or queues its background fetch.
+    pub fn image(
+        &mut self,
+        dataset: &str,
+        image: &str,
+        kind: ImgKind,
+        cx: &mut Cx<'_>,
+    ) -> Option<Arc<folo_ui::RenderImage>> {
+        let key = ImgKey { dataset: dataset.to_string(), image: image.to_string(), kind };
+        let (thumb, ds, im) =
+            ((kind == ImgKind::Thumb).then_some(320), key.dataset.clone(), key.image.clone());
+        self.cached_image(key, move |api| api.image(&ds, &im, thumb), cx)
     }
 
     /// True when `dataset`/`image` failed to load at `kind`.
@@ -468,7 +476,7 @@ impl FoloApp {
     }
 
     /// Retries both full and thumbnail sizes of a failed image.
-    pub fn retry_failed_image(&mut self, dataset: &str, image: &str, cx: &mut Context<Self>) {
+    pub fn retry_failed_image(&mut self, dataset: &str, image: &str, cx: &mut Cx<'_>) {
         for kind in [ImgKind::Full, ImgKind::Thumb] {
             let key = ImgKey { dataset: dataset.to_string(), image: image.to_string(), kind };
             self.store.images_px.retry(&key);
@@ -481,13 +489,13 @@ impl FoloApp {
         &mut self,
         key: ImgKey,
         call: impl FnOnce(&dyn Backend) -> ApiResult<ImageData> + Send + 'static,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         self.store.image_queue.push(key, Box::new(call));
         self.start_queued_images(cx);
     }
 
-    fn start_queued_images(&mut self, cx: &mut Context<Self>) {
+    fn start_queued_images(&mut self, cx: &mut Cx<'_>) {
         loop {
             let store = &mut self.store;
             let Some((key, call)) =
@@ -547,7 +555,7 @@ impl FoloApp {
         }
     }
 
-    fn retry_image(&mut self, key: ImgKey, wait: Duration, token: u64, cx: &mut Context<Self>) {
+    fn retry_image(&mut self, key: ImgKey, wait: Duration, token: u64, cx: &mut Cx<'_>) {
         let generation = self.backend_gen;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
@@ -565,7 +573,7 @@ impl FoloApp {
     // ---- Live run event subscriptions, stream draining, lost-stream recovery, and pump ----
 
     /// Subscribes to live events of every active run.
-    pub fn subscribe_active(&mut self, cx: &mut Context<Self>) {
+    pub fn subscribe_active(&mut self, cx: &mut Cx<'_>) {
         if self.frozen {
             return;
         }
@@ -583,7 +591,7 @@ impl FoloApp {
     }
 
     /// Opens a run's live event stream off the UI thread and reloads already-loaded history on arrival.
-    pub(crate) fn resubscribe(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(crate) fn resubscribe(&mut self, id: String, cx: &mut Cx<'_>) {
         if !self.subscribing.insert(id.clone()) {
             return;
         }
@@ -618,21 +626,19 @@ impl FoloApp {
     }
 
     /// Drains buffered run events into the store; returns `true` if visible UI state changed.
-    pub(crate) fn drain_streams(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn drain_streams(&mut self, cx: &mut Cx<'_>) -> bool {
         let (mut changed, mut ended, mut finished) = (false, Vec::new(), Vec::new());
         let ids: Vec<String> = self.subscriptions.keys().cloned().collect();
         for id in ids {
             let before = self.step_visible_sig(&id);
             let mut saw_step = false;
-            loop {
-                let ev = match self.subscriptions.get(&id).map(|rx| rx.try_recv()) {
-                    Some(Ok(ev)) => ev,
-                    Some(Err(TryRecvError::Empty)) | None => break,
-                    Some(Err(TryRecvError::Disconnected)) => {
-                        ended.push(id.clone());
-                        break;
-                    }
-                };
+            let mut batch = Vec::new();
+            let disconnected =
+                self.subscriptions.get(&id).is_some_and(|rx| drain_rx(rx, |ev| batch.push(ev)).1);
+            if disconnected {
+                ended.push(id.clone());
+            }
+            for ev in batch {
                 let is_step = matches!(&ev, RunEvent::Step(_));
                 if let RunEvent::Status(s) = &ev
                     && !s.status.is_active()
@@ -670,7 +676,7 @@ impl FoloApp {
         changed
     }
 
-    fn end_unseen(&mut self, id: &str, status: RunStatus, cx: &mut Context<Self>) {
+    fn end_unseen(&mut self, id: &str, status: RunStatus, cx: &mut Cx<'_>) {
         self.stream_lost.remove(id);
         self.run_ended(id, status, cx);
         if matches!(self.store.logs.get(id), Some(Load::Ready(_) | Load::Loading)) {
@@ -701,7 +707,7 @@ impl FoloApp {
     }
 
     /// Retries failed final-history fetches and settles lost streams whose runs have since ended.
-    pub(crate) fn settle_lost_streams(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn settle_lost_streams(&mut self, cx: &mut Cx<'_>) {
         for id in std::mem::take(&mut self.history_retry) {
             if matches!(self.store.run_data.get(&id), Some(Load::Ready(_))) {
                 self.reload_run_history(&id, cx);
@@ -725,7 +731,7 @@ impl FoloApp {
     }
 
     /// Periodic 10 Hz event pump and 2 s / 5 s / 30 s background refreshes.
-    pub(crate) fn start_pump(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_pump(&mut self, cx: &mut Cx<'_>) {
         let task = cx.spawn(async move |this, cx| {
             let mut tick: u64 = 0;
             loop {

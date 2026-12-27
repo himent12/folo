@@ -3,6 +3,7 @@
 //! Credentials live only in the Connect dialog's masked inputs, are sent once, and are never logged,
 //! toasted, or copied.
 
+use crate::app::Cx;
 use std::collections::{HashMap, HashSet};
 
 use folo_ui::{AppContext, Context, Entity, Focusable, Window};
@@ -171,15 +172,9 @@ fn released_id(c: &RunCloud) -> Option<&String> {
     c.instance_id.as_ref().filter(|_| c.phase == CloudPhase::Released)
 }
 
-fn reset_if_failed<T>(load: &mut Load<T>) {
-    if load.error().is_some() {
-        *load = Load::Idle;
-    }
-}
-
 impl FoloApp {
     pub fn cloud_on(&self) -> bool {
-        self.store.features.iter().any(|f| f == folo_api::FEATURE_CLOUD)
+        self.store.has_feature(folo_api::FEATURE_CLOUD)
     }
 
     pub fn cloud_provisions(&self, c: &CloudConnection) -> bool {
@@ -190,16 +185,14 @@ impl FoloApp {
     pub fn preemption_retries(&self) -> Option<u32> {
         let form = self.new_run.as_ref()?;
         let connection = self.connection(form.run_on.as_deref()?)?;
-        (self.cloud_on()
-            && self.store.features.iter().any(|f| f == SPOT_RESUME)
-            && self.cloud_provisions(connection))
-        .then_some(form.preempt_retries)
+        (self.cloud_on() && self.store.has_feature(SPOT_RESUME) && self.cloud_provisions(connection))
+            .then_some(form.preempt_retries)
     }
 
     /// List and SSE summaries omit the configured retry budget. Refresh from detail on transitions.
-    pub fn ensure_run_preemption(&mut self, r: &Run, cx: &mut Context<Self>) {
+    pub fn ensure_run_preemption(&mut self, r: &Run, cx: &mut Cx<'_>) {
         let Some(c) = &r.cloud else { return };
-        if c.provider == "remote" || !self.store.features.iter().any(|f| f == SPOT_RESUME) {
+        if c.provider == "remote" || !self.store.has_feature(SPOT_RESUME) {
             return;
         }
         let key = (r.id.clone(), r.status, c.phase, c.instance_id.clone());
@@ -224,7 +217,7 @@ impl FoloApp {
 
     pub fn colab_swarm_available(&self) -> bool {
         self.cloud_on()
-            && self.store.features.iter().any(|f| f == folo_api::FEATURE_COLAB_SWARM)
+            && self.store.has_feature(folo_api::FEATURE_COLAB_SWARM)
             && self
                 .new_run
                 .as_ref()
@@ -237,7 +230,7 @@ impl FoloApp {
         self.new_run.as_ref().filter(|_| self.colab_swarm_available()).map_or(1, |f| f.swarm_size)
     }
 
-    pub fn ensure_cloud(&mut self, cx: &mut Context<Self>) {
+    pub fn ensure_cloud(&mut self, cx: &mut Cx<'_>) {
         if !self.cloud_on() {
             return;
         }
@@ -254,15 +247,15 @@ impl FoloApp {
         }
     }
 
-    pub fn load_connections(&mut self, cx: &mut Context<Self>) {
+    pub fn load_connections(&mut self, cx: &mut Cx<'_>) {
         self.cloud.connections = Load::Loading;
         self.fetch(cx, |api| api.cloud_connections(), |this, r, _| this.cloud.connections = r.into());
     }
 
-    pub fn retry_cloud(&mut self, cx: &mut Context<Self>) {
-        reset_if_failed(&mut self.cloud.providers);
-        reset_if_failed(&mut self.cloud.connections);
-        reset_if_failed(&mut self.cloud.instances);
+    pub fn retry_cloud(&mut self, cx: &mut Cx<'_>) {
+        self.cloud.providers.reset_failed();
+        self.cloud.connections.reset_failed();
+        self.cloud.instances.reset_failed();
         let refresh_failed =
             std::mem::take(&mut self.cloud.instances_failed) && self.cloud.instances.ready().is_some();
         self.ensure_cloud(cx);
@@ -274,7 +267,7 @@ impl FoloApp {
 
     /// An empty ledger can gain an unconfirmed charge from another client between polls.
     /// Keep Overview current without queueing requests behind a slow server.
-    pub(crate) fn poll_cloud_status(&mut self, retry_background: bool, cx: &mut Context<Self>) {
+    pub(crate) fn poll_cloud_status(&mut self, retry_background: bool, cx: &mut Cx<'_>) {
         if self.hold_loading || self.store.unreachable() || !self.cloud_on() {
             return;
         }
@@ -292,7 +285,7 @@ impl FoloApp {
         }
     }
 
-    pub fn refresh_instances(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_instances(&mut self, cx: &mut Cx<'_>) {
         let covered = self.run_instance_ids();
         self.cloud.instances_pending = true;
         self.cloud.instances_seq += 1;
@@ -389,7 +382,7 @@ impl FoloApp {
             && (self.cloud.instances_failed || self.cloud.instances.error().is_some())
     }
 
-    pub fn ensure_offers(&mut self, connection: &str, refresh: bool, cx: &mut Context<Self>) {
+    pub fn ensure_offers(&mut self, connection: &str, refresh: bool, cx: &mut Cx<'_>) {
         if !refresh && self.cloud.offers.get(connection).is_some_and(|l| !l.needs_fetch()) {
             return;
         }
@@ -406,7 +399,7 @@ impl FoloApp {
         );
     }
 
-    pub fn sync_compute(&mut self, cx: &mut Context<Self>) {
+    pub fn sync_compute(&mut self, cx: &mut Cx<'_>) {
         let Some(conn) = self.new_run.as_ref().and_then(|f| f.run_on.clone()).filter(|_| self.cloud_on())
         else {
             return;
@@ -478,7 +471,7 @@ impl FoloApp {
         format!("{} · {count}{}", self.provider_name(&c.provider), crate::ui::device_label(dev))
     }
 
-    pub fn check_connection(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn check_connection(&mut self, id: String, cx: &mut Cx<'_>) {
         if !self.cloud.checking.insert(id.clone()) {
             return;
         }
@@ -507,7 +500,7 @@ impl FoloApp {
         );
     }
 
-    pub fn open_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_connect(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if self.modal_open() || self.cloud.providers.ready().is_none_or(|p| p.is_empty()) {
             return;
         }
@@ -530,7 +523,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn set_connect_provider(&mut self, i: usize, cx: &mut Context<Self>) {
+    pub fn set_connect_provider(&mut self, i: usize, cx: &mut Cx<'_>) {
         if self.cloud.connect.as_ref().is_some_and(|f| f.submitting) {
             return;
         }
@@ -553,13 +546,13 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn close_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_connect(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.cloud.connect = None;
         self.restore_focus(window);
         cx.notify();
     }
 
-    pub fn submit_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit_connect(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         let Some(provider) =
             self.cloud.connect.as_ref().and_then(|f| self.cloud.providers.ready()?.get(f.provider)).cloned()
         else {
@@ -619,12 +612,12 @@ impl FoloApp {
         slot: fn(&mut CloudState) -> &mut Option<Confirm>,
         id: String,
         cancel_key: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
-        self.remember_focus(window, cx);
+        self.remember_focus(w, cx);
         *slot(&mut self.cloud) = Some(Confirm { id, busy: false, error: None });
-        window.focus(&self.fh(cancel_key, cx));
+        w.focus(&self.fh(cancel_key, cx));
         cx.notify();
     }
 
@@ -661,11 +654,11 @@ impl FoloApp {
         );
     }
 
-    pub fn ask_disconnect(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask_disconnect(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) {
         self.ask_confirm(|c| &mut c.disconnect, id, "cd-cancel", window, cx);
     }
 
-    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+    pub fn disconnect(&mut self, cx: &mut Cx<'_>) {
         let name = self
             .cloud
             .disconnect
@@ -686,11 +679,11 @@ impl FoloApp {
         );
     }
 
-    pub fn ask_terminate(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask_terminate(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) {
         self.ask_confirm(|c| &mut c.terminate, id, "ct-cancel", window, cx);
     }
 
-    pub fn terminate(&mut self, cx: &mut Context<Self>) {
+    pub fn terminate(&mut self, cx: &mut Cx<'_>) {
         self.run_confirm(
             |c| &mut c.terminate,
             cx,
@@ -710,7 +703,7 @@ impl FoloApp {
         );
     }
 
-    pub fn close_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_confirm(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         (self.cloud.disconnect, self.cloud.terminate) = (None, None);
         self.restore_focus(window);
         cx.notify();

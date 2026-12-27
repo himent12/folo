@@ -11,6 +11,14 @@ impl<EmitterKey, Callback> Clone for SubscriberSet<EmitterKey, Callback> {
     }
 }
 
+impl<EmitterKey: 'static + Ord + Clone + fmt::Debug, Callback: 'static> Default
+    for SubscriberSet<EmitterKey, Callback>
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(crate) struct SubscriberSetState<EmitterKey, Callback> {
     pub(crate) subscribers: BTreeMap<EmitterKey, Option<BTreeMap<usize, Subscriber<Callback>>>>,
     pub(crate) dropped_subscribers: Vec<(EmitterKey, usize)>,

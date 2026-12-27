@@ -8,10 +8,8 @@ use crate::screens::kit::prelude::*;
 use folo_ui::{MouseButton, MouseDownEvent, MouseMoveEvent, RenderImage, ScrollWheelEvent, canvas};
 
 use crate::api::{ImageInfo, Label, ScoredBox};
-use crate::app::{FoloApp, Route, SampleView, act};
+use crate::app::SampleView;
 use crate::store::ImgKind;
-use crate::theme::{Theme, radius, ty};
-use crate::ui::*;
 use crate::viz::{DrawBox, Fit, hit_box, paint_image_with_boxes, to_image, zoom_about};
 
 thread_local! {
@@ -35,8 +33,8 @@ impl FoloApp {
         sample_run: Option<&str>,
         counter: String,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let insp = self.inspector.as_ref().unwrap();
         let (zoom, show_boxes, show_labels) = (insp.zoom, insp.boxes, insp.labels);
         let prev = self.kit(window, cx).ico(
@@ -95,20 +93,16 @@ impl FoloApp {
             },
         );
         if pg_blocked.is_none() {
-            playground_btn =
-                playground_btn.tooltip(crate::controls::tip("Run a model on this image in Playground", None));
+            playground_btn = playground_btn.tip("Run a model on this image in Playground");
         }
         if zoom <= 1.0 && self.fh("insp-fit", cx).is_focused(window) {
             self.focus_key("insp-zoom-in", window, cx);
         }
-        let zoom_ctrls = hstack(2.)
-            .child(self.kit(window, cx).ico(
-                "insp-zoom-out",
-                "icons/zoom-out.svg",
-                "Zoom out",
-                |this, _, cx| this.zoom_by(1.0 / 1.4, cx),
-            ))
-            .child(self.zoom_readout(
+        let zoom_ctrls = hstack(2.).trio(
+            self.kit(window, cx).ico("insp-zoom-out", "icons/zoom-out.svg", "Zoom out", |this, _, cx| {
+                this.zoom_by(1.0 / 1.4, cx)
+            }),
+            self.zoom_readout(
                 "insp-fit",
                 zoom,
                 window,
@@ -117,13 +111,10 @@ impl FoloApp {
                     this.reset_inspector_view(false);
                     cx.notify();
                 }),
-            ))
-            .child(self.kit(window, cx).ico(
-                "insp-zoom-in",
-                "icons/zoom-in.svg",
-                "Zoom in",
-                |this, _, cx| this.zoom_by(1.4, cx),
-            ));
+            ),
+            self.kit(window, cx)
+                .ico("insp-zoom-in", "icons/zoom-in.svg", "Zoom in", |this, _, cx| this.zoom_by(1.4, cx)),
+        );
         let sep = || crate::screens::kit::sep_v(t, 16.);
         hstack(8.)
             .h(px(48.))
@@ -131,19 +122,11 @@ impl FoloApp {
             .px(px(12.))
             .bg(t.bg_overlay)
             .rule_b(t)
-            .child(prev)
-            .child(next)
-            .child(sm_tnum(t.text_secondary, counter).nw())
-            .child(div().flex_1())
-            .child(boxes_toggle)
-            .child(labels_toggle)
-            .child(sep())
-            .child(playground_btn)
-            .child(sep())
-            .child(zoom_ctrls)
-            .child(sep())
-            .child(close)
-            .into_any_element()
+            .trio(prev, next, sm_tnum(t.text_secondary, counter).nw())
+            .trio(div().flex_1(), boxes_toggle, labels_toggle)
+            .trio(sep(), playground_btn, sep())
+            .trio(zoom_ctrls, sep(), close)
+            .any()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,28 +141,19 @@ impl FoloApp {
         dims: (f32, f32),
         classes: &[String],
         hover: Option<usize>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
         let hot = hover == Some(idx);
         let full_name = classes.get(class as usize).cloned().unwrap_or_default();
         let long = crate::ui::may_overflow(&full_name, ty::SM.size, 70.);
         let row = self
-            .disclose(
-                div().id(SharedString::from(key.clone())),
-                &key,
-                full_name.clone(),
-                long,
-                30.,
-                false,
-                window,
-                cx,
-            )
+            .disclose(div().id(key.clone()), &key, full_name.clone(), long, 30., false, w, cx)
             .h(px(30.))
             .px(px(8.))
             .row()
             .gap(px(8.))
-            .rounded(px(radius::SM))
+            .rad(radius::SM)
             .cursor_pointer()
             .when(hot, |d| d.bg(t.bg_active).child(crate::ui::select_bar(t)))
             .hover(|s| s.bg(t.bg_hover))
@@ -198,8 +172,7 @@ impl FoloApp {
                     }
                 }
             }))
-            .child(crate::ui::class_swatch(t, class, 8.))
-            .child(sm(t.text_primary, full_name).w(px(70.)).ellipsis())
+            .pair(crate::ui::class_swatch(t, class, 8.), sm(t.text_primary, full_name).w(px(70.)).ellipsis())
             .child_some(score, |s| sm_tnum(t.text_primary, format!("{s:.2}")).w(px(32.)))
             .child(
                 sm_tnum(
@@ -215,9 +188,9 @@ impl FoloApp {
                 .flex_1()
                 .text_right(),
             );
-        self.kit(window, cx)
+        self.kit(w, cx)
             .bind_sm(row, &key, move |this, _, cx| this.focus_inspector_box(idx, dims, coords, cx))
-            .into_any_element()
+            .any()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -234,8 +207,8 @@ impl FoloApp {
         sample_line: Option<(String, String)>,
         hover: Option<usize>,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let n_labels = if show_truth { meta.boxes.len() } else { 0 };
         let mut box_order: Vec<(usize, &crate::api::BBox)> =
             if show_truth { meta.boxes.iter().enumerate().collect() } else { Vec::new() };
@@ -251,8 +224,7 @@ impl FoloApp {
             .into_iter()
             .map(|(i, b)| box_row(i, format!("insp-box-{i}"), b.class, (b.x1, b.y1, b.x2, b.y2), None))
             .collect();
-        let empty_note =
-            |msg: SharedString| div().p(px(8.)).child(sm(t.text_tertiary, msg)).into_any_element();
+        let empty_note = |msg: SharedString| div().pad(8.).child(sm(t.text_tertiary, msg)).any();
         let section_hdr = |pad_x: f32, title: &'static str, meta: &'static str| {
             div()
                 .px(px(pad_x))
@@ -267,7 +239,7 @@ impl FoloApp {
                 if meta.boxes.is_empty() {
                     box_rows.push(empty_note("No labels: a background image.".into()));
                 }
-                box_rows.push(section_hdr(8., "Predictions", "score · x, y · w×h").into_any_element());
+                box_rows.push(section_hdr(8., "Predictions", "score · x, y · w×h").any());
             }
             if ps.is_empty() {
                 box_rows.push(empty_note(format!("No predictions ≥ {conf:.2}.").into()));
@@ -306,30 +278,25 @@ impl FoloApp {
             .col()
             .bg(t.bg_overlay)
             .rule_l(t)
-            .child(
+            .trio(
                 vstack(10.)
-                    .p(px(16.))
+                    .pad(16.)
                     .rule_b(t)
-                    .child({
-                        let long = meta.file.chars().count() as f32 * 0.6 * ty::BASE.size > 268.;
-                        self.disclose(
-                            div().id("insp-file"),
-                            "insp-file",
-                            meta.file.clone(),
-                            long,
-                            24.,
-                            true,
-                            window,
-                            cx,
-                        )
-                        .child(
-                            text(ty::BASE, t.text_primary)
-                                .font_family(crate::theme::MONO)
-                                .ellipsis()
-                                .child(meta.file.clone()),
-                        )
-                    })
-                    .child(
+                    .pair(
+                        {
+                            let long = meta.file.chars().count() as f32 * 0.6 * ty::BASE.size > 268.;
+                            self.disclose(
+                                div().id("insp-file"),
+                                "insp-file",
+                                meta.file.clone(),
+                                long,
+                                24.,
+                                true,
+                                window,
+                                cx,
+                            )
+                            .child(text(ty::BASE, t.text_primary).mono().ellipsis().child(meta.file.clone()))
+                        },
                         div()
                             .flex()
                             .flex_wrap()
@@ -354,13 +321,11 @@ impl FoloApp {
                             .children(sample_view_seg)
                             .child(sm_wrap(t.text_tertiary, how))
                     }),
-            )
-            .child(section_hdr(
-                16.,
-                if show_truth { "Labels" } else { "Predictions" },
-                if show_truth { "top-left x, y · w×h (px)" } else { "score · x, y · w×h" },
-            ))
-            .child(
+                section_hdr(
+                    16.,
+                    if show_truth { "Labels" } else { "Predictions" },
+                    if show_truth { "top-left x, y · w×h (px)" } else { "score · x, y · w×h" },
+                ),
                 div()
                     .relative()
                     .flex_shrink()
@@ -389,11 +354,10 @@ impl FoloApp {
                             "insp-keys",
                             if expanded { "Hide shortcuts" } else { "Show shortcuts" },
                             "icons/keyboard.svg",
-                            |this, _, cx| {
+                            |this, _, _| {
                                 if let Some(i) = this.inspector.as_mut() {
                                     i.shortcuts_open = !i.shortcuts_open;
                                 }
-                                cx.notify();
                             },
                         ),
                     ),
@@ -404,7 +368,7 @@ impl FoloApp {
                     || self.inspector.as_ref().is_some_and(|i| i.shortcuts_open),
                 || inspector_key_hints(t),
             )
-            .into_any_element()
+            .any()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -417,8 +381,8 @@ impl FoloApp {
         dims: (f32, f32),
         boxes: &[DrawBox],
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let insp = self.inspector.as_ref().unwrap();
         let (zoom, pan, show_boxes, show_labels, hovering_stage_box) =
             (insp.zoom, insp.pan, insp.boxes, insp.labels, insp.hover_from_stage);
@@ -439,7 +403,7 @@ impl FoloApp {
             div().absolute().bottom(px(40.)).left_0().right_0().flex().justify_center().child(
                 hstack(12.)
                     .pad_xy(12., 8.)
-                    .rounded(px(radius::MD))
+                    .rad(radius::MD)
                     .bg(t.bg_overlay)
                     .pair(sm(t.text_secondary, msg), retry),
             )
@@ -620,30 +584,27 @@ impl FoloApp {
                 .size_full(),
             )
             .children(unavailable)
-            .into_any_element()
+            .any()
     }
 }
 
-fn inspector_key_hints(t: &Theme) -> AnyElement {
+fn inspector_key_hints(t: &Theme) -> El {
     let rows: [(AnyElement, &'static str); 6] = [
-        (
-            vstack(4.).pair(shortcut(t, &["←", "→"]), shortcut(t, &["PgUp", "PgDn"])).into_any_element(),
-            "previous / next",
-        ),
-        (div().flex_gap(4.).pair(kbd(t, "Scroll"), shortcut(t, &["+", "−"])).into_any_element(), "zoom"),
-        (kbd(t, "0").into_any_element(), "fit"),
-        (shortcut(t, &["B", "L"]).into_any_element(), "boxes / labels"),
-        (kbd(t, "Click").into_any_element(), "zoom to label (again to fit)"),
-        (kbd(t, "Drag").into_any_element(), "pan (arrows too, when zoomed)"),
+        (vstack(4.).pair(shortcut(t, &["←", "→"]), shortcut(t, &["PgUp", "PgDn"])).any(), "previous / next"),
+        (div().flex_gap(4.).pair(kbd(t, "Scroll"), shortcut(t, &["+", "−"])).any(), "zoom"),
+        (kbd(t, "0").any(), "fit"),
+        (shortcut(t, &["B", "L"]).any(), "boxes / labels"),
+        (kbd(t, "Click").any(), "zoom to label (again to fit)"),
+        (kbd(t, "Drag").any(), "pan (arrows too, when zoomed)"),
     ];
     vstack(6.)
-        .p(px(12.))
+        .pad(12.)
         .rule_t(t)
         .children(rows.into_iter().map(|(keys, what)| {
-            div()
-                .row()
-                .child(div().w_fix(96.).row().flex_wrap().gap(px(4.)).child(keys))
-                .child(sm_wrap(t.text_tertiary, what).grow())
+            div().row().pair(
+                div().w_fix(96.).row().flex_wrap().gap(px(4.)).child(keys),
+                sm_wrap(t.text_tertiary, what).grow(),
+            )
         }))
-        .into_any_element()
+        .any()
 }

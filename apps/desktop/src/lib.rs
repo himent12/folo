@@ -2,6 +2,8 @@
 //!
 //! Run `folo-desktop --help` for options (`USAGE`). See `apps/desktop/README.md` for architecture.
 
+pub(crate) use folo_ui::{impl_fns, struct_defaults};
+
 mod api;
 mod app;
 mod bench;

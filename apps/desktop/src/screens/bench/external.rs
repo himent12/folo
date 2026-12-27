@@ -4,12 +4,9 @@
 
 use crate::screens::kit::prelude::*;
 
-use super::{field, form_body, form_row, panel_sub, with_form_error};
+use super::{field, form_body, form_row, with_form_error};
 use crate::api::Bench;
-use crate::app::FoloApp;
 use crate::bench::BenchForm;
-use crate::theme::{Theme, radius};
-use crate::ui::*;
 
 impl FoloApp {
     /// Renders the inline External Predictions import form when open for `b`.
@@ -18,11 +15,11 @@ impl FoloApp {
         t: &Theme,
         b: &Bench,
         w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = *t;
         let Some(f) = self.bench.external.as_ref().filter(|f| f.bench == b.id) else {
-            return div().into_any_element();
+            return div().any();
         };
         let (file_path, name_ent, scored, reading, submitting, show_how, file_name, file_bytes, error) = (
             f.file_path.clone(),
@@ -71,12 +68,11 @@ impl FoloApp {
             busy.then_some("Checking predictions file"),
             |this, _, cx| this.check_typed_external_file(cx),
         );
-        fn alert(ic: &'static str, c: Hsla, msg: impl Into<SharedString>) -> AnyElement {
-            div().top_row(6.).pair(icon(ic, 14., c), sm(c, msg).whitespace_normal()).into_any_element()
+        fn alert(ic: &'static str, c: Hsla, msg: impl Into<SharedString>) -> El {
+            div().top_row(6.).pair(icon(ic, 14., c), sm(c, msg).wrap()).any()
         }
         let status_el: AnyElement = if reading {
-            sm(t.text_secondary, "Reading and validating predictions against this benchmark…")
-                .into_any_element()
+            sm(t.text_secondary, "Reading and validating predictions against this benchmark…").any()
         } else if path_changed {
             alert(
                 "icons/triangle-alert.svg",
@@ -128,7 +124,7 @@ impl FoloApp {
         } else if let Some(ref msg) = check_err {
             alert("icons/circle-alert.svg", t.danger_text, msg.clone())
         } else {
-            sm(t.text_tertiary, "A JSON file of {\"predictions\": [...]}, a bare JSON array, or JSONL: one record per image and condition, boxes as corners (x1, y1, x2, y2) in pixels.").whitespace_normal().into_any_element()
+            sm(t.text_tertiary, "A JSON file of {\"predictions\": [...]}, a bare JSON array, or JSONL: one record per image and condition, boxes as corners (x1, y1, x2, y2) in pixels.").wrap().any()
         };
 
         let scored_ctl = u.seg(
@@ -145,19 +141,17 @@ impl FoloApp {
         let how_btn = u.plain(
             "bench-ext-how",
             if show_how { "Hide helper command" } else { "How to generate predictions" },
-            |this, _, cx| {
+            |this, _, _| {
                 if let Some(f) = this.bench.external.as_mut() {
                     f.show_how = !f.show_how;
                 }
-                cx.notify();
             },
         );
         let how_box = show_how.then(|| {
             let copy = u.copy_btn("bench-ext-copy-cmd", "Copy", helper_cmd.clone(), "Copied command");
             vstack(8.)
-                .p(px(12.)).surface_box(t.bg_inset, t.line_subtle, radius::MD)
-                .child(sm(t.text_secondary, "Wrap any model behind bench_external.py (from github.com/himent12/folo-examples) to fetch images under every condition and upload predictions in parts:").whitespace_normal())
-                .child(hstack(8.).pair(sm(t.text_primary, helper_cmd).mono().grow().ellipsis(), copy))
+                .pad(12.).surface_box(t.bg_inset, t.line_subtle, radius::MD)
+                .pair(sm(t.text_secondary, "Wrap any model behind bench_external.py (from github.com/himent12/folo-examples) to fetch images under every condition and upload predictions in parts:").wrap(), hstack(8.).pair(sm(t.text_primary, helper_cmd).mono().grow().ellipsis(), copy))
         });
 
         let submit_why = if submitting {
@@ -187,19 +181,19 @@ impl FoloApp {
         let cancel = u.plain("bench-ext-cancel", "Cancel", |this, w, cx| {
             this.close_bench_form(BenchForm::External, w, cx)
         });
-        let body =
-            form_body()
-                .child(hwrap(8.).child(pick_btn).child(path_field).child(check_btn))
-                .child(status_el)
-                .child(form_row().pair(
+        let body = form_body()
+            .pair(hwrap(8.).trio(pick_btn, path_field, check_btn), status_el)
+            .trio(
+                form_row().pair(
                     field(&t, "Name on the leaderboard", name_field),
                     field(&t, "Confidences", scored_ctl),
-                ))
-                .child(sm(t.text_tertiary, scored_hint).whitespace_normal())
-                .child(div().flex().child(how_btn))
-                .children(how_box);
+                ),
+                sm(t.text_tertiary, scored_hint).wrap(),
+                div().flex().child(how_btn),
+            )
+            .children(how_box);
         panel_sub(&t, "Import external predictions", "Any model run elsewhere, scored here")
             .child(with_form_error(body, &t, error, true).child(div().flex_gap(8.).pair(submit, cancel)))
-            .into_any_element()
+            .any()
     }
 }

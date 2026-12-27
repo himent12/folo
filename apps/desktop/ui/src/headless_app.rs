@@ -7,11 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    AnyWindowHandle, App, AppCell, AppContext, AssetSource, Framebuffer, Pixels, PlatformInput,
-    RequestFrameOptions, Scene, Size, Window,
-    platform::headless::{HeadlessDispatcher, HeadlessPlatform},
-};
+use crate::platform::headless::{HeadlessDispatcher, HeadlessPlatform};
+use crate::*;
 
 /// Which text backend headless windows shape with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,57 +69,40 @@ impl HeadlessApp {
         self.app.borrow_mut().asset_source = Arc::new(asset_source);
         self
     }
-
-    /// The dispatcher (its clock, `set_idle_timeout`, `next_timer`).
-    pub fn dispatcher(&self) -> &Arc<HeadlessDispatcher> {
-        self.platform.headless_dispatcher()
-    }
-
-    /// The headless platform (clipboard, cursor style, prompt answers, opened URLs).
-    pub fn platform(&self) -> &HeadlessPlatform {
-        &self.platform
-    }
-
-    /// Runs `f` with the app and flushes its effects.
-    pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        self.app.update(f)
-    }
-
-    /// Reads the app.
-    pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        f(&self.app.borrow())
-    }
-
-    /// Pumps the main and background queues until empty and no background job is outstanding.
-    pub fn run_until_idle(&mut self) {
-        self.dispatcher().run_until_idle();
-    }
-
-    /// `run_until_idle`, stopping once at most `held` background jobs remain.
-    pub fn run_until_held(&mut self, held: usize) {
-        self.dispatcher().run_until_held(held);
-    }
-
-    /// Pumps queued foreground work and due timers, waiting up to `timeout` for progress.
-    pub fn pump_progress(&mut self, timeout: Duration) -> bool {
-        self.dispatcher().pump_progress(timeout)
-    }
-
-    /// Advances the fake clock and pumps until idle.
-    pub fn advance_clock(&mut self, duration: Duration) {
-        self.dispatcher().advance_clock(duration);
-        self.run_until_idle();
-    }
-
-    /// `advance_clock` with `held` background jobs held back on purpose.
-    pub fn advance_clock_held(&mut self, duration: Duration, held: usize) {
-        self.dispatcher().advance_clock_held(duration, held);
-        self.run_until_held(held);
-    }
-
-    /// The fake clock's time.
-    pub fn now(&self) -> Instant {
-        crate::PlatformDispatcher::now(self.dispatcher().as_ref())
+    crate::impl_fns! {
+        /// The dispatcher (its clock, `set_idle_timeout`, `next_timer`).
+        pub fn dispatcher(&self) -> &Arc<HeadlessDispatcher> => self.platform.headless_dispatcher();
+        /// The headless platform (clipboard, cursor style, prompt answers, opened URLs).
+        pub fn platform(&self) -> &HeadlessPlatform => &self.platform;
+        /// Runs `f` with the app and flushes its effects.
+        pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R => self.app.update(f);
+        /// Reads the app.
+        pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R => f(&self.app.borrow());
+        /// Pumps the main and background queues until empty and no background job is outstanding.
+        pub fn run_until_idle(&mut self) => _ = self.dispatcher().run_until_idle();
+        /// `run_until_idle`, stopping once at most `held` background jobs remain.
+        pub fn run_until_held(&mut self, held: usize) => _ = self.dispatcher().run_until_held(held);
+        /// Pumps queued foreground work and due timers, waiting up to `timeout` for progress.
+        pub fn pump_progress(&mut self, timeout: Duration) -> bool => self.dispatcher().pump_progress(timeout);
+        /// Advances the fake clock and pumps until idle.
+        pub fn advance_clock(&mut self, d: Duration) => { self.dispatcher().advance_clock(d); self.run_until_idle(); };
+        /// `advance_clock` with `held` background jobs held back on purpose.
+        pub fn advance_clock_held(&mut self, d: Duration, held: usize) => { self.dispatcher().advance_clock_held(d, held); self.run_until_held(held); };
+        /// The fake clock's time.
+        pub fn now(&self) -> Instant => crate::PlatformDispatcher::now(self.dispatcher().as_ref());
+        fn window_flag(&self, w: AnyWindowHandle, f: impl FnOnce(&Window) -> bool) -> bool => matches!(self.app.borrow().windows.get(&w.id), Some(Some(win)) if f(win));
+        /// Delivers `input` to `window` as the platform would, then `run_until_idle`.
+        #[track_caller] pub fn simulate_input(&mut self, w: AnyWindowHandle, input: PlatformInput) => { self.with_window(w, "simulate_input", |w, cx| w.dispatch_event(input, cx)); self.run_until_idle(); };
+        /// Whether `window` would draw at its next refresh.
+        pub fn is_dirty(&self, w: AnyWindowHandle) -> bool => self.window_flag(w, |w| w.dirty.get());
+        /// Whether `window` asks for its next refresh (dirty or running a paint animation).
+        pub fn wants_frame(&self, w: AnyWindowHandle) -> bool => self.window_flag(w, |w| w.dirty.get() || w.has_running_paint_animations());
+        /// The open windows, in the order opened.
+        pub fn windows(&self) -> Vec<AnyWindowHandle> => self.app.borrow().windows();
+        /// Changes system appearance, notifying every window, then `run_until_idle`.
+        pub fn set_system_appearance(&mut self, a: crate::WindowAppearance) => { self.platform.set_appearance(a); self.run_until_idle(); };
+        /// Delivers a platform window hover-status change.
+        #[track_caller] pub fn set_window_hovered(&mut self, w: AnyWindowHandle, h: bool) => self.with_window(w, "set_window_hovered", |w, cx| w.on_hover_status_change(h, cx));
     }
 
     #[track_caller]
@@ -135,27 +115,6 @@ impl HeadlessApp {
         self.app
             .update(|cx| cx.update_window(window, |_, w, cx| f(w, cx)))
             .unwrap_or_else(|_| panic!("{op}: the window is not open"))
-    }
-
-    fn window_flag(&self, window: AnyWindowHandle, f: impl FnOnce(&Window) -> bool) -> bool {
-        matches!(self.app.borrow().windows.get(&window.id), Some(Some(w)) if f(w))
-    }
-
-    /// Delivers `input` to `window` as the platform would, then `run_until_idle`.
-    #[track_caller]
-    pub fn simulate_input(&mut self, window: AnyWindowHandle, input: PlatformInput) {
-        self.with_window(window, "simulate_input", |w, cx| w.dispatch_event(input, cx));
-        self.run_until_idle();
-    }
-
-    /// Whether `window` would draw at its next refresh.
-    pub fn is_dirty(&self, window: AnyWindowHandle) -> bool {
-        self.window_flag(window, |w| w.dirty.get())
-    }
-
-    /// Whether `window` asks for its next refresh (dirty or running a paint animation).
-    pub fn wants_frame(&self, window: AnyWindowHandle) -> bool {
-        self.window_flag(window, |w| w.dirty.get() || w.has_running_paint_animations())
     }
 
     /// Draws `window` if dirty (or advances paint animations) and returns its framebuffer.
@@ -212,17 +171,6 @@ impl HeadlessApp {
         }
     }
 
-    /// The open windows, in the order opened.
-    pub fn windows(&self) -> Vec<AnyWindowHandle> {
-        self.app.borrow().windows()
-    }
-
-    /// Changes system appearance, notifying every window, then `run_until_idle`.
-    pub fn set_system_appearance(&mut self, appearance: crate::WindowAppearance) {
-        self.platform.set_appearance(appearance);
-        self.run_until_idle();
-    }
-
     /// Resizes `window` to `size` (logical px), delivering the platform resize callback.
     #[track_caller]
     pub fn resize_window(&mut self, window: AnyWindowHandle, size: Size<Pixels>) {
@@ -231,11 +179,5 @@ impl HeadlessApp {
             w.platform_window.resize(size);
             w.on_resize(size, scale, cx);
         });
-    }
-
-    /// Delivers a platform window hover-status change.
-    #[track_caller]
-    pub fn set_window_hovered(&mut self, window: AnyWindowHandle, hovered: bool) {
-        self.with_window(window, "set_window_hovered", |w, cx| w.on_hover_status_change(hovered, cx));
     }
 }

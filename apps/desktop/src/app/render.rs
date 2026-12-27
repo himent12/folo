@@ -7,7 +7,6 @@ use folo_ui::{
 };
 
 use crate::theme::{Catalog, Mode, ModePref, Theme, alpha, size as tsize, theme, ty};
-use crate::ui::*;
 
 use super::navigation::REVEAL;
 use super::{
@@ -36,7 +35,7 @@ impl FoloApp {
     }
 
     /// Toggles manual sidebar collapse on wide viewports (`>= 1120 px`).
-    pub(super) fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_sidebar(&mut self, window: &Window, cx: &mut Cx<'_>) {
         if window.viewport_size().width >= px(1120.) {
             self.sidebar_collapsed = !self.sidebar_collapsed;
             cx.notify();
@@ -62,8 +61,8 @@ impl FoloApp {
         t: &Theme,
         header: impl IntoElement,
         body: impl IntoElement,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         div()
             .relative()
             .size_full()
@@ -89,11 +88,11 @@ impl FoloApp {
                     ),
             )
             .children(self.scroll_chrome(self.page_scroll.clone(), t.bg_app, 0., 0., cx))
-            .into_any_element()
+            .any()
     }
 
     /// Captures move and left-button-up events across the window (even above `.occlude()` overlays).
-    pub(crate) fn drag_tracker(cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn drag_tracker(cx: &mut Cx<'_>) -> El {
         let view = cx.entity().downgrade();
         canvas(
             |_, _, _| {},
@@ -112,10 +111,10 @@ impl FoloApp {
             },
         )
         .absolute()
-        .into_any_element()
+        .any()
     }
 
-    fn finish_slider_drag(&mut self, cx: &mut Context<Self>) {
+    fn finish_slider_drag(&mut self, cx: &mut Cx<'_>) {
         if let Some(d) = self.drag.take() {
             if d.id == "play-iou" {
                 self.on_play_iou_changed(cx);
@@ -129,7 +128,7 @@ impl FoloApp {
         pos: folo_ui::Point<folo_ui::Pixels>,
         active: bool,
         commit: bool,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> bool {
         type UpdateFn = fn(&mut FoloApp, folo_ui::Point<folo_ui::Pixels>, &mut Context<FoloApp>);
         type FinishFn = fn(&mut FoloApp, &mut Context<FoloApp>);
@@ -156,7 +155,7 @@ impl FoloApp {
         hit
     }
 
-    pub fn on_drag_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_drag_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Cx<'_>) {
         if !self.pointer_moved {
             self.pointer_moved = true;
             cx.notify();
@@ -190,7 +189,7 @@ impl FoloApp {
         self.set_slider(id, ((ev.position.x - b.left()) / b.size.width).clamp(0.0, 1.0), cx);
     }
 
-    fn on_drag_end(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_drag_end(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Cx<'_>) {
         if self.scroll_drag.take().is_some()
             | self.play_drag.take().is_some()
             | self.inspector.as_mut().is_some_and(|i| i.drag_from.take().is_some())
@@ -201,38 +200,38 @@ impl FoloApp {
         self.finish_slider_drag(cx);
     }
 
-    pub fn apply_theme(&mut self, cx: &mut Context<Self>) {
+    pub fn apply_theme(&mut self, cx: &mut Cx<'_>) {
         let t = self.themes.resolve(&self.theme_prefs, self.system_dark);
         self.mode = t.mode;
         cx.set_global(t);
         cx.refresh_windows();
     }
 
-    pub fn set_mode(&mut self, mode: ModePref, cx: &mut Context<Self>) {
+    pub fn set_mode(&mut self, mode: ModePref, cx: &mut Cx<'_>) {
         self.theme_prefs.mode = mode;
         self.apply_theme(cx);
     }
 
-    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_theme(&mut self, cx: &mut Cx<'_>) {
         self.theme_prefs.toggle(self.system_dark);
         self.apply_theme(cx);
     }
 
-    pub fn pick_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn pick_theme(&mut self, id: &str, cx: &mut Cx<'_>) {
         if let Some(mode) = self.themes.get(id).map(|e| e.mode) {
             self.theme_prefs.pick(mode, id);
             self.apply_theme(cx);
         }
     }
 
-    pub fn system_appearance_changed(&mut self, dark: bool, cx: &mut Context<Self>) {
+    pub fn system_appearance_changed(&mut self, dark: bool, cx: &mut Cx<'_>) {
         if std::mem::replace(&mut self.system_dark, dark) != dark && self.theme_prefs.mode == ModePref::System
         {
             self.apply_theme(cx);
         }
     }
 
-    pub fn reload_themes(&mut self, cx: &mut Context<Self>) {
+    pub fn reload_themes(&mut self, cx: &mut Cx<'_>) {
         if self.themes_loading {
             return;
         }
@@ -259,7 +258,7 @@ impl FoloApp {
         }
     }
 
-    pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn should_close(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> bool {
         if self.confirm_close.is_some() || self.close_checking {
             return false;
         }
@@ -290,11 +289,11 @@ impl FoloApp {
     pub(crate) fn should_close_with(
         &mut self,
         stops: Option<Vec<String>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) -> bool {
         if stops.as_ref().is_some_and(|s| s.is_empty()) && !self.world.rl.busy() {
-            self.save_window_state(window, cx);
+            self.save_window_state(w, cx);
             return true;
         }
         if self.confirm_close.is_none() {
@@ -308,19 +307,19 @@ impl FoloApp {
             self.take_inspector(cx);
             self.overlay_return = None;
             self.confirm_close = Some(stops.unwrap_or_default());
-            window.focus(&self.fh("close-cancel", cx));
+            w.focus(&self.fh("close-cancel", cx));
             cx.notify();
         }
         false
     }
 
-    pub fn keep_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn keep_open(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.confirm_close = None;
         window.focus(&self.root_focus);
         cx.notify();
     }
 
-    pub fn close_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_now(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.save_window_state(window, cx);
         window.remove_window();
     }
@@ -357,20 +356,20 @@ impl FoloApp {
     fn run_if_clear(
         &mut self,
         close_palette: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+        w: &mut Window,
+        cx: &mut Cx<'_>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Cx<'_>),
     ) {
         if self.modal_open() || (!close_palette && self.palette.is_some()) {
             return;
         }
         if close_palette && self.palette.is_some() {
-            self.close_palette(window, cx);
+            self.close_palette(w, cx);
         }
-        f(self, window, cx);
+        f(self, w, cx);
     }
 
-    fn focus_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_step(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) {
         self.close_menus();
         self.kb = true;
         self.cycle_focus(forward, window, cx);
@@ -393,12 +392,7 @@ impl FoloApp {
         }
     }
 
-    fn handle_root_key_down(
-        &mut self,
-        ev: &folo_ui::KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_root_key_down(&mut self, ev: &folo_ui::KeyDownEvent, w: &mut Window, cx: &mut Cx<'_>) {
         let key = ev.keystroke.key.as_str();
         if matches!(key, "enter" | "space") && !self.kb {
             self.kb = true;
@@ -425,7 +419,7 @@ impl FoloApp {
             }
             return;
         }
-        if self.any_text_input_focused(window, cx)
+        if self.any_text_input_focused(w, cx)
             || self.modal_open()
             || self.palette.is_some()
             || self.menu_open.is_some()
@@ -436,7 +430,7 @@ impl FoloApp {
             if !ev.is_held {
                 self.model_compare.ids.rotate_left(1);
                 let key = format!("model-cmp-open-{}", self.model_compare.ids[0]);
-                self.focus_key_and_reveal(&key, window, cx);
+                self.focus_key_and_reveal(&key, w, cx);
             }
             cx.stop_propagation();
             return;
@@ -487,7 +481,7 @@ impl FoloApp {
         }
     }
 
-    fn handle_submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn handle_submit(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         if self.confirm_close.is_some() {
             return;
         }
@@ -511,7 +505,7 @@ impl FoloApp {
         }
     }
 
-    fn sync_pending_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_pending_frame(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if let Some(r) = self.route_pending.take() {
             self.navigate(r, window, cx);
         }
@@ -573,7 +567,7 @@ impl FoloApp {
 }
 
 impl Render for FoloApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> impl IntoElement {
         self.sync_pending_frame(window, cx);
         self.narrow = window.viewport_size().width < px(1120.);
         self.last_scale_factor = window.scale_factor();
@@ -585,8 +579,8 @@ impl Render for FoloApp {
         let t = theme(cx);
         self.ensure_core(cx);
         self.ensure_cloud(cx);
-        let titlebar = self.titlebar(window, cx).into_any_element();
-        let sidebar = self.sidebar(window, cx).into_any_element();
+        let titlebar = self.titlebar(window, cx).any();
+        let sidebar = self.sidebar(window, cx).any();
         *self.key_hint.borrow_mut() = None;
         if self.menu_open.is_some() || self.export_open {
             if self.menu_trigger_clipped_out()
@@ -692,9 +686,7 @@ impl Render for FoloApp {
         }))
         .pair(Self::press_tracker(cx), Self::drag_tracker(cx))
         .children(verify_focus)
-        .child(sidebar)
-        .child(
-            div().grow().h_full().col().child(titlebar).children(lost).child(
+        .pair(sidebar, div().grow().h_full().col().child(titlebar).children(lost).child(
                 div()
                     .id("page-region")
                     .track_focus(&self.fh("page-region", cx).tab_stop(false))
@@ -705,8 +697,7 @@ impl Render for FoloApp {
                     .child_some(key_hint, |h| {
                         key_hint_strip(&t, h).absolute().left_0().right_0().bottom_0()
                     }),
-            ),
-        )
+            ))
         .children(overlays)
         .child_if(!window.is_maximized() && !window.is_fullscreen(), || {
             div()
@@ -730,16 +721,10 @@ fn strip_bar(
     text_color: Hsla,
     msg: impl Into<SharedString>,
 ) -> folo_ui::Stateful<folo_ui::Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .h(px(h))
-        .px(px(16.))
-        .overflow_hidden()
-        .row()
-        .gap(px(8.))
-        .child(icon(icon_path, 14., icon_color))
-        .child(text(ty::SM, text_color).min_w_0().whitespace_nowrap().ellipsis().child(msg.into()))
+    div().id(id).flex_none().h(px(h)).px(px(16.)).overflow_hidden().row().gap(px(8.)).pair(
+        icon(icon_path, 14., icon_color),
+        text(ty::SM, text_color).min_w_0().nw().ellipsis().child(msg.into()),
+    )
 }
 
 fn lost_banner(t: &Theme, reached: bool) -> folo_ui::Stateful<folo_ui::Div> {
