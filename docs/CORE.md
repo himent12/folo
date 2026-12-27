@@ -816,8 +816,12 @@ these kernels:
   256-bit AVX-VNNI `vpdpbusd` (u8 × s8, 4 products per lane, no saturation) when the CPU has `avxvnni` (and AVX2,
   FMA), 256-bit AVX-512 VNNI VL (`avx512vnni` + `avx512vl`), exact AVX2 `vpmaddwd`, Wasm SIMD128 (pre-split `i16`
   weights and a fused `NR = 12` register-resident driver skipping `image_rows` on `1×1`), else portable scalar
-  code with the same sums. On
-  x86-64 with AVX2 + FMA, `fused.rs` + `fused_epi.rs` + `fused_pack.rs` (256-bit) and `vnni512/` (512-bit) execute each task's
+  code with the same sums. For a full 4 × 24 AVX-VNNI step, `fused_epi.rs` uses all 16 YMM registers.
+  Three hold the input pixels, twelve hold the sums, and one broadcasts each of the four packed weights in turn.
+  The inline assembly requests VEX encoding so it works on AVX-VNNI CPUs without AVX-512.
+  The AVX2 path broadcasts each packed weight once and uses arithmetic shifts to sign-extend the even and odd
+  bytes into separate pairs of 16-bit weights for `vpmaddwd`.
+  On x86-64 with AVX2 + FMA, `fused.rs` + `fused_epi.rs` + `fused_pack.rs` (256-bit) and `vnni512/` (512-bit) execute each task's
   L1-blocked `(c_tile, g, chunk)` tile loop and zero-spill epilogue inside a single `#[target_feature]` function
   (zero per-tile `vzeroupper`, zero indirect calls, 4× K-unrolled branch-free VNNI loops, direct strided and L1-resident
   B-panel packed single- and decoupled multi-part `1×1` K-loops that skip `image_rows` completely, hoisted flat-plane `wq == ow` loops with `VECS ∈ {1, 2, 3}`
@@ -853,7 +857,9 @@ refusals (zero points, long reductions, wrapping views, kernels larger than the 
 VNNI against the scalar kernel, the SiLU against SiLU in `f64` and its scalar form against its AVX2 form bit for
 bit, the epilogue's exact ties (to even, on both paths), `quantize_weights`' known answers (ties away from zero,
 ±127 at the row maximum), quantise round trips and the pools. `cargo bench -p folo-core --bench
-q8_infer` times each folo-n conv in int8 against the fused `f32` `conv2d_act`.
+q8_infer` times folo-n convolution shapes in int8 against the fused `f32` `conv2d_act`. Append
+`-- folo2-s-3x3` to time the 3×3 backbone and neck convolutions of Small v2 Plus at 640 × 640.
+The counts include all eligible layers before calibration selects which ones to keep in `f32`.
 
 ### The buffer cache
 `f32` buffers from 16 KiB (`MIN_POOLED = 4096` floats) are recycled through a two-level cache (`cpu/pool_alloc/`;

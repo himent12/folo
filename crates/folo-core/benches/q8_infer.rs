@@ -1,6 +1,7 @@
 //! int8 against `f32` on the folo-n inference convs (640×640, batch 1, SiLU): `cargo bench -p folo-core --bench
 //! q8_infer`. `RAYON_NUM_THREADS` sets the pool; `FOLO_BENCH_BUDGET_MS` (default 100) the time per shape, side and
 //! round; an argument filters shapes by group name (`k3s1`, `k3s2`, `1x1`) or by a shape prefix such as `48->64`.
+//! Pass `folo2-s-3x3` to time the 3×3 layers of the Small v2 Plus backbone and neck at 640×640.
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,17 @@ const SHAPES: &[Shape] = &[
     ("1x1", 384, 256, 1, 1, 20, 3),  ("1x1", 512, 256, 1, 1, 20, 1),
 ];
 
+// Spec 3, plus=true, max_channels=768. Count fused rep blocks and downsampling
+// convs before the calibration policy selects any layers to keep in f32.
+#[rustfmt::skip]
+const SMALL_3X3: &[Shape] = &[
+    ("k3s2", 32, 64, 3, 2, 320, 1),    ("k3s2", 64, 128, 3, 2, 160, 1),
+    ("k3s2", 256, 256, 3, 2, 80, 1),   ("k3s2", 256, 384, 3, 2, 40, 1),
+    ("k3s2", 128, 128, 3, 2, 80, 1),   ("k3s2", 256, 256, 3, 2, 40, 1),
+    ("k3s1", 32, 32, 3, 1, 160, 1),    ("k3s1", 64, 64, 3, 1, 80, 5),
+    ("k3s1", 128, 128, 3, 1, 40, 5),   ("k3s1", 192, 192, 3, 1, 20, 6),
+];
+
 const ROUNDS: usize = 3;
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -56,12 +68,16 @@ fn main() {
 
 fn run() {
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    let (model, shapes, filter) = match filter.as_deref() {
+        Some("folo2-s-3x3") => ("folo2-s Plus 3×3", SMALL_3X3, None),
+        f => ("folo-n", SHAPES, f),
+    };
     let budget = Duration::from_millis(
         std::env::var("FOLO_BENCH_BUDGET_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(100),
     );
     let silu = std::env::var("Q8_BENCH_ACT").map_or(true, |v| v != "none");
     println!(
-        "q8_infer: folo-n convs, {} threads, {}, int8 {} vs f32, medians of {ROUNDS} alternated rounds",
+        "q8_infer: {model} convs, {} threads, {}, int8 {} vs f32, medians of {ROUNDS} alternated rounds",
         rayon::current_num_threads(),
         if silu { "SiLU" } else { "identity" },
         q8::kernel_name()
@@ -69,9 +85,9 @@ fn run() {
     println!("{:<6} {:>24} {:>6} {:>9} {:>9} {:>7}", "group", "shape", "calls", "f32 ms", "int8 ms", "ratio");
     let (_g, mut rng, (mut tf, mut tq)) = (no_grad(), Rng::seed(3), (0.0, 0.0));
     let (gin, gout) = (Grid::from_range(-0.3, 4.0), Grid::from_range(-0.3, 6.0));
-    for &(group, c, o, k, s, hw, calls) in SHAPES {
+    for &(group, c, o, k, s, hw, calls) in shapes {
         let shape = format!("{c}->{o} k{k} s{s} {hw}x{hw}");
-        if filter.as_ref().is_some_and(|f| f != group && !shape.starts_with(f.as_str())) {
+        if filter.is_some_and(|f| f != group && !shape.starts_with(f)) {
             continue;
         }
         let (x, w, b) = (

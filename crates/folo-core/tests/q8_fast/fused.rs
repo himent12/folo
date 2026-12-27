@@ -177,6 +177,25 @@ fn fused_3x3_strip_and_multipart_1x1_match_exact_reference() {
 }
 
 #[test]
+fn long_3x3_reductions_match_reference_across_full_and_tail_tiles() {
+    let mut rng = Rng::seed(0x3c4);
+    // 128 inputs give 288 packed dot products per output. Exercise the 24-pixel
+    // loop followed by each tail width, with distinct zero points and an add.
+    let grids = [lin_grids(128, 0.007, 0.0001, 17, 1)];
+    for (stride, w) in [(1, 31), (2, 79), (1, 47)] {
+        check_case(
+            &mut rng,
+            (1, 5, w),
+            &grids,
+            (8, 3, stride, 1),
+            (true, false, true, true),
+            &[1, 4],
+            &format!("long 3x3 s{stride} w={w}"),
+        );
+    }
+}
+
+#[test]
 fn packed_multipart_1x1_matches_unpacked_bit_exact() {
     let mut rng = Rng::seed(7099);
     #[rustfmt::skip]
