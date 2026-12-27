@@ -150,6 +150,92 @@ pub trait WorldModel: Module {
     }
 }
 
+/// Define a crate-local, reference-counted handle that delegates every [`WorldModel`] operation.
+///
+/// The CLI and WebAssembly runtime each need a local type to implement `OmniModel` with their own
+/// image detection behavior. Cloning a handle shares the underlying weights, even for a model
+/// without a `Clone` implementation. The empty child name preserves its original checkpoint paths.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! define_shared_world_model {
+    ($name:ident) => {
+        /// A shared model for rollout, detection and planning engines.
+        pub(crate) struct $name<W>(::std::sync::Arc<W>);
+
+        impl<W> $name<W> {
+            /// Store the model once, sharing its weights across engine handles.
+            pub(crate) fn new(model: W) -> Self {
+                Self(::std::sync::Arc::new(model))
+            }
+
+            /// Borrow the original model without cloning its parameters.
+            pub(crate) fn inner(&self) -> &W {
+                self.0.as_ref()
+            }
+        }
+
+        impl<W> Clone for $name<W> {
+            fn clone(&self) -> Self {
+                Self(::std::sync::Arc::clone(&self.0))
+            }
+        }
+
+        impl<W: $crate::WorldModel + 'static> ::folo_nn::Module for $name<W> {
+            fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn ::folo_nn::Module)) {
+                f("", self.inner());
+            }
+        }
+
+        impl<W: $crate::WorldModel + 'static> $crate::WorldModel for $name<W> {
+            fn config(&self) -> &$crate::WorldModelConfig {
+                self.0.config()
+            }
+            fn predict_velocity(
+                &self,
+                x_t: &::folo_core::Tensor,
+                context: &::folo_core::Tensor,
+                t: &::folo_core::Tensor,
+                tau: &::folo_core::Tensor,
+                action: &::folo_core::Tensor,
+            ) -> $crate::Result<$crate::VelocityOutput> {
+                self.0.predict_velocity(x_t, context, t, tau, action)
+            }
+            fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
+                self.0.memory_shape(batch, latent_hw)
+            }
+            fn memory_dtype(&self, default_dtype: ::folo_core::DType) -> ::folo_core::DType {
+                self.0.memory_dtype(default_dtype)
+            }
+            fn predict_velocity_with_memory(
+                &self,
+                x_t: &::folo_core::Tensor,
+                context: &::folo_core::Tensor,
+                t: &::folo_core::Tensor,
+                tau: &::folo_core::Tensor,
+                action: &::folo_core::Tensor,
+                memory: Option<&::folo_core::Tensor>,
+            ) -> $crate::Result<$crate::VelocityOutput> {
+                self.0.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
+            }
+            fn native_sampler(&self) -> Option<$crate::NativeSampler<'_>> {
+                self.0.native_sampler()
+            }
+            fn supports_action_history(&self) -> bool {
+                self.0.supports_action_history()
+            }
+            fn codec(&self) -> &dyn $crate::SpatialCodec {
+                self.0.codec()
+            }
+            fn device(&self) -> ::folo_core::Device {
+                self.0.device()
+            }
+            fn weight_dtype(&self) -> ::folo_core::DType {
+                self.0.weight_dtype()
+            }
+        }
+    };
+}
+
 /// Scalar symmetric logarithm: `sign(x) * ln(1 + |x|)` (compresses multi-order reward magnitudes).
 #[inline]
 pub fn symlog_f32(x: f32) -> f32 {

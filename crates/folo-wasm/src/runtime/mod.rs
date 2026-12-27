@@ -5,14 +5,11 @@ mod codec;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::Arc;
 
-use folo_core::{DType, Device, Tensor};
+use folo_core::Tensor;
 use folo_data::world::{Action, ActionSpace, Environment};
 use folo_gpu::GpuContext;
-use folo_nn::Module;
 use folo_omni::{FoloOmniModel, OmniModel};
-use folo_world::{SpatialCodec, VelocityOutput, WorldModel, WorldModelConfig};
 
 use crate::detector::{Backend, err};
 use crate::world::{WorldPrecision, WorldPrecisionChoice};
@@ -134,80 +131,12 @@ macro_rules! delegate_pl {
 }
 pub(crate) use delegate_pl;
 
-/// Reference-counted model wrapper so rollout, temporal, batched, and planner engines share the
-/// exact same CPU/WebGPU weights with zero buffer duplication.
-pub(crate) struct SharedModel<W>(Arc<W>);
-
-impl<W> SharedModel<W> {
-    pub(crate) fn new(model: W) -> Self {
-        Self(Arc::new(model))
-    }
-}
-
-impl<W> Clone for SharedModel<W> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-impl<W: WorldModel + 'static> Module for SharedModel<W> {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("", self.0.as_ref());
-    }
-}
-
-impl<W: WorldModel + 'static> WorldModel for SharedModel<W> {
-    fn config(&self) -> &WorldModelConfig {
-        self.0.config()
-    }
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-    ) -> folo_world::Result<VelocityOutput> {
-        self.0.predict_velocity(x_t, context, t, tau, action)
-    }
-    fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
-        self.0.memory_shape(batch, latent_hw)
-    }
-    fn memory_dtype(&self, default_dtype: DType) -> DType {
-        self.0.memory_dtype(default_dtype)
-    }
-    fn predict_velocity_with_memory(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-    ) -> folo_world::Result<VelocityOutput> {
-        self.0.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
-    }
-    fn native_sampler(&self) -> Option<folo_world::NativeSampler<'_>> {
-        self.0.native_sampler()
-    }
-    fn supports_action_history(&self) -> bool {
-        self.0.supports_action_history()
-    }
-    fn codec(&self) -> &dyn SpatialCodec {
-        self.0.codec()
-    }
-    fn device(&self) -> Device {
-        self.0.device()
-    }
-    fn weight_dtype(&self) -> DType {
-        self.0.weight_dtype()
-    }
-}
+folo_world::define_shared_world_model!(SharedModel);
 
 impl<W: OmniModel + 'static> OmniModel for SharedModel<W> {
     #[inline]
     fn omni_model(&self) -> &FoloOmniModel {
-        self.0.omni_model()
+        self.inner().omni_model()
     }
 }
 
