@@ -196,38 +196,26 @@ fn spd12_rows(
     out: &mut [u32],
     run: impl Fn(usize, usize, (&mut [u32], &mut [u32], &mut [u32])) + Sync,
 ) {
-    use rayon::prelude::*;
     let total = n * 3 * ohw;
-    let dst = &mut out[..total];
     let threads = if total >= crate::cpu::PAR_MIN { rayon::current_num_threads() } else { 1 };
-    let parallel = threads > 1;
     let rows = ohw / ow;
-    let band = (n * rows / (2 * threads)).max(4);
-    let pack = |(img, output): (usize, &mut [u32])| {
+    // Leave enough bands to balance a batch even when the worker count doesn't divide n.
+    let band = if n == 1 { rows / (2 * threads) } else { rows.div_ceil(threads) }.max(4);
+    crate::cpu::run_par_chunks(&mut out[..total], 3 * ohw, threads > 1, |img, output| {
         let (g0, rest) = output.split_at_mut(ohw);
         let (g1, g2) = rest.split_at_mut(ohw);
-        let pack_band = |first: usize, a: &mut [u32], b: &mut [u32], c: &mut [u32]| {
-            for (dy, ((x, y), z)) in
-                a.chunks_exact_mut(ow).zip(b.chunks_exact_mut(ow)).zip(c.chunks_exact_mut(ow)).enumerate()
-            {
-                run(img, first + dy, (x, y, z));
+        let pack = |i: usize, [a, b, c]: [&mut [u32]; 3]| {
+            let planes = a.chunks_exact_mut(ow).zip(b.chunks_exact_mut(ow)).zip(c.chunks_exact_mut(ow));
+            for (dy, ((x, y), z)) in planes.enumerate() {
+                run(img, i * band + dy, (x, y, z));
             }
         };
-        if parallel && rows > band {
-            g0.par_chunks_mut(ow * band)
-                .zip(g1.par_chunks_mut(ow * band))
-                .zip(g2.par_chunks_mut(ow * band))
-                .enumerate()
-                .for_each(|(i, ((a, b), c))| pack_band(i * band, a, b, c));
+        if threads > 1 && rows > band {
+            crate::cpu::par_chunks3([g0, g1, g2], band * ow, &pack);
         } else {
-            pack_band(0, g0, g1, g2);
+            pack(0, [g0, g1, g2]);
         }
-    };
-    if n > 1 && parallel {
-        dst.par_chunks_exact_mut(3 * ohw).enumerate().for_each(pack);
-    } else {
-        dst.chunks_exact_mut(3 * ohw).enumerate().for_each(pack);
-    }
+    });
 }
 
 /// Pack `[n, h, w]` `u32` `[R, G, B, 0]` pixels directly into `[n, 3, h/2, w/2]` C4 words representing
