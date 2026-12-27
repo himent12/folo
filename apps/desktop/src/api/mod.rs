@@ -142,8 +142,13 @@ impl ModelExportOptions {
 }
 
 macro_rules! unsupported_methods {
-    ($err:expr; $( $(#[$meta:meta])* fn $name:ident(&self $(, $arg:ident : $ty:ty)* ) -> $ret:ty; )+) => {
-        $( $(#[$meta])* fn $name(&self $(, $arg : $ty)*) -> $ret { Err($err) } )+
+    (@fallback $err:expr; $(
+        $(#[$meta:meta])* fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty => $kind:ident $args:tt;
+    )+) => {
+        $( $(#[$meta])* fn $name(&self $(, $arg : $ty)*) -> ApiResult<$ret> {
+            $(let _ = $arg;)*
+            Err($err)
+        } )+
     };
 }
 
@@ -244,113 +249,7 @@ pub trait Backend: Send + Sync + 'static {
         fn model_weights(&self, _id: &str, _etag: Option<&str>) -> ApiResult<Option<Weights>> => "The built-in demo has no weights to run here", hint "Connect to folo serve in Settings to run models in this app.";
     }
 
-    unsupported_methods! { ApiError::new("not_supported", "This server can't train in the cloud");
-        fn cloud_providers(&self) -> ApiResult<Vec<CloudProvider>>;
-        fn cloud_connections(&self) -> ApiResult<Vec<CloudConnection>>;
-        fn connect_cloud(&self, _req: &ConnectCloud) -> ApiResult<CloudConnection>;
-        fn check_cloud(&self, _id: &str) -> ApiResult<CloudConnection>;
-        fn disconnect_cloud(&self, _id: &str) -> ApiResult<()>;
-        fn cloud_offers(&self, _connection: &str, _refresh: bool) -> ApiResult<CloudOfferList>;
-        fn cloud_instances(&self) -> ApiResult<Vec<CloudInstance>>;
-        fn terminate_instance(&self, _id: &str) -> ApiResult<CloudInstance>;
-    }
-
-    unsupported_methods! { no_bench();
-        fn bench_catalog(&self) -> ApiResult<BenchCatalog>;
-        fn benches(&self) -> ApiResult<Vec<Bench>>;
-        fn create_bench(&self, _req: &CreateBench) -> ApiResult<Bench>;
-        fn update_bench(&self, _id: &str, _req: &UpdateBench) -> ApiResult<Bench>;
-        fn delete_bench(&self, _id: &str) -> ApiResult<()>;
-        fn design_bench(&self, _id: &str, _req: &DesignBench) -> ApiResult<BenchDesign>;
-        fn bench_images(&self, _id: &str, _offset: u32, _limit: u32, _condition: Option<(&str, u8)>) -> ApiResult<BenchImagePage>;
-        fn bench_image(&self, _id: &str, _image_id: &str, _condition: Option<(&str, u8)>, _thumb: Option<u32>) -> ApiResult<ImageData>;
-        fn bench_entries(&self, _id: &str) -> ApiResult<Vec<BenchEntry>>;
-        fn bench_entry(&self, _id: &str, _entry_id: &str) -> ApiResult<BenchEntry>;
-        fn start_bench_entry(&self, _id: &str, _req: &StartBenchEntry) -> ApiResult<BenchEntry>;
-        fn send_bench_predictions(&self, _id: &str, _entry_id: &str, _req: &BenchPredictions) -> ApiResult<BenchEntry>;
-        fn finish_bench_entry(&self, _id: &str, _entry_id: &str) -> ApiResult<BenchEntry>;
-        fn bench_result(&self, _id: &str, _entry_id: &str) -> ApiResult<BenchResult>;
-        fn bench_entry_images(&self, _id: &str, _entry_id: &str, _sort: &str, _offset: u32, _limit: u32) -> ApiResult<BenchEntryImagePage>;
-        fn stop_bench_entry(&self, _id: &str, _entry_id: &str) -> ApiResult<BenchEntry>;
-        fn delete_bench_entry(&self, _id: &str, _entry_id: &str) -> ApiResult<()>;
-        fn bench_loops(&self, _id: &str) -> ApiResult<Vec<BenchLoop>>;
-        fn start_bench_loop(&self, _id: &str, _req: &StartBenchLoop) -> ApiResult<BenchLoop>;
-        fn stop_bench_loop(&self, _id: &str, _loop_id: &str) -> ApiResult<BenchLoop>;
-        fn delete_bench_loop(&self, _id: &str, _loop_id: &str) -> ApiResult<()>;
-        fn bench_events(&self, _id: &str) -> ApiResult<BenchSubscription>;
-    }
-
-    unsupported_methods! { ApiError::new("not_supported", "This server does not run coding agents");
-        fn label_agents(&self) -> ApiResult<Vec<LabelAgent>>;
-        fn label_jobs(&self) -> ApiResult<Vec<LabelJob>>;
-        fn update_label_job(&self, _id: &str, _req: &UpdateLabelJob) -> ApiResult<LabelJob>;
-        fn create_label_job(&self, _req: &CreateLabelJob) -> ApiResult<LabelJob>;
-        fn delete_label_job(&self, _id: &str) -> ApiResult<()>;
-        fn import_label_images(&self, _id: &str, _req: &ImportLabelImages) -> ApiResult<LabelImagesAdded>;
-        fn label_images(&self, _id: &str, _offset: u32, _limit: u32) -> ApiResult<LabelImagePage>;
-        fn label_image(&self, _job_id: &str, _image_id: &str, _thumb: Option<u32>) -> ApiResult<ImageData>;
-        fn update_label_image(&self, _job_id: &str, _image_id: &str, _req: &UpdateLabelImage) -> ApiResult<LabelImage>;
-        fn delete_label_image(&self, _job_id: &str, _image_id: &str) -> ApiResult<()>;
-        fn start_labeling(&self, _id: &str, _req: &StartLabeling) -> ApiResult<LabelJob>;
-        fn stop_labeling(&self, _id: &str) -> ApiResult<LabelJob>;
-        fn label_logs(&self, _id: &str) -> ApiResult<RunLogs>;
-        fn label_events(&self, _id: &str) -> ApiResult<LabelSubscription>;
-        fn create_label_dataset(&self, _id: &str, _req: &LabelDatasetRequest) -> ApiResult<Dataset>;
-    }
-
-    unsupported_methods! { no_world();
-        fn world_envs(&self) -> ApiResult<WorldEnvList>;
-        fn start_world_rl(&self, _config: WorldRlConfig, _request_id: &str) -> ApiResult<WorldRlExperiment>;
-        fn world_rl(&self, _id: &str) -> ApiResult<WorldRlExperiment>;
-        fn cancel_world_rl(&self, _id: &str) -> ApiResult<WorldRlExperiment>;
-        fn world_datasets(&self) -> ApiResult<WorldDatasetList>;
-        #[allow(dead_code)]
-        fn world_dataset(&self, _id: &str) -> ApiResult<WorldDataset>;
-        fn world_create_synthetic_dataset(&self, _req: &SyntheticWorldDataset) -> ApiResult<WorldDataset>;
-        fn world_delete_dataset(&self, _id: &str) -> ApiResult<()>;
-        fn world_episodes(&self, _id: &str, _split: Option<Split>, _offset: u64, _limit: u64) -> ApiResult<WorldEpisodePage>;
-        fn world_episode(&self, _id: &str, _episode_id: &str) -> ApiResult<WorldEpisodeDetail>;
-        fn world_episode_frame(&self, _id: &str, _episode_id: &str, _frame: u32) -> ApiResult<ImageData>;
-        fn world_runs(&self) -> ApiResult<WorldRunList>;
-        #[allow(dead_code)]
-        fn world_run(&self, _id: &str) -> ApiResult<WorldRun>;
-        fn world_create_run(&self, _req: &WorldTrainConfig) -> ApiResult<WorldRun>;
-        fn world_stop_run(&self, _id: &str) -> ApiResult<WorldRun>;
-        fn world_delete_run(&self, _id: &str) -> ApiResult<()>;
-        fn world_run_metrics(&self, _id: &str) -> ApiResult<WorldRunMetrics>;
-        fn world_models(&self) -> ApiResult<WorldModelList>;
-        #[allow(dead_code)]
-        fn world_model(&self, _id: &str) -> ApiResult<WorldModel>;
-        fn world_eval_model(&self, _id: &str, _req: &WorldEvalRequest) -> ApiResult<WorldEvalReport>;
-        fn world_export_model(&self, _id: &str, _req: &WorldExportSpec) -> ApiResult<WorldExportResult>;
-        fn world_create_session(&self, _req: &CreateWorldSession) -> ApiResult<WorldSession>;
-        fn world_step_session(&self, _id: &str, _req: &WorldStepRequest) -> ApiResult<WorldStepResponse>;
-        fn world_reset_session(&self, _id: &str, _req: &WorldResetRequest) -> ApiResult<WorldSession>;
-        fn world_rollout_session(&self, _id: &str, _req: &WorldRolloutRequest) -> ApiResult<WorldRolloutResponse>;
-        fn world_session_frame(&self, _id: &str, _key: &str) -> ApiResult<ImageData>;
-        fn world_delete_session(&self, _id: &str) -> ApiResult<()>;
-    }
-
-    unsupported_methods! { no_rl();
-        fn rl_agents(&self) -> ApiResult<Vec<LabelAgent>>;
-        fn rl_base_models(&self) -> ApiResult<Vec<RlBaseModel>>;
-        #[allow(dead_code)]
-        fn register_rl_base_model(&self, _req: &RegisterRlBaseModel) -> ApiResult<RlBaseModel>;
-        fn rl_envs(&self) -> ApiResult<Vec<RlEnv>>;
-        fn generate_rl_envs(&self, _req: &GenerateRlEnvsRequest) -> ApiResult<GenerateRlEnvsResponse>;
-        fn delete_rl_env(&self, _id: &str) -> ApiResult<()>;
-        fn rl_env_preview(&self, _id: &str, _seed: u64) -> ApiResult<Vec<u8>>;
-        fn rl_runs(&self) -> ApiResult<Vec<RlRun>>;
-        fn create_rl_run(&self, _cfg: &RlRunConfig) -> ApiResult<RlRun>;
-        #[allow(dead_code)]
-        fn rl_run(&self, _id: &str) -> ApiResult<RlRun>;
-        fn stop_rl_run(&self, _id: &str) -> ApiResult<RlRun>;
-        fn delete_rl_run(&self, _id: &str) -> ApiResult<()>;
-        fn rl_run_metrics(&self, _id: &str) -> ApiResult<RlRunMetrics>;
-        fn rl_run_events(&self, _id: &str) -> ApiResult<RlSubscription>;
-        fn rl_policies(&self) -> ApiResult<Vec<RlPolicy>>;
-        fn delete_rl_policy(&self, _id: &str) -> ApiResult<()>;
-    }
+    http::optional_routes!(unsupported_methods);
 }
 
 fn no_bench() -> ApiError {
