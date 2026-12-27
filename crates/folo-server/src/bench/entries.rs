@@ -74,7 +74,7 @@ pub(super) fn stop_entry_in(engine: &Engine, slot: &Slot, id: &str) -> Result<Be
             }
             BenchEntryStatus::Stopping => return Ok(entry),
             s => {
-                let msg = format!("entry '{id}' has already ended ({})", status_name(s));
+                let msg = format!("entry '{id}' has already ended ({})", s.as_str());
                 let hint =
                     "nothing to stop; GET /api/bench/benchmarks/{id}/entries/{entry_id} has its result";
                 return Err(Error::conflict("bench_entry_not_active", msg).hint(hint));
@@ -160,17 +160,6 @@ pub(super) fn check_entry_id_free(state: &State, id: &str) -> Result<()> {
         return Err(bad_query(msg).hint("pick a fresh entry_id or omit it to let the server choose one"));
     }
     Ok(())
-}
-
-pub(super) fn status_name(s: BenchEntryStatus) -> &'static str {
-    match s {
-        BenchEntryStatus::Queued => "queued",
-        BenchEntryStatus::Running => "running",
-        BenchEntryStatus::Stopping => "stopping",
-        BenchEntryStatus::Done => "done",
-        BenchEntryStatus::Failed => "failed",
-        BenchEntryStatus::Stopped => "stopped",
-    }
 }
 
 pub(super) fn entry_images(max_images: Option<u32>, images: usize, default: usize) -> Result<usize> {
@@ -371,7 +360,7 @@ impl Benches {
         let mut state = slot.live()?;
         let st = state.entry(entry_id)?.entry.status;
         if st.is_active() {
-            let msg = format!("entry '{entry_id}' is still {}", status_name(st));
+            let msg = format!("entry '{entry_id}' is still {}", st.as_str());
             let hint = "stop it first: POST /api/bench/benchmarks/{id}/entries/{entry_id}/stop";
             return Err(Error::conflict("bench_entry_active", msg).hint(hint));
         }
@@ -394,7 +383,7 @@ fn done_entry(slot: &Slot, entry_id: &str) -> Result<BenchEntry> {
     let e = state.entry(entry_id)?;
     if e.entry.status != BenchEntryStatus::Done {
         let msg =
-            format!("entry '{entry_id}' is {}: it has a result once it is done", status_name(e.entry.status));
+            format!("entry '{entry_id}' is {}: it has a result once it is done", e.entry.status.as_str());
         return Err(Error::conflict("bench_entry_not_done", msg));
     }
     Ok(e.entry.clone())

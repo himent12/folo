@@ -1,20 +1,12 @@
 //! The human output of `folo label` (stdout, or stderr with `--json`).
 
-use folo_api::{LabelJobStatus, LabelOutcome};
+use folo_api::LabelOutcome;
 use folo_mcp::types::{
     LabelAgentsResult, LabelImageSummary, LabelImagesAddedResult, LabelJobSummary, LabelStatusResult,
     ReviewLabelImagesResult,
 };
 
 use crate::output::Out;
-
-pub(super) fn status_name(s: LabelJobStatus) -> &'static str {
-    match s {
-        LabelJobStatus::Idle => "idle",
-        LabelJobStatus::Running => "running",
-        LabelJobStatus::Stopping => "stopping",
-    }
-}
 
 /// Print the installed agent and its model defaults or an installation hint.
 #[allow(clippy::too_many_arguments)]
@@ -63,7 +55,7 @@ pub(super) fn jobs(jobs: &[LabelJobSummary], out: Out) {
     }
     out.human(format!("{:<10} {:<8} {:>7} {:>7} {:>6}  name", "id", "status", "images", "labeled", "failed"));
     for j in jobs {
-        let (st, c) = (status_name(j.status), &j.counts);
+        let (st, c) = (j.status.as_str(), &j.counts);
         out.human(format!(
             "{:<10} {st:<8} {:>7} {:>7} {:>6}  {}",
             j.id, c.images, c.labeled, c.failed, j.name
@@ -91,12 +83,12 @@ pub(super) fn started(r: &folo_api::LabelJob, out: Out) {
             );
             out.human(format!("{}: {ag} ({m}, {eff} effort) labels {} images", r.id, run.total));
         }
-        None => out.human(format!("{}: {}", r.id, status_name(r.status))),
+        None => out.human(format!("{}: {}", r.id, r.status.as_str())),
     }
 }
 
 pub(super) fn status(r: &LabelStatusResult, out: Out) {
-    let (c, st, rev) = (&r.counts, status_name(r.status), r.reviewed.map_or("?".into(), |n| n.to_string()));
+    let (c, st, rev) = (&r.counts, r.status.as_str(), r.reviewed.map_or("?".into(), |n| n.to_string()));
     out.human(format!(
         "{} ({}) {st}: {} images, {} labeled ({rev} reviewed), {} pending, {} failed, {} boxes",
         r.id, r.name, c.images, c.labeled, c.pending, c.failed, c.boxes

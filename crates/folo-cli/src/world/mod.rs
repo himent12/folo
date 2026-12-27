@@ -833,12 +833,7 @@ fn describe_api_action_space(space: &WorldActionSpace) -> String {
 }
 
 pub(crate) fn solver_name(solver: OdeSolver) -> &'static str {
-    match solver {
-        OdeSolver::Euler => "euler",
-        OdeSolver::Midpoint => "midpoint",
-        OdeSolver::Heun => "heun",
-        OdeSolver::UniPc2 => "unipc2",
-    }
+    solver.to_api().as_str()
 }
 
 pub(crate) fn format_bytes(bytes: u64) -> String {

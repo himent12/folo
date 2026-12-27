@@ -292,10 +292,7 @@ fn inspect(args: WorldVaeInspectArgs, out: Out) -> Result<(), CliError> {
         .ok_or_else(|| rt_err("invalid_weights", "world-vae `.folo` file is missing custom metadata"))?;
     let bytes = std::fs::metadata(&args.model).map(|m| m.len()).unwrap_or(0);
     let params = count_model_params(&file, |_| false);
-    let kind = match cm.kind {
-        FileKind::Weights => "weights",
-        FileKind::Checkpoint => "checkpoint",
-    };
+    let kind = cm.kind.as_str();
     let precision = cm.dtype.as_str().to_ascii_lowercase();
     let arch = meta.vae.arch_name();
 

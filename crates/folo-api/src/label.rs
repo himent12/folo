@@ -76,9 +76,9 @@ api_enums! {
     #[serde(rename_all = "lowercase")]
     [Default]
     LabelJobStatus {
-        #[default] Idle => "No agent run is active.",
-        Running => "An agent run is labeling images.",
-        Stopping => "A stop was requested; the calls in flight are being ended.",
+        #[default] Idle = "idle" => "No agent run is active.",
+        Running = "running" => "An agent run is labeling images.",
+        Stopping = "stopping" => "A stop was requested; the calls in flight are being ended.",
     }
     /// How hard the agent's model thinks per call (the CLIs' reasoning effort).
     #[serde(rename_all = "lowercase")]

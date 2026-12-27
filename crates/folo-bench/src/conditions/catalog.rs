@@ -181,7 +181,7 @@ pub fn markdown_table() -> String {
     );
     for c in Condition::ALL {
         let (param, values) = c.parameters();
-        let group = serde_group(c.group());
+        let group = c.group().as_str();
         s.push_str(&format!("| `{}` | {} | {group} | {} | {param} |", c.id(), c.name(), c.description()));
         for v in values {
             s.push_str(&format!(" {v} |"));
@@ -189,15 +189,4 @@ pub fn markdown_table() -> String {
         s.push('\n');
     }
     s
-}
-
-fn serde_group(g: BenchConditionGroup) -> &'static str {
-    match g {
-        BenchConditionGroup::Light => "light",
-        BenchConditionGroup::Blur => "blur",
-        BenchConditionGroup::Noise => "noise",
-        BenchConditionGroup::Medium => "medium",
-        BenchConditionGroup::Digital => "digital",
-        BenchConditionGroup::Geometry => "geometry",
-    }
 }

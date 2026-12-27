@@ -58,7 +58,7 @@ pub fn run(cmd: LabelCommand, out: Out) -> Result<(), CliError> {
         LabelCommand::Stop(a) => {
             let r = open(&a.conn, false)?.labels.stop_run(&a.job).map_err(api_error)?;
             out.record(&r);
-            out.human(format!("{}: {}", r.job_id, print::status_name(r.status)));
+            out.human(format!("{}: {}", r.job_id, r.status.as_str()));
         }
         LabelCommand::Status(a) => {
             if !bounds::LABEL_LOG.contains_u64(u64::from(a.log)) {

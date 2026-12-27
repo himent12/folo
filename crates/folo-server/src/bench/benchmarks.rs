@@ -18,7 +18,6 @@ use crate::label::{check_name, check_text};
 use crate::store::{ImageData, Store};
 use crate::util::{fnv1a, unique_id, unix_now};
 
-use super::entries::status_name;
 use super::state::{
     BenchFile, ImageRecord, Slot, State, VERSION, image_not_found, lock, next_created, write_json,
 };
@@ -224,7 +223,7 @@ impl Benches {
         let mut state = slot.live()?;
         if plan.is_some() {
             let frozen = state.frozen_by().map(|e| (
-                format!("benchmark '{id}' has a {} entry ('{}'): its plan is fixed while it has done or active entries (entries compare only on one plan)", status_name(e.status), e.name),
+                format!("benchmark '{id}' has a {} entry ('{}'): its plan is fixed while it has done or active entries (entries compare only on one plan)", e.status.as_str(), e.name),
                 "delete its done entries and stop its active ones first, or make a new benchmark with this plan",
             )).or_else(|| state.active_loop().map(|lp| (
                 format!("benchmark '{id}' has an active loop ('{}'): its plan is fixed while a loop is running", lp.name),

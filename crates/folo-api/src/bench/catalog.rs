@@ -11,12 +11,12 @@ api_enums! {
     #[serde(rename_all = "lowercase")]
     [Hash]
     BenchConditionGroup {
-        Light => "Too little or too much light, flat contrast.",
-        Blur => "Defocus and motion.",
-        Noise => "Sensor noise.",
-        Medium => "What is between the camera and the scene: haze, fog, murky water, a colour cast.",
-        Digital => "What the pipeline does to the image: compression, low resolution.",
-        Geometry => "Where the objects are: far away, partly hidden.",
+        Light = "light" => "Too little or too much light, flat contrast.",
+        Blur = "blur" => "Defocus and motion.",
+        Noise = "noise" => "Sensor noise.",
+        Medium = "medium" => "What is between the camera and the scene: haze, fog, murky water, a colour cast.",
+        Digital = "digital" => "What the pipeline does to the image: compression, low resolution.",
+        Geometry = "geometry" => "Where the objects are: far away, partly hidden.",
     }
     /// An axis of the score. docs/BENCH.md defines each one.
     #[serde(rename_all = "snake_case")]
