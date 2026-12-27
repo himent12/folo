@@ -266,8 +266,8 @@ fn yolo_soft_scores_rejects_ambiguous_basenames_alias_collisions_and_normalizes_
         sidecar_lines(&[(" a.png", true, "0.33"), ("a.png", true, "0.88")]),
     );
     let ds_ws = open(d_ws.path()).unwrap();
-    assert_eq!(find_entry_weights(&ds_ws.train, "/ a.png").1, Some(vec![0.33]));
-    assert_eq!(find_entry_weights(&ds_ws.train, "/a.png").1, Some(vec![0.88]));
+    assert_eq!(find_entry_weights(&ds_ws.train, " a.png").1, Some(vec![0.33]));
+    assert_eq!(find_entry_weights(&ds_ws.train, "a.png").1, Some(vec![0.88]));
 }
 
 #[test]

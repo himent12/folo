@@ -120,13 +120,13 @@ pub fn write_voc_item(r: &Path, stem: &str, sz: (u32, u32), rgb: [u8; 3], objs: 
     write(&r.join(format!("Annotations/{stem}.xml")), voc_xml(&img, Some(sz), objs));
 }
 
-/// Returns `(box_count, weights)` for the entry in `split` whose normalized path ends with `suffix`.
+/// Returns `(box_count, weights)` for the entry in `split` whose last path components match `suffix`.
 #[track_caller]
 pub fn find_entry_weights(split: &FileDataset, suffix: &str) -> (usize, Option<Vec<f32>>) {
     let idx = split
         .entries()
         .iter()
-        .position(|e| e.image.to_string_lossy().replace('\\', "/").ends_with(suffix))
+        .position(|e| e.image.ends_with(suffix))
         .unwrap_or_else(|| panic!("missing image matching {suffix}"));
     (split.boxes(idx).len(), split.weights(idx).map(|w| w.to_vec()))
 }

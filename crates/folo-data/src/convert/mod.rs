@@ -97,7 +97,7 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
             std::fs::write(&p, format_yolo_labels(&e.boxes)).map_err(|err| DataError::io(&p, err))
         })?;
         for (e, name) in d.entries().iter().zip(&names) {
-            append_sidecar_row(&mut sidecar, &format!("images/{split}/{name}"), e.weights.as_deref())?;
+            append_sidecar_row(&mut sidecar, e.weights.as_deref(), || format!("images/{split}/{name}"))?;
         }
         let _ = writeln!(yaml_splits, "{split}: images/{split}");
         splits[split as usize] = d.len();
@@ -119,9 +119,13 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
     Ok(Converted { root: out.to_path_buf(), format: to, splits, boxes })
 }
 
-pub(crate) fn append_sidecar_row(out: &mut String, img_rel: &str, weights: Option<&[f32]>) -> Result<()> {
+pub(crate) fn append_sidecar_row<P: AsRef<str>>(
+    out: &mut String,
+    weights: Option<&[f32]>,
+    image_path: impl FnOnce() -> P,
+) -> Result<()> {
     if let Some(ws) = weights.filter(|w| !w.is_empty()) {
-        out.push_str(&format_sidecar_row(img_rel, ws)?);
+        out.push_str(&format_sidecar_row(image_path().as_ref(), ws)?);
         out.push('\n');
     }
     Ok(())

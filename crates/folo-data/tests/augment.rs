@@ -527,7 +527,8 @@ fn photometric_ops_properties_and_zero_prob_noop() {
         let frac = erased.image.data.as_chunks::<3>().0.iter().filter(|&&p| p == [PAD_VALUE; 3]).count()
             as f32
             / 10_000.0;
-        assert!((0.005..=0.12).contains(&frac) && erased.boxes.len() == 1, "seed {seed} frac {frac}");
+        assert!(frac > 0.005 && frac <= 0.12, "seed {seed} painted fraction {frac}");
+        assert_eq!(erased.boxes.len(), 1);
     }
 
     let ds = in_mem_ds(vec![random_rect_sample(1, 64, 64, 3)], &["a", "a", "a", "a"], Split::Train);

@@ -106,7 +106,7 @@ fn visit(ds: &LoadedDataset, mut f: impl FnMut(&str, Content) -> Result<()>) -> 
             label.clear();
             write_label(&mut label, &e.boxes);
             f(&format!("labels/{split}/{i:0digits$}.txt"), Content::Text(&label))?;
-            append_sidecar_row(&mut sidecar, &img_rel, e.weights.as_deref())?;
+            append_sidecar_row(&mut sidecar, e.weights.as_deref(), || &img_rel)?;
         }
     }
     if !sidecar.is_empty() {

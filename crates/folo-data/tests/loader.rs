@@ -554,6 +554,9 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
         ([6, 3, 288, 512], [0.0, 0.0], [112.0, 0.0], [0.0, 64.0])
     );
     assert!((vb.meta[0].ratio[0] - 0.4).abs() < 1e-6 && (vb.meta[1].ratio[0] - 0.45).abs() < 1e-6);
+    for (k, m) in vb.meta.iter().enumerate() {
+        assert_eq!(m.index, k);
+    }
     assert_unmap_batch_boxes(&vb, ds.as_ref(), 512, 288, 1e-3);
 
     let bar_ds = in_mem_ds(

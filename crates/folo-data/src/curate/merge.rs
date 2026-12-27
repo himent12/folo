@@ -341,11 +341,9 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
                 if os_renamed && !already_renamed {
                     renamed_collisions += 1;
                 }
-                append_sidecar_row(
-                    &mut sidecar,
-                    &format!("images/{split}/{final_stem}{ext}"),
-                    item.entry().weights.as_deref(),
-                )?;
+                append_sidecar_row(&mut sidecar, item.entry().weights.as_deref(), || {
+                    format!("images/{split}/{final_stem}{ext}")
+                })?;
             }
         } else {
             items.par_iter().zip(&resolved).try_for_each(|(item, (stem, ext, _))| {
@@ -358,11 +356,9 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
                 )
             })?;
             for (item, (stem, ext, _)) in items.iter().zip(&resolved) {
-                append_sidecar_row(
-                    &mut sidecar,
-                    &format!("images/{split}/{stem}{ext}"),
-                    item.entry().weights.as_deref(),
-                )?;
+                append_sidecar_row(&mut sidecar, item.entry().weights.as_deref(), || {
+                    format!("images/{split}/{stem}{ext}")
+                })?;
             }
         }
 
