@@ -466,6 +466,11 @@ impl FoloApp {
                         if let Some(list) = this.world.runs.ready_mut() {
                             list.runs.retain(|x| x.id != run.id);
                             list.runs.insert(0, run);
+                        } else {
+                            // Datasets can be ready before the first run list. Keep the
+                            // acknowledged run visible while the full list catches up.
+                            this.world.runs = Load::Ready(WorldRunList { runs: vec![run] });
+                            this.refresh_world_runs(cx);
                         }
                         this.world.selected_run_id = Some(id.clone());
                         this.ensure_world_run_metrics(&id, cx);

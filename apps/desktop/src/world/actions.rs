@@ -342,22 +342,9 @@ impl FoloApp {
             },
             cx,
         );
-        self.world_fetch_if_needed(
-            |w| &mut w.runs,
-            Backend::world_runs,
-            |t, r, cx| {
-                if let Ok(l) = &r
-                    && t.world.selected_run_id.is_none()
-                {
-                    t.world.selected_run_id = l.runs.first().map(|r| r.id.clone());
-                }
-                t.world.runs = r.into();
-                if let Some(id) = t.world.selected_run_id.clone() {
-                    t.ensure_world_run_metrics(&id, cx);
-                }
-            },
-            cx,
-        );
+        if self.world.runs.needs_fetch() {
+            self.refresh_world_runs(cx);
+        }
         self.world_fetch_if_needed(
             |w| &mut w.models,
             Backend::world_models,
@@ -391,9 +378,13 @@ impl FoloApp {
         }
     }
 
-    fn refresh_world_runs(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_world_runs(&mut self, cx: &mut Context<Self>) {
         if !self.world_on() || self.hold_loading || self.world.runs_polling {
             return;
+        }
+        let initial = self.world.runs.ready().is_none();
+        if initial {
+            self.world.runs = Load::Loading;
         }
         self.world.runs_polling = true;
         let epoch = self.world.epoch;
@@ -411,8 +402,14 @@ impl FoloApp {
                     this.refresh_world_runs(cx);
                     return;
                 }
-                let Ok(next_list) = r else {
-                    return;
+                let next_list = match r {
+                    Ok(list) => list,
+                    Err(e) => {
+                        if initial {
+                            this.world.runs = Load::Failed(e);
+                        }
+                        return;
+                    }
                 };
                 let prev_active: HashSet<String> = this
                     .world
@@ -447,7 +444,9 @@ impl FoloApp {
                     }
                 }
                 if let Some(id) = this.world.selected_run_id.clone() {
-                    if this
+                    if initial {
+                        this.ensure_world_run_metrics(&id, cx);
+                    } else if this
                         .world
                         .runs
                         .ready()

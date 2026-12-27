@@ -538,6 +538,33 @@ fn failed_final_refresh_keeps_the_chart_and_offers_retry_after_polling_stops() {
 }
 
 #[test]
+fn a_run_created_during_the_initial_list_read_survives_the_delayed_empty_reply() {
+    let (api, mut h) = open_world_spy(true, WorldTab::Runs);
+    let previous = h.read(|t| t.world_runs().len());
+    let polls = api.runs_poll_count.load(Ordering::SeqCst);
+    *api.runs_override.lock().unwrap() = Some(WorldRunList { runs: vec![] });
+    let release = CallGate::hold(&api.runs_gate, &mut h, |t, cx| {
+        t.world.runs = Load::Idle;
+        t.world.selected_run_id = None;
+        t.ensure_world(cx);
+    });
+    *api.runs_override.lock().unwrap() = None;
+    h.step_held(1, |t, w, cx| t.world_open_new_run_form(w, cx));
+    h.step_cx(1, |t, cx| t.world_submit_new_run_form(cx));
+    let id = h.upd(|t| t.world.selected_run_id.clone()).expect("new run is selected");
+    assert!(h.upd(|t| t.world_runs().iter().any(|r| r.id == id)));
+    release.send(()).unwrap();
+    h.settle();
+    assert_eq!(api.runs_poll_count.load(Ordering::SeqCst), polls + 2);
+    h.check(|t| {
+        t.world_runs().len() == previous + 1
+            && t.world_runs().iter().any(|r| r.id == id)
+            && t.world.selected_run_id.as_ref() == Some(&id)
+            && t.world.run_metrics[&id].ready().is_some()
+    });
+}
+
+#[test]
 fn a_poll_started_before_deletion_cannot_restore_a_removed_world_run() {
     let (api, mut h) = open_world_spy(true, WorldTab::Runs);
     let deleted = "wrun_b202";
