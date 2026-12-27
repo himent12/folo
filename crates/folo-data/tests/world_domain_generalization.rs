@@ -6,7 +6,7 @@
 mod common;
 
 use common::assert_f32_bits_eq;
-use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch};
+use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch, sequence_config};
 use common::world::{
     discrete_episode, discrete_world_ds, find_planar_color_bbox, write_discrete_world_manifest,
     write_loose_ep,
@@ -40,15 +40,7 @@ fn static_boxes(episodes: usize, length: usize) -> Arc<MultiWorldDataset> {
 }
 
 fn box_loader(size: u32, batch_size: usize) -> SequenceLoaderConfig {
-    SequenceLoaderConfig {
-        batch_size,
-        context_len: 2,
-        rollout_len: 2,
-        size: [size, size],
-        load_boxes: true,
-        workers: 0,
-        ..Default::default()
-    }
+    SequenceLoaderConfig { load_boxes: true, ..sequence_config(batch_size, 2, 2, [size, size]) }
 }
 
 /// Builds a deterministic dataset where each episode has identical frames across time so temporal
@@ -224,15 +216,10 @@ fn sequence_augment_grayscale_blur_crop_and_translate_box_alignment() {
 
     // 1. Grayscale produces R == G == B on every pixel.
     let gray_cfg = SequenceLoaderConfig {
-        batch_size: 2,
-        context_len: 2,
-        rollout_len: 2,
-        size: [64, 64],
         augment: Some(SequenceAugmentConfig { gray_prob: 1.0, ..Default::default() }),
         u8_frames: true,
-        workers: 0,
         shuffle: false,
-        ..Default::default()
+        ..sequence_config(2, 2, 2, [64, 64])
     };
     let gb = load_epoch(wrapped.clone(), gray_cfg, 0);
     let plane = 64 * 64;
@@ -685,16 +672,11 @@ fn review_regressions_spawn_clearance_edge_translate_zero_shift_lut_and_crop_ram
     let crop_ram_loader = SequenceLoader::new(
         counting.clone(),
         SequenceLoaderConfig {
-            batch_size: 2,
-            context_len: 2,
-            rollout_len: 2,
-            size: [32, 32],
             cache: CacheMode::Ram,
             augment: Some(SequenceAugmentConfig { crop_scale: [0.7, 0.9], ..Default::default() }),
             u8_frames: true,
-            workers: 0,
             seed: 123,
-            ..Default::default()
+            ..sequence_config(2, 2, 2, [32, 32])
         },
     )
     .unwrap();

@@ -29,12 +29,6 @@ pub fn write_frames(dir: &Path, count: usize, w: u32, h: u32, base: u8) {
     }
 }
 
-/// Writes a loose episode directory containing `n` frames under `frames/` and `log_name`.
-pub fn make_ep(dir: &Path, n: usize, w: u32, h: u32, base: u8, log_name: &str, log_body: &str) {
-    write_frames(&dir.join("frames"), n, w, h, base);
-    write(&dir.join(log_name), log_body);
-}
-
 /// Writes a loose episode directory from explicit `Option<Image>` frames (`None` writes invalid PNG bytes).
 pub fn write_loose_ep(ep_dir: &Path, frames: &[Option<Image>], steps_jsonl: &str, meta_json: Option<&str>) {
     for (i, image) in frames.iter().enumerate() {
@@ -165,11 +159,23 @@ pub fn find_planar_color_bbox(
         &frames_u8[off + plane..off + 2 * plane],
         &frames_u8[off + 2 * plane..off + 3 * plane],
     );
+    pixel_bounds(w, h, 0, |x, y| {
+        let i = y * w + x;
+        pred(r_ch[i], g_ch[i], b_ch[i])
+    })
+}
+
+/// Half-open bounds of the matching pixels, optionally skipping a header above `y_min`.
+pub fn pixel_bounds(
+    w: usize,
+    h: usize,
+    y_min: usize,
+    matches: impl Fn(usize, usize) -> bool,
+) -> Option<[usize; 4]> {
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
-    for y in 0..h {
+    for y in y_min..h {
         for x in 0..w {
-            let i = y * w + x;
-            if pred(r_ch[i], g_ch[i], b_ch[i]) {
+            if matches(x, y) {
                 x0 = x0.min(x);
                 y0 = y0.min(y);
                 x1 = x1.max(x + 1);

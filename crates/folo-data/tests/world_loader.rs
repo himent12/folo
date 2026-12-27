@@ -1,6 +1,6 @@
 mod common;
 
-use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch};
+use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch, sequence_config};
 use common::world::{discrete_episode, discrete_world_ds};
 use folo_data::world::{
     ActionSpace, DoneFlag, EpisodeTransitions, FlipActionMap, FrameNormalize, InMemoryEpisode,
@@ -55,16 +55,11 @@ fn deterministic_bit_exact_across_worker_counts() {
         (true, FrameNormalize::ZeroToOne),
     ] {
         let base_cfg = SequenceLoaderConfig {
-            batch_size: 4,
-            context_len: 3,
-            rollout_len: 2,
-            size: [24, 16],
             augment: Some(aug.clone()),
             u8_frames,
             normalize,
-            workers: 0,
             seed: 12345,
-            ..Default::default()
+            ..sequence_config(4, 3, 2, [24, 16])
         };
         let ref_batches = load_epoch(ds.clone(), base_cfg.clone(), 2);
         assert!(!ref_batches.is_empty());
@@ -119,22 +114,17 @@ fn stride_padding_continuous_flip_center_crop_and_drop_last() {
         episodes,
     });
     let cfg = SequenceLoaderConfig {
-        batch_size: 3,
-        context_len: 3,
-        rollout_len: 2,
         frame_stride: 2,
-        size: [16, 16],
         resize_mode: ResizeMode::CenterCrop,
         augment: Some(SequenceAugmentConfig {
             flip_lr: 1.0,
             flip_action_map: Some(FlipActionMap::ContinuousNegate { dims: vec![0] }),
             ..SequenceAugmentConfig::default()
         }),
-        workers: 0,
         shuffle: false,
         drop_last: true,
         seed: 7,
-        ..Default::default()
+        ..sequence_config(3, 3, 2, [16, 16])
     };
     let b0 = load_epoch(ds.clone(), cfg.clone(), 0);
     let b4 = load_epoch(ds, SequenceLoaderConfig { workers: 4, ..cfg }, 0);
@@ -153,15 +143,7 @@ fn stride_padding_continuous_flip_center_crop_and_drop_last() {
 fn start_padding_modes_and_masks() {
     let ds = make_dataset(&[6]);
     let (t_len, plane) = (5usize, 24 * 16);
-    let base = SequenceLoaderConfig {
-        batch_size: 8,
-        context_len: 3,
-        rollout_len: 2,
-        size: [24, 16],
-        shuffle: false,
-        workers: 0,
-        ..Default::default()
-    };
+    let base = SequenceLoaderConfig { shuffle: false, ..sequence_config(8, 3, 2, [24, 16]) };
 
     let padded_batch = |cfg, windows| {
         let loader = SequenceLoader::new(ds.clone(), cfg).unwrap();
@@ -199,15 +181,11 @@ fn start_padding_modes_and_masks() {
 fn never_crosses_episode_boundaries() {
     let ds = make_dataset(&[5, 5, 5]);
     let cfg = SequenceLoaderConfig {
-        batch_size: 4,
-        context_len: 2,
-        rollout_len: 2,
-        size: [24, 16],
         start_padding: StartPadding::None,
         u8_frames: true,
         shuffle: false,
         workers: 2,
-        ..Default::default()
+        ..sequence_config(4, 2, 2, [24, 16])
     };
     let loader = SequenceLoader::new(ds, cfg).unwrap();
     assert_eq!(loader.windows_per_epoch(), 6);
@@ -239,15 +217,11 @@ fn never_crosses_episode_boundaries() {
 fn ram_cache_parity_and_early_drop_cleanup() {
     let ds = make_dataset(&[9, 7, 11, 8]);
     let base_cfg = SequenceLoaderConfig {
-        batch_size: 3,
-        context_len: 2,
-        rollout_len: 2,
-        size: [16, 16],
         resize_mode: ResizeMode::Letterbox,
         sampling: WindowSampling::UniformEpisodes,
         workers: 2,
         seed: 99,
-        ..Default::default()
+        ..sequence_config(3, 2, 2, [16, 16])
     };
     let uncached = SequenceLoader::new(ds.clone(), base_cfg.clone()).unwrap();
     let cached =
@@ -255,18 +229,9 @@ fn ram_cache_parity_and_early_drop_cleanup() {
     assert_eq!(cached.windows_per_epoch(), 4);
     assert_batches_bit_exact(&collect_epoch(&uncached, 1), &collect_epoch(&cached, 1), "RamCache vs None");
 
-    let big = SequenceLoader::new(
-        ds,
-        SequenceLoaderConfig {
-            batch_size: 1,
-            context_len: 2,
-            rollout_len: 2,
-            size: [24, 16],
-            workers: 4,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let big =
+        SequenceLoader::new(ds, SequenceLoaderConfig { workers: 4, ..sequence_config(1, 2, 2, [24, 16]) })
+            .unwrap();
     for _ in 0..3 {
         let mut it = big.epoch(0);
         assert_eq!(it.next().unwrap().unwrap().len(), 1);
@@ -307,15 +272,7 @@ fn terminal_oversample_repeats_only_terminated_and_is_worker_deterministic() {
         );
     }
 
-    let base = SequenceLoaderConfig {
-        batch_size: 4,
-        context_len: 3,
-        rollout_len: 1,
-        size: [16, 16],
-        workers: 0,
-        seed: 77,
-        ..Default::default()
-    };
+    let base = SequenceLoaderConfig { seed: 77, ..sequence_config(4, 3, 1, [16, 16]) };
     assert_eq!(SequenceLoader::new(ds.clone(), base.clone()).unwrap().windows_per_epoch(), 10);
 
     let os_cfg = SequenceLoaderConfig { terminal_oversample: 4, ..base.clone() };

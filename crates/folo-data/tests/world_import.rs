@@ -1,6 +1,6 @@
 mod common;
 
-use common::world::{assert_world_clean as assert_clean, make_ep, synth_frame, write_frames};
+use common::world::{assert_world_clean as assert_clean, synth_frame, write_frames};
 use common::{save_img, write};
 use folo_data::world::{
     ActionLogMapping, ActionSpace, DoneFlag, EnvConfig, FlipActionMap, FrameCodec, ResizeMode,
@@ -11,6 +11,18 @@ use folo_data::world::{
 use folo_data::{DataError, ImageFormat};
 use folo_test_support::TestDir;
 use std::path::{Path, PathBuf};
+
+/// Write the numbered frames and their action log, returning the episode root for import.
+fn log_episode(
+    dir: PathBuf,
+    (count, [w, h], seed): (usize, [u32; 2], u8),
+    file: &str,
+    body: &str,
+) -> PathBuf {
+    write_frames(&dir.join("frames"), count, w, h, seed);
+    write(&dir.join(file), body);
+    dir
+}
 
 #[cfg(windows)]
 fn create_ffmpeg_stub(tmp: &TestDir, pre_frames: &Path) -> PathBuf {
@@ -50,13 +62,9 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
     let cfg0 = WorldImportConfig { val_fraction: 0.0, ..Default::default() };
 
     // 1. CSV discrete string names -> packed .fep + flip map inference.
-    let s1 = tmp.join("ep_drive");
-    make_ep(
-        &s1,
-        5,
-        24,
-        16,
-        10,
+    let s1 = log_episode(
+        tmp.join("ep_drive"),
+        (5, [24, 16], 10),
         "actions.csv",
         "step,action,reward,done\n0,right,0.5,running\n1,left,1.0,0\n2,stay,-0.25,false\n3,left,2.0,terminated\n",
     );
@@ -85,8 +93,12 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
     );
 
     // 2. CSV discrete ints -> loose JPEG frames + Letterbox resize + meta.json.
-    let s2 = tmp.join("ep_ints");
-    make_ep(&s2, 4, 32, 20, 40, "actions.csv", "action,reward,done\n0,0.0,0\n2,1.5,false\n1,-0.5,2\n");
+    let s2 = log_episode(
+        tmp.join("ep_ints"),
+        (4, [32, 20], 40),
+        "actions.csv",
+        "action,reward,done\n0,0.0,0\n2,1.5,false\n1,-0.5,2\n",
+    );
     write(&s2.join("meta.json"), r#"{"source":"unit"}"#);
     let o2 = tmp.join("o2");
     let r2 = import_frames_with_log(
@@ -118,13 +130,9 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
     );
 
     // 3. JSONL continuous arrays (RawRgb24 + CenterCrop) & CSV multi-col continuous (`steer,throttle`).
-    let s3 = tmp.join("ep_jsonl");
-    make_ep(
-        &s3,
-        4,
-        28,
-        20,
-        70,
+    let s3 = log_episode(
+        tmp.join("ep_jsonl"),
+        (4, [28, 20], 70),
         "steps.jsonl",
         "{\"action\":[-0.75, 0.25],\"reward\":0.1,\"done\":\"running\"}\n{\"action\":[0.0, 0.8],\"reward\":0.2,\"done\":false}\n{\"action\":[0.5, -0.5],\"reward\":1.0,\"done\":\"truncated\"}\n",
     );
@@ -155,13 +163,9 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
     );
     assert_clean(&o3);
 
-    let s4 = tmp.join("ep_csv_cont");
-    make_ep(
-        &s4,
-        4,
-        16,
-        16,
-        100,
+    let s4 = log_episode(
+        tmp.join("ep_csv_cont"),
+        (4, [16, 16], 100),
         "actions.csv",
         "step,steer,throttle,reward,terminated,truncated\n0,-0.8,1.0,0.0,false,false\n1,0.2,0.5,0.5,false,false\n2,0.8,0.0,1.0,true,false\n",
     );
@@ -171,8 +175,12 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
     assert_clean(&o4);
 
     // 4. Timestamp alignment: Nearest vs Previous (causal ZOH).
-    let s_ts = tmp.join("ep_ts");
-    make_ep(&s_ts, 5, 16, 16, 15, "actions.csv", "timestamp_ms,action\n0,left\n120,right\n310,stay\n");
+    let s_ts = log_episode(
+        tmp.join("ep_ts"),
+        (5, [16, 16], 15),
+        "actions.csv",
+        "timestamp_ms,action\n0,left\n120,right\n310,stay\n",
+    );
     let explicit = ActionSpace::Discrete { names: vec!["left".into(), "right".into(), "stay".into()] };
     for (mode, tag, want) in [
         (TimestampAlignMode::Nearest, "near", vec![0, 1, 1, 2]),
@@ -218,7 +226,12 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
         for (s, a) in acts.iter().enumerate() {
             csv.push_str(&format!("{a},{:.1},{}\n", s as f32 * 0.5, usize::from(s + 1 == acts.len())));
         }
-        make_ep(&root.join(format!("ep_{}", i + 1)), 4, 16, 16, (i as u8 + 1) * 30, "actions.csv", &csv);
+        log_episode(
+            root.join(format!("ep_{}", i + 1)),
+            (4, [16, 16], (i as u8 + 1) * 30),
+            "actions.csv",
+            &csv,
+        );
     }
     let mcfg = WorldImportConfig { val_fraction: 0.2, seed: 42, ..Default::default() };
     let (oa, ob) = (tmp.join("oa"), tmp.join("ob"));
@@ -503,13 +516,9 @@ fn infer_flip_action_map_and_import_validation_regressions() {
             .contains("invalid episode id")
     );
 
-    let bnd = tmp.join("bnd");
-    make_ep(
-        &bnd,
-        3,
-        16,
-        16,
-        20,
+    let bnd = log_episode(
+        tmp.join("bnd"),
+        (3, [16, 16], 20),
         "actions.csv",
         "episode_id,timestamp,frame_path,action\nep0,2.5,frames/000002.png,stay\nep0,0.0,frames/000000.png,left\nep0,1.0,frames/000001.png,right\n",
     );
@@ -529,8 +538,8 @@ fn infer_flip_action_map_and_import_validation_regressions() {
 
     // 4. Continuous column reordering (inferred & explicit), mismatched cols, NaN/Inf, JSON key mismatch, missing col.
     let sw = tmp.join("swap");
-    make_ep(&sw.join("ep_1"), 3, 16, 16, 10, "actions.csv", "steer,throttle\n-0.5,0.8\n0.5,0.4\n");
-    make_ep(&sw.join("ep_2"), 3, 16, 16, 60, "actions.csv", "throttle,steer\n0.9,-0.25\n0.2,0.5\n");
+    log_episode(sw.join("ep_1"), (3, [16, 16], 10), "actions.csv", "steer,throttle\n-0.5,0.8\n0.5,0.4\n");
+    log_episode(sw.join("ep_2"), (3, [16, 16], 60), "actions.csv", "throttle,steer\n0.9,-0.25\n0.2,0.5\n");
     let osw = tmp.join("osw");
     import_frames_with_log(&sw, &osw, &cfg0).unwrap();
     let dsw = open_world(&osw).unwrap();
@@ -556,8 +565,8 @@ fn infer_flip_action_map_and_import_validation_regressions() {
     assert_eq!(dsw2.train.get_transitions(i1).unwrap().actions_continuous, vec![0.8, -0.5, 0.4, 0.5]);
 
     let mm = tmp.join("mm");
-    make_ep(&mm.join("ep_1"), 3, 16, 16, 10, "actions.csv", "steer,throttle\n-0.5,0.8\n0.5,0.4\n");
-    make_ep(&mm.join("ep_2"), 3, 16, 16, 40, "actions.csv", "steer,brake\n-0.2,0.1\n0.2,0.3\n");
+    log_episode(mm.join("ep_1"), (3, [16, 16], 10), "actions.csv", "steer,throttle\n-0.5,0.8\n0.5,0.4\n");
+    log_episode(mm.join("ep_2"), (3, [16, 16], 40), "actions.csv", "steer,brake\n-0.2,0.1\n0.2,0.3\n");
     assert!(import_frames_with_log(&mm, &tmp.join("omm"), &cfg0).is_err());
 
     for (tag, fname, body) in [
@@ -570,12 +579,10 @@ fn infer_flip_action_map_and_import_validation_regressions() {
             "{\"action\":{\"steer\":0.1,\"throttle\":0.5}}\n{\"action\":{\"steer\":0.2,\"brake\":0.5}}\n",
         ),
     ] {
-        let d = tmp.join(tag);
-        make_ep(&d, 3, 16, 16, 10, fname, body);
+        let d = log_episode(tmp.join(tag), (3, [16, 16], 10), fname, body);
         assert!(import_frames_with_log(&d, &tmp.join(format!("o_{tag}")), &cfg0).is_err(), "{tag}");
     }
-    let mc = tmp.join("mc");
-    make_ep(&mc, 3, 16, 16, 10, "actions.csv", "action,reward\n0,1.0\n1,2.0\n");
+    let mc = log_episode(tmp.join("mc"), (3, [16, 16], 10), "actions.csv", "action,reward\n0,1.0\n1,2.0\n");
     assert!(
         import_frames_with_log(
             &mc,
@@ -589,13 +596,9 @@ fn infer_flip_action_map_and_import_validation_regressions() {
     );
 
     // 5. Numeric 0/1 inline dones, length mismatch, missing actions, case-colliding IDs, video overlap+val, relative log_file.
-    let nd = tmp.join("nd");
-    make_ep(
-        &nd,
-        3,
-        16,
-        16,
-        5,
+    let nd = log_episode(
+        tmp.join("nd"),
+        (3, [16, 16], 5),
         "episodes.jsonl",
         "{\"id\":\"ep0\",\"frames_dir\":\"frames\",\"actions\":[0,1],\"terminated\":[0,1],\"truncated\":[0,0]}\n",
     );
@@ -619,8 +622,7 @@ fn infer_flip_action_map_and_import_validation_regressions() {
             "case-colliding",
         ),
     ] {
-        let d = tmp.join(tag);
-        make_ep(&d, 3, 16, 16, 5, "episodes.jsonl", line);
+        let d = log_episode(tmp.join(tag), (3, [16, 16], 5), "episodes.jsonl", line);
         let e = import_episodes_jsonl(&d, &tmp.join(format!("o_{tag}")), &cfg0).unwrap_err();
         if want_sub.is_empty() {
             assert!(matches!(e, DataError::Label { .. }));
@@ -628,13 +630,9 @@ fn infer_flip_action_map_and_import_validation_regressions() {
             assert!(e.to_string().contains(want_sub));
         }
     }
-    let nf = tmp.join("nf_alias");
-    make_ep(
-        &nf,
-        3,
-        16,
-        16,
-        5,
+    let nf = log_episode(
+        tmp.join("nf_alias"),
+        (3, [16, 16], 5),
         "episodes.jsonl",
         "{\"id\":\"ep0\",\"meta\":null,\"metadata\":{\"k\":1},\"steps\":[{\"frame\":\"frames/000000.png\",\"action\":0,\"next_frame\":null,\"next_image\":\"frames/000002.png\"}],\"last_frame\":\"frames/000001.png\"}\n",
     );
@@ -659,7 +657,7 @@ fn infer_flip_action_map_and_import_validation_regressions() {
 
     let ml = tmp.join("ml");
     for ep in ["ep_a", "ep_b"] {
-        make_ep(&ml.join(ep), 3, 16, 16, 15, "custom.csv", "action\n0\n1\n");
+        log_episode(ml.join(ep), (3, [16, 16], 15), "custom.csv", "action\n0\n1\n");
     }
     assert_eq!(
         import_episodes_jsonl(
