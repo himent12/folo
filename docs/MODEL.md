@@ -521,8 +521,8 @@ Select the head with `folo train --model folo-n --set compact_box=true`. When
 fine-tuning compact weights, `folo train --weights` inherits the head unless
 overridden. For v1 cross-dataset pretraining where `max(C_P3, min(nc, 100))`
 would change between pretraining and target class counts (such as 365-class
-Objects365 pretraining to 80-class COCO on `folo-n`, where `c_cls` would
-otherwise jump from 80 to 100), `--set cls_channels=80` fixes the v1
+Objects365 pretraining to 80-class COCO on `folo-n`, where 365-class pretraining
+defaults `c_cls` to 100 while 80-class COCO defaults to 80), `--set cls_channels=80` fixes the v1
 classification branch hidden width so every classification conv and matched
 class output row transfers cleanly into the target detector. Training with a different width uses partial transfer. The
 [warm start](notes/compact-nano.md) fits the replacement branches on the original

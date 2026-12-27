@@ -473,15 +473,15 @@ pub fn with_recorded_v2_recipe(
     pin!(eq "restarts_cycles", r.restarts_cycles, d.restarts_cycles);
     pin!(eps "multi_scale", r.multi_scale, d.multi_scale, 1e-6);
     pin!(eq "ema_bn_recalibrate_batches", r.ema_bn_recalibrate_batches, d.ema_bn_recalibrate_batches);
-    // The swarm API can only obtain a compact head from the registered weights.
+    // The swarm API can only obtain compact_box or cls_channels from the registered weights.
     // Reusing those weights reproduces the choice without an unsupported --set.
-    let inherited = r.compact_box == Some(true)
-        && config.weights.is_some()
-        && config.compute.as_ref().is_some_and(|c| c.swarm_size > 1);
-    if !inherited {
+    let swarm_weights = config.weights.is_some() && config.compute.as_ref().is_some_and(|c| c.swarm_size > 1);
+    if !(r.compact_box == Some(true) && swarm_weights) {
         pin!(opt "compact_box", r.compact_box, d.compact_box);
     }
-    pin!(opt "cls_channels", r.cls_channels, d.cls_channels);
+    if !(r.cls_channels.is_some() && swarm_weights) {
+        pin!(opt "cls_channels", r.cls_channels, d.cls_channels);
+    }
     pin!(opt "v2_plus", r.v2_plus, d.v2_plus);
     pin!(opt "v2_iou_head", r.v2_iou_head, d.v2_iou_head);
     pin!(opt "v2_spd_stem", r.v2_spd_stem, d.v2_spd_stem);
@@ -580,6 +580,7 @@ mod tests {
         let arch = Some("folo-n");
         let mut recorded = folo_vision::TrainConfig::from_api_with_arch(&c, arch).unwrap();
         recorded.compact_box = Some(true);
+        recorded.cls_channels = Some(80);
         write_cfg(&dir, serde_json::to_value(recorded).unwrap());
         let recipe = |c: &TrainConfig| {
             let base = train_command(c, "/data", DatasetFormat::Auto, None);
@@ -589,7 +590,9 @@ mod tests {
         assert!(cmd.cli.contains("--weights m_1"));
         assert!(!cmd.cli.contains("--set"));
         c.weights = None;
-        assert!(recipe(&c).cli.contains("compact_box=true"));
+        let without_weights = recipe(&c).cli;
+        assert!(without_weights.contains("compact_box=true"));
+        assert!(without_weights.contains("cls_channels=80"));
     }
 
     #[test]

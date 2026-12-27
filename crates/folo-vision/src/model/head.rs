@@ -172,7 +172,7 @@ pub struct Detect {
     pub o2o: Option<Vec<HeadLevel>>,
     /// Width presented to the final box projection, 32 on compact Nano heads.
     pub c_box: usize,
-    /// Class branch width, `max(C_P3, min(nc, 100))`.
+    /// Class branch width, `cls_channels.unwrap_or_else(|| max(C_P3, min(nc, 100)))`.
     pub c_cls: usize,
     /// DFL bins.
     pub reg_max: usize,
