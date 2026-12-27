@@ -3,10 +3,10 @@ mod common;
 mod export;
 
 use common::assert_f32_bits_eq;
-use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch};
+use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch, sequence_config};
 use common::world::{
-    box_rect, count_box_hits, discrete_episode, discrete_world_ds, write_discrete_world_manifest,
-    write_loose_ep,
+    box_rect, count_box_hits, discrete_episode, discrete_world_ds, pixel_bounds,
+    write_discrete_world_manifest, write_loose_ep,
 };
 use common::world_dataset::TestWorld;
 use folo_data::check::{CheckOptions, check};
@@ -45,24 +45,21 @@ fn l1_rgb(a: [u8; 3], b: [u8; 3]) -> i32 {
     (a[0] as i32 - b[0] as i32).abs() + (a[1] as i32 - b[1] as i32).abs() + (a[2] as i32 - b[2] as i32).abs()
 }
 
-fn color_bbox(img: &Image, rgb: [u8; 3], tol: i32, y_min: usize) -> Option<[usize; 4]> {
-    let (w, h) = (img.width as usize, img.height as usize);
-    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
-    for y in y_min..h {
-        for x in 0..w {
-            if l1_rgb(img.pixel(x as u32, y as u32), rgb) <= tol {
-                x0 = x0.min(x);
-                y0 = y0.min(y);
-                x1 = x1.max(x);
-                y1 = y1.max(y);
-            }
-        }
-    }
-    (x0 <= x1 && y0 <= y1).then_some([x0, y0, x1 + 1, y1 + 1])
-}
-
 #[track_caller]
-fn assert_rect_near(bx: [f32; 4], px: [usize; 4], tol: [f32; 4], ctx: &str) {
+fn assert_box_color(
+    b: &FrameBox,
+    img: &Image,
+    rgb: [u8; 3],
+    distance: i32,
+    y_min: usize,
+    tol: [f32; 4],
+    ctx: &str,
+) {
+    let bx = box_rect(b, 128, 128);
+    let px = pixel_bounds(img.width as usize, img.height as usize, y_min, |x, y| {
+        l1_rgb(img.pixel(x as u32, y as u32), rgb) <= distance
+    })
+    .unwrap();
     for i in 0..4 {
         assert!((bx[i] - px[i] as f32).abs() <= tol[i], "{ctx}[{i}]: {bx:?} vs {px:?}");
     }
@@ -290,24 +287,14 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     let boxes = env.render_boxes();
     let paddle = boxes.iter().find(|b| b.class_id == cid("breakout", "paddle")).unwrap();
     assert!(paddle.w > paddle.h * 3.0);
-    assert_rect_near(
-        box_rect(paddle, 128, 128),
-        color_bbox(&out.frame, [30, 220, 240], 70, 0).unwrap(),
-        [2.0; 4],
-        "breakout paddle",
-    );
+    assert_box_color(paddle, &out.frame, [30, 220, 240], 70, 0, [2.0; 4], "breakout paddle");
     let bricks: Vec<_> = boxes.iter().filter(|b| b.class_id == cid("breakout", "brick")).collect();
     assert_eq!(bricks.len(), 24);
     assert!(bricks.iter().all(|b| b.w > b.h * 1.5
         && *out.frame.pixel((b.cx * 128.0) as u32, (b.cy * 128.0) as u32).iter().max().unwrap() > 180));
     let ball = boxes.iter().find(|b| b.class_id == cid("breakout", "ball")).unwrap();
     assert!((ball.w - ball.h).abs() < 1e-5);
-    assert_rect_near(
-        box_rect(ball, 128, 128),
-        color_bbox(&out.frame, [250, 240, 180], 70, 0).unwrap(),
-        [2.0; 4],
-        "breakout ball",
-    );
+    assert_box_color(ball, &out.frame, [250, 240, 180], 70, 0, [2.0; 4], "breakout ball");
 
     // pong: tall paddles & ball.
     let mut env = mk_env("pong", 20);
@@ -322,7 +309,7 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
         if tall {
             assert!(b.h > b.w * 3.0);
         }
-        assert_rect_near(box_rect(b, 128, 128), color_bbox(&out.frame, rgb, 70, 16).unwrap(), [2.0; 4], cls);
+        assert_box_color(b, &out.frame, rgb, 70, 16, [2.0; 4], cls);
     }
 
     // shooter: tall player_bullet, player ship, 8 wide aliens.
@@ -332,19 +319,9 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
     let boxes = env.render_boxes();
     let bolt = boxes.iter().find(|b| b.class_id == cid("shooter", "player_bullet")).unwrap();
     assert!(bolt.h > bolt.w * 2.0);
-    assert_rect_near(
-        box_rect(bolt, 128, 128),
-        color_bbox(&out.frame, [215, 245, 55], 40, 16).unwrap(),
-        [2.0; 4],
-        "shooter bolt",
-    );
+    assert_box_color(bolt, &out.frame, [215, 245, 55], 40, 16, [2.0; 4], "shooter bolt");
     let ship = boxes.iter().find(|b| b.class_id == cid("shooter", "player")).unwrap();
-    assert_rect_near(
-        box_rect(ship, 128, 128),
-        color_bbox(&out.frame, [30, 225, 245], 70, 16).unwrap(),
-        [2.0; 4],
-        "shooter ship",
-    );
+    assert_box_color(ship, &out.frame, [30, 225, 245], 70, 16, [2.0; 4], "shooter ship");
     let aliens: Vec<_> = boxes.iter().filter(|b| b.class_id == cid("shooter", "enemy")).collect();
     assert_eq!(aliens.len(), 8);
     assert!(
@@ -396,12 +373,7 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
         let init = env.reset(seed);
         let ib = env.render_boxes();
         let ret = ib.iter().find(|b| b.class_id == fp_cid).unwrap();
-        assert_rect_near(
-            box_rect(ret, 128, 128),
-            color_bbox(&init.frame, [40, 225, 245], 20, 20).unwrap(),
-            [1.0; 4],
-            "reticle",
-        );
+        assert_box_color(ret, &init.frame, [40, 225, 245], 20, 20, [1.0; 4], "reticle");
         for b in ib.iter().filter(|b| b.class_id == pil_cid) {
             let r = box_rect(b, 128, 128);
             if r[0] > 1.0 && r[1] > 1.0 && r[2] < 127.0 && r[3] < 127.0 && b.h > 0.08 {
@@ -451,12 +423,7 @@ fn render_geometry_boxes_match_pixels_for_2d_and_3d_envs() {
         );
         let car = ib.iter().find(|b| b.class_id == rp_cid).unwrap();
         assert!(car.w > car.h);
-        assert_rect_near(
-            box_rect(car, 128, 128),
-            color_bbox(&init.frame, [245, 75, 45], 40, 80).unwrap(),
-            [3.0, 3.0, 3.0, 8.0],
-            "racer car",
-        );
+        assert_box_color(car, &init.frame, [245, 75, 45], 40, 80, [3.0, 3.0, 3.0, 8.0], "racer car");
         for _ in 0..30 {
             let out = env.step(&Action::Continuous(vec![0.0, 0.8]));
             let bs = env.render_boxes();
@@ -499,16 +466,11 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
     let train_arc: Arc<dyn WorldDataset> = Arc::new(ds_b.train.clone());
 
     let base = SequenceLoaderConfig {
-        batch_size: 4,
-        context_len: 3,
-        rollout_len: 2,
-        size: [64, 64],
         start_padding: StartPadding::RepeatFirst,
-        workers: 0,
         shuffle: false,
         seed: 7,
         load_boxes: false,
-        ..Default::default()
+        ..sequence_config(4, 3, 2, [64, 64])
     };
     let legacy = SequenceLoader::new(
         Arc::new(ds_p.train.clone()),
@@ -654,17 +616,12 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
         let b = SequenceLoader::new(
             Arc::new(loaded.train.clone()),
             SequenceLoaderConfig {
-                batch_size: 1,
-                context_len: 1,
-                rollout_len: 1,
-                size: [128, 64],
                 resize_mode: ResizeMode::Letterbox,
                 start_padding: StartPadding::None,
-                workers: 0,
                 shuffle: false,
                 load_boxes: true,
                 cache,
-                ..Default::default()
+                ..sequence_config(1, 1, 1, [128, 64])
             },
         )
         .unwrap()
@@ -681,15 +638,7 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
     // Custom sidecar validation & duplicate episode ID rejection.
     let ep0 = || discrete_episode("ep0", vec![Image::new(16, 16, [0; 3]); 2], vec![0], None, None, None);
     let inner = (*discrete_world_ds([16, 16], &["noop"], false, false, vec![ep0()])).clone();
-    let lcfg = SequenceLoaderConfig {
-        batch_size: 1,
-        context_len: 1,
-        rollout_len: 1,
-        size: [16, 16],
-        workers: 0,
-        load_boxes: true,
-        ..Default::default()
-    };
+    let lcfg = SequenceLoaderConfig { load_boxes: true, ..sequence_config(1, 1, 1, [16, 16]) };
     let reject = |data: InMemoryWorldDataset, first: Vec<FrameBox>, reason: &str| {
         let sidecar = WorldBoxSidecar {
             classes: vec!["obj".into()],

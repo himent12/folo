@@ -4,6 +4,16 @@
 use folo_data::world::{SequenceBatch, SequenceLoader, SequenceLoaderConfig, WorldDataset};
 use std::sync::Arc;
 
+/// Synchronous window defaults. Tests that exercise worker scheduling override `workers`.
+pub fn sequence_config(
+    batch_size: usize,
+    context_len: usize,
+    rollout_len: usize,
+    size: [u32; 2],
+) -> SequenceLoaderConfig {
+    SequenceLoaderConfig { batch_size, context_len, rollout_len, size, workers: 0, ..Default::default() }
+}
+
 /// Run a single epoch with the supplied configuration.
 #[track_caller]
 pub fn load_epoch(ds: Arc<dyn WorldDataset>, cfg: SequenceLoaderConfig, epoch: u32) -> Vec<SequenceBatch> {
