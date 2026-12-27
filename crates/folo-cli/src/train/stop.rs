@@ -20,10 +20,30 @@ pub const RUN_MARKER: &str = "folo-train.json";
 pub const RUN_LOCK: &str = "train.lock";
 const MARKER_BODY: &str = "{\"owner\":\"folo train\"}\n";
 
+// A concurrent process launch can briefly inherit a duplicate descriptor on Unix.
+// Explicitly release the lock when the owner or stop probe finishes.
+struct RunLock(File);
+
+impl RunLock {
+    fn try_take(file: File) -> std::io::Result<Option<Self>> {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// A `folo train` process's hold on its run folder; dropping removes any pending stop request, then unlocks.
 pub(crate) struct RunClaim {
-    dir: PathBuf,
-    _lock: File,
+    stop: PathBuf,
+    _lock: RunLock,
 }
 
 impl RunClaim {
@@ -39,12 +59,9 @@ impl RunClaim {
         };
         let lock =
             OpenOptions::new().create(true).truncate(false).write(true).open(run_dir.join(RUN_LOCK))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(e)) => return Err(e),
-        }
-        remove_if_exists(&run_dir.join(STOP_FILE))?;
+        let Some(lock) = RunLock::try_take(lock)? else { return Ok(None) };
+        let stop = run_dir.join(STOP_FILE);
+        remove_if_exists(&stop)?;
         if !marked {
             OpenOptions::new()
                 .write(true)
@@ -52,7 +69,7 @@ impl RunClaim {
                 .open(&marker)?
                 .write_all(MARKER_BODY.as_bytes())?;
         }
-        Ok(Some(RunClaim { dir: run_dir.to_path_buf(), _lock: lock }))
+        Ok(Some(RunClaim { stop, _lock: lock }))
     }
 }
 
@@ -69,7 +86,7 @@ fn remove_if_exists(path: &Path) -> std::io::Result<()> {
 
 impl Drop for RunClaim {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.dir.join(STOP_FILE));
+        let _ = std::fs::remove_file(&self.stop);
     }
 }
 
@@ -126,7 +143,7 @@ pub fn request_stop(run_dir: &Path, out: Out) -> Result<(), CliError> {
 
 enum Lock {
     Held,
-    Taken(Option<File>),
+    Taken(Option<RunLock>),
 }
 
 fn take_lock(run_dir: &Path) -> Result<Lock, CliError> {
@@ -136,11 +153,10 @@ fn take_lock(run_dir: &Path) -> Result<Lock, CliError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Lock::Taken(None)),
         Err(e) => return Err(io_error(&lock, e)),
     };
-    match f.try_lock() {
-        Ok(()) => Ok(Lock::Taken(Some(f))),
-        Err(TryLockError::WouldBlock) => Ok(Lock::Held),
-        Err(TryLockError::Error(e)) => Err(io_error(&lock, e)),
-    }
+    Ok(match RunLock::try_take(f).map_err(|e| io_error(&lock, e))? {
+        Some(guard) => Lock::Taken(Some(guard)),
+        None => Lock::Held,
+    })
 }
 
 /// Writes the stop request, leaving an existing file untouched.
@@ -226,4 +242,16 @@ pub(crate) fn watch_interrupt(stop: Arc<AtomicBool>, message: &'static str) {
         });
     });
     let _ = registered.recv_timeout(std::time::Duration::from_secs(1));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_duplicate_descriptor_does_not_keep_a_finished_run_active() {
+    let dir = folo_test_support::TestDir::new("stop-inherited");
+    let claim = RunClaim::take(&dir).unwrap().unwrap();
+    let _inherited = claim._lock.0.try_clone().unwrap();
+    drop(claim);
+    let error = request_stop(&dir, Out { json: false }).unwrap_err();
+    assert_eq!(error.code, "run_not_active");
+    assert!(!dir.join(STOP_FILE).exists());
 }
