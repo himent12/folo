@@ -133,16 +133,7 @@ impl Tensor {
         Ok(f(&mut dst.as_cpu_mut("update_f32")?.as_f32_mut("update_f32")?[range]))
     }
 
-    /// Compute `self + rhs` bit-for-bit identically to [`Tensor::add`], reusing `self`'s buffer in
-    /// place when it is safe to do so.
-    ///
-    /// Runs a zero-allocation SIMD/parallel in-place CPU `F32` addition only when gradient
-    /// recording is disabled (`!is_grad_enabled()`), neither operand requires gradients, both
-    /// tensors are contiguous CPU `F32` tensors of the exact same shape, `self` has storage
-    /// offset `0`, `self` and `rhs` do not alias the same storage, and `self` holds exclusive
-    /// ownership of both its tensor handle and storage cell. Otherwise falls back to
-    /// [`Tensor::add`].
-    pub fn add_into_unique(mut self, rhs: &Tensor) -> Result<Tensor> {
+    fn try_add_into_unique_in_place(&mut self, rhs: &Tensor) -> bool {
         if !crate::is_grad_enabled()
             && !self.requires_grad()
             && !rhs.requires_grad()
@@ -157,20 +148,52 @@ impl Tensor {
                 (self.layout().contiguous_range(), rhs.layout().contiguous_range())
             && self.is_uniquely_owned()
         {
+            // Verify tight CPU F32 storage before taking `write()`, so a uniquely owned
+            // prefix-narrowed view (`offset == 0`, `storage.len() > numel()`) falls back
+            // without bumping `version`/`write_gen` or clearing caches.
+            let tight_cpu_f32 = matches!(
+                &*self.cell().read(),
+                Storage::Cpu(CpuStorage::F32(buf)) if buf.len() == dst_range.end
+            );
+            if !tight_cpu_f32 {
+                return false;
+            }
+            // Acquire `self.cell().write()` BEFORE `rhs.cell().read()`: `self` is uniquely
+            // owned, so its derived/F16 caches are dropped while no lock on `rhs` is held.
+            let mut dst = self.cell().write();
             let sr = rhs.cell().read();
-            if let Storage::Cpu(CpuStorage::F32(src)) = &*sr
+            if let (Storage::Cpu(CpuStorage::F32(dst_buf)), Storage::Cpu(CpuStorage::F32(src))) =
+                (&mut *dst, &*sr)
+                && dst_buf.len() == dst_range.end
                 && src_range.end <= src.len()
             {
-                let mut dst = self.cell().write();
-                if let Storage::Cpu(CpuStorage::F32(dst_buf)) = &mut *dst
-                    && dst_range.end <= dst_buf.len()
-                {
-                    add_slices_inplace(&mut dst_buf[dst_range], &src[src_range]);
-                    drop(dst);
-                    drop(sr);
-                    return Ok(self);
-                }
+                add_slices_inplace(&mut dst_buf[dst_range], &src[src_range]);
+                return true;
             }
+        }
+        false
+    }
+
+    /// Compute `self + rhs` bit-for-bit identically to [`Tensor::add`], reusing `self`'s buffer in
+    /// place when it is safe to do so.
+    ///
+    /// Runs a zero-allocation serial SIMD (AVX-512F / AVX2 / Wasm SIMD128 / scalar) in-place CPU
+    /// `F32` addition — with no Rayon joins while storage locks are held — only when gradient
+    /// recording is disabled (`!is_grad_enabled()`), neither operand requires gradients, both
+    /// tensors are contiguous CPU `F32` tensors of the exact same shape (`rhs` may have a non-zero
+    /// storage offset), `self` has storage offset `0` and tight backing storage
+    /// (`storage.len() == self.numel()`), `self` and `rhs` do not alias the same storage, and
+    /// `self` holds exclusive ownership of both its tensor handle and storage cell. Otherwise
+    /// falls back to [`Tensor::add`] without mutating `self`.
+    ///
+    /// Note: IEEE-754 addition is bitwise commutative for all non-NaN operands (including signed
+    /// zeros and infinities), so call sites that reorder `residual + conv_out` into
+    /// `conv_out.add_into_unique(&residual)` stay bit-exact on every non-NaN value; if both
+    /// operands carry distinct NaN payloads at the same element, the first operand's (`self`'s)
+    /// payload is preserved.
+    pub fn add_into_unique(mut self, rhs: &Tensor) -> Result<Tensor> {
+        if self.try_add_into_unique_in_place(rhs) {
+            return Ok(self);
         }
         self.add(rhs)
     }
@@ -231,7 +254,7 @@ mod tests {
         let qnan_b = f32::from_bits(0x7fc0_0002);
         let tiny = f32::from_bits(1);
 
-        // Cover scalar, odd lengths, AVX2 (8), AVX-512 (16), tails, and Rayon parallel path.
+        // Cover scalar, odd lengths, AVX2 (8), AVX-512 (16), tails, and large (>= PAR_MIN) buffers.
         for n in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 33, PAR_MIN + 19] {
             let mut yv: Vec<f32> = (0..n).map(|_| rng.uniform(-5.0, 5.0)).collect();
             let mut xv: Vec<f32> = (0..n).map(|_| rng.uniform(-5.0, 5.0)).collect();
@@ -279,6 +302,8 @@ mod tests {
             let ver_before = y.storage_version();
             let wgen_before = y.cell().write_generation();
             let cached_before = y.derived_f32(42, |s| s.first().copied().unwrap_or(0.0))?;
+            let f16_before = y.to_f16_cached()?;
+            assert!(y.has_f16_cache(), "n={n}: should populate cached F16 shadow");
             let out = {
                 let _ng = no_grad();
                 y.add_into_unique(&x)?
@@ -287,6 +312,7 @@ mod tests {
             assert_eq!(out.storage_ptr_id(), ptr_before, "n={n}: should reuse storage");
             assert_eq!(out.storage_version(), ver_before + 1, "n={n}: should bump storage version");
             assert_eq!(out.cell().write_generation(), wgen_before + 1, "n={n}: should bump write_generation");
+            assert!(!out.has_f16_cache(), "n={n}: should invalidate cached F16 shadow");
             let got = out.to_vec::<f32>()?;
             assert_bits_eq(&got, &want_yx, &format!("n={n} vs y.add(x)"));
             for (i, (&g, &w)) in got.iter().zip(&want_xy).enumerate() {
@@ -294,10 +320,20 @@ mod tests {
                     assert_eq!(g.to_bits(), w.to_bits(), "n={n}[{i}] vs x.add(y)");
                 }
             }
-            // Derived cache on `y` must have been invalidated by the in-place write.
+            // Derived and F16 caches on `y` must have been invalidated by the in-place write.
             let cached_after = out.derived_f32(42, |s| s.first().copied().unwrap_or(0.0))?;
             assert!(!std::sync::Arc::ptr_eq(&cached_before, &cached_after));
             assert_eq!(cached_after.to_bits(), got.first().copied().unwrap_or(0.0).to_bits());
+            let f16_after = out.to_f16_cached()?;
+            assert!(!f16_after.same_storage(&f16_before), "n={n}: should rebuild F16 shadow");
+            let got_f16 = f16_after.to_vec::<half::f16>()?;
+            let want_f16 = out.to_dtype(DType::F16)?.to_vec::<half::f16>()?;
+            assert_eq!(got_f16.len(), want_f16.len(), "n={n}: f16 shadow len mismatch");
+            for (i, (&g, &w)) in got_f16.iter().zip(&want_f16).enumerate() {
+                if !(g.is_nan() && w.is_nan()) {
+                    assert_eq!(g.to_bits(), w.to_bits(), "n={n}[{i}] f16 shadow mismatch");
+                }
+            }
             // `x` must remain completely untouched.
             assert_bits_eq(&x.to_vec::<f32>()?, &xv, &format!("n={n} x untouched"));
         }
@@ -383,6 +419,50 @@ mod tests {
             let out = y.add_into_unique(&x)?;
             assert_ne!(out.storage_ptr_id(), ptr);
             assert_eq!(out.to_vec::<f32>()?, [14., 25., 36.]);
+        }
+
+        // 4b. Uniquely owned prefix-narrowed view (`offset == 0`, `storage.len() > numel()`):
+        // must fall back without bumping version/write_gen, clearing caches, or keeping oversized storage.
+        {
+            let _ng = no_grad();
+            let parent = Tensor::from_slice(&base_y, [2, 3])?;
+            let _parent_f16 = parent.to_f16_cached()?;
+            let mut y = parent.narrow(0, 0, 1)?;
+            drop(parent);
+            assert_eq!(y.storage_ref_count(), 1);
+            assert!(y.is_contiguous() && y.layout().offset() == 0);
+            assert_eq!(y.cell().read().len(), 6);
+            assert!(y.has_f16_cache());
+            let cached_before = y.derived_f32(7, |s| s[0])?;
+            let ver_before = y.storage_version();
+            let wgen_before = y.cell().write_generation();
+            let ptr = y.storage_ptr_id();
+            let x = Tensor::from_slice(&[10., 20., 30.], [1, 3])?;
+
+            assert!(!y.try_add_into_unique_in_place(&x));
+            assert_eq!(y.storage_version(), ver_before);
+            assert_eq!(y.cell().write_generation(), wgen_before);
+            assert!(y.has_f16_cache());
+            assert!(std::sync::Arc::ptr_eq(&cached_before, &y.derived_f32(7, |s| s[0])?));
+            assert_eq!(y.to_vec::<f32>()?, [1., 2., 3.]);
+
+            let out = y.add_into_unique(&x)?;
+            assert_ne!(out.storage_ptr_id(), ptr);
+            assert_eq!(out.cell().read().len(), out.numel());
+            assert_eq!(out.storage_version(), 0);
+            assert_eq!(out.to_vec::<f32>()?, [11., 22., 33.]);
+
+            // Empty prefix-narrowed view over oversized storage also falls back to tight storage.
+            let parent_empty = Tensor::from_slice(&base_y, [2, 3])?;
+            let mut y_empty = parent_empty.narrow(0, 0, 0)?;
+            drop(parent_empty);
+            let empty_ptr = y_empty.storage_ptr_id();
+            let x_empty = Tensor::zeros([0, 3]);
+            assert!(!y_empty.try_add_into_unique_in_place(&x_empty));
+            assert_eq!(y_empty.storage_version(), 0);
+            let out_empty = y_empty.add_into_unique(&x_empty)?;
+            assert_ne!(out_empty.storage_ptr_id(), empty_ptr);
+            assert_eq!(out_empty.cell().read().len(), 0);
         }
 
         // 5. Strided `self` (transposed, uniquely owned) and strided `rhs`.
@@ -472,6 +552,77 @@ mod tests {
             assert_eq!(out_f16.dtype(), DType::F16);
             assert_eq!(out_f16.to_dtype(DType::F32)?.to_vec::<f32>()?, [11., 22., 33., 44., 55., 66.]);
         }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_into_unique_fifo_pool_writer_does_not_deadlock() -> Result<()> {
+        let n = PAR_MIN + 64;
+        let lhs = Tensor::full([n], 2.0);
+        let rhs = Tensor::full([n], 1.0);
+        let rhs_writer = rhs.clone();
+        let ptr_before = lhs.storage_ptr_id();
+
+        // FIFO scheduling exposes any Rayon join under `rhs`'s read guard: a queued writer on
+        // `rhs` would run on the same worker before the nested join's remaining chunks.
+        #[allow(deprecated)]
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.spawn(move || {
+            let (out, ()) = rayon::join(
+                || {
+                    let _ng = no_grad();
+                    lhs.add_into_unique(&rhs).unwrap()
+                },
+                || {
+                    let _ng = no_grad();
+                    rhs_writer.fill_assign(9.0).unwrap();
+                },
+            );
+            tx.send((out, rhs)).unwrap();
+        });
+        let (out, rhs_after) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("add_into_unique deadlocked on 1-worker FIFO Rayon pool with queued rhs writer");
+        assert_eq!(out.storage_ptr_id(), ptr_before);
+        let out_vec = out.to_vec::<f32>()?;
+        assert!(out_vec.iter().all(|&v| v == 3.0));
+        let rhs_vec = rhs_after.to_vec::<f32>()?;
+        assert!(rhs_vec.iter().all(|&v| v == 9.0));
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_into_unique_derived_drop_touching_rhs_does_not_deadlock() -> Result<()> {
+        struct WriteOnDrop(Tensor);
+        impl Drop for WriteOnDrop {
+            fn drop(&mut self) {
+                let _ng = no_grad();
+                let _ = self.0.fill_assign(5.0);
+            }
+        }
+
+        let y = Tensor::full([16], 2.0);
+        let x = Tensor::full([16], 1.0);
+        let ptr_before = y.storage_ptr_id();
+        let _ = y.derived_f32(99, |_| WriteOnDrop(x.clone()))?;
+        assert_eq!(x.to_vec::<f32>()?, vec![1.0; 16]);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ng = no_grad();
+            let out = y.add_into_unique(&x).unwrap();
+            tx.send((out.storage_ptr_id(), out.to_vec::<f32>().unwrap(), x.to_vec::<f32>().unwrap()))
+                .unwrap();
+        });
+        let (ptr_after, got, x_after) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("derived cache destructor deadlocked against rhs read guard");
+        assert_eq!(ptr_after, ptr_before);
+        assert_eq!(x_after, vec![5.0; 16]);
+        assert_eq!(got, vec![7.0; 16]);
         Ok(())
     }
 }

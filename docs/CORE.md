@@ -1171,12 +1171,17 @@ through a graph that saved the old values fails with `Error::ModifiedInPlace` in
 CPU readers can compare the generation before and after a set of read-locked tasks to detect writes between
 them. The autograd version can advance while a writer is still waiting for the lock.
 
-`Tensor::add_into_unique(self, rhs)` computes `self + rhs` bit-for-bit identically to `Tensor::add`, reusing `self`'s
-buffer in place via the SIMD/parallel CPU kernel (`cpu::elementwise::inplace_simd`) whenever `no_grad` is active,
-neither operand requires gradients, both are non-aliasing contiguous CPU `F32` tensors of identical shape with
-`self.layout().offset() == 0`, and `self` holds exclusive ownership of its handle and storage cell (bumping the
-storage version and write generation); all other cases (training, GPU, `F16`, shared/aliased, strided, non-zero
-offset, or broadcast tensors) fall back directly to `Tensor::add`.
+`Tensor::add_into_unique(self, rhs)` computes `self + rhs` bit-for-bit identically to `Tensor::add` (exact on all
+non-NaN values — including signed zeros and infinities — when model call sites reorder `residual + conv_out` into
+`conv_out.add_into_unique(&residual)`; distinct NaN payloads at the same element follow `self`). It reuses `self`'s
+buffer in place via the serial SIMD CPU kernel (`cpu::elementwise::inplace_simd`: AVX-512F / AVX2 / Wasm SIMD128 /
+scalar, holding no storage locks across Rayon joins and acquiring `self`'s write lock to clear caches before reading
+`rhs`) whenever `no_grad` is active, neither operand requires gradients, both are non-aliasing contiguous CPU `F32`
+tensors of identical shape (non-zero `rhs` storage offsets are supported), and `self` has `offset() == 0`, tight
+backing storage (`storage.len() == numel()`), and exclusive ownership of its handle and storage cell (bumping the
+storage version and write generation and invalidating derived and `F16` caches); all other cases (training, GPU,
+`F16`, shared/aliased, strided, non-zero `self` offset, oversized/prefix-narrowed `self` storage, or broadcast
+tensors) fall back directly to `Tensor::add` without mutating `self`.
 
 ## Custom and fused ops
 - `Tensor::custom_op(name, inputs, output, backward)` lets downstream crates record fused kernels (Conv+BN+SiLU,

@@ -228,17 +228,17 @@ fn update_slice_vs(op: InplaceOp, dst: &mut [f32], s: f32) {
     update_slice_vs_scalar(op, dst, s);
 }
 
-/// SIMD-accelerated `dst[i] += src[i]` over equal-length contiguous slices (parallel above `PAR_MIN`).
+/// Serial SIMD-accelerated `dst[i] += src[i]` over equal-length contiguous slices.
+///
+/// Runs without Rayon joins so callers may invoke it while holding a read guard on `src` without
+/// risking work-stealing deadlocks against queued writers.
 #[inline]
 pub(crate) fn add_slices_inplace(dst: &mut [f32], src: &[f32]) {
     assert_eq!(dst.len(), src.len(), "add_slices_inplace: length mismatch");
     if dst.is_empty() {
         return;
     }
-    par_or_serial(dst, |c, chunk| {
-        let start = c * super::CHUNK;
-        update_slice_vv(InplaceOp::Add, chunk, &src[start..start + chunk.len()]);
-    });
+    update_slice_vv(InplaceOp::Add, dst, src);
 }
 
 /// SIMD-accelerated `dst[i] = op(dst[i], src[i])` through two layouts of the same shape.
