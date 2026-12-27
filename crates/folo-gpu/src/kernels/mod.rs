@@ -751,13 +751,18 @@ pub(crate) fn assert_no_const_nonfinite(wgsl: &str, tag: &str) {
     }
 }
 
-/// Check finite elementwise agreement and report the failing index.
+/// Check absolute differences using the caller's strict or inclusive tolerance.
 #[cfg(test)]
 #[track_caller]
-pub(crate) fn assert_close_slice(got: &[f32], want: &[f32], tol: f32, tag: &str) {
+pub(crate) fn assert_close_slice(
+    got: &[f32],
+    want: &[f32],
+    tol: impl std::ops::RangeBounds<f32> + std::fmt::Debug,
+    tag: &str,
+) {
     assert_eq!(got.len(), want.len(), "{tag}: length mismatch");
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
         let diff = (g - w).abs();
-        assert!(diff <= tol, "{tag}[{i}]: got={g} want={w} diff={diff} > {tol}");
+        assert!(tol.contains(&diff), "{tag}[{i}]: got={g} want={w} diff={diff} outside {tol:?}");
     }
 }

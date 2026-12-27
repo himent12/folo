@@ -468,7 +468,7 @@ mod tests {
                 run()
             });
             for ((tag, a), (_, bv)) in sg.into_iter().zip(p) {
-                crate::kernels::assert_close_slice(&a, &bv, 1e-5, &format!("qkv {tag} (rope={use_rope})"));
+                crate::kernels::assert_close_slice(&a, &bv, ..1e-5, &format!("qkv {tag} (rope={use_rope})"));
             }
         }
     }

@@ -725,7 +725,7 @@ mod tests {
             for (tag, a, bv) in
                 ["O", "dQ", "dK", "dV"].into_iter().zip(sg_out).zip(p_out).map(|((t, a), b)| (t, a, b))
             {
-                assert_close_slice(&a, &bv, 1e-5, &format!("{tag} (n={n} hd={hd} causal={causal})"));
+                assert_close_slice(&a, &bv, ..1e-5, &format!("{tag} (n={n} hd={hd} causal={causal})"));
             }
         }
     }

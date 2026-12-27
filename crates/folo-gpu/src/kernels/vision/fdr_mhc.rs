@@ -556,7 +556,7 @@ mod tests {
                 (upload_pod(&ctx, &x), upload_pod(&ctx, &g), ctx.alloc((x.len() * 4) as u64).unwrap());
             channel_scale_f32_gate(&ctx, xb.raw(), gb.raw(), yb.raw(), [b, c, h, w], DType::F32).unwrap();
             let want: Vec<f32> = x.iter().enumerate().map(|(i, &v)| v * g[i / hw]).collect();
-            assert_close_slice(&read_pod(&ctx, yb.raw(), x.len()), &want, 1e-6, "scale f32");
+            assert_close_slice(&read_pod(&ctx, yb.raw(), x.len()), &want, ..1e-6, "scale f32");
             let x16 = f16_round(&x);
             let (x16b, y16b) =
                 (upload_dtype(&ctx, &x, DType::F16), ctx.alloc(DType::F16.bytes(x.len())).unwrap());
@@ -566,7 +566,7 @@ mod tests {
             assert_close_slice(
                 &read_dtype(&ctx, y16b.raw(), x.len(), DType::F16),
                 &want16,
-                1e-3,
+                ..=1e-3,
                 "scale f16",
             );
         }
@@ -593,12 +593,12 @@ mod tests {
                 let l16b = upload_dtype(&ctx, &logits, DType::F16);
                 let o32b = ctx.alloc((b * 8 * hw * 4) as u64).unwrap();
                 fdr_summary(&ctx, l16b.raw(), o32b.raw(), [b, rm, h, w], DType::F16, DType::F32).unwrap();
-                assert_close_slice(&read_pod(&ctx, o32b.raw(), b * 8 * hw), &want16, 1e-5, "fdr f16->f32");
+                assert_close_slice(&read_pod(&ctx, o32b.raw(), b * 8 * hw), &want16, ..=1e-5, "fdr f16->f32");
                 if ctx.caps().shader_f16 {
                     let o16b = ctx.alloc(DType::F16.bytes(b * 8 * hw)).unwrap();
                     fdr_summary(&ctx, l16b.raw(), o16b.raw(), [b, rm, h, w], DType::F16, DType::F16).unwrap();
                     let got16 = read_dtype(&ctx, o16b.raw(), b * 8 * hw, DType::F16);
-                    assert_close_slice(&got16, &want16, 2e-3, "fdr f16->f16");
+                    assert_close_slice(&got16, &want16, ..=2e-3, "fdr f16->f16");
                 }
             }
         }

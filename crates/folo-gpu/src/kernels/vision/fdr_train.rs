@@ -664,7 +664,7 @@ mod tests {
                     assert_close_slice(
                         &read_pod(&ctx, buf, want.len()),
                         want,
-                        tol,
+                        ..=tol,
                         &format!("film {tag} sg={sg_on}"),
                     );
                 }
