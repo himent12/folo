@@ -194,9 +194,16 @@ fn prepare_discrete_action(
                 Ok(Tensor::cat(&[pad, cur], 1)?)
             }
         }
-        dims => Err(WorldError::Invalid(format!(
-            "discrete action must have shape [{batch}, {context_len}], [{batch}], or [{batch}, 1], got {dims:?} (num_actions={num_actions})"
-        ))),
+        dims => {
+            let shape = if want_seq {
+                format!("[{batch}, {context_len}], [{batch}], or [{batch}, 1]")
+            } else {
+                format!("[{batch}], [{batch}, 1], or [{batch}, {context_len}]")
+            };
+            Err(WorldError::Invalid(format!(
+                "discrete action must have shape {shape}, got {dims:?} (num_actions={num_actions})"
+            )))
+        }
     }
 }
 

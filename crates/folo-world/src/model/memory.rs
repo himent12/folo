@@ -8,7 +8,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, UnaryOp};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module};
 
-use super::{match_dtype, prepare_spatial_memory_input, residual_fuse_out, zero_conv2d};
+use super::{match_dtype, residual_fuse_out, zero_conv2d};
 use crate::config::MAX_MEMORY_CHANNELS;
 use crate::error::{Result, WorldError};
 
@@ -230,13 +230,35 @@ impl SpatialMemoryCell {
     ) -> Result<(Tensor, Tensor)> {
         let (b, h, w) = check_memory_features("SpatialMemoryCell", feat, self.in_channels)?;
         let chrono = self.max_horizon_steps > 0;
-        let h_prev_t = prepare_spatial_memory_input(
-            h_prev,
-            [b, self.mem_channels, h, w],
-            if chrono { DType::F32 } else { feat.dtype() },
-            feat.device(),
-            "SpatialMemoryCell",
-        )?;
+        let owned_h0;
+        let h_prev_ref = match h_prev {
+            Some(hp) => {
+                let (bh, c_mem, hh, wh) = hp.dims4().map_err(|_| {
+                    WorldError::Invalid(format!(
+                        "SpatialMemoryCell: h_prev must be [{b}, {}, {h}, {w}], got {:?}",
+                        self.mem_channels,
+                        hp.dims()
+                    ))
+                })?;
+                invalid_if!(
+                    (bh, c_mem, hh, wh) != (b, self.mem_channels, h, w),
+                    "SpatialMemoryCell: h_prev shape [{bh}, {c_mem}, {hh}, {wh}] does not match expected [{b}, {}, {h}, {w}]",
+                    self.mem_channels
+                );
+                invalid_if!(
+                    hp.device() != feat.device(),
+                    "SpatialMemoryCell: h_prev device {:?} does not match feat device {:?}",
+                    hp.device(),
+                    feat.device()
+                );
+                hp
+            }
+            None => {
+                let init_dt = if self.max_horizon_steps > 0 { DType::F32 } else { feat.dtype() };
+                owned_h0 = Tensor::zeros_with([b, self.mem_channels, h, w], init_dt, feat.device())?;
+                &owned_h0
+            }
+        };
         if let Some(wg) = write_gate {
             let (bw, cw, hw, ww) = wg.dims4().map_err(|_| {
                 WorldError::Invalid(format!(
@@ -261,7 +283,7 @@ impl SpatialMemoryCell {
         let feat_norm = self.norm.forward(feat)?;
         let feat_proj = self.proj_in.forward(&feat_norm)?;
         let comp_dt = feat_proj.dtype();
-        let h_in = match_dtype(&h_prev_t, comp_dt)?;
+        let h_in = match_dtype(h_prev_ref, comp_dt)?;
         let is_gpu = feat.device().is_gpu();
         let c = self.mem_channels;
 
@@ -312,7 +334,8 @@ impl SpatialMemoryCell {
         };
 
         let carry_dt = if chrono { DType::F32 } else { h_cand.dtype() };
-        let h_base = if chrono { match_dtype(&h_prev_t, DType::F32)? } else { match_dtype(&h_in, carry_dt)? };
+        let h_base =
+            if chrono { match_dtype(h_prev_ref, DType::F32)? } else { match_dtype(&h_in, carry_dt)? };
         let h_cand_c = match_dtype(&h_cand, carry_dt)?;
         let z_c = match_dtype(&z, carry_dt)?;
         let z_eff = match write_gate {

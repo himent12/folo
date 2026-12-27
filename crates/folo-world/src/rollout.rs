@@ -10,8 +10,8 @@ use folo_data::world::{Action, DoneFlag};
 
 use crate::batched_rollout::helpers::{
     RolloutPlanRunner, build_single_action_history, empty_batched_action_history, encode_context_rgb,
-    init_batched_memory, prepare_action_batch_tensor, sample_step_z0, validate_context_actions_len,
-    validate_full_state, validate_rollout_model,
+    init_batched_memory, sample_step_z0, validate_context_actions_len, validate_full_state,
+    validate_rollout_model,
 };
 use crate::codec::{
     images_to_context_tensor, neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite,
@@ -426,21 +426,36 @@ impl<W: WorldModel> RolloutEngine<W> {
     }
 
     fn prepare_action_tensor(&self, action: &Action, use_history: bool) -> Result<Tensor> {
-        if let (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) =
-            (&self.model.config().action, action)
-        {
-            let i = *idx as usize;
-            invalid_if!(i >= *num_actions, "discrete action {i} out of range 0..{num_actions}");
-            return Ok(self.discrete_actions[i].clone());
+        match (&self.model.config().action, action) {
+            (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
+                let i = *idx as usize;
+                invalid_if!(i >= *num_actions, "discrete action {i} out of range 0..{num_actions}");
+                Ok(self.discrete_actions[i].clone())
+            }
+            (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
+                invalid_if!(
+                    vals.len() != *dim,
+                    "continuous action length {} != expected dim {dim}",
+                    vals.len()
+                );
+                invalid_if!(
+                    vals.iter().any(|v| !v.is_finite()),
+                    "continuous action contains non-finite value"
+                );
+                let t = if use_history {
+                    let mut with_flag = Vec::with_capacity(*dim + 1);
+                    with_flag.extend_from_slice(vals);
+                    with_flag.push(1.0);
+                    Tensor::from_vec(with_flag, [1, 1, *dim + 1])?
+                } else {
+                    Tensor::from_slice(vals, [1, *dim])?
+                };
+                to_device_dtype(t, self.runner.device, self.runner.dtype)
+            }
+            (cfg, act) => {
+                Err(WorldError::Invalid(format!("action {act:?} does not match model action config {cfg:?}")))
+            }
         }
-        prepare_action_batch_tensor(
-            &self.model.config().action,
-            std::slice::from_ref(action),
-            1,
-            use_history,
-            self.runner.dtype,
-            self.runner.device,
-        )
     }
 }
 

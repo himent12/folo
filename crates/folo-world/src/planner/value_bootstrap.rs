@@ -247,21 +247,34 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
     fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
         let active = ctx.active_branches;
         let (mut rewards, done_probs) = match self.inner.as_mut() {
-            Some(inner) => inner.as_mut().score_step(ctx)?,
-            None => (ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec()),
+            Some(inner) => {
+                let (r, d) = inner.as_mut().score_step(ctx)?;
+                invalid_if!(
+                    r.len() != active || d.len() != active,
+                    "ValueBootstrappedScorer: inner scorer returned ({}, {}) entries, expected ({active}, {active})",
+                    r.len(),
+                    d.len()
+                );
+                (r, d)
+            }
+            None => {
+                invalid_if!(
+                    ctx.model_rewards.len() != active || ctx.model_done_probs.len() != active,
+                    "ValueBootstrappedScorer: ctx model scores had ({}, {}) entries, expected ({active}, {active})",
+                    ctx.model_rewards.len(),
+                    ctx.model_done_probs.len()
+                );
+                (ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec())
+            }
         };
-        invalid_if!(
-            rewards.len() != active || done_probs.len() != active,
-            "ValueBootstrappedScorer: step scores had ({}, {}) entries, expected ({active}, {active})",
-            rewards.len(),
-            done_probs.len()
-        );
+
         if !self.should_bootstrap(ctx) {
             return Ok((rewards, done_probs));
         }
 
         let vals = self.evaluate_terminal_values(ctx, None)?;
-        let (gamma, weight) = (f64::from(self.discount), f64::from(self.value_weight));
+        let gamma = f64::from(self.discount);
+        let weight = f64::from(self.value_weight);
         for b in 0..active {
             let (r, d) = (rewards[b], done_probs[b]);
             invalid_if!(
@@ -279,6 +292,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
                 &format!("ValueBootstrappedScorer branch {b} bootstrapped reward"),
             )?;
         }
+
         Ok((rewards, done_probs))
     }
 
@@ -291,29 +305,44 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
     ) -> Result<StepScore> {
         let active = ctx.active_branches;
         let mut base = match self.inner.as_mut() {
-            Some(inner) => inner.as_mut().score_step_f64(
-                ctx,
-                model_done_probs_f64,
-                model_alive_probs_f64,
-                post_context,
-            )?,
-            None => StepScore {
-                rewards: slice_f32_to_f64(ctx.model_rewards),
-                done_probs: model_done_probs_f64.to_vec(),
-                alive_probs: model_alive_probs_f64.to_vec(),
-                terminal_bonus_survival_weighted: None,
-                terminal_bonus_unweighted: None,
-            },
+            Some(inner) => {
+                let s = inner.as_mut().score_step_f64(
+                    ctx,
+                    model_done_probs_f64,
+                    model_alive_probs_f64,
+                    post_context,
+                )?;
+                invalid_if!(
+                    s.rewards.len() != active
+                        || s.done_probs.len() != active
+                        || s.alive_probs.len() != active,
+                    "ValueBootstrappedScorer: inner scorer returned mismatched lengths ({}, {}, {}), expected {active}",
+                    s.rewards.len(),
+                    s.done_probs.len(),
+                    s.alive_probs.len()
+                );
+                s
+            }
+            None => {
+                invalid_if!(
+                    ctx.model_rewards.len() != active
+                        || model_done_probs_f64.len() != active
+                        || model_alive_probs_f64.len() != active,
+                    "ValueBootstrappedScorer: model score lengths ({}, {}, {}) != active_branches ({active})",
+                    ctx.model_rewards.len(),
+                    model_done_probs_f64.len(),
+                    model_alive_probs_f64.len()
+                );
+                StepScore {
+                    rewards: slice_f32_to_f64(ctx.model_rewards),
+                    done_probs: model_done_probs_f64.to_vec(),
+                    alive_probs: model_alive_probs_f64.to_vec(),
+                    terminal_bonus_survival_weighted: None,
+                    terminal_bonus_unweighted: None,
+                }
+            }
         };
-        invalid_if!(
-            base.rewards.len() != active
-                || base.done_probs.len() != active
-                || base.alive_probs.len() != active,
-            "ValueBootstrappedScorer: step score lengths ({}, {}, {}) != active_branches ({active})",
-            base.rewards.len(),
-            base.done_probs.len(),
-            base.alive_probs.len()
-        );
+
         if !self.should_bootstrap(ctx) {
             return Ok(base);
         }
@@ -337,7 +366,9 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
                     *p += *b;
                 }
             }
-            None => *target_slot = Some(bonus),
+            None => {
+                *target_slot = Some(bonus);
+            }
         }
         Ok(base)
     }

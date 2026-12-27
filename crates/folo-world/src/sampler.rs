@@ -323,16 +323,21 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
         model.config().latent_space && model.codec().is_pixel_identity(),
         "sample_next_frame: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel"
     );
-    let (b, hz, wz) = crate::model::validate_xt_and_context(
-        z0,
-        context,
-        c_z,
-        c_z * model.config().context_len,
-        1,
-        "1",
-        false,
-        "sample_next_frame",
-    )?;
+    let expected_ctx_c = c_z * model.config().context_len;
+    let (b, cz, hz, wz) = z0.dims4().map_err(|_| {
+        WorldError::Invalid(format!("sample_next_frame: z0 must be [B, {c_z}, H, W], got {:?}", z0.dims()))
+    })?;
+    invalid_if!(cz != c_z, "sample_next_frame: z0 must have {c_z} latent channels, got {cz}");
+    let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
+        WorldError::Invalid(format!(
+            "sample_next_frame: context must be [B, {expected_ctx_c}, H, W], got {:?}",
+            context.dims()
+        ))
+    })?;
+    invalid_if!(
+        (bc, cc, hc, wc) != (b, expected_ctx_c, hz, wz),
+        "sample_next_frame: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"
+    );
 
     let device = z0.device();
     let dtype = z0.dtype();

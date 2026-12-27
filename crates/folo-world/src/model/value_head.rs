@@ -502,17 +502,25 @@ impl WorldValueHead {
                 x.dims()
             ))
         })?;
-        let dev = self.device();
         invalid_if!(
-            b == 0 || h == 0 || w == 0 || c != self.config.in_channels,
-            "WorldValueHead::forward_logits: expected [B>0, {}, H>0, W>0], got {:?}",
-            self.config.in_channels,
+            b == 0 || h == 0 || w == 0,
+            "WorldValueHead::forward_logits: input dims must be non-zero, got {:?}",
             x.dims()
         );
         invalid_if!(
-            !x.dtype().is_float() || x.device() != dev,
-            "WorldValueHead::forward_logits: expected floating-point tensor on {dev:?}, got ({}, {:?})",
-            x.dtype(),
+            c != self.config.in_channels,
+            "WorldValueHead::forward_logits: expected {} input channels, got {c}",
+            self.config.in_channels
+        );
+        invalid_if!(
+            !x.dtype().is_float(),
+            "WorldValueHead::forward_logits: input must be floating-point, got {}",
+            x.dtype()
+        );
+        let dev = self.device();
+        invalid_if!(
+            x.device() != dev,
+            "WorldValueHead::forward_logits: input device {:?} != model device {dev:?}",
             x.device()
         );
 

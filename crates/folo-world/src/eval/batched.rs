@@ -26,7 +26,7 @@ use crate::batched_rollout::{BatchedRolloutCore, BatchedRolloutState};
 use crate::config::WorldActionConfig;
 use crate::error::Result;
 use crate::model::WorldModel;
-use crate::rollout::{RolloutEngine, RolloutState, RolloutStep};
+use crate::rollout::{RolloutEngine, RolloutState};
 use crate::sampler::SampleConfig;
 
 /// Reusable pool of [`BatchedRolloutCore`] instances keyed by batch size `B` so GPU
@@ -88,13 +88,6 @@ struct StepSpec<'a> {
     padded_b: usize,
 }
 
-fn checked_single_frame(step: &RolloutStep) -> Result<(bool, Image)> {
-    Ok(match step.frame_image_checked()? {
-        Some(img) => (true, img),
-        None => (false, step.frame_image()?),
-    })
-}
-
 impl<'a, W: WorldModel> EvalRunner<'a, W> {
     fn model(&self) -> &W {
         match self {
@@ -149,11 +142,16 @@ impl<'a, W: WorldModel> EvalRunner<'a, W> {
             Self::Single(eng) => {
                 let t0 = timer.as_ref().map(|t| t.mark());
                 let pred = eng.step_with_config(&s.actions[0], s.sample)?;
-                let frames =
-                    s.decode_frames.then(|| checked_single_frame(&pred).map(|p| vec![p])).transpose()?;
+                let checked = if s.decode_frames { pred.frame_image_checked()? } else { None };
                 if let (Some(tm), Some(mark)) = (timer, t0) {
                     tm.record(mark);
                 }
+                // The single-stream timer excludes fallback decoding and result packing.
+                let frames = match checked {
+                    Some(img) => Some(vec![(true, img)]),
+                    None if s.decode_frames => Some(vec![(false, pred.frame_image()?)]),
+                    None => None,
+                };
                 let rewards = if s.need_rew { pred.reward()?.map(|r| vec![r]) } else { None };
                 let dones = if s.need_done { pred.done_checked()?.map(|d| vec![d]) } else { None };
                 Ok(ChunkStepOut { frames, rewards, dones, z0: None })
@@ -539,21 +537,21 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
                 let (ref a1, ref a2, _, _, ref mut p1, ref mut p2, ref mut fin) = pairs[0];
                 eng.reset_frames_with_actions(f, a, Some(seed))?;
                 let branch = eng.fork_state();
-                for (act, dst) in [(a1, p1), (a2, p2)] {
-                    if !*fin {
-                        break;
-                    }
-                    for _ in 0..cf_h {
-                        match eng.step_with_config(act, &cfg.sample)?.frame_image_checked()? {
-                            Some(img) => dst.push(img),
-                            None => {
-                                *fin = false;
-                                break;
-                            }
+                let advance =
+                    |eng: &mut RolloutEngine<W>, act: &Action, dst: &mut Vec<Image>| -> Result<bool> {
+                        for _ in 0..cf_h {
+                            let Some(frame) =
+                                eng.step_with_config(act, &cfg.sample)?.frame_image_checked()?
+                            else {
+                                return Ok(false);
+                            };
+                            dst.push(frame);
                         }
-                    }
-                    eng.restore_state(branch.clone())?;
-                }
+                        Ok(true)
+                    };
+                let first = advance(eng, a1, p1)?;
+                eng.restore_state(branch)?;
+                *fin = first && advance(eng, a2, p2)?;
             }
             EvalRunner::Batched { .. } => {
                 let padded_branches = (if is_gpu { pairs_per_chunk } else { active_pairs }) * 2;
