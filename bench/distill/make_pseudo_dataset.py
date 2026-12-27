@@ -30,17 +30,22 @@ from _shared import (  # noqa: E402,F401
 )
 
 
-def _rgb_key(path: Path) -> str:
-    """Fingerprint upright RGB pixels including shape, independent of encoded file size."""
+def _pillow():
     try:
         from PIL import Image, ImageOps
     except ImportError as exc:
         raise ValueError("--forbidden-content-mode rgb requires Pillow (pip install Pillow)") from exc
 
+    return Image, ImageOps
+
+
+def _rgb_key(path: Path) -> str:
+    """Fingerprint upright RGB pixels including shape, independent of encoded file size."""
+    Image, ImageOps = _pillow()
     with Image.open(path) as image:
         if image.format == "JPEG" and image.getexif().get(274, 1) != 1:
             image = ImageOps.exif_transpose(image)
-        rgb = image.convert("RGB")
+        rgb = image if image.mode == "RGB" else image.convert("RGB")
         return f"{rgb.width}x{rgb.height}:{hashlib.sha256(rgb.tobytes()).hexdigest()}"
 
 
@@ -61,6 +66,39 @@ def _holdout_images(root: Path):
                 if not stat.S_ISREG(mode):
                     raise ValueError(f"Expected a regular holdout image: {path}")
                 yield path
+
+
+def content_sources(directories: list[Path] | None, mode: str | None) -> list[Path]:
+    """Validate the requested holdouts without hashing or decoding them during prediction preflight."""
+    if mode is not None and not directories:
+        raise ValueError("--forbidden-content-mode requires --forbidden-content-dir")
+    if mode not in (None, "bytes", "rgb"):
+        raise ValueError(f"Unknown --forbidden-content-mode: {mode}")
+    if mode == "rgb":
+        _pillow()
+    images = []
+    for directory in directories or ():
+        before = len(images)
+        images.extend(_holdout_images(directory))
+        if len(images) == before:
+            raise ValueError(f"--forbidden-content-dir contains no supported images: {directory}")
+    return images
+
+
+def _source_path(root: Path, path: Path) -> Path:
+    """Keep nested paths when a prediction or annotation already includes the image root."""
+    if path.is_absolute() or len(path.parts) <= 1:
+        return root / path
+    resolved = root.resolve()
+    if path.parent.resolve().is_relative_to(resolved):
+        return path
+    candidate = root / path
+    if not candidate.exists():
+        # A moved dataset may have a different parent, e.g. old/coco/train2017/shard/a.jpg.
+        for index, part in enumerate(path.parts[:-1]):
+            if part in (root.name, resolved.name):
+                return root.joinpath(*path.parts[index + 1:])
+    return candidate
 
 
 def load_per_class_conf(path: Path | None, class_names: list[str] | None = None) -> dict[int, float]:
@@ -142,16 +180,20 @@ def load_predictions(
     coco_grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
     saw_coco_file = False
 
-    def _register(name: str, path: Path, image_id: int | None, width: int, height: int, boxes: list[dict[str, Any]]) -> None:
+    def _register(raw_name: str, path: Path, image_id: int | None, width: int, height: int, boxes: list[dict[str, Any]]) -> None:
         if check_content and not path.is_file():
             raise FileNotFoundError(f"Missing unlabeled source image: {path}")
+        name = path.name
         key, stem = name.lower(), _norm_stem(name)
         if key in records_by_key:
             raise ValueError(f"Duplicate prediction basename {name!r}: {records_by_key[key]['path']} vs {path}")
         if stem in seen_stems:
             raise ValueError(f"Prediction stem collision {stem!r}: {seen_stems[stem]!r} vs {name!r}")
         seen_stems[stem] = name
-        records_by_key[key] = {"image_id": image_id, "file_name": name, "path": path, "width": width, "height": height, "boxes": boxes}
+        records_by_key[key] = {
+            "image_id": image_id, "file_name": name, "path": path, "width": width, "height": height, "boxes": boxes,
+            "val_path": _has_val2017_component(path) or (check_content and _has_val2017_component(raw_name)),
+        }
 
     for pred_path in prediction_paths:
         if _detect_prediction_format(pred_path) == "jsonl":
@@ -169,9 +211,7 @@ def load_predictions(
                     file_path = Path(file_str)
                     if not file_path.is_absolute() and unlabeled_dir is not None:
                         if check_content:
-                            # A relative prediction may already include the source directory.
-                            if not file_path.absolute().is_relative_to(unlabeled_dir.absolute()):
-                                file_path = unlabeled_dir / file_path
+                            file_path = _source_path(unlabeled_dir, file_path)
                         elif (cand := unlabeled_dir / file_path.name).exists():
                             file_path = cand
                     boxes = []
@@ -181,7 +221,7 @@ def load_predictions(
                             seen_classes[cls_id] = str(b["name"])
                         boxes.append({"class": cls_id, "x1": float(b["x1"]), "y1": float(b["y1"]),
                                       "x2": float(b["x2"]), "y2": float(b["y2"]), "score": float(b["score"])})
-                    _register(file_path.name, file_path, _stem_int(file_path.name), w, h, boxes)
+                    _register(file_str, file_path, _stem_int(file_path.name), w, h, boxes)
         else:
             saw_coco_file = True
             if not coco_to_idx:
@@ -209,7 +249,10 @@ def load_predictions(
                               "x2": x + bw, "y2": y + bh, "score": float(d["score"])})
             if check_content and unlabeled_dir is None and not Path(fn).is_absolute():
                 raise ValueError("Content checks for relative COCO filenames require --unlabeled-dir")
-            _register(Path(fn).name, (unlabeled_dir / fn) if unlabeled_dir is not None else Path(fn), img_id, w, h, boxes)
+            path = Path(fn)
+            if unlabeled_dir is not None:
+                path = _source_path(unlabeled_dir, path) if check_content else unlabeled_dir / path
+            _register(fn, path, img_id, w, h, boxes)
 
     return [records_by_key[k] for k in sorted(records_by_key)], seen_classes
 
@@ -289,20 +332,11 @@ def build_dataset(
 
     train_data = read_json(train_annotations) if train_annotations is not None else None
     val_ids, val_stems = load_forbidden_set(val_annotations, val_images_dir, forbidden_ids_path)
-    if forbidden_content_mode is not None and not forbidden_content_dirs:
-        raise ValueError("--forbidden-content-mode requires --forbidden-content-dir")
-    if forbidden_content_mode not in (None, "bytes", "rgb"):
-        raise ValueError(f"Unknown --forbidden-content-mode: {forbidden_content_mode}")
+    sources = content_sources(forbidden_content_dirs, forbidden_content_mode)
     fingerprint = _rgb_key if forbidden_content_mode == "rgb" else sha256_file
     holdouts: dict[str, Path] = {}
-    holdout_images = 0
-    for directory in forbidden_content_dirs or ():
-        before = holdout_images
-        for path in _holdout_images(directory):
-            holdouts.setdefault(fingerprint(path), path)
-            holdout_images += 1
-        if holdout_images == before:
-            raise ValueError(f"--forbidden-content-dir contains no supported images: {directory}")
+    for path in sources:
+        holdouts.setdefault(fingerprint(path), path)
 
     if not allow_no_val_guard and not (val_ids or val_stems or holdouts):
         raise ValueError(
@@ -338,9 +372,12 @@ def build_dataset(
                 raise ValueError(f"val2017 leakage detected in --train-annotations: image_id={img_id} ({fn_raw})")
             src: Path | None = None
             if train_images_dir is not None and need_source:
-                cand = train_images_dir / fn_raw
-                if not holdouts and not cand.exists():
-                    cand = train_images_dir / fn
+                if holdouts:
+                    cand = _source_path(train_images_dir, Path(fn_raw))
+                else:
+                    cand = train_images_dir / fn_raw
+                    if not cand.exists():
+                        cand = train_images_dir / fn
                 if not cand.is_file():
                     raise FileNotFoundError(f"Missing real train image: {cand}")
                 if _has_val2017_component(cand):
@@ -356,7 +393,7 @@ def build_dataset(
     train_overlap_skipped = dropped_empty = 0
     for rec in records:
         stem, img_id = _norm_stem(rec["file_name"]), rec["image_id"]
-        if (img_id is not None and img_id in val_ids) or (stem in val_stems) or _has_val2017_component(rec["path"]):
+        if (img_id is not None and img_id in val_ids) or (stem in val_stems) or rec["val_path"]:
             val_overlaps.append(rec["file_name"]); continue
         if (img_id is not None and img_id in real_ids) or (stem in real_stems):
             train_overlap_skipped += 1; continue
@@ -490,7 +527,7 @@ def build_dataset(
     }
     if holdouts:
         summary.update(
-            val_content_guard_mode=forbidden_content_mode or "bytes", val_content_guard_images=holdout_images,
+            val_content_guard_mode=forbidden_content_mode or "bytes", val_content_guard_images=len(sources),
             val_content_overlap_found=len(content_overlaps), val_content_overlaps=content_overlaps,
         )
     write_json(output_dir / "pseudo_summary.json", summary, indent=2, trailing_nl=True)

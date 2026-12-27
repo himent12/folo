@@ -46,7 +46,12 @@ directory containing just the held-out development images alongside the validati
 Each directory is scanned recursively and must contain images. The default `bytes` mode uses streaming
 SHA-256. The optional `rgb` mode requires Pillow and compares dimensions and SHA-256 of decoded RGB pixels
 after JPEG EXIF orientation. Keep `--val-annotations` for ID and stem checks. Without a content directory,
-the exporter skips content checks.
+the exporter skips content checks. `pseudo_label.py` checks the requested directories and Pillow availability
+for RGB mode before starting inference, including on `--dry-run`.
+
+For relocated relative paths, the exporter can match the image directory name in the saved path.
+For example, `old/coco/unlabeled2017/day/a.jpg` with `--unlabeled-dir /data/unlabeled2017` maps to
+`/data/unlabeled2017/day/a.jpg`. If that image is missing, a top-level `a.jpg` cannot replace it.
 
 Even with `--link-mode none`, supply readable sources, including `--train-images-dir` for real training
 annotations and `--unlabeled-dir` for relative COCO filenames. Missing sources and real training matches
