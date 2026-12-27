@@ -5,55 +5,14 @@
 use std::path::Path;
 
 use folo_api::OmniEvalReport;
-use folo_core::rng::Rng;
-use folo_data::world::{EnvConfig, create_env, env_entity_classes};
-use folo_omni::{
-    FoloOmniModel, OmniModelConfig, OmniScale, OmniWeightsMeta, export_omni_f16, save_omni_weights,
-    vae_fingerprint,
-};
+use folo_omni::export_omni_f16;
 use folo_test_support::TestDir;
-use folo_world::{OdeSolver, WorldActionConfig};
 use serde_json::json;
 
 use super::common::{
-    assert_match, cmd_lines, cmd_ok, edit_folo_meta, invalid_config, s, save_tiny_omni, save_vae, varr,
-    write_rgb,
+    assert_match, cmd_lines, cmd_ok, edit_folo_meta, invalid_config, s, save_tiny_latent_omni_and_vae,
+    save_tiny_omni, save_vae, varr, write_rgb,
 };
-
-fn save_tiny_latent_omni_and_vae(
-    omni_path: &Path,
-    vae_path: &Path,
-    env_name: &str,
-    downsample: usize,
-    latent_channels: usize,
-    seed: u64,
-) {
-    let size = 32 * downsample;
-    let vae = save_vae(vae_path, seed + 100, 0.5, latent_channels, downsample);
-
-    let env = create_env(
-        env_name,
-        EnvConfig { resolution: [size as u32, size as u32], max_steps: 16, ..Default::default() },
-    )
-    .expect("create env");
-    let space = env.action_space();
-    let act_cfg = WorldActionConfig::from_action_space(&space).expect("action config");
-    let classes: Vec<String> =
-        env_entity_classes(env_name).expect("classes").iter().map(|c| (*c).to_string()).collect();
-    let cfg = OmniModelConfig::new(OmniScale::TinyTest, [size, size], classes.len(), 2, act_cfg)
-        .with_latent(latent_channels, downsample)
-        .with_class_names(classes)
-        .with_reward_done(true);
-    let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(seed)).expect("FoloOmniModel::new");
-    let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 1, Some(space)).expect("meta");
-    save_omni_weights(omni_path, &model, &meta, None).expect("save latent omni");
-
-    let fp = vae_fingerprint(&vae).expect("vae fingerprint");
-    edit_folo_meta(omni_path, |m| {
-        m.insert("folo.omni.vae_latent_scale".into(), json!("0.5"));
-        m.insert("folo.omni.vae_fingerprint".into(), json!(fp.to_string()));
-    });
-}
 
 #[test]
 fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
@@ -64,7 +23,7 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
     let wrong_vae_ch = dir.join("wrong_vae_ch.folo");
     let pixel_model = dir.join("tiny_pixel_omni.folo");
 
-    save_tiny_latent_omni_and_vae(&latent_model, &vae_path, "arena", 4, 4, 41);
+    save_tiny_latent_omni_and_vae(&latent_model, &vae_path, Some("arena"), None, 4, 4, 41);
     save_tiny_omni(&pixel_model, "arena", 2, false, true, false, None, 42);
 
     // Mismatched VAEs: (a) different weights -> fingerprint mismatch, (b) different channels.
@@ -77,16 +36,20 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
     write_rgb(&frames_dir.join("0000.png"), 128, 128, [40, 90, 140]);
     write_rgb(&frames_dir.join("0001.png"), 128, 128, [50, 100, 150]);
 
+    let (lm, pm, vs, img_s) = (s(&latent_model), s(&pixel_model), s(&vae_path), s(&img));
+    let lat_ok = |sub: &str, extra: &[&str], flags: &str| {
+        let mut v = vec!["omni", sub, "--model", lm, "--vae", vs];
+        v.extend_from_slice(extra);
+        cmd_ok(&v, flags)
+    };
+
     // 1. `folo omni detect` (single-image & streaming temporal + anticipate) with `--vae`.
-    let det_single = cmd_ok(
-        &["omni", "detect", "--model", s(&latent_model), "--vae", s(&vae_path), "--image", s(&img)],
-        "--conf 0.001 --device cpu",
-    );
+    let det_single = lat_ok("detect", &["--image", img_s], "--conf 0.001 --device cpu");
     assert_match(&det_single, json!({"event": "done", "mode": "single", "latent_space": true, "frames": 1}));
     assert!(det_single["vae"].is_string());
 
     let det_lines = cmd_lines(
-        &["omni", "detect", "--model", s(&latent_model), "--vae", s(&vae_path), "--frames", s(&frames_dir)],
+        &["omni", "detect", "--model", lm, "--vae", vs, "--frames", s(&frames_dir)],
         "--anticipate 2 --conf 0.001 --device cpu",
     );
     assert_match(
@@ -96,19 +59,9 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
 
     // 2. `folo omni rollout` with `--vae` and PNG output.
     let out_dir = dir.join("latent_rollout_frames");
-    let roll = cmd_ok(
-        &[
-            "omni",
-            "rollout",
-            "--model",
-            s(&latent_model),
-            "--vae",
-            s(&vae_path),
-            "--image",
-            s(&img),
-            "--out-dir",
-            s(&out_dir),
-        ],
+    let roll = lat_ok(
+        "rollout",
+        &["--image", img_s, "--out-dir", s(&out_dir)],
         "--actions 0,1 --horizon 2 --solver euler --denoise-steps 1 --device cpu",
     );
     assert_match(&roll, json!({"event": "done", "latent_space": true, "horizon": 2}));
@@ -116,8 +69,9 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
     assert!(out_dir.join("step_0001.png").is_file() && out_dir.join("step_0002.png").is_file());
 
     // 3. `folo omni plan` with `--vae` (env and image modes).
-    let plan_env = cmd_ok(
-        &["omni", "plan", "--model", s(&latent_model), "--vae", s(&vae_path), "--env", "arena"],
+    let plan_env = lat_ok(
+        "plan",
+        &["--env", "arena"],
         "--strategy beam --horizon 1 --beam-width 2 --denoise-steps 1 --steps 1 --device cpu",
     );
     assert_match(
@@ -126,16 +80,18 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
     );
     assert!(plan_env["best_action"].is_u64());
 
-    let plan_img = cmd_ok(
-        &["omni", "plan", "--model", s(&latent_model), "--vae", s(&vae_path), "--image", s(&img)],
+    let plan_img = lat_ok(
+        "plan",
+        &["--image", img_s],
         "--strategy cem --horizon 1 --samples 2 --iterations 1 --elites 1 --denoise-steps 1 --steps 1 --device cpu",
     );
     assert_match(&plan_img, json!({"event": "done", "latent_space": true, "strategy": "cem"}));
 
     // 4. `folo omni bench` with `--vae`.
     let report_path = dir.join("latent_bench_report.json");
-    let bench_raw = cmd_ok(
-        &["omni", "bench", "--model", s(&latent_model), "--vae", s(&vae_path), "--out", s(&report_path)],
+    let bench_raw = lat_ok(
+        "bench",
+        &["--out", s(&report_path)],
         "--env arena --episodes 1 --horizon 1 --stress none --counterfactual-pairs 0 --denoise-steps 1 --device cpu --seed 3",
     );
     let report: OmniEvalReport = serde_json::from_value(bench_raw).unwrap();
@@ -147,7 +103,6 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
     );
 
     // 5. Missing `--vae` for a latent checkpoint is rejected with `invalid_config` on all 4 commands.
-    let (lm, pm, vs, img_s) = (s(&latent_model), s(&pixel_model), s(&vae_path), s(&img));
     let reject_pair = |model: &str, extra: &[&str]| {
         for (subcommand, flags) in [
             ("detect", "--device cpu"),

@@ -104,22 +104,26 @@ impl Env {
         (code, json_lines(&stdout), stderr)
     }
 
+    #[track_caller]
     fn ok(&self, args: &[&str]) -> Value {
         let (code, mut records, err) = self.label(args);
         assert_eq!((code, records.len()), (0, 1), "{args:?}: {err} {records:?}");
         records.remove(0)
     }
 
+    #[track_caller]
     fn ok_f(&self, prefix: &[&str], flags: &str) -> Value {
         self.ok(&argv(prefix, flags))
     }
 
+    #[track_caller]
     fn error(&self, args: &[&str], exit: i32) -> Value {
         let (code, records, err) = self.label(args);
         assert_eq!(code, exit, "{args:?}: {err}");
         records.last().unwrap()["error"].clone()
     }
 
+    #[track_caller]
     fn fails(&self, args: &[&str], exit: i32) -> String {
         vstr(&self.error(args, exit)["code"])
     }

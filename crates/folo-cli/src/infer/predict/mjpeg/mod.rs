@@ -76,48 +76,42 @@ fn is_sensitive_query_key(key: &str) -> bool {
     )
 }
 
+fn url_authority_at(without_frag: &str) -> Option<(usize, usize)> {
+    let auth_start = without_frag.find("://")? + 3;
+    let rest = &without_frag[auth_start..];
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let at = rest[..auth_end].rfind('@')?;
+    Some((auth_start, auth_start + at))
+}
+
 /// Redacts embedded credentials (`user:pass@`) and sensitive query tokens in a URL before printing or recording it.
 pub(super) fn redact_url(url: &str) -> String {
     let (without_frag, frag) = match url.find('#') {
         Some(i) => (&url[..i], &url[i..]),
         None => (url, ""),
     };
-    let mut out = if let Some(scheme_end) = without_frag.find("://") {
-        let auth_start = scheme_end + 3;
-        let rest = &without_frag[auth_start..];
-        let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
-        let authority = &rest[..auth_end];
-        if let Some(at) = authority.rfind('@') {
-            format!("{}***@{}", &without_frag[..auth_start], &rest[at + 1..])
-        } else {
-            without_frag.to_string()
-        }
-    } else {
-        without_frag.to_string()
+    let mut out = match url_authority_at(without_frag) {
+        Some((s, at)) => format!("{}***@{}", &without_frag[..s], &without_frag[at + 1..]),
+        None => without_frag.to_string(),
     };
     if let Some(q) = out.find('?') {
-        let base = &out[..q];
-        let query = &out[q + 1..];
+        let (base, query) = (&out[..q], &out[q + 1..]);
         let mut redacted_any = false;
-        let mut pairs = Vec::new();
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && is_sensitive_query_key(k)
-                && !v.is_empty()
-            {
-                pairs.push(format!("{k}=***"));
-                redacted_any = true;
-            } else {
-                pairs.push(pair.to_string());
-            }
-        }
+        let pairs: Vec<String> = query
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((k, v)) if is_sensitive_query_key(k) && !v.is_empty() => {
+                    redacted_any = true;
+                    format!("{k}=***")
+                }
+                _ => pair.to_string(),
+            })
+            .collect();
         if redacted_any {
             out = format!("{base}?{}", pairs.join("&"));
         }
     }
-    if !frag.is_empty() {
-        out.push_str(frag);
-    }
+    out.push_str(frag);
     out
 }
 
@@ -135,18 +129,9 @@ pub(super) fn extract_url_secrets(url: &str) -> Vec<String> {
             }
         }
     };
-    if let Some(scheme_end) = without_frag.find("://") {
-        let rest = &without_frag[scheme_end + 3..];
-        let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
-        let authority = &rest[..auth_end];
-        if let Some(at) = authority.rfind('@') {
-            let userinfo = &authority[..at];
-            if let Some((_, pass)) = userinfo.split_once(':') {
-                push_both(pass);
-            } else {
-                push_both(userinfo);
-            }
-        }
+    if let Some((s, at)) = url_authority_at(without_frag) {
+        let userinfo = &without_frag[s..at];
+        push_both(userinfo.split_once(':').map_or(userinfo, |(_, pass)| pass));
     }
     if let Some((_, query)) = without_frag.split_once('?') {
         for pair in query.split('&') {
@@ -228,6 +213,16 @@ pub(super) fn is_timeout_io(err: &std::io::Error) -> bool {
             .is_some_and(|u| matches!(u, ureq::Error::Timeout(_)))
 }
 
+/// Describe an MJPEG read failure or timeout using the redacted URL and the part being read.
+pub(super) fn read_io_err(prefix: &str, safe_url: &str, noun: &str, e: std::io::Error) -> CliError {
+    let msg = if is_timeout_io(&e) {
+        format!("{prefix} {safe_url} timed out while waiting for {noun} data: {e}")
+    } else {
+        format!("{prefix} {safe_url} read error: {e}")
+    };
+    rt_err("stream_error", msg)
+}
+
 pub(super) fn is_truncated_jpeg(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xD8]) && (bytes.len() < 4 || folo_data::jpeg_truncated(bytes))
 }
@@ -259,11 +254,7 @@ fn url_has_video_ext(url: &str) -> bool {
 }
 
 fn url_has_userinfo(url: &str) -> bool {
-    let without_frag = url.split(['?', '#']).next().unwrap_or(url);
-    let Some(scheme_end) = without_frag.find("://") else { return false };
-    let rest = &without_frag[scheme_end + 3..];
-    let auth_end = rest.find('/').unwrap_or(rest.len());
-    rest[..auth_end].contains('@')
+    url_authority_at(url.split(['?', '#']).next().unwrap_or(url)).is_some()
 }
 
 fn split_ct_params(raw: &str) -> Result<Vec<String>, String> {
@@ -384,17 +375,7 @@ impl MjpegSource {
         let safe_url = redact_url(url);
         let timeout = stream_timeout();
         let max_bytes = frame_byte_limit(MAX_FRAME_BYTES_ENV, DEFAULT_MAX_FRAME_BYTES);
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .user_agent(format!("folo/{}", env!("CARGO_PKG_VERSION")))
-            .timeout_resolve(Some(timeout))
-            .timeout_connect(Some(timeout))
-            .timeout_send_request(Some(timeout))
-            .timeout_per_write(Some(timeout))
-            .timeout_recv_response(Some(timeout))
-            .timeout_per_read(Some(timeout))
-            .build()
-            .into();
+        let agent = crate::weights::download::http_agent(timeout, timeout);
         let res = agent.get(url).call().map_err(|e| {
             let detail = sanitize_connect_error(&e, url, &safe_url);
             rt_err("stream_error", format!("could not connect to stream {safe_url}: {detail}"))
@@ -487,17 +468,7 @@ impl FrameSource for MjpegSource {
                             buf.extend_from_slice(&chunk[..n]);
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            let msg = if is_timeout_io(&e) {
-                                format!(
-                                    "stream {} timed out while waiting for image data: {e}",
-                                    self.safe_url
-                                )
-                            } else {
-                                format!("stream {} read error: {e}", self.safe_url)
-                            };
-                            return Err(rt_err("stream_error", msg));
-                        }
+                        Err(e) => return Err(read_io_err("stream", &self.safe_url, "image", e)),
                     }
                 }
                 if buf.is_empty() {

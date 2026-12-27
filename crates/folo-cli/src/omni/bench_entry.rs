@@ -47,6 +47,16 @@ fn entry_err(e: impl std::fmt::Display) -> OmniBenchError {
     OmniBenchError::Entry(e.to_string())
 }
 
+fn remap_class_ids<'a>(remap: Option<&[u32]>, ids: impl Iterator<Item = &'a mut u32>) {
+    if let Some(map) = remap {
+        for id in ids {
+            if let Some(&canonical) = map.get(*id as usize) {
+                *id = canonical;
+            }
+        }
+    }
+}
+
 impl<M: OmniModel + 'static> FoloOmniBenchEntry<M> {
     /// Construct a benchmark entry sharing `model` across stateless detection, autoregressive
     /// rollouts, streaming temporal detection, and optional closed-loop MPC planning.
@@ -117,13 +127,7 @@ impl<M: OmniModel + 'static> FoloOmniBenchEntry<M> {
     }
 
     fn remap_detections(&self, dets: &mut [Detection]) {
-        if let Some(ref map) = self.class_remap {
-            for d in dets {
-                if let Some(&canonical) = map.get(d.class as usize) {
-                    d.class = canonical;
-                }
-            }
-        }
+        remap_class_ids(self.class_remap.as_deref(), dets.iter_mut().map(|d| &mut d.class));
     }
 
     fn scale_detections_to(&self, dets: &mut [Detection], to_size: [u32; 2]) {
@@ -138,13 +142,7 @@ impl<M: OmniModel + 'static> FoloOmniBenchEntry<M> {
     }
 
     fn remap_tracks(&self, tracks: &mut [TrackedDetection]) {
-        if let Some(ref map) = self.class_remap {
-            for t in tracks {
-                if let Some(&canonical) = map.get(t.class_id as usize) {
-                    t.class_id = canonical;
-                }
-            }
-        }
+        remap_class_ids(self.class_remap.as_deref(), tracks.iter_mut().map(|t| &mut t.class_id));
     }
 
     /// Attach world-prior-guided [`folo_omni::OmniTracker`] so head-to-head comparisons score
@@ -170,13 +168,7 @@ impl<M: OmniModel + 'static> FoloOmniBenchEntry<M> {
             let t0 = Instant::now();
             let mut dets = model.omni_model().detect_image(&fitted, &nms, iou_alpha).map_err(entry_err)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if let Some(ref map) = class_remap {
-                for d in &mut dets {
-                    if let Some(&canonical) = map.get(d.class as usize) {
-                        d.class = canonical;
-                    }
-                }
-            }
+            remap_class_ids(class_remap.as_deref(), dets.iter_mut().map(|d| &mut d.class));
             Ok((dets, ms))
         })
     }
@@ -322,16 +314,18 @@ impl<M: OmniModel + 'static> OmniEntry for FoloOmniBenchEntry<M> {
         ctx: &WorldRolloutContext,
         _env_name: &str,
     ) -> BenchResult<Option<(Action, f64)>> {
-        let Some(ref mut planner) = self.planner else { return Ok(None) };
+        if self.planner.is_none() {
+            return Ok(None);
+        }
+        let frames = self.fit_all(&ctx.context_frames);
         let cur_prefix_len = ctx.prefix_actions.len();
+        let planner = self.planner.as_mut().expect("checked");
         if let Some((prev_seed, prev_prefix_len)) = self.last_mpc_ep
             && (ctx.episode_seed != prev_seed || cur_prefix_len <= prev_prefix_len)
         {
             planner.reset_warm_start();
         }
         self.last_mpc_ep = Some((ctx.episode_seed, cur_prefix_len));
-        let frames =
-            ctx.context_frames.iter().map(|f| fit_frame(f.clone(), self.target_size)).collect::<Vec<_>>();
         let t0 = Instant::now();
         let res = planner
             .plan_from_context_frames_with_actions(&frames, &ctx.context_actions)

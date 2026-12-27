@@ -3,17 +3,39 @@
 //! export, error cleanup, and zero orphaned subprocesses on `--max-frames` / Ctrl+C.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use folo_data::read_image;
 use folo_test_support::{ChildGuard, TestDir};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::common::{assert_match, run_cmd_json, s, varr, vs};
+use super::common::{
+    assert_match, assert_no_temp_files, events_of, run_cmd_json, s, spawn_http_once, varr, vs,
+};
 use super::{TRACK_FLAGS, predict_cmd, run_err, tiny_run};
+
+#[track_caller]
+fn vid_ok(cmd: &mut Command) -> (Vec<Value>, String) {
+    let (code, lines, stderr) = run_cmd_json(cmd);
+    assert_eq!(code, 0, "{cmd:?}: {stderr}");
+    (lines, stderr)
+}
+
+#[track_caller]
+fn vid_err(cmd: &mut Command, exit: i32, want: &str) -> (Value, String) {
+    let (code, lines, stderr) = run_cmd_json(cmd);
+    let last = lines.last().cloned().unwrap_or_default();
+    assert_eq!((code, last["error"]["code"].as_str()), (exit, Some(want)), "{cmd:?}: {stderr}");
+    (last, stderr)
+}
+
+#[track_caller]
+fn assert_pid_dead(pid_file: &Path) {
+    let pid: u32 = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+    assert!(!is_pid_alive(pid), "fake ffmpeg reader pid {pid} was left orphaned");
+}
 
 struct FakeFfmpeg {
     ffmpeg: PathBuf,
@@ -244,15 +266,6 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-fn assert_no_temp_files(dir: &Path) {
-    let entries: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(folo_nn::io::TEMP_PREFIX))
-        .collect();
-    assert!(entries.is_empty(), "leftover temp files in {}: {entries:?}", dir.display());
-}
-
 #[test]
 fn predict_video_file_rtsp_http_video_and_save_video_export() {
     let tiny = tiny_run();
@@ -287,12 +300,11 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
         .env("FAKE_FFMPEG_CAPTURE", &capture)
         .env("FAKE_FFMPEG_LOG", &log);
 
-    let (code, lines, stderr) = run_cmd_json(&mut cmd);
-    assert_eq!(code, 0, "{stderr}");
-    let preds: Vec<_> = lines.iter().filter(|l| l["event"] == "prediction").collect();
+    let (lines, _) = vid_ok(&mut cmd);
+    let preds = events_of(&lines, "prediction");
     assert_eq!(preds.len(), 2);
-    assert_eq!((&preds[0]["frame"], &preds[0]["source_frame"]), (&json!(0), &json!(0)));
-    assert_eq!((&preds[1]["frame"], &preds[1]["source_frame"]), (&json!(1), &json!(2)));
+    assert_match(preds[0], json!({"frame": 0, "source_frame": 0}));
+    assert_match(preds[1], json!({"frame": 1, "source_frame": 2}));
     // Deterministic media timestamps at 25 fps: frame 0 = 0.0 ms, frame 2 = 80.0 ms.
     assert!((preds[0]["timestamp_ms"].as_f64().unwrap() - 0.0).abs() < 1e-3);
     assert!((preds[1]["timestamp_ms"].as_f64().unwrap() - 80.0).abs() < 1e-3);
@@ -305,22 +317,17 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
         "track {id0} should persist across video frames: {}",
         preds[1]
     );
-    assert!(saved_pngs.join("frame_000000.png").is_file() && saved_pngs.join("frame_000001.png").is_file());
-    assert!(out_video.is_file());
+    assert!(
+        saved_pngs.join("frame_000000.png").is_file()
+            && saved_pngs.join("frame_000001.png").is_file()
+            && out_video.is_file()
+    );
     assert_no_temp_files(&out_dir);
 
     let done = lines.last().unwrap();
     assert_match(
         done,
-        json!({
-            "event": "done",
-            "stream": true,
-            "frames": 2,
-            "vid_stride": 2,
-            "max_frames": 2,
-            "tracked": true,
-            "stop_reason": "max_frames",
-        }),
+        json!({ "event": "done", "stream": true, "frames": 2, "vid_stride": 2, "max_frames": 2, "tracked": true, "stop_reason": "max_frames" }),
     );
     let saved_vid_json = vs(&done["saved_video"]);
     assert!(saved_vid_json.ends_with("/annotated.mp4") && !saved_vid_json.contains('\\'));
@@ -329,79 +336,63 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
     let cap_bytes = std::fs::read(&capture).unwrap();
     let frame_sz = 64 * 64 * 3;
     assert_eq!(cap_bytes.len(), frame_sz * 2);
-    assert_ne!(&cap_bytes[..frame_sz], &img0.data[..], "annotated video frame must contain drawn boxes");
+    assert_ne!(&cap_bytes[..frame_sz], &img0.data[..]);
 
     let args_log = std::fs::read_to_string(&log).unwrap();
-    assert!(args_log.contains("-protocol_whitelist file"), "{args_log}");
-    assert!(args_log.contains("-movflags +faststart"), "{args_log}");
-    assert!(args_log.contains("-r 12.500000"), "{args_log}");
+    for needle in ["-protocol_whitelist file", "-movflags +faststart", "-r 12.500000"] {
+        assert!(args_log.contains(needle), "missing {needle:?} in {args_log}");
+    }
 
     // 2. `rtsp://` with embedded credentials & query token + `FOLO_FFMPEG` env var + `--save-video out.mkv`.
-    let mkv_out = out_dir.join("rtsp.mkv");
-    let rtsp_log = root.join("rtsp.log");
+    let (mkv_out, rtsp_log) = (out_dir.join("rtsp.mkv"), root.join("rtsp.log"));
     let rtsp_url = "rtsp://admin:supersecret@127.0.0.1:8554/live?fps=25&token=tok999";
-    let mut cmd_rtsp = predict_cmd(best);
-    cmd_rtsp
-        .args([rtsp_url, "--save-video", s(&mkv_out)])
-        .env("FOLO_FFMPEG", &fake.ffmpeg)
-        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
-        .env("FAKE_FFMPEG_FRAMES", &frames_bin)
-        .env("FAKE_FFMPEG_LOG", &rtsp_log);
-    let (code_r, lines_r, stderr_r) = run_cmd_json(&mut cmd_rtsp);
-    assert_eq!(code_r, 0, "{stderr_r}");
+    let (lines_r, stderr_r) = vid_ok(
+        predict_cmd(best)
+            .args([rtsp_url, "--save-video", s(&mkv_out)])
+            .env("FOLO_FFMPEG", &fake.ffmpeg)
+            .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
+            .env("FAKE_FFMPEG_FRAMES", &frames_bin)
+            .env("FAKE_FFMPEG_LOG", &rtsp_log),
+    );
     assert!(mkv_out.is_file());
     assert_no_temp_files(&out_dir);
-    for l in &lines_r {
-        let txt = l.to_string();
+    for txt in lines_r.iter().map(Value::to_string).chain([stderr_r]) {
         assert!(!txt.contains("supersecret") && !txt.contains("tok999"), "secret leaked: {txt}");
     }
-    assert!(!stderr_r.contains("supersecret") && !stderr_r.contains("tok999"), "{stderr_r}");
-    let r_done = lines_r.last().unwrap();
-    assert_eq!(vs(&r_done["source"]), "rtsp://***@127.0.0.1:8554/live?fps=25&token=***");
-    assert_eq!(r_done["frames"], json!(4));
+    assert_match(
+        lines_r.last().unwrap(),
+        json!({"source": "rtsp://***@127.0.0.1:8554/live?fps=25&token=***", "frames": 4}),
+    );
     let rtsp_args = std::fs::read_to_string(&rtsp_log).unwrap();
-    assert!(rtsp_args.contains("-rtsp_transport tcp"), "{rtsp_args}");
-    assert!(!rtsp_args.contains("-rw_timeout"), "RTSP demuxer rejects -rw_timeout: {rtsp_args}");
+    assert!(rtsp_args.contains("-rtsp_transport tcp") && !rtsp_args.contains("-rw_timeout"), "{rtsp_args}");
 
     // 3. HTTP `video/mp4` URL routes seamlessly from HTTP probe to `ffmpeg` (with `-rw_timeout`).
     let http_log = root.join("http.log");
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let http_url = format!("http://{}/clip.mp4", listener.local_addr().unwrap());
-    let srv = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req);
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmp4!",
-            );
-            let _ = stream.flush();
-        }
-    });
-    let mut cmd_http = fake.video(best, &[&http_url], &frames_bin);
-    cmd_http.env("FAKE_FFMPEG_LOG", &http_log);
-    let (code_h, lines_h, stderr_h) = run_cmd_json(&mut cmd_http);
+    let (http_url, srv) = spawn_http_once(
+        "/clip.mp4",
+        b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmp4!"
+            .to_vec(),
+    );
+    let (lines_h, _) = vid_ok(fake.video(best, &[&http_url], &frames_bin).env("FAKE_FFMPEG_LOG", &http_log));
     srv.join().unwrap();
-    assert_eq!(code_h, 0, "{stderr_h}");
     assert_eq!(lines_h.last().unwrap()["frames"], json!(4));
-    let http_args = std::fs::read_to_string(&http_log).unwrap();
-    assert!(http_args.contains("-rw_timeout"), "{http_args}");
+    assert!(std::fs::read_to_string(&http_log).unwrap().contains("-rw_timeout"));
 
     // 4. Fallback `ffmpeg -i` probing when sibling `ffprobe` is absent + static images `--save-video out.webm`.
-    let mut cmd_fb = predict_cmd(best);
-    cmd_fb
-        .args([s(&clip), "--ffmpeg", s(&fake.ffmpeg_no_probe), "--max-frames", "1"])
-        .env("FAKE_FFMPEG_FRAMES", &frames_bin)
-        .env("FAKE_FFMPEG_PROBE_STDERR", "Stream #0:0: Video: h264, yuv420p, 64x64, 24 fps");
-    let (code_fb, lines_fb, stderr_fb) = run_cmd_json(&mut cmd_fb);
-    assert_eq!(code_fb, 0, "{stderr_fb}");
+    let (lines_fb, _) = vid_ok(
+        predict_cmd(best)
+            .args([s(&clip), "--ffmpeg", s(&fake.ffmpeg_no_probe), "--max-frames", "1"])
+            .env("FAKE_FFMPEG_FRAMES", &frames_bin)
+            .env("FAKE_FFMPEG_PROBE_STDERR", "Stream #0:0: Video: h264, yuv420p, 64x64, 24 fps"),
+    );
     assert_eq!(lines_fb.last().unwrap()["frames"], json!(1));
 
-    let webm_out = out_dir.join("static.webm");
-    let webm_log = root.join("webm.log");
-    let mut cmd_webm = fake.predict(best, &[s(&val_files[0]), s(&val_files[1])]);
-    cmd_webm.args(["--save-video", s(&webm_out)]).env("FAKE_FFMPEG_LOG", &webm_log);
-    let (code_w, lines_w, stderr_w) = run_cmd_json(&mut cmd_webm);
-    assert_eq!(code_w, 0, "{stderr_w}");
+    let (webm_out, webm_log) = (out_dir.join("static.webm"), root.join("webm.log"));
+    let (lines_w, _) = vid_ok(
+        fake.predict(best, &[s(&val_files[0]), s(&val_files[1])])
+            .args(["--save-video", s(&webm_out)])
+            .env("FAKE_FFMPEG_LOG", &webm_log),
+    );
     assert!(webm_out.is_file() && vs(&lines_w.last().unwrap()["saved_video"]).ends_with("/static.webm"));
     assert!(std::fs::read_to_string(&webm_log).unwrap().contains("libvpx-vp9"));
     assert_no_temp_files(&out_dir);
@@ -474,113 +465,107 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     assert!(vs(&e_ff["hint"]).contains("--ffmpeg") && vs(&e_ff["hint"]).contains("FOLO_FFMPEG"), "{e_ff}");
 
     // Oversized probed dimensions (e.g. 16384x16384 = 768 MiB RGB24) fail with `payload_too_large` before alloc.
-    let mut cmd_huge = fake.predict(best, &[s(&clip)]);
-    cmd_huge
-        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":16384,"height":16384,"avg_frame_rate":"30/1"}]}"#);
-    let (code_huge, lines_huge, _) = run_cmd_json(&mut cmd_huge);
-    assert_eq!(
-        (code_huge, lines_huge.last().unwrap()["error"]["code"].as_str()),
-        (1, Some("payload_too_large"))
+    vid_err(
+        fake.predict(best, &[s(&clip)]).env(
+            "FAKE_FFPROBE_JSON",
+            r#"{"streams":[{"width":16384,"height":16384,"avg_frame_rate":"30/1"}]}"#,
+        ),
+        1,
+        "payload_too_large",
     );
 
     // Mixed source frame rates (30 fps + 60 fps) with `--save-video` fail explicitly instead of silently playing
     // later clips at the wrong speed, and leave no partial video or private staging directory behind.
-    let clip2 = root.join("clip2.mp4");
+    let (clip2, one_frame, mix_vid) =
+        (root.join("clip2.mp4"), root.join("one.rgb24"), root.join("mixed-fps.mp4"));
     std::fs::write(&clip2, b"fake2").unwrap();
-    let one_frame_mix = root.join("one-mix.rgb24");
-    std::fs::write(&one_frame_mix, &img0.data).unwrap();
-    let mix_vid = root.join("mixed-fps.mp4");
-    let mut cmd_mix = fake.predict(best, &[s(&clip), s(&clip2)]);
-    cmd_mix
-        .args(["--save-video", s(&mix_vid)])
-        .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
-        .env("FAKE_FFPROBE_JSON_2", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"60/1"}]}"#)
-        .env("FAKE_FFMPEG_FRAMES", &one_frame_mix);
-    let (code_mix, lines_mix, _) = run_cmd_json(&mut cmd_mix);
-    assert_eq!((code_mix, lines_mix.last().unwrap()["error"]["code"].as_str()), (1, Some("stream_error")));
-    assert!(!mix_vid.exists(), "mixed-fps run must not publish partial video");
+    std::fs::write(&one_frame, &img0.data).unwrap();
+    vid_err(
+        fake.predict(best, &[s(&clip), s(&clip2)])
+            .args(["--save-video", s(&mix_vid)])
+            .env("FAKE_FFPROBE_JSON", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#)
+            .env("FAKE_FFPROBE_JSON_2", r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"60/1"}]}"#)
+            .env("FAKE_FFMPEG_FRAMES", &one_frame),
+        1,
+        "stream_error",
+    );
+    assert!(!mix_vid.exists());
     assert_no_temp_files(root.path());
 
     // Low effective frame rates (30 fps / stride 600 = 0.05 fps) are preserved without clamping, and `-n` is used.
-    let slow_vid = root.join("slow.mp4");
-    let slow_log = root.join("slow.log");
-    let mut cmd_slow = fake.video(best, &[s(&clip)], &one_frame_mix);
-    cmd_slow.args(["--vid-stride", "600", "--save-video", s(&slow_vid)]).env("FAKE_FFMPEG_LOG", &slow_log);
-    let (code_s, _, stderr_s) = run_cmd_json(&mut cmd_slow);
-    assert_eq!(code_s, 0, "{stderr_s}");
-    assert!(slow_vid.is_file());
+    let (slow_vid, slow_log) = (root.join("slow.mp4"), root.join("slow.log"));
+    vid_ok(
+        fake.video(best, &[s(&clip)], &one_frame)
+            .args(["--vid-stride", "600", "--save-video", s(&slow_vid)])
+            .env("FAKE_FFMPEG_LOG", &slow_log),
+    );
     let slow_args = std::fs::read_to_string(&slow_log).unwrap();
-    assert!(slow_args.contains("-r 0.050000"), "expected unclamped 0.05 fps: {slow_args}");
-    assert!(slow_args.contains(" -n "), "expected -n (never overwrite) on private temp slot: {slow_args}");
+    assert!(
+        slow_vid.is_file() && slow_args.contains("-r 0.050000") && slow_args.contains(" -n "),
+        "{slow_args}"
+    );
     assert_no_temp_files(root.path());
 
     // 3. Mid-stream disconnect (truncated frame before EOF) fails with `stream_error` and leaves no partial video.
-    let trunc_frames = root.join("trunc.rgb24");
+    let (trunc_frames, bad_vid) = (root.join("trunc.rgb24"), root.join("never-created.mp4"));
     let mut trunc_bytes = img0.data.clone();
     trunc_bytes.extend_from_slice(&[1, 2, 3, 4, 5]);
     std::fs::write(&trunc_frames, &trunc_bytes).unwrap();
-    let bad_vid = root.join("never-created.mp4");
-    let mut cmd_tr = fake.video(best, &[s(&clip)], &trunc_frames);
-    cmd_tr.args(["--save-video", s(&bad_vid)]);
-    let (code_tr, lines_tr, _) = run_cmd_json(&mut cmd_tr);
-    let tr_err = lines_tr.last().unwrap();
-    assert_eq!((code_tr, tr_err["error"]["code"].as_str()), (1, Some("stream_error")));
-    let tr_msg = vs(&tr_err["error"]["message"]);
-    assert!(
-        tr_msg.contains("clip.mp4") && tr_msg.contains("got 5 of 12288 bytes"),
-        "expected correctly ordered truncated-frame diagnostic, got: {tr_msg}"
+    let (tr_err, _) = vid_err(
+        fake.video(best, &[s(&clip)], &trunc_frames).args(["--save-video", s(&bad_vid)]),
+        1,
+        "stream_error",
     );
-    assert!(!bad_vid.exists(), "partial video must not be published after mid-stream disconnect");
+    let tr_msg = vs(&tr_err["error"]["message"]);
+    assert!(tr_msg.contains("clip.mp4") && tr_msg.contains("got 5 of 12288 bytes"), "{tr_msg}");
+    assert!(!bad_vid.exists());
     assert_no_temp_files(root.path());
 
     // 4. Non-zero decode exit redacts credentials from stderr; non-zero encode exit leaves no output/temp files.
-    let one_frame = root.join("one.rgb24");
-    std::fs::write(&one_frame, &img0.data).unwrap();
     let secret_rtsp = "rtsp://cam:secretpw@127.0.0.1:554/stream?token=tok777";
-    let mut cmd_bad_dec = fake.video(best, &[secret_rtsp], &one_frame);
-    cmd_bad_dec.env("FAKE_FFMPEG_DECODE_EXIT", "1").env(
-        "FAKE_FFMPEG_DECODE_ERR",
-        format!("connection reset on {secret_rtsp}\nauthentication failed: password=secretpw token=tok777"),
+    let (bd_err, stderr_bd) = vid_err(
+        fake.video(best, &[secret_rtsp], &one_frame).env("FAKE_FFMPEG_DECODE_EXIT", "1").env(
+            "FAKE_FFMPEG_DECODE_ERR",
+            format!(
+                "connection reset on {secret_rtsp}\nauthentication failed: password=secretpw token=tok777"
+            ),
+        ),
+        1,
+        "stream_error",
     );
-    let (code_bd, lines_bd, stderr_bd) = run_cmd_json(&mut cmd_bad_dec);
-    assert_eq!((code_bd, lines_bd.last().unwrap()["error"]["code"].as_str()), (1, Some("stream_error")));
-    let all_err = format!("{}{stderr_bd}", lines_bd.last().unwrap());
+    let all_err = format!("{bd_err}{stderr_bd}");
     assert!(!all_err.contains("secretpw") && !all_err.contains("tok777"), "leaked secret: {all_err}");
 
     let failed_enc = root.join("failed-enc.mp4");
-    let mut cmd_bad_enc = fake.video(best, &[s(&clip)], &one_frame);
-    cmd_bad_enc.args(["--save-video", s(&failed_enc)]).env("FAKE_FFMPEG_ENCODE_EXIT", "1");
-    let (code_be, lines_be, _) = run_cmd_json(&mut cmd_bad_enc);
-    assert_eq!((code_be, lines_be.last().unwrap()["error"]["code"].as_str()), (1, Some("stream_error")));
+    vid_err(
+        fake.video(best, &[s(&clip)], &one_frame)
+            .args(["--save-video", s(&failed_enc)])
+            .env("FAKE_FFMPEG_ENCODE_EXIT", "1"),
+        1,
+        "stream_error",
+    );
     assert!(!failed_enc.exists());
     assert_no_temp_files(root.path());
 
     // 5. Long-running `ffmpeg` reader + `--max-frames 1` + `--save-video` finishes promptly and kills/reaps reader.
-    let pid_file = root.join("reader.pid");
-    let partial_out = root.join("partial-max.mp4");
-    let mut cmd_max = fake.video(best, &[s(&clip)], &one_frame);
-    cmd_max
-        .args(["--max-frames", "1", "--save-video", s(&partial_out)])
-        .env("FAKE_FFMPEG_HANG_AFTER", "1")
-        .env("FAKE_FFMPEG_PID", &pid_file);
+    let (pid_file, partial_out) = (root.join("reader.pid"), root.join("partial-max.mp4"));
     let t0 = Instant::now();
-    let (code_m, lines_m, stderr_m) = run_cmd_json(&mut cmd_max);
-    assert_eq!(code_m, 0, "{stderr_m}");
-    assert!(t0.elapsed() < Duration::from_secs(15), "took too long: {:?}", t0.elapsed());
-    assert!(partial_out.is_file());
+    let (lines_m, _) = vid_ok(
+        fake.video(best, &[s(&clip)], &one_frame)
+            .args(["--max-frames", "1", "--save-video", s(&partial_out)])
+            .env("FAKE_FFMPEG_HANG_AFTER", "1")
+            .env("FAKE_FFMPEG_PID", &pid_file),
+    );
+    assert!(t0.elapsed() < Duration::from_secs(15) && partial_out.is_file());
     assert_match(lines_m.last().unwrap(), json!({"event": "done", "frames": 1, "stop_reason": "max_frames"}));
-    let reader_pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-    assert!(!is_pid_alive(reader_pid), "fake ffmpeg reader pid {reader_pid} was left orphaned");
+    assert_pid_dead(&pid_file);
     assert_no_temp_files(root.path());
 
     // 6. Unix SIGINT graceful stop: finalizes `--save-video` atomically and kills/reaps `ffmpeg` reader.
     #[cfg(unix)]
     {
-        use super::common::JsonPipe;
-
-        let sig_pid_file = root.join("sig-reader.pid");
-        let sig_out = root.join("interrupted.mp4");
-        let pipe = JsonPipe::with_stdin(
+        let (sig_pid_file, sig_out) = (root.join("sig-reader.pid"), root.join("interrupted.mp4"));
+        let pipe = super::common::JsonPipe::with_stdin(
             fake.video(best, &[s(&clip)], &one_frame)
                 .args(["--save-video", s(&sig_out)])
                 .env("FAKE_FFMPEG_HANG_AFTER", "1")
@@ -591,8 +576,7 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
         assert!(vs(&done["saved_video"]).ends_with("/interrupted.mp4"));
         pipe.finish(0);
         assert!(sig_out.is_file());
-        let reader_pid: u32 = std::fs::read_to_string(&sig_pid_file).unwrap().trim().parse().unwrap();
-        assert!(!is_pid_alive(reader_pid), "fake ffmpeg reader pid {reader_pid} survived SIGINT");
+        assert_pid_dead(&sig_pid_file);
         assert_no_temp_files(root.path());
     }
 }

@@ -50,7 +50,7 @@ impl FrameSource for Rgb24StdinSource {
 /// Reads one RGB24 frame record into `pixels`. Only clean EOF before the start of a record returns `Ok(None)`.
 ///
 /// When `tagged` is true, each record is prefixed by a 1-byte clip reset tag (`0` = continue, `1` = reset).
-pub(super) fn read_rgb24_record(
+pub(crate) fn read_rgb24_record(
     input: &mut impl Read,
     pixels: &mut [u8],
     tagged: bool,

@@ -46,6 +46,7 @@ pub enum FormatArg {
     /// Pascal VOC XML (Annotations/*.xml, JPEGImages/, optional ImageSets/Main/*.txt).
     Voc,
 }
+impl_enum_from!(FormatArg => folo_data::Format { Auto, Yolo, Coco, Voc });
 
 /// Target format of `folo dataset convert`, `folo dataset split`, and `folo dataset filter`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -57,6 +58,7 @@ pub enum TargetFormatArg {
     /// Pascal VOC: JPEGImages/, Annotations/*.xml and ImageSets/Main/*.txt.
     Voc,
 }
+impl_enum_from!(TargetFormatArg => folo_data::Format { Yolo, Coco, Voc });
 
 /// How class names are matched during `folo dataset merge` and `folo dataset filter`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]

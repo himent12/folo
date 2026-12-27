@@ -78,17 +78,20 @@ pub(crate) fn render(r: &BenchCompareResult, format: BenchCompareFormat) -> Stri
     }
 }
 
-fn opt_f(v: Option<f32>, prec: usize) -> String {
-    v.map_or_else(|| "-".into(), |x| format!("{x:.prec$}"))
+fn opt_fmt(v: Option<f32>, f: impl FnOnce(f32) -> String) -> String {
+    v.map_or_else(|| "-".into(), f)
 }
-fn opt_signed(v: Option<f32>, prec: usize) -> String {
-    v.map_or_else(|| "-".into(), |x| format!("{x:+.prec$}"))
+fn opt_f(v: Option<f32>, p: usize) -> String {
+    opt_fmt(v, |x| format!("{x:.p$}"))
+}
+fn opt_signed(v: Option<f32>, p: usize) -> String {
+    opt_fmt(v, |x| format!("{x:+.p$}"))
 }
 fn opt_pct(v: Option<f32>) -> String {
-    v.map_or_else(|| "-".into(), |x| format!("{:.1}%", x * 100.0))
+    opt_fmt(v, |x| format!("{:.1}%", x * 100.0))
 }
 fn opt_signed_pct(v: Option<f32>) -> String {
-    v.map_or_else(|| "-".into(), |x| format!("{:+.1}pp", x * 100.0))
+    opt_fmt(v, |x| format!("{:+.1}pp", x * 100.0))
 }
 fn f4(v: Option<f32>) -> String {
     v.map_or_else(String::new, |x| format!("{x:.4}"))

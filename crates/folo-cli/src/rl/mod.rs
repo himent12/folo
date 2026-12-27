@@ -18,11 +18,12 @@ use folo_server::rl::RlEnvFilter;
 use folo_server::{RealStore, Store};
 use serde_json::json;
 
-use crate::bench::{cli_store_error, record_event, rt_err, usage_err};
+use crate::bench::{
+    ResolvedStore, cli_store_error, map_api_body_error, record_event, resolve_store, rt_err, usage_err,
+};
 use crate::cli::*;
-use crate::output::{CliError, ExitCode, Out};
-use crate::serve::{data_dir_in_use, data_dir_lock_failed};
-use crate::serve_lock::{self, Acquire, ServeLock};
+use crate::output::{CliError, Out};
+use crate::serve_lock::ServeLock;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -116,40 +117,44 @@ impl RlBackend {
         }
     }
 
-    fn list_agents(&self) -> Result<Vec<LabelAgent>, CliError> {
+    fn call<T>(
+        &self,
+        http: impl FnOnce(&Client) -> folo_client::Result<T>,
+        local: impl FnOnce(&RealStore, &dyn folo_server::rl::RlStore) -> folo_server::error::Result<T>,
+    ) -> Result<T, CliError> {
+        self.call_with((), |c, ()| http(c), |s, rl, ()| local(s, rl))
+    }
+
+    fn call_with<R, T>(
+        &self,
+        req: R,
+        http: impl FnOnce(&Client, R) -> folo_client::Result<T>,
+        local: impl FnOnce(&RealStore, &dyn folo_server::rl::RlStore, R) -> folo_server::error::Result<T>,
+    ) -> Result<T, CliError> {
         match self {
-            Self::Http { client } => {
-                Ok(client.get::<LabelAgentList>("/rl/agents").map_err(client_error)?.agents)
-            }
+            Self::Http { client } => http(client, req).map_err(client_error),
             Self::Local { store, .. } => {
-                store.rl().map_err(store_error)?.list_agents(store.as_ref()).map_err(store_error)
+                let rl = store.rl().map_err(store_error)?;
+                local(store.as_ref(), rl, req).map_err(store_error)
             }
         }
+    }
+
+    fn list_agents(&self) -> Result<Vec<LabelAgent>, CliError> {
+        self.call(|c| Ok(c.get::<LabelAgentList>("/rl/agents")?.agents), |s, rl| rl.list_agents(s))
     }
 
     fn list_base_models(&self) -> Result<Vec<RlBaseModel>, CliError> {
-        match self {
-            Self::Http { client } => {
-                Ok(client.get::<RlBaseModelList>("/rl/base-models").map_err(client_error)?.models)
-            }
-            Self::Local { store, .. } => {
-                store.rl().map_err(store_error)?.list_base_models(store.as_ref()).map_err(store_error)
-            }
-        }
+        self.call(|c| Ok(c.get::<RlBaseModelList>("/rl/base-models")?.models), |s, rl| rl.list_base_models(s))
     }
 
     fn register_base_model(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel, CliError> {
-        match self {
-            Self::Http { client } => client.post("/rl/base-models", &req).map_err(client_error),
-            Self::Local { store, .. } => {
-                store.rl().map_err(store_error)?.register_base_model(req).map_err(store_error)
-            }
-        }
+        self.call_with(req, |c, r| c.post("/rl/base-models", &r), |_, rl, r| rl.register_base_model(r))
     }
 
     fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>, CliError> {
-        match self {
-            Self::Http { client } => {
+        self.call(
+            |c| {
                 let mut params = Vec::new();
                 if let Some(src) = filter.source {
                     params.push(format!("source={}", encode(src.as_str())));
@@ -165,113 +170,97 @@ impl RlBackend {
                 } else {
                     format!("/rl/envs?{}", params.join("&"))
                 };
-                Ok(client.get::<RlEnvList>(&path).map_err(client_error)?.envs)
-            }
-            Self::Local { store, .. } => {
-                store.rl().map_err(store_error)?.list_envs(filter).map_err(store_error)
-            }
-        }
+                Ok(c.get::<RlEnvList>(&path)?.envs)
+            },
+            |_, rl| rl.list_envs(filter),
+        )
     }
 
     fn get_env(&self, id: &str) -> Result<RlEnv, CliError> {
-        match self {
-            Self::Http { client } => client.get(&format!("/rl/envs/{}", encode(id))).map_err(client_error),
-            Self::Local { store, .. } => store.rl().map_err(store_error)?.get_env(id).map_err(store_error),
-        }
+        self.call(|c| c.get(&format!("/rl/envs/{}", encode(id))), |_, rl| rl.get_env(id))
     }
 
     fn generate_envs(&self, req: GenerateRlEnvsRequest) -> Result<GenerateRlEnvsResponse, CliError> {
-        match self {
-            Self::Http { client } => client.post("/rl/envs/generate", &req).map_err(client_error),
-            Self::Local { store, .. } => {
-                store.rl().map_err(store_error)?.generate_envs(store.as_ref(), req).map_err(store_error)
-            }
-        }
+        self.call_with(req, |c, r| c.post("/rl/envs/generate", &r), |s, rl, r| rl.generate_envs(s, r))
     }
 
     fn list_runs(&self) -> Result<Vec<RlRun>, CliError> {
-        match self {
-            Self::Http { client } => Ok(client.get::<RlRunList>("/rl/runs").map_err(client_error)?.runs),
-            Self::Local { store, .. } => store.rl().map_err(store_error)?.list_runs().map_err(store_error),
-        }
+        self.call(|c| Ok(c.get::<RlRunList>("/rl/runs")?.runs), |_, rl| rl.list_runs())
     }
 
     fn create_run(&self, config: RlRunConfig) -> Result<RlRun, CliError> {
-        match self {
-            Self::Http { client } => client.post("/rl/runs", &config).map_err(client_error),
-            Self::Local { store, .. } => {
-                store.rl().map_err(store_error)?.create_run(store.as_ref(), config).map_err(store_error)
-            }
-        }
+        self.call_with(config, |c, r| c.post("/rl/runs", &r), |s, rl, r| rl.create_run(s, r))
     }
 
     fn get_run(&self, id: &str) -> Result<RlRun, CliError> {
-        match self {
-            Self::Http { client } => client.get(&format!("/rl/runs/{}", encode(id))).map_err(client_error),
-            Self::Local { store, .. } => store.rl().map_err(store_error)?.get_run(id).map_err(store_error),
-        }
+        self.call(|c| c.get(&format!("/rl/runs/{}", encode(id))), |_, rl| rl.get_run(id))
     }
 
     fn stop_run(&self, id: &str) -> Result<RlRun, CliError> {
-        match self {
-            Self::Http { client } => {
-                client.post_empty(&format!("/rl/runs/{}/stop", encode(id))).map_err(client_error)
-            }
-            Self::Local { store, .. } => store.rl().map_err(store_error)?.stop_run(id).map_err(store_error),
-        }
+        self.call(|c| c.post_empty(&format!("/rl/runs/{}/stop", encode(id))), |_, rl| rl.stop_run(id))
     }
 
     fn list_policies(&self) -> Result<Vec<RlPolicy>, CliError> {
-        match self {
-            Self::Http { client } => {
-                Ok(client.get::<RlPolicyList>("/rl/policies").map_err(client_error)?.policies)
-            }
-            Self::Local { store, .. } => {
-                store.rl().map_err(store_error)?.list_policies().map_err(store_error)
-            }
-        }
+        self.call(|c| Ok(c.get::<RlPolicyList>("/rl/policies")?.policies), |_, rl| rl.list_policies())
     }
 }
 
 fn open(conn: &Conn, device: Option<&str>) -> Result<RlBackend, CliError> {
-    let tls_ca = serve_lock::load_tls_ca(conn.tls_ca.as_deref())?;
-    let make_client = |url: &str| {
-        let mut client = match &tls_ca {
-            Some(ca) => Client::with_tls_ca(url, CONNECT_TIMEOUT, REQUEST_TIMEOUT, ca),
-            None => Client::with_timeouts(url, CONNECT_TIMEOUT, REQUEST_TIMEOUT),
-        };
-        if let Some(tok) = conn.token.as_deref() {
-            client = client.token(tok);
+    match resolve_store(
+        conn.server.as_deref(),
+        conn.data_dir.clone(),
+        conn.token.as_deref(),
+        conn.tls_ca.as_deref(),
+        Some("see `folo rl --help`"),
+    )? {
+        ResolvedStore::Http { url, tls_ca, .. } => {
+            let mut client = match &tls_ca {
+                Some(ca) => Client::with_tls_ca(&url, CONNECT_TIMEOUT, REQUEST_TIMEOUT, ca),
+                None => Client::with_timeouts(&url, CONNECT_TIMEOUT, REQUEST_TIMEOUT),
+            };
+            if let Some(tok) = conn.token.as_deref() {
+                client = client.token(tok);
+            }
+            Ok(RlBackend::Http { client })
         }
-        RlBackend::Http { client }
-    };
-    if let Some(url) = conn.server.as_deref() {
-        folo_client::check_base_url(url).map_err(|why| {
-            usage(format!(
-                "--server (or FOLO_SERVER) must be a valid http:// or https:// URL of a `folo serve` ({why})"
-            ))
-        })?;
-        return Ok(make_client(url));
-    }
-    let dir = crate::data_dir(conn.data_dir.clone())?;
-    match serve_lock::acquire(&dir) {
-        Ok(Acquire::Held(lock)) => {
+        ResolvedStore::Local { data_dir, lock } => {
             let dev = device
                 .map(str::to_string)
                 .or_else(|| std::env::var("FOLO_DEVICE").ok())
                 .unwrap_or_else(|| "auto".into());
             let store = Box::new(
-                RealStore::open(dir.clone()).device(dev).published_weights(folo_api::weights::cache_dir()),
+                RealStore::open(data_dir.clone())
+                    .device(dev)
+                    .published_weights(folo_api::weights::cache_dir()),
             );
-            Ok(RlBackend::Local { store, _lock: lock, data_dir: dir })
+            Ok(RlBackend::Local { store, _lock: lock, data_dir })
         }
-        Ok(Acquire::InUse { url: Some(url) })
-            if serve_lock::serves(&url, &dir, conn.token.as_deref(), tls_ca.as_ref()) =>
-        {
-            Ok(make_client(&url))
-        }
-        Ok(Acquire::InUse { url }) => Err(data_dir_in_use(&dir, url.as_deref())),
-        Err(e) => Err(data_dir_lock_failed(&dir, e)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gen_envs_req(
+    agent: AgentArg,
+    model: Option<String>,
+    effort: Option<EffortArg>,
+    fast: bool,
+    base_model_id: String,
+    goal: String,
+    count: u32,
+    spread: RlSpreadArg,
+    action_space: Option<folo_api::WorldActionSpace>,
+) -> GenerateRlEnvsRequest {
+    GenerateRlEnvsRequest {
+        agent: agent.into(),
+        model,
+        effort: effort.map(Into::into),
+        fast: fast.then_some(true),
+        base_model_id,
+        goal,
+        count,
+        difficulty_spread: Some(spread.as_str().to_string()),
+        resolution: None,
+        action_space,
     }
 }
 
@@ -281,18 +270,8 @@ fn generate(conn: &Conn, a: RlGenerateArgs, out: Out) -> Result<(), CliError> {
     }
     let backend = open(conn, None)?;
     let base_model_id = resolve_base_model(&backend, &a.base)?;
-    let req = GenerateRlEnvsRequest {
-        agent: a.agent.into(),
-        model: a.model,
-        effort: a.effort.map(Into::into),
-        fast: a.fast.then_some(true),
-        base_model_id,
-        goal: a.goal,
-        count: a.count,
-        difficulty_spread: Some(a.spread.as_str().to_string()),
-        resolution: None,
-        action_space: None,
-    };
+    let req =
+        gen_envs_req(a.agent, a.model, a.effort, a.fast, base_model_id, a.goal, a.count, a.spread, None);
     let resp = backend.generate_envs(req)?;
     out.record(&resp);
     print::generated(&resp, out);
@@ -316,24 +295,21 @@ fn train(conn: &Conn, a: RlTrainArgs, out: Out) -> Result<(), CliError> {
         a.envs.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
 
     if let Some(agent) = a.agent {
-        let count = a.generate_envs.unwrap_or(4);
-        let spread = a.spread.unwrap_or_default();
         let action_space = match env_ids.first() {
             Some(first_env_id) => Some(backend.get_env(first_env_id)?.action_space),
             None => None,
         };
-        let req = GenerateRlEnvsRequest {
-            agent: agent.into(),
-            model: a.agent_model,
-            effort: a.effort.map(Into::into),
-            fast: a.fast.then_some(true),
-            base_model_id: base_model_id.clone(),
-            goal: a.goal.unwrap_or_default(),
-            count,
-            difficulty_spread: Some(spread.as_str().to_string()),
-            resolution: None,
+        let req = gen_envs_req(
+            agent,
+            a.agent_model,
+            a.effort,
+            a.fast,
+            base_model_id.clone(),
+            a.goal.unwrap_or_default(),
+            a.generate_envs.unwrap_or(4),
+            a.spread.unwrap_or_default(),
             action_space,
-        };
+        );
         let generated = backend.generate_envs(req)?;
         record_event(&generated, "generated_envs", out);
         print::generated(&generated, out);
@@ -501,20 +477,7 @@ fn store_error(e: folo_server::error::Error) -> CliError {
 }
 
 fn client_error(e: folo_client::Error) -> CliError {
-    let mut code = e.error.code;
-    let mut hint = e.error.hint;
-    if matches!(
-        code.as_str(),
-        "invalid_arguments" | "invalid_body" | "invalid_query" | "invalid_path" | "bad_request"
-    ) {
-        code = "usage".into();
-        hint.get_or_insert_with(|| "see `folo rl --help`".into());
-    }
-    let err = CliError::new(ExitCode::of(&code), &code, e.error.message);
-    match hint {
-        Some(h) => err.hint(h),
-        None => err,
-    }
+    map_api_body_error(e.error.code, e.error.message, e.error.hint, "see `folo rl --help`")
 }
 
 fn usage(message: impl Into<String>) -> CliError {
@@ -526,6 +489,7 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+    use crate::output::ExitCode;
 
     #[test]
     fn generate_and_train_validate_bounds_upfront_without_network_io() {

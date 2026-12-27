@@ -1,7 +1,7 @@
 //! `folo label` (docs/CLI.md, Labeling): agent labeling from the command line, on the operations the MCP
 //! labeling tools use (`folo_mcp::label::Labels`), so `--json` prints what those tools return.
 
-mod print;
+pub(crate) mod print;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -169,17 +169,12 @@ pub(crate) fn paths(paths: &[String], remote: bool) -> Result<Vec<String>, CliEr
 }
 
 fn open(conn: &LabelServerArgs, store: bool) -> Result<Session, CliError> {
-    let bad = |why| {
-        usage(format!(
-            "--server (or FOLO_SERVER) must be a valid http:// or https:// URL of a `folo serve` ({why})"
-        ))
-    };
     match connect_store(
         conn.server.as_deref(),
         conn.data_dir.clone(),
         conn.token.as_deref(),
         conn.tls_ca.as_deref(),
-        bad,
+        Some("see `folo label --help`"),
     )? {
         StoreTarget::Http { store, data_dir } => {
             Ok(Session { labels: Labels::Http(store), local: None, data_dir })

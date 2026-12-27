@@ -730,83 +730,57 @@ mod tests {
         fn clear_envs(cmd: clap::Command) -> clap::Command {
             cmd.mut_args(|a| a.env(None::<&str>)).mut_subcommands(clear_envs)
         }
-        let mut seen = BTreeSet::new();
-        for (is_clap_enforced, table) in
-            [(true, cli::bounds::ARG_REQUIRES), (false, cli::bounds::ARG_CLI_REQUIRES)]
-        {
-            for &(cmd_path, arg_id, req_ids) in table {
-                assert!(seen.insert((cmd_path, arg_id)) && !req_ids.is_empty(), "{cmd_path} {arg_id}");
-                let (scoped, a_scoped, a_all) = described_pair(&root, &all, cmd_path, arg_id);
-                assert_eq!(a_scoped["requires"], a_all["requires"], "{cmd_path} {arg_id}");
-                let expected: BTreeSet<&str> = req_ids
-                    .iter()
-                    .map(|&req| {
-                        assert_ne!(req, arg_id, "{cmd_path} {arg_id} must not require itself");
-                        find_arg(&scoped, req)["long"].as_str().unwrap()
-                    })
-                    .collect();
-                let actual: BTreeSet<&str> =
-                    a_scoped["requires"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-                assert_eq!(actual, expected, "{cmd_path} {arg_id}");
-
-                if is_clap_enforced {
-                    let mut argv: Vec<String> = cmd_path.split_whitespace().map(str::to_string).collect();
-                    argv.push(a_scoped["long"].as_str().unwrap().to_string());
-                    match a_scoped["type"].as_str().unwrap_or("") {
-                        "boolean" => {}
-                        "integer" => argv.push("1".into()),
-                        "number" => argv.push("0.2".into()),
-                        "enum" => argv
-                            .push(a_scoped["possible_values"][0]["value"].as_str().unwrap_or("dummy").into()),
-                        _ => argv.push("dummy".into()),
-                    }
-                    let err = clear_envs(Cli::command()).try_get_matches_from(&argv).unwrap_err();
-                    assert_eq!(
-                        err.kind(),
-                        clap::error::ErrorKind::MissingRequiredArgument,
-                        "{argv:?}: {err}"
+        type ReqTable<'a> = (bool, &'a [(&'a str, &'a str, &'a [&'a str])]);
+        let check_reqs = |field: &str, min_len: usize, tables: &[ReqTable<'_>]| {
+            let mut seen = BTreeSet::new();
+            for &(is_clap_enforced, table) in tables {
+                for &(cmd_path, arg_id, req_ids) in table {
+                    assert!(
+                        seen.insert((cmd_path, arg_id)) && req_ids.len() >= min_len,
+                        "{field} {cmd_path} {arg_id}"
                     );
-                    let rendered = err.render().to_string();
-                    assert!(expected.iter().all(|p| rendered.contains(p)), "{argv:?}: {rendered}");
+                    let (scoped, a_scoped, a_all) = described_pair(&root, &all, cmd_path, arg_id);
+                    assert_eq!(a_scoped[field], a_all[field], "{cmd_path} {arg_id}");
+                    let expected: BTreeSet<&str> = req_ids
+                        .iter()
+                        .map(|&req| {
+                            assert_ne!(req, arg_id, "{cmd_path} {arg_id} must not require itself");
+                            find_arg(&scoped, req)["long"].as_str().unwrap()
+                        })
+                        .collect();
+                    let actual: BTreeSet<&str> =
+                        a_scoped[field].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+                    assert_eq!(actual, expected, "{cmd_path} {arg_id}");
+                    if is_clap_enforced {
+                        let mut argv: Vec<String> = cmd_path.split_whitespace().map(str::to_string).collect();
+                        argv.push(a_scoped["long"].as_str().unwrap().to_string());
+                        match a_scoped["type"].as_str().unwrap_or("") {
+                            "boolean" => {}
+                            "integer" => argv.push("1".into()),
+                            "number" => argv.push("0.2".into()),
+                            "enum" => argv.push(
+                                a_scoped["possible_values"][0]["value"].as_str().unwrap_or("dummy").into(),
+                            ),
+                            _ => argv.push("dummy".into()),
+                        }
+                        let err = clear_envs(Cli::command()).try_get_matches_from(&argv).unwrap_err();
+                        assert_eq!(
+                            err.kind(),
+                            clap::error::ErrorKind::MissingRequiredArgument,
+                            "{argv:?}: {err}"
+                        );
+                        let rendered = err.render().to_string();
+                        assert!(expected.iter().all(|p| rendered.contains(p)), "{argv:?}: {rendered}");
+                    }
                 }
             }
-        }
-
-        let mut seen_any = BTreeSet::new();
-        for &(cmd_path, arg_id, req_ids) in cli::bounds::ARG_REQUIRES_ANY {
-            assert!(
-                seen_any.insert((cmd_path, arg_id)) && req_ids.len() >= 2,
-                "invalid ARG_REQUIRES_ANY {cmd_path} {arg_id}"
-            );
-            let (scoped, a_scoped, a_all) = described_pair(&root, &all, cmd_path, arg_id);
-            assert_eq!(a_scoped["requires_any"], a_all["requires_any"], "{cmd_path} {arg_id}");
-            let expected: BTreeSet<&str> = req_ids
-                .iter()
-                .map(|&req| {
-                    assert_ne!(req, arg_id, "{cmd_path} {arg_id} must not require itself");
-                    find_arg(&scoped, req)["long"].as_str().unwrap()
-                })
-                .collect();
-            let actual: BTreeSet<&str> =
-                a_scoped["requires_any"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-            assert_eq!(actual, expected, "{cmd_path} {arg_id}");
-
-            let mut argv: Vec<String> = cmd_path.split_whitespace().map(str::to_string).collect();
-            argv.push(a_scoped["long"].as_str().unwrap().to_string());
-            match a_scoped["type"].as_str().unwrap_or("") {
-                "boolean" => {}
-                "integer" => argv.push("1".into()),
-                "number" => argv.push("0.2".into()),
-                "enum" => {
-                    argv.push(a_scoped["possible_values"][0]["value"].as_str().unwrap_or("dummy").into())
-                }
-                _ => argv.push("dummy".into()),
-            }
-            let err = clear_envs(Cli::command()).try_get_matches_from(&argv).unwrap_err();
-            assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument, "{argv:?}: {err}");
-            let rendered = err.render().to_string();
-            assert!(expected.iter().all(|p| rendered.contains(p)), "{argv:?}: {rendered}");
-        }
+        };
+        check_reqs(
+            "requires",
+            1,
+            &[(true, cli::bounds::ARG_REQUIRES), (false, cli::bounds::ARG_CLI_REQUIRES)],
+        );
+        check_reqs("requires_any", 2, &[(true, cli::bounds::ARG_REQUIRES_ANY)]);
 
         let mut eff_seen = BTreeSet::new();
         for &(cmd_path, arg_id, val) in cli::bounds::ARG_EFFECTIVE_DEFAULTS {

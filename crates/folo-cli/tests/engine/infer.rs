@@ -6,17 +6,10 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use super::common::{
-    DirLink, assert_match, edit_folo_meta, folo_cmd, run_cmd_json, s, varr, vs, write_synth_yolo,
+    DirLink, assert_match, events_of, folo_cmd, insert_meta_keys, read_json, run_cmd_json, s, varr, vs,
+    write_synth_yolo,
 };
 use super::{first_file, run_err, run_ok, tiny_run};
-
-fn insert_meta_keys(path: &Path, pairs: &[(&str, &str)]) {
-    edit_folo_meta(path, |meta| {
-        for &(k, v) in pairs {
-            meta.insert(k.into(), Value::String(v.into()));
-        }
-    });
-}
 
 #[test]
 fn predict_skips_directory_link_cycles() {
@@ -35,8 +28,7 @@ fn predict_skips_directory_link_cycles() {
     let _ext_link = DirLink::new(&external, input.join("extra"));
 
     let lines = run_ok(&["predict", "--model", s(best), s(&input)], "");
-    let preds: Vec<&str> =
-        lines.iter().filter(|l| l["event"] == "prediction").map(|l| vs(&l["file"])).collect();
+    let preds: Vec<&str> = events_of(&lines, "prediction").into_iter().map(|l| vs(&l["file"])).collect();
     assert_eq!(preds.len(), 4, "{preds:?}");
     for suffix in ["/a.png", "/extra/c.png", "/latest/b.png", "/run-3/b.png"] {
         assert!(preds.iter().any(|p| p.ends_with(suffix)), "missing {suffix}");
@@ -88,44 +80,54 @@ fn export_strips_amp_and_keeps_nonfinite_streak() {
 
 #[test]
 fn predict_val_and_export_reject_invalid_args_before_opening_model() {
+    let check_invalid = |base: &[&str], cmd: &str, cases: &[(&str, &str)]| {
+        let hint = format!("folo describe {cmd} --json");
+        for &(flags, flag) in cases {
+            let e = run_err(base, flags, 2, "invalid_config");
+            assert!(vs(&e["message"]).contains(flag) && vs(&e["hint"]).contains(&hint), "{flags}: {e}");
+        }
+    };
     let p_base = ["predict", "--model", "none.folo", "a.jpg"];
-    for (flags, flag) in [
-        ("--conf=-0.1", "--conf"),
-        ("--conf 1.5", "--conf"),
-        ("--conf NaN", "--conf"),
-        ("--iou=-0.1", "--iou"),
-        ("--iou 1.5", "--iou"),
-        ("--iou NaN", "--iou"),
-        ("--max-det 0", "--max-det"),
-        ("--imgsz 33", "--imgsz"),
-        ("--imgsz 0", "--imgsz"),
-        ("--imgsz 8224", "--imgsz"),
-    ] {
-        let e = run_err(&p_base, flags, 2, "invalid_config");
-        assert!(vs(&e["message"]).contains(flag) && vs(&e["hint"]).contains("folo describe predict --json"));
-    }
-
+    check_invalid(
+        &p_base,
+        "predict",
+        &[
+            ("--conf=-0.1", "--conf"),
+            ("--conf 1.5", "--conf"),
+            ("--conf NaN", "--conf"),
+            ("--iou=-0.1", "--iou"),
+            ("--iou 1.5", "--iou"),
+            ("--iou NaN", "--iou"),
+            ("--max-det 0", "--max-det"),
+            ("--imgsz 33", "--imgsz"),
+            ("--imgsz 0", "--imgsz"),
+            ("--imgsz 8224", "--imgsz"),
+        ],
+    );
     let v_base = ["val", "--model", "none.folo", "--data", "none"];
-    for (flags, flag) in [
-        ("--conf=-0.1", "--conf"),
-        ("--conf 2", "--conf"),
-        ("--iou 1.5", "--iou"),
-        ("--max-det 0", "--max-det"),
-        ("--batch 0", "--batch"),
-        ("--imgsz 33", "--imgsz"),
-        ("--fit-area --imgsz 8224", "--imgsz"),
-    ] {
-        let e = run_err(&v_base, flags, 2, "invalid_config");
-        assert!(vs(&e["message"]).contains(flag) && vs(&e["hint"]).contains("folo describe val --json"));
-    }
+    check_invalid(
+        &v_base,
+        "val",
+        &[
+            ("--conf=-0.1", "--conf"),
+            ("--conf 2", "--conf"),
+            ("--iou 1.5", "--iou"),
+            ("--max-det 0", "--max-det"),
+            ("--batch 0", "--batch"),
+            ("--imgsz 33", "--imgsz"),
+            ("--fit-area --imgsz 8224", "--imgsz"),
+        ],
+    );
     run_err(&v_base, "--imgsz 8224", 3, "model_not_found");
 
     let root = TestDir::new("cli-predict-save-file");
     let file = root.join("existing.png");
     std::fs::write(&file, b"x").unwrap();
     for save in [s(&file), ""] {
-        let e = run_err(&[&p_base[..], &["--save", save]].concat(), "", 2, "usage");
-        assert!(vs(&e["message"]).contains("--save"));
+        assert!(
+            vs(&run_err(&[&p_base[..], &["--save", save]].concat(), "", 2, "usage")["message"])
+                .contains("--save")
+        );
     }
 
     let e_base = ["export", "--model", "none.folo", "--format", "onnx"];
@@ -235,7 +237,7 @@ fn val_coco_subset_categories_and_fail_fast_validation() {
     };
     let edit_val = |dir: &Path, f: &mut dyn FnMut(&mut Value)| {
         let p = dir.join("annotations/instances_val.json");
-        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let mut doc: Value = read_json(&p);
         f(&mut doc);
         std::fs::write(&p, doc.to_string()).unwrap();
     };
@@ -255,7 +257,7 @@ fn val_coco_subset_categories_and_fail_fast_validation() {
         "--workers 1 --coco",
     );
     assert!(r[0]["coco"].is_object());
-    let written: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&dets_out).unwrap()).unwrap();
+    let written: Vec<Value> = read_json(&dets_out);
     assert!(written.iter().all(|d| d["category_id"].as_u64() == Some(square_id)));
 
     let swapped = root.join("swapped.folo");
@@ -430,13 +432,11 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
         &rank_val(s(&weights), "--save-thresholds", s(&saved_th)),
         "--conf 0.001 --fusion sebf --iou-alpha 0.0 --refine-edges --edge-max-area-frac 0.25",
     );
-    assert_eq!(v_rt[0]["rank_table_features"], json!(27));
+    let want_rt = json!({"rank_table_features": 27, "refine_edges": true, "edge_max_area_frac": 0.25});
+    assert_match(&v_rt[0], want_rt.clone());
     assert!(v_rt[0]["rank_table"].is_string());
-    assert_eq!(v_rt[0]["refine_edges"], json!(true));
-    assert_eq!(v_rt[0]["edge_max_area_frac"], json!(0.25));
 
-    // Saved thresholds record the custom rank-table fingerprint, match cleanly when reused, and warn on mismatch.
-    let th_doc: Value = serde_json::from_slice(&std::fs::read(&saved_th).unwrap()).unwrap();
+    let th_doc: Value = read_json(&saved_th);
     assert_eq!(th_doc["calibration_settings"]["rank_table"], json!(table27.fingerprint()));
 
     let predict_rank = |table: Option<&Path>, flags: &str| {
@@ -452,15 +452,11 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
         "--max-det 10 --fusion sebf --iou-alpha 0.0 --refine-edges --edge-max-area-frac 0.25",
     );
     let done = p_rt.last().unwrap();
-    assert_eq!(done["rank_table_features"], json!(27));
-    assert!(done["rank_table"].is_string());
-    assert_eq!(done["refine_edges"], json!(true));
-    assert_eq!(done["edge_max_area_frac"], json!(0.25));
-    assert!(done["thresholds"].get("mismatch").is_none(), "same table should not warn: {done}");
+    assert_match(done, want_rt);
+    assert!(done["rank_table"].is_string() && done["thresholds"].get("mismatch").is_none());
 
     let p_mismatch = predict_rank(None, "--max-det 10 --fusion sebf --iou-alpha 0.0");
-    let mismatch_msg = vs(&p_mismatch.last().unwrap()["thresholds"]["mismatch"]);
-    assert!(mismatch_msg.contains("rank_table"), "{mismatch_msg}");
+    assert!(vs(&p_mismatch.last().unwrap()["thresholds"]["mismatch"]).contains("rank_table"));
 }
 
 #[test]
@@ -511,7 +507,7 @@ fn val_and_predict_runtime_edge_table_end_to_end() {
     assert_eq!(v_custom[0]["refine_edges"], json!(true));
     assert!(v_custom[0]["edge_table"].is_string());
     assert_eq!(v_custom[0]["edge_table_fingerprint"], json!(custom.fingerprint()));
-    let th_doc: Value = serde_json::from_slice(&std::fs::read(&saved_th).unwrap()).unwrap();
+    let th_doc: Value = read_json(&saved_th);
     assert_eq!(th_doc["calibration_settings"]["edge_table"], json!(custom.fingerprint()));
 
     // Omitting `--edge-table` omits the `edge_table` / `edge_table_fingerprint` fields.

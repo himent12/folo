@@ -23,16 +23,6 @@ fn nn_error(e: folo_nn::Error) -> CliError {
     engine_error("quantize", e.into())
 }
 
-fn check_imgsz(imgsz: u32, from: &str) -> Result<(), CliError> {
-    if !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
-        return Err(usage(format!(
-            "{from} {imgsz} must be a multiple of 32 in 32..={}",
-            bounds::INFER_IMGSZ_MAX
-        )));
-    }
-    Ok(())
-}
-
 fn unknown_f32_conv(model: &Detector, name: &str, sample: &[&str]) -> CliError {
     usage(format!("--f32-conv `{name}` is not an int8-eligible backbone/neck conv of {}", model.arch()))
         .hint(format!("examples of eligible conv names: {}", sample.join(", ")))
@@ -109,7 +99,7 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
         return Err(usage("--images and --batch must be at least 1"));
     }
     if let Some(imgsz) = args.imgsz {
-        check_imgsz(imgsz, "--imgsz")?;
+        crate::infer::check_infer_imgsz_usage(imgsz, "--imgsz")?;
     }
     let path = crate::weights::resolve(&args.model)?;
     let file = ModelFile::open(&path).map_err(|e| crate::infer::weights_error("quantize", &path, e))?;
@@ -129,7 +119,10 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
     }
     let n = args.images.min(part.len());
     let imgsz = args.imgsz.unwrap_or(model.imgsz());
-    check_imgsz(imgsz, if args.imgsz.is_some() { "--imgsz" } else { "the weights' imgsz (pass --imgsz)" })?;
+    crate::infer::check_infer_imgsz_usage(
+        imgsz,
+        if args.imgsz.is_some() { "--imgsz" } else { "the weights' imgsz (pass --imgsz)" },
+    )?;
     let workers = args.workers.unwrap_or_else(folo_vision::train::default_workers);
     let mut output = OutputFile::new("quantize", &path, args.output.clone(), "-int8", "folo")?;
     out.human(format!("Calibrating int8 on {n} {} images at {imgsz}px (two passes)", split.as_str()));
@@ -160,16 +153,7 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
     write(&file, &model, &cal, imgsz, &mut output)?;
     let output = output.publish()?;
     let bytes = std::fs::metadata(&output).map_or(0, |m| m.len());
-    let method_name = match args.method {
-        QuantMethodArg::Percentile => "percentile",
-        QuantMethodArg::Minmax => "minmax",
-        QuantMethodArg::Mse => "mse",
-    };
-    let policy_name = match selective.policy {
-        F32PolicyArg::Auto => "auto",
-        F32PolicyArg::P5Tail => "p5-tail",
-        F32PolicyArg::None => "none",
-    };
+    let (method_name, policy_name) = (args.method.as_str(), selective.policy.as_str());
     let mut f32_mac_fraction = 0.0f64;
     let f32_layers: Vec<serde_json::Value> = cal
         .f32_convs
@@ -601,8 +585,7 @@ mod tests {
             meta.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
         };
 
-        for (tag, v2) in [("v1", false), ("v2", true)] {
-            let src = dir.join(format!("{tag}-src.folo"));
+        let save_model = |src: &std::path::Path, v2: bool| {
             let mut rng = folo_core::rng::Rng::seed(13);
             if v2 {
                 let mut m = folo_vision::FoloV2Model::with_rng(
@@ -614,7 +597,7 @@ mod tests {
                 m.set_imgsz(64);
                 m.eval();
                 m.fuse().unwrap();
-                m.save(&src).unwrap();
+                m.save(src).unwrap();
             } else {
                 let mut m = folo_vision::FoloModel::with_rng(
                     folo_vision::ModelConfig::new("n", 80).unwrap(),
@@ -625,37 +608,30 @@ mod tests {
                 m.set_imgsz(64);
                 m.eval();
                 m.fuse().unwrap();
-                m.save(&src).unwrap();
+                m.save(src).unwrap();
             }
+        };
+        for (tag, v2) in [("v1", false), ("v2", true)] {
+            let src = dir.join(format!("{tag}-src.folo"));
+            save_model(&src, v2);
             let file = ModelFile::open(&src).unwrap();
             assert_eq!(metadata_coco_fit(file.metadata()), None);
             let det = open_cpu(&file).unwrap();
             let mut cal = symbolic_calibration(&det).unwrap();
             cal.images = 1;
-
-            let stamped_dst = dir.join(format!("{tag}-int8-stamped.folo"));
-            let mut out_stamped =
-                OutputFile::new("quantize", &src, Some(stamped_dst.clone()), "", "folo").unwrap();
-            write_with_propagate(&file, &det, &cal, 64, &mut out_stamped, stamp_true).unwrap();
-            out_stamped.publish().unwrap();
-            let reopened = ModelFile::open(&stamped_dst).unwrap();
-            assert_eq!(metadata_coco_fit(reopened.metadata()), Some(true), "{tag} stamped");
-
-            let unmarked_dst = dir.join(format!("{tag}-int8-unmarked.folo"));
-            let mut out_unmarked =
-                OutputFile::new("quantize", &src, Some(unmarked_dst.clone()), "", "folo").unwrap();
-            write_with_propagate(
-                &file,
-                &det,
-                &cal,
-                64,
-                &mut out_unmarked,
-                folo_vision::preset::propagate_coco_fit,
-            )
-            .unwrap();
-            out_unmarked.publish().unwrap();
-            let reopened_unmarked = ModelFile::open(&unmarked_dst).unwrap();
-            assert_eq!(metadata_coco_fit(reopened_unmarked.metadata()), None, "{tag} unmarked");
+            let run_case = |suffix: &str, prop: fn(&ModelFile, &mut Metadata), want: Option<bool>| {
+                let dst = dir.join(format!("{tag}-int8-{suffix}.folo"));
+                let mut out = OutputFile::new("quantize", &src, Some(dst.clone()), "", "folo").unwrap();
+                write_with_propagate(&file, &det, &cal, 64, &mut out, prop).unwrap();
+                out.publish().unwrap();
+                assert_eq!(
+                    metadata_coco_fit(ModelFile::open(&dst).unwrap().metadata()),
+                    want,
+                    "{tag} {suffix}"
+                );
+            };
+            run_case("stamped", stamp_true, Some(true));
+            run_case("unmarked", folo_vision::preset::propagate_coco_fit, None);
         }
     }
 }

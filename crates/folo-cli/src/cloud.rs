@@ -76,6 +76,22 @@ fn pair<'a>(flag: &str, s: &'a str) -> Result<(&'a str, &'a str), CliError> {
     })
 }
 
+fn check_secret_size(key: &str, label: &str, len: usize, exceed_verb: &str) -> Result<(), CliError> {
+    if len as u64 > MAX_SECRET_BYTES {
+        return Err(usage(format!("--secret {key}: {label} {exceed_verb} the 1 MiB secret size limit")));
+    }
+    Ok(())
+}
+
+fn finalize_secret(key: &str, label: &str, raw: String, exceed_verb: &str) -> Result<String, CliError> {
+    check_secret_size(key, label, raw.len(), exceed_verb)?;
+    let val = raw.trim_end_matches(['\r', '\n']).to_string();
+    if val.trim().is_empty() {
+        return Err(usage(format!("--secret {key}: {label} was empty")));
+    }
+    Ok(val)
+}
+
 fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliError> {
     if let Some(var) = source.strip_prefix("env:") {
         return match std::env::var(var) {
@@ -87,16 +103,17 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
         if path.trim().is_empty() {
             return Err(usage(format!("--secret {key}: file:PATH requires a file path")));
         }
-        let file = std::fs::File::open(path).map_err(|e| {
+        let io_err = |e| {
             CliError::new(ExitCode::Runtime, "io_error", format!("reading --secret {key} file '{path}': {e}"))
-        })?;
+        };
         let mut buf = Vec::new();
-        file.take(MAX_SECRET_BYTES + 1).read_to_end(&mut buf).map_err(|e| {
-            CliError::new(ExitCode::Runtime, "io_error", format!("reading --secret {key} file '{path}': {e}"))
-        })?;
-        if buf.len() as u64 > MAX_SECRET_BYTES {
-            return Err(usage(format!("--secret {key}: file '{path}' exceeds the 1 MiB secret size limit")));
-        }
+        std::fs::File::open(path)
+            .map_err(io_err)?
+            .take(MAX_SECRET_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(io_err)?;
+        let label = format!("file '{path}'");
+        check_secret_size(key, &label, buf.len(), "exceeds")?;
         let raw = String::from_utf8(buf).map_err(|e| {
             CliError::new(
                 ExitCode::Runtime,
@@ -104,30 +121,19 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
                 format!("--secret {key} file '{path}' is not UTF-8: {e}"),
             )
         })?;
-        let val = raw.trim_end_matches(['\r', '\n']).to_string();
-        if val.trim().is_empty() {
-            return Err(usage(format!("--secret {key}: file '{path}' was empty")));
-        }
-        return Ok(val);
+        return finalize_secret(key, &label, raw, "exceeds");
     }
     if source == "-" {
         if std::mem::replace(stdin_used, true) {
             return Err(usage("only one --secret can be read from stdin"));
         }
         let mut line = String::new();
-        let stdin = std::io::stdin();
-        let mut locked = stdin.lock().take(MAX_SECRET_BYTES + 1);
-        locked
+        std::io::stdin()
+            .lock()
+            .take(MAX_SECRET_BYTES + 1)
             .read_line(&mut line)
             .map_err(|e| CliError::new(ExitCode::Runtime, "io_error", format!("reading stdin: {e}")))?;
-        if line.len() as u64 > MAX_SECRET_BYTES {
-            return Err(usage(format!("--secret {key}: stdin exceeded the 1 MiB secret size limit")));
-        }
-        let val = line.trim_end_matches(['\r', '\n']).to_string();
-        if val.trim().is_empty() {
-            return Err(usage(format!("--secret {key}: stdin was empty")));
-        }
-        return Ok(val);
+        return finalize_secret(key, "stdin", line, "exceeded");
     }
     Err(usage(format!(
         "--secret {key} takes env:VAR, file:PATH, or - (stdin), not the secret itself: a command line is visible \
@@ -386,6 +392,15 @@ mod tests {
                 .exit,
             ExitCode::Usage
         );
+        // An oversized file (> 1 MiB) whose bytes are non-UTF-8 (or straddle the cap) must fail with Usage.
+        let big_file = dir.join("oversized.bin");
+        let mut big = vec![b'a'; MAX_SECRET_BYTES as usize];
+        big.extend_from_slice(&[0xE2, 0x82, 0xAC]);
+        std::fs::write(&big_file, &big).unwrap();
+        let e =
+            secret("credentials_key", &format!("file:{}", big_file.display()), &mut stdin_used).unwrap_err();
+        assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "usage"));
+        assert!(e.message.contains("secret size limit"), "{}", e.message);
     }
 
     #[test]

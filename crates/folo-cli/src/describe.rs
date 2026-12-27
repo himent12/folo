@@ -87,24 +87,9 @@ fn arg_conflicts(cmd: &Command, arg: &Arg) -> Vec<String> {
     out.into_iter().collect()
 }
 
-fn arg_requires(cmd: &Command, cmd_path: &str, arg: &Arg) -> Vec<String> {
+fn resolve_arg_ids(cmd: &Command, arg: &Arg, ids: &[&str]) -> Vec<String> {
     let self_id = arg.get_id();
-    crate::cli::bounds::required_args(cmd_path, self_id.as_str())
-        .iter()
-        .filter_map(|&req_id| {
-            cmd.get_arguments()
-                .find(|a| a.get_id() == req_id && !a.is_hide_set() && a.get_id() != self_id)
-                .map(arg_label)
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
-fn arg_requires_any(cmd: &Command, cmd_path: &str, arg: &Arg) -> Vec<String> {
-    let self_id = arg.get_id();
-    crate::cli::bounds::required_any_args(cmd_path, self_id.as_str())
-        .iter()
+    ids.iter()
         .filter_map(|&req_id| {
             cmd.get_arguments()
                 .find(|a| a.get_id() == req_id && !a.is_hide_set() && a.get_id() != self_id)
@@ -173,10 +158,11 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
         "bounds": bounds,
         "env": arg.get_env().map(|e| e.to_string_lossy().into_owned()),
         "conflicts_with": arg_conflicts(cmd, arg),
-        "requires": arg_requires(cmd, cmd_path, arg),
+        "requires": resolve_arg_ids(cmd, arg, crate::cli::bounds::required_args(cmd_path, arg.get_id().as_str())),
         "help": styled(arg.get_help()),
     });
-    let req_any = arg_requires_any(cmd, cmd_path, arg);
+    let req_any =
+        resolve_arg_ids(cmd, arg, crate::cli::bounds::required_any_args(cmd_path, arg.get_id().as_str()));
     if !req_any.is_empty() {
         result["requires_any"] = json!(req_any);
     }

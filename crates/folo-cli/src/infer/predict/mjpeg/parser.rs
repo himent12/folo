@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Read};
 use crate::bench::rt_err;
 use crate::output::CliError;
 
-use super::{READ_CHUNK_BYTES, is_timeout_io, is_truncated_jpeg};
+use super::{READ_CHUNK_BYTES, is_truncated_jpeg, read_io_err};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CONSECUTIVE_SKIPPED_PARTS: usize = 256;
@@ -61,6 +61,22 @@ impl<R: Read> MjpegParser<R> {
         }
     }
 
+    fn stream_err(&self, msg: impl Into<String>) -> CliError {
+        rt_err("stream_error", msg)
+    }
+
+    fn header_overflow(&self) -> CliError {
+        self.stream_err(format!("MJPEG stream {} headers exceeded {MAX_HEADER_BYTES} bytes", self.safe_url))
+    }
+
+    fn push_payload(&self, payload: &mut Vec<u8>, slice: &[u8]) -> Result<(), CliError> {
+        if payload.len() + slice.len() > self.max_frame_bytes {
+            return Err(self.too_large(payload.len() + slice.len()));
+        }
+        payload.extend_from_slice(slice);
+        Ok(())
+    }
+
     fn fill(&mut self) -> Result<usize, CliError> {
         if self.eof {
             return Ok(0);
@@ -85,12 +101,7 @@ impl<R: Read> MjpegParser<R> {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
                     self.buf.truncate(start);
-                    let msg = if is_timeout_io(&e) {
-                        format!("MJPEG stream {} timed out while waiting for frame data: {e}", self.safe_url)
-                    } else {
-                        format!("MJPEG stream {} read error: {e}", self.safe_url)
-                    };
-                    return Err(rt_err("stream_error", msg));
+                    return Err(read_io_err("MJPEG stream", &self.safe_url, "frame", e));
                 }
             }
         }
@@ -102,10 +113,7 @@ impl<R: Read> MjpegParser<R> {
             if let Some(nl) = self.avail().iter().position(|&b| b == b'\n') {
                 let take = nl + 1;
                 if take > *remaining_budget {
-                    return Err(rt_err(
-                        "stream_error",
-                        format!("MJPEG stream {} headers exceeded {MAX_HEADER_BYTES} bytes", self.safe_url),
-                    ));
+                    return Err(self.header_overflow());
                 }
                 *remaining_budget -= take;
                 line.extend_from_slice(&self.avail()[..nl]);
@@ -117,10 +125,7 @@ impl<R: Read> MjpegParser<R> {
             }
             let avail_len = self.avail().len();
             if avail_len > *remaining_budget {
-                return Err(rt_err(
-                    "stream_error",
-                    format!("MJPEG stream {} headers exceeded {MAX_HEADER_BYTES} bytes", self.safe_url),
-                ));
+                return Err(self.header_overflow());
             }
             if avail_len > 0 {
                 *remaining_budget -= avail_len;
@@ -228,10 +233,7 @@ impl<R: Read> MjpegParser<R> {
                     } else {
                         m
                     };
-                    if payload.len() + body_end > self.max_frame_bytes {
-                        return Err(self.too_large(payload.len() + body_end));
-                    }
-                    payload.extend_from_slice(&self.avail()[..body_end]);
+                    self.push_payload(&mut payload, &self.avail()[..body_end])?;
                     let consume_to = nl_rel.map_or(self.avail().len(), |r| after + r + 1);
                     self.consume(consume_to);
                     if is_closing {
@@ -249,26 +251,20 @@ impl<R: Read> MjpegParser<R> {
             let keep = delim.len() + 2;
             if self.avail().len() > keep {
                 let flush = self.avail().len() - keep;
-                if payload.len() + flush > self.max_frame_bytes {
-                    return Err(self.too_large(payload.len() + flush));
-                }
-                payload.extend_from_slice(&self.avail()[..flush]);
+                self.push_payload(&mut payload, &self.avail()[..flush])?;
                 self.consume(flush);
                 scan_from = scan_from.saturating_sub(flush);
             }
             if self.fill()? == 0 {
                 let rem = self.avail().len();
-                if payload.len() + rem > self.max_frame_bytes {
-                    return Err(self.too_large(payload.len() + rem));
-                }
-                payload.extend_from_slice(self.avail());
+                self.push_payload(&mut payload, self.avail())?;
                 self.consume(rem);
                 self.finished = true;
                 if expect_image && is_truncated_jpeg(&payload) {
-                    return Err(rt_err(
-                        "stream_error",
-                        format!("truncated MJPEG JPEG frame from {} before EOF", self.safe_url),
-                    ));
+                    return Err(self.stream_err(format!(
+                        "truncated MJPEG JPEG frame from {} before EOF",
+                        self.safe_url
+                    )));
                 }
                 return Ok(payload);
             }
@@ -339,10 +335,10 @@ impl<R: Read> MjpegParser<R> {
                     if !saw_header {
                         return Ok(None);
                     }
-                    return Err(rt_err(
-                        "stream_error",
-                        format!("MJPEG stream {} ended unexpectedly inside part headers", self.safe_url),
-                    ));
+                    return Err(self.stream_err(format!(
+                        "MJPEG stream {} ended unexpectedly inside part headers",
+                        self.safe_url
+                    )));
                 };
                 if line.is_empty() {
                     break;
@@ -353,13 +349,10 @@ impl<R: Read> MjpegParser<R> {
                     let raw_val = std::str::from_utf8(&line[colon + 1..]).unwrap_or("").trim();
                     if name.eq_ignore_ascii_case("content-length") {
                         if raw_val.is_empty() || !raw_val.bytes().all(|b| b.is_ascii_digit()) {
-                            return Err(rt_err(
-                                "stream_error",
-                                format!(
-                                    "invalid Content-Length `{raw_val}` in MJPEG stream {}",
-                                    self.safe_url
-                                ),
-                            ));
+                            return Err(self.stream_err(format!(
+                                "invalid Content-Length `{raw_val}` in MJPEG stream {}",
+                                self.safe_url
+                            )));
                         }
                         let len = raw_val.parse::<usize>().map_err(|_| self.too_large(usize::MAX))?;
                         if len > self.max_frame_bytes {
@@ -368,13 +361,10 @@ impl<R: Read> MjpegParser<R> {
                         if let Some(prev) = content_length
                             && prev != len
                         {
-                            return Err(rt_err(
-                                "stream_error",
-                                format!(
-                                    "conflicting Content-Length headers in MJPEG stream {}",
-                                    self.safe_url
-                                ),
-                            ));
+                            return Err(self.stream_err(format!(
+                                "conflicting Content-Length headers in MJPEG stream {}",
+                                self.safe_url
+                            )));
                         }
                         content_length = Some(len);
                     } else if name.eq_ignore_ascii_case("content-type") {

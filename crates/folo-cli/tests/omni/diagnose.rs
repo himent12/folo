@@ -5,8 +5,9 @@ use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_omni::OmniDiagnoseReport;
 use folo_test_support::TestDir;
 
-use crate::common::{cmd_err, cmd_ok, invalid_config, s, save_tiny_omni, synth_arena};
-use crate::tiny_omni;
+use crate::common::{
+    assert_invalid_configs, cmd_err, cmd_ok, read_json, s, save_tiny_omni, synth_arena, tiny_omni,
+};
 
 #[test]
 fn omni_diagnose_runs_on_world_and_vision_datasets_and_writes_json() {
@@ -37,8 +38,7 @@ fn omni_diagnose_runs_on_world_and_vision_datasets_and_writes_json() {
     assert!(rec["o2m_assign"]["overall"]["gt_count"].as_u64().unwrap() >= 1);
     assert!(rec["o2o_assign"].is_null(), "default tiny_omni has o2o_head=false");
 
-    let saved_val: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    let saved_val: serde_json::Value = read_json(&out_json);
     assert_eq!(saved_val, rec, "--out JSON must match stdout --json numerically");
     let saved: OmniDiagnoseReport = serde_json::from_value(saved_val).unwrap();
     assert_eq!(saved.source, "world");
@@ -61,9 +61,10 @@ fn omni_diagnose_runs_on_world_and_vision_datasets_and_writes_json() {
         "output_exists",
     );
     // Rejects invalid numeric bounds cleanly (including negative numbers via allow_negative_numbers).
-    for flags in ["--device cpu --nwd-scale 0", "--device cpu --conf -0.1"] {
-        invalid_config(&["omni", "diagnose", "--model", s(&model), "--dataset", s(&world_ds)], flags);
-    }
+    assert_invalid_configs(
+        &["omni", "diagnose", "--model", s(&model), "--dataset", s(&world_ds)],
+        &["--device cpu --nwd-scale 0", "--device cpu --conf -0.1"],
+    );
 
     // 2. Static YOLO vision dataset (6 classes matching SyntheticConfig::default(), 32x32).
     let vis_ds = dir.join("yolo_vis");

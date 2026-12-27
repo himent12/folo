@@ -2,85 +2,61 @@
 //! predicted frames (optional `--out-dir`), anticipated future detections per step, predicted
 //! rewards, done flags, and FPS.
 
-use std::io::Cursor;
-use std::path::Path;
 use std::time::Instant;
 
 use folo_api::json;
 use folo_core::Device;
-use folo_data::world::{Action, psnr};
-use folo_data::{Image, mix_seed};
+use folo_data::mix_seed;
+use folo_data::world::Action;
 use folo_omni::{ForecastBoxFilter, OmniModel, OmniRolloutEngine, OmniWeightsMeta};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::SampleConfig;
-use image::{ImageFormat, RgbImage};
 use serde_json::json;
 
 use crate::bench::{io_err, rt_err};
 use crate::cli::OmniRolloutArgs;
 use crate::output::{CliError, Out};
 use crate::world::rollout::{
-    RolloutInputs, done_label, fit_frame, parse_actions, prepare_dataset_rollout, prepare_env_rollout,
-    write_png_bytes_atomic,
+    RolloutInputs, build_feedback_sample, check_opt_paths, check_pos_opt, check_rgb_feedback, check_unit_all,
+    clamped_psnr, done_label, fit_frame, parse_actions, prepare_dataset_rollout, prepare_env_rollout,
+    write_image_png_atomic,
 };
-use crate::world::{
-    check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32, device_label, normalize_zero,
-    resolve_world_device, solver_name, validate_env_name,
-};
+use crate::world::{check_non_neg_f32, device_label, solver_name, validate_env_name};
 
 use super::{
-    LoadedOmniModel, default_action, describe_action, detections_to_scored_boxes, load_omni_model_checked,
-    load_rgb_image, model_size_u32, omni_error, resolve_omni_action_space,
+    default_action, describe_action, detections_to_scored_boxes, load_omni_model_checked, load_rgb_image,
+    model_size_u32, omni_error, request_tc_and_device, resolve_omni_action_space, with_omni_model,
 };
 
 const DEFAULT_ROLLOUT_HORIZON: usize = 8;
 
 pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
-    if let Some(ref vae) = args.vae {
-        check_non_empty_path("--vae", vae)?;
-    }
-    if let Some(h) = args.horizon {
-        check_pos("--horizon", h as u64)?;
-    }
-    if let Some(steps) = args.denoise_steps {
-        check_pos("--denoise-steps", steps as u64)?;
-    }
+    check_opt_paths(&[("--vae", args.vae.as_deref()), ("--out-dir", args.out_dir.as_deref())])?;
+    check_pos_opt(&[("--horizon", args.horizon), ("--denoise-steps", args.denoise_steps)])?;
     check_non_neg_f32("--cfg", args.cfg)?;
-    check_unit_f32("--conf", args.conf)?;
-    check_unit_f32("--iou", args.iou)?;
-    if let Some(ref out_dir) = args.out_dir {
-        check_non_empty_path("--out-dir", out_dir)?;
-        if out_dir.exists() && !out_dir.is_dir() {
-            return Err(rt_err(
-                "output_exists",
-                format!("--out-dir {} exists and is not a directory", json::path(out_dir)),
-            )
-            .hint("pass a folder path for `--out-dir`"));
-        }
+    check_unit_all(&[("--conf", args.conf), ("--iou", args.iou)])?;
+    if let Some(ref out_dir) = args.out_dir
+        && out_dir.exists()
+        && !out_dir.is_dir()
+    {
+        return Err(rt_err(
+            "output_exists",
+            format!("--out-dir {} exists and is not a directory", json::path(out_dir)),
+        )
+        .hint("pass a folder path for `--out-dir`"));
     }
     let env_name = args.env.as_deref().map(validate_env_name).transpose()?;
-    if args.tensor_cores {
-        folo_gpu::context::request_tensor_cores();
-    }
-    let device = resolve_world_device("omni rollout", &args.device)?;
+    let device = request_tc_and_device("omni rollout", args.tensor_cores, &args.device)?;
     let (loaded, meta) =
         load_omni_model_checked(&args.model, args.vae.as_deref(), device, "omni rollout", |meta| {
-            if (args.color_feedback || args.motion_feedback)
-                && (meta.model.latent_space || meta.model.latent_channels != 3)
-            {
-                return Err(crate::world::invalid_config(if args.motion_feedback {
-                    "--motion-feedback requires an RGB pixel model"
-                } else {
-                    "--color-feedback requires an RGB pixel model"
-                }));
-            }
-            Ok(())
+            check_rgb_feedback(
+                args.color_feedback,
+                args.motion_feedback,
+                meta.model.latent_space,
+                meta.model.latent_channels,
+            )
         })?;
-    match loaded {
-        LoadedOmniModel::Pixel(model) => rollout_with_model(model, meta, args, env_name, device, out),
-        LoadedOmniModel::Latent(model) => rollout_with_model(model, meta, args, env_name, device, out),
-    }
+    with_omni_model!(loaded, |model| rollout_with_model(model, meta, args, env_name, device, out))
 }
 
 fn rollout_with_model<M: OmniModel>(
@@ -93,14 +69,16 @@ fn rollout_with_model<M: OmniModel>(
 ) -> Result<(), CliError> {
     let (ctx_len, target_size) = (meta.model.context_len, model_size_u32(&meta));
     let class_names = meta.model.class_names.clone();
-    let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
-    let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
-    let sample = args
-        .forecast_noise
-        .apply(SampleConfig::new(solver, denoise_steps))
-        .with_color_feedback(args.color_feedback)
-        .with_motion_feedback(args.motion_feedback)
-        .with_cfg_scale(normalize_zero(args.cfg));
+    let (solver, denoise_steps, sample) = build_feedback_sample(
+        args.solver,
+        meta.default_solver,
+        args.denoise_steps,
+        meta.default_denoise_steps,
+        args.forecast_noise,
+        args.color_feedback,
+        args.motion_feedback,
+        args.cfg,
+    );
     let nms = NmsConfig { conf: args.conf, iou: args.iou, ..NmsConfig::default() };
 
     let (inputs, source_kind) = if let Some(ref env_id) = env_name {
@@ -205,14 +183,12 @@ fn rollout_with_model<M: OmniModel>(
 
         let anticipated =
             detections_to_scored_boxes(&anticipated_raw, &class_names, target_size, target_size);
-        let step_psnr = inputs.gt_frames.as_deref().and_then(|gts| {
-            psnr(&frame, &gts[i]).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 })
-        });
+        let step_psnr = inputs.gt_frames.as_deref().and_then(|gts| clamped_psnr(&frame, &gts[i]));
         let done_str = done.map(done_label);
         let action_desc = describe_action(act, Some(&inputs.action_space));
         let frame_path = if let Some(ref out_dir) = args.out_dir {
             let p = out_dir.join(format!("step_{:04}.png", step.step));
-            write_frame_png(&p, &frame)?;
+            write_image_png_atomic("omni rollout", &p, &frame)?;
             saved_frames.push(json::path(&p));
             Some(p)
         } else {
@@ -294,15 +270,6 @@ fn refine_decoded(
     filter.update(detections).map_err(|e| omni_error("omni rollout", e))?;
     detections.retain(|d| d.score > conf);
     Ok(())
-}
-
-fn write_frame_png(path: &Path, img: &Image) -> Result<(), CliError> {
-    let rgb = RgbImage::from_raw(img.width, img.height, img.data.clone())
-        .ok_or_else(|| rt_err("internal", "predicted frame buffer size mismatch"))?;
-    let mut buf = Cursor::new(Vec::new());
-    rgb.write_to(&mut buf, ImageFormat::Png)
-        .map_err(|e| io_err(format!("failed to encode PNG {}: {e}", json::path(path))))?;
-    write_png_bytes_atomic("omni rollout", path, &buf.into_inner())
 }
 
 #[cfg(test)]

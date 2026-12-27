@@ -16,23 +16,43 @@ pub(super) fn status_name(s: LabelJobStatus) -> &'static str {
     }
 }
 
+/// Print the installed agent and its model defaults or an installation hint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn print_agent_row(
+    id: &str,
+    available: bool,
+    version: Option<&str>,
+    default_model: Option<&str>,
+    default_effort: &str,
+    models: &[&str],
+    hint: Option<&str>,
+    out: Out,
+) {
+    if available {
+        let (ver, model) = (version.unwrap_or("installed"), default_model.unwrap_or("its own"));
+        out.human(format!(
+            "{id:<12} {ver} (default {model} at {default_effort} effort; models: {})",
+            models.join(", ")
+        ));
+    } else {
+        let hint = hint.map(|h| format!(": {h}")).unwrap_or_default();
+        out.human(format!("{id:<12} not installed{hint}"));
+    }
+}
+
 pub(super) fn agents(r: &LabelAgentsResult, out: Out) {
     for a in &r.agents {
-        let id = a.id.as_str();
-        if a.available {
-            let (ver, model) = (
-                a.version.as_deref().unwrap_or("installed"),
-                a.default_model.as_deref().unwrap_or("its own"),
-            );
-            out.human(format!(
-                "{id:<12} {ver} (default {model} at {} effort; models: {})",
-                a.default_effort.as_str(),
-                a.models.join(", ")
-            ));
-        } else {
-            let hint = a.hint.as_deref().map(|h| format!(": {h}")).unwrap_or_default();
-            out.human(format!("{id:<12} not installed{hint}"));
-        }
+        let models: Vec<&str> = a.models.iter().map(String::as_str).collect();
+        print_agent_row(
+            a.id.as_str(),
+            a.available,
+            a.version.as_deref(),
+            a.default_model.as_deref(),
+            a.default_effort.as_str(),
+            &models,
+            a.hint.as_deref(),
+            out,
+        );
     }
 }
 

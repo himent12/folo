@@ -9,9 +9,14 @@ use crate::output::{CliError, ExitCode};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(PathBuf, std::fs::File)> {
+/// Create a unique temporary output and return its path and handle, skipping the reserved name.
+pub(crate) fn create_temp_file_with(
+    dir: &Path,
+    skip_name: Option<&str>,
+    next: &AtomicU64,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
     loop {
-        let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let n = next.fetch_add(1, Ordering::Relaxed);
         let name = format!("{}{}-{n}.tmp", folo_nn::io::TEMP_PREFIX, std::process::id());
         if skip_name.is_some_and(|s| s == name.to_lowercase()) {
             continue;
@@ -23,6 +28,10 @@ fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(Pat
             Err(e) => return Err(e),
         }
     }
+}
+
+fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(PathBuf, std::fs::File)> {
+    create_temp_file_with(dir, skip_name, &NEXT_TEMP)
 }
 
 /// An output file staged in a sibling temp file and published atomically without overwriting existing files.
@@ -170,6 +179,126 @@ fn exists(command: &str, o: &Path, has_model: bool) -> CliError {
 
 fn io_error(o: &Path, e: std::io::Error) -> CliError {
     CliError::new(ExitCode::Runtime, "io_error", format!("cannot create {}: {e}", folo_api::json::path(o)))
+}
+
+/// Shared header fields extracted by `world inspect` and `omni export --info`.
+pub(crate) struct InspectSummary {
+    pub(crate) kind: &'static str,
+    pub(crate) precision: String,
+    pub(crate) has_ema: bool,
+    pub(crate) bytes: u64,
+    pub(crate) params: u64,
+    pub(crate) cm: folo_nn::io::CustomMetadata,
+}
+
+/// Open a `.folo` file and verify its `TaskKind`, returning `(source, custom_metadata)`.
+pub(crate) fn open_folo_for_export(
+    model_path: &Path,
+    expected_task: folo_nn::io::TaskKind,
+    expected_label: &str,
+    wrong_task_hint: &str,
+    map_err: impl FnOnce(folo_nn::Error) -> CliError,
+) -> Result<(&'static str, Option<folo_nn::io::CustomMetadata>), CliError> {
+    let opened = folo_nn::io::FoloFile::open(model_path).map_err(map_err)?;
+    if opened.task() != expected_task {
+        return Err(CliError::new(
+            ExitCode::Runtime,
+            "invalid_weights",
+            format!(
+                "{} has folo.task = `{}`, expected `{expected_label}`",
+                folo_api::json::path(model_path),
+                opened.task()
+            ),
+        )
+        .hint(wrong_task_hint));
+    }
+    Ok((if opened.has_ema() { "ema" } else { "model" }, opened.as_custom_metadata().cloned()))
+}
+
+/// Write exported tensors atomically via [`OutputFile`], returning `(published_path, file_bytes)`.
+pub(crate) fn write_exported_folo(
+    command: &'static str,
+    model_path: &Path,
+    output_path: Option<PathBuf>,
+    suffix: &'static str,
+    fm: &folo_nn::io::FileMetadata,
+    model: &dyn folo_nn::Module,
+    dtype: folo_nn::io::FloatDType,
+) -> Result<(PathBuf, u64), CliError> {
+    let tensors: Vec<_> = model.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
+    let mut output = OutputFile::new(command, model_path, output_path, suffix, "folo")?;
+    output.write_with(|w| {
+        folo_nn::io::write_export_any(w, fm, tensors, dtype, false)
+            .map_err(|e| crate::engine::engine_error(command, e.into()))
+    })?;
+    let published = output.publish()?;
+    let bytes = std::fs::metadata(&published).map(|m| m.len()).unwrap_or(0);
+    Ok((published, bytes))
+}
+
+/// Read common inspection header fields (`kind`, `precision`, `has_ema`, `bytes`, `params`, `CustomMetadata`).
+pub(crate) fn read_inspect_summary(
+    path: &Path,
+    kind_label: &str,
+    skip_buffer: impl Fn(&str) -> bool,
+    map_err: impl FnOnce(folo_nn::Error) -> CliError,
+) -> Result<InspectSummary, CliError> {
+    let file = folo_nn::io::FoloFile::open(path).map_err(map_err)?;
+    let cm = file
+        .as_custom_metadata()
+        .ok_or_else(|| {
+            CliError::new(
+                ExitCode::Runtime,
+                "invalid_weights",
+                format!("{kind_label} `.folo` file is missing custom metadata"),
+            )
+        })?
+        .clone();
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let params = crate::world::count_model_params(&file, skip_buffer);
+    let kind = match cm.kind {
+        folo_nn::io::FileKind::Weights => "weights",
+        folo_nn::io::FileKind::Checkpoint => "checkpoint",
+    };
+    let precision = cm.dtype.as_str().to_ascii_lowercase();
+    let has_ema = file.has_ema();
+    Ok(InspectSummary { kind, precision, has_ema, bytes, params, cm })
+}
+
+/// Checks that a `.folo` model path exists, returning `NotFound` (`world_model_not_found` or `model_not_found`).
+pub(crate) fn require_model_exists(path: &Path, world: bool, hint: &str) -> Result<(), CliError> {
+    if path.exists() {
+        return Ok(());
+    }
+    let msg = format!("{} does not exist", folo_api::json::path(path));
+    let err = if world {
+        crate::bench::not_found_err("world_model_not_found", msg)
+    } else {
+        crate::bench::not_found_err("model_not_found", msg)
+    };
+    Err(err.hint(hint))
+}
+
+/// Maps `f16` / `f32` export choice to `(FloatDType, filename_suffix, format_name, dtype_str)`.
+pub(crate) fn export_dtype_info(
+    is_f16: bool,
+) -> (folo_nn::io::FloatDType, &'static str, &'static str, &'static str) {
+    if is_f16 {
+        (folo_nn::io::FloatDType::F16, "-f16", "folo-f16", "f16")
+    } else {
+        (folo_nn::io::FloatDType::F32, "-f32", "folo-f32", "f32")
+    }
+}
+
+/// Formats an action space description, falling back to `Debug` formatting of the config.
+pub(crate) fn action_description(
+    space: Option<&folo_data::world::ActionSpace>,
+    fallback: &impl std::fmt::Debug,
+) -> String {
+    match space {
+        Some(s) => crate::world::describe_action_space(s),
+        None => format!("{fallback:?}"),
+    }
 }
 
 #[cfg(test)]

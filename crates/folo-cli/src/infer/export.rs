@@ -16,14 +16,7 @@ use crate::engine::engine_error;
 use crate::output::{CliError, Out};
 use crate::output_file::OutputFile;
 
-use super::{nn_error, weights_error};
-
-fn check_onnx_imgsz(imgsz: u32) -> Result<(), CliError> {
-    if bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
-        return Ok(());
-    }
-    Err(usage_err(format!("--imgsz {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX)))
-}
+use super::{check_infer_imgsz_usage, nn_error, weights_error};
 
 fn write_folo_export_with(
     file: &ModelFile,
@@ -84,7 +77,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     if let Some(imgsz) = args.imgsz
         && onnx
     {
-        check_onnx_imgsz(imgsz)?;
+        check_infer_imgsz_usage(imgsz, "--imgsz")?;
     }
     args.model = crate::weights::resolve(&args.model)?;
     let (fmt, dtype, suffix, ext) = match args.format {
@@ -117,7 +110,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     }
     let imgsz = args.imgsz.unwrap_or(meta.imgsz);
     if onnx {
-        check_onnx_imgsz(imgsz)?;
+        check_infer_imgsz_usage(imgsz, "--imgsz")?;
     }
     let mut output = OutputFile::new("export", &args.model, args.output.clone(), suffix, ext)?;
     let (t, source) = (Instant::now(), if file.has_ema() { "ema" } else { "model" });

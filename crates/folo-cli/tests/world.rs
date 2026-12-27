@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    assert_describe_has, assert_match, cmd_err, cmd_lines, cmd_ok, invalid_config, s, save_tiny_model,
-    synth_arena, varr, vs, world_train,
+    assert_cmd_errs, assert_describe_has, assert_match, cmd_err, cmd_lines, cmd_ok, events_of,
+    invalid_config, s, save_tiny_model, synth_arena, varr, vs, world_resume, world_train,
 };
 use folo_test_support::TestDir;
 use serde_json::json;
@@ -25,44 +25,48 @@ fn world_envs_and_describe() {
         );
     }
 
-    assert_describe_has(
-        &["world"],
-        "subcommands",
-        &["envs", "synth", "stats", "check", "train", "eval", "bench", "rollout", "export", "inspect"],
-    );
-    assert_describe_has(
-        &["world", "train"],
-        "args",
-        &[
-            "self_forcing_steps",
-            "self_forcing_ramp_epochs",
-            "shortcut_weight",
-            "shortcut_dt",
-            "shortcut_fraction",
-            "context_noise",
-            "context_noise_prob",
-            "schedule",
-            "cfg",
-            "cfg_rescale",
-        ],
-    );
-    assert_describe_has(
-        &["world", "eval"],
-        "args",
-        &[
-            "eval_batch_size",
-            "schedule",
-            "cfg_rescale",
-            "color_feedback",
-            "motion_feedback",
-            "forecast_noise",
-        ],
-    );
-    assert_describe_has(
-        &["world", "rollout"],
-        "args",
-        &["schedule", "cfg_rescale", "color_feedback", "motion_feedback", "forecast_noise"],
-    );
+    for &(path, field, wants) in &[
+        (
+            &["world"][..],
+            "subcommands",
+            &["envs", "synth", "stats", "check", "train", "eval", "bench", "rollout", "export", "inspect"][..],
+        ),
+        (
+            &["world", "train"],
+            "args",
+            &[
+                "self_forcing_steps",
+                "self_forcing_ramp_epochs",
+                "shortcut_weight",
+                "shortcut_dt",
+                "shortcut_fraction",
+                "context_noise",
+                "context_noise_prob",
+                "schedule",
+                "cfg",
+                "cfg_rescale",
+            ],
+        ),
+        (
+            &["world", "eval"],
+            "args",
+            &[
+                "eval_batch_size",
+                "schedule",
+                "cfg_rescale",
+                "color_feedback",
+                "motion_feedback",
+                "forecast_noise",
+            ],
+        ),
+        (
+            &["world", "rollout"],
+            "args",
+            &["schedule", "cfg_rescale", "color_feedback", "motion_feedback", "forecast_noise"],
+        ),
+    ] {
+        assert_describe_has(path, field, wants);
+    }
 }
 
 #[test]
@@ -132,10 +136,7 @@ fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
     let (last_ckpt, best_wt) = (run_dir.join("weights/last.folo"), run_dir.join("weights/best.folo"));
     assert!(last_ckpt.is_file() && best_wt.is_file());
 
-    let resumed = cmd_ok(
-        &["world", "train", "--data", s(&ds), "--resume", s(&last_ckpt), "--out", s(&run_dir)],
-        "--epochs 2 --device cpu",
-    );
+    let resumed = cmd_ok(&world_resume(&ds, &last_ckpt, &run_dir), "--epochs 2 --device cpu");
     assert_match(&resumed, json!({"event": "done", "epochs_completed": 2}));
 
     let insp = cmd_ok(&["world", "inspect", s(&best_wt)], "");
@@ -182,7 +183,7 @@ fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
         &["world", "rollout", "--model", s(&best_wt), "--out", s(&filmstrip)],
         "--env arena --actions up,right,down --denoise-steps 2 --device cpu --seed 1",
     );
-    assert_eq!(rlines.iter().filter(|v| v["event"] == "step").count(), 3);
+    assert_eq!(events_of(&rlines, "step").len(), 3);
     assert_match(
         rlines.last().unwrap(),
         json!({"event": "done", "steps": 3, "has_ground_truth": true, "filmstrip_size": [96, 64]}),
@@ -224,9 +225,9 @@ fn world_error_paths_and_exit_codes() {
     let xdir_p = dir.join("x");
     let (mm, md, dm, nw, xdir) =
         (s(&missing_model), s(&missing_data), s(&det_model), s(&non_world), s(&xdir_p));
-    for (prefix, flags, exit, code) in [
+    assert_cmd_errs(&[
         (
-            &["world", "synth", "--env", "bogus", "--out", xdir][..],
+            &["world", "synth", "--env", "bogus", "--out", xdir],
             "--episodes 2 --steps 4 --size 32",
             3,
             "world_env_not_found",
@@ -257,9 +258,7 @@ fn world_error_paths_and_exit_codes() {
         (&["world", "train", "--data", md], "--amp --device cpu", 4, "not_supported"),
         (&["world", "eval", "--model", mm], "", 2, "usage"),
         (&["world", "stats", nw], "", 1, "unknown_format"),
-    ] {
-        cmd_err(prefix, flags, exit, code);
-    }
+    ]);
 
     let (ds, run_dir) = (dir.join("act_ds"), dir.join("act_run"));
     synth_arena("world", &ds, "--episodes 2 --steps 6 --size 32 --policy random --val-fraction 0.0 --seed 1");
@@ -348,7 +347,7 @@ fn world_error_paths_and_exit_codes() {
     let (v1_ckpt, v1_out) = (dir.join("v1_reward_done_last.folo"), dir.join("v1_resume_out"));
     write_v1_reward_done_ckpt(&ds, &v1_ckpt);
     let res = cmd_ok(
-        &["world", "train", "--data", s(&ds), "--resume", s(&v1_ckpt), "--out", s(&v1_out)],
+        &world_resume(&ds, &v1_ckpt, &v1_out),
         "--epochs 2 --reward --done --no-val --denoise-steps 1 --device cpu",
     );
     assert_eq!(res["epochs_completed"], 2);

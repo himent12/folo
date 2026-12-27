@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use folo_api::{
-    Augment, CloudAvailability, CloudOffer, Compute, DatasetFormat, Head, Optimizer, RegisterDataset, Run,
-    RunStatus, TrainConfig,
+    Augment, CloudAvailability, CloudOffer, Compute, DatasetFormat, Head, RegisterDataset, Run, RunStatus,
+    TrainConfig,
 };
 use folo_server::RealStore;
 use folo_server::store::{
@@ -21,7 +21,7 @@ use crate::cli::bounds::{
     CLOUD_DISK_GB, CLOUD_MAX_HOURS, CLOUD_MAX_PREEMPT_RETRIES, CLOUD_SWARM_SIZE, NON_NEGATIVE_FLOAT,
     TRAIN_EPOCHS, TRAIN_IMGSZ, TRAIN_LR0, TRAIN_SCALE, UNIT_INTERVAL,
 };
-use crate::cli::{FormatArg, HeadArg, JsonEvents, OptimizerArg, TrainArgs};
+use crate::cli::{FormatArg, HeadArg, JsonEvents, TrainArgs};
 use crate::cloud::api_error;
 use crate::output::{CliError, ExitCode, Out};
 use crate::serve_lock::ServeLock;
@@ -169,14 +169,12 @@ impl Drop for CloudSession {
 }
 
 fn open_session(args: &TrainArgs) -> Result<CloudSession, CliError> {
-    let bad =
-        |why| usage_err(format!("--server (or FOLO_SERVER) must be a valid http:// or https:// URL ({why})"));
     match connect_store(
         args.server.as_deref(),
         args.data_dir.clone(),
         args.token.as_deref(),
         args.tls_ca.as_deref(),
-        bad,
+        None,
     )? {
         StoreTarget::Http { store, .. } => Ok(CloudSession { store, local: None }),
         StoreTarget::Local { data_dir, lock } => Ok(CloudSession {
@@ -246,12 +244,7 @@ pub(super) fn train_cloud(mut args: TrainArgs, out: Out) -> Result<(), CliError>
         batch: args.batch.fixed_or_default(),
         imgsz: args.imgsz,
         device: if args.hybrid { "hybrid" } else { "auto" }.into(),
-        optimizer: match args.optimizer {
-            OptimizerArg::Auto => Optimizer::Auto,
-            OptimizerArg::Sgd => Optimizer::Sgd,
-            OptimizerArg::Adamw => Optimizer::Adamw,
-            OptimizerArg::Musgd => Optimizer::Musgd,
-        },
+        optimizer: args.optimizer.into(),
         lr0: args.lr0,
         weights: args.weights.clone(),
         augment: Augment {
@@ -315,11 +308,7 @@ pub(super) fn train_cloud(mut args: TrainArgs, out: Out) -> Result<(), CliError>
 }
 
 fn resolve_cloud_head(explicit: Option<HeadArg>, weights_head: Option<Head>) -> Head {
-    match explicit {
-        Some(HeadArg::O2o) => Head::O2o,
-        Some(HeadArg::O2m) => Head::O2m,
-        None => weights_head.unwrap_or(Head::O2m),
-    }
+    explicit.map(Into::into).or(weights_head).unwrap_or(Head::O2m)
 }
 
 fn select_default_offer(offers: &[CloudOffer], connection_id: &str) -> Result<String, CliError> {

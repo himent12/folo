@@ -13,7 +13,8 @@ use folo_core::{DType, Device};
 use folo_data::{Dataset, Split};
 use folo_nn::Module;
 use folo_nn::io::{
-    FoloFile, Metadata, ModelFile, Purpose, SoupOptions, SoupSummary, save_weights, soup_files, soup_to_bytes,
+    FoloFile, Metadata, ModelFile, Purpose, SoupOptions, SoupSummary, save_weights, soup_files,
+    soup_to_bytes, soup_to_bytes_allow_single,
 };
 use folo_vision::Detector;
 use folo_vision::train::{BnRecalReport, can_place, default_workers, recalibrate_bn_stats, resolve_device};
@@ -53,18 +54,27 @@ pub(super) fn soup_nn_err(e: folo_nn::Error) -> CliError {
     }
 }
 
-pub(super) fn check_recal_imgsz(imgsz: u32, from: &str) -> Result<(), CliError> {
-    if bounds::RECAL_IMGSZ.contains_u64(u64::from(imgsz)) {
+/// Check the canvas size against the bounds for prediction or BatchNorm recalibration.
+pub(super) fn check_soup_imgsz(imgsz: u32, require_recal: bool, from: &str) -> Result<(), CliError> {
+    let (b, min) = if require_recal { (bounds::RECAL_IMGSZ, 64) } else { (bounds::INFER_IMGSZ, 32) };
+    if b.contains_u64(u64::from(imgsz)) {
         return Ok(());
     }
-    Err(usage_err(format!("{from} {imgsz} must be a multiple of 32 in 64..={}", bounds::INFER_IMGSZ_MAX)))
+    Err(usage_err(format!("{from} {imgsz} must be a multiple of 32 in {min}..={}", bounds::INFER_IMGSZ_MAX)))
 }
 
-pub(super) fn check_greedy_imgsz(imgsz: u32, from: &str) -> Result<(), CliError> {
-    if bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
-        return Ok(());
-    }
-    Err(usage_err(format!("{from} {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX)))
+/// Explain why a split cannot be used and suggest a dataset check when loading found issues.
+pub(super) fn empty_split_err(data: &Path, split_name: &str, purpose: &str, has_issues: bool) -> CliError {
+    let hint = if has_issues {
+        json::cli_command(
+            "run `folo dataset check {data}` to inspect missing/corrupt images or malformed labels",
+            &[("data", data)],
+        )
+    } else {
+        format!("pass a dataset with a non-empty `{split_name}` split")
+    };
+    rt_err("invalid_dataset", format!("{} has no {split_name} images for {purpose}", json::path(data)))
+        .hint(hint)
 }
 
 pub(super) fn validate_device_syntax(s: &str) -> Result<(), CliError> {
@@ -264,6 +274,97 @@ pub(super) fn finalize_and_save_detector(
     Ok(())
 }
 
+/// Initialize the requested backend and verify that the detector can be placed on it.
+pub(super) fn resolve_soup_device(spec: &str) -> Result<Device, CliError> {
+    crate::engine::init_device(spec);
+    let device = resolve_device(spec).map_err(|e| engine_error("weights soup", e))?;
+    can_place(device).map_err(|e| engine_error("weights soup", e))?;
+    Ok(device)
+}
+
+/// Load just the requested split and reject it if no examples are available.
+pub(super) fn open_non_empty_split(
+    data: &Path,
+    fmt: folo_data::Format,
+    split: Split,
+    purpose: &str,
+) -> Result<folo_data::FileDataset, CliError> {
+    let (ds, _) = open_dataset_splits_path(data, fmt, &[split])?;
+    let has_issues = !ds.report.issues.is_empty();
+    let part = match split {
+        Split::Train => ds.train,
+        Split::Val => ds.val,
+        Split::Test => ds.test,
+    };
+    if part.is_empty() {
+        return Err(empty_split_err(data, split.as_str(), purpose, has_issues));
+    }
+    Ok(part)
+}
+
+/// Combine the weighted checkpoints and return the detector, metadata and averaging summary.
+pub(super) fn soup_to_detector(
+    weighted: &[(PathBuf, f32)],
+    use_ema: bool,
+    allow_single: bool,
+    require_unfused: bool,
+) -> Result<(Detector, Metadata, SoupSummary), CliError> {
+    let opts = SoupOptions { use_ema, fuse_bn: false };
+    let (bytes, summary) = if allow_single {
+        soup_to_bytes_allow_single(weighted, &opts)
+    } else {
+        soup_to_bytes(weighted, &opts)
+    }
+    .map_err(soup_nn_err)?;
+    let file = ModelFile::from_bytes(bytes).map_err(soup_nn_err)?;
+    if require_unfused && file.metadata().fused {
+        return Err(rt_err(
+            "invalid_weights",
+            "cannot recalibrate BatchNorm on fused souped weights: Conv+BN layers are already folded",
+        ));
+    }
+    let meta = file.metadata().clone();
+    let (detector, _) = Detector::from_file(&file, Purpose::Inference).map_err(soup_nn_err)?;
+    if require_unfused && detector.is_fused() {
+        return Err(rt_err(
+            "invalid_weights",
+            "cannot recalibrate BatchNorm on a fused detector: Conv+BN layers are already folded",
+        ));
+    }
+    Ok((detector, meta, summary))
+}
+
+/// Recompute BatchNorm statistics on the selected device and optionally return the model to CPU.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recalibrate_on_device(
+    detector: &mut Detector,
+    device: Device,
+    train_ds: Arc<dyn Dataset>,
+    imgsz: u32,
+    batch: u32,
+    workers: usize,
+    seed: u64,
+    batches: usize,
+    return_to_cpu: bool,
+) -> Result<BnRecalReport, CliError> {
+    if detector.is_fused() {
+        return Err(rt_err(
+            "invalid_weights",
+            "cannot recalibrate BatchNorm on a fused detector: Conv+BN layers are already folded",
+        ));
+    }
+    if !device.is_cpu() {
+        detector.to_device(device).map_err(|e| engine_error("weights soup", e.into()))?;
+    }
+    let report = recalibrate_bn_stats(detector, train_ds, imgsz, batch as usize, workers, seed, batches)
+        .map_err(|e| engine_error("weights soup", e))?;
+    check_recal_report(&report)?;
+    if return_to_cpu && !device.is_cpu() {
+        detector.to_device(Device::Cpu).map_err(|e| engine_error("weights soup", e.into()))?;
+    }
+    Ok(report)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_with_recalibration(
     weighted_inputs: &[(PathBuf, f32)],
@@ -279,62 +380,37 @@ fn run_with_recalibration(
     workers: Option<usize>,
     seed: u64,
 ) -> Result<(SoupSummary, RecalInfo, f64), CliError> {
-    let (ds, _) = open_dataset_splits_path(recal_data, crate::dataset::format_of(format), &[Split::Train])?;
-    if ds.train.is_empty() {
-        let hint = if !ds.report.issues.is_empty() {
-            json::cli_command(
-                "run `folo dataset check {data}` to inspect missing/corrupt images or malformed labels",
-                &[("data", recal_data)],
-            )
-        } else {
-            "pass a dataset with a non-empty `train` split".into()
-        };
-        return Err(rt_err(
-            "invalid_dataset",
-            format!("{} has no train images for BatchNorm recalibration", json::path(recal_data)),
-        )
-        .hint(hint));
-    }
+    let train_part = open_non_empty_split(
+        recal_data,
+        crate::dataset::format_of(format),
+        Split::Train,
+        "BatchNorm recalibration",
+    )?;
 
     let started = Instant::now();
     // Soup inputs unfused in memory so nothing is written to disk (and no input is overwritten)
     // until BatchNorm recalibration and optional fusion succeed.
-    let unfused_opts = SoupOptions { use_ema, fuse_bn: false };
-    let (soup_bytes, mut summary) = soup_to_bytes(weighted_inputs, &unfused_opts).map_err(soup_nn_err)?;
-
-    let file = ModelFile::from_bytes(soup_bytes).map_err(soup_nn_err)?;
-    if file.metadata().fused {
-        return Err(rt_err(
-            "invalid_weights",
-            "cannot recalibrate BatchNorm on fused souped weights: Conv+BN layers are already folded",
-        ));
-    }
-    let mut out_meta = file.metadata().clone();
-    let (mut detector, _) = Detector::from_file(&file, Purpose::Inference).map_err(soup_nn_err)?;
-    drop(file);
-    if detector.is_fused() {
-        return Err(rt_err(
-            "invalid_weights",
-            "cannot recalibrate BatchNorm on a fused detector: Conv+BN layers are already folded",
-        ));
-    }
+    let (mut detector, mut out_meta, mut summary) = soup_to_detector(weighted_inputs, use_ema, false, true)?;
 
     let imgsz = explicit_imgsz.unwrap_or(detector.imgsz());
-    check_recal_imgsz(
+    check_soup_imgsz(
         imgsz,
+        true,
         if explicit_imgsz.is_some() { "--imgsz" } else { "the souped model's imgsz (pass --imgsz)" },
     )?;
 
-    if !device.is_cpu() {
-        detector.to_device(device).map_err(|e| engine_error("weights soup", e.into()))?;
-    }
-
     let workers = workers.unwrap_or_else(default_workers);
-    let train_ds: Arc<dyn Dataset> = Arc::new(ds.train);
-    let report =
-        recalibrate_bn_stats(&detector, train_ds, imgsz, batch as usize, workers, seed, recal_batches)
-            .map_err(|e| engine_error("weights soup", e))?;
-    check_recal_report(&report)?;
+    let report = recalibrate_on_device(
+        &mut detector,
+        device,
+        Arc::new(train_part),
+        imgsz,
+        batch,
+        workers,
+        seed,
+        recal_batches,
+        false,
+    )?;
 
     let recal_prov = RecalProvenance { report, imgsz, batch, seed };
     finalize_and_save_detector(
@@ -380,6 +456,43 @@ fn parse_raw_weights(weights: Option<Vec<f32>>, n_inputs: usize) -> Result<Vec<f
     }
 }
 
+fn validate_eval_common(
+    recal_data: Option<PathBuf>,
+    recal_batches: Option<usize>,
+    seed: Option<u64>,
+    batch: Option<u32>,
+    imgsz: Option<u32>,
+    device: Option<&str>,
+) -> Result<(Option<GreedyRecalConfig>, u32, &str), CliError> {
+    let recal_cfg = match recal_data {
+        Some(data) => {
+            if data.as_os_str().is_empty() {
+                return Err(usage_err("--recalibrate-data path must not be empty"));
+            }
+            let batches = recal_batches.unwrap_or(DEFAULT_RECAL_BATCHES);
+            if !bounds::POSITIVE_INT.contains_u64(batches as u64) {
+                return Err(usage_err("--recalibrate-batches must be at least 1"));
+            }
+            Some(GreedyRecalConfig { data, batches, seed: seed.unwrap_or(DEFAULT_RECAL_SEED) })
+        }
+        None => None,
+    };
+    let batch = batch.unwrap_or(DEFAULT_SOUP_BATCH);
+    if !bounds::POSITIVE_INT.contains_u64(u64::from(batch)) {
+        return Err(usage_err("--batch must be at least 1"));
+    }
+    if let Some(sz) = imgsz {
+        check_soup_imgsz(sz, recal_cfg.is_some(), "--imgsz")?;
+    }
+    let device_spec = device.unwrap_or("auto");
+    validate_device_syntax(device_spec)?;
+    Ok((recal_cfg, batch, device_spec))
+}
+
+fn resolve_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, CliError> {
+    inputs.iter().map(|p| super::resolve(p)).collect()
+}
+
 pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
     if args.inputs.len() < 2 {
         return Err(usage_err(format!(
@@ -399,10 +512,8 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
     }
 
     let use_ema = !args.no_ema;
-    let mut resolved = Vec::with_capacity(args.inputs.len());
 
     if let Some(greedy_data) = args.greedy_data {
-        // Validate greedy (and optional recalibration) flags upfront before resolving inputs or scanning data.
         if args.weights.is_some() {
             return Err(usage_err("--weights cannot be used with --greedy-data")
                 .hint("greedy model soup always builds equal-weight subsets"));
@@ -414,41 +525,15 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
         if !bounds::UNIT_INTERVAL.contains_f64(min_delta) {
             return Err(usage_err(format!("--greedy-min-delta must be finite in 0..=1, got {min_delta}")));
         }
-        let recal_cfg = match args.recalibrate_data {
-            Some(recal_data) => {
-                if recal_data.as_os_str().is_empty() {
-                    return Err(usage_err("--recalibrate-data path must not be empty"));
-                }
-                let batches = args.recalibrate_batches.unwrap_or(DEFAULT_RECAL_BATCHES);
-                if !bounds::POSITIVE_INT.contains_u64(batches as u64) {
-                    return Err(usage_err("--recalibrate-batches must be at least 1"));
-                }
-                Some(GreedyRecalConfig {
-                    data: recal_data,
-                    batches,
-                    seed: args.seed.unwrap_or(DEFAULT_RECAL_SEED),
-                })
-            }
-            None => None,
-        };
-        let batch = args.batch.unwrap_or(DEFAULT_SOUP_BATCH);
-        if !bounds::POSITIVE_INT.contains_u64(u64::from(batch)) {
-            return Err(usage_err("--batch must be at least 1"));
-        }
-        if let Some(sz) = args.imgsz {
-            if recal_cfg.is_some() {
-                check_recal_imgsz(sz, "--imgsz")?;
-            } else {
-                check_greedy_imgsz(sz, "--imgsz")?;
-            }
-        }
-        let device_spec = args.device.as_deref().unwrap_or("auto");
-        validate_device_syntax(device_spec)?;
-
-        for input in &args.inputs {
-            resolved.push(super::resolve(input)?);
-        }
-
+        let (recal_cfg, batch, device_spec) = validate_eval_common(
+            args.recalibrate_data,
+            args.recalibrate_batches,
+            args.seed,
+            args.batch,
+            args.imgsz,
+            args.device.as_deref(),
+        )?;
+        let resolved = resolve_inputs(&args.inputs)?;
         let cfg = GreedyConfig {
             output: &args.output,
             use_ema,
@@ -478,33 +563,20 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
 
     let raw_weights = parse_raw_weights(args.weights, args.inputs.len())?;
 
-    if let Some(recal_data) = args.recalibrate_data {
-        // Validate recalibration CLI args upfront before resolving inputs or scanning the dataset.
-        if recal_data.as_os_str().is_empty() {
-            return Err(usage_err("--recalibrate-data path must not be empty"));
-        }
-        let recal_batches = args.recalibrate_batches.unwrap_or(DEFAULT_RECAL_BATCHES);
-        if !bounds::POSITIVE_INT.contains_u64(recal_batches as u64) {
-            return Err(usage_err("--recalibrate-batches must be at least 1"));
-        }
-        let batch = args.batch.unwrap_or(DEFAULT_SOUP_BATCH);
-        if !bounds::POSITIVE_INT.contains_u64(u64::from(batch)) {
-            return Err(usage_err("--batch must be at least 1"));
-        }
-        if let Some(sz) = args.imgsz {
-            check_recal_imgsz(sz, "--imgsz")?;
-        }
-        let device_spec = args.device.as_deref().unwrap_or("auto");
-        validate_device_syntax(device_spec)?;
-
-        for input in &args.inputs {
-            resolved.push(super::resolve(input)?);
-        }
+    if args.recalibrate_data.is_some() {
+        let (recal_cfg, batch, device_spec) = validate_eval_common(
+            args.recalibrate_data,
+            args.recalibrate_batches,
+            args.seed,
+            args.batch,
+            args.imgsz,
+            args.device.as_deref(),
+        )?;
+        let rc = recal_cfg.expect("recalibrate_data present");
+        let resolved = resolve_inputs(&args.inputs)?;
         precheck_detectors(&resolved, true, "--recalibrate-data")?;
 
-        crate::engine::init_device(device_spec);
-        let device = resolve_device(device_spec).map_err(|e| engine_error("weights soup", e))?;
-        can_place(device).map_err(|e| engine_error("weights soup", e))?;
+        let device = resolve_soup_device(device_spec)?;
 
         let weighted_inputs: Vec<(PathBuf, f32)> = resolved.iter().cloned().zip(raw_weights).collect();
         let (summary, recal, elapsed) = run_with_recalibration(
@@ -512,23 +584,20 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
             &args.output,
             use_ema,
             args.fuse_bn,
-            &recal_data,
+            &rc.data,
             args.format.unwrap_or(FormatArg::Auto),
-            recal_batches,
+            rc.batches,
             batch,
             args.imgsz,
             device,
             args.workers,
-            args.seed.unwrap_or(DEFAULT_RECAL_SEED),
+            rc.seed,
         )?;
         emit_done(&resolved, &summary, use_ema, elapsed, Some(&recal), None, out);
         return Ok(());
     }
 
-    for input in &args.inputs {
-        resolved.push(super::resolve(input)?);
-    }
-
+    let resolved = resolve_inputs(&args.inputs)?;
     let weighted_inputs: Vec<(PathBuf, f32)> = resolved.iter().cloned().zip(raw_weights).collect();
     let opts = SoupOptions { use_ema, fuse_bn: args.fuse_bn };
 
@@ -599,17 +668,21 @@ fn emit_done(
             r.device,
         )
     });
+    let detail = format!(
+        "{} ({}, {}, {} tensors, {:.1} MB in {:.2}s)",
+        json::path(&summary.output),
+        summary.arch,
+        if summary.fused { "fused" } else { "unfused" },
+        summary.tensors_written,
+        summary.bytes as f64 / 1e6,
+        elapsed,
+    );
+    let recal_str = recal_line.as_deref().unwrap_or("");
     if let Some(g) = greedy {
         out.human(format!(
-            "Greedy-souped {}/{} models → {} ({}, {}, {} tensors, {:.1} MB in {:.2}s)\n  selected: {}\n  greedy: mAP50-95 {:.4} → {:.4} ({:+.4}, min_delta={:.4}) across {} candidates on {} val {} at {}px ({} on {}){}",
+            "Greedy-souped {}/{} models → {detail}\n  selected: {}\n  greedy: mAP50-95 {:.4} → {:.4} ({:+.4}, min_delta={:.4}) across {} candidates on {} val {} at {}px ({} on {}){recal_str}",
             included.len(),
             g.candidates.len(),
-            json::path(&summary.output),
-            summary.arch,
-            if summary.fused { "fused" } else { "unfused" },
-            summary.tensors_written,
-            summary.bytes as f64 / 1e6,
-            elapsed,
             parts.join(" + "),
             g.best_single_map50_95,
             g.final_map50_95,
@@ -621,20 +694,12 @@ fn emit_done(
             g.imgsz,
             g.eval_dtype,
             g.device,
-            recal_line.as_deref().unwrap_or(""),
         ));
     } else {
         out.human(format!(
-            "Souped {} models → {} ({}, {}, {} tensors, {:.1} MB in {:.2}s)\n  inputs: {}{}",
+            "Souped {} models → {detail}\n  inputs: {}{recal_str}",
             included.len(),
-            json::path(&summary.output),
-            summary.arch,
-            if summary.fused { "fused" } else { "unfused" },
-            summary.tensors_written,
-            summary.bytes as f64 / 1e6,
-            elapsed,
-            parts.join(" + "),
-            recal_line.as_deref().unwrap_or(""),
+            parts.join(" + ")
         ));
     }
 }
@@ -675,120 +740,63 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recalibration_validates_flags_upfront_before_opening_models_or_data() {
-        for (mut args, want_exit, want_code, needle) in [
-            (
-                WeightsSoupArgs { recalibrate_data: Some(PathBuf::new()), ..base_recal_args() },
-                ExitCode::Usage,
-                "usage",
-                "--recalibrate-data",
-            ),
-            (
-                WeightsSoupArgs { recalibrate_batches: Some(0), ..base_recal_args() },
-                ExitCode::Usage,
-                "usage",
-                "--recalibrate-batches",
-            ),
-            (WeightsSoupArgs { batch: Some(0), ..base_recal_args() }, ExitCode::Usage, "usage", "--batch"),
-            (WeightsSoupArgs { imgsz: Some(32), ..base_recal_args() }, ExitCode::Usage, "usage", "--imgsz"),
-            (WeightsSoupArgs { imgsz: Some(33), ..base_recal_args() }, ExitCode::Usage, "usage", "--imgsz"),
-            (WeightsSoupArgs { imgsz: Some(0), ..base_recal_args() }, ExitCode::Usage, "usage", "--imgsz"),
-            (WeightsSoupArgs { imgsz: Some(8224), ..base_recal_args() }, ExitCode::Usage, "usage", "--imgsz"),
-            (
-                WeightsSoupArgs { device: Some("bogus".into()), ..base_recal_args() },
-                ExitCode::Usage,
-                "invalid_config",
-                "device",
-            ),
-        ] {
+    type SoupMutCase = (&'static str, &'static str, fn(&mut WeightsSoupArgs));
+
+    #[track_caller]
+    fn check_upfront(base: fn() -> WeightsSoupArgs, cases: &[SoupMutCase]) {
+        for &(want_code, needle, edit) in cases {
+            let mut args = base();
+            edit(&mut args);
             args.inputs = vec![PathBuf::from("nonexistent_a.folo"), PathBuf::from("nonexistent_b.folo")];
             let err = soup(args, Out { json: true }).unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (want_exit, want_code), "{err:?}");
+            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, want_code), "{err:?}");
             assert!(err.message.contains(needle), "expected `{needle}` in `{}`", err.message);
         }
     }
 
     #[test]
+    fn recalibration_validates_flags_upfront_before_opening_models_or_data() {
+        check_upfront(
+            base_recal_args,
+            &[
+                ("usage", "--recalibrate-data", |a| a.recalibrate_data = Some(PathBuf::new())),
+                ("usage", "--recalibrate-batches", |a| a.recalibrate_batches = Some(0)),
+                ("usage", "--batch", |a| a.batch = Some(0)),
+                ("usage", "--imgsz", |a| a.imgsz = Some(32)),
+                ("usage", "--imgsz", |a| a.imgsz = Some(33)),
+                ("usage", "--imgsz", |a| a.imgsz = Some(0)),
+                ("usage", "--imgsz", |a| a.imgsz = Some(8224)),
+                ("invalid_config", "device", |a| a.device = Some("bogus".into())),
+            ],
+        );
+    }
+
+    #[test]
     fn greedy_validates_flags_upfront_before_opening_models_or_data() {
-        for (mut args, want_exit, want_code, needle) in [
-            (
-                WeightsSoupArgs { greedy_data: Some(PathBuf::new()), ..base_greedy_args() },
-                ExitCode::Usage,
-                "usage",
-                "--greedy-data",
-            ),
-            (
-                WeightsSoupArgs { weights: Some(vec![0.5, 0.5]), ..base_greedy_args() },
-                ExitCode::Usage,
-                "usage",
-                "--weights",
-            ),
-            (
-                WeightsSoupArgs { greedy_min_delta: Some(-0.01), ..base_greedy_args() },
-                ExitCode::Usage,
-                "usage",
-                "--greedy-min-delta",
-            ),
-            (
-                WeightsSoupArgs { greedy_min_delta: Some(1.01), ..base_greedy_args() },
-                ExitCode::Usage,
-                "usage",
-                "--greedy-min-delta",
-            ),
-            (
-                WeightsSoupArgs { greedy_min_delta: Some(f64::NAN), ..base_greedy_args() },
-                ExitCode::Usage,
-                "usage",
-                "--greedy-min-delta",
-            ),
-            (
-                WeightsSoupArgs { greedy_min_delta: Some(f64::INFINITY), ..base_greedy_args() },
-                ExitCode::Usage,
-                "usage",
-                "--greedy-min-delta",
-            ),
-            (WeightsSoupArgs { batch: Some(0), ..base_greedy_args() }, ExitCode::Usage, "usage", "--batch"),
-            (WeightsSoupArgs { imgsz: Some(0), ..base_greedy_args() }, ExitCode::Usage, "usage", "--imgsz"),
-            (WeightsSoupArgs { imgsz: Some(33), ..base_greedy_args() }, ExitCode::Usage, "usage", "--imgsz"),
-            (
-                WeightsSoupArgs { imgsz: Some(8224), ..base_greedy_args() },
-                ExitCode::Usage,
-                "usage",
-                "--imgsz",
-            ),
-            (
-                WeightsSoupArgs {
-                    recalibrate_data: Some(PathBuf::from("recal_ds")),
-                    imgsz: Some(32),
-                    ..base_greedy_args()
-                },
-                ExitCode::Usage,
-                "usage",
-                "--imgsz",
-            ),
-            (
-                WeightsSoupArgs {
-                    recalibrate_data: Some(PathBuf::from("recal_ds")),
-                    recalibrate_batches: Some(0),
-                    ..base_greedy_args()
-                },
-                ExitCode::Usage,
-                "usage",
-                "--recalibrate-batches",
-            ),
-            (
-                WeightsSoupArgs { device: Some("bogus".into()), ..base_greedy_args() },
-                ExitCode::Usage,
-                "invalid_config",
-                "device",
-            ),
-        ] {
-            args.inputs = vec![PathBuf::from("nonexistent_a.folo"), PathBuf::from("nonexistent_b.folo")];
-            let err = soup(args, Out { json: true }).unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (want_exit, want_code), "{err:?}");
-            assert!(err.message.contains(needle), "expected `{needle}` in `{}`", err.message);
-        }
+        check_upfront(
+            base_greedy_args,
+            &[
+                ("usage", "--greedy-data", |a| a.greedy_data = Some(PathBuf::new())),
+                ("usage", "--weights", |a| a.weights = Some(vec![0.5, 0.5])),
+                ("usage", "--greedy-min-delta", |a| a.greedy_min_delta = Some(-0.01)),
+                ("usage", "--greedy-min-delta", |a| a.greedy_min_delta = Some(1.01)),
+                ("usage", "--greedy-min-delta", |a| a.greedy_min_delta = Some(f64::NAN)),
+                ("usage", "--greedy-min-delta", |a| a.greedy_min_delta = Some(f64::INFINITY)),
+                ("usage", "--batch", |a| a.batch = Some(0)),
+                ("usage", "--imgsz", |a| a.imgsz = Some(0)),
+                ("usage", "--imgsz", |a| a.imgsz = Some(33)),
+                ("usage", "--imgsz", |a| a.imgsz = Some(8224)),
+                ("usage", "--imgsz", |a| {
+                    a.recalibrate_data = Some("recal_ds".into());
+                    a.imgsz = Some(32);
+                }),
+                ("usage", "--recalibrate-batches", |a| {
+                    a.recalibrate_data = Some("recal_ds".into());
+                    a.recalibrate_batches = Some(0);
+                }),
+                ("invalid_config", "device", |a| a.device = Some("bogus".into())),
+            ],
+        );
     }
 
     #[test]

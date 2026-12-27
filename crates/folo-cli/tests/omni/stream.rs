@@ -5,9 +5,9 @@ use serde_json::json;
 use std::path::Path;
 
 use crate::common::{
-    JsonPipe, assert_closed_reader, assert_match, cmd_err, cmd_lines, folo_cmd, omni_detect, s, varr,
+    JsonPipe, assert_closed_reader, assert_match, cmd_err, cmd_lines, folo_cmd, omni_detect, s, tiny_omni,
+    varr,
 };
-use crate::tiny_omni;
 
 fn detect(model: &Path) -> std::process::Command {
     let mut cmd = folo_cmd();

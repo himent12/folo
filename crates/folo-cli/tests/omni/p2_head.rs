@@ -4,7 +4,9 @@
 use folo_test_support::TestDir;
 use serde_json::json;
 
-use super::common::{assert_match, cmd_lines, cmd_ok, invalid_config, omni_train, s, synth_arena, synth_cli};
+use super::common::{
+    assert_match, cmd_lines, cmd_ok, invalid_config, omni_resume, omni_train, s, synth_arena, synth_cli,
+};
 
 #[test]
 fn omni_cli_p2_head_train_resume_guard_and_export_info() {
@@ -25,10 +27,7 @@ fn omni_cli_p2_head_train_resume_guard_and_export_info() {
     assert_match(&info_off, json!({"mode": "inspect", "p2_head": false}));
 
     // Resume guard: adding `--p2-head` onto a `p2_head = false` checkpoint fails with exit 2.
-    invalid_config(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_off), "--resume", s(&ckpt_off)],
-        "--p2-head --device cpu --steps 1",
-    );
+    invalid_config(&omni_resume(&ds, &run_off, &ckpt_off), "--p2-head --device cpu --steps 1");
 
     // 2. Fresh joint run with `--p2-head` emits `"p2_head": true` in train `done` and `export --info`.
     let run_on = dir.join("run_on");
@@ -46,16 +45,13 @@ fn omni_cli_p2_head_train_resume_guard_and_export_info() {
     assert_match(&info_on, json!({"mode": "inspect", "p2_head": true}));
 
     // Resuming a `p2_head = true` checkpoint succeeds both without and with `--p2-head`.
-    let res1 = cmd_ok(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_on), "--resume", s(&ckpt_on)],
-        "--device cpu --steps 1",
-    );
-    assert_match(&res1, json!({"event": "done", "p2_head": true, "steps_completed": 2}));
-    let res2 = cmd_ok(
-        &["omni", "train", "--dataset", s(&ds), "--output", s(&run_on), "--resume", s(&ckpt_on)],
-        "--p2-head --device cpu --steps 1",
-    );
-    assert_match(&res2, json!({"event": "done", "p2_head": true, "steps_completed": 3}));
+    let res_args = omni_resume(&ds, &run_on, &ckpt_on);
+    for (flags, steps) in [("--device cpu --steps 1", 2), ("--p2-head --device cpu --steps 1", 3)] {
+        assert_match(
+            &cmd_ok(&res_args, flags),
+            json!({"event": "done", "p2_head": true, "steps_completed": steps}),
+        );
+    }
 
     // 3. Vision-only mode with `--p2-head` on tiny YOLO dataset.
     let yolo_ds = dir.join("yolo_ds");

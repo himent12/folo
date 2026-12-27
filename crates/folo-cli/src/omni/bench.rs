@@ -22,52 +22,35 @@ use folo_world::SampleConfig;
 use crate::bench::rt_err;
 use crate::cli::{OmniBenchArgs, OmniBenchBaselineArg};
 use crate::output::{CliError, Out};
-use crate::output_file::OutputFile;
-use crate::world::{
-    check_non_empty_path, check_pos, check_unit_f32, device_label, ensure_parent_dir, invalid_config,
-    resolve_world_device, solver_name, validate_env_name,
+use crate::world::rollout::{
+    check_new_out_file, check_opt_paths, check_pos_all, check_pos_opt, check_unit_all, fmt_opt,
+    write_pretty_json_atomic,
 };
+use crate::world::{device_label, invalid_config, resolve_world_device, solver_name, validate_env_name};
 
 use super::bench_entry::FoloOmniBenchEntry;
-use super::{LoadedOmniModel, check_omni_action_space_compat, load_omni_model, model_size_u32, omni_error};
+use super::{
+    check_omni_action_space_compat, entry_name_for, load_omni_model, model_size_u32, omni_error,
+    with_omni_model,
+};
 
 pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
-    if let Some(ref vae) = args.vae {
-        check_non_empty_path("--vae", vae)?;
+    check_opt_paths(&[("--vae", args.vae.as_deref()), ("--detector", args.detector.as_deref())])?;
+    check_pos_all(&[("--episodes", args.episodes), ("--horizon", args.horizon)])?;
+    check_pos_opt(&[("--denoise-steps", args.denoise_steps)])?;
+    check_unit_all(&[("--conf", args.conf), ("--iou", args.iou)])?;
+    if args.detector.is_some() && args.baseline != OmniBenchBaselineArg::Tracker {
+        return Err(invalid_config("--detector can only be used with `--baseline tracker`"));
     }
-    check_pos("--episodes", args.episodes as u64)?;
-    check_pos("--horizon", args.horizon as u64)?;
-    if let Some(steps) = args.denoise_steps {
-        check_pos("--denoise-steps", steps as u64)?;
-    }
-    check_unit_f32("--conf", args.conf)?;
-    check_unit_f32("--iou", args.iou)?;
-    if let Some(ref det_path) = args.detector {
-        check_non_empty_path("--detector", det_path)?;
-        if args.baseline != OmniBenchBaselineArg::Tracker {
-            return Err(invalid_config("--detector can only be used with `--baseline tracker`"));
-        }
-    }
-    if let Some(ref out_path) = args.out {
-        check_non_empty_path("--out", out_path)?;
-        if std::fs::symlink_metadata(out_path).is_ok() {
-            return Err(rt_err("output_exists", format!("{} already exists", json::path(out_path)))
-                .hint("pick a new --out JSON path, or delete the existing file first"));
-        }
-    }
+    check_new_out_file(args.out.as_deref(), "pick a new --out JSON path, or delete the existing file first")?;
 
     let stress_conditions = parse_stress_specs(&args.stress)?;
     let explicit_env = args.env.as_deref().map(validate_env_name).transpose()?;
     let device = resolve_world_device("omni bench", &args.device)?;
     let (loaded, meta) = load_omni_model(&args.model, args.vae.as_deref(), device, "omni bench")?;
-    match loaded {
-        LoadedOmniModel::Pixel(model) => {
-            bench_with_model(model, meta, args, stress_conditions, explicit_env, device, out)
-        }
-        LoadedOmniModel::Latent(model) => {
-            bench_with_model(model, meta, args, stress_conditions, explicit_env, device, out)
-        }
-    }
+    with_omni_model!(loaded, |model| {
+        bench_with_model(model, meta, args, stress_conditions, explicit_env, device, out)
+    })
 }
 
 fn bench_with_model<M: OmniModel + 'static>(
@@ -79,23 +62,14 @@ fn bench_with_model<M: OmniModel + 'static>(
     device: Device,
     out: Out,
 ) -> Result<(), CliError> {
-    let (env_name, action_space, class_remap) = match explicit_env {
-        Some(env_id) => {
-            let (space, remap) = verify_env_compat(&env_id, &meta)?;
-            (env_id, space, remap)
-        }
-        None => infer_compatible_env(&meta)?,
-    };
+    let (env_name, action_space, class_remap) = resolve_bench_env(explicit_env, &meta)?;
     let continuous = meta.model.action.is_continuous();
 
     let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
     let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
     let sample_cfg = SampleConfig::new(solver, denoise_steps);
     let nms = NmsConfig { conf: args.conf, iou: args.iou, ..NmsConfig::default() };
-    let entry_name = args
-        .model
-        .file_stem()
-        .map_or_else(|| meta.model.scale.as_str().to_string(), |s| s.to_string_lossy().into_owned());
+    let entry_name = entry_name_for(&args.model, &meta);
 
     let mut entry = FoloOmniBenchEntry::new(
         entry_name,
@@ -126,15 +100,7 @@ fn bench_with_model<M: OmniModel + 'static>(
     };
 
     let t0 = Instant::now();
-    if args.baseline == OmniBenchBaselineArg::None {
-        let report = evaluate_omni_entry(&bench_cfg, &mut entry).map_err(map_bench_err)?;
-        let secs = t0.elapsed().as_secs_f64();
-
-        if let Some(ref out_path) = args.out {
-            write_json_file(out_path, &report)?;
-        }
-
-        out.record(&report);
+    let emit_eval = |report: &folo_api::OmniEvalReport, secs: f64| {
         print_single_report(
             out,
             &meta,
@@ -143,9 +109,18 @@ fn bench_with_model<M: OmniModel + 'static>(
             solver,
             denoise_steps,
             secs,
-            &report,
+            report,
             args.out.as_deref(),
         );
+    };
+    if args.baseline == OmniBenchBaselineArg::None {
+        let report = evaluate_omni_entry(&bench_cfg, &mut entry).map_err(map_bench_err)?;
+        let secs = t0.elapsed().as_secs_f64();
+        if let Some(ref p) = args.out {
+            write_pretty_json_atomic("omni bench", p, &report, "report JSON", false)?;
+        }
+        out.record(&report);
+        emit_eval(&report, secs);
         return Ok(());
     }
 
@@ -160,48 +135,53 @@ fn bench_with_model<M: OmniModel + 'static>(
             entry
                 .enable_tracker(OmniTrackConfig { track: tcfg.clone(), ..OmniTrackConfig::default() })
                 .map_err(|e| omni_error("omni bench", e))?;
+            macro_rules! run_tracker {
+                ($name:expr, $det:expr) => {{
+                    let mut base = DetectorTrackerOmniEntry::new($name, $det)
+                        .with_track_config(tcfg)
+                        .map_err(map_bench_err)?;
+                    evaluate_tracker_comparison(&mut entry, &mut base, &bench_cfg).map_err(map_bench_err)?
+                }};
+            }
             if let Some(ref det_path) = args.detector {
                 let (det_name, det) =
                     load_external_detector(det_path, &env_name, device, args.conf, args.iou)?;
-                let mut base = DetectorTrackerOmniEntry::new(det_name, det)
-                    .with_track_config(tcfg)
-                    .map_err(map_bench_err)?;
-                evaluate_tracker_comparison(&mut entry, &mut base, &bench_cfg).map_err(map_bench_err)?
+                run_tracker!(det_name, det)
             } else {
                 let det_name = format!("{}+bytetrack", entry.name());
-                let mut base = DetectorTrackerOmniEntry::new(det_name, entry.static_frame_detector())
-                    .with_track_config(tcfg)
-                    .map_err(map_bench_err)?;
-                evaluate_tracker_comparison(&mut entry, &mut base, &bench_cfg).map_err(map_bench_err)?
+                run_tracker!(det_name, entry.static_frame_detector())
             }
         }
     };
     let secs = t0.elapsed().as_secs_f64();
-
-    if let Some(ref out_path) = args.out {
-        write_json_file(out_path, &comparison)?;
+    if let Some(ref p) = args.out {
+        write_pretty_json_atomic("omni bench", p, &comparison, "report JSON", false)?;
     }
-
     out.record(&comparison);
-    print_single_report(
-        out,
-        &meta,
-        &env_name,
-        device,
-        solver,
-        denoise_steps,
-        secs,
-        &comparison.omni.report,
-        args.out.as_deref(),
-    );
+    emit_eval(&comparison.omni.report, secs);
     print_comparison_table(out, &comparison);
     Ok(())
 }
 
-fn map_bench_err(e: OmniBenchError) -> CliError {
+/// Report invalid benchmark settings separately from runtime failures.
+pub(super) fn map_bench_err(e: OmniBenchError) -> CliError {
     match e {
         OmniBenchError::Config(m) => invalid_config(m),
         other => rt_err("internal", other.to_string()),
+    }
+}
+
+/// Resolve an explicit or inferred environment, its action space and the class mapping.
+pub(super) fn resolve_bench_env(
+    explicit_env: Option<String>,
+    meta: &OmniWeightsMeta,
+) -> Result<(String, folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
+    match explicit_env {
+        Some(env_id) => {
+            let (space, remap) = verify_env_compat(&env_id, meta)?;
+            Ok((env_id, space, remap))
+        }
+        None => infer_compatible_env(meta),
     }
 }
 
@@ -226,7 +206,8 @@ fn load_external_detector(
     let file = ModelFile::open(&resolved).map_err(|e| crate::infer::weights_error("omni bench", path, e))?;
     let det_model = Detector::from_file_for_inference(&file, device, DType::F32)
         .map_err(|e| crate::engine::engine_error("omni bench", e.into()))?;
-    let remap = build_detector_class_remap(env_name, det_model.classes(), det_model.num_classes())?;
+    let remap =
+        build_env_class_remap(ClassSource::Detector, env_name, det_model.classes(), det_model.num_classes())?;
     let pcfg = PredictConfig { imgsz: det_model.imgsz(), conf, iou, ..PredictConfig::default() };
     let predictor = Predictor::from_detector(det_model, pcfg)
         .map_err(|e| crate::engine::engine_error("omni bench", e))?;
@@ -238,7 +219,13 @@ fn load_external_detector(
     Ok((format!("{stem}+bytetrack"), adapter))
 }
 
-fn build_detector_class_remap(
+enum ClassSource {
+    Detector,
+    Checkpoint,
+}
+
+fn build_env_class_remap(
+    source: ClassSource,
     env_name: &str,
     classes: &[String],
     num_classes: usize,
@@ -246,34 +233,52 @@ fn build_detector_class_remap(
     let env_classes = env_entity_classes(env_name).ok_or_else(|| {
         invalid_config(format!("environment `{env_name}` has no registered entity classes"))
     })?;
-    if num_classes != env_classes.len() {
-        return Err(invalid_config(format!(
-            "--detector has num_classes={num_classes}, but environment `{env_name}` has {} ({env_classes:?})",
-            env_classes.len()
-        )));
+    let count = env_classes.len();
+    if num_classes != count {
+        return Err(invalid_config(match source {
+            ClassSource::Detector => format!(
+                "--detector has num_classes={num_classes}, but environment `{env_name}` has {count} ({env_classes:?})"
+            ),
+            ClassSource::Checkpoint => format!(
+                "environment `{env_name}` has {count} entity classes ({env_classes:?}), but model has num_classes={num_classes}"
+            ),
+        }));
     }
     if classes.is_empty() || classes.iter().map(String::as_str).eq(env_classes.iter().copied()) {
         return Ok(None);
     }
-    if classes.len() != env_classes.len() {
-        return Err(invalid_config(format!(
-            "--detector has {} classes ({classes:?}), but environment `{env_name}` has {} ({env_classes:?})",
-            classes.len(),
-            env_classes.len()
-        )));
+    if classes.len() != count {
+        return Err(invalid_config(match source {
+            ClassSource::Detector => format!(
+                "--detector has {} classes ({classes:?}), but environment `{env_name}` has {count} ({env_classes:?})",
+                classes.len()
+            ),
+            ClassSource::Checkpoint => format!(
+                "checkpoint class_names ({classes:?}) length does not match environment `{env_name}` classes ({env_classes:?})"
+            ),
+        }));
     }
+    let label = match source {
+        ClassSource::Detector => "--detector classes",
+        ClassSource::Checkpoint => "checkpoint class_names",
+    };
     let mut remap = Vec::with_capacity(env_classes.len());
     let mut used = vec![false; env_classes.len()];
     for name in classes {
         let Some(pos) = env_classes.iter().position(|&c| c == name.as_str()) else {
             return Err(invalid_config(format!(
-                "--detector classes ({classes:?}) do not match environment `{env_name}` classes ({env_classes:?})"
+                "{label} ({classes:?}) do not match environment `{env_name}` classes ({env_classes:?})"
             )));
         };
         if used[pos] {
-            return Err(invalid_config(format!(
-                "--detector classes ({classes:?}) contain duplicate `{name}`"
-            )));
+            return Err(invalid_config(match source {
+                ClassSource::Detector => {
+                    format!("--detector classes ({classes:?}) contain duplicate `{name}`")
+                }
+                ClassSource::Checkpoint => format!(
+                    "checkpoint class_names ({classes:?}) contain duplicate class `{name}` for environment `{env_name}` ({env_classes:?})"
+                ),
+            }));
         }
         used[pos] = true;
         remap.push(pos as u32);
@@ -311,19 +316,19 @@ fn print_single_report(
         report.detection.f1,
         report.detection.num_frames,
     ));
-    for st in &report.stress_detection {
-        let delta = st.recovery_delta_map50.map_or_else(|| "n/a".into(), |d| format!("{d:+.3}"));
-        out.human(format!(
-            "  axis 2 stress    {}:{}  temporal mAP50 {:.3}  delta {delta}  R {:.3}",
-            st.condition, st.severity, st.temporal_map50, st.recall
-        ));
-    }
-    for st in &report.passive_stress_detection {
-        let delta = st.recovery_delta_map50.map_or_else(|| "n/a".into(), |d| format!("{d:+.3}"));
-        out.human(format!(
-            "  axis 2b passive  {}:{}  temporal mAP50 {:.3}  delta {delta}  R {:.3}",
-            st.condition, st.severity, st.temporal_map50, st.recall
-        ));
+    for (tag, rows) in
+        [("axis 2 stress  ", &report.stress_detection), ("axis 2b passive", &report.passive_stress_detection)]
+    {
+        for st in rows {
+            out.human(format!(
+                "  {tag}  {}:{}  temporal mAP50 {:.3}  delta {}  R {:.3}",
+                st.condition,
+                st.severity,
+                st.temporal_map50,
+                fmt_opt(st.recovery_delta_map50, |d| format!("{d:+.3}")),
+                st.recall,
+            ));
+        }
     }
     for fc in &report.forecast {
         out.human(format!(
@@ -346,27 +351,27 @@ fn print_single_report(
             ));
         }
         if let Some(ref aw) = report.autonomous_world {
-            let psnr1 = aw.psnr_1.map_or_else(|| "n/a".into(), |v| format!("{v:.2} dB"));
-            let cl_delta = aw.copy_last_delta_psnr.map_or_else(|| "n/a".into(), |v| format!("{v:+.2} dB"));
-            let gap_h1 = aw.oracle_gap_map50_h1.map_or_else(|| "n/a".into(), |v| format!("{v:+.3}"));
-            let gap_mean = aw.oracle_gap_map50_mean.map_or_else(|| "n/a".into(), |v| format!("{v:+.3}"));
             let act_str = match (aw.action_forecast_accuracy, aw.action_forecast_mae) {
                 (Some(acc), _) => format!("  ActAcc {acc:.3}"),
                 (None, Some(mae)) => format!("  ActMAE {mae:.3}"),
                 (None, None) => String::new(),
             };
             out.human(format!(
-                "  axis 3b world    PSNR1 {psnr1}  dCopyLast {cl_delta}  SSIM1 {:.3}  OracleGap(h1 {gap_h1}, mean {gap_mean}){act_str}",
-                aw.ssim_1
+                "  axis 3b world    PSNR1 {}  dCopyLast {}  SSIM1 {:.3}  OracleGap(h1 {}, mean {}){act_str}",
+                fmt_opt(aw.psnr_1, |v| format!("{v:.2} dB")),
+                fmt_opt(aw.copy_last_delta_psnr, |v| format!("{v:+.2} dB")),
+                aw.ssim_1,
+                fmt_opt(aw.oracle_gap_map50_h1, |v| format!("{v:+.3}")),
+                fmt_opt(aw.oracle_gap_map50_mean, |v| format!("{v:+.3}")),
             ));
         }
     }
-    let psnr1 = report.world.psnr_1.map_or_else(|| "n/a".into(), |v| format!("{v:.2} dB"));
-    let acs = report.world.acs_accuracy.map_or_else(|| "n/a".into(), |v| format!("{v:.3}"));
-    let obj_acs = report.world.object_acs_accuracy.map_or_else(|| "n/a".into(), |v| format!("{v:.3}"));
     out.human(format!(
-        "  axis 4 world     PSNR1 {psnr1}  SSIM1 {:.3}  ACS {acs}  ObjACS {obj_acs}",
-        report.world.ssim_1
+        "  axis 4 world     PSNR1 {}  SSIM1 {:.3}  ACS {}  ObjACS {}",
+        fmt_opt(report.world.psnr_1, |v| format!("{v:.2} dB")),
+        report.world.ssim_1,
+        fmt_opt(report.world.acs_accuracy, |v| format!("{v:.3}")),
+        fmt_opt(report.world.object_acs_accuracy, |v| format!("{v:.3}")),
     ));
     out.human(format!(
         "  axis 5 speed     detect {:.2} ms  rollout {:.2} ms ({:.1} FPS)",
@@ -382,158 +387,106 @@ fn print_single_report(
 }
 
 fn print_comparison_table(out: Out, cmp: &TrackerComparisonReport) {
+    let (o, b, d) = (&cmp.omni, &cmp.baseline, &cmp.delta);
     let opt = |v: Option<f64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:6.3}"));
     let opt_d = |v: Option<f64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:+6.3}"));
-    out.human(format!("  head-to-head     {} vs {}", cmp.omni.entry_name, cmp.baseline.entry_name));
+    let opt_u = |v: Option<u64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:8}"));
+    let opt_i = |v: Option<i64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:+8}"));
+    out.human(format!("  head-to-head     {} vs {}", o.entry_name, b.entry_name));
     out.human(format!("  {:<24} {:>8} {:>8} {:>8}", "metric", "omni", "baseline", "delta"));
-    out.human(format!(
-        "  {:<24} {:>8.3} {:>8.3} {:>+8.3}",
-        "clean mAP50", cmp.omni.clean_map50, cmp.baseline.clean_map50, cmp.delta.clean_map50
-    ));
-    out.human(format!(
-        "  {:<24} {:>8.3} {:>8.3} {:>+8.3}",
-        "alt occlusion mAP50",
-        cmp.omni.alternating_occlusion_map50,
-        cmp.baseline.alternating_occlusion_map50,
-        cmp.delta.alternating_occlusion_map50
-    ));
-    out.human(format!(
-        "  {:<24} {:>8.3} {:>8.3} {:>+8.3}",
-        "sust occlusion mAP50",
-        cmp.omni.sustained_occlusion_map50,
-        cmp.baseline.sustained_occlusion_map50,
-        cmp.delta.sustained_occlusion_map50
-    ));
-    out.human(format!(
-        "  {:<24} {:>8.3} {:>8.3} {:>+8.3}",
-        "forecast linear mAP50",
-        cmp.omni.forecast_split.linear_map50,
-        cmp.baseline.forecast_split.linear_map50,
-        cmp.delta.linear_forecast_map50
-    ));
-    out.human(format!(
-        "  {:<24} {:>8.3} {:>8.3} {:>+8.3}",
-        "forecast nonlin mAP50",
-        cmp.omni.forecast_split.nonlinear_map50,
-        cmp.baseline.forecast_split.nonlinear_map50,
-        cmp.delta.nonlinear_forecast_map50
-    ));
-    out.human(format!(
-        "  {:<24} {:>8} {:>8} {:>8}",
-        "object ACS",
-        opt(cmp.omni.object_acs_accuracy),
-        opt(cmp.baseline.object_acs_accuracy),
-        opt_d(cmp.delta.object_acs_accuracy)
-    ));
-    let opt_u64 = |v: Option<u64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:8}"));
-    let opt_i64 = |v: Option<i64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:+8}"));
-    out.human(format!(
-        "  {:<24} {:>8} {:>8} {:>8}",
-        "track IDF1",
-        opt(cmp.omni.tracking_identity.as_ref().map(|t| t.idf1)),
-        opt(cmp.baseline.tracking_identity.as_ref().map(|t| t.idf1)),
-        opt_d(cmp.delta.idf1)
-    ));
-    out.human(format!(
-        "  {:<24} {:>8} {:>8} {:>8}",
-        "track ID switches",
-        opt_u64(cmp.omni.tracking_identity.as_ref().map(|t| t.id_switches)),
-        opt_u64(cmp.baseline.tracking_identity.as_ref().map(|t| t.id_switches)),
-        opt_i64(cmp.delta.id_switches)
-    ));
-    out.human(format!(
-        "  {:<24} {:>8} {:>8} {:>8}",
-        "post-occ re-ID",
-        opt(cmp.omni.tracking_identity.as_ref().and_then(|t| t.post_occlusion_reid)),
-        opt(cmp.baseline.tracking_identity.as_ref().and_then(|t| t.post_occlusion_reid)),
-        opt_d(cmp.delta.post_occlusion_reid)
-    ));
+    for (label, ov, bv, dv) in [
+        ("clean mAP50", o.clean_map50, b.clean_map50, d.clean_map50),
+        (
+            "alt occlusion mAP50",
+            o.alternating_occlusion_map50,
+            b.alternating_occlusion_map50,
+            d.alternating_occlusion_map50,
+        ),
+        (
+            "sust occlusion mAP50",
+            o.sustained_occlusion_map50,
+            b.sustained_occlusion_map50,
+            d.sustained_occlusion_map50,
+        ),
+        (
+            "forecast linear mAP50",
+            o.forecast_split.linear_map50,
+            b.forecast_split.linear_map50,
+            d.linear_forecast_map50,
+        ),
+        (
+            "forecast nonlin mAP50",
+            o.forecast_split.nonlinear_map50,
+            b.forecast_split.nonlinear_map50,
+            d.nonlinear_forecast_map50,
+        ),
+    ] {
+        out.human(format!("  {label:<24} {ov:>8.3} {bv:>8.3} {dv:>+8.3}"));
+    }
+    let (ot, bt) = (o.tracking_identity.as_ref(), b.tracking_identity.as_ref());
+    for (label, ov, bv, dv) in [
+        ("object ACS", opt(o.object_acs_accuracy), opt(b.object_acs_accuracy), opt_d(d.object_acs_accuracy)),
+        ("track IDF1", opt(ot.map(|t| t.idf1)), opt(bt.map(|t| t.idf1)), opt_d(d.idf1)),
+        (
+            "track ID switches",
+            opt_u(ot.map(|t| t.id_switches)),
+            opt_u(bt.map(|t| t.id_switches)),
+            opt_i(d.id_switches),
+        ),
+        (
+            "post-occ re-ID",
+            opt(ot.and_then(|t| t.post_occlusion_reid)),
+            opt(bt.and_then(|t| t.post_occlusion_reid)),
+            opt_d(d.post_occlusion_reid),
+        ),
+    ] {
+        out.human(format!("  {label:<24} {ov:>8} {bv:>8} {dv:>8}"));
+    }
 }
 
-pub(super) fn verify_env_compat(
-    env_name: &str,
-    meta: &OmniWeightsMeta,
-) -> Result<(folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
-    let want_continuous = meta.model.action.is_continuous();
-    let env_cfg = EnvConfig {
+fn probe_env_cfg(want_continuous: bool) -> EnvConfig {
+    EnvConfig {
         resolution: [64, 64],
         max_steps: 32,
         continuous: want_continuous.then_some(true),
         ..EnvConfig::default()
-    };
-    let env = create_env(env_name, env_cfg).map_err(|e| invalid_config(e.to_string()))?;
-    let space = env.action_space();
-    check_omni_action_space_compat(meta, &space, &format!("environment `{env_name}`"))?;
-    let remap = build_class_remap(env_name, &meta.model)?;
-    Ok((space, remap))
+    }
 }
 
-fn build_class_remap(
+/// Check the checkpoint against an environment and return its action space and class remapping.
+pub(super) fn verify_env_compat(
     env_name: &str,
-    mcfg: &folo_omni::OmniModelConfig,
-) -> Result<Option<Vec<u32>>, CliError> {
-    let env_classes = env_entity_classes(env_name).ok_or_else(|| {
-        invalid_config(format!("environment `{env_name}` has no registered entity classes"))
-    })?;
-    if env_classes.len() != mcfg.num_classes {
-        return Err(invalid_config(format!(
-            "environment `{env_name}` has {} entity classes ({env_classes:?}), but model has num_classes={}",
-            env_classes.len(),
-            mcfg.num_classes
-        )));
-    }
-    if mcfg.class_names.is_empty() {
-        return Ok(None);
-    }
-    if mcfg.class_names.len() != env_classes.len() {
-        return Err(invalid_config(format!(
-            "checkpoint class_names ({:?}) length does not match environment `{env_name}` classes ({env_classes:?})",
-            mcfg.class_names
-        )));
-    }
-    if mcfg.class_names.iter().map(String::as_str).eq(env_classes.iter().copied()) {
-        return Ok(None);
-    }
-    let mut remap = Vec::with_capacity(env_classes.len());
-    let mut used = vec![false; env_classes.len()];
-    for ckpt_name in &mcfg.class_names {
-        let Some(pos) = env_classes.iter().position(|&c| c == ckpt_name.as_str()) else {
-            return Err(invalid_config(format!(
-                "checkpoint class_names ({:?}) do not match environment `{env_name}` classes ({env_classes:?})",
-                mcfg.class_names
-            )));
-        };
-        if used[pos] {
-            return Err(invalid_config(format!(
-                "checkpoint class_names ({:?}) contain duplicate class `{ckpt_name}` for environment `{env_name}` ({env_classes:?})",
-                mcfg.class_names
-            )));
-        }
-        used[pos] = true;
-        remap.push(pos as u32);
-    }
-    Ok(Some(remap))
+    meta: &OmniWeightsMeta,
+) -> Result<(folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
+    let env = create_env(env_name, probe_env_cfg(meta.model.action.is_continuous()))
+        .map_err(|e| invalid_config(e.to_string()))?;
+    let space = env.action_space();
+    check_omni_action_space_compat(meta, &space, &format!("environment `{env_name}`"))?;
+    let remap = build_env_class_remap(
+        ClassSource::Checkpoint,
+        env_name,
+        &meta.model.class_names,
+        meta.model.num_classes,
+    )?;
+    Ok((space, remap))
 }
 
 pub(super) fn infer_compatible_env(
     meta: &OmniWeightsMeta,
 ) -> Result<(String, folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
-    let want_continuous = meta.model.action.is_continuous();
+    let env_cfg = probe_env_cfg(meta.model.action.is_continuous());
     let has_names = !meta.model.class_names.is_empty();
-    let mut exact_match = None;
-    let mut perm_match = None;
-    let mut count_only_match = None;
+    let (mut exact_match, mut perm_match, mut count_only_match) = (None, None, None);
     for &env_name in &ALL_ENV_NAMES {
-        let env_cfg = EnvConfig {
-            resolution: [64, 64],
-            max_steps: 32,
-            continuous: want_continuous.then_some(true),
-            ..EnvConfig::default()
-        };
-        if let Ok(env) = create_env(env_name, env_cfg) {
+        if let Ok(env) = create_env(env_name, env_cfg.clone()) {
             let space = env.action_space();
             if check_omni_action_space_compat(meta, &space, env_name).is_ok()
-                && let Ok(remap) = build_class_remap(env_name, &meta.model)
+                && let Ok(remap) = build_env_class_remap(
+                    ClassSource::Checkpoint,
+                    env_name,
+                    &meta.model.class_names,
+                    meta.model.num_classes,
+                )
             {
                 if has_names {
                     if remap.is_none() {
@@ -592,16 +545,6 @@ pub(super) fn parse_stress_specs(specs: &[String]) -> Result<Vec<(String, u8)>, 
         out.push((cond.as_str().to_string(), valid_sev));
     }
     Ok(out)
-}
-
-fn write_json_file<T: serde::Serialize>(path: &Path, report: &T) -> Result<(), CliError> {
-    ensure_parent_dir(path)?;
-    let bytes = serde_json::to_vec_pretty(report)
-        .map_err(|e| rt_err("internal", format!("failed to serialize report JSON: {e}")))?;
-    let mut output = OutputFile::new_explicit("omni bench", path.to_path_buf())?;
-    output.write_bytes(&bytes)?;
-    output.publish()?;
-    Ok(())
 }
 
 #[cfg(test)]

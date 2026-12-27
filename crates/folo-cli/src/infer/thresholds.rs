@@ -116,13 +116,14 @@ pub(super) fn check_table_output_collisions(
         return Ok(());
     };
     let tp_id = path_identity(tp);
-    if save_thresholds.is_some_and(|p| !p.as_os_str().is_empty() && path_identity(p) == tp_id) {
-        return Err(usage_err(format!("--save-thresholds must differ from {flag}"))
-            .hint("pass a separate JSON path, e.g. --save-thresholds thresholds.json"));
-    }
-    if save_json.is_some_and(|p| !p.as_os_str().is_empty() && path_identity(p) == tp_id) {
-        return Err(usage_err(format!("--save-json must differ from {flag}"))
-            .hint("pass a separate JSON path, e.g. --save-json detections.json"));
+    for (out_path, out_flag, example) in [
+        (save_thresholds, "--save-thresholds", "thresholds.json"),
+        (save_json, "--save-json", "detections.json"),
+    ] {
+        if out_path.is_some_and(|p| !p.as_os_str().is_empty() && path_identity(p) == tp_id) {
+            return Err(usage_err(format!("{out_flag} must differ from {flag}"))
+                .hint(format!("pass a separate JSON path, e.g. {out_flag} {example}")));
+        }
     }
     Ok(())
 }
@@ -269,22 +270,21 @@ pub(super) fn threshold_mismatch_note(
                      re-run `folo val --save-thresholds`",
                     saved.head, saved.fusion, saved.score, saved.head, saved.fusion, saved.score
                 ))
-            } else if saved.rank_table != cur_rank_table {
-                let saved_tbl = saved.rank_table.as_deref().unwrap_or("built-in");
-                let cur_tbl = cur_rank_table.as_deref().unwrap_or("built-in");
-                Some(format!(
-                    "thresholds were calibrated with rank_table `{saved_tbl}` (active: `{cur_tbl}`); \
-                     pass the matching `--rank-table` or re-run `folo val --save-thresholds`"
-                ))
-            } else if saved.edge_table != cur_edge_table {
-                let saved_tbl = saved.edge_table.as_deref().unwrap_or("built-in");
-                let cur_tbl = cur_edge_table.as_deref().unwrap_or("built-in");
-                Some(format!(
-                    "thresholds were calibrated with edge_table `{saved_tbl}` (active: `{cur_tbl}`); \
-                     pass the matching `--edge-table` or re-run `folo val --save-thresholds`"
-                ))
             } else {
-                None
+                [
+                    ("rank_table", "--rank-table", saved.rank_table.as_deref(), cur_rank_table.as_deref()),
+                    ("edge_table", "--edge-table", saved.edge_table.as_deref(), cur_edge_table.as_deref()),
+                ]
+                .into_iter()
+                .find_map(|(name, flag, s, c)| {
+                    (s != c).then(|| {
+                        let (st, ct) = (s.unwrap_or("built-in"), c.unwrap_or("built-in"));
+                        format!(
+                            "thresholds were calibrated with {name} `{st}` (active: `{ct}`); \
+                             pass the matching `{flag}` or re-run `folo val --save-thresholds`"
+                        )
+                    })
+                })
             }
         }
         None if resolved.score != ScoreRule::None => Some(format!(

@@ -106,9 +106,7 @@ define_args! {
         /// Fraction of episodes assigned to the `test` split [0..=1].
         #[arg(long, default_value_t = 0.0)]
         pub test_fraction: f32,
-        /// Master deterministic shuffle seed.
-        #[arg(long, default_value_t = 0)]
-        pub seed: u64,
+        @seed_u64(0, "Master deterministic shuffle seed."),
     }
 }
 
@@ -146,9 +144,7 @@ define_args! {
         /// With `--mode video` and `--episode-len`: shared boundary frames between consecutive chunks.
         #[arg(long, value_name = "N", requires = "episode_len")]
         pub chunk_overlap: Option<usize>,
-        /// Master deterministic split seed.
-        #[arg(long, default_value_t = 0)]
-        pub seed: u64,
+        @seed_u64(0, "Master deterministic split seed."),
     }
 }
 

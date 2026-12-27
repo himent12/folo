@@ -7,39 +7,26 @@ use std::time::Instant;
 
 use folo_api::{OmniRealWorldScorecard, json};
 use folo_bench::omni::{
-    CopyLastOmniEntry, DetectorKalmanTrackerEntry, OmniBenchError, OmniEntry, OmniOracleEntry,
-    OmniReadinessConfig, StatelessOracleVisionEntry, evaluate_omni_readiness,
+    CopyLastOmniEntry, DetectorKalmanTrackerEntry, OmniEntry, OmniOracleEntry, OmniReadinessConfig,
+    StatelessOracleVisionEntry, evaluate_omni_readiness,
 };
 use folo_vision::nms::NmsConfig;
 use folo_world::SampleConfig;
 
-use crate::bench::rt_err;
 use crate::cli::{OmniReadinessArgs, OmniReadinessBaselineArg};
 use crate::output::{CliError, Out};
-use crate::output_file::OutputFile;
-use crate::world::{
-    check_non_empty_path, check_pos, check_unit_f32, ensure_parent_dir, invalid_config, resolve_world_device,
-    validate_env_name,
-};
+use crate::world::rollout::{check_new_out_file, check_pos_opt, check_unit_all, write_pretty_json_atomic};
+use crate::world::{check_pos, invalid_config, resolve_world_device, validate_env_name};
 
-use super::bench::{infer_compatible_env, verify_env_compat};
+use super::bench::{map_bench_err, resolve_bench_env};
 use super::bench_entry::FoloOmniBenchEntry;
-use super::{LoadedOmniModel, load_omni_model, omni_error};
+use super::{entry_name_for, load_omni_model, omni_error, with_omni_model};
 
 pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliError> {
     check_pos("--episodes", args.episodes as u64)?;
-    if let Some(steps) = args.denoise_steps {
-        check_pos("--denoise-steps", steps as u64)?;
-    }
-    check_unit_f32("--conf", args.conf)?;
-    check_unit_f32("--iou", args.iou)?;
-    if let Some(ref out_path) = args.out {
-        check_non_empty_path("--out", out_path)?;
-        if std::fs::symlink_metadata(out_path).is_ok() {
-            return Err(rt_err("output_exists", format!("{} already exists", json::path(out_path)))
-                .hint("pick a new --out JSON path, or delete the existing file first"));
-        }
-    }
+    check_pos_opt(&[("--denoise-steps", args.denoise_steps)])?;
+    check_unit_all(&[("--conf", args.conf), ("--iou", args.iou)])?;
+    check_new_out_file(args.out.as_deref(), "pick a new --out JSON path, or delete the existing file first")?;
 
     let explicit_env = args.env.as_deref().map(validate_env_name).transpose()?;
     let device = resolve_world_device("omni readiness", &args.device)?;
@@ -66,22 +53,14 @@ pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliErro
             .as_ref()
             .ok_or_else(|| invalid_config("pass either `--baseline <name>` or `--weights <path>`"))?;
         let (loaded, meta) = load_omni_model(weights_path, None, device, "omni readiness")?;
-        let (env_name, action_space, class_remap) = match explicit_env {
-            Some(env_id) => {
-                let (space, remap) = verify_env_compat(&env_id, &meta)?;
-                (env_id, space, remap)
-            }
-            None => infer_compatible_env(&meta)?,
-        };
+        let (env_name, action_space, class_remap) = resolve_bench_env(explicit_env, &meta)?;
         let solver = args.solver.map_or(meta.default_solver, |s| s.to_solver());
         let denoise_steps = args.denoise_steps.unwrap_or(meta.default_denoise_steps);
         let sample_cfg = SampleConfig::new(solver, denoise_steps);
         let nms = NmsConfig { conf: args.conf, iou: args.iou, ..NmsConfig::default() };
-        let entry_name = weights_path
-            .file_stem()
-            .map_or_else(|| meta.model.scale.as_str().to_string(), |s| s.to_string_lossy().into_owned());
-        let mut entry: Box<dyn OmniEntry> = match loaded {
-            LoadedOmniModel::Pixel(model) => Box::new(
+        let entry_name = entry_name_for(weights_path, &meta);
+        let mut entry: Box<dyn OmniEntry> = with_omni_model!(loaded, |model| {
+            Box::new(
                 FoloOmniBenchEntry::new(
                     entry_name,
                     model,
@@ -93,21 +72,8 @@ pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliErro
                     args.seed,
                 )
                 .map_err(|e| omni_error("omni readiness", e))?,
-            ),
-            LoadedOmniModel::Latent(model) => Box::new(
-                FoloOmniBenchEntry::new(
-                    entry_name,
-                    model,
-                    sample_cfg,
-                    nms,
-                    &action_space,
-                    class_remap,
-                    false,
-                    args.seed,
-                )
-                .map_err(|e| omni_error("omni readiness", e))?,
-            ),
-        };
+            )
+        });
         let cfg = OmniReadinessConfig {
             env_name: env_name.clone(),
             context_len: meta.model.context_len,
@@ -122,28 +88,11 @@ pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliErro
     let secs = t0.elapsed().as_secs_f64();
 
     if let Some(ref out_path) = args.out {
-        write_scorecard_json(out_path, &scorecard)?;
+        write_pretty_json_atomic("omni readiness", out_path, &scorecard, "OmniRealWorldScorecard", false)?;
     }
 
     out.record(&scorecard);
     print_human_table(&out, &env_name, args.episodes, args.seed, secs, &scorecard, args.out.as_deref());
-    Ok(())
-}
-
-fn map_bench_err(e: OmniBenchError) -> CliError {
-    match e {
-        OmniBenchError::Config(m) => invalid_config(m),
-        other => rt_err("internal", other.to_string()),
-    }
-}
-
-fn write_scorecard_json(path: &Path, scorecard: &OmniRealWorldScorecard) -> Result<(), CliError> {
-    ensure_parent_dir(path)?;
-    let bytes = serde_json::to_vec_pretty(scorecard)
-        .map_err(|e| rt_err("internal", format!("failed to serialize OmniRealWorldScorecard: {e}")))?;
-    let mut output = OutputFile::new_explicit("omni readiness", path.to_path_buf())?;
-    output.write_bytes(&bytes)?;
-    output.publish()?;
     Ok(())
 }
 

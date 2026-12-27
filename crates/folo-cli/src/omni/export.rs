@@ -4,19 +4,18 @@
 use std::time::Instant;
 
 use folo_api::json;
-use folo_nn::Module;
-use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, write_export_any};
+use folo_nn::io::{FileKind, FileMetadata};
 use folo_omni::{inspect_omni_meta, load_omni_weights, omni_task_kind};
 use serde_json::json;
 
-use crate::bench::{not_found_err, rt_err, usage_err};
+use crate::bench::{rt_err, usage_err};
 use crate::cli::{OmniExportArgs, OmniExportDtypeArg};
 use crate::output::{CliError, Out};
-use crate::output_file::OutputFile;
-use crate::world::{
-    check_non_empty_path, count_model_params, describe_action_space, ensure_parent_dir, format_bytes,
-    solver_name,
+use crate::output_file::{
+    InspectSummary, action_description, export_dtype_info, open_folo_for_export, read_inspect_summary,
+    require_model_exists, write_exported_folo,
 };
+use crate::world::{check_non_empty_path, ensure_parent_dir, format_bytes, solver_name};
 
 use super::{omni_error, omni_weights_error};
 
@@ -24,10 +23,11 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
     if let Some(ref output) = args.output {
         check_non_empty_path("--output", output)?;
     }
-    if !args.model.exists() {
-        return Err(not_found_err("model_not_found", format!("{} does not exist", json::path(&args.model)))
-            .hint("pass a `.folo` omni weights or checkpoint file written by `folo omni train`"));
-    }
+    require_model_exists(
+        &args.model,
+        false,
+        "pass a `.folo` omni weights or checkpoint file written by `folo omni train`",
+    )?;
 
     if args.info || args.output.is_none() {
         return inspect_only(&args, out);
@@ -45,59 +45,38 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
         .hint("pass another --output path, or delete the existing file first"));
     }
     let t0 = Instant::now();
-    let opened = FoloFile::open(&args.model).map_err(|e| omni_weights_error(&args.model, e.into()))?;
-    if opened.task() != omni_task_kind() {
-        return Err(rt_err(
-            "invalid_weights",
-            format!("{} has folo.task = `{}`, expected `omni`", json::path(&args.model), opened.task()),
-        )
-        .hint("pass an omni `.folo` file written by `folo omni train` or `folo omni export`"));
-    }
-    let source = if opened.has_ema() { "ema" } else { "model" };
-    let (metrics, vae_extra) = opened.as_custom_metadata().map_or((None, Vec::new()), |cm| {
+    let (source, opened_cm) = open_folo_for_export(
+        &args.model,
+        omni_task_kind(),
+        "omni",
+        "pass an omni `.folo` file written by `folo omni train` or `folo omni export`",
+        |e| omni_weights_error(&args.model, e.into()),
+    )?;
+    let (metrics, vae_extra) = opened_cm.map_or((None, Vec::new()), |cm| {
         let extra = ["folo.omni.vae_fingerprint", "folo.omni.vae_latent_scale"]
             .into_iter()
             .filter_map(|k| cm.extra.get(k).map(|v| (k.to_string(), v.clone())))
             .collect();
-        (cm.metrics.clone(), extra)
+        (cm.metrics, extra)
     });
-    drop(opened);
 
     let (model, meta) = load_omni_weights(&args.model).map_err(|e| omni_weights_error(&args.model, e))?;
-    let (dtype, format_name, dtype_str) = match args.dtype {
-        OmniExportDtypeArg::F16 => (FloatDType::F16, "folo-f16", "f16"),
-        OmniExportDtypeArg::F32 => (FloatDType::F32, "folo-f32", "f32"),
-    };
+    let (dtype, _, format_name, dtype_str) = export_dtype_info(matches!(args.dtype, OmniExportDtypeArg::F16));
     let mut cm =
         meta.to_custom_metadata(FileKind::Weights, metrics).map_err(|e| omni_error("omni export", e))?;
-    for (k, v) in vae_extra {
-        cm.extra.insert(k, v);
-    }
+    cm.extra.extend(vae_extra);
     let fm = FileMetadata::from(cm);
     let params = model.param_count();
-    let tensors: Vec<_> = model.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
 
     ensure_parent_dir(&out_path)?;
-    let mut output = OutputFile::new("omni export", &args.model, Some(out_path), "", "folo")?;
-    output.write_with(|w| {
-        write_export_any(w, &fm, tensors, dtype, false)
-            .map_err(|e| crate::engine::engine_error("omni export", e.into()))
-    })?;
-    let published = output.publish()?;
-    let bytes = std::fs::metadata(&published).map(|m| m.len()).unwrap_or(0);
+    let (published, bytes) =
+        write_exported_folo("omni export", &args.model, Some(out_path), "", &fm, &model, dtype)?;
     let secs = t0.elapsed().as_secs_f64();
 
     out.record(&json!({
-        "mode": "export",
-        "path": json::path(&published),
-        "bytes": bytes,
-        "format": format_name,
-        "dtype": dtype_str,
-        "arch": meta.model.scale.as_str(),
-        "scale": meta.model.scale.as_str(),
-        "source": source,
-        "params": params,
-        "seconds": secs,
+        "mode": "export", "path": json::path(&published), "bytes": bytes, "format": format_name,
+        "dtype": dtype_str, "arch": meta.model.scale.as_str(), "scale": meta.model.scale.as_str(),
+        "source": source, "params": params, "seconds": secs,
     }));
     out.human(format!(
         "exported {source} omni weights of {} ({}, {dtype_str}) to {} ({}) in {secs:.2}s",
@@ -111,18 +90,10 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
 
 fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
     let meta = inspect_omni_meta(&args.model).map_err(|e| omni_weights_error(&args.model, e))?;
-    let file = FoloFile::open(&args.model).map_err(|e| omni_weights_error(&args.model, e.into()))?;
-    let cm = file
-        .as_custom_metadata()
-        .ok_or_else(|| rt_err("invalid_weights", "omni `.folo` file is missing custom metadata"))?;
-    let bytes = std::fs::metadata(&args.model).map(|m| m.len()).unwrap_or(0);
-    let params = count_learnable_params_from_header(&file);
-    let kind = match cm.kind {
-        FileKind::Weights => "weights",
-        FileKind::Checkpoint => "checkpoint",
-    };
-    let precision = cm.dtype.as_str().to_ascii_lowercase();
-    let has_ema = file.has_ema();
+    let InspectSummary { kind, precision, has_ema, bytes, params, cm } =
+        read_inspect_summary(&args.model, "omni", is_non_param_buffer, |e| {
+            omni_weights_error(&args.model, e.into())
+        })?;
     let summary = meta.model.to_api_summary(params);
 
     out.record(&json!({
@@ -164,11 +135,7 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
         solver_name(meta.default_solver),
         meta.default_denoise_steps,
     ));
-    let action_desc = match &meta.action_space {
-        Some(space) => describe_action_space(space),
-        None => format!("{:?}", meta.model.action),
-    };
-    out.human(format!("  actions  {action_desc}"));
+    out.human(format!("  actions  {}", action_description(meta.action_space.as_ref(), &meta.model.action)));
     let margin_desc = if meta.model.dfl_margin > 0 {
         format!("   dfl_margin {}", meta.model.dfl_margin)
     } else {
@@ -185,14 +152,6 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
         format_bytes(bytes),
     ));
     Ok(())
-}
-
-/// Count learnable parameter elements from a `.folo` header without loading tensor payloads,
-/// excluding non-learnable [`folo_nn::TensorKind::Buffer`] tensors (2-D/1-D RoPE tables,
-/// sinusoidal time-embedding frequencies, and BatchNorm running stats) so `export --info` matches
-/// `FoloOmniModel::param_count()` emitted by `export`.
-fn count_learnable_params_from_header(file: &FoloFile) -> u64 {
-    count_model_params(file, is_non_param_buffer)
 }
 
 fn is_non_param_buffer(name: &str) -> bool {
@@ -237,7 +196,7 @@ mod tests {
         let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 1, None).expect("meta");
         save_omni_weights(&path, &model, &meta, None).expect("save");
 
-        let opened = FoloFile::open(&path).expect("open");
-        assert_eq!(count_learnable_params_from_header(&opened), model.param_count());
+        let opened = folo_nn::io::FoloFile::open(&path).expect("open");
+        assert_eq!(crate::world::count_model_params(&opened, is_non_param_buffer), model.param_count());
     }
 }

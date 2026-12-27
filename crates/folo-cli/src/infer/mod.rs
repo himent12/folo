@@ -15,18 +15,19 @@ mod thresholds;
 
 pub use export::export;
 pub use predict::predict;
+pub(crate) use predict::read_rgb24_record;
 pub use profile::profile;
 
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 use folo_api::json;
 use folo_data::{Dataset, Split};
 use folo_nn::io::ModelFile;
 use folo_vision::predict::f16_unavailable;
-use folo_vision::preset::{FAST_IOU, MultiViewMode, PresetOverrides, ResolvedInference, resolve_inference};
+use folo_vision::preset::{MultiViewMode, ResolvedInference, resolve_inference};
 use folo_vision::train::{can_place, resolve_device};
 use folo_vision::val::{ValConfig, check_config_detector, val_metrics, validate_detector};
 use folo_vision::{Detector, Precision};
@@ -121,23 +122,7 @@ pub(super) fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub(super) fn write_atomic_with(dst: &Path, bytes: &[u8], next: &AtomicU64) -> std::io::Result<()> {
     let dir = dst.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dst_name = dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    let (tmp, mut f) = loop {
-        let name = format!(
-            "{}{}-{}.tmp",
-            folo_nn::io::TEMP_PREFIX,
-            std::process::id(),
-            next.fetch_add(1, Ordering::Relaxed)
-        );
-        if Some(name.to_lowercase()) == dst_name {
-            continue;
-        }
-        let candidate = dir.join(&name);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
+    let (tmp, mut f) = crate::output_file::create_temp_file_with(dir, dst_name.as_deref(), next)?;
     let res = (|| -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -260,6 +245,14 @@ pub(super) fn precision_of(model: &Detector) -> &'static str {
     }
 }
 
+/// Check the inference canvas side and name the offending flag in a usage error.
+pub(crate) fn check_infer_imgsz_usage(imgsz: u32, from: &str) -> Result<(), CliError> {
+    if bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
+        return Ok(());
+    }
+    Err(usage_err(format!("{from} {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX)))
+}
+
 pub(super) fn check_fusion_iou(v: f32) -> Result<(), CliError> {
     if bounds::UNIT_INTERVAL.contains_f64(f64::from(v)) {
         return Ok(());
@@ -376,7 +369,8 @@ fn check_imgsz(
     Ok(())
 }
 
-fn pyramid_sizes(
+/// Return the four pyramid sides after checking bounds and incompatible modes, or None if omitted.
+pub(super) fn pyramid_sizes(
     command: &str,
     sizes: &[u32],
     adaptive: bool,
@@ -465,6 +459,11 @@ impl Views {
         counts: &ViewCounts,
         resolved: &ResolvedInference,
     ) {
+        let say = |msg: String| {
+            if let Some(o) = out {
+                o.human(msg);
+            }
+        };
         let validation = resolved.task == folo_api::InferenceTask::Val;
         let imgsz = resolved.imgsz;
         if self.auto_size {
@@ -474,25 +473,17 @@ impl Views {
             report_auto_size(out, record, &counts.canvases);
         } else if self.fit_area {
             record["fit_area"] = json!(true);
-            if let Some(out) = out {
-                out.human(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
-            }
+            say(format!("fit one view to a {imgsz}×{imgsz} pixel budget per image"));
         } else if validation && resolved.rect {
             record["rect"] = json!(true);
-            if let Some(out) = out {
-                out.human("trimmed padding for batches with matching canvas sizes");
-            }
+            say("trimmed padding for batches with matching canvas sizes".into());
         }
         if resolved.refine_edges {
             record["refine_edges"] = json!(true);
-            if let Some(out) = out {
-                out.human("refined box edges from RGB pixels");
-            }
+            say("refined box edges from RGB pixels".into());
         } else if let Some(side) = self.paired {
             record["paired_imgsz"] = json!(side);
-            if let Some(out) = out {
-                out.human(format!("paired square views at {imgsz}px and {side}px mirrored"));
-            }
+            say(format!("paired square views at {imgsz}px and {side}px mirrored"));
         } else if let Some(sides) = self.pyramid {
             report_pyramid(
                 out,
@@ -518,9 +509,7 @@ impl Views {
             } else {
                 "horizontal-flip TTA enabled (2 views: original + mirrored)"
             };
-            if let Some(out) = out {
-                out.human(note);
-            }
+            say(note.into());
         }
     }
 }
@@ -537,32 +526,34 @@ fn report_pyramid(
     if refined || fourth.is_some() || chosen.is_some() {
         record["refine_pyramid"] = json!(true);
     }
-    if let Some(counts) = chosen {
+    let msg = if let Some(counts) = chosen {
         record["adaptive_pair"] = json!(true);
         record["second_view_images"] = json!(counts);
-        if let Some(out) = out {
-            out.human(format!("adaptive pair from {} px, second views at {:?} px on {counts:?} images respectively, scores and edges refined",sides[0],&sides[1..]));
-        }
-        return;
-    }
-    if let Some(n) = fourth {
+        format!(
+            "adaptive pair from {} px, second views at {:?} px on {counts:?} images respectively, scores and edges refined",
+            sides[0],
+            &sides[1..]
+        )
+    } else if let Some(n) = fourth {
         record["adaptive_pyramid"] = json!(true);
         record["fourth_view_images"] = json!(n);
         let unit = if n == 1 { "image" } else { "images" };
-        if let Some(out) = out {
-            out.human(format!(
-                "adaptive pyramid at {sides:?} px, fourth view on {n} {unit}, scores and edges refined"
-            ));
-        }
-        return;
-    }
-    let mode = if refined { ", scores and edges refined" } else { "" };
-    if let Some(out) = out {
-        out.human(format!("four square views at {sides:?} px, second and fourth mirrored{mode}"));
+        format!("adaptive pyramid at {sides:?} px, fourth view on {n} {unit}, scores and edges refined")
+    } else {
+        let mode = if refined { ", scores and edges refined" } else { "" };
+        format!("four square views at {sides:?} px, second and fourth mirrored{mode}")
+    };
+    if let Some(o) = out {
+        o.human(msg);
     }
 }
 
-fn check_paired_size(command: &str, base: Option<u32>, mirror: Option<u32>) -> Result<(), CliError> {
+/// Check both canvas sizes when a mirrored view is requested.
+pub(super) fn check_paired_size(
+    command: &str,
+    base: Option<u32>,
+    mirror: Option<u32>,
+) -> Result<(), CliError> {
     if let Some(side) = mirror {
         for (flag, size) in [("--paired-imgsz", Some(side)), ("--imgsz", base)] {
             if let Some(s) = size
@@ -603,27 +594,82 @@ pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool {
     explicit.iter().any(|s| s == id)
 }
 
+fn check_auto_batch(command: &str, auto_size: bool, batch: u32) -> Result<(), CliError> {
+    if auto_size && batch != 1 {
+        return Err(invalid_config(command, "--auto-size requires --batch 1"));
+    }
+    Ok(())
+}
+
+fn check_val_views(args: &ValArgs) -> Result<(), CliError> {
+    check_paired_size("val", args.imgsz, args.paired_imgsz)?;
+    check_auto_batch("val", args.auto_size, args.batch)
+}
+
+/// Validates shared `ValArgs` / `PredictArgs` fields and builds `(Views, PresetOverrides)`.
+macro_rules! prepare_common_infer {
+    ($cmd:expr, $a:expr, $imgsz_bounds:expr, $rect_override:expr, $check_views:path) => {{
+        let cmd: &str = $cmd;
+        let a = &$a;
+        crate::infer::check_fusion_iou(a.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
+        crate::infer::check_iou_args(cmd, a.iou_alpha, a.iou_rank_blend)?;
+        crate::infer::check_edge_max_area_frac(cmd, a.edge_max_area_frac)?;
+        let rank_table = crate::infer::load_rank_table(cmd, a.rank_table.as_deref(), a.score, a.iou_alpha)?;
+        let edge_table = crate::infer::load_edge_table(cmd, a.edge_table.as_deref(), a.refine_edges)?;
+        crate::infer::check_infer_args(
+            cmd,
+            a.conf,
+            a.iou.unwrap_or(folo_vision::preset::FAST_IOU),
+            a.max_det,
+            a.imgsz,
+            $imgsz_bounds,
+            Some(a.batch),
+        )?;
+        // Predict and val report invalid combinations in different orders.
+        $check_views(a)?;
+        let pyramid =
+            crate::infer::pyramid_sizes(cmd, &a.pyramid_sizes, a.adaptive_pyramid, a.adaptive_pair)?;
+        let views = crate::infer::Views {
+            auto_size: a.auto_size,
+            fit_area: a.fit_area,
+            paired: a.paired_imgsz,
+            pyramid,
+            refine_pyramid: a.refine_pyramid,
+            adaptive_pyramid: a.adaptive_pyramid,
+            adaptive_pair: a.adaptive_pair,
+            tta_hflip: a.tta_hflip,
+        };
+        let overrides = folo_vision::preset::PresetOverrides {
+            imgsz: a.imgsz,
+            rect: $rect_override,
+            conf: crate::infer::has_explicit(&a.explicit, "conf").then_some(a.conf),
+            iou: a.iou,
+            max_det: crate::infer::has_explicit(&a.explicit, "max_det").then_some(a.max_det as usize),
+            head: a.head.map(Into::into),
+            fusion: a.fusion.fusion.map(Into::into),
+            fusion_iou: a.fusion.fusion_iou,
+            score: a.score.map(Into::into),
+            iou_alpha: crate::infer::has_explicit(&a.explicit, "iou_alpha").then_some(a.iou_alpha),
+            iou_rank_blend: crate::infer::has_explicit(&a.explicit, "iou_rank_blend")
+                .then_some(a.iou_rank_blend),
+            rank_table,
+            refine_edges: crate::infer::profile::toggle(a.refine_edges, a.no_refine_edges),
+            edge_max_area_frac: a.edge_max_area_frac,
+            edge_table,
+            multi_view: views.mode(folo_vision::preset::MultiViewMode::SinglePass),
+            ..folo_vision::preset::PresetOverrides::default()
+        };
+        Ok::<_, crate::output::CliError>((views, overrides))
+    }};
+}
+pub(super) use prepare_common_infer;
+
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("val", e);
-    check_fusion_iou(args.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
-    check_iou_args("val", args.iou_alpha, args.iou_rank_blend)?;
-    check_edge_max_area_frac("val", args.edge_max_area_frac)?;
-    let rank_table = load_rank_table("val", args.rank_table.as_deref(), args.score, args.iou_alpha)?;
-    let edge_table = load_edge_table("val", args.edge_table.as_deref(), args.refine_edges)?;
-    check_infer_args(
-        "val",
-        args.conf,
-        args.iou.unwrap_or(FAST_IOU),
-        args.max_det,
-        args.imgsz,
-        if args.fit_area { bounds::INFER_IMGSZ } else { bounds::VAL_IMGSZ },
-        Some(args.batch),
-    )?;
-    check_paired_size("val", args.imgsz, args.paired_imgsz)?;
-    if args.auto_size && args.batch != 1 {
-        return Err(invalid_config("val", "--auto-size requires --batch 1"));
-    }
-    let pyramid = pyramid_sizes("val", &args.pyramid_sizes, args.adaptive_pyramid, args.adaptive_pair)?;
+    let imgsz_bounds = if args.fit_area { bounds::INFER_IMGSZ } else { bounds::VAL_IMGSZ };
+    let (views, ov) =
+        prepare_common_infer!("val", args, imgsz_bounds, args.rect.then_some(true), check_val_views)?;
+    let pyramid = views.pyramid;
     let diag_settings = diag::check_diag_args(&args)?;
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
     thresholds::check_save_thresholds_path(save_th, &args.model, save_js)?;
@@ -633,38 +679,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     if resolved_model != args.model {
         thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
     }
-    let views = Views {
-        auto_size: args.auto_size,
-        fit_area: args.fit_area,
-        paired: args.paired_imgsz,
-        pyramid,
-        refine_pyramid: args.refine_pyramid,
-        adaptive_pyramid: args.adaptive_pyramid,
-        adaptive_pair: args.adaptive_pair,
-        tta_hflip: args.tta_hflip,
-    };
     let shape =
         views.shape(format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head), args.rect);
     let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
-    let ov = PresetOverrides {
-        imgsz: args.imgsz,
-        rect: args.rect.then_some(true),
-        conf: has_explicit(&args.explicit, "conf").then_some(args.conf),
-        iou: args.iou,
-        max_det: has_explicit(&args.explicit, "max_det").then_some(args.max_det as usize),
-        head: args.head.map(Into::into),
-        fusion: args.fusion.fusion.map(Into::into),
-        fusion_iou: args.fusion.fusion_iou,
-        score: args.score.map(Into::into),
-        iou_alpha: has_explicit(&args.explicit, "iou_alpha").then_some(args.iou_alpha),
-        iou_rank_blend: has_explicit(&args.explicit, "iou_rank_blend").then_some(args.iou_rank_blend),
-        rank_table,
-        refine_edges: profile::toggle(args.refine_edges, args.no_refine_edges),
-        edge_max_area_frac: args.edge_max_area_frac,
-        edge_table,
-        multi_view: views.mode(MultiViewMode::SinglePass),
-        ..PresetOverrides::default()
-    };
     let mut checkpoint = model.checkpoint_profile();
     if let Some(size) = views.override_size(&model).map_err(eng)? {
         checkpoint.imgsz = size;
@@ -732,43 +749,38 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         thresholds::check_save_thresholds_path(Some(path), &resolved_model, save_js)?;
         thresholds::create_parent(path)?;
     }
+    use folo_vision::val as v;
     let dataset = Arc::new(part.clone());
     let mut view_counts = ViewCounts::default();
     let r = if let Some(sides) = pyramid {
         if args.adaptive_pair {
-            folo_vision::val::validate_adaptive_pair_detector(&model, dataset, &cfg, sides).map(
-                |(result, counts)| {
-                    view_counts.chosen = counts;
-                    result
-                },
-            )
+            v::validate_adaptive_pair_detector(&model, dataset, &cfg, sides).map(|(r, c)| {
+                view_counts.chosen = c;
+                r
+            })
         } else if args.adaptive_pyramid {
-            folo_vision::val::validate_adaptive_pyramid_detector(&model, dataset, &cfg, sides).map(
-                |(result, n)| {
-                    view_counts.fourth = n;
-                    result
-                },
-            )
+            v::validate_adaptive_pyramid_detector(&model, dataset, &cfg, sides).map(|(r, n)| {
+                view_counts.fourth = n;
+                r
+            })
         } else if args.refine_pyramid {
-            folo_vision::val::validate_refined_pyramid_detector(&model, dataset, &cfg, sides)
+            v::validate_refined_pyramid_detector(&model, dataset, &cfg, sides)
         } else {
-            folo_vision::val::validate_pyramid_detector(&model, dataset, &cfg, sides)
+            v::validate_pyramid_detector(&model, dataset, &cfg, sides)
         }
     } else if let Some(side) = args.paired_imgsz {
-        folo_vision::val::validate_paired_detector(&model, dataset, &cfg, side)
+        v::validate_paired_detector(&model, dataset, &cfg, side)
     } else if args.auto_size {
-        folo_vision::val::validate_auto_size_detector(&model, dataset, &cfg, resolved.refine_edges).map(
-            |(result, counts)| {
-                view_counts.canvases = counts;
-                result
-            },
-        )
+        v::validate_auto_size_detector(&model, dataset, &cfg, resolved.refine_edges).map(|(r, c)| {
+            view_counts.canvases = c;
+            r
+        })
     } else if args.fit_area {
-        folo_vision::val::validate_fit_area_detector(&model, dataset, &cfg, resolved.refine_edges)
+        v::validate_fit_area_detector(&model, dataset, &cfg, resolved.refine_edges)
     } else if resolved.rect {
-        folo_vision::val::validate_rect_detector(&model, dataset, &cfg, resolved.refine_edges)
+        v::validate_rect_detector(&model, dataset, &cfg, resolved.refine_edges)
     } else if resolved.refine_edges {
-        folo_vision::val::validate_refined_edges_detector(&model, dataset, &cfg)
+        v::validate_refined_edges_detector(&model, dataset, &cfg)
     } else {
         validate_detector(&model, dataset, &cfg)
     }
@@ -910,12 +922,12 @@ mod tests {
         let ov = |scalar, no_vnni, no_avx512| SimdOverrides { scalar, no_vnni, no_avx512 };
         assert_eq!(int8_kernel_note(&mk(true, true, false, true, "AVX-VNNI"), ov(false, false, false)), None);
 
-        for (simd, o, has, lacks) in [
+        let cases: &[(_, _, &[&str], &[&str])] = &[
             (
                 mk(true, true, false, false, "AVX2"),
                 ov(false, true, false),
-                &["AVX2", "FOLO_Q8_NO_VNNI"][..],
-                &["portable"][..],
+                &["AVX2", "FOLO_Q8_NO_VNNI"],
+                &["portable"],
             ),
             (
                 mk(true, true, false, false, "portable"),
@@ -947,8 +959,9 @@ mod tests {
                 &["portable"],
                 &["FOLO_Q8_NO_VNNI"],
             ),
-        ] {
-            let note = int8_kernel_note(&simd, o).unwrap();
+        ];
+        for &(ref simd, o, has, lacks) in cases {
+            let note = int8_kernel_note(simd, o).unwrap();
             assert!(
                 has.iter().all(|s| note.contains(s)) && lacks.iter().all(|s| !note.contains(s)),
                 "{note}"

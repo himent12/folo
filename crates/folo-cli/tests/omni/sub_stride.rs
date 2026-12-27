@@ -6,26 +6,16 @@ use folo_omni::load_omni_weights;
 use folo_test_support::TestDir;
 use serde_json::json;
 
-use super::common::{assert_describe_has, assert_match, cmd_ok, invalid_config, omni_train, s, synth_arena};
+use super::common::{
+    assert_describe_words, assert_match, cmd_ok, invalid_config, omni_train, s, synth_arena,
+};
 
 #[test]
 fn describe_omni_train_exposes_sub_stride_flags() {
-    let _ = assert_describe_has(
+    let _ = assert_describe_words(
         &["omni", "train"],
         "args",
-        &[
-            "dfl_margin",
-            "stal_min_px",
-            "min_box_size",
-            "cls_loss",
-            "mal_gamma",
-            "vfl_alpha",
-            "vfl_gamma",
-            "qfl_beta",
-            "box_nwd_weight",
-            "tal_nwd_weight",
-            "iou_loss_weight",
-        ],
+        "dfl_margin stal_min_px min_box_size cls_loss mal_gamma vfl_alpha vfl_gamma qfl_beta box_nwd_weight tal_nwd_weight iou_loss_weight",
     );
 }
 

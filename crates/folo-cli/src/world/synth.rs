@@ -73,6 +73,33 @@ pub(crate) fn prepare_world_synth_config(
     Ok((env_name, cfg))
 }
 
+/// Build the completion event with the output paths, episode and frame counts, seed and duration.
+pub(crate) fn synth_done_json(
+    written: &WrittenWorldDataset,
+    env_name: &str,
+    format: &str,
+    seed: u64,
+    secs: f64,
+) -> serde_json::Value {
+    let ([ep_train, ep_val], [fr_train, fr_val]) = (written.episodes, written.frames);
+    json!({
+        "event": "done",
+        "path": json::path(&written.root),
+        "manifest_path": json::path(&written.manifest_path),
+        "environment": env_name,
+        "format": format,
+        "codec": written.manifest.codec,
+        "resolution": written.manifest.resolution,
+        "fps": written.manifest.fps,
+        "seed": seed,
+        "action_space": written.manifest.action_space,
+        "episodes": { "train": ep_train, "val": ep_val, "total": ep_train + ep_val },
+        "frames": { "train": fr_train, "val": fr_val, "total": fr_train + fr_val },
+        "shards": { "train": written.shards[0], "val": written.shards[1] },
+        "seconds": secs,
+    })
+}
+
 pub(super) fn synth(args: WorldSynthArgs, out: Out) -> Result<(), CliError> {
     let codec = match args.format {
         WorldFormatArg::Packed => FrameCodec::RawRgb24,
@@ -100,28 +127,12 @@ pub(super) fn synth(args: WorldSynthArgs, out: Out) -> Result<(), CliError> {
     })?;
     let secs = t0.elapsed().as_secs_f64();
 
-    let [ep_train, ep_val] = written.episodes;
-    let [fr_train, fr_val] = written.frames;
+    let ([ep_train, ep_val], [fr_train, fr_val]) = (written.episodes, written.frames);
     let format_str = match args.format {
         WorldFormatArg::Packed => "packed",
         WorldFormatArg::Frames => "frames",
     };
-    out.record(&json!({
-        "event": "done",
-        "path": json::path(&written.root),
-        "manifest_path": json::path(&written.manifest_path),
-        "environment": env_name,
-        "format": format_str,
-        "codec": written.manifest.codec,
-        "resolution": written.manifest.resolution,
-        "fps": written.manifest.fps,
-        "seed": cfg.seed,
-        "action_space": written.manifest.action_space,
-        "episodes": { "train": ep_train, "val": ep_val, "total": ep_train + ep_val },
-        "frames": { "train": fr_train, "val": fr_val, "total": fr_train + fr_val },
-        "shards": { "train": written.shards[0], "val": written.shards[1] },
-        "seconds": secs,
-    }));
+    out.record(&synth_done_json(&written, &env_name, format_str, cfg.seed, secs));
     out.human(format!(
         "wrote {} {env_name} episodes ({ep_train} train / {ep_val} val, {} frames, {format_str}) to {} in {secs:.2}s",
         ep_train + ep_val,
@@ -144,15 +155,18 @@ struct FrameEpisode {
     meta_json: String,
 }
 
-fn generate_frame_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<FrameEpisode, DataError> {
-    let ep_seed = mix_seed(&[cfg.seed, ep_idx as u64, 0xE915_0DE5]);
-    let env_cfg = EnvConfig {
+fn synth_env_config(cfg: &WorldSynthConfig) -> EnvConfig {
+    EnvConfig {
         resolution: cfg.resolution,
         fps: cfg.fps,
         max_steps: cfg.max_steps,
         continuous: cfg.continuous,
-    };
-    let mut env = create_env(&cfg.environment, env_cfg)?;
+    }
+}
+
+fn generate_frame_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<FrameEpisode, DataError> {
+    let ep_seed = mix_seed(&[cfg.seed, ep_idx as u64, 0xE915_0DE5]);
+    let mut env = create_env(&cfg.environment, synth_env_config(cfg))?;
     let space = env.action_space();
     let mut policy = ScriptedPolicy::new(cfg.policy.clone());
     policy.reset();
@@ -198,13 +212,7 @@ fn generate_frame_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<Frame
 }
 
 fn write_world_synth_frames(cfg: &WorldSynthConfig, claim: Claim) -> Result<WrittenWorldDataset, DataError> {
-    let env_cfg = EnvConfig {
-        resolution: cfg.resolution,
-        fps: cfg.fps,
-        max_steps: cfg.max_steps,
-        continuous: cfg.continuous,
-    };
-    let proto = create_env(&cfg.environment, env_cfg)?;
+    let proto = create_env(&cfg.environment, synth_env_config(cfg))?;
     let (action_space, resolution, fps) = (proto.action_space(), proto.resolution(), proto.fps());
     let episodes: Vec<FrameEpisode> =
         (0..cfg.episodes).map(|i| generate_frame_episode(cfg, i)).collect::<Result<Vec<_>, _>>()?;

@@ -12,7 +12,10 @@ use folo_data::{ImageFormat, encode, read_image};
 use folo_test_support::TestDir;
 use serde_json::json;
 
-use super::common::{JsonPipe, assert_closed_reader, assert_match, run_cmd_json, s, varr, vs};
+use super::common::{
+    JsonPipe, assert_closed_reader, assert_described_args, assert_match, events_of, run_cmd_json, s,
+    spawn_http_once, varr, vs,
+};
 use super::{TRACK_FLAGS, first_file, predict_cmd, run_err, run_last, run_ok, tiny_run};
 
 fn stream(model: &Path, flags: &[&str]) -> JsonPipe {
@@ -29,18 +32,52 @@ fn tracking_stream(model: &Path, options: &[&str], limits: &[&str]) -> JsonPipe 
     )
 }
 
-fn spawn_http_once(response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+fn mjpeg_once(response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+    spawn_http_once("/stream.mjpeg", response)
+}
+
+fn mjpeg_resp(header_boundary: &str, part_boundary: &str, parts: &[&[u8]], with_len: bool) -> Vec<u8> {
+    let mut resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={header_boundary}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    for p in parts {
+        resp.extend_from_slice(format!("--{part_boundary}\r\nContent-Type: image/jpeg\r\n").as_bytes());
+        if with_len {
+            resp.extend_from_slice(format!("Content-Length: {}\r\n", p.len()).as_bytes());
+        }
+        resp.extend_from_slice(b"\r\n");
+        resp.extend_from_slice(p);
+        resp.extend_from_slice(b"\r\n");
+    }
+    resp.extend_from_slice(format!("--{part_boundary}--\r\n").as_bytes());
+    resp
+}
+
+fn send_tagged(pipe: &mut JsonPipe, tags: &[u8], data: &[u8]) {
+    for &tag in tags {
+        pipe.send(&[tag]);
+        pipe.send(data);
+    }
+}
+
+fn spawn_hold_server(
+    path: &str,
+    initial: Vec<u8>,
+    hold_secs: u64,
+) -> (String, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = std::thread::spawn(move || {
+    let url = format!("http://{}{path}", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel::<()>();
+    let h = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut req = [0u8; 2048];
-            let _ = stream.read(&mut req);
-            let _ = stream.write_all(&response);
+            let _ = stream.read(&mut [0u8; 1024]);
+            let _ = stream.write_all(&initial);
             let _ = stream.flush();
+            let _ = rx.recv_timeout(Duration::from_secs(hold_secs));
         }
     });
-    (format!("http://{addr}/stream.mjpeg"), handle)
+    (url, tx, h)
 }
 
 #[test]
@@ -111,30 +148,27 @@ fn predict_stdin_rgb24_streams_incrementally_resets_tracks_and_applies_stride() 
 
     // 2. `--reset-tags` + `--track` + `--max-frames` resets ByteTrack between clips and finishes with stdin open.
     let mut pipe = tracking_stream(best, &[], &["--max-frames", "4"]);
-    let mut recs = Vec::new();
-    for tag in [0u8, 0, 1, 0] {
-        pipe.send(&[tag]);
-        pipe.send(&img0.data);
-        recs.push(pipe.next());
-    }
+    let recs: Vec<_> = [0u8, 0, 1, 0]
+        .into_iter()
+        .map(|tag| {
+            pipe.send(&[tag]);
+            pipe.send(&img0.data);
+            pipe.next()
+        })
+        .collect();
     // Stdin stays open; `--max-frames 4` emits `done` immediately.
     let done = pipe.next();
     assert_match(
         &done,
         json!({
-            "event": "done",
-            "frames": 4,
-            "source_frames": 4,
-            "tracked": true,
-            "stopped_early": false,
-            "stop_reason": "max_frames",
-            "max_frames": 4,
+            "event": "done", "frames": 4, "source_frames": 4, "tracked": true,
+            "stopped_early": false, "stop_reason": "max_frames", "max_frames": 4,
         }),
     );
-    assert_eq!(recs[0]["clip_index"], json!(0));
-    assert_eq!(recs[1]["clip_index"], json!(0));
-    assert_eq!(recs[2]["clip_index"], json!(1));
-    assert_eq!(recs[3]["clip_index"], json!(1));
+    assert_eq!(
+        recs.iter().map(|r| r["clip_index"].as_u64()).collect::<Vec<_>>(),
+        [Some(0), Some(0), Some(1), Some(1)]
+    );
     let id0 = varr(&recs[0]["boxes"])[0]["track_id"].as_u64().unwrap();
     assert!(
         varr(&recs[1]["boxes"])
@@ -143,55 +177,31 @@ fn predict_stdin_rgb24_streams_incrementally_resets_tracks_and_applies_stride() 
         "clip 0 frame 1 should persist track {id0}: {}",
         recs[1]
     );
-    // Clip 1 reset must restart hits at 1 and track IDs at 1.
-    assert!(
-        varr(&recs[2]["boxes"]).iter().all(|b| b["hits"].as_u64() == Some(1)),
-        "clip 1 frame 0 must reset tracker hits: {}",
-        recs[2]
-    );
-    let clip0_tracks = varr(&recs[0]["boxes"]).len() as u64;
-    assert!(
-        done["tracks"].as_u64().unwrap() >= clip0_tracks * 2,
-        "unique track count should span both clips: {done}"
-    );
+    assert!(varr(&recs[2]["boxes"]).iter().all(|b| b["hits"].as_u64() == Some(1)));
+    assert!(done["tracks"].as_u64().unwrap() >= varr(&recs[0]["boxes"]).len() as u64 * 2);
     pipe.finish(0);
 
     // 3. `--vid-stride 2` with `--reset-tags` latches a reset arriving on a skipped frame.
     let mut pipe = tracking_stream(best, &["--vid-stride", "2"], &[]);
-    for tag in [0u8, 0, 0, 1, 0] {
-        pipe.send(&[tag]);
-        pipe.send(&img0.data);
-    }
+    send_tagged(&mut pipe, &[0, 0, 0, 1, 0], &img0.data);
     pipe.eof();
-    let f0 = pipe.next();
-    let f1 = pipe.next();
-    let f2 = pipe.next();
-    let done = pipe.next();
+    let (f0, f1, f2, done) = (pipe.next(), pipe.next(), pipe.next(), pipe.next());
     assert_eq!(
         (&f0["source_frame"], &f1["source_frame"], &f2["source_frame"]),
         (&json!(0), &json!(2), &json!(4))
     );
     assert_eq!((&f0["clip_index"], &f1["clip_index"], &f2["clip_index"]), (&json!(0), &json!(0), &json!(1)));
-    assert!(
-        varr(&f2["boxes"]).iter().all(|b| b["hits"].as_u64() == Some(1)),
-        "reset on skipped frame 3: {f2}"
-    );
+    assert!(varr(&f2["boxes"]).iter().all(|b| b["hits"].as_u64() == Some(1)));
     assert_match(&done, json!({"event": "done", "frames": 3, "source_frames": 5, "vid_stride": 2}));
     pipe.finish(0);
 
     // 4. `--batch 2` flushes across clip resets without mixing clips and flushes pending frame before a fatal truncation.
     let mut pipe = tracking_stream(best, &["--batch", "2"], &[]);
-    for tag in [0u8, 1, 0] {
-        pipe.send(&[tag]);
-        pipe.send(&img0.data);
-    }
+    send_tagged(&mut pipe, &[0, 1, 0], &img0.data);
     pipe.eof();
-    let b0 = pipe.next();
-    let b1 = pipe.next();
-    let b2 = pipe.next();
-    let bdone = pipe.next();
+    let (b0, b1, b2, bdone) = (pipe.next(), pipe.next(), pipe.next(), pipe.next());
     assert_eq!((&b0["clip_index"], &b1["clip_index"], &b2["clip_index"]), (&json!(0), &json!(1), &json!(1)));
-    assert!(varr(&b1["boxes"]).iter().all(|b| b["hits"].as_u64() == Some(1)), "batch clip reset: {b1}");
+    assert!(varr(&b1["boxes"]).iter().all(|b| b["hits"].as_u64() == Some(1)));
     assert_match(&bdone, json!({"event": "done", "frames": 3, "batch": 2}));
     pipe.finish(0);
 
@@ -246,20 +256,26 @@ fn predict_stream_errors_closed_reader_and_describe() {
     ] {
         run_err(&["predict", "--model", "missing.folo"], flags, 2, "usage");
     }
-    for (flags, needle) in
-        [("--vid-stride 0 a.jpg", "--vid-stride"), ("--max-frames 0 a.jpg", "--max-frames")]
-    {
+    for (flags, needle) in [
+        ("--vid-stride 0 a.jpg", "--vid-stride"),
+        ("--max-frames 0 a.jpg", "--max-frames"),
+        ("--vid-stride 0 --auto-size --batch 2 a.jpg", "--vid-stride"),
+        ("--max-frames 0 --paired-imgsz 33 a.jpg", "--max-frames"),
+    ] {
         let e = run_err(&["predict", "--model", "missing.folo"], flags, 2, "invalid_config");
         assert!(vs(&e["message"]).contains(needle), "{e}");
     }
 
     // 5. `folo describe predict` exposes streaming bounds, requires, and input group.
     let desc = run_last(&["describe", "predict"], "");
-    let args = varr(&desc["args"]);
-    let arg = |name: &str| args.iter().find(|a| a["name"] == name).unwrap();
-    assert_eq!(arg("vid_stride")["bounds"], json!({ "minimum": 1 }));
-    assert_eq!(arg("max_frames")["bounds"], json!({ "minimum": 1 }));
-    assert_eq!(arg("reset_tags")["requires"], json!(["--stdin-rgb24"]));
+    assert_described_args(
+        &desc,
+        &[
+            ("vid_stride", json!({"bounds": {"minimum": 1}})),
+            ("max_frames", json!({"bounds": {"minimum": 1}})),
+            ("reset_tags", json!({"requires": ["--stdin-rgb24"]})),
+        ],
+    );
     assert!(
         varr(&desc["groups"])
             .iter()
@@ -284,19 +300,8 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     );
 
     // 1. Loopback MJPEG with Content-Length, credentials in URL (redacted), --vid-stride, --max-frames, --track, --thresholds, --save.
-    let mut body = Vec::new();
-    for _ in 0..5 {
-        body.extend_from_slice(
-            format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpg.len())
-                .as_bytes(),
-        );
-        body.extend_from_slice(&jpg);
-        body.extend_from_slice(b"\r\n");
-    }
-    body.extend_from_slice(b"--frame--\r\n");
-    let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n".to_vec();
-    resp.extend_from_slice(&body);
-    let (raw_url, srv) = spawn_http_once(resp);
+    let resp = mjpeg_resp("frame", "frame", &[&jpg, &jpg, &jpg, &jpg, &jpg], true);
+    let (raw_url, srv) = mjpeg_once(resp.clone());
     let authed_url = format!(
         "{}?fps=30&pwd=topsecret&token=tok_abc",
         raw_url.replacen("http://", "http://cam:topsecret@", 1)
@@ -311,14 +316,13 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     );
     srv.join().unwrap();
 
-    let preds: Vec<_> = lines.iter().filter(|l| l["event"] == "prediction").collect();
+    let preds = events_of(&lines, "prediction");
     assert_eq!(preds.len(), 2);
-    assert_eq!((&preds[0]["frame"], &preds[0]["source_frame"]), (&json!(0), &json!(0)));
-    assert_eq!((&preds[1]["frame"], &preds[1]["source_frame"]), (&json!(1), &json!(2)));
+    assert_match(preds[0], json!({"frame": 0, "source_frame": 0}));
+    assert_match(preds[1], json!({"frame": 1, "source_frame": 2}));
     for (i, p) in preds.iter().enumerate() {
-        assert_eq!(vs(&p["source"]), expected_redacted);
-        assert!(!p.to_string().contains("topsecret"), "credentials leaked in {p}");
-        assert_eq!((&p["width"], &p["height"]), (&json!(64), &json!(64)));
+        assert_match(p, json!({"source": expected_redacted, "width": 64, "height": 64}));
+        assert!(!p.to_string().contains("topsecret"));
         assert!(
             Path::new(vs(&p["saved"])).is_file() && vs(&p["saved"]).ends_with(&format!("/frame_{i:06}.png"))
         );
@@ -327,15 +331,8 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     assert_match(
         done,
         json!({
-            "event": "done",
-            "stream": true,
-            "source": expected_redacted,
-            "frames": 2,
-            "vid_stride": 2,
-            "max_frames": 2,
-            "tracked": true,
-            "stopped_early": false,
-            "stop_reason": "max_frames",
+            "event": "done", "stream": true, "source": expected_redacted, "frames": 2, "vid_stride": 2,
+            "max_frames": 2, "tracked": true, "stopped_early": false, "stop_reason": "max_frames",
         }),
     );
     assert!(
@@ -351,65 +348,46 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     )
     .into_bytes();
     single_resp.extend_from_slice(&jpg);
-    let (single_url, srv_single) = spawn_http_once(single_resp);
+    let (single_url, srv_single) = mjpeg_once(single_resp);
     let single_lines = run_ok(&["predict", "--model", s(best), &single_url], "--conf 0.01");
     srv_single.join().unwrap();
-    assert_eq!(single_lines.iter().filter(|l| l["event"] == "prediction").count(), 1);
+    assert_eq!(events_of(&single_lines, "prediction").len(), 1);
     assert_match(single_lines.last().unwrap(), json!({"event": "done", "frames": 1, "stop_reason": "eof"}));
 
-    let (redir_url, srv_redir) = spawn_http_once(
+    let (redir_url, srv_redir) = mjpeg_once(
         b"HTTP/1.1 302 Found\r\nLocation: http://admin:redirsecret@bad host/live.mjpeg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             .to_vec(),
     );
     let redir_err = run_err(&["predict", "--model", s(best), &redir_url], "", 1, "stream_error");
     srv_redir.join().unwrap();
-    assert!(!redir_err.to_string().contains("redirsecret"), "redirect credentials leaked: {redir_err}");
+    assert!(!redir_err.to_string().contains("redirsecret"));
 
     // 1c. Wrong multipart boundary in a non-empty response fails with `stream_error` instead of exiting 0.
-    let mut wrong_resp =
-        b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n"
-            .to_vec();
-    wrong_resp.extend_from_slice(b"--other\r\nContent-Type: image/jpeg\r\n\r\n");
-    wrong_resp.extend_from_slice(&jpg);
-    wrong_resp.extend_from_slice(b"\r\n--other--\r\n");
-    let (wrong_url, srv_wrong) = spawn_http_once(wrong_resp);
+    let (wrong_url, srv_wrong) = mjpeg_once(mjpeg_resp("frame", "other", &[&jpg], false));
     run_err(&["predict", "--model", s(best), &wrong_url], "", 1, "stream_error");
     srv_wrong.join().unwrap();
 
     // 2. Boundary-delimited MJPEG (no Content-Length, `boundary=--cam`) with a corrupt middle frame skipped gracefully.
-    let mut body2 = Vec::new();
-    for payload in [&jpg[..], b"not-a-valid-jpeg", &jpg[..]] {
-        body2.extend_from_slice(b"--cam\r\nContent-Type: image/jpeg\r\n\r\n");
-        body2.extend_from_slice(payload);
-        body2.extend_from_slice(b"\r\n");
-    }
-    body2.extend_from_slice(b"--cam--\r\n");
-    let mut resp2 = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=--cam\r\nConnection: close\r\n\r\n".to_vec();
-    resp2.extend_from_slice(&body2);
-    let (url2, srv2) = spawn_http_once(resp2);
+    let (url2, srv2) = mjpeg_once(mjpeg_resp("--cam", "cam", &[&jpg, b"not-a-valid-jpeg", &jpg], false));
     let lines2 = run_ok(&["predict", "--model", s(best), &url2], "--conf 0.01 --batch 2");
     srv2.join().unwrap();
-    assert_eq!(lines2.iter().filter(|l| l["event"] == "prediction").count(), 2);
+    assert_eq!(events_of(&lines2, "prediction").len(), 2);
     // With `--batch 2`, frame 0's prediction must flush BEFORE frame 1's decode error.
-    assert_eq!(lines2[0]["event"], "prediction");
-    assert_eq!(lines2[0]["source_frame"], json!(0));
-    assert_eq!(lines2[1]["event"], "error");
-    assert_eq!(lines2[1]["error"]["code"], "image_decode_failed");
-    assert_eq!(lines2[1]["source_frame"], json!(1));
-    assert_eq!(lines2[2]["event"], "prediction");
-    assert_eq!(lines2[2]["source_frame"], json!(2));
+    assert_match(&lines2[0], json!({"event": "prediction", "source_frame": 0}));
+    assert_match(
+        &lines2[1],
+        json!({"event": "error", "source_frame": 1, "error": {"code": "image_decode_failed"}}),
+    );
+    assert_match(&lines2[2], json!({"event": "prediction", "source_frame": 2}));
     assert_match(
         lines2.last().unwrap(),
         json!({"event": "done", "frames": 2, "source_frames": 3, "failed": 1}),
     );
 
     // 3. Oversized frame hits `payload_too_large` (exit 1).
-    let mut resp3 = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n".to_vec();
-    resp3.extend_from_slice(&body);
-    let (url3, srv3) = spawn_http_once(resp3);
-    let mut cmd3 = predict_cmd(best);
-    cmd3.arg(&url3).env("FOLO_MJPEG_MAX_FRAME_BYTES", "64");
-    let (code3, lines3, stderr3) = run_cmd_json(&mut cmd3);
+    let (url3, srv3) = mjpeg_once(resp);
+    let (code3, lines3, stderr3) =
+        run_cmd_json(predict_cmd(best).arg(&url3).env("FOLO_MJPEG_MAX_FRAME_BYTES", "64"));
     srv3.join().unwrap();
     assert_eq!(
         (code3, lines3.last().unwrap()["error"]["code"].as_str()),
@@ -418,36 +396,23 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     );
 
     // 4. Non-MJPEG Content-Type, HTTP 500, and read timeout all report `stream_error` (exit 1).
-    let (url_html, srv_html) = spawn_http_once(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>hi</html>".to_vec(),
-    );
-    run_err(&["predict", "--model", s(best), &url_html], "", 1, "stream_error");
-    srv_html.join().unwrap();
-
-    let (url_500, srv_500) = spawn_http_once(
-        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-    );
-    run_err(&["predict", "--model", s(best), &url_500], "", 1, "stream_error");
-    srv_500.join().unwrap();
+    for r in [
+        &b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>hi</html>"[..],
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ] {
+        let (url, srv) = mjpeg_once(r.to_vec());
+        run_err(&["predict", "--model", s(best), &url], "", 1, "stream_error");
+        srv.join().unwrap();
+    }
 
     // Stalled server: sends headers + 1 byte, then holds socket open until client times out.
-    let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let stall_url = format!("http://{}/stall.mjpeg", stall_listener.local_addr().unwrap());
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let stall_srv = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = stall_listener.accept() {
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req);
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n--frame\r\nContent-Length: 500\r\n\r\n",
-            );
-            let _ = stream.flush();
-            let _ = done_rx.recv_timeout(Duration::from_secs(5));
-        }
-    });
-    let mut cmd_to = predict_cmd(best);
-    cmd_to.arg(&stall_url).env("FOLO_STREAM_TIMEOUT_MS", "250");
-    let (code_to, lines_to, stderr_to) = run_cmd_json(&mut cmd_to);
+    let (stall_url, done_tx, stall_srv) = spawn_hold_server(
+        "/stall.mjpeg",
+        b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n--frame\r\nContent-Length: 500\r\n\r\n".to_vec(),
+        5,
+    );
+    let (code_to, lines_to, stderr_to) =
+        run_cmd_json(predict_cmd(best).arg(&stall_url).env("FOLO_STREAM_TIMEOUT_MS", "250"));
     let _ = done_tx.send(());
     stall_srv.join().unwrap();
     assert_eq!(
@@ -459,28 +424,14 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     // 5. Real SIGINT graceful stop on Unix emits valid `done` with `stopped_early: true`.
     #[cfg(unix)]
     {
-        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let slow_url = format!("http://{}/slow.mjpeg", slow_listener.local_addr().unwrap());
-        let jpg_clone = jpg.clone();
-        let (stop_srv_tx, stop_srv_rx) = mpsc::channel::<()>();
-        let slow_srv = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = slow_listener.accept() {
-                let mut req = [0u8; 1024];
-                let _ = stream.read(&mut req);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n",
-                );
-                let hdr = format!(
-                    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-                    jpg_clone.len()
-                );
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.write_all(&jpg_clone);
-                let _ = stream.write_all(b"\r\n");
-                let _ = stream.flush();
-                let _ = stop_srv_rx.recv_timeout(Duration::from_secs(10));
-            }
-        });
+        let mut initial = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+            jpg.len()
+        )
+        .into_bytes();
+        initial.extend_from_slice(&jpg);
+        initial.extend_from_slice(b"\r\n");
+        let (slow_url, stop_srv_tx, slow_srv) = spawn_hold_server("/slow.mjpeg", initial, 10);
         let pipe = stream(best, &[&slow_url, "--conf", "0.01"]);
         pipe.interrupt_prediction();
         let _ = stop_srv_tx.send(());

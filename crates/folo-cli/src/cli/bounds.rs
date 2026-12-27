@@ -87,7 +87,87 @@ macro_rules! define_args {
         $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "ODE solver override [default: the model's stored default solver]."] #[arg(long, value_enum)] pub solver: Option<$crate::cli::WorldSolverArg>, #[doc = "ODE denoising steps per frame override [>= 1] [default: the model's stored default]."] #[arg(long)] pub denoise_steps: Option<usize>,] $($r)*);
     };
     (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @world_ode_full, $($r:tt)*) => {
-        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)*] @world_ode, #[doc = "ODE flow-time schedule (`uniform`, `cosine`, or `shifted:<S>` with finite `S > 0`)."] #[arg(long, value_name = "SPEC", default_value = "uniform")] pub schedule: String, #[doc = "Classifier-free guidance scale [>= 0] (`1.0` disables CFG)."] #[arg(long, default_value_t = 1.0)] pub cfg: f32, #[doc = "CFG variance-rescaling strength `phi` in `[0..=1]` (`0` disables; active when `--cfg != 1`)."] #[arg(long, value_name = "F32", default_value_t = 0.0)] pub cfg_rescale: f32, $($r)*);
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)*] @world_ode, #[doc = "ODE flow-time schedule (`uniform`, `cosine`, or `shifted:<S>` with finite `S > 0`)."] #[arg(long, value_name = "SPEC", default_value = "uniform")] pub schedule: String, @cfg_f32, #[doc = "CFG variance-rescaling strength `phi` in `[0..=1]` (`0` disables; active when `--cfg != 1`)."] #[arg(long, value_name = "F32", default_value_t = 0.0)] pub cfg_rescale: f32, $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @cfg_f32, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Classifier-free guidance scale [>= 0] (`1.0` disables CFG)."] #[arg(long, default_value_t = 1.0)] pub cfg: f32,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @seed_u64($def:expr, $doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long, default_value_t = $def)] pub seed: u64,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @opt_env($doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long, value_name = "ENV")] pub env: Option<String>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @infer_runtime, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Device and precision options."] #[command(flatten)] pub runtime: InferRuntimeArgs,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @infer_preset, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Inference preset (`fast`, `balanced`, `accurate`); explicit flags override individual preset settings."] #[arg(long, value_enum, default_value_t = PresetArg::Balanced)] pub preset: PresetArg,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @infer_iou, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "NMS IoU threshold [0..=1] [default: from --preset: 0.78 with dfl-rank/dfl-loop, else 0.70]."] #[arg(long)] pub iou: Option<f32>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @infer_fusion, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Post-NMS box fusion options."] #[command(flatten)] pub fusion: FusionArgs,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @infer_explicit, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Argument ids passed explicitly on the command line (populated by `main::parse`, not a CLI flag)."] #[arg(skip)] pub explicit: Vec<String>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @forecast_feedback, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Use previous-frame colors to suppress small RGB fluctuations (pixel models only)."] #[arg(long, conflicts_with = "vae")] pub color_feedback: bool, #[doc = "Correct RGB forecasts from local motion and texture in up to two prior frames (pixel models only)."] #[arg(long, conflicts_with_all = ["color_feedback", "vae"])] pub motion_feedback: bool, #[doc = "Flow initialization. Antithetic uses two solves per step for a single averaged forecast."] #[arg(long, value_enum, default_value = "gaussian")] pub forecast_noise: $crate::cli::ForecastNoiseArg,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @infer_iou_rank, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "FOLO v2 IoU-head pre-NMS score fusion exponent in [0, 1) (`0` disables pre-NMS IoU fusion and keeps raw\nclass scores intact for `--score dfl-rank`; default `0.5`)."] #[arg(long, default_value_t = folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA)] pub iou_alpha: f32, #[doc = "Post-rank IoU logit calibration blend weight in [0..=1] for `--score dfl-rank` on IoU-head models\n(`sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))`; requires `--iou-alpha 0`; `0` disables)."] #[arg(long, default_value_t = 0.0)] pub iou_rank_blend: f32, #[doc = "Runtime JSON DFL-Rank readout table (25-feature base or 27-feature IoU-aware from `bench/fusion/train_rank.py`);\nrequires `--score dfl-rank` (and `--iou-alpha 0` on an `iou_head` model for 27-feature tables)."] #[arg(long, value_name = "FILE")] pub rank_table: Option<std::path::PathBuf>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @infer_pyramid($c:expr, $cp:expr), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)*
+            #[doc = "Refine scores and edges after matching. Trained on FOLO-n COCO v6 with\n--pyramid-sizes 576,640,832,1152 --score dfl-rank --fusion sebf --iou 0.78 --max-det 1000.\nOther settings use the same readout. No extra model passes."]
+            #[arg(long, requires = "pyramid_sizes", conflicts_with_all = $c)]
+            pub refine_pyramid: bool,
+            #[doc = "Run the largest fourth view when the first two views suggest small objects or lack\na confident detection. Includes --refine-pyramid and runs at least three passes.\nRequires --pyramid-sizes with the largest side last. Tuned for 576,640,832,1152."]
+            #[arg(long, requires = "pyramid_sizes", conflicts_with_all = $c)]
+            pub adaptive_pyramid: bool,
+            #[doc = "Run exactly two views. From four strictly increasing --pyramid-sizes, run the first\nand choose one more from its detections. Positions two and four are mirrored.\nIncludes --refine-pyramid. Tuned for 576,640,832,1152 on FOLO-n COCO v6."]
+            #[arg(long, requires = "pyramid_sizes", conflicts_with_all = $cp)]
+            pub adaptive_pair: bool,
+        ] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @infer_edges($ce:expr, $ct:expr), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)*
+            #[doc = "Refine up to 32 boxes after one detector pass using RGB contrast near their edges.\nKeeps scores and classes unchanged. Fitted on COCO with Nano at 640 px, SEBF and DFL-Rank.\nOverrides --preset when given."]
+            #[arg(long, conflicts_with_all = $ce)]
+            pub refine_edges: bool,
+            #[doc = "Disable RGB edge refinement even when `--preset accurate` would otherwise enable it."]
+            #[arg(long, conflicts_with = "refine_edges")]
+            pub no_refine_edges: bool,
+            #[doc = "With `--refine-edges`: skip RGB edge refinement for detections whose area exceeds this fraction of the\nimage area `(0, 1]` (keeps large objects untouched while refining small and medium boxes)."]
+            #[arg(long, value_name = "FRAC", allow_negative_numbers = true, requires = "refine_edges")]
+            pub edge_max_area_frac: Option<f32>,
+            #[doc = "With `--refine-edges`: runtime JSON Box-Edges coefficient table emitted by\n`bench/fusion/train_edges.py --json` (replaces the built-in COCO table)."]
+            #[arg(long, value_name = "FILE", requires = "refine_edges", conflicts_with_all = $ct)]
+            pub edge_table: Option<std::path::PathBuf>,
+        ] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_conf_iou($cd:literal, $cdef:expr, $id:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $cd] #[arg(long, default_value_t = $cdef)] pub conf: f32, #[doc = $id] #[arg(long, default_value_t = 0.7)] pub iou: f32,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_out($doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long, visible_alias = "output", value_name = "PATH")] pub out: Option<std::path::PathBuf>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_seed($doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long, default_value_t = 0)] pub seed: u64,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_split_ep($sd:literal, $ed:literal, $conf:expr), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $sd] #[arg(long, value_enum, requires = "dataset", conflicts_with_all = $conf)] pub split: Option<$crate::cli::SplitArg>, #[doc = $ed] #[arg(long, requires = "dataset", conflicts_with_all = $conf)] pub episode: Option<usize>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_rl_io($wd:literal, $vd:literal, $dd:literal, $od:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $wd] #[arg(long, value_name = "PATH")] pub weights: std::path::PathBuf, #[doc = $vd] #[arg(long, value_name = "PATH")] pub vae: Option<std::path::PathBuf>, #[doc = $dd] #[arg(long, visible_alias = "data", value_name = "DIR")] pub dataset: std::path::PathBuf, #[doc = $od] #[arg(long, visible_alias = "out", value_name = "PATH")] pub output: std::path::PathBuf,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_io, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)*] @omni_model, @omni_vae, $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_dev_tc, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)*] @device, @omni_tc, $($r)*);
     };
     (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_model, $($r:tt)*) => {
         $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Path to a `.folo` (`folo.task = \"omni\"`) weights or checkpoint file."] #[arg(long, value_name = "PATH")] pub model: std::path::PathBuf,] $($r)*);
@@ -103,6 +183,9 @@ macro_rules! define_args {
     };
     (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @ds_from_to, $($r:tt)*) => {
         $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Format of the input."] #[arg(long, value_enum, default_value_t = $crate::cli::FormatArg::Auto)] pub from: $crate::cli::FormatArg, #[doc = "Target format [default: the input dataset's format]."] #[arg(long, value_enum)] pub to: Option<$crate::cli::TargetFormatArg>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @opt_f32($f:ident, $vn:literal, $doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long, value_name = $vn)] pub $f: Option<f32>,] $($r)*);
     };
     (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @minmax($lo:ident, $hi:ident, $vn:literal, $ty:ty, $desc:literal), $($r:tt)*) => {
         $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = concat!("Minimum ", $desc, ".")] #[arg(long, value_name = $vn, help = concat!("Minimum ", $desc))] pub $lo: Option<$ty>, #[doc = concat!("Maximum ", $desc, ".")] #[arg(long, value_name = $vn, help = concat!("Maximum ", $desc))] pub $hi: Option<$ty>,] $($r)*);

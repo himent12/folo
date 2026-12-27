@@ -7,7 +7,7 @@ use folo_vision::model::{FoloModel, HeadMode, ModelConfig};
 use folo_vision::preset::COCO_CLASSES;
 use serde_json::json;
 
-use super::common::{assert_match, assert_near, fastest_preset, s, vs, write_rgb};
+use super::common::{assert_match, assert_near, described_arg, fastest_preset, read_json, s, vs, write_rgb};
 use super::{first_file, run_err, run_last, run_ok, tiny_run};
 
 fn save_coco_named_model(path: &std::path::Path, head: HeadMode, imgsz: u32, coco_fit: bool) {
@@ -192,17 +192,12 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
     // Describe covers `folo profile`, `val`, and `predict` with accurate numeric defaults and conflicts.
     let desc = run_last(&["describe", "profile"], "");
     assert_eq!(desc["path"], "folo profile");
-    let prof_args = desc["args"].as_array().unwrap();
-    assert_eq!(prof_args.iter().find(|a| a["long"] == "--max-det").unwrap()["default"], json!("300"));
+    assert_eq!(described_arg(&desc, "max_det")["default"], json!("300"));
     for cmd in ["val", "predict"] {
-        let d = run_last(&["describe", cmd], "");
-        let fi = d["args"].as_array().unwrap().iter().find(|a| a["long"] == "--fusion-iou").unwrap();
-        assert_eq!(fi["default"], json!("0.75"), "{cmd} describe fusion_iou: {fi}");
+        assert_eq!(described_arg(&run_last(&["describe", cmd], ""), "fusion_iou")["default"], json!("0.75"));
     }
     let pred_desc = run_last(&["describe", "predict"], "");
-    let budget_arg =
-        pred_desc["args"].as_array().unwrap().iter().find(|a| a["long"] == "--budget-ms").unwrap();
-    let budget_conflicts = budget_arg["conflicts_with"].as_array().unwrap();
+    let budget_conflicts = described_arg(&pred_desc, "budget_ms")["conflicts_with"].as_array().unwrap();
     for flag in ["--thresholds", "--track"] {
         assert!(budget_conflicts.iter().any(|v| v == flag), "missing {flag} in {budget_conflicts:?}");
     }
@@ -270,7 +265,7 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
         &["val", "--model", s(best), "--data", s(&tiny.data), "--save-thresholds", s(&thr_path)],
         "--workers 1 --imgsz 64 --preset balanced",
     );
-    let saved_thr: serde_json::Value = serde_json::from_slice(&std::fs::read(&thr_path).unwrap()).unwrap();
+    let saved_thr: serde_json::Value = read_json(&thr_path);
     assert_eq!(saved_thr["calibration_settings"]["score"], json!("none"));
     let mis = run_last(
         &["predict", "--model", s(best), "--thresholds", s(&thr_path), s(&img)],

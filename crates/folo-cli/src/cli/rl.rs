@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Subcommand, ValueEnum};
 
+use super::bounds::impl_enum_map;
 use super::{AgentArg, EffortArg};
 
 /// `folo rl`: discover base models, list connected coding agents, generate procedural RL environments,
@@ -102,17 +103,9 @@ pub enum RlSpreadArg {
     /// Focus environments on hard and adversarial stress-test scenarios.
     Hard,
 }
-
-impl RlSpreadArg {
-    /// Wire string sent in `GenerateRlEnvsRequest::difficulty_spread`.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Curriculum => "curriculum",
-            Self::Uniform => "uniform",
-            Self::Hard => "hard",
-        }
-    }
-}
+impl_enum_map!(RlSpreadArg, "Wire string sent in `GenerateRlEnvsRequest::difficulty_spread`.", as_str -> &'static str {
+    Curriculum => "curriculum", Uniform => "uniform", Hard => "hard",
+});
 
 /// High-level training recipe preset for `folo rl train --preset`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]

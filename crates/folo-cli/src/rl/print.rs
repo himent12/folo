@@ -9,20 +9,17 @@ use crate::output::Out;
 
 pub(super) fn agents(agents: &[LabelAgent], out: Out) {
     for a in agents {
-        let id = a.id.as_str();
-        if a.available {
-            let ver = a.version.as_deref().unwrap_or("installed");
-            let model = a.default_model.as_deref().unwrap_or("its own");
-            let models: Vec<&str> = a.models.iter().map(|m| m.id.as_str()).collect();
-            out.human(format!(
-                "{id:<12} {ver} (default {model} at {} effort; models: {})",
-                a.default_effort.as_str(),
-                models.join(", ")
-            ));
-        } else {
-            let hint = a.hint.as_deref().map(|h| format!(": {h}")).unwrap_or_default();
-            out.human(format!("{id:<12} not installed{hint}"));
-        }
+        let models: Vec<&str> = a.models.iter().map(|m| m.id.as_str()).collect();
+        crate::label::print::print_agent_row(
+            a.id.as_str(),
+            a.available,
+            a.version.as_deref(),
+            a.default_model.as_deref(),
+            a.default_effort.as_str(),
+            &models,
+            a.hint.as_deref(),
+            out,
+        );
     }
 }
 
@@ -224,17 +221,11 @@ fn fmt_action_space(space: &WorldActionSpace) -> String {
 }
 
 fn fmt_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
     let b = bytes as f64;
-    if b >= GB {
-        format!("{:.1} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB", b / KB)
-    } else {
-        format!("{bytes} B")
+    for (unit, scale) in [("GB", 1024.0 * 1024.0 * 1024.0), ("MB", 1024.0 * 1024.0), ("KB", 1024.0)] {
+        if b >= scale {
+            return format!("{:.1} {unit}", b / scale);
+        }
     }
+    format!("{bytes} B")
 }
