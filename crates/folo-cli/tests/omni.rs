@@ -742,6 +742,23 @@ fn omni_readiness_baselines_and_weights_roundtrip() {
 
 #[test]
 fn omni_error_codes_and_invalid_args() {
+    for (cmd, flags, message) in [
+        ("diagnose", "--dataset unused --max-det 0 --nwd-weight 2", "--max-det must be at least 1, got 0"),
+        (
+            "plan",
+            "--image unused.jpg --policy-prior-fraction 2 --policy-prior-weight NaN",
+            "--policy-prior-fraction must be finite in 0..=1, got 2",
+        ),
+        (
+            "plan",
+            "--image unused.jpg --terminal-penalty=-1",
+            "--terminal-penalty must be finite and >= 0, got -1",
+        ),
+    ] {
+        let err = invalid_config(&["omni", cmd, "--model", "missing.folo"], flags);
+        assert_eq!(err["message"], message, "{cmd} {flags}");
+    }
+
     let dir = TestDir::new("cli-omni-errors");
     let (missing, model, bogus) =
         (dir.join("missing.folo"), dir.join("tiny_omni.folo"), dir.join("bogus.folo"));

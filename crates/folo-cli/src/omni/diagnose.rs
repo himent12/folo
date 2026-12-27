@@ -20,12 +20,12 @@ use crate::cli::bounds::POSITIVE_FLOAT;
 use crate::cli::{OmniDiagnoseArgs, SplitArg};
 use crate::output::{CliError, Out};
 use crate::world::rollout::{
-    check_new_out_file, check_non_neg_all, check_opt_paths, check_pos_all, check_pos_opt, check_unit_all,
+    check_new_out_file, check_non_neg_all, check_opt_paths, check_pos_opt, check_unit_all,
     write_pretty_json_atomic,
 };
 use crate::world::{
-    check_bound_f64, check_unit_f32, invalid_config, open_world_dataset, resolve_world_device,
-    world_data_error,
+    check_bound_f64, check_non_neg_f32, check_pos, check_unit_f32, invalid_config, open_world_dataset,
+    resolve_world_device, world_data_error,
 };
 
 use super::{LoadedOmniModel, load_omni_model, omni_error};
@@ -36,22 +36,16 @@ pub(super) fn diagnose(args: OmniDiagnoseArgs, out: Out) -> Result<(), CliError>
         ("--dataset", Some(args.dataset.as_path())),
         ("--vae", args.vae.as_deref()),
     ])?;
-    check_unit_all(&[
-        ("--conf", args.conf),
-        ("--nms-conf", args.nms_conf),
-        ("--iou", args.iou),
-        ("--nwd-weight", args.nwd_weight),
-    ])?;
+    check_unit_all(&[("--conf", args.conf), ("--nms-conf", args.nms_conf), ("--iou", args.iou)])?;
+    check_pos("--max-det", args.max_det as u64)?;
+    check_non_neg_f32("--center-radius", args.center_radius)?;
+    check_bound_f64("--nwd-scale", f64::from(args.nwd_scale), POSITIVE_FLOAT, "> 0")?;
     if let Some(a) = args.iou_alpha {
         check_unit_f32("--iou-alpha", a)?;
     }
-    check_non_neg_all(&[
-        ("--center-radius", args.center_radius),
-        ("--stal-min-px", args.stal_min_px),
-        ("--min-box-size", args.min_box_size),
-    ])?;
-    check_bound_f64("--nwd-scale", f64::from(args.nwd_scale), POSITIVE_FLOAT, "> 0")?;
-    check_pos_all(&[("--max-det", args.max_det), ("--batch", args.batch)])?;
+    check_non_neg_all(&[("--stal-min-px", args.stal_min_px), ("--min-box-size", args.min_box_size)])?;
+    check_unit_f32("--nwd-weight", args.nwd_weight)?;
+    check_pos("--batch", args.batch as u64)?;
     check_pos_opt(&[("--max-images", args.max_images)])?;
     check_new_out_file(args.out.as_deref(), "pick a new --out JSON path, or delete the existing file first")?;
 
@@ -147,7 +141,7 @@ pub(super) fn diagnose(args: OmniDiagnoseArgs, out: Out) -> Result<(), CliError>
     };
 
     if let Some(ref out_path) = args.out {
-        write_pretty_json_atomic("omni diagnose", out_path, &report, true)?;
+        write_pretty_json_atomic("omni diagnose", out_path, &report, "diagnose report", true)?;
     }
 
     out.record(&report);

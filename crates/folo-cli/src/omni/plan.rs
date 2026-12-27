@@ -22,8 +22,8 @@ use crate::world::rollout::{
     push_context_window,
 };
 use crate::world::{
-    check_non_neg_f32, describe_action_space, device_label, invalid_config, probe_env_action_space,
-    solver_name, validate_env_name,
+    check_non_neg_f32, check_unit_f32, describe_action_space, device_label, invalid_config,
+    probe_env_action_space, solver_name, validate_env_name,
 };
 
 use super::{
@@ -315,13 +315,10 @@ fn validate_plan_args(args: &OmniPlanArgs) -> Result<(), CliError> {
         ("--elites", args.elites),
         ("--denoise-steps", args.denoise_steps),
     ])?;
-    check_discount_and_penalty(args.discount, args.terminal_penalty)?;
+    check_discount_and_penalty(args.discount, args.terminal_penalty, ">= 0")?;
+    check_unit_f32("--policy-prior-fraction", args.policy_prior_fraction)?;
     check_non_neg_f32("--policy-prior-weight", args.policy_prior_weight)?;
-    check_unit_all(&[
-        ("--policy-prior-fraction", args.policy_prior_fraction),
-        ("--conf", args.conf),
-        ("--iou", args.iou),
-    ])
+    check_unit_all(&[("--conf", args.conf), ("--iou", args.iou)])
 }
 
 fn build_planner_config(

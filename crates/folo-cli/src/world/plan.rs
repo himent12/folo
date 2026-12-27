@@ -261,7 +261,7 @@ fn validate_plan_args(args: &WorldPlanArgs) -> Result<(), CliError> {
             args.temperature
         )));
     }
-    check_discount_and_penalty(args.discount, args.terminal_penalty)?;
+    check_discount_and_penalty(args.discount, args.terminal_penalty, ">= 0 in f32")?;
     if !bounds::NON_NEGATIVE_FLOAT.contains_f64(args.cfg) || !(args.cfg as f32).is_finite() {
         return Err(invalid_config(format!("--cfg must be finite and >= 0 in f32, got {}", args.cfg)));
     }

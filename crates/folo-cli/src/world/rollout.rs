@@ -139,18 +139,18 @@ pub(crate) fn write_pretty_json_atomic<T: Serialize>(
     command: &'static str,
     path: &Path,
     value: &T,
+    label: &str,
     normalize_api: bool,
 ) -> Result<(), CliError> {
+    let serialize_err = |e| rt_err("internal", format!("failed to serialize {label}: {e}"));
     let bytes = if normalize_api {
         let v = json::to_value(value)
-            .map_err(|e| rt_err("internal", format!("failed to normalize JSON report: {e}")))?;
-        let mut b = serde_json::to_vec_pretty(&v)
-            .map_err(|e| rt_err("internal", format!("failed to serialize JSON report: {e}")))?;
+            .map_err(|e| rt_err("internal", format!("failed to normalize {label}: {e}")))?;
+        let mut b = serde_json::to_vec_pretty(&v).map_err(serialize_err)?;
         b.push(b'\n');
         b
     } else {
-        serde_json::to_vec_pretty(value)
-            .map_err(|e| rt_err("internal", format!("failed to serialize JSON report: {e}")))?
+        serde_json::to_vec_pretty(value).map_err(serialize_err)?
     };
     write_bytes_atomic(command, path, &bytes)
 }
@@ -195,13 +195,17 @@ pub(crate) fn build_feedback_sample(
 }
 
 /// Shared validation of `--discount` and `--terminal-penalty` in `f32` precision for MPC planners.
-pub(crate) fn check_discount_and_penalty(discount: f64, terminal_penalty: f64) -> Result<(), CliError> {
+pub(crate) fn check_discount_and_penalty(
+    discount: f64,
+    terminal_penalty: f64,
+    penalty_bound: &str,
+) -> Result<(), CliError> {
     if !bounds::WORLD_DISCOUNT.contains_f64(discount) || (discount as f32) <= 0.0 || (discount as f32) > 1.0 {
         return Err(invalid_config(format!("--discount must be finite and in (0, 1], got {discount}")));
     }
     if !bounds::NON_NEGATIVE_FLOAT.contains_f64(terminal_penalty) || !(terminal_penalty as f32).is_finite() {
         return Err(invalid_config(format!(
-            "--terminal-penalty must be finite and >= 0 in f32, got {terminal_penalty}"
+            "--terminal-penalty must be finite and {penalty_bound}, got {terminal_penalty}"
         )));
     }
     Ok(())

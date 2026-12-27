@@ -44,12 +44,10 @@ pub(crate) fn resolve_store(
     let tls_ca = serve_lock::load_tls_ca(tls_ca)?;
     if let Some(url) = server {
         folo_client::check_base_url(url).map_err(|why| {
-            let err = usage_err(format!(
-                "--server (or FOLO_SERVER) must be a valid http:// or https:// URL of a `folo serve` ({why})"
-            ));
+            let message = "--server (or FOLO_SERVER) must be a valid http:// or https:// URL";
             match help_hint {
-                Some(h) => err.hint(h),
-                None => err,
+                Some(h) => usage_err(format!("{message} of a `folo serve` ({why})")).hint(h),
+                None => usage_err(format!("{message} ({why})")),
             }
         })?;
         return Ok(ResolvedStore::Http {

@@ -117,7 +117,7 @@ fn bench_with_model<M: OmniModel + 'static>(
         let report = evaluate_omni_entry(&bench_cfg, &mut entry).map_err(map_bench_err)?;
         let secs = t0.elapsed().as_secs_f64();
         if let Some(ref p) = args.out {
-            write_pretty_json_atomic("omni bench", p, &report, false)?;
+            write_pretty_json_atomic("omni bench", p, &report, "report JSON", false)?;
         }
         out.record(&report);
         emit_eval(&report, secs);
@@ -155,7 +155,7 @@ fn bench_with_model<M: OmniModel + 'static>(
     };
     let secs = t0.elapsed().as_secs_f64();
     if let Some(ref p) = args.out {
-        write_pretty_json_atomic("omni bench", p, &comparison, false)?;
+        write_pretty_json_atomic("omni bench", p, &comparison, "report JSON", false)?;
     }
     out.record(&comparison);
     emit_eval(&comparison.omni.report, secs);
@@ -206,7 +206,8 @@ fn load_external_detector(
     let file = ModelFile::open(&resolved).map_err(|e| crate::infer::weights_error("omni bench", path, e))?;
     let det_model = Detector::from_file_for_inference(&file, device, DType::F32)
         .map_err(|e| crate::engine::engine_error("omni bench", e.into()))?;
-    let remap = build_env_class_remap("--detector", env_name, det_model.classes(), det_model.num_classes())?;
+    let remap =
+        build_env_class_remap(ClassSource::Detector, env_name, det_model.classes(), det_model.num_classes())?;
     let pcfg = PredictConfig { imgsz: det_model.imgsz(), conf, iou, ..PredictConfig::default() };
     let predictor = Predictor::from_detector(det_model, pcfg)
         .map_err(|e| crate::engine::engine_error("omni bench", e))?;
@@ -218,8 +219,13 @@ fn load_external_detector(
     Ok((format!("{stem}+bytetrack"), adapter))
 }
 
+enum ClassSource {
+    Detector,
+    Checkpoint,
+}
+
 fn build_env_class_remap(
-    label: &str,
+    source: ClassSource,
     env_name: &str,
     classes: &[String],
     num_classes: usize,
@@ -227,32 +233,52 @@ fn build_env_class_remap(
     let env_classes = env_entity_classes(env_name).ok_or_else(|| {
         invalid_config(format!("environment `{env_name}` has no registered entity classes"))
     })?;
-    if num_classes != env_classes.len() {
-        return Err(invalid_config(format!(
-            "{label} has num_classes={num_classes}, but environment `{env_name}` has {} ({env_classes:?})",
-            env_classes.len()
-        )));
+    let count = env_classes.len();
+    if num_classes != count {
+        return Err(invalid_config(match source {
+            ClassSource::Detector => format!(
+                "--detector has num_classes={num_classes}, but environment `{env_name}` has {count} ({env_classes:?})"
+            ),
+            ClassSource::Checkpoint => format!(
+                "environment `{env_name}` has {count} entity classes ({env_classes:?}), but model has num_classes={num_classes}"
+            ),
+        }));
     }
     if classes.is_empty() || classes.iter().map(String::as_str).eq(env_classes.iter().copied()) {
         return Ok(None);
     }
-    if classes.len() != env_classes.len() {
-        return Err(invalid_config(format!(
-            "{label} classes ({classes:?}) length does not match environment `{env_name}` classes ({env_classes:?})"
-        )));
+    if classes.len() != count {
+        return Err(invalid_config(match source {
+            ClassSource::Detector => format!(
+                "--detector has {} classes ({classes:?}), but environment `{env_name}` has {count} ({env_classes:?})",
+                classes.len()
+            ),
+            ClassSource::Checkpoint => format!(
+                "checkpoint class_names ({classes:?}) length does not match environment `{env_name}` classes ({env_classes:?})"
+            ),
+        }));
     }
+    let label = match source {
+        ClassSource::Detector => "--detector classes",
+        ClassSource::Checkpoint => "checkpoint class_names",
+    };
     let mut remap = Vec::with_capacity(env_classes.len());
     let mut used = vec![false; env_classes.len()];
     for name in classes {
         let Some(pos) = env_classes.iter().position(|&c| c == name.as_str()) else {
             return Err(invalid_config(format!(
-                "{label} classes ({classes:?}) do not match environment `{env_name}` classes ({env_classes:?})"
+                "{label} ({classes:?}) do not match environment `{env_name}` classes ({env_classes:?})"
             )));
         };
         if used[pos] {
-            return Err(invalid_config(format!(
-                "{label} classes ({classes:?}) contain duplicate `{name}` for environment `{env_name}` ({env_classes:?})"
-            )));
+            return Err(invalid_config(match source {
+                ClassSource::Detector => {
+                    format!("--detector classes ({classes:?}) contain duplicate `{name}`")
+                }
+                ClassSource::Checkpoint => format!(
+                    "checkpoint class_names ({classes:?}) contain duplicate class `{name}` for environment `{env_name}` ({env_classes:?})"
+                ),
+            }));
         }
         used[pos] = true;
         remap.push(pos as u32);
@@ -436,8 +462,12 @@ pub(super) fn verify_env_compat(
         .map_err(|e| invalid_config(e.to_string()))?;
     let space = env.action_space();
     check_omni_action_space_compat(meta, &space, &format!("environment `{env_name}`"))?;
-    let remap =
-        build_env_class_remap("checkpoint", env_name, &meta.model.class_names, meta.model.num_classes)?;
+    let remap = build_env_class_remap(
+        ClassSource::Checkpoint,
+        env_name,
+        &meta.model.class_names,
+        meta.model.num_classes,
+    )?;
     Ok((space, remap))
 }
 
@@ -452,7 +482,7 @@ pub(super) fn infer_compatible_env(
             let space = env.action_space();
             if check_omni_action_space_compat(meta, &space, env_name).is_ok()
                 && let Ok(remap) = build_env_class_remap(
-                    "checkpoint",
+                    ClassSource::Checkpoint,
                     env_name,
                     &meta.model.class_names,
                     meta.model.num_classes,

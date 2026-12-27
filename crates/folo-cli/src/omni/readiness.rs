@@ -88,7 +88,7 @@ pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliErro
     let secs = t0.elapsed().as_secs_f64();
 
     if let Some(ref out_path) = args.out {
-        write_pretty_json_atomic("omni readiness", out_path, &scorecard, false)?;
+        write_pretty_json_atomic("omni readiness", out_path, &scorecard, "OmniRealWorldScorecard", false)?;
     }
 
     out.record(&scorecard);
