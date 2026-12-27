@@ -99,6 +99,7 @@ fn failed(code: &str, message: impl Into<String>) -> Halt {
     Halt::Failed(Outcome::failed(code, message))
 }
 
+/// Use a fixed worker endpoint or resolve one from a provisioned instance.
 pub(crate) enum Endpoint {
     Fixed(folo_cloud::Endpoint),
     Instance(String),
@@ -113,6 +114,7 @@ struct Synced {
 pub(crate) use launch::{boot_worker, mark_instance_running, provision_instance};
 pub(crate) use sync::{start_dedup_run, worker_run_name};
 
+/// Shared worker lifecycle and interruption hooks for cloud executors.
 pub(crate) trait CloudHost {
     type Halt;
     fn core(&self) -> &Core;
@@ -130,6 +132,7 @@ pub(crate) trait CloudHost {
     fn fail(&self, code: &str, msg: String) -> Self::Halt;
 }
 
+/// Throttle intermediate transfer events and always report completion.
 pub(crate) fn should_emit_progress(shown: &mut Option<Instant>, done: u64, total: u64) -> bool {
     if shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || done >= total {
         *shown = Some(Instant::now());

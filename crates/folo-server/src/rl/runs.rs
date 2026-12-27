@@ -357,6 +357,7 @@ impl RlRuns {
             &base.model.id,
             base.model.action_space.as_ref(),
             |eid| self.envs.get(eid),
+            |id, first| format!("'{id}' differs from '{first}'"),
         )?;
         if base.model.kind == RlBaseModelKind::World
             && let Ok(wmeta) = inspect_world_meta(&base.path)
@@ -656,6 +657,7 @@ pub(crate) fn validate_run_envs_and_space(
     base_id: &str,
     base_space: Option<&folo_api::WorldActionSpace>,
     get_env: impl Fn(&str) -> Result<folo_api::RlEnv>,
+    mismatch: impl Fn(&str, &str) -> String,
 ) -> Result<(Vec<folo_api::RlEnv>, ActionSpace)> {
     let mut envs = Vec::with_capacity(env_ids.len());
     let mut shared_space = None;
@@ -665,8 +667,8 @@ pub(crate) fn validate_run_envs_and_space(
         if let Some(ref first) = shared_space {
             if first != &data_space {
                 return Err(err_invalid_config(format!(
-                    "all selected environments must share the same action space ('{env_id}' differs from '{}')",
-                    env_ids[0]
+                    "all selected environments must share the same action space ({})",
+                    mismatch(env_id, &env_ids[0])
                 )));
             }
         } else {
@@ -721,7 +723,7 @@ pub(crate) fn build_queued_rl_run(
     }
 }
 
-pub(crate) fn default_rl_run_name(base_name: &str, preset: &str) -> String {
+fn default_rl_run_name(base_name: &str, preset: &str) -> String {
     let suffix = format!("rl-{preset}");
     let room = crate::store::MAX_RUN_NAME_CHARS.saturating_sub(suffix.chars().count() + 1);
     let base: String = base_name.chars().take(room).collect();

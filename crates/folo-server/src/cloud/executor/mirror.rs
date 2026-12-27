@@ -324,6 +324,7 @@ impl Exec {
     }
 }
 
+/// Publish a staged mirror file and report retries to the caller.
 pub(crate) fn publish(staged: &Path, dest: &Path, retrying: &mut dyn FnMut()) -> std::io::Result<()> {
     let placed = folo_nn::io::rename_over_observed(staged, dest, folo_nn::io::RenameRetry::DEFAULT, retrying);
     if placed.is_err() {

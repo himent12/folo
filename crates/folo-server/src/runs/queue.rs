@@ -368,6 +368,7 @@ impl Runs {
     }
 }
 
+/// Describe the queue change using the before and after positions.
 pub(crate) fn queue_move_log(mv: QueueMove, from: usize, to: usize, waiting: usize, busy: bool) -> String {
     let place = format!("{} of {waiting}", to + 1);
     match (mv, to == from) {
@@ -380,6 +381,7 @@ pub(crate) fn queue_move_log(mv: QueueMove, from: usize, to: usize, waiting: usi
     }
 }
 
+/// Report why this run cannot be moved in the queue.
 pub(crate) fn not_queued_err(id: &str, status: RunStatus, queued_what: &str) -> Error {
     let what = match status {
         RunStatus::Queued => queued_what.to_string(),

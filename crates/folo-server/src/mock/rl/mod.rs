@@ -17,19 +17,16 @@ use folo_api::{
     RegisterRlBaseModel, RlBaseModel, RlBaseModelKind, RlEnv, RlEnvDifficulty, RlEnvGenerator, RlEvent,
     RlPolicy, RlRun, RlRunConfig, RlRunIteration, RlRunMetrics, StatusEvent, WorldActionSpace,
 };
-use folo_data::world::ProceduralEnv;
+use folo_data::world::{EnvConfig, ProceduralEnv, ProceduralEnvSpec, create_env};
 use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
 use crate::rl::base_models::append_store_base_models;
 use crate::rl::envs::{
-    builtin_env_meta, builtin_envs, derive_default_objectives, instantiate_env_meta, render_preview_png,
-    validate_custom_env,
+    builtin_env_meta, builtin_envs, derive_default_objectives, render_preview_png, validate_custom_env,
 };
 use crate::rl::generate::{resolve_target_action_space, resolve_target_resolution};
-use crate::rl::runs::{
-    build_queued_rl_run, default_rl_run_name, validate_rl_run_config, validate_run_envs_and_space,
-};
+use crate::rl::runs::{build_queued_rl_run, validate_rl_run_config, validate_run_envs_and_space};
 use crate::rl::{
     RlEnvFilter, RlRunSseSubscription, RlStore, err_base_model_not_found, err_env_not_found,
     err_invalid_body, err_policy_in_use, err_policy_not_found, err_run_active, err_run_not_active,
@@ -339,8 +336,26 @@ impl RlStore for MockRl {
     }
 
     fn preview_env(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> {
-        let (mut env, _, _) = instantiate_env_meta(id, |id| self.get_env(id))?;
-        render_preview_png(env.as_mut(), seed, step)
+        if let Some(name) = id.strip_prefix("builtin:") {
+            let meta = builtin_env_meta(name).ok_or_else(|| err_env_not_found(id))?;
+            let mut env = create_env(
+                name,
+                EnvConfig {
+                    resolution: meta.resolution,
+                    fps: meta.fps,
+                    max_steps: meta.max_steps,
+                    continuous: None,
+                },
+            )
+            .map_err(|e| Error::internal(e.to_string()))?;
+            return render_preview_png(env.as_mut(), seed, step);
+        }
+        let meta = self.get_env(id)?;
+        let spec_val = meta.spec.ok_or_else(|| Error::internal(format!("mock env '{id}' missing spec")))?;
+        let spec: ProceduralEnvSpec =
+            serde_json::from_value(spec_val).map_err(|e| Error::internal(e.to_string()))?;
+        let mut env = ProceduralEnv::new(spec).map_err(|e| Error::internal(e.to_string()))?;
+        render_preview_png(&mut env, seed, step)
     }
 
     fn delete_env(&self, id: &str) -> Result<()> {
@@ -363,17 +378,20 @@ impl RlStore for MockRl {
     fn create_run(&self, store: &dyn Store, mut config: RlRunConfig) -> Result<RlRun> {
         validate_rl_run_config(&config)?;
         let base = self.find_base_model(store, &config.base_model_id)?;
-        let (env_metas, action_space) =
-            validate_run_envs_and_space(&config.env_ids, &base.id, base.action_space.as_ref(), |eid| {
-                self.get_env(eid)
-            })?;
+        let (env_metas, action_space) = validate_run_envs_and_space(
+            &config.env_ids,
+            &base.id,
+            base.action_space.as_ref(),
+            |eid| self.get_env(eid),
+            |id, _| format!("'{id}' differs"),
+        )?;
         let run_name = config
             .name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| default_rl_run_name(&base.name, config.preset.as_str()));
+            .unwrap_or_else(|| format!("{}-rl-{}", base.name, config.preset.as_str()));
         config.name = Some(run_name.clone());
 
         let mut guard = self.runs.write().unwrap();

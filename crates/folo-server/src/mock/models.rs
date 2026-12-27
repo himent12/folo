@@ -24,7 +24,7 @@ use folo_vision::{FoloModel, FoloV2Config, FoloV2Model};
 use crate::engine::engine_error;
 use crate::error::{Error, Result};
 use crate::models::{
-    check_val_params, checkpoint_profile_for_model, copy_canonical_samples, empty_profile_samples,
+    check_val_fields, checkpoint_profile_for_model, copy_canonical_samples, empty_profile_samples,
     profile_overrides, summarize_diagnostics,
 };
 use crate::store::{
@@ -265,7 +265,9 @@ pub(super) fn val_with_spec(
         check_val_diag_config(d)?;
     }
     check_val_inference_spec(&spec)?;
-    check_val_params(req.imgsz, spec.conf.unwrap_or(req.conf), spec.iou.unwrap_or(req.iou))?;
+    check_val_fields(req.imgsz, spec.conf.unwrap_or(req.conf), spec.iou.unwrap_or(req.iou), || {
+        "conf and iou must be in 0..=1".into()
+    })?;
     let ((model, arch_name), ds) = (store.model_with_arch(&req.model_id)?, store.dataset(&req.dataset_id)?);
     let meta = ds.meta();
     let images = match req.split {
@@ -574,6 +576,7 @@ impl MockStore {
         Ok(ExportResult { path: format!("mock://exports/{}.{ext}", m.name), bytes })
     }
 
+    /// Apply inference settings and return deterministic predictions for the mock store.
     pub(super) fn predict_impl(
         &self,
         mut input: PredictInput,

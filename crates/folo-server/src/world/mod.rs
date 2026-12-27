@@ -480,6 +480,7 @@ fn blit_rgb(dst: &mut Image, src: &Image, ox: usize, oy: usize) {
     }
 }
 
+/// Map out-of-memory failures to insufficient storage and other failures to internal errors.
 pub(crate) fn core_error_status(err: &impl std::fmt::Display, msg: String) -> Error {
     if err.to_string().to_ascii_lowercase().contains("out of memory") {
         Error::new(StatusCode::INSUFFICIENT_STORAGE, "gpu_out_of_memory", msg)

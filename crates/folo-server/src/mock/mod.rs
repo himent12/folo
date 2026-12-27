@@ -69,6 +69,7 @@ pub struct MockStore {
     rl: rl::MockRl,
 }
 
+/// Reject GPU ordinals other than the single mock adapter.
 pub(super) fn check_mock_gpu_ord(n: u32) -> Result<()> {
     if n != 0 {
         return Err(Error::new(

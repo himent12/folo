@@ -182,6 +182,7 @@ impl WorldModels {
         }
     }
 
+    /// Resolve the optional VAE reference associated with a world model.
     pub(crate) fn resolve_vae_for(
         &self,
         model_id: &str,
@@ -199,6 +200,7 @@ impl WorldModels {
         self.resolve_vae_path(vae_id)
     }
 
+    /// Find the codec file required by a stored latent model reference.
     pub(crate) fn resolve_model_vae_path(&self, mref: &WorldModelRef) -> Result<PathBuf> {
         self.resolve_vae_for(&mref.model.id, mref.vae_id.as_deref(), mref.vae_path.as_deref())
     }
@@ -636,6 +638,7 @@ pub(crate) use super::{
     parse_vae_id_opt, read_model_bytes,
 };
 
+/// Choose a validated model name from the supplied name, file path or fallback.
 pub(crate) fn resolve_display_name(given: Option<&str>, path: &Path, fallback: &str) -> Result<String> {
     match given.map(str::trim).filter(|s| !s.is_empty()) {
         Some(n) => {
@@ -651,6 +654,7 @@ pub(crate) fn resolve_display_name(given: Option<&str>, path: &Path, fallback: &
     }
 }
 
+/// Validated codec weights or flow metadata with an optional latent codec.
 pub(crate) enum ValidatedWorldWeights<V, L> {
     Vae(V),
     Flow(WorldWeightsMeta, Option<L>),

@@ -17,6 +17,7 @@ use super::agent::{Agent, AgentError, AgentRequest, CALL_TIMEOUT, Failure, POLL}
 use super::faults::{fault_hint, retry_after};
 use super::validate::check_model;
 
+/// The selected labeling agent, timeout, optional model and effort.
 pub(crate) type ResolvedAgent = (Arc<dyn Agent>, Duration, Option<String>, LabelEffort);
 
 /// Resolves an agent CLI, transient backoff, and validated `(model, effort)` (optionally checking `fast`).

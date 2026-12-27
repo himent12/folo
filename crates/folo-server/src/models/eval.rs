@@ -178,9 +178,19 @@ fn evaluate(path: &Path, dataset: &DatasetRef, device: Device) -> Result<ModelEv
 
 /// Validates `POST /api/val` thresholds and `imgsz` (`400 invalid_body`) before opening models or datasets.
 pub fn check_val_params(imgsz: Option<u32>, conf: f32, iou: f32) -> Result<()> {
+    check_val_fields(imgsz, conf, iou, || format!("conf and iou must be in 0..=1, got conf {conf} iou {iou}"))
+}
+
+/// Validate shared thresholds and dimensions with the caller's threshold diagnostic.
+pub(crate) fn check_val_fields(
+    imgsz: Option<u32>,
+    conf: f32,
+    iou: f32,
+    threshold_error: impl FnOnce() -> String,
+) -> Result<()> {
     let bad = |msg: String| Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg);
     if !(0.0..=1.0).contains(&conf) || !(0.0..=1.0).contains(&iou) {
-        return Err(bad(format!("conf and iou must be in 0..=1, got conf {conf} iou {iou}")));
+        return Err(bad(threshold_error()));
     }
     if let Some(s) = imgsz
         && (!s.is_multiple_of(32) || !(32..=4096).contains(&s))

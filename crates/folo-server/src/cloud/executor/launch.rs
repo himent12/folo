@@ -44,6 +44,7 @@ fn recover_launch_result(
     }
 }
 
+/// Select and launch a worker instance for a cloud run.
 pub(crate) fn provision_instance<H: CloudHost>(
     host: &mut H,
     disk_gb: impl FnOnce(&H) -> std::result::Result<u32, H::Halt>,
@@ -117,6 +118,7 @@ pub(crate) fn provision_instance<H: CloudHost>(
     Ok(Endpoint::Instance(provider_ref))
 }
 
+/// A connected worker with its advertised health and system information.
 pub(crate) struct BootedWorker {
     pub client: Client,
     pub health: Health,
@@ -126,6 +128,7 @@ pub(crate) struct BootedWorker {
     pub provisioned: bool,
 }
 
+/// Wait for the worker API and collect its health and system responses.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn boot_worker<H: CloudHost>(
     host: &mut H,

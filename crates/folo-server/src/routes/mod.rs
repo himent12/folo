@@ -501,6 +501,7 @@ pub(super) mod test_util {
         f1
     }
 
+    /// Check that a lagged status stream resumes with the latest snapshot.
     pub(crate) async fn verify_status_sse_lag_resync<S, B>(
         status: impl Fn(folo_api::RunStatus) -> SseFrame,
         log: impl Fn(&str) -> SseFrame,

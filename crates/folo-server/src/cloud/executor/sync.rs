@@ -179,6 +179,7 @@ impl Exec {
     }
 }
 
+/// Retry a transient worker request within the executor's interruption policy.
 pub(crate) fn retry_worker_call<H: CloudHost, T>(
     host: &H,
     what: &str,

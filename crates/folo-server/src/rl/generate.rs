@@ -494,6 +494,7 @@ pub(crate) fn resolve_target_action_space(
     })
 }
 
+/// Validate the generation count and normalize the goal text.
 pub(crate) fn check_generate_request(count: u32, goal: &str) -> Result<String> {
     if !(MIN_ENV_COUNT..=MAX_ENV_COUNT).contains(&count) {
         return Err(err_invalid_body(format!(
@@ -503,6 +504,7 @@ pub(crate) fn check_generate_request(count: u32, goal: &str) -> Result<String> {
     check_text("goal", goal, MAX_GOAL_CHARS)
 }
 
+/// Assemble a generated environment record from the tested procedural specification.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_agent_rl_env(
     id: String,

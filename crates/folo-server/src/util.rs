@@ -284,6 +284,7 @@ impl Rendezvous {
     }
 }
 
+/// Wait up to the test deadline for the given condition.
 #[cfg(test)]
 pub(crate) fn wait_until(cond: impl Fn() -> bool) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

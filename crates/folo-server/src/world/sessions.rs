@@ -94,6 +94,7 @@ pub(crate) struct SessionHeader {
 }
 
 impl SessionHeader {
+    /// Build the public session snapshot for this step and sampler.
     pub(crate) fn to_api(
         &self,
         step: u64,
@@ -119,6 +120,7 @@ impl SessionHeader {
         }
     }
 
+    /// Borrow the current session settings for an imagined rollout.
     pub(crate) fn rollout_spec(&self, start_step: u64, format: WorldStepFormat) -> RolloutSpec<'_> {
         RolloutSpec {
             session_id: &self.id,
@@ -131,6 +133,7 @@ impl SessionHeader {
         }
     }
 
+    /// Record the latest step and format its image for the response.
     pub(crate) fn finish_step(
         &mut self,
         step: u64,
@@ -145,6 +148,7 @@ impl SessionHeader {
         WorldStepResponse { session_id: self.id.clone(), step, frame, reward, done, latency_ms }
     }
 
+    /// Finish a rollout response and publish staged frames for URL output.
     pub(crate) fn finish_rollout(
         &mut self,
         start_step: u64,
@@ -158,6 +162,7 @@ impl SessionHeader {
         WorldRolloutResponse { session_id: self.id.clone(), start_step, branches, latency_ms }
     }
 
+    /// Resolve the reset context, seed and output settings.
     pub(crate) fn reset_target(&self, req: WorldResetRequest) -> (WorldSessionInit, u64, WorldStepFormat) {
         (
             req.init.unwrap_or_else(|| self.original_init.clone()),
@@ -167,6 +172,7 @@ impl SessionHeader {
     }
 }
 
+/// Treat termination and truncation as the end of an episode.
 pub(crate) fn is_terminal_done(d: DoneFlag) -> bool {
     matches!(d, DoneFlag::Terminated | DoneFlag::Truncated)
 }
@@ -238,6 +244,7 @@ impl<S: SessionActivity> BoundedSessionPool<S> {
         pool.sessions.get(id).cloned().ok_or_else(|| err_session_not_found(id))
     }
 
+    /// Apply an operation to a live session by identifier.
     pub(crate) fn with<R>(&self, id: &str, f: impl FnOnce(&mut S) -> Result<R>) -> Result<R> {
         let handle = self.lookup(id)?;
         let mut s = lock_m(&handle);
@@ -884,6 +891,7 @@ pub fn decode_init_base64(png_base64: &str, target_size: [u32; 2]) -> Result<Ima
     Ok(resize_if_needed(Image { width, height, data: rgb.into_raw() }, target_size))
 }
 
+/// Reuse the frame when its dimensions already match the target.
 pub(crate) fn resize_if_needed(img: Image, target_size: [u32; 2]) -> Image {
     if [img.width, img.height] == target_size {
         img
