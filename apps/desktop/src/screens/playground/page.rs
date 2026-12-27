@@ -341,4 +341,62 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn play_thresholds_virtualise_and_tab_reveals_focused_rows_in_both_directions() {
+        use crate::app::{Route, test_helpers::AppHarness};
+
+        let mut h = AppHarness::open_keys(1280., 800., crate::theme::Mode::Dark);
+        let classes: Vec<String> = (0..80).map(|i| format!("part_{i:02}")).collect();
+        h.drive_settle(|this, w, cx| {
+            this.navigate(Route::Playground, w, cx);
+        });
+        h.drive_settle(|this, _w, cx| {
+            if let Some(models) = this.store.models.ready_mut() {
+                for m in models.iter_mut() {
+                    m.classes = classes.clone();
+                }
+            }
+            this.play_thresholds.expanded = true;
+            cx.notify();
+        });
+
+        let (top_children, max_off) = h.read(|t| {
+            (t.play_thresh_scroll.children_count(), f32::from(t.play_thresh_scroll.max_offset().height))
+        });
+        assert!(
+            top_children > 0 && top_children < 40,
+            "expected threshold rows to be culled, mounted {top_children} children for 80 classes"
+        );
+        assert!(max_off > 1500.0, "expected full 80-row scrollable height, got max_off={max_off}");
+
+        // Tab forward from row 0 across the 210 px scrollport: reveal chain must scroll play_thresh_scroll down.
+        h.focus("play-cls-thr-dec-0");
+        for _ in 0..24 {
+            h.press_settle("tab");
+        }
+        h.assert_focused("play-cls-thr-dec-12");
+        let scrolled_down = h.read(|t| f32::from(-t.play_thresh_scroll.offset().y));
+        assert!(
+            scrolled_down > 0.0,
+            "Tab traversal past the 210 px threshold viewport should reveal focused rows (scroll_y={scrolled_down})"
+        );
+
+        // Start scrolled to the bottom on row 79 and Shift+Tab upward: reveal chain must scroll back up.
+        h.drive_settle(|this, _w, cx| {
+            this.play_thresh_scroll.set_offset(folo_ui::point(px(0.), px(-max_off)));
+            cx.notify();
+        });
+        h.focus("play-cls-thr-inc-79");
+        let bottom_y = h.read(|t| f32::from(-t.play_thresh_scroll.offset().y));
+        for _ in 0..24 {
+            h.press_settle("shift-tab");
+        }
+        h.assert_focused("play-cls-thr-inc-67");
+        let scrolled_up = h.read(|t| f32::from(-t.play_thresh_scroll.offset().y));
+        assert!(
+            scrolled_up < bottom_y,
+            "Shift+Tab upward past the threshold viewport should scroll back up (before={bottom_y}, after={scrolled_up})"
+        );
+    }
 }

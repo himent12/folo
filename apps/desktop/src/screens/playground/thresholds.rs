@@ -733,15 +733,42 @@ impl FoloApp {
         }
 
         let global_conf = self.play_conf;
-        let rows: Vec<AnyElement> = class_ids
-            .into_iter()
-            .map(|(cid, name)| {
+        let list_body = if class_ids.is_empty() {
+            let msg = if classes.is_empty() {
+                "Select a model to customize class thresholds."
+            } else {
+                "No classes match that filter."
+            };
+            div().pad(4.).child(xs(t.text_tertiary, msg)).into_any_element()
+        } else {
+            let vlist = crate::screens::kit::VirtualList { row_h: 28., gap: 2., pad: 0., overscan: 2 };
+            let accessible = window.accessibility_requested();
+            let total = class_ids.len();
+            let vis = vlist.window_for(total, &self.play_thresh_scroll, 210., accessible);
+            let focused_pos = self
+                .focus
+                .borrow()
+                .iter()
+                .find_map(|(k, fh)| {
+                    if !fh.is_focused(window) {
+                        return None;
+                    }
+                    k.strip_prefix("play-cls-thr-dec-")
+                        .or_else(|| k.strip_prefix("play-cls-thr-inc-"))
+                        .or_else(|| k.strip_prefix("play-cls-thr-rst-"))
+                        .and_then(|s| s.parse::<u32>().ok())
+                })
+                .and_then(|fc| class_ids.iter().position(|(cid, _)| *cid == fc));
+            let focus = focused_pos.map_or(0..0, |p| p.saturating_sub(1)..(p + 2).min(total));
+            let ranges = [0..total.min(1), vis.clone(), focus, total.saturating_sub(1)..total];
+            let rows = vlist.mount_ranges(total, ranges, |idx| {
+                let (cid, ref name) = class_ids[idx];
                 let overridden = self.play_thresholds.per_class.contains_key(&cid);
                 let eff = effective_conf(global_conf, &self.play_thresholds.per_class, cid);
                 let at_max = eff >= 1.0 - 1e-6;
                 let mut u = self.kit(window, cx);
-                let dec = thresh_step_btn(&mut u, t, cid, &name, -0.05, false);
-                let inc = thresh_step_btn(&mut u, t, cid, &name, 0.05, at_max);
+                let dec = thresh_step_btn(&mut u, t, cid, name, -0.05, false);
+                let inc = thresh_step_btn(&mut u, t, cid, name, 0.05, at_max);
                 let rst = overridden.then(|| {
                     let k = format!("play-cls-thr-rst-{cid}");
                     let el = hover_bg(t, center_box().id(SharedString::from(k.clone())).size(px(20.)))
@@ -761,12 +788,13 @@ impl FoloApp {
                     if overridden { t.class_on(cid, crate::theme::Surface::Panel) } else { t.text_tertiary };
                 row(6.)
                     .h(px(28.))
+                    .flex_none()
                     .px(px(6.))
                     .rounded(px(radius::SM))
                     .when(overridden, |d| d.bg(t.bg_inset))
                     .child(class_swatch(t, cid, 8.))
                     .child(
-                        xs(if overridden { t.text_primary } else { t.text_secondary }, name)
+                        xs(if overridden { t.text_primary } else { t.text_secondary }, name.clone())
                             .w_fix(68.)
                             .ellipsis(),
                     )
@@ -780,23 +808,16 @@ impl FoloApp {
                     .child(inc)
                     .children(rst)
                     .into_any_element()
-            })
-            .collect();
-
-        let list_body = if rows.is_empty() {
-            let msg = if classes.is_empty() {
-                "Select a model to customize class thresholds."
-            } else {
-                "No classes match that filter."
-            };
-            div().pad(4.).child(xs(t.text_tertiary, msg)).into_any_element()
-        } else {
+            });
+            let sync = vlist.sync_viewport(total, &self.play_thresh_scroll, vis, accessible);
             col(2.)
                 .id("play-thr-list")
+                .relative()
                 .max_h(px(210.))
                 .overflow_y_scroll()
                 .track_scroll(&self.play_thresh_scroll)
                 .children(rows)
+                .children(sync)
                 .into_any_element()
         };
 

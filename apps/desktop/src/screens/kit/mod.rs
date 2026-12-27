@@ -492,9 +492,146 @@ impl RowKeys {
     }
 }
 
+/// Fixed-height virtualised row window configuration (`row_h` + `gap`, optional top/bottom `pad`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VirtualList {
+    pub(crate) row_h: f32,
+    pub(crate) gap: f32,
+    pub(crate) pad: f32,
+    pub(crate) overscan: usize,
+}
+
+impl VirtualList {
+    #[inline]
+    pub(crate) fn stride(&self) -> f32 {
+        (self.row_h + self.gap).max(1.0)
+    }
+
+    /// Exact total content height for `total` rows (including inter-row `gap` and top/bottom `pad`).
+    pub(crate) fn total_height(&self, total: usize) -> f32 {
+        if total == 0 {
+            self.pad * 2.0
+        } else {
+            total as f32 * self.row_h + (total - 1) as f32 * self.gap + self.pad * 2.0
+        }
+    }
+
+    /// Spacer height replacing `skipped` hidden rows inside a `col(gap)` container.
+    ///
+    /// Replacing `k` rows and their `k` adjacent gaps with one spacer element (which itself gets one
+    /// flex `gap` from its neighbour) requires `k * (row_h + gap) - gap` pixels.
+    pub(crate) fn spacer_height(&self, skipped: usize) -> Option<f32> {
+        (skipped > 0).then(|| (skipped as f32 * self.stride() - self.gap).max(0.0))
+    }
+
+    /// Visible row index window `[start..end)` for `scroll_y` and `viewport_h` (including `overscan`).
+    pub(crate) fn visible_range(
+        &self,
+        total: usize,
+        scroll_y: f32,
+        viewport_h: f32,
+    ) -> std::ops::Range<usize> {
+        if total == 0 {
+            return 0..0;
+        }
+        let stride = self.stride();
+        let scroll_y = scroll_y.max(0.0);
+        let viewport_h = viewport_h.max(stride);
+        let first = ((scroll_y - self.pad).max(0.0) / stride).floor() as usize;
+        let last = ((scroll_y + viewport_h - self.pad).max(0.0) / stride).ceil() as usize;
+        first.saturating_sub(self.overscan).min(total)..last.saturating_add(self.overscan).min(total)
+    }
+
+    /// Computes the mounted window using the scroll handle's measured height (or `fallback_h` before
+    /// first layout) with upfront scroll-offset clamping. Returns `0..total` when `accessible` is true.
+    pub(crate) fn window_for(
+        &self,
+        total: usize,
+        scroll: &folo_ui::ScrollHandle,
+        fallback_h: f32,
+        accessible: bool,
+    ) -> std::ops::Range<usize> {
+        if accessible || total == 0 {
+            return 0..total;
+        }
+        let measured_h = f32::from(scroll.bounds().size.height);
+        let viewport_h = if measured_h > 0.0 { measured_h } else { fallback_h };
+        let max_scroll = (self.total_height(total) - viewport_h).max(0.0);
+        let scroll_y = f32::from(-scroll.offset().y).clamp(0.0, max_scroll);
+        self.visible_range(total, scroll_y, viewport_h)
+    }
+
+    /// Emits spacers and mounted rows for the union of `ranges`, preserving total scroll height.
+    pub(crate) fn mount_ranges(
+        &self,
+        total: usize,
+        mut ranges: impl AsMut<[std::ops::Range<usize>]>,
+        mut build_row: impl FnMut(usize) -> AnyElement,
+    ) -> Vec<AnyElement> {
+        let ranges = ranges.as_mut();
+        ranges.sort_by_key(|r| r.start);
+        let mut children = Vec::new();
+        let mut next = 0usize;
+        for range in ranges.iter() {
+            if range.is_empty() {
+                continue;
+            }
+            let end = range.end.min(total);
+            if end <= next {
+                continue;
+            }
+            let start = range.start.max(next).min(total);
+            if let Some(h) = self.spacer_height(start - next) {
+                children.push(div().h(px(h)).flex_none().into_any_element());
+            }
+            for idx in start..end {
+                children.push(build_row(idx));
+            }
+            next = end;
+        }
+        if let Some(h) = self.spacer_height(total.saturating_sub(next)) {
+            children.push(div().h(px(h)).flex_none().into_any_element());
+        }
+        children
+    }
+
+    /// Post-layout viewport resync canvas (out of flow so it adds zero height or flex gap).
+    /// Schedules one refresh if layout grows the scrollport or clamps the offset outside `built`.
+    pub(crate) fn sync_viewport(
+        &self,
+        total: usize,
+        scroll: &folo_ui::ScrollHandle,
+        built: std::ops::Range<usize>,
+        accessible: bool,
+    ) -> Option<AnyElement> {
+        (!accessible && total > 0).then(|| {
+            let scroll = scroll.clone();
+            let list = *self;
+            folo_ui::canvas(
+                move |_, window, _| {
+                    let post_h = f32::from(scroll.bounds().size.height);
+                    if post_h > 0.0 {
+                        let post_y = f32::from(-scroll.offset().y).max(0.0);
+                        let needed = list.visible_range(total, post_y, post_h);
+                        if needed.start < built.start || needed.end > built.end {
+                            window.on_next_frame(|w, _| w.refresh());
+                        }
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top(px(self.pad))
+            .left(px(self.pad))
+            .size_0()
+            .into_any_element()
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{fit_prefix, fixed_cols_width};
+    use super::{VirtualList, fit_prefix, fixed_cols_width};
 
     #[test]
     fn fit_prefix_and_fixed_cols_width_respect_breakpoints() {
@@ -507,5 +644,60 @@ mod tests {
         assert_eq!(fit_prefix(base_w + 262., &base, &opt, 100.), 2);
         assert_eq!(fit_prefix(base_w + 368., &base, &opt, 100.), 3);
         assert_eq!(fixed_cols_width(&base, &[(true, 60.), (false, 70.), (true, 90.)]), base_w + 76. + 106.);
+    }
+
+    #[test]
+    fn virtual_list_spacers_preserve_exact_height_with_and_without_gaps() {
+        for list in [
+            VirtualList { row_h: 32., gap: 0., pad: 0., overscan: 2 },
+            VirtualList { row_h: 28., gap: 2., pad: 0., overscan: 2 },
+            VirtualList { row_h: 32., gap: 0., pad: 4., overscan: 2 },
+        ] {
+            let total = 80;
+            let expected = list.total_height(total);
+            // Measure height of leading + mounted + middle + mounted + trailing spacers in a flex col(gap).
+            let cases: [&[std::ops::Range<usize>]; 5] = [
+                std::slice::from_ref(&(0..10)),
+                std::slice::from_ref(&(20..30)),
+                std::slice::from_ref(&(70..80)),
+                &[0..1, 25..32, 79..80],
+                &[0..1, 10..12, 40..48, 79..80],
+            ];
+            for ranges in cases {
+                let mut ranges = ranges.to_vec();
+                ranges.sort_by_key(|r| r.start);
+                let mut child_heights = Vec::new();
+                let mut next = 0usize;
+                for r in ranges {
+                    let end = r.end.min(total);
+                    if end <= next {
+                        continue;
+                    }
+                    let start = r.start.max(next);
+                    if let Some(h) = list.spacer_height(start - next) {
+                        child_heights.push(h);
+                    }
+                    for _ in start..end {
+                        child_heights.push(list.row_h);
+                    }
+                    next = end;
+                }
+                if let Some(h) = list.spacer_height(total - next) {
+                    child_heights.push(h);
+                }
+                let actual = child_heights.iter().sum::<f32>()
+                    + child_heights.len().saturating_sub(1) as f32 * list.gap
+                    + list.pad * 2.0;
+                assert!(
+                    (actual - expected).abs() < 1e-4,
+                    "height mismatch for {list:?}: actual={actual} expected={expected}"
+                );
+            }
+            assert_eq!(list.visible_range(0, 0., 200.), 0..0);
+            let top = list.visible_range(total, 0., 210.);
+            assert!(top.start == 0 && top.end < total);
+            let mid = list.visible_range(total, 600., 210.);
+            assert!(mid.start > 0 && mid.end < total);
+        }
     }
 }
