@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, vi } from 'vitest';
 import { hub, type Api } from '$lib/api/index';
 import { MockApi, type Scenario } from '$lib/api/mock';
 import type { Run } from '$lib/api/types';
+import { resetWasmProbe } from '$lib/inference/browser';
 import { prefs, THEMES_KEY } from '$lib/prefs';
 import { parse, router, type Route } from '$lib/router';
 import { buildPaletteItems } from '$lib/shell/commandPalette/providers';
@@ -71,6 +72,7 @@ function runCleanup(fn: (run: (step: () => void) => void) => void): void {
   let firstErr: unknown, hasErr = false;
   const run = (step: () => void) => { try { step(); } catch (err) { if (!hasErr) { firstErr = err; hasErr = true; } } };
   run(views.reset); run(() => vi.restoreAllMocks()); run(() => vi.unstubAllGlobals());
+  run(() => { activeWasmFallback = null; }); run(resetWasmProbe);
   run(subcase.reset); run(revokePendingBlobUrls); run(() => vi.useRealTimers());
   for (const t of [...toast.items]) run(() => toast.dismiss(t.id));
   run(() => toast.hold(false));
@@ -243,6 +245,27 @@ export function useRouteDom(opts: MockOptions, configure: (api: MockApi) => void
   };
 }
 
+// Keep the two optional module checks off happy-dom's localhost origin. Any
+// fetch supplied by a test takes precedence, including a plain function.
+const initialFetch = globalThis.fetch;
+let activeWasmFallback: typeof fetch | null = null;
+function stubWasmAssetChecks() {
+  if (globalThis.fetch !== initialFetch || vi.isMockFunction(initialFetch)) return;
+  const prefix = `${import.meta.env.BASE_URL}folo-wasm/folo_wasm`;
+  const fallback: typeof fetch = (input, init) => {
+    if (init?.method === 'HEAD' && (input === `${prefix}.js` || input === `${prefix}_bg.wasm`))
+      return Promise.resolve(new Response(null, { status: 503 }));
+    return initialFetch.call(globalThis, input, init);
+  };
+  activeWasmFallback = fallback;
+  vi.stubGlobal('fetch', fallback);
+}
+function releaseWasmAssetChecks() {
+  if (!activeWasmFallback) return;
+  if (globalThis.fetch === activeWasmFallback) globalThis.fetch = initialFetch;
+  activeWasmFallback = null;
+}
+
 export function openRoute(
   path: string, code: () => JSX.Element,
   opts: { api?: Scenario | Api; mode?: 'mock' | 'live'; features?: readonly string[] | null; bumpEpoch?: boolean; syncHistory?: boolean; flush?: boolean; replace?: boolean } = {},
@@ -255,6 +278,8 @@ export function openRoute(
   const hash = path.startsWith('#') ? path : `#${path}`;
   if (opts.syncHistory !== false) history.replaceState(history.state, '', hash);
   router.route = parse(hash);
+  if (['playground', 'label-video', 'world'].includes(router.route.name)) stubWasmAssetChecks();
+  else if (opts.replace !== false) releaseWasmAssetChecks();
   return { ...mountView(code, { flush: opts.flush }), api };
 }
 
