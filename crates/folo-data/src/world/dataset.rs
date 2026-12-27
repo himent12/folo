@@ -25,6 +25,30 @@ pub struct EpisodeTransitions {
     pub dones: Option<Vec<DoneFlag>>,
 }
 
+impl EpisodeTransitions {
+    pub(crate) fn with_capacity(space: &ActionSpace, cap: usize, has_rewards: bool, has_dones: bool) -> Self {
+        Self {
+            actions_discrete: if space.is_discrete() { Vec::with_capacity(cap) } else { Vec::new() },
+            actions_continuous: if space.is_continuous() {
+                Vec::with_capacity(cap * space.size())
+            } else {
+                Vec::new()
+            },
+            rewards: has_rewards.then(|| Vec::with_capacity(cap)),
+            dones: has_dones.then(|| Vec::with_capacity(cap)),
+        }
+    }
+
+    pub(crate) fn push_rd(&mut self, reward: Option<f32>, done: Option<DoneFlag>) {
+        if let Some(r) = &mut self.rewards {
+            r.push(reward.unwrap_or(0.0));
+        }
+        if let Some(d) = &mut self.dones {
+            d.push(done.unwrap_or(DoneFlag::Running));
+        }
+    }
+}
+
 /// Abstract read-only collection of world episodes for a single split.
 pub trait WorldDataset: Send + Sync {
     /// Number of episodes in this split.
@@ -468,6 +492,19 @@ pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+pub(crate) fn discover_episode_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
+    if dir.join("frames").is_dir() && dir.join("steps.jsonl").is_file() {
+        return Ok(vec![dir.to_path_buf()]);
+    }
+    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| DataError::io(dir, e))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    subdirs.sort();
+    Ok(subdirs)
+}
+
 fn load_frames_split(
     root: &Path,
     split: Split,
@@ -486,18 +523,7 @@ fn load_frames_split(
                 std::io::Error::new(std::io::ErrorKind::NotFound, "split directory does not exist"),
             ));
         }
-        let ep_dirs = if dir.join("frames").is_dir() && dir.join("steps.jsonl").is_file() {
-            vec![dir]
-        } else {
-            let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&dir)
-                .map_err(|e| DataError::io(&dir, e))?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_dir())
-                .collect();
-            subdirs.sort();
-            subdirs
-        };
-        for ep_dir in ep_dirs {
+        for ep_dir in discover_episode_dirs(&dir)? {
             episodes.push(scan_frames_episode(&ep_dir, manifest)?);
         }
     }
@@ -584,18 +610,14 @@ pub(crate) fn parse_steps_jsonl(
             lines.len()
         );
     }
-    let mut actions_discrete = if space.is_discrete() { Vec::with_capacity(lines.len()) } else { Vec::new() };
-    let mut actions_continuous =
-        if space.is_continuous() { Vec::with_capacity(lines.len() * space.size()) } else { Vec::new() };
-    let mut rewards = has_rewards.then(|| Vec::with_capacity(lines.len()));
-    let mut dones = has_dones.then(|| Vec::with_capacity(lines.len()));
+    let mut out = EpisodeTransitions::with_capacity(space, lines.len(), has_rewards, has_dones);
     let lbl = |line, message: String| DataError::Label { path: path.to_path_buf(), line, message };
     for (idx, line) in lines.iter().enumerate() {
         let ln = idx + 1;
         let parsed: StepJsonLine =
             serde_json::from_str(line).map_err(|e| lbl(ln, format!("invalid step JSON: {e}")))?;
         match (space, parsed.action) {
-            (ActionSpace::Discrete { .. }, Action::Discrete(a)) => actions_discrete.push(a),
+            (ActionSpace::Discrete { .. }, Action::Discrete(a)) => out.actions_discrete.push(a),
             (ActionSpace::Continuous { dim, .. }, Action::Continuous(vals)) => {
                 if vals.len() != *dim {
                     return Err(lbl(
@@ -603,18 +625,13 @@ pub(crate) fn parse_steps_jsonl(
                         format!("continuous action length {} != expected dim {dim}", vals.len()),
                     ));
                 }
-                actions_continuous.extend_from_slice(&vals);
+                out.actions_continuous.extend_from_slice(&vals);
             }
             _ => return Err(lbl(ln, "action kind does not match world.yaml action_space".into())),
         }
-        if let Some(ref mut rvec) = rewards {
-            rvec.push(parsed.reward.unwrap_or(0.0));
-        }
-        if let Some(ref mut dvec) = dones {
-            dvec.push(parsed.done.unwrap_or(DoneFlag::Running));
-        }
+        out.push_rd(parsed.reward, parsed.done);
     }
-    Ok(EpisodeTransitions { actions_discrete, actions_continuous, rewards, dones })
+    Ok(out)
 }
 
 /// One in-memory episode for [`InMemoryWorldDataset`].

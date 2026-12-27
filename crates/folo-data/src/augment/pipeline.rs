@@ -14,7 +14,7 @@ use super::photometric::{
 use crate::bbox::BBox;
 use crate::buffers::{self, scratch_u8};
 use crate::dataset::Dataset;
-use crate::error::{DataError, Result};
+use crate::error::Result;
 use crate::image::{Image, Sample};
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE, letterbox};
 use crate::ram_cache::Entry as RamEntry;
@@ -308,13 +308,10 @@ fn fetch_mosaic_parts<F: Fn(usize) -> Result<FetchedSample>>(
 
 fn check_output_size([ow, oh]: [u32; 2]) -> Result<()> {
     if ow == 0 || oh == 0 || ow > u32::MAX / 2 || oh > u32::MAX / 2 {
-        return Err(DataError::Config(format!(
-            "output size must be in 1..={} per side, got {ow}x{oh}",
-            u32::MAX / 2
-        )));
+        crate::error::bail_cfg!("output size must be in 1..={} per side, got {ow}x{oh}", u32::MAX / 2);
     }
     if u64::from(ow) * u64::from(oh) > (isize::MAX as u64) / 3 {
-        return Err(DataError::Config(format!("output {ow}x{oh} overflows the RGB buffer")));
+        crate::error::bail_cfg!("output {ow}x{oh} overflows the RGB buffer");
     }
     Ok(())
 }
@@ -364,13 +361,7 @@ fn image_to_planar_fused(
     flip_lr: bool,
     dst: &mut PlanarDst<'_>,
 ) {
-    let (w, h, stride) = (img.width as usize, img.height as usize, img.stride());
-    for_planar_bands(dst, w, h, |dy0, band| {
-        for bi in 0..band.rows(w) {
-            let off = if flip_ud { h - 1 - (dy0 + bi) } else { dy0 + bi } * stride;
-            rgb_row_to_planar_fused(&img.data[off..off + stride], hsv, flip_lr, &mut band.row_slices(bi, w));
-        }
-    });
+    mixup_to_planar_fused(img, img, 256, hsv, flip_ud, flip_lr, dst);
 }
 
 struct PostOps {
@@ -472,8 +463,7 @@ struct PrimaryPlaneResult<T> {
 
 enum PlaneOutcome {
     Fused(Option<VfmSamples>),
-    NeedsCopyPaste(Image, Option<VfmSamples>),
-    NeedsMixup(Image, Option<VfmSamples>),
+    Deferred { img: Image, vfm: Option<VfmSamples>, do_copy_paste: bool },
 }
 
 /// A transformed sample plus the letterbox geometry of its primary image.
@@ -743,13 +733,10 @@ impl TrainTransform {
             );
         }
         let render_or_warp = || if is_id { plane.render() } else { warp_plane(plane, &m, ow, oh) };
-        if self.mosaic && rng.chance(cfg.copy_paste) {
+        let do_copy_paste = self.mosaic && rng.chance(cfg.copy_paste);
+        if do_copy_paste || (self.mosaic && rng.chance(cfg.mixup)) {
             let vfm_out = warp_vfm_opt(vfm, vfm_tiles, &m, [ow, oh], false, false)?;
-            return Ok(PlaneOutcome::NeedsCopyPaste(render_or_warp(), vfm_out));
-        }
-        if self.mosaic && rng.chance(cfg.mixup) {
-            let vfm_out = warp_vfm_opt(vfm, vfm_tiles, &m, [ow, oh], false, false)?;
-            return Ok(PlaneOutcome::NeedsMixup(render_or_warp(), vfm_out));
+            return Ok(PlaneOutcome::Deferred { img: render_or_warp(), vfm: vfm_out, do_copy_paste });
         }
         let ops = PostOps::sample(cfg, boxes, rng);
         let vfm_out = warp_vfm_opt(vfm, vfm_tiles, &m, [ow, oh], ops.ud, ops.lr)?;
@@ -794,17 +781,26 @@ impl TrainTransform {
         )?;
         match outcome {
             PlaneOutcome::Fused(vfm_out) => Ok(meta.into_produced(boxes, weights, vfm_out)),
-            PlaneOutcome::NeedsCopyPaste(img, vfm_out) => self.finish_copy_paste_into_planar(
-                cfg, size, meta, img, boxes, weights, vfm_out, len, fetch, rng, dst, vfm,
-            ),
-            PlaneOutcome::NeedsMixup(img, vfm_out) => self.finish_mixup_into_planar(
-                cfg, size, meta, img, boxes, weights, vfm_out, len, fetch, rng, dst, vfm,
+            PlaneOutcome::Deferred { img, vfm: vfm_out, do_copy_paste } => self.finish_deferred_into_planar(
+                cfg,
+                size,
+                meta,
+                img,
+                boxes,
+                weights,
+                vfm_out,
+                do_copy_paste,
+                len,
+                fetch,
+                rng,
+                dst,
+                vfm,
             ),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_copy_paste_into_planar<F: Fn(usize) -> Result<FetchedSample>>(
+    fn finish_deferred_into_planar<F: Fn(usize) -> Result<FetchedSample>>(
         &self,
         cfg: &AugmentConfig,
         size: [u32; 2],
@@ -813,6 +809,7 @@ impl TrainTransform {
         boxes: Vec<BBox>,
         weights: Option<Vec<f32>>,
         mut vfm_out: Option<VfmSamples>,
+        do_copy_paste: bool,
         len: usize,
         fetch: &F,
         rng: &mut Rng,
@@ -820,72 +817,56 @@ impl TrainTransform {
         vfm: Option<&VfmContext<'_>>,
     ) -> Result<ProducedMeta> {
         let mut sample = Sample { image: img, boxes, weights };
-        if let Err(e) = apply_copy_paste_step(cfg, size, len, fetch, rng, &mut sample, vfm_out.as_mut(), vfm)
-        {
-            buffers::recycle(sample.image.data);
-            return Err(e);
-        }
-        let Sample { mut image, mut boxes, mut weights } = sample;
-        if self.mosaic && rng.chance(cfg.mixup) {
-            return self.finish_mixup_into_planar(
-                cfg, size, meta, image, boxes, weights, vfm_out, len, fetch, rng, dst, vfm,
-            );
-        }
-        let ops = PostOps::sample(cfg, &mut boxes, rng);
-        ops.finish_image(&mut image, &mut boxes, weights.as_mut(), rng, dst);
-        buffers::recycle(image.data);
-        if let Some(v) = vfm_out.as_mut() {
-            flip_vfm_in_place(v, ops.ud, ops.lr);
-        }
-        Ok(meta.into_produced(boxes, weights, vfm_out))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn finish_mixup_into_planar<F: Fn(usize) -> Result<FetchedSample>>(
-        &self,
-        cfg: &AugmentConfig,
-        size: [u32; 2],
-        meta: PrimaryMeta,
-        mut img: Image,
-        mut boxes: Vec<BBox>,
-        mut weights: Option<Vec<f32>>,
-        mut vfm_out: Option<VfmSamples>,
-        len: usize,
-        fetch: &F,
-        rng: &mut Rng,
-        dst: &mut PlanarDst<'_>,
-        vfm: Option<&VfmContext<'_>>,
-    ) -> Result<ProducedMeta> {
-        let (other, other_vfm) = match self.one(cfg, size, rng.below(len), len, fetch, rng, vfm) {
-            Ok(o) => o,
-            Err(e) => {
-                buffers::recycle(img.data);
+        let do_mixup = if do_copy_paste {
+            if let Err(e) =
+                apply_copy_paste_step(cfg, size, len, fetch, rng, &mut sample, vfm_out.as_mut(), vfm)
+            {
+                buffers::recycle(sample.image.data);
                 return Err(e);
             }
-        };
-        let wa = mixup_weight(rng);
-        extend_boxes_and_weights(
-            &mut boxes,
-            &mut weights,
-            &other.sample.boxes,
-            other.sample.weights.as_deref(),
-        );
-        if let (Some(v), Some(ov)) = (vfm_out.as_mut(), other_vfm.as_ref()) {
-            blend_mixup_vfm(v, ov, wa);
-        }
-        let ops = PostOps::sample(cfg, &mut boxes, rng);
-        if ops.blur || ops.gray {
-            let n = img.data.len().min(other.sample.image.data.len());
-            mixup_blend_u8(&mut img.data[..n], &other.sample.image.data[..n], wa);
-            buffers::recycle(other.sample.image.data);
-            ops.finish_image(&mut img, &mut boxes, weights.as_mut(), rng, dst);
-            buffers::recycle(img.data);
+            self.mosaic && rng.chance(cfg.mixup)
         } else {
-            mixup_to_planar_fused(&img, &other.sample.image, wa, ops.hsv.as_ref(), ops.ud, ops.lr, dst);
-            buffers::recycle(other.sample.image.data);
-            buffers::recycle(img.data);
-            ops.erase_planar(dst, &mut boxes, weights.as_mut(), size[0], size[1], rng);
-        }
+            true
+        };
+        let Sample { mut image, mut boxes, mut weights } = sample;
+        let ops = if do_mixup {
+            let (other, other_vfm) = match self.one(cfg, size, rng.below(len), len, fetch, rng, vfm) {
+                Ok(o) => o,
+                Err(e) => {
+                    buffers::recycle(image.data);
+                    return Err(e);
+                }
+            };
+            let wa = mixup_weight(rng);
+            extend_boxes_and_weights(
+                &mut boxes,
+                &mut weights,
+                &other.sample.boxes,
+                other.sample.weights.as_deref(),
+            );
+            if let (Some(v), Some(ov)) = (vfm_out.as_mut(), other_vfm.as_ref()) {
+                blend_mixup_vfm(v, ov, wa);
+            }
+            let ops = PostOps::sample(cfg, &mut boxes, rng);
+            if ops.blur || ops.gray {
+                let n = image.data.len().min(other.sample.image.data.len());
+                mixup_blend_u8(&mut image.data[..n], &other.sample.image.data[..n], wa);
+                buffers::recycle(other.sample.image.data);
+                ops.finish_image(&mut image, &mut boxes, weights.as_mut(), rng, dst);
+                buffers::recycle(image.data);
+            } else {
+                mixup_to_planar_fused(&image, &other.sample.image, wa, ops.hsv.as_ref(), ops.ud, ops.lr, dst);
+                buffers::recycle(other.sample.image.data);
+                buffers::recycle(image.data);
+                ops.erase_planar(dst, &mut boxes, weights.as_mut(), size[0], size[1], rng);
+            }
+            ops
+        } else {
+            let ops = PostOps::sample(cfg, &mut boxes, rng);
+            ops.finish_image(&mut image, &mut boxes, weights.as_mut(), rng, dst);
+            buffers::recycle(image.data);
+            ops
+        };
         if let Some(v) = vfm_out.as_mut() {
             flip_vfm_in_place(v, ops.ud, ops.lr);
         }

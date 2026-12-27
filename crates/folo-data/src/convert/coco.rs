@@ -1,18 +1,16 @@
 //! Spec-compliant COCO instances JSON export ([`export_coco`]).
 
 use crate::Split;
-use crate::dataset::{ImageEntry, LoadedDataset};
+use crate::dataset::LoadedDataset;
 use crate::error::{DataError, Result};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use super::{
-    LinkAttempt, clean_ext, copy, deterministic_entries, mkdir, next_unique_stem, probe_entry_sizes,
-    reserve_image, resolve_link_source, select_splits, validate_common_entries, validate_single_component,
-    write_file_atomic,
+    clean_ext, deterministic_entries, mkdir, probe_entry_sizes, reserve_and_materialize_images,
+    select_splits, validate_common_entries, write_file_atomic,
 };
 
 /// How [`export_coco`] handles source images.
@@ -148,9 +146,17 @@ pub fn export_coco(ds: &LoadedDataset, out: &Path, opts: &CocoExportOptions) -> 
             CocoImageMode::Copy | CocoImageMode::Link => {
                 let img_dir = out.join("images").join(split.as_str());
                 mkdir(&img_dir)?;
-                let (names, linked, copied) =
-                    materialize_images(&img_dir, &ordered, opts.images == CocoImageMode::Link)?;
-                (names, linked, copied, 0)
+                let mut taken = HashSet::with_capacity(ordered.len());
+                let (targets, linked, copied) = reserve_and_materialize_images(
+                    &ordered,
+                    &img_dir,
+                    None,
+                    opts.images == CocoImageMode::Link,
+                    true,
+                    &mut taken,
+                    sanitize_stem_and_ext,
+                )?;
+                (targets.into_iter().map(|(_, f)| f).collect(), linked, copied, 0)
             }
             CocoImageMode::Reference => {
                 let ann_base = canonical_existing(&ann_dir)?;
@@ -234,10 +240,10 @@ fn validate_entries(ds: &LoadedDataset, splits: &[Split], image_mode: CocoImageM
         for &split in splits {
             for e in ds.split(split).entries() {
                 if e.image.to_str().is_none() {
-                    return Err(DataError::Config(format!(
+                    crate::error::bail_cfg!(
                         "image path is not valid UTF-8 for COCO JSON: {}",
                         e.image.display()
-                    )));
+                    );
                 }
             }
         }
@@ -257,39 +263,6 @@ fn sanitize_stem_and_ext(p: &Path) -> (String, String) {
     (stem, clean_ext(p))
 }
 
-fn next_candidate_name(stem: &str, ext: &str, taken: &mut HashSet<String>, n: &mut usize) -> Result<String> {
-    let file_name = format!("{}.{ext}", next_unique_stem(stem, taken, n));
-    validate_single_component(&file_name)?;
-    Ok(file_name)
-}
-
-fn materialize_images(
-    img_dir: &Path,
-    ordered: &[&ImageEntry],
-    link: bool,
-) -> Result<(Vec<String>, usize, usize)> {
-    let (mut taken, mut names, mut copy_jobs, mut linked) =
-        (HashSet::with_capacity(ordered.len()), Vec::with_capacity(ordered.len()), Vec::new(), 0usize);
-    for e in ordered {
-        let src = if link { resolve_link_source(&e.image)? } else { e.image.clone() };
-        let (stem, ext) = sanitize_stem_and_ext(&e.image);
-        let mut n = 0usize;
-        loop {
-            let file_name = next_candidate_name(&stem, &ext, &mut taken, &mut n)?;
-            let dest = img_dir.join(&file_name);
-            match reserve_image(link.then_some(src.as_path()), &dest)? {
-                LinkAttempt::Linked => linked += 1,
-                LinkAttempt::CopyReserved => copy_jobs.push((src, dest)),
-                LinkAttempt::AlreadyExists => continue,
-            }
-            names.push(file_name);
-            break;
-        }
-    }
-    copy_jobs.par_iter().try_for_each(|(src, dest)| copy(src, dest))?;
-    Ok((names, linked, copy_jobs.len()))
-}
-
 fn reference_file_name(base: &Path, target: &Path) -> Result<String> {
     let target_norm = canonical_existing(target)?;
     crate::guard::check(&target_norm).map_err(|e| DataError::io(&target_norm, e))?;
@@ -304,7 +277,7 @@ fn reference_file_name(base: &Path, target: &Path) -> Result<String> {
         DataError::Config(format!("image path is not valid UTF-8 for COCO JSON: {}", target.display()))
     })?;
     if s.contains('\0') {
-        return Err(DataError::Config(format!("image path contains NUL byte: {}", target.display())));
+        crate::error::bail_cfg!("image path contains NUL byte: {}", target.display());
     }
     Ok(if cfg!(windows) { s.replace('\\', "/") } else { s.to_string() })
 }
@@ -390,7 +363,9 @@ mod tests {
                 .into_iter()
                 .map(|p| {
                     let (stem, ext) = sanitize_stem_and_ext(p);
-                    next_candidate_name(&stem, &ext, &mut taken, &mut 0).unwrap()
+                    let f = format!("{}.{ext}", super::super::next_unique_stem(&stem, &mut taken, &mut 0));
+                    super::super::validate_single_component(&f).unwrap();
+                    f
                 })
                 .collect();
         assert_eq!(got, vec!["a.jpg", "A_1.png", "image.jpg", "a_b.jpg"]);

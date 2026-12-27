@@ -122,13 +122,7 @@ pub(crate) fn pooled<R>(f: impl FnOnce() -> R) -> R {
                     tp.free = Vec::new();
                     release_pooled(released);
                 });
-                TLS_SCRATCH.with(|ts| {
-                    let mut ts = ts.borrow_mut();
-                    ts.u8s = Vec::new();
-                    ts.u32s = Vec::new();
-                    ts.file_buf = Vec::new();
-                    ts.box_buf = Vec::new();
-                });
+                TLS_SCRATCH.with(|ts| *ts.borrow_mut() = TlsScratch::default());
                 let mut pool = lock();
                 pool.users -= 1;
                 if pool.users == 0 {
@@ -155,36 +149,30 @@ fn class(len: usize) -> usize {
     len.div_ceil(quarter) * quarter
 }
 
+fn fit_len(mut b: Vec<u8>, len: usize) -> Vec<u8> {
+    b.truncate(len);
+    if b.len() < len {
+        b.resize(len, 0);
+    }
+    b
+}
+
 /// A buffer of `len` bytes whose contents are unspecified (left over from an earlier use, or zeros): for a caller
 /// that overwrites every byte.
 pub(crate) fn scratch(len: usize) -> Vec<u8> {
     if len < MIN_LEN || !POOLED.with(|p| p.get()) {
         return vec![0; len];
     }
-    let found = TLS_POOL.with(|tp| {
-        let mut tp = tp.borrow_mut();
-        let tp = &mut *tp;
-        take_from(&mut tp.free, &mut tp.bytes, len)
-    });
-    let found = found.or_else(|| {
-        let mut pool = lock();
-        let pool = &mut *pool;
-        take_from(&mut pool.free, &mut pool.bytes, len)
-    });
-    match found {
-        Some(mut b) => {
-            b.truncate(len);
-            if b.len() < len {
-                b.resize(len, 0);
-            }
-            b
-        }
-        None => {
-            let mut b = Vec::with_capacity(class(len));
-            b.resize(len, 0);
-            b
-        }
-    }
+    let found = TLS_POOL
+        .with(|tp| {
+            let tp = &mut *tp.borrow_mut();
+            take_from(&mut tp.free, &mut tp.bytes, len)
+        })
+        .or_else(|| {
+            let pool = &mut *lock();
+            take_from(&mut pool.free, &mut pool.bytes, len)
+        });
+    found.map_or_else(|| fit_len(Vec::with_capacity(class(len)), len), |b| fit_len(b, len))
 }
 
 /// A buffer of `len` zero bytes, as `vec![0; len]`.
@@ -212,21 +200,10 @@ pub(crate) fn scratch_box(len: usize) -> Vec<u8> {
         })
         .ok()
         .flatten();
-    match taken {
-        Some(mut b) => {
-            b.truncate(len);
-            if b.len() < len {
-                b.resize(len, 0);
-            }
-            b
-        }
-        None => {
-            let cap = class(len).min(TLS_BOX_BUF_MAX_BYTES);
-            let mut b = Vec::with_capacity(cap.max(len));
-            b.resize(len, 0);
-            b
-        }
-    }
+    taken.map_or_else(
+        || fit_len(Vec::with_capacity(class(len).min(TLS_BOX_BUF_MAX_BYTES).max(len)), len),
+        |b| fit_len(b, len),
+    )
 }
 
 /// Returns a buffer checked out by [`scratch_box`].

@@ -91,9 +91,13 @@ impl Letterbox {
     }
 
     /// Validates public [`Letterbox`] geometry fields and returns `(left, top, rw, rh)` inside `(ow, oh)`.
+    fn checked_window_for(&self, img: &Image) -> (usize, usize, usize, usize) {
+        assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
+        self.checked_window()
+    }
+
     fn checked_window(&self) -> (usize, usize, usize, usize) {
-        let [ow, oh] = self.out.map(|v| v as usize);
-        let [rw, rh] = self.resized.map(|v| v as usize);
+        let ([ow, oh], [rw, rh]) = (self.out.map(|v| v as usize), self.resized.map(|v| v as usize));
         assert!(
             self.pad[0].is_finite() && self.pad[1].is_finite() && self.pad[0] >= 0.0 && self.pad[1] >= 0.0,
             "invalid letterbox pad {:?}",
@@ -109,33 +113,22 @@ impl Letterbox {
 
     /// Resizes and pads `img` according to this geometry.
     pub fn apply(&self, img: &Image, pad_value: u8) -> Image {
-        assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
-        let (left, top, rw, rh) = self.checked_window();
+        let (left, top, rw, rh) = self.checked_window_for(img);
         let [ow, oh] = self.out;
         let stride = (ow as usize).checked_mul(3).expect("letterbox row stride overflow");
         let total = stride.checked_mul(oh as usize).expect("letterbox output size overflow");
         let rows = RowResizer::new(img, rw as u32, rh as u32);
         let mut out = Image { width: ow, height: oh, data: crate::buffers::scratch(total) };
-        if top > 0 {
-            out.data[..top * stride].fill(pad_value);
-        }
-        let bot_start = (top + rh) * stride;
-        if bot_start < out.data.len() {
-            out.data[bot_start..].fill(pad_value);
-        }
-        let left_bytes = left * 3;
-        let right_start = (left + rw) * 3;
-        let active = &mut out.data[top * stride..bot_start];
-        crate::par::for_bands(active, stride, |y0, band| {
+        let (top_off, bot_off, left_b, right_b) =
+            (top * stride, (top + rh) * stride, left * 3, (left + rw) * 3);
+        out.data[..top_off].fill(pad_value);
+        out.data[bot_off..].fill(pad_value);
+        crate::par::for_bands(&mut out.data[top_off..bot_off], stride, |y0, band| {
             let mut scratch = rows.band_scratch();
             for (i, row) in band.chunks_exact_mut(stride).enumerate() {
-                if left_bytes > 0 {
-                    row[..left_bytes].fill(pad_value);
-                }
-                if right_start < stride {
-                    row[right_start..].fill(pad_value);
-                }
-                rows.row_with_scratch(y0 + i, &mut row[left_bytes..right_start], &mut scratch);
+                row[..left_b].fill(pad_value);
+                row[right_b..].fill(pad_value);
+                rows.row_with_scratch(y0 + i, &mut row[left_b..right_b], &mut scratch);
             }
         });
         out
@@ -148,8 +141,7 @@ impl Letterbox {
     /// # Panics
     /// If the geometry was computed for another image size or any row index is `>= self.resized[1]`.
     pub fn apply_selected_rows(&self, img: &Image, selected_rows: &[usize]) -> Vec<u8> {
-        assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
-        let (_, _, rw, rh) = self.checked_window();
+        let (_, _, rw, rh) = self.checked_window_for(img);
         assert!(
             selected_rows.iter().all(|&y| y < rh),
             "apply_selected_rows: row index out of resized height {rh}"
@@ -190,33 +182,23 @@ impl Letterbox {
         row_fn: impl Fn(&RowResizer<'a>, usize, &mut [T], &mut [T], &mut [T], &mut crate::resize::RowScratch)
         + Sync,
     ) {
-        assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
+        let (left, top, rw, rh) = self.checked_window_for(img);
         let [ow, oh] = self.out.map(|v| v as usize);
-        let plane = ow * oh;
-        if plane == 0 {
+        if ow * oh == 0 {
             return;
         }
-        let (left, top, rw, rh) = self.checked_window();
         let rows = RowResizer::new(img, rw as u32, rh as u32);
         let (right, top_off, bot_off) = (left + rw, top * ow, (top + rh) * ow);
-        if top_off > 0 {
-            fill_3(&mut r[..top_off], &mut g[..top_off], &mut b[..top_off], pad);
-        }
-        if bot_off < plane {
-            fill_3(&mut r[bot_off..], &mut g[bot_off..], &mut b[bot_off..], pad);
-        }
+        fill_3(&mut r[..top_off], &mut g[..top_off], &mut b[..top_off], pad);
+        fill_3(&mut r[bot_off..], &mut g[bot_off..], &mut b[bot_off..], pad);
         let (ra, ga, ba) = (&mut r[top_off..bot_off], &mut g[top_off..bot_off], &mut b[top_off..bot_off]);
         let band = |y0: usize, r: &mut [T], g: &mut [T], b: &mut [T]| {
             let mut scratch = rows.band_scratch();
             for (i, ((r, g), b)) in
                 r.chunks_exact_mut(ow).zip(g.chunks_exact_mut(ow)).zip(b.chunks_exact_mut(ow)).enumerate()
             {
-                if left > 0 {
-                    fill_3(&mut r[..left], &mut g[..left], &mut b[..left], pad);
-                }
-                if right < ow {
-                    fill_3(&mut r[right..], &mut g[right..], &mut b[right..], pad);
-                }
+                fill_3(&mut r[..left], &mut g[..left], &mut b[..left], pad);
+                fill_3(&mut r[right..], &mut g[right..], &mut b[right..], pad);
                 row_fn(
                     &rows,
                     y0 + i,
@@ -250,7 +232,6 @@ impl Letterbox {
     /// # Panics
     /// If the geometry was computed for another image size, or `dst.len() != 3 * out_w * out_h`.
     pub fn apply_planar_f32(&self, img: &Image, pad_value: u8, scale: f32, dst: &mut [f32]) {
-        assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
         let [ow, oh] = self.out.map(|v| v as usize);
         let plane = ow * oh;
         assert_eq!(
@@ -292,35 +273,24 @@ impl Letterbox {
     /// # Panics
     /// If the geometry was computed for another image size, or `dst.len() != out_w * out_h`.
     pub fn apply_rgb0_u8(&self, img: &Image, pad_value: u8, dst: &mut [u32]) {
-        assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
+        let (left, top, rw, rh) = self.checked_window_for(img);
         let [ow, oh] = self.out.map(|v| v as usize);
         let plane = ow * oh;
         assert_eq!(dst.len(), plane, "rgb0 letterbox: dst holds {} words, not {ow} x {oh}", dst.len());
         if plane == 0 {
             return;
         }
-        let (left, top, rw, rh) = self.checked_window();
         let pad_word = u32::from_le_bytes([pad_value, pad_value, pad_value, 0]);
         let rows = RowResizer::new(img, rw as u32, rh as u32);
-        let right = left + rw;
-        let top_off = top * ow;
-        let bot_off = (top + rh) * ow;
-        if top_off > 0 {
-            dst[..top_off].fill(pad_word);
-        }
-        if bot_off < plane {
-            dst[bot_off..].fill(pad_word);
-        }
+        let (right, top_off, bot_off) = (left + rw, top * ow, (top + rh) * ow);
+        dst[..top_off].fill(pad_word);
+        dst[bot_off..].fill(pad_word);
         let active = &mut dst[top_off..bot_off];
         let band = |y0: usize, out: &mut [u32]| {
             let mut scratch = rows.band_scratch();
             for (i, drow) in out.chunks_exact_mut(ow).enumerate() {
-                if left > 0 {
-                    drow[..left].fill(pad_word);
-                }
-                if right < ow {
-                    drow[right..].fill(pad_word);
-                }
+                drow[..left].fill(pad_word);
+                drow[right..].fill(pad_word);
                 rows.row_rgb0_u32(y0 + i, &mut drow[left..right], &mut scratch);
             }
         };
@@ -328,8 +298,7 @@ impl Letterbox {
             band(0, active);
         } else {
             let band_rows = crate::par::band_rows(rh, 4 * ow, 64 * 1024);
-            let n = band_rows * ow;
-            active.par_chunks_mut(n).enumerate().for_each(|(t, o)| band(t * band_rows, o));
+            active.par_chunks_mut(band_rows * ow).enumerate().for_each(|(t, o)| band(t * band_rows, o));
         }
     }
 

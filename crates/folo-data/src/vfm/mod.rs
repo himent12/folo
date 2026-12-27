@@ -26,7 +26,7 @@ pub(crate) use warp::{
 };
 pub use warp::{VFM_P4_STRIDE, VFM_P5_STRIDE, VfmSample};
 
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, bail_cfg, bail_fmt};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -100,14 +100,14 @@ impl VfmBank {
             DataError::Format(format!("VFM bank {} total byte size overflows u64", crate::paths::shown(dir)))
         })?;
         if file_len != need_bytes {
-            return Err(DataError::Format(format!(
+            bail_fmt!(
                 "VFM features.bin at {} has {} bytes on disk, expected exactly {} ({} × {})",
                 crate::paths::shown(&bin_path),
                 file_len,
                 need_bytes,
                 meta.count,
                 meta.record_bytes
-            )));
+            );
         }
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -126,11 +126,7 @@ impl VfmBank {
             return Err(DataError::OutOfRange { index: slot, len: self.meta.count });
         }
         if buf.len() != self.meta.record_bytes {
-            return Err(DataError::Config(format!(
-                "VFM record buffer has {} bytes, expected {}",
-                buf.len(),
-                self.meta.record_bytes
-            )));
+            bail_cfg!("VFM record buffer has {} bytes, expected {}", buf.len(), self.meta.record_bytes);
         }
         let offset = (slot as u64) * (self.meta.record_bytes as u64);
         let bin_path = self.dir.join("features.bin");
@@ -139,10 +135,10 @@ impl VfmBank {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let scale = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
         if !(scale.is_finite() && scale > 0.0) {
-            return Err(DataError::Format(format!(
+            bail_fmt!(
                 "VFM record {slot} in {} has invalid scale {scale} (must be finite and > 0)",
                 crate::paths::shown(&bin_path)
-            )));
+            );
         }
         Ok(scale)
     }
@@ -187,35 +183,24 @@ impl VfmBank {
 fn validate_meta(meta: &VfmMeta, path: &Path) -> Result<()> {
     let shown = crate::paths::shown(path);
     if meta.version != 1 {
-        return Err(DataError::Format(format!(
-            "{shown}: unsupported VFM version {} (expected 1)",
-            meta.version
-        )));
+        bail_fmt!("{shown}: unsupported VFM version {} (expected 1)", meta.version);
     }
     if meta.dtype != "i8" {
-        return Err(DataError::Format(format!(
-            "{shown}: unsupported VFM dtype `{}` (expected `i8`)",
-            meta.dtype
-        )));
+        bail_fmt!("{shown}: unsupported VFM dtype `{}` (expected `i8`)", meta.dtype);
     }
     if meta.layout != "hwc" {
-        return Err(DataError::Format(format!(
-            "{shown}: unsupported VFM layout `{}` (expected `hwc`)",
-            meta.layout
-        )));
+        bail_fmt!("{shown}: unsupported VFM layout `{}` (expected `hwc`)", meta.layout);
     }
     if meta.grid_h == 0 || meta.grid_w == 0 || meta.channels == 0 {
-        return Err(DataError::Format(format!(
+        bail_fmt!(
             "{shown}: VFM dimensions ({}×{}×{}) must all be > 0",
-            meta.grid_h, meta.grid_w, meta.channels
-        )));
+            meta.grid_h,
+            meta.grid_w,
+            meta.channels
+        );
     }
     if meta.count != meta.files.len() {
-        return Err(DataError::Format(format!(
-            "{shown}: VFM count ({}) does not match files.len() ({})",
-            meta.count,
-            meta.files.len()
-        )));
+        bail_fmt!("{shown}: VFM count ({}) does not match files.len() ({})", meta.count, meta.files.len());
     }
     let payload = meta
         .grid_h
@@ -225,10 +210,13 @@ fn validate_meta(meta: &VfmMeta, path: &Path) -> Result<()> {
         .filter(|&n| n <= isize::MAX as usize)
         .ok_or_else(|| DataError::Format(format!("{shown}: VFM record_bytes overflows usize")))?;
     if meta.record_bytes != payload {
-        return Err(DataError::Format(format!(
+        bail_fmt!(
             "{shown}: VFM record_bytes ({}) != 4 + {}*{}*{} ({payload})",
-            meta.record_bytes, meta.grid_h, meta.grid_w, meta.channels
-        )));
+            meta.record_bytes,
+            meta.grid_h,
+            meta.grid_w,
+            meta.channels
+        );
     }
     Ok(())
 }
@@ -280,7 +268,7 @@ impl VfmStore {
     pub fn parse_spec(spec: &str) -> Result<Vec<PathBuf>> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
-            return Err(DataError::Config("vfm_dir must not be empty".into()));
+            bail_cfg!("vfm_dir must not be empty");
         }
         if Path::new(trimmed).is_dir() {
             return Ok(vec![PathBuf::from(trimmed)]);
@@ -289,7 +277,7 @@ impl VfmStore {
             && let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed)
         {
             if items.is_empty() {
-                return Err(DataError::Config("vfm_dir must not be empty".into()));
+                bail_cfg!("vfm_dir must not be empty");
             }
             return parse_dir_list(items.iter().map(String::as_str), spec, "directory list");
         }
@@ -326,7 +314,7 @@ impl VfmStore {
     /// Open and validate one or more `.fvfm` directories, requiring identical `(grid_h, grid_w, channels)`.
     pub fn open_dirs<P: AsRef<Path>>(dirs: &[P]) -> Result<Self> {
         if dirs.is_empty() {
-            return Err(DataError::Config("VfmStore requires at least one directory".into()));
+            bail_cfg!("VfmStore requires at least one directory");
         }
         let mut banks: Vec<VfmBank> = Vec::with_capacity(dirs.len());
         let mut total_count = 0usize;
@@ -335,7 +323,7 @@ impl VfmStore {
             if let Some(first) = banks.first() {
                 let (a, b) = (&first.meta, &bank.meta);
                 if (a.grid_h, a.grid_w, a.channels) != (b.grid_h, b.grid_w, b.channels) {
-                    return Err(DataError::Format(format!(
+                    bail_fmt!(
                         "VFM bank {} has shape {}×{}×{}, expected {}×{}×{} to match {}",
                         crate::paths::shown(&bank.dir),
                         b.grid_h,
@@ -345,7 +333,7 @@ impl VfmStore {
                         a.grid_w,
                         a.channels,
                         crate::paths::shown(&first.dir)
-                    )));
+                    );
                 }
             }
             total_count = total_count.saturating_add(bank.meta.count);
@@ -472,9 +460,7 @@ fn parse_dir_list<'a>(
         .map(|item| {
             let p = item.trim();
             if p.is_empty() {
-                return Err(DataError::Config(format!(
-                    "vfm_dir `{spec}` contains an empty entry in its {kind}"
-                )));
+                bail_cfg!("vfm_dir `{spec}` contains an empty entry in its {kind}");
             }
             Ok(PathBuf::from(p))
         })

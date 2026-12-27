@@ -9,6 +9,17 @@ use folo_data::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Shorthand training [`LoaderConfig`].
+pub fn loader_cfg(
+    batch_size: usize,
+    imgsz: u32,
+    workers: usize,
+    seed: u64,
+    augment: Option<AugmentConfig>,
+) -> LoaderConfig {
+    LoaderConfig { batch_size, imgsz, workers, seed, augment, ..Default::default() }
+}
+
 /// Permissive `AugmentConfig` that keeps tiny/clipped boxes for pixel-alignment checks.
 pub fn permissive(cfg: AugmentConfig) -> AugmentConfig {
     AugmentConfig { min_box_px: 0.0, min_area_ratio: 0.0, max_aspect: 1e9, ..cfg }

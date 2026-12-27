@@ -2,7 +2,7 @@
 //! sharing the process-wide 80% RAM budget with [`crate::ram_cache`].
 
 use crate::error::{DataError, Result};
-use crate::ram_cache::{RAM_CACHE_SHARE, RESERVED, Reservation, available_memory, gib};
+use crate::ram_cache::Reservation;
 use crate::simd::planar::rgb_to_planar_f32_scale;
 use crate::world::augment::{ResizeMode, resize_frame};
 use crate::world::dataset::{EpisodeTransitions, WorldDataset};
@@ -151,29 +151,18 @@ impl WorldRamCache {
             bail_cfg!("world RAM cache size must be non-zero, got {}x{}", size[0], size[1]);
         }
         let need = cache_bytes_with_mode(ds.as_ref(), size, cache_transitions, preserve_source_res);
-        let free = available_memory();
-        let reserved = Reservation::take(&RESERVED, need, free).map_err(|others| {
-            let held = if others > 0 {
-                format!(" (other RAM caches of this process hold {})", gib(others))
-            } else {
-                String::new()
-            };
-            let hint = if cache_transitions {
-                "run without CacheMode::Ram or at a smaller size"
-            } else {
-                "disable RAM caching (`--cache none`) or train at a smaller size"
-            };
-            DataError::Config(format!(
-                "world RAM cache needs {} for {} episodes at {}x{}, more than {:.0}% of the {} available to \
-                 this process{held}; {hint}",
-                gib(need),
-                ds.len(),
-                size[0],
-                size[1],
-                RAM_CACHE_SHARE * 100.0,
-                gib(free)
-            ))
-        })?;
+        let hint = if cache_transitions {
+            "run without CacheMode::Ram or at a smaller size"
+        } else {
+            "disable RAM caching (`--cache none`) or train at a smaller size"
+        };
+        let reserved = Reservation::take_shared(
+            need,
+            "world RAM cache",
+            &format!("for {} episodes at {}x{}", ds.len(), size[0], size[1]),
+            "available to this process",
+            hint,
+        )?;
         let n_eps = ds.len();
         Ok(WorldRamCache {
             ds,
@@ -349,33 +338,27 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockWorldDataset {
-        split: Split,
-        action_space: ActionSpace,
-        fps: f32,
-        resolution: [u32; 2],
-        has_rewards: bool,
-        has_dones: bool,
-        episodes: Vec<Vec<Image>>,
+        inner: crate::world::dataset::InMemoryWorldDataset,
         reads: AtomicUsize,
     }
 
     impl WorldDataset for MockWorldDataset {
-        crate::world::dataset::impl_world_dataset_meta!(fields);
+        crate::world::dataset::impl_world_dataset_meta!(delegate | self | &self.inner);
         fn len(&self) -> usize {
-            self.episodes.len()
+            self.inner.len()
         }
         fn episode_len(&self, ep: usize) -> usize {
-            self.episodes[ep].len()
+            self.inner.episode_len(ep)
         }
-        fn episode_id(&self, _ep: usize) -> &str {
-            "ep"
+        fn episode_id(&self, ep: usize) -> &str {
+            self.inner.episode_id(ep)
         }
         fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-            [self.episodes[ep][0].width, self.episodes[ep][0].height]
+            self.inner.episode_resolution(ep)
         }
         fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            Ok(self.episodes[ep][frame].clone())
+            self.inner.get_frame(ep, frame)
         }
         fn get_transitions(&self, _ep: usize) -> Result<EpisodeTransitions> {
             Err(DataError::Format("transitions unreadable".into()))
@@ -385,21 +368,38 @@ mod tests {
         }
     }
 
-    fn solid_img(w: u32, h: u32, rgb: [u8; 3]) -> Image {
-        Image { width: w, height: h, data: rgb.repeat((w * h) as usize) }
-    }
-
-    fn mock_ds(episodes: Vec<Vec<Image>>) -> Arc<MockWorldDataset> {
-        Arc::new(MockWorldDataset {
+    fn in_mem_ds(episodes: Vec<Vec<Image>>) -> crate::world::dataset::InMemoryWorldDataset {
+        crate::world::dataset::InMemoryWorldDataset {
             split: Split::Train,
             action_space: ActionSpace::Discrete { names: vec!["a".into(), "b".into()] },
             fps: 15.0,
             resolution: [4, 4],
             has_rewards: false,
             has_dones: false,
-            episodes,
-            reads: AtomicUsize::new(0),
-        })
+            episodes: episodes
+                .into_iter()
+                .enumerate()
+                .map(|(i, frames)| crate::world::dataset::InMemoryEpisode {
+                    id: format!("ep{i}"),
+                    transitions: EpisodeTransitions {
+                        actions_discrete: vec![0; frames.len().saturating_sub(1)],
+                        actions_continuous: Vec::new(),
+                        rewards: None,
+                        dones: None,
+                    },
+                    frames,
+                    meta_json: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn solid_img(w: u32, h: u32, rgb: [u8; 3]) -> Image {
+        Image { width: w, height: h, data: rgb.repeat((w * h) as usize) }
+    }
+
+    fn mock_ds(episodes: Vec<Vec<Image>>) -> Arc<MockWorldDataset> {
+        Arc::new(MockWorldDataset { inner: in_mem_ds(episodes), reads: AtomicUsize::new(0) })
     }
 
     fn sample_episodes() -> Vec<Vec<Image>> {
@@ -455,25 +455,10 @@ mod tests {
                 wide_data[(y * 8 + x) * 3 + if x < 4 { 0 } else { 2 }] = 255;
             }
         }
-        let mixed_ds = Arc::new(crate::world::dataset::InMemoryWorldDataset {
-            split: Split::Train,
-            action_space: ActionSpace::Discrete { names: vec!["a".into(), "b".into()] },
-            fps: 15.0,
-            resolution: [4, 4],
-            has_rewards: false,
-            has_dones: false,
-            episodes: vec![crate::world::dataset::InMemoryEpisode {
-                id: "ep0".into(),
-                frames: vec![solid_img(4, 4, [10, 20, 30]), Image { width: 8, height: 2, data: wide_data }],
-                transitions: EpisodeTransitions {
-                    actions_discrete: vec![0],
-                    actions_continuous: Vec::new(),
-                    rewards: None,
-                    dones: None,
-                },
-                meta_json: None,
-            }],
-        });
+        let mixed_ds = Arc::new(in_mem_ds(vec![vec![
+            solid_img(4, 4, [10, 20, 30]),
+            Image { width: 8, height: 2, data: wide_data },
+        ]]));
         assert!(mixed_ds.get_raw_rgb24(0, 0).is_some() && mixed_ds.get_raw_rgb24(0, 1).is_none());
         WorldRamCache::new_frames(mixed_ds, [4, 4], ResizeMode::Stretch)
             .unwrap()

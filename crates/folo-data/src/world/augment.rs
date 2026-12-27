@@ -33,6 +33,15 @@ pub enum ResizeMode {
     CenterCrop,
 }
 
+/// Computes scaled size `[rw, rh]` and top-left crop origin `[ox, oy]` for [`ResizeMode::CenterCrop`].
+#[inline]
+pub(crate) fn center_crop_geom([ow, oh]: [u32; 2], [tw, th]: [u32; 2]) -> ([u32; 2], [u32; 2]) {
+    let scale = (tw as f64 / ow as f64).max(th as f64 / oh as f64);
+    let rw = ((ow as f64 * scale).round() as u32).max(tw);
+    let rh = ((oh as f64 * scale).round() as u32).max(th);
+    ([rw, rh], [(rw - tw) / 2, (rh - th) / 2])
+}
+
 /// Resizes `img` to `[target_w, target_h]` according to `mode`.
 pub fn resize_frame(img: &Image, size: [u32; 2], mode: ResizeMode) -> Image {
     let [tw, th] = size;
@@ -43,20 +52,9 @@ pub fn resize_frame(img: &Image, size: [u32; 2], mode: ResizeMode) -> Image {
         ResizeMode::Stretch => resize(img, tw, th),
         ResizeMode::Letterbox => letterbox(img, tw, th, &LetterboxOptions::default()).0,
         ResizeMode::CenterCrop => {
-            let scale = (tw as f64 / img.width as f64).max(th as f64 / img.height as f64);
-            let rw = ((img.width as f64 * scale).round() as u32).max(tw);
-            let rh = ((img.height as f64 * scale).round() as u32).max(th);
+            let ([rw, rh], [ox, oy]) = center_crop_geom([img.width, img.height], [tw, th]);
             let scaled = resize(img, rw, rh);
-            let ox = ((rw - tw) / 2) as usize;
-            let oy = ((rh - th) / 2) as usize;
-            let src_stride = rw as usize * 3;
-            let dst_stride = tw as usize * 3;
-            let mut data = vec![0u8; dst_stride * th as usize];
-            for y in 0..th as usize {
-                let src_row = &scaled.data[(oy + y) * src_stride + ox * 3..][..dst_stride];
-                data[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(src_row);
-            }
-            Image { width: tw, height: th, data }
+            crop_rgb_slice(&scaled.data, [rw, rh], [ox, oy, tw, th])
         }
     }
 }

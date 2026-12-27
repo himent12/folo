@@ -4,8 +4,8 @@
 
 mod common;
 
-use common::loader::{assert_workers_parity, in_mem_ds, load_batches};
-use common::{TempDir, find_entry_weights, unpack_tar, write, write_png, write_yolo_ds};
+use common::loader::{assert_workers_parity, in_mem_ds, load_batches, loader_cfg};
+use common::{TempDir, find_entry_weights, sample, unpack_tar, write, write_png, write_yolo_ds};
 use folo_data::augment::{
     AugmentConfig, BoxFilter, TrainTransform, affine_sample, copy_paste, flip_lr, flip_ud, mixup,
     mosaic_affine, mosaic4, random_affine, random_erasing,
@@ -344,11 +344,7 @@ fn soft_weights_propagate_in_lockstep_through_all_augmentations_and_loader() {
     assert!(mx_ws[..lb_u.boxes.len()].iter().all(|&w| w == 1.0));
     assert_eq!(&mx_ws[lb_u.boxes.len()..], lb_w.weights.as_ref().unwrap().as_slice());
 
-    let mut cp_dst = Sample {
-        image: Image::new(64, 64, [10, 10, 10]),
-        boxes: vec![BBox::new(3, 0.15, 0.15, 0.2, 0.2)],
-        weights: None,
-    };
+    let mut cp_dst = sample(Image::new(64, 64, [10, 10, 10]), vec![BBox::new(3, 0.15, 0.15, 0.2, 0.2)]);
     let cp_donor = Sample {
         image: Image::new(64, 64, [200, 100, 50]),
         boxes: vec![
@@ -406,15 +402,7 @@ fn soft_weights_propagate_in_lockstep_through_all_augmentations_and_loader() {
         );
     }
 
-    let base_lcfg = LoaderConfig {
-        batch_size: 4,
-        imgsz: 64,
-        workers: 0,
-        seed: 42,
-        augment: Some(full_aug),
-        epochs: 10,
-        ..Default::default()
-    };
+    let base_lcfg = LoaderConfig { epochs: 10, ..loader_cfg(4, 64, 0, 42, Some(full_aug)) };
     let b0 = assert_workers_parity(&weighted_ds, &base_lcfg, &[2, 4], 0);
     for batch in &b0 {
         let ws = batch.target_weights.as_ref().expect("weighted dataset must emit target_weights");
@@ -612,12 +600,13 @@ fn soft_scores_preserved_across_curate_convert_pack_and_voc_fails_closed() {
         test: folo_data::FileDataset::new(Split::Test, ds0.classes.clone(), Vec::new()),
         ..ds0.clone()
     };
-    assert!(matches!(filter_dataset(&bad_ds, &FilterConfig::default()).unwrap_err(), DataError::Config(_)));
-    assert!(matches!(remap_classes(&bad_ds, &RemapConfig::default()).unwrap_err(), DataError::Config(_)));
-    assert!(matches!(
-        export_voc(&bad_ds, &t.join("voc_bad"), &VocExportOptions::default()).unwrap_err(),
-        DataError::Config(_)
-    ));
+    for bad_res in [
+        filter_dataset(&bad_ds, &FilterConfig::default()).map(|_| ()),
+        remap_classes(&bad_ds, &RemapConfig::default()).map(|_| ()),
+        export_voc(&bad_ds, &t.join("voc_bad"), &VocExportOptions::default()).map(|_| ()),
+    ] {
+        assert!(matches!(bad_res.unwrap_err(), DataError::Config(_)));
+    }
     let mut tar_bad = Vec::new();
     assert!(matches!(pack(&bad_ds, &mut tar_bad).unwrap_err(), DataError::Config(_)) && tar_bad.is_empty());
 }

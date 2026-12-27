@@ -9,7 +9,7 @@ pub(crate) mod raster;
 use crate::bbox::BBox;
 use crate::convert::{format_yolo_yaml, mkdir};
 use crate::dataset::{Dataset, Split};
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, bail_cfg};
 use crate::image::{ImageFormat, Sample, write_image};
 use crate::rng::Rng;
 use raster::{Background, Canvas, Paint, Prim, bounds_of, hsv_to_rgb, luma};
@@ -85,16 +85,13 @@ impl SyntheticConfig {
 
     fn kinds(&self) -> Result<Vec<usize>> {
         if self.classes.is_empty() {
-            return Err(DataError::Config("synthetic dataset needs at least one class".into()));
+            bail_cfg!("synthetic dataset needs at least one class");
         }
         if self.imgsz < 32 {
-            return Err(DataError::Config(format!(
-                "synthetic imgsz must be at least 32, got {}",
-                self.imgsz
-            )));
+            bail_cfg!("synthetic imgsz must be at least 32, got {}", self.imgsz);
         }
         if self.min_objects > self.max_objects {
-            return Err(DataError::Config("min_objects must not exceed max_objects".into()));
+            bail_cfg!("min_objects must not exceed max_objects");
         }
         for (name, f) in [
             ("empty_fraction", self.empty_fraction),
@@ -104,7 +101,7 @@ impl SyntheticConfig {
             ("val_fraction", self.val_fraction),
         ] {
             if !(0.0..=1.0).contains(&f) {
-                return Err(DataError::Config(format!("{name} must be in [0, 1], got {f}")));
+                bail_cfg!("{name} must be in [0, 1], got {f}");
             }
         }
         let mut kinds = Vec::with_capacity(self.classes.len());
@@ -113,17 +110,13 @@ impl SyntheticConfig {
                 DataError::Config(format!("unknown synthetic class {c:?}; available: {}", SHAPES.join(", ")))
             })?;
             if kinds.contains(&k) {
-                return Err(DataError::Config(format!("class {c:?} is listed twice")));
+                bail_cfg!("class {c:?} is listed twice");
             }
             kinds.push(k);
         }
         if !self.names.is_empty() {
             if self.names.len() != self.classes.len() {
-                return Err(DataError::Config(format!(
-                    "{} names for {} classes",
-                    self.names.len(),
-                    self.classes.len()
-                )));
+                bail_cfg!("{} names for {} classes", self.names.len(), self.classes.len());
             }
             check_names(&self.names)?;
         }
@@ -155,10 +148,10 @@ fn check_names(names: &[impl AsRef<str>]) -> Result<()> {
     for (i, n) in names.iter().enumerate() {
         let n = n.as_ref();
         if n.trim().is_empty() {
-            return Err(DataError::Config("class names must not be empty".into()));
+            bail_cfg!("class names must not be empty");
         }
         if names[..i].iter().any(|m| m.as_ref() == n) {
-            return Err(DataError::Config(format!("class {n:?} is listed twice")));
+            bail_cfg!("class {n:?} is listed twice");
         }
     }
     Ok(())
@@ -167,21 +160,21 @@ fn check_names(names: &[impl AsRef<str>]) -> Result<()> {
 /// Shapes for arbitrary class names, for [`SyntheticConfig::classes`].
 pub fn shapes_for(names: &[impl AsRef<str>]) -> Result<Vec<String>> {
     if names.is_empty() {
-        return Err(DataError::Config("synthetic dataset needs at least one class".into()));
+        bail_cfg!("synthetic dataset needs at least one class");
     }
     if names.len() > SHAPES.len() {
-        return Err(DataError::Config(format!(
+        bail_cfg!(
             "a synthetic dataset has at most {} classes (one per shape), got {}",
             SHAPES.len(),
             names.len()
-        )));
+        );
     }
     check_names(names)?;
     let shape_of = |n: &str| SHAPES.iter().position(|s| s.eq_ignore_ascii_case(n.trim()));
     let mut taken = [false; SHAPES.len()];
     for k in names.iter().filter_map(|n| shape_of(n.as_ref())) {
         if taken[k] {
-            return Err(DataError::Config(format!("two classes name the shape {:?}", SHAPES[k])));
+            bail_cfg!("two classes name the shape {:?}", SHAPES[k]);
         }
         taken[k] = true;
     }

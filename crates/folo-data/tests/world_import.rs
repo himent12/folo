@@ -1,12 +1,12 @@
 mod common;
 
-use common::world::{assert_world_clean as assert_clean, synth_frame, write_frames};
-use common::{save_img, write};
+use common::world::{assert_world_clean as assert_clean, cont, disc, synth_frame, write_frames};
+use common::{assert_err_contains, save_img, write};
 use folo_data::world::{
-    ActionLogMapping, ActionSpace, DoneFlag, EnvConfig, FlipActionMap, FrameCodec, ResizeMode,
-    SequenceAugmentConfig, TimestampAlignMode, TimestampUnit, VideoImportConfig, WorldDataset,
-    WorldImportConfig, WorldStorage, chunk_episode_ranges, create_env, import_episodes_jsonl,
-    import_frames_with_log, import_video_passive, import_video_with_log, infer_flip_action_map, open_world,
+    ActionLogMapping, DoneFlag, EnvConfig, FlipActionMap, FrameCodec, ResizeMode, SequenceAugmentConfig,
+    TimestampAlignMode, TimestampUnit, VideoImportConfig, WorldDataset, WorldImportConfig, WorldStorage,
+    chunk_episode_ranges, create_env, import_episodes_jsonl, import_frames_with_log, import_video_passive,
+    import_video_with_log, infer_flip_action_map, open_world,
 };
 use folo_data::{DataError, ImageFormat};
 use folo_test_support::TestDir;
@@ -76,10 +76,7 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
     )
     .unwrap();
     assert_eq!((r1.episodes, r1.frames, r1.transitions), ([1, 0, 0], [5, 0, 0], [4, 0, 0]));
-    assert_eq!(
-        r1.manifest.action_space,
-        ActionSpace::Discrete { names: vec!["left".into(), "right".into(), "stay".into()] }
-    );
+    assert_eq!(r1.manifest.action_space, disc(&["left", "right", "stay"]));
     assert_eq!(r1.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![1, 0, 2] }));
     assert_clean(&o1);
     let tr1 = open_world(&o1).unwrap().train.get_transitions(0).unwrap();
@@ -148,15 +145,7 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
         },
     )
     .unwrap();
-    assert_eq!(
-        r3.manifest.action_space,
-        ActionSpace::Continuous {
-            dim: 2,
-            names: vec!["action_0".into(), "action_1".into()],
-            low: vec![-0.75, -0.5],
-            high: vec![0.5, 0.8]
-        }
-    );
+    assert_eq!(r3.manifest.action_space, cont(&["action_0", "action_1"], &[-0.75, -0.5], &[0.5, 0.8]));
     assert_eq!(
         open_world(&o3).unwrap().train.get_transitions(0).unwrap().actions_continuous,
         vec![-0.75, 0.25, 0.0, 0.8, 0.5, -0.5]
@@ -181,7 +170,7 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
         "actions.csv",
         "timestamp_ms,action\n0,left\n120,right\n310,stay\n",
     );
-    let explicit = ActionSpace::Discrete { names: vec!["left".into(), "right".into(), "stay".into()] };
+    let explicit = disc(&["left", "right", "stay"]);
     for (mode, tag, want) in [
         (TimestampAlignMode::Nearest, "near", vec![0, 1, 1, 2]),
         (TimestampAlignMode::Previous, "prev", vec![0, 0, 1, 1]),
@@ -358,7 +347,7 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
     assert!(!dl.train.get_meta_json(0).unwrap().unwrap().contains("\"passive\""));
     assert_eq!(passive.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![0] }));
     let dp = open_world(&ov_passive).unwrap();
-    assert_eq!(dp.manifest.action_space, ActionSpace::Discrete { names: vec!["noop".into()] });
+    assert_eq!(dp.manifest.action_space, disc(&["noop"]));
     assert!(!dp.train.has_rewards() && !dp.train.has_dones());
     assert!(
         dp.train.get_meta_json(0).unwrap().expect("passive episode metadata").contains("\"passive\":true")
@@ -392,65 +381,37 @@ fn infer_flip_action_map_and_import_validation_regressions() {
         .validate(&sp)
         .unwrap();
     }
-    let cd = ActionSpace::Discrete {
-        names: [
-            "NOOP",
-            "steer_left",
-            "STEER_RIGHT",
-            "turnLeft",
-            "turnRight",
-            "down-left",
-            "down-right",
-            "upleft",
-            "upright",
-        ]
-        .map(Into::into)
-        .into(),
-    };
+    let cd = disc(&[
+        "NOOP",
+        "steer_left",
+        "STEER_RIGHT",
+        "turnLeft",
+        "turnRight",
+        "down-left",
+        "down-right",
+        "upleft",
+        "upright",
+    ]);
     assert_eq!(
         infer_flip_action_map(&cd),
         Some(FlipActionMap::Discrete { perm: vec![0, 2, 1, 4, 3, 6, 5, 8, 7] })
     );
-    for names in [vec!["noop", "left"], vec!["noop", "fire"]] {
-        assert_eq!(
-            infer_flip_action_map(&ActionSpace::Discrete {
-                names: names.into_iter().map(Into::into).collect()
-            }),
-            None
-        );
+    for names in [&["noop", "left"][..], &["noop", "fire"]] {
+        assert_eq!(infer_flip_action_map(&disc(names)), None);
     }
-    let cc = ActionSpace::Continuous {
-        dim: 9,
-        names: ["Steering", "throttle", "dx", "vx", "yaw", "turn", "pan", "x", "pitch"]
-            .map(Into::into)
-            .into(),
-        low: vec![-1.0; 9],
-        high: vec![1.0; 9],
-    };
+    let cc = cont(
+        &["Steering", "throttle", "dx", "vx", "yaw", "turn", "pan", "x", "pitch"],
+        &[-1.0; 9],
+        &[1.0; 9],
+    );
     assert_eq!(
         infer_flip_action_map(&cc),
         Some(FlipActionMap::ContinuousNegate { dims: vec![0, 2, 3, 4, 5, 6, 7] })
     );
     for (lo, hi) in [(0.0, 1.0), (-0.4, 0.8)] {
-        assert_eq!(
-            infer_flip_action_map(&ActionSpace::Continuous {
-                dim: 1,
-                names: vec!["steer".into()],
-                low: vec![lo],
-                high: vec![hi]
-            }),
-            None
-        );
+        assert_eq!(infer_flip_action_map(&cont(&["steer"], &[lo], &[hi])), None);
     }
-    assert_eq!(
-        infer_flip_action_map(&ActionSpace::Continuous {
-            dim: 2,
-            names: vec!["throttle".into(), "pitch".into()],
-            low: vec![0.0, -1.0],
-            high: vec![1.0, 1.0]
-        }),
-        None
-    );
+    assert_eq!(infer_flip_action_map(&cont(&["throttle", "pitch"], &[0.0, -1.0], &[1.0, 1.0])), None);
 
     // 2. Inline steps with next_frame + mixed resolution check.
     let sd = tmp.join("inline_steps");
@@ -481,12 +442,7 @@ fn infer_flip_action_map_and_import_validation_regressions() {
         save_img(&synth_frame(w, 16, i as u8 + 1), &mx.join(format!("frames/{i:06}.png")), ImageFormat::Png);
     }
     write(&mx.join("actions.csv"), "action\n0\n1\n");
-    assert!(
-        import_frames_with_log(&mx, &tmp.join("om_err"), &cfg0)
-            .unwrap_err()
-            .to_string()
-            .contains("target_size")
-    );
+    assert_err_contains(import_frames_with_log(&mx, &tmp.join("om_err"), &cfg0), "target_size");
     assert_eq!(
         import_frames_with_log(
             &mx,
@@ -506,15 +462,10 @@ fn infer_flip_action_map_and_import_validation_regressions() {
         &tj.join("episodes.jsonl"),
         "{\"episode_id\":\"e0\",\"frames\":[\"../outside/000000.png\",\"../outside/000001.png\"],\"actions\":[0]}\n",
     );
-    assert!(import_episodes_jsonl(&tj, &tmp.join("otj"), &cfg0).unwrap_err().to_string().contains("escapes"));
+    assert_err_contains(import_episodes_jsonl(&tj, &tmp.join("otj"), &cfg0), "escapes");
     let tf = tmp.join("tf");
     write(&tf.join("actions.csv"), "episode_id,action\n../outside,0\n../outside,1\n");
-    assert!(
-        import_episodes_jsonl(&tf, &tmp.join("otf"), &cfg0)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid episode id")
-    );
+    assert_err_contains(import_episodes_jsonl(&tf, &tmp.join("otf"), &cfg0), "invalid episode id");
 
     let bnd = log_episode(
         tmp.join("bnd"),
@@ -526,12 +477,7 @@ fn infer_flip_action_map_and_import_validation_regressions() {
     import_episodes_jsonl(
         &bnd,
         &obnd,
-        &WorldImportConfig {
-            action_space: Some(ActionSpace::Discrete {
-                names: vec!["left".into(), "right".into(), "stay".into()],
-            }),
-            ..cfg0.clone()
-        },
+        &WorldImportConfig { action_space: Some(disc(&["left", "right", "stay"])), ..cfg0.clone() },
     )
     .unwrap();
     assert_eq!(open_world(&obnd).unwrap().train.get_transitions(0).unwrap().actions_discrete, vec![0, 1]);
@@ -550,12 +496,7 @@ fn infer_flip_action_map_and_import_validation_regressions() {
         &sw,
         &osw2,
         &WorldImportConfig {
-            action_space: Some(ActionSpace::Continuous {
-                dim: 2,
-                names: vec!["throttle".into(), "steer".into()],
-                low: vec![0.0, -1.0],
-                high: vec![1.0, 1.0],
-            }),
+            action_space: Some(cont(&["throttle", "steer"], &[0.0, -1.0], &[1.0, 1.0])),
             ..cfg0.clone()
         },
     )

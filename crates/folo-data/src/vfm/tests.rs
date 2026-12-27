@@ -25,22 +25,16 @@ fn store_validation_lookup_multi_dir_and_concurrent_reads() {
     write_bank(&b1, gh, gw, c, &r1_ref);
     write_bank(&b2, gh, gw, c, &r2_ref);
 
-    let spec = format!("{}, {}", b1.display(), b2.display());
-    let store = Arc::new(VfmStore::open_spec(&spec).unwrap());
+    let store = Arc::new(VfmStore::open_spec(&format!("{}, {}", b1.display(), b2.display())).unwrap());
     assert_eq!((store.grid_h(), store.grid_w(), store.channels(), store.len()), (gh, gw, c, 24));
-    assert_eq!(
-        store.lookup_path(Path::new("/data/coco/train2017/000000000003.jpg")),
-        Some(VfmLoc { bank: 0, slot: 3 })
-    );
-    assert_eq!(
-        store.lookup_path(Path::new(r"C:\coco\other\000000000003.jpg")),
-        Some(VfmLoc { bank: 0, slot: 3 })
-    );
-    assert_eq!(
-        store.lookup_path(Path::new("/data/unlabeled2017/000000000020.jpg")),
-        Some(VfmLoc { bank: 1, slot: 4 })
-    );
-    assert_eq!(store.lookup_path(Path::new("/data/missing.jpg")), None);
+    for (p, want) in [
+        ("/data/coco/train2017/000000000003.jpg", Some(VfmLoc { bank: 0, slot: 3 })),
+        (r"C:\coco\other\000000000003.jpg", Some(VfmLoc { bank: 0, slot: 3 })),
+        ("/data/unlabeled2017/000000000020.jpg", Some(VfmLoc { bank: 1, slot: 4 })),
+        ("/data/missing.jpg", None),
+    ] {
+        assert_eq!(store.lookup_path(Path::new(p)), want, "{p}");
+    }
 
     // Concurrent multi-threaded reads across 8 threads must match exact records.
     let mut threads = Vec::new();
@@ -119,43 +113,36 @@ fn lookup_handles_deep_recursive_paths_leading_dot_slash_and_basename_collisions
     );
 
     let store = VfmStore::open_dirs(&[&b1, &b2]).unwrap();
+    for (p, want) in [
+        ("/mnt/datasets/images/site_a/cam1/2026/05/frame_001.jpg", Some(VfmLoc { bank: 0, slot: 0 })),
+        (r"D:\data\site_b\cam2\2026\05\frame_001.jpg", Some(VfmLoc { bank: 1, slot: 0 })),
+        ("/mnt/other/2026/05/frame_001.jpg", None),
+        ("/data/nested/sub/dup.jpg", Some(VfmLoc { bank: 1, slot: 1 })),
+        ("/data/unrelated/dup.jpg", None),
+        ("/anywhere/else/solo.jpg", Some(VfmLoc { bank: 0, slot: 1 })),
+    ] {
+        assert_eq!(store.lookup_path(Path::new(p)), want, "{p}");
+    }
+    for (n, want) in [
+        ("././site_a/cam1/2026/05/frame_001.jpg", Some(VfmLoc { bank: 0, slot: 0 })),
+        ("frame_001.jpg", None),
+        ("dup.jpg", Some(VfmLoc { bank: 0, slot: 2 })),
+        (r".\unique\dir\solo.jpg", Some(VfmLoc { bank: 0, slot: 1 })),
+    ] {
+        assert_eq!(store.lookup_name(n), want, "{n}");
+    }
 
-    // Depth-4 relative suffixes resolve unambiguously across arbitrary leading mount prefixes and `./`.
-    assert_eq!(
-        store.lookup_path(Path::new("/mnt/datasets/images/site_a/cam1/2026/05/frame_001.jpg")),
-        Some(VfmLoc { bank: 0, slot: 0 })
-    );
-    assert_eq!(
-        store.lookup_path(Path::new(r"D:\data\site_b\cam2\2026\05\frame_001.jpg")),
-        Some(VfmLoc { bank: 1, slot: 0 })
-    );
-    assert_eq!(store.lookup_name("././site_a/cam1/2026/05/frame_001.jpg"), Some(VfmLoc { bank: 0, slot: 0 }));
-
-    // Colliding basename with an unmatched directory path must return None (never silently pick wrong donor!).
-    assert_eq!(store.lookup_path(Path::new("/mnt/other/2026/05/frame_001.jpg")), None);
-    assert_eq!(store.lookup_name("frame_001.jpg"), None);
-
-    // Bare vs nested basename collision: exact bare lookup & nested suffix resolve, unrelated subdir returns None.
-    assert_eq!(store.lookup_name("dup.jpg"), Some(VfmLoc { bank: 0, slot: 2 }));
-    assert_eq!(store.lookup_path(Path::new("/data/nested/sub/dup.jpg")), Some(VfmLoc { bank: 1, slot: 1 }));
-    assert_eq!(store.lookup_path(Path::new("/data/unrelated/dup.jpg")), None);
-
-    // Unique basename still resolves cleanly from any path.
-    assert_eq!(store.lookup_path(Path::new("/anywhere/else/solo.jpg")), Some(VfmLoc { bank: 0, slot: 1 }));
-    assert_eq!(store.lookup_name(r".\unique\dir\solo.jpg"), Some(VfmLoc { bank: 0, slot: 1 }));
-
-    // Duplicate relative names across banks (e.g. `cam/frame.jpg` in both) must mask as ambiguous (`None`),
-    // while a longer unique suffix (`site_a/cam/frame.jpg`) still disambiguates cleanly.
-    let c1 = root.join("c1");
-    let c2 = root.join("c2");
+    let (c1, c2) = (root.join("c1"), root.join("c2"));
     write_bank(&c1, gh, gw, c, &[("cam/frame.jpg", 0.1, q(6)), ("site_a/cam/frame.jpg", 0.1, q(7))]);
     write_bank(&c2, gh, gw, c, &[("./cam/frame.jpg", 0.1, q(8))]);
     let dup_store = VfmStore::open_dirs(&[&c1, &c2]).unwrap();
-    assert_eq!(dup_store.lookup_name("cam/frame.jpg"), None);
-    assert_eq!(dup_store.lookup_path(Path::new("/data/b/cam/frame.jpg")), None);
     assert_eq!(
-        dup_store.lookup_path(Path::new("/mnt/site_a/cam/frame.jpg")),
-        Some(VfmLoc { bank: 0, slot: 1 })
+        (
+            dup_store.lookup_name("cam/frame.jpg"),
+            dup_store.lookup_path(Path::new("/data/b/cam/frame.jpg")),
+            dup_store.lookup_path(Path::new("/mnt/site_a/cam/frame.jpg")),
+        ),
+        (None, None, Some(VfmLoc { bank: 0, slot: 1 }))
     );
 }
 

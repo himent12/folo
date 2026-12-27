@@ -23,7 +23,7 @@ use rfs::RepeatFactorSampler;
 use crate::augment::{FetchedSample, ProducedMeta, TrainTransform};
 use crate::buffers;
 use crate::dataset::{Dataset, Issue, IssueKind};
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, bail_cfg};
 use crate::par;
 use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
@@ -169,9 +169,9 @@ impl DataLoader {
         canvas::check_config(&cfg)?;
         let side = cfg.imgsz;
         if canvases.len() != ds.len() || canvases.iter().any(|&size| !canvas::fits(size, side)) {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "expected one canvas per image with sides of at least 8 and at most {side}×{side} pixels in total"
-            )));
+            );
         }
         Self::new_inner(ds, cfg, [side, side], Some(Canvases::ByIndex(canvases.into_boxed_slice())))
     }
@@ -194,48 +194,38 @@ impl DataLoader {
         canvases: Option<Canvases>,
     ) -> Result<Self> {
         if cfg.batch_size == 0 {
-            return Err(DataError::Config("batch_size must be at least 1".into()));
+            bail_cfg!("batch_size must be at least 1");
         }
         let [ow, oh] = output_size;
         if ow.min(oh) < 8 {
-            let msg = if ow == oh {
-                format!("imgsz must be at least 8, got {ow}")
-            } else {
-                format!("output size sides must be at least 8, got {ow}x{oh}")
-            };
-            return Err(DataError::Config(msg));
+            if ow == oh {
+                bail_cfg!("imgsz must be at least 8, got {ow}");
+            }
+            bail_cfg!("output size sides must be at least 8, got {ow}x{oh}");
         }
         if !(cfg.multi_scale.is_finite() && (0.0..=0.5).contains(&cfg.multi_scale)) {
-            return Err(DataError::Config(format!(
-                "multi_scale must be finite and in [0, 0.5], got {}",
-                cfg.multi_scale
-            )));
+            bail_cfg!("multi_scale must be finite and in [0, 0.5], got {}", cfg.multi_scale);
         }
         if cfg.multi_scale_interval == 0 {
-            return Err(DataError::Config("multi_scale_interval must be at least 1".into()));
+            bail_cfg!("multi_scale_interval must be at least 1");
         }
         if !(cfg.repeat_factor_t.is_finite() && (0.0..=1.0).contains(&cfg.repeat_factor_t)) {
-            return Err(DataError::Config(format!(
-                "repeat_factor_t must be finite and in [0, 1], got {}",
-                cfg.repeat_factor_t
-            )));
+            bail_cfg!("repeat_factor_t must be finite and in [0, 1], got {}", cfg.repeat_factor_t);
         }
         if ow != oh && cfg.multi_scale > 0.0 {
-            return Err(DataError::Config(format!("multi_scale requires a square output, got {ow}x{oh}")));
+            bail_cfg!("multi_scale requires a square output, got {ow}x{oh}");
         }
         if ow != oh && ow.max(oh) > u32::MAX / 2 {
-            return Err(DataError::Config(format!("output {ow}x{oh} exceeds the mosaic size limit")));
+            bail_cfg!("output {ow}x{oh} exceeds the mosaic size limit");
         }
         if let Some(a) = &cfg.augment {
             a.validate().map_err(DataError::Config)?;
         }
         if ds.is_empty() {
-            return Err(DataError::Config("dataset is empty".into()));
+            bail_cfg!("dataset is empty");
         }
         if cfg.vfm_p4 && cfg.vfm.is_none() {
-            return Err(DataError::Config(
-                "LoaderConfig::vfm_p4 requires LoaderConfig::vfm to be set".into(),
-            ));
+            bail_cfg!("LoaderConfig::vfm_p4 requires LoaderConfig::vfm to be set");
         }
         if cfg.vfm.is_some() {
             check_vfm_output_size(output_size)?;
@@ -253,22 +243,22 @@ impl DataLoader {
             output_size
         };
         let elem_bytes = if cfg.u8_images { size_of::<u8>() } else { size_of::<f32>() };
-        let batch_bytes = (max_w as usize)
+        if (max_w as usize)
             .checked_mul(max_h as usize)
             .and_then(|p| p.checked_mul(3))
             .and_then(|slot| slot.checked_mul(cfg.batch_size))
             .and_then(|elems| elems.checked_mul(elem_bytes))
-            .filter(|&b| b <= isize::MAX as usize);
-        if batch_bytes.is_none() {
-            let msg = if ow == oh {
-                format!("batch_size {} at imgsz {} overflows batch buffer size", cfg.batch_size, max_w)
-            } else {
-                format!(
-                    "batch_size {} at size {}x{} overflows batch buffer size",
-                    cfg.batch_size, max_w, max_h
-                )
-            };
-            return Err(DataError::Config(msg));
+            .is_none_or(|b| b > isize::MAX as usize)
+        {
+            if ow == oh {
+                bail_cfg!("batch_size {} at imgsz {} overflows batch buffer size", cfg.batch_size, max_w);
+            }
+            bail_cfg!(
+                "batch_size {} at size {}x{} overflows batch buffer size",
+                cfg.batch_size,
+                max_w,
+                max_h
+            );
         }
         let rfs = (cfg.repeat_factor_t > 0.0)
             .then(|| RepeatFactorSampler::new(&*ds, cfg.repeat_factor_t))
@@ -386,9 +376,7 @@ impl DataLoader {
     pub fn epoch_shard(&self, epoch: u32, rank: usize, size: usize) -> Result<EpochIter> {
         let mut order = self.order(epoch);
         if rank >= size || size > order.len() || self.shared.cfg.drop_last {
-            return Err(DataError::Config(
-                "an epoch shard needs rank < size <= images and drop_last = false".into(),
-            ));
+            bail_cfg!("an epoch shard needs rank < size <= images and drop_last = false");
         }
         let (base, extra) = (order.len() / size, order.len() % size);
         let offset = rank * base + rank.min(extra);

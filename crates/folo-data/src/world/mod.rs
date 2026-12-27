@@ -77,16 +77,13 @@ pub use types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, W
 use crate::error::{DataError, Result};
 use std::path::Path;
 
+pub(crate) use crate::dataset::labels::strip_bom;
+pub(crate) use crate::error::{bail_cfg, bail_fmt};
+
 /// Guards `path` against the process-wide read confinement rule, mapping failures to [`DataError::Io`].
 #[inline]
 pub(crate) fn guard_io(path: &Path) -> Result<()> {
     crate::guard::check(path).map_err(|e| DataError::io(path, e))
-}
-
-/// Strips a leading UTF-8 BOM (`\u{feff}`), if present.
-#[inline]
-pub(crate) fn strip_bom(s: &str) -> &str {
-    s.strip_prefix('\u{feff}').unwrap_or(s)
 }
 
 /// Checked RGB24 byte count `width * height * 3`, returning `None` on overflow.
@@ -99,23 +96,7 @@ pub(crate) fn checked_rgb_bytes(width: u32, height: u32) -> Option<usize> {
 #[inline]
 pub(crate) fn check_closed_f32(label: &str, v: f32, lo: f32, hi: f32) -> Result<()> {
     if !v.is_finite() || v < lo || v > hi {
-        return Err(DataError::Config(format!("{label} must be finite in [{lo}, {hi}], got {v}")));
+        bail_cfg!("{label} must be finite in [{lo}, {hi}], got {v}");
     }
     Ok(())
 }
-
-/// Returns `Err(DataError::Config(format!(...)))`.
-macro_rules! bail_cfg {
-    ($($arg:tt)*) => {
-        return Err($crate::error::DataError::Config(format!($($arg)*)))
-    };
-}
-pub(crate) use bail_cfg;
-
-/// Returns `Err(DataError::Format(format!(...)))`.
-macro_rules! bail_fmt {
-    ($($arg:tt)*) => {
-        return Err($crate::error::DataError::Format(format!($($arg)*)))
-    };
-}
-pub(crate) use bail_fmt;

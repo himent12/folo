@@ -506,27 +506,36 @@ mod tests {
             }
         }
 
-        let cfg = WorldImportConfig {
-            val_fraction: 0.0,
-            test_fraction: 0.0,
-            fps: 10.0,
-            ..WorldImportConfig::default()
-        };
+        let cfg =
+            WorldImportConfig { val_fraction: 0.0, test_fraction: 0.0, fps: 10.0, ..Default::default() };
         let report = import_frames_passive(src.path(), out.path(), &cfg).unwrap();
-        assert_eq!(report.episodes, [2, 0, 0]);
-        assert_eq!(report.frames, [10, 0, 0]);
-        assert_eq!(report.transitions, [8, 0, 0]);
-        assert_eq!(report.manifest.action_space, ActionSpace::Discrete { names: vec!["noop".into()] });
-        assert!(!report.manifest.has_rewards);
-        assert!(!report.manifest.has_dones);
-        assert_eq!(report.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![0] }));
+        assert_eq!(
+            (
+                report.episodes,
+                report.frames,
+                report.transitions,
+                &report.manifest.action_space,
+                report.manifest.has_rewards,
+                report.manifest.has_dones,
+                &report.inferred_flip_action_map,
+            ),
+            (
+                [2, 0, 0],
+                [10, 0, 0],
+                [8, 0, 0],
+                &ActionSpace::Discrete { names: vec!["noop".into()] },
+                false,
+                false,
+                &Some(FlipActionMap::Discrete { perm: vec![0] }),
+            )
+        );
 
         let loaded = open_world(out.path()).unwrap();
-        assert_eq!(loaded.train.len(), 2);
         let tr0 = loaded.train.get_transitions(0).unwrap();
-        assert_eq!(tr0.actions_discrete, vec![0u32; 4]);
-        assert!(tr0.rewards.is_none());
-        assert!(tr0.dones.is_none());
+        assert_eq!(
+            (loaded.train.len(), tr0.actions_discrete, tr0.rewards, tr0.dones),
+            (2, vec![0u32; 4], None, None)
+        );
 
         let loader = SequenceLoader::new(
             Arc::new(loaded.train),
@@ -540,14 +549,13 @@ mod tests {
                     hsv: [0.0; 3],
                     flip_lr: 0.5,
                     flip_action_map: report.inferred_flip_action_map,
-                    ..SequenceAugmentConfig::default()
+                    ..Default::default()
                 }),
-                ..SequenceLoaderConfig::default()
+                ..Default::default()
             },
         )
         .unwrap();
         let batches: Vec<_> = loader.epoch(0).collect::<Result<Vec<_>>>().unwrap();
-        assert!(!batches.is_empty());
-        assert!(batches.iter().all(|b| b.actions_discrete.iter().all(|&a| a == 0)));
+        assert!(!batches.is_empty() && batches.iter().all(|b| b.actions_discrete.iter().all(|&a| a == 0)));
     }
 }

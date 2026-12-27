@@ -9,7 +9,7 @@ pub use voc::{VocExportOptions, VocExportReport, VocImageMode, VocSplitReport, e
 use crate::bbox::BBox;
 use crate::dataset::soft_scores::{SOFT_SCORES_FILE, format_sidecar_row, validate_entry_weights};
 use crate::dataset::{Dataset, ImageEntry, LoadedDataset};
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, bail_cfg};
 use crate::image::probe_size;
 use crate::{Format, Split};
 use rayon::prelude::*;
@@ -38,14 +38,11 @@ pub struct Converted {
 /// Writes `ds` to `out` in `to` format (`Yolo`, `Coco`, or `Voc`).
 pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> {
     if to == Format::Auto {
-        return Err(DataError::Config("convert needs a target format (yolo, coco, or voc)".into()));
+        bail_cfg!("convert needs a target format (yolo, coco, or voc)");
     }
     let [train, val, test] = ds.split_sizes();
     if train + val + test == 0 {
-        return Err(DataError::Config(format!(
-            "nothing to convert: {} has no readable images",
-            crate::paths::shown(&ds.root)
-        )));
+        bail_cfg!("nothing to convert: {} has no readable images", crate::paths::shown(&ds.root));
     }
     match to {
         Format::Coco => {
@@ -64,10 +61,9 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
             return Ok(Converted { root: r.root, format: Format::Voc, splits: r.splits, boxes: r.boxes });
         }
         Format::Yolo if train + val == 0 => {
-            return Err(DataError::Config(
+            bail_cfg!(
                 "a YOLO dataset needs train or val images, and this one only has test images (convert to coco instead)"
-                    .into(),
-            ));
+            );
         }
         _ => {}
     }
@@ -77,46 +73,160 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
             validate_entry_weights(e)?;
         }
     }
+    let split_slices = std::array::from_fn(|i| ds.split(Split::ALL[i]).entries());
+    let (splits, boxes, _) = write_yolo_dataset(
+        out,
+        split_slices,
+        &ds.classes,
+        &format!("# converted by FOLO from {}", ds.root.display()),
+        false,
+        |items| {
+            let names = unique_names(items.iter().map(|e| e.image.as_path()));
+            (names.into_iter().map(|(s, ext)| (s, ext, false)).collect(), 0)
+        },
+    )?;
+    Ok(Converted { root: out.to_path_buf(), format: to, splits, boxes })
+}
 
+pub(crate) trait YoloSplitItem: Sync {
+    fn source_index(&self) -> usize;
+    fn entry(&self) -> &ImageEntry;
+}
+
+impl YoloSplitItem for ImageEntry {
+    fn source_index(&self) -> usize {
+        0
+    }
+    fn entry(&self) -> &ImageEntry {
+        self
+    }
+}
+
+impl YoloSplitItem for (usize, ImageEntry) {
+    fn source_index(&self) -> usize {
+        self.0
+    }
+    fn entry(&self) -> &ImageEntry {
+        &self.1
+    }
+}
+
+fn open_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+fn copy_exclusive(from: &Path, to: &Path) -> Result<()> {
+    crate::guard::check(from).map_err(|e| DataError::io(from, e))?;
+    let mut src = std::fs::File::open(from).map_err(|e| DataError::io(from, e))?;
+    let mut dst = open_exclusive(to).map_err(|e| DataError::io(to, e))?;
+    std::io::copy(&mut src, &mut dst).map_err(|e| DataError::io(to, e))?;
+    Ok(())
+}
+
+fn write_exclusive(to: &Path, content: &[u8]) -> Result<()> {
+    open_exclusive(to).and_then(|mut dst| dst.write_all(content)).map_err(|e| DataError::io(to, e))
+}
+
+fn write_entry_resolving_os_aliases(
+    entry: &ImageEntry,
+    initial_stem: &str,
+    ext: &str,
+    img_dir: &Path,
+    lbl_dir: &Path,
+) -> Result<(String, bool)> {
+    crate::guard::check(&entry.image).map_err(|e| DataError::io(&entry.image, e))?;
+    let label_text = format_yolo_labels(&entry.boxes);
+    let (mut candidate, mut n) = (initial_stem.to_string(), 0usize);
+    loop {
+        let lbl_path = lbl_dir.join(format!("{candidate}.txt"));
+        match open_exclusive(&lbl_path) {
+            Ok(mut lbl_file) => {
+                let img_path = img_dir.join(format!("{candidate}{ext}"));
+                match open_exclusive(&img_path) {
+                    Ok(mut img_file) => {
+                        let mut src =
+                            std::fs::File::open(&entry.image).map_err(|e| DataError::io(&entry.image, e))?;
+                        std::io::copy(&mut src, &mut img_file).map_err(|e| DataError::io(&img_path, e))?;
+                        lbl_file.write_all(label_text.as_bytes()).map_err(|e| DataError::io(&lbl_path, e))?;
+                        return Ok((candidate, n > 0));
+                    }
+                    Err(e) => {
+                        drop(lbl_file);
+                        let _ = std::fs::remove_file(&lbl_path);
+                        if e.kind() != ErrorKind::AlreadyExists {
+                            return Err(DataError::io(&img_path, e));
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(DataError::io(&lbl_path, e)),
+            Err(_) => {}
+        }
+        n += 1;
+        candidate = format!("{initial_stem}_{n}");
+    }
+}
+
+/// Claims `out` and writes YOLO `images/`, `labels/`, `data.yaml`, and optional `soft_scores.jsonl`.
+/// Returns `(split_counts, total_boxes, renamed_collisions)`.
+pub(crate) fn write_yolo_dataset<T: YoloSplitItem>(
+    out: &Path,
+    splits: [&[T]; 3],
+    classes: &[String],
+    yaml_header: &str,
+    resolve_non_ascii_aliases: bool,
+    resolve_names: impl Fn(&[T]) -> (Vec<(String, String, bool)>, usize),
+) -> Result<([usize; 3], usize, usize)> {
     let claim = crate::unfinished::claim(out)?;
-    let (mut splits, mut boxes, mut yaml_splits) = ([0usize; 3], 0usize, String::new());
-    let mut sidecar = String::new();
+    let (mut split_counts, mut boxes, mut renamed) = ([0usize; 3], 0usize, 0usize);
+    let (mut yaml_splits, mut sidecar) = (String::new(), String::new());
     for split in Split::ALL {
-        let d = ds.split(split);
-        if d.is_empty() {
+        let items = splits[split as usize];
+        if items.is_empty() {
             continue;
         }
         let (img_dir, lbl_dir) =
             (out.join("images").join(split.as_str()), out.join("labels").join(split.as_str()));
         mkdir(&img_dir)?;
         mkdir(&lbl_dir)?;
-        let names = unique_names(d.entries().iter().map(|e| e.image.as_path()));
-        d.entries().par_iter().zip(&names).try_for_each(|(e, name)| copy(&e.image, &img_dir.join(name)))?;
-        d.entries().par_iter().zip(&names).try_for_each(|(e, name)| {
-            let p = lbl_dir.join(Path::new(name).with_extension("txt"));
-            std::fs::write(&p, format_yolo_labels(&e.boxes)).map_err(|err| DataError::io(&p, err))
-        })?;
-        for (e, name) in d.entries().iter().zip(&names) {
-            append_sidecar_row(&mut sidecar, e.weights.as_deref(), || format!("images/{split}/{name}"))?;
+        let (resolved, split_renames) = resolve_names(items);
+        renamed += split_renames;
+        if resolve_non_ascii_aliases && resolved.iter().any(|(stem, _, _)| !stem.is_ascii()) {
+            for (item, (stem, ext, already_renamed)) in items.iter().zip(&resolved) {
+                let (final_stem, os_renamed) =
+                    write_entry_resolving_os_aliases(item.entry(), stem, ext, &img_dir, &lbl_dir)?;
+                renamed += usize::from(os_renamed && !already_renamed);
+                append_sidecar_row(&mut sidecar, item.entry().weights.as_deref(), || {
+                    format!("images/{split}/{final_stem}{ext}")
+                })?;
+            }
+        } else {
+            items.par_iter().zip(&resolved).try_for_each(|(item, (stem, ext, _))| {
+                copy_exclusive(&item.entry().image, &img_dir.join(format!("{stem}{ext}")))
+            })?;
+            items.par_iter().zip(&resolved).try_for_each(|(item, (stem, _, _))| {
+                write_exclusive(
+                    &lbl_dir.join(format!("{stem}.txt")),
+                    format_yolo_labels(&item.entry().boxes).as_bytes(),
+                )
+            })?;
+            for (item, (stem, ext, _)) in items.iter().zip(&resolved) {
+                append_sidecar_row(&mut sidecar, item.entry().weights.as_deref(), || {
+                    format!("images/{split}/{stem}{ext}")
+                })?;
+            }
         }
         let _ = writeln!(yaml_splits, "{split}: images/{split}");
-        splits[split as usize] = d.len();
-        boxes += d.entries().iter().map(|e| e.boxes.len()).sum::<usize>();
+        split_counts[split as usize] = items.len();
+        boxes += items.iter().map(|item| item.entry().boxes.len()).sum::<usize>();
     }
-    let yaml = format_yolo_yaml(
-        &format!("# converted by FOLO from {}", ds.root.display()),
-        &yaml_splits,
-        &ds.classes,
-    );
     mkdir(out)?;
-    let p = out.join("data.yaml");
-    std::fs::write(&p, yaml).map_err(|e| DataError::io(&p, e))?;
+    write_exclusive(&out.join("data.yaml"), format_yolo_yaml(yaml_header, &yaml_splits, classes).as_bytes())?;
     if !sidecar.is_empty() {
-        let sp = out.join(SOFT_SCORES_FILE);
-        std::fs::write(&sp, sidecar).map_err(|e| DataError::io(&sp, e))?;
+        write_exclusive(&out.join(SOFT_SCORES_FILE), sidecar.as_bytes())?;
     }
     claim.finish()?;
-    Ok(Converted { root: out.to_path_buf(), format: to, splits, boxes })
+    Ok((split_counts, boxes, renamed))
 }
 
 pub(crate) fn append_sidecar_row<P: AsRef<str>>(
@@ -181,28 +291,25 @@ pub(super) fn validate_common_entries(ds: &LoadedDataset, splits: &[Split]) -> R
     for &split in splits {
         for e in ds.split(split).entries() {
             if e.image.to_string_lossy().contains('\0') {
-                return Err(DataError::Config(format!(
-                    "cannot export image path containing NUL byte: {}",
-                    e.image.display()
-                )));
+                bail_cfg!("cannot export image path containing NUL byte: {}", e.image.display());
             }
             for b in &e.boxes {
                 if (b.class as usize) >= nc {
-                    return Err(DataError::Config(format!(
+                    bail_cfg!(
                         "cannot export {}: box class {} is out of range for {nc} classes",
                         crate::paths::shown(&e.image),
                         b.class,
-                    )));
+                    );
                 }
                 if ![b.cx, b.cy, b.w, b.h].iter().all(|v| v.is_finite()) || b.w < 0.0 || b.h < 0.0 {
-                    return Err(DataError::Config(format!(
+                    bail_cfg!(
                         "cannot export {}: invalid box coordinates ({}, {}, {}, {})",
                         crate::paths::shown(&e.image),
                         b.cx,
                         b.cy,
                         b.w,
                         b.h
-                    )));
+                    );
                 }
             }
             validate_entry_weights(e)?;
@@ -236,7 +343,7 @@ pub(super) fn probe_entry_sizes(ordered: &[&ImageEntry]) -> Result<Vec<(u32, u32
         .collect()
 }
 
-pub(super) fn validate_single_component(name: &str) -> Result<()> {
+pub(crate) fn validate_single_component(name: &str) -> Result<()> {
     let mut comps = Path::new(name).components();
     match (comps.next(), comps.next()) {
         (Some(Component::Normal(_)), None) if !name.contains(['/', '\\', '\0']) => Ok(()),
@@ -260,24 +367,83 @@ pub(crate) fn next_unique_stem(base: &str, taken: &mut HashSet<String>, n: &mut 
     }
 }
 
-/// Exclusively creates a placeholder file via `create_new(true)`. Returns `Ok(false)` on `AlreadyExists`.
-pub(super) fn reserve_placeholder(path: &Path) -> Result<bool> {
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(_placeholder) => Ok(true),
+pub(super) type MaterializedImages = (Vec<(String, String)>, usize, usize);
+
+/// Reserves unique `(stem, file_name)` targets (plus optional XML placeholders in `xml_dir`), hard-links when
+/// `link` is set (falling back to copy), and copies remaining images in parallel. Returns `(targets, linked, copied)`.
+pub(super) fn reserve_and_materialize_images(
+    ordered: &[&ImageEntry],
+    img_dir: &Path,
+    xml_dir: Option<&Path>,
+    link: bool,
+    materialize_images: bool,
+    taken: &mut HashSet<String>,
+    sanitize: impl Fn(&Path) -> (String, String),
+) -> Result<MaterializedImages> {
+    let (mut targets, mut copy_jobs, mut linked) = (Vec::with_capacity(ordered.len()), Vec::new(), 0usize);
+    for e in ordered {
+        let (base_stem, ext) = sanitize(&e.image);
+        let link_src = (materialize_images && link).then(|| resolve_link_source(&e.image)).transpose()?;
+        let mut n = 0usize;
+        loop {
+            let stem = next_unique_stem(&base_stem, taken, &mut n);
+            let file_name = format!("{stem}.{ext}");
+            validate_single_component(&file_name)?;
+            let xml_dest = if let Some(dir) = xml_dir {
+                let xml_name = format!("{stem}.xml");
+                validate_single_component(&xml_name)?;
+                let dest = dir.join(xml_name);
+                if !reserve_placeholder(&dest)? {
+                    continue;
+                }
+                Some(dest)
+            } else {
+                None
+            };
+            if materialize_images {
+                let img_dest = img_dir.join(&file_name);
+                match reserve_image(link_src.as_deref(), &img_dest) {
+                    Ok(LinkAttempt::Linked) => linked += 1,
+                    Ok(LinkAttempt::CopyReserved) => {
+                        copy_jobs.push((link_src.unwrap_or_else(|| e.image.clone()), img_dest))
+                    }
+                    Ok(LinkAttempt::AlreadyExists) => {
+                        if let Some(x) = xml_dest {
+                            let _ = std::fs::remove_file(x);
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        if let Some(x) = xml_dest {
+                            let _ = std::fs::remove_file(x);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            targets.push((stem, file_name));
+            break;
+        }
+    }
+    copy_jobs.par_iter().try_for_each(|(src, dest)| copy(src, dest))?;
+    Ok((targets, linked, copy_jobs.len()))
+}
+
+fn reserve_placeholder(path: &Path) -> Result<bool> {
+    match open_exclusive(path) {
+        Ok(_) => Ok(true),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(DataError::io(path, err)),
     }
 }
 
-pub(super) enum LinkAttempt {
+enum LinkAttempt {
     Linked,
     CopyReserved,
     AlreadyExists,
 }
 
-/// Hard-links `link_src` to `dest` when `Some` (falling back to a copy placeholder), or reserves a copy
-/// placeholder when `None`.
-pub(super) fn reserve_image(link_src: Option<&Path>, dest: &Path) -> Result<LinkAttempt> {
+fn reserve_image(link_src: Option<&Path>, dest: &Path) -> Result<LinkAttempt> {
     match link_src {
         Some(src) => match std::fs::hard_link(src, dest) {
             Ok(()) => Ok(LinkAttempt::Linked),
@@ -293,8 +459,7 @@ pub(super) fn reserve_image(link_src: Option<&Path>, dest: &Path) -> Result<Link
     }
 }
 
-/// Resolves a source path for hard-linking, checking the read guard before and after symlink resolution.
-pub(super) fn resolve_link_source(from: &Path) -> Result<PathBuf> {
+fn resolve_link_source(from: &Path) -> Result<PathBuf> {
     crate::guard::check(from).map_err(|e| DataError::io(from, e))?;
     let meta = std::fs::symlink_metadata(from).map_err(|e| DataError::io(from, e))?;
     if meta.file_type().is_symlink() {
@@ -375,15 +540,13 @@ pub(crate) fn image_extension(p: &Path) -> String {
     .to_string()
 }
 
-fn unique_names<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<String> {
+fn unique_names<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<(String, String)> {
     let mut taken = HashSet::new();
     paths
         .map(|p| {
             let stem =
                 p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
-            let mut n = 0;
-            let candidate = next_unique_stem(&stem, &mut taken, &mut n);
-            format!("{candidate}.{}", image_extension(p))
+            (next_unique_stem(&stem, &mut taken, &mut 0), format!(".{}", image_extension(p)))
         })
         .collect()
 }
@@ -395,6 +558,8 @@ mod tests {
     #[test]
     fn names_are_unique_by_stem() {
         let paths = [Path::new("x/a.jpg"), Path::new("y/a.png"), Path::new("z/A.jpg"), Path::new("a_1.jpg")];
-        assert_eq!(unique_names(paths.into_iter()), vec!["a.jpg", "a_1.png", "A_2.jpg", "a_1_1.jpg"]);
+        let got: Vec<String> =
+            unique_names(paths.into_iter()).into_iter().map(|(s, e)| format!("{s}{e}")).collect();
+        assert_eq!(got, vec!["a.jpg", "a_1.png", "A_2.jpg", "a_1_1.jpg"]);
     }
 }

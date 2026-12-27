@@ -3,6 +3,7 @@
 
 use crate::dataset::Split;
 use crate::error::{DataError, Result};
+use crate::pack::{TAR_END_LEN, copy_exact_len, tar_entry_len, write_tar_end, write_tar_entry};
 use crate::world::boxes::{
     load_world_boxes_from_path, resolve_contained_sidecar, save_world_boxes, world_boxes_path,
 };
@@ -10,12 +11,8 @@ use crate::world::dataset::{LoadedWorldDataset, WorldDataset, open_world};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::shard::{FepHeader, ShardRoller, finalize_packed_manifest, prepare_shards_dir};
 use crate::world::{bail_cfg, guard_io};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
-
-const BLOCK: u64 = 512;
-const END: [u8; 1024] = [0; 1024];
-const MTIME: u64 = 0;
 
 /// Converts a world dataset (typically loose `frames` layout, or re-encoding an existing `packed` dataset)
 /// into `.fep` binary shards under `out_dir`, protected by [`crate::unfinished::claim`].
@@ -83,11 +80,6 @@ impl TarContent<'_> {
     }
 }
 
-#[inline]
-fn padded(len: u64) -> u64 {
-    len.div_ceil(BLOCK) * BLOCK
-}
-
 fn push_file(
     entries: &mut Vec<(String, std::path::PathBuf, u64, bool)>,
     rel: String,
@@ -96,16 +88,6 @@ fn push_file(
     guard_io(path)?;
     let len = std::fs::metadata(path).map_err(|e| DataError::io(path, e))?.len();
     entries.push((rel, path.to_path_buf(), len, false));
-    Ok(())
-}
-
-fn copy_exact_len<W: Write + ?Sized>(file: &Path, len: u64, out: &mut W) -> Result<()> {
-    let f = std::fs::File::open(file).map_err(|e| DataError::io(file, e))?;
-    let copied = std::io::copy(&mut f.take(len), out).map_err(|e| DataError::io(file, e))?;
-    if copied != len {
-        let msg = format!("file shrank from {len} to {copied} bytes while packing");
-        return Err(DataError::io(file, std::io::Error::new(std::io::ErrorKind::UnexpectedEof, msg)));
-    }
     Ok(())
 }
 
@@ -176,20 +158,10 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
 pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Result<u64> {
     let mut written = 0u64;
     visit_world(ds, |name, content| {
-        let mut header = tar::Header::new_ustar();
-        header.set_path(name).map_err(|e| DataError::io(name, e))?;
-        header.set_size(content.len());
-        header.set_mode(0o644);
-        header.set_mtime(MTIME);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_cksum();
-        out.write_all(header.as_bytes()).map_err(|e| DataError::io(name, e))?;
-        match content {
+        written += write_tar_entry(out, name, content.len(), |out| match content {
             TarContent::File(file, len) => {
                 guard_io(file)?;
-                copy_exact_len(file, len, out)?;
+                copy_exact_len(file, len, out)
             }
             TarContent::SidecarFile(file, len) => {
                 let (canon, meta) = resolve_contained_sidecar(&ds.root, file)?.ok_or_else(|| {
@@ -204,25 +176,21 @@ pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Re
                 if !meta.is_file() {
                     bail_cfg!("expected box sidecar {} to be a regular file", crate::paths::shown(file));
                 }
-                copy_exact_len(&canon, len, out)?;
+                copy_exact_len(&canon, len, out)
             }
-            TarContent::Bytes(bytes) => out.write_all(bytes).map_err(|e| DataError::io(name, e))?,
-        }
-        let padding = padded(content.len()) - content.len();
-        out.write_all(&END[..padding as usize]).map_err(|e| DataError::io(name, e))?;
-        written += BLOCK + padded(content.len());
+            TarContent::Bytes(bytes) => out.write_all(bytes).map_err(|e| DataError::io(name, e)),
+        })?;
         Ok(())
     })?;
-    out.write_all(&END).map_err(|e| DataError::io("end of world archive", e))?;
-    Ok(written + END.len() as u64)
+    Ok(written + write_tar_end(out, "end of world archive")?)
 }
 
 /// Returns the exact byte length of [`pack_world`]'s tar stream without reading shard/frame payloads.
 pub fn packed_world_len(ds: &LoadedWorldDataset) -> Result<u64> {
     let mut len = 0u64;
     visit_world(ds, |_, content| {
-        len += BLOCK + padded(content.len());
+        len += tar_entry_len(content.len());
         Ok(())
     })?;
-    Ok(len + END.len() as u64)
+    Ok(len + TAR_END_LEN)
 }

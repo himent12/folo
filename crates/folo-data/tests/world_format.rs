@@ -1,6 +1,6 @@
 mod common;
 
-use common::world::{synth_frame, write_discrete_world_manifest, write_loose_ep};
+use common::world::{synth_frame, train_splits, write_discrete_world_manifest, write_loose_ep};
 use common::{fep_header, unpack_tar, world_manifest};
 use folo_data::world::{
     DoneFlag, EpisodeWrite, FepShard, FepWriter, FrameCodec, WORLD_MANIFEST_FILE, WorldCheckKind,
@@ -202,7 +202,7 @@ fn corrupt_fep_shards_and_manifest_mismatches_are_rejected() {
         [4, 4],
         &["a", "b", "c"],
         false,
-        WorldSplits { train: vec!["shards/train-0000.fep".into()], val: vec![], test: vec![] },
+        train_splits(&["shards/train-0000.fep"]),
     );
     assert!(open_world(&ds_dir).is_err(), "open_world must reject shard/manifest rewards/dones mismatch");
     let rep = check_world(&ds_dir, &WorldCheckOptions::default()).unwrap();

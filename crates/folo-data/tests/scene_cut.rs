@@ -1,14 +1,14 @@
 mod common;
 
 use common::world::{
-    discrete_episode, discrete_world_ds, write_discrete_world_manifest, write_loose_ep,
+    discrete_episode, discrete_world_ds, train_splits, write_discrete_world_manifest, write_loose_ep,
     write_packed_train_world,
 };
 use folo_data::Image;
 use folo_data::check::Severity;
 use folo_data::world::{
     FrameCodec, SceneCut, SceneCutConfig, SceneCutDetector, ShotSpan, WorldCheckKind, WorldCheckOptions,
-    WorldSplits, WorldStorage, check_world, detect_dataset_scene_cuts, detect_scene_cuts, frame_hist_delta,
+    WorldStorage, check_world, detect_dataset_scene_cuts, detect_scene_cuts, frame_hist_delta,
     frame_l1_delta, open_world, split_into_shots,
 };
 use folo_test_support::TestDir;
@@ -207,7 +207,7 @@ fn write_loose_manifest(dir: &TestDir) {
         [24, 24],
         &["left", "right"],
         true,
-        WorldSplits { train: vec!["episodes/train".into()], val: vec![], test: vec![] },
+        train_splits(&["episodes/train"]),
     );
 }
 

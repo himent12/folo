@@ -121,7 +121,7 @@ impl ProceduralEnv {
 
     fn verify_step_out(&self, out: &StepOut, phase: &str) -> Result<()> {
         let [w, h] = self.spec.resolution;
-        if out.frame.width != w || out.frame.height != h {
+        if (out.frame.width, out.frame.height) != (w, h) {
             bail_cfg!(
                 "procedural smoke_test ({phase}): frame size {}x{} != expected {w}x{h}",
                 out.frame.width,
@@ -142,10 +142,9 @@ impl ProceduralEnv {
                 out.info.score
             );
         }
-        let boxes = self.render_boxes();
         let nc = self.class_names.len();
         const SLACK: f32 = 1e-4;
-        for (i, b) in boxes.iter().enumerate() {
+        for (i, b) in self.render_boxes().iter().enumerate() {
             if (b.class_id as usize) >= nc {
                 bail_cfg!(
                     "procedural smoke_test ({phase}): box[{i}] class_id {} out of range ({nc} classes)",
@@ -170,17 +169,13 @@ impl ProceduralEnv {
 fn sample_valid_actions(space: &ActionSpace) -> Vec<Action> {
     match space {
         ActionSpace::Discrete { names } => (0..names.len() as u32).map(Action::Discrete).collect(),
-        ActionSpace::Continuous { dim, low, high, .. } => {
-            let mut out = Vec::with_capacity(5);
-            out.push(space.default_action());
-            out.push(Action::Continuous(low.clone()));
-            out.push(Action::Continuous(high.clone()));
-            out.push(Action::Continuous(
-                (0..*dim).map(|i| if i % 2 == 0 { high[i] } else { low[i] }).collect(),
-            ));
-            out.push(Action::Continuous((0..*dim).map(|i| 0.5 * (low[i] + high[i])).collect()));
-            out
-        }
+        ActionSpace::Continuous { dim, low, high, .. } => vec![
+            space.default_action(),
+            Action::Continuous(low.clone()),
+            Action::Continuous(high.clone()),
+            Action::Continuous((0..*dim).map(|i| if i % 2 == 0 { high[i] } else { low[i] }).collect()),
+            Action::Continuous((0..*dim).map(|i| 0.5 * (low[i] + high[i])).collect()),
+        ],
     }
 }
 

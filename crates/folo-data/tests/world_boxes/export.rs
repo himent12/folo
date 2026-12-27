@@ -91,13 +91,8 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     let lock = d_lk.path().join(".folo-export.lock");
     assert!(!lock.exists());
     common::write(&lock, "pid=999\n");
-    assert!(
-        export_world_split_to_yolo(lw.path(), "val", d_lk.path(), 1)
-            .unwrap_err()
-            .to_string()
-            .contains(".folo-export.lock")
-            && lock.exists()
-    );
+    assert_err_contains(export_world_split_to_yolo(lw.path(), "val", d_lk.path(), 1), ".folo-export.lock");
+    assert!(lock.exists());
     std::fs::remove_file(&lock).unwrap();
     let bar = Arc::new(std::sync::Barrier::new(2));
     let spawn = |split: &'static str, b: Arc<std::sync::Barrier>| {
@@ -129,22 +124,13 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
         [16, 16],
         &["noop"],
         true,
-        WorldSplits { train: vec!["episodes/a".into(), "episodes/b".into()], val: vec![], test: vec![] },
+        train_splits(&["episodes/a", "episodes/b"]),
     );
-    save_world_boxes(
-        d_dup.path(),
-        "train",
-        &WorldBoxSidecar {
-            classes: vec!["obj".into()],
-            episodes: BTreeMap::from([("dup_ep".into(), vec![vec![], vec![]])]),
-        },
-    )
-    .unwrap();
-    assert!(
-        export_world_split_to_yolo(d_dup.path(), "train", d_dup_out.path(), 1)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate episode id")
+    save_world_boxes(d_dup.path(), "train", &box_sidecar(&["obj"], [("dup_ep", vec![vec![], vec![]])]))
+        .unwrap();
+    assert_err_contains(
+        export_world_split_to_yolo(d_dup.path(), "train", d_dup_out.path(), 1),
+        "duplicate episode id",
     );
 
     // 4. Sidecar preservation across pack_frames_to_fep, pack_world, split_world_dataset + escaping symlink rejection.
@@ -197,14 +183,12 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
             || common::link_folder(&sc_p, outside.path()).is_ok()
     );
     let sds = open_world(sym_w.path()).unwrap();
-    assert!(packed_world_len(&sds).unwrap_err().to_string().contains("outside"));
-    assert!(pack_world(&sds, &mut Vec::new()).unwrap_err().to_string().contains("outside"));
-    assert!(
-        pack_frames_to_fep(sym_w.path(), sym_out.path(), FrameCodec::RawRgb24, 90, None)
-            .unwrap_err()
-            .to_string()
-            .contains("outside")
+    assert_err_contains(packed_world_len(&sds), "outside");
+    assert_err_contains(pack_world(&sds, &mut Vec::new()), "outside");
+    assert_err_contains(
+        pack_frames_to_fep(sym_w.path(), sym_out.path(), FrameCodec::RawRgb24, 90, None),
+        "outside",
     );
-    assert!(load_world_boxes(sym_w.path(), "train").unwrap_err().to_string().contains("outside"));
+    assert_err_contains(load_world_boxes(sym_w.path(), "train"), "outside");
     let _ = std::fs::remove_file(&sc_p).or_else(|_| std::fs::remove_dir(&sc_p));
 }

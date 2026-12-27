@@ -1,16 +1,35 @@
 mod common;
 
 use common::fnv1a_step;
+use common::world::{cont, disc, env_cfg};
 use folo_data::Rng;
 use folo_data::world::{
-    ALL_ENV_NAMES, ARCADE_ENV_NAMES, Action, ActionSpace, DoneFlag, ENV_NAMES, EnvConfig, Environment,
-    FlipActionMap, GAME_3D_ENV_NAMES, Policy, PolicyKind, ScriptedPolicy, StepOut, WorldDataset, check_world,
-    create_env, event, infer_flip_action_map, l1, mean_tracking_error, motion_delta_error, motion_delta_l1,
-    mse, open_world, psnr, ssim, track_entities_by_color, visibility_recall,
+    ALL_ENV_NAMES, ARCADE_ENV_NAMES, Action, ActionSpace, DoneFlag, ENV_NAMES, Environment, FlipActionMap,
+    FrameCodec, GAME_3D_ENV_NAMES, Policy, PolicyKind, ScriptedPolicy, StepOut, WorldDataset,
+    WorldSynthConfig, check_world, create_env, event, infer_flip_action_map, l1, mean_tracking_error,
+    motion_delta_error, motion_delta_l1, mse, open_world, psnr, ssim, track_entities_by_color,
+    visibility_recall, write_world_synth,
 };
-use folo_data::world::{FrameCodec, WorldSynthConfig, write_world_synth};
 use folo_test_support::TestDir;
 use std::collections::HashSet;
+
+const ARCADE_AND_3D_CASES: &[(&str, Option<bool>)] = &[
+    ("pong", Some(false)),
+    ("pong", Some(true)),
+    ("snake", None),
+    ("shooter", None),
+    ("pacman", None),
+    ("fps3d", Some(false)),
+    ("fps3d", Some(true)),
+    ("flight3d", Some(false)),
+    ("flight3d", Some(true)),
+    ("racer3d", Some(false)),
+    ("racer3d", Some(true)),
+];
+
+fn mk_env(name: &str, res: [u32; 2], max_steps: u32, continuous: Option<bool>) -> Box<dyn Environment> {
+    create_env(name, env_cfg(res, max_steps, continuous)).unwrap()
+}
 
 #[track_caller]
 fn assert_frozen(env: &mut dyn Environment, last: &StepOut, want: DoneFlag) {
@@ -33,11 +52,7 @@ fn run_policy(
     rng_mask: u64,
     steps: u32,
 ) -> (f32, u32, StepOut, u32, Vec<StepOut>) {
-    let mut env = create_env(
-        name,
-        EnvConfig { resolution: res, max_steps: steps, continuous: cont, ..Default::default() },
-    )
-    .unwrap();
+    let mut env = mk_env(name, res, steps, cont);
     let space = env.action_space();
     let mut pol = ScriptedPolicy::new(kind);
     let mut rng = Rng::new(seed ^ rng_mask);
@@ -69,26 +84,23 @@ fn registry_golden_digests_and_byte_exact_determinism() {
         ["arena", "breakout", "drive", "pong", "snake", "shooter", "pacman", "fps3d", "flight3d", "racer3d"]
     );
     for &name in &ALL_ENV_NAMES {
-        let env = create_env(name, EnvConfig { resolution: [64, 64], ..Default::default() }).unwrap();
+        let env = mk_env(name, [64, 64], 64, None);
         assert_eq!(env.name(), name);
         env.action_space().validate().unwrap();
         for bad in [[u32::MAX, u32::MAX], [8192, 8192], [31, 64]] {
-            assert!(create_env(name, EnvConfig { resolution: bad, ..Default::default() }).is_err());
+            assert!(create_env(name, env_cfg(bad, 64, None)).is_err());
         }
     }
     for &name in &GAME_3D_ENV_NAMES {
         for cont in [Some(false), Some(true)] {
-            let sp =
-                create_env(name, EnvConfig { resolution: [64, 64], continuous: cont, ..Default::default() })
-                    .unwrap()
-                    .action_space();
-            assert_eq!(matches!(sp, ActionSpace::Continuous { .. }), cont == Some(true));
+            assert_eq!(
+                matches!(mk_env(name, [64, 64], 64, cont).action_space(), ActionSpace::Continuous { .. }),
+                cont == Some(true)
+            );
         }
     }
     assert!(matches!(
-        create_env("pong", EnvConfig { resolution: [64, 64], continuous: Some(true), ..Default::default() })
-            .unwrap()
-            .action_space(),
+        mk_env("pong", [64, 64], 64, Some(true)).action_space(),
         ActionSpace::Continuous { dim: 1, .. }
     ));
 
@@ -119,21 +131,8 @@ fn registry_golden_digests_and_byte_exact_determinism() {
     }
 
     // Byte-exact determinism & seed divergence across arcade + 3D envs.
-    let det_cases: &[(&str, Option<bool>)] = &[
-        ("pong", Some(false)),
-        ("pong", Some(true)),
-        ("snake", None),
-        ("shooter", None),
-        ("pacman", None),
-        ("fps3d", Some(false)),
-        ("fps3d", Some(true)),
-        ("flight3d", Some(false)),
-        ("flight3d", Some(true)),
-        ("racer3d", Some(false)),
-        ("racer3d", Some(true)),
-    ];
     let mixed = PolicyKind::Mixed { expert_prob: 0.55, sticky_prob: 0.45, edge_probe_prob: 0.15 };
-    for &(name, cont) in det_cases {
+    for &(name, cont) in ARCADE_AND_3D_CASES {
         let trace = |seed| {
             let (_, _, _, _, tr) = run_policy(name, [64, 64], cont, mixed.clone(), seed, 0x55AA_1234, 24);
             tr.into_iter().map(|o| (o.frame.data, o.reward, o.done)).collect::<Vec<_>>()
@@ -147,9 +146,7 @@ fn registry_golden_digests_and_byte_exact_determinism() {
 #[test]
 fn all_envs_clone_box_branching_resolutions_tracking_and_metrics() {
     for &name in &ALL_ENV_NAMES {
-        let mut env =
-            create_env(name, EnvConfig { resolution: [64, 64], max_steps: 64, ..Default::default() })
-                .unwrap();
+        let mut env = mk_env(name, [64, 64], 64, None);
         let noop = env.action_space().default_action();
         let _ = env.reset(7);
         for _ in 0..2 {
@@ -192,8 +189,7 @@ fn all_envs_clone_box_branching_resolutions_tracking_and_metrics() {
             &[[32, 32], [64, 64], [128, 128], [160, 96]]
         };
         for &res in res_list {
-            let mut env =
-                create_env(name, EnvConfig { resolution: res, max_steps: 32, ..Default::default() }).unwrap();
+            let mut env = mk_env(name, res, 32, None);
             let s0 = env.reset(11);
             assert_eq!(
                 (s0.frame.width, s0.frame.height, s0.frame.data.len()),
@@ -264,25 +260,8 @@ fn sanitize_malformed_actions_termination_freeze_and_fep_roundtrip() {
         Action::Continuous(vec![]),
         Action::Discrete(999),
     ];
-    let cases: &[(&str, Option<bool>)] = &[
-        ("pong", Some(false)),
-        ("pong", Some(true)),
-        ("snake", None),
-        ("shooter", None),
-        ("pacman", None),
-        ("fps3d", Some(false)),
-        ("fps3d", Some(true)),
-        ("flight3d", Some(false)),
-        ("flight3d", Some(true)),
-        ("racer3d", Some(false)),
-        ("racer3d", Some(true)),
-    ];
-    for &(name, cont) in cases {
-        let mut env = create_env(
-            name,
-            EnvConfig { resolution: [48, 48], max_steps: 20, continuous: cont, ..Default::default() },
-        )
-        .unwrap();
+    for &(name, cont) in ARCADE_AND_3D_CASES {
+        let mut env = mk_env(name, [48, 48], 20, cont);
         let _ = env.reset(13);
         for act in &malformed {
             let out = env.step(act);
@@ -291,12 +270,7 @@ fn sanitize_malformed_actions_termination_freeze_and_fep_roundtrip() {
                     && out.info.entities.iter().all(|e| [e.x, e.y, e.vx, e.vy].iter().all(|v| v.is_finite()))
             );
         }
-        // Post-Truncated freeze.
-        let mut env_t = create_env(
-            name,
-            EnvConfig { resolution: [48, 48], max_steps: 3, continuous: cont, ..Default::default() },
-        )
-        .unwrap();
+        let mut env_t = mk_env(name, [48, 48], 3, cont);
         let _ = env_t.reset(4);
         let noop = env_t.action_space().default_action();
         let mut last = env_t.step(&noop);
@@ -312,9 +286,7 @@ fn sanitize_malformed_actions_termination_freeze_and_fep_roundtrip() {
     for &name in ARCADE_ENV_NAMES.iter().chain(GAME_3D_ENV_NAMES.iter()) {
         let mut term = None;
         'seeds: for seed in 0..12u64 {
-            let mut env =
-                create_env(name, EnvConfig { resolution: [48, 48], max_steps: 220, ..Default::default() })
-                    .unwrap();
+            let mut env = mk_env(name, [48, 48], 220, None);
             let _ = env.reset(seed);
             let act = if name == "racer3d" {
                 Action::Continuous(vec![0.0, 1.0])
@@ -364,12 +336,7 @@ fn sanitize_malformed_actions_termination_freeze_and_fep_roundtrip() {
 
 #[test]
 fn paired_exploration_changes_controls_but_preserves_each_pair_mean() {
-    let space = ActionSpace::Continuous {
-        dim: 3,
-        names: vec!["angle".into(), "fixed".into(), "wide".into()],
-        low: vec![-3., 2., -f32::MAX],
-        high: vec![1., 2., f32::MAX],
-    };
+    let space = cont(&["angle", "fixed", "wide"], &[-3., 2., -f32::MAX], &[1., 2., f32::MAX]);
     let mut pol = ScriptedPolicy::new(PolicyKind::Paired);
     let mut rng = Rng::new(42);
     let info = Default::default();
@@ -390,7 +357,7 @@ fn paired_exploration_changes_controls_but_preserves_each_pair_mean() {
     pol.reset();
     assert_eq!(take(&mut pol, &mut Rng::new(42)), first);
     pol.reset();
-    let discrete = ActionSpace::Discrete { names: vec!["L".into(), "R".into()] };
+    let discrete = disc(&["L", "R"]);
     assert_eq!(pol.act("", &discrete, &info, &mut rng), pol.act("", &discrete, &info, &mut rng));
 }
 
@@ -402,21 +369,19 @@ fn expert_policies_outperform_random_and_hit_game_objectives() {
     }
     let mut rng = Rng::new(7);
     let mut rand_pol = ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0.4 });
-    let mut a_env =
-        create_env("arena", EnvConfig { resolution: [48, 48], max_steps: 60, ..Default::default() }).unwrap();
+    let mut a_env = mk_env("arena", [48, 48], 60, None);
     let a_sp = a_env.action_space();
     let mut a_out = a_env.reset(21);
-    let disc: HashSet<_> = (0..60)
+    let disc_set: HashSet<_> = (0..60)
         .map(|_| {
             let act = rand_pol.act("arena", &a_sp, &a_out.info, &mut rng);
             a_out = a_env.step(&act);
             act.as_discrete().unwrap()
         })
         .collect();
-    assert!(disc.len() >= 5);
+    assert!(disc_set.len() >= 5);
     let mut mix_pol = ScriptedPolicy::new(PolicyKind::default());
-    let mut d_env =
-        create_env("drive", EnvConfig { resolution: [48, 48], max_steps: 50, ..Default::default() }).unwrap();
+    let mut d_env = mk_env("drive", [48, 48], 50, None);
     let d_sp = d_env.action_space();
     let mut d_out = d_env.reset(22);
     let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -493,8 +458,7 @@ fn expert_policies_outperform_random_and_hit_game_objectives() {
 #[test]
 fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     // Snake ignores 180-degree self-reversal, avoids wall traps (seed 90 & rectangular [32,256] seed 4).
-    let mut snake =
-        create_env("snake", EnvConfig { resolution: [64, 64], max_steps: 32, ..Default::default() }).unwrap();
+    let mut snake = mk_env("snake", [64, 64], 32, None);
     let head = snake.reset(5).info.entities.into_iter().find(|e| e.kind == "head").unwrap();
     let opp = if head.vx > 0.1 {
         3
@@ -508,9 +472,7 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     assert_eq!(snake.step(&Action::Discrete(opp)).done, DoneFlag::Running);
     let (_, steps, s_out, _, _) = run_policy("snake", [96, 96], None, PolicyKind::Expert, 90, 0, 80);
     assert!(steps > 15 && s_out.info.score >= 1.0);
-    let mut s_rect =
-        create_env("snake", EnvConfig { resolution: [32, 256], max_steps: 60, ..Default::default() })
-            .unwrap();
+    let mut s_rect = mk_env("snake", [32, 256], 60, None);
     let (sr_sp, mut sr_pol, mut rng) =
         (s_rect.action_space(), ScriptedPolicy::new(PolicyKind::Expert), Rng::new(4));
     let mut sr_out = s_rect.reset(4);
@@ -522,9 +484,7 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     assert_eq!(s_rect.step(&next_act).done, DoneFlag::Running);
 
     // Shooter: swept bullet hits at [96,256] seed 6; wave clears use fresh IDs; descent vx==0; inactive vel==0.
-    let mut sh =
-        create_env("shooter", EnvConfig { resolution: [96, 256], max_steps: 40, ..Default::default() })
-            .unwrap();
+    let mut sh = mk_env("shooter", [96, 256], 40, None);
     let _ = sh.reset(6);
     let r: f32 = sh.step(&Action::Discrete(3)).reward
         + (0..6).map(|_| sh.step(&Action::Discrete(0)).reward).sum::<f32>();
@@ -558,9 +518,7 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     assert!(saw_desc && saw_clear && saw_inact);
 
     // Pac-Man: power pellet frightens ghosts (zero vel on odd step) & zero WALL_BOUNCE on [32,256] seeds 0, 31.
-    let mut pm =
-        create_env("pacman", EnvConfig { resolution: [64, 64], max_steps: 20, ..Default::default() })
-            .unwrap();
+    let mut pm = mk_env("pacman", [64, 64], 20, None);
     let _ = pm.reset(0);
     let mut p4 = pm.step(&Action::Discrete(3));
     for _ in 0..3 {
@@ -578,7 +536,7 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     }
 
     // fps3d: wall occlusion protects enemy 12 & stationary player has zero vel.
-    let mut fps = create_env("fps3d", EnvConfig { resolution: [32, 32], ..Default::default() }).unwrap();
+    let mut fps = mk_env("fps3d", [32, 32], 64, None);
     let _ = fps.reset(16);
     for a in [4, 4] {
         fps.step(&Action::Discrete(a));
@@ -594,11 +552,7 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     assert_eq!((pn.vx, pn.vy), (0.0, 0.0));
 
     // flight3d: swept ring miss, bolt velocity matches screen delta, no behind-camera ghost collision.
-    let mut flt = create_env(
-        "flight3d",
-        EnvConfig { resolution: [32, 32], continuous: Some(true), ..Default::default() },
-    )
-    .unwrap();
+    let mut flt = mk_env("flight3d", [32, 32], 64, Some(true));
     let _ = flt.reset(4);
     for _ in 0..11 {
         flt.step(&Action::Continuous(vec![0.0, 0.0, -1.0]));
@@ -619,11 +573,7 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     assert_eq!(flt.step(&Action::Continuous(vec![-1.0, 0.0, -1.0])).info.events & event::COLLISION, 0);
 
     // racer3d: parked boost pad no double harvest & entity velocity matches screen displacement.
-    let mut rcr = create_env(
-        "racer3d",
-        EnvConfig { resolution: [64, 64], max_steps: 90, continuous: Some(true), ..Default::default() },
-    )
-    .unwrap();
+    let mut rcr = mk_env("racer3d", [64, 64], 90, Some(true));
     let _ = rcr.reset(5);
     for i in 0..55 {
         let out = rcr.step(&Action::Continuous(if i < 20 { vec![0.42, 1.0] } else { vec![0.0, -1.0] }));
@@ -646,9 +596,13 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
 
     // 3D flip action map inference (flight3d pitch must NOT negate).
     for (name, dims) in [("fps3d", vec![1, 2]), ("flight3d", vec![0]), ("racer3d", vec![0])] {
-        let c = create_env(name, EnvConfig { continuous: Some(true), ..Default::default() }).unwrap();
-        assert_eq!(infer_flip_action_map(&c.action_space()), Some(FlipActionMap::ContinuousNegate { dims }));
-        let d = create_env(name, EnvConfig { continuous: Some(false), ..Default::default() }).unwrap();
-        assert!(matches!(infer_flip_action_map(&d.action_space()), Some(FlipActionMap::Discrete { .. })));
+        assert_eq!(
+            infer_flip_action_map(&mk_env(name, [64, 64], 64, Some(true)).action_space()),
+            Some(FlipActionMap::ContinuousNegate { dims })
+        );
+        assert!(matches!(
+            infer_flip_action_map(&mk_env(name, [64, 64], 64, Some(false)).action_space()),
+            Some(FlipActionMap::Discrete { .. })
+        ));
     }
 }

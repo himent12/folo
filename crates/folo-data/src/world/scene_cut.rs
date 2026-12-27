@@ -16,8 +16,6 @@ use serde::{Deserialize, Serialize};
 
 /// Number of uniform bins per RGB channel (`0..=255` mapped via `val >> 4`).
 const HIST_BINS_PER_CHANNEL: usize = 16;
-/// Total number of bins in the 3×16 RGB colour histogram.
-const HIST_LEN: usize = 3 * HIST_BINS_PER_CHANNEL;
 /// Rolling history length (in non-cut frame transitions) for the adaptive median baseline.
 const ADAPTIVE_WINDOW: usize = 8;
 /// Minimum non-cut transitions needed before the adaptive ratio gate activates.
@@ -138,18 +136,21 @@ fn rgb_l1_delta(a: &[u8], b: &[u8]) -> f32 {
     (sum_abs as f64 / (a.len() as f64 * 255.0)) as f32
 }
 
-fn rgb_histogram(data: &[u8]) -> [u64; HIST_LEN] {
-    let mut hist = [0u64; HIST_LEN];
+/// 3×16-bin RGB colour histogram (`[R, G, B][bin]`).
+type RgbHist = [[u64; HIST_BINS_PER_CHANNEL]; 3];
+
+fn rgb_histogram(data: &[u8]) -> RgbHist {
+    let mut hist = [[0u64; HIST_BINS_PER_CHANNEL]; 3];
     for px in data.as_chunks::<3>().0 {
-        hist[(px[0] >> 4) as usize] += 1;
-        hist[HIST_BINS_PER_CHANNEL + (px[1] >> 4) as usize] += 1;
-        hist[2 * HIST_BINS_PER_CHANNEL + (px[2] >> 4) as usize] += 1;
+        for c in 0..3 {
+            hist[c][(px[c] >> 4) as usize] += 1;
+        }
     }
     hist
 }
 
-fn hist_tv_distance(a: &[u64; HIST_LEN], b: &[u64; HIST_LEN], num_pixels: usize) -> f32 {
-    let sum_abs: u64 = a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y)).sum();
+fn hist_tv_distance(a: &RgbHist, b: &RgbHist, num_pixels: usize) -> f32 {
+    let sum_abs: u64 = a.as_flattened().iter().zip(b.as_flattened()).map(|(&x, &y)| x.abs_diff(y)).sum();
     // Each channel sums to `num_pixels`, so total counts sum to `3 * num_pixels`;
     // total-variation distance is `0.5 * sum(|p - q|) = sum(|ca - cb|) / (6 * num_pixels)`.
     (sum_abs as f64 / (6.0 * num_pixels as f64)) as f32
@@ -172,29 +173,15 @@ pub fn frame_hist_delta(a: &Image, b: &Image) -> Result<f32> {
     Ok(hist_tv_distance(&ha, &hb, pixels))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct DetectorState {
     dims: Option<(u32, u32)>,
-    prev_hist: [u64; HIST_LEN],
+    prev_hist: RgbHist,
     frame_index: usize,
     last_cut_frame: Option<usize>,
     history: [f32; ADAPTIVE_WINDOW],
     history_len: usize,
     history_pos: usize,
-}
-
-impl Default for DetectorState {
-    fn default() -> Self {
-        Self {
-            dims: None,
-            prev_hist: [0; HIST_LEN],
-            frame_index: 0,
-            last_cut_frame: None,
-            history: [0.0; ADAPTIVE_WINDOW],
-            history_len: 0,
-            history_pos: 0,
-        }
-    }
 }
 
 /// Streaming O(1)-frame-memory scene-cut detector.

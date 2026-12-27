@@ -263,7 +263,7 @@ fn scalar_string(v: &Value) -> Option<String> {
     }
 }
 
-fn parse_names(v: &Value, yaml: &Path) -> Result<Option<Vec<String>>> {
+pub(crate) fn parse_names(v: &Value, yaml: &Path) -> Result<Option<Vec<String>>> {
     let shown = || crate::paths::shown(yaml);
     let nc = v.get("nc").and_then(Value::as_u64).map(|n| n as usize);
     if let Some(c) = nc.filter(|&n| n > MAX_CLASSES) {

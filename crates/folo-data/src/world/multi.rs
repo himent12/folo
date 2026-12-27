@@ -145,9 +145,9 @@ impl MultiWorldDataset {
                     format!("{domain_idx}#{rep}:{base_id}")
                 };
                 if !seen_ids.insert(id.clone()) {
-                    return Err(DataError::Format(format!(
+                    crate::error::bail_fmt!(
                         "MultiWorldDataset produced duplicate namespaced episode id {id:?}"
-                    )));
+                    );
                 }
                 entries.push(VirtualEpisode { domain_idx, local_ep, id });
             }

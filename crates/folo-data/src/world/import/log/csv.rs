@@ -140,7 +140,7 @@ fn parse_finite<T: std::str::FromStr>(
 pub(super) fn parse_csv_log(path: &Path, text: &str, mapping: &ActionLogMapping) -> Result<ParsedLog> {
     let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
     let Some((hdr_idx, hdr_line)) = lines.next() else {
-        return Err(DataError::Format(format!("CSV action log {} is empty", crate::paths::shown(path))));
+        crate::error::bail_fmt!("CSV action log {} is empty", crate::paths::shown(path));
     };
     let delim = if path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
         || (!hdr_line.contains(',') && hdr_line.contains('\t'))

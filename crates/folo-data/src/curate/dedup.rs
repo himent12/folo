@@ -1,14 +1,14 @@
 //! Dataset exact and perceptual (`dHash`) near-duplicate deduplication and pruning.
 
 use super::merge::{check_yolo_split_counts, write_yolo_splits};
-use super::{CollisionPolicy, default_true};
+use super::{CollisionPolicy, clone_with_splits, default_true};
 use crate::Split;
 use crate::audit::{
-    DEFAULT_DHASH_THRESHOLD, DecodedDhash, Dsu, ScannedContent, UnreadableImage, cluster_dhashes,
-    exact_max_hamming, intern, scan_dataset_images,
+    DEFAULT_DHASH_THRESHOLD, Dsu, UnreadableImage, cluster_dhashes, collect_scanned_images,
+    exact_max_hamming, intern,
 };
-use crate::dataset::{ImageEntry, LoadReport, LoadedDataset, open};
-use crate::error::{DataError, Result};
+use crate::dataset::{ImageEntry, LoadedDataset, open};
+use crate::error::Result;
 use crate::image::probe_size;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -285,44 +285,22 @@ pub fn deduplicate_dataset(
     opts: &DedupOptions,
 ) -> Result<(LoadedDataset, DedupReport)> {
     let input_splits = dataset.split_sizes();
-    let scanned = scan_dataset_images(dataset, opts.perceptual);
-
-    let (mut unreadable, mut nodes) = (Vec::new(), Vec::with_capacity(scanned.len()));
-    for item in scanned {
-        let entry = &dataset.split(item.split).entries()[item.index];
-        match item.content {
-            Ok(ScannedContent { digest, bytes, perceptual }) => {
-                let (dhash, resolution) = match perceptual {
-                    Some(Ok(DecodedDhash { dhash, size })) => (Some(dhash), Some(size)),
-                    Some(Err(message)) => {
-                        unreadable.push(UnreadableImage {
-                            split: item.split,
-                            index: item.index,
-                            path: item.path.clone(),
-                            message,
-                        });
-                        (None, entry.size)
-                    }
-                    None => (None, entry.size),
-                };
-                nodes.push(ReadableNode {
-                    split: item.split,
-                    index: item.index,
-                    path: item.path,
-                    byte_key: (digest, bytes),
-                    dhash,
-                    resolution,
-                    boxes: entry.boxes.len(),
-                });
+    let (scanned, unreadable) = collect_scanned_images(dataset, opts.perceptual);
+    let nodes: Vec<ReadableNode> = scanned
+        .into_iter()
+        .map(|s| {
+            let entry = &dataset.split(s.split).entries()[s.index];
+            ReadableNode {
+                split: s.split,
+                index: s.index,
+                path: s.path,
+                byte_key: s.byte_key,
+                dhash: s.dhash,
+                resolution: s.size.or(entry.size),
+                boxes: entry.boxes.len(),
             }
-            Err(message) => unreadable.push(UnreadableImage {
-                split: item.split,
-                index: item.index,
-                path: item.path,
-                message,
-            }),
-        }
-    }
+        })
+        .collect();
 
     let threshold = opts.max_hamming_distance.min(64);
     let raw_components = if opts.cross_split == CrossSplitPolicy::WithinSplitOnly {
@@ -408,15 +386,7 @@ pub fn deduplicate_dataset(
             .collect()
     });
     let output_splits = out_entries.each_ref().map(Vec::len);
-
-    let pruned = LoadedDataset::from_split_vecs(
-        dataset.format,
-        dataset.root.clone(),
-        dataset.classes.clone(),
-        out_entries,
-        LoadReport::default(),
-        dataset.sources.clone(),
-    );
+    let pruned = clone_with_splits(dataset, dataset.classes.clone(), out_entries);
     Ok((
         pruned,
         DedupReport {
@@ -444,35 +414,32 @@ pub fn write_deduplicated(dataset: &LoadedDataset, out: &Path, opts: &DedupOptio
         "nothing to write: deduplicated dataset has no surviving images",
         "a YOLO dataset needs train or val images, and the deduplicated dataset only has test images",
     )?;
-    if let Some(bad) =
-        report.unreadable.iter().find(|u| pruned.split(u.split).entries().iter().any(|e| e.image == u.path))
-    {
-        return Err(DataError::Config(format!(
-            "cannot write deduplicated dataset with unreadable surviving image {} ({}): {}",
-            bad.path.display(),
-            bad.split,
-            bad.message
-        )));
-    }
-    if !opts.perceptual {
-        let surviving: Vec<(Split, &Path)> = Split::ALL
-            .into_iter()
-            .flat_map(|s| pruned.split(s).entries().iter().map(move |e| (s, e.image.as_path())))
-            .collect();
-        if let Some((split, path, err)) = surviving
-            .par_iter()
-            .map(|&(split, path)| crate::par::serial(|| probe_size(path)).err().map(|err| (split, path, err)))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .flatten()
-            .next()
-        {
-            return Err(DataError::Config(format!(
-                "cannot write deduplicated dataset with unreadable surviving image {} ({}): {err}",
-                path.display(),
-                split,
-            )));
-        }
+    let bad = report
+        .unreadable
+        .iter()
+        .find(|u| pruned.split(u.split).entries().iter().any(|e| e.image == u.path))
+        .map(|u| (u.split, u.path.as_path(), u.message.clone()))
+        .or_else(|| {
+            if opts.perceptual {
+                return None;
+            }
+            let surviving: Vec<(Split, &Path)> = Split::ALL
+                .into_iter()
+                .flat_map(|s| pruned.split(s).entries().iter().map(move |e| (s, e.image.as_path())))
+                .collect();
+            surviving
+                .par_iter()
+                .map(|&(s, p)| crate::par::serial(|| probe_size(p)).err().map(|e| (s, p, e.to_string())))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .flatten()
+                .next()
+        });
+    if let Some((split, path, msg)) = bad {
+        crate::error::bail_cfg!(
+            "cannot write deduplicated dataset with unreadable surviving image {} ({split}): {msg}",
+            path.display(),
+        );
     }
 
     let splits = std::array::from_fn(|i| pruned.split(Split::ALL[i]).entries());

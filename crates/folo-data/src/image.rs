@@ -42,12 +42,7 @@ impl Image {
     /// Wraps raw `HWC` RGB bytes; fails if the length does not match.
     pub fn from_raw(width: u32, height: u32, data: Vec<u8>) -> Result<Self> {
         if data.len() != width as usize * height as usize * 3 {
-            return Err(DataError::Config(format!(
-                "image buffer has {} bytes, expected {}x{}x3",
-                data.len(),
-                width,
-                height
-            )));
+            crate::error::bail_cfg!("image buffer has {} bytes, expected {}x{}x3", data.len(), width, height);
         }
         Ok(Image { width, height, data })
     }

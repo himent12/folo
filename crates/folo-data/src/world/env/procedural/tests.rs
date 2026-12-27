@@ -20,25 +20,20 @@ fn cont2(names: [&str; 2]) -> ActionSpace {
 fn wall(x: f32, y: f32, w: f32, h: f32, solid: bool, deadly: bool) -> ProceduralWall {
     ProceduralWall { x, y, w, h, solid, deadly }
 }
-
 fn no_rules() -> ProceduralRules {
     ProceduralRules { approach_class: None, contacts: Vec::new(), ..Default::default() }
 }
-
 fn single_spec(ent: ProceduralEntitySpec, rules: ProceduralRules) -> ProceduralEnvSpec {
     ProceduralEnvSpec { entities: vec![ent], rules, ..Default::default() }
 }
-
 fn run_env(spec: ProceduralEnvSpec, seed: u64) -> ProceduralEnv {
     let mut env = ProceduralEnv::new(spec).unwrap();
     env.reset(seed);
     env
 }
-
 fn ent(cls: &str, spawn_region: ProceduralSpawnRegion) -> ProceduralEntitySpec {
     ProceduralEntitySpec { class_name: cls.into(), count: 1, spawn_region, ..Default::default() }
 }
-
 fn black_theme() -> ProceduralTheme {
     ProceduralTheme {
         style: ProceduralBackdrop::Plain,
@@ -47,7 +42,6 @@ fn black_theme() -> ProceduralTheme {
         wall_color: [0; 3],
     }
 }
-
 fn has_ev(out: &StepOut, mask: u32) -> bool {
     (out.info.events & mask) == mask
 }
@@ -178,8 +172,10 @@ fn discrete_auto_bindings_and_continuous_modes() {
         9,
     );
     let x0 = vel_env.state_info().entities[0].x;
-    assert!(vel_env.step(&Action::Continuous(vec![1.0, 0.0])).info.entities[0].x > x0);
-    assert!(vel_env.step(&Action::Continuous(vec![f32::NAN, f32::INFINITY])).reward.is_finite());
+    assert!(
+        vel_env.step(&Action::Continuous(vec![1.0, 0.0])).info.entities[0].x > x0
+            && vel_env.step(&Action::Continuous(vec![f32::NAN, f32::INFINITY])).reward.is_finite()
+    );
     vel_env.smoke_test(11, 20).unwrap();
 
     let mut car_spec = ProceduralEnvSpec {
@@ -204,11 +200,12 @@ fn dense_shaping_approach_avoid_and_align() {
     let mut env = run_env(spec, 1);
     assert!(env.step(&Action::Discrete(4)).reward > 0.0 && env.step(&Action::Discrete(3)).reward < 0.0);
 
-    let mine =
-        ProceduralEntitySpec { role: ProceduralRole::Hazard, ..ent("mine", ProceduralSpawnRegion::Center) };
     let mut avoid_env = run_env(
         single_spec(
-            mine,
+            ProceduralEntitySpec {
+                role: ProceduralRole::Hazard,
+                ..ent("mine", ProceduralSpawnRegion::Center)
+            },
             ProceduralRules {
                 avoid_class: Some("mine".into()),
                 avoid_min_dist: 0.6,
@@ -297,12 +294,14 @@ fn fire_projectile_hits_hazard_and_emits_projectile_box() {
     let mut env = run_env(spec, 42);
     assert_eq!(env.class_names(), &["player", "alien", "projectile"]);
     let out1 = env.step(&Action::Discrete(3));
-    assert_eq!(env.render_boxes().iter().filter(|b| b.class_id == 2).count(), 1);
-    assert!(out1.info.entities.iter().any(|e| e.kind == "projectile"));
-    assert!((0..30).any(|s| {
-        let o = env.step(&Action::Discrete(if s % 3 == 0 { 3 } else { 0 }));
-        o.info.score > 0.0 && has_ev(&o, event::COLLECT)
-    }));
+    assert!(
+        env.render_boxes().iter().filter(|b| b.class_id == 2).count() == 1
+            && out1.info.entities.iter().any(|e| e.kind == "projectile")
+            && (0..30).any(|s| {
+                let o = env.step(&Action::Discrete(if s % 3 == 0 { 3 } else { 0 }));
+                o.info.score > 0.0 && has_ev(&o, event::COLLECT)
+            })
+    );
 }
 
 #[test]
