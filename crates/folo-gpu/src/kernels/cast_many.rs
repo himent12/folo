@@ -6,16 +6,15 @@
 //! and unaligned tensors so 4-aligned weights stay on the 16-byte `vec4<u32> -> vec2<u32>` fast path,
 //! matching [`crate::kernels::strided::cast`] and `half::f16::from_f32` bit for bit.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
-use std::sync::{Mutex, OnceLock};
 
 use crate::context::binds::FxMap;
 use crate::context::{GpuContext, buffer_id};
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::strided::{self, Elem};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::kernels::{LayoutCache, cached_layout};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Maximum `(src_f32, dst_f16)` pairs fused into one `cast_many_f32_to_f16` dispatch (uniform budget).
 pub const MAX_PAIRS: usize = 16;
@@ -35,15 +34,10 @@ pub struct CastPair<'a> {
 }
 
 fn many_def(j: usize) -> &'static KernelDef {
-    static DEFS: OnceLock<Mutex<HashMap<usize, &'static KernelDef>>> = OnceLock::new();
-    let mut defs = DEFS.get_or_init(Default::default).lock().expect("cast_many defs lock");
-    defs.entry(j).or_insert_with(|| {
+    static DEFS: LayoutCache<usize> = LayoutCache::new();
+    cached_layout(&DEFS, j, "cast_many defs lock", || {
         let storage: Vec<Access> = (0..j).flat_map(|_| [Access::Read, Access::ReadWrite]).collect();
-        Box::leak(Box::new(KernelDef {
-            name: "cast_many_f32_to_f16",
-            storage: Box::leak(storage.into_boxed_slice()),
-            source: Source::Generated(gen_cast_many),
-        }))
+        ("cast_many_f32_to_f16", storage, gen_cast_many)
     })
 }
 

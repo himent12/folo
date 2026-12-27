@@ -1,15 +1,14 @@
 //! Fused in-place optimizer updates (SGD, AdamW, and `p = a·p + b·g` for EMAs), gradient unscaling,
 //! multi-tensor norm partials, and two-factor scaling.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Mutex, OnceLock};
 
 use super::{check_buf, emit_binds, push_f, use_subgroups, wgsl_sum8, wgsl_tree256_sum};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::kernels::{LayoutCache, cached_layout};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 static OPTIM: KernelDef = KernelDef::generated(
     "optim",
@@ -80,9 +79,8 @@ pub fn unscale_check(
 pub const MANY: usize = 16;
 
 fn many_def(kind: u32, j: usize) -> &'static KernelDef {
-    static DEFS: OnceLock<Mutex<HashMap<(u32, usize), &'static KernelDef>>> = OnceLock::new();
-    let mut defs = DEFS.get_or_init(Default::default).lock().expect("many defs lock");
-    defs.entry((kind, j)).or_insert_with(|| {
+    static DEFS: LayoutCache<(u32, usize)> = LayoutCache::new();
+    cached_layout(&DEFS, (kind, j), "many defs lock", || {
         let (r, rw) = (Access::Read, Access::ReadWrite);
         let rep = |a, n| std::iter::repeat_n(a, n);
         let (storage, name, source): (Vec<Access>, &'static str, fn(&Spec) -> String) = match kind {
@@ -105,11 +103,7 @@ fn many_def(kind: u32, j: usize) -> &'static KernelDef {
                 gen_optim_many,
             ),
         };
-        Box::leak(Box::new(KernelDef {
-            name,
-            storage: Box::leak(storage.into_boxed_slice()),
-            source: Source::Generated(source),
-        }))
+        (name, storage, source)
     })
 }
 

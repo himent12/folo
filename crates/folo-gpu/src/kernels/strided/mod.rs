@@ -725,22 +725,8 @@ pub(crate) fn check_buf_elems(buf: &wgpu::Buffer, elems: usize, elem: Elem, what
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[
-    &MOVE,
-    &SCATTER,
-    &FILL,
-    &CAST,
-    &SCATTER_ADD,
-    fast::FAST_DEFS[0],
-    fast::FAST_DEFS[1],
-    fast::FAST_DEFS[2],
-    fast::FAST_DEFS[3],
-    fast::FAST_DEFS[4],
-    fast::FAST_DEFS[5],
-    fast::FAST_DEFS[6],
-    fast::FAST_DEFS[7],
-    fast::FAST_DEFS[8],
-];
+pub(super) static DEFS: &[super::KernelGroup] =
+    &[&[&MOVE, &SCATTER, &FILL, &CAST, &SCATTER_ADD], fast::FAST_DEFS];
 
 #[cfg(test)]
 mod tests {

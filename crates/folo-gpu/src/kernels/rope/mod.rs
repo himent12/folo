@@ -78,17 +78,7 @@ use Access::{Read as R, ReadWrite as RW};
 static ROPE2D: KernelDef = KernelDef::generated("rope2d", &[R, R, R, R, R, RW], gen_rope2d);
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[
-    &ROPE2D,
-    qkv_shader::QKV_DEFS[0],
-    qkv_shader::QKV_DEFS[1],
-    qkv_shader::QKV_DEFS[2],
-    qkv_shader::QKV_DEFS[3],
-    qkv_shader::QKV_DEFS[4],
-    qkv_shader::QKV_DEFS[5],
-    qkv_shader::QKV_DEFS[6],
-    qkv_shader::QKV_DEFS[7],
-];
+pub(super) static DEFS: &[super::KernelGroup] = &[&[&ROPE2D], qkv_shader::QKV_DEFS];
 
 /// Fused 2-D spatial RoPE over dense `x` (`[bh, h, w, 4 * q]`) with tables `cos_h`/`sin_h` (`[h, q]`) and
 /// `cos_w`/`sin_w` (`[w, q]`), writing dense `y` (`[bh, h, w, 4 * q]`).

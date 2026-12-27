@@ -110,28 +110,22 @@ static GN_FILM_BWD_REDUCE_NC: KernelDef =
     KernelDef::generated("gn_film_bwd_reduce_nc", &[R, RW, RW], shader::gen_gn_film_bwd_reduce_nc);
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[
-    &GN_FWD,
-    &GN_FILM_FWD,
-    &GN_BWD_DX,
-    &GN_ACT_BWD_DX,
-    &GN_FILM_BWD_DX,
-    &GN_BWD_DWB,
-    &GN_BWD_PARAM,
-    &GN_ACT_BWD_DWB,
-    &GN_ACT_BWD_PARAM,
-    &GN_FILM_BWD_NC,
-    &GN_FILM_BWD_REDUCE_C,
-    &GN_FILM_BWD_REDUCE_NC,
-    split::SPLIT_DEFS[0],
-    split::SPLIT_DEFS[1],
-    split::SPLIT_DEFS[2],
-    split::SPLIT_DEFS[3],
-    split::SPLIT_DEFS[4],
-    split::SPLIT_DEFS[5],
-    split::SPLIT_DEFS[6],
-    split::SPLIT_DEFS[7],
-    split::SPLIT_DEFS[8],
+pub(super) static DEFS: &[super::KernelGroup] = &[
+    &[
+        &GN_FWD,
+        &GN_FILM_FWD,
+        &GN_BWD_DX,
+        &GN_ACT_BWD_DX,
+        &GN_FILM_BWD_DX,
+        &GN_BWD_DWB,
+        &GN_BWD_PARAM,
+        &GN_ACT_BWD_DWB,
+        &GN_ACT_BWD_PARAM,
+        &GN_FILM_BWD_NC,
+        &GN_FILM_BWD_REDUCE_C,
+        &GN_FILM_BWD_REDUCE_NC,
+    ],
+    &split::SPLIT_DEFS,
 ];
 
 /// Optional channel weights, bias and sample-dependent FiLM transforms.
