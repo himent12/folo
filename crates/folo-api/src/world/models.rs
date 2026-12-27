@@ -9,18 +9,12 @@ use crate::{ModelPrecision, Split, WorldActionSpace, WorldArch, WorldHorizonMetr
 api_enums! {
     /// Export format for a trained world model.
     [Default, Hash]
-    WorldExportFormat {
-        #[default] #[serde(rename = "folo-f16")] FoloF16 => "`.folo` with f16 weights.",
-        #[serde(rename = "folo-f32")] FoloF32 => "`.folo` with f32 weights.",
-        #[serde(rename = "onnx")] Onnx => "ONNX.",
+    WorldExportFormat(ALL, parse) {
+        #[default] FoloF16 = "folo-f16" => "`.folo` with f16 weights.",
+        FoloF32 = "folo-f32" => "`.folo` with f32 weights.",
+        Onnx = "onnx" => "ONNX.",
     }
 }
-
-enum_str!(WorldExportFormat [ALL, parse] {
-    FoloF16 => "folo-f16",
-    FoloF32 => "folo-f32",
-    Onnx => "onnx",
-});
 
 api_structs! {
     /// `GET /api/world/models`.

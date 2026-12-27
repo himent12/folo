@@ -29,40 +29,25 @@ api_enums! {
     /// High-level inference quality/latency preset shared across CLI, HTTP, MCP, Studio, Desktop, and WASM.
     #[serde(rename_all = "lowercase")]
     [Default, Hash]
-    InferencePreset {
-        Fast => "Prioritizes latency: single-pass plain NMS (`iou = 0.70`, no fusion, rescoring, or edge refinement) or NMS-free `o2o` top-k. Reproduces legacy plain post-processing.",
+    InferencePreset(ALL, parse) {
+        Fast = "fast" => "Prioritizes latency: single-pass plain NMS (`iou = 0.70`, no fusion, rescoring, or edge refinement) or NMS-free `o2o` top-k. Reproduces legacy plain post-processing.",
         #[default]
-        Balanced => "Checkpoint-aware recommendation: SEBF + DFL-Rank (`iou = 0.78`) on compatible COCO `o2m` checkpoints, model-free SEBF on custom `o2m` / `iou_head` checkpoints, and NMS-free top-k on `o2o` checkpoints.",
-        Accurate => "Advanced scoring, fusion, and edge refinement when supported: adds single-pass RGB edge refinement on compatible COCO `o2m` checkpoints and analytical DFL-Loop rescoring on custom `o2m` checkpoints without blindly applying COCO fits.",
-        #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
+        Balanced = "balanced" => "Checkpoint-aware recommendation: SEBF + DFL-Rank (`iou = 0.78`) on compatible COCO `o2m` checkpoints, model-free SEBF on custom `o2m` / `iou_head` checkpoints, and NMS-free top-k on `o2o` checkpoints.",
+        Accurate = "accurate" => "Advanced scoring, fusion, and edge refinement when supported: adds single-pass RGB edge refinement on compatible COCO `o2m` checkpoints and analytical DFL-Loop rescoring on custom `o2m` checkpoints without blindly applying COCO fits.",
+        @other #[cfg_attr(feature = "schema", schemars(skip))] Unknown = "unknown" =>
             "A preset this build does not know (from a newer server or client): decodes instead of failing the whole record, and is refused when executing inference (`invalid_config`). Never sent; not in the schema.",
     }
     /// Inference task whose baseline confidence, canvas, and multi-label defaults apply.
     #[serde(rename_all = "lowercase")]
     [Default, Hash]
-    InferenceTask {
+    InferenceTask(ALL, parse) {
         #[default]
-        Predict => "Prediction defaults (`conf = 0.25`, rectangular letterbox `rect = true`, single-label).",
-        Val => "Validation defaults (`conf = 0.001`, square letterbox `rect = false`, multi-label).",
-        #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
+        Predict = "predict" => "Prediction defaults (`conf = 0.25`, rectangular letterbox `rect = true`, single-label).",
+        Val = "val" => "Validation defaults (`conf = 0.001`, square letterbox `rect = false`, multi-label).",
+        @other #[cfg_attr(feature = "schema", schemars(skip))] Unknown = "unknown" =>
             "A task this build does not know. Never sent; not in the schema.",
     }
 }
-
-enum_str!(InferencePreset [ALL, parse] {
-    Fast => "fast",
-    Balanced => "balanced",
-    Accurate => "accurate",
-} extra {
-    Unknown => "unknown",
-});
-
-enum_str!(InferenceTask [ALL, parse] {
-    Predict => "predict",
-    Val => "val",
-} extra {
-    Unknown => "unknown",
-});
 
 impl fmt::Display for InferencePreset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -38,19 +38,16 @@ api_enums! {
     /// A dataset split.
     #[serde(rename_all = "lowercase")]
     [Hash]
-    Split { Train => "Training split.", Val => "Validation split.", Test => "Test split." }
+    Split(ALL) { Train = "train" => "Training split.", Val = "val" => "Validation split.", Test = "test" => "Test split." }
     /// How serious a [`DatasetIssue`] is (ordered most serious first).
     #[serde(rename_all = "lowercase")]
     [PartialOrd, Ord, Hash]
-    IssueSeverity {
-        Error => "The loader skips the image.",
-        Warning => "Fixed up on load, or suspicious.",
-        Info => "Not a problem (a background image).",
+    IssueSeverity(ALL, parse) {
+        Error = "error" => "The loader skips the image.",
+        Warning = "warning" => "Fixed up on load, or suspicious.",
+        Info = "info" => "Not a problem (a background image).",
     }
 }
-
-enum_str!(Split [ALL] { Train => "train", Val => "val", Test => "test" });
-enum_str!(IssueSeverity [ALL, parse] { Error => "error", Warning => "warning", Info => "info" });
 
 api_structs! {
     /// `GET /api/datasets`.

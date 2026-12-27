@@ -16,22 +16,14 @@ api_enums! {
     /// On-disk layout of a world episode dataset. `auto` is only valid in requests.
     #[serde(rename_all = "lowercase")]
     [Default, Hash]
-    WorldDatasetFormat {
-        #[default] Auto => "Detect from the folder contents (requests only).",
-        Packed => "Packed binary episode archive.",
-        Frames => "Per-episode folders of image frames plus action and metadata JSON.",
-        #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
+    WorldDatasetFormat(ALL, parse) {
+        #[default] Auto = "auto" => "Detect from the folder contents (requests only).",
+        Packed = "packed" => "Packed binary episode archive.",
+        Frames = "frames" => "Per-episode folders of image frames plus action and metadata JSON.",
+        @other #[cfg_attr(feature = "schema", schemars(skip))] Unknown = "unknown" =>
             "A format this build does not know (from a newer server or client): decodes instead of failing the whole list, and is refused in requests (`unknown_format`). Never sent; not in the schema.",
     }
 }
-
-enum_str!(WorldDatasetFormat [ALL, parse] {
-    Auto => "auto",
-    Packed => "packed",
-    Frames => "frames",
-} extra {
-    Unknown => "unknown",
-});
 
 api_structs! {
     /// Episode counts per split of a [`WorldDataset`].

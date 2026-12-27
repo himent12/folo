@@ -17,8 +17,8 @@ api_enums! {
     #[serde(rename_all = "lowercase")]
     [Default, Hash]
     Head {
-        #[default] O2m => "One-to-many head; predictions go through NMS.",
-        O2o => "One-to-many plus one-to-one (NMS-free) head, trained with dual assignment; predicts with the one-to-one branch and no NMS.",
+        #[default] O2m = "o2m" => "One-to-many head; predictions go through NMS.",
+        O2o = "o2o" => "One-to-many plus one-to-one (NMS-free) head, trained with dual assignment; predicts with the one-to-one branch and no NMS.",
     }
     /// Optimizer choice.
     #[serde(rename_all = "lowercase")]
@@ -61,8 +61,6 @@ api_enums! {
         Start => "Start it at once when nothing is training, else move it to the front; never preempts the active run.",
     }
 }
-
-enum_str!(Head { O2m => "o2m", O2o => "o2o" });
 
 impl RunStatus {
     /// True for `queued`, `running` and `stopping`: the run may still change.

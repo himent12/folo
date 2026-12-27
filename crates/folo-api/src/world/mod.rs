@@ -34,22 +34,14 @@ api_enums! {
     /// World model architecture scale.
     #[serde(rename_all = "lowercase")]
     [Default, Hash]
-    WorldArch {
-        #[default] #[serde(rename = "folo-world-n")] FoloWorldN => "Nano world model.",
-        #[serde(rename = "folo-world-s")] FoloWorldS => "Small world model.",
-        #[serde(rename = "folo-world-m")] FoloWorldM => "Medium world model.",
-        #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
+    WorldArch(ALL, parse) {
+        #[default] FoloWorldN = "folo-world-n" => "Nano world model.",
+        FoloWorldS = "folo-world-s" => "Small world model.",
+        FoloWorldM = "folo-world-m" => "Medium world model.",
+        @other #[cfg_attr(feature = "schema", schemars(skip))] Unknown = "unknown" =>
             "An architecture this build does not know (from a newer server or client): decodes instead of failing the whole record, and is refused where a run would train with it (`invalid_config`). Never sent; not in the schema.",
     }
 }
-
-enum_str!(WorldArch [ALL, parse] {
-    FoloWorldN => "folo-world-n",
-    FoloWorldS => "folo-world-s",
-    FoloWorldM => "folo-world-m",
-} extra {
-    Unknown => "unknown",
-});
 
 pub(crate) fn is_false(v: &bool) -> bool {
     !*v

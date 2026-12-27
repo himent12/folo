@@ -24,108 +24,62 @@ api_enums! {
     /// Kind of model that can seed an RL training run.
     #[serde(rename_all = "kebab-case")]
     [Hash]
-    RlBaseModelKind {
-        Detect => "Object detection model (`detect:<id>`), whose backbone features can transfer to RL.",
-        World => "Action-conditioned video world model (`world:<id>`).",
-        Omni => "Unified Vision-World (`FoloOmniModel`) model (`omni:<id>`).",
-        OmniRl => "Unified Vision-World model that already includes RL actor-critic heads (`omni-rl:<id>`).",
+    RlBaseModelKind(ALL, parse) {
+        Detect = "detect" => "Object detection model (`detect:<id>`), whose backbone features can transfer to RL.",
+        World = "world" => "Action-conditioned video world model (`world:<id>`).",
+        Omni = "omni" => "Unified Vision-World (`FoloOmniModel`) model (`omni:<id>`).",
+        OmniRl = "omni-rl" => "Unified Vision-World model that already includes RL actor-critic heads (`omni-rl:<id>`).",
     }
     /// Origin of an [`RlEnv`].
     #[serde(rename_all = "lowercase")]
     [Hash]
-    RlEnvSource {
-        Builtin => "Built-in simulation environment bundled with FOLO.",
-        Agent => "Procedural environment synthesized by a coding agent CLI.",
-        Custom => "User-supplied environment created directly via the API.",
+    RlEnvSource(ALL, parse) {
+        Builtin = "builtin" => "Built-in simulation environment bundled with FOLO.",
+        Agent = "agent" => "Procedural environment synthesized by a coding agent CLI.",
+        Custom = "custom" => "User-supplied environment created directly via the API.",
     }
     /// Target difficulty tier of an [`RlEnv`].
     #[serde(rename_all = "lowercase")]
     [Default, Hash]
-    RlEnvDifficulty {
-        Easy => "Introductory environment with forgiving dynamics and clear rewards.",
-        #[default] Medium => "Balanced environment testing core control and perception skills.",
-        Hard => "Challenging environment with tight margins, sparse rewards, or fast dynamics.",
-        Adversarial => "Stress-test environment designed to expose failure modes and edge cases.",
+    RlEnvDifficulty(ALL, parse) {
+        Easy = "easy" => "Introductory environment with forgiving dynamics and clear rewards.",
+        #[default] Medium = "medium" => "Balanced environment testing core control and perception skills.",
+        Hard = "hard" => "Challenging environment with tight margins, sparse rewards, or fast dynamics.",
+        Adversarial = "adversarial" => "Stress-test environment designed to expose failure modes and edge cases.",
     }
     /// Lifecycle state of an [`RlRun`].
     #[serde(rename_all = "lowercase")]
     [Hash]
-    RlRunStatus {
-        Queued => "Waiting to start on a compute device.",
-        Running => "Actively executing the RL pipeline.",
-        Done => "Finished all scheduled iterations.",
-        Failed => "Ended on an error; see `error`.",
-        Stopped => "Stopped on request before completing all iterations.",
+    RlRunStatus(ALL, parse) {
+        Queued = "queued" => "Waiting to start on a compute device.",
+        Running = "running" => "Actively executing the RL pipeline.",
+        Done = "done" => "Finished all scheduled iterations.",
+        Failed = "failed" => "Ended on an error; see `error`.",
+        Stopped = "stopped" => "Stopped on request before completing all iterations.",
     }
     /// Current pipeline stage of an [`RlRun`].
     #[serde(rename_all = "snake_case")]
     [Default, Hash]
-    RlRunPhase {
-        #[default] Queued => "Waiting in the queue.",
-        PreparingBase => "Loading or adapting the base model weights into the RL architecture.",
-        AdaptingDynamics => "Fine-tuning world dynamics on the selected environments before RL updates.",
-        CollectingEpisodes => "Rolling out trajectories in the selected environments.",
-        TrainingRl => "Optimizing actor-critic policy and value heads (real and/or imagined Dyna rollouts).",
-        Evaluating => "Measuring policy returns across the selected environments.",
-        Done => "All phases completed and artifacts saved.",
-        Failed => "Pipeline aborted due to an error.",
-        Stopped => "Pipeline halted on user stop request.",
+    RlRunPhase(ALL, parse) {
+        #[default] Queued = "queued" => "Waiting in the queue.",
+        PreparingBase = "preparing_base" => "Loading or adapting the base model weights into the RL architecture.",
+        AdaptingDynamics = "adapting_dynamics" => "Fine-tuning world dynamics on the selected environments before RL updates.",
+        CollectingEpisodes = "collecting_episodes" => "Rolling out trajectories in the selected environments.",
+        TrainingRl = "training_rl" => "Optimizing actor-critic policy and value heads (real and/or imagined Dyna rollouts).",
+        Evaluating = "evaluating" => "Measuring policy returns across the selected environments.",
+        Done = "done" => "All phases completed and artifacts saved.",
+        Failed = "failed" => "Pipeline aborted due to an error.",
+        Stopped = "stopped" => "Pipeline halted on user stop request.",
     }
     /// High-level training recipe preset for an [`RlRunConfig`].
     #[serde(rename_all = "lowercase")]
     [Default, Hash]
-    RlPreset {
-        Fast => "Fast iteration preset with lightweight rollout and update budgets.",
-        #[default] Balanced => "Balanced preset trading off sample efficiency, quality, and wall time.",
-        Sota => "Maximum-quality preset with deeper imagination horizons and full optimization budgets.",
+    RlPreset(ALL, parse) {
+        Fast = "fast" => "Fast iteration preset with lightweight rollout and update budgets.",
+        #[default] Balanced = "balanced" => "Balanced preset trading off sample efficiency, quality, and wall time.",
+        Sota = "sota" => "Maximum-quality preset with deeper imagination horizons and full optimization budgets.",
     }
 }
-
-enum_str!(RlBaseModelKind [ALL, parse] {
-    Detect => "detect",
-    World => "world",
-    Omni => "omni",
-    OmniRl => "omni-rl",
-});
-
-enum_str!(RlEnvSource [ALL, parse] {
-    Builtin => "builtin",
-    Agent => "agent",
-    Custom => "custom",
-});
-
-enum_str!(RlEnvDifficulty [ALL, parse] {
-    Easy => "easy",
-    Medium => "medium",
-    Hard => "hard",
-    Adversarial => "adversarial",
-});
-
-enum_str!(RlRunStatus [ALL, parse] {
-    Queued => "queued",
-    Running => "running",
-    Done => "done",
-    Failed => "failed",
-    Stopped => "stopped",
-});
-
-enum_str!(RlRunPhase [ALL, parse] {
-    Queued => "queued",
-    PreparingBase => "preparing_base",
-    AdaptingDynamics => "adapting_dynamics",
-    CollectingEpisodes => "collecting_episodes",
-    TrainingRl => "training_rl",
-    Evaluating => "evaluating",
-    Done => "done",
-    Failed => "failed",
-    Stopped => "stopped",
-});
-
-enum_str!(RlPreset [ALL, parse] {
-    Fast => "fast",
-    Balanced => "balanced",
-    Sota => "sota",
-});
 
 impl RlRunStatus {
     /// True once the run has reached a terminal state (`done`, `failed`, or `stopped`).
