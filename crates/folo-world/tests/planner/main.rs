@@ -5,38 +5,25 @@
 pub(crate) mod common;
 mod edge_cases;
 
-use common::{FnWorldModel, continuous_space_range, discrete_space, gpu, tiny_cfg};
+use common::*;
+use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor};
 use folo_data::Image;
 use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{
     BatchedNoiseMode, BatchedRolloutEngine, BranchScoreContext, FlowWorldModel, LatentFlowWorldModel,
     OdeSolver, PlanResult, PlannerConfig, Result, RolloutEngine, SampleConfig, TrajectoryAccumulator,
-    VelocityOutput, WorldActionConfig, WorldModel, WorldModelConfig, WorldPlanner, WorldScale, WorldVae,
-    WorldVaeConfig, symlog_f32,
+    WorldModel, WorldPlanner, WorldVae, WorldVaeConfig, symlog_f32,
 };
-
-pub(crate) fn done_logit(p: f32) -> f32 {
-    if p <= 1e-6 {
-        -15.0
-    } else if p >= 1.0 - 1e-6 {
-        15.0
-    } else {
-        (p / (1.0 - p)).ln()
-    }
-}
 
 /// Optimal discrete combo `[2, 1, 3]` (`+2 -> +4 -> +8`); action `0` at step 0 is a deadly trap.
 fn discrete_world(emit_heads: bool) -> impl WorldModel {
-    let cfg = tiny_cfg(8, 1, 4).with_reward_done(emit_heads);
-    FnWorldModel::new(cfg, move |x_t, context, _, _, action| {
+    FnWorldModel::new(tiny_cfg(8, 1, 4).with_reward_done(emit_heads), move |x_t, context, _, _, action| {
         let (b, c, h, w) = context.dims4()?;
-        let (ctx_vals, acts, plane) =
-            (context.to_dtype(DType::F32)?.to_vec::<f32>()?, action.to_vec::<u32>()?, h * w);
+        let (ctx_vals, acts, plane) = (f32s(context), action.to_vec::<u32>()?, h * w);
         let stride = c * plane;
-        let (mut target_next, mut rew_symlog, mut done_logits) =
+        let (mut next, mut rews, mut dones) =
             (vec![0.0f32; b * stride], Vec::with_capacity(b), Vec::with_capacity(b * 2));
         for (bi, &act) in acts.iter().enumerate().take(b) {
             let base = bi * stride;
@@ -60,37 +47,24 @@ fn discrete_world(emit_heads: bool) -> impl WorldModel {
             } else {
                 (0, false, -0.1, 0.0)
             };
-            target_next[base..base + plane].fill(((step_idx + 1).clamp(0, 9) as f32) * 0.1);
-            target_next[base + plane..base + 2 * plane].fill((nc.clamp(0, 9) as f32) * 0.1);
-            target_next[base + 2 * plane..base + 3 * plane].fill(if nt { 1.0 } else { 0.0 });
-            rew_symlog.push(symlog_f32(rew));
-            done_logits.extend_from_slice(&[0.0, done_logit(dp)]);
+            next[base..base + plane].fill(((step_idx + 1).clamp(0, 9) as f32) * 0.1);
+            next[base + plane..base + 2 * plane].fill((nc.clamp(0, 9) as f32) * 0.1);
+            next[base + 2 * plane..base + 3 * plane].fill(if nt { 1.0 } else { 0.0 });
+            rews.push(symlog_f32(rew));
+            dones.extend_from_slice(&[0.0, done_logit(dp, 15.0)]);
         }
-        let velocity = Tensor::from_vec(target_next, [b, c, h, w])?.sub(x_t)?;
-        let (reward, done_logits) = if emit_heads {
-            (Some(Tensor::from_vec(rew_symlog, [b, 1])?), Some(Tensor::from_vec(done_logits, [b, 2])?))
-        } else {
-            (None, None)
-        };
-        Ok(VelocityOutput { velocity, reward, done_logits, memory_out: None })
+        step_world_velocity(x_t, [b, c, h, w], next, emit_heads.then_some(rews), emit_heads.then_some(dones))
     })
 }
 
 /// 2-D continuous mock with step-dependent quadratic peaks and a hazard corner (`u0 < -0.65 && u1 < -0.65`).
 fn continuous_world() -> impl WorldModel {
     const TARGETS: [[f32; 2]; 3] = [[0.75, -0.55], [-0.45, 0.80], [0.55, 0.60]];
-    let cfg =
-        WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 1, WorldActionConfig::Continuous { dim: 2 })
-            .with_reward_done(true);
-    FnWorldModel::new(cfg, |x_t, context, _, _, action| {
+    FnWorldModel::new(tiny_cont_cfg(8, 1, 2).with_reward_done(true), |x_t, context, _, _, action| {
         let (b, c, h, w) = context.dims4()?;
-        let (ctx_vals, act_vals, plane) = (
-            context.to_dtype(DType::F32)?.to_vec::<f32>()?,
-            action.to_dtype(DType::F32)?.to_vec::<f32>()?,
-            h * w,
-        );
+        let (ctx_vals, act_vals, plane) = (f32s(context), f32s(action), h * w);
         let stride = c * plane;
-        let (mut target_next, mut rew_symlog, mut done_logits) =
+        let (mut next, mut rews, mut dones) =
             (vec![0.0f32; b * stride], Vec::with_capacity(b), Vec::with_capacity(b * 2));
         for bi in 0..b {
             let base = bi * stride;
@@ -99,16 +73,11 @@ fn continuous_world() -> impl WorldModel {
             let [tx, ty] = TARGETS[step_idx % TARGETS.len()];
             let hazard = u0 < -0.65 && u1 < -0.65;
             let reward = if hazard { 0.0 } else { 3.0 - 2.5 * ((u0 - tx).powi(2) + (u1 - ty).powi(2)) };
-            target_next[base..base + plane].fill(((step_idx + 1).min(9) as f32) * 0.1);
-            rew_symlog.push(symlog_f32(reward));
-            done_logits.extend_from_slice(&[0.0, done_logit(if hazard { 0.99 } else { 0.0 })]);
+            next[base..base + plane].fill(((step_idx + 1).min(9) as f32) * 0.1);
+            rews.push(symlog_f32(reward));
+            dones.extend_from_slice(&[0.0, done_logit(if hazard { 0.99 } else { 0.0 }, 15.0)]);
         }
-        Ok(VelocityOutput {
-            velocity: Tensor::from_vec(target_next, [b, c, h, w])?.sub(x_t)?,
-            reward: Some(Tensor::from_vec(rew_symlog, [b, 1])?),
-            done_logits: Some(Tensor::from_vec(done_logits, [b, 2])?),
-            memory_out: None,
-        })
+        step_world_velocity(x_t, [b, c, h, w], next, Some(rews), Some(dones))
     })
 }
 
@@ -189,19 +158,18 @@ fn config_validation_and_survival_weighted_scoring() {
             discrete_world(true),
             SampleConfig::new(OdeSolver::Euler, 1),
             cont,
-            PlannerConfig::cem(2, 8, 2, 1),
+            PlannerConfig::cem(2, 8, 2, 1)
         )
         .is_err()
     );
+    assert_serde_roundtrip(
+        &PlannerConfig::mppi(5, 24, 0.75)
+            .with_discount(0.95)
+            .with_terminal_penalty(4.0)
+            .with_noise_mode(BatchedNoiseMode::Independent)
+            .with_action_repeat(2),
+    );
 
-    let cfg = PlannerConfig::mppi(5, 24, 0.75)
-        .with_discount(0.95)
-        .with_terminal_penalty(4.0)
-        .with_noise_mode(BatchedNoiseMode::Independent)
-        .with_action_repeat(2);
-    assert_eq!(cfg, serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap());
-
-    // Exact survival-weighted vs unweighted return math.
     let mut acc = TrajectoryAccumulator::new(3, 0.9, 10.0, true);
     acc.accumulate_values(0, &[1.0, 2.0, 1.0], &[1.0, 0.0, 0.5]).unwrap();
     acc.accumulate_values(1, &[100.0, 3.0, 4.0], &[0.0, 0.0, 0.2]).unwrap();
@@ -214,7 +182,8 @@ fn config_validation_and_survival_weighted_scoring() {
     unwt.accumulate_values(0, &[1.0], &[1.0]).unwrap();
     unwt.accumulate_values(1, &[100.0], &[0.0]).unwrap();
     let (ur, us) = unwt.finish().unwrap();
-    assert!((ur[0] - 81.0).abs() < 1e-4 && us[0] == 0.0);
+    assert_abs_lt(ur[0], 81.0, 1e-4, "unwt ret");
+    assert_eq!(us[0], 0.0);
 }
 
 #[test]
@@ -222,8 +191,7 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
     let (d_space, c_space, scfg) =
         (discrete_space(4), continuous_space_range(2, -1.0, 1.0), SampleConfig::new(OdeSolver::Euler, 1));
     let root_d = zero_rollout_state(discrete_world(true));
-    let expected_opt = vec![Action::Discrete(2), Action::Discrete(1), Action::Discrete(3)];
-    let expected_opt_ret = 2.0 + 0.95 * 4.0 + 0.95 * 0.95 * 8.0;
+    let (expected_opt, expected_opt_ret) = (disc_acts(&[2, 1, 3]), 2.0 + 0.95 * 4.0 + 0.95 * 0.95 * 8.0);
     let rand_d =
         random_baseline(discrete_world(true), &root_d, 1234, |r| Action::Discrete(r.below(4) as u32));
     let tune =
@@ -235,8 +203,10 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
         ("Cem", tune(PlannerConfig::cem(3, 48, 8, 4), 7)),
         ("Mppi", tune(PlannerConfig::mppi(3, 64, 0.5).with_iterations(3), 7)),
     ] {
-        let mut p = WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg).unwrap();
-        let res = p.plan_from_state(&root_d).unwrap();
+        let res = WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg)
+            .unwrap()
+            .plan_from_state(&root_d)
+            .unwrap();
         assert_eq!(
             (res.action_sequence, res.best_action),
             (expected_opt.clone(), Action::Discrete(2)),
@@ -245,13 +215,12 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
         assert!(
             res.survival_prob > 0.99
                 && res.expected_return > rand_d + 8.0
-                && (res.expected_return - expected_opt_ret).abs() < 1e-3
                 && res.branches_evaluated > 0
                 && res.imagined_steps > 0
         );
+        assert_abs_lt(res.expected_return, expected_opt_ret, 1e-3, name);
     }
 
-    // Chunked BeamSearch (batch_size=2) matches in-place BeamSearch identically under Shared CRN.
     let beam_cfg = tune(PlannerConfig::beam_search(3, 4), 7);
     let mut fast_beam =
         WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), beam_cfg.clone()).unwrap();
@@ -263,7 +232,6 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
     .unwrap();
     assert_eq!(fast_beam.plan_from_state(&root_d).unwrap(), chunked_beam.plan_from_state(&root_d).unwrap());
 
-    // Continuous planners within bounds, avoiding hazard, beating random.
     let root_c = zero_rollout_state(continuous_world());
     let rand_c = random_baseline(continuous_world(), &root_c, 555, |r| {
         Action::Continuous(vec![r.uniform(-1.0, 1.0), r.uniform(-1.0, 1.0)])
@@ -277,8 +245,10 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
         ("Cem", tune(PlannerConfig::cem(3, 48, 8, 5).with_std(0.7, 0.05), 11), 0.30),
         ("Mppi", tune(PlannerConfig::mppi(3, 64, 0.5).with_iterations(4).with_std(0.7, 0.05), 11), 0.30),
     ] {
-        let mut p = WorldPlanner::new(continuous_world(), scfg, c_space.clone(), cfg).unwrap();
-        let res = p.plan_from_state(&root_c).unwrap();
+        let res = WorldPlanner::new(continuous_world(), scfg, c_space.clone(), cfg)
+            .unwrap()
+            .plan_from_state(&root_c)
+            .unwrap();
         assert!(
             res.action_sequence.len() == 3
                 && res.action_sequence.iter().all(|a| c_space.contains(a))
@@ -303,12 +273,18 @@ fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
         PlannerConfig::cem(3, 16, 4, 2).with_seed(777),
         PlannerConfig::mppi(3, 16, 0.8).with_iterations(2).with_seed(777),
     ] {
-        let mut p1 = WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg.clone()).unwrap();
-        let mut p2 = WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg).unwrap();
-        assert_eq!(p1.plan_from_state(&root_d).unwrap(), p2.plan_from_state(&root_d).unwrap());
+        assert_eq!(
+            WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg.clone())
+                .unwrap()
+                .plan_from_state(&root_d)
+                .unwrap(),
+            WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg)
+                .unwrap()
+                .plan_from_state(&root_d)
+                .unwrap()
+        );
     }
 
-    // Discrete CEM warm-start shift & reset.
     let mut cem = WorldPlanner::new(
         discrete_world(true),
         scfg,
@@ -319,22 +295,21 @@ fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
     assert!(cem.warm_start_sequence().is_none());
     let r1 = cem.plan_from_state(&root_d).unwrap();
     let ws0 = cem.warm_start_sequence().unwrap();
-    assert_eq!(ws0, vec![Action::Discrete(2), Action::Discrete(1), Action::Discrete(3)]);
+    assert_eq!(ws0, disc_acts(&[2, 1, 3]));
     cem.advance_warm_start();
     assert_eq!(cem.warm_start_sequence().unwrap(), vec![ws0[1].clone(), ws0[2].clone(), Action::Discrete(0)]);
     cem.reset_warm_start();
-    assert!(cem.warm_start_sequence().is_none());
-    assert_eq!(r1, cem.plan_from_state(&root_d).unwrap());
+    assert!(cem.warm_start_sequence().is_none() && r1 == cem.plan_from_state(&root_d).unwrap());
 
-    // Continuous MPPI auto-shift matches explicit shift (no double shift).
     let mcfg = PlannerConfig::mppi(3, 32, 0.5).with_iterations(2).with_seed(23);
-    let mut m_auto = WorldPlanner::new(continuous_world(), scfg, c_space.clone(), mcfg.clone()).unwrap();
-    let mut m_exp = WorldPlanner::new(continuous_world(), scfg, c_space, mcfg).unwrap();
+    let (mut m_auto, mut m_exp) = (
+        WorldPlanner::new(continuous_world(), scfg, c_space.clone(), mcfg.clone()).unwrap(),
+        WorldPlanner::new(continuous_world(), scfg, c_space, mcfg).unwrap(),
+    );
     assert_eq!(m_auto.plan_from_state(&root_c).unwrap(), m_exp.plan_from_state(&root_c).unwrap());
     m_exp.advance_warm_start();
     assert_eq!(m_auto.plan_from_state(&root_c).unwrap(), m_exp.plan_from_state(&root_c).unwrap());
 
-    // Custom BranchScorer + action_repeat without reward/done heads.
     let root_no_head = zero_rollout_state(discrete_world(false));
     let mut plain = WorldPlanner::new(
         discrete_world(false),
@@ -350,7 +325,7 @@ fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
     );
     let mut scorer = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
         assert!(ctx.step.frames.is_none());
-        let (r, d): (Vec<f32>, Vec<f32>) = ctx
+        Ok(ctx
             .actions
             .iter()
             .take(ctx.active_branches)
@@ -359,16 +334,12 @@ fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
                 Action::Discrete(1) => (1.0, 1.0),
                 _ => (0.0, 0.0),
             })
-            .unzip();
-        Ok((r, d))
+            .unzip())
     };
     let sres = plain.plan_from_state_with_scorer(&root_no_head, &mut scorer).unwrap();
     let g = 0.99f32;
-    assert_eq!(sres.action_sequence, vec![Action::Discrete(3), Action::Discrete(3)]);
-    assert!(
-        (sres.expected_return - 5.0 * (1.0 + g + g * g + g.powi(3))).abs() < 1e-3
-            && sres.survival_prob == 1.0
-    );
+    assert_eq!((sres.action_sequence, sres.survival_prob), (disc_acts(&[3, 3]), 1.0));
+    assert_abs_lt(sres.expected_return, 5.0 * (1.0 + g + g * g + g.powi(3)), 1e-3, "custom scorer");
 }
 
 #[test]
@@ -394,10 +365,13 @@ fn real_flow_and_latent_world_models_plan_cpu_and_gpu() {
     let cem_res = planner.plan_from_context_frames_with_actions(&frames, &[Action::Discrete(1)]).unwrap();
     planner.set_config(PlannerConfig::mppi(2, 6, 1.0).with_seed(5)).unwrap();
     let mppi_res = planner.plan_from_context_frames(&frames).unwrap();
-    assert!(space.contains(&cem_res.best_action) && cem_res.expected_return.is_finite());
-    assert!(space.contains(&mppi_res.best_action) && mppi_res.expected_return.is_finite());
+    assert!(
+        space.contains(&cem_res.best_action)
+            && cem_res.expected_return.is_finite()
+            && space.contains(&mppi_res.best_action)
+            && mppi_res.expected_return.is_finite()
+    );
 
-    // LatentFlowWorldModel CPU (verifies step_batch_latents skips VAE decode).
     let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(4);
     let latent = LatentFlowWorldModel::new(
         FlowWorldModel::new(
@@ -420,7 +394,6 @@ fn real_flow_and_latent_world_models_plan_cpu_and_gpu() {
     let lres = lp.plan_from_context_frames_with_scorer(&lat_frames, &[], &mut check).unwrap();
     assert!(skipped_decode && space.contains(&lres.best_action) && lres.expected_return.is_finite());
 
-    // GPU LatentFlowWorldModel ForwardPlans replay.
     let Some(dev) = gpu() else { return };
     let mut gmodel = LatentFlowWorldModel::new(
         FlowWorldModel::new(
@@ -439,7 +412,7 @@ fn real_flow_and_latent_world_models_plan_cpu_and_gpu() {
             .unwrap();
     gp.engine_mut()
         .reset_tensor_broadcast(
-            Tensor::randn([1, 8, 8, 8], 0.0, 0.5, &mut Rng::seed(3)).to_device(dev).unwrap(),
+            to_dev(&Tensor::randn([1, 8, 8, 8], 0.0, 0.5, &mut Rng::seed(3)), dev),
             Some(17),
         )
         .unwrap();

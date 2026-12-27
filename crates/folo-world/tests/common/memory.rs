@@ -1,4 +1,7 @@
-//! Delayed cue recall and two-step BPTT fixtures for ConvGRU and DeltaNet.
+//! Delayed cue recall, 2-step BPTT finite-diff checks, and GPU memory rollout fixtures for
+//! ConvGRU and DeltaNet.
+#![allow(dead_code)]
+
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
@@ -12,9 +15,10 @@ use folo_world::{
     sample_next_frame_from_noise_with_memory,
 };
 
-use crate::common::{assert_close, copy_module_tensors, flow_without_cfg_dropout, tiny_train_cfg};
+use crate::common::{assert_close, copy_module_tensors, flow_without_cfg_dropout, t_u32, tiny_train_cfg};
 
-pub(crate) fn delayed_cue_dataset(
+/// Builds the 2-episode delayed-cue dataset (`red_0`, `blue_0`) with a 6-step gray corridor.
+pub fn delayed_cue_dataset(
     size: u32,
     second_action: &str,
 ) -> (Arc<InMemoryWorldDataset>, Image, Image, Image) {
@@ -64,6 +68,7 @@ fn rb_diff(img: &Image) -> f32 {
     (r - b) / (img.width * img.height) as f32
 }
 
+/// Evaluates delayed-cue recall MSE, PSNR, and red-minus-blue channel contrast for both cues.
 pub fn eval_delayed_cue(model: &FlowWorldModel, red: &Image, blue: &Image) -> (f64, f64, f32, f32) {
     let clone_m = model.clone_structure(1).unwrap();
     copy_module_tensors(&clone_m, model);
@@ -86,6 +91,7 @@ pub fn eval_delayed_cue(model: &FlowWorldModel, red: &Image, blue: &Image) -> (f
     (mse, if mse <= 1e-12 { 100.0 } else { -10.0 * mse.log10() }, rb[0], rb[1])
 }
 
+/// Trains a `FlowWorldModel` on the delayed-cue task with `MuSgd` and `bptt_steps = 9`.
 pub fn train_delayed_cue(
     ds: &Arc<InMemoryWorldDataset>,
     model: WorldModelConfig,
@@ -119,7 +125,8 @@ pub fn train_delayed_cue(
     tr.into_model()
 }
 
-// Keep the context gray, swapping only the state harvested from each cue.
+/// Pure-memory counterfactual control: keeps context gray and swaps only the harvested recurrent state.
+#[track_caller]
 pub fn assert_memory_swap(
     model: &FlowWorldModel,
     red: &Image,
@@ -131,8 +138,7 @@ pub fn assert_memory_swap(
     let _ng = no_grad();
     let (scfg, z0) =
         (SampleConfig::new(OdeSolver::Euler, 1), Tensor::randn([1, 3, 8, 8], 0.0, 1.0, &mut Rng::seed(707)));
-    let (a_cor, a_rev) =
-        (Tensor::from_slice(&[0u32, 0], [1, 2]).unwrap(), Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap());
+    let (a_cor, a_rev) = (t_u32(&[0, 0], [1, 2]), t_u32(&[0, 1], [1, 2]));
     let to_ctx = |imgs: &[Image]| {
         folo_world::images_to_context_tensor(imgs, 2, [8, 8], Device::Cpu, DType::F32).unwrap()
     };
@@ -171,24 +177,30 @@ pub fn assert_memory_swap(
     );
 }
 
-/// Both time steps share the RNG stream. Draw both frames before drawing either context.
+/// Two-step BPTT batch fixture whose frames/contexts share one RNG stream (both frames drawn first).
 pub struct BpttBatch {
+    /// Flow objective with CFG dropout disabled.
     pub objective: FlowObjective,
+    /// Target frames `[t=0, t=1]`.
     pub frames: [Tensor; 2],
+    /// Context stacks `[t=0, t=1]`.
     pub contexts: [Tensor; 2],
+    /// Action histories `[t=0, t=1]`.
     pub actions: [Tensor; 2],
 }
 
 impl BpttBatch {
+    /// Draws a deterministic 2-step batch of resolution `size x size`.
     pub fn new(size: usize, rng: &mut Rng, actions: [[u32; 4]; 2]) -> Self {
         Self {
             objective: flow_without_cfg_dropout(0.0),
             frames: std::array::from_fn(|_| Tensor::randn([2, 3, size, size], 0.0, 0.5, rng)),
             contexts: std::array::from_fn(|_| Tensor::randn([2, 6, size, size], 0.0, 0.5, rng)),
-            actions: actions.map(|a| Tensor::from_slice(&a, [2, 2]).unwrap()),
+            actions: actions.map(|a| t_u32(&a, [2, 2])),
         }
     }
 
+    /// Runs 2-step BPTT forward + backward on `dev` and returns `(h1, grads)`.
     pub fn backward(&self, model: &FlowWorldModel, dev: Device, seed: u64) -> (Tensor, folo_core::Grads) {
         let mut rng = Rng::seed(seed);
         let on_device = |t: &Tensor| if dev.is_cpu() { t.clone() } else { t.to_device(dev).unwrap() };
@@ -211,6 +223,8 @@ impl BpttBatch {
         (h1.unwrap(), l0.total.add(&l1.total).unwrap().mul_scalar(0.5).unwrap().backward().unwrap())
     }
 
+    /// Asserts CPU vs GPU parity for `h1` and all `mid.memory.*` parameter gradients.
+    #[track_caller]
     pub fn assert_gpu_parity(
         &self,
         cpu: &FlowWorldModel,
@@ -230,6 +244,8 @@ impl BpttBatch {
     }
 }
 
+/// Steps CPU and GPU recurrent `RolloutEngine`s over `actions` and asserts frame/memory parity + replays.
+#[track_caller]
 pub fn assert_gpu_memory_rollout(
     cpu: &mut RolloutEngine<FlowWorldModel>,
     gpu: &mut RolloutEngine<FlowWorldModel>,

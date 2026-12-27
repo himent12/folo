@@ -5,12 +5,9 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, with_autocast};
 use folo_data::world::Action;
 use folo_nn::Module;
-use folo_world::{BatchedRolloutEngine, DiTWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldModel};
+use folo_world::{BatchedRolloutEngine, DiTWorldModel, OdeSolver, SampleConfig, WorldModel};
 
-use crate::common::{
-    assert_gpu_world_model_parity, assert_param_grads_close, assert_rollout_gpu_parity, clone_dit_model,
-    f32s, flow_without_cfg_dropout, gpu, gpu_f16, randomize_zero_init_layers, synth_image, tiny_dit_cfg,
-};
+use crate::common::*;
 
 #[test]
 fn dit_gpu_parity_and_forward_plans_run_many() {
@@ -28,7 +25,7 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
         dev,
         16,
         Some([2, 8, 8, 8]),
-        &Tensor::from_slice(&[1u32, 3, 2, 4], [2, 2]).unwrap(),
+        &t_u32(&[1, 3, 2, 4], [2, 2]),
         3e-3,
         8e-3,
         &mut rng,
@@ -42,10 +39,9 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
     randomize_zero_init_layers(&gbm, 73, 0.1);
     gbm.to_device(dev).unwrap();
     let mut be = BatchedRolloutEngine::new(gbm, SampleConfig::new(OdeSolver::Euler, 2), 2, 77).unwrap();
-    be.reset_broadcast(&[synth_image(16, 16, 5), synth_image(16, 16, 6)], &[Action::Discrete(0)], Some(77))
-        .unwrap();
+    be.reset_broadcast(&synth_images(16, &[5, 6]), &[Action::Discrete(0)], Some(77)).unwrap();
     for _ in 0..3 {
-        be.step_batch(&[Action::Discrete(1), Action::Discrete(4)]).unwrap();
+        be.step_batch(&disc_acts(&[1, 4])).unwrap();
     }
     assert!(be.plan_replays() >= 1, "refusal={:?}", be.plan_refusal());
 
@@ -60,25 +56,28 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
     randomize_zero_init_layers(&gf16, 82, 0.08);
     gf16.to_dtype(DType::F16).unwrap();
     gf16.to_device(dev).unwrap();
-    let mut ef16 = RolloutEngine::new(gf16, SampleConfig::new(OdeSolver::Euler, 2), 83).unwrap();
-    ef16.reset_frames(&[synth_image(16, 16, 1), synth_image(16, 16, 2)], Some(83)).unwrap();
-    for a in [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2)] {
-        assert!(f32s(&ef16.step(&a).unwrap().frame).iter().all(|v| v.is_finite()));
-    }
-    assert!(ef16.plan_replays() >= 1);
+    assert_rollout_plan_replays(
+        gf16,
+        SampleConfig::new(OdeSolver::Euler, 2),
+        &synth_images(16, &[1, 2]),
+        &[0, 1, 2],
+        83,
+        1,
+        "dit f16",
+    );
 
     let mut gamp = DiTWorldModel::new(cfg_d1, &mut Rng::seed(84)).unwrap();
     randomize_zero_init_layers(&gamp, 85, 0.08);
     gamp.to_device(dev).unwrap();
     let obj = flow_without_cfg_dropout(0.0);
     let (xa, ca, aa, ra, da, t_g, tau_g) = (
-        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng).to_device(dev).unwrap(),
-        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng).to_device(dev).unwrap(),
-        Tensor::from_slice(&[0u32, 1, 2, 3], [2, 2]).unwrap().to_device(dev).unwrap(),
-        Tensor::from_slice(&[0.5f32, -0.5], [2]).unwrap().to_device(dev).unwrap(),
-        Tensor::from_slice(&[0u8, 1], [2]).unwrap().to_device(dev).unwrap(),
-        Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap().to_device(dev).unwrap(),
-        Tensor::from_slice(&[0.0f32, 0.25], [2]).unwrap().to_device(dev).unwrap(),
+        to_dev(&Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng), dev),
+        to_dev(&Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng), dev),
+        to_dev(&t_u32(&[0, 1, 2, 3], [2, 2]), dev),
+        to_dev(&t_f32(&[0.5, -0.5], [2]), dev),
+        to_dev(&t_u8(&[0, 1], [2]), dev),
+        to_dev(&t_f32(&[0.25, 0.75], [2]), dev),
+        to_dev(&t_f32(&[0.0, 0.25], [2]), dev),
     );
     let (lp, gp) = with_autocast(true, || {
         assert_eq!(gamp.predict_velocity(&xa, &ca, &t_g, &tau_g, &aa).unwrap().velocity.dtype(), DType::F16);
@@ -90,6 +89,6 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
         let l = obj.compute_loss(&gamp, &xa, &ca, &aa, Some(&ra), Some(&da), &mut Rng::seed(86)).unwrap();
         (l.total_value, l.total.backward().unwrap())
     });
-    assert!((lc - lp).abs() < 1e-3);
+    assert_abs_lt(lc, lp, 1e-3, "amp ckpt loss");
     assert_param_grads_close(&gamp, &gamp, &gp, &gc, 5e-3, true, "amp ckpt");
 }

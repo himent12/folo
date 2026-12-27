@@ -15,9 +15,22 @@ use folo_world::{
     save_world_vae, write_world_vae_to_bytes,
 };
 
-use crate::common::{assert_close, bits, f32s, gpu, state_bits, tiny_cfg, tiny_vae_train_cfg};
-use crate::{check_latent_gpu_plans, check_vae_cpu_gpu_parity, synth_arena_dataset};
+use crate::common::*;
+use crate::{check_latent_gpu_plans, check_vae_cpu_gpu_parity};
 
+fn zero_vae_loss_cfg() -> VaeLossConfig {
+    VaeLossConfig {
+        l1_weight: 0.0,
+        mse_weight: 0.0,
+        grad_weight: 0.0,
+        ssim_weight: 0.0,
+        laplacian_weight: 0.0,
+        kl_weight: 0.0,
+        charbonnier_eps: 1e-3,
+    }
+}
+
+#[track_caller]
 fn finite_diff_check_recon(cfg: &VaeLossConfig, shape: [usize; 4], seed: u64, label: &str) {
     let mut rng = Rng::seed(seed);
     let vals = f32s(&Tensor::randn(shape, 0.5, 0.15, &mut rng).clamp(0.05, 0.95).unwrap());
@@ -33,26 +46,11 @@ fn finite_diff_check_recon(cfg: &VaeLossConfig, shape: [usize; 4], seed: u64, la
             .get(&recon)
             .unwrap(),
     );
-    let (eps, mut max_g) = (1e-3f32, 0.0f32);
-    for i in 0..vals.len() {
-        let (mut p, mut m) = (vals.clone(), vals.clone());
-        p[i] += eps;
-        m[i] -= eps;
-        let num = (VaeLoss::compute(cfg, &Tensor::from_vec(p, shape).unwrap(), &target, &mu, &lv)
-            .unwrap()
-            .total_value
-            - VaeLoss::compute(cfg, &Tensor::from_vec(m, shape).unwrap(), &target, &mu, &lv)
-                .unwrap()
-                .total_value)
-            / (2.0 * eps);
-        max_g = max_g.max(analytic[i].abs());
-        assert!(
-            (analytic[i] - num).abs() <= 2e-3 + 2e-2 * num.abs().max(analytic[i].abs()),
-            "{label}[{i}]: {} vs {num}",
-            analytic[i]
-        );
-    }
-    assert!(max_g > 1e-5, "{label}");
+    let max_g = analytic.iter().map(|v| v.abs()).fold(0.0f32, max_or_nan);
+    assert!(max_g.is_finite() && max_g > 1e-5, "{label}");
+    assert_finite_diff_1d(&vals, &analytic, 1e-3, 2e-3, 2e-2, 0, label, |p| {
+        VaeLoss::compute(cfg, &Tensor::from_vec(p, shape).unwrap(), &target, &mu, &lv).unwrap().total_value
+    });
 }
 
 fn ref_flat_ssim_loss(x: &[f32], y: &[f32]) -> f32 {
@@ -65,24 +63,14 @@ fn ref_flat_ssim_loss(x: &[f32], y: &[f32]) -> f32 {
     (1.0 - ((2.0 * mx * my + c1) * (2.0 * cxy + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))) as f32
 }
 
+#[track_caller]
 fn check_ssim_flat_and_nan(dev: Device, label: &str) {
-    let ssim_only = VaeLossConfig {
-        l1_weight: 0.0,
-        mse_weight: 0.0,
-        grad_weight: 0.0,
-        ssim_weight: 1.0,
-        laplacian_weight: 0.0,
-        kl_weight: 0.0,
-        charbonnier_eps: 1e-3,
-    };
-    let (mu, lv) = (
-        Tensor::zeros([1, 2, 2, 2]).to_device(dev).unwrap(),
-        Tensor::zeros([1, 2, 2, 2]).to_device(dev).unwrap(),
-    );
+    let ssim_only = VaeLossConfig { ssim_weight: 1.0, ..zero_vae_loss_cfg() };
+    let (mu, lv) = (to_dev(&Tensor::zeros([1, 2, 2, 2]), dev), to_dev(&Tensor::zeros([1, 2, 2, 2]), dev));
     let eval_s = |vals: Vec<f32>, tgt: &Tensor| {
         VaeLoss::compute(
             &ssim_only,
-            &Tensor::from_vec(vals, [1, 3, 5, 5]).unwrap().to_device(dev).unwrap(),
+            &to_dev(&Tensor::from_vec(vals, [1, 3, 5, 5]).unwrap(), dev),
             tgt,
             &mu,
             &lv,
@@ -91,44 +79,35 @@ fn check_ssim_flat_and_nan(dev: Device, label: &str) {
         .ssim_loss
     };
 
-    // 1. Identical constant 240/255: exact 0 loss & 0 grad.
-    let r240 = Tensor::full([1, 3, 5, 5], 240.0 / 255.0).to_device(dev).unwrap().requires_grad_();
-    let t240 = Tensor::full([1, 3, 5, 5], 240.0 / 255.0).to_device(dev).unwrap();
+    let r240 = to_dev(&Tensor::full([1, 3, 5, 5], 240.0 / 255.0), dev).requires_grad_();
+    let t240 = to_dev(&Tensor::full([1, 3, 5, 5], 240.0 / 255.0), dev);
     let l240 = VaeLoss::compute(&ssim_only, &r240, &t240, &mu, &lv).unwrap();
     assert_eq!(l240.ssim_loss, 0.0);
-    assert_eq!(
-        f32s(l240.total.backward().unwrap().get(&r240).unwrap())
-            .into_iter()
-            .map(f32::abs)
-            .fold(0.0, f32::max),
-        0.0
-    );
+    let gmax = f32s(l240.total.backward().unwrap().get(&r240).unwrap())
+        .into_iter()
+        .map(f32::abs)
+        .fold(0.0, max_or_nan);
+    assert_eq!(gmax, 0.0);
 
-    // 2. Flat (219/255 vs 220/255) & nearly-flat patches: accurate loss & finite-diff grad.
     let t220_v = vec![220.0 / 255.0; 75];
-    let t220 = Tensor::from_vec(t220_v.clone(), [1, 3, 5, 5]).unwrap().to_device(dev).unwrap();
-    let mut near_v = vec![219.0 / 255.0; 75];
-    for (i, v) in near_v.iter_mut().enumerate() {
-        *v += if i % 2 == 0 { 1.5e-3 } else { -1.5e-3 };
-    }
+    let t220 = to_dev(&Tensor::from_vec(t220_v.clone(), [1, 3, 5, 5]).unwrap(), dev);
+    let near_v: Vec<f32> =
+        (0..75).map(|i| 219.0 / 255.0 + if i % 2 == 0 { 1.5e-3 } else { -1.5e-3 }).collect();
     for (vals, ltol) in [(vec![219.0 / 255.0; 75], 2e-7f32), (near_v, 1e-5)] {
-        let r =
-            Tensor::from_vec(vals.clone(), [1, 3, 5, 5]).unwrap().to_device(dev).unwrap().requires_grad_();
+        let r = to_dev(&Tensor::from_vec(vals.clone(), [1, 3, 5, 5]).unwrap(), dev).requires_grad_();
         let l = VaeLoss::compute(&ssim_only, &r, &t220, &mu, &lv).unwrap();
-        assert!((l.ssim_loss - ref_flat_ssim_loss(&vals[..25], &t220_v[..25])).abs() < ltol, "{label}");
+        assert_abs_lt(l.ssim_loss, ref_flat_ssim_loss(&vals[..25], &t220_v[..25]), ltol, label);
         let g0 = f32s(l.total.backward().unwrap().get(&r).unwrap())[0];
         let (mut p, mut m) = (vals.clone(), vals);
-        p[0] += 5e-4;
-        m[0] -= 5e-4;
+        (p[0], m[0]) = (p[0] + 5e-4, m[0] - 5e-4);
         let num = (eval_s(p, &t220) - eval_s(m, &t220)) / 1e-3;
         assert!(g0.abs() > 1e-5 && (g0 - num).abs() <= 2e-5 + 5e-3 * num.abs(), "{label}: {g0} vs {num}");
     }
 
-    // 3. NaN & +Inf propagate NaN (never clamped).
     for bad_val in [f32::NAN, f32::INFINITY] {
         let mut bv = vec![0.5f32; 75];
         bv[12] = bad_val;
-        let br = Tensor::from_vec(bv, [1, 3, 5, 5]).unwrap().to_device(dev).unwrap().requires_grad_();
+        let br = to_dev(&Tensor::from_vec(bv, [1, 3, 5, 5]).unwrap(), dev).requires_grad_();
         let bl = VaeLoss::compute(&ssim_only, &br, &t220, &mu, &lv).unwrap();
         assert!(bl.ssim_loss.is_nan() && bl.total_value.is_nan());
         assert!(f32s(bl.total.backward().unwrap().get(&br).unwrap()).iter().any(|v| !v.is_finite()));
@@ -145,17 +124,9 @@ fn vae_loss_ssim_laplacian_serde_and_finite_diff_gradients() {
     )
     .unwrap();
     assert_eq!((legacy.ssim_weight, legacy.laplacian_weight, legacy.grad_weight), (0.0, 0.0, 0.5));
-    assert_eq!(serde_json::from_str::<VaeLossConfig>(&serde_json::to_string(&def).unwrap()).unwrap(), def);
+    assert_serde_roundtrip(&def);
 
-    let zero = VaeLossConfig {
-        l1_weight: 0.0,
-        mse_weight: 0.0,
-        grad_weight: 0.0,
-        ssim_weight: 0.0,
-        laplacian_weight: 0.0,
-        kl_weight: 0.0,
-        charbonnier_eps: 1e-3,
-    };
+    let zero = zero_vae_loss_cfg();
     for bad in [
         VaeLossConfig { ssim_weight: -0.1, ..def.clone() },
         VaeLossConfig { laplacian_weight: f32::NAN, ..def.clone() },
@@ -164,8 +135,8 @@ fn vae_loss_ssim_laplacian_serde_and_finite_diff_gradients() {
     ] {
         assert!(bad.validate().is_err());
     }
-    let ssim_only = VaeLossConfig { ssim_weight: 1.0, ..zero.clone() };
-    let lap_only = VaeLossConfig { laplacian_weight: 1.0, ..zero };
+    let (ssim_only, lap_only) =
+        (VaeLossConfig { ssim_weight: 1.0, ..zero.clone() }, VaeLossConfig { laplacian_weight: 1.0, ..zero });
     ssim_only.validate().unwrap();
     lap_only.validate().unwrap();
 
@@ -187,12 +158,8 @@ fn vae_loss_ssim_laplacian_serde_and_finite_diff_gradients() {
         + def.ssim_weight * pl.ssim_loss
         + def.laplacian_weight * pl.laplacian
         + def.kl_weight * pl.kl;
-    assert!(
-        pl.ssim_loss > 0.01
-            && pl.ssim_loss < 2.0
-            && pl.laplacian > 0.01
-            && (pl.total_value - want_t).abs() < 1e-5
-    );
+    assert!(pl.ssim_loss > 0.01 && pl.ssim_loss < 2.0 && pl.laplacian > 0.01);
+    assert_abs_lt(pl.total_value, want_t, 1e-5, "composite total");
     let inv =
         VaeLoss::compute(&ssim_only, &img.mul_scalar(-1.0).unwrap().add_scalar(1.0).unwrap(), &img, &mu, &lv)
             .unwrap();
@@ -213,25 +180,21 @@ fn vae_loss_ssim_laplacian_serde_and_finite_diff_gradients() {
 
 #[test]
 fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
-    let dir = TestDir::new("world-vae-sota");
-    let mut rng = Rng::seed(2028);
-
-    // Nearest omits upsample; PixelShuffle serializes & rejects cross-mode headers.
-    let ncfg = WorldVaeConfig::new(8, 8).with_base_channels(8).with_groups(4);
+    let (dir, mut rng) = (TestDir::new("world-vae-sota"), Rng::seed(2028));
+    let ncfg = tiny_vae_cfg(8, 8);
     assert!(!serde_json::to_string(&ncfg).unwrap().contains("upsample"));
     let pcfg = ncfg.clone().with_upsample(VaeUpsample::PixelShuffle);
     assert!(
         !pcfg.same_architecture(&ncfg) && serde_json::to_string(&pcfg).unwrap().contains("\"pixel_shuffle\"")
     );
-    assert_eq!(serde_json::from_str::<WorldVaeConfig>(&serde_json::to_string(&pcfg).unwrap()).unwrap(), pcfg);
+    assert_serde_roundtrip(&pcfg);
 
     for (ds, c_z) in [(4usize, 4usize), (8, 8)] {
-        let cfg = WorldVaeConfig::new(c_z, ds)
-            .with_base_channels(8)
-            .with_groups(4)
-            .with_latent_scale(0.5)
-            .with_upsample(VaeUpsample::PixelShuffle);
-        let vae = WorldVae::new(cfg, &mut rng).unwrap();
+        let vae = WorldVae::new(
+            tiny_vae_cfg(ds, c_z).with_latent_scale(0.5).with_upsample(VaeUpsample::PixelShuffle),
+            &mut rng,
+        )
+        .unwrap();
         let meta = WorldVaeMeta::from_model(&vae).unwrap();
         let names: Vec<_> = vae.named_parameters().into_iter().map(|(n, _)| n).collect();
         assert!(
@@ -241,16 +204,18 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
         let rgb = Tensor::randn([2, 3, 32, 32], 0.5, 0.2, &mut rng).clamp(0.0, 1.0).unwrap();
         let (mu, lv) = vae.encode_dist(&rgb).unwrap();
         let rec = vae.decode_unscaled(&vae.reparameterize(&mu, &lv, &mut rng).unwrap()).unwrap();
-        assert!(rec.dims() == [2, 3, 32, 32] && f32s(&rec).iter().all(|v| (0.0..=1.0).contains(v)));
-        let grads = VaeLoss::compute(&VaeLossConfig::default(), &rec, &rgb, &mu, &lv)
-            .unwrap()
-            .total
-            .backward()
-            .unwrap();
-        for (n, p) in vae.named_parameters() {
-            let v = f32s(grads.get(&p).unwrap());
-            assert!(v.iter().all(|x| x.is_finite()) && v.iter().any(|x| x.abs() > 0.0), "{n}");
-        }
+        assert_eq!(rec.dims(), [2, 3, 32, 32]);
+        assert_in_range(&rec, 0.0, 1.0, "ps rec");
+        assert_all_grads_finite(
+            &vae,
+            &VaeLoss::compute(&VaeLossConfig::default(), &rec, &rgb, &mu, &lv)
+                .unwrap()
+                .total
+                .backward()
+                .unwrap(),
+            true,
+            "ps",
+        );
         let (fb, fbm) =
             load_world_vae_from_bytes(write_world_vae_to_bytes(&vae, &meta, None).unwrap()).unwrap();
         assert_eq!((fbm, state_bits(&fb)), (meta.clone(), state_bits(&vae)));
@@ -265,13 +230,14 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
         assert_close(&ff.decode(&ff.encode(&rgb).unwrap()).unwrap(), &ys, 1.5e-2, 1.5e-2, "ps f16");
     }
 
-    // Mismatched upsample/shape header checks.
     let (ps_v, nr_v) =
         (WorldVae::new(pcfg.clone(), &mut rng).unwrap(), WorldVae::new(ncfg.clone(), &mut rng).unwrap());
     let (ps_m, nr_m) = (WorldVaeMeta::new(pcfg).unwrap(), WorldVaeMeta::new(ncfg).unwrap());
     assert!(write_world_vae_to_bytes(&ps_v, &nr_m, None).is_err());
-    let fm_ps = FileMetadata::from(ps_m.to_custom_metadata(FileKind::Weights, None).unwrap());
-    let fm_nr = FileMetadata::from(nr_m.to_custom_metadata(FileKind::Weights, None).unwrap());
+    let (fm_ps, fm_nr) = (
+        FileMetadata::from(ps_m.to_custom_metadata(FileKind::Weights, None).unwrap()),
+        FileMetadata::from(nr_m.to_custom_metadata(FileKind::Weights, None).unwrap()),
+    );
     let wide_ps = WorldVae::new(
         WorldVaeConfig::new(8, 8)
             .with_base_channels(16)
@@ -288,7 +254,6 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
         assert!(load_world_vae_from_bytes(buf).err().unwrap().to_string().contains(expect));
     }
 
-    // KL linear warmup math, legacy serde compat, determinism, SOTA convergence & fixed-KL fallback ranking.
     let def = WorldVaeTrainConfig::default();
     let built = def.clone().with_amp(true).with_ema(false).with_kl_warmup_epochs(4);
     assert!(
@@ -302,21 +267,18 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
     let mut sc = WorldVaeTrainConfig { epochs: 10, kl_warmup_epochs: 4, ..def };
     sc.loss.kl_weight = 1e-4;
     for (ep, want) in [(0, 0.25e-4), (1, 0.5e-4), (2, 0.75e-4), (3, 1e-4), (9, 1e-4)] {
-        assert!((sc.effective_kl_weight(ep) - want).abs() < 1e-9);
+        assert_abs_lt(sc.effective_kl_weight(ep), want, 1e-9, "kl warmup");
     }
-    assert!(
-        (WorldVaeTrainConfig { epochs: 2, kl_warmup_epochs: 10, ..sc.clone() }.effective_kl_weight(0)
-            - 0.5e-4)
-            .abs()
-            < 1e-9
+    assert_abs_lt(
+        WorldVaeTrainConfig { epochs: 2, kl_warmup_epochs: 10, ..sc.clone() }.effective_kl_weight(0),
+        0.5e-4,
+        1e-9,
+        "kl cap",
     );
     assert_eq!(WorldVaeTrainConfig { kl_warmup_epochs: 0, ..sc }.effective_kl_weight(0), 1e-4);
 
-    let (tds, vds) = (synth_arena_dataset(3, 5, 32, 701), synth_arena_dataset(1, 3, 32, 702));
-    let ps_vae = WorldVaeConfig::new(4, 4)
-        .with_base_channels(8)
-        .with_groups(4)
-        .with_upsample(VaeUpsample::PixelShuffle);
+    let (tds, vds) = (arena_ds(3, 5, 32, 701), arena_ds(1, 3, 32, 702));
+    let ps_vae = tiny_vae_cfg(4, 4).with_upsample(VaeUpsample::PixelShuffle);
     let sota_cfg = WorldVaeTrainConfig {
         vae: ps_vae.clone(),
         batch_size: 6,
@@ -333,18 +295,16 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
         WorldVaeTrainer::new(sota_cfg, tds, Some(vds)).unwrap(),
     );
     let (sa, sb) = (ta.train().unwrap(), tb.train().unwrap());
-    let (ba, bb) = (ta.into_best_model(), tb.into_best_model());
     assert_eq!(
-        (sa.final_train_loss.to_bits(), sa.latent_scale.to_bits(), state_bits(&ba)),
-        (sb.final_train_loss.to_bits(), sb.latent_scale.to_bits(), state_bits(&bb))
+        (sa.final_train_loss.to_bits(), sa.latent_scale.to_bits(), state_bits(&ta.into_best_model())),
+        (sb.final_train_loss.to_bits(), sb.latent_scale.to_bits(), state_bits(&tb.into_best_model()))
     );
     assert!(
         sa.final_train_loss < sa.initial_train_loss * 0.75
             && sa.final_train_psnr > sa.initial_train_psnr + 2.5
     );
 
-    // KL warmup lowers epoch-1 loss; fixed-KL fallback ranking selects epoch 3 despite rising annealed loss.
-    let tiny = synth_arena_dataset(1, 2, 32, 703);
+    let tiny = arena_ds(1, 2, 32, 703);
     let mut kb = WorldVaeTrainConfig {
         vae: ps_vae,
         batch_size: 3,
@@ -360,8 +320,14 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
     let mut t_nw = WorldVaeTrainer::new(kb.clone(), tiny.clone(), None).unwrap();
     let s_nw = t_nw.train().unwrap();
     assert_ne!(state_bits(t_nw.model()), state_bits(t_nw.ema_model().unwrap()));
-    let s_w = WorldVaeTrainer::new(kb.with_kl_warmup_epochs(2), tiny.clone(), None).unwrap().train().unwrap();
-    assert!(s_w.initial_train_loss < s_nw.initial_train_loss);
+    assert!(
+        WorldVaeTrainer::new(kb.with_kl_warmup_epochs(2), tiny.clone(), None)
+            .unwrap()
+            .train()
+            .unwrap()
+            .initial_train_loss
+            < s_nw.initial_train_loss
+    );
 
     let mut rcfg = WorldVaeTrainConfig {
         batch_size: 3,
@@ -394,14 +360,10 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
 fn gpu_pixel_shuffle_vae_parity_amp_and_forward_plans() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(3031);
-    let vcfg = WorldVaeConfig::new(8, 8)
-        .with_base_channels(8)
-        .with_groups(4)
-        .with_upsample(VaeUpsample::PixelShuffle);
+    let vcfg = tiny_vae_cfg(8, 8).with_upsample(VaeUpsample::PixelShuffle);
     let _ = check_vae_cpu_gpu_parity(&vcfg, dev, 61, 5e-3, 1.5e-2, &mut rng);
     check_ssim_flat_and_nan(dev, "gpu");
 
-    // PixelShuffle ForwardPlans::run_many (F32 & F16) + GPU AMP trainer.
     let f16_ok = folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16);
     for &dt in if f16_ok { &[DType::F32, DType::F16][..] } else { &[DType::F32][..] } {
         check_latent_gpu_plans(
@@ -415,15 +377,11 @@ fn gpu_pixel_shuffle_vae_parity_amp_and_forward_plans() {
             &mut rng,
         );
     }
-
     if f16_ok {
-        let ds = synth_arena_dataset(1, 4, 32, 808);
+        let ds = arena_ds(1, 4, 32, 808);
         let sum = WorldVaeTrainer::new(
             WorldVaeTrainConfig {
-                vae: WorldVaeConfig::new(4, 4)
-                    .with_base_channels(8)
-                    .with_groups(4)
-                    .with_upsample(VaeUpsample::PixelShuffle),
+                vae: tiny_vae_cfg(4, 4).with_upsample(VaeUpsample::PixelShuffle),
                 batch_size: 2,
                 lr0: 2e-3,
                 kl_warmup_epochs: 2,

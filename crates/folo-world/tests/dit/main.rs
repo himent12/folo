@@ -5,21 +5,16 @@
 pub(crate) mod common;
 mod gpu;
 
+use common::*;
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
 use folo_nn::Module;
-use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
 use folo_world::model::dit::{DEFAULT_DIT_MLP_RATIO, LatentDiTWorldModel};
 use folo_world::model::{DiTScale, DiTWorldConfig, DiTWorldModel};
 use folo_world::{
     BatchedNoiseMode, BatchedRolloutEngine, FlowObjective, FlowObjectiveConfig, OdeSolver, RolloutEngine,
     SampleConfig, WorldActionConfig, WorldModel, sample_next_frame_from_noise,
-};
-
-use common::{
-    assert_close, assert_tight_dense, bits, clone_dit_model, f32s, flow_without_cfg_dropout,
-    randomize_zero_init_layers, synth_image, tiny_dit_cfg, tiny_vae,
 };
 
 #[test]
@@ -55,7 +50,7 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
     .with_grad_checkpoint(true);
     cfg.validate().unwrap();
     assert!(cfg.mlp_ratio == DEFAULT_DIT_MLP_RATIO && cfg.ffn_hidden_dim().is_multiple_of(8));
-    assert_eq!(serde_json::from_str::<DiTWorldConfig>(&serde_json::to_string(&cfg).unwrap()).unwrap(), cfg);
+    assert_serde_roundtrip(&cfg);
     assert!(cfg.same_architecture(&cfg.clone().with_grad_checkpoint(false)));
 
     for c in [
@@ -87,9 +82,7 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
     bad_scale.base.scale = folo_world::WorldScale::Small;
     assert!(bad_scale.validate().is_err() && tiny_dit_cfg(256, 2, 4).with_patch_size(8).validate().is_ok());
 
-    let mut rng = Rng::seed(11);
-    let mut prev_params = 0usize;
-    let _g = no_grad();
+    let (mut rng, mut prev_params, _g) = (Rng::seed(11), 0usize, no_grad());
     for scale in [DiTScale::TinyTest, DiTScale::Nano, DiTScale::Small, DiTScale::Medium] {
         let c =
             DiTWorldConfig::from_scale(scale, [16, 16], 2, WorldActionConfig::Discrete { num_actions: 5 })
@@ -101,23 +94,16 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
             Tensor::randn([2, 3, 16, 16], 0.0, 1.0, &mut rng),
             Tensor::randn([2, 6, 16, 16], 0.0, 1.0, &mut rng),
         );
-        let (t, tau, act) = (
-            Tensor::from_slice(&[0.5f32, 0.99], [2]).unwrap(),
-            Tensor::from_slice(&[0.0f32, 0.35], [2]).unwrap(),
-            Tensor::from_slice(&[1u32, 4], [2]).unwrap(),
-        );
+        let (t, tau, act) = (t_f32(&[0.5, 0.99], [2]), t_f32(&[0.0, 0.35], [2]), t_u32(&[1, 4], [2]));
         let out = m.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
         assert_tight_dense(&out.velocity, "vel");
-        let want_v = ctx
-            .narrow(1, 3, 3)
-            .unwrap()
-            .mul(&tau.reshape([2, 1, 1, 1]).unwrap().rsub_scalar(1.0).unwrap())
-            .unwrap()
-            .sub(&x_t)
-            .unwrap()
-            .div(&t.reshape([2, 1, 1, 1]).unwrap().rsub_scalar(1.0).unwrap().maximum_scalar(0.05).unwrap())
-            .unwrap();
-        assert_close(&out.velocity, &want_v, 1e-5, 1e-5, &format!("{scale:?} zero-init"));
+        assert_close(
+            &out.velocity,
+            &zero_init_expected_velocity(&x_t, &ctx, &t, &tau),
+            1e-5,
+            1e-5,
+            &format!("{scale:?} zero-init"),
+        );
         if scale == DiTScale::TinyTest {
             let (r, d) = (out.reward.as_ref().unwrap(), out.done_logits.as_ref().unwrap());
             assert!(r.dims() == [2, 1] && d.dims() == [2, 2] && !r.same_storage(d));
@@ -145,16 +131,24 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
             Tensor::randn([2, 12, 16, 24], 0.0, 0.5, &mut rng),
         );
         let (t, tau, act_h) = (
-            Tensor::from_slice(&[0.2f32, 0.8], [2, 1]).unwrap(),
-            Tensor::from_slice(&[0.1f32, 0.0], [2, 1]).unwrap(),
+            t_f32(&[0.2, 0.8], [2, 1]),
+            t_f32(&[0.1, 0.0], [2, 1]),
             Tensor::randn([2, 3, 3], 0.0, 0.5, &mut rng),
         );
         let out = m.predict_velocity_with_memory(&x_t, &ctx, &t, &tau, &act_h, None).unwrap();
         let mem = out.memory_out.as_ref().unwrap();
         assert_eq!((out.velocity.dims(), mem.dims()), (&[2, 4, 16, 24][..], &[2, 8, 16 / p, 24 / p][..]));
         assert_tight_dense(mem, "mem");
-        let out2 = m.predict_velocity_with_memory(&x_t, &ctx, &t, &tau, &act_h, Some(mem)).unwrap();
-        assert_ne!(bits(out2.memory_out.as_ref().unwrap()), bits(mem));
+        assert_ne!(
+            bits(
+                m.predict_velocity_with_memory(&x_t, &ctx, &t, &tau, &act_h, Some(mem))
+                    .unwrap()
+                    .memory_out
+                    .as_ref()
+                    .unwrap()
+            ),
+            bits(mem)
+        );
         assert!(
             m.predict_velocity_with_memory(&x_t, &ctx, &t, &tau, &act_h, Some(&Tensor::zeros([2, 8, 1, 1])))
                 .is_err()
@@ -178,27 +172,11 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
 
 #[test]
 fn dit_gradient_flow_checkpoint_and_depth1_amp_parity() {
-    let mut rng = Rng::seed(42);
-    let obj = flow_without_cfg_dropout(0.5);
+    let (mut rng, obj) = (Rng::seed(42), flow_without_cfg_dropout(0.5));
     for (act_cfg, act_t, depth, amp) in [
-        (
-            WorldActionConfig::Discrete { num_actions: 4 },
-            Tensor::from_slice(&[0u32, 1, 2, 3], [2, 2]).unwrap(),
-            2usize,
-            false,
-        ),
-        (
-            WorldActionConfig::Continuous { dim: 2 },
-            Tensor::from_slice(&[0.5f32, -0.25, -0.8, 0.4], [2, 2]).unwrap(),
-            2,
-            false,
-        ),
-        (
-            WorldActionConfig::Discrete { num_actions: 4 },
-            Tensor::from_slice(&[0u32, 1, 2, 3], [2, 2]).unwrap(),
-            1,
-            true,
-        ),
+        (WorldActionConfig::Discrete { num_actions: 4 }, t_u32(&[0, 1, 2, 3], [2, 2]), 2usize, false),
+        (WorldActionConfig::Continuous { dim: 2 }, t_f32(&[0.5, -0.25, -0.8, 0.4], [2, 2]), 2, false),
+        (WorldActionConfig::Discrete { num_actions: 4 }, t_u32(&[0, 1, 2, 3], [2, 2]), 1, true),
     ] {
         let cfg = DiTWorldConfig::from_scale(DiTScale::TinyTest, [16, 16], 2, act_cfg)
             .with_patch_size(2)
@@ -210,8 +188,8 @@ fn dit_gradient_flow_checkpoint_and_depth1_amp_parity() {
         let (x1, ctx, rew, done) = (
             Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
             Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
-            Tensor::from_slice(&[1.25f32, -0.75], [2]).unwrap(),
-            Tensor::from_slice(&[0u8, 1], [2]).unwrap(),
+            t_f32(&[1.25, -0.75], [2]),
+            t_u8(&[0, 1], [2]),
         );
         let run = |m: &DiTWorldModel| {
             with_autocast(amp, || {
@@ -224,16 +202,9 @@ fn dit_gradient_flow_checkpoint_and_depth1_amp_parity() {
         let (l_plain, g_plain) = run(&model);
         model.set_grad_checkpoint(true);
         let (l_ckpt, g_ckpt) = run(&model);
-        assert!((l_ckpt - l_plain).abs() < 1e-5);
-        for (name, p) in model.named_parameters() {
-            let gp = g_plain.get(&p).unwrap_or_else(|| panic!("missing grad {name}"));
-            let vals = f32s(gp);
-            assert!(
-                vals.iter().all(|v| v.is_finite()) && vals.iter().any(|v| v.abs() > 0.0),
-                "bad grad {name}"
-            );
-            assert_close(g_ckpt.get(&p).unwrap(), gp, 1e-4, 1e-4, &format!("ckpt {name}"));
-        }
+        assert_abs_lt(l_ckpt, l_plain, 1e-5, "dit ckpt loss");
+        assert_all_grads_finite(&model, &g_plain, true, "dit plain");
+        assert_param_grads_close(&model, &model, &g_plain, &g_ckpt, 1e-4, true, "ckpt");
     }
 }
 
@@ -263,9 +234,9 @@ fn dit_flow_objective_cpu_training_convergence() {
     let (ctx, x1, act, rew, done) = (
         Tensor::from_vec(ctx_data, [batch, 6, 16, 16]).unwrap(),
         Tensor::from_vec(x1_data, [batch, 3, 16, 16]).unwrap(),
-        Tensor::from_slice(&actions_raw, [batch]).unwrap(),
-        Tensor::from_slice(&rewards_raw, [batch]).unwrap(),
-        Tensor::from_slice(&dones_raw, [batch]).unwrap(),
+        t_u32(&actions_raw, [batch]),
+        t_f32(&rewards_raw, [batch]),
+        t_u8(&dones_raw, [batch]),
     );
     let obj = FlowObjective::new(FlowObjectiveConfig {
         logit_normal_mean: -0.5,
@@ -277,24 +248,17 @@ fn dit_flow_objective_cpu_training_convergence() {
         ..Default::default()
     })
     .unwrap();
-    let mut opt = AdamW::new(StandardGroups::from_module(&model).into_groups(5e-3, 0.9, 0.0)).unwrap();
-    let mut acc = GradAccumulator::new(&model.parameters());
     let eval_loss = || {
         let _g = no_grad();
         obj.compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut Rng::seed(999))
             .unwrap()
             .total_value
     };
-    let init = eval_loss();
-    let mut step_rng = Rng::seed(2026);
-    for _ in 0..48 {
+    let (init, mut step_rng) = (eval_loss(), Rng::seed(2026));
+    run_adamw_steps(&model, 48, 5e-3, 0.0, Some(5.0), |_| {
         let l = obj.compute_loss(&model, &x1, &ctx, &act, Some(&rew), Some(&done), &mut step_rng).unwrap();
-        assert!(l.total_value.is_finite());
-        acc.add(&l.total.backward().unwrap()).unwrap();
-        acc.clip_grad_norm(5.0).unwrap();
-        opt.step(&acc).unwrap();
-        acc.zero();
-    }
+        (l.total, l.total_value)
+    });
     assert!(eval_loss() < init * 0.25);
 }
 
@@ -306,12 +270,11 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
         let base = DiTWorldModel::new(cfg, &mut Rng::seed(31)).unwrap();
         randomize_zero_init_layers(&base, 101, 0.12);
         if mem_ch == 0 {
-            let mut rng = Rng::seed(9);
-            let _g = no_grad();
+            let (mut rng, _g) = (Rng::seed(9), no_grad());
             let (ctx, z0, act) = (
                 Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng),
                 Tensor::randn([1, 3, 16, 16], 0.0, 1.0, &mut rng),
-                Tensor::from_slice(&[2u32], [1]).unwrap(),
+                t_u32(&[2], [1]),
             );
             let sample = |sc: SampleConfig| {
                 bits(&sample_next_frame_from_noise(&base, &ctx, &act, &z0, &sc).unwrap().frame)
@@ -324,47 +287,14 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
             );
         }
         let sc = SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.5);
-        let frames = [synth_image(16, 16, 1), synth_image(16, 16, 2)];
+        let frames = synth_images(16, &[1, 2]);
+        let init_a = disc_acts(&[3]);
         let mut batched = BatchedRolloutEngine::new(clone_dit_model(&base, Device::Cpu), sc, 3, 777).unwrap();
         batched.set_noise_mode(BatchedNoiseMode::Shared);
-        batched.reset_broadcast(&frames, &[Action::Discrete(3)], Some(777)).unwrap();
-        let mut singles: Vec<_> = (0..3)
-            .map(|_| {
-                let mut eng = RolloutEngine::new(clone_dit_model(&base, Device::Cpu), sc, 777).unwrap();
-                eng.reset_frames_with_actions(&frames, &[Action::Discrete(3)], Some(777)).unwrap();
-                eng
-            })
-            .collect();
-        for actions in [
-            [Action::Discrete(0), Action::Discrete(2), Action::Discrete(4)],
-            [Action::Discrete(3), Action::Discrete(1), Action::Discrete(0)],
-        ] {
-            let bs = batched.step_batch(&actions).unwrap();
-            for (bi, (eng, act)) in singles.iter_mut().zip(actions.iter()).enumerate() {
-                let ss = eng.step(act).unwrap();
-                assert_close(
-                    &bs.frames.as_ref().unwrap().narrow(0, bi, 1).unwrap(),
-                    &ss.frame,
-                    1e-4,
-                    1e-4,
-                    "frame",
-                );
-                assert_close(
-                    &bs.reward_tensor.as_ref().unwrap().narrow(0, bi, 1).unwrap(),
-                    ss.reward_tensor.as_ref().unwrap(),
-                    1e-4,
-                    1e-4,
-                    "rew",
-                );
-                assert_close(
-                    &bs.done_logits.as_ref().unwrap().narrow(0, bi, 1).unwrap(),
-                    ss.done_logits.as_ref().unwrap(),
-                    1e-4,
-                    1e-4,
-                    "done",
-                );
-            }
-        }
+        batched.reset_broadcast(&frames, &init_a, Some(777)).unwrap();
+        let mut singles = make_singles(|| clone_dit_model(&base, Device::Cpu), 3, sc, &frames, &init_a, 777);
+        let (a0, a1) = (disc_acts(&[0, 2, 4]), disc_acts(&[3, 1, 0]));
+        assert_batched_vs_singles(&mut batched, &mut singles, &[&a0, &a1], true, 1e-4, "dit");
     }
 
     // LatentDiTWorldModel + BatchedRolloutEngine::step_batch_latents.
@@ -384,14 +314,10 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
         88,
     )
     .unwrap();
-    bl.reset_broadcast(&[synth_image(32, 32, 3), synth_image(32, 32, 4)], &[Action::Discrete(1)], Some(88))
-        .unwrap();
-    let ls = bl.step_batch_latents(&[Action::Discrete(0), Action::Discrete(2)]).unwrap();
+    bl.reset_broadcast(&synth_images(32, &[3, 4]), &[Action::Discrete(1)], Some(88)).unwrap();
+    let ls = bl.step_batch_latents(&disc_acts(&[0, 2])).unwrap();
     assert!(ls.frames.is_none() && ls.raw_latents.dims() == [2, 4, 8, 8]);
-    assert_eq!(
-        bl.step_batch(&[Action::Discrete(1), Action::Discrete(3)]).unwrap().frames.unwrap().dims(),
-        &[2, 3, 32, 32]
-    );
+    assert_eq!(bl.step_batch(&disc_acts(&[1, 3])).unwrap().frames.unwrap().dims(), &[2, 3, 32, 32]);
 
     // Exact rectangular unpatchify ordering check (H=12, W=20, p=4 => 3x5 patches).
     let (h, w, p, c_z, d) = (12usize, 20usize, 4usize, 3usize, 16usize);
@@ -409,15 +335,13 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
     .unwrap();
     let _g = no_grad();
     let mut pe_w = vec![0.0f32; d * 2 * c_z * p * p];
-    pe_w[0] = 1.0;
-    pe_w[(2 * c_z + 1) * p * p] = 1.0;
+    (pe_w[0], pe_w[(2 * c_z + 1) * p * p]) = (1.0, 1.0);
     let (mut fp_w, mut fp_b) = (vec![0.0f32; c_z * p * p * d], vec![0.0f32; c_z * p * p]);
     for c in 0..c_z {
         for py in 0..p {
             for px in 0..p {
                 let row = (c * p + py) * p + px;
-                fp_w[row * d + 1] = 1.0;
-                fp_b[row] = (c * 100 + py * 10 + px) as f32;
+                (fp_w[row * d + 1], fp_b[row]) = (1.0, (c * 100 + py * 10 + px) as f32);
             }
         }
     }
@@ -450,7 +374,7 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
             &Tensor::zeros([1, c_z, h, w]),
             &Tensor::zeros([1]),
             &Tensor::zeros([1]),
-            &Tensor::from_slice(&[0u32], [1]).unwrap(),
+            &t_u32(&[0], [1]),
         )
         .unwrap();
     let delta = f32s(&out.velocity.add(&x_t).unwrap());
@@ -463,11 +387,11 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
                 let norm1 = (idx - mu) / (var + 1e-5f32).sqrt();
                 for py in 0..p {
                     for px in 0..p {
-                        assert!(
-                            (delta[(c * h + iy * p + py) * w + ix * p + px]
-                                - ((c * 100 + py * 10 + px) as f32 + norm1))
-                                .abs()
-                                < 1e-3
+                        assert_abs_lt(
+                            delta[(c * h + iy * p + py) * w + ix * p + px],
+                            (c * 100 + py * 10 + px) as f32 + norm1,
+                            1e-3,
+                            "unpatchify",
                         );
                     }
                 }
