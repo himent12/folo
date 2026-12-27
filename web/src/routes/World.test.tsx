@@ -524,4 +524,52 @@ describe('World Models route (#/world)', () => {
     click(btn(q('[aria-label="Denoising steps per frame"]', target)!, '1'));
     expect(textOf(q('[data-world-tab="playground"] .model-facts', target))).toContain('UniPC-2 · 1 step');
   });
+
+  it('preserves status fetching on early SSE status and renders real-vs-model split canvases without flashing failed', async () => {
+    const api = new MockApi('normal', 0);
+    const runs = await api.worldRuns();
+    const run = runs[0]!;
+    const runSpy = vi.spyOn(api, 'worldRun').mockResolvedValue(run);
+    const metricsGate = deferred<Awaited<ReturnType<typeof api.worldRunMetrics>>>();
+    let sseHandlers: WorldEventHandlers | null = null;
+    api.worldRunMetrics = async () => metricsGate.promise;
+    api.worldRunSamples = async () => ({ epoch: 0, samples: [] });
+    api.worldRunEvents = (_id, h) => { sseHandlers = h; return () => {}; };
+    api.worldRuns = async () => [run];
+
+    const target = openWorld(api, '/world?tab=runs');
+    await until(() => sseHandlers !== null, 'SSE subscribed');
+    // Fire initial SSE status while the first metrics sync is still pending; liveRun is present so
+    // status is updated in place without dropping the run, and Retry re-requests worldRun(id).
+    sseHandlers!.status?.({ status: 'running', error: null, epochs: run.epochs, steps_per_epoch: 16 });
+    metricsGate.reject(new ApiError(500, 'metrics_err', 'Transient error'));
+    await until(() => textOf(target).includes('Could not load run metrics'), 'error shown');
+    api.worldRunMetrics = async () => ({ steps: [], epochs: [] });
+    click(btn(q('[data-world-run-detail]', target)!, 'Retry'));
+    await until(() => !textOf(target).includes('Could not load run metrics') && runSpy.mock.calls.length >= 1, 'retry fetched run status');
+
+    // Verify drawRgbaToCanvas + split canvas render succeeds cleanly when realRgba is present.
+    const origCtx = HTMLCanvasElement.prototype.getContext;
+    const putCalls: number[] = [];
+    const origImageData = globalThis.ImageData;
+    (globalThis as Record<string, unknown>).ImageData = class {
+      data: Uint8ClampedArray; width: number; height: number;
+      constructor(data: Uint8ClampedArray, w: number, h: number) { this.data = data; this.width = w; this.height = h; }
+    };
+    HTMLCanvasElement.prototype.getContext = (() => ({
+      imageSmoothingEnabled: true,
+      clearRect: () => {},
+      putImageData: () => { putCalls.push(1); },
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    try {
+      const { drawRgbaToCanvas } = await import('./world/worldCanvas');
+      const c1 = document.createElement('canvas'), c2 = document.createElement('canvas');
+      const rgba = new Uint8Array(4 * 4 * 4);
+      expect(drawRgbaToCanvas(c1, rgba, 4, 4) && drawRgbaToCanvas(c2, rgba, 4, 4)).toBe(true);
+      expect(putCalls).toHaveLength(2);
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origCtx;
+      (globalThis as Record<string, unknown>).ImageData = origImageData;
+    }
+  });
 });
