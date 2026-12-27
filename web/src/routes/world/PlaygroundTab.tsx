@@ -47,14 +47,14 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     initialModelId: () => props.initialModelId, initialRunTarget: () => props.initialRunTarget,
   });
 
-  const predCanvas = signal<HTMLCanvasElement | null>(null), realCanvas = signal<HTMLCanvasElement | null>(null);
+  const predCanvas = signal<HTMLCanvasElement | undefined>(undefined), realCanvas = signal<HTMLCanvasElement | undefined>(undefined);
   const displayed = signal<number | null>(null), frameStatus = signal<'loading' | 'ready' | 'failed'>('loading'), retryDraw = signal(0);
 
   effect(() => {
     retryDraw.get();
     const canvas = predCanvas.get();
     if (!canvas) return;
-    const f = st.frame.get(), step = st.stepCount.get(), real = f.realRgba ? realCanvas.get() : null;
+    const f = st.frame.get(), step = st.stepCount.get(), real = f.realRgba ? realCanvas.get() : undefined;
     if (step === 0 || (!f.url && !f.rgba)) { displayed.set(null); canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height); }
     const finish = (ok: boolean) => { if (ok) displayed.set(step); frameStatus.set(ok ? 'ready' : 'failed'); };
     if (f.rgba) {
@@ -155,17 +155,17 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                     {hasRealSplit.get() ? (
                       <>
                         <figure class="frame-box">
-                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => realCanvas.set(el)} role="img" aria-label={`Real environment · ${frameLabel.get()}`} />
+                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={realCanvas} role="img" aria-label={`Real environment · ${frameLabel.get()}`} />
                           <figcaption>Real environment</figcaption>
                         </figure>
                         <figure class="frame-box">
-                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => predCanvas.set(el)} role="img" aria-label={`Prediction · ${frameLabel.get()}`} />
+                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={predCanvas} role="img" aria-label={`Prediction · ${frameLabel.get()}`} />
                           <figcaption>World model</figcaption>
                         </figure>
                       </>
                     ) : (
                       <figure class="frame-box">
-                        <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => predCanvas.set(el)} role="img" aria-label={frameLabel.get()} />
+                        <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={predCanvas} role="img" aria-label={frameLabel.get()} />
                       </figure>
                     )}
                   </div>
@@ -345,7 +345,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                       <div class="cf-branch">
                         <div class="cf-branch-head">
                           <span class="cf-branch-name">{actionLabel(b().label)}</span>
-                          <span class="branch-stats num">{`${b().frames.length} steps · ${b().cumulativeReward !== null ? `Total reward ${num(b().cumulativeReward, 2)}` : 'No reward head'}`}</span>
+                          <span class="branch-stats num">{`${formatSteps(b().frames.length)} · ${b().cumulativeReward !== null ? `Total reward ${num(b().cumulativeReward, 2)}` : 'No reward head'}`}</span>
                           {b().anyDone ? <Badge tone="warning">Terminal</Badge> : null}
                         </div>
                         <div class="cf-strip">

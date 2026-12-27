@@ -155,7 +155,7 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
                     <Meta>
                       <Ident kind="id" value={it().sample.episode_id} />
                       <span>{`From frame ${it().sample.start_frame}`}</span>
-                      <span>{`${it().sample.horizon} steps`}</span>
+                      <span>{formatSteps(it().sample.horizon)}</span>
                     </Meta>
                   </div>
                   <img class="filmstrip" src={it().src} alt={`Rollout filmstrip ${it().sample.sample_id}`} />
