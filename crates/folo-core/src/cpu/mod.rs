@@ -267,19 +267,14 @@ pub fn recycle_buffer(buf: Vec<f32>) {
     recycle(buf);
 }
 
-/// Run `f` on a worker of folo-core's dedicated CPU rayon pool, preserving the calling thread's grad mode and
-/// autocast state. Runs inline when already on a rayon worker or when the pool has one thread.
+/// Run `f` in the dedicated CPU pool with the caller's grad, autocast and BatchNorm update modes.
+/// Runs inline when already on a rayon worker or when the pool has one thread.
 pub fn in_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     if rayon::current_thread_index().is_some() {
         return f();
     }
     let Some(pool) = cpu_pool() else { return f() };
-    let (grad, cast) = (crate::is_grad_enabled(), crate::autocast_dtype());
-    pool.install(move || {
-        let _g = crate::autograd::grad_mode(grad);
-        let _c = crate::autocast::autocast_as(cast);
-        f()
-    })
+    pool.install(crate::autograd::for_cpu_worker(f))
 }
 
 fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
