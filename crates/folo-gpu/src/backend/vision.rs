@@ -7,7 +7,6 @@ use folo_core::backend::{DetectDecode, View};
 use folo_core::{DType as CoreDType, Error, NormAct, Result, Shape, Storage, Tensor};
 
 use super::convert::{Core, elem, kdt, strided_of};
-use super::norm::check_norm_float;
 use super::storage::{Dense, OwnedDense, alloc_min4, owned_dense_tensor, strided_row_layout};
 use super::validate::{
     check_device_eq, check_dtype_eq, check_eps, check_gpu_float, check_inference_only, check_layout_fits,
@@ -665,26 +664,13 @@ impl GpuBackend {
         p: &DetectDecode,
         iou_alpha: f32,
     ) -> Result<Storage> {
-        self.run_detect_candidates_stats(box_raw, cls_raw, iou_raw, anchors, p, iou_alpha, 0)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_detect_candidates_stats(
-        &self,
-        box_raw: View<'_>,
-        cls_raw: View<'_>,
-        iou_raw: Option<View<'_>>,
-        anchors: View<'_>,
-        p: &DetectDecode,
-        iou_alpha: f32,
-        stats_mask: u32,
-    ) -> Result<Storage> {
+        let stats_mask = 0;
         const OP: &str = "detect_candidates";
         check_min_storage_buffers(&self.ctx, 5, OP)?;
         check_unit_alpha(OP, "iou_alpha", iou_alpha)?;
         check_stats_mask(OP, stats_mask)?;
         self.check_views([&box_raw, &cls_raw, &anchors].into_iter().chain(iou_raw.as_ref()), OP)?;
-        let box_dt = check_norm_float(self, &box_raw, OP)?;
+        let box_dt = self.check_float(&box_raw, OP)?;
         check_detect_head_dtypes(
             OP,
             box_dt,
@@ -741,11 +727,8 @@ impl GpuBackend {
         op: &'static str,
     ) -> Result<(PeakSuppressConfig, CoreDType, CoreDType, CoreDType)> {
         self.check_views([cls, alpha_raw, gate_logit], op)?;
-        let (cls_dt, alpha_dt, gate_dt) = (
-            check_norm_float(self, cls, op)?,
-            check_norm_float(self, alpha_raw, op)?,
-            check_norm_float(self, gate_logit, op)?,
-        );
+        let (cls_dt, alpha_dt, gate_dt) =
+            (self.check_float(cls, op)?, self.check_float(alpha_raw, op)?, self.check_float(gate_logit, op)?);
         let [b, c, h, w] = *cls.shape().dims() else {
             return Err(Error::InvalidShape {
                 op,
@@ -800,7 +783,7 @@ impl GpuBackend {
         check_min_storage_buffers(&self.ctx, 5, OP)?;
         let (cfg, cls_dt, _, gate_dt) = self.validate_peak_suppress(&cls, &alpha_raw, &gate_logit, OP)?;
         self.check_views([&grad], OP)?;
-        let grad_dt = check_norm_float(self, &grad, OP)?;
+        let grad_dt = self.check_float(&grad, OP)?;
         check_shape_eq(OP, cls.shape().dims(), grad.shape())?;
         let (total, gate_n) = (cls.layout.numel(), gate_logit.layout.numel());
         let _p = profile::scope(|| {

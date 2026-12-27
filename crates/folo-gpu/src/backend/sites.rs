@@ -2,14 +2,16 @@
 //! [`GpuBackend`], plus the IoU-fused GPU helper [`detect_decode_sites_with_iou`].
 
 use folo_core::backend::{ClassSites, Conv2dParams, SiteLevel, UnaryOp, View};
-use folo_core::{DType as CoreDType, Device, Error, Result, Storage, Tensor};
+use folo_core::{DType as CoreDType, Device, Result, Storage, Tensor};
 
+use super::GpuBackend;
 use super::convert::{Core, conv_act, kdt, nchw};
 use super::storage::Dense;
+use super::tensor_from_buffer;
 use super::validate::{
-    check_device_eq, check_dtype_eq, check_stats_mask, check_unit_alpha, ctx_ready, detect_output_plan,
+    check_device_eq, check_dtype_eq, check_float_dt, check_stats_mask, check_unit_alpha, ctx_ready,
+    detect_output_plan, inv_arg, inv_shape, not_supported,
 };
-use super::{BACKEND_NAME, GpuBackend, tensor_from_buffer};
 use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::conv;
@@ -31,15 +33,14 @@ impl GpuBackend {
         sites: View<'_>,
         to_map: bool,
     ) -> Result<Storage> {
-        let unsupported = || Error::NotSupported { op: "conv2d_act_sites", backend: BACKEND_NAME };
+        const OP: &str = "conv2d_act_sites";
         let dtype = x.storage.dtype();
         let mut d = self.conv_desc(x.shape(), w.shape(), p, dtype);
-        d.act = conv_act(act).ok_or_else(unsupported)?;
+        d.act = conv_act(act).ok_or_else(|| not_supported(OP))?;
         if d.groups != 1 || d.n > 65535 {
-            return Err(unsupported());
+            return Err(not_supported(OP));
         }
-        let (oh, ow) = d.output().core()?;
-        let cap = sites.shape().dims()[1] - 1;
+        let ((oh, ow), cap) = (d.output().core()?, sites.shape().dims()[1] - 1);
         let (xd, at) = self.conv_input_or_dense(&x, d.c_in * d.h * d.w)?;
         let (wd, sd, bd) = (self.dense(&w)?, self.dense(&sites)?, self.dense_opt(&bias)?);
         let len = d.n * d.c_out * cap;
@@ -54,32 +55,31 @@ impl GpuBackend {
             cap,
             out.raw(),
         ) {
-            Err(GpuError::Unsupported(_)) => return Err(unsupported()),
+            Err(GpuError::Unsupported(_)) => return Err(not_supported(OP)),
             r => r.core()?,
         }
         if !to_map {
             return Ok(self.wrap(dtype, len, out));
         }
         let full = d.n * d.c_out * oh * ow;
-        let map = self.alloc(dtype, full)?;
-        detect_sites::scatter_sites(
-            &self.ctx,
-            out.raw(),
-            sd.raw(),
-            map.raw(),
-            (d.n, d.c_out, cap, oh * ow),
-            kdt(dtype),
-        )
-        .core()?;
-        Ok(self.wrap(dtype, full, map))
+        self.alloc_wrap(dtype, full, |map| {
+            detect_sites::scatter_sites(
+                &self.ctx,
+                out.raw(),
+                sd.raw(),
+                map,
+                (d.n, d.c_out, cap, oh * ow),
+                kdt(dtype),
+            )
+            .core()
+        })
     }
 
     pub(super) fn class_sites(&self, cls: View<'_>, p: &ClassSites) -> Result<(Storage, Storage, Storage)> {
         let (b, nc, h, w) = nchw(cls.shape());
         let (cap, fcap) = (p.cap, (9 * p.cap).min(h * w));
         let l = SiteLists { b, h, w, nc, cap, fcap };
-        let cd = self.dense(&cls)?;
-        let u = CoreDType::U32;
+        let (cd, u) = (self.dense(&cls)?, CoreDType::U32);
         let lens = [b * (1 + cap), b * 2 * cap, b * (1 + fcap)];
         let [sites, recs, field] =
             [self.alloc(u, lens[0])?, self.alloc(u, lens[1])?, self.alloc(u, lens[2])?];
@@ -116,9 +116,9 @@ impl GpuBackend {
             })
             .collect();
         let len = b * (HEADER_WORDS + RECORD_WORDS * dl.iter().map(|l| l.cap).sum::<usize>());
-        let out = self.alloc(CoreDType::U32, len)?;
-        detect_sites::decode_sites(&self.ctx, &dl, b, reg_max, kdt(dtype), out.raw()).core()?;
-        Ok(self.wrap(CoreDType::U32, len, out))
+        self.alloc_wrap(CoreDType::U32, len, |out| {
+            detect_sites::decode_sites(&self.ctx, &dl, b, reg_max, kdt(dtype), out).core()
+        })
     }
 }
 
@@ -132,10 +132,6 @@ struct SitesHeader<'a> {
     box_ch: usize,
 }
 
-fn inv_site_shape(op: &'static str, t: &Tensor, msg: impl Into<String>) -> Error {
-    Error::InvalidShape { op, shape: t.shape().clone(), msg: msg.into() }
-}
-
 fn validate_sites_header<'a>(
     op: &'static str,
     parts: &'a [SitePart<'a>],
@@ -143,35 +139,35 @@ fn validate_sites_header<'a>(
     reg_max: usize,
     stats_mask: u32,
 ) -> Result<SitesHeader<'a>> {
-    let inv_arg = |msg: String| Error::InvalidArgument { op, msg };
-    let Some(&(first, ..)) = parts.first() else { return Err(inv_arg("no levels given".into())) };
+    let Some(&(first, ..)) = parts.first() else { return Err(inv_arg(op, "no levels given")) };
     if parts.len() > 32 {
-        return Err(inv_arg("at most 32 levels supported".into()));
+        return Err(inv_arg(op, "at most 32 levels supported"));
     }
     if let Some((ious, classes, alpha)) = iou_args {
         if ious.len() != parts.len() || classes.len() != parts.len() {
-            return Err(inv_arg(format!(
-                "level count mismatch: {} parts, {} ious, {} classes",
-                parts.len(),
-                ious.len(),
-                classes.len()
-            )));
+            return Err(inv_arg(
+                op,
+                format!(
+                    "level count mismatch: {} parts, {} ious, {} classes",
+                    parts.len(),
+                    ious.len(),
+                    classes.len()
+                ),
+            ));
         }
         check_unit_alpha(op, "alpha", alpha)?;
     }
     if reg_max == 0 {
-        return Err(inv_arg("reg_max must be non-zero".into()));
+        return Err(inv_arg(op, "reg_max must be non-zero"));
     }
     check_stats_mask(op, stats_mask)?;
     let box_ch = reg_max
         .checked_mul(4)
-        .ok_or_else(|| inv_site_shape(op, first, format!("4 * reg_max overflows (reg_max={reg_max})")))?;
+        .ok_or_else(|| inv_shape(op, first.shape(), format!("4 * reg_max overflows (reg_max={reg_max})")))?;
     let (device, dtype) = (first.device(), first.dtype());
-    if !matches!(dtype, CoreDType::F32 | CoreDType::F16) {
-        return Err(Error::UnsupportedDType { op, dtype });
-    }
+    check_float_dt(op, dtype)?;
     let [batch, _, _] = *first.dims() else {
-        return Err(inv_site_shape(op, first, "box logits must be [B, 4·reg_max, cap]"));
+        return Err(inv_shape(op, first.shape(), "box logits must be [B, 4·reg_max, cap]"));
     };
     Ok(SitesHeader { first, device, dtype, batch, box_ch })
 }
@@ -197,26 +193,26 @@ fn validate_site_level_base(
     check_dtype_eq(op, CoreDType::U32, sites.dtype())?;
     check_dtype_eq(op, CoreDType::U32, recs.dtype())?;
     let [sb, s1] = *sites.dims() else {
-        return Err(inv_site_shape(op, sites, "sites must be [B, 1 + cap]"));
+        return Err(inv_shape(op, sites.shape(), "sites must be [B, 1 + cap]"));
     };
     let cap = s1.saturating_sub(1);
     if sb != hdr.batch || cap == 0 || (check_width_in_sites && width == 0) {
-        let msg = if check_width_in_sites {
-            format!("sites must be [{}, 1 + cap] with cap, width > 0", hdr.batch)
-        } else {
-            format!("sites must be [{}, 1 + cap] with cap > 0", hdr.batch)
-        };
-        return Err(inv_site_shape(op, sites, msg));
+        let tail = if check_width_in_sites { "cap, width > 0" } else { "cap > 0" };
+        return Err(inv_shape(
+            op,
+            sites.shape(),
+            format!("sites must be [{}, 1 + cap] with {tail}", hdr.batch),
+        ));
     }
     if raw.dims() != [hdr.batch, hdr.box_ch, cap] {
-        return Err(inv_site_shape(
+        return Err(inv_shape(
             op,
-            raw,
+            raw.shape(),
             format!("box logits must be [{}, {}, {cap}]", hdr.batch, hdr.box_ch),
         ));
     }
     if cap.checked_mul(2).is_none_or(|c2| recs.dims() != [hdr.batch, c2]) {
-        return Err(inv_site_shape(op, recs, format!("records must be [{}, 2 * {cap}]", hdr.batch)));
+        return Err(inv_shape(op, recs.shape(), format!("records must be [{}, 2 * {cap}]", hdr.batch)));
     }
     Ok(cap)
 }
@@ -279,13 +275,13 @@ pub fn detect_decode_sites_with_stats(
     let (mut slots, mut caps) = (0usize, Vec::with_capacity(parts.len()));
     for &(raw, sites, recs, width, _, _) in parts {
         let cap = validate_site_level_base(OP, &hdr, (raw, sites, recs, width), &[], true, LIMIT_MSG)?;
-        slots =
-            slots.checked_add(cap).ok_or_else(|| inv_site_shape(OP, sites, "total site slots overflow"))?;
+        slots = slots
+            .checked_add(cap)
+            .ok_or_else(|| inv_shape(OP, sites.shape(), "total site slots overflow"))?;
         caps.push(cap);
     }
 
-    let all_inputs: Vec<&Tensor> =
-        parts.iter().flat_map(|&(raw, sites, recs, ..)| [raw, sites, recs]).collect();
+    let all_inputs: Vec<&Tensor> = parts.iter().flat_map(|&(r, s, c, ..)| [r, s, c]).collect();
     let _p = profile::scope(|| {
         format!("detect_decode_sites {}x{slots} rm={reg_max} stats={stats_mask}", hdr.batch)
     });
@@ -362,21 +358,21 @@ pub fn detect_decode_sites_with_iou_stats(
         let cap =
             validate_site_level_base(OP, &hdr, (raw, sites, recs, width), &[iou, cls], false, LIMIT_MSG)?;
         if iou.dims() != [hdr.batch, 1, cap] {
-            return Err(inv_site_shape(OP, iou, format!("iou logits must be [{}, 1, {cap}]", hdr.batch)));
+            return Err(inv_shape(OP, iou.shape(), format!("iou logits must be [{}, 1, {cap}]", hdr.batch)));
         }
         if width == 0 {
-            return Err(Error::InvalidArgument { op: OP, msg: "level width must be non-zero".into() });
+            return Err(inv_arg(OP, "level width must be non-zero"));
         }
         let (nc, hw) = match *cls.dims() {
             [cb, nc, h, w] if cb == hdr.batch && nc > 0 && h > 0 && w == width => (
                 nc,
-                h.checked_mul(w).ok_or_else(|| inv_site_shape(OP, cls, "level spatial size overflows"))?,
+                h.checked_mul(w).ok_or_else(|| inv_shape(OP, cls.shape(), "level spatial size overflows"))?,
             ),
             [cb, nc, hw] if cb == hdr.batch && nc > 0 && hw > 0 && hw.is_multiple_of(width) => (nc, hw),
             _ => {
-                return Err(inv_site_shape(
+                return Err(inv_shape(
                     OP,
-                    cls,
+                    cls.shape(),
                     format!(
                         "classes must be [{}, nc, H, {width}] or [{}, nc, H*{width}] with nc, H > 0",
                         hdr.batch, hdr.batch
@@ -384,8 +380,9 @@ pub fn detect_decode_sites_with_iou_stats(
                 ));
             }
         };
-        slots =
-            slots.checked_add(cap).ok_or_else(|| inv_site_shape(OP, sites, "total site slots overflow"))?;
+        slots = slots
+            .checked_add(cap)
+            .ok_or_else(|| inv_shape(OP, sites.shape(), "total site slots overflow"))?;
         if start.checked_add(hw - 1).is_none_or(|last| last > u32::MAX as usize) {
             return Err(GpuError::Limit(LIMIT_MSG.into()).into());
         }
@@ -399,7 +396,7 @@ pub fn detect_decode_sites_with_iou_stats(
         .iter()
         .zip(ious)
         .zip(classes)
-        .flat_map(|((&(raw, sites, recs, ..), &iou), &cls)| [raw, sites, recs, iou, cls])
+        .flat_map(|((&(r, s, c, ..), &iou), &cls)| [r, s, c, iou, cls])
         .collect();
     let _p = profile::scope(|| {
         format!("detect_decode_sites_iou {}x{slots} rm={reg_max} stats={stats_mask}", hdr.batch)

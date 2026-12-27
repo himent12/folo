@@ -1,6 +1,6 @@
 //! Translates folo-core op descriptions and folo-gpu errors into kernel/core types.
 
-use folo_core::backend::{OptimStep, Pool2dParams, UnaryOp, View};
+use folo_core::backend::{OptimStep, Pool2dParams, ReduceOp, UnaryOp, View};
 use folo_core::{DType as CoreDType, Error, Layout, Result, Shape};
 
 use super::core_err;
@@ -10,6 +10,8 @@ use crate::kernels::elementwise::UnaryOp as GpuUnary;
 use crate::kernels::norm::BnAct;
 use crate::kernels::optim::OptimUpdate;
 use crate::kernels::pool_grad::Pool2d;
+use crate::kernels::pooling::Window2d;
+use crate::kernels::reduce::ReduceOp as GpuReduce;
 use crate::kernels::strided::{Elem, Strided};
 
 pub(super) trait Core<T> {
@@ -74,6 +76,24 @@ pub(super) fn pool2d(p: &Pool2dParams) -> Pool2d {
     }
 }
 
+pub(super) fn pool_window2d(p: &Pool2dParams) -> Window2d {
+    Window2d {
+        kernel: (p.kernel[0], p.kernel[1]),
+        stride: (p.stride[0], p.stride[1]),
+        padding: (p.padding[0], p.padding[1]),
+        dilation: (1, 1),
+    }
+}
+
+pub(super) fn reduce_op(op: ReduceOp) -> Option<GpuReduce> {
+    Some(match op {
+        ReduceOp::Sum => GpuReduce::Sum,
+        ReduceOp::Max => GpuReduce::Max,
+        ReduceOp::Min => GpuReduce::Min,
+        _ => return None,
+    })
+}
+
 pub(super) fn conv_label(d: &Conv2dDesc) -> String {
     format!(
         "{}->{} k{} s{} g{} {}x{}x{} {:?}",
@@ -82,41 +102,22 @@ pub(super) fn conv_label(d: &Conv2dDesc) -> String {
 }
 
 pub(super) fn optim_update(step: &OptimStep) -> Option<OptimUpdate> {
-    Some(match *step {
-        OptimStep::Sgd { lr, momentum, weight_decay, nesterov } => {
-            OptimUpdate::Sgd { lr, momentum, weight_decay, nesterov }
-        }
-        OptimStep::SgdDecoupled { lr, momentum, wd_step, nesterov, cautious } => {
-            OptimUpdate::SgdDecoupled { lr, momentum, wd_step, nesterov, cautious }
-        }
-        OptimStep::SgdCautious { lr, momentum, weight_decay, nesterov } => {
-            OptimUpdate::SgdCautious { lr, momentum, weight_decay, nesterov }
-        }
-        OptimStep::SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd } => {
-            OptimUpdate::SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd }
-        }
-        OptimStep::AdamW {
-            decay,
-            beta1,
-            one_minus_beta1,
-            beta2,
-            one_minus_beta2,
-            step_size,
-            bc2_sqrt,
-            eps,
-        } => OptimUpdate::AdamW {
-            decay,
-            beta1,
-            one_minus_beta1,
-            beta2,
-            one_minus_beta2,
-            step_size,
-            bc2_sqrt,
-            eps,
-        },
-        OptimStep::Axpby { a, b } => OptimUpdate::Axpby { a, b },
-        _ => return None,
-    })
+    macro_rules! map_step {
+        ($($v:ident { $($f:ident),* }),* $(,)?) => {
+            match *step {
+                $(OptimStep::$v { $($f),* } => Some(OptimUpdate::$v { $($f),* }),)*
+                _ => None,
+            }
+        };
+    }
+    map_step! {
+        Sgd { lr, momentum, weight_decay, nesterov },
+        SgdDecoupled { lr, momentum, wd_step, nesterov, cautious },
+        SgdCautious { lr, momentum, weight_decay, nesterov },
+        SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd },
+        AdamW { decay, beta1, one_minus_beta1, beta2, one_minus_beta2, step_size, bc2_sqrt, eps },
+        Axpby { a, b },
+    }
 }
 
 pub(super) fn conv_act(act: Option<UnaryOp>) -> Option<GpuUnary> {
