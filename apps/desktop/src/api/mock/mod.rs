@@ -25,6 +25,53 @@ use cloud::{
 };
 use training::{Clock, Curve, RunFixture, initial_logs, mock_measured, resolve};
 
+/// Demo model menus and defaults shared by Agent Labeling and RL.
+pub(super) enum AgentCatalog {
+    Labeling,
+    Rl,
+}
+
+impl AgentCatalog {
+    pub(super) fn agents(self) -> Vec<LabelAgent> {
+        use {LabelAgentId as Id, LabelEffort as Eff};
+        let claude_m = &[("sonnet", "Sonnet", false), ("haiku", "Haiku", false), ("opus", "Opus", false)][..];
+        let codex_m = &[("o3", "o3", true), ("codex-mini", "codex-mini", true)][..];
+        let agy_m = &[
+            ("gemini-4-neon", "Gemini 4 Neon", false),
+            ("gemini-4-hydrogen", "Gemini 4 Hydrogen", false),
+            ("gemini-4-carbon", "Gemini 4 Carbon", false),
+            ("gemini-4-argon", "Gemini 4 Argon", false),
+        ][..];
+        let (default, effort, flash) = match self {
+            Self::Labeling => (None, Eff::Low, Some(("gemini-3.8-flash", "Gemini 3.8 Flash", false))),
+            Self::Rl => (Some("gemini-4-neon"), Eff::High, None),
+        };
+        [
+            (Id::Claude, "Claude Code", "2.1.30", claude_m, Some("sonnet"), Eff::Medium, false),
+            (Id::Codex, "Codex", "0.42.0", codex_m, Some("o3"), Eff::Medium, true),
+            (Id::Antigravity, "Antigravity", "1.5.13", agy_m, default, effort, false),
+        ]
+        .into_iter()
+        .map(|(id, name, ver, list, def, default_effort, fast)| LabelAgent {
+            id,
+            name: name.into(),
+            available: true,
+            version: Some(ver.into()),
+            models: list
+                .iter()
+                .copied()
+                .chain(flash.filter(|_| id == Id::Antigravity))
+                .map(|(i, l, f)| LabelModel { id: i.into(), label: l.into(), fast: f })
+                .collect(),
+            default_model: def.map(Into::into),
+            default_effort,
+            fast,
+            hint: None,
+        })
+        .collect()
+    }
+}
+
 /// The fixtures' "now": 2026-11-08T07:30:00Z.
 pub const MOCK_NOW: i64 = 1_794_123_000;
 /// Seconds per training step of a live mock run.
