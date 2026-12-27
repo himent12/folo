@@ -140,15 +140,19 @@ fn gen_u8_scale(spec: &Spec) -> String {
 }
 
 fn gen_rgb8_chw_norm(spec: &Spec) -> String {
+    let (bias_decl, bias_add) =
+        if spec.get_bool("BIAS") { (" let bias = pf(5u);", " + bias") } else { ("", "") };
     let (y_ty, helper, body) = if spec.get_bool("VEC4") {
         (
             "vec4<T>",
             "",
-            "  let plane4 = pu(1u); let img = i / plane4; let sw = pu(3u) + i * 3u; let w0 = SRC[sw]; let w1 = SRC[sw + 1u]; let w2 = SRC[sw + 2u]; let scale = pf(2u);\n\
-             \x20 let ob = pu(4u) + img * 3u * plane4 + (i - img * plane4);\n\
-             \x20 Y[ob] = vec4<T>(vec4<f32>(f32(w0 & 0xffu), f32(w0 >> 24u), f32((w1 >> 16u) & 0xffu), f32((w2 >> 8u) & 0xffu)) * scale);\n\
-             \x20 Y[ob + plane4] = vec4<T>(vec4<f32>(f32((w0 >> 8u) & 0xffu), f32(w1 & 0xffu), f32(w1 >> 24u), f32((w2 >> 16u) & 0xffu)) * scale);\n\
-             \x20 Y[ob + 2u * plane4] = vec4<T>(vec4<f32>(f32((w0 >> 16u) & 0xffu), f32((w1 >> 8u) & 0xffu), f32(w2 & 0xffu), f32(w2 >> 24u)) * scale);\n",
+            format!(
+                "  let plane4 = pu(1u); let img = i / plane4; let sw = pu(3u) + i * 3u; let w0 = SRC[sw]; let w1 = SRC[sw + 1u]; let w2 = SRC[sw + 2u]; let scale = pf(2u);{bias_decl}\n\
+                 \x20 let ob = pu(4u) + img * 3u * plane4 + (i - img * plane4);\n\
+                 \x20 Y[ob] = vec4<T>(vec4<f32>(f32(w0 & 0xffu), f32(w0 >> 24u), f32((w1 >> 16u) & 0xffu), f32((w2 >> 8u) & 0xffu)) * scale{bias_add});\n\
+                 \x20 Y[ob + plane4] = vec4<T>(vec4<f32>(f32((w0 >> 8u) & 0xffu), f32(w1 & 0xffu), f32(w1 >> 24u), f32((w2 >> 16u) & 0xffu)) * scale{bias_add});\n\
+                 \x20 Y[ob + 2u * plane4] = vec4<T>(vec4<f32>(f32((w0 >> 16u) & 0xffu), f32((w1 >> 8u) & 0xffu), f32(w2 & 0xffu), f32(w2 >> 24u)) * scale{bias_add});\n"
+            ),
         )
     } else {
         (
@@ -158,11 +162,13 @@ fn gen_rgb8_chw_norm(spec: &Spec) -> String {
              \x20 if (s == 8u) { return vec3<u32>((w0 >> 8u) & 0xffu, (w0 >> 16u) & 0xffu, w0 >> 24u); }\n\
              \x20 let w1 = SRC[wi + 1u]; if (s == 16u) { return vec3<u32>((w0 >> 16u) & 0xffu, w0 >> 24u, w1 & 0xffu); }\n\
              \x20 return vec3<u32>(w0 >> 24u, w1 & 0xffu, (w1 >> 8u) & 0xffu);\n}\n",
-            "  let hw = pu(1u); let img = i / hw; let rgb = rgb_at(pu(3u) + i * 3u); let scale = pf(2u); let ob = pu(4u) + img * 3u * hw + (i - img * hw);\n\
-             \x20 Y[ob] = T(f32(rgb.x) * scale); Y[ob + hw] = T(f32(rgb.y) * scale); Y[ob + 2u * hw] = T(f32(rgb.z) * scale);\n",
+            format!(
+                "  let hw = pu(1u); let img = i / hw; let rgb = rgb_at(pu(3u) + i * 3u); let scale = pf(2u);{bias_decl} let ob = pu(4u) + img * 3u * hw + (i - img * hw);\n\
+                 \x20 Y[ob] = T(f32(rgb.x) * scale{bias_add}); Y[ob + hw] = T(f32(rgb.y) * scale{bias_add}); Y[ob + 2u * hw] = T(f32(rgb.z) * scale{bias_add});\n"
+            ),
         )
     };
-    wgsl_1d(&[("SRC", "u32")], &[("Y", y_ty)], helper, "pu(0u)", body)
+    wgsl_1d(&[("SRC", "u32")], &[("Y", y_ty)], helper, "pu(0u)", &body)
 }
 
 fn check_u32_end(off: usize, len: usize, msg: &str) -> Result<usize> {
@@ -572,6 +578,25 @@ pub fn rgb8_hwc_to_chw_norm(
     scale: f32,
     dtype: DType,
 ) -> Result<()> {
+    rgb8_hwc_to_chw_affine(ctx, src, y, batch, height, width, src_offset, out_offset, scale, 0.0, dtype)
+}
+
+/// Converts `batch` interleaved RGB `u8` images `[batch, height, width, 3]` into planar `[batch, 3, height, width]`
+/// of `dtype` applying `f32(u8) * scale + bias` (specializing out the addition when `bias == 0.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb8_hwc_to_chw_affine(
+    ctx: &GpuContext,
+    src: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    batch: usize,
+    height: usize,
+    width: usize,
+    src_offset: usize,
+    out_offset: usize,
+    scale: f32,
+    bias: f32,
+    dtype: DType,
+) -> Result<()> {
     let (hw, pixels) = (prod(&[height, width])?, prod(&[batch, height, width])?);
     check_u8_io(
         ctx,
@@ -585,10 +610,18 @@ pub fn rgb8_hwc_to_chw_norm(
         return Ok(());
     }
     let vec4 = hw.is_multiple_of(4) && src_offset.is_multiple_of(4) && out_offset.is_multiple_of(4);
+    let has_bias = bias != 0.0;
     let q = if vec4 { 4 } else { 1 };
     let (threads, plane) = (pixels / q, hw / q);
-    let k = ctx.kernel(&RGB8_CHW_NORM, Spec::new().bool("VEC4", vec4).f16(dtype == DType::F16))?;
-    let p = Params::new().uz(threads)?.uz(plane)?.f(scale).uz(src_offset / q)?.uz(out_offset / q)?;
+    let mut spec = Spec::new().bool("VEC4", vec4);
+    if has_bias {
+        spec = spec.bool("BIAS", true);
+    }
+    let k = ctx.kernel(&RGB8_CHW_NORM, spec.f16(dtype == DType::F16))?;
+    let mut p = Params::new().uz(threads)?.uz(plane)?.f(scale).uz(src_offset / q)?.uz(out_offset / q)?;
+    if has_bias {
+        p = p.f(bias);
+    }
     ctx.dispatch(&k, &[src, y], &p, ctx.grid_1d(threads as u64, 256)?)
 }
 
@@ -713,5 +746,18 @@ mod tests {
         let res =
             super::detect_candidates_with_iou(&ctx, r, r, None, r, r, 0, 1, 1, usize::MAX, 0.25, 0.0, dt);
         assert!(matches!(res, Err(super::GpuError::Limit(_))), "expected Limit error, got {res:?}");
+    }
+
+    #[test]
+    fn rgb8_chw_norm_bias_specialization_leaves_unbiased_wgsl_untouched() {
+        for vec4 in [false, true] {
+            let plain = super::gen_rgb8_chw_norm(&super::Spec::new().bool("VEC4", vec4));
+            let bias_off =
+                super::gen_rgb8_chw_norm(&super::Spec::new().bool("VEC4", vec4).bool("BIAS", false));
+            let bias_on = super::gen_rgb8_chw_norm(&super::Spec::new().bool("VEC4", vec4).bool("BIAS", true));
+            assert_eq!(plain, bias_off);
+            assert!(!plain.contains("pf(5u)") && !plain.contains("bias"));
+            assert!(bias_on.contains("let bias = pf(5u);") && bias_on.contains("* scale + bias"));
+        }
     }
 }

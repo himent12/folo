@@ -239,7 +239,8 @@ pub(crate) fn upload_rgb8_image_gpu(img: &Image, device: Device) -> Result<Optio
     Ok(Some(trimmed.reshape([h, w, 3])?))
 }
 
-/// Convert a device-resident `[H, W, 3]` `U8` RGB tensor into `[1, 3, H, W]` `[-1.0, 1.0]`.
+/// Convert a device-resident `[H, W, 3]` `U8` RGB tensor into `[1, 3, H, W]` `[-1.0, 1.0]`
+/// in a single fused GPU dispatch (`2 / 255 * u8 - 1.0`, directly writing `dtype` when supported).
 pub(crate) fn rgb8_u8_to_neg_one_gpu(u8_img: &Tensor, device: Device, dtype: DType) -> Result<Tensor> {
     let (h, w, c) = u8_img.dims3().map_err(|_| {
         OmniError::Invalid(format!("rgb8_u8_to_neg_one_gpu: expected [H, W, 3], got {:?}", u8_img.dims()))
@@ -248,12 +249,26 @@ pub(crate) fn rgb8_u8_to_neg_one_gpu(u8_img: &Tensor, device: Device, dtype: DTy
     let ctx = folo_gpu::context_for(device).ok_or_else(|| {
         OmniError::Invalid(format!("rgb8_u8_to_neg_one_gpu: missing GpuContext for {device:?}"))
     })?;
-    let x_02 = folo_gpu::rgb8_hwc_to_chw_norm_batch(&ctx, device, &[u8_img], h, w, 2.0 / 255.0, DType::F32)?
-        .ok_or_else(|| {
-            OmniError::Invalid("rgb8_u8_to_neg_one_gpu: rgb8_hwc_to_chw_norm_batch rejected layout".into())
-        })?;
-    let neg1 = x_02.sub_scalar(1.0)?;
-    if dtype == DType::F32 { Ok(neg1) } else { Ok(neg1.to_dtype(dtype)?) }
+    if let Some(out) =
+        folo_gpu::rgb8_hwc_to_chw_affine_batch(&ctx, device, &[u8_img], h, w, 2.0 / 255.0, -1.0, dtype)?
+    {
+        return Ok(out);
+    }
+    if dtype != DType::F32
+        && let Some(out_f32) = folo_gpu::rgb8_hwc_to_chw_affine_batch(
+            &ctx,
+            device,
+            &[u8_img],
+            h,
+            w,
+            2.0 / 255.0,
+            -1.0,
+            DType::F32,
+        )?
+    {
+        return Ok(out_f32.to_dtype(dtype)?);
+    }
+    Err(OmniError::Invalid("rgb8_u8_to_neg_one_gpu: rgb8_hwc_to_chw_affine_batch rejected layout".into()))
 }
 
 /// Return a cached `[3, A]` (`anchor_x, anchor_y, stride`) `F32` tensor on `dev`.
@@ -650,5 +665,114 @@ impl FoloOmniModel {
         })?;
         let head = self.unpack_head_output(outs, input_hw, strides, "decode_future_detections_planned")?;
         Ok(head.detections(nms, iou_alpha)?)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use folo_core::{DType, Device, Tensor};
+    use folo_data::Image;
+
+    use super::{rgb8_u8_to_neg_one_gpu, upload_rgb8_image_gpu};
+
+    fn private_gpu_with(ord: usize, enable_f16: bool) -> Option<(Device, folo_gpu::GpuContext)> {
+        let mut opts = folo_gpu::GpuOptions::from_env();
+        opts.enable_f16 = enable_f16;
+        let ctx = match folo_gpu::GpuContext::with_options(&opts) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("note: skipping GPU test, no adapter: {e}");
+                return None;
+            }
+        };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
+            return None;
+        }
+        let dev = Device::Gpu(ord);
+        folo_gpu::register(ctx.clone(), dev).ok()?;
+        Some((dev, ctx))
+    }
+
+    fn make_rgb_image(w: u32, h: u32) -> Image {
+        let mut data: Vec<u8> =
+            (0..(w as usize * h as usize * 3)).map(|i| ((i * 53 + 7) % 256) as u8).collect();
+        for (i, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate() {
+            if i < data.len() {
+                data[i] = edge;
+            }
+        }
+        Image::from_raw(w, h, data).unwrap()
+    }
+
+    fn to_cpu_f32(t: &Tensor) -> Vec<f32> {
+        let cpu = t.to_device(Device::Cpu).unwrap();
+        let f32_t = if cpu.dtype() == DType::F32 { cpu } else { cpu.to_dtype(DType::F32).unwrap() };
+        f32_t.to_vec::<f32>().unwrap()
+    }
+
+    fn legacy_rgb8_to_neg_one(
+        ctx: &folo_gpu::GpuContext,
+        u8_img: &Tensor,
+        dev: Device,
+        h: usize,
+        w: usize,
+        dt: DType,
+    ) -> Tensor {
+        let x_02 = folo_gpu::rgb8_hwc_to_chw_norm_batch(ctx, dev, &[u8_img], h, w, 2.0 / 255.0, DType::F32)
+            .unwrap()
+            .unwrap();
+        let neg1 = x_02.sub_scalar(1.0).unwrap();
+        if dt == DType::F32 { neg1 } else { neg1.to_dtype(dt).unwrap() }
+    }
+
+    #[test]
+    fn rgb8_u8_to_neg_one_gpu_matches_legacy_three_op_path_in_single_dispatch() {
+        let Some((dev, ctx)) = private_gpu_with(252, true) else { return };
+        let mut dtypes = vec![DType::F32];
+        if ctx.caps().shader_f16 {
+            dtypes.push(DType::F16);
+        }
+        for (w, h) in [(16u32, 16u32), (7u32, 5u32)] {
+            let img = make_rgb_image(w, h);
+            let u8_img = upload_rgb8_image_gpu(&img, dev).unwrap().unwrap();
+            for &dt in &dtypes {
+                ctx.trace_begin();
+                let fused = rgb8_u8_to_neg_one_gpu(&u8_img, dev, dt).unwrap();
+                let ops: Vec<&'static str> = ctx.trace_end().into_iter().map(|op| op.name).collect();
+                assert_eq!(ops, vec!["rgb8_hwc_to_chw_norm"], "{w}x{h} {dt:?}");
+                assert_eq!(fused.dims(), [1, 3, h as usize, w as usize]);
+                assert_eq!(fused.dtype(), dt);
+
+                let legacy = legacy_rgb8_to_neg_one(&ctx, &u8_img, dev, h as usize, w as usize, dt);
+                let tol = if dt == DType::F16 { 1e-3 } else { 2e-7 };
+                let (got, want) = (to_cpu_f32(&fused), to_cpu_f32(&legacy));
+                assert_eq!(got.len(), want.len());
+                for (i, (&g, &w_val)) in got.iter().zip(&want).enumerate() {
+                    assert!((g - w_val).abs() <= tol, "{w}x{h} {dt:?} [{i}]: got {g} vs legacy {w_val}");
+                }
+            }
+        }
+        assert!(ctx.kernels_without_registry().is_empty());
+    }
+
+    #[test]
+    fn rgb8_u8_to_neg_one_gpu_f16_falls_back_cleanly_without_shader_f16() {
+        let Some((dev, ctx)) = private_gpu_with(253, false) else { return };
+        assert!(!ctx.caps().shader_f16);
+        let img = make_rgb_image(8, 8);
+        let u8_img = upload_rgb8_image_gpu(&img, dev).unwrap().unwrap();
+        ctx.trace_begin();
+        let out = rgb8_u8_to_neg_one_gpu(&u8_img, dev, DType::F16).unwrap();
+        let ops: Vec<&'static str> = ctx.trace_end().into_iter().map(|op| op.name).collect();
+        assert_eq!(out.dims(), [1, 3, 8, 8]);
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(ops.len(), 2, "expected fused F32 affine + cast fallback, got {ops:?}");
+        assert_eq!(ops[0], "rgb8_hwc_to_chw_norm");
+
+        let legacy = legacy_rgb8_to_neg_one(&ctx, &u8_img, dev, 8, 8, DType::F16);
+        for (i, (&g, &w_val)) in to_cpu_f32(&out).iter().zip(&to_cpu_f32(&legacy)).enumerate() {
+            assert!((g - w_val).abs() <= 1e-3, "no-f16 [{i}]: got {g} vs legacy {w_val}");
+        }
     }
 }

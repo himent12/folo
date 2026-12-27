@@ -293,6 +293,23 @@ pub fn rgb8_hwc_to_chw_norm_batch(
     scale: f32,
     dtype: CoreDType,
 ) -> Result<Option<Tensor>> {
+    rgb8_hwc_to_chw_affine_batch(ctx, device, images, oh, ow, scale, 0.0, dtype)
+}
+
+/// Fast-path conversion for contiguous packed `[oh, ow, 3]` `U8` RGB tensors in one GPU buffer into
+/// `[B, 3, oh, ow]` (`F32` or `F16`), applying `f32(u8) * scale + bias` in a single kernel dispatch.
+/// Returns `Ok(None)` if the layout does not qualify.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb8_hwc_to_chw_affine_batch(
+    ctx: &GpuContext,
+    device: Device,
+    images: &[&Tensor],
+    oh: usize,
+    ow: usize,
+    scale: f32,
+    bias: f32,
+    dtype: CoreDType,
+) -> Result<Option<Tensor>> {
     if images.is_empty() || oh == 0 || ow == 0 {
         return Ok(None);
     }
@@ -330,7 +347,7 @@ pub fn rgb8_hwc_to_chw_norm_batch(
     }
     let (first_buf, first_off) = first.expect("non-empty images");
     let out = ctx.alloc(kdt.bytes(len)).core()?;
-    crate::kernels::vision::rgb8_hwc_to_chw_norm(
+    crate::kernels::vision::rgb8_hwc_to_chw_affine(
         ctx,
         &first_buf,
         out.raw(),
@@ -340,6 +357,7 @@ pub fn rgb8_hwc_to_chw_norm_batch(
         first_off,
         0,
         scale,
+        bias,
         kdt,
     )
     .core()?;

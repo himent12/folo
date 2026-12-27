@@ -203,6 +203,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         }
         "conv1x1_sites_add" => u32_in("BASE_MODE", 0, 2) && !(spec.get_bool("PACKED_HALF") && spec.is_f16()),
         "ws_repconv_fold_fwd" | "ws_repconv_fold_bwd" => opt_bools(&["HAS_GAMMA_ID"]),
+        "rgb8_hwc_to_chw_norm" => opt_bools(&["VEC4", "BIAS"]),
         "cwd_fwd" | "cwd_bwd" => {
             matches!(spec.get("CACHE_N"), None | Some(SpecVal::U32(_)))
                 && spec.get("CACHE_N").is_none_or(
@@ -351,7 +352,12 @@ mod tests {
             ["index_add_vec4"] => [sp!(IDX64 = false)],
             ["upsample_2x_vec4", "pool_2x2_s2_vec4", "avg_2x2_s2_bwd_vec4"] => [sp!(f16)],
             ["letterbox_prefilter", "muon_s8", "muon_normuon_rowsq"] => [sp!()],
-            ["adaptive_gap_bwd", "rgb8_hwc_to_chw_norm"] => [sp!(VEC4 = true)],
+            ["adaptive_gap_bwd"] => [sp!(VEC4 = true)],
+            ["rgb8_hwc_to_chw_norm"] => [
+                sp!(VEC4 = true),
+                sp!(VEC4 = true, BIAS = true, f16),
+                sp!(VEC4 = false, BIAS = true),
+            ],
             ["conv_halo_silu", "conv_halo_silu_res"] => [sp!(MODE = 0), sp!(MODE = 5)],
             ["conv_split_finish"] => [sp!(S = 8)],
             ["conv_split_finish_res"] => [sp!(S = 4, HAS_RESIDUAL = true)],
@@ -525,6 +531,7 @@ mod tests {
             ["fdr_film_silu_bwd_reduce"] => [sp!(NEED_DG = false, NEED_DB = false), sp!(G_F16 = true, NEED_DG = true, NEED_DB = false), sp!(NEED_DG = true, NEED_DB = true, f16), sp!(NEED_DG = 1, NEED_DB = true)],
             ["conv1x1_sites_add"] => [sp!(), sp!(BASE_MODE = 3), sp!(PACKED_HALF = true, BASE_MODE = 1, f16)],
             ["ws_repconv_fold_fwd", "ws_repconv_fold_bwd"] => [sp!(HAS_GAMMA_ID = 1)],
+            ["rgb8_hwc_to_chw_norm"] => [sp!(BIAS = 1), sp!(VEC4 = 1)],
             ["cwd_fwd"] => [sp!(CACHE_N = 3), sp!(S_F16 = true, T_F16 = false, CACHE_N = 1)],
             ["cwd_bwd"] => [sp!(CACHE_N = 8, f16, S_F16 = true)],
             ["vfm_fwd"] => [sp!(P_F16 = true, T_F16 = false, M_F16 = false)],
