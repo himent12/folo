@@ -198,6 +198,16 @@ when reading that tensor. Loading into an existing module first checks all
 packed payloads selected for transfer, before copying any parameter. A
 skipped matrix in a partial load needs no payload scan.
 
+For common byte-aligned groups, the loader checks all coefficients and
+scales and bounds every product using the largest coefficient magnitude
+and scale. If the bound overflows F16, the scalar decoder checks the
+actual index sequence. An overflowing product matters only if that group
+uses the coefficient. The loader counts escape codes and checks the
+corresponding literals before expanding directly into contiguous CPU F32
+parameters. It rounds each scaled table entry to F16 before widening and
+keeps only one group’s table in scratch space. Other layouts and devices
+retain the ordinary tensor decoding and copy rules.
+
 `Container` exposes the physical safetensors data. `FoloFile` and `ModelFile`
 report logical F16 shapes and physical byte offsets. They expand tensors
 on demand and consume the packing key so an ordinary re-export contains

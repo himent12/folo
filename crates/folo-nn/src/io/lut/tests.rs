@@ -4,7 +4,10 @@ use folo_core::{DType, Tensor, f16};
 use folo_test_support::TestDir;
 
 use super::*;
-use crate::io::{self, FileKind, FloatDType, FoloFile, Metadata, ModelConfig, ModelFile};
+use crate::io::{
+    self, FileKind, FloatDType, FoloFile, LoadOptions, Metadata, ModelConfig, ModelFile, Purpose,
+};
+use crate::{Module, TensorKind};
 
 fn meta() -> Metadata {
     let mut m = Metadata::new(FileKind::Weights, ModelConfig::new("n", 1).unwrap(), vec!["ball".into()], 640)
@@ -220,30 +223,31 @@ fn reject_bad_headers_before_allocating_weight_storage() {
     assert!(load(bad).is_err());
 }
 
+struct Target(Tensor, Tensor);
+impl Module for Target {
+    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+        f("layer.bias", &self.0, TensorKind::Parameter);
+        f("layer.weight", &self.1, TensorKind::Parameter);
+    }
+}
+
 #[test]
 fn invalid_late_block_leaves_earlier_targets_untouched() {
-    use crate::io::{LoadOptions, Purpose};
-    use crate::{Module, TensorKind};
-    struct Target(Tensor, Tensor);
-    impl Module for Target {
-        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-            f("layer.bias", &self.0, TensorKind::Parameter);
-            f("layer.weight", &self.1, TensorKind::Parameter);
+    for mut data in [block(5, true, false).0, matrix(4, true, 108), matrix(5, true, 128)] {
+        data.extend([0, 0]); // A well-sized header with one unused literal.
+        let file = load(data).unwrap();
+        let shape = file.info("layer.weight").unwrap().shape.as_slice();
+        for opts in [LoadOptions::strict(Purpose::Inference), LoadOptions::partial(Purpose::Inference)] {
+            let target = Target(Tensor::zeros([2]), Tensor::zeros(shape));
+            assert!(file.load(&target, &opts).unwrap_err().to_string().contains("unused literals"));
+            assert_eq!(target.0.storage_version(), 0);
+            assert_eq!(target.1.storage_version(), 0);
         }
+        // A transfer which skips the corrupt matrix can still load its selected bias.
+        let smaller = Target(Tensor::zeros([2]), Tensor::zeros([1, 3]));
+        file.load(&smaller, &LoadOptions::partial(Purpose::Inference)).unwrap();
+        assert_eq!(smaller.0.to_vec::<f32>().unwrap(), [1., -1.]);
     }
-    let mut data = block(5, true, false).0;
-    data.extend([0, 0]); // A well-sized header with one unused literal.
-    let file = load(data).unwrap();
-    for opts in [LoadOptions::strict(Purpose::Inference), LoadOptions::partial(Purpose::Inference)] {
-        let target = Target(Tensor::zeros([2]), Tensor::zeros([2, 3]));
-        assert!(file.load(&target, &opts).unwrap_err().to_string().contains("unused literals"));
-        assert_eq!(target.0.to_vec::<f32>().unwrap(), [0.; 2]);
-        assert_eq!(target.1.to_vec::<f32>().unwrap(), [0.; 6]);
-    }
-    // A transfer which skips the corrupt matrix can still load its selected bias.
-    let smaller = Target(Tensor::zeros([2]), Tensor::zeros([1, 3]));
-    file.load(&smaller, &LoadOptions::partial(Purpose::Inference)).unwrap();
-    assert_eq!(smaller.0.to_vec::<f32>().unwrap(), [1., -1.]);
 }
 
 #[test]
@@ -376,4 +380,155 @@ fn pack_guards_repacking_uncompressed_validity_and_inplace_overwrite() {
     let inplace = pack_lut1_path(&f16_path, &f16_path).unwrap();
     assert_eq!(inplace.packed_tensors, 1);
     assert!(ModelFile::open(&f16_path).unwrap().is_packed());
+}
+
+// Independent bit writer for multi-group matrices with subnormals, signed
+// zeros, and runs of adjacent literals across code word and group boundaries.
+fn matrix(bits: u8, escape: bool, group: usize) -> Vec<u8> {
+    let mut data = vec![bits, u8::from(escape)];
+    data.extend((group as u16).to_le_bytes());
+    for d in [3, group as u32, 0, 0] {
+        data.extend(d.to_le_bytes());
+    }
+    let mask = (1usize << bits) - 1;
+    let levels = mask + usize::from(!escape);
+    for i in 0..levels {
+        let v = match i {
+            0 => f16::from_bits(0x8000),
+            1 => f16::from_bits(1),
+            2 => f16::from_bits(0x8001),
+            _ => f16::from_f32(i as f32 / 31.0 - 1.0),
+        };
+        data.extend(v.to_le_bytes());
+    }
+    for scale in [0.5, 1.5, 0.03125] {
+        data.extend(f16::from_f32(scale).to_le_bytes());
+    }
+    let start = data.len();
+    data.resize(start + (3 * group * bits as usize).div_ceil(8), 0);
+    for i in 0..3 * group {
+        let code = if (i + 1) % group < 2 { mask } else { (i * 17 + 3) & mask };
+        for bit in 0..bits as usize {
+            let pos = i * bits as usize + bit;
+            data[start + pos / 8] |= (((code >> bit) & 1) << (pos % 8)) as u8;
+        }
+        if code == levels {
+            data.extend(f16::from_bits(0x8000 | i as u16).to_le_bytes());
+        }
+    }
+    data
+}
+
+#[test]
+fn strict_load_matches_scalar_bits_for_aligned_and_cross_byte_groups() {
+    for bits in 3..=8 {
+        for escape in [false, true] {
+            for group in [1, 3, 64, 96, 108, 128] {
+                let file = load(matrix(bits, escape, group)).unwrap();
+                let expected = file.tensor("layer.weight").unwrap().to_dtype(DType::F32).unwrap();
+                let bits_of =
+                    |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                // A contiguous subview must update exactly its range and version.
+                let storage = Tensor::ones([5, group]);
+                let target = Target(Tensor::zeros([2]), storage.narrow(0, 1, 3).unwrap().requires_grad_());
+                let version = storage.storage_version();
+                file.load(&target, &LoadOptions::strict(Purpose::Inference)).unwrap();
+                assert_eq!(storage.storage_version(), version + 1);
+                assert_eq!(bits_of(&target.1), bits_of(&expected), "{bits} {escape} {group}");
+                for row in [0, 4] {
+                    assert_eq!(storage.narrow(0, row, 1).unwrap().to_vec::<f32>().unwrap(), vec![1.; group]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn preflight_matches_scalar_for_each_payload_bit_flip() {
+    for (bits, escape) in [(4, true), (5, true), (6, false), (8, false)] {
+        let mut data = matrix(bits, escape, 96);
+        let (table, _) = Table::parse(&data).unwrap();
+        let block = Packed::Lookup(table);
+        assert!(block.validate(&data).unwrap().is_some());
+        for bit in HEADER * 8..data.len() * 8 {
+            data[bit / 8] ^= 1 << (bit % 8);
+            let mut expected = Vec::new();
+            let reference = table.visit(&data, |v| expected.push(v.to_f32().to_bits()));
+            let checked = block.validate(&data);
+            assert_eq!(
+                checked.as_ref().err().map(ToString::to_string),
+                reference.err().map(|e| e.to_string()),
+                "width {bits}, bit {bit}"
+            );
+            if let Ok(Some(fast)) = checked {
+                let mut got = [f32::NAN; 3 * 96];
+                fast.expand(&mut got);
+                assert_eq!(got.map(f32::to_bits).as_slice(), expected, "width {bits}, bit {bit}");
+            }
+            data[bit / 8] ^= 1 << (bit % 8);
+        }
+    }
+}
+
+#[test]
+fn preflight_distinguishes_unused_and_selected_overflow_before_writes() {
+    let mut data = matrix(4, false, 128);
+    let (table, _) = Table::parse(&data).unwrap();
+    // These multiply to exactly 65520, the tie which rounds to infinity.
+    data[HEADER..HEADER + 2].copy_from_slice(&f16::from_f32(64512.).to_le_bytes());
+    data[table.end_scales - 2..table.end_scales].copy_from_slice(&f16::from_f32(1.015625).to_le_bytes());
+    data[table.end_scales..].fill(0x11);
+    data[table.end_scales] = 0; // The coefficient is used, but with scale 0.5.
+    let file = load(data.clone()).unwrap();
+    let opts = LoadOptions::strict(Purpose::Inference);
+    let target = Target(Tensor::zeros([2]), Tensor::zeros([3, 128]));
+    file.load(&target, &opts).unwrap();
+    assert_eq!(target.1.to_vec::<f32>().unwrap()[0], 32256.);
+    *data.last_mut().unwrap() = 0x01;
+    let file = load(data).unwrap();
+    let untouched = Target(Tensor::zeros([2]), Tensor::zeros([3, 128]));
+    let err = file.load(&untouched, &opts).unwrap_err();
+    assert!(err.to_string().contains("nonfinite LUT1 weight"));
+    assert_eq!(untouched.0.storage_version(), 0);
+    assert_eq!(untouched.1.storage_version(), 0);
+}
+
+#[test]
+fn direct_load_keeps_dtype_and_strided_copy_rules() {
+    let file = load(matrix(5, true, 128)).unwrap();
+    let expected = file.tensor("layer.weight").unwrap();
+    let opts = LoadOptions::strict(Purpose::Inference);
+    for weight in
+        [Tensor::zeros([3, 128]).to_dtype(DType::F16).unwrap(), Tensor::zeros([128, 3]).t().unwrap()]
+    {
+        let target = Target(Tensor::zeros([2]), weight);
+        file.load(&target, &opts).unwrap();
+        assert_eq!(
+            target.1.to_dtype(DType::F16).unwrap().to_vec::<f16>().unwrap(),
+            expected.to_vec::<f16>().unwrap()
+        );
+    }
+    let target = Target(Tensor::zeros([2]), Tensor::zeros([3, 128]).to_dtype(DType::U8).unwrap());
+    assert!(matches!(file.load(&target, &opts), Err(Error::Load(_))));
+    assert_eq!(target.0.storage_version(), 0);
+    let report = file.load(&target, &LoadOptions::partial(Purpose::Inference)).unwrap();
+    assert_eq!(report.loaded, ["layer.bias"]);
+    assert_eq!(report.missing, ["layer.weight"]);
+    assert_eq!(report.skipped[0].reason, io::SkipReason::DTypeMismatch { file: "F16", model: DType::U8 });
+    assert_eq!(target.1.storage_version(), 0);
+}
+
+#[test]
+fn preflight_reports_first_error_in_decode_order() {
+    let mut data = matrix(5, true, 128);
+    let (table, _) = Table::parse(&data).unwrap();
+    let block = Packed::Lookup(table);
+    let error = |data: &[u8]| block.validate(data).err().unwrap().to_string();
+    // A bad literal in group one precedes a zero scale in group three.
+    data[table.end_scales - 2..table.end_scales].fill(0);
+    assert!(error(&data).contains("invalid LUT1 group scale"));
+    data[table.end_codes..table.end_codes + 2].copy_from_slice(&f16::INFINITY.to_le_bytes());
+    assert!(error(&data).contains("nonfinite LUT1 weight"));
+    data[HEADER..HEADER + 2].copy_from_slice(&f16::NAN.to_le_bytes());
+    assert!(error(&data).contains("nonfinite LUT1 coefficient"));
 }
