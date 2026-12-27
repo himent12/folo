@@ -194,11 +194,12 @@ impl WorldTrainConfig {
             self.weight_decay,
             self.wsd_decay_fraction,
             self.grad_clip,
-            self.use_ema,
-            &self.ema_power,
         )?;
         check_pos_usize(self.grad_accum_steps, "grad_accum_steps")?;
         check_pos_usize(self.bptt_steps, "bptt_steps")?;
+        if self.use_ema {
+            self.ema_power.validate()?;
+        }
         invalid_if!(
             self.eval_every > 0 && (self.eval_episodes == 0 || self.eval_horizon == 0),
             "eval_episodes and eval_horizon must be >= 1 when eval_every > 0"

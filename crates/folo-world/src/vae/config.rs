@@ -310,9 +310,11 @@ impl WorldVaeTrainConfig {
             self.weight_decay,
             self.wsd_decay_fraction,
             self.grad_clip,
-            self.use_ema,
-            &self.ema_power,
-        )
+        )?;
+        if self.use_ema {
+            self.ema_power.validate()?;
+        }
+        Ok(())
     }
 }
 

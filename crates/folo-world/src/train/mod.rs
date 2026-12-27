@@ -18,7 +18,7 @@ use folo_core::rng::Rng;
 use folo_core::{Device, Tensor};
 use folo_nn::amp::GradScaler;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
-use folo_nn::{EmaPowerConfig, LrSchedule, Module};
+use folo_nn::{LrSchedule, Module};
 
 use crate::error::{
     Result, check_finite_nonneg_f32, check_finite_nonneg_f64, check_finite_pos_f64, check_half_open_01_f64,
@@ -32,25 +32,19 @@ pub use value::{
     ValueHeadTrainReport, ValueHeadTrainer, compute_lambda_returns,
 };
 
-/// Validate shared optimizer, learning rate schedule, clipping and optional EMA parameters.
+/// Validate shared optimizer, learning rate schedule and clipping parameters.
 pub(crate) fn validate_wsd_optim_params(
     lr0: f64,
     lrf: f64,
     weight_decay: f64,
     wsd_decay_fraction: f64,
     grad_clip: f32,
-    use_ema: bool,
-    ema_power: &EmaPowerConfig,
 ) -> Result<()> {
     check_finite_pos_f64(lr0, "lr0")?;
     check_half_open_01_f64(lrf, "lrf")?;
     check_finite_nonneg_f64(weight_decay, "weight_decay")?;
     check_half_open_01_f64(wsd_decay_fraction, "wsd_decay_fraction")?;
-    check_finite_nonneg_f32(grad_clip, "grad_clip")?;
-    if use_ema {
-        ema_power.validate()?;
-    }
-    Ok(())
+    check_finite_nonneg_f32(grad_clip, "grad_clip")
 }
 
 /// Build AdamW with the standard parameter groups and configured weight decay.
