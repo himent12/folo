@@ -12,11 +12,11 @@ use crate::model::WorldModel;
 
 use super::beam::cmp_desc_f64;
 use super::scoring::{BranchScorer, checked_f64_to_f32, evaluate_trajectories};
-use super::{PlanResult, PlannerConfig, midpoint_f32, sample_categorical};
+use super::{PlanResult, PlannerConfig, PlannerKind, midpoint_f32, sample_categorical};
 
 /// Warm-start distribution state persisted between consecutive CEM or MPPI planning calls.
 #[derive(Debug, Clone)]
-pub(crate) enum DistWarmStart {
+pub enum DistWarmStart {
     /// Per-step categorical probabilities `[horizon][num_actions]`.
     Discrete { probs: Vec<Vec<f32>> },
     /// Per-step continuous nominal / mean action vectors `[horizon][dim]`.
@@ -26,7 +26,7 @@ pub(crate) enum DistWarmStart {
 impl DistWarmStart {
     /// Shift horizon distribution forward by one macro-step (`step t <- step t+1`) and reset the
     /// newly exposed tail step `H - 1` to the uninformed prior.
-    pub(crate) fn shift(&mut self, action_space: &ActionSpace) {
+    pub fn shift(&mut self, action_space: &ActionSpace) {
         match (self, action_space) {
             (Self::Discrete { probs }, ActionSpace::Discrete { names }) if !probs.is_empty() => {
                 probs.rotate_left(1);
@@ -115,7 +115,7 @@ pub(crate) fn sample_discrete_sequences(
 
 pub(crate) fn sample_continuous_sequences(
     means: &[Vec<f32>],
-    stds: &[Vec<f32>],
+    std_at: impl Fn(usize, usize) -> f32,
     low: &[f32],
     high: &[f32],
     num_samples: usize,
@@ -127,10 +127,10 @@ pub(crate) fn sample_continuous_sequences(
     sequences.push(means.iter().map(|m| Action::Continuous(m.clone())).collect());
     for _ in 1..num_samples {
         let mut seq = Vec::with_capacity(means.len());
-        for (m_t, s_t) in means.iter().zip(stds) {
+        for (t, m_t) in means.iter().enumerate() {
             let mut vals = Vec::with_capacity(dim);
             for d in 0..dim {
-                let v = f64::from(m_t[d]) + f64::from(s_t[d]) * f64::from(rng.normal());
+                let v = f64::from(m_t[d]) + f64::from(std_at(t, d)) * f64::from(rng.normal());
                 vals.push((v as f32).clamp(low[d], high[d]));
             }
             seq.push(Action::Continuous(vals));
@@ -170,7 +170,7 @@ impl DistState {
     pub(crate) fn new(
         action_space: &ActionSpace,
         horizon: usize,
-        init_std: f32,
+        init_std: Option<f32>,
         warm_start: Option<&DistWarmStart>,
     ) -> Self {
         match action_space {
@@ -181,7 +181,8 @@ impl DistState {
             },
             ActionSpace::Continuous { dim, low, high, .. } => Self::Continuous {
                 means: init_continuous_means(horizon, *dim, low, high, warm_start),
-                stds: vec![vec![init_std; *dim]; horizon],
+                // MPPI has one noise scale for the whole round.
+                stds: init_std.map_or_else(Vec::new, |s| vec![vec![s; *dim]; horizon]),
                 dim: *dim,
             },
         }
@@ -196,13 +197,15 @@ impl DistState {
     ) -> Vec<Vec<Action>> {
         match (self, action_space) {
             (Self::Discrete { probs, .. }, _) => sample_discrete_sequences(probs, num_samples, rng),
-            (Self::Continuous { means, stds, dim }, ActionSpace::Continuous { low, high, .. }) => {
-                if let Some(sigma) = sigma_override {
-                    let s = vec![vec![sigma; *dim]; means.len()];
-                    sample_continuous_sequences(means, &s, low, high, num_samples, rng)
-                } else {
-                    sample_continuous_sequences(means, stds, low, high, num_samples, rng)
-                }
+            (Self::Continuous { means, stds, .. }, ActionSpace::Continuous { low, high, .. }) => {
+                sample_continuous_sequences(
+                    means,
+                    |t, d| sigma_override.unwrap_or_else(|| stds[t][d]),
+                    low,
+                    high,
+                    num_samples,
+                    rng,
+                )
             }
             _ => unreachable!(),
         }
@@ -327,87 +330,111 @@ impl DistState {
     }
 }
 
-/// Track the highest-return trajectory and total search work across iterations.
-pub(crate) struct BestTracker {
-    pub ret: f64,
-    pub surv: f64,
+/// Best verified trajectory and total work, before each runtime applies its result checks.
+pub struct SamplingResult {
+    /// Winning action sequence, with the first sample winning ties between samples.
     pub seq: Vec<Action>,
-    pub imagined_steps: usize,
+    /// Discounted return of this exact sequence.
+    pub ret: f64,
+    /// Survival probability for the winning trajectory.
+    pub surv: f64,
+    /// Number of evaluated trajectories, including any extra verification.
     pub branches_evaluated: usize,
+    /// Total imagined transitions.
+    pub imagined_steps: usize,
 }
 
-impl BestTracker {
-    /// Start a search with no winning sequence or evaluated branches.
-    pub(crate) fn new() -> Self {
-        Self { ret: f64::NEG_INFINITY, surv: 1.0, seq: Vec::new(), imagined_steps: 0, branches_evaluated: 0 }
-    }
+/// Shared CEM and MPPI optimization state. The driver owns the engine and any readbacks.
+pub struct SamplingSearch<'a> {
+    space: &'a ActionSpace,
+    cfg: &'a PlannerConfig,
+    state: DistState,
+    best: SamplingResult,
+}
 
-    /// Replace the winner on strict improvement, keeping the first sequence on ties.
-    pub(crate) fn consider(&mut self, ret: f64, surv: f64, seq: &[Action]) {
-        if self.seq.is_empty() || ret > self.ret {
-            self.ret = ret;
-            self.surv = surv;
-            self.seq = seq.to_vec();
+impl<'a> SamplingSearch<'a> {
+    /// Start a search with a validated CEM or MPPI configuration and optional shifted prior.
+    pub fn new(space: &'a ActionSpace, cfg: &'a PlannerConfig, prior: Option<&DistWarmStart>) -> Self {
+        let init = (cfg.kind == PlannerKind::Cem).then_some(cfg.init_std);
+        Self {
+            space,
+            cfg,
+            state: DistState::new(space, cfg.horizon, init, prior),
+            best: SamplingResult {
+                ret: f64::NEG_INFINITY,
+                surv: 1.0,
+                seq: Vec::new(),
+                imagined_steps: 0,
+                branches_evaluated: 0,
+            },
         }
     }
-}
 
-/// Final sampling distribution, winning trajectory and last iteration of search.
-pub(crate) struct DistRunOutput {
-    pub state: DistState,
-    pub best: BestTracker,
-    pub last_sequences: Vec<Vec<Action>>,
-    pub last_returns: Vec<f64>,
-    pub last_survivals: Vec<f64>,
-}
-
-/// Shared iterative distribution-optimization driver for CEM and MPPI.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_dist_iterations<'a, W: WorldModel>(
-    engine: &mut BatchedRolloutEngine<W>,
-    root_state: &BatchedRolloutState,
-    action_space: &ActionSpace,
-    config: &PlannerConfig,
-    rng: &mut Rng,
-    warm_start: Option<&DistWarmStart>,
-    scorer: &mut Option<&mut (dyn BranchScorer + 'a)>,
-    mut on_iter: impl FnMut(usize, &[f64], &mut DistState, &[Vec<Action>]) -> usize,
-    use_sigma_decay: bool,
-) -> Result<DistRunOutput> {
-    let num_samples = config.num_samples;
-    let mut state = DistState::new(action_space, config.horizon, config.init_std, warm_start);
-    let mut best = BestTracker::new();
-    let (mut last_sequences, mut last_returns, mut last_survivals) = (Vec::new(), Vec::new(), Vec::new());
-
-    for iter in 0..config.iterations {
-        let sigma =
-            use_sigma_decay.then(|| (config.init_std * 0.7_f32.powi(iter as i32)).max(config.min_std));
-        let sequences = state.sample(action_space, num_samples, sigma, rng);
-        let eval = evaluate_trajectories(
-            engine,
-            root_state,
-            &sequences,
-            config,
-            iter as u64,
-            scorer.as_deref_mut(),
-        )?;
-        best.imagined_steps = best.imagined_steps.saturating_add(eval.imagined_steps);
-        best.branches_evaluated = best.branches_evaluated.saturating_add(num_samples);
-        // Reuse the optimizer's winning index and copy at most one trajectory per round.
-        let idx = on_iter(iter, &eval.returns, &mut state, &sequences);
-        best.consider(eval.returns[idx], eval.survivals[idx], &sequences[idx]);
-        if iter + 1 == config.iterations {
-            last_sequences = sequences;
-            last_returns = eval.returns;
-            last_survivals = eval.survivals;
-        }
+    /// Sample the current distribution, always evaluating the mode first.
+    pub fn sample(&self, iter: usize, rng: &mut Rng) -> Vec<Vec<Action>> {
+        let cfg = self.cfg;
+        let sigma = (cfg.kind == PlannerKind::Mppi)
+            .then(|| (cfg.init_std * 0.7_f32.powi(iter as i32)).max(cfg.min_std));
+        self.state.sample(self.space, cfg.num_samples, sigma, rng)
     }
-    Ok(DistRunOutput { state, best, last_sequences, last_returns, last_survivals })
+
+    /// Fit one evaluated batch. On the last MPPI round, return the nominal sequence
+    /// for separate verification only if it was absent from this batch.
+    #[must_use = "an unsampled MPPI candidate needs verification before finishing"]
+    pub fn record(
+        &mut self,
+        iter: usize,
+        sequences: &[Vec<Action>],
+        returns: &[f64],
+        survivals: &[f64],
+        imagined_steps: usize,
+    ) -> Option<Vec<Action>> {
+        let cfg = self.cfg;
+        let last = iter + 1 == cfg.iterations;
+        let mppi = cfg.kind == PlannerKind::Mppi;
+        let idx = if mppi {
+            self.state.update_mppi(self.space, sequences, returns, cfg.temperature, last)
+        } else {
+            let mut order: Vec<usize> = (0..sequences.len()).collect();
+            order.sort_by(|&a, &b| cmp_desc_f64(returns[a], returns[b]).then_with(|| a.cmp(&b)));
+            let floor = if last { 1e-4 } else { 0.15 };
+            self.state.update_elites(self.space, sequences, &order[..cfg.num_elites], cfg, floor);
+            order[0]
+        };
+        let best = &mut self.best;
+        best.imagined_steps = best.imagined_steps.saturating_add(imagined_steps);
+        best.branches_evaluated = best.branches_evaluated.saturating_add(sequences.len());
+        if best.seq.is_empty() || returns[idx] > best.ret {
+            best.ret = returns[idx];
+            best.surv = survivals[idx];
+            best.seq = sequences[idx].clone();
+        }
+        if !mppi || !last {
+            return None;
+        }
+        let candidate = self.state.nominal_sequence();
+        let Some(i) = sequences.iter().position(|s| *s == candidate) else {
+            return Some(candidate);
+        };
+        self.state.select_nominal(best, candidate, returns[i], survivals[i]);
+        None
+    }
+
+    /// Score the extra trajectory requested by the last call to `record`.
+    pub fn verify(&mut self, seq: Vec<Action>, ret: f64, surv: f64, imagined_steps: usize) {
+        self.best.imagined_steps = self.best.imagined_steps.saturating_add(imagined_steps);
+        self.best.branches_evaluated = self.best.branches_evaluated.saturating_add(1);
+        self.state.select_nominal(&mut self.best, seq, ret, surv);
+    }
+
+    /// Return the winner and the fitted prior for the next search.
+    pub fn finish(self) -> (SamplingResult, DistWarmStart) {
+        (self.best, self.state.into_warm_start())
+    }
 }
 
-/// Run Cross-Entropy Method trajectory optimization over `config.iterations` rounds.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_cem<'a, W: WorldModel>(
+/// Run synchronous CEM or MPPI, preserving the scorer across all iterations and verification.
+pub(super) fn plan_sampling<'a, W: WorldModel>(
     engine: &mut BatchedRolloutEngine<W>,
     root_state: &BatchedRolloutState,
     action_space: &ActionSpace,
@@ -416,32 +443,42 @@ pub(crate) fn plan_cem<'a, W: WorldModel>(
     warm_start: Option<&DistWarmStart>,
     mut scorer: Option<&mut (dyn BranchScorer + 'a)>,
 ) -> Result<(PlanResult, DistWarmStart)> {
-    let DistRunOutput { state, best, .. } = run_dist_iterations(
-        engine,
-        root_state,
-        action_space,
-        config,
-        rng,
-        warm_start,
-        &mut scorer,
-        |iter, returns, state, sequences| {
-            let mut order: Vec<usize> = (0..config.num_samples).collect();
-            order.sort_by(|&a, &b| cmp_desc_f64(returns[a], returns[b]).then_with(|| a.cmp(&b)));
-            let floor = if iter + 1 < config.iterations { 0.15 } else { 1e-4 };
-            state.update_elites(action_space, sequences, &order[..config.num_elites], config, floor);
-            order[0]
-        },
-        false,
-    )?;
+    let mut search = SamplingSearch::new(action_space, config, warm_start);
+    for iter in 0..config.iterations {
+        let sequences = search.sample(iter, rng);
+        let eval = evaluate_trajectories(
+            engine,
+            root_state,
+            &sequences,
+            config,
+            iter as u64,
+            scorer.as_deref_mut(),
+        )?;
+        if let Some(candidate) =
+            search.record(iter, &sequences, &eval.returns, &eval.survivals, eval.imagined_steps)
+        {
+            let verify = evaluate_trajectories(
+                engine,
+                root_state,
+                std::slice::from_ref(&candidate),
+                config,
+                config.iterations as u64,
+                scorer.as_deref_mut(),
+            )?;
+            search.verify(candidate, verify.returns[0], verify.survivals[0], verify.imagined_steps);
+        }
+    }
+    let (best, prior) = search.finish();
+    let label = if config.kind == PlannerKind::Cem { "Cem" } else { "Mppi" };
     let result = finalize_plan_result(
         best.seq,
         best.ret,
         best.surv,
         best.branches_evaluated,
         best.imagined_steps,
-        "Cem",
+        label,
     )?;
-    Ok((result, state.into_warm_start()))
+    Ok((result, prior))
 }
 
 pub(crate) fn argmax_prob(probs: &[f32]) -> usize {
@@ -473,9 +510,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mppi_verifies_new_means_and_warm_starts_from_the_winner() {
+        let space =
+            ActionSpace::Continuous { dim: 1, names: vec!["turn".into()], low: vec![-1.0], high: vec![1.0] };
+        let cfg = PlannerConfig::mppi(1, 2, 1.0);
+        let seq = |x| vec![Action::Continuous(vec![x])];
+        for (score, winner, survival) in [(0.5, -1.0, 0.75), (1.0, 0.0, 0.25)] {
+            let mut search = SamplingSearch::new(&space, &cfg, None);
+            let candidate = search.record(0, &[seq(-1.0), seq(1.0)], &[1.0; 2], &[0.75, 0.5], 2).unwrap();
+            assert_eq!(candidate, seq(0.0));
+            search.verify(candidate, score, 0.25, 1);
+            let (best, prior) = search.finish();
+            assert_eq!(
+                (best.ret, best.surv, best.branches_evaluated, best.imagined_steps),
+                (1.0, survival, 3, 3)
+            );
+            assert_eq!(best.seq, seq(winner));
+            assert_eq!(prior.nominal_sequence(), best.seq);
+        }
+        let mut search = SamplingSearch::new(&space, &cfg, None);
+        assert!(search.record(0, &[seq(0.5), seq(0.5)], &[1.0; 2], &[0.5, 0.25], 2).is_none());
+        let (best, _) = search.finish();
+        assert_eq!((best.seq, best.surv, best.branches_evaluated), (seq(0.5), 0.5, 2));
+    }
+
+    #[test]
     fn cem_preserves_f32_elite_probabilities_and_floor_across_rounds() {
         let space = ActionSpace::Discrete { names: vec!["a".into(), "b".into(), "c".into()] };
-        let mut state = DistState::new(&space, 2, 0.5, None);
+        let mut state = DistState::new(&space, 2, Some(0.5), None);
         let cfg = PlannerConfig { momentum: 0.1, ..PlannerConfig::cem(2, 10, 10, 2) };
         let sequences: Vec<_> = [0, 0, 0, 0, 0, 0, 0, 1, 1, 2]
             .into_iter()
