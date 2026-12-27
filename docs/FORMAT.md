@@ -96,6 +96,9 @@ True selects [24 and 32 hidden box channels](MODEL.md#compact-nano-box-head) in
 every detection level, including the one-to-one copy when present. The layer names
 and 64 output channels stay the same. The field is invalid when true on other
 families or scales. Readers must recognize these shapes or reject the file.
+For `folo` (v1) detectors, `folo.config.cls_channels` is an optional integer
+in `1..=4096` (omitted when unset) overriding the classification branch hidden
+width `c_cls = max(C_P3, min(nc, 100))`; it is rejected on `folo2`.
 
 ### Unified Vision-World metadata (`folo.task = "omni"`)
 

@@ -238,6 +238,9 @@ pub struct ModelConfig {
     /// Use the Nano detector's 24 → 32 channel localization tower, preserving all 16 bins per side.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact_box: bool,
+    /// FOLO v1 only: optional classification-branch width overriding `max(C_P3, min(num_classes, 100))`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cls_channels: Option<usize>,
     /// Head type: `"o2m"` (NMS) or `"o2o"` (dual branches, NMS-free).
     pub head: String,
     /// BatchNorm ε.
@@ -300,6 +303,7 @@ impl ModelConfig {
             reg_max: 16,
             dfl_margin: 0,
             compact_box: false,
+            cls_channels: None,
             head: "o2m".into(),
             bn_eps: crate::BN_EPS,
             bn_momentum: crate::BN_MOMENTUM,
@@ -368,6 +372,9 @@ impl ModelConfig {
         let row = match self.family.as_str() {
             "folo" => {
                 check!(self.spec == 1, "spec {} is not supported for family `folo` (expected 1)", self.spec);
+                if let Some(c) = self.cls_channels {
+                    check!((1..=4096).contains(&c), "cls_channels must be in 1..=4096, got {c}");
+                }
                 let v2_flags = [
                     self.iou_head,
                     self.spd_stem,
@@ -389,6 +396,7 @@ impl ModelConfig {
                 Some(scale_row(&self.scale))
             }
             "folo2" if matches!(self.spec, FOLO2_SPEC_LEGACY | FOLO2_SPEC) => {
+                check!(self.cls_channels.is_none(), "cls_channels is not valid for family `folo2`");
                 let wide = self.wide_p5.unwrap_or(false);
                 check!(
                     self.fdr_loops.unwrap_or(0) <= 8,

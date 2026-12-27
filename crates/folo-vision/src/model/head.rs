@@ -172,7 +172,7 @@ pub struct Detect {
     pub o2o: Option<Vec<HeadLevel>>,
     /// Width presented to the final box projection, 32 on compact Nano heads.
     pub c_box: usize,
-    /// Class branch width, `max(C_P3, min(nc, 100))`.
+    /// Class branch width, `cls_channels.unwrap_or_else(|| max(C_P3, min(nc, 100)))`.
     pub c_cls: usize,
     /// DFL bins.
     pub reg_max: usize,
@@ -188,6 +188,10 @@ impl Detect {
         if compact { [24, 32] } else { [16.max(c_p3 / 4).max(4 * reg_max); 2] }
     }
 
+    pub(crate) fn cls_width(c_p3: usize, num_classes: usize, cls_channels: Option<usize>) -> usize {
+        cls_channels.unwrap_or_else(|| c_p3.max(num_classes.min(100)))
+    }
+
     /// A head over level inputs of `in_channels` channels (P3, P4, P5) with `strides`, with the one-to-one
     /// branch when `o2o`, initialised per §2.9 and with the bias priors of §6.5 written over the output biases.
     pub fn new(
@@ -198,20 +202,31 @@ impl Detect {
         o2o: bool,
         init: &mut Init,
     ) -> Result<Self> {
-        Self::with_box_branch(in_channels, strides, num_classes, reg_max, o2o, false, &mut init.layers())
+        Self::with_head_widths(
+            in_channels,
+            strides,
+            num_classes,
+            reg_max,
+            o2o,
+            false,
+            None,
+            &mut init.layers(),
+        )
     }
 
-    pub(super) fn with_box_branch(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_head_widths(
         in_channels: [usize; 3],
         strides: [u32; 3],
         num_classes: usize,
         reg_max: usize,
         o2o: bool,
         compact: bool,
+        cls_channels: Option<usize>,
         init: &mut LayerInit,
     ) -> Result<Self> {
         let [hidden, c_box] = Self::box_widths(in_channels[0], reg_max, compact);
-        let c_cls = in_channels[0].max(num_classes.min(100));
+        let c_cls = Self::cls_width(in_channels[0], num_classes, cls_channels);
         let branch = |init: &mut LayerInit| -> Vec<HeadLevel> {
             in_channels
                 .iter()

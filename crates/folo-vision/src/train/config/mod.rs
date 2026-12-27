@@ -198,6 +198,9 @@ pub struct TrainConfig {
     /// Narrow the two interior box layers on FOLO-n. Inherit from a Nano checkpoint on transfer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_box: Option<bool>,
+    /// FOLO v1 only: override classification-branch width `c_cls` (e.g. `80` when pretraining `folo-n` on Objects365 for full-head COCO transfer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cls_channels: Option<usize>,
     /// Dense distillation from a frozen teacher (docs/MODEL.md §8.9).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distill: Option<crate::loss::DistillConfig>,
@@ -384,6 +387,7 @@ impl Default for TrainConfig {
             tiny_box_prior: false,
             dfl_margin: None,
             compact_box: None,
+            cls_channels: None,
             distill: None,
             decoupled_wd: false,
             cautious_wd: false,
@@ -568,6 +572,10 @@ impl TrainConfig {
         }
         let arch = super::auto_batch::parse_arch(&self.arch)?;
         check!(self.compact_box != Some(true) || arch == (false, "n"), "compact_box requires folo-n");
+        if let Some(c) = self.cls_channels {
+            check!(!arch.0, "cls_channels requires a v1 folo-* model");
+            check!((1..=4096).contains(&c), "cls_channels must be in 1..=4096, got {c}");
+        }
         let (m, l) = (&self.musgd, &self.loss);
         let (lo, hi) = (super::MIN_AUTO_BATCH_UTILIZATION, super::MAX_AUTO_BATCH_UTILIZATION);
         check!((1..=10_000).contains(&self.epochs), "epochs must be in 1..=10000, got {}", self.epochs);

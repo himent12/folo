@@ -178,10 +178,21 @@ impl Trainer {
         let opened =
             weights.as_ref().map(|w| Ok::<_, Error>((w.clone(), ModelFile::open(w)?))).transpose()?;
         if let Some((_, file)) = &opened {
-            cfg.dfl_margin.get_or_insert(file.metadata().config.dfl_margin);
-            if file.metadata().config.compact_box && super::auto_batch::parse_arch(&cfg.arch)? == (false, "n")
-            {
+            let src = &file.metadata().config;
+            cfg.dfl_margin.get_or_insert(src.dfl_margin);
+            if src.compact_box && super::auto_batch::parse_arch(&cfg.arch)? == (false, "n") {
                 cfg.compact_box.get_or_insert(true);
+            }
+            if let Some(w) = src.cls_channels
+                && !cfg.is_v2()
+                && !src.is_v2()
+                && src.scale == cfg.scale()?
+            {
+                let nc = data.classes.len().max(1);
+                let c_p3 = crate::model::Scaling::of(&ModelConfig::new(cfg.scale()?, nc)?).ch(256);
+                if w != crate::model::head::Detect::cls_width(c_p3, nc, None) {
+                    cfg.cls_channels.get_or_insert(w);
+                }
             }
         }
         let v2_mc = opened.as_ref().and_then(|(_, file)| {
@@ -465,6 +476,7 @@ impl Trainer {
         if !is_resume {
             mconf.dfl_margin = cfg.dfl_margin.unwrap_or_default();
             mconf.compact_box = cfg.compact_box.unwrap_or_default();
+            mconf.cls_channels = cfg.cls_channels;
         }
         let vfm_store = cfg
             .distill

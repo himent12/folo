@@ -97,6 +97,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         for key in [
             "wd_eff",
             "compact_box",
+            "cls_channels",
             "v2_plus",
             "v2_iou_head",
             "v2_spd_stem",

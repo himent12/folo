@@ -512,9 +512,17 @@ impl ModelStats {
         self.ws_qarep(c_cls, c_cls, h);
         self.conv2d_bias(c_cls, nc, 1, h);
     }
-    fn detect_branch(&mut self, chs: [usize; 3], imgsz: usize, nc: usize, reg_max: usize, compact: bool) {
+    fn detect_branch(
+        &mut self,
+        chs: [usize; 3],
+        imgsz: usize,
+        nc: usize,
+        reg_max: usize,
+        compact: bool,
+        cls_channels: Option<usize>,
+    ) {
         let [hidden, c2] = crate::model::head::Detect::box_widths(chs[0], reg_max, compact);
-        let c3 = chs[0].max(nc.min(100));
+        let c3 = crate::model::head::Detect::cls_width(chs[0], nc, cls_channels);
         for (&cin, &s) in chs.iter().zip(&[8usize, 16, 32]) {
             let h = imgsz / s;
             self.conv(cin, hidden, 3, 1, h);
@@ -696,10 +704,10 @@ fn analyze_folo_model(cfg: &ModelConfig, imgsz: usize, amp: bool, record_convs: 
     }
     let (reg_max, nc, o2o) = (cfg.reg_max as usize, cfg.num_classes, cfg.has_o2o());
     st.neck_channels = [c16, c19, c22];
-    st.detect_branch([c16, c19, c22], imgsz, nc, reg_max, cfg.compact_box);
+    st.detect_branch([c16, c19, c22], imgsz, nc, reg_max, cfg.compact_box, cfg.cls_channels);
     if o2o {
         let saved = st.eval_forward_bytes;
-        st.detect_branch([c16, c19, c22], imgsz, nc, reg_max, cfg.compact_box);
+        st.detect_branch([c16, c19, c22], imgsz, nc, reg_max, cfg.compact_box, cfg.cls_channels);
         st.eval_forward_bytes = saved;
     }
     st.finish_loss(cfg.in_channels, imgsz, reg_max, nc, o2o);
