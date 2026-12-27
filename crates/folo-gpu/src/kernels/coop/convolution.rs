@@ -10,7 +10,7 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::conv::{self, Conv2dDesc, Phase, conv_spec, split, wgrad_dispatch_and_finish};
-use crate::kernels::gemm::{GemmBias, GemmDesc, gemm_params, grid_mn, matmul_spec};
+use crate::kernels::gemm::{GemmDesc, gemm_params, grid_mn, matmul_spec};
 
 const MAX_WG: usize = 65_535;
 
@@ -34,7 +34,7 @@ pub fn conv2d(
     if d.n * d.c_out * oh * ow == 0 {
         return Ok((oh, ow));
     }
-    let (g, bias) = (d.gemm_view(oh, ow, bias.is_some()), bias.unwrap_or(ctx.dummy()));
+    let g = d.gemm_view(oh, ow, bias.is_some());
     let built = if d.is_pointwise() {
         encode_gemm(
             ctx,
@@ -42,12 +42,19 @@ pub fn conv2d(
             out,
             weight,
             x,
-            bias,
+            bias.unwrap_or(ctx.dummy()),
             y,
             cfg.or_else(|| conv_config_batched(ctx, g.m, g.n, g.k, d.n * d.groups)),
         )?
     } else {
-        encode_conv(ctx, d, &g, out, x, weight, bias, y, cfg, None)?
+        encode_conv_split(
+            ctx,
+            d,
+            (&g, &g),
+            (oh, ow),
+            (weight, x, bias, y, split::ConvExtra::None),
+            (1, d.n * d.groups, out, cfg, None),
+        )?
     };
     if !built {
         return Err(GpuError::Unsupported("tensor cores (a tensor-core kernel failed to build)"));
@@ -55,19 +62,19 @@ pub fn conv2d(
     Ok((oh, ow))
 }
 
+/// Encode the partial convolutions and their reduction into the same command stream.
 #[allow(clippy::too_many_arguments)]
-fn encode_conv_split(
+pub(crate) fn encode_conv_split(
     ctx: &GpuContext,
     d: &Conv2dDesc,
     descs: (&GemmDesc, &GemmDesc),
     ohow: (usize, usize),
-    out: DType,
     bufs: (&wgpu::Buffer, &wgpu::Buffer, Option<&wgpu::Buffer>, &wgpu::Buffer, split::ConvExtra<'_>),
-    cfg: Option<CoopConfig>,
-    batch: usize,
-    conv_mode: u32,
-    want_splits: Option<usize>,
+    (conv_mode, batch, out, cfg, want_splits): (u32, usize, DType, Option<CoopConfig>, Option<usize>),
 ) -> Result<bool> {
+    if matches!(bufs.4, split::ConvExtra::Residual(_)) && ctx.caps().max_storage_buffers < 5 {
+        return Ok(false);
+    }
     let Some(cfg) = resolve_for(ctx, cfg, descs.0.k, || {
         // Long-K non-pointwise convs (e.g. K = 2304 at P4/P5) already split K into 4-8 workgroup
         // slices, so halving BM from 64 to 32 only doubles input-B traffic without adding occupancy.
@@ -111,185 +118,9 @@ fn encode_conv_split(
             if dx_direct_w {
                 spec = spec.bool("DX_DIRECT_W", true);
             }
-            let def = match extra {
-                split::ConvExtra::Sites(_) => {
-                    spec = spec.bool("SITES", true);
-                    &COOP_SITES
-                }
-                split::ConvExtra::Residual(_) if !split => {
-                    spec = spec.bool("HAS_RESIDUAL", true);
-                    &COOP_RES
-                }
-                split::ConvExtra::Cat { parts, .. } => {
-                    spec = spec.u32("CAT", parts);
-                    &COOP_CAT
-                }
-                split::ConvExtra::Up2x { .. } => {
-                    spec = spec.bool("UP2X", true);
-                    &COOP
-                }
-                split::ConvExtra::None | split::ConvExtra::Residual(_) => &COOP,
-            };
+            let (spec, def) = extra.apply(spec, split, [&COOP, &COOP_SITES, &COOP_RES, &COOP_CAT]);
             Ok(build_def(ctx, def, conv_spec(spec, d)))
         },
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_conv(
-    ctx: &GpuContext,
-    d: &Conv2dDesc,
-    g: &GemmDesc,
-    out: DType,
-    x: &wgpu::Buffer,
-    weight: &wgpu::Buffer,
-    bias: &wgpu::Buffer,
-    y: &wgpu::Buffer,
-    cfg: Option<CoopConfig>,
-    want_splits: Option<usize>,
-) -> Result<bool> {
-    let bias_opt = (g.bias != GemmBias::None).then_some(bias);
-    encode_conv_split(
-        ctx,
-        d,
-        (g, g),
-        d.output()?,
-        out,
-        (weight, x, bias_opt, y, split::ConvExtra::None),
-        cfg,
-        d.n * d.groups,
-        1,
-        want_splits,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_conv_res(
-    ctx: &GpuContext,
-    d: &Conv2dDesc,
-    g: &GemmDesc,
-    out: DType,
-    x: &wgpu::Buffer,
-    weight: &wgpu::Buffer,
-    bias: &wgpu::Buffer,
-    res: &wgpu::Buffer,
-    y: &wgpu::Buffer,
-    cfg: Option<CoopConfig>,
-    want_splits: Option<usize>,
-) -> Result<bool> {
-    if ctx.caps().max_storage_buffers < 5 {
-        return Ok(false);
-    }
-    let bias_opt = (g.bias != GemmBias::None).then_some(bias);
-    encode_conv_split(
-        ctx,
-        d,
-        (g, g),
-        d.output()?,
-        out,
-        (weight, x, bias_opt, y, split::ConvExtra::Residual(res)),
-        cfg,
-        d.n * d.groups,
-        1,
-        want_splits,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_conv_cat(
-    ctx: &GpuContext,
-    d: &Conv2dDesc,
-    g: &GemmDesc,
-    x0: &wgpu::Buffer,
-    weight: &wgpu::Buffer,
-    bias: &wgpu::Buffer,
-    y: &wgpu::Buffer,
-    extra: split::ConvExtra<'_>,
-) -> Result<bool> {
-    let bias_opt = (g.bias != GemmBias::None).then_some(bias);
-    encode_conv_split(
-        ctx,
-        d,
-        (g, g),
-        d.output()?,
-        DType::F16,
-        (weight, x0, bias_opt, y, extra),
-        None,
-        d.n,
-        1,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_conv_up2x(
-    ctx: &GpuContext,
-    d: &Conv2dDesc,
-    g: &GemmDesc,
-    (h, w): (usize, usize),
-    x: &wgpu::Buffer,
-    wq: &wgpu::Buffer,
-    bias: &wgpu::Buffer,
-    y: &wgpu::Buffer,
-) -> Result<bool> {
-    let bias_opt = (g.bias != GemmBias::None).then_some(bias);
-    encode_conv_split(
-        ctx,
-        d,
-        (g, g),
-        (h, w),
-        DType::F16,
-        (wq, x, bias_opt, y, split::ConvExtra::Up2x { h, w }),
-        None,
-        d.n.saturating_mul(4),
-        1,
-        None,
-    )
-}
-
-pub(crate) fn encode_conv_sites(
-    ctx: &GpuContext,
-    d: &Conv2dDesc,
-    (dense, g): (&GemmDesc, &GemmDesc),
-    x: &wgpu::Buffer,
-    weight: &wgpu::Buffer,
-    bias: &wgpu::Buffer,
-    (sites, y): (&wgpu::Buffer, &wgpu::Buffer),
-) -> Result<bool> {
-    let bias_opt = (g.bias != GemmBias::None).then_some(bias);
-    encode_conv_split(
-        ctx,
-        d,
-        (dense, g),
-        d.output()?,
-        DType::F16,
-        (weight, x, bias_opt, y, split::ConvExtra::Sites(sites)),
-        None,
-        d.n * d.groups,
-        1,
-        None,
-    )
-}
-
-pub(crate) fn encode_conv_backward_input(
-    ctx: &GpuContext,
-    d: &Conv2dDesc,
-    g: &GemmDesc,
-    weight: &wgpu::Buffer,
-    grad: &wgpu::Buffer,
-    gx: &wgpu::Buffer,
-) -> Result<bool> {
-    encode_conv_split(
-        ctx,
-        d,
-        (g, g),
-        d.output()?,
-        DType::F16,
-        (weight, grad, None, gx, split::ConvExtra::None),
-        None,
-        d.n * d.groups,
-        2,
-        None,
     )
 }
 
@@ -307,6 +138,32 @@ pub(crate) fn stride2_dx_tile(m: usize, n: usize) -> (usize, usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dispatch_stride2_dx(
+    ctx: &GpuContext,
+    d: &Conv2dDesc,
+    g: &GemmDesc,
+    vec_flags: (bool, bool, bool),
+    conv_mode: u32,
+    (packed, grad, gx): (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer),
+    finish: impl FnOnce(crate::pipeline::Spec) -> Result<(crate::pipeline::Spec, crate::pipeline::Params)>,
+) -> Result<bool> {
+    let Some(cfg) = resolve_for(ctx, None, g.k, || tune_bk(pick_config_stride2_dx(g.m, g.n), g.k))? else {
+        return Ok(false);
+    };
+    let base = matmul_spec(base_spec(g, DType::F16, cfg), g, (cfg.bm, cfg.bn, cfg.bk), vec_flags, conv_mode);
+    let (spec, p) = finish(base)?;
+    let Some(kernel) = build(ctx, spec) else { return Ok(false) };
+    ctx.dispatch(
+        &kernel,
+        &[packed, grad, ctx.dummy(), gx],
+        &p,
+        grid_mn(g.m, g.n, cfg.bm, cfg.bn, d.n * d.groups, MAX_WG)?,
+    )?;
+    Ok(true)
+}
+
+/// Encode one phase of the stride-two convolution input gradient.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_conv_backward_input_phase(
     ctx: &GpuContext,
     d: &Conv2dDesc,
@@ -318,20 +175,12 @@ pub(crate) fn encode_conv_backward_input_phase(
     gx: &wgpu::Buffer,
 ) -> Result<bool> {
     let (oh, ow) = d.output()?;
-    let Some(cfg) = resolve_for(ctx, None, g.k, || tune_bk(pick_config_stride2_dx(g.m, g.n), g.k))? else {
-        return Ok(false);
-    };
-    let spec =
-        matmul_spec(base_spec(g, DType::F16, cfg), g, (cfg.bm, cfg.bn, cfg.bk), (vec_a, false, false), 2);
-    let Some(kernel) = build(ctx, phase.spec(conv_spec(spec, d))) else { return Ok(false) };
-    let p = phase.params(gemm_params(g)?.at(24).uz(d.h)?.uz(d.w)?.uz(oh)?.uz(ow)?)?;
-    ctx.dispatch(
-        &kernel,
-        &[packed, grad, ctx.dummy(), gx],
-        &p,
-        grid_mn(g.m, g.n, cfg.bm, cfg.bn, d.n * d.groups, MAX_WG)?,
-    )?;
-    Ok(true)
+    dispatch_stride2_dx(ctx, d, g, (vec_a, false, false), 2, (packed, grad, gx), |base| {
+        Ok((
+            phase.spec(conv_spec(base, d)),
+            phase.params(gemm_params(g)?.at(24).uz(d.h)?.uz(d.w)?.uz(oh)?.uz(ow)?)?,
+        ))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -344,25 +193,9 @@ pub(crate) fn encode_conv_backward_input_subpixel(
     grad: &wgpu::Buffer,
     gx: &wgpu::Buffer,
 ) -> Result<bool> {
-    let Some(cfg) = resolve_for(ctx, None, g.k, || tune_bk(pick_config_stride2_dx(g.m, g.n), g.k))? else {
-        return Ok(false);
-    };
-    let base = matmul_spec(
-        base_spec(g, DType::F16, cfg),
-        g,
-        (cfg.bm, cfg.bn, cfg.bk),
-        (true, false, d.w.is_multiple_of(4)),
-        1,
-    );
-    let (spec, p) = conv::subpixel_spec_params(base, d, g, dims)?;
-    let Some(kernel) = build(ctx, spec) else { return Ok(false) };
-    ctx.dispatch(
-        &kernel,
-        &[packed, grad, ctx.dummy(), gx],
-        &p,
-        grid_mn(g.m, g.n, cfg.bm, cfg.bn, d.n * d.groups, MAX_WG)?,
-    )?;
-    Ok(true)
+    dispatch_stride2_dx(ctx, d, g, (true, false, d.w.is_multiple_of(4)), 1, (packed, grad, gx), |base| {
+        conv::subpixel_spec_params(base, d, g, dims)
+    })
 }
 
 fn pick_config_weight_grad(m: usize, n: usize) -> CoopConfig {

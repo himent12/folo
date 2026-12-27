@@ -4,57 +4,70 @@
 
 use super::{
     Elem, FN_ATOMIC_ADD, FN_F16_DECODE, FN_F16_ENCODE, Indices, Strided, check_rank, coords, index_at_fn,
-    push_dims, scale_inner_aligned,
+    push_dims_all, scale_inner_aligned,
 };
 use crate::context::GpuContext;
 use crate::error::Result;
-use crate::kernels::{WGSL_MAIN_1D, emit_binds};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::kernels::{emit_binds, wgsl_1d};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 const RW: &[Access] = &[Access::Read, Access::ReadWrite];
 const RRW: &[Access] = &[Access::Read, Access::Read, Access::ReadWrite];
 
 fn gen_cast_f16_vec4(spec: &Spec) -> String {
     if spec.get_bool("TO_F16") {
-        format!(
-            "{}{FN_F16_ENCODE}{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }} let bx = X[pu(1u) + i]; let ax = bx & vec4<u32>(0x7fffffffu); let is_zero = ax == vec4<u32>(0u);\n\
-             \x20 if (all(((ax >= vec4<u32>(0x38800000u)) & (ax < vec4<u32>(0x477ff000u))) | is_zero)) {{ let sgn = (bx >> vec4<u32>(16u)) & vec4<u32>(0x8000u); let norm = ((ax - vec4<u32>(0x38000000u)) + vec4<u32>(0x0fffu) + ((ax >> vec4<u32>(13u)) & vec4<u32>(1u))) >> vec4<u32>(13u); let h = sgn | select(norm, vec4<u32>(0u), is_zero); Y[i] = vec2<u32>(h.x | (h.y << 16u), h.z | (h.w << 16u)); return; }}\n\
-             \x20 Y[i] = vec2<u32>(f16bits_u32(bx.x) | (f16bits_u32(bx.y) << 16u), f16bits_u32(bx.z) | (f16bits_u32(bx.w) << 16u));\n}}\n",
-            emit_binds(&[("X", "vec4<u32>")], &[("Y", "vec2<u32>")]),
+        wgsl_1d(
+            &[("X", "vec4<u32>")],
+            &[("Y", "vec2<u32>")],
+            FN_F16_ENCODE,
+            "pu(0u)",
+            "  let bx = X[pu(1u) + i]; let ax = bx & vec4<u32>(0x7fffffffu); let is_zero = ax == vec4<u32>(0u);\n\
+             \x20 if (all(((ax >= vec4<u32>(0x38800000u)) & (ax < vec4<u32>(0x477ff000u))) | is_zero)) { let sgn = (bx >> vec4<u32>(16u)) & vec4<u32>(0x8000u); let norm = ((ax - vec4<u32>(0x38000000u)) + vec4<u32>(0x0fffu) + ((ax >> vec4<u32>(13u)) & vec4<u32>(1u))) >> vec4<u32>(13u); let h = sgn | select(norm, vec4<u32>(0u), is_zero); Y[i] = vec2<u32>(h.x | (h.y << 16u), h.z | (h.w << 16u)); return; }\n\
+             \x20 Y[i] = vec2<u32>(f16bits_u32(bx.x) | (f16bits_u32(bx.y) << 16u), f16bits_u32(bx.z) | (f16bits_u32(bx.w) << 16u));\n",
         )
     } else {
-        format!(
-            "{}{FN_F16_DECODE}{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }} let w = X[pu(1u) + i]; let h = vec4<u32>(w.x & 0xffffu, w.x >> 16u, w.y & 0xffffu, w.y >> 16u); let a = h & vec4<u32>(0x7fffu); let is_zero = a == vec4<u32>(0u);\n\
-             \x20 if (all(((a >= vec4<u32>(0x0400u)) & (a < vec4<u32>(0x7c00u))) | is_zero)) {{ let sgn = (h & vec4<u32>(0x8000u)) << vec4<u32>(16u); Y[i] = sgn | select((a << vec4<u32>(13u)) + vec4<u32>(0x38000000u), vec4<u32>(0u), is_zero); return; }}\n\
-             \x20 Y[i] = vec4<u32>(f16tof32_bits(h.x), f16tof32_bits(h.y), f16tof32_bits(h.z), f16tof32_bits(h.w));\n}}\n",
-            emit_binds(&[("X", "vec2<u32>")], &[("Y", "vec4<u32>")]),
+        wgsl_1d(
+            &[("X", "vec2<u32>")],
+            &[("Y", "vec4<u32>")],
+            FN_F16_DECODE,
+            "pu(0u)",
+            "  let w = X[pu(1u) + i]; let h = vec4<u32>(w.x & 0xffffu, w.x >> 16u, w.y & 0xffffu, w.y >> 16u); let a = h & vec4<u32>(0x7fffu); let is_zero = a == vec4<u32>(0u);\n\
+             \x20 if (all(((a >= vec4<u32>(0x0400u)) & (a < vec4<u32>(0x7c00u))) | is_zero)) { let sgn = (h & vec4<u32>(0x8000u)) << vec4<u32>(16u); Y[i] = sgn | select((a << vec4<u32>(13u)) + vec4<u32>(0x38000000u), vec4<u32>(0u), is_zero); return; }\n\
+             \x20 Y[i] = vec4<u32>(f16tof32_bits(h.x), f16tof32_bits(h.y), f16tof32_bits(h.z), f16tof32_bits(h.w));\n",
         )
     }
 }
 
-const FILL_VEC4_SRC: &str = "@group(0) @binding(1) var<storage, read_write> Y: array<vec4<u32>>;\n\
-@compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) { let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) { return; } let p0 = pu(1u); let p1 = pu(2u); Y[t] = vec4<u32>(p0, p1, p0, p1); }\n";
-
-fn gen_move_vec4(spec: &Spec) -> String {
-    let (mode, rank) = (spec.get_u32("MODE", 0), spec.get_u32("RANK", 0));
-    let idx_fn = if mode == 1 { index_at_fn(spec.get_bool("IDX64")) } else { "" };
-    let body = if mode == 0 {
-        format!("  var src = pu(1u);\n{}  Y[t] = X[src];\n", coords(rank, 4, &[12], &["src"], "t"))
-    } else {
-        "  let size = pu(1u); let inner = pu(2u); let l = pu(3u); let j = t % inner; let q = t / inner; let v = index_at(q % l, size); if (v == BAD) { Y[t] = vec4<u32>(0u); } else { Y[t] = X[((q / l) * size + v) * inner + j]; }\n".into()
-    };
-    format!(
-        "{}const BAD: u32 = 0xffffffffu;\n{idx_fn}{WGSL_MAIN_1D}  let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) {{ return; }}\n{body}}}\n",
-        emit_binds(&[("X", "vec4<u32>"), ("IDX", "u32")], &[("Y", "vec4<u32>")])
+fn gen_fill_vec4(_: &Spec) -> String {
+    wgsl_1d(
+        &[],
+        &[("Y", "vec4<u32>")],
+        "",
+        "pu(0u)",
+        "  let p0 = pu(1u); let p1 = pu(2u); Y[i] = vec4<u32>(p0, p1, p0, p1);\n",
     )
 }
 
+fn gen_move_vec4(spec: &Spec) -> String {
+    let (mode, rank) = (spec.get_u32("MODE", 0), spec.get_u32("RANK", 0));
+    let pre = format!(
+        "const BAD: u32 = 0xffffffffu;\n{}",
+        if mode == 1 { index_at_fn(spec.get_bool("IDX64")) } else { "" }
+    );
+    let body = if mode == 0 {
+        format!("  var src = pu(1u);\n{}  Y[i] = X[src];\n", coords(rank, 4, &[12], &["src"], "i"))
+    } else {
+        "  let size = pu(1u); let inner = pu(2u); let l = pu(3u); let j = i % inner; let q = i / inner; let v = index_at(q % l, size); if (v == BAD) { Y[i] = vec4<u32>(0u); } else { Y[i] = X[((q / l) * size + v) * inner + j]; }\n".into()
+    };
+    wgsl_1d(&[("X", "vec4<u32>"), ("IDX", "u32")], &[("Y", "vec4<u32>")], &pre, "pu(0u)", &body)
+}
+
 fn gen_scatter_vec4(spec: &Spec) -> String {
-    format!(
-        "{}{WGSL_MAIN_1D}  let e = linear_id(wid, nwg, lid, 256u); if (e >= pu(0u)) {{ return; }} var src = pu(1u); var dst = pu(2u);\n{}  Y[dst] = X[src];\n}}\n",
-        emit_binds(&[("X", "vec4<u32>")], &[("Y", "vec4<u32>")]),
-        coords(spec.get_u32("RANK", 0), 4, &[12, 20], &["src", "dst"], "e")
-    )
+    let body = format!(
+        "  var src = pu(1u); var dst = pu(2u);\n{}  Y[dst] = X[src];\n",
+        coords(spec.get_u32("RANK", 0), 4, &[12, 20], &["src", "dst"], "i")
+    );
+    wgsl_1d(&[("X", "vec4<u32>")], &[("Y", "vec4<u32>")], "", "pu(0u)", &body)
 }
 
 fn gen_strided_transpose(spec: &Spec) -> String {
@@ -75,62 +88,68 @@ fn gen_cast_u8_vec4(spec: &Spec) -> String {
     } else {
         ("vec4<f32>", "v")
     };
-    format!(
-        "{}{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }} let w = X[pu(1u) + i]; let v = vec4<f32>(f32(w & 0xffu), f32((w >> 8u) & 0xffu), f32((w >> 16u) & 0xffu), f32(w >> 24u)); Y[i] = {store};\n}}\n",
-        emit_binds(&[("X", "u32")], &[("Y", out_ty)])
+    wgsl_1d(
+        &[("X", "u32")],
+        &[("Y", out_ty)],
+        "",
+        "pu(0u)",
+        &format!(
+            "  let w = X[pu(1u) + i]; let v = vec4<f32>(f32(w & 0xffu), f32((w >> 8u) & 0xffu), f32((w >> 16u) & 0xffu), f32(w >> 24u)); Y[i] = {store};\n"
+        ),
     )
 }
 
 fn load_idx_vec4(idx64: bool) -> &'static str {
     if idx64 {
-        "  let a = IDX[2u * t]; let b = IDX[2u * t + 1u]; let i0 = select(BAD, a.x, a.y == 0u && a.x < size); let i1 = select(BAD, a.z, a.w == 0u && a.z < size); let i2 = select(BAD, b.x, b.y == 0u && b.x < size); let i3 = select(BAD, b.z, b.w == 0u && b.z < size);\n"
+        "  let a = IDX[2u * i]; let b = IDX[2u * i + 1u]; let i0 = select(BAD, a.x, a.y == 0u && a.x < size); let i1 = select(BAD, a.z, a.w == 0u && a.z < size); let i2 = select(BAD, b.x, b.y == 0u && b.x < size); let i3 = select(BAD, b.z, b.w == 0u && b.z < size);\n"
     } else {
-        "  let iv = IDX[t]; let i0 = select(BAD, iv.x, iv.x < size); let i1 = select(BAD, iv.y, iv.y < size); let i2 = select(BAD, iv.z, iv.z < size); let i3 = select(BAD, iv.w, iv.w < size);\n"
+        "  let iv = IDX[i]; let i0 = select(BAD, iv.x, iv.x < size); let i1 = select(BAD, iv.y, iv.y < size); let i2 = select(BAD, iv.z, iv.z < size); let i3 = select(BAD, iv.w, iv.w < size);\n"
     }
 }
 
 fn gen_indexed4_vec4(spec: &Spec, scatter_add: bool) -> String {
-    let (binds, helper, body) = if scatter_add {
+    let (reads, rws, pre, tail) = if scatter_add {
         (
-            emit_binds(&[("SRC", "vec4<f32>"), ("IDX", "vec4<u32>")], &[("Y", "atomic<u32>")]),
+            &[("SRC", "vec4<f32>"), ("IDX", "vec4<u32>")][..],
+            &[("Y", "atomic<u32>")][..],
             FN_ATOMIC_ADD,
-            "  let s4 = SRC[t]; if (i0 != BAD) { add(base + i0 * inner, s4.x); } if (i1 != BAD) { add(base + i1 * inner + 1u, s4.y); } if (i2 != BAD) { add(base + i2 * inner + 2u, s4.z); } if (i3 != BAD) { add(base + i3 * inner + 3u, s4.w); }\n",
+            "  let s4 = SRC[i]; if (i0 != BAD) { add(base + i0 * inner, s4.x); } if (i1 != BAD) { add(base + i1 * inner + 1u, s4.y); } if (i2 != BAD) { add(base + i2 * inner + 2u, s4.z); } if (i3 != BAD) { add(base + i3 * inner + 3u, s4.w); }\n",
         )
     } else {
         (
-            emit_binds(&[("X", "u32"), ("IDX", "vec4<u32>")], &[("Y", "vec4<u32>")]),
+            &[("X", "u32"), ("IDX", "vec4<u32>")][..],
+            &[("Y", "vec4<u32>")][..],
             "",
-            "  var v0 = 0u; if (i0 != BAD) { v0 = X[base + i0 * inner]; } var v1 = 0u; if (i1 != BAD) { v1 = X[base + i1 * inner + 1u]; } var v2 = 0u; if (i2 != BAD) { v2 = X[base + i2 * inner + 2u]; } var v3 = 0u; if (i3 != BAD) { v3 = X[base + i3 * inner + 3u]; } Y[t] = vec4<u32>(v0, v1, v2, v3);\n",
+            "  var v0 = 0u; if (i0 != BAD) { v0 = X[base + i0 * inner]; } var v1 = 0u; if (i1 != BAD) { v1 = X[base + i1 * inner + 1u]; } var v2 = 0u; if (i2 != BAD) { v2 = X[base + i2 * inner + 2u]; } var v3 = 0u; if (i3 != BAD) { v3 = X[base + i3 * inner + 3u]; } Y[i] = vec4<u32>(v0, v1, v2, v3);\n",
         )
     };
-    format!(
-        "{binds}const BAD: u32 = 0xffffffffu;\n{helper}{WGSL_MAIN_1D}  let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) {{ return; }} let size = pu(1u); let inner4 = pu(2u); let di = pu(3u); let inner = inner4 * 4u; let base = ((t / inner4) / di) * size * inner + (t % inner4) * 4u;\n{}{body}}}\n",
-        load_idx_vec4(spec.get_bool("IDX64"))
-    )
+    let body = format!(
+        "  let size = pu(1u); let inner4 = pu(2u); let di = pu(3u); let inner = inner4 * 4u; let base = ((i / inner4) / di) * size * inner + (i % inner4) * 4u;\n{}{tail}",
+        load_idx_vec4(spec.get_bool("IDX64")),
+    );
+    wgsl_1d(reads, rws, &format!("const BAD: u32 = 0xffffffffu;\n{pre}"), "pu(0u)", &body)
 }
 
 fn gen_index_add_vec4(spec: &Spec) -> String {
-    format!(
-        "{}const BAD: u32 = 0xffffffffu;\n{}{FN_ATOMIC_ADD}{WGSL_MAIN_1D}  let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) {{ return; }} let size = pu(1u); let inner4 = pu(2u); let l = pu(3u); let j4 = t % inner4; let q = t / inner4; let v = index_at(q % l, size); if (v == BAD) {{ return; }} let s4 = SRC[t]; let dst = (((q / l) * size + v) * inner4 + j4) * 4u; add(dst, s4.x); add(dst + 1u, s4.y); add(dst + 2u, s4.z); add(dst + 3u, s4.w);\n}}\n",
-        emit_binds(&[("SRC", "vec4<f32>"), ("IDX", "u32")], &[("Y", "atomic<u32>")]),
-        index_at_fn(spec.get_bool("IDX64")),
+    wgsl_1d(
+        &[("SRC", "vec4<f32>"), ("IDX", "u32")],
+        &[("Y", "atomic<u32>")],
+        &format!("const BAD: u32 = 0xffffffffu;\n{}{FN_ATOMIC_ADD}", index_at_fn(spec.get_bool("IDX64"))),
+        "pu(0u)",
+        "  let size = pu(1u); let inner4 = pu(2u); let l = pu(3u); let j4 = i % inner4; let q = i / inner4; let v = index_at(q % l, size); if (v == BAD) { return; } let s4 = SRC[i]; let dst = (((q / l) * size + v) * inner4 + j4) * 4u; add(dst, s4.x); add(dst + 1u, s4.y); add(dst + 2u, s4.z); add(dst + 3u, s4.w);\n",
     )
 }
 
-macro_rules! kdef {
-    ($id:ident, $name:literal, $st:expr, $src:expr) => {
-        static $id: KernelDef = KernelDef { name: $name, storage: $st, source: $src };
-    };
-}
-kdef!(CAST_F16_VEC4, "cast_f16_vec4", RW, Source::Generated(gen_cast_f16_vec4));
-kdef!(CAST_U8_VEC4, "cast_u8_vec4", RW, Source::Generated(gen_cast_u8_vec4));
-kdef!(FILL_VEC4, "fill_vec4", &[Access::ReadWrite], Source::Static(FILL_VEC4_SRC));
-kdef!(MOVE_VEC4, "move_vec4", RRW, Source::Generated(gen_move_vec4));
-kdef!(SCATTER_VEC4, "scatter_vec4", RW, Source::Generated(gen_scatter_vec4));
-kdef!(STRIDED_TRANSPOSE, "strided_transpose", RW, Source::Generated(gen_strided_transpose));
-kdef!(GATHER_VEC4, "gather_vec4", RRW, Source::Generated(|s| gen_indexed4_vec4(s, false)));
-kdef!(INDEX_ADD_VEC4, "index_add_vec4", RRW, Source::Generated(gen_index_add_vec4));
-kdef!(SCATTER_ADD_VEC4, "scatter_add_vec4", RRW, Source::Generated(|s| gen_indexed4_vec4(s, true)));
+static CAST_F16_VEC4: KernelDef = KernelDef::generated("cast_f16_vec4", RW, gen_cast_f16_vec4);
+static CAST_U8_VEC4: KernelDef = KernelDef::generated("cast_u8_vec4", RW, gen_cast_u8_vec4);
+static FILL_VEC4: KernelDef = KernelDef::generated("fill_vec4", &[Access::ReadWrite], gen_fill_vec4);
+static MOVE_VEC4: KernelDef = KernelDef::generated("move_vec4", RRW, gen_move_vec4);
+static SCATTER_VEC4: KernelDef = KernelDef::generated("scatter_vec4", RW, gen_scatter_vec4);
+static STRIDED_TRANSPOSE: KernelDef = KernelDef::generated("strided_transpose", RW, gen_strided_transpose);
+static GATHER_VEC4: KernelDef = KernelDef::generated("gather_vec4", RRW, |s| gen_indexed4_vec4(s, false));
+static INDEX_ADD_VEC4: KernelDef = KernelDef::generated("index_add_vec4", RRW, gen_index_add_vec4);
+static SCATTER_ADD_VEC4: KernelDef =
+    KernelDef::generated("scatter_add_vec4", RRW, |s| gen_indexed4_vec4(s, true));
 
 pub(super) static FAST_DEFS: &[&KernelDef] = &[
     &CAST_F16_VEC4,
@@ -222,7 +241,7 @@ pub(super) fn try_gather_vec4(
     };
     check_rank("gather_strided", cd.len())?;
     let units = n / elems_per_vec4(elem);
-    let p = push_dims(push_dims(Params::new().uz(units)?.uz(offs[0])?, 4, &cd, 1)?, 12, &cs[0], 0)?;
+    let p = push_dims_all(Params::new().uz(units)?.uz(offs[0])?, &cd, &[&cs[0]])?;
     dispatch_1d(
         ctx,
         &MOVE_VEC4,
@@ -259,23 +278,27 @@ pub(super) fn try_index_select_vec4(
     )
 }
 
+/// Attempts the 16-byte `vec4` fast path for `index_add` (0), `scatter_add` (1), or 4-byte `gather` (2).
 #[allow(clippy::too_many_arguments)]
-fn dispatch_idx_vec4(
+pub(super) fn try_idx_vec4(
     ctx: &GpuContext,
-    def: &'static KernelDef,
+    kind: u32,
+    elem: Elem,
     (outer, d, inner): (usize, usize, usize),
     idx: Indices<'_>,
     l: usize,
     n: usize,
     bufs: &[&wgpu::Buffer],
 ) -> Result<bool> {
-    if d == 0
+    if elem.bytes() != 4
+        || d == 0
         || !inner.is_multiple_of(4)
         || super::prod(&[outer, d, inner])? > u32::MAX as usize
         || n > u32::MAX as usize
     {
         return Ok(false);
     }
+    let def = [&INDEX_ADD_VEC4, &SCATTER_ADD_VEC4, &GATHER_VEC4][kind as usize];
     dispatch_1d(
         ctx,
         def,
@@ -283,48 +306,6 @@ fn dispatch_idx_vec4(
         bufs,
         &Params::new().uz(n / 4)?.uz(d)?.uz(inner / 4)?.uz(l)?,
         n / 4,
-    )
-}
-
-/// Attempts the 16-byte `vec4<u32>` `gather` fast path for 4-byte elements (`F32`/`U32`) with `inner % 4 == 0`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn try_gather_op_vec4(
-    ctx: &GpuContext,
-    elem: Elem,
-    x: &wgpu::Buffer,
-    dims: (usize, usize, usize),
-    idx: Indices<'_>,
-    di: usize,
-    out: &wgpu::Buffer,
-    n: usize,
-) -> Result<bool> {
-    if elem.bytes() != 4 {
-        Ok(false)
-    } else {
-        dispatch_idx_vec4(ctx, &GATHER_VEC4, dims, idx, di, n, &[x, idx.buf, out])
-    }
-}
-
-/// Attempts the `vec4<f32>` `index_add` (`mode == 0`) or `scatter_add` (`mode == 1`) fast path.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn try_add_vec4(
-    ctx: &GpuContext,
-    mode: u32,
-    out: &wgpu::Buffer,
-    dims: (usize, usize, usize),
-    idx: Indices<'_>,
-    l: usize,
-    src: &wgpu::Buffer,
-    n: usize,
-) -> Result<bool> {
-    dispatch_idx_vec4(
-        ctx,
-        if mode == 0 { &INDEX_ADD_VEC4 } else { &SCATTER_ADD_VEC4 },
-        dims,
-        idx,
-        l,
-        n,
-        &[src, idx.buf, out],
     )
 }
 
@@ -349,12 +330,7 @@ pub(super) fn try_scatter_vec4(
     };
     check_rank("scatter_strided", cd.len())?;
     let units = n / elems_per_vec4(elem);
-    let p = push_dims(
-        push_dims(push_dims(Params::new().uz(units)?.uz(offs[0])?.uz(offs[1])?, 4, &cd, 1)?, 12, &cs[0], 0)?,
-        20,
-        &cs[1],
-        0,
-    )?;
+    let p = push_dims_all(Params::new().uz(units)?.uz(offs[0])?.uz(offs[1])?, &cd, &[&cs[0], &cs[1]])?;
     dispatch_1d(ctx, &SCATTER_VEC4, Spec::new().u32("RANK", cd.len() as u32), &[src, dst], &p, units)
 }
 

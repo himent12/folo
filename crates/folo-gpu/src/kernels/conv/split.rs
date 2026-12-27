@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm_cat::CAT_WORD;
-use crate::kernels::{UNARY_FN, prod};
+use crate::kernels::{UNARY_FN, WGSL_MAIN_1D, emit_binds, prod};
 use crate::pipeline::{Access, Kernel, KernelDef, Params, Spec};
 use crate::{DType, UnaryOp};
 
@@ -28,6 +28,24 @@ pub(crate) enum ConvExtra<'a> {
     Residual(&'a wgpu::Buffer),
     Cat { rest: [&'a wgpu::Buffer; 3], parts: u32, table: [u32; 12] },
     Up2x { h: usize, w: usize },
+}
+
+impl ConvExtra<'_> {
+    /// Applies the extra mode's spec switch and selects the matching kernel def from `[base, sites, res, cat]`.
+    pub(crate) fn apply(
+        self,
+        spec: Spec,
+        split: bool,
+        [base, sites, res, cat]: [&'static KernelDef; 4],
+    ) -> (Spec, &'static KernelDef) {
+        match self {
+            ConvExtra::Sites(_) => (spec.bool("SITES", true), sites),
+            ConvExtra::Residual(_) if !split => (spec.bool("HAS_RESIDUAL", true), res),
+            ConvExtra::Cat { parts, .. } => (spec.u32("CAT", parts), cat),
+            ConvExtra::Up2x { .. } => (spec.bool("UP2X", true), base),
+            ConvExtra::None | ConvExtra::Residual(_) => (spec, base),
+        }
+    }
 }
 
 /// `(splits, chunk)` for an implicit-GEMM conv using [`MIN_CHUNK_TILES`].
@@ -55,11 +73,6 @@ pub(crate) fn plan(
     (k.div_ceil(chunk), chunk)
 }
 
-const SPLIT_MAIN_HEAD: &str = "@compute @workgroup_size(256)\n\
-    fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-    \x20       @builtin(local_invocation_index) lid: u32) {\n\
-    \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) { return; }\n";
-
 fn gen_split_finish(spec: &Spec) -> String {
     let (splits, vec, has_res) = (spec.get_u32("S", 2), spec.get_bool("VEC"), spec.get_bool("HAS_RESIDUAL"));
     let (pt, yt, wide, out) = if vec {
@@ -74,12 +87,8 @@ fn gen_split_finish(spec: &Spec) -> String {
     };
     let res_add = if has_res { format!("  v += {pt}(RES[i]);\n") } else { String::new() };
     let mut s = format!(
-        "{UNARY_FN}\
-         @group(0) @binding(1) var<storage, read> PART: array<{pt}>;\n\
-         @group(0) @binding(2) var<storage, read> BIAS: array<T>;\n\
-         @group(0) @binding(3) var<storage, read_write> Y: array<{yt}>;\n\
-         {res_bind}{SPLIT_MAIN_HEAD}\
-         \x20 let slab = pu(1u); var v = PART[i];\n"
+        "{UNARY_FN}{}{res_bind}{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n  let slab = pu(1u); var v = PART[i];\n",
+        emit_binds(&[("PART", pt), ("BIAS", "T")], &[("Y", yt)]),
     );
     for k in 1..splits {
         let _ = writeln!(s, "  v += PART[i + {k}u * slab];");
@@ -94,10 +103,7 @@ fn gen_split_finish(spec: &Spec) -> String {
 fn gen_up2x_split_finish(spec: &Spec) -> String {
     let splits = spec.get_u32("S", 2);
     let mut s = format!(
-        "@group(0) @binding(1) var<storage, read> PART: array<f32>;\n\
-         @group(0) @binding(2) var<storage, read> BIAS: array<T>;\n\
-         @group(0) @binding(3) var<storage, read_write> Y: array<T>;\n\
-         {SPLIT_MAIN_HEAD}\
+        "{}{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n\
          \x20 let slab = pu(0u); let h = pu(1u); let w = pu(2u); let cout = pu(3u);\n\
          \x20 let w2 = w * 2u; let h2 = h * 2u; let hw = h * w;\n\
          \x20 let ox = i % w2; var t = i / w2; let oy = t % h2; t = t / h2;\n\
@@ -105,6 +111,7 @@ fn gen_up2x_split_finish(spec: &Spec) -> String {
          \x20 let q = ((oy & 1u) << 1u) | (ox & 1u);\n\
          \x20 let base = ((b * 4u + q) * cout + co) * hw + (oy >> 1u) * w + (ox >> 1u);\n\
          \x20 var v = PART[base];\n",
+        emit_binds(&[("PART", "f32"), ("BIAS", "T")], &[("Y", "T")]),
     );
     for k in 1..splits {
         let _ = writeln!(s, "  v += PART[base + {k}u * slab];");
@@ -291,31 +298,11 @@ pub(crate) fn dispatch_gemm_conv(
         tile,
         (conv_mode, want_splits, allow_split, u32::MAX as usize, d.dtype),
         |g, split, extra| {
-            let vc =
-                if matches!(extra, ConvExtra::Up2x { .. }) && !split { false } else { g.n.is_multiple_of(4) };
-            let mut spec =
-                matmul_spec(base_spec(g, cfg), g, tile, (g.k.is_multiple_of(4), false, vc), conv_mode)
-                    .bool("SPLIT", split)
-                    .bool("OUT_F32", split && d.dtype == DType::F16);
-            let def = match extra {
-                ConvExtra::Sites(_) => {
-                    spec = spec.bool("SITES", true);
-                    &GEMM_SITES
-                }
-                ConvExtra::Residual(_) if !split => {
-                    spec = spec.bool("HAS_RESIDUAL", true);
-                    &GEMM_RES
-                }
-                ConvExtra::Cat { parts, .. } => {
-                    spec = spec.u32("CAT", parts);
-                    &GEMM_CAT
-                }
-                ConvExtra::Up2x { .. } => {
-                    spec = spec.bool("UP2X", true);
-                    &GEMM
-                }
-                ConvExtra::None | ConvExtra::Residual(_) => &GEMM,
-            };
+            let vc = !(matches!(extra, ConvExtra::Up2x { .. }) && !split) && g.n.is_multiple_of(4);
+            let spec = matmul_spec(base_spec(g, cfg), g, tile, (g.k.is_multiple_of(4), false, vc), conv_mode)
+                .bool("SPLIT", split)
+                .bool("OUT_F32", split && d.dtype == DType::F16);
+            let (spec, def) = extra.apply(spec, split, [&GEMM, &GEMM_SITES, &GEMM_RES, &GEMM_CAT]);
             Ok(Some(ctx.kernel(def, super::conv_spec(spec, d))?))
         },
     )?;

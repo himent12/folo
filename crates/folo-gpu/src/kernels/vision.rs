@@ -20,104 +20,62 @@ pub use rope_norm::{QkRmsNormRope2dConfig, qk_rmsnorm_rope2d};
 pub use ws_repconv::{ws_repconv_fold_bwd, ws_repconv_fold_fwd};
 
 use super::detect::{MAX_REG_MAX, common_prelude};
-use super::{WGSL_MAIN_1D, check_buf, check_storage_slots, emit_binds, prod};
+use super::{
+    check_buf, check_storage_slots, emit_binds, prod, push_uz, wgsl_1d, wgsl_packed_f16_load,
+    wgsl_packed_f16_word_main,
+};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::check_dtype;
 use crate::memory_budget::{AllocationKind, MemoryBudget, MemoryUsage};
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 use crate::pool::GpuBuffer;
 
 use Access::{Read as R, ReadWrite as RW};
-macro_rules! kdef {
-    ($id:ident, $name:literal, $st:expr, $src:expr) => {
-        static $id: KernelDef = KernelDef { name: $name, storage: $st, source: $src };
-    };
-}
-kdef!(
-    LETTERBOX_PREFILTER,
-    "letterbox_prefilter",
-    &[R, RW],
-    Source::Static(include_str!("../shaders/letterbox_prefilter.wgsl"))
-);
-kdef!(
-    COLOR_FEEDBACK,
-    "color_feedback",
-    &[R, R, RW],
-    Source::Static(include_str!("../shaders/color_feedback.wgsl"))
-);
-kdef!(
-    FORECAST_MIDPOINT,
-    "forecast_midpoint",
-    &[R, R, RW],
-    Source::Generated(|spec| {
-        if spec.get_bool("PACKED_HALF") {
-            // Assign one complete output word to each thread. Independently
-            // addressed inputs can start on either half of a word. Reuse
-            // the cast helpers even on devices with native F16 arithmetic
-            // so denormals survive and ties round to the nearest even value.
-            use super::strided::{FN_F16_DECODE, FN_F16_ENCODE};
-            let helper = format!(
-                "{FN_F16_DECODE}{FN_F16_ENCODE}{}",
-                r#"
-fn average_at(j: u32) -> u32 {
-  let l = pu(1u) + j;
-  let r = pu(2u) + j;
-  let a = (A[l >> 1u] >> ((l & 1u) * 16u)) & 65535u;
-  let b = (B[r >> 1u] >> ((r & 1u) * 16u)) & 65535u;
-  let sum = bitcast<f32>(f16tof32_bits(a)) + bitcast<f32>(f16tof32_bits(b));
-  return f16bits_u32(bitcast<u32>(sum * 0.5));
-}
-"#
-            );
-            return wgsl_256_head(
-                &[("A", "u32"), ("B", "u32")],
-                "u32",
-                &helper,
-                "pu(3u)",
-                r#"  let j = 2u * i;
-  var word = average_at(j);
-  if (j + 1u < pu(0u)) { word |= average_at(j + 1u) << 16u; }
-  Y[i] = word;
-"#,
-            );
-        }
-        // Scale first only if adding might overflow. Equal minima
-        // survive on hardware with gradual F32 underflow.
-        let expr = r#"let large = max(abs(a), abs(b)) > bitcast<f32>(0x7effffffu);
-  let l = select(a, a * 0.5, large);
-  let r = select(b, b * 0.5, large);
-  let sum = l + r;
-  Y[i] = select(sum * 0.5, sum, large);"#;
-        let body = format!("  let a = f32(A[pu(1u) + i]); let b = f32(B[pu(2u) + i]);\n  {expr}\n");
-        wgsl_256_head(&[("A", "T"), ("B", "T")], "T", "", "pu(0u)", &body)
-    })
-);
-kdef!(MOTION_FEEDBACK, "motion_feedback", &[R, R, RW], Source::Generated(|_| readout::shader()));
-kdef!(LETTERBOX, "letterbox", &[R, R, RW], Source::Generated(gen_letterbox));
-kdef!(
-    DETECT,
-    "detect",
-    &[R, R, R, RW, R],
-    Source::Generated(|spec| {
-        format!(
-            "{}{}{}",
-            common_prelude(&detect_stats_prelude(spec)),
-            super::detect::CLASS_CHOICE,
-            include_str!("../shaders/detect.wgsl")
-        )
-    })
-);
-kdef!(U8_SCALE, "u8_to_float_scale", &[R, RW], Source::Generated(gen_u8_scale));
-kdef!(RGB8_CHW_NORM, "rgb8_hwc_to_chw_norm", &[R, RW], Source::Generated(gen_rgb8_chw_norm));
-
-fn wgsl_256_head(reads: &[(&str, &str)], y_ty: &str, helper: &str, limit: &str, body: &str) -> String {
-    format!(
-        "{}{helper}{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= {limit}) {{ return; }}\n{body}}}\n",
-        emit_binds(reads, &[("Y", y_ty)]),
+static LETTERBOX_PREFILTER: KernelDef =
+    KernelDef::fixed("letterbox_prefilter", &[R, RW], include_str!("../shaders/letterbox_prefilter.wgsl"));
+static COLOR_FEEDBACK: KernelDef =
+    KernelDef::fixed("color_feedback", &[R, R, RW], include_str!("../shaders/color_feedback.wgsl"));
+static FORECAST_MIDPOINT: KernelDef = KernelDef::generated("forecast_midpoint", &[R, R, RW], |spec| {
+    if spec.get_bool("PACKED_HALF") {
+        // Assign one complete output word to each thread. Independently addressed inputs can start on either
+        // half of a word; reuse the cast helpers so denormals survive and ties round to nearest even.
+        use super::strided::{FN_F16_DECODE, FN_F16_ENCODE};
+        return format!(
+            "{}{FN_F16_DECODE}{FN_F16_ENCODE}{}{}\
+             fn average_at(j: u32) -> u32 {{ return f16bits_u32(bitcast<u32>((ld_a(pu(1u) + j) + ld_b(pu(2u) + j)) * 0.5)); }}\n{}",
+            emit_binds(&[("A", "u32"), ("B", "u32")], &[("Y", "u32")]),
+            wgsl_packed_f16_load("ld_a", "A"),
+            wgsl_packed_f16_load("ld_b", "B"),
+            wgsl_packed_f16_word_main(256, "pu(0u)", "average_at"),
+        );
+    }
+    // Scale first only if adding might overflow. Equal minima survive on hardware with gradual F32 underflow.
+    wgsl_1d(
+        &[("A", "T"), ("B", "T")],
+        &[("Y", "T")],
+        "",
+        "pu(0u)",
+        "  let a = f32(A[pu(1u) + i]); let b = f32(B[pu(2u) + i]);\n\
+         \x20 let large = max(abs(a), abs(b)) > bitcast<f32>(0x7effffffu);\n\
+         \x20 let sum = select(a, a * 0.5, large) + select(b, b * 0.5, large);\n\
+         \x20 Y[i] = select(sum * 0.5, sum, large);\n",
     )
-}
+});
+static MOTION_FEEDBACK: KernelDef =
+    KernelDef::generated("motion_feedback", &[R, R, RW], |_| readout::shader());
+static LETTERBOX: KernelDef = KernelDef::generated("letterbox", &[R, R, RW], gen_letterbox);
+static DETECT: KernelDef = KernelDef::generated("detect", &[R, R, R, RW, R], |spec| {
+    format!(
+        "{}{}{}",
+        common_prelude(&detect_stats_prelude(spec)),
+        super::detect::CLASS_CHOICE,
+        include_str!("../shaders/detect.wgsl")
+    )
+});
+static U8_SCALE: KernelDef = KernelDef::generated("u8_to_float_scale", &[R, RW], gen_u8_scale);
+static RGB8_CHW_NORM: KernelDef = KernelDef::generated("rgb8_hwc_to_chw_norm", &[R, RW], gen_rgb8_chw_norm);
 
 fn gen_letterbox(spec: &Spec) -> String {
     let (y_ty, helper, limit, coords, pad_cond, pad_val, sample) = if spec.get_bool("VEC4") {
@@ -151,7 +109,7 @@ fn gen_letterbox(spec: &Spec) -> String {
     );
     format!(
         "{}{}",
-        wgsl_256_head(&[("SRC", "u32"), ("TAPS", "u32")], y_ty, helper, limit, &body),
+        wgsl_1d(&[("SRC", "u32"), ("TAPS", "u32")], &[("Y", y_ty)], helper, limit, &body),
         include_str!("../shaders/letterbox.wgsl")
     )
 }
@@ -178,7 +136,7 @@ fn gen_u8_scale(spec: &Spec) -> String {
             "  let byte_off = pu(2u) + i; Y[pu(3u) + i] = T(f32((SRC[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu) * pf(1u));\n",
         )
     };
-    wgsl_256_head(&[("SRC", "u32")], y_ty, "", lim, body)
+    wgsl_1d(&[("SRC", "u32")], &[("Y", y_ty)], "", lim, body)
 }
 
 fn gen_rgb8_chw_norm(spec: &Spec) -> String {
@@ -204,7 +162,7 @@ fn gen_rgb8_chw_norm(spec: &Spec) -> String {
              \x20 Y[ob] = T(f32(rgb.x) * scale); Y[ob + hw] = T(f32(rgb.y) * scale); Y[ob + 2u * hw] = T(f32(rgb.z) * scale);\n",
         )
     };
-    wgsl_256_head(&[("SRC", "u32")], y_ty, helper, "pu(0u)", body)
+    wgsl_1d(&[("SRC", "u32")], &[("Y", y_ty)], helper, "pu(0u)", body)
 }
 
 fn check_u32_end(off: usize, len: usize, msg: &str) -> Result<usize> {
@@ -231,7 +189,7 @@ pub(crate) fn forecast_midpoint(
     }
     check_buf(out, n, dtype, "forecast midpoint output")?;
     let k = ctx.kernel(&FORECAST_MIDPOINT, Spec::new().bool("PACKED_HALF", packed))?;
-    let p = Params::new().uz(n)?.uz(offsets[0])?.uz(offsets[1])?.uz(threads)?;
+    let p = push_uz(Params::new(), &[n, offsets[0], offsets[1], threads])?;
     ctx.dispatch(&k, &[inputs[0], inputs[1], out], &p, ctx.grid_1d(threads as u64, 256)?)
 }
 
@@ -259,7 +217,7 @@ pub(crate) fn rgb_feedback<const MOTION: bool>(
     check_buf(history, he, dtype, "RGB feedback history")?;
     check_buf(out, n, dtype, "RGB feedback output")?;
     let k = ctx.kernel(def, Spec::new().f16(dtype == DType::F16))?;
-    let p = Params::new().uz(pixels)?.uz(hw)?.uz(w)?.uz(cc)?.uz(x_off)?.uz(hist_off)?;
+    let p = push_uz(Params::new(), &[pixels, hw, w, cc, x_off, hist_off])?;
     ctx.dispatch(&k, &[raw, history, out], &p, ctx.grid_1d(pixels as u64, if MOTION { 64 } else { 256 })?)
 }
 
@@ -350,7 +308,7 @@ pub fn letterbox_rgb8(
         && let Ok(buf) = ctx.alloc((cells as u64) * 4)
     {
         let kp = ctx.kernel(&LETTERBOX_PREFILTER, Spec::new())?;
-        let pp = Params::new().uz(cells)?.uz(pw)?.uz(sw)?.uz(sh)?.uz(fx)?.uz(fy)?.uz(d.src_offset)?;
+        let pp = push_uz(Params::new(), &[cells, pw, sw, sh, fx, fy, d.src_offset])?;
         ctx.dispatch(&kp, &[src, buf.raw()], &pp, ctx.grid_1d(cells as u64, 256)?)?;
         Some(buf)
     } else {
@@ -373,11 +331,10 @@ pub fn letterbox_rgb8(
             .f16(dtype == DType::F16),
     )?;
     let (out_off_param, threads) = if vec4 { (d.out_offset / 4, n / 4) } else { (d.out_offset, n) };
-    let mut p = Params::new();
-    for v in [ow, oh, sample_w, sample_h, d.pad[0], d.pad[1], rw, rh, fx, fy] {
-        p = p.uz(v)?;
-    }
-    p = p.u(d.pad_value as u32).f(d.scale).uz(out_off_param)?.uz(d.taps)?.uz(sample_src_off)?;
+    let p = push_uz(Params::new(), &[ow, oh, sample_w, sample_h, d.pad[0], d.pad[1], rw, rh, fx, fy])?
+        .u(d.pad_value as u32)
+        .f(d.scale);
+    let p = push_uz(p, &[out_off_param, d.taps, sample_src_off])?;
     ctx.dispatch(&k, &[sample_src, taps, y], &p, ctx.grid_1d(threads as u64, 256)?)
 }
 
@@ -523,11 +480,7 @@ pub fn detect_candidates_with_iou_stats(
     ctx.clear(out, 4 * words as u64);
     let has_iou = iou_raw.is_some() && iou_alpha > 0.0;
     let k = ctx.kernel(&DETECT, detect_stats_spec(rm, stats_mask, dtype))?;
-    let p = Params::new()
-        .uz(ba)?
-        .uz(anchors_n)?
-        .uz(nc)?
-        .uz(rm)?
+    let p = push_uz(Params::new(), &[ba, anchors_n, nc, rm])?
         .f(conf)
         .f(if has_iou { iou_alpha } else { 0.0 })
         .u(u32::from(has_iou));
@@ -619,8 +572,7 @@ pub fn rgb8_hwc_to_chw_norm(
     scale: f32,
     dtype: DType,
 ) -> Result<()> {
-    let hw = prod(&[height, width])?;
-    let pixels = prod(&[batch, hw])?;
+    let (hw, pixels) = (prod(&[height, width])?, prod(&[batch, height, width])?);
     check_u8_io(
         ctx,
         src,
@@ -756,22 +708,10 @@ mod tests {
         if ctx.caps().max_storage_buffers < 5 {
             return;
         }
-        let d = ctx.alloc(16).unwrap();
-        let res = super::detect_candidates_with_iou(
-            &ctx,
-            d.raw(),
-            d.raw(),
-            None,
-            d.raw(),
-            d.raw(),
-            0,
-            1,
-            1,
-            usize::MAX,
-            0.25,
-            0.0,
-            super::DType::F32,
-        );
+        let (d, dt) = (ctx.alloc(16).unwrap(), super::DType::F32);
+        let r = d.raw();
+        let res =
+            super::detect_candidates_with_iou(&ctx, r, r, None, r, r, 0, 1, 1, usize::MAX, 0.25, 0.0, dt);
         assert!(matches!(res, Err(super::GpuError::Limit(_))), "expected Limit error, got {res:?}");
     }
 }

@@ -7,14 +7,15 @@
 use std::fmt::Write as _;
 
 use super::{
-    FlashAttnConfig, GEN_MAX_HD, TP, WGSL_FLASH_HELPERS, check_grid_2d, clamp_blk, clamp_regs, pick_regs,
-    scalar_x_prelude, vec4_x_prelude,
+    BwdIn, FlashAttnConfig, GEN_MAX_HD, SH_DOT4, TP, WGSL_FLASH_HELPERS, bnhd_off, bwd_reads, clamp_blk,
+    clamp_regs, dispatch_flash_bwd, emit_gen_main_hdr, emit_gen_reduce64, emit_gen_u_loop, emit_load_ls_ds,
+    emit_scalar_main_hdr, emit_scalar_sh_dot, emit_scalar_tile_load, flash_base_spec, pick_regs,
+    vec4_x_prelude,
 };
-use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
-use crate::kernels::use_subgroups;
-use crate::pipeline::{Access, KernelDef, Params, Spec};
+use crate::kernels::{emit_binds, use_subgroups};
+use crate::pipeline::{Access, KernelDef, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
@@ -23,9 +24,9 @@ static FLASH_BWD_DQ_SCALAR: KernelDef =
 static FLASH_BWD_DKV_SCALAR: KernelDef =
     KernelDef::generated("flash_attn_bwd_dkv_scalar", &[R, R, R, R, R, R, RW, RW], gen_bwd_dkv_scalar);
 static FLASH_BWD_DQ_GEN: KernelDef =
-    KernelDef::generated("flash_attn_bwd_dq_gen", &[R, R, R, R, R, R, RW], gen_bwd_dq_gen);
+    KernelDef::generated("flash_attn_bwd_dq_gen", &[R, R, R, R, R, R, RW], |s| gen_bwd_gen(s, false));
 static FLASH_BWD_DKV_GEN: KernelDef =
-    KernelDef::generated("flash_attn_bwd_dkv_gen", &[R, R, R, R, R, R, RW, RW], gen_bwd_dkv_gen);
+    KernelDef::generated("flash_attn_bwd_dkv_gen", &[R, R, R, R, R, R, RW, RW], |s| gen_bwd_gen(s, true));
 
 pub(super) static DEFS: &[&KernelDef] =
     &[&FLASH_BWD_DQ_SCALAR, &FLASH_BWD_DKV_SCALAR, &FLASH_BWD_DQ_GEN, &FLASH_BWD_DKV_GEN];
@@ -40,34 +41,37 @@ pub(super) fn can_use_dkv_tiled(ctx: &GpuContext, cfg: FlashAttnConfig) -> bool 
     dkv_shared_bytes(sh_d, 16, use_subgroups(ctx)) <= ctx.caps().max_workgroup_storage
 }
 
+fn scalar_bwd_setup(spec: &Spec) -> (u32, bool, u32, u32, u32, u32, u32, bool, bool, bool) {
+    let (regs, sg) = (clamp_regs(spec), spec.is_subgroups());
+    let (br, bc) = (
+        if sg { clamp_blk(spec, "BR") } else { 16 },
+        if sg && regs <= 4 { clamp_blk(spec, "BC") } else { 16 },
+    );
+    let (threads, sh_d) = (br * TP, regs * TP);
+    (
+        regs,
+        sg,
+        br,
+        bc,
+        threads,
+        sh_d,
+        bc * sh_d,
+        spec.is_f16() && spec.get_bool("X_F16"),
+        spec.get_bool("CAUSAL"),
+        spec.get_bool("OUT_BNHD"),
+    )
+}
+
 fn gen_bwd_dq_scalar(spec: &Spec) -> String {
-    let regs = clamp_regs(spec);
-    let sg = spec.is_subgroups();
-    let br = if sg { clamp_blk(spec, "BR") } else { 16 };
-    let bc = if sg && regs <= 4 { clamp_blk(spec, "BC") } else { 16 };
-    let threads = br * TP;
-    let sh_d = regs * TP;
-    let kv_len = bc * sh_d;
-    let x_f16 = spec.is_f16() && spec.get_bool("X_F16");
-    let causal = spec.get_bool("CAUSAL");
-    let out_bnhd = spec.get_bool("OUT_BNHD");
+    let (regs, sg, br, bc, threads, sh_d, kv_len, x_f16, causal, out_bnhd) = scalar_bwd_setup(spec);
 
     let mut s = String::with_capacity(6144);
-    s.push_str(vec4_x_prelude(x_f16));
+    s.push_str(&vec4_x_prelude(x_f16));
     s.push_str(WGSL_FLASH_HELPERS);
-    let do_off = if out_bnhd { "((bi * n_q + q_row) * heads + hi) * d4" } else { "(bh * n_q + q_row) * d4" };
+    let do_off = bnhd_off(out_bnhd, "q_row", "d4");
     let max_k = if causal { format!("min(n_kv, past + min(q0 + {br}u, n_q))") } else { "n_kv".into() };
     let causal_cond = if causal { " && (k_col <= past + q_row)" } else { "" };
-    let _ = writeln!(
-        s,
-        "@group(0) @binding(1) var<storage, read> Q: array<XV>;\n\
-         @group(0) @binding(2) var<storage, read> K: array<XV>;\n\
-         @group(0) @binding(3) var<storage, read> V: array<XV>;\n\
-         @group(0) @binding(4) var<storage, read> DO: array<XV>;\n\
-         @group(0) @binding(5) var<storage, read> LSE: array<f32>;\n\
-         @group(0) @binding(6) var<storage, read> D: array<f32>;\n\
-         @group(0) @binding(7) var<storage, read_write> DQ: array<XV>;"
-    );
+    s.push_str(&emit_binds(&bwd_reads("XV"), &[("DQ", "XV")]));
     if sg {
         let _ = writeln!(
             s,
@@ -80,16 +84,7 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
             "var<workgroup> KVs: array<vec4<f32>, {kv_len}>;\nvar<workgroup> sh_dot: array<f32, {dot_len}>;"
         );
     }
-    let _ = writeln!(
-        s,
-        "@compute @workgroup_size({threads})\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{\n\
-         \x20 let heads = pu(0u); let n_q = pu(1u); let n_kv = pu(2u); let d4 = pu(3u);\n\
-         \x20 let past = pu(4u); let scale = pf(5u);\n\
-         \x20 let q0 = wid.x * {br}u; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
-         \x20 let r = tid / {TP}u; let tp = tid - r * {TP}u; let q_row = q0 + r;\n\
-         \x20 let q_base = bh * n_q * d4; let kv_base = bh * n_kv * d4; let do_row = {do_off};"
-    );
+    emit_scalar_main_hdr(&mut s, threads, br, "q0", "q_row", &format!(" let do_row = {do_off};"));
     for u in 0..regs {
         let _ = writeln!(
             s,
@@ -110,15 +105,19 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
     );
 
     if sg {
+        emit_scalar_tile_load(
+            &mut s,
+            (kv_len, threads, sh_d),
+            ("k0", "n_kv", "gk"),
+            (
+                "let off = kv_base + gk * d4 + d; Ks[idx] = XVL(K[off]); Vs[idx] = XVL(V[off]);",
+                "Ks[idx] = vec4<f32>(0.0); Vs[idx] = vec4<f32>(0.0);",
+                "",
+            ),
+        );
         let _ = writeln!(
             s,
-            "    for (var idx = tid; idx < {kv_len}u; idx += {threads}u) {{\n\
-             \x20     let c = idx / {sh_d}u; let d = idx - c * {sh_d}u; let gk = k0 + c;\n\
-             \x20     if (gk < n_kv && d < d4) {{\n\
-             \x20       let off = kv_base + gk * d4 + d; Ks[idx] = XVL(K[off]); Vs[idx] = XVL(V[off]);\n\
-             \x20     }} else {{ Ks[idx] = vec4<f32>(0.0); Vs[idx] = vec4<f32>(0.0); }}\n\
-             \x20   }}\n    workgroupBarrier();\n\
-             \x20   for (var c = 0u; c < {bc}u; c += 1u) {{\n\
+            "    for (var c = 0u; c < {bc}u; c += 1u) {{\n\
              \x20     let k_col = k0 + c; let ok = row_ok && (k_col < n_kv){causal_cond};\n\
              \x20     let kb = c * {sh_d}u + tp;\n\
              \x20     var s_acc = 0.0; var dp_acc = 0.0;"
@@ -144,41 +143,31 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
         }
         let _ = writeln!(s, "      }}\n    }}\n    workgroupBarrier();\n  }}");
     } else {
-        let _ = writeln!(
-            s,
-            "    for (var idx = tid; idx < {kv_len}u; idx += {threads}u) {{\n\
-             \x20     let c = idx / {sh_d}u; let d = idx - c * {sh_d}u; let gk = k0 + c;\n\
-             \x20     if (gk < n_kv && d < d4) {{ KVs[idx] = XVL(V[kv_base + gk * d4 + d]); }} else {{ KVs[idx] = vec4<f32>(0.0); }}\n\
-             \x20   }}\n    workgroupBarrier();\n\
-             \x20   for (var c = 0u; c < {bc}u; c += 1u) {{\n      var acc = 0.0; let kb = c * {sh_d}u + tp;"
+        emit_scalar_tile_load(
+            &mut s,
+            (kv_len, threads, sh_d),
+            ("k0", "n_kv", "gk"),
+            ("KVs[idx] = XVL(V[kv_base + gk * d4 + d]);", "KVs[idx] = vec4<f32>(0.0);", ""),
         );
-        for u in 0..regs {
-            let _ = writeln!(s, "      acc += dot(do_{u}, KVs[kb + {}u]);", u * TP);
-        }
+        emit_scalar_sh_dot(&mut s, bc, sh_d, regs, "do", "KVs");
         let _ = writeln!(
             s,
-            "      sh_dot[(r * {bc}u + c) * {TP}u + tp] = acc;\n    }}\n    workgroupBarrier();\n\
-             \x20   var dp_reg: array<f32, {bc}>;\n\
-             \x20   for (var c = 0u; c < {bc}u; c += 1u) {{\n\
-             \x20     let db = (r * {bc}u + c) * {TP}u;\n\
-             \x20     dp_reg[c] = (sh_dot[db] + sh_dot[db + 1u]) + (sh_dot[db + 2u] + sh_dot[db + 3u]);\n\
-             \x20   }}\n    workgroupBarrier();\n\
-             \x20   for (var idx = tid; idx < {kv_len}u; idx += {threads}u) {{\n\
-             \x20     let c = idx / {sh_d}u; let d = idx - c * {sh_d}u; let gk = k0 + c;\n\
-             \x20     if (gk < n_kv && d < d4) {{ KVs[idx] = XVL(K[kv_base + gk * d4 + d]); }} else {{ KVs[idx] = vec4<f32>(0.0); }}\n\
-             \x20   }}\n    workgroupBarrier();\n\
-             \x20   for (var c = 0u; c < {bc}u; c += 1u) {{\n      var acc = 0.0; let kb = c * {sh_d}u + tp;"
+            "    var dp_reg: array<f32, {bc}>;\n\
+             \x20   for (var c = 0u; c < {bc}u; c += 1u) {{ let db = (r * {bc}u + c) * {TP}u; dp_reg[c] = {SH_DOT4}; }}\n\
+             \x20   workgroupBarrier();"
         );
-        for u in 0..regs {
-            let _ = writeln!(s, "      acc += dot(q_{u}, KVs[kb + {}u]);", u * TP);
-        }
+        emit_scalar_tile_load(
+            &mut s,
+            (kv_len, threads, sh_d),
+            ("k0", "n_kv", "gk"),
+            ("KVs[idx] = XVL(K[kv_base + gk * d4 + d]);", "KVs[idx] = vec4<f32>(0.0);", ""),
+        );
+        emit_scalar_sh_dot(&mut s, bc, sh_d, regs, "q", "KVs");
         let _ = writeln!(
             s,
-            "      sh_dot[(r * {bc}u + c) * {TP}u + tp] = acc;\n    }}\n    workgroupBarrier();\n\
-             \x20   for (var c = 0u; c < {bc}u; c += 1u) {{\n\
+            "    for (var c = 0u; c < {bc}u; c += 1u) {{\n\
              \x20     let k_col = k0 + c; let ok = row_ok && (k_col < n_kv){causal_cond};\n\
-             \x20     let db = (r * {bc}u + c) * {TP}u;\n\
-             \x20     let s_v = ((sh_dot[db] + sh_dot[db + 1u]) + (sh_dot[db + 2u] + sh_dot[db + 3u])) * scale;\n\
+             \x20     let db = (r * {bc}u + c) * {TP}u; let s_v = ({SH_DOT4}) * scale;\n\
              \x20     let p = select(0.0, exp(s_v - l_i), ok);\n\
              \x20     let ds = select(0.0, p * (dp_reg[c] - d_i) * scale, ok); let kb = c * {sh_d}u + tp;\n\
              \x20     if (ok) {{"
@@ -203,37 +192,19 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
 }
 
 fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
-    let regs = clamp_regs(spec);
-    let sg = spec.is_subgroups();
-    let br = if sg { clamp_blk(spec, "BR") } else { 16 };
-    let bq = if sg && regs <= 4 { clamp_blk(spec, "BC") } else { 16 };
-    let threads = br * TP;
-    let sh_d = regs * TP;
-    let q_len = bq * sh_d;
-    let x_f16 = spec.is_f16() && spec.get_bool("X_F16");
-    let causal = spec.get_bool("CAUSAL");
-    let out_bnhd = spec.get_bool("OUT_BNHD");
-    let need_dk = spec.get_bool("NEED_DK");
-    let need_dv = spec.get_bool("NEED_DV");
-    let cache_qdo = sg && regs <= 4;
+    let (regs, sg, br, bq, threads, sh_d, q_len, x_f16, causal, out_bnhd) = scalar_bwd_setup(spec);
+    let (need_dk, need_dv, cache_qdo) = (spec.get_bool("NEED_DK"), spec.get_bool("NEED_DV"), sg && regs <= 4);
 
     let mut s = String::with_capacity(6144);
-    s.push_str(vec4_x_prelude(x_f16));
+    s.push_str(&vec4_x_prelude(x_f16));
     s.push_str(WGSL_FLASH_HELPERS);
-    let do_off = if out_bnhd { "((bi * n_q + gq) * heads + hi) * d4" } else { "(bh * n_q + gq) * d4" };
+    let do_off = bnhd_off(out_bnhd, "gq", "d4");
     let q0_start = if causal { "select(0u, k0 - past, k0 > past)" } else { "0u" };
     let causal_cond = if causal { " && (k_row <= past + q_col)" } else { "" };
+    s.push_str(&emit_binds(&bwd_reads("XV"), &[("DK", "XV"), ("DV", "XV")]));
     let _ = writeln!(
         s,
-        "@group(0) @binding(1) var<storage, read> Q: array<XV>;\n\
-         @group(0) @binding(2) var<storage, read> K: array<XV>;\n\
-         @group(0) @binding(3) var<storage, read> V: array<XV>;\n\
-         @group(0) @binding(4) var<storage, read> DO: array<XV>;\n\
-         @group(0) @binding(5) var<storage, read> LSE: array<f32>;\n\
-         @group(0) @binding(6) var<storage, read> D: array<f32>;\n\
-         @group(0) @binding(7) var<storage, read_write> DK: array<XV>;\n\
-         @group(0) @binding(8) var<storage, read_write> DV: array<XV>;\n\
-         var<workgroup> Qs: array<vec4<f32>, {q_len}>;\n\
+        "var<workgroup> Qs: array<vec4<f32>, {q_len}>;\n\
          var<workgroup> dOs: array<vec4<f32>, {q_len}>;\n\
          var<workgroup> Ls: array<f32, {bq}>;\n\
          var<workgroup> Ds: array<f32, {bq}>;"
@@ -242,16 +213,7 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
         let dot_len = br * bq * TP;
         let _ = writeln!(s, "var<workgroup> sh_dot: array<f32, {dot_len}>;");
     }
-    let _ = writeln!(
-        s,
-        "@compute @workgroup_size({threads})\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{\n\
-         \x20 let heads = pu(0u); let n_q = pu(1u); let n_kv = pu(2u); let d4 = pu(3u);\n\
-         \x20 let past = pu(4u); let scale = pf(5u);\n\
-         \x20 let k0 = wid.x * {br}u; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
-         \x20 let r = tid / {TP}u; let tp = tid - r * {TP}u; let k_row = k0 + r;\n\
-         \x20 let q_base = bh * n_q * d4; let kv_base = bh * n_kv * d4;"
-    );
+    emit_scalar_main_hdr(&mut s, threads, br, "k0", "k_row", "");
     for u in 0..regs {
         let _ = writeln!(
             s,
@@ -262,46 +224,40 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
             u * TP
         );
     }
-    let _ = writeln!(
-        s,
-        "  let q0_start = {q0_start};\n\
-         \x20 for (var q0 = q0_start; q0 < n_q; q0 += {bq}u) {{\n\
-         \x20   for (var idx = tid; idx < {q_len}u; idx += {threads}u) {{\n\
-         \x20     let c = idx / {sh_d}u; let d = idx - c * {sh_d}u; let gq = q0 + c;\n\
-         \x20     if (gq < n_q && d < d4) {{ Qs[idx] = XVL(Q[q_base + gq * d4 + d]); dOs[idx] = XVL(DO[{do_off} + d]); }}\n\
-         \x20     else {{ Qs[idx] = vec4<f32>(0.0); dOs[idx] = vec4<f32>(0.0); }}\n\
-         \x20   }}\n\
-         \x20   if (tid < {bq}u) {{\n\
-         \x20     let gq = q0 + tid;\n\
-         \x20     var lv = -1e38; var dv_s = 0.0;\n\
-         \x20     if (gq < n_q) {{ lv = LSE[bh * n_q + gq]; dv_s = D[bh * n_q + gq]; }}\n\
-         \x20     Ls[tid] = lv; Ds[tid] = dv_s;\n\
-         \x20   }}\n    workgroupBarrier();"
+    let _ = writeln!(s, "  let q0_start = {q0_start};\n  for (var q0 = q0_start; q0 < n_q; q0 += {bq}u) {{");
+    emit_scalar_tile_load(
+        &mut s,
+        (q_len, threads, sh_d),
+        ("q0", "n_q", "gq"),
+        (
+            &format!("Qs[idx] = XVL(Q[q_base + gq * d4 + d]); dOs[idx] = XVL(DO[{do_off} + d]);"),
+            "Qs[idx] = vec4<f32>(0.0); dOs[idx] = vec4<f32>(0.0);",
+            &emit_load_ls_ds(bq),
+        ),
     );
 
+    let ok_hdr = format!(
+        "let q_col = q0 + c; let l_q = Ls[c]; let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};"
+    );
     if sg {
+        let qv = |u: u32| if cache_qdo { format!("qv_{u}") } else { format!("Qs[qb + {}u]", u * TP) };
+        let dov = |u: u32| if cache_qdo { format!("dov_{u}") } else { format!("dOs[qb + {}u]", u * TP) };
         let _ = writeln!(
             s,
             "    for (var c = 0u; c < {bq}u; c += 1u) {{\n\
-             \x20     let q_col = q0 + c; let l_q = Ls[c];\n\
-             \x20     let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
-             \x20     let qb = c * {sh_d}u + tp;\n\
-             \x20     var s_acc = 0.0; var dp_acc = 0.0;"
+             \x20     {ok_hdr}\n\
+             \x20     let qb = c * {sh_d}u + tp; var s_acc = 0.0; var dp_acc = 0.0;"
         );
         for u in 0..regs {
             if cache_qdo {
-                let _ = writeln!(s, "      let qv_{u} = Qs[qb + {}u]; s_acc += dot(k_{u}, qv_{u});", u * TP);
+                let _ = writeln!(s, "      let qv_{u} = Qs[qb + {}u];", u * TP);
                 if need_dk || need_dv {
                     let _ = writeln!(s, "      let dov_{u} = dOs[qb + {}u];", u * TP);
                 }
-                if need_dk {
-                    let _ = writeln!(s, "      dp_acc += dot(v_{u}, dov_{u});");
-                }
-            } else {
-                let _ = writeln!(s, "      s_acc += dot(k_{u}, Qs[qb + {}u]);", u * TP);
-                if need_dk {
-                    let _ = writeln!(s, "      dp_acc += dot(v_{u}, dOs[qb + {}u]);", u * TP);
-                }
+            }
+            let _ = writeln!(s, "      s_acc += dot(k_{u}, {});", qv(u));
+            if need_dk {
+                let _ = writeln!(s, "      dp_acc += dot(v_{u}, {});", dov(u));
             }
         }
         let _ = writeln!(
@@ -312,11 +268,7 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
         if need_dv {
             let _ = writeln!(s, "      if (ok) {{");
             for u in 0..regs {
-                if cache_qdo {
-                    let _ = writeln!(s, "        dv_{u} += p * dov_{u};");
-                } else {
-                    let _ = writeln!(s, "        dv_{u} += p * dOs[qb + {}u];", u * TP);
-                }
+                let _ = writeln!(s, "        dv_{u} += p * {};", dov(u));
             }
             let _ = writeln!(s, "      }}");
         }
@@ -328,41 +280,25 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
                  \x20     if (ok) {{"
             );
             for u in 0..regs {
-                if cache_qdo {
-                    let _ = writeln!(s, "        dk_{u} += ds * qv_{u};");
-                } else {
-                    let _ = writeln!(s, "        dk_{u} += ds * Qs[qb + {}u];", u * TP);
-                }
+                let _ = writeln!(s, "        dk_{u} += ds * {};", qv(u));
             }
             let _ = writeln!(s, "      }}");
         }
         let _ = writeln!(s, "    }}\n    workgroupBarrier();\n  }}");
     } else {
+        emit_scalar_sh_dot(&mut s, bq, sh_d, regs, "k", "Qs");
         let _ = writeln!(
             s,
-            "    for (var c = 0u; c < {bq}u; c += 1u) {{\n      var acc = 0.0; let qb = c * {sh_d}u + tp;"
-        );
-        for u in 0..regs {
-            let _ = writeln!(s, "      acc += dot(k_{u}, Qs[qb + {}u]);", u * TP);
-        }
-        let _ = writeln!(
-            s,
-            "      sh_dot[(r * {bq}u + c) * {TP}u + tp] = acc;\n    }}\n    workgroupBarrier();\n\
-             \x20   var p_reg: array<f32, {bq}>;\n\
+            "    var p_reg: array<f32, {bq}>;\n\
              \x20   for (var c = 0u; c < {bq}u; c += 1u) {{\n\
-             \x20     let q_col = q0 + c; let l_q = Ls[c];\n\
-             \x20     let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
-             \x20     let db = (r * {bq}u + c) * {TP}u;\n\
-             \x20     let s_v = ((sh_dot[db] + sh_dot[db + 1u]) + (sh_dot[db + 2u] + sh_dot[db + 3u])) * scale;\n\
-             \x20     p_reg[c] = select(0.0, exp(s_v - l_q), ok);\n\
-             \x20   }}"
+             \x20     {ok_hdr} let db = (r * {bq}u + c) * {TP}u; let s_v = ({SH_DOT4}) * scale;\n\
+             \x20     p_reg[c] = select(0.0, exp(s_v - l_q), ok);\n    }}"
         );
         if need_dv {
             let _ = writeln!(
                 s,
                 "    for (var c = 0u; c < {bq}u; c += 1u) {{\n\
-                 \x20     let q_col = q0 + c; let l_q = Ls[c];\n\
-                 \x20     let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
+                 \x20     {ok_hdr}\n\
                  \x20     if (ok) {{ let p = p_reg[c]; let qb = c * {sh_d}u + tp;"
             );
             for u in 0..regs {
@@ -371,22 +307,12 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
             let _ = writeln!(s, "      }}\n    }}");
         }
         if need_dk {
+            let _ = writeln!(s, "    workgroupBarrier();");
+            emit_scalar_sh_dot(&mut s, bq, sh_d, regs, "v", "dOs");
             let _ = writeln!(
                 s,
-                "    workgroupBarrier();\n\
-                 \x20   for (var c = 0u; c < {bq}u; c += 1u) {{\n      var acc = 0.0; let qb = c * {sh_d}u + tp;"
-            );
-            for u in 0..regs {
-                let _ = writeln!(s, "      acc += dot(v_{u}, dOs[qb + {}u]);", u * TP);
-            }
-            let _ = writeln!(
-                s,
-                "      sh_dot[(r * {bq}u + c) * {TP}u + tp] = acc;\n    }}\n    workgroupBarrier();\n\
-                 \x20   for (var c = 0u; c < {bq}u; c += 1u) {{\n\
-                 \x20     let q_col = q0 + c; let l_q = Ls[c];\n\
-                 \x20     let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};\n\
-                 \x20     let db = (r * {bq}u + c) * {TP}u;\n\
-                 \x20     let dp = (sh_dot[db] + sh_dot[db + 1u]) + (sh_dot[db + 2u] + sh_dot[db + 3u]);\n\
+                "    for (var c = 0u; c < {bq}u; c += 1u) {{\n\
+                 \x20     {ok_hdr} let db = (r * {bq}u + c) * {TP}u; let dp = {SH_DOT4};\n\
                  \x20     let ds = select(0.0, p_reg[c] * (dp - Ds[c]) * scale, ok); let qb = c * {sh_d}u + tp;\n\
                  \x20     if (ok) {{"
             );
@@ -413,286 +339,186 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
     s
 }
 
-fn gen_bwd_dq_gen(spec: &Spec) -> String {
+fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
     let x_f16 = spec.is_f16() && spec.get_bool("X_F16");
-    let causal = spec.get_bool("CAUSAL");
-    let out_bnhd = spec.get_bool("OUT_BNHD");
-    let max_u = (GEN_MAX_HD / 64) as u32;
-    let do_off = if out_bnhd { "((bi * n_q + q_row) * heads + hi) * hd" } else { "(bh * n_q + q_row) * hd" };
-    let max_k = if causal { "min(n_kv, past + q_row + 1u)" } else { "n_kv" };
+    let (causal, out_bnhd, max_u) =
+        (spec.get_bool("CAUSAL"), spec.get_bool("OUT_BNHD"), (GEN_MAX_HD / 64) as u32);
+    let (need_dk, need_dv) = (spec.get_bool("NEED_DK"), spec.get_bool("NEED_DV"));
+    let do_off = bnhd_off(out_bnhd, if dkv { "q" } else { "q_row" }, "hd");
+    let (rws, row_var, load_u, dot_u, ok_var, l_var, d_var) = if dkv {
+        (
+            &[("DK", "XE"), ("DV", "XE")][..],
+            "k_row",
+            "dk_acc[u] = 0.0; dv_acc[u] = 0.0; if (d < hd) { k_reg[u] = XL(K[ko + d]); v_reg[u] = XL(V[ko + d]); } else { k_reg[u] = 0.0; v_reg[u] = 0.0; }",
+            "if (d < hd) { a += k_reg[u] * XL(Q[qo + d]); b += v_reg[u] * XL(DO[doo + d]); }",
+            "q_ok",
+            "l_q",
+            "d_q",
+        )
+    } else {
+        (
+            &[("DQ", "XE")][..],
+            "q_row",
+            "dq_acc[u] = 0.0; if (d < hd) { q_reg[u] = XL(Q[q_off + d]); do_reg[u] = XL(DO[do_off + d]); } else { q_reg[u] = 0.0; do_reg[u] = 0.0; }",
+            "if (d < hd) { a += q_reg[u] * XL(K[ko + d]); b += do_reg[u] * XL(V[ko + d]); }",
+            "row_ok",
+            "l_i",
+            "d_i",
+        )
+    };
+    let (setup, loop_hdr, upd_u, store_u) = if dkv {
+        let q_start = if causal { "select(0u, k_row - past, k_row > past)" } else { "0u" };
+        (
+            format!(
+                "  let q_base = bh * n_q * hd; let ko = (bh * n_kv + k_row) * hd;\n\
+                 \x20 var k_reg: array<f32, {max_u}>; var v_reg: array<f32, {max_u}>; var dk_acc: array<f32, {max_u}>; var dv_acc: array<f32, {max_u}>;"
+            ),
+            format!(
+                "  for (var q = {q_start}; q < n_q; q += 1u) {{\n\
+                 \x20   let l_q = LSE[bh * n_q + q]; let d_q = D[bh * n_q + q]; let qo = q_base + q * hd; let doo = {do_off}; var a = 0.0; var b = 0.0;"
+            ),
+            format!(
+                "if (d < hd) {{ {}{} }}",
+                if need_dk { "dk_acc[u] += ds * XL(Q[qo + d]); " } else { "" },
+                if need_dv { "dv_acc[u] += p * XL(DO[doo + d]);" } else { "" },
+            ),
+            format!(
+                "if (d < hd) {{ {}{} }}",
+                if need_dk { "DK[ko + d] = XOUT(dk_acc[u]); " } else { "" },
+                if need_dv { "DV[ko + d] = XOUT(dv_acc[u]);" } else { "" },
+            ),
+        )
+    } else {
+        let max_k = if causal { "min(n_kv, past + q_row + 1u)" } else { "n_kv" };
+        (
+            format!(
+                "  let q_off = (bh * n_q + q_row) * hd; let do_off = {do_off}; let kv_base = bh * n_kv * hd;\n\
+                 \x20 let l_i = LSE[bh * n_q + q_row]; let d_i = D[bh * n_q + q_row]; let row_ok = lse_valid(l_i);\n\
+                 \x20 var q_reg: array<f32, {max_u}>; var do_reg: array<f32, {max_u}>; var dq_acc: array<f32, {max_u}>;"
+            ),
+            format!(
+                "  let max_k = {max_k};\n  for (var k = 0u; k < max_k; k += 1u) {{\n    let ko = kv_base + k * hd; var a = 0.0; var b = 0.0;"
+            ),
+            "if (d < hd) { dq_acc[u] += ds * XL(K[ko + d]); }".into(),
+            "if (d < hd) { DQ[q_off + d] = XOUT(dq_acc[u]); }".into(),
+        )
+    };
     let mut s = String::with_capacity(2048);
-    s.push_str(&scalar_x_prelude(x_f16));
-    s.push_str(WGSL_FLASH_HELPERS);
+    emit_gen_main_hdr(
+        &mut s,
+        x_f16,
+        &bwd_reads("XE"),
+        rws,
+        "var<workgroup> sh_a: array<f32, 64>; var<workgroup> sh_b: array<f32, 64>;",
+        row_var,
+        &setup,
+    );
+    emit_gen_u_loop(&mut s, "  ", max_u, load_u);
+    let _ = writeln!(s, "{loop_hdr}");
+    emit_gen_u_loop(&mut s, "    ", max_u, dot_u);
+    emit_gen_reduce64(&mut s, true);
+    let ok_decl = if dkv { "    let q_ok = lse_valid(l_q);\n" } else { "" };
     let _ = writeln!(
         s,
-        "@group(0) @binding(1) var<storage, read> Q: array<XE>;\n\
-         @group(0) @binding(2) var<storage, read> K: array<XE>;\n\
-         @group(0) @binding(3) var<storage, read> V: array<XE>;\n\
-         @group(0) @binding(4) var<storage, read> DO: array<XE>;\n\
-         @group(0) @binding(5) var<storage, read> LSE: array<f32>;\n\
-         @group(0) @binding(6) var<storage, read> D: array<f32>;\n\
-         @group(0) @binding(7) var<storage, read_write> DQ: array<XE>;\n\
-         var<workgroup> sh_a: array<f32, 64>; var<workgroup> sh_b: array<f32, 64>;\n\
-         @compute @workgroup_size(64)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{\n\
-         \x20 let heads = pu(0u); let n_q = pu(1u); let n_kv = pu(2u); let hd = pu(3u);\n\
-         \x20 let past = pu(4u); let scale = pf(5u);\n\
-         \x20 let q_row = wid.x; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
-         \x20 let q_off = (bh * n_q + q_row) * hd; let do_off = {do_off}; let kv_base = bh * n_kv * hd;\n\
-         \x20 let l_i = LSE[bh * n_q + q_row]; let d_i = D[bh * n_q + q_row];\n\
-         \x20 let row_ok = lse_valid(l_i);\n\
-         \x20 var q_reg: array<f32, {max_u}>; var do_reg: array<f32, {max_u}>; var dq_acc: array<f32, {max_u}>;\n\
-         \x20 for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
-         \x20   let d = tid + u * 64u; dq_acc[u] = 0.0;\n\
-         \x20   if (d < hd) {{ q_reg[u] = XL(Q[q_off + d]); do_reg[u] = XL(DO[do_off + d]); }} else {{ q_reg[u] = 0.0; do_reg[u] = 0.0; }}\n\
-         \x20 }}\n\
-         \x20 let max_k = {max_k};\n\
-         \x20 for (var k = 0u; k < max_k; k += 1u) {{\n\
-         \x20   let ko = kv_base + k * hd; var a = 0.0; var b = 0.0;\n\
-         \x20   for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
-         \x20     let d = tid + u * 64u;\n\
-         \x20     if (d < hd) {{ a += q_reg[u] * XL(K[ko + d]); b += do_reg[u] * XL(V[ko + d]); }}\n\
-         \x20   }}\n\
-         \x20   sh_a[tid] = a; sh_b[tid] = b; workgroupBarrier();\n\
-         \x20   for (var st = 32u; st > 0u; st >>= 1u) {{\n\
-         \x20     if (tid < st) {{ sh_a[tid] += sh_a[tid + st]; sh_b[tid] += sh_b[tid + st]; }}\n\
-         \x20     workgroupBarrier();\n\
-         \x20   }}\n\
-         \x20   let p = select(0.0, exp(sh_a[0] * scale - l_i), row_ok);\n\
-         \x20   let ds = select(0.0, p * (sh_b[0] - d_i) * scale, row_ok);\n\
-         \x20   if (row_ok) {{\n\
-         \x20     for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
-         \x20       let d = tid + u * 64u; if (d < hd) {{ dq_acc[u] += ds * XL(K[ko + d]); }}\n\
-         \x20     }}\n\
-         \x20   }}\n    workgroupBarrier();\n  }}\n\
-         \x20 for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
-         \x20   let d = tid + u * 64u; if (d < hd) {{ DQ[q_off + d] = XOUT(dq_acc[u]); }}\n\
-         \x20 }}\n}}"
+        "{ok_decl}    let p = select(0.0, exp(sh_a[0] * scale - {l_var}), {ok_var});\n\
+         \x20   let ds = select(0.0, p * (sh_b[0] - {d_var}) * scale, {ok_var});\n    if ({ok_var}) {{"
     );
+    emit_gen_u_loop(&mut s, "      ", max_u, &upd_u);
+    let _ = writeln!(s, "    }}\n    workgroupBarrier();\n  }}");
+    emit_gen_u_loop(&mut s, "  ", max_u, &store_u);
+    s.push_str("}\n");
     s
 }
 
-fn gen_bwd_dkv_gen(spec: &Spec) -> String {
-    let x_f16 = spec.is_f16() && spec.get_bool("X_F16");
-    let causal = spec.get_bool("CAUSAL");
-    let out_bnhd = spec.get_bool("OUT_BNHD");
-    let need_dk = spec.get_bool("NEED_DK");
-    let need_dv = spec.get_bool("NEED_DV");
-    let max_u = (GEN_MAX_HD / 64) as u32;
-    let do_off = if out_bnhd { "((bi * n_q + q) * heads + hi) * hd" } else { "(bh * n_q + q) * hd" };
-    let q_start = if causal { "select(0u, k_row - past, k_row > past)" } else { "0u" };
-    let mut s = String::with_capacity(2048);
-    s.push_str(&scalar_x_prelude(x_f16));
-    s.push_str(WGSL_FLASH_HELPERS);
-    let _ = writeln!(
-        s,
-        "@group(0) @binding(1) var<storage, read> Q: array<XE>;\n\
-         @group(0) @binding(2) var<storage, read> K: array<XE>;\n\
-         @group(0) @binding(3) var<storage, read> V: array<XE>;\n\
-         @group(0) @binding(4) var<storage, read> DO: array<XE>;\n\
-         @group(0) @binding(5) var<storage, read> LSE: array<f32>;\n\
-         @group(0) @binding(6) var<storage, read> D: array<f32>;\n\
-         @group(0) @binding(7) var<storage, read_write> DK: array<XE>;\n\
-         @group(0) @binding(8) var<storage, read_write> DV: array<XE>;\n\
-         var<workgroup> sh_a: array<f32, 64>; var<workgroup> sh_b: array<f32, 64>;\n\
-         @compute @workgroup_size(64)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{\n\
-         \x20 let heads = pu(0u); let n_q = pu(1u); let n_kv = pu(2u); let hd = pu(3u);\n\
-         \x20 let past = pu(4u); let scale = pf(5u);\n\
-         \x20 let k_row = wid.x; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
-         \x20 let q_base = bh * n_q * hd; let ko = (bh * n_kv + k_row) * hd;\n\
-         \x20 var k_reg: array<f32, {max_u}>; var v_reg: array<f32, {max_u}>;\n\
-         \x20 var dk_acc: array<f32, {max_u}>; var dv_acc: array<f32, {max_u}>;\n\
-         \x20 for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
-         \x20   let d = tid + u * 64u; dk_acc[u] = 0.0; dv_acc[u] = 0.0;\n\
-         \x20   if (d < hd) {{ k_reg[u] = XL(K[ko + d]); v_reg[u] = XL(V[ko + d]); }} else {{ k_reg[u] = 0.0; v_reg[u] = 0.0; }}\n\
-         \x20 }}\n\
-         \x20 for (var q = {q_start}; q < n_q; q += 1u) {{\n\
-         \x20   let l_q = LSE[bh * n_q + q]; let d_q = D[bh * n_q + q];\n\
-         \x20   let qo = q_base + q * hd; let doo = {do_off};\n\
-         \x20   var a = 0.0; var b = 0.0;\n\
-         \x20   for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
-         \x20     let d = tid + u * 64u;\n\
-         \x20     if (d < hd) {{ a += k_reg[u] * XL(Q[qo + d]); b += v_reg[u] * XL(DO[doo + d]); }}\n\
-         \x20   }}\n\
-         \x20   sh_a[tid] = a; sh_b[tid] = b; workgroupBarrier();\n\
-         \x20   for (var st = 32u; st > 0u; st >>= 1u) {{\n\
-         \x20     if (tid < st) {{ sh_a[tid] += sh_a[tid + st]; sh_b[tid] += sh_b[tid + st]; }}\n\
-         \x20     workgroupBarrier();\n\
-         \x20   }}\n\
-         \x20   let q_ok = lse_valid(l_q);\n\
-         \x20   let p = select(0.0, exp(sh_a[0] * scale - l_q), q_ok);\n\
-         \x20   let ds = select(0.0, p * (sh_b[0] - d_q) * scale, q_ok);\n\
-         \x20   if (q_ok) {{\n\
-         \x20     for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
-         \x20       let d = tid + u * 64u;\n\
-         \x20       if (d < hd) {{"
-    );
-    if need_dk {
-        let _ = writeln!(s, "          dk_acc[u] += ds * XL(Q[qo + d]);");
-    }
-    if need_dv {
-        let _ = writeln!(s, "          dv_acc[u] += p * XL(DO[doo + d]);");
-    }
-    let _ = writeln!(
-        s,
-        "        }}\n      }}\n    }}\n    workgroupBarrier();\n  }}\n\
-         \x20 for (var u = 0u; u < {max_u}u; u += 1u) {{\n\
-         \x20   let d = tid + u * 64u; if (d < hd) {{"
-    );
-    if need_dk {
-        let _ = writeln!(s, "      DK[ko + d] = XOUT(dk_acc[u]);");
-    }
-    if need_dv {
-        let _ = writeln!(s, "      DV[ko + d] = XOUT(dv_acc[u]);");
-    }
-    let _ = writeln!(s, "    }}\n  }}\n}}");
-    s
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_bwd_dq_scalar(
     ctx: &GpuContext,
-    q: &wgpu::Buffer,
-    k: &wgpu::Buffer,
-    v: &wgpu::Buffer,
-    grad_o: &wgpu::Buffer,
-    lse: &wgpu::Buffer,
-    d_buf: &wgpu::Buffer,
+    bwd_in: BwdIn<'_>,
     dq: &wgpu::Buffer,
     cfg: FlashAttnConfig,
 ) -> Result<()> {
-    let sg = use_subgroups(ctx);
-    let regs = pick_regs(cfg.head_dim);
-    let br = if sg && cfg.n_q > 128 { 32u32 } else { 16u32 };
-    let bc = if sg && regs <= 4 { 32u32 } else { 16u32 };
-    let x_f16 = cfg.dtype == DType::F16;
-    let spec = Spec::new()
-        .u32("REGS", regs)
-        .u32("BR", br)
-        .u32("BC", bc)
-        .bool("X_F16", x_f16)
-        .bool("CAUSAL", cfg.causal)
-        .bool("OUT_BNHD", cfg.out_bnhd)
-        .f16(x_f16)
-        .subgroups(sg);
-    let kern = ctx.kernel(&FLASH_BWD_DQ_SCALAR, spec)?;
-    let p = Params::new()
-        .uz(cfg.heads)?
-        .uz(cfg.n_q)?
-        .uz(cfg.n_kv)?
-        .uz(cfg.head_dim / 4)?
-        .uz(cfg.past_len)?
-        .f(cfg.scale);
-    let grid =
-        check_grid_2d(ctx, cfg.n_q.div_ceil(br as usize), cfg.b * cfg.heads, FLASH_BWD_DQ_SCALAR.name)?;
-    ctx.dispatch(&kern, &[q, k, v, grad_o, lse, d_buf, dq], &p, grid)
+    let (sg, regs) = (use_subgroups(ctx), pick_regs(cfg.head_dim));
+    let (br, bc) = (if sg && cfg.n_q > 128 { 32u32 } else { 16 }, if sg && regs <= 4 { 32u32 } else { 16 });
+    let spec =
+        flash_base_spec(Spec::new().u32("REGS", regs).u32("BR", br).u32("BC", bc), cfg, true).subgroups(sg);
+    dispatch_flash_bwd(
+        ctx,
+        &FLASH_BWD_DQ_SCALAR,
+        spec,
+        bwd_in,
+        &[dq],
+        cfg,
+        Some(cfg.head_dim / 4),
+        cfg.n_q.div_ceil(br as usize),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_bwd_dkv_scalar(
     ctx: &GpuContext,
-    q: &wgpu::Buffer,
-    k: &wgpu::Buffer,
-    v: &wgpu::Buffer,
-    grad_o: &wgpu::Buffer,
-    lse: &wgpu::Buffer,
-    d_buf: &wgpu::Buffer,
+    bwd_in: BwdIn<'_>,
     dk: Option<&wgpu::Buffer>,
     dv: Option<&wgpu::Buffer>,
     cfg: FlashAttnConfig,
 ) -> Result<()> {
-    let sg = use_subgroups(ctx);
-    let regs = pick_regs(cfg.head_dim);
-    let br = if sg && cfg.n_kv > 128 { 32u32 } else { 16u32 };
+    let (sg, regs) = (use_subgroups(ctx), pick_regs(cfg.head_dim));
+    let br = if sg && cfg.n_kv > 128 { 32u32 } else { 16 };
     let bq = if sg && regs <= 4 && dkv_shared_bytes(regs * TP, 32, true) <= ctx.caps().max_workgroup_storage {
         32u32
     } else {
-        16u32
+        16
     };
-    let x_f16 = cfg.dtype == DType::F16;
-    let spec = Spec::new()
-        .u32("REGS", regs)
-        .u32("BR", br)
-        .u32("BC", bq)
-        .bool("X_F16", x_f16)
-        .bool("CAUSAL", cfg.causal)
-        .bool("OUT_BNHD", cfg.out_bnhd)
+    let spec = flash_base_spec(Spec::new().u32("REGS", regs).u32("BR", br).u32("BC", bq), cfg, true)
         .bool("NEED_DK", dk.is_some())
         .bool("NEED_DV", dv.is_some())
-        .f16(x_f16)
         .subgroups(sg);
-    let kern = ctx.kernel(&FLASH_BWD_DKV_SCALAR, spec)?;
-    let p = Params::new()
-        .uz(cfg.heads)?
-        .uz(cfg.n_q)?
-        .uz(cfg.n_kv)?
-        .uz(cfg.head_dim / 4)?
-        .uz(cfg.past_len)?
-        .f(cfg.scale);
-    let grid =
-        check_grid_2d(ctx, cfg.n_kv.div_ceil(br as usize), cfg.b * cfg.heads, FLASH_BWD_DKV_SCALAR.name)?;
-    let dummy = ctx.dummy();
-    ctx.dispatch(&kern, &[q, k, v, grad_o, lse, d_buf, dk.unwrap_or(dummy), dv.unwrap_or(dummy)], &p, grid)
+    let d = ctx.dummy();
+    dispatch_flash_bwd(
+        ctx,
+        &FLASH_BWD_DKV_SCALAR,
+        spec,
+        bwd_in,
+        &[dk.unwrap_or(d), dv.unwrap_or(d)],
+        cfg,
+        Some(cfg.head_dim / 4),
+        cfg.n_kv.div_ceil(br as usize),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_bwd_dq_gen(
     ctx: &GpuContext,
-    q: &wgpu::Buffer,
-    k: &wgpu::Buffer,
-    v: &wgpu::Buffer,
-    grad_o: &wgpu::Buffer,
-    lse: &wgpu::Buffer,
-    d_buf: &wgpu::Buffer,
+    bwd_in: BwdIn<'_>,
     dq: &wgpu::Buffer,
     cfg: FlashAttnConfig,
 ) -> Result<()> {
-    let x_f16 = cfg.dtype == DType::F16;
-    let spec =
-        Spec::new().bool("X_F16", x_f16).bool("CAUSAL", cfg.causal).bool("OUT_BNHD", cfg.out_bnhd).f16(x_f16);
-    let kern = ctx.kernel(&FLASH_BWD_DQ_GEN, spec)?;
-    let p = Params::new()
-        .uz(cfg.heads)?
-        .uz(cfg.n_q)?
-        .uz(cfg.n_kv)?
-        .uz(cfg.head_dim)?
-        .uz(cfg.past_len)?
-        .f(cfg.scale);
-    let grid = check_grid_2d(ctx, cfg.n_q, cfg.b * cfg.heads, FLASH_BWD_DQ_GEN.name)?;
-    ctx.dispatch(&kern, &[q, k, v, grad_o, lse, d_buf, dq], &p, grid)
+    dispatch_flash_bwd(
+        ctx,
+        &FLASH_BWD_DQ_GEN,
+        flash_base_spec(Spec::new(), cfg, true),
+        bwd_in,
+        &[dq],
+        cfg,
+        Some(cfg.head_dim),
+        cfg.n_q,
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_bwd_dkv_gen(
     ctx: &GpuContext,
-    q: &wgpu::Buffer,
-    k: &wgpu::Buffer,
-    v: &wgpu::Buffer,
-    grad_o: &wgpu::Buffer,
-    lse: &wgpu::Buffer,
-    d_buf: &wgpu::Buffer,
+    bwd_in: BwdIn<'_>,
     dk: Option<&wgpu::Buffer>,
     dv: Option<&wgpu::Buffer>,
     cfg: FlashAttnConfig,
 ) -> Result<()> {
-    let x_f16 = cfg.dtype == DType::F16;
-    let spec = Spec::new()
-        .bool("X_F16", x_f16)
-        .bool("CAUSAL", cfg.causal)
-        .bool("OUT_BNHD", cfg.out_bnhd)
-        .bool("NEED_DK", dk.is_some())
-        .bool("NEED_DV", dv.is_some())
-        .f16(x_f16);
-    let kern = ctx.kernel(&FLASH_BWD_DKV_GEN, spec)?;
-    let p = Params::new()
-        .uz(cfg.heads)?
-        .uz(cfg.n_q)?
-        .uz(cfg.n_kv)?
-        .uz(cfg.head_dim)?
-        .uz(cfg.past_len)?
-        .f(cfg.scale);
-    let grid = check_grid_2d(ctx, cfg.n_kv, cfg.b * cfg.heads, FLASH_BWD_DKV_GEN.name)?;
-    let dummy = ctx.dummy();
-    ctx.dispatch(&kern, &[q, k, v, grad_o, lse, d_buf, dk.unwrap_or(dummy), dv.unwrap_or(dummy)], &p, grid)
+    let spec =
+        flash_base_spec(Spec::new(), cfg, true).bool("NEED_DK", dk.is_some()).bool("NEED_DV", dv.is_some());
+    let d = ctx.dummy();
+    dispatch_flash_bwd(
+        ctx,
+        &FLASH_BWD_DKV_GEN,
+        spec,
+        bwd_in,
+        &[dk.unwrap_or(d), dv.unwrap_or(d)],
+        cfg,
+        Some(cfg.head_dim),
+        cfg.n_kv,
+    )
 }

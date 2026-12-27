@@ -12,8 +12,8 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::{
-    WGSL_CHAN_MERGE, WGSL_LANE_SUM, WGSL_MAIN_1D, check_buf, emit_binds, prod, strided, use_subgroups,
-    vec_prelude, wg_chan_reduce, wg256_entry, wg256_reduce_sum_fn,
+    WGSL_CHAN_MERGE, WGSL_LANE_SUM, check_buf, emit_binds, prod, strided, use_subgroups, vec_prelude,
+    wg_chan_reduce, wg256_entry, wg256_reduce_sum_fn, wgsl_1d, wgsl_sh_decls,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -33,11 +33,10 @@ const FN_NONFINITE: &str =
     "fn is_nonfinite1(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) >= 0x7f800000u; }\n";
 
 fn gen_row_chan(sg: bool) -> String {
-    let sh_n = if sg { 8 } else { 256 };
     format!(
-        "var<workgroup> wn: array<f32, {sh_n}>; var<workgroup> wm: array<f32, {sh_n}>; var<workgroup> wq: array<f32, {sh_n}>;\n\
-         fn reduce_chan(lid: u32, sgid: u32, lane: u32, t: vec3<f32>) -> vec3<f32> {{\n\
+        "{}fn reduce_chan(lid: u32, sgid: u32, lane: u32, t: vec3<f32>) -> vec3<f32> {{\n\
          {}  return vec3<f32>(0.0);\n}}\n",
+        wgsl_sh_decls(&["wn", "wm", "wq"], "f32", if sg { 8 } else { 256 }),
         wg_chan_reduce(256, sg, "t", "return acc;"),
     )
 }
@@ -125,19 +124,23 @@ fn gen_var_rows(spec: &Spec) -> String {
 
 fn gen_var_cols(spec: &Spec) -> String {
     let vec = spec.get_bool("VEC4");
-    let hdr = format!("{}{}", vec_prelude(vec), emit_binds(&[("X", "E")], &[("Y", "E")]));
     if spec.get_bool("SMALL") {
         let cap = if vec { VAR_COL_SMALL_VEC4 } else { VAR_COL_SMALL_SCALAR };
-        format!(
-            "{hdr}{WGSL_MAIN_1D}  let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) {{ return; }}\n\
-             \x20 let r = pu(1u); let inner = pu(2u); let base = (t / inner) * r * inner + (t % inner); var vals: array<E, {cap}>; var sum = vec4<f32>(0.0);\n\
-             \x20 for (var i = 0u; i < r; i += 1u) {{ let v = X[base + i * inner]; vals[i] = v; sum += V4(v); }}\n\
-             \x20 let mean = sum * pf(3u); var sq = vec4<f32>(0.0); for (var i = 0u; i < r; i += 1u) {{ let d = V4(vals[i]) - mean; sq += d * d; }}\n\
-             \x20 Y[t] = OUT(sq * pf(4u));\n}}\n"
+        wgsl_1d(
+            &[("X", "E")],
+            &[("Y", "E")],
+            vec_prelude(vec),
+            "pu(0u)",
+            &format!(
+                "  let r = pu(1u); let inner = pu(2u); let base = (i / inner) * r * inner + (i % inner); var vals: array<E, {cap}>; var sum = vec4<f32>(0.0);\n\
+                 \x20 for (var k = 0u; k < r; k += 1u) {{ let v = X[base + k * inner]; vals[k] = v; sum += V4(v); }}\n\
+                 \x20 let mean = sum * pf(3u); var sq = vec4<f32>(0.0); for (var k = 0u; k < r; k += 1u) {{ let d = V4(vals[k]) - mean; sq += d * d; }}\n\
+                 \x20 Y[i] = OUT(sq * pf(4u));\n"
+            ),
         )
     } else {
         format!(
-            "{hdr}var<workgroup> sh: array<E, 256>;\n\
+            "{}{}var<workgroup> sh: array<E, 256>;\n\
              @compute @workgroup_size(64, 4) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
              \x20 let g = wid.y * nwg.x + wid.x; let outer = pu(0u); let r = pu(1u); let inner = pu(2u); let chunks = pu(3u);\n\
              \x20 let o = g / chunks; let col = (g % chunks) * 64u + lid.x; let valid = o < outer && col < inner; var acc = vec4<f32>(0.0);\n\
@@ -146,7 +149,9 @@ fn gen_var_cols(spec: &Spec) -> String {
              \x20 let mean = ((V4(sh[lid.x]) + V4(sh[64u + lid.x])) + (V4(sh[128u + lid.x]) + V4(sh[192u + lid.x]))) * pf(4u); workgroupBarrier();\n\
              \x20 var sq = vec4<f32>(0.0); if (valid) {{ let base = o * r * inner + col; for (var i = lid.y; i < r; i += 4u) {{ let d = V4(X[base + i * inner]) - mean; sq += d * d; }} }}\n\
              \x20 sh[slot] = OUT(sq); workgroupBarrier();\n\
-             \x20 if (lid.y == 0u && valid) {{ Y[o * inner + col] = OUT(((V4(sh[lid.x]) + V4(sh[64u + lid.x])) + (V4(sh[128u + lid.x]) + V4(sh[192u + lid.x]))) * pf(5u)); }}\n}}\n"
+             \x20 if (lid.y == 0u && valid) {{ Y[o * inner + col] = OUT(((V4(sh[lid.x]) + V4(sh[64u + lid.x])) + (V4(sh[128u + lid.x]) + V4(sh[192u + lid.x]))) * pf(5u)); }}\n}}\n",
+            vec_prelude(vec),
+            emit_binds(&[("X", "E")], &[("Y", "E")]),
         )
     }
 }

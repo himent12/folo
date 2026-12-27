@@ -7,7 +7,7 @@ mod shader;
 
 use std::ops::Range;
 
-use super::check_buf;
+use super::{check_buf, push_f};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -308,8 +308,10 @@ fn run_dw_group(
     s: &MuonSettings,
     bindings: usize,
 ) -> Result<()> {
-    let has_per_lr = items.iter().any(|it| it.lr.is_some_and(|lr| lr.to_bits() != s.lr.to_bits()));
-    let has_norm = s.normuon_beta2.is_some();
+    let (has_per_lr, has_norm) = (
+        items.iter().any(|it| it.lr.is_some_and(|lr| lr.to_bits() != s.lr.to_bits())),
+        s.normuon_beta2.is_some(),
+    );
     let use_ext = has_norm || s.cautious;
     let mut table: Vec<u32> = Vec::with_capacity(items.len() * 4);
     for it in items {
@@ -320,15 +322,15 @@ fn run_dw_group(
     }
     let tbuf = ctx.upload(bytemuck::cast_slice(&table))?;
     if !use_ext {
-        let j_dw = MANY.min((bindings - 1) / 3).max(1);
+        let tail = [s.eps.to_bits(), (-s.lr).to_bits()];
         return dispatch_many_chunks(
             ctx,
             (
                 "muon_dw_lmo",
-                j_dw,
+                MANY.min((bindings - 1) / 3).max(1),
                 Some(s.nesterov),
                 has_per_lr,
-                &[s.eps.to_bits(), (-s.lr).to_bits()],
+                &tail,
                 "muon: dw too large",
             ),
             items,
@@ -340,25 +342,21 @@ fn run_dw_group(
             },
         );
     }
-    let (name, per_item_b) = if has_norm { ("muon_dw_lmo_norm", 4) } else { ("muon_dw_lmo_caut", 3) };
-    let j_dw = MANY.min((bindings - 1) / per_item_b).max(1);
+    let (name, per_mat) = if has_norm { ("muon_dw_lmo_norm", 4) } else { ("muon_dw_lmo_caut", 3) };
+    let j_max = MANY.min((bindings - 1) / per_mat).max(1);
     let beta2 = s.normuon_beta2.unwrap_or(0.0);
-    for (ci, chunk) in items.chunks(j_dw).enumerate() {
-        let mut sp = Spec::new().u32("J", chunk.len() as u32).bool("NESTEROV", s.nesterov);
-        if has_norm {
-            sp = sp.bool("CAUTIOUS", s.cautious);
-        }
-        let k = ctx.kernel(shader::many_def(name, chunk.len()), sp)?;
-        let p = Params::new()
-            .uz(ci * j_dw)?
-            .f(s.momentum)
-            .f(1.0 - s.momentum)
-            .f(s.eps)
-            .f(beta2)
-            .f(1.0 - beta2)
-            .f(s.normuon_eps)
-            .f(f32::NAN);
-        let mut bufs = Vec::with_capacity(chunk.len() * per_item_b + 1);
+    let mut bufs = Vec::with_capacity(items.len().min(j_max) * per_mat + 1);
+    for (ci, chunk) in items.chunks(j_max).enumerate() {
+        let sp = Spec::new().u32("J", chunk.len() as u32).bool("NESTEROV", s.nesterov);
+        let k = ctx.kernel(
+            shader::many_def(name, chunk.len()),
+            if has_norm { sp.bool("CAUTIOUS", s.cautious) } else { sp },
+        )?;
+        let p = push_f(
+            Params::new().uz(ci * j_max)?,
+            &[s.momentum, 1.0 - s.momentum, s.eps, beta2, 1.0 - beta2, s.normuon_eps, f32::NAN],
+        );
+        bufs.clear();
         for it in chunk {
             bufs.extend([it.p, it.g, it.m]);
             if has_norm {
@@ -579,9 +577,11 @@ fn run_group(ctx: &GpuContext, items: &[&MuonMatrix<'_>], s: &MuonSettings, bind
             std::mem::swap(&mut cur, &mut next);
         }
     }
-    if let Some(beta2) = s.normuon_beta2 {
-        let rsq = ctx.alloc(DType::F32.bytes(total_rows as usize))?;
-        let rscale = ctx.alloc(DType::F32.bytes(total_rows as usize))?;
+    let rscale_buf = if let Some(beta2) = s.normuon_beta2 {
+        let (rsq, rscale) = (
+            ctx.alloc(DType::F32.bytes(total_rows as usize))?,
+            ctx.alloc(DType::F32.bytes(total_rows as usize))?,
+        );
         let k_rowsq = ctx.kernel(&post::NORMUON_ROWSQ, Spec::new())?;
         ctx.dispatch(
             &k_rowsq,
@@ -589,68 +589,57 @@ fn run_group(ctx: &GpuContext, items: &[&MuonMatrix<'_>], s: &MuonSettings, bind
             &Params::new().uz(count)?.u(total_rwg as u32),
             ctx.grid_1d(total_rwg * 256, 256)?,
         )?;
-        let j_nm = MANY.min(bindings - 3);
-        for (ci, chunk) in items.chunks(j_nm).enumerate() {
-            let k_upd = ctx.kernel(
+        let j_upd = MANY.min(bindings - 3);
+        let mut bufs = Vec::with_capacity(j_upd + 3);
+        for (ci, chunk) in items.chunks(j_upd).enumerate() {
+            let k = ctx.kernel(
                 shader::many_def("muon_normuon_update", chunk.len()),
                 Spec::new().u32("J", chunk.len() as u32),
             )?;
-            let p = Params::new().uz(ci * j_nm)?.uz(count)?.f(beta2).f(1.0 - beta2).f(s.normuon_eps);
-            let mut bufs = Vec::with_capacity(chunk.len() + 3);
-            bufs.extend(chunk.iter().map(|it| it.v.expect("validated")));
-            bufs.extend([rsq.raw(), rscale.raw(), tbuf.raw()]);
-            ctx.dispatch(&k_upd, &bufs, &p, [chunk.len() as u32, 1, 1])?;
+            let p = push_f(Params::new().uz(ci * j_upd)?.uz(count)?, &[beta2, 1.0 - beta2, s.normuon_eps]);
+            bufs.clear();
+            bufs.extend(chunk.iter().map(|it| it.v.expect("validated")).chain([
+                rsq.raw(),
+                rscale.raw(),
+                tbuf.raw(),
+            ]));
+            ctx.dispatch(&k, &bufs, &p, [chunk.len() as u32, 1, 1])?;
         }
-        if let Some(ab) = active_buf.as_ref() {
-            let j_cc = MANY.min(bindings - 4);
-            dispatch_many_chunks(
-                ctx,
-                ("muon_cautious_count_norm", j_cc, None, false, &[], "muon: matrices too large"),
-                items,
-                |off| Ok(Params::new().uz(off)?.uz(count)?.f(f32::NAN)),
-                |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
-                |chunk, bufs| {
-                    bufs.extend(chunk.iter().map(|it| it.g).chain([cur, ab.raw(), rscale.raw(), tbuf.raw()]));
-                },
-            )?;
-            let j_ac = MANY.min(bindings - 3);
-            return dispatch_many_chunks(
-                ctx,
-                ("muon_apply_cautious", j_ac, None, false, &[], "muon: matrices too large"),
-                items,
-                |off| Params::new().uz(off)?.uz(count),
-                |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
-                |chunk, bufs| bufs.extend(chunk.iter().map(|it| it.p).chain([cur, ab.raw(), tbuf.raw()])),
-            );
-        }
-        let j_an = MANY.min(bindings - 3);
-        return dispatch_many_chunks(
-            ctx,
-            ("muon_apply_norm", j_an, None, false, &[], "muon: matrices too large"),
-            items,
-            |off| Params::new().uz(off)?.uz(count),
-            |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
-            |chunk, bufs| bufs.extend(chunk.iter().map(|it| it.p).chain([cur, rscale.raw(), tbuf.raw()])),
-        );
-    }
+        Some(rscale)
+    } else {
+        None
+    };
+    let elem_dims = |it: &MuonMatrix<'_>| ((it.rows * it.cols) as u64, it.rows * it.cols);
     if let Some(ab) = active_buf.as_ref() {
-        let j_cc = MANY.min(bindings - 3);
+        let (cc_name, extra_b) =
+            if rscale_buf.is_some() { ("muon_cautious_count_norm", 4) } else { ("muon_cautious_count", 3) };
         dispatch_many_chunks(
             ctx,
-            ("muon_cautious_count", j_cc, None, false, &[], "muon: matrices too large"),
+            (cc_name, MANY.min(bindings - extra_b), None, false, &[], "muon: matrices too large"),
             items,
             |off| Ok(Params::new().uz(off)?.uz(count)?.f(f32::NAN)),
-            |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
-            |chunk, bufs| bufs.extend(chunk.iter().map(|it| it.g).chain([cur, ab.raw(), tbuf.raw()])),
+            elem_dims,
+            |chunk, bufs| {
+                bufs.extend(chunk.iter().map(|it| it.g).chain([cur, ab.raw()]));
+                if let Some(rs) = rscale_buf.as_ref() {
+                    bufs.push(rs.raw());
+                }
+                bufs.push(tbuf.raw());
+            },
         )?;
-        let j_ac = MANY.min(bindings - 3);
+    }
+    if let Some((name, extra)) = active_buf
+        .as_ref()
+        .map(|ab| ("muon_apply_cautious", ab.raw()))
+        .or_else(|| rscale_buf.as_ref().map(|rs| ("muon_apply_norm", rs.raw())))
+    {
         return dispatch_many_chunks(
             ctx,
-            ("muon_apply_cautious", j_ac, None, false, &[], "muon: matrices too large"),
+            (name, MANY.min(bindings - 3), None, false, &[], "muon: matrices too large"),
             items,
             |off| Params::new().uz(off)?.uz(count),
-            |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
-            |chunk, bufs| bufs.extend(chunk.iter().map(|it| it.p).chain([cur, ab.raw(), tbuf.raw()])),
+            elem_dims,
+            |chunk, bufs| bufs.extend(chunk.iter().map(|it| it.p).chain([cur, extra, tbuf.raw()])),
         );
     }
     dispatch_many_chunks(
@@ -658,7 +647,7 @@ fn run_group(ctx: &GpuContext, items: &[&MuonMatrix<'_>], s: &MuonSettings, bind
         ("muon_apply", j_apply, None, has_per_lr, &[0], "muon: matrices too large"),
         items,
         |off| Params::new().uz(off)?.f(-s.lr).uz(count),
-        |it| ((it.rows * it.cols) as u64, it.rows * it.cols),
+        elem_dims,
         |chunk, bufs| bufs.extend(chunk.iter().map(|it| it.p).chain([cur, tbuf.raw()])),
     )
 }

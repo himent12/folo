@@ -2,10 +2,10 @@
 
 use std::fmt::Write as _;
 
-use crate::kernels::layer_norm::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG};
+use crate::kernels::layer_norm::{LANE_HELPERS, row_norm_common};
 use crate::kernels::{
-    WGSL_LANE_SUM, emit_binds, scalar_io, vec_prelude_for, wg256_entry, wg256_reduce_sum_fn,
-    wg256_reduce_sums,
+    WGSL_LANE_SUM, emit_binds, scalar_io, vec_prelude_for, wg256_entry, wg256_reduce_sums, wgsl_1d,
+    wgsl_sh_decls,
 };
 use crate::pipeline::Spec;
 
@@ -47,24 +47,28 @@ pub(super) fn gn_dx_reads(
 
 /// WGSL activation forward (`gn_act_fwd`) and backward (`gn_act_bwd`) matching `kernels::ew` semantics.
 pub(super) fn act_prelude(act: u32, need_bwd: bool) -> &'static str {
+    macro_rules! tanh_pre {
+        () => {
+            "fn gn_isnan4(x: vec4<f32>) -> vec4<bool> { return (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u); }\n\
+             fn gn_tanh4(x: vec4<f32>) -> vec4<f32> { return select(select(tanh(clamp(x, vec4<f32>(-9.0), vec4<f32>(9.0))), sign(x), abs(x) >= vec4<f32>(9.0)), x, gn_isnan4(x)); }\n"
+        };
+    }
     match (act, need_bwd) {
         (0, false) => "fn gn_act_fwd(x: vec4<f32>) -> vec4<f32> { return x; }\n",
         (0, true) => "fn gn_act_bwd(g: vec4<f32>, x: vec4<f32>) -> vec4<f32> { return g; }\n",
-        (1, false) => {
-            "fn gn_isnan4(x: vec4<f32>) -> vec4<bool> { return (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u); }\n\
-             fn gn_tanh4(x: vec4<f32>) -> vec4<f32> { return select(select(tanh(clamp(x, vec4<f32>(-9.0), vec4<f32>(9.0))), sign(x), abs(x) >= vec4<f32>(9.0)), x, gn_isnan4(x)); }\n\
-             fn gn_act_fwd(x: vec4<f32>) -> vec4<f32> {\n\
+        (1, false) => concat!(
+            tanh_pre!(),
+            "fn gn_act_fwd(x: vec4<f32>) -> vec4<f32> {\n\
                  let xc = clamp(x, vec4<f32>(-10.0), vec4<f32>(10.0));\n\
                  let u = 0.7978845608028654 * (xc + 0.044715 * xc * xc * xc);\n\
                  let raw = 0.5 * xc * (vec4<f32>(1.0) + gn_tanh4(u));\n\
                  let sat = select(vec4<f32>(0.0), x, x >= vec4<f32>(0.0));\n\
                  return select(select(raw, sat, abs(x) >= vec4<f32>(10.0)), x, gn_isnan4(x));\n\
              }\n"
-        }
-        (1, true) => {
-            "fn gn_isnan4(x: vec4<f32>) -> vec4<bool> { return (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u); }\n\
-             fn gn_tanh4(x: vec4<f32>) -> vec4<f32> { return select(select(tanh(clamp(x, vec4<f32>(-9.0), vec4<f32>(9.0))), sign(x), abs(x) >= vec4<f32>(9.0)), x, gn_isnan4(x)); }\n\
-             fn gn_act_bwd(g: vec4<f32>, x: vec4<f32>) -> vec4<f32> {\n\
+        ),
+        (1, true) => concat!(
+            tanh_pre!(),
+            "fn gn_act_bwd(g: vec4<f32>, x: vec4<f32>) -> vec4<f32> {\n\
                  let xc = clamp(x, vec4<f32>(-10.0), vec4<f32>(10.0)); let x2 = xc * xc;\n\
                  let u = 0.7978845608028654 * (xc + 0.044715 * x2 * xc);\n\
                  let t = gn_tanh4(u); let e = exp(max(-2.0 * abs(u), vec4<f32>(-104.0)));\n\
@@ -74,7 +78,7 @@ pub(super) fn act_prelude(act: u32, need_bwd: bool) -> &'static str {
                  let sat = select(vec4<f32>(0.0), vec4<f32>(1.0), x >= vec4<f32>(0.0));\n\
                  return g * select(select(raw, sat, abs(x) >= vec4<f32>(10.0)), x, gn_isnan4(x));\n\
              }\n"
-        }
+        ),
         (_, false) => {
             "// Compute `(x * e) * r` for x < 0 to match `adagn_act` bit-for-bit and avoid the observed NVIDIA Vulkan Tier-2 reassociation.\n\
              fn gn_act_fwd(x: vec4<f32>) -> vec4<f32> { let e = exp(-abs(x)); let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e); return select(x * e, x, x >= vec4<f32>(0.0)) * r; }\n"
@@ -86,128 +90,100 @@ pub(super) fn act_prelude(act: u32, need_bwd: bool) -> &'static str {
     }
 }
 
+fn emit_gn_chan_dispatch(single: &str, quad: &str) -> String {
+    format!(
+        "    if (!VEC || HW_VEC4) {{ let c = g_base_c + unit / hw_or_hwu;\n{single}    }}\n\
+         \x20   let e0 = unit * 4u; let cg0 = e0 / hw_or_hwu; let s0 = e0 - cg0 * hw_or_hwu;\n\
+         \x20   if (s0 + 3u < hw_or_hwu) {{ let c = g_base_c + cg0;\n{single}    }}\n\
+         \x20   let c0 = g_base_c + cg0; let c1 = g_base_c + (e0 + 1u) / hw_or_hwu;\n\
+         \x20   let c2 = g_base_c + (e0 + 2u) / hw_or_hwu; let c3 = g_base_c + (e0 + 3u) / hw_or_hwu;\n{quad}"
+    )
+}
+
+fn gn_load_v(single: bool, expr_for: impl Fn(&str) -> String) -> String {
+    if single {
+        format!("vec4<f32>({})", expr_for("c"))
+    } else {
+        format!("vec4<f32>({}, {}, {}, {})", expr_for("c0"), expr_for("c1"), expr_for("c2"), expr_for("c3"))
+    }
+}
+
 pub(super) fn gen_apply_affine(has_film: bool) -> String {
     let skip = if has_film { "!HAS_W && !HAS_B && !HAS_FS && !HAS_FB" } else { "!HAS_W && !HAS_B" };
-    let single_film = if has_film {
-        "        if (HAS_FS) { v *= 1.0 + PFSS(FS[fs_base + c]); }\n        if (HAS_FB) { v += vec4<f32>(PFBS(FB[fb_base + c])); }\n"
-    } else {
-        ""
-    };
-    let quad_film = if has_film {
-        "        if (HAS_FS) { v *= vec4<f32>(1.0 + PFSS(FS[fs_base + c0]), 1.0 + PFSS(FS[fs_base + c1]), 1.0 + PFSS(FS[fs_base + c2]), 1.0 + PFSS(FS[fs_base + c3])); }\n\
-         \x20       if (HAS_FB) { v += vec4<f32>(PFBS(FB[fb_base + c0]), PFBS(FB[fb_base + c1]), PFBS(FB[fb_base + c2]), PFBS(FB[fb_base + c3])); }\n"
-    } else {
-        ""
+    let body_for = |single: bool| {
+        let mut b = format!(
+            "    if (HAS_W) {{ v *= {}; }} if (HAS_B) {{ v += {}; }}\n",
+            gn_load_v(single, |c| format!("PWS(W[{c}])")),
+            gn_load_v(single, |c| format!("PBS(B[{c}])")),
+        );
+        if has_film {
+            let _ = writeln!(
+                b,
+                "    if (HAS_FS) {{ v *= {}; }} if (HAS_FB) {{ v += {}; }}",
+                gn_load_v(single, |c| format!("1.0 + PFSS(FS[fs_base + {c}])")),
+                gn_load_v(single, |c| format!("PFBS(FB[fb_base + {c}])")),
+            );
+        }
+        b.push_str("    return OUT(gn_act_fwd(v));\n");
+        b
     };
     format!(
         "fn apply_affine(xh: vec4<f32>, g_base_c: u32, fs_base: u32, fb_base: u32, unit: u32, hw_or_hwu: u32) -> E {{\n\
-             var v = xh;\n\
-             if ({skip}) {{ return OUT(gn_act_fwd(v)); }}\n\
-             if (!VEC || HW_VEC4) {{\n\
-                 let c = g_base_c + unit / hw_or_hwu;\n\
-                 if (HAS_W) {{ v *= PWS(W[c]); }}\n\
-                 if (HAS_B) {{ v += vec4<f32>(PBS(B[c])); }}\n\
-                 {single_film}\
-                 return OUT(gn_act_fwd(v));\n\
-             }}\n\
-             let e0 = unit * 4u; let cg0 = e0 / hw_or_hwu; let s0 = e0 - cg0 * hw_or_hwu;\n\
-             if (s0 + 3u < hw_or_hwu) {{\n\
-                 let c = g_base_c + cg0;\n\
-                 if (HAS_W) {{ v *= PWS(W[c]); }}\n\
-                 if (HAS_B) {{ v += vec4<f32>(PBS(B[c])); }}\n\
-                 {single_film}\
-             }} else {{\n\
-                 let c0 = g_base_c + cg0; let c1 = g_base_c + (e0 + 1u) / hw_or_hwu;\n\
-                 let c2 = g_base_c + (e0 + 2u) / hw_or_hwu; let c3 = g_base_c + (e0 + 3u) / hw_or_hwu;\n\
-                 if (HAS_W) {{ v *= vec4<f32>(PWS(W[c0]), PWS(W[c1]), PWS(W[c2]), PWS(W[c3])); }}\n\
-                 if (HAS_B) {{ v += vec4<f32>(PBS(B[c0]), PBS(B[c1]), PBS(B[c2]), PBS(B[c3])); }}\n\
-                 {quad_film}\
-             }}\n\
-             return OUT(gn_act_fwd(v));\n\
-         }}\n"
+         \x20   var v = xh;\n    if ({skip}) {{ return OUT(gn_act_fwd(v)); }}\n{}}}\n",
+        emit_gn_chan_dispatch(&body_for(true), &body_for(false))
     )
 }
 
 pub(super) fn gen_eval_gw(has_b: bool, has_film: bool, has_act: bool) -> String {
-    let mut s = String::from(
-        "fn eval_gw(xh: vec4<f32>, g: vec4<f32>, g_base_c: u32, fs_base: u32, fb_base: u32, unit: u32, hw_or_hwu: u32) -> vec4<f32> {\n",
-    );
+    let hdr = "fn eval_gw(xh: vec4<f32>, g: vec4<f32>, g_base_c: u32, fs_base: u32, fb_base: u32, unit: u32, hw_or_hwu: u32) -> vec4<f32> {\n";
     if !has_act && !has_film {
-        s.push_str(
-            "    if (!HAS_W) { return g; }\n\
-             \x20   if (!VEC || HW_VEC4) { return g * PWS(W[g_base_c + unit / hw_or_hwu]); }\n\
-             \x20   let e0 = unit * 4u; let cg0 = e0 / hw_or_hwu; let s0 = e0 - cg0 * hw_or_hwu;\n\
-             \x20   if (s0 + 3u < hw_or_hwu) { return g * PWS(W[g_base_c + cg0]); }\n\
-             \x20   return g * vec4<f32>(PWS(W[g_base_c + cg0]), PWS(W[g_base_c + (e0 + 1u) / hw_or_hwu]),\n\
-             \x20                        PWS(W[g_base_c + (e0 + 2u) / hw_or_hwu]), PWS(W[g_base_c + (e0 + 3u) / hw_or_hwu]));\n}\n",
-        );
-        return s;
-    }
-    let load_v = |single: bool, expr_for: &dyn Fn(&str) -> String| -> String {
-        if single {
-            format!("vec4<f32>({})", expr_for("c"))
-        } else {
-            format!(
-                "vec4<f32>({}, {}, {}, {})",
-                expr_for("c0"),
-                expr_for("c1"),
-                expr_for("c2"),
-                expr_for("c3")
+        return format!(
+            "{hdr}    if (!HAS_W) {{ return g; }}\n{}}}\n",
+            emit_gn_chan_dispatch(
+                "        return g * PWS(W[c]);\n",
+                "    return g * vec4<f32>(PWS(W[c0]), PWS(W[c1]), PWS(W[c2]), PWS(W[c3]));\n",
             )
-        }
-    };
+        );
+    }
     let body_for = |single: bool| -> String {
         let mut b = format!(
             "    var wv = vec4<f32>(1.0); if (HAS_W) {{ wv = {}; }}\n",
-            load_v(single, &|c| format!("PWS(W[{c}])"))
+            gn_load_v(single, |c| format!("PWS(W[{c}])"))
         );
         if has_b {
             let _ = writeln!(
                 b,
                 "    var bv = vec4<f32>(0.0); if (HAS_B) {{ bv = {}; }}",
-                load_v(single, &|c| format!("PBS(B[{c}])"))
+                gn_load_v(single, |c| format!("PBS(B[{c}])"))
             );
         }
         if has_film {
             let _ = writeln!(
                 b,
                 "    var sf = vec4<f32>(1.0); if (HAS_FS) {{ sf = {}; }}",
-                load_v(single, &|c| format!("1.0 + PFSS(FS[fs_base + {c}])"))
+                gn_load_v(single, |c| format!("1.0 + PFSS(FS[fs_base + {c}])"))
             );
             let _ = writeln!(
                 b,
                 "    var tf = vec4<f32>(0.0); if (HAS_FB) {{ tf = {}; }}",
-                load_v(single, &|c| format!("PFBS(FB[fb_base + {c}])"))
+                gn_load_v(single, |c| format!("PFBS(FB[fb_base + {c}])"))
             );
         }
         if has_act {
-            b.push_str("    var z = xh; if (HAS_W) { z *= wv; }\n");
-            if has_b {
-                b.push_str("    if (HAS_B) { z += bv; }\n");
-            }
-            if has_film {
-                b.push_str("    if (HAS_FS) { z *= sf; } if (HAS_FB) { z += tf; }\n");
-            }
-            b.push_str("    var gw = gn_act_bwd(g, z);\n");
+            let b_add = if has_b { " if (HAS_B) { z += bv; }" } else { "" };
+            let f_add = if has_film { " if (HAS_FS) { z *= sf; } if (HAS_FB) { z += tf; }" } else { "" };
+            let _ = writeln!(
+                b,
+                "    var z = xh; if (HAS_W) {{ z *= wv; }}{b_add}{f_add}\n    var gw = gn_act_bwd(g, z);"
+            );
         } else {
             b.push_str("    var gw = g;\n");
         }
-        if has_film {
-            b.push_str("    if (HAS_FS) { gw *= sf; }\n");
-        }
-        b.push_str("    if (HAS_W) { gw *= wv; }\n    return gw;\n");
+        let fs_mul = if has_film { "if (HAS_FS) { gw *= sf; } " } else { "" };
+        let _ = writeln!(b, "    {fs_mul}if (HAS_W) {{ gw *= wv; }} return gw;");
         b
     };
-    let (single_body, quad_body) = (body_for(true), body_for(false));
-    let _ = write!(
-        s,
-        "    if (!VEC || HW_VEC4) {{\n        let c = g_base_c + unit / hw_or_hwu;\n{single_body}    }}\n\
-         \x20   let e0 = unit * 4u; let cg0 = e0 / hw_or_hwu; let s0 = e0 - cg0 * hw_or_hwu;\n\
-         \x20   if (s0 + 3u < hw_or_hwu) {{\n        let c = g_base_c + cg0;\n{single_body}    }}\n\
-         \x20   let c0 = g_base_c + cg0; let c1 = g_base_c + (e0 + 1u) / hw_or_hwu;\n\
-         \x20   let c2 = g_base_c + (e0 + 2u) / hw_or_hwu; let c3 = g_base_c + (e0 + 3u) / hw_or_hwu;\n{quad_body}}}\n"
-    );
-    s
+    format!("{hdr}{}}}\n", emit_gn_chan_dispatch(&body_for(true), &body_for(false)))
 }
 
 fn gn_row_prelude(
@@ -218,22 +194,13 @@ fn gn_row_prelude(
     body: &str,
     entry: &str,
 ) -> String {
-    let (sg, act) = (s.is_subgroups(), s.get_u32("ACT", 0));
-    let n = if sg { 8 } else { 256 };
-    let extra = if sg { REDUCE_EXTRA_SG } else { REDUCE_EXTRA_PORTABLE };
-    format!(
-        "{}{}const CACHE_ROW: bool = {};\nconst HAS_FILM: bool = {has_film};\nconst RMS: bool = false;\n\
-         {}{WGSL_LANE_SUM}{LANE_HELPERS}{GN_XH_HELPER}\
-         var<workgroup> sh_a: array<f32, {n}>;\nvar<workgroup> sh_b: array<f32, {n}>;\n\
-         var<workgroup> sh_c: array<f32, {n}>;\nvar<workgroup> sh_u: vec2<f32>;\n\
-         {}{extra}{binds}{helper}{body}{}",
-        vec_prelude_for(s),
+    let pre = format!(
+        "{}const HAS_FILM: bool = {has_film};\n{}",
         gn_param_preludes(s, has_b, has_film),
-        s.get_bool("CACHE"),
-        act_prelude(act, need_bwd),
-        wg256_reduce_sum_fn("reduce_sum1", "sh_a", sg, true),
-        wg256_entry(entry, sg),
-    )
+        act_prelude(s.get_u32("ACT", 0), need_bwd),
+    );
+    let hooks = format!("{GN_XH_HELPER}{binds}{helper}");
+    row_norm_common(s, true, &pre, &hooks, body, entry)
 }
 
 pub(super) fn gen_gn_fwd(s: &Spec, has_film: bool) -> String {
@@ -285,13 +252,14 @@ pub(super) fn gen_gn_bwd_dwb(spec: &Spec, two_out: bool, with_act: bool) -> Stri
     } else {
         ""
     };
-    let (sh_decls, acc_decls, loop_body, reduce_store) = if two_out {
+    let act_pre = "let sb = (n * num_groups + g) * 3u; let xh = gn_xh(V4(X[idx]), STATS[sb], STATS[sb + 1u], STATS[sb + 2u]);\n\
+                   var z = xh; if (HAS_W) { z *= wc; } if (HAS_B) { z += vec4<f32>(bc); }\nlet dz = gn_act_bwd(gv, z);";
+    let sh_decls = wgsl_sh_decls(if two_out { &["sh_a", "sh_b"] } else { &["sh_a"] }, "f32", sh_n);
+    let (acc_decls, loop_body, reduce_store) = if two_out {
         let body = if with_act {
-            "let sb = (n * num_groups + g) * 3u; let xh = gn_xh(V4(X[idx]), STATS[sb], STATS[sb + 1u], STATS[sb + 2u]);\n\
-             var z = xh; if (HAS_W) { z *= wc; } if (HAS_B) { z += vec4<f32>(bc); }\n\
-             let dz = gn_act_bwd(gv, z); aw += lane_sum(dz * xh); ab += lane_sum(dz);"
+            format!("{act_pre} aw += lane_sum(dz * xh); ab += lane_sum(dz);")
         } else {
-            "let sb = (n * num_groups + g) * 3u; aw += lane_sum(gv * gn_xh(V4(X[idx]), STATS[sb], STATS[sb + 1u], STATS[sb + 2u])); ab += lane_sum(gv);"
+            "let sb = (n * num_groups + g) * 3u; aw += lane_sum(gv * gn_xh(V4(X[idx]), STATS[sb], STATS[sb + 1u], STATS[sb + 2u])); ab += lane_sum(gv);".into()
         };
         let red = wg256_reduce_sums(sg, &[("aw", "sh_a"), ("ab", "sh_b")], Some("valid"), |v| {
             format!(
@@ -299,24 +267,19 @@ pub(super) fn gen_gn_bwd_dwb(spec: &Spec, two_out: bool, with_act: bool) -> Stri
                 v[0], v[1]
             )
         });
-        (
-            format!("var<workgroup> sh_a: array<f32, {sh_n}>;\nvar<workgroup> sh_b: array<f32, {sh_n}>;"),
-            "var aw = 0.0; var ab = 0.0;",
-            body,
-            red,
-        )
+        ("var aw = 0.0; var ab = 0.0;", body, red)
     } else {
         let body = if with_act {
-            "let sb = (n * num_groups + g) * 3u; let xh = gn_xh(V4(X[idx]), STATS[sb], STATS[sb + 1u], STATS[sb + 2u]);\n\
-             var z = xh; if (HAS_W) { z *= wc; } if (HAS_B) { z += vec4<f32>(bc); }\n\
-             let dz = gn_act_bwd(gv, z); if (MODE == 0u) { acc += lane_sum(dz * xh); } else { acc += lane_sum(dz); }"
+            format!(
+                "{act_pre} if (MODE == 0u) {{ acc += lane_sum(dz * xh); }} else {{ acc += lane_sum(dz); }}"
+            )
         } else {
-            "if (MODE == 0u) { let sb = (n * num_groups + g) * 3u; acc += lane_sum(gv * gn_xh(V4(X[idx]), STATS[sb], STATS[sb + 1u], STATS[sb + 2u])); } else { acc += lane_sum(gv); }"
+            "if (MODE == 0u) { let sb = (n * num_groups + g) * 3u; acc += lane_sum(gv * gn_xh(V4(X[idx]), STATS[sb], STATS[sb + 1u], STATS[sb + 2u])); } else { acc += lane_sum(gv); }".into()
         };
         let red = wg256_reduce_sums(sg, &[("acc", "sh_a")], Some("valid"), |v| {
             format!("        OUTB[sidx * channels + c] = {};\n", v[0])
         });
-        (format!("var<workgroup> sh_a: array<f32, {sh_n}>;"), "var acc = 0.0;", body, red)
+        ("var acc = 0.0;", body, red)
     };
     format!(
         "{}{param_pre}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{GN_XH_HELPER}\n{}{sh_decls}\n\
@@ -460,21 +423,19 @@ pub(super) fn gen_gn_film_bwd_reduce_c(spec: &Spec) -> String {
 pub(super) fn gen_gn_film_bwd_reduce_nc(spec: &Spec) -> String {
     let mode = spec.get_u32("MODE", 3);
     let (has_a, has_b) = ((mode & 1) != 0, (mode & 2) != 0);
-    format!(
-        "{}@compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-                 @builtin(local_invocation_index) lid: u32) {{\n\
-             let nc = linear_id(wid, nwg, lid, 256u);\n\
-             let nc_total = pu(0u); let splits = pu(1u); let off_a = pu(2u); let off_b = pu(3u);\n\
-             if (nc >= nc_total) {{ return; }}\n\
-             var aa = 0.0; var ab = 0.0;\n\
-             for (var s = 0u; s < splits; s += 1u) {{ {}{} }}\n\
-             {}{}\
-         }}\n",
-        emit_binds(&[("PART", "f32")], &[("OUT_A", "f32"), ("OUT_B", "f32")]),
-        if has_a { "aa += PART[off_a + s * nc_total + nc]; " } else { "" },
-        if has_b { "ab += PART[off_b + s * nc_total + nc]; " } else { "" },
-        if has_a { "OUT_A[nc] = aa;\n" } else { "" },
-        if has_b { "OUT_B[nc] = ab;\n" } else { "" },
+    wgsl_1d(
+        &[("PART", "f32")],
+        &[("OUT_A", "f32"), ("OUT_B", "f32")],
+        "",
+        "pu(0u)",
+        &format!(
+            "  let nc_total = pu(0u); let splits = pu(1u); let off_a = pu(2u); let off_b = pu(3u);\n\
+             \x20 var aa = 0.0; var ab = 0.0;\n\
+             \x20 for (var s = 0u; s < splits; s += 1u) {{ {}{} }}\n  {}{}\n",
+            if has_a { "aa += PART[off_a + s * nc_total + i]; " } else { "" },
+            if has_b { "ab += PART[off_b + s * nc_total + i]; " } else { "" },
+            if has_a { "OUT_A[i] = aa;\n" } else { "" },
+            if has_b { "OUT_B[i] = ab;\n" } else { "" },
+        ),
     )
 }

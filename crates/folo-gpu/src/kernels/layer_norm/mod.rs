@@ -22,9 +22,12 @@ mod adaln;
 mod shader;
 
 pub use adaln::{AdalnBuf, layer_norm_adaln_backward, layer_norm_adaln_forward};
-pub(super) use shader::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG};
+pub(super) use shader::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, row_norm_common};
 
-use super::{check_buf, prod, reduce, strided, use_subgroups};
+use super::{
+    check_storage_buf, check_u32_span, prod, push_uz, run_split_sum_pair, spec_opt_flags, split_k_plan,
+    strided, use_subgroups,
+};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -44,10 +47,12 @@ static NORM_FWD: KernelDef =
     KernelDef::generated("norm_fwd", &[R, R, R, RW, RW, RW], |s| shader::gen_row_norm_fwd(s, false));
 static NORM_BWD_DX: KernelDef =
     KernelDef::generated("norm_bwd_dx", &[R, R, R, R, R, RW], |s| shader::gen_row_norm_bwd_dx(s, false));
-static NORM_BWD_DWB: KernelDef =
-    KernelDef::generated("norm_bwd_dwb", &[R, R, R, R, RW, RW], |s| shader::gen_bwd_dwb(s, true));
-static NORM_BWD_PARAM: KernelDef =
-    KernelDef::generated("norm_bwd_param", &[R, R, R, R, RW], |s| shader::gen_bwd_dwb(s, false));
+static NORM_BWD_DWB: KernelDef = KernelDef::generated("norm_bwd_dwb", &[R, R, R, R, RW, RW], |s| {
+    shader::gen_col_reduce_32x8(s, true, false)
+});
+static NORM_BWD_PARAM: KernelDef = KernelDef::generated("norm_bwd_param", &[R, R, R, R, RW], |s| {
+    shader::gen_col_reduce_32x8(s, false, false)
+});
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[
@@ -63,36 +68,37 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     adaln::ADALN_DEFS[5],
 ];
 
-/// Split plan `(splits, chunk_rows)` for column-reducing `[outer, d]` parameter gradients.
-fn dwb_split_plan(outer: usize, units_d: usize) -> (usize, usize) {
-    let col_groups = units_d.div_ceil(32);
-    if outer < DWB_SPLIT_MIN_OUTER || col_groups >= 256 {
-        return (1, outer);
-    }
-    let s0 = 512usize.div_ceil(col_groups).min((outer / DWB_MIN_CHUNK).max(1));
-    if s0 <= 1 {
-        return (1, outer);
-    }
-    let chunk = outer.div_ceil(s0);
-    (outer.div_ceil(chunk), chunk)
-}
-
-pub(super) fn check_storage_buf(buf: &wgpu::Buffer, elems: usize, dtype: DType, what: &str) -> Result<()> {
-    check_buf(buf, elems, dtype, what)?;
-    if !buf.size().is_multiple_of(4) {
-        return Err(GpuError::Shape(format!(
-            "{what}: storage buffer size {} must be a multiple of 4 bytes",
-            buf.size()
-        )));
-    }
-    Ok(())
-}
-
 pub(super) fn check_eps(eps: f32, op: &'static str) -> Result<()> {
     if !eps.is_finite() || eps < 0.0 {
         return Err(GpuError::Shape(format!("{op}: eps must be finite and >= 0 (got {eps})")));
     }
     Ok(())
+}
+
+/// Construct the shared specialization for row normalization.
+pub(super) fn row_norm_spec(
+    ctx: &GpuContext,
+    rms: Option<bool>,
+    vec4: bool,
+    units: usize,
+    dtype: DType,
+    has_flags: &[(&'static str, bool)],
+    f16_flags: &[(&'static str, bool)],
+) -> Spec {
+    let mut sp = Spec::new();
+    if let Some(r) = rms {
+        sp = sp.bool("RMS", r);
+    }
+    for &(k, v) in has_flags {
+        sp = sp.bool(k, v);
+    }
+    spec_opt_flags(
+        sp.bool("VEC4", vec4)
+            .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
+            .f16(dtype == DType::F16)
+            .subgroups(use_subgroups(ctx)),
+        f16_flags,
+    )
 }
 
 pub(super) fn check_param_buf(
@@ -108,10 +114,6 @@ pub(super) fn check_param_buf(
     }
     check_dtype(ctx, pdt, op)?;
     check_storage_buf(buf, len, pdt, op)
-}
-
-pub(super) fn check_u32_span(n: usize, op: &'static str) -> Result<()> {
-    u32::try_from(n).map(drop).map_err(|_| GpuError::Limit(format!("{op}: {n} units exceed u32 indexing")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -148,20 +150,18 @@ fn norm_forward_impl(
     let vec4 = d.is_multiple_of(4);
     let units = if vec4 { d / 4 } else { d };
     check_u32_span(prod(&[outer, units])?, op)?;
-    let mut spec = Spec::new()
-        .bool("RMS", rms)
-        .bool("HAS_W", weight.is_some())
-        .bool("HAS_B", bias.is_some())
-        .bool("VEC4", vec4)
-        .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
-        .f16(dtype == DType::F16)
-        .subgroups(use_subgroups(ctx));
-    if weight.is_some_and(|(_, dt)| dt == DType::F16) {
-        spec = spec.bool("W_F16", true);
-    }
-    if bias.is_some_and(|(_, dt)| dt == DType::F16) {
-        spec = spec.bool("B_F16", true);
-    }
+    let spec = row_norm_spec(
+        ctx,
+        Some(rms),
+        vec4,
+        units,
+        dtype,
+        &[("HAS_W", weight.is_some()), ("HAS_B", bias.is_some())],
+        &[
+            ("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16)),
+            ("B_F16", bias.is_some_and(|(_, dt)| dt == DType::F16)),
+        ],
+    );
     let k = ctx.kernel(&NORM_FWD, spec)?;
     let p = Params::new().uz(outer)?.uz(units)?.f((1.0 / d as f64) as f32).f(eps).f(eps.sqrt());
     // MEAN binding is never written when `RMS == true`; allocate a tiny scratch dummy so it never aliases `rstd`.
@@ -210,19 +210,8 @@ pub fn layer_norm_forward_dtype(
     eps: f32,
     dtype: DType,
 ) -> Result<()> {
-    layer_norm_forward_typed(
-        ctx,
-        x,
-        weight.map(|b| (b, DType::F32)),
-        bias.map(|b| (b, DType::F32)),
-        y,
-        mean,
-        rstd,
-        outer,
-        d,
-        eps,
-        dtype,
-    )
+    let (w, b) = (weight.map(|x| (x, DType::F32)), bias.map(|x| (x, DType::F32)));
+    layer_norm_forward_typed(ctx, x, w, b, y, mean, rstd, outer, d, eps, dtype)
 }
 
 /// Fused LayerNorm forward over dense f32 `[outer, d]`, writing `y [outer, d]`, `mean [outer]`, `rstd [outer]`.
@@ -336,16 +325,15 @@ fn norm_backward_impl(
     check_u32_span(prod(&[outer, units])?, op)?;
     let half = dtype == DType::F16;
     let mean_buf = mean.unwrap_or(ctx.dummy());
-    let mut dx_spec = Spec::new()
-        .bool("RMS", rms)
-        .bool("HAS_W", weight.is_some())
-        .bool("VEC4", vec4)
-        .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
-        .f16(half)
-        .subgroups(use_subgroups(ctx));
-    if weight.is_some_and(|(_, dt)| dt == DType::F16) {
-        dx_spec = dx_spec.bool("W_F16", true);
-    }
+    let dx_spec = row_norm_spec(
+        ctx,
+        Some(rms),
+        vec4,
+        units,
+        dtype,
+        &[("HAS_W", weight.is_some())],
+        &[("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16))],
+    );
     let k_dx = ctx.kernel(&NORM_BWD_DX, dx_spec)?;
     let p_dx = Params::new().uz(outer)?.uz(units)?.f((1.0 / d as f64) as f32);
     ctx.dispatch(
@@ -359,44 +347,29 @@ fn norm_backward_impl(
         return Ok(());
     }
     let col_groups = units.div_ceil(32);
-    let (splits, chunk) = dwb_split_plan(outer, units);
+    let (splits, chunk) = split_k_plan(col_groups, outer, DWB_SPLIT_MIN_OUTER, DWB_MIN_CHUNK, usize::MAX);
     let groups = prod(&[splits, col_groups])?;
     check_u32_span(groups, op)?;
     check_u32_span(prod(&[splits, units])?, op)?;
     check_u32_span(prod(&[splits, chunk])?, op)?;
-    let p_dwb = Params::new().uz(outer)?.uz(units)?.uz(col_groups)?.uz(splits)?.uz(chunk)?;
+    let p_dwb = push_uz(Params::new(), &[outer, units, col_groups, splits, chunk])?;
     let grid = ctx.grid_1d(groups as u64 * 256, 256)?;
-    let finish = |part: &wgpu::Buffer, dst: &wgpu::Buffer| {
-        reduce::reduce_as(ctx, reduce::ReduceOp::Sum, (part, DType::F32), (dst, DType::F32), 1, splits, d)
-    };
     let base_spec = Spec::new().bool("RMS", rms).bool("VEC4", vec4).f16(half);
-    match (dweight, dbias) {
-        (Some(dw), Some(db)) => {
-            let k = ctx.kernel(&NORM_BWD_DWB, base_spec)?;
-            if splits == 1 {
-                ctx.dispatch(&k, &[x, grad, mean_buf, rstd, dw, db], &p_dwb, grid)?;
-            } else {
-                let bytes = DType::F32.bytes(prod(&[splits, d])?);
-                let (pw, pb) = (ctx.alloc(bytes)?, ctx.alloc(bytes)?);
-                ctx.dispatch(&k, &[x, grad, mean_buf, rstd, pw.raw(), pb.raw()], &p_dwb, grid)?;
-                finish(pw.raw(), dw)?;
-                finish(pb.raw(), db)?;
-            }
-        }
+    let (outs, def, spec) = match (dweight, dbias) {
+        (Some(dw), Some(db)) => ((dw, Some(db)), &NORM_BWD_DWB, base_spec),
         (Some(out), None) | (None, Some(out)) => {
-            let mode = u32::from(dweight.is_none());
-            let k = ctx.kernel(&NORM_BWD_PARAM, base_spec.u32("MODE", mode))?;
-            if splits == 1 {
-                ctx.dispatch(&k, &[x, grad, mean_buf, rstd, out], &p_dwb, grid)?;
-            } else {
-                let part = ctx.alloc(DType::F32.bytes(prod(&[splits, d])?))?;
-                ctx.dispatch(&k, &[x, grad, mean_buf, rstd, part.raw()], &p_dwb, grid)?;
-                finish(part.raw(), out)?;
-            }
+            ((out, None), &NORM_BWD_PARAM, base_spec.u32("MODE", u32::from(dweight.is_none())))
         }
         (None, None) => unreachable!(),
-    }
-    Ok(())
+    };
+    let k = ctx.kernel(def, spec)?;
+    run_split_sum_pair(ctx, splits, d, outs, |o0, o1| {
+        if let Some(o1) = o1 {
+            ctx.dispatch(&k, &[x, grad, mean_buf, rstd, o0, o1], &p_dwb, grid)
+        } else {
+            ctx.dispatch(&k, &[x, grad, mean_buf, rstd, o0], &p_dwb, grid)
+        }
+    })
 }
 
 /// Fused LayerNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight,
@@ -435,20 +408,8 @@ pub fn layer_norm_backward_dtype(
     d: usize,
     dtype: DType,
 ) -> Result<()> {
-    layer_norm_backward_typed(
-        ctx,
-        x,
-        grad,
-        weight.map(|b| (b, DType::F32)),
-        mean,
-        rstd,
-        dx,
-        dweight,
-        dbias,
-        outer,
-        d,
-        dtype,
-    )
+    let w = weight.map(|b| (b, DType::F32));
+    layer_norm_backward_typed(ctx, x, grad, w, mean, rstd, dx, dweight, dbias, outer, d, dtype)
 }
 
 /// Fused LayerNorm backward over dense f32 `[outer, d]`, writing `dx` and optional `dweight` / `dbias`.

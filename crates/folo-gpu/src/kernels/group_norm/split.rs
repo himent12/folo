@@ -10,15 +10,11 @@
 //!   subgroup-capable adapters; packs `(mean, rstd_s, scale)` into `PART` so FiLM stays within 8
 //!   storage buffers).
 
-use super::{
-    FilmBuf, GN_CACHE_MAX, GroupNormAct, append_bwd_dx_tail, push_film_params, spec_with_opt_f16,
-    split_shader,
-};
+use super::{GN_CACHE_MAX, GnAffine, GnGeom, GroupNormAct, split_shader};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
-use crate::kernels::layer_norm::check_u32_span;
-use crate::kernels::{prod, use_subgroups};
+use crate::kernels::{check_u32_span, prod, push_uz, split_k_plan, use_subgroups};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Maximum `N * G` groups for spatial-split two-pass GroupNorm.
@@ -40,26 +36,26 @@ static GN_FILM_APPLY_SPLIT: KernelDef =
         split_shader::gen_gn_apply_split(s, true)
     });
 static GN_BWD_DX_PART: KernelDef = KernelDef::generated("gn_bwd_dx_part", &[R, R, R, R, RW], |s| {
-    split_shader::gen_gn_bwd_dx_part(s, false, false)
+    split_shader::gen_gn_bwd_dx_split(s, false, false, false)
 });
 static GN_ACT_BWD_DX_PART: KernelDef =
     KernelDef::generated("gn_act_bwd_dx_part", &[R, R, R, R, R, RW], |s| {
-        split_shader::gen_gn_bwd_dx_part(s, true, false)
+        split_shader::gen_gn_bwd_dx_split(s, true, false, false)
     });
 static GN_FILM_BWD_DX_PART: KernelDef =
     KernelDef::generated("gn_film_bwd_dx_part", &[R, R, R, R, R, R, R, RW], |s| {
-        split_shader::gen_gn_bwd_dx_part(s, true, true)
+        split_shader::gen_gn_bwd_dx_split(s, true, true, false)
     });
 static GN_BWD_DX_APPLY: KernelDef = KernelDef::generated("gn_bwd_dx_apply", &[R, R, R, R, RW], |s| {
-    split_shader::gen_gn_bwd_dx_apply(s, false, false)
+    split_shader::gen_gn_bwd_dx_split(s, false, false, true)
 });
 static GN_ACT_BWD_DX_APPLY: KernelDef =
     KernelDef::generated("gn_act_bwd_dx_apply", &[R, R, R, R, R, RW], |s| {
-        split_shader::gen_gn_bwd_dx_apply(s, true, false)
+        split_shader::gen_gn_bwd_dx_split(s, true, false, true)
     });
 static GN_FILM_BWD_DX_APPLY: KernelDef =
     KernelDef::generated("gn_film_bwd_dx_apply", &[R, R, R, R, R, R, R, RW], |s| {
-        split_shader::gen_gn_bwd_dx_apply(s, true, true)
+        split_shader::gen_gn_bwd_dx_split(s, true, true, true)
     });
 
 pub(super) static SPLIT_DEFS: [&KernelDef; 9] = [
@@ -83,108 +79,64 @@ pub(super) const GN_SPLIT_UNITS_PER_NG: usize = 128;
 
 /// Returns `Some((splits, chunk_units))` when spatial-split two-pass execution should be used.
 pub(super) fn group_split_plan(ng: usize, units: usize) -> Option<(usize, usize)> {
+    if ng == 0 || ng >= GN_SPLIT_MAX_NG {
+        return None;
+    }
     let min_units = ng.saturating_mul(GN_SPLIT_UNITS_PER_NG).max(GN_SPLIT_MIN_UNITS).max(GN_CACHE_MAX + 1);
-    if ng == 0 || ng >= GN_SPLIT_MAX_NG || units < min_units {
-        return None;
-    }
-    let target_s = 512usize.div_ceil(ng);
-    let max_by_units = units / GN_SPLIT_MIN_CHUNK;
-    let s0 = target_s.min(max_by_units).min(GN_SPLIT_MAX_S);
-    if s0 < 2 {
-        return None;
-    }
-    let chunk = units.div_ceil(s0);
-    let splits = units.div_ceil(chunk);
+    let (splits, chunk) = split_k_plan(ng, units, min_units, GN_SPLIT_MIN_CHUNK, GN_SPLIT_MAX_S);
     (splits >= 2).then_some((splits, chunk))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn dispatch_fwd_split(
+fn alloc_split_part(
     ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    weight: Option<(&wgpu::Buffer, DType)>,
-    bias: Option<(&wgpu::Buffer, DType)>,
-    film_scale: Option<FilmBuf<'_>>,
-    film_shift: Option<FilmBuf<'_>>,
-    y: &wgpu::Buffer,
-    stats: &wgpu::Buffer,
     ng: usize,
-    cpg: usize,
-    m: usize,
-    units: usize,
-    hw_or_hwu: usize,
-    num_groups: usize,
-    vec4: bool,
-    hw_vec4: bool,
-    eps: f32,
-    act: GroupNormAct,
-    dtype: DType,
+    part_stride: usize,
     splits: usize,
     chunk: usize,
-) -> Result<()> {
-    let op = "group_norm_forward";
-    let half = dtype == DType::F16;
-    let sg = use_subgroups(ctx);
-    let has_film = film_scale.is_some() || film_shift.is_some();
-
-    let part_elems = prod(&[ng, splits, 4])?;
+    units: usize,
+    op: &'static str,
+) -> Result<(crate::pool::GpuBuffer, [u32; 3])> {
+    let part_elems = prod(&[ng, part_stride, 4])?;
     check_u32_span(part_elems, op)?;
     check_u32_span(prod(&[splits, chunk])?, op)?;
     check_u32_span(
         units.checked_add(256).ok_or_else(|| GpuError::Limit(format!("{op}: units span overflows")))?,
         op,
     )?;
-    let part = ctx.alloc(DType::F32.bytes(part_elems))?;
-    let grid = [splits as u32, ng as u32, 1];
+    Ok((ctx.alloc(DType::F32.bytes(part_elems))?, [splits as u32, ng as u32, 1]))
+}
 
-    // Pass 1: partial Welford/Chan statistics per (row, split).
-    let stats_spec = Spec::new().bool("VEC4", vec4).f16(half).subgroups(sg);
-    let k1 = ctx.kernel(&GN_STATS_PART, stats_spec)?;
-    let p1 = Params::new().uz(units)?.uz(splits)?.uz(chunk)?.f(eps);
-    ctx.dispatch(&k1, &[x, part.raw()], &p1, grid)?;
+/// Compute statistics in parallel chunks before normalizing each group.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_fwd_split(
+    ctx: &GpuContext,
+    x: &wgpu::Buffer,
+    aff: &GnAffine<'_>,
+    y: &wgpu::Buffer,
+    stats: &wgpu::Buffer,
+    g: &GnGeom,
+    eps: f32,
+    splits: usize,
+    chunk: usize,
+) -> Result<()> {
+    let (half, sg, has_film) = (g.dtype == DType::F16, use_subgroups(ctx), aff.has_film());
+    let (part, grid) = alloc_split_part(ctx, g.ng, splits, splits, chunk, g.units, "group_norm_forward")?;
 
-    // Pass 2: merge partials, write STATS on s==0, normalize + affine/FiLM/act.
-    let mut spec2 = Spec::new()
-        .bool("HAS_W", weight.is_some())
-        .bool("HAS_B", bias.is_some())
-        .bool("VEC4", vec4)
-        .bool("HW_VEC4", hw_vec4)
-        .f16(half)
-        .subgroups(sg);
-    if has_film || act != GroupNormAct::None {
-        spec2 = spec2.u32("ACT", act.code());
-    }
-    spec2 = spec_with_opt_f16(spec2, weight, bias, None, None, true, false);
-    if has_film {
-        spec2 = spec_with_opt_f16(
-            spec2.bool("HAS_FS", film_scale.is_some()).bool("HAS_FB", film_shift.is_some()),
-            None,
-            None,
-            film_scale,
-            film_shift,
-            false,
-            true,
-        );
-    }
-    let (step_c, step_s) = (256 / hw_or_hwu, 256 % hw_or_hwu);
-    let mut p2 = Params::new()
-        .uz(units)?
-        .uz(splits)?
-        .uz(chunk)?
-        .uz(cpg)?
-        .uz(hw_or_hwu)?
-        .uz(num_groups)?
-        .f((1.0 / m as f64) as f32)
+    let k1 = ctx.kernel(&GN_STATS_PART, Spec::new().bool("VEC4", g.vec4).f16(half).subgroups(sg))?;
+    ctx.dispatch(&k1, &[x, part.raw()], &push_uz(Params::new(), &[g.units, splits, chunk])?.f(eps), grid)?;
+
+    let spec2 = aff.fwd_spec(g, None, sg);
+    let mut p2 = push_uz(Params::new(), &[g.units, splits, chunk, g.cpg, g.hw_or_hwu, g.num_groups])?
+        .f((1.0 / g.m as f64) as f32)
         .f(eps)
         .f(eps.sqrt())
-        .uz(step_c)?
-        .uz(step_s)?;
-    let (wb, bb) = (weight.map_or(ctx.dummy(), |(b, _)| b), bias.map_or(ctx.dummy(), |(b, _)| b));
+        .uz(256 / g.hw_or_hwu)?
+        .uz(256 % g.hw_or_hwu)?;
+    let (wb, bb) = aff.wb_bufs(ctx);
     if has_film {
-        p2 = push_film_params(p2, film_scale, film_shift)?;
+        p2 = aff.push_film(p2)?;
+        let (fsb, fbb) = aff.film_bufs(ctx);
         let k2 = ctx.kernel(&GN_FILM_APPLY_SPLIT, spec2)?;
-        let (fsb, fbb) =
-            (film_scale.map_or(ctx.dummy(), |f| f.buf), film_shift.map_or(ctx.dummy(), |f| f.buf));
         ctx.dispatch(&k2, &[x, wb, bb, fsb, fbb, part.raw(), y, stats], &p2, grid)
     } else {
         let k2 = ctx.kernel(&GN_APPLY_SPLIT, spec2)?;
@@ -197,96 +149,56 @@ pub(super) fn dispatch_bwd_dx_split(
     ctx: &GpuContext,
     x: &wgpu::Buffer,
     grad: &wgpu::Buffer,
-    weight: Option<(&wgpu::Buffer, DType)>,
-    bias: Option<(&wgpu::Buffer, DType)>,
-    film_scale: Option<FilmBuf<'_>>,
-    film_shift: Option<FilmBuf<'_>>,
+    aff: &GnAffine<'_>,
     stats: &wgpu::Buffer,
     dx_buf: &wgpu::Buffer,
-    ng: usize,
-    cpg: usize,
-    m: usize,
-    units: usize,
-    hw_or_hwu: usize,
-    num_groups: usize,
-    vec4: bool,
-    hw_vec4: bool,
-    act: GroupNormAct,
-    dtype: DType,
+    g: &GnGeom,
     splits: usize,
     chunk: usize,
 ) -> Result<()> {
-    let op = "group_norm_backward";
-    let half = dtype == DType::F16;
-    let sg = use_subgroups(ctx);
-    let has_film = film_scale.is_some() || film_shift.is_some();
+    let (half, sg, has_film) = (g.dtype == DType::F16, use_subgroups(ctx), aff.has_film());
+    let (part, grid) =
+        alloc_split_part(ctx, g.ng, splits + 1, splits, chunk, g.units, "group_norm_backward")?;
 
-    let part_stride = splits + 1;
-    let part_elems = prod(&[ng, part_stride, 4])?;
-    check_u32_span(part_elems, op)?;
-    check_u32_span(prod(&[splits, chunk])?, op)?;
-    check_u32_span(
-        units.checked_add(256).ok_or_else(|| GpuError::Limit(format!("{op}: units span overflows")))?,
-        op,
-    )?;
-    let part = ctx.alloc(DType::F32.bytes(part_elems))?;
-    let grid = [splits as u32, ng as u32, 1];
-
-    let (step_c, step_s) = (256 / hw_or_hwu, 256 % hw_or_hwu);
-    let spec = append_bwd_dx_tail(
+    let (step_c, step_s) = (256 / g.hw_or_hwu, 256 % g.hw_or_hwu);
+    let spec = aff.append_bwd_dx_tail(
         Spec::new()
-            .bool("HAS_W", weight.is_some())
-            .bool("VEC4", vec4)
-            .bool("HW_VEC4", hw_vec4)
+            .bool("HAS_W", aff.w.is_some())
+            .bool("VEC4", g.vec4)
+            .bool("HW_VEC4", g.hw_vec4)
             .f16(half)
             .subgroups(sg),
-        weight,
-        bias,
-        film_scale,
-        film_shift,
-        act,
-        has_film,
+        g.act,
     );
-    let mut p1 = Params::new()
-        .uz(units)?
-        .uz(splits)?
-        .uz(chunk)?
-        .uz(cpg)?
-        .uz(hw_or_hwu)?
-        .uz(num_groups)?
+    let mut p1 =
+        push_uz(Params::new(), &[g.units, splits, chunk, g.cpg, g.hw_or_hwu, g.num_groups, step_c, step_s])?;
+    let mut p2 = push_uz(Params::new(), &[g.units, splits, chunk, g.cpg, g.hw_or_hwu, g.num_groups])?
+        .f((1.0 / g.m as f64) as f32)
         .uz(step_c)?
         .uz(step_s)?;
-    let mut p2 = Params::new()
-        .uz(units)?
-        .uz(splits)?
-        .uz(chunk)?
-        .uz(cpg)?
-        .uz(hw_or_hwu)?
-        .uz(num_groups)?
-        .f((1.0 / m as f64) as f32)
-        .uz(step_c)?
-        .uz(step_s)?;
-    let (w_buf, b_buf) = (weight.map_or(ctx.dummy(), |(b, _)| b), bias.map_or(ctx.dummy(), |(b, _)| b));
-    if has_film {
-        p1 = push_film_params(p1, film_scale, film_shift)?;
-        p2 = push_film_params(p2, film_scale, film_shift)?;
-        let (fs_buf, fb_buf) =
-            (film_scale.map_or(ctx.dummy(), |f| f.buf), film_shift.map_or(ctx.dummy(), |f| f.buf));
-        let k1 = ctx.kernel(&GN_FILM_BWD_DX_PART, spec.clone())?;
-        ctx.dispatch(&k1, &[x, grad, w_buf, b_buf, fs_buf, fb_buf, stats, part.raw()], &p1, grid)?;
-        let k2 = ctx.kernel(&GN_FILM_BWD_DX_APPLY, spec)?;
-        ctx.dispatch(&k2, &[x, grad, w_buf, b_buf, fs_buf, fb_buf, part.raw(), dx_buf], &p2, grid)
-    } else if act != GroupNormAct::None {
-        let k1 = ctx.kernel(&GN_ACT_BWD_DX_PART, spec.clone())?;
-        ctx.dispatch(&k1, &[x, grad, w_buf, b_buf, stats, part.raw()], &p1, grid)?;
-        let k2 = ctx.kernel(&GN_ACT_BWD_DX_APPLY, spec)?;
-        ctx.dispatch(&k2, &[x, grad, w_buf, b_buf, part.raw(), dx_buf], &p2, grid)
+    let (wb, bb) = aff.wb_bufs(ctx);
+    let mut b1 = [ctx.dummy(); 8];
+    let (d1, d2, n): (&KernelDef, &KernelDef, usize) = if has_film {
+        p1 = aff.push_film(p1)?;
+        p2 = aff.push_film(p2)?;
+        let (fsb, fbb) = aff.film_bufs(ctx);
+        b1[..6].copy_from_slice(&[x, grad, wb, bb, fsb, fbb]);
+        (&GN_FILM_BWD_DX_PART, &GN_FILM_BWD_DX_APPLY, 6)
+    } else if g.act != GroupNormAct::None {
+        b1[..4].copy_from_slice(&[x, grad, wb, bb]);
+        (&GN_ACT_BWD_DX_PART, &GN_ACT_BWD_DX_APPLY, 4)
     } else {
-        let k1 = ctx.kernel(&GN_BWD_DX_PART, spec.clone())?;
-        ctx.dispatch(&k1, &[x, grad, w_buf, stats, part.raw()], &p1, grid)?;
-        let k2 = ctx.kernel(&GN_BWD_DX_APPLY, spec)?;
-        ctx.dispatch(&k2, &[x, grad, w_buf, part.raw(), dx_buf], &p2, grid)
-    }
+        b1[..3].copy_from_slice(&[x, grad, wb]);
+        (&GN_BWD_DX_PART, &GN_BWD_DX_APPLY, 3)
+    };
+    b1[n] = stats;
+    b1[n + 1] = part.raw();
+    let k1 = ctx.kernel(d1, spec.clone())?;
+    ctx.dispatch(&k1, &b1[..n + 2], &p1, grid)?;
+    b1[n] = part.raw();
+    b1[n + 1] = dx_buf;
+    let k2 = ctx.kernel(d2, spec)?;
+    ctx.dispatch(&k2, &b1[..n + 2], &p2, grid)
 }
 
 #[cfg(test)]
@@ -317,18 +229,22 @@ mod tests {
 
     #[test]
     fn group_split_plan_respects_bounds() {
-        assert_eq!(group_split_plan(0, 4096), None);
-        assert_eq!(group_split_plan(256, 65536), None);
-        assert_eq!(group_split_plan(8, 1024), None);
-        assert_eq!(group_split_plan(8, 1536), None);
-        assert_eq!(group_split_plan(32, 2048), None);
-        assert_eq!(group_split_plan(64, 4096), None);
-        assert_eq!(group_split_plan(8, 65536), Some((32, 2048)));
-        assert_eq!(group_split_plan(8, 24576), Some((32, 768)));
-        assert_eq!(group_split_plan(8, 4096), Some((16, 256)));
-        assert_eq!(group_split_plan(32, 16384), Some((16, 1024)));
-        assert_eq!(group_split_plan(32, 6144), Some((16, 384)));
-        assert_eq!(group_split_plan(64, 16384), Some((8, 2048)));
-        assert_eq!(group_split_plan(1, 2049), Some((8, 257)));
+        for (ng, units, want) in [
+            (0, 4096, None),
+            (256, 65536, None),
+            (8, 1024, None),
+            (8, 1536, None),
+            (32, 2048, None),
+            (64, 4096, None),
+            (8, 65536, Some((32, 2048))),
+            (8, 24576, Some((32, 768))),
+            (8, 4096, Some((16, 256))),
+            (32, 16384, Some((16, 1024))),
+            (32, 6144, Some((16, 384))),
+            (64, 16384, Some((8, 2048))),
+            (1, 2049, Some((8, 257))),
+        ] {
+            assert_eq!(group_split_plan(ng, units), want, "ng={ng} units={units}");
+        }
     }
 }

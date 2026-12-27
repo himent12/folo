@@ -10,7 +10,7 @@ mod fast;
 
 use std::fmt::Write as _;
 
-use super::{WGSL_ISNAN1, WGSL_MAIN_1D, emit_binds, prod, shape_numel};
+use super::{WGSL_ISNAN1, WGSL_MAIN_1D, emit_binds, prod, shape_numel, wgsl_1d};
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::elementwise::MAX_RANK;
@@ -293,33 +293,23 @@ fn gen_move(spec: &Spec) -> String {
 /// Strided scatter `Y[dst(e)] = X[src(e)]`. Spec: EB, RANK.
 fn gen_scatter(spec: &Spec) -> String {
     let (eb, rank) = (spec.get_u32("EB", 4), spec.get_u32("RANK", 0));
-    let y_ty = if eb < 4 { "atomic<u32>" } else { "u32" };
-    let mut s = format!(
-        "{}{}{WGSL_MAIN_1D}  let e = linear_id(wid, nwg, lid, 256u); if (e >= pu(0u)) {{ return; }}\n  var src = pu(1u); var dst = pu(2u);\n{}",
-        emit_binds(&[("X", "u32")], &[("Y", y_ty)]),
-        rd_fn(eb),
-        coords(rank, 4, &[12, 20], &["src", "dst"], "e"),
+    let store = match eb {
+        4 => "  Y[dst] = X[src];\n".into(),
+        8 => "  Y[2u * dst] = X[2u * src]; Y[2u * dst + 1u] = X[2u * src + 1u];\n".into(),
+        _ => format!(
+            "  let sh = (dst % {}u) * {}u; let w = dst / {}u;\n  atomicAnd(&Y[w], ~({} << sh)); atomicOr(&Y[w], rd(src) << sh);\n",
+            4 / eb,
+            eb * 8,
+            4 / eb,
+            if eb == 1 { "0xffu" } else { "0xffffu" }
+        ),
+    };
+    let body = format!(
+        "  var src = pu(1u); var dst = pu(2u);\n{}{store}",
+        coords(rank, 4, &[12, 20], &["src", "dst"], "i")
     );
-    match eb {
-        4 => s.push_str("  Y[dst] = X[src];\n"),
-        8 => s.push_str("  Y[2u * dst] = X[2u * src]; Y[2u * dst + 1u] = X[2u * src + 1u];\n"),
-        _ => {
-            let (per, mask) = (4 / eb, if eb == 1 { "0xffu" } else { "0xffffu" });
-            let _ = writeln!(
-                s,
-                "  let sh = (dst % {per}u) * {}u; let w = dst / {per}u;\n  atomicAnd(&Y[w], ~({mask} << sh)); atomicOr(&Y[w], rd(src) << sh);",
-                eb * 8
-            );
-        }
-    }
-    s.push_str("}\n");
-    s
+    wgsl_1d(&[("X", "u32")], &[("Y", if eb < 4 { "atomic<u32>" } else { "u32" })], rd_fn(eb), "pu(0u)", &body)
 }
-
-/// `Y[t] = t even ? p0 : p1` over `n` words. Params: 0 = words, 1 = p0, 2 = p1.
-const FILL_SRC: &str = "@group(0) @binding(1) var<storage, read_write> Y: array<u32>;\n\
-@compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n\
-  let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) { return; } Y[t] = select(pu(1u), pu(2u), (t & 1u) == 1u);\n}\n";
 
 /// Conversions shared by casts (paired with `WGSL_ISNAN1`, `FN_F16_ENCODE`, `FN_F16_DECODE`).
 const CAST_FNS: &str = "\
@@ -393,14 +383,16 @@ fn gen_cast(spec: &Spec) -> String {
 
 /// Atomic float scatter-add: MODE 0 index_add, 1 scatter_add. Spec: MODE, IDX64.
 fn gen_scatter_add(spec: &Spec) -> String {
-    let idx_expr = if spec.get_u32("MODE", 0) == 0 { "index_at(t % l, size)" } else { "index_at(e, size)" };
-    format!(
-        "{}{IDX_FNS}{}{FN_ATOMIC_ADD}{WGSL_MAIN_1D}\
-         \x20 let e = linear_id(wid, nwg, lid, 256u); if (e >= pu(0u)) {{ return; }}\n\
-         \x20 let size = pu(1u); let inner = pu(2u); let l = pu(3u); let j = e % inner; let t = e / inner;\n\
-         \x20 let v = {idx_expr}; if (v != BAD) {{ add(((t / l) * size + v) * inner + j, SRC[e]); }}\n}}\n",
-        emit_binds(&[("SRC", "f32"), ("IDX", "u32")], &[("Y", "atomic<u32>")]),
-        index_at_fn(spec.get_bool("IDX64")),
+    let idx_expr = if spec.get_u32("MODE", 0) == 0 { "index_at(t % l, size)" } else { "index_at(i, size)" };
+    wgsl_1d(
+        &[("SRC", "f32"), ("IDX", "u32")],
+        &[("Y", "atomic<u32>")],
+        &format!("{IDX_FNS}{}{FN_ATOMIC_ADD}", index_at_fn(spec.get_bool("IDX64"))),
+        "pu(0u)",
+        &format!(
+            "  let size = pu(1u); let inner = pu(2u); let l = pu(3u); let j = i % inner; let t = i / inner;\n\
+             \x20 let v = {idx_expr}; if (v != BAD) {{ add(((t / l) * size + v) * inner + j, SRC[i]); }}\n"
+        ),
     )
 }
 
@@ -408,7 +400,9 @@ use Access::{Read as R, ReadWrite as RW};
 
 static MOVE: KernelDef = KernelDef::generated("move", &[R, R, RW], gen_move);
 static SCATTER: KernelDef = KernelDef::generated("scatter", &[R, RW], gen_scatter);
-static FILL: KernelDef = KernelDef::fixed("fill", &[RW], FILL_SRC);
+static FILL: KernelDef = KernelDef::generated("fill", &[RW], |_| {
+    wgsl_1d(&[], &[("Y", "u32")], "", "pu(0u)", "  Y[i] = select(pu(1u), pu(2u), (i & 1u) == 1u);\n")
+});
 static CAST: KernelDef = KernelDef::generated("cast_any", &[R, RW], gen_cast);
 static SCATTER_ADD: KernelDef = KernelDef::generated("scatter_add", &[R, R, RW], gen_scatter_add);
 
@@ -423,6 +417,15 @@ pub(crate) fn push_dims(mut p: Params, at: usize, v: &[usize], fill: usize) -> R
     p = p.at(at);
     for i in 0..MAX_RANK {
         p = p.uz(v.get(i).copied().unwrap_or(fill))?;
+    }
+    Ok(p)
+}
+
+/// Pack the dimensions and each view's strides into one parameter block.
+pub(crate) fn push_dims_all(mut p: Params, dims: &[usize], strides: &[&[usize]]) -> Result<Params> {
+    p = push_dims(p, 4, dims, 1)?;
+    for (i, st) in strides.iter().enumerate() {
+        p = push_dims(p, 12 + i * MAX_RANK, st, 0)?;
     }
     Ok(p)
 }
@@ -472,7 +475,7 @@ pub fn gather_strided(
         .u32("RANK", dims.len() as u32)
         .bool("IDX64", false);
     let k = ctx.kernel(&MOVE, spec)?;
-    let p = push_dims(push_dims(Params::new().uz(n)?.uz(view.offset)?, 4, &dims, 1)?, 12, st, 0)?;
+    let p = push_dims_all(Params::new().uz(n)?.uz(view.offset)?, &dims, &[st])?;
     ctx.dispatch(&k, &[src, ctx.dummy(), dst], &p, ctx.grid_1d(threads(elem, n), 256)?)
 }
 
@@ -516,8 +519,7 @@ pub fn scatter_strided(
     check_rank("scatter_strided", dims.len())?;
     let k =
         ctx.kernel(&SCATTER, Spec::new().u32("EB", elem.bytes() as u32).u32("RANK", dims.len() as u32))?;
-    let p = Params::new().uz(n)?.uz(src_view.offset)?.uz(dst_view.offset)?;
-    let p = push_dims(push_dims(push_dims(p, 4, &dims, 1)?, 12, ss, 0)?, 20, ds, 0)?;
+    let p = push_dims_all(Params::new().uz(n)?.uz(src_view.offset)?.uz(dst_view.offset)?, &dims, &[ss, ds])?;
     ctx.dispatch(&k, &[src, dst], &p, ctx.grid_1d(n as u64, 256)?)
 }
 
@@ -642,7 +644,7 @@ fn move_indexed_impl(
     let fast = if mode == 1 {
         fast::try_index_select_vec4(ctx, elem, x, (outer, d, inner), idx, out, n)?
     } else {
-        fast::try_gather_op_vec4(ctx, elem, x, (outer, d, inner), idx, l, out, n)?
+        fast::try_idx_vec4(ctx, 2, elem, (outer, d, inner), idx, l, n, &[x, idx.buf, out])?
     };
     if fast {
         return Ok(());
@@ -702,7 +704,7 @@ fn scatter_add_impl(
     if n == 0 {
         return Ok(());
     }
-    if fast::try_add_vec4(ctx, mode, out, (outer, d, inner), idx, l, src, n)? {
+    if fast::try_idx_vec4(ctx, mode, Elem::F32, (outer, d, inner), idx, l, n, &[src, idx.buf, out])? {
         return Ok(());
     }
     let k = ctx.kernel(&SCATTER_ADD, Spec::new().u32("MODE", mode).bool("IDX64", idx.i64))?;
@@ -710,7 +712,8 @@ fn scatter_add_impl(
     ctx.dispatch(&k, &[src, idx.buf, out], &p, ctx.grid_1d(n as u64, 256)?)
 }
 
-fn check_buf_elems(buf: &wgpu::Buffer, elems: usize, elem: Elem, what: &str) -> Result<()> {
+/// Validate the storage required by a strided element format.
+pub(crate) fn check_buf_elems(buf: &wgpu::Buffer, elems: usize, elem: Elem, what: &str) -> Result<()> {
     let need = elem.buffer_bytes(elems)?;
     if buf.size() < need {
         return Err(shape_err(format!(

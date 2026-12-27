@@ -56,24 +56,8 @@ pub struct EwInput<'a> {
 /// Op code and scalar parameters `(a, b)` of a unary op in `push_ew_op`.
 fn unary_code(op: UnaryOp) -> Result<(u32, f32, f32)> {
     use UnaryOp::*;
-    Ok(match op {
-        Neg => (0, 0.0, 0.0),
-        Abs => (1, 0.0, 0.0),
-        Exp => (2, 0.0, 0.0),
-        Log => (3, 0.0, 0.0),
-        Sqrt => (4, 0.0, 0.0),
-        Rsqrt => (5, 0.0, 0.0),
-        Recip => (6, 0.0, 0.0),
-        Square => (7, 0.0, 0.0),
-        Sin => (8, 0.0, 0.0),
-        Cos => (9, 0.0, 0.0),
-        Tanh => (10, 0.0, 0.0),
-        Sigmoid => (11, 0.0, 0.0),
-        Silu => (12, 0.0, 0.0),
-        Relu => (13, 0.0, 0.0),
+    let (code, a, b) = match op {
         LeakyRelu(a) => (14, a, 0.0),
-        Hardswish => (15, 0.0, 0.0),
-        Softplus => (16, 0.0, 0.0),
         Clamp(lo, hi) => (17, lo, hi),
         PowScalar(p) => (18, p, 0.0),
         AddScalar(c) => (19, c, 0.0),
@@ -83,33 +67,41 @@ fn unary_code(op: UnaryOp) -> Result<(u32, f32, f32)> {
         DivScalar(c) => (23, c, 0.0),
         MaxScalar(c) => (24, c, 0.0),
         MinScalar(c) => (25, c, 0.0),
-        Floor => (26, 0.0, 0.0),
-        Ceil => (27, 0.0, 0.0),
-        Round => (28, 0.0, 0.0),
-        Sign => (29, 0.0, 0.0),
-        Gelu => (30, 0.0, 0.0),
-        _ => return Err(GpuError::Unsupported("unary op")),
-    })
+        other => {
+            const SIMPLE: &[(UnaryOp, u32)] = &[
+                (Neg, 0),
+                (Abs, 1),
+                (Exp, 2),
+                (Log, 3),
+                (Sqrt, 4),
+                (Rsqrt, 5),
+                (Recip, 6),
+                (Square, 7),
+                (Sin, 8),
+                (Cos, 9),
+                (Tanh, 10),
+                (Sigmoid, 11),
+                (Silu, 12),
+                (Relu, 13),
+                (Hardswish, 15),
+                (Softplus, 16),
+                (Floor, 26),
+                (Ceil, 27),
+                (Round, 28),
+                (Sign, 29),
+                (Gelu, 30),
+            ];
+            let c = SIMPLE.iter().find(|&&(k, _)| k == other).ok_or(GpuError::Unsupported("unary op"))?.1;
+            (c, 0.0, 0.0)
+        }
+    };
+    Ok((code, a, b))
 }
 
 fn binary_code(op: BinaryOp) -> Result<u32> {
     use BinaryOp::*;
-    Ok(match op {
-        Add => 0,
-        Sub => 1,
-        Mul => 2,
-        Div => 3,
-        Pow => 4,
-        Maximum => 5,
-        Minimum => 6,
-        Eq => 7,
-        Ne => 8,
-        Gt => 9,
-        Ge => 10,
-        Lt => 11,
-        Le => 12,
-        _ => return Err(GpuError::Unsupported("binary op")),
-    })
+    const OPS: &[BinaryOp] = &[Add, Sub, Mul, Div, Pow, Maximum, Minimum, Eq, Ne, Gt, Ge, Lt, Le];
+    OPS.iter().position(|&o| o == op).map(|i| i as u32).ok_or(GpuError::Unsupported("binary op"))
 }
 
 // Helper dependency bitflags for `push_ew_op`.

@@ -11,8 +11,8 @@
 
 use super::detect::common_prelude;
 use super::{
-    WGSL_ISNAN1, check_buf, check_storage_slots, emit_binds, prod, scalar_io, strided, use_subgroups,
-    wg256_entry, wg256_reduce_sum_fn,
+    WGSL_ISNAN1, check_buf, check_dtypes, check_storage_slots, emit_binds, prod, push_uz, scalar_io,
+    spec_f16_flags, strided, use_subgroups, wg256_entry, wg256_reduce_sum_fn,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -57,13 +57,30 @@ fn softplus_safe(x: f32) -> f32 {\n\
   return max(x, 0.0) + log1p_unit(fexp(-abs(x)));\n\
 }\n";
 
-const LOAD_SH_Z18: &str = "\
-for (var idx = lid; idx < 324u; idx += 256u) {\n\
-  let ly = idx / 18u; let lx = idx - ly * 18u;\n\
-  let sy = i32(ty0 + ly) - 1; let sx = i32(tx0 + lx) - 1;\n\
-  if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) { sh_z[idx] = CL(CLS[base + u32(sy) * w + u32(sx)]); }\n\
-  else { sh_z[idx] = 0.0; }\n\
-}\n";
+fn emit_sh_tile_load(dim: u32, halo: u32, dst: &str, expr: &str) -> String {
+    format!(
+        "for (var idx = lid; idx < {}u; idx += 256u) {{\n\
+         \x20 let ly = idx / {dim}u; let lx = idx - ly * {dim}u;\n\
+         \x20 let sy = i32(ty0 + ly) - {halo}; let sx = i32(tx0 + lx) - {halo};\n\
+         \x20 if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {{ let off = u32(sy) * w + u32(sx); {dst}[idx] = {expr}; }}\n\
+         \x20 else {{ {dst}[idx] = 0.0; }}\n}}\n",
+        dim * dim
+    )
+}
+
+fn tile_hdr(has_c: bool) -> String {
+    let tail = if has_c {
+        "let p = tmp / tiles_y; let b_idx = p / c_dim; let c_idx = p - b_idx * c_dim; let base = p * hw;"
+    } else {
+        "let b_idx = tmp / tiles_y;"
+    };
+    format!(
+        "let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
+         let c_dim = pu(1u); let h = pu(2u); let w = pu(3u); let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
+         let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x; let ty = tmp % tiles_y;\n\
+         let tx0 = tx * 16u; let ty0 = ty * 16u; let hw = h * w; {tail}\n"
+    )
+}
 
 const MAX3X3_SH_Z18: &str = "\
 let z = sh_z[(ly + 1u) * 18u + (lx + 1u)]; var best = z;\n\
@@ -76,13 +93,6 @@ for (var dy = y0; dy < y1; dy++) {\n\
     let v = sh_z[row + dx]; if (v > best || (isnan1(v) && !isnan1(best))) { best = v; }\n\
   }\n\
 }\n";
-
-const TILE_HDR: &str = "\
-let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
-let c_dim = pu(1u); let h = pu(2u); let w = pu(3u); let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
-let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x; let ty = tmp % tiles_y; let p = tmp / tiles_y;\n\
-let b_idx = p / c_dim; let c_idx = p - b_idx * c_dim;\n\
-let tx0 = tx * 16u; let ty0 = ty * 16u; let hw = h * w; let base = p * hw;\n";
 
 const ALPHA_FINISH: &str = "\
 let tile_sum = wg_sum(lid, sgid, lane, alpha_term);\n\
@@ -109,7 +119,7 @@ fn gen_fwd(spec: &Spec) -> String {
     format!(
         "{}{}var<workgroup> sh_z: array<f32, 324>;\n\
          fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, _sgid: u32, _lane: u32) {{\n\
-           {TILE_HDR}if (valid) {{ {LOAD_SH_Z18} }} workgroupBarrier(); if (!valid) {{ return; }}\n\
+           {}if (valid) {{ {} }} workgroupBarrier(); if (!valid) {{ return; }}\n\
            let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx;\n\
            if (iy < h && ix < w) {{\n\
              {MAX3X3_SH_Z18}\
@@ -120,8 +130,19 @@ fn gen_fwd(spec: &Spec) -> String {
          }}{}",
         ps_prelude(spec, true, false, false),
         emit_binds(&[("CLS", "CE"), ("ALPHA", "AE"), ("GATE", "GE")], &[("OUT", "CE")]),
+        tile_hdr(true),
+        emit_sh_tile_load(18, 1, "sh_z", "CL(CLS[base + off])"),
         wg256_entry("run", false),
     )
+}
+
+fn wg_red_decl(sg: bool) -> String {
+    let n = if sg { 8 } else { 256 };
+    format!("var<workgroup> sh_red: array<f32, {n}>;\n{}", wg256_reduce_sum_fn("wg_sum", "sh_red", sg, false))
+}
+
+fn tile_params(n_tiles: usize, cfg: PeakSuppressConfig, tiles_x: usize, tiles_y: usize) -> Result<Params> {
+    push_uz(Params::new(), &[n_tiles, cfg.c, cfg.h, cfg.w, tiles_x, tiles_y])
 }
 
 fn gen_bwd_cls_impl(spec: &Spec, write_alpha: bool) -> String {
@@ -130,15 +151,7 @@ fn gen_bwd_cls_impl(spec: &Spec, write_alpha: bool) -> String {
     if write_alpha {
         rws.push(("PART_ALPHA", "f32"));
     }
-    let red_hdr = if write_alpha {
-        let n_red = if sg { 8 } else { 256 };
-        format!(
-            "var<workgroup> sh_red: array<f32, {n_red}>;\n{}",
-            wg256_reduce_sum_fn("wg_sum", "sh_red", sg, false)
-        )
-    } else {
-        String::new()
-    };
+    let red_hdr = if write_alpha { wg_red_decl(sg) } else { String::new() };
     let alpha_accum = if write_alpha {
         "let wy = win_q / w; let wx = win_q - wy * w;\n\
          let m_q = sh_z[u32(i32(wy) - i32(ty0) + 2) * 20u + u32(i32(wx) - i32(tx0) + 2)];\n\
@@ -150,18 +163,7 @@ fn gen_bwd_cls_impl(spec: &Spec, write_alpha: bool) -> String {
     format!(
         "{}{}var<workgroup> sh_z: array<f32, 400>;\nvar<workgroup> sh_dg: array<f32, 324>;\nvar<workgroup> sh_idx: array<u32, 324>;\n{red_hdr}\
          fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-           {TILE_HDR}if (valid) {{\n\
-             for (var idx = lid; idx < 400u; idx += 256u) {{\n\
-               let ly = idx / 20u; let lx = idx - ly * 20u; let sy = i32(ty0 + ly) - 2; let sx = i32(tx0 + lx) - 2;\n\
-               if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {{ sh_z[idx] = CL(CLS[base + u32(sy) * w + u32(sx)]); }} else {{ sh_z[idx] = 0.0; }}\n\
-             }}\n\
-             let g_base = b_idx * hw;\n\
-             for (var idx = lid; idx < 324u; idx += 256u) {{\n\
-               let ly = idx / 18u; let lx = idx - ly * 18u; let sy = i32(ty0 + ly) - 1; let sx = i32(tx0 + lx) - 1;\n\
-               if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {{ let off = u32(sy) * w + u32(sx); sh_dg[idx] = DYL(GRAD[base + off]) * sigmoid_f(GL(GATE[g_base + off])); }}\n\
-               else {{ sh_dg[idx] = 0.0; }}\n\
-             }}\n\
-           }}\n\
+           {}if (valid) {{\n{}let g_base = b_idx * hw;\n{}}}\n\
            workgroupBarrier();\n\
            if (valid) {{\n\
              for (var idx = lid; idx < 324u; idx += 256u) {{\n\
@@ -200,17 +202,19 @@ fn gen_bwd_cls_impl(spec: &Spec, write_alpha: bool) -> String {
          }}{}",
         ps_prelude(spec, true, false, true),
         emit_binds(&[("CLS", "CE"), ("ALPHA", "AE"), ("GATE", "GE"), ("GRAD", "DYE")], &rws),
+        tile_hdr(true),
+        emit_sh_tile_load(20, 2, "sh_z", "CL(CLS[base + off])"),
+        emit_sh_tile_load(18, 1, "sh_dg", "DYL(GRAD[base + off]) * sigmoid_f(GL(GATE[g_base + off]))"),
         wg256_entry("run", sg),
     )
 }
 
 fn gen_bwd_alpha_part(spec: &Spec) -> String {
     let sg = spec.is_subgroups();
-    let n_red = if sg { 8 } else { 256 };
     format!(
-        "{}{}var<workgroup> sh_z: array<f32, 324>;\nvar<workgroup> sh_red: array<f32, {n_red}>;\n{}\
+        "{}{}var<workgroup> sh_z: array<f32, 324>;\n{}\
          fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-           {TILE_HDR}if (valid) {{ {LOAD_SH_Z18} }} workgroupBarrier();\n\
+           {}if (valid) {{ {} }} workgroupBarrier();\n\
            let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx; var alpha_term = 0.0;\n\
            if (valid && iy < h && ix < w) {{\n\
              {MAX3X3_SH_Z18}let off = iy * w + ix;\n\
@@ -223,16 +227,17 @@ fn gen_bwd_alpha_part(spec: &Spec) -> String {
             &[("CLS", "CE"), ("ALPHA", "AE"), ("GATE", "GE"), ("GRAD", "DYE")],
             &[("PART_ALPHA", "f32")]
         ),
-        wg256_reduce_sum_fn("wg_sum", "sh_red", sg, false),
+        wg_red_decl(sg),
+        tile_hdr(true),
+        emit_sh_tile_load(18, 1, "sh_z", "CL(CLS[base + off])"),
         wg256_entry("run", sg),
     )
 }
 
 fn gen_bwd_alpha_reduce(spec: &Spec) -> String {
     let (a_f16, sg) = (spec.is_f16() && spec.get_bool("A_F16"), spec.is_subgroups());
-    let n_red = if sg { 8 } else { 256 };
     format!(
-        "{}{}{}var<workgroup> sh_red: array<f32, {n_red}>;\n{}\
+        "{}{}{}{}\
          fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
            let c_idx = wid.y * nwg.x + wid.x; let valid = c_idx < pu(0u); let tiles_per_c = pu(1u); var s = 0.0;\n\
            if (valid) {{ let base = c_idx * tiles_per_c; for (var i = lid; i < tiles_per_c; i += 256u) {{ s += PART[base + i]; }} }}\n\
@@ -242,7 +247,7 @@ fn gen_bwd_alpha_reduce(spec: &Spec) -> String {
         common_prelude(WGSL_ISNAN1),
         scalar_io("AE", "AL", None, a_f16),
         emit_binds(&[("PART", "f32"), ("ALPHA", "AE")], &[("D_ALPHA", "f32")]),
-        wg256_reduce_sum_fn("wg_sum", "sh_red", sg, false),
+        wg_red_decl(sg),
         wg256_entry("run", sg),
     )
 }
@@ -251,15 +256,11 @@ fn gen_bwd_gate(spec: &Spec) -> String {
     format!(
         "{}{}var<workgroup> sh_z: array<f32, 324>;\n\
          fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, _sgid: u32, _lane: u32) {{\n\
-           let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
-           let c_dim = pu(1u); let h = pu(2u); let w = pu(3u); let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
-           let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x; let ty = tmp % tiles_y; let b_idx = tmp / tiles_y;\n\
-           let tx0 = tx * 16u; let ty0 = ty * 16u; let hw = h * w;\n\
-           let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx;\n\
+           {}let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx;\n\
            let in_px = valid && iy < h && ix < w; var acc = 0.0;\n\
            for (var c_idx = 0u; c_idx < c_dim; c_idx++) {{\n\
              let base = (b_idx * c_dim + c_idx) * hw;\n\
-             if (valid) {{ {LOAD_SH_Z18} }} workgroupBarrier();\n\
+             if (valid) {{ {} }} workgroupBarrier();\n\
              if (in_px) {{\n\
                {MAX3X3_SH_Z18}\
                acc -= (DYL(GRAD[base + iy * w + ix]) * softplus_safe(AL(ALPHA[c_idx]))) * (best - z);\n\
@@ -270,6 +271,8 @@ fn gen_bwd_gate(spec: &Spec) -> String {
          }}{}",
         ps_prelude(spec, false, true, true),
         emit_binds(&[("CLS", "CE"), ("ALPHA", "AE"), ("GATE", "GE"), ("GRAD", "DYE")], &[("D_GATE", "GE")]),
+        tile_hdr(false),
+        emit_sh_tile_load(18, 1, "sh_z", "CL(CLS[base + off])"),
         wg256_entry("run", false),
     )
 }
@@ -289,9 +292,7 @@ static PEAK_SUPPRESS_BWD_GATE: KernelDef =
     KernelDef::generated("peak_suppress_bwd_gate", &[R, R, R, R, RW], gen_bwd_gate);
 
 fn validate_cfg(ctx: &GpuContext, cfg: PeakSuppressConfig, op: &'static str) -> Result<(usize, usize)> {
-    check_dtype(ctx, cfg.cls_dtype, op)?;
-    check_dtype(ctx, cfg.alpha_dtype, op)?;
-    check_dtype(ctx, cfg.gate_dtype, op)?;
+    check_dtypes(ctx, &[cfg.cls_dtype, cfg.alpha_dtype, cfg.gate_dtype], op)?;
     let hw = prod(&[cfg.h, cfg.w])?;
     let total = prod(&[cfg.b, cfg.c, hw])?;
     let gate_n = prod(&[cfg.b, hw])?;
@@ -302,6 +303,16 @@ fn validate_cfg(ctx: &GpuContext, cfg: PeakSuppressConfig, op: &'static str) -> 
         return Err(GpuError::Limit(format!("{op}: tensor too large for 32-bit indexing")));
     }
     Ok((total, gate_n))
+}
+
+fn ps_spec(cfg: PeakSuppressConfig, grad_dtype: Option<DType>) -> Spec {
+    let flags = [
+        ("C_F16", cfg.cls_dtype == DType::F16),
+        ("A_F16", cfg.alpha_dtype == DType::F16),
+        ("G_F16", cfg.gate_dtype == DType::F16),
+        ("DY_F16", grad_dtype == Some(DType::F16)),
+    ];
+    spec_f16_flags(Spec::new(), &flags[..if grad_dtype.is_some() { 4 } else { 3 }])
 }
 
 /// Fused single-dispatch `PeakSuppress` forward pass: `cls [B, C, H, W]` → `out [B, C, H, W]`.
@@ -326,17 +337,10 @@ pub fn peak_suppress_forward(
     let (tiles_x, tiles_y) = (cfg.w.div_ceil(16), cfg.h.div_ceil(16));
     let total_tiles = prod(&[cfg.b, cfg.c, tiles_y, tiles_x])?;
     if total_tiles > u32::MAX as usize {
-        return Err(GpuError::Limit("peak_suppress: tile count exceeds u32".into()));
+        return Err(GpuError::Limit(format!("{OP}: tile count exceeds u32")));
     }
-    let any_f16 =
-        cfg.cls_dtype == DType::F16 || cfg.alpha_dtype == DType::F16 || cfg.gate_dtype == DType::F16;
-    let spec = Spec::new()
-        .f16(any_f16)
-        .bool("C_F16", cfg.cls_dtype == DType::F16)
-        .bool("A_F16", cfg.alpha_dtype == DType::F16)
-        .bool("G_F16", cfg.gate_dtype == DType::F16);
-    let k = ctx.kernel(&PEAK_SUPPRESS_FWD, spec)?;
-    let p = Params::new().uz(total_tiles)?.uz(cfg.c)?.uz(cfg.h)?.uz(cfg.w)?.uz(tiles_x)?.uz(tiles_y)?;
+    let k = ctx.kernel(&PEAK_SUPPRESS_FWD, ps_spec(cfg, None))?;
+    let p = tile_params(total_tiles, cfg, tiles_x, tiles_y)?;
     ctx.dispatch(&k, &[cls, alpha, gate, out], &p, ctx.grid_1d(total_tiles as u64, 1)?)
 }
 
@@ -393,61 +397,33 @@ pub fn peak_suppress_backward(
     let tiles_per_c = prod(&[cfg.b, tiles_y, tiles_x])?;
     let total_tiles = prod(&[cfg.c, tiles_per_c])?;
     if total_tiles > u32::MAX as usize {
-        return Err(GpuError::Limit("peak_suppress_backward: tile count exceeds u32".into()));
+        return Err(GpuError::Limit(format!("{OP}: tile count exceeds u32")));
     }
-    let any_f16 = cfg.cls_dtype == DType::F16
-        || cfg.alpha_dtype == DType::F16
-        || cfg.gate_dtype == DType::F16
-        || grad_dtype == DType::F16;
-    let base_spec = Spec::new()
-        .f16(any_f16)
-        .bool("C_F16", cfg.cls_dtype == DType::F16)
-        .bool("A_F16", cfg.alpha_dtype == DType::F16)
-        .bool("G_F16", cfg.gate_dtype == DType::F16)
-        .bool("DY_F16", grad_dtype == DType::F16);
+    let base_spec = ps_spec(cfg, Some(grad_dtype));
     let sg = use_subgroups(ctx);
 
-    let p_tiles = Params::new()
-        .uz(total_tiles)?
-        .uz(cfg.c)?
-        .uz(cfg.h)?
-        .uz(cfg.w)?
-        .uz(tiles_x)?
-        .uz(tiles_y)?
-        .uz(tiles_per_c)?;
+    let p_tiles = tile_params(total_tiles, cfg, tiles_x, tiles_y)?.uz(tiles_per_c)?;
     let grid_tiles = ctx.grid_1d(total_tiles as u64, 1)?;
 
     // Allocate partial alpha buffer only when `d_alpha` is requested and `tiles_per_c > 1`.
-    let part_alpha_buf = match out.d_alpha {
-        Some(_) if tiles_per_c > 1 => Some(ctx.alloc((total_tiles as u64) * 4)?),
-        _ => None,
-    };
-    let alpha_dst = match (&part_alpha_buf, out.d_alpha) {
-        (Some(buf), _) => Some(buf.raw()),
-        (None, Some(da)) => Some(da),
-        (None, None) => None,
-    };
+    let part_alpha_buf =
+        out.d_alpha.filter(|_| tiles_per_c > 1).map(|_| ctx.alloc((total_tiles as u64) * 4)).transpose()?;
+    let alpha_dst = part_alpha_buf.as_ref().map(|b| b.raw()).or(out.d_alpha);
 
-    match (out.d_cls, alpha_dst) {
-        (Some(dc), Some(pa)) if ctx.caps().max_storage_buffers >= 6 => {
-            let k = ctx.kernel(&PEAK_SUPPRESS_BWD_CLS_ALPHA, base_spec.clone().subgroups(sg))?;
-            ctx.dispatch(&k, &[cls, alpha, gate, grad, dc, pa], &p_tiles, grid_tiles)?;
-        }
-        (Some(dc), Some(pa)) => {
-            let k_c = ctx.kernel(&PEAK_SUPPRESS_BWD_CLS, base_spec.clone())?;
-            ctx.dispatch(&k_c, &[cls, alpha, gate, grad, dc], &p_tiles, grid_tiles)?;
-            let k_a = ctx.kernel(&PEAK_SUPPRESS_BWD_ALPHA_PART, base_spec.clone().subgroups(sg))?;
-            ctx.dispatch(&k_a, &[cls, alpha, gate, grad, pa], &p_tiles, grid_tiles)?;
-        }
-        (Some(dc), None) => {
+    if let (Some(dc), Some(pa)) = (out.d_cls, alpha_dst)
+        && ctx.caps().max_storage_buffers >= 6
+    {
+        let k = ctx.kernel(&PEAK_SUPPRESS_BWD_CLS_ALPHA, base_spec.clone().subgroups(sg))?;
+        ctx.dispatch(&k, &[cls, alpha, gate, grad, dc, pa], &p_tiles, grid_tiles)?;
+    } else {
+        if let Some(dc) = out.d_cls {
             let k = ctx.kernel(&PEAK_SUPPRESS_BWD_CLS, base_spec.clone())?;
             ctx.dispatch(&k, &[cls, alpha, gate, grad, dc], &p_tiles, grid_tiles)?;
         }
-        (None, Some(pa)) => {
+        if let Some(pa) = alpha_dst {
             let k = ctx.kernel(&PEAK_SUPPRESS_BWD_ALPHA_PART, base_spec.clone().subgroups(sg))?;
             ctx.dispatch(&k, &[cls, alpha, gate, grad, pa], &p_tiles, grid_tiles)?;
         }
-        (None, None) => {}
     }
 
     if let (Some(part_buf), Some(da)) = (&part_alpha_buf, out.d_alpha) {
@@ -456,13 +432,17 @@ pub fn peak_suppress_backward(
             &PEAK_SUPPRESS_BWD_ALPHA_REDUCE,
             Spec::new().f16(a_f16).bool("A_F16", a_f16).subgroups(sg),
         )?;
-        let p_red = Params::new().uz(cfg.c)?.uz(tiles_per_c)?;
-        ctx.dispatch(&k_red, &[part_buf.raw(), alpha, da], &p_red, ctx.grid_1d(cfg.c as u64, 1)?)?;
+        ctx.dispatch(
+            &k_red,
+            &[part_buf.raw(), alpha, da],
+            &Params::new().uz(cfg.c)?.uz(tiles_per_c)?,
+            ctx.grid_1d(cfg.c as u64, 1)?,
+        )?;
     }
 
     if let Some(dg) = out.d_gate {
         let k_g = ctx.kernel(&PEAK_SUPPRESS_BWD_GATE, base_spec)?;
-        let p_g = Params::new().uz(tiles_per_c)?.uz(cfg.c)?.uz(cfg.h)?.uz(cfg.w)?.uz(tiles_x)?.uz(tiles_y)?;
+        let p_g = tile_params(tiles_per_c, cfg, tiles_x, tiles_y)?;
         ctx.dispatch(&k_g, &[cls, alpha, gate, grad, dg], &p_g, ctx.grid_1d(tiles_per_c as u64, 1)?)?;
     }
     Ok(())
@@ -486,6 +466,11 @@ mod tests {
     use super::*;
     use crate::tests::{assert_close, read_pod, sg_guard, upload_pod};
 
+    fn f32_cfg(b: usize, c: usize, h: usize, w: usize) -> PeakSuppressConfig {
+        let dt = DType::F32;
+        PeakSuppressConfig { b, c, h, w, cls_dtype: dt, alpha_dtype: dt, gate_dtype: dt }
+    }
+
     #[test]
     fn peak_suppress_portable_no_subgroup_parity_against_cpu() {
         let Some(ctx) = crate::tests::ctx() else { return };
@@ -499,84 +484,59 @@ mod tests {
             let alpha = Tensor::rand_uniform([c], -2.0, 2.5, &mut rng);
             let gate = Tensor::rand_uniform([b, 1, h, w], -2.5, 2.5, &mut rng);
             let dy = Tensor::rand_uniform([b, c, h, w], -1.0, 1.0, &mut rng);
-
-            let (cc, ac, gc) = (
-                cls.detach().requires_grad_(),
-                alpha.detach().requires_grad_(),
-                gate.detach().requires_grad_(),
-            );
+            let [cc, ac, gc] = [&cls, &alpha, &gate].map(|t| t.detach().requires_grad_());
             let y_cpu = cc.peak_suppress(&ac, &gc).unwrap();
             let g_cpu = y_cpu.backward_with(&dy).unwrap();
             let y_ref = y_cpu.to_vec::<f32>().unwrap();
-            let dc_ref = g_cpu.get(&cc).unwrap().to_vec::<f32>().unwrap();
-            let da_ref = g_cpu.get(&ac).unwrap().to_vec::<f32>().unwrap();
-            let dg_ref = g_cpu.get(&gc).unwrap().to_vec::<f32>().unwrap();
+            let [dc_ref, da_ref, dg_ref] =
+                [&cc, &ac, &gc].map(|t| g_cpu.get(t).unwrap().to_vec::<f32>().unwrap());
 
-            let cls_buf = upload_pod(&ctx, &cls.to_vec::<f32>().unwrap());
-            let alpha_buf = upload_pod(&ctx, &alpha.to_vec::<f32>().unwrap());
-            let gate_buf = upload_pod(&ctx, &gate.to_vec::<f32>().unwrap());
-            let dy_buf = upload_pod(&ctx, &dy.to_vec::<f32>().unwrap());
-
-            let total = b * c * h * w;
-            let gate_n = b * h * w;
-            let cfg = PeakSuppressConfig {
-                b,
-                c,
-                h,
-                w,
-                cls_dtype: DType::F32,
-                alpha_dtype: DType::F32,
-                gate_dtype: DType::F32,
-            };
+            let [cb, ab, gb, dyb] =
+                [&cls, &alpha, &gate, &dy].map(|t| upload_pod(&ctx, &t.to_vec::<f32>().unwrap()));
+            let (total, gate_n, cfg) = (b * c * h * w, b * h * w, f32_cfg(b, c, h, w));
+            let alloc = |n| ctx.alloc(DType::F32.bytes(n)).unwrap();
 
             for portable in [false, true] {
                 let _sg = sg_guard(portable);
-                if portable {
-                    assert!(!use_subgroups(&ctx));
-                }
-                let out_buf = ctx.alloc(DType::F32.bytes(total)).unwrap();
-                peak_suppress_forward(
-                    &ctx,
-                    cls_buf.raw(),
-                    alpha_buf.raw(),
-                    gate_buf.raw(),
-                    out_buf.raw(),
-                    cfg,
-                )
-                .unwrap();
-                let y_got = read_pod::<f32>(&ctx, out_buf.raw(), total);
-                assert_close(&y_got, &y_ref, 1e-5, 1e-5, &format!("fwd {b}x{c}x{h}x{w} portable={portable}"));
+                assert!(!portable || !use_subgroups(&ctx));
+                let out_buf = alloc(total);
+                peak_suppress_forward(&ctx, cb.raw(), ab.raw(), gb.raw(), out_buf.raw(), cfg).unwrap();
+                let ftag = format!("fwd {b}x{c}x{h}x{w} portable={portable}");
+                assert_close(&read_pod::<f32>(&ctx, out_buf.raw(), total), &y_ref, 1e-5, 1e-5, &ftag);
 
                 // `[true, true, true]` hits `bwd_cls_alpha` (+ `bwd_alpha_reduce` on multi-tile);
                 // `[false, true, false]` hits `bwd_alpha_part` (+ `bwd_alpha_reduce` on multi-tile).
                 for need in [[true, true, true], [false, true, false]] {
-                    let dc_buf = need[0].then(|| ctx.alloc(DType::F32.bytes(total)).unwrap());
-                    let da_buf = need[1].then(|| ctx.alloc(DType::F32.bytes(c)).unwrap());
-                    let dg_buf = need[2].then(|| ctx.alloc(DType::F32.bytes(gate_n)).unwrap());
+                    let (dc_buf, da_buf, dg_buf) = (
+                        need[0].then(|| alloc(total)),
+                        need[1].then(|| alloc(c)),
+                        need[2].then(|| alloc(gate_n)),
+                    );
+                    let grad_out = PeakSuppressGradOut {
+                        d_cls: dc_buf.as_ref().map(|x| x.raw()),
+                        d_alpha: da_buf.as_ref().map(|x| x.raw()),
+                        d_gate: dg_buf.as_ref().map(|x| x.raw()),
+                    };
                     peak_suppress_backward(
                         &ctx,
-                        cls_buf.raw(),
-                        alpha_buf.raw(),
-                        gate_buf.raw(),
-                        dy_buf.raw(),
+                        cb.raw(),
+                        ab.raw(),
+                        gb.raw(),
+                        dyb.raw(),
                         DType::F32,
-                        PeakSuppressGradOut {
-                            d_cls: dc_buf.as_ref().map(|x| x.raw()),
-                            d_alpha: da_buf.as_ref().map(|x| x.raw()),
-                            d_gate: dg_buf.as_ref().map(|x| x.raw()),
-                        },
+                        grad_out,
                         cfg,
                     )
                     .unwrap();
                     let tag = format!("{b}x{c}x{h}x{w} portable={portable} need={need:?}");
-                    if let Some(dc) = &dc_buf {
-                        assert_close(&read_pod::<f32>(&ctx, dc.raw(), total), &dc_ref, 2e-5, 2e-5, &tag);
-                    }
-                    if let Some(da) = &da_buf {
-                        assert_close(&read_pod::<f32>(&ctx, da.raw(), c), &da_ref, 1e-4, 1e-4, &tag);
-                    }
-                    if let Some(dg) = &dg_buf {
-                        assert_close(&read_pod::<f32>(&ctx, dg.raw(), gate_n), &dg_ref, 2e-5, 2e-5, &tag);
+                    for (buf, want, tol) in [
+                        (dc_buf.as_ref(), &dc_ref[..], 2e-5),
+                        (da_buf.as_ref(), &da_ref[..], 1e-4),
+                        (dg_buf.as_ref(), &dg_ref[..], 2e-5),
+                    ] {
+                        if let Some(buf) = buf {
+                            assert_close(&read_pod::<f32>(&ctx, buf.raw(), want.len()), want, tol, tol, &tag);
+                        }
                     }
                 }
             }
@@ -586,26 +546,14 @@ mod tests {
     #[test]
     fn peak_suppress_validate_cfg_rejects_spatial_and_sentinel_limits() {
         let Some(ctx) = crate::tests::ctx() else { return };
-        let mk = |h, w| PeakSuppressConfig {
-            b: 0,
-            c: 1,
-            h,
-            w,
-            cls_dtype: DType::F32,
-            alpha_dtype: DType::F32,
-            gate_dtype: DType::F32,
-        };
-        assert!(matches!(
-            validate_cfg(&ctx, mk(i32::MAX as usize - 31, 1), "peak_suppress"),
-            Err(GpuError::Limit(_))
-        ));
-        assert!(matches!(
-            validate_cfg(&ctx, mk(1, i32::MAX as usize - 31), "peak_suppress"),
-            Err(GpuError::Limit(_))
-        ));
-        // 65535 * 65537 == 2^32 - 1 == u32::MAX (collides with `0xffffffffu` sentinel in `sh_idx`).
-        assert!(matches!(validate_cfg(&ctx, mk(65_535, 65_537), "peak_suppress"), Err(GpuError::Limit(_))));
-        assert!(validate_cfg(&ctx, mk(65_535, 65_536), "peak_suppress").is_ok());
+        for (h, w) in [(i32::MAX as usize - 31, 1), (1, i32::MAX as usize - 31), (65_535, 65_537)] {
+            // 65535 * 65537 == 2^32 - 1 == u32::MAX (collides with `0xffffffffu` sentinel in `sh_idx`).
+            assert!(matches!(
+                validate_cfg(&ctx, f32_cfg(0, 1, h, w), "peak_suppress"),
+                Err(GpuError::Limit(_))
+            ));
+        }
+        assert!(validate_cfg(&ctx, f32_cfg(0, 1, 65_535, 65_536), "peak_suppress").is_ok());
     }
 
     #[test]
@@ -619,9 +567,7 @@ mod tests {
             gen_bwd_alpha_reduce(&spec),
             gen_bwd_gate(&spec),
         ] {
-            assert!(!wgsl.contains("bitcast<f32>(0xff800000u)"), "const-eval -Inf forbidden by Tint");
-            assert!(!wgsl.contains("bitcast<f32>(0x7f800000u)"), "const-eval +Inf forbidden by Tint");
-            assert!(!wgsl.contains("bitcast<f32>(0x7fc00000u)"), "const-eval NaN forbidden by Tint");
+            crate::kernels::assert_no_const_nonfinite(&wgsl, "peak_suppress");
             assert!(!wgsl.contains("0xff800000u"), "PeakSuppress should not rely on -Inf sentinels");
             assert!(!wgsl.contains("neg_inf"), "PeakSuppress should not materialize runtime -Inf");
         }

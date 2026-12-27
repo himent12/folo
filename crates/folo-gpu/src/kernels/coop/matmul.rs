@@ -73,8 +73,24 @@ pub fn gemm(
     Ok(())
 }
 
+/// Encodes a validated GEMM on tensor cores. Returns `false` if build fails.
 #[allow(clippy::too_many_arguments)]
-fn encode_gemm_inner(
+pub(crate) fn encode_gemm(
+    ctx: &GpuContext,
+    d: &GemmDesc,
+    out: DType,
+    a: &wgpu::Buffer,
+    b: &wgpu::Buffer,
+    bias: &wgpu::Buffer,
+    c: &wgpu::Buffer,
+    cfg: Option<CoopConfig>,
+) -> Result<bool> {
+    encode_gemm_res(ctx, d, out, a, b, bias, None, c, cfg)
+}
+
+/// Encodes a validated GEMM on tensor cores (with optional dense residual `res`). Returns `false` if build fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_gemm_res(
     ctx: &GpuContext,
     d: &GemmDesc,
     out: DType,
@@ -108,37 +124,6 @@ fn encode_gemm_inner(
     let bufs = if res.is_some() { &bufs_5[..] } else { &bufs_5[..4] };
     ctx.dispatch(&k, bufs, &gemm_params(d)?, grid_mn(d.m, d.n, cfg.bm, cfg.bn, batch, u32::MAX as usize)?)?;
     Ok(true)
-}
-
-/// Encodes a validated GEMM on tensor cores. Returns `false` if the kernel failed to build.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_gemm(
-    ctx: &GpuContext,
-    d: &GemmDesc,
-    out: DType,
-    a: &wgpu::Buffer,
-    b: &wgpu::Buffer,
-    bias: &wgpu::Buffer,
-    c: &wgpu::Buffer,
-    cfg: Option<CoopConfig>,
-) -> Result<bool> {
-    encode_gemm_inner(ctx, d, out, a, b, bias, None, c, cfg)
-}
-
-/// [`encode_gemm`] adding dense residual `res` (same layout and `out` dtype as `C`) in F32 registers.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_gemm_res(
-    ctx: &GpuContext,
-    d: &GemmDesc,
-    out: DType,
-    a: &wgpu::Buffer,
-    b: &wgpu::Buffer,
-    bias: &wgpu::Buffer,
-    res: &wgpu::Buffer,
-    c: &wgpu::Buffer,
-    cfg: Option<CoopConfig>,
-) -> Result<bool> {
-    encode_gemm_inner(ctx, d, out, a, b, bias, Some(res), c, cfg)
 }
 
 /// [`encode_gemm`] with `B` read in place from row blocks in separate buffers (`crate::kernels::gemm_cat`).

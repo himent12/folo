@@ -9,7 +9,7 @@ use crate::kernels::gemm::shader::{
     CommonSpec, a_load_stmt, b_load_stmt, bias_col_vec4, emit_bindings, emit_c_store, emit_conv_setup,
     emit_header_offsets, emit_res_add, guarded_assign, load_dims, wgsl_ty,
 };
-use crate::pipeline::{Access, KernelDef, Source, Spec, SpecVal};
+use crate::pipeline::{Access, KernelDef, Spec, SpecVal};
 
 struct Lines {
     threads: u32,
@@ -349,10 +349,10 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
                     "    {{\n      let row = {row_e}; let e = {e_e};\n      var v = vec4<f32>(Cs[e], Cs[e + 1u], Cs[e + 2u], Cs[e + 3u]) * alpha;\n      {}{{",
                     if c.check_m { "if (row < M) " } else { "" }
                 );
-                match c.bias {
-                    1 => s.push_str("        v += vec4<f32>(f32(MBIAS[offBias + row]));\n"),
-                    2 => s.push_str("        v += bcol;\n"),
-                    _ => {}
+                if c.bias == 1 {
+                    s.push_str("        v += vec4<f32>(f32(MBIAS[offBias + row]));\n");
+                } else if c.bias == 2 {
+                    s.push_str("        v += bcol;\n");
                 }
                 if c.has_res {
                     emit_res_add(&mut s, "        ", "MRES", c.vc, c.check_n);
@@ -375,16 +375,12 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
 
 const R: Access = Access::Read;
 const RW: Access = Access::ReadWrite;
-macro_rules! cdef {
-    ($id:ident, $name:expr, $st:expr) => {
-        pub(crate) static $id: KernelDef =
-            KernelDef { name: $name, storage: $st, source: Source::Generated(gen_coop) };
-    };
-}
-cdef!(COOP, "coop_gemm", &[R, R, R, RW]);
-cdef!(COOP_SITES, "coop_gemm_sites", &[R, R, R, RW, R]);
-cdef!(COOP_RES, "coop_gemm_res", &[R, R, R, RW, R]);
-cdef!(COOP_CAT, "coop_gemm_cat", &[R, R, R, RW, R, R, R]);
+pub(crate) static COOP: KernelDef = KernelDef::generated("coop_gemm", &[R, R, R, RW], gen_coop);
+pub(crate) static COOP_SITES: KernelDef =
+    KernelDef::generated("coop_gemm_sites", &[R, R, R, RW, R], gen_coop);
+pub(crate) static COOP_RES: KernelDef = KernelDef::generated("coop_gemm_res", &[R, R, R, RW, R], gen_coop);
+pub(crate) static COOP_CAT: KernelDef =
+    KernelDef::generated("coop_gemm_cat", &[R, R, R, RW, R, R, R], gen_coop);
 
 #[cfg(test)]
 mod tests {
@@ -433,21 +429,10 @@ mod tests {
 
     #[test]
     fn col_major_tiles_emit_coop_load_and_skip_unused_axis_checks() {
-        let mut spec = coop_spec(CoopConfig::C64X64).u32("CONV_MODE", 0);
-        for (k, v) in [
-            ("VEC_A", true),
-            ("VEC_B", true),
-            ("VEC_C", true),
-            ("TRANS_A", true),
-            ("TRANS_B", true),
-            ("A_COL", true),
-            ("B_COL", true),
-            ("CHECK_M", false),
-            ("CHECK_N", true),
-            ("CHECK_K", false),
-        ] {
-            spec = spec.bool(k, v);
-        }
+        let spec = coop_spec(CoopConfig::C64X64)
+            .u32("CONV_MODE", 0)
+            .flags(&["VEC_A", "VEC_B", "VEC_C", "TRANS_A", "TRANS_B", "A_COL", "B_COL", "CHECK_N"], true)
+            .flags(&["CHECK_M", "CHECK_K"], false);
         let src = gen_coop(&spec);
         assert!(
             src.contains("coopLoad<coop_mat16x16<f16, A>>")

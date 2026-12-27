@@ -6,8 +6,10 @@ mod qkv_shader;
 
 pub use qkv::{QkvGradIn, QkvGradOut, QkvNormRopeConfig, qkv_qk_norm_rope2d_bwd, qkv_qk_norm_rope2d_fwd};
 
-use super::layer_norm::{check_storage_buf, check_u32_span};
-use super::{check_storage_slots, prod, vec_prelude, vec_prelude_f16};
+use super::{
+    check_storage_buf, check_storage_slots, check_u32_span, prod, spec_f16_flags, vec_prelude,
+    vec_prelude_f16,
+};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -129,8 +131,10 @@ pub fn rope2d(
     check_u32_span(prod(&[h, units_q])?, op)?;
     check_u32_span(prod(&[w, units_q])?, op)?;
 
-    let (x_f16, t_f16) = (x_dtype == DType::F16, table_dtype == DType::F16);
-    let spec = Spec::new().bool("VEC4", vec4).bool("X_F16", x_f16).bool("T_F16", t_f16).f16(x_f16 || t_f16);
+    let spec = spec_f16_flags(
+        Spec::new().bool("VEC4", vec4),
+        &[("X_F16", x_dtype == DType::F16), ("T_F16", table_dtype == DType::F16)],
+    );
     let k = ctx.kernel(&ROPE2D, spec)?;
     let p = Params::new().uz(total_units)?.uz(units_q)?.uz(h)?.uz(w)?.f(if inverse { -1.0 } else { 1.0 });
     ctx.dispatch(&k, &[x, cos_h, sin_h, cos_w, sin_w, y], &p, ctx.grid_1d(total_units as u64, 256)?)

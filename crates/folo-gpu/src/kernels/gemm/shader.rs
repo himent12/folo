@@ -657,19 +657,21 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
                         "    {{ let col = n0 + ({}u + tx) * 4u; var v = acc_{row_i}_{j} * alpha;",
                         j * wgx
                     );
-                    match c.bias {
-                        1 => s.push_str("      v += vec4<f32>(f32(BIAS[offBias + row]));\n"),
-                        2 => _ = writeln!(s, "      v += {};", bias_col_vec4("BIAS", c.check_n)),
-                        _ => {}
+                    if c.bias == 1 {
+                        s.push_str("      v += vec4<f32>(f32(BIAS[offBias + row]));\n");
+                    } else if c.bias == 2 {
+                        let _ = writeln!(s, "      v += {};", bias_col_vec4("BIAS", c.check_n));
                     }
                     if c.has_res {
                         emit_res_add(&mut s, "      ", "RES", c.vc, c.check_n);
                     }
                     s.push_str("      v = unary4(ACT, v, act_alpha);\n");
+                    let v_expr = if c_f16 { "vec4<f16>(v)" } else { "v" };
+                    let s_cast = |k: usize| if c_f16 { format!("f16(v[{k}])") } else { format!("v[{k}]") };
                     emit_c_store(
                         &mut s,
-                        ("      ", "C", if c_f16 { "vec4<f16>(v)" } else { "v" }),
-                        |k| if c_f16 { format!("f16(v[{k}])") } else { format!("v[{k}]") },
+                        ("      ", "C", v_expr),
+                        s_cast,
                         (c.vc, c.check_n, c.phase, c.up2x && !c.split),
                     );
                     s.push_str("    }\n");

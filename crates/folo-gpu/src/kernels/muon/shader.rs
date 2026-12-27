@@ -7,19 +7,43 @@ use std::sync::{Mutex, OnceLock};
 
 use super::post;
 use super::{MANY, STRIDE};
-use crate::kernels::WGSL_MAIN_1D;
+use crate::kernels::{WGSL_MAIN_1D, wgsl_tree256_sum};
 use crate::pipeline::{Access, KernelDef, Source, Spec};
 
-pub(super) fn mbinds(bs: &[(&str, bool, &str)]) -> String {
+/// Emit Muon storage bindings beginning at the supplied binding number.
+pub(super) fn mbinds_at(start: usize, bs: &[(&str, bool, &str)]) -> String {
     let mut s = String::new();
     for (i, &(n, rw, t)) in bs.iter().enumerate() {
         let a = if rw { "read_write" } else { "read" };
-        let _ = writeln!(s, "@group(0) @binding({}) var<storage, {a}> {n}: array<{t}>;", i + 1);
+        let _ = writeln!(s, "@group(0) @binding({}) var<storage, {a}> {n}: array<{t}>;", start + i);
     }
     s
 }
 
-pub(super) const RED256_SUM: &str = "  workgroupBarrier(); for (var h = 128u; h > 0u; h >>= 1u) { if (lid < h) { red[lid] += red[lid + h]; } workgroupBarrier(); }\n";
+/// Reserve binding zero for parameters and emit the remaining bindings.
+pub(super) fn mbinds(bs: &[(&str, bool, &str)]) -> String {
+    mbinds_at(1, bs)
+}
+
+/// Repeat one binding layout for every matrix in the dispatch.
+pub(super) fn emit_many_binds(
+    s: &mut String,
+    j: usize,
+    per_item: &[(&str, bool)],
+    tail: &[(&str, bool, &str)],
+) {
+    let k = per_item.len();
+    for t in 0..j {
+        for (i, &(pfx, rw)) in per_item.iter().enumerate() {
+            let a = if rw { "read_write" } else { "read" };
+            let _ =
+                write!(s, "@group(0) @binding({}) var<storage, {a}> {pfx}{t}: array<f32>; ", k * t + i + 1);
+        }
+        s.push('\n');
+    }
+    s.push_str(&mbinds_at(k * j + 1, tail));
+}
+
 pub(super) const ORIENT: &str = "fn oriented_pad(e: u32, r: u32, c: u32, ld_c: u32, trans: bool) -> u32 { if (trans) { return (e % r) * ld_c + e / r; } return (e / c) * ld_c + e % c; }\n";
 fn find_matrix(field: usize) -> String {
     format!(
@@ -71,21 +95,14 @@ pub(super) fn many_prologue(s: &mut String, j: usize, table_stride: usize) {
 fn gen_gather(spec: &Spec) -> String {
     let j = spec.get_u32("J", 1) as usize;
     let mut s = String::new();
-    for t in 0..j {
-        let _ = writeln!(
-            s,
-            "@group(0) @binding({}) var<storage, read> G{t}: array<f32>; @group(0) @binding({}) var<storage, read> M{t}: array<f32>;",
-            2 * t + 1,
-            2 * t + 2
-        );
-    }
-    let _ = writeln!(
-        s,
-        "@group(0) @binding({}) var<storage, read_write> X: array<f32>; @group(0) @binding({}) var<storage, read_write> PART: array<f32>; @group(0) @binding({}) var<storage, read> TBL: array<u32>;\nvar<workgroup> red: array<f32, 256>; var<workgroup> big_flag: atomic<u32>;\n{ORIENT}",
-        2 * j + 1,
-        2 * j + 2,
-        2 * j + 3
+    emit_many_binds(
+        &mut s,
+        j,
+        &[("G", false), ("M", false)],
+        &[("X", true, "f32"), ("PART", true, "f32"), ("TBL", false, "u32")],
     );
+    let _ =
+        writeln!(s, "var<workgroup> red: array<f32, 256>; var<workgroup> big_flag: atomic<u32>;\n{ORIENT}");
     many_prologue(&mut s, j, STRIDE);
     s.push_str("  if (lid == 0u) { atomicStore(&big_flag, 0u); } workgroupBarrier();\n  let r = TBL[q]; let c = TBL[q + 1u]; let ld_c = (c + 3u) & 0xfffffffcu; var g = 0.0; var m = 0.0; if (ok) { switch t {\n");
     for t in 0..j {
@@ -93,35 +110,55 @@ fn gen_gather(spec: &Spec) -> String {
     }
     let _ = write!(
         s,
-        "  default: {{}} }} }}\n  var u = m; if (NESTEROV) {{ u = (g * pf(2u)) * 1.0 + m * pf(1u); }}\n  if (ok) {{ X[TBL[q + 3u] + oriented_pad(e, r, c, ld_c, TBL[q + 2u] != 0u)] = u; if (pu(4u) != 0u && abs(u) > bitcast<f32>(0x57800000u)) {{ atomicStore(&big_flag, 1u); }} }} else if (e < r * ld_c) {{ let pe = e - n; let pad = ld_c - c; X[TBL[q + 3u] + (pe / pad) * ld_c + c + pe % pad] = 0.0; }}\n  workgroupBarrier(); let is_big = atomicLoad(&big_flag) != 0u; let u_s = select(u, u * bitcast<f32>(0x17800000u), is_big); red[lid] = select(0.0, u_s * u_s, ok);\n{RED256_SUM}  if (lid == 0u && e < r * ld_c) {{ let pidx = (TBL[q + 5u] + lw) * 2u; PART[pidx] = red[0]; PART[pidx + 1u] = select(0.0, 1.0, is_big); }}\n}}\n"
+        "  default: {{}} }} }}\n  var u = m; if (NESTEROV) {{ u = (g * pf(2u)) * 1.0 + m * pf(1u); }}\n  if (ok) {{ X[TBL[q + 3u] + oriented_pad(e, r, c, ld_c, TBL[q + 2u] != 0u)] = u; if (pu(4u) != 0u && abs(u) > bitcast<f32>(0x57800000u)) {{ atomicStore(&big_flag, 1u); }} }} else if (e < r * ld_c) {{ let pe = e - n; let pad = ld_c - c; X[TBL[q + 3u] + (pe / pad) * ld_c + c + pe % pad] = 0.0; }}\n  workgroupBarrier(); let is_big = atomicLoad(&big_flag) != 0u; let u_s = select(u, u * bitcast<f32>(0x17800000u), is_big); red[lid] = select(0.0, u_s * u_s, ok);\n{}  if (lid == 0u && e < r * ld_c) {{ let pidx = (TBL[q + 5u] + lw) * 2u; PART[pidx] = red[0]; PART[pidx + 1u] = select(0.0, 1.0, is_big); }}\n}}\n",
+        wgsl_tree256_sum("red"),
     );
     s
 }
 
-fn gen_apply(spec: &Spec) -> String {
-    let j = spec.get_u32("J", 1) as usize;
-    let per_lr = spec.get_bool("PER_LR");
+/// Scalar update shared by depthwise Muon kernels.
+pub(super) const DW_U: &str = "fn dw_u(g: f32, m: f32, omu: f32, mu: f32) -> f32 { var u = m; if (NESTEROV) { u = (g * omu) * 1.0 + m * mu; } return u; }\n";
+
+/// Emit the polar update for a depthwise filter row.
+pub(super) fn emit_dw_row_polar(s: &mut String, t: usize, row_expr: &str, eps: &str) {
+    let _ = write!(
+        s,
+        "let base = {row_expr} * cols; var max_abs = 0.0; for (var k = 0u; k < cols; k++) {{ max_abs = max(max_abs, abs(dw_u(G{t}[base + k], M{t}[base + k], omu, mu))); }} let sc_big = select(1.0, bitcast<f32>(0x17800000u), max_abs > bitcast<f32>(0x57800000u)); var sq = 0.0; for (var k = 0u; k < cols; k++) {{ let u = dw_u(G{t}[base + k], M{t}[base + k], omu, mu); let us = select(u, u * sc_big, sc_big != 1.0); sq += us * us; }} let denom = sqrt(sq) + {eps} * sc_big; "
+    );
+}
+
+/// Build the per-matrix update kernel with any additional read binding.
+pub(super) fn emit_apply(j: usize, extra_bind: Option<(&str, &str)>, body: &str, step_expr: &str) -> String {
     let mut s = String::new();
-    for t in 0..j {
-        let _ = writeln!(s, "@group(0) @binding({}) var<storage, read_write> P{t}: array<f32>;", t + 1);
+    let mut tail = vec![("X", false, "f32")];
+    if let Some((n, ty)) = extra_bind {
+        tail.push((n, false, ty));
     }
-    let _ = writeln!(
-        s,
-        "@group(0) @binding({}) var<storage, read> X: array<f32>; @group(0) @binding({}) var<storage, read> TBL: array<u32>;\n{ORIENT}",
-        j + 1,
-        j + 2
-    );
+    tail.push(("TBL", false, "u32"));
+    emit_many_binds(&mut s, j, &[("P", true)], &tail);
+    s.push_str(ORIENT);
     many_prologue(&mut s, j, STRIDE);
-    let lr_expr = if per_lr { "bitcast<f32>(TBL[pu(2u) * 10u + pu(0u) + t])" } else { "pf(1u)" };
     let _ = writeln!(
         s,
-        "  if (!ok) {{ return; }} let r = TBL[q]; let c = TBL[q + 1u]; let ld_c = (c + 3u) & 0xfffffffcu; let sc = bitcast<f32>(TBL[pu(2u) * {STRIDE}u + pu(0u) + t]); var o = X[TBL[q + 3u] + oriented_pad(e, r, c, ld_c, TBL[q + 2u] != 0u)]; if (sc != 1.0) {{ o = o * sc; }} switch t {{"
+        "  if (!ok) {{ return; }} let r = TBL[q]; let c = TBL[q + 1u]; let trans = TBL[q + 2u] != 0u; let ld_c = (c + 3u) & 0xfffffffcu;\n{body}  switch t {{"
     );
     for t in 0..j {
-        let _ = writeln!(s, "  case {t}u: {{ P{t}[e] = P{t}[e] * 1.0 + o * {lr_expr}; }}");
+        let _ = writeln!(s, "  case {t}u: {{ P{t}[e] = P{t}[e] * 1.0 + o * {step_expr}; }}");
     }
     s.push_str("  default: {} }\n}\n");
     s
+}
+
+fn gen_apply(spec: &Spec) -> String {
+    let lr = if spec.get_bool("PER_LR") { "bitcast<f32>(TBL[pu(2u) * 10u + pu(0u) + t])" } else { "pf(1u)" };
+    emit_apply(
+        spec.get_u32("J", 1) as usize,
+        None,
+        &format!(
+            "  let sc = bitcast<f32>(TBL[pu(2u) * {STRIDE}u + pu(0u) + t]); var o = X[TBL[q + 3u] + oriented_pad(e, r, c, ld_c, trans)]; if (sc != 1.0) {{ o = o * sc; }}\n"
+        ),
+        lr,
+    )
 }
 
 fn per_matrix_red256(binds: &[(&str, bool, &str)], body: &str) -> String {
@@ -135,7 +172,8 @@ fn gen_norm(_: &Spec) -> String {
     per_matrix_red256(
         &[("PART", false, "f32"), ("D", true, "f32"), ("TBL", false, "u32")],
         &format!(
-            "  let first = TBL[q + 5u]; let ld_c = (TBL[q + 1u] + 3u) & 0xfffffffcu; let n = (TBL[q] * ld_c + 255u) / 256u; var any_big = 0.0; for (var e = lid; e < n; e += 256u) {{ any_big = max(any_big, PART[(first + e) * 2u + 1u]); }}\n  red[lid] = any_big; workgroupBarrier(); for (var h = 128u; h > 0u; h >>= 1u) {{ if (lid < h) {{ red[lid] = max(red[lid], red[lid + h]); }} workgroupBarrier(); }}\n  let big = red[0] != 0.0; workgroupBarrier(); var acc = 0.0; for (var e = lid; e < n; e += 256u) {{ let pv = PART[(first + e) * 2u]; let pb = PART[(first + e) * 2u + 1u] != 0.0; if (big && !pb) {{ let s = sqrt(pv) * bitcast<f32>(0x17800000u); acc += s * s; }} else {{ acc += pv; }} }}\n  red[lid] = acc;\n{RED256_SUM}  if (lid == 0u) {{ let sc = select(1.0, bitcast<f32>(0x17800000u), big); D[i] = sqrt(red[0]) + pf(1u) * sc; D[count + i] = sc; }}\n}}\n"
+            "  let first = TBL[q + 5u]; let ld_c = (TBL[q + 1u] + 3u) & 0xfffffffcu; let n = (TBL[q] * ld_c + 255u) / 256u; var any_big = 0.0; for (var e = lid; e < n; e += 256u) {{ any_big = max(any_big, PART[(first + e) * 2u + 1u]); }}\n  red[lid] = any_big; workgroupBarrier(); for (var h = 128u; h > 0u; h >>= 1u) {{ if (lid < h) {{ red[lid] = max(red[lid], red[lid + h]); }} workgroupBarrier(); }}\n  let big = red[0] != 0.0; workgroupBarrier(); var acc = 0.0; for (var e = lid; e < n; e += 256u) {{ let pv = PART[(first + e) * 2u]; let pb = PART[(first + e) * 2u + 1u] != 0.0; if (big && !pb) {{ let s = sqrt(pv) * bitcast<f32>(0x17800000u); acc += s * s; }} else {{ acc += pv; }} }}\n  red[lid] = acc;\n{}  if (lid == 0u) {{ let sc = select(1.0, bitcast<f32>(0x17800000u), big); D[i] = sqrt(red[0]) + pf(1u) * sc; D[count + i] = sc; }}\n}}\n",
+            wgsl_tree256_sum("red"),
         ),
     )
 }
@@ -172,24 +210,19 @@ fn gen_schatten(s8: bool) -> String {
     per_matrix_red256(
         binds,
         &format!(
-            "  let r = TBL[q]; let ld_r4 = ((r + 3u) & 0xfffffffcu) >> 2u; let base4 = TBL[q + 4u] >> 2u; let n4 = r * ld_r4; var acc = 0.0; for (var e = lid; e < n4; e += 256u) {{ let v = {src}[base4 + e]; acc += dot(v, v); }} red[lid] = acc;\n{RED256_SUM}  if (lid == 0u) {{ let alpha = {root} + (pf(1u) * D[count + i]) / D[i]; let inv_a = select(1.0 / alpha, 0.0, alpha == 0.0); TBL[count * 9u + i] = bitcast<u32>(inv_a);\n{tail}"
+            "  let r = TBL[q]; let ld_r4 = ((r + 3u) & 0xfffffffcu) >> 2u; let base4 = TBL[q + 4u] >> 2u; let n4 = r * ld_r4; var acc = 0.0; for (var e = lid; e < n4; e += 256u) {{ let v = {src}[base4 + e]; acc += dot(v, v); }} red[lid] = acc;\n{}  if (lid == 0u) {{ let alpha = {root} + (pf(1u) * D[count + i]) / D[i]; let inv_a = select(1.0 / alpha, 0.0, alpha == 0.0); TBL[count * 9u + i] = bitcast<u32>(inv_a);\n{tail}",
+            wgsl_tree256_sum("red"),
         ),
     )
 }
 
-const R: Access = Access::Read;
-const RW: Access = Access::ReadWrite;
-macro_rules! mdef {
-    ($id:ident, $name:expr, $st:expr, $f:expr) => {
-        pub(super) static $id: KernelDef =
-            KernelDef { name: $name, storage: $st, source: Source::Generated($f) };
-    };
-}
-mdef!(NORM, "muon_norm", &[R, RW, R], gen_norm);
-mdef!(DIVIDE, "muon_divide", &[RW, R, R], gen_divide);
-mdef!(S4_NORM, "muon_s4", &[R, R, RW], |_| gen_schatten(false));
-mdef!(S8_FORM_S0, "muon_s8", &[R, RW, R, RW], |_| gen_schatten(true));
-mdef!(GROUPED, "muon_gemm", &[R, R, R, RW, R], gen_grouped);
+use Access::{Read as R, ReadWrite as RW};
+pub(super) static NORM: KernelDef = KernelDef::generated("muon_norm", &[R, RW, R], gen_norm);
+pub(super) static DIVIDE: KernelDef = KernelDef::generated("muon_divide", &[RW, R, R], gen_divide);
+pub(super) static S4_NORM: KernelDef = KernelDef::generated("muon_s4", &[R, R, RW], |_| gen_schatten(false));
+pub(super) static S8_FORM_S0: KernelDef =
+    KernelDef::generated("muon_s8", &[R, RW, R, RW], |_| gen_schatten(true));
+pub(super) static GROUPED: KernelDef = KernelDef::generated("muon_gemm", &[R, R, R, RW, R], gen_grouped);
 
 /// This module's fixed kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] =
@@ -460,30 +493,20 @@ fn gen_dw_lmo(spec: &Spec) -> String {
     let j = spec.get_u32("J", 1) as usize;
     let per_lr = spec.get_bool("PER_LR");
     let mut s = String::new();
-    for t in 0..j {
-        let _ = writeln!(
-            s,
-            "@group(0) @binding({}) var<storage, read_write> P{t}: array<f32>; @group(0) @binding({}) var<storage, read> G{t}: array<f32>; @group(0) @binding({}) var<storage, read> M{t}: array<f32>;",
-            3 * t + 1,
-            3 * t + 2,
-            3 * t + 3
-        );
-    }
-    let _ = writeln!(
-        s,
-        "@group(0) @binding({}) var<storage, read> TBL: array<u32>;\nfn dw_u(g: f32, m: f32, omu: f32, mu: f32) -> f32 {{ var u = m; if (NESTEROV) {{ u = (g * omu) * 1.0 + m * mu; }} return u; }}",
-        3 * j + 1
-    );
+    emit_many_binds(&mut s, j, &[("P", true), ("G", false), ("M", false)], &[("TBL", false, "u32")]);
+    s.push_str(DW_U);
     many_prologue(&mut s, j, 4);
     let neg_lr_expr = if per_lr { "bitcast<f32>(TBL[q + 3u])" } else { "pf(5u)" };
     let _ = writeln!(
         s,
-        "  if (!ok) {{ return; }} let cols = TBL[q + 1u]; let sc = bitcast<f32>(TBL[q + 2u]); let mu = pf(1u); let omu = pf(2u); let eps = pf(4u); let neg_lr = {neg_lr_expr}; let base = e * cols; switch t {{"
+        "  if (!ok) {{ return; }} let cols = TBL[q + 1u]; let sc = bitcast<f32>(TBL[q + 2u]); let mu = pf(1u); let omu = pf(2u); let eps = pf(4u); let neg_lr = {neg_lr_expr}; switch t {{"
     );
     for t in 0..j {
+        let _ = write!(s, "  case {t}u: {{ ");
+        emit_dw_row_polar(&mut s, t, "e", "eps");
         let _ = writeln!(
             s,
-            "  case {t}u: {{ var max_abs = 0.0; for (var k = 0u; k < cols; k++) {{ max_abs = max(max_abs, abs(dw_u(G{t}[base + k], M{t}[base + k], omu, mu))); }} let sc_big = select(1.0, bitcast<f32>(0x17800000u), max_abs > bitcast<f32>(0x57800000u)); var sq = 0.0; for (var k = 0u; k < cols; k++) {{ let u = dw_u(G{t}[base + k], M{t}[base + k], omu, mu); let us = select(u, u * sc_big, sc_big != 1.0); sq += us * us; }} let denom = sqrt(sq) + eps * sc_big; for (var k = 0u; k < cols; k++) {{ let u = dw_u(G{t}[base + k], M{t}[base + k], omu, mu); let us = select(u, u * sc_big, sc_big != 1.0); var o = us / denom; if (sc != 1.0) {{ o = o * sc; }} P{t}[base + k] = P{t}[base + k] * 1.0 + o * neg_lr; }} }}"
+            "for (var k = 0u; k < cols; k++) {{ let u = dw_u(G{t}[base + k], M{t}[base + k], omu, mu); let us = select(u, u * sc_big, sc_big != 1.0); var o = us / denom; if (sc != 1.0) {{ o = o * sc; }} P{t}[base + k] = P{t}[base + k] * 1.0 + o * neg_lr; }} }}"
         );
     }
     s.push_str("  default: {} }\n}\n");

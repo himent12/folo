@@ -5,13 +5,12 @@
 mod detector_tests;
 mod shader;
 
-use std::fmt::Write as _;
-
 use super::{Conv2dDesc, split};
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::gemm::{GemmDesc, TileConfig};
 use crate::kernels::pooling::Window2d;
+use crate::kernels::push_uz;
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 use crate::{DType, UnaryOp};
 
@@ -52,28 +51,20 @@ fn silu_strip(mode: u32) -> Strip {
     }
 }
 
+const HALO_ST: &[Access] = &[Access::Read, Access::Read, Access::Read, Access::ReadWrite];
+const HALO_RES_ST: &[Access] = &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read];
+
 pub(super) static HALO: KernelDef =
-    KernelDef::generated("conv_halo", &[Access::Read, Access::Read, Access::Read, Access::ReadWrite], |_| {
-        shader(false)
+    KernelDef::generated("conv_halo", HALO_ST, |_| shader::strip_shader(FLOW, false, false));
+pub(super) static HALO_RES: KernelDef =
+    KernelDef::generated("conv_halo_res", HALO_RES_ST, |_| shader::strip_shader(FLOW, true, false));
+pub(super) static HALO_SILU: KernelDef = KernelDef::generated("conv_halo_silu", HALO_ST, |spec| {
+    shader::strip_shader(silu_strip(spec.get_u32("MODE", SMALL)), false, true)
+});
+pub(super) static HALO_SILU_RES: KernelDef =
+    KernelDef::generated("conv_halo_silu_res", HALO_RES_ST, |spec| {
+        shader::strip_shader(silu_strip(spec.get_u32("MODE", SMALL)), true, true)
     });
-
-pub(super) static HALO_RES: KernelDef = KernelDef::generated(
-    "conv_halo_res",
-    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
-    |_| shader(true),
-);
-
-pub(super) static HALO_SILU: KernelDef = KernelDef::generated(
-    "conv_halo_silu",
-    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
-    |spec| shader::detector(silu_strip(spec.get_u32("MODE", SMALL)), false),
-);
-
-pub(super) static HALO_SILU_RES: KernelDef = KernelDef::generated(
-    "conv_halo_silu_res",
-    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
-    |spec| shader::detector(silu_strip(spec.get_u32("MODE", SMALL)), true),
-);
 
 fn partition(g: &GemmDesc, tile: TileConfig) -> (usize, usize) {
     let batch = g.batch.0.saturating_mul(g.batch.1);
@@ -228,116 +219,112 @@ pub(super) fn try_dispatch(
     let packets = if shape.rgb { 1 } else { d.c_in / 4 };
     let x_stride4 = if d.n > 1 { g.b.outer / 4 } else { 0 };
     let y_stride4 = d.c_out * h * w4;
-    let params = Params::new()
-        .uz(h)?
-        .uz(w4)?
-        .uz(g.b.offset / 4)?
-        .uz(packets)?
-        .uz(chunk)?
-        .uz(m_tiles)?
-        .uz(x_stride4)?
-        .uz(y_stride4)?;
+    let params =
+        push_uz(Params::new(), &[h, w4, g.b.offset / 4, packets, chunk, m_tiles, x_stride4, y_stride4])?;
     let groups = [(w / shape.cols) as u32, (h / shape.rows) as u32, z as u32];
     let kernel = ctx.kernel(def, spec)?;
-    if let Some(r) = res {
-        ctx.dispatch(&kernel, &[x, weight, bias, y, r], &params, groups)?;
-    } else {
-        ctx.dispatch(&kernel, &[x, weight, bias, y], &params, groups)?;
-    }
+    let bufs_res = [x, weight, bias, y, res.unwrap_or(ctx.dummy())];
+    ctx.dispatch(&kernel, &bufs_res[..4 + usize::from(res.is_some())], &params, groups)?;
     Ok(true)
 }
 
-fn shader(res: bool) -> String {
-    let mut src = String::from(
-        r#"@group(0) @binding(1) var<storage, read> X: array<vec4<T>>;
-@group(0) @binding(2) var<storage, read> W: array<vec4<T>>;
-@group(0) @binding(3) var<storage, read> B: array<T>;
-@group(0) @binding(4) var<storage, read_write> Y: array<vec4<T>>;
-"#,
-    );
-    if res {
-        src.push_str("@group(0) @binding(5) var<storage, read> R: array<vec4<T>>;\n");
-    }
-    src.push_str(
-        r#"
-// Filter packet [32 outputs, 4 inputs, 3, 3] = 288 vec4s.
-// Image packet [4 inputs, 4 rows, 10 vectors] includes both halo rows
-// and one vector on each side. A boundary vector contributes one lane.
-var<workgroup> filter_tile: array<vec4<f32>, 288>;
-var<workgroup> strip: array<vec4<f32>, 160>;
-
-fn load_filter(i: u32, m0: u32, packets: u32, p: u32) {
-    filter_tile[i] = vec4<f32>(W[((m0 + i / 9u) * packets + p) * 9u + i % 9u]);
-}
-
-fn load_strip(i: u32, x0: u32, y0: u32, p: u32, h: u32, w4: u32, offset: u32) {
-    let y = y0 + (i / 10u) % 4u - 1u;
-    let x = x0 + i % 10u - 1u;
-    var v = vec4<f32>(0.);
-    if (x < w4 && y < h) {
-        v = vec4<f32>(X[offset + ((4u * p + i / 40u) * h + y) * w4 + x]);
-    }
-    strip[i] = v;
-}
-
-@compute @workgroup_size(128)
-fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-    let h = pu(0u); let w4 = pu(1u);
-    let packets = pu(3u); let chunk = pu(4u);
-    let m_tiles = pu(5u);
-    let b = group.z / m_tiles;
-    let m0 = (group.z % m_tiles) * 32u;
-    let offset = pu(2u) + b * pu(6u);
-    let y_off = b * pu(7u);
-    let x0 = group.x * 8u; let y0 = group.y * 2u;
-    let oc = lid / 16u; let row = (lid / 8u) % 2u; let col = lid % 8u;
-    let first = row * 10u + col;
-    var total0 = vec4<f32>(0.); var total1 = total0;
-    var total2 = total0; var total3 = total0;
-    for (var start = 0u; start < packets; start += chunk) {
-        var a0 = vec4<f32>(0.); var a1 = a0; var a2 = a0; var a3 = a0;
-        for (var p = start; p < start + chunk; p++) {
-            // The 128 threads load 288 weight vectors and 160 image
-            // vectors. Spell out both rounds and handle both tails together.
-            load_filter(lid, m0, packets, p);
-            load_filter(lid + 128u, m0, packets, p);
-            load_strip(lid, x0, y0, p, h, w4, offset);
-            if (lid < 32u) {
-                load_filter(lid + 256u, m0, packets, p);
-                load_strip(lid + 128u, x0, y0, p, h, w4, offset);
-            }
-            workgroupBarrier();
-"#,
-    );
-    shader::products(&mut src, FLOW);
-    src.push_str("workgroupBarrier();\n}\n");
-    // Preserve the ordinary assign-then-add reduction, including signed zeros.
-    for i in 0..4 {
-        let _ = writeln!(src, "total{i} = select(total{i} + a{i}, a{i}, start == 0u);");
-    }
-    src.push_str("}\n");
-    let extra = if res { " + vec4<f32>(R[j])" } else { "" };
-    for i in 0..4 {
-        let channel = 8 * i;
-        let _ = writeln!(
-            src,
-            "{{
-            let m = m0 + oc + {channel}u;
-            let j = y_off + (m * h + y0 + row) * w4 + x0 + col;
-            Y[j] = vec4<T>(total{i} + vec4<f32>(f32(B[m])){extra});
-        }}"
-        );
-    }
-    src.push_str("}\n");
-    src
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::kernels::conv::{ConvInput, conv2d_input, conv2d_input_add};
     use crate::kernels::gemm::pick_config_conv;
     use crate::tests::{Rng, conv_desc, draw, f16_dtypes, private_gpu, sq, trace_names, upload_tensor};
+
+    /// Compare a seeded halo convolution case against the detector reference.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_halo_case(
+        ctx: &GpuContext,
+        rng: &mut Rng,
+        d: &Conv2dDesc,
+        (oh, ow, stride): (usize, usize, usize),
+        (residual, silu, scale, want_name, want_split_base): (bool, bool, f32, &str, bool),
+        (channels, points, tol): (&[usize], &[(usize, usize)], f64),
+    ) -> (
+        Vec<f32>,
+        Vec<f32>,
+        crate::GpuTensor,
+        crate::GpuTensor,
+        crate::GpuTensor,
+        ConvInput,
+        GemmDesc,
+        TileConfig,
+    ) {
+        let per_img = d.c_in * d.h * d.w;
+        let n_stride = per_img + 8;
+        let at = ConvInput { offset: 4, n_stride };
+        let mut g = d.gemm_view(oh, ow, true);
+        g.b.offset = at.offset;
+        g.b.outer = at.n_stride;
+        let tile = pick_config_conv(ctx, &g);
+        let mut x = vec![f32::NAN; 4 + d.n * n_stride + 4];
+        for bi in 0..d.n {
+            let s = draw(rng, per_img, scale, d.dtype);
+            x[4 + bi * n_stride..4 + bi * n_stride + per_img].copy_from_slice(&s);
+        }
+        let w = draw(rng, d.c_out * d.c_in * 9, scale, d.dtype);
+        let b = draw(rng, d.c_out, scale, d.dtype);
+        let r = draw(rng, d.n * d.c_out * oh * ow, scale, d.dtype);
+        let upload = |v: &[f32]| upload_tensor(ctx, v, d.dtype);
+        let (gx, gw, gb, gr) = (upload(&x), upload(&w), upload(&b), upload(&r));
+        let poison = vec![f32::NAN; d.n * d.c_out * oh * ow];
+        let run = || {
+            let y = upload(&poison);
+            let res = residual.then(|| gr.raw());
+            let names = trace_names(ctx, || {
+                let (x, w, b, y) = (gx.raw(), gw.raw(), gb.raw(), y.raw());
+                if let Some(rb) = res {
+                    conv2d_input_add(ctx, d, (x, at), w, Some(b), rb, y).unwrap();
+                } else {
+                    conv2d_input(ctx, d, (x, at), w, Some(b), y, None).unwrap();
+                }
+            });
+            let values = y.to_vec().unwrap();
+            assert!(values.iter().all(|v| v.is_finite()));
+            (names, values)
+        };
+        let (names, baseline) = run();
+        if want_split_base {
+            assert!(names.iter().any(|n| n.starts_with("conv_split_finish")));
+        } else {
+            assert!(!names.iter().any(|n| n.starts_with("conv_halo")));
+        }
+        let _ng = folo_core::no_grad();
+        let (names, actual) = run();
+        assert_eq!(names, [want_name]);
+        assert!(actual.iter().zip(&baseline).all(|(a, b)| a.to_bits() == b.to_bits()), "{d:?}");
+        let mut batches = vec![0usize];
+        if d.n > 1 {
+            batches.push(d.n - 1);
+        }
+        for bi in batches {
+            for &m in channels {
+                for &(row, col) in points {
+                    let out_idx = ((bi * d.c_out + m) * oh + row) * ow + col;
+                    let mut sum = f64::from(b[m]) + if residual { f64::from(r[out_idx]) } else { 0.0 };
+                    for k in 0..d.c_in * 9 {
+                        let u = row * stride + k % 9 / 3;
+                        let v = col * stride + k % 3;
+                        if (1..=d.h).contains(&u) && (1..=d.w).contains(&v) {
+                            sum += f64::from(x[4 + bi * n_stride + (k / 9 * d.h + u - 1) * d.w + v - 1])
+                                * f64::from(w[m * d.c_in * 9 + k]);
+                        }
+                    }
+                    let expected = if silu { sum / (1.0 + (-sum).exp()) } else { sum };
+                    let value = f64::from(actual[out_idx]);
+                    assert!(
+                        (value - expected).abs() < tol,
+                        "b={bi} m={m} ({row},{col}) {d:?}: got {value} vs {expected}"
+                    );
+                }
+            }
+        }
+        (x, baseline, gx, gw, gb, at, g, tile)
+    }
 
     #[test]
     fn only_complete_strips_and_complete_split_packets() {
@@ -347,26 +334,23 @@ mod tests {
             g.b.offset = offset;
             packet_count(d, &g, TileConfig::MEDIUM)
         };
-        assert_eq!(plan(&d, 4), Some(8));
-        assert_eq!(plan(&Conv2dDesc { h: 192, w: 640, ..d.clone() }, 0), Some(16));
-        assert_eq!(plan(&Conv2dDesc { h: 64, w: 64, ..d.clone() }, 0), Some(4));
+        for (desc, off, want) in [
+            (d.clone(), 4, Some(8)),
+            (Conv2dDesc { h: 192, w: 640, ..d.clone() }, 0, Some(16)),
+            (Conv2dDesc { h: 64, w: 64, ..d.clone() }, 0, Some(4)),
+            (d.clone(), 1, None),
+            (Conv2dDesc { h: 24, w: 160, c_in: 128, c_out: 128, ..d.clone() }, 0, Some(4)),
+            (Conv2dDesc { h: 64, c_out: 96, ..d.clone() }, 0, Some(16)),
+            (Conv2dDesc { n: 2, ..d.clone() }, 0, Some(16)),
+        ] {
+            assert_eq!(plan(&desc, off), want, "{desc:?} off={off}");
+        }
         let low = Conv2dDesc { h: 64, w: 64, ..d.clone() };
-        let g = low.gemm_view(low.h, low.w, true);
-        assert_eq!(packet_count(&low, &g, TileConfig::SMALL_16K), Some(2));
-        assert_eq!(plan(&d, 1), None);
-        // The smallest full image strip used at the coarse camera scale.
-        let camera = Conv2dDesc { h: 24, w: 160, c_in: 128, c_out: 128, ..d.clone() };
-        assert_eq!(plan(&camera, 0), Some(4));
-        // Three output-channel groups and one full reduction.
-        assert_eq!(plan(&Conv2dDesc { h: 64, c_out: 96, ..d.clone() }, 0), Some(16));
-        // Batch > 1 uses full K when groups*batch fills the GPU.
-        assert_eq!(plan(&Conv2dDesc { n: 2, ..d.clone() }, 0), Some(16));
-        // WebGPU 16 KiB shared-memory floor holds for every strip mode.
+        assert_eq!(packet_count(&low, &low.gemm_view(low.h, low.w, true), TileConfig::SMALL_16K), Some(2));
         assert!(FLOW.smem_bytes() <= 16_384);
         for mode in 0..=MAX_SILU_MODE {
             assert!(silu_strip(mode).smem_bytes() <= 16_384, "mode={mode}");
         }
-        // 160 groups request 3 slices of 192 taps. A packet is 36 taps.
         for other in [
             Conv2dDesc { h: 64, ..d.clone() },
             Conv2dDesc { h: 32, w: 64, ..d.clone() },
@@ -394,63 +378,33 @@ mod tests {
         const SIDE: usize = 64;
         const N: usize = SIDE * SIDE;
         for &dtype in f16_dtypes(&ctx) {
+            let tol = if dtype == DType::F16 { 5e-4 } else { 2e-6 };
             for batch in [1usize, 4] {
                 let d = conv_desc((batch, 64, SIDE, SIDE, 64, 1, sq(3, 1, 1)), UnaryOp::Identity, dtype);
-                let mut g = d.gemm_view(SIDE, SIDE, true);
-                let per_img = 64 * N;
-                let n_stride = per_img + 8;
-                let at = ConvInput { offset: 4, n_stride };
-                g.b.offset = at.offset;
-                g.b.outer = at.n_stride;
-                let tile = pick_config_conv(&ctx, &g);
-                // A 16 KiB adapter can choose BK=8 and eight shorter chunks.
-                assert!(packet_count(&d, &g, tile).is_some());
-                let mut x = vec![f32::NAN; 4 + batch * n_stride + 4];
-                for bi in 0..batch {
-                    let s = draw(&mut rng, per_img, 0.1, dtype);
-                    x[4 + bi * n_stride..4 + bi * n_stride + per_img].copy_from_slice(&s);
-                }
-                let w = draw(&mut rng, 64 * 64 * 9, 0.1, dtype);
-                let b = draw(&mut rng, 64, 0.1, dtype);
-                let r = draw(&mut rng, batch * 64 * N, 0.1, dtype);
-                let upload = |v: &[f32]| upload_tensor(&ctx, v, dtype);
-                let (gx, gw, gb, gr) = (upload(&x), upload(&w), upload(&b), upload(&r));
-                let poison = vec![f32::NAN; batch * 64 * N];
                 for residual in [false, true] {
                     if (residual && ctx.caps().max_storage_buffers < 5)
                         || FLOW.smem_bytes() > ctx.caps().max_workgroup_storage
                     {
                         continue;
                     }
-                    let run = || {
-                        let y = upload(&poison);
-                        let res = residual.then(|| gr.raw());
-                        let names = trace_names(&ctx, || {
-                            let (x, w, b, y) = (gx.raw(), gw.raw(), gb.raw(), y.raw());
-                            if let Some(res) = res {
-                                conv2d_input_add(&ctx, &d, (x, at), w, Some(b), res, y).unwrap();
-                            } else {
-                                conv2d_input(&ctx, &d, (x, at), w, Some(b), y, None).unwrap();
-                            }
-                        });
-                        let values = y.to_vec().unwrap();
-                        assert!(values.iter().all(|x| x.is_finite()));
-                        (names, values)
-                    };
-                    let (names, baseline) = run();
-                    if batch == 1 {
-                        assert!(names.iter().any(|n| n.starts_with("conv_split_finish")));
-                    }
-                    let _ng = folo_core::no_grad();
-                    let (names, actual) = run();
-                    assert_eq!(names, [if residual { HALO_RES.name } else { HALO.name }]);
-                    assert!(actual.iter().zip(&baseline).all(|(x, y)| x.to_bits() == y.to_bits()));
+                    let want = if residual { HALO_RES.name } else { HALO.name };
+                    let (x, baseline, gx, gw, gb, at, g, tile) = check_halo_case(
+                        &ctx,
+                        &mut rng,
+                        &d,
+                        (SIDE, SIDE, 1),
+                        (residual, false, 0.1, want, batch == 1),
+                        (
+                            &[0, 7, 8, 31, 32, 63],
+                            &[(0, 0), (0, 63), (1, 3), (2, 31), (3, 32), (62, 60), (63, 0), (63, 63)],
+                            tol,
+                        ),
+                    );
+                    assert!(packet_count(&d, &g, tile).is_some());
                     if !residual && batch == 1 {
-                        // Split-K finishes after every input read. The direct kernel
-                        // cannot bind one buffer as both input and destination.
-                        let aliased = upload(&x);
-                        let io = aliased.raw();
-                        let (src, filter, bias) = (gx.raw(), gw.raw(), gb.raw());
+                        let _ng = folo_core::no_grad();
+                        let aliased = upload_tensor(&ctx, &x, dtype);
+                        let (io, src, filter, bias) = (aliased.raw(), gx.raw(), gw.raw(), gb.raw());
                         for (input, w, b, res) in [
                             (io, filter, bias, None),
                             (src, io, bias, None),
@@ -465,42 +419,8 @@ mod tests {
                         assert!(names.iter().any(|n| n.starts_with("conv_split_finish")));
                         let result = aliased.to_vec().unwrap();
                         assert!(
-                            result[..64 * N].iter().zip(&baseline).all(|(x, y)| x.to_bits() == y.to_bits())
+                            result[..64 * N].iter().zip(&baseline).all(|(a, b)| a.to_bits() == b.to_bits())
                         );
-                    }
-                    // Independent scalar reference for corners, interior tile seams,
-                    // both lane groups, both output-channel tiles, both epilogues, and first/last batch.
-                    let tol = if dtype == DType::F16 { 5e-4 } else { 2e-6 };
-                    let mut batches = vec![0usize];
-                    if batch > 1 {
-                        batches.push(batch - 1);
-                    }
-                    for bi in batches {
-                        for m in [0, 7, 8, 31, 32, 63] {
-                            for (i, j) in
-                                [(0, 0), (0, 63), (1, 3), (2, 31), (3, 32), (62, 60), (63, 0), (63, 63)]
-                            {
-                                let index = (bi * 64 + m) * N + i * SIDE + j;
-                                let mut expected = f64::from(b[m]);
-                                if residual {
-                                    expected += f64::from(r[index]);
-                                }
-                                for c in 0..64 {
-                                    for tap in 0..9 {
-                                        let (u, v) = (i + tap / 3, j + tap % 3);
-                                        if (1..=SIDE).contains(&u) && (1..=SIDE).contains(&v) {
-                                            let pixel = x[4 + bi * n_stride + c * N + (u - 1) * SIDE + v - 1];
-                                            expected +=
-                                                f64::from(pixel) * f64::from(w[(m * 64 + c) * 9 + tap]);
-                                        }
-                                    }
-                                }
-                                assert!(
-                                    (f64::from(actual[index]) - expected).abs() < tol,
-                                    "{bi} {m} {i} {j}"
-                                );
-                            }
-                        }
                     }
                 }
             }

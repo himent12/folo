@@ -84,7 +84,7 @@ use std::sync::OnceLock;
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
-use crate::pipeline::{KernelDef, Spec};
+use crate::pipeline::{KernelDef, Params, Spec};
 
 /// The kernel named `name` as compiled with `spec`, for [`crate::precompile`], which records kernels by name and
 /// compiles them again in a later process: every fixed definition (each module's `DEFS`), and the multi-tensor
@@ -210,12 +210,12 @@ pub(crate) fn vec_prelude_for(spec: &Spec) -> &'static str {
     if spec.is_f16() { vec_prelude_f16(vec) } else { vec_prelude(vec) }
 }
 
-/// WGSL `@compute @workgroup_size(256)` entry forwarding to `fn_name(wid, nwg, lid, sgid, lane)` (or `0u, 0u`
+/// WGSL `@compute @workgroup_size(wg)` entry forwarding to `fn_name(wid, nwg, lid, sgid, lane)` (or `0u, 0u`
 /// when `!sg`, emitting no `subgroup` tokens).
-pub(crate) fn wg256_entry(fn_name: &str, sg: bool) -> String {
+pub(crate) fn wg_entry(wg: u32, fn_name: &str, sg: bool) -> String {
     if sg {
         format!(
-            "\n@compute @workgroup_size(256)\n\
+            "\n@compute @workgroup_size({wg})\n\
              fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
              \x20       @builtin(local_invocation_index) lid: u32,\n\
              \x20       @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{\n\
@@ -223,12 +223,18 @@ pub(crate) fn wg256_entry(fn_name: &str, sg: bool) -> String {
         )
     } else {
         format!(
-            "\n@compute @workgroup_size(256)\n\
+            "\n@compute @workgroup_size({wg})\n\
              fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
              \x20       @builtin(local_invocation_index) lid: u32) {{\n\
              \x20   {fn_name}(wid, nwg, lid, 0u, 0u);\n}}\n"
         )
     }
+}
+
+/// WGSL `@compute @workgroup_size(256)` entry forwarding to `fn_name(wid, nwg, lid, sgid, lane)` (or `0u, 0u`
+/// when `!sg`, emitting no `subgroup` tokens).
+pub(crate) fn wg256_entry(fn_name: &str, sg: bool) -> String {
+    wg_entry(256, fn_name, sg)
 }
 
 /// WGSL 256-thread workgroup sum-reduction helper `fn {fn_name}(lid, sgid, lane, s) -> f32` using existing
@@ -270,6 +276,25 @@ pub(crate) const WGSL_MAIN_1D: &str = "\
 @compute @workgroup_size(256)\n\
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
         @builtin(local_invocation_index) lid: u32) {\n";
+
+/// Standard 1-D `@compute @workgroup_size(64)` entry signature (`wid`, `nwg`, `lid`).
+pub(crate) const WGSL_MAIN_64: &str = "\
+@compute @workgroup_size(64)\n\
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+        @builtin(local_invocation_index) lid: u32) {\n";
+
+/// Balanced 8-element sum tree expression `((sh[0] + sh[1]) + ...) + (...)`.
+pub(crate) fn wgsl_sum8(sh: &str) -> String {
+    format!("(({sh}[0] + {sh}[1]) + ({sh}[2] + {sh}[3])) + (({sh}[4] + {sh}[5]) + ({sh}[6] + {sh}[7]))")
+}
+
+/// Balanced 8-row column sum tree expression over stride-32 workgroup memory (`lid.x + 32u * 0..7`).
+pub(crate) fn wgsl_sum8_col(sh: &str) -> String {
+    format!(
+        "(({sh}[lid.x] + {sh}[32u + lid.x]) + ({sh}[64u + lid.x] + {sh}[96u + lid.x])) \
+         + (({sh}[128u + lid.x] + {sh}[160u + lid.x]) + ({sh}[192u + lid.x] + {sh}[224u + lid.x]))"
+    )
+}
 
 /// WGSL scalar and `vec4` NaN predicates (`isnan1`, `isnan4`).
 pub(crate) const WGSL_ISNAN1: &str =
@@ -359,15 +384,34 @@ pub(crate) fn emit_binds(reads: &[(&str, &str)], rws: &[(&str, &str)]) -> String
     s
 }
 
-/// Emits scalar `f32`/`f16` type alias, load-to-`f32` helper, and optional IEEE-754 RNE bitcast-safe store helper.
-pub(crate) fn scalar_io(alias: &str, load: &str, store: Option<&str>, f16: bool) -> String {
+/// Emits scalar or `vec4` `f32`/`f16` type alias, load-to-`f32`/`vec4<f32>` helper, and optional IEEE-754 RNE
+/// bitcast-safe store helper.
+pub(crate) fn typed_io(alias: &str, load: &str, store: Option<&str>, f16: bool, vec4: bool) -> String {
+    let (elem, f32_ty) = match (f16, vec4) {
+        (false, false) => ("f32", "f32"),
+        (true, false) => ("f16", "f32"),
+        (false, true) => ("vec4<f32>", "vec4<f32>"),
+        (true, true) => ("vec4<f16>", "vec4<f32>"),
+    };
     let mut s = if f16 {
-        format!("alias {alias} = f16;\nfn {load}(x: {alias}) -> f32 {{ return f32(x); }}\n")
+        format!("alias {alias} = {elem};\nfn {load}(x: {alias}) -> {f32_ty} {{ return {f32_ty}(x); }}\n")
     } else {
-        format!("alias {alias} = f32;\nfn {load}(x: {alias}) -> f32 {{ return x; }}\n")
+        format!("alias {alias} = {elem};\nfn {load}(x: {alias}) -> {f32_ty} {{ return x; }}\n")
     };
     if let Some(st) = store {
-        if f16 {
+        if !f16 {
+            let _ = writeln!(s, "fn {st}(x: {f32_ty}) -> {alias} {{ return x; }}");
+        } else if vec4 {
+            let _ = write!(
+                s,
+                "fn {st}(v: vec4<f32>) -> {alias} {{\n\
+                 \x20 let b = bitcast<vec4<u32>>(v); let a = b & vec4<u32>(0x7fffffffu);\n\
+                 \x20 let inf = bitcast<vec4<f32>>((b & vec4<u32>(0x80000000u)) | vec4<u32>(0x7f800000u));\n\
+                 \x20 let fin = clamp(v, vec4<f32>(-65504.0), vec4<f32>(65504.0));\n\
+                 \x20 return vec4<f16>(select(select(fin, inf, a >= vec4<u32>(0x477ff000u)), v, a > vec4<u32>(0x7f800000u)));\n\
+                 }}\n"
+            );
+        } else {
             let _ = write!(
                 s,
                 "fn {st}(x: f32) -> {alias} {{\n\
@@ -377,11 +421,14 @@ pub(crate) fn scalar_io(alias: &str, load: &str, store: Option<&str>, f16: bool)
                  \x20 return f16(select(select(fin, inf, a >= 0x477ff000u), x, a > 0x7f800000u));\n\
                  }}\n"
             );
-        } else {
-            let _ = writeln!(s, "fn {st}(x: f32) -> {alias} {{ return x; }}");
         }
     }
     s
+}
+
+/// Emits scalar `f32`/`f16` type alias, load-to-`f32` helper, and optional IEEE-754 RNE bitcast-safe store helper.
+pub(crate) fn scalar_io(alias: &str, load: &str, store: Option<&str>, f16: bool) -> String {
+    typed_io(alias, load, store, f16, false)
 }
 
 /// Emits a 256-thread workgroup sum reduction over one or more `(acc_var, sh_var)` pairs using 32-wide
@@ -407,12 +454,7 @@ pub(crate) fn wg256_reduce_sums(
             let _ = writeln!(r, "        {sh}[_sg] = _r{i};");
         }
         r.push_str("    }\n    workgroupBarrier();\n");
-        items
-            .iter()
-            .map(|&(_, sh)| {
-                format!("(({sh}[0] + {sh}[1]) + ({sh}[2] + {sh}[3])) + (({sh}[4] + {sh}[5]) + ({sh}[6] + {sh}[7]))")
-            })
-            .collect()
+        items.iter().map(|&(_, sh)| wgsl_sum8(sh)).collect()
     } else {
         for &(acc, sh) in items {
             let _ = writeln!(r, "    {sh}[lid] = {acc};");
@@ -442,7 +484,12 @@ pub(crate) fn check_storage_slots(ctx: &GpuContext, need: u32, op: &'static str)
 }
 
 /// Fails unless `buf` holds at least `elems` elements of `dtype`.
-pub(crate) fn check_buf(buf: &wgpu::Buffer, elems: usize, dtype: DType, what: &str) -> Result<()> {
+pub(crate) fn check_buf(
+    buf: &wgpu::Buffer,
+    elems: usize,
+    dtype: DType,
+    what: impl std::fmt::Display,
+) -> Result<()> {
     let need = elems.checked_mul(dtype.size()).ok_or_else(|| overflow(&[elems, dtype.size()]))? as u64;
     if buf.size() < need {
         return Err(GpuError::Shape(format!(
@@ -451,4 +498,271 @@ pub(crate) fn check_buf(buf: &wgpu::Buffer, elems: usize, dtype: DType, what: &s
         )));
     }
     Ok(())
+}
+
+/// Fails unless `elems` fits in `u32` (required for 32-bit WGSL indexing).
+pub(crate) fn check_u32_span(elems: usize, op: &str) -> Result<()> {
+    if elems > u32::MAX as usize {
+        return Err(GpuError::Limit(format!("{op}: {elems} units exceed u32 indexing")));
+    }
+    Ok(())
+}
+
+/// Fails unless `buf`'s byte length is a multiple of 4 (WebGPU storage-binding rule) and holds at least `elems`
+/// elements of `dtype`.
+pub(crate) fn check_storage_buf(buf: &wgpu::Buffer, elems: usize, dtype: DType, what: &str) -> Result<()> {
+    check_buf(buf, elems, dtype, what)?;
+    if !buf.size().is_multiple_of(4) {
+        return Err(GpuError::Shape(format!(
+            "{what}: storage buffer size {} must be a multiple of 4 bytes",
+            buf.size()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a 2-D row-strided storage buffer view `[rows, cols]` with element `(offset, row_stride)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_strided_view(
+    buf: &wgpu::Buffer,
+    offset: usize,
+    row_stride: usize,
+    rows: usize,
+    cols: usize,
+    dtype: DType,
+    op: &'static str,
+) -> Result<()> {
+    if !buf.size().is_multiple_of(4) {
+        return Err(GpuError::Shape(format!(
+            "{op}: storage buffer size {} must be a multiple of 4 bytes",
+            buf.size()
+        )));
+    }
+    if rows > 0 && cols > 0 {
+        let span = (rows - 1)
+            .checked_mul(row_stride)
+            .and_then(|s| s.checked_add(cols))
+            .and_then(|s| s.checked_add(offset))
+            .ok_or_else(|| GpuError::Limit(format!("{op}: strided view span overflows")))?;
+        check_u32_span(span, op)?;
+        check_buf(buf, span, dtype, op)?;
+    }
+    Ok(())
+}
+
+/// Validates an optional per-row strided parameter buffer (`FiLM` / `AdaLN`) compatible with `x_dtype`.
+/// Pass the vectorization choice for AdaLN and None for FiLM.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_strided_param_buf(
+    ctx: &GpuContext,
+    param: Option<(&wgpu::Buffer, DType, usize, usize)>,
+    rows: usize,
+    cols: usize,
+    x_dtype: DType,
+    adaln_vec4: Option<bool>,
+    op: &'static str,
+) -> Result<()> {
+    let Some((buf, dtype, offset, row_stride)) = param else { return Ok(()) };
+    let (kind, param_kind) = if adaln_vec4.is_some() { ("AdaLN", "param") } else { ("FiLM", "parameter") };
+    match dtype {
+        DType::F32 => {}
+        DType::F16 if x_dtype == DType::F16 && ctx.caps().shader_f16 => {}
+        DType::F16 if x_dtype == DType::F16 => return Err(GpuError::Unsupported("f16")),
+        other => {
+            return Err(GpuError::Shape(format!(
+                "{op}: {kind} {param_kind} dtype {other:?} incompatible with activation dtype {x_dtype:?}"
+            )));
+        }
+    }
+    if !buf.size().is_multiple_of(4) {
+        return Err(GpuError::Shape(format!(
+            "{op}: {kind} storage buffer size {} must be a multiple of 4 bytes",
+            buf.size()
+        )));
+    }
+    if adaln_vec4 == Some(true) && (!offset.is_multiple_of(4) || !row_stride.is_multiple_of(4)) {
+        return Err(GpuError::Shape(format!(
+            "{op}: AdaLN offset ({offset}) and row_stride ({row_stride}) must be multiples of 4 when d ({cols}) % 4 == 0"
+        )));
+    }
+    if rows > 0 {
+        let end = (rows - 1)
+            .checked_mul(row_stride)
+            .and_then(|n| n.checked_add(cols))
+            .and_then(|n| n.checked_add(offset))
+            .ok_or_else(|| GpuError::Limit(format!("{op}: {kind} buffer span overflows")))?;
+        check_u32_span(end, op)?;
+        check_buf(buf, end, dtype, op)?;
+    }
+    Ok(())
+}
+
+/// Split-K plan `(splits, chunk)` targeting 512 total workgroups across `groups_base` base groups.
+pub(crate) fn split_k_plan(
+    groups_base: usize,
+    units: usize,
+    min_units: usize,
+    min_chunk: usize,
+    max_splits: usize,
+) -> (usize, usize) {
+    if units < min_units || groups_base >= 256 {
+        return (1, units);
+    }
+    let s0 = 512usize.div_ceil(groups_base.max(1)).min((units / min_chunk).max(1)).min(max_splits);
+    if s0 <= 1 {
+        return (1, units);
+    }
+    let chunk = units.div_ceil(s0);
+    (units.div_ceil(chunk), chunk)
+}
+
+/// Sets `.bool(k, true)` on `spec` for each `(k, on)` pair with `on == true`.
+pub(crate) fn spec_opt_flags(mut spec: Spec, flags: &[(&'static str, bool)]) -> Spec {
+    for &(k, on) in flags {
+        if on {
+            spec = spec.bool(k, true);
+        }
+    }
+    spec
+}
+
+/// Sets `.bool(k, on)` for every `(k, on)` pair and `.f16(any_on)` on `spec`.
+pub(crate) fn spec_f16_flags(mut spec: Spec, flags: &[(&'static str, bool)]) -> Spec {
+    let mut any = false;
+    for &(k, on) in flags {
+        spec = spec.bool(k, on);
+        any |= on;
+    }
+    spec.f16(any)
+}
+
+/// Fails unless every `(buf, elems, dtype)` satisfies [`check_storage_buf`].
+pub(crate) fn check_storage_bufs(bufs: &[(&wgpu::Buffer, usize, DType)], op: &str) -> Result<()> {
+    for &(b, n, dt) in bufs {
+        check_storage_buf(b, n, dt, op)?;
+    }
+    Ok(())
+}
+
+/// Fails unless every dtype in `dtypes` is supported by `ctx` (via [`gemm::check_dtype`]).
+pub(crate) fn check_dtypes(ctx: &GpuContext, dtypes: &[DType], op: &'static str) -> Result<()> {
+    for &dt in dtypes {
+        gemm::check_dtype(ctx, dt, op)?;
+    }
+    Ok(())
+}
+
+/// Emits `var<workgroup> {name}: array<{ty}, {len}>;\n` for each name in `names`.
+pub(crate) fn wgsl_sh_decls(names: &[&str], ty: &str, len: usize) -> String {
+    names.iter().map(|n| format!("var<workgroup> {n}: array<{ty}, {len}>;\n")).collect()
+}
+
+/// Emits bindings, optional prelude, standard 1-D `@workgroup_size(256)` entry with `i < lim` guard, and `body`.
+pub(crate) fn wgsl_1d(
+    reads: &[(&str, &str)],
+    rws: &[(&str, &str)],
+    pre: &str,
+    lim: &str,
+    body: &str,
+) -> String {
+    format!(
+        "{}{pre}{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= {lim}) {{ return; }}\n{body}}}\n",
+        emit_binds(reads, rws),
+    )
+}
+
+/// Emits a 256-thread workgroup tree sum over `arr` (`workgroupBarrier(); for (var h = 128u; ...)`).
+pub(crate) fn wgsl_tree256_sum(arr: &str) -> String {
+    format!(
+        "  workgroupBarrier(); for (var h = 128u; h > 0u; h >>= 1u) {{ if (lid < h) {{ {arr}[lid] += {arr}[lid + h]; }} workgroupBarrier(); }}\n"
+    )
+}
+
+/// Emits a WGSL helper `fn {fn_name}(idx: u32) -> f32` decoding packed `u32` IEEE-754 `f16` pairs from `{buf}`
+/// (requires `f16tof32_bits` in scope).
+pub(crate) fn wgsl_packed_f16_load(fn_name: &str, buf: &str) -> String {
+    format!(
+        "fn {fn_name}(idx: u32) -> f32 {{\n\
+         \x20   return bitcast<f32>(f16tof32_bits(({buf}[idx >> 1u] >> ((idx & 1u) * 16u)) & 65535u));\n}}\n"
+    )
+}
+
+/// Emits a 1-D `@compute @workgroup_size({wg})` entry writing packed `u32` pairs of `f16` halves from
+/// `{eval_fn}(j) -> u32` into `Y[i]` for `2 * i < total`.
+pub(crate) fn wgsl_packed_f16_word_main(wg: u32, total_expr: &str, eval_fn: &str) -> String {
+    format!(
+        "@compute @workgroup_size({wg})\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+         \x20       @builtin(local_invocation_index) lid: u32) {{\n\
+         \x20   let total = {total_expr}; let i = linear_id(wid, nwg, lid, {wg}u);\n\
+         \x20   if (i >= ((total >> 1u) + (total & 1u))) {{ return; }}\n\
+         \x20   let j = 2u * i; var word = {eval_fn}(j);\n\
+         \x20   if (j + 1u < total) {{ word |= {eval_fn}(j + 1u) << 16u; }}\n\
+         \x20   Y[i] = word;\n}}\n"
+    )
+}
+
+/// Appends `usize` values to `Params` as checked `u32` uniform fields.
+pub(crate) fn push_uz(mut p: Params, vs: &[usize]) -> Result<Params> {
+    for &v in vs {
+        p = p.uz(v)?;
+    }
+    Ok(p)
+}
+
+/// Appends `f32` values to `Params` as uniform fields.
+pub(crate) fn push_f(mut p: Params, vs: &[f32]) -> Params {
+    for &v in vs {
+        p = p.f(v);
+    }
+    p
+}
+
+/// Runs a 1- or 2-output reduction into `outs`, routing through `F32` split buffers and
+/// `reduce::reduce_as(Sum)` when `splits > 1`.
+pub(crate) fn run_split_sum_pair(
+    ctx: &GpuContext,
+    splits: usize,
+    cols: usize,
+    outs: (&wgpu::Buffer, Option<&wgpu::Buffer>),
+    dispatch: impl FnOnce(&wgpu::Buffer, Option<&wgpu::Buffer>) -> Result<()>,
+) -> Result<()> {
+    if splits == 1 {
+        return dispatch(outs.0, outs.1);
+    }
+    let bytes = DType::F32.bytes(prod(&[splits, cols])?);
+    let p0 = ctx.alloc(bytes)?;
+    let p1 = outs.1.map(|_| ctx.alloc(bytes)).transpose()?;
+    dispatch(p0.raw(), p1.as_ref().map(|b| b.raw()))?;
+    for (src, dst) in
+        std::iter::once((p0.raw(), outs.0)).chain(p1.as_ref().zip(outs.1).map(|(p, o)| (p.raw(), o)))
+    {
+        reduce::reduce_as(ctx, reduce::ReduceOp::Sum, (src, DType::F32), (dst, DType::F32), 1, splits, cols)?;
+    }
+    Ok(())
+}
+
+/// Reject compile-time non-finite bitcasts in generated portable shaders.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_no_const_nonfinite(wgsl: &str, tag: &str) {
+    for pat in ["bitcast<f32>(0xff800000u)", "bitcast<f32>(0x7f800000u)", "bitcast<f32>(0x7fc00000u)"] {
+        assert!(!wgsl.contains(pat), "{tag} contains const-evaluated non-finite {pat}");
+    }
+}
+
+/// Check absolute differences using the caller's strict or inclusive tolerance.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_close_slice(
+    got: &[f32],
+    want: &[f32],
+    tol: impl std::ops::RangeBounds<f32> + std::fmt::Debug,
+    tag: &str,
+) {
+    assert_eq!(got.len(), want.len(), "{tag}: length mismatch");
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let diff = (g - w).abs();
+        assert!(tol.contains(&diff), "{tag}[{i}]: got={g} want={w} diff={diff} outside {tol:?}");
+    }
 }
