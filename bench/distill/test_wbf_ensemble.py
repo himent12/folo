@@ -197,6 +197,16 @@ class TestWbfEnsemble(WbfCase):
         self.assertEqual([d["image_id"] for d in json.loads(out_clean.read_text(encoding="utf-8"))], [500])
         self.assertEqual([p.name for p in out_clean.parent.iterdir() if p.name.startswith(".clean.json.")], [])
 
+    def test_forbidden_unicode_decimal_stem_matches_coco_id(self) -> None:
+        forbidden = self.root / "forbidden.txt"
+        forbidden.write_text("１２３.jpg\n", encoding="utf-8")
+        detections = [[coco_det(i, 1, [10, 10, 40, 40], 0.9) for i in (123, 456)]]
+        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
+            wbf.fuse_detections(detections, forbidden_ids_path=forbidden)
+        fused, stats = wbf.fuse_detections(detections, forbidden_ids_path=forbidden, exclude_val=True)
+        self.assertEqual([d["image_id"] for d in fused], [456])
+        self.assertEqual((stats["val_overlap_images"], stats["val_overlap_boxes"]), (1, 1))
+
     def test_failed_serialization_preserves_previous_fusion_output(self) -> None:
         records = [{"score": 0.5}, {"score": float("nan")}]
         for writer in (wbf.write_json_atomic, wbf.write_jsonl_atomic):

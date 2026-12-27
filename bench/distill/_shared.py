@@ -24,9 +24,9 @@ def split_path_parts(raw: str) -> list[str]:
 
 
 def stem_int(name: str) -> int | None:
-    """Return integer image id if `Path(name).stem` consists of ASCII digits, else None."""
+    """Parse numeric stems, including Unicode decimal digits in COCO blocklists."""
     stem = Path(name).stem
-    return int(stem) if (stem.isascii() and stem.isdigit()) else None
+    return int(stem) if stem.isdigit() else None
 
 
 def norm_stem(path_or_name: str) -> str:

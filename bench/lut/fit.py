@@ -174,7 +174,11 @@ def solve(w, bits, hpath):
         order = cp.argsort(-diag).astype("i")
         H.ravel()[:: K + 1] += 0.013 * diag.mean() + 0.0000001
         levels = K // gs
-        err = lambda: float(((W_g - Q) @ H * (W_g - Q)).sum() / ((W_g @ H) * W_g).sum().clip(min=1e-12)) ** 0.5
+
+        def err():
+            diff = W_g - Q
+            return float(((diff @ H) * diff).sum() / ((W_g @ H) * W_g).sum().clip(min=1e-12)) ** 0.5
+
         e0 = err()
         if tune:
             p = cp.arange(levels)[:, None] * gs + cp.arange(gs)[None, :]
