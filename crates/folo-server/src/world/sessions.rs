@@ -154,12 +154,17 @@ impl SessionHeader {
         start_step: u64,
         format: WorldStepFormat,
         (branches, next_seq, staged): RolloutBatch,
-        latency_ms: f64,
+        started: Instant,
     ) -> WorldRolloutResponse {
         if format == WorldStepFormat::Url {
             self.frames.commit_staged(next_seq, staged);
         }
-        WorldRolloutResponse { session_id: self.id.clone(), start_step, branches, latency_ms }
+        WorldRolloutResponse {
+            session_id: self.id.clone(),
+            start_step,
+            branches,
+            latency_ms: started.elapsed().as_secs_f64() * 1e3,
+        }
     }
 
     /// Resolve the reset context, seed and output settings.
@@ -766,7 +771,7 @@ impl WorldSessions {
             let batch = run_result?;
             restore_res?;
 
-            Ok(s.h.finish_rollout(start_step, req.format, batch, t0.elapsed().as_secs_f64() * 1e3))
+            Ok(s.h.finish_rollout(start_step, req.format, batch, t0))
         })
     }
 

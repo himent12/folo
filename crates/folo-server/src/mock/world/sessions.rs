@@ -237,7 +237,7 @@ impl MockWorlds {
                 },
                 || Ok(s.env.clone_box()),
             )?;
-            Ok(s.h.finish_rollout(s.step, req.format, batch, t0.elapsed().as_secs_f64() * 1e3))
+            Ok(s.h.finish_rollout(s.step, req.format, batch, t0))
         })
     }
 

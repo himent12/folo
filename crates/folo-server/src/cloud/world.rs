@@ -158,8 +158,9 @@ impl WorldExec {
     }
 
     fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) {
-        if should_emit_progress(shown, p.done_bytes, total) {
+        if should_emit_progress(*shown, p.done_bytes, total) {
             self.entry.update_cloud(|c| c.progress = Some(p));
+            *shown = Some(Instant::now());
         }
     }
 

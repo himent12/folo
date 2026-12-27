@@ -133,14 +133,9 @@ pub(crate) trait CloudHost {
     fn fail(&self, code: &str, msg: String) -> Self::Halt;
 }
 
-/// Throttle intermediate transfer events and always report completion.
-pub(crate) fn should_emit_progress(shown: &mut Option<Instant>, done: u64, total: u64) -> bool {
-    if shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || done >= total {
-        *shown = Some(Instant::now());
-        true
-    } else {
-        false
-    }
+/// Allow intermediate events one second after the last publication, and always report completion.
+pub(super) fn should_emit_progress(shown: Option<Instant>, done: u64, total: u64) -> bool {
+    shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || done >= total
 }
 
 /// Records an unreachable worker poll, backs off `wait`, and returns `true` once the worker/instance is lost.
@@ -442,8 +437,9 @@ impl Exec {
     }
 
     pub(super) fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) {
-        if self.coordinator_lock.is_some() && should_emit_progress(shown, p.done_bytes, total) {
+        if self.coordinator_lock.is_some() && should_emit_progress(*shown, p.done_bytes, total) {
             self.entry.update_cloud(|c| c.progress = Some(p));
+            *shown = Some(Instant::now());
         }
     }
 
