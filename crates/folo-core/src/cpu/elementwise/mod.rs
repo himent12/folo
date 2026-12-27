@@ -41,7 +41,7 @@ pub(crate) use simd::{exp_scalar, silu_bias_inplace, silu_epilogue_scalar};
 pub(crate) use simd::{exp8, silu_op8, silu8};
 pub(crate) use simd_log_tanh::ln_scalar;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use simd_log_tanh::ln8;
+pub(crate) use simd_log_tanh::{gelu8, ln8};
 pub(crate) use transpose::{
     copy_strided_f32, copy_strided_f32_into, copy_strided_f32_into_slice, transpose_f32_2d,
     transpose_f32_2d_serial,
