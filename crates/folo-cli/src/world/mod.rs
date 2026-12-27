@@ -25,7 +25,6 @@ use folo_data::world::{
     compute_world_stats, create_env, open_world,
 };
 use folo_data::{DataError, Image, Split};
-use folo_nn::Module;
 use folo_nn::io::{FoloFile, Namespace};
 use folo_world::{
     FlowWorldModel, OdeSolver, TimeSchedule, WorldActionConfig, WorldError, WorldVae, WorldWeightsMeta,
@@ -38,6 +37,7 @@ use crate::cli::bounds::{self, NumericBounds};
 use crate::cli::{WorldCheckArgs, WorldCommand, WorldStatsArgs};
 pub(crate) use crate::output::invalid_config;
 use crate::output::{CliError, Out};
+use crate::output_file::{invalid_weights_err, place_eval, require_model_exists};
 
 /// Dispatches `folo world <subcommand>`.
 pub fn run(cmd: WorldCommand, out: Out) -> Result<(), CliError> {
@@ -153,19 +153,10 @@ fn stats(args: WorldStatsArgs, out: Out) -> Result<(), CliError> {
         WorldStorage::Frames => "frames",
     };
     out.record(&json!({
-        "name": name,
-        "path": json::path(&args.data),
-        "root": json::path(&ds.root),
-        "storage": storage,
-        "codec": m.codec,
-        "environment": m.environment,
-        "resolution": m.resolution,
-        "fps": m.fps,
-        "has_rewards": m.has_rewards,
-        "has_dones": m.has_dones,
-        "action_space": m.action_space,
-        "splits": { "train": ds.train.len(), "val": ds.val.len(), "test": ds.test.len() },
-        "stats": st,
+        "name": name, "path": json::path(&args.data), "root": json::path(&ds.root), "storage": storage,
+        "codec": m.codec, "environment": m.environment, "resolution": m.resolution, "fps": m.fps,
+        "has_rewards": m.has_rewards, "has_dones": m.has_dones, "action_space": m.action_space,
+        "splits": { "train": ds.train.len(), "val": ds.val.len(), "test": ds.test.len() }, "stats": st,
     }));
     out.human(format!("{name}  ({storage}, {:?}, {})", m.codec, json::path(&ds.root)));
     out.human(format!(
@@ -259,31 +250,17 @@ fn check(args: WorldCheckArgs, out: Out) -> Result<(), CliError> {
         .iter()
         .map(|i| {
             json!({
-                "kind": i.kind,
-                "severity": i.severity,
-                "split": i.split,
-                "episode_id": i.episode_id,
-                "file": json::path(&i.file),
-                "message": i.message,
-                "fix": i.fix,
+                "kind": i.kind, "severity": i.severity, "split": i.split, "episode_id": i.episode_id,
+                "file": json::path(&i.file), "message": i.message, "fix": i.fix,
             })
         })
         .collect();
     out.record(&json!({
-        "path": json::path(&args.data),
-        "root": json::path(&report.root),
-        "clean": report.is_clean(),
-        "ok": !report.has_errors(),
-        "episodes_checked": report.episodes_checked,
-        "frames_checked": report.frames_checked,
-        "transitions_checked": report.transitions_checked,
-        "counts": {
-            "error": errors,
-            "warning": warnings,
-            "total": report.issues.len(),
-        },
-        "issues": issues,
-        "seconds": secs,
+        "path": json::path(&args.data), "root": json::path(&report.root), "clean": report.is_clean(),
+        "ok": !report.has_errors(), "episodes_checked": report.episodes_checked,
+        "frames_checked": report.frames_checked, "transitions_checked": report.transitions_checked,
+        "counts": { "error": errors, "warning": warnings, "total": report.issues.len() },
+        "issues": issues, "seconds": secs,
     }));
     out.human(format!(
         "checked {} ({} episodes, {} frames, {} transitions) in {secs:.2}s: {errors} error(s), {warnings} warning(s)",
@@ -731,30 +708,17 @@ pub(crate) fn count_model_params(file: &FoloFile, exclude: impl Fn(&str) -> bool
 
 pub(super) fn world_file_error(path: &Path, e: WorldError, kind: &str, hint: &str) -> CliError {
     match e {
-        WorldError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
-            not_found_err("world_model_not_found", format!("{} does not exist", json::path(path)))
-        }
-        WorldError::Nn(folo_nn::Error::Io { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
+        WorldError::Io(io) | WorldError::Nn(folo_nn::Error::Io { source: io, .. })
+            if io.kind() == std::io::ErrorKind::NotFound =>
         {
             not_found_err("world_model_not_found", format!("{} does not exist", json::path(path)))
         }
-        WorldError::Invalid(msg) => rt_err(
-            "invalid_weights",
-            folo_api::codes::cap(
-                &format!("{} is not a valid {kind} `.folo` file ({msg})", json::path(path)),
-                folo_api::codes::MAX_MESSAGE_CHARS,
-            ),
-        )
-        .hint(hint),
-        WorldError::Nn(nn_err) => rt_err(
-            "invalid_weights",
-            folo_api::codes::cap(
-                &format!("{} is not a readable `.folo` weights file ({nn_err})", json::path(path)),
-                folo_api::codes::MAX_MESSAGE_CHARS,
-            ),
-        )
-        .hint(hint),
+        WorldError::Invalid(msg) => {
+            invalid_weights_err(path, &format!("is not a valid {kind} `.folo` file ({msg})"), hint)
+        }
+        WorldError::Nn(nn_err) => {
+            invalid_weights_err(path, &format!("is not a readable `.folo` weights file ({nn_err})"), hint)
+        }
         other => world_error("world", other),
     }
 }
@@ -763,18 +727,13 @@ pub(super) fn load_world_model(
     path: &Path,
     device: Device,
 ) -> Result<(FlowWorldModel, WorldWeightsMeta), CliError> {
-    if !path.exists() {
-        return Err(not_found_err(
-            "world_model_not_found",
-            format!("{} does not exist", json::path(path)),
-        )
-        .hint("pass a `.folo` world weights or checkpoint file written by `folo world train` or `folo world export`"));
-    }
+    require_model_exists(
+        path,
+        true,
+        "pass a `.folo` world weights or checkpoint file written by `folo world train` or `folo world export`",
+    )?;
     let (mut model, meta) = load_world_weights(path).map_err(|e| world_weights_error(path, e))?;
-    if !device.is_cpu() {
-        model.to_device(device).map_err(|e| world_error("world", WorldError::Nn(e)))?;
-    }
-    model.eval();
+    place_eval(&mut model, device, |e| world_error("world", WorldError::Nn(e)))?;
     Ok((model, meta))
 }
 
@@ -814,12 +773,7 @@ pub(super) fn action_space_to_api(space: &ActionSpace) -> WorldActionSpace {
 }
 
 pub(crate) fn describe_action_space(space: &ActionSpace) -> String {
-    match space {
-        ActionSpace::Discrete { names } => format!("discrete({}) [{}]", names.len(), names.join(", ")),
-        ActionSpace::Continuous { dim, names, .. } => {
-            format!("continuous({dim}) [{}]", names.join(", "))
-        }
-    }
+    describe_api_action_space(&action_space_to_api(space))
 }
 
 fn describe_api_action_space(space: &WorldActionSpace) -> String {

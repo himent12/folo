@@ -150,6 +150,7 @@ mapped_enum! {
     }
 }
 
+#[rustfmt::skip]
 macro_rules! predict_args_struct {
     (
         $(#[$meta:meta])*
@@ -161,43 +162,25 @@ macro_rules! predict_args_struct {
         pub struct $name {
             #[doc = "Model id."] pub model_id: String,
             $(#[doc = $sdoc] $(#[$sm])* pub $sf: $st,)*
-            #[doc = "Preset (`fast`, `balanced`, `accurate`); default `balanced` unless legacy postproc overrides are set."]
-            #[serde(default)] pub preset: Option<InferencePreset>,
-            #[doc = "Confidence threshold (default 0.25; exclusive with `thresholds_path`)."]
-            #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub conf: Option<f32>,
-            #[doc = "NMS IoU threshold override (`0..=1`)."]
-            #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub iou: Option<f32>,
+            #[doc = "Preset (`fast`, `balanced`, `accurate`); default `balanced` unless legacy postproc overrides are set."] #[serde(default)] pub preset: Option<InferencePreset>,
+            #[doc = "Confidence threshold (default 0.25; exclusive with `thresholds_path`)."] #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub conf: Option<f32>,
+            #[doc = "NMS IoU threshold override (`0..=1`)."] #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub iou: Option<f32>,
             $(#[doc = $mdoc] $(#[$mm])* pub $mf: $mt,)*
-            #[doc = "Rectangular letterbox override (default true; false forces square)."]
-            #[serde(default)] pub rect: Option<bool>,
-            #[doc = "Box fusion override (`none`, `vote`, `dfl`, `sebf`, `w2`)."]
-            #[serde(default)] pub fusion: Option<BoxFusionArg>,
-            #[doc = "Fusion cluster IoU threshold (`0..=1`)."]
-            #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub fusion_iou: Option<f32>,
-            #[doc = "Score rescoring rule override."]
-            #[serde(default)] pub score: Option<ScoreRuleArg>,
-            #[doc = "NMS rule (`standard`, `diou`, `soft_linear`, `soft_gaussian`, `matrix_linear`, `matrix_gaussian`)."]
-            #[serde(default)] pub nms_kind: Option<String>,
-            #[doc = "v2 IoU-head fusion exponent (`[0, 1)`)."]
-            #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub iou_alpha: Option<f32>,
-            #[doc = "Single-pass RGB edge refinement override (exclusive with `tile`/`tta`)."]
-            #[serde(default)] pub refine_edges: Option<bool>,
-            #[doc = "SAHI square tile size in pixels (`>= 1`). Mutually exclusive with `tta`."]
-            #[serde(default)] #[schemars(range(min = 1))] pub tile: Option<u32>,
-            #[doc = "Tile overlap ratio in `[0, 1)` (requires `tile`; default 0.2)."]
-            #[serde(default)] pub tile_overlap: Option<f32>,
-            #[doc = "Run a full-image pass alongside tiles (requires `tile`; default true)."]
-            #[serde(default)] pub tile_full_image: Option<bool>,
-            #[doc = "Enable Test-Time Augmentation (multi-scale + horizontal flip). Mutually exclusive with `tile`."]
-            #[serde(default)] pub tta: bool,
-            #[doc = "TTA scale multipliers (`> 0`; requires `tta: true`; default `[0.83, 1.0, 1.17]`)."]
-            #[serde(default)] pub tta_scales: Option<Vec<f32>>,
-            #[doc = "Include horizontally flipped views with TTA (requires `tta: true`; default true)."]
-            #[serde(default)] pub tta_hflip: Option<bool>,
-            #[doc = "Path to a `ThresholdCalibration` JSON file from `folo val --save-thresholds`. Mutually exclusive with `conf` and `per_class_conf`."]
-            #[serde(default)] pub thresholds_path: Option<String>,
-            #[doc = "Per-class confidence thresholds (`class_id -> conf` in `0..=1`; unlisted classes use `conf`). Mutually exclusive with `thresholds_path`."]
-            #[serde(default)] pub per_class_conf: Option<BTreeMap<u32, f32>>,
+            #[doc = "Rectangular letterbox override (default true; false forces square)."] #[serde(default)] pub rect: Option<bool>,
+            #[doc = "Box fusion override (`none`, `vote`, `dfl`, `sebf`, `w2`)."] #[serde(default)] pub fusion: Option<BoxFusionArg>,
+            #[doc = "Fusion cluster IoU threshold (`0..=1`)."] #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub fusion_iou: Option<f32>,
+            #[doc = "Score rescoring rule override."] #[serde(default)] pub score: Option<ScoreRuleArg>,
+            #[doc = "NMS rule (`standard`, `diou`, `soft_linear`, `soft_gaussian`, `matrix_linear`, `matrix_gaussian`)."] #[serde(default)] pub nms_kind: Option<String>,
+            #[doc = "v2 IoU-head fusion exponent (`[0, 1)`)."] #[serde(default)] #[schemars(range(min = 0.0, max = 1.0))] pub iou_alpha: Option<f32>,
+            #[doc = "Single-pass RGB edge refinement override (exclusive with `tile`/`tta`)."] #[serde(default)] pub refine_edges: Option<bool>,
+            #[doc = "SAHI square tile size in pixels (`>= 1`). Mutually exclusive with `tta`."] #[serde(default)] #[schemars(range(min = 1))] pub tile: Option<u32>,
+            #[doc = "Tile overlap ratio in `[0, 1)` (requires `tile`; default 0.2)."] #[serde(default)] pub tile_overlap: Option<f32>,
+            #[doc = "Run a full-image pass alongside tiles (requires `tile`; default true)."] #[serde(default)] pub tile_full_image: Option<bool>,
+            #[doc = "Enable Test-Time Augmentation (multi-scale + horizontal flip). Mutually exclusive with `tile`."] #[serde(default)] pub tta: bool,
+            #[doc = "TTA scale multipliers (`> 0`; requires `tta: true`; default `[0.83, 1.0, 1.17]`)."] #[serde(default)] pub tta_scales: Option<Vec<f32>>,
+            #[doc = "Include horizontally flipped views with TTA (requires `tta: true`; default true)."] #[serde(default)] pub tta_hflip: Option<bool>,
+            #[doc = "Path to a `ThresholdCalibration` JSON file from `folo val --save-thresholds`. Mutually exclusive with `conf` and `per_class_conf`."] #[serde(default)] pub thresholds_path: Option<String>,
+            #[doc = "Per-class confidence thresholds (`class_id -> conf` in `0..=1`; unlisted classes use `conf`). Mutually exclusive with `thresholds_path`."] #[serde(default)] pub per_class_conf: Option<BTreeMap<u32, f32>>,
         }
     };
 }

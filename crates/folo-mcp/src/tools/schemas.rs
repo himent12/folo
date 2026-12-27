@@ -150,14 +150,16 @@ pub(super) fn train_input() -> JsonObject {
     let mut s = input::<TrainArgs>();
     if let Some(arch_def) = obj_at(&mut s, &["$defs", "Arch"]) {
         arch_def.remove("oneOf");
-        arch_def.insert("type".into(), json!("string"));
-        arch_def.insert(
-            "enum".into(),
-            json!([
-                "folo-n", "folo-s", "folo-m", "folo-l", "folo-x", "folo2-n", "folo2-s", "folo2-m", "folo2-l",
-                "folo2-x"
-            ]),
-        );
+        arch_def.extend([
+            ("type".into(), json!("string")),
+            (
+                "enum".into(),
+                json!([
+                    "folo-n", "folo-s", "folo-m", "folo-l", "folo-x", "folo2-n", "folo2-s", "folo2-m",
+                    "folo2-l", "folo2-x"
+                ]),
+            ),
+        ]);
     }
     if let Some(name) = obj_at(&mut s, &["properties", "name"]) {
         name.insert("maxLength".into(), json!(folo_server::store::MAX_RUN_NAME_CHARS));
@@ -168,14 +170,10 @@ pub(super) fn train_input() -> JsonObject {
         if let Some(d) = desc {
             batch.insert("description".into(), d);
         }
-        batch.insert("default".into(), json!(16));
-        batch.insert(
-            "anyOf".into(),
-            json!([
-                { "type": "integer", "minimum": 1, "maximum": 1024 },
-                { "type": "string", "const": "auto" }
-            ]),
-        );
+        batch.extend([
+            ("default".into(), json!(16)),
+            ("anyOf".into(), json!([{ "type": "integer", "minimum": 1, "maximum": 1024 }, { "type": "string", "const": "auto" }])),
+        ]);
     }
     if let Some(Value::Array(required)) = s.get_mut("required") {
         required.retain(|r| r != "dataset_id");
@@ -194,19 +192,16 @@ pub(super) fn train_input() -> JsonObject {
 pub(super) fn create_benchmark_input() -> JsonObject {
     let mut s = terse_input::<CreateBenchmarkArgs>();
     if let Some(classes) = obj_at(&mut s, &["$defs", "GeneratedBenchSourceArgs", "properties", "classes"]) {
-        classes.insert("minItems".into(), json!(1));
-        classes.insert("maxItems".into(), json!(8));
-        classes.insert("uniqueItems".into(), json!(true));
+        classes.extend([
+            ("minItems".into(), json!(1)),
+            ("maxItems".into(), json!(8)),
+            ("uniqueItems".into(), json!(true)),
+        ]);
     }
-    s.insert(
-        "oneOf".into(),
-        json!([
-            { "required": ["dataset_id"] },
-            { "required": ["label_job_id"] },
-            { "required": ["generated"] }
-        ]),
-    );
-    s.insert("dependentRequired".into(), json!({ "split": ["dataset_id"] }));
+    s.extend([
+        ("oneOf".into(), json!([{ "required": ["dataset_id"] }, { "required": ["label_job_id"] }, { "required": ["generated"] }])),
+        ("dependentRequired".into(), json!({ "split": ["dataset_id"] })),
+    ]);
     s
 }
 
@@ -214,24 +209,10 @@ pub(super) fn create_benchmark_input() -> JsonObject {
 /// `path` folder registration) and rejects options belonging to the other branch.
 pub(super) fn world_synth_input() -> JsonObject {
     let mut s = terse_input::<WorldSynthArgs>();
-    s.insert(
-        "oneOf".into(),
-        json!([
-            { "required": ["env", "name"], "not": { "required": ["path"] } },
-            { "required": ["path"], "not": { "required": ["env"] } }
-        ]),
-    );
-    s.insert(
-        "dependentRequired".into(),
-        json!({
-            "format": ["path"],
-            "episodes": ["env"],
-            "steps": ["env"],
-            "resolution": ["env"],
-            "val_fraction": ["env"],
-            "seed": ["env"]
-        }),
-    );
+    s.extend([
+        ("oneOf".into(), json!([{ "required": ["env", "name"], "not": { "required": ["path"] } }, { "required": ["path"], "not": { "required": ["env"] } }])),
+        ("dependentRequired".into(), json!({ "format": ["path"], "episodes": ["env"], "steps": ["env"], "resolution": ["env"], "val_fraction": ["env"], "seed": ["env"] })),
+    ]);
     s
 }
 
@@ -243,13 +224,7 @@ pub(super) fn world_train_input() -> JsonObject {
     if let Some(fields) = obj_at(&mut s, &["$defs", "Compute", "properties"]) {
         fields.remove("swarm_size");
     }
-    s.insert(
-        "oneOf".into(),
-        json!([
-            { "required": ["dataset_id"], "not": { "required": ["stop_run_id"] } },
-            { "required": ["stop_run_id"], "maxProperties": 1 }
-        ]),
-    );
+    s.insert("oneOf".into(), json!([{ "required": ["dataset_id"], "not": { "required": ["stop_run_id"] } }, { "required": ["stop_run_id"], "maxProperties": 1 }]));
     s
 }
 
@@ -261,22 +236,13 @@ pub(super) fn world_session_open_input() -> JsonObject {
     if let Some(ckpt) = obj_at(&mut s, &["properties", "checkpoint"]) {
         ckpt.insert("enum".into(), json!(["best", "last"]));
     }
-    let branch = |req: &[&str], forbid: &[&str]| {
-        let not: Vec<Value> = forbid.iter().map(|k| json!({ "required": [k] })).collect();
-        json!({ "required": req, "not": { "anyOf": not } })
-    };
-    s.insert(
-        "oneOf".into(),
-        json!([
-            branch(&["model_id", "init"], &["run_id", "checkpoint", "reset_session_id", "close_session_id"]),
-            branch(&["run_id", "init"], &["model_id", "reset_session_id", "close_session_id"]),
-            branch(
-                &["reset_session_id"],
-                &["model_id", "run_id", "checkpoint", "close_session_id", "denoise_steps", "solver"]
-            ),
-            { "required": ["close_session_id"], "maxProperties": 1 }
-        ]),
-    );
+    let branch = |req: &[&str], forbid: &[&str]| json!({ "required": req, "not": { "anyOf": forbid.iter().map(|k| json!({ "required": [k] })).collect::<Vec<_>>() } });
+    s.insert("oneOf".into(), json!([
+        branch(&["model_id", "init"], &["run_id", "checkpoint", "reset_session_id", "close_session_id"]),
+        branch(&["run_id", "init"], &["model_id", "reset_session_id", "close_session_id"]),
+        branch(&["reset_session_id"], &["model_id", "run_id", "checkpoint", "close_session_id", "denoise_steps", "solver"]),
+        { "required": ["close_session_id"], "maxProperties": 1 }
+    ]));
     s
 }
 

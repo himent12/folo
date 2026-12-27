@@ -147,54 +147,37 @@ fn align_up(v: usize, align: usize) -> Result<usize, DataError> {
 }
 
 fn validate_shard_header(hdr: &FepHeader, manifest: &WorldManifest, path: &Path) -> Result<(), DataError> {
-    let shown = || folo_api::json::path(path);
+    let err = |msg: String| Err(DataError::Format(format!("shard {} {msg}", folo_api::json::path(path))));
     if hdr.continuous_actions != manifest.action_space.is_continuous() {
-        return Err(DataError::Format(format!(
-            "shard {} action kind disagrees with world.yaml action_space",
-            shown()
-        )));
+        return err("action kind disagrees with world.yaml action_space".into());
     }
     if hdr.action_dim as usize != manifest.action_space.size() {
-        return Err(DataError::Format(format!(
-            "shard {} action_dim={} disagrees with world.yaml action_space size {}",
-            shown(),
+        return err(format!(
+            "action_dim={} disagrees with world.yaml action_space size {}",
             hdr.action_dim,
             manifest.action_space.size()
-        )));
+        ));
     }
     if hdr.codec != manifest.codec {
-        return Err(DataError::Format(format!(
-            "shard {} codec {:?} disagrees with world.yaml codec {:?}",
-            shown(),
-            hdr.codec,
-            manifest.codec
-        )));
+        return err(format!("codec {:?} disagrees with world.yaml codec {:?}", hdr.codec, manifest.codec));
     }
     if [hdr.width, hdr.height] != manifest.resolution {
-        return Err(DataError::Format(format!(
-            "shard {} resolution {}x{} disagrees with world.yaml {}x{}",
-            shown(),
-            hdr.width,
-            hdr.height,
-            manifest.resolution[0],
-            manifest.resolution[1]
-        )));
+        return err(format!(
+            "resolution {}x{} disagrees with world.yaml {}x{}",
+            hdr.width, hdr.height, manifest.resolution[0], manifest.resolution[1]
+        ));
     }
     if hdr.has_rewards != manifest.has_rewards {
-        return Err(DataError::Format(format!(
-            "shard {} has_rewards={} disagrees with world.yaml has_rewards={}",
-            shown(),
-            hdr.has_rewards,
-            manifest.has_rewards
-        )));
+        return err(format!(
+            "has_rewards={} disagrees with world.yaml has_rewards={}",
+            hdr.has_rewards, manifest.has_rewards
+        ));
     }
     if hdr.has_dones != manifest.has_dones {
-        return Err(DataError::Format(format!(
-            "shard {} has_dones={} disagrees with world.yaml has_dones={}",
-            shown(),
-            hdr.has_dones,
-            manifest.has_dones
-        )));
+        return err(format!(
+            "has_dones={} disagrees with world.yaml has_dones={}",
+            hdr.has_dones, manifest.has_dones
+        ));
     }
     Ok(())
 }

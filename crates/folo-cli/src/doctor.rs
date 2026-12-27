@@ -135,14 +135,10 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
         Err(e) => json!({ "error": e.to_string() }),
     };
     out.record(&json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "git_sha": env!("FOLO_GIT_SHA"),
-        "build_date": env!("FOLO_BUILD_DATE"),
-        "os": host.os,
-        "arch": host.arch,
+        "version": env!("CARGO_PKG_VERSION"), "git_sha": env!("FOLO_GIT_SHA"), "build_date": env!("FOLO_BUILD_DATE"),
+        "os": host.os, "arch": host.arch,
         "cpu": {
-            "name": host.cpu_name,
-            "threads": host.cpu_threads,
+            "name": host.cpu_name, "threads": host.cpu_threads,
             "simd": {
                 "avx2": simd.avx2, "avx_vnni": simd.avx_vnni, "avx512_vnni": simd.avx512_vnni,
                 "neon": simd.neon, "int8_fast": simd.int8_fast, "int8_kernel": simd.int8_kernel,
@@ -153,14 +149,10 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
             "data_dir": record_path(&data_dir), "weights_dir": record_path(&weights_dir),
             "cache_dir": record_path(&cache_dir), "cache_enabled": !cache_disabled,
         },
-        "gpus": gpus,
-        "gpu_detection": "wgpu",
-        "gpu_selected": selected_json,
-        "capabilities": capabilities,
+        "gpus": gpus, "gpu_detection": "wgpu", "gpu_selected": selected_json, "capabilities": capabilities,
         "web_dist": { "path": record_path(&web_dir), "exists": web_exists, "index_html": web_ready, "folo_wasm": web_wasm },
         "web_embedded": { "present": embedded_files.is_some(), "files": embedded_files.unwrap_or(0), "folo_wasm": embedded_wasm },
-        "web_source": web_source,
-        "web_folo_wasm": served_wasm,
+        "web_source": web_source, "web_folo_wasm": served_wasm,
     }));
 
     out.human(format!("folo      {VERSION}"));

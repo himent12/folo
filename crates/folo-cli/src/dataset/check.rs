@@ -10,9 +10,7 @@ use folo_data::check::{CheckIssue, CheckKind, CheckOptions, CheckReport, Severit
 use folo_data::{
     AuditOptions, DEFAULT_DHASH_THRESHOLD, Format, IssueKind, OpenOptions, PerceptualImageRef, Split,
 };
-pub(super) use folo_server::{
-    coco_dangling_annotation_links, dangling_link_message, enrich_dangling_symlinks,
-};
+pub(super) use folo_server::{dangling_link_message, enrich_dangling_symlinks};
 use serde_json::{Value, json};
 
 use crate::bench::rt_err;

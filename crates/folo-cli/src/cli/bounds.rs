@@ -13,6 +13,32 @@ macro_rules! impl_enum_map {
 }
 pub(super) use impl_enum_map;
 
+/// Defines one or more `clap::Subcommand` enums compactly while preserving exact variant docs and attributes.
+#[rustfmt::skip]
+macro_rules! define_subcommands {
+    ($($(#[$emeta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $var:ident $(($ty:ty))? => $doc:literal),+ $(,)? })*) => {
+        $(
+            #[derive(Debug, clap::Subcommand)]
+            $(#[$emeta])*
+            pub enum $name { $(#[doc = $doc] $(#[$vmeta])* $var $(($ty))?,)+ }
+        )*
+    };
+}
+pub(super) use define_subcommands;
+
+/// Defines one or more `clap::ValueEnum` enums compactly while preserving exact variant docs and attributes.
+#[rustfmt::skip]
+macro_rules! define_value_enums {
+    ($($(#[$emeta:meta])* pub enum $name:ident $([$($extra:path),*])? { $($(#[$vmeta:meta])* $var:ident => $doc:literal),+ $(,)? })*) => {
+        $(
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum $(, $($extra),*)?)]
+            $(#[$emeta])*
+            pub enum $name { $(#[doc = $doc] $(#[$vmeta])* $var,)+ }
+        )*
+    };
+}
+pub(super) use define_value_enums;
+
 /// Generates a server-connection `Args` struct (`BenchServerArgs`, `LabelServerArgs`) with its exact `data_dir` doc.
 macro_rules! define_server_args {
     ($struct_doc:literal, $name:ident, $data_dir_doc:literal) => {
@@ -41,8 +67,8 @@ pub(super) use define_server_args;
 /// field access and `folo describe` keeps exact field order and help text.
 #[rustfmt::skip]
 macro_rules! define_args {
-    ($(#[$smeta:meta])* pub struct $name:ident { $($body:tt)* }) => {
-        $crate::cli::bounds::define_args!(@munch [$(#[$smeta])*] $name [] $($body)*);
+    ($($(#[$smeta:meta])* pub struct $name:ident { $($body:tt)* })+) => {
+        $($crate::cli::bounds::define_args!(@munch [$(#[$smeta])*] $name [] $($body)*);)+
     };
     (@munch [$($smeta:tt)*] $name:ident [$($acc:tt)*]) => {
         #[derive(Debug, clap::Args)] $($smeta)* pub struct $name { $($acc)* }
@@ -189,6 +215,33 @@ macro_rules! define_args {
     };
     (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @minmax($lo:ident, $hi:ident, $vn:literal, $ty:ty, $desc:literal), $($r:tt)*) => {
         $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = concat!("Minimum ", $desc, ".")] #[arg(long, value_name = $vn, help = concat!("Minimum ", $desc))] pub $lo: Option<$ty>, #[doc = concat!("Maximum ", $desc, ".")] #[arg(long, value_name = $vn, help = concat!("Maximum ", $desc))] pub $hi: Option<$ty>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @flag($f:ident, $doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long)] pub $f: bool,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @def($f:ident : $ty:ty = $val:expr, $doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long, default_value_t = $val)] pub $f: $ty,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @opt($f:ident : $ty:ty, $doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long)] pub $f: Option<$ty>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @opt_vn($f:ident : $ty:ty, $vn:literal, $doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long, value_name = $vn)] pub $f: Option<$ty>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @enum_def($f:ident : $ty:ty = $val:expr, $doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long, value_enum, default_value_t = $val)] pub $f: $ty,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @enum_opt($f:ident : $ty:ty, $doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg(long, value_enum)] pub $f: Option<$ty>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @arg($f:ident : $ty:ty, [$($attr:tt)*], $doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] #[arg($($attr)*)] pub $f: $ty,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @pos($f:ident : $ty:ty, $doc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = $doc] pub $f: $ty,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @flat($f:ident : $ty:ty), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[command(flatten)] pub $f: $ty,] $($r)*);
     };
     (@munch [$($m:tt)*] $n:ident [$($a:tt)*] $(#[$fmeta:meta])* pub $f:ident : $ty:ty, $($r:tt)*) => {
         $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* $(#[$fmeta])* pub $f: $ty,] $($r)*);
@@ -354,144 +407,78 @@ impl NumericBounds {
     }
 }
 
-/// Unit interval `[0..=1]` (confidence thresholds, IoU thresholds, probabilities).
-pub const UNIT_INTERVAL: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, true);
-/// Positive integer `[>= 1]` (batch sizes, max detections, image counts, 1-based offsets).
-pub const POSITIVE_INT: NumericBounds = NumericBounds::int_min(1);
-/// Non-negative integer `[>= 0]` (optional counts, horizons, or intervals where `0` disables).
-pub const NON_NEGATIVE_INT: NumericBounds = NumericBounds::int_min(0);
-/// Non-negative finite float `[>= 0]`.
-pub const NON_NEGATIVE_FLOAT: NumericBounds = NumericBounds::float_min(0.0, true);
-/// Strictly positive finite float `(> 0)` (e.g. TTA scale multipliers).
-pub const POSITIVE_FLOAT: NumericBounds = NumericBounds::float_min(0.0, false);
-/// Half-open unit interval `[0, 1)` (SAHI tile overlap ratio).
-pub const TILE_OVERLAP: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, false);
-/// Half-open unit interval `[0, 1)` (FOLO v2 IoU-head score fusion exponent `--iou-alpha`).
-pub const IOU_ALPHA: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, false);
-/// Half-open unit interval `(0, 1]` (scale-gated Box-Edges `--edge-max-area-frac`).
-pub const EDGE_MAX_AREA_FRAC: NumericBounds = NumericBounds::float_range(0.0, false, 1.0, true);
+macro_rules! define_bounds {
+    ($($name:ident = $val:expr => $doc:literal;)*) => {
+        $(#[doc = $doc] pub const $name: NumericBounds = $val;)*
+    };
+}
+
 /// Network stride divisor for square input sizes.
 pub const IMGSZ_STRIDE: u64 = 32;
 /// Maximum square input size for inference, ONNX export, quantization, and synthetic generation.
 pub const INFER_IMGSZ_MAX: u32 = 8192;
-/// Square input size for `predict`, `export`, and `quantize`: `32..=8192`, multiple of 32.
-pub const INFER_IMGSZ: NumericBounds =
-    NumericBounds::int_range_multiple(IMGSZ_STRIDE, INFER_IMGSZ_MAX as u64, IMGSZ_STRIDE);
-/// Square input size for `folo weights soup --recalibrate-data`: `64..=8192`, multiple of 32
-/// (`>= 64` guarantees stride-32 feature maps are at least `2×2` so BatchNorm training has `N·H·W >= 4`).
-pub const RECAL_IMGSZ: NumericBounds =
-    NumericBounds::int_range_multiple(64, INFER_IMGSZ_MAX as u64, IMGSZ_STRIDE);
-/// Square input size for `val`: `>= 32`, multiple of 32.
-pub const VAL_IMGSZ: NumericBounds = NumericBounds::int_min_multiple(IMGSZ_STRIDE, IMGSZ_STRIDE);
-/// `folo train --epochs`.
-pub const TRAIN_EPOCHS: NumericBounds = NumericBounds::int_range(1, 10_000);
-/// `folo train --auto-batch-target`.
-pub const TRAIN_AUTO_BATCH_TARGET: NumericBounds = NumericBounds::float_range(
-    folo_vision::train::MIN_AUTO_BATCH_UTILIZATION,
-    true,
-    folo_vision::train::MAX_AUTO_BATCH_UTILIZATION,
-    true,
-);
-/// `folo train --imgsz`.
-pub const TRAIN_IMGSZ: NumericBounds = NumericBounds::int_range_multiple(64, 4096, IMGSZ_STRIDE);
-/// `folo train --lr0`.
-pub const TRAIN_LR0: NumericBounds = NumericBounds::float_range(0.0, false, 10.0, false);
-/// `folo train --lrf`.
-pub const TRAIN_LRF: NumericBounds = NumericBounds::float_range(0.0, false, 1.0, true);
-/// `folo train --scale`.
-pub const TRAIN_SCALE: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, false);
-/// `folo train --cloud --max-hours`.
-pub const CLOUD_MAX_HOURS: NumericBounds = NumericBounds::float_range(0.25, true, 720.0, true);
-/// `folo train --cloud --disk-gb`.
-pub const CLOUD_DISK_GB: NumericBounds = NumericBounds::int_range(10, 4096);
-/// `folo train --cloud --swarm-size`.
-pub const CLOUD_SWARM_SIZE: NumericBounds = NumericBounds::int_range(1, folo_api::MAX_SWARM_SIZE as u64);
-/// `folo train --cloud --max-preempt-retries`.
-pub const CLOUD_MAX_PREEMPT_RETRIES: NumericBounds =
-    NumericBounds::int_range(0, folo_server::store::MAX_PREEMPT_RETRIES as u64);
-/// `folo quantize --tail` (open interval `(0, 0.5)`).
-pub const QUANTIZE_TAIL: NumericBounds = NumericBounds::float_range(0.0, false, 0.5, false);
-/// `folo dataset synth --images`.
-pub const SYNTH_IMAGES: NumericBounds = NumericBounds::int_range(1, 1_000_000);
-/// `folo dataset synth --imgsz`.
-pub const SYNTH_IMGSZ: NumericBounds = NumericBounds::int_range(32, INFER_IMGSZ_MAX as u64);
-/// `folo label start --batch`.
-pub const LABEL_BATCH: NumericBounds = NumericBounds::int_range(1, 16);
-/// `folo label start --parallel`.
-pub const LABEL_PARALLEL: NumericBounds = NumericBounds::int_range(1, 8);
-/// `folo label status --log`.
-pub const LABEL_LOG: NumericBounds = NumericBounds::int_range(0, 50);
-/// `folo label images --limit`.
-pub const LABEL_LIMIT: NumericBounds = NumericBounds::int_range(1, 1000);
-/// `folo label view --size`.
-pub const LABEL_VIEW_SIZE: NumericBounds = NumericBounds::int_range(256, 1568);
-/// `folo label export --val-fraction`.
-pub const LABEL_VAL_FRACTION: NumericBounds = NumericBounds::float_range(0.0, true, 0.5, true);
-/// `folo serve --port` (`0..=65535`; `0` picks a free port).
-pub const SERVE_PORT: NumericBounds = NumericBounds::int_range(0, u16::MAX as u64);
-/// `folo dataset check --dhash-threshold` (64-bit Hamming distance `0..=64`).
-pub const DHASH_THRESHOLD: NumericBounds = NumericBounds::int_range(0, 64);
-/// `folo bench create --max-images` / `--images`.
-pub const BENCH_MAX_IMAGES: NumericBounds = NumericBounds::int_range(1, 5000);
-/// `folo bench create --generated --imgsz`.
-pub const BENCH_GENERATED_IMGSZ: NumericBounds = NumericBounds::int_range(
-    folo_server::bench::GENERATED_MIN_IMGSZ as u64,
-    folo_server::bench::GENERATED_MAX_IMGSZ as u64,
-);
-/// `folo bench create --seed` (exact JS safe integer limit `2^53 - 1`).
-pub const BENCH_SEED: NumericBounds = NumericBounds::int_range(0, (1u64 << 53) - 1);
-/// `folo world vae train --downsample` (`4` or `8`).
-pub const WORLD_VAE_DOWNSAMPLE: NumericBounds = NumericBounds::int_range_multiple(4, 8, 4);
-/// `folo world vae train --latent-channels` (`1..=512`).
-pub const WORLD_VAE_LATENT_CHANNELS: NumericBounds = NumericBounds::int_range(1, 512);
-/// `folo world vae train --base-channels` (`1..=1024`).
-pub const WORLD_VAE_BASE_CHANNELS: NumericBounds = NumericBounds::int_range(1, 1024);
-/// `folo world train --memory-channels` (`0` or `4..=512`).
-pub const WORLD_MEMORY_CHANNELS: NumericBounds = NumericBounds::int_range(0, 512);
-/// `folo world train --terminal-oversample` (`1..=64`).
-pub const WORLD_TERMINAL_OVERSAMPLE: NumericBounds = NumericBounds::int_range(1, 64);
-/// `folo world train --shortcut-dt` (`(0, 0.5]`).
-pub const WORLD_SHORTCUT_DT: NumericBounds = NumericBounds::float_range(0.0, false, 0.5, true);
-/// `folo world train --shortcut-fraction` (`(0, 1]`).
-pub const WORLD_SHORTCUT_FRACTION: NumericBounds = NumericBounds::float_range(0.0, false, 1.0, true);
-/// JPEG quality (`1..=100`).
-pub const JPEG_QUALITY: NumericBounds = NumericBounds::int_range(1, 100);
-/// `folo world import --episode-len` (`>= 2`).
-pub const WORLD_EPISODE_LEN: NumericBounds = NumericBounds::int_min(2);
-/// `folo world plan --discount` (`(0, 1]`).
-pub const WORLD_DISCOUNT: NumericBounds = NumericBounds::float_range(0.0, false, 1.0, true);
-/// `folo omni train --context` (`1..=64`).
-pub const OMNI_CONTEXT_LEN: NumericBounds = NumericBounds::int_range(1, 64);
-/// `folo omni train --dfl-margin` (`0..=4`).
-pub const OMNI_DFL_MARGIN: NumericBounds = NumericBounds::int_range(0, folo_omni::MAX_DFL_MARGIN as u64);
-/// `folo omni train --mal-gamma` (`0..=5`).
-pub const OMNI_MAL_GAMMA: NumericBounds = NumericBounds::float_range(0.0, true, 5.0, true);
-/// `folo omni train --rare-class-oversample` (`1..=16`).
-pub const OMNI_RARE_CLASS_OVERSAMPLE: NumericBounds = NumericBounds::int_range(1, 16);
-/// `folo omni rl-train --critics` (`1..=16`).
-pub const OMNI_RL_CRITICS: NumericBounds = NumericBounds::int_range(1, folo_omni::rl::MAX_RL_CRITICS as u64);
-/// `folo omni detect --adaptive-crops` (`0` disables, `1..=16` bounds crops per frame).
-pub const OMNI_ADAPTIVE_CROPS: NumericBounds =
-    NumericBounds::int_range(0, folo_omni::MAX_ADAPTIVE_CROPS as u64);
-/// `folo rl generate --count` / `folo rl train --generate-envs` (`1..=12`).
-pub const RL_ENV_COUNT: NumericBounds = NumericBounds::int_range(1, 12);
-/// `folo rl train --episodes-per-env` (`1..=500`).
-pub const RL_EPISODES_PER_ENV: NumericBounds = NumericBounds::int_range(1, 500);
-/// `folo rl train --dyna-rounds` (`1..=100`).
-pub const RL_DYNA_ROUNDS: NumericBounds = NumericBounds::int_range(1, 100);
-/// `folo rl train --horizon` (`1..=64`).
-pub const RL_HORIZON: NumericBounds = NumericBounds::int_range(1, 64);
-/// `folo rl train --batch-size` (`1..=512`).
-pub const RL_BATCH_SIZE: NumericBounds = NumericBounds::int_range(1, 512);
-/// `folo rl train --adapt-epochs` (`0..=100`).
-pub const RL_ADAPT_EPOCHS: NumericBounds = NumericBounds::int_range(0, 100);
 
-/// `folo profile --warmup` (`0..=100`).
-pub const PROFILE_WARMUP: NumericBounds =
-    NumericBounds::int_range(0, folo_vision::preset::MAX_PROFILE_WARMUP as u64);
-/// `folo profile --repeats` (`1..=500`).
-pub const PROFILE_REPEATS: NumericBounds =
-    NumericBounds::int_range(1, folo_vision::preset::MAX_PROFILE_REPEATS as u64);
+define_bounds! {
+    UNIT_INTERVAL = NumericBounds::float_range(0.0, true, 1.0, true) => "Unit interval `[0..=1]` (confidence thresholds, IoU thresholds, probabilities).";
+    POSITIVE_INT = NumericBounds::int_min(1) => "Positive integer `[>= 1]` (batch sizes, max detections, image counts, 1-based offsets).";
+    NON_NEGATIVE_INT = NumericBounds::int_min(0) => "Non-negative integer `[>= 0]` (optional counts, horizons, or intervals where `0` disables).";
+    NON_NEGATIVE_FLOAT = NumericBounds::float_min(0.0, true) => "Non-negative finite float `[>= 0]`.";
+    POSITIVE_FLOAT = NumericBounds::float_min(0.0, false) => "Strictly positive finite float `(> 0)` (e.g. TTA scale multipliers).";
+    TILE_OVERLAP = NumericBounds::float_range(0.0, true, 1.0, false) => "Half-open unit interval `[0, 1)` (SAHI tile overlap ratio).";
+    IOU_ALPHA = NumericBounds::float_range(0.0, true, 1.0, false) => "Half-open unit interval `[0, 1)` (FOLO v2 IoU-head score fusion exponent `--iou-alpha`).";
+    EDGE_MAX_AREA_FRAC = NumericBounds::float_range(0.0, false, 1.0, true) => "Half-open unit interval `(0, 1]` (scale-gated Box-Edges `--edge-max-area-frac`).";
+    INFER_IMGSZ = NumericBounds::int_range_multiple(IMGSZ_STRIDE, INFER_IMGSZ_MAX as u64, IMGSZ_STRIDE) => "Square input size for `predict`, `export`, and `quantize`: `32..=8192`, multiple of 32.";
+    RECAL_IMGSZ = NumericBounds::int_range_multiple(64, INFER_IMGSZ_MAX as u64, IMGSZ_STRIDE) => "Square input size for `folo weights soup --recalibrate-data`: `64..=8192`, multiple of 32 (`>= 64` guarantees stride-32 feature maps are at least `2×2` so BatchNorm training has `N·H·W >= 4`).";
+    VAL_IMGSZ = NumericBounds::int_min_multiple(IMGSZ_STRIDE, IMGSZ_STRIDE) => "Square input size for `val`: `>= 32`, multiple of 32.";
+    TRAIN_EPOCHS = NumericBounds::int_range(1, 10_000) => "`folo train --epochs`.";
+    TRAIN_AUTO_BATCH_TARGET = NumericBounds::float_range(folo_vision::train::MIN_AUTO_BATCH_UTILIZATION, true, folo_vision::train::MAX_AUTO_BATCH_UTILIZATION, true) => "`folo train --auto-batch-target`.";
+    TRAIN_IMGSZ = NumericBounds::int_range_multiple(64, 4096, IMGSZ_STRIDE) => "`folo train --imgsz`.";
+    TRAIN_LR0 = NumericBounds::float_range(0.0, false, 10.0, false) => "`folo train --lr0`.";
+    TRAIN_LRF = NumericBounds::float_range(0.0, false, 1.0, true) => "`folo train --lrf`.";
+    TRAIN_SCALE = NumericBounds::float_range(0.0, true, 1.0, false) => "`folo train --scale`.";
+    CLOUD_MAX_HOURS = NumericBounds::float_range(0.25, true, 720.0, true) => "`folo train --cloud --max-hours`.";
+    CLOUD_DISK_GB = NumericBounds::int_range(10, 4096) => "`folo train --cloud --disk-gb`.";
+    CLOUD_SWARM_SIZE = NumericBounds::int_range(1, folo_api::MAX_SWARM_SIZE as u64) => "`folo train --cloud --swarm-size`.";
+    CLOUD_MAX_PREEMPT_RETRIES = NumericBounds::int_range(0, folo_server::store::MAX_PREEMPT_RETRIES as u64) => "`folo train --cloud --max-preempt-retries`.";
+    QUANTIZE_TAIL = NumericBounds::float_range(0.0, false, 0.5, false) => "`folo quantize --tail` (open interval `(0, 0.5)`).";
+    SYNTH_IMAGES = NumericBounds::int_range(1, 1_000_000) => "`folo dataset synth --images`.";
+    SYNTH_IMGSZ = NumericBounds::int_range(32, INFER_IMGSZ_MAX as u64) => "`folo dataset synth --imgsz`.";
+    LABEL_BATCH = NumericBounds::int_range(1, 16) => "`folo label start --batch`.";
+    LABEL_PARALLEL = NumericBounds::int_range(1, 8) => "`folo label start --parallel`.";
+    LABEL_LOG = NumericBounds::int_range(0, 50) => "`folo label status --log`.";
+    LABEL_LIMIT = NumericBounds::int_range(1, 1000) => "`folo label images --limit`.";
+    LABEL_VIEW_SIZE = NumericBounds::int_range(256, 1568) => "`folo label view --size`.";
+    LABEL_VAL_FRACTION = NumericBounds::float_range(0.0, true, 0.5, true) => "`folo label export --val-fraction`.";
+    SERVE_PORT = NumericBounds::int_range(0, u16::MAX as u64) => "`folo serve --port` (`0..=65535`; `0` picks a free port).";
+    DHASH_THRESHOLD = NumericBounds::int_range(0, 64) => "`folo dataset check --dhash-threshold` (64-bit Hamming distance `0..=64`).";
+    BENCH_MAX_IMAGES = NumericBounds::int_range(1, 5000) => "`folo bench create --max-images` / `--images`.";
+    BENCH_GENERATED_IMGSZ = NumericBounds::int_range(folo_server::bench::GENERATED_MIN_IMGSZ as u64, folo_server::bench::GENERATED_MAX_IMGSZ as u64) => "`folo bench create --generated --imgsz`.";
+    BENCH_SEED = NumericBounds::int_range(0, (1u64 << 53) - 1) => "`folo bench create --seed` (exact JS safe integer limit `2^53 - 1`).";
+    WORLD_VAE_DOWNSAMPLE = NumericBounds::int_range_multiple(4, 8, 4) => "`folo world vae train --downsample` (`4` or `8`).";
+    WORLD_VAE_LATENT_CHANNELS = NumericBounds::int_range(1, 512) => "`folo world vae train --latent-channels` (`1..=512`).";
+    WORLD_VAE_BASE_CHANNELS = NumericBounds::int_range(1, 1024) => "`folo world vae train --base-channels` (`1..=1024`).";
+    WORLD_MEMORY_CHANNELS = NumericBounds::int_range(0, 512) => "`folo world train --memory-channels` (`0` or `4..=512`).";
+    WORLD_TERMINAL_OVERSAMPLE = NumericBounds::int_range(1, 64) => "`folo world train --terminal-oversample` (`1..=64`).";
+    WORLD_SHORTCUT_DT = NumericBounds::float_range(0.0, false, 0.5, true) => "`folo world train --shortcut-dt` (`(0, 0.5]`).";
+    WORLD_SHORTCUT_FRACTION = NumericBounds::float_range(0.0, false, 1.0, true) => "`folo world train --shortcut-fraction` (`(0, 1]`).";
+    JPEG_QUALITY = NumericBounds::int_range(1, 100) => "JPEG quality (`1..=100`).";
+    WORLD_EPISODE_LEN = NumericBounds::int_min(2) => "`folo world import --episode-len` (`>= 2`).";
+    WORLD_DISCOUNT = NumericBounds::float_range(0.0, false, 1.0, true) => "`folo world plan --discount` (`(0, 1]`).";
+    OMNI_CONTEXT_LEN = NumericBounds::int_range(1, 64) => "`folo omni train --context` (`1..=64`).";
+    OMNI_DFL_MARGIN = NumericBounds::int_range(0, folo_omni::MAX_DFL_MARGIN as u64) => "`folo omni train --dfl-margin` (`0..=4`).";
+    OMNI_MAL_GAMMA = NumericBounds::float_range(0.0, true, 5.0, true) => "`folo omni train --mal-gamma` (`0..=5`).";
+    OMNI_RARE_CLASS_OVERSAMPLE = NumericBounds::int_range(1, 16) => "`folo omni train --rare-class-oversample` (`1..=16`).";
+    OMNI_RL_CRITICS = NumericBounds::int_range(1, folo_omni::rl::MAX_RL_CRITICS as u64) => "`folo omni rl-train --critics` (`1..=16`).";
+    OMNI_ADAPTIVE_CROPS = NumericBounds::int_range(0, folo_omni::MAX_ADAPTIVE_CROPS as u64) => "`folo omni detect --adaptive-crops` (`0` disables, `1..=16` bounds crops per frame).";
+    RL_ENV_COUNT = NumericBounds::int_range(1, 12) => "`folo rl generate --count` / `folo rl train --generate-envs` (`1..=12`).";
+    RL_EPISODES_PER_ENV = NumericBounds::int_range(1, 500) => "`folo rl train --episodes-per-env` (`1..=500`).";
+    RL_DYNA_ROUNDS = NumericBounds::int_range(1, 100) => "`folo rl train --dyna-rounds` (`1..=100`).";
+    RL_HORIZON = NumericBounds::int_range(1, 64) => "`folo rl train --horizon` (`1..=64`).";
+    RL_BATCH_SIZE = NumericBounds::int_range(1, 512) => "`folo rl train --batch-size` (`1..=512`).";
+    RL_ADAPT_EPOCHS = NumericBounds::int_range(0, 100) => "`folo rl train --adapt-epochs` (`0..=100`).";
+    PROFILE_WARMUP = NumericBounds::int_range(0, folo_vision::preset::MAX_PROFILE_WARMUP as u64) => "`folo profile --warmup` (`0..=100`).";
+    PROFILE_REPEATS = NumericBounds::int_range(1, folo_vision::preset::MAX_PROFILE_REPEATS as u64) => "`folo profile --repeats` (`1..=500`).";
+}
 
 /// Parses a `WxH` frame dimension spec for `--stdin-rgb24`, bounding each side to `1..=8192` before allocation.
 pub fn rgb24_size(spec: &str) -> Result<[u32; 2], &'static str> {

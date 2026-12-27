@@ -76,7 +76,7 @@ fn validate_class_map(
 }
 
 /// Whether `path` is a confirmed COCO annotation location as opposed to a root-level heuristic candidate.
-fn is_confirmed_coco_annotation(path: &Path, input: &Path, root: &Path) -> bool {
+pub fn is_confirmed_coco_annotation(path: &Path, input: &Path, root: &Path) -> bool {
     let is_coco_dir =
         |p: &Path| ["annotations", "train", "val", "valid", "test"].iter().any(|s| p == root.join(s));
     if input.is_file() || is_coco_dir(path) || path.parent().is_some_and(is_coco_dir) {
@@ -86,9 +86,8 @@ fn is_confirmed_coco_annotation(path: &Path, input: &Path, root: &Path) -> bool 
     name.starts_with("instances") || name == "_annotations.coco.json"
 }
 
-/// Rejects datasets with corrupt or dangling COCO split manifests or unreadable/dangling VOC ImageSets split
-/// files so curation never silently omits an entire split (mirroring `folo dataset convert/merge/filter`).
-pub(super) fn check_unreadable_splits(ds: &LoadedDataset, input: &Path) -> Result<(), Error> {
+/// Returns a formatted summary of the first unreadable/dangling COCO or VOC split manifest (if any).
+pub fn first_unreadable_split(ds: &LoadedDataset, input: &Path) -> Option<String> {
     let mut bad: Vec<(PathBuf, String)> = ds
         .report
         .issues
@@ -129,14 +128,21 @@ pub(super) fn check_unreadable_splits(ds: &LoadedDataset, input: &Path) -> Resul
         }
         _ => {}
     }
-    if let Some((first_path, first_msg)) = bad.first() {
-        let rel = folo_data::paths::relative_to(first_path, &ds.root);
-        let extra = if bad.len() > 1 {
-            format!(" (+{} more unreadable split file(s))", bad.len() - 1)
-        } else {
-            String::new()
-        };
-        return Err(invalid_dataset(format!("{rel}: {first_msg}{extra}")).hint(
+    let (first_path, first_msg) = bad.first()?;
+    let rel = folo_data::paths::relative_to(first_path, &ds.root);
+    let extra = if bad.len() > 1 {
+        format!(" (+{} more unreadable split file(s))", bad.len() - 1)
+    } else {
+        String::new()
+    };
+    Some(format!("{rel}: {first_msg}{extra}"))
+}
+
+/// Rejects datasets with corrupt or dangling COCO split manifests or unreadable/dangling VOC ImageSets split
+/// files so curation never silently omits an entire split (mirroring `folo dataset convert/merge/filter`).
+pub(super) fn check_unreadable_splits(ds: &LoadedDataset, input: &Path) -> Result<(), Error> {
+    if let Some(msg) = first_unreadable_split(ds, input) {
+        return Err(invalid_dataset(msg).hint(
             "fix the corrupt annotation or split file and run `list_dataset_issues` to inspect all issues",
         ));
     }

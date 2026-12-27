@@ -608,20 +608,11 @@ fn emit_done(
     let included_paths: Vec<String> = included.iter().map(json::path).collect();
     let source_names: Vec<&'static str> = summary.sources.iter().map(|s| s.as_str()).collect();
     let mut rec = json!({
-        "event": "done",
-        "path": json::path(&summary.output),
-        "inputs": included_paths,
-        "weights": summary.weights,
-        "sources": source_names,
-        "arch": summary.arch,
-        "task": summary.task.as_str(),
-        "tensors": summary.tensors_written,
-        "float_tensors": summary.float_tensors,
-        "non_float_tensors": summary.non_float_tensors,
-        "use_ema": use_ema,
-        "fused": summary.fused,
-        "bytes": summary.bytes,
-        "seconds": elapsed,
+        "event": "done", "path": json::path(&summary.output), "inputs": included_paths,
+        "weights": summary.weights, "sources": source_names, "arch": summary.arch,
+        "task": summary.task.as_str(), "tensors": summary.tensors_written,
+        "float_tensors": summary.float_tensors, "non_float_tensors": summary.non_float_tensors,
+        "use_ema": use_ema, "fused": summary.fused, "bytes": summary.bytes, "seconds": elapsed,
     });
     if let Some(r) = recal {
         rec["recalibrated_layers"] = json!(r.layers);

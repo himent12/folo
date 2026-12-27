@@ -72,27 +72,15 @@ pub(super) fn inspect(args: WorldInspectArgs, out: Out) -> Result<(), CliError> 
     )?;
 
     out.record(&json!({
-        "path": json::path(&args.model),
-        "task": "world",
-        "kind": kind,
-        "scale": meta.model.scale.as_str(),
-        "image_size": meta.model.image_size,
-        "context_len": meta.model.context_len,
-        "latent_space": meta.model.latent_space,
-        "latent_channels": meta.model.latent_channels,
-        "memory_channels": meta.model.memory_channels,
-        "action": meta.model.action,
-        "action_space": meta.action_space,
-        "default_solver": solver_name(meta.default_solver),
+        "path": json::path(&args.model), "task": "world", "kind": kind, "scale": meta.model.scale.as_str(),
+        "image_size": meta.model.image_size, "context_len": meta.model.context_len,
+        "latent_space": meta.model.latent_space, "latent_channels": meta.model.latent_channels,
+        "memory_channels": meta.model.memory_channels, "action": meta.model.action,
+        "action_space": meta.action_space, "default_solver": solver_name(meta.default_solver),
         "default_denoise_steps": meta.default_denoise_steps,
-        "predict_reward_done": meta.model.predict_reward_done,
-        "precision": precision,
-        "has_ema": has_ema,
-        "bytes": bytes,
-        "params": params,
-        "version": cm.version,
-        "created": cm.created,
-        "metrics": cm.metrics,
+        "predict_reward_done": meta.model.predict_reward_done, "precision": precision,
+        "has_ema": has_ema, "bytes": bytes, "params": params, "version": cm.version,
+        "created": cm.created, "metrics": cm.metrics,
     }));
     out.human(format!("{}  ({kind}, {}, {precision})", json::path(&args.model), meta.model.scale.as_str()));
     out.human(format!(

@@ -397,81 +397,15 @@ fn stats_table(name: &str, ds: &LoadedDataset, s: &DatasetStats) -> Vec<String> 
 
 // ---- convert & split manifest checks -----------------------------------------------------------------------------
 
-fn is_confirmed_coco_annotation(path: &Path, input: &Path, root: &Path) -> bool {
-    const DIRS: [&str; 5] = ["annotations", "train", "val", "valid", "test"];
-    if input.is_file()
-        || DIRS.iter().any(|s| path == root.join(s) || path.parent() == Some(root.join(s).as_path()))
-    {
-        return true;
-    }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-    name.starts_with("instances") || name == "_annotations.coco.json"
-}
-
 /// Fails if whole COCO annotation files or Pascal VOC `ImageSets/Main/*.txt` split manifests could not be read.
 pub(super) fn check_split_manifests(ds: &LoadedDataset, input: &Path) -> Result<(), CliError> {
-    let mut bad: Vec<(PathBuf, String)> = match ds.format {
-        Format::Coco => {
-            let mut v: Vec<_> = ds
-                .report
-                .issues
-                .iter()
-                .filter(|i| {
-                    i.kind == folo_data::IssueKind::BrokenLabel
-                        && (i.message.starts_with("invalid JSON:")
-                            || (i.message == "no `images` array: not a COCO file"
-                                && is_confirmed_coco_annotation(&i.path, input, &ds.root)))
-                })
-                .map(|i| (i.path.clone(), i.message.clone()))
-                .collect();
-            if !input.is_file() {
-                v.extend(
-                    check::coco_dangling_annotation_links(&ds.root)
-                        .into_iter()
-                        .filter(|(p, _)| is_confirmed_coco_annotation(p, input, &ds.root)),
-                );
-            }
-            v
-        }
-        Format::Voc => {
-            let mut v: Vec<_> = ds
-                .report
-                .issues
-                .iter()
-                .filter(|i| {
-                    i.kind == folo_data::IssueKind::Other
-                        && i.message.starts_with("cannot read ImageSets split file:")
-                })
-                .map(|i| (i.path.clone(), i.message.clone()))
-                .collect();
-            if let Some(dir) = ["ImageSets/Main", "imagesets/main", "ImageSets/main", "imagesets/Main"]
-                .iter()
-                .map(|r| ds.root.join(r))
-                .find(|d| d.is_dir())
-            {
-                for name in ["train.txt", "val.txt", "trainval.txt", "test.txt"] {
-                    let p = dir.join(name);
-                    if let Some(msg) = check::dangling_link_message(&p) {
-                        v.push((p, msg));
-                    }
-                }
-            }
-            v
-        }
-        _ => Vec::new(),
-    };
-    if bad.is_empty() {
-        return Ok(());
+    if let Some(msg) = folo_mcp::first_unreadable_split(ds, input) {
+        return Err(rt_err("invalid_dataset", msg).hint(json::cli_command(
+            "fix the corrupt annotation or split file; run `folo dataset check {dataset}` to inspect all issues",
+            &[("dataset", input)],
+        )));
     }
-    let (first_path, first_msg) = bad.remove(0);
-    let mut msg = format!("{}: {first_msg}", rel(&first_path, &ds.root));
-    if !bad.is_empty() {
-        msg.push_str(&format!(" (+{} more unreadable split file(s))", bad.len()));
-    }
-    Err(rt_err("invalid_dataset", msg).hint(json::cli_command(
-        "fix the corrupt annotation or split file; run `folo dataset check {dataset}` to inspect all issues",
-        &[("dataset", input)],
-    )))
+    Ok(())
 }
 
 fn convert(args: ConvertArgs, out: Out) -> Result<(), CliError> {
@@ -569,10 +503,10 @@ mod tests {
             "annotations",
             "val",
         ] {
-            assert!(is_confirmed_coco_annotation(&root.join(p), root, root), "{p}");
+            assert!(folo_mcp::is_confirmed_coco_annotation(&root.join(p), root, root), "{p}");
         }
         for p in ["coco_predictions.json", "extra_annotations.json"] {
-            assert!(!is_confirmed_coco_annotation(&root.join(p), root, root), "{p}");
+            assert!(!folo_mcp::is_confirmed_coco_annotation(&root.join(p), root, root), "{p}");
         }
     }
 }

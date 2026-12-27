@@ -3,352 +3,165 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Subcommand, ValueEnum};
-
 use super::SplitArg;
-use super::bounds::define_args;
+use super::bounds::{define_args, define_subcommands, define_value_enums};
 
-/// `folo dataset`.
-#[derive(Debug, Subcommand)]
-pub enum DatasetCommand {
-    /// Validate a dataset: broken labels, class-id overflow, out-of-range boxes, corrupt or missing images,
-    /// duplicate images, train/val split leakage (plus optional perceptual `dHash` near-duplicates) and empty
-    /// images. Exits 1 when there are errors or warnings.
-    Check(CheckArgs),
-    /// Print dataset statistics (class counts, box sizes, boxes per image).
-    Stats(StatsArgs),
-    /// Generate a synthetic shapes dataset (YOLO layout).
-    Synth(SynthArgs),
-    /// Convert a dataset between YOLO, COCO and Pascal VOC (images are copied unchanged).
-    Convert(ConvertArgs),
-    /// Split a dataset into deterministic multi-label stratified train / val / optional test splits.
-    Split(SplitArgs),
-    /// Merge one or more datasets (any mix of YOLO, COCO, Pascal VOC) into a unified YOLO dataset with class
-    /// unification/remapping, split policies, and collision-safe filenames.
-    Merge(MergeArgs),
-    /// Filter a dataset by class whitelist/blacklist, split selection, box area/pixel size, image dimensions, and
-    /// optional empty-image dropping.
-    Filter(FilterArgs),
-    /// Export a dataset (YOLO, COCO or Pascal VOC) to spec-compliant COCO instances JSON with selectable splits
-    /// and copy / hard-link / reference image handling.
-    Export(ExportDatasetArgs),
-}
-
-/// Dataset format on disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum FormatArg {
-    /// Detect from the files present.
-    Auto,
-    /// YOLO txt labels (data.yaml, images/ + labels/).
-    Yolo,
-    /// COCO instances JSON.
-    Coco,
-    /// Pascal VOC XML (Annotations/*.xml, JPEGImages/, optional ImageSets/Main/*.txt).
-    Voc,
-}
-impl_enum_from!(FormatArg => folo_data::Format { Auto, Yolo, Coco, Voc });
-
-/// Target format of `folo dataset convert`, `folo dataset split`, and `folo dataset filter`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum TargetFormatArg {
-    /// YOLO: images/<split>/, labels/<split>/*.txt and data.yaml.
-    Yolo,
-    /// COCO: images/<split>/ and annotations/instances_<split>.json.
-    Coco,
-    /// Pascal VOC: JPEGImages/, Annotations/*.xml and ImageSets/Main/*.txt.
-    Voc,
-}
-impl_enum_from!(TargetFormatArg => folo_data::Format { Yolo, Coco, Voc });
-
-/// How class names are matched during `folo dataset merge` and `folo dataset filter`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub enum ClassNormalizeArg {
-    /// Exact string equality (case- and whitespace-sensitive).
-    #[default]
-    Exact,
-    /// Trim outer whitespace, collapse internal whitespace runs, and compare lowercase.
-    #[value(name = "case-and-whitespace")]
-    CaseAndWhitespace,
-}
-impl_enum_from!(ClassNormalizeArg => folo_data::ClassNormalize { Exact, CaseAndWhitespace });
-
-/// How splits from input datasets are combined during `folo dataset merge`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub enum MergeSplitArg {
-    /// Keep each image in its original split (`train` -> `train`, `val` -> `val`, `test` -> `test`).
-    #[default]
-    Preserve,
-    /// Pool all images from every input split into `train`.
-    #[value(name = "pool-to-train")]
-    PoolToTrain,
-    /// Pool all images and re-split them via deterministic multi-label stratification (`--val`, optional `--test`,
-    /// `--seed`).
-    Stratified,
-}
-
-/// How filename collisions are resolved during `folo dataset merge`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub enum CollisionArg {
-    /// Keep original filenames when unique within a split; prefix colliding stems with `<prefix>_`.
-    #[default]
-    #[value(name = "prefix-on-collision")]
-    PrefixOnCollision,
-    /// Prefix every output image filename with its source dataset prefix (`<prefix>_<stem>.<ext>`).
-    #[value(name = "always-prefix")]
-    AlwaysPrefix,
-}
-impl_enum_from!(CollisionArg => folo_data::CollisionPolicy { PrefixOnCollision, AlwaysPrefix });
-
-/// `folo dataset check`.
-#[derive(Debug, Args)]
-pub struct CheckArgs {
-    /// Dataset folder, data.yaml, COCO .json or Pascal VOC .xml.
-    pub path: PathBuf,
-    /// Format to read.
-    #[arg(long, value_enum, default_value_t = FormatArg::Auto)]
-    pub format: FormatArg,
-    /// Also show, for every issue, what a cleanup would change (nothing is modified).
-    #[arg(long)]
-    pub fix_dry_run: bool,
-    /// Read only image headers instead of decoding every image (faster; misses truncated image data).
-    #[arg(long, conflicts_with_all = ["perceptual", "dhash_threshold"])]
-    pub headers_only: bool,
-    /// Also run 64-bit perceptual difference-hash (`dHash`) near-duplicate and cross-split leakage detection
-    /// (catches recompressed, resized, or lightly cropped copies). Incompatible with --headers-only.
-    #[arg(long, conflicts_with = "headers_only")]
-    pub perceptual: bool,
-    /// Maximum Hamming distance [0..=64] for perceptual `dHash` near-duplicate detection (implies `--perceptual`;
-    /// default 6 with `--perceptual`). Incompatible with --headers-only.
-    #[arg(long, value_name = "BITS", conflicts_with = "headers_only")]
-    pub dhash_threshold: Option<u32>,
-    /// List only issues at least this serious (`counts` always covers every issue) [default: warning in human
-    /// output, info in --json].
-    #[arg(long, value_enum)]
-    pub min_severity: Option<SeverityArg>,
-}
-
-/// Issue severity, most serious first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
-pub enum SeverityArg {
-    /// The loader skips the image.
-    Error,
-    /// Fixed up on load, or suspicious.
-    #[value(alias = "warn")]
-    Warning,
-    /// Background images.
-    Info,
-}
-
-/// `folo dataset stats`.
-#[derive(Debug, Args)]
-pub struct StatsArgs {
-    /// Dataset folder, data.yaml, COCO .json or Pascal VOC .xml.
-    pub path: PathBuf,
-    /// Format to read.
-    #[arg(long, value_enum, default_value_t = FormatArg::Auto)]
-    pub format: FormatArg,
-}
-
-/// Image encoding of `folo dataset synth`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum SynthImageFormat {
-    /// JPEG, quality 90.
-    Jpeg,
-    /// Lossless PNG.
-    Png,
-}
-
-/// `folo dataset synth`.
-#[derive(Debug, Args)]
-pub struct SynthArgs {
-    /// Output folder (created; must be empty if it exists).
-    pub out_dir: PathBuf,
-    /// Number of images (train + val) [1..=1000000].
-    #[arg(long, default_value_t = 1000)]
-    pub images: u64,
-    /// Comma-separated class names (at most 8). circle, square, triangle, star, ring, cross, hexagon and heart get
-    /// those shapes; other names take the next unused shape.
-    #[arg(long, value_name = "NAMES", value_delimiter = ',', default_value = "circle,square,triangle")]
-    pub classes: Vec<String>,
-    /// Image side in pixels [32..=8192] (the long side with --vary-aspect).
-    #[arg(long, default_value_t = 640)]
-    pub imgsz: u32,
-    /// RNG seed; the same seed gives the same dataset.
-    #[arg(long, default_value_t = 0)]
-    pub seed: u64,
-    /// Fraction of images in the validation split [0..=1].
-    #[arg(long, default_value_t = 0.2)]
-    pub val_frac: f32,
-    /// Image encoding.
-    #[arg(long, value_enum, default_value_t = SynthImageFormat::Jpeg)]
-    pub image_format: SynthImageFormat,
-    /// Mix aspect ratios (1:1, 4:3, 3:4, 16:9, 3:2) instead of square images.
-    #[arg(long)]
-    pub vary_aspect: bool,
-}
-
-/// `folo dataset convert`.
-#[derive(Debug, Args)]
-pub struct ConvertArgs {
-    /// Dataset to read: a folder, data.yaml, COCO .json or Pascal VOC .xml.
-    pub input: PathBuf,
-    /// Output folder (created; must be empty if it exists).
-    pub output: PathBuf,
-    /// Target format.
-    #[arg(long, value_enum)]
-    pub to: TargetFormatArg,
-    /// Format of the input.
-    #[arg(long, value_enum, default_value_t = FormatArg::Auto)]
-    pub from: FormatArg,
-}
-
-define_args! {
-    /// `folo dataset split`.
-    pub struct SplitArgs {
-        /// Dataset to split: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or Pascal VOC .xml.
-        pub path: PathBuf,
-        /// Output folder (created; must be empty if it exists).
-        #[arg(long, value_name = "DIR")]
-        pub out: PathBuf,
-        /// Fraction of images assigned to `val` [0..=1] (train receives `1 - val - test`).
-        #[arg(long, value_name = "RATIO")]
-        pub val: f64,
-        /// Fraction of images assigned to `test` [0..=1].
-        #[arg(long, value_name = "RATIO", default_value_t = 0.0)]
-        pub test: f64,
-        /// RNG seed for deterministic multi-label stratification.
-        #[arg(long, default_value_t = 0)]
-        pub seed: u64,
-        @ds_from_to,
+define_subcommands! {
+    /// `folo dataset`.
+    pub enum DatasetCommand {
+        Check(CheckArgs) => "Validate a dataset: broken labels, class-id overflow, out-of-range boxes, corrupt or missing images,\nduplicate images, train/val split leakage (plus optional perceptual `dHash` near-duplicates) and empty\nimages. Exits 1 when there are errors or warnings.",
+        Stats(StatsArgs) => "Print dataset statistics (class counts, box sizes, boxes per image).",
+        Synth(SynthArgs) => "Generate a synthetic shapes dataset (YOLO layout).",
+        Convert(ConvertArgs) => "Convert a dataset between YOLO, COCO and Pascal VOC (images are copied unchanged).",
+        Split(SplitArgs) => "Split a dataset into deterministic multi-label stratified train / val / optional test splits.",
+        Merge(MergeArgs) => "Merge one or more datasets (any mix of YOLO, COCO, Pascal VOC) into a unified YOLO dataset with class\nunification/remapping, split policies, and collision-safe filenames.",
+        Filter(FilterArgs) => "Filter a dataset by class whitelist/blacklist, split selection, box area/pixel size, image dimensions, and\noptional empty-image dropping.",
+        Export(ExportDatasetArgs) => "Export a dataset (YOLO, COCO or Pascal VOC) to spec-compliant COCO instances JSON with selectable splits\nand copy / hard-link / reference image handling.",
     }
 }
 
-/// `folo dataset merge`.
-#[derive(Debug, Args)]
-pub struct MergeArgs {
-    /// Input datasets to merge (one or more folders, data.yaml, COCO .json, or Pascal VOC .xml).
-    #[arg(required = true)]
-    pub inputs: Vec<PathBuf>,
-    /// Output YOLO dataset folder (created; must be empty if it exists).
-    #[arg(long, value_name = "DIR")]
-    pub out: PathBuf,
-    /// How class names across datasets are matched and unified.
-    #[arg(long, value_enum, default_value_t = ClassNormalizeArg::Exact)]
-    pub normalize: ClassNormalizeArg,
-    /// Explicit class remap as `SOURCE=TARGET` (repeatable), e.g. `--remap automobile=car`.
-    #[arg(long = "remap", value_name = "SRC=DST")]
-    pub remap: Vec<String>,
-    /// Drop every box of this class name from all input datasets (repeatable).
-    #[arg(long = "drop-class", value_name = "NAME")]
-    pub drop_class: Vec<String>,
-    /// Drop classes not listed in `--remap` instead of keeping them.
-    #[arg(long)]
-    pub drop_unmapped: bool,
-    /// Drop images that end up with zero boxes after class dropping.
-    #[arg(long)]
-    pub drop_empty_images: bool,
-    /// How splits from input datasets are combined.
-    #[arg(long, value_enum, default_value_t = MergeSplitArg::Preserve)]
-    pub splits: MergeSplitArg,
-    /// With --splits stratified: fraction of images assigned to `val` [0..=1].
-    #[arg(long, value_name = "RATIO")]
-    pub val: Option<f64>,
-    /// With --splits stratified: fraction of images assigned to `test` [0..=1] [default: 0.0].
-    #[arg(long, value_name = "RATIO")]
-    pub test: Option<f64>,
-    /// With --splits stratified: RNG seed for deterministic stratification.
-    #[arg(long, default_value_t = 0)]
-    pub seed: u64,
-    /// How colliding image filenames are disambiguated.
-    #[arg(long, value_enum, default_value_t = CollisionArg::PrefixOnCollision)]
-    pub collisions: CollisionArg,
-    /// Optional per-dataset filename prefixes (comma-separated or repeatable; count must match inputs).
-    #[arg(long = "prefix", value_name = "TAG", value_delimiter = ',')]
-    pub prefix: Vec<String>,
+define_value_enums! {
+    /// Dataset format on disk.
+    pub enum FormatArg {
+        Auto => "Detect from the files present.",
+        Yolo => "YOLO txt labels (data.yaml, images/ + labels/).",
+        Coco => "COCO instances JSON.",
+        Voc => "Pascal VOC XML (Annotations/*.xml, JPEGImages/, optional ImageSets/Main/*.txt).",
+    }
+    /// Target format of `folo dataset convert`, `folo dataset split`, and `folo dataset filter`.
+    pub enum TargetFormatArg {
+        Yolo => "YOLO: images/<split>/, labels/<split>/*.txt and data.yaml.",
+        Coco => "COCO: images/<split>/ and annotations/instances_<split>.json.",
+        Voc => "Pascal VOC: JPEGImages/, Annotations/*.xml and ImageSets/Main/*.txt.",
+    }
+    /// How class names are matched during `folo dataset merge` and `folo dataset filter`.
+    pub enum ClassNormalizeArg [Default] {
+        #[default] Exact => "Exact string equality (case- and whitespace-sensitive).",
+        #[value(name = "case-and-whitespace")] CaseAndWhitespace => "Trim outer whitespace, collapse internal whitespace runs, and compare lowercase.",
+    }
+    /// How splits from input datasets are combined during `folo dataset merge`.
+    pub enum MergeSplitArg [Default] {
+        #[default] Preserve => "Keep each image in its original split (`train` -> `train`, `val` -> `val`, `test` -> `test`).",
+        #[value(name = "pool-to-train")] PoolToTrain => "Pool all images from every input split into `train`.",
+        Stratified => "Pool all images and re-split them via deterministic multi-label stratification (`--val`, optional `--test`,\n`--seed`).",
+    }
+    /// How filename collisions are resolved during `folo dataset merge`.
+    pub enum CollisionArg [Default] {
+        #[default] #[value(name = "prefix-on-collision")] PrefixOnCollision => "Keep original filenames when unique within a split; prefix colliding stems with `<prefix>_`.",
+        #[value(name = "always-prefix")] AlwaysPrefix => "Prefix every output image filename with its source dataset prefix (`<prefix>_<stem>.<ext>`).",
+    }
+    /// Issue severity, most serious first.
+    pub enum SeverityArg [PartialOrd, Ord] {
+        Error => "The loader skips the image.",
+        #[value(alias = "warn")] Warning => "Fixed up on load, or suspicious.",
+        Info => "Background images.",
+    }
+    /// Image encoding of `folo dataset synth`.
+    pub enum SynthImageFormat { Jpeg => "JPEG, quality 90.", Png => "Lossless PNG." }
+    /// Export format of `folo dataset export`.
+    pub enum ExportDatasetFormatArg [Default] {
+        #[default] Coco => "Spec-compliant COCO instances JSON (`annotations/instances_<split>.json`).",
+    }
+    /// How `folo dataset export --format coco` handles source images.
+    pub enum CocoImageModeArg [Default] {
+        #[default] Copy => "Copy images byte for byte into `<out>/images/<split>/` (default; self-contained).",
+        Link => "Hard-link images into `<out>/images/<split>/`, falling back to a byte-for-byte copy across filesystems.",
+        Reference => "Do not copy or link images; reference source images in place via relative paths from `<out>/annotations/`.",
+    }
 }
+impl_enum_from!(FormatArg => folo_data::Format { Auto, Yolo, Coco, Voc });
+impl_enum_from!(TargetFormatArg => folo_data::Format { Yolo, Coco, Voc });
+impl_enum_from!(ClassNormalizeArg => folo_data::ClassNormalize { Exact, CaseAndWhitespace });
+impl_enum_from!(CollisionArg => folo_data::CollisionPolicy { PrefixOnCollision, AlwaysPrefix });
+impl_enum_from!(CocoImageModeArg => folo_data::convert::CocoImageMode { Copy, Link, Reference });
 
 define_args! {
+    /// `folo dataset check`.
+    pub struct CheckArgs {
+        @pos(path: PathBuf, "Dataset folder, data.yaml, COCO .json or Pascal VOC .xml."),
+        @enum_def(format: FormatArg = FormatArg::Auto, "Format to read."),
+        @flag(fix_dry_run, "Also show, for every issue, what a cleanup would change (nothing is modified)."),
+        @arg(headers_only: bool, [long, conflicts_with_all = ["perceptual", "dhash_threshold"]], "Read only image headers instead of decoding every image (faster; misses truncated image data)."),
+        @arg(perceptual: bool, [long, conflicts_with = "headers_only"], "Also run 64-bit perceptual difference-hash (`dHash`) near-duplicate and cross-split leakage detection\n(catches recompressed, resized, or lightly cropped copies). Incompatible with --headers-only."),
+        @arg(dhash_threshold: Option<u32>, [long, value_name = "BITS", conflicts_with = "headers_only"], "Maximum Hamming distance [0..=64] for perceptual `dHash` near-duplicate detection (implies `--perceptual`;\ndefault 6 with `--perceptual`). Incompatible with --headers-only."),
+        @enum_opt(min_severity: SeverityArg, "List only issues at least this serious (`counts` always covers every issue) [default: warning in human\noutput, info in --json]."),
+    }
+    /// `folo dataset stats`.
+    pub struct StatsArgs {
+        @pos(path: PathBuf, "Dataset folder, data.yaml, COCO .json or Pascal VOC .xml."),
+        @enum_def(format: FormatArg = FormatArg::Auto, "Format to read."),
+    }
+    /// `folo dataset synth`.
+    pub struct SynthArgs {
+        @pos(out_dir: PathBuf, "Output folder (created; must be empty if it exists)."),
+        @def(images: u64 = 1000, "Number of images (train + val) [1..=1000000]."),
+        @arg(classes: Vec<String>, [long, value_name = "NAMES", value_delimiter = ',', default_value = "circle,square,triangle"], "Comma-separated class names (at most 8). circle, square, triangle, star, ring, cross, hexagon and heart get\nthose shapes; other names take the next unused shape."),
+        @def(imgsz: u32 = 640, "Image side in pixels [32..=8192] (the long side with --vary-aspect)."),
+        @def(seed: u64 = 0, "RNG seed; the same seed gives the same dataset."),
+        @def(val_frac: f32 = 0.2, "Fraction of images in the validation split [0..=1]."),
+        @enum_def(image_format: SynthImageFormat = SynthImageFormat::Jpeg, "Image encoding."),
+        @flag(vary_aspect, "Mix aspect ratios (1:1, 4:3, 3:4, 16:9, 3:2) instead of square images."),
+    }
+    /// `folo dataset convert`.
+    pub struct ConvertArgs {
+        @pos(input: PathBuf, "Dataset to read: a folder, data.yaml, COCO .json or Pascal VOC .xml."),
+        @pos(output: PathBuf, "Output folder (created; must be empty if it exists)."),
+        @arg(to: TargetFormatArg, [long, value_enum], "Target format."),
+        @enum_def(from: FormatArg = FormatArg::Auto, "Format of the input."),
+    }
+    /// `folo dataset split`.
+    pub struct SplitArgs {
+        @pos(path: PathBuf, "Dataset to split: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or Pascal VOC .xml."),
+        @arg(out: PathBuf, [long, value_name = "DIR"], "Output folder (created; must be empty if it exists)."),
+        @arg(val: f64, [long, value_name = "RATIO"], "Fraction of images assigned to `val` [0..=1] (train receives `1 - val - test`)."),
+        @arg(test: f64, [long, value_name = "RATIO", default_value_t = 0.0], "Fraction of images assigned to `test` [0..=1]."),
+        @def(seed: u64 = 0, "RNG seed for deterministic multi-label stratification."),
+        @ds_from_to,
+    }
+    /// `folo dataset merge`.
+    pub struct MergeArgs {
+        @arg(inputs: Vec<PathBuf>, [required = true], "Input datasets to merge (one or more folders, data.yaml, COCO .json, or Pascal VOC .xml)."),
+        @arg(out: PathBuf, [long, value_name = "DIR"], "Output YOLO dataset folder (created; must be empty if it exists)."),
+        @enum_def(normalize: ClassNormalizeArg = ClassNormalizeArg::Exact, "How class names across datasets are matched and unified."),
+        @arg(remap: Vec<String>, [long = "remap", value_name = "SRC=DST"], "Explicit class remap as `SOURCE=TARGET` (repeatable), e.g. `--remap automobile=car`."),
+        @arg(drop_class: Vec<String>, [long = "drop-class", value_name = "NAME"], "Drop every box of this class name from all input datasets (repeatable)."),
+        @flag(drop_unmapped, "Drop classes not listed in `--remap` instead of keeping them."),
+        @flag(drop_empty_images, "Drop images that end up with zero boxes after class dropping."),
+        @enum_def(splits: MergeSplitArg = MergeSplitArg::Preserve, "How splits from input datasets are combined."),
+        @opt_vn(val: f64, "RATIO", "With --splits stratified: fraction of images assigned to `val` [0..=1]."),
+        @opt_vn(test: f64, "RATIO", "With --splits stratified: fraction of images assigned to `test` [0..=1] [default: 0.0]."),
+        @def(seed: u64 = 0, "With --splits stratified: RNG seed for deterministic stratification."),
+        @enum_def(collisions: CollisionArg = CollisionArg::PrefixOnCollision, "How colliding image filenames are disambiguated."),
+        @arg(prefix: Vec<String>, [long = "prefix", value_name = "TAG", value_delimiter = ','], "Optional per-dataset filename prefixes (comma-separated or repeatable; count must match inputs)."),
+    }
     /// `folo dataset filter`.
     pub struct FilterArgs {
-        /// Dataset to filter: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or Pascal VOC .xml.
-        pub path: PathBuf,
-        /// Output dataset folder (created; must be empty if it exists).
-        #[arg(long, value_name = "DIR")]
-        pub out: PathBuf,
+        @pos(path: PathBuf, "Dataset to filter: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or Pascal VOC .xml."),
+        @arg(out: PathBuf, [long, value_name = "DIR"], "Output dataset folder (created; must be empty if it exists)."),
         @ds_from_to,
-        /// Keep only boxes of these class names (whitelist; comma-separated or repeatable).
-        #[arg(long = "include-class", value_name = "NAME", value_delimiter = ',')]
-        pub include_class: Vec<String>,
-        /// Drop boxes of these class names (blacklist, applied after --include-class; comma-separated or repeatable).
-        #[arg(long = "exclude-class", value_name = "NAME", value_delimiter = ',')]
-        pub exclude_class: Vec<String>,
-        /// How class names in --include-class / --exclude-class are matched against the dataset's classes.
-        #[arg(long, value_enum, default_value_t = ClassNormalizeArg::Exact)]
-        pub normalize: ClassNormalizeArg,
-        /// Keep the full original class list and IDs instead of compacting to retained classes.
-        #[arg(long)]
-        pub keep_all_classes: bool,
-        /// Keep only these splits (`train`, `val`, `test`; comma-separated or repeatable).
-        #[arg(long = "split", value_enum, value_delimiter = ',')]
-        pub split: Vec<SplitArg>,
+        @arg(include_class: Vec<String>, [long = "include-class", value_name = "NAME", value_delimiter = ','], "Keep only boxes of these class names (whitelist; comma-separated or repeatable)."),
+        @arg(exclude_class: Vec<String>, [long = "exclude-class", value_name = "NAME", value_delimiter = ','], "Drop boxes of these class names (blacklist, applied after --include-class; comma-separated or repeatable)."),
+        @enum_def(normalize: ClassNormalizeArg = ClassNormalizeArg::Exact, "How class names in --include-class / --exclude-class are matched against the dataset's classes."),
+        @flag(keep_all_classes, "Keep the full original class list and IDs instead of compacting to retained classes."),
+        @arg(split: Vec<SplitArg>, [long = "split", value_enum, value_delimiter = ','], "Keep only these splits (`train`, `val`, `test`; comma-separated or repeatable)."),
         @minmax(min_box_area, max_box_area, "AREA", f32, "normalised box area `w * h` in [0..=1] (inclusive)"),
         @minmax(min_box_width, max_box_width, "PX", f32, "box width in pixels [>= 0] (inclusive)"),
         @minmax(min_box_height, max_box_height, "PX", f32, "box height in pixels [>= 0] (inclusive)"),
         @minmax(min_image_width, max_image_width, "PX", u32, "image width in pixels [>= 1] (inclusive)"),
         @minmax(min_image_height, max_image_height, "PX", u32, "image height in pixels [>= 1] (inclusive)"),
-        /// Remove images that have zero surviving boxes after filtering.
-        #[arg(long)]
-        pub drop_empty_images: bool,
+        @flag(drop_empty_images, "Remove images that have zero surviving boxes after filtering."),
     }
-}
-
-/// Export format of `folo dataset export`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub enum ExportDatasetFormatArg {
-    /// Spec-compliant COCO instances JSON (`annotations/instances_<split>.json`).
-    #[default]
-    Coco,
-}
-
-/// How `folo dataset export --format coco` handles source images.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub enum CocoImageModeArg {
-    /// Copy images byte for byte into `<out>/images/<split>/` (default; self-contained).
-    #[default]
-    Copy,
-    /// Hard-link images into `<out>/images/<split>/`, falling back to a byte-for-byte copy across filesystems.
-    Link,
-    /// Do not copy or link images; reference source images in place via relative paths from `<out>/annotations/`.
-    Reference,
-}
-impl_enum_from!(CocoImageModeArg => folo_data::convert::CocoImageMode { Copy, Link, Reference });
-
-/// `folo dataset export`.
-#[derive(Debug, Args)]
-pub struct ExportDatasetArgs {
-    /// Dataset to export: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or Pascal VOC .xml.
-    pub path: PathBuf,
-    /// Output folder (created; must not exist or be empty).
-    #[arg(long, value_name = "DIR")]
-    pub out: PathBuf,
-    /// Target export format (`coco`).
-    #[arg(long, value_enum, default_value_t = ExportDatasetFormatArg::Coco)]
-    pub format: ExportDatasetFormatArg,
-    /// Format of the input dataset.
-    #[arg(long, value_enum, default_value_t = FormatArg::Auto)]
-    pub from: FormatArg,
-    /// Splits to export (`train`, `val`, `test`; comma-separated or repeatable; default: all non-empty splits).
-    #[arg(long = "split", value_enum, value_delimiter = ',')]
-    pub split: Vec<SplitArg>,
-    /// How source images are materialized or referenced (`copy`, `link`, or `reference`).
-    #[arg(long, value_enum, default_value_t = CocoImageModeArg::Copy)]
-    pub images: CocoImageModeArg,
-    /// Pretty-print the COCO instances JSON files instead of writing compact JSON.
-    #[arg(long)]
-    pub pretty: bool,
-    /// Optional `info.description` written to each COCO JSON file.
-    #[arg(long, value_name = "TEXT")]
-    pub description: Option<String>,
+    /// `folo dataset export`.
+    pub struct ExportDatasetArgs {
+        @pos(path: PathBuf, "Dataset to export: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or Pascal VOC .xml."),
+        @arg(out: PathBuf, [long, value_name = "DIR"], "Output folder (created; must not exist or be empty)."),
+        @enum_def(format: ExportDatasetFormatArg = ExportDatasetFormatArg::Coco, "Target export format (`coco`)."),
+        @enum_def(from: FormatArg = FormatArg::Auto, "Format of the input dataset."),
+        @arg(split: Vec<SplitArg>, [long = "split", value_enum, value_delimiter = ','], "Splits to export (`train`, `val`, `test`; comma-separated or repeatable; default: all non-empty splits)."),
+        @enum_def(images: CocoImageModeArg = CocoImageModeArg::Copy, "How source images are materialized or referenced (`copy`, `link`, or `reference`)."),
+        @flag(pretty, "Pretty-print the COCO instances JSON files instead of writing compact JSON."),
+        @opt_vn(description: String, "TEXT", "Optional `info.description` written to each COCO JSON file."),
+    }
 }
 
 #[cfg(test)]

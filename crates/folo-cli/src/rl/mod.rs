@@ -391,17 +391,11 @@ fn train(conn: &Conn, a: RlTrainArgs, out: Out) -> Result<(), CliError> {
         if last_key.as_ref() != Some(&key) {
             if !current.status.is_terminal() {
                 out.record(&json!({
-                    "event": "progress",
-                    "run_id": current.id,
-                    "status": current.status,
-                    "phase": current.phase,
-                    "phase_detail": current.phase_detail,
-                    "iteration": current.iteration,
-                    "total_iterations": current.total_iterations,
-                    "mean_return": current.mean_return,
-                    "best_return": current.best_return,
-                    "transfer": current.transfer,
-                    "env_scores": current.env_scores,
+                    "event": "progress", "run_id": current.id, "status": current.status,
+                    "phase": current.phase, "phase_detail": current.phase_detail,
+                    "iteration": current.iteration, "total_iterations": current.total_iterations,
+                    "mean_return": current.mean_return, "best_return": current.best_return,
+                    "transfer": current.transfer, "env_scores": current.env_scores,
                 }));
                 print::run_progress(&current, out);
             }

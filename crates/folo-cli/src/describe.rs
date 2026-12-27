@@ -102,12 +102,7 @@ fn resolve_arg_ids(cmd: &Command, arg: &Arg, ids: &[&str]) -> Vec<String> {
 
 fn describe_group(cmd: &Command, group: &ArgGroup) -> Value {
     let args: Vec<String> = group.get_args().filter_map(|id| visible_arg(cmd, id)).map(arg_label).collect();
-    json!({
-        "name": group.get_id().as_str(),
-        "required": group.is_required_set(),
-        "exclusive": !group.clone().is_multiple(),
-        "args": args,
-    })
+    json!({ "name": group.get_id().as_str(), "required": group.is_required_set(), "exclusive": !group.clone().is_multiple(), "args": args })
 }
 
 fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
@@ -144,19 +139,12 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
     let bounds = crate::cli::bounds::for_arg(cmd_path, arg.get_id().as_str())
         .map_or(Value::Null, crate::cli::bounds::NumericBounds::to_json);
     let mut result = json!({
-        "name": arg.get_id().as_str(),
-        "long": arg.get_long().map(|l| format!("--{l}")),
-        "short": arg.get_short().map(|s| format!("-{s}")),
-        "aliases": aliases,
-        "positional": arg.is_positional(),
+        "name": arg.get_id().as_str(), "long": arg.get_long().map(|l| format!("--{l}")),
+        "short": arg.get_short().map(|s| format!("-{s}")), "aliases": aliases, "positional": arg.is_positional(),
         "type": value_type(arg),
         "value_name": arg.get_value_names().filter(|_| takes_values).and_then(|v| v.first()).map(|v| v.as_str().to_string()),
-        "required": arg.is_required_set(),
-        "multiple": multiple,
-        "default": default,
-        "possible_values": possible,
-        "bounds": bounds,
-        "env": arg.get_env().map(|e| e.to_string_lossy().into_owned()),
+        "required": arg.is_required_set(), "multiple": multiple, "default": default,
+        "possible_values": possible, "bounds": bounds, "env": arg.get_env().map(|e| e.to_string_lossy().into_owned()),
         "conflicts_with": arg_conflicts(cmd, arg),
         "requires": resolve_arg_ids(cmd, arg, crate::cli::bounds::required_args(cmd_path, arg.get_id().as_str())),
         "help": styled(arg.get_help()),
@@ -169,17 +157,11 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
     // Clap exposes the unconditional default but not the predicate in default_value_if.
     if cmd_path == "folo val" && arg.get_id() == "batch" {
         result["when_present"] = json!({
-            "--auto-size": {
-                "default": "1",
-                "bounds": crate::cli::bounds::NumericBounds::int_range(1, 1).to_json(),
-            },
+            "--auto-size": { "default": "1", "bounds": crate::cli::bounds::NumericBounds::int_range(1, 1).to_json() },
         });
     } else if cmd_path == "folo weights soup" && arg.get_id() == "imgsz" {
-        result["when_present"] = json!({
-            "--recalibrate-data": {
-                "bounds": crate::cli::bounds::RECAL_IMGSZ.to_json(),
-            },
-        });
+        result["when_present"] =
+            json!({ "--recalibrate-data": { "bounds": crate::cli::bounds::RECAL_IMGSZ.to_json() } });
     }
     result
 }
@@ -204,15 +186,7 @@ fn describe_command(cmd: &Command, path: &[&str], root_globals: &BTreeSet<&str>)
         .filter(|c| !c.is_hide_set())
         .map(|c| describe_command(c, &path, root_globals))
         .collect();
-    json!({
-        "name": cmd.get_name(),
-        "aliases": aliases,
-        "path": cmd_path,
-        "about": styled(cmd.get_about()),
-        "groups": groups,
-        "args": args,
-        "subcommands": subs,
-    })
+    json!({ "name": cmd.get_name(), "aliases": aliases, "path": cmd_path, "about": styled(cmd.get_about()), "groups": groups, "args": args, "subcommands": subs })
 }
 
 /// The CLI surface: everything (`path` empty), or the command `path` names (e.g. `["dataset", "check"]`).
@@ -258,14 +232,7 @@ fn architectures() -> Vec<Value> {
     for (family, lookup) in FAMILIES {
         for scale in ["n", "s", "m", "l", "x"] {
             if let Some((depth, width, max_channels)) = lookup(scale) {
-                out.push(json!({
-                    "arch": format!("{family}-{scale}"),
-                    "family": family,
-                    "scale": scale,
-                    "depth": depth,
-                    "width": width,
-                    "max_channels": max_channels,
-                }));
+                out.push(json!({ "arch": format!("{family}-{scale}"), "family": family, "scale": scale, "depth": depth, "width": width, "max_channels": max_channels }));
             }
         }
     }
@@ -286,11 +253,8 @@ fn describe_all(root: &Command) -> Value {
         .map(|c| describe_command(c, &[root.get_name()], &root_globals))
         .collect();
     let mut out = json!({
-        "name": root.get_name(),
-        "version": env!("CARGO_PKG_VERSION"),
-        "about": styled(root.get_about()),
-        "architectures": architectures(),
-        "global_args": globals,
+        "name": root.get_name(), "version": env!("CARGO_PKG_VERSION"), "about": styled(root.get_about()),
+        "architectures": architectures(), "global_args": globals,
         "conventions": {
             "json": "with --json, stdout carries one JSON object per line and human text goes to stderr",
             "error": error_shape(),
