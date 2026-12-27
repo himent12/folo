@@ -219,7 +219,7 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
             validate_yolo_boxes(item.entry(), classes.len())?;
         }
     }
-    write_yolo_dataset(out, splits, classes, yaml_header, true, |items| {
+    write_yolo_dataset(out, splits, classes, yaml_header, |items| {
         resolve_merge_filenames(items, prefixes, collisions)
     })
 }

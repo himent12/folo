@@ -329,6 +329,15 @@ pub(super) fn clone_with_splits(
     )
 }
 
+fn clone_entry_with(
+    e: &ImageEntry,
+    size: Option<(u32, u32)>,
+    boxes: Vec<BBox>,
+    weights: Option<Vec<f32>>,
+) -> ImageEntry {
+    ImageEntry { image: e.image.clone(), label: e.label.clone(), size, boxes, weights }
+}
+
 /// Remaps, unifies, or drops classes on an opened [`LoadedDataset`], compacting surviving class IDs to `0..n`.
 pub fn remap_classes(dataset: &LoadedDataset, config: &RemapConfig) -> Result<LoadedDataset> {
     let (classes, luts) = unify_classes(&[dataset], config.normalize, &config.map, config.drop_unmapped)?;
@@ -340,7 +349,7 @@ pub fn remap_classes(dataset: &LoadedDataset, config: &RemapConfig) -> Result<Lo
         for e in entries {
             let (boxes, weights) = remap_entry_boxes(e, lut, &label)?;
             if !(config.drop_empty_images && boxes.is_empty()) {
-                kept.push(ImageEntry { boxes, weights, ..e.clone() });
+                kept.push(clone_entry_with(e, e.size, boxes, weights));
             }
         }
         splits[split as usize] = kept;
@@ -487,12 +496,7 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
                 }
             }
             if !(config.drop_empty_images && boxes.is_empty()) {
-                kept.push(ImageEntry {
-                    size: sz,
-                    boxes,
-                    weights: weights.filter(|w| !w.is_empty()),
-                    ..e.clone()
-                });
+                kept.push(clone_entry_with(e, sz, boxes, weights.filter(|w| !w.is_empty())));
             }
         }
         splits[split as usize] = std::mem::take(&mut kept);

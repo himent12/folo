@@ -503,18 +503,31 @@ impl<'a> CheckCtx<'a> {
         let ep_dirs: Vec<PathBuf> = if dir.join("frames").is_dir() || dir.join("steps.jsonl").is_file() {
             vec![dir.to_path_buf()]
         } else {
-            match crate::world::dataset::discover_episode_dirs(dir) {
-                Ok(subs) => subs,
-                Err(e) => {
-                    self.err(
+            let Ok(rd) = std::fs::read_dir(dir).map_err(|e| {
+                self.err(
+                    WorldCheckKind::CorruptEpisode,
+                    None,
+                    dir,
+                    format!("failed to read frames split directory: {e}"),
+                )
+            }) else {
+                return;
+            };
+            let mut subs = Vec::new();
+            for entry in rd {
+                match entry {
+                    Ok(e) if e.path().is_dir() => subs.push(e.path()),
+                    Ok(_) => {}
+                    Err(e) => self.err(
                         WorldCheckKind::CorruptEpisode,
                         None,
                         dir,
-                        format!("failed to read frames split directory: {e}"),
-                    );
-                    return;
+                        format!("failed to read directory entry: {e}"),
+                    ),
                 }
             }
+            subs.sort();
+            subs
         };
 
         for ep_dir in ep_dirs {

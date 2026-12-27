@@ -326,6 +326,32 @@ pub(crate) struct ProducedMeta {
     pub vfm: Option<VfmSamples>,
 }
 
+#[inline(always)]
+fn planar_fused_inner<const BLEND: bool>(
+    a: &Image,
+    b: &Image,
+    wa: u32,
+    hsv: Option<&HsvTables>,
+    flip_ud: bool,
+    flip_lr: bool,
+    dst: &mut PlanarDst<'_>,
+) {
+    let (w, h, stride) = (a.width as usize, a.height as usize, a.stride());
+    for_planar_bands(dst, w, h, |dy0, band| {
+        let mut row_buf = if BLEND { scratch_u8(stride) } else { buffers::ScratchU8::empty() };
+        for bi in 0..band.rows(w) {
+            let off = if flip_ud { h - 1 - (dy0 + bi) } else { dy0 + bi } * stride;
+            let row = if BLEND {
+                mixup_blend_u8_into(&a.data[off..off + stride], &b.data[off..off + stride], wa, &mut row_buf);
+                &row_buf
+            } else {
+                &a.data[off..off + stride]
+            };
+            rgb_row_to_planar_fused(row, hsv, flip_lr, &mut band.row_slices(bi, w));
+        }
+    });
+}
+
 fn mixup_to_planar_fused(
     a: &Image,
     b: &Image,
@@ -336,22 +362,11 @@ fn mixup_to_planar_fused(
     dst: &mut PlanarDst<'_>,
 ) {
     assert_eq!((a.width, a.height), (b.width, b.height), "mixup needs images of the same size");
-    let (w, h, stride) = (a.width as usize, a.height as usize, a.stride());
-    for_planar_bands(dst, w, h, |dy0, band| {
-        let mut row_buf = if wa == 0 || wa == 256 { buffers::ScratchU8::empty() } else { scratch_u8(stride) };
-        for bi in 0..band.rows(w) {
-            let off = if flip_ud { h - 1 - (dy0 + bi) } else { dy0 + bi } * stride;
-            let row = if wa == 256 {
-                &a.data[off..off + stride]
-            } else if wa == 0 {
-                &b.data[off..off + stride]
-            } else {
-                mixup_blend_u8_into(&a.data[off..off + stride], &b.data[off..off + stride], wa, &mut row_buf);
-                &row_buf
-            };
-            rgb_row_to_planar_fused(row, hsv, flip_lr, &mut band.row_slices(bi, w));
-        }
-    });
+    match wa {
+        256 => planar_fused_inner::<false>(a, a, 256, hsv, flip_ud, flip_lr, dst),
+        0 => planar_fused_inner::<false>(b, b, 256, hsv, flip_ud, flip_lr, dst),
+        _ => planar_fused_inner::<true>(a, b, wa, hsv, flip_ud, flip_lr, dst),
+    }
 }
 
 fn image_to_planar_fused(
@@ -361,7 +376,7 @@ fn image_to_planar_fused(
     flip_lr: bool,
     dst: &mut PlanarDst<'_>,
 ) {
-    mixup_to_planar_fused(img, img, 256, hsv, flip_ud, flip_lr, dst);
+    planar_fused_inner::<false>(img, img, 256, hsv, flip_ud, flip_lr, dst);
 }
 
 struct PostOps {

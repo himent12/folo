@@ -255,16 +255,11 @@ fn all_ten_envs_boxes_mask_and_sidecar_validation() {
     let sc = box_sidecar(&["player", "star"], [("ep-000", vec![vec![fb(0, 0.5, 0.5, 0.2, 0.2)], vec![]])]);
     save_world_boxes(dir.path(), "train", &sc).unwrap();
     assert_eq!(load_world_boxes(dir.path(), "train").unwrap().unwrap(), sc);
-    for mut bad in [sc.clone(), sc] {
-        let b0 = &mut bad.episodes.get_mut("ep-000").unwrap()[0][0];
-        if b0.class_id == 0 {
-            b0.class_id = 9;
-        }
+    for mutate in [|b: &mut FrameBox| b.class_id = 9, |b: &mut FrameBox| b.cx = 1.5] {
+        let mut bad = sc.clone();
+        mutate(&mut bad.episodes.get_mut("ep-000").unwrap()[0][0]);
         assert!(save_world_boxes(dir.path(), "val", &bad).is_err());
     }
-    let mut bad2 = load_world_boxes(dir.path(), "train").unwrap().unwrap();
-    bad2.episodes.get_mut("ep-000").unwrap()[0][0].cx = 1.5;
-    assert!(save_world_boxes(dir.path(), "val", &bad2).is_err());
     common::write(
         &dir.path().join("test_boxes.json"),
         r#"{"classes":["player"],"episodes":{"ep-000":[[],[]],"ep-000":[[],[]]}}"#,

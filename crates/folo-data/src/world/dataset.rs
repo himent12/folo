@@ -492,7 +492,7 @@ pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-pub(crate) fn discover_episode_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
+fn discover_episode_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
     if dir.join("frames").is_dir() && dir.join("steps.jsonl").is_file() {
         return Ok(vec![dir.to_path_buf()]);
     }

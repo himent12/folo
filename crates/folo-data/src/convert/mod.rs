@@ -79,7 +79,6 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
         split_slices,
         &ds.classes,
         &format!("# converted by FOLO from {}", ds.root.display()),
-        false,
         |items| {
             let names = unique_names(items.iter().map(|e| e.image.as_path()));
             (names.into_iter().map(|(s, ext)| (s, ext, false)).collect(), 0)
@@ -174,7 +173,6 @@ pub(crate) fn write_yolo_dataset<T: YoloSplitItem>(
     splits: [&[T]; 3],
     classes: &[String],
     yaml_header: &str,
-    resolve_non_ascii_aliases: bool,
     resolve_names: impl Fn(&[T]) -> (Vec<(String, String, bool)>, usize),
 ) -> Result<([usize; 3], usize, usize)> {
     let claim = crate::unfinished::claim(out)?;
@@ -191,7 +189,7 @@ pub(crate) fn write_yolo_dataset<T: YoloSplitItem>(
         mkdir(&lbl_dir)?;
         let (resolved, split_renames) = resolve_names(items);
         renamed += split_renames;
-        if resolve_non_ascii_aliases && resolved.iter().any(|(stem, _, _)| !stem.is_ascii()) {
+        if resolved.iter().any(|(stem, _, _)| !stem.is_ascii()) {
             for (item, (stem, ext, already_renamed)) in items.iter().zip(&resolved) {
                 let (final_stem, os_renamed) =
                     write_entry_resolving_os_aliases(item.entry(), stem, ext, &img_dir, &lbl_dir)?;
