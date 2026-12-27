@@ -589,7 +589,9 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
                 let w = f32v(&params[&format!("head.cls.{lv}.out.weight")]);
                 check_rows(&w, w.len() / 4, None, lv);
             }
-            check_rows(&f32v(&params["head.fdr.cls_delta.bias"]), 1, Some(0.0), "fdr");
+            let fdr = f32v(&params["head.fdr.cls_delta.bias"]);
+            check_rows(&fdr, 1, None, "fdr");
+            assert!(fdr[2].abs() < 1e-6, "unmatched FDR cls_delta bias stays zero-init");
         }
     }
 

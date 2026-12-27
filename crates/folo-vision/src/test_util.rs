@@ -89,13 +89,18 @@ pub(crate) fn hardware_gpu() -> Option<(Device, folo_gpu::GpuContext)> {
     Some((folo_gpu::init().ok()?, ctx))
 }
 
-/// Return a GPU `Device` for tests (skips software adapters unless `FOLO_GPU_TEST_SOFTWARE` is set).
-pub(crate) fn test_gpu() -> Option<Device> {
+/// Use a software adapter for parity tests only when explicitly requested.
+pub(crate) fn test_gpu_context() -> Option<(Device, folo_gpu::GpuContext)> {
     let ctx = folo_gpu::GpuContext::shared().ok()?;
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         return None;
     }
-    folo_gpu::init().ok()
+    Some((folo_gpu::init().ok()?, ctx))
+}
+
+/// Select a test device using the same adapter rules as [`test_gpu_context`].
+pub(crate) fn test_gpu() -> Option<Device> {
+    test_gpu_context().map(|(dev, _)| dev)
 }
 
 /// Set the IoU prediction bias used by the v2 test heads.

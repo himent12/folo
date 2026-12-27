@@ -20,9 +20,10 @@ fn zero_cross_total(box_f32: &Tensor, cls_f32: &Tensor) -> Result<Tensor> {
 }
 
 fn prepare_cross_kd(
-    op: &str,
+    op: &'static str,
     (student_box, student_cls): (&Tensor, &Tensor),
     (ref_box, ref_cls): (&Tensor, &Tensor),
+    inv_normaliser: Option<&Tensor>,
     cfg: &DistillConfig,
     check_zero: impl FnOnce(usize, usize, usize, usize) -> bool,
 ) -> Result<(Tensor, Tensor, Option<DistillConfig>)> {
@@ -35,10 +36,16 @@ fn prepare_cross_kd(
     let (bx, cx) =
         (as_f32_or_f16("cross_kd_loss", student_box)?, as_f32_or_f16("cross_kd_loss", student_cls)?);
     if cfg.cross_kd_gain == 0.0 {
+        let target = if let Some(norm) = inv_normaliser {
+            check_inv_normaliser(op, bx.device(), norm)?;
+            "teacher"
+        } else {
+            "teacher/targets"
+        };
         let ((b, nc, a), (b2, ch, a2)) = (cx.dims3()?, bx.dims3()?);
         if (b2, a2) != (b, a) || ch == 0 || !ch.is_multiple_of(4) || !check_zero(b, nc, ch, a) {
             return Err(invalid(format!(
-                "{op}: student box {} / cls {} do not match teacher/targets {} / {}",
+                "{op}: student box {} / cls {} do not match {target} {} / {}",
                 bx.shape(),
                 cx.shape(),
                 ref_box.shape(),
@@ -56,14 +63,14 @@ fn prepare_cross_kd(
 }
 
 fn run_cross_kd(
-    op: &str,
+    op: &'static str,
     student: (&Tensor, &Tensor),
     reference: (&Tensor, &Tensor),
     cfg: &DistillConfig,
     check_zero: impl FnOnce(usize, usize, usize, usize) -> bool,
     run: impl FnOnce(&Tensor, &Tensor, &DistillConfig) -> Result<DistillLoss>,
 ) -> Result<DistillLoss> {
-    let (bx, cx, eff) = prepare_cross_kd(op, student, reference, cfg, check_zero)?;
+    let (bx, cx, eff) = prepare_cross_kd(op, student, reference, None, cfg, check_zero)?;
     match eff {
         Some(eff) => run(&bx, &cx, &eff),
         None => Ok(DistillLoss { total: zero_cross_total(&bx, &cx)?, cls: 0.0, dfl: 0.0 }),
@@ -174,6 +181,7 @@ pub fn cross_kd_loss_fused_device(
         OP,
         (student_cross_box, student_cross_cls),
         (teacher_box, teacher_cls),
+        Some(inv_normaliser),
         cfg,
         |b, nc, ch, a| teacher_box.dims() == [b, ch, a] && teacher_cls.dims() == [b, nc, a],
     )?;
@@ -181,9 +189,6 @@ pub fn cross_kd_loss_fused_device(
         Some(eff) => {
             distill_loss_fused_device(&bx, &cx, teacher_box, teacher_cls, inv_normaliser, &eff, gt_asg)
         }
-        None => {
-            check_inv_normaliser(OP, bx.device(), inv_normaliser)?;
-            Ok((zero_cross_total(&bx, &cx)?, Tensor::zeros_with([4], DType::F32, bx.device())?))
-        }
+        None => Ok((zero_cross_total(&bx, &cx)?, Tensor::zeros_with([4], DType::F32, bx.device())?)),
     }
 }

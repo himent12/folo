@@ -104,11 +104,7 @@ impl AssignDiagConfig {
             return Err(format!("reg_max must be >= 2, got {}", self.reg_max));
         }
         let t = &self.tal;
-        for (name, val) in [
-            ("iou_alpha", self.iou_alpha),
-            ("conf_thresh", self.conf_thresh),
-            ("tal.nwd_weight", t.nwd_weight),
-        ] {
+        for (name, val) in [("iou_alpha", self.iou_alpha), ("conf_thresh", self.conf_thresh)] {
             if !val.is_finite() || !(0.0..=1.0).contains(&val) {
                 return Err(format!("{name} must be in [0, 1], got {val}"));
             }
@@ -119,11 +115,16 @@ impl AssignDiagConfig {
             ("tal.beta", t.beta),
             ("tal.eps", t.eps),
             ("tal.min_box_size", t.min_box_size),
-            ("tal.stal_min_px", t.stal_min_px),
         ] {
             if !val.is_finite() || val < 0.0 {
                 return Err(format!("{name} must be finite and >= 0, got {val}"));
             }
+        }
+        if !t.nwd_weight.is_finite() || !(0.0..=1.0).contains(&t.nwd_weight) {
+            return Err(format!("tal.nwd_weight must be in [0, 1], got {}", t.nwd_weight));
+        }
+        if !t.stal_min_px.is_finite() || t.stal_min_px < 0.0 {
+            return Err(format!("tal.stal_min_px must be finite and >= 0, got {}", t.stal_min_px));
         }
         Ok(())
     }

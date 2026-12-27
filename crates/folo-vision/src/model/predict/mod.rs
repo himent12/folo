@@ -200,16 +200,12 @@ pub(super) fn check_iou_detections(
 }
 
 impl HeadOutput {
-    fn check_anchor_dims(&self) -> Result<(usize, usize, usize, usize)> {
-        let (b, a, nc, rm) = (self.batch(), self.num_anchors(), self.num_classes, self.reg_max);
-        if self.box_raw.dims() != [b, 4 * rm, a] || self.cls_raw.dims() != [b, nc, a] {
-            return Err(Error::Invalid(format!(
-                "HeadOutput: box_raw {:?} / cls_raw {:?} do not match {a} anchors",
-                self.box_raw.dims(),
-                self.cls_raw.dims()
-            )));
-        }
-        Ok((b, a, nc, rm))
+    fn anchor_dimension_error(&self, a: usize) -> Error {
+        Error::Invalid(format!(
+            "HeadOutput: box_raw {:?} / cls_raw {:?} do not match {a} anchors",
+            self.box_raw.dims(),
+            self.cls_raw.dims()
+        ))
     }
 
     /// Decode every image (MODEL.md §6.4): `(boxes [A], scores [A, nc])` in input pixels. CPU outputs are
@@ -220,9 +216,12 @@ impl HeadOutput {
         if !self.box_raw.device().is_cpu() {
             return self.decode_on_device();
         }
-        let (_, a, nc, rm) = self.check_anchor_dims()?;
+        let (a, nc, rm) = (self.num_anchors(), self.num_classes, self.reg_max);
         let reg = anchor_major(&self.box_raw)?;
         let cls = anchor_major(&self.cls_raw)?;
+        if reg.len() != self.batch() * a * 4 * rm || cls.len() != self.batch() * a * nc {
+            return Err(self.anchor_dimension_error(a));
+        }
         Ok(reg
             .chunks_exact(a * 4 * rm)
             .zip(cls.chunks_exact(a * nc))
@@ -245,7 +244,10 @@ impl HeadOutput {
     /// asynchronously and hand the values to [`HeadOutput::split_decoded`].
     pub fn decoded_on_device(&self) -> Result<Tensor> {
         let _g = no_grad();
-        let (b, a, _, rm) = self.check_anchor_dims()?;
+        let (b, a, nc, rm) = (self.batch(), self.num_anchors(), self.num_classes, self.reg_max);
+        if self.box_raw.dims() != [b, 4 * rm, a] || self.cls_raw.dims() != [b, nc, a] {
+            return Err(self.anchor_dimension_error(a));
+        }
         let dev = self.box_raw.device();
         let (box_raw, cls_raw) = (self.box_raw.to_dtype(DType::F32)?, self.cls_raw.to_dtype(DType::F32)?);
         let consts = device_decode_consts(dev, &self.anchors, rm)?;

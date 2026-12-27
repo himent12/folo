@@ -701,30 +701,59 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
     }
     let n = &cfg.nms;
     let unit = |x: f32| (0.0..=1.0).contains(&x);
-    if !unit(n.conf) || !unit(n.iou) || !unit(cfg.sample_conf) || n.max_det == 0 || n.max_candidates == 0 {
+    if !unit(n.conf)
+        || !unit(n.iou)
+        || !unit(n.fusion_iou)
+        || !unit(n.iou_rank_blend)
+        || !unit(cfg.sample_conf)
+        || !(0.0..1.0).contains(&cfg.iou_alpha)
+        || n.max_det == 0
+        || n.max_candidates == 0
+    {
         return Err(Error::Config(format!(
-            "validation needs conf, iou and sample_conf in 0..=1 and max_det, max_candidates >= 1; got \
-             conf {} iou {} sample_conf {} max_det {} max_candidates {}",
-            n.conf, n.iou, cfg.sample_conf, n.max_det, n.max_candidates
+            "validation needs conf, iou, fusion_iou, iou_rank_blend and sample_conf in 0..=1, iou_alpha in [0, 1) and max_det, max_candidates >= 1; got \
+             conf {} iou {} fusion_iou {} iou_rank_blend {} sample_conf {} iou_alpha {} max_det {} max_candidates {}",
+            n.conf,
+            n.iou,
+            n.fusion_iou,
+            n.iou_rank_blend,
+            cfg.sample_conf,
+            cfg.iou_alpha,
+            n.max_det,
+            n.max_candidates
         )));
     }
-    crate::predict::validate_ranking(
-        n.fusion_iou,
-        cfg.iou_alpha,
-        n.iou_rank_blend,
-        n.score,
-        n.rank_table.as_deref(),
-    )?;
-    if n.rank_table.as_deref().is_some_and(|t| t.is_iou_aware()) && !model.has_iou_head() {
-        return Err(Error::Config(
-            "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
-        ));
+    if n.iou_rank_blend > 0.0 && cfg.iou_alpha > 0.0 {
+        return Err(Error::Config(format!(
+            "iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {}",
+            n.iou_rank_blend, cfg.iou_alpha
+        )));
     }
-    crate::edges::EdgeRefineOptions {
-        max_area_frac: cfg.edge_max_area_frac,
-        table: cfg.edge_table.as_deref(),
+    if let Some(table) = &n.rank_table {
+        if n.score != crate::fusion::ScoreRule::DflRank {
+            return Err(Error::Config(format!(
+                "rank_table requires score == ScoreRule::DflRank, got {}",
+                n.score.as_str()
+            )));
+        }
+        if table.is_iou_aware() {
+            if cfg.iou_alpha > 0.0 {
+                return Err(Error::Config(format!(
+                    "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {}",
+                    cfg.iou_alpha
+                )));
+            }
+            if !model.has_iou_head() {
+                return Err(Error::Config(
+                    "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
+                ));
+            }
+        }
     }
-    .validate(true)?;
+    crate::edges::validate_edge_max_area_frac(cfg.edge_max_area_frac)?;
+    if let Some(table) = &cfg.edge_table {
+        table.validate()?;
+    }
     if let Some(map) = &n.per_class_conf {
         validate_per_class_conf(map)?;
     }

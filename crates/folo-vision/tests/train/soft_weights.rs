@@ -21,7 +21,9 @@ use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model, iou_quality_loss};
 use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
 
-use crate::common::{EventLog, assert_ckpts_eq, f32s, run_and_assert_resume_bit_exact, train_opts, write_soft_yolo_dataset};
+use crate::common::{
+    EventLog, assert_ckpts_eq, f32s, run_and_assert_resume_bit_exact, train_opts, write_soft_yolo_dataset,
+};
 use crate::{micro_config, run_dir};
 
 #[test]

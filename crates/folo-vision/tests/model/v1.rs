@@ -112,6 +112,20 @@ fn fused_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
 }
 
 #[test]
+fn cpu_decode_rejects_scalar_box_logits() {
+    let head = folo_vision::model::HeadOutput {
+        box_raw: Tensor::zeros([]),
+        cls_raw: Tensor::zeros([1, 1, 1]),
+        anchors: folo_vision::decode::make_anchors(8, 8, &[8], 0.5),
+        reg_max: 2,
+        num_classes: 1,
+        mode: HeadMode::O2m,
+        o2o: None,
+    };
+    assert!(head.decode_images().is_err());
+}
+
+#[test]
 fn signed_dfl_decodes_a_box_wholly_to_the_right_of_its_anchor() {
     let mut anchors = folo_vision::decode::make_anchors(8, 8, &[8], 0.5);
     anchors.dfl_margin = 4;

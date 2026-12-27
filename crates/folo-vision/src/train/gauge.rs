@@ -461,7 +461,7 @@ mod tests {
     use super::*;
     use crate::model::blocks::{Fuse, Init};
     use crate::model::v2::WsQARepConv3x3;
-    use crate::test_util::{copy_matching_state, max_abs_diff};
+    use crate::test_util::max_abs_diff;
 
     fn rep_effective_channel_norms(rep: &WsQARepConv3x3) -> Vec<f32> {
         let w = rep.effective_weight().unwrap().to_vec::<f32>().unwrap();
@@ -479,7 +479,13 @@ mod tests {
         let mut rng = Rng::seed(seed);
         let dst =
             WsQARepConv3x3::with_act(src.in_channels, src.out_channels, src.act, &mut Init::new(&mut rng));
-        copy_matching_state(src, &dst);
+        let _g = no_grad();
+        let (source, target) = (src.named_tensors(), dst.named_tensors());
+        assert_eq!(source.len(), target.len());
+        for (a, b) in source.iter().zip(target) {
+            assert_eq!(a.name, b.name);
+            b.tensor.copy_from(&a.tensor).unwrap();
+        }
         dst
     }
 

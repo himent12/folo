@@ -262,6 +262,17 @@ fn config_is_validated() {
 }
 
 #[test]
+fn zero_cross_kd_validates_normaliser_before_teacher_shapes() {
+    let cfg = DistillConfig { cross_kd_gain: 0.0, ..Default::default() };
+    let (boxes, cls, wrong) = (Tensor::zeros([1, 8, 1]), Tensor::zeros([1, 1, 1]), Tensor::zeros([1]));
+    let error = |norm: &Tensor| {
+        cross_kd_loss_fused_device(&boxes, &cls, &wrong, &cls, norm, &cfg, None).unwrap_err().to_string()
+    };
+    assert!(error(&wrong).contains("inv_normaliser [1] must be a rank-0 scalar"));
+    assert!(error(&Tensor::zeros([])).contains("do not match teacher "));
+}
+
+#[test]
 fn cross_kd_loss_matches_scaled_distill_zero_and_gpu_parity() {
     let anchors = make_anchors(64, 64, &[8, 16, 32], 0.5);
     let (b, nc, a) = (2, 3, anchors.len());

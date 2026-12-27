@@ -17,7 +17,7 @@ use crate::boxes::Xyxy;
 use crate::loss::{DistillConfig, ImageTargets, LossConfig};
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::model::{DetectorOutput, HeadMode};
-use crate::test_util::hardware_gpu;
+use crate::test_util::test_gpu_context;
 use crate::train::{TrainConfig, TrainData, TrainOptions, Trainer};
 
 fn vfm_pair(batch: usize, side: usize, dev: folo_core::Device, rng: &mut Rng) -> (Tensor, Tensor) {
@@ -254,7 +254,7 @@ impl<'a> StepFixture<'a> {
 #[test]
 fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back_nonfinite() {
     folo_gpu::request_tensor_cores();
-    let Some((dev, ctx)) = hardware_gpu() else { return };
+    let Some((dev, ctx)) = test_gpu_context() else { return };
     let dir = TestDir::new("pipelined-v2-parity");
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);
     let teacher_path = dir.join("teacher.folo");
@@ -363,7 +363,7 @@ fn bench_folo2s_pipelined_vs_standard_step() {
     use std::time::Instant;
 
     folo_gpu::request_tensor_cores();
-    let Some((dev, ctx)) = hardware_gpu() else { return };
+    let Some((dev, ctx)) = test_gpu_context() else { return };
     let amp = ctx.caps().coop_f16 && ctx.caps().shader_f16;
     let dir = TestDir::new("bench-folo2s-step");
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);

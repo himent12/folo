@@ -250,7 +250,8 @@ pub fn fuse_boxes_w2(
                     f64::from(scores[j])
                 } else if boxes[j].is_finite() {
                     let o = overlap(&b, ba, &boxes[j]);
-                    if o.is_nan() || o < iou {
+                    let passes = o >= iou;
+                    if !passes {
                         continue;
                     }
                     let w2 = gk.w2_squared(GaussianBox::from_xyxy(&boxes[j])).sqrt();
@@ -286,6 +287,14 @@ mod tests {
         let g = GaussianBox::from_xyxy(candidate);
         let wsum: f64 = weights.iter().sum();
         boxes.iter().zip(weights).map(|(b, &w)| (w / wsum) * g.w2_squared(GaussianBox::from_xyxy(b))).sum()
+    }
+
+    #[test]
+    fn nan_fusion_threshold_excludes_neighbors() {
+        let boxes = [Xyxy::new(0., 0., 10., 10.), Xyxy::new(1., 0., 11., 10.)];
+        let fuse = |iou| fuse_boxes_w2(&[0], &boxes, &[0.9, 0.8], &[0, 0], false, iou, None, 0.7, None);
+        assert_ne!(fuse(0.6)[0], boxes[0]);
+        assert_eq!(fuse(f32::NAN), [boxes[0]]);
     }
 
     #[test]

@@ -277,7 +277,7 @@ mod gpu_train_tests {
     use super::*;
     use crate::model::blocks::Init;
     use crate::model::v2::fdr::{LoopedFdrHead, randomize_fdr};
-    use crate::test_util::{f32v, hardware_gpu};
+    use crate::test_util::{f32v, test_gpu_context};
     use folo_core::rng::Rng;
     use folo_core::with_autocast;
     use folo_nn::{Forward, Module};
@@ -314,7 +314,7 @@ mod gpu_train_tests {
 
     #[test]
     fn looped_fdr_gpu_training_fwd_bwd_parity_f32_and_amp() {
-        let Some((dev, ctx)) = hardware_gpu() else { return };
+        let Some((dev, ctx)) = test_gpu_context() else { return };
         if ctx.caps().max_storage_buffers < 6 {
             return;
         }
