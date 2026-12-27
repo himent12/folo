@@ -314,6 +314,8 @@ folo serve                      # http://127.0.0.1:7878
   To train a model on the dataset, choose **New world run**. In Desktop, a red border marks an invalid
   frame size or cloud time limit. **UniPC-2** is available in both the run form and Playground.
   If a run’s diagnostics fail to load, choose **Retry** to fetch its metrics again without restarting training.
+  When a refresh fails, Desktop keeps the charts visible and warns that they may be out of date.
+  Retry to see the final metrics even after training ends.
   With a model ready, click or tab to the live frame in
   **Playground** to use the action keys. Press **Escape** to return focus to **Keyboard controls**.
   If **Previous frame** appears, the image is from the step shown in the warning. **Retry frame** tries

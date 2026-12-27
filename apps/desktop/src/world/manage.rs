@@ -170,6 +170,7 @@ impl FoloApp {
             self.world.metrics_polling.insert(run_id.to_string());
         } else {
             self.world.metrics_polling.remove(run_id);
+            self.world.metrics_stale.remove(run_id);
             self.world.run_metrics.insert(run_id.to_string(), Load::Loading);
         }
         let (req_id, key, epoch) = (run_id.to_string(), run_id.to_string(), self.world.epoch);
@@ -186,6 +187,7 @@ impl FoloApp {
                 let follow_up = this.world.metrics_refresh_queued.remove(&key);
                 match r {
                     Ok(m) => {
+                        this.world.metrics_stale.remove(&key);
                         this.world.run_metrics.insert(key.clone(), Load::Ready(m));
                     }
                     Err(e)
@@ -193,7 +195,9 @@ impl FoloApp {
                     {
                         this.world.run_metrics.insert(key.clone(), Load::Failed(e));
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        this.world.metrics_stale.insert(key.clone());
+                    }
                 }
                 if follow_up
                     && this.world.runs.ready().is_some_and(|l| l.runs.iter().any(|run| run.id == key))
@@ -214,18 +218,24 @@ impl FoloApp {
         self.fetch_world_run_metrics(run_id, false, cx);
     }
 
-    /// Retries a failed `world_run_metrics` load for an existing `run_id`, transitioning to `Load::Loading`.
+    /// Retry diagnostics, retaining the last good snapshot during an in-place refresh.
     pub fn retry_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
         if !self.world_on() || self.hold_loading {
-            return;
-        }
-        if !matches!(self.world.run_metrics.get(run_id), Some(Load::Failed(_))) {
             return;
         }
         if !self.world.runs.ready().is_some_and(|l| l.runs.iter().any(|r| r.id == run_id)) {
             return;
         }
-        self.fetch_world_run_metrics(run_id, false, cx);
+        match self.world.run_metrics.get(run_id) {
+            Some(Load::Failed(_)) => self.fetch_world_run_metrics(run_id, false, cx),
+            Some(Load::Ready(_))
+                if self.world.metrics_stale.contains(run_id)
+                    && !self.world.metrics_polling.contains(run_id) =>
+            {
+                self.fetch_world_run_metrics(run_id, true, cx);
+            }
+            _ => return,
+        }
         cx.notify();
     }
 
@@ -452,6 +462,7 @@ impl FoloApp {
                             this.world.new_run_form = None;
                         }
                         let (id, name) = (run.id.clone(), run.name.clone());
+                        this.world.runs_refresh_queued = this.world.runs_polling;
                         if let Some(list) = this.world.runs.ready_mut() {
                             list.runs.retain(|x| x.id != run.id);
                             list.runs.insert(0, run);
@@ -479,6 +490,7 @@ impl FoloApp {
             |w| &mut w.busy_runs,
             move |api| api.world_stop_run(&req_id),
             |this, updated, cx| {
+                this.world.runs_refresh_queued = this.world.runs_polling;
                 let (name, terminal, uid) =
                     (updated.name.clone(), !updated.status.is_active(), updated.id.clone());
                 if let Some(slot) =
@@ -507,12 +519,14 @@ impl FoloApp {
             |w| &mut w.busy_runs,
             move |api| api.world_delete_run(&req_id),
             move |this, (), cx| {
+                this.world.runs_refresh_queued = this.world.runs_polling;
                 if let Some(list) = this.world.runs.ready_mut() {
                     list.runs.retain(|r| r.id != id);
                 }
                 this.world.run_metrics.remove(&id);
                 this.world.metrics_ticket.remove(&id);
                 this.world.metrics_polling.remove(&id);
+                this.world.metrics_stale.remove(&id);
                 this.world.metrics_refresh_queued.remove(&id);
                 if this.world.active_run_source.as_ref().is_some_and(|(rid, _)| rid == &id) {
                     this.world.active_run_source = None;

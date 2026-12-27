@@ -386,10 +386,13 @@ impl FoloApp {
     /// Polls `world_runs` in place while any run is active; refreshes metrics for active or newly
     /// finished runs and refreshes `world.models` when any run transitions to a terminal state.
     pub fn poll_world_active_runs(&mut self, cx: &mut Context<Self>) {
-        if !self.world_on() || self.hold_loading || self.world.runs_polling {
-            return;
+        if self.world.has_active_run() {
+            self.refresh_world_runs(cx);
         }
-        if !self.world.has_active_run() {
+    }
+
+    fn refresh_world_runs(&mut self, cx: &mut Context<Self>) {
+        if !self.world_on() || self.hold_loading || self.world.runs_polling {
             return;
         }
         self.world.runs_polling = true;
@@ -402,6 +405,12 @@ impl FoloApp {
                     return;
                 }
                 this.world.runs_polling = false;
+                // A list captured before a create, stop or deletion can undo that action.
+                // Read again even when the last active run has just finished.
+                if std::mem::take(&mut this.world.runs_refresh_queued) {
+                    this.refresh_world_runs(cx);
+                    return;
+                }
                 let Ok(next_list) = r else {
                     return;
                 };
@@ -417,6 +426,14 @@ impl FoloApp {
                     .filter(|r| prev_active.contains(&r.id) && !r.status.is_active())
                     .map(|r| r.id.clone())
                     .collect();
+                let lost_selection = this
+                    .world
+                    .selected_run_id
+                    .as_ref()
+                    .is_none_or(|id| !next_list.runs.iter().any(|r| &r.id == id));
+                if lost_selection {
+                    this.world.selected_run_id = next_list.runs.first().map(|r| r.id.clone());
+                }
                 this.world.runs = Load::Ready(next_list);
                 if !newly_terminal.is_empty() {
                     this.refresh_world_models(cx);
@@ -429,14 +446,17 @@ impl FoloApp {
                         this.refresh_world_run_metrics(&id, cx);
                     }
                 }
-                if let Some(id) = this.world.selected_run_id.clone()
-                    && this
+                if let Some(id) = this.world.selected_run_id.clone() {
+                    if this
                         .world
                         .runs
                         .ready()
                         .is_some_and(|list| list.runs.iter().any(|r| r.id == id && r.status.is_active()))
-                {
-                    this.refresh_world_run_metrics(&id, cx);
+                    {
+                        this.refresh_world_run_metrics(&id, cx);
+                    } else if lost_selection && !this.world.metrics_polling.contains(&id) {
+                        this.ensure_world_run_metrics(&id, cx);
+                    }
                 }
             },
         );

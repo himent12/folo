@@ -499,6 +499,71 @@ fn completion_during_a_background_read_updates_cached_metrics_after_switching_ru
 }
 
 #[test]
+fn failed_final_refresh_keeps_the_chart_and_offers_retry_after_polling_stops() {
+    let (api, mut h) = open_world_spy(true, WorldTab::Runs);
+    let id = "wrun_c303";
+    let mut runs = api.inner.world_runs().unwrap();
+    runs.runs.iter_mut().find(|r| r.id == id).unwrap().status = RunStatus::Completed;
+    *api.runs_override.lock().unwrap() = Some(runs);
+    let mut old = api.inner.world_run_metrics(id).unwrap();
+    let final_len = old.epochs.len();
+    assert!(final_len > 1);
+    old.epochs.truncate(1);
+    let release = CallGate::hold(&api.metrics_gate, &mut h, |t, cx| {
+        t.refresh_world_run_metrics(id, cx);
+    });
+    h.step_cx(1, |t, cx| t.poll_world_active_runs(cx));
+    assert!(h.upd(|t| t.world.metrics_refresh_queued.contains(id)));
+    // The in-flight read returns old data. Only the queued final read fails.
+    *api.metrics_override.lock().unwrap() = Some(old);
+    api.fail_next_run_metrics.store(true, Ordering::SeqCst);
+    release.send(()).unwrap();
+    h.settle();
+    h.check(|t| {
+        !t.world.has_active_run()
+            && t.world.metrics_stale.contains(id)
+            && t.world.run_metrics[id].ready().unwrap().epochs.len() == 1
+    });
+    h.assert_mounted(&["world-rm-retry"]);
+    api.fail_next_run_metrics.store(true, Ordering::SeqCst);
+    h.activate_settle("world-rm-retry");
+    h.assert_mounted(&["world-rm-retry"]);
+    h.check(|t| t.world.run_metrics[id].ready().unwrap().epochs.len() == 1);
+    h.activate_settle("world-rm-retry");
+    h.check(|t| {
+        !t.world.metrics_stale.contains(id)
+            && t.world.run_metrics[id].ready().unwrap().epochs.len() == final_len
+    });
+    assert!(!h.is_mounted("world-rm-retry"));
+}
+
+#[test]
+fn a_poll_started_before_deletion_cannot_restore_a_removed_world_run() {
+    let (api, mut h) = open_world_spy(true, WorldTab::Runs);
+    let deleted = "wrun_b202";
+    h.act_settle(|t, cx| t.world_select_run(deleted.into(), cx));
+    let mut snapshot = api.inner.world_runs().unwrap();
+    snapshot.runs[0].status = RunStatus::Completed;
+    *api.runs_override.lock().unwrap() = Some(snapshot.clone());
+    let before = api.runs_poll_count.load(Ordering::SeqCst);
+    let release = CallGate::hold(&api.runs_gate, &mut h, |t, cx| t.poll_world_active_runs(cx));
+    h.step_cx(1, |t, cx| t.world_delete_run(deleted.into(), cx));
+    assert!(h.upd(|t| t.world_runs().iter().all(|r| r.id != deleted)));
+    snapshot.runs.retain(|r| r.id != deleted);
+    *api.runs_override.lock().unwrap() = Some(snapshot);
+    release.send(()).unwrap();
+    h.settle();
+    assert_eq!(api.runs_poll_count.load(Ordering::SeqCst), before + 2);
+    h.check(|t| {
+        !t.world.has_active_run()
+            && !t.world.runs_polling
+            && t.world_runs().iter().all(|r| r.id != deleted)
+            && t.world.selected_run_id.as_deref() == Some(t.world_runs()[0].id.as_str())
+            && !t.world.run_metrics.contains_key(deleted)
+    });
+}
+
+#[test]
 fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete() {
     let (api, mut h) = open_world_spy(true, WorldTab::Runs);
     let run_a = "wrun_c303".to_string();

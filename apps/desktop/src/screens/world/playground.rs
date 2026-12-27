@@ -113,14 +113,6 @@ impl FoloApp {
             (height - 512.).min(600.)
         };
         let short = frame_height < 288.;
-        // Reserve one row for the segmented controls, seed stepper and their gaps.
-        let model_width = if wrapped {
-            (content_width - 660.).clamp(156., tsize::SIDEBAR)
-        } else if compact {
-            (content_width - 768.).clamp(156., tsize::SIDEBAR)
-        } else {
-            (content_width - 808.).clamp(156., tsize::SIDEBAR)
-        };
         let model_opts: SelOpts = models
             .iter()
             .map(|m| {
@@ -203,7 +195,15 @@ impl FoloApp {
                 .child(
                     hwrap(if compact { space::S_2 } else { space::S_4 })
                         .pad_xy(if compact { space::S_3 } else { space::S_4 }, space::S_3)
-                        .child(fixed_cell(model_width, form_field(t, "Model", model_sel)))
+                        // Allocate the remaining width after measuring the segmented controls.
+                        // Their labels are wider with the portable text renderer.
+                        .child(
+                            form_field(t, "Model", model_sel)
+                                .flex_grow()
+                                .flex_basis(px(156.))
+                                .min_w(px(156.))
+                                .max_w(px(tsize::SIDEBAR)),
+                        )
                         .child(form_field(t, "Environment", env_seg))
                         .child(form_field(
                             t,

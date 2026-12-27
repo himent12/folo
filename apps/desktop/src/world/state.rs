@@ -181,7 +181,11 @@ pub struct WorldState {
     pub new_run_form: Option<WorldNewRunForm>,
     pub busy_runs: HashSet<String>,
     pub runs_polling: bool,
+    /// A successful mutation made the outstanding list snapshot obsolete.
+    pub(super) runs_refresh_queued: bool,
     pub metrics_polling: HashSet<String>,
+    /// Runs whose last good diagnostic snapshot survived a failed refresh.
+    pub(crate) metrics_stale: HashSet<String>,
     pub metrics_refresh_queued: HashSet<String>,
     pub metrics_seq: u64,
     pub metrics_ticket: HashMap<String, u64>,
@@ -236,7 +240,9 @@ impl Default for WorldState {
             new_run_form: None,
             busy_runs: HashSet::new(),
             runs_polling: false,
+            runs_refresh_queued: false,
             metrics_polling: HashSet::new(),
+            metrics_stale: HashSet::new(),
             metrics_refresh_queued: HashSet::new(),
             metrics_seq: 0,
             metrics_ticket: HashMap::new(),

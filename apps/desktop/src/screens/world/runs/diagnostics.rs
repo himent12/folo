@@ -181,7 +181,31 @@ impl FoloApp {
             },
         };
 
-        Some(panel_col(t).pair(header, meta_strip).children(cloud_strip).child(body).into_any_element())
+        let stale = self.world.metrics_stale.contains(&run_id).then(|| {
+            let pending = self.world.metrics_polling.contains(&run_id);
+            let retry = (!pending).then(|| {
+                self.kit(window, cx).retry("world-rm-retry", move |this, _, cx| {
+                    this.retry_world_run_metrics(&run_id, cx);
+                })
+            });
+            let message = if pending {
+                "Refreshing diagnostics…"
+            } else {
+                "Couldn’t refresh diagnostics. Showing the last available metrics."
+            };
+            hwrap(space::S_2)
+                .pad_xy(space::S_4, space::S_2)
+                .child(sm(if pending { t.text_secondary } else { t.danger_text }, message).wrap())
+                .children(retry)
+        });
+        Some(
+            panel_col(t)
+                .pair(header, meta_strip)
+                .children(cloud_strip)
+                .children(stale)
+                .child(body)
+                .into_any_element(),
+        )
     }
 
     fn world_run_diagnostic_charts(

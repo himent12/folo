@@ -37,6 +37,7 @@ pub(super) struct WorldSpyBackend {
     pub(super) create_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) rollout_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) metrics_gate: Mutex<Option<Arc<CallGate>>>,
+    pub(super) runs_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) runs_override: Mutex<Option<WorldRunList>>,
     pub(super) models_override: Mutex<Option<WorldModelList>>,
     pub(super) metrics_override: Mutex<Option<WorldRunMetrics>>,
@@ -63,6 +64,7 @@ impl WorldSpyBackend {
             create_gate: Default::default(),
             rollout_gate: Default::default(),
             metrics_gate: Default::default(),
+            runs_gate: Default::default(),
             runs_override: Default::default(),
             models_override: Default::default(),
             metrics_override: Default::default(),
@@ -154,10 +156,9 @@ impl Backend for WorldSpyBackend {
     }
     fn world_runs(&self) -> ApiResult<WorldRunList> {
         self.runs_poll_count.fetch_add(1, Ordering::SeqCst);
-        if let Some(ov) = self.runs_override.lock().unwrap().clone() {
-            return Ok(ov);
-        }
-        self.inner.world_runs()
+        let snapshot = self.runs_override.lock().unwrap().clone().map_or_else(|| self.inner.world_runs(), Ok);
+        CallGate::pause_slot(&self.runs_gate);
+        snapshot
     }
     fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> {
         self.created_runs.lock().unwrap().push(req.clone());
@@ -166,11 +167,11 @@ impl Backend for WorldSpyBackend {
     fn world_run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> {
         self.metrics_poll_count.fetch_add(1, Ordering::SeqCst);
         CallGate::pause_slot(&self.metrics_gate);
-        if self.fail_next_run_metrics.swap(false, Ordering::SeqCst) {
-            return Err(ApiError::new("internal", "Metrics temporarily unavailable"));
-        }
         if let Some(ov) = self.metrics_override.lock().unwrap().take() {
             return Ok(ov);
+        }
+        if self.fail_next_run_metrics.swap(false, Ordering::SeqCst) {
+            return Err(ApiError::new("internal", "Metrics temporarily unavailable"));
         }
         self.inner.world_run_metrics(id)
     }
