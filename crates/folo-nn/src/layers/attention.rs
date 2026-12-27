@@ -725,6 +725,8 @@ fn build_window_attn_mask(
             }
         };
         let mask_1 = allowed.where_cond(&zero, &neg_inf)?;
+        // Release the three window-sized masks before allocating the batched result.
+        drop((allowed, same_reg, both_real));
         if b == 1 {
             Ok(mask_1)
         } else {
