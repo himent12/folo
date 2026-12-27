@@ -8,7 +8,7 @@ use folo_gpu::{AdapterSummary, GpuContext, GpuOptions};
 use folo_vision::predict::{Precision, f16_unavailable};
 use serde::Serialize;
 
-use crate::error::{FfiError, FfiResult};
+use crate::error::{FfiError, FfiResult, lock_unpoisoned};
 
 /// Requested compute precision (`f32`, `f16`, or `int8`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -221,7 +221,7 @@ fn ensure_gpu_registered(index: usize, tensor_cores: bool) -> FfiResult<Device> 
     }
 
     static GPU_REG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = GPU_REG_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_unpoisoned(GPU_REG_LOCK.get_or_init(|| Mutex::new(())));
     if folo_core::backend::backend(dev).is_ok() {
         return Ok(dev);
     }

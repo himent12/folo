@@ -4,6 +4,8 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 /// Status codes returned by every `folo_*` C ABI entrypoint (`include/folo.h`).
 #[repr(i32)]
@@ -73,6 +75,12 @@ pub(crate) struct FfiError {
 
 pub(crate) type FfiResult<T> = std::result::Result<T, FfiError>;
 
+macro_rules! err_ctors {
+    ($($fn_name:ident => $variant:ident),* $(,)?) => {
+        $(pub(crate) fn $fn_name(msg: impl Into<String>) -> Self { Self::new(FoloStatus::$variant, msg) })*
+    };
+}
+
 impl FfiError {
     pub(crate) fn new(status: FoloStatus, message: impl Into<String>) -> Self {
         Self { status, message: message.into() }
@@ -86,32 +94,17 @@ impl FfiError {
         Self::new(FoloStatus::InvalidUtf8, format!("argument `{name}` is not valid UTF-8: {err}"))
     }
 
-    pub(crate) fn invalid_config(msg: impl Into<String>) -> Self {
-        Self::new(FoloStatus::InvalidConfig, msg)
-    }
-
     pub(crate) fn invalid_handle(kind: &str) -> Self {
         Self::new(FoloStatus::InvalidHandle, format!("invalid or already freed {kind} handle"))
     }
 
-    pub(crate) fn invalid_image(msg: impl Into<String>) -> Self {
-        Self::new(FoloStatus::InvalidImage, msg)
-    }
-
-    pub(crate) fn invalid_weights(msg: impl Into<String>) -> Self {
-        Self::new(FoloStatus::InvalidWeights, msg)
-    }
-
-    pub(crate) fn io(msg: impl Into<String>) -> Self {
-        Self::new(FoloStatus::Io, msg)
-    }
-
-    pub(crate) fn device_not_found(msg: impl Into<String>) -> Self {
-        Self::new(FoloStatus::DeviceNotFound, msg)
-    }
-
-    pub(crate) fn internal(msg: impl Into<String>) -> Self {
-        Self::new(FoloStatus::Internal, msg)
+    err_ctors! {
+        invalid_config => InvalidConfig,
+        invalid_image => InvalidImage,
+        invalid_weights => InvalidWeights,
+        io => Io,
+        device_not_found => DeviceNotFound,
+        internal => Internal,
     }
 
     pub(crate) fn from_vision(err: folo_vision::Error) -> Self {
@@ -233,18 +226,32 @@ where
     let _ = catch_unwind(AssertUnwindSafe(f));
 }
 
+/// Validates and borrows a required NUL-terminated UTF-8 C string, constructing the argument label
+/// lazily only on error so hot paths allocate nothing.
+///
+/// # Safety
+/// If non-null, `ptr` must point to a valid NUL-terminated byte sequence readable for the
+/// duration of `'a`.
+pub(crate) unsafe fn read_cstr_lazy<'a, N: AsRef<str>>(
+    ptr: *const c_char,
+    name: impl FnOnce() -> N,
+) -> FfiResult<&'a str> {
+    if ptr.is_null() {
+        return Err(FfiError::null_ptr(name().as_ref()));
+    }
+    // SAFETY: Caller guarantees `ptr` points to a readable NUL-terminated C string.
+    let cstr = unsafe { CStr::from_ptr(ptr) };
+    cstr.to_str().map_err(|e| FfiError::invalid_utf8(name().as_ref(), e))
+}
+
 /// Validates and borrows a required NUL-terminated UTF-8 C string.
 ///
 /// # Safety
 /// If non-null, `ptr` must point to a valid NUL-terminated byte sequence readable for the
 /// duration of `'a`.
 pub(crate) unsafe fn read_cstr<'a>(ptr: *const c_char, name: &str) -> FfiResult<&'a str> {
-    if ptr.is_null() {
-        return Err(FfiError::null_ptr(name));
-    }
-    // SAFETY: Caller guarantees `ptr` points to a readable NUL-terminated C string.
-    let cstr = unsafe { CStr::from_ptr(ptr) };
-    cstr.to_str().map_err(|e| FfiError::invalid_utf8(name, e))
+    // SAFETY: Forwarded from caller.
+    unsafe { read_cstr_lazy(ptr, || name) }
 }
 
 /// Validates and borrows an optional NUL-terminated UTF-8 C string (`NULL` or empty returns `None`).
@@ -311,6 +318,33 @@ pub(crate) unsafe fn free_owned_cstring(ptr: *mut c_char) {
     }
     // SAFETY: Caller guarantees `ptr` came from `CString::into_raw` and has not been freed.
     let _ = unsafe { CString::from_raw(ptr) };
+}
+
+pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn check_non_empty_path(path: &Path, name: &str) -> FfiResult<()> {
+    if path.as_os_str().is_empty() {
+        return Err(FfiError::invalid_config(format!("{name} must not be empty")));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_model_file(path: &Path) -> FfiResult<folo_nn::io::ModelFile> {
+    check_non_empty_path(path, "model_path")?;
+    let bytes =
+        std::fs::read(path).map_err(|e| FfiError::io(format!("cannot read {}: {e}", path.display())))?;
+    folo_nn::io::ModelFile::from_bytes(bytes).map_err(FfiError::from_nn)
+}
+
+pub(crate) fn validate_imgsz(sz: u32, label: &str) -> FfiResult<()> {
+    if sz == 0 || !sz.is_multiple_of(32) || sz > 8192 {
+        return Err(FfiError::invalid_config(format!(
+            "{label} must be a multiple of 32 in 32..=8192, got {sz}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

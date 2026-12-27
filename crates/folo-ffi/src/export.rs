@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use folo_nn::io::{FloatDType, ModelFile, Purpose};
+use folo_nn::io::{FloatDType, Purpose};
 use folo_vision::Detector;
 use folo_vision::export::onnx::{self, DynamicAxes, OnnxOptions, OnnxValue, proto::Dim};
 use folo_vision::model::v2::FoloV2Model;
 use folo_vision::preset::{file_has_coco_fit, propagate_coco_fit};
 use serde_json::json;
 
-use crate::error::{FfiError, FfiResult, to_json};
+use crate::error::{FfiError, FfiResult, check_non_empty_path, read_model_file, to_json, validate_imgsz};
 use crate::options::ExportOptions;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,15 +113,6 @@ where
     Ok(())
 }
 
-fn check_onnx_imgsz(imgsz: u32) -> FfiResult<()> {
-    if imgsz == 0 || !imgsz.is_multiple_of(32) || imgsz > 8192 {
-        return Err(FfiError::invalid_config(format!(
-            "ONNX export imgsz must be a multiple of 32 in 32..=8192, got {imgsz}"
-        )));
-    }
-    Ok(())
-}
-
 /// Exports `model_path` to `output_path` in `format_str`, returning a JSON summary string.
 pub(crate) fn export_model(
     model_path: &Path,
@@ -129,12 +120,8 @@ pub(crate) fn export_model(
     output_path: &Path,
     opts: &ExportOptions,
 ) -> FfiResult<String> {
-    if model_path.as_os_str().is_empty() {
-        return Err(FfiError::invalid_config("model_path must not be empty"));
-    }
-    if output_path.as_os_str().is_empty() {
-        return Err(FfiError::invalid_config("output_path must not be empty"));
-    }
+    check_non_empty_path(model_path, "model_path")?;
+    check_non_empty_path(output_path, "output_path")?;
     if std::fs::metadata(output_path).is_ok_and(|m| m.is_dir()) {
         return Err(FfiError::invalid_config(format!(
             "output_path {} is a directory, not a file",
@@ -181,12 +168,10 @@ pub(crate) fn export_model(
     if let Some(sz) = opts.imgsz
         && onnx
     {
-        check_onnx_imgsz(sz)?;
+        validate_imgsz(sz, "ONNX export imgsz")?;
     }
 
-    let raw_bytes = std::fs::read(model_path)
-        .map_err(|e| FfiError::io(format!("cannot read {}: {e}", model_path.display())))?;
-    let file = ModelFile::from_bytes(raw_bytes).map_err(FfiError::from_nn)?;
+    let file = read_model_file(model_path)?;
     let meta = file.metadata();
     let source = if file.has_ema() { "ema" } else { "model" };
     let coco_fit = file_has_coco_fit(&file);
@@ -194,7 +179,7 @@ pub(crate) fn export_model(
 
     if onnx {
         let imgsz = opts.imgsz.unwrap_or(meta.imgsz);
-        check_onnx_imgsz(imgsz)?;
+        validate_imgsz(imgsz, "ONNX export imgsz")?;
         let mut onnx_opts = OnnxOptions {
             height: imgsz,
             width: imgsz,

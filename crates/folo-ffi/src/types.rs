@@ -1,6 +1,10 @@
 //! C-compatible `#[repr(C)]` FFI structs, RAII-staged allocation/cleanup, and checked image-view decoding.
 
+use std::collections::HashMap;
 use std::ffi::{CString, c_char};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use folo_data::Image;
 use folo_vision::{Detection, Prediction, TrackedDetection};
@@ -20,6 +24,64 @@ pub struct FoloDetector {
 #[repr(C)]
 pub struct FoloTracker {
     _private: [u8; 0],
+}
+
+const MAX_HANDLE_ID: usize = usize::MAX >> 3;
+static NEXT_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
+
+/// Allocates a unique, non-zero, 8-byte-aligned handle token that never wraps or collides.
+fn next_handle_token() -> FfiResult<usize> {
+    let mut cur = NEXT_HANDLE_ID.load(Ordering::Relaxed);
+    loop {
+        if cur > MAX_HANDLE_ID {
+            return Err(FfiError::internal("FFI handle space exhausted"));
+        }
+        match NEXT_HANDLE_ID.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(id) => return Ok(id << 3),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Monotonic, double-free-safe registry mapping opaque C handle tokens to `Arc<H>`.
+pub(crate) struct HandleTable<H, C> {
+    kind: &'static str,
+    entries: OnceLock<RwLock<HashMap<usize, Arc<H>>>>,
+    _marker: PhantomData<fn() -> *mut C>,
+}
+
+impl<H, C> HandleTable<H, C> {
+    pub(crate) const fn new(kind: &'static str) -> Self {
+        Self { kind, entries: OnceLock::new(), _marker: PhantomData }
+    }
+
+    fn map(&self) -> &RwLock<HashMap<usize, Arc<H>>> {
+        self.entries.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    pub(crate) fn insert(&self, handle: H) -> FfiResult<*mut C> {
+        let token = next_handle_token()?;
+        self.map().write().unwrap_or_else(|e| e.into_inner()).insert(token, Arc::new(handle));
+        Ok(std::ptr::without_provenance_mut(token))
+    }
+
+    pub(crate) fn lookup(&self, ptr: *const C) -> FfiResult<Arc<H>> {
+        if ptr.is_null() {
+            return Err(FfiError::invalid_handle(self.kind));
+        }
+        self.map()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ptr.addr())
+            .cloned()
+            .ok_or_else(|| FfiError::invalid_handle(self.kind))
+    }
+
+    pub(crate) fn remove(&self, ptr: *mut C) {
+        if !ptr.is_null() {
+            let _ = self.map().write().unwrap_or_else(|e| e.into_inner()).remove(&ptr.addr());
+        }
+    }
 }
 
 /// One detected bounding box in original-image pixel coordinates (`xyxy`).

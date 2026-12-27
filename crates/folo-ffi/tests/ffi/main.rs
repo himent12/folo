@@ -12,13 +12,17 @@ use std::ptr;
 use folo_core::rng::Rng;
 use folo_data::Image;
 use folo_ffi::{
-    FoloDetector, FoloImageView, FoloPrediction, FoloStatus, folo_detector_info_json, folo_detector_load,
-    folo_detector_predict_file, folo_detector_predict_rgb, folo_export, folo_last_error,
-    folo_last_error_code, folo_string_free,
+    FoloBatchPrediction, FoloDetector, FoloImageView, FoloPrediction, FoloStatus, FoloTrackList, FoloTracker,
+    folo_batch_prediction_free, folo_detector_free, folo_detector_info_json, folo_detector_load,
+    folo_detector_predict_file, folo_detector_predict_rgb, folo_detector_profile_file, folo_export,
+    folo_last_error, folo_last_error_code, folo_prediction_free, folo_string_free, folo_track_list_free,
+    folo_tracker_free,
 };
 use folo_nn::Module;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::model::{FoloModel, HeadMode, ModelConfig};
+use folo_vision::preset::{InferencePreset, InferenceTask, PresetOverrides, resolve_inference};
+use folo_vision::{Detector, Prediction, Predictor};
 
 pub(crate) fn cstr(s: &str) -> CString {
     CString::new(s).expect("test string has no interior NUL")
@@ -38,25 +42,101 @@ fn output<T>(call: impl FnOnce(&mut *mut T) -> i32) -> *mut T {
     out
 }
 
-fn load(path: &Path, opts: &CStr) -> *mut FoloDetector {
-    output(|out| unsafe { folo_detector_load(path_cstr(path).as_ptr(), opts.as_ptr(), out) })
+/// RAII wrapper for heap-allocated FFI pointers in tests (auto-frees on drop, even on assertion panic).
+pub(crate) struct OwnedPtr<T> {
+    ptr: *mut T,
+    free: unsafe extern "C" fn(*mut T),
 }
 
+impl<T> OwnedPtr<T> {
+    pub(crate) fn new(ptr: *mut T, free: unsafe extern "C" fn(*mut T)) -> Self {
+        assert!(!ptr.is_null());
+        Self { ptr, free }
+    }
+    pub(crate) fn as_ptr(&self) -> *const T {
+        self.ptr
+    }
+    pub(crate) fn as_mut_ptr(&self) -> *mut T {
+        self.ptr
+    }
+    pub(crate) fn get(&self) -> &T {
+        unsafe { &*self.ptr }
+    }
+}
+
+impl<T> Drop for OwnedPtr<T> {
+    fn drop(&mut self) {
+        unsafe { (self.free)(self.ptr) };
+    }
+}
+
+#[track_caller]
+fn load(path: &Path, opts: &CStr) -> OwnedPtr<FoloDetector> {
+    OwnedPtr::new(
+        output(|out| unsafe { folo_detector_load(path_cstr(path).as_ptr(), opts.as_ptr(), out) }),
+        folo_detector_free,
+    )
+}
+
+#[track_caller]
 fn info_json(det: *const FoloDetector) -> serde_json::Value {
     take_json(output(|out| unsafe { folo_detector_info_json(det, out) }))
 }
 
 #[track_caller]
-fn predict_file(det: *const FoloDetector, path: &CStr, opts: &CStr) -> *mut FoloPrediction {
-    output(|out| unsafe { folo_detector_predict_file(det, path.as_ptr(), opts.as_ptr(), out) })
+fn predict_file(det: *const FoloDetector, path: &CStr, opts: &CStr) -> OwnedPtr<FoloPrediction> {
+    OwnedPtr::new(
+        output(|out| unsafe { folo_detector_predict_file(det, path.as_ptr(), opts.as_ptr(), out) }),
+        folo_prediction_free,
+    )
 }
 
 #[track_caller]
-fn predict_rgb(det: *const FoloDetector, img: &Image, opts: Option<&CStr>) -> *mut FoloPrediction {
+fn predict_rgb(det: *const FoloDetector, img: &Image, opts: Option<&CStr>) -> OwnedPtr<FoloPrediction> {
     let opts = opts.map_or(ptr::null(), CStr::as_ptr);
-    output(|out| unsafe {
-        folo_detector_predict_rgb(det, img.data.as_ptr(), img.data.len(), img.width, img.height, opts, out)
-    })
+    OwnedPtr::new(
+        output(|out| unsafe {
+            folo_detector_predict_rgb(
+                det,
+                img.data.as_ptr(),
+                img.data.len(),
+                img.width,
+                img.height,
+                opts,
+                out,
+            )
+        }),
+        folo_prediction_free,
+    )
+}
+
+#[track_caller]
+fn owned_batch(ptr: *mut FoloBatchPrediction) -> OwnedPtr<FoloBatchPrediction> {
+    OwnedPtr::new(ptr, folo_batch_prediction_free)
+}
+
+#[track_caller]
+fn owned_tracker(ptr: *mut FoloTracker) -> OwnedPtr<FoloTracker> {
+    OwnedPtr::new(ptr, folo_tracker_free)
+}
+
+#[track_caller]
+fn owned_tracks(ptr: *mut FoloTrackList) -> OwnedPtr<FoloTrackList> {
+    OwnedPtr::new(ptr, folo_track_list_free)
+}
+
+#[track_caller]
+fn profile_file_json(det: *const FoloDetector, path: Option<&CStr>, opts: &CStr) -> serde_json::Value {
+    take_json(output(|out| unsafe {
+        folo_detector_profile_file(det, path.map_or(ptr::null(), CStr::as_ptr), opts.as_ptr(), out)
+    }))
+}
+
+fn rust_ref_pred(weights: &Path, img: &Image, preset: InferencePreset, ov: &PresetOverrides) -> Prediction {
+    let det = Detector::open(weights).unwrap();
+    let cp = det.checkpoint_profile();
+    let resolved = resolve_inference(&cp, Some(preset), InferenceTask::Predict, ov).unwrap();
+    Predictor::from_resolved(det, &resolved).unwrap().predict(img).unwrap()
 }
 
 fn rgb_view(img: &Image) -> FoloImageView {
@@ -83,7 +163,8 @@ fn export(src: &Path, format: &str, dst: &Path, opts: Option<&CStr>, out: Option
     }
 }
 
-fn assert_pred_matches_rust(p: &FoloPrediction, rust_pred: &folo_vision::Prediction) -> serde_json::Value {
+#[track_caller]
+fn assert_pred_matches_rust(p: &FoloPrediction, rust_pred: &Prediction) -> serde_json::Value {
     assert_eq!((p.width, p.height), (rust_pred.width, rust_pred.height));
     assert_eq!(p.num_detections, rust_pred.detections.len());
     let slice = if p.num_detections == 0 {
@@ -109,21 +190,12 @@ fn assert_pred_matches_rust(p: &FoloPrediction, rust_pred: &folo_vision::Predict
 }
 
 pub(crate) fn last_err() -> (Option<String>, Option<String>) {
-    let msg_ptr = folo_last_error();
-    let code_ptr = folo_last_error_code();
-    let msg = if msg_ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { CStr::from_ptr(msg_ptr) }.to_str().unwrap().to_string())
-    };
-    let code = if code_ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { CStr::from_ptr(code_ptr) }.to_str().unwrap().to_string())
-    };
-    (msg, code)
+    let opt_str =
+        |p: *const c_char| (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string());
+    (opt_str(folo_last_error()), opt_str(folo_last_error_code()))
 }
 
+#[track_caller]
 pub(crate) fn take_json(ptr: *mut c_char) -> serde_json::Value {
     assert!(!ptr.is_null(), "expected non-null JSON pointer");
     let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
@@ -131,6 +203,7 @@ pub(crate) fn take_json(ptr: *mut c_char) -> serde_json::Value {
     serde_json::from_str(&s).expect("FFI returned valid JSON")
 }
 
+#[track_caller]
 pub(crate) fn borrow_json(ptr: *const c_char) -> serde_json::Value {
     assert!(!ptr.is_null(), "expected non-null embedded JSON pointer");
     let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
@@ -138,9 +211,8 @@ pub(crate) fn borrow_json(ptr: *const c_char) -> serde_json::Value {
 }
 
 pub(crate) fn save_tiny_v1(path: &Path, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
-    let nc = classes.len();
-    let mut rng = Rng::seed(17);
-    let mut model = FoloModel::with_rng(ModelConfig::new("n", nc).unwrap(), &mut rng).unwrap();
+    let mut model =
+        FoloModel::with_rng(ModelConfig::new("n", classes.len()).unwrap(), &mut Rng::seed(17)).unwrap();
     model.set_classes(classes).unwrap();
     model.set_imgsz(imgsz);
     model.set_coco_fit(coco_fit);
@@ -149,25 +221,23 @@ pub(crate) fn save_tiny_v1(path: &Path, classes: Vec<String>, imgsz: u32, coco_f
 }
 
 pub(crate) fn save_tiny_v2(path: &Path, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
-    let nc = classes.len();
-    let mut rng = Rng::seed(23);
-    let mut model = FoloV2Model::with_rng(FoloV2Config::new("n", nc).unwrap(), &mut rng).unwrap();
-    model.set_classes(classes).unwrap();
-    model.set_imgsz(imgsz);
-    model.set_coco_fit(coco_fit);
-    model.eval();
-    model.save(path).unwrap();
+    save_v2_with(path, FoloV2Config::new("n", classes.len()).unwrap(), 23, classes, imgsz, coco_fit);
 }
 
 pub(crate) fn save_tiny_v2_o2o_iou(path: &Path, classes: Vec<String>, imgsz: u32) {
-    let nc = classes.len();
-    let mut rng = Rng::seed(29);
-    let mut cfg = FoloV2Config::new("n", nc).unwrap();
+    let mut cfg = FoloV2Config::new("n", classes.len()).unwrap();
     cfg.head = HeadMode::O2o;
     cfg.iou_head = true;
-    let mut model = FoloV2Model::with_rng(cfg, &mut rng).unwrap();
+    save_v2_with(path, cfg, 29, classes, imgsz, false);
+}
+
+fn save_v2_with(path: &Path, cfg: FoloV2Config, seed: u64, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
+    let mut model = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
     model.set_classes(classes).unwrap();
     model.set_imgsz(imgsz);
+    if coco_fit {
+        model.set_coco_fit(true);
+    }
     model.eval();
     model.save(path).unwrap();
 }

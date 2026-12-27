@@ -16,7 +16,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::device::RequestedPrecision;
-use crate::error::{FfiError, FfiResult};
+use crate::error::{FfiError, FfiResult, validate_imgsz};
 
 fn parse_options<'a, T: Deserialize<'a> + Default>(raw: Option<&'a str>, kind: &str) -> FfiResult<T> {
     let Some(json) = raw else { return Ok(T::default()) };
@@ -190,12 +190,8 @@ pub(crate) struct LoadOptions {
 impl LoadOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
         let opts: Self = parse_options(raw, "load")?;
-        if let Some(sz) = opts.imgsz
-            && (sz == 0 || !sz.is_multiple_of(32) || sz > 8192)
-        {
-            return Err(FfiError::invalid_config(format!(
-                "imgsz must be a multiple of 32 in 32..=8192, got {sz}"
-            )));
+        if let Some(sz) = opts.imgsz {
+            validate_imgsz(sz, "imgsz")?;
         }
         Ok(opts)
     }

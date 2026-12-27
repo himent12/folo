@@ -1,15 +1,12 @@
 //! Detector handle registry, `.folo` loading, single/batch prediction, and hardware preset profiling.
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use folo_api::{EffectiveInference, ImageSize, InferenceProfileReport, ScoredBox};
 use folo_core::Device;
 use folo_data::Image;
-use folo_nn::io::ModelFile;
 use folo_vision::model::HeadMode;
 use folo_vision::model::quant::Calibration;
 use folo_vision::preset::{CheckpointProfile, ResolvedInference, profile_predictor, resolve_all_presets};
@@ -17,10 +14,10 @@ use folo_vision::{Detector, PredictConfig, Prediction, Predictor};
 use serde::Serialize;
 
 use crate::device::{adapter_name, resolve_target, tensor_core_info};
-use crate::error::{FfiError, FfiResult, to_json};
+use crate::error::{FfiError, FfiResult, check_non_empty_path, lock_unpoisoned, read_model_file, to_json};
 use crate::options::{LoadOptions, MAX_MATRIX_NMS_CANDIDATES, PredictOptions, ProfileOptions};
 use crate::types::{
-    FoloBatchPrediction, FoloDetector, FoloPrediction, StagedPrediction, alloc_batch_prediction,
+    FoloBatchPrediction, FoloDetector, FoloPrediction, HandleTable, StagedPrediction, alloc_batch_prediction,
     alloc_prediction,
 };
 
@@ -65,63 +62,7 @@ pub(crate) struct DetectorHandle {
     inner: Mutex<DetectorInner>,
 }
 
-const MAX_HANDLE_ID: usize = usize::MAX >> 3;
-static NEXT_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
-
-/// Allocates a unique, non-zero, 8-byte-aligned handle token that never wraps or collides.
-pub(crate) fn next_handle_token() -> FfiResult<usize> {
-    let mut cur = NEXT_HANDLE_ID.load(Ordering::Relaxed);
-    loop {
-        if cur > MAX_HANDLE_ID {
-            return Err(FfiError::internal("FFI handle space exhausted"));
-        }
-        match NEXT_HANDLE_ID.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(id) => return Ok(id << 3),
-            Err(observed) => cur = observed,
-        }
-    }
-}
-
-fn detectors() -> &'static RwLock<HashMap<usize, Arc<DetectorHandle>>> {
-    static TABLE: OnceLock<RwLock<HashMap<usize, Arc<DetectorHandle>>>> = OnceLock::new();
-    TABLE.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-pub(crate) fn insert_detector(handle: DetectorHandle) -> FfiResult<*mut FoloDetector> {
-    let token = next_handle_token()?;
-    detectors().write().unwrap_or_else(|e| e.into_inner()).insert(token, Arc::new(handle));
-    Ok(std::ptr::without_provenance_mut(token))
-}
-
-pub(crate) fn lookup_detector(ptr: *const FoloDetector) -> FfiResult<Arc<DetectorHandle>> {
-    if ptr.is_null() {
-        return Err(FfiError::invalid_handle("detector"));
-    }
-    let token = ptr.addr();
-    detectors()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&token)
-        .cloned()
-        .ok_or_else(|| FfiError::invalid_handle("detector"))
-}
-
-pub(crate) fn remove_detector(ptr: *mut FoloDetector) {
-    if ptr.is_null() {
-        return;
-    }
-    let token = ptr.addr();
-    let _ = detectors().write().unwrap_or_else(|e| e.into_inner()).remove(&token);
-}
-
-fn read_model_file(path: &Path) -> FfiResult<ModelFile> {
-    if path.as_os_str().is_empty() {
-        return Err(FfiError::invalid_config("model_path must not be empty"));
-    }
-    let bytes =
-        std::fs::read(path).map_err(|e| FfiError::io(format!("cannot read {}: {e}", path.display())))?;
-    ModelFile::from_bytes(bytes).map_err(FfiError::from_nn)
-}
+pub(crate) static DETECTORS: HandleTable<DetectorHandle, FoloDetector> = HandleTable::new("detector");
 
 fn precision_str(predictor: &Predictor) -> &'static str {
     if predictor.detector().int8().is_some() { "int8" } else { predictor.precision().as_str() }
@@ -129,9 +70,7 @@ fn precision_str(predictor: &Predictor) -> &'static str {
 
 /// Loads a `.folo` checkpoint (`folo-*` or `folo2-*`) according to `opts`.
 pub(crate) fn load_detector(path: &Path, opts: &LoadOptions) -> FfiResult<DetectorHandle> {
-    if path.as_os_str().is_empty() {
-        return Err(FfiError::invalid_config("model_path must not be empty"));
-    }
+    check_non_empty_path(path, "model_path")?;
     let req_precision = opts.requested_precision()?;
     let target = resolve_target(opts.device_spec(), req_precision, opts.tensor_cores)?;
     let file = read_model_file(path)?;
@@ -204,7 +143,7 @@ struct DetectorInfoJson {
 
 /// Serializes loaded detector metadata to JSON.
 pub(crate) fn detector_info_json(handle: &DetectorHandle) -> FfiResult<String> {
-    let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = lock_unpoisoned(&handle.inner);
     let det = guard.predictor.detector();
     let cp = guard.checkpoint_profile();
     let tier = cp.tier_for(guard.default_head);
@@ -279,7 +218,7 @@ fn with_predictor<T>(
     empty_batch: bool,
     run: impl FnOnce(&Predictor, &ResolvedInference) -> FfiResult<T>,
 ) -> FfiResult<T> {
-    let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_unpoisoned(&handle.inner);
     let (resolved, per_class_conf) = opts.resolve(&guard.checkpoint_profile(), guard.default_imgsz)?;
     let restore = HeadRestoreGuard { inner: &mut guard };
     let predictor = &mut restore.inner.predictor;
@@ -333,25 +272,23 @@ pub(crate) fn predict_image_owned(
     })
 }
 
+fn validate_predict_opts(handle: &DetectorHandle, opts: &PredictOptions) -> FfiResult<()> {
+    let guard = lock_unpoisoned(&handle.inner);
+    let _ = opts.resolve(&guard.checkpoint_profile(), guard.default_imgsz)?;
+    Ok(())
+}
+
 /// Decodes an image file on disk and predicts it.
 pub(crate) fn predict_file(
     handle: &DetectorHandle,
     path: &Path,
     opts: &PredictOptions,
 ) -> FfiResult<*mut FoloPrediction> {
-    if path.as_os_str().is_empty() {
-        return Err(FfiError::invalid_config("image_path must not be empty"));
-    }
-    // Validate options up front so bad options fail deterministically before disk I/O.
-    {
-        let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let profile = guard.checkpoint_profile();
-        let _ = opts.resolve(&profile, guard.default_imgsz)?;
-    }
+    check_non_empty_path(path, "image_path")?;
+    validate_predict_opts(handle, opts)?;
     let t0 = Instant::now();
     let img = folo_data::read_image(path).map_err(FfiError::from_data)?;
-    let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
-    predict_image_owned(handle, &img, opts, decode_ms)
+    predict_image_owned(handle, &img, opts, t0.elapsed().as_secs_f64() * 1e3)
 }
 
 /// Runs batched prediction on a slice of owned RGB [`Image`]s.
@@ -390,16 +327,9 @@ pub(crate) fn predict_batch_files(
     opts: &PredictOptions,
 ) -> FfiResult<*mut FoloBatchPrediction> {
     for p in paths {
-        if p.as_os_str().is_empty() {
-            return Err(FfiError::invalid_config("image_paths entry must not be empty"));
-        }
+        check_non_empty_path(p, "image_paths entry")?;
     }
-    // Validate options up front before decoding.
-    {
-        let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let profile = guard.checkpoint_profile();
-        let _ = opts.resolve(&profile, guard.default_imgsz)?;
-    }
+    validate_predict_opts(handle, opts)?;
     let t0 = Instant::now();
     let mut imgs = Vec::with_capacity(paths.len());
     for p in paths {
@@ -412,10 +342,10 @@ pub(crate) fn predict_batch_files(
 
 /// Validates [`ProfileOptions`] against `handle`'s checkpoint profile up front (before disk I/O).
 pub(crate) fn validate_profile_options(handle: &DetectorHandle, opts: &ProfileOptions) -> FfiResult<()> {
-    let guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = lock_unpoisoned(&handle.inner);
     let cfg = opts.to_profile_config(guard.default_imgsz, guard.model_imgsz)?;
-    let cp = guard.checkpoint_profile();
-    let _ = resolve_all_presets(&cp, cfg.task, &cfg.overrides).map_err(FfiError::from_vision)?;
+    let _ = resolve_all_presets(&guard.checkpoint_profile(), cfg.task, &cfg.overrides)
+        .map_err(FfiError::from_vision)?;
     Ok(())
 }
 
@@ -425,7 +355,7 @@ pub(crate) fn profile_detector_handle(
     probe: Option<&Image>,
     opts: &ProfileOptions,
 ) -> FfiResult<String> {
-    let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_unpoisoned(&handle.inner);
     guard.restore_default_head();
     let cfg = opts.to_profile_config(guard.default_imgsz, guard.model_imgsz)?;
     let slice = probe.map(std::slice::from_ref);

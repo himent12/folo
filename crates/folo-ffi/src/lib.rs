@@ -15,20 +15,21 @@ mod types;
 
 use std::ffi::{CStr, c_char};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::detector::{
-    detector_info_json, insert_detector, load_detector, lookup_detector, predict_batch_files,
-    predict_batch_owned, predict_file, predict_image_owned, profile_detector_handle, remove_detector,
-    validate_profile_options,
+    DETECTORS, DetectorHandle, detector_info_json, load_detector, predict_batch_files, predict_batch_owned,
+    predict_file, predict_image_owned, profile_detector_handle, validate_profile_options,
 };
 use crate::device::devices_report;
 use crate::error::{
-    FfiError, alloc_owned_cstring, clear_last_error, ffi_free_guard, ffi_guard, ffi_out, free_owned_cstring,
-    last_error_code_ptr, last_error_ptr, read_cstr, read_opt_cstr, to_json,
+    FfiError, FfiResult, alloc_owned_cstring, clear_last_error, ffi_free_guard, ffi_guard, ffi_out,
+    free_owned_cstring, last_error_code_ptr, last_error_ptr, read_cstr, read_cstr_lazy, read_opt_cstr,
+    to_json,
 };
 use crate::export::export_model;
 use crate::options::{ExportOptions, LoadOptions, PredictOptions, ProfileOptions, TrackerOptions};
-use crate::tracker::{create_tracker, lookup_tracker, remove_tracker, reset_tracker, update_tracker_handle};
+use crate::tracker::{TRACKERS, create_tracker, reset_tracker, update_tracker_handle};
 use crate::types::{free_batch_prediction, free_prediction, free_track_list, image_from_view};
 
 pub use crate::error::FoloStatus;
@@ -46,11 +47,15 @@ static VERSION_CSTR: &CStr =
         Err(_) => c"0.0.0",
     };
 
-fn validate_and_reserve<I, E>(count: usize, ptr_is_null: bool, ptr_name: &str) -> Result<Vec<E>, FfiError> {
+unsafe fn read_batch_and_reserve<'a, I, E>(
+    ptr: *const I,
+    count: usize,
+    ptr_name: &str,
+) -> FfiResult<(&'a [I], Vec<E>)> {
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok((&[], Vec::new()));
     }
-    if ptr_is_null {
+    if ptr.is_null() {
         return Err(FfiError::null_ptr(ptr_name));
     }
     let max_elem = size_of::<I>().max(size_of::<E>());
@@ -61,7 +66,43 @@ fn validate_and_reserve<I, E>(count: usize, ptr_is_null: bool, ptr_name: &str) -
     vec.try_reserve_exact(count).map_err(|_| {
         FfiError::invalid_config(format!("batch count {count} cannot be allocated on this machine"))
     })?;
-    Ok(vec)
+    // SAFETY: Both byte counts fit and allocation succeeded. The caller guarantees
+    // the input is aligned and readable for the lifetime of the returned slice.
+    Ok((unsafe { std::slice::from_raw_parts(ptr, count) }, vec))
+}
+
+unsafe fn predict_context(
+    detector: *const FoloDetector,
+    options_json: *const c_char,
+) -> FfiResult<(Arc<DetectorHandle>, PredictOptions)> {
+    let handle = DETECTORS.lookup(detector)?;
+    // SAFETY: Caller guarantees readable NUL-terminated string when non-null.
+    let opts = PredictOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
+    Ok((handle, opts))
+}
+
+unsafe fn profile_with(
+    detector: *const FoloDetector,
+    image_path: *const c_char,
+    options_json: *const c_char,
+    out_json: *mut *mut c_char,
+    fallback: impl FnOnce() -> FfiResult<Option<folo_data::Image>>,
+) -> i32 {
+    let profile = || {
+        let handle = DETECTORS.lookup(detector)?;
+        // Validate the optional path before options, but defer disk I/O until after validation.
+        // SAFETY: The caller guarantees readable, NUL-terminated strings when non-null.
+        let path = unsafe { read_opt_cstr(image_path, "image_path")? };
+        let opts = ProfileOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
+        validate_profile_options(&handle, &opts)?;
+        let probe = match path {
+            Some(p) => Some(folo_data::read_image(Path::new(p)).map_err(FfiError::from_data)?),
+            None => fallback()?,
+        };
+        alloc_owned_cstring(profile_detector_handle(&handle, probe.as_ref(), &opts)?)
+    };
+    // SAFETY: The caller guarantees a writable output slot when non-null.
+    unsafe { ffi_out(out_json, "out_json", profile) }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -148,7 +189,7 @@ pub unsafe extern "C" fn folo_detector_load(
         let path_str = unsafe { read_cstr(model_path, "model_path")? };
         let opts_str = unsafe { read_opt_cstr(options_json, "options_json")? };
         let opts = LoadOptions::parse(opts_str)?;
-        insert_detector(load_detector(Path::new(path_str), &opts)?)
+        DETECTORS.insert(load_detector(Path::new(path_str), &opts)?)
     };
     // SAFETY: The caller guarantees a writable output slot when non-null.
     unsafe { ffi_out(out_detector, "out_detector", load) }
@@ -164,7 +205,7 @@ pub unsafe extern "C" fn folo_detector_info_json(
     out_json: *mut *mut c_char,
 ) -> i32 {
     let info = || {
-        let handle = lookup_detector(detector)?;
+        let handle = DETECTORS.lookup(detector)?;
         alloc_owned_cstring(detector_info_json(&handle)?)
     };
     // SAFETY: The caller guarantees a writable output slot when non-null.
@@ -177,7 +218,7 @@ pub unsafe extern "C" fn folo_detector_info_json(
 /// `detector` must be NULL or an opaque handle returned by [`folo_detector_load`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn folo_detector_free(detector: *mut FoloDetector) {
-    ffi_free_guard(|| remove_detector(detector));
+    ffi_free_guard(|| DETECTORS.remove(detector));
 }
 
 /// Runs inference on an image file on disk. Free `*out_prediction` at most once with [`folo_prediction_free`].
@@ -194,11 +235,10 @@ pub unsafe extern "C" fn folo_detector_predict_file(
     out_prediction: *mut *mut FoloPrediction,
 ) -> i32 {
     let predict = || {
-        let handle = lookup_detector(detector)?;
         // SAFETY: Caller guarantees readable NUL-terminated strings when non-null.
+        let handle = DETECTORS.lookup(detector)?;
         let path_str = unsafe { read_cstr(image_path, "image_path")? };
-        let opts_str = unsafe { read_opt_cstr(options_json, "options_json")? };
-        let opts = PredictOptions::parse(opts_str)?;
+        let opts = PredictOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
         predict_file(&handle, Path::new(path_str), &opts)
     };
     // SAFETY: The caller guarantees a writable output slot when non-null.
@@ -264,15 +304,13 @@ pub unsafe extern "C" fn folo_detector_predict_image(
     out_prediction: *mut *mut FoloPrediction,
 ) -> i32 {
     let predict = || {
-        let handle = lookup_detector(detector)?;
+        let handle = DETECTORS.lookup(detector)?;
         if image.is_null() {
             return Err(FfiError::null_ptr("image"));
         }
         // SAFETY: Caller guarantees aligned, valid `image` view and readable `options_json`.
-        let opts_str = unsafe { read_opt_cstr(options_json, "options_json")? };
-        let opts = PredictOptions::parse(opts_str)?;
-        let view = unsafe { &*image };
-        let img = unsafe { image_from_view(view)? };
+        let opts = PredictOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
+        let img = unsafe { image_from_view(&*image)? };
         predict_image_owned(&handle, &img, &opts, 0.0)
     };
     // SAFETY: The caller guarantees a writable output slot when non-null.
@@ -294,24 +332,15 @@ pub unsafe extern "C" fn folo_detector_predict_batch_files(
     out_batch: *mut *mut FoloBatchPrediction,
 ) -> i32 {
     let predict = || {
-        let handle = lookup_detector(detector)?;
-        // SAFETY: Caller guarantees readable `options_json` when non-null.
-        let opts_str = unsafe { read_opt_cstr(options_json, "options_json")? };
-        let opts = PredictOptions::parse(opts_str)?;
-
-        let mut path_strs: Vec<&Path> =
-            validate_and_reserve::<*const c_char, &Path>(count, image_paths.is_null(), "image_paths")?;
-        if count > 0 {
-            // SAFETY: Non-null, bounded, and reserved above; caller guarantees `count` aligned readable pointers.
-            let raw_ptrs = unsafe { std::slice::from_raw_parts(image_paths, count) };
-            for (idx, &p) in raw_ptrs.iter().enumerate() {
-                let label = format!("image_paths[{idx}]");
-                // SAFETY: Caller guarantees valid NUL-terminated C strings.
-                let s = unsafe { read_cstr(p, &label)? };
-                path_strs.push(Path::new(s));
-            }
+        // SAFETY: Caller guarantees readable `options_json` and `count` aligned readable C-string pointers.
+        let (handle, opts) = unsafe { predict_context(detector, options_json)? };
+        let (raw_ptrs, mut path_strs) =
+            unsafe { read_batch_and_reserve::<*const c_char, &Path>(image_paths, count, "image_paths")? };
+        for (idx, &p) in raw_ptrs.iter().enumerate() {
+            // SAFETY: Caller guarantees valid NUL-terminated C strings.
+            let s = unsafe { read_cstr_lazy(p, || format!("image_paths[{idx}]"))? };
+            path_strs.push(Path::new(s));
         }
-
         predict_batch_files(&handle, &path_strs, &opts)
     };
     // SAFETY: The caller guarantees a writable output slot when non-null.
@@ -334,22 +363,14 @@ pub unsafe extern "C" fn folo_detector_predict_batch_rgb(
     out_batch: *mut *mut FoloBatchPrediction,
 ) -> i32 {
     let predict = || {
-        let handle = lookup_detector(detector)?;
-        // SAFETY: Caller guarantees readable `options_json` when non-null.
-        let opts_str = unsafe { read_opt_cstr(options_json, "options_json")? };
-        let opts = PredictOptions::parse(opts_str)?;
-
-        let mut owned: Vec<folo_data::Image> =
-            validate_and_reserve::<FoloImageView, folo_data::Image>(count, images.is_null(), "images")?;
-        if count > 0 {
-            // SAFETY: Non-null, bounded, and reserved above; caller guarantees `count` aligned valid views.
-            let views = unsafe { std::slice::from_raw_parts(images, count) };
-            for view in views {
-                // SAFETY: Caller guarantees each view's `data` is readable for `data_len` bytes.
-                owned.push(unsafe { image_from_view(view)? });
-            }
+        // SAFETY: Caller guarantees readable `options_json` and `count` aligned valid views.
+        let (handle, opts) = unsafe { predict_context(detector, options_json)? };
+        let (views, mut owned) =
+            unsafe { read_batch_and_reserve::<FoloImageView, folo_data::Image>(images, count, "images")? };
+        for view in views {
+            // SAFETY: Caller guarantees each view's `data` is readable for `data_len` bytes.
+            owned.push(unsafe { image_from_view(view)? });
         }
-
         predict_batch_owned(&handle, &owned, &opts, 0.0)
     };
     // SAFETY: The caller guarantees a writable output slot when non-null.
@@ -392,22 +413,8 @@ pub unsafe extern "C" fn folo_detector_profile_file(
     options_json: *const c_char,
     out_json: *mut *mut c_char,
 ) -> i32 {
-    let profile = || {
-        let handle = lookup_detector(detector)?;
-        // SAFETY: Caller guarantees readable strings when non-null.
-        let path_opt = unsafe { read_opt_cstr(image_path, "image_path")? };
-        let opts_str = unsafe { read_opt_cstr(options_json, "options_json")? };
-        let opts = ProfileOptions::parse(opts_str)?;
-        // Validate profiling options against checkpoint capabilities before touching disk.
-        validate_profile_options(&handle, &opts)?;
-        let probe = match path_opt {
-            Some(p) => Some(folo_data::read_image(Path::new(p)).map_err(FfiError::from_data)?),
-            None => None,
-        };
-        alloc_owned_cstring(profile_detector_handle(&handle, probe.as_ref(), &opts)?)
-    };
-    // SAFETY: The caller guarantees a writable output slot when non-null.
-    unsafe { ffi_out(out_json, "out_json", profile) }
+    // SAFETY: Caller guarantees readable strings and writable output slot when non-null.
+    unsafe { profile_with(detector, image_path, options_json, out_json, || Ok(None)) }
 }
 
 /// Profiles `fast`, `balanced`, and `accurate` presets using a borrowed RGB probe buffer
@@ -428,23 +435,17 @@ pub unsafe extern "C" fn folo_detector_profile_rgb(
     options_json: *const c_char,
     out_json: *mut *mut c_char,
 ) -> i32 {
-    let profile = || {
-        let handle = lookup_detector(detector)?;
-        // SAFETY: Caller guarantees readable string when non-null.
-        let opts_str = unsafe { read_opt_cstr(options_json, "options_json")? };
-        let opts = ProfileOptions::parse(opts_str)?;
-        validate_profile_options(&handle, &opts)?;
-        let probe = if rgb_data.is_null() && rgb_len == 0 && width == 0 && height == 0 {
-            None
-        } else {
-            let view = FoloImageView::packed(rgb_data, rgb_len, width, height, 3);
-            // SAFETY: Caller guarantees `rgb_data` is readable for `rgb_len` bytes when non-null.
-            Some(unsafe { image_from_view(&view)? })
-        };
-        alloc_owned_cstring(profile_detector_handle(&handle, probe.as_ref(), &opts)?)
-    };
-    // SAFETY: The caller guarantees a writable output slot when non-null.
-    unsafe { ffi_out(out_json, "out_json", profile) }
+    // SAFETY: Caller guarantees readable buffer/strings and writable output slot when non-null.
+    unsafe {
+        profile_with(detector, std::ptr::null(), options_json, out_json, || {
+            if rgb_data.is_null() && rgb_len == 0 && width == 0 && height == 0 {
+                Ok(None)
+            } else {
+                let view = FoloImageView::packed(rgb_data, rgb_len, width, height, 3);
+                Ok(Some(image_from_view(&view)?))
+            }
+        })
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -485,7 +486,7 @@ pub unsafe extern "C" fn folo_tracker_update(
 ) -> i32 {
     let update = || {
         // Validate handle before inspecting detection pointers (consistent with folo_detector_*).
-        let handle = lookup_tracker(tracker)?;
+        let handle = TRACKERS.lookup(tracker)?;
         let slice = if num_detections == 0 {
             &[][..]
         } else {
@@ -522,7 +523,7 @@ pub unsafe extern "C" fn folo_tracker_reset(tracker: *mut FoloTracker) -> i32 {
 /// `tracker` must be NULL or an opaque handle returned by [`folo_tracker_new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn folo_tracker_free(tracker: *mut FoloTracker) {
-    ffi_free_guard(|| remove_tracker(tracker));
+    ffi_free_guard(|| TRACKERS.remove(tracker));
 }
 
 /// Frees a [`FoloTrackList`]. Safe on NULL; non-null pointers must be freed at most once.
