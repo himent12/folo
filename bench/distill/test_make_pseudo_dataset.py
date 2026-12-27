@@ -222,6 +222,22 @@ class TestMakePseudoDataset(DatasetCase):
                                    unlabeled_dir=Path("."), overwrite=True)
         self.assertEqual((result["real_images"], result["val_content_overlap_found"]), (1, 1))
 
+    def test_predictions_from_parent_source_do_not_double_the_parent_prefix(self) -> None:
+        src, dev, out = self.root / "images", self.root / "dev", self.root / "out"
+        _write_dummy_jpg(dev / "held.jpg").write_bytes(b"held")
+        _write_dummy_jpg(src / "a.jpg").write_bytes(b"held")
+        _write_dummy_jpg(self.root / "a.jpg").write_bytes(b"wrong sibling")
+        _write_dummy_jpg(src / "day/b.jpg").write_bytes(b"keep")
+        _write_dummy_jpg(self.root / "day/b.jpg").write_bytes(b"wrong subtree")
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec("../a.jpg", []), _pred_rec("../day/b.jpg", [])])
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(src / "day")
+        result = mpd.build_dataset(predictions=[preds], output_dir=out, unlabeled_dir=Path(".."),
+                                   forbidden_content_dirs=[dev], keep_empty=True, exclude_val=True, link_mode="copy")
+        self.assertEqual((result["val_content_overlap_found"], result["pseudo_images"]), (1, 1))
+        self.assertFalse((out / "images/train/a.jpg").exists())
+        self.assertEqual((out / "images/train/b.jpg").read_bytes(), b"keep")
+
     def test_parent_component_cannot_relocate_a_missing_image(self) -> None:
         src, dev = self.root / "src", self.root / "dev"
         _write_dummy_jpg(src / "a.jpg")

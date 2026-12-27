@@ -94,12 +94,15 @@ def require_train_images(directory: Path | None) -> None:
 
 
 def _source_path(root: Path, path: Path, *, jsonl: bool = False) -> Path:
-    """Resolve relative to the image root, except for JSONL paths already rooted from outside."""
+    """Resolve image-root paths and the working-directory paths emitted by folo predict."""
     if path.is_absolute() or len(path.parts) <= 1:
         return root / path
     resolved = root.resolve()
-    if jsonl and not Path.cwd().is_relative_to(resolved) and path.parent.resolve().is_relative_to(resolved):
-        return path
+    # With --source .., predict already wrote ../a.jpg. Prepending the root again
+    # would check ../../a.jpg, which may be a different file with the same name.
+    if jsonl and (path.parts[0] == ".." or not Path.cwd().resolve().is_relative_to(resolved)):
+        if path.parent.resolve().is_relative_to(resolved):
+            return path
     candidate = root / path
     if ".." not in path.parts and not candidate.exists():
         # A moved dataset may have a different parent, e.g. old/coco/train2017/shard/a.jpg.
@@ -107,6 +110,13 @@ def _source_path(root: Path, path: Path, *, jsonl: bool = False) -> Path:
             if part in (root.name, resolved.name):
                 return root.joinpath(*path.parts[index + 1:])
     return candidate
+
+
+def _source_is_file(path: Path) -> bool:
+    # Windows may collapse missing/.. before stat, silently checking a sibling.
+    if ".." in path.parts and any(p.name == ".." and not p.parent.is_dir() for p in path.parents):
+        return False
+    return path.is_file()
 
 
 def load_per_class_conf(path: Path | None, class_names: list[str] | None = None) -> dict[int, float]:
@@ -189,7 +199,7 @@ def load_predictions(
     saw_coco_file = False
 
     def _register(raw_name: str, path: Path, image_id: int | None, width: int, height: int, boxes: list[dict[str, Any]]) -> None:
-        if check_content and not path.is_file():
+        if check_content and not _source_is_file(path):
             raise FileNotFoundError(f"Missing unlabeled source image: {path}")
         name = path.name
         key, stem = name.lower(), _norm_stem(name)
@@ -386,7 +396,7 @@ def build_dataset(
                     cand = train_images_dir / fn_raw
                     if not cand.exists():
                         cand = train_images_dir / fn
-                if not cand.is_file():
+                if not (_source_is_file(cand) if holdouts else cand.is_file()):
                     raise FileNotFoundError(f"Missing real train image: {cand}")
                 if _has_val2017_component(cand):
                     raise ValueError(f"val2017 path component detected in train image: {cand}")
