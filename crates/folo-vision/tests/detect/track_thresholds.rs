@@ -34,16 +34,9 @@ use folo_vision::{
 fn sequence_frames(count: usize, w: u32, h: u32) -> Vec<Image> {
     (0..count)
         .map(|i| {
-            let mut img = Image::new(w, h, [20, 28, 42]);
-            let dx = (i as i64) * 2;
+            let (mut img, dx, wi, hi) = (Image::new(w, h, [20, 28, 42]), (i as i64) * 2, w as i64, h as i64);
             img.fill_rect(10 + dx, 14, 34 + dx, 40, [235, 45, 45]);
-            img.fill_rect(
-                w as i64 - 40 - dx,
-                h as i64 - 38,
-                w as i64 - 12 - dx,
-                h as i64 - 10,
-                [45, 225, 85],
-            );
+            img.fill_rect(wi - 40 - dx, hi - 38, wi - 12 - dx, hi - 10, [45, 225, 85]);
             img
         })
         .collect()
@@ -70,11 +63,9 @@ fn predict_sequence_matches_manual_tracking_across_f32_int8_o2o_and_per_class_fl
         second_match_iou: 0.3,
         ..Default::default()
     };
-
     let seq = pred.predict_sequence(&frames, &track_cfg).unwrap();
     assert_eq!((pred.config().conf, seq.len()), (0.25, frames.len()));
-    let mut manual = ByteTracker::new(track_cfg.clone()).unwrap();
-    let mut total_tracks = 0usize;
+    let (mut manual, mut total_tracks) = (ByteTracker::new(track_cfg.clone()).unwrap(), 0usize);
     for (idx, (sf, img)) in seq.iter().zip(&frames).enumerate() {
         assert_eq!((sf.frame_index, sf.width, sf.height), (idx, img.width, img.height));
         assert_eq!(sf.tracks, manual.update(&pred_low.predict(img).unwrap().detections), "frame {idx}");
@@ -104,25 +95,11 @@ fn predict_sequence_matches_manual_tracking_across_f32_int8_o2o_and_per_class_fl
     );
     let o2o_cfg =
         TrackConfig { low_thresh: 0.0, high_thresh: 0.0, new_track_thresh: 0.0, ..track_cfg.clone() };
-    assert!(
-        Predictor::new(fused_v1("n", 3, HeadMode::O2o, 71, true), pred_cfg(0.25, 15))
-            .unwrap()
-            .predict_sequence(&frames[..3], &o2o_cfg)
-            .unwrap()
-            .iter()
-            .any(|f| !f.tracks.is_empty())
-    );
-    assert_eq!(
-        Predictor::new(
-            fused_v1("n", 2, HeadMode::O2m, 61, true),
-            PredictConfig { score: ScoreRule::Elc, ..pred_cfg(0.25, 20) }
-        )
-        .unwrap()
-        .predict_sequence(&frames[..2], &track_cfg)
-        .unwrap()
-        .len(),
-        2
-    );
+    let o2o_p = Predictor::new(fused_v1("n", 3, HeadMode::O2o, 71, true), pred_cfg(0.25, 15)).unwrap();
+    assert!(o2o_p.predict_sequence(&frames[..3], &o2o_cfg).unwrap().iter().any(|f| !f.tracks.is_empty()));
+    let elc_cfg = PredictConfig { score: ScoreRule::Elc, ..pred_cfg(0.25, 20) };
+    let elc_p = Predictor::new(fused_v1("n", 2, HeadMode::O2m, 61, true), elc_cfg).unwrap();
+    assert_eq!(elc_p.predict_sequence(&frames[..2], &track_cfg).unwrap().len(), 2);
 
     // Independent per-class candidate floors preserved in ByteTrack
     let v2 = build_v2_biased(909, 3, HeadMode::O2m, false);
@@ -137,31 +114,27 @@ fn predict_sequence_matches_manual_tracking_across_f32_int8_o2o_and_per_class_fl
     };
     let v2_trk =
         TrackConfig { high_thresh: 0.45, low_thresh: 0.15, new_track_thresh: 0.45, ..Default::default() };
-    let seq_base = Predictor::new_v2(v2.fused_eval_clone().unwrap(), v2_cfg.clone())
-        .unwrap()
-        .predict_sequence(&v2_frames, &v2_trk)
-        .unwrap();
-    let seq_low = Predictor::new_v2(v2, v2_cfg)
-        .unwrap()
-        .with_per_class_conf(BTreeMap::from([(0, 0.05)]))
-        .unwrap()
-        .predict_sequence(&v2_frames, &v2_trk)
-        .unwrap();
-    for (a, b) in seq_base.iter().zip(&seq_low) {
-        let non0 = |f: &folo_vision::SequenceFrame| {
-            f.tracks.iter().filter(|t| t.class_id != 0).cloned().collect::<Vec<_>>()
-        };
-        assert_eq!(non0(a), non0(b));
-    }
+    let p_base = Predictor::new_v2(v2.fused_eval_clone().unwrap(), v2_cfg.clone()).unwrap();
+    let p_low =
+        Predictor::new_v2(v2, v2_cfg).unwrap().with_per_class_conf(BTreeMap::from([(0, 0.05)])).unwrap();
+    let (seq_base, seq_low) = (
+        p_base.predict_sequence(&v2_frames, &v2_trk).unwrap(),
+        p_low.predict_sequence(&v2_frames, &v2_trk).unwrap(),
+    );
+    let non0 = |f: &folo_vision::SequenceFrame| {
+        f.tracks.iter().filter(|t| t.class_id != 0).cloned().collect::<Vec<_>>()
+    };
+    assert!(seq_base.iter().zip(&seq_low).all(|(a, b)| non0(a) == non0(b)));
 
     // Empty & error paths
     assert!(pred.predict_sequence(&[], &track_cfg).unwrap().is_empty());
     let bad = TrackConfig { low_thresh: 0.8, high_thresh: 0.5, ..Default::default() };
     assert!(pred.predict_sequence(&[], &bad).is_err() && pred.predict_sequence(&frames[..1], &bad).is_err());
-    assert!(pred.predict_sequence(&[Image { width: 0, height: 64, data: Vec::new() }], &track_cfg).is_err());
-    assert!(
-        pred.predict_sequence(&[Image { width: 64, height: 64, data: vec![0; 10] }], &track_cfg).is_err()
-    );
+    for bad_img in
+        [Image { width: 0, height: 64, data: Vec::new() }, Image { width: 64, height: 64, data: vec![0; 10] }]
+    {
+        assert!(pred.predict_sequence(&[bad_img], &track_cfg).is_err());
+    }
 }
 
 #[test]
@@ -201,18 +174,10 @@ fn evaluator_diagnostics_and_threshold_calibration_exact() {
         ),
     ];
     let cfg = EvalConfig::with_diagnostics();
-    let (mut seq_ev, mut left, mut right) = (
-        Evaluator::with_config(3, cfg.clone()),
-        Evaluator::with_config(3, cfg.clone()),
-        Evaluator::with_config(3, cfg),
-    );
+    let [mut seq_ev, mut left, mut right] = std::array::from_fn(|_| Evaluator::with_config(3, cfg.clone()));
     for (i, (id, preds, truths)) in cases.iter().enumerate() {
         seq_ev.add_image_with_id(*id, preds, truths);
-        if i < 2 {
-            left.add_image_with_id(*id, preds, truths)
-        } else {
-            right.add_image_with_id(*id, preds, truths)
-        }
+        (if i < 2 { &mut left } else { &mut right }).add_image_with_id(*id, preds, truths);
     }
     left.merge(right);
     assert_eq!(
@@ -262,17 +227,16 @@ fn evaluator_diagnostics_and_threshold_calibration_exact() {
         det(260., 200., 280., 220., 0.55, 1),
         det(290., 200., 310., 220., 0.60, 2),
     ];
-    let (img1_t, img1_p) = (
-        [gt(10., 50., 40., 80., 0), gt(50., 50., 80., 80., 1)],
-        [
-            det(10., 50., 40., 80., 0.25, 0),
-            det(50., 50., 80., 80., 0.75, 1),
-            det(200., 240., 220., 260., 0.45, 1),
-        ],
-    );
-    let (mut ev, mut ea, mut eb) = (Evaluator::new(4), Evaluator::new(4), Evaluator::new(4));
-    ev.add_image(&img0_p, &img0_t);
-    ev.add_image(&img1_p, &img1_t);
+    let img1_t = [gt(10., 50., 40., 80., 0), gt(50., 50., 80., 80., 1)];
+    let img1_p = [
+        det(10., 50., 40., 80., 0.25, 0),
+        det(50., 50., 80., 80., 0.75, 1),
+        det(200., 240., 220., 260., 0.45, 1),
+    ];
+    let [mut ev, mut ea, mut eb] = std::array::from_fn(|_| Evaluator::new(4));
+    for (p, t) in [(&img0_p[..], &img0_t[..]), (&img1_p[..], &img1_t[..])] {
+        ev.add_image(p, t);
+    }
     ea.add_image(&img0_p, &img0_t);
     eb.add_image(&img1_p, &img1_t);
     ea.merge(eb);
@@ -280,12 +244,9 @@ fn evaluator_diagnostics_and_threshold_calibration_exact() {
     assert_eq!(ea.compute().thresholds, report.thresholds);
     let cal = report.calibrated_thresholds();
     assert!(cal.validate().is_ok() && cal.global.best_conf == report.best_conf && cal.per_class.len() == 3);
-    for (i, (cls, conf, f1, truths, preds)) in
-        [(0u32, 0.25f32, 1.0f32, 2u64, 3u64), (1, 0.75, 1.0, 2, 5), (2, 1.0, 0.0, 1, 1)]
-            .into_iter()
-            .enumerate()
+    for (c, (cls, conf, f1, truths, preds)) in
+        cal.per_class.iter().zip([(0, 0.25, 1.0, 2, 3), (1, 0.75, 1.0, 2, 5), (2, 1.0, 0.0, 1, 1)])
     {
-        let c = &cal.per_class[i];
         assert!(
             (c.class, c.truths, c.preds) == (cls, truths, preds)
                 && (c.best_conf - conf).abs() < 1e-6
@@ -371,17 +332,9 @@ fn per_class_conf_nms_topk_inclusive_handoff_and_lazy_parity() {
     let soft_map = BTreeMap::from([(0, 0.50), (1, 0.10)]);
     let (b0, b1, b2) =
         (Xyxy::new(0., 0., 10., 10.), Xyxy::new(1., 0., 11., 10.), Xyxy::new(0., 1., 10., 11.));
-    let soft_dets = [
-        Detection { bbox: b0, score: 0.90, class: 0 },
-        Detection { bbox: b1, score: 0.80, class: 0 },
-        Detection { bbox: b0, score: 0.90, class: 1 },
-        Detection { bbox: b1, score: 0.80, class: 1 },
-    ];
-    let ag_dets = [
-        Detection { bbox: b0, score: 0.95, class: 0 },
-        Detection { bbox: b1, score: 0.85, class: 0 },
-        Detection { bbox: b2, score: 0.80, class: 1 },
-    ];
+    let mk_d = |bbox, score, class| Detection { bbox, score, class };
+    let soft_dets = [mk_d(b0, 0.90, 0), mk_d(b1, 0.80, 0), mk_d(b0, 0.90, 1), mk_d(b1, 0.80, 1)];
+    let ag_dets = [mk_d(b0, 0.95, 0), mk_d(b1, 0.85, 0), mk_d(b2, 0.80, 1)];
     for kind in [
         NmsKind::SoftLinear,
         NmsKind::SoftGaussian { sigma: 0.5 },
@@ -430,8 +383,10 @@ fn per_class_conf_nms_topk_inclusive_handoff_and_lazy_parity() {
     for (i, d) in c_preds.iter().enumerate() {
         c_scores[i * 3 + d.class as usize] = d.score;
     }
-    let want_inc = vec![(2, 1.0), (1, 0.25), (0, 0.0)];
-    assert_eq!(cls_scores(&pred.finish(&batch, vec![(c_boxes.clone(), c_scores.clone())], 3)[0]), want_inc);
+    assert_eq!(
+        cls_scores(&pred.finish(&batch, vec![(c_boxes.clone(), c_scores.clone())], 3)[0]),
+        vec![(2, 1.0), (1, 0.25), (0, 0.0)]
+    );
     let inc_cfg = NmsConfig {
         conf: cal.global.best_conf,
         per_class_conf: Some(cal.per_class_map()),
@@ -487,17 +442,14 @@ fn per_class_conf_nms_topk_inclusive_handoff_and_lazy_parity() {
         ..Default::default()
     };
     let x = rand_img_tensor(2, 64, 64, 99);
+    let per_level = [[-0.2, -1.5, -1.5], [-1.5, -0.2, -1.5], [0.6, -1.5, 0.5]];
     for mode in [HeadMode::O2m, HeadMode::O2o] {
         let mut mcfg = ModelConfig::new("n", 3).unwrap();
         mcfg.head = mode.as_str().into();
         let mut m = FoloModel::with_rng(mcfg, &mut Rng::seed(101)).unwrap();
         m.fuse().unwrap();
-        let per_level = [[-0.2, -1.5, -1.5], [-1.5, -0.2, -1.5], [0.6, -1.5, 0.5]];
-        for (lv, vals) in m.head.levels.iter().zip(&per_level) {
-            set_biases([lv.cls_branch.out.bias.clone()], vals);
-        }
-        if let Some(o2o) = &m.head.o2o {
-            for (lv, vals) in o2o.iter().zip(&per_level) {
+        for branch in std::iter::once(m.head.levels.as_slice()).chain(m.head.o2o.as_deref()) {
+            for (lv, vals) in branch.iter().zip(&per_level) {
                 set_biases([lv.cls_branch.out.bias.clone()], vals);
             }
         }
@@ -534,12 +486,8 @@ fn val_calibration_and_folo2_complete_inference_parity() {
         let mut bv = val_cfg.clone();
         bv.nms.per_class_conf = Some(BTreeMap::from([(0, bad)]));
         assert!(check_config_detector(&detector, 3, &bv).is_err());
-        assert!(
-            Predictor::new_v2(model.fused_eval_clone().unwrap(), pred_cfg(0.25, 300))
-                .unwrap()
-                .with_per_class_conf(BTreeMap::from([(0, bad)]))
-                .is_err()
-        );
+        let p = Predictor::new_v2(model.fused_eval_clone().unwrap(), pred_cfg(0.25, 300)).unwrap();
+        assert!(p.with_per_class_conf(BTreeMap::from([(0, bad)])).is_err());
     }
     let mut predictor = Predictor::new_v2(model, pred_cfg(0.30, 300))
         .unwrap()
@@ -601,23 +549,21 @@ fn val_calibration_and_folo2_complete_inference_parity() {
                 pred.forward_detector(&batch).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap();
             assert_eq!(pred.finish(&batch, decoded, 3)[0], single.detections, "{label}");
         }
-        let t_dets = pred.predict_tiled(&img_l, &tiled).unwrap().detections;
         assert_eq!(
             pred.predict_with_options(&img_l, &PredictOptions::with_tile(tiled.clone())).unwrap().detections,
-            t_dets
+            pred.predict_tiled(&img_l, &tiled).unwrap().detections
         );
-        let a_dets = pred.predict_tta(&img_s, &tta).unwrap().detections;
         assert_eq!(
             pred.predict_with_options(&img_s, &PredictOptions::with_tta(tta.clone())).unwrap().detections,
-            a_dets
+            pred.predict_tta(&img_s, &tta).unwrap().detections
         );
         // ByteTrack floor clamp: high per-class conf doesn't suppress ByteTrack low_thresh tracks
-        let seq_hi = Predictor::new_v2(m.fused_eval_clone().unwrap(), cfg.clone())
+        let hi_map = BTreeMap::from([(0, 0.99), (1, 0.99), (2, 0.99)]);
+        let p_hi = Predictor::new_v2(m.fused_eval_clone().unwrap(), cfg.clone())
             .unwrap()
-            .with_per_class_conf(BTreeMap::from([(0, 0.99), (1, 0.99), (2, 0.99)]))
-            .unwrap()
-            .predict_sequence(&seq_frames, &trk)
+            .with_per_class_conf(hi_map)
             .unwrap();
+        let seq_hi = p_hi.predict_sequence(&seq_frames, &trk).unwrap();
         let seq_plain = Predictor::new_v2(m, cfg).unwrap().predict_sequence(&seq_frames, &trk).unwrap();
         assert!(seq_hi.iter().zip(&seq_plain).all(|(a, b)| a.tracks == b.tracks), "{label}");
     }

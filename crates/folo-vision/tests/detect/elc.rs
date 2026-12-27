@@ -206,21 +206,16 @@ fn dfl_repulse_math_and_cpu_candidate_first_parity() {
     );
 
     let cfg_rep = nms_cfg(ScoreRule::DflRepulse, 0.75);
-    let d_sharp = non_max_suppression_with_inputs(
-        &boxes,
-        &scores,
-        DflInputs { entropy: Some(&[0.2; 3]), strides: Some(&strides), ..Default::default() },
-        1,
-        &cfg_rep,
-    );
-    let d_blur = non_max_suppression_with_inputs(
-        &boxes,
-        &scores,
-        DflInputs { entropy: Some(&[2.7; 3]), strides: Some(&strides), ..Default::default() },
-        1,
-        &cfg_rep,
-    );
-    assert!(d_sharp[0].score > d_blur[0].score);
+    let run_rep = |ent| {
+        non_max_suppression_with_inputs(
+            &boxes,
+            &scores,
+            DflInputs { entropy: Some(&[ent; 3]), strides: Some(&strides), ..Default::default() },
+            1,
+            &cfg_rep,
+        )
+    };
+    assert!(run_rep(0.2)[0].score > run_rep(2.7)[0].score);
 
     let bad_b = [b(0., 0., 10., 10.), b(f32::NAN, 0., 5., 10.), b(5., 5., 5., 9.), b(50., 50., 60., 60.)];
     assert_safe_quartet(&dfl_repulse_scores(

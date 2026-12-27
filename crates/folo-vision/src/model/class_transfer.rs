@@ -227,22 +227,22 @@ pub(crate) fn apply_class_row_transfer(
 
     let _g = no_grad();
     let mut tensors_sliced = 0usize;
+    let maybe_restore = |name: &str, dst: &Tensor| -> Result<()> {
+        if let Some(buf) = fresh_snapshot.and_then(|s| s.get(name)) {
+            restore_one(dst, buf.clone())?;
+        }
+        Ok(())
+    };
     for (name, dst) in state {
-        if !is_class_output(name) {
-            continue;
-        }
-        let dst_dims = dst.dims();
-        if !is_valid_class_output_shape(dst_dims, dst_nc) {
-            continue;
-        }
-        let dst_dtype = dst.dtype();
-        if !matches!(dst_dtype, DType::F32 | DType::F16) {
+        let (dst_dims, dst_dtype) = (dst.dims(), dst.dtype());
+        if !is_class_output(name)
+            || !is_valid_class_output_shape(dst_dims, dst_nc)
+            || !matches!(dst_dtype, DType::F32 | DType::F16)
+        {
             continue;
         }
         let Some(src_key) = resolve_file_key(name) else {
-            if let Some(buf) = fresh_snapshot.and_then(|s| s.get(name)) {
-                restore_one(dst, buf.clone())?;
-            }
+            maybe_restore(name, dst)?;
             continue;
         };
         let Some(src_info) = file.info(&src_key) else { continue };
@@ -252,22 +252,18 @@ pub(crate) fn apply_class_row_transfer(
             || !is_valid_class_output_shape(&src_info.shape, src_nc)
             || src_info.shape[1..] != dst_dims[1..]
         {
-            if let Some(buf) = fresh_snapshot.and_then(|s| s.get(name)) {
-                restore_one(dst, buf.clone())?;
-            }
+            maybe_restore(name, dst)?;
             continue;
         }
-
         let src_tensor = file.tensor(&src_key)?;
-        let src_cast =
-            if src_tensor.dtype() == dst_dtype { src_tensor } else { src_tensor.to_dtype(dst_dtype)? };
-        let src_buf = src_cast.to_cpu_storage()?;
+        let src_buf =
+            (if src_tensor.dtype() == dst_dtype { src_tensor } else { src_tensor.to_dtype(dst_dtype)? })
+                .to_cpu_storage()?;
         let mut dst_buf = match fresh_snapshot.and_then(|s| s.get(name)) {
             Some(buf) => buf.clone(),
             None => dst.to_cpu_storage()?,
         };
-        let row_len: usize = dst_dims[1..].iter().product();
-        copy_matched_rows(&mut dst_buf, &src_buf, row_len, &pairs);
+        copy_matched_rows(&mut dst_buf, &src_buf, dst_dims[1..].iter().product(), &pairs);
         restore_one(dst, dst_buf)?;
         tensors_sliced += 1;
     }
@@ -309,17 +305,22 @@ mod tests {
 
     #[test]
     fn normalize_collapses_case_spaces_underscores_and_hyphens() {
-        assert_eq!(normalize_class_name("Hot_Dog"), "hot dog");
-        assert_eq!(normalize_class_name("hot-dog"), "hot dog");
-        assert_eq!(normalize_class_name("  Hot  __--  Dog  "), "hot dog");
-        assert_eq!(normalize_class_name("_Potted_Plant-"), "potted plant");
-        assert_eq!(normalize_class_name("Moniter/TV"), "moniter/tv");
-        assert_eq!(normalize_class_name("   ---___  "), "");
+        for (raw, want) in [
+            ("Hot_Dog", "hot dog"),
+            ("hot-dog", "hot dog"),
+            ("  Hot  __--  Dog  ", "hot dog"),
+            ("_Potted_Plant-", "potted plant"),
+            ("Moniter/TV", "moniter/tv"),
+            ("   ---___  ", ""),
+        ] {
+            assert_eq!(normalize_class_name(raw), want, "{raw}");
+        }
     }
 
     #[test]
     fn canonical_synonyms_cover_objects365_and_voc_without_lossy_merges() {
-        let cases = [
+        let canon = |name: &str| canonical_class_name(&normalize_class_name(name)).to_string();
+        for (a, b) in [
             ("Dinning Table", "dining table"),
             ("diningtable", "dining table"),
             ("Moniter/TV", "tv"),
@@ -344,15 +345,9 @@ mod tests {
             ("Skiboard", "skis"),
             ("Bowl/Basin", "bowl"),
             ("Orange/Tangerine", "orange"),
-        ];
-        for (a, b) in cases {
-            assert_eq!(
-                canonical_class_name(&normalize_class_name(a)),
-                canonical_class_name(&normalize_class_name(b)),
-                "expected `{a}` <-> `{b}` to share canonical name"
-            );
+        ] {
+            assert_eq!(canon(a), canon(b), "`{a}` <-> `{b}`");
         }
-        // Lossy / non-equivalent names must NEVER collide.
         for (a, b) in [
             ("sports ball", "baseball"),
             ("sports ball", "basketball"),
@@ -362,50 +357,33 @@ mod tests {
             ("person", "man"),
             ("bird", "pigeon"),
         ] {
-            assert_ne!(
-                canonical_class_name(&normalize_class_name(a)),
-                canonical_class_name(&normalize_class_name(b)),
-                "must NOT merge `{a}` with `{b}`"
-            );
+            assert_ne!(canon(a), canon(b), "must NOT merge `{a}` with `{b}`");
         }
     }
 
     #[test]
     fn match_precedence_duplicates_and_empty_names() {
-        // Exact normalized match wins over earlier alias in source.
         let src = s(&["Sofa", "Couch", "Dinning Table", "Moniter/TV", "Hair Dryer", "baseball"]);
         let dst = s(&["couch", "dining table", "tv", "hair drier", "sports ball", "sofa"]);
         assert_eq!(match_class_indices(&src, &dst), vec![(0, 1), (1, 2), (2, 3), (3, 4), (5, 0)]);
-
-        // Duplicate source entries tie-break deterministically to the lowest source index.
         let dup_src = s(&["Hot_Dog", "hot-dog", "Monitor/TV", "Television"]);
         let dup_dst = s(&["Hot Dog", "TV", "  ", "---"]);
         assert_eq!(match_class_indices(&dup_src, &dup_dst), vec![(0, 0), (1, 2)]);
-
-        // Empty source names never match empty destination names.
         assert!(match_class_indices(&s(&["", "  "]), &s(&["", "_"])).is_empty());
     }
 
     #[test]
     fn o2o_fallback_mapping_matches_v1_and_v2_only() {
-        assert_eq!(
-            o2o_fallback_o2m_name("head.o2o.cls.p3.out.weight").as_deref(),
-            Some("head.cls.p3.out.weight")
-        );
-        assert_eq!(
-            o2o_fallback_o2m_name("head.o2o.cls.p5.out.bias").as_deref(),
-            Some("head.cls.p5.out.bias")
-        );
-        assert_eq!(
-            o2o_fallback_o2m_name("head.o2o.p4.cls.out.weight").as_deref(),
-            Some("head.cls.p4.out.weight")
-        );
-        assert_eq!(
-            o2o_fallback_o2m_name("head.o2o.p3.cls.out.bias").as_deref(),
-            Some("head.cls.p3.out.bias")
-        );
-        assert_eq!(o2o_fallback_o2m_name("head.o2o.p3.suppress.alpha_raw"), None);
-        assert_eq!(o2o_fallback_o2m_name("head.cls.p3.out.weight"), None);
-        assert_eq!(o2o_fallback_o2m_name("head.fdr.cls_delta.weight"), None);
+        for (name, want) in [
+            ("head.o2o.cls.p3.out.weight", Some("head.cls.p3.out.weight")),
+            ("head.o2o.cls.p5.out.bias", Some("head.cls.p5.out.bias")),
+            ("head.o2o.p4.cls.out.weight", Some("head.cls.p4.out.weight")),
+            ("head.o2o.p3.cls.out.bias", Some("head.cls.p3.out.bias")),
+            ("head.o2o.p3.suppress.alpha_raw", None),
+            ("head.cls.p3.out.weight", None),
+            ("head.fdr.cls_delta.weight", None),
+        ] {
+            assert_eq!(o2o_fallback_o2m_name(name).as_deref(), want, "{name}");
+        }
     }
 }

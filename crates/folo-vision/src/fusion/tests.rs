@@ -1,10 +1,7 @@
 use super::*;
 use crate::decode::{side_precision, side_precisions, softmax_moments};
 use crate::nms::{Detection, NmsConfig, nms_detections};
-
-fn b(x1: f32, y1: f32, x2: f32, y2: f32) -> Xyxy {
-    Xyxy::new(x1, y1, x2, y2)
-}
+use crate::test_util::xyxy as b;
 
 fn det(bbox: Xyxy, score: f32, class: u32) -> Detection {
     Detection { bbox, score, class }

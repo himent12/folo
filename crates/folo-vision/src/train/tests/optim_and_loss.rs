@@ -204,15 +204,15 @@ fn wiou_v3_o2o_tracks_independent_ema_and_round_trips_checkpoint() {
     assert!(t.wiou_iou_mean_o2o.is_finite() && t.wiou_iou_mean_o2o > 0.0 && t.wiou_iou_mean_o2o != 1.0);
     assert_ne!(t.wiou_iou_mean.to_bits(), t.wiou_iou_mean_o2o.to_bits());
 
+    let check_o2o_keys = |p: &std::path::Path, want_o2o: bool| {
+        let f = folo_nn::io::ModelFile::open(p).unwrap();
+        let ex = &f.metadata().extra;
+        assert!(ex.contains_key(WIOU_IOU_MEAN_KEY) && ex.contains_key(WIOU_IOU_MEAN_O2O_KEY) == want_o2o);
+    };
     let (ckpt, legacy_ckpt, o2m_ckpt) =
         (dir.join("last.folo"), dir.join("legacy.folo"), dir.join("o2m.folo"));
     t.save_checkpoint(&ckpt).unwrap();
-    let f = folo_nn::io::ModelFile::open(&ckpt).unwrap();
-    assert!(
-        f.metadata().extra.contains_key(WIOU_IOU_MEAN_KEY)
-            && f.metadata().extra.contains_key(WIOU_IOU_MEAN_O2O_KEY)
-    );
-    drop(f);
+    check_o2o_keys(&ckpt, true);
     let resume = |p: &std::path::Path| {
         Trainer::resume(p, make_data(), TrainOptions::default(), ResumeOverrides::default()).unwrap()
     };
@@ -237,9 +237,5 @@ fn wiou_v3_o2o_tracks_independent_ema_and_round_trips_checkpoint() {
     .unwrap()
     .save_checkpoint(&o2m_ckpt)
     .unwrap();
-    let fo = folo_nn::io::ModelFile::open(&o2m_ckpt).unwrap();
-    assert!(
-        fo.metadata().extra.contains_key(WIOU_IOU_MEAN_KEY)
-            && !fo.metadata().extra.contains_key(WIOU_IOU_MEAN_O2O_KEY)
-    );
+    check_o2o_keys(&o2m_ckpt, false);
 }

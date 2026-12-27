@@ -49,6 +49,12 @@ impl DflWants {
     pub(crate) fn any_stats(self) -> bool {
         self.side || self.bin || self.ent
     }
+
+    #[inline]
+    pub(crate) fn gpu_stats_mask(self) -> u32 {
+        (u32::from(self.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
+            | (u32::from(self.ent) * folo_gpu::DETECT_STATS_ENTROPY)
+    }
 }
 
 /// Host-side per-batch DFL and anchor metadata for post-processing ([`DflInputs`]).

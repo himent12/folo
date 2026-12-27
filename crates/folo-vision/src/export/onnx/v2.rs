@@ -82,16 +82,11 @@ impl Graph {
     }
 
     fn ws_qarep(&mut self, p: &str, c: &WsQARepConv3x3, x: &str) -> Result<String> {
-        let Some(conv) = &c.fused else {
-            return Err(Error::Unsupported(format!(
-                "ONNX export: `{p}` is not fused (WsQARepConv3x3 still has branches/BatchNorm)"
-            )));
-        };
-        if c.bn.is_some() || c.branches.is_some() {
-            return Err(Error::Unsupported(format!(
-                "ONNX export: `{p}` still has unfused branches or BatchNorm"
-            )));
-        }
+        let conv = c.fused.as_ref().filter(|_| c.bn.is_none() && c.branches.is_none()).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "ONNX export: `{p}` is not fused (WsQARepConv3x3 still has branches or BatchNorm)"
+            ))
+        })?;
         let y = self.conv2d(&format!("{p}.conv"), conv, x)?;
         self.act(p, c.act, &y)
     }
@@ -201,12 +196,12 @@ impl Graph {
             let cap = self.op("Max", &format!("{prefix}cap"), &[&sum, &one]);
             h = self.div(&format!("{prefix}div"), &h, &cap);
         }
-        let rs2 = self.reduce_sum(&format!("{p}.comp.rs2"), &h, &[1], true);
-        let u_raw = self.sub(&format!("{p}.comp.u_raw"), &one, &rs2);
-        let u = self.op("Relu", &format!("{p}.comp.u"), &[&u_raw]);
-        let cs2 = self.reduce_sum(&format!("{p}.comp.cs2"), &h, &[0], true);
-        let v_raw = self.sub(&format!("{p}.comp.v_raw"), &one, &cs2);
-        let v = self.op("Relu", &format!("{p}.comp.v"), &[&v_raw]);
+        let mut margin = |tag: &str, axis: i64, out_tag: &str| {
+            let s = self.reduce_sum(&format!("{p}.comp.{tag}s2"), &h, &[axis], true);
+            let raw = self.sub(&format!("{p}.comp.{out_tag}_raw"), &one, &s);
+            self.op("Relu", &format!("{p}.comp.{out_tag}"), &[&raw])
+        };
+        let (u, v) = (margin("r", 1, "u"), margin("c", 0, "v"));
         let s_raw = self.reduce_sum(&format!("{p}.comp.s_raw"), &u, &[0, 1], false);
         let s = self.add(&format!("{p}.comp.s"), &s_raw, &eps_comp);
         let uv = self.op("MatMul", &format!("{p}.comp.uv"), &[&u, &v]);
@@ -214,11 +209,9 @@ impl Graph {
         h = self.add(&format!("{p}.comp.out"), &h, &fill);
 
         let project = |g: &mut Graph, name: &str, l: &folo_nn::Linear, x: &str| {
-            // The mix projections use nested names, e.g. in_p3.in and in_p3.f32.
             g.linear_f32(p, [name, &format!("{name}.in"), &format!("{name}.f32")], l, x)
         };
-        let mut f_f32 = Vec::with_capacity(3);
-        let mut zs = Vec::with_capacity(3);
+        let (mut f_f32, mut zs) = (Vec::with_capacity(3), Vec::with_capacity(3));
         for (l, (feat, name)) in feats.iter().zip(LEVELS).enumerate() {
             let ff = self.cast_if_half(&format!("{p}.{name}.f32"), feat, DataType::Float);
             let pooled = self.reduce_mean(&format!("{p}.{name}.pool"), &ff, &[2, 3], false);
@@ -397,15 +390,15 @@ impl Graph {
             .as_ref()
             .map(|init| self.conv2d_with_inits(&format!("{tag}.cls_proj"), init, cls_feat));
         let shape = self.op("Shape", &format!("{tag}.feat_shape"), &[feat]);
-        let (z0, z1, z2, z4) = (
+        let (z0, z1, z2, z4, c8) = (
             self.i64_const(&[0], false),
             self.i64_const(&[1], false),
             self.i64_const(&[2], false),
             self.i64_const(&[4], false),
+            self.i64_const(&[8], false),
         );
         let b_dim = self.op("Slice", &format!("{tag}.b_dim"), &[&shape, &z0, &z1]);
         let hw_dim = self.op("Slice", &format!("{tag}.hw_dim"), &[&shape, &z2, &z4]);
-        let c8 = self.i64_const(&[8], false);
         let sum_shape = self.concat(&format!("{tag}.sum_shape"), &[&b_dim, &c8, &hw_dim], 0);
         for k in 0..inits.loops {
             let sp = format!("{tag}.k{k}");

@@ -73,8 +73,8 @@ fn folo2_int8_variants_rgb0_sensitivity_and_fp32_parity() {
         pair_residual_bottlenecks: true,
     };
     let picked = quant::select_f32_convs_v2(&m, &cal, policy).unwrap();
-    let cal_sens = cal.clone().with_sensitivity_f32_v2(&m, policy).unwrap();
-    let cal_p5 = cal.clone().with_p5_tail_f32_v2(&m);
+    let (cal_sens, cal_p5) =
+        (cal.clone().with_sensitivity_f32_v2(&m, policy).unwrap(), cal.clone().with_p5_tail_f32_v2(&m));
     assert!(
         !picked.is_empty()
             && cal_sens.f32_convs == picked
@@ -102,9 +102,10 @@ fn folo2_int8_variants_rgb0_sensitivity_and_fp32_parity() {
         let norm = |v: &[f32]| v.iter().map(|&a| f64::from(a) * f64::from(a)).sum::<f64>().sqrt();
         assert!(dot / (norm(&fv) * norm(&qv)).max(1e-12) > 0.98, "level {l}");
     }
-    let (out_f32, out_q8) = (m.forward(&x_test).unwrap(), m_q8.forward(&x_test).unwrap());
-    let (bf, sf) = out_f32.decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
-    let (bq, sq) = out_q8.decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
+    let (bf, sf) =
+        m.forward(&x_test).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
+    let (bq, sq) =
+        m_q8.forward(&x_test).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
     assert!(sf.iter().zip(&sq).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) < 0.05);
     assert!(
         bf.iter()
@@ -130,8 +131,7 @@ fn folo2_int8_variants_rgb0_sensitivity_and_fp32_parity() {
 
 #[test]
 fn folo2_int8_dot_folo_io_invalidation_predictor_and_validator() {
-    let dir = TestDir::new("folo2-int8-io");
-    let x_cal = rand_img_tensor(1, 64, 64, 51);
+    let (dir, x_cal) = (TestDir::new("folo2-int8-io"), rand_img_tensor(1, 64, 64, 51));
     let mut m = fused_v2(FoloV2Config::new("n", 4).unwrap(), 52, Some(&x_cal));
     let cal = calibrate_v2(&m, &x_cal, Method::MinMax).with_p5_tail_f32_v2(&m);
     let expected_f32 = cal.f32_convs.clone();
@@ -143,8 +143,13 @@ fn folo2_int8_dot_folo_io_invalidation_predictor_and_validator() {
     m.export(&path_f16, folo_nn::io::FloatDType::F16).unwrap();
     assert!(FoloV2Model::open(&path_q8).unwrap().int8().is_none());
     let loaded = FoloV2Model::open_int8(&path_q8).unwrap();
-    assert_eq!(loaded.int8().unwrap().f32_convs, expected_f32);
-    assert_eq!(FoloV2Model::open_int8(&path_f32).unwrap().int8().unwrap().f32_convs, expected_f32);
+    assert_eq!(
+        (
+            &loaded.int8().unwrap().f32_convs,
+            &FoloV2Model::open_int8(&path_f32).unwrap().int8().unwrap().f32_convs
+        ),
+        (&expected_f32, &expected_f32)
+    );
     assert!(
         Detector::open_int8(&path_q8).unwrap().is_v2()
             && Predictor::open_int8(&path_q8, PredictConfig::default()).unwrap().detector().int8().is_some()
@@ -158,16 +163,14 @@ fn folo2_int8_dot_folo_io_invalidation_predictor_and_validator() {
         assert_eq!(f32s(&m.forward(&x_cal).unwrap().cls_raw), f32s(&loaded.forward(&x_cal).unwrap().cls_raw));
     }
 
-    // Loading other weights or changing dtype clears int8 on both v2 and v1; tampered weights reject old calibration
     let path_other = dir.join("other.folo");
     fused_v2(FoloV2Config::new("n", 4).unwrap(), 59, Some(&x_cal)).save(&path_other).unwrap();
-    let strict = LoadOptions::strict(Purpose::Inference);
+    let (strict, mf_other) = (LoadOptions::strict(Purpose::Inference), ModelFile::open(&path_other).unwrap());
     let reloaded = FoloV2Model::open_int8(&path_q8).unwrap();
-    reloaded.load(&ModelFile::open(&path_other).unwrap(), strict.clone()).unwrap();
-    assert!(reloaded.int8().is_none());
+    reloaded.load(&mf_other, strict.clone()).unwrap();
     let direct_v2 = FoloV2Model::open_int8(&path_q8).unwrap();
-    ModelFile::open(&path_other).unwrap().load(&direct_v2, &strict).unwrap();
-    assert!(direct_v2.int8().is_none());
+    mf_other.load(&direct_v2, &strict).unwrap();
+    assert!(reloaded.int8().is_none() && direct_v2.int8().is_none());
     let mut cast = FoloV2Model::open_int8(&path_q8).unwrap();
     assert!(cast.to_dtype(DType::U8).is_err() && cast.int8().is_some());
     folo_nn::Module::to_dtype(&mut cast, DType::F16).unwrap();
@@ -176,8 +179,7 @@ fn folo2_int8_dot_folo_io_invalidation_predictor_and_validator() {
     let mut v1 = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut Rng::seed(53)).unwrap();
     v1.fuse().unwrap();
     v1.set_int8(Some(calibrate_v1(&v1, &x_cal, Method::MinMax))).unwrap();
-    let v1_clone = v1.fused_eval_clone().unwrap();
-    let p_v1 = dir.join("v1_other.folo");
+    let (v1_clone, p_v1) = (v1.fused_eval_clone().unwrap(), dir.join("v1_other.folo"));
     let mut v1_other = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut Rng::seed(54)).unwrap();
     v1_other.fuse().unwrap();
     v1_other.save(&p_v1).unwrap();
@@ -195,7 +197,6 @@ fn folo2_int8_dot_folo_io_invalidation_predictor_and_validator() {
             .contains("other weights")
     );
 
-    // Validator parity for int8 v2
     let ds: Arc<dyn Dataset> = Arc::new(
         SyntheticDataset::new(shapes_cfg(3, 3, 64, 76, &["circle", "square", "triangle"]), Split::Val)
             .unwrap(),
@@ -304,26 +305,21 @@ fn folo2_candidate_first_tile_patch_and_int8_iou_alpha_parity() {
     let mut m_pred = make_iou();
     m_pred.set_int8(Some(cal_iou)).unwrap();
     let img = Image { width: 64, height: 64, data: vec![128u8; 64 * 64 * 3] };
-    let mut pred =
-        Predictor::new_v2(m_pred, PredictConfig { imgsz: 64, conf: 0.01, rect: false, ..Default::default() })
-            .unwrap();
+    let base_pcfg = PredictConfig { imgsz: 64, conf: 0.01, rect: false, ..Default::default() };
+    let mut pred = Predictor::new_v2(m_pred, base_pcfg.clone()).unwrap();
     let batch = pred.prepare(std::slice::from_ref(&img), false).unwrap();
     let d_out = m_dense.forward(&batch.input).unwrap();
     let mut s_alpha = Vec::new();
     for alpha in [0.0f32, 0.5, 0.9] {
-        pred.set_config(PredictConfig {
-            imgsz: 64,
-            conf: 0.01,
-            rect: false,
-            iou_alpha: alpha,
-            ..Default::default()
-        })
-        .unwrap();
+        pred.set_config(PredictConfig { iou_alpha: alpha, ..base_pcfg.clone() }).unwrap();
         let got = pred.predict(&img).unwrap().detections;
         let want =
             d_out.detections(&NmsConfig { conf: 0.01, ..Default::default() }, alpha).unwrap().pop().unwrap();
-        assert!(!got.is_empty() && got.len() == want.len());
-        assert!(got.iter().zip(&want).all(|(g, w)| g.class == w.class && (g.score - w.score).abs() < 1e-3));
+        assert!(
+            !got.is_empty()
+                && got.len() == want.len()
+                && got.iter().zip(&want).all(|(g, w)| g.class == w.class && (g.score - w.score).abs() < 1e-3)
+        );
         s_alpha.push(got[0].score);
     }
     assert!((s_alpha[0] - s_alpha[1]).abs() > 0.05 && (s_alpha[1] - s_alpha[2]).abs() > 0.05);

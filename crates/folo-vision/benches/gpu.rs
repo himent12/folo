@@ -8,8 +8,8 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use common::{
-    Stats, env_list, env_str, gpu_init, gpu_latency, gpu_prec_ready, gpu_rand_input, gpu_throughput, mib,
-    parse_precisions, prec_label, rand_image, stats_dur,
+    Stats, env_list, env_str, gpu_banner, gpu_fused_model, gpu_init, gpu_latency, gpu_prec_ready,
+    gpu_rand_input, gpu_throughput, mib, mixed_shape, parse_precisions, prec_label, rand_image, stats_dur,
 };
 use folo_core::backend::synchronize;
 use folo_core::rng::Rng;
@@ -50,13 +50,9 @@ fn row(name: &str, s: &Stats, batch: usize) {
 fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: bool, sections: &str) {
     ctx.set_tensor_cores(tc);
     let label = prec_label(prec, tc);
-    let mut model = FoloModel::new(ModelConfig::new(scale, 80).expect("config")).expect("model");
-    println!("\nfolo-{scale} {label}: {} parameters (unfused)", model.num_parameters());
-    model.to_device(dev).expect("to_device");
-    model.fuse().expect("fuse");
-    model.to_dtype(prec.dtype()).expect("to_dtype");
+    let model = gpu_fused_model(scale, dev, prec);
     model.set_forward_plans(true);
-    println!("  fused: {} parameters", model.num_parameters());
+    println!("\nfolo-{scale} {label}: {} parameters (fused)", model.num_parameters());
     let rng = &mut Rng::seed(0);
     let _g = no_grad();
 
@@ -107,7 +103,7 @@ fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: 
         (1, "", |_| (640, 640)),
         (16, "", |_| (640, 640)),
         (16, " 1280x720", |_| (1280, 720)),
-        (16, " mixed", |i| [(1280, 720), (720, 1280), (640, 480), (640, 640)][i % 4]),
+        (16, " mixed", mixed_shape),
     ];
     for (batch, shape, wh) in sizes {
         let images: Vec<Image> = (0..batch)
@@ -352,8 +348,7 @@ fn print_profile(profile: &[Profile; 4], steps: usize) {
 
 fn main() {
     let Some((dev, ctx)) = gpu_init("benchmark") else { return };
-    let s = ctx.summary();
-    println!("folo-vision GPU bench on {} ({}, driver {})", s.name, s.backend, s.driver);
+    gpu_banner("folo-vision GPU bench", &ctx);
     let sections = env_str("FOLO_BENCH_SECTIONS", "forward,predict,train");
     let train = env_list("FOLO_BENCH_TRAIN", "f32,amp");
     let precisions = parse_precisions("f32,f16,f16tc");

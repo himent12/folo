@@ -446,20 +446,7 @@ where
             && let Some(cs) = rank_stats.as_deref_mut()
             && let (Some(uncertainty), Some(st)) = (h_j, st_j)
         {
-            if !(st > 0. && st.is_finite() && uncertainty >= 0. && uncertainty.is_finite()) {
-                cs.valid = false;
-            } else {
-                let r = sj as f32 / s_f32;
-                cs.mass += r;
-                cs.power += r * r.sqrt();
-                cs.square += r * r;
-                cs.entropy += r * uncertainty;
-                if st != st_k {
-                    cs.other += r;
-                    cs.octave += r * (st / st_k).log2();
-                }
-                cs.scatter += r * (1. - overlap(fused_box, fused_area, &boxes[j]));
-            }
+            cs.push(sj as f32 / s_f32, st, st_k, uncertainty, overlap(fused_box, fused_area, &boxes[j]));
         }
     };
     visit(&mut step);
@@ -475,38 +462,45 @@ where
     zk
 }
 
-/// Finish class-grouped feedback/repulsion and optional `DflRank` readout from precomputed `z`, `valid`, and `stats`.
-#[allow(clippy::too_many_arguments)]
-fn finish_repulse_scores<E, S>(
-    kept: &[usize],
-    boxes: &[Xyxy],
-    repulse_boxes: &[Xyxy],
-    scores: &[f32],
-    classes: &[u32],
-    valid: &[bool],
-    mut z: Vec<f64>,
-    stats: Option<&[rank::ClusterStats]>,
+#[derive(Clone, Copy)]
+struct ClusterScene<'a> {
+    kept: &'a [usize],
+    boxes: &'a [Xyxy],
+    scores: &'a [f32],
+    classes: &'a [u32],
+}
+
+struct RepulseOpts<'a, E, S, I> {
+    owner: Option<&'a [u32]>,
+    nms_iou: f32,
     entropy: Option<E>,
     stride: Option<S>,
     rule: ScoreRule,
-    rank_table: Option<&LoadedRankTable>,
+    rank_table: Option<&'a LoadedRankTable>,
+    iou_logits: Option<I>,
+}
+
+/// Finish class-grouped feedback/repulsion and optional `DflRank` readout from precomputed `z`, `valid`, and `stats`.
+fn finish_repulse_scores<E: Fn(usize) -> f32, S: Fn(usize) -> f32, I>(
+    sc: ClusterScene<'_>,
+    repulse_boxes: &[Xyxy],
+    valid: &[bool],
+    mut z: Vec<f64>,
+    stats: Option<&[rank::ClusterStats]>,
+    opts: RepulseOpts<'_, E, S, I>,
     iou_features: Option<&[[f32; 2]]>,
-) -> Vec<f32>
-where
-    E: Fn(usize) -> f32,
-    S: Fn(usize) -> f32,
-{
-    let n_kept = kept.len();
+) -> Vec<f32> {
+    let n_kept = sc.kept.len();
     if n_kept > 1 {
         let mut order: Vec<usize> =
             (0..n_kept).filter(|&kp| valid[kp] && repulse_boxes[kp].is_finite()).collect();
-        order.sort_by_key(|&kp| classes[kept[kp]]);
+        order.sort_by_key(|&kp| sc.classes[sc.kept[kp]]);
         let mut feedback = feedback::Feedback::default();
-        for grp in order.chunk_by(|&a, &b| classes[kept[a]] == classes[kept[b]]) {
+        for grp in order.chunk_by(|&a, &b| sc.classes[sc.kept[a]] == sc.classes[sc.kept[b]]) {
             if grp.len() <= 1 {
                 continue;
             }
-            match rule {
+            match opts.rule {
                 ScoreRule::DflLoop | ScoreRule::DflRank => feedback.update(grp, repulse_boxes, &mut z),
                 ScoreRule::DflRepulse => {
                     repulse_group(grp, repulse_boxes, &mut z, DFL_REPULSE_GAMMA, 0.0, false)
@@ -517,7 +511,7 @@ where
                     &mut z,
                     DFL_CGR_GAMMA,
                     DFL_CGR_PSI,
-                    rule == ScoreRule::DflCgrDiou,
+                    opts.rule == ScoreRule::DflCgrDiou,
                 ),
                 _ => unreachable!("not a DFL repulsion rule"),
             }
@@ -525,21 +519,21 @@ where
     }
 
     let mut probabilities: Vec<_> = (0..n_kept)
-        .map(|kp| if valid[kp] { branch_safe_sigmoid(z[kp]) as f32 } else { scores[kept[kp]] })
+        .map(|kp| if valid[kp] { branch_safe_sigmoid(z[kp]) as f32 } else { sc.scores[sc.kept[kp]] })
         .collect();
-    if rule == ScoreRule::DflRank
-        && let (Some(stats), Some(ent_fn), Some(st_fn)) = (stats, entropy, stride)
+    if opts.rule == ScoreRule::DflRank
+        && let (Some(stats), Some(ent_fn), Some(st_fn)) = (stats, opts.entropy, opts.stride)
     {
         rank::refine_precomputed(
-            kept,
-            boxes,
+            sc.kept,
+            sc.boxes,
             repulse_boxes,
-            scores,
-            classes,
+            sc.scores,
+            sc.classes,
             stats,
             ent_fn,
             st_fn,
-            rank_table,
+            opts.rank_table,
             iou_features,
             &mut probabilities,
         );
@@ -547,9 +541,58 @@ where
     probabilities
 }
 
+fn run_repulse_pass<E: Fn(usize) -> f32, S: Fn(usize) -> f32, I: Fn(usize) -> f32>(
+    ctx: &str,
+    sc: ClusterScene<'_>,
+    opts: RepulseOpts<'_, E, S, I>,
+    repulse_boxes: Option<&[Xyxy]>,
+    mut per_kept: impl FnMut(
+        usize,
+        usize,
+        &Members,
+        &mut dyn FnMut(&Xyxy, &mut dyn FnMut(&mut dyn FnMut(usize, f64))),
+    ) -> Xyxy,
+) -> (Vec<Xyxy>, Vec<f32>) {
+    let owners =
+        resolve_owners(ctx, sc.kept, sc.boxes, sc.scores, sc.classes, false, opts.owner, opts.nms_iou, true);
+    let grouped = Members::new(sc.kept, sc.classes, false, &owners);
+    let n_kept = sc.kept.len();
+    let want_rank = opts.rule == ScoreRule::DflRank && opts.entropy.is_some() && opts.stride.is_some();
+    let iou_features = (want_rank && opts.rank_table.is_some_and(LoadedRankTable::is_iou_aware))
+        .then(|| opts.iou_logits.as_ref().map(|f| rank::collect_cluster_iou_features(sc.kept, &grouped, f)))
+        .flatten();
+    let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
+    let mut stats = want_rank.then(|| vec![rank::ClusterStats::default(); n_kept]);
+    let mut owned_boxes = if repulse_boxes.is_none() { Vec::with_capacity(n_kept) } else { Vec::new() };
+    for (kp, &k) in sc.kept.iter().enumerate() {
+        let bx = per_kept(kp, k, &grouped, &mut |fused_box, visit| {
+            if !sc.scores[k].is_finite() || sc.scores[k] <= 0.0 {
+                return;
+            }
+            valid[kp] = true;
+            z[kp] = accumulate_cluster_prior(
+                k,
+                sc.boxes,
+                fused_box,
+                sc.scores,
+                opts.entropy.as_ref(),
+                opts.stride.as_ref(),
+                visit,
+                stats.as_mut().map(|v| &mut v[kp]),
+            );
+        });
+        if repulse_boxes.is_none() {
+            owned_boxes.push(bx);
+        }
+    }
+    let rb = repulse_boxes.unwrap_or(&owned_boxes);
+    let probs = finish_repulse_scores(sc, rb, &valid, z, stats.as_deref(), opts, iou_features.as_deref());
+    (owned_boxes, probs)
+}
+
 /// Generic (vtable-free) DFL-Repulse / CGR / Loop / Rank scorer merging Pass 2 and Pass 3 into one cluster scan.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn dfl_repulse_scores_with<E, S, I>(
+pub(crate) fn dfl_repulse_scores_with<E: Fn(usize) -> f32, S: Fn(usize) -> f32, I: Fn(usize) -> f32>(
     kept: &[usize],
     boxes: &[Xyxy],
     repulse_boxes: &[Xyxy],
@@ -562,63 +605,28 @@ pub(crate) fn dfl_repulse_scores_with<E, S, I>(
     rule: ScoreRule,
     rank_table: Option<&LoadedRankTable>,
     iou_logits: Option<I>,
-) -> Vec<f32>
-where
-    E: Fn(usize) -> f32,
-    S: Fn(usize) -> f32,
-    I: Fn(usize) -> f32,
-{
+) -> Vec<f32> {
     assert_eq!(repulse_boxes.len(), kept.len(), "dfl_repulse_scores: repulse_boxes length mismatch");
     assert_eq!(scores.len(), boxes.len(), "dfl_repulse_scores: boxes/scores length mismatch");
     assert_eq!(classes.len(), boxes.len(), "dfl_repulse_scores: boxes/classes length mismatch");
-    let owners =
-        resolve_owners("dfl_repulse_scores", kept, boxes, scores, classes, false, owner, nms_iou, true);
-    let grouped = Members::new(kept, classes, false, &owners);
-    let n_kept = kept.len();
-    let want_rank = rule == ScoreRule::DflRank && entropy.is_some() && stride.is_some();
-    let iou_features = (want_rank && rank_table.is_some_and(LoadedRankTable::is_iou_aware))
-        .then(|| iou_logits.map(|f| rank::collect_cluster_iou_features(kept, &grouped, f)))
-        .flatten();
-    let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
-    let mut stats = want_rank.then(|| vec![rank::ClusterStats::default(); n_kept]);
-    for (kp, &k) in kept.iter().enumerate() {
-        if !scores[k].is_finite() || scores[k] <= 0.0 {
-            continue;
-        }
-        valid[kp] = true;
-        z[kp] = accumulate_cluster_prior(
-            k,
-            boxes,
-            &repulse_boxes[kp],
-            scores,
-            entropy.as_ref(),
-            stride.as_ref(),
-            |step| for_exclusive_members(kp, k, boxes, scores, &grouped, step),
-            stats.as_mut().map(|v| &mut v[kp]),
-        );
-    }
-    finish_repulse_scores(
-        kept,
-        boxes,
-        repulse_boxes,
-        scores,
-        classes,
-        &valid,
-        z,
-        stats.as_deref(),
-        entropy,
-        stride,
-        rule,
-        rank_table,
-        iou_features.as_deref(),
-    )
+    let sc = ClusterScene { kept, boxes, scores, classes };
+    let opts = RepulseOpts { owner, nms_iou, entropy, stride, rule, rank_table, iou_logits };
+    run_repulse_pass("dfl_repulse_scores", sc, opts, Some(repulse_boxes), |kp, k, grouped, score| {
+        let bx = repulse_boxes[kp];
+        score(&bx, &mut |step| for_exclusive_members(kp, k, boxes, scores, grouped, step));
+        bx
+    })
+    .1
 }
 
 /// Fused single-`Members` SEBF box fusion + `ScoreRule::DflRank` scoring (non-agnostic hard NMS fast path).
-/// Shares one `Members` table, avoids the redundant `repulse` box copy, uses concrete closures (no `&dyn Fn`),
-/// and reuses SEBF's cluster member list for both `z[kp]` and `ClusterStats[kp]` when `fusion_iou == ELC_IOU`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fuse_sebf_and_dfl_rank<P, E, S, I>(
+pub(crate) fn fuse_sebf_and_dfl_rank<
+    P: Fn(usize) -> [f32; 4],
+    E: Fn(usize) -> f32,
+    S: Fn(usize) -> f32,
+    I: Fn(usize) -> f32,
+>(
     kept: &[usize],
     boxes: &[Xyxy],
     scores: &[f32],
@@ -631,68 +639,26 @@ pub(crate) fn fuse_sebf_and_dfl_rank<P, E, S, I>(
     stride: Option<S>,
     rank_table: Option<&LoadedRankTable>,
     iou_logits: Option<I>,
-) -> (Vec<Xyxy>, Vec<f32>)
-where
-    P: Fn(usize) -> [f32; 4],
-    E: Fn(usize) -> f32,
-    S: Fn(usize) -> f32,
-    I: Fn(usize) -> f32,
-{
-    let owners = resolve_owners("fuse_boxes_sebf", kept, boxes, scores, classes, false, owner, nms_iou, true);
-    let grouped = Members::new(kept, classes, false, &owners);
-    let n_kept = kept.len();
-    let want_rank = entropy.is_some() && stride.is_some();
-    let iou_features = (want_rank && rank_table.is_some_and(LoadedRankTable::is_iou_aware))
-        .then(|| iou_logits.map(|f| rank::collect_cluster_iou_features(kept, &grouped, f)))
-        .flatten();
+) -> (Vec<Xyxy>, Vec<f32>) {
+    let sc = ClusterScene { kept, boxes, scores, classes };
+    let opts =
+        RepulseOpts { owner, nms_iou, entropy, stride, rule: ScoreRule::DflRank, rank_table, iou_logits };
     let reuse_members = fusion_iou == ELC_IOU;
-    let mut fused = Vec::with_capacity(n_kept);
-    let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
-    let mut stats = want_rank.then(|| vec![rank::ClusterStats::default(); n_kept]);
-    let mut members: Vec<(usize, f32, [f32; 4])> = Vec::new();
-    for (kp, &k) in kept.iter().enumerate() {
+    let mut members = Vec::new();
+    run_repulse_pass("fuse_boxes_sebf", sc, opts, None, |kp, k, grouped, score| {
         let fused_box =
-            sebf_one_box(kp, k, boxes, scores, fusion_iou, &grouped, precision.as_ref(), &mut members);
-        fused.push(fused_box);
-        if !scores[k].is_finite() || scores[k] <= 0.0 {
-            continue;
-        }
-        valid[kp] = true;
-        z[kp] = accumulate_cluster_prior(
-            k,
-            boxes,
-            &fused_box,
-            scores,
-            entropy.as_ref(),
-            stride.as_ref(),
-            |step| {
-                if reuse_members && boxes[k].is_finite() {
-                    for &(j, _, _) in &members {
-                        step(j, scores[j] as f64);
-                    }
-                } else {
-                    for_exclusive_members(kp, k, boxes, scores, &grouped, step);
+            sebf_one_box(kp, k, boxes, scores, fusion_iou, grouped, precision.as_ref(), &mut members);
+        score(&fused_box, &mut |step| {
+            if reuse_members && boxes[k].is_finite() {
+                for &(j, _, _) in &members {
+                    step(j, scores[j] as f64);
                 }
-            },
-            stats.as_mut().map(|v| &mut v[kp]),
-        );
-    }
-    let probabilities = finish_repulse_scores(
-        kept,
-        boxes,
-        &fused,
-        scores,
-        classes,
-        &valid,
-        z,
-        stats.as_deref(),
-        entropy,
-        stride,
-        ScoreRule::DflRank,
-        rank_table,
-        iou_features.as_deref(),
-    );
-    (fused, probabilities)
+            } else {
+                for_exclusive_members(kp, k, boxes, scores, grouped, step);
+            }
+        });
+        fused_box
+    })
 }
 
 /// Greedy repulsion visits one winner at a time. A block keeps its best

@@ -1,6 +1,7 @@
 //! Shared unit-test helpers for `folo-vision` internal tests (`#[cfg(test)]`).
 
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
@@ -8,7 +9,10 @@ use folo_core::{DType, Device, Grads, Tensor, no_grad};
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{Dataset, Split};
 use folo_nn::{Linear, Module, init};
+use serde::{Serialize, de::DeserializeOwned};
 
+use crate::boxes::Xyxy;
+use crate::metrics::Truth;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::nms::{Detection, NmsConfig};
 
@@ -257,4 +261,34 @@ pub(crate) fn tiny_synth_dataset(images: usize, classes: &[&str], imgsz: u32, se
         )
         .unwrap(),
     )
+}
+
+/// Shorthand `Xyxy` box builder for unit tests.
+pub(crate) fn xyxy(x1: f32, y1: f32, x2: f32, y2: f32) -> Xyxy {
+    Xyxy::new(x1, y1, x2, y2)
+}
+
+/// Shorthand `Detection` builder for unit tests.
+pub(crate) fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
+    Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
+}
+
+/// Shorthand `Truth` builder for unit tests.
+pub(crate) fn truth(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> Truth {
+    Truth { bbox: Xyxy::new(x1, y1, x2, y2), class }
+}
+
+/// Verify a value round-trips through JSON identically.
+#[track_caller]
+pub(crate) fn assert_serde_rt<T: Serialize + DeserializeOwned + PartialEq + Debug>(val: &T) {
+    let json = serde_json::to_string(val).unwrap();
+    let back: T = serde_json::from_str(&json).unwrap();
+    assert_eq!(&back, val, "serde round-trip mismatch: {json}");
+}
+
+/// Build a FIFO (breadth-first) Rayon pool for deadlock-regression unit tests.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn breadth_first_pool(threads: usize) -> rayon::ThreadPool {
+    #[allow(deprecated)]
+    rayon::ThreadPoolBuilder::new().num_threads(threads).breadth_first().build().unwrap()
 }

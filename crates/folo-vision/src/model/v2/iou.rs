@@ -231,20 +231,13 @@ pub fn blend_rank_iou_score(p_rank: f32, p_cls: f32, iou_logit: f32, beta: f32) 
     {
         return p_rank;
     }
-    const EPS: f64 = 1e-6;
     let logit = |p: f64| {
-        let q = p.clamp(EPS, 1.0 - EPS);
+        let q = p.clamp(1e-6, 1.0 - 1e-6);
         (q / (1.0 - q)).ln()
     };
     let p_iou = f64::from(sigmoid_f32(iou_logit));
     let z = logit(f64::from(p_rank)) + f64::from(beta) * (logit(p_iou) - logit(f64::from(p_cls)));
-    let s = if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
-    } else {
-        let ez = z.exp();
-        ez / (1.0 + ez)
-    };
-    s as f32
+    crate::fusion::branch_safe_sigmoid(z) as f32
 }
 
 /// Conservative pre-fusion class probability threshold such that every anchor whose fused score

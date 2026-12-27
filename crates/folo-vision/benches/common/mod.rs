@@ -151,14 +151,39 @@ pub fn bench_med_p90_min<T>(name: &str, iters: usize, f: impl FnMut() -> T) {
 }
 
 pub fn gpu_init(what: &str) -> Option<(Device, GpuContext)> {
-    let dev = match folo_gpu::init() {
-        Ok(d) => d,
+    match folo_gpu::init() {
+        Ok(d) => Some((d, GpuContext::shared().expect("context"))),
         Err(e) => {
             println!("no GPU adapter ({e}); nothing to {what}");
-            return None;
+            None
         }
-    };
-    Some((dev, GpuContext::shared().expect("context")))
+    }
+}
+
+pub fn gpu_banner(prefix: &str, ctx: &GpuContext) {
+    let s = ctx.summary();
+    println!("{prefix} on {} ({}, driver {})", s.name, s.backend, s.driver);
+}
+
+pub fn for_gpu_configs(
+    dev: Device,
+    ctx: &GpuContext,
+    scales_def: &str,
+    precs_def: &str,
+    tag_prefix: &str,
+    mut f: impl FnMut(&str, &str, Precision, bool),
+) {
+    let tc = ctx.tensor_cores();
+    let precs = parse_precisions(precs_def);
+    for scale in env_list("FOLO_BENCH_SCALES", scales_def) {
+        for (p, prec, on) in &precs {
+            if gpu_prec_ready(dev, ctx, &format!("{tag_prefix}folo-{scale} "), *prec, *on) {
+                ctx.set_tensor_cores(*on);
+                f(&scale, p, *prec, *on);
+            }
+        }
+    }
+    ctx.set_tensor_cores(tc);
 }
 
 pub fn parse_precisions(default: &str) -> Vec<(String, Precision, bool)> {

@@ -60,8 +60,8 @@ fn gpu_f32_training_learns_resumes_and_recovers_from_nonfinite_batches() {
         ..gpu_train_cfg(2, 4, 8, false)
     };
     assert_gpu_resume_bit_exact(dev, cfg_m, synth_data(20, 4, 128, 5, 3), &root.join("o2m"), "gpu-resume");
-    let td16 = synth_data(16, 4, 128, 11, 3);
-    let cfg_o = TrainConfig { head: HeadMode::O2o, ..gpu_train_cfg(2, 4, 8, false) };
+    let (td16, cfg_o) =
+        (synth_data(16, 4, 128, 11, 3), TrainConfig { head: HeadMode::O2o, ..gpu_train_cfg(2, 4, 8, false) });
     let (a, _, _, _, _) =
         assert_gpu_resume_bit_exact(dev, cfg_o.clone(), td16.clone(), &root.join("o2o"), "partial");
     assert_eq!((a.batches_per_epoch(), a.accumulate(), a.schedule().step()), (3, 2, 4));
@@ -74,15 +74,10 @@ fn gpu_f32_training_learns_resumes_and_recovers_from_nonfinite_batches() {
     assert!(v2.run().unwrap().epochs[0].train_loss.total.is_finite() && v2.schedule().step() == 2);
 
     // 3. Mid-window non-finite recovery, frozen-param speculative backward error, and MAX_NONFINITE_BATCHES failure
-    let td12 = synth_data(12, 4, 128, 13, 3);
-    let cfg8 = gpu_train_cfg(1, 4, 8, false);
+    let (td12, cfg8) = (synth_data(12, 4, 128, 13, 3), gpu_train_cfg(1, 4, 8, false));
     let (slot, warns) = (Arc::default(), Arc::new(AtomicUsize::new(0)));
-    let mut tn = Trainer::new(
-        cfg8.clone(),
-        td12.clone(),
-        poison_restore_opts(Arc::clone(&slot), Arc::clone(&warns), |_, step| step == 1),
-    )
-    .unwrap();
+    let opts = poison_restore_opts(Arc::clone(&slot), Arc::clone(&warns), |_, step| step == 1);
+    let mut tn = Trainer::new(cfg8.clone(), td12.clone(), opts).unwrap();
     capture_stem_weight(&slot, tn.model());
     assert_eq!(
         (
@@ -98,27 +93,23 @@ fn gpu_f32_training_learns_resumes_and_recovers_from_nonfinite_batches() {
     type FSlot = Arc<Mutex<Option<(Tensor, Tensor, Vec<Tensor>)>>>;
     let (fslot, fwarns): (FSlot, _) = (Arc::default(), Arc::new(AtomicUsize::new(0)));
     let (fcb, fwcb) = (Arc::clone(&fslot), Arc::clone(&fwarns));
-    let mut tf = Trainer::new(
-        cfg8.clone(),
-        td12,
-        TrainOptions {
-            step_interval: std::time::Duration::ZERO,
-            events: Some(Box::new(move |ev| {
-                if let RunEvent::Log(l) = ev
-                    && l.message.contains("non-finite loss")
-                {
-                    fwcb.fetch_add(1, Ordering::SeqCst);
-                    if let Some((w, saved, ps)) = fcb.lock().unwrap().as_ref() {
-                        let _g = no_grad();
-                        w.copy_from(saved).unwrap();
-                        ps.iter().for_each(|p| p.set_requires_grad(true));
-                    }
+    let fopts = TrainOptions {
+        step_interval: std::time::Duration::ZERO,
+        events: Some(Box::new(move |ev| {
+            if let RunEvent::Log(l) = ev
+                && l.message.contains("non-finite loss")
+            {
+                fwcb.fetch_add(1, Ordering::SeqCst);
+                if let Some((w, saved, ps)) = fcb.lock().unwrap().as_ref() {
+                    let _g = no_grad();
+                    w.copy_from(saved).unwrap();
+                    ps.iter().for_each(|p| p.set_requires_grad(true));
                 }
-            })),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+            }
+        })),
+        ..Default::default()
+    };
+    let mut tf = Trainer::new(cfg8.clone(), td12, fopts).unwrap();
     {
         let _g = no_grad();
         let (ps, w) = (tf.model().parameters(), tf.model().backbone.stem.conv.weight.clone());
@@ -339,7 +330,7 @@ fn amp_gradients_unscale_clip_o2o_and_v2_autocast_parity() {
     };
     let (bo, co) = out_o.o2o.clone().unwrap();
     assert!([&out_o.box_raw, &out_o.cls_raw, &bo, &co].iter().all(|t| t.dtype() == DType::F16));
-    let tgts = vec![
+    let tgts = [
         folo_vision::ImageTargets {
             boxes: vec![folo_vision::Xyxy::new(8., 8., 40., 44.)],
             labels: vec![1],
@@ -369,13 +360,11 @@ fn amp_gradients_unscale_clip_o2o_and_v2_autocast_parity() {
             && grad_of("backbone.stem.conv.weight").is_none_or(|v| v.iter().all(|&x| x == 0.0))
     );
 
-    let mut mv2 = folo_vision::model::v2::FoloV2Model::new(
-        folo_vision::model::v2::FoloV2Config::new("n", 4)
-            .unwrap()
-            .with_head(HeadMode::O2o)
-            .with_iou_head(true),
-    )
-    .unwrap();
+    let v2_cfg = folo_vision::model::v2::FoloV2Config::new("n", 4)
+        .unwrap()
+        .with_head(HeadMode::O2o)
+        .with_iou_head(true);
+    let mut mv2 = folo_vision::model::v2::FoloV2Model::new(v2_cfg).unwrap();
     mv2.to_device(dev).unwrap();
     let ov2 = {
         let _a = autocast();
@@ -464,8 +453,7 @@ fn amp_runs_learn_resume_handle_overflow_and_pipelined_partial_windows() {
     );
 
     // 3. Partial window AMP resume, unclipped overflow, v2 AMP smoke, and mid-window poison recovery
-    let td16 = synth_data(16, 4, 128, 9, 3);
-    let base_cfg = gpu_train_cfg(2, 4, 8, true);
+    let (td16, base_cfg) = (synth_data(16, 4, 128, 9, 3), gpu_train_cfg(2, 4, 8, true));
     let (ap, _, pckpt, _, _) =
         assert_gpu_resume_bit_exact(dev, base_cfg.clone(), td16.clone(), &root.join("part"), "amp-partial");
     assert_eq!(
@@ -498,10 +486,11 @@ fn amp_runs_learn_resume_handle_overflow_and_pipelined_partial_windows() {
     edit_amp(&pckpt, |c| (c.scale, c.skipped_steps, c.skip_streak) = (1024.0, 0, 0));
     std::fs::copy(&pckpt, &clean).unwrap();
     let (slot, warns) = (Arc::default(), Arc::new(AtomicUsize::new(0)));
+    let opts = poison_restore_opts(Arc::clone(&slot), Arc::clone(&warns), |ep, step| ep == 2 && step == 4);
     let mut rm = Trainer::resume(
         &clean,
         td16,
-        poison_restore_opts(Arc::clone(&slot), Arc::clone(&warns), |ep, step| ep == 2 && step == 4),
+        opts,
         ResumeOverrides { device: Some("gpu:0".into()), ..Default::default() },
     )
     .unwrap();

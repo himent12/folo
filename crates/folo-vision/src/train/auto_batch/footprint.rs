@@ -80,6 +80,10 @@ fn optimizer_state_bytes(kind: OptimKind, params: u64, conv_weights: u64) -> u64
     }
 }
 
+fn trainable_fixed_bytes(kind: OptimKind, params: u64, conv_weights: u64, bn_buffers: u64) -> u64 {
+    add(add(mul(params, 8), optimizer_state_bytes(kind, params, conv_weights)), mul(bn_buffers, 4))
+}
+
 /// Analytically estimate GPU memory footprint without allocating tensors.
 pub fn estimate_training_footprint(req: &AutoBatchRequest) -> Result<MemoryFootprint> {
     Ok(estimate_footprint_details(req)?.fp)
@@ -94,8 +98,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
     let imgsz = req.imgsz as usize;
     let mut st = analyze_model(&mconf, imgsz, req.amp, true)?;
     let (params_b, buffers_b) = (mul(st.params, 4), mul(st.bn_buffers, 4));
-    let opt_b = optimizer_state_bytes(req.optimizer, st.params, st.conv_weight_params);
-    let mut fixed = add(add(mul(params_b, 2), opt_b), buffers_b);
+    let mut fixed = trainable_fixed_bytes(req.optimizer, st.params, st.conv_weight_params, st.bn_buffers);
     if req.ema {
         fixed = add(fixed, add(params_b, buffers_b));
     }
@@ -106,8 +109,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         let v2_cfg = FoloV2Config::from_model_config(&mconf)?;
         let s = ScalingV2::of(&v2_cfg);
         let mut aux_st = ModelStats::new(req.amp, true);
-        let bb_levels = [(s.ch(512), imgsz / 8), (s.ch(512), imgsz / 16), (s.ch(1024), imgsz / 32)];
-        for (cin, h) in bb_levels {
+        for (cin, h) in [(s.ch(512), imgsz / 8), (s.ch(512), imgsz / 16), (s.ch(1024), imgsz / 32)] {
             let tap_b = aux_st.sq_bytes(cin, h);
             aux_st.add_act(tap_b, 0, tap_b);
             aux_st.conv(cin, s.c_box, 3, 1, h);
@@ -119,15 +121,21 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         let (box_b, cls_b) =
             (mul3(mul(4, v2_cfg.reg_max as u64), anchors, 4), mul3(v2_cfg.num_classes as u64, anchors, 4));
         let loss_work = add(mul(add(box_b, cls_b), 3), mul(anchors, 32));
-        let (aux_p_b, aux_buf_b) = (mul(aux_st.params, 4), mul(aux_st.bn_buffers, 4));
-        let aux_opt_b = optimizer_state_bytes(req.optimizer, aux_st.params, aux_st.conv_weight_params);
-        fixed = add(fixed, add(add(mul(aux_p_b, 2), aux_opt_b), aux_buf_b));
+        fixed = add(
+            fixed,
+            trainable_fixed_bytes(req.optimizer, aux_st.params, aux_st.conv_weight_params, aux_st.bn_buffers),
+        );
         per_sample = add(per_sample, add(aux_st.per_sample_bytes, loss_work));
         max_single = max_single.max(aux_st.max_single_tensor).max(box_b).max(cls_b);
         max_fixed = max_fixed.max(mul(aux_st.max_weight_elems, 4));
         st.convs.extend(aux_st.convs);
     }
 
+    let add_adapter_fixed = |fixed: &mut u64, max_fixed: &mut u64, w: u64, b: u64, max_w: u64| {
+        *fixed = add(*fixed, trainable_fixed_bytes(req.optimizer, add(w, b), w, 0));
+        *max_fixed = (*max_fixed).max(mul(max_w, 4));
+    };
+    let s_elem = st.elem();
     if req.teacher_arch.is_some() || req.teacher_params.is_some() || req.teacher_config.is_some() {
         let t_elem = if req.amp { 2 } else { 4 };
         let t_stats = match (&req.teacher_config, &req.teacher_arch) {
@@ -151,31 +159,23 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
             max_fixed = max_fixed.max(mul(ts.max_weight_elems, t_elem));
         }
         if req.distill_cwd {
-            let s_ch = st.neck_channels;
-            let t_ch = t_stats.as_ref().map_or(s_ch, |ts| ts.neck_channels);
-            let s_elem = st.elem();
+            let (s_ch, t_ch) =
+                (st.neck_channels, t_stats.as_ref().map_or(st.neck_channels, |ts| ts.neck_channels));
             let (mut ad_w, mut ad_b, mut ad_max_w) = (0u64, 0u64, 0u64);
             for l in 0..3 {
                 let (cs, ct, h) = (s_ch[l], t_ch[l], imgsz / [8usize, 16, 32][l]);
                 let w = mul(cs as u64, ct as u64);
-                ad_w = add(ad_w, w);
-                ad_b = add(ad_b, ct as u64);
-                ad_max_w = ad_max_w.max(w).max(ct as u64);
+                (ad_w, ad_b, ad_max_w) = (add(ad_w, w), add(ad_b, ct as u64), ad_max_w.max(w).max(ct as u64));
                 st.push_conv(cs, ct, 1, 1, h);
-
-                let elems_s = mul3(cs as u64, h as u64, h as u64);
-                let elems_t = mul3(ct as u64, h as u64, h as u64);
+                let (elems_s, elems_t) =
+                    (mul3(cs as u64, h as u64, h as u64), mul3(ct as u64, h as u64, h as u64));
                 // Retained student neck input + adapter output/grad + teacher pyramid + F32 CWD
                 // working tensors (`sf_f32`, `log_ps`, `pt`, `log_pt`, diff/grad intermediates).
                 let pyr_b = add(add(mul(elems_s, s_elem), mul3(elems_t, s_elem, 2)), mul(elems_t, t_elem));
-                let cwd_f32_b = mul3(elems_t, 6, 4);
-                per_sample = add(per_sample, add(pyr_b, cwd_f32_b));
+                per_sample = add(per_sample, add(pyr_b, mul3(elems_t, 6, 4)));
                 max_single = max_single.max(mul(elems_t, 4));
             }
-            let ad_params = add(ad_w, ad_b);
-            let ad_opt_b = optimizer_state_bytes(req.optimizer, ad_params, ad_w);
-            fixed = add(fixed, add(mul(ad_params, 8), ad_opt_b));
-            max_fixed = max_fixed.max(mul(ad_max_w, 4));
+            add_adapter_fixed(&mut fixed, &mut max_fixed, ad_w, ad_b, ad_max_w);
         }
     }
     for (cs, h, opt_c_vfm) in [
@@ -183,22 +183,17 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         (st.neck_channels[1], imgsz / 16, req.distill_vfm_p4_channels),
     ] {
         let Some(c_vfm) = opt_c_vfm else { continue };
-        let s_elem = st.elem();
-        let w = mul(cs as u64, c_vfm as u64);
-        let b = c_vfm as u64;
-        let ad_params = add(w, b);
-        let ad_opt_b = optimizer_state_bytes(req.optimizer, ad_params, w);
-        fixed = add(fixed, add(mul(ad_params, 8), ad_opt_b));
-        max_fixed = max_fixed.max(mul(w.max(b), 4));
+        let (w, b) = (mul(cs as u64, c_vfm as u64), c_vfm as u64);
+        add_adapter_fixed(&mut fixed, &mut max_fixed, w, b, w.max(b));
         st.push_conv(cs, c_vfm, 1, 1, h);
-
-        let elems_s = mul3(cs as u64, h as u64, h as u64);
-        let elems_v = mul3(c_vfm as u64, h as u64, h as u64);
-        let elems_m = mul(h as u64, h as u64);
+        let (elems_s, elems_v, elems_m) = (
+            mul3(cs as u64, h as u64, h as u64),
+            mul3(c_vfm as u64, h as u64, h as u64),
+            mul(h as u64, h as u64),
+        );
         // Retained student neck feature + adapter output/grad + target/mask + F32 cosine normalization intermediates.
         let act_b = add(mul(elems_s, s_elem), mul3(elems_v, s_elem, 2));
-        let cos_f32_b = add(mul3(elems_v, 6, 4), mul3(elems_m, 4, 4));
-        per_sample = add(per_sample, add(act_b, cos_f32_b));
+        per_sample = add(per_sample, add(act_b, add(mul3(elems_v, 6, 4), mul3(elems_m, 4, 4))));
         max_single = max_single.max(mul(elems_v, 4));
     }
     let (fixed_bytes, eval) =

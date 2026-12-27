@@ -414,29 +414,14 @@ pub(crate) fn apply_stal_fallback(
         if !is_stal_small(gt, cfg.stal_min_px) || gt_counts[g] >= min_k {
             continue;
         }
-        let cands = nearest_for_gt(g, probe_k);
-        fill_from_cands(
-            g,
-            gt,
-            &cands,
-            probe_k == n_a,
-            resolved,
-            &mut gt_counts,
-            &mut owner_slot,
-            &mut changed,
-        );
-        if gt_counts[g] < min_k && probe_k < n_a {
-            let wide_cands = nearest_for_gt(g, n_a);
-            fill_from_cands(
-                g,
-                gt,
-                &wide_cands,
-                true,
-                resolved,
-                &mut gt_counts,
-                &mut owner_slot,
-                &mut changed,
-            );
+        let ks = [probe_k, n_a];
+        let ks = if probe_k < n_a { &ks[..] } else { &ks[1..] };
+        for &k in ks {
+            if gt_counts[g] >= min_k {
+                break;
+            }
+            let cands = nearest_for_gt(g, k);
+            fill_from_cands(g, gt, &cands, k == n_a, resolved, &mut gt_counts, &mut owner_slot, &mut changed);
         }
     }
     if changed {
@@ -759,36 +744,28 @@ pub fn assign_weighted(
         let stal_c =
             if is_stal_small(&gt_bboxes[g], cfg.stal_min_px) { stal_nwd_scale(cfg.stal_min_px) } else { 0.0 };
         let mut cands = Vec::new();
+        let make_pick = |a: usize| {
+            let (m, u) = candidate_metric_stal(
+                &gt_bboxes[g],
+                &pd_bboxes[a],
+                pd_scores[a * num_classes + class],
+                lam,
+                cfg.nwd_weight,
+                stal_c,
+                alpha_op,
+                beta_op,
+            );
+            Pick { anchor: a as u32, m, u }
+        };
         for (a, p) in anchor_points.iter().enumerate() {
             if cb.contains_point(p[0], p[1], cfg.eps) {
-                let (m, u) = candidate_metric_stal(
-                    &gt_bboxes[g],
-                    &pd_bboxes[a],
-                    pd_scores[a * num_classes + class],
-                    lam,
-                    cfg.nwd_weight,
-                    stal_c,
-                    alpha_op,
-                    beta_op,
-                );
-                cands.push(Pick { anchor: a as u32, m, u });
+                cands.push(make_pick(a));
             }
         }
         if stal_c > 0.0 && cands.len() < stal_min_k {
             for a in nearest_anchors_to_center(&gt_bboxes[g], anchor_points, stal_min_k) {
                 if !cands.iter().any(|p| p.anchor == a) {
-                    let ai = a as usize;
-                    let (m, u) = candidate_metric_stal(
-                        &gt_bboxes[g],
-                        &pd_bboxes[ai],
-                        pd_scores[ai * num_classes + class],
-                        lam,
-                        cfg.nwd_weight,
-                        stal_c,
-                        alpha_op,
-                        beta_op,
-                    );
-                    cands.push(Pick { anchor: a, m, u });
+                    cands.push(make_pick(a as usize));
                 }
             }
         }

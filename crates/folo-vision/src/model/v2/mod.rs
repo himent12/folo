@@ -534,15 +534,9 @@ impl FoloV2Model {
                 &g_scene,
             )?,
             None => {
-                let p3_head = match &n.pad_p3 {
-                    Some(gate) => gate.forward(&out3_raw, &g_scene)?,
-                    None => out3_raw,
-                };
-                let p4_head = match &n.pad_p4 {
-                    Some(gate) => gate.forward(&out4_raw, &g_scene)?,
-                    None => out4_raw,
-                };
-                [p3_head, p4_head, out5]
+                let apply =
+                    |g: Option<&FullPadGate>, x: Tensor| g.map_or(Ok(x.clone()), |g| g.forward(&x, &g_scene));
+                [apply(n.pad_p3.as_ref(), out3_raw)?, apply(n.pad_p4.as_ref(), out4_raw)?, out5]
             }
         };
         Ok((neck_out, bb_taps))
@@ -615,13 +609,13 @@ impl FoloV2Model {
             let (neck_pyramid, bb) = self.forward_features_inner(x, true)?;
             let backbone_taps = bb.expect("keep_backbone = true");
             let feats = [&neck_pyramid[0], &neck_pyramid[1], &neck_pyramid[2]];
-            if want_cross_features {
-                let (output, cross) = self.cross_head_from_features(feats, h, w)?;
-                Ok(TrainingTapsV2 { output, neck_pyramid, backbone_taps, cross_features: Some(cross) })
+            let (output, cross_features) = if want_cross_features {
+                let (o, c) = self.cross_head_from_features(feats, h, w)?;
+                (o, Some(c))
             } else {
-                let output = self.head_from_features(feats, h, w, self.head_mode)?;
-                Ok(TrainingTapsV2 { output, neck_pyramid, backbone_taps, cross_features: None })
-            }
+                (self.head_from_features(feats, h, w, self.head_mode)?, None)
+            };
+            Ok(TrainingTapsV2 { output, neck_pyramid, backbone_taps, cross_features })
         };
         if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
@@ -756,18 +750,8 @@ impl FoloV2Model {
             }
             Ok::<_, Error>(ts)
         })?;
-        let iou_raw = if has_iou { out.pop() } else { None };
-        let pyramid = if with_pyramid {
-            let (Some(p5), Some(p4), Some(p3)) = (out.pop(), out.pop(), out.pop()) else {
-                unreachable!("forward_planned_with_pyramid returns 3 pyramid levels");
-            };
-            Some([p3, p4, p5])
-        } else {
-            None
-        };
-        let (Some(cls_raw), Some(box_raw)) = (out.pop(), out.pop()) else {
-            unreachable!("forward_planned returns box_raw and cls_raw");
-        };
+        let (box_raw, cls_raw, iou_raw, pyramid) =
+            crate::model::unpack_planned_head(&mut out, with_pyramid, has_iou);
         let head = self.make_head_output(
             box_raw,
             cls_raw,

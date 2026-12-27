@@ -54,67 +54,55 @@ impl Kalman1D {
 /// Decoupled 8-state constant-velocity Kalman box tracker over `(cx, cy, aspect_ratio, height)`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KalmanBox {
-    cx: Kalman1D,
-    cy: Kalman1D,
-    a: Kalman1D,
-    h: Kalman1D,
+    /// `[cx, cy, a, h]` 1-D constant-velocity filters.
+    dims: [Kalman1D; 4],
 }
 
 impl KalmanBox {
     pub(crate) fn from_bbox(b: Xyxy) -> Self {
-        let [cx, cy, a, h] = bbox_to_xyah(b);
-        let (sp, sv) = (2.0 * STD_WEIGHT_POS * h, 10.0 * STD_WEIGHT_VEL * h);
-        KalmanBox {
-            cx: Kalman1D::new(cx, sp, sv),
-            cy: Kalman1D::new(cy, sp, sv),
-            a: Kalman1D::new(a, 1e-2, 1e-5),
-            h: Kalman1D::new(h, sp, sv),
-        }
+        let xyah = bbox_to_xyah(b);
+        let (sp, sv) = (2.0 * STD_WEIGHT_POS * xyah[3], 10.0 * STD_WEIGHT_VEL * xyah[3]);
+        let stds = [(sp, sv), (sp, sv), (1e-2, 1e-5), (sp, sv)];
+        Self { dims: std::array::from_fn(|i| Kalman1D::new(xyah[i], stds[i].0, stds[i].1)) }
     }
 
     pub(crate) fn predict(&mut self, coasting: bool) {
-        if coasting || self.h.pos + self.h.vel <= 1e-3 {
-            self.h.vel = 0.0;
+        if coasting || self.dims[3].pos + self.dims[3].vel <= 1e-3 {
+            self.dims[3].vel = 0.0;
         }
-        let h_ref = self.h.pos.max(1.0);
+        let h_ref = self.dims[3].pos.max(1.0);
         let (qp, qv) = (STD_WEIGHT_POS * h_ref, STD_WEIGHT_VEL * h_ref);
-        self.cx.predict(qp, qv);
-        self.cy.predict(qp, qv);
-        self.a.predict(1e-2, 1e-5);
-        self.h.predict(qp, qv);
-        (self.h.pos, self.a.pos) = (self.h.pos.max(1e-3), self.a.pos.max(1e-3));
+        for (d, (p, v)) in self.dims.iter_mut().zip([(qp, qv), (qp, qv), (1e-2, 1e-5), (qp, qv)]) {
+            d.predict(p, v);
+        }
+        (self.dims[3].pos, self.dims[2].pos) = (self.dims[3].pos.max(1e-3), self.dims[2].pos.max(1e-3));
     }
 
     pub(crate) fn update(&mut self, b: Xyxy) {
-        let [cx, cy, a, h] = bbox_to_xyah(b);
-        let r = STD_WEIGHT_POS * self.h.pos.max(1.0);
-        self.cx.update(cx, r);
-        self.cy.update(cy, r);
-        self.a.update(a, 1e-1);
-        self.h.update(h, r);
-        (self.h.pos, self.a.pos) = (self.h.pos.max(1e-3), self.a.pos.max(1e-3));
+        let xyah = bbox_to_xyah(b);
+        let r = STD_WEIGHT_POS * self.dims[3].pos.max(1.0);
+        for ((d, z), std) in self.dims.iter_mut().zip(xyah).zip([r, r, 1e-1, r]) {
+            d.update(z, std);
+        }
+        (self.dims[3].pos, self.dims[2].pos) = (self.dims[3].pos.max(1e-3), self.dims[2].pos.max(1e-3));
     }
 
     pub(crate) fn bbox(&self) -> Xyxy {
-        let h = self.h.pos.max(1e-3);
-        let w = (self.a.pos.max(1e-3) * h).max(1e-3);
-        Xyxy::new(
-            (self.cx.pos - 0.5 * w) as f32,
-            (self.cy.pos - 0.5 * h) as f32,
-            (self.cx.pos + 0.5 * w) as f32,
-            (self.cy.pos + 0.5 * h) as f32,
-        )
+        let h = self.dims[3].pos.max(1e-3);
+        let w = (self.dims[2].pos.max(1e-3) * h).max(1e-3);
+        let (cx, cy) = (self.dims[0].pos, self.dims[1].pos);
+        Xyxy::new((cx - 0.5 * w) as f32, (cy - 0.5 * h) as f32, (cx + 0.5 * w) as f32, (cy + 0.5 * h) as f32)
     }
 
     #[inline]
     pub(crate) fn center(&self) -> (f64, f64) {
-        (self.cx.pos, self.cy.pos)
+        (self.dims[0].pos, self.dims[1].pos)
     }
 
     /// Current linear center velocity `(vx, vy)` in pixels per frame.
     #[inline]
     pub(crate) fn velocity(&self) -> (f32, f32) {
-        (self.cx.vel as f32, self.cy.vel as f32)
+        (self.dims[0].vel as f32, self.dims[1].vel as f32)
     }
 
     /// Non-mutating `steps`-ahead constant-velocity forecast box.
@@ -132,28 +120,27 @@ impl KalmanBox {
     /// displacement `prior_center - prev_center` so nonlinear turns/bounces steer both association
     /// and subsequent coasting frames.
     pub(crate) fn blend_with_prior(&mut self, prior: Xyxy, prev_center: (f64, f64), trust: f32) {
-        if !trust.is_finite()
-            || trust <= 0.0
-            || !prior.is_finite()
-            || prior.x2 <= prior.x1
-            || prior.y2 <= prior.y1
-            || !prev_center.0.is_finite()
-            || !prev_center.1.is_finite()
-        {
+        let valid = trust.is_finite()
+            && trust > 0.0
+            && prior.is_finite()
+            && prior.x2 > prior.x1
+            && prior.y2 > prior.y1
+            && prev_center.0.is_finite()
+            && prev_center.1.is_finite();
+        if !valid {
             return;
         }
-        let alpha = (trust.clamp(0.0, 1.0)) as f64;
+        let alpha = trust.clamp(0.0, 1.0) as f64;
         let inv = 1.0 - alpha;
-        let [pcx, pcy, pa, ph] = bbox_to_xyah(prior);
-        self.cx.pos = inv * self.cx.pos + alpha * pcx;
-        self.cy.pos = inv * self.cy.pos + alpha * pcy;
-        self.a.pos = (inv * self.a.pos + alpha * pa).max(1e-3);
-        self.h.pos = (inv * self.h.pos + alpha * ph).max(1e-3);
-        let implied_vx = pcx - prev_center.0;
-        let implied_vy = pcy - prev_center.1;
-        if implied_vx.is_finite() && implied_vy.is_finite() {
-            self.cx.vel = inv * self.cx.vel + alpha * implied_vx;
-            self.cy.vel = inv * self.cy.vel + alpha * implied_vy;
+        let p = bbox_to_xyah(prior);
+        for i in 0..4 {
+            let v = inv * self.dims[i].pos + alpha * p[i];
+            self.dims[i].pos = if i >= 2 { v.max(1e-3) } else { v };
+        }
+        let (ivx, ivy) = (p[0] - prev_center.0, p[1] - prev_center.1);
+        if ivx.is_finite() && ivy.is_finite() {
+            self.dims[0].vel = inv * self.dims[0].vel + alpha * ivx;
+            self.dims[1].vel = inv * self.dims[1].vel + alpha * ivy;
         }
     }
 }
@@ -193,21 +180,16 @@ mod tests {
                     row[i + 4] = 1.0;
                 }
             }
-            let mut nx = [0.0; 8];
-            let (mut fp, mut np) = ([[0.0; 8]; 8], [[0.0; 8]; 8]);
+            let (mut nx, mut fp, mut np) = ([0.0; 8], [[0.0; 8]; 8], [[0.0; 8]; 8]);
             for i in 0..8 {
                 for j in 0..8 {
                     nx[i] += f[i][j] * self.x[j];
-                    for k in 0..8 {
-                        fp[i][j] += f[i][k] * self.p[k][j];
-                    }
+                    fp[i][j] = (0..8).map(|k| f[i][k] * self.p[k][j]).sum();
                 }
             }
             for i in 0..8 {
                 for j in 0..8 {
-                    for k in 0..8 {
-                        np[i][j] += fp[i][k] * f[j][k];
-                    }
+                    np[i][j] = (0..8).map(|k| fp[i][k] * f[j][k]).sum();
                 }
                 np[i][i] += q_stds[i] * q_stds[i];
             }
@@ -215,8 +197,7 @@ mod tests {
         }
 
         fn update(&mut self, b: Xyxy) {
-            let z = bbox_to_xyah(b);
-            let r = STD_WEIGHT_POS * self.x[3].max(1.0);
+            let (z, r) = (bbox_to_xyah(b), STD_WEIGHT_POS * self.x[3].max(1.0));
             let r_stds = [r, r, 1e-1, r];
             let mut k = [[0.0; 4]; 8];
             for j in 0..4 {
@@ -226,17 +207,11 @@ mod tests {
                 }
             }
             let innov: [f64; 4] = std::array::from_fn(|j| z[j] - self.x[j]);
-            for i in 0..8 {
-                for j in 0..4 {
-                    self.x[i] += k[i][j] * innov[j];
-                }
-            }
             let mut np = self.p;
             for i in 0..8 {
+                self.x[i] += (0..4).map(|j| k[i][j] * innov[j]).sum::<f64>();
                 for j in 0..8 {
-                    for m in 0..4 {
-                        np[i][j] -= k[i][m] * self.p[m][j];
-                    }
+                    np[i][j] -= (0..4).map(|m| k[i][m] * self.p[m][j]).sum::<f64>();
                 }
             }
             self.p = np;
@@ -247,7 +222,8 @@ mod tests {
     fn decoupled_kalman_matches_full_8x8_matrix_reference_across_steps() {
         let obs: Vec<Xyxy> = (0..7)
             .map(|i| {
-                Xyxy::new(70.0 + i as f32 * 10.0, 60.0 + i as f32, 130.0 + i as f32 * 10.0, 140.0 + i as f32)
+                let (dx, dy) = (i as f32 * 10.0, i as f32);
+                Xyxy::new(70.0 + dx, 60.0 + dy, 130.0 + dx, 140.0 + dy)
             })
             .collect();
         let (mut fast, mut ref8) = (KalmanBox::from_bbox(obs[0]), RefKalman8::from_bbox(obs[0]));
@@ -256,7 +232,7 @@ mod tests {
             ref8.predict(false);
             fast.update(z);
             ref8.update(z);
-            for (k1d, idx) in [(fast.cx, 0usize), (fast.cy, 1), (fast.a, 2), (fast.h, 3)] {
+            for (idx, k1d) in fast.dims.iter().enumerate() {
                 assert!((k1d.pos - ref8.x[idx]).abs() < 1e-10 && (k1d.vel - ref8.x[idx + 4]).abs() < 1e-10);
                 assert!(
                     (k1d.p00 - ref8.p[idx][idx]).abs() < 1e-10
@@ -267,16 +243,17 @@ mod tests {
         }
         fast.predict(false);
         ref8.predict(false);
-        assert!((fast.cx.pos - ref8.x[0]).abs() < 1e-10 && (fast.cx.pos - 168.02).abs() < 0.05);
+        assert!((fast.dims[0].pos - ref8.x[0]).abs() < 1e-10 && (fast.dims[0].pos - 168.02).abs() < 0.05);
         fast.predict(true);
         ref8.predict(true);
         let z2 = Xyxy::new(145.0, 68.0, 205.0, 148.0);
         fast.update(z2);
         ref8.update(z2);
+        let cx = fast.dims[0];
         assert!(
-            (fast.cx.pos - ref8.x[0]).abs() < 1e-10
-                && (fast.cx.vel - ref8.x[4]).abs() < 1e-10
-                && (fast.cx.p11 - ref8.p[4][4]).abs() < 1e-10
+            (cx.pos - ref8.x[0]).abs() < 1e-10
+                && (cx.vel - ref8.x[4]).abs() < 1e-10
+                && (cx.p11 - ref8.p[4][4]).abs() < 1e-10
         );
     }
 
@@ -284,12 +261,7 @@ mod tests {
     fn blend_with_prior_guards_nan_inf_degenerate_and_trust_bounds() {
         let mut kb = KalmanBox::from_bbox(Xyxy::new(10.0, 10.0, 30.0, 30.0));
         kb.predict(false);
-        let orig = kb;
-        let valid_prior = Xyxy::new(20.0, 15.0, 40.0, 35.0);
-        let prev_center = (20.0f64, 20.0f64);
-
-        // Non-finite / non-positive trust, non-finite prior, degenerate prior, and non-finite
-        // prev_center must leave Kalman state completely unchanged.
+        let (orig, valid_prior, prev_center) = (kb, Xyxy::new(20.0, 15.0, 40.0, 35.0), (20.0f64, 20.0f64));
         for (prior, pc, trust) in [
             (valid_prior, prev_center, 0.0),
             (valid_prior, prev_center, -0.5),
@@ -297,8 +269,8 @@ mod tests {
             (valid_prior, prev_center, f32::INFINITY),
             (Xyxy::new(f32::NAN, 10.0, 30.0, 30.0), prev_center, 0.75),
             (Xyxy::new(10.0, f32::INFINITY, 30.0, 30.0), prev_center, 0.75),
-            (Xyxy::new(30.0, 10.0, 30.0, 30.0), prev_center, 0.75), // zero width
-            (Xyxy::new(10.0, 35.0, 30.0, 30.0), prev_center, 0.75), // inverted y
+            (Xyxy::new(30.0, 10.0, 30.0, 30.0), prev_center, 0.75),
+            (Xyxy::new(10.0, 35.0, 30.0, 30.0), prev_center, 0.75),
             (valid_prior, (f64::NAN, 20.0), 0.75),
         ] {
             let mut k = orig;
@@ -306,8 +278,6 @@ mod tests {
             assert_eq!(k.bbox(), orig.bbox(), "invalid input must be no-op");
             assert_eq!(k.velocity(), orig.velocity());
         }
-
-        // Valid trust > 1.0 clamps cleanly to 1.0 (full adoption of prior center & implied velocity).
         let mut full = orig;
         full.blend_with_prior(valid_prior, prev_center, 2.5);
         assert!((full.center().0 - 30.0).abs() < 1e-4 && (full.center().1 - 25.0).abs() < 1e-4);

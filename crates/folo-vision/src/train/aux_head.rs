@@ -291,24 +291,22 @@ mod tests {
                 .get(t)
                 .is_some_and(|g| g.to_vec::<f32>().unwrap().iter().any(|v| v.is_finite() && v.abs() > 1e-9))
         };
-        // Every backbone stage (stem, stage3, stage4, area_attn, stage5, sppf, hyper, aifi) gets direct grads!
-        assert!(has_nonzero(&model.backbone.stem.conv.conv.weight), "stem grad missing");
-        assert!(has_nonzero(&model.backbone.stage3.cv2.conv.weight), "stage3 grad missing");
-        assert!(has_nonzero(&model.backbone.stage4.cv2.conv.weight), "stage4 grad missing");
-        assert!(has_nonzero(&model.backbone.area_attn.as_ref().unwrap().gamma1), "area_attn grad missing");
-        assert!(has_nonzero(&model.backbone.stage5.cv2.conv.weight), "stage5 grad missing");
-        assert!(has_nonzero(&model.backbone.sppf.cv2.conv.weight), "sppf grad missing");
-        assert!(has_nonzero(&model.backbone.hyper.out_proj.conv.weight), "hyper grad missing");
-        assert!(has_nonzero(&model.backbone.aifi.items()[0].gamma1), "aifi grad missing");
+        for (name, param) in [
+            ("stem", &model.backbone.stem.conv.conv.weight),
+            ("stage3", &model.backbone.stage3.cv2.conv.weight),
+            ("stage4", &model.backbone.stage4.cv2.conv.weight),
+            ("area_attn", &model.backbone.area_attn.as_ref().unwrap().gamma1),
+            ("stage5", &model.backbone.stage5.cv2.conv.weight),
+            ("sppf", &model.backbone.sppf.cv2.conv.weight),
+            ("hyper", &model.backbone.hyper.out_proj.conv.weight),
+            ("aifi", &model.backbone.aifi.items()[0].gamma1),
+        ] {
+            assert!(has_nonzero(param), "{name} grad missing");
+        }
 
-        // Neck and main head receive ZERO gradients when only AuxBackboneHead is supervised.
-        for (name, p) in model.neck.named_parameters() {
-            assert!(grads.get(&p).is_none(), "neck param {name} should have no aux-only grad");
+        for (name, p) in model.neck.named_parameters().into_iter().chain(model.head.named_parameters()) {
+            assert!(grads.get(&p).is_none(), "param {name} should have no aux-only grad");
         }
-        for (name, p) in model.head.named_parameters() {
-            assert!(grads.get(&p).is_none(), "main head param {name} should have no aux-only grad");
-        }
-        // Every aux_head parameter receives finite gradients.
         for (name, p) in aux.named_parameters() {
             let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}"));
             assert!(g.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()), "non-finite grad for {name}");
@@ -317,12 +315,7 @@ mod tests {
 
     #[test]
     fn aux_head_cpu_vs_gpu_forward_and_backward_parity() {
-        let Ok(dev) = crate::train::resolve_device("auto") else {
-            return;
-        };
-        if dev.is_cpu() || crate::train::can_place(dev).is_err() {
-            return;
-        }
+        let Some(dev) = crate::test_util::test_gpu() else { return };
         let cfg = FoloV2Config::new("n", 3).unwrap();
         let cpu = AuxBackboneHead::from_seed(&cfg, false, 19).unwrap();
         let mut gpu = AuxBackboneHead::from_seed(&cfg, false, 19).unwrap();
@@ -331,42 +324,39 @@ mod tests {
         gpu.train();
 
         let mut rng = Rng::seed(23);
-        let cpu_in = [
-            Tensor::randn([2, cpu.in_channels[0], 8, 8], 0.0, 0.5, &mut rng).requires_grad_(),
-            Tensor::randn([2, cpu.in_channels[1], 4, 4], 0.0, 0.5, &mut rng).requires_grad_(),
-            Tensor::randn([2, cpu.in_channels[2], 2, 2], 0.0, 0.5, &mut rng).requires_grad_(),
-        ];
-        let gpu_in = [
-            cpu_in[0].detach().to_device(dev).unwrap().requires_grad_(),
-            cpu_in[1].detach().to_device(dev).unwrap().requires_grad_(),
-            cpu_in[2].detach().to_device(dev).unwrap().requires_grad_(),
-        ];
-        let (cb, cc) = cpu.forward([&cpu_in[0], &cpu_in[1], &cpu_in[2]]).unwrap();
-        let (gb, gc) = gpu.forward([&gpu_in[0], &gpu_in[1], &gpu_in[2]]).unwrap();
+        let cpu_in: [Tensor; 3] = std::array::from_fn(|i| {
+            let s = 8 >> i;
+            Tensor::randn([2, cpu.in_channels[i], s, s], 0.0, 0.5, &mut rng).requires_grad_()
+        });
+        let gpu_in = cpu_in.each_ref().map(|t| t.detach().to_device(dev).unwrap().requires_grad_());
+        let (cb, cc) = cpu.forward(cpu_in.each_ref()).unwrap();
+        let (gb, gc) = gpu.forward(gpu_in.each_ref()).unwrap();
         crate::test_util::assert_tensors_close(&cb, &gb, 2e-4, "aux_box_raw");
         crate::test_util::assert_tensors_close(&cc, &gc, 2e-4, "aux_cls_raw");
 
-        let anchors = crate::decode::make_anchors(64, 64, &[8, 16, 32], 0.5);
-        let targets = tiny_targets();
+        let (anchors, targets) = (crate::decode::make_anchors(64, 64, &[8, 16, 32], 0.5), tiny_targets());
         let l_cpu = detection_loss(&cb, &cc, &anchors, &targets, &LossConfig::default()).unwrap();
         let l_gpu = detection_loss(&gb, &gc, &anchors, &targets, &LossConfig::default()).unwrap();
         assert!((l_cpu.total_value - l_gpu.total_value).abs() < 2e-3);
 
         let (g_cpu, g_gpu) = (l_cpu.total.backward().unwrap(), l_gpu.total.backward().unwrap());
-        for i in 0..3 {
-            crate::test_util::assert_tensors_close(
-                g_cpu.get(&cpu_in[i]).unwrap(),
-                g_gpu.get(&gpu_in[i]).unwrap(),
-                5e-3,
-                &format!("input_grad[{i}]"),
+        let pairs = cpu_in
+            .iter()
+            .zip(&gpu_in)
+            .enumerate()
+            .map(|(i, (c, g))| (format!("input_grad[{i}]"), c.clone(), g.clone()))
+            .chain(
+                cpu.named_parameters()
+                    .into_iter()
+                    .zip(gpu.named_parameters())
+                    .map(|((n, c), (_, g))| (format!("param_grad[{n}]"), c, g)),
             );
-        }
-        for ((name, cp), (_, gp)) in cpu.named_parameters().into_iter().zip(gpu.named_parameters()) {
+        for (tag, cp, gp) in pairs {
             crate::test_util::assert_tensors_close(
                 g_cpu.get(&cp).unwrap(),
                 g_gpu.get(&gp).unwrap(),
                 5e-3,
-                &format!("param_grad[{name}]"),
+                &tag,
             );
         }
     }

@@ -370,20 +370,10 @@ impl BirkhoffNeckMix {
         }
         // Materialise contiguous buffers outside Rayon so no storage read guard is held across a strided copy.
         let contig = [feats[0].contiguous()?, feats[1].contiguous()?, feats[2].contiguous()?];
-        // Compute spatial means per level in parallel across the 3 distinct tensors (serial inside
-        // each `with_f32_slice` so no storage `RwLockReadGuard` is ever held across Rayon work).
         let means: Vec<Vec<f32>> = (0..3)
             .into_par_iter()
             .map(|l| -> Result<Vec<f32>> {
-                let c = self.channels[l];
-                let hw = hws[l];
-                let inv_hw = 1.0 / hw as f32;
-                let mut m = vec![0.0f32; b * c];
-                contig[l].with_f32_slice(|fs| {
-                    for (idx, dst) in m.iter_mut().enumerate() {
-                        *dst = sum_f32_slice(&fs[idx * hw..(idx + 1) * hw]) * inv_hw;
-                    }
-                })?;
+                let mut m = f32_spatial_means(&contig[l], b, self.channels[l], hws[l])?;
                 if let Some(gp) = &g_pad[l] {
                     for (mv, &gv) in m.iter_mut().zip(gp) {
                         *mv *= gv;
@@ -403,21 +393,11 @@ impl BirkhoffNeckMix {
                 }
             }
         }
-        // Single fused scaling pass per level (parallel across the 3 distinct tensors, serial inside
-        // each `with_f32_slice`).
         let outs: Vec<Tensor> = (0..3)
             .into_par_iter()
             .map(|l| -> Result<Tensor> {
                 let (_, c, h, w) = contig[l].dims4()?;
-                let hw = h * w;
-                let g = &gates[l];
-                let mut out = folo_core::cpu::take_buffer(b * c * hw);
-                contig[l].with_f32_slice(|fs| {
-                    for (idx, dst) in out.chunks_exact_mut(hw).enumerate() {
-                        scale_f32_plane(&fs[idx * hw..(idx + 1) * hw], g[idx], dst);
-                    }
-                })?;
-                Ok(Tensor::from_vec(out, [b, c, h, w])?)
+                scale_f32_tensor(&contig[l], [b, c, h, w], &gates[l])
             })
             .collect::<Result<_>>()?;
         Ok(Some(outs.try_into().expect("3 mixed feature maps")))
@@ -489,6 +469,28 @@ pub(crate) fn scale_feature_with_f32_gate(feat: &Tensor, gate_bc: &Tensor) -> Re
     } else {
         Ok(feat.to_dtype(DType::F32)?.mul(&gate)?.to_dtype(dt)?)
     }
+}
+
+pub(crate) fn f32_spatial_means(feat: &Tensor, b: usize, c: usize, hw: usize) -> Result<Vec<f32>> {
+    let inv_hw = 1.0 / hw as f32;
+    let mut m = vec![0.0f32; b * c];
+    feat.with_f32_slice(|fs| {
+        for (idx, dst) in m.iter_mut().enumerate() {
+            *dst = sum_f32_slice(&fs[idx * hw..(idx + 1) * hw]) * inv_hw;
+        }
+    })?;
+    Ok(m)
+}
+
+pub(crate) fn scale_f32_tensor(feat: &Tensor, [b, c, h, w]: [usize; 4], gates: &[f32]) -> Result<Tensor> {
+    let hw = h * w;
+    let mut out = folo_core::cpu::take_buffer(b * c * hw);
+    feat.with_f32_slice(|fs| {
+        for (idx, dst) in out.chunks_exact_mut(hw).enumerate() {
+            scale_f32_plane(&fs[idx * hw..(idx + 1) * hw], gates[idx], dst);
+        }
+    })?;
+    Ok(Tensor::from_vec(out, [b, c, h, w])?)
 }
 
 #[inline]

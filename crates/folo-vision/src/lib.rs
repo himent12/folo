@@ -107,3 +107,8 @@ pub use tta::{PredictOptions, TtaConfig};
 pub(crate) fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web_time::Instant;

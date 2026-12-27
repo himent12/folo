@@ -75,10 +75,10 @@ fn apply_readout_correction(p: f32, z: f32, correction: f32, fallback_nonfinite:
     if fallback_nonfinite && !out.is_finite() { p } else { out }
 }
 
-/// Evaluate a [`RankTable`] on an `F`-feature input vector (supports both `25`-feature and `27`-feature IoU tables).
-pub(super) fn readout_with_table<const F: usize>(features: &[f32; F], table: &RankTable<F>) -> f32 {
-    let mut hidden = table.bias;
-    let mut correction = table.shift;
+/// Evaluate the 12-unit SiLU + linear-skip MLP correction for an `F`-feature vector.
+#[inline]
+fn eval_correction<const F: usize>(features: &[f32; F], table: &RankTable<F>, guard_denom: bool) -> f32 {
+    let (mut hidden, mut correction) = (table.bias, table.shift);
     for j in 0..F {
         let value = ((features[j] - table.center[j]) * table.gain[j]).clamp(-3., 3.);
         correction += value * table.linear[j];
@@ -90,11 +90,16 @@ pub(super) fn readout_with_table<const F: usize>(features: &[f32; F], table: &Ra
         // Guard `(-u).exp()` overflow (`u < -88.72` in f32 where `silu(u) == 0`) so extreme
         // `w * u` cannot form `inf / inf = NaN`.
         let denom = 1. + (-u).exp();
-        if denom.is_finite() {
+        if !guard_denom || denom.is_finite() {
             correction += w * u / denom;
         }
     }
-    apply_readout_correction(features[1], features[2], correction, true)
+    correction
+}
+
+/// Evaluate a [`RankTable`] on an `F`-feature input vector (supports both `25`-feature and `27`-feature IoU tables).
+pub(super) fn readout_with_table<const F: usize>(features: &[f32; F], table: &RankTable<F>) -> f32 {
+    apply_readout_correction(features[1], features[2], eval_correction(features, table, true), true)
 }
 
 /// Precomputed per-kept-box exclusive cluster statistics gathered in the same pass as the DFL prior.
@@ -108,6 +113,25 @@ pub(super) struct ClusterStats {
     pub octave: f32,
     pub scatter: f32,
     pub valid: bool,
+}
+
+impl ClusterStats {
+    #[inline]
+    pub(super) fn push(&mut self, r: f32, st: f32, st_k: f32, uncertainty: f32, box_overlap: f32) {
+        if !(st > 0. && st.is_finite() && uncertainty >= 0. && uncertainty.is_finite()) {
+            self.valid = false;
+            return;
+        }
+        self.mass += r;
+        self.power += r * r.sqrt();
+        self.square += r * r;
+        self.entropy += r * uncertainty;
+        if st != st_k {
+            self.other += r;
+            self.octave += r * (st / st_k).log2();
+        }
+        self.scatter += r * (1. - box_overlap);
+    }
 }
 
 /// Structure-of-arrays frozen sender table (`<= 24` highest-scoring usable detections).
@@ -414,22 +438,13 @@ impl RankInput<'_> {
         let mut cs = ClusterStats { valid: true, ..ClusterStats::default() };
         let area = b.area();
         super::for_exclusive_members(i, k, self.boxes, self.scores, self.members, |j, score| {
-            let r = score as f32 / s;
-            let st = (self.stride)(j);
-            let uncertainty = (self.entropy)(j);
-            if !(st > 0. && st.is_finite() && uncertainty >= 0. && uncertainty.is_finite()) {
-                cs.valid = false;
-                return;
-            }
-            cs.mass += r;
-            cs.power += r * r.sqrt();
-            cs.square += r * r;
-            cs.entropy += r * uncertainty;
-            if st != stride {
-                cs.other += r;
-                cs.octave += r * (st / stride).log2();
-            }
-            cs.scatter += r * (1. - overlap(b, area, &self.boxes[j]));
+            cs.push(
+                score as f32 / s,
+                (self.stride)(j),
+                stride,
+                (self.entropy)(j),
+                overlap(b, area, &self.boxes[j]),
+            );
         });
         build_features(
             i,
@@ -515,23 +530,18 @@ mod simd {
     }
 }
 
+const FROZEN_TABLE: RankTable<FEATURES> = RankTable {
+    center: weights::CENTER,
+    gain: weights::GAIN,
+    bias: weights::BIAS,
+    output: weights::OUTPUT,
+    linear: weights::LINEAR,
+    shift: weights::SHIFT,
+    input: weights::INPUT,
+};
+
 fn readout_correction_scalar(features: &[f32; FEATURES]) -> f32 {
-    use weights::{BIAS, CENTER, GAIN, INPUT, LINEAR, OUTPUT, SHIFT};
-    let mut hidden = BIAS;
-    // For twenty low-curvature units, SiLU(t) ≈ t/2. Their linear
-    // contributions have already been combined into a single skip.
-    let mut correction = SHIFT;
-    for j in 0..FEATURES {
-        let value = ((features[j] - CENTER[j]) * GAIN[j]).clamp(-3., 3.);
-        correction += value * LINEAR[j];
-        for (u, w) in hidden.iter_mut().zip(INPUT[j]) {
-            *u += value * w;
-        }
-    }
-    for (u, w) in hidden.into_iter().zip(OUTPUT) {
-        correction += w * u / (1. + (-u).exp());
-    }
-    correction
+    eval_correction(features, &FROZEN_TABLE, false)
 }
 
 // Training predicts three overlap targets. Their weighted logits share one

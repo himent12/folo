@@ -257,17 +257,16 @@ impl<'a> Int8<'a> {
         let qc: &QConv = uncached.as_deref().unwrap_or_else(|| pool.conv_at(step));
         let (oh, ow) = qc.out_hw(h, w);
         let res = res.map(|r| (r.view(&pool), r.m.grids()));
+        let mut v_arr = [parts[0].view(&pool); 8];
+        let mut z_arr: [&[u8]; 8] = [&[]; 8];
         if parts.len() <= 8 {
-            let mut v_arr = [parts[0].view(&pool); 8];
-            let mut z_arr: [&[u8]; 8] = [&[]; 8];
             for (i, a) in parts.iter().enumerate() {
-                v_arr[i] = a.view(&pool);
-                z_arr[i] = a.m.zeros();
+                (v_arr[i], z_arr[i]) = (a.view(&pool), a.m.zeros());
             }
             q8::conv_per_channel(&v_arr[..parts.len()], &z_arr[..parts.len()], n, h, w, qc, res, out);
         } else {
-            let views: Vec<C4<'_>> = parts.iter().map(|a| a.view(&pool)).collect();
-            let zeros: Vec<&[u8]> = parts.iter().map(|a| a.m.zeros()).collect();
+            let (views, zeros): (Vec<C4<'_>>, Vec<&[u8]>) =
+                parts.iter().map(|a| (a.view(&pool), a.m.zeros())).unzip();
             q8::conv_per_channel(&views, &zeros, n, h, w, qc, res, out);
         }
         Ok([n, qc.out_channels(), oh, ow])
@@ -474,36 +473,28 @@ impl<'a> Exec for Int8<'a> {
                     Some(qs)
                 }
             };
-            let mut out = self.pool.borrow_mut().take_buf(n, o, oh * ow);
-            let mut tmp_rgb0 = None;
-            let rgb0_slice: &[u32] = if let Some((rgb0, _)) = self.rgb0_input {
-                rgb0
-            } else {
-                let mut buf = self.pool.borrow_mut().take_buf(n, 4, h * w);
-                if let Err(e) = x.with_f32_slice(|v| q8::pack_f32_to_rgb0_u8(v, n, h, w, &mut buf)) {
-                    let mut p = self.pool.borrow_mut();
-                    p.return_buf(buf);
-                    p.return_buf(out);
-                    return Err(e.into());
+            return self.run_pooled_u8(n, o, oh * ow, bg, |data, grids| {
+                let mut tmp_rgb0 = None;
+                let rgb0_slice: &[u32] = if let Some((rgb0, _)) = self.rgb0_input {
+                    rgb0
+                } else {
+                    let mut buf = self.pool.borrow_mut().take_buf(n, 4, h * w);
+                    if let Err(e) = x.with_f32_slice(|v| q8::pack_f32_to_rgb0_u8(v, n, h, w, &mut buf)) {
+                        self.pool.borrow_mut().return_buf(buf);
+                        return Err(e.into());
+                    }
+                    tmp_rgb0.insert(buf)
+                };
+                {
+                    let pool = self.pool.borrow();
+                    let qs: &QStem = uncached_stem.as_deref().unwrap_or_else(|| pool.stem());
+                    q8::stem_u8(rgb0_slice, n, h, w, qs, QOut::U8PerChannel { data, grids });
                 }
-                tmp_rgb0.insert(buf)
-            };
-            {
-                let pool = self.pool.borrow();
-                let qs: &QStem = uncached_stem.as_deref().unwrap_or_else(|| pool.stem());
-                q8::stem_u8(
-                    rgb0_slice,
-                    n,
-                    h,
-                    w,
-                    qs,
-                    QOut::U8PerChannel { data: &mut out, grids: &bg.as_ref().grids },
-                );
-            }
-            if let Some(buf) = tmp_rgb0 {
-                self.pool.borrow_mut().return_buf(buf);
-            }
-            return Ok(QAct::new(&self.pool, out, [n, o, oh, ow], bg));
+                if let Some(buf) = tmp_rgb0 {
+                    self.pool.borrow_mut().return_buf(buf);
+                }
+                Ok([n, o, oh, ow])
+            });
         }
         self.f32_stem_fallback(x, bg, |inp| conv.forward(inp))
     }

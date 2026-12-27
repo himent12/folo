@@ -89,22 +89,10 @@ fn main() {
     let x = Tensor::rand_uniform([1, 3, 640, 640], 0.0, 1.0, &mut Rng::seed(0));
     {
         let _g = no_grad();
-        for _ in 0..5 {
-            black_box(fwd.forward(&x).expect("forward"));
-        }
-        let mut t: Vec<f64> = (0..iters)
-            .map(|_| {
-                let s = Instant::now();
-                black_box(fwd.forward(&x).expect("forward"));
-                ms(s.elapsed())
-            })
-            .collect();
-        let med = median(&mut t);
+        let st = time_ms(5, iters, || fwd.forward(&x).expect("forward"));
         println!(
-            "{:<38} median {med:>7.2} ms   p10 {:>7.2}   min {:>7.2}",
-            "forward 640 b1 (fused)",
-            t[t.len() / 10],
-            t[0]
+            "{:<38} median {:>7.2} ms   p90 {:>7.2}   min {:>7.2}",
+            "forward 640 b1 (fused)", st.median, st.p90, st.min
         );
         if layers {
             layer_times(&fwd, &x, 0, iters, true);

@@ -355,14 +355,12 @@ pub fn assign_batch_device(
 ) -> Result<BatchAssignment> {
     let (b, nc, n_a) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
     check_targets(targets, b, nc)?;
-    let tables = gpu_targets(targets, cfg.pseudo_weight_gamma, cfg.pseudo_ignore_below);
-    let asg = folo_gpu::detect::assign(
-        box_raw,
-        cls_raw,
-        &anchor_table(anchors),
-        &image_gts(&tables),
-        cfg.reg_max,
-        &gpu_tal(cfg),
+    let asg = with_device_targets(
+        anchors,
+        targets,
+        cfg.pseudo_weight_gamma,
+        cfg.pseudo_ignore_below,
+        |anc, gts| folo_gpu::detect::assign(box_raw, cls_raw, anc, gts, cfg.reg_max, &gpu_tal(cfg)),
     )?;
     if !(box_raw.to_vec::<f32>()?.iter().all(|x| x.is_finite())
         && cls_raw.to_vec::<f32>()?.iter().all(|x| x.is_finite()))

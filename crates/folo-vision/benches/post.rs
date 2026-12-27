@@ -174,17 +174,10 @@ fn dense_cpu() {
         "dense CPU post, {weights}, {n} images, {rounds} rounds, {} threads",
         rayon::current_num_threads()
     );
-    let rank =
-        NmsConfig { iou: 0.78, fusion: BoxFusion::Sebf, score: ScoreRule::DflRank, ..NmsConfig::val() };
-    for (name, cfg) in [
-        ("val", NmsConfig::val()),
-        ("val + SEBF + DFL-Rank", rank.clone()),
-        ("multi-label 0.25 + SEBF + DFL-Rank", NmsConfig { conf: 0.25, ..rank }),
-    ] {
-        let run = || heads.iter().map(|h| h.detections(&cfg, 0.5).expect("detections")).collect::<Vec<_>>();
+    let report_dense = |name: &str, run: &dyn Fn() -> Vec<Vec<Detection>>| {
         let mut digest = DefaultHasher::new();
-        for image in run().iter().flatten() {
-            det_bits(image).hash(&mut digest);
+        for image in run() {
+            det_bits(&image).hash(&mut digest);
         }
         let t = time_ms(1, rounds, run);
         println!(
@@ -193,20 +186,22 @@ fn dense_cpu() {
             t.p90 / n as f64,
             digest.finish()
         );
+    };
+    let rank =
+        NmsConfig { iou: 0.78, fusion: BoxFusion::Sebf, score: ScoreRule::DflRank, ..NmsConfig::val() };
+    for (name, cfg) in [
+        ("val", NmsConfig::val()),
+        ("val + SEBF + DFL-Rank", rank.clone()),
+        ("multi-label 0.25 + SEBF + DFL-Rank", NmsConfig { conf: 0.25, ..rank }),
+    ] {
+        report_dense(name, &|| {
+            heads.iter().flat_map(|h| h.detections(&cfg, 0.5).expect("detections")).collect()
+        });
     }
     if common::env_flag("FOLO_BENCH_E2E") {
-        let run = || images.iter().map(|img| pred.predict(img).expect("predict")).collect::<Vec<_>>();
-        let mut digest = DefaultHasher::new();
-        for p in run() {
-            det_bits(&p.detections).hash(&mut digest);
-        }
-        let t = time_ms(1, rounds, run);
-        println!(
-            "predict 0.001 + SEBF + DFL-Rank       median {:.3} ms/image  p90 {:.3}  bits {:016x}",
-            t.median / n as f64,
-            t.p90 / n as f64,
-            digest.finish()
-        );
+        report_dense("predict 0.001 + SEBF + DFL-Rank", &|| {
+            images.iter().map(|img| pred.predict(img).expect("predict").detections).collect()
+        });
     }
 }
 
@@ -223,50 +218,44 @@ fn bench_dfl_scores(
     iou: f32,
     stride: &dyn Fn(usize) -> f32,
 ) {
+    let one = |_: usize| 1.;
     bench(&format!("DFL-CGR-DIoU {label}"), iters, || {
         fusion::dfl_cgr_diou_scores(kept, boxes, selected, scores, classes, Some(owners), iou, None, None)
     });
-    bench(&format!("DFL-Rank {label}"), iters, || {
-        fusion::dfl_rank_scores(
-            kept,
-            boxes,
-            selected,
-            scores,
-            classes,
-            Some(owners),
-            iou,
-            Some(&|_| 1.),
-            Some(stride),
-        )
-    });
-    bench(&format!("DFL-Loop {label}"), iters, || {
-        fusion::dfl_loop_scores(
-            kept,
-            boxes,
-            selected,
-            scores,
-            classes,
-            Some(owners),
-            iou,
-            Some(&|_| 1.),
-            Some(stride),
-        )
-    });
+    for (name, f) in [
+        (
+            "DFL-Rank",
+            fusion::dfl_rank_scores
+                as fn(
+                    &[usize],
+                    &[Xyxy],
+                    &[Xyxy],
+                    &[f32],
+                    &[u32],
+                    Option<&[u32]>,
+                    f32,
+                    Option<&dyn Fn(usize) -> f32>,
+                    Option<&dyn Fn(usize) -> f32>,
+                ) -> Vec<f32>,
+        ),
+        ("DFL-Loop", fusion::dfl_loop_scores),
+    ] {
+        bench(&format!("{name} {label}"), iters, || {
+            f(kept, boxes, selected, scores, classes, Some(owners), iou, Some(&one), Some(stride))
+        });
+    }
 }
 
 fn dense_feedback() {
     // With NMS at 1.0 all 1,000 single-class boxes survive. Every pair
     // is eligible, even though each receiver keeps only eight neighbors.
-    let boxes: Vec<_> = (0..1000)
-        .map(|i| {
-            let x = i as f32 * 0.01;
-            Xyxy::new(x, 0., x + 100., 100.)
-        })
-        .collect();
+    let boxes: Vec<_> =
+        (0..1000).map(|i| Xyxy::new(i as f32 * 0.01, 0., i as f32 * 0.01 + 100., 100.)).collect();
     let scores: Vec<_> = (0..1000).map(|i| 0.95 - i as f32 * 0.0005).collect();
     let classes = vec![0; boxes.len()];
     let (kept, owners) = folo_vision::nms::nms_sorted_with_owner(&boxes, 1., 1000);
     assert_eq!(kept.len(), boxes.len());
+    let s8 = |_: usize| 8.;
     bench_dfl_scores(
         "1000 overlapping, 1000 kept, 1 class",
         21,
@@ -277,7 +266,7 @@ fn dense_feedback() {
         &classes,
         &owners,
         1.,
-        &|_| 8.,
+        &s8,
     );
 }
 

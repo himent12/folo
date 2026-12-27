@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::boxes::{Xyxy, iou_f64};
 use crate::metrics::{
-    NUM_IOU_THRESHOLDS, Truth, accumulate_ap, iou_thresholds, recall_points, sort_dets_by_class_score,
+    NUM_IOU_THRESHOLDS, Truth, accumulate_ap, iou_thresholds, recall_points, reset_vec,
+    sort_dets_by_class_score,
 };
 use crate::nms::Detection;
 
@@ -98,15 +99,13 @@ pub(crate) fn normalize_size_edges(edges: [f32; 3]) -> [f32; 3] {
 #[inline]
 pub(crate) fn size_bucket_index(b: &Xyxy, edges: [f32; 3]) -> usize {
     let side = if b.is_finite() { b.area().max(0.0).sqrt() } else { 0.0 };
-    if side < edges[0] {
-        0
-    } else if side < edges[1] {
-        1
-    } else if side < edges[2] {
-        2
-    } else {
-        3
-    }
+    edges.iter().position(|&e| side < e).unwrap_or(3)
+}
+
+#[inline]
+fn valid_box_center(b: &Xyxy) -> Option<(f64, f64)> {
+    (b.is_finite() && (b.x2 as f64 - b.x1 as f64) > 0.0 && (b.y2 as f64 - b.y1 as f64) > 0.0)
+        .then_some((0.5 * (b.x1 as f64 + b.x2 as f64), 0.5 * (b.y1 as f64 + b.y2 as f64)))
 }
 
 /// Exact `f64` Normalized Wasserstein Distance similarity in `[0, 1]` between two `xyxy` boxes modeled
@@ -179,18 +178,11 @@ impl TinyEvalConfig {
 
     #[inline]
     fn normalized(&self) -> Self {
+        let pick = |v: f32, ok: bool, def: f32| if v.is_finite() && ok { v } else { def };
         Self {
             conf_thresh: if self.conf_thresh.is_finite() { self.conf_thresh.clamp(0.0, 1.0) } else { 0.25 },
-            center_radius_px: if self.center_radius_px.is_finite() && self.center_radius_px >= 0.0 {
-                self.center_radius_px
-            } else {
-                8.0
-            },
-            nwd_scale_c: if self.nwd_scale_c.is_finite() && self.nwd_scale_c > 0.0 {
-                self.nwd_scale_c
-            } else {
-                12.8
-            },
+            center_radius_px: pick(self.center_radius_px, self.center_radius_px >= 0.0, 8.0),
+            nwd_scale_c: pick(self.nwd_scale_c, self.nwd_scale_c > 0.0, 12.8),
             max_dets_per_class: self.max_dets_per_class,
             size_edges_px: normalize_size_edges(self.size_edges_px),
         }
@@ -325,34 +317,27 @@ struct BucketAcc {
 }
 
 impl BucketAcc {
-    fn merge(&mut self, other: &Self) {
-        self.truths += other.truths;
-        self.iou50_hits += other.iou50_hits;
-        self.nwd50_hits += other.nwd50_hits;
-        self.center_hits += other.center_hits;
-        self.center_err_sum += other.center_err_sum;
+    fn merge(&mut self, o: &Self) {
+        self.truths += o.truths;
+        self.iou50_hits += o.iou50_hits;
+        self.nwd50_hits += o.nwd50_hits;
+        self.center_hits += o.center_hits;
+        self.center_err_sum += o.center_err_sum;
     }
 
     fn finish(&self, idx: usize, edges: [f32; 3]) -> SizeBucketReport {
-        let min_px = if idx == 0 { 0.0 } else { edges[idx - 1] };
-        let max_px = (idx < 3).then(|| edges[idx]);
-        let rec = |hits: u64| if self.truths > 0 { (hits as f64 / self.truths as f64) as f32 } else { 0.0 };
         SizeBucketReport {
             name: SIZE_BUCKET_NAMES[idx].to_string(),
-            min_px,
-            max_px,
+            min_px: if idx == 0 { 0.0 } else { edges[idx - 1] },
+            max_px: (idx < 3).then(|| edges[idx]),
             truths: self.truths,
             iou50_hits: self.iou50_hits,
             nwd50_hits: self.nwd50_hits,
             center_hits: self.center_hits,
-            iou50_recall: rec(self.iou50_hits),
-            nwd50_recall: rec(self.nwd50_hits),
-            center_recall: rec(self.center_hits),
-            mean_center_error_px: if self.center_hits > 0 {
-                (self.center_err_sum / self.center_hits as f64) as f32
-            } else {
-                0.0
-            },
+            iou50_recall: ratio(self.iou50_hits as f64, self.truths),
+            nwd50_recall: ratio(self.nwd50_hits as f64, self.truths),
+            center_recall: ratio(self.center_hits as f64, self.truths),
+            mean_center_error_px: ratio(self.center_err_sum, self.center_hits),
         }
     }
 }
@@ -444,35 +429,26 @@ impl TinyEvaluator {
     /// If any prediction or truth has `class as usize >= num_classes`.
     pub fn add_image(&mut self, preds: &[Detection], truths: &[Truth]) {
         let nc = self.num_classes;
-        for p in preds {
-            assert!(
-                (p.class as usize) < nc,
-                "TinyEvaluator: prediction class {} >= num_classes {nc}",
-                p.class
-            );
-        }
-        for t in truths {
-            assert!((t.class as usize) < nc, "TinyEvaluator: truth class {} >= num_classes {nc}", t.class);
-        }
+        assert!(
+            preds.iter().all(|p| (p.class as usize) < nc),
+            "TinyEvaluator: prediction class >= num_classes {nc}"
+        );
+        assert!(
+            truths.iter().all(|t| (t.class as usize) < nc),
+            "TinyEvaluator: truth class >= num_classes {nc}"
+        );
         self.num_images += 1;
 
         sort_dets_by_class_score(preds, &mut self.pred_order);
         self.gt_order.clear();
-        for (i, t) in truths.iter().enumerate() {
-            self.gt_order.push((t.class, i as u32));
-        }
+        self.gt_order.extend(truths.iter().enumerate().map(|(i, t)| (t.class, i as u32)));
         self.gt_order.sort_unstable();
 
         let (mut pi, mut gi) = (0usize, 0usize);
         while pi < self.pred_order.len() || gi < self.gt_order.len() {
             let p_cls = self.pred_order.get(pi).map(|&(k, _)| (k >> 32) as u32);
             let g_cls = self.gt_order.get(gi).map(|&(c, _)| c);
-            let cls = match (p_cls, g_cls) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => break,
-            };
+            let Some(cls) = p_cls.into_iter().chain(g_cls).min() else { break };
             let p_end = if p_cls == Some(cls) {
                 pi + self.pred_order[pi..].partition_point(|&(k, _)| (k >> 32) as u32 == cls)
             } else {
@@ -554,31 +530,16 @@ impl TinyEvaluator {
         reset_vec(&mut s.nwds, pairs, 0.0f64);
         reset_vec(&mut s.dists, pairs, f64::INFINITY);
         reset_vec(&mut s.gt_near_peak, ng, 0.0f32);
-        let mut max_iou = 0.0f64;
-        let mut max_nwd = 0.0f64;
+        let (mut max_iou, mut max_nwd) = (0.0f64, 0.0f64);
 
         for (d, &(_, pi)) in self.pred_order[p0..p1].iter().enumerate() {
             let p = &preds[pi as usize];
-            let p_valid = p.bbox.is_finite()
-                && (p.bbox.x2 as f64 - p.bbox.x1 as f64) > 0.0
-                && (p.bbox.y2 as f64 - p.bbox.y1 as f64) > 0.0;
-            let pcx = 0.5 * (p.bbox.x1 as f64 + p.bbox.x2 as f64);
-            let pcy = 0.5 * (p.bbox.y1 as f64 + p.bbox.y2 as f64);
+            let p_ctr = valid_box_center(&p.bbox);
             for (g, &(_, gi)) in self.gt_order[g0..g1].iter().enumerate() {
                 let gb = &truths[gi as usize].bbox;
-                let idx = d * ng + g;
-                let iv = iou_f64(&p.bbox, gb);
-                let nv = nwd_f64(&p.bbox, gb, nwd_c);
-                s.ious[idx] = iv;
-                s.nwds[idx] = nv;
-                max_iou = max_iou.max(iv);
-                max_nwd = max_nwd.max(nv);
-                let g_valid = gb.is_finite()
-                    && (gb.x2 as f64 - gb.x1 as f64) > 0.0
-                    && (gb.y2 as f64 - gb.y1 as f64) > 0.0;
-                if p_valid && g_valid {
-                    let gcx = 0.5 * (gb.x1 as f64 + gb.x2 as f64);
-                    let gcy = 0.5 * (gb.y1 as f64 + gb.y2 as f64);
+                let (idx, iv, nv) = (d * ng + g, iou_f64(&p.bbox, gb), nwd_f64(&p.bbox, gb, nwd_c));
+                (s.ious[idx], s.nwds[idx], max_iou, max_nwd) = (iv, nv, max_iou.max(iv), max_nwd.max(nv));
+                if let (Some((pcx, pcy)), Some((gcx, gcy))) = (p_ctr, valid_box_center(gb)) {
                     let dist = (pcx - gcx).hypot(pcy - gcy);
                     if dist.is_finite() {
                         s.dists[idx] = dist;
@@ -591,20 +552,17 @@ impl TinyEvaluator {
         }
         acc.gt_near_peak_scores.extend_from_slice(&s.gt_near_peak);
 
-        // 1. IoU@0.50 matching (capped to `np_ap` predictions, matching Evaluator bit-for-bit).
+        // 1 & 2. IoU@0.50 and NWD@0.50:0.05:0.95 matching (capped to `np_ap` predictions).
         reset_vec(&mut s.iou50_tp, np_ap, false);
+        reset_vec(&mut s.nwd_bits, np_ap, 0u16);
         let iou50_thr = thresholds[0].min(1.0 - 1e-10);
         if np_ap > 0 && max_iou >= iou50_thr {
             reset_vec(&mut s.matched, ng, false);
             for d in 0..np_ap {
-                if greedy_match_ge(&s.ious[d * ng..(d + 1) * ng], &mut s.matched, iou50_thr).is_some() {
-                    s.iou50_tp[d] = true;
-                }
+                s.iou50_tp[d] =
+                    greedy_match_ge(&s.ious[d * ng..(d + 1) * ng], &mut s.matched, iou50_thr).is_some();
             }
         }
-
-        // 2. NWD@0.50:0.05:0.95 matching (capped to `np_ap` predictions).
-        reset_vec(&mut s.nwd_bits, np_ap, 0u16);
         if np_ap > 0 && max_nwd >= iou50_thr {
             for (t, &thr) in thresholds.iter().enumerate() {
                 let thr_cap = thr.min(1.0 - 1e-10);
@@ -619,22 +577,19 @@ impl TinyEvaluator {
                 }
             }
         }
-
-        acc.records.reserve(np_ap);
-        for (d, &(_, pi)) in self.pred_order[p0..p_ap_end].iter().enumerate() {
-            acc.records.push(MatchRecord {
+        acc.records.extend(self.pred_order[p0..p_ap_end].iter().enumerate().map(|(d, &(_, pi))| {
+            MatchRecord {
                 score: preds[pi as usize].score,
                 iou50_tp: s.iou50_tp[d],
                 nwd_tp_bits: s.nwd_bits[d],
-            });
-        }
+            }
+        }));
 
         // 3. Unthresholded 1-to-1 center-distance recall across all surviving predictions.
         reset_vec(&mut s.matched, ng, false);
         for d in 0..np {
-            if greedy_match_le(&s.dists[d * ng..(d + 1) * ng], &mut s.matched, rad).is_some() {
-                acc.any_conf_center_hits += 1;
-            }
+            acc.any_conf_center_hits +=
+                u64::from(greedy_match_le(&s.dists[d * ng..(d + 1) * ng], &mut s.matched, rad).is_some());
         }
 
         // 4. Operating-point (`score >= conf_thresh`) 1-to-1 IoU@0.50, NWD@0.50, and center hits
@@ -644,7 +599,6 @@ impl TinyEvaluator {
         if n_conf == 0 {
             return;
         }
-
         for buf in [&mut s.iou_matched, &mut s.nwd_matched, &mut s.ctr_matched] {
             reset_vec(buf, ng, false);
         }
@@ -749,14 +703,6 @@ impl TinyEvaluator {
             };
 
             let (prec, rec, f1) = prf1(acc.center_hits, acc.center_fp, acc.truths);
-            let any_rec = if acc.truths > 0 {
-                (acc.any_conf_center_hits as f64 / acc.truths as f64) as f32
-            } else {
-                0.0
-            };
-            let mean_err =
-                if acc.center_hits > 0 { (acc.center_err_sum / acc.center_hits as f64) as f32 } else { 0.0 };
-
             per_class.push(TinyClassReport {
                 class: c as u32,
                 truths: acc.truths,
@@ -772,34 +718,31 @@ impl TinyEvaluator {
                 center_recall: rec,
                 center_precision: prec,
                 center_f1: f1,
-                mean_center_error_px: mean_err,
+                mean_center_error_px: ratio(acc.center_err_sum, acc.center_hits),
                 any_conf_center_hits: acc.any_conf_center_hits,
-                any_conf_center_recall: any_rec,
+                any_conf_center_recall: ratio(acc.any_conf_center_hits as f64, acc.truths),
                 peak_pred_score: acc.peak_pred_score,
                 gt_near_peak_score: DistSummary::from_values(&acc.gt_near_peak_scores),
                 size_buckets: (0..4).map(|b| acc.buckets[b].finish(b, edges)).collect(),
             });
         }
 
-        let mean_over = |s: f64| if n_gt_classes > 0 { (s / n_gt_classes as f64) as f32 } else { 0.0 };
         let (micro_p, micro_r, micro_f1) = prf1(total_hits, total_fp, num_truths);
-        let micro_err = if total_hits > 0 { (total_err_sum / total_hits as f64) as f32 } else { 0.0 };
-
         TinyEvalReport {
             config: self.cfg.clone(),
             num_images: self.num_images,
             num_truths,
             num_preds,
             num_preds_above_conf,
-            map50: mean_over(sum_ap50),
-            nwd_map50: mean_over(sum_nwd50),
-            nwd_map50_95: mean_over(sum_nwd50_95),
+            map50: ratio(sum_ap50, n_gt_classes as u64),
+            nwd_map50: ratio(sum_nwd50, n_gt_classes as u64),
+            nwd_map50_95: ratio(sum_nwd50_95, n_gt_classes as u64),
             center_hits: total_hits,
             center_fp: total_fp,
             center_recall: micro_r,
             center_precision: micro_p,
             center_f1: micro_f1,
-            mean_center_error_px: micro_err,
+            mean_center_error_px: ratio(total_err_sum, total_hits),
             per_class,
             size_buckets: (0..4).map(|b| global_buckets[b].finish(b, edges)).collect(),
         }
@@ -807,9 +750,8 @@ impl TinyEvaluator {
 }
 
 #[inline]
-fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, val: T) {
-    v.clear();
-    v.resize(n, val);
+fn ratio(num: f64, den: u64) -> f32 {
+    if den > 0 { (num / den as f64) as f32 } else { 0.0 }
 }
 
 #[inline]

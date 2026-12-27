@@ -95,28 +95,19 @@ fn bench_gpu_stal() {
             synchronize(dev).unwrap();
             ms(t0.elapsed())
         };
-        // Warmup 2 rounds.
+        let mut times = [Vec::with_capacity(rounds), Vec::with_capacity(rounds), Vec::with_capacity(rounds)];
+        let cases = [(false, &cfg_stal), (false, &cfg_std), (true, &cfg_stal)];
         for _ in 0..2 {
-            let _ = run_one(false, &cfg_stal);
-            let _ = run_one(false, &cfg_std);
-            let _ = run_one(true, &cfg_stal);
-        }
-        let (mut t_gpu_stal, mut t_gpu_std, mut t_host_stal) =
-            (Vec::with_capacity(rounds), Vec::with_capacity(rounds), Vec::with_capacity(rounds));
-        for r in 0..rounds {
-            if r % 2 == 0 {
-                t_gpu_stal.push(run_one(false, &cfg_stal));
-                t_host_stal.push(run_one(true, &cfg_stal));
-                t_gpu_std.push(run_one(false, &cfg_std));
-            } else {
-                t_host_stal.push(run_one(true, &cfg_stal));
-                t_gpu_std.push(run_one(false, &cfg_std));
-                t_gpu_stal.push(run_one(false, &cfg_stal));
+            for &(use_host, cfg) in &cases {
+                let _ = run_one(use_host, cfg);
             }
         }
-        let s_gs = stats_f64(&mut t_gpu_stal);
-        let s_g0 = stats_f64(&mut t_gpu_std);
-        let s_hs = stats_f64(&mut t_host_stal);
+        for r in 0..rounds {
+            for idx in if r % 2 == 0 { [0, 2, 1] } else { [2, 1, 0] } {
+                times[idx].push(run_one(cases[idx].0, cases[idx].1));
+            }
+        }
+        let [s_gs, s_g0, s_hs] = times.each_mut().map(|v| stats_f64(v));
         println!(
             "[{mode}] GPU stal=16.0: med {:.2} ms (min {:.2}) | GPU stal=0.0: med {:.2} ms (min {:.2}) | Host fallback stal=16.0: med {:.2} ms (min {:.2}) | speedup vs host: {:.2}x (overhead vs stal=0: {:+.2} ms)",
             s_gs.median,

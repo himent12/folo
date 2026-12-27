@@ -85,6 +85,12 @@ pub struct AutoBatchRequest {
     pub aux_head: bool,
 }
 
+macro_rules! auto_batch_builders {
+    ($($(#[$meta:meta])* pub fn $name:ident($arg:ident: $ty:ty) => $field:ident = $val:expr;)*) => {
+        $($(#[$meta])* pub fn $name(mut self, $arg: $ty) -> Self { self.$field = $val; self })*
+    };
+}
+
 impl AutoBatchRequest {
     /// Build a probe request from a validated [`TrainConfig`], class count, training split size, and optional
     /// distillation teacher info.
@@ -135,40 +141,19 @@ impl AutoBatchRequest {
         Ok(req)
     }
 
-    /// Attach the resolved student [`folo_nn::io::ModelConfig`].
-    pub fn with_model_config(mut self, model_config: folo_nn::io::ModelConfig) -> Self {
-        self.model_config = Some(model_config);
-        self
-    }
-
-    /// Attach the resolved distillation teacher [`folo_nn::io::ModelConfig`].
-    pub fn with_teacher_config(mut self, teacher_config: folo_nn::io::ModelConfig) -> Self {
-        self.teacher_config = Some(teacher_config);
-        self
-    }
-
-    /// Enable or disable CWD working-memory accounting (`distill.cwd_gain > 0`).
-    pub fn with_distill_cwd(mut self, enabled: bool) -> Self {
-        self.distill_cwd = enabled;
-        self
-    }
-
-    /// Attach precomputed VFM P5 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
-    pub fn with_distill_vfm_channels(mut self, channels: Option<usize>) -> Self {
-        self.distill_vfm_channels = channels;
-        self
-    }
-
-    /// Attach precomputed VFM P4 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
-    pub fn with_distill_vfm_p4_channels(mut self, channels: Option<usize>) -> Self {
-        self.distill_vfm_p4_channels = channels;
-        self
-    }
-
-    /// Enable or disable training-only auxiliary backbone supervision head accounting (`aux_head_gain > 0`).
-    pub fn with_aux_head(mut self, enabled: bool) -> Self {
-        self.aux_head = enabled;
-        self
+    auto_batch_builders! {
+        /// Attach the resolved student [`folo_nn::io::ModelConfig`].
+        pub fn with_model_config(model_config: folo_nn::io::ModelConfig) => model_config = Some(model_config);
+        /// Attach the resolved distillation teacher [`folo_nn::io::ModelConfig`].
+        pub fn with_teacher_config(teacher_config: folo_nn::io::ModelConfig) => teacher_config = Some(teacher_config);
+        /// Enable or disable CWD working-memory accounting (`distill.cwd_gain > 0`).
+        pub fn with_distill_cwd(enabled: bool) => distill_cwd = enabled;
+        /// Attach precomputed VFM P5 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
+        pub fn with_distill_vfm_channels(channels: Option<usize>) => distill_vfm_channels = channels;
+        /// Attach precomputed VFM P4 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
+        pub fn with_distill_vfm_p4_channels(channels: Option<usize>) => distill_vfm_p4_channels = channels;
+        /// Enable or disable training-only auxiliary backbone supervision head accounting (`aux_head_gain > 0`).
+        pub fn with_aux_head(enabled: bool) => aux_head = enabled;
     }
 
     /// Validate every request field before estimating memory or planning batch sizes.
@@ -578,13 +563,10 @@ fn buffer_limit_factor(budget: MemoryBudget, over_bytes: u64) -> BatchLimitFacto
 }
 
 pub(super) fn parse_arch(arch: &str) -> Result<(bool, &str)> {
-    let (is_v2, s) = if let Some(rest) = arch.strip_prefix("folo2-") {
-        (true, rest)
-    } else if let Some(rest) = arch.strip_prefix("folo-") {
-        (false, rest)
-    } else {
-        (false, arch)
-    };
+    let (is_v2, s) = arch
+        .strip_prefix("folo2-")
+        .map(|s| (true, s))
+        .unwrap_or_else(|| (false, arch.strip_prefix("folo-").unwrap_or(arch)));
     match s {
         "n" | "s" | "m" | "l" | "x" => Ok((is_v2, s)),
         _ => Err(Error::Config(format!("arch `{arch}` is not one of folo-n..x or folo2-n..x"))),

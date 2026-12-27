@@ -23,58 +23,60 @@ fn sample_scene() -> RankScene {
     (boxes, scores, classes, entropy, strides, cands)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn assert_sebf_rank_matches_ref(
-    kept: &[usize],
-    boxes: &[Xyxy],
-    scores: &[f32],
-    classes: &[u32],
+struct SebfCase<'a> {
+    kept: &'a [usize],
+    boxes: &'a [Xyxy],
+    scores: &'a [f32],
+    classes: &'a [u32],
     fusion_iou: f32,
-    owner: Option<&[u32]>,
-    prec: Option<&[[f32; 4]]>,
-    ent: Option<&[f32]>,
-    st: Option<&[f32]>,
+    owner: Option<&'a [u32]>,
+    prec: Option<&'a [[f32; 4]]>,
+    ent: Option<&'a [f32]>,
+    st: Option<&'a [f32]>,
     bit_exact_nan: bool,
-    tag: &str,
-) -> (Vec<Xyxy>, Vec<f32>) {
+}
+
+fn assert_sebf_rank_matches_ref(c: SebfCase<'_>, tag: &str) -> (Vec<Xyxy>, Vec<f32>) {
     use crate::fusion::{fuse_boxes_sebf, fuse_sebf_and_dfl_rank};
+    let (p_fn, e_fn, s_fn) =
+        (c.prec.map(|p| move |i| p[i]), c.ent.map(|e| move |i| e[i]), c.st.map(|s| move |i| s[i]));
     let (ff, sf) = fuse_sebf_and_dfl_rank(
-        kept,
-        boxes,
-        scores,
-        classes,
-        fusion_iou,
-        owner,
+        c.kept,
+        c.boxes,
+        c.scores,
+        c.classes,
+        c.fusion_iou,
+        c.owner,
         0.78,
-        prec.map(|p| move |i| p[i]),
-        ent.map(|e| move |i| e[i]),
-        st.map(|s| move |i| s[i]),
+        p_fn,
+        e_fn,
+        s_fn,
         None,
         None::<fn(usize) -> f32>,
     );
     let fr = fuse_boxes_sebf(
-        kept,
-        boxes,
-        scores,
-        classes,
+        c.kept,
+        c.boxes,
+        c.scores,
+        c.classes,
         false,
-        fusion_iou,
-        owner,
+        c.fusion_iou,
+        c.owner,
         0.78,
-        prec.map(|p| move |i| p[i]).as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]),
+        p_fn.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]),
     );
     let sr = dfl_rank_scores(
-        kept,
-        boxes,
+        c.kept,
+        c.boxes,
         &fr,
-        scores,
-        classes,
-        owner,
+        c.scores,
+        c.classes,
+        c.owner,
         0.78,
-        ent.map(|e| move |i| e[i]).as_ref().map(|f| f as &dyn Fn(usize) -> f32),
-        st.map(|s| move |i| s[i]).as_ref().map(|f| f as &dyn Fn(usize) -> f32),
+        e_fn.as_ref().map(|f| f as &dyn Fn(usize) -> f32),
+        s_fn.as_ref().map(|f| f as &dyn Fn(usize) -> f32),
     );
-    if bit_exact_nan {
+    if c.bit_exact_nan {
         assert_eq!(ff.len(), fr.len(), "{tag}");
         for (a, b) in ff.iter().zip(&fr) {
             assert_eq!(a.to_array().map(f32::to_bits), b.to_array().map(f32::to_bits), "{tag}");
@@ -276,15 +278,8 @@ fn readout_simd_and_fused_sebf_dfl_rank_match_reference_on_dense_80_class_scene(
     // 2. Dense stress test: 300 candidates across 80 classes (with overlapping clusters + cross-class rivals)
     // testing both default fusion_iou == ELC_IOU (0.75) and custom fusion_iou (0.80).
     let n = 300usize;
-    let (mut boxes, mut scores, mut classes, mut prec, mut entropy, mut strides, mut cands) = (
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-    );
+    let (mut boxes, mut scores, mut classes, mut prec, mut entropy, mut strides, mut cands) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for i in 0..n {
         let (group, cls) = (i / 3, ((i / 3) % 80) as u32);
         let (bx, by) = (((group * 37) % 520) as f32, ((group * 53) % 520) as f32);
@@ -307,35 +302,35 @@ fn readout_simd_and_fused_sebf_dfl_rank_match_reference_on_dense_80_class_scene(
             iou: 0.78,
             fusion: BoxFusion::Sebf,
             fusion_iou,
-            score: ScoreRule::None,
+            score: ScoreRule::DflRank,
             ..Default::default()
         };
-        let cfg_rank = NmsConfig { score: ScoreRule::DflRank, ..cfg_sebf.clone() };
         let dfl = DflInputs {
             precision: Some(&prec),
             entropy: Some(&entropy),
             strides: Some(&strides),
             ..Default::default()
         };
-        let ranked_nms = nms_candidates_with_inputs(&cands, dfl, &cfg_rank);
+        let ranked_nms = nms_candidates_with_inputs(&cands, dfl, &cfg_sebf);
         let kept = crate::nms::batched_nms(&boxes, &scores, &classes, 0.78, cfg_sebf.max_det, false);
         let owner =
             crate::fusion::resolve_owners("test", &kept, &boxes, &scores, &classes, false, None, 0.78, true);
         let (fused_ref, scores_fast) = assert_sebf_rank_matches_ref(
-            &kept,
-            &boxes,
-            &scores,
-            &classes,
-            fusion_iou,
-            Some(&owner),
-            Some(&prec),
-            Some(&entropy),
-            Some(&strides),
-            false,
+            SebfCase {
+                kept: &kept,
+                boxes: &boxes,
+                scores: &scores,
+                classes: &classes,
+                fusion_iou,
+                owner: Some(&owner),
+                prec: Some(&prec),
+                ent: Some(&entropy),
+                st: Some(&strides),
+                bit_exact_nan: false,
+            },
             &format!("fusion_iou={fusion_iou}"),
         );
-
-        // Compare against independent two-pass RankInput::refine reference too.
+        let (e_fn, s_fn) = (|i: usize| entropy[i], |i: usize| strides[i]);
         let mut loop_scores = dfl_loop_scores(
             &kept,
             &boxes,
@@ -344,8 +339,8 @@ fn readout_simd_and_fused_sebf_dfl_rank_match_reference_on_dense_80_class_scene(
             &classes,
             Some(&owner),
             0.78,
-            Some(&|i| entropy[i]),
-            Some(&|i| strides[i]),
+            Some(&e_fn),
+            Some(&s_fn),
         );
         let members = Members::new(&kept, &classes, false, &owner);
         RankInput {
@@ -355,12 +350,11 @@ fn readout_simd_and_fused_sebf_dfl_rank_match_reference_on_dense_80_class_scene(
             scores: &scores,
             classes: &classes,
             members: &members,
-            entropy: &|i| entropy[i],
-            stride: &|i| strides[i],
+            entropy: &e_fn,
+            stride: &s_fn,
         }
         .refine(&mut loop_scores);
-        assert_eq!(scores_fast, loop_scores, "single-pass must match two-pass RankInput");
-        assert!(!ranked_nms.is_empty());
+        assert!(scores_fast == loop_scores && !ranked_nms.is_empty());
     }
 }
 
@@ -480,66 +474,47 @@ fn fuse_sebf_and_dfl_rank_matches_reference_for_custom_owners_non_finite_and_mis
     let prec = [[2.0f32; 4], [1.5; 4], [3.0; 4], [1.0; 4], [2.5; 4]];
     let ent = [0.5f32, 0.9, 0.7, 1.1, 0.8];
     let st = [8.0f32, 16.0, 8.0, 8.0, 16.0];
-    assert_sebf_rank_matches_ref(
-        &kept,
-        &boxes,
-        &scores,
-        &classes,
-        0.75,
-        Some(&custom_owner),
-        Some(&prec),
-        Some(&ent),
-        Some(&st),
-        false,
-        "custom_owner",
-    );
+    let base_case = SebfCase {
+        kept: &kept,
+        boxes: &boxes,
+        scores: &scores,
+        classes: &classes,
+        fusion_iou: 0.75,
+        owner: None,
+        prec: Some(&prec),
+        ent: Some(&ent),
+        st: Some(&st),
+        bit_exact_nan: false,
+    };
+    assert_sebf_rank_matches_ref(SebfCase { owner: Some(&custom_owner), ..base_case }, "custom_owner");
 
     // 2. Non-finite boxes with `owner: None` (aligning `skip_non_finite = true` with `dfl_repulse_scores_with`).
     let nf_boxes =
         [rect(0.), Xyxy::new(f32::NAN, 0., 10., 10.), rect(1.0), Xyxy::new(0., f32::INFINITY, 10., 10.)];
     assert_sebf_rank_matches_ref(
-        &[0, 1, 3],
-        &nf_boxes,
-        &[0.88, 0.75, 0.65, 0.50],
-        &[0; 4],
-        0.75,
-        None,
-        None,
-        Some(&ent),
-        Some(&st),
-        true,
+        SebfCase {
+            kept: &[0, 1, 3],
+            boxes: &nf_boxes,
+            scores: &[0.88, 0.75, 0.65, 0.50],
+            classes: &[0; 4],
+            prec: None,
+            bit_exact_nan: true,
+            ..base_case
+        },
         "non_finite",
     );
 
     // 3. Missing metadata (`entropy: None` and/or `stride: None`) matches `dfl_rank_scores` (= `dfl_loop_scores`).
     for (has_ent, has_st) in [(false, false), (true, false), (false, true)] {
         assert_sebf_rank_matches_ref(
-            &kept,
-            &boxes,
-            &scores,
-            &classes,
-            0.75,
-            None,
-            Some(&prec),
-            has_ent.then_some(&ent[..]),
-            has_st.then_some(&st[..]),
-            false,
+            SebfCase { ent: has_ent.then_some(&ent[..]), st: has_st.then_some(&st[..]), ..base_case },
             &format!("has_ent={has_ent} has_st={has_st}"),
         );
     }
 }
 
 fn frozen_rank() -> RankTable<FEATURES> {
-    use super::weights::{BIAS, CENTER, GAIN, INPUT, LINEAR, OUTPUT, SHIFT};
-    RankTable {
-        center: CENTER,
-        gain: GAIN,
-        bias: BIAS,
-        output: OUTPUT,
-        linear: LINEAR,
-        shift: SHIFT,
-        input: INPUT,
-    }
+    FROZEN_TABLE
 }
 
 fn iou_rank(coefficients: [f32; 2]) -> RankTable<IOU_FEATURES> {
@@ -674,18 +649,19 @@ fn loaded_rank_table_json_validation_and_25_feature_parity() {
         }))
     };
     let extreme_neg = extreme(0.0, -100.0, [1e38; HIDDEN]);
-    let alternating = std::array::from_fn(|i| if i % 2 == 0 { 1e38 } else { -1e38 });
-    let extreme_cancel = extreme(0.0, 100.0, alternating);
+    let extreme_cancel = extreme(0.0, 100.0, std::array::from_fn(|i| if i % 2 == 0 { 1e38 } else { -1e38 }));
     for tbl in [&extreme_neg, &extreme_cancel] {
         let parsed = LoadedRankTable::from_json_str(&tbl.to_json_string().unwrap()).unwrap();
-        let cfg = rank_cfg(BoxFusion::Sebf).with_rank_table(Arc::new(parsed));
-        let dets = nms_candidates_with_inputs(&candidates, dfl, &cfg);
-        assert_eq!(dets.len(), 3);
-        assert!(dets.iter().all(|d| d.score.is_finite() && (0.0..=1.0).contains(&d.score)), "{dets:?}");
+        let dets = nms_candidates_with_inputs(
+            &candidates,
+            dfl,
+            &rank_cfg(BoxFusion::Sebf).with_rank_table(Arc::new(parsed)),
+        );
+        assert!(
+            dets.len() == 3 && dets.iter().all(|d| d.score.is_finite() && (0.0..=1.0).contains(&d.score))
+        );
     }
-
-    let neg_zero = extreme(-0.0, -100.0, [1e38; HIDDEN]);
-    assert_eq!(extreme_neg.fingerprint(), neg_zero.fingerprint());
+    assert_eq!(extreme_neg.fingerprint(), extreme(-0.0, -100.0, [1e38; HIDDEN]).fingerprint());
     assert_ne!(extreme_neg.fingerprint(), extreme_cancel.fingerprint());
     assert!(extreme_neg.fingerprint().starts_with("dfl-rank-25:"));
     assert_eq!(table27_arc.fingerprint(), "dfl-rank-27:2386c17d6618c13cc6a5091576a9179f");

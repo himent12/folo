@@ -267,10 +267,7 @@ mod tests {
         let b = [det(1., 16., 0.75, 1), det(1., 16., 0.5, 129)];
         let all = fuse([&a, &b, &a, &a], [64; 4], [64, 64]);
         assert_eq!(all.len(), 2);
-        assert_eq!(all[0].class, 1);
-        assert_eq!(all[0].bbox, a[0].bbox);
-        assert!((all[0].score - 0.75).abs() < 1e-6);
-        // Equal scales. A singleton has one fourth the support and one eighth the score.
+        assert!(all[0].class == 1 && all[0].bbox == a[0].bbox && (all[0].score - 0.75).abs() < 1e-6);
         assert_eq!(all[1].score, 0.0625);
         let lower = [det(1., 16., 0.25, 1)];
         let halves = fuse([&a, &lower, &[], &[]], [64; 4], [64, 64]);
@@ -292,11 +289,8 @@ mod tests {
         .map(|(b, score)| [Detection { bbox: Xyxy::from_array(b), class: 2, score }]);
         let found = fuse(views.each_ref().map(|a| a.as_slice()), [576, 640, 832, 1152], [640, 427]);
         assert_eq!(found.len(), 1);
-        // The initial left edge is 13.26162. After round one it is 13.09025.
         let reference = [13.048953, 17.55013, 109.0746, 113.176895];
-        for (x, y) in found[0].bbox.to_array().into_iter().zip(reference) {
-            assert!((x - y).abs() < 3e-5)
-        }
+        assert!(found[0].bbox.to_array().into_iter().zip(reference).all(|(x, y)| (x - y).abs() < 3e-5));
         assert!((found[0].score - 0.84071493).abs() < 1e-6);
     }
 
@@ -306,8 +300,7 @@ mod tests {
         let b = [det(12., 12., 0.8, 3), det(48., 12., 0.8, 3)];
         a.push(b[1]);
         let pairs = edges([&a, &b, &[], &[]]);
-        assert_eq!(pairs.len(), 1);
-        assert_eq!((pairs[0].a, pairs[0].b), (0, LIMIT as u16));
+        assert_eq!((pairs.len(), pairs[0].a, pairs[0].b), (1, 0, LIMIT as u16));
         let views = ViewSet::pyramid([64; 4]).unwrap();
         let mut nms = NmsConfig { conf: 0.12, max_det: 1, ..NmsConfig::default() };
         let run =
@@ -315,29 +308,30 @@ mod tests {
         assert_eq!(run(&nms).len(), 1);
         nms.conf = 0.3;
         assert!(run(&nms).is_empty());
-        nms.multi_label = true;
-        nms.conf_inclusive = false;
+        (nms.multi_label, nms.conf_inclusive) = (true, false);
         assert_eq!(run(&nms).len(), 1);
     }
 
     #[test]
     fn adaptive_gate_scales_with_the_source_and_keeps_ambiguous_scenes() {
         use crate::tta::paired::needs_detail;
-        let keep = |p, w, side| needs_detail([det(0., w, p, 0); 2].into_iter(), [side, side / 2]);
-        assert!(needs_detail(std::iter::empty(), [640, 320]));
-        // A box in letterbox padding can clip to a line. It cannot resolve
-        // an empty scene or add small-object evidence beside a large box.
         let mut padding = det(0., 32., 0.95, 0);
         padding.bbox.y2 = padding.bbox.y1;
-        assert!(needs_detail([padding].into_iter(), [640, 320]));
-        assert!(!needs_detail([det(0., 160., 0.7, 0), padding, padding].into_iter(), [640, 320]));
-        assert!(keep(0.24, 120., 640));
-        assert!(!keep(0.25, 120., 640));
-        assert!(keep(0.81, 16., 640));
-        assert!(!keep(0.81, 32., 640));
-        assert!(keep(0.81, 32., 1280));
         let dim = det(0., 1., 0.10, 1);
+        assert!(
+            needs_detail(std::iter::empty(), [640, 320]) && needs_detail([padding].into_iter(), [640, 320])
+        );
+        assert!(!needs_detail([det(0., 160., 0.7, 0), padding, padding].into_iter(), [640, 320]));
         assert!(!needs_detail([det(0., 160., 0.7, 0), dim, dim, dim, dim].into_iter(), [640, 320]));
+        for (p, w, side, want) in [
+            (0.24, 120., 640, true),
+            (0.25, 120., 640, false),
+            (0.81, 16., 640, true),
+            (0.81, 32., 640, false),
+            (0.81, 32., 1280, true),
+        ] {
+            assert_eq!(needs_detail([det(0., w, p, 0); 2].into_iter(), [side, side / 2]), want);
+        }
         assert!(ViewSet::adaptive_pyramid([32, 64, 96, 96]).is_err());
     }
 
@@ -345,42 +339,47 @@ mod tests {
     fn adaptive_pair_thresholds_and_slots_are_in_original_pixels() {
         let sizes = [576, 640, 832, 1152];
         let views = ViewSet::adaptive_pair(sizes).unwrap();
-        assert!(ViewSet::adaptive_pair([576, 832, 832, 1152]).is_err());
-        assert!(ViewSet::adaptive_pair([640, 576, 832, 1152]).is_err());
-        let choose =
-            |w, score, count| views.select(std::iter::repeat_n(det(0., w, score, 0), count), [640, 320]);
-        assert_eq!(choose(32., 0.25, 1), Some(1));
-        assert_eq!(choose(32., 0.25, 8), Some(2));
-        assert_eq!(choose(32., 0.25, 9), Some(3));
-        assert_eq!(choose(192., 0.249, 1), Some(3));
-        assert_eq!(choose(0., 1., 1), Some(3));
-        assert_eq!(choose(32., 0.9, 0), Some(3));
-        let a = [det(12., 112., 0.8, 0)];
-        let b = [det(10., 120., 0.75, 0)];
-        let nms = NmsConfig { conf: 0., ..NmsConfig::default() };
+        for bad in [[576, 832, 832, 1152], [640, 576, 832, 1152]] {
+            assert!(ViewSet::adaptive_pair(bad).is_err());
+        }
+        for (w, score, count, want) in [
+            (32., 0.25, 1, Some(1)),
+            (32., 0.25, 8, Some(2)),
+            (32., 0.25, 9, Some(3)),
+            (192., 0.249, 1, Some(3)),
+            (0., 1., 1, Some(3)),
+            (32., 0.9, 0, Some(3)),
+        ] {
+            assert_eq!(views.select(std::iter::repeat_n(det(0., w, score, 0), count), [640, 320]), want);
+        }
+        let (a, b, nms) = (
+            [det(12., 112., 0.8, 0)],
+            [det(10., 120., 0.75, 0)],
+            NmsConfig { conf: 0., ..Default::default() },
+        );
         for slot in 1..4 {
-            let mut active = [576, 0, 0, 0];
-            active[slot] = sizes[slot];
-            let mut obs: Observations<'_> = [&a, &[], &[], &[]];
-            obs[slot] = &b;
+            let (mut active, mut obs): (_, Observations<'_>) = ([576, 0, 0, 0], [&a, &[], &[], &[]]);
+            (active[slot], obs[slot]) = (sizes[slot], &b);
             let reference = refine_active(obs, sizes, [640, 320], active);
-            assert_eq!(reference.len(), 1);
-            assert_eq!(views.merge(&a, |k| (k == slot).then_some(b.as_slice()), [640, 320], &nms), reference);
+            assert!(
+                reference.len() == 1
+                    && views.merge(&a, |k| (k == slot).then_some(b.as_slice()), [640, 320], &nms)
+                        == reference
+            );
         }
     }
 
     #[test]
     fn adaptive_gate_distinguishes_an_omitted_scale_from_a_missed_object() {
-        let a = [det(12., 112., 0.8, 3)];
+        let (a, sides) = ([det(12., 112., 0.8, 3)], [640, 640, 640, 1280]);
         let obs = [a.as_slice(), &a, &a, &[]];
-        let kept = collect(obs, [640, 640, 640, 0], [640, 427], |_, _| {});
-        let missed = fuse(obs, [640, 640, 640, 1280], [640, 427]);
-        assert_eq!(kept.len(), 1);
-        assert!((kept[0].score - 0.8).abs() < 1e-6);
-        assert!(kept[0].score > missed[0].score + 0.1);
-        let sides = [640, 640, 640, 1280];
-        let adapt = ViewSet::adaptive_pyramid(sides).unwrap();
-        let nms = NmsConfig { conf: 0., ..NmsConfig::default() };
+        let (kept, missed) =
+            (collect(obs, [640, 640, 640, 0], [640, 427], |_, _| {}), fuse(obs, sides, [640, 427]));
+        assert!(
+            kept.len() == 1 && (kept[0].score - 0.8).abs() < 1e-6 && kept[0].score > missed[0].score + 0.1
+        );
+        let (adapt, nms) =
+            (ViewSet::adaptive_pyramid(sides).unwrap(), NmsConfig { conf: 0., ..Default::default() });
         let short = adapt.merge(&a, |k| (k != 3).then_some(a.as_slice()), [640, 427], &nms);
         let full = adapt.merge(&a, |k| Some(obs[k]), [640, 427], &nms);
         assert_eq!(full, refine_active(obs, sides, [640, 427], sides));

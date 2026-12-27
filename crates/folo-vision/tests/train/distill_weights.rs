@@ -20,19 +20,16 @@ fn weighted_multi_teacher_training_resume_and_validation() {
         TrainConfig { v2_iou_head: Some(true), distill: Some(d), ..micro_v2(epochs) }
     };
     let (h_eq, log_eq) = train(make_cfg(1, None));
-    assert!(!log_eq.iter().any(|l| l.contains("w=")));
-
-    let (h_a, log_a) = train(make_cfg(1, Some(vec![4.0, 1.0])));
-    let (h_a2, _) = train(make_cfg(1, Some(vec![0.8, 0.2])));
-    let (h_flip, _) = train(make_cfg(1, Some(vec![0.2, 0.8])));
-    assert_eq!(h_a, h_a2, "equivalent ratios [4.0, 1.0] and [0.8, 0.2] must match");
-    assert_ne!(h_a, h_eq, "weighted ensemble must differ from equal-weight ensemble");
-    assert_ne!(h_a, h_flip, "asymmetric teacher weights must respect teacher order");
+    let ((h_a, log_a), (h_a2, _), (h_flip, _)) = (
+        train(make_cfg(1, Some(vec![4.0, 1.0]))),
+        train(make_cfg(1, Some(vec![0.8, 0.2]))),
+        train(make_cfg(1, Some(vec![0.2, 0.8]))),
+    );
+    assert!(!log_eq.iter().any(|l| l.contains("w=")) && h_a == h_a2 && h_a != h_eq && h_a != h_flip);
     assert!(
         log_a
             .iter()
-            .any(|l| l.contains("2-teacher ensemble") && l.contains("w=0.800") && l.contains("w=0.200")),
-        "logs: {log_a:?}"
+            .any(|l| l.contains("2-teacher ensemble") && l.contains("w=0.800") && l.contains("w=0.200"))
     );
 
     // 2. Bit-exact 2-epoch resume preserves `distill.teacher_weights` in checkpoint `folo.train`.
@@ -64,24 +61,18 @@ fn weighted_multi_teacher_training_resume_and_validation() {
         &ckpt,
         data(),
         TrainOptions::default(),
-        ResumeOverrides { distill: Some(bad_ov.clone()), ..Default::default() },
+        ResumeOverrides { distill: Some(bad_ov), ..Default::default() },
     )
     .err()
-    .expect("resume with mismatched teacher_weights length must fail");
-    assert_eq!(bad_err.code(), "invalid_config");
-    assert!(bad_err.to_string().contains("expected 2"), "got: {bad_err}");
-
-    let bad_new = Trainer::new(make_cfg(1, Some(vec![1.0])), data(), TrainOptions::default())
-        .err()
-        .expect("new run with mismatched teacher_weights length must fail");
-    assert_eq!(bad_new.code(), "invalid_config");
-    assert!(bad_new.to_string().contains("expected 2"), "got: {bad_new}");
+    .unwrap();
+    let bad_new = Trainer::new(make_cfg(1, Some(vec![1.0])), data(), TrainOptions::default()).err().unwrap();
+    for err in [bad_err, bad_new] {
+        assert!(err.code() == "invalid_config" && err.to_string().contains("expected 2"), "got: {err}");
+    }
 
     let mut good_ov = DistillConfig::new(&spec);
-    good_ov.iou_gain = 0.5;
-    good_ov.teacher_weights = Some(vec![0.9, 0.1]);
+    (good_ov.iou_gain, good_ov.teacher_weights) = (0.5, Some(vec![0.9, 0.1]));
     let (mut resumed, log_ov) = resume_with(&ov_dir, data(), good_ov, None);
-    let summary = resumed.run().unwrap();
-    assert_eq!(summary.epochs_completed, 2);
+    assert_eq!(resumed.run().unwrap().epochs_completed, 2);
     assert!(log_messages(&log_ov).iter().any(|l| l.contains("w=0.900") && l.contains("w=0.100")));
 }

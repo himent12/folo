@@ -59,40 +59,21 @@ fn new_math_formulas_and_extreme_edge_cases_match_host() {
 
     let (anc2, mut rng) = (make_anchors(64, 64, &[8, 16], 0.5), Rng::seed(65));
     let box_opts = ParityOpts { check_asg: false, check_cls: false, ..MATH_OPTS };
-    assert!(
-        check_parity(
-            dev,
-            &anc2,
-            (
-                &Tensor::randn([1, 8, anc2.len()], 0., 1., &mut rng),
-                &Tensor::rand_uniform([1, 3, anc2.len()], -4., 1., &mut rng)
-            ),
-            &single_gt(10., 12., 38., 44.),
-            &LossConfig { reg_max: 2, dfl_ot_weight: 0.5, ..rpiou },
-            box_opts,
-            "rm2"
-        )
-        .got
-        .num_fg
-            > 0
-    );
-    assert!(
-        check_parity(
-            dev,
-            &anc2,
-            (
-                &Tensor::randn([1, 64, anc2.len()], 0., 1., &mut rng),
-                &Tensor::rand_uniform([1, 2, anc2.len()], -3., 1., &mut rng)
-            ),
-            &single_gt(10., 12., 46., 50.),
-            &LossConfig { rpiou_kappa: 3e38, ..rpiou },
-            box_opts,
-            "sat_rpiou"
-        )
-        .got
-        .num_fg
-            > 0
-    );
+    for (tag, bx_c, cls_c, cls_lo, gt, cfg) in [
+        (
+            "rm2",
+            8,
+            3,
+            -4.,
+            single_gt(10., 12., 38., 44.),
+            LossConfig { reg_max: 2, dfl_ot_weight: 0.5, ..rpiou },
+        ),
+        ("sat_rpiou", 64, 2, -3., single_gt(10., 12., 46., 50.), LossConfig { rpiou_kappa: 3e38, ..rpiou }),
+    ] {
+        let bx = Tensor::randn([1, bx_c, anc2.len()], 0., 1., &mut rng);
+        let cx = Tensor::rand_uniform([1, cls_c, anc2.len()], cls_lo, 1., &mut rng);
+        assert!(check_parity(dev, &anc2, (&bx, &cx), &gt, &cfg, box_opts, tag).got.num_fg > 0);
+    }
 
     let a64 = make_anchors(64, 64, &[8], 0.5);
     let (n64, z_cls, z1) = (a64.len(), Tensor::zeros([1, 1, a64.len()]), Tensor::zeros([1, 1, 1]));

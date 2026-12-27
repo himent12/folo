@@ -39,19 +39,20 @@ fn count_gt(asg: &folo_vision::Assignment, g: usize, positive_score: bool) -> us
 
 #[test]
 fn folo2_nano_fdr_mhc_param_budget_serde_and_step0_identity() {
-    // 1. Default config omits fdr_loops and mhc_neck on serde (100% legacy compatible)
     let base_cfg = v2_cfg("n", 80);
     let base_json = serde_json::to_string(&base_cfg).unwrap();
-    assert!(!base_json.contains("fdr_loops") && !base_json.contains("mhc_neck"));
-    let base_mc = base_cfg.to_model_config().unwrap();
-    let base_mc_json = serde_json::to_string(&base_mc).unwrap();
-    assert!(!base_mc_json.contains("fdr_loops") && !base_mc_json.contains("mhc_neck"));
+    let base_mc_json = serde_json::to_string(&base_cfg.to_model_config().unwrap()).unwrap();
+    assert!(
+        !base_json.contains("fdr_loops")
+            && !base_json.contains("mhc_neck")
+            && !base_mc_json.contains("fdr_loops")
+            && !base_mc_json.contains("mhc_neck")
+    );
 
     let mut base = v2_model(base_cfg.clone(), Some(7));
     base.fuse().unwrap();
     let base_fused = base.num_parameters();
 
-    // 2. Opt-in fdr_loops=1 + mhc_neck=true stays strictly under 2,380,000 and YOLO26n (2,408,932)
     let next_cfg = base_cfg.clone().with_fdr_loops(1).with_mhc_neck(true);
     let next_json = serde_json::to_string(&next_cfg).unwrap();
     assert!(next_json.contains("\"fdr_loops\":1") && next_json.contains("\"mhc_neck\":true"));
@@ -61,39 +62,33 @@ fn folo2_nano_fdr_mhc_param_budget_serde_and_step0_identity() {
     let mut fdr_only = v2_model(base_cfg.clone().with_fdr_loops(1), Some(7));
     fdr_only.fuse().unwrap();
     let fdr_delta = fdr_only.num_parameters() - base_fused;
-    assert!(fdr_delta < 18_000, "LoopedFdrHead added {fdr_delta} fused params (limit < 18,000)");
+    assert!(fdr_delta < 18_000, "LoopedFdrHead added {fdr_delta} fused params");
 
     let mut next = v2_model(next_cfg.clone(), Some(7));
     let sg = folo_nn::optim::StandardGroups::from_module(&next);
-    assert!(sg.bn.iter().any(|(n, _)| n.ends_with(".step_gamma")));
-    assert!(sg.bn.iter().any(|(n, _)| n.ends_with(".mix_logits")));
-    assert!(sg.depthwise.iter().any(|n| n == "head.fdr.dw_conv.weight"));
+    assert!(
+        sg.bn.iter().any(|(n, _)| n.ends_with(".step_gamma"))
+            && sg.bn.iter().any(|(n, _)| n.ends_with(".mix_logits"))
+            && sg.depthwise.iter().any(|n| n == "head.fdr.dw_conv.weight")
+    );
     next.fuse().unwrap();
     let next_fused = next.num_parameters();
     println!(
-        "folo2-n nc=80 fused params: base={base_fused}, +fdr(1)={} (+{fdr_delta}), +fdr(1)+mhc={next_fused} (+{}, margin under YOLO26n={})",
-        fdr_only.num_parameters(),
-        next_fused - base_fused,
-        YOLO26N_FUSED_PARAMS as isize - next_fused as isize
+        "folo2-n nc=80 fused params: base={base_fused}, +fdr(1)={} (+{fdr_delta}), +fdr(1)+mhc={next_fused}",
+        fdr_only.num_parameters()
     );
-    assert!(
-        next_fused < 2_380_000,
-        "folo2-n (fdr_loops=1, mhc_neck=true) fused params {next_fused} must be < 2,380,000"
-    );
-    assert!(
-        next_fused < YOLO26N_FUSED_PARAMS,
-        "folo2-n (fdr_loops=1, mhc_neck=true) fused params {next_fused} must be < {YOLO26N_FUSED_PARAMS}"
-    );
+    assert!(next_fused < 2_380_000.min(YOLO26N_FUSED_PARAMS), "{next_fused}");
 
-    // Also verify with iou_head=true and o2o head
-    let mut next_iou = v2_model(next_cfg.clone().with_iou_head(true), Some(7));
+    let mut next_iou = v2_model(next_cfg.with_iou_head(true), Some(7));
     next_iou.fuse().unwrap();
     assert!(next_iou.num_parameters() < YOLO26N_FUSED_PARAMS);
 
-    // 3. Zero-initialized step-0 identity: copying shared weights from baseline yields identical eval outputs
-    let x = rand_img_tensor(1, 64, 64, 19);
-    let base_eval = v2_model(v2_cfg("n", 4), Some(13));
-    let next_eval = v2_model(v2_cfg("n", 4).with_fdr_loops(1).with_mhc_neck(true), Some(13));
+    // Zero-initialized step-0 identity
+    let (x, base_eval, next_eval) = (
+        rand_img_tensor(1, 64, 64, 19),
+        v2_model(v2_cfg("n", 4), Some(13)),
+        v2_model(v2_cfg("n", 4).with_fdr_loops(1).with_mhc_neck(true), Some(13)),
+    );
     {
         let _g = no_grad();
         let src: std::collections::HashMap<_, _> = base_eval.state().into_iter().collect();
@@ -105,12 +100,12 @@ fn folo2_nano_fdr_mhc_param_budget_serde_and_step0_identity() {
     }
     base_eval.eval();
     next_eval.eval();
-    let _g = no_grad();
-    let o_base = base_eval.forward(&x).unwrap();
-    let o_next = next_eval.forward(&x).unwrap();
-    assert!(o_next.aux_box_raw.is_empty());
-    assert_eq!(f32s(&o_base.box_raw), f32s(&o_next.box_raw));
-    assert_eq!(f32s(&o_base.cls_raw), f32s(&o_next.cls_raw));
+    let (_g, o_base, o_next) = (no_grad(), base_eval.forward(&x).unwrap(), next_eval.forward(&x).unwrap());
+    assert!(
+        o_next.aux_box_raw.is_empty()
+            && f32s(&o_base.box_raw) == f32s(&o_next.box_raw)
+            && f32s(&o_base.cls_raw) == f32s(&o_next.cls_raw)
+    );
 }
 
 #[test]
@@ -129,7 +124,6 @@ fn fdr_mhc_fuse_parity_folo_io_roundtrip_and_onnx_export() {
     let h0 = run_v2_both_heads(&m, &x);
     assert!(h0.0.aux_box_raw.is_empty() && h0.1.aux_box_raw.is_empty());
 
-    // Save unfused .folo checkpoint/weights and reload for training
     let unfused_path = dir.path().join("unfused.folo");
     m.save(&unfused_path).unwrap();
     let (reloaded, rep) =
@@ -138,21 +132,20 @@ fn fdr_mhc_fuse_parity_folo_io_roundtrip_and_onnx_export() {
     reloaded.eval();
     assert_v2_heads_close(&h0, &run_v2_both_heads(&reloaded, &x), 1e-6, "reload");
 
-    // Transfer learning to a different class list skips head.fdr.cls_delta.* cleanly
-    let mut dst_other = v2_model(cfg.clone(), Some(99));
+    let mut dst_other = v2_model(cfg, Some(99));
     dst_other.set_classes((0..5).map(|i| format!("alt{i}")).collect()).unwrap();
     let trep = dst_other.transfer_from(&ModelFile::open(&unfused_path).unwrap()).unwrap();
-    assert!(trep.missing.iter().any(|n| n == "head.fdr.cls_delta.weight"));
-    assert!(trep.loaded.iter().any(|n| n == "head.fdr.box_delta.weight"));
-    assert!(trep.loaded.iter().any(|n| n == "neck.mhc_mix.mix_logits"));
+    assert!(
+        trep.missing.iter().any(|n| n == "head.fdr.cls_delta.weight")
+            && trep.loaded.iter().any(|n| n == "head.fdr.box_delta.weight")
+            && trep.loaded.iter().any(|n| n == "neck.mhc_mix.mix_logits")
+    );
 
-    // Fuse and verify < 1e-4 eval parity across o2m, o2o, and iou_head
     m.fuse().unwrap();
     assert!(!m.candidates_first_applies(Device::Cpu, &NmsConfig::default()));
     let h1 = run_v2_both_heads(&m, &x);
     assert_v2_heads_close(&h0, &h1, 1e-4, "fuse");
 
-    // Export fused .folo and load via FoloV2Model::from_file_for_inference + Predictor
     let fused_path = dir.path().join("fused.folo");
     m.export(&fused_path, FloatDType::F32).unwrap();
     let inf =
@@ -161,28 +154,28 @@ fn fdr_mhc_fuse_parity_folo_io_roundtrip_and_onnx_export() {
     assert!(inf.is_fused() && inf.config().fdr_loops == 2 && inf.config().mhc_neck);
     assert_v2_heads_close(&h1, &run_v2_both_heads(&inf, &x), 1e-5, "infer");
 
-    // Predictor runs cleanly via dense fallback when fdr_loops >= 1
-    let pred_cfg = PredictConfig { imgsz: 64, ..Default::default() };
-    let predictor = Predictor::new_v2(inf, pred_cfg).unwrap();
-    let img = folo_data::Image::new(64, 64, [128u8; 3]);
-    let _ = predictor.predict(&img).unwrap();
+    let _ = Predictor::new_v2(inf, PredictConfig { imgsz: 64, ..Default::default() })
+        .unwrap()
+        .predict(&folo_data::Image::new(64, 64, [128u8; 3]))
+        .unwrap();
 
-    // ONNX opset-17 export: O2m + O2o, static & dynamic, raw & decode
     let mut m_o2m = m.fused_eval_clone().unwrap();
     m_o2m.set_head_mode(HeadMode::O2m).unwrap();
     let onnx_raw = m_o2m.to_onnx(&OnnxOptions::new(64)).unwrap();
-    assert_eq!(onnx_raw.metadata.get("folo.v2.fdr_loops").map(String::as_str), Some("2"));
-    assert_eq!(onnx_raw.metadata.get("folo.v2.mhc_neck").map(String::as_str), Some("true"));
+    assert_eq!(
+        (
+            onnx_raw.metadata.get("folo.v2.fdr_loops").map(String::as_str),
+            onnx_raw.metadata.get("folo.v2.mhc_neck").map(String::as_str)
+        ),
+        (Some("2"), Some("true"))
+    );
     assert!(onnx_raw.ops.iter().any(|o| o == "LogSoftmax"));
-    let onnx_dyn = m_o2m
-        .to_onnx_with_axes(
-            &OnnxOptions { decode: true, ..OnnxOptions::new(64) },
-            DynamicAxes { batch: true, hw: true },
-        )
-        .unwrap();
-    assert_eq!(onnx_dyn.outputs.len(), 1);
-    let onnx_o2o = m.to_onnx(&OnnxOptions { decode: true, ..OnnxOptions::new(64) }).unwrap();
-    assert_eq!(onnx_o2o.outputs[0].name, "detections");
+    let dec = OnnxOptions { decode: true, ..OnnxOptions::new(64) };
+    assert_eq!(
+        m_o2m.to_onnx_with_axes(&dec, DynamicAxes { batch: true, hw: true }).unwrap().outputs.len(),
+        1
+    );
+    assert_eq!(m.to_onnx(&dec).unwrap().outputs[0].name, "detections");
 }
 
 #[test]
@@ -190,12 +183,8 @@ fn fdr_aux_box_raw_golsd_gradients_and_auto_batch_param_parity() {
     let cfg = v2_cfg("n", 4).with_fdr_loops(2).with_mhc_neck(true).with_iou_head(true);
     let m = v2_model(cfg.clone(), Some(31));
     activate_zero_inits(&m, 33);
-    let x = rand_img_tensor(2, 64, 64, 37);
-    let out = m.forward(&x).unwrap();
-    assert_eq!(out.aux_box_raw.len(), 2);
-    for aux in &out.aux_box_raw {
-        assert_eq!(aux.dims(), out.box_raw.dims());
-    }
+    let out = m.forward(&rand_img_tensor(2, 64, 64, 37)).unwrap();
+    assert!(out.aux_box_raw.len() == 2 && out.aux_box_raw.iter().all(|a| a.dims() == out.box_raw.dims()));
     let targets = [
         ImageTargets { boxes: vec![Xyxy::new(10., 10., 36., 36.)], labels: vec![0], weights: None },
         ImageTargets { boxes: vec![Xyxy::new(20., 20., 26., 26.)], labels: vec![2], weights: None },
@@ -212,11 +201,15 @@ fn fdr_aux_box_raw_golsd_gradients_and_auto_batch_param_parity() {
     for k in 0..asg.num_fg() {
         fg_data[asg.image[k] as usize * out.num_anchors() + asg.anchor[k] as usize] = asg.score[k];
     }
-    let fg_mask = Tensor::from_vec(fg_data, [2, out.num_anchors()]).unwrap();
-    let l_golsd = go_lsd_loss(&out.aux_box_raw[0], &out.box_raw, &fg_mask, 2.0).unwrap();
+    let l_golsd = go_lsd_loss(
+        &out.aux_box_raw[0],
+        &out.box_raw,
+        &Tensor::from_vec(fg_data, [2, out.num_anchors()]).unwrap(),
+        2.0,
+    )
+    .unwrap();
     assert!(l_golsd.item::<f32>().unwrap().is_finite() && l_golsd.item::<f32>().unwrap() >= 0.0);
-    let total = det_loss.total.add(&l_golsd).unwrap();
-    let grads = total.backward().unwrap();
+    let grads = det_loss.total.add(&l_golsd).unwrap().backward().unwrap();
     for key in [
         "backbone.stem.conv.conv.weight",
         "neck.mhc_mix.mix_logits",
@@ -228,58 +221,68 @@ fn fdr_aux_box_raw_golsd_gradients_and_auto_batch_param_parity() {
         assert!(g.iter().all(|v| v.is_finite()) && g.iter().any(|v| v.abs() > 1e-8), "bad grad on {key}");
     }
 
-    // Verify Detector::from_model_config and auto_batch footprint exact param count parity
     let mc = cfg.to_model_config().unwrap();
-    let det = Detector::new(&mc).unwrap();
-    assert_eq!(det.num_parameters(), m.num_parameters());
-    let mut tcfg = TrainConfig::for_arch("folo2-n");
-    tcfg.imgsz = 64;
-    tcfg.v2_fdr_loops = Some(2);
-    tcfg.v2_mhc_neck = Some(true);
-    tcfg.v2_iou_head = Some(true);
+    assert_eq!(Detector::new(&mc).unwrap().num_parameters(), m.num_parameters());
+    let tcfg = TrainConfig {
+        imgsz: 64,
+        v2_fdr_loops: Some(2),
+        v2_mhc_neck: Some(true),
+        v2_iou_head: Some(true),
+        ..TrainConfig::for_arch("folo2-n")
+    };
     let req =
         AutoBatchRequest::from_train_config(&tcfg, 4, 8, None, None, None).unwrap().with_model_config(mc);
-    let fp = estimate_training_footprint(&req).unwrap();
-    assert_eq!(fp.model_params, m.num_parameters());
+    assert_eq!(estimate_training_footprint(&req).unwrap().model_params, m.num_parameters());
 }
 
 #[test]
 fn stal_assigns_4px_and_8px_boxes_when_standard_tal_misses_them() {
     let anchors = make_anchors(128, 128, &[8, 16, 32], 0.5);
-    let pts = anchors.points_px();
-    let n_a = anchors.len();
-    let nc = 3usize;
+    let (pts, n_a, nc) = (anchors.points_px(), anchors.len(), 3usize);
     let pd_scores = vec![0.35f32; n_a * nc];
-    // Predicted boxes initially far from tiny boxes (zero overlap -> CIoU <= 0)
     let pd_bboxes: Vec<Xyxy> =
-        pts.iter().map(|&[px, py]| Xyxy::new(px - 2.0, py - 2.0, px + 2.0, py + 2.0)).collect();
+        pts.iter().map(|&[px, py]| Xyxy::new(px - 2., py - 2., px + 2., py + 2.)).collect();
 
-    // Case 1: 4px box [30, 30, 34, 34] and 8px box [92, 92, 100, 100] both sit strictly between ALL
-    // stride-8 (28/36, 92/100), stride-16 (24/40, 88/104), and stride-32 (16/48, 80/112) anchor centers.
-    let tiny_4px = Xyxy::new(30.0, 30.0, 34.0, 34.0);
-    let tiny_8px = Xyxy::new(92.0, 92.0, 100.0, 100.0);
-    let gts = [tiny_4px, tiny_8px];
-    let labels = [0u32, 1];
-
-    let std_cfg = TalConfig { min_box_size: 0.0, stal_min_px: 0.0, ..TalConfig::default() };
-    let std_asg = assign(&pd_scores, nc, &pd_bboxes, &pts, &gts, &labels, &std_cfg);
+    let (tiny_4px, tiny_8px) = (Xyxy::new(30., 30., 34., 34.), Xyxy::new(92., 92., 100., 100.));
+    let (gts, labels) = ([tiny_4px, tiny_8px], [0u32, 1]);
+    let std_asg = assign(
+        &pd_scores,
+        nc,
+        &pd_bboxes,
+        &pts,
+        &gts,
+        &labels,
+        &TalConfig { min_box_size: 0.0, stal_min_px: 0.0, ..TalConfig::default() },
+    );
     assert_eq!((count_gt(&std_asg, 0, true), count_gt(&std_asg, 1, true)), (0, 0));
-
-    let std_def_asg = assign(&pd_scores, nc, &pd_bboxes, &pts, &gts, &labels, &TalConfig::default());
-    assert_eq!(count_gt(&std_def_asg, 0, true), 0);
-
-    let stal_cfg = TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() };
-    let stal_asg = assign(&pd_scores, nc, &pd_bboxes, &pts, &gts, &labels, &stal_cfg);
+    assert_eq!(
+        count_gt(&assign(&pd_scores, nc, &pd_bboxes, &pts, &gts, &labels, &TalConfig::default()), 0, true),
+        0
+    );
+    let stal_asg = assign(
+        &pd_scores,
+        nc,
+        &pd_bboxes,
+        &pts,
+        &gts,
+        &labels,
+        &TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() },
+    );
     assert!(count_gt(&stal_asg, 0, true) >= 2 && count_gt(&stal_asg, 1, true) >= 2);
 
-    // Case 2: 4px box occluded INSIDE a large 100x100 box (default min_box_size = 16.0)
-    let large_box = Xyxy::new(10.0, 10.0, 110.0, 110.0);
-    let inner_4px = Xyxy::new(50.0, 50.0, 54.0, 54.0);
+    // Case 2: 4px box occluded INSIDE a large 100x100 box
+    let (large_box, inner_4px) = (Xyxy::new(10., 10., 110., 110.), Xyxy::new(50., 50., 54., 54.));
     let pd_large: Vec<Xyxy> =
-        pts.iter().map(|&[px, py]| Xyxy::new(px - 28.0, py - 28.0, px + 28.0, py + 28.0)).collect();
+        pts.iter().map(|&[px, py]| Xyxy::new(px - 28., py - 28., px + 28., py + 28.)).collect();
     let (occ_gts, occ_labels) = ([large_box, inner_4px], [0u32, 2]);
-    let std_occ = assign(&pd_scores, nc, &pd_large, &pts, &occ_gts, &occ_labels, &TalConfig::default());
-    assert_eq!(count_gt(&std_occ, 1, true), 0, "standard TAL starves occluded 4px box");
+    assert_eq!(
+        count_gt(
+            &assign(&pd_scores, nc, &pd_large, &pts, &occ_gts, &occ_labels, &TalConfig::default()),
+            1,
+            true
+        ),
+        0
+    );
     let stal_occ = assign(
         &pd_scores,
         nc,
@@ -304,51 +307,48 @@ fn stal_assigns_4px_and_8px_boxes_when_standard_tal_misses_them() {
         ..LossConfig::default()
     };
     let got_grid = assign_batch(&bx, &cx, &anchors, &targs, &lcfg).unwrap();
-    let mut irreg = anchors.clone();
+    let mut irreg = anchors;
     irreg.levels.clear();
     let got_gen = assign_batch(&bx, &cx, &irreg, &targs, &lcfg).unwrap();
-    assert_eq!(got_grid.anchor, got_gen.anchor);
-    assert_eq!(got_grid.label, got_gen.label);
-    assert_eq!(got_grid.target, got_gen.target);
     assert_eq!(
-        got_grid.score.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        got_gen.score.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        (
+            &got_grid.anchor,
+            &got_grid.label,
+            &got_grid.target,
+            got_grid.score.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        ),
+        (
+            &got_gen.anchor,
+            &got_gen.label,
+            &got_gen.target,
+            got_gen.score.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        )
     );
-    // Every tiny box in targs is present in got_grid with positive target score
     assert!(got_grid.target.iter().zip(&got_grid.score).any(|(b, &s)| *b == tiny_4px && s > 0.0));
     assert!(got_grid.target.iter().zip(&got_grid.score).any(|(b, &s)| *b == tiny_8px && s > 0.0));
 }
 
 #[test]
 fn w2_fusion_nms_pipeline_and_tiny_trainer_end_to_end() {
-    // 1. BoxFusion::W2 wired through NmsConfig
-    let boxes = [
-        Xyxy::new(50.0, 50.0, 90.0, 90.0),
-        Xyxy::new(52.0, 48.0, 92.0, 88.0),
-        Xyxy::new(49.0, 51.0, 89.0, 91.0),
-    ];
-    let scores = [0.90f32, 0.75, 0.80];
-    let precs = [[10.0f32; 4], [2.0; 4], [6.0; 4]];
+    let boxes = [Xyxy::new(50., 50., 90., 90.), Xyxy::new(52., 48., 92., 88.), Xyxy::new(49., 51., 89., 91.)];
     let nms =
         NmsConfig { conf: 0.25, iou: 0.6, fusion: BoxFusion::W2, fusion_iou: 0.6, ..NmsConfig::default() };
-    let dets = non_max_suppression_with(&boxes, &scores, Some(&precs), 1, &nms);
-    assert_eq!(dets.len(), 1);
-    assert!(dets[0].bbox.x2 > dets[0].bbox.x1 && dets[0].bbox.y2 > dets[0].bbox.y1);
+    let dets = non_max_suppression_with(
+        &boxes,
+        &[0.90, 0.75, 0.80],
+        Some(&[[10.0; 4], [2.0; 4], [6.0; 4]]),
+        1,
+        &nms,
+    );
+    assert!(dets.len() == 1 && dets[0].bbox.x2 > dets[0].bbox.x1 && dets[0].bbox.y2 > dets[0].bbox.y1);
 
-    // 2. End-to-end Trainer run with v2_fdr_loops=1, v2_mhc_neck=true, GO-LSD, and STAL
-    let dir = TestDir::new("v2-fdr-train");
-    let ds_cfg = shapes_cfg(4, 2, 64, 12, &["circle", "square"]);
-    let mut cfg = tiny_v2(1, 2);
-    cfg.seed = 42;
-    cfg.v2_fdr_loops = Some(1);
-    cfg.v2_mhc_neck = Some(true);
-    cfg.loss.golsd_weight = 0.5;
-    cfg.loss.tal.stal_min_px = 16.0;
+    let (dir, ds_cfg) = (TestDir::new("v2-fdr-train"), shapes_cfg(4, 2, 64, 12, &["circle", "square"]));
+    let mut cfg = TrainConfig { seed: 42, v2_fdr_loops: Some(1), v2_mhc_neck: Some(true), ..tiny_v2(1, 2) };
+    (cfg.loss.golsd_weight, cfg.loss.tal.stal_min_px) = (0.5, 16.0);
     let mut trainer = Trainer::new(cfg, synth_train_data(&ds_cfg), train_opts(Some(&dir)).0).unwrap();
     assert_eq!((trainer.run().unwrap().status, trainer.epochs_completed()), (RunStatus::Completed, 1));
-    let saved = ModelFile::open(dir.join("weights/last.folo")).unwrap();
-    assert_eq!(saved.metadata().config.fdr_loops, Some(1));
-    assert_eq!(saved.metadata().config.mhc_neck, Some(true));
+    let mc = ModelFile::open(dir.join("weights/last.folo")).unwrap().metadata().config.clone();
+    assert_eq!((mc.fdr_loops, mc.mhc_neck), (Some(1), Some(true)));
 }
 
 #[test]
@@ -357,132 +357,123 @@ fn review_regressions_birkhoff_fdr_stal_golsd_w2_serde_and_same_seed_identity() 
     use folo_vision::model::v2::{fdr_summary, sinkhorn_knopp_3x3};
     use folo_vision::nms::NmsKind;
 
-    // 1. Saturated rank-1 logits `[[1000, 0, 0]; 3]` still produce exact doubly-stochastic H with ||H||_2 <= 1,
-    //    and stay F32/finite under active `with_autocast(true, ...)`.
-    let sat = Tensor::from_slice(&[1000.0f32, 0.0, 0.0, 1000.0, 0.0, 0.0, 1000.0, 0.0, 0.0], [3, 3]).unwrap();
+    // 1. Saturated rank-1 logits still produce exact doubly-stochastic H under autocast.
+    let sat = Tensor::from_slice(&[1000.0f32, 0., 0., 1000., 0., 0., 1000., 0., 0.], [3, 3]).unwrap();
     let h_t = folo_core::with_autocast(true, || sinkhorn_knopp_3x3(&sat)).unwrap();
     assert_eq!(h_t.dtype(), folo_core::DType::F32);
     let h = h_t.to_vec::<f32>().unwrap();
     assert!(h.iter().all(|v| v.is_finite() && *v >= -1e-6));
     for r in 0..3 {
-        let rs: f32 = (0..3).map(|c| h[r * 3 + c]).sum();
-        let cs: f32 = (0..3).map(|c| h[c * 3 + r]).sum();
-        assert!((rs - 1.0).abs() < 1e-4, "row {r} sum = {rs}, h = {h:?}");
-        assert!((cs - 1.0).abs() < 1e-4, "col {r} sum = {cs}, h = {h:?}");
+        assert!(((0..3).map(|c| h[r * 3 + c]).sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!(((0..3).map(|c| h[c * 3 + r]).sum::<f32>() - 1.0).abs() < 1e-4);
     }
 
-    // 2. Same-seed step-0 outputs match WITHOUT copying weights when enabling mhc_neck and fdr_loops.
-    let base = v2_model(v2_cfg("n", 4), Some(123));
-    let next = v2_model(v2_cfg("n", 4).with_mhc_neck(true).with_fdr_loops(1), Some(123));
+    // 2. Same-seed step-0 outputs match WITHOUT copying weights.
+    let (base, next) = (
+        v2_model(v2_cfg("n", 4), Some(123)),
+        v2_model(v2_cfg("n", 4).with_mhc_neck(true).with_fdr_loops(1), Some(123)),
+    );
     base.eval();
     next.eval();
-    let x = rand_img_tensor(1, 64, 64, 7);
     let (yb, yn) = {
-        let _g = no_grad();
+        let (x, _g) = (rand_img_tensor(1, 64, 64, 7), no_grad());
         (base.forward(&x).unwrap(), next.forward(&x).unwrap())
     };
-    assert_eq!(f32s(&yn.box_raw), f32s(&yb.box_raw));
-    assert_eq!(f32s(&yn.cls_raw), f32s(&yb.cls_raw));
+    assert_eq!((f32s(&yn.box_raw), f32s(&yn.cls_raw)), (f32s(&yb.box_raw), f32s(&yb.cls_raw)));
 
-    // 3. FDR entropy zero-probability bins (`[0, -inf]` and large logit spread) stay finite in forward and backward.
-    let mut extreme = vec![0.0f32; 4 * 4];
-    extreme[1] = f32::NEG_INFINITY;
-    extreme[4] = 500.0;
-    extreme[5] = -500.0;
+    // 3. FDR entropy zero-probability bins stay finite in forward and backward.
+    let mut extreme = vec![0.0f32; 16];
+    (extreme[1], extreme[4], extreme[5]) = (f32::NEG_INFINITY, 500.0, -500.0);
     let l_ext = Tensor::from_vec(extreme, [1, 16, 1, 1]).unwrap().requires_grad_();
     let bins = Tensor::from_slice(&[0.0f32, 1.0 / 3.0, 2.0 / 3.0, 1.0], [1, 1, 4, 1, 1]).unwrap();
     let sum = fdr_summary(&l_ext, 4, &bins).unwrap();
-    let sv = sum.to_vec::<f32>().unwrap();
-    assert!(sv.iter().all(|v| v.is_finite()), "fdr_summary produced non-finite: {sv:?}");
-    let g_ext = sum.sum_all().unwrap().backward().unwrap();
-    let gv = g_ext.get(&l_ext).unwrap().to_vec::<f32>().unwrap();
-    assert!(gv.iter().all(|v| v.is_finite()), "fdr_summary backward produced non-finite: {gv:?}");
+    assert!(f32s(&sum).iter().all(|v| v.is_finite()));
+    assert!(
+        f32s(sum.sum_all().unwrap().backward().unwrap().get(&l_ext).unwrap()).iter().all(|v| v.is_finite())
+    );
 
     // 4. LoopedFdrHead with iou_delta = None preserves Some(iou_logits) unchanged.
     let fdr_no_iou = next.head.fdr.as_ref().unwrap();
     assert!(fdr_no_iou.iou_delta.is_none());
-    let feat = Tensor::zeros([1, fdr_no_iou.c_box, 2, 2]);
-    let bx = Tensor::zeros([1, 4 * fdr_no_iou.reg_max, 2, 2]);
-    let cls = Tensor::zeros([1, fdr_no_iou.num_classes, 2, 2]);
-    let iou_in = Tensor::ones([1, 1, 2, 2]);
-    let (_, _, iou_out, _) =
-        fdr_no_iou.refine_level(&feat, bx.clone(), cls, Some(iou_in.clone()), false).unwrap();
-    assert!(iou_out.is_some(), "refine_level dropped Some(iou_logits) when iou_delta=None");
-    let (_, iou_out2) = fdr_no_iou.refine_box_only(&feat, bx, Some(iou_in)).unwrap();
-    assert!(iou_out2.is_some(), "refine_box_only dropped Some(iou_logits) when iou_delta=None");
+    let (feat, bx, cls, iou_in) = (
+        Tensor::zeros([1, fdr_no_iou.c_box, 2, 2]),
+        Tensor::zeros([1, 4 * fdr_no_iou.reg_max, 2, 2]),
+        Tensor::zeros([1, fdr_no_iou.num_classes, 2, 2]),
+        Tensor::ones([1, 1, 2, 2]),
+    );
+    assert!(
+        fdr_no_iou.refine_level(&feat, bx.clone(), cls, Some(iou_in.clone()), false).unwrap().2.is_some()
+    );
+    assert!(fdr_no_iou.refine_box_only(&feat, bx, Some(iou_in)).unwrap().1.is_some());
 
-    // 5. Default TrainConfig / LossConfig / TalConfig serde omits stal_min_px, golsd_weight, golsd_temp.
+    // 5. Default TrainConfig serde omits stal_min_px, golsd_weight, golsd_temp.
     let def_json = serde_json::to_value(TrainConfig::for_arch("folo2-n")).unwrap();
-    assert!(def_json["loss"].get("golsd_weight").is_none());
-    assert!(def_json["loss"].get("golsd_temp").is_none());
-    assert!(def_json["loss"]["tal"].get("stal_min_px").is_none());
+    assert!(
+        def_json["loss"].get("golsd_weight").is_none()
+            && def_json["loss"].get("golsd_temp").is_none()
+            && def_json["loss"]["tal"].get("stal_min_px").is_none()
+    );
 
-    // 6. GO-LSD rejects overflowing (`1e20`) and subnormal (`1e-40`) temperatures in both config and loss entry points.
+    // 6. GO-LSD rejects overflowing and subnormal temperatures.
     for bad_t in [1e20f32, 1e-40f32] {
-        let bad_loss = LossConfig { golsd_temp: bad_t, ..LossConfig::default() };
-        assert!(bad_loss.validate_params().is_err(), "expected validate_params err for temp={bad_t}");
-        let z = Tensor::zeros([1, 16, 2]);
-        let m = Tensor::ones([1, 2]);
-        assert!(go_lsd_loss(&z, &z, &m, bad_t).is_err(), "expected go_lsd_loss err for temp={bad_t}");
+        assert!(LossConfig { golsd_temp: bad_t, ..LossConfig::default() }.validate_params().is_err());
+        assert!(
+            go_lsd_loss(&Tensor::zeros([1, 16, 2]), &Tensor::zeros([1, 16, 2]), &Tensor::ones([1, 2]), bad_t)
+                .is_err()
+        );
     }
 
-    // 7. STAL rejects NaN / zero-area / inverted GT boxes and transfers 2 matches when large GT owns 3 anchors.
-    let pts = [[4.0, 4.0], [12.0, 4.0], [20.0, 4.0]];
-    let pds =
-        [Xyxy::new(0.0, 0.0, 24.0, 8.0), Xyxy::new(0.0, 0.0, 24.0, 8.0), Xyxy::new(0.0, 0.0, 24.0, 8.0)];
-    let scores = [0.95f32, 0.05, 0.95, 0.05, 0.95, 0.05];
-    let tal = TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() };
-    let bad_asg = assign(
-        &scores,
-        2,
-        &pds,
-        &pts,
-        &[Xyxy::new(f32::NAN, 0.0, 4.0, 4.0), Xyxy::new(4.0, 4.0, 4.0, 8.0), Xyxy::new(8.0, 8.0, 4.0, 4.0)],
-        &[0, 0, 1],
-        &tal,
+    // 7. STAL rejects degenerate GTs, transfers 2 matches from large donor, and checks free anchors beyond probe_k.
+    let (pts, pds) = ([[4., 4.], [12., 4.], [20., 4.]], [Xyxy::new(0., 0., 24., 8.); 3]);
+    let (scores, tal) = (
+        [0.95f32, 0.05, 0.95, 0.05, 0.95, 0.05],
+        TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() },
     );
-    assert_eq!(bad_asg.num_fg, 0, "STAL must never rescue NaN/zero-area/inverted GT boxes");
-    let pds_large = [Xyxy::new(0.0, 0.0, 24.0, 24.0); 3];
+    let bad_gts = [Xyxy::new(f32::NAN, 0., 4., 4.), Xyxy::new(4., 4., 4., 8.), Xyxy::new(8., 8., 4., 4.)];
+    assert_eq!(assign(&scores, 2, &pds, &pts, &bad_gts, &[0, 0, 1], &tal).num_fg, 0);
     let steal_asg = assign(
         &scores,
         2,
-        &pds_large,
+        &[Xyxy::new(0., 0., 24., 24.); 3],
         &pts,
-        &[Xyxy::new(0.0, 0.0, 24.0, 24.0), Xyxy::new(2.0, 2.0, 6.0, 6.0)],
+        &[Xyxy::new(0., 0., 24., 24.), Xyxy::new(2., 2., 6., 6.)],
         &[0, 1],
         &tal,
     );
     assert_eq!((count_gt(&steal_asg, 0, false), count_gt(&steal_asg, 1, false)), (1, 2));
 
-    // 7b. STAL checks unassigned anchors beyond `probe_k` before last-resort stealing from a `min_k` small donor.
-    let pts10: Vec<[f32; 2]> = (0..10).map(|i| [4.0 + i as f32 * 8.0, 4.0]).collect();
-    let pds10: Vec<Xyxy> = pts10.iter().map(|&[x, _]| Xyxy::new(x - 2.0, 2.0, x + 2.0, 6.0)).collect();
+    let pts10: Vec<[f32; 2]> = (0..10).map(|i| [4. + i as f32 * 8., 4.]).collect();
+    let pds10: Vec<Xyxy> = pts10.iter().map(|&[x, _]| Xyxy::new(x - 2., 2., x + 2., 6.)).collect();
     let gts5 = [
-        Xyxy::new(2.0, 2.0, 14.0, 6.0),
-        Xyxy::new(18.0, 2.0, 30.0, 6.0),
-        Xyxy::new(34.0, 2.0, 46.0, 6.0),
-        Xyxy::new(50.0, 2.0, 62.0, 6.0),
-        Xyxy::new(3.0, 2.5, 5.0, 5.5),
+        Xyxy::new(2., 2., 14., 6.),
+        Xyxy::new(18., 2., 30., 6.),
+        Xyxy::new(34., 2., 46., 6.),
+        Xyxy::new(50., 2., 62., 6.),
+        Xyxy::new(3., 2.5, 5., 5.5),
     ];
-    let mut scores10 = vec![0.01f32; 10 * 5];
+    let mut scores10 = vec![0.01f32; 50];
     for g in 0..4 {
         (scores10[(2 * g) * 5 + g], scores10[(2 * g + 1) * 5 + g]) = (0.99, 0.99);
     }
     let wide_asg = assign(&scores10, 5, &pds10, &pts10, &gts5, &[0, 1, 2, 3, 4], &tal);
-    assert_eq!((0..5).map(|g| count_gt(&wide_asg, g, false)).collect::<Vec<_>>(), vec![2, 2, 2, 2, 2]);
+    assert_eq!((0..5).map(|g| count_gt(&wide_asg, g, false)).collect::<Vec<_>>(), vec![2; 5]);
 
-    // 7c. BirkhoffNeckMix::forward stays finite under active `with_autocast(true, ...)`.
+    // 7c. BirkhoffNeckMix::forward stays finite under active autocast.
     let mhc_amp = next.neck.mhc_mix.as_ref().unwrap();
     let amp_in = [
         Tensor::zeros([1, mhc_amp.channels[0], 4, 4]),
         Tensor::zeros([1, mhc_amp.channels[1], 2, 2]),
         Tensor::zeros([1, mhc_amp.channels[2], 1, 1]),
     ];
-    let amp_out = folo_core::with_autocast(true, || mhc_amp.forward(amp_in)).unwrap();
-    assert!(amp_out.iter().all(|t| f32s(t).iter().all(|v| v.is_finite())));
+    assert!(
+        folo_core::with_autocast(true, || mhc_amp.forward(amp_in))
+            .unwrap()
+            .iter()
+            .all(|t| f32s(t).iter().all(|v| v.is_finite()))
+    );
 
-    // 8. W2 barycenter handles huge finite weights (f64::MAX / 2) without overflow, and Soft-NMS rejects W2.
-    let bx1 = Xyxy::new(90.0, 90.0, 110.0, 110.0);
+    // 8. W2 barycenter huge weights & Soft-NMS rejection.
+    let bx1 = Xyxy::new(90., 90., 110., 110.);
     for got in [
         w2_barycenter(&[bx1], &[f64::MAX / 2.0]).unwrap(),
         w2_barycenter_precision(&[bx1], &[f64::MAX / 2.0], &[[10.0; 4]]).unwrap(),
@@ -493,9 +484,17 @@ fn review_regressions_birkhoff_fdr_stal_golsd_w2_serde_and_same_seed_identity() 
                 && (got.x2 - 110.0).abs() < 1e-4
         );
     }
-    let bad_pred =
-        PredictConfig { nms_kind: NmsKind::SoftLinear, fusion: BoxFusion::W2, ..PredictConfig::default() };
-    assert!(Predictor::new_v2(base, bad_pred).is_err(), "Soft-NMS + BoxFusion::W2 must be rejected");
+    assert!(
+        Predictor::new_v2(
+            base,
+            PredictConfig {
+                nms_kind: NmsKind::SoftLinear,
+                fusion: BoxFusion::W2,
+                ..PredictConfig::default()
+            }
+        )
+        .is_err()
+    );
 }
 
 #[test]

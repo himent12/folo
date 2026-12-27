@@ -17,6 +17,10 @@ fn detector_param_bytes(det: &crate::model::Detector) -> Vec<(String, Vec<u8>)> 
         .collect()
 }
 
+fn trainer_with_weights(cfg: TrainConfig, data: TrainData, ckpt: &std::path::Path) -> Trainer {
+    Trainer::new(cfg, data, TrainOptions { weights: Some(ckpt.to_path_buf()), ..Default::default() }).unwrap()
+}
+
 fn tiny_v2_cfg() -> TrainConfig {
     let mut cfg = TrainConfig::for_arch("folo2-n");
     (cfg.epochs, cfg.batch, cfg.nbs, cfg.imgsz, cfg.device, cfg.workers, cfg.warmup_epochs) =
@@ -101,15 +105,20 @@ fn wsd_onecycle_and_cosine_restarts_build_and_resume_bit_exact() {
                     (c.kind, c.decay_fraction, c.wsd_tail),
                     (DecayKind::Wsd, Some(0.25), Some(WsdTail::Sqrt))
                 ),
-                OneCycle => {
-                    assert_eq!((c.kind, c.warmup_iters), (DecayKind::OneCycle, 0));
-                    assert_eq!(c.one_cycle_pct_start, Some(folo_nn::DEFAULT_ONE_CYCLE_PCT_START));
-                    assert_eq!(c.one_cycle_div_factor, Some(folo_nn::DEFAULT_ONE_CYCLE_DIV_FACTOR));
-                }
-                CosineRestarts => {
-                    assert_eq!((c.kind, c.restart_mult), (DecayKind::CosineRestarts, Some(1)));
-                    assert!(c.restart_period.unwrap() >= 1);
-                }
+                OneCycle => assert_eq!(
+                    (c.kind, c.warmup_iters, c.one_cycle_pct_start, c.one_cycle_div_factor),
+                    (
+                        DecayKind::OneCycle,
+                        0,
+                        Some(folo_nn::DEFAULT_ONE_CYCLE_PCT_START),
+                        Some(folo_nn::DEFAULT_ONE_CYCLE_DIV_FACTOR)
+                    )
+                ),
+                CosineRestarts => assert!(
+                    c.kind == DecayKind::CosineRestarts
+                        && c.restart_mult == Some(1)
+                        && c.restart_period.unwrap() >= 1
+                ),
                 _ => unreachable!(),
             }
         };
@@ -135,16 +144,17 @@ fn compact_box_training_resumes_and_transfers_with_explicit_override() {
     cfg.validate().unwrap();
     for setting in [None, Some(false)] {
         cfg.compact_box = setting;
-        let opts = TrainOptions { weights: Some(path.clone()), ..Default::default() };
-        let tr = Trainer::new(cfg.clone(), data.clone(), opts).unwrap();
-        assert_eq!(tr.model().config().compact_box, setting.unwrap_or(true));
-        assert_eq!(tr.ema_model().unwrap().config(), tr.model().config());
+        let tr = trainer_with_weights(cfg.clone(), data.clone(), &path);
+        assert_eq!(
+            (tr.model().config().compact_box, tr.ema_model().unwrap().config()),
+            (setting.unwrap_or(true), tr.model().config())
+        );
     }
     cfg.compact_box = Some(true);
-    cfg.arch = "s".into();
-    assert!(cfg.validate().unwrap_err().to_string().contains("compact_box"));
-    cfg.arch = "folo2-n".into();
-    assert!(cfg.validate().unwrap_err().to_string().contains("compact_box"));
+    for arch in ["s", "folo2-n"] {
+        cfg.arch = arch.into();
+        assert!(cfg.validate().unwrap_err().to_string().contains("compact_box"));
+    }
 }
 
 #[test]
@@ -234,9 +244,14 @@ fn v2_arch_overrides_and_iou_loss_gain_build_and_train() {
         (Some(true), Some(true), Some(false), Some(false), 1.5);
     let mut t = Trainer::new(cfg, data.clone(), TrainOptions::default()).unwrap();
     let v2c = t.model_v2().expect("folo2").config();
-    assert!(v2c.plus && v2c.iou_head && !v2c.spd_stem && !v2c.fullpad);
-    assert_eq!(t.ema_model_v2().expect("ema folo2").config(), v2c);
-    assert!(t.detector().named_parameters().iter().any(|(n, _)| n.contains("iou_out")));
+    assert!(
+        v2c.plus
+            && v2c.iou_head
+            && !v2c.spd_stem
+            && !v2c.fullpad
+            && t.ema_model_v2().expect("ema folo2").config() == v2c
+            && t.detector().named_parameters().iter().any(|(n, _)| n.contains("iou_out"))
+    );
     let summary = t.run().unwrap();
     assert!(summary.epochs_completed == 1 && summary.epochs[0].train_loss.total.is_finite());
 
@@ -246,11 +261,8 @@ fn v2_arch_overrides_and_iou_loss_gain_build_and_train() {
     assert!(!base_t.model_v2().unwrap().config().iou_head);
     base_t.save_checkpoint(&base_ckpt).unwrap();
 
-    let mut xfer_cfg = tiny_v2_cfg();
-    xfer_cfg.v2_iou_head = Some(true);
     let xfer_t =
-        Trainer::new(xfer_cfg, data, TrainOptions { weights: Some(base_ckpt), ..TrainOptions::default() })
-            .unwrap();
+        trainer_with_weights(TrainConfig { v2_iou_head: Some(true), ..tiny_v2_cfg() }, data, &base_ckpt);
     assert!(xfer_t.model_v2().unwrap().config().iou_head);
 }
 
@@ -261,9 +273,12 @@ fn transfer_load_ema_and_bias_lr_cap_warm_start() {
     let ckpt = dir.join("ckpt.folo");
 
     // Train 1 epoch so EMA and live model weights diverge, then amplify the difference cleanly.
-    let mut src_cfg = small_cfg(OptimizerChoice::Musgd);
-    src_cfg.epochs = 1;
-    let mut src = Trainer::new(src_cfg, data.clone(), TrainOptions::default()).unwrap();
+    let mut src = Trainer::new(
+        TrainConfig { epochs: 1, ..small_cfg(OptimizerChoice::Musgd) },
+        data.clone(),
+        TrainOptions::default(),
+    )
+    .unwrap();
     src.run().unwrap();
     {
         let _g = folo_core::no_grad();
@@ -280,33 +295,30 @@ fn transfer_load_ema_and_bias_lr_cap_warm_start() {
     // 1. Default (`transfer_load_ema = false`): loads live model weights, keeps default warmup_bias_lr = 0.1.
     let cfg_live =
         TrainConfig { warmup_epochs: 1.0, warmup_bias_lr: 0.1, ..small_cfg(OptimizerChoice::Musgd) };
-    let t_live = Trainer::new(
-        cfg_live.clone(),
-        data.clone(),
-        TrainOptions { weights: Some(ckpt.clone()), ..TrainOptions::default() },
-    )
-    .unwrap();
-    assert_eq!(f32v(&t_live.model().backbone.stem.conv.weight), live_stem);
-    assert!((t_live.optimizer().warmup_bias_lr - 0.1).abs() < 1e-12);
+    let t_live = trainer_with_weights(cfg_live.clone(), data.clone(), &ckpt);
+    assert!(
+        f32v(&t_live.model().backbone.stem.conv.weight) == live_stem
+            && (t_live.optimizer().warmup_bias_lr - 0.1).abs() < 1e-12
+    );
 
-    // 2. Continuation-safe (`transfer_load_ema = true`, `transfer_bias_lr_cap = Some(0.01)`):
-    //    loads EMA weights into live & EMA, clamps warmup_bias_lr to 0.01 at iteration 0.
-    let cfg_ema = TrainConfig { transfer_load_ema: true, transfer_bias_lr_cap: Some(0.01), ..cfg_live };
-    let t_ema =
-        Trainer::new(cfg_ema, data, TrainOptions { weights: Some(ckpt.clone()), ..TrainOptions::default() })
-            .unwrap();
-    assert_eq!(f32v(&t_ema.model().backbone.stem.conv.weight), ema_stem);
-    assert_eq!(f32v(&t_ema.ema_model().unwrap().backbone.stem.conv.weight), ema_stem);
-    assert!((t_ema.optimizer().warmup_bias_lr - 0.01).abs() < 1e-12);
-    assert!((t_ema.schedule().contract().warmup_bias_lr - 0.01).abs() < 1e-12);
+    // 2. Continuation-safe (`transfer_load_ema = true`, `transfer_bias_lr_cap = Some(0.01)`).
+    let t_ema = trainer_with_weights(
+        TrainConfig { transfer_load_ema: true, transfer_bias_lr_cap: Some(0.01), ..cfg_live },
+        data,
+        &ckpt,
+    );
     let bias_g = t_ema.param_groups().iter().find(|g| g.name == "bias").expect("bias group");
-    assert!((t_ema.schedule().lr_at(0, bias_g) - 0.01).abs() < 1e-12);
+    assert!(
+        f32v(&t_ema.model().backbone.stem.conv.weight) == ema_stem
+            && f32v(&t_ema.ema_model().unwrap().backbone.stem.conv.weight) == ema_stem
+            && (t_ema.optimizer().warmup_bias_lr - 0.01).abs() < 1e-12
+            && (t_ema.schedule().contract().warmup_bias_lr - 0.01).abs() < 1e-12
+            && (t_ema.schedule().lr_at(0, bias_g) - 0.01).abs() < 1e-12
+    );
 
-    // Also verify Detector::transfer_from_with_ema returns Source::Ema on the checkpoint directly.
     let file = ModelFile::open(&ckpt).unwrap();
     let fresh = crate::model::Detector::new(&ModelConfig::new("n", 2).unwrap()).unwrap();
-    let rep = fresh.transfer_from_with_ema(&file, true).unwrap();
-    assert_eq!(rep.source, folo_nn::io::Source::Ema);
+    assert_eq!(fresh.transfer_from_with_ema(&file, true).unwrap().source, folo_nn::io::Source::Ema);
 }
 
 fn check_recalibration(data: &TrainData, freeze_backbone: bool) {
@@ -353,27 +365,29 @@ fn check_recalibration(data: &TrainData, freeze_backbone: bool) {
                 },
             )
             .unwrap();
-            assert_eq!(report.layers, total - skipped);
-            assert_eq!(bn_running_bytes(&det, "backbone."), before, "frozen backbone BN stats changed");
+            assert_eq!((report.layers, bn_running_bytes(&det, "backbone.")), (total - skipped, before));
             report
         } else {
             recalibrate_bn_stats(&det, data.train.clone(), 64, 2, 0, 123, 2).unwrap()
         };
         assert!(
-            report.layers > 0 && report.batches == 2 && report.images == 4 && !report.restored_on_nonfinite
+            report.layers > 0
+                && report.batches == 2
+                && report.images == 4
+                && !report.restored_on_nonfinite
+                && !det.is_training()
+                && detector_param_bytes(&det) == params_before
+                && RunningStats::all_finite(&det).unwrap()
         );
-        assert!(!det.is_training(), "recalibrate_bn_stats must restore eval mode");
-        assert_eq!(detector_param_bytes(&det), params_before, "weights/gamma/beta must stay untouched");
-        assert!(RunningStats::all_finite(&det).unwrap());
-        // Every BN running_mean and running_var must have moved away from the sentinel (99, 77) and stay >= 0.
         det.for_each_module(&mut |name, m| {
             if !frozen(name)
                 && let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>()
             {
                 let (rm, rv) = (f32v(&bn.running_mean), f32v(&bn.running_var));
-                assert!(rm.iter().all(|v| v.is_finite()) && rv.iter().all(|v| v.is_finite() && *v >= 0.0));
                 assert!(
-                    rm.iter().any(|&v| (v - 99.0).abs() > 1e-2)
+                    rm.iter().all(|v| v.is_finite())
+                        && rv.iter().all(|v| v.is_finite() && *v >= 0.0)
+                        && rm.iter().any(|&v| (v - 99.0).abs() > 1e-2)
                         && rv.iter().any(|&v| (v - 77.0).abs() > 1e-2),
                     "BN layer {name} did not update"
                 );
@@ -382,23 +396,20 @@ fn check_recalibration(data: &TrainData, freeze_backbone: bool) {
         if freeze_backbone {
             continue;
         }
-        // Non-finite guard: corrupt a conv weight with NaN and verify snapshot rollback preserves finite BN stats.
         let before_nan = bn_running_bytes(&det, "");
-        let first_conv_weight = det
-            .named_parameters()
-            .into_iter()
-            .find(|(n, _)| n.ends_with(".conv.weight"))
-            .map(|(_, t)| t)
-            .expect("conv weight");
+        let first_conv_weight =
+            det.named_parameters().into_iter().find(|(n, _)| n.ends_with(".conv.weight")).unwrap().1;
         {
             let _g = folo_core::no_grad();
             folo_nn::init::constant_(&first_conv_weight, f32::NAN).unwrap();
         }
         let nan_rep = recalibrate_bn_stats(&det, data.train.clone(), 64, 2, 0, 123, 1).unwrap();
         assert!(
-            nan_rep.restored_on_nonfinite && !det.is_training() && RunningStats::all_finite(&det).unwrap()
+            nan_rep.restored_on_nonfinite
+                && !det.is_training()
+                && RunningStats::all_finite(&det).unwrap()
+                && bn_running_bytes(&det, "") == before_nan
         );
-        assert_eq!(bn_running_bytes(&det, ""), before_nan, "BN buffers were not restored");
     }
 }
 
@@ -516,7 +527,7 @@ fn bn_freeze_close_mosaic_skips_ema_bn_recalibrate_and_keeps_stats_aligned() {
     assert_eq!(bn_running_bytes(baseline.detector(), ""), frozen_live_bn);
     assert_eq!(
         snap_bytes(guarded.ema_detector().unwrap(), ""),
-        snap_bytes(baseline.ema_detector().unwrap(), ""),
+        snap_bytes(baseline.ema_detector().unwrap(), "")
     );
     assert_skipped(logs, 3..=4);
 
@@ -532,7 +543,7 @@ fn ema_bn_recalibrate_runs_when_bn_freeze_close_mosaic_is_false() {
     let (baseline, recal, logs) = compare_recalibration(closed_mosaic(4, false), &data);
     assert_ne!(
         bn_running_bytes(recal.ema_detector().unwrap(), ""),
-        bn_running_bytes(baseline.ema_detector().unwrap(), ""),
+        bn_running_bytes(baseline.ema_detector().unwrap(), "")
     );
     assert!(RunningStats::all_finite(recal.ema_detector().unwrap()).unwrap());
     for ep in [3, 4] {
@@ -552,16 +563,10 @@ fn ema_bn_recalibrate_preserves_frozen_backbone_during_freeze_backbone_epochs() 
     let mut cfg_base = small_cfg(OptimizerChoice::Musgd);
     (cfg_base.epochs, cfg_base.freeze_backbone_epochs) = (1, 1);
     let (tr_base, tr_recal, logs) = compare_recalibration(cfg_base, &data);
-    assert_eq!(
-        snap_bytes(tr_recal.ema_detector().unwrap(), "backbone."),
-        snap_bytes(tr_base.ema_detector().unwrap(), "backbone."),
-    );
+    let (eb, er) = (tr_base.ema_detector().unwrap(), tr_recal.ema_detector().unwrap());
+    assert_eq!(snap_bytes(er, "backbone."), snap_bytes(eb, "backbone."));
     for prefix in ["neck.", "head."] {
-        assert_ne!(
-            bn_running_bytes(tr_recal.ema_detector().unwrap(), prefix),
-            bn_running_bytes(tr_base.ema_detector().unwrap(), prefix),
-            "{prefix} EMA BN stats should recalibrate"
-        );
+        assert_ne!(bn_running_bytes(er, prefix), bn_running_bytes(eb, prefix), "{prefix}");
     }
     assert_info_log(
         &logs,
@@ -569,11 +574,11 @@ fn ema_bn_recalibrate_preserves_frozen_backbone_during_freeze_backbone_epochs() 
         None,
     );
 
-    let cfg = TrainConfig { freeze_backbone_epochs: 2, ..closed_mosaic(2, true) };
-    let (t_both_base, t_both_recal, both_logs) = compare_recalibration(cfg, &data);
+    let (t_both_base, t_both_recal, both_logs) =
+        compare_recalibration(TrainConfig { freeze_backbone_epochs: 2, ..closed_mosaic(2, true) }, &data);
     assert_eq!(
         snap_bytes(t_both_recal.ema_detector().unwrap(), ""),
-        snap_bytes(t_both_base.ema_detector().unwrap(), ""),
+        snap_bytes(t_both_base.ema_detector().unwrap(), "")
     );
     assert_skipped(both_logs, [2]);
 }
@@ -636,13 +641,7 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
         let mut cfg = tiny_v2_cfg();
         (cfg.transfer_match_classes, cfg.transfer_load_ema, cfg.ema, cfg.loss.mal_gamma) =
             (true, load_ema, true, 1.5);
-        let tr = Trainer::new(
-            cfg,
-            dst_data.clone(),
-            TrainOptions { weights: Some(ckpt.clone()), ..Default::default() },
-        )
-        .unwrap();
-
+        let tr = trainer_with_weights(cfg, dst_data.clone(), &ckpt);
         assert!(tr.pending_logs.iter().any(|(_, m)| {
             m.contains("partially transferred 8 classification output tensors by class name")
                 && !m.contains("keep their fresh initialisation")
@@ -651,7 +650,6 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
             m.contains("matched 3 of 4 classes by name across 8 classification output tensors")
         }));
 
-        // Both live and EMA detectors must carry the exact matched rows AND retain focal prior on row 2.
         for det in [tr.detector(), tr.ema_detector().unwrap()] {
             let params: std::collections::HashMap<_, _> = det.named_parameters().into_iter().collect();
             let check_rows = |v: &[f32], stride: usize, row2: Option<f32>, tag: &str| {
@@ -674,12 +672,9 @@ fn trainer_transfer_match_classes_populates_live_ema_preserves_focal_prior_and_l
         }
     }
 
-    // With `transfer_match_classes = false` (default), class outputs keep focal prior everywhere and no
-    // class-match log line is emitted.
     let mut cfg_off = tiny_v2_cfg();
     cfg_off.loss.mal_gamma = 1.5;
-    let tr_off =
-        Trainer::new(cfg_off, dst_data, TrainOptions { weights: Some(ckpt), ..Default::default() }).unwrap();
+    let tr_off = trainer_with_weights(cfg_off, dst_data, &ckpt);
     assert!(!tr_off.pending_logs.iter().any(|(_, msg)| msg.contains("matched ")));
     let p3_b = f32v(
         &tr_off

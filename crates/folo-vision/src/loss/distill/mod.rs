@@ -182,16 +182,15 @@ impl DistillConfig {
                 });
             }
         }
-        if let Some(dir) = &self.vfm_dir
-            && dir.trim().is_empty()
-        {
+        if self.vfm_dir.as_deref().is_some_and(|d| d.trim().is_empty()) {
             return Err("distill.vfm_dir must not be empty".into());
         }
-        if self.vfm_gain > 0.0 && !self.has_vfm_dir() {
-            return Err("distill.vfm_gain > 0 requires distill.vfm_dir to be set".into());
-        }
-        if self.vfm_p4_gain > 0.0 && !self.has_vfm_dir() {
-            return Err("distill.vfm_p4_gain > 0 requires distill.vfm_dir to be set".into());
+        for (name, on) in
+            [("distill.vfm_gain", self.vfm_gain > 0.0), ("distill.vfm_p4_gain", self.vfm_p4_gain > 0.0)]
+        {
+            if on && !self.has_vfm_dir() {
+                return Err(format!("{name} > 0 requires distill.vfm_dir to be set"));
+            }
         }
         if !self.has_any_active_term() {
             return Err(
@@ -200,17 +199,15 @@ impl DistillConfig {
             );
         }
         if !self.has_teacher() {
-            if self.cwd_gain > 0.0 {
-                return Err("distill.cwd_gain > 0 requires distill.teacher to be set".into());
-            }
-            if self.cross_kd_gain > 0.0 {
-                return Err("distill.cross_kd_gain > 0 requires distill.teacher to be set".into());
-            }
-            if self.iou_gain > 0.0 {
-                return Err("distill.iou_gain > 0 requires distill.teacher to be set".into());
-            }
-            if self.teacher_weights.is_some() {
-                return Err("distill.teacher_weights requires distill.teacher to be set".into());
+            for (desc, on) in [
+                ("distill.cwd_gain > 0", self.cwd_gain > 0.0),
+                ("distill.cross_kd_gain > 0", self.cross_kd_gain > 0.0),
+                ("distill.iou_gain > 0", self.iou_gain > 0.0),
+                ("distill.teacher_weights", self.teacher_weights.is_some()),
+            ] {
+                if on {
+                    return Err(format!("{desc} requires distill.teacher to be set"));
+                }
             }
         }
         if let Some(ws) = &self.teacher_weights {

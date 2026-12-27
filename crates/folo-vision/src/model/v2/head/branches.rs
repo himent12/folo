@@ -120,9 +120,7 @@ impl BoxBranchV2 {
     /// Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>, feat [B, c_box, H, W])`
     /// where `feat` is the post-`conv1` tensor consumed by [`super::super::fdr::LoopedFdrHead`].
     pub fn forward_box_iou_with_feat(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>, Tensor)> {
-        let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
-        let box_raw = self.out.forward(&feat)?;
-        let iou_raw = self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose()?;
+        let (box_raw, iou_raw, _, feat) = self.forward_with_cross_and_box_feat(x)?;
         Ok((box_raw, iou_raw, feat))
     }
 
@@ -149,21 +147,18 @@ impl BoxBranchV2 {
     /// weights strictly frozen (detached, zero parameter gradients, no BN stat updates) while preserving
     /// autograd gradients back into `mid`.
     pub fn forward_tail_frozen(&self, mid: &Tensor) -> Result<Tensor> {
-        let feat = rep_conv_frozen(&self.conv1, mid)?;
-        conv2d_frozen(&self.out, &feat, Activation::Identity)
+        conv2d_frozen(&self.out, &rep_conv_frozen(&self.conv1, mid)?, Activation::Identity)
     }
 
     /// Forward returning `(box_logits [B, 4·reg_max, H, W], feat [B, c_box, H, W])` without computing `iou_out`.
     pub(crate) fn forward_box_only_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
-        let box_raw = self.out.forward(&feat)?;
-        Ok((box_raw, feat))
+        Ok((self.out.forward(&feat)?, feat))
     }
 
     /// Forward returning only `box_logits [B, 4·reg_max, H, W]` without computing `iou_out`.
     pub fn forward_box_only(&self, x: &Tensor) -> Result<Tensor> {
-        let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
-        self.out.forward(&feat)
+        Ok(self.forward_box_only_with_feat(x)?.0)
     }
 }
 
@@ -203,12 +198,7 @@ impl ClsBranchV2 {
 
     /// Forward returning `(cls_logits [B, nc, H, W], pre_out_feat [B, c_cls, H, W])`.
     pub fn forward_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
-        let h = match &self.align {
-            Some(a) => a.forward(x)?,
-            None => x.clone(),
-        };
-        let feat = self.conv0.forward(&h)?;
-        let logits = self.out.forward(&feat)?;
+        let (logits, _, feat) = self.forward_with_cross_and_cls_feat(x)?;
         Ok((logits, feat))
     }
 
@@ -220,8 +210,7 @@ impl ClsBranchV2 {
             None => x.clone(),
         };
         let feat = self.conv0.forward(&aligned)?;
-        let logits = self.out.forward(&feat)?;
-        Ok((logits, aligned, feat))
+        Ok((self.out.forward(&feat)?, aligned, feat))
     }
 
     /// Forward returning `(cls_logits [B, nc, H, W], cross_feat [B, c_cls, H, W])` where `cross_feat` is
@@ -235,8 +224,7 @@ impl ClsBranchV2 {
     /// weights strictly frozen (detached, zero parameter gradients, no BN stat updates) while preserving
     /// autograd gradients back into `aligned`.
     pub fn forward_tail_frozen(&self, aligned: &Tensor) -> Result<Tensor> {
-        let feat = rep_conv_frozen(&self.conv0, aligned)?;
-        conv2d_frozen(&self.out, &feat, Activation::Identity)
+        conv2d_frozen(&self.out, &rep_conv_frozen(&self.conv0, aligned)?, Activation::Identity)
     }
 }
 

@@ -16,7 +16,7 @@ use crate::model::attn_simd::with_stack_or_heap;
 use crate::model::quant::cache::BoundaryGrids;
 use crate::model::quant::walk::{self, Exec};
 use crate::model::quant::{ConvView, int8_able_view, spd_stem_int8_able};
-use crate::model::v2::mhc::{scale_f32_plane, sum_f32_slice};
+use crate::model::v2::mhc::{f32_spatial_means, scale_f32_tensor};
 use crate::model::v2::{BirkhoffNeckMix, FoloV2Model, FullPadGate, StemV2, WsQARepConv3x3};
 
 type Spd4Group<'a> = (usize, (((&'a mut [u32], &'a mut [u32]), &'a mut [u32]), &'a mut [u32]));
@@ -134,29 +134,6 @@ fn space_to_depth2_c4(u: &QActU8<'_>, src_data: &[u32], out: &mut [u32]) {
                 .for_each(run_group);
         }
     }
-}
-
-fn f32_spatial_means(t: &Tensor, n: usize, c: usize, hw: usize) -> Result<Vec<f32>> {
-    let inv_hw = 1.0 / hw as f32;
-    let mut means = vec![0.0f32; n * c];
-    t.with_f32_slice(|fs| {
-        for (idx, dst) in means.iter_mut().enumerate() {
-            *dst = sum_f32_slice(&fs[idx * hw..(idx + 1) * hw]) * inv_hw;
-        }
-    })?;
-    Ok(means)
-}
-
-fn scale_f32_tensor(t: &Tensor, dims: [usize; 4], scales: &[f32]) -> Result<Tensor> {
-    let [n, c, h, w] = dims;
-    let hw = h * w;
-    let mut out = folo_core::cpu::take_buffer(n * c * hw);
-    t.with_f32_slice(|fs| {
-        for (idx, dst) in out.chunks_exact_mut(hw).enumerate() {
-            scale_f32_plane(&fs[idx * hw..(idx + 1) * hw], scales[idx], dst);
-        }
-    })?;
-    Ok(Tensor::from_vec(out, dims)?)
 }
 
 fn check_even_hw(h: usize, w: usize) -> Result<()> {

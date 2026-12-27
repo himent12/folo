@@ -104,11 +104,12 @@ fn train_resume_m4_zero_gt_and_single_class_e2e() {
 
     // Single-class (nc=1) O2O train -> ONNX -> int8 -> predict
     let nc1_dir = TestDir::new("harden-nc1");
+    let nc1_opts = TrainOptions { run_dir: Some(nc1_dir.to_path_buf()), ..Default::default() };
     assert_eq!(
         Trainer::new(
             TrainConfig { head: HeadMode::O2o, ..cpu_tiny_train_cfg(1) },
             tiny_data(4, 2, 1),
-            TrainOptions { run_dir: Some(nc1_dir.to_path_buf()), ..Default::default() }
+            nc1_opts
         )
         .unwrap()
         .run()
@@ -119,14 +120,10 @@ fn train_resume_m4_zero_gt_and_single_class_e2e() {
     let mf1 = ModelFile::open(nc1_dir.join("weights/last.folo")).unwrap();
     let (mut m1, _) = FoloModel::from_file(&mf1, Purpose::Inference).unwrap();
     m1.fuse().unwrap();
-    assert_eq!(
-        format!(
-            "{:?}",
-            export_file(&mf1, &OnnxOptions { decode: true, ..OnnxOptions::new(64) }).unwrap().outputs[0]
-                .shape[2]
-        ),
-        "Value(6)"
-    );
+    let out_dim =
+        export_file(&mf1, &OnnxOptions { decode: true, ..OnnxOptions::new(64) }).unwrap().outputs[0].shape[2]
+            .clone();
+    assert_eq!(format!("{out_dim:?}"), "Value(6)");
     m1.set_int8(Some(calibrate_v1(&m1, &rand_img_tensor(1, 64, 64, 77), Method::Percentile { p: 1e-3 })))
         .unwrap();
     let out1 = Predictor::new(m1, pcfg(64, 0.01, 300))

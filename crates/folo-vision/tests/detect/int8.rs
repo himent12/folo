@@ -175,16 +175,14 @@ fn int8_calibration_metadata_validation_and_cache_invalidation() {
     assert!(quant::calibrate(&m, std::iter::empty::<folo_nn::Result<Tensor>>, Method::MinMax).is_err());
     let mut c = quant::calib::Calibrator::new();
     c.observe(&m, &x).unwrap();
-    assert!(c.finish(Method::MinMax).is_err());
-    assert!(c.observe(&m, &rand_img_tensor(1, 40, 40, 13)).is_err());
+    assert!(c.finish(Method::MinMax).is_err() && c.observe(&m, &rand_img_tensor(1, 40, 40, 13)).is_err());
     c.next_pass();
     c.observe(&m, &x).unwrap();
     assert!(c.finish(Method::MinMax).unwrap_err().to_string().contains("observation failed"));
 
     // Cache invalidation on activation change, bias mutation, weight reload, and Precision::F32
-    let cal_nw = Calibration { weights: None, ..cal };
+    let (cal_nw, _g) = (Calibration { weights: None, ..cal }, no_grad());
     m.set_int8(Some(cal_nw.clone())).unwrap();
-    let _g = no_grad();
     m.forward(&x).unwrap();
     m.backbone.down2.act = folo_nn::Activation::Identity;
     let mut fresh = model(5);
@@ -338,8 +336,8 @@ fn sensitivity_policy_and_scratch_pool_reuse_and_recovery() {
     assert!(
         picked.contains(&"neck.out5.cv2".into())
             && picked.iter().map(|n| find(n).mac_fraction).sum::<f64>() <= policy.max_f32_mac_fraction + 1e-9
+            && picked.iter().all(|n| find(n).residual_partner.as_ref().is_none_or(|p| picked.contains(p)))
     );
-    assert!(picked.iter().all(|n| find(n).residual_partner.as_ref().is_none_or(|p| picked.contains(p))));
     let sens_cal = cal.clone().with_sensitivity_f32(&m, policy).unwrap();
     m.set_int8(Some(sens_cal.clone())).unwrap();
     check_v1_fq_exec(&m, &x, &sens_cal, "sens");
@@ -390,17 +388,13 @@ fn sensitivity_policy_and_scratch_pool_reuse_and_recovery() {
         .unwrap();
     assert_eq!((ze.folded_weight_sqnr_db, ze.score), (100.0, 0.0));
 
-    let plan = Int8Plan::new(cal.clone());
-    let _g = no_grad();
+    let (plan, _g) = (Int8Plan::new(cal.clone()), no_grad());
     let run = || folo_core::cpu::in_pool(|| quant::exec::features(&m, &plan, &x)).unwrap();
-    let (y1, s1) = (run(), plan.scratch_stats());
-    let (y2, s2) = (run(), plan.scratch_stats());
-    let (y3, s3) = (run(), plan.scratch_stats());
+    let ((y1, s1), (y2, s2), (y3, s3)) =
+        ((run(), plan.scratch_stats()), (run(), plan.scratch_stats()), (run(), plan.scratch_stats()));
     assert!(s1.allocs > 0 && s1.reuses > s1.allocs && s3.allocs == s2.allocs && s3.reuses > s2.reuses);
     assert_int8_steps_match(&y1, &y2, &cal, "pooled");
-    for i in 0..3 {
-        assert_bits_eq(&y1[i], &y3[i], "pooled fwd");
-    }
+    (0..3).for_each(|i| assert_bits_eq(&y1[i], &y3[i], "pooled fwd"));
     assert!(
         folo_core::cpu::in_pool(|| quant::exec::features(&m, &plan, &rand_img_tensor(1, 34, 34, 65)))
             .is_err()

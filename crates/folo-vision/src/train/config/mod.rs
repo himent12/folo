@@ -289,11 +289,11 @@ pub struct TrainConfig {
     #[serde(default = "default_one")]
     pub multi_scale_interval: usize,
     /// Opt-in mid-epoch snapshot & progress log interval in global optimizer steps (`0` disables).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub save_every_steps: u64,
     /// Opt-in number of most-recent unfused epoch weight snapshots (`weights/epoch_NNN.folo`) to
     /// retain for SWA model soups (`0` disables, valid `0..=100`; omitted from JSON when `0`).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub keep_last_epochs: u32,
     /// Opt-in class-balanced Repeat-Factor Sampling threshold `t` in `0.0..=1.0` (Gupta et al. 2019;
     /// `0.0` disables with zero overhead and is omitted from serialized JSON).
@@ -445,11 +445,8 @@ fn legacy_musgd_config() -> MuSgdConfig {
 fn default_one() -> usize {
     1
 }
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
+fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 /// `min(available cores, 16)`.
@@ -564,11 +561,7 @@ impl TrainConfig {
     /// Check every field against docs/API.md's limits and MODEL.md §8.1.
     pub fn validate(&self) -> Result<()> {
         macro_rules! check {
-            ($cond:expr, $($arg:tt)+) => {
-                if !$cond {
-                    return Err(Error::Config(format!($($arg)+)));
-                }
-            };
+            ($cond:expr, $($arg:tt)+) => { if !$cond { return Err(Error::Config(format!($($arg)+))); } };
         }
         let arch = super::auto_batch::parse_arch(&self.arch)?;
         check!(self.compact_box != Some(true) || arch == (false, "n"), "compact_box requires folo-n");
@@ -578,10 +571,30 @@ impl TrainConfig {
         }
         let (m, l) = (&self.musgd, &self.loss);
         let (lo, hi) = (super::MIN_AUTO_BATCH_UTILIZATION, super::MAX_AUTO_BATCH_UTILIZATION);
-        check!((1..=10_000).contains(&self.epochs), "epochs must be in 1..=10000, got {}", self.epochs);
-        check!((1..=1024).contains(&self.batch), "batch must be in 1..=1024, got {}", self.batch);
-        if let Some(margin) = self.dfl_margin {
-            check!(margin <= 4, "dfl_margin must be in 0..=4, got {margin}");
+        for (k, v, min, max) in [
+            ("epochs", self.epochs as usize, 1, 10_000),
+            ("batch", self.batch, 1, 1024),
+            ("val_batch", self.val_batch, 0, 4096),
+            ("auto_rule", self.auto_rule as usize, 1, AUTO_RULE as usize),
+            ("keep_last_epochs", self.keep_last_epochs as usize, 0, 100),
+        ] {
+            check!((min..=max).contains(&v), "{k} must be in {min}..={max}, got {v}");
+        }
+        for (k, v, max) in [
+            ("dfl_margin", self.dfl_margin.map(|x| x as usize), 4),
+            ("v2_fdr_loops", self.v2_fdr_loops, 8),
+            ("v2_aifi_layers", self.v2_aifi_layers, 4),
+        ] {
+            if let Some(v) = v {
+                check!(v <= max, "{k} must be in 0..={max}, got {v}");
+            }
+        }
+        for (k, v) in [
+            ("nbs", self.nbs),
+            ("restarts_cycles", self.restarts_cycles),
+            ("multi_scale_interval", self.multi_scale_interval),
+        ] {
+            check!(v >= 1, "{k} must be at least 1, got {v}");
         }
         check!(
             self.imgsz.is_multiple_of(32) && (64..=4096).contains(&self.imgsz),
@@ -593,28 +606,22 @@ impl TrainConfig {
         for (name, v) in [("momentum", self.momentum), ("warmup_momentum", self.warmup_momentum)] {
             check!((0.0..1.0).contains(&v), "{name} must be in [0, 1), got {v}");
         }
-        check!(self.nbs > 0, "nbs must be at least 1");
-        check!(self.val_batch <= 4096, "val_batch must be at most 4096, got {}", self.val_batch);
-        check!(
-            (1..=AUTO_RULE).contains(&self.auto_rule),
-            "auto_rule must be in 1..={AUTO_RULE}, got {}",
-            self.auto_rule
-        );
         check!(
             l.tal.topk > 0 && l.tal.topk2 != Some(0),
             "loss.tal.topk and loss.tal.topk2 must be at least 1"
         );
-        check!(
-            self.auto_batch_target.is_finite() && (lo..=hi).contains(&self.auto_batch_target),
-            "auto_batch_target must be a finite number in {lo}..={hi}, got {}",
-            self.auto_batch_target
-        );
-        check!(
-            self.wsd_decay_fraction.is_finite() && (0.01..=0.95).contains(&self.wsd_decay_fraction),
-            "wsd_decay_fraction must be a finite number in 0.01..=0.95, got {}",
-            self.wsd_decay_fraction
-        );
-        check!(self.restarts_cycles > 0, "restarts_cycles must be at least 1");
+        for (k, v, rlo, rhi) in [
+            ("auto_batch_target", self.auto_batch_target, lo, hi),
+            ("wsd_decay_fraction", self.wsd_decay_fraction as f64, 0.01, 0.95),
+            ("aux_head_gain", self.aux_head_gain as f64, 0.0, 10.0),
+            ("multi_scale", self.multi_scale as f64, 0.0, 0.5),
+            ("repeat_factor_t", self.repeat_factor_t as f64, 0.0, 1.0),
+        ] {
+            check!(
+                v.is_finite() && (rlo..=rhi).contains(&v),
+                "{k} must be a finite number in {rlo}..={rhi}, got {v}"
+            );
+        }
         check!(
             self.is_v2()
                 || ([
@@ -633,17 +640,6 @@ impl TrainConfig {
                     && self.v2_fdr_loops.is_none()
                     && self.v2_aifi_layers.is_none()),
             "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx apply only to folo2-* models"
-        );
-        if let Some(loops) = self.v2_fdr_loops {
-            check!(loops <= 8, "v2_fdr_loops must be in 0..=8, got {loops}");
-        }
-        if let Some(layers) = self.v2_aifi_layers {
-            check!(layers <= 4, "v2_aifi_layers must be in 0..=4, got {layers}");
-        }
-        check!(
-            self.aux_head_gain.is_finite() && (0.0..=10.0).contains(&self.aux_head_gain),
-            "aux_head_gain must be a finite number in 0..=10, got {}",
-            self.aux_head_gain
         );
         check!(
             self.aux_head_gain == 0.0 || self.is_v2(),
@@ -671,15 +667,12 @@ impl TrainConfig {
             ("loss.tal.beta", l.tal.beta as f64),
             ("loss.tal.min_box_size", l.tal.min_box_size as f64),
             ("iou_loss_gain", self.iou_loss_gain as f64),
-        ] {
-            check!(v.is_finite() && v >= 0.0, "{k} must be a finite number >= 0, got {v}");
-        }
-        for (k, v) in
-            [("wd_eff", self.wd_eff), ("transfer_bias_lr_cap", self.transfer_bias_lr_cap.map(f64::from))]
+        ]
+        .into_iter()
+        .chain(self.wd_eff.map(|v| ("wd_eff", v)))
+        .chain(self.transfer_bias_lr_cap.map(|v| ("transfer_bias_lr_cap", f64::from(v))))
         {
-            if let Some(v) = v {
-                check!(v.is_finite() && v >= 0.0, "{k} must be a finite number >= 0, got {v}");
-            }
+            check!(v.is_finite() && v >= 0.0, "{k} must be a finite number >= 0, got {v}");
         }
         for (k, v) in [
             ("loss.tal.eps", l.tal.eps as f64),
@@ -688,26 +681,6 @@ impl TrainConfig {
         ] {
             check!(v.is_finite() && v > 0.0, "{k} must be a finite number > 0, got {v}");
         }
-        check!(
-            self.multi_scale.is_finite() && (0.0..=0.5).contains(&self.multi_scale),
-            "multi_scale must be in 0..=0.5, got {}",
-            self.multi_scale
-        );
-        check!(
-            self.multi_scale_interval >= 1,
-            "multi_scale_interval must be at least 1, got {}",
-            self.multi_scale_interval
-        );
-        check!(
-            self.keep_last_epochs <= 100,
-            "keep_last_epochs must be in 0..=100, got {}",
-            self.keep_last_epochs
-        );
-        check!(
-            self.repeat_factor_t.is_finite() && (0.0..=1.0).contains(&self.repeat_factor_t),
-            "repeat_factor_t must be a finite number in 0..=1, got {}",
-            self.repeat_factor_t
-        );
         self.augment.validate().map_err(|e| Error::Config(format!("augment: {e}")))?;
         l.validate_params().map_err(Error::Config)?;
         if let Some(d) = &self.distill {

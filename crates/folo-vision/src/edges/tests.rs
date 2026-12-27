@@ -37,8 +37,7 @@ fn make_rgb0(img: &Image, lb: &Letterbox) -> Vec<u32> {
 #[test]
 fn batch_rows_read_their_own_pixels_and_padding() {
     let imgs = [pattern(), Image::new(89, 79, [20, 120, 52])];
-    let lbs =
-        imgs.each_ref().map(|img| Letterbox::compute(img.width, img.height, 96, 96, &Default::default()));
+    let lbs = imgs.each_ref().map(|im| Letterbox::compute(im.width, im.height, 96, 96, &Default::default()));
     let mut rows = [vec![candidate()], vec![candidate()]];
     refine_batch(&imgs.each_ref(), &lbs, &mut rows, None, None);
     assert_ne!(rows[0], rows[1]);
@@ -55,16 +54,14 @@ fn two_pixel_cutoff_precedes_unmapping() {
     let lb = Letterbox::compute(128, 128, 96, 96, &Default::default());
     let x = 52. + 3. / 262144.;
     let d = Detection { bbox: Xyxy::new(x, 18., x + 2., 52.), ..candidate() };
-    let rounded = lb.map_xyxy(lb.unmap_xyxy(d.bbox.to_array()));
-    assert!(good(d.bbox) && !good(Xyxy::from_array(rounded)));
+    assert!(good(d.bbox) && !good(Xyxy::from_array(lb.map_xyxy(lb.unmap_xyxy(d.bbox.to_array())))));
     let mut host = [vec![d]];
     refine_batch(&[&img], &[lb], &mut host, None, None);
     let meta = ImageMeta { index: 0, orig_size: lb.orig, ratio: lb.ratio, pad: lb.pad };
-    let pixels = [20, 120, 52].into_iter().flat_map(|v| std::iter::repeat_n(v, 96 * 96)).collect::<Vec<_>>();
+    let pixels: Vec<u8> = [20, 120, 52].into_iter().flat_map(|v| std::iter::repeat_n(v, 96 * 96)).collect();
     let mut net = [d];
     refine_planar(&pixels, 96, &meta, &mut net, None, None);
-    assert_ne!(net[0], d);
-    assert_eq!(host[0], net);
+    assert!(net[0] != d && host[0] == net);
 }
 
 #[test]
@@ -296,25 +293,22 @@ fn multi_image_planar_f32_and_rgb0_batches_match_reference_with_distinct_padding
 
     let mut want = init_dets.clone();
     refine_batch(&imgs, &lbs, &mut want, None, None);
-
     let plane = w * h;
-    let mut batch_f32 = vec![0f32; imgs.len() * 3 * plane];
-    let mut batch_rgb0 = vec![0u32; imgs.len() * plane];
-    for ((im, lb), i) in imgs.iter().zip(&lbs).zip(0..imgs.len()) {
+    let (mut batch_f32, mut batch_rgb0) =
+        (vec![0f32; imgs.len() * 3 * plane], vec![0u32; imgs.len() * plane]);
+    for (i, (im, lb)) in imgs.iter().zip(&lbs).enumerate() {
         lb.apply_planar_f32(im, 114, 1.0 / 255.0, &mut batch_f32[i * 3 * plane..(i + 1) * 3 * plane]);
         lb.apply_rgb0_u8(im, 114, &mut batch_rgb0[i * plane..(i + 1) * plane]);
     }
-
-    let mut got_f32 = init_dets.clone();
+    let (mut got_f32, mut got_rgb0) = (init_dets.clone(), init_dets);
     refine_batch_planar_f32(&batch_f32, h, w, &lbs, &mut got_f32, None, None);
-    let mut got_rgb0 = init_dets;
     refine_batch_rgb0(&batch_rgb0, h, w, &lbs, &mut got_rgb0, None, None);
-
-    assert_eq!(got_f32, want);
-    assert_eq!(got_rgb0, want);
-    // Ensure distinct images produced distinct refinements (no cross-image buffer aliasing).
-    assert_ne!(got_f32[0][0].bbox, got_f32[1][0].bbox);
-    assert_ne!(got_f32[1][0].bbox, got_f32[2][0].bbox);
+    assert!(
+        got_f32 == want
+            && got_rgb0 == want
+            && got_f32[0][0].bbox != got_f32[1][0].bbox
+            && got_f32[1][0].bbox != got_f32[2][0].bbox
+    );
 }
 
 fn planar_u8(img: &Image, lb: &Letterbox, pad: u8) -> (ImageMeta, Vec<u8>) {
@@ -413,53 +407,43 @@ fn loaded_edge_table_builtin_roundtrip_fingerprint_and_bit_exact_parity() {
     std::fs::write(&path, &json).unwrap();
     assert_eq!(LoadedEdgeTable::from_json_file(&path).unwrap(), builtin);
 
-    // Fingerprint format, `-0.0` normalization, and sensitivity to any field change.
     let fp = builtin.fingerprint();
     assert_eq!(fp, "box-edges-v1:597e7e8fea2a233b394cfbad1c88cbe6");
-    let mut neg_zero = builtin.clone();
-    neg_zero.center[3] = -0.0;
-    assert_eq!(neg_zero.fingerprint(), fp);
-    let mut changed = builtin.clone();
-    changed.offset += 0.25;
-    assert_ne!(changed.fingerprint(), fp);
+    let (mut neg_zero, mut changed) = (builtin.clone(), builtin);
+    (neg_zero.center[3], changed.offset) = (-0.0, changed.offset + 0.25);
+    assert!(neg_zero.fingerprint() == fp && changed.fingerprint() != fp);
 
-    // Direct projection parity on both scalar and AVX2+FMA paths.
     let (p_def, p_tbl) = (EdgeParams::from_option(None), EdgeParams::from_option(Some(&parsed)));
     let x: [[f32; COLS]; 4] =
         std::array::from_fn(|s| std::array::from_fn(|i| ((i * 19 + s * 37) % 73) as f32 / 10. - 3.5));
     let linked: [[f32; 144]; 4] =
         std::array::from_fn(|s| std::array::from_fn(|i| ((i * 23 + s * 17) % 89) as f32 / 11. - 4.));
-    assert_eq!(
-        project_scalar(&x, p_def.side, p_def.side_scale, p_def.side_bias),
-        project_scalar(&x, p_tbl.side, p_tbl.side_scale, p_tbl.side_bias)
-    );
-    assert_eq!(
-        project(&x, p_def.side, p_def.side_scale, p_def.side_bias),
-        project(&x, p_tbl.side, p_tbl.side_scale, p_tbl.side_bias)
-    );
-    assert_eq!(
-        project_scalar(&linked, p_def.box_w, p_def.box_scale, p_def.box_bias),
-        project_scalar(&linked, p_tbl.box_w, p_tbl.box_scale, p_tbl.box_bias)
-    );
-    assert_eq!(
-        project(&linked, p_def.box_w, p_def.box_scale, p_def.box_bias),
-        project(&linked, p_tbl.box_w, p_tbl.box_scale, p_tbl.box_bias)
-    );
+    for f in [project_scalar::<COLS, EDGE_SIDE_HIDDEN>, project::<COLS, EDGE_SIDE_HIDDEN>] {
+        assert_eq!(
+            f(&x, p_def.side, p_def.side_scale, p_def.side_bias),
+            f(&x, p_tbl.side, p_tbl.side_scale, p_tbl.side_bias)
+        );
+    }
+    for f in [project_scalar::<EDGE_BOX_INPUT, EDGE_BOX_HIDDEN>, project::<EDGE_BOX_INPUT, EDGE_BOX_HIDDEN>] {
+        assert_eq!(
+            f(&linked, p_def.box_w, p_def.box_scale, p_def.box_bias),
+            f(&linked, p_tbl.box_w, p_tbl.box_scale, p_tbl.box_bias)
+        );
+    }
 
-    // Bit-for-bit box refinement parity across RGB, planar_f32, rgb0, and planar_u8 layouts.
     let img = pattern();
     let lb = Letterbox::compute(img.width, img.height, 128, 128, &Default::default());
     let init = [map_det(&lb, 0.85, 0, [13., 5.125, 81., 50.5]), map_det(&lb, 0.72, 3, [10., 8., 28., 22.])];
-    let mut ref_rgb = init;
-    refine_image_boxes(&img, &lb, &mut ref_rgb);
-    let mut tbl_rgb = init;
+    let (mut ref_rgb, mut tbl_rgb) = (init, init);
     let opts = EdgeRefineOptions { max_area_frac: None, table: Some(&parsed) };
+    refine_image_boxes(&img, &lb, &mut ref_rgb);
     refine_image_boxes_with_options(&img, &lb, &mut tbl_rgb, opts).unwrap();
     for (a, b) in ref_rgb.iter().zip(&tbl_rgb) {
-        assert_eq!(a.bbox.to_array().map(f32::to_bits), b.bbox.to_array().map(f32::to_bits));
-        assert_eq!((a.score, a.class), (b.score, b.class));
+        assert_eq!(
+            (a.bbox.to_array().map(f32::to_bits), a.score, a.class),
+            (b.bbox.to_array().map(f32::to_bits), b.score, b.class)
+        );
     }
-
     check_layouts(&img, lb, init, ref_rgb, opts);
 }
 
@@ -469,23 +453,20 @@ fn custom_edge_table_changes_boxes_cleanly_across_all_layouts() {
     let lb = Letterbox::compute(img.width, img.height, 128, 128, &Default::default());
     let init = [map_det(&lb, 0.88, 2, [13., 5.125, 81., 50.5]), map_det(&lb, 0.64, 7, [14., 10., 36., 28.])];
     let custom = custom_table();
-
-    let mut default_out = init;
-    refine_image_boxes(&img, &lb, &mut default_out);
-
-    let mut custom_rgb = init;
+    let (mut default_out, mut custom_rgb) = (init, init);
     let opts = EdgeRefineOptions { max_area_frac: None, table: Some(&custom) };
+    refine_image_boxes(&img, &lb, &mut default_out);
     refine_image_boxes_with_options(&img, &lb, &mut custom_rgb, opts).unwrap();
-    assert_eq!(custom_rgb.len(), init.len());
     for ((orig, def), got) in init.iter().zip(&default_out).zip(&custom_rgb) {
-        assert_eq!((got.class, got.score), (orig.class, orig.score));
-        assert_ne!(got.bbox, def.bbox, "custom edge table must shift boxes differently");
-        assert!(got.bbox.area() > 0. && got.bbox.to_array().iter().all(|v| v.is_finite()));
+        assert!(
+            (got.class, got.score) == (orig.class, orig.score)
+                && got.bbox != def.bbox
+                && got.bbox.area() > 0.
+                && got.bbox.to_array().iter().all(|v| v.is_finite())
+        );
     }
-
     check_layouts(&img, lb, init, custom_rgb, opts);
 
-    // Extreme finite weights that overflow internal products must never emit NaN coordinates.
     let mut extreme = LoadedEdgeTable::builtin();
     extreme.box_bias = [1e38; EDGE_BOX_HIDDEN];
     extreme.out = std::array::from_fn(|i| if i % 2 == 0 { 1e38 } else { -1e38 });
@@ -497,9 +478,9 @@ fn custom_edge_table_changes_boxes_cleanly_across_all_layouts() {
         EdgeRefineOptions { max_area_frac: None, table: Some(&extreme) },
     )
     .unwrap();
-    for d in &extreme_out {
-        assert!(d.bbox.to_array().iter().all(|v| v.is_finite()) && d.bbox.area() > 0.);
-    }
+    assert!(
+        extreme_out.iter().all(|d| d.bbox.to_array().iter().all(|v| v.is_finite()) && d.bbox.area() > 0.)
+    );
 }
 
 #[test]
@@ -596,44 +577,43 @@ fn edge_table_config_validation_and_end_to_end_predictor_and_val() {
     let profile = det.checkpoint_profile();
 
     // 1. Preset resolution: edge_table without refine_edges fails; with refine_edges succeeds & tracks override.
-    let err = resolve_inference(
-        &profile,
-        Some(folo_api::InferencePreset::Balanced),
-        folo_api::InferenceTask::Predict,
-        &PresetOverrides { edge_table: Some(Arc::clone(&custom_arc)), ..Default::default() },
-    )
-    .unwrap_err();
-    assert!(matches!(err, crate::Error::Config(_)), "{err:?}");
-
+    let resolve_ov =
+        |preset, ov| resolve_inference(&profile, Some(preset), folo_api::InferenceTask::Predict, &ov);
+    assert!(matches!(
+        resolve_ov(
+            folo_api::InferencePreset::Balanced,
+            PresetOverrides { edge_table: Some(Arc::clone(&custom_arc)), ..Default::default() }
+        ),
+        Err(crate::Error::Config(_))
+    ));
     let resolve = |table| {
-        let ov = PresetOverrides {
-            imgsz: Some(64),
-            conf: Some(0.0),
-            refine_edges: Some(true),
-            edge_table: Some(table),
-            ..Default::default()
-        };
-        resolve_inference(
-            &profile,
-            Some(folo_api::InferencePreset::Fast),
-            folo_api::InferenceTask::Predict,
-            &ov,
+        resolve_ov(
+            folo_api::InferencePreset::Fast,
+            PresetOverrides {
+                imgsz: Some(64),
+                conf: Some(0.0),
+                refine_edges: Some(true),
+                edge_table: Some(table),
+                ..Default::default()
+            },
         )
         .unwrap()
     };
     let res_custom = resolve(custom_arc.clone());
     assert!(res_custom.overrides.iter().any(|o| o == "edge_table"));
-    assert_eq!(res_custom.edge_table.as_deref(), Some(custom_arc.as_ref()));
-    assert_eq!(res_custom.predict_config().edge_table.as_deref(), Some(custom_arc.as_ref()));
-    assert_eq!(res_custom.val_config(1).edge_table.as_deref(), Some(custom_arc.as_ref()));
+    assert_eq!(
+        [
+            res_custom.edge_table.as_deref(),
+            res_custom.predict_config().edge_table.as_deref(),
+            res_custom.val_config(1).edge_table.as_deref()
+        ],
+        [Some(custom_arc.as_ref()); 3]
+    );
 
     // Value-equality check across distinct Arc allocations.
-    let res_same = resolve(Arc::new((*custom_arc).clone()));
-    let res_builtin = resolve(builtin_arc.clone());
-    assert_eq!(res_custom, res_same);
-    assert!(res_custom.same_execution_as(&res_same));
-    assert_ne!(res_custom, res_builtin);
-    assert!(!res_custom.same_execution_as(&res_builtin));
+    let (res_same, res_builtin) = (resolve(Arc::new((*custom_arc).clone())), resolve(builtin_arc.clone()));
+    assert!(res_custom == res_same && res_custom.same_execution_as(&res_same));
+    assert!(res_custom != res_builtin && !res_custom.same_execution_as(&res_builtin));
 
     // 2. PredictConfig & Predictor: edge_table without refine_edges fails; with refine_edges applies custom table.
     let mut bad_tbl = LoadedEdgeTable::builtin();

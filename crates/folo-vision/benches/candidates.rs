@@ -121,18 +121,17 @@ fn main() {
     for p in &paths {
         let x = prepare(p);
         let (h, w) = (x.dims()[2], x.dims()[3]);
-        let anchors = model.anchors(h, w);
         let cands = model.predict_candidates(&x, &nms).expect("candidates");
         let c = &cands[0];
-        for (l, n) in level_counts(&anchors, c).into_iter().enumerate() {
-            per_level[l].push(n);
+        for (dst, n) in per_level.iter_mut().zip(level_counts(&model.anchors(h, w), c)) {
+            dst.push(n);
         }
         total.push(c.cands.len());
         if let Some(u) = &unplanned {
             let want = u.model().predict_candidates(&x, &nms).expect("candidates");
             if cand_bits(c) != cand_bits(&want[0]) {
                 mismatched += 1;
-                println!("MISMATCH {} ({}x{})", p.display(), w, h);
+                println!("MISMATCH {} ({w}x{h})", p.display());
             }
         }
         if verify {

@@ -77,7 +77,6 @@ fn o2o_assignment_schedule_and_dual_loss_grad_check() {
         assert!((o2m_weight(ep, total) as f64 - want).abs() < 1e-6);
     }
 
-    // Dual loss value, items, analytic grads, and finite-difference grad check
     let anchors = make_anchors(32, 32, &[8, 16], 0.5);
     let (a_len, mut rng) = (anchors.len(), CoreRng::seed(11));
     let mut pair = || {
@@ -163,7 +162,6 @@ fn o2o_grad_routing_names_io_transfer_and_topk_postproc() {
         assert_eq!(grad_nonzero(&g, &named("backbone.stem.conv.weight")), !detach);
     }
 
-    // Reserved tensor names + branch selection
     let (mut m2m, mut m2o) = (
         FoloModel::new(v1_head_cfg("n", 3, "o2m")).unwrap(),
         FoloModel::new(v1_head_cfg("n", 3, "o2o")).unwrap(),
@@ -176,9 +174,7 @@ fn o2o_grad_routing_names_io_transfer_and_topk_postproc() {
             && !m2m.has_o2o()
     );
     perturb(&m2o, 9);
-    for (x, y) in a.iter().zip(&b) {
-        folo_nn::init::copy_(&x.tensor, &y.tensor).unwrap();
-    }
+    a.iter().zip(&b).for_each(|(x, y)| folo_nn::init::copy_(&x.tensor, &y.tensor).unwrap());
     m2m.eval();
     m2o.eval();
     let (_g, x) = (no_grad(), rand_img_tensor(1, 64, 96, 2));
@@ -191,7 +187,6 @@ fn o2o_grad_routing_names_io_transfer_and_topk_postproc() {
             && m2m.set_head_mode(HeadMode::O2o).is_err()
     );
 
-    // .folo round trip (raw + fused export) + o2m -> o2o transfer + o2m compatibility
     m2o.set_head_mode(HeadMode::O2o).unwrap();
     let (path, fused_p, o2m_p) = (
         TestFile::new("o2o", "rt.folo"),

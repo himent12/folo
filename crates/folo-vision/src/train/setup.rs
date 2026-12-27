@@ -111,8 +111,7 @@ fn init_tiny_boxes(model: &Detector, area: f64) -> Result<()> {
     let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
     for _ in 0..48 {
         let q = (lo + hi) * 0.5;
-        let residual = (0..bins).rev().fold(0.0, |acc, k| acc * q + (k as f64 - mean));
-        if residual > 0.0 {
+        if (0..bins).rev().fold(0.0, |acc, k| acc * q + (k as f64 - mean)) > 0.0 {
             hi = q;
         } else {
             lo = q;
@@ -124,13 +123,11 @@ fn init_tiny_boxes(model: &Detector, area: f64) -> Result<()> {
         .collect();
     let src = folo_core::Tensor::from_vec(logits, [4 * bins])?;
     let _guard = folo_core::no_grad();
-    // V1 has separate one-to-one box projections. V2 shares its boxes.
     for i in 0..model.strides().len() {
         let (main, extra) = match model {
-            Detector::V1(m) => (
-                &m.head.levels[i].box_branch.out,
-                m.head.o2o.as_ref().map(|levels| &levels[i].box_branch.out),
-            ),
+            Detector::V1(m) => {
+                (&m.head.levels[i].box_branch.out, m.head.o2o.as_ref().map(|lv| &lv[i].box_branch.out))
+            }
             Detector::V2(m) => (&m.head.levels[i].box_branch.out, None),
         };
         for proj in std::iter::once(main).chain(extra) {
@@ -172,33 +169,21 @@ impl Trainer {
             let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);
             (cfg.is_v2() && src.is_v2() && src.scale == scale).then(|| {
                 let mut mc = ModelConfig::new_v2_spec(scale, data.classes.len(), src.spec).ok()?;
-                (
-                    mc.head,
-                    mc.iou_head,
-                    mc.spd_stem,
-                    mc.plus,
-                    mc.fullpad,
-                    mc.fdr_loops,
-                    mc.mhc_neck,
-                    mc.wide_p5,
-                    mc.spatial_pe,
-                    mc.area_attn,
-                    mc.aifi_layers,
-                    mc.fdr_cls_ctx,
-                ) = (
-                    cfg.head.as_str().into(),
-                    src.iou_head,
-                    src.spd_stem,
-                    src.plus,
-                    src.fullpad,
-                    src.fdr_loops,
-                    src.mhc_neck,
-                    src.wide_p5,
-                    src.spatial_pe,
-                    src.area_attn,
-                    src.aifi_layers,
-                    src.fdr_cls_ctx,
-                );
+                mc = ModelConfig {
+                    head: cfg.head.as_str().into(),
+                    iou_head: src.iou_head,
+                    spd_stem: src.spd_stem,
+                    plus: src.plus,
+                    fullpad: src.fullpad,
+                    fdr_loops: src.fdr_loops,
+                    mhc_neck: src.mhc_neck,
+                    wide_p5: src.wide_p5,
+                    spatial_pe: src.spatial_pe,
+                    area_attn: src.area_attn,
+                    aifi_layers: src.aifi_layers,
+                    fdr_cls_ctx: src.fdr_cls_ctx,
+                    ..mc
+                };
                 apply_v2_overrides(&cfg, &mut mc);
                 Some(mc)
             })?
@@ -213,7 +198,7 @@ impl Trainer {
             )?;
             if t.cfg.gauge_norm {
                 let gn = super::gauge::apply_floor_gauge_norm(&t.model)?;
-                let rep_note = if gn.rep_layers_visited > 0 {
+                let rep = if gn.rep_layers_visited > 0 {
                     format!(" ({}/{} WS-QARepConv3x3)", gn.rep_layers_rescaled, gn.rep_layers_visited)
                 } else {
                     String::new()
@@ -221,7 +206,7 @@ impl Trainer {
                 t.pending_logs.push((
                     LogLevel::Info,
                     format!(
-                        "floor gauge norm: rescaled {}/{} channels across {}/{} Conv+BN layers{rep_note}",
+                        "floor gauge norm: rescaled {}/{} channels across {}/{} Conv+BN layers{rep}",
                         gn.channels_rescaled, gn.total_channels, gn.layers_rescaled, gn.layers_visited
                     ),
                 ));
@@ -229,8 +214,8 @@ impl Trainer {
             if let Some(ema) = &mut t.ema {
                 ema.reset(&t.model)?;
             }
-            let sliced = class_report.map_or(0, |cr| cr.tensors_sliced);
-            let total = t.model.named_tensors().len();
+            let (sliced, total) =
+                (class_report.map_or(0, |cr| cr.tensors_sliced), t.model.named_tensors().len());
             let kept = total.saturating_sub(report.loaded.len()).saturating_sub(sliced);
             let unused = report.skipped.len().saturating_sub(sliced);
             let src_note = if report.source == Source::Ema { " (EMA)" } else { "" };
@@ -254,24 +239,21 @@ impl Trainer {
                 }
             }
             t.pending_logs.push((LogLevel::Info, line));
-            if let Some(cr) = class_report {
-                if cr.tensors_sliced > 0 {
-                    t.pending_logs.push((
-                        LogLevel::Info,
-                        format!(
-                            "matched {} of {} classes by name across {} classification output tensors",
-                            cr.matched_classes, cr.target_classes, cr.tensors_sliced
-                        ),
-                    ));
-                } else if file.metadata().classes != t.model.classes() {
-                    t.pending_logs.push((
-                        LogLevel::Info,
-                        format!(
-                            "matched {} of {} classes by name; classification output tensors keep their fresh initialisation",
-                            cr.matched_classes, cr.target_classes
-                        ),
-                    ));
-                }
+            if let Some(cr) = class_report
+                && (cr.tensors_sliced > 0 || file.metadata().classes != t.model.classes())
+            {
+                let suffix = if cr.tensors_sliced > 0 {
+                    format!(" across {} classification output tensors", cr.tensors_sliced)
+                } else {
+                    "; classification output tensors keep their fresh initialisation".into()
+                };
+                t.pending_logs.push((
+                    LogLevel::Info,
+                    format!(
+                        "matched {} of {} classes by name{suffix}",
+                        cr.matched_classes, cr.target_classes
+                    ),
+                ));
             }
         }
         Ok(t)
@@ -471,10 +453,7 @@ impl Trainer {
                     LogLevel::Info,
                     format!(
                         "VFM dense feature distillation: {spec} ({}x{}x{}, {} records, matched {matched}/{n_train} training images), {gains}",
-                        store.grid_h(),
-                        store.grid_w(),
-                        store.channels(),
-                        store.len(),
+                        store.grid_h(), store.grid_w(), store.channels(), store.len(),
                     ),
                 ));
                 if matched == 0 {
@@ -595,41 +574,42 @@ impl Trainer {
                 pending_logs.extend(logs);
                 t
             });
-        let mut distill_adapters = match &cfg.distill {
-            Some(d) => {
-                let cwd_ch = match &teacher {
-                    Some(t) if d.cwd_gain > 0.0 => Some((model.neck_channels(), t.primary_neck_channels())),
-                    _ => None,
-                };
-                let cross_ch = match &teacher {
-                    Some(t) if d.cross_kd_gain > 0.0 => {
-                        t.primary_v2_head_widths().map(|tw| (model.cross_kd_widths(), tw))
-                    }
-                    _ => None,
-                };
+        let mut distill_adapters = cfg
+            .distill
+            .as_ref()
+            .map(|d| {
+                let cwd_ch = teacher
+                    .as_ref()
+                    .filter(|_| d.cwd_gain > 0.0)
+                    .map(|t| (model.neck_channels(), t.primary_neck_channels()));
+                let cross_ch = teacher
+                    .as_ref()
+                    .filter(|_| d.cross_kd_gain > 0.0)
+                    .and_then(|t| t.primary_v2_head_widths().map(|tw| (model.cross_kd_widths(), tw)));
                 let neck = model.neck_channels();
-                let vfm_p5_ch =
-                    vfm_store.as_ref().filter(|_| d.has_vfm_p5()).map(|s| (neck[2], s.channels()));
-                let vfm_p4_ch =
-                    vfm_store.as_ref().filter(|_| d.has_vfm_p4()).map(|s| (neck[1], s.channels()));
+                let vfm_p5 = vfm_store.as_ref().filter(|_| d.has_vfm_p5()).map(|s| (neck[2], s.channels()));
+                let vfm_p4 = vfm_store.as_ref().filter(|_| d.has_vfm_p4()).map(|s| (neck[1], s.channels()));
                 crate::loss::distill::DistillAdapters::from_seed_with_vfm_scales(
-                    cwd_ch, cross_ch, vfm_p5_ch, vfm_p4_ch, cfg.seed,
-                )?
-            }
-            None => None,
-        };
+                    cwd_ch, cross_ch, vfm_p5, vfm_p4, cfg.seed,
+                )
+            })
+            .transpose()?
+            .flatten();
         if let Some(ad) = &mut distill_adapters {
             ad.to_device(device)?;
         }
-        let mut aux_head = if cfg.aux_head_gain > 0.0 {
-            let v2 = model.as_v2().ok_or_else(|| {
-                Error::Config(format!("aux_head_gain ({}) applies only to folo2-* models", cfg.aux_head_gain))
-            })?;
-            let mal = v2.config().mal_bias_prior || cfg.loss.uses_focal_bias_prior();
-            Some(super::AuxBackboneHead::from_seed(v2.config(), mal, cfg.seed)?)
-        } else {
-            None
-        };
+        let mut aux_head = (cfg.aux_head_gain > 0.0)
+            .then(|| -> Result<_> {
+                let v2 = model.as_v2().ok_or_else(|| {
+                    Error::Config(format!(
+                        "aux_head_gain ({}) applies only to folo2-* models",
+                        cfg.aux_head_gain
+                    ))
+                })?;
+                let mal = v2.config().mal_bias_prior || cfg.loss.uses_focal_bias_prior();
+                Ok(super::AuxBackboneHead::from_seed(v2.config(), mal, cfg.seed)?)
+            })
+            .transpose()?;
         if let Some(aux) = &mut aux_head {
             aux.to_device(device)?;
             aux.train();
@@ -883,14 +863,14 @@ fn build_optimizer(
     aux_head: Option<&super::AuxBackboneHead>,
 ) -> Result<Box<dyn Optimizer>> {
     let (decoupled, cautious, wd) = cfg.resolved_wd_mode(resolved.kind, accumulate);
-    if resolved.kind == OptimKind::AdamW && cautious {
-        return Err(Error::Config("cautious_wd is supported for SGD and MuSGD only, not AdamW".into()));
-    }
-    if resolved.kind != OptimKind::MuSgd && cfg.cls_lr_close_scale != 1.0 {
-        return Err(Error::Config(
-            "cls_lr_close_scale applies only to MuSGD (which has a separate .cls parameter group)".into(),
-        ));
-    }
+    config_error_if!(
+        resolved.kind == OptimKind::AdamW && cautious,
+        "cautious_wd is supported for SGD and MuSGD only, not AdamW"
+    );
+    config_error_if!(
+        resolved.kind != OptimKind::MuSgd && cfg.cls_lr_close_scale != 1.0,
+        "cls_lr_close_scale applies only to MuSGD (which has a separate .cls parameter group)"
+    );
     let mut sg = StandardGroups::from_module(model);
     for extra in
         [adapters.map(|a| a as &dyn Module), aux_head.map(|a| a as &dyn Module)].into_iter().flatten()

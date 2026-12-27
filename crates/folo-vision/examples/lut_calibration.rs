@@ -173,19 +173,12 @@ impl Exec for Capture {
             self.record_tokens(&format!("{pfx}.qkv"), &h1)?;
             let qkv = blk.qkv.forward(&h1)?;
             let pe = Tensor::from_vec(build_2d_sincos_pe_vec(h, w, c), [1, n, c])?.to_device(cur.device())?;
-            let q = qkv
-                .narrow(2, 0, c)?
-                .add(&pe)?
-                .reshape([b, n, blk.heads, hd])?
-                .transpose(1, 2)?
-                .contiguous()?;
-            let k = qkv
-                .narrow(2, c, c)?
-                .add(&pe)?
-                .reshape([b, n, blk.heads, hd])?
-                .transpose(1, 2)?
-                .contiguous()?;
-            let v = qkv.narrow(2, 2 * c, c)?.reshape([b, n, blk.heads, hd])?.transpose(1, 2)?.contiguous()?;
+            let to_heads = |t: Tensor| -> folo_core::Result<Tensor> {
+                t.reshape([b, n, blk.heads, hd])?.transpose(1, 2)?.contiguous()
+            };
+            let q = to_heads(qkv.narrow(2, 0, c)?.add(&pe)?)?;
+            let k = to_heads(qkv.narrow(2, c, c)?.add(&pe)?)?;
+            let v = to_heads(qkv.narrow(2, 2 * c, c)?)?;
             let attn = Tensor::flash_attn_with(&q, &k, &v, scale, false, 0, true)?.reshape([b, n, c])?;
             self.record_tokens(&format!("{pfx}.proj"), &attn)?;
             let o = blk.proj.forward(&attn)?;
@@ -216,8 +209,7 @@ impl Exec for Capture {
         Ok(x.upsample_nearest2d(2)?)
     }
     fn space_to_depth2_parts(&mut self, x: &Tensor, _: bool) -> NResult<[Tensor; 4]> {
-        let s = space_to_depth_2x2(x)?;
-        let c = x.dims()[1];
+        let (s, c) = (space_to_depth_2x2(x)?, x.dims()[1]);
         Ok([s.narrow(1, 0, c)?, s.narrow(1, c, c)?, s.narrow(1, 2 * c, c)?, s.narrow(1, 3 * c, c)?])
     }
     fn dims(&self, x: &Tensor) -> [usize; 4] {

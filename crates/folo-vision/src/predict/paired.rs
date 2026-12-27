@@ -87,18 +87,23 @@ impl Predictor {
         Ok((predictions, chosen))
     }
 
-    fn view_nms_override(&self) -> (NmsConfig, NmsOverride) {
+    fn view_nms_override(&self) -> (NmsConfig, NmsConfig, NmsOverride) {
         let final_nms = self.nms_config(None);
         let view_nms = ViewPair::view_nms(&final_nms);
         let ov = NmsOverride {
             conf: Some(ConfOverride {
                 conf: view_nms.conf,
                 conf_inclusive: view_nms.conf_inclusive,
-                per_class_conf: view_nms.per_class_conf,
+                per_class_conf: view_nms.per_class_conf.clone(),
             }),
             max_det: Some(view_nms.max_det),
         };
-        (final_nms, ov)
+        (final_nms, view_nms, ov)
+    }
+
+    fn set_shared_timing(preds: &mut [Prediction], timing: [f64; 3]) {
+        let t = Timing::new(timing[0], timing[1], timing[2]);
+        preds.iter_mut().for_each(|p| p.timing = t);
     }
 
     fn timed_pass(
@@ -134,7 +139,7 @@ impl Predictor {
             return Ok(Vec::new());
         }
         imgs.iter().try_for_each(|im| check_image(im))?;
-        let (final_nms, ov) = self.view_nms_override();
+        let (final_nms, _, ov) = self.view_nms_override();
         let (inv_n, mut timing) = (1. / imgs.len() as f64, [0.0f64; 3]);
         let (mut orig, flipped) = if !edges && !self.device().is_cpu() {
             let (mut batch, up_ms) = ScaledViews::new(self, imgs, 2)?;
@@ -150,8 +155,7 @@ impl Predictor {
             a.detections = merge_hflip(&a.detections, &b.detections, [a.width, a.height], &final_nms);
         }
         timing[2] += ms(t_merge) * inv_n;
-        let timing = Timing::new(timing[0], timing[1], timing[2]);
-        orig.iter_mut().for_each(|p| p.timing = timing);
+        Self::set_shared_timing(&mut orig, timing);
         Ok(orig)
     }
 
@@ -164,7 +168,7 @@ impl Predictor {
         if self.cfg.tta_hflip {
             return self.predict_views_hflip(imgs, views);
         }
-        let (final_nms, ov) = self.view_nms_override();
+        let (final_nms, _, ov) = self.view_nms_override();
         let (refs, inv_n) = (imgs.iter().collect::<Vec<_>>(), 1. / imgs.len() as f64);
         let (mut batch, upload_ms) = ScaledViews::new(self, &refs, views.count())?;
         let (mut timing, mut passes, fixed) =
@@ -210,8 +214,7 @@ impl Predictor {
             x.detections = views.merge(&x.detections, other, [x.width, x.height], &final_nms);
         }
         timing[2] += ms(start) * inv_n;
-        let t = Timing::new(timing[0], timing[1], timing[2]);
-        output.iter_mut().for_each(|p| p.timing = t);
+        Self::set_shared_timing(&mut output, timing);
         Ok((output, used))
     }
 
@@ -220,16 +223,7 @@ impl Predictor {
         imgs: &[Image],
         views: ViewSet,
     ) -> Result<(Vec<Prediction>, Vec<Option<usize>>)> {
-        let final_nms = self.nms_config(None);
-        let view_nms = ViewPair::view_nms(&final_nms);
-        let ov = NmsOverride {
-            conf: Some(ConfOverride {
-                conf: view_nms.conf,
-                conf_inclusive: view_nms.conf_inclusive,
-                per_class_conf: view_nms.per_class_conf.clone(),
-            }),
-            max_det: Some(view_nms.max_det),
-        };
+        let (final_nms, view_nms, ov) = self.view_nms_override();
         let (refs, inv_n) = (imgs.iter().collect::<Vec<_>>(), 1. / imgs.len() as f64);
         let (mut batch, upload_ms) = ScaledViews::new(self, &refs, views.count() * 2)?;
         let (mut timing, fixed) = ([upload_ms * inv_n, 0., 0.], views.fixed_count());
@@ -298,8 +292,7 @@ impl Predictor {
             })
             .collect();
         timing[2] += ms(start) * inv_n;
-        let t = Timing::new(timing[0], timing[1], timing[2]);
-        output.iter_mut().for_each(|p| p.timing = t);
+        Self::set_shared_timing(&mut output, timing);
         Ok((output, used))
     }
 }

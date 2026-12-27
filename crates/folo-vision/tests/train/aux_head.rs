@@ -68,35 +68,25 @@ fn aux_head_trains_resumes_bit_exact_and_has_zero_inference_overhead() {
     assert_ckpts_eq(&za, &zb, "aux_head_gain=0.0 baseline parity");
     assert!(ModelFile::open(&za).unwrap().names(Namespace::AuxHead).is_empty());
     let (det_zero, det_aux_1) = (Detector::open(&za).unwrap(), Detector::open(&a1).unwrap());
-    assert_ne!(
-        module_bits(&det_zero),
-        module_bits(&det_aux_1),
-        "aux_head_gain=0.3 must change learned weights"
-    );
     let bb = |d: &Detector| {
         module_bits(d).into_iter().filter(|(n, _, _)| n.starts_with("backbone.")).collect::<Vec<_>>()
     };
-    assert_ne!(bb(&det_zero), bb(&det_aux_1), "aux_head_gain=0.3 must change learned backbone weights");
+    assert!(module_bits(&det_zero) != module_bits(&det_aux_1) && bb(&det_zero) != bb(&det_aux_1));
 
-    // 5. Transfer learning (`--weights`) with `aux_head_gain = 0.3` attaches fresh AuxBackboneHead cleanly.
-    let xfer_dir = dir.join("transfer");
-    let mut xfer = Trainer::new(
-        tiny_v2_cfg(1, 0.3),
-        data.clone(),
-        TrainOptions { weights: Some(unfused_weights), ..train_opts(Some(&xfer_dir)).0 },
-    )
-    .unwrap();
-    assert!(xfer.aux_head().is_some());
-    assert_eq!(xfer.run().unwrap().epochs_completed, 1);
+    let xfer_opts =
+        TrainOptions { weights: Some(unfused_weights), ..train_opts(Some(&dir.join("transfer"))).0 };
+    let mut xfer = Trainer::new(tiny_v2_cfg(1, 0.3), data.clone(), xfer_opts).unwrap();
+    assert!(xfer.aux_head().is_some() && xfer.run().unwrap().epochs_completed == 1);
 
-    // 6. GPU pipelined-step smoke test when a GPU adapter is available.
     let _lock = gpu_lock();
     if let Some(dev) = gpu_dev() {
-        let mut gpu_cfg = tiny_v2_cfg(1, 0.3);
-        gpu_cfg.device = dev.to_string();
-        let mut gpu_trainer = Trainer::new(gpu_cfg, data, train_opts(None).0).unwrap();
-        assert!(gpu_trainer.aux_head().is_some());
-        assert_eq!(gpu_trainer.run().unwrap().epochs_completed, 1);
+        let mut gpu_trainer = Trainer::new(
+            TrainConfig { device: dev.to_string(), ..tiny_v2_cfg(1, 0.3) },
+            data,
+            train_opts(None).0,
+        )
+        .unwrap();
+        assert!(gpu_trainer.aux_head().is_some() && gpu_trainer.run().unwrap().epochs_completed == 1);
     }
 }
 
@@ -106,35 +96,32 @@ fn aux_head_composes_with_dual_scale_vfm_p4_p5() {
     use folo_vision::loss::DistillConfig;
 
     let dir = TestDir::new("v2-aux-head-vfm-p4-p5");
-    let cfg = shapes_cfg(2, 1, 64, 19, &["circle", "square"]);
-    let (data, files) = yolo_data(&dir, cfg);
+    let (data, files) = yolo_data(&dir, shapes_cfg(2, 1, 64, 19, &["circle", "square"]));
     let vfm = write_vfm_bank(&dir.join("vfm"), "dinov2-test", 8, &files, |slot, i| {
         (((slot + 1) * 7 + i * 13) % 97) as f32 / 96.0 - 0.5
     });
 
-    let mut cfg = tiny_v2_cfg(1, 0.3);
-    cfg.distill = Some(DistillConfig::new_vfm_dual(vfm, 1.0, 0.5));
     let (opts, log) = train_opts(None);
-    let mut trainer = Trainer::new(cfg, data, opts).unwrap();
+    let mut trainer = Trainer::new(
+        TrainConfig { distill: Some(DistillConfig::new_vfm_dual(vfm, 1.0, 0.5)), ..tiny_v2_cfg(1, 0.3) },
+        data,
+        opts,
+    )
+    .unwrap();
     let branches = |t: &Trainer| {
         let ad = t.distill_adapters().unwrap();
         [
-            module_bits(t.aux_head().expect("aux_head attached")),
+            module_bits(t.aux_head().unwrap()),
             module_bits(ad.vfm_p5.as_ref().unwrap()),
             module_bits(ad.vfm_p4.as_ref().unwrap()),
         ]
     };
     let before = branches(&trainer);
     assert_eq!(trainer.run().unwrap().epochs_completed, 1);
-    let after = branches(&trainer);
-    for (i, name) in ["aux_head", "vfm_p5", "vfm_p4"].into_iter().enumerate() {
-        assert_ne!(before[i], after[i], "{name} must update under aux_head branch");
-    }
+    assert!(before.iter().zip(branches(&trainer)).all(|(b, a)| b != &a));
     assert!(
         log_messages(&log)
             .iter()
-            .any(|l| l.starts_with("epoch 1: distillation vfm ") && l.contains(" vfm_p4 ")),
-        "logs={:?}",
-        log_messages(&log)
+            .any(|l| l.starts_with("epoch 1: distillation vfm ") && l.contains(" vfm_p4 "))
     );
 }

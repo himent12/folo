@@ -56,28 +56,30 @@ impl GaussianBox {
     #[inline]
     pub fn from_xyxy(b: &Xyxy) -> Self {
         let (x1, y1, x2, y2) = (f64::from(b.x1), f64::from(b.y1), f64::from(b.x2), f64::from(b.y2));
-        let cx = 0.5 * (x1 + x2);
-        let cy = 0.5 * (y1 + y2);
-        let w = (x2 - x1).max(0.0);
-        let h = (y2 - y1).max(0.0);
-        Self { cx, cy, sigma_x: w * INV_SQRT_12, sigma_y: h * INV_SQRT_12 }
+        Self {
+            cx: 0.5 * (x1 + x2),
+            cy: 0.5 * (y1 + y2),
+            sigma_x: (x2 - x1).max(0.0) * INV_SQRT_12,
+            sigma_y: (y2 - y1).max(0.0) * INV_SQRT_12,
+        }
     }
 
     /// Convert back to an [`Xyxy`] bounding box (`w = √12 · σ_x`, `h = √12 · σ_y`).
     #[inline]
     pub fn to_xyxy(self) -> Xyxy {
-        let hw = 0.5 * SQRT_12 * self.sigma_x.max(0.0);
-        let hh = 0.5 * SQRT_12 * self.sigma_y.max(0.0);
+        let (hw, hh) = (0.5 * SQRT_12 * self.sigma_x.max(0.0), 0.5 * SQRT_12 * self.sigma_y.max(0.0));
         Xyxy::new((self.cx - hw) as f32, (self.cy - hh) as f32, (self.cx + hw) as f32, (self.cy + hh) as f32)
     }
 
     /// Exact squared 2-Wasserstein distance `W₂²(self, other)` in pixels².
     #[inline]
     pub fn w2_squared(self, other: Self) -> f64 {
-        let dx = self.cx - other.cx;
-        let dy = self.cy - other.cy;
-        let dsx = self.sigma_x - other.sigma_x;
-        let dsy = self.sigma_y - other.sigma_y;
+        let (dx, dy, dsx, dsy) = (
+            self.cx - other.cx,
+            self.cy - other.cy,
+            self.sigma_x - other.sigma_x,
+            self.sigma_y - other.sigma_y,
+        );
         dx * dx + dy * dy + dsx * dsx + dsy * dsy
     }
 }
@@ -157,14 +159,15 @@ pub fn w2_barycenter_precision(boxes: &[Xyxy], weights: &[f64], precisions: &[[f
     assert_eq!(boxes.len(), weights.len(), "w2_barycenter_precision: boxes/weights mismatch");
     assert_eq!(boxes.len(), precisions.len(), "w2_barycenter_precision: boxes/precisions mismatch");
     let max_w = max_valid_weight(boxes, weights)?;
+    let valid = boxes
+        .iter()
+        .zip(weights)
+        .zip(precisions)
+        .filter(|((b, w), _)| b.is_finite() && w.is_finite() && **w > 0.0);
     let (mut max_wx, mut max_wy) = (0.0f64, 0.0f64);
-    for ((b, &w), &p) in boxes.iter().zip(weights).zip(precisions) {
-        if !b.is_finite() || !w.is_finite() || w <= 0.0 {
-            continue;
-        }
-        let wn = w / max_w;
+    for ((_, &w), &p) in valid.clone() {
         let (px, py) = axis_precisions(p);
-        let (wx, wy) = (wn * px, wn * py);
+        let (wx, wy) = ((w / max_w) * px, (w / max_w) * py);
         if wx.is_finite() {
             max_wx = max_wx.max(wx);
         }
@@ -176,23 +179,14 @@ pub fn w2_barycenter_precision(boxes: &[Xyxy], weights: &[f64], precisions: &[[f
         return w2_barycenter(boxes, weights);
     }
     let (mut wx_sum, mut wy_sum, mut cx, mut sx, mut cy, mut sy) = (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for ((b, &w), &p) in boxes.iter().zip(weights).zip(precisions) {
-        if !b.is_finite() || !w.is_finite() || w <= 0.0 {
-            continue;
-        }
-        let wn = w / max_w;
-        let g = GaussianBox::from_xyxy(b);
-        let (px, py) = axis_precisions(p);
-        let (wx, wy) = ((wn * px) / max_wx, (wn * py) / max_wy);
+    for ((b, &w), &p) in valid {
+        let (g, (px, py)) = (GaussianBox::from_xyxy(b), axis_precisions(p));
+        let (wx, wy) = (((w / max_w) * px) / max_wx, ((w / max_w) * py) / max_wy);
         if wx > 0.0 && wx.is_finite() {
-            wx_sum += wx;
-            cx += wx * g.cx;
-            sx += wx * g.sigma_x;
+            (wx_sum, cx, sx) = (wx_sum + wx, cx + wx * g.cx, sx + wx * g.sigma_x);
         }
         if wy > 0.0 && wy.is_finite() {
-            wy_sum += wy;
-            cy += wy * g.cy;
-            sy += wy * g.sigma_y;
+            (wy_sum, cy, sy) = (wy_sum + wy, cy + wy * g.cy, sy + wy * g.sigma_y);
         }
     }
     if wx_sum <= 0.0 || wy_sum <= 0.0 || !wx_sum.is_finite() || !wy_sum.is_finite() {
@@ -321,41 +315,27 @@ mod tests {
             assert!(f_pert > f_opt + 1e-6, "perturbation did not raise W2 objective: {f_pert} vs {f_opt}");
         }
 
-        // Permutation symmetry
-        let perm_boxes = [boxes[2], boxes[0], boxes[1]];
-        let perm_weights = [weights[2], weights[0], weights[1]];
-        let bary_perm = w2_barycenter(&perm_boxes, &perm_weights).unwrap();
-        for (a, b) in bary.to_array().into_iter().zip(bary_perm.to_array()) {
-            assert!((a - b).abs() < 1e-5, "permutation broke symmetry: {a} vs {b}");
-        }
-
-        // Idempotence on identical copies
-        let dup = [boxes[0], boxes[0], boxes[0]];
-        let dup_bary = w2_barycenter(&dup, &[1.0, 2.5, 0.5]).unwrap();
-        for (a, b) in dup_bary.to_array().into_iter().zip(boxes[0].to_array()) {
-            assert!((a - b).abs() < 1e-5);
-        }
-
-        // Translation & uniform scale equivariance
-        let shifted: Vec<Xyxy> =
+        // Permutation symmetry, idempotence, translation & uniform scale equivariance, metric axioms
+        let assert_close = |a: Xyxy, b: Xyxy, tol: f32| {
+            for (u, v) in a.to_array().into_iter().zip(b.to_array()) {
+                assert!((u - v).abs() < tol, "{u} vs {v}");
+            }
+        };
+        assert_close(
+            bary,
+            w2_barycenter(&[boxes[2], boxes[0], boxes[1]], &[weights[2], weights[0], weights[1]]).unwrap(),
+            1e-5,
+        );
+        assert_close(w2_barycenter(&[boxes[0]; 3], &[1.0, 2.5, 0.5]).unwrap(), boxes[0], 1e-5);
+        let shifted: Vec<_> =
             boxes.iter().map(|b| Xyxy::new(b.x1 + 17.5, b.y1 - 9.25, b.x2 + 17.5, b.y2 - 9.25)).collect();
         let b_shift = w2_barycenter(&shifted, &weights).unwrap();
-        assert!((b_shift.x1 - (bary.x1 + 17.5)).abs() < 1e-4);
-        assert!((b_shift.y2 - (bary.y2 - 9.25)).abs() < 1e-4);
-
-        let scaled: Vec<Xyxy> = boxes.iter().map(|b| b.scale(2.5, 2.5)).collect();
-        let b_scale = w2_barycenter(&scaled, &weights).unwrap();
-        for (a, b) in b_scale.to_array().into_iter().zip(bary.scale(2.5, 2.5).to_array()) {
-            assert!((a - b).abs() < 1e-4);
-        }
-
-        // Exact W2 metric axioms: non-negativity, symmetry, zero iff equal
-        assert_eq!(w2_squared_distance(&boxes[0], &boxes[0]), 0.0);
-        assert!(w2_squared_distance(&boxes[0], &boxes[1]) > 0.0);
-        assert!(
-            (w2_squared_distance(&boxes[0], &boxes[1]) - w2_squared_distance(&boxes[1], &boxes[0])).abs()
-                < 1e-12
-        );
+        assert!((b_shift.x1 - (bary.x1 + 17.5)).abs() < 1e-4 && (b_shift.y2 - (bary.y2 - 9.25)).abs() < 1e-4);
+        let scaled: Vec<_> = boxes.iter().map(|b| b.scale(2.5, 2.5)).collect();
+        assert_close(w2_barycenter(&scaled, &weights).unwrap(), bary.scale(2.5, 2.5), 1e-4);
+        let (d01, d10) =
+            (w2_squared_distance(&boxes[0], &boxes[1]), w2_squared_distance(&boxes[1], &boxes[0]));
+        assert!(w2_squared_distance(&boxes[0], &boxes[0]) == 0.0 && d01 > 0.0 && (d01 - d10).abs() < 1e-12);
     }
 
     #[test]

@@ -238,71 +238,52 @@ impl Teacher {
         } else {
             vec![None; models.len()]
         };
-        let cwd_note = if cfg.cwd_gain > 0.0 {
-            format!(", cwd_gain {} (T={})", cfg.cwd_gain, cfg.cwd_temperature)
-        } else {
-            String::new()
-        };
-        let cross_note = if cfg.cross_kd_gain > 0.0 {
-            if cross_adapted {
-                format!(", cross_kd_gain {} (1x1 adapted)", cfg.cross_kd_gain)
-            } else {
-                format!(", cross_kd_gain {}", cfg.cross_kd_gain)
-            }
-        } else {
-            String::new()
-        };
-        let iou_note = if cfg.iou_gain > 0.0 {
+        let mut notes = String::new();
+        if cfg.cwd_gain > 0.0 {
+            notes.push_str(&format!(", cwd_gain {} (T={})", cfg.cwd_gain, cfg.cwd_temperature));
+        }
+        if cfg.cross_kd_gain > 0.0 {
+            notes.push_str(&format!(
+                ", cross_kd_gain {}{}",
+                cfg.cross_kd_gain,
+                if cross_adapted { " (1x1 adapted)" } else { "" }
+            ));
+        }
+        if cfg.iou_gain > 0.0 {
+            notes.push_str(&format!(", iou_gain {}", cfg.iou_gain));
             if models.len() > 1 {
-                format!(", iou_gain {} ({iou_teachers}/{} teachers)", cfg.iou_gain, models.len())
-            } else {
-                format!(", iou_gain {}", cfg.iou_gain)
+                notes.push_str(&format!(" ({iou_teachers}/{} teachers)", models.len()));
             }
-        } else {
-            String::new()
-        };
-        let summary = if models.len() == 1 {
-            format!(
-                "distilling from {} ({}, {} parameters, {dtype}): cls_gain {}, dfl_gain {}, temperature {}{cwd_note}{cross_note}{iou_note}",
-                showns[0],
-                primary.arch(),
-                primary.num_parameters(),
-                cfg.cls_gain,
-                cfg.dfl_gain,
-                cfg.temperature
-            )
+        }
+        let source = if models.len() == 1 {
+            format!("{} ({}, {} parameters, {dtype})", showns[0], primary.arch(), primary.num_parameters())
         } else {
             let total_params: usize = models.iter().map(Module::num_parameters).sum();
             let desc: Vec<String> = showns
                 .iter()
                 .zip(&models)
                 .zip(&weights)
-                .map(|((s, m), w)| {
-                    if cfg.teacher_weights.is_some() {
-                        format!("{s} ({}, w={w:.3})", m.arch())
-                    } else {
-                        format!("{s} ({})", m.arch())
-                    }
+                .map(|((s, m), w)| match cfg.teacher_weights {
+                    Some(_) => format!("{s} ({}, w={w:.3})", m.arch()),
+                    None => format!("{s} ({})", m.arch()),
                 })
                 .collect();
             format!(
-                "distilling from {}-teacher ensemble [{}] ({total_params} total parameters, {dtype}): cls_gain {}, dfl_gain {}, temperature {}{cwd_note}{cross_note}{iou_note}",
+                "{}-teacher ensemble [{}] ({total_params} total parameters, {dtype})",
                 models.len(),
-                desc.join(", "),
-                cfg.cls_gain,
-                cfg.dfl_gain,
-                cfg.temperature
+                desc.join(", ")
             )
         };
+        let summary = format!(
+            "distilling from {source}: cls_gain {}, dfl_gain {}, temperature {}{notes}",
+            cfg.cls_gain, cfg.dfl_gain, cfg.temperature
+        );
         let mut logs = vec![(folo_api::LogLevel::Info, summary)];
         if models.len() > 1 && (cfg.cwd_gain > 0.0 || cfg.cross_kd_gain > 0.0) {
-            let mut feats = Vec::new();
-            if cfg.cwd_gain > 0.0 {
-                feats.push("CWD");
-            }
-            if cfg.cross_kd_gain > 0.0 {
-                feats.push("CrossKD");
-            }
+            let feats: Vec<&str> = [(cfg.cwd_gain > 0.0, "CWD"), (cfg.cross_kd_gain > 0.0, "CrossKD")]
+                .into_iter()
+                .filter_map(|(on, s)| on.then_some(s))
+                .collect();
             logs.push((
                 folo_api::LogLevel::Info,
                 format!(
@@ -604,18 +585,19 @@ impl TeacherBatch {
                 eval_host(&targets, Some(tb), *reg_max, Some(h))
             }
             (TeacherBatchKind::Raw { box_raw: tb, cls_raw: tc, .. }, None) => {
-                if want_verify {
-                    return Err(Error::Config("distill.gt_verify requires the supervised assignment".into()));
-                }
+                config_error_if!(want_verify, "distill.gt_verify requires the supervised assignment");
                 eval_fused(tb, tc, None)
             }
-            (TeacherBatchKind::Targets { targets, raw_box, reg_max }, host) => match host {
-                Some(DistillAssignment::Device(_)) => Err(Error::Config(
-                    "internal: device assignment paired with host distillation targets".into(),
-                )),
-                Some(DistillAssignment::Host(h)) => eval_host(targets, raw_box.as_ref(), *reg_max, Some(h)),
-                None => eval_host(targets, raw_box.as_ref(), *reg_max, None),
-            },
+            (TeacherBatchKind::Targets { .. }, Some(DistillAssignment::Device(_))) => {
+                Err(Error::Config("internal: device assignment paired with host distillation targets".into()))
+            }
+            (TeacherBatchKind::Targets { targets, raw_box, reg_max }, host) => {
+                let h = match host {
+                    Some(DistillAssignment::Host(h)) => Some(h),
+                    _ => None,
+                };
+                eval_host(targets, raw_box.as_ref(), *reg_max, h)
+            }
         }
     }
 

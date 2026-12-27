@@ -91,13 +91,8 @@ fn onnx_dynamic_axes_v2_scales_variants_and_file_metadata() {
         m1.to_onnx_with_axes(&opts, DynamicAxes::STATIC).unwrap().bytes
     );
     assert_eq!(
-        m1.to_onnx(&OnnxOptions { dynamic: true, ..opts }).unwrap().bytes,
-        m1.to_onnx_with_axes(
-            &OnnxOptions { decode: true, batch: 2, height: 96, width: 128, ..OnnxOptions::new(96) },
-            DynamicAxes::ALL
-        )
-        .unwrap()
-        .bytes
+        m1.to_onnx(&OnnxOptions { dynamic: true, ..opts.clone() }).unwrap().bytes,
+        m1.to_onnx_with_axes(&opts, DynamicAxes::ALL).unwrap().bytes
     );
 
     // Reject unfused v2 models/blocks
@@ -164,24 +159,24 @@ fn onnx_dynamic_axes_v2_scales_variants_and_file_metadata() {
 
     let mut custom_cfg = v2_cfg("n", 3).with_head(HeadMode::O2o).with_iou_head(true);
     (custom_cfg.in_channels, custom_cfg.reg_max) = (1, 8);
-    let custom = v2_fused(custom_cfg);
-    let custom_e2e = custom
+    let custom_e2e = v2_fused(custom_cfg)
         .to_onnx(&OnnxOptions { decode: true, half: true, max_det: 300, ..OnnxOptions::new(64) })
         .unwrap();
     assert_eq!(
         (custom_e2e.outputs[0].shape.as_slice(), custom_e2e.outputs[0].dtype),
         ([1, 84, 6].map(dv).as_slice(), "float")
     );
-    let sp = custom_e2e.ops.iter().position(|op| op == "Sqrt").expect("Sqrt op");
-    let tp = custom_e2e.ops.iter().position(|op| op == "TopK").expect("TopK op");
+    let (sp, tp) = (
+        custom_e2e.ops.iter().position(|op| op == "Sqrt").unwrap(),
+        custom_e2e.ops.iter().position(|op| op == "TopK").unwrap(),
+    );
     assert!(sp < tp && custom_e2e.ops[sp..tp].iter().all(|op| op != "Cast"));
 
     // export_file & Detector wrapper metadata preservation
     let dir = TestDir::new("vision-onnx-v2-file");
-    let classes = ["cat", "dog", "bird"].map(String::from).to_vec();
     let mut mf_model =
         v2_model(v2_cfg("n", 3).with_head(HeadMode::O2o).with_iou_head(true).with_fullpad(true), Some(19));
-    mf_model.set_classes(classes.clone()).unwrap();
+    mf_model.set_classes(["cat", "dog", "bird"].map(String::from).to_vec()).unwrap();
     mf_model.set_imgsz(320);
     let (raw_p, fused_p) = (dir.join("u.folo"), dir.join("f.folo"));
     mf_model.save(&raw_p).unwrap();
@@ -225,35 +220,30 @@ fn onnx_dynamic_axes_v2_scales_variants_and_file_metadata() {
     let file = ModelFile::open(&o2m_p).unwrap();
     let opts = OnnxOptions { head: Some(HeadMode::O2o), ..OnnxOptions::new(64) };
     assert!(matches!(export_file(&file, &opts), Err(Error::Config(_))));
-    // Reject the precision before loading the detector and selecting a missing head.
-    let half = OnnxOptions { half: true, ..opts };
-    assert!(matches!(
-        export_projected_file(&file, &half, DynamicAxes::ALL),
-        Err(Error::Config(message)) if message.contains("requires an F32 graph")
-    ));
+    assert!(
+        matches!(export_projected_file(&file, &OnnxOptions { half: true, ..opts }, DynamicAxes::ALL), Err(Error::Config(msg)) if msg.contains("requires an F32 graph"))
+    );
 }
 
 #[test]
 fn projected_neck_splits_each_weight_once_and_keeps_the_public_graph_contract() {
     let mut v1 = v1_model("n", 3);
     v1.fuse().unwrap();
-    let v2 = v2_fused(v2_cfg("n", 3).with_plus(true));
-    for m in [Detector::from(v1), Detector::from(v2)] {
-        let mut opts = OnnxOptions::new(64);
-        let key = "folo.onnx.project_neck";
+    for m in [Detector::from(v1), Detector::from(v2_fused(v2_cfg("n", 3).with_plus(true)))] {
+        let (mut opts, key) = (OnnxOptions::new(64), "folo.onnx.project_neck");
         opts.metadata.insert(key.into(), "stale".into());
         let plain = export_detector_with_axes(&m, &opts, DynamicAxes::ALL).unwrap();
-        assert!(!plain.metadata.contains_key(key));
         let split = export_projected(&m, &opts, DynamicAxes::ALL).unwrap();
-        assert_eq!(split.inputs, plain.inputs);
-        assert_eq!(split.outputs, plain.outputs);
-        assert_eq!(split.metadata[key], "true");
+        assert!(
+            !plain.metadata.contains_key(key)
+                && split.inputs == plain.inputs
+                && split.outputs == plain.outputs
+                && split.metadata[key] == "true"
+        );
         let count = |g: &OnnxExport, op: &str| g.ops.iter().filter(|x| *x == op).count();
-        for op in ["Split", "Conv", "Add"] {
-            assert_eq!(count(&split, op), count(&plain, op) + 2);
+        for (op, delta) in [("Split", 2), ("Conv", 2), ("Add", 2), ("Resize", 0), ("Sigmoid", 0)] {
+            assert_eq!(count(&split, op), count(&plain, op) + delta);
         }
-        assert_eq!(count(&split, "Resize"), count(&plain, "Resize"));
-        assert_eq!(count(&split, "Sigmoid"), count(&plain, "Sigmoid"));
         opts.half = true;
         assert!(matches!(export_projected(&m, &opts, DynamicAxes::ALL), Err(Error::Config(_))));
     }
@@ -371,7 +361,7 @@ fn ref_v1(out: &HeadOutput, head: HeadMode, decode: bool, max_det: usize, dir: &
     }
 }
 
-fn ref_v2(out: &HeadOutputV2, decode: bool, max_det: usize, dir: &Path, tag: &str) -> Value {
+pub(super) fn ref_v2(out: &HeadOutputV2, decode: bool, max_det: usize, dir: &Path, tag: &str) -> Value {
     let _g = no_grad();
     let alpha = if out.iou_raw.is_some() { DEFAULT_IOU_FUSION_ALPHA } else { 0.0 };
     if decode && out.mode == HeadMode::O2o {
@@ -423,7 +413,7 @@ fn ref_v2(out: &HeadOutputV2, decode: bool, max_det: usize, dir: &Path, tag: &st
     }
 }
 
-fn push_case(
+pub(super) fn push_case(
     cases: &mut Vec<Value>,
     dir: &Path,
     name: &str,
@@ -449,6 +439,18 @@ fn push_case(
     cases.push(case);
 }
 
+pub(super) fn run_onnx_check(py: &std::path::Path, dir: &Path, cases: Vec<Value>) {
+    let manifest = dir.join("manifest.json");
+    std::fs::write(&manifest, serde_json::to_vec_pretty(&json!({ "cases": cases })).unwrap()).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/parity/onnx_check.py");
+    let o = Command::new(py).arg(&script).arg(&manifest).output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let report: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!("onnx_check.py failed ({e}): {stdout}\n{}", String::from_utf8_lossy(&o.stderr))
+    });
+    assert!(o.status.success() && report["ok"] == true, "ONNX parity failed: {report}");
+}
+
 #[test]
 fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
     let Some(py) = onnx_python() else {
@@ -462,6 +464,24 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
 
     let v1 = calibrated_v1("n", 5, 11, "o2m");
     let dec128 = OnnxOptions { decode: true, ..OnnxOptions::new(128) };
+    let push_v1 = |cases: &mut Vec<Value>,
+                   m: &FoloModel,
+                   name: &str,
+                   exp: &OnnxExport,
+                   opts: &OnnxOptions,
+                   xs: &[Tensor]| {
+        push_case(cases, &dir, name, exp, opts, xs, |i, x| {
+            let _g = no_grad();
+            ref_v1(
+                &m.forward(x).unwrap(),
+                m.head_mode(),
+                opts.decode,
+                opts.max_det,
+                &dir,
+                &format!("{name}-{i}"),
+            )
+        });
+    };
     for (name, axes, opts, xs) in [
         (
             "v1-dyn-batch-decoded",
@@ -477,18 +497,7 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
         ),
         ("v1-dyn-all-decoded", DynamicAxes::ALL, dec128.clone(), vec![u([1, 3, 96, 128]), u([4, 3, 64, 96])]),
     ] {
-        let exp = v1.to_onnx_with_axes(&opts, axes).unwrap();
-        push_case(&mut cases, &dir, name, &exp, &opts, &xs, |i, x| {
-            let _g = no_grad();
-            ref_v1(
-                &v1.forward(x).unwrap(),
-                v1.head_mode(),
-                opts.decode,
-                opts.max_det,
-                &dir,
-                &format!("{name}-{i}"),
-            )
-        });
+        push_v1(&mut cases, &v1, name, &v1.to_onnx_with_axes(&opts, axes).unwrap(), &opts, &xs);
     }
 
     let model = Detector::from(v1);
@@ -496,29 +505,35 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
     let Detector::V1(v1) = model else { unreachable!() };
     let mut probe = CoreRng::seed(91);
     let xs = [
-        Tensor::rand_uniform([2, 3, 96, 128], 0.0, 1.0, &mut probe),
-        Tensor::rand_uniform([1, 3, 64, 32], 0.0, 1.0, &mut probe),
+        Tensor::rand_uniform([2, 3, 96, 128], 0., 1., &mut probe),
+        Tensor::rand_uniform([1, 3, 64, 32], 0., 1., &mut probe),
     ];
-    push_case(&mut cases, &dir, "v1-projected", &exp, &dec128, &xs, |i, x| {
-        let _g = no_grad();
-        ref_v1(&v1.forward(x).unwrap(), v1.head_mode(), true, 300, &dir, &format!("v1-projected-{i}"))
-    });
+    push_v1(&mut cases, &v1, "v1-projected", &exp, &dec128, &xs);
 
+    let push_v2_exp = |cases: &mut Vec<Value>,
+                       m: &FoloV2Model,
+                       name: &str,
+                       exp: &OnnxExport,
+                       opts: &OnnxOptions,
+                       xs: &[Tensor]| {
+        push_case(cases, &dir, name, exp, opts, xs, |i, x| {
+            let _g = no_grad();
+            ref_v2(&m.forward(x).unwrap(), opts.decode, opts.max_det, &dir, &format!("{name}-{i}"))
+        });
+    };
     let push_v2 = |cases: &mut Vec<Value>,
                    m: &FoloV2Model,
                    name: &str,
                    axes: DynamicAxes,
                    opts: OnnxOptions,
                    xs: &[Tensor]| {
-        let exp = m.to_onnx_with_axes(&opts, axes).unwrap();
-        push_case(cases, &dir, name, &exp, &opts, xs, |i, x| {
-            let _g = no_grad();
-            ref_v2(&m.forward(x).unwrap(), opts.decode, opts.max_det, &dir, &format!("{name}-{i}"))
-        });
+        push_v2_exp(cases, m, name, &m.to_onnx_with_axes(&opts, axes).unwrap(), &opts, xs);
     };
 
-    let v2_default = calibrated_v2(v2_cfg("n", 5), 21, true);
-    let v2_xs = [u([1, 3, 128, 128]), u([2, 3, 96, 160]), u([4, 3, 64, 64])];
+    let (v2_default, v2_xs) = (
+        calibrated_v2(v2_cfg("n", 5), 21, true),
+        [u([1, 3, 128, 128]), u([2, 3, 96, 160]), u([4, 3, 64, 64])],
+    );
     for (name, axes, opts, xs) in [
         ("v2-n-f32-raw-static", DynamicAxes::STATIC, OnnxOptions::new(128), &v2_xs[..1]),
         (
@@ -538,17 +553,13 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
         push_v2(&mut cases, &v2_default, name, axes, opts, xs);
     }
 
-    let v2_o2o = calibrated_v2(
-        FoloV2Config { dfl_margin: 4, ..v2_cfg("n", 5) }
-            .with_head(HeadMode::O2o)
-            .with_iou_head(true)
-            .with_plus(true)
-            .with_spd_stem(false)
-            .with_fullpad(false),
-        31,
-        true,
-    );
-    let v2_o2o_xs = [u([1, 3, 128, 128]), u([2, 3, 128, 128])];
+    let o2o_cfg = FoloV2Config { dfl_margin: 4, ..v2_cfg("n", 5) }
+        .with_head(HeadMode::O2o)
+        .with_iou_head(true)
+        .with_plus(true)
+        .with_spd_stem(false)
+        .with_fullpad(false);
+    let (v2_o2o, v2_o2o_xs) = (calibrated_v2(o2o_cfg, 31, true), [u([1, 3, 128, 128]), u([2, 3, 128, 128])]);
     let e2e20 = OnnxOptions { decode: true, max_det: 20, ..OnnxOptions::new(128) };
     for (name, axes, opts, xs) in [
         ("v2-o2o-iou-f32-raw", DynamicAxes::BATCH, OnnxOptions::new(128), &v2_o2o_xs[..]),
@@ -592,27 +603,14 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
     let ckpt_path = dir.join("v2-o2o-iou.folo");
     v2_ckpt.save(&ckpt_path).unwrap();
     v2_ckpt.fuse().unwrap();
-    let exp = export_file_with_axes(&ModelFile::open(&ckpt_path).unwrap(), &e2e20, DynamicAxes::ALL).unwrap();
-    push_case(&mut cases, &dir, "v2-export-file-e2e", &exp, &e2e20, &v2_xs[..2], |i, x| {
-        let _g = no_grad();
-        ref_v2(&v2_ckpt.forward(x).unwrap(), true, e2e20.max_det, &dir, &format!("v2-export-file-{i}"))
-    });
+    let ckpt_file = ModelFile::open(&ckpt_path).unwrap();
+    let exp = export_file_with_axes(&ckpt_file, &e2e20, DynamicAxes::ALL).unwrap();
+    push_v2_exp(&mut cases, &v2_ckpt, "v2-export-file-e2e", &exp, &e2e20, &v2_xs[..2]);
 
     let raw = OnnxOptions { head: Some(HeadMode::O2m), ..OnnxOptions::new(128) };
-    let exp = export_projected_file(&ModelFile::open(&ckpt_path).unwrap(), &raw, DynamicAxes::ALL).unwrap();
+    let exp = export_projected_file(&ckpt_file, &raw, DynamicAxes::ALL).unwrap();
     v2_ckpt.set_head_mode(HeadMode::O2m).unwrap();
-    push_case(&mut cases, &dir, "v2-projected", &exp, &raw, &v2_xs[..2], |i, x| {
-        let _g = no_grad();
-        ref_v2(&v2_ckpt.forward(x).unwrap(), false, 300, &dir, &format!("v2-projected-{i}"))
-    });
+    push_v2_exp(&mut cases, &v2_ckpt, "v2-projected", &exp, &raw, &v2_xs[..2]);
 
-    let manifest = dir.join("manifest.json");
-    std::fs::write(&manifest, serde_json::to_vec_pretty(&json!({ "cases": cases })).unwrap()).unwrap();
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/parity/onnx_check.py");
-    let o = Command::new(&py).arg(&script).arg(&manifest).output().unwrap();
-    let stdout = String::from_utf8_lossy(&o.stdout);
-    let report: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
-        panic!("onnx_check.py failed ({e}): {stdout}\n{}", String::from_utf8_lossy(&o.stderr))
-    });
-    assert!(o.status.success() && report["ok"] == true, "ONNX parity failed: {report}");
+    run_onnx_check(&py, &dir, cases);
 }

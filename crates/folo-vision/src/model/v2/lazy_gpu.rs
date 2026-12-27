@@ -17,23 +17,17 @@ use super::iou::{DEFAULT_IOU_FUSION_ALPHA, iou_pre_conf};
 use super::{FoloV2Model, HeadMode, HeadOutputV2};
 use crate::model::ImageCandidates;
 use crate::model::lazy_gpu::{
-    GPU_SITE_SLOTS, SitePart, dense_candidates_from_head, finish_sites_on_device, pack_site_records,
-    run_gpu_candidates_plan, run_gpu_sites_levels,
+    GPU_SITE_SLOTS, GpuPlanSpec, SitePart, dense_candidates_from_head, finish_sites_on_device,
+    pack_site_records, run_gpu_candidates_plan, run_gpu_sites_levels,
 };
 use crate::model::predict::DflWants;
 use crate::model::quant::cache::FnvHasher;
 use crate::nms::{Candidate, NmsConfig, class_allowed};
 
 fn hash_act(h: &mut FnvHasher, a: Activation) {
-    match a {
-        Activation::Identity => 0u8.hash(h),
-        Activation::Silu => 1u8.hash(h),
-        Activation::Relu => 2u8.hash(h),
-        Activation::LeakyRelu(s) => (3u8, s.to_bits()).hash(h),
-        Activation::Sigmoid => 4u8.hash(h),
-        Activation::Tanh => 5u8.hash(h),
-        Activation::Hardswish => 6u8.hash(h),
-        Activation::Gelu => 7u8.hash(h),
+    std::mem::discriminant(&a).hash(h);
+    if let Activation::LeakyRelu(s) = a {
+        s.to_bits().hash(h);
     }
 }
 
@@ -94,6 +88,15 @@ fn rep_conv_sites(rep: &WsQARepConv3x3, x: &Tensor, sites: &Tensor, to_map: bool
     Ok(x.conv2d_act_sites(&conv.weight, conv.bias.as_ref(), &p, rep.act.unary_op(), sites, to_map)?)
 }
 
+fn conv1x1_sites_add(
+    x: &Tensor,
+    c: &Conv2d,
+    add: Option<(&Tensor, bool)>,
+    sites: &Tensor,
+) -> Result<Option<Tensor>> {
+    Ok(folo_gpu::try_conv1x1_sites_add(x, &c.weight, c.bias.as_ref(), add, sites)?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_sites_with_iou(
     parts: Vec<SitePart>,
@@ -109,8 +112,7 @@ fn finish_sites_with_iou(
     let refs: Vec<_> = parts.iter().map(|(r, s, c, w, st, a)| (r, s, c, *w, *st, *a)).collect();
     let (iou_refs, cls_refs): (Vec<_>, Vec<_>) = (ious.iter().collect(), classes.iter().collect());
     if try_fused_stats {
-        let stats_mask = (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
-            | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY);
+        let stats_mask = wants.gpu_stats_mask();
         if stats_mask != 0
             && let Some(records) = folo_gpu::detect_decode_sites_with_iou_stats(
                 &refs, &iou_refs, &cls_refs, rm, conf, alpha, stats_mask,
@@ -146,7 +148,11 @@ impl FoloV2Model {
             &n.p2_proj,
             &n.down3,
             &n.down4,
-        ] {
+        ]
+        .into_iter()
+        .chain(&b.hyper.pe)
+        .chain(b.area_attn.iter().flat_map(|aa| [&aa.qkv, &aa.pe, &aa.proj, &aa.ffn1, &aa.ffn2]))
+        {
             hash_cba(&mut s, c);
         }
         match &b.stage2 {
@@ -163,25 +169,28 @@ impl FoloV2Model {
             hash_folo_block(&mut s, blk);
         }
         (
-            b.sppf.k,
-            b.hyper.m_edges,
-            b.hyper.c_g,
-            b.hyper.pe.is_some(),
-            b.area_attn.as_ref().map(|a| (a.channels, a.heads, a.areas)),
-            b.aifi.len(),
-            n.pad_p3.as_ref().map(|g| g.c_tgt),
-            n.pad_p4.as_ref().map(|g| g.c_tgt),
-            n.mhc_mix.as_ref().map(|m| (m.channels, m.d_ctx)),
+            (
+                b.sppf.k,
+                b.hyper.m_edges,
+                b.hyper.c_g,
+                b.hyper.pe.is_some(),
+                b.area_attn.as_ref().map(|a| (a.channels, a.heads, a.areas)),
+                b.aifi.len(),
+                n.pad_p3.as_ref().map(|g| g.c_tgt),
+                n.pad_p4.as_ref().map(|g| g.c_tgt),
+                n.mhc_mix.as_ref().map(|m| (m.channels, m.d_ctx)),
+            ),
+            (
+                h.reg_max,
+                h.num_classes,
+                h.has_iou_head,
+                h.o2o_detach,
+                h.levels.len(),
+                h.fdr.as_ref().map(|f| (f.c_box, f.c_cls, f.reg_max, f.loops, f.iou_delta.is_some())),
+                h.o2o_cls.as_ref().map(Vec::len),
+            ),
         )
             .hash(&mut s);
-        if let Some(pe) = &b.hyper.pe {
-            hash_cba(&mut s, pe);
-        }
-        if let Some(aa) = &b.area_attn {
-            for c in [&aa.qkv, &aa.pe, &aa.proj, &aa.ffn1, &aa.ffn2] {
-                hash_cba(&mut s, c);
-            }
-        }
         for blk in b.aifi.items() {
             let (n1, n2) = (&blk.norm1, &blk.norm2);
             (
@@ -196,15 +205,6 @@ impl FoloV2Model {
             )
                 .hash(&mut s);
         }
-        (
-            h.reg_max,
-            h.num_classes,
-            h.has_iou_head,
-            h.o2o_detach,
-            h.levels.len(),
-            h.fdr.as_ref().map(|f| (f.c_box, f.c_cls, f.reg_max, f.loops, f.iou_delta.is_some())),
-        )
-            .hash(&mut s);
         if let Some(fdr) = &h.fdr {
             for c in [&fdr.in_proj, &fdr.dw_conv, &fdr.box_delta, &fdr.cls_delta]
                 .into_iter()
@@ -218,12 +218,9 @@ impl FoloV2Model {
             hash_rep(&mut s, &lv.box_branch.conv0);
             hash_rep(&mut s, &lv.box_branch.conv1);
             hash_conv2d(&mut s, &lv.box_branch.out);
-            if let Some(iou) = &lv.box_branch.iou_out {
-                hash_conv2d(&mut s, iou);
-            }
+            lv.box_branch.iou_out.iter().for_each(|iou| hash_conv2d(&mut s, iou));
             hash_cls_branch(&mut s, &lv.cls_branch);
         }
-        h.o2o_cls.as_ref().map(Vec::len).hash(&mut s);
         for ol in h.o2o_cls.iter().flatten() {
             hash_cls_branch(&mut s, &ol.cls_branch);
             hash_conv2d(&mut s, &ol.suppress.gate);
@@ -240,8 +237,6 @@ impl FoloV2Model {
         let _g = no_grad();
         let (h, w) = self.check_input(x)?;
         let o2o = self.head_mode == HeadMode::O2o && self.head.o2o_cls.is_some();
-        let wants = self.dfl_wants(nms);
-        let want_strides = self.wants_strides(nms);
         let cand_conf = nms.candidate_conf_for(self.head_mode);
         if self.head.has_iou_head
             && !HeadOutputV2::gpu_iou_candidates_apply(self.head_mode, nms, DEFAULT_IOU_FUSION_ALPHA)
@@ -262,28 +257,31 @@ impl FoloV2Model {
             Some(pt) => pt,
             None => self,
         };
+        let spec = GpuPlanSpec {
+            h,
+            w,
+            strides: self.strides(),
+            margin: self.config.dfl_margin,
+            rm: self.head.reg_max,
+            o2o,
+            wants: self.dfl_wants(nms),
+            want_strides: self.wants_strides(nms),
+            cand_conf,
+            extra_key: Some(self.plan_signature()),
+        };
         let mut images = run_gpu_candidates_plan(
             plan_mod,
             &self.plans,
             x,
-            h,
-            w,
-            self.strides(),
-            self.config.dfl_margin,
-            self.head.reg_max,
-            o2o,
-            wants,
-            want_strides,
-            cand_conf,
-            Some(self.plan_signature()),
+            spec,
             |x| self.forward_features(x),
             |feats, bins| {
                 if let Some(fdr) = &self.head.fdr {
-                    self.sites_on_device_fdr1(fdr, feats, o2o, cand_conf, wants, bins)
+                    self.sites_on_device_fdr1(fdr, feats, o2o, cand_conf, spec.wants, bins)
                 } else if self.head.has_iou_head {
-                    self.sites_on_device_iou(feats, o2o, cand_conf, wants, bins)
+                    self.sites_on_device_iou(feats, o2o, cand_conf, spec.wants, bins)
                 } else {
-                    self.sites_on_device(feats, o2o, cand_conf, wants, bins)
+                    self.sites_on_device(feats, o2o, cand_conf, spec.wants, bins)
                 }
             },
             |feats| self.dense_candidates_gpu(x, feats, nms, h, w),
@@ -317,64 +315,35 @@ impl FoloV2Model {
             return Ok(None);
         }
         let site_conf = if has_iou { iou_pre_conf(conf, alpha) } else { conf };
-        let mut parts = Vec::<SitePart>::with_capacity(3);
-        let mut ious = Vec::with_capacity(if has_iou { 3 } else { 0 });
-        let mut classes = Vec::with_capacity(if has_iou { 3 } else { 0 });
-        let mut start = 0usize;
+        let (mut parts, mut ious, mut classes, mut start) =
+            (Vec::with_capacity(3), Vec::new(), Vec::new(), 0);
         for (l, x) in feats.iter().enumerate() {
             let (_, _, h_dim, w_dim) = x.dims4()?;
             let lv = &self.head.levels[l];
-            let bx = &lv.box_branch;
-            let (bx0, feat_box) = bx.forward_box_only_with_feat(x)?;
+            let (bx0, feat_box) = lv.box_branch.forward_box_only_with_feat(x)?;
             let (cx, feat_cls) = self.head.forward_cls_level_opt_feat(l, x, o2o, fdr.cls_proj.is_some())?;
             let cls_ctx = fdr.project_cls_ctx(feat_cls.as_ref())?;
             let h = fdr.step_hidden_with_cls(0, &feat_box, &bx0, cls_ctx.as_ref())?;
             let cls = if o2o { cx } else { LoopedFdrHead::apply_delta(&fdr.cls_delta, &h, &cx)? };
             let cap = GPU_SITE_SLOTS[l].min(h_dim * w_dim);
-            let Some((sites, recs, _field)) = cls.detect_class_sites(&ClassSites { conf: site_conf, cap })?
-            else {
+            let Some((sites, recs, _)) = cls.detect_class_sites(&ClassSites { conf: site_conf, cap })? else {
                 return Ok(None);
             };
-            let Some(bx1_sites) = folo_gpu::try_conv1x1_sites_add(
-                &h,
-                &fdr.box_delta.weight,
-                fdr.box_delta.bias.as_ref(),
-                Some((&bx0, false)),
-                &sites,
-            )?
-            else {
+            let Some(bx1_sites) = conv1x1_sites_add(&h, &fdr.box_delta, Some((&bx0, false)), &sites)? else {
                 return Ok(None);
             };
             if has_iou {
-                let iou_conv = bx.iou_out.as_ref().ok_or_else(|| {
-                    Error::Invalid(format!("FoloV2Model: level {l} missing iou_out with has_iou_head=true"))
-                })?;
-                let Some(iou0_sites) = folo_gpu::try_conv1x1_sites_add(
-                    &feat_box,
-                    &iou_conv.weight,
-                    iou_conv.bias.as_ref(),
-                    None,
-                    &sites,
-                )?
-                else {
+                let iou_conv = super::lazy::require_iou_out(lv, l)?;
+                let Some(mut iou_sites) = conv1x1_sites_add(&feat_box, iou_conv, None, &sites)? else {
                     return Ok(None);
                 };
-                let iou1_sites = if let Some(iou_d) = &fdr.iou_delta {
-                    let Some(t) = folo_gpu::try_conv1x1_sites_add(
-                        &h,
-                        &iou_d.weight,
-                        iou_d.bias.as_ref(),
-                        Some((&iou0_sites, true)),
-                        &sites,
-                    )?
-                    else {
+                if let Some(iou_d) = &fdr.iou_delta {
+                    let Some(t) = conv1x1_sites_add(&h, iou_d, Some((&iou_sites, true)), &sites)? else {
                         return Ok(None);
                     };
-                    t
-                } else {
-                    iou0_sites
-                };
-                ious.push(iou1_sites);
+                    iou_sites = t;
+                }
+                ious.push(iou_sites);
                 classes.push(cls);
             }
             parts.push((bx1_sites, sites, recs, w_dim, lv.stride as f32, start));
@@ -403,9 +372,7 @@ impl FoloV2Model {
             let (_, _, h, w) = x.dims4()?;
             let lv = &self.head.levels[l];
             let bx = &lv.box_branch;
-            let iou_conv = bx.iou_out.as_ref().ok_or_else(|| {
-                Error::Invalid(format!("FoloV2Model: level {l} missing iou_out with has_iou_head=true"))
-            })?;
+            let iou_conv = super::lazy::require_iou_out(lv, l)?;
             let cls = self.head.forward_cls_level(l, x, o2o)?;
             let cap = GPU_SITE_SLOTS[l].min(h * w);
             let Some((sites, recs, field)) = cls.detect_class_sites(&ClassSites { conf: pre_conf, cap })?
@@ -564,20 +531,15 @@ fn dense_candidates_from_v2_iou(
                     }
                     HeadMode::O2o => nms.score_passes(bs, min_conf),
                 };
-                if !passes {
-                    continue;
+                if passes {
+                    img_cands.push_cand(
+                        Candidate { anchor: anc as u32, class, score: bs, bbox },
+                        inp.precision.map(|s| s[anc]),
+                        inp.bin_precision.map(|s| s[anc]),
+                        inp.entropy.map(|s| s[anc]),
+                        out.anchors.strides[anc],
+                    );
                 }
-                let p = inp.precision.map(|s| s[anc]);
-                let bp = inp.bin_precision.map(|s| s[anc]);
-                let ent = inp.entropy.map(|s| s[anc]);
-                let stride = out.anchors.strides[anc];
-                img_cands.push_cand(
-                    Candidate { anchor: anc as u32, class, score: bs, bbox },
-                    p,
-                    bp,
-                    ent,
-                    stride,
-                );
             }
             img_cands
         })
@@ -640,13 +602,7 @@ mod tests {
                         run_lazy_v2(&m, &x_cpu, &nms),
                     );
                     for (bi, (d, l)) in dense.iter().zip(&lazy).enumerate() {
-                        assert_dets_close(
-                            l,
-                            d,
-                            1e-4,
-                            1e-4 * 20.0,
-                            &format!("cpu {mode:?} iou={iou_head} img={bi}"),
-                        );
+                        assert_dets_close(l, d, 1e-4, 2e-3, &format!("cpu {mode:?} iou={iou_head} img={bi}"));
                     }
                 }
                 if let (Some((dev, _)), Some(xg)) = (&gpu, x_gpu.as_ref()) {
@@ -724,15 +680,11 @@ mod tests {
             let _g = no_grad();
             let zero = |c: &folo_nn::Conv2d| {
                 c.weight.fill_assign(0.0).unwrap();
-                if let Some(b) = &c.bias {
-                    b.fill_assign(0.0).unwrap();
-                }
+                c.bias.iter().for_each(|b| b.fill_assign(0.0).unwrap());
             };
             if let Some(fdr) = m.head.fdr.as_mut() {
                 zero(&fdr.cls_delta);
-                if let Some(iou) = &fdr.iou_delta {
-                    zero(iou);
-                }
+                fdr.iou_delta.iter().for_each(zero);
             }
             let cb = Tensor::from_slice(&cls_b, [5]).unwrap();
             for lv in &m.head.levels {

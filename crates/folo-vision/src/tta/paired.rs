@@ -468,37 +468,30 @@ mod tests {
 
     #[test]
     fn ties_class_hash_collisions_and_the_last_mask_bit_preserve_reciprocity() {
-        let mut a = vec![d(0., 0.9, 1); 130];
-        let mut b = vec![d(0., 0.9, 129); 130];
+        let (mut a, mut b) = (vec![d(0., 0.9, 1); 130], vec![d(0., 0.9, 129); 130]);
         for (i, (x, y)) in a.iter_mut().zip(&mut b).enumerate().skip(2) {
-            *x = d(i as f32 * 16., 0.5, 1);
-            *y = d(i as f32 * 16. + 1., 0.5, 1);
+            (*x, *y) = (d(i as f32 * 16., 0.5, 1), d(i as f32 * 16. + 1., 0.5, 1));
         }
         b[1].class = 1;
         let (l, r) = links(&a, &b);
-        assert_eq!(reciprocal(&l, &r, 0), Some(1));
-        assert_eq!(reciprocal(&l, &r, 1), None);
-        assert_eq!(reciprocal(&r, &l, 0), None);
-        for i in 2..128 {
-            assert_eq!(reciprocal(&l, &r, i), Some(i));
-        }
-        assert_eq!(reciprocal(&l, &r, 128), None);
+        assert_eq!(
+            (reciprocal(&l, &r, 0), reciprocal(&l, &r, 1), reciprocal(&r, &l, 0), reciprocal(&l, &r, 128)),
+            (Some(1), None, None, None)
+        );
+        assert!((2..128).all(|i| reciprocal(&l, &r, i) == Some(i)));
         let nms = NmsConfig { max_det: 1000, conf: 0., ..NmsConfig::default() };
         let out = ViewPair::new(64, 64).unwrap().merge(&a, &b, [2100, 8], &nms);
-        assert_eq!(out.len(), 260 - 127);
-        assert_eq!(out.iter().filter(|p| p.score == 0.25).count(), 4);
+        assert_eq!((out.len(), out.iter().filter(|p| p.score == 0.25).count()), (260 - 127, 4));
     }
 
     #[test]
     fn gate_is_inclusive_and_affinity_favors_a_stronger_near_tie() {
-        let x = d(0., 0.6, 2);
-        let mut y = d(0., 0.4, 2);
-        y.bbox.x2 = 3.;
-        let (l, r) = links(&[x], &[y]);
-        assert_eq!(reciprocal(&l, &r, 0), Some(0));
-        y.bbox.x2 = 2.99;
-        let (l, r) = links(&[x], &[y]);
-        assert_eq!(reciprocal(&l, &r, 0), None);
+        let (x, mut y) = (d(0., 0.6, 2), d(0., 0.4, 2));
+        for (x2, want) in [(3., Some(0)), (2.99, None)] {
+            y.bbox.x2 = x2;
+            let (l, r) = links(&[x], &[y]);
+            assert_eq!(reciprocal(&l, &r, 0), want);
+        }
         let (l, r) = links(&[x], &[d(0.25, 0.8, 2), d(0., 0.1, 2)]);
         assert_eq!(reciprocal(&l, &r, 0), Some(0));
     }
@@ -510,41 +503,38 @@ mod tests {
         let nms = NmsConfig::default();
         let ab = ViewPair::new(640, 960).unwrap().merge(&[a], &[b], [640, 480], &nms);
         let ba = ViewPair::new(960, 640).unwrap().merge(&[b], &[a], [640, 480], &nms);
-        assert_eq!(ab.len(), 1);
-        assert_eq!(ba.len(), 1);
-        assert!(ab[0].bbox.x1 > 1. && ab[0].bbox.y1 < 4.);
-        for (x, y) in ab[0].bbox.to_array().into_iter().zip(ba[0].bbox.to_array()) {
-            assert!((x - y).abs() < 1e-5);
-        }
-        assert_eq!(ab[0].score, a.score);
-        assert_eq!(ba[0].score, b.score);
-        for invalid in [0, 45, 8192 + 32] {
-            assert!(ViewPair::new(invalid, 640).is_err());
-            assert!(ViewPair::new(640, invalid).is_err());
-        }
+        assert!(ab.len() == 1 && ba.len() == 1 && ab[0].bbox.x1 > 1. && ab[0].bbox.y1 < 4.);
+        assert!(
+            ab[0].bbox.to_array().into_iter().zip(ba[0].bbox.to_array()).all(|(x, y)| (x - y).abs() < 1e-5)
+        );
+        assert_eq!((ab[0].score, ba[0].score), (a.score, b.score));
+        assert!(
+            [0, 45, 8192 + 32]
+                .into_iter()
+                .all(|s| ViewPair::new(s, 640).is_err() && ViewPair::new(640, s).is_err())
+        );
     }
 
     #[test]
     fn per_class_threshold_and_limit_apply_after_the_vote() {
-        let pair = ViewPair::new(64, 64).unwrap();
-        let a = [d(0., 0.9, 5), d(10., 0.8, 2), d(22., 0.7, 7)];
-        let b = [d(10., 0.8, 2)];
+        let (pair, a, b) = (
+            ViewPair::new(64, 64).unwrap(),
+            [d(0., 0.9, 5), d(10., 0.8, 2), d(22., 0.7, 7)],
+            [d(10., 0.8, 2)],
+        );
         let mut nms = NmsConfig {
             max_det: 2,
             conf: 0.45,
             per_class_conf: Some([(7, 0.35)].into()),
-            ..NmsConfig::default()
+            ..Default::default()
         };
         assert_eq!(pair.merge(&a, &b, [32, 32], &nms), vec![a[1]]);
         nms.conf_inclusive = true;
-        let output = pair.merge(&a, &b, [32, 32], &nms);
-        assert_eq!(output, vec![a[1], d(0., 0.45, 5)]);
+        assert_eq!(pair.merge(&a, &b, [32, 32], &nms), vec![a[1], d(0., 0.45, 5)]);
         nms.max_det = 3;
         assert_eq!(pair.merge(&a, &b, [32, 32], &nms)[2].score, 0.35);
         let view = ViewPair::view_nms(&nms);
-        assert_eq!(view.max_det, LIMIT);
-        assert_eq!(view.conf_for_class(7), 0.10);
-        assert_eq!(nms.conf_for_class(7), 0.35);
+        assert_eq!((view.max_det, view.conf_for_class(7), nms.conf_for_class(7)), (LIMIT, 0.10, 0.35));
     }
 
     #[test]

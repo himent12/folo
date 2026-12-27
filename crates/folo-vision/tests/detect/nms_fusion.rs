@@ -110,18 +110,17 @@ fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predi
         let _g = no_grad();
         m.forward(x).unwrap()
     };
-    // Shapes + scales + mixed/empty batches
-    let mn = v1_model("n", 20, HeadMode::O2m, 1);
+    let (mn, mut parts) = (
+        v1_model("n", 20, HeadMode::O2m, 1),
+        (0..3).map(|i| rand_img_tensor(1, 256, 320, 10 + i)).collect::<Vec<_>>(),
+    );
     for (b, h, w) in [(1, 640, 640), (2, 320, 320), (1, 384, 640), (2, 352, 640)] {
         let x = rand_img_tensor(b, h, w, (h * w + b) as u64);
         let out = fwd(&mn, &x);
         let best = dense_best(&out);
         for frac in [0.03, 1.0] {
-            assert!(
-                check_lazy(&mn, &x, &NmsConfig { conf: conf_for(&out, &best, frac), ..Default::default() })
-                    .iter()
-                    .all(|&n| n > 0)
-            );
+            let nms = NmsConfig { conf: conf_for(&out, &best, frac), ..Default::default() };
+            assert!(check_lazy(&mn, &x, &nms).iter().all(|&n| n > 0));
         }
     }
     let (ms, xs) = (v1_model("s", 7, HeadMode::O2m, 2), rand_img_tensor(1, 320, 320, 5));
@@ -131,7 +130,6 @@ fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predi
         &xs,
         &NmsConfig { conf: conf_for(&out_s, &dense_best(&out_s), 0.05), ..Default::default() },
     );
-    let mut parts: Vec<_> = (0..3).map(|i| rand_img_tensor(1, 256, 320, 10 + i)).collect();
     parts.insert(1, Tensor::full([1, 3, 256, 320], 0.5));
     let xm = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0).unwrap();
     let out_m = fwd(&mn, &xm);
@@ -175,9 +173,10 @@ fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predi
             let nms = NmsConfig { conf, iou: 0.3, fusion, fusion_iou: 0.4, score, ..Default::default() };
             assert!(check_lazy(&m, &x, &nms).iter().all(|&n| n > 0));
             if head == HeadMode::O2m && score == ScoreRule::None {
+                let none_nms = NmsConfig { fusion: BoxFusion::None, ..nms.clone() };
                 assert_ne!(
                     batch_det_bits(&m.predict_detections(&x, &nms).unwrap()),
-                    batch_det_bits(&out.detections(&NmsConfig { fusion: BoxFusion::None, ..nms }).unwrap())
+                    batch_det_bits(&out.detections(&none_nms).unwrap())
                 );
             }
         }
@@ -191,9 +190,7 @@ fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predi
         )
         .unwrap();
         let img = rand_image(300, 200, 11);
-        let got = p.predict(&img).unwrap();
-        let batch = p.prepare(&[img], true).unwrap();
-        let c = p.config();
+        let (got, batch, c) = (p.predict(&img).unwrap(), p.prepare(&[img], true).unwrap(), p.config());
         let nms = NmsConfig {
             conf: c.conf,
             iou: c.iou,
@@ -206,8 +203,7 @@ fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predi
         assert!(!want[0].is_empty() && det_bits(&got.detections) == det_bits(&want[0]));
     }
     let (m, x, _g) = (v1_model("n", 3, HeadMode::O2m, 12), rand_img_tensor(1, 128, 192, 13), no_grad());
-    let out = m.forward(&x).unwrap();
-    let mut feats = Vec::new();
+    let (out, mut feats) = (m.forward(&x).unwrap(), Vec::new());
     m.forward_traced(&x, &mut |i, t| {
         if [16, 19, 22].contains(&i) {
             feats.push(t.clone());
@@ -232,12 +228,12 @@ fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predi
     );
     let unfused = FoloModel::new(ModelConfig::new("n", 3).unwrap()).unwrap();
     unfused.eval();
+    let d_nms = NmsConfig::default();
     assert!(
-        m.candidates_first_applies(x.device(), &NmsConfig::default())
-            && !m
-                .candidates_first_applies(x.device(), &NmsConfig { multi_label: true, ..Default::default() })
-            && !unfused.candidates_first_applies(x.device(), &NmsConfig::default())
-            && unfused.predict_candidates(&x, &NmsConfig::default()).is_err()
+        m.candidates_first_applies(x.device(), &d_nms)
+            && !m.candidates_first_applies(x.device(), &NmsConfig { multi_label: true, ..d_nms.clone() })
+            && !unfused.candidates_first_applies(x.device(), &d_nms)
+            && unfused.predict_candidates(&x, &d_nms).is_err()
     );
 }
 
@@ -335,11 +331,9 @@ fn naive_post(
     idx.sort();
     let anchor: Vec<_> = idx.iter().map(|&i| anchor[i]).collect();
     let cands: Vec<_> = idx.into_iter().map(|i| cands[i]).collect();
-    let (b, s, c): (Vec<_>, Vec<_>, Vec<_>) = (
-        cands.iter().map(|d| d.bbox).collect(),
-        cands.iter().map(|d| d.score).collect(),
-        cands.iter().map(|d| d.class).collect(),
-    );
+    let b: Vec<_> = cands.iter().map(|d| d.bbox).collect();
+    let s: Vec<_> = cands.iter().map(|d| d.score).collect();
+    let c: Vec<_> = cands.iter().map(|d| d.class).collect();
     let mut out: Vec<_> = naive(&b, &s, &c, cfg.iou, cfg.max_det, cfg.agnostic)
         .into_iter()
         .map(|k| {
@@ -352,9 +346,10 @@ fn naive_post(
                     {
                         continue;
                     }
-                    let p = match (cfg.fusion, prec) {
-                        (BoxFusion::Dfl, Some(p)) => p[anchor[j]],
-                        _ => [1.0; 4],
+                    let p = if cfg.fusion == BoxFusion::Dfl {
+                        prec.map_or([1.0; 4], |p| p[anchor[j]])
+                    } else {
+                        [1.0; 4]
                     };
                     for (e, v) in d.bbox.to_array().into_iter().enumerate() {
                         let w = d.score as f64 * p[e] as f64;
@@ -386,11 +381,7 @@ fn naive_post(
                 let sc = cands[k].score as f64;
                 (sc * (mass / sc).min(10.0).sqrt() / 10f64.sqrt()) as f32
             };
-            Detection {
-                bbox: Xyxy::new(edges[0], edges[1], edges[2], edges[3]),
-                score,
-                class: cands[k].class,
-            }
+            Detection { bbox: Xyxy::from_array(edges), score, class: cands[k].class }
         })
         .collect();
     if cfg.score != ScoreRule::None {

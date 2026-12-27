@@ -131,15 +131,12 @@ impl AssignDiagConfig {
 
     #[inline]
     fn normalized(&self) -> Self {
+        let unit = |v: f32, d: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { d };
         Self {
             tal: self.tal,
             reg_max: self.reg_max.max(2),
-            iou_alpha: if self.iou_alpha.is_finite() {
-                self.iou_alpha.clamp(0.0, 1.0)
-            } else {
-                DEFAULT_IOU_FUSION_ALPHA
-            },
-            conf_thresh: if self.conf_thresh.is_finite() { self.conf_thresh.clamp(0.0, 1.0) } else { 0.25 },
+            iou_alpha: unit(self.iou_alpha, DEFAULT_IOU_FUSION_ALPHA),
+            conf_thresh: unit(self.conf_thresh, 0.25),
             size_edges_px: normalize_size_edges(self.size_edges_px),
         }
     }
@@ -289,99 +286,48 @@ pub struct AssignDiagReport {
     pub size_buckets: Vec<AssignSizeBucketDiag>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub(super) struct GroupAcc {
-    pub(super) gt_count: u64,
-    pub(super) gt_without_inside_anchor: u64,
-    pub(super) gt_zero_candidates: u64,
-    pub(super) gt_conflict_stolen: u64,
-    pub(super) gt_stal_rescued: u64,
-    pub(super) gt_starved: u64,
-    pub(super) total_positives: u64,
-    pub(super) target_score_sum: f64,
-    pub(super) positives_by_stride: BTreeMap<u32, u64>,
-    pub(super) positives_per_gt: Vec<f32>,
-    pub(super) nearest_anchor_dist_px: Vec<f32>,
-    pub(super) dfl_ceiling_iou: Vec<f32>,
-    pub(super) pos_plain_iou: Vec<f32>,
-    pub(super) pos_nwd: Vec<f32>,
-    pub(super) pos_tal_u: Vec<f32>,
-    pub(super) pos_soft_target: Vec<f32>,
-    pub(super) pos_p_cls: Vec<f32>,
-    pub(super) pos_p_iou: Vec<f32>,
-    pub(super) pos_fused_score: Vec<f32>,
-    pub(super) gt_best_pos_plain_iou: Vec<f32>,
-    pub(super) gt_best_pos_tal_u: Vec<f32>,
-    pub(super) gt_local_max_p_cls: Vec<f32>,
-    pub(super) gt_local_p_iou_at_cls_peak: Vec<f32>,
-    pub(super) gt_local_max_fused: Vec<f32>,
-    pub(super) gt_local_cls_above_conf: u64,
-    pub(super) gt_local_fused_above_conf: u64,
+macro_rules! define_group_acc {
+    (
+        sums: [$($s:ident : $st:ty),+ $(,)?],
+        dists: [$($d:ident),+ $(,)?],
+    ) => {
+        #[derive(Clone, Debug, Default)]
+        pub(super) struct GroupAcc {
+            $(pub(super) $s: $st,)+
+            pub(super) positives_by_stride: BTreeMap<u32, u64>,
+            $(pub(super) $d: Vec<f32>,)+
+        }
+        impl GroupAcc {
+            fn merge(&mut self, other: Self) {
+                $(self.$s += other.$s;)+
+                for (s, cnt) in other.positives_by_stride {
+                    *self.positives_by_stride.entry(s).or_insert(0) += cnt;
+                }
+                $(self.$d.extend(other.$d);)+
+            }
+            fn finish(&self) -> AssignGroupDiag {
+                AssignGroupDiag {
+                    $($s: self.$s,)+
+                    positives_by_stride: self.positives_by_stride.clone(),
+                    $($d: DistSummary::from_values(&self.$d),)+
+                }
+            }
+        }
+    };
 }
 
-impl GroupAcc {
-    fn merge(&mut self, other: Self) {
-        self.gt_count += other.gt_count;
-        self.gt_without_inside_anchor += other.gt_without_inside_anchor;
-        self.gt_zero_candidates += other.gt_zero_candidates;
-        self.gt_conflict_stolen += other.gt_conflict_stolen;
-        self.gt_stal_rescued += other.gt_stal_rescued;
-        self.gt_starved += other.gt_starved;
-        self.total_positives += other.total_positives;
-        self.target_score_sum += other.target_score_sum;
-        for (s, cnt) in other.positives_by_stride {
-            *self.positives_by_stride.entry(s).or_insert(0) += cnt;
-        }
-        self.positives_per_gt.extend(other.positives_per_gt);
-        self.nearest_anchor_dist_px.extend(other.nearest_anchor_dist_px);
-        self.dfl_ceiling_iou.extend(other.dfl_ceiling_iou);
-        self.pos_plain_iou.extend(other.pos_plain_iou);
-        self.pos_nwd.extend(other.pos_nwd);
-        self.pos_tal_u.extend(other.pos_tal_u);
-        self.pos_soft_target.extend(other.pos_soft_target);
-        self.pos_p_cls.extend(other.pos_p_cls);
-        self.pos_p_iou.extend(other.pos_p_iou);
-        self.pos_fused_score.extend(other.pos_fused_score);
-        self.gt_best_pos_plain_iou.extend(other.gt_best_pos_plain_iou);
-        self.gt_best_pos_tal_u.extend(other.gt_best_pos_tal_u);
-        self.gt_local_max_p_cls.extend(other.gt_local_max_p_cls);
-        self.gt_local_p_iou_at_cls_peak.extend(other.gt_local_p_iou_at_cls_peak);
-        self.gt_local_max_fused.extend(other.gt_local_max_fused);
-        self.gt_local_cls_above_conf += other.gt_local_cls_above_conf;
-        self.gt_local_fused_above_conf += other.gt_local_fused_above_conf;
-    }
-
-    fn finish(&self) -> AssignGroupDiag {
-        AssignGroupDiag {
-            gt_count: self.gt_count,
-            gt_without_inside_anchor: self.gt_without_inside_anchor,
-            gt_zero_candidates: self.gt_zero_candidates,
-            gt_conflict_stolen: self.gt_conflict_stolen,
-            gt_stal_rescued: self.gt_stal_rescued,
-            gt_starved: self.gt_starved,
-            total_positives: self.total_positives,
-            target_score_sum: self.target_score_sum,
-            positives_by_stride: self.positives_by_stride.clone(),
-            positives_per_gt: DistSummary::from_values(&self.positives_per_gt),
-            nearest_anchor_dist_px: DistSummary::from_values(&self.nearest_anchor_dist_px),
-            dfl_ceiling_iou: DistSummary::from_values(&self.dfl_ceiling_iou),
-            pos_plain_iou: DistSummary::from_values(&self.pos_plain_iou),
-            pos_nwd: DistSummary::from_values(&self.pos_nwd),
-            pos_tal_u: DistSummary::from_values(&self.pos_tal_u),
-            pos_soft_target: DistSummary::from_values(&self.pos_soft_target),
-            pos_p_cls: DistSummary::from_values(&self.pos_p_cls),
-            pos_p_iou: DistSummary::from_values(&self.pos_p_iou),
-            pos_fused_score: DistSummary::from_values(&self.pos_fused_score),
-            gt_best_pos_plain_iou: DistSummary::from_values(&self.gt_best_pos_plain_iou),
-            gt_best_pos_tal_u: DistSummary::from_values(&self.gt_best_pos_tal_u),
-            gt_local_max_p_cls: DistSummary::from_values(&self.gt_local_max_p_cls),
-            gt_local_p_iou_at_cls_peak: DistSummary::from_values(&self.gt_local_p_iou_at_cls_peak),
-            gt_local_max_fused: DistSummary::from_values(&self.gt_local_max_fused),
-            gt_local_cls_above_conf: self.gt_local_cls_above_conf,
-            gt_local_fused_above_conf: self.gt_local_fused_above_conf,
-        }
-    }
-}
+define_group_acc!(
+    sums: [
+        gt_count: u64, gt_without_inside_anchor: u64, gt_zero_candidates: u64, gt_conflict_stolen: u64,
+        gt_stal_rescued: u64, gt_starved: u64, total_positives: u64, target_score_sum: f64,
+        gt_local_cls_above_conf: u64, gt_local_fused_above_conf: u64,
+    ],
+    dists: [
+        positives_per_gt, nearest_anchor_dist_px, dfl_ceiling_iou, pos_plain_iou, pos_nwd, pos_tal_u,
+        pos_soft_target, pos_p_cls, pos_p_iou, pos_fused_score, gt_best_pos_plain_iou, gt_best_pos_tal_u,
+        gt_local_max_p_cls, gt_local_p_iou_at_cls_peak, gt_local_max_fused,
+    ],
+);
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct PreNmsAcc {
@@ -405,12 +351,8 @@ impl PreNmsAcc {
         self.anchors_fused_above_005 += other.anchors_fused_above_005;
         self.image_max_p_cls.extend(other.image_max_p_cls);
         self.image_max_fused.extend(other.image_max_fused);
-        if other.global_max_p_cls > self.global_max_p_cls {
-            self.global_max_p_cls = other.global_max_p_cls;
-        }
-        if other.global_max_fused > self.global_max_fused {
-            self.global_max_fused = other.global_max_fused;
-        }
+        self.global_max_p_cls = self.global_max_p_cls.max(other.global_max_p_cls);
+        self.global_max_fused = self.global_max_fused.max(other.global_max_fused);
     }
 
     fn finish(&self, class: u32) -> PreNmsClassScores {

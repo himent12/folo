@@ -229,17 +229,11 @@ pub fn worst_images(diags: &[ImageDiagnostics], top_k: usize) -> Vec<&ImageDiagn
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::boxes::Xyxy;
-
-    fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
-        Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
-    }
-    fn gt(x1: f32, y1: f32, x2: f32, y2: f32, class: u32) -> Truth {
-        Truth { bbox: Xyxy::new(x1, y1, x2, y2), class }
-    }
+    use crate::test_util::{det, truth};
 
     #[test]
     fn diagnose_partitions_errors_malformed_coco_and_worst_images() {
+        let gt = |x1, y1, x2, y2, c| truth(c, x1, y1, x2, y2);
         let diag = |idx, id: Option<&str>, p: &[Detection], g: &[Truth], coco| {
             diagnose_image(idx, id.map(str::to_string), p, g, 0.25, 0.5, 0.1, coco)
         };

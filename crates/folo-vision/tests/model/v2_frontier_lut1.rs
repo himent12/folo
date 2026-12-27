@@ -116,16 +116,15 @@ fn folo2_frontier_lut1_pack_reload_metadata_and_parity() {
         "Packed All-5 Frontier folo2-n: f16_bytes={f16_bytes} lut1_bytes={} packed_tensors={} f16_tensors={} params={}",
         summary.bytes, summary.packed_tensors, summary.f16_tensors, summary.total_params
     );
-    assert!(summary.bytes < f16_bytes, "packed {} must be < f16 {}", summary.bytes, f16_bytes);
     assert!(
-        summary.bytes <= 2_200_000,
-        "All-5 Frontier folo2-n packed size {} bytes exceeds 2.2 MB",
+        summary.bytes < f16_bytes && summary.bytes <= 2_200_000,
+        "bytes={} f16={f16_bytes}",
         summary.bytes
     );
     assert_lut1_dtypes(&lut1_path, "folo2-n-frontier", true, &["head.fdr.iou_delta.weight"]);
 
-    // Verify metadata & logical shapes.
-    let mc = &packed_file.metadata().config;
+    let meta = packed_file.metadata();
+    let mc = &meta.config;
     assert_eq!((mc.family.as_str(), mc.scale.as_str(), mc.max_channels), ("folo2", "n", 1024));
     assert_eq!(
         (
@@ -140,37 +139,27 @@ fn folo2_frontier_lut1_pack_reload_metadata_and_parity() {
         ),
         (Some(true), Some(true), Some(true), Some(1), Some(1), Some(true), Some(true), Some(true))
     );
-    assert!(packed_file.metadata().fused);
-    assert_eq!(packed_file.metadata().dtype, FloatDType::F16);
-    assert!(!packed_file.metadata().to_map().contains_key("folo.packing"));
+    assert!(meta.fused && meta.dtype == FloatDType::F16 && !meta.to_map().contains_key("folo.packing"));
     let qkv_info = packed_file.info("backbone.aifi0.qkv.weight").unwrap();
     assert_eq!((qkv_info.shape.as_slice(), qkv_info.dtype), (&[768, 256][..], FileDType::F16));
 
-    // Reload unpacked F16 and LUT1-packed files on CPU (and F16 load path).
     let det_ref = Detector::from_file_for_inference(&f16_file, Device::Cpu, DType::F32).unwrap();
     let det_lut = Detector::from_file_for_inference(&packed_file, Device::Cpu, DType::F32).unwrap();
     let _det_lut_f16 = Detector::from_file_for_inference(&packed_file, Device::Cpu, DType::F16).unwrap();
 
     let x = unif(&mut CoreRng::seed(77), [1, 3, 64, 64], 1.0);
-    let (ref_b, ref_c, ref_i) = forward_v2_f32(&det_ref, &x);
-    let (lut_b, lut_c, lut_i) = forward_v2_f32(&det_lut, &x);
+    let ((ref_b, ref_c, ref_i), (lut_b, lut_c, lut_i)) =
+        (forward_v2_f32(&det_ref, &x), forward_v2_f32(&det_lut, &x));
     for (tag, a, b) in [("box", &ref_b, &lut_b), ("cls", &ref_c, &lut_c), ("iou", &ref_i, &lut_i)] {
-        assert!(b.iter().all(|v| v.is_finite()), "CPU LUT1 {tag} produced non-finite values");
-        let cos = cosine_sim(a, b);
-        assert!(cos > 0.99, "CPU LUT1 {tag} cosine similarity too low: {cos:.5}");
+        assert!(b.iter().all(|v| v.is_finite()) && cosine_sim(a, b) > 0.99, "CPU LUT1 {tag}");
     }
 
-    // Verify GPU inference parity too when a non-CPU GPU adapter is present.
-    if let Ok(ctx) = folo_gpu::GpuContext::shared()
-        && ctx.summary().device_type != "Cpu"
-        && let Ok(dev) = folo_gpu::init()
-    {
+    if let Some(dev) = crate::common::gpu_dev() {
         let det_gpu = Detector::from_file_for_inference(&packed_file, dev, DType::F32).unwrap();
         let (gb, gc, gi) = forward_v2_f32(&det_gpu, &x.to_device(dev).unwrap());
         for (tag, cpu_v, gpu_v) in [("box", &lut_b, &gb), ("cls", &lut_c, &gc), ("iou", &lut_i, &gi)] {
-            assert!(gpu_v.iter().all(|v| v.is_finite()), "GPU LUT1 {tag} produced non-finite values");
             let max_diff = cpu_v.iter().zip(gpu_v).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(max_diff < 1e-2, "GPU vs CPU LUT1 {tag} max_diff={max_diff}");
+            assert!(gpu_v.iter().all(|v| v.is_finite()) && max_diff < 1e-2, "GPU LUT1 {tag} diff={max_diff}");
         }
     }
 }
