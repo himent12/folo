@@ -431,6 +431,117 @@ impl HttpBackend {
     }
 }
 
+// Each signature generates a Backend default and an optional HTTP route.
+// The four manual() routes have custom HTTP implementations below.
+macro_rules! optional_routes {
+    ($emit:ident) => {
+        $emit! { @fallback ApiError::new("not_supported", "This server can't train in the cloud");
+            fn cloud_providers(&self) -> Vec<CloudProvider> => get_field("/cloud/providers", folo_api::CloudProviderList, providers);
+            fn cloud_connections(&self) -> Vec<CloudConnection> => get_field("/cloud/connections", folo_api::CloudConnectionList, connections);
+            fn connect_cloud(&self, req: &ConnectCloud) -> CloudConnection => post("/cloud/connections", req);
+            fn check_cloud(&self, id: &str) -> CloudConnection => post_empty(&format!("/cloud/connections/{}/check", seg(id)));
+            fn disconnect_cloud(&self, id: &str) -> () => delete(&format!("/cloud/connections/{}", seg(id)));
+            fn cloud_offers(&self, connection: &str, refresh: bool) -> CloudOfferList => get(&format!("/cloud/connections/{}/offers{}", seg(connection), if refresh { "?refresh=true" } else { "" }));
+            fn cloud_instances(&self) -> Vec<CloudInstance> => get_field("/cloud/instances", folo_api::CloudInstanceList, instances);
+            fn terminate_instance(&self, id: &str) -> CloudInstance => delete(&format!("/cloud/instances/{}", seg(id)));
+        }
+        $emit! { @fallback no_bench();
+            fn bench_catalog(&self) -> BenchCatalog => get("/bench/catalog");
+            fn benches(&self) -> Vec<Bench> => get_field("/bench/benchmarks", BenchList, benchmarks);
+            fn create_bench(&self, req: &CreateBench) -> Bench => post_slow("/bench/benchmarks", req);
+            fn update_bench(&self, id: &str, req: &UpdateBench) -> Bench => put(&format!("/bench/benchmarks/{}", seg(id)), req);
+            fn delete_bench(&self, id: &str) -> () => delete(&format!("/bench/benchmarks/{}", seg(id)));
+            fn design_bench(&self, id: &str, req: &DesignBench) -> BenchDesign => post_slow(&format!("/bench/benchmarks/{}/design", seg(id)), req);
+            fn bench_images(&self, _id: &str, _offset: u32, _limit: u32, _condition: Option<(&str, u8)>) -> BenchImagePage => manual();
+            fn bench_image(&self, _id: &str, _image_id: &str, _condition: Option<(&str, u8)>, _thumb: Option<u32>) -> ImageData => manual();
+            fn bench_entries(&self, id: &str) -> Vec<BenchEntry> => get_field(&format!("/bench/benchmarks/{}/entries", seg(id)), BenchEntryList, entries);
+            fn bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => get(&format!("/bench/benchmarks/{}/entries/{}", seg(id), seg(entry_id)));
+            fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> BenchEntry => post_slow(&format!("/bench/benchmarks/{}/entries", seg(id)), req);
+            fn send_bench_predictions(&self, id: &str, entry_id: &str, req: &BenchPredictions) -> BenchEntry => post_slow(&format!("/bench/benchmarks/{}/entries/{}/predictions", seg(id), seg(entry_id)), req);
+            fn finish_bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => post_slow(&format!("/bench/benchmarks/{}/entries/{}/finish", seg(id), seg(entry_id)), &serde_json::json!({}));
+            fn bench_result(&self, id: &str, entry_id: &str) -> BenchResult => get(&format!("/bench/benchmarks/{}/entries/{}/result", seg(id), seg(entry_id)));
+            fn bench_entry_images(&self, id: &str, entry_id: &str, sort: &str, offset: u32, limit: u32) -> BenchEntryImagePage => get(&format!("/bench/benchmarks/{}/entries/{}/images?sort={}&offset={offset}&limit={limit}", seg(id), seg(entry_id), seg(sort)));
+            fn stop_bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => post_empty(&format!("/bench/benchmarks/{}/entries/{}/stop", seg(id), seg(entry_id)));
+            fn delete_bench_entry(&self, id: &str, entry_id: &str) -> () => delete(&format!("/bench/benchmarks/{}/entries/{}", seg(id), seg(entry_id)));
+            fn bench_loops(&self, id: &str) -> Vec<BenchLoop> => get_field(&format!("/bench/benchmarks/{}/loops", seg(id)), BenchLoopList, loops);
+            fn start_bench_loop(&self, id: &str, req: &StartBenchLoop) -> BenchLoop => post(&format!("/bench/benchmarks/{}/loops", seg(id)), req);
+            fn stop_bench_loop(&self, id: &str, loop_id: &str) -> BenchLoop => post_empty(&format!("/bench/benchmarks/{}/loops/{}/stop", seg(id), seg(loop_id)));
+            fn delete_bench_loop(&self, id: &str, loop_id: &str) -> () => delete(&format!("/bench/benchmarks/{}/loops/{}", seg(id), seg(loop_id)));
+            fn bench_events(&self, id: &str) -> BenchSubscription => sse_stream(&format!("/bench/benchmarks/{}/events", seg(id)), BenchEvent::from_sse, |_| false);
+        }
+        $emit! { @fallback ApiError::new("not_supported", "This server does not run coding agents");
+            fn label_agents(&self) -> Vec<LabelAgent> => get_field("/label/agents", LabelAgentList, agents);
+            fn label_jobs(&self) -> Vec<LabelJob> => get_field("/label/jobs", LabelJobList, jobs);
+            fn update_label_job(&self, id: &str, req: &UpdateLabelJob) -> LabelJob => put(&format!("/label/jobs/{}", seg(id)), req);
+            fn create_label_job(&self, _req: &CreateLabelJob) -> LabelJob => manual();
+            fn delete_label_job(&self, id: &str) -> () => delete(&format!("/label/jobs/{}", seg(id)));
+            fn import_label_images(&self, id: &str, req: &ImportLabelImages) -> LabelImagesAdded => post_slow(&format!("/label/jobs/{}/images", seg(id)), req);
+            fn label_images(&self, _id: &str, _offset: u32, _limit: u32) -> LabelImagePage => manual();
+            fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ImageData => get_image(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)), thumb);
+            fn update_label_image(&self, job_id: &str, image_id: &str, req: &UpdateLabelImage) -> LabelImage => put(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)), req);
+            fn delete_label_image(&self, job_id: &str, image_id: &str) -> () => delete(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)));
+            fn start_labeling(&self, id: &str, req: &StartLabeling) -> LabelJob => post(&format!("/label/jobs/{}/start", seg(id)), req);
+            fn stop_labeling(&self, id: &str) -> LabelJob => post_empty(&format!("/label/jobs/{}/stop", seg(id)));
+            fn label_logs(&self, id: &str) -> RunLogs => get(&format!("/label/jobs/{}/logs?limit=500", seg(id)));
+            fn label_events(&self, id: &str) -> LabelSubscription => sse_stream(&format!("/label/jobs/{}/events", seg(id)), LabelEvent::from_sse, |_| false);
+            fn create_label_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Dataset => post_slow(&format!("/label/jobs/{}/dataset", seg(id)), req);
+        }
+        $emit! { @fallback no_world();
+            fn world_envs(&self) -> WorldEnvList => get("/world/envs");
+            fn start_world_rl(&self, config: WorldRlConfig, request_id: &str) -> WorldRlExperiment => post(&format!("/world/rl/experiments?request_id={}", seg(request_id)), &config);
+            fn world_rl(&self, id: &str) -> WorldRlExperiment => get(&format!("/world/rl/experiments/{}", seg(id)));
+            fn cancel_world_rl(&self, id: &str) -> WorldRlExperiment => delete(&format!("/world/rl/experiments/{}", seg(id)));
+            fn world_datasets(&self) -> WorldDatasetList => get("/world/datasets");
+            #[allow(dead_code)]
+            fn world_dataset(&self, id: &str) -> WorldDataset => get(&format!("/world/datasets/{}", seg(id)));
+            fn world_create_synthetic_dataset(&self, req: &SyntheticWorldDataset) -> WorldDataset => post_slow("/world/datasets/synthetic", req);
+            fn world_delete_dataset(&self, id: &str) -> () => delete(&format!("/world/datasets/{}", seg(id)));
+            fn world_episodes(&self, id: &str, split: Option<Split>, offset: u64, limit: u64) -> WorldEpisodePage => get(&world::episodes_path(id, split, offset, limit));
+            fn world_episode(&self, id: &str, episode_id: &str) -> WorldEpisodeDetail => get(&format!("/world/datasets/{}/episodes/{}", seg(id), seg(episode_id)));
+            fn world_episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ImageData => get_image(&format!("/world/datasets/{}/episodes/{}/frames/{frame}", seg(id), seg(episode_id)), None);
+            fn world_runs(&self) -> WorldRunList => get("/world/runs");
+            #[allow(dead_code)]
+            fn world_run(&self, id: &str) -> WorldRun => get(&format!("/world/runs/{}", seg(id)));
+            fn world_create_run(&self, req: &WorldTrainConfig) -> WorldRun => post("/world/runs", req);
+            fn world_stop_run(&self, id: &str) -> WorldRun => post_empty(&format!("/world/runs/{}/stop", seg(id)));
+            fn world_delete_run(&self, id: &str) -> () => delete(&format!("/world/runs/{}", seg(id)));
+            fn world_run_metrics(&self, id: &str) -> WorldRunMetrics => get(&format!("/world/runs/{}/metrics", seg(id)));
+            fn world_models(&self) -> WorldModelList => get("/world/models");
+            #[allow(dead_code)]
+            fn world_model(&self, id: &str) -> WorldModel => get(&format!("/world/models/{}", seg(id)));
+            fn world_eval_model(&self, id: &str, req: &WorldEvalRequest) -> WorldEvalReport => post_slow(&format!("/world/models/{}/eval", seg(id)), req);
+            fn world_export_model(&self, id: &str, req: &WorldExportSpec) -> WorldExportResult => post_slow(&format!("/world/models/{}/export", seg(id)), req);
+            fn world_create_session(&self, req: &CreateWorldSession) -> WorldSession => post("/world/sessions", req);
+            fn world_step_session(&self, id: &str, req: &WorldStepRequest) -> WorldStepResponse => post(&format!("/world/sessions/{}/step", seg(id)), req);
+            fn world_reset_session(&self, id: &str, req: &WorldResetRequest) -> WorldSession => post(&format!("/world/sessions/{}/reset", seg(id)), req);
+            fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> WorldRolloutResponse => post_slow(&format!("/world/sessions/{}/rollout", seg(id)), req);
+            fn world_session_frame(&self, id: &str, key: &str) -> ImageData => get_image(&format!("/world/sessions/{}/frames/{}", seg(id), seg(key)), None);
+            fn world_delete_session(&self, id: &str) -> () => delete(&format!("/world/sessions/{}", seg(id)));
+        }
+        $emit! { @fallback no_rl();
+            fn rl_agents(&self) -> Vec<LabelAgent> => get_field("/rl/agents", LabelAgentList, agents);
+            fn rl_base_models(&self) -> Vec<RlBaseModel> => get_field("/rl/base-models", RlBaseModelList, models);
+            #[allow(dead_code)]
+            fn register_rl_base_model(&self, req: &RegisterRlBaseModel) -> RlBaseModel => post("/rl/base-models", req);
+            fn rl_envs(&self) -> Vec<RlEnv> => get_field("/rl/envs", RlEnvList, envs);
+            fn generate_rl_envs(&self, req: &GenerateRlEnvsRequest) -> GenerateRlEnvsResponse => post_slow("/rl/envs/generate", req);
+            fn delete_rl_env(&self, id: &str) -> () => delete(&format!("/rl/envs/{}", seg(id)));
+            fn rl_env_preview(&self, id: &str, seed: u64) -> Vec<u8> => get_image_bytes(&format!("/rl/envs/{}/preview?seed={seed}", seg(id)));
+            fn rl_runs(&self) -> Vec<RlRun> => get_field("/rl/runs", RlRunList, runs);
+            fn create_rl_run(&self, cfg: &RlRunConfig) -> RlRun => post("/rl/runs", cfg);
+            #[allow(dead_code)]
+            fn rl_run(&self, id: &str) -> RlRun => get(&format!("/rl/runs/{}", seg(id)));
+            fn stop_rl_run(&self, id: &str) -> RlRun => post_empty(&format!("/rl/runs/{}/stop", seg(id)));
+            fn delete_rl_run(&self, id: &str) -> () => delete(&format!("/rl/runs/{}", seg(id)));
+            fn rl_run_metrics(&self, id: &str) -> RlRunMetrics => get(&format!("/rl/runs/{}/metrics", seg(id)));
+            fn rl_run_events(&self, id: &str) -> RlSubscription => sse_stream(&format!("/rl/runs/{}/events", seg(id)), RlEvent::from_sse, rl::is_final);
+            fn rl_policies(&self) -> Vec<RlPolicy> => get_field("/rl/policies", RlPolicyList, policies);
+            fn delete_rl_policy(&self, id: &str) -> () => delete(&format!("/rl/policies/{}", seg(id)));
+        }
+    };
+}
+pub(super) use optional_routes;
+
 macro_rules! http_routes {
     (@body $self:ident, get_field($path:expr, $wrap:ty, $field:ident)) => {
         $self.get::<$wrap>($path).map(|list| list.$field)
@@ -438,8 +549,14 @@ macro_rules! http_routes {
     (@body $self:ident, $method:ident($($arg:expr),* $(,)?)) => {
         $self.$method($($arg),*)
     };
-    ($( fn $name:ident(&$self:ident $(, $arg:ident : $ty:ty)* ) -> $ret:ty => $kind:ident ( $($args:tt)+ ); )+) => {
-        $( fn $name(&$self $(, $arg : $ty)*) -> ApiResult<$ret> { http_routes!(@body $self, $kind($($args)+)) } )+
+    (@route $name:ident($($params:tt)*) -> $ret:ty => manual()) => {};
+    (@route $name:ident(&$self:ident $(, $arg:ident : $ty:ty)*) -> $ret:ty => $kind:ident($($args:tt)+)) => {
+        fn $name(&$self $(, $arg : $ty)*) -> ApiResult<$ret> { http_routes!(@body $self, $kind($($args)+)) }
+    };
+    ($(@fallback $err:expr;)? $(
+        $(#[$meta:meta])* fn $name:ident($($params:tt)*) -> $ret:ty => $kind:ident $args:tt;
+    )+) => {
+        $(http_routes!(@route $name($($params)*) -> $ret => $kind $args);)+
     };
 }
 
@@ -481,6 +598,8 @@ impl Backend for HttpBackend {
         }
     }
 
+    optional_routes!(http_routes);
+
     http_routes! {
         fn system(&self) -> SystemResponse => get("/system");
         fn datasets(&self) -> Vec<Dataset> => get_field("/datasets", folo_api::DatasetList, datasets);
@@ -507,96 +626,7 @@ impl Backend for HttpBackend {
         fn logs(&self, id: &str) -> RunLogs => get(&format!("/runs/{}/logs?limit=1000", seg(id)));
         fn samples(&self, id: &str, epoch: Option<u32>) -> RunSamples => get(&format!("/runs/{}/samples{}", seg(id), epoch.map_or(String::new(), |e| format!("?epoch={e}"))));
         fn events(&self, id: &str) -> Subscription => sse_stream(&format!("/runs/{}/events", seg(id)), RunEvent::from_sse, |ev| matches!(ev, RunEvent::Status(s) if !s.status.is_active()));
-
-        fn cloud_providers(&self) -> Vec<CloudProvider> => get_field("/cloud/providers", folo_api::CloudProviderList, providers);
-        fn cloud_connections(&self) -> Vec<CloudConnection> => get_field("/cloud/connections", folo_api::CloudConnectionList, connections);
-        fn connect_cloud(&self, req: &ConnectCloud) -> CloudConnection => post("/cloud/connections", req);
-        fn check_cloud(&self, id: &str) -> CloudConnection => post_empty(&format!("/cloud/connections/{}/check", seg(id)));
-        fn disconnect_cloud(&self, id: &str) -> () => delete(&format!("/cloud/connections/{}", seg(id)));
-        fn cloud_offers(&self, connection: &str, refresh: bool) -> CloudOfferList => get(&format!("/cloud/connections/{}/offers{}", seg(connection), if refresh { "?refresh=true" } else { "" }));
-        fn cloud_instances(&self) -> Vec<CloudInstance> => get_field("/cloud/instances", folo_api::CloudInstanceList, instances);
-        fn terminate_instance(&self, id: &str) -> CloudInstance => delete(&format!("/cloud/instances/{}", seg(id)));
-
-        fn bench_catalog(&self) -> BenchCatalog => get("/bench/catalog");
-        fn benches(&self) -> Vec<Bench> => get_field("/bench/benchmarks", BenchList, benchmarks);
-        fn create_bench(&self, req: &CreateBench) -> Bench => post_slow("/bench/benchmarks", req);
         fn create_generated_bench(&self, req: &CreateGeneratedBench) -> Bench => post_slow("/bench/benchmarks", req);
-        fn update_bench(&self, id: &str, req: &UpdateBench) -> Bench => put(&format!("/bench/benchmarks/{}", seg(id)), req);
-        fn delete_bench(&self, id: &str) -> () => delete(&format!("/bench/benchmarks/{}", seg(id)));
-        fn design_bench(&self, id: &str, req: &DesignBench) -> BenchDesign => post_slow(&format!("/bench/benchmarks/{}/design", seg(id)), req);
-        fn bench_entries(&self, id: &str) -> Vec<BenchEntry> => get_field(&format!("/bench/benchmarks/{}/entries", seg(id)), BenchEntryList, entries);
-        fn bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => get(&format!("/bench/benchmarks/{}/entries/{}", seg(id), seg(entry_id)));
-        fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> BenchEntry => post_slow(&format!("/bench/benchmarks/{}/entries", seg(id)), req);
-        fn send_bench_predictions(&self, id: &str, entry_id: &str, req: &BenchPredictions) -> BenchEntry => post_slow(&format!("/bench/benchmarks/{}/entries/{}/predictions", seg(id), seg(entry_id)), req);
-        fn finish_bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => post_slow(&format!("/bench/benchmarks/{}/entries/{}/finish", seg(id), seg(entry_id)), &serde_json::json!({}));
-        fn bench_result(&self, id: &str, entry_id: &str) -> BenchResult => get(&format!("/bench/benchmarks/{}/entries/{}/result", seg(id), seg(entry_id)));
-        fn bench_entry_images(&self, id: &str, entry_id: &str, sort: &str, offset: u32, limit: u32) -> BenchEntryImagePage => get(&format!("/bench/benchmarks/{}/entries/{}/images?sort={}&offset={offset}&limit={limit}", seg(id), seg(entry_id), seg(sort)));
-        fn stop_bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => post_empty(&format!("/bench/benchmarks/{}/entries/{}/stop", seg(id), seg(entry_id)));
-        fn delete_bench_entry(&self, id: &str, entry_id: &str) -> () => delete(&format!("/bench/benchmarks/{}/entries/{}", seg(id), seg(entry_id)));
-        fn bench_loops(&self, id: &str) -> Vec<BenchLoop> => get_field(&format!("/bench/benchmarks/{}/loops", seg(id)), BenchLoopList, loops);
-        fn start_bench_loop(&self, id: &str, req: &StartBenchLoop) -> BenchLoop => post(&format!("/bench/benchmarks/{}/loops", seg(id)), req);
-        fn stop_bench_loop(&self, id: &str, loop_id: &str) -> BenchLoop => post_empty(&format!("/bench/benchmarks/{}/loops/{}/stop", seg(id), seg(loop_id)));
-        fn delete_bench_loop(&self, id: &str, loop_id: &str) -> () => delete(&format!("/bench/benchmarks/{}/loops/{}", seg(id), seg(loop_id)));
-        fn bench_events(&self, id: &str) -> BenchSubscription => sse_stream(&format!("/bench/benchmarks/{}/events", seg(id)), BenchEvent::from_sse, |_| false);
-
-        fn label_agents(&self) -> Vec<LabelAgent> => get_field("/label/agents", LabelAgentList, agents);
-        fn label_jobs(&self) -> Vec<LabelJob> => get_field("/label/jobs", LabelJobList, jobs);
-        fn delete_label_job(&self, id: &str) -> () => delete(&format!("/label/jobs/{}", seg(id)));
-        fn import_label_images(&self, id: &str, req: &ImportLabelImages) -> LabelImagesAdded => post_slow(&format!("/label/jobs/{}/images", seg(id)), req);
-        fn update_label_job(&self, id: &str, req: &UpdateLabelJob) -> LabelJob => put(&format!("/label/jobs/{}", seg(id)), req);
-        fn update_label_image(&self, job_id: &str, image_id: &str, req: &UpdateLabelImage) -> LabelImage => put(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)), req);
-        fn delete_label_image(&self, job_id: &str, image_id: &str) -> () => delete(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)));
-        fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ImageData => get_image(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)), thumb);
-        fn start_labeling(&self, id: &str, req: &StartLabeling) -> LabelJob => post(&format!("/label/jobs/{}/start", seg(id)), req);
-        fn stop_labeling(&self, id: &str) -> LabelJob => post_empty(&format!("/label/jobs/{}/stop", seg(id)));
-        fn label_logs(&self, id: &str) -> RunLogs => get(&format!("/label/jobs/{}/logs?limit=500", seg(id)));
-        fn label_events(&self, id: &str) -> LabelSubscription => sse_stream(&format!("/label/jobs/{}/events", seg(id)), LabelEvent::from_sse, |_| false);
-        fn create_label_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Dataset => post_slow(&format!("/label/jobs/{}/dataset", seg(id)), req);
-
-        fn world_envs(&self) -> WorldEnvList => get("/world/envs");
-        fn start_world_rl(&self, config: WorldRlConfig, request_id: &str) -> WorldRlExperiment => post(&format!("/world/rl/experiments?request_id={}", seg(request_id)), &config);
-        fn world_rl(&self, id: &str) -> WorldRlExperiment => get(&format!("/world/rl/experiments/{}", seg(id)));
-        fn cancel_world_rl(&self, id: &str) -> WorldRlExperiment => delete(&format!("/world/rl/experiments/{}", seg(id)));
-        fn world_datasets(&self) -> WorldDatasetList => get("/world/datasets");
-        fn world_dataset(&self, id: &str) -> WorldDataset => get(&format!("/world/datasets/{}", seg(id)));
-        fn world_create_synthetic_dataset(&self, req: &SyntheticWorldDataset) -> WorldDataset => post_slow("/world/datasets/synthetic", req);
-        fn world_delete_dataset(&self, id: &str) -> () => delete(&format!("/world/datasets/{}", seg(id)));
-        fn world_episodes(&self, id: &str, split: Option<Split>, offset: u64, limit: u64) -> WorldEpisodePage => get(&world::episodes_path(id, split, offset, limit));
-        fn world_episode(&self, id: &str, episode_id: &str) -> WorldEpisodeDetail => get(&format!("/world/datasets/{}/episodes/{}", seg(id), seg(episode_id)));
-        fn world_episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ImageData => get_image(&format!("/world/datasets/{}/episodes/{}/frames/{frame}", seg(id), seg(episode_id)), None);
-        fn world_runs(&self) -> WorldRunList => get("/world/runs");
-        fn world_run(&self, id: &str) -> WorldRun => get(&format!("/world/runs/{}", seg(id)));
-        fn world_create_run(&self, req: &WorldTrainConfig) -> WorldRun => post("/world/runs", req);
-        fn world_stop_run(&self, id: &str) -> WorldRun => post_empty(&format!("/world/runs/{}/stop", seg(id)));
-        fn world_delete_run(&self, id: &str) -> () => delete(&format!("/world/runs/{}", seg(id)));
-        fn world_run_metrics(&self, id: &str) -> WorldRunMetrics => get(&format!("/world/runs/{}/metrics", seg(id)));
-        fn world_models(&self) -> WorldModelList => get("/world/models");
-        fn world_model(&self, id: &str) -> WorldModel => get(&format!("/world/models/{}", seg(id)));
-        fn world_eval_model(&self, id: &str, req: &WorldEvalRequest) -> WorldEvalReport => post_slow(&format!("/world/models/{}/eval", seg(id)), req);
-        fn world_export_model(&self, id: &str, req: &WorldExportSpec) -> WorldExportResult => post_slow(&format!("/world/models/{}/export", seg(id)), req);
-        fn world_create_session(&self, req: &CreateWorldSession) -> WorldSession => post("/world/sessions", req);
-        fn world_step_session(&self, id: &str, req: &WorldStepRequest) -> WorldStepResponse => post(&format!("/world/sessions/{}/step", seg(id)), req);
-        fn world_reset_session(&self, id: &str, req: &WorldResetRequest) -> WorldSession => post(&format!("/world/sessions/{}/reset", seg(id)), req);
-        fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> WorldRolloutResponse => post_slow(&format!("/world/sessions/{}/rollout", seg(id)), req);
-        fn world_session_frame(&self, id: &str, key: &str) -> ImageData => get_image(&format!("/world/sessions/{}/frames/{}", seg(id), seg(key)), None);
-        fn world_delete_session(&self, id: &str) -> () => delete(&format!("/world/sessions/{}", seg(id)));
-
-        fn rl_agents(&self) -> Vec<LabelAgent> => get_field("/rl/agents", LabelAgentList, agents);
-        fn rl_base_models(&self) -> Vec<RlBaseModel> => get_field("/rl/base-models", RlBaseModelList, models);
-        fn register_rl_base_model(&self, req: &RegisterRlBaseModel) -> RlBaseModel => post("/rl/base-models", req);
-        fn rl_envs(&self) -> Vec<RlEnv> => get_field("/rl/envs", RlEnvList, envs);
-        fn generate_rl_envs(&self, req: &GenerateRlEnvsRequest) -> GenerateRlEnvsResponse => post_slow("/rl/envs/generate", req);
-        fn delete_rl_env(&self, id: &str) -> () => delete(&format!("/rl/envs/{}", seg(id)));
-        fn rl_env_preview(&self, id: &str, seed: u64) -> Vec<u8> => get_image_bytes(&format!("/rl/envs/{}/preview?seed={seed}", seg(id)));
-        fn rl_runs(&self) -> Vec<RlRun> => get_field("/rl/runs", RlRunList, runs);
-        fn create_rl_run(&self, cfg: &RlRunConfig) -> RlRun => post("/rl/runs", cfg);
-        fn rl_run(&self, id: &str) -> RlRun => get(&format!("/rl/runs/{}", seg(id)));
-        fn stop_rl_run(&self, id: &str) -> RlRun => post_empty(&format!("/rl/runs/{}/stop", seg(id)));
-        fn delete_rl_run(&self, id: &str) -> () => delete(&format!("/rl/runs/{}", seg(id)));
-        fn rl_run_metrics(&self, id: &str) -> RlRunMetrics => get(&format!("/rl/runs/{}/metrics", seg(id)));
-        fn rl_run_events(&self, id: &str) -> RlSubscription => sse_stream(&format!("/rl/runs/{}/events", seg(id)), RlEvent::from_sse, rl::is_final);
-        fn rl_policies(&self) -> Vec<RlPolicy> => get_field("/rl/policies", RlPolicyList, policies);
-        fn delete_rl_policy(&self, id: &str) -> () => delete(&format!("/rl/policies/{}", seg(id)));
     }
 
     fn val_thresholds(
