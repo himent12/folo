@@ -230,19 +230,13 @@ impl FoloApp {
         ];
         let is_busy = |fmt: &'static str| self.exporting.iter().any(|(id, f)| id == &m.id && *f == fmt);
         let (n, fmts) = (options.len(), [options[0].0, options[1].0]);
-        let usable: Vec<usize> = (0..n).filter(|&i| !is_busy(fmts[i])).collect();
+        let enabled = fmts.map(|fmt| !is_busy(fmt));
+        let usable: Vec<usize> = (0..n).filter(|&i| enabled[i]).collect();
         let (first_usable, last_usable) =
             (usable.first().copied().unwrap_or(0), usable.last().copied().unwrap_or(0));
-        let hl = if usable.contains(&self.export_hl) { self.export_hl } else { first_usable };
-        let step_usable = usable.clone();
-        let step = move |i: usize, down: bool| {
-            let next = if down {
-                step_usable.iter().find(|&&u| u > i)
-            } else {
-                step_usable.iter().rev().find(|&&u| u < i)
-            };
-            next.copied().unwrap_or(i)
-        };
+        let highlighted = move |i: usize| if enabled.get(i) == Some(&true) { i } else { first_usable };
+        let hl = highlighted(self.export_hl);
+        let step = move |i, delta| Self::menu_step(&usable, i, delta);
         let open_menu = |this: &mut Self, opening: bool, hl: usize| {
             this.export_open = opening;
             this.menu_trigger.set(None);
@@ -257,7 +251,7 @@ impl FoloApp {
             this.export_open = false;
             this.menu_trigger.set(None);
         };
-        let (mid, key_usable) = (m.id.clone(), usable);
+        let mid = m.id.clone();
         let trigger = self
             .kit(window, cx)
             .sec(
@@ -271,12 +265,11 @@ impl FoloApp {
             )
             .capture_key_down(cx.listener(move |this, ev: &folo_ui::KeyDownEvent, _, cx| {
                 if this.export_open && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                    let visible = this.menu_trigger.get().is_some() && !this.menu_trigger_clipped_out();
-                    if key_usable.is_empty() || !visible {
+                    let visible = this.menu_trigger_visible();
+                    if !enabled.contains(&true) || !visible {
                         this.close_menus();
                     } else {
-                        let pick =
-                            if key_usable.contains(&this.export_hl) { this.export_hl } else { first_usable };
+                        let pick = highlighted(this.export_hl);
                         if let Some(&fmt) = fmts.get(pick)
                             && !this.exporting.contains(&(mid.clone(), fmt))
                         {
@@ -287,38 +280,13 @@ impl FoloApp {
                     cx.notify();
                 }
             }))
-            .when(open, |d| {
-                let (cell, scroll_handle) = (self.menu_trigger.clone(), self.menu_scroll_handle());
-                d.child(
-                    folo_ui::canvas(
-                        move |b, window, _| {
-                            if cell.get().is_none()
-                                && let Some(h) = &scroll_handle
-                            {
-                                let vp = h.bounds();
-                                if vp.size.height > px(0.)
-                                    && (b.top() < vp.top() || b.bottom() > vp.bottom())
-                                    && crate::app::reveal_bounds_in_scroll(b, h, window)
-                                {
-                                    return;
-                                }
-                            }
-                            if cell.get() != Some(b) {
-                                cell.set(Some(b));
-                                window.request_animation_frame();
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .inset_fill(),
-                )
-            })
+            .when(open, |d| d.child(self.menu_anchor()))
             .on_key_down(cx.listener(move |this, ev: &folo_ui::KeyDownEvent, _, cx| {
                 let open = this.export_open;
                 match ev.keystroke.key.as_str() {
                     "down" | "up" if !open => open_menu(this, true, first_usable),
-                    "down" => this.export_hl = step(this.export_hl.min(n - 1), true),
-                    "up" => this.export_hl = step(this.export_hl.min(n - 1), false),
+                    "down" => this.export_hl = step(this.export_hl.min(n - 1), 1),
+                    "up" => this.export_hl = step(this.export_hl.min(n - 1), -1),
                     "home" if open => this.export_hl = first_usable,
                     "end" if open => this.export_hl = last_usable,
                     "escape" if open => close_export(this),
@@ -334,76 +302,67 @@ impl FoloApp {
             }));
         let export_w = (f32::from(window.viewport_size().width) - 16.).clamp(0., 300.);
         let export_want = options.len() as f32 * 52. + 10.;
-        let export_top_edge = self
-            .menu_clip_bounds()
-            .map_or(crate::theme::size::TOPBAR, |c| f32::from(c.top()).max(crate::theme::size::TOPBAR))
-            + 12.;
-        let export_up = self.menu_trigger.get().filter(|_| open).is_some_and(|b| {
-            let below = (f32::from(window.viewport_size().height) - f32::from(b.bottom()) - 12.).max(0.);
-            let above = (f32::from(b.top()) - export_top_edge).max(0.);
-            below < export_want && above > below
+        let (export_up, _) = self.menu_placement(window, open, export_want);
+        let menu = (open && self.menu_trigger_visible()).then(|| {
+            let mid = m.id.clone();
+            folo_ui::deferred(
+                col(1.)
+                    .absolute()
+                    .when(!export_up, |d| d.top(px(34.)))
+                    .when(export_up, |d| d.bottom(px(34.)))
+                    .right_0()
+                    .w(px(export_w))
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(move |this, ev: &folo_ui::MouseDownEvent, _, cx| {
+                        if this.export_open
+                            && !this.menu_trigger.get().is_some_and(|b| b.contains(&ev.position))
+                        {
+                            close_export(this);
+                            cx.notify();
+                        }
+                    }))
+                    .p(px(4.))
+                    .surface_box(t.bg_overlay, t.line_default, radius::LG)
+                    .shadow(t.shadow_lg())
+                    .children(options.into_iter().enumerate().map(|(i, (fmt, label, detail))| {
+                        let (id, busy) = (mid.clone(), is_busy(fmt));
+                        col(2.)
+                            .id(SharedString::from(format!("export-{fmt}")))
+                            .pad_xy(10., 8.)
+                            .rounded(px(radius::MD))
+                            .when(busy, |d| d.cursor_not_allowed().opacity(0.65))
+                            .when(!busy, |d| {
+                                d.cursor_pointer()
+                                    .when(i == hl, |d| d.bg(t.bg_hover))
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .active(|s| s.bg(t.bg_active))
+                                    .on_mouse_move(cx.listener(
+                                        move |this, _: &folo_ui::MouseMoveEvent, _, cx| {
+                                            if this.export_hl != i {
+                                                this.export_hl = i;
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.export_model(id.clone(), fmt, cx)
+                                    }))
+                            })
+                            .pair(
+                                text(ty::BASE, if busy { t.text_tertiary } else { t.text_primary })
+                                    .med()
+                                    .child(if busy {
+                                        SharedString::from(format!("{label} · Exporting…"))
+                                    } else {
+                                        label.into()
+                                    }),
+                                sm_tnum(t.text_tertiary, detail),
+                            )
+                            .into_any_element()
+                    })),
+            )
+            .with_priority(2)
         });
-        let menu =
-            (open && self.menu_trigger.get().is_some() && !self.menu_trigger_clipped_out()).then(|| {
-                let mid = m.id.clone();
-                folo_ui::deferred(
-                    col(1.)
-                        .absolute()
-                        .when(!export_up, |d| d.top(px(34.)))
-                        .when(export_up, |d| d.bottom(px(34.)))
-                        .right_0()
-                        .w(px(export_w))
-                        .occlude()
-                        .on_mouse_down_out(cx.listener(move |this, ev: &folo_ui::MouseDownEvent, _, cx| {
-                            if this.export_open
-                                && !this.menu_trigger.get().is_some_and(|b| b.contains(&ev.position))
-                            {
-                                close_export(this);
-                                cx.notify();
-                            }
-                        }))
-                        .p(px(4.))
-                        .surface_box(t.bg_overlay, t.line_default, radius::LG)
-                        .shadow(t.shadow_lg())
-                        .children(options.into_iter().enumerate().map(|(i, (fmt, label, detail))| {
-                            let (id, busy) = (mid.clone(), is_busy(fmt));
-                            col(2.)
-                                .id(SharedString::from(format!("export-{fmt}")))
-                                .pad_xy(10., 8.)
-                                .rounded(px(radius::MD))
-                                .when(busy, |d| d.cursor_not_allowed().opacity(0.65))
-                                .when(!busy, |d| {
-                                    d.cursor_pointer()
-                                        .when(i == hl, |d| d.bg(t.bg_hover))
-                                        .hover(|s| s.bg(t.bg_hover))
-                                        .active(|s| s.bg(t.bg_active))
-                                        .on_mouse_move(cx.listener(
-                                            move |this, _: &folo_ui::MouseMoveEvent, _, cx| {
-                                                if this.export_hl != i {
-                                                    this.export_hl = i;
-                                                    cx.notify();
-                                                }
-                                            },
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.export_model(id.clone(), fmt, cx)
-                                        }))
-                                })
-                                .pair(
-                                    text(ty::BASE, if busy { t.text_tertiary } else { t.text_primary })
-                                        .med()
-                                        .child(if busy {
-                                            SharedString::from(format!("{label} · Exporting…"))
-                                        } else {
-                                            label.into()
-                                        }),
-                                    sm_tnum(t.text_tertiary, detail),
-                                )
-                                .into_any_element()
-                        })),
-                )
-                .with_priority(2)
-            });
         div().relative().child(trigger).children(menu).into_any_element()
     }
 }
