@@ -8,11 +8,10 @@ use base64::Engine as _;
 use folo_api::{LabelDatasetRequest, LabelOutcome, StartLabeling};
 use rmcp::model::ContentBlock;
 
-use super::arguments::{check_range, ensure};
-use super::curate::not_supported;
+use super::arguments::{check_range, ensure, ensure_with};
 use super::dispatch::run_blocking;
 use super::results::{Output, enum_word, fit_page, out, page_of_window, page_window, short};
-use crate::errors::{Error, invalid_arguments};
+use crate::errors::{Error, invalid_arguments, not_supported};
 use crate::label::hints::{self, Front};
 use crate::label::{BoxEdit, Labels, looks_absolute};
 use crate::server::Inner;
@@ -107,10 +106,9 @@ impl Inner {
     }
 
     pub(super) async fn create_label_job(&self, a: CreateLabelJobArgs) -> Result<Output, Error> {
-        ensure(
-            a.paths.len() <= MAX_LABEL_PATHS,
-            format!("paths must have at most {MAX_LABEL_PATHS} entries, got {}", a.paths.len()),
-        )?;
+        ensure_with(a.paths.len() <= MAX_LABEL_PATHS, || {
+            format!("paths must have at most {MAX_LABEL_PATHS} entries, got {}", a.paths.len())
+        })?;
         if let Some(id) = a.job_id {
             ensure(
                 a.name.is_none() && a.classes.is_none(),
@@ -143,10 +141,10 @@ impl Inner {
 
     pub(super) async fn start_labeling(&self, a: StartLabelingArgs) -> Result<Output, Error> {
         self.confine_reads("labeling")?;
-        let StartLabelingArgs { job_id, agent, model, effort, fast, scope, image_ids, note, batch, parallel } =
-            a;
-        let eff = effort.map_or("default", |e| e.as_str());
-        let req = StartLabeling { agent, model, effort, fast, scope, image_ids, note, batch, parallel };
+        let (job_id, agent, eff) = (a.job_id, a.agent, a.effort.map_or("default", |e| e.as_str()));
+        let req = crate::map_fields!(a => StartLabeling {
+            agent, model, effort, fast, scope, image_ids, note, batch, parallel
+        });
         let r = self.labels_job(job_id, move |l, id| l.start_run(id, req)).await?;
         let summary = format!(
             "{} ({}, {eff} effort) labels {} images of {}; follow it with label_status",
@@ -245,8 +243,8 @@ impl Inner {
     }
 
     pub(super) async fn set_label_boxes(&self, a: SetLabelBoxesArgs) -> Result<Output, Error> {
-        let SetLabelBoxesArgs { job_id, image_id, expect, size, boxes, relabel, remove, add } = a;
-        let edit = BoxEdit { expect, size, boxes, relabel, remove, add };
+        let (job_id, image_id) = (a.job_id, a.image_id);
+        let edit = crate::map_fields!(a => BoxEdit { expect, size, boxes, relabel, remove, add });
         let v = self.labels_job(job_id, move |l, id| l.set_boxes(id, &image_id, &edit)).await?;
         let summary = format!(
             "image {}: {} boxes saved (by hand, reviewed); revision {}",

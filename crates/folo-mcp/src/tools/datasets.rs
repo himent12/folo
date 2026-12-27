@@ -7,13 +7,13 @@ use folo_server::Store as _;
 use folo_server::store::{ImageQuery, IssueQuery};
 
 use super::Progress;
-use super::arguments::{check_name, closest_match};
-use super::curate::not_supported;
+use super::arguments::{check_name, check_range, closest_match, ensure};
+use super::dispatch::run_blocking;
 use super::results::{
     MAX_NAME_CHARS, MAX_RESULT_BYTES, Output, fit_page, out, page_window, short, summary_classes,
     trim_to_budget,
 };
-use crate::errors::{Error, invalid_arguments};
+use crate::errors::{Error, invalid_arguments, not_supported};
 use crate::server::Inner;
 use crate::types::*;
 
@@ -139,7 +139,7 @@ impl Inner {
         }
         let Some(proxy) = self.proxy.clone() else { return Ok(()) };
         let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), Error> {
+        run_blocking(move || -> Result<(), Error> {
             if proxy.is_mock() {
                 return Ok(());
             }
@@ -174,7 +174,6 @@ impl Inner {
             })
         })
         .await
-        .map_err(super::join)?
     }
 
     pub(super) async fn list_datasets(&self, a: PageArgs) -> Result<Output, Error> {
@@ -188,13 +187,10 @@ impl Inner {
             .await?;
         let total = all.len() as u64;
         let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        let items = all.into_iter().skip(skip).map(|d: Dataset| DatasetSummary {
-            id: d.id,
-            name: short(&d.name, MAX_NAME_CHARS),
-            format: d.format,
-            num_classes: d.classes.len(),
-            classes: summary_classes(&d.classes),
-            splits: d.splits,
+        let items = all.into_iter().skip(skip).map(|d: Dataset| {
+            let (name, num_classes, classes) =
+                (short(&d.name, MAX_NAME_CHARS), d.classes.len(), summary_classes(&d.classes));
+            map_fields!(d => DatasetSummary { id, format, splits; name: name, num_classes: num_classes, classes: classes })
         });
         let page = fit_page(items, offset, limit, total);
         let summary = format!("{} of {} datasets", page.items.len(), page.total);
@@ -278,13 +274,8 @@ impl Inner {
         let id = a.dataset_id.clone();
         let page = self.blocking(move |s| s.list_images(&id, &q)).await?;
         let with_boxes = a.include_boxes;
-        let items = page.images.into_iter().map(|i| ImageSummary {
-            image_id: i.id,
-            file: i.file,
-            split: i.split,
-            width: i.width,
-            height: i.height,
-            boxes: with_boxes.then_some(i.boxes),
+        let items = page.images.into_iter().map(|i| {
+            map_fields!(i => ImageSummary { file, split, width, height; image_id: i.id, boxes: with_boxes.then_some(i.boxes) })
         });
         let page = fit_page(items, offset, limit, page.total);
         let summary = format!("{} of {} images of {}", page.items.len(), page.total, a.dataset_id);
@@ -348,13 +339,12 @@ impl Inner {
         a: SyntheticArgs,
         progress: &mut Progress,
     ) -> Result<Output, Error> {
-        if !(1..=100_000).contains(&a.images) {
-            return Err(invalid_arguments(format!("images must be in 1..=100000, got {}", a.images)));
-        }
+        check_range("images", a.images, 1, 100_000)?;
         check_name("name", &a.name)?;
-        if a.classes.len() > 80 || a.classes.iter().any(|c| c.chars().count() > 64) {
-            return Err(invalid_arguments("classes must hold at most 80 names of at most 64 characters"));
-        }
+        ensure(
+            a.classes.len() <= 80 && a.classes.iter().all(|c| c.chars().count() <= 64),
+            "classes must hold at most 80 names of at most 64 characters",
+        )?;
         self.check_confined_proxy_subdir(
             "create_synthetic_dataset",
             &["datasets"],
@@ -364,13 +354,7 @@ impl Inner {
         .await?;
         let total = a.images as f64;
         progress.report(0.0, Some(total), false).await;
-        let req = SyntheticDataset {
-            name: a.name,
-            images: a.images,
-            classes: a.classes,
-            imgsz: a.imgsz,
-            seed: a.seed,
-        };
+        let req = map_fields!(a => SyntheticDataset { name, images, classes, imgsz, seed });
         let d = self.blocking(move |s| s.create_synthetic(req)).await?;
         // Defense-in-depth: if the server placed the dataset outside --data-dir anyway (e.g. a symlink or an older
         // server omitting `data_dir` in `/api/system`), clean up what this call just created before returning the error.
@@ -405,9 +389,9 @@ mod tests {
     use super::*;
     use crate::proxy::HttpStore;
     use crate::server::FoloMcp;
-    use crate::tools::tests::harness::{
-        LoopbackServer, call_code, call_ok, opts, proxy_mcp, proxy_mcp_with, spawn_canned_http,
-        synth_dataset, write_rgb,
+    use crate::test_support::{
+        LoopbackServer, call_ok, expect_code, health_json, opts, proxy_mcp, proxy_mcp_with,
+        spawn_canned_http, synth_dataset, system_json, write_file, write_rgb,
     };
 
     fn mk_issue(kind: &str, severity: IssueSeverity) -> DatasetIssue {
@@ -491,21 +475,14 @@ mod tests {
         let root = folo_test_support::TestDir::new("mcp-confine-proxy-ds");
         let (server_dir, other_dir, outside_ds) =
             (root.join("server"), root.join("other"), root.join("outside_ds"));
-        for d in [
-            outside_ds.join("images/train"),
-            outside_ds.join("labels/train"),
-            server_dir.join("sneaky"),
-            other_dir.clone(),
-        ] {
-            std::fs::create_dir_all(&d).unwrap();
-        }
+        std::fs::create_dir_all(&other_dir).unwrap();
         write_rgb(&outside_ds.join("images/train/a.png"), 16, 16, [1, 2, 3]);
-        std::fs::write(outside_ds.join("labels/train/a.txt"), "0 0.5 0.5 0.4 0.4\n").unwrap();
-        std::fs::write(outside_ds.join("data.yaml"), "train: images/train\nnames: [box]\n").unwrap();
-        std::fs::write(root.join("outside.jpg"), b"not-allowed").unwrap();
+        write_file(&outside_ds.join("labels/train/a.txt"), b"0 0.5 0.5 0.4 0.4\n");
+        write_file(&outside_ds.join("data.yaml"), b"train: images/train\nnames: [box]\n");
+        write_file(&root.join("outside.jpg"), b"not-allowed");
         let outside_yaml =
             format!("path: {}\ntrain: images/train\nnames: [box]\n", folo_api::json::path(&outside_ds));
-        std::fs::write(server_dir.join("sneaky/data.yaml"), &outside_yaml).unwrap();
+        write_file(&server_dir.join("sneaky/data.yaml"), outside_yaml.as_bytes());
 
         let store = Arc::new(folo_server::RealStore::open(server_dir.clone()).device("cpu"));
         let preexisting = store
@@ -532,11 +509,14 @@ mod tests {
             call_ok(&remote, "list_dataset_images", json!({ "dataset_id": inside.id })).await["total"],
             4
         );
-        assert_eq!(call_code(&remote, "register_dataset", json!({ "path": "." })).await, "not_supported");
-        assert_eq!(
-            call_code(&remote, "predict", json!({ "model_id": "m_1", "image_path": "../outside.jpg" })).await,
-            "path_outside_data_dir"
-        );
+        expect_code(&remote, "register_dataset", json!({ "path": "." }), "not_supported").await;
+        expect_code(
+            &remote,
+            "predict",
+            json!({ "model_id": "m_1", "image_path": "../outside.jpg" }),
+            "path_outside_data_dir",
+        )
+        .await;
 
         // LAN proxy sharing host filesystem hides datasets outside --data-dir.
         let lan_proxy = Arc::new(
@@ -545,10 +525,7 @@ mod tests {
         );
         let lan = FoloMcp::new(store.clone(), Some(lan_proxy), opts(&other_dir, true));
         assert_eq!(call_ok(&lan, "list_datasets", json!({})).await["total"], 0);
-        assert_eq!(
-            call_code(&lan, "get_dataset", json!({ "dataset_id": inside.id })).await,
-            "path_outside_data_dir"
-        );
+        expect_code(&lan, "get_dataset", json!({ "dataset_id": inside.id }), "path_outside_data_dir").await;
 
         // Local loopback proxy enforces shared-fs confinement, safe register rollback, and live manifest edits.
         let srv = LoopbackServer::start(store.clone()).await;
@@ -556,10 +533,8 @@ mod tests {
         let same_dir = proxy_mcp_with(http.clone(), &server_dir, true);
         let listed = call_ok(&same_dir, "list_datasets", json!({})).await;
         assert_eq!((&listed["total"], &listed["items"][0]["id"]), (&json!(1), &json!(inside.id)));
-        assert_eq!(
-            call_code(&same_dir, "register_dataset", json!({ "path": "sneaky" })).await,
-            "path_outside_data_dir"
-        );
+        expect_code(&same_dir, "register_dataset", json!({ "path": "sneaky" }), "path_outside_data_dir")
+            .await;
         let on_server: Vec<_> = store.list_datasets().unwrap().into_iter().map(|d| d.id).collect();
         assert!(
             on_server.len() == 2
@@ -569,30 +544,27 @@ mod tests {
 
         std::fs::write(std::path::Path::new(&inside.path).join("data.yaml"), &outside_yaml).unwrap();
         let ds_arg = json!({ "dataset_id": inside.id });
-        assert_eq!(call_code(&same_dir, "get_dataset", ds_arg.clone()).await, "path_outside_data_dir");
-        assert_eq!(
-            call_code(&same_dir, "train", json!({ "dataset_id": inside.id, "epochs": 1 })).await,
-            "path_outside_data_dir"
-        );
+        expect_code(&same_dir, "get_dataset", ds_arg.clone(), "path_outside_data_dir").await;
+        expect_code(
+            &same_dir,
+            "train",
+            json!({ "dataset_id": inside.id, "epochs": 1 }),
+            "path_outside_data_dir",
+        )
+        .await;
 
         let other_mcp = proxy_mcp_with(http, &other_dir, true);
         assert_eq!(call_ok(&other_mcp, "list_datasets", json!({})).await["total"], 0);
-        assert_eq!(call_code(&other_mcp, "get_dataset", ds_arg).await, "path_outside_data_dir");
+        expect_code(&other_mcp, "get_dataset", ds_arg, "path_outside_data_dir").await;
         srv.shutdown().await;
         store.shutdown();
 
         // Missing data_dir on proxied server refuses confined create_synthetic_dataset.
-        let sys_body = json!({
-            "cpu": { "name": "c", "threads": 1, "util": 0.0 }, "memory": { "used_bytes": 1, "total_bytes": 2 },
-            "gpus": [], "data_dir": null, "features": [], "capabilities": null, "gpu_pool": null
-        }).to_string();
-        let canned = spawn_canned_http(vec![
-            ("200 OK", r#"{"status":"ok","version":"0.1.0","mock":false,"features":[]}"#.into()),
-            ("200 OK", sys_body),
-        ]);
+        let canned =
+            spawn_canned_http(vec![("200 OK", health_json(false, &[])), ("200 OK", system_json(&[]))]);
         let server = proxy_mcp(&canned.url, root.path(), true);
         let args = json!({ "name": "s", "images": 4, "classes": ["circle"], "imgsz": 64 });
-        assert_eq!(call_code(&server, "create_synthetic_dataset", args).await, "path_outside_data_dir");
+        expect_code(&server, "create_synthetic_dataset", args, "path_outside_data_dir").await;
         let reqs = canned.finish();
         assert!(reqs[0].starts_with("GET /api/health") && reqs[1].starts_with("GET /api/system"));
     }

@@ -34,70 +34,57 @@ mode_enums! {
 dto_structs! {
     /// Aggregated per-image detection error breakdown from `val` with `diagnostics: true` or `worst`.
     ValDiagnosticsSummaryOut {
-        pub num_truths: u64, pub num_preds: u64, pub tp: u64, pub fp: u64, pub fn_count: u64,
-        pub localization_errors: u64, pub class_confusions: u64, pub duplicate_errors: u64,
-        pub background_fp: u64, pub mean_f1: f32, pub mean_tp_iou: f32,
+        num_truths: u64, num_preds: u64, tp: u64, fp: u64, fn_count: u64, localization_errors: u64,
+        class_confusions: u64, duplicate_errors: u64, background_fp: u64, mean_f1: f32, mean_tp_iou: f32,
     }
     /// Per-image detection error breakdown for one failing validation image.
     ImageDiagnosticsOut {
-        pub image_index: u64, #[serde(skip_serializing_if = "Option::is_none")] pub image_id: Option<String>,
-        pub num_truths: u32, pub num_preds: u32, pub tp: u32, pub fp: u32, pub fn_count: u32,
-        pub localization_errors: u32, pub class_confusions: u32, pub duplicate_errors: u32,
-        pub background_fp: u32, pub f1: f32, pub mean_tp_iou: f32,
+        image_index: u64, @opt image_id: Option<String>, num_truths: u32, num_preds: u32, tp: u32, fp: u32,
+        fn_count: u32, localization_errors: u32, class_confusions: u32, duplicate_errors: u32,
+        background_fp: u32, f1: f32, mean_tp_iou: f32,
     }
     /// Optional per-image error diagnosis payload attached to `val`.
     ValDiagnosticsOut {
-        pub conf: f32, pub tp_iou: f32, pub bg_iou: f32, pub images_diagnosed: u64,
-        pub failing_images: u64, pub summary: ValDiagnosticsSummaryOut, pub worst_images: Vec<ImageDiagnosticsOut>,
+        conf: f32, tp_iou: f32, bg_iou: f32, images_diagnosed: u64, failing_images: u64,
+        summary: ValDiagnosticsSummaryOut, worst_images: Vec<ImageDiagnosticsOut>,
     }
     /// Calibrated global F1 operating point returned by `val`.
-    OperatingPointOut { pub best_conf: f32, pub best_f1: f32, pub precision: f32, pub recall: f32 }
+    OperatingPointOut { best_conf: f32, best_f1: f32, precision: f32, recall: f32 }
     /// Calibrated per-class F1 operating point returned by `val`.
-    ClassThresholdOut {
-        pub class: u32, pub best_conf: f32, pub best_f1: f32,
-        pub precision: f32, pub recall: f32, pub truths: u64, pub preds: u64,
-    }
+    ClassThresholdOut { class: u32, best_conf: f32, best_f1: f32, precision: f32, recall: f32, truths: u64, preds: u64 }
     /// Calibrated global and per-class F1 thresholds returned by `val`.
-    ThresholdCalibrationOut { pub global: OperatingPointOut, pub per_class: Vec<ClassThresholdOut>, pub macro_f1: f32 }
+    ThresholdCalibrationOut { global: OperatingPointOut, per_class: Vec<ClassThresholdOut>, macro_f1: f32 }
     /// `val` tool result: [`ValReport`] plus optional per-image `diagnostics` and calibrated `thresholds`.
     ValToolResult {
-        #[serde(flatten)] pub report: ValReport,
-        #[serde(skip_serializing_if = "Option::is_none")] pub diagnostics: Option<ValDiagnosticsOut>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub thresholds: Option<ThresholdCalibrationOut>,
+        #[serde(flatten)] report: ValReport, @opt diagnostics: Option<ValDiagnosticsOut>, @opt thresholds: Option<ThresholdCalibrationOut>,
     }
     /// `audit_dataset` result.
     AuditDatasetResult {
-        pub dataset_id: String, pub images: usize, pub exact_duplicate_groups: usize,
-        pub exact_leakage_groups: usize, pub perceptual_enabled: bool,
-        #[serde(skip_serializing_if = "Option::is_none")] pub dhash_threshold: Option<u32>,
-        pub near_duplicate_groups: usize, pub near_leakage_groups: usize, pub has_split_leakage: bool,
-        pub exact_leakage_examples: Vec<Vec<String>>, pub near_leakage_examples: Vec<Vec<String>>,
-        pub near_duplicate_examples: Vec<Vec<String>>,
+        dataset_id: String, images: usize, exact_duplicate_groups: usize, exact_leakage_groups: usize,
+        perceptual_enabled: bool, @opt dhash_threshold: Option<u32>, near_duplicate_groups: usize,
+        near_leakage_groups: usize, has_split_leakage: bool, exact_leakage_examples: Vec<Vec<String>>,
+        near_leakage_examples: Vec<Vec<String>>, near_duplicate_examples: Vec<Vec<String>>,
     }
     /// `merge_datasets` result (bounded summary; call `get_dataset` for full statistics).
     MergeDatasetsResult {
-        pub dataset_id: String, pub name: String, pub path: String, pub format: DatasetFormat,
-        pub num_classes: usize, pub classes: Vec<String>, pub splits: Splits,
-        pub boxes: usize, pub renamed_collisions: usize,
+        dataset_id: String, name: String, path: String, format: DatasetFormat, num_classes: usize,
+        classes: Vec<String>, splits: Splits, boxes: usize, renamed_collisions: usize,
     }
     /// `filter_dataset` result (bounded summary; call `get_dataset` for full statistics).
     FilterDatasetResult {
-        pub dataset_id: String, pub name: String, pub path: String, pub format: DatasetFormat,
-        pub num_classes: usize, pub classes: Vec<String>, pub splits: Splits,
-        pub source_images: usize, pub source_boxes: usize, pub kept_images: usize,
-        pub kept_boxes: usize, pub dropped_images: usize, pub dropped_boxes: usize,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub unmatched_classes: Vec<String>,
+        dataset_id: String, name: String, path: String, format: DatasetFormat, num_classes: usize,
+        classes: Vec<String>, splits: Splits, source_images: usize, source_boxes: usize, kept_images: usize,
+        kept_boxes: usize, dropped_images: usize, dropped_boxes: usize, @vec_def unmatched_classes: Vec<String>,
     }
     /// One exported split in `DatasetExportResult`.
     DatasetExportSplitSummary {
-        pub split: Split, pub annotation_file: String, pub images: usize, pub annotations: usize,
-        pub linked_images: usize, pub copied_images: usize, pub referenced_images: usize,
+        split: Split, annotation_file: String, images: usize, annotations: usize,
+        linked_images: usize, copied_images: usize, referenced_images: usize,
     }
     /// `dataset_export` result.
     DatasetExportResult {
-        pub dataset_id: String, pub path: String, pub format: DatasetExportFormat,
-        pub images: DatasetExportImageMode, pub categories: usize, pub splits: Splits,
-        pub boxes: usize, pub exported_splits: Vec<DatasetExportSplitSummary>,
+        dataset_id: String, path: String, format: DatasetExportFormat, images: DatasetExportImageMode,
+        categories: usize, splits: Splits, boxes: usize, exported_splits: Vec<DatasetExportSplitSummary>,
     }
 }
 

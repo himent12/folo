@@ -12,7 +12,7 @@ use http::StatusCode;
 use super::curate::{allocate_unique_dir, data_error, open_checked, slug, to_data_format, to_data_split};
 use super::dispatch::run_blocking;
 use super::results::{Output, enum_word, out};
-use crate::errors::{Error, invalid_arguments};
+use crate::errors::{Error, invalid_arguments, invalid_dataset};
 use crate::paths::PathPolicy;
 use crate::server::Inner;
 use crate::types::*;
@@ -98,7 +98,7 @@ fn export_error(e: DataError) -> Error {
             Error::new(StatusCode::CONFLICT, "output_exists", e.to_string())
         }
         DataError::Io { .. } => Error::internal(e.to_string()),
-        DataError::Config(m) => Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", m.clone()),
+        DataError::Config(m) => invalid_dataset(m.clone()),
         _ => data_error(e),
     }
 }
@@ -173,18 +173,16 @@ impl Inner {
         let exported_splits = report
             .exported_splits
             .iter()
-            .map(|s| DatasetExportSplitSummary {
-                split: match s.split {
+            .map(|s| {
+                let split = match s.split {
                     folo_data::Split::Train => Split::Train,
                     folo_data::Split::Val => Split::Val,
                     folo_data::Split::Test => Split::Test,
-                },
-                annotation_file: folo_api::json::path(&s.annotation_file),
-                images: s.images,
-                annotations: s.annotations,
-                linked_images: s.linked_images,
-                copied_images: s.copied_images,
-                referenced_images: s.referenced_images,
+                };
+                map_fields!(s => DatasetExportSplitSummary {
+                    images, annotations, linked_images, copied_images, referenced_images;
+                    split: split, annotation_file: folo_api::json::path(&s.annotation_file),
+                })
             })
             .collect();
         let total_images: usize = report.splits.iter().sum();

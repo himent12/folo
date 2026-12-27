@@ -27,74 +27,52 @@ defaults! {
 
 dto_structs! {
     /// `folo label agents` result.
-    LabelAgentsResult { pub agents: Vec<LabelAgentSummary> }
+    LabelAgentsResult { agents: Vec<LabelAgentSummary> }
     /// One agent CLI on the server's machine.
     LabelAgentSummary {
-        pub id: LabelAgentId, pub available: bool, pub version: Option<String>,
-        pub models: Vec<String>, pub default_model: Option<String>, pub default_effort: LabelEffort,
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub hint: Option<String>,
+        id: LabelAgentId, available: bool, version: Option<String>, models: Vec<String>,
+        default_model: Option<String>, default_effort: LabelEffort, @opt_def hint: Option<String>,
     }
     /// `list_label_jobs` item.
-    LabelJobSummary {
-        pub id: String, pub name: String, pub status: LabelJobStatus,
-        pub classes: Vec<String>, pub counts: LabelCounts, pub dataset_id: Option<String>,
-    }
+    LabelJobSummary { id: String, name: String, status: LabelJobStatus, classes: Vec<String>, counts: LabelCounts, dataset_id: Option<String> }
     /// `create_label_job` result.
-    LabelImagesAddedResult {
-        pub job_id: String, pub images: u64, pub added: u64, pub skipped: u64,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub skipped_first: Vec<SkippedImage>,
-    }
+    LabelImagesAddedResult { job_id: String, images: u64, added: u64, skipped: u64, @vec_def skipped_first: Vec<SkippedImage> }
     /// `start_labeling` result: the run is on its way (`label_status` follows it).
-    LabelRunStarted { pub job_id: String, pub total: u64, pub model: Option<String> }
+    LabelRunStarted { job_id: String, total: u64, model: Option<String> }
     /// `stop_labeling` result.
-    LabelJobState { pub job_id: String, pub status: LabelJobStatus }
+    LabelJobState { job_id: String, status: LabelJobStatus }
     /// An agent run of a job, without its timestamps and per-run tokens.
     LabelRunSummary {
-        pub agent: LabelAgentId, pub model: Option<String>, pub effort: LabelEffort,
-        pub total: u64, pub done: u64, pub failed: u64, pub outcome: Option<LabelOutcome>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub error: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub hint: Option<String>,
+        agent: LabelAgentId, model: Option<String>, effort: LabelEffort, total: u64, done: u64,
+        failed: u64, outcome: Option<LabelOutcome>, @opt_def error: Option<String>, @opt_def hint: Option<String>,
     }
     /// `label_status` result: the job, its last run, the tokens of all its runs (flat) and its last log lines.
     LabelStatusResult {
-        pub id: String, pub name: String, pub status: LabelJobStatus,
-        pub classes: Vec<String>, pub counts: LabelCounts,
-        #[serde(skip_serializing_if = "Option::is_none")] pub reviewed: Option<u64>,
-        pub run: Option<LabelRunSummary>, #[serde(flatten)] pub usage: LabelUsage,
-        pub dataset_id: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub log: Option<Vec<String>>,
+        id: String, name: String, status: LabelJobStatus, classes: Vec<String>, counts: LabelCounts,
+        @opt reviewed: Option<u64>, run: Option<LabelRunSummary>, #[serde(flatten)] usage: LabelUsage,
+        dataset_id: Option<String>, @opt log: Option<Vec<String>>,
     }
     /// `list_label_images` item.
     LabelImageSummary {
-        pub id: String, pub file: String, pub status: LabelImageStatus,
-        pub num_boxes: u32, pub source: Option<LabelSource>, pub reviewed: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub error: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub size: Option<[u32; 2]>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub revision: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub boxes: Option<Vec<PxBox>>,
+        id: String, file: String, status: LabelImageStatus, num_boxes: u32, source: Option<LabelSource>,
+        reviewed: bool, @opt_def error: Option<String>, @opt_def size: Option<[u32; 2]>,
+        @opt_def revision: Option<String>, @opt_def boxes: Option<Vec<PxBox>>,
     }
     /// `view_label_image` result (the image itself is the result's `image` content).
-    LabelImageViewResult {
-        pub job_id: String, pub classes: Vec<String>, pub to_review: u64, pub image: Option<LabelImageView>,
-    }
+    LabelImageViewResult { job_id: String, classes: Vec<String>, to_review: u64, image: Option<LabelImageView> }
     /// One image with its boxes, numbered from 1 in this order on the view.
     LabelImageView {
-        pub id: String, pub file: String, pub size: [u32; 2], pub status: LabelImageStatus,
-        pub source: Option<LabelSource>, pub reviewed: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub error: Option<String>,
-        pub revision: String, pub num_boxes: u32,
-        #[serde(default = "first", skip_serializing_if = "is_first")] pub from: u32,
-        pub boxes: Vec<PxBox>,
+        id: String, file: String, size: [u32; 2], status: LabelImageStatus, source: Option<LabelSource>,
+        reviewed: bool, @opt_def error: Option<String>, revision: String, num_boxes: u32,
+        #[serde(default = "first", skip_serializing_if = "is_first")] from: u32, boxes: Vec<PxBox>,
     }
     /// `review_label_images` result.
     ReviewLabelImagesResult {
-        pub updated: u64,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub failed: Vec<ReviewFailure>,
-        #[serde(default, skip_serializing_if = "is_zero")] pub failed_total: u64,
-        pub to_review: Option<u64>,
+        updated: u64, @vec_def failed: Vec<ReviewFailure>,
+        #[serde(default, skip_serializing_if = "is_zero")] failed_total: u64, to_review: Option<u64>,
     }
     /// `export_label_dataset` result.
-    LabelDatasetResult { pub dataset_id: String, pub name: String, pub path: String, pub train: u64, pub val: u64 }
+    LabelDatasetResult { dataset_id: String, name: String, path: String, train: u64, val: u64 }
 }
 
 impl From<&folo_api::LabelJob> for LabelRunStarted {
@@ -110,8 +88,7 @@ impl From<&folo_api::LabelJob> for LabelRunStarted {
 
 impl From<LabelRun> for LabelRunSummary {
     fn from(r: LabelRun) -> Self {
-        let LabelRun { agent, model, effort, total, done, failed, outcome, error, hint, .. } = r;
-        Self { agent, model, effort, total, done, failed, outcome, error, hint }
+        map_fields!(r => Self { agent, model, effort, total, done, failed, outcome, error, hint })
     }
 }
 

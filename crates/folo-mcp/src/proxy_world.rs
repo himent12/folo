@@ -11,7 +11,7 @@ use folo_server::store::{ImageData, Weights};
 use folo_server::world::{RegisterWorldModel, WorldEpisodeQuery, WorldRunSseSubscription, WorldStore};
 
 use crate::errors::{Error, not_implemented};
-use crate::proxy::{HttpStore, header_str, push_opt, seg, seg2, store_error, wire};
+use crate::proxy::{HttpStore, header_str, paged_seg, push_opt, seg, seg2, store_error, wire};
 
 /// Maximum byte size of a world image/frame read through the MCP proxy or served as a `folo://world/*` blob.
 pub(crate) const MAX_WORLD_FRAME_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
@@ -58,21 +58,14 @@ impl WorldStore for HttpStore {
         post_seg reset_session("world_session", "/world/sessions", "/reset", WorldResetRequest) -> WorldSession;
         post_seg rollout_session("world_session", "/world/sessions", "/rollout", WorldRolloutRequest) -> WorldRolloutResponse;
         delete_seg delete_session("world_session", "/world/sessions", "");
+        get_seg2 get_episode("world_dataset", "/world/datasets", "/episodes", "world_episode", "") -> WorldEpisodeDetail;
+        get_epoch_samples run_samples("world_run", "/world/runs") -> WorldRunSamples;
     }
 
     fn list_episodes(&self, id: &str, q: &WorldEpisodeQuery) -> Result<WorldEpisodePage, Error> {
-        let mut path = seg(
-            "world_dataset",
-            "/world/datasets",
-            id,
-            &format!("/episodes?offset={}&limit={}", q.offset, q.limit.min(1000)),
-        )?;
+        let mut path = paged_seg("world_dataset", "/world/datasets", id, "episodes", q.offset, q.limit)?;
         push_opt(&mut path, "split", q.split.map(folo_api::Split::as_str));
         self.get(&path)
-    }
-
-    fn get_episode(&self, id: &str, ep: &str) -> Result<WorldEpisodeDetail, Error> {
-        self.get(&seg2("world_dataset", "/world/datasets", id, "/episodes", "world_episode", ep, "")?)
     }
 
     fn episode_frame(&self, id: &str, ep: &str, frame: u32) -> Result<ImageData, Error> {
@@ -85,11 +78,6 @@ impl WorldStore for HttpStore {
             ep,
             &format!("/frames/{frame}"),
         )?)
-    }
-
-    fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<WorldRunSamples, Error> {
-        let q = epoch.map_or(String::new(), |ep| format!("?epoch={ep}"));
-        self.get(&seg("world_run", "/world/runs", id, &format!("/samples{q}"))?)
     }
 
     fn run_sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData, Error> {

@@ -141,7 +141,7 @@ fn forward(client: &mut std::net::TcpStream, request: Request, upstream: &str, f
                 client,
                 s,
                 "application/json",
-                &format!(r#"{{"error":{{"code":"{code}","message":"answered by the test","hint":null}}}}"#),
+                &crate::test_support::canned_err(code, "answered by the test"),
             );
         }
         Fate::Raw(s, text) => return reply(client, s, "text/plain", text),
@@ -182,7 +182,7 @@ fn forward(client: &mut std::net::TcpStream, request: Request, upstream: &str, f
 
 pub(super) fn write_jsonl(dir: &Path, name: &str, lines: &[String]) -> PathBuf {
     let file = dir.join(name);
-    std::fs::write(&file, lines.join("\n")).unwrap();
+    crate::test_support::write_file(&file, lines.join("\n").as_bytes());
     file
 }
 

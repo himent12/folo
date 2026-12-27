@@ -17,8 +17,10 @@ use rmcp::model::ContentBlock;
 use super::{
     MAX_INLINE_WORLD_IMAGE_BYTES, MAX_INLINE_WORLD_IMAGES_TOTAL_BYTES, frame_key_from_url, frame_uri_from_url,
 };
-use crate::errors::{Error, invalid_arguments};
+use crate::errors::{Error, invalid_arguments, payload_too_large};
 use crate::server::Inner;
+use crate::tools::arguments::{ensure, ensure_with};
+use crate::tools::models::decode_bounded_base64;
 use crate::tools::results::{MAX_RESULT_BYTES, Output, json_len, out};
 use crate::types::*;
 
@@ -37,28 +39,22 @@ fn shutting_down_err() -> Error {
     )
 }
 
-fn frame_too_large_err() -> Error {
-    Error::new(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "payload_too_large",
-        format!("frame_base64 exceeds maximum decoded size of {MAX_FRAME_BASE64_BYTES} bytes"),
-    )
-}
-
 /// Validates `WorldSessionInit::FrameBase64` byte size upfront before uploading over HTTP or decoding.
 fn validate_init_frame_base64(init: Option<&WorldSessionInit>) -> Result<(), Error> {
     let Some(WorldSessionInit::FrameBase64 { png_base64 }) = init else { return Ok(()) };
-    let trimmed = png_base64.trim();
-    if trimmed.is_empty() {
+    if png_base64.trim().is_empty() {
         return Err(invalid_arguments("png_base64 must not be empty"));
     }
-    if trimmed.len() > MAX_FRAME_BASE64_BYTES.div_ceil(3) * 4 {
-        return Err(frame_too_large_err());
-    }
-    let raw = BASE64.decode(trimmed).map_err(|e| invalid_arguments(format!("invalid frame_base64: {e}")))?;
-    if raw.len() > MAX_FRAME_BASE64_BYTES {
-        return Err(frame_too_large_err());
-    }
+    decode_bounded_base64(
+        png_base64,
+        MAX_FRAME_BASE64_BYTES as u64,
+        || {
+            payload_too_large(format!(
+                "frame_base64 exceeds maximum decoded size of {MAX_FRAME_BASE64_BYTES} bytes"
+            ))
+        },
+        |e| invalid_arguments(format!("invalid frame_base64: {e}")),
+    )?;
     Ok(())
 }
 
@@ -125,29 +121,26 @@ impl Inner {
         .into_iter()
         .filter(|&b| b)
         .count();
-        if mode_count != 1 {
-            return Err(invalid_arguments(
-                "give exactly one of `model_id` (open), `run_id` (open from checkpoint), `reset_session_id` (reset), or `close_session_id` (close)",
-            ));
-        }
-        if a.checkpoint.is_some() && a.run_id.is_none() {
-            return Err(invalid_arguments("`checkpoint` is only valid with `run_id`"));
-        }
-        if let Some(ref ckpt) = a.checkpoint
-            && !matches!(ckpt.as_str(), "best" | "last")
-        {
-            return Err(invalid_arguments(format!("`checkpoint` must be `best` or `last`, got `{ckpt}`")));
+        ensure(
+            mode_count == 1,
+            "give exactly one of `model_id` (open), `run_id` (open from checkpoint), `reset_session_id` (reset), or `close_session_id` (close)",
+        )?;
+        ensure(a.checkpoint.is_none() || a.run_id.is_some(), "`checkpoint` is only valid with `run_id`")?;
+        if let Some(ref ckpt) = a.checkpoint {
+            ensure_with(matches!(ckpt.as_str(), "best" | "last"), || {
+                format!("`checkpoint` must be `best` or `last`, got `{ckpt}`")
+            })?;
         }
 
         if let Some(sid) = a.close_session_id {
-            if a.init.is_some()
-                || a.denoise_steps.is_some()
-                || a.solver.is_some()
-                || a.seed.is_some()
-                || a.include_image.is_some()
-            {
-                return Err(invalid_arguments("no other arguments are valid with `close_session_id`"));
-            }
+            ensure(
+                a.init.is_none()
+                    && a.denoise_steps.is_none()
+                    && a.solver.is_none()
+                    && a.seed.is_none()
+                    && a.include_image.is_none(),
+                "no other arguments are valid with `close_session_id`",
+            )?;
             let id = sid.clone();
             self.blocking(move |s| s.worlds()?.delete_session(&id)).await?;
             self.untrack_world_session(&sid);
@@ -165,9 +158,10 @@ impl Inner {
 
         let include_image = a.include_image.unwrap_or(false);
         let (sess, attach, verb) = if let Some(sid) = a.reset_session_id {
-            if a.denoise_steps.is_some() || a.solver.is_some() {
-                return Err(invalid_arguments("`denoise_steps` and `solver` cannot be changed on reset"));
-            }
+            ensure(
+                a.denoise_steps.is_none() && a.solver.is_none(),
+                "`denoise_steps` and `solver` cannot be changed on reset",
+            )?;
             let req = WorldResetRequest { init: a.init, seed: a.seed, format: WorldStepFormat::Url };
             let (sess, attach) = self
                 .blocking(move |s| {
@@ -186,16 +180,11 @@ impl Inner {
             if self.world_sessions.lock().unwrap_or_else(|e| e.into_inner()).shutting_down {
                 return Err(shutting_down_err());
             }
-            let req = CreateWorldSession {
-                model_id: a.model_id.unwrap_or_default(),
-                run_id: a.run_id,
-                checkpoint: a.checkpoint,
-                init,
-                denoise_steps: a.denoise_steps,
-                solver: a.solver,
-                seed: a.seed.unwrap_or(0),
-                format: WorldStepFormat::Url,
-            };
+            let req = crate::map_fields!(a => CreateWorldSession {
+                run_id, checkpoint, denoise_steps, solver;
+                model_id: a.model_id.unwrap_or_default(), init,
+                seed: a.seed.unwrap_or(0), format: WorldStepFormat::Url,
+            });
             let tracker = Arc::clone(&self.world_sessions);
             let (sess, attach) = self
                 .blocking(move |s| {
@@ -246,13 +235,9 @@ impl Inner {
 
     pub(crate) async fn world_step(&self, a: WorldStepArgs) -> Result<Output, Error> {
         let sid = a.session_id;
-        let req = WorldStepRequest {
-            action: a.action,
-            steps: a.steps.unwrap_or(1),
-            denoise_steps: a.denoise_steps,
-            solver: a.solver,
-            format: WorldStepFormat::Url,
-        };
+        let req = crate::map_fields!(a => WorldStepRequest {
+            action, denoise_steps, solver; steps: a.steps.unwrap_or(1), format: WorldStepFormat::Url,
+        });
         let include_image = a.include_image;
         let (resp, attach) = self
             .blocking(move |s| {
@@ -277,15 +262,9 @@ impl Inner {
             summary.push_str(&format!(", done {d}"));
         }
         let mut o = out(
-            &WorldStepToolResult {
-                session_id: resp.session_id,
-                step: resp.step,
-                frame: resp.frame,
-                frame_uri,
-                reward: resp.reward,
-                done: resp.done,
-                latency_ms: resp.latency_ms,
-            },
+            &crate::map_fields!(resp => WorldStepToolResult {
+                session_id, step, frame, reward, done, latency_ms; frame_uri
+            }),
             summary,
         )?;
         apply_frame_attach(&mut o, attach);
@@ -301,13 +280,8 @@ impl Inner {
             (true, false) => WorldStepFormat::None,
             (false, _) => WorldStepFormat::Url,
         };
-        let req = WorldRolloutRequest {
-            branches: a.branches,
-            denoise_steps: a.denoise_steps,
-            solver: a.solver,
-            seed: a.seed,
-            format,
-        };
+        let req =
+            crate::map_fields!(a => WorldRolloutRequest { branches, denoise_steps, solver, seed; format });
         let (resp, inline_b64s, omitted_budget, failed_fetch) = self
             .blocking(move |s| {
                 let w = s.worlds()?;

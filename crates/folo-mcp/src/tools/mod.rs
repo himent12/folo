@@ -32,10 +32,13 @@ use schemas::{
     world_session_open_input, world_synth_input, world_train_input,
 };
 
-pub(crate) use arguments::closest_match;
+pub(crate) use arguments::{closest_match, ensure, ensure_with};
+pub(crate) use curate::to_data_format;
 pub use dispatch::Progress;
 pub(crate) use dispatch::{NotFoundTarget, join};
-pub(crate) use results::short;
+#[cfg(test)]
+pub(crate) use results::Output;
+pub(crate) use results::{short, summary_classes};
 
 /// One tool of the table in docs/MCP.md.
 pub struct ToolDef {

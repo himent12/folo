@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::*;
 use crate::proxy::HttpStore;
 use crate::server::FoloMcp;
-use crate::tools::tests::harness::{
+use crate::test_support::{
     CountingListener, LoopbackServer, call_code, call_ok, json_merge, mock_mcp, opts, png_bytes, proxy_mcp,
     proxy_mcp_features,
 };

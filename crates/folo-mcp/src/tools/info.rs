@@ -91,14 +91,7 @@ impl Inner {
 }
 
 fn simd_info(s: folo_server::system::CpuSimd) -> CpuSimdInfo {
-    CpuSimdInfo {
-        avx2: s.avx2,
-        avx_vnni: s.avx_vnni,
-        avx512_vnni: s.avx512_vnni,
-        neon: s.neon,
-        int8_fast: s.int8_fast,
-        int8_kernel: s.int8_kernel,
-    }
+    crate::map_fields!(s => CpuSimdInfo { avx2, avx_vnni, avx512_vnni, neon, int8_fast, int8_kernel })
 }
 
 /// Model scales at 80 classes (docs/MODEL.md, "Parameter and FLOP totals").

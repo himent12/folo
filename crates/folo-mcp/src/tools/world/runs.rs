@@ -11,13 +11,24 @@ use super::{MAX_WORLD_WAIT_SECONDS, POLL_LOCAL, POLL_PROXY, check_limit, slice_p
 use crate::errors::{Error, invalid_arguments};
 use crate::resources::FoloUri;
 use crate::server::Inner;
-use crate::tools::arguments::check_name_at;
+use crate::tools::arguments::{check_name_at, check_range, ensure};
+use crate::tools::dispatch::run_blocking;
 use crate::tools::results::{MAX_RESULT_BYTES, Output, enum_word, out, short, trim_to_budget};
 use crate::types::*;
 
+macro_rules! with_world_train_fields {
+    ($cb:ident $($args:tt)*) => {
+        $cb!($($args)*;
+            direct [name, arch, epochs, batch, imgsz, context_frames, rollout_horizon, denoise_steps,
+                    solver, lr0, optimizer, device, amp, seed, predict_reward, predict_done,
+                    memory_channels, bptt_steps, cache_ram, flip_augment];
+            opt [width, height, self_forcing_prob, terminal_oversample, vae_id, compute])
+    };
+}
+
 macro_rules! world_train_opts {
-    (any $a:expr; direct [$($d:ident),*]; opt [$($o:ident),*]; extra [$($e:ident),*]) => {
-        $($a.$d.is_some() ||)* $($a.$o.is_some() ||)* $($a.$e.is_some() ||)* false
+    (any $a:expr; direct [$($d:ident),*]; opt [$($o:ident),*]) => {
+        $($a.$d.is_some() ||)* $($a.$o.is_some() ||)* $a.wait.is_some() || $a.wait_seconds.is_some()
     };
     (apply $a:expr => $cfg:expr; direct [$($d:ident),*]; opt [$($o:ident),*]) => {
         $(if let Some(v) = $a.$d { $cfg.$d = v; })*
@@ -27,19 +38,10 @@ macro_rules! world_train_opts {
 
 fn world_train_result(run: WorldRun) -> WorldTrainResult {
     let details_uri = FoloUri::WorldRun(run.id.clone()).to_string();
-    WorldTrainResult {
-        run_id: run.id,
-        name: run.name,
-        status: run.status,
-        epoch: run.epoch,
-        epochs: run.epochs,
-        step: run.step,
-        steps_per_epoch: run.steps_per_epoch,
-        model_id: run.model_id,
-        best: run.best,
-        error: run.error,
-        details_uri,
-    }
+    crate::map_fields!(run => WorldTrainResult {
+        name, status, epoch, epochs, step, steps_per_epoch, model_id, best, error;
+        run_id: run.id, details_uri
+    })
 }
 
 fn world_run_summary(r: &WorldTrainResult) -> String {
@@ -88,29 +90,18 @@ impl Inner {
                 Err(invalid_arguments("give `dataset_id` to start a world run, or `stop_run_id` to stop one"))
             }
             (None, Some(run_id)) => {
-                if world_train_opts!(any a;
-                    direct [name, arch, epochs, batch, imgsz, context_frames, rollout_horizon, denoise_steps,
-                            solver, lr0, optimizer, device, amp, seed, predict_reward, predict_done,
-                            memory_channels, bptt_steps, cache_ram, flip_augment];
-                    opt [width, height, self_forcing_prob, terminal_oversample, vae_id, compute];
-                    extra [wait, wait_seconds]
-                ) {
-                    return Err(invalid_arguments("training options cannot be passed with `stop_run_id`"));
-                }
+                ensure(
+                    !with_world_train_fields!(world_train_opts any a),
+                    "training options cannot be passed with `stop_run_id`",
+                )?;
                 let res = world_train_result(self.blocking(move |s| s.worlds()?.stop_run(&run_id)).await?);
                 let summary = world_run_summary(&res);
                 out(&res, summary)
             }
             (Some(dataset_id), None) => {
                 if let Some(secs) = a.wait_seconds {
-                    if !(1..=MAX_WORLD_WAIT_SECONDS).contains(&secs) {
-                        return Err(invalid_arguments(format!(
-                            "wait_seconds must be in 1..={MAX_WORLD_WAIT_SECONDS}, got {secs}"
-                        )));
-                    }
-                    if a.wait == Some(false) {
-                        return Err(invalid_arguments("`wait_seconds` conflicts with `wait: false`"));
-                    }
+                    check_range("wait_seconds", secs, 1, MAX_WORLD_WAIT_SECONDS)?;
+                    ensure(a.wait != Some(false), "`wait_seconds` conflicts with `wait: false`")?;
                 }
                 if let Some(n) = &a.name {
                     check_name_at("name", n, folo_server::store::MAX_RUN_NAME_CHARS)?;
@@ -120,12 +111,7 @@ impl Inner {
                     serde_json::from_value(json!({ "dataset_id": dataset_id }))
                         .map_err(|e| Error::internal(format!("default WorldTrainConfig: {e}")))?;
                 let is_cloud = a.compute.is_some();
-                world_train_opts!(apply a => cfg;
-                    direct [name, arch, epochs, batch, imgsz, context_frames, rollout_horizon, denoise_steps,
-                            solver, lr0, optimizer, device, amp, seed, predict_reward, predict_done,
-                            memory_channels, bptt_steps, cache_ram, flip_augment];
-                    opt [width, height, self_forcing_prob, terminal_oversample, vae_id, compute]
-                );
+                with_world_train_fields!(world_train_opts apply a => cfg);
                 let mut run = self.blocking(move |s| s.worlds()?.create_run(cfg)).await?;
                 if !is_cloud {
                     self.track_world_run(&run.id);
@@ -146,11 +132,10 @@ impl Inner {
                         let rid = id.clone();
                         let polled = if let Some(proxy) = self.proxy.clone() {
                             let bounded = proxy.until(deadline);
-                            tokio::time::timeout_at(tokio_dl, async move {
-                                tokio::task::spawn_blocking(move || bounded.worlds()?.get_run(&rid))
-                                    .await
-                                    .map_err(crate::tools::join)?
-                            })
+                            tokio::time::timeout_at(
+                                tokio_dl,
+                                run_blocking(move || bounded.worlds()?.get_run(&rid)),
+                            )
                             .await
                         } else {
                             tokio::time::timeout_at(
@@ -178,12 +163,8 @@ impl Inner {
         let limit = check_limit(a.limit)?;
         let offset = a.offset.unwrap_or(0);
         if let Some(id) = a.run_id {
-            if a.status.is_some() {
-                return Err(invalid_arguments("`status` filter is only valid when listing runs"));
-            }
-            if a.epoch.is_some() && !a.include_samples {
-                return Err(invalid_arguments("`epoch` requires `include_samples: true`"));
-            }
+            ensure(a.status.is_none(), "`status` filter is only valid when listing runs")?;
+            ensure(a.epoch.is_none() || a.include_samples, "`epoch` requires `include_samples: true`")?;
             let (inc_metrics, inc_samples, ep) = (a.include_metrics, a.include_samples, a.epoch);
             let (run, metrics, samples) = self
                 .blocking(move |s| {
@@ -220,11 +201,10 @@ impl Inner {
             let summary = world_run_summary(&world_train_result(res.run.as_ref().unwrap().clone()));
             return out(&res, summary);
         }
-        if a.include_metrics || a.include_samples || a.epoch.is_some() {
-            return Err(invalid_arguments(
-                "`include_metrics`, `include_samples`, and `epoch` require `run_id`",
-            ));
-        }
+        ensure(
+            !(a.include_metrics || a.include_samples || a.epoch.is_some()),
+            "`include_metrics`, `include_samples`, and `epoch` require `run_id`",
+        )?;
         let mut all = self.blocking(|s| s.worlds()?.list_runs()).await?;
         if let Some(st) = a.status {
             all.retain(|r| r.status == st);
@@ -240,15 +220,10 @@ impl Inner {
             self.blocking(move |s| c.check_world_eval_target(s, &mid, dsid.as_deref())).await?;
         }
         let model_id = a.model_id;
-        let req = WorldEvalRequest {
-            dataset_id: a.dataset_id,
-            split: a.split,
-            episodes: a.episodes,
-            rollout_horizon: a.rollout_horizon,
-            denoise_steps: a.denoise_steps,
-            solver: a.solver,
+        let req = crate::map_fields!(a => WorldEvalRequest {
+            dataset_id, split, episodes, rollout_horizon, denoise_steps, solver;
             seed: a.seed.unwrap_or(0),
-        };
+        });
         let mid = model_id.clone();
         let report = self.blocking(move |s| s.worlds()?.eval_model(&mid, req)).await?;
         let res = WorldEvalToolResult::from_report(model_id, report);

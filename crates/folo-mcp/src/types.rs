@@ -42,16 +42,6 @@ macro_rules! paged_args {
     };
 }
 
-macro_rules! args_structs {
-    ($($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* pub $field:ident : $ty:ty),* $(,)? })*) => {
-        $(
-            #[derive(Debug, Deserialize, JsonSchema)]
-            $(#[$meta])*
-            pub struct $name { $($(#[$fmeta])* pub $field: $ty,)* }
-        )*
-    };
-}
-
 macro_rules! mcp_args {
     ($($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident : $ty:ty => $doc:literal),* $(,)? })*) => {
         $(
@@ -62,13 +52,48 @@ macro_rules! mcp_args {
     };
 }
 
+macro_rules! dto_struct {
+    (@emit ($(#[$meta:meta])* $name:ident) { $($acc:tt)* }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Serialize, JsonSchema)]
+        pub struct $name { $($acc)* }
+    };
+    (@f $hdr:tt ($($acc:tt)*)) => { dto_struct!(@emit $hdr { $($acc)* }); };
+    (@f $hdr:tt ($($acc:tt)*) $(#[$m:meta])* @opt $f:ident : $t:ty $(, $($r:tt)*)?) => {
+        dto_struct!(@f $hdr ($($acc)* $(#[$m])* #[serde(skip_serializing_if = "Option::is_none")] pub $f: $t,) $($($r)*)?);
+    };
+    (@f $hdr:tt ($($acc:tt)*) $(#[$m:meta])* @opt_def $f:ident : $t:ty $(, $($r:tt)*)?) => {
+        dto_struct!(@f $hdr ($($acc)* $(#[$m])* #[serde(default, skip_serializing_if = "Option::is_none")] pub $f: $t,) $($($r)*)?);
+    };
+    (@f $hdr:tt ($($acc:tt)*) $(#[$m:meta])* @vec $f:ident : $t:ty $(, $($r:tt)*)?) => {
+        dto_struct!(@f $hdr ($($acc)* $(#[$m])* #[serde(skip_serializing_if = "Vec::is_empty")] pub $f: $t,) $($($r)*)?);
+    };
+    (@f $hdr:tt ($($acc:tt)*) $(#[$m:meta])* @vec_def $f:ident : $t:ty $(, $($r:tt)*)?) => {
+        dto_struct!(@f $hdr ($($acc)* $(#[$m])* #[serde(default, skip_serializing_if = "Vec::is_empty")] pub $f: $t,) $($($r)*)?);
+    };
+    (@f $hdr:tt ($($acc:tt)*) $(#[$m:meta])* @map $f:ident : $t:ty $(, $($r:tt)*)?) => {
+        dto_struct!(@f $hdr ($($acc)* $(#[$m])* #[schemars(with = "Map<String, Value>")] pub $f: $t,) $($($r)*)?);
+    };
+    (@f $hdr:tt ($($acc:tt)*) $(#[$m:meta])* @map_vec $f:ident : $t:ty $(, $($r:tt)*)?) => {
+        dto_struct!(@f $hdr ($($acc)* $(#[$m])* #[schemars(with = "Vec<Map<String, Value>>")] pub $f: $t,) $($($r)*)?);
+    };
+    (@f $hdr:tt ($($acc:tt)*) $(#[$m:meta])* @opt_map $f:ident : $t:ty $(, $($r:tt)*)?) => {
+        dto_struct!(@f $hdr ($($acc)* $(#[$m])* #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Map<String, Value>>")] pub $f: $t,) $($($r)*)?);
+    };
+    (@f $hdr:tt ($($acc:tt)*) $(#[$m:meta])* @opt_map_vec $f:ident : $t:ty $(, $($r:tt)*)?) => {
+        dto_struct!(@f $hdr ($($acc)* $(#[$m])* #[serde(skip_serializing_if = "Option::is_none")] #[schemars(with = "Option<Vec<Map<String, Value>>>")] pub $f: $t,) $($($r)*)?);
+    };
+    (@f $hdr:tt ($($acc:tt)*) $(#[$m:meta])* @crate $f:ident : $t:ty $(, $($r:tt)*)?) => {
+        dto_struct!(@f $hdr ($($acc)* $(#[$m])* pub(crate) $f: $t,) $($($r)*)?);
+    };
+    (@f $hdr:tt ($($acc:tt)*) $(#[$m:meta])* $f:ident : $t:ty $(, $($r:tt)*)?) => {
+        dto_struct!(@f $hdr ($($acc)* $(#[$m])* pub $f: $t,) $($($r)*)?);
+    };
+}
+
 macro_rules! dto_structs {
-    ($($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $vis:vis $field:ident : $ty:ty),* $(,)? })*) => {
-        $(
-            $(#[$meta])*
-            #[derive(Debug, Clone, Serialize, JsonSchema)]
-            pub struct $name { $($(#[$fmeta])* $vis $field: $ty,)* }
-        )*
+    ($($(#[$meta:meta])* $name:ident { $($body:tt)* })*) => {
+        $(dto_struct!(@f ($(#[$meta])* $name) () $($body)*);)*
     };
 }
 
@@ -88,71 +113,40 @@ macro_rules! defaults {
     };
 }
 
-/// Post-NMS box fusion rule override for MCP `predict`, `predict_batch`, and `val`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum BoxFusionArg {
-    /// Disable box fusion.
-    None,
-    /// Confidence-weighted cluster voting.
-    Vote,
-    /// DFL-sharpness-weighted cluster fusion.
-    Dfl,
-    /// Soft-exponent box fusion.
-    Sebf,
-    /// Squared-weight box fusion.
-    W2,
+macro_rules! mapped_enum {
+    ($($(#[$meta:meta])* $name:ident => $target:path { $($var:ident => $doc:literal),* $(,)? })*) => {
+        $(
+            $(#[$meta])*
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+            #[serde(rename_all = "kebab-case")]
+            pub enum $name { $(#[doc = $doc] $var,)* }
+            impl From<$name> for $target {
+                fn from(v: $name) -> Self { match v { $($name::$var => Self::$var,)* } }
+            }
+        )*
+    };
 }
 
-impl From<BoxFusionArg> for folo_server::store::BoxFusion {
-    fn from(v: BoxFusionArg) -> Self {
-        match v {
-            BoxFusionArg::None => Self::None,
-            BoxFusionArg::Vote => Self::Vote,
-            BoxFusionArg::Dfl => Self::Dfl,
-            BoxFusionArg::Sebf => Self::Sebf,
-            BoxFusionArg::W2 => Self::W2,
-        }
+mapped_enum! {
+    /// Post-NMS box fusion rule override for MCP `predict`, `predict_batch`, and `val`.
+    BoxFusionArg => folo_server::store::BoxFusion {
+        None => "Disable box fusion.",
+        Vote => "Confidence-weighted cluster voting.",
+        Dfl => "DFL-sharpness-weighted cluster fusion.",
+        Sebf => "Soft-exponent box fusion.",
+        W2 => "Squared-weight box fusion.",
     }
-}
-
-/// Post-NMS score recalibration rule override for MCP `predict`, `predict_batch`, and `val`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum ScoreRuleArg {
-    /// Raw classifier score.
-    None,
-    /// Cluster consensus rescoring.
-    Consensus,
-    /// Expected localization confidence.
-    Elc,
-    /// DFL consensus rescoring.
-    DflConsensus,
-    /// DFL repulsion rescoring.
-    DflRepulse,
-    /// DFL calibrated geometric reliability.
-    DflCgr,
-    /// DFL CGR with DIoU weighting.
-    DflCgrDiou,
-    /// Analytical DFL-Loop rescoring.
-    DflLoop,
-    /// Frozen COCO-fitted DFL-Rank rescoring.
-    DflRank,
-}
-
-impl From<ScoreRuleArg> for folo_server::store::ScoreRule {
-    fn from(v: ScoreRuleArg) -> Self {
-        match v {
-            ScoreRuleArg::None => Self::None,
-            ScoreRuleArg::Consensus => Self::Consensus,
-            ScoreRuleArg::Elc => Self::Elc,
-            ScoreRuleArg::DflConsensus => Self::DflConsensus,
-            ScoreRuleArg::DflRepulse => Self::DflRepulse,
-            ScoreRuleArg::DflCgr => Self::DflCgr,
-            ScoreRuleArg::DflCgrDiou => Self::DflCgrDiou,
-            ScoreRuleArg::DflLoop => Self::DflLoop,
-            ScoreRuleArg::DflRank => Self::DflRank,
-        }
+    /// Post-NMS score recalibration rule override for MCP `predict`, `predict_batch`, and `val`.
+    ScoreRuleArg => folo_server::store::ScoreRule {
+        None => "Raw classifier score.",
+        Consensus => "Cluster consensus rescoring.",
+        Elc => "Expected localization confidence.",
+        DflConsensus => "DFL consensus rescoring.",
+        DflRepulse => "DFL repulsion rescoring.",
+        DflCgr => "DFL calibrated geometric reliability.",
+        DflCgrDiou => "DFL CGR with DIoU weighting.",
+        DflLoop => "Analytical DFL-Loop rescoring.",
+        DflRank => "Frozen COCO-fitted DFL-Rank rescoring.",
     }
 }
 
@@ -385,56 +379,36 @@ predict_args_struct! {
 dto_structs! {
     /// Cloud spot-preemption auto-resume status reported alongside a cloud run.
     #[derive(Deserialize)]
-    CloudPreemptionSummary {
-        pub retries: u32, pub max_retries: u32, pub recovering: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub preempted_instances: Vec<String>,
-    }
+    CloudPreemptionSummary { retries: u32, max_retries: u32, recovering: bool, @vec_def preempted_instances: Vec<String> }
     /// Wall time of a batch.
     #[derive(Copy)]
-    BatchTiming { pub total_ms: f64, pub mean_ms: f64 }
+    BatchTiming { total_ms: f64, mean_ms: f64 }
     /// One image `predict_batch` could not process.
-    BatchFailure { pub path: String, pub code: String, pub message: String }
+    BatchFailure { path: String, code: String, message: String }
     /// One run in `compare_runs`.
     CompareEntry {
-        pub run_id: String, pub name: String, pub status: RunStatus, pub arch: Arch,
-        pub epochs_done: u32, pub epochs: u32, pub best: Option<BestEpoch>,
-        pub best_metrics: Option<ModelMetrics>, pub final_train_loss: Option<Loss>, pub duration_s: f64,
+        run_id: String, name: String, status: RunStatus, arch: Arch, epochs_done: u32, epochs: u32,
+        best: Option<BestEpoch>, best_metrics: Option<ModelMetrics>, final_train_loss: Option<Loss>, duration_s: f64,
     }
     /// `list_datasets` item.
-    DatasetSummary {
-        pub id: String, pub name: String, pub format: DatasetFormat,
-        pub num_classes: usize, pub classes: Vec<String>, pub splits: Splits,
-    }
+    DatasetSummary { id: String, name: String, format: DatasetFormat, num_classes: usize, classes: Vec<String>, splits: Splits }
     /// `list_dataset_images` item.
-    ImageSummary {
-        pub image_id: String, pub file: String, pub split: Split, pub width: u32, pub height: u32,
-        #[serde(skip_serializing_if = "Option::is_none")] pub boxes: Option<Vec<BBox>>,
-    }
+    ImageSummary { image_id: String, file: String, split: Split, width: u32, height: u32, @opt boxes: Option<Vec<BBox>> }
     /// `list_models` item.
     ModelSummary {
-        pub id: String, pub name: String, pub arch: Arch, pub arch_name: String, pub imgsz: u32,
-        pub num_classes: usize, pub classes: Vec<String>, pub metrics: Option<ModelMetrics>,
-        pub head: Head, pub trained_with: Option<TrainedWith>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub precision: Option<ModelPrecision>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub fused: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub source: Option<ModelSource>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub about: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub v2: Option<ModelV2Config>,
+        id: String, name: String, arch: Arch, arch_name: String, imgsz: u32, num_classes: usize,
+        classes: Vec<String>, metrics: Option<ModelMetrics>, head: Head, trained_with: Option<TrainedWith>,
+        @opt precision: Option<ModelPrecision>, @opt fused: Option<bool>, @opt source: Option<ModelSource>,
+        @opt about: Option<String>, @opt v2: Option<ModelV2Config>,
     }
     /// CPU SIMD capabilities and active INT8 Q8 kernel tier.
-    CpuSimdInfo {
-        pub avx2: bool, pub avx_vnni: bool, pub avx512_vnni: bool,
-        pub neon: bool, pub int8_fast: bool, pub int8_kernel: String,
-    }
+    CpuSimdInfo { avx2: bool, avx_vnni: bool, avx512_vnni: bool, neon: bool, int8_fast: bool, int8_kernel: String }
     /// CPU of the machine running `folo mcp`.
-    CpuDevice {
-        pub name: String, pub threads: u32, pub memory_bytes: u64,
-        #[serde(skip_serializing_if = "Option::is_none")] pub simd: Option<CpuSimdInfo>,
-    }
+    CpuDevice { name: String, threads: u32, memory_bytes: u64, @opt simd: Option<CpuSimdInfo> }
     /// Compute devices.
-    Devices { pub cpu: CpuDevice, pub gpus: Vec<GpuInfo> }
+    Devices { cpu: CpuDevice, gpus: Vec<GpuInfo> }
     /// One model scale.
-    ScaleInfo { pub arch: Arch, pub params: u64, pub gflops_640: f64, pub gflops_320: f64 }
+    ScaleInfo { arch: Arch, params: u64, gflops_640: f64, gflops_320: f64 }
 }
 
 mcp_dto! {

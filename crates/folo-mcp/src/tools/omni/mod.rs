@@ -19,7 +19,7 @@ use http::StatusCode;
 
 use super::dispatch::run_blocking;
 use super::results::{Output, out, summary_classes};
-use crate::errors::Error;
+use crate::errors::{Error, io_error, path_not_found};
 use crate::paths::{ConfinedFile, PathPolicy};
 use crate::server::Inner;
 use crate::types::*;
@@ -101,26 +101,20 @@ impl Inner {
     }
 }
 
-pub(super) fn missing_file_err(path: &Path) -> Error {
-    Error::new(
-        StatusCode::NOT_FOUND,
-        "path_not_found",
-        format!("{} does not exist", folo_api::json::path(path)),
-    )
-}
-
 fn invalid_weights(msg: impl Into<String>, hint: impl Into<String>) -> Error {
     Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_weights", msg).hint(hint)
 }
 
+fn strip_ema(name: &str) -> Option<&str> {
+    name.strip_prefix("ema.").filter(|rest| !rest.starts_with("__"))
+}
+
 fn map_nn_err(path: &Path, err: folo_nn::Error) -> Error {
     match err {
-        folo_nn::Error::Io { source, .. } if source.kind() == ErrorKind::NotFound => missing_file_err(path),
-        folo_nn::Error::Io { source, .. } => Error::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "io_error",
-            format!("cannot read {}: {source}", folo_api::json::path(path)),
-        ),
+        folo_nn::Error::Io { source, .. } if source.kind() == ErrorKind::NotFound => path_not_found(path),
+        folo_nn::Error::Io { source, .. } => {
+            io_error(format!("cannot read {}: {source}", folo_api::json::path(path)))
+        }
         other => invalid_weights(
             format!("invalid FOLO-Omni weights {}: {other}", folo_api::json::path(path)),
             "pass a valid FOLO-Omni (.folo, task=omni) weights or checkpoint file",
@@ -138,16 +132,8 @@ pub(super) fn read_omni_header(policy: &PathPolicy, path: &Path) -> Result<OmniH
             ));
         }
     };
-    let file_bytes = file
-        .metadata()
-        .map_err(|e| {
-            Error::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "io_error",
-                format!("cannot stat {}: {e}", folo_api::json::path(&resolved_path)),
-            )
-        })?
-        .len();
+    let shown = folo_api::json::path(&resolved_path);
+    let file_bytes = file.metadata().map_err(|e| io_error(format!("cannot stat {shown}: {e}")))?.len();
     let container =
         Container::read_header_from_file(file, &resolved_path).map_err(|e| map_nn_err(&resolved_path, e))?;
     let empty = BTreeMap::new();
@@ -156,30 +142,26 @@ pub(super) fn read_omni_header(policy: &PathPolicy, path: &Path) -> Result<OmniH
 
     if file_meta.task() != omni_task_kind() {
         return Err(invalid_weights(
-            format!(
-                "{} has folo.task = `{}`, expected `{OMNI_TASK}`",
-                folo_api::json::path(&resolved_path),
-                file_meta.task()
-            ),
+            format!("{shown} has folo.task = `{}`, expected `{OMNI_TASK}`", file_meta.task()),
             "inspect_omni_model and check_omni_dataset_compat only accept FOLO-Omni (.folo, task=omni) files",
         ));
     }
     let cm = file_meta.as_custom().ok_or_else(|| {
         invalid_weights(
-            format!("{} is missing CustomMetadata", folo_api::json::path(&resolved_path)),
+            format!("{shown} is missing CustomMetadata"),
             "pass a valid FOLO-Omni (.folo, task=omni) file",
         )
     })?;
     let meta: OmniWeightsMeta = cm.parse_config().map_err(|e| map_nn_err(&resolved_path, e))?;
     meta.validate().map_err(|e| {
         invalid_weights(
-            format!("{} has invalid Omni metadata: {e}", folo_api::json::path(&resolved_path)),
+            format!("{shown} has invalid Omni metadata: {e}"),
             "re-export or re-save the checkpoint with a compatible FOLO build",
         )
     })?;
     validate_omni_header_tensors(&container, &meta).map_err(|e| {
         invalid_weights(
-            format!("{} failed Omni tensor validation: {e}", folo_api::json::path(&resolved_path)),
+            format!("{shown} failed Omni tensor validation: {e}"),
             "pass a complete FOLO-Omni (.folo, task=omni) weights or checkpoint file",
         )
     })?;
@@ -190,62 +172,45 @@ pub(super) fn read_omni_header(policy: &PathPolicy, path: &Path) -> Result<OmniH
             .find(|t| !matches!(Namespace::of(&t.name), Namespace::Model | Namespace::Ema))
     {
         return Err(invalid_weights(
-            format!(
-                "{} (folo.kind=weights) contains unexpected non-model tensor `{}`",
-                folo_api::json::path(&resolved_path),
-                bad.name
-            ),
+            format!("{shown} (folo.kind=weights) contains unexpected non-model tensor `{}`", bad.name),
             "re-export clean weights or save as a checkpoint",
         ));
     }
 
-    let vae_fingerprint = match cm.extra.get("folo.omni.vae_fingerprint") {
-        Some(raw_fp) => {
-            if raw_fp.parse::<u64>().is_err() {
-                return Err(invalid_weights(
-                    format!(
-                        "{} has invalid `folo.omni.vae_fingerprint` metadata value {raw_fp:?} (expected u64)",
-                        folo_api::json::path(&resolved_path)
-                    ),
+    let vae_fingerprint = cm
+        .extra
+        .get("folo.omni.vae_fingerprint")
+        .map(|raw_fp| {
+            raw_fp.parse::<u64>().map(|_| raw_fp.clone()).map_err(|_| {
+                invalid_weights(
+                    format!("{shown} has invalid `folo.omni.vae_fingerprint` metadata value {raw_fp:?} (expected u64)"),
                     "re-save the latent Omni checkpoint with a valid numeric WorldVae fingerprint",
-                ));
-            }
-            Some(raw_fp.clone())
-        }
-        None => None,
-    };
-    if let Some(raw_scale) = cm.extra.get("folo.omni.vae_latent_scale") {
-        let ok = raw_scale.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0);
-        if !ok {
-            return Err(invalid_weights(
-                format!(
-                    "{} has invalid `folo.omni.vae_latent_scale` metadata value {raw_scale:?} (expected positive finite f32)",
-                    folo_api::json::path(&resolved_path)
-                ),
-                "re-save the latent Omni checkpoint with a valid positive WorldVae latent_scale",
-            ));
-        }
+                )
+            })
+        })
+        .transpose()?;
+    if let Some(raw_scale) = cm.extra.get("folo.omni.vae_latent_scale")
+        && !raw_scale.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0)
+    {
+        return Err(invalid_weights(
+            format!(
+                "{shown} has invalid `folo.omni.vae_latent_scale` metadata value {raw_scale:?} (expected positive finite f32)"
+            ),
+            "re-save the latent Omni checkpoint with a valid positive WorldVae latent_scale",
+        ));
     }
 
     let tensor_count = container.tensors.len() as u64;
-    let has_ema =
-        container.tensors.iter().any(|t| t.name.starts_with("ema.") && !t.name.starts_with("ema.__"));
-    let ema_names: HashSet<&str> = if has_ema {
-        container
-            .tensors
-            .iter()
-            .filter_map(|t| t.name.strip_prefix("ema.").filter(|rest| !rest.starts_with("__")))
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let ema_names: HashSet<&str> = container.tensors.iter().filter_map(|t| strip_ema(&t.name)).collect();
+    let has_ema = !ema_names.is_empty();
 
     let (mut model_tensor_count, mut approx_weight_bytes, mut estimated_weights_bytes) = (0u64, 0u64, 0u64);
     for t in &container.tensors {
+        let is_float = t.dtype.to_core().is_some_and(|d| d.is_float());
         let active = if has_ema {
-            (t.name.starts_with("ema.") && !t.name.starts_with("ema.__"))
+            strip_ema(&t.name).is_some()
                 || (Namespace::of(&t.name) == Namespace::Model
-                    && !t.dtype.to_core().is_some_and(|d| d.is_float())
+                    && !is_float
                     && !ema_names.contains(t.name.as_str()))
         } else {
             Namespace::of(&t.name) == Namespace::Model
@@ -255,7 +220,7 @@ pub(super) fn read_omni_header(policy: &PathPolicy, path: &Path) -> Result<OmniH
             let stored_bytes = (t.offsets.1.saturating_sub(t.offsets.0)) as u64;
             approx_weight_bytes = approx_weight_bytes.saturating_add(stored_bytes);
             // Native `FoloFile::load_for_inference` loads floating-point tensors into F32 parameters.
-            let runtime_bytes = if t.dtype.to_core().is_some_and(|d| d.is_float()) {
+            let runtime_bytes = if is_float {
                 (t.numel() as u64).saturating_mul(NATIVE_RUNTIME_ELEM_BYTES)
             } else {
                 stored_bytes
@@ -301,48 +266,47 @@ fn solver_name(solver: OdeSolver) -> &'static str {
     }
 }
 
+/// Report the discrete choices or continuous dimensions of an Omni action space.
+pub(super) fn summarize_action_space(space: &ActionSpace) -> OmniActionSummary {
+    match space {
+        ActionSpace::Discrete { names } => {
+            summarize_model_action(&WorldActionConfig::Discrete { num_actions: names.len() }, Some(space))
+        }
+        ActionSpace::Continuous { dim, .. } => {
+            summarize_model_action(&WorldActionConfig::Continuous { dim: *dim }, Some(space))
+        }
+    }
+}
+
 pub(super) fn summarize_model_action(
     cfg: &WorldActionConfig,
     space: Option<&ActionSpace>,
 ) -> OmniActionSummary {
-    match (cfg, space) {
-        (WorldActionConfig::Discrete { num_actions }, Some(ActionSpace::Discrete { names })) => {
-            OmniActionSummary {
-                kind: "discrete".into(),
-                size: *num_actions as u32,
-                passive: *num_actions == 1,
-                names: Some(summary_classes(names)),
-                low: None,
-                high: None,
-            }
+    let (kind, size, passive, names, low, high) = match cfg {
+        WorldActionConfig::Discrete { num_actions } => (
+            "discrete",
+            *num_actions as u32,
+            *num_actions == 1,
+            match space {
+                Some(ActionSpace::Discrete { names }) => Some(summary_classes(names)),
+                _ => None,
+            },
+            None,
+            None,
+        ),
+        WorldActionConfig::Continuous { dim } => {
+            let (names, low, high) = match space {
+                Some(ActionSpace::Continuous { names, low, high, .. }) => (
+                    Some(summary_classes(names)),
+                    Some(low.iter().take(100).copied().collect()),
+                    Some(high.iter().take(100).copied().collect()),
+                ),
+                _ => (None, None, None),
+            };
+            ("continuous", *dim as u32, false, names, low, high)
         }
-        (WorldActionConfig::Discrete { num_actions }, _) => OmniActionSummary {
-            kind: "discrete".into(),
-            size: *num_actions as u32,
-            passive: *num_actions == 1,
-            names: None,
-            low: None,
-            high: None,
-        },
-        (WorldActionConfig::Continuous { dim }, Some(ActionSpace::Continuous { names, low, high, .. })) => {
-            OmniActionSummary {
-                kind: "continuous".into(),
-                size: *dim as u32,
-                passive: false,
-                names: Some(summary_classes(names)),
-                low: Some(low.iter().take(100).copied().collect()),
-                high: Some(high.iter().take(100).copied().collect()),
-            }
-        }
-        (WorldActionConfig::Continuous { dim }, _) => OmniActionSummary {
-            kind: "continuous".into(),
-            size: *dim as u32,
-            passive: false,
-            names: None,
-            low: None,
-            high: None,
-        },
-    }
+    };
+    OmniActionSummary { kind: kind.into(), size, passive, names, low, high }
 }
 
 fn build_readiness_diagnostics(
@@ -374,63 +338,34 @@ fn build_readiness_diagnostics(
         has_ema_weights: has_ema,
     };
 
-    let mut warnings = Vec::new();
-    if model.memory_channels == 0 {
-        warnings.push(format!(
-            "SpatialMemoryCell is disabled (memory_channels=0): checkpoint only conditions on the last {} frame(s) and cannot retain occluded objects beyond its temporal context window",
-            model.context_len
-        ));
-    }
-    if model.context_len <= 2 {
-        warnings.push(format!(
-            "short temporal context window (context_len={}): limited velocity/acceleration context for fast-moving entities",
-            model.context_len
-        ));
-    }
     let [w, h] = model.image_size;
     let pixel_area = (w as u64).saturating_mul(h as u64);
-    if !model.latent_space && pixel_area >= HIGH_RES_PIXEL_AREA {
-        let tokens = ((w / 8) as u64).saturating_mul((h / 8) as u64);
-        warnings.push(format!(
-            "pixel-space high-resolution model ({w}x{h}, {tokens} bottleneck tokens): quadratic O(N^2) attention compute and high-resolution feature-map VRAM scale much faster than VAE latent mode (latent_space=true)"
-        ));
-    }
-    if !model.predictive_fusion {
-        warnings.push(
-            "predictive_fusion (PredictiveFusionGate) is disabled: World->Vision temporal occlusion recovery is inactive during streaming detection"
-                .into(),
-        );
-    }
-    if !model.object_prior {
-        warnings.push(
-            "object_prior (ObjectPriorInjector) is disabled: Vision->World entity conditioning into dynamics is inactive"
-                .into(),
-        );
-    }
-    if passive {
-        warnings.push(
-            "single-action passive discrete space (size=1): counterfactual action-conditioned planning and MPC branching are inactive"
-                .into(),
-        );
-    }
-    if !model.predict_reward_done {
-        warnings.push(
-            "reward/done head is disabled (predict_reward_done=false): neural reward and termination scoring are unavailable without external object objectives"
-                .into(),
-        );
-    }
-    if model.latent_space && vae_fingerprint.is_none() {
-        warnings.push(
-            "latent-space checkpoint has no paired VAE fingerprint metadata (folo.omni.vae_fingerprint): caller must supply the matching WorldVae explicitly"
-                .into(),
-        );
-    }
-    if model.class_names.is_empty() {
-        warnings.push(format!(
+    let warnings = [
+        (model.memory_channels == 0).then(|| format!(
+            "SpatialMemoryCell is disabled (memory_channels=0): checkpoint only conditions on the last {} frame(s) and cannot retain occluded objects beyond its temporal context window",
+            model.context_len
+        )),
+        (model.context_len <= 2).then(|| format!(
+            "short temporal context window (context_len={}): limited velocity/acceleration context for fast-moving entities",
+            model.context_len
+        )),
+        (!model.latent_space && pixel_area >= HIGH_RES_PIXEL_AREA).then(|| format!(
+            "pixel-space high-resolution model ({w}x{h}, {} bottleneck tokens): quadratic O(N^2) attention compute and high-resolution feature-map VRAM scale much faster than VAE latent mode (latent_space=true)",
+            ((w / 8) as u64).saturating_mul((h / 8) as u64)
+        )),
+        (!model.predictive_fusion).then(|| "predictive_fusion (PredictiveFusionGate) is disabled: World->Vision temporal occlusion recovery is inactive during streaming detection".into()),
+        (!model.object_prior).then(|| "object_prior (ObjectPriorInjector) is disabled: Vision->World entity conditioning into dynamics is inactive".into()),
+        passive.then(|| "single-action passive discrete space (size=1): counterfactual action-conditioned planning and MPC branching are inactive".into()),
+        (!model.predict_reward_done).then(|| "reward/done head is disabled (predict_reward_done=false): neural reward and termination scoring are unavailable without external object objectives".into()),
+        (model.latent_space && vae_fingerprint.is_none()).then(|| "latent-space checkpoint has no paired VAE fingerprint metadata (folo.omni.vae_fingerprint): caller must supply the matching WorldVae explicitly".into()),
+        model.class_names.is_empty().then(|| format!(
             "class_names metadata is omitted (num_classes={}): dataset class-name ordering checks fall back to class-count only",
             model.num_classes
-        ));
-    }
+        )),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
 
     (capabilities, warnings)
 }
@@ -445,7 +380,9 @@ fn build_inspect_result(policy: &PathPolicy, path: &Path) -> Result<InspectOmniM
         FileKind::Weights => "weights",
         FileKind::Checkpoint => "checkpoint",
     };
-    Ok(InspectOmniModelResult {
+    Ok(crate::map_fields!(info => InspectOmniModelResult {
+        tensor_count, model_tensor_count, approx_weight_bytes, estimated_weights_bytes,
+        estimated_context_bytes, file_bytes, vae_fingerprint;
         path: folo_api::json::path(&info.resolved_path),
         file_kind: file_kind.into(),
         dtype: info.dtype.as_str().into(),
@@ -468,14 +405,7 @@ fn build_inspect_result(policy: &PathPolicy, path: &Path) -> Result<InspectOmniM
         default_solver: solver_name(info.meta.default_solver).into(),
         default_denoise_steps: info.meta.default_denoise_steps as u32,
         format_spec: info.meta.spec,
-        tensor_count: info.tensor_count,
-        model_tensor_count: info.model_tensor_count,
-        approx_weight_bytes: info.approx_weight_bytes,
-        estimated_weights_bytes: info.estimated_weights_bytes,
-        estimated_context_bytes: info.estimated_context_bytes,
-        file_bytes: info.file_bytes,
-        vae_fingerprint: info.vae_fingerprint,
         capabilities,
         readiness_warnings,
-    })
+    }))
 }

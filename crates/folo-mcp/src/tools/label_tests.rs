@@ -12,13 +12,13 @@ use folo_server::{RealStore, Store};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::tests::harness::{
-    LoopbackServer, assert_fields, call_code as code, call_err as err, call_ok as ok, call_raw, json_merge,
-    proxy_mcp_features, proxy_mcp_with, real_mcp, write_rgb,
-};
 use crate::errors::Error;
 use crate::proxy::HttpStore;
 use crate::server::FoloMcp;
+use crate::test_support::{
+    LoopbackServer, assert_fields, call_code as code, call_err as err, call_ok as ok, call_raw, json_merge,
+    proxy_mcp_features, proxy_mcp_with, real_mcp, write_rgb,
+};
 
 struct Scripted {
     kind: LabelAgentId,

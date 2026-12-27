@@ -4,10 +4,9 @@ use folo_api::{
     BBox, LabelAgent, LabelImage, LabelImagesAdded, LabelJob, LogLevel, LogLine, label_box_revision,
 };
 
-use crate::tools::short;
+use crate::tools::{short, summary_classes};
 use crate::types::label::*;
 
-const SUMMARY_CLASSES: usize = 100;
 const SKIPPED_FIRST: usize = 5;
 const SHORT_CLASS: usize = 12;
 /// Most boxes a view (or a saved edit) lists; the image draws them all.
@@ -50,26 +49,15 @@ pub fn from_view(p: &PxBox, (width, height): (u32, u32), frame: [u32; 2]) -> BBo
 }
 
 pub(crate) fn agent(a: LabelAgent) -> LabelAgentSummary {
-    LabelAgentSummary {
-        id: a.id,
-        available: a.available,
-        version: a.version,
+    map_fields!(a => LabelAgentSummary {
+        id, available, version, default_model, default_effort, hint;
         models: a.models.into_iter().map(|m| m.id).collect(),
-        default_model: a.default_model,
-        default_effort: a.default_effort,
-        hint: a.hint,
-    }
+    })
 }
 
 pub(crate) fn job(j: LabelJob) -> LabelJobSummary {
-    LabelJobSummary {
-        id: j.id,
-        name: short(&j.name, 128),
-        status: j.status,
-        classes: j.classes.iter().take(SUMMARY_CLASSES).map(|c| short(c, 64)).collect(),
-        counts: j.counts,
-        dataset_id: j.dataset_id,
-    }
+    let (name, classes) = (short(&j.name, 128), summary_classes(&j.classes));
+    map_fields!(j => LabelJobSummary { id, status, counts, dataset_id; name: name, classes: classes })
 }
 
 pub(crate) fn added(job_id: &str, adds: &[LabelImagesAdded], images: u64) -> LabelImagesAddedResult {
@@ -86,20 +74,18 @@ pub(crate) fn added(job_id: &str, adds: &[LabelImagesAdded], images: u64) -> Lab
     }
 }
 
+fn short_err(i: &LabelImage) -> Option<String> {
+    i.error.as_deref().map(|e| short(e, 300))
+}
+
 pub(crate) fn image_summary(i: &LabelImage, boxes: bool) -> LabelImageSummary {
     let f = frame(i.width, i.height, DEFAULT_VIEW_SIZE);
-    LabelImageSummary {
-        id: i.id.clone(),
-        file: short(&i.file, 128),
-        status: i.status,
-        num_boxes: i.boxes.len() as u32,
-        source: i.source,
-        reviewed: i.reviewed,
-        error: i.error.as_deref().map(|e| short(e, 300)),
-        size: boxes.then_some(f),
-        revision: boxes.then(|| label_box_revision(&i.boxes)),
+    map_fields!(i => LabelImageSummary {
+        status, source, reviewed;
+        id: i.id.clone(), file: short(&i.file, 128), num_boxes: i.boxes.len() as u32, error: short_err(i),
+        size: boxes.then_some(f), revision: boxes.then(|| label_box_revision(&i.boxes)),
         boxes: boxes.then(|| i.boxes.iter().map(|b| to_view(b, (i.width, i.height), f)).collect()),
-    }
+    })
 }
 
 pub(crate) fn image_view(i: &LabelImage, frame: [u32; 2], from: u32) -> LabelImageView {
@@ -111,19 +97,11 @@ pub(crate) fn image_view(i: &LabelImage, frame: [u32; 2], from: u32) -> LabelIma
         .take(VIEW_BOXES)
         .map(|b| to_view(b, (i.width, i.height), frame))
         .collect();
-    LabelImageView {
-        id: i.id.clone(),
-        file: short(&i.file, 128),
-        size: frame,
-        status: i.status,
-        source: i.source,
-        reviewed: i.reviewed,
-        error: i.error.as_deref().map(|e| short(e, 300)),
-        revision: label_box_revision(&i.boxes),
-        num_boxes: i.boxes.len() as u32,
-        from,
-        boxes,
-    }
+    map_fields!(i => LabelImageView {
+        status, source, reviewed;
+        id: i.id.clone(), file: short(&i.file, 128), size: frame, error: short_err(i),
+        revision: label_box_revision(&i.boxes), num_boxes: i.boxes.len() as u32, from, boxes,
+    })
 }
 
 pub(crate) fn log_line(l: &LogLine) -> String {

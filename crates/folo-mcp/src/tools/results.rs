@@ -58,7 +58,7 @@ pub(super) fn out<T: Serialize>(value: &T, summary: impl Into<String>) -> Result
 }
 
 /// The first [`SUMMARY_CLASSES`] class names, each cut to 64 characters.
-pub(super) fn summary_classes(classes: &[String]) -> Vec<String> {
+pub(crate) fn summary_classes(classes: &[String]) -> Vec<String> {
     classes.iter().take(SUMMARY_CLASSES).map(|c| short(c, 64)).collect()
 }
 

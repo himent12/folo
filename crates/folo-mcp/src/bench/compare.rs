@@ -9,7 +9,7 @@ use folo_api::{
 use http::StatusCode;
 
 use super::Benchmarks;
-use super::ops::kind_word;
+use super::ops::{kind_word, status_word};
 use crate::errors::Error;
 use crate::types::bench::{
     BenchAccuracyDelta, BenchAxisDelta, BenchCompareResult, BenchCompareSide, BenchConditionDelta,
@@ -57,14 +57,8 @@ fn no_score_err(role: &str, entry: &BenchEntry) -> Error {
 
 fn ensure_done(role: &str, entry: &BenchEntry) -> Result<(), Error> {
     if entry.status != BenchEntryStatus::Done {
-        let (word, terminal) = match entry.status {
-            BenchEntryStatus::Queued => ("queued", false),
-            BenchEntryStatus::Running => ("running", false),
-            BenchEntryStatus::Stopping => ("stopping", false),
-            BenchEntryStatus::Done => ("done", false),
-            BenchEntryStatus::Failed => ("failed", true),
-            BenchEntryStatus::Stopped => ("stopped", true),
-        };
+        let word = status_word(entry.status);
+        let terminal = matches!(entry.status, BenchEntryStatus::Failed | BenchEntryStatus::Stopped);
         let suffix = if terminal { "" } else { " yet" };
         let detail = entry.error.as_deref().map_or_else(String::new, |e| format!(": {e}"));
         let err = Error::new(

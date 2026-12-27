@@ -9,8 +9,9 @@ mod sessions;
 
 use std::time::Duration;
 
+use super::arguments::check_range;
 use super::results::{MAX_RESULT_BYTES, trim_to_budget};
-use crate::errors::{Error, invalid_arguments};
+use crate::errors::Error;
 use crate::resources::FoloUri;
 use crate::server::Inner;
 use crate::types::{DEFAULT_LIMIT, MAX_LIMIT};
@@ -30,9 +31,7 @@ pub(super) const POLL_PROXY: Duration = Duration::from_millis(250);
 
 pub(super) fn check_limit(limit: Option<u32>) -> Result<u64, Error> {
     let n = limit.unwrap_or(DEFAULT_LIMIT);
-    if !(1..=MAX_LIMIT).contains(&n) {
-        return Err(invalid_arguments(format!("limit must be in 1..={MAX_LIMIT}, got {n}")));
-    }
+    check_range("limit", n, 1, MAX_LIMIT)?;
     Ok(n as u64)
 }
 

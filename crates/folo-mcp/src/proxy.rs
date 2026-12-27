@@ -29,7 +29,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::errors::{Error, not_implemented};
+use crate::errors::{Error, not_implemented, not_implemented_on};
 
 #[path = "proxy_wire.rs"]
 pub(super) mod wire;
@@ -67,6 +67,17 @@ macro_rules! forward_store {
     };
     (delete_json_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
         fn $fn(&self, id: &str) -> Result<$ret, Error> { self.client.delete_json(&seg($kind, $pre, id, $suf)?).map_err(store_error) }
+        forward_store! { $($rest)* }
+    };
+    (get_seg2 $fn:ident($k1:literal, $pre:literal, $mid:literal, $k2:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
+        fn $fn(&self, id1: &str, id2: &str) -> Result<$ret, Error> { self.get(&seg2($k1, $pre, id1, $mid, $k2, id2, $suf)?) }
+        forward_store! { $($rest)* }
+    };
+    (get_epoch_samples $fn:ident($kind:literal, $pre:literal) -> $ret:ty; $($rest:tt)*) => {
+        fn $fn(&self, id: &str, epoch: Option<u32>) -> Result<$ret, Error> {
+            let q = epoch.map_or(String::new(), |e| format!("?epoch={e}"));
+            self.get(&seg($kind, $pre, id, &format!("/samples{q}"))?)
+        }
         forward_store! { $($rest)* }
     };
 }
@@ -163,12 +174,14 @@ pub(crate) fn check_segment(kind: &str, id: &str) -> Result<(), Error> {
     if id.is_empty() || matches!(id, "." | "..") { Err(Error::not_found(kind, id)) } else { Ok(()) }
 }
 
-pub(super) fn seg(kind: &str, prefix: &str, id: &str, suffix: &str) -> Result<String, Error> {
+/// Validate and encode a single identifier in an API path.
+pub(crate) fn seg(kind: &str, prefix: &str, id: &str, suffix: &str) -> Result<String, Error> {
     check_segment(kind, id)?;
     Ok(format!("{prefix}/{}{suffix}", encode(id)))
 }
 
-pub(super) fn seg2(
+/// Validate and encode two identifiers in a nested API path.
+pub(crate) fn seg2(
     k1: &str,
     pre: &str,
     id1: &str,
@@ -182,10 +195,48 @@ pub(super) fn seg2(
     Ok(format!("{pre}/{}{mid}/{}{suf}", encode(id1), encode(id2)))
 }
 
-pub(super) fn push_opt(path: &mut String, key: &str, val: Option<impl Display>) {
+/// Build a paged request path for a validated resource identifier.
+pub(crate) fn paged_seg(
+    kind: &str,
+    prefix: &str,
+    id: &str,
+    sub: &str,
+    offset: u64,
+    limit: u64,
+) -> Result<String, Error> {
+    seg(kind, prefix, id, &format!("/{sub}?offset={offset}&limit={}", limit.min(1000)))
+}
+
+/// Append a query parameter only when its value is present.
+pub(crate) fn push_opt(path: &mut String, key: &str, val: Option<impl Display>) {
     if let Some(v) = val {
         let _ = write!(path, "&{key}={v}");
     }
+}
+
+// Uploads write the thresholds directly from f32 before the optional postprocessing fields.
+fn push_spec_fields(
+    spec: &InferenceSpec,
+    include_thresholds: bool,
+    mut put: impl FnMut(&'static str, Value),
+) -> Result<(), Error> {
+    macro_rules! opt {
+        ($($k:ident),* $(,)?) => { $(if let Some(v) = spec.$k { put(stringify!($k), json!(v)); })* };
+        (str $k:ident) => { if let Some(v) = spec.$k { put(stringify!($k), json!(v.as_str())); } };
+    }
+    opt!(str preset);
+    if include_thresholds {
+        opt!(conf, iou, max_det);
+    }
+    opt!(rect);
+    opt!(str fusion);
+    opt!(fusion_iou);
+    opt!(str score);
+    if let Some(nk) = spec.nms_kind {
+        put("nms_kind", to_json(&nk)?);
+    }
+    opt!(iou_alpha, refine_edges);
+    Ok(())
 }
 
 pub(super) fn header_str(headers: &HeaderMap, name: impl http::header::AsHeaderName) -> Option<&str> {
@@ -346,15 +397,7 @@ impl HttpStore {
     }
 
     fn need(&self, (feature, what, hint): Feat) -> Result<(), Error> {
-        if self.has_feature(feature)? {
-            return Ok(());
-        }
-        Err(Error::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "not_implemented",
-            format!("the folo serve at {} is too old for {what}", self.base()),
-        )
-        .hint(hint))
+        if self.has_feature(feature)? { Ok(()) } else { Err(not_implemented_on(self.base(), what, hint)) }
     }
 
     pub(crate) fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
@@ -450,6 +493,7 @@ impl Store for HttpStore {
         delete_seg delete_run("run", "/runs", "");
         delete_seg disconnect_cloud("connection", "/cloud/connections", "");
         delete_json_seg terminate_instance("instance", "/cloud/instances", "") -> CloudInstance;
+        get_epoch_samples run_samples("run", "/runs") -> RunSamples;
     }
 
     fn is_mock(&self) -> bool {
@@ -467,24 +511,14 @@ impl Store for HttpStore {
     }
 
     fn list_images(&self, id: &str, q: &ImageQuery) -> Result<ImagePage, Error> {
-        let mut path = seg(
-            "dataset",
-            "/datasets",
-            id,
-            &format!("/images?offset={}&limit={}", q.offset, q.limit.min(1000)),
-        )?;
+        let mut path = paged_seg("dataset", "/datasets", id, "images", q.offset, q.limit)?;
         push_opt(&mut path, "split", q.split.map(folo_api::Split::as_str));
         push_opt(&mut path, "class", q.class);
         self.get(&path)
     }
 
     fn list_issues(&self, id: &str, q: &IssueQuery) -> Result<IssuePage, Error> {
-        let mut path = seg(
-            "dataset",
-            "/datasets",
-            id,
-            &format!("/issues?offset={}&limit={}", q.offset, q.limit.min(1000)),
-        )?;
+        let mut path = paged_seg("dataset", "/datasets", id, "issues", q.offset, q.limit)?;
         push_opt(&mut path, "kind", q.kind.as_deref().map(encode));
         push_opt(&mut path, "severity", q.severity.map(folo_api::IssueSeverity::as_str));
         self.get(&path)
@@ -633,15 +667,15 @@ impl Store for HttpStore {
     }
 
     fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run, Error> {
-        let body = match mv {
-            QueueMove::To(p) => QueueRequest { action: None, position: Some(p) },
-            QueueMove::Top => QueueRequest { action: Some(QueueAction::Top), position: None },
-            QueueMove::Up => QueueRequest { action: Some(QueueAction::Up), position: None },
-            QueueMove::Down => QueueRequest { action: Some(QueueAction::Down), position: None },
-            QueueMove::Bottom => QueueRequest { action: Some(QueueAction::Bottom), position: None },
-            QueueMove::Start => QueueRequest { action: Some(QueueAction::Start), position: None },
+        let (action, position) = match mv {
+            QueueMove::To(p) => (None, Some(p)),
+            QueueMove::Top => (Some(QueueAction::Top), None),
+            QueueMove::Up => (Some(QueueAction::Up), None),
+            QueueMove::Down => (Some(QueueAction::Down), None),
+            QueueMove::Bottom => (Some(QueueAction::Bottom), None),
+            QueueMove::Start => (Some(QueueAction::Start), None),
         };
-        self.post(&seg("run", "/runs", id, "/queue")?, &body)
+        self.post(&seg("run", "/runs", id, "/queue")?, &QueueRequest { action, position })
     }
 
     fn run_metrics(&self, id: &str, q: &MetricsQuery) -> Result<RunMetrics, Error> {
@@ -649,11 +683,6 @@ impl Store for HttpStore {
         push_opt(&mut path, "after_step", q.after_step);
         push_opt(&mut path, "after_epoch", q.after_epoch);
         self.get(&path)
-    }
-
-    fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<RunSamples, Error> {
-        let q = epoch.map_or(String::new(), |e| format!("?epoch={e}"));
-        self.get(&seg("run", "/runs", id, &format!("/samples{q}"))?)
     }
 
     fn run_logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs, Error> {
@@ -695,7 +724,7 @@ impl Store for HttpStore {
         if spec.needs_preset_feature() {
             self.need(F_INFERENCE_PRESETS)?;
         }
-        let mut extras: Vec<(&str, Value)> = Vec::new();
+        let mut extras: Vec<(&'static str, Value)> = Vec::new();
         if let Some(tile) = &input.options.tile {
             extras.push(("tile", to_json(tile)?));
         }
@@ -708,30 +737,7 @@ impl Store for HttpStore {
         if input.conf_inclusive {
             extras.push(("conf_inclusive", json!(true)));
         }
-        if let Some(p) = spec.preset {
-            extras.push(("preset", json!(p.as_str())));
-        }
-        if let Some(r) = spec.rect {
-            extras.push(("rect", json!(r)));
-        }
-        if let Some(f) = spec.fusion {
-            extras.push(("fusion", json!(f.as_str())));
-        }
-        if let Some(fi) = spec.fusion_iou {
-            extras.push(("fusion_iou", json!(fi)));
-        }
-        if let Some(sc) = spec.score {
-            extras.push(("score", json!(sc.as_str())));
-        }
-        if let Some(nk) = spec.nms_kind {
-            extras.push(("nms_kind", to_json(&nk)?));
-        }
-        if let Some(ia) = spec.iou_alpha {
-            extras.push(("iou_alpha", json!(ia)));
-        }
-        if let Some(re) = spec.refine_edges {
-            extras.push(("refine_edges", json!(re)));
-        }
+        push_spec_fields(&spec, false, |key, value| extras.push((key, value)))?;
         match input.source {
             PredictSource::Dataset { dataset_id, image_id } => {
                 let mut m = serde_json::Map::new();
@@ -809,47 +815,15 @@ impl Store for HttpStore {
         if spec.needs_val_preset_feature() {
             self.need(F_INFERENCE_PRESETS)?;
         }
-        let mut m = serde_json::Map::new();
-        m.insert("model_id".into(), json!(req.model_id));
-        m.insert("dataset_id".into(), json!(req.dataset_id));
-        m.insert("split".into(), to_json(&req.split)?);
+        let mut body = json!({
+            "model_id": req.model_id,
+            "dataset_id": req.dataset_id,
+            "split": to_json(&req.split)?,
+        });
         if let Some(imgsz) = req.imgsz {
-            m.insert("imgsz".into(), json!(imgsz));
+            body["imgsz"] = json!(imgsz);
         }
-        if let Some(p) = spec.preset {
-            m.insert("preset".into(), json!(p.as_str()));
-        }
-        if let Some(c) = spec.conf {
-            m.insert("conf".into(), json!(c));
-        }
-        if let Some(i) = spec.iou {
-            m.insert("iou".into(), json!(i));
-        }
-        if let Some(md) = spec.max_det {
-            m.insert("max_det".into(), json!(md));
-        }
-        if let Some(r) = spec.rect {
-            m.insert("rect".into(), json!(r));
-        }
-        if let Some(f) = spec.fusion {
-            m.insert("fusion".into(), json!(f.as_str()));
-        }
-        if let Some(fi) = spec.fusion_iou {
-            m.insert("fusion_iou".into(), json!(fi));
-        }
-        if let Some(sc) = spec.score {
-            m.insert("score".into(), json!(sc.as_str()));
-        }
-        if let Some(nk) = spec.nms_kind {
-            m.insert("nms_kind".into(), to_json(&nk)?);
-        }
-        if let Some(ia) = spec.iou_alpha {
-            m.insert("iou_alpha".into(), json!(ia));
-        }
-        if let Some(re) = spec.refine_edges {
-            m.insert("refine_edges".into(), json!(re));
-        }
-        let mut body = Value::Object(m);
+        push_spec_fields(&spec, true, |key, value| body[key] = value)?;
         if let Some(cfg) = diag {
             check_val_diag_config(&cfg)?;
             self.need(F_VAL_DIAG)?;
@@ -873,7 +847,7 @@ impl Store for HttpStore {
             thresholds: Option<ThresholdCalibration>,
         }
         let w: WireVal = self.post("/val", &body)?;
-        Ok(ValExtended { report: w.report, diagnostics: w.diagnostics, thresholds: w.thresholds })
+        Ok(map_fields!(w => ValExtended { report, diagnostics, thresholds }))
     }
 
     fn estimate_run_with_options(

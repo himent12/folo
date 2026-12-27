@@ -57,10 +57,9 @@ pub fn boxes_changed(image_id: &str, expect: &str, now: &str) -> Error {
 }
 
 fn check_image_id(id: &str) -> Result<(), Error> {
-    if id.is_empty() || id.len() > MAX_IMAGE_ID || id.contains(',') {
-        return Err(invalid_arguments(format!("`{}` is not an image id", crate::tools::short(id, 40))));
-    }
-    Ok(())
+    crate::tools::ensure_with(!id.is_empty() && id.len() <= MAX_IMAGE_ID && !id.contains(','), || {
+        format!("`{}` is not an image id", crate::tools::short(id, 40))
+    })
 }
 
 fn check_frame(f: [u32; 2], width: u32, height: u32) -> Result<(), Error> {
@@ -85,18 +84,12 @@ fn status_result(
     reviewed: Option<u64>,
     log: Option<&[folo_api::LogLine]>,
 ) -> LabelStatusResult {
-    LabelStatusResult {
-        id: job.id,
-        name: job.name,
-        status: job.status,
-        classes: job.classes,
-        counts: job.counts,
-        reviewed,
+    map_fields!(job => LabelStatusResult {
+        id, name, status, classes, counts, usage, dataset_id;
+        reviewed: reviewed,
         run: job.run.map(Into::into),
-        usage: job.usage,
-        dataset_id: job.dataset_id,
         log: log.map(|l| l.iter().map(compact::log_line).collect()),
-    }
+    })
 }
 
 fn validate_class(what: &str, c: u32, classes: u32) -> Result<(), Error> {
@@ -235,20 +228,18 @@ impl Labels {
 
     /// Changes image `image_id`'s boxes (`set_label_boxes`) on expected revision `edit.expect`.
     pub fn set_boxes(&self, id: &str, image_id: &str, edit: &BoxEdit) -> Result<LabelImageView, Error> {
-        if edit.boxes.is_some() == edit.edits() {
-            return Err(invalid_arguments(
-                "give `boxes` (all of them), or edits of the current ones (`relabel`, `remove`, `add`)",
-            ));
-        }
+        crate::tools::ensure(
+            edit.boxes.is_some() != edit.edits(),
+            "give `boxes` (all of them), or edits of the current ones (`relabel`, `remove`, `add`)",
+        )?;
         let expect = edit.expect.as_deref().ok_or_else(|| {
             invalid_arguments("give `expect`: the `revision` of the boxes the edit was made on, as view_label_image showed it")
         })?;
-        if edit.coordinates() && edit.size.is_none() {
-            return Err(invalid_arguments(
-                "give `size`: the [width, height] of the view the boxes were read on, as view_label_image returned \
-                 it (coordinates of another view would be saved at the wrong scale)",
-            ));
-        }
+        crate::tools::ensure(
+            !(edit.coordinates() && edit.size.is_none()),
+            "give `size`: the [width, height] of the view the boxes were read on, as view_label_image returned \
+             it (coordinates of another view would be saved at the wrong scale)",
+        )?;
         let classes = self.job(id)?.classes.len() as u32;
         let image = self.image_record(id, image_id)?;
         let now = label_box_revision(&image.boxes);
@@ -353,9 +344,9 @@ impl Labels {
         reviewed: bool,
         expect: &BTreeMap<String, String>,
     ) -> Result<ReviewLabelImagesResult, Error> {
-        if image_ids.is_empty() || image_ids.len() > MAX_REVIEW {
-            return Err(invalid_arguments(format!("name 1 to {MAX_REVIEW} images")));
-        }
+        crate::tools::ensure_with(!image_ids.is_empty() && image_ids.len() <= MAX_REVIEW, || {
+            format!("name 1 to {MAX_REVIEW} images")
+        })?;
         for i in image_ids {
             check_image_id(i)?;
         }
@@ -368,12 +359,9 @@ impl Labels {
         }
         let req = ReviewLabelImages { image_ids: image_ids.to_vec(), reviewed, expect: expect.clone() };
         if let Some(r) = self.review_batch(id, &req)? {
-            return Ok(ReviewLabelImagesResult {
-                updated: r.updated,
-                failed: r.failed,
-                failed_total: r.failed_total,
-                to_review: Some(r.to_review),
-            });
+            return Ok(map_fields!(r => ReviewLabelImagesResult {
+                updated, failed, failed_total; to_review: Some(r.to_review),
+            }));
         }
         self.job(id)?;
         let (mut updated, mut failed, mut failed_total, mut seen) = (0u64, Vec::new(), 0u64, HashSet::new());
@@ -457,13 +445,9 @@ impl Labels {
     /// Writes and registers the dataset of the job's labeled images (`export_label_dataset`).
     pub fn export(&self, id: &str, req: LabelDatasetRequest) -> Result<LabelDatasetResult, Error> {
         let d = self.dataset(id, req)?;
-        Ok(LabelDatasetResult {
-            dataset_id: d.id,
-            name: d.name,
-            path: d.path,
-            train: d.splits.train,
-            val: d.splits.val,
-        })
+        Ok(
+            map_fields!(d => LabelDatasetResult { name, path; dataset_id: d.id, train: d.splits.train, val: d.splits.val }),
+        )
     }
 
     /// The agents as summaries (`folo label agents`).

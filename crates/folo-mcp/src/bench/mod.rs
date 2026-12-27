@@ -21,7 +21,7 @@ use http::StatusCode;
 pub(crate) use ops::summary;
 pub use ops::{Contestant, MAX_PART_BOXES, read_predictions};
 
-use crate::errors::Error;
+use crate::errors::{Error, not_implemented_on};
 use crate::proxy::HttpStore;
 
 /// Where benchmark calls go. Cheap to clone.
@@ -120,10 +120,11 @@ impl Benchmarks {
         pub fn create_generated(&self, req: CreateGeneratedBench) -> Result<Bench, Error> {
             http(h) => {
                 if !h.has_feature(FEATURE_BENCH_GENERATED_SOURCE)? {
-                    return Err(Error::new(
-                        StatusCode::NOT_IMPLEMENTED, "not_implemented",
-                        format!("the folo serve at {} is too old for generated benchmark sources", h.base()),
-                    ).hint("update folo serve, or create a benchmark from a dataset or labeling job"));
+                    return Err(not_implemented_on(
+                        h.base(),
+                        "generated benchmark sources",
+                        "update folo serve, or create a benchmark from a dataset or labeling job",
+                    ));
                 }
                 let src = &req.source;
                 h.post("/bench/benchmarks", &serde_json::json!({

@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -12,107 +11,41 @@ use folo_server::store::{
     FEATURE_VAL_DIAGNOSTICS, ImageQuery, IssueQuery, LogsQuery, MetricsQuery, QueueMove, RunOptions,
     ValDiagConfig,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::*;
-
-struct Reply {
-    status: &'static str,
-    headers: Vec<String>,
-    body: Vec<u8>,
-}
-impl Reply {
-    fn json(status: &'static str, body: impl Into<String>) -> Self {
-        Self {
-            status,
-            headers: vec!["Content-Type: application/json".into()],
-            body: body.into().into_bytes(),
-        }
-    }
-    fn header(mut self, h: impl Into<String>) -> Self {
-        self.headers.push(h.into());
-        self
-    }
-}
-
-struct MockApi {
-    server: crate::test_support::TestHttp,
-    log: Arc<Mutex<Vec<String>>>,
-}
-
-impl MockApi {
-    fn start(h: impl Fn(&str, usize) -> (&'static str, String) + Send + 'static) -> Self {
-        Self::raw(move |req, _, idx| {
-            let (st, body) = h(req, idx);
-            Reply::json(st, body)
-        })
-    }
-    fn raw(h: impl Fn(&str, &str, usize) -> Reply + Send + 'static) -> Self {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let recorded = log.clone();
-        let mut idx = 0;
-        let server = crate::test_support::TestHttp::serve(None, move |s, req, _| {
-            let mut parts = req.line().split_whitespace();
-            let route = format!("{} {}", parts.next().unwrap(), parts.next().unwrap());
-            recorded.lock().unwrap().push(route.clone());
-            let reply = h(&route, &String::from_utf8_lossy(&req.body), idx);
-            idx += 1;
-            let mut head = format!("HTTP/1.1 {}\r\n", reply.status);
-            for hdr in &reply.headers {
-                head.push_str(&format!("{hdr}\r\n"));
-            }
-            head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", reply.body.len()));
-            let _ = (s.write_all(head.as_bytes()), s.write_all(&reply.body), s.flush());
-            true
-        });
-        Self { server, log }
-    }
-    fn requests(&self) -> Vec<String> {
-        self.log.lock().unwrap().clone()
-    }
-}
+use crate::test_support::{
+    MockApi, Reply, api_err, assert_all_not_impl, assert_err, assert_not_impl, dataset_json, health_json,
+    model_json, obj, proxy_mcp_with, run_json, system_json, test_rt,
+};
 
 fn old_proxy() -> HttpStore {
     HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![])
 }
-fn health_json(mock: bool, features: &[&str]) -> String {
-    json!({ "status": "ok", "version": "0.1.0", "mock": mock, "features": features }).to_string()
-}
-fn system_json(features: &[&str]) -> String {
-    json!({ "cpu": { "name": "test", "threads": 4, "util": 0.1 }, "memory": { "used_bytes": 512, "total_bytes": 1024 }, "gpus": [], "data_dir": null, "features": features, "capabilities": null, "gpu_pool": null }).to_string()
-}
-fn run_json(id: &str, status: &str, config: Value, extra: Option<(&str, Value)>) -> String {
-    let mut v = json!({
-        "id": id, "name": "r", "status": status, "config": config, "created": "2026-11-27T00:00:00Z",
-        "started": null, "finished": null, "epoch": 0, "epochs": 10, "step": 0, "steps_per_epoch": 0,
-        "eta_s": null, "best": null, "device": "cpu", "model_id": null, "error": null
-    });
-    if let Some((k, val)) = extra {
-        v[k] = val;
-    }
-    v.to_string()
-}
-fn model_json(id: &str, arch: &str, arch_name: Option<&str>, bytes: usize) -> Value {
-    let mut v = json!({
-        "id": id, "name": id, "arch": arch, "imgsz": 64, "classes": ["circle"], "params": 1000,
-        "flops_g": 1.0, "bytes": bytes, "created": "2026-11-27T00:00:00Z", "run_id": null, "metrics": null, "head": "o2m"
-    });
-    if let Some(name) = arch_name {
-        v["arch_name"] = json!(name);
-    }
-    v
-}
-fn obj(v: Value) -> Map<String, Value> {
-    v.as_object().unwrap().clone()
-}
-fn assert_err(e: Error, status: StatusCode, code: &str) {
-    assert_eq!((e.status, e.body.code.as_str()), (status, code));
-}
-fn assert_not_impl(e: Error) {
-    assert_err(e, StatusCode::NOT_IMPLEMENTED, "not_implemented");
-}
 fn onnx(o: OnnxSwitches) -> ExportSpec {
     ExportSpec { format: ExportFormat::Onnx, onnx: o }
+}
+fn val_req() -> ValRequest {
+    ValRequest {
+        model_id: "m1".into(),
+        dataset_id: "ds1".into(),
+        split: Split::Val,
+        imgsz: None,
+        conf: 0.001,
+        iou: 0.7,
+    }
+}
+fn pred_input() -> PredictInput {
+    PredictInput {
+        model_id: "m1".into(),
+        source: PredictSource::Dataset { dataset_id: "ds1".into(), image_id: "0".into() },
+        conf: 0.25,
+        iou: 0.7,
+        max_det: 300,
+        options: Default::default(),
+        per_class_conf: None,
+        conf_inclusive: false,
+    }
 }
 
 #[test]
@@ -122,7 +55,7 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || listener.incoming().for_each(drop));
     let e = HttpStore::new(&url, Some("s3cret")).list_datasets().unwrap_err();
-    assert_err(e.clone(), StatusCode::BAD_GATEWAY, "server_unreachable");
+    assert_err(&e, StatusCode::BAD_GATEWAY, "server_unreachable");
     assert!(e.body.hint.unwrap().contains("folo serve") && !e.body.message.contains("s3cret"));
 
     // Feature & mock probes share cache across `until` and export, reset on `clear_probe_cache`.
@@ -158,16 +91,13 @@ fn probe_caching_fallback_concurrency_and_unreachable_errors() {
     let ls = HttpStore::new(&legacy.server.url, None);
     assert!(ls.has_feature(FEATURE_VISION_BENCH).unwrap() && !ls.is_mock());
     assert_not_impl(
-        ls.export_model("m1", onnx(OnnxSwitches { decode: true, ..Default::default() })).unwrap_err(),
+        &ls.export_model("m1", onnx(OnnxSwitches { decode: true, ..Default::default() })).unwrap_err(),
     );
     assert_eq!(legacy.requests(), ["GET /api/health", "GET /api/system"]);
 
     // Transient health error is not cached.
     let flaky = MockApi::start(|req, idx| match (req, idx) {
-        ("GET /api/health", 0) => (
-            "503 Service Unavailable",
-            json!({ "error": { "code": "internal", "message": "starting" } }).to_string(),
-        ),
+        ("GET /api/health", 0) => api_err("503 Service Unavailable", "internal", "starting"),
         ("GET /api/health", _) => ("200 OK", health_json(true, &[FEATURE_VISION_BENCH])),
         other => panic!("unexpected: {other:?}"),
     });
@@ -233,40 +163,32 @@ fn capability_gating_folo2_arch_spot_resume_simd_and_multipart() {
     assert_eq!(body.windows(b.len()).filter(|w| *w == b).count(), 3);
 
     // Older-server gates: val diagnostics, split dynamic axes, folo2 arch, spot resume.
-    let older = old_proxy();
-    let vr = ValRequest {
-        model_id: "m1".into(),
-        dataset_id: "ds1".into(),
-        split: Split::Val,
-        imgsz: None,
-        conf: 0.001,
-        iou: 0.7,
-    };
-    assert_not_impl(older.val_with_diagnostics(vr.clone(), Some(ValDiagConfig::default())).unwrap_err());
-    assert_not_impl(
+    let (older, vr) = (old_proxy(), val_req());
+    let cfg: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
+    let v2 = RunOptions { arch: Some("folo2-n".into()), ..Default::default() };
+    let cloud_j = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1" } });
+    let cloud_cfg: TrainConfig = serde_json::from_value(cloud_j.clone()).unwrap();
+    let spot = RunOptions { max_preempt_retries: Some(5), ..Default::default() };
+    assert_all_not_impl([
+        older.val_with_diagnostics(vr.clone(), Some(ValDiagConfig::default())).unwrap_err(),
         older
             .val_with_spec(
                 vr.clone(),
                 None,
-                folo_server::store::InferenceSpec {
-                    preset: Some(folo_api::InferencePreset::Accurate),
-                    ..Default::default()
-                },
+                InferenceSpec { preset: Some(folo_api::InferencePreset::Accurate), ..Default::default() },
             )
             .unwrap_err(),
-    );
-    assert_not_impl(
-        older
-            .val_with_spec(
-                vr,
-                None,
-                folo_server::store::InferenceSpec { max_det: Some(50), ..Default::default() },
-            )
-            .unwrap_err(),
-    );
-    assert_not_impl(older.profile_model("m1", folo_api::InferenceProfileRequest::default()).unwrap_err());
+        older.val_with_spec(vr, None, InferenceSpec { max_det: Some(50), ..Default::default() }).unwrap_err(),
+        older.profile_model("m1", folo_api::InferenceProfileRequest::default()).unwrap_err(),
+        older.export_model_with_axes("m1", onnx(Default::default()), DynamicAxes::BATCH).unwrap_err(),
+        older.create_run_with_options(cfg.clone(), v2.clone()).unwrap_err(),
+        older.estimate_run_with_options(cfg.clone(), v2).unwrap_err(),
+        older.resume_run("run_1", &obj(json!({ "arch": "folo2-n" }))).unwrap_err(),
+        older.create_run_with_options(cloud_cfg, spot.clone()).unwrap_err(),
+        older.resume_run("run_1", &obj(json!({ "max_preempt_retries": 4 }))).unwrap_err(),
+    ]);
     assert_err(
-        older
+        &older
             .profile_model(
                 "m1",
                 folo_api::InferenceProfileRequest { budget_ms: Some(-1.0), ..Default::default() },
@@ -275,42 +197,27 @@ fn capability_gating_folo2_arch_spot_resume_simd_and_multipart() {
         StatusCode::BAD_REQUEST,
         "invalid_body",
     );
-    assert_not_impl(
-        older.export_model_with_axes("m1", onnx(Default::default()), DynamicAxes::BATCH).unwrap_err(),
+    assert_err(
+        &older.resume_run("run_1", &obj(json!({ "arch": "folo2-q" }))).unwrap_err(),
+        StatusCode::BAD_REQUEST,
+        "invalid_config",
+    );
+    assert_err(
+        &older.create_run_with_options(cfg.clone(), spot).unwrap_err(),
+        StatusCode::BAD_REQUEST,
+        "invalid_config",
     );
     assert_eq!(
         (FEATURE_VAL_DIAGNOSTICS, FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH),
         ("val_diagnostics", "export_dynamic_axes", "folo2_arch")
     );
 
-    let cfg: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
-    let v2 = RunOptions { arch: Some("folo2-n".into()), ..Default::default() };
-    assert_not_impl(older.create_run_with_options(cfg.clone(), v2.clone()).unwrap_err());
-    assert_not_impl(older.estimate_run_with_options(cfg.clone(), v2).unwrap_err());
-    assert_not_impl(older.resume_run("run_1", &obj(json!({ "arch": "folo2-n" }))).unwrap_err());
-    assert_err(
-        older.resume_run("run_1", &obj(json!({ "arch": "folo2-q" }))).unwrap_err(),
-        StatusCode::BAD_REQUEST,
-        "invalid_config",
-    );
-
-    let cloud_j = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1" } });
-    let cloud_cfg: TrainConfig = serde_json::from_value(cloud_j.clone()).unwrap();
-    let spot = RunOptions { max_preempt_retries: Some(5), ..Default::default() };
-    assert_not_impl(older.create_run_with_options(cloud_cfg, spot.clone()).unwrap_err());
-    assert_err(
-        older.create_run_with_options(cfg.clone(), spot).unwrap_err(),
-        StatusCode::BAD_REQUEST,
-        "invalid_config",
-    );
-    assert_not_impl(older.resume_run("run_1", &obj(json!({ "max_preempt_retries": 4 }))).unwrap_err());
-
     // v1 create_run_with_options passes through, and x-folo-arch / arch_name headers are parsed.
     let v1_srv = MockApi::raw(|req, _, _| {
         match req {
         "POST /api/runs" => Reply::json("201 Created", run_json("run_v1", "queued", json!({ "dataset_id": "ds_1", "arch": "folo-s" }), None)),
-        "GET /api/models/m_v2" => Reply::json("200 OK", model_json("m_v2", "folo-n", None, 1024).to_string()).header("x-folo-arch: folo2-n"),
-        "GET /api/models" => Reply::json("200 OK", json!({ "models": [model_json("m_v2", "folo-n", Some("folo2-n"), 1024), model_json("m_legacy", "folo-s", None, 1024)] }).to_string()),
+        "GET /api/models/m_v2" => Reply::ok(model_json("m_v2", "folo-n", None, 1024).to_string()).header("x-folo-arch: folo2-n"),
+        "GET /api/models" => Reply::ok(json!({ "models": [model_json("m_v2", "folo-n", Some("folo2-n"), 1024), model_json("m_legacy", "folo-s", None, 1024)] }).to_string()),
         other => panic!("unexpected: {other}"),
     }
     });
@@ -337,37 +244,33 @@ fn capability_gating_folo2_arch_spot_resume_simd_and_multipart() {
     st.resize(st.len().div_ceil(8) * 8, b' ');
     let mut wb = (st.len() as u64).to_le_bytes().to_vec();
     wb.extend_from_slice(&st);
-    let old_srv = MockApi::raw(move |req, _, _| {
-        match req {
-        "GET /api/health" => Reply::json("200 OK", health_json(false, &[])),
-        "GET /api/system" => Reply::json("200 OK", system_json(&[])),
-        "GET /api/datasets/ds_1" => Reply::json("200 OK", json!({ "id": "ds_1", "name": "t", "path": "/tmp/t", "format": "yolo", "classes": ["c"], "splits": { "train": 4, "val": 2, "test": 0 }, "total_images": 6, "total_boxes": 6, "size_bytes": 100, "created": "2026-11-27T00:00:00Z" }).to_string()),
-        "GET /api/models/m_old_v2" => Reply::json("200 OK", model_json("m_old_v2", "folo-n", None, wb.len()).to_string()),
-        "GET /api/models/m_old_v2/weights" => Reply { status: "206 Partial Content", headers: vec!["Content-Type: application/octet-stream".into(), format!("Content-Range: bytes 0-{}/{}", wb.len() - 1, wb.len()), "ETag: \"v2etag\"".into()], body: wb.clone() },
+    let old_srv = MockApi::raw(move |req, _, _| match req {
+        "GET /api/health" => Reply::ok(health_json(false, &[])),
+        "GET /api/system" => Reply::ok(system_json(&[])),
+        "GET /api/datasets/ds_1" => Reply::ok(dataset_json("ds_1")),
+        "GET /api/models/m_old_v2" => Reply::ok(model_json("m_old_v2", "folo-n", None, wb.len()).to_string()),
+        "GET /api/models/m_old_v2/weights" => Reply {
+            status: "206 Partial Content",
+            headers: vec![
+                "Content-Type: application/octet-stream".into(),
+                format!("Content-Range: bytes 0-{}/{}", wb.len() - 1, wb.len()),
+                "ETag: \"v2etag\"".into(),
+            ],
+            body: wb.clone(),
+        },
         other => panic!("unexpected: {other}"),
-    }
     });
     let old_p = Arc::new(HttpStore::new(&old_srv.server.url, None));
     assert_eq!(old_p.model_arch("m_old_v2").unwrap(), "folo2-n");
     let home = folo_test_support::TestDir::new("mcp-old-proxy-v2");
-    let mcp = crate::server::FoloMcp::new(
-        old_p.clone(),
-        Some(old_p),
-        crate::Options {
-            data_dir: home.to_path_buf(),
-            read_only: false,
-            confine: false,
-            device: "cpu".into(),
-            published_weights: None,
-        },
-    );
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mcp = proxy_mcp_with(old_p, home.path(), false);
     assert_not_impl(
-        rt.block_on(
-            mcp.inner.train(obj(json!({ "dataset_id": "ds_1", "weights": "m_old_v2", "epochs": 1 }))),
-        )
-        .err()
-        .unwrap(),
+        &test_rt()
+            .block_on(
+                mcp.inner.train(obj(json!({ "dataset_id": "ds_1", "weights": "m_old_v2", "epochs": 1 }))),
+            )
+            .err()
+            .unwrap(),
     );
     // Spot resume null-stripping, preemption status, and CPU SIMD parsing.
     let null_fields = obj(json!({ "max_preempt_retries": null }));
@@ -412,13 +315,15 @@ fn swarm_targets_require_an_explicit_server_capability() {
     let older = old_proxy();
     let body = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1", "max_hours": 12.0, "swarm_size": 2 } });
     let cfg: TrainConfig = serde_json::from_value(body.clone()).unwrap();
-    assert_not_impl(older.create_run(cfg.clone()).unwrap_err());
-    assert_not_impl(older.estimate_run(cfg.clone()).unwrap_err());
-    assert_not_impl(older.resume_run("run_1", &obj(body.clone())).unwrap_err());
+    assert_all_not_impl([
+        older.create_run(cfg.clone()).unwrap_err(),
+        older.estimate_run(cfg.clone()).unwrap_err(),
+        older.resume_run("run_1", &obj(body.clone())).unwrap_err(),
+    ]);
     let srv = MockApi::raw(move |req, bytes, _| {
         assert_eq!(req, "POST /api/runs");
         assert_eq!(serde_json::from_str::<Value>(bytes).unwrap()["compute"], body["compute"]);
-        Reply::json("200 OK", run_json("run_c1", "queued", body.clone(), None))
+        Reply::ok(run_json("run_c1", "queued", body.clone(), None))
     });
     let p = HttpStore::new(&srv.server.url, None).assume_features(vec![folo_api::FEATURE_COLAB_SWARM.into()]);
     assert_eq!(p.create_run(cfg).unwrap().config.compute.unwrap().swarm_size, 2);
@@ -427,7 +332,7 @@ fn swarm_targets_require_an_explicit_server_capability() {
 #[test]
 fn route_forwarding_query_encoding_and_segment_guards() {
     for bad in ["", ".", ".."] {
-        assert_err(check_segment("dataset", bad).unwrap_err(), StatusCode::NOT_FOUND, "dataset_not_found");
+        assert_err(&check_segment("dataset", bad).unwrap_err(), StatusCode::NOT_FOUND, "dataset_not_found");
     }
     let srv = MockApi::start(|req, _| match req {
         "GET /api/datasets/ds%201/images?offset=2&limit=1000&split=val&class=3" => {
@@ -476,6 +381,38 @@ fn route_forwarding_query_encoding_and_segment_guards() {
 }
 
 #[test]
+fn upload_keeps_float_spelling_and_field_order() {
+    let (tx, rx) = mpsc::channel();
+    let api = MockApi::raw(move |_, body, _| {
+        tx.send(body.to_string()).unwrap();
+        Reply::json("400 Bad Request", r#"{"error":{"code":"invalid_body","message":"probe"}}"#)
+    });
+    let proxy = HttpStore::new(&api.server.url, None)
+        .assume_features(vec![folo_api::FEATURE_INFERENCE_PRESETS.into()]);
+    let input = PredictInput { source: PredictSource::Upload(b"rgb".to_vec()), ..pred_input() };
+    let spec = InferenceSpec {
+        conf: Some(0.1),
+        iou: Some(0.7),
+        max_det: Some(10),
+        rect: Some(true),
+        ..Default::default()
+    };
+    let err = proxy.predict_with_spec(input, spec).unwrap_err();
+    assert_eq!(err.body.code, "invalid_body");
+    let body = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut rest = body.as_str();
+    for (name, value) in
+        [("model_id", "m1"), ("conf", "0.1"), ("iou", "0.7"), ("max_det", "10"), ("rect", "true")]
+    {
+        let field = format!("name=\"{name}\"\r\n\r\n{value}\r\n");
+        rest = rest
+            .split_once(&field)
+            .unwrap_or_else(|| panic!("missing or misordered field {name} in {body}"))
+            .1;
+    }
+}
+
+#[test]
 fn legacy_predict_and_val_forward_without_capability_probe() {
     let pred_resp = json!({
         "model_id": "m1",
@@ -509,32 +446,14 @@ fn legacy_predict_and_val_forward_without_capability_probe() {
         }
         other => panic!("legacy proxy call unexpectedly hit {other}"),
     });
-    let s = HttpStore::new(&srv.server.url, None);
-    let mk_input = || PredictInput {
-        model_id: "m1".into(),
-        source: PredictSource::Dataset { dataset_id: "ds1".into(), image_id: "0".into() },
-        conf: 0.25,
-        iou: 0.7,
-        max_det: 300,
-        options: Default::default(),
-        per_class_conf: None,
-        conf_inclusive: false,
-    };
-    let vr = ValRequest {
-        model_id: "m1".into(),
-        dataset_id: "ds1".into(),
-        split: Split::Val,
-        imgsz: None,
-        conf: 0.001,
-        iou: 0.7,
-    };
+    let (s, vr) = (HttpStore::new(&srv.server.url, None), val_req());
 
     // Omitted preset + omitted iou: sparse body (no `iou` key) and NO `/api/health` or `/api/system` probe.
-    s.predict_with_spec(mk_input(), InferenceSpec::default()).unwrap();
+    s.predict_with_spec(pred_input(), InferenceSpec::default()).unwrap();
     // Explicit legacy `iou`: preserves `iou` and still performs NO capability probe.
-    s.predict_with_spec(mk_input(), InferenceSpec { iou: Some(1.0), ..Default::default() }).unwrap();
+    s.predict_with_spec(pred_input(), InferenceSpec { iou: Some(1.0), ..Default::default() }).unwrap();
     // Default `predict_with_postproc` delegates cleanly without probing.
-    s.predict_with_postproc(mk_input(), Default::default()).unwrap();
+    s.predict_with_postproc(pred_input(), Default::default()).unwrap();
     // Omitted preset + omitted iou on `/api/val`, and explicit `iou` on `/api/val`: no capability probe.
     s.val_with_spec(vr.clone(), None, InferenceSpec::default()).unwrap();
     s.val_with_spec(vr, None, InferenceSpec { iou: Some(0.7), ..Default::default() }).unwrap();
@@ -551,11 +470,10 @@ fn legacy_predict_and_val_forward_without_capability_probe() {
     assert_eq!(bodies[4].1["iou"], json!(0.7f32));
 
     // Non-default `predict_with_postproc` still gates on `FEATURE_INFERENCE_PRESETS`.
-    let older = old_proxy();
     assert_not_impl(
-        older
+        &old_proxy()
             .predict_with_postproc(
-                mk_input(),
+                pred_input(),
                 PredictPostproc { fusion: folo_server::store::BoxFusion::Sebf, ..Default::default() },
             )
             .unwrap_err(),
@@ -578,15 +496,7 @@ fn folo2_cloud_train_list_models_v2_metadata_and_estimate_resource() {
             "200 OK",
             health_json(false, &[FEATURE_FOLO2_ARCH, folo_api::FEATURE_CLOUD, folo_api::FEATURE_COLAB_SWARM]),
         ),
-        "GET /api/datasets/ds_1" => Reply::json(
-            "200 OK",
-            json!({
-                "id": "ds_1", "name": "t", "path": "/tmp/t", "format": "yolo", "classes": ["c"],
-                "splits": { "train": 4, "val": 2, "test": 0 }, "total_images": 6, "total_boxes": 6,
-                "size_bytes": 100, "created": "2026-11-27T00:00:00Z"
-            })
-            .to_string(),
-        ),
+        "GET /api/datasets/ds_1" => Reply::json("200 OK", dataset_json("ds_1")),
         "GET /api/models" => Reply::json("200 OK", json!({ "models": [m_v2_list] }).to_string()),
         "GET /api/models/folo-s" => Reply::json("200 OK", m_v2.to_string()).header("x-folo-arch: folo2-s"),
         "POST /api/runs" => {
@@ -626,20 +536,9 @@ fn folo2_cloud_train_list_models_v2_metadata_and_estimate_resource() {
         other => panic!("unexpected: {other}"),
     });
 
-    let p = Arc::new(HttpStore::new(&srv.server.url, None));
     let home = folo_test_support::TestDir::new("mcp-folo2-cloud");
-    let mcp = crate::server::FoloMcp::new(
-        p.clone(),
-        Some(p),
-        crate::Options {
-            data_dir: home.to_path_buf(),
-            read_only: false,
-            confine: false,
-            device: "cpu".into(),
-            published_weights: None,
-        },
-    );
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mcp = proxy_mcp_with(Arc::new(HttpStore::new(&srv.server.url, None)), home.path(), false);
+    let rt = test_rt();
 
     // 1. list_models surfaces full v2 structural metadata over proxy.
     let listed = rt.block_on(mcp.inner.list_models(crate::types::PageArgs::default())).unwrap();
@@ -672,5 +571,5 @@ fn folo2_cloud_train_list_models_v2_metadata_and_estimate_resource() {
     let store_ref = HttpStore::new(&srv.server.url, None);
     store_ref.estimate_run_with_options(cfg.clone(), opts.clone()).unwrap();
     assert_eq!(seen_est.lock().unwrap()[0]["arch"], json!("folo2-s"));
-    assert_not_impl(old_proxy().estimate_run_with_options(cfg, opts).unwrap_err());
+    assert_not_impl(&old_proxy().estimate_run_with_options(cfg, opts).unwrap_err());
 }

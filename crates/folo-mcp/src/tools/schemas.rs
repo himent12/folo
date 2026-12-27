@@ -137,11 +137,18 @@ fn close_objects(s: &mut JsonObject) {
     }
 }
 
+fn obj_at<'a>(mut cur: &'a mut JsonObject, path: &[&str]) -> Option<&'a mut JsonObject> {
+    for &k in path {
+        cur = cur.get_mut(k)?.as_object_mut()?;
+    }
+    Some(cur)
+}
+
 /// `train`'s input: TrainConfig plus `resume_run_id`, where `dataset_id` is required unless `resume_run_id` is
 /// given (a resume may leave every other field out). `name` says the server's limit (`maxLength`).
 pub(super) fn train_input() -> JsonObject {
     let mut s = input::<TrainArgs>();
-    if let Some(Value::Object(arch_def)) = s.get_mut("$defs").and_then(|d| d.get_mut("Arch")) {
+    if let Some(arch_def) = obj_at(&mut s, &["$defs", "Arch"]) {
         arch_def.remove("oneOf");
         arch_def.insert("type".into(), json!("string"));
         arch_def.insert(
@@ -152,10 +159,10 @@ pub(super) fn train_input() -> JsonObject {
             ]),
         );
     }
-    if let Some(Value::Object(name)) = s.get_mut("properties").and_then(|p| p.get_mut("name")) {
+    if let Some(name) = obj_at(&mut s, &["properties", "name"]) {
         name.insert("maxLength".into(), json!(folo_server::store::MAX_RUN_NAME_CHARS));
     }
-    if let Some(Value::Object(batch)) = s.get_mut("properties").and_then(|p| p.get_mut("batch")) {
+    if let Some(batch) = obj_at(&mut s, &["properties", "batch"]) {
         let desc = batch.get("description").cloned();
         batch.clear();
         if let Some(d) = desc {
@@ -186,13 +193,7 @@ pub(super) fn train_input() -> JsonObject {
 /// `generated`), forbids `split` outside `dataset_id`, and bounds `generated.classes` to 1..=8 unique strings.
 pub(super) fn create_benchmark_input() -> JsonObject {
     let mut s = terse_input::<CreateBenchmarkArgs>();
-    if let Some(classes) = s
-        .get_mut("$defs")
-        .and_then(|d| d.get_mut("GeneratedBenchSourceArgs"))
-        .and_then(|g| g.get_mut("properties"))
-        .and_then(|p| p.get_mut("classes"))
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(classes) = obj_at(&mut s, &["$defs", "GeneratedBenchSourceArgs", "properties", "classes"]) {
         classes.insert("minItems".into(), json!(1));
         classes.insert("maxItems".into(), json!(8));
         classes.insert("uniqueItems".into(), json!(true));
@@ -239,9 +240,7 @@ pub(super) fn world_synth_input() -> JsonObject {
 pub(super) fn world_train_input() -> JsonObject {
     let mut s = terse_input::<WorldTrainArgs>();
     // Compute is shared with detector runs. World training only supports one worker.
-    if let Some(Value::Object(fields)) =
-        s.get_mut("$defs").and_then(|defs| defs.pointer_mut("/Compute/properties"))
-    {
+    if let Some(fields) = obj_at(&mut s, &["$defs", "Compute", "properties"]) {
         fields.remove("swarm_size");
     }
     s.insert(
@@ -259,9 +258,7 @@ pub(super) fn world_train_input() -> JsonObject {
 /// rejects branch-incompatible fields.
 pub(super) fn world_session_open_input() -> JsonObject {
     let mut s = terse_input::<WorldSessionOpenArgs>();
-    if let Some(ckpt) =
-        s.get_mut("properties").and_then(|p| p.get_mut("checkpoint")).and_then(Value::as_object_mut)
-    {
+    if let Some(ckpt) = obj_at(&mut s, &["properties", "checkpoint"]) {
         ckpt.insert("enum".into(), json!(["best", "last"]));
     }
     let branch = |req: &[&str], forbid: &[&str]| {

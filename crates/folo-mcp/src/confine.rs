@@ -11,8 +11,8 @@ use folo_server::Store;
 use folo_server::store::{ImageQuery, IssueQuery};
 use http::StatusCode;
 
-use crate::errors::Error;
-use crate::paths::{CONFINE_HINT, PathPolicy};
+use crate::errors::{Error, forbidden_outside as forbidden};
+use crate::paths::PathPolicy;
 use crate::proxy::HttpStore;
 
 /// Parses legacy/non-canonical IPv4 literals accepted by POSIX `inet_aton` / OS resolvers (`127.1`, `0`,
@@ -103,10 +103,6 @@ fn is_not_found<T>(r: std::io::Result<T>) -> bool {
     matches!(r, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn forbidden(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::FORBIDDEN, "path_outside_data_dir", msg).hint(CONFINE_HINT)
-}
-
 fn prefix_outside(mut e: Error, prefix: &str) -> Error {
     if e.body.code == "path_outside_data_dir" {
         e.body.message = format!("{prefix}: {}", e.body.message);
@@ -114,7 +110,8 @@ fn prefix_outside(mut e: Error, prefix: &str) -> Error {
     e
 }
 
-fn resolve_under(base: &Path, file: &str) -> PathBuf {
+/// Resolve relative paths against the dataset root and retain absolute paths.
+pub(crate) fn resolve_under(base: &Path, file: &str) -> PathBuf {
     let f = Path::new(file);
     if f.is_absolute() { f.to_path_buf() } else { base.join(f) }
 }
@@ -307,11 +304,7 @@ impl Confinement {
     ) -> Result<(PathBuf, Vec<PathBuf>, u64), Error> {
         let wrap = |e: Error| if id.is_empty() { e } else { in_dataset(e, id) };
         self.check_discovery_candidates(root, &wrap)?;
-        let fmt = match format {
-            DatasetFormat::Auto => folo_data::Format::Auto,
-            DatasetFormat::Yolo => folo_data::Format::Yolo,
-            DatasetFormat::Coco => folo_data::Format::Coco,
-        };
+        let fmt = crate::tools::to_data_format(format);
         let ds =
             match folo_data::open_with(root, &folo_data::OpenOptions { format: fmt, verify_images: false }) {
                 Ok(ds) => ds,

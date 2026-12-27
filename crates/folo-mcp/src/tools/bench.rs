@@ -5,14 +5,15 @@
 
 use std::time::{Duration, Instant};
 
-use super::curate::not_supported;
+use super::arguments::{check_range, ensure};
+use super::dispatch::run_blocking;
 use super::results::{
     MAX_RESULT_BYTES, MAX_SUMMARY_CHARS, Output, enum_word, json_len, out, page_of_window, page_window,
     short, trim_to_budget,
 };
 use crate::bench::hints::{self, Front};
 use crate::bench::{Benchmarks, Contestant};
-use crate::errors::{Error, invalid_arguments};
+use crate::errors::{Error, invalid_arguments, not_supported};
 use crate::server::Inner;
 use crate::types::*;
 use folo_api::{BenchEntryStatus, BenchSource, CreateBench};
@@ -67,8 +68,7 @@ impl Inner {
         F: FnOnce(&Benchmarks) -> Result<T, Error> + Send + 'static,
     {
         let b = self.benchmarks.clone();
-        let r = tokio::task::spawn_blocking(move || f(&b)).await.map_err(super::join)?;
-        r.map_err(|e| hints::decorate(e, Front::Mcp))
+        run_blocking(move || f(&b)).await.map_err(|e| hints::decorate(e, Front::Mcp))
     }
 
     pub(super) async fn bench_catalog(&self, _: NoArgs) -> Result<Output, Error> {
@@ -123,15 +123,11 @@ impl Inner {
         let source = match (a.dataset_id, a.label_job_id, a.generated) {
             (Some(dataset_id), None, None) => Ok(BenchSource::Dataset { dataset_id, split: a.split }),
             (None, Some(job_id), None) => {
-                if a.split.is_some() {
-                    return Err(invalid_arguments("split is for a dataset, not for label_job_id"));
-                }
+                ensure(a.split.is_none(), "split is for a dataset, not for label_job_id")?;
                 Ok(BenchSource::LabelJob { job_id })
             }
             (None, None, Some(generated)) => {
-                if a.split.is_some() {
-                    return Err(invalid_arguments("split is for a dataset, not for generated"));
-                }
+                ensure(a.split.is_none(), "split is for a dataset, not for generated")?;
                 Err(generated)
             }
             _ => {
@@ -142,14 +138,9 @@ impl Inner {
         };
         let r = match source {
             Ok(source) => {
-                let req = CreateBench {
-                    name: a.name,
-                    description: a.description,
-                    source,
-                    max_images: a.max_images,
-                    seed: a.seed,
-                    plan: a.plan.map(Into::into),
-                };
+                let req = crate::map_fields!(a => CreateBench {
+                    name, description, max_images, seed; source, plan: a.plan.map(Into::into),
+                });
                 self.benchmarks(move |b| b.create(req)).await?
             }
             Err(generated) => {
@@ -201,19 +192,14 @@ impl Inner {
     pub(super) async fn start_bench_entry(&self, a: StartBenchEntryArgs) -> Result<Output, Error> {
         let who = match (a.model_id, a.predictions_file) {
             (Some(model_id), None) => {
-                if a.scored.is_some() {
-                    return Err(invalid_arguments(
-                        "scored is for predictions_file: a model gives confidences",
-                    ));
-                }
+                ensure(a.scored.is_none(), "scored is for predictions_file: a model gives confidences")?;
                 Contestant::Model { model_id, max_images: a.max_images, conditions: a.conditions }
             }
             (None, Some(file)) => {
-                if a.max_images.is_some() || a.conditions.is_some() {
-                    return Err(invalid_arguments(
-                        "max_images and conditions are for model_id: predictions say what they ran",
-                    ));
-                }
+                ensure(
+                    a.max_images.is_none() && a.conditions.is_none(),
+                    "max_images and conditions are for model_id: predictions say what they ran",
+                )?;
                 Contestant::Predictions { path: self.resolve(file).await?, scored: a.scored.unwrap_or(true) }
             }
             _ => return Err(invalid_arguments("give one contestant: model_id or predictions_file")),
@@ -225,9 +211,7 @@ impl Inner {
     }
 
     pub(super) async fn bench_entry(&self, a: BenchEntryArgs) -> Result<Output, Error> {
-        if a.wait > MAX_WAIT_SECONDS {
-            return Err(invalid_arguments(format!("wait must be in 0..={MAX_WAIT_SECONDS}, got {}", a.wait)));
-        }
+        check_range("wait", a.wait, 0, MAX_WAIT_SECONDS)?;
         let poll = if self.proxy.is_some() { POLL_SERVER } else { POLL_HERE };
         let wait = Duration::from_secs(a.wait.into());
         let (id, entry) = (a.benchmark_id, a.entry_id);
