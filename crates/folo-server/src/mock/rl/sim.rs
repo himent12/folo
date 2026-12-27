@@ -27,53 +27,28 @@ use super::{MockPolicyEntry, MockRlRunEntry};
 const MOCK_STEP_DELAY: Duration = Duration::from_millis(12);
 
 pub(super) fn mock_agents() -> Vec<LabelAgent> {
+    let agent =
+        |id: LabelAgentId, version: &str, models: [(&str, &str); 2], default_effort, fast| LabelAgent {
+            id,
+            name: id.display_name().into(),
+            available: true,
+            version: Some(version.into()),
+            default_model: Some(models[0].0.into()),
+            models: models
+                .into_iter()
+                .map(|(id, label)| LabelModel { id: id.into(), label: label.into(), fast })
+                .collect(),
+            default_effort,
+            fast,
+            hint: None,
+        };
+    let claude = [("sonnet", "Claude Sonnet"), ("opus", "Claude Opus")];
+    let codex = [("gpt-5.3-codex", "GPT-5.3 Codex"), ("gpt-5.1-codex-mini", "GPT-5.1 Codex Mini")];
+    let antigravity = [("gemini-3-pro", "Gemini 3 Pro"), ("gemini-3-flash", "Gemini 3 Flash")];
     vec![
-        LabelAgent {
-            id: LabelAgentId::Claude,
-            name: "Claude Code".into(),
-            available: true,
-            version: Some("2.1.300 (mock)".into()),
-            models: vec![
-                LabelModel { id: "sonnet".into(), label: "Claude Sonnet".into(), fast: false },
-                LabelModel { id: "opus".into(), label: "Claude Opus".into(), fast: false },
-            ],
-            default_model: Some("sonnet".into()),
-            default_effort: LabelEffort::Medium,
-            fast: false,
-            hint: None,
-        },
-        LabelAgent {
-            id: LabelAgentId::Codex,
-            name: "Codex".into(),
-            available: true,
-            version: Some("0.55.0 (mock)".into()),
-            models: vec![
-                LabelModel { id: "gpt-5.3-codex".into(), label: "GPT-5.3 Codex".into(), fast: true },
-                LabelModel {
-                    id: "gpt-5.1-codex-mini".into(),
-                    label: "GPT-5.1 Codex Mini".into(),
-                    fast: true,
-                },
-            ],
-            default_model: Some("gpt-5.3-codex".into()),
-            default_effort: LabelEffort::High,
-            fast: true,
-            hint: None,
-        },
-        LabelAgent {
-            id: LabelAgentId::Antigravity,
-            name: "Antigravity".into(),
-            available: true,
-            version: Some("2.0.0 (mock)".into()),
-            models: vec![
-                LabelModel { id: "gemini-3-pro".into(), label: "Gemini 3 Pro".into(), fast: false },
-                LabelModel { id: "gemini-3-flash".into(), label: "Gemini 3 Flash".into(), fast: false },
-            ],
-            default_model: Some("gemini-3-pro".into()),
-            default_effort: LabelEffort::Medium,
-            fast: false,
-            hint: None,
-        },
+        agent(LabelAgentId::Claude, "2.1.300 (mock)", claude, LabelEffort::Medium, false),
+        agent(LabelAgentId::Codex, "0.55.0 (mock)", codex, LabelEffort::High, true),
+        agent(LabelAgentId::Antigravity, "2.0.0 (mock)", antigravity, LabelEffort::Medium, false),
     ]
 }
 

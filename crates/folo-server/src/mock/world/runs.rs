@@ -100,12 +100,12 @@ pub(super) fn model_entry_from_run(
     }
 }
 
-pub(super) fn mock_eval_report(c: MockEvalCurve) -> WorldEvalReport {
-    let rollout: Vec<WorldHorizonMetric> = (1..=c.horizon)
+fn mock_rollout(psnr_1: f32, ssim_1: f32, horizon: usize) -> Vec<WorldHorizonMetric> {
+    (1..=horizon)
         .map(|h| {
             let decay = (h - 1) as f32;
-            let psnr = (c.psnr_1 - 0.9 * decay).max(12.0);
-            let ssim = (c.ssim_1 - 0.03 * decay).max(0.4);
+            let psnr = (psnr_1 - 0.9 * decay).max(12.0);
+            let ssim = (ssim_1 - 0.03 * decay).max(0.4);
             WorldHorizonMetric {
                 horizon: h as u32,
                 psnr: Some(psnr),
@@ -114,7 +114,11 @@ pub(super) fn mock_eval_report(c: MockEvalCurve) -> WorldEvalReport {
                 delta_l1: 0.04 + 0.01 * decay,
             }
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn mock_eval_report(c: MockEvalCurve) -> WorldEvalReport {
+    let rollout = mock_rollout(c.psnr_1, c.ssim_1, c.horizon);
     WorldEvalReport {
         psnr_1step: Some(c.psnr_1),
         ssim_1step: c.ssim_1,
@@ -184,17 +188,7 @@ pub(super) fn seeded_completed_run(
             epochs: 5,
         });
         let psnr_1 = 22.0 + ep as f32 * 1.3;
-        let rollout = mock_eval_report(MockEvalCurve {
-            psnr_1,
-            ssim_1: 0.88,
-            delta_psnr: 3.0,
-            acs_acc: 0.9,
-            acs_div: 0.07,
-            has_reward: true,
-            has_done: true,
-            horizon: 4,
-        })
-        .rollout;
+        let rollout = mock_rollout(psnr_1, 0.88, 4);
         epochs.push(WorldEpoch {
             epoch: ep,
             train_loss: loss,
@@ -314,17 +308,7 @@ pub(super) fn simulate_mock_run(
             break;
         }
         let psnr_1 = 22.0 + (ep as f32).min(20.0) * 0.4;
-        let rollout = mock_eval_report(MockEvalCurve {
-            psnr_1,
-            ssim_1: 0.88,
-            delta_psnr: 2.5,
-            acs_acc: 0.88,
-            acs_div: 0.07,
-            has_reward: false,
-            has_done: false,
-            horizon: 4,
-        })
-        .rollout;
+        let rollout = mock_rollout(psnr_1, 0.88, 4);
         let epoch_ev = WorldEpoch {
             epoch: ep,
             train_loss: WorldLoss { flow: 0.3 / ep as f32, reward: 0.0, done: 0.0, total: 0.3 / ep as f32 },
