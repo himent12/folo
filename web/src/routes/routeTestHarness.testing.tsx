@@ -243,6 +243,20 @@ export function useRouteDom(opts: MockOptions, configure: (api: MockApi) => void
   };
 }
 
+// happy-dom otherwise asks localhost:3000 for optional browser inference assets.
+// Treat these two HEAD requests as unavailable for now. Tests of the probe itself
+// provide their own fetch and should still observe every request.
+function stubWasmAssetChecks() {
+  if (vi.isMockFunction(globalThis.fetch)) return;
+  const fetch = globalThis.fetch.bind(globalThis);
+  const prefix = `${import.meta.env.BASE_URL}folo-wasm/folo_wasm`;
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    if (init?.method === 'HEAD' && (input === `${prefix}.js` || input === `${prefix}_bg.wasm`))
+      return Promise.resolve(new Response(null, { status: 503 }));
+    return fetch(input, init);
+  });
+}
+
 export function openRoute(
   path: string, code: () => JSX.Element,
   opts: { api?: Scenario | Api; mode?: 'mock' | 'live'; features?: readonly string[] | null; bumpEpoch?: boolean; syncHistory?: boolean; flush?: boolean; replace?: boolean } = {},
@@ -255,6 +269,7 @@ export function openRoute(
   const hash = path.startsWith('#') ? path : `#${path}`;
   if (opts.syncHistory !== false) history.replaceState(history.state, '', hash);
   router.route = parse(hash);
+  if (router.route.name === 'playground' || router.route.name === 'label-video') stubWasmAssetChecks();
   return { ...mountView(code, { flush: opts.flush }), api };
 }
 
