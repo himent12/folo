@@ -96,59 +96,8 @@ pub(super) fn apply_cfg_dropout(
     if !dropped.iter().any(|&d| d) {
         return Ok(action_dev);
     }
-    match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            if !matches!(action_dev.dtype(), DType::U32 | DType::I64) {
-                return Err(OmniError::Invalid(format!(
-                    "discrete action must be U32 or I64, got {}",
-                    action_dev.dtype()
-                )));
-            }
-            let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
-            let to_dev =
-                |t: Tensor| -> Result<Tensor> { Ok(if device.is_cpu() { t } else { t.to_device(device)? }) };
-            let drop_idx = match action_dev.dims() {
-                [b] if *b == batch => to_dev(Tensor::from_vec(drop_u32, [1, batch])?)?,
-                [b, l] if *b == batch && (*l == context_len || *l == 1) => {
-                    to_dev(Tensor::from_vec(drop_u32, [1, batch, 1])?)?.broadcast_to([1, batch, *l])?
-                }
-                dims => {
-                    return Err(OmniError::Invalid(format!(
-                        "discrete action shape {dims:?} incompatible with batch={batch}, context_len={context_len}"
-                    )));
-                }
-            };
-            let null_act =
-                Tensor::full_with(action_dev.dims(), num_actions as f64, action_dev.dtype(), device)?;
-            Ok(Tensor::stack(&[action_dev, null_act], 0)?.gather(0, &drop_idx)?.squeeze(0)?)
-        }
-        WorldActionConfig::Continuous { dim } => {
-            let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
-            let dt = action_dev.dtype();
-            match *action_dev.dims() {
-                [b, d] if b == batch && (d == dim || d == dim + 1) => {
-                    let mask = match_dtype(&to_device_f32(&keep, [batch, 1], device)?, dt)?;
-                    let masked = action_dev.mul(&mask)?;
-                    Ok(if d == dim { Tensor::cat(&[masked, mask], 1)? } else { masked })
-                }
-                [b, l, d] if b == batch && l == context_len && (d == dim || d == dim + 1) => {
-                    let base = to_device_f32(&keep, [batch, 1, 1], device)?;
-                    let mask = if d == dim {
-                        match_dtype(&base.broadcast_to([batch, l, 1])?.contiguous()?, dt)?
-                    } else {
-                        match_dtype(&base, dt)?
-                    };
-                    let masked = action_dev.mul(&mask)?;
-                    Ok(if d == dim { Tensor::cat(&[masked, mask], 2)? } else { masked })
-                }
-                ref dims => Err(OmniError::Invalid(format!(
-                    "continuous action shape {dims:?} != [{batch}, {dim}|{}] or [{batch}, {context_len}, {dim}|{}]",
-                    dim + 1,
-                    dim + 1
-                ))),
-            }
-        }
-    }
+    folo_world::flow::mask_cfg_actions(&action_dev, cfg, context_len, &dropped, device)
+        .map_err(objective_error)
 }
 
 /// Apply suffix-only action dropout to discrete or continuous action tensors: drops ONLY the
@@ -394,25 +343,17 @@ pub(super) fn build_binary_one_hot_weighted(
     pos_weight: f32,
     device: Device,
 ) -> Result<Tensor> {
-    if !matches!(done_target.dtype(), DType::U8 | DType::U32 | DType::I64) {
-        return Err(OmniError::Invalid(format!(
-            "done_target must be U8/U32/I64, got {}",
-            done_target.dtype()
-        )));
+    folo_world::flow::build_binary_one_hot_weighted(done_target, batch, pos_weight, device)
+        .map_err(objective_error)
+}
+
+// Keep the objective's existing error variants and messages at the shared boundary.
+fn objective_error(e: folo_world::WorldError) -> OmniError {
+    match e {
+        folo_world::WorldError::Invalid(msg) => OmniError::Invalid(msg),
+        folo_world::WorldError::Core(err) => OmniError::Core(err),
+        other => OmniError::World(other),
     }
-    if done_target.numel() != batch {
-        return Err(OmniError::Invalid(format!(
-            "done_target length {} does not match batch size {batch}",
-            done_target.numel()
-        )));
-    }
-    let on_dev =
-        if done_target.device() == device { done_target.clone() } else { done_target.to_device(device)? };
-    let flat = on_dev.contiguous()?.reshape([batch, 1])?.to_dtype(DType::F32)?;
-    let is_done = flat.ne(&Tensor::zeros_with([1, 1], DType::F32, device)?)?;
-    let col0 = is_done.rsub_scalar(1.0)?;
-    let col1 = if pos_weight == 1.0 { is_done } else { is_done.mul_scalar(pos_weight)? };
-    Ok(Tensor::cat(&[col0, col1], 1)?)
 }
 
 pub(super) fn slice_head_output_v2(
