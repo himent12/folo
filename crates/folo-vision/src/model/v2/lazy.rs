@@ -1,7 +1,7 @@
 //! CPU candidate-first prediction for [`FoloV2Model`] (docs/MODEL.md §9.5): the `LazyAlignHead` class branches
 //! (`ClsBranchV2` or `O2oClsLevel` with `PeakSuppress`) run densely, surviving candidates are extracted straight
 //! from each level's class map, and the fused `BoxBranchV2` (`2 × WS-QARepConv3x3` + `1×1 out`) runs only at
-//! surviving candidate sites via [`Tensor::conv2d_act_at_tiles`] / [`Tensor::conv2d_act_at`].
+//! surviving candidate sites, sharing the ordinary 1×1 projection and DFL decode with V1.
 
 mod box_delta;
 
@@ -138,13 +138,11 @@ impl FoloV2Model {
                     wants,
                     want_strides,
                     Some((bx.conv1.in_channels, bx.conv1.out_channels)),
+                    &bx.out,
                     || bx.forward_box_only(x),
                     |sites, field| {
                         let h0 = rep_conv_at(&bx.conv0, x, field)?;
-                        let h1 = rep_conv_at(&bx.conv1, &h0, sites)?;
-                        drop(h0);
-                        let p = bx.out.config().params();
-                        Ok(h1.conv2d_act_at(&bx.out.weight, bx.out.bias.as_ref(), &p, None, sites)?)
+                        rep_conv_at(&bx.conv1, &h0, sites)
                     },
                 )
             },
