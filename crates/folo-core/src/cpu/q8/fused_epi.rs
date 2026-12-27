@@ -12,6 +12,7 @@ use super::kernel::{
     Epi, MR, NR, Out, Tile, TileF32, uses_avx_vnni, uses_avx2, uses_avx512_vnni, uses_avx512_vnni_zmm,
 };
 use super::silu::silu_q8_avx2_x2;
+pub(super) use super::{dispatch_epi8, walk_noncontiguous};
 
 /// Maximum number of concatenated input parts handled by [`BMode::Pointwise1x1Parts`] with zero heap
 /// allocations and zero pointer-table loads.
@@ -137,23 +138,6 @@ impl Scratch256 {
         Self { acc: AlignedTile([[0; NR]; MR]), qw: [0; NR], fv: [[0.0; NR]; MR] }
     }
 }
-
-/// Monomorphize an 8-way `(SILU, HAS_RES, OUT_U8)` dispatch onto a const-generic function.
-macro_rules! dispatch_epi8 {
-    ($silu:expr, $has_res:expr, $is_u8:expr => $func:ident $(; pre = [$($pre:tt),+])? ; ($($arg:expr),* $(,)?)) => {
-        match ($silu, $has_res, $is_u8) {
-            (true, false, true) => $func::<$($($pre,)+)? true, false, true>($($arg),*),
-            (false, false, true) => $func::<$($($pre,)+)? false, false, true>($($arg),*),
-            (true, true, true) => $func::<$($($pre,)+)? true, true, true>($($arg),*),
-            (false, true, true) => $func::<$($($pre,)+)? false, true, true>($($arg),*),
-            (true, false, false) => $func::<$($($pre,)+)? true, false, false>($($arg),*),
-            (false, false, false) => $func::<$($($pre,)+)? false, false, false>($($arg),*),
-            (true, true, false) => $func::<$($($pre,)+)? true, true, false>($($arg),*),
-            (false, true, false) => $func::<$($($pre,)+)? false, true, false>($($arg),*),
-        }
-    };
-}
-pub(super) use dispatch_epi8;
 
 /// Monomorphize a 4-way `(SILU, OUT_U8)` dispatch onto a const-generic function.
 macro_rules! dispatch_epi4 {
@@ -318,28 +302,6 @@ macro_rules! store_tile_4x3 {
     }};
 }
 pub(super) use store_tile_4x3;
-
-#[inline(always)]
-fn walk_noncontiguous(
-    cols: usize,
-    (mut oy, mut ox): (usize, usize),
-    (oh, ow, wq): (usize, usize, usize),
-    mut visit: impl FnMut(usize, usize, usize),
-) {
-    let mut j = 0;
-    while j < cols && oy < oh {
-        if ox < ow {
-            let take = (ow - ox).min(cols - j);
-            visit(j, oy * ow + ox, take);
-            (j, ox) = (j + take, ox + take);
-        }
-        let pad_rem = wq - ox;
-        if pad_rem >= cols - j {
-            break;
-        }
-        (j, oy, ox) = (j + pad_rem, oy + 1, 0);
-    }
-}
 
 /// Per-output-group epilogue metadata and output/residual plane pointers, hoisted outside column loops.
 #[derive(Clone, Copy)]

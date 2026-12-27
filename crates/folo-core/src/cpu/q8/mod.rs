@@ -56,6 +56,49 @@ pub use quant::quantize_weights;
 pub use silu::silu_q8;
 pub use stem::{PIXEL_SCALE, QStem, pack_f32_to_rgb0_u8, pack_f32_to_spd12_c4, stem_spd12_u8, stem_u8};
 
+/// Monomorphize an 8-way `(SILU, HAS_RES, OUT_U8)` dispatch onto a const-generic function.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! dispatch_epi8 {
+    ($silu:expr, $has_res:expr, $is_u8:expr => $func:ident $(; pre = [$($pre:tt),+])? ; ($($arg:expr),* $(,)?)) => {
+        match ($silu, $has_res, $is_u8) {
+            (true, false, true) => $func::<$($($pre,)+)? true, false, true>($($arg),*),
+            (false, false, true) => $func::<$($($pre,)+)? false, false, true>($($arg),*),
+            (true, true, true) => $func::<$($($pre,)+)? true, true, true>($($arg),*),
+            (false, true, true) => $func::<$($($pre,)+)? false, true, true>($($arg),*),
+            (true, false, false) => $func::<$($($pre,)+)? true, false, false>($($arg),*),
+            (false, false, false) => $func::<$($($pre,)+)? false, false, false>($($arg),*),
+            (true, true, false) => $func::<$($($pre,)+)? true, true, false>($($arg),*),
+            (false, true, false) => $func::<$($($pre,)+)? false, true, false>($($arg),*),
+        }
+    };
+}
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(super) use dispatch_epi8;
+
+/// Walk contiguous runs of valid output pixels within a padded-width (`wq != ow`) tile.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+pub(super) fn walk_noncontiguous(
+    cols: usize,
+    (mut oy, mut ox): (usize, usize),
+    (oh, ow, wq): (usize, usize, usize),
+    mut visit: impl FnMut(usize, usize, usize),
+) {
+    let mut j = 0;
+    while j < cols && oy < oh {
+        if ox < ow {
+            let take = (ow - ox).min(cols - j);
+            visit(j, oy * ow + ox, take);
+            (j, ox) = (j + take, ox + take);
+        }
+        let pad_rem = wq - ox;
+        if pad_rem >= cols - j {
+            break;
+        }
+        (j, oy, ox) = (j + pad_rem, oy + 1, 0);
+    }
+}
+
 /// Words of readable slack after an activation's last plane.
 pub const SLACK: usize = 64;
 
@@ -255,20 +298,30 @@ pub(super) fn deinterleave_even_odd(src: &[u32], even: &mut [u32], odd: &mut [u3
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn deinterleave_u32x16_avx2(
+    lo: std::arch::x86_64::__m256i,
+    hi: std::arch::x86_64::__m256i,
+) -> (std::arch::x86_64::__m256i, std::arch::x86_64::__m256i) {
+    use std::arch::x86_64::*;
+    let (lo_f, hi_f) = (_mm256_castsi256_ps(lo), _mm256_castsi256_ps(hi));
+    (
+        _mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(_mm256_shuffle_ps::<0x88>(lo_f, hi_f))),
+        _mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(lo_f, hi_f))),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn deinterleave_even_odd_avx2(src: &[u32], even: &mut [u32], odd: &mut [u32], pad: u32) {
     use std::arch::x86_64::*;
     let (w, pairs) = (src.len(), even.len());
     let (mut rem, mut j) = ((w / 16).min(pairs / 8), 0usize);
     macro_rules! split8 {
-        ($sp:expr) => {{
-            let lo = _mm256_castsi256_ps(_mm256_loadu_si256($sp));
-            let hi = _mm256_castsi256_ps(_mm256_loadu_si256(($sp).add(1)));
-            (
-                _mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(_mm256_shuffle_ps::<0x88>(lo, hi))),
-                _mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(lo, hi))),
-            )
-        }};
+        ($sp:expr) => {
+            deinterleave_u32x16_avx2(_mm256_loadu_si256($sp), _mm256_loadu_si256(($sp).add(1)))
+        };
     }
     // SAFETY: `2 * (j + 16) <= w` and `j + 16 <= pairs` (resp. `+ 8`) by `rem`.
     unsafe {
@@ -378,46 +431,62 @@ fn dequantize_group(src: &[u32], gs: [Grid; 4], mut p: [&mut [f32]; 4]) {
     dequantize_group_tail(src, gs, &mut p, 0);
 }
 
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! dequantize_group_simd {
+    (
+        $L:literal, $src:expr, $gs:expr, $p:expr;
+        isplat: $isplat:path, fsplat: $fsplat:path,
+        load_u32: |$lp:ident| $load_u32:expr,
+        unpack: |$uw:ident, $um:ident| $unpack:expr, isub: $isub:path, itof: $itof:path,
+        fmul: $fmul:path,
+        store_f: |$sp:ident, $sv:ident| $store_f:expr
+    ) => {{
+        let (src, gs, p) = ($src, $gs, $p);
+        let len = src.len();
+        debug_assert!(p.iter().all(|s| s.len() >= len));
+        let (mask, vz, vs) =
+            ($isplat(0xFF), gs.map(|g| $isplat(g.zero as i32)), gs.map(|g| $fsplat(g.scale)));
+        let dsts = [p[0].as_mut_ptr(), p[1].as_mut_ptr(), p[2].as_mut_ptr(), p[3].as_mut_ptr()];
+        // SAFETY: `off + $L <= len` and all five slices have length `>= len`.
+        let done = unsafe {
+            crate::cpu::simd_step_2x!(len, $L, |off| {
+                let ($uw, $um) = (
+                    {
+                        let $lp = src.as_ptr().add(off);
+                        $load_u32
+                    },
+                    mask,
+                );
+                let qs = $unpack;
+                for r in 0..4 {
+                    let ($sp, $sv) = (dsts[r].add(off), $fmul(vs[r], $itof($isub(qs[r], vz[r]))));
+                    $store_f;
+                }
+            })
+        };
+        $crate::cpu::q8::dequantize_group_tail(src, gs, p, done);
+    }};
+}
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) use dequantize_group_simd;
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dequantize_group_avx2(src: &[u32], gs: [Grid; 4], p: &mut [&mut [f32]; 4]) {
     use std::arch::x86_64::*;
-    let len = src.len();
-    let mask = _mm256_set1_epi32(0xFF);
-    let vz = gs.map(|g| _mm256_set1_epi32(g.zero as i32));
-    let vs = gs.map(|g| _mm256_set1_ps(g.scale));
-    let dsts = [p[0].as_mut_ptr(), p[1].as_mut_ptr(), p[2].as_mut_ptr(), p[3].as_mut_ptr()];
-    macro_rules! dequant8 {
-        ($off:expr) => {{
-            let w = _mm256_loadu_si256(src.as_ptr().add($off) as *const __m256i);
-            let qs = [
-                _mm256_and_si256(w, mask),
-                _mm256_and_si256(_mm256_srli_epi32::<8>(w), mask),
-                _mm256_and_si256(_mm256_srli_epi32::<16>(w), mask),
-                _mm256_srli_epi32::<24>(w),
-            ];
-            for r in 0..4 {
-                _mm256_storeu_ps(
-                    dsts[r].add($off),
-                    _mm256_mul_ps(vs[r], _mm256_cvtepi32_ps(_mm256_sub_epi32(qs[r], vz[r]))),
-                );
-            }
-        }};
-    }
-    let mut i = 0;
-    // SAFETY: `i + 16 <= len` (and `i + 8 <= len`) and all five slices have length `>= len`.
-    unsafe {
-        while i + 16 <= len {
-            dequant8!(i);
-            dequant8!(i + 8);
-            i += 16;
-        }
-        while i + 8 <= len {
-            dequant8!(i);
-            i += 8;
-        }
-    }
-    dequantize_group_tail(src, gs, p, i);
+    dequantize_group_simd!(
+        8, src, gs, p;
+        isplat: _mm256_set1_epi32, fsplat: _mm256_set1_ps,
+        load_u32: |p| _mm256_loadu_si256(p as *const __m256i),
+        unpack: |w, m| [
+            _mm256_and_si256(w, m),
+            _mm256_and_si256(_mm256_srli_epi32::<8>(w), m),
+            _mm256_and_si256(_mm256_srli_epi32::<16>(w), m),
+            _mm256_srli_epi32::<24>(w),
+        ],
+        isub: _mm256_sub_epi32, itof: _mm256_cvtepi32_ps, fmul: _mm256_mul_ps,
+        store_f: |p, v| _mm256_storeu_ps(p, v)
+    );
 }
 
 fn dequantize_impl(
@@ -444,11 +513,7 @@ fn dequantize_impl(
         let (p2, p3) = rest.split_at_mut(hw);
         dequantize_group(src, grid_at(g), [p0, p1, p2, p3]);
     };
-    if total < crate::cpu::PAR_MIN {
-        out[..total].chunks_exact_mut(4 * hw).enumerate().for_each(|(ig, o)| run(ig, o));
-    } else {
-        crate::cpu::par_chunks(&mut out[..total], 4 * hw, &run);
-    }
+    crate::cpu::run_par_chunks(&mut out[..total], 4 * hw, total >= crate::cpu::PAR_MIN, run);
 }
 
 /// C4 codes on `grid` into `[n][c][hw]` `f32`.
@@ -515,56 +580,65 @@ fn max_pool_plane(src: &[u32], h: usize, w: usize, r: usize, tmp: &mut [u32], o:
     }
 }
 
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! max_pool_plane_simd {
+    (
+        $lanes:literal, $vty:ty, $load:path, $store:path, $max_u8:path;
+        $src:expr, $h:expr, $w:expr, $r:expr, $tmp:expr, $o:expr
+    ) => {{
+        let (src, h, w, r, tmp, o) = ($src, $h, $w, $r, $tmp, $o);
+        let (span, left_end, inner_end) = (r.saturating_mul(2).saturating_add(1), r.min(w), w.saturating_sub(r));
+        for y in 0..h {
+            let (row, dst) = (&src[y * w..(y + 1) * w], &mut tmp[y * w..(y + 1) * w]);
+            for (xo, d) in dst.iter_mut().enumerate().take(left_end) {
+                *d = $crate::cpu::q8::max_row_window(row, xo, r);
+            }
+            let mut xo = left_end;
+            // SAFETY: `xo >= r` and `xo + $lanes <= w - r` implies `xo - r + d + $lanes <= w` for all `d in 0..span`.
+            unsafe {
+                while xo + $lanes <= inner_end {
+                    let base = row.as_ptr().add(xo - r);
+                    let mut m = $load(base as *const $vty);
+                    for d in 1..span {
+                        m = $max_u8(m, $load(base.add(d) as *const $vty));
+                    }
+                    $store(dst.as_mut_ptr().add(xo) as *mut $vty, m);
+                    xo += $lanes;
+                }
+            }
+            for (xx, d) in dst.iter_mut().enumerate().skip(xo) {
+                *d = $crate::cpu::q8::max_row_window(row, xx, r);
+            }
+        }
+        for y in 0..h {
+            let (lo, hi) = (y.saturating_sub(r), y.saturating_add(r).min(h - 1));
+            let dst = &mut o[y * w..(y + 1) * w];
+            let mut xo = 0;
+            // SAFETY: `yy * w + xo + $lanes <= h * w`.
+            unsafe {
+                while xo + $lanes <= w {
+                    let mut m = $load(tmp.as_ptr().add(lo * w + xo) as *const $vty);
+                    for yy in (lo + 1)..=hi {
+                        m = $max_u8(m, $load(tmp.as_ptr().add(yy * w + xo) as *const $vty));
+                    }
+                    $store(dst.as_mut_ptr().add(xo) as *mut $vty, m);
+                    xo += $lanes;
+                }
+            }
+            for (xx, d) in dst.iter_mut().enumerate().skip(xo) {
+                *d = $crate::cpu::q8::max_col_window(tmp, w, xx, lo, hi);
+            }
+        }
+    }};
+}
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) use max_pool_plane_simd;
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn max_pool_plane_avx2(src: &[u32], h: usize, w: usize, r: usize, tmp: &mut [u32], o: &mut [u32]) {
     use std::arch::x86_64::*;
-    let span = r.saturating_mul(2).saturating_add(1);
-    let (left_end, inner_end) = (r.min(w), w.saturating_sub(r));
-    for y in 0..h {
-        let (row, dst) = (&src[y * w..(y + 1) * w], &mut tmp[y * w..(y + 1) * w]);
-        for (xo, d) in dst.iter_mut().enumerate().take(left_end) {
-            *d = max_row_window(row, xo, r);
-        }
-        let mut xo = left_end;
-        // SAFETY: `xo >= r` and `xo + 8 <= w - r` implies `xo - r + d + 8 <= w` for all `d in 0..span`.
-        unsafe {
-            while xo + 8 <= inner_end {
-                let base = row.as_ptr().add(xo - r);
-                let mut m = _mm256_loadu_si256(base as *const __m256i);
-                for d in 1..span {
-                    m = _mm256_max_epu8(m, _mm256_loadu_si256(base.add(d) as *const __m256i));
-                }
-                _mm256_storeu_si256(dst.as_mut_ptr().add(xo) as *mut __m256i, m);
-                xo += 8;
-            }
-        }
-        for (xx, d) in dst.iter_mut().enumerate().skip(xo) {
-            *d = max_row_window(row, xx, r);
-        }
-    }
-    for y in 0..h {
-        let (lo, hi) = (y.saturating_sub(r), y.saturating_add(r).min(h - 1));
-        let dst = &mut o[y * w..(y + 1) * w];
-        let mut xo = 0;
-        // SAFETY: `yy * w + xo + 8 <= h * w`.
-        unsafe {
-            while xo + 8 <= w {
-                let mut m = _mm256_loadu_si256(tmp.as_ptr().add(lo * w + xo) as *const __m256i);
-                for yy in (lo + 1)..=hi {
-                    m = _mm256_max_epu8(
-                        m,
-                        _mm256_loadu_si256(tmp.as_ptr().add(yy * w + xo) as *const __m256i),
-                    );
-                }
-                _mm256_storeu_si256(dst.as_mut_ptr().add(xo) as *mut __m256i, m);
-                xo += 8;
-            }
-        }
-        for (xx, d) in dst.iter_mut().enumerate().skip(xo) {
-            *d = max_col_window(tmp, w, xx, lo, hi);
-        }
-    }
+    max_pool_plane_simd!(8, __m256i, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_max_epu8; src, h, w, r, tmp, o);
 }
 
 thread_local! {
@@ -652,31 +726,41 @@ fn upsample2_plane(src: &[u32], h: usize, w: usize, o: &mut [u32]) {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! upsample2_plane_simd {
+    ($step:literal, $ty:ty, $ld:ident, $st:ident, |$v:ident| $dup:expr; $src:expr, $h:expr, $w:expr, $o:expr) => {{
+        let ow = 2 * $w;
+        for y in 0..$h {
+            let srow = &$src[y * $w..(y + 1) * $w];
+            let (d0, d1) = $o[2 * y * ow..(2 * y + 2) * ow].split_at_mut(ow);
+            let mut x = 0;
+            // SAFETY: `x + $step <= $w` and `2 * x + 2 * $step <= ow`.
+            unsafe {
+                while x + $step <= $w {
+                    let $v = $ld(srow.as_ptr().add(x) as *const $ty);
+                    let (out0, out1) = $dup;
+                    for d in [&mut *d0, &mut *d1] {
+                        $st(d.as_mut_ptr().add(2 * x) as *mut $ty, out0);
+                        $st(d.as_mut_ptr().add(2 * x + $step) as *mut $ty, out1);
+                    }
+                    x += $step;
+                }
+            }
+            $crate::cpu::q8::upsample2_row_tail(srow, d0, d1, x);
+        }
+    }};
+}
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use upsample2_plane_simd;
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn upsample2_plane_avx2(src: &[u32], h: usize, w: usize, o: &mut [u32]) {
     use std::arch::x86_64::*;
-    let ow = 2 * w;
-    for y in 0..h {
-        let srow = &src[y * w..(y + 1) * w];
-        let (d0, d1) = o[2 * y * ow..(2 * y + 2) * ow].split_at_mut(ow);
-        let mut x = 0;
-        // SAFETY: `x + 8 <= w` and `2 * x + 16 <= ow`.
-        unsafe {
-            while x + 8 <= w {
-                let v = _mm256_loadu_si256(srow.as_ptr().add(x) as *const __m256i);
-                let (lo, hi) = (_mm256_unpacklo_epi32(v, v), _mm256_unpackhi_epi32(v, v));
-                let (out0, out1) =
-                    (_mm256_permute2x128_si256::<0x20>(lo, hi), _mm256_permute2x128_si256::<0x31>(lo, hi));
-                _mm256_storeu_si256(d0.as_mut_ptr().add(2 * x) as *mut __m256i, out0);
-                _mm256_storeu_si256(d0.as_mut_ptr().add(2 * x + 8) as *mut __m256i, out1);
-                _mm256_storeu_si256(d1.as_mut_ptr().add(2 * x) as *mut __m256i, out0);
-                _mm256_storeu_si256(d1.as_mut_ptr().add(2 * x + 8) as *mut __m256i, out1);
-                x += 8;
-            }
-        }
-        upsample2_row_tail(srow, d0, d1, x);
-    }
+    upsample2_plane_simd!(8, __m256i, _mm256_loadu_si256, _mm256_storeu_si256, |v| {
+        let (lo, hi) = (_mm256_unpacklo_epi32(v, v), _mm256_unpackhi_epi32(v, v));
+        (_mm256_permute2x128_si256::<0x20>(lo, hi), _mm256_permute2x128_si256::<0x31>(lo, hi))
+    }; src, h, w, o);
 }
 
 /// Nearest-neighbour upsample by 2 of C4 codes into a contiguous C4 `out` (`[n][c / 4][2h · 2w]`).
@@ -698,9 +782,5 @@ pub fn upsample2(x: C4<'_>, n: usize, h: usize, w: usize, out: &mut [u32]) {
             o,
         );
     };
-    if total < 2 * crate::cpu::PAR_MIN {
-        out[..total].chunks_exact_mut(ohw).enumerate().for_each(|(ig, o)| run(ig, o));
-    } else {
-        crate::cpu::par_chunks(&mut out[..total], ohw, &run);
-    }
+    crate::cpu::run_par_chunks(&mut out[..total], ohw, total >= 2 * crate::cpu::PAR_MIN, run);
 }
