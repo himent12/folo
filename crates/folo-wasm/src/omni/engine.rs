@@ -16,7 +16,7 @@ use folo_world::{
 };
 
 use crate::detector::err;
-use crate::runtime::{SharedModel, dispatch_pl};
+use crate::runtime::{SharedModel, delegate_pl, map_pl};
 
 pub(crate) struct OmniEngineParts<M: OmniModel + 'static> {
     pub(crate) rollout: OmniRolloutEngine<SharedModel<M>>,
@@ -71,80 +71,34 @@ impl OmniEngine {
         Ok(Self::Latent(OmniEngineParts::new(model, sample_cfg, seed)?))
     }
 
-    pub(crate) fn omni_model(&self) -> &FoloOmniModel {
-        dispatch_pl!(self, p => p.rollout.omni_model())
-    }
     pub(crate) fn omni_config(&self) -> &OmniModelConfig {
         self.omni_model().config()
     }
-    pub(crate) fn world_config(&self) -> &WorldModelConfig {
-        dispatch_pl!(self, p => p.rollout.model().config())
-    }
-    pub(crate) fn device(&self) -> Device {
-        dispatch_pl!(self, p => p.rollout.device())
-    }
-    pub(crate) fn dtype(&self) -> DType {
-        dispatch_pl!(self, p => p.rollout.dtype())
-    }
-    pub(crate) fn codec(&self) -> &dyn SpatialCodec {
-        dispatch_pl!(self, p => p.rollout.model().codec())
-    }
-    pub(crate) fn supports_action_history(&self) -> bool {
-        dispatch_pl!(self, p => p.rollout.model().supports_action_history())
-    }
-    pub(crate) fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
-        dispatch_pl!(self, p => p.rollout.model().memory_shape(batch, latent_hw))
-    }
-    pub(crate) fn sample_config(&self) -> &SampleConfig {
-        dispatch_pl!(self, p => p.rollout.sample_config())
-    }
-    pub(crate) fn set_sample_config(&mut self, cfg: SampleConfig) -> OmniResult<()> {
-        dispatch_pl!(self, p => p.rollout.set_sample_config(cfg))
-    }
-    pub(crate) fn reset_rollout_frames(&mut self, frames: &[Image], seed: Option<u64>) -> OmniResult<()> {
-        dispatch_pl!(self, p => p.rollout.reset_frames(frames, seed))
-    }
-    pub(crate) fn fork_rollout_state(&self) -> OmniRolloutState {
-        dispatch_pl!(self, p => p.rollout.fork_state())
-    }
-    pub(crate) fn rollout_state(&self) -> &OmniRolloutState {
-        dispatch_pl!(self, p => p.rollout.state())
-    }
-    pub(crate) fn restore_rollout_state(&mut self, state: &OmniRolloutState) -> OmniResult<()> {
-        dispatch_pl!(self, p => p.rollout.restore_state(state))
-    }
-    pub(crate) fn step_rollout_with_config(
-        &mut self,
-        action: &Action,
-        cfg: &SampleConfig,
-    ) -> OmniResult<OmniRolloutStep> {
-        dispatch_pl!(self, p => p.rollout.step_with_config(action, cfg))
-    }
-    pub(crate) fn reset_temporal_cpu(
-        &mut self,
-        frame: &Image,
-        seed: u64,
-    ) -> OmniResult<TemporalDetectOutput> {
-        dispatch_pl!(self, p => {
+
+    delegate_pl! {
+        pub(crate) fn omni_model(&self) -> &FoloOmniModel => |p| p.rollout.omni_model();
+        pub(crate) fn world_config(&self) -> &WorldModelConfig => |p| p.rollout.model().config();
+        pub(crate) fn device(&self) -> Device => |p| p.rollout.device();
+        pub(crate) fn dtype(&self) -> DType => |p| p.rollout.dtype();
+        pub(crate) fn codec(&self) -> &dyn SpatialCodec => |p| p.rollout.model().codec();
+        pub(crate) fn supports_action_history(&self) -> bool => |p| p.rollout.model().supports_action_history();
+        pub(crate) fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> => |p| p.rollout.model().memory_shape(batch, latent_hw);
+        pub(crate) fn sample_config(&self) -> &SampleConfig => |p| p.rollout.sample_config();
+        pub(crate) fn set_sample_config(&mut self, cfg: SampleConfig) -> OmniResult<()> => |p| p.rollout.set_sample_config(cfg);
+        pub(crate) fn reset_rollout_frames(&mut self, frames: &[Image], seed: Option<u64>) -> OmniResult<()> => |p| p.rollout.reset_frames(frames, seed);
+        pub(crate) fn fork_rollout_state(&self) -> OmniRolloutState => |p| p.rollout.fork_state();
+        pub(crate) fn rollout_state(&self) -> &OmniRolloutState => |p| p.rollout.state();
+        pub(crate) fn restore_rollout_state(&mut self, state: &OmniRolloutState) -> OmniResult<()> => |p| p.rollout.restore_state(state);
+        pub(crate) fn step_rollout_with_config(&mut self, action: &Action, cfg: &SampleConfig) -> OmniResult<OmniRolloutStep> => |p| p.rollout.step_with_config(action, cfg);
+        pub(crate) fn reset_temporal_cpu(&mut self, frame: &Image, seed: u64) -> OmniResult<TemporalDetectOutput> => |p| {
             p.temporal.set_nms_config(NmsConfig::default());
             p.temporal.reset(frame, seed)
-        })
-    }
-    pub(crate) fn detect_next_temporal_cpu(
-        &mut self,
-        frame: &Image,
-        prev_action: Option<&Action>,
-        nms: NmsConfig,
-        use_predictive_fusion: bool,
-        sample_cfg: SampleConfig,
-    ) -> OmniResult<TemporalDetectOutput> {
-        dispatch_pl!(self, p => p.detect_next_temporal_cpu(frame, prev_action, nms, use_predictive_fusion, sample_cfg))
-    }
-    pub(crate) fn temporal_sample_config(&self) -> SampleConfig {
-        dispatch_pl!(self, p => *p.temporal.sample_config())
-    }
-    pub(crate) fn temporal_rollout_state(&self) -> &OmniRolloutState {
-        dispatch_pl!(self, p => p.temporal.rollout_state())
+        };
+        pub(crate) fn detect_next_temporal_cpu(&mut self, frame: &Image, prev_action: Option<&Action>, nms: NmsConfig, use_predictive_fusion: bool, sample_cfg: SampleConfig) -> OmniResult<TemporalDetectOutput> => |p| p.detect_next_temporal_cpu(frame, prev_action, nms, use_predictive_fusion, sample_cfg);
+        pub(crate) fn temporal_sample_config(&self) -> SampleConfig => |p| *p.temporal.sample_config();
+        pub(crate) fn temporal_rollout_state(&self) -> &OmniRolloutState => |p| p.temporal.rollout_state();
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn sample_next_frame(&self, context: &Tensor, action: &Tensor, z0: &Tensor, memory: Option<&Tensor>, cached_ctx: Option<&OmniPerceptionContext>, cfg: &SampleConfig, emit_future: bool) -> OmniResult<OmniSampleOutput> => |p| sample_next_frame_omni(p.rollout.model(), context, action, z0, memory, cached_ctx, cfg, emit_future);
     }
 
     /// Encode a single RGB [`Image`] into the perception encoder's input space:
@@ -153,7 +107,7 @@ impl OmniEngine {
         if self.omni_config().pixel_perception {
             image_to_neg_one_tensor(frame, self.device(), self.dtype()).map_err(err)
         } else {
-            self.encode_single_frame(frame)
+            Ok(self.encode_frame_pair(frame)?.0)
         }
     }
 
@@ -181,28 +135,6 @@ impl OmniEngine {
         if self.omni_config().pixel_perception { Ok((lat, neg1)) } else { Ok((lat.clone(), lat)) }
     }
 
-    /// Encode a single RGB [`Image`] (matching `model.config().image_size`) into `[1, C_z, H_op, W_op]`
-    /// on the model's `(device, dtype)`.
-    pub(crate) fn encode_single_frame(&self, frame: &Image) -> Result<Tensor, String> {
-        Ok(self.encode_frame_pair(frame)?.0)
-    }
-
-    /// Run `sample_next_frame_omni` on the underlying pixel or latent model (used by the non-blocking
-    /// WebGPU async temporal prior step).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sample_next_frame(
-        &self,
-        context: &Tensor,
-        action: &Tensor,
-        z0: &Tensor,
-        memory: Option<&Tensor>,
-        cached_ctx: Option<&OmniPerceptionContext>,
-        cfg: &SampleConfig,
-        emit_future: bool,
-    ) -> OmniResult<OmniSampleOutput> {
-        dispatch_pl!(self, p => sample_next_frame_omni(p.rollout.model(), context, action, z0, memory, cached_ctx, cfg, emit_future))
-    }
-
     /// Build a cached [`CachedOmniPlanner`] sharing the exact same underlying model weights (`Arc` clone).
     pub(crate) fn new_planner(
         &self,
@@ -224,22 +156,7 @@ impl OmniEngine {
             }
             Ok(Box::new(pl))
         }
-        match self {
-            Self::Pixel(p) => Ok(CachedOmniPlanner::Pixel(build(
-                p.rollout.model().clone(),
-                sample_cfg,
-                action_space,
-                config,
-                actor_critic,
-            )?)),
-            Self::Latent(p) => Ok(CachedOmniPlanner::Latent(build(
-                p.rollout.model().clone(),
-                sample_cfg,
-                action_space,
-                config,
-                actor_critic,
-            )?)),
-        }
+        map_pl!(self, CachedOmniPlanner, p => build(p.rollout.model().clone(), sample_cfg, action_space, config, actor_critic)?)
     }
 }
 
@@ -250,25 +167,13 @@ pub(crate) enum CachedOmniPlanner {
 }
 
 impl CachedOmniPlanner {
-    pub(crate) fn set_actor_critic(&mut self, ac: Option<OmniActorCritic>) -> OmniResult<()> {
-        dispatch_pl!(self, p => p.set_actor_critic(ac))
-    }
-    pub(crate) fn batch_size(&self) -> usize {
-        dispatch_pl!(self, p => p.engine().batch_size())
-    }
-    pub(crate) fn seed(&self) -> u64 {
-        dispatch_pl!(self, p => p.config().planner.seed)
-    }
-    pub(crate) fn set_sample_config(&mut self, cfg: SampleConfig) -> OmniResult<()> {
-        dispatch_pl!(self, p => p.engine_mut().set_sample_config(cfg))
-    }
-    pub(crate) fn set_config(&mut self, cfg: OmniPlannerConfig) -> OmniResult<()> {
-        dispatch_pl!(self, p => p.set_config(cfg))
-    }
-    pub(crate) fn reset_warm_start(&mut self) {
-        dispatch_pl!(self, p => p.reset_warm_start())
-    }
-    pub(crate) fn plan_from_state(&mut self, state: &OmniRolloutState) -> OmniResult<PlanResult> {
-        dispatch_pl!(self, p => p.plan_from_state(state))
+    delegate_pl! {
+        pub(crate) fn set_actor_critic(&mut self, ac: Option<OmniActorCritic>) -> OmniResult<()> => |p| p.set_actor_critic(ac);
+        pub(crate) fn batch_size(&self) -> usize => |p| p.engine().batch_size();
+        pub(crate) fn seed(&self) -> u64 => |p| p.config().planner.seed;
+        pub(crate) fn set_sample_config(&mut self, cfg: SampleConfig) -> OmniResult<()> => |p| p.engine_mut().set_sample_config(cfg);
+        pub(crate) fn set_config(&mut self, cfg: OmniPlannerConfig) -> OmniResult<()> => |p| p.set_config(cfg);
+        pub(crate) fn reset_warm_start(&mut self) => |p| p.reset_warm_start();
+        pub(crate) fn plan_from_state(&mut self, state: &OmniRolloutState) -> OmniResult<PlanResult> => |p| p.plan_from_state(state);
     }
 }

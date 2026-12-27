@@ -13,15 +13,11 @@ use folo_vision::preset::{
 
 use super::options::{Backend, ProfileOptions, ProfileResult};
 use super::{Detector, Instant, err, ms, validate_rgba};
+use crate::runtime::rgb_image_to_rgba;
 
-/// Convert an RGB [`folo_data::Image`] into tightly packed RGBA bytes (`alpha = 255`).
 fn synthetic_probe_rgba(width: u32, height: u32) -> (Vec<u8>, u32, u32) {
     let img = synthetic_probe_image(width, height);
-    let mut rgba = Vec::with_capacity(img.width as usize * img.height as usize * 4);
-    for px in img.data.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-    }
-    (rgba, img.width, img.height)
+    (rgb_image_to_rgba(&img), img.width, img.height)
 }
 
 impl Detector {
@@ -35,10 +31,8 @@ impl Detector {
         probe: Option<(&[u8], u32, u32)>,
         opts: ProfileOptions,
     ) -> Result<ProfileResult, String> {
-        if let Some(b) = opts.budget_ms
-            && (!b.is_finite() || b <= 0.0)
-        {
-            return Err(format!("budgetMs must be finite and > 0, got {b}"));
+        if opts.budget_ms.is_some_and(|b| !b.is_finite() || b <= 0.0) {
+            return Err(format!("budgetMs must be finite and > 0, got {}", opts.budget_ms.unwrap()));
         }
         if opts.override_preset == Some(InferencePreset::Unknown) {
             return Err("unknown overridePreset (expected fast, balanced, or accurate)".into());
@@ -47,15 +41,14 @@ impl Detector {
         if task == InferenceTask::Unknown {
             return Err("unknown task (expected predict or val)".into());
         }
-        if let Some(w) = opts.warmup
-            && w > MAX_PROFILE_WARMUP
-        {
-            return Err(format!("warmup must be <= {MAX_PROFILE_WARMUP}, got {w}"));
+        if opts.warmup.is_some_and(|w| w > MAX_PROFILE_WARMUP) {
+            return Err(format!("warmup must be <= {MAX_PROFILE_WARMUP}, got {}", opts.warmup.unwrap()));
         }
-        if let Some(r) = opts.repeats
-            && (r == 0 || r > MAX_PROFILE_REPEATS)
-        {
-            return Err(format!("repeats must be in 1..={MAX_PROFILE_REPEATS}, got {r}"));
+        if opts.repeats.is_some_and(|r| r == 0 || r > MAX_PROFILE_REPEATS) {
+            return Err(format!(
+                "repeats must be in 1..={MAX_PROFILE_REPEATS}, got {}",
+                opts.repeats.unwrap()
+            ));
         }
 
         let synthetic_buf;
@@ -120,11 +113,8 @@ impl Detector {
             }
         }
 
-        let mut samples = [
-            PresetTimingSamples::with_capacity(InferencePreset::Fast, repeats),
-            PresetTimingSamples::with_capacity(InferencePreset::Balanced, repeats),
-            PresetTimingSamples::with_capacity(InferencePreset::Accurate, repeats),
-        ];
+        let mut samples = [InferencePreset::Fast, InferencePreset::Balanced, InferencePreset::Accurate]
+            .map(|p| PresetTimingSamples::with_capacity(p, repeats));
         let n_distinct = distinct.len();
         for round in 0..repeats {
             for offset in 0..n_distinct {
@@ -133,12 +123,12 @@ impl Detector {
                 let res = self
                     .detect_single_resolved(rgba, width, height, &resolved[idx], &nms_configs[idx], t0)
                     .await?;
-                let wall_ms = ms(t0);
+                let tm = &res.response.timing;
                 samples[idx].push(
-                    wall_ms,
-                    res.response.timing.preprocess_ms,
-                    res.response.timing.inference_ms,
-                    res.response.timing.postprocess_ms,
+                    ms(t0),
+                    tm.preprocess_ms,
+                    tm.inference_ms,
+                    tm.postprocess_ms,
                     res.response.boxes.len(),
                 );
             }
@@ -146,14 +136,8 @@ impl Detector {
         for idx in 0..3 {
             let src = canonical[idx];
             if src != idx {
-                samples[idx] = PresetTimingSamples {
-                    preset: samples[idx].preset,
-                    total_ms: samples[src].total_ms.clone(),
-                    preprocess_ms: samples[src].preprocess_ms.clone(),
-                    inference_ms: samples[src].inference_ms.clone(),
-                    postprocess_ms: samples[src].postprocess_ms.clone(),
-                    detections: samples[src].detections.clone(),
-                };
+                let preset = samples[idx].preset;
+                samples[idx] = PresetTimingSamples { preset, ..samples[src].clone() };
             }
         }
 

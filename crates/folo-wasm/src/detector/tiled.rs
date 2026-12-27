@@ -12,182 +12,52 @@
 //!   chunk-splitting);
 //! - when the image fits in a single tile, degrades straight to single-pass inference with zero slicing overhead.
 
-use std::collections::BTreeMap;
-
-use folo_api::InferencePreset;
 use folo_data::Image;
 use folo_vision::boxes::Xyxy;
-use folo_vision::fusion::{BoxFusion, ScoreRule};
-use folo_vision::model::HeadMode;
-use folo_vision::nms::{Detection, NmsKind};
+use folo_vision::fusion::BoxFusion;
+use folo_vision::nms::Detection;
 use folo_vision::preset::MultiViewMode;
 use folo_vision::tile::{
     TileConfig, TileMergeMetric, TileRect, compute_tiles, crop_tile, merge_tiled_detections,
 };
-use serde::{Deserialize, Deserializer};
 
 use crate::simd::crop_rgba_tile;
 
-use super::options::{
-    deserialize_name, deserialize_opt_nms_kind, deserialize_per_class_conf, impl_detect_options,
-};
+use super::options::define_detect_options;
 use super::{DetectResult, Detector, Instant, PooledRgb, PooledRgbaWork, TimingAcc, err, ms, validate_rgba};
 
-/// Per-call options for SAHI tiled inference ([`Detector::detect_tiled`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct TileDetectOptions {
-    /// Score threshold in `0..=1` (default `0.25`; fallback for classes absent from `per_class_conf`).
-    pub conf: f32,
-    /// Per-tile NMS IoU threshold in `0..=1` (default `0.7`).
-    pub iou: f32,
-    /// Maximum detections kept per tile and after cross-tile merging, at least `1` (default `300`).
-    pub max_det: usize,
-    /// Optional per-class confidence thresholds (`class_id -> conf`, each finite in `0..=1`).
-    pub per_class_conf: Option<BTreeMap<u32, f32>>,
-    /// Use inclusive (`score >= conf`) thresholding matching `folo val`'s calibrated F1 operating points
-    /// (default `false`: strict `score > conf`).
-    pub conf_inclusive: bool,
-    /// Convenience square tile size in pixels (`tileWidth` / `tileHeight` override it when set; default `640`).
-    pub tile_size: Option<u32>,
-    /// Target tile width in pixels (defaults to `tileSize`, or `640`).
-    pub tile_width: Option<u32>,
-    /// Target tile height in pixels (defaults to `tileSize`, or `640`).
-    pub tile_height: Option<u32>,
-    /// Convenience symmetric overlap ratio in `[0, 1)` (`overlapX` / `overlapY` override it; default `0.2`).
-    pub overlap: Option<f32>,
-    /// Horizontal overlap ratio between adjacent tiles in `[0, 1)`.
-    pub overlap_x: Option<f32>,
-    /// Vertical overlap ratio between adjacent tiles in `[0, 1)`.
-    pub overlap_y: Option<f32>,
-    /// Also run a full-image pass alongside the tiles to preserve large boundary-spanning objects (default `true`).
-    pub full_image: bool,
-    /// Maximum cropped tiles predicted per WebGPU batch, at least `1` (default `8`).
-    pub tile_batch: usize,
-    /// Cross-tile merge overlap metric: `"ios"` (default) or `"iou"`.
-    pub merge_metric: TileMergeMetric,
-    /// Cross-tile merge overlap threshold in `0..=1` (default `0.5`; also accepts JS alias `mergeIou`).
-    pub merge_threshold: f32,
-    /// Cross-tile box fusion rule: `"vote"` (default), `"none"`, `"dfl"`, or `"sebf"`.
-    pub merge_fusion: BoxFusion,
-    /// Merge overlapping detections across different classes (default `false`).
-    pub class_agnostic: bool,
-    /// Inference preset (`fast`, `balanced`, or `accurate`).
-    pub preset: Option<InferencePreset>,
-    /// Rectangular stride-32 letterboxing (`Some(false)` forces square; default `true`).
-    pub rect: Option<bool>,
-    /// Optional evaluation head branch override (`o2m` or `o2o`).
-    pub head: Option<HeadMode>,
-    /// Optional per-tile post-NMS box fusion override.
-    pub fusion: Option<BoxFusion>,
-    /// Optional per-tile box fusion cluster IoU threshold in `0..=1`.
-    pub fusion_iou: Option<f32>,
-    /// Optional per-tile post-NMS score rescoring rule override.
-    pub score: Option<ScoreRule>,
-    /// Optional per-tile NMS suppression rule override.
-    pub nms_kind: Option<NmsKind>,
-    /// Optional FOLO v2 localization-quality fusion exponent in `[0, 1)`.
-    pub iou_alpha: Option<f32>,
-    /// Optional post-rank IoU logit calibration blend weight in `0..=1` (requires `iou_alpha == 0.0`).
-    pub iou_rank_blend: Option<f32>,
-    /// Optional RGB edge refinement flag (explicit `true` is rejected in tiled mode).
-    pub refine_edges: Option<bool>,
-    /// True when `conf` was supplied explicitly (even if equal to `0.25`).
-    pub conf_explicit: bool,
-    /// True when `iou` was supplied explicitly (even if equal to `0.70`).
-    pub iou_explicit: bool,
-    /// True when `max_det` was supplied explicitly (even if equal to `300`).
-    pub max_det_explicit: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct TileDetectOptionsRaw {
-    conf: Option<f32>,
-    iou: Option<f32>,
-    max_det: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_per_class_conf")]
-    per_class_conf: Option<BTreeMap<u32, f32>>,
-    conf_inclusive: bool,
-    tile_size: Option<u32>,
-    tile_width: Option<u32>,
-    tile_height: Option<u32>,
-    overlap: Option<f32>,
-    overlap_x: Option<f32>,
-    overlap_y: Option<f32>,
-    #[serde(alias = "fullImagePass")]
-    full_image: bool,
-    tile_batch: usize,
-    merge_metric: TileMergeMetric,
-    #[serde(alias = "mergeIou")]
-    merge_threshold: f32,
-    merge_fusion: BoxFusion,
-    class_agnostic: bool,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    preset: Option<InferencePreset>,
-    rect: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    head: Option<HeadMode>,
-    fusion: Option<BoxFusion>,
-    fusion_iou: Option<f32>,
-    score: Option<ScoreRule>,
-    #[serde(default, deserialize_with = "deserialize_opt_nms_kind")]
-    nms_kind: Option<NmsKind>,
-    iou_alpha: Option<f32>,
-    iou_rank_blend: Option<f32>,
-    refine_edges: Option<bool>,
-}
-
-impl Default for TileDetectOptionsRaw {
-    fn default() -> Self {
-        let def = TileConfig::default();
-        Self {
-            conf: None,
-            iou: None,
-            max_det: None,
-            per_class_conf: None,
-            conf_inclusive: false,
-            tile_size: None,
-            tile_width: None,
-            tile_height: None,
-            overlap: None,
-            overlap_x: None,
-            overlap_y: None,
-            full_image: def.full_image,
-            tile_batch: def.tile_batch,
-            merge_metric: def.merge_metric,
-            merge_threshold: def.merge_threshold,
-            merge_fusion: def.merge_fusion,
-            class_agnostic: def.class_agnostic,
-            preset: None,
-            rect: None,
-            head: None,
-            fusion: None,
-            fusion_iou: None,
-            score: None,
-            nms_kind: None,
-            iou_alpha: None,
-            iou_rank_blend: None,
-            refine_edges: None,
-        }
+define_detect_options! {
+    /// Per-call options for SAHI tiled inference ([`Detector::detect_tiled`]).
+    pub struct TileDetectOptions(TileDetectOptionsRaw) {
+        let defaults = TileConfig::default();
+        /// Convenience square tile size in pixels (`tileWidth` / `tileHeight` override it when set; default `640`).
+        pub tile_size: Option<u32> = None,
+        /// Target tile width in pixels (defaults to `tileSize`, or `640`).
+        pub tile_width: Option<u32> = None,
+        /// Target tile height in pixels (defaults to `tileSize`, or `640`).
+        pub tile_height: Option<u32> = None,
+        /// Convenience symmetric overlap ratio in `[0, 1)` (`overlapX` / `overlapY` override it; default `0.2`).
+        pub overlap: Option<f32> = None,
+        /// Horizontal overlap ratio between adjacent tiles in `[0, 1)`.
+        pub overlap_x: Option<f32> = None,
+        /// Vertical overlap ratio between adjacent tiles in `[0, 1)`.
+        pub overlap_y: Option<f32> = None,
+        /// Also run a full-image pass alongside the tiles to preserve large boundary-spanning objects (default `true`).
+        @raw(serde(alias = "fullImagePass"))
+        pub full_image: bool = defaults.full_image,
+        /// Maximum cropped tiles predicted per WebGPU batch, at least `1` (default `8`).
+        pub tile_batch: usize = defaults.tile_batch,
+        /// Cross-tile merge overlap metric: `"ios"` (default) or `"iou"`.
+        pub merge_metric: TileMergeMetric = defaults.merge_metric,
+        /// Cross-tile merge overlap threshold in `0..=1` (default `0.5`; also accepts JS alias `mergeIou`).
+        @raw(serde(alias = "mergeIou"))
+        pub merge_threshold: f32 = defaults.merge_threshold,
+        /// Cross-tile box fusion rule: `"vote"` (default), `"none"`, `"dfl"`, or `"sebf"`.
+        pub merge_fusion: BoxFusion = defaults.merge_fusion,
+        /// Merge overlapping detections across different classes (default `false`).
+        pub class_agnostic: bool = defaults.class_agnostic,
     }
 }
-
-impl_detect_options!(
-    TileDetectOptions,
-    TileDetectOptionsRaw,
-    tile_size,
-    tile_width,
-    tile_height,
-    overlap,
-    overlap_x,
-    overlap_y,
-    full_image,
-    tile_batch,
-    merge_metric,
-    merge_threshold,
-    merge_fusion,
-    class_agnostic
-);
 
 impl TileDetectOptions {
     /// Validate and resolve into a [`TileConfig`].
@@ -271,23 +141,21 @@ const MAX_BROWSER_TILE_BATCH_TENSOR_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BROWSER_TILED_DETECTIONS: usize = 200_000;
 
 fn effective_gpu_tile_batch(tiles: &[TileRect], requested: usize, imgsz: u32) -> usize {
-    let req = requested.max(1);
-    let max_crop_bytes = tiles
+    let req = requested.max(1) as u64;
+    let max_crop = tiles
         .iter()
         .map(|t| (t.width as u64).checked_mul(t.height as u64).and_then(|px| px.checked_mul(3)))
         .try_fold(0u64, |acc, b| b.map(|v| acc.max(v)));
-    let by_crop = match max_crop_bytes {
-        Some(0) => req as u64,
-        Some(b) => (MAX_BROWSER_TILE_BATCH_RGB_BYTES / b).max(1),
+    let canvas_f32 = (imgsz as u64).checked_mul(imgsz as u64).and_then(|px| px.checked_mul(3 * 4));
+    let cap_for = |bytes: Option<u64>, budget: u64| match bytes {
+        Some(0) => req,
+        Some(b) => (budget / b).max(1),
         None => 1,
     };
-    let canvas_f32_bytes = (imgsz as u64).checked_mul(imgsz as u64).and_then(|px| px.checked_mul(3 * 4));
-    let by_tensor = match canvas_f32_bytes {
-        Some(0) => req as u64,
-        Some(b) => (MAX_BROWSER_TILE_BATCH_TENSOR_BYTES / b).max(1),
-        None => 1,
-    };
-    let cap = (req as u64).min(by_crop).min(by_tensor).min(usize::MAX as u64);
+    let cap = req
+        .min(cap_for(max_crop, MAX_BROWSER_TILE_BATCH_RGB_BYTES))
+        .min(cap_for(canvas_f32, MAX_BROWSER_TILE_BATCH_TENSOR_BYTES))
+        .min(usize::MAX as u64);
     (cap as usize).max(1)
 }
 

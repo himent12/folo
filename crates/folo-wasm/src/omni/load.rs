@@ -1,21 +1,17 @@
 //! Byte loading for pixel-space and `WorldVae` latent-space FOLO-Omni models, plus WebGPU vs CPU
 //! backend placement with a 1-step Euler async-readback probe.
 
-use folo_core::DType;
-use folo_gpu::GpuContext;
 use folo_omni::{LatentOmniModel, OmniModel, OmniWeightsMeta, load_omni_weights_from_bytes};
-use folo_world::{OdeSolver, SampleConfig, load_world_vae_from_bytes};
+use folo_world::{SampleConfig, load_world_vae_from_bytes};
 
 use super::OmniRuntime;
 use super::engine::OmniEngine;
 use super::options::OmniLoadOptions;
-use super::step::probe_rollout_step_gpu;
-use crate::detector::{Backend, err};
+use crate::detector::err;
 use crate::runtime::{
-    SharedModel, apply_gpu_precision, cpu_precision_fallback, load_with_backend_fallback, neutral_action,
-    resolve_action_space, sample_config_from,
+    BuiltEngine, RuntimeMeta, SharedModel, build_runtime_engine, load_gpu_runtime,
+    load_owned_bytes_with_fallback, load_with_backend_fallback,
 };
-use crate::world::WorldPrecision;
 
 /// Maximum single-buffer allocation budget (256 MiB) for an omni checkpoint's frame, context, or memory.
 const MAX_OMNI_BUFFER_BYTES: usize = 256 * 1024 * 1024;
@@ -42,15 +38,10 @@ impl OmniRuntime {
             )
             .await;
         }
-        let mut raw = Some(bytes);
-        load_with_backend_fallback(
+        load_owned_bytes_with_fallback(
+            bytes,
             opts.backend,
-            |keep_source| {
-                let buf = if keep_source {
-                    raw.as_ref().expect("bytes available for first load").clone()
-                } else {
-                    raw.take().expect("bytes available for final load")
-                };
+            |buf| {
                 let (model, meta) = load_omni_weights_from_bytes(buf).map_err(err)?;
                 if model.config().latent_space {
                     return Err(
@@ -67,6 +58,24 @@ impl OmniRuntime {
         .await
     }
 
+    fn build_engine<M: OmniModel + 'static>(
+        model: M,
+        meta: &OmniWeightsMeta,
+        opts: &OmniLoadOptions,
+        wrap: fn(SharedModel<M>, SampleConfig, u64) -> folo_omni::Result<OmniEngine>,
+    ) -> Result<BuiltEngine<OmniEngine>, String> {
+        let params = model.num_parameters();
+        build_runtime_engine(
+            model,
+            params,
+            (meta.default_solver, meta.default_denoise_steps),
+            (opts.solver, opts.denoise_steps, opts.seed),
+            meta.action_space.as_ref(),
+            &meta.model.action,
+            wrap,
+        )
+    }
+
     fn build_cpu_model<M: OmniModel + 'static>(
         model: M,
         meta: OmniWeightsMeta,
@@ -75,76 +84,31 @@ impl OmniRuntime {
         wrap: fn(SharedModel<M>, SampleConfig, u64) -> folo_omni::Result<OmniEngine>,
     ) -> Result<Self, String> {
         model.eval();
-        let sample_cfg = sample_config_from(
-            meta.default_solver,
-            meta.default_denoise_steps,
-            opts.solver,
-            opts.denoise_steps,
-        )?;
-        let seed = opts.seed.unwrap_or(0);
-        let action_space = resolve_action_space(meta.action_space.as_ref(), &meta.model.action);
-        let params = model.num_parameters();
-        let engine = wrap(SharedModel::new(model), sample_cfg, seed).map_err(err)?;
-        Ok(Self::from_parts(
-            engine,
-            Backend::Cpu,
-            WorldPrecision::F32,
-            None,
-            fallback,
-            cpu_precision_fallback(opts.precision),
-            action_space,
-            meta.action_space.is_some(),
-            params,
-            seed,
-            opts.resolved_max_snapshots(),
-        ))
+        let built = Self::build_engine(model, &meta, opts, wrap)?;
+        let rm = RuntimeMeta::from_built(None, opts.precision, fallback, meta.action_space.is_some(), &built);
+        Ok(Self::from_parts(built.engine, rm, opts.resolved_max_snapshots()))
     }
 
     async fn load_gpu_model<M: OmniModel + 'static>(
-        mut model: M,
+        model: M,
         meta: OmniWeightsMeta,
         opts: &OmniLoadOptions,
         wrap: fn(SharedModel<M>, SampleConfig, u64) -> folo_omni::Result<OmniEngine>,
     ) -> Result<Self, String> {
-        let device = folo_gpu::init_async().await.map_err(err)?;
-        let ctx = GpuContext::shared().map_err(err)?;
-        let (precision, precision_fallback) =
-            apply_gpu_precision(&ctx, opts.precision, || model.to_dtype(DType::F16).map_err(err))?;
-        model.to_device(device).map_err(err)?;
-        model.eval();
-
-        let sample_cfg = sample_config_from(
-            meta.default_solver,
-            meta.default_denoise_steps,
-            opts.solver,
-            opts.denoise_steps,
-        )?;
-        let seed = opts.seed.unwrap_or(0);
-        let action_space = resolve_action_space(meta.action_space.as_ref(), &meta.model.action);
-        let params = model.num_parameters();
-
-        let mut engine = wrap(SharedModel::new(model), sample_cfg, seed).map_err(err)?;
-        let saved = engine.fork_rollout_state();
-        let probe_action = neutral_action(&engine.world_config().action);
-        let probe_step = engine
-            .step_rollout_with_config(&probe_action, &SampleConfig::new(OdeSolver::Euler, 1))
-            .map_err(|e| format!("test pass failed: {e}"))?;
-        probe_rollout_step_gpu(&ctx, &probe_step).await.map_err(|e| format!("test pass failed: {e}"))?;
-        engine.restore_rollout_state(&saved).map_err(err)?;
-
-        Ok(Self::from_parts(
-            engine,
-            Backend::Webgpu,
-            precision,
-            Some(ctx),
-            None,
-            precision_fallback,
-            action_space,
+        let (engine, rm) = load_gpu_runtime(
+            model,
+            opts.precision,
             meta.action_space.is_some(),
-            params,
-            seed,
-            opts.resolved_max_snapshots(),
-        ))
+            |m| Self::build_engine(m, &meta, opts, wrap),
+            OmniEngine::fork_rollout_state,
+            |e, a, sc| {
+                let s = e.step_rollout_with_config(a, sc)?;
+                Ok((s.frame, s.reward_tensor, s.done_logits))
+            },
+            |e, s| e.restore_rollout_state(&s),
+        )
+        .await?;
+        Ok(Self::from_parts(engine, rm, opts.resolved_max_snapshots()))
     }
 }
 

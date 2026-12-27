@@ -73,13 +73,12 @@ impl TrackerOptions {
         if !self.high_thresh.is_finite() || !(0.0..=1.0).contains(&self.high_thresh) {
             return Err(format!("track high_thresh must be finite and in [0, 1], got {}", self.high_thresh));
         }
-        let low_thresh = self.low_thresh.unwrap_or_else(|| def.low_thresh.min(self.high_thresh));
-        let new_track_thresh =
-            self.new_track_thresh.unwrap_or_else(|| def.new_track_thresh.max(self.high_thresh));
         let cfg = TrackConfig {
             high_thresh: self.high_thresh,
-            low_thresh,
-            new_track_thresh,
+            low_thresh: self.low_thresh.unwrap_or_else(|| def.low_thresh.min(self.high_thresh)),
+            new_track_thresh: self
+                .new_track_thresh
+                .unwrap_or_else(|| def.new_track_thresh.max(self.high_thresh)),
             match_iou: self.match_iou,
             second_match_iou: self.second_match_iou,
             tentative_match_iou: self.tentative_match_iou,

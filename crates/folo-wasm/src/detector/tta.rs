@@ -12,141 +12,32 @@
 //! - un-flips mirrored detections (`unflip_xyxy_h`) and merges all views deterministically via
 //!   [`folo_vision::tta::merge_tta_detections`].
 
-use std::collections::BTreeMap;
-
-use folo_api::InferencePreset;
-use folo_vision::fusion::{BoxFusion, ScoreRule};
-use folo_vision::model::HeadMode;
-use folo_vision::nms::{Detection, NmsKind};
+use folo_vision::fusion::BoxFusion;
+use folo_vision::nms::Detection;
 use folo_vision::preset::MultiViewMode;
 use folo_vision::tta::{TtaConfig, merge_tta_detections, unflip_xyxy_h};
-use serde::{Deserialize, Deserializer};
 
 use crate::simd::flip_rgba_h;
 
-use super::options::{
-    deserialize_name, deserialize_opt_nms_kind, deserialize_per_class_conf, impl_detect_options,
-};
+use super::options::define_detect_options;
 use super::{DetectResult, Detector, Instant, PooledRgb, PooledRgbaWork, TimingAcc, err, ms, validate_rgba};
 
-/// Per-call options for Test-Time Augmentation ([`Detector::detect_tta`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct TtaDetectOptions {
-    /// Score threshold in `0..=1` (default `0.25`; fallback for classes absent from `per_class_conf`).
-    pub conf: f32,
-    /// Per-view NMS IoU threshold in `0..=1` (default `0.7`).
-    pub iou: f32,
-    /// Maximum detections kept per view and after cross-view merging, at least `1` (default `300`).
-    pub max_det: usize,
-    /// Optional per-class confidence thresholds (`class_id -> conf`, each finite in `0..=1`).
-    pub per_class_conf: Option<BTreeMap<u32, f32>>,
-    /// Use inclusive (`score >= conf`) thresholding matching `folo val`'s calibrated F1 operating points
-    /// (default `false`: strict `score > conf`).
-    pub conf_inclusive: bool,
-    /// Also evaluate a horizontally flipped mirror at each scale (default `true`).
-    pub hflip: bool,
-    /// Multi-scale multipliers applied to the detector's `imgsz` (default `[0.83, 1.0, 1.17]`).
-    pub scales: Vec<f32>,
-    /// Cross-view merge IoU threshold in `0..=1` (defaults to resolved `iou` when omitted).
-    pub merge_iou: Option<f32>,
-    /// Cross-view box fusion rule: `"vote"` (default), `"none"`, `"dfl"`, or `"sebf"`.
-    pub merge_fusion: BoxFusion,
-    /// Merge overlapping detections across different classes (default `false`).
-    pub class_agnostic: bool,
-    /// Inference preset (`fast`, `balanced`, or `accurate`).
-    pub preset: Option<InferencePreset>,
-    /// Rectangular stride-32 letterboxing (`Some(false)` forces square; default `true`).
-    pub rect: Option<bool>,
-    /// Optional evaluation head branch override (`o2m` or `o2o`).
-    pub head: Option<HeadMode>,
-    /// Optional per-view post-NMS box fusion override.
-    pub fusion: Option<BoxFusion>,
-    /// Optional per-view box fusion cluster IoU threshold in `0..=1`.
-    pub fusion_iou: Option<f32>,
-    /// Optional per-view post-NMS score rescoring rule override.
-    pub score: Option<ScoreRule>,
-    /// Optional per-view NMS suppression rule override.
-    pub nms_kind: Option<NmsKind>,
-    /// Optional FOLO v2 localization-quality fusion exponent in `[0, 1)`.
-    pub iou_alpha: Option<f32>,
-    /// Optional post-rank IoU logit calibration blend weight in `0..=1` (requires `iou_alpha == 0.0`).
-    pub iou_rank_blend: Option<f32>,
-    /// Optional RGB edge refinement flag (explicit `true` is rejected in TTA mode).
-    pub refine_edges: Option<bool>,
-    /// True when `conf` was supplied explicitly (even if equal to `0.25`).
-    pub conf_explicit: bool,
-    /// True when `iou` was supplied explicitly (even if equal to `0.70`).
-    pub iou_explicit: bool,
-    /// True when `max_det` was supplied explicitly (even if equal to `300`).
-    pub max_det_explicit: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct TtaDetectOptionsRaw {
-    conf: Option<f32>,
-    iou: Option<f32>,
-    max_det: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_per_class_conf")]
-    per_class_conf: Option<BTreeMap<u32, f32>>,
-    conf_inclusive: bool,
-    hflip: bool,
-    scales: Vec<f32>,
-    merge_iou: Option<f32>,
-    merge_fusion: BoxFusion,
-    class_agnostic: bool,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    preset: Option<InferencePreset>,
-    rect: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    head: Option<HeadMode>,
-    fusion: Option<BoxFusion>,
-    fusion_iou: Option<f32>,
-    score: Option<ScoreRule>,
-    #[serde(default, deserialize_with = "deserialize_opt_nms_kind")]
-    nms_kind: Option<NmsKind>,
-    iou_alpha: Option<f32>,
-    iou_rank_blend: Option<f32>,
-    refine_edges: Option<bool>,
-}
-
-impl Default for TtaDetectOptionsRaw {
-    fn default() -> Self {
-        let def = TtaConfig::default();
-        Self {
-            conf: None,
-            iou: None,
-            max_det: None,
-            per_class_conf: None,
-            conf_inclusive: false,
-            hflip: def.hflip,
-            scales: def.scales,
-            merge_iou: def.merge_iou,
-            merge_fusion: def.merge_fusion,
-            class_agnostic: def.class_agnostic,
-            preset: None,
-            rect: None,
-            head: None,
-            fusion: None,
-            fusion_iou: None,
-            score: None,
-            nms_kind: None,
-            iou_alpha: None,
-            iou_rank_blend: None,
-            refine_edges: None,
-        }
+define_detect_options! {
+    /// Per-call options for Test-Time Augmentation ([`Detector::detect_tta`]).
+    pub struct TtaDetectOptions(TtaDetectOptionsRaw) {
+        let defaults = TtaConfig::default();
+        /// Also evaluate a horizontally flipped mirror at each scale (default `true`).
+        pub hflip: bool = defaults.hflip,
+        /// Multi-scale multipliers applied to the detector's `imgsz` (default `[0.83, 1.0, 1.17]`).
+        pub scales: Vec<f32> = defaults.scales,
+        /// Cross-view merge IoU threshold in `0..=1` (defaults to resolved `iou` when omitted).
+        pub merge_iou: Option<f32> = defaults.merge_iou,
+        /// Cross-view box fusion rule: `"vote"` (default), `"none"`, `"dfl"`, or `"sebf"`.
+        pub merge_fusion: BoxFusion = defaults.merge_fusion,
+        /// Merge overlapping detections across different classes (default `false`).
+        pub class_agnostic: bool = defaults.class_agnostic,
     }
 }
-
-impl_detect_options!(
-    TtaDetectOptions,
-    TtaDetectOptionsRaw,
-    hflip,
-    scales,
-    merge_iou,
-    merge_fusion,
-    class_agnostic
-);
 
 impl TtaDetectOptions {
     /// Validate and resolve into a [`TtaConfig`].

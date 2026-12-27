@@ -98,86 +98,45 @@ fn world_and_plan_options_validate_and_resolve_defaults() {
         (PlannerKind::Cem, 32, 8, 3, 99)
     );
 
-    let (small_cem, _) = WorldPlanOptions {
-        strategy: Some(WorldPlanStrategy::Cem),
-        branches: Some(4),
-        horizon: Some(2),
-        ..Default::default()
-    }
-    .resolve(&disc, &base, 0)
-    .unwrap();
+    let json_plan = |s: &str| serde_json::from_str::<WorldPlanOptions>(s).unwrap();
+    let (small_cem, _) =
+        json_plan(r#"{"strategy":"cem","branches":4,"horizon":2}"#).resolve(&disc, &base, 0).unwrap();
     assert_eq!((small_cem.num_samples, small_cem.num_elites), (4, 1));
-    assert_eq!(
-        WorldPlanOptions { strategy: Some(WorldPlanStrategy::Mppi), ..Default::default() }
-            .resolve(&cont, &base, 0)
-            .unwrap()
-            .0
-            .iterations,
-        1
-    );
+    assert_eq!(json_plan(r#"{"strategy":"mppi"}"#).resolve(&cont, &base, 0).unwrap().0.iterations, 1);
 
-    let parsed: WorldPlanOptions = serde_json::from_str(
+    let parsed = json_plan(
         r#"{"strategy":"beam_search","horizon":3,"budget":12,"beamWidth":2,"discount":0.95,"noiseMode":"independent"}"#,
-    )
-    .unwrap();
+    );
     assert_eq!(
         (parsed.strategy, parsed.horizon, parsed.branches, parsed.beam_width, parsed.noise_mode),
         (Some(WorldPlanStrategy::Beam), Some(3), Some(12), Some(2), Some(WorldNoiseMode::Independent))
     );
 
-    for bad in [
-        WorldPlanOptions { horizon: Some(0), ..Default::default() },
-        WorldPlanOptions { branches: Some(0), ..Default::default() },
-        WorldPlanOptions { beam_width: Some(0), ..Default::default() },
-        WorldPlanOptions { iterations: Some(0), ..Default::default() },
-        WorldPlanOptions { elites: Some(0), ..Default::default() },
-        WorldPlanOptions { action_repeat: Some(0), ..Default::default() },
-        WorldPlanOptions { discount: Some(0.0), ..Default::default() },
-        WorldPlanOptions { discount: Some(1.1), ..Default::default() },
-        WorldPlanOptions { terminal_penalty: Some(-0.5), ..Default::default() },
-        WorldPlanOptions { temperature: Some(0.0), ..Default::default() },
-        WorldPlanOptions { momentum: Some(1.0), ..Default::default() },
-        WorldPlanOptions { init_std: Some(0.1), min_std: Some(0.2), ..Default::default() },
-        WorldPlanOptions {
-            strategy: Some(WorldPlanStrategy::Cem),
-            branches: Some(4),
-            elites: Some(5),
-            ..Default::default()
-        },
-        WorldPlanOptions {
-            strategy: Some(WorldPlanStrategy::Exhaustive),
-            horizon: Some(3),
-            branches: Some(10),
-            ..Default::default()
-        },
-        WorldPlanOptions { denoise_steps: Some(0), ..Default::default() },
-        WorldPlanOptions { cfg_scale: Some(-1.0), ..Default::default() },
-        WorldPlanOptions { horizon: Some(1_000_000_000), ..Default::default() },
-        WorldPlanOptions {
-            strategy: Some(WorldPlanStrategy::Beam),
-            beam_width: Some(2000),
-            ..Default::default()
-        },
-        WorldPlanOptions {
-            strategy: Some(WorldPlanStrategy::Cem),
-            branches: Some(4096),
-            horizon: Some(256),
-            action_repeat: Some(64),
-            ..Default::default()
-        },
-        WorldPlanOptions { denoise_steps: Some(128), ..Default::default() },
+    for bad_json in [
+        r#"{"horizon":0}"#,
+        r#"{"branches":0}"#,
+        r#"{"beamWidth":0}"#,
+        r#"{"iterations":0}"#,
+        r#"{"elites":0}"#,
+        r#"{"actionRepeat":0}"#,
+        r#"{"discount":0.0}"#,
+        r#"{"discount":1.1}"#,
+        r#"{"terminalPenalty":-0.5}"#,
+        r#"{"temperature":0.0}"#,
+        r#"{"momentum":1.0}"#,
+        r#"{"initStd":0.1,"minStd":0.2}"#,
+        r#"{"strategy":"cem","branches":4,"elites":5}"#,
+        r#"{"strategy":"exhaustive","horizon":3,"branches":10}"#,
+        r#"{"denoiseSteps":0}"#,
+        r#"{"cfgScale":-1.0}"#,
+        r#"{"horizon":1000000000}"#,
+        r#"{"strategy":"beam","beamWidth":2000}"#,
+        r#"{"strategy":"cem","branches":4096,"horizon":256,"actionRepeat":64}"#,
+        r#"{"denoiseSteps":128}"#,
     ] {
-        assert!(bad.resolve(&disc, &base, 0).is_err(), "{bad:?}");
+        assert!(json_plan(bad_json).resolve(&disc, &base, 0).is_err(), "{bad_json}");
     }
-    assert!(
-        WorldPlanOptions {
-            strategy: Some(WorldPlanStrategy::Exhaustive),
-            horizon: Some(1),
-            ..Default::default()
-        }
-        .resolve(&cont, &base, 0)
-        .is_err()
-    );
+    assert!(json_plan(r#"{"strategy":"exhaustive","horizon":1}"#).resolve(&cont, &base, 0).is_err());
 }
 
 #[test]
@@ -186,69 +145,37 @@ fn async_gpu_driver_matches_cpu_planner_and_enforces_txn_guards() {
     let frame = vec![128u8; 32 * 32 * 4];
     rt.reset_rgba(&[frame.as_slice()], 32, 32, Some(7)).unwrap();
 
-    for opts in [
-        WorldPlanOptions {
-            strategy: Some(WorldPlanStrategy::Exhaustive),
-            horizon: Some(2),
-            branches: Some(16),
-            warm_start: Some(false),
-            seed: Some(13),
-            ..Default::default()
-        },
-        WorldPlanOptions {
-            strategy: Some(WorldPlanStrategy::Beam),
-            horizon: Some(2),
-            beam_width: Some(2),
-            warm_start: Some(false),
-            seed: Some(13),
-            ..Default::default()
-        },
-        WorldPlanOptions {
-            strategy: Some(WorldPlanStrategy::Cem),
-            horizon: Some(2),
-            branches: Some(6),
-            elites: Some(2),
-            iterations: Some(2),
-            warm_start: Some(false),
-            seed: Some(13),
-            ..Default::default()
-        },
-        WorldPlanOptions {
-            strategy: Some(WorldPlanStrategy::Mppi),
-            horizon: Some(2),
-            branches: Some(6),
-            iterations: Some(2),
-            temperature: Some(0.5),
-            warm_start: Some(false),
-            seed: Some(13),
-            ..Default::default()
-        },
+    for opts_json in [
+        r#"{"strategy":"exhaustive","horizon":2,"branches":16,"warmStart":false,"seed":13}"#,
+        r#"{"strategy":"beam","horizon":2,"beamWidth":2,"warmStart":false,"seed":13}"#,
+        r#"{"strategy":"cem","horizon":2,"branches":6,"elites":2,"iterations":2,"warmStart":false,"seed":13}"#,
+        r#"{"strategy":"mppi","horizon":2,"branches":6,"iterations":2,"temperature":0.5,"warmStart":false,"seed":13}"#,
     ] {
+        let opts: WorldPlanOptions = serde_json::from_str(opts_json).unwrap();
         let cpu = pollster::block_on(rt.plan(opts.clone())).unwrap();
-        let gpu_drv = pollster::block_on(rt.plan_via_async_driver_for_test(opts.clone())).unwrap();
+        let gpu_drv = pollster::block_on(rt.plan_via_async_driver_for_test(opts)).unwrap();
         assert_eq!(
-            (
-                cpu.strategy,
-                &cpu.action,
-                cpu.action_index,
-                &cpu.action_name,
-                &cpu.action_sequence,
-                cpu.branches_evaluated,
-                cpu.imagined_steps
-            ),
-            (
-                gpu_drv.strategy,
-                &gpu_drv.action,
-                gpu_drv.action_index,
-                &gpu_drv.action_name,
-                &gpu_drv.action_sequence,
-                gpu_drv.branches_evaluated,
-                gpu_drv.imagined_steps
-            ),
-            "{opts:?}"
+            (cpu.strategy, &cpu.action, cpu.action_index, &cpu.action_name),
+            (gpu_drv.strategy, &gpu_drv.action, gpu_drv.action_index, &gpu_drv.action_name),
+            "{opts_json}"
         );
-        assert!((cpu.expected_return - gpu_drv.expected_return).abs() <= 1e-5, "{opts:?}");
-        assert!((cpu.survival_prob - gpu_drv.survival_prob).abs() <= 1e-5, "{opts:?}");
+        assert_eq!(
+            (&cpu.action_sequence, cpu.branches_evaluated, cpu.imagined_steps),
+            (&gpu_drv.action_sequence, gpu_drv.branches_evaluated, gpu_drv.imagined_steps),
+            "{opts_json}"
+        );
+        assert!(
+            cpu.expected_return.is_finite()
+                && gpu_drv.expected_return.is_finite()
+                && (cpu.expected_return - gpu_drv.expected_return).abs() <= 1e-5,
+            "{opts_json}"
+        );
+        assert!(
+            cpu.survival_prob.is_finite()
+                && gpu_drv.survival_prob.is_finite()
+                && (cpu.survival_prob - gpu_drv.survival_prob).abs() <= 1e-5,
+            "{opts_json}"
+        );
     }
     assert_eq!(rt.inner.borrow().engine.state().step, 0);
 
@@ -270,7 +197,7 @@ fn async_gpu_driver_matches_cpu_planner_and_enforces_txn_guards() {
 
     // Active `in_flight_gen` blocks overlapping step/plan while `fork()` still sees step 0; Drop clears it.
     let gen1 = rt.generation();
-    rt.inner.borrow_mut().in_flight_gen = Some(gen1);
+    rt.inner.borrow_mut().rt.in_flight_gen = Some(gen1);
     {
         let _guard = TxnGuard::new(&rt.inner, gen1);
         assert!(
@@ -284,10 +211,10 @@ fn async_gpu_driver_matches_cpu_planner_and_enforces_txn_guards() {
                 .contains("already in flight")
         );
         let h = rt.fork();
-        assert_eq!(rt.inner.borrow().snapshots.get(h).unwrap().state.step, 0);
+        assert_eq!(rt.inner.borrow().rt.snapshots.get(h).unwrap().state.step, 0);
         rt.drop_snapshot(h);
     }
-    assert_eq!(rt.inner.borrow().in_flight_gen, None);
+    assert_eq!(rt.inner.borrow().rt.in_flight_gen, None);
 
     // `plan_and_step` with invalid step options rejects upfront without stepping.
     let bad = pollster::block_on(rt.plan_and_step(
@@ -303,10 +230,10 @@ fn async_gpu_driver_matches_cpu_planner_and_enforces_txn_guards() {
     assert!(bad.contains("denoiseSteps") && rt.inner.borrow().engine.state().step == 0);
 
     // `reset_planner()` bumps epoch even when planner is checked out, and subsequent step succeeds.
-    let ep_before = rt.inner.borrow().planner_reset_epoch;
+    let ep_before = rt.inner.borrow().rt.planner_reset_epoch;
     let saved = rt.inner.borrow_mut().planner.take();
     rt.reset_planner();
-    assert_eq!(rt.inner.borrow().planner_reset_epoch, ep_before.wrapping_add(1));
+    assert_eq!(rt.inner.borrow().rt.planner_reset_epoch, ep_before.wrapping_add(1));
     rt.inner.borrow_mut().planner = saved;
     assert_eq!(pollster::block_on(rt.step_discrete(1, WorldStepOptions::default())).unwrap().step, 1);
 }

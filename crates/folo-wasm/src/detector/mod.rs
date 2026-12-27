@@ -234,12 +234,13 @@ impl Detector {
         }
 
         let (predictor, precision_fallback) = match opts.precision {
-            Some(Precision::Int8) => {
-                let model = VisionDetector::from_file_int8(&file).map_err(err)?;
-                (Predictor::from_detector(model, cfg.clone()).map_err(err)?, None)
-            }
+            Some(Precision::Int8) => (
+                Predictor::from_detector(VisionDetector::from_file_int8(&file).map_err(err)?, cfg.clone())
+                    .map_err(err)?,
+                None,
+            ),
             None if has_quant => match VisionDetector::from_file_int8(&file) {
-                Ok(model) => (Predictor::from_detector(model, cfg.clone()).map_err(err)?, None),
+                Ok(m) => (Predictor::from_detector(m, cfg.clone()).map_err(err)?, None),
                 Err(e) => (
                     Predictor::from_detector_with_precision(
                         cpu_model(&file)?,

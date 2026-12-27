@@ -7,9 +7,9 @@ use wasm_bindgen::prelude::*;
 
 use crate::js_util::{
     bytes_of, checked_rgba_len, copy_exact_rgba, is_js_array, js_err, js_opt_bool, js_opt_f32, js_opt_u8,
-    parse_dim, parse_optional_seed, parse_required_world_step_options, parse_u32_handle, parse_world_action,
-    parse_world_load_options_with_vae, parse_world_plan_options, parse_world_step_options, read_js_array_len,
-    set_js_props, to_js,
+    parse_dim, parse_optional_seed, parse_required_world_step_options, parse_seed_or, parse_u32_handle,
+    parse_world_action, parse_world_load_options_with_vae, parse_world_plan_options,
+    parse_world_step_options, plan_and_step_to_js, read_js_array_len, set_js_props, to_js,
 };
 use crate::world::{WorldRuntime, WorldStepOutput};
 
@@ -92,8 +92,7 @@ impl FoloWorld {
     /// (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(js_name = resetEnv, skip_typescript)]
     pub fn reset_env(&self, env_id: &str, seed: Option<JsValue>) -> Result<Uint8Array, JsValue> {
-        let seed =
-            parse_optional_seed(seed.as_ref(), "resetEnv")?.unwrap_or_else(|| self.inner.default_seed());
+        let seed = parse_seed_or(seed.as_ref(), "resetEnv", self.inner.default_seed())?;
         Ok(Uint8Array::from(self.inner.reset_env(env_id, seed).map_err(js_err)?.as_slice()))
     }
 
@@ -126,10 +125,7 @@ impl FoloWorld {
             let p_opts = parse_world_plan_options(plan_options.as_ref())?;
             let s_opts = parse_world_step_options(step_options.as_ref())?;
             let out = inner.plan_and_step_at(p_opts, s_opts, Some(entry_gen)).await.map_err(js_err)?;
-            set_js_props(
-                "planAndStep",
-                &[("plan", to_js(&out.plan)?), ("step", step_output_to_js(out.step)?)],
-            )
+            plan_and_step_to_js(&out.plan, step_output_to_js(out.step)?)
         })
     }
 

@@ -4,8 +4,7 @@
 use folo_api::ScoredBox;
 use folo_core::{Tensor, no_grad};
 use folo_data::world::Action;
-use folo_gpu::GpuContext;
-use folo_omni::OmniRolloutStep;
+use folo_omni::{FoloOmniModel, FuturePyramid};
 use folo_vision::eval::validate_per_class_conf;
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2, fuse_cls_iou_scores};
 use folo_vision::model::{HeadMode, HeadOutput};
@@ -15,8 +14,8 @@ use super::OmniRuntime;
 use super::options::{OmniDetectOutput, OmniStepOptions, OmniStepOutput};
 use crate::detector::{DetectOptions, Instant, err, ms, rgba_to_image, validate_detect_params};
 use crate::runtime::{
-    TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_f32,
-    fit_frame_with_mode, is_finite_scored_box, step_shadow_env, validate_step_action,
+    TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_iou_f32,
+    fit_frame_with_mode, is_finite_scored_box, prepare_step_triplet, validate_step_action,
 };
 use crate::world::{WorldActionValue, neg_one_planar_to_rgba};
 
@@ -33,18 +32,7 @@ impl PreparedHead {
     pub(super) fn from_head_v2(head: HeadOutputV2) -> Result<Self, String> {
         let (mode, num_classes, num_anchors, batch) =
             (head.mode, head.num_classes, head.num_anchors(), head.batch());
-        let iou = match head.iou_raw.clone() {
-            Some(iou_t) => {
-                if iou_t.dims() != [batch, 1, num_anchors] {
-                    return Err(format!(
-                        "iou_raw {:?} does not match [{batch}, 1, {num_anchors}]",
-                        iou_t.dims()
-                    ));
-                }
-                Some(ensure_f32(&iou_t)?)
-            }
-            None => None,
-        };
+        let iou = head.iou_raw.as_ref().map(|iou_t| ensure_iou_f32(iou_t, batch, num_anchors)).transpose()?;
         let dec = {
             let _ng = no_grad();
             head.into_head_output().decoded_on_device().map_err(err)?
@@ -79,6 +67,45 @@ impl PreparedHead {
             .map(|(boxes, scores)| postprocess(&boxes, &scores, self.num_classes, nms, self.mode))
             .unwrap_or_default())
     }
+
+    pub(super) fn decode_opt(
+        head: Option<&Self>,
+        idx: Option<(usize, Option<usize>)>,
+        dl: &[Tensor],
+        nms: &NmsConfig,
+    ) -> Result<Vec<Detection>, String> {
+        match (head, idx) {
+            (Some(prep), Some((di, ii))) => prep.decode_host(&dl[di], ii.map(|i| &dl[i]), nms),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Decode a `HeadOutputV2` synchronously on CPU or prepare it for async WebGPU download.
+pub(super) fn split_head_for_backend(
+    head: HeadOutputV2,
+    is_gpu: bool,
+    nms: &NmsConfig,
+) -> Result<(Vec<Detection>, Option<PreparedHead>), String> {
+    if is_gpu {
+        Ok((Vec::new(), Some(PreparedHead::from_head_v2(head)?)))
+    } else {
+        Ok((head.detections(nms, DEFAULT_IOU_FUSION_ALPHA).map_err(err)?.pop().unwrap_or_default(), None))
+    }
+}
+
+/// Decode an optional [`FuturePyramid`] on CPU or prepare its [`PreparedHead`] on WebGPU.
+pub(super) fn decode_future_for_backend(
+    omni: &FoloOmniModel,
+    fp: Option<&FuturePyramid>,
+    pixel_hw: [usize; 2],
+    is_gpu: bool,
+    nms: &NmsConfig,
+) -> Result<(Vec<Detection>, Option<PreparedHead>), String> {
+    let Some(fp) = fp else { return Ok((Vec::new(), None)) };
+    let _ng = no_grad();
+    let head = omni.decode_future_head_eval(fp, pixel_hw).map_err(err)?;
+    split_head_for_backend(head, is_gpu, nms)
 }
 
 impl OmniRuntime {
@@ -103,24 +130,17 @@ impl OmniRuntime {
             let _ng = no_grad();
             let x = inner.engine.encode_perception_frame(&fitted)?;
             let (head, _, _) = inner.engine.omni_model().forward_vision(&x).map_err(err)?;
-            if self.gpu.is_some() {
-                (frame_fit, class_names, device_str, None, Some(PreparedHead::from_head_v2(head)?))
-            } else {
-                let dets =
-                    head.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).map_err(err)?.pop().unwrap_or_default();
-                (frame_fit, class_names, device_str, Some(dets), None)
-            }
+            let (cpu_dets, gpu_head) = split_head_for_backend(head, self.meta.gpu.is_some(), &nms)?;
+            (frame_fit, class_names, device_str, cpu_dets, gpu_head)
         };
 
-        let dets = match (cpu_dets, gpu_head, &self.gpu) {
-            (Some(d), _, _) => d,
-            (None, Some(prep), Some(ctx)) => {
-                let mut batch = TensorDownloadBatch::with_capacity(2);
-                let (di, ii) = prep.push_to(&mut batch);
-                let dl = batch.download(ctx).await?;
-                prep.decode_host(&dl[di], ii.map(|i| &dl[i]), &nms)?
-            }
-            _ => return Err("detect_rgba: internal backend mismatch".into()),
+        let dets = if let (Some(prep), Some(ctx)) = (&gpu_head, &self.meta.gpu) {
+            let mut batch = TensorDownloadBatch::with_capacity(2);
+            let idx = prep.push_to(&mut batch);
+            let dl = batch.download(ctx).await?;
+            PreparedHead::decode_opt(Some(prep), Some(idx), &dl, &nms)?
+        } else {
+            cpu_dets
         };
 
         let mut boxes = detections_to_scored_boxes(&dets, &class_names);
@@ -130,7 +150,7 @@ impl OmniRuntime {
             height,
             boxes,
             timing_ms: ms(t0),
-            backend: self.backend,
+            backend: self.meta.backend,
             device: device_str,
         })
     }
@@ -158,93 +178,62 @@ impl OmniRuntime {
             step_gen,
             next_state,
             step_num,
-            width,
-            height,
+            [width, height],
             class_names,
-            frame_t,
-            reward_t,
-            done_t,
-            cpu_dets,
-            gpu_head,
+            (frame_t, reward_t, done_t),
+            (cpu_dets, gpu_head),
         ) = {
             let mut inner = self.inner.borrow_mut();
-            if let Some(eg) = expected_gen
-                && inner.generation != eg
-            {
-                return Err("step cancelled by concurrent reset or restore".into());
-            }
-            if inner.in_flight_gen.is_some() {
-                return Err(
-                    "step: another step or plan is already in flight; await it before calling step() again"
-                        .into(),
-                );
-            }
+            let step_gen = inner.rt.check_entry(
+                expected_gen,
+                "step",
+                "step: another step or plan is already in flight; await it before calling step() again",
+            )?;
             let sample_cfg = opts.resolve_sample_config(inner.engine.sample_config())?;
-            validate_step_action(&action, &inner.engine.world_config().action, inner.shadow_env.as_deref())?;
-            let [w, h] = inner.engine.world_config().image_size;
+            validate_step_action(
+                &action,
+                &inner.engine.world_config().action,
+                inner.rt.shadow_env.as_deref(),
+            )?;
+            let size = inner.engine.world_config().image_size;
             let class_names = inner.engine.omni_config().class_names.clone();
             let prev_state = inner.engine.fork_rollout_state();
             let step_out = inner.engine.step_rollout_with_config(&action, &sample_cfg).map_err(err)?;
             let next_state = inner.engine.fork_rollout_state();
             inner.engine.restore_rollout_state(&prev_state).map_err(err)?;
 
-            let frame_t = ensure_f32(&step_out.frame)?;
-            let reward_t = step_out.reward_tensor.as_ref().map(ensure_f32).transpose()?;
-            let done_t = step_out.done_logits.as_ref().map(ensure_f32).transpose()?;
-
-            let (cpu_dets, gpu_head) = if decode_anticipated && let Some(ref fp) = step_out.future_pyramid {
-                let _ng = no_grad();
-                let head = inner
-                    .engine
-                    .omni_model()
-                    .decode_future_head_eval(fp, [h as usize, w as usize])
-                    .map_err(err)?;
-                if self.gpu.is_some() {
-                    (None, Some(PreparedHead::from_head_v2(head)?))
-                } else {
-                    let dets = head
-                        .detections(&nms, DEFAULT_IOU_FUSION_ALPHA)
-                        .map_err(err)?
-                        .pop()
-                        .unwrap_or_default();
-                    (Some(dets), None)
-                }
+            let triplet = prepare_step_triplet(
+                &step_out.frame,
+                step_out.reward_tensor.as_ref(),
+                step_out.done_logits.as_ref(),
+            )?;
+            let dets_pair = if decode_anticipated {
+                decode_future_for_backend(
+                    inner.engine.omni_model(),
+                    step_out.future_pyramid.as_ref(),
+                    [size[1] as usize, size[0] as usize],
+                    self.meta.gpu.is_some(),
+                    &nms,
+                )?
             } else {
-                (Some(Vec::new()), None)
+                (Vec::new(), None)
             };
-
-            let step_gen = inner.generation;
-            inner.in_flight_gen = Some(step_gen);
-            (
-                step_gen,
-                next_state,
-                step_out.step,
-                w,
-                h,
-                class_names,
-                frame_t,
-                reward_t,
-                done_t,
-                cpu_dets,
-                gpu_head,
-            )
+            inner.rt.in_flight_gen = Some(step_gen);
+            (step_gen, next_state, step_out.step, size, class_names, triplet, dets_pair)
         };
         let txn = TxnGuard::new(&self.inner, step_gen);
 
-        let (frame_host, reward_host, done_host, anticipated_dets) = if let Some(ctx) = &self.gpu {
+        let (frame_host, reward_host, done_host, anticipated_dets) = if let Some(ctx) = &self.meta.gpu {
             let mut batch = TensorDownloadBatch::with_capacity(5);
             let fi = batch.push(&frame_t);
             let ri = batch.push_opt(reward_t.as_ref());
             let di = batch.push_opt(done_t.as_ref());
             let hi = gpu_head.as_ref().map(|h| h.push_to(&mut batch));
             let dl = batch.download(ctx).await?;
-            let ant = match (&gpu_head, hi) {
-                (Some(prep), Some((hdi, hii))) => prep.decode_host(&dl[hdi], hii.map(|i| &dl[i]), &nms)?,
-                _ => Vec::new(),
-            };
+            let ant = PreparedHead::decode_opt(gpu_head.as_ref(), hi, &dl, &nms)?;
             (dl[fi].clone(), ri.map(|i| dl[i].clone()), di.map(|i| dl[i].clone()), ant)
         } else {
-            (frame_t, reward_t, done_t, cpu_dets.unwrap_or_default())
+            (frame_t, reward_t, done_t, cpu_dets)
         };
 
         let rgba = neg_one_planar_to_rgba(&frame_host.to_vec::<f32>().map_err(err)?, width, height)?;
@@ -252,23 +241,14 @@ impl OmniRuntime {
         let (done_prob, done) = decode_done_host(done_host.as_ref())?;
         let anticipated_detections = detections_to_scored_boxes(&anticipated_dets, &class_names);
 
-        let shadow = {
+        let (shadow_rgba, shadow_reward, shadow_done) = {
             let mut inner = self.inner.borrow_mut();
-            if inner.generation != step_gen {
-                return Err("step cancelled by concurrent reset or restore".into());
-            }
+            inner.rt.check_gen(Some(step_gen), "step")?;
             inner.engine.restore_rollout_state(&next_state).map_err(err)?;
-            let sh =
-                inner.shadow_env.as_deref_mut().map(|env| step_shadow_env(env, &action, [width, height]));
-            inner.in_flight_gen = None;
-            sh
+            inner.rt.step_shadow_and_clear(&action, [width, height])
         };
         drop(txn);
 
-        let (shadow_rgba, shadow_reward, shadow_done) = match shadow {
-            Some((px, r, d)) => (Some(px), Some(r), Some(d)),
-            None => (None, None, None),
-        };
         Ok(OmniStepOutput {
             step: step_num,
             width,
@@ -284,18 +264,6 @@ impl OmniRuntime {
             step_ms: ms(t0),
         })
     }
-}
-
-pub(super) async fn probe_rollout_step_gpu(ctx: &GpuContext, step: &OmniRolloutStep) -> Result<(), String> {
-    let frame = ensure_f32(&step.frame)?;
-    let reward = step.reward_tensor.as_ref().map(ensure_f32).transpose()?;
-    let done = step.done_logits.as_ref().map(ensure_f32).transpose()?;
-    let mut batch = TensorDownloadBatch::with_capacity(3);
-    batch.push(&frame);
-    batch.push_opt(reward.as_ref());
-    batch.push_opt(done.as_ref());
-    batch.download(ctx).await?;
-    Ok(())
 }
 
 fn nms_from_detect_options(opts: &DetectOptions) -> Result<NmsConfig, String> {

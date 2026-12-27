@@ -3,20 +3,20 @@
 //! `iou_head`, `o2o`), quantized `int8`, `perClassConf` / `confInclusive`, `f16`, concurrent futures,
 //! and invalid input / JSON options rejection.
 
+#[macro_use]
+#[path = "../common/mod.rs"]
+mod common;
 mod presets;
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::OnceLock;
 use std::task::{Context, Poll, Waker};
 
-use folo_api::InferencePreset;
-use folo_core::{Tensor, no_grad, rng::Rng};
+use folo_api::{InferencePreset, ScoredBox};
+use folo_core::{Tensor, rng::Rng};
 use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
-use folo_nn::Module;
 use folo_nn::io::{ModelFile, Purpose, save_weights};
-use folo_test_support::TestDir;
 use folo_vision::fusion::BoxFusion;
 use folo_vision::model::HeadMode;
 use folo_vision::model::quant::{META_KEY, Method, calibrate, calibrate_v2};
@@ -26,39 +26,16 @@ use folo_vision::{
 };
 use folo_wasm::detector::rgba_to_image;
 use folo_wasm::{
-    Backend, BackendChoice, DetectOptions, Detector, LoadOptions, Precision, TileDetectOptions,
-    TtaDetectOptions,
+    Backend, BackendChoice, DetectOptions, DetectResult, Detector, LoadOptions, Precision, ProfileOptions,
+    ProfileResult, TileDetectOptions, TtaDetectOptions,
 };
 
-macro_rules! cached_bytes {
-    ($name:ident, $init:expr) => {
-        fn $name() -> Vec<u8> {
-            static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-            BYTES.get_or_init(|| $init).clone()
-        }
-    };
-}
+pub(crate) use common::{
+    assert_boxes_close_unordered as assert_boxes_close, assert_json_err_all, fill_cls_biases, from_json,
+    has_gpu, rgba_gradient as rgba, save_to_bytes, zero_cls_biases,
+};
 
-fn save_to_bytes<F: FnOnce(&std::path::Path)>(tag: &str, name: &str, write: F) -> Vec<u8> {
-    let dir = TestDir::new(tag);
-    let path = dir.join(name);
-    write(&path);
-    std::fs::read(&path).unwrap()
-}
-
-fn zero_cls_biases(m: &impl Module) {
-    let _g = no_grad();
-    for t in m.named_tensors() {
-        if ((t.name.starts_with("head.cls.") || t.name.starts_with("head.o2o."))
-            && t.name.ends_with(".out.bias"))
-            || (t.name.starts_with("head.o2o.") && t.name.ends_with(".cls.bias"))
-        {
-            t.tensor.copy_from(&t.tensor.zeros_like().unwrap()).unwrap();
-        }
-    }
-}
-
-cached_bytes!(model_bytes, {
+cached_bytes!(pub(crate) model_bytes, {
     let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), &mut Rng::seed(7)).unwrap();
     m.set_classes(vec!["circle".into(), "square".into(), "triangle".into()]).unwrap();
     zero_cls_biases(&m);
@@ -74,8 +51,8 @@ fn make_folo2(head: HeadMode, iou_head: bool) -> Vec<u8> {
 }
 
 cached_bytes!(folo2_bytes, make_folo2(HeadMode::O2m, false));
-cached_bytes!(folo2_iou_bytes, make_folo2(HeadMode::O2m, true));
-cached_bytes!(folo2_o2o_bytes, make_folo2(HeadMode::O2o, false));
+cached_bytes!(pub(crate) folo2_iou_bytes, make_folo2(HeadMode::O2m, true));
+cached_bytes!(pub(crate) folo2_o2o_bytes, make_folo2(HeadMode::O2o, false));
 
 fn calib_inputs() -> Vec<Tensor> {
     let rgb = rgba_to_image(&rgba(160, 128), 160, 128).unwrap();
@@ -108,16 +85,6 @@ cached_bytes!(folo2_int8_bytes, quantize_v2(folo2_bytes(), "wasm-int8-v2"));
 cached_bytes!(folo2_iou_int8_bytes, quantize_v2(folo2_iou_bytes(), "wasm-int8-v2-iou"));
 cached_bytes!(folo2_o2o_int8_bytes, quantize_v2(folo2_o2o_bytes(), "wasm-int8-v2-o2o"));
 
-fn rgba(w: u32, h: u32) -> Vec<u8> {
-    (0..h)
-        .flat_map(|y| {
-            (0..w).flat_map(move |x| {
-                [(x * 255 / w) as u8, (y * 255 / h) as u8, ((x + y) % 256) as u8, (x % 7) as u8]
-            })
-        })
-        .collect()
-}
-
 fn default_opts() -> DetectOptions {
     DetectOptions {
         conf: 0.3,
@@ -128,7 +95,7 @@ fn default_opts() -> DetectOptions {
     }
 }
 
-fn load_det(
+pub(crate) fn load_det(
     bytes: Vec<u8>,
     backend: BackendChoice,
     precision: Option<Precision>,
@@ -138,6 +105,46 @@ fn load_det(
         bytes,
         LoadOptions { backend, model_id: Some("m_test".into()), imgsz: Some(imgsz), precision },
     ))
+}
+
+pub(crate) fn load_cpu(bytes: Vec<u8>, imgsz: u32) -> Detector {
+    load_det(bytes, BackendChoice::Cpu, Some(Precision::F32), imgsz).unwrap()
+}
+
+pub(crate) fn load_gpu(bytes: Vec<u8>, imgsz: u32) -> Detector {
+    load_det(bytes, BackendChoice::Webgpu, Some(Precision::F32), imgsz).unwrap()
+}
+
+pub(crate) fn pred_boxes(p: &Predictor, rgb: &Image) -> Vec<ScoredBox> {
+    p.predict(rgb).unwrap().scored_boxes(p.classes())
+}
+
+fn pred_tiled(p: &Predictor, rgb: &Image, opts: &TileDetectOptions) -> Vec<ScoredBox> {
+    p.predict_tiled(rgb, &opts.to_tile_config().unwrap()).unwrap().scored_boxes(p.classes())
+}
+
+fn pred_tta(p: &Predictor, rgb: &Image, opts: &TtaDetectOptions) -> Vec<ScoredBox> {
+    p.predict_tta(rgb, &opts.to_tta_config().unwrap()).unwrap().scored_boxes(p.classes())
+}
+
+pub(crate) fn run_detect(det: &Detector, img: &[u8], w: u32, h: u32, opts: DetectOptions) -> DetectResult {
+    pollster::block_on(det.detect(img, w, h, opts)).unwrap()
+}
+
+pub(crate) fn run_tiled(det: &Detector, img: &[u8], w: u32, h: u32, opts: TileDetectOptions) -> DetectResult {
+    pollster::block_on(det.detect_tiled(img, w, h, opts)).unwrap()
+}
+
+pub(crate) fn run_tta(det: &Detector, img: &[u8], w: u32, h: u32, opts: TtaDetectOptions) -> DetectResult {
+    pollster::block_on(det.detect_tta(img, w, h, opts)).unwrap()
+}
+
+pub(crate) fn run_profile(
+    det: &Detector,
+    probe: Option<(&[u8], u32, u32)>,
+    opts: ProfileOptions,
+) -> ProfileResult {
+    pollster::block_on(det.profile(probe, opts)).unwrap()
 }
 
 fn make_predictor(bytes: Vec<u8>, gpu: bool, int8: bool, imgsz: u32, opts: &DetectOptions) -> Predictor {
@@ -169,14 +176,39 @@ fn make_predictor(bytes: Vec<u8>, gpu: bool, int8: bool, imgsz: u32, opts: &Dete
     p
 }
 
+pub(crate) struct TestFrame {
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) img: Vec<u8>,
+    pub(crate) rgb: Image,
+}
+
+impl TestFrame {
+    pub(crate) fn new(w: u32, h: u32) -> Self {
+        let img = rgba(w, h);
+        let rgb = rgba_to_image(&img, w, h).unwrap();
+        Self { w, h, img, rgb }
+    }
+    pub(crate) fn detect(&self, det: &Detector, opts: DetectOptions) -> DetectResult {
+        run_detect(det, &self.img, self.w, self.h, opts)
+    }
+    pub(crate) fn tiled(&self, det: &Detector, opts: TileDetectOptions) -> DetectResult {
+        run_tiled(det, &self.img, self.w, self.h, opts)
+    }
+    pub(crate) fn tta(&self, det: &Detector, opts: TtaDetectOptions) -> DetectResult {
+        run_tta(det, &self.img, self.w, self.h, opts)
+    }
+}
+
 fn tile_opts(opts: &DetectOptions, tile_size: u32) -> TileDetectOptions {
+    let DetectOptions { conf, iou, max_det, conf_inclusive, preset, .. } = *opts;
     TileDetectOptions {
-        conf: opts.conf,
-        iou: opts.iou,
-        max_det: opts.max_det,
+        conf,
+        iou,
+        max_det,
         per_class_conf: opts.per_class_conf.clone(),
-        conf_inclusive: opts.conf_inclusive,
-        preset: opts.preset,
+        conf_inclusive,
+        preset,
         tile_size: Some(tile_size),
         overlap: Some(0.25),
         full_image: true,
@@ -186,126 +218,138 @@ fn tile_opts(opts: &DetectOptions, tile_size: u32) -> TileDetectOptions {
 }
 
 fn tta_opts(opts: &DetectOptions, scales: Vec<f32>) -> TtaDetectOptions {
+    let DetectOptions { conf, iou, max_det, conf_inclusive, preset, .. } = *opts;
     TtaDetectOptions {
-        conf: opts.conf,
-        iou: opts.iou,
-        max_det: opts.max_det,
+        conf,
+        iou,
+        max_det,
         per_class_conf: opts.per_class_conf.clone(),
-        conf_inclusive: opts.conf_inclusive,
-        preset: opts.preset,
+        conf_inclusive,
+        preset,
         hflip: true,
         scales,
         ..Default::default()
     }
 }
 
-fn has_box_exact(boxes: &[folo_api::ScoredBox], b: &folo_api::ScoredBox) -> bool {
+fn has_box_exact(boxes: &[ScoredBox], b: &ScoredBox) -> bool {
     boxes.iter().any(|x| x.class == b.class && x.score.to_bits() == b.score.to_bits())
 }
 
+#[track_caller]
 #[allow(clippy::too_many_arguments)]
 fn assert_modes_match(
     label: &str,
     det: &Detector,
     pred: &Predictor,
-    img: &[u8],
-    rgb: &Image,
-    w: u32,
-    h: u32,
+    f: &TestFrame,
     opts: &DetectOptions,
     tile_size: u32,
     scales: &[f32],
     require_non_empty: bool,
-) -> (Vec<folo_api::ScoredBox>, Vec<folo_api::ScoredBox>, Vec<folo_api::ScoredBox>) {
-    let got = pollster::block_on(det.detect(img, w, h, opts.clone())).unwrap().response.boxes;
-    let want = pred.predict(rgb).unwrap().scored_boxes(pred.classes());
-    if require_non_empty {
-        assert!(!want.is_empty(), "{label}: single needs detections");
-    }
+) -> (Vec<ScoredBox>, Vec<ScoredBox>, Vec<ScoredBox>) {
+    let (got, want) = (f.detect(det, opts.clone()).response.boxes, pred_boxes(pred, &f.rgb));
+    assert!(!require_non_empty || !want.is_empty(), "{label}: single needs detections");
     assert_eq!(got, want, "{label}: single mismatch");
 
     let to = tile_opts(opts, tile_size);
-    let got_t = pollster::block_on(det.detect_tiled(img, w, h, to.clone())).unwrap().response.boxes;
-    let want_t = pred.predict_tiled(rgb, &to.to_tile_config().unwrap()).unwrap().scored_boxes(pred.classes());
-    assert_eq!(got_t, want_t, "{label}: tiled mismatch");
+    let got_t = f.tiled(det, to.clone()).response.boxes;
+    assert_eq!(got_t, pred_tiled(pred, &f.rgb, &to), "{label}: tiled mismatch");
 
     let ao = tta_opts(opts, scales.to_vec());
-    let got_a = pollster::block_on(det.detect_tta(img, w, h, ao.clone())).unwrap().response.boxes;
-    let want_a = pred.predict_tta(rgb, &ao.to_tta_config().unwrap()).unwrap().scored_boxes(pred.classes());
-    assert_eq!(got_a, want_a, "{label}: TTA mismatch");
+    let got_a = f.tta(det, ao.clone()).response.boxes;
+    assert_eq!(got_a, pred_tta(pred, &f.rgb, &ao), "{label}: TTA mismatch");
     (got, got_t, got_a)
 }
 
-fn has_gpu() -> bool {
-    matches!(folo_gpu::GpuContext::shared(), Ok(ctx) if ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-}
-
-fn assert_boxes_close(
-    got: &[folo_api::ScoredBox],
-    want: &[folo_api::ScoredBox],
-    score_tol: f32,
-    coord_tol: f32,
-    exact_len: bool,
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+fn assert_boundary_parity(
     label: &str,
+    det: &Detector,
+    bytes: &[u8],
+    is_gpu: bool,
+    int8: bool,
+    f: &TestFrame,
+    base_opts: &DetectOptions,
+    conf: f32,
+    pc: &BTreeMap<u32, f32>,
+    boundary: &ScoredBox,
+    mode: Option<usize>,
 ) {
-    assert!(!want.is_empty(), "{label}: needs reference boxes");
-    if exact_len {
-        assert_eq!(got.len(), want.len(), "{label}: count mismatch");
-    }
-    for w in want {
-        assert!(
-            got.iter().any(|b| b.class == w.class
-                && (b.score - w.score).abs() < score_tol
-                && [b.x1 - w.x1, b.y1 - w.y1, b.x2 - w.x2, b.y2 - w.y2].iter().all(|d| d.abs() < coord_tol)),
-            "{label}: no GPU box matches {w:?}"
-        );
-    }
+    let pair: Vec<_> = [false, true]
+        .into_iter()
+        .map(|conf_inclusive| {
+            let co =
+                DetectOptions { conf, per_class_conf: Some(pc.clone()), conf_inclusive, ..base_opts.clone() };
+            let p = make_predictor(bytes.to_vec(), is_gpu, int8, 128, &co);
+            let (got, want) = match mode {
+                None => {
+                    return assert_modes_match(
+                        &format!("{label}/inc={conf_inclusive}"),
+                        det,
+                        &p,
+                        f,
+                        &co,
+                        112,
+                        &[0.75, 1.0],
+                        false,
+                    )
+                    .0;
+                }
+                Some(0) => (f.detect(det, co).response.boxes, pred_boxes(&p, &f.rgb)),
+                Some(1) => {
+                    let to = tile_opts(&co, 112);
+                    (f.tiled(det, to.clone()).response.boxes, pred_tiled(&p, &f.rgb, &to))
+                }
+                Some(_) => {
+                    let ao = tta_opts(&co, vec![0.75, 1.0]);
+                    (f.tta(det, ao.clone()).response.boxes, pred_tta(&p, &f.rgb, &ao))
+                }
+            };
+            assert_eq!(got, want, "{label} mode={mode:?} inc={conf_inclusive}");
+            got
+        })
+        .collect();
+    assert!(!has_box_exact(&pair[0], boundary) && has_box_exact(&pair[1], boundary), "{label}: boundary");
 }
 
 #[test]
 fn cpu_v1_single_tiled_tta_json_and_scratch_reuse() {
     let bytes = model_bytes();
     let opts = default_opts();
-    let det = load_det(bytes.clone(), BackendChoice::Cpu, Some(Precision::F32), 256).unwrap();
-    let (w, h) = (200, 120);
-    let img = rgba(w, h);
-    let res = pollster::block_on(det.detect(&img, w, h, opts.clone())).unwrap();
+    let det = load_cpu(bytes.clone(), 256);
+    let f = TestFrame::new(200, 120);
+    let res = f.detect(&det, opts.clone());
     let p = make_predictor(bytes.clone(), false, false, 256, &opts);
-    let want = p.predict(&rgba_to_image(&img, w, h).unwrap()).unwrap().scored_boxes(p.classes());
+    let want = pred_boxes(&p, &f.rgb);
     assert!(!want.is_empty() && res.response.boxes == want);
     assert_eq!(
         (det.backend(), res.response.model_id.as_str(), res.response.device.as_str()),
         (Backend::Cpu, "m_test", "cpu")
     );
-    assert_eq!(
-        pollster::block_on(det.detect(&img, w, h, opts.clone())).unwrap().response.boxes,
-        res.response.boxes
-    );
+    assert_eq!(f.detect(&det, opts.clone()).response.boxes, res.response.boxes);
 
     let v = serde_json::to_value(&res).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(keys, ["backend", "boxes", "device", "effective", "image", "model_id", "timing"]);
-    let info = det.info();
+    let i = det.info();
     assert_eq!(
         (
-            info.family.as_str(),
-            info.arch.as_str(),
-            info.head_mode.as_str(),
-            info.has_o2o,
-            info.has_iou_head,
-            info.imgsz,
-            info.classes.len()
+            i.family.as_str(),
+            i.arch.as_str(),
+            i.head_mode.as_str(),
+            i.has_o2o,
+            i.has_iou_head,
+            i.imgsz,
+            i.classes.len()
         ),
         ("folo", "folo-n", "o2m", false, false, 256, 3)
     );
 
-    // Tiled & TTA variants at imgsz=128.
-    let det128 = load_det(bytes.clone(), BackendChoice::Cpu, Some(Precision::F32), 128).unwrap();
-    let p128 = make_predictor(bytes, false, false, 128, &opts);
-    let (tw, th) = (260, 180);
-    let timg = rgba(tw, th);
-    let trgb = rgba_to_image(&timg, tw, th).unwrap();
+    let (det128, p128) = (load_cpu(bytes.clone(), 128), make_predictor(bytes, false, false, 128, &opts));
+    let tf = TestFrame::new(260, 180);
     let base_t = tile_opts(&opts, 140);
     for (lbl, to, non_empty) in [
         ("full+ios+vote", base_t.clone(), true),
@@ -321,15 +365,11 @@ fn cpu_v1_single_tiled_tta_json_and_scratch_reuse() {
         ),
         ("single-tile", tile_opts(&opts, 512), false),
     ] {
-        let got = pollster::block_on(det128.detect_tiled(&timg, tw, th, to.clone())).unwrap().response.boxes;
-        let want =
-            p128.predict_tiled(&trgb, &to.to_tile_config().unwrap()).unwrap().scored_boxes(p128.classes());
+        let want = pred_tiled(&p128, &tf.rgb, &to);
         assert!(!non_empty || !want.is_empty(), "{lbl}");
-        assert_eq!(got, want, "{lbl}");
+        assert_eq!(tf.tiled(&det128, to).response.boxes, want, "{lbl}");
     }
-    let (aw, ah) = (180, 120);
-    let aimg = rgba(aw, ah);
-    let argb = rgba_to_image(&aimg, aw, ah).unwrap();
+    let af = TestFrame::new(180, 120);
     let base_a = TtaDetectOptions {
         merge_iou: Some(0.55),
         merge_fusion: BoxFusion::Vote,
@@ -344,19 +384,15 @@ fn cpu_v1_single_tiled_tta_json_and_scratch_reuse() {
         ),
         ("single-view", TtaDetectOptions { scales: vec![1.25], hflip: false, ..base_a }, false),
     ] {
-        let got = pollster::block_on(det128.detect_tta(&aimg, aw, ah, ao.clone())).unwrap().response.boxes;
-        let want =
-            p128.predict_tta(&argb, &ao.to_tta_config().unwrap()).unwrap().scored_boxes(p128.classes());
+        let want = pred_tta(&p128, &af.rgb, &ao);
         assert!(!non_empty || !want.is_empty(), "{lbl}");
-        assert_eq!((got, det128.info().imgsz), (want, 128), "{lbl}");
+        assert_eq!((af.tta(&det128, ao).response.boxes, det128.info().imgsz), (want, 128), "{lbl}");
     }
 }
 
 fn check_folo2_and_thresholds(backend: BackendChoice) {
     let is_gpu = backend == BackendChoice::Webgpu;
-    let (w, h) = (160, 128);
-    let img = rgba(w, h);
-    let rgb = rgba_to_image(&img, w, h).unwrap();
+    let f = TestFrame::new(160, 128);
     let opts = default_opts();
 
     for (label, bytes, want_family, want_head, want_o2o, want_iou) in [
@@ -366,114 +402,48 @@ fn check_folo2_and_thresholds(backend: BackendChoice) {
         ("folo2-o2o", folo2_o2o_bytes(), "folo2", "o2o", true, false),
     ] {
         let det = load_det(bytes.clone(), backend, Some(Precision::F32), 128).unwrap();
-        let info = det.info();
+        let i = det.info();
+        let want_b = if is_gpu { Backend::Webgpu } else { Backend::Cpu };
         assert_eq!(
-            (
-                det.backend(),
-                info.family.as_str(),
-                info.head_mode.as_str(),
-                info.has_o2o,
-                info.has_iou_head,
-                info.imgsz
-            ),
-            (
-                if is_gpu { Backend::Webgpu } else { Backend::Cpu },
-                want_family,
-                want_head,
-                want_o2o,
-                want_iou,
-                128
-            ),
+            (det.backend(), i.family.as_str(), i.head_mode.as_str(), i.has_o2o, i.has_iou_head, i.imgsz),
+            (want_b, want_family, want_head, want_o2o, want_iou, 128),
             "{label}"
         );
         let pred = make_predictor(bytes.clone(), is_gpu, false, 128, &opts);
-        assert_modes_match(label, &det, &pred, &img, &rgb, w, h, &opts, 112, &[0.75, 1.0], true);
+        assert_modes_match(label, &det, &pred, &f, &opts, 112, &[0.75, 1.0], true);
 
-        // perClassConf + confInclusive exact boundary (`>` vs `>=`), conf=0.0 inclusive, and empty map.
-        let probe = pollster::block_on(det.detect(
-            &img,
-            w,
-            h,
-            DetectOptions {
-                conf: 0.1,
-                iou: 0.7,
-                max_det: 60,
-                preset: Some(InferencePreset::Fast),
-                ..Default::default()
-            },
-        ))
-        .unwrap()
-        .response
-        .boxes;
+        let probe =
+            f.detect(&det, from_json(r#"{"conf":0.1,"iou":0.7,"maxDet":60,"preset":"fast"}"#)).response.boxes;
         let boundary = &probe[probe.len() / 2];
         let pc = BTreeMap::from([
             (boundary.class, boundary.score),
             ((boundary.class + 1) % 3, 0.9999),
             ((boundary.class + 2) % 3, 0.15),
         ]);
-        let mut pair = Vec::with_capacity(2);
-        for conf_inclusive in [false, true] {
-            let co = DetectOptions {
-                conf: 0.55,
-                iou: 0.7,
-                max_det: 40,
-                per_class_conf: Some(pc.clone()),
-                conf_inclusive,
-                preset: Some(InferencePreset::Fast),
-                ..Default::default()
-            };
-            let p = make_predictor(bytes.clone(), is_gpu, false, 128, &co);
-            pair.push(
-                assert_modes_match(
-                    &format!("{label}/{backend:?}/inc={conf_inclusive}"),
-                    &det,
-                    &p,
-                    &img,
-                    &rgb,
-                    w,
-                    h,
-                    &co,
-                    112,
-                    &[0.75, 1.0],
-                    false,
-                )
-                .0,
-            );
-        }
-        assert!(!has_box_exact(&pair[0], boundary) && has_box_exact(&pair[1], boundary), "{label}: boundary");
-
-        let zero = DetectOptions {
-            conf: 0.0,
-            iou: 0.7,
-            max_det: 15,
-            conf_inclusive: true,
-            preset: Some(InferencePreset::Fast),
-            ..Default::default()
-        };
-        let pz = make_predictor(bytes, is_gpu, false, 128, &zero);
-        assert_eq!(
-            pollster::block_on(det.detect(&img, w, h, zero)).unwrap().response.boxes,
-            pz.predict(&rgb).unwrap().scored_boxes(pz.classes())
+        assert_boundary_parity(
+            &format!("{label}/{backend:?}"),
+            &det,
+            &bytes,
+            is_gpu,
+            false,
+            &f,
+            &opts,
+            0.55,
+            &pc,
+            boundary,
+            None,
         );
 
-        let base = DetectOptions {
-            conf: 0.55,
-            iou: 0.7,
-            max_det: 40,
-            preset: Some(InferencePreset::Fast),
-            ..Default::default()
-        };
+        let zero = DetectOptions { conf: 0.0, max_det: 15, conf_inclusive: true, ..opts.clone() };
+        let pz = make_predictor(bytes, is_gpu, false, 128, &zero);
+        assert_eq!(f.detect(&det, zero).response.boxes, pred_boxes(&pz, &f.rgb));
+
+        let base = DetectOptions { conf: 0.55, ..opts.clone() };
         assert_eq!(
-            pollster::block_on(det.detect(
-                &img,
-                w,
-                h,
-                DetectOptions { per_class_conf: Some(BTreeMap::new()), ..base }
-            ))
-            .unwrap()
-            .response
-            .boxes,
-            pollster::block_on(det.detect(&img, w, h, base)).unwrap().response.boxes
+            f.detect(&det, DetectOptions { per_class_conf: Some(BTreeMap::new()), ..base.clone() })
+                .response
+                .boxes,
+            f.detect(&det, base).response.boxes
         );
     }
 }
@@ -485,9 +455,7 @@ fn cpu_folo2_variants_and_thresholds_match_predictor() {
 
 #[test]
 fn int8_variants_parity_overrides_and_fallbacks() {
-    let (w, h) = (160, 128);
-    let img = rgba(w, h);
-    let rgb = rgba_to_image(&img, w, h).unwrap();
+    let f = TestFrame::new(160, 128);
     let opts = default_opts();
 
     for (label, bytes, fam, head, o2o, iou) in [
@@ -499,16 +467,13 @@ fn int8_variants_parity_overrides_and_fallbacks() {
         let det = load_det(bytes.clone(), BackendChoice::Cpu, Some(Precision::Int8), 128).unwrap();
         let i = det.info();
         assert_eq!(
-            (
-                i.backend,
-                i.precision,
-                i.precision_fallback.is_none(),
-                i.family.as_str(),
-                i.head_mode.as_str(),
-                i.has_o2o,
-                i.has_iou_head
-            ),
-            (Backend::Cpu, Precision::Int8, true, fam, head, o2o, iou),
+            (i.backend, i.precision, i.precision_fallback.is_none()),
+            (Backend::Cpu, Precision::Int8, true),
+            "{label}"
+        );
+        assert_eq!(
+            (i.family.as_str(), i.head_mode.as_str(), i.has_o2o, i.has_iou_head),
+            (fam, head, o2o, iou),
             "{label}"
         );
         let auto_cpu = load_det(bytes.clone(), BackendChoice::Cpu, None, 128).unwrap();
@@ -520,66 +485,26 @@ fn int8_variants_parity_overrides_and_fallbacks() {
         assert!(auto_b.info().fallback.as_deref().is_some_and(|s| s.contains("CPU")));
 
         let p = make_predictor(bytes.clone(), false, true, 128, &opts);
-        let (single, tiled, tta) =
-            assert_modes_match(label, &det, &p, &img, &rgb, w, h, &opts, 112, &[0.75, 1.0], true);
-        assert_eq!(
-            pollster::block_on(auto_cpu.detect(&img, w, h, opts.clone())).unwrap().response.boxes,
-            single
-        );
-        assert_eq!(
-            pollster::block_on(auto_b.detect(&img, w, h, opts.clone())).unwrap().response.boxes,
-            single
-        );
+        let (single, tiled, tta) = assert_modes_match(label, &det, &p, &f, &opts, 112, &[0.75, 1.0], true);
+        assert_eq!(f.detect(&auto_cpu, opts.clone()).response.boxes, single);
+        assert_eq!(f.detect(&auto_b, opts.clone()).response.boxes, single);
 
-        for (mode, boundary) in [
-            ("single", &single[single.len() / 2]),
-            ("tiled", &tiled[tiled.len() / 2]),
-            ("TTA", &tta[tta.len() / 2]),
-        ] {
+        for (mode_idx, boundary) in
+            [(0usize, &single[single.len() / 2]), (1, &tiled[tiled.len() / 2]), (2, &tta[tta.len() / 2])]
+        {
             let pc = BTreeMap::from([(boundary.class, boundary.score), ((boundary.class + 1) % 3, 0.9999)]);
-            let mut pair = Vec::with_capacity(2);
-            for conf_inclusive in [false, true] {
-                let co =
-                    DetectOptions { conf: 0.5, per_class_conf: Some(pc.clone()), conf_inclusive, ..opts };
-                let pc_pred = make_predictor(bytes.clone(), false, true, 128, &co);
-                let (got, want) = match mode {
-                    "single" => (
-                        pollster::block_on(det.detect(&img, w, h, co)).unwrap().response.boxes,
-                        pc_pred.predict(&rgb).unwrap().scored_boxes(pc_pred.classes()),
-                    ),
-                    "tiled" => {
-                        let to = tile_opts(&co, 112);
-                        (
-                            pollster::block_on(det.detect_tiled(&img, w, h, to.clone()))
-                                .unwrap()
-                                .response
-                                .boxes,
-                            pc_pred
-                                .predict_tiled(&rgb, &to.to_tile_config().unwrap())
-                                .unwrap()
-                                .scored_boxes(pc_pred.classes()),
-                        )
-                    }
-                    _ => {
-                        let ao = tta_opts(&co, vec![0.75, 1.0]);
-                        (
-                            pollster::block_on(det.detect_tta(&img, w, h, ao.clone()))
-                                .unwrap()
-                                .response
-                                .boxes,
-                            pc_pred
-                                .predict_tta(&rgb, &ao.to_tta_config().unwrap())
-                                .unwrap()
-                                .scored_boxes(pc_pred.classes()),
-                        )
-                    }
-                };
-                assert_eq!(got, want, "{label} {mode} inc={conf_inclusive}");
-                pair.push(got);
-            }
-            assert!(
-                !has_box_exact(&pair[0], boundary) && has_box_exact(&pair[1], boundary),
-                "{label} {mode}"
+            assert_boundary_parity(
+                label,
+                &det,
+                &bytes,
+                false,
+                true,
+                &f,
+                &opts,
+                0.5,
+                &pc,
+                boundary,
+                Some(mode_idx),
             );
         }
     }
@@ -629,17 +554,11 @@ fn gpu_parity_f16_tiled_tta_and_folo2() {
     }
     let gpu = load_det(bytes.clone(), BackendChoice::Webgpu, Some(Precision::F32), 256).unwrap();
     let cpu = load_det(bytes.clone(), BackendChoice::Cpu, Some(Precision::F32), 256).unwrap();
-    let overflow = DetectOptions {
-        conf: 0.0,
-        iou: 0.7,
-        max_det: 50,
-        preset: Some(InferencePreset::Fast),
-        ..Default::default()
-    };
+    let overflow = DetectOptions { conf: 0.0, max_det: 50, ..default_opts() };
     for (lbl, w, h, o) in [("single", 160, 224, default_opts()), ("overflow", 256, 256, overflow)] {
         let img = rgba(w, h);
-        let g = pollster::block_on(gpu.detect(&img, w, h, o.clone())).unwrap();
-        let c = pollster::block_on(cpu.detect(&img, w, h, o)).unwrap();
+        let g = run_detect(&gpu, &img, w, h, o.clone());
+        let c = run_detect(&cpu, &img, w, h, o);
         assert_eq!((g.response.device.as_str(), g.backend), ("gpu:0", Backend::Webgpu));
         assert_boxes_close(&g.response.boxes, &c.response.boxes, 1e-3, 0.05, true, lbl);
     }
@@ -649,9 +568,8 @@ fn gpu_parity_f16_tiled_tta_and_folo2() {
         assert_eq!(gpu_f16.info().precision, Precision::F16);
         let img = rgba(160, 224);
         let opts = default_opts();
-        let g = pollster::block_on(gpu_f16.detect(&img, 160, 224, opts.clone())).unwrap();
-        let strong: Vec<_> = pollster::block_on(cpu_f16.detect(&img, 160, 224, opts.clone()))
-            .unwrap()
+        let g = run_detect(&gpu_f16, &img, 160, 224, opts.clone());
+        let strong: Vec<_> = run_detect(&cpu_f16, &img, 160, 224, opts.clone())
             .response
             .boxes
             .into_iter()
@@ -677,77 +595,84 @@ fn rejects_bad_inputs_parses_js_json_and_handles_concurrent_futures() {
         assert!(load_det(model_bytes(), BackendChoice::Cpu, Some(Precision::F32), bad_imgsz).is_err());
     }
 
-    let det = load_det(model_bytes(), BackendChoice::Cpu, Some(Precision::F32), 128).unwrap();
+    let det = load_cpu(model_bytes(), 128);
     let img = [0u8; 64];
+    for j in [r#"{"conf":1.5}"#, r#"{"iou":1.1}"#, r#"{"maxDet":0}"#] {
+        assert!(pollster::block_on(det.detect(&img, 4, 4, from_json(j))).is_err());
+    }
     for bad in [
-        DetectOptions { conf: 1.5, ..Default::default() },
         DetectOptions { conf: f32::NAN, ..Default::default() },
-        DetectOptions { iou: 1.1, ..Default::default() },
-        DetectOptions { max_det: 0, ..Default::default() },
         DetectOptions { per_class_conf: Some(BTreeMap::from([(0, 1.01)])), ..Default::default() },
     ] {
         assert!(pollster::block_on(det.detect(&img, 4, 4, bad)).is_err());
     }
+    for j in [
+        r#"{"tileSize":0}"#,
+        r#"{"tileWidth":0}"#,
+        r#"{"overlap":1.0}"#,
+        r#"{"tileBatch":0}"#,
+        r#"{"mergeThreshold":1.01}"#,
+    ] {
+        assert!(pollster::block_on(det.detect_tiled(&img, 4, 4, from_json(j))).is_err());
+    }
     for bad in [
-        TileDetectOptions { tile_size: Some(0), ..Default::default() },
-        TileDetectOptions { tile_width: Some(0), ..Default::default() },
-        TileDetectOptions { overlap: Some(1.0), ..Default::default() },
         TileDetectOptions { overlap_y: Some(f32::NEG_INFINITY), ..Default::default() },
-        TileDetectOptions { tile_batch: 0, ..Default::default() },
-        TileDetectOptions { merge_threshold: 1.01, ..Default::default() },
         TileDetectOptions { per_class_conf: Some(BTreeMap::from([(0, f32::NAN)])), ..Default::default() },
     ] {
         assert!(pollster::block_on(det.detect_tiled(&img, 4, 4, bad)).is_err());
     }
+    let tiny_tile = from_json(r#"{"tileSize":1,"overlap":0.0}"#);
     assert!(
-        pollster::block_on(det.detect_tiled(
-            &vec![0u8; 40_000],
-            100,
-            100,
-            TileDetectOptions { tile_size: Some(1), overlap: Some(0.0), ..Default::default() }
-        ))
-        .unwrap_err()
-        .contains("browser limit")
+        pollster::block_on(det.detect_tiled(&vec![0u8; 40_000], 100, 100, tiny_tile))
+            .unwrap_err()
+            .contains("browser limit")
     );
-    for bad in [
-        TtaDetectOptions { scales: vec![], ..Default::default() },
-        TtaDetectOptions { scales: vec![-0.5], ..Default::default() },
-        TtaDetectOptions { scales: vec![100.0], ..Default::default() },
-        TtaDetectOptions { merge_iou: Some(1.1), ..Default::default() },
-        TtaDetectOptions { per_class_conf: Some(BTreeMap::from([(0, -0.01)])), ..Default::default() },
-    ] {
-        assert!(pollster::block_on(det.detect_tta(&img, 4, 4, bad)).is_err());
+    for j in [r#"{"scales":[]}"#, r#"{"scales":[-0.5]}"#, r#"{"scales":[100.0]}"#, r#"{"mergeIou":1.1}"#] {
+        assert!(pollster::block_on(det.detect_tta(&img, 4, 4, from_json(j))).is_err());
     }
+    assert!(
+        pollster::block_on(det.detect_tta(
+            &img,
+            4,
+            4,
+            TtaDetectOptions { per_class_conf: Some(BTreeMap::from([(0, -0.01)])), ..Default::default() }
+        ))
+        .is_err()
+    );
 
-    // JS JSON options parsing + perClassConf strict rejection across all three option structs.
-    let d: DetectOptions = serde_json::from_str(
+    let d: DetectOptions = from_json(
         r#"{"conf":0.4,"maxDet":10,"perClassConf":{"0":0.25,"2":0.8},"confInclusive":true,"unknown":1}"#,
-    )
-    .unwrap();
+    );
     assert_eq!(
         (d.conf, d.max_det, d.conf_inclusive, d.per_class_conf),
         (0.4, 10, true, Some(BTreeMap::from([(0, 0.25), (2, 0.8)])))
     );
-    let l: LoadOptions =
-        serde_json::from_str(r#"{"backend":"webgpu","modelId":"m_1","imgsz":320,"precision":"int8"}"#)
-            .unwrap();
+    let l: LoadOptions = from_json(r#"{"backend":"webgpu","modelId":"m_1","imgsz":320,"precision":"int8"}"#);
     assert_eq!(
         (l.backend, l.model_id.as_deref(), l.imgsz, l.precision),
         (BackendChoice::Webgpu, Some("m_1"), Some(320), Some(Precision::Int8))
     );
     assert!(serde_json::from_str::<LoadOptions>(r#"{"precision":"f8"}"#).is_err());
-    let tc = serde_json::from_str::<TileDetectOptions>(r#"{"tileSize":320,"overlap":0.25,"mergeIou":0.45,"fullImagePass":false,"mergeMetric":"iou","mergeFusion":"sebf","classAgnostic":true,"tileBatch":4,"maxDet":50}"#).unwrap().to_tile_config().unwrap();
+    let tc = from_json::<TileDetectOptions>(
+        r#"{"tileSize":320,"overlap":0.25,"mergeIou":0.45,"fullImagePass":false,"mergeMetric":"iou","mergeFusion":"sebf","classAgnostic":true,"tileBatch":4,"maxDet":50}"#,
+    )
+    .to_tile_config()
+    .unwrap();
     assert_eq!(
         (tc.tile_width, tc.overlap_x, tc.full_image, tc.merge_metric, tc.merge_threshold, tc.merge_fusion),
         (320, 0.25, false, TileMergeMetric::Iou, 0.45, BoxFusion::Sebf)
     );
-    let ac = serde_json::from_str::<TtaDetectOptions>(r#"{"hflip":false,"scales":[0.75,1.0],"mergeIou":0.6,"mergeFusion":"none","classAgnostic":true,"maxDet":20}"#).unwrap().to_tta_config().unwrap();
+    let ac = from_json::<TtaDetectOptions>(
+        r#"{"hflip":false,"scales":[0.75,1.0],"mergeIou":0.6,"mergeFusion":"none","classAgnostic":true,"maxDet":20}"#,
+    )
+    .to_tta_config()
+    .unwrap();
     assert_eq!(
         (ac.hflip, ac.scales, ac.merge_iou, ac.merge_fusion),
         (false, vec![0.75, 1.0], Some(0.6), BoxFusion::None)
     );
 
-    for bad in [
+    let bad_json = [
         r#"{"perClassConf":[]}"#,
         r#"{"perClassConf":{"-1":0.5}}"#,
         r#"{"perClassConf":{"00":0.5}}"#,
@@ -759,11 +684,10 @@ fn rejects_bad_inputs_parses_js_json_and_handles_concurrent_futures() {
         r#"{"perClassConf":{"0":-1e-12}}"#,
         r#"{"perClassConf":{"0":null}}"#,
         r#"{"confInclusive":"true"}"#,
-    ] {
-        assert!(serde_json::from_str::<DetectOptions>(bad).is_err(), "{bad}");
-        assert!(serde_json::from_str::<TileDetectOptions>(bad).is_err(), "{bad}");
-        assert!(serde_json::from_str::<TtaDetectOptions>(bad).is_err(), "{bad}");
-    }
+    ];
+    assert_json_err_all::<DetectOptions>(&bad_json);
+    assert_json_err_all::<TileDetectOptions>(&bad_json);
+    assert_json_err_all::<TtaDetectOptions>(&bad_json);
 
     // Concurrent detect & detect_tta futures must not conflict.
     let backend = if has_gpu() { BackendChoice::Webgpu } else { BackendChoice::Cpu };
@@ -789,7 +713,7 @@ fn rejects_bad_inputs_parses_js_json_and_handles_concurrent_futures() {
         }
         std::thread::yield_now();
     }
-    let baseline = pollster::block_on(cdet.detect(&cimg, cw, ch, copts)).unwrap();
+    let baseline = run_detect(&cdet, &cimg, cw, ch, copts);
     assert_eq!(r_single.unwrap().response.boxes, baseline.response.boxes);
     assert!(!r_tta.unwrap().response.boxes.is_empty() && cdet.info().imgsz == 128);
 }

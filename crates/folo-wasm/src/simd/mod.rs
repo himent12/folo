@@ -334,16 +334,17 @@ fn box_hreduce_rgba32(col_sum: &[u32], dst: &mut [u8], w: usize, pw: usize, fx: 
         let n = (x1 - x0) as u32 * ny;
         let half = n / 2;
         let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-        for x in x0..x1 {
-            let q = x * 4;
-            sr += col_sum[q];
-            sg += col_sum[q + 1];
-            sb += col_sum[q + 2];
+        for px in col_sum[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+            sr += px[0];
+            sg += px[1];
+            sb += px[2];
         }
         let d = ox * 4;
-        dst[d] = ((sr + half) / n) as u8;
-        dst[d + 1] = ((sg + half) / n) as u8;
-        dst[d + 2] = ((sb + half) / n) as u8;
+        dst[d..d + 3].copy_from_slice(&[
+            ((sr + half) / n) as u8,
+            ((sg + half) / n) as u8,
+            ((sb + half) / n) as u8,
+        ]);
     }
 }
 
@@ -455,6 +456,12 @@ mod tests {
         out
     }
 
+    fn run_letterbox(rgba: &[u8], w: u32, h: u32, lb: &Letterbox, scratch: &mut RgbaScratch) -> Vec<f32> {
+        let mut out = vec![0.0f32; 3 * lb.out[0] as usize * lb.out[1] as usize];
+        letterbox_rgba_planar_f32_with_scratch(rgba, w, h, lb, PAD_VALUE, 1.0 / 255.0, &mut out, scratch);
+        out
+    }
+
     #[test]
     fn rgba_to_rgb_matches_scalar_across_lengths() {
         for n in [0usize, 1, 2, 3, 4, 15, 16, 17, 31, 32, 33, 67] {
@@ -467,7 +474,15 @@ mod tests {
 
     #[test]
     fn letterbox_rgba_matches_folo_data_bit_exact() {
-        const INV_255: f32 = 1.0 / 255.0;
+        let lb_for = |w, h, imgsz, rect: bool| {
+            Letterbox::compute(
+                w,
+                h,
+                imgsz,
+                imgsz,
+                &LetterboxOptions { stride: rect.then_some(32), ..Default::default() },
+            )
+        };
         let cases = [
             // Identity, upscaling, mild downscaling, heavy downscaling (box prefilter), extreme aspect, tiny 1x1
             (64u32, 64u32, 64u32, true),
@@ -482,31 +497,17 @@ mod tests {
             (1, 1, 32, true),
         ];
         // Verify the two single-axis cases truly exercise `[2, 1]` and `[1, 2]` box prefiltering.
-        let lb_x =
-            Letterbox::compute(192, 9, 96, 96, &LetterboxOptions { stride: Some(32), ..Default::default() });
+        let lb_x = lb_for(192, 9, 96, true);
         assert_eq!(resize_plan(192, 9, lb_x.resized[0], lb_x.resized[1]).prefilter, [2, 1]);
-        let lb_y =
-            Letterbox::compute(9, 192, 96, 96, &LetterboxOptions { stride: Some(32), ..Default::default() });
+        let lb_y = lb_for(9, 192, 96, true);
         assert_eq!(resize_plan(9, 192, lb_y.resized[0], lb_y.resized[1]).prefilter, [1, 2]);
         for (w, h, imgsz, rect) in cases {
             let rgba = pattern_rgba(w, h);
             let img = Image { width: w, height: h, data: rgb_vec(&rgba) };
-            let opts = LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() };
-            let lb = Letterbox::compute(w, h, imgsz, imgsz, &opts);
-            let plane = lb.out[0] as usize * lb.out[1] as usize;
-            let (mut want, mut got) = (vec![0.0f32; 3 * plane], vec![0.0f32; 3 * plane]);
-            lb.apply_planar_f32(&img, PAD_VALUE, INV_255, &mut want);
-            let mut scratch = RgbaScratch::default();
-            letterbox_rgba_planar_f32_with_scratch(
-                &rgba,
-                w,
-                h,
-                &lb,
-                PAD_VALUE,
-                INV_255,
-                &mut got,
-                &mut scratch,
-            );
+            let lb = lb_for(w, h, imgsz, rect);
+            let mut want = vec![0.0f32; 3 * lb.out[0] as usize * lb.out[1] as usize];
+            lb.apply_planar_f32(&img, PAD_VALUE, 1.0 / 255.0, &mut want);
+            let got = run_letterbox(&rgba, w, h, &lb, &mut RgbaScratch::default());
             assert_eq!(
                 got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -517,38 +518,15 @@ mod tests {
 
     #[test]
     fn letterbox_scratch_reuses_allocations_and_matches_exact_bits() {
-        const INV_255: f32 = 1.0 / 255.0;
         let (w, h) = (321u32, 217u32);
         let rgba = pattern_rgba(w, h);
         let lb =
             Letterbox::compute(w, h, 96, 96, &LetterboxOptions { stride: Some(32), ..Default::default() });
-        let plane = lb.out[0] as usize * lb.out[1] as usize;
         let mut scratch = RgbaScratch::default();
-        let (mut first, mut second) = (vec![0.0f32; 3 * plane], vec![0.0f32; 3 * plane]);
-
-        letterbox_rgba_planar_f32_with_scratch(
-            &rgba,
-            w,
-            h,
-            &lb,
-            PAD_VALUE,
-            INV_255,
-            &mut first,
-            &mut scratch,
-        );
+        let first = run_letterbox(&rgba, w, h, &lb, &mut scratch);
         let ptrs_before = (scratch.v_row.as_ptr(), scratch.box_col_sum.as_ptr(), scratch.box_out.as_ptr());
         assert!(!scratch.v_row.is_empty() && !scratch.box_col_sum.is_empty() && !scratch.box_out.is_empty());
-
-        letterbox_rgba_planar_f32_with_scratch(
-            &rgba,
-            w,
-            h,
-            &lb,
-            PAD_VALUE,
-            INV_255,
-            &mut second,
-            &mut scratch,
-        );
+        let second = run_letterbox(&rgba, w, h, &lb, &mut scratch);
         assert_eq!(
             ptrs_before,
             (scratch.v_row.as_ptr(), scratch.box_col_sum.as_ptr(), scratch.box_out.as_ptr()),

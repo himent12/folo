@@ -19,7 +19,7 @@ use folo_world::{
 
 use super::super::engine::BatchedWorldEngine;
 use super::beam_async::plan_beam_async;
-use super::sampling_async::{plan_cem_async, plan_mppi_async};
+use super::sampling_async::plan_sampling_async;
 use crate::detector::err;
 use crate::runtime::ensure_f32;
 
@@ -32,35 +32,25 @@ pub(super) enum AsyncWarmStart {
     MppiContinuous { nominal: Vec<Vec<f32>> },
 }
 
+fn shift_tail<T>(seq: &mut [T], tail: impl FnOnce() -> T) {
+    if let Some((last, _)) = seq.split_last_mut() {
+        let _ = last;
+        seq.rotate_left(1);
+        *seq.last_mut().expect("non-empty") = tail();
+    }
+}
+
 impl AsyncWarmStart {
     fn shift(&mut self, action_space: &ActionSpace) {
         match (self, action_space) {
-            (Self::Beam { nominal }, _) => {
-                if !nominal.is_empty() {
-                    nominal.rotate_left(1);
-                    if let Some(last) = nominal.last_mut() {
-                        *last = midpoint_action(action_space);
-                    }
-                }
-            }
+            (Self::Beam { nominal }, _) => shift_tail(nominal, || midpoint_action(action_space)),
             (Self::CemDiscrete { probs } | Self::MppiDiscrete { probs }, ActionSpace::Discrete { names }) => {
-                if !probs.is_empty() {
-                    probs.rotate_left(1);
-                    let u = 1.0 / names.len() as f32;
-                    if let Some(last) = probs.last_mut() {
-                        *last = vec![u; names.len()];
-                    }
-                }
+                shift_tail(probs, || vec![1.0 / names.len() as f32; names.len()]);
             }
             (
                 Self::CemContinuous { means: seq } | Self::MppiContinuous { nominal: seq },
                 ActionSpace::Continuous { dim, low, high, .. },
-            ) if !seq.is_empty() => {
-                seq.rotate_left(1);
-                if let Some(last) = seq.last_mut() {
-                    *last = (0..*dim).map(|d| midpoint_f32(low[d], high[d])).collect();
-                }
-            }
+            ) => shift_tail(seq, || midpoint_vec(*dim, low, high)),
             _ => {}
         }
     }
@@ -80,13 +70,8 @@ pub(crate) struct AsyncTrajectoryAccumulator {
 
 impl AsyncTrajectoryAccumulator {
     pub(crate) fn new(count: usize, discount: f32, terminal_penalty: f32, survival_weighting: bool) -> Self {
-        Self {
-            returns: vec![0.0; count],
-            survivals: vec![1.0; count],
-            discount: f64::from(discount),
-            terminal_penalty: f64::from(terminal_penalty),
-            survival_weighting,
-        }
+        Self::from_initial(vec![0.0; count], vec![1.0; count], discount, terminal_penalty, survival_weighting)
+            .expect("matching lengths")
     }
 
     pub(crate) fn from_initial(
@@ -132,17 +117,14 @@ impl AsyncTrajectoryAccumulator {
         let mut next_returns = Vec::with_capacity(n);
         let mut next_survivals = Vec::with_capacity(n);
         for b in 0..n {
-            let r = rewards[b];
-            let d_raw = done_probs[b];
-            let a_raw = alive_probs[b];
+            let (r, d_raw, a_raw) = (rewards[b], done_probs[b], alive_probs[b]);
             if !r.is_finite() || !d_raw.is_finite() || !a_raw.is_finite() {
                 return Err(format!(
                     "plan: branch {b} step {rollout_step} produced non-finite reward ({r}) or done_prob ({d_raw})"
                 ));
             }
-            let d = d_raw.clamp(0.0, 1.0);
-            let a = a_raw.clamp(0.0, 1.0);
-            let s = self.survivals[b];
+            let (d, a, s) = (d_raw.clamp(0.0, 1.0), a_raw.clamp(0.0, 1.0), self.survivals[b]);
+            // Match the native planner's grouping so a tied candidate stays tied.
             let step_val = if self.survival_weighting {
                 s * f64::from(r) - self.terminal_penalty * s * d
             } else {
@@ -176,15 +158,9 @@ pub(crate) fn decode_done_alive_probs_f64(l0: f32, l1: f32) -> Result<(f64, f64)
         return Err(format!("plan: produced non-finite done logits ({l0}, {l1})"));
     }
     let diff = f64::from(l0) - f64::from(l1);
-    let (p_done, p_alive) = if diff >= 0.0 {
-        let e = (-diff).exp();
-        let denom = 1.0 + e;
-        (e / denom, 1.0 / denom)
-    } else {
-        let e = diff.exp();
-        let denom = 1.0 + e;
-        (1.0 / denom, e / denom)
-    };
+    let (e, pos) = if diff >= 0.0 { ((-diff).exp(), true) } else { (diff.exp(), false) };
+    let (small, big) = (e / (1.0 + e), 1.0 / (1.0 + e));
+    let (p_done, p_alive) = if pos { (small, big) } else { (big, small) };
     Ok((p_done.clamp(0.0, 1.0), p_alive.clamp(0.0, 1.0)))
 }
 
@@ -296,17 +272,11 @@ impl GpuAsyncPlanner {
         let mut rng = Rng::seed(mix_seed(&[self.config.seed, effective_step, 0x4D50_4352]));
 
         let (result, next_ws) = match self.config.kind {
-            PlannerKind::Exhaustive => {
-                let r = plan_exhaustive_async(
-                    &mut self.engine,
-                    &root_state,
-                    &self.action_space,
-                    &self.config,
-                    gpu,
-                )
-                .await?;
-                (r, None)
-            }
+            PlannerKind::Exhaustive => (
+                plan_exhaustive_async(&mut self.engine, &root_state, &self.action_space, &self.config, gpu)
+                    .await?,
+                None,
+            ),
             PlannerKind::BeamSearch => {
                 let ws = match &shifted_ws {
                     Some(AsyncWarmStart::Beam { nominal }) => Some(nominal.as_slice()),
@@ -324,20 +294,9 @@ impl GpuAsyncPlanner {
                 .await?;
                 (r, Some(AsyncWarmStart::Beam { nominal: nom }))
             }
-            PlannerKind::Cem => {
-                plan_cem_async(
-                    &mut self.engine,
-                    &root_state,
-                    &self.action_space,
-                    &self.config,
-                    &mut rng,
-                    shifted_ws.as_ref(),
-                    gpu,
-                )
-                .await?
-            }
-            PlannerKind::Mppi => {
-                plan_mppi_async(
+            PlannerKind::Cem | PlannerKind::Mppi => {
+                plan_sampling_async(
+                    self.config.kind == PlannerKind::Mppi,
                     &mut self.engine,
                     &root_state,
                     &self.action_space,
@@ -377,6 +336,23 @@ fn ensure_f32_active(t: &Tensor, active: usize, batch: usize) -> Result<Tensor, 
     ensure_f32(&sliced)
 }
 
+fn push_checked_score_tensor(
+    t: Option<&Tensor>,
+    active: usize,
+    batch: usize,
+    valid_dims: impl Fn(&[usize]) -> bool,
+    err_msg: impl FnOnce(&[usize]) -> String,
+    tensors: &mut Vec<Tensor>,
+) -> Result<Option<usize>, String> {
+    let Some(t) = t else { return Ok(None) };
+    if !valid_dims(t.dims()) {
+        return Err(err_msg(t.dims()));
+    }
+    let idx = tensors.len();
+    tensors.push(ensure_f32_active(t, active, batch)?);
+    Ok(Some(idx))
+}
+
 pub(super) fn prepare_step_score_tensors(
     step: &BatchedRolloutStep,
     active: usize,
@@ -387,31 +363,22 @@ pub(super) fn prepare_step_score_tensors(
     if active > b {
         return Err(format!("plan: active_branches ({active}) exceeds step batch_size ({b})"));
     }
-    let reward_idx = match &step.reward_tensor {
-        Some(t) => {
-            if t.dims() != [b, 1] && t.dims() != [b] {
-                return Err(format!(
-                    "plan: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}",
-                    t.dims()
-                ));
-            }
-            let idx = tensors.len();
-            tensors.push(ensure_f32_active(t, active, b)?);
-            Some(idx)
-        }
-        None => None,
-    };
-    let done_idx = match &step.done_logits {
-        Some(t) => {
-            if t.dims() != [b, 2] {
-                return Err(format!("plan: expected done_logits shape [{b}, 2], got {:?}", t.dims()));
-            }
-            let idx = tensors.len();
-            tensors.push(ensure_f32_active(t, active, b)?);
-            Some(idx)
-        }
-        None => None,
-    };
+    let reward_idx = push_checked_score_tensor(
+        step.reward_tensor.as_ref(),
+        active,
+        b,
+        |d| d == [b, 1] || d == [b],
+        |d| format!("plan: expected reward_tensor shape [{b}, 1] or [{b}], got {d:?}"),
+        tensors,
+    )?;
+    let done_idx = push_checked_score_tensor(
+        step.done_logits.as_ref(),
+        active,
+        b,
+        |d| d == [b, 2],
+        |d| format!("plan: expected done_logits shape [{b}, 2], got {d:?}"),
+        tensors,
+    )?;
     Ok(StepScoreDownloadSpec { rollout_step, active_branches: active, reward_idx, done_idx })
 }
 
@@ -433,30 +400,29 @@ pub(super) async fn download_and_accumulate_steps(
     for spec in specs {
         let n = spec.active_branches;
         let rewards = match spec.reward_idx {
-            Some(idx) => {
-                let vals = downloaded[idx].to_vec::<f32>().map_err(err)?;
-                let mut out = Vec::with_capacity(n);
-                for (branch, raw) in vals.into_iter().enumerate() {
+            Some(idx) => downloaded[idx]
+                .to_vec::<f32>()
+                .map_err(err)?
+                .into_iter()
+                .enumerate()
+                .map(|(branch, raw)| {
                     if !raw.is_finite() {
                         return Err(format!(
                             "plan: branch {branch} produced non-finite symlog reward ({raw})"
                         ));
                     }
                     let dec = symexp_f32(raw);
-                    if !dec.is_finite() {
-                        return Err(format!("plan: branch {branch} symexp({raw}) overflowed f32"));
-                    }
-                    out.push(dec);
-                }
-                out
-            }
+                    dec.is_finite()
+                        .then_some(dec)
+                        .ok_or_else(|| format!("plan: branch {branch} symexp({raw}) overflowed f32"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
             None => vec![0.0; n],
         };
         let (done_probs_f64, alive_probs_f64) = match spec.done_idx {
             Some(idx) => {
                 let vals = downloaded[idx].to_vec::<f32>().map_err(err)?;
-                let mut dones = Vec::with_capacity(n);
-                let mut alives = Vec::with_capacity(n);
+                let (mut dones, mut alives) = (Vec::with_capacity(n), Vec::with_capacity(n));
                 for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
                     let (p_done, p_alive) = decode_done_alive_probs_f64(l0, l1).map_err(|_| {
                         format!("plan: branch {branch} produced non-finite done logits ({l0}, {l1})")
@@ -520,10 +486,7 @@ pub(super) async fn evaluate_trajectories_async(
             for seq in chunk {
                 step_actions.push(seq[h].clone());
             }
-            let pad = step_actions[0].clone();
-            while step_actions.len() < batch_size {
-                step_actions.push(pad.clone());
-            }
+            pad_actions(&mut step_actions, batch_size);
             for r in 0..repeat {
                 let rollout_step = h * repeat + r;
                 let step = engine.step_batch_latents(&step_actions).map_err(err)?;
@@ -613,11 +576,7 @@ pub(super) fn build_plan_result(
 }
 
 fn checked_pow_usize(base: usize, exp: usize) -> Option<usize> {
-    let mut acc = 1usize;
-    for _ in 0..exp {
-        acc = acc.checked_mul(base)?;
-    }
-    Some(acc)
+    (0..exp).try_fold(1usize, |acc, _| acc.checked_mul(base))
 }
 
 #[inline]
@@ -625,16 +584,41 @@ pub(super) fn midpoint_f32(lo: f32, hi: f32) -> f32 {
     (((f64::from(lo) + f64::from(hi)) * 0.5) as f32).clamp(lo, hi)
 }
 
+pub(super) fn midpoint_vec(dim: usize, low: &[f32], high: &[f32]) -> Vec<f32> {
+    (0..dim).map(|d| midpoint_f32(low[d], high[d])).collect()
+}
+
 fn midpoint_action(action_space: &ActionSpace) -> Action {
     match action_space {
         ActionSpace::Discrete { .. } => Action::Discrete(0),
-        ActionSpace::Continuous { dim, low, high, .. } => {
-            Action::Continuous((0..*dim).map(|d| midpoint_f32(low[d], high[d])).collect())
-        }
+        ActionSpace::Continuous { dim, low, high, .. } => Action::Continuous(midpoint_vec(*dim, low, high)),
     }
+}
+
+pub(super) fn pad_actions(step_actions: &mut Vec<Action>, batch_size: usize) {
+    if step_actions.len() < batch_size {
+        let pad = step_actions[0].clone();
+        step_actions.resize(batch_size, pad);
+    }
+}
+
+pub(super) fn sorted_indices(returns: &[f64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..returns.len()).collect();
+    order.sort_by(|&a, &b| cmp_desc_f64(returns[a], returns[b]).then_with(|| a.cmp(&b)));
+    order
 }
 
 #[inline]
 pub(super) fn cmp_desc_f64(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
+}
+
+#[test]
+fn survival_weighted_return_keeps_first_branch_on_native_tie() {
+    let mut acc =
+        AsyncTrajectoryAccumulator::from_initial(vec![0.0; 2], vec![0.2, 0.3], 0.99, 1.0, true).unwrap();
+    acc.accumulate_f64_probs(1, &[1.0; 2], &[0.4, 0.6], &[0.6, 0.4]).unwrap();
+    let scores = acc.returns_f64();
+    assert_eq!(scores[0].to_bits(), scores[1].to_bits());
+    assert_eq!(sorted_indices(scores), [0, 1]);
 }
