@@ -49,6 +49,7 @@ def discover_images(
     images_dir: Path, *, recursive: bool = False, allow_val: bool = False,
     val_stems: set[str] | None = None, limit: int | None = None,
 ) -> list[tuple[str, Path]]:
+    """Discover sorted `(rel_path, abs_path)` images under `images_dir`, enforcing val2017 leakage guards and optional limit."""
     if not images_dir.is_dir():
         raise FileNotFoundError(f"--images-dir does not exist or is not a directory: {images_dir}")
     check_val2017_guard([images_dir], allow_val=allow_val)

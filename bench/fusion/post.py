@@ -172,7 +172,7 @@ def postprocess(im, cfg):
         cs = (1.0 / (1.0 + np.exp(-lg))).astype(F32)
     ca, cc, cs = filter_candidates(ca, cc, cs, conf, max_cand)
     boxes, kind = box_net[ca], cfg.get("nms", "hard")
-    if kind == "hard": kept, scores = batched_nms(boxes, cs, cc, iou, max_det), None; scores = cs[kept]
+    if kind == "hard": kept = batched_nms(boxes, cs, cc, iou, max_det); scores = cs[kept]
     elif kind == "soft": kept, scores = soft_nms(boxes, cs, cc, cfg.get("soft_sigma", 0.5), conf, max_det)
     elif kind == "matrix": kept, scores = matrix_nms(boxes, cs, cc, cfg.get("matrix_sigma", 2.0), cfg.get("matrix_kernel", "gaussian"), conf, max_det)
     else: raise ValueError(kind)

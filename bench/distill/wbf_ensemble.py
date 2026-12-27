@@ -28,6 +28,7 @@ _NUMPY_GROUP_THRESHOLD = 24
 
 
 def validate_weights(weights: Sequence[float] | None, num_models: int) -> list[float]:
+    """Validate and normalize positive finite per-model weights, raising ValueError on mismatch or invalid values."""
     if num_models < 1:
         raise ValueError(f"At least 1 model input is required, got {num_models}")
     if weights is None:

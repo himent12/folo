@@ -92,7 +92,7 @@ def loss(p, data, center, gain, measure=False):
     quality, near = sig(out[:, 1:2]) - xp.exp(-xp.abs(off) * scale), sig(out[:, 2:3]) - xp.clip(1.0 - xp.abs(off) * 0.5 * scale, 0.0, 1.0)
     shrink = sig(out[:, 3:4]) - (xp.abs(off) > 0.5 / scale).astype(xp.float32)
     grad = xp.concatenate([loc, 0.45 * quality, 0.35 * near, 0.18 * shrink], axis=1) * ((0.5 + 0.85 * prob) * xp.sqrt(scale)) / len(data)
-    u, v = (grad @ P.T) * (r + h * (1 - r)), None
+    u = (grad @ P.T) * (r + h * (1 - r))
     v = adjoint(u @ U.T) * (s + a * (1 - s))
     if measure: print("loc", float(xp.abs(diff).mean()), "obj", float(xp.abs(quality).mean()), "step", float(out[:, 2].mean()), flush=True)
     return [x.T @ v, v.sum(0), linked.T @ u, u.sum(0), h.T @ grad, grad.sum(0)]

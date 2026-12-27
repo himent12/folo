@@ -96,7 +96,8 @@ WATCH = ContentionWatch()
 
 def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, float] | None:
     """Return the last observed load. A zero wait requests just one sample."""
-    t0, failures, deadline = time.perf_counter(), 0, time.perf_counter() + max_wait_s
+    t0, failures = time.perf_counter(), 0
+    deadline = t0 + max_wait_s
     load = foreign_gpu_load(max_wait_s if max_wait_s > 0 else None)
     while load != {} and (remaining := deadline - time.perf_counter()) > 0:
         if load is None:
@@ -249,11 +250,12 @@ def section_train_step(weights_dir: Path, quick: bool) -> list[dict]:
             m = YOLO(str(weights_dir / f"{name}.pt")).model.float().cuda().train()
             for p in m.parameters(): p.requires_grad_(True)
             m.args, n = get_cfg(), batch * per_img
+            bboxes = torch.cat([torch.rand(n, 2, generator=g) * 0.8 + 0.1, torch.rand(n, 2, generator=g) * 0.15 + 0.03], 1).cuda()
             targets = {
                 "img": torch.rand(batch, 3, IMGSZ, IMGSZ, generator=g).cuda(),
                 "batch_idx": torch.arange(batch).repeat_interleave(per_img).float().cuda(),
                 "cls": torch.randint(0, len(m.names), (n, 1), generator=g).float().cuda(),
-                "bboxes": torch.cat([torch.rand(n, 2, generator=g) * 0.8 + 0.1, torch.rand(n, 2, generator=g) * 0.15 + 0.03], 1).cuda(),
+                "bboxes": bboxes,
             }
             opt, scaler = torch.optim.SGD(m.parameters(), lr=1e-3, momentum=0.937, nesterov=True, weight_decay=5e-4), torch.amp.GradScaler("cuda", enabled=amp)
             torch.cuda.reset_peak_memory_stats()

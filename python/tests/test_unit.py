@@ -338,7 +338,7 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
         }
         self.assertIs(type(folo.ProfileReport.from_dict({"budget_ms": 50}).budget_ms), int)
         rep = folo.ProfileReport.from_dict(raw)
-        self.assertEqual((rep.arch, rep.probe_width, rep.probe_height, rep.checkpoint_profile), ("folo-n", 640, 426, "coco_o2m"))
+        self.assertEqual((rep.arch, rep.probe_width, rep.probe_height, rep.checkpoint_profile, len(rep.presets)), ("folo-n", 640, 426, "coco_o2m", 1))
         e = rep.presets[0]
         for got, want in ((e.fps, 50.0), (e.p95_ms, 23.0), (e.preprocess_ms, 1.0), (e.inference_ms, 18.0),
                           (e.postprocess_ms, 1.0), (e.mean_detections, 18.0), (e.effective.nms_sigma or 0.0, 0.5)):

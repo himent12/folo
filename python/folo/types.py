@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, Optional, Tuple, Type, TypeVar, Union, overload
+from typing import Any, Callable, ClassVar, Dict, Iterator, Optional, Tuple, Type, TypeVar, Union, overload
 
 _T = TypeVar("_T")
 
@@ -31,7 +31,7 @@ def _from_spec(
 
 
 class _BoxSequence:
-    _items_attr: str
+    _items_attr: ClassVar[str]
 
     def _items(self) -> Tuple[DetectionBox, ...]:
         return getattr(self, self._items_attr)
