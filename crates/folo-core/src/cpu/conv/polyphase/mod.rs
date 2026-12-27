@@ -487,7 +487,14 @@ impl Grid {
         // choice of convolution is independent of worker and tile counts.
         let peaks = [const { AtomicU32::new(0) }; MAX_CH];
 
-        let sp_cache = ((1 << 18) / (STAGES * (c + o).min(256))).max(NR) / NR * NR;
+        // With all output channels in one task, target 256 KiB of V + M per
+        // worker so concurrent blocks can share L2. One worker benefits from
+        // wider GEMMs. Keep the wider budget on AVX-512 too, so blocks can
+        // still pair adjacent NR panels. Larger grids split M below.
+        let split_output = c + o > 192;
+        let block_budget =
+            if threads > 1 && !split_output && !crate::cpu::gemm::uses_avx512() { 1 << 16 } else { 1 << 18 };
+        let sp_cache = (block_budget / (STAGES * (c + o).min(256))).max(NR) / NR * NR;
         let sp_spread = tiles.div_ceil(threads * 2).next_multiple_of(NR);
         let tb_single = sp_cache.min(sp_spread).clamp(NR, MAX_TILES);
         let blocks_single = tiles.div_ceil(tb_single);
@@ -586,10 +593,10 @@ impl Grid {
         }
 
         // Single-pass: each block owns private `v` and loops over L2-sized `o` parts (`1` when `m` fits).
-        let tb = if threads == 1 && c + o > 192 { tb2 } else { tb_single };
+        let tb = if threads == 1 && split_output { tb2 } else { tb_single };
         let blocks = tiles.div_ceil(tb);
         let vs = plane_stride(c, tb);
-        let oparts = if c + o > 192 { (STAGES * o * tb).div_ceil(M_SCRATCH_TARGET).clamp(1, pm) } else { 1 };
+        let oparts = if split_output { (STAGES * o * tb).div_ceil(M_SCRATCH_TARGET).clamp(1, pm) } else { 1 };
         let (base_s, rem_s) = (pm / oparts, pm % oparts);
         let max_mo = ((base_s + usize::from(rem_s > 0)) * MR).min(o);
         let max_ms = plane_stride(max_mo, tb);

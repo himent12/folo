@@ -252,3 +252,56 @@ fn batched_and_cat_automatic_dispatch_match_direct_conv() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sparse_repairs_preserve_every_output_and_k_block_boundary() -> Result<()> {
+    if !has_avx2_fma() {
+        return Ok(());
+    }
+    let _ng = no_grad();
+    let mut rng = Rng::seed(9821);
+    for (c, o, h, w) in [(64, 64, 64, 64), (256, 128, 24, 40)] {
+        let x = Tensor::randn([1, c, h, w], 0., 0.001, &mut rng);
+        let wt = Tensor::randn([o, c, 3, 3], 0., 0.01, &mut rng);
+        let bias = Tensor::randn([o], 0., 0.2, &mut rng);
+        // The center tap of one output channel sees a coherent dot of about
+        // 32 across top-edge, left-edge, interior, and bottom-right tiles.
+        // Keep all other taps nonzero to exercise split KC panels.
+        let mut tiles = (0..w / 4).map(|tx| (tx * (h / 4 - 1) / (w / 4 - 1), tx)).collect::<Vec<_>>();
+        tiles.push((1, 0));
+        x.update_f32(|data| {
+            for plane in data.chunks_exact_mut(h * w) {
+                for &(ty, tx) in &tiles {
+                    plane[4 * ty * w + 4 * tx] = 32. / c as f32;
+                }
+            }
+        })?;
+        wt.update_f32(|data| {
+            for kernel in data[(o - 1) * c * 9..].as_chunks_mut::<9>().0 {
+                kernel[4] = 1.;
+            }
+        })?;
+        let expected = to_f32(&x.conv2d_with(&wt, Some(&bias), &S2P1)?);
+        let run = |threads| {
+            with_threads_no_grad(threads, || {
+                try_downsample_silu(&x, &wt, &bias)?.expect("sparse recovery").to_vec::<f32>()
+            })
+        };
+        let y = run(1)?;
+        let parallel = run(8)?;
+        assert_bits_eq(&y, &parallel, &format!("c={c}"));
+        for (ty, tx) in tiles {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let pos = ((o - 1) * (h / 2) + 2 * ty + dy) * (w / 2) + 2 * tx + dx;
+                    assert_eq!(
+                        crate::cpu::elementwise::silu_epilogue_scalar(expected[pos]).to_bits(),
+                        y[pos].to_bits(),
+                        "c={c}, tile ({ty},{tx}), {dy},{dx}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

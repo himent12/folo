@@ -2,7 +2,8 @@
 //! `cargo bench -p folo-core --bench conv_infer`.
 //!
 //! `RAYON_NUM_THREADS` sets the pool; `FOLO_BENCH_BUDGET_MS` (default 150) the time per shape; an argument filters
-//! shapes by group name (`stem`, `k3s1`, `k3s2`, `1x1`, `dw`). Pass `small` for Small's six stride-two layers.
+//! shapes by group name (`stem`, `k3s1`, `k3s2`, `1x1`, `dw`). Pass `small` for Small's six stride-two layers
+//! or `repair` for Nano's down2 with sparse direct tile recovery.
 
 use std::time::{Duration, Instant};
 
@@ -71,8 +72,11 @@ fn run() {
         std::env::var("FOLO_BENCH_BUDGET_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(150),
     );
     let threads = rayon::current_num_threads();
-    let small = filter.as_deref() == Some("small");
-    let (name, shapes) = if small { ("folo-s", SMALL) } else { ("folo-n", SHAPES) };
+    let (name, shapes): (_, &[Shape]) = match filter.as_deref() {
+        Some("small") => ("folo-s", SMALL),
+        Some("repair") => ("folo-n", &[("repair", 16, 32, 3, 2, 320, 1, 1)]),
+        _ => ("folo-n", SHAPES),
+    };
     println!("conv_infer: {name} inference convs, {threads} threads, fused bias + SiLU, medians");
     println!(
         "{:<6} {:>28} {:>6} {:>9} {:>9} {:>10} {:>9}",
@@ -86,6 +90,25 @@ fn run() {
         let x = Tensor::randn([1, c, hw, hw], 0.0, 1.0, &mut rng);
         let w = Tensor::randn([o, c / gr, k, k], 0.0, 0.1, &mut rng);
         let b = Tensor::randn([o], 0.0, 0.1, &mut rng);
+        if group == "repair" {
+            // A coherent center product of 16 × 5 exceeds the per-tile cutoff
+            // (~59). One in ten tiles in one output channel is 1/320 of the
+            // grid, below the 1/64 fallback threshold.
+            x.update_f32(|data| {
+                for plane in data.chunks_exact_mut(hw * hw) {
+                    for tile in (0..hw * hw / 16).step_by(10) {
+                        plane[4 * (tile / (hw / 4) * hw + tile % (hw / 4))] = 5.;
+                    }
+                }
+            })
+            .unwrap();
+            w.update_f32(|data| {
+                for kernel in data[..c * 9].as_chunks_mut::<9>().0 {
+                    kernel[4] = 1.;
+                }
+            })
+            .unwrap();
+        }
         let p = Conv2dParams { stride: [s, s], padding: [k / 2, k / 2], dilation: [1, 1], groups: gr };
         let oh = (hw + 2 * (k / 2) - k) / s + 1;
         let flops = 2.0 * (o * oh * oh * (c / gr) * k * k) as f64;
