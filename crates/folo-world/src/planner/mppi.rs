@@ -23,8 +23,13 @@ pub(crate) fn softmax_importance_weights(returns: &[f64], temperature: f32) -> V
     }
     let max_r = returns.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let temp = f64::from(temperature);
-    let mut weights: Vec<f64> = returns.iter().map(|&r| ((r - max_r) / temp).exp()).collect();
-    let sum: f64 = weights.iter().sum();
+    let mut weights = Vec::with_capacity(returns.len());
+    let mut sum = 0.0;
+    for &ret in returns {
+        let w = ((ret - max_r) / temp).exp();
+        weights.push(w);
+        sum += w;
+    }
     if sum > 0.0 && sum.is_finite() {
         weights.iter_mut().for_each(|w| *w /= sum);
     } else {
@@ -54,10 +59,17 @@ pub(crate) fn plan_mppi<'a, W: WorldModel>(
             warm_start,
             &mut scorer,
             |iter, returns, state, sequences| {
-                let weighted: Vec<(usize, f64)> =
-                    softmax_importance_weights(returns, config.temperature).into_iter().enumerate().collect();
+                let weights = softmax_importance_weights(returns, config.temperature);
                 let floor = if iter + 1 < config.iterations { 0.15 } else { 0.0 };
-                state.update_weighted(action_space, sequences, &weighted, 0.0, config.min_std, floor, false);
+                state.update_weighted(
+                    action_space,
+                    sequences,
+                    weights.iter().copied().enumerate(),
+                    floor,
+                    None,
+                );
+                // Retain the first sequence on ties, as in the original strict-greater scan.
+                (1..returns.len()).fold(0, |best, i| if returns[i] > returns[best] { i } else { best })
             },
             true,
         )?;

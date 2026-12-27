@@ -224,76 +224,101 @@ impl DistState {
         }
     }
 
-    /// Update discrete categorical probabilities or continuous Gaussian parameters from weighted
-    /// trajectory indices `(seq_idx, weight)` (`sum(weights) == 1.0`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn update_weighted(
+    // CEM accumulates a rounded f32 increment per elite. MPPI weights use f64.
+    fn update_elites(
         &mut self,
-        action_space: &ActionSpace,
+        space: &ActionSpace,
         sequences: &[Vec<Action>],
-        weighted: &[(usize, f64)],
-        momentum: f32,
-        min_std: f32,
+        elites: &[usize],
+        cfg: &PlannerConfig,
         floor_scale: f32,
-        update_std: bool,
     ) {
-        match (self, action_space) {
+        let Self::Discrete { probs, num_actions, uniform } = self else {
+            let inv = 1.0 / elites.len() as f64;
+            return self.update_weighted(
+                space,
+                sequences,
+                elites.iter().map(|&i| (i, inv)),
+                floor_scale,
+                Some(cfg),
+            );
+        };
+        let inv = 1.0 / elites.len() as f32;
+        let floor = floor_scale * *uniform;
+        let mut counts = vec![0.0f32; *num_actions];
+        for (t, row) in probs.iter_mut().enumerate() {
+            counts.fill(0.0);
+            for &i in elites {
+                if let Action::Discrete(a) = sequences[i][t] {
+                    counts[a as usize] += inv;
+                }
+            }
+            for (p, &count) in row.iter_mut().zip(&counts) {
+                *p = (cfg.momentum * *p + (1.0 - cfg.momentum) * count).max(floor);
+            }
+            normalize_probs(row);
+        }
+    }
+
+    /// Fit MPPI's action distribution or CEM's continuous moments from borrowed weights.
+    pub(super) fn update_weighted(
+        &mut self,
+        space: &ActionSpace,
+        sequences: &[Vec<Action>],
+        weighted: impl Iterator<Item = (usize, f64)> + Clone,
+        floor_scale: f32,
+        cem: Option<&PlannerConfig>,
+    ) {
+        match (self, space) {
             (Self::Discrete { probs, num_actions, uniform }, _) => {
-                let mom = f64::from(momentum);
-                let alpha = 1.0 - mom;
+                debug_assert!(cem.is_none());
                 let floor = floor_scale * *uniform;
-                for (t, p_t) in probs.iter_mut().enumerate() {
-                    let mut counts = vec![0.0f64; *num_actions];
-                    for &(idx, w) in weighted {
-                        if let Action::Discrete(a) = sequences[idx][t] {
+                let mut counts = vec![0.0f64; *num_actions];
+                for (t, row) in probs.iter_mut().enumerate() {
+                    counts.fill(0.0);
+                    for (i, w) in weighted.clone() {
+                        if let Action::Discrete(a) = sequences[i][t] {
                             counts[a as usize] += w;
                         }
                     }
-                    for a in 0..*num_actions {
-                        let blended = if momentum == 0.0 {
-                            counts[a] as f32
-                        } else {
-                            (mom * f64::from(p_t[a]) + alpha * counts[a]) as f32
-                        };
-                        p_t[a] = blended.max(floor);
+                    for (p, &count) in row.iter_mut().zip(&counts) {
+                        *p = (count as f32).max(floor);
                     }
-                    normalize_probs(p_t);
+                    normalize_probs(row);
                 }
             }
             (Self::Continuous { means, stds, dim }, ActionSpace::Continuous { low, high, .. }) => {
-                let mom = f64::from(momentum);
-                let alpha = 1.0 - mom;
-                for t in 0..means.len() {
-                    let mut e_mean = vec![0.0f64; *dim];
-                    for &(idx, w) in weighted {
-                        if let Action::Continuous(ref vals) = sequences[idx][t] {
+                let mut mean = vec![0.0f64; *dim];
+                let mut var = if cem.is_some() { vec![0.0f64; *dim] } else { Vec::new() };
+                for (t, row) in means.iter_mut().enumerate() {
+                    mean.fill(0.0);
+                    for (i, w) in weighted.clone() {
+                        if let Action::Continuous(ref vals) = sequences[i][t] {
                             for d in 0..*dim {
-                                e_mean[d] += w * f64::from(vals[d]);
+                                mean[d] += f64::from(vals[d]) * w;
                             }
                         }
                     }
-                    if update_std {
-                        let mut e_var = vec![0.0f64; *dim];
-                        for &(idx, w) in weighted {
-                            if let Action::Continuous(ref vals) = sequences[idx][t] {
+                    if let Some(cfg) = cem {
+                        var.fill(0.0);
+                        for (i, w) in weighted.clone() {
+                            if let Action::Continuous(ref vals) = sequences[i][t] {
                                 for d in 0..*dim {
-                                    let diff = f64::from(vals[d]) - e_mean[d];
-                                    e_var[d] += w * diff * diff;
+                                    let diff = f64::from(vals[d]) - mean[d];
+                                    var[d] += diff * diff * w;
                                 }
                             }
                         }
+                        let mom = f64::from(cfg.momentum);
+                        let alpha = 1.0 - mom;
                         for d in 0..*dim {
-                            let updated_std = mom * f64::from(stds[t][d]) + alpha * e_var[d].sqrt();
-                            stds[t][d] = updated_std.clamp(f64::from(min_std), f64::from(f32::MAX)) as f32;
+                            mean[d] = mom * f64::from(row[d]) + alpha * mean[d];
+                            let std = mom * f64::from(stds[t][d]) + alpha * var[d].sqrt();
+                            stds[t][d] = std.clamp(f64::from(cfg.min_std), f64::from(f32::MAX)) as f32;
                         }
                     }
                     for d in 0..*dim {
-                        let updated_mean = if momentum == 0.0 {
-                            e_mean[d]
-                        } else {
-                            mom * f64::from(means[t][d]) + alpha * e_mean[d]
-                        };
-                        means[t][d] = (updated_mean as f32).clamp(low[d], high[d]);
+                        row[d] = (mean[d] as f32).clamp(low[d], high[d]);
                     }
                 }
             }
@@ -342,7 +367,7 @@ pub(crate) fn run_dist_iterations<'a, W: WorldModel>(
     rng: &mut Rng,
     warm_start: Option<&DistWarmStart>,
     scorer: &mut Option<&mut (dyn BranchScorer + 'a)>,
-    mut on_iter: impl FnMut(usize, &[f64], &mut DistState, &[Vec<Action>]),
+    mut on_iter: impl FnMut(usize, &[f64], &mut DistState, &[Vec<Action>]) -> usize,
     use_sigma_decay: bool,
 ) -> Result<DistRunOutput> {
     let num_samples = config.num_samples;
@@ -364,10 +389,9 @@ pub(crate) fn run_dist_iterations<'a, W: WorldModel>(
         )?;
         best.imagined_steps = best.imagined_steps.saturating_add(eval.imagined_steps);
         best.branches_evaluated = best.branches_evaluated.saturating_add(num_samples);
-        for (idx, &ret) in eval.returns.iter().enumerate() {
-            best.consider(ret, eval.survivals[idx], &sequences[idx]);
-        }
-        on_iter(iter, &eval.returns, &mut state, &sequences);
+        // Reuse the optimizer's winning index and copy at most one trajectory per round.
+        let idx = on_iter(iter, &eval.returns, &mut state, &sequences);
+        best.consider(eval.returns[idx], eval.survivals[idx], &sequences[idx]);
         if iter + 1 == config.iterations {
             last_sequences = sequences;
             last_returns = eval.returns;
@@ -399,18 +423,9 @@ pub(crate) fn plan_cem<'a, W: WorldModel>(
         |iter, returns, state, sequences| {
             let mut order: Vec<usize> = (0..config.num_samples).collect();
             order.sort_by(|&a, &b| cmp_desc_f64(returns[a], returns[b]).then_with(|| a.cmp(&b)));
-            let inv = 1.0 / config.num_elites as f64;
-            let weighted: Vec<(usize, f64)> = order[..config.num_elites].iter().map(|&i| (i, inv)).collect();
             let floor = if iter + 1 < config.iterations { 0.15 } else { 1e-4 };
-            state.update_weighted(
-                action_space,
-                sequences,
-                &weighted,
-                config.momentum,
-                config.min_std,
-                floor,
-                true,
-            );
+            state.update_elites(action_space, sequences, &order[..config.num_elites], config, floor);
+            order[0]
         },
         false,
     )?;
@@ -446,5 +461,33 @@ pub(crate) fn normalize_probs(probs: &mut [f32]) {
     } else if !probs.is_empty() {
         let u = 1.0 / probs.len() as f32;
         probs.fill(u);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cem_preserves_f32_elite_probabilities_and_floor_across_rounds() {
+        let space = ActionSpace::Discrete { names: vec!["a".into(), "b".into(), "c".into()] };
+        let mut state = DistState::new(&space, 2, 0.5, None);
+        let cfg = PlannerConfig { momentum: 0.1, ..PlannerConfig::cem(2, 10, 10, 2) };
+        let sequences: Vec<_> = [0, 0, 0, 0, 0, 0, 0, 1, 1, 2]
+            .into_iter()
+            .map(|a| vec![Action::Discrete(a), Action::Discrete(2)])
+            .collect();
+        let elites: Vec<_> = (0..10).collect();
+        // Bit patterns from the original CEM loop for a 7/2/1 split and a floored 0/0/10 split.
+        let initial = [[0x3f29d037, 0x3e5a740c, 0x3dfc962f], [0x3d46318c, 0x3d46318c, 0x3f6739cf]];
+        let final_round = [[0x3f3242e7, 0x3e4e2a52, 0x3dd19422], [0x3b9e8e09, 0x3b9e8e09, 0x3f7d85c8]];
+        for (floor, expected) in [(0.15, initial), (1e-4, final_round)] {
+            state.update_elites(&space, &sequences, &elites, &cfg, floor);
+            let DistState::Discrete { probs, .. } = &state else { unreachable!() };
+            assert_eq!(probs.len(), expected.len());
+            for (row, want) in probs.iter().zip(expected) {
+                assert!(row.iter().map(|p| p.to_bits()).eq(want));
+            }
+        }
     }
 }

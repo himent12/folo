@@ -799,7 +799,9 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                     (EvalRunner::Single(eng), ChunkSnapshot::Single(st)) => {
                         eng.restore_state(st)?;
                         let step = eng.step_with_config(&eligible_acs[0].3, &cfg.sample)?;
-                        (vec![checked_single_frame(&step)?], false)
+                        // A non-finite counterfactual counts as a miss without a second download.
+                        let alt = step.frame_image_checked()?.map(|img| (true, img));
+                        (alt.into_iter().collect(), false)
                     }
                     (EvalRunner::Batched { model, pool }, ChunkSnapshot::Batched(init_state)) => {
                         let z0_first = step0_z0.expect("saved step-0 z0");
@@ -836,8 +838,8 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                     _ => unreachable!(),
                 };
                 for (i, (slot_idx, gt1, pred1, _)) in eligible_acs.iter().enumerate() {
-                    let (is_finite, pred_alt) = &alt_frames[if indexed_by_slot { *slot_idx } else { i }];
-                    if *is_finite {
+                    let idx = if indexed_by_slot { *slot_idx } else { i };
+                    if let Some((true, pred_alt)) = alt_frames.get(idx) {
                         acs_div_sum += l1(pred1, pred_alt)?;
                         if l1(pred1, gt1)? < l1(pred_alt, gt1)? {
                             acs_acc_hits += 1;
@@ -890,6 +892,8 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                 ctx_data.iter().map(|(f, a)| (f.as_slice(), a.as_slice())).collect();
             let seeds = runner.reset_chunk(&ep_specs, &raw_seeds, padded_b)?;
 
+            // The single-stream probe advances through the overlap without reading its heads.
+            let skip = if use_batched { 0 } else { initial_end_t.saturating_sub(probe_chunk[0].2) };
             for step_i in 0..h_steps {
                 let step_actions: Vec<Action> = probe_chunk
                     .iter()
@@ -902,8 +906,8 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                         rng_counter: step_i as u64,
                         sample: &cfg.sample,
                         decode_frames: false,
-                        need_rew: any_has_rew,
-                        need_done: true,
+                        need_rew: step_i >= skip && any_has_rew,
+                        need_done: step_i >= skip,
                         keep_z0: false,
                         dummy: &dummy,
                         padded_b,
