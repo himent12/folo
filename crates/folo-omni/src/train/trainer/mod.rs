@@ -49,17 +49,30 @@ pub(super) enum BestWeights {
     DiskFile { path: PathBuf, is_staging: bool },
 }
 
+pub(super) enum WorldLoader {
+    Pixel(Box<SequenceLoader>),
+    Latent(Box<LatentSequenceLoader>),
+}
+
+impl WorldLoader {
+    fn batches_per_epoch(&self) -> usize {
+        match self {
+            Self::Pixel(l) => l.batches_per_epoch(),
+            Self::Latent(l) => l.batches_per_epoch(),
+        }
+    }
+
+    fn box_classes(&self) -> Option<&[String]> {
+        match self {
+            Self::Pixel(l) => l.box_classes(),
+            Self::Latent(l) => l.box_classes(),
+        }
+    }
+}
+
 pub(super) enum TrainDataSource {
     World {
-        loader: SequenceLoader,
-        loader_prefix_offset: usize,
-        has_rewards: bool,
-        has_dones: bool,
-        val_ds: Option<Arc<dyn WorldDataset>>,
-        val_boxes: Option<WorldBoxSidecar>,
-    },
-    LatentWorld {
-        loader: LatentSequenceLoader,
+        loader: WorldLoader,
         loader_prefix_offset: usize,
         has_rewards: bool,
         has_dones: bool,
@@ -76,7 +89,6 @@ impl TrainDataSource {
     pub(super) fn batches_per_epoch(&self) -> usize {
         match self {
             Self::World { loader, .. } => loader.batches_per_epoch(),
-            Self::LatentWorld { loader, .. } => loader.batches_per_epoch(),
             Self::Vision { loader, .. } => loader.batches_per_epoch(),
         }
     }
@@ -84,16 +96,13 @@ impl TrainDataSource {
     pub(super) fn world_box_classes(&self) -> Option<&[String]> {
         match self {
             Self::World { loader, .. } => loader.box_classes(),
-            Self::LatentWorld { loader, .. } => loader.box_classes(),
             Self::Vision { .. } => None,
         }
     }
 
     pub(super) fn world_val_box_classes(&self) -> Option<&[String]> {
         match self {
-            Self::World { val_boxes, .. } | Self::LatentWorld { val_boxes, .. } => {
-                val_boxes.as_ref().map(|v| v.classes.as_slice())
-            }
+            Self::World { val_boxes, .. } => val_boxes.as_ref().map(|v| v.classes.as_slice()),
             Self::Vision { .. } => None,
         }
     }
@@ -291,7 +300,7 @@ impl OmniTrainer {
             }
         }
         let source = TrainDataSource::World {
-            loader,
+            loader: WorldLoader::Pixel(Box::new(loader)),
             loader_prefix_offset: windows.prefix,
             has_rewards,
             has_dones,
@@ -398,8 +407,8 @@ impl OmniTrainer {
     /// fingerprint mismatches on checkpoint resume.
     pub fn with_vision_teacher(mut self, teacher: FrozenVisionTeacher) -> Result<Self> {
         match &self.source {
-            TrainDataSource::World { .. } => {}
-            TrainDataSource::LatentWorld { .. } => {
+            TrainDataSource::World { loader: WorldLoader::Pixel(_), .. } => {}
+            TrainDataSource::World { loader: WorldLoader::Latent(_), .. } => {
                 return Err(OmniError::Invalid(
                     "OmniTrainer::with_vision_teacher is incompatible with latent pre-encoded batches (RGB pixel frames are not available for the vision teacher)"
                         .into(),

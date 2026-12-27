@@ -33,8 +33,8 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
     let mut rng = Rng::seed(4041);
     let q_cpu =
         |t: &Tensor| t.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap().detach().requires_grad_();
-    let to_gpu_f16 =
-        |t: &Tensor| t.to_dtype(DType::F16).unwrap().to_device(dev).unwrap().detach().requires_grad_();
+    let to_gpu_f16 = |t: &Tensor| common::to_dev_dt(t, dev, DType::F16).requires_grad_();
+    let to_dev = |t: &Tensor| t.to_device(dev).unwrap();
 
     // 1. index_select forward + backward on F16 with duplicate U32/I64 indices along dims 0..3.
     let x_cpu = Tensor::randn([5, 3, 7], 0.0, 0.75, &mut rng);
@@ -50,15 +50,12 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
         let y_cpu = x_ref.index_select(*dim, &Tensor::from_slice(idx_i64, [idx_i64.len()]).unwrap()).unwrap();
         let g_cpu = wsum_grad(&y_cpu, Some(&w_ref), &x_ref);
         for use_i64 in [false, true] {
-            let x_g = to_gpu_f16(&x_cpu);
-            let w_g = w_cpu.to_dtype(DType::F16).unwrap().to_device(dev).unwrap();
-            let idx_g = if use_i64 {
+            let (x_g, w_g) = (to_gpu_f16(&x_cpu), common::to_dev_dt(w_cpu, dev, DType::F16));
+            let idx_g = to_dev(&if use_i64 {
                 Tensor::from_slice(idx_i64, [idx_i64.len()]).unwrap()
             } else {
                 Tensor::from_slice(&idx_u32, [idx_u32.len()]).unwrap()
-            }
-            .to_device(dev)
-            .unwrap();
+            });
             let y_g = x_g.index_select(*dim, &idx_g).unwrap();
             assert_eq!(y_g.dtype(), DType::F16);
             assert_close(&y_g, &y_cpu, 1e-3, 1e-3, &format!("f16 idx fwd d={dim}"));
@@ -70,21 +67,15 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
 
     // 2. Finite-diff directional derivative check on F16 GPU index_select with duplicates.
     let (x_fd, dir) = (Tensor::randn([4, 3], 0.0, 0.5, &mut rng), Tensor::randn([4, 3], 0.0, 0.5, &mut rng));
-    let idx_fd = Tensor::from_slice(&[3u32, 1, 3, 0, 1], [5]).unwrap().to_device(dev).unwrap();
-    let w_fd = Tensor::randn([5, 3], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
+    let idx_fd = to_dev(&Tensor::from_slice(&[3u32, 1, 3, 0, 1], [5]).unwrap());
+    let w_fd = to_dev(&Tensor::randn([5, 3], 0.0, 0.5, &mut rng));
     let x_leaf = to_gpu_f16(&x_fd);
     let g_fd = wsum_grad(&x_leaf.index_select(0, &idx_fd).unwrap(), Some(&w_fd), &x_leaf);
     let analytic: f32 = to_cpu_f32(&g_fd).iter().zip(to_cpu_f32(&dir)).map(|(a, b)| a * b).sum();
     let eps = 1e-2f32;
     let eval_f = |sign: f32| -> f32 {
         let _ng = no_grad();
-        let xp = x_fd
-            .add(&dir.mul_scalar(sign * eps).unwrap())
-            .unwrap()
-            .to_dtype(DType::F16)
-            .unwrap()
-            .to_device(dev)
-            .unwrap();
+        let xp = common::to_dev_dt(&x_fd.add(&dir.mul_scalar(sign * eps).unwrap()).unwrap(), dev, DType::F16);
         xp.index_select(0, &idx_fd)
             .unwrap()
             .to_dtype(DType::F32)
@@ -102,19 +93,12 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
     assert!((analytic - numeric).abs() <= 5e-2 + 3e-2 * numeric.abs());
 
     // 3. Offset/strided index_select_backward + duplicate gather_backward in F16.
-    let off_idx = Tensor::from_slice(&[99u32, 2, 0, 2, 1, 77], [6])
-        .unwrap()
-        .to_device(dev)
-        .unwrap()
-        .narrow(0, 1, 4)
-        .unwrap();
+    let off_idx =
+        to_dev(&Tensor::from_slice(&[99u32, 2, 0, 2, 1, 77], [6]).unwrap()).narrow(0, 1, 4).unwrap();
     let (x_st, w_t) = (Tensor::randn([3, 5], 0.0, 0.5, &mut rng), Tensor::randn([5, 4], 0.0, 0.5, &mut rng));
     let (x_st_g, x_st_r) = (to_gpu_f16(&x_st), q_cpu(&x_st));
-    let g_st_g = wsum_grad(
-        &x_st_g.index_select(0, &off_idx).unwrap().t().unwrap(),
-        Some(&w_t.to_device(dev).unwrap()),
-        &x_st_g,
-    );
+    let g_st_g =
+        wsum_grad(&x_st_g.index_select(0, &off_idx).unwrap().t().unwrap(), Some(&to_dev(&w_t)), &x_st_g);
     let g_st_r = wsum_grad(
         &x_st_r.index_select(0, &Tensor::from_slice(&[2u32, 0, 2, 1], [4]).unwrap()).unwrap().t().unwrap(),
         Some(&w_t),
@@ -130,16 +114,12 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
     );
     let (gx_r, gx_g) = (q_cpu(&gx_cpu), to_gpu_f16(&gx_cpu));
     let gg_r = wsum_grad(&gx_r.gather(1, &g_idx).unwrap(), Some(&gw_cpu), &gx_r);
-    let gg_g = wsum_grad(
-        &gx_g.gather(1, &g_idx.to_device(dev).unwrap()).unwrap(),
-        Some(&gw_cpu.to_device(dev).unwrap()),
-        &gx_g,
-    );
+    let gg_g = wsum_grad(&gx_g.gather(1, &to_dev(&g_idx)).unwrap(), Some(&to_dev(&gw_cpu)), &gx_g);
     assert_eq!(gg_g.dtype(), DType::F16);
     assert_close(&gg_g, &gg_r, 5e-3, 5e-3, "f16 gather bwd");
 
     // 4. Zero-length slices.
-    let empty_idx = Tensor::from_slice(&[] as &[u32], [0]).unwrap().to_device(dev).unwrap();
+    let empty_idx = to_dev(&Tensor::from_slice(&[] as &[u32], [0]).unwrap());
     for shape in [[4, 5], [0, 4]] {
         let x_e = to_gpu_f16(&Tensor::ones(shape));
         let y_e = x_e.index_select(0, &empty_idx).unwrap();

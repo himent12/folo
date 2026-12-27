@@ -496,15 +496,16 @@ impl ActionPriorHead {
 
         let dev = ctx.n3.device();
         let w_dt = self.weight_dtype();
-        let gap_n3 = match_dtype(&ctx.n3.mean([2, 3], false)?, w_dt)?;
-        let gmp_n3 = spatial_max_safe(&ctx.n3, w_dt)?;
-        let gap_s3 = match_dtype(&ctx.s3.mean([2, 3], false)?, w_dt)?;
-        let gmp_s3 = spatial_max_safe(&ctx.s3, w_dt)?;
-        let gap_dn3 = match_dtype(&ctx.delta_n3.abs()?.mean([2, 3], false)?, w_dt)?;
-        let scene = match_dtype(&ctx.scene_vec, w_dt)?;
-
+        let gap = |t: &Tensor| match_dtype(&t.mean([2, 3], false)?, w_dt);
         let mut parts: Vec<Tensor> = Vec::with_capacity(8);
-        parts.extend([gap_n3, gmp_n3, gap_s3, gmp_s3, gap_dn3, scene]);
+        parts.extend([
+            gap(&ctx.n3)?,
+            spatial_max_safe(&ctx.n3, w_dt)?,
+            gap(&ctx.s3)?,
+            spatial_max_safe(&ctx.s3, w_dt)?,
+            gap(&ctx.delta_n3.abs()?)?,
+            match_dtype(&ctx.scene_vec, w_dt)?,
+        ]);
 
         if self.memory_channels > 0 {
             let mem_gap = match memory {
@@ -516,7 +517,7 @@ impl ActionPriorHead {
                         m.dims(),
                         self.memory_channels
                     );
-                    match_dtype(&m.mean([2, 3], false)?, w_dt)?
+                    gap(m)?
                 }
                 None => Tensor::zeros_with([b, self.memory_channels], w_dt, dev)?,
             };
@@ -536,19 +537,13 @@ impl ActionPriorHead {
         let h = self.norm1.forward(&self.fc1.forward(&feat)?)?.silu()?;
         let h = self.norm2.forward(&self.fc2.forward(&h)?)?.silu()?;
 
+        let out_f32 = |lin: &Linear| with_autocast(false, || match_dtype(&lin.forward(&h)?, DType::F32));
         match &self.out {
             ActionPriorOut::Discrete { logits_out } => {
-                let logits = logits_out.forward(&h)?;
-                let logits_f32 = with_autocast(false, || match_dtype(&logits, DType::F32))?;
-                Ok(ActionPriorOutput::Discrete { logits: logits_f32 })
+                Ok(ActionPriorOutput::Discrete { logits: out_f32(logits_out)? })
             }
             ActionPriorOut::Continuous { mean_out, log_std_out } => {
-                let mean = mean_out.forward(&h)?;
-                let log_std = log_std_out.forward(&h)?;
-                let (mean_f32, log_std_f32) = with_autocast(false, || -> Result<(Tensor, Tensor)> {
-                    Ok((match_dtype(&mean, DType::F32)?, match_dtype(&log_std, DType::F32)?))
-                })?;
-                Ok(ActionPriorOutput::Continuous { mean: mean_f32, log_std: log_std_f32 })
+                Ok(ActionPriorOutput::Continuous { mean: out_f32(mean_out)?, log_std: out_f32(log_std_out)? })
             }
         }
     }
@@ -588,41 +583,30 @@ mod tests {
             );
         }
 
-        // Tiny positive temperature (1e-20) must not overflow `1.0 / T` and must stay finite.
+        let tiny = ActionForecastSampling::Sample { temperature: 1e-20 };
         let logits = Tensor::from_slice(&[0.2f32, 1.5, -0.3, 0.1, 0.9, -0.2], [2, 3]).unwrap();
-        let disc_out = ActionPriorOutput::Discrete { logits };
-        let step_d = disc_out
-            .to_action_step_tensor(
-                ActionForecastSampling::Sample { temperature: 1e-20 },
-                false,
-                DType::F32,
-                Some(&mut Rng::seed(7)),
-            )
+        let step_d = ActionPriorOutput::Discrete { logits }
+            .to_action_step_tensor(tiny, false, DType::F32, Some(&mut Rng::seed(7)))
             .unwrap();
         assert_eq!(step_d.to_vec::<u32>().unwrap(), vec![1, 1]);
 
-        let mean = Tensor::from_slice(&[0.25f32, -0.5], [1, 2]).unwrap();
-        let log_std = Tensor::from_slice(&[0.0f32, 0.0], [1, 2]).unwrap();
-        let cont_out = ActionPriorOutput::Continuous { mean, log_std };
-        let step_c = cont_out
-            .to_action_step_tensor(
-                ActionForecastSampling::Sample { temperature: 1e-20 },
-                false,
-                DType::F32,
-                Some(&mut Rng::seed(8)),
-            )
-            .unwrap();
+        let cont_out = ActionPriorOutput::Continuous {
+            mean: Tensor::from_slice(&[0.25f32, -0.5], [1, 2]).unwrap(),
+            log_std: Tensor::from_slice(&[0.0f32, 0.0], [1, 2]).unwrap(),
+        };
+        let step_c =
+            cont_out.to_action_step_tensor(tiny, false, DType::F32, Some(&mut Rng::seed(8))).unwrap();
         assert!(step_c.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
 
         // `decode_action_step_tensor` must validate `I64` range strictly (no silent wraparound).
         let disc_cfg = WorldActionConfig::Discrete { num_actions: 4 };
-        let ok_i64 = Tensor::from_vec(vec![0i64, 3i64], [2]).unwrap();
         assert_eq!(
-            decode_action_step_tensor(&ok_i64, &disc_cfg, "test").unwrap(),
+            decode_action_step_tensor(&Tensor::from_vec(vec![0i64, 3], [2]).unwrap(), &disc_cfg, "test")
+                .unwrap(),
             vec![Action::Discrete(0), Action::Discrete(3)]
         );
-        for bad in [vec![-1i64, 0], vec![0, 4], vec![i64::MAX, 0], vec![i64::MIN, 0]] {
-            let t = Tensor::from_vec(bad.clone(), [2]).unwrap();
+        for bad in [[-1i64, 0], [0, 4], [i64::MAX, 0], [i64::MIN, 0]] {
+            let t = Tensor::from_vec(bad.to_vec(), [2]).unwrap();
             assert!(
                 decode_action_step_tensor(&t, &disc_cfg, "test").is_err(),
                 "out-of-range I64 {bad:?} must fail"

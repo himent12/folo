@@ -237,22 +237,26 @@ fn spatial_navigation_convergence_geospatial_q_ppo_beats_legacy_reinforce() {
                 .unzip();
             let (act_t, rew_t) =
                 (Tensor::from_vec(ids, [n, 1]).unwrap(), Tensor::from_vec(rews, [n]).unwrap());
+            let step_opt = |loss: Tensor, acc: &mut GradAccumulator, opt: &mut AdamW| {
+                acc.add(&loss.backward().unwrap()).unwrap();
+                opt.step(acc).unwrap();
+                acc.zero();
+            };
+            let mean_twohot = |a: &Tensor, b: &Tensor| {
+                ac.twohot_loss_from_logits(a, &rew_t, None)
+                    .unwrap()
+                    .add(&ac.twohot_loss_from_logits(b, &rew_t, None).unwrap())
+                    .unwrap()
+                    .mul_scalar(0.5)
+                    .unwrap()
+            };
             if !is_sota {
                 let v_b = {
                     let _ng = no_grad();
                     ac.predict_value(feats).unwrap().detach()
                 };
                 let ls = ac.forward_critic_logits(feats).unwrap();
-                let cl = ac
-                    .twohot_loss_from_logits(&ls[0], &rew_t, None)
-                    .unwrap()
-                    .add(&ac.twohot_loss_from_logits(&ls[1], &rew_t, None).unwrap())
-                    .unwrap()
-                    .mul_scalar(0.5)
-                    .unwrap();
-                ca.add(&cl.backward().unwrap()).unwrap();
-                co.step(&ca).unwrap();
-                ca.zero();
+                step_opt(mean_twohot(&ls[0], &ls[1]), &mut ca, &mut co);
                 let dist = ac.forward_actor(feats).unwrap();
                 let al = rew_t
                     .sub(&v_b)
@@ -266,33 +270,13 @@ fn spatial_navigation_convergence_geospatial_q_ppo_beats_legacy_reinforce() {
                     .unwrap()
                     .sub(&dist.entropy().unwrap().mean_all().unwrap().mul_scalar(1e-2).unwrap())
                     .unwrap();
-                aa.add(&al.backward().unwrap()).unwrap();
-                ao.step(&aa).unwrap();
-                aa.zero();
+                step_opt(al, &mut aa, &mut ao);
             } else {
                 for _ in 0..3 {
                     let ql = ac.forward_q_critic_logits(feats).unwrap();
-                    let cl = ac
-                        .twohot_loss_from_logits(
-                            &ac.gather_action_q_logits(&ql[0], &act_t).unwrap(),
-                            &rew_t,
-                            None,
-                        )
-                        .unwrap()
-                        .add(
-                            &ac.twohot_loss_from_logits(
-                                &ac.gather_action_q_logits(&ql[1], &act_t).unwrap(),
-                                &rew_t,
-                                None,
-                            )
-                            .unwrap(),
-                        )
-                        .unwrap()
-                        .mul_scalar(0.5)
-                        .unwrap();
-                    ca.add(&cl.backward().unwrap()).unwrap();
-                    co.step(&ca).unwrap();
-                    ca.zero();
+                    let g0 = ac.gather_action_q_logits(&ql[0], &act_t).unwrap();
+                    let g1 = ac.gather_action_q_logits(&ql[1], &act_t).unwrap();
+                    step_opt(mean_twohot(&g0, &g1), &mut ca, &mut co);
                 }
                 let (qd, po) = {
                     let _ng = no_grad();
@@ -314,9 +298,7 @@ fn spatial_navigation_convergence_geospatial_q_ppo_beats_legacy_reinforce() {
                     )
                     .unwrap()
                     .0;
-                    aa.add(&al.backward().unwrap()).unwrap();
-                    ao.step(&aa).unwrap();
-                    aa.zero();
+                    step_opt(al, &mut aa, &mut ao);
                 }
             }
         }

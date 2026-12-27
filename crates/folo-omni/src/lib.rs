@@ -147,8 +147,41 @@ pub(crate) mod test_util {
         folo_gpu::init().ok()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn private_gpu_with(ord: usize, enable_f16: Option<bool>) -> Option<(Device, folo_gpu::GpuContext)> {
+        let mut opts = folo_gpu::GpuOptions::from_env();
+        if let Some(f16) = enable_f16 {
+            opts.enable_f16 = f16;
+        }
+        let ctx = match folo_gpu::GpuContext::with_options(&opts) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("note: skipping GPU test, no adapter: {e}");
+                return None;
+            }
+        };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
+            return None;
+        }
+        let dev = Device::Gpu(ord);
+        folo_gpu::register(ctx.clone(), dev).ok()?;
+        Some((dev, ctx))
+    }
+
     pub fn to_cpu_f32(t: &Tensor) -> Vec<f32> {
         t.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap()
+    }
+
+    pub fn tensor_bits(t: &Tensor) -> Vec<u32> {
+        to_cpu_f32(t).into_iter().map(f32::to_bits).collect()
+    }
+
+    pub fn sq_mean_sum(ts: &[&Tensor]) -> Tensor {
+        ts.iter()
+            .map(|t| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
+            .reduce(|acc, x| acc.add(&x).unwrap())
+            .expect("non-empty tensor slice")
     }
 
     pub fn max_diff(a: &Tensor, b: &Tensor) -> f32 {

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::helpers::validate_rgb24_dims_len;
 use crate::error::{
-    OmniError, Result, builder_setters, check_ge1, check_nonneg_f32, check_pos_f32, check_prob_f32,
+    Result, builder_setters, check_ge1, check_mul_usize, check_nonneg_f32, check_pos_f32, check_prob_f32,
     check_range_usize, check_unit_open_lo_f32, ensure_omni,
 };
 
@@ -442,21 +442,9 @@ impl AdaptiveCropProposer {
         let gw = w_work.div_ceil(cell_sz).max(1);
         let gh = h_work.div_ceil(cell_sz).max(1);
 
-        let luma_len = w_work.checked_mul(h_work).ok_or_else(|| {
-            OmniError::Invalid(format!(
-                "AdaptiveCropProposer: working luma {w_work}x{h_work} overflows usize"
-            ))
-        })?;
-        let grid_len = gw.checked_mul(gh).ok_or_else(|| {
-            OmniError::Invalid(format!("AdaptiveCropProposer: motion grid {gw}x{gh} overflows usize"))
-        })?;
-        let prefix_len = (gw + 1).checked_mul(gh + 1).ok_or_else(|| {
-            OmniError::Invalid(format!(
-                "AdaptiveCropProposer: prefix table {}x{} overflows usize",
-                gw + 1,
-                gh + 1
-            ))
-        })?;
+        let luma_len = check_mul_usize("AdaptiveCropProposer", "working luma", w_work, h_work)?;
+        let grid_len = check_mul_usize("AdaptiveCropProposer", "motion grid", gw, gh)?;
+        let prefix_len = check_mul_usize("AdaptiveCropProposer", "prefix table", gw + 1, gh + 1)?;
 
         let cw = self.cfg.crop_size[0].min(width);
         let ch = self.cfg.crop_size[1].min(height);

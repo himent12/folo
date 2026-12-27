@@ -34,52 +34,53 @@ fn scene_c_frame(w: u32, h: u32) -> Image {
     img
 }
 
+fn mk_td<M: folo_omni::OmniModel>(
+    model: M,
+    nms: &NmsConfig,
+    guard: Option<SceneCutGuardConfig>,
+) -> folo_omni::TemporalDetectEngine<M> {
+    let e = td_eng(model, nms, DEFAULT_IOU_FUSION_ALPHA);
+    if let Some(g) = guard { e.with_scene_cut_guard(g).unwrap() } else { e }
+}
+
+fn mk_reflex(nms: NmsConfig, guard: Option<SceneCutGuardConfig>) -> OmniReflexRunner {
+    let r = OmniReflexRunner::new(nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+    if let Some(g) = guard { r.with_scene_cut_guard(g).unwrap() } else { r }
+}
+
 #[test]
 fn config_validation_rejects_invalid_and_engine_setters_are_transactional() {
     let rec = SceneCutGuardConfig::recommended();
-    let bad_cfgs = [
-        rec.clone().with_l1_threshold(f32::NAN),
-        rec.clone().with_l1_threshold(f32::INFINITY),
-        rec.clone().with_l1_threshold(0.0),
-        rec.clone().with_l1_threshold(-0.2),
-        rec.clone().with_l1_threshold(1.1),
-        rec.clone().with_hist_threshold(f32::NAN),
-        rec.clone().with_hist_threshold(f32::NEG_INFINITY),
-        rec.clone().with_hist_threshold(0.0),
-        rec.clone().with_hist_threshold(1.2),
-        rec.clone().with_adaptive_ratio(0.5),
-        rec.clone().with_adaptive_ratio(f32::NAN),
-        rec.clone().with_adaptive_ratio(f32::INFINITY),
-        rec.clone().with_min_shot_len(0),
-    ];
-
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 11);
-    let mut engine =
-        td_eng(model, &permissive_nms(), DEFAULT_IOU_FUSION_ALPHA).with_scene_cut_guard(rec.clone()).unwrap();
-    let mut runner = OmniReflexRunner::new(permissive_nms(), DEFAULT_IOU_FUSION_ALPHA)
-        .unwrap()
-        .with_scene_cut_guard(rec.clone())
-        .unwrap();
-
-    for bad in &bad_cfgs {
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 11);
+    let mut engine = mk_td(model, &permissive_nms(), Some(rec.clone()));
+    let mut runner = mk_reflex(permissive_nms(), Some(rec.clone()));
+    let mut check_bad = |bad: SceneCutGuardConfig| {
         assert!(bad.validate().is_err());
         assert!(engine.set_scene_cut_guard(bad.clone()).is_err() && engine.scene_cut_guard_config() == &rec);
-        assert!(runner.set_scene_cut_guard(bad.clone()).is_err() && runner.scene_cut_guard_config() == &rec);
+        assert!(runner.set_scene_cut_guard(bad).is_err() && runner.scene_cut_guard_config() == &rec);
+    };
+    type SetF32 = fn(SceneCutGuardConfig, f32) -> SceneCutGuardConfig;
+    for (set, vals) in [
+        (SceneCutGuardConfig::with_l1_threshold as SetF32, &[f32::NAN, f32::INFINITY, 0.0, -0.2, 1.1][..]),
+        (SceneCutGuardConfig::with_hist_threshold as SetF32, &[f32::NAN, f32::NEG_INFINITY, 0.0, 1.2]),
+        (SceneCutGuardConfig::with_adaptive_ratio as SetF32, &[0.5, f32::NAN, f32::INFINITY]),
+    ] {
+        for &v in vals {
+            check_bad(set(rec.clone(), v));
+        }
     }
+    check_bad(rec.clone().with_min_shot_len(0));
 }
 
 #[test]
 fn temporal_detect_disabled_default_and_enabled_cut_matches_fresh_reset() {
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 23);
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 23);
     let nms = permissive_nms();
-    let mut eng_default = td_eng(model.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA);
-    let mut eng_disabled = td_eng(model.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA)
-        .with_scene_cut_guard(SceneCutGuardConfig::default())
-        .unwrap();
-    let mut eng_guarded = td_eng(model.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA)
-        .with_scene_cut_guard(SceneCutGuardConfig::recommended())
-        .unwrap();
-    let mut eng_fresh = td_eng(model, &nms, DEFAULT_IOU_FUSION_ALPHA);
+    let mut eng_default = mk_td(model.clone_weights().unwrap(), &nms, None);
+    let mut eng_disabled = mk_td(model.clone_weights().unwrap(), &nms, Some(SceneCutGuardConfig::default()));
+    let mut eng_guarded =
+        mk_td(model.clone_weights().unwrap(), &nms, Some(SceneCutGuardConfig::recommended()));
+    let mut eng_fresh = mk_td(model, &nms, None);
     assert!(!eng_default.scene_cut_guard_config().enabled && eng_guarded.scene_cut_guard_config().enabled);
 
     let f0 = scene_a_frame(32, 32, 0);
@@ -122,9 +123,11 @@ fn temporal_detect_disabled_default_and_enabled_cut_matches_fresh_reset() {
     assert!(ev.frame_index == 4 && !ev.resolution_changed && ev.l1_delta >= 0.35 && ev.hist_delta >= 0.45);
     assert_detections_bits_eq(&og_cut.detections, &of_cut.detections, "post-cut vs fresh");
     assert_detections_bits_eq(&og_cut.anticipated_detections, &of_cut.anticipated_detections, "post-cut ant");
-    assert_bits_eq(&eng_guarded.rollout_state().context, &eng_fresh.rollout_state().context, "ctx");
-    assert_bits_eq(eng_guarded.latest_memory().unwrap(), eng_fresh.latest_memory().unwrap(), "memory");
-    assert_bits_eq(eng_guarded.latest_prev_n3().unwrap(), eng_fresh.latest_prev_n3().unwrap(), "prev_n3");
+    assert_pairs_bits_eq(&[
+        (&eng_guarded.rollout_state().context, &eng_fresh.rollout_state().context, "ctx"),
+        (eng_guarded.latest_memory().unwrap(), eng_fresh.latest_memory().unwrap(), "memory"),
+        (eng_guarded.latest_prev_n3().unwrap(), eng_fresh.latest_prev_n3().unwrap(), "prev_n3"),
+    ]);
     assert_eq!((og_cut.reward, og_cut.done_prob), (of_cut.reward, of_cut.done_prob));
     let (ant_g, ant_f) = (
         eng_guarded.anticipate(&[Action::Discrete(2)]).unwrap(),
@@ -183,9 +186,7 @@ fn cooldown_prevents_double_reset_on_single_frame_flash_and_back_to_back_cuts() 
     assert_eq!(flash_guard.observe(&b).unwrap().unwrap().frame_index, 8);
     assert_eq!(flash_guard.cut_count(), 2);
 
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 4, false, 31);
-    let mut engine =
-        td_eng(model, &permissive_nms(), DEFAULT_IOU_FUSION_ALPHA).with_scene_cut_guard(cfg).unwrap();
+    let mut engine = mk_td(make_tiny_model(disc_act(4), 2, 4, false, 31), &permissive_nms(), Some(cfg));
     engine.reset(&a, 1).unwrap();
     for _ in 1..4 {
         engine.detect_next(&a, None).unwrap();
@@ -223,10 +224,7 @@ fn resolution_change_handling_and_transactional_error_safety() {
     let mem32 = Tensor::full([1, 4, 4, 4], 0.5);
     let (img32, img64) = (scene_a_frame(32, 32, 0), scene_a_frame(64, 32, 0));
 
-    let mut runner_on = OmniReflexRunner::new(permissive_nms(), DEFAULT_IOU_FUSION_ALPHA)
-        .unwrap()
-        .with_scene_cut_guard(SceneCutGuardConfig::recommended())
-        .unwrap();
+    let mut runner_on = mk_reflex(permissive_nms(), Some(SceneCutGuardConfig::recommended()));
     runner_on.set_world_prior(Some(prior32.clone()), Some(mem32.clone()));
     assert!(runner_on.step(&m32, None, &img32).unwrap().used_prior && runner_on.scene_cut_count() == 0);
     let r1 = runner_on.step(&m64, None, &img64).unwrap();
@@ -234,17 +232,17 @@ fn resolution_change_handling_and_transactional_error_safety() {
     assert!(
         !r1.used_prior && rev.resolution_changed && rev.frame_index == 1 && runner_on.scene_cut_count() == 1
     );
-    let mut runner_fresh = OmniReflexRunner::new(permissive_nms(), DEFAULT_IOU_FUSION_ALPHA).unwrap();
+    let mut runner_fresh = mk_reflex(permissive_nms(), None);
     assert_detections_bits_eq(
         &r1.detections,
         &runner_fresh.step(&m64, None, &img64).unwrap().detections,
         "res-change reflex",
     );
 
-    let mut runner_off = OmniReflexRunner::new(permissive_nms(), DEFAULT_IOU_FUSION_ALPHA)
-        .unwrap()
-        .with_scene_cut_guard(SceneCutGuardConfig::recommended().with_reset_on_resolution_change(false))
-        .unwrap();
+    let mut runner_off = mk_reflex(
+        permissive_nms(),
+        Some(SceneCutGuardConfig::recommended().with_reset_on_resolution_change(false)),
+    );
     runner_off.set_world_prior(Some(prior32), Some(mem32));
     runner_off.step(&m32, None, &img32).unwrap();
     assert!(
@@ -254,9 +252,8 @@ fn resolution_change_handling_and_transactional_error_safety() {
     );
     assert!(runner_off.step(&m32, None, &scene_a_frame(32, 32, 1)).is_ok());
 
-    let mut eng = td_eng(m32, &permissive_nms(), DEFAULT_IOU_FUSION_ALPHA)
-        .with_scene_cut_guard(SceneCutGuardConfig::recommended().with_min_shot_len(1))
-        .unwrap();
+    let mut eng =
+        mk_td(m32, &permissive_nms(), Some(SceneCutGuardConfig::recommended().with_min_shot_len(1)));
     eng.reset(&img32, 5).unwrap();
     let snap_ctx = eng.rollout_state().context.clone();
     assert!(eng.detect_next(&img64, None).is_err());
@@ -276,11 +273,8 @@ fn reflex_runner_cut_guard_with_actor_critic_and_latent_model() {
     let prior = make_future_pyramid(1, 32, 32, 0.3, &mut rng);
     let mem = Tensor::full([1, 4, 4, 4], 0.4);
 
-    let mut runner = OmniReflexRunner::new(permissive_nms(), DEFAULT_IOU_FUSION_ALPHA)
-        .unwrap()
-        .with_scene_cut_guard(SceneCutGuardConfig::recommended())
-        .unwrap();
-    let mut fresh = OmniReflexRunner::new(permissive_nms(), DEFAULT_IOU_FUSION_ALPHA).unwrap();
+    let mut runner = mk_reflex(permissive_nms(), Some(SceneCutGuardConfig::recommended()));
+    let mut fresh = mk_reflex(permissive_nms(), None);
     runner.set_world_prior(Some(prior), Some(mem));
     for step in 0..4u32 {
         assert!(
@@ -315,10 +309,7 @@ fn reflex_runner_cut_guard_with_actor_critic_and_latent_model() {
 
     // Dual-rate System-2 -> System-1 handoff via `observe_external_frame`.
     let mut rng_h = Rng::seed(67);
-    let mut dual = OmniReflexRunner::new(permissive_nms(), DEFAULT_IOU_FUSION_ALPHA)
-        .unwrap()
-        .with_scene_cut_guard(SceneCutGuardConfig::recommended())
-        .unwrap();
+    let mut dual = mk_reflex(permissive_nms(), Some(SceneCutGuardConfig::recommended()));
     dual.set_world_prior(
         Some(make_future_pyramid(1, 32, 32, 0.2, &mut rng_h)),
         Some(Tensor::full([1, 4, 4, 4], 0.25)),
@@ -342,13 +333,11 @@ fn reflex_runner_cut_guard_with_actor_critic_and_latent_model() {
     // Transactional rollback on confirmed cut forward failure.
     let stoch_cfg = folo_world::SampleConfig { deterministic_init: false, ..Default::default() };
     let mk_eng = || {
-        let mut e = td_eng(
-            make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 4, false, 73),
+        let mut e = mk_td(
+            make_tiny_model(disc_act(4), 2, 4, false, 73),
             &permissive_nms(),
-            DEFAULT_IOU_FUSION_ALPHA,
-        )
-        .with_scene_cut_guard(SceneCutGuardConfig::recommended().with_min_shot_len(1))
-        .unwrap();
+            Some(SceneCutGuardConfig::recommended().with_min_shot_len(1)),
+        );
         e.set_sample_config(stoch_cfg).unwrap();
         e.reset(&scene_a_frame(32, 32, 0), 123).unwrap();
         e
@@ -376,13 +365,11 @@ fn reflex_runner_cut_guard_with_actor_critic_and_latent_model() {
             && eng_fail.rollout_state().step == 0
     );
 
-    {
-        let _ng = no_grad();
-        for (name, orig, dims) in saved_bias {
-            find_param(eng_fail.model(), &name)
-                .copy_from(&Tensor::from_slice(&orig, dims.as_slice()).unwrap())
-                .unwrap();
-        }
+    for (name, orig, dims) in saved_bias {
+        copy_no_grad(
+            &find_param(eng_fail.model(), &name),
+            &Tensor::from_slice(&orig, dims.as_slice()).unwrap(),
+        );
     }
     let (retry_out, clean_out) =
         (eng_fail.detect_next(&b0, None).unwrap(), eng_clean.detect_next(&b0, None).unwrap());
@@ -393,14 +380,18 @@ fn reflex_runner_cut_guard_with_actor_critic_and_latent_model() {
         &clean_out.anticipated_detections,
         "retry cut ant",
     );
-    assert_bits_eq(&eng_fail.rollout_state().context, &eng_clean.rollout_state().context, "retry ctx");
-    assert_bits_eq(eng_fail.latest_memory().unwrap(), eng_clean.latest_memory().unwrap(), "retry mem");
+    assert_pairs_bits_eq(&[
+        (&eng_fail.rollout_state().context, &eng_clean.rollout_state().context, "retry ctx"),
+        (eng_fail.latest_memory().unwrap(), eng_clean.latest_memory().unwrap(), "retry mem"),
+    ]);
 
     // LatentOmniModel through TemporalDetectEngine.
-    let mut eng_lat = td_eng(make_tiny_latent_model(71), &permissive_nms(), DEFAULT_IOU_FUSION_ALPHA)
-        .with_scene_cut_guard(SceneCutGuardConfig::recommended().with_min_shot_len(2))
-        .unwrap();
-    let mut eng_lat_fresh = td_eng(make_tiny_latent_model(71), &permissive_nms(), DEFAULT_IOU_FUSION_ALPHA);
+    let mut eng_lat = mk_td(
+        make_tiny_latent_model(71),
+        &permissive_nms(),
+        Some(SceneCutGuardConfig::recommended().with_min_shot_len(2)),
+    );
+    let mut eng_lat_fresh = mk_td(make_tiny_latent_model(71), &permissive_nms(), None);
     eng_lat.reset(&scene_a_frame(128, 128, 0), 9).unwrap();
     eng_lat.detect_next(&scene_a_frame(128, 128, 1), None).unwrap();
     assert_eq!(eng_lat.scene_cut_count(), 0);
@@ -428,10 +419,8 @@ fn gpu_planned_temporal_and_reflex_honor_scene_cut_guard() {
     let cfg = SceneCutGuardConfig::recommended();
     let gpu_nms = NmsConfig { conf: 0.25, iou: 0.5, max_det: 32, ..NmsConfig::default() };
 
-    let mut eng = td_eng(clone_eval_on(&base, dev, DType::F32), &gpu_nms, DEFAULT_IOU_FUSION_ALPHA)
-        .with_scene_cut_guard(cfg.clone())
-        .unwrap();
-    let mut eng_fresh = td_eng(clone_eval_on(&base, dev, DType::F32), &gpu_nms, DEFAULT_IOU_FUSION_ALPHA);
+    let mut eng = mk_td(clone_eval_on(&base, dev, DType::F32), &gpu_nms, Some(cfg.clone()));
+    let mut eng_fresh = mk_td(clone_eval_on(&base, dev, DType::F32), &gpu_nms, None);
     eng.set_plans_enabled(true);
     eng_fresh.set_plans_enabled(true);
 
@@ -460,11 +449,8 @@ fn gpu_planned_temporal_and_reflex_honor_scene_cut_guard() {
     let prior_gpu = fp_to_device(&make_future_pyramid(1, 32, 32, 0.3, &mut Rng::seed(97)), dev, DType::F32);
     let mem_gpu = Tensor::full([1, 4, 4, 4], 0.4).to_device(dev).unwrap();
 
-    let mut runner = OmniReflexRunner::new(gpu_nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-        .unwrap()
-        .with_scene_cut_guard(cfg)
-        .unwrap();
-    let mut runner_fresh = OmniReflexRunner::new(gpu_nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+    let mut runner = mk_reflex(gpu_nms.clone(), Some(cfg));
+    let mut runner_fresh = mk_reflex(gpu_nms, None);
     runner.set_plans_enabled(true);
     runner_fresh.set_plans_enabled(true);
     runner.set_world_prior(Some(prior_gpu), Some(mem_gpu));

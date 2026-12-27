@@ -23,9 +23,10 @@ use folo_omni::{
 };
 
 use super::{
-    assert_close, batched_eng, disc_space, gpu, make_arena_world_ds, make_synthetic_episode, make_test_image,
-    make_tiny_model, neural_obj, new_ac, new_model, new_perturbed_model, rl_cfg, rl_sota_cfg, rollout_reset,
-    small_ac_cfg, small_sota_ac_cfg, test_images, tiny_arena_model_cfg, tiny_disc_cfg, with_named_params,
+    assert_close, assert_err_invalid, batched_eng, cont_act, copy_no_grad, disc_act, disc_space, gpu,
+    make_arena_world_ds, make_synthetic_episode, make_test_image, make_tiny_model, neural_obj, new_ac,
+    new_model, new_perturbed_model, rl_cfg, rl_sota_cfg, rollout_reset, small_ac_cfg, small_sota_ac_cfg,
+    test_images, tiny_arena_model_cfg, tiny_disc_cfg, with_named_params,
 };
 
 #[test]
@@ -176,39 +177,26 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
 fn validation_guards_continuous_precision_and_provenance() {
     let mut rng = Rng::seed(401);
     // 1. Malformed ActionSpaces rejected cleanly without panicking across PolicyDist & ActorCritic.
-    let cont_dist = OmniPolicyDist::Continuous {
-        mean: Tensor::zeros([2, 2]),
-        log_std: Tensor::zeros([2, 2]),
+    let mk_cont = |b: usize, d: usize, ls: f32| OmniPolicyDist::Continuous {
+        mean: Tensor::zeros([b, d]),
+        log_std: Tensor::full([b, d], ls),
         log_std_min: -5.0,
         log_std_max: 2.0,
     };
+    let cont_dist = mk_cont(2, 2, 0.0);
     let disc_dist = OmniPolicyDist::Discrete { logits: Tensor::zeros([2, 3]), unimix: 0.01 };
+    let c2 = |low: Vec<f32>| ActionSpace::Continuous {
+        dim: 2,
+        names: vec!["x".into(), "y".into()],
+        low,
+        high: vec![1.0, 1.0],
+    };
     let bad_cont = [
         ActionSpace::Continuous { dim: 0, names: vec![], low: vec![], high: vec![] },
-        ActionSpace::Continuous {
-            dim: 2,
-            names: vec!["x".into(), "y".into()],
-            low: vec![-1.0],
-            high: vec![1.0, 1.0],
-        },
-        ActionSpace::Continuous {
-            dim: 2,
-            names: vec!["x".into(), "y".into()],
-            low: vec![2.0, -1.0],
-            high: vec![1.0, 1.0],
-        },
-        ActionSpace::Continuous {
-            dim: 2,
-            names: vec!["x".into(), "y".into()],
-            low: vec![1.0, -1.0],
-            high: vec![1.0, 1.0],
-        },
-        ActionSpace::Continuous {
-            dim: 2,
-            names: vec!["x".into(), "y".into()],
-            low: vec![f32::NAN, -1.0],
-            high: vec![1.0, 1.0],
-        },
+        c2(vec![-1.0]),
+        c2(vec![2.0, -1.0]),
+        c2(vec![1.0, -1.0]),
+        c2(vec![f32::NAN, -1.0]),
     ];
     let bad_disc = [
         ActionSpace::Discrete { names: vec![] },
@@ -217,34 +205,25 @@ fn validation_guards_continuous_precision_and_provenance() {
     let (z22, ca, da) =
         (Tensor::zeros([2, 2]), vec![Action::Continuous(vec![0.0, 0.0]); 2], vec![Action::Discrete(0); 2]);
     for b in &bad_cont {
-        assert!(matches!(cont_dist.log_prob_continuous_raw(&z22, b), Err(OmniError::Invalid(_))));
-        assert!(matches!(cont_dist.log_prob_continuous(&z22, b), Err(OmniError::Invalid(_))));
-        assert!(matches!(cont_dist.log_prob_actions(&ca, b), Err(OmniError::Invalid(_))));
-        assert!(matches!(cont_dist.greedy_actions(b), Err(OmniError::Invalid(_))));
+        assert_err_invalid(cont_dist.log_prob_continuous_raw(&z22, b));
+        assert_err_invalid(cont_dist.log_prob_continuous(&z22, b));
+        assert_err_invalid(cont_dist.log_prob_actions(&ca, b));
+        assert_err_invalid(cont_dist.greedy_actions(b));
     }
     for b in &bad_disc {
-        assert!(matches!(disc_dist.log_prob_actions(&da, b), Err(OmniError::Invalid(_))));
-        assert!(matches!(disc_dist.greedy_actions(b), Err(OmniError::Invalid(_))));
+        assert_err_invalid(disc_dist.log_prob_actions(&da, b));
+        assert_err_invalid(disc_dist.greedy_actions(b));
     }
-    let m_c = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 1, 0, 402);
+    let m_c = make_tiny_model(cont_act(2), 1, 0, 402);
     let ac_c = OmniActorCritic::new(OmniActorCriticConfig::for_model(m_c.config()), &mut rng).unwrap();
     let e_c = rollout_reset(m_c, &[make_test_image(32, 32, 0)], 1, true, 1);
     for b in bad_cont.iter().chain(&bad_disc) {
-        assert!(matches!(
-            ac_c.select_action(e_c.omni_model(), e_c.state(), b, true, &mut rng),
-            Err(OmniError::Invalid(_))
-        ));
+        assert_err_invalid(ac_c.select_action(e_c.omni_model(), e_c.state(), b, true, &mut rng));
     }
 
     // 2. Continuous tanh-Jacobian softplus at large |u|=10 & interior precision near +-1 & symmetric [0,1] endpoints.
     let s1 = ActionSpace::Continuous { dim: 1, low: vec![-1.0], high: vec![1.0], names: vec!["x".into()] };
-    let d3 = OmniPolicyDist::Continuous {
-        mean: Tensor::zeros([3, 1]),
-        log_std: Tensor::zeros([3, 1]),
-        log_std_min: -5.0,
-        log_std_max: 2.0,
-    };
-    let lp3 = d3
+    let lp3 = mk_cont(3, 1, 0.0)
         .log_prob_continuous_raw(&Tensor::from_vec(vec![10.0f32, -10.0, 0.0], [3, 1]).unwrap(), &s1)
         .unwrap()
         .to_vec::<f32>()
@@ -258,12 +237,7 @@ fn validation_guards_continuous_precision_and_provenance() {
             && (lp3[2] + half_ln_2pi as f32).abs() < 1e-5
     );
 
-    let d1 = OmniPolicyDist::Continuous {
-        mean: Tensor::zeros([1, 1]),
-        log_std: Tensor::full([1, 1], -2.0),
-        log_std_min: -5.0,
-        log_std_max: 2.0,
-    };
+    let d1 = mk_cont(1, 1, -2.0);
     let near_hi: f32 = 0.999_999_5;
     let exact_u = (0.5 * ((f64::from(near_hi) + 1.0) / (1.0 - f64::from(near_hi))).ln()) as f32;
     let lp1 = |d: &OmniPolicyDist, v: f32, sp: &ActionSpace| {
@@ -281,12 +255,7 @@ fn validation_guards_continuous_precision_and_provenance() {
     let (v_lo, v_hi) = (lp1(&d1, -1.0, &s1), lp1(&d1, 1.0, &s1));
     assert!((v_t - v_r).abs() < 1e-3 && v_lo.is_finite() && (v_lo - v_hi).abs() < 1e-3 && v_hi < v_t);
     let unit_s = ActionSpace::Continuous { dim: 1, low: vec![0.0], high: vec![1.0], names: vec!["t".into()] };
-    let d1_std = OmniPolicyDist::Continuous {
-        mean: Tensor::zeros([1, 1]),
-        log_std: Tensor::zeros([1, 1]),
-        log_std_min: -5.0,
-        log_std_max: 2.0,
-    };
+    let d1_std = mk_cont(1, 1, 0.0);
     assert!((lp1(&d1_std, 0.0, &unit_s) - lp1(&d1_std, 1.0, &unit_s)).abs() < 1e-4);
     for oob in [1.0001f32, -1.0001, f32::NAN] {
         assert!(d1.log_prob_continuous(&Tensor::from_slice(&[oob], [1, 1]).unwrap(), &s1).is_err());
@@ -442,37 +411,24 @@ fn validation_guards_continuous_precision_and_provenance() {
     );
 
     // 4. prev_n3 invalidation on model swap & in-place context mutation + future channel validation.
-    let (ma, mb) = (
-        make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 8, 601),
-        make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 8, 602),
-    );
+    let (ma, mb) = (make_tiny_model(disc_act(3), 2, 8, 601), make_tiny_model(disc_act(3), 2, 8, 602));
     let frames = test_images(32, 32, &[1, 7]);
     let ea = rollout_reset(ma.clone_weights().unwrap(), &frames, 1, true, 1);
     let sa = ea.fork_state();
+    let ref_feats = |m: &folo_omni::FoloOmniModel, ctx: &Tensor, mem: Option<&Tensor>| {
+        extract_rl_features_from_ctx(&m.extract_perception_context(ctx).unwrap(), mem).unwrap()
+    };
     assert_close(
         extract_rl_features_from_state(&mb, &sa).unwrap().as_tensor(),
-        extract_rl_features_from_ctx(
-            &mb.extract_perception_context(&sa.context).unwrap(),
-            sa.memory.as_ref(),
-        )
-        .unwrap()
-        .as_tensor(),
+        ref_feats(&mb, &sa.context, sa.memory.as_ref()).as_tensor(),
         1e-5,
         1e-5,
         "cross-model",
     );
-    {
-        let _ng = no_grad();
-        sa.context.copy_from(&Tensor::randn(sa.context.dims(), 0.0, 0.5, &mut Rng::seed(603))).unwrap();
-    }
+    copy_no_grad(&sa.context, &Tensor::randn(sa.context.dims(), 0.0, 0.5, &mut Rng::seed(603)));
     assert_close(
         extract_rl_features_from_state(ea.omni_model(), &sa).unwrap().as_tensor(),
-        extract_rl_features_from_ctx(
-            &ea.omni_model().extract_perception_context(&sa.context).unwrap(),
-            sa.memory.as_ref(),
-        )
-        .unwrap()
-        .as_tensor(),
+        ref_feats(ea.omni_model(), &sa.context, sa.memory.as_ref()).as_tensor(),
         1e-5,
         1e-5,
         "mut ctx",
@@ -480,18 +436,10 @@ fn validation_guards_continuous_precision_and_provenance() {
     let mut ba = batched_eng(ma, 2, 1, true, 1);
     ba.reset_broadcast(&frames, &[], Some(1)).unwrap();
     let bsa = ba.fork_state();
-    {
-        let _ng = no_grad();
-        bsa.context.copy_from(&Tensor::randn(bsa.context.dims(), 0.0, 0.5, &mut Rng::seed(604))).unwrap();
-    }
+    copy_no_grad(&bsa.context, &Tensor::randn(bsa.context.dims(), 0.0, 0.5, &mut Rng::seed(604)));
     assert_close(
         extract_rl_features_from_batched_state(ba.omni_model(), &bsa, Some(2)).unwrap().as_tensor(),
-        extract_rl_features_from_ctx(
-            &ba.omni_model().extract_perception_context(&bsa.context).unwrap(),
-            bsa.memory.as_ref(),
-        )
-        .unwrap()
-        .as_tensor(),
+        ref_feats(ba.omni_model(), &bsa.context, bsa.memory.as_ref()).as_tensor(),
         1e-5,
         1e-5,
         "bat mut",
@@ -502,14 +450,11 @@ fn validation_guards_continuous_precision_and_provenance() {
         f4: pctx.n4.clone(),
         f5: Tensor::zeros([1, mb.config().scale.spec().neck[2] + 4, 1, 1]),
     };
-    assert!(matches!(extract_rl_features_from_future(&mb, &bad_fp, None, None), Err(OmniError::Invalid(_))));
-    assert!(matches!(
-        extract_rl_features_from_future(
-            &mb,
-            &FuturePyramid { f3: pctx.n3, f4: pctx.n4, f5: pctx.n5 },
-            None,
-            Some(&Tensor::zeros([1, 12, 4, 4]))
-        ),
-        Err(OmniError::Invalid(_))
+    assert_err_invalid(extract_rl_features_from_future(&mb, &bad_fp, None, None));
+    assert_err_invalid(extract_rl_features_from_future(
+        &mb,
+        &FuturePyramid { f3: pctx.n3, f4: pctx.n4, f5: pctx.n5 },
+        None,
+        Some(&Tensor::zeros([1, 12, 4, 4])),
     ));
 }

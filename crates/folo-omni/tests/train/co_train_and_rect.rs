@@ -59,22 +59,24 @@ fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
         OmniTrainer::new_world(model, train_ds.clone(), None, fcfg.clone(), Some(frun.path().to_path_buf()))
             .unwrap();
     assert!(ftr.train_epoch(0, None).unwrap().unwrap().train_loss.is_finite());
+    let is_enc = |n: &str| n.starts_with("encoder.") || n.starts_with("neck.");
+    let assert_enc_frozen =
+        |before: &[(String, Vec<u32>)], after: &[(String, Vec<u32>)], tag: &str| -> usize {
+            before
+                .iter()
+                .zip(after)
+                .filter(|((n, a), (_, b))| {
+                    if is_enc(n) {
+                        assert_eq!(a, b, "{tag} mutated frozen `{n}`");
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .count()
+        };
     let e0_bits = snapshot_param_bits(ftr.model());
-    assert!(
-        init_bits
-            .iter()
-            .zip(&e0_bits)
-            .filter(|((n, a), (_, b))| {
-                if n.starts_with("encoder.") || n.starts_with("neck.") {
-                    assert_eq!(a, b, "frozen `{n}` changed");
-                    true
-                } else {
-                    false
-                }
-            })
-            .count()
-            > 10
-    );
+    assert!(assert_enc_frozen(&init_bits, &e0_bits, "epoch0") > 10);
     drop(ftr);
     let mut fres = OmniTrainer::resume(
         frun.path().join("weights/last.folo"),
@@ -85,28 +87,15 @@ fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
     .unwrap();
     fres.train_epoch(1, None).unwrap().unwrap();
     let e1_bits = snapshot_param_bits(fres.model());
-    assert!(
-        e0_bits
-            .iter()
-            .zip(&e1_bits)
-            .filter(|((n, a), (_, b))| (n.starts_with("encoder.") || n.starts_with("neck.")) && a != b)
-            .count()
-            > 10
-    );
+    assert!(e0_bits.iter().zip(&e1_bits).filter(|((n, a), (_, b))| is_enc(n) && a != b).count() > 10);
 
     // Standalone step_world_batch & step_vision_batch also honor freeze_encoder_epochs.
-    let assert_enc_frozen = |before: &[(String, Vec<u32>)], after: &[(String, Vec<u32>)], tag: &str| {
-        for ((n, a), (_, b)) in before.iter().zip(after) {
-            if n.starts_with("encoder.") || n.starts_with("neck.") {
-                assert_eq!(a, b, "{tag} mutated frozen `{n}`");
-            }
-        }
-    };
     let m_sw = new_model(mcfg, 6402);
     let sw_init = snapshot_param_bits(&m_sw);
     let mut sw_tr = OmniTrainer::new_world(m_sw, train_ds.clone(), None, fcfg, None).unwrap();
-    let w_batch = first_world_batch(train_ds, 2, true, false, false, 0);
-    assert!(sw_tr.step_world_batch(&w_batch).unwrap().is_finite());
+    assert!(
+        sw_tr.step_world_batch(&first_world_batch(train_ds, 2, true, false, false, 0)).unwrap().is_finite()
+    );
     assert_enc_frozen(&sw_init, &snapshot_param_bits(sw_tr.model()), "step_world_batch");
     let vdir = TestDir::new("omni-step-freeze-vis");
     let (vds, _, vmcfg) = make_tiny_vision_ds(&vdir, 4, 32, 6404);
@@ -120,8 +109,7 @@ fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
         None,
     )
     .unwrap();
-    let v_batch = first_vision_batch(vds, 2, 32, false, false, 0);
-    assert!(sv_tr.step_vision_batch(&v_batch).unwrap().is_finite());
+    assert!(sv_tr.step_vision_batch(&first_vision_batch(vds, 2, 32, false, false, 0)).unwrap().is_finite());
     assert_enc_frozen(&sv_init, &snapshot_param_bits(sv_tr.model()), "step_vision_batch");
 }
 

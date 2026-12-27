@@ -320,33 +320,24 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
         sample: scfg,
         ..OmniTrainConfig::default()
     };
-    assert!(
+    let mk_lat_tr = |tcfg: OmniTrainConfig| {
         OmniTrainer::new_latent(
             new_model(pp_ws_cfg.clone(), 917),
             WorldVae::new(vae_cfg.clone(), &mut Rng::seed(916)).unwrap(),
             train_ds.clone(),
             None,
-            bad_tcfg.clone(),
-            None
+            tcfg,
+            None,
         )
-        .is_err()
-    );
+    };
+    assert!(mk_lat_tr(bad_tcfg.clone()).is_err());
     let mut ok_tcfg = bad_tcfg;
     (
         ok_tcfg.objective.obj_flow_weight,
         ok_tcfg.objective.future_feat_weight,
         ok_tcfg.objective.perceptual_loss_weight,
     ) = (0.0, 0.0, 0.0);
-    let mut tr = OmniTrainer::new_latent(
-        new_model(pp_ws_cfg, 917),
-        WorldVae::new(vae_cfg, &mut Rng::seed(916)).unwrap(),
-        train_ds,
-        None,
-        ok_tcfg,
-        None,
-    )
-    .unwrap();
-    let step_sum = tr.run_steps(1, None, None).unwrap();
+    let step_sum = mk_lat_tr(ok_tcfg).unwrap().run_steps(1, None, None).unwrap();
     assert!(step_sum.steps_completed == 1 && step_sum.final_train_loss.total.is_finite());
 }
 
@@ -373,30 +364,22 @@ fn letterbox_unletterbox_streaming_1080p_and_720p_coordinate_roundtrip() {
         "detect_image_letterboxed",
     );
 
+    let mk_reflex = |p| OmniReflexRunner::new(nms.clone(), 0.25).unwrap().with_resize_policy(p);
     let mut reflex_strict = OmniReflexRunner::new(nms.clone(), 0.25).unwrap();
     assert!(
         reflex_strict.resize_policy() == OmniResizePolicy::Strict
             && reflex_strict.step(&model, None, &img_1080).is_err()
     );
 
-    let mut reflex_lb =
-        OmniReflexRunner::new(nms.clone(), 0.25).unwrap().with_resize_policy(OmniResizePolicy::Letterbox);
-    assert_dets_match_unmapped(
-        &reflex_lb.step(&model, None, &img_1080).unwrap().detections,
-        &raw_1080,
-        &lb_1080,
-        "reflex 1080p",
-    );
+    let mut reflex_lb = mk_reflex(OmniResizePolicy::Letterbox);
     let raw_720 = model.detect_image(&lb_img_720, &nms, 0.25).unwrap();
-    assert_dets_match_unmapped(
-        &reflex_lb.step(&model, None, &img_720).unwrap().detections,
-        &raw_720,
-        &lb_720,
-        "reflex 720p",
-    );
+    for (img, raw, lb, tag) in
+        [(&img_1080, &raw_1080, &lb_1080, "reflex 1080p"), (&img_720, &raw_720, &lb_720, "reflex 720p")]
+    {
+        assert_dets_match_unmapped(&reflex_lb.step(&model, None, img).unwrap().detections, raw, lb, tag);
+    }
 
-    let mut reflex_str =
-        OmniReflexRunner::new(nms.clone(), 0.25).unwrap().with_resize_policy(OmniResizePolicy::Stretch);
+    let mut reflex_str = mk_reflex(OmniResizePolicy::Stretch);
     let raw_str_720 = model.detect_image(&folo_data::resize::resize(&img_720, 128, 96), &nms, 0.25).unwrap();
     let lb_str_720 = Letterbox {
         orig: [1280, 720],
@@ -412,8 +395,7 @@ fn letterbox_unletterbox_streaming_1080p_and_720p_coordinate_roundtrip() {
         "reflex stretch 720p",
     );
 
-    let mut tde_strict = td_eng(model.clone_weights().unwrap(), &nms, 0.25);
-    assert!(tde_strict.reset(&img_1080, 77).is_err());
+    assert!(td_eng(model.clone_weights().unwrap(), &nms, 0.25).reset(&img_1080, 77).is_err());
 
     let mut tde_raw = td_eng(model.clone_weights().unwrap(), &nms, 0.25);
     let (raw_t0, raw_t1, raw_ant) = (
@@ -423,27 +405,21 @@ fn letterbox_unletterbox_streaming_1080p_and_720p_coordinate_roundtrip() {
     );
     let mut tde_lb = td_eng(model, &nms, 0.25).with_resize_policy(OmniResizePolicy::Letterbox);
     let lb_t0 = tde_lb.reset(&img_1080, 77).unwrap();
-    assert_dets_match_unmapped(&lb_t0.detections, &raw_t0.detections, &lb_1080, "tde reset dets");
-    assert_dets_match_unmapped(
-        &lb_t0.anticipated_detections,
-        &raw_t0.anticipated_detections,
-        &lb_1080,
-        "tde reset ant",
-    );
     let lb_t1 = tde_lb.detect_next(&img_720, Some(&Action::Discrete(1))).unwrap();
-    assert_dets_match_unmapped(&lb_t1.detections, &raw_t1.detections, &lb_720, "tde next dets");
-    assert_dets_match_unmapped(
-        &lb_t1.anticipated_detections,
-        &raw_t1.anticipated_detections,
-        &lb_720,
-        "tde next ant",
-    );
-    assert_dets_match_unmapped(
-        &tde_lb.anticipate(&[Action::Discrete(2)]).unwrap()[0].detections,
-        &raw_ant[0].detections,
-        &lb_720,
-        "tde ant",
-    );
+    for (g, r, lb, tag) in [
+        (&lb_t0.detections, &raw_t0.detections, &lb_1080, "tde reset dets"),
+        (&lb_t0.anticipated_detections, &raw_t0.anticipated_detections, &lb_1080, "tde reset ant"),
+        (&lb_t1.detections, &raw_t1.detections, &lb_720, "tde next dets"),
+        (&lb_t1.anticipated_detections, &raw_t1.anticipated_detections, &lb_720, "tde next ant"),
+        (
+            &tde_lb.anticipate(&[Action::Discrete(2)]).unwrap()[0].detections,
+            &raw_ant[0].detections,
+            &lb_720,
+            "tde ant",
+        ),
+    ] {
+        assert_dets_match_unmapped(g, r, lb, tag);
+    }
 
     let native_img = make_rgb_image(128, 96, 9);
     let (raw_t2, lb_t2) = (

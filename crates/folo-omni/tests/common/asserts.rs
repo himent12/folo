@@ -23,16 +23,17 @@ pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, max_or_nan)
 }
 
+fn tensor_bits(t: &Tensor) -> Vec<u32> {
+    to_cpu_f32(t).into_iter().map(f32::to_bits).collect()
+}
+
 pub fn max_and_mean_abs_diff(got: &Tensor, want: &Tensor) -> (f32, f32) {
     assert_eq!(got.dims(), want.dims(), "shape mismatch: {:?} vs {:?}", got.dims(), want.dims());
     let (g, w) = (to_cpu_f32(got), to_cpu_f32(want));
-    let mut max_d = 0.0f32;
-    let mut sum_d = 0.0f64;
-    for (&a, &b) in g.iter().zip(&w) {
+    let (max_d, sum_d) = g.iter().zip(&w).fold((0.0f32, 0.0f64), |(m, s), (&a, &b)| {
         let d = (a - b).abs();
-        max_d = max_or_nan(max_d, d);
-        sum_d += d as f64;
-    }
+        (max_or_nan(m, d), s + f64::from(d))
+    });
     (max_d, (sum_d / g.len().max(1) as f64) as f32)
 }
 
@@ -242,24 +243,17 @@ pub fn sq_mean_sum(tensors: &[&Tensor]) -> Tensor {
 /// Compare every detection in order, including the exact score and coordinate bits.
 #[track_caller]
 pub fn assert_detections_bits_eq(a: &[Detection], b: &[Detection], label: &str) {
+    let key = |d: &Detection| (d.class, d.score.to_bits(), d.bbox.to_array().map(f32::to_bits));
     assert_eq!(a.len(), b.len(), "{label}: detection count mismatch ({} vs {})", a.len(), b.len());
     for (i, (da, db)) in a.iter().zip(b).enumerate() {
-        assert_eq!(da.class, db.class, "{label}[{i}]: class mismatch");
-        assert_eq!(da.score.to_bits(), db.score.to_bits(), "{label}[{i}]: score mismatch");
-        assert_eq!(da.bbox.x1.to_bits(), db.bbox.x1.to_bits(), "{label}[{i}]: x1 mismatch");
-        assert_eq!(da.bbox.y1.to_bits(), db.bbox.y1.to_bits(), "{label}[{i}]: y1 mismatch");
-        assert_eq!(da.bbox.x2.to_bits(), db.bbox.x2.to_bits(), "{label}[{i}]: x2 mismatch");
-        assert_eq!(da.bbox.y2.to_bits(), db.bbox.y2.to_bits(), "{label}[{i}]: y2 mismatch");
+        assert_eq!(key(da), key(db), "{label}[{i}]: detection mismatch ({da:?} vs {db:?})");
     }
 }
 
 #[track_caller]
 pub fn assert_box_close(got: Xyxy, want: Xyxy, eps: f32, label: &str) {
     assert!(
-        (got.x1 - want.x1).abs() <= eps
-            && (got.y1 - want.y1).abs() <= eps
-            && (got.x2 - want.x2).abs() <= eps
-            && (got.y2 - want.y2).abs() <= eps,
+        got.to_array().into_iter().zip(want.to_array()).all(|(a, b)| (a - b).abs() <= eps),
         "{label}: got {got:?}, want {want:?} (eps={eps})"
     );
 }
@@ -300,10 +294,7 @@ pub fn assert_dets_in_bounds(dets: &[Detection], img_w: u32, img_h: u32, label: 
         assert!(d.score.is_finite() && (0.0..=1.0).contains(&d.score), "{label}[{i}]: bad score {}", d.score);
         let b = d.bbox;
         assert!(
-            b.x1.is_finite()
-                && b.y1.is_finite()
-                && b.x2.is_finite()
-                && b.y2.is_finite()
+            b.to_array().iter().all(|v| v.is_finite())
                 && b.x1 >= 0.0
                 && b.y1 >= 0.0
                 && b.x2 <= fw
@@ -317,18 +308,12 @@ pub fn assert_dets_in_bounds(dets: &[Detection], img_w: u32, img_h: u32, label: 
 
 pub fn snapshot_param_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
     let _ng = no_grad();
-    m.named_parameters()
-        .into_iter()
-        .map(|(n, p)| (n, to_cpu_f32(&p).into_iter().map(f32::to_bits).collect()))
-        .collect()
+    m.named_parameters().into_iter().map(|(n, p)| (n, tensor_bits(&p))).collect()
 }
 
 pub fn snapshot_tensor_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
     let _ng = no_grad();
-    m.named_tensors()
-        .into_iter()
-        .map(|nt| (nt.name, to_cpu_f32(&nt.tensor).into_iter().map(f32::to_bits).collect()))
-        .collect()
+    m.named_tensors().into_iter().map(|nt| (nt.name, tensor_bits(&nt.tensor))).collect()
 }
 
 #[track_caller]
@@ -364,10 +349,7 @@ pub fn max_param_diff_prefix(
 }
 
 pub fn tensor_bits_map(m: &dyn Module) -> BTreeMap<String, Vec<u32>> {
-    m.named_tensors()
-        .into_iter()
-        .map(|nt| (nt.name, to_cpu_f32(&nt.tensor).into_iter().map(f32::to_bits).collect()))
-        .collect()
+    snapshot_tensor_bits(m).into_iter().collect()
 }
 
 pub fn tensor_f32(m: &dyn Module, name: &str) -> Vec<f32> {
@@ -390,24 +372,16 @@ pub fn find_param(m: &dyn Module, name: &str) -> Tensor {
 
 #[track_caller]
 pub fn assert_models_bit_identical(a: &FoloOmniModel, b: &FoloOmniModel, label: &str) {
-    let (ta, tb) = (a.named_tensors(), b.named_tensors());
-    assert_eq!(ta.len(), tb.len(), "{label}: tensor count mismatch");
-    for (na, nb) in ta.iter().zip(&tb) {
-        assert_eq!(na.name, nb.name, "{label}: tensor name mismatch");
-        assert_bits_eq(&na.tensor, &nb.tensor, &format!("{label}/{}", na.name));
-    }
+    assert_named_bits_eq(&snapshot_tensor_bits(a), &snapshot_tensor_bits(b), label);
 }
 
 #[track_caller]
 pub fn models_differ(a: &FoloOmniModel, b: &FoloOmniModel) -> bool {
     let (ta, tb) = (a.named_tensors(), b.named_tensors());
     assert_eq!(ta.len(), tb.len(), "models_differ: tensor count mismatch");
-    for (na, nb) in ta.iter().zip(&tb) {
-        assert_eq!(na.name, nb.name, "models_differ: tensor name mismatch");
-        assert_eq!(na.tensor.dims(), nb.tensor.dims(), "models_differ: `{}` shape mismatch", na.name);
-    }
     ta.iter().zip(&tb).any(|(na, nb)| {
-        to_cpu_f32(&na.tensor).iter().zip(to_cpu_f32(&nb.tensor)).any(|(x, y)| x.to_bits() != y.to_bits())
+        assert_eq!((&na.name, na.tensor.dims()), (&nb.name, nb.tensor.dims()), "models_differ mismatch");
+        tensor_bits(&na.tensor) != tensor_bits(&nb.tensor)
     })
 }
 

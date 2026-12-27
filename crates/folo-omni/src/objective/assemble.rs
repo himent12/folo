@@ -15,6 +15,7 @@ use super::flow_losses::{
 };
 use super::loss_helpers::{
     build_binary_one_hot_weighted, compute_action_prior_loss, frame_boxes_to_image_targets, match_dtype,
+    slice_head_output_v2,
 };
 use super::loss_types::OmniLossTensors;
 use crate::error::Result;
@@ -179,8 +180,8 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
                     gt_t.push(targets[i].clone());
                 }
             }
-            let gt_head = slice_head_v2(head, &gt_idx, device)?;
-            let ps_head = slice_head_v2(head, &ps_idx, device)?;
+            let gt_head = slice_head_output_v2(head, &gt_idx, device)?;
+            let ps_head = slice_head_output_v2(head, &ps_idx, device)?;
             let gt_owned = owned.len();
             owned.push((gt_head, gt_t));
             let ps_owned = owned.len();
@@ -390,27 +391,4 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
 enum DetSpecRef<'a> {
     Borrowed(&'a HeadOutputV2, &'a [ImageTargets]),
     Owned(usize),
-}
-
-fn slice_head_v2(head: &HeadOutputV2, indices: &[u32], device: Device) -> Result<HeadOutputV2> {
-    let idx_cpu = Tensor::from_slice(indices, [indices.len()])?;
-    let idx_t = if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? };
-    let o2o = match &head.o2o {
-        Some((b, c)) => Some((b.index_select(0, &idx_t)?, c.index_select(0, &idx_t)?)),
-        None => None,
-    };
-    let iou_raw = head.iou_raw.as_ref().map(|t| t.index_select(0, &idx_t)).transpose()?;
-    let aux_box_raw =
-        head.aux_box_raw.iter().map(|t| t.index_select(0, &idx_t)).collect::<folo_core::Result<Vec<_>>>()?;
-    Ok(HeadOutputV2 {
-        box_raw: head.box_raw.index_select(0, &idx_t)?,
-        cls_raw: head.cls_raw.index_select(0, &idx_t)?,
-        iou_raw,
-        aux_box_raw,
-        mode: head.mode,
-        o2o,
-        anchors: head.anchors.clone(),
-        reg_max: head.reg_max,
-        num_classes: head.num_classes,
-    })
 }

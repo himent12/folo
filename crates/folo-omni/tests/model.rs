@@ -6,22 +6,23 @@ mod common;
 
 use common::{
     assert_bits_eq, assert_close, assert_dfl_margin_decode_parity, assert_grads_close, assert_pairs_bits_eq,
-    assert_pairs_close, disc_space, make_future_pyramid, map_err, new_model, nms_conf_iou,
-    perturb_zero_inits, sq_mean_sum, test_images, tiny_cfg, to_cpu_f32, write_raw_omni_bytes,
+    assert_pairs_close, cont_act, copy_no_grad, disc_act, disc_space, make_future_pyramid, map_err,
+    new_model, nms_conf_iou, perturb_zero_inits, sq_mean_sum, test_images, tiny_cfg, tiny_disc_cfg,
+    to_cpu_f32, to_dev_dt, write_raw_omni_bytes,
 };
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Tensor, autocast, no_grad};
 use folo_data::Image;
-use folo_data::world::{Action, ActionSpace};
+use folo_data::world::Action;
 use folo_nn::Module;
 use folo_nn::io::{FloatDType, FoloFile};
 use folo_test_support::TestDir;
 use folo_vision::model::HeadMode;
 use folo_vision::nms::NmsConfig;
 use folo_world::{
-    FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel, WorldModelConfig,
-    WorldScale, WorldVae, WorldVaeConfig, WorldWeightsMeta, write_world_weights_to_bytes,
+    FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldModel, WorldModelConfig, WorldScale,
+    WorldVae, WorldVaeConfig, WorldWeightsMeta, write_world_weights_to_bytes,
 };
 
 use folo_omni::config::{MAX_ACTION_SIZE, MAX_CONTEXT_LEN, MAX_GRID_HW, MAX_NUM_CLASSES, MAX_REG_MAX};
@@ -37,8 +38,11 @@ fn config_validation_scales_and_conversions() {
     for scale in OmniScale::ALL {
         assert_eq!(OmniScale::parse(scale.as_str()).unwrap(), scale);
         assert_eq!(OmniScale::from_api_scale(scale.to_api_scale()).unwrap(), scale);
-        let cfg = OmniModelConfig::new(scale, [64, 64], 3, 4, WorldActionConfig::Discrete { num_actions: 6 })
-            .with_class_names(vec!["paddle".into(), "ball".into(), "brick".into()]);
+        let cfg = OmniModelConfig::new(scale, [64, 64], 3, 4, disc_act(6)).with_class_names(vec![
+            "paddle".into(),
+            "ball".into(),
+            "brick".into(),
+        ]);
         cfg.validate().unwrap();
         cfg.to_world_model_config().validate().unwrap();
         let summary = cfg.to_api_summary(123_456);
@@ -66,29 +70,26 @@ fn config_validation_scales_and_conversions() {
     latent_cfg.to_world_model_config().validate().unwrap();
     assert_eq!((latent_cfg.operating_size(), latent_cfg.detection_strides()), ([32, 64], [32, 64, 128]));
 
-    let mut bad_ch = tiny_cfg(64, 64, 2, 2);
-    bad_ch.latent_channels = 4;
-    let mut bad_ds = tiny_cfg(64, 64, 2, 2);
-    bad_ds.latent_downsample = 4;
+    let c64 = || tiny_cfg(64, 64, 2, 2);
     let invalid = [
         tiny_cfg(64, 64, 0, 2),
         tiny_cfg(64, 64, MAX_NUM_CLASSES + 1, 2),
         tiny_cfg(64, 64, 3, 2).with_class_names(vec!["only_one".into()]),
         tiny_cfg(64, 64, 2, 0),
         tiny_cfg(64, 64, 2, MAX_CONTEXT_LEN + 1),
-        tiny_cfg(64, 64, 2, 2).with_reg_max(1),
-        tiny_cfg(64, 64, 2, 2).with_reg_max(MAX_REG_MAX + 1),
+        c64().with_reg_max(1),
+        c64().with_reg_max(MAX_REG_MAX + 1),
         tiny_cfg(24, 32, 2, 2),
         tiny_cfg(48, 32, 2, 2),
-        tiny_cfg(64, 64, 2, 2).with_max_context_noise(1.5),
-        tiny_cfg(64, 64, 2, 2).with_max_context_noise(f32::NAN),
-        tiny_cfg(64, 64, 2, 2).with_max_grid_hw(4),
-        tiny_cfg(64, 64, 2, 2).with_max_grid_hw(MAX_GRID_HW + 1),
-        tiny_cfg(64, 64, 2, 2).with_memory_channels(3),
-        crate::common::tiny_disc_cfg([64, 64], 2, 2, MAX_ACTION_SIZE + 1),
-        bad_ch,
-        bad_ds,
-        tiny_cfg(64, 64, 2, 2).with_latent(4, 4),
+        c64().with_max_context_noise(1.5),
+        c64().with_max_context_noise(f32::NAN),
+        c64().with_max_grid_hw(4),
+        c64().with_max_grid_hw(MAX_GRID_HW + 1),
+        c64().with_memory_channels(3),
+        tiny_disc_cfg([64, 64], 2, 2, MAX_ACTION_SIZE + 1),
+        OmniModelConfig { latent_channels: 4, ..c64() },
+        OmniModelConfig { latent_downsample: 4, ..c64() },
+        c64().with_latent(4, 4),
         tiny_cfg(192, 128, 2, 2).with_latent(4, 4),
     ];
     for (i, cfg) in invalid.iter().enumerate() {
@@ -100,8 +101,7 @@ fn config_validation_scales_and_conversions() {
 fn all_four_scales_shapes_param_counts_and_rectangular_o2o() {
     let mut prev_params = 0u64;
     for scale in OmniScale::ALL {
-        let cfg = OmniModelConfig::new(scale, [32, 32], 3, 2, WorldActionConfig::Discrete { num_actions: 4 });
-        let model = FoloOmniModel::new(cfg, &mut Rng::seed(11)).unwrap();
+        let model = new_model(OmniModelConfig::new(scale, [32, 32], 3, 2, disc_act(4)), 11);
         model.eval();
         let params = model.param_count();
         if scale == OmniScale::TinyTest {
@@ -116,15 +116,11 @@ fn all_four_scales_shapes_param_counts_and_rectangular_o2o() {
         let spec = scale.spec();
         assert_eq!(
             (neck.n3.dims(), neck.n4.dims(), neck.n5.dims()),
-            (
-                [1, spec.neck[0], 4, 4].as_slice(),
-                [1, spec.neck[1], 2, 2].as_slice(),
-                [1, spec.neck[2], 1, 1].as_slice()
-            )
+            (&[1, spec.neck[0], 4, 4][..], &[1, spec.neck[1], 2, 2][..], &[1, spec.neck[2], 1, 1][..])
         );
         assert_eq!(
             (cls_maps[0].dims(), cls_maps[1].dims(), cls_maps[2].dims()),
-            ([1, 3, 4, 4].as_slice(), [1, 3, 2, 2].as_slice(), [1, 3, 1, 1].as_slice())
+            (&[1, 3, 4, 4][..], &[1, 3, 2, 2][..], &[1, 3, 1, 1][..])
         );
         assert_eq!(
             (
@@ -133,7 +129,7 @@ fn all_four_scales_shapes_param_counts_and_rectangular_o2o() {
                 head.cls_raw.dims(),
                 head.iou_raw.as_ref().unwrap().dims()
             ),
-            (21, [1, 64, 21].as_slice(), [1, 3, 21].as_slice(), [1, 1, 21].as_slice())
+            (21, &[1, 64, 21][..], &[1, 3, 21][..], &[1, 1, 21][..])
         );
 
         let ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut Rng::seed(22));
@@ -150,7 +146,7 @@ fn all_four_scales_shapes_param_counts_and_rectangular_o2o() {
                 vout.reward.as_ref().unwrap().dims(),
                 vout.done_logits.as_ref().unwrap().dims()
             ),
-            ([1, 3, 32, 32].as_slice(), [1, 1].as_slice(), [1, 2].as_slice())
+            (&[1, 3, 32, 32][..], &[1, 1][..], &[1, 2][..])
         );
         let fp = vout.future_pyramid.as_ref().unwrap();
         assert_eq!(
@@ -255,16 +251,14 @@ fn grad_check_vision_and_bridges() {
 
     let gate = model.predictive_gate.as_ref().unwrap();
     let spec = OmniScale::TinyTest.spec();
-    let (n3, n4, n5) = (
-        Tensor::rand_uniform([1, spec.neck[0], 4, 4], -0.8, 0.8, &mut rng),
-        Tensor::rand_uniform([1, spec.neck[1], 2, 2], -0.8, 0.8, &mut rng),
-        Tensor::rand_uniform([1, spec.neck[2], 1, 1], -0.8, 0.8, &mut rng),
-    );
-    let (f3, f4, f5) = (
-        Tensor::rand_uniform([1, spec.neck[0], 4, 4], -0.8, 0.8, &mut rng),
-        Tensor::rand_uniform([1, spec.neck[1], 2, 2], -0.8, 0.8, &mut rng),
-        Tensor::rand_uniform([1, spec.neck[2], 1, 1], -0.8, 0.8, &mut rng),
-    );
+    let mk_u = |r: &mut Rng| {
+        (
+            Tensor::rand_uniform([1, spec.neck[0], 4, 4], -0.8, 0.8, r),
+            Tensor::rand_uniform([1, spec.neck[1], 2, 2], -0.8, 0.8, r),
+            Tensor::rand_uniform([1, spec.neck[2], 1, 1], -0.8, 0.8, r),
+        )
+    };
+    let ((n3, n4, n5), (f3, f4, f5)) = (mk_u(&mut rng), mk_u(&mut rng));
     let (w3, w4, w5) = (
         Tensor::randn([1, spec.neck[0], 4, 4], 0.0, 0.3, &mut rng),
         Tensor::randn([1, spec.neck[1], 2, 2], 0.0, 0.3, &mut rng),
@@ -273,34 +267,30 @@ fn grad_check_vision_and_bridges() {
     let weighted_pyr = |a: &Tensor, b: &Tensor, c: &Tensor| {
         a.mul(&w3)?.mean_all()?.add(&b.mul(&w4)?.mean_all()?)?.add(&c.mul(&w5)?.mean_all()?)
     };
+    let mk_neck = |a: &Tensor, b: &Tensor, c: &Tensor| OmniNeckFeatures {
+        n2: None,
+        n3: a.clone(),
+        n4: b.clone(),
+        n5: c.clone(),
+    };
+    let mk_fp =
+        |a: &Tensor, b: &Tensor, c: &Tensor| FuturePyramid { f3: a.clone(), f4: b.clone(), f5: c.clone() };
     {
-        let out = gate
-            .forward(
-                &OmniNeckFeatures { n2: None, n3: n3.clone(), n4: n4.clone(), n5: n5.clone() },
-                &FuturePyramid { f3: f3.clone(), f4: f4.clone(), f5: f5.clone() },
-            )
-            .unwrap();
+        let out = gate.forward(&mk_neck(&n3, &n4, &n5), &mk_fp(&f3, &f4, &f5)).unwrap();
         let grads = weighted_pyr(&out.n3, &out.n4, &out.n5).unwrap().backward().unwrap();
-        for g_param in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
+        let gammas = [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma];
+        for g_param in gammas {
             assert!(to_cpu_f32(grads.get(g_param).unwrap()).iter().any(|&v| v.abs() > 1e-6));
         }
         let _g = no_grad();
-        for g_param in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
+        for g_param in gammas {
             g_param.copy_from(&Tensor::randn(g_param.dims(), 0.0, 0.4, &mut rng)).unwrap();
         }
     }
     grad_check_with(
         |ins| {
             let out = gate
-                .forward(
-                    &OmniNeckFeatures {
-                        n2: None,
-                        n3: ins[0].clone(),
-                        n4: ins[1].clone(),
-                        n5: ins[2].clone(),
-                    },
-                    &FuturePyramid { f3: ins[3].clone(), f4: ins[4].clone(), f5: ins[5].clone() },
-                )
+                .forward(&mk_neck(&ins[0], &ins[1], &ins[2]), &mk_fp(&ins[3], &ins[4], &ins[5]))
                 .map_err(|e| map_err("predictive_gate", e))?;
             weighted_pyr(&out.n3, &out.n4, &out.n5)
         },
@@ -439,12 +429,10 @@ fn world_model_trait_rollout_engine_and_latent_omni() {
             > 1e-6
     );
 
-    let mem_model = FoloOmniModel::new(
-        OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 2, 2, WorldActionConfig::Continuous { dim: 3 })
-            .with_memory_channels(8),
-        &mut Rng::seed(507),
-    )
-    .unwrap();
+    let mem_model = new_model(
+        OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 2, 2, cont_act(3)).with_memory_channels(8),
+        507,
+    );
     assert_eq!(mem_model.memory_shape(2, [32, 32]), Some([2, 8, 4, 4]));
     let mut mem_eng = RolloutEngine::new(mem_model, SampleConfig::new(OdeSolver::Euler, 1), 7).unwrap();
     mem_eng.reset_tensor(Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng), Some(7)).unwrap();
@@ -525,20 +513,11 @@ fn world_model_trait_rollout_engine_and_latent_omni() {
         ([1, 3, 128, 128].as_slice(), 128, 128)
     );
 
-    assert!(
-        LatentOmniModel::new(
-            FoloOmniModel::new(tiny_cfg(128, 128, 2, 2), &mut Rng::seed(510)).unwrap(),
-            mk_vae(511)
-        )
-        .is_err()
-    );
-    assert!(
-        LatentOmniModel::new(
-            FoloOmniModel::new(tiny_cfg(128, 128, 2, 2).with_latent(8, 4), &mut Rng::seed(512)).unwrap(),
-            mk_vae(513)
-        )
-        .is_err()
-    );
+    for (bad_cfg, s_m, s_v) in
+        [(tiny_cfg(128, 128, 2, 2), 510u64, 511u64), (tiny_cfg(128, 128, 2, 2).with_latent(8, 4), 512, 513)]
+    {
+        assert!(LatentOmniModel::new(new_model(bad_cfg, s_m), mk_vae(s_v)).is_err());
+    }
 }
 
 #[test]
@@ -570,16 +549,14 @@ fn io_round_trip_bytes_disk_f16_and_validation() {
     );
     let (h0, _, _) = model.forward_vision(&x).unwrap();
     let (h1, _, _) = loaded.forward_vision(&x).unwrap();
-    assert_bits_eq(&h1.box_raw, &h0.box_raw, "bytes box_raw");
-    assert_bits_eq(&h1.cls_raw, &h0.cls_raw, "bytes cls_raw");
     let v0 = model.predict_velocity_omni(&x, &ctx, &t, &tau, &act, None, None, true).unwrap();
     let v1 = loaded.predict_velocity_omni(&x, &ctx, &t, &tau, &act, None, None, true).unwrap();
-    assert_bits_eq(&v1.velocity, &v0.velocity, "bytes velocity");
-    assert_bits_eq(
-        &v1.future_pyramid.as_ref().unwrap().f3,
-        &v0.future_pyramid.as_ref().unwrap().f3,
-        "bytes f3",
-    );
+    assert_pairs_bits_eq(&[
+        (&h1.box_raw, &h0.box_raw, "bytes box_raw"),
+        (&h1.cls_raw, &h0.cls_raw, "bytes cls_raw"),
+        (&v1.velocity, &v0.velocity, "bytes velocity"),
+        (&v1.future_pyramid.as_ref().unwrap().f3, &v0.future_pyramid.as_ref().unwrap().f3, "bytes f3"),
+    ]);
 
     let dir = TestDir::new("omni-io");
     let (f32_path, f16_path) = (dir.path().join("model.folo"), dir.path().join("model_f16.folo"));
@@ -604,32 +581,19 @@ fn io_round_trip_bytes_disk_f16_and_validation() {
     assert_eq!(f16_model.weight_dtype(), DType::F32);
     assert_close(&f16_model.forward_vision(&x).unwrap().0.cls_raw, &h0.cls_raw, 5e-2, 5e-2, "f16 cls_raw");
 
-    let (mut m_fam, mut m_spec, mut m_steps) = (meta.clone(), meta.clone(), meta.clone());
-    m_fam.family = "folo-world".into();
-    m_spec.spec = OMNI_FORMAT_SPEC + 99;
-    m_steps.default_denoise_steps = 0;
-    for bad in [&m_fam, &m_spec, &m_steps] {
+    for bad in [
+        OmniWeightsMeta { family: "folo-world".into(), ..meta.clone() },
+        OmniWeightsMeta { spec: OMNI_FORMAT_SPEC + 99, ..meta.clone() },
+        OmniWeightsMeta { default_denoise_steps: 0, ..meta.clone() },
+    ] {
         assert!(bad.validate().is_err());
     }
-    assert!(
-        OmniWeightsMeta::new(
-            cfg,
-            OdeSolver::Euler,
-            2,
-            Some(ActionSpace::Discrete { names: vec!["a".into(), "b".into()] })
-        )
-        .is_err()
-    );
+    assert!(OmniWeightsMeta::new(cfg, OdeSolver::Euler, 2, Some(disc_space(2))).is_err());
     let other_meta = OmniWeightsMeta::new(tiny_cfg(32, 32, 4, 2), OdeSolver::Euler, 2, Some(space)).unwrap();
     assert_eq!(other_meta.family, OMNI_FAMILY);
     assert!(write_omni_weights_to_bytes(&model, &other_meta, None).is_err());
 
-    let wcfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 5 },
-    );
+    let wcfg = WorldModelConfig::new(WorldScale::TinyTest, [32, 32], 2, disc_act(5));
     let wmodel = FlowWorldModel::new(wcfg.clone(), &mut Rng::seed(603)).unwrap();
     let wbytes = write_world_weights_to_bytes(
         &wmodel,
@@ -678,8 +642,7 @@ fn amp_autocast_predictive_fusion_grad_scaler_no_overflow() {
     {
         let mut gg = PredictiveFusionGate::new([16, 24, 24], &mut Rng::seed(901)).unwrap();
         gg.to_device(dev).unwrap();
-        let h =
-            |t: &Tensor| t.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap().requires_grad_();
+        let h = |t: &Tensor| to_dev_dt(t, dev, DType::F16).requires_grad_();
         let fg = gg
             .forward(
                 &OmniNeckFeatures { n2: None, n3: h(&neck.n3), n4: h(&neck.n4), n5: h(&neck.n5) },
@@ -687,14 +650,7 @@ fn amp_autocast_predictive_fusion_grad_scaler_no_overflow() {
             )
             .unwrap();
         assert_eq!((fg.n3.dtype(), fg.n4.dtype(), fg.n5.dtype()), (DType::F16, DType::F16, DType::F16));
-        let g3 = fg
-            .n3
-            .to_dtype(DType::F32)
-            .unwrap()
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap()
+        let g3 = sq_mean_sum(&[&fg.n3])
             .mul_scalar(65_536.0)
             .unwrap()
             .backward()
@@ -780,11 +736,24 @@ fn detect_image_o2o_ablation_and_malformed_sentinels() {
     // 3. Malformed .folo bytes sentinels and decode_future_head bounds.
     let cfg = tiny_cfg(32, 32, 3, 2);
     let valid_meta = OmniWeightsMeta::new(cfg.clone(), OdeSolver::Euler, 2, None).unwrap();
-    let (mut huge_reg, mut huge_grid) = (valid_meta.clone(), valid_meta.clone());
-    huge_reg.model.reg_max = 1_000_000;
-    huge_grid.model.max_grid_hw = 1_000_000;
-    assert!(load_omni_weights_from_bytes(write_raw_omni_bytes(&huge_reg, vec![])).is_err());
-    assert!(load_omni_weights_from_bytes(write_raw_omni_bytes(&huge_grid, vec![])).is_err());
+    for (tag, bad_meta) in [
+        (
+            "reg",
+            OmniWeightsMeta {
+                model: OmniModelConfig { reg_max: 1_000_000, ..cfg.clone() },
+                ..valid_meta.clone()
+            },
+        ),
+        (
+            "grid",
+            OmniWeightsMeta {
+                model: OmniModelConfig { max_grid_hw: 1_000_000, ..cfg.clone() },
+                ..valid_meta.clone()
+            },
+        ),
+    ] {
+        assert!(load_omni_weights_from_bytes(write_raw_omni_bytes(&bad_meta, vec![])).is_err(), "{tag}");
+    }
 
     let spec = OmniScale::TinyTest.spec();
     let p5_rope_cols = (spec.encoder[5] / spec.attn_heads) / 4;
@@ -857,11 +826,8 @@ fn dfl_margin_decode_parity_across_eager_planned_temporal_and_reflex() {
 
     // Verify `dfl_margin=4` shrinks boxes compared to weight-identical `dfl_margin=0`.
     let m0 = new_model(cfg4.with_dfl_margin(0), 951);
-    {
-        let _ng = no_grad();
-        for (dst, src) in m0.named_tensors().into_iter().zip(m4.named_tensors()) {
-            dst.tensor.copy_from(&src.tensor).unwrap();
-        }
+    for (dst, src) in m0.named_tensors().into_iter().zip(m4.named_tensors()) {
+        copy_no_grad(&dst.tensor, &src.tensor);
     }
     m0.eval();
     let det_m0 = m0.detect_image(&imgs[0], &nms, alpha).unwrap();

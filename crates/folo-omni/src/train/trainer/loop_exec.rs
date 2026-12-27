@@ -20,7 +20,7 @@ use super::step::{
     snapshot_model_cpu,
 };
 use super::val::{ValMetrics, compute_epoch_fitness};
-use super::{BestWeights, OmniTrainer, TrainDataSource};
+use super::{BestWeights, OmniTrainer, TrainDataSource, WorldLoader};
 use crate::error::{Result, ensure_omni};
 use crate::objective::OmniLossValues;
 
@@ -113,7 +113,7 @@ impl OmniTrainer {
             "OmniTrainer has vision_teacher.enabled = true; attach a FrozenVisionTeacher via OmniTrainer::with_vision_teacher before running"
         );
         if self.cfg.mode == OmniTrainMode::Joint
-            && matches!(self.source, TrainDataSource::World { .. })
+            && matches!(self.source, TrainDataSource::World { loader: WorldLoader::Pixel(_), .. })
             && self.source.world_box_classes().is_none()
         {
             ensure_omni!(
@@ -214,8 +214,12 @@ impl OmniTrainer {
         let (mut finished_epoch, mut stopped) = (true, false);
 
         let batches = match &self.source {
-            TrainDataSource::World { loader, .. } => EpochBatches::Pixel(loader.epoch(epoch)),
-            TrainDataSource::LatentWorld { loader, .. } => EpochBatches::Latent(loader.epoch(epoch)),
+            TrainDataSource::World { loader: WorldLoader::Pixel(loader), .. } => {
+                EpochBatches::Pixel(loader.epoch(epoch))
+            }
+            TrainDataSource::World { loader: WorldLoader::Latent(loader), .. } => {
+                EpochBatches::Latent(loader.epoch(epoch))
+            }
             TrainDataSource::Vision { loader, .. } => EpochBatches::Vision(loader.epoch(epoch)),
         };
         let is_world = !matches!(batches, EpochBatches::Vision(_));

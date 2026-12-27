@@ -111,8 +111,7 @@ fn euclid_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// Deterministic, symmetric greedy nearest-neighbor distance between two sets of normalized
 /// 2-D centroids of the same object class. Unmatched excess detections incur unit penalty `1.0`.
 fn greedy_nn_class_distance(pts_a: &[[f64; 2]], pts_b: &[[f64; 2]]) -> f64 {
-    let m = pts_a.len();
-    let n = pts_b.len();
+    let (m, n) = (pts_a.len(), pts_b.len());
     let denom = m.max(n);
     if denom == 0 {
         return 0.0;
@@ -120,7 +119,6 @@ fn greedy_nn_class_distance(pts_a: &[[f64; 2]], pts_b: &[[f64; 2]]) -> f64 {
     if m == 0 || n == 0 {
         return 1.0;
     }
-
     let mut pairs = Vec::with_capacity(m * n);
     for (i, &pa) in pts_a.iter().enumerate() {
         for (j, &pb) in pts_b.iter().enumerate() {
@@ -134,7 +132,6 @@ fn greedy_nn_class_distance(pts_a: &[[f64; 2]], pts_b: &[[f64; 2]]) -> f64 {
             .then_with(|| cmp_point(x.2, y.2))
             .then_with(|| (x.3.min(x.4), x.3.max(x.4)).cmp(&(y.3.min(y.4), y.3.max(y.4))))
     });
-
     let (mut used_a, mut used_b) = (vec![false; m], vec![false; n]);
     let (mut matched, target_matches, mut total_dist) = (0usize, m.min(n), 0.0f64);
     for (dist, _, _, i, j) in pairs {
@@ -248,17 +245,17 @@ pub fn cluster_trajectories(
         let inv_h_steps = 1.0 / (h_max as f64);
         for i in 0..k {
             for j in (i + 1)..k {
-                let mut s = 0.0f64;
-                for step in 0..h_max {
-                    s += match (&grouped[i][step], &grouped[j][step]) {
+                let s: f64 = grouped[i]
+                    .iter()
+                    .zip(&grouped[j])
+                    .map(|pair| match pair {
                         (Some(ga), Some(gb)) => step_detection_distance(ga, gb),
                         (None, None) => 0.0,
                         _ => 1.0,
-                    };
-                }
+                    })
+                    .sum();
                 let d = clean_f64(s * inv_h_steps);
-                dist[i][j] = d;
-                dist[j][i] = d;
+                (dist[i][j], dist[j][i]) = (d, d);
             }
         }
     }
@@ -381,70 +378,70 @@ pub fn compute_horizon_consensus(
         return Vec::new();
     }
     let h = branches.iter().map(|b| b.steps.len()).min().unwrap_or(0);
-    let inv_w = 1.0 / (resolution[0].max(1) as f64);
-    let inv_h = 1.0 / (resolution[1].max(1) as f64);
-    let inv_k = 1.0 / (k as f64);
+    let (inv_w, inv_h, inv_k) =
+        (1.0 / (resolution[0].max(1) as f64), 1.0 / (resolution[1].max(1) as f64), 1.0 / (k as f64));
 
-    let mut out = Vec::with_capacity(h);
-    for step_idx in 0..h {
-        let all_classes: BTreeSet<u32> =
-            branches.iter().flat_map(|b| b.steps[step_idx].detections.iter().map(|d| d.class)).collect();
-
-        let mut classes = Vec::with_capacity(all_classes.len());
-        for cls in all_classes {
-            let mut centroids: Vec<[f64; 2]> = Vec::with_capacity(k);
-            for b in branches {
-                let best_det =
-                    b.steps[step_idx].detections.iter().filter(|d| d.class == cls).max_by(|x, y| {
-                        x.score.total_cmp(&y.score).then_with(|| {
-                            let cx = normalized_centroid(x, inv_w, inv_h);
-                            let cy = normalized_centroid(y, inv_w, inv_h);
-                            cmp_point(cy, cx)
+    (0..h)
+        .map(|step_idx| {
+            let all_classes: BTreeSet<u32> =
+                branches.iter().flat_map(|b| b.steps[step_idx].detections.iter().map(|d| d.class)).collect();
+            let classes = all_classes
+                .into_iter()
+                .map(|cls| {
+                    let (xs, ys): (Vec<f64>, Vec<f64>) = branches
+                        .iter()
+                        .filter_map(|b| {
+                            b.steps[step_idx]
+                                .detections
+                                .iter()
+                                .filter(|d| d.class == cls)
+                                .max_by(|x, y| {
+                                    x.score.total_cmp(&y.score).then_with(|| {
+                                        cmp_point(
+                                            normalized_centroid(y, inv_w, inv_h),
+                                            normalized_centroid(x, inv_w, inv_h),
+                                        )
+                                    })
+                                })
+                                .map(|det| {
+                                    let c = normalized_centroid(det, inv_w, inv_h);
+                                    (c[0], c[1])
+                                })
                         })
-                    });
-                if let Some(det) = best_det {
-                    centroids.push(normalized_centroid(det, inv_w, inv_h));
-                }
+                        .unzip();
+                    let (mean_centroid, centroid_std, centroid_spread) =
+                        match (mean_and_var(&xs), mean_and_var(&ys)) {
+                            (Some((mx, vx)), Some((my, vy))) => (
+                                [clean_f64(mx), clean_f64(my)],
+                                [clean_f64(vx.sqrt()), clean_f64(vy.sqrt())],
+                                clean_f64((vx + vy).sqrt()),
+                            ),
+                            _ => ([0.0, 0.0], [0.0, 0.0], 0.0),
+                        };
+                    ClassHorizonConsensus {
+                        class_id: cls,
+                        presence_prob: clean_f64((xs.len() as f64) * inv_k),
+                        mean_centroid,
+                        centroid_std,
+                        centroid_spread,
+                    }
+                })
+                .collect();
+            let rewards: Vec<f64> =
+                branches.iter().filter_map(|b| b.steps[step_idx].reward.map(f64::from)).collect();
+            let done_probs: Vec<f64> =
+                branches.iter().filter_map(|b| b.steps[step_idx].done_prob.map(f64::from)).collect();
+            let (reward_mean, reward_std) = mean_and_pop_std(&rewards);
+            let (done_prob_mean, done_prob_std) = mean_and_pop_std(&done_probs);
+            HorizonConsensus {
+                horizon: step_idx + 1,
+                classes,
+                reward_mean,
+                reward_std,
+                done_prob_mean,
+                done_prob_std,
+                latent_spread: clean_f64(latent_spreads.get(step_idx).copied().unwrap_or(0.0)),
             }
-            let present = centroids.len();
-            let presence_prob = clean_f64((present as f64) * inv_k);
-            let xs: Vec<f64> = centroids.iter().map(|c| c[0]).collect();
-            let ys: Vec<f64> = centroids.iter().map(|c| c[1]).collect();
-            let (mean_centroid, centroid_std, centroid_spread) = match (mean_and_var(&xs), mean_and_var(&ys))
-            {
-                (Some((mx, vx)), Some((my, vy))) => (
-                    [clean_f64(mx), clean_f64(my)],
-                    [clean_f64(vx.sqrt()), clean_f64(vy.sqrt())],
-                    clean_f64((vx + vy).sqrt()),
-                ),
-                _ => ([0.0, 0.0], [0.0, 0.0], 0.0),
-            };
-            classes.push(ClassHorizonConsensus {
-                class_id: cls,
-                presence_prob,
-                mean_centroid,
-                centroid_std,
-                centroid_spread,
-            });
-        }
-
-        let rewards: Vec<f64> =
-            branches.iter().filter_map(|b| b.steps[step_idx].reward.map(f64::from)).collect();
-        let done_probs: Vec<f64> =
-            branches.iter().filter_map(|b| b.steps[step_idx].done_prob.map(f64::from)).collect();
-        let (reward_mean, reward_std) = mean_and_pop_std(&rewards);
-        let (done_prob_mean, done_prob_std) = mean_and_pop_std(&done_probs);
-        let latent_spread = clean_f64(latent_spreads.get(step_idx).copied().unwrap_or(0.0));
-
-        out.push(HorizonConsensus {
-            horizon: step_idx + 1,
-            classes,
-            reward_mean,
-            reward_std,
-            done_prob_mean,
-            done_prob_std,
-            latent_spread,
-        });
-    }
-    out
+        })
+        .collect()
 }

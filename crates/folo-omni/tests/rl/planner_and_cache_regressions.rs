@@ -6,7 +6,7 @@ use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
 use folo_data::world::Action;
 use folo_nn::Module;
-use folo_world::{BatchedNoiseMode, PlannerConfig, PlannerKind, SymlogTwoHot, WorldActionConfig};
+use folo_world::{BatchedNoiseMode, PlannerConfig, PlannerKind, SymlogTwoHot};
 
 use folo_omni::rl::{OmniRlFeatureMode, extract_rl_features_from_ctx_mode};
 use folo_omni::{
@@ -14,10 +14,10 @@ use folo_omni::{
 };
 
 use super::{
-    assert_close, cont_space, disc_space, gpu, make_synthetic_episode, make_test_image, make_tiny_model,
-    neural_obj, new_ac, new_model, new_perturbed_model, planner_eng, rl_cfg, rl_sota_cfg, sample_1_det,
-    set_critic_bias_ends, small_ac_cfg, small_sota_ac_cfg, synthetic_ctx, test_images, tiny_disc_cfg,
-    with_named_params, zero_params,
+    assert_close, cont_act, cont_space, copy_no_grad, disc_space, gpu, make_synthetic_episode,
+    make_test_image, make_tiny_model, neural_obj, new_ac, new_model, new_perturbed_model, planner_eng,
+    rl_cfg, rl_sota_cfg, sample_1_det, set_critic_bias_ends, small_ac_cfg, small_sota_ac_cfg, synthetic_ctx,
+    test_images, tiny_disc_cfg, with_named_params, zero_params,
 };
 
 #[test]
@@ -26,7 +26,7 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     let frames = test_images(32, 32, &[0, 1]);
     // 1. Chunked BeamSearch with beam_width (5) > batch_size (2) matches in-place (batch_size=15).
     let csp = cont_space(2, -1.0, 1.0);
-    let cm = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 4, 8101);
+    let cm = make_tiny_model(cont_act(2), 2, 4, 8101);
     let cac =
         new_ac(OmniActorCriticConfig::for_model(cm.config()).with_hidden_dim(16).with_num_layers(1), 8102);
     cac.eval();
@@ -60,12 +60,19 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     );
 
     // 2. Survival weighting prevents dead branches from accumulating step-1 continuous log-density.
-    let dmcfg =
-        OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 2, 1, WorldActionConfig::Continuous { dim: 1 });
+    let dmcfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 2, 1, cont_act(1));
     let dm = new_model(dmcfg.clone(), 1105);
     {
         let _ng = no_grad();
         let p: std::collections::HashMap<_, _> = dm.named_parameters().into_iter().collect();
+        let set_at = |k: &str, entries: &[(usize, f32)]| {
+            let t = &p[k];
+            let mut v = vec![0.0f32; t.numel()];
+            for &(i, val) in entries {
+                v[i] = val;
+            }
+            t.copy_from(&Tensor::from_vec(v, t.dims()).unwrap()).unwrap();
+        };
         for z in [
             "dynamics.reward_done_head.reward_out.weight",
             "dynamics.reward_done_head.reward_out.bias",
@@ -83,45 +90,28 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
                 t.copy_from(&Tensor::zeros(t.dims())).unwrap();
             }
         }
-        let mut w = vec![0.0f32; p["dynamics.cond_embed.action.fc1.weight"].numel()];
-        w[0] = 20.0;
-        p["dynamics.cond_embed.action.fc1.weight"]
-            .copy_from(&Tensor::from_vec(w, p["dynamics.cond_embed.action.fc1.weight"].dims()).unwrap())
-            .unwrap();
+        set_at("dynamics.cond_embed.action.fc1.weight", &[(0, 20.0)]);
         for k in [
             "dynamics.cond_embed.action.fc2.weight",
             "dynamics.cond_embed.out_fc1.weight",
             "dynamics.cond_embed.out_fc2.weight",
         ] {
-            let mut v = vec![0.0f32; p[k].numel()];
-            v[0] = 1.0;
-            p[k].copy_from(&Tensor::from_vec(v, p[k].dims()).unwrap()).unwrap();
+            set_at(k, &[(0, 1.0)]);
         }
-        let fc1 = &p["dynamics.reward_done_head.fc1.weight"];
-        let mut fw = vec![0.0f32; fc1.numel()];
-        fw[2 * dmcfg.scale.spec().dynamics[3] + 2 * dmcfg.scale.spec().dynamics[0]] = 1.0;
-        fc1.copy_from(&Tensor::from_vec(fw, fc1.dims()).unwrap()).unwrap();
-        let dw = &p["dynamics.reward_done_head.done_out.weight"];
-        let [r, c] = [dw.dims()[0], dw.dims()[1]];
-        let mut dv = vec![0.0f32; r * c];
-        dv[0] = -40.0;
-        dv[c] = 40.0;
-        dw.copy_from(&Tensor::from_vec(dv, [r, c]).unwrap()).unwrap();
-        p["dynamics.reward_done_head.done_out.bias"]
-            .copy_from(&Tensor::from_vec(vec![10.0f32, -10.0], [2]).unwrap())
-            .unwrap();
+        let s = dmcfg.scale.spec().dynamics;
+        set_at("dynamics.reward_done_head.fc1.weight", &[(2 * s[3] + 2 * s[0], 1.0)]);
+        let c = p["dynamics.reward_done_head.done_out.weight"].dims()[1];
+        set_at("dynamics.reward_done_head.done_out.weight", &[(0, -40.0), (c, 40.0)]);
+        set_at("dynamics.reward_done_head.done_out.bias", &[(0, 10.0), (1, -10.0)]);
     }
     dm.eval();
     let s1 = cont_space(1, -1.0, 1.0);
     let nac = new_ac(OmniActorCriticConfig::for_model(&dmcfg).with_hidden_dim(16).with_num_layers(1), 1106);
-    with_named_params(&nac.actor, |n, p| {
-        if n == "mean_out.weight" || n == "log_std_out.weight" {
-            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
-        } else if n == "mean_out.bias" {
-            p.copy_from(&Tensor::from_vec(vec![0.05f32], [1]).unwrap()).unwrap();
-        } else if n == "log_std_out.bias" {
-            p.copy_from(&Tensor::from_vec(vec![-2.0f32], [1]).unwrap()).unwrap();
-        }
+    with_named_params(&nac.actor, |n, p| match n {
+        "mean_out.weight" | "log_std_out.weight" => p.copy_from(&Tensor::zeros(p.dims())).unwrap(),
+        "mean_out.bias" => p.copy_from(&Tensor::from_vec(vec![0.05f32], [1]).unwrap()).unwrap(),
+        "log_std_out.bias" => p.copy_from(&Tensor::from_vec(vec![-2.0f32], [1]).unwrap()).unwrap(),
+        _ => {}
     });
     nac.eval();
     let img0 = [make_test_image(32, 32, 0)];
@@ -223,15 +213,11 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
         9602,
     );
     zero_params(&ac_per.actor, |n| n == "out.weight" || n == "out.bias");
-    {
-        let _ng = no_grad();
-        for nt in ac_per.active_target_critics_module().named_tensors() {
-            if nt.name == "0.out.bias" {
-                let mut b = vec![0.0f32; 42];
-                b[20] = 8.0;
-                b[21] = 8.0;
-                nt.tensor.copy_from(&Tensor::from_vec(b, nt.tensor.dims()).unwrap()).unwrap();
-            }
+    for nt in ac_per.active_target_critics_module().named_tensors() {
+        if nt.name == "0.out.bias" {
+            let mut b = vec![0.0f32; 42];
+            (b[20], b[21]) = (8.0, 8.0);
+            copy_no_grad(&nt.tensor, &Tensor::from_vec(b, nt.tensor.dims()).unwrap());
         }
     }
     let mut pcfg = rl_cfg(1, 2, 1, 9603)

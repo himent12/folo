@@ -204,36 +204,23 @@ fn calibrate_visible_vs_occluded_head(model: &FoloOmniModel, visible_img: &Image
     best_w.iter_mut().for_each(|v| *v *= scale);
     let p3_out = &model.detect_head.levels[0].cls_branch.out;
     p3_out.weight.copy_from(&Tensor::from_vec(best_w, [1, c_cls, 1, 1]).unwrap()).unwrap();
-    p3_out
-        .bias
-        .as_ref()
-        .unwrap()
-        .copy_from(&Tensor::from_vec(vec![-3.0 - best_max_occ * scale], [1]).unwrap())
-        .unwrap();
+    p3_out.bias.as_ref().unwrap().copy_from(&Tensor::full([1], -3.0 - best_max_occ * scale)).unwrap();
     for lvl in &model.detect_head.levels[1..] {
         lvl.cls_branch.out.weight.copy_from(&Tensor::zeros(lvl.cls_branch.out.weight.dims())).unwrap();
-        lvl.cls_branch
-            .out
-            .bias
-            .as_ref()
-            .unwrap()
-            .copy_from(&Tensor::from_vec(vec![-8.0f32], [1]).unwrap())
-            .unwrap();
+        lvl.cls_branch.out.bias.as_ref().unwrap().copy_from(&Tensor::full([1], -8.0)).unwrap();
     }
 }
 
 #[test]
 fn temporal_detect_300_frame_occlusion_persistence_and_fused_feedback() {
-    TemporalPersistenceConfig::default().validate().unwrap();
-    TemporalPersistenceConfig::default()
-        .with_max_occluded_frames(MAX_PERSISTENCE_OCCLUDED_FRAMES)
-        .validate()
-        .unwrap();
+    let tp_def = TemporalPersistenceConfig::default();
+    tp_def.validate().unwrap();
+    tp_def.clone().with_max_occluded_frames(MAX_PERSISTENCE_OCCLUDED_FRAMES).validate().unwrap();
     for bad in [
-        TemporalPersistenceConfig::default().with_max_occluded_frames(MAX_PERSISTENCE_OCCLUDED_FRAMES + 1),
-        TemporalPersistenceConfig::default().with_max_slots(0),
-        TemporalPersistenceConfig::default().with_match_iou(1.5),
-        TemporalPersistenceConfig::default().with_velocity_damping(f32::NAN),
+        tp_def.clone().with_max_occluded_frames(MAX_PERSISTENCE_OCCLUDED_FRAMES + 1),
+        tp_def.clone().with_max_slots(0),
+        tp_def.clone().with_match_iou(1.5),
+        tp_def.clone().with_velocity_damping(f32::NAN),
     ] {
         assert!(bad.validate().is_err());
     }
@@ -259,10 +246,10 @@ fn temporal_detect_300_frame_occlusion_persistence_and_fused_feedback() {
     let nms = nms_conf_iou(0.50, 0.45);
     let mut eng_default = td_eng(model.clone_weights().unwrap(), &nms, 0.0);
     let mut eng_no_fb = td_eng(model.clone_weights().unwrap(), &nms, 0.0)
-        .with_persistence(TemporalPersistenceConfig::default().with_feedback_fused_neck(false))
+        .with_persistence(tp_def.clone().with_feedback_fused_neck(false))
         .unwrap();
     let mut eng_fb = td_eng(model.clone_weights().unwrap(), &nms, 0.0)
-        .with_persistence(TemporalPersistenceConfig::default().with_feedback_fused_neck(true))
+        .with_persistence(tp_def.clone().with_feedback_fused_neck(true))
         .unwrap();
 
     let [img0, img1, img2] =

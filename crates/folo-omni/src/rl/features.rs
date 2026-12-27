@@ -281,19 +281,19 @@ fn pool_rl_features(
     }
     let gap_n3 = n3.mean([2, 3], false)?;
     let dt = gap_n3.dtype();
+    let gap = |t: &Tensor| match_dtype(&t.mean([2, 3], false)?, dt);
     let mut parts = Vec::with_capacity(21);
     parts.extend([
         gap_n3,
         spatial_max_safe(n3, dt)?,
-        match_dtype(&s3.mean([2, 3], false)?, dt)?,
+        gap(s3)?,
         spatial_max_safe(s3, dt)?,
-        match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?,
-        match_dtype(&n5.mean([2, 3], false)?, dt)?,
+        gap(&delta_n3.abs()?)?,
+        gap(n5)?,
         spatial_max_safe(n5, dt)?,
     ]);
     if let Some(mem) = memory {
-        parts.push(match_dtype(&mem.mean([2, 3], false)?, dt)?);
-        parts.push(spatial_max_safe(mem, dt)?);
+        parts.extend([gap(mem)?, spatial_max_safe(mem, dt)?]);
     }
     if mode == OmniRlFeatureMode::GeoSpatial {
         parts.extend(geospatial_extension_parts(s3, dt, Some((delta_n3, n5)))?);
@@ -476,11 +476,8 @@ fn reusable_prev_n3<'a>(
         return None;
     }
     let ds = omni.config().effective_downsample();
-    let exp_dims = if omni.config().pixel_perception {
-        [b, omni.config().scale.spec().neck[0], (h * ds) / 8, (w * ds) / 8]
-    } else {
-        [b, omni.config().scale.spec().neck[0], h / 8, w / 8]
-    };
+    let [h_op, w_op] = if omni.config().pixel_perception { [h * ds, w * ds] } else { [h, w] };
+    let exp_dims = [b, omni.config().scale.spec().neck[0], h_op / 8, w_op / 8];
     (p.device() == context.device() && p.dims() == exp_dims).then_some(p)
 }
 
@@ -593,24 +590,17 @@ pub(crate) fn extract_rl_features_from_states(
     if states.len() == 1 {
         return extract_rl_features_from_state_mode(omni, states[0], mode);
     }
-    let (mut ctxs, mut mems, mut prevs) = (
-        Vec::with_capacity(states.len()),
-        Vec::with_capacity(states.len()),
-        Vec::with_capacity(states.len()),
-    );
+    let (mut ctxs, mut mems, mut prevs) = (Vec::new(), Vec::new(), Vec::new());
     let mut all_prev_valid = omni.config().context_len >= 2;
     for st in states {
         let (b, _, _, _) = dims4_labeled(&st.context, "context", CALLER)?;
         validate_memory_for_model(omni, st.memory.as_ref(), b, CALLER)?;
         ctxs.push(st.context.clone());
-        if let Some(m) = &st.memory {
-            mems.push(m.clone());
-        }
+        mems.extend(st.memory.iter().cloned());
         if all_prev_valid {
-            if let Some(p) = reusable_prev_n3(omni, &st.context, &st.prev_n3, st.prev_n3_tag) {
-                prevs.push(p.clone());
-            } else {
-                all_prev_valid = false;
+            match reusable_prev_n3(omni, &st.context, &st.prev_n3, st.prev_n3_tag) {
+                Some(p) => prevs.push(p.clone()),
+                None => all_prev_valid = false,
             }
         }
     }

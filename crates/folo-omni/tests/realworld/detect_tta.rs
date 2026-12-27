@@ -128,18 +128,14 @@ fn multi_scale_centered_crop_unmapping_exact_on_landscape_and_portrait() {
     ] {
         let crop = centered_crop_rect(img_sz[0], img_sz[1], 0.75).unwrap();
         assert_eq!(crop, want_crop);
-        assert_box_close(
-            unmap_view_detection(d_plain, crop, [32, 32], img_sz, false, None).unwrap().unwrap().bbox,
-            want_box,
-            1e-5,
-            lbl,
-        );
-        assert_box_close(
-            unmap_view_detection(d_flip, crop, [32, 32], img_sz, true, None).unwrap().unwrap().bbox,
-            want_box,
-            1e-5,
-            lbl,
-        );
+        for (d, flip) in [(d_plain, false), (d_flip, true)] {
+            assert_box_close(
+                unmap_view_detection(d, crop, [32, 32], img_sz, flip, None).unwrap().unwrap().bbox,
+                want_box,
+                1e-5,
+                lbl,
+            );
+        }
     }
 
     let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 23);
@@ -157,7 +153,8 @@ fn cross_view_wbf_ranks_consensus_above_single_view_fp_and_enforces_min_votes() 
     let v0 = vec![det_xyxy(10.0, 10.0, 50.0, 50.0, 0.70, 0), det_xyxy(100.0, 20.0, 130.0, 50.0, 0.90, 0)];
     let v1 = vec![det_xyxy(12.0, 10.0, 52.0, 50.0, 0.60, 0)];
 
-    let fused = fuse_tta_views(&[v0.clone(), v1.clone()], [160, 96], 0.55, 1, 32).unwrap();
+    let fuse = |vs: &[Vec<Detection>], votes| fuse_tta_views(vs, [160, 96], 0.55, votes, 32).unwrap();
+    let fused = fuse(&[v0.clone(), v1.clone()], 1);
     assert!(fused.len() == 2 && (fused[0].score - 0.65).abs() < 1e-6 && (fused[1].score - 0.45).abs() < 1e-6);
     assert_box_close(
         fused[0].bbox,
@@ -165,15 +162,13 @@ fn cross_view_wbf_ranks_consensus_above_single_view_fp_and_enforces_min_votes() 
         1e-5,
         "wbf",
     );
-    assert_eq!(fused, fuse_tta_views(&[vec![v0[1], v0[0]], v1.clone()], [160, 96], 0.55, 1, 32).unwrap());
-
-    let voted = fuse_tta_views(&[v0, v1], [160, 96], 0.55, 2, 32).unwrap();
-    assert_eq!(voted, vec![fused[0]]);
+    assert_eq!(fused, fuse(&[vec![v0[1], v0[0]], v1.clone()], 1));
+    assert_eq!(fuse(&[v0, v1], 2), vec![fused[0]]);
 
     let same_view_dup =
         vec![det_xyxy(10.0, 10.0, 50.0, 50.0, 0.80, 0), det_xyxy(15.0, 10.0, 55.0, 50.0, 0.70, 0)];
-    assert!(fuse_tta_views(&[same_view_dup.clone(), vec![]], [160, 96], 0.55, 2, 32).unwrap().is_empty());
-    let single_vote = fuse_tta_views(&[same_view_dup, vec![]], [160, 96], 0.55, 1, 32).unwrap();
+    assert!(fuse(&[same_view_dup.clone(), vec![]], 2).is_empty());
+    let single_vote = fuse(&[same_view_dup, vec![]], 1);
     assert!(single_vote.len() == 1 && (single_vote[0].score - 0.40).abs() < 1e-6);
     assert_box_close(single_vote[0].bbox, Xyxy::new(10.0, 10.0, 50.0, 50.0), 1e-6, "same-view dup");
 
@@ -198,14 +193,10 @@ fn cross_view_wbf_ranks_consensus_above_single_view_fp_and_enforces_min_votes() 
     .unwrap();
     assert!(border_fused.len() == 1 && (border_fused[0].score - 0.95).abs() < 1e-6);
 
-    let cls_sep = fuse_tta_views(
+    let cls_sep = fuse(
         &[vec![det_xyxy(20.0, 20.0, 60.0, 60.0, 0.80, 0)], vec![det_xyxy(20.0, 20.0, 60.0, 60.0, 0.80, 1)]],
-        [160, 96],
-        0.55,
         1,
-        32,
-    )
-    .unwrap();
+    );
     assert_eq!((cls_sep.len(), cls_sep[0].class, cls_sep[1].class), (2, 0, 1));
 
     for bad_det in [
@@ -284,43 +275,30 @@ fn config_serde_and_validation_errors() {
     let img = make_test_image(32, 32, 1);
     let nms = NmsConfig::default();
 
+    let tta_err =
+        |a, n: &NmsConfig, c: &OmniTtaConfig| assert!(detect_image_tta(&model, &img, n, a, c).is_err());
     for bad_scales in
         [vec![], vec![0.25], vec![0.1], vec![-0.5], vec![1.01], vec![f32::NAN], vec![f32::INFINITY]]
     {
         let cfg = OmniTtaConfig::default().with_crop_scales(bad_scales);
-        assert!(cfg.validate().is_err() && detect_image_tta(&model, &img, &nms, 0.0, &cfg).is_err());
+        assert!(cfg.validate().is_err());
+        tta_err(0.0, &nms, &cfg);
     }
     for bad_iou in [0.0, -0.2, 1.1, f32::NAN, f32::INFINITY] {
         let cfg = OmniTtaConfig::default().with_fusion_iou(bad_iou);
-        assert!(cfg.validate().is_err() && detect_image_tta(&model, &img, &nms, 0.0, &cfg).is_err());
+        assert!(cfg.validate().is_err());
+        tta_err(0.0, &nms, &cfg);
     }
     assert!(OmniTtaConfig::default().with_min_view_votes(0).validate().is_err());
     assert!(OmniTtaConfig::single_view().with_min_view_votes(2).validate().is_err());
-    assert!(
-        detect_image_tta(
-            &model,
-            &img,
-            &nms,
-            0.0,
-            &OmniTtaConfig::default()
-                .with_flip_lr(false)
-                .with_crop_scales(vec![1.0, 1.0])
-                .with_min_view_votes(2)
-        )
-        .is_err()
+    tta_err(
+        0.0,
+        &nms,
+        &OmniTtaConfig::default().with_flip_lr(false).with_crop_scales(vec![1.0, 1.0]).with_min_view_votes(2),
     );
 
     for bad_map in [vec![], vec![0, 1], vec![0, 1, 2, 3], vec![0, 1, 3], vec![0, 0, 2], vec![1, 2, 0]] {
-        assert!(
-            detect_image_tta(
-                &model,
-                &img,
-                &nms,
-                0.0,
-                &OmniTtaConfig::flip_only().with_flip_class_map(Some(bad_map))
-            )
-            .is_err()
-        );
+        tta_err(0.0, &nms, &OmniTtaConfig::flip_only().with_flip_class_map(Some(bad_map)));
     }
     for bad_map in [&[99u32, 0][..], &[1, 2, 0][..]] {
         assert!(
@@ -336,13 +314,13 @@ fn config_serde_and_validation_errors() {
         );
     }
     for bad_alpha in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
-        assert!(detect_image_tta(&model, &img, &nms, bad_alpha, &OmniTtaConfig::single_view()).is_err());
+        tta_err(bad_alpha, &nms, &OmniTtaConfig::single_view());
     }
     for bad_nms in [
         NmsConfig { conf: f32::NAN, ..NmsConfig::default() },
         NmsConfig::default().with_per_class_conf([(0, f32::NAN)].into()),
     ] {
-        assert!(detect_image_tta(&model, &img, &bad_nms, 0.0, &OmniTtaConfig::single_view()).is_err());
+        tta_err(0.0, &bad_nms, &OmniTtaConfig::single_view());
     }
 
     let pcc_nms = NmsConfig { conf: 0.999, max_det: 24, ..NmsConfig::default() }

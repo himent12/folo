@@ -79,3 +79,18 @@ pub fn with_named_params(m: &dyn Module, mut f: impl FnMut(&str, &Tensor)) {
         f(&name, &p);
     }
 }
+
+pub fn to_dev_dt(t: &Tensor, dev: Device, dt: DType) -> Tensor {
+    let t = if t.dtype().is_float() && t.dtype() != dt { t.to_dtype(dt).unwrap() } else { t.clone() };
+    if t.device() == dev { t } else { t.to_device(dev).unwrap() }
+}
+
+pub fn copy_no_grad(dst: &Tensor, src: &Tensor) {
+    let _ng = no_grad();
+    dst.copy_from(src).unwrap();
+}
+
+#[track_caller]
+pub fn assert_err_invalid<T>(res: folo_omni::Result<T>) {
+    assert!(matches!(res, Err(folo_omni::OmniError::Invalid(_))));
+}

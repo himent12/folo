@@ -97,11 +97,8 @@ impl VenueColorProfile {
     /// variance computation (zero catastrophic cancellation, pure IEEE arithmetic + `f64::sqrt`,
     /// deterministic and `wasm32`-clean).
     pub fn from_frames(frames: &[Image]) -> Result<Self> {
-        let (mean_f64, std_f64) = Self::from_frames_f64(frames)?;
-        Ok(Self {
-            mean: [mean_f64[0] as f32, mean_f64[1] as f32, mean_f64[2] as f32],
-            std: [std_f64[0] as f32, std_f64[1] as f32, std_f64[2] as f32],
-        })
+        let (mean, std) = Self::from_frames_f64(frames)?;
+        Ok(Self { mean: mean.map(|v| v as f32), std: std.map(|v| v as f32) })
     }
 }
 
@@ -140,51 +137,34 @@ impl VenueColorCalibrator {
         );
         let (target_mean_f64, target_std_f64) = VenueColorProfile::from_frames_f64(target_frames)?;
         let target = VenueColorProfile {
-            mean: [target_mean_f64[0] as f32, target_mean_f64[1] as f32, target_mean_f64[2] as f32],
-            std: [target_std_f64[0] as f32, target_std_f64[1] as f32, target_std_f64[2] as f32],
+            mean: target_mean_f64.map(|v| v as f32),
+            std: target_std_f64.map(|v| v as f32),
         };
-
-        let alpha = f64::from(blend_alpha);
-        let max_g = f64::from(max_gain);
+        let (alpha, max_g) = (f64::from(blend_alpha), f64::from(max_gain));
         let min_g = 1.0 / max_g;
-
-        let mut gain = [1.0f32; 3];
-        let mut bias = [0.0f32; 3];
-        let mut lut = [[0u8; 256]; 3];
+        let (mut gain, mut bias, mut lut) = ([1.0f32; 3], [0.0f32; 3], [[0u8; 256]; 3]);
 
         for c in 0..3 {
             if source.mean[c] == target.mean[c] && source.std[c] == target.std[c] {
-                gain[c] = 1.0;
-                bias[c] = 0.0;
-                for v in 0..=255u16 {
-                    lut[c][usize::from(v)] = v as u8;
-                }
+                lut[c] = std::array::from_fn(|v| v as u8);
                 continue;
             }
-
-            let mu_s = f64::from(source.mean[c]);
-            let mu_t = target_mean_f64[c];
-            let sig_s = f64::from(source.std[c]);
-            let sig_t = target_std_f64[c];
-
+            let (mu_s, mu_t) = (f64::from(source.mean[c]), target_mean_f64[c]);
+            let (sig_s, sig_t) = (f64::from(source.std[c]), target_std_f64[c]);
             let g_full = if sig_t < MIN_CHANNEL_STD || source.std[c] == target.std[c] {
                 1.0
             } else {
                 (sig_s.max(MIN_CHANNEL_STD) / sig_t).clamp(min_g, max_g)
             };
-
             let g_f64 = (1.0 - alpha) + alpha * g_full;
-            let b_f64 = alpha * (mu_s - g_full * mu_t);
             gain[c] = g_f64 as f32;
-            bias[c] = b_f64 as f32;
-
+            bias[c] = (alpha * (mu_s - g_full * mu_t)) as f32;
             // Evaluate centered in `f64` so flat channels map without `f32` cancellation drift.
             let target_center = alpha * mu_s + (1.0 - alpha) * mu_t;
-            for v in 0..=255u16 {
-                let x = f64::from(v) / 255.0;
-                let y = (g_f64 * (x - mu_t) + target_center).clamp(0.0, 1.0);
-                lut[c][usize::from(v)] = (y * 255.0 + 0.5) as u8;
-            }
+            lut[c] = std::array::from_fn(|v| {
+                let y = (g_f64 * (v as f64 / 255.0 - mu_t) + target_center).clamp(0.0, 1.0);
+                (y * 255.0 + 0.5) as u8
+            });
         }
 
         Ok(Self { source, target, gain, bias, lut })

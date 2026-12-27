@@ -9,13 +9,16 @@
 fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
+mod common;
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
     use folo_core::{DType, Device, Tensor, no_grad};
-    use folo_data::{Image, world::Action};
+    use folo_data::Image;
     use folo_nn::Module;
     use folo_omni::{OmniRolloutEngine, load_omni_weights};
     use folo_vision::{model::v2::DEFAULT_IOU_FUSION_ALPHA, nms::NmsConfig};
-    use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, image_to_neg_one_tensor};
+    use folo_world::{OdeSolver, SampleConfig, image_to_neg_one_tensor};
     use std::io::{BufWriter, Write};
 
     let (Some(weights), Some(video)) = (std::env::var_os("OMNI_WEIGHTS"), std::env::var_os("OMNI_RGB"))
@@ -34,10 +37,7 @@ fn main() {
     assert!(!cfg.latent_space && model.weight_dtype() == DType::F32);
     let [w, h] = cfg.image_size;
     let l = cfg.context_len;
-    let action = match cfg.action {
-        WorldActionConfig::Discrete { .. } => Action::Discrete(0),
-        WorldActionConfig::Continuous { dim } => Action::Continuous(vec![0.; dim]),
-    };
+    let action = common::zero_action(&cfg.action);
     let past = vec![action.clone(); l - 1];
     model.to_device(dev).unwrap();
     model.eval();
@@ -74,7 +74,7 @@ fn main() {
         }
     }
     let nms = NmsConfig { conf: 0.001, ..NmsConfig::default() };
-    let data = |t: &Tensor| t.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+    let data = common::to_f32_vec;
     let db = |sse: f64| -10. * (sse / (4. * size as f64)).max(1e-12).log10();
     println!("feedback,seed,j,psnr,copy_db,mae,temporal_mae,moving_sse,moving_channels,corrected_db");
     for (idx, window) in rgb.chunks_exact(span).enumerate() {
@@ -189,11 +189,6 @@ fn main() {
     if let Some(pairs) = std::env::var_os("OMNI_TIME_PAIRS") {
         let pairs = pairs.to_str().unwrap().parse::<usize>().unwrap();
         assert!(!pairs.is_multiple_of(2), "choose an odd number of timing pairs");
-        let sync = || {
-            if let Some(ctx) = folo_gpu::context_for(dev) {
-                ctx.sync().unwrap();
-            }
-        };
         let mut times = [Vec::new(), Vec::new()];
         let mut replays = [0u64; 2];
         // Warm a pair, then time the same context, solver and noise in
@@ -208,23 +203,20 @@ fn main() {
                 let mode = (i + j) % 2;
                 engine.set_sample_config(config(mode == 1)).unwrap();
                 engine.reset_frames_with_actions(&imgs, &past, Some(8100 + idx as u64)).unwrap();
-                sync();
+                common::sync(dev);
                 let before = engine.plan_replays();
                 let start = std::time::Instant::now();
                 for _ in 0..horizon {
                     std::hint::black_box(engine.step(&action).unwrap());
                 }
-                sync();
+                common::sync(dev);
                 if i > 0 {
                     times[mode].push(start.elapsed().as_secs_f64() * 1000. / horizon as f64);
                     replays[mode] += engine.plan_replays() - before;
                 }
             }
         }
-        let [plain, active] = times.map(|mut ts| {
-            ts.sort_by(f64::total_cmp);
-            ts[pairs / 2]
-        });
+        let [plain, active] = times.map(|mut ts| common::median_ms(&mut ts));
         eprintln!(
             "median ms/step over {pairs} pairs, ordinary={plain:.5} feedback={active:.5}, timed GPU replays {replays:?}"
         );

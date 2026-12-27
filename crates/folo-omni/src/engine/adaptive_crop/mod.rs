@@ -374,75 +374,67 @@ fn merge_full_and_crop_detections_inner(
     let mut full_clean: Vec<Detection> = full_frame.iter().filter_map(|&d| sanitize_det(d, fw, fh)).collect();
     full_clean.sort_unstable_by(cmp_det_desc);
 
-    struct FullCluster {
-        orig: Detection,
-        orig_area: f64,
-        members: Vec<Detection>,
-    }
-    struct CropCluster {
+    struct Cluster {
         owner: Detection,
+        full_guard: Option<(Xyxy, f64)>,
         members: Vec<Detection>,
     }
 
-    let mut full_clusters: Vec<FullCluster> = full_clean
+    let mut full_clusters: Vec<Cluster> = full_clean
         .into_iter()
-        .map(|f| FullCluster { orig_area: box_area_f64(&f.bbox), orig: f, members: vec![f] })
+        .map(|f| Cluster { full_guard: Some((f.bbox, box_area_f64(&f.bbox))), owner: f, members: vec![f] })
         .collect();
-    let mut crop_clusters: Vec<CropCluster> = Vec::new();
+    let mut crop_clusters: Vec<Cluster> = Vec::new();
 
-    let best_overlap =
-        |iter: &mut dyn Iterator<Item = (usize, &Detection)>, c: &Detection| -> Option<usize> {
-            iter.filter(|(_, d)| d.class == c.class)
-                .filter_map(|(idx, d)| {
-                    let ov = box_overlap(&d.bbox, &c.bbox, cfg.merge_metric);
-                    (ov > 0.0 && ov >= threshold).then_some((idx, ov))
-                })
-                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                .map(|(idx, _)| idx)
-        };
+    let best_overlap = |clusters: &[Cluster], c: &Detection| -> Option<usize> {
+        clusters
+            .iter()
+            .enumerate()
+            .filter(|(_, cl)| cl.owner.class == c.class)
+            .filter_map(|(idx, cl)| {
+                let ov = box_overlap(&cl.owner.bbox, &c.bbox, cfg.merge_metric);
+                (ov > 0.0 && ov >= threshold).then_some((idx, ov))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(idx, _)| idx)
+    };
 
     for c in deduped_crops {
         let area_c = box_area_f64(&c.bbox);
         // Full-frame large-object protection: suppress cropped fragments strictly smaller than
         // `protect_ratio * area(f)` with `IoS(f, c) >= threshold` even if `c.score > f.score`.
         if full_clusters.iter().any(|fc| {
-            fc.orig.class == c.class && area_c < f64::from(protect_ratio) * fc.orig_area && {
-                let ios = box_ios(&fc.orig.bbox, &c.bbox);
+            let orig_area = fc.full_guard.expect("full cluster").1;
+            fc.owner.class == c.class && area_c < f64::from(protect_ratio) * orig_area && {
+                let ios = box_ios(&fc.owner.bbox, &c.bbox);
                 ios > 0.0 && ios >= threshold
             }
         }) {
             continue;
         }
         // Same-scale overlap with an intact full-frame detection.
-        if let Some(idx) = best_overlap(&mut full_clusters.iter().map(|fc| &fc.orig).enumerate(), &c) {
+        if let Some(idx) = best_overlap(&full_clusters, &c) {
             full_clusters[idx].members.push(c);
-            continue;
-        }
-        // Crop-vs-crop boundary deduplication (covers exact `== threshold`).
-        if let Some(idx) = best_overlap(&mut crop_clusters.iter().map(|cc| &cc.owner).enumerate(), &c) {
+        } else if let Some(idx) = best_overlap(&crop_clusters, &c) {
+            // Crop-vs-crop boundary deduplication (covers exact `== threshold`).
             crop_clusters[idx].members.push(c);
         } else {
-            crop_clusters.push(CropCluster { owner: c, members: vec![c] });
+            crop_clusters.push(Cluster { owner: c, full_guard: None, members: vec![c] });
         }
     }
 
-    let mut tagged = Vec::with_capacity(full_clusters.len() + crop_clusters.len());
-    for fc in full_clusters {
-        let det = if fc.members.len() == 1 {
-            fc.orig
-        } else {
-            fuse_cluster(&fc.members, Some((fc.orig.bbox, fc.orig_area)), fw, fh, threshold, cfg.merge_fusion)
-        };
-        tagged.push((det, true));
-    }
-    for cc in crop_clusters {
-        let det = if cc.members.len() == 1 {
-            cc.owner
-        } else {
-            fuse_cluster(&cc.members, None, fw, fh, threshold, cfg.merge_fusion)
-        };
-        tagged.push((det, false));
-    }
+    let mut tagged: Vec<_> = full_clusters
+        .into_iter()
+        .chain(crop_clusters)
+        .map(|cl| {
+            let det = if cl.members.len() == 1 {
+                cl.owner
+            } else {
+                fuse_cluster(&cl.members, cl.full_guard, fw, fh, threshold, cfg.merge_fusion)
+            };
+            (det, cl.full_guard.is_some())
+        })
+        .collect();
 
     tagged.sort_unstable_by(|(a, a_ov), (b, b_ov)| cmp_det_desc(a, b).then_with(|| b_ov.cmp(a_ov)));
     tagged.truncate(cfg.max_det);
@@ -515,13 +507,8 @@ fn fuse_cluster(
 }
 
 #[inline]
-fn box_is_finite(b: &Xyxy) -> bool {
-    b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()
-}
-
-#[inline]
 fn clip_valid_box(b: Xyxy, fw: f32, fh: f32) -> Option<Xyxy> {
-    if !box_is_finite(&b) {
+    if !b.to_array().iter().all(|v| v.is_finite()) {
         return None;
     }
     let c = b.clip(fw, fh);
@@ -530,10 +517,7 @@ fn clip_valid_box(b: Xyxy, fw: f32, fh: f32) -> Option<Xyxy> {
 
 #[inline]
 fn sanitize_det(d: Detection, fw: f32, fh: f32) -> Option<Detection> {
-    if !d.score.is_finite() {
-        return None;
-    }
-    clip_valid_box(d.bbox, fw, fh).map(|bbox| Detection { bbox, score: d.score, class: d.class })
+    d.score.is_finite().then(|| clip_valid_box(d.bbox, fw, fh))?.map(|bbox| Detection { bbox, ..d })
 }
 
 #[inline]

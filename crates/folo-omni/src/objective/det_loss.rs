@@ -111,86 +111,98 @@ fn fused_detect_dims_supported(
     max_bytes.max(MIN_STATS_BYTES) <= max_storage_buffer_binding_size
 }
 
+fn primary_loss_cfg(head: &HeadOutputV2, loss_cfg: &LossConfig) -> (LossConfig, LossConfig) {
+    let eff = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
+    let primary = if head.mode == HeadMode::O2o && head.o2o.is_none() { eff.o2o_branch(true) } else { eff };
+    (eff, primary)
+}
+
+fn nan_det_loss(dev: Device) -> Result<HeadDetLoss> {
+    Ok(HeadDetLoss { tensor: Tensor::scalar(f32::NAN).to_device(dev)?, known_finite: false })
+}
+
+fn scale_det_loss(total: Tensor, b: usize) -> Result<HeadDetLoss> {
+    let tensor = if b > 1 { total.mul_scalar(1.0 / (b as f32))? } else { total };
+    Ok(HeadDetLoss { tensor, known_finite: true })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn branch_gpu_supported(
+    box_raw: &Tensor,
+    cls_raw: &Tensor,
+    b: usize,
+    a: usize,
+    exp_ch: usize,
+    g: usize,
+    cfg: &LossConfig,
+    reg_max: usize,
+    gpu_dev: Device,
+    caps: (u32, u32, u64),
+) -> bool {
+    if box_raw.device() != gpu_dev || cls_raw.device() != gpu_dev || !device_loss_supported(box_raw, cfg) {
+        return false;
+    }
+    let (Ok((ob, och, oa)), Ok((ob2, onc, oa2))) = (box_raw.dims3(), cls_raw.dims3()) else {
+        return false;
+    };
+    ob == b
+        && ob2 == b
+        && oa == a
+        && oa2 == a
+        && och == exp_ch
+        && fused_detect_dims_supported(ob, oa, onc, g, cfg.tal.topk, reg_max, cfg.tal.stal_min_px > 0.0, caps)
+}
+
 fn head_gpu_fused_supported(
     head: &HeadOutputV2,
     targets: &[ImageTargets],
     loss_cfg: &LossConfig,
     gpu_dev: Device,
-    max_workgroups_per_dim: u32,
-    max_workgroup_storage: u32,
-    max_storage_buffer_binding_size: u64,
+    caps: (u32, u32, u64),
 ) -> bool {
-    let eff_cfg = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
-    let primary_cfg =
-        if head.mode == HeadMode::O2o && head.o2o.is_none() { eff_cfg.o2o_branch(true) } else { eff_cfg };
-    if head.box_raw.device() != gpu_dev || head.cls_raw.device() != gpu_dev {
-        return false;
-    }
-    if !device_loss_supported(&head.box_raw, &primary_cfg) {
-        return false;
-    }
-    let (Ok((b, ch, a)), Ok((b2, nc, a2))) = (head.box_raw.dims3(), head.cls_raw.dims3()) else {
-        return false;
-    };
+    let (eff_cfg, primary_cfg) = primary_loss_cfg(head, loss_cfg);
     let Some(exp_ch) = head.reg_max.checked_mul(4) else {
         return false;
     };
-    if b != targets.len() || b2 != b || a2 != a || a != head.anchors.len() || ch != exp_ch {
-        return false;
-    }
+    let (b, a) = (targets.len(), head.anchors.len());
     let g = targets.iter().map(|t| t.boxes.len()).max().unwrap_or(0);
     if loss_cfg.pseudo_weight_gamma > 0.0 && targets.iter().any(|t| t.weights.is_some()) {
         let extra_meta = a
             .checked_mul(3)
             .and_then(|v| b.checked_mul(g).and_then(|bg| bg.checked_mul(6)).and_then(|u| v.checked_add(u)))
             .and_then(|v| v.checked_add(b));
-        if extra_meta
-            .is_none_or(|m| m >= (u32::MAX as usize) / 4 || (m as u64) * 4 > max_storage_buffer_binding_size)
-        {
+        if extra_meta.is_none_or(|m| m >= (u32::MAX as usize) / 4 || (m as u64) * 4 > caps.2) {
             return false;
         }
     }
-    let caps = (max_workgroups_per_dim, max_workgroup_storage, max_storage_buffer_binding_size);
-    if !fused_detect_dims_supported(
+    if !branch_gpu_supported(
+        &head.box_raw,
+        &head.cls_raw,
         b,
         a,
-        nc,
+        exp_ch,
         g,
-        primary_cfg.tal.topk,
+        &primary_cfg,
         head.reg_max,
-        primary_cfg.tal.stal_min_px > 0.0,
+        gpu_dev,
         caps,
     ) {
         return false;
     }
-    if let Some((o2o_box, o2o_cls)) = &head.o2o {
-        let o2o_cfg = eff_cfg.o2o_branch(true);
-        if o2o_box.device() != gpu_dev
-            || o2o_cls.device() != gpu_dev
-            || !device_loss_supported(o2o_box, &o2o_cfg)
-        {
-            return false;
-        }
-        let (Ok((ob, och, oa)), Ok((ob2, onc, oa2))) = (o2o_box.dims3(), o2o_cls.dims3()) else {
-            return false;
-        };
-        if ob != b || ob2 != b || oa != a || oa2 != a || och != exp_ch {
-            return false;
-        }
-        if !fused_detect_dims_supported(
-            ob,
-            oa,
-            onc,
+    head.o2o.as_ref().is_none_or(|(o2o_box, o2o_cls)| {
+        branch_gpu_supported(
+            o2o_box,
+            o2o_cls,
+            b,
+            a,
+            exp_ch,
             g,
-            o2o_cfg.tal.topk,
+            &eff_cfg.o2o_branch(true),
             head.reg_max,
-            o2o_cfg.tal.stal_min_px > 0.0,
+            gpu_dev,
             caps,
-        ) {
-            return false;
-        }
-    }
-    true
+        )
+    })
 }
 
 /// Expand ground-truth boxes symmetrically by `dfl_margin` pixels (intentionally unclipped at
@@ -265,16 +277,9 @@ pub(super) fn compute_heads_detection_losses_batched(
     let max_storage_bytes = caps.max_buffer_size.min(caps.max_storage_buffer_binding_size);
     let mut results: Vec<Option<HeadDetLoss>> = (0..heads.len()).map(|_| None).collect();
     let mut gpu_slots = Vec::with_capacity(heads.len());
+    let cap_tuple = (caps.max_workgroups_per_dim, caps.max_workgroup_storage, max_storage_bytes);
     for (slot, &(head, targets)) in heads.iter().enumerate() {
-        if head_gpu_fused_supported(
-            head,
-            targets,
-            loss_cfg,
-            gpu_dev,
-            caps.max_workgroups_per_dim,
-            caps.max_workgroup_storage,
-            max_storage_bytes,
-        ) {
+        if head_gpu_fused_supported(head, targets, loss_cfg, gpu_dev, cap_tuple) {
             gpu_slots.push(slot);
         } else {
             results[slot] =
@@ -290,12 +295,7 @@ pub(super) fn compute_heads_detection_losses_batched(
             for slot in gpu_slots {
                 let (head, raw_targets) = heads[slot];
                 let targets = expand_targets_for_dfl_margin(raw_targets, head.anchors.dfl_margin);
-                let eff_cfg = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
-                let primary_cfg = if head.mode == HeadMode::O2o && head.o2o.is_none() {
-                    eff_cfg.o2o_branch(true)
-                } else {
-                    eff_cfg
-                };
+                let (eff_cfg, primary_cfg) = primary_loss_cfg(head, loss_cfg);
                 let box_f32 = match_dtype(&head.box_raw, DType::F32)?;
                 let cls_f32 = match_dtype(&head.cls_raw, DType::F32)?;
                 let want_iou = head.iou_raw.is_some() && iou_loss_weight > 0.0;
@@ -400,19 +400,13 @@ pub(super) fn compute_heads_detection_losses_batched(
 
                 let stats_ok = |st: &[f32]| st[6] == 0.0 && st[..4].iter().all(|v| v.is_finite());
                 if !stats_ok(&o2m_stats) {
-                    results[p.slot] = Some(HeadDetLoss {
-                        tensor: Tensor::scalar(f32::NAN).to_device(gpu_dev)?,
-                        known_finite: false,
-                    });
+                    results[p.slot] = Some(nan_det_loss(gpu_dev)?);
                     continue;
                 }
 
                 let mut total = if let Some(o2o) = p.o2o_loss {
                     if !stats_ok(&o2o_stats.expect("o2o stats")) {
-                        results[p.slot] = Some(HeadDetLoss {
-                            tensor: Tensor::scalar(f32::NAN).to_device(gpu_dev)?,
-                            known_finite: false,
-                        });
+                        results[p.slot] = Some(nan_det_loss(gpu_dev)?);
                         continue;
                     }
                     p.o2m_loss.total.mul_scalar(o2m_w)?.add(&o2o.total.mul_scalar(1.0 - o2m_w)?)?
@@ -451,8 +445,7 @@ pub(super) fn compute_heads_detection_losses_batched(
                     total = total.add(&iou_l)?;
                 }
 
-                let tensor = if b > 1 { total.mul_scalar(1.0 / (b as f32))? } else { total };
-                results[p.slot] = Some(HeadDetLoss { tensor, known_finite: true });
+                results[p.slot] = Some(scale_det_loss(total, b)?);
             }
             Ok(())
         })?;
@@ -490,9 +483,7 @@ fn compute_head_detection_loss_host(
     ensure_omni!(b > 0, "compute_head_detection_loss: empty batch");
     let exp_targets = expand_targets_for_dfl_margin(targets, head.anchors.dfl_margin);
     let targets = exp_targets.as_ref();
-    let eff_cfg = LossConfig { reg_max: head.reg_max, ..*loss_cfg };
-    let primary_cfg =
-        if head.mode == HeadMode::O2o && head.o2o.is_none() { eff_cfg.o2o_branch(true) } else { eff_cfg };
+    let (eff_cfg, primary_cfg) = primary_loss_cfg(head, loss_cfg);
     with_autocast(false, || -> Result<HeadDetLoss> {
         let box_f32 = match_dtype(&head.box_raw, DType::F32)?;
         let cls_f32 = match_dtype(&head.cls_raw, DType::F32)?;
@@ -501,10 +492,7 @@ fn compute_head_detection_loss_host(
         let (o2m, iou_t) = if want_iou {
             let asg = assign_batch(&box_f32, &cls_f32, &head.anchors, targets, &primary_cfg)?;
             if !asg.inputs_finite {
-                return Ok(HeadDetLoss {
-                    tensor: Tensor::scalar(f32::NAN).to_device(cls_f32.device())?,
-                    known_finite: false,
-                });
+                return nan_det_loss(cls_f32.device());
             }
             let o2m = loss_with_assignment(&box_f32, &cls_f32, &head.anchors, &asg, &primary_cfg)?;
             let iou_raw_f32 = match_dtype(head.iou_raw.as_ref().expect("checked"), DType::F32)?;
@@ -537,8 +525,7 @@ fn compute_head_detection_loss_host(
             total = total.add(&iou_l)?;
         }
 
-        let tensor = if b > 1 { total.mul_scalar(1.0 / (b as f32))? } else { total };
-        Ok(HeadDetLoss { tensor, known_finite: true })
+        scale_det_loss(total, b)
     })
 }
 

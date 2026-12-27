@@ -9,12 +9,14 @@ use folo_nn::Module;
 use folo_world::BatchedNoiseMode;
 
 use crate::engine::helpers::future_pyramid_pixel_hw;
-use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, decode_symlog_rewards};
+use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel};
 use crate::error::{OmniError, Result};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::ops::match_dtype;
 use crate::planner::OmniPlanner;
-use crate::planner::scoring::{cat_optional_step_tensors, download_many_to_host, extract_step_score_tensors};
+use crate::planner::scoring::{
+    cat_optional_step_tensors, decode_deferred_step_scores, download_optional_4, extract_step_score_tensors,
+};
 
 use super::super::dist::move_to;
 use super::super::episodes::{
@@ -268,50 +270,25 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             (rew_cat, done_cat, curiosity_dev, v_packed, q_flat, q_na)
         };
 
-        let mut to_download: Vec<&Tensor> = Vec::with_capacity(4);
-        let rew_dl_idx = crate::engine::push_opt_input(&mut to_download, rew_cat_opt.as_ref());
-        let done_dl_idx = crate::engine::push_opt_input(&mut to_download, done_cat_opt.as_ref());
-        let cur_dl_idx =
-            crate::engine::push_opt_input(&mut to_download, curiosity_dev_opt.as_ref().map(|(_, t)| t));
-        let v_dl_idx = crate::engine::push_opt_input(&mut to_download, Some(&v_packed_dev)).unwrap();
-
-        let downloaded = download_many_to_host(&to_download)?;
+        let [rew_host, done_host, cur_host, v_host] = download_optional_4([
+            rew_cat_opt.as_ref(),
+            done_cat_opt.as_ref(),
+            curiosity_dev_opt.as_ref().map(|(_, t)| t),
+            Some(&v_packed_dev),
+        ])?;
 
         if !needs_dets {
-            let rew_vals = rew_dl_idx.map(|i| host_tensor_to_f32_vec(&downloaded[i])).transpose()?;
-            let done_vals = done_dl_idx.map(|i| host_tensor_to_f32_vec(&downloaded[i])).transpose()?;
-            let mut rew_row_cursor = 0usize;
-            let mut done_row_cursor = 0usize;
-            let zero_rewards = vec![0.0f32; b];
-            for step_h in 0..h {
-                let decoded_rewards = if deferred_rew_steps[step_h].is_some() {
-                    let slice = &rew_vals.as_ref().expect("rew downloaded")
-                        [rew_row_cursor * b..(rew_row_cursor + 1) * b];
-                    rew_row_cursor += 1;
-                    decode_symlog_rewards(slice, "imagination")?
-                } else {
-                    zero_rewards.clone()
-                };
-                let scored = self.scorer.score_batch(None, [0, 0], &decoded_rewards)?;
+            for ds in decode_deferred_step_scores(
+                &deferred_rew_steps,
+                &deferred_done_steps,
+                rew_host.as_ref(),
+                done_host.as_ref(),
+                b,
+                "imagination",
+            )? {
+                let scored = self.scorer.score_batch(None, [0, 0], &ds.rewards)?;
                 step_rewards.push(scored.into_iter().map(|v| v as f32).collect());
-
-                let alives = if deferred_done_steps[step_h].is_some() {
-                    let slice = &done_vals.as_ref().expect("done downloaded")
-                        [done_row_cursor * 2 * b..(done_row_cursor + 1) * 2 * b];
-                    done_row_cursor += 1;
-                    slice
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&[l0, l1]| {
-                            crate::engine::helpers::done_and_alive_probs_f64(l0, l1, "imagination")
-                                .map(|(_, alive)| (alive as f32).clamp(0.0, 1.0))
-                        })
-                        .collect::<Result<Vec<f32>>>()?
-                } else {
-                    vec![1.0f32; b]
-                };
-                step_alives.push(alives);
+                step_alives.push(ds.alive_probs.into_iter().map(|v| (v as f32).clamp(0.0, 1.0)).collect());
             }
         }
 
@@ -320,12 +297,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         // Otherwise a tiny exploration bonus could turn a tie into a strong label.
         let ranked_targets = (group > 1).then(|| ranking::targets(&step_rewards, &surv_weights, group));
 
-        if let (Some((k, _)), Some(idx)) = (&curiosity_dev_opt, cur_dl_idx) {
-            let flat_vals = host_tensor_to_f32_vec(&downloaded[idx])?;
+        if let (Some((k, _)), Some(ct)) = (&curiosity_dev_opt, cur_host.as_ref()) {
+            let flat_vals = host_tensor_to_f32_vec(ct)?;
             self.apply_epistemic_curiosity_bonus(*k, &flat_vals, &step_alives, &mut step_rewards, h, b);
         }
 
-        let v_packed_vec = host_tensor_to_f32_vec(&downloaded[v_dl_idx])?;
+        let v_packed_vec = host_tensor_to_f32_vec(v_host.as_ref().expect("v_packed"))?;
         let (target_v_all, root_q_target) = if let Some(num_actions) = q_num_actions_opt {
             let (v_slice, rq_slice) = v_packed_vec.split_at((h + 1) * b);
             (v_slice.to_vec(), Some((rq_slice.to_vec(), num_actions)))

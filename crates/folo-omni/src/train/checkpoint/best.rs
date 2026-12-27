@@ -83,76 +83,71 @@ impl OmniTrainer {
     /// Consume the trainer and return an eval-mode [`FoloOmniModel`] carrying the best-epoch weights.
     pub fn into_best_model(self) -> Result<FoloOmniModel> {
         let Self { cfg, model, ema, optimizer, acc, best, best_hash, best_weights, .. } = self;
-
-        if best.epoch > 0 {
-            match best_weights {
-                BestWeights::DiskFile { path, .. } => {
-                    let src = ema.as_ref().map_or(&model, ModelEma::module);
-                    let (target_dtype, head_mode, o2o_detach) =
-                        (src.weight_dtype(), src.detect_head.head_mode(), src.detect_head.o2o_detach);
-                    let expected_cfg = model.config().clone();
-
-                    let bytes = std::fs::read(&path)?;
-                    if let Some(ref want_hash) = best_hash {
-                        let got_hash = hash_bytes_128(&bytes);
-                        ensure_omni!(
-                            got_hash == *want_hash,
-                            "into_best_model: {} digest {got_hash} does not match expected {want_hash}",
-                            path.display()
-                        );
-                    }
-                    let (mut best_model, meta) = load_omni_weights_from_bytes(bytes)?;
+        let best_model = match best_weights {
+            BestWeights::DiskFile { path, .. } if best.epoch > 0 => {
+                let src = ema.as_ref().map_or(&model, ModelEma::module);
+                let (target_dtype, head_mode, o2o_detach) =
+                    (src.weight_dtype(), src.detect_head.head_mode(), src.detect_head.o2o_detach);
+                let expected_cfg = model.config().clone();
+                let bytes = std::fs::read(&path)?;
+                if let Some(ref want_hash) = best_hash {
+                    let got_hash = hash_bytes_128(&bytes);
                     ensure_omni!(
-                        meta.model.same_architecture(&expected_cfg),
-                        "into_best_model: best.folo architecture {:?} does not match trainer model {:?}",
-                        meta.model,
-                        expected_cfg
+                        got_hash == *want_hash,
+                        "into_best_model: {} digest {got_hash} does not match expected {want_hash}",
+                        path.display()
                     );
-                    best_model.detect_head.set_head_mode(head_mode)?;
-                    best_model.detect_head.o2o_detach = o2o_detach;
-                    best_model.set_grad_checkpoint(expected_cfg.grad_checkpoint);
-                    if best_model.weight_dtype() != target_dtype {
-                        best_model.to_dtype(target_dtype)?;
-                    }
-                    drop((optimizer, acc, ema, model));
-                    if best_model.device() != cfg.device {
-                        best_model.to_device(cfg.device)?;
-                    }
-                    best_model.eval();
-                    return Ok(best_model);
                 }
-                BestWeights::CpuSnapshot { tensors, .. } => {
-                    drop((optimizer, acc, ema));
-                    let mut best_model = model;
-                    if best_model.device() != cfg.device {
-                        best_model.to_device(cfg.device)?;
-                    }
-                    restore_model_from_cpu_snapshot(&best_model, tensors)?;
-                    best_model.eval();
-                    return Ok(best_model);
+                let (mut loaded, meta) = load_omni_weights_from_bytes(bytes)?;
+                ensure_omni!(
+                    meta.model.same_architecture(&expected_cfg),
+                    "into_best_model: best.folo architecture {:?} does not match trainer model {:?}",
+                    meta.model,
+                    expected_cfg
+                );
+                loaded.detect_head.set_head_mode(head_mode)?;
+                loaded.detect_head.o2o_detach = o2o_detach;
+                loaded.set_grad_checkpoint(expected_cfg.grad_checkpoint);
+                if loaded.weight_dtype() != target_dtype {
+                    loaded.to_dtype(target_dtype)?;
                 }
-                BestWeights::None => {}
+                drop((optimizer, acc, ema, model));
+                if loaded.device() != cfg.device {
+                    loaded.to_device(cfg.device)?;
+                }
+                loaded
             }
-        }
-
-        drop((optimizer, acc));
-        let mut best_model = model;
-        if best_model.device() != cfg.device {
-            best_model.to_device(cfg.device)?;
-        }
-        if let Some(ema) = ema {
-            let _ng = folo_core::no_grad();
-            for (dst, src) in best_model.named_tensors().iter().zip(ema.module().named_tensors()) {
-                debug_assert_eq!(dst.name, src.name);
-                let src_dev = if src.tensor.device() == dst.tensor.device() {
-                    src.tensor
-                } else {
-                    src.tensor.to_device(dst.tensor.device())?
-                };
-                dst.tensor.copy_from(&src_dev)?;
+            BestWeights::CpuSnapshot { tensors, .. } if best.epoch > 0 => {
+                drop((optimizer, acc, ema));
+                let mut m = model;
+                if m.device() != cfg.device {
+                    m.to_device(cfg.device)?;
+                }
+                restore_model_from_cpu_snapshot(&m, tensors)?;
+                m
             }
-            drop(ema);
-        }
+            _ => {
+                drop((optimizer, acc));
+                let mut m = model;
+                if m.device() != cfg.device {
+                    m.to_device(cfg.device)?;
+                }
+                if let Some(ema) = ema {
+                    let _ng = folo_core::no_grad();
+                    for (dst, src) in m.named_tensors().iter().zip(ema.module().named_tensors()) {
+                        debug_assert_eq!(dst.name, src.name);
+                        let src_dev = if src.tensor.device() == dst.tensor.device() {
+                            src.tensor
+                        } else {
+                            src.tensor.to_device(dst.tensor.device())?
+                        };
+                        dst.tensor.copy_from(&src_dev)?;
+                    }
+                    drop(ema);
+                }
+                m
+            }
+        };
         best_model.eval();
         Ok(best_model)
     }

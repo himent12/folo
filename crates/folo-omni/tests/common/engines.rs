@@ -78,6 +78,32 @@ pub fn td_pair(
     (p, e)
 }
 
+#[track_caller]
+pub fn assert_td_pair_stream(
+    planned: &mut TemporalDetectEngine<FoloOmniModel>,
+    eager: &mut TemporalDetectEngine<FoloOmniModel>,
+    frames: &[Image],
+    seed: u64,
+    num_actions: u32,
+    (score_tol, box_tol): (f32, f32),
+    tag: &str,
+) -> folo_omni::TemporalDetectOutput {
+    let (pr0, er0) = (planned.reset(&frames[0], seed).unwrap(), eager.reset(&frames[0], seed).unwrap());
+    super::assert_temporal_dets(&pr0, &er0, score_tol, box_tol, &format!("{tag} reset"));
+    for (i, frame) in frames.iter().enumerate().skip(1) {
+        let act = Action::Discrete((i as u32) % num_actions);
+        super::assert_temporal_dets(
+            &planned.detect_next(frame, Some(&act)).unwrap(),
+            &eager.detect_next(frame, Some(&act)).unwrap(),
+            score_tol,
+            box_tol,
+            &format!("{tag} {i}"),
+        );
+    }
+    assert!(planned.plan_replays() > 0 && planned.plan_refusal().is_none());
+    pr0
+}
+
 pub fn rollout_pair(
     base: &FoloOmniModel,
     dev: Device,

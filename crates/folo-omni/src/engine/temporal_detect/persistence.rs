@@ -156,20 +156,10 @@ fn box_diag(b: Xyxy) -> f32 {
 
 #[inline]
 fn box_iou(a: Xyxy, b: Xyxy) -> f32 {
-    let ix1 = a.x1.max(b.x1);
-    let iy1 = a.y1.max(b.y1);
-    let ix2 = a.x2.min(b.x2);
-    let iy2 = a.y2.min(b.y2);
-    let iw = (ix2 - ix1).max(0.0);
-    let ih = (iy2 - iy1).max(0.0);
-    let inter = iw * ih;
-    if inter <= 0.0 {
-        return 0.0;
-    }
-    let area_a = (a.x2 - a.x1).max(0.0) * (a.y2 - a.y1).max(0.0);
-    let area_b = (b.x2 - b.x1).max(0.0) * (b.y2 - b.y1).max(0.0);
-    let union = area_a + area_b - inter;
-    if union > 0.0 { (inter / union).clamp(0.0, 1.0) } else { 0.0 }
+    super::super::tta::box_iou_f64(
+        [a.x1 as f64, a.y1 as f64, a.x2 as f64, a.y2 as f64],
+        [b.x1 as f64, b.y1 as f64, b.x2 as f64, b.y2 as f64],
+    ) as f32
 }
 
 #[inline]
@@ -320,25 +310,23 @@ impl PersistentSlotBank {
             if let Some(di) = slot_match[si] {
                 let det = dets[di];
                 let new_c = box_center(det.bbox);
-                if slot.occluded_frames == 0 {
-                    let old_c = box_center(slot.bbox);
-                    let dt = frame_index.saturating_sub(slot.last_seen_frame).max(1) as f32;
-                    let obs_vx = (new_c[0] - old_c[0]) / dt;
-                    let obs_vy = (new_c[1] - old_c[1]) / dt;
-                    slot.velocity_px = [
-                        (1.0 - alpha) * slot.velocity_px[0] + alpha * obs_vx,
-                        (1.0 - alpha) * slot.velocity_px[1] + alpha * obs_vy,
-                    ];
+                let (base_v, ref_c, denom) = if slot.occluded_frames == 0 {
+                    (
+                        slot.velocity_px,
+                        box_center(slot.bbox),
+                        frame_index.saturating_sub(slot.last_seen_frame).max(1) as f32,
+                    )
                 } else {
-                    let pred_c = box_center(pred_boxes[si]);
-                    let span = slot.occluded_frames.saturating_add(1) as f32;
-                    let corr_vx = (new_c[0] - pred_c[0]) / span;
-                    let corr_vy = (new_c[1] - pred_c[1]) / span;
-                    slot.velocity_px = [
-                        (1.0 - alpha) * (slot.velocity_px[0] * damp) + alpha * corr_vx,
-                        (1.0 - alpha) * (slot.velocity_px[1] * damp) + alpha * corr_vy,
-                    ];
-                }
+                    (
+                        [slot.velocity_px[0] * damp, slot.velocity_px[1] * damp],
+                        box_center(pred_boxes[si]),
+                        slot.occluded_frames.saturating_add(1) as f32,
+                    )
+                };
+                slot.velocity_px = [
+                    (1.0 - alpha) * base_v[0] + alpha * ((new_c[0] - ref_c[0]) / denom),
+                    (1.0 - alpha) * base_v[1] + alpha * ((new_c[1] - ref_c[1]) / denom),
+                ];
                 slot.bbox = det.bbox;
                 slot.last_conf = det.score;
                 slot.occluded_frames = 0;

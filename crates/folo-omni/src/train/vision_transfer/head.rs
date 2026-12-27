@@ -14,10 +14,11 @@ use folo_core::Tensor;
 use folo_nn::io::FoloFile;
 
 use super::{
-    DstConv, PyramidStage, SrcConvKind, SrcConvMeta, Subsystem, parse_4d_shape, parse_conv_bn_kind,
-    parse_ws_qarep_kind, resolve_dst_bias, shape_fallback_role, strip_unfused_vision_suffix, verify_1d_shape,
+    DstConv, PyramidStage, SrcConvKind, SrcConvMeta, Subsystem, build_dst_conv, ensure_no_unfused_when_fused,
+    parse_4d_shape, parse_conv_bn_kind, parse_ws_qarep_kind, shape_fallback_role, sorted_logicals,
+    verify_1d_shape,
 };
-use crate::error::{OmniError, Result};
+use crate::error::Result;
 
 fn level_stage(level: &str) -> PyramidStage {
     match level {
@@ -28,23 +29,20 @@ fn level_stage(level: &str) -> PyramidStage {
     }
 }
 
-/// Parse a `head.<branch>.<level>.<slot>` prefix supported for `LazyAlignHead` transfer.
-fn parse_head_slot(prefix: &str) -> Option<(&str, &str, &str)> {
-    let rest = prefix.strip_prefix("head.")?;
-    let mut parts = rest.split('.');
-    let branch = parts.next()?;
-    let level = parts.next()?;
-    let slot = parts.next()?;
-    if parts.next().is_some() {
+/// Parse a `<root><branch>.<level>.<slot>` prefix supported for `LazyAlignHead` / `OmniDetectHead`.
+fn parse_head_slot<'a>(prefix: &'a str, root: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    let mut parts = prefix.strip_prefix(root)?.split('.');
+    let (Some(branch), Some(level), Some(slot), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return None;
-    }
-    let valid_level = matches!(level, "p3" | "p4" | "p5");
+    };
     let valid_slot = match branch {
         "box" => matches!(slot, "conv0" | "conv1" | "out" | "iou_out"),
         "cls" => matches!(slot, "conv0" | "conv1" | "out"),
         _ => false,
     };
-    (valid_level && valid_slot).then_some((branch, level, slot))
+    (matches!(level, "p3" | "p4" | "p5") && valid_slot).then_some((branch, level, slot))
 }
 
 /// Discover transferable `LazyAlignHead` convolutions and output projections from `by_logical`.
@@ -53,77 +51,57 @@ pub(super) fn discover_head_source_convs(
     by_logical: &HashMap<String, String>,
     is_fused: Option<bool>,
 ) -> Result<Vec<SrcConvMeta>> {
-    let mut logicals: Vec<&String> = by_logical.keys().collect();
-    logicals.sort();
-
     let mut convs = Vec::new();
-    for logical in logicals {
+    for logical in sorted_logicals(by_logical) {
         if !logical.starts_with("head.") {
             continue;
         }
-        if is_fused == Some(true)
-            && let Some(unfused_prefix) = strip_unfused_vision_suffix(logical)
-            && parse_head_slot(unfused_prefix).is_some()
-        {
-            return Err(OmniError::Invalid(format!(
-                "transfer_from_world_or_vision: fused folo-vision file still contains unfused tensor `{logical}`"
-            )));
-        }
+        ensure_no_unfused_when_fused(is_fused, logical, |p| parse_head_slot(p, "head.").is_some())?;
 
-        if let Some(module_prefix) = logical.strip_suffix(".w3x3") {
-            let Some((_, level, _)) = parse_head_slot(module_prefix) else {
-                continue;
-            };
-            let w3x3 = &by_logical[logical];
-            let (shape, kind) = parse_ws_qarep_kind(file, by_logical, module_prefix, w3x3)?;
-            convs.push(SrcConvMeta {
-                subsystem: Subsystem::Head,
-                stage: level_stage(level),
-                module_prefix: module_prefix.to_string(),
-                shape,
-                role: shape_fallback_role(shape),
-                kind,
-            });
-        } else if let Some(module_prefix) = logical.strip_suffix(".conv.weight") {
-            let Some((_, level, _)) = parse_head_slot(module_prefix) else {
-                continue;
-            };
-            let conv_w = &by_logical[logical];
-            let Some(shape) = parse_4d_shape(file, conv_w) else {
-                continue;
-            };
-            let kind = parse_conv_bn_kind(file, by_logical, module_prefix, conv_w, shape[0], is_fused)?;
-            convs.push(SrcConvMeta {
-                subsystem: Subsystem::Head,
-                stage: level_stage(level),
-                module_prefix: module_prefix.to_string(),
-                shape,
-                role: shape_fallback_role(shape),
-                kind,
-            });
-        } else if let Some(module_prefix) = logical.strip_suffix(".weight") {
-            // Plain `Conv2d` output projections: `head.box.{p3,p4,p5}.{out,iou_out}` and `head.cls.{p3,p4,p5}.out`.
-            let Some((_, level, slot)) = parse_head_slot(module_prefix) else {
-                continue;
-            };
-            if !matches!(slot, "out" | "iou_out") {
-                continue;
-            }
-            let conv_w = &by_logical[logical];
-            let Some(shape) = parse_4d_shape(file, conv_w) else {
-                continue;
-            };
+        let parsed = if let Some(module_prefix) = logical.strip_suffix(".w3x3")
+            && let Some((_, level, _)) = parse_head_slot(module_prefix, "head.")
+        {
+            let (shape, kind) = parse_ws_qarep_kind(file, by_logical, module_prefix, &by_logical[logical])?;
+            Some((module_prefix, level, shape, kind))
+        } else if let Some(module_prefix) = logical.strip_suffix(".conv.weight")
+            && let Some((_, level, _)) = parse_head_slot(module_prefix, "head.")
+            && let Some(shape) = parse_4d_shape(file, &by_logical[logical])
+        {
+            let kind = parse_conv_bn_kind(
+                file,
+                by_logical,
+                module_prefix,
+                &by_logical[logical],
+                shape[0],
+                is_fused,
+            )?;
+            Some((module_prefix, level, shape, kind))
+        } else if let Some(module_prefix) = logical.strip_suffix(".weight")
+            && let Some((_, level, slot)) = parse_head_slot(module_prefix, "head.")
+            && matches!(slot, "out" | "iou_out")
+            && let Some(shape) = parse_4d_shape(file, &by_logical[logical])
+        {
             let conv_b = by_logical.get(&format!("{module_prefix}.bias")).cloned();
             if let Some(ref bk) = conv_b {
                 verify_1d_shape(file, bk, shape[0], "head output bias")?;
             }
+            Some((
+                module_prefix,
+                level,
+                shape,
+                SrcConvKind::Conv { conv_w: by_logical[logical].clone(), conv_b },
+            ))
+        } else {
+            None
+        };
+        if let Some((module_prefix, level, shape, kind)) = parsed {
             convs.push(SrcConvMeta {
                 subsystem: Subsystem::Head,
                 stage: level_stage(level),
                 module_prefix: module_prefix.to_string(),
                 shape,
                 role: shape_fallback_role(shape),
-                kind: SrcConvKind::Conv { conv_w: conv_w.clone(), conv_b },
+                kind,
             });
         }
     }
@@ -139,50 +117,23 @@ pub(super) fn discover_head_dst_convs(
 ) -> Vec<DstConv> {
     let mut dsts = Vec::new();
     for nt in all_tensors {
-        if !nt.name.starts_with("detect_head.") {
-            continue;
-        }
-        let Some(conv_prefix) = nt.name.strip_suffix(".weight") else {
-            continue;
-        };
+        let Some(conv_prefix) = nt.name.strip_suffix(".weight") else { continue };
         let dims = nt.tensor.dims();
         if dims.len() != 4 {
             continue;
         }
-        let shape = [dims[0], dims[1], dims[2], dims[3]];
         let block_prefix = conv_prefix.strip_suffix(".conv").unwrap_or(conv_prefix).to_string();
-        let Some(rest) = block_prefix.strip_prefix("detect_head.") else {
-            continue;
-        };
-        let mut parts = rest.split('.');
-        let (Some(branch), Some(level), Some(slot), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if !matches!(level, "p3" | "p4" | "p5") {
-            continue;
-        }
-        let valid_slot = match branch {
-            "box" => matches!(slot, "conv0" | "conv1" | "out" | "iou_out"),
-            "cls" => matches!(slot, "conv0" | "conv1" | "out"),
-            _ => false,
-        };
-        if !valid_slot {
-            continue;
-        }
-        let (bias_name, bias_dtype) = resolve_dst_bias(conv_prefix, &block_prefix, shape[0], tensor_by_name);
-        dsts.push(DstConv {
-            subsystem: Subsystem::Head,
-            stage: level_stage(level),
+        let Some((_, level, _)) = parse_head_slot(&block_prefix, "detect_head.") else { continue };
+        let shape = [dims[0], dims[1], dims[2], dims[3]];
+        dsts.push(build_dst_conv(
+            nt,
+            conv_prefix,
+            Subsystem::Head,
+            level_stage(level),
             block_prefix,
-            weight_name: nt.name.clone(),
-            bias_name,
-            shape,
-            role: shape_fallback_role(shape),
-            weight_dtype: nt.tensor.dtype(),
-            bias_dtype,
-        });
+            shape_fallback_role(shape),
+            tensor_by_name,
+        ));
     }
     dsts
 }

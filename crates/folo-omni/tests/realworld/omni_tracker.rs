@@ -2,7 +2,7 @@
 //! [`TemporalDetectEngine`] and [`OmniReflexRunner`].
 
 use crate::common::*;
-use folo_omni::{OmniReflexRunner, OmniTrackConfig, OmniTracker, TemporalDetectEngine};
+use folo_omni::{OmniReflexRunner, OmniTrackConfig, OmniTracker};
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::track::{ByteTracker, TrackConfig};
 
@@ -104,13 +104,10 @@ fn temporal_detect_engine_and_reflex_runner_emit_stable_tracks() {
     };
 
     let img0 = make_test_image(32, 32, 0);
-    let mut engine_off = TemporalDetectEngine::new(new_model(mcfg.clone(), 17), nms.clone(), 0.25).unwrap();
+    let mut engine_off = td_eng(new_model(mcfg.clone(), 17), &nms, 0.25);
     assert!(engine_off.reset(&img0, 0).unwrap().tracks.is_empty());
 
-    let mut engine = TemporalDetectEngine::new(new_model(mcfg, 17), nms.clone(), 0.25)
-        .unwrap()
-        .with_tracker(tcfg.clone())
-        .unwrap();
+    let mut engine = td_eng(new_model(mcfg, 17), &nms, 0.25).with_tracker(tcfg.clone()).unwrap();
     let f0 = engine.reset(&img0, 0).unwrap();
     assert!(!f0.detections.is_empty() && !f0.tracks.is_empty());
     let ids0: Vec<u64> = f0.tracks.iter().map(|t| t.track_id).collect();

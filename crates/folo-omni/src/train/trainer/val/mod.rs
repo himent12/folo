@@ -26,7 +26,7 @@ use folo_world::{RolloutEngine, SpatialCodec, WorldEvalConfig, WorldEvaluator, W
 use super::super::batch::U8_TO_NEG_ONE_LUT as U8_TO_NEG_ONE_ONE;
 use super::super::latent::auto_latent_encode_batch;
 use super::step::vision_batch_to_neg_one_tensor;
-use super::{OmniTrainer, TrainDataSource};
+use super::{OmniTrainer, TrainDataSource, WorldLoader};
 use crate::error::{Result, bail_omni, ensure_omni};
 use crate::model::{FoloOmniModel, LatentOmniModel};
 use crate::objective::{OmniLossValues, frame_boxes_to_image_targets};
@@ -38,16 +38,7 @@ use crate::train::config::OmniBestMetric;
 const VAL_DET_MAX_FRAMES_PER_EPISODE: usize = 8;
 
 /// Exact lookup table mapping `u8` RGB pixels `0..=255` to `[0.0, 1.0]` for [`WorldVae::encode`].
-pub(crate) const U8_TO_ZERO_ONE: [f32; 256] = {
-    let mut t = [0.0f32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        t[i] = i as f32 * (1.0 / 255.0);
-        i += 1;
-    }
-    t[255] = 1.0;
-    t
-};
+pub(crate) use crate::engine::helpers::U8_TO_ZERO_ONE_LUT as U8_TO_ZERO_ONE;
 
 /// RAII guard temporarily placing a borrowed [`FoloOmniModel`] into `.eval()` mode and restoring
 /// `.train()` on drop (including early returns or errors), avoiding full GPU weight cloning on
@@ -103,43 +94,27 @@ pub(super) fn compute_epoch_fitness(
     let det_loss = val.val_det_loss.filter(|v| v.is_finite());
     let map50 = val.val_map50.filter(|v| v.is_finite());
 
+    let fallback = (-(train_loss.total as f64), false);
+    let score_opt = |v: Option<f32>, expected: bool, sign: f64| match v {
+        Some(x) => (sign * x as f64, true),
+        None if expected => (f64::NAN, false),
+        None => fallback,
+    };
     match best_metric {
         OmniBestMetric::ValPsnr => match mode {
-            OmniTrainMode::VisionOnly => match det_loss {
-                Some(dl) => (-(dl as f64), true),
-                None if val.expect_det => (f64::NAN, false),
-                None => (-(train_loss.total as f64), false),
-            },
-            _ => match psnr {
-                Some(p) => (p as f64, true),
-                None if val.expect_psnr => (f64::NAN, false),
-                None => (-(train_loss.total as f64), false),
-            },
+            OmniTrainMode::VisionOnly => score_opt(det_loss, val.expect_det, -1.0),
+            _ => score_opt(psnr, val.expect_psnr, 1.0),
         },
-        OmniBestMetric::ValDetLoss => match det_loss {
-            Some(dl) => (-(dl as f64), true),
-            None if val.expect_det => (f64::NAN, false),
-            None => (-(train_loss.total as f64), false),
-        },
+        OmniBestMetric::ValDetLoss => score_opt(det_loss, val.expect_det, -1.0),
         OmniBestMetric::JointComposite { psnr_weight, map50_weight } => {
-            let pw = psnr_weight as f64;
-            let mw = map50_weight as f64;
-            let need_psnr = pw > 0.0 && val.expect_psnr;
-            let need_map50 = mw > 0.0 && val.expect_det;
-            match (need_psnr, need_map50) {
-                (true, true) => match (psnr, map50) {
-                    (Some(p), Some(m)) => (pw * (p as f64) + mw * (m as f64), true),
-                    _ => (f64::NAN, false),
-                },
-                (true, false) => match psnr {
-                    Some(p) => (pw * (p as f64), true),
-                    None => (f64::NAN, false),
-                },
-                (false, true) => match map50 {
-                    Some(m) => (mw * (m as f64), true),
-                    None => (f64::NAN, false),
-                },
-                (false, false) => (-(train_loss.total as f64), false),
+            let (pw, mw) = (psnr_weight as f64, map50_weight as f64);
+            match (pw > 0.0 && val.expect_psnr, mw > 0.0 && val.expect_det) {
+                (true, true) => {
+                    psnr.zip(map50).map_or((f64::NAN, false), |(p, m)| (pw * p as f64 + mw * m as f64, true))
+                }
+                (true, false) => psnr.map_or((f64::NAN, false), |p| (pw * p as f64, true)),
+                (false, true) => map50.map_or((f64::NAN, false), |m| (mw * m as f64, true)),
+                (false, false) => fallback,
             }
         }
     }
@@ -248,54 +223,71 @@ pub(crate) fn append_image_planar_lut(img: &Image, lut: &[f32; 256], out: &mut V
 }
 
 impl OmniTrainer {
+    fn eval_optional_world_det(
+        &self,
+        eval_model: &FoloOmniModel,
+        vae: Option<&WorldVae>,
+        vds: &dyn WorldDataset,
+        val_boxes: &Option<WorldBoxSidecar>,
+    ) -> Result<(Option<f32>, Option<f32>, bool)> {
+        if self.cfg.mode == OmniTrainMode::Joint
+            && let Some(sidecar) = val_boxes.as_ref()
+        {
+            self.eval_world_val_det_and_map50(eval_model, vae, vds, sidecar)
+        } else {
+            Ok((None, None, false))
+        }
+    }
+
     pub(super) fn run_validation(&self) -> Result<ValMetrics> {
         match &self.source {
-            TrainDataSource::World { val_ds: Some(vds), val_boxes, .. } => {
-                let eval_model = self.ema_model().unwrap_or(&self.model);
-                let _eval_guard = EvalModeGuard::enter(eval_model);
-                let val_psnr_1step = self.eval_world_val_psnr_1step(eval_model, vds.as_ref())?;
+            TrainDataSource::World { loader, val_ds: Some(vds), val_boxes, .. } => {
                 let expect_psnr = !vds.is_empty() && self.cfg.val_episodes > 0;
-                let (val_det_loss, val_map50, expect_det) = if self.cfg.mode == OmniTrainMode::Joint
-                    && let Some(sidecar) = val_boxes.as_ref()
-                {
-                    self.eval_world_val_det_and_map50(eval_model, None, vds.as_ref(), sidecar)?
-                } else {
-                    (None, None, false)
-                };
-                Ok(ValMetrics { val_psnr_1step, val_det_loss, val_map50, expect_psnr, expect_det })
-            }
-            TrainDataSource::LatentWorld { val_ds: Some(vds), val_boxes, .. } => {
-                let Some(ref vae) = self.vae else {
-                    bail_omni!("LatentWorld validation requires an owned frozen WorldVae");
-                };
-                let eval_model = self.ema_model().unwrap_or(&self.model).clone_weights()?;
-                eval_model.eval();
-                let eval_vae =
-                    prepare_frozen_vae(vae.clone_weights()?, eval_model.weight_dtype(), eval_model.device())?;
-                let latent_model = LatentOmniModel::new(eval_model, eval_vae)?;
-                let eval_cfg = self.build_world_eval_cfg();
-                let mut engine = RolloutEngine::new(latent_model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
-                let res = WorldEvaluator::evaluate_dataset(&mut engine, vds.as_ref(), &eval_cfg)?;
-                let expect_psnr = !vds.is_empty() && self.cfg.val_episodes > 0;
-                let (val_det_loss, val_map50, expect_det) = if self.cfg.mode == OmniTrainMode::Joint
-                    && let Some(sidecar) = val_boxes.as_ref()
-                {
-                    self.eval_world_val_det_and_map50(
-                        engine.model().omni(),
-                        Some(engine.model().vae()),
-                        vds.as_ref(),
-                        sidecar,
-                    )?
-                } else {
-                    (None, None, false)
-                };
-                Ok(ValMetrics {
-                    val_psnr_1step: res.report.psnr_1step,
-                    val_det_loss,
-                    val_map50,
-                    expect_psnr,
-                    expect_det,
-                })
+                match loader {
+                    WorldLoader::Pixel(_) => {
+                        let eval_model = self.ema_model().unwrap_or(&self.model);
+                        let _eval_guard = EvalModeGuard::enter(eval_model);
+                        let val_psnr_1step = self.eval_world_val_psnr_1step(eval_model, vds.as_ref())?;
+                        let (val_det_loss, val_map50, expect_det) =
+                            self.eval_optional_world_det(eval_model, None, vds.as_ref(), val_boxes)?;
+                        Ok(ValMetrics { val_psnr_1step, val_det_loss, val_map50, expect_psnr, expect_det })
+                    }
+                    WorldLoader::Latent(_) => {
+                        let Some(ref vae) = self.vae else {
+                            bail_omni!("LatentWorld validation requires an owned frozen WorldVae");
+                        };
+                        let eval_model = self.ema_model().unwrap_or(&self.model).clone_weights()?;
+                        eval_model.eval();
+                        let eval_vae = prepare_frozen_vae(
+                            vae.clone_weights()?,
+                            eval_model.weight_dtype(),
+                            eval_model.device(),
+                        )?;
+                        let mut engine = RolloutEngine::new(
+                            LatentOmniModel::new(eval_model, eval_vae)?,
+                            self.cfg.sample,
+                            self.cfg.seed ^ 0xE7A1,
+                        )?;
+                        let res = WorldEvaluator::evaluate_dataset(
+                            &mut engine,
+                            vds.as_ref(),
+                            &self.build_world_eval_cfg(),
+                        )?;
+                        let (val_det_loss, val_map50, expect_det) = self.eval_optional_world_det(
+                            engine.model().omni(),
+                            Some(engine.model().vae()),
+                            vds.as_ref(),
+                            val_boxes,
+                        )?;
+                        Ok(ValMetrics {
+                            val_psnr_1step: res.report.psnr_1step,
+                            val_det_loss,
+                            val_map50,
+                            expect_psnr,
+                            expect_det,
+                        })
+                    }
+                }
             }
             TrainDataSource::Vision { val_loader: Some(vloader), .. } => {
                 let eval_model = self.ema_model().unwrap_or(&self.model);
@@ -456,17 +448,14 @@ impl OmniTrainer {
         let mut total_n = 0u64;
 
         let encode_for_vision = vae.filter(|_| !mcfg.pixel_perception);
+        let lut = if encode_for_vision.is_some() { &U8_TO_ZERO_ONE } else { &U8_TO_NEG_ONE_ONE };
         for chunk in selected.chunks(chunk_size) {
             let b_n = chunk.len();
             let mut planar = Vec::with_capacity(b_n * 3 * (target_w as usize) * (target_h as usize));
             let mut chunk_targets = Vec::with_capacity(b_n);
             for (ep, fi, tgt) in chunk {
                 let img = fit_frame(vds.get_frame(*ep, *fi)?, target_size);
-                if encode_for_vision.is_some() {
-                    append_image_planar_lut(&img, &U8_TO_ZERO_ONE, &mut planar)?;
-                } else {
-                    append_image_planar_lut(&img, &U8_TO_NEG_ONE_ONE, &mut planar)?;
-                }
+                append_image_planar_lut(&img, lut, &mut planar)?;
                 chunk_targets.push(tgt.clone());
             }
             let mut imgs = Tensor::from_vec(planar, [b_n, 3, target_h as usize, target_w as usize])?;

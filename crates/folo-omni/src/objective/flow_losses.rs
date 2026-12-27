@@ -193,22 +193,20 @@ pub(super) fn weighted_spatial_gradient_mse(
 ) -> Result<Tensor> {
     let mut sum: Option<Tensor> = None;
     let mut count = 0.0f32;
-    if w > 1 {
-        let dx = x1_err.narrow(3, 1, w - 1)?.sub(&x1_err.narrow(3, 0, w - 1)?)?;
-        let wx = weight_map.narrow(3, 1, w - 1)?.add(&weight_map.narrow(3, 0, w - 1)?)?.mul_scalar(0.5)?;
-        let lx = dx.square()?.mul(&wx)?.mean_all()?;
-        sum = Some(lx);
-        count += 1.0;
-    }
-    if h > 1 {
-        let dy = x1_err.narrow(2, 1, h - 1)?.sub(&x1_err.narrow(2, 0, h - 1)?)?;
-        let wy = weight_map.narrow(2, 1, h - 1)?.add(&weight_map.narrow(2, 0, h - 1)?)?.mul_scalar(0.5)?;
-        let ly = dy.square()?.mul(&wy)?.mean_all()?;
-        sum = Some(match sum {
-            Some(prev) => prev.add(&ly)?,
-            None => ly,
-        });
-        count += 1.0;
+    for (dim, len) in [(3usize, w), (2, h)] {
+        if len > 1 {
+            let d = x1_err.narrow(dim, 1, len - 1)?.sub(&x1_err.narrow(dim, 0, len - 1)?)?;
+            let wm = weight_map
+                .narrow(dim, 1, len - 1)?
+                .add(&weight_map.narrow(dim, 0, len - 1)?)?
+                .mul_scalar(0.5)?;
+            let l = d.square()?.mul(&wm)?.mean_all()?;
+            sum = Some(match sum {
+                Some(prev) => prev.add(&l)?,
+                None => l,
+            });
+            count += 1.0;
+        }
     }
     let total = sum.expect("checked h > 1 || w > 1");
     Ok(if count > 1.0 { total.mul_scalar(1.0 / count)? } else { total })
@@ -259,40 +257,26 @@ pub fn laplacian_pyramid_flow_loss(x1_err: &Tensor, weight_map: &Tensor) -> Resu
         }
         let w_f32 = match_dtype(&weight_map.detach(), DType::F32)?;
 
-        let (h0, w0) = ((h / 2) * 2, (w / 2) * 2);
-        let trimmed0 = h0 != h || w0 != w;
-        let e0 = if trimmed0 { err_f32.narrow(2, 0, h0)?.narrow(3, 0, w0)? } else { err_f32 };
-        let wm0 = if trimmed0 {
-            normalize_weight_map_f32(&w_f32.narrow(2, 0, h0)?.narrow(3, 0, w0)?)?
-        } else {
-            w_f32
+        let trim_even = |err: Tensor, wm: Tensor, gh: usize, gw: usize| -> Result<(Tensor, Tensor, Tensor)> {
+            let (eh, ew) = ((gh / 2) * 2, (gw / 2) * 2);
+            let trimmed = eh != gh || ew != gw;
+            let e = if trimmed { err.narrow(2, 0, eh)?.narrow(3, 0, ew)? } else { err };
+            let wm_use =
+                if trimmed { normalize_weight_map_f32(&wm.narrow(2, 0, eh)?.narrow(3, 0, ew)?)? } else { wm };
+            let down = e.avg_pool2d(2, 2, 0)?;
+            let loss = weighted_charbonnier_mean(&e.sub(&down.upsample_nearest2d(2)?)?, &wm_use)?;
+            Ok((down, wm_use, loss))
         };
-
-        let e1 = e0.avg_pool2d(2, 2, 0)?;
-        let d0 = e0.sub(&e1.upsample_nearest2d(2)?)?;
-        let l0 = weighted_charbonnier_mean(&d0, &wm0)?;
-
-        let (h1, w1) = (h0 / 2, w0 / 2);
+        let (e1, wm0, l0) = trim_even(err_f32, w_f32, h, w)?;
+        let (h1, w1) = ((h / 2) * 2 / 2, (w / 2) * 2 / 2);
         if h1 < 2 || w1 < 2 {
             return Ok(l0);
         }
-
-        let (h1_e, w1_e) = ((h1 / 2) * 2, (w1 / 2) * 2);
-        let trimmed1 = h1_e != h1 || w1_e != w1;
-        let e1_use = if trimmed1 { e1.narrow(2, 0, h1_e)?.narrow(3, 0, w1_e)? } else { e1 };
         let wm1_raw = {
             let _ng = no_grad();
             wm0.avg_pool2d(2, 2, 0)?
         };
-        let wm1 = if trimmed1 {
-            normalize_weight_map_f32(&wm1_raw.narrow(2, 0, h1_e)?.narrow(3, 0, w1_e)?)?
-        } else {
-            wm1_raw
-        };
-
-        let e2 = e1_use.avg_pool2d(2, 2, 0)?;
-        let d1 = e1_use.sub(&e2.upsample_nearest2d(2)?)?;
-        let l1 = weighted_charbonnier_mean(&d1, &wm1)?;
+        let (_, _, l1) = trim_even(e1, wm1_raw, h1, w1)?;
         Ok(l0.add(&l1)?.mul_scalar(0.5)?)
     })
 }

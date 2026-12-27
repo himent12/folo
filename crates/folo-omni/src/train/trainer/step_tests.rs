@@ -17,12 +17,12 @@ use crate::model::FoloOmniModel;
 use crate::test_util::tiny_disc_cfg;
 use crate::train::{OmniTrainConfig, OmniTrainer};
 
-fn make_vision_batch(fill: f32) -> Batch {
+fn empty_batch(images: Vec<f32>, shape: [usize; 4], targets: Vec<[f32; 6]>) -> Batch {
     Batch {
-        images: vec![fill; 3 * 32 * 32],
+        images,
         images_u8: Vec::new(),
-        shape: [1, 3, 32, 32],
-        targets: vec![[0.0, 0.0, 0.5, 0.5, 0.25, 0.25]],
+        shape,
+        targets,
         target_weights: None,
         meta: Vec::new(),
         vfm_target: None,
@@ -32,6 +32,10 @@ fn make_vision_batch(fill: f32) -> Batch {
         vfm_p4_mask: None,
         vfm_p4_shape: None,
     }
+}
+
+fn make_vision_batch(fill: f32) -> Batch {
+    empty_batch(vec![fill; 3 * 32 * 32], [1, 3, 32, 32], vec![[0.0, 0.0, 0.5, 0.5, 0.25, 0.25]])
 }
 
 fn make_vis_trainer(
@@ -96,20 +100,7 @@ fn encode_vision_batch_chunked_matches_unsplit_and_validates_lengths() {
             .unwrap();
     vae.eval();
     let images: Vec<f32> = (0..3 * 3 * 32 * 32).map(|i| ((i * 37) % 251) as f32 / 250.0).collect();
-    let batch = Batch {
-        images: images.clone(),
-        images_u8: Vec::new(),
-        shape: [3, 3, 32, 32],
-        targets: Vec::new(),
-        target_weights: None,
-        meta: Vec::new(),
-        vfm_target: None,
-        vfm_mask: None,
-        vfm_shape: None,
-        vfm_p4_target: None,
-        vfm_p4_mask: None,
-        vfm_p4_shape: None,
-    };
+    let batch = empty_batch(images.clone(), [3, 3, 32, 32], Vec::new());
     let full = encode_vision_batch_chunked(&vae, &batch, Device::Cpu, 8).unwrap().to_vec::<f32>().unwrap();
     for k in [1usize, 2] {
         let got = encode_vision_batch_chunked(&vae, &batch, Device::Cpu, k).unwrap().to_vec::<f32>().unwrap();
@@ -123,13 +114,14 @@ fn encode_vision_batch_chunked_matches_unsplit_and_validates_lengths() {
 
 #[test]
 fn non_finite_microbatch_and_fused_gpu_amp_overflow_skip_and_recover() {
+    let gpu_info = folo_gpu::GpuContext::shared()
+        .ok()
+        .filter(|ctx| ctx.summary().device_type != "Cpu")
+        .and_then(|ctx| folo_gpu::init().ok().map(|dev| (dev, ctx.caps().shader_f16)));
     let mut configs = vec![(Device::Cpu, false)];
-    if let Ok(ctx) = folo_gpu::GpuContext::shared()
-        && ctx.summary().device_type != "Cpu"
-        && let Ok(gdev) = folo_gpu::init()
-    {
+    if let Some((gdev, f16)) = gpu_info {
         configs.push((gdev, false));
-        if ctx.caps().shader_f16 {
+        if f16 {
             configs.push((gdev, true));
         }
     }
@@ -159,20 +151,18 @@ fn non_finite_microbatch_and_fused_gpu_amp_overflow_skip_and_recover() {
         assert_snap_eq(&init_snap, &snapshot_model_cpu(tr.model()).unwrap());
         assert!(!tr.step_vision_batch(&batch_nan).unwrap().is_finite() && tr.step_count() == 0);
 
-        pending.push((tr.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
-        pending.push((tr.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
+        for _ in 0..2 {
+            pending.push((tr.forward_backward_vision_microbatch(&batch_good, 1.0, 0.5).unwrap(), 1));
+        }
         losses.window = Default::default();
         assert!(tr.flush_and_apply_window_no_aux(&mut pending, 2, &mut losses).unwrap());
         assert_eq!((losses.window.finite_samples, tr.step_count()), (2, 1));
     }
 
     // Fused GPU path (both grad_clip=5.0 and grad_clip=0.0): injected grad overflow backs off scaler & recovers.
-    if let Ok(ctx) = folo_gpu::GpuContext::shared()
-        && ctx.summary().device_type != "Cpu"
-        && let Ok(gdev) = folo_gpu::init()
-    {
+    if let Some((gdev, f16)) = gpu_info {
         for grad_clip in [5.0f32, 0.0] {
-            let (_d, mut tr) = make_vis_trainer(gdev, ctx.caps().shader_f16, 1, grad_clip);
+            let (_d, mut tr) = make_vis_trainer(gdev, f16, 1, grad_clip);
             tr.scaler = Some(folo_nn::amp::GradScaler::with_options(256.0, 2.0, 0.5, 2000).unwrap());
             let init_snap = snapshot_model_cpu(tr.model()).unwrap();
             let init_scale = tr.scaler.as_ref().unwrap().scale();
@@ -182,8 +172,7 @@ fn non_finite_microbatch_and_fused_gpu_amp_overflow_skip_and_recover() {
             let ovf =
                 p.mul_scalar(1e30).unwrap().mul_scalar(1e30).unwrap().sum_all().unwrap().backward().unwrap();
             tr.acc.add(&ovf).unwrap();
-            let mut pending = vec![(item, 1)];
-            let mut losses = TrainingLosses::default();
+            let (mut pending, mut losses) = (vec![(item, 1)], TrainingLosses::default());
             assert!(!tr.flush_and_apply_window_no_aux(&mut pending, 1, &mut losses).unwrap());
             assert!(
                 tr.step_count() == 0
@@ -202,33 +191,26 @@ fn non_finite_microbatch_and_fused_gpu_amp_overflow_skip_and_recover() {
 
 #[test]
 fn vision_microbatch_applies_soft_target_weights_when_gamma_enabled() {
-    let mk = |gamma: f32| {
-        let (dir, mut tr) = make_vis_trainer(Device::Cpu, false, 1, 0.0);
+    let run_det = |gamma: f32, batch: &Batch| {
+        let (_dir, mut tr) = make_vis_trainer(Device::Cpu, false, 1, 0.0);
         let mut ocfg = tr.cfg.objective.clone();
         ocfg.loss_cfg.pseudo_weight_gamma = gamma;
         tr.cfg.objective = ocfg.clone();
         tr.objective = crate::objective::OmniObjective::new(ocfg).unwrap();
-        (dir, tr)
+        tr.step_vision_batch(batch).unwrap().det
     };
     let batch_none = make_vision_batch(0.4);
     let batch_one = Batch { target_weights: Some(vec![1.0]), ..make_vision_batch(0.4) };
     let batch_soft = Batch { target_weights: Some(vec![0.25]), ..make_vision_batch(0.4) };
 
-    // Active gamma > 0: `weight = 1.0` matches unweighted `None`, while `weight = 0.25` scales the loss.
-    let (_d1, mut tr_none) = mk(1.5);
-    let (_d2, mut tr_one) = mk(1.5);
-    let (_d3, mut tr_soft) = mk(1.5);
-    let l_none = tr_none.step_vision_batch(&batch_none).unwrap().det;
-    let l_one = tr_one.step_vision_batch(&batch_one).unwrap().det;
-    let l_soft = tr_soft.step_vision_batch(&batch_soft).unwrap().det;
+    let (l_none, l_one, l_soft) =
+        (run_det(1.5, &batch_none), run_det(1.5, &batch_one), run_det(1.5, &batch_soft));
     assert!(l_none.is_finite() && l_one.is_finite() && l_soft.is_finite());
     assert!((l_none - l_one).abs() < 1e-6, "w=1.0 ({l_one}) must match unweighted ({l_none})");
     assert!((l_soft - l_one).abs() > 1e-4, "w=0.25 ({l_soft}) must differ from w=1.0 ({l_one})");
-
-    // Disabled gamma == 0: `batch.target_weights` is ignored bit-identically.
-    let (_d4, mut tr_g0_none) = mk(0.0);
-    let (_d5, mut tr_g0_soft) = mk(0.0);
-    let g0_none = tr_g0_none.step_vision_batch(&batch_none).unwrap().det;
-    let g0_soft = tr_g0_soft.step_vision_batch(&batch_soft).unwrap().det;
-    assert_eq!(g0_none.to_bits(), g0_soft.to_bits(), "gamma=0 must ignore target_weights bit-identically");
+    assert_eq!(
+        run_det(0.0, &batch_none).to_bits(),
+        run_det(0.0, &batch_soft).to_bits(),
+        "gamma=0 must ignore target_weights bit-identically"
+    );
 }

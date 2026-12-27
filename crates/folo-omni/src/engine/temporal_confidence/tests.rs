@@ -16,11 +16,7 @@ fn det_center(cx: f32, cy: f32, w: f32, h: f32, class: u32, score: f32) -> Detec
 type DetBits = (u32, u32, [u32; 4]);
 
 fn det_bits(d: &Detection) -> DetBits {
-    (
-        d.class,
-        d.score.to_bits(),
-        [d.bbox.x1.to_bits(), d.bbox.y1.to_bits(), d.bbox.x2.to_bits(), d.bbox.y2.to_bits()],
-    )
+    (d.class, d.score.to_bits(), d.bbox.to_array().map(f32::to_bits))
 }
 
 fn detection_bits(dets: &[Detection]) -> Vec<DetBits> {
@@ -336,14 +332,13 @@ fn invalid_input_is_atomic_and_order_deterministic() {
 
     let (mut f_fwd, mut f_rev) = (rec_filter(), rec_filter());
     for t in 0..8usize {
-        let items = vec![
+        let mut a = vec![
             det_sq(80.0 + 18.0 * t as f32, 100.0, 12.0, 0, 0.60),
             det_sq(500.0 - 15.0 * t as f32, 240.0, 12.0, 0, 0.60),
             det_sq(320.0, 320.0, 10.0, 0, 0.70),
             det_sq(200.0 + 12.0 * t as f32, 400.0, 14.0, 1, 0.55),
         ];
-        let (mut a, mut b) = (items.clone(), items);
-        b.reverse();
+        let mut b = a.iter().rev().copied().collect::<Vec<_>>();
         assert_eq!(f_fwd.update(&mut a, wh).unwrap(), f_rev.update(&mut b, wh).unwrap());
         assert_same_dets(&a, &b);
         assert_eq!(f_fwd.active_predictions(), f_rev.active_predictions());

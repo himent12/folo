@@ -22,14 +22,11 @@ use super::*;
 
 fn boost_all_cls_bias(model: &FoloOmniModel, p2_val: f32, p3_to_p5_val: f32) {
     with_named_params(model, |name, p| {
-        if (name.contains("detect_head.cls.p2.") || name.contains("detect_head.o2o.p2."))
+        if (name.contains("detect_head.cls.") || name.contains("detect_head.o2o."))
             && name.ends_with(".out.bias")
         {
-            p.copy_from(&Tensor::full(p.dims(), p2_val)).unwrap();
-        } else if (name.contains("detect_head.cls.") || name.contains("detect_head.o2o."))
-            && name.ends_with(".out.bias")
-        {
-            p.copy_from(&Tensor::full(p.dims(), p3_to_p5_val)).unwrap();
+            let v = if name.contains(".p2.") { p2_val } else { p3_to_p5_val };
+            p.copy_from(&Tensor::full(p.dims(), v)).unwrap();
         }
     });
 }
@@ -182,24 +179,7 @@ fn p2_head_future_coexistence_temporal_detect_and_reflex_cpu_and_gpu() {
             }
 
             let (mut planned, mut eager) = td_pair(&base, dev, dt, Some(scfg), &nms);
-            assert_temporal_dets(
-                &planned.reset(&frames[0], 91).unwrap(),
-                &eager.reset(&frames[0], 91).unwrap(),
-                tol_s,
-                tol_b,
-                "td reset",
-            );
-            for (i, frame) in frames.iter().enumerate().skip(1) {
-                let act = Action::Discrete((i as u32) % 4);
-                assert_temporal_dets(
-                    &planned.detect_next(frame, Some(&act)).unwrap(),
-                    &eager.detect_next(frame, Some(&act)).unwrap(),
-                    tol_s,
-                    tol_b,
-                    &format!("td {i}"),
-                );
-            }
-            assert!(planned.plan_replays() > 0 && planned.plan_refusal().is_none());
+            assert_td_pair_stream(&mut planned, &mut eager, &frames, 91, 4, (tol_s, tol_b), "td");
 
             let fp_gpu =
                 fp_to_device(&make_future_pyramid(1, 32, 32, 0.3, &mut Rng::seed(seed + 5)), dev, dt);
@@ -231,20 +211,8 @@ fn p2_head_future_coexistence_temporal_detect_and_reflex_cpu_and_gpu() {
     let frames128: Vec<_> = (0..4u8).map(|i| make_test_image(128, 128, 30 + i * 19)).collect();
     let nms_tail = NmsConfig { conf: 0.05, iou: 0.5, max_det: 300, ..NmsConfig::default() };
     let (mut p128, mut e128) = td_pair(&base128, dev, DType::F32, Some(scfg), &nms_tail);
-    let (pr0, er0) = (p128.reset(&frames128[0], 101).unwrap(), e128.reset(&frames128[0], 101).unwrap());
+    let pr0 = assert_td_pair_stream(&mut p128, &mut e128, &frames128, 101, 4, (2e-3, 0.25), "td128");
     assert!(!pr0.detections.is_empty());
-    assert_temporal_dets(&pr0, &er0, 2e-3, 0.25, "td128 reset");
-    for (i, frame) in frames128.iter().enumerate().skip(1) {
-        let act = Action::Discrete((i as u32) % 4);
-        assert_temporal_dets(
-            &p128.detect_next(frame, Some(&act)).unwrap(),
-            &e128.detect_next(frame, Some(&act)).unwrap(),
-            2e-3,
-            0.25,
-            &format!("td128 {i}"),
-        );
-    }
-    assert!(p128.plan_replays() > 0 && p128.plan_refusal().is_none());
 }
 
 #[test]
@@ -497,13 +465,10 @@ fn p2_head_with_dfl_margin_decode_parity_cpu_and_gpu() {
         let b_t =
             Tensor::from_vec((0..4).flat_map(|_| [-1.0f32, 1.5, -10.0, -10.0]).collect(), [16]).unwrap();
         let p2 = m2.detect_head.p2_level.as_ref().unwrap();
-        folo_nn::init::constant_(&p2.box_branch.out.weight, 0.0).unwrap();
-        p2.box_branch.out.bias.as_ref().unwrap().copy_from(&b_t).unwrap();
-        folo_nn::init::constant_(p2.cls_branch.out.bias.as_ref().unwrap(), 2.2).unwrap();
-        for l in &m2.detect_head.levels {
+        for (l, cb) in std::iter::once((p2, 2.2f32)).chain(m2.detect_head.levels.iter().map(|l| (l, 1.8))) {
             folo_nn::init::constant_(&l.box_branch.out.weight, 0.0).unwrap();
             l.box_branch.out.bias.as_ref().unwrap().copy_from(&b_t).unwrap();
-            folo_nn::init::constant_(l.cls_branch.out.bias.as_ref().unwrap(), 1.8).unwrap();
+            folo_nn::init::constant_(l.cls_branch.out.bias.as_ref().unwrap(), cb).unwrap();
         }
     }
     m2.eval();

@@ -54,16 +54,12 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
                  tag: &str,
                  subset: &[(&str, SampleConfig)]| {
         let m = clone_eval_on(base, dev, dt);
-        let (ctx_d, z0_d, mem_d) = (
-            ctx.to_dtype(dt).unwrap().to_device(dev).unwrap(),
-            z0.to_dtype(dt).unwrap().to_device(dev).unwrap(),
-            mem.to_dtype(dt).unwrap().to_device(dev).unwrap(),
+        let (ctx_d, z0_d, mem_d, act_d) = (
+            to_dev_dt(&ctx, dev, dt),
+            to_dev_dt(&z0, dev, dt),
+            to_dev_dt(mem, dev, dt),
+            to_dev_dt(act, dev, dt),
         );
-        let act_d = if act.dtype().is_float() {
-            act.to_dtype(dt).unwrap().to_device(dev).unwrap()
-        } else {
-            act.to_device(dev).unwrap()
-        };
         let _ng = no_grad();
         let pctx = m.extract_perception_context(&ctx_d).unwrap();
         for (name, scfg) in subset {
@@ -82,14 +78,13 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
             if dt == DType::F16 {
                 assert!(max_and_mean_abs_diff(&got.frame, &want.frame).1 < 1e-2);
             }
-            assert_max_abs(got.reward.as_ref().unwrap(), want.reward.as_ref().unwrap(), ftol, "rew");
-            assert_max_abs(
-                got.done_logits.as_ref().unwrap(),
-                want.done_logits.as_ref().unwrap(),
-                ftol,
-                "done",
-            );
-            assert_max_abs(got.memory.as_ref().unwrap(), want.memory.as_ref().unwrap(), ftol, "mem");
+            for (g, w, l) in [
+                (got.reward.as_ref().unwrap(), want.reward.as_ref().unwrap(), "rew"),
+                (got.done_logits.as_ref().unwrap(), want.done_logits.as_ref().unwrap(), "done"),
+                (got.memory.as_ref().unwrap(), want.memory.as_ref().unwrap(), "mem"),
+            ] {
+                assert_max_abs(g, w, ftol, l);
+            }
             let fp = got.future_pyramid.as_ref().unwrap();
             assert_eq!(fp.f3.dims()[0], 2);
             assert_all_finite(&fp.f3, "fp.f3");
@@ -271,16 +266,20 @@ fn check_calibrated_future_pyramid() {
             .unwrap()
     };
 
+    let run_fp = |sc: &SampleConfig| {
+        sample_next_frame_omni(&model, &ctx, &act, &z0, Some(&mem), Some(&pctx), sc, true)
+            .unwrap()
+            .future_pyramid
+            .unwrap()
+    };
+
     for (cfg, target_step, label) in [
         (SampleConfig::new(OdeSolver::Euler, 4), 2usize, "euler4"),
         (SampleConfig::new(OdeSolver::Euler, 8), 4, "euler8"),
         (SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Cosine), 2, "euler4_cos"),
         (SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Shifted(3.0)), 1, "euler4_sh3"),
     ] {
-        let got_fp = sample_next_frame_omni(&model, &ctx, &act, &z0, Some(&mem), Some(&pctx), &cfg, true)
-            .unwrap()
-            .future_pyramid
-            .unwrap();
+        let got_fp = run_fp(&cfg);
         let (mut x, mut w, mut o) = (z0.clone(), None, None);
         for s in 0..cfg.num_steps {
             let (t0, t1) = (cfg.schedule.t_at(s, cfg.num_steps), cfg.schedule.t_at(s + 1, cfg.num_steps));
@@ -293,37 +292,20 @@ fn check_calibrated_future_pyramid() {
             }
             x = x.add(&out.velocity.mul_scalar(t1 - t0).unwrap()).unwrap();
         }
-        let (want_fp, ood_fp) = (w.unwrap(), o.unwrap());
-        assert_bits_eq(&got_fp.f3, &want_fp.f3, label);
-        assert_bits_eq(&got_fp.f4, &want_fp.f4, label);
-        assert_bits_eq(&got_fp.f5, &want_fp.f5, label);
+        assert_fp_bits_eq(&got_fp, &w.unwrap(), label);
         if label == "euler4" && folo_core::is_grad_enabled() {
-            let inf = folo_core::with_no_grad(|| {
-                sample_next_frame_omni(&model, &ctx, &act, &z0, Some(&mem), Some(&pctx), &cfg, true)
-                    .unwrap()
-                    .future_pyramid
-                    .unwrap()
-            });
-            for (a, b) in [(&got_fp.f3, &inf.f3), (&got_fp.f4, &inf.f4), (&got_fp.f5, &inf.f5)] {
-                assert_close(a, b, 2e-5, 2e-5, "euler4 grad vs inference");
-            }
+            assert_fp_close(
+                &got_fp,
+                &folo_core::with_no_grad(|| run_fp(&cfg)),
+                2e-5,
+                2e-5,
+                "euler4 grad vs inf",
+            );
         }
-        assert!(fp_max_diff(&got_fp, &ood_fp) > 1e-4);
+        assert!(fp_max_diff(&got_fp, &o.unwrap()) > 1e-4);
     }
 
-    let mp_fp = sample_next_frame_omni(
-        &model,
-        &ctx,
-        &act,
-        &z0,
-        Some(&mem),
-        Some(&pctx),
-        &SampleConfig::new(OdeSolver::Midpoint, 2),
-        true,
-    )
-    .unwrap()
-    .future_pyramid
-    .unwrap();
+    let mp_fp = run_fp(&SampleConfig::new(OdeSolver::Midpoint, 2));
     let o1 = pv(&z0, 0.0, false);
     let o2 = pv(&z0.add(&o1.velocity.mul_scalar(0.25).unwrap()).unwrap(), 0.25, false);
     let x1 = z0.add(&o2.velocity.mul_scalar(0.5).unwrap()).unwrap();
@@ -332,19 +314,7 @@ fn check_calibrated_future_pyramid() {
     assert_bits_eq(&mp_fp.f3, &o3.future_pyramid.unwrap().f3, "midpoint-2");
     assert!(fp_max_diff(&mp_fp, &o4.future_pyramid.unwrap()) > 1e-4);
 
-    let heun_fp = sample_next_frame_omni(
-        &model,
-        &ctx,
-        &act,
-        &z0,
-        Some(&mem),
-        Some(&pctx),
-        &SampleConfig::new(OdeSolver::Heun, 4),
-        true,
-    )
-    .unwrap()
-    .future_pyramid
-    .unwrap();
+    let heun_fp = run_fp(&SampleConfig::new(OdeSolver::Heun, 4));
     let (mut x, mut w, mut o) = (z0.clone(), None, None);
     for s in 0..4usize {
         let (t0, t1) = (s as f32 / 4.0, (s + 1) as f32 / 4.0);
@@ -365,20 +335,7 @@ fn check_calibrated_future_pyramid() {
     assert_bits_eq(&heun_fp.f3, &w.unwrap().f3, "heun-4");
     assert!(fp_max_diff(&heun_fp, &o.unwrap()) > 1e-4);
     assert_all_finite(
-        &sample_next_frame_omni(
-            &model,
-            &ctx,
-            &act,
-            &z0,
-            Some(&mem),
-            Some(&pctx),
-            &SampleConfig::new(OdeSolver::Euler, 4).with_cfg_scale(1.7).with_cfg_rescale(0.5),
-            true,
-        )
-        .unwrap()
-        .future_pyramid
-        .unwrap()
-        .f3,
+        &run_fp(&SampleConfig::new(OdeSolver::Euler, 4).with_cfg_scale(1.7).with_cfg_rescale(0.5)).f3,
         "cfg4",
     );
 }

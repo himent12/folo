@@ -9,32 +9,19 @@ use folo_data::world::Action;
 use folo_omni::{
     FutureBranch, FutureDecodeSource, FutureNoiseStrategy, FutureStepSample, MultiFutureConfig,
     MultiFutureForecaster, OmniObjective, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer,
-    TemporalDetectEngine, cluster_trajectories, compute_horizon_consensus, sample_initial_noise,
-    trajectory_distance,
+    cluster_trajectories, compute_horizon_consensus, sample_initial_noise, trajectory_distance,
 };
 use folo_test_support::TestDir;
 use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::WorldActionConfig;
-
-fn disc_action_cfg() -> WorldActionConfig {
-    WorldActionConfig::Discrete { num_actions: 4 }
-}
 
 fn make_det(class: u32, cx_norm: f32, cy_norm: f32, res: [u32; 2]) -> Detection {
     let (wf, hf) = (res[0] as f32, res[1] as f32);
-    det_xyxy(
-        (cx_norm - 0.06) * wf,
-        (cy_norm - 0.06) * hf,
-        (cx_norm + 0.06) * wf,
-        (cy_norm + 0.06) * hf,
-        0.95,
-        class,
-    )
+    det_center(class, 0.95, cx_norm * wf, cy_norm * hf, 0.06 * wf.min(hf))
 }
 
 #[test]
 fn multi_future_config_validation_rejects_deterministic_collapse() {
-    let model = make_tiny_model(disc_action_cfg(), 2, 8, false, 1101);
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 1101);
     let point = sample_euler(2, false).with_antithetic_mean(true);
     let paired = MultiFutureConfig::new(2).with_sample(point);
     assert!(paired.validate().is_err());
@@ -65,7 +52,7 @@ fn multi_future_config_validation_rejects_deterministic_collapse() {
 
 #[test]
 fn decoded_forecast_frames_include_feedback_while_spread_uses_raw_endpoints() {
-    let model = make_tiny_model(disc_action_cfg(), 2, 8, false, 2027);
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 2027);
     let frames = test_images(32, 32, &[1, 2]);
     let sample = sample_euler(2, false).with_context_noise_level(0.5);
     for source in [FutureDecodeSource::ResolvedFrame, FutureDecodeSource::FuturePyramid] {
@@ -110,17 +97,20 @@ fn antithetic_noise_symmetry_and_forward_plans_replay() {
         }
     }
 
-    let model = make_tiny_model(disc_action_cfg(), 2, 8, false, 2027);
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 2027);
     let frames = test_images(32, 32, &[1, 2]);
     let actions = disc_acts(&[0, 1, 2]);
-
-    for decode_source in [FutureDecodeSource::ResolvedFrame, FutureDecodeSource::FuturePyramid] {
-        let cfg = MultiFutureConfig::new(4)
+    let mk_cfg = |src, seed| {
+        MultiFutureConfig::new(4)
             .with_sample(sample_euler(2, false))
             .with_noise_strategy(FutureNoiseStrategy::Antithetic)
-            .with_decode_source(decode_source)
-            .with_seed(42);
-        let mut fc = MultiFutureForecaster::new(model.clone_weights().unwrap(), cfg).unwrap();
+            .with_decode_source(src)
+            .with_seed(seed)
+    };
+
+    for decode_source in [FutureDecodeSource::ResolvedFrame, FutureDecodeSource::FuturePyramid] {
+        let mut fc =
+            MultiFutureForecaster::new(model.clone_weights().unwrap(), mk_cfg(decode_source, 42)).unwrap();
         fc.reset_broadcast(&frames, &[Action::Discrete(0)], Some(42)).unwrap();
         let (fc1, fc2) = (fc.forecast(&actions).unwrap(), fc.forecast(&actions).unwrap());
         assert_eq!((fc1.num_futures, fc1.horizon, fc1.branches.len(), fc1.consensus.len()), (4, 3, 4, 3));
@@ -138,11 +128,7 @@ fn antithetic_noise_symmetry_and_forward_plans_replay() {
     if let Some(dev) = gpu() {
         let _lock = gpu_plan_lock();
         let m_gpu = clone_eval_on(&model, dev, DType::F32);
-        let cfg = MultiFutureConfig::new(4)
-            .with_sample(sample_euler(2, false))
-            .with_noise_strategy(FutureNoiseStrategy::Antithetic)
-            .with_decode_source(FutureDecodeSource::ResolvedFrame)
-            .with_seed(99);
+        let cfg = mk_cfg(FutureDecodeSource::ResolvedFrame, 99);
         let mut fc_planned = MultiFutureForecaster::new(m_gpu.clone_weights().unwrap(), cfg.clone()).unwrap();
         fc_planned.reset_broadcast(&frames, &[Action::Discrete(0)], Some(99)).unwrap();
         let out_a = fc_planned.forecast(&actions).unwrap();
@@ -224,17 +210,18 @@ fn synthetic_bimodal_50_50_clustering_and_consensus() {
 
 #[test]
 fn temporal_detect_anticipate_multimodal_preserves_live_state() {
-    let model = make_tiny_model(disc_action_cfg(), 2, 8, false, 3031);
-    let mut temporal =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), NmsConfig::default(), 0.5).unwrap();
-    let mut twin =
-        TemporalDetectEngine::new(model.clone_weights().unwrap(), NmsConfig::default(), 0.5).unwrap();
-    let [f0, f1, f2] = [make_test_image(32, 32, 5), make_test_image(32, 32, 9), make_test_image(32, 32, 13)];
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 3031);
+    let (mut temporal, mut twin) = (
+        td_eng(model.clone_weights().unwrap(), &NmsConfig::default(), 0.5),
+        td_eng(model.clone_weights().unwrap(), &NmsConfig::default(), 0.5),
+    );
+    let frames = test_images(32, 32, &[5, 9, 13]);
+    let [f0, f1, f2] = [&frames[0], &frames[1], &frames[2]];
 
-    temporal.reset(&f0, 77).unwrap();
-    twin.reset(&f0, 77).unwrap();
-    temporal.detect_next(&f1, Some(&Action::Discrete(1))).unwrap();
-    twin.detect_next(&f1, Some(&Action::Discrete(1))).unwrap();
+    for eng in [&mut temporal, &mut twin] {
+        eng.reset(f0, 77).unwrap();
+        eng.detect_next(f1, Some(&Action::Discrete(1))).unwrap();
+    }
 
     let (before_ctx, before_mem, before_step, before_counter) = (
         temporal.rollout_state().context.clone(),
@@ -262,8 +249,8 @@ fn temporal_detect_anticipate_multimodal_preserves_live_state() {
     );
 
     let (oa, ob) = (
-        temporal.detect_next(&f2, Some(&Action::Discrete(3))).unwrap(),
-        twin.detect_next(&f2, Some(&Action::Discrete(3))).unwrap(),
+        temporal.detect_next(f2, Some(&Action::Discrete(3))).unwrap(),
+        twin.detect_next(f2, Some(&Action::Discrete(3))).unwrap(),
     );
     assert_eq!(
         (oa.frame_index, oa.used_prior, oa.detections.len(), oa.reward.map(f32::to_bits)),
@@ -276,19 +263,19 @@ fn multimodal_objective_preset_and_self_forcing_ode_steps_smoke() {
     let mm = OmniObjectiveConfig::multimodal();
     mm.validate().unwrap();
     assert_eq!(
-        (
+        [
             mm.t_zero_prob,
             mm.logit_mean,
             mm.logit_std,
-            mm.x1_loss_weighting,
             mm.flow_straightness_weight,
             mm.shortcut_consistency_weight,
             mm.l1_loss_weight,
             mm.edge_loss_weight,
-            mm.laplacian_flow_weight
-        ),
-        (0.0, 0.0, 1.0, false, 0.0, 0.0, 0.0, 0.0, 0.0)
+            mm.laplacian_flow_weight,
+        ],
+        [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     );
+    assert!(!mm.x1_loss_weighting);
     let def = OmniObjectiveConfig::default();
     assert!(
         def.t_zero_prob == 0.20
@@ -368,7 +355,7 @@ fn multimodal_objective_preset_and_self_forcing_ode_steps_smoke() {
 
 #[test]
 fn review_regressions_seed_precedence_clustering_order_unequal_horizons_and_latent() {
-    let model = make_tiny_model(disc_action_cfg(), 2, 8, false, 5051);
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 5051);
     let frames = test_images(32, 32, &[3, 6]);
     let actions = disc_acts(&[0, 1]);
     let cfg_a = MultiFutureConfig::new(4).with_sample(sample_euler(2, false)).with_seed(101);

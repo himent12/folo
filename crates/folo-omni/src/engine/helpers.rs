@@ -10,10 +10,27 @@ use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{WorldActionConfig, image_to_neg_one_tensor, images_to_context_tensor};
 
-use crate::error::{OmniError, Result, bail_omni, ensure_omni};
+use crate::error::{OmniError, Result, bail_omni, check_mul_usize, ensure_omni};
 use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, OmniPerceptionContext};
 
 use super::{OmniModel, cast_dtype_device, check_tensor_spec};
+
+const fn build_u8_lut(scale: f32, bias: f32, last: f32) -> [f32; 256] {
+    let mut t = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = i as f32 * scale + bias;
+        i += 1;
+    }
+    t[255] = last;
+    t
+}
+
+/// Exact `u8 -> [-1.0, 1.0]` lookup table matching `folo_world::image_to_neg_one_tensor`.
+pub(crate) const U8_TO_NEG_ONE_LUT: [f32; 256] = build_u8_lut(2.0 / 255.0, -1.0, 1.0);
+
+/// Exact `u8 -> [0.0, 1.0]` lookup table for [`folo_world::WorldVae::encode`] and RL frames.
+pub(crate) const U8_TO_ZERO_ONE_LUT: [f32; 256] = build_u8_lut(1.0 / 255.0, 0.0, 1.0);
 
 /// Convert a flat planar `[-1.0, 1.0]` `F32` slice of `[B, 3, H, W]` frames into RGB [`Image`]s.
 pub(crate) fn neg_one_f32_slice_to_images(vals: &[f32], h: usize, w: usize) -> Vec<Image> {
@@ -58,12 +75,8 @@ pub(crate) fn validate_rgb24_dims_len(
 ) -> Result<usize> {
     let (w, h) = (width as usize, height as usize);
     ensure_omni!(w > 0 && h > 0, "{caller}: image dimensions {w}x{h} must be non-zero");
-    let pixels = w
-        .checked_mul(h)
-        .ok_or_else(|| OmniError::Invalid(format!("{caller}: image pixel count {w}x{h} overflows usize")))?;
-    let expected = pixels
-        .checked_mul(3)
-        .ok_or_else(|| OmniError::Invalid(format!("{caller}: image byte size {w}x{h}x3 overflows usize")))?;
+    let pixels = check_mul_usize(caller, "image pixel count", w, h)?;
+    let expected = check_mul_usize(caller, "image byte size", pixels, 3)?;
     ensure_omni!(
         byte_len == expected,
         "{caller}: image buffer has {byte_len} bytes, expected {expected} ({w}x{h}x3)"
@@ -149,14 +162,21 @@ pub(crate) fn next_engine_id() -> u64 {
     NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-struct Fnv1a64(u64);
+pub(crate) struct Fnv1a64(u64);
 
 impl Fnv1a64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
 
-    fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(Self::OFFSET)
+    }
+
+    #[inline]
+    pub(crate) fn bytes(bytes: &[u8]) -> u64 {
+        let mut h = Self::new();
+        h.write(bytes);
+        h.finish()
     }
 }
 
@@ -369,10 +389,7 @@ pub(crate) fn encode_prev_n3_from_context<M: OmniModel + ?Sized>(
     with_autocast(false, || -> Result<Option<Tensor>> {
         let c_prev = context.narrow(1, c_z * (l - 2), c_z)?;
         let frame_in = frame_for_perception(model, &c_prev)?;
-        let mut n3 = omni.encode_frame_n3(&frame_in)?;
-        if n3.dtype() != dtype {
-            n3 = n3.to_dtype(dtype)?;
-        }
+        let n3 = crate::model::ops::match_dtype(&omni.encode_frame_n3(&frame_in)?, dtype)?;
         Ok(Some(ensure_tight_dense(&n3)?))
     })
 }
@@ -409,15 +426,8 @@ pub(crate) fn resolve_restored_prev_n3<M: OmniModel + ?Sized>(
 
 /// Validate that `dims` element count and byte size for `dtype` do not exceed `isize::MAX`.
 pub(crate) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> Result<usize> {
-    let mut numel = 1usize;
-    for &d in dims {
-        numel = numel
-            .checked_mul(d)
-            .ok_or_else(|| OmniError::Invalid(format!("{label}: shape {dims:?} overflows element count")))?;
-    }
-    let bytes = numel.checked_mul(dtype.size_in_bytes()).ok_or_else(|| {
-        OmniError::Invalid(format!("{label}: shape {dims:?} ({dtype}) overflows byte size"))
-    })?;
+    let numel = dims.iter().try_fold(1usize, |acc, &d| check_mul_usize(label, "element count", acc, d))?;
+    let bytes = check_mul_usize(label, "byte size", numel, dtype.size_in_bytes())?;
     ensure_omni!(
         bytes <= isize::MAX as usize,
         "{label}: shape {dims:?} ({dtype}, {bytes} bytes) exceeds allocation limit {}",
@@ -441,15 +451,10 @@ pub(crate) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
 
 #[inline]
 fn softmax2_probs_f64(diff_a_minus_b: f64) -> (f64, f64) {
-    if diff_a_minus_b >= 0.0 {
-        let e = (-diff_a_minus_b).exp();
-        let d = 1.0 + e;
-        ((1.0 / d).clamp(0.0, 1.0), (e / d).clamp(0.0, 1.0))
-    } else {
-        let e = diff_a_minus_b.exp();
-        let d = 1.0 + e;
-        ((e / d).clamp(0.0, 1.0), (1.0 / d).clamp(0.0, 1.0))
-    }
+    let e = (-diff_a_minus_b.abs()).exp();
+    let d = 1.0 + e;
+    let (hi, lo) = ((1.0 / d).clamp(0.0, 1.0), (e / d).clamp(0.0, 1.0));
+    if diff_a_minus_b >= 0.0 { (hi, lo) } else { (lo, hi) }
 }
 
 /// Numerically stable 2-class softmax termination probability `P(terminated)` in `[0.0, 1.0]`
@@ -522,13 +527,10 @@ pub(crate) fn validate_omni_model_codec<M: OmniModel + ?Sized>(
 pub(crate) fn future_pyramid_pixel_hw(future: &FuturePyramid, omni: &FoloOmniModel) -> Result<[usize; 2]> {
     let (_, _, h3, w3) = expect_dims!(future.f3, dims4, "FuturePyramid: expected 4-D NCHW tensor for f3")?;
     let stride3 = omni.config().p3_to_p5_strides()[0] as usize;
-    let px_h = h3.checked_mul(stride3).ok_or_else(|| {
-        OmniError::Invalid(format!("FuturePyramid: pixel height {h3} * {stride3} overflows usize"))
-    })?;
-    let px_w = w3.checked_mul(stride3).ok_or_else(|| {
-        OmniError::Invalid(format!("FuturePyramid: pixel width {w3} * {stride3} overflows usize"))
-    })?;
-    Ok([px_h, px_w])
+    Ok([
+        check_mul_usize("FuturePyramid", "pixel height", h3, stride3)?,
+        check_mul_usize("FuturePyramid", "pixel width", w3, stride3)?,
+    ])
 }
 
 /// Recurrent spatial memory dtype for `model` running under `engine_dtype`:
@@ -743,13 +745,13 @@ pub(crate) fn validate_action_history(
     dtype: DType,
     caller: &str,
 ) -> Result<()> {
-    let expected_dt = match action_cfg {
-        WorldActionConfig::Discrete { .. } => DType::U32,
-        WorldActionConfig::Continuous { .. } => dtype,
-    };
-    let valid_shape = match action_cfg {
-        WorldActionConfig::Discrete { .. } => action_history.dims() == [batch_size, context_len],
-        WorldActionConfig::Continuous { dim } => action_history.dims() == [batch_size, context_len, dim + 1],
+    let (expected_dt, valid_shape) = match action_cfg {
+        WorldActionConfig::Discrete { .. } => {
+            (DType::U32, action_history.dims() == [batch_size, context_len])
+        }
+        WorldActionConfig::Continuous { dim } => {
+            (dtype, action_history.dims() == [batch_size, context_len, dim + 1])
+        }
     };
     ensure_omni!(
         valid_shape && action_history.device() == device && action_history.dtype() == expected_dt,

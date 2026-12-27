@@ -410,24 +410,9 @@ fn refine_up(layer: &ConvGnSilu, x: &Tensor) -> Result<Tensor> {
     layer.forward(&x.upsample_nearest2d(2)?)
 }
 
-impl Module for FuturePyramidAdapter {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm", &self.norm);
-        f("film", &self.film);
-        for (name, m) in [
-            ("proj3", &self.proj3),
-            ("down4", &self.down4),
-            ("down5", &self.down5),
-            ("proj5", &self.proj5),
-            ("up4", &self.up4),
-            ("up3", &self.up3),
-        ] {
-            if let Some(m) = m {
-                f(name, m);
-            }
-        }
-    }
-}
+folo_nn::impl_module_children!(FuturePyramidAdapter =>
+    norm, film, (opt proj3), (opt down4), (opt down5), (opt proj5), (opt up4), (opt up3),
+);
 
 /// Device-resident output of one looped bidirectional Perception ↔ Dynamics equilibrium pass
 /// ([`super::FoloOmniModel::refine_bridge_equilibrium`]).
@@ -653,12 +638,8 @@ impl super::FoloOmniModel {
             "FoloOmniModel::forward_vision_equilibrium: pixel_perception=true requires full-res RGB perception; call extract_perception_context_with_n2 and refine_bridge_equilibrium_with_n2 directly"
         );
         let (initial_ctx, initial_n2) = self.extract_perception_context_with_n2(context)?;
-        let (b, _, h, w) = context.dims4()?;
-        let c_z = self.config().latent_channels;
-        let dev = context.device();
-        let dt = context.dtype();
-        let z0 = Tensor::zeros_with([b, c_z, h, w], dt, dev)?;
-        let t0 = Tensor::zeros_with([b], dt, dev)?;
+        let (_, _, h, w) = context.dims4()?;
+        let (z0, t0) = zero_causal_inputs(context, self.config().latent_channels)?;
         let eq = self.refine_bridge_equilibrium_with_n2(
             &initial_ctx,
             initial_n2.as_ref(),
@@ -676,6 +657,12 @@ impl super::FoloOmniModel {
     }
 }
 
+fn zero_causal_inputs(context: &Tensor, c_z: usize) -> Result<(Tensor, Tensor)> {
+    let (b, _, h, w) = context.dims4()?;
+    let (dev, dt) = (context.device(), context.dtype());
+    Ok((Tensor::zeros_with([b, c_z, h, w], dt, dev)?, Tensor::zeros_with([b], dt, dev)?))
+}
+
 /// Refine `initial_ctx` through `model.config().bridge_loops - 1` strictly causal (`z0 = 0, t = 0`)
 /// equilibrium iterations when `bridge_loops > 1`, returning `Ok(None)` with zero extra ops when
 /// `bridge_loops <= 1`.
@@ -691,12 +678,7 @@ pub(crate) fn refine_ctx_for_dynamics(
     if extra_loops == 0 {
         return Ok(None);
     }
-    let (b, _, h, w) = context.dims4()?;
-    let c_z = model.config().latent_channels;
-    let dev = context.device();
-    let dt = context.dtype();
-    let z0 = Tensor::zeros_with([b, c_z, h, w], dt, dev)?;
-    let t0 = Tensor::zeros_with([b], dt, dev)?;
+    let (z0, t0) = zero_causal_inputs(context, model.config().latent_channels)?;
     let out = model.refine_bridge_equilibrium_with_loops(
         initial_ctx,
         &z0,
@@ -736,8 +718,7 @@ mod tests {
 
     #[track_caller]
     fn sq_loss_backward(sp: &Tensor, cd: &Tensor, scale: f32) -> folo_core::Grads {
-        let term = |t: &Tensor| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap();
-        let l = term(sp).add(&term(cd)).unwrap();
+        let l = crate::test_util::sq_mean_sum(&[sp, cd]);
         (if scale != 1.0 { l.mul_scalar(scale).unwrap() } else { l }).backward().unwrap()
     }
 

@@ -12,8 +12,8 @@
 //!   between a branch that saw the visible cue and a counterfactual branch where the target object
 //!   was occluded from frame 0.
 
+use folo_core::no_grad;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace, EpisodeTransitions, FrameBox, WorldDataset};
 use folo_nn::Module;
@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use super::super::validate_dataset_classes;
 use super::fit_frame;
 use crate::engine::TemporalDetectEngine;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::engine::to_cpu_f32_vec;
+use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::objective::frame_box_to_occlusion_rect;
 use crate::train::config::validate_dataset_action_compat;
@@ -58,17 +59,9 @@ impl OcclusionPersistenceConfig {
         for (i, &h) in self.horizons.iter().enumerate() {
             ensure_omni!(h >= 1, "{C}: horizons[{i}] must be >= 1, got {h}");
         }
-        ensure_omni!(self.episodes >= 1, "{C}: episodes must be >= 1, got 0");
-        ensure_omni!(
-            self.nms.conf.is_finite() && (0.0..=1.0).contains(&self.nms.conf),
-            "{C}: nms.conf must be finite and in [0.0, 1.0], got {}",
-            self.nms.conf
-        );
-        ensure_omni!(
-            self.nms.iou.is_finite() && (0.0..=1.0).contains(&self.nms.iou),
-            "{C}: nms.iou must be finite and in [0.0, 1.0], got {}",
-            self.nms.iou
-        );
+        check_ge1(C, "episodes", self.episodes)?;
+        check_prob_f32(C, "nms.conf", self.nms.conf)?;
+        check_prob_f32(C, "nms.iou", self.nms.iou)?;
         Ok(())
     }
 }
@@ -162,25 +155,12 @@ fn matched_target(dets: &[Detection], gt_class: u32, gt_xyxy: &Xyxy) -> bool {
     dets.iter().any(|d| d.class == gt_class && iou(&d.bbox, gt_xyxy, IouKind::Iou) >= 0.5)
 }
 
-fn tensor_to_cpu_f32(t: &Tensor) -> Result<Vec<f32>> {
-    let f32_t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? };
-    let cpu = if f32_t.device().is_cpu() { f32_t } else { f32_t.to_device(Device::Cpu)? };
-    Ok(cpu.to_vec::<f32>()?)
-}
-
 fn l2_norm_f64(vals: &[f32]) -> f64 {
-    vals.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt()
+    vals.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt()
 }
 
 fn diff_l2_norm_f64(a: &[f32], b: &[f32]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| {
-            let d = (x as f64) - (y as f64);
-            d * d
-        })
-        .sum::<f64>()
-        .sqrt()
+    a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum::<f64>().sqrt()
 }
 
 fn box_fully_inside(b: &Xyxy, rect: [usize; 4]) -> bool {
@@ -397,16 +377,30 @@ pub fn evaluate_occlusion_persistence(
         let tail_gt_xyxy = last_covered.map_or(cue_xyxy, |s| s.gt_xyxy);
         let tail_gt_cls = last_covered.map_or(target_cls, |s| s.gt_class);
 
+        let stream_seed = folo_data::mix_seed(&[cfg.seed, ep as u64, 0x57A1_E001]);
+        let stream_prefix = |eng: &mut TemporalDetectEngine<FoloOmniModel>, mask_cue: bool| -> Result<()> {
+            let f0 = if mask_cue && cue_fi == 0 {
+                mask_image_rect(&real_frames[0], static_rect)
+            } else {
+                real_frames[0].clone()
+            };
+            eng.reset(&f0, stream_seed)?;
+            for (fi, frame) in real_frames.iter().enumerate().take(cue_fi + 1).skip(1) {
+                let act = extract_action(action_space, &trans, fi - 1);
+                if mask_cue && fi == cue_fi {
+                    eng.detect_next(&mask_image_rect(frame, static_rect), act.as_ref())?;
+                } else {
+                    eng.detect_next(frame, act.as_ref())?;
+                }
+            }
+            Ok(())
+        };
+
         // --- Branch A (`with_obj`): clean visible cue prefix -> occluded gap -> reappearance probes ---
         engine.set_use_predictive_fusion(true);
         engine.set_emit_anticipated(true);
         engine.set_emit_reward_done(false);
-        let stream_seed = folo_data::mix_seed(&[cfg.seed, ep as u64, 0x57A1_E001]);
-        engine.reset(&real_frames[0], stream_seed)?;
-        for (fi, frame) in real_frames.iter().enumerate().take(cue_fi + 1).skip(1) {
-            let act = extract_action(action_space, &trans, fi - 1);
-            engine.detect_next(frame, act.as_ref())?;
-        }
+        stream_prefix(&mut engine, false)?;
 
         let mut h_0_norm = 0.0f64;
         let mut h_with_by_horizon: Vec<Option<Vec<f32>>> = vec![None; unique_horizons.len()];
@@ -433,7 +427,7 @@ pub fn evaluate_occlusion_persistence(
                 && has_memory
                 && let Some(m) = engine.latest_memory()
             {
-                h_0_norm = l2_norm_f64(&tensor_to_cpu_f32(m)?);
+                h_0_norm = l2_norm_f64(&to_cpu_f32_vec(m)?);
             }
 
             if h_cursor < unique_horizons.len() && unique_horizons[h_cursor] == step {
@@ -448,25 +442,23 @@ pub fn evaluate_occlusion_persistence(
                 //    (since `detect_next` advances `SpatialMemoryCell` on the preceding context), and
                 // 2) reappearance recall evaluates unmasking without mutating the occluded stream.
                 let snap = engine.snapshot_state();
-                if step <= real_gap_len {
-                    if let Some(rp) = re_probe_opt {
-                        let re_out = engine.detect_next(&rp.img, rp.action.as_ref())?;
-                        reappear_denom[h_cursor] += 1;
-                        if matched_target(&re_out.detections, rp.gt_class, &rp.gt_xyxy) {
-                            sum_reappear[h_cursor] += 1.0;
-                        }
-                    } else if has_memory {
-                        let _ = engine.detect_next(occ_ref, probe_act)?;
-                    }
-                } else {
-                    let re_out = engine.detect_next(&tail_clean_img, None)?;
+                let tail_probe = ReappearProbe {
+                    img: tail_clean_img.clone(),
+                    action: None,
+                    gt_xyxy: tail_gt_xyxy,
+                    gt_class: tail_gt_cls,
+                };
+                if let Some(rp) = if step <= real_gap_len { re_probe_opt } else { Some(&tail_probe) } {
+                    let re_out = engine.detect_next(&rp.img, rp.action.as_ref())?;
                     reappear_denom[h_cursor] += 1;
-                    if matched_target(&re_out.detections, tail_gt_cls, &tail_gt_xyxy) {
+                    if matched_target(&re_out.detections, rp.gt_class, &rp.gt_xyxy) {
                         sum_reappear[h_cursor] += 1.0;
                     }
+                } else if has_memory {
+                    let _ = engine.detect_next(occ_ref, probe_act)?;
                 }
                 if has_memory && let Some(m) = engine.latest_memory() {
-                    h_with_by_horizon[h_cursor] = Some(tensor_to_cpu_f32(m)?);
+                    h_with_by_horizon[h_cursor] = Some(to_cpu_f32_vec(m)?);
                 }
                 engine.restore_snapshot(snap)?;
                 h_cursor += 1;
@@ -479,40 +471,23 @@ pub fn evaluate_occlusion_persistence(
             engine.set_use_predictive_fusion(false);
             engine.set_emit_anticipated(false);
             engine.set_emit_reward_done(false);
-            let frame0 = if cue_fi == 0 {
-                mask_image_rect(&real_frames[0], static_rect)
-            } else {
-                real_frames[0].clone()
-            };
-            engine.reset(&frame0, stream_seed)?;
-            for (fi, frame) in real_frames.iter().enumerate().take(cue_fi + 1).skip(1) {
-                let act = extract_action(action_space, &trans, fi - 1);
-                if fi == cue_fi {
-                    let masked_cue = mask_image_rect(frame, static_rect);
-                    engine.detect_next(&masked_cue, act.as_ref())?;
-                } else {
-                    engine.detect_next(frame, act.as_ref())?;
-                }
-            }
+            stream_prefix(&mut engine, true)?;
             let mut b_cursor = 0usize;
             for step in 1..=max_gap {
-                let (occ_ref, act_ref, probe_act) = if let Some(rs) = real_gap_steps.get(step - 1) {
-                    (
-                        &rs.occ_img,
-                        rs.action.as_ref(),
-                        rs.reappear.as_ref().map_or(rs.next_action.as_ref(), |r| r.action.as_ref()),
-                    )
-                } else {
-                    (&tail_occ_img, None, None)
-                };
+                let (occ_ref, act_ref, probe_act) =
+                    real_gap_steps.get(step - 1).map_or((&tail_occ_img, None, None), |rs| {
+                        (
+                            &rs.occ_img,
+                            rs.action.as_ref(),
+                            rs.reappear.as_ref().map_or(rs.next_action.as_ref(), |r| r.action.as_ref()),
+                        )
+                    });
                 let _ = engine.detect_next(occ_ref, act_ref)?;
                 if b_cursor < unique_horizons.len() && unique_horizons[b_cursor] == step {
                     let snap = engine.snapshot_state();
                     let _ = engine.detect_next(occ_ref, probe_act)?;
                     if let (Some(hw), Some(m_wo)) = (&h_with_by_horizon[b_cursor], engine.latest_memory()) {
-                        let h_wo = tensor_to_cpu_f32(m_wo)?;
-                        let snr = diff_l2_norm_f64(hw, &h_wo) / (h_0_norm + 1e-8);
-                        sum_snr[b_cursor] += snr;
+                        sum_snr[b_cursor] += diff_l2_norm_f64(hw, &to_cpu_f32_vec(m_wo)?) / (h_0_norm + 1e-8);
                     }
                     engine.restore_snapshot(snap)?;
                     b_cursor += 1;

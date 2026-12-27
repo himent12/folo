@@ -22,7 +22,7 @@ use folo_api::OmniUncertaintySummary;
 use folo_vision::nms::Detection;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, ensure_omni};
+use crate::error::{Result, builder_setters, ensure_omni};
 
 pub use calibration::{
     binary_nll_at_temperature, calibrate_detections, dfl_box_uncertainty, dfl_box_uncertainty_at,
@@ -95,22 +95,9 @@ impl PredictiveUncertainty {
         let h_offset = horizon.saturating_sub(1) as f32;
         let reliability =
             if lambda > 0.0 && lambda.is_finite() { (-lambda * h_offset).exp().clamp(0.0, 1.0) } else { 1.0 };
-        let done_entropy = done_prob.map(calibration::binary_entropy_f32);
-        Self {
-            surprise_l1: 0.0,
-            surprise_rel: 0.0,
-            level_surprise: [0.0; 3],
-            obs_energy_ratio: 1.0,
-            gate_mean: [0.0; 3],
-            flow_dispersion: None,
-            future_feat_dispersion: None,
-            reward_std: None,
-            done_entropy,
-            done_bald_mi: None,
-            reliability,
-            abstained_prior: false,
-            ood_flagged: false,
-        }
+        let mut unc = surprise::base_uncertainty(1.0, [0.0; 3], reliability, false, false);
+        unc.done_entropy = done_prob.map(calibration::binary_entropy_f32);
+        unc
     }
 }
 
@@ -172,34 +159,17 @@ impl FusionReliabilityPolicy {
         Self { enabled: true, ..Self::default() }
     }
 
-    /// Toggle `enabled`.
-    pub fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
-    /// Set `max_surprise_rel` (must be finite and `> 0.0`).
-    pub fn with_max_surprise_rel(mut self, max_surprise_rel: f32) -> Self {
-        self.max_surprise_rel = max_surprise_rel;
-        self
-    }
-
-    /// Set `min_obs_energy_ratio` (must be finite and `>= 0.0`).
-    pub fn with_min_obs_energy_ratio(mut self, min_obs_energy_ratio: f32) -> Self {
-        self.min_obs_energy_ratio = min_obs_energy_ratio;
-        self
-    }
-
-    /// Toggle `soft_attenuate`.
-    pub fn with_soft_attenuate(mut self, soft_attenuate: bool) -> Self {
-        self.soft_attenuate = soft_attenuate;
-        self
-    }
-
-    /// Set `max_prior_age` (maximum frames before a cached reflex prior auto-abstains).
-    pub fn with_max_prior_age(mut self, max_prior_age: u64) -> Self {
-        self.max_prior_age = max_prior_age;
-        self
+    builder_setters! {
+        /// Toggle `enabled`.
+        with_enabled(enabled: bool);
+        /// Set `max_surprise_rel` (must be finite and `> 0.0`).
+        with_max_surprise_rel(max_surprise_rel: f32);
+        /// Set `min_obs_energy_ratio` (must be finite and `>= 0.0`).
+        with_min_obs_energy_ratio(min_obs_energy_ratio: f32);
+        /// Toggle `soft_attenuate`.
+        with_soft_attenuate(soft_attenuate: bool);
+        /// Set `max_prior_age` (maximum frames before a cached reflex prior auto-abstains).
+        with_max_prior_age(max_prior_age: u64);
     }
 
     /// Validate all threshold invariants.
@@ -332,13 +302,7 @@ impl OmniCalibration {
             "OmniCalibration: done logits must be finite, got ({running}, {done})"
         );
         let diff = (f64::from(done) - f64::from(running)) / f64::from(self.done_temperature);
-        let p = if diff >= 0.0 {
-            1.0 / (1.0 + (-diff).exp())
-        } else {
-            let e = diff.exp();
-            e / (1.0 + e)
-        };
-        Ok(p.clamp(0.0, 1.0) as f32)
+        Ok(calibration::sigmoid_f64(diff).clamp(0.0, 1.0) as f32)
     }
 
     /// Apply `done_temperature` scaling to a raw termination probability in `[0.0, 1.0]`.

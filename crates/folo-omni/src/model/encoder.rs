@@ -357,10 +357,7 @@ mod tests {
         };
         let (yg, yr) =
             (sppf.forward(&x.detach().requires_grad_()).unwrap(), ref_fwd(&x.detach().requires_grad_()));
-        assert_eq!(
-            yg.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            yr.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
+        assert_eq!(crate::test_util::tensor_bits(&yg), crate::test_util::tensor_bits(&yr));
         let (gg, gr) = (
             yg.mul(&w).unwrap().mean_all().unwrap().backward().unwrap(),
             yr.mul(&w).unwrap().mean_all().unwrap().backward().unwrap(),

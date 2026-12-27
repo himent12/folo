@@ -1,12 +1,13 @@
 //! Pure-Rust (`wasm32`-clean) post-hoc confidence calibration, horizon reliability decay fitting,
 //! finite-sample split-conformal quantiles, and 4-side DFL localization uncertainty.
 
-use folo_core::{DType, Device};
 use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::Detection;
 
 use crate::engine::helpers::check_wasm_gpu_readback;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::engine::to_cpu_f32_vec;
+use crate::engine::tta::cmp_detection_desc;
+use crate::error::{Result, bail_omni, check_ge1, check_nonneg_f32, check_pos_f32, ensure_omni};
 
 use super::{CalibratedDetection, OmniCalibration};
 
@@ -35,19 +36,52 @@ pub(crate) fn binary_entropy_f32(p: f32) -> f32 {
     binary_entropy_f64(f64::from(p)) as f32
 }
 
+#[inline]
+pub(crate) fn sigmoid_f64(u: f64) -> f64 {
+    if u >= 0.0 {
+        1.0 / (1.0 + (-u).exp())
+    } else {
+        let e = u.exp();
+        e / (1.0 + e)
+    }
+}
+
+/// Coarse 64-point bracket + 56-step golden-section 1-D minimization on `[lo, hi]`.
+fn minimize_1d_grid_golden(lo: f64, hi: f64, f: impl Fn(f64) -> f64) -> f64 {
+    const GRID: usize = 64;
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    let step = (hi - lo) / GRID as f64;
+    let (mut best_i, mut best_val) = (0usize, f64::INFINITY);
+    for i in 0..=GRID {
+        let v = f(lo + step * i as f64);
+        if v < best_val {
+            (best_i, best_val) = (i, v);
+        }
+    }
+    let mut a = (lo + best_i.saturating_sub(1) as f64 * step).max(lo);
+    let mut b = (lo + (best_i + 1).min(GRID) as f64 * step).min(hi);
+    let (mut c, mut d) = (b - (b - a) * INV_PHI, a + (b - a) * INV_PHI);
+    let (mut fc, mut fd) = (f(c), f(d));
+    for _ in 0..56 {
+        if fc < fd {
+            (b, d, fd) = (d, c, fc);
+            c = b - (b - a) * INV_PHI;
+            fc = f(c);
+        } else {
+            (a, c, fc) = (c, d, fd);
+            d = a + (b - a) * INV_PHI;
+            fd = f(d);
+        }
+    }
+    0.5 * (a + b)
+}
+
 /// Apply scalar temperature scaling `sigmoid(logit(p) / temperature)` to a probability `p`.
 #[inline]
 pub(crate) fn scale_prob_temperature(prob: f32, temperature: f32) -> f32 {
     let p = f64::from(prob).clamp(PROB_CLAMP_EPS, 1.0 - PROB_CLAMP_EPS);
-    let logit = (p / (1.0 - p)).ln();
-    let scaled = logit / f64::from(temperature);
-    let out = if scaled >= 0.0 {
-        1.0 / (1.0 + (-scaled).exp())
-    } else {
-        let e = scaled.exp();
-        e / (1.0 + e)
-    };
-    (out as f32).clamp(0.0, 1.0)
+    let scaled = (p / (1.0 - p)).ln() / f64::from(temperature);
+    (sigmoid_f64(scaled) as f32).clamp(0.0, 1.0)
 }
 
 /// Mean binary negative log-likelihood (cross-entropy) of `logits / temperature` against binary `labels`.
@@ -58,10 +92,7 @@ pub fn binary_nll_at_temperature(logits: &[f32], labels: &[bool], temperature: f
         logits.len(),
         labels.len()
     );
-    ensure_omni!(
-        temperature.is_finite() && temperature > 0.0,
-        "binary_nll_at_temperature: temperature must be finite and > 0.0, got {temperature}"
-    );
+    check_pos_f32("binary_nll_at_temperature", "temperature", temperature)?;
     let inv_t = 1.0 / f64::from(temperature);
     let mut sum = 0.0f64;
     for (&z, &y) in logits.iter().zip(labels) {
@@ -81,12 +112,7 @@ fn binary_nll_and_derivs_beta(logits: &[f32], labels: &[bool], beta: f64) -> (f6
         let u = zf * beta;
         let y_f = if y { 1.0 } else { 0.0 };
         loss += u.max(0.0) - u * y_f + (-u.abs()).exp().ln_1p();
-        let p = if u >= 0.0 {
-            1.0 / (1.0 + (-u).exp())
-        } else {
-            let e = u.exp();
-            e / (1.0 + e)
-        };
+        let p = sigmoid_f64(u);
         grad += (p - y_f) * zf;
         hess += p * (1.0 - p) * zf * zf;
     }
@@ -109,49 +135,8 @@ pub fn fit_temperature_binary(logits: &[f32], labels: &[bool]) -> Result<f32> {
         return Ok(1.0);
     }
 
-    let eval_log_t = |log_t: f64| -> f64 {
-        let beta = (-log_t).exp();
-        binary_nll_and_derivs_beta(logits, labels, beta).0
-    };
-
-    // Coarse grid over log(T) in [-4, 4] to bracket the convex optimum robustly.
-    const GRID: usize = 64;
-    let mut best_i = 0usize;
-    let mut best_val = f64::INFINITY;
-    for i in 0..=GRID {
-        let lt = LOG_TEMP_MIN + (LOG_TEMP_MAX - LOG_TEMP_MIN) * (i as f64 / GRID as f64);
-        let v = eval_log_t(lt);
-        if v < best_val {
-            best_val = v;
-            best_i = i;
-        }
-    }
-    let step = (LOG_TEMP_MAX - LOG_TEMP_MIN) / GRID as f64;
-    let mut a = (LOG_TEMP_MIN + best_i.saturating_sub(1) as f64 * step).max(LOG_TEMP_MIN);
-    let mut b = (LOG_TEMP_MIN + (best_i + 1).min(GRID) as f64 * step).min(LOG_TEMP_MAX);
-
-    // Golden-section search on [a, b].
-    const INV_PHI: f64 = 0.618_033_988_749_894_9;
-    let mut c = b - (b - a) * INV_PHI;
-    let mut d = a + (b - a) * INV_PHI;
-    let mut fc = eval_log_t(c);
-    let mut fd = eval_log_t(d);
-    for _ in 0..56 {
-        if fc < fd {
-            b = d;
-            d = c;
-            fd = fc;
-            c = b - (b - a) * INV_PHI;
-            fc = eval_log_t(c);
-        } else {
-            a = c;
-            c = d;
-            fc = fd;
-            d = a + (b - a) * INV_PHI;
-            fd = eval_log_t(d);
-        }
-    }
-    let mut best_log_t = 0.5 * (a + b);
+    let eval_log_t = |log_t: f64| binary_nll_and_derivs_beta(logits, labels, (-log_t).exp()).0;
+    let mut best_log_t = minimize_1d_grid_golden(LOG_TEMP_MIN, LOG_TEMP_MAX, eval_log_t);
     let mut best_loss = eval_log_t(best_log_t);
 
     // Safeguarded Newton polish in beta = 1 / T.
@@ -190,11 +175,8 @@ pub fn fit_horizon_decay(horizons: &[usize], accuracies: &[f32]) -> Result<f32> 
     let mut max_h = 0usize;
     let mut max_acc = 0.0f64;
     for (&h, &acc) in horizons.iter().zip(accuracies) {
-        ensure_omni!(h >= 1, "fit_horizon_decay: horizons must be 1-based (>= 1), got {h}");
-        ensure_omni!(
-            acc.is_finite() && acc >= 0.0,
-            "fit_horizon_decay: accuracies must be finite and >= 0.0, got {acc}"
-        );
+        check_ge1("fit_horizon_decay", "horizons", h)?;
+        check_nonneg_f32("fit_horizon_decay", "accuracies", acc)?;
         min_h = min_h.min(h);
         max_h = max_h.max(h);
         max_acc = max_acc.max(f64::from(acc));
@@ -215,54 +197,16 @@ pub fn fit_horizon_decay(horizons: &[usize], accuracies: &[f32]) -> Result<f32> 
     let acc_base = (base_sum / base_cnt.max(1) as f64).max(1e-6);
 
     let eval_lambda = |lam: f64| -> f64 {
-        let mut sq = 0.0f64;
-        for (&h, &acc) in horizons.iter().zip(accuracies) {
-            let dt = (h - min_h) as f64;
-            let pred = (-lam * dt).exp();
-            let target = (f64::from(acc) / acc_base).clamp(0.0, 1.0);
-            let diff = pred - target;
-            sq += diff * diff;
-        }
-        sq
+        horizons
+            .iter()
+            .zip(accuracies)
+            .map(|(&h, &acc)| {
+                let diff = (-lam * (h - min_h) as f64).exp() - (f64::from(acc) / acc_base).clamp(0.0, 1.0);
+                diff * diff
+            })
+            .sum()
     };
-
-    const LAM_MAX: f64 = 10.0;
-    const GRID: usize = 64;
-    let mut best_i = 0usize;
-    let mut best_val = f64::INFINITY;
-    for i in 0..=GRID {
-        let lam = LAM_MAX * (i as f64 / GRID as f64);
-        let v = eval_lambda(lam);
-        if v < best_val {
-            best_val = v;
-            best_i = i;
-        }
-    }
-    let step = LAM_MAX / GRID as f64;
-    let mut a = (best_i.saturating_sub(1) as f64 * step).max(0.0);
-    let mut b = ((best_i + 1).min(GRID) as f64 * step).min(LAM_MAX);
-
-    const INV_PHI: f64 = 0.618_033_988_749_894_9;
-    let mut c = b - (b - a) * INV_PHI;
-    let mut d = a + (b - a) * INV_PHI;
-    let mut fc = eval_lambda(c);
-    let mut fd = eval_lambda(d);
-    for _ in 0..56 {
-        if fc < fd {
-            b = d;
-            d = c;
-            fd = fc;
-            c = b - (b - a) * INV_PHI;
-            fc = eval_lambda(c);
-        } else {
-            a = c;
-            c = d;
-            fc = fd;
-            d = a + (b - a) * INV_PHI;
-            fd = eval_lambda(d);
-        }
-    }
-    Ok((0.5 * (a + b)).max(0.0) as f32)
+    Ok(minimize_1d_grid_golden(0.0, 10.0, eval_lambda).max(0.0) as f32)
 }
 
 /// Compute the exact finite-sample split-conformal quantile at miscoverage level `alpha in (0, 1)`:
@@ -296,11 +240,11 @@ pub fn fit_conformal_threshold(nonconformity_scores: &[f32], alpha: f32) -> Resu
         if sorted.first().is_some_and(|&s| s >= 0.0) && sorted.last().is_some_and(|&s| s <= 1.0) {
             return Ok(1.0);
         }
-        return Err(OmniError::Invalid(format!(
+        bail_omni!(
             "fit_conformal_threshold: n={n} calibration samples cannot guarantee finite-sample coverage 1 - alpha = {} (requires alpha >= 1/(n+1) = {:.6} or [0, 1]-bounded scores)",
             1.0 - f64::from(alpha),
             1.0 / (n as f64 + 1.0)
-        )));
+        );
     }
     let idx = rank_1based.saturating_sub(1);
     Ok(sorted[idx])
@@ -320,10 +264,7 @@ pub fn dfl_box_uncertainty_from_logits(
         4 * reg_max,
         side_logits.len()
     );
-    ensure_omni!(
-        stride.is_finite() && stride > 0.0,
-        "dfl_box_uncertainty: stride must be finite and > 0.0, got {stride}"
-    );
+    check_pos_f32("dfl_box_uncertainty", "stride", stride)?;
 
     let mut entropy_sum = 0.0f64;
     let mut std_px = [0.0f32; 4];
@@ -365,21 +306,24 @@ pub fn dfl_box_uncertainty_from_logits(
     Ok(((entropy_sum * 0.25) as f32, std_px))
 }
 
+fn validate_head_dfl(head: &HeadOutputV2, batch_idx: usize, caller: &str) -> Result<(usize, usize)> {
+    let (b, a, rm) = (head.batch(), head.num_anchors(), head.reg_max);
+    ensure_omni!(batch_idx < b, "{caller}: batch_idx {batch_idx} out of range (batch={b})");
+    ensure_omni!(
+        head.box_raw.dims() == [b, 4 * rm, a] && head.anchors.strides.len() == a,
+        "{caller}: box_raw {:?} / strides len {} incompatible with {a} anchors and reg_max={rm}",
+        head.box_raw.dims(),
+        head.anchors.strides.len()
+    );
+    check_wasm_gpu_readback(head.box_raw.device(), caller)?;
+    Ok((a, rm))
+}
+
 /// Compute 4-side DFL bin entropy (nats) and per-side pixel standard deviation for every anchor
 /// in `head.box_raw` at `batch_idx`.
 pub fn dfl_box_uncertainty(head: &HeadOutputV2, batch_idx: usize) -> Result<(Vec<f32>, Vec<[f32; 4]>)> {
-    let b = head.batch();
-    let a = head.num_anchors();
-    let rm = head.reg_max;
-    ensure_omni!(batch_idx < b, "dfl_box_uncertainty: batch_idx {batch_idx} out of range (batch={b})");
-    ensure_omni!(
-        head.box_raw.dims() == [b, 4 * rm, a] && head.anchors.strides.len() == a,
-        "dfl_box_uncertainty: box_raw {:?} incompatible with {a} anchors and reg_max={rm}",
-        head.box_raw.dims()
-    );
-    check_wasm_gpu_readback(head.box_raw.device(), "dfl_box_uncertainty")?;
-    let row = head.box_raw.narrow(0, batch_idx, 1)?.to_dtype(DType::F32)?.to_device(Device::Cpu)?;
-    let flat = row.to_vec::<f32>()?;
+    let (a, rm) = validate_head_dfl(head, batch_idx, "dfl_box_uncertainty")?;
+    let flat = to_cpu_f32_vec(&head.box_raw.narrow(0, batch_idx, 1)?)?;
     let mut entropies = Vec::with_capacity(a);
     let mut stds = Vec::with_capacity(a);
     let mut buf = vec![0.0f32; 4 * rm];
@@ -401,25 +345,9 @@ pub fn dfl_box_uncertainty_at(
     batch_idx: usize,
     anchor_idx: usize,
 ) -> Result<(f32, [f32; 4])> {
-    let b = head.batch();
-    let a = head.num_anchors();
-    let rm = head.reg_max;
-    ensure_omni!(batch_idx < b, "dfl_box_uncertainty_at: batch_idx {batch_idx} out of range (batch={b})");
-    ensure_omni!(
-        head.box_raw.dims() == [b, 4 * rm, a] && head.anchors.strides.len() == a,
-        "dfl_box_uncertainty_at: box_raw {:?} / strides len {} incompatible with {a} anchors and reg_max={rm}",
-        head.box_raw.dims(),
-        head.anchors.strides.len()
-    );
+    let (a, rm) = validate_head_dfl(head, batch_idx, "dfl_box_uncertainty_at")?;
     ensure_omni!(anchor_idx < a, "dfl_box_uncertainty_at: anchor_idx {anchor_idx} out of range (A={a})");
-    check_wasm_gpu_readback(head.box_raw.device(), "dfl_box_uncertainty_at")?;
-    let col = head
-        .box_raw
-        .narrow(0, batch_idx, 1)?
-        .narrow(2, anchor_idx, 1)?
-        .to_dtype(DType::F32)?
-        .to_device(Device::Cpu)?
-        .to_vec::<f32>()?;
+    let col = to_cpu_f32_vec(&head.box_raw.narrow(0, batch_idx, 1)?.narrow(2, anchor_idx, 1)?)?;
     dfl_box_uncertainty_from_logits(&col, rm, head.anchors.strides[anchor_idx])
 }
 
@@ -488,13 +416,7 @@ pub(crate) fn calibrate_rollout_step(
     for d in &mut detections {
         d.score = (cal.calibrate_cls_prob(d.score) * h_factor).clamp(0.0, 1.0);
     }
-    detections.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.class.cmp(&b.class))
-            .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
-            .then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1))
-    });
+    detections.sort_by(cmp_detection_desc);
     let (rv, dv) = crate::engine::download_pair_f32(step.reward_tensor.as_ref(), step.done_logits.as_ref())?;
     let reward = rv.map(|v| folo_world::symexp_f32(v.first().copied().unwrap_or(0.0)));
     let done_prob = match dv {

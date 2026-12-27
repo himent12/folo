@@ -6,11 +6,13 @@
 fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
+mod common;
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
     use folo_core::{DType, Tensor, rng::Rng};
-    use folo_data::world::Action;
     use folo_omni::{FoloOmniModel, OmniModelConfig, OmniRolloutEngine, load_omni_weights};
-    use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
+    use folo_world::{OdeSolver, SampleConfig};
     use std::io::{BufWriter, Write};
     use std::time::Instant;
 
@@ -40,10 +42,7 @@ fn main() {
     } else {
         Tensor::randn([1, 3 * l, h, w], 0., 0.4, &mut Rng::seed(42)).clamp(-1., 1.).unwrap()
     };
-    let action = match cfg.action {
-        WorldActionConfig::Discrete { .. } => Action::Discrete(0),
-        WorldActionConfig::Continuous { dim } => Action::Continuous(vec![0.; dim]),
-    };
+    let action = common::zero_action(&cfg.action);
     let mut engine = OmniRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 42).unwrap();
     engine.reset_tensor(context, Some(42)).unwrap();
     let root = engine.fork_state();
@@ -100,10 +99,9 @@ fn main() {
             }
             assert_eq!(*fingerprint.get_or_insert(hash), hash);
         }
-        times.sort_by(f64::total_cmp);
         println!(
             "{w}x{h} L={l} horizon={horizon} Euler {steps} median {:.3} ms/frame fingerprint {:016x} samples {times:.2?}",
-            times[1],
+            common::median_ms(&mut times),
             fingerprint.unwrap()
         );
     }

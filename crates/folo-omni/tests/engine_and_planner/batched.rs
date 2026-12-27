@@ -5,7 +5,7 @@
 use folo_core::{DType, Tensor, no_grad};
 use folo_data::world::Action;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_world::{BatchedNoiseMode, OdeSolver, SampleConfig, WorldActionConfig};
+use folo_world::{BatchedNoiseMode, OdeSolver, SampleConfig};
 
 use folo_omni::{BatchedOmniRolloutEngine, FuturePyramid, OmniRolloutEngine};
 
@@ -14,7 +14,7 @@ use super::*;
 #[test]
 fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
     const B: usize = 4;
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 501);
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 501);
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.5);
     let frames = test_images(32, 32, &[7, 8]);
     let ctx_actions = [Action::Discrete(1)];
@@ -77,28 +77,15 @@ fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
 
     let pre = batched.fork_state();
     batched.select_branches(&[2, 0, 2, 1]).unwrap();
+    let st = batched.state();
     for (dst, &src) in [2usize, 0, 2, 1].iter().enumerate() {
-        assert_close(
-            &batched.state().context.narrow(0, dst, 1).unwrap(),
-            &pre.context.narrow(0, src, 1).unwrap(),
-            0.0,
-            0.0,
-            "sel ctx",
-        );
-        assert_close(
-            &batched.state().memory.as_ref().unwrap().narrow(0, dst, 1).unwrap(),
-            &pre.memory.as_ref().unwrap().narrow(0, src, 1).unwrap(),
-            0.0,
-            0.0,
-            "sel mem",
-        );
-        assert_close(
-            &batched.state().last_future.as_ref().unwrap().f3.narrow(0, dst, 1).unwrap(),
-            &pre.last_future.as_ref().unwrap().f3.narrow(0, src, 1).unwrap(),
-            0.0,
-            0.0,
-            "sel f3",
-        );
+        for (got, want, lbl) in [
+            (&st.context, &pre.context, "sel ctx"),
+            (st.memory.as_ref().unwrap(), pre.memory.as_ref().unwrap(), "sel mem"),
+            (&st.last_future.as_ref().unwrap().f3, &pre.last_future.as_ref().unwrap().f3, "sel f3"),
+        ] {
+            assert_close(&got.narrow(0, dst, 1).unwrap(), &want.narrow(0, src, 1).unwrap(), 0.0, 0.0, lbl);
+        }
     }
 
     batched.reset_from_rollout_state(&singles[0].fork_state()).unwrap();
@@ -134,7 +121,7 @@ fn gpu_batched_omni_parity_and_plan_replays() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
     const B: usize = 4;
-    let cpu_model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 601);
+    let cpu_model = make_tiny_model(disc_act(4), 2, 8, false, 601);
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 2);
     let (mut cpu_eng, mut gpu_eng) = (
         batched_eng(cpu_model.clone_weights().unwrap(), B, 2, false, 909),

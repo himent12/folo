@@ -362,20 +362,12 @@ pub struct TemporalConfidenceFilter {
     history: VecDeque<Vec<(u32, f64, f64)>>,
 }
 
+use crate::uncertainty::calibration::sigmoid_f64;
+
 #[inline]
 fn logit_clamped(p: f64) -> f64 {
     let clamped = p.clamp(LOGIT_EPS, 1.0 - LOGIT_EPS);
     (clamped / (1.0 - clamped)).ln()
-}
-
-#[inline]
-fn sigmoid_f64(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let ex = x.exp();
-        ex / (1.0 + ex)
-    }
 }
 
 #[inline]
@@ -448,28 +440,21 @@ impl TemporalConfidenceFilter {
     /// Whether `det` on a `frame_wh = [width, height]` frame falls within this filter's
     /// `target_classes` and `max_area_frac` scope (when `self.cfg.enabled == true`).
     pub fn is_eligible_detection(&self, det: &Detection, frame_wh: [u32; 2]) -> bool {
-        if !self.cfg.enabled || frame_wh[0] == 0 || frame_wh[1] == 0 {
-            return false;
-        }
-        if !(det.bbox.x1.is_finite()
-            && det.bbox.y1.is_finite()
-            && det.bbox.x2.is_finite()
-            && det.bbox.y2.is_finite()
-            && det.bbox.x1 <= det.bbox.x2
-            && det.bbox.y1 <= det.bbox.y2)
+        let b = det.bbox;
+        if !self.cfg.enabled
+            || frame_wh[0] == 0
+            || frame_wh[1] == 0
+            || !(b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite())
+            || b.x1 > b.x2
+            || b.y1 > b.y2
+            || !self.is_target_class(det.class)
         {
             return false;
         }
-        if !self.is_target_class(det.class) {
-            return false;
-        }
-        let Some(max_f) = self.cfg.max_area_frac else {
-            return true;
-        };
-        let frame_area = f64::from(frame_wh[0]) * f64::from(frame_wh[1]);
-        let box_area = (f64::from(det.bbox.x2) - f64::from(det.bbox.x1))
-            * (f64::from(det.bbox.y2) - f64::from(det.bbox.y1));
-        box_area / frame_area <= f64::from(max_f)
+        self.cfg.max_area_frac.is_none_or(|max_f| {
+            let box_area = (f64::from(b.x2) - f64::from(b.x1)) * (f64::from(b.y2) - f64::from(b.y1));
+            box_area / (f64::from(frame_wh[0]) * f64::from(frame_wh[1])) <= f64::from(max_f)
+        })
     }
 
     /// Reset all active tracks, stationary history, frame counters, and tracked resolution while
@@ -856,16 +841,14 @@ impl TemporalConfidenceFilter {
 
         // 7. Commit stationary snapshot strictly AFTER scoring frame t, reusing popped buffer capacity.
         if self.cfg.stationary_window > 0 {
-            let mut snap = (self.history.len() >= self.cfg.stationary_window)
-                .then(|| self.history.pop_front())
-                .flatten()
-                .map(|mut v| {
-                    v.clear();
-                    v
-                })
-                .unwrap_or_default();
+            let mut snap = Vec::new();
             while self.history.len() >= self.cfg.stationary_window {
-                self.history.pop_front();
+                if let Some(mut v) = self.history.pop_front()
+                    && snap.capacity() == 0
+                {
+                    v.clear();
+                    snap = v;
+                }
             }
             for (di, m) in meta.iter().enumerate() {
                 if m.stat_eligible && !matched_moving[di] && m.raw >= record_conf {

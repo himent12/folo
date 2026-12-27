@@ -6,6 +6,7 @@ mod common;
 use common::{
     assert_bits_eq, assert_close, assert_grads_close, assert_pairs_close, clone_eval_on, fp_to_device, gpu,
     gpu_dtypes, make_future_pyramid, new_model, perturb_zero_inits, private_gpu, sq_mean_sum, tiny_cfg,
+    to_dev_dt,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -13,7 +14,7 @@ use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{OdeSolver, RolloutEngine, SampleConfig};
 
-use folo_omni::FoloOmniModel;
+use folo_omni::{FoloOmniModel, OmniVelocityOutput};
 
 fn dyn_inputs(rng: &mut Rng) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
     (
@@ -23,6 +24,23 @@ fn dyn_inputs(rng: &mut Rng) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
         Tensor::from_slice(&[0.05f32, 0.2], [2]).unwrap(),
         Tensor::from_slice(&[1u32, 4], [2]).unwrap(),
     )
+}
+
+fn dyn_to_dev(
+    (x, ctx, t, tau, act): &(Tensor, Tensor, Tensor, Tensor, Tensor),
+    dev: Device,
+) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
+    let mv = |z: &Tensor| z.detach().to_device(dev).unwrap();
+    (mv(x), mv(ctx), mv(t), mv(tau), mv(act))
+}
+
+fn vel_loss(y: &OmniVelocityOutput) -> Tensor {
+    sq_mean_sum(&[
+        &y.velocity,
+        y.reward.as_ref().unwrap(),
+        y.done_logits.as_ref().unwrap(),
+        &y.future_pyramid.as_ref().unwrap().f3,
+    ])
 }
 
 #[test]
@@ -69,19 +87,14 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
     let mut gpu_model = cpu_model.clone_weights().unwrap();
     gpu_model.to_device(dev).unwrap();
 
-    let (x_base, ctx_cpu, t_cpu, tau_cpu, act_cpu) = dyn_inputs(&mut rng);
-    let x_cpu = x_base.requires_grad_();
-    let x_gpu = x_cpu.detach().to_device(dev).unwrap().requires_grad_();
-    let (ctx_gpu, t_gpu, tau_gpu, act_gpu) = (
-        ctx_cpu.to_device(dev).unwrap(),
-        t_cpu.to_device(dev).unwrap(),
-        tau_cpu.to_device(dev).unwrap(),
-        act_cpu.to_device(dev).unwrap(),
-    );
+    let din = dyn_inputs(&mut rng);
+    let x_cpu = din.0.clone().requires_grad_();
+    let (ctx_cpu, t_cpu, tau_cpu, act_cpu) = (&din.1, &din.2, &din.3, &din.4);
+    let (x_gpu, ctx_gpu, t_gpu, tau_gpu, act_gpu) = dyn_to_dev(&din, dev);
+    let x_gpu = x_gpu.requires_grad_();
 
-    let y_cpu = cpu_model
-        .predict_velocity_omni(&x_cpu, &ctx_cpu, &t_cpu, &tau_cpu, &act_cpu, None, None, true)
-        .unwrap();
+    let y_cpu =
+        cpu_model.predict_velocity_omni(&x_cpu, ctx_cpu, t_cpu, tau_cpu, act_cpu, None, None, true).unwrap();
     let y_gpu = gpu_model
         .predict_velocity_omni(&x_gpu, &ctx_gpu, &t_gpu, &tau_gpu, &act_gpu, None, None, true)
         .unwrap();
@@ -100,28 +113,20 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
         3e-3,
     );
 
-    let loss_of = |y: &folo_omni::OmniVelocityOutput| {
-        sq_mean_sum(&[
-            &y.velocity,
-            y.reward.as_ref().unwrap(),
-            y.done_logits.as_ref().unwrap(),
-            &y.future_pyramid.as_ref().unwrap().f3,
-        ])
-    };
-    let (g_cpu, g_gpu) = (loss_of(&y_cpu).backward().unwrap(), loss_of(&y_gpu).backward().unwrap());
+    let (g_cpu, g_gpu) = (vel_loss(&y_cpu).backward().unwrap(), vel_loss(&y_gpu).backward().unwrap());
     assert_close(g_gpu.get(&x_gpu).unwrap(), g_cpu.get(&x_cpu).unwrap(), 6e-3, 6e-3, "gpu dx");
     assert_grads_close(&gpu_model, &g_gpu, &cpu_model, &g_cpu, 8e-3, 8e-3, "gpu");
 
     if folo_core::backend::computes_f16(dev) {
         let f16_model = clone_eval_on(&cpu_model, dev, DType::F16);
         let _g = no_grad();
-        let to16 = |t: &Tensor| t.detach().to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+        let to16 = |t: &Tensor| to_dev_dt(t, dev, DType::F16);
         let y_f16 = f16_model
             .predict_velocity_omni(
                 &to16(&x_cpu),
-                &to16(&ctx_cpu),
-                &to16(&t_cpu),
-                &to16(&tau_cpu),
+                &to16(ctx_cpu),
+                &to16(t_cpu),
+                &to16(tau_cpu),
                 &act_gpu,
                 None,
                 None,
@@ -168,14 +173,7 @@ fn gpu_omni_up2x_add_cat_dispatch_trace_and_checkpoint_shapes() {
     );
 
     model.to_device(dev).unwrap();
-    let (x, ctx_t, t, tau, act) = dyn_inputs(&mut rng);
-    let (x, ctx_t, t, tau, act) = (
-        x.to_device(dev).unwrap(),
-        ctx_t.to_device(dev).unwrap(),
-        t.to_device(dev).unwrap(),
-        tau.to_device(dev).unwrap(),
-        act.to_device(dev).unwrap(),
-    );
+    let (x, ctx_t, t, tau, act) = dyn_to_dev(&dyn_inputs(&mut rng), dev);
     {
         let _ng = no_grad();
         let _ = model.predict_velocity_omni(&x, &ctx_t, &t, &tau, &act, None, None, true).unwrap();
@@ -225,25 +223,13 @@ fn omni_backward_consuming_bit_exact_parity_cpu_and_gpu() {
     let mut rng = Rng::seed(920);
     let cpu_model = new_model(tiny_cfg(32, 32, 3, 2).with_memory_channels(8), 921);
     perturb_zero_inits(&cpu_model, &mut rng);
-    let (x_c, ctx_c, t_c, tau_c, act_c) = dyn_inputs(&mut rng);
+    let din = dyn_inputs(&mut rng);
 
     let check = |m: &FoloOmniModel, dev: Device, amp: bool, label: &str| {
         let eval = || {
-            let (x, ctx, t, tau, act) = (
-                x_c.to_device(dev).unwrap(),
-                ctx_c.to_device(dev).unwrap(),
-                t_c.to_device(dev).unwrap(),
-                tau_c.to_device(dev).unwrap(),
-                act_c.to_device(dev).unwrap(),
-            );
+            let (x, ctx, t, tau, act) = dyn_to_dev(&din, dev);
             folo_core::with_autocast(amp, || {
-                let y = m.predict_velocity_omni(&x, &ctx, &t, &tau, &act, None, None, true).unwrap();
-                sq_mean_sum(&[
-                    &y.velocity,
-                    y.reward.as_ref().unwrap(),
-                    y.done_logits.as_ref().unwrap(),
-                    &y.future_pyramid.as_ref().unwrap().f3,
-                ])
+                vel_loss(&m.predict_velocity_omni(&x, &ctx, &t, &tau, &act, None, None, true).unwrap())
             })
         };
         let (g_std, g_con) = (eval().backward().unwrap(), eval().backward_consuming().unwrap());

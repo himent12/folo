@@ -11,7 +11,7 @@ use super::encoder::{NeckInputs, PerceptionPyramid};
 use super::fused_gpu::group_norm_film_act_infer;
 use super::ops::{ConvGnSilu, GnResBlock, match_dtype, match_dtype_into, upsample_to};
 use crate::config::OmniModelConfig;
-use crate::error::{Result, ensure_omni};
+use crate::error::{Result, check_nonneg_f32, ensure_omni};
 
 /// Run `Conv1x1(cat(xs, 1), w, bias)` reading `xs` in place without materialising
 /// `Tensor::cat(xs, 1)` on GPU via [`Tensor::conv2d_act_cat`] when `xs.len() >= 2`, while using
@@ -275,34 +275,6 @@ impl OmniNeck {
         Ok((n3, td4))
     }
 
-    /// Run only the top-down stage (`td4_proj`, `td4_res`, `p2_proj`, `out3_proj`, `out3_res`),
-    /// returning `(n3, td4)` without executing the bottom-up `down3/out4/down4/out5` path.
-    fn forward_top_down(&self, pyr: &PerceptionPyramid) -> Result<(Tensor, Tensor)> {
-        self.forward_top_down_levels(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5)
-    }
-
-    /// Run only the bottom-up stage (`down3`, `out4_proj`, `out4_res`, `down4`, `out5_proj`,
-    /// `out5_res`) from `(n3, td4, p5)`, returning `(n4, n5)`.
-    fn forward_bottom_up(&self, n3: &Tensor, td4: &Tensor, p5: &Tensor) -> Result<(Tensor, Tensor)> {
-        let n4 = {
-            let fused4 = {
-                let d3 = self.down3.forward(n3)?;
-                let td4_c = match_dtype(td4, d3.dtype())?;
-                conv_gn_silu_cat(&self.out4_proj, &[&d3, &td4_c])?
-            };
-            self.out4_res.forward_owned(fused4)?
-        };
-        let n5 = {
-            let fused5 = {
-                let d4 = self.down4.forward(&n4)?;
-                let p5_c = match_dtype(p5, d4.dtype())?;
-                conv_gn_silu_cat(&self.out5_proj, &[&d4, &p5_c])?
-            };
-            self.out5_res.forward_owned(fused5)?
-        };
-        Ok((n4, n5))
-    }
-
     /// Compute optional stride-4 P2 neck features `out2_res(conv_gn_silu_up_split(out2_proj, n3, &[s2], [h2, w2]))`.
     fn forward_p2(&self, s2: &Tensor, n3: &Tensor) -> Result<Option<Tensor>> {
         let (Some(out2_proj), Some(out2_res)) = (&self.out2_proj, &self.out2_res) else {
@@ -334,6 +306,35 @@ impl OmniNeck {
         Ok((n4, n5))
     }
 
+    /// Consuming top-down stage (`td4_proj`, `td4_res`, `p2_proj`, `out3_proj`, `out3_res`)
+    /// releasing `p4`, `p3`, and optionally `p5`/`s2` immediately after their last consumer.
+    fn forward_top_down_owned(
+        &self,
+        s2: Tensor,
+        p3: Tensor,
+        p4: Tensor,
+        p5: Tensor,
+        keep_s2: bool,
+        keep_p5: bool,
+    ) -> Result<(Tensor, Tensor, Option<Tensor>, Option<Tensor>)> {
+        let (_, _, h4, w4) = p4.dims4()?;
+        let (_, _, h3, w3) = p3.dims4()?;
+        let (td4, p5_opt) = {
+            let fused4 = conv_gn_silu_up_split(&self.td4_proj, &p5, &[&p4], [h4, w4])?;
+            drop(p4);
+            let p5_opt = keep_p5.then_some(p5);
+            (self.td4_res.forward_owned(fused4)?, p5_opt)
+        };
+        let (n3, s2_opt) = {
+            let p2_spd = self.forward_p2_proj(&s2)?;
+            let s2_opt = keep_s2.then_some(s2);
+            let out3_in = conv_gn_silu_up_split(&self.out3_proj, &td4, &[&p3, &p2_spd], [h3, w3])?;
+            drop((p2_spd, p3));
+            (self.out3_res.forward_owned(out3_in)?, s2_opt)
+        };
+        Ok((n3, td4, s2_opt, p5_opt))
+    }
+
     /// Consuming neck pass releasing each encoder pyramid level (`p4`, `s2`, `p3`, `td4`, `p5`)
     /// immediately after its last consumer.
     pub(crate) fn forward_into_inputs_opt(
@@ -342,28 +343,10 @@ impl OmniNeck {
         compute_p2: bool,
     ) -> Result<(OmniNeckFeatures, Tensor)> {
         let NeckInputs { s2, p3, p4, p5, scene_vec } = pyr;
-        let (_, _, h4, w4) = p4.dims4()?;
-        let (_, _, h3, w3) = p3.dims4()?;
         let need_p2 = compute_p2 && self.out2_proj.is_some();
-
-        let td4 = {
-            let fused4 = conv_gn_silu_up_split(&self.td4_proj, &p5, &[&p4], [h4, w4])?;
-            drop(p4);
-            self.td4_res.forward_owned(fused4)?
-        };
-        let (n3, s2_opt) = {
-            let p2_spd = self.forward_p2_proj(&s2)?;
-            // `s2` is dead once `p2_proj` finishes whenever the stride-4 head is inactive.
-            let s2_opt = need_p2.then_some(s2);
-            let out3_in = conv_gn_silu_up_split(&self.out3_proj, &td4, &[&p3, &p2_spd], [h3, w3])?;
-            drop((p2_spd, p3));
-            (self.out3_res.forward_owned(out3_in)?, s2_opt)
-        };
-        let n2 = match s2_opt {
-            Some(s2) => self.forward_p2(&s2, &n3)?,
-            None => None,
-        };
-        let (n4, n5) = self.forward_bottom_up_owned(&n3, td4, p5)?;
+        let (n3, td4, s2_opt, p5_opt) = self.forward_top_down_owned(s2, p3, p4, p5, need_p2, true)?;
+        let n2 = s2_opt.map(|s2| self.forward_p2(&s2, &n3)).transpose()?.flatten();
+        let (n4, n5) = self.forward_bottom_up_owned(&n3, td4, p5_opt.expect("kept"))?;
         Ok((OmniNeckFeatures { n2, n3, n4, n5 }, scene_vec))
     }
 
@@ -371,21 +354,7 @@ impl OmniNeck {
     pub(crate) fn forward_into_n3_only(&self, pyr: NeckInputs) -> Result<Tensor> {
         let NeckInputs { s2, p3, p4, p5, scene_vec } = pyr;
         drop(scene_vec);
-        let (_, _, h4, w4) = p4.dims4()?;
-        let (_, _, h3, w3) = p3.dims4()?;
-        let td4 = {
-            let fused4 = conv_gn_silu_up_split(&self.td4_proj, &p5, &[&p4], [h4, w4])?;
-            drop((p4, p5));
-            self.td4_res.forward_owned(fused4)?
-        };
-        let out3_in = {
-            let p2_spd = self.forward_p2_proj(&s2)?;
-            drop(s2);
-            let y = conv_gn_silu_up_split(&self.out3_proj, &td4, &[&p3, &p2_spd], [h3, w3])?;
-            drop((p3, td4));
-            y
-        };
-        self.out3_res.forward_owned(out3_in)
+        Ok(self.forward_top_down_owned(s2, p3, p4, p5, false, false)?.0)
     }
 
     /// Consuming pair pass (`[prev; last]`) releasing each encoder pyramid level immediately after
@@ -397,35 +366,15 @@ impl OmniNeck {
         compute_p2: bool,
     ) -> Result<(OmniNeckFeatures, Tensor, Tensor)> {
         let NeckInputs { s2, p3, p4, p5, scene_vec } = pyr_pair;
-        let (_, _, h4, w4) = p4.dims4()?;
-        let (_, _, h3, w3) = p3.dims4()?;
-        let need_p2 = compute_p2 && self.out2_proj.is_some();
-
-        let td4_pair = {
-            let fused4 = conv_gn_silu_up_split(&self.td4_proj, &p5, &[&p4], [h4, w4])?;
-            drop(p4);
-            self.td4_res.forward_owned(fused4)?
-        };
-        let s2_last = need_p2.then(|| s2.narrow(0, batch, batch)).transpose()?;
-        let n3_pair = {
-            let out3_in = {
-                let p2_spd = self.forward_p2_proj(&s2)?;
-                drop(s2);
-                let y = conv_gn_silu_up_split(&self.out3_proj, &td4_pair, &[&p3, &p2_spd], [h3, w3])?;
-                drop(p3);
-                y
-            };
-            self.out3_res.forward_owned(out3_in)?
-        };
-        let n3_prev = n3_pair.narrow(0, 0, batch)?;
-        let n3_last = n3_pair.narrow(0, batch, batch)?;
+        let s2_last =
+            (compute_p2 && self.out2_proj.is_some()).then(|| s2.narrow(0, batch, batch)).transpose()?;
+        let (n3_pair, td4_pair, _, p5_opt) = self.forward_top_down_owned(s2, p3, p4, p5, false, true)?;
+        let (n3_prev, n3_last) = (n3_pair.narrow(0, 0, batch)?, n3_pair.narrow(0, batch, batch)?);
         drop(n3_pair);
-        let n2_last = match s2_last {
-            Some(s2_l) => self.forward_p2(&s2_l, &n3_last)?,
-            None => None,
-        };
+        let n2_last = s2_last.map(|s2_l| self.forward_p2(&s2_l, &n3_last)).transpose()?.flatten();
         let td4_last = td4_pair.narrow(0, batch, batch)?;
         drop(td4_pair);
+        let p5 = p5_opt.expect("kept");
         let p5_last = p5.narrow(0, batch, batch)?;
         drop(p5);
         let (n4_last, n5_last) = self.forward_bottom_up_owned(&n3_last, td4_last, p5_last)?;
@@ -443,22 +392,18 @@ impl OmniNeck {
     ) -> Result<OmniNeckFeatures> {
         let (n3, td4) = self.forward_top_down_levels(s2, p3, p4, p5)?;
         let n2 = if compute_p2 { self.forward_p2(s2, &n3)? } else { None };
-        let (n4, n5) = self.forward_bottom_up(&n3, &td4, p5)?;
+        let (n4, n5) = self.forward_bottom_up_owned(&n3, td4, p5.clone())?;
         Ok(OmniNeckFeatures { n2, n3, n4, n5 })
-    }
-
-    fn forward_levels(&self, s2: &Tensor, p3: &Tensor, p4: &Tensor, p5: &Tensor) -> Result<OmniNeckFeatures> {
-        self.forward_levels_opt(s2, p3, p4, p5, true)
     }
 
     /// Fuse [`PerceptionPyramid`] `(s2, p3, p4, p5)` into [`OmniNeckFeatures`] `{ n2?, n3, n4, n5 }`.
     pub fn forward(&self, pyr: &PerceptionPyramid) -> Result<OmniNeckFeatures> {
-        self.forward_levels(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5)
+        self.forward_levels_opt(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5, true)
     }
 
     /// Fuse compact [`NeckInputs`] `(s2, p3, p4, p5)` into [`OmniNeckFeatures`] `{ n2?, n3, n4, n5 }`.
     pub(crate) fn forward_from_inputs(&self, pyr: &NeckInputs) -> Result<OmniNeckFeatures> {
-        self.forward_levels(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5)
+        self.forward_levels_opt(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5, true)
     }
 
     /// Fuse compact [`NeckInputs`] with explicit control over whether optional stride-4 `n2` is computed.
@@ -481,7 +426,7 @@ impl OmniNeck {
     ///
     /// Bit-identical to `self.forward(pyr)?.n3` while avoiding all `n4`/`n5` compute and memory.
     pub fn forward_p3_only(&self, pyr: &PerceptionPyramid) -> Result<Tensor> {
-        Ok(self.forward_top_down(pyr)?.0)
+        Ok(self.forward_top_down_levels(&pyr.s2, &pyr.p3, &pyr.p4, &pyr.p5)?.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -506,7 +451,7 @@ impl OmniNeck {
         } else {
             None
         };
-        let (n4_last, n5_last) = self.forward_bottom_up(&n3_last, &td4_last, &p5_last)?;
+        let (n4_last, n5_last) = self.forward_bottom_up_owned(&n3_last, td4_last, p5_last)?;
         Ok((OmniNeckFeatures { n2: n2_last, n3: n3_last, n4: n4_last, n5: n5_last }, n3_prev))
     }
 
@@ -621,10 +566,7 @@ impl PredictiveFusionLevel {
         scale_tensor: Option<&Tensor>,
     ) -> Result<Tensor> {
         if let Some(s) = scale_scalar {
-            ensure_omni!(
-                s.is_finite() && s >= 0.0,
-                "PredictiveFusionLevel: reliability_scale must be finite and >= 0.0, got {s}"
-            );
+            check_nonneg_f32("PredictiveFusionLevel", "reliability_scale", s)?;
             if s == 0.0 {
                 return Ok(n.clone());
             }
@@ -912,12 +854,7 @@ mod tests {
             (fused.n3.dtype(), fused.n4.dtype(), fused.n5.dtype()),
             (DType::F16, DType::F16, DType::F16)
         );
-        let sq = |t: &Tensor| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap();
-        let grads = sq(&fused.n3)
-            .add(&sq(&fused.n4))
-            .unwrap()
-            .add(&sq(&fused.n5))
-            .unwrap()
+        let grads = crate::test_util::sq_mean_sum(&[&fused.n3, &fused.n4, &fused.n5])
             .mul_scalar(65_536.0)
             .unwrap()
             .backward()

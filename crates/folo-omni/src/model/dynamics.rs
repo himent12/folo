@@ -813,9 +813,8 @@ mod tests {
     fn omni_consuming_neck_and_dynamics_preserve_bit_exact_parity_and_backward() -> Result<()> {
         use crate::model::FoloOmniModel;
         use crate::model::ops::GnResBlock;
-        use crate::test_util::tiny_disc_cfg;
+        use crate::test_util::{perturb_zero_inits, sq_mean_sum, tensor_bits, tiny_disc_cfg};
 
-        let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
         let mut rng = Rng::seed(5201);
 
         // 1. GnResBlock borrowed vs owned bit-exact parity (identity and projected skip).
@@ -825,7 +824,7 @@ mod tests {
             let _ng = folo_core::no_grad();
             let borrowed = folo_core::cpu::in_pool(|| blk.forward(&x))?;
             let owned = folo_core::cpu::in_pool(|| blk.forward_owned(x.clone()))?;
-            assert_eq!(bits(&borrowed), bits(&owned), "GnResBlock {in_ch}->{out_ch}");
+            assert_eq!(tensor_bits(&borrowed), tensor_bits(&owned), "GnResBlock {in_ch}->{out_ch}");
         }
 
         // 2. Consuming neck helpers match borrowed neck bit-identically (with & without p2_head).
@@ -840,27 +839,23 @@ mod tests {
             let borrowed_n3 = model.neck.forward_n3_only(&pyr)?;
             let (owned, scene) = model.neck.forward_into_inputs_opt(pyr.clone(), true)?;
             let owned_n3 = model.neck.forward_into_n3_only(pyr.clone())?;
-            assert_eq!(bits(&owned.n3), bits(&borrowed.n3));
-            assert_eq!(bits(&owned.n4), bits(&borrowed.n4));
-            assert_eq!(bits(&owned.n5), bits(&borrowed.n5));
-            assert_eq!(owned.n2.as_ref().map(bits), borrowed.n2.as_ref().map(bits));
-            assert_eq!(bits(&owned_n3), bits(&borrowed_n3));
-            assert_eq!(bits(&scene), bits(&pyr.scene_vec));
+            for (a, b) in [
+                (&owned.n3, &borrowed.n3),
+                (&owned.n4, &borrowed.n4),
+                (&owned.n5, &borrowed.n5),
+                (&owned_n3, &borrowed_n3),
+                (&scene, &pyr.scene_vec),
+            ] {
+                assert_eq!(tensor_bits(a), tensor_bits(b));
+            }
+            assert_eq!(owned.n2.as_ref().map(tensor_bits), borrowed.n2.as_ref().map(tensor_bits));
         }
 
         // 3. FoloOmniModel pooled inference preserves live outputs across repeated calls and keeps
         //    training backward gradients finite and non-zero.
         let cfg = tiny_disc_cfg(3).with_memory_channels(8).with_reward_done(true);
         let model = FoloOmniModel::new(cfg, &mut rng)?;
-        {
-            let _ng = folo_core::no_grad();
-            for (name, p) in model.named_parameters() {
-                if name.contains("out_conv.") || name.contains("spatial_proj.") || name.contains("cond_fc2.")
-                {
-                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.05, &mut rng))?;
-                }
-            }
-        }
+        perturb_zero_inits(&model, 0.05, false, &mut rng);
         let x1 = Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng);
         let ctx1 = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng);
         let t = Tensor::from_slice(&[0.25f32], [1])?;
@@ -874,20 +869,30 @@ mod tests {
             let out1 = folo_core::cpu::in_pool(|| {
                 model.predict_velocity_omni(&x1, &ctx1, &t, &tau, &act, Some(&mem1), Some(&pctx1), true)
             })?;
-            let (vb, rb, mb, f3b) = (
-                bits(&out1.velocity),
-                bits(out1.reward.as_ref().unwrap()),
-                bits(out1.memory_out.as_ref().unwrap()),
-                bits(&out1.future_pyramid.as_ref().unwrap().f3),
-            );
+            let snap: Vec<Vec<u32>> = [
+                &out1.velocity,
+                out1.reward.as_ref().unwrap(),
+                out1.memory_out.as_ref().unwrap(),
+                &out1.future_pyramid.as_ref().unwrap().f3,
+            ]
+            .into_iter()
+            .map(tensor_bits)
+            .collect();
             let x2 = Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng);
             let _ = folo_core::cpu::in_pool(|| {
                 model.predict_velocity_omni(&x2, &ctx1, &t, &tau, &act, Some(&mem1), Some(&pctx1), true)
             })?;
-            assert_eq!(bits(&out1.velocity), vb);
-            assert_eq!(bits(out1.reward.as_ref().unwrap()), rb);
-            assert_eq!(bits(out1.memory_out.as_ref().unwrap()), mb);
-            assert_eq!(bits(&out1.future_pyramid.as_ref().unwrap().f3), f3b);
+            for (got, want) in [
+                &out1.velocity,
+                out1.reward.as_ref().unwrap(),
+                out1.memory_out.as_ref().unwrap(),
+                &out1.future_pyramid.as_ref().unwrap().f3,
+            ]
+            .into_iter()
+            .zip(&snap)
+            {
+                assert_eq!(&tensor_bits(got), want);
+            }
         }
 
         let x_leaf = x1.detach().requires_grad_();
@@ -895,13 +900,12 @@ mod tests {
         let out_g =
             model.predict_velocity_omni(&x_leaf, &ctx1, &t, &tau, &act, Some(&mem1), Some(&pctx), true)?;
         let fp = out_g.future_pyramid.as_ref().unwrap();
-        let loss = out_g
-            .velocity
-            .square()?
-            .mean_all()?
-            .add(&out_g.reward.as_ref().unwrap().square()?.mean_all()?)?
-            .add(&out_g.memory_out.as_ref().unwrap().square()?.mean_all()?)?
-            .add(&fp.f3.square()?.mean_all()?)?;
+        let loss = sq_mean_sum(&[
+            &out_g.velocity,
+            out_g.reward.as_ref().unwrap(),
+            out_g.memory_out.as_ref().unwrap(),
+            &fp.f3,
+        ]);
         let grads = loss.backward()?;
         let dx = grads.get(&x_leaf).unwrap().to_vec::<f32>()?;
         assert!(dx.iter().all(|v| v.is_finite()) && dx.iter().any(|&v| v.abs() > 1e-6));

@@ -218,10 +218,9 @@ fn folo_roundtrip_legacy_and_action_prior_models() {
     assert!(!legacy_loaded_meta.model.action_prior_head && legacy_loaded.action_prior.is_none());
     assert_named_tensors_close(&legacy_loaded.named_tensors(), &legacy_model.named_tensors(), 1e-7, "legacy");
 
-    for (label, action, space) in [
-        ("discrete", WorldActionConfig::Discrete { num_actions: 5 }, disc_space(5)),
-        ("continuous", WorldActionConfig::Continuous { dim: 2 }, cont_space(2, -1.0, 1.0)),
-    ] {
+    for (label, action, space) in
+        [("discrete", disc_act(5), disc_space(5)), ("continuous", cont_act(2), cont_space(2, -1.0, 1.0))]
+    {
         let cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 3, 2, action)
             .with_memory_channels(8)
             .with_action_prior_head(true);
@@ -233,8 +232,8 @@ fn folo_roundtrip_legacy_and_action_prior_models() {
         assert_named_tensors_close(&loaded.named_tensors(), &model.named_tensors(), 1e-7, label);
 
         let _ng = no_grad();
-        let ctx = make_synthetic_ctx(&cfg, 1, &mut rng);
-        let mem = Tensor::randn([1, 8, 4, 4], 0.0, 0.3, &mut rng);
+        let (ctx, mem) =
+            (make_synthetic_ctx(&cfg, 1, &mut rng), Tensor::randn([1, 8, 4, 4], 0.0, 0.3, &mut rng));
         match (
             model.predict_action_prior(&ctx, Some(&mem), None).unwrap(),
             loaded.predict_action_prior(&ctx, Some(&mem), None).unwrap(),
@@ -407,20 +406,13 @@ fn malformed_folo_rejects_missing_or_misshaped_action_prior_including_ema() {
             .collect::<Vec<_>>()
     };
 
+    let load_err = |md: &_, ts: &[(String, Tensor)]| {
+        load_omni_weights_from_bytes(pack_safetensors(md, ts)).err().unwrap().to_string()
+    };
     let mut rng = Rng::seed(5701);
     for (label, action, space, out_name) in [
-        (
-            "discrete",
-            WorldActionConfig::Discrete { num_actions: 5 },
-            disc_space(5),
-            "action_prior.logits_out.weight",
-        ),
-        (
-            "continuous",
-            WorldActionConfig::Continuous { dim: 2 },
-            cont_space(2, -1.0, 1.0),
-            "action_prior.mean_out.weight",
-        ),
+        ("discrete", disc_act(5), disc_space(5), "action_prior.logits_out.weight"),
+        ("continuous", cont_act(2), cont_space(2, -1.0, 1.0), "action_prior.mean_out.weight"),
     ] {
         let cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 3, 2, action)
             .with_memory_channels(8)
@@ -432,18 +424,14 @@ fn malformed_folo_rejects_missing_or_misshaped_action_prior_including_ema() {
 
         let missing_fc1: Vec<_> =
             base_tensors.iter().filter(|(n, _)| n != "action_prior.fc1.weight").cloned().collect();
-        let err = load_omni_weights_from_bytes(pack_safetensors(&base_meta, &missing_fc1))
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(err.contains("action_prior.fc1.weight"), "{label} missing fc1 err: {err}");
-
-        let err =
-            load_omni_weights_from_bytes(pack_safetensors(&base_meta, &misshape(&base_tensors, &[out_name])))
-                .err()
-                .unwrap()
-                .to_string();
-        assert!(err.contains(out_name), "{label} misshaped {out_name} err: {err}");
+        assert!(
+            load_err(&base_meta, &missing_fc1).contains("action_prior.fc1.weight"),
+            "{label} missing fc1"
+        );
+        assert!(
+            load_err(&base_meta, &misshape(&base_tensors, &[out_name])).contains(out_name),
+            "{label} {out_name}"
+        );
 
         let dir = TestDir::new("causal-sentinel-ema");
         let ckpt_path = dir.path().join("ckpt.folo");
@@ -476,12 +464,9 @@ fn malformed_folo_rejects_missing_or_misshaped_action_prior_including_ema() {
             &["ema.action_prior.fc1.weight"][..],
             &["action_prior.fc1.weight", "ema.action_prior.fc1.weight"][..],
         ] {
-            let err =
-                load_omni_weights_from_bytes(pack_safetensors(&ckpt_md, &misshape(&ckpt_tensors, targets)))
-                    .err()
-                    .unwrap()
-                    .to_string();
-            assert!(err.contains("action_prior.fc1.weight"), "{label} bad ema err: {err}");
+            assert!(
+                load_err(&ckpt_md, &misshape(&ckpt_tensors, targets)).contains("action_prior.fc1.weight")
+            );
         }
     }
 }
@@ -504,8 +489,18 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
     let scfg_cfg = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(2.0).with_cfg_rescale(0.7);
     let scfg_no_cfg = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.0);
 
-    let mut eng = OmniRolloutEngine::new(model.clone_weights().unwrap(), scfg_cfg, 91).unwrap();
-    eng.reset_frames_with_actions(&frames, &[Action::Discrete(1)], Some(91)).unwrap();
+    let mk_ro = |m: FoloOmniModel, scfg, act: u32, seed| {
+        let mut e = OmniRolloutEngine::new(m, scfg, seed).unwrap();
+        e.reset_frames_with_actions(&frames, &[Action::Discrete(act)], Some(seed)).unwrap();
+        e
+    };
+    let mk_bat = |m: FoloOmniModel, scfg, seed| {
+        let mut b = BatchedOmniRolloutEngine::new(m, scfg, 2, seed).unwrap();
+        b.reset_broadcast(&frames, &[Action::Discrete(1)], Some(seed)).unwrap();
+        b
+    };
+
+    let mut eng = mk_ro(model.clone_weights().unwrap(), scfg_cfg, 1, 91);
     let s1 = eng.step(&Action::Discrete(2)).unwrap();
     let s2 = eng.step_unconditioned().unwrap();
     let (s3, a3) = eng.step_autonomous(AutonomousForecastMode::Auto).unwrap();
@@ -516,10 +511,10 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
         assert_all_finite(&st.frame, &format!("GPU single step {idx}"));
     }
 
-    let mut u_cfg = OmniRolloutEngine::new(model.clone_weights().unwrap(), scfg_cfg, 77).unwrap();
-    let mut u_plain = OmniRolloutEngine::new(model.clone_weights().unwrap(), scfg_no_cfg, 77).unwrap();
-    u_cfg.reset_frames_with_actions(&frames, &[Action::Discrete(0)], Some(77)).unwrap();
-    u_plain.reset_frames_with_actions(&frames, &[Action::Discrete(0)], Some(77)).unwrap();
+    let (mut u_cfg, mut u_plain) = (
+        mk_ro(model.clone_weights().unwrap(), scfg_cfg, 0, 77),
+        mk_ro(model.clone_weights().unwrap(), scfg_no_cfg, 0, 77),
+    );
     assert_close(
         &u_cfg.step_unconditioned().unwrap().frame,
         &u_plain.step_unconditioned().unwrap().frame,
@@ -528,8 +523,7 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
         "GPU single uncond cfg=2 vs cfg=1",
     );
 
-    let mut beng = BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), scfg_cfg, 2, 91).unwrap();
-    beng.reset_broadcast(&frames, &[Action::Discrete(1)], Some(91)).unwrap();
+    let mut beng = mk_bat(model.clone_weights().unwrap(), scfg_cfg, 91);
     for (idx, st) in [
         beng.step_batch(&disc_acts(&[0, 1])).unwrap(),
         beng.step_batch_unconditioned().unwrap(),
@@ -543,10 +537,8 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
         assert_all_finite(st.frames.as_ref().unwrap(), &format!("GPU batched step {idx}"));
     }
 
-    let mut bu_cfg = BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), scfg_cfg, 2, 77).unwrap();
-    let mut bu_plain = BatchedOmniRolloutEngine::new(model, scfg_no_cfg, 2, 77).unwrap();
-    bu_cfg.reset_broadcast(&frames, &[Action::Discrete(1)], Some(77)).unwrap();
-    bu_plain.reset_broadcast(&frames, &[Action::Discrete(1)], Some(77)).unwrap();
+    let (mut bu_cfg, mut bu_plain) =
+        (mk_bat(model.clone_weights().unwrap(), scfg_cfg, 77), mk_bat(model, scfg_no_cfg, 77));
     assert_close(
         bu_cfg.step_batch_unconditioned().unwrap().frames.as_ref().unwrap(),
         bu_plain.step_batch_unconditioned().unwrap().frames.as_ref().unwrap(),

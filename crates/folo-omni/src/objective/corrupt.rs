@@ -7,7 +7,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, no_grad, with_autocast};
 use folo_data::world::FrameBox;
 
-use super::loss_helpers::{detach_f32, to_device_f32};
+use super::loss_helpers::{detach_f32, match_dtype, to_device_f32};
 use crate::error::{Result, check_prob_f32, ensure_omni};
 
 /// Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`).
@@ -134,22 +134,33 @@ fn box_to_padded_rect(fb: &FrameBox, wf: f32, hf: f32, pad: f32) -> Option<Occlu
     (x1_r > x0 && y1_r > y0).then_some((x0, y0, x1_r, y1_r))
 }
 
+#[inline]
+fn box_is_finite(fb: &FrameBox) -> bool {
+    fb.cx.is_finite() && fb.cy.is_finite() && fb.w.is_finite() && fb.h.is_finite()
+}
+
+#[inline]
+fn fill_rect_plane(
+    keep_mask: &mut [f32],
+    fill_buf: &mut [f32],
+    base: usize,
+    w: usize,
+    (x0, y0, x1_r, y1_r): OcclusionRect,
+    fill_val: f32,
+) {
+    for py in y0..y1_r {
+        let (start, end) = (base + py * w + x0, base + py * w + x1_r);
+        keep_mask[start..end].fill(0.0);
+        fill_buf[start..end].fill(fill_val);
+    }
+}
+
 /// Convert a normalized [`FrameBox`] (`cx, cy, w, h in [0, 1]`) into a padded spatial grid
 /// occlusion rectangle `[x0, y0, x1, y1]` clamped to `[0..=w] x [0..=h]`.
 ///
 /// Returns `None` if `fb` has non-finite or non-positive extent or collapses to zero area.
 pub fn frame_box_to_occlusion_rect(fb: &FrameBox, h: usize, w: usize, pad: f32) -> Option<[usize; 4]> {
-    if !fb.cx.is_finite()
-        || !fb.cy.is_finite()
-        || !fb.w.is_finite()
-        || !fb.h.is_finite()
-        || fb.w <= 0.0
-        || fb.h <= 0.0
-        || !pad.is_finite()
-        || pad < 0.0
-        || h == 0
-        || w == 0
-    {
+    if !box_is_finite(fb) || fb.w <= 0.0 || fb.h <= 0.0 || !pad.is_finite() || pad < 0.0 || h == 0 || w == 0 {
         return None;
     }
     box_to_padded_rect(fb, w as f32, h as f32, pad).map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])
@@ -165,13 +176,7 @@ fn build_small_entity_knockout_rects(
     let mut class_counts: HashMap<u32, usize> = HashMap::new();
     let mut valid: Vec<(usize, u32, f32)> = Vec::with_capacity(sample_boxes.len());
     for (idx, fb) in sample_boxes.iter().enumerate() {
-        if fb.cx.is_finite()
-            && fb.cy.is_finite()
-            && fb.w.is_finite()
-            && fb.h.is_finite()
-            && fb.w > 0.0
-            && fb.h > 0.0
-        {
+        if box_is_finite(fb) && fb.w > 0.0 && fb.h > 0.0 {
             *class_counts.entry(fb.class_id).or_insert(0) += 1;
             valid.push((idx, fb.class_id, fb.w * fb.h));
         }
@@ -284,10 +289,7 @@ fn corrupt_frames_inner(
                         let start = (rng.next_u64() as usize) % n_boxes;
                         for k in 0..target_n {
                             let fb = &sample_boxes[(start + k) % n_boxes];
-                            if fb.cx.is_finite()
-                                && fb.cy.is_finite()
-                                && fb.w.is_finite()
-                                && fb.h.is_finite()
+                            if box_is_finite(fb)
                                 && let Some(rect) = box_to_padded_rect(fb, wf, hf, 1.0)
                             {
                                 rects.push(rect);
@@ -357,13 +359,8 @@ fn corrupt_frames_inner(
             let mut fill_buf = vec![0.0f32; b * plane];
             for (bi, plan) in occ_plans.into_iter().enumerate() {
                 if let Some((fill_val, rects)) = plan {
-                    let base = bi * plane;
-                    for (x0, y0, x1_r, y1_r) in rects {
-                        for py in y0..y1_r {
-                            let (start, end) = (base + py * w + x0, base + py * w + x1_r);
-                            keep_mask[start..end].fill(0.0);
-                            fill_buf[start..end].fill(fill_val);
-                        }
+                    for rect in rects {
+                        fill_rect_plane(&mut keep_mask, &mut fill_buf, bi * plane, w, rect, fill_val);
                     }
                 }
             }
@@ -371,7 +368,7 @@ fn corrupt_frames_inner(
             let f_t = to_device_f32(&fill_buf, [b, 1, h, w], device)?;
             y = y.mul(&m_t)?.add(&f_t)?;
         }
-        Ok(if orig_dt == DType::F32 { y } else { y.to_dtype(orig_dt)? })
+        match_dtype(&y, orig_dt)
     })?;
 
     Ok((out, corrupted_mask))
@@ -482,12 +479,14 @@ pub fn corrupt_span_with_fixed_rects(
                 continue;
             }
             any_masked = true;
-            let base = (bi * num_slots + slot) * plane;
-            for py in y0..y1_r {
-                let (start, end) = (base + py * w + x0, base + py * w + x1_r);
-                keep_mask[start..end].fill(0.0);
-                fill_buf[start..end].fill(eff_fill);
-            }
+            fill_rect_plane(
+                &mut keep_mask,
+                &mut fill_buf,
+                (bi * num_slots + slot) * plane,
+                w,
+                (x0, y0, x1_r, y1_r),
+                eff_fill,
+            );
         }
     }
 
@@ -501,8 +500,7 @@ pub fn corrupt_span_with_fixed_rects(
         let y = detach_f32(frames)?.contiguous()?.reshape([total_planes, c_z, h, w])?;
         let m_t = to_device_f32(&keep_mask, [total_planes, 1, h, w], device)?;
         let f_t = to_device_f32(&fill_buf, [total_planes, 1, h, w], device)?;
-        let masked = y.mul(&m_t)?.add(&f_t)?.reshape([b, c_total, h, w])?;
-        Ok(if orig_dt == DType::F32 { masked } else { masked.to_dtype(orig_dt)? })
+        match_dtype(&y.mul(&m_t)?.add(&f_t)?.reshape([b, c_total, h, w])?, orig_dt)
     })?;
     Ok((out, true))
 }

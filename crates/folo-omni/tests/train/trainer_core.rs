@@ -14,7 +14,6 @@ use folo_omni::{
     OmniTrainer, load_omni_weights,
 };
 use folo_test_support::TestDir;
-use folo_vision::boxes::Xyxy;
 use folo_vision::loss::{ImageTargets, LossConfig, detection_loss};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldOptimizerChoice};
 
@@ -32,12 +31,9 @@ fn joint_convergence_checkpoint_and_gate_clamp() {
     let train_ds = make_arena_world_ds(&ds_dir, 2, 3, true, 77);
     let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true);
     let model = new_model(mcfg, 1);
-    {
-        let _ng = no_grad();
-        let g = model.predictive_gate.as_ref().unwrap();
-        g.p3.gamma.copy_from(&Tensor::full(g.p3.gamma.dims(), -0.35)).unwrap();
-        g.p4.gamma.copy_from(&Tensor::full(g.p4.gamma.dims(), 1.45)).unwrap();
-    }
+    let g = model.predictive_gate.as_ref().unwrap();
+    common::copy_no_grad(&g.p3.gamma, &Tensor::full(g.p3.gamma.dims(), -0.35));
+    common::copy_no_grad(&g.p4.gamma, &Tensor::full(g.p4.gamma.dims(), 1.45));
     let cfg = OmniTrainConfig {
         lr0: 2.5e-3,
         warmup_epochs: 1.0,
@@ -115,17 +111,26 @@ fn sota_v2_adaptive_balance_convergence_and_validation() {
     assert_eq!(reports.len(), EPOCHS as usize);
     let mid = &reports[reports.len() / 2 - 1];
     let last = reports.last().unwrap();
-    let f3_flow = reports[..3].iter().map(|r| r.train_loss.flow).sum::<f32>() / 3.0;
-    let l3_flow = reports[reports.len() - 3..].iter().map(|r| r.train_loss.flow).sum::<f32>() / 3.0;
-    let f3_det = reports[..3].iter().map(|r| r.train_loss.det).sum::<f32>() / 3.0;
-    let l3_det = reports[reports.len() - 3..].iter().map(|r| r.train_loss.det).sum::<f32>() / 3.0;
+    let mean3 = |sl: &[folo_omni::OmniEpochReport], f: fn(&folo_omni::OmniEpochReport) -> f32| {
+        sl.iter().map(f).sum::<f32>() / 3.0
+    };
+    let (f3_flow, l3_flow) = (
+        mean3(&reports[..3], |r| r.train_loss.flow),
+        mean3(&reports[reports.len() - 3..], |r| r.train_loss.flow),
+    );
+    let (f3_det, l3_det) = (
+        mean3(&reports[..3], |r| r.train_loss.det),
+        mean3(&reports[reports.len() - 3..], |r| r.train_loss.det),
+    );
     assert!(
         l3_flow < f3_flow * 0.85 && l3_det < f3_det * 0.70,
         "first/last three epochs: flow {f3_flow} -> {l3_flow}, det {f3_det} -> {l3_det}"
     );
-    assert!(last.val_psnr_1step.unwrap() > 18.0);
-    assert!(last.val_det_loss.unwrap() < mid.val_det_loss.unwrap());
-    assert!(last.val_map50.unwrap() > 0.30);
+    assert!(
+        last.val_psnr_1step.unwrap() > 18.0
+            && last.val_det_loss.unwrap() < mid.val_det_loss.unwrap()
+            && last.val_map50.unwrap() > 0.30
+    );
 }
 
 #[test]
@@ -159,17 +164,12 @@ fn temporal_prior_beats_stateless_detection_under_blackout() {
     let trained = occ_tr.into_model();
     trained.eval();
     let g = trained.predictive_gate.as_ref().unwrap();
-    assert!(
-        g.p3.gamma
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .chain(g.p4.gamma.to_vec::<f32>().unwrap())
-            .chain(g.p5.gamma.to_vec::<f32>().unwrap())
-            .map(f32::abs)
-            .fold(0.0f32, f32::max)
-            > 1e-4
-    );
+    let max_gamma = [&g.p3.gamma, &g.p4.gamma, &g.p5.gamma]
+        .into_iter()
+        .flat_map(|t| t.to_vec::<f32>().unwrap())
+        .map(f32::abs)
+        .fold(0.0f32, f32::max);
+    assert!(max_gamma > 1e-4);
 
     let batch = first_world_batch(occ_ds, 8, true, false, false, 0);
     let [b, t, c, h, w] = batch.shape;
@@ -184,16 +184,11 @@ fn temporal_prior_beats_stateless_detection_under_blackout() {
         .map(|bi| {
             let mut it = ImageTargets::default();
             for fb in &batch.frame_boxes.as_ref().unwrap()[bi][2] {
-                let (x1, y1) = (
-                    ((fb.cx - fb.w * 0.5) * 32.0).clamp(0.0, 32.0),
-                    ((fb.cy - fb.h * 0.5) * 32.0).clamp(0.0, 32.0),
-                );
-                let (x2, y2) = (
-                    ((fb.cx + fb.w * 0.5) * 32.0).clamp(0.0, 32.0),
-                    ((fb.cy + fb.h * 0.5) * 32.0).clamp(0.0, 32.0),
-                );
-                if x2 > x1 && y2 > y1 {
-                    it.boxes.push(Xyxy::new(x1, y1, x2, y2));
+                let b = folo_vision::Cxcywh::new(fb.cx * 32.0, fb.cy * 32.0, fb.w * 32.0, fb.h * 32.0)
+                    .to_xyxy()
+                    .clip(32.0, 32.0);
+                if b.x2 > b.x1 && b.y2 > b.y1 {
+                    it.boxes.push(b);
                     it.labels.push(fb.class_id);
                 }
             }
@@ -217,13 +212,15 @@ fn temporal_prior_beats_stateless_detection_under_blackout() {
             .future_pyramid
             .unwrap();
         let x_occ = Tensor::zeros_with([b, c, h, w], DType::F32, Device::Cpu).unwrap();
-        let (h_st, _, _) = trained.forward_vision(&x_occ).unwrap();
-        let (h_tm, _, _) = trained.forward_vision_with_prior(&x_occ, &prior).unwrap();
-        let lcfg = LossConfig::default();
-        let l_st =
-            detection_loss(&h_st.box_raw, &h_st.cls_raw, &h_st.anchors, &targets, &lcfg).unwrap().total_value;
-        let l_tm =
-            detection_loss(&h_tm.box_raw, &h_tm.cls_raw, &h_tm.anchors, &targets, &lcfg).unwrap().total_value;
+        let det_l = |h: &folo_vision::model::v2::HeadOutputV2| {
+            detection_loss(&h.box_raw, &h.cls_raw, &h.anchors, &targets, &LossConfig::default())
+                .unwrap()
+                .total_value
+        };
+        let (l_st, l_tm) = (
+            det_l(&trained.forward_vision(&x_occ).unwrap().0),
+            det_l(&trained.forward_vision_with_prior(&x_occ, &prior).unwrap().0),
+        );
         assert!(l_tm < l_st, "temporal prior ({l_tm}) must beat stateless ({l_st}) under blackout");
     }
 }
@@ -430,31 +427,38 @@ fn check_world_resume(tag: &str, optimizer: WorldOptimizerChoice, cfg: OmniTrain
     }
     let mut tb2 = OmniTrainer::resume(&ckpt, train_ds, None, Some(run_b.path().to_path_buf())).unwrap();
     let sum_b2 = tb2.run(None, None).unwrap();
-    assert_eq!(sum_b2.steps_completed, sum_a.steps_completed);
-    assert_eq!(sum_a.epoch_reports.len(), 2);
-    assert_eq!(sum_b1.epoch_reports.len(), 1);
-    assert_eq!(sum_b2.epoch_reports.len(), 1);
+    assert_eq!(
+        (
+            sum_b2.steps_completed,
+            sum_a.epoch_reports.len(),
+            sum_b1.epoch_reports.len(),
+            sum_b2.epoch_reports.len()
+        ),
+        (sum_a.steps_completed, 2, 1, 1)
+    );
     assert_eq!(sum_b2.steps_completed, 2 * sum_b1.steps_completed);
     let tb2_sf = tb2.self_forcing_replacements();
     if cfg.self_forcing_prob > 0.0 {
-        assert!(tb2_sf > 0, "{tag} Self-Forcing must replace at least one context frame after checkpoint");
-        assert_eq!(ta.self_forcing_replacements(), tb1_sf + tb2_sf);
+        assert!(tb2_sf > 0 && ta.self_forcing_replacements() == tb1_sf + tb2_sf);
     } else {
-        assert_eq!(tb2_sf, 0);
-        assert_eq!(ta.self_forcing_replacements(), 0);
+        assert_eq!((tb2_sf, ta.self_forcing_replacements()), (0, 0));
     }
     for (a, b) in sum_a.epoch_reports.iter().zip(sum_b1.epoch_reports.iter().chain(&sum_b2.epoch_reports)) {
         assert_eq!(a.epoch, b.epoch);
         let (la, lb) = (a.train_loss, b.train_loss);
         assert!(la.is_finite() && lb.is_finite());
-        assert_eq!(la.total.to_bits(), lb.total.to_bits(), "{tag} ep {}", a.epoch);
-        assert_eq!(la.flow.to_bits(), lb.flow.to_bits());
-        assert_eq!(la.det.to_bits(), lb.det.to_bits());
-        assert_eq!(la.future_det.to_bits(), lb.future_det.to_bits());
-        assert_eq!(la.temporal_det.to_bits(), lb.temporal_det.to_bits());
-        assert_eq!(la.perceptual.to_bits(), lb.perceptual.to_bits());
-        assert_eq!(la.straightness.to_bits(), lb.straightness.to_bits());
-        assert_eq!(la.shortcut.to_bits(), lb.shortcut.to_bits());
+        for (va, vb) in [
+            (la.total, lb.total),
+            (la.flow, lb.flow),
+            (la.det, lb.det),
+            (la.future_det, lb.future_det),
+            (la.temporal_det, lb.temporal_det),
+            (la.perceptual, lb.perceptual),
+            (la.straightness, lb.straightness),
+            (la.shortcut, lb.shortcut),
+        ] {
+            assert_eq!(va.to_bits(), vb.to_bits(), "{tag} ep {}", a.epoch);
+        }
         if cfg.objective.perceptual_loss_weight > 0.0 {
             assert!(la.perceptual > 0.0);
         }
@@ -584,12 +588,7 @@ fn gpu_breakout_baseline_vs_sota_convergence_check() {
     let to_truths = |fbs: &[FrameBox]| -> Vec<Truth> {
         fbs.iter()
             .map(|b| Truth {
-                bbox: Xyxy::new(
-                    (b.cx - b.w * 0.5) * 64.0,
-                    (b.cy - b.h * 0.5) * 64.0,
-                    (b.cx + b.w * 0.5) * 64.0,
-                    (b.cy + b.h * 0.5) * 64.0,
-                ),
+                bbox: folo_vision::Cxcywh::new(b.cx * 64.0, b.cy * 64.0, b.w * 64.0, b.h * 64.0).to_xyxy(),
                 class: b.class_id,
             })
             .collect()
@@ -648,20 +647,14 @@ fn gpu_breakout_baseline_vs_sota_convergence_check() {
         )
         .unwrap();
         let nms = NmsConfig::val();
-        let (mut ev_c, mut ev_1, mut ev_4, mut ev_on, mut ev_off) = (
-            Evaluator::new(classes.len()),
-            Evaluator::new(classes.len()),
-            Evaluator::new(classes.len()),
-            Evaluator::new(classes.len()),
-            Evaluator::new(classes.len()),
-        );
+        let [mut ev_c, mut ev_1, mut ev_4, mut ev_on, mut ev_off] =
+            std::array::from_fn(|_| Evaluator::new(classes.len()));
         let black = Image::new(64, 64, [0, 0, 0]);
-        let mut td_on = TemporalDetectEngine::new(best.clone_weights().unwrap(), nms.clone(), 0.5)
-            .unwrap()
-            .with_predictive_fusion(true);
-        let mut td_off = TemporalDetectEngine::new(best.clone_weights().unwrap(), nms.clone(), 0.5)
-            .unwrap()
-            .with_predictive_fusion(false);
+        let mut tds = [true, false].map(|pf| {
+            TemporalDetectEngine::new(best.clone_weights().unwrap(), nms.clone(), 0.5)
+                .unwrap()
+                .with_predictive_fusion(pf)
+        });
         let mut r_eng = OmniRolloutEngine::new(best.clone_weights().unwrap(), sample, 11).unwrap();
         for ep in 0..val_ds.len() {
             let eb = &val_boxes.episodes[val_ds.episode_id(ep)];
@@ -675,45 +668,30 @@ fn gpu_breakout_baseline_vs_sota_convergence_check() {
                 r_eng.reset_frames(&fs[0..4], Some(11 + ep as u64)).unwrap();
                 for hs in 1..=4 {
                     let step = r_eng.step(&Action::Discrete(tr.actions_discrete[3 + hs - 1])).unwrap();
-                    if hs == 1 {
-                        ev_1.add_image(
-                            &step.anticipated_detections(r_eng.model(), &nms, 0.5).unwrap(),
-                            &to_truths(&eb[4]),
-                        );
-                    }
-                    if hs == 4 {
-                        ev_4.add_image(
-                            &step.anticipated_detections(r_eng.model(), &nms, 0.5).unwrap(),
-                            &to_truths(&eb[7]),
-                        );
+                    if matches!(hs, 1 | 4) {
+                        let dets = step.anticipated_detections(r_eng.model(), &nms, 0.5).unwrap();
+                        (if hs == 1 { &mut ev_1 } else { &mut ev_4 })
+                            .add_image(&dets, &to_truths(&eb[3 + hs]));
                     }
                 }
             }
             if fs.len() >= 10 {
-                let _ = td_on.reset(&fs[0], 11 + ep as u64).unwrap();
-                let _ = td_off.reset(&fs[0], 11 + ep as u64).unwrap();
-                for fi in 1..6 {
-                    let a = Action::Discrete(tr.actions_discrete[fi - 1]);
-                    let _ = td_on.detect_next(&fs[fi], Some(&a)).unwrap();
-                    let _ = td_off.detect_next(&fs[fi], Some(&a)).unwrap();
-                }
-                let _ = td_on.detect_next(&black, Some(&Action::Discrete(tr.actions_discrete[5]))).unwrap();
-                let _ = td_off.detect_next(&black, Some(&Action::Discrete(tr.actions_discrete[5]))).unwrap();
                 let gt7 = to_truths(&eb[7]);
-                ev_on.add_image(
-                    &td_on
-                        .detect_next(&black, Some(&Action::Discrete(tr.actions_discrete[6])))
-                        .unwrap()
-                        .detections,
-                    &gt7,
-                );
-                ev_off.add_image(
-                    &td_off
-                        .detect_next(&black, Some(&Action::Discrete(tr.actions_discrete[6])))
-                        .unwrap()
-                        .detections,
-                    &gt7,
-                );
+                for (td, ev) in tds.iter_mut().zip([&mut ev_on, &mut ev_off]) {
+                    let _ = td.reset(&fs[0], 11 + ep as u64).unwrap();
+                    for fi in 1..6 {
+                        let _ = td
+                            .detect_next(&fs[fi], Some(&Action::Discrete(tr.actions_discrete[fi - 1])))
+                            .unwrap();
+                    }
+                    let _ = td.detect_next(&black, Some(&Action::Discrete(tr.actions_discrete[5]))).unwrap();
+                    ev.add_image(
+                        &td.detect_next(&black, Some(&Action::Discrete(tr.actions_discrete[6])))
+                            .unwrap()
+                            .detections,
+                        &gt7,
+                    );
+                }
             }
         }
         let psnrs: Vec<f32> = w_eval.report.rollout.iter().filter_map(|m| m.psnr).collect();

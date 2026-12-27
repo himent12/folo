@@ -230,6 +230,11 @@ pub(crate) fn map_future_pyramid(
 }
 
 #[inline]
+pub(super) fn pack_flags(bits: &[bool]) -> u64 {
+    bits.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i))
+}
+
+#[inline]
 pub(crate) fn push_opt_input<'a>(inputs: &mut Vec<&'a Tensor>, t: Option<&'a Tensor>) -> Option<usize> {
     let tensor = t?;
     let idx = inputs.len();

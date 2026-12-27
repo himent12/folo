@@ -89,40 +89,26 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
     assert!(jv[14 * 32 + 14] > jv[0] * 2.0);
 
     // Edge cases: zero-dim reject, F16 zero-weight detached F32, 1e37 overflow-free, all-zero -> 1.0, NaN propagates.
+    let (z14, o14) = (Tensor::zeros([1, 1, 4, 4]), Tensor::ones([1, 1, 4, 4]));
+    let comb = |a: &Tensor, b: &Tensor, w: f32| combine_object_and_motion_weight_map(a, b, w).unwrap();
     assert!(
         combine_object_and_motion_weight_map(&Tensor::zeros([0, 1, 4, 4]), &Tensor::zeros([0, 1, 4, 4]), 1.0)
             .is_err()
     );
-    let f16_base = Tensor::ones([1, 1, 4, 4]).to_dtype(DType::F16).unwrap().requires_grad_();
-    let out0 = combine_object_and_motion_weight_map(&f16_base, &Tensor::zeros([1, 1, 4, 4]), 0.0).unwrap();
-    assert_eq!(out0.dtype(), DType::F32);
-    assert!(!out0.requires_grad());
+    let out0 = comb(&o14.to_dtype(DType::F16).unwrap().requires_grad_(), &z14, 0.0);
+    assert!(out0.dtype() == DType::F32 && !out0.requires_grad());
     let mut spike = vec![0.0f32; 16];
     spike[5] = 1.0;
-    let out_huge = combine_object_and_motion_weight_map(
-        &Tensor::ones([1, 1, 4, 4]),
-        &Tensor::from_vec(spike, [1, 1, 4, 4]).unwrap(),
-        1e37,
-    )
-    .unwrap()
-    .to_vec::<f32>()
-    .unwrap();
+    let out_huge = comb(&o14, &Tensor::from_vec(spike, [1, 1, 4, 4]).unwrap(), 1e37).to_vec::<f32>().unwrap();
     assert!(out_huge.iter().all(|v| v.is_finite()) && (out_huge[5] - 16.0).abs() < 1e-4);
-    let out_z =
-        combine_object_and_motion_weight_map(&Tensor::zeros([1, 1, 4, 4]), &Tensor::zeros([1, 1, 4, 4]), 2.0)
-            .unwrap()
+    assert!(comb(&z14, &z14, 2.0).to_vec::<f32>().unwrap().iter().all(|&v| (v - 1.0).abs() < 1e-6));
+    assert!(
+        comb(&Tensor::full([1, 1, 4, 4], f32::NAN), &z14, 2.0)
             .to_vec::<f32>()
-            .unwrap();
-    assert!(out_z.iter().all(|&v| (v - 1.0).abs() < 1e-6));
-    let out_nan = combine_object_and_motion_weight_map(
-        &Tensor::full([1, 1, 4, 4], f32::NAN),
-        &Tensor::zeros([1, 1, 4, 4]),
-        2.0,
-    )
-    .unwrap()
-    .to_vec::<f32>()
-    .unwrap();
-    assert!(out_nan.iter().any(|v| v.is_nan()));
+            .unwrap()
+            .iter()
+            .any(|v| v.is_nan())
+    );
 
     // 3. Pseudo-saliency (divisible + non-divisible [4,4] -> [10,10]).
     let mut s3_data = vec![0.0f32; 2 * 16];
@@ -186,23 +172,12 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
         &gc,
     )
     .unwrap();
-    assert_eq!(
-        laplacian_pyramid_flow_loss(&Tensor::full([1, 3, 16, 16], 0.75), &Tensor::ones([1, 1, 16, 16]))
-            .unwrap()
-            .item::<f32>()
-            .unwrap(),
-        0.0
-    );
-    assert_eq!(
-        laplacian_pyramid_flow_loss(
-            &Tensor::randn([1, 3, 1, 1], 0.0, 0.5, &mut rng),
-            &Tensor::ones([1, 1, 1, 1])
-        )
-        .unwrap()
-        .item::<f32>()
-        .unwrap(),
-        0.0
-    );
+    for (t, w) in [
+        (Tensor::full([1, 3, 16, 16], 0.75), Tensor::ones([1, 1, 16, 16])),
+        (Tensor::randn([1, 3, 1, 1], 0.0, 0.5, &mut rng), Tensor::ones([1, 1, 1, 1])),
+    ] {
+        assert_eq!(laplacian_pyramid_flow_loss(&t, &w).unwrap().item::<f32>().unwrap(), 0.0);
+    }
 
     grad_check_with(
         |xs| Ok(straight_flow_loss(&xs[0], &tgt16, &w16).unwrap()),
@@ -240,11 +215,7 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
 
     // JEPA identical zero/near-zero safety + F16 autocast safety.
     for scale in [1.0f32, 1e-3, 0.0] {
-        let (l3, l4, l5) = (
-            f3.mul_scalar(scale).unwrap().detach().requires_grad_(),
-            f4.mul_scalar(scale).unwrap().detach().requires_grad_(),
-            f5.mul_scalar(scale).unwrap().detach().requires_grad_(),
-        );
+        let [l3, l4, l5] = [&f3, &f4, &f5].map(|t| t.mul_scalar(scale).unwrap().detach().requires_grad_());
         let loss = jepa_future_feat_loss(
             &FuturePyramid { f3: l3.clone(), f4: l4.clone(), f5: l5.clone() },
             &OmniNeckFeatures { n2: None, n3: l3.detach(), n4: l4.detach(), n5: l5.detach() },
@@ -258,30 +229,21 @@ fn flow_motion_laplacian_straight_and_jepa_grad_checks_and_invariants() {
             assert!(gs.get(leaf).unwrap().to_vec::<f32>().unwrap().iter().all(|&v| v == 0.0));
         }
     }
-    let (lf3, lf4, lf5) =
-        (f3.detach().requires_grad_(), f4.detach().requires_grad_(), f5.detach().requires_grad_());
-    let f16_tgt = OmniNeckFeatures {
-        n2: None,
-        n3: jepa_tgt.n3.to_dtype(DType::F16).unwrap(),
-        n4: jepa_tgt.n4.to_dtype(DType::F16).unwrap(),
-        n5: jepa_tgt.n5.to_dtype(DType::F16).unwrap(),
-    };
+    let [lf3, lf4, lf5] = [&f3, &f4, &f5].map(|t| t.detach().requires_grad_());
+    let f16 = |t: &Tensor| t.to_dtype(DType::F16).unwrap();
+    let f16_tgt =
+        OmniNeckFeatures { n2: None, n3: f16(&jepa_tgt.n3), n4: f16(&jepa_tgt.n4), n5: f16(&jepa_tgt.n5) };
     let f16_loss = {
         let _amp = autocast();
         jepa_future_feat_loss(
-            &FuturePyramid {
-                f3: lf3.to_dtype(DType::F16).unwrap(),
-                f4: lf4.to_dtype(DType::F16).unwrap(),
-                f5: lf5.to_dtype(DType::F16).unwrap(),
-            },
+            &FuturePyramid { f3: f16(&lf3), f4: f16(&lf4), f5: f16(&lf5) },
             &f16_tgt,
-            &w4d.to_dtype(DType::F16).unwrap(),
+            &f16(&w4d),
             0.5,
         )
         .unwrap()
     };
-    assert_eq!(f16_loss.dtype(), DType::F32);
-    assert!(f16_loss.item::<f32>().unwrap().is_finite());
+    assert!(f16_loss.dtype() == DType::F32 && f16_loss.item::<f32>().unwrap().is_finite());
     let f16_gs = f16_loss.backward().unwrap();
     for leaf in [&lf3, &lf4, &lf5] {
         assert!(f16_gs.get(leaf).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
@@ -462,15 +424,13 @@ fn corruption_knockout_eps_free_small_box_and_config_validation() {
     let (cb, db) = corrupt_target_frames(&x1, 1.0, &mut Rng::seed(42)).unwrap();
     assert!(da && db);
     assert_bits_eq(&ca, &cb, "corrupt deterministic");
-    assert!(!corrupt_target_frames(&Tensor::zeros([2, 3, 0, 8]), 1.0, &mut Rng::seed(1)).unwrap().1);
-    assert!(!corrupt_target_frames(&Tensor::zeros([2, 3, 8, 0]), 1.0, &mut Rng::seed(2)).unwrap().1);
+    for (s, seed) in [([2, 3, 0, 8], 1), ([2, 3, 8, 0], 2)] {
+        assert!(!corrupt_target_frames(&Tensor::zeros(s), 1.0, &mut Rng::seed(seed)).unwrap().1);
+    }
 
     let bright = Tensor::full([4, 3, 64, 64], 0.8);
-    let ball = mk_box(0, 0.5, 0.5, 4.0 / 64.0, 4.0 / 64.0);
-    let mut sb = vec![ball];
-    for i in 0..8 {
-        sb.push(mk_box(1, 0.1 + i as f32 * 0.1, 0.15, 8.0 / 64.0, 6.0 / 64.0));
-    }
+    let mut sb = vec![mk_box(0, 0.5, 0.5, 4.0 / 64.0, 4.0 / 64.0)];
+    sb.extend((0..8).map(|i| mk_box(1, 0.1 + i as f32 * 0.1, 0.15, 8.0 / 64.0, 6.0 / 64.0)));
     let boxes = vec![sb; 4];
     assert!(corrupt_target_frames_with_boxes(&bright, Some(&boxes[..2]), 1.0, &mut Rng::seed(1)).is_err());
     let (leg, ld) =
@@ -511,16 +471,14 @@ fn corruption_knockout_eps_free_small_box_and_config_validation() {
     let sl = 3 * 8 * 8;
     let raw: Vec<f32> = (0..16 * sl).map(|i| if i % 2 == 0 { 2.5 } else { -3.0 }).collect();
     let x_big = Tensor::from_slice(&raw, [16, 3, 8, 8]).unwrap();
-    let px_v = corrupt_target_frames_with_boxes_in_space(&x_big, None, 0.5, true, &mut Rng::seed(1234))
-        .unwrap()
-        .0
-        .to_vec::<f32>()
-        .unwrap();
-    let lat_v = corrupt_target_frames_with_boxes_in_space(&x_big, None, 0.5, false, &mut Rng::seed(1234))
-        .unwrap()
-        .0
-        .to_vec::<f32>()
-        .unwrap();
+    let corrupt_v = |t: &Tensor, p: f32, px: bool, seed: u64| {
+        corrupt_target_frames_with_boxes_in_space(t, None, p, px, &mut Rng::seed(seed))
+            .unwrap()
+            .0
+            .to_vec::<f32>()
+            .unwrap()
+    };
+    let (px_v, lat_v) = (corrupt_v(&x_big, 0.5, true, 1234), corrupt_v(&x_big, 0.5, false, 1234));
     assert!((0..16).any(|bi| {
         raw[bi * sl..(bi + 1) * sl]
             .iter()
@@ -535,17 +493,7 @@ fn corruption_knockout_eps_free_small_box_and_config_validation() {
                 .zip(&lat_v[bi * sl..(bi + 1) * sl])
                 .all(|(a, b)| (a - b).abs() > 1e-7)
     }));
-    let pos_lat = corrupt_target_frames_with_boxes_in_space(
-        &Tensor::full([16, 3, 8, 8], 2.0),
-        None,
-        1.0,
-        false,
-        &mut Rng::seed(999),
-    )
-    .unwrap()
-    .0
-    .to_vec::<f32>()
-    .unwrap();
+    let pos_lat = corrupt_v(&Tensor::full([16, 3, 8, 8], 2.0), 1.0, false, 999);
     assert!(pos_lat.contains(&0.0) && pos_lat.iter().all(|&v| v > -0.5));
 
     // 2. Default eps_free + R-PIoU rescues tiny 4x4 boxes on 64x64 + gamma param group no-decay.

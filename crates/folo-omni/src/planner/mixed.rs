@@ -417,7 +417,7 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                 (0..chunk_n_pol).map(|_| Vec::with_capacity(horizon)).collect();
             for h in 0..horizon {
                 step_actions.clear();
-                let chosen = choose_policy_step_actions(
+                for (slot, act) in choose_policy_step_actions(
                     ctx.engine,
                     ac,
                     root_cache,
@@ -427,8 +427,10 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                     chunk_n_pol,
                     include_greedy,
                     rng,
-                )?;
-                for (slot, act) in chosen.into_iter().enumerate() {
+                )?
+                .into_iter()
+                .enumerate()
+                {
                     pol_seqs[slot].push(act.clone());
                     step_actions.push(act);
                 }
@@ -481,7 +483,7 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
         for h in 0..horizon {
             step_actions.clear();
             if chunk_n_pol > 0 {
-                let chosen = choose_policy_step_actions(
+                for (slot, act) in choose_policy_step_actions(
                     engine,
                     ac,
                     root_cache,
@@ -491,8 +493,10 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                     chunk_n_pol,
                     include_greedy,
                     rng,
-                )?;
-                for (slot, act) in chosen.into_iter().enumerate() {
+                )?
+                .into_iter()
+                .enumerate()
+                {
                     pol_seqs[slot].push(act.clone());
                     step_actions.push(act);
                 }

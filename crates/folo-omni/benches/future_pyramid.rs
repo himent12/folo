@@ -10,6 +10,9 @@ fn main() -> folo_omni::Result<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+mod common;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::hint::black_box;
     use std::time::Instant;
@@ -60,19 +63,13 @@ mod native {
             let cond = Tensor::randn([batch, spec.cond_dim], 0.0, 1.0, &mut rng);
             let run = |i| if i == 0 { baseline(&adapter, &d3, &cond) } else { adapter.forward(&d3, &cond) };
             let (max, rel) = compare(run(0)?, run(1)?)?;
-            let mut times = [[0.0; 21]; 2];
-            for rep in 0..24 {
-                for i in [rep % 2, 1 - rep % 2] {
-                    let start = Instant::now();
-                    black_box(run(i)?);
-                    if rep >= 3 {
-                        times[i][rep - 3] = start.elapsed().as_secs_f64() * 1e3;
-                    }
-                }
+            for _ in 0..3 {
+                let _ = black_box((run(0)?, run(1)?));
             }
-            let [old, new] = times.map(|mut ms| {
-                ms.sort_by(f64::total_cmp);
-                ms[ms.len() / 2]
+            let (old, new) = super::common::paired_medians(21, |is_new| {
+                let start = Instant::now();
+                let _ = black_box(run(usize::from(is_new)).unwrap());
+                start.elapsed().as_secs_f64() * 1e3
             });
             println!(
                 "B={batch} {width}x{height} medians {old:.3} -> {new:.3} ms ({:.2}x) max_abs={max:.3e} rel_l2={rel:.3e}",

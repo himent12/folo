@@ -53,19 +53,23 @@ fn landscape_and_portrait_tile_coverage_and_exact_unmapping() {
         assert_tiles_cover_image(&out.tiles, img_w, img_h);
         assert_dets_in_bounds(&out.detections, img_w, img_h, "rect-aspect");
 
+        let check_unmap =
+            |src_box: [f32; 4], lb: &Letterbox, tile: Option<TileRect>, want: [f32; 4], lbl: &str| {
+                let [mx1, my1, mx2, my2] = lb.map_xyxy(src_box);
+                let mapped =
+                    unmap_tile_detections(&[det_xyxy(mx1, my1, mx2, my2, 0.9, 1)], lb, tile, [img_w, img_h])
+                        .unwrap();
+                assert_eq!(mapped.len(), 1);
+                assert_box_close(
+                    mapped[0].bbox,
+                    folo_vision::boxes::Xyxy::new(want[0], want[1], want[2], want[3]),
+                    1e-3,
+                    lbl,
+                );
+            };
         let full_lb = Letterbox::compute(img_w, img_h, model_hw[0] as u32, model_hw[1] as u32, &opts);
         let probe = [img_w as f32 * 0.2, img_h as f32 * 0.65, img_w as f32 * 0.85, img_h as f32 * 0.9];
-        let [mx1, my1, mx2, my2] = full_lb.map_xyxy(probe);
-        let mapped =
-            unmap_tile_detections(&[det_xyxy(mx1, my1, mx2, my2, 0.91, 2)], &full_lb, None, [img_w, img_h])
-                .unwrap();
-        assert_eq!(mapped.len(), 1);
-        assert_box_close(
-            mapped[0].bbox,
-            folo_vision::boxes::Xyxy::new(probe[0], probe[1], probe[2], probe[3]),
-            1e-3,
-            "full_lb",
-        );
+        check_unmap(probe, &full_lb, None, probe, "full_lb");
 
         let last_tile = *out.tiles.last().unwrap();
         let tile_lb = Letterbox::compute(
@@ -81,24 +85,12 @@ fn landscape_and_portrait_tile_coverage_and_exact_unmapping() {
             last_tile.width as f32 * 0.75,
             last_tile.height as f32 * 0.9,
         ];
-        let [tx1, ty1, tx2, ty2] = tile_lb.map_xyxy(local);
-        let mapped_tile = unmap_tile_detections(
-            &[det_xyxy(tx1, ty1, tx2, ty2, 0.88, 1)],
+        let (ox, oy) = (last_tile.x as f32, last_tile.y as f32);
+        check_unmap(
+            local,
             &tile_lb,
             Some(last_tile),
-            [img_w, img_h],
-        )
-        .unwrap();
-        assert_eq!(mapped_tile.len(), 1);
-        assert_box_close(
-            mapped_tile[0].bbox,
-            folo_vision::boxes::Xyxy::new(
-                last_tile.x as f32 + local[0],
-                last_tile.y as f32 + local[1],
-                last_tile.x as f32 + local[2],
-                last_tile.y as f32 + local[3],
-            ),
-            1e-3,
+            [ox + local[0], oy + local[1], ox + local[2], oy + local[3]],
             "tile_lb",
         );
     }
@@ -252,23 +244,23 @@ fn validation_rejects_invalid_configs_alpha_nms_and_images() {
     let img = make_test_image(64, 64, 1);
     let nms = NmsConfig::default();
 
+    let ok_cfg = OmniTileConfig::new(32, 32);
     for bad_cfg in [
         OmniTileConfig::new(0, 32),
         OmniTileConfig::new(32, 0),
-        OmniTileConfig::new(32, 32).with_overlap(-0.1, 0.2),
-        OmniTileConfig::new(32, 32).with_overlap(1.0, 0.2),
-        OmniTileConfig::new(32, 32).with_overlap(0.2, f32::NAN),
-        OmniTileConfig::new(32, 32).with_batch_tiles(0),
-        OmniTileConfig::new(32, 32).with_merge_threshold(-0.01),
-        OmniTileConfig::new(32, 32).with_merge_threshold(1.01),
-        OmniTileConfig::new(32, 32).with_merge_threshold(f32::NAN),
-        OmniTileConfig::new(32, 32).with_max_det(0),
+        ok_cfg.clone().with_overlap(-0.1, 0.2),
+        ok_cfg.clone().with_overlap(1.0, 0.2),
+        ok_cfg.clone().with_overlap(0.2, f32::NAN),
+        ok_cfg.clone().with_batch_tiles(0),
+        ok_cfg.clone().with_merge_threshold(-0.01),
+        ok_cfg.clone().with_merge_threshold(1.01),
+        ok_cfg.clone().with_merge_threshold(f32::NAN),
+        ok_cfg.clone().with_max_det(0),
     ] {
         assert!(
             bad_cfg.validate().is_err() && detect_image_tiled(&model, &img, &nms, 0.5, &bad_cfg).is_err()
         );
     }
-    let ok_cfg = OmniTileConfig::new(32, 32);
     for bad_alpha in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(detect_image_tiled(&model, &img, &nms, bad_alpha, &ok_cfg).is_err());
     }

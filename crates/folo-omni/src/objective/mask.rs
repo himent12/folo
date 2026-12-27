@@ -6,7 +6,7 @@ use folo_data::world::FrameBox;
 use rayon::prelude::*;
 
 use super::loss_helpers::detach_f32;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, check_mul_usize, check_nonneg_f32, ensure_omni};
 
 /// Combine per-sample current-frame and target-frame [`FrameBox`] slices into a single unified list
 /// per batch sample so moving objects receive spatial boost at both their `t` and `t+1` positions.
@@ -119,11 +119,6 @@ fn rasterize_sample_weights_roi(
     dst.iter().map(|&v| f64::from(v)).sum()
 }
 
-fn check_nonneg_finite(val: f32, name: &str, caller: &str) -> Result<()> {
-    ensure_omni!(val.is_finite() && val >= 0.0, "{caller}: {name} must be finite and >= 0.0, got {val}");
-    Ok(())
-}
-
 fn dims4_pos(t: &Tensor, label: &str, caller: &str) -> Result<(usize, usize, usize, usize)> {
     let (b, c, h, w) = expect_dims!(t, dims4, "{caller}: expected 4-D {label}")?;
     ensure_omni!(b > 0 && c > 0 && h > 0 && w > 0, "{caller}: non-positive dimensions {:?}", t.dims());
@@ -143,45 +138,41 @@ pub fn build_object_weight_map(
     const C: &str = "build_object_weight_map";
     let b = boxes_per_sample.len();
     ensure_omni!(b > 0 && h > 0 && w > 0, "{C}: batch ({b}), height ({h}), and width ({w}) must be > 0");
-    check_nonneg_finite(obj_flow_weight, "obj_flow_weight", C)?;
-    check_nonneg_finite(feather_px, "feather_px", C)?;
+    check_nonneg_f32(C, "obj_flow_weight", obj_flow_weight)?;
+    check_nonneg_f32(C, "feather_px", feather_px)?;
 
     if obj_flow_weight == 0.0 || !boxes_per_sample.iter().any(|v| !v.is_empty()) {
         return Ok(Tensor::full_with([b, 1, h, w], 1.0, DType::F32, device)?);
     }
 
-    let plane = h
-        .checked_mul(w)
-        .ok_or_else(|| OmniError::Invalid(format!("{C}: spatial size {h}x{w} overflows usize")))?;
-    let total = b
-        .checked_mul(plane)
-        .ok_or_else(|| OmniError::Invalid(format!("{C}: batch size {b} * {plane} overflows usize")))?;
-
+    let plane = check_mul_usize(C, "spatial size", h, w)?;
+    let total = check_mul_usize(C, "batch size", b, plane)?;
     let feather = feather_px.max(0.0);
     let mut weights = vec![1.0f32; total];
     #[cfg(not(target_arch = "wasm32"))]
     let use_par = b >= 2 && total >= 65_536;
-    #[cfg(not(target_arch = "wasm32"))]
-    let sum: f64 = if use_par {
-        let sample_sums: Vec<f64> = weights
-            .par_chunks_mut(plane)
-            .zip(boxes_per_sample.par_iter())
-            .map(|(slice, sb)| rasterize_sample_weights_roi(slice, sb, h, w, feather, obj_flow_weight))
-            .collect();
-        sample_sums.into_iter().sum()
-    } else {
+    let sum: f64 = {
+        #[cfg(not(target_arch = "wasm32"))]
+        if use_par {
+            weights
+                .par_chunks_mut(plane)
+                .zip(boxes_per_sample.par_iter())
+                .map(|(slice, sb)| rasterize_sample_weights_roi(slice, sb, h, w, feather, obj_flow_weight))
+                .sum()
+        } else {
+            weights
+                .chunks_mut(plane)
+                .zip(boxes_per_sample.iter())
+                .map(|(slice, sb)| rasterize_sample_weights_roi(slice, sb, h, w, feather, obj_flow_weight))
+                .sum()
+        }
+        #[cfg(target_arch = "wasm32")]
         weights
             .chunks_mut(plane)
             .zip(boxes_per_sample.iter())
             .map(|(slice, sb)| rasterize_sample_weights_roi(slice, sb, h, w, feather, obj_flow_weight))
             .sum()
     };
-    #[cfg(target_arch = "wasm32")]
-    let sum: f64 = weights
-        .chunks_mut(plane)
-        .zip(boxes_per_sample.iter())
-        .map(|(slice, sb)| rasterize_sample_weights_roi(slice, sb, h, w, feather, obj_flow_weight))
-        .sum();
 
     let inv_mean = (1.0 / (sum / total as f64).max(1e-6)) as f32;
     #[cfg(not(target_arch = "wasm32"))]
@@ -222,8 +213,7 @@ pub fn build_pseudo_saliency_weight_map(
         "{C}: non-positive dimensions s3={:?}, target_hw={target_hw:?}",
         s3_detached.dims()
     );
-    check_nonneg_finite(obj_flow_weight, "obj_flow_weight", C)?;
-
+    check_nonneg_f32(C, "obj_flow_weight", obj_flow_weight)?;
     let device = s3_detached.device();
     if obj_flow_weight == 0.0 {
         return Ok(Tensor::full_with([b, 1, th, tw], 1.0, DType::F32, device)?);
@@ -271,7 +261,7 @@ pub fn combine_object_and_motion_weight_map(
     motion_flow_weight: f32,
 ) -> Result<Tensor> {
     const C: &str = "combine_object_and_motion_weight_map";
-    check_nonneg_finite(motion_flow_weight, "motion_flow_weight", C)?;
+    check_nonneg_f32(C, "motion_flow_weight", motion_flow_weight)?;
     let _ = dims4_pos(base_weight_map, "base_weight_map", C)?;
     ensure_omni!(
         motion_sal.dims() == base_weight_map.dims(),

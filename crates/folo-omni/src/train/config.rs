@@ -96,33 +96,24 @@ pub enum OmniAdaptScope {
 impl OmniAdaptScope {
     /// Returns `true` if the named parameter `name` is trainable under this adaptation scope.
     pub fn trains_param(self, name: &str) -> bool {
+        const BRIDGES: &[&str] =
+            &["object_prior.", "future_adapter.", "predictive_gate.", "bridge_step_mod."];
+        const DYN_NORM: &[&str] = &[
+            "dynamics.cond_embed.",
+            "dynamics.in_conv.",
+            "dynamics.out_conv.",
+            "dynamics.out_norm.",
+            "dynamics.out_film.",
+            "dynamics.reward_done_head.",
+        ];
+        let any_p = |ps: &[&str]| ps.iter().any(|p| name.starts_with(p));
         match self {
             Self::Full => true,
-            Self::DynamicsAndBridgesOnly => {
-                name.starts_with("dynamics.")
-                    || name.starts_with("object_prior.")
-                    || name.starts_with("future_adapter.")
-                    || name.starts_with("predictive_gate.")
-                    || name.starts_with("bridge_step_mod.")
-            }
-            Self::BridgesAndHeadOnly => {
-                name.starts_with("detect_head.")
-                    || name.starts_with("object_prior.")
-                    || name.starts_with("future_adapter.")
-                    || name.starts_with("predictive_gate.")
-                    || name.starts_with("bridge_step_mod.")
-            }
+            Self::DynamicsAndBridgesOnly => name.starts_with("dynamics.") || any_p(BRIDGES),
+            Self::BridgesAndHeadOnly => name.starts_with("detect_head.") || any_p(BRIDGES),
             Self::DynamicsNormAndBridges => {
-                name.starts_with("object_prior.")
-                    || name.starts_with("future_adapter.")
-                    || name.starts_with("predictive_gate.")
-                    || name.starts_with("bridge_step_mod.")
-                    || name.starts_with("dynamics.cond_embed.")
-                    || name.starts_with("dynamics.in_conv.")
-                    || name.starts_with("dynamics.out_conv.")
-                    || name.starts_with("dynamics.out_norm.")
-                    || name.starts_with("dynamics.out_film.")
-                    || name.starts_with("dynamics.reward_done_head.")
+                any_p(BRIDGES)
+                    || any_p(DYN_NORM)
                     || (name.starts_with("dynamics.") && (name.contains(".film.") || name.contains(".norm")))
             }
         }
@@ -457,36 +448,23 @@ impl OmniTrainConfig {
             let mut push_split =
                 |suffix: &str, lr_scale: f64, pred: fn(&str) -> bool, sg: &mut StandardGroups| {
                     let scaled_lr = self.lr0 * lr_scale;
-                    let (s_decay, rem_decay): (Vec<_>, Vec<_>) =
-                        std::mem::take(&mut sg.decay).into_iter().partition(|(n, _)| pred(n));
-                    let (s_bn, rem_bn): (Vec<_>, Vec<_>) =
-                        std::mem::take(&mut sg.bn).into_iter().partition(|(n, _)| pred(n));
-                    let (s_bias, rem_bias): (Vec<_>, Vec<_>) =
-                        std::mem::take(&mut sg.bias).into_iter().partition(|(n, _)| pred(n));
-                    sg.decay = rem_decay;
-                    sg.bn = rem_bn;
-                    sg.bias = rem_bias;
-                    if !s_decay.is_empty() {
-                        extra_groups.push(
-                            folo_nn::optim::ParamGroup::new(format!("decay.{suffix}"), s_decay)
+                    for (kind, bucket, wd) in [
+                        ("decay", &mut sg.decay, Some(self.weight_decay)),
+                        ("bn", &mut sg.bn, None),
+                        ("bias", &mut sg.bias, None),
+                    ] {
+                        let (sel, rem): (Vec<_>, Vec<_>) =
+                            std::mem::take(bucket).into_iter().partition(|(n, _)| pred(n));
+                        *bucket = rem;
+                        if !sel.is_empty() {
+                            let mut pg = folo_nn::optim::ParamGroup::new(format!("{kind}.{suffix}"), sel)
                                 .lr(scaled_lr)
-                                .momentum(0.9)
-                                .weight_decay(self.weight_decay),
-                        );
-                    }
-                    if !s_bn.is_empty() {
-                        extra_groups.push(
-                            folo_nn::optim::ParamGroup::new(format!("bn.{suffix}"), s_bn)
-                                .lr(scaled_lr)
-                                .momentum(0.9),
-                        );
-                    }
-                    if !s_bias.is_empty() {
-                        extra_groups.push(
-                            folo_nn::optim::ParamGroup::new(format!("bias.{suffix}"), s_bias)
-                                .lr(scaled_lr)
-                                .momentum(0.9),
-                        );
+                                .momentum(0.9);
+                            if let Some(w) = wd {
+                                pg = pg.weight_decay(w);
+                            }
+                            extra_groups.push(pg);
+                        }
                     }
                 };
             if use_head_scale {

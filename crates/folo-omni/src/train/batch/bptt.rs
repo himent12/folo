@@ -372,16 +372,7 @@ fn select_pctx_no_grad(
         return Ok(ctx.clone());
     }
     let idx = u32_idx_on(lanes, device)?;
-    Ok(OmniPerceptionContext {
-        n3: ctx.n3.index_select(0, &idx)?,
-        n4: ctx.n4.index_select(0, &idx)?,
-        n5: ctx.n5.index_select(0, &idx)?,
-        s3: ctx.s3.index_select(0, &idx)?,
-        s4: ctx.s4.index_select(0, &idx)?,
-        s5: ctx.s5.index_select(0, &idx)?,
-        delta_n3: ctx.delta_n3.index_select(0, &idx)?,
-        scene_vec: ctx.scene_vec.index_select(0, &idx)?,
-    })
+    ctx.try_map(|t| Ok(t.index_select(0, &idx)?))
 }
 
 fn merge_pctx_no_grad(
@@ -389,19 +380,9 @@ fn merge_pctx_no_grad(
     dirty_ctx: &OmniPerceptionContext,
     merge_idx: &Tensor,
 ) -> Result<OmniPerceptionContext> {
-    let join = |a: &Tensor, b: &Tensor| -> Result<Tensor> {
-        let b_c = if b.dtype() == a.dtype() { b.clone() } else { b.to_dtype(a.dtype())? };
+    clean_ctx.try_zip_map(dirty_ctx, |a, b| {
+        let b_c = match_dtype(b, a.dtype())?;
         Ok(Tensor::cat(&[a.clone(), b_c], 0)?.index_select(0, merge_idx)?)
-    };
-    Ok(OmniPerceptionContext {
-        n3: join(&clean_ctx.n3, &dirty_ctx.n3)?,
-        n4: join(&clean_ctx.n4, &dirty_ctx.n4)?,
-        n5: join(&clean_ctx.n5, &dirty_ctx.n5)?,
-        s3: join(&clean_ctx.s3, &dirty_ctx.s3)?,
-        s4: join(&clean_ctx.s4, &dirty_ctx.s4)?,
-        s5: join(&clean_ctx.s5, &dirty_ctx.s5)?,
-        delta_n3: join(&clean_ctx.delta_n3, &dirty_ctx.delta_n3)?,
-        scene_vec: join(&clean_ctx.scene_vec, &dirty_ctx.scene_vec)?,
     })
 }
 
@@ -561,16 +542,16 @@ fn apply_bptt_self_forcing(
                 merge_rows_at_lanes(gt_last_f32, x_self, selected_lanes, b, device)
             }
         })?;
-        let used_full = if sf_action_drop_prob > 0.0 && l >= 2 {
-            if all_selected {
-                in_act
-            } else {
-                let base = super::align_action_flag_width(prev_act, &in_act, &cfg.action, device)?;
-                merge_rows_at_lanes(base, in_act, selected_lanes, b, device)?
-            }
-        } else {
-            prev_act.clone()
-        };
+        let used_full = super::merge_selected_actions(
+            prev_act,
+            in_act,
+            selected_lanes,
+            all_selected,
+            sf_action_drop_prob > 0.0 && l >= 2,
+            &cfg.action,
+            b,
+            device,
+        )?;
         (frame, next_cache, used_full)
     };
 

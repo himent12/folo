@@ -4,15 +4,14 @@
 
 use std::sync::Arc;
 
-use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
+use folo_core::{Tensor, no_grad};
 use folo_data::{BBox, Dataset, Image, Sample, Split};
 use folo_nn::Module;
 use folo_nn::io::FoloFile;
 use folo_omni::{
     MAX_DFL_MARGIN, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
-    OmniTrainer, OmniWeightsMeta, load_omni_weights, save_omni_weights, transfer_from_world_or_vision,
+    OmniWeightsMeta, load_omni_weights, save_omni_weights, transfer_from_world_or_vision,
 };
 use folo_test_support::TestDir;
 use folo_vision::boxes::Xyxy;
@@ -22,7 +21,7 @@ use folo_world::{OdeSolver, WorldActionConfig};
 
 use super::{
     assert_json_omits_and_roundtrips, assert_param_grads_nonzero, common, new_model, new_vision_tr,
-    save_omni_euler, tensor_bits_map, tiny_disc_cfg,
+    resume_vis_cfg, save_omni_euler, tensor_bits_map, tiny_disc_cfg, vision_cfg,
 };
 
 const BOX_MARGIN_HEAD_NAMES: [&str; 12] = [
@@ -49,25 +48,18 @@ impl TinySubStrideDataset {
     fn new(count: usize) -> Self {
         let mut samples = Vec::with_capacity(count);
         for i in 0..count {
-            let mut data = vec![24u8; 32 * 32 * 3];
-            // Place a 4x4 bright square at distinct sub-stride coordinates (including near border).
-            let x0 = (2 + (i * 5) % 24) as u32;
-            let y0 = (2 + (i * 7) % 24) as u32;
-            let cls = (i % 2) as u32;
-            let color = if cls == 0 { [240u8, 40, 40] } else { [40, 240, 40] };
-            for y in y0..(y0 + 4) {
-                for x in x0..(x0 + 4) {
-                    let off = ((y * 32 + x) * 3) as usize;
-                    data[off..off + 3].copy_from_slice(&color);
-                }
-            }
-            let cx = (x0 as f32 + 2.0) / 32.0;
-            let cy = (y0 as f32 + 2.0) / 32.0;
-            let w = 4.0 / 32.0;
-            let h = 4.0 / 32.0;
+            let (x0, y0, cls) = ((2 + (i * 5) % 24) as i64, (2 + (i * 7) % 24) as i64, (i % 2) as u32);
+            let mut image = Image::new(32, 32, [24, 24, 24]);
+            image.fill_rect(x0, y0, x0 + 4, y0 + 4, if cls == 0 { [240, 40, 40] } else { [40, 240, 40] });
             samples.push(Sample {
-                image: Image { width: 32, height: 32, data },
-                boxes: vec![BBox::new(cls, cx, cy, w, h)],
+                image,
+                boxes: vec![BBox::new(
+                    cls,
+                    (x0 as f32 + 2.0) / 32.0,
+                    (y0 as f32 + 2.0) / 32.0,
+                    4.0 / 32.0,
+                    4.0 / 32.0,
+                )],
                 weights: None,
             });
         }
@@ -131,31 +123,22 @@ fn dfl_margin_config_serde_and_checkpoint_round_trip() {
         assert_eq!(loaded_m.detect_head.dfl_margin, cfg.dfl_margin);
 
         let run_dir = TestDir::new(&format!("omni-dfl-ckpt-run-{tag}"));
-        let tcfg = OmniTrainConfig {
-            mode: OmniTrainMode::VisionOnly,
-            epochs: 1,
-            batch_size: 2,
-            lr0: 1e-3,
-            warmup_epochs: 0.0,
-            use_ema: false,
-            val_every: 0,
-            seed: 42,
-            device: Device::Cpu,
-            ..OmniTrainConfig::default()
-        };
-        let mut tr = new_vision_tr(cfg.clone(), 43, ds.clone(), None, tcfg.clone(), Some(&run_dir)).unwrap();
-        tr.run(None, None).unwrap();
-        let ckpt = run_dir.join("weights/last.folo");
-        let resumed = OmniTrainer::resume_vision_with_config(
-            &ckpt,
+        let tcfg = vision_cfg(1, 2, 42);
+        new_vision_tr(cfg.clone(), 43, ds.clone(), None, tcfg.clone(), Some(&run_dir))
+            .unwrap()
+            .run(None, None)
+            .unwrap();
+        let resumed = resume_vis_cfg(
+            run_dir.join("weights/last.folo"),
             OmniTrainConfig { epochs: 2, ..tcfg },
             ds.clone(),
             None,
-            Some(run_dir.path().to_path_buf()),
-        )
-        .unwrap();
-        assert_eq!(resumed.model().config().dfl_margin, cfg.dfl_margin);
-        assert_eq!(resumed.model().detect_head.dfl_margin, cfg.dfl_margin);
+            Some(&run_dir),
+        );
+        assert_eq!(
+            (resumed.model().config().dfl_margin, resumed.model().detect_head.dfl_margin),
+            (cfg.dfl_margin, cfg.dfl_margin)
+        );
     }
 }
 
@@ -319,23 +302,23 @@ fn stal_min_px_lifts_sub_stride_target_on_cpu_and_gpu() {
 #[test]
 fn cls_losses_vfl_qfl_mal_and_sub_stride_training_convergence() {
     // 1. Validate objective config rejects invalid loss combinations.
-    let mut bad_combo = OmniObjectiveConfig::default();
-    bad_combo.loss_cfg.cls_loss = ClsLossKind::Vfl;
-    bad_combo.loss_cfg.mal_gamma = 1.0;
-    assert!(bad_combo.validate().is_err());
-    // Legacy checkpoints saved with finite negative `min_box_size` (disabling candidate widening)
-    // stay resumable through the Rust API while non-finite values are rejected.
-    let mut legacy_min_box = OmniObjectiveConfig::default();
-    legacy_min_box.loss_cfg.tal.min_box_size = -1.0;
-    assert!(legacy_min_box.validate().is_ok());
-    let mut bad_min_box = OmniObjectiveConfig::default();
-    bad_min_box.loss_cfg.tal.min_box_size = f32::NAN;
-    assert!(bad_min_box.validate().is_err());
-    bad_min_box.loss_cfg.tal.min_box_size = f32::NEG_INFINITY;
-    assert!(bad_min_box.validate().is_err());
-    let mut bad_qfl = OmniObjectiveConfig::default();
-    bad_qfl.loss_cfg.qfl_beta = 0.5;
-    assert!(bad_qfl.validate().is_err());
+    let chk_obj = |f: fn(&mut OmniObjectiveConfig), ok: bool| {
+        let mut c = OmniObjectiveConfig::default();
+        f(&mut c);
+        assert_eq!(c.validate().is_ok(), ok);
+    };
+    chk_obj(
+        |c| {
+            c.loss_cfg.cls_loss = ClsLossKind::Vfl;
+            c.loss_cfg.mal_gamma = 1.0;
+        },
+        false,
+    );
+    // Legacy checkpoints saved with finite negative `min_box_size` stay resumable while non-finite values fail.
+    chk_obj(|c| c.loss_cfg.tal.min_box_size = -1.0, true);
+    chk_obj(|c| c.loss_cfg.tal.min_box_size = f32::NAN, false);
+    chk_obj(|c| c.loss_cfg.tal.min_box_size = f32::NEG_INFINITY, false);
+    chk_obj(|c| c.loss_cfg.qfl_beta = 0.5, false);
 
     // 2. Finite gradients and multi-epoch convergence on tiny synthetic sub-stride data.
     let ds: Arc<dyn Dataset> = Arc::new(TinySubStrideDataset::new(4));

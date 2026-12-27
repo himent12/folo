@@ -497,15 +497,10 @@ impl OmniModelConfig {
     /// (`image_size` in pixel mode; `[w / latent_downsample, h / latent_downsample]` in latent mode).
     pub const fn operating_size(&self) -> [usize; 2] {
         let ds = self.effective_downsample();
-        let w = match self.image_size[0].checked_div(ds) {
-            Some(v) => v,
-            None => 0,
-        };
-        let h = match self.image_size[1].checked_div(ds) {
-            Some(v) => v,
-            None => 0,
-        };
-        [w, h]
+        match (self.image_size[0].checked_div(ds), self.image_size[1].checked_div(ds)) {
+            (Some(w), Some(h)) => [w, h],
+            _ => [0, 0],
+        }
     }
 
     /// Effective P3–P5 detection head strides in input pixels (`[8, 16, 32]` in pixel or
@@ -543,36 +538,10 @@ impl OmniModelConfig {
     /// True if `self` and `other` define identical model weights and architecture (ignoring the
     /// runtime-only `grad_checkpoint` flag).
     pub fn same_architecture(&self, other: &Self) -> bool {
-        self.scale == other.scale
-            && self.image_size == other.image_size
-            && self.num_classes == other.num_classes
-            && self.class_names == other.class_names
-            && self.context_len == other.context_len
-            && self.action == other.action
-            && self.memory_channels == other.memory_channels
-            && self.memory_horizon_steps == other.memory_horizon_steps
-            && self.memory_object_gating == other.memory_object_gating
-            && self.predict_reward_done == other.predict_reward_done
-            && self.reg_max == other.reg_max
-            && self.dfl_margin == other.dfl_margin
-            && self.iou_head == other.iou_head
-            && self.o2o_head == other.o2o_head
-            && self.p2_head == other.p2_head
-            && self.object_prior == other.object_prior
-            && self.normalize_scene_prior == other.normalize_scene_prior
-            && self.predictive_fusion == other.predictive_fusion
-            && self.bridge_loops == other.bridge_loops
-            && self.bridge_step_mod == other.bridge_step_mod
-            && self.diff_attn == other.diff_attn
-            && self.action_prior_head == other.action_prior_head
-            && self.latent_channels == other.latent_channels
-            && self.latent_space == other.latent_space
-            && self.latent_downsample == other.latent_downsample
-            && self.spd_stem == other.spd_stem
-            && self.attn_window == other.attn_window
-            && self.pixel_perception == other.pixel_perception
-            && self.max_context_noise.to_bits() == other.max_context_noise.to_bits()
-            && self.max_grid_hw == other.max_grid_hw
+        let mut a = self.clone();
+        a.grad_checkpoint = other.grad_checkpoint;
+        a.max_context_noise = other.max_context_noise;
+        a == *other && self.max_context_noise.to_bits() == other.max_context_noise.to_bits()
     }
 
     /// Validate every architectural and numeric invariant.
@@ -677,42 +646,36 @@ impl OmniModelConfig {
 
         let spec = self.scale.spec();
         // Checked arithmetic for derived bridge and reward/done head input widths.
-        let bridge_spatial_ok =
-            2usize.checked_mul(spec.neck[0]).and_then(|v| v.checked_add(self.num_classes)).is_some();
-        let bridge_global_ok = spec.neck[1]
-            .checked_add(self.num_classes)
-            .and_then(|v| v.checked_add(spec.neck[2]))
-            .and_then(|v| v.checked_add(self.num_classes))
-            .and_then(|v| v.checked_add(2usize.checked_mul(spec.encoder[5])?))
-            .is_some();
-        let reward_head_ok = 2usize
-            .checked_mul(spec.dynamics[3])
-            .and_then(|v| v.checked_add(2usize.checked_mul(spec.dynamics[0])?))
-            .and_then(|v| v.checked_add(spec.cond_dim))
-            .and_then(|v| {
-                if self.object_prior {
-                    v.checked_add(2usize.checked_mul(self.num_classes)?)
-                        .and_then(|u| u.checked_add(spec.neck[0]))
-                } else {
-                    Some(v)
-                }
-            })
-            .is_some();
-        let action_prior_ok = if self.action_prior_head {
+        let checked_sum =
+            |terms: &[Option<usize>]| terms.iter().try_fold(0usize, |acc, &t| acc.checked_add(t?)).is_some();
+        let mul = usize::checked_mul;
+        let bridge_spatial_ok = checked_sum(&[mul(2, spec.neck[0]), Some(self.num_classes)]);
+        let bridge_global_ok = checked_sum(&[
+            Some(spec.neck[1]),
+            Some(self.num_classes),
+            Some(spec.neck[2]),
+            Some(self.num_classes),
+            mul(2, spec.encoder[5]),
+        ]);
+        let reward_head_ok = checked_sum(&[
+            mul(2, spec.dynamics[3]),
+            mul(2, spec.dynamics[0]),
+            Some(spec.cond_dim),
+            if self.object_prior { mul(2, self.num_classes) } else { Some(0) },
+            Some(if self.object_prior { spec.neck[0] } else { 0 }),
+        ]);
+        let action_prior_ok = !self.action_prior_head || {
             let past_len = self.context_len.saturating_sub(1);
             let slot_dim = (spec.cond_dim / self.context_len).max(16);
             let past_out_dim = if past_len > 0 { (spec.cond_dim / 2).max(16) } else { 0 };
-            let past_flat_ok = past_len.checked_mul(slot_dim).is_some();
-            let in_dim_ok = 3usize
-                .checked_mul(spec.neck[0])
-                .and_then(|v| v.checked_add(2usize.checked_mul(self.num_classes)?))
-                .and_then(|v| v.checked_add(2usize.checked_mul(spec.encoder[5])?))
-                .and_then(|v| v.checked_add(self.memory_channels))
-                .and_then(|v| v.checked_add(past_out_dim))
-                .is_some();
-            past_flat_ok && in_dim_ok
-        } else {
-            true
+            past_len.checked_mul(slot_dim).is_some()
+                && checked_sum(&[
+                    mul(3, spec.neck[0]),
+                    mul(2, self.num_classes),
+                    mul(2, spec.encoder[5]),
+                    Some(self.memory_channels),
+                    Some(past_out_dim),
+                ])
         };
         ensure_omni!(
             bridge_spatial_ok && bridge_global_ok && reward_head_ok && action_prior_ok,

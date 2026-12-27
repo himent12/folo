@@ -23,7 +23,9 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::SampleConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result, builder_setters, check_ge1, check_range_usize, ensure_omni};
+use crate::error::{
+    OmniError, Result, builder_setters, check_ge1, check_mul_usize, check_range_usize, ensure_omni,
+};
 
 use super::helpers::{
     check_wasm_gpu_readback, checked_shape_bytes, done_and_alive_probs_f64, empty_action_history,
@@ -310,18 +312,11 @@ fn generate_diverse_noise_cpu_f32(
             out
         }
         DiverseNoiseStrategy::Antithetic => {
-            let mut out = vec![0.0f32; k * d];
-            for p in 0..(k / 2) {
-                let (pos, neg) = out[2 * p * d..(2 * p + 2) * d].split_at_mut(d);
-                rng.fill_normal(pos, 0.0, 1.0);
-                for (o, &v) in neg.iter_mut().zip(pos.iter()) {
-                    *o = -v;
-                }
+            let mut base = vec![0.0f32; k.div_ceil(2) * d];
+            for row in base.chunks_exact_mut(d) {
+                rng.fill_normal(row, 0.0, 1.0);
             }
-            if k % 2 == 1 {
-                rng.fill_normal(&mut out[(k - 1) * d..k * d], 0.0, 1.0);
-            }
-            out
+            pair_antithetic_rows(&base, k, d)
         }
         DiverseNoiseStrategy::Orthogonal => generate_orthogonal_f32(k, d, rng),
         DiverseNoiseStrategy::AntitheticOrthogonal => {
@@ -360,19 +355,17 @@ pub fn sample_diverse_noise(
     device: Device,
     dtype: DType,
 ) -> Result<Tensor> {
-    check_ge1("sample_diverse_noise", "k", k)?;
-    check_ge1("sample_diverse_noise", "c", c)?;
-    check_ge1("sample_diverse_noise", "h", h)?;
-    check_ge1("sample_diverse_noise", "w", w)?;
+    for (name, val) in [("k", k), ("c", c), ("h", h), ("w", w)] {
+        check_ge1("sample_diverse_noise", name, val)?;
+    }
     ensure_omni!(
         dtype.is_float(),
         "sample_diverse_noise: dtype must be floating-point (F32/F16), got {dtype}"
     );
     checked_shape_bytes(&[k, c, h, w], DType::F32, "sample_diverse_noise")?;
 
-    let d = c.checked_mul(h).and_then(|v| v.checked_mul(w)).ok_or_else(|| {
-        OmniError::Invalid("sample_diverse_noise: feature dimension c*h*w overflows".into())
-    })?;
+    let ch = check_mul_usize("sample_diverse_noise", "c*h", c, h)?;
+    let d = check_mul_usize("sample_diverse_noise", "c*h*w", ch, w)?;
     validate_ortho_scratch(k, d, strategy, "sample_diverse_noise")?;
     let buf = generate_diverse_noise_cpu_f32(k, d, strategy, rng);
     let _ng = no_grad();
@@ -538,15 +531,11 @@ pub fn sample_diverse_futures<M: OmniModel>(
     let has_rd = model_cfg.predict_reward_done && omni.dynamics.has_reward_done();
     let use_history = model.supports_action_history() && context_len > 1;
 
-    let ctx_c = c_z
-        .checked_mul(context_len)
-        .ok_or_else(|| OmniError::Invalid(format!("{CALLER}: context channels overflow")))?;
+    let ctx_c = check_mul_usize(CALLER, "context channels", c_z, context_len)?;
     checked_shape_bytes(&[k, ctx_c, latent_h, latent_w], dtype, CALLER)?;
     checked_shape_bytes(&[k, c_z, latent_h, latent_w], DType::F32, CALLER)?;
-    let state_dim_check = c_z
-        .checked_mul(latent_h)
-        .and_then(|v| v.checked_mul(latent_w))
-        .ok_or_else(|| OmniError::Invalid(format!("{CALLER}: state dimension overflows")))?;
+    let state_dim_check =
+        check_mul_usize(CALLER, "state dimension", check_mul_usize(CALLER, "c*h", c_z, latent_h)?, latent_w)?;
     validate_ortho_scratch(k, state_dim_check, cfg.strategy, CALLER)?;
 
     // Passive unconditioned rollouts (`actions = None`) already pass 100% null action tokens;
@@ -573,14 +562,12 @@ pub fn sample_diverse_futures<M: OmniModel>(
             .then(|| null_action_batch_tensor(&model_cfg.action, k, use_history, dtype, device))
             .transpose()?;
 
-        let mut branch_detections: Vec<Vec<Vec<Detection>>> =
-            (0..k).map(|_| Vec::with_capacity(horizon)).collect();
-        let mut branch_rewards: Option<Vec<Vec<f32>>> =
-            has_rd.then(|| (0..k).map(|_| Vec::with_capacity(horizon)).collect());
+        let mut branch_detections: Vec<Vec<Vec<Detection>>> = vec![Vec::with_capacity(horizon); k];
+        let mut branch_rewards: Option<Vec<Vec<f32>>> = has_rd.then(|| vec![Vec::with_capacity(horizon); k]);
         let mut branch_done_probs: Option<Vec<Vec<f32>>> =
-            has_rd.then(|| (0..k).map(|_| Vec::with_capacity(horizon)).collect());
+            has_rd.then(|| vec![Vec::with_capacity(horizon); k]);
         let mut branch_frames: Option<Vec<Vec<Image>>> =
-            cfg.decode_frames.then(|| (0..k).map(|_| Vec::with_capacity(horizon)).collect());
+            cfg.decode_frames.then(|| vec![Vec::with_capacity(horizon); k]);
 
         let state_dim = c_z * h * w;
         let mut mean_noise_abs_cosine = 0.0f32;
