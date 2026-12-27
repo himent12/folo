@@ -261,7 +261,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
         }
 
         let vals = self.evaluate_terminal_values(ctx, None)?;
-        let scale = f64::from(self.discount) * f64::from(self.value_weight);
+        let (gamma, weight) = (f64::from(self.discount), f64::from(self.value_weight));
         for b in 0..active {
             let (r, d) = (rewards[b], done_probs[b]);
             invalid_if!(
@@ -273,7 +273,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
             } else {
                 1.0
             };
-            let total = f64::from(r) + scale * cont * f64::from(vals[b]);
+            let total = f64::from(r) + gamma * cont * weight * f64::from(vals[b]);
             rewards[b] = checked_f64_to_f32(
                 total,
                 &format!("ValueBootstrappedScorer branch {b} bootstrapped reward"),

@@ -289,6 +289,7 @@ pub async fn evaluate_vae_domain_shift_async(
     finish_domain_shift_metrics(&vals)
 }
 
+/// Require positive spatial dimensions divisible by the VAE downsampling factor.
 pub(super) fn check_vae_spatial_divisible(h: usize, w: usize, ds: usize, op: &str) -> Result<()> {
     invalid_if!(
         h < ds || w < ds || !h.is_multiple_of(ds) || !w.is_multiple_of(ds),

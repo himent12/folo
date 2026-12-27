@@ -300,6 +300,7 @@ impl BatchedRolloutCore {
         self.set_fresh_state(model, ctx, action_history, seed)
     }
 
+    /// Reset a rollout from an encoded context, optionally replacing the noise seed.
     pub(crate) fn reset_tensor<W: WorldModel>(
         &mut self,
         model: &W,

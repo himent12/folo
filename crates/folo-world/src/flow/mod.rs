@@ -71,6 +71,7 @@ impl FlowLossTensors {
     }
 }
 
+/// Borrow the noisy context, target and conditioning inputs for consistency training.
 pub(super) struct ConsistencyInputs<'a> {
     pub x1_f32: &'a Tensor,
     pub z0: &'a Tensor,
@@ -82,6 +83,7 @@ pub(super) struct ConsistencyInputs<'a> {
     pub device: Device,
 }
 
+/// Inputs for the selected batch prefix, with detached memory for the teacher.
 pub(super) struct ConsistencySlice {
     pub k: usize,
     pub x1: Tensor,
@@ -94,6 +96,7 @@ pub(super) struct ConsistencySlice {
 }
 
 impl ConsistencySlice {
+    /// Select the requested fraction of the batch, rounded up to at least one example.
     pub(super) fn slice(inputs: &ConsistencyInputs<'_>, batch_fraction: f32) -> Result<Self> {
         let batch = inputs.batch;
         let k = ((batch as f64) * (batch_fraction as f64)).ceil().clamp(1.0, batch as f64) as usize;
@@ -114,6 +117,7 @@ impl ConsistencySlice {
         })
     }
 
+    /// Compute a two-step teacher target without gradients and a one-step student prediction.
     pub(super) fn eval_two_step<W: WorldModel + ?Sized>(
         &self,
         student: &W,
@@ -157,6 +161,7 @@ impl ConsistencySlice {
     }
 }
 
+/// Interpolate initial noise and clean targets at the sampled per-example times.
 pub(super) fn lerp_x_t(z0: &Tensor, x1: &Tensor, t: &Tensor, batch: usize) -> Result<(Tensor, Tensor)> {
     let t_4d = t.reshape([batch, 1, 1, 1])?;
     let one_minus_t = t_4d.rsub_scalar(1.0)?;

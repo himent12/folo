@@ -527,12 +527,11 @@ pub(crate) fn rollout_repeat_steps<'a, W: WorldModel>(
     Ok(())
 }
 
+/// Repeat the first action to fill unused slots in a nonempty partial batch.
 #[inline]
 pub(crate) fn pad_actions_to_batch(step_actions: &mut Vec<Action>, batch_size: usize) {
-    if let Some(pad_action) = step_actions.first().cloned() {
-        while step_actions.len() < batch_size {
-            step_actions.push(pad_action.clone());
-        }
+    if !step_actions.is_empty() && step_actions.len() < batch_size {
+        step_actions.resize(batch_size, step_actions[0].clone());
     }
 }
 

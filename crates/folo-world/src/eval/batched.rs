@@ -76,7 +76,7 @@ struct ChunkStepOut {
 }
 
 struct StepSpec<'a> {
-    actions: &'a [Action],
+    actions: &'a mut Vec<Action>,
     seeds: &'a [u64],
     rng_counter: u64,
     sample: &'a SampleConfig,
@@ -159,18 +159,17 @@ impl<'a, W: WorldModel> EvalRunner<'a, W> {
                 Ok(ChunkStepOut { frames, rewards, dones, z0: None })
             }
             Self::Batched { model, pool } => {
-                let mut acts = Vec::with_capacity(s.padded_b);
-                acts.extend_from_slice(s.actions);
-                acts.resize(s.padded_b, s.dummy.clone());
+                let active_len = s.actions.len();
+                s.actions.resize_with(s.padded_b, || s.dummy.clone());
                 let core = pool.get_or_create(*model, s.padded_b, s.seeds[0])?;
                 let (device, dtype) = (core.device(), core.dtype());
                 let t0 = timer.as_ref().map(|t| t.mark());
                 let z0 = build_per_branch_z0(*model, s.seeds, s.rng_counter, s.sample, device, dtype)?;
                 let z0_saved = s.keep_z0.then(|| z0.clone());
-                let pred = core.step_batch_inner(*model, &acts, Some(z0), s.sample, s.decode_frames)?;
+                let pred = core.step_batch_inner(*model, s.actions, Some(z0), s.sample, s.decode_frames)?;
                 let frames = s.decode_frames.then(|| pred.frame_images_checked()).transpose()?;
                 if let (Some(tm), Some(mark)) = (timer, t0) {
-                    tm.record_batch(mark, s.actions.len() as u64);
+                    tm.record_batch(mark, active_len as u64);
                 }
                 let rewards = if s.need_rew { pred.rewards_raw()? } else { None };
                 let dones = if s.need_done { pred.dones_checked()? } else { None };
@@ -443,7 +442,7 @@ pub(super) fn evaluate_env_episodes<W: WorldModel>(
         let seeds = runner.reset_chunk(&ep_specs, &raw_seeds, padded_b)?;
 
         for step_i in 0..cfg.horizon {
-            let mut step_actions = Vec::with_capacity(active_len);
+            let mut step_actions = Vec::with_capacity(padded_b);
             let mut gts = Vec::with_capacity(active_len);
             for slot in &mut slots {
                 let a = slot.w.policy.act(env_name, &slot.w.space, &slot.w.cur_info, &mut slot.w.pol_rng);
@@ -454,7 +453,7 @@ pub(super) fn evaluate_env_episodes<W: WorldModel>(
             }
             let step = runner.step_chunk(
                 StepSpec {
-                    actions: &step_actions,
+                    actions: &mut step_actions,
                     seeds: &seeds,
                     rng_counter: step_i as u64,
                     sample: &cfg.sample,
@@ -571,7 +570,7 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
                     if !pairs.iter().any(|p| p.6) {
                         break;
                     }
-                    let mut acts = Vec::with_capacity(active_pairs * 2);
+                    let mut acts = Vec::with_capacity(padded_branches);
                     for (a1, a2, _, _, _, _, fin) in &pairs {
                         let (b1, b2) = if *fin { (a1, a2) } else { (&dummy, &dummy) };
                         acts.push(b1.clone());
@@ -579,7 +578,7 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
                     }
                     let step = runner.step_chunk(
                         StepSpec {
-                            actions: &acts,
+                            actions: &mut acts,
                             seeds: &seeds,
                             rng_counter: t as u64,
                             sample: &cfg.sample,
@@ -623,8 +622,8 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
     Ok((acc, div))
 }
 
-/// Result accumulators produced by [`evaluate_dataset_episodes`].
-pub(super) struct DatasetBatchOutput {
+/// Metrics shared across calls to [`evaluate_dataset_episodes`].
+pub(super) struct DatasetAccum {
     pub acc: HorizonAccum,
     pub reward_acc: RewardDoneAccum,
     pub timer: StepTimer,
@@ -641,7 +640,8 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
     ds: &dyn WorldDataset,
     qualifying: &[QualifiedEpisode],
     cfg: &WorldEvalConfig,
-) -> Result<DatasetBatchOutput> {
+    out: &mut DatasetAccum,
+) -> Result<()> {
     let use_batched = cfg.eval_batch_size > 1 && qualifying.len() > 1;
     let batch_size = if use_batched { cfg.eval_batch_size.min(qualifying.len()) } else { 1 };
     let mut pool = use_batched.then(|| BatchedCorePool::new(cfg.sample, engine.plans_enabled()));
@@ -658,10 +658,6 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
     let dummy = default_valid_action(&runner.model().config().action);
     let initial_end_t = ctx_len - 1 + h_steps;
 
-    let mut acc = HorizonAccum::new(h_steps);
-    let mut reward_acc = RewardDoneAccum::default();
-    let mut timer = StepTimer::new();
-    let (mut acs_div_sum, mut acs_acc_hits, mut acs_pairs) = (0.0f64, 0u64, 0u64);
     let mut terminal_probes: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
 
     struct DatasetSlot {
@@ -710,13 +706,13 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
         let ep_specs: Vec<(&[Image], &[Action])> =
             ctx_data.iter().map(|(f, a)| (f.as_slice(), a.as_slice())).collect();
         let seeds = runner.reset_chunk(&ep_specs, &raw_seeds, padded_b)?;
-        let need_acs_budget = acs_pairs < cfg.counterfactual_pairs as u64;
+        let need_acs_budget = out.acs_pairs < cfg.counterfactual_pairs as u64;
         let initial_state = need_acs_budget.then(|| runner.fork_chunk(padded_b, seeds[0])).transpose()?;
         let mut step0_z0: Option<Tensor> = None;
 
         for step_i in 0..h_steps {
             let t_idx = ctx_len - 1 + step_i;
-            let mut step_actions = Vec::with_capacity(active_len);
+            let mut step_actions = Vec::with_capacity(padded_b);
             let mut gt_frames = Vec::with_capacity(active_len);
             for slot in &slots {
                 let q = &qualifying[slot.qual_idx];
@@ -725,7 +721,7 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
             }
             let step = runner.step_chunk(
                 StepSpec {
-                    actions: &step_actions,
+                    actions: &mut step_actions,
                     seeds: &seeds,
                     rng_counter: step_i as u64,
                     sample: &cfg.sample,
@@ -736,7 +732,7 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                     dummy: &dummy,
                     padded_b,
                 },
-                Some(&mut timer),
+                Some(&mut out.timer),
             )?;
             if step_i == 0 && need_acs_budget {
                 step0_z0 = step.z0;
@@ -749,7 +745,7 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                         slot.first_step =
                             Some((gt_frame.clone(), pred_img.clone(), step_actions[slot_idx].clone()));
                     }
-                    acc.add_step(
+                    out.acc.add_step(
                         step_i,
                         &slot.ctx_last,
                         &slot.pred_prev,
@@ -758,13 +754,13 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                         &gt_frame,
                     )?;
                 } else {
-                    acc.mark_non_finite(step_i);
+                    out.acc.mark_non_finite(step_i);
                 }
                 slot.pred_prev = pred_img;
                 if slot.has_rew || slot.has_done {
                     let q = &qualifying[slot.qual_idx];
                     record_dataset_rd(
-                        &mut reward_acc,
+                        &mut out.reward_acc,
                         &q.trans,
                         t_idx,
                         slot.has_rew,
@@ -782,7 +778,7 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
         // 1-step counterfactual divergence & accuracy probe against contrasting actions.
         if let Some(init_snap) = initial_state {
             let mut eligible_acs = Vec::new();
-            let mut remaining = (cfg.counterfactual_pairs as u64).saturating_sub(acs_pairs);
+            let mut remaining = (cfg.counterfactual_pairs as u64).saturating_sub(out.acs_pairs);
             for (slot_idx, slot) in slots.iter_mut().enumerate() {
                 if remaining == 0 {
                     break;
@@ -840,12 +836,12 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                 for (i, (slot_idx, gt1, pred1, _)) in eligible_acs.iter().enumerate() {
                     let idx = if indexed_by_slot { *slot_idx } else { i };
                     if let Some((true, pred_alt)) = alt_frames.get(idx) {
-                        acs_div_sum += l1(pred1, pred_alt)?;
+                        out.acs_div_sum += l1(pred1, pred_alt)?;
                         if l1(pred1, gt1)? < l1(pred_alt, gt1)? {
-                            acs_acc_hits += 1;
+                            out.acs_acc_hits += 1;
                         }
                     }
-                    acs_pairs += 1;
+                    out.acs_pairs += 1;
                 }
             }
         }
@@ -895,13 +891,13 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
             // The single-stream probe advances through the overlap without reading its heads.
             let skip = if use_batched { 0 } else { initial_end_t.saturating_sub(probe_chunk[0].2) };
             for step_i in 0..h_steps {
-                let step_actions: Vec<Action> = probe_chunk
-                    .iter()
-                    .map(|&(qi, _, pft, ..)| extract_action(&qualifying[qi].trans, space, pft + step_i))
-                    .collect();
+                let mut step_actions = Vec::with_capacity(padded_b);
+                for &(qi, _, pft, ..) in probe_chunk {
+                    step_actions.push(extract_action(&qualifying[qi].trans, space, pft + step_i));
+                }
                 let step = runner.step_chunk(
                     StepSpec {
-                        actions: &step_actions,
+                        actions: &mut step_actions,
                         seeds: &seeds,
                         rng_counter: step_i as u64,
                         sample: &cfg.sample,
@@ -919,7 +915,7 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                     if t_idx >= initial_end_t {
                         let mut dummy_term = false;
                         record_dataset_rd(
-                            &mut reward_acc,
+                            &mut out.reward_acc,
                             &qualifying[qual_idx].trans,
                             t_idx,
                             has_rew,
@@ -935,5 +931,5 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
         }
     }
 
-    Ok(DatasetBatchOutput { acc, reward_acc, timer, acs_div_sum, acs_acc_hits, acs_pairs })
+    Ok(())
 }

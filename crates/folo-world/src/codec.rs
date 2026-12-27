@@ -173,6 +173,7 @@ pub(crate) fn unpack_rgb24_to_chw_01(rgb: &[u8], w: usize, h: usize, flip_lr: bo
     }
 }
 
+/// Compute the number of RGB components in one frame, rejecting dimension overflow.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn checked_rgb_frame_elems(size: [u32; 2], op: &str) -> Result<usize> {
     (size[0] as usize)
@@ -181,6 +182,7 @@ pub(crate) fn checked_rgb_frame_elems(size: [u32; 2], op: &str) -> Result<usize>
         .ok_or_else(|| WorldError::Invalid(format!("{op}: RGB frame size overflow")))
 }
 
+/// Compute the number of latent components in one frame, rejecting dimension overflow.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn checked_latent_frame_elems(c: usize, h: usize, w: usize, op: &str) -> Result<usize> {
     c.checked_mul(h)
@@ -213,6 +215,7 @@ pub(crate) fn download_packed_scalars<const N: usize>(slots: [Option<&Tensor>; N
     Ok(out)
 }
 
+/// Load and resize a frame range, optionally packing a horizontally flipped copy.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn unpack_dataset_rgb_chunk(
     ds: &dyn folo_data::world::WorldDataset,

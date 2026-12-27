@@ -184,6 +184,7 @@ pub(crate) fn validate_step_memory(
     }
 }
 
+/// Generate initial noise for one rollout step from its seed and counter.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sample_step_z0(
     batch: usize,
@@ -400,6 +401,7 @@ pub(super) fn build_batched_action_history(
     }
 }
 
+/// Validate and pack the actions for one step on the rollout device.
 pub(crate) fn prepare_action_batch_tensor(
     action_cfg: &WorldActionConfig,
     actions: &[Action],
@@ -551,6 +553,7 @@ pub(crate) struct PlannedStepOutput {
     pub done_logits: Option<Tensor>,
 }
 
+/// Manage cached ODE plans, model tensors and output slots shared by both rollout engines.
 pub(crate) struct RolloutPlanRunner {
     plans: ForwardPlans,
     slot_masks: HashMap<PlanSlotKey, u8>,
@@ -560,6 +563,7 @@ pub(crate) struct RolloutPlanRunner {
 }
 
 impl RolloutPlanRunner {
+    /// Create an empty plan cache with the model tensors available to each replay.
     pub(crate) fn new<W: WorldModel>(model: &W) -> Self {
         Self {
             plans: ForwardPlans::new(),
@@ -570,14 +574,17 @@ impl RolloutPlanRunner {
         }
     }
 
+    /// Enable or disable replay of captured forward plans.
     pub(crate) fn set_plans_enabled(&self, on: bool) {
         self.plans.set_enabled(on);
     }
 
+    /// Count completed forward plan replays.
     pub(crate) fn plan_replays(&self) -> u64 {
         self.plans.replays()
     }
 
+    /// Return the reason plan capture or replay was refused, if available.
     pub(crate) fn plan_refusal(&self) -> Option<String> {
         self.plans.refusal()
     }

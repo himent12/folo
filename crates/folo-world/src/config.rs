@@ -230,6 +230,7 @@ pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Omit zero-valued optional sizes from serialized model configurations.
 pub(crate) fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }

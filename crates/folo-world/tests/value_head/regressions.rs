@@ -367,6 +367,18 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
     };
     assert!(ValueBootstrappedScorer::new(&cv_h, 1, 0.99).unwrap().score_step(&bad).is_err());
 
+    // A unit terminal value nearly cancels this immediate reward. The public f32
+    // scorer applies continuation before value_weight, unlike the f64 scorer.
+    let unit = make_peaked_bias_value_head(3, 2, 3, std::f32::consts::LN_2);
+    let ctx = BranchScoreContext {
+        model_rewards: &[-0.692_999_96; 2],
+        model_done_probs: &[5.441_600_6e-8; 2],
+        ..bad
+    };
+    let mut scorer = ValueBootstrappedScorer::new(&unit, 1, 0.99).unwrap().with_value_weight(0.7).unwrap();
+    let (rewards, _) = scorer.score_step(&ctx).unwrap();
+    assert_eq!(rewards[0].to_bits(), 0xb0fb_4771);
+
     let cfg_n = PlannerConfig::exhaustive(1).with_discount(1.0).with_survival_weighting(true);
     let mut pn = mk_p(precision_world(1, 0.0, vec![[0.0, 0.0]], false), cfg_n.clone());
     for (w_in, s_in, w_out, s_out) in [(2.0, false, 10.0, true), (10.0, true, 2.0, false)] {

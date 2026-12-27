@@ -201,6 +201,7 @@ pub(crate) fn write_module_to_bytes(fm: &FileMetadata, module: &dyn Module) -> R
     Ok(buf)
 }
 
+/// Build a module from validated checkpoint metadata and restore its weights.
 pub(crate) fn load_folo_module<M: Module, Meta>(
     file: &FoloFile,
     parse: impl FnOnce(&FoloFile) -> Result<Meta>,

@@ -216,6 +216,23 @@ fn rollout_step_done_prob_stable_softmax_extremes_and_errors() {
 }
 
 #[test]
+fn single_stream_scores_the_terminal_probe_before_the_next_episode() {
+    let cfg = test_eval_cfg(SampleConfig::new(OdeSolver::Euler, 1), 1, 2, 0, 1, 19);
+    let episode = |rewards| {
+        make_phase_ds(3, vec![0; 2], Some(vec![DoneFlag::Running, DoneFlag::Terminated]), Some(rewards), 2)
+    };
+    // The two tiny residuals must add before 1.0. Scoring all initial windows first
+    // drops both at the f64 rounding boundary and changes the final f32 MAE by one ulp.
+    let mut ds = episode(vec![2.0f32.powi(-53); 2]);
+    let mut second = episode(vec![1.0, 2.0f32.powi(-24)]).episodes.remove(0);
+    second.id = "ep1".into();
+    ds.episodes.push(second);
+    let res = eval_phase(PhaseWorldModel::new(1, 2, true, true, true, vec![1]), &ds, &cfg);
+    assert_eq!(res.episodes_evaluated, 2);
+    assert_eq!(res.report.reward_mae.unwrap().to_bits(), 0x3e80_0001);
+}
+
+#[test]
 fn evaluate_dataset_terminal_aligned_probes_dedup_semantics_and_validation() {
     let sc = SampleConfig::new(OdeSolver::Euler, 1);
     let (cfg, cfg0) = (test_eval_cfg(sc, 4, 4, 1, 1, 19), test_eval_cfg(sc, 4, 4, 0, 1, 19));

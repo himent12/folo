@@ -314,6 +314,7 @@ impl ValueEpisode {
     }
 }
 
+/// Read and validate episode rewards and done flags for value training.
 pub(super) fn extract_value_transitions(
     id: &str,
     num_frames: usize,

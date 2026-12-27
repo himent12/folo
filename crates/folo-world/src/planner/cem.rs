@@ -327,6 +327,7 @@ impl DistState {
     }
 }
 
+/// Track the highest-return trajectory and total search work across iterations.
 pub(crate) struct BestTracker {
     pub ret: f64,
     pub surv: f64,
@@ -336,10 +337,12 @@ pub(crate) struct BestTracker {
 }
 
 impl BestTracker {
+    /// Start a search with no winning sequence or evaluated branches.
     pub(crate) fn new() -> Self {
         Self { ret: f64::NEG_INFINITY, surv: 1.0, seq: Vec::new(), imagined_steps: 0, branches_evaluated: 0 }
     }
 
+    /// Replace the winner on strict improvement, keeping the first sequence on ties.
     pub(crate) fn consider(&mut self, ret: f64, surv: f64, seq: &[Action]) {
         if self.seq.is_empty() || ret > self.ret {
             self.ret = ret;
@@ -349,6 +352,7 @@ impl BestTracker {
     }
 }
 
+/// Final sampling distribution, winning trajectory and last iteration of search.
 pub(crate) struct DistRunOutput {
     pub state: DistState,
     pub best: BestTracker,

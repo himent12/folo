@@ -32,6 +32,7 @@ pub use value::{
     ValueHeadTrainReport, ValueHeadTrainer, compute_lambda_returns,
 };
 
+/// Validate shared optimizer, learning rate schedule, clipping and optional EMA parameters.
 pub(crate) fn validate_wsd_optim_params(
     lr0: f64,
     lrf: f64,
@@ -52,11 +53,13 @@ pub(crate) fn validate_wsd_optim_params(
     Ok(())
 }
 
+/// Build AdamW with the standard parameter groups and configured weight decay.
 pub(crate) fn init_adamw(model: &dyn Module, lr: f64, weight_decay: f64) -> Result<AdamW> {
     let groups = StandardGroups::from_module(model).into_groups(lr, 0.9, weight_decay);
     Ok(AdamW::new(groups)?)
 }
 
+/// Move the model to the requested training device and enable training mode.
 pub(crate) fn prepare_train_model<M: Module>(model: &mut M, device: Device) -> Result<()> {
     if !device.is_cpu() {
         model.to_device(device)?;
@@ -65,11 +68,13 @@ pub(crate) fn prepare_train_model<M: Module>(model: &mut M, device: Device) -> R
     Ok(())
 }
 
+/// Run enabled validation at the configured interval and after the last epoch.
 #[inline]
 pub(crate) fn should_run_eval(has_val: bool, eval_every: u32, epochs_done: u32, total_epochs: u32) -> bool {
     has_val && eval_every > 0 && (epochs_done.is_multiple_of(eval_every) || epochs_done == total_epochs)
 }
 
+/// Check the optional cancellation flag before starting more training work.
 #[inline]
 pub(crate) fn is_stop_requested(stop: &Option<Arc<AtomicBool>>) -> bool {
     stop.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
@@ -175,6 +180,7 @@ pub(crate) fn backward_and_step(
 pub(super) mod test_helpers {
     use folo_data::world::SequenceBatch;
 
+    /// Assemble frames and transitions into a sequence batch for training.
     pub(super) fn mk_seq_batch(
         shape: [usize; 5],
         frames: Vec<f32>,

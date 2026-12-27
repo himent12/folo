@@ -6,8 +6,8 @@ use folo_data::world::{
     Action, ActionSpace, DoneFlag, EpisodeTransitions, ResizeMode, WorldDataset, resize_frame,
 };
 
-use super::accum::RewardDoneAccum;
-use super::batched::evaluate_dataset_episodes;
+use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer};
+use super::batched::{DatasetAccum, evaluate_dataset_episodes};
 use super::{WorldEvalConfig, WorldEvalResult};
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
@@ -62,21 +62,37 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
         engine.model().config().action
     );
 
-    let mut qualifying = Vec::new();
+    let mut out = DatasetAccum {
+        acc: HorizonAccum::new(h_steps),
+        reward_acc: RewardDoneAccum::default(),
+        timer: StepTimer::new(),
+        acs_div_sum: 0.0,
+        acs_acc_hits: 0,
+        acs_pairs: 0,
+    };
+    let mut episodes_evaluated = 0;
+    let mut batched = Vec::new();
     for ep in 0..ds.len() {
-        if qualifying.len() >= cfg.max_episodes {
+        if episodes_evaluated == cfg.max_episodes {
             break;
         }
-        if let Some(q) = qualify_episode(ds, ep, ctx_len, h_steps, space)? {
-            qualifying.push(q);
+        let Some(q) = qualify_episode(ds, ep, ctx_len, h_steps, space)? else { continue };
+        if cfg.eval_batch_size == 1 {
+            // Score the terminal probe before loading the next episode. This keeps
+            // only one transition array live and preserves reward accumulation order.
+            evaluate_dataset_episodes(engine, ds, std::slice::from_ref(&q), cfg, &mut out)?;
+        } else {
+            batched.push(q);
         }
+        episodes_evaluated += 1;
     }
     invalid_if!(
-        qualifying.is_empty(),
+        episodes_evaluated == 0,
         "no episode in dataset had at least context_len ({ctx_len}) + horizon ({h_steps}) frames"
     );
-
-    let out = evaluate_dataset_episodes(engine, ds, &qualifying, cfg)?;
+    if !batched.is_empty() {
+        evaluate_dataset_episodes(engine, ds, &batched, cfg, &mut out)?;
+    }
     let acs_acc =
         if out.acs_pairs > 0 { (out.acs_acc_hits as f64 / out.acs_pairs as f64) as f32 } else { 0.0 };
     let acs_div = if out.acs_pairs > 0 { (out.acs_div_sum / out.acs_pairs as f64) as f32 } else { 0.0 };
@@ -84,7 +100,7 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
     let report = out.acc.finish_report(acs_acc, acs_div, step_ms, fps, &out.reward_acc);
     Ok(WorldEvalResult {
         report,
-        episodes_evaluated: qualifying.len(),
+        episodes_evaluated,
         mean_centroid_err_px: None,
         entity_presence_recall: None,
         mean_motion_delta_error: out.acc.mean_motion_delta_error() as f32,
