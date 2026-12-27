@@ -307,7 +307,7 @@ async function shoot(scene, theme, vp, touch = false) {
     if (res && !res.ok()) throw new Error(`${ENTRY} answered ${res.status()}`);
     await page.evaluate(() => document.fonts.ready);
     await page.clock.runFor(scene.advance ?? 2000);
-    if (scene.setup) await scene.setup(page, { vp, theme, qa });
+    if (scene.setup) await scene.setup(page, { vp, theme });
     await settle(page);
     if (exact) { count++; await shot(page, scene, vp, name); return false; }
     const resQa = await qaChecks(page);
@@ -330,7 +330,7 @@ try {
     const viewports = scene.viewports ?? ['desktop', 'mobile'];
     if (!qa) { for (const theme of themes) for (const vp of viewports) if (picked(`${scene.name}--${themeId ?? theme}--${vp}`)) shotJobs.push(() => shoot(scene, theme, vp).then(() => {})); continue; }
     const first = themes.includes('dark') ? 'dark' : themes[0];
-    for (const vp of viewports.filter((v) => qaSizes.includes(v))) {
+    for (const vp of (scene.qaViewports ?? viewports).filter((v) => qaSizes.includes(v))) {
       if (!picked(`${scene.name}--${themeId ?? first}--${vp}`)) continue;
       const touch = (vp === 'mobile' || vp === 'small') && scene.touch !== false;
       qaJobs.push(async () => { if ((await shoot(scene, first, vp, touch)) && first === 'dark' && themes.includes('light')) await shoot(scene, 'light', vp, touch); });

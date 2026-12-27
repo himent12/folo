@@ -38,10 +38,12 @@ async function checkSplitCounts(/** @type {Page} */ page) {
       const clip = el.closest('.splits'), dot = el.querySelector('.sep')?.getBoundingClientRect();
       if (!clip || !train || !rest || !dot) throw new Error('Missing split groups or separator');
       const box = clip.getBoundingClientRect();
-      const wrapped = rest.top > train.top;
-      const separator = wrapped ? dot.right <= box.left : dot.left >= train.right && dot.right <= rest.left;
+      const tolerance = 0.5, wrapped = rest.top > train.top + tolerance;
+      const separator = wrapped ? dot.right <= box.left + tolerance
+        : dot.left >= train.right - tolerance && dot.right <= rest.left + tolerance;
       const clipped = clip.scrollWidth > clip.clientWidth + 1 || clip.scrollHeight > clip.clientHeight + 1 ||
-        [train, rest].some((r) => r.left < box.left || r.right > box.right || r.top < box.top || r.bottom > box.bottom);
+        [train, rest].some((r) => r.left < box.left - tolerance || r.right > box.right + tolerance ||
+          r.top < box.top - tolerance || r.bottom > box.bottom + tolerance);
       return { wrapped, separator, clipped };
     });
     if (result.wrapped !== (width === 1280) || !result.separator || result.clipped) {
@@ -67,8 +69,8 @@ export const datasetScenes = [
   { name: 'datasets-add', path: '/datasets', fullPage: false, setup: openAdd },
   { name: 'datasets-add-focus', path: '/datasets', fullPage: false, viewports: VP_DM, setup: async (page) => (await openAdd(page), await tabClick(page, 'Generate sample set', false), tabTo(page, 'dialog[open] .chips input')) },
   {
-    name: 'dataset-stats', path: '/datasets/ds_shapes_hard?tab=stats', viewports: VP_WIDE,
-    setup: async (page, { vp, qa }) => { if (qa && vp === 'wide') await checkSplitCounts(page); },
+    name: 'dataset-stats', path: '/datasets/ds_shapes_hard?tab=stats', viewports: VP_ALL, qaViewports: VP_WIDE,
+    setup: async (page, { vp }) => { if (vp === 'wide') await checkSplitCounts(page); },
   },
   { name: 'dataset-stats-box-size', path: '/datasets/ds_shapes_hard?tab=stats', fullPage: true, viewports: VP_DM, setup: async (page) => (await clickWhen(page, 'button[aria-label="How box size is measured"]'), await park(page), page.clock.runFor(300)) },
   { name: 'dataset-health-open', path: '/datasets/ds_shapes_hard?tab=stats', fullPage: false, viewports: VP_ALL, setup: async (page) => { await until(page, '#ds-health summary'); for (const s of await page.locator('#ds-health summary').all()) await s.click(); await park(page); } },

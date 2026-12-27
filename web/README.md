@@ -194,7 +194,8 @@ fail until every route has one), and write `src/routes/<Name>.tsx` with a defaul
 (`src/lib/shell/Page.tsx`) and calls `setCrumbs`: `src/routes/NotFound.tsx` is the smallest example. A top-level
 section also gets an entry in `mainNav` (`src/lib/shell/nav.ts`). Add its states to the shoot
 (`scripts/scenes/`, each file listed in `scripts/scenes.mjs`) so `npm run qa` checks its layout, and its path to
-`scripts/smoke.mjs`.
+`scripts/smoke.mjs`. A scene can specify `qaViewports` when its layout check needs an extra width.
+Only `npm run qa` uses that list. Screenshots and parity use the scene’s ordinary `viewports`.
 
 **Add an API call.** The endpoint is specified in [docs/API.md](../docs/API.md) first (its server side is
 `crates/folo-server/src/routes/` with types in `crates/folo-api`). In Studio: add the types to
