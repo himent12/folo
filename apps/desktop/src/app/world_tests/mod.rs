@@ -31,6 +31,7 @@ pub(super) struct WorldSpyBackend {
     pub(super) fail_next_create: AtomicBool,
     pub(super) fail_next_frame: AtomicBool,
     pub(super) fail_next_run_metrics: AtomicBool,
+    pub(super) fail_next_run_metrics_unreachable: AtomicBool,
     pub(super) fail_next_runs: AtomicBool,
     pub(super) episode_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) frame_requests: Mutex<Vec<(String, u32)>>,
@@ -59,6 +60,7 @@ impl WorldSpyBackend {
             fail_next_create: Default::default(),
             fail_next_frame: Default::default(),
             fail_next_run_metrics: Default::default(),
+            fail_next_run_metrics_unreachable: Default::default(),
             fail_next_runs: Default::default(),
             episode_gate: Default::default(),
             frame_requests: Default::default(),
@@ -174,6 +176,9 @@ impl Backend for WorldSpyBackend {
         CallGate::pause_slot(&self.metrics_gate);
         if let Some(ov) = self.metrics_override.lock().unwrap().take() {
             return Ok(ov);
+        }
+        if self.fail_next_run_metrics_unreachable.swap(false, Ordering::SeqCst) {
+            return Err(ApiError::new("server_unreachable", "Could not reach folo serve"));
         }
         if self.fail_next_run_metrics.swap(false, Ordering::SeqCst) {
             return Err(ApiError::new("internal", "Metrics temporarily unavailable"));

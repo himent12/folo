@@ -301,8 +301,20 @@ impl FoloApp {
         {
             self.ensure_world_episodes(&id, cx);
         }
-        self.world.run_metrics.retain(|_, l| !l.error().is_some_and(unreachable));
+        self.world.run_metrics.retain(|id, l| {
+            let drop = l.error().is_some_and(unreachable);
+            if drop {
+                self.world.metrics_stale.remove(id);
+            }
+            !drop
+        });
         self.world.eval_reports.retain(|_, l| !l.error().is_some_and(unreachable));
+        if self.route == Route::World
+            && let Some(id) = self.world.selected_run_id.clone()
+            && self.world.runs.ready().is_some_and(|list| list.runs.iter().any(|r| r.id == id))
+        {
+            self.ensure_world_run_metrics(&id, cx);
+        }
     }
 
     pub fn after_world_navigate(&mut self) {
@@ -344,6 +356,10 @@ impl FoloApp {
         );
         if self.world.runs.needs_fetch() {
             self.refresh_world_runs(cx);
+        } else if let Some(id) = self.world.selected_run_id.clone()
+            && self.world.runs.ready().is_some_and(|list| list.runs.iter().any(|r| r.id == id))
+        {
+            self.ensure_world_run_metrics(&id, cx);
         }
         self.world_fetch_if_needed(
             |w| &mut w.models,

@@ -672,7 +672,9 @@ fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete
     // Now user clicks Retry: supersedes stale poll's ticket and moves to Load::Loading.
     let (entered_retry, release_fresh_retry) = CallGate::arm(&api.metrics_gate);
     h.step_cx(2, |t, cx| t.retry_world_run_metrics("wrun_c303", cx));
-    entered_retry.recv().expect("fresh retry reached gate");
+    entered_retry
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("fresh retry reached gate within 5s");
     assert!(matches!(h.upd(|t| t.world.run_metrics.get(&run_a).cloned()), Some(Load::Loading)));
     // Fail and release the stale poll first: must be ignored so Load::Loading stays intact.
     api.fail_next_run_metrics.store(true, Ordering::SeqCst);
@@ -700,5 +702,23 @@ fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete
     h.settle();
     assert!(
         h.read(|t| !t.world.run_metrics.contains_key(&run_b) && !t.world.metrics_ticket.contains_key(&run_b))
+    );
+
+    // 4. Reconnecting while a diagnostics retry is in flight and later returns `server_unreachable`
+    // re-fetches the selected run's metrics instead of leaving the panel stuck loading.
+    h.act_settle(|t, cx| t.world_select_run(run_a.clone(), cx));
+    h.mutate_frame(|t| {
+        t.world.run_metrics.insert(run_a.clone(), Load::Failed(ApiError::new("internal", "initial fail")));
+    });
+    let release_unreach = CallGate::hold(&api.metrics_gate, &mut h, |t, cx| {
+        t.retry_world_run_metrics("wrun_c303", cx);
+    });
+    h.step_cx(1, |t, cx| t.reconnected(cx));
+    api.fail_next_run_metrics_unreachable.store(true, Ordering::SeqCst);
+    release_unreach.send(()).unwrap();
+    h.settle();
+    assert!(
+        h.read(|t| t.world.run_metrics.get(&run_a).and_then(|l| l.ready()).is_some()),
+        "selected run metrics must re-load after reconnect drops a late server_unreachable retry"
     );
 }
