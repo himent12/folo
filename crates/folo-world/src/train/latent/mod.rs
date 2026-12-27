@@ -17,7 +17,7 @@ use crate::error::Result;
 use crate::vae::WorldVae;
 
 pub use cache::{CachedLatentEpisode, LatentEpisodeCache};
-pub(super) use loader::{LatentEpochIter, LatentSequenceLoader};
+pub use loader::{LatentEpochIter, LatentLoaderConfig, LatentSequenceLoader, validate_sidecar_episodes};
 
 /// Default maximum minibatch size used when pre-encoding episodes through a frozen [`WorldVae`].
 pub const DEFAULT_LATENT_ENCODE_BATCH: usize = 32;
@@ -79,7 +79,7 @@ pub(super) fn auto_latent_encode_batch_for_budget(
 }
 
 /// Choose a safe automatic VAE pre-encoding batch size for `vae` and `image_size`.
-pub(super) fn auto_latent_encode_batch(vae: &WorldVae, image_size: [u32; 2]) -> usize {
+pub fn auto_latent_encode_batch(vae: &WorldVae, image_size: [u32; 2]) -> usize {
     auto_latent_encode_batch_for_budget(
         vae.config().base_channels,
         image_size,

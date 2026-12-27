@@ -10,10 +10,11 @@ use folo_data::world::{SequenceBatch, SequenceEpochIter};
 use folo_nn::Module;
 use folo_nn::io::BestState;
 use folo_vision::loss::o2m_weight;
+use folo_world::train::LatentEpochIter;
 
 use super::super::checkpoint::{BEST_STAGING_FILENAME, hash_file_128};
 use super::super::config::{OmniEpochReport, OmniTrainSummary};
-use super::super::latent::OmniLatentEpochIter;
+use super::super::latent::loader_error;
 use super::step::{
     PendingMicrobatchLoss, RestoreGrad, TrainingLosses, flush_pending_window, resolve_single_pending,
     snapshot_model_cpu,
@@ -25,7 +26,7 @@ use crate::objective::OmniLossValues;
 
 enum EpochBatches {
     Pixel(SequenceEpochIter),
-    Latent(OmniLatentEpochIter),
+    Latent(LatentEpochIter),
     Vision(folo_data::EpochIter),
 }
 
@@ -40,7 +41,7 @@ impl Iterator for EpochBatches {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Pixel(it) => it.next().map(|r| Ok(TrainingBatch::World(r?))),
-            Self::Latent(it) => it.next().map(|r| r.map(TrainingBatch::World)),
+            Self::Latent(it) => it.next().map(|r| r.map(TrainingBatch::World).map_err(loader_error)),
             Self::Vision(it) => it.next().map(|r| Ok(TrainingBatch::Vision(r?))),
         }
     }

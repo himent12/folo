@@ -13,7 +13,7 @@ use folo_data::world::{
 use folo_nn::Module;
 
 use super::config::{WorldTrainConfig, is_augment_active, validate_dataset_action_compat};
-use super::latent::{LatentEpisodeCache, LatentEpochIter, LatentSequenceLoader};
+use super::latent::{LatentEpisodeCache, LatentEpochIter, LatentLoaderConfig, LatentSequenceLoader};
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
 
@@ -144,14 +144,15 @@ pub(super) fn build_latent_loader(
 ) -> Result<(LatentSequenceLoader, usize)> {
     let (effective_oversample, prefix_offset, loader_context_len) =
         loader_window_params(cfg, cache.has_dones())?;
-    let loader = LatentSequenceLoader::new(
-        cache,
-        cfg.batch_size,
-        loader_context_len,
-        cfg.bptt_steps,
-        effective_oversample,
-        cfg.augment.clone(),
-        cfg.seed,
-    )?;
+    let params = LatentLoaderConfig {
+        batch_size: cfg.batch_size,
+        context_len: loader_context_len,
+        rollout_len: cfg.bptt_steps,
+        terminal_oversample: effective_oversample,
+        rare_class_oversample: 1,
+        augment: cfg.augment.clone(),
+        seed: cfg.seed,
+    };
+    let loader = LatentSequenceLoader::new(cache, params, None, "LatentSequenceLoader")?;
     Ok((loader, prefix_offset))
 }
