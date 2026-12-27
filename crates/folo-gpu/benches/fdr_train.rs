@@ -11,36 +11,28 @@ use folo_gpu::{try_fdr_film_silu, try_fdr_summary};
 
 fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, bins: &Tensor, out_dt: DType) -> Tensor {
     let (b, _, h, w) = box_logits.dims4().unwrap();
-    let l_f32 = if box_logits.dtype() == DType::F32 {
-        box_logits.clone()
-    } else {
-        box_logits.to_dtype(DType::F32).unwrap()
-    };
-    let l5 = l_f32.reshape([b, 4, reg_max, h, w]).unwrap();
-    let p = l5.softmax(2).unwrap();
-    let log_p = l5.log_softmax(2).unwrap();
+    let l5 = common::to_f32(box_logits).reshape([b, 4, reg_max, h, w]).unwrap();
+    let (p, log_p) = (l5.softmax(2).unwrap(), l5.log_softmax(2).unwrap());
     let dist = p.mul(bins).unwrap().sum(2, false).unwrap();
-    let inv_log_r = -1.0f32 / (reg_max as f32).ln();
     let zeros = with_no_grad(|| Tensor::zeros_like(&p).unwrap());
-    let safe_log_p = p.gt_scalar(0.0).unwrap().where_cond(&log_p, &zeros).unwrap();
-    let ent = p.mul(&safe_log_p).unwrap().sum(2, false).unwrap().mul_scalar(inv_log_r).unwrap();
+    let safe_lp = p.gt_scalar(0.0).unwrap().where_cond(&log_p, &zeros).unwrap();
+    let ent =
+        p.mul(&safe_lp).unwrap().sum(2, false).unwrap().mul_scalar(-1.0 / (reg_max as f32).ln()).unwrap();
     let out = Tensor::cat(&[&dist, &ent], 1).unwrap();
     if out_dt == DType::F32 { out } else { out.to_dtype(out_dt).unwrap() }
 }
 
 fn fdr_film_ref(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Tensor {
-    let dt = h.dtype();
-    let c = step_gamma.numel();
-    let h_f32 = if dt == DType::F32 { h.clone() } else { h.to_dtype(DType::F32).unwrap() };
-    let g_f32 = if step_gamma.dtype() == DType::F32 {
-        step_gamma.clone()
-    } else {
-        step_gamma.to_dtype(DType::F32).unwrap()
-    };
-    let b_f32 = if bias.dtype() == DType::F32 { bias.clone() } else { bias.to_dtype(DType::F32).unwrap() };
-    let scale = g_f32.tanh().unwrap().add_scalar(1.0).unwrap().reshape([1, c, 1, 1]).unwrap();
-    let shift = b_f32.reshape([1, c, 1, 1]).unwrap();
-    let out = h_f32.mul(&scale).unwrap().add(&shift).unwrap().silu().unwrap();
+    let (dt, c) = (h.dtype(), step_gamma.numel());
+    let scale =
+        common::to_f32(step_gamma).tanh().unwrap().add_scalar(1.0).unwrap().reshape([1, c, 1, 1]).unwrap();
+    let out = common::to_f32(h)
+        .mul(&scale)
+        .unwrap()
+        .add(&common::to_f32(bias).reshape([1, c, 1, 1]).unwrap())
+        .unwrap()
+        .silu()
+        .unwrap();
     if dt == DType::F32 { out } else { out.to_dtype(dt).unwrap() }
 }
 
@@ -77,35 +69,25 @@ impl FdrStepBench {
         act_dt: DType,
         rng: &mut Rng,
     ) -> Self {
-        let mk_act = |shape: &[usize], req_grad: bool, rng: &mut Rng| {
-            let t = Tensor::randn(shape, 0.0, 0.5, rng).to_device(dev).unwrap();
-            let t = if act_dt == DType::F16 { t.to_dtype(DType::F16).unwrap() } else { t };
-            let t = t.detach();
-            if req_grad { t.requires_grad_() } else { t }
-        };
-        let mk_param = |rng: &mut Rng| {
-            Tensor::randn([c_box], 0.0, 0.25, rng).to_device(dev).unwrap().detach().requires_grad_()
-        };
-        let mut levels = Vec::with_capacity(6);
-        for stride in [8usize, 16, 32] {
-            let s = img / stride;
-            for _loop in 0..2 {
-                levels.push(LevelInputs {
-                    box_logits: mk_act(&[b, 4 * reg_max, s, s], true, rng),
-                    grad_summary: mk_act(&[b, 8, s, s], false, rng),
-                    h: mk_act(&[b, c_box, s, s], true, rng),
-                    grad_h: mk_act(&[b, c_box, s, s], false, rng),
-                });
-            }
-        }
+        let mk_p = |r: &mut Rng| common::dev_leaf(dev, &[c_box], 0.0, 0.25, DType::F32, r);
+        let levels = [8usize, 16, 32]
+            .into_iter()
+            .flat_map(|st| [img / st; 2])
+            .map(|s| LevelInputs {
+                box_logits: common::dev_leaf(dev, &[b, 4 * reg_max, s, s], 0.0, 0.5, act_dt, rng),
+                grad_summary: common::dev_randn(dev, &[b, 8, s, s], 0.0, 0.5, act_dt, rng).detach(),
+                h: common::dev_leaf(dev, &[b, c_box, s, s], 0.0, 0.5, act_dt, rng),
+                grad_h: common::dev_randn(dev, &[b, c_box, s, s], 0.0, 0.5, act_dt, rng).detach(),
+            })
+            .collect();
         let bins = with_no_grad(|| {
             let v: Vec<f32> = (0..reg_max).map(|r| r as f32 / (reg_max - 1) as f32).collect();
             Tensor::from_vec(v, [1, 1, reg_max, 1, 1]).unwrap().to_device(dev).unwrap()
         });
         Self {
             levels,
-            step_gamma: [mk_param(rng), mk_param(rng)],
-            bias: [mk_param(rng), mk_param(rng)],
+            step_gamma: [mk_p(rng), mk_p(rng)],
+            bias: [mk_p(rng), mk_p(rng)],
             bins,
             act_dt,
             reg_max,
@@ -183,17 +165,15 @@ fn main() {
         "f_peakMB"
     );
 
-    let configs: Vec<(usize, usize, DType)> = if has_f16 {
-        vec![(64, 640, DType::F16), (64, 800, DType::F16), (64, 640, DType::F32)]
+    let configs: &[(usize, usize, DType)] = if has_f16 {
+        &[(64, 640, DType::F16), (64, 800, DType::F16), (64, 640, DType::F32)]
     } else {
-        vec![(64, 640, DType::F32)]
+        &[(64, 640, DType::F32)]
     };
 
-    for &(b, img, dt) in &configs {
+    for &(b, img, dt) in configs {
         let mode = if dt == DType::F16 { "F16-AMP" } else { "F32" };
-        let repeats = 5usize;
         let bench = FdrStepBench::new(dev, b, 64, 16, img, dt, &mut rng);
-
         bench.run(Op::Combined, false);
         bench.run(Op::Combined, true);
         ctx.release_memory().unwrap();
@@ -206,21 +186,13 @@ fn main() {
                     &ctx,
                     || bench.forward(op, fused),
                     |outs| {
-                        // The combined VRAM measurement retains all outputs until both backwards finish.
-                        // The individual measurements consume each output as its gradient is computed.
                         if op == Op::Combined { bench.backward(op, &outs) } else { bench.backward(op, outs) }
                     },
                 )
             };
-            let (u_tape, u_peak, u_disp) = measure(false);
-            let (f_tape, f_peak, f_disp) = measure(true);
-            let (u_ms, f_ms) = common::time_pair::<5, 2>(
-                &ctx,
-                repeats,
-                1e3,
-                || bench.run(op, false),
-                || bench.run(op, true),
-            );
+            let ((u_tape, u_peak, u_disp), (f_tape, f_peak, f_disp)) = (measure(false), measure(true));
+            let (u_ms, f_ms) =
+                common::time_pair::<5, 2>(&ctx, 5, 1e3, || bench.run(op, false), || bench.run(op, true));
             println!(
                 "{:<22} {:<7} {:>8.2} {:>8.2} {:>7.2}x {:>8} {:>8} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
                 format!("{name} B{b}/{img}"),

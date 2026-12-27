@@ -18,8 +18,8 @@
 mod fused;
 
 use super::{
-    WGSL_CHAN_MERGE, check_buf, prod, push_f, push_uz, spec_opt_flags, use_subgroups, vec_prelude_for,
-    wg_chan_reduce, wgsl_sh_decls,
+    WGSL_CHAN_MERGE, WGSL_MAIN_1D, check_buf, emit_binds, prod, push_f, push_uz, spec_opt_flags,
+    use_subgroups, vec_prelude_for, wg_chan_reduce, wgsl_sh_decls,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -170,12 +170,68 @@ fn gen_bn_reduce(
     }
 }
 
-fn gen_grid3d_pass(spec: &Spec, body: &str) -> String {
+fn gen_bn_pointwise(spec: &Spec, bwd: bool) -> String {
+    let (binds, helper, k_load, g_idx) = if bwd {
+        (
+            emit_binds(&[("X", "E"), ("G", "E"), ("K", "f32")], &[("DX", "E")]),
+            "fn bn_op_v4(xv: vec4<f32>, gv: vec4<f32>, m: f32, inv: f32, w: f32, b: f32, db_n: f32, dw_n: f32, sc: f32) -> E {\n\
+             \x20 let xh = (xv - m) * inv; var dz = gv; if (ACT != 0u) { dz *= bn_act_grad(xh * w + b); } return OUT(sc * (dz - db_n - xh * dw_n));\n}\n\
+             fn bn_op_f32(xv: f32, gv: f32, m: f32, inv: f32, w: f32, b: f32, db_n: f32, dw_n: f32, sc: f32) -> E {\n\
+             \x20 let xh = (xv - m) * inv; var dz = gv; if (ACT != 0u) { dz *= bn_act_grad_f32(xh * w + b); } return OUT(vec4<f32>(sc * (dz - db_n - xh * dw_n)));\n}\n",
+            "let k = 6u * c; let m = K[k]; let inv = K[k + 1u]; let w = K[k + 2u]; let b = K[k + 3u]; let db_n = K[k + 4u]; let dw_n = K[k + 5u]; let sc = w * inv;",
+            "let g_i0 = select(o_i0, pu(5u) + n * pu(6u) + ch_j, IS_STRIDED);",
+        )
+    } else {
+        (
+            emit_binds(&[("X", "E"), ("K", "vec4<f32>")], &[("Y", "E")]),
+            "fn bn_op_v4(v: vec4<f32>, kv: vec4<f32>) -> E { return OUT(bn_act(((v - kv.x) * kv.y) * kv.z + kv.w)); }\n\
+             fn bn_op_f32(v: f32, kv: vec4<f32>) -> E { return OUT(vec4<f32>(bn_act_f32(((v - kv.x) * kv.y) * kv.z + kv.w))); }\n",
+            "let kv = K[c];",
+            "",
+        )
+    };
+    let eval_at = |sfx: &str, v: bool| {
+        let (fn_nm, x_dot) = if v { ("v4", "") } else { ("f32", ".x") };
+        if bwd {
+            format!(
+                "DX[o_i{sfx}] = bn_op_{fn_nm}(V4(X[x_i{sfx}]){x_dot}, V4(G[g_i{sfx}]){x_dot}, m, inv, w, b, db_n, dw_n, sc);"
+            )
+        } else {
+            format!("Y[o_i{sfx}] = bn_op_{fn_nm}(V4(X[x_i{sfx}]){x_dot}, kv);")
+        }
+    };
+    let g1 = if bwd { " let g_i1 = g_i0 + 256u;" } else { "" };
     format!(
-        "{}const USE_GRID3D: bool = {};\nconst IS_STRIDED: bool = {};\n{COMMON}{body}",
+        "{}const USE_GRID3D: bool = {};\nconst IS_STRIDED: bool = {};\n{COMMON}{binds}{helper}{WGSL_MAIN_1D}\
+         \x20 let channels = pu(1u); let hw = pu(2u);\n\
+         \x20 if (USE_GRID3D) {{\n\
+         \x20   let j0 = wid.x * 512u + lid; if (j0 >= hw) {{ return; }}\n\
+         \x20   let c = wid.y; let n = wid.z; {k_load}\n\
+         \x20   let ch_j = c * hw + j0; let o_i0 = n * channels * hw + ch_j;\n\
+         \x20   let x_i0 = select(o_i0, pu(3u) + n * pu(4u) + ch_j, IS_STRIDED); {g_idx}\n\
+         \x20   if (j0 + 256u < hw) {{\n\
+         \x20     let x_i1 = x_i0 + 256u; let o_i1 = o_i0 + 256u;{g1}\n\
+         \x20     if (VEC) {{ {} {} }} else {{ {} {} }}\n\
+         \x20   }} else {{\n\
+         \x20     if (VEC) {{ {} }} else {{ {} }}\n\
+         \x20   }}\n\
+         \x20   return;\n\
+         \x20 }}\n\
+         \x20 let o_i0 = linear_id(wid, nwg, lid, 256u); if (o_i0 >= pu(0u)) {{ return; }}\n\
+         \x20 let p = o_i0 / hw; let j = o_i0 - p * hw; let n = p / channels; let c = p - n * channels;\n\
+         \x20 let ch_j = c * hw + j; let x_i0 = select(o_i0, pu(3u) + n * pu(4u) + ch_j, IS_STRIDED); {g_idx} {k_load}\n\
+         \x20 if (VEC) {{ {} }} else {{ {} }}\n}}\n",
         vec_prelude_for(spec),
         spec.get_bool("GRID3D"),
         spec.get_bool("STRIDED"),
+        eval_at("0", true),
+        eval_at("1", true),
+        eval_at("0", false),
+        eval_at("1", false),
+        eval_at("0", true),
+        eval_at("0", false),
+        eval_at("0", true),
+        eval_at("0", false),
     )
 }
 
@@ -201,9 +257,7 @@ static FINALIZE: KernelDef = KernelDef::generated("bn_finalize", &[R, R, R, RW, 
         "bn_finalize_write(c, acc.x, acc.y, acc.z);",
     )
 });
-static APPLY: KernelDef = KernelDef::generated("bn_apply", &[R, R, RW], |s| {
-    gen_grid3d_pass(s, include_str!("../../shaders/bn_apply.wgsl"))
-});
+static APPLY: KernelDef = KernelDef::generated("bn_apply", &[R, R, RW], |s| gen_bn_pointwise(s, false));
 static BWD_REDUCE: KernelDef = KernelDef::generated("bn_bwd_reduce", &[R, R, R, R, R, R, RW], |s| {
     gen_bn_reduce(
         s,
@@ -224,9 +278,7 @@ static BWD_FINALIZE: KernelDef = KernelDef::generated("bn_bwd_finalize", &[R, R,
         "bn_bwd_finalize_write(c, v1, v2);",
     )
 });
-static BWD_DX: KernelDef = KernelDef::generated("bn_bwd_dx", &[R, R, R, RW], |s| {
-    gen_grid3d_pass(s, include_str!("../../shaders/bn_bwd_dx.wgsl"))
-});
+static BWD_DX: KernelDef = KernelDef::generated("bn_bwd_dx", &[R, R, R, RW], |s| gen_bn_pointwise(s, true));
 
 /// Chunking of each channel's `m` units (`n · hw` scalar or `n · (hw/4)` vec4): `(chunks, chunk length)`.
 fn plan(m: usize, c: usize, vec4: bool) -> (usize, usize) {

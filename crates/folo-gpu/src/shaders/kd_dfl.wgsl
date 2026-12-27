@@ -18,35 +18,11 @@ fn anchor(i: u32) -> f32 {
     var q = 0.0;
     if (USE_VER_W) {
         q = VER_W[i];
-        if (q <= 0.0) {
-            if (MODE == 0u) {
-                // Validate logits independently of zero GT weight (`NaN * 0 == NaN` parity).
-                var bad_zero = false;
-                for (var side = 0u; side < 4u; side++) {
-                    let base = (b * 4u + side) * R * na + a;
-                    var ms = -3.40282347e38; var live = 0u;
-                    var vs_arr: array<f32, R>;
-                    for (var r = 0u; r < R; r++) {
-                        let k = base + r * na;
-                        let zt = tv(TZ[ti(k)], k); let zs = Z[k]; let vs = zs / temp;
-                        bad_zero = bad_zero || !is_finite_f(zs) || !is_finite_f(vs) || is_nan_f(zt) || is_pos_inf_f(zt);
-                        if (is_finite_f(zt)) {
-                            let qt = zt / temp;
-                            bad_zero = bad_zero || is_pos_inf_f(qt);
-                            if (is_finite_f(qt)) { live = live | (1u << r); }
-                        }
-                        vs_arr[r] = vs; ms = max(ms, vs);
-                    }
-                    bad_zero = bad_zero || live == 0u;
-                    for (var r = 0u; r < R; r++) { bad_zero = bad_zero || !is_finite_f(vs_arr[r] - ms); }
-                }
-                if (bad_zero) { atomicOr(&MISC[0], 1u); }
-            } else {
-                let z = GRAD[0] * 0.0;
-                for (var side = 0u; side < 4u; side++) {
-                    let base = (b * 4u + side) * R * na + a;
-                    for (var r = 0u; r < R; r++) { OUT[base + r * na] = z; }
-                }
+        if (q <= 0.0 && MODE != 0u) {
+            let z = GRAD[0] * 0.0;
+            for (var side = 0u; side < 4u; side++) {
+                let base = (b * 4u + side) * R * na + a;
+                for (var r = 0u; r < R; r++) { OUT[base + r * na] = z; }
             }
             return 0.0;
         }
@@ -55,8 +31,7 @@ fn anchor(i: u32) -> f32 {
         for (var c = 1u; c < nc; c++) { let k = (b * nc + c) * na + a; m = max(m, tv(TC[ti(k)], k)); }
         q = sigmoid_f(m);
     }
-    var acc = 0.0;
-    var bad = false;
+    var acc = 0.0; var bad = false;
     var u: array<f32, R>; var v: array<f32, R>; var et: array<f32, R>;
     for (var side = 0u; side < 4u; side++) {
         let base = (b * 4u + side) * R * na + a;
@@ -74,13 +49,16 @@ fn anchor(i: u32) -> f32 {
             u[r] = zt; v[r] = vs; ms = max(ms, vs);
         }
         bad = bad || live == 0u;
+        if (USE_VER_W && q <= 0.0) {
+            for (var r = 0u; r < R; r++) { bad = bad || !is_finite_f(v[r] - ms); }
+            continue;
+        }
         var st = 0.0; var ss = 0.0;
         for (var r = 0u; r < R; r++) {
             let raw = u[r] - mt;
             let d = select(u[r] / temp - mq, raw / temp, is_finite_f(raw));
             let fin = (live & (1u << r)) != 0u && is_finite_f(d);
-            u[r] = select(0.0, d, fin);
-            v[r] = v[r] - ms;
+            u[r] = select(0.0, d, fin); v[r] = v[r] - ms;
             bad = bad || !is_finite_f(v[r]);
             et[r] = select(0.0, fexp(u[r]), fin);
             st = st + et[r]; ss = ss + fexp(v[r]);

@@ -8,20 +8,13 @@
 @group(0) @binding(6) var<storage, read_write> DW: array<f32>;
 @group(0) @binding(7) var<storage, read_write> DB: array<f32>;
 @group(0) @binding(8) var<storage, read_write> K: array<f32>;
-
 fn bn_bwd_finalize_thread(c: u32, lid: u32) -> vec2<f32> {
-    let chunks = pu(1u);
-    var a1 = 0.0; var a2 = 0.0;
-    for (var k = lid; k < chunks; k += 256u) {
-        let o = (c * chunks + k) * 2u;
-        a1 += PART[o]; a2 += PART[o + 1u];
-    }
+    let chunks = pu(1u); var a1 = 0.0; var a2 = 0.0;
+    for (var k = lid; k < chunks; k += 256u) { let o = (c * chunks + k) * 2u; a1 += PART[o]; a2 += PART[o + 1u]; }
     return vec2<f32>(a1, a2);
 }
-
 fn bn_bwd_finalize_write(c: u32, db: f32, dw: f32) {
     DB[c] = db; DW[c] = dw;
-    K[6u * c] = MEAN[c]; K[6u * c + 1u] = INVSTD[c];
-    K[6u * c + 2u] = W[c]; K[6u * c + 3u] = B[c];
+    K[6u * c] = MEAN[c]; K[6u * c + 1u] = INVSTD[c]; K[6u * c + 2u] = W[c]; K[6u * c + 3u] = B[c];
     K[6u * c + 4u] = db * pf(2u); K[6u * c + 5u] = dw * pf(2u);
 }

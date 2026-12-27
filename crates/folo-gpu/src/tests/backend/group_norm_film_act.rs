@@ -5,8 +5,8 @@ use folo_core::{DType, NormAct, Tensor, with_no_grad};
 
 use super::fixtures::{
     assert_registered, assert_traced_ops, check, check_modulated_norm, check_plans_replay_many,
-    check_selective_grads, close_t, dev, f16_dtypes, f16_round, f32_t, f32_v, force_no_subgroups, g_full,
-    g_slice, g_vec, gn_film, lift, randn, to_dev,
+    check_selective_grads, close_t, dev, f16_dtypes, f16_randn, f16_round, f32_t, f32_v, force_no_subgroups,
+    g_full, g_slice, g_vec, gn_film, lift, randn, randn_s, randn_w, to_dev,
 };
 use crate::tests::{alloc_private_dev, trace_with};
 
@@ -24,9 +24,8 @@ fn group_norm_film_act_matches_cpu_all_paths() {
     ];
     for (idx, &(shape, g, label)) in cases.iter().enumerate() {
         let ([n, c, ..], s) = (shape, 4000 + idx as u64 * 5);
-        let (x, w, b) = (randn(&shape, s), randn(&[c], s + 1).add_scalar(1.0).unwrap(), randn(&[c], s + 2));
-        let fs = randn(&[n, c], s + 3).mul_scalar(0.3).unwrap();
-        let fb = randn(&[n, c], s + 4).mul_scalar(0.3).unwrap();
+        let (x, w, b) = (randn(&shape, s), randn_w(&[c], s + 1), randn(&[c], s + 2));
+        let (fs, fb) = (randn_s(&[n, c], s + 3, 0.3), randn_s(&[n, c], s + 4, 0.3));
         let big = shape.iter().product::<usize>() >= 8192;
         let tol = if big { 3e-3 } else { 3e-4 };
         for act in [NormAct::None, NormAct::Gelu, NormAct::Silu] {
@@ -49,11 +48,9 @@ fn group_norm_film_act_matches_cpu_all_paths() {
         }
     }
 
-    let (x, w, b) =
-        (randn(&[3, 8, 4, 4], 4201), randn(&[8], 4202).add_scalar(1.0).unwrap(), randn(&[8], 4203));
-    let proj = randn(&[3, 16], 4204).mul_scalar(0.25).unwrap();
-    let fs_t = randn(&[8, 3], 4205).mul_scalar(0.25).unwrap();
-    let fb_4d = randn(&[3, 8, 1, 1], 4206).mul_scalar(0.25).unwrap();
+    let (x, w, b) = (randn(&[3, 8, 4, 4], 4201), randn_w(&[8], 4202), randn(&[8], 4203));
+    let (proj, fs_t, fb_4d) =
+        (randn_s(&[3, 16], 4204, 0.25), randn_s(&[8, 3], 4205, 0.25), randn_s(&[3, 8, 1, 1], 4206, 0.25));
     check(dev, &[x.clone(), proj.clone()], 3e-4, 4e-4, "gn_film narrow no-wb gelu", |v| {
         let (a, b) = (v[1].narrow(1, 0, 8)?, v[1].narrow(1, 8, 8)?);
         gn_film(&v[0], 4, [None, None], [Some(&a), Some(&b)], 1e-5, NormAct::Gelu)
@@ -77,10 +74,10 @@ fn group_norm_film_act_selective_grads_f16_edge_cases_and_plans() {
     // 1. Selective requires_grad subsets.
     let ins = [
         randn(&[2, 8, 4, 4], 4301),
-        randn(&[8], 4302).add_scalar(1.0).unwrap(),
+        randn_w(&[8], 4302),
         randn(&[8], 4303),
-        randn(&[2, 8], 4304).mul_scalar(0.3).unwrap(),
-        randn(&[2, 8], 4305).mul_scalar(0.3).unwrap(),
+        randn_s(&[2, 8], 4304, 0.3),
+        randn_s(&[2, 8], 4305, 0.3),
     ];
     let go = randn(&[2, 8, 4, 4], 4306);
     let masks = [
@@ -119,29 +116,31 @@ fn group_norm_film_act_selective_grads_f16_edge_cases_and_plans() {
 
     // 3. F16 pure + mixed AMP parity, F32 seed, overflow/NaN guard, and dispatch traces.
     if folo_core::backend::computes_f16(dev) {
-        let xr = f16_round(&randn(&[2, 16, 8, 8], 4401));
-        let (wr, br) = (randn(&[16], 4402).add_scalar(1.0).unwrap(), randn(&[16], 4403));
-        let fsr = f16_round(&randn(&[2, 16], 4404).mul_scalar(0.25).unwrap());
-        let fbr = f16_round(&randn(&[2, 16], 4405).mul_scalar(0.25).unwrap());
-        let gor = f16_round(&randn(&[2, 16, 8, 8], 4406));
+        let (xr, wr, br, fsr, fbr, gor) = (
+            f16_randn(&[2, 16, 8, 8], 4401),
+            randn_w(&[16], 4402),
+            randn(&[16], 4403),
+            f16_round(&randn_s(&[2, 16], 4404, 0.25)),
+            f16_round(&randn_s(&[2, 16], 4405, 0.25)),
+            f16_randn(&[2, 16, 8, 8], 4406),
+        );
         for pdt in [DType::F32, DType::F16] {
             for act in [NormAct::None, NormAct::Gelu, NormAct::Silu] {
-                let lbl = format!("f16 gn_film {act:?}");
                 check_modulated_norm(
                     dev,
                     [&xr, &wr, &br, &fsr, &fbr],
                     &gor,
                     pdt,
-                    &lbl,
+                    &format!("f16 gn_film {act:?}"),
                     ["dfs", "dfb"],
                     |[x, w, b, sc, sh]| gn_film(x, 4, [Some(w), Some(b)], [Some(sc), Some(sh)], 1e-5, act),
                 );
             }
         }
 
-        let x_s = lift(&f16_round(&randn(&[2, 4, 2, 2], 4410)), dev, DType::F16);
-        let (w_s, b_s) = (
-            lift(&randn(&[4], 4411).add_scalar(1.0).unwrap(), dev, DType::F32),
+        let (x_s, w_s, b_s) = (
+            lift(&f16_randn(&[2, 4, 2, 2], 4410), dev, DType::F16),
+            lift(&randn_w(&[4], 4411), dev, DType::F32),
             lift(&randn(&[4], 4412), dev, DType::F32),
         );
         let (fs_s, fb_s) =
@@ -199,10 +198,9 @@ fn group_norm_film_act_selective_grads_f16_edge_cases_and_plans() {
     }
 
     // 4. ForwardPlans::run_many replay with strided narrow FiLM slices.
-    let w_p = to_dev(&randn(&[16], 4501).add_scalar(1.0).unwrap(), dev, DType::F32);
-    let b_p = to_dev(&randn(&[16], 4502), dev, DType::F32);
-    let x_p = to_dev(&randn(&[2, 16, 8, 8], 4503), dev, DType::F32);
-    let proj_p = to_dev(&randn(&[2, 32], 4504), dev, DType::F32);
+    let [w_p, b_p, x_p, proj_p] =
+        [randn_w(&[16], 4501), randn(&[16], 4502), randn(&[2, 16, 8, 8], 4503), randn(&[2, 32], 4504)]
+            .map(|t| to_dev(&t, dev, DType::F32));
     check_plans_replay_many(
         1,
         &[&x_p, &proj_p],
@@ -230,10 +228,10 @@ fn adagn_act_portable_subgroup_parity_and_streaming_cancellation() {
             let s = 5100 + si as u64 * 10;
             let srcs = [
                 randn(&[b, c, h, w], s).clamp(-2.0, 2.0).unwrap(),
-                randn(&[c], s + 1).mul_scalar(0.15).unwrap().add_scalar(1.0).unwrap(),
-                randn(&[c], s + 2).mul_scalar(0.15).unwrap(),
-                randn(&[b, c], s + 3).mul_scalar(0.15).unwrap(),
-                randn(&[b, c], s + 4).mul_scalar(0.15).unwrap(),
+                randn_s(&[c], s + 1, 0.15).add_scalar(1.0).unwrap(),
+                randn_s(&[c], s + 2, 0.15),
+                randn_s(&[b, c], s + 3, 0.15),
+                randn_s(&[b, c], s + 4, 0.15),
             ];
             for &dt in dtypes {
                 let [x, wt, bt, fs, fb] = srcs.each_ref().map(|t| to_dev(t, dev, dt));
@@ -289,15 +287,25 @@ fn adagn_act_portable_subgroup_parity_and_streaming_cancellation() {
 
     // 3. Streaming (`CACHE = false`) shape with FiLM + SiLU under `force_no_subgroups(true)` matches CPU.
     let _fg = force_no_subgroups(true);
-    let xs = randn(&[1, 16, 40, 40], 5201);
-    let ws = randn(&[16], 5202).mul_scalar(0.2).unwrap().add_scalar(1.0).unwrap();
-    let bs = randn(&[16], 5203).mul_scalar(0.2).unwrap();
-    let fss = randn(&[1, 16], 5204).mul_scalar(0.2).unwrap();
-    let fbs = randn(&[1, 16], 5205).mul_scalar(0.2).unwrap();
+    let srcs = [
+        randn(&[1, 16, 40, 40], 5201),
+        randn_s(&[16], 5202, 0.2).add_scalar(1.0).unwrap(),
+        randn_s(&[16], 5203, 0.2),
+        randn_s(&[1, 16], 5204, 0.2),
+        randn_s(&[1, 16], 5205, 0.2),
+    ];
     let want = with_no_grad(|| {
-        gn_film(&xs, 4, [Some(&ws), Some(&bs)], [Some(&fss), Some(&fbs)], 1e-5, NormAct::Silu).unwrap()
+        gn_film(
+            &srcs[0],
+            4,
+            [Some(&srcs[1]), Some(&srcs[2])],
+            [Some(&srcs[3]), Some(&srcs[4])],
+            1e-5,
+            NormAct::Silu,
+        )
+        .unwrap()
     });
-    let [xg, wg, bg, fsg, fbg] = [&xs, &ws, &bs, &fss, &fbs].map(|t| to_dev(t, dev, DType::F32));
+    let [xg, wg, bg, fsg, fbg] = srcs.each_ref().map(|t| to_dev(t, dev, DType::F32));
     let got = with_no_grad(|| {
         crate::group_norm_film_act(&xg, 4, Some(&wg), Some(&bg), Some(&fsg), Some(&fbg), 1e-5, NormAct::Silu)
             .unwrap()
@@ -421,9 +429,11 @@ fn group_norm_fwd_extreme_rescaling_cached_and_uncached_all_variants() {
         for &(shape, groups, label) in
             &[([1usize, 4, 2, 2], 2usize, "f16 cached"), ([1, 1, 1, 4100], 1, "f16 uncached")]
         {
-            let x_q = f16_round(&randn(&shape, 6100 + shape[3] as u64));
-            let w_q = f16_round(&randn(&[shape[1]], 6101).add_scalar(1.0).unwrap());
-            let b_q = f16_round(&randn(&[shape[1]], 6102));
+            let (x_q, w_q, b_q) = (
+                f16_randn(&shape, 6100 + shape[3] as u64),
+                f16_round(&randn_w(&[shape[1]], 6101)),
+                f16_randn(&[shape[1]], 6102),
+            );
             let want =
                 with_no_grad(|| x_q.group_norm_act(groups, Some(&w_q), Some(&b_q), 1e-5, NormAct::Silu))
                     .unwrap();

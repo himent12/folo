@@ -579,24 +579,71 @@ pub(crate) fn assert_plan_replays(
 }
 
 #[track_caller]
-pub(crate) fn check_replay(
+pub(crate) fn check_replay_eq<T: PartialEq + std::fmt::Debug>(
     ctx: &GpuContext,
     dispatches: u64,
-    eager: &[&Tensor],
+    want: &T,
+    unpack: impl Fn(&[Tensor]) -> T,
     run: impl Fn(&ForwardPlans) -> Result<Vec<Tensor>, CoreError>,
 ) {
     let plans = ForwardPlans::with_enabled(true);
     let exec = || with_no_grad(|| run(&plans).unwrap());
     let (_warm, rec) = (exec(), exec());
     assert!(plans.refusal().is_none(), "plan refusal: {:?}", plans.refusal());
+    assert_eq!(&unpack(&rec), want, "capture mismatch");
     ctx.sync().unwrap();
     let (rep0, d0) = (plans.replays(), ctx.work_stats().dispatches);
     let rep = exec();
     ctx.sync().unwrap();
     assert_eq!((plans.replays(), ctx.work_stats().dispatches - d0), (rep0 + 1, dispatches));
-    for (i, want) in eager.iter().enumerate() {
-        assert_eq!(f32_bits(&rec[i]), f32_bits(want), "capture {i}");
-        assert_eq!(f32_bits(&rep[i]), f32_bits(&rec[i]), "replay {i}");
+    assert_eq!(&unpack(&rep), want, "replay mismatch");
+}
+
+#[track_caller]
+pub(crate) fn check_replay(
+    ctx: &GpuContext,
+    dispatches: u64,
+    eager: &[&Tensor],
+    run: impl Fn(&ForwardPlans) -> Result<Vec<Tensor>, CoreError>,
+) {
+    let want: Vec<Vec<u32>> = eager.iter().map(|t| f32_bits(t)).collect();
+    check_replay_eq(ctx, dispatches, &want, |ts| ts.iter().map(f32_bits).collect(), run);
+}
+
+#[track_caller]
+pub(crate) fn gpu_finite_diff_sampled(
+    inputs: &[Tensor],
+    eval_weighted: impl Fn(&[Tensor]) -> Tensor,
+    max_samples: Option<usize>,
+    tol: f32,
+    label: &str,
+) {
+    let leaves: Vec<_> = inputs.iter().map(|t| t.detach().requires_grad_()).collect();
+    let grads = eval_weighted(&leaves).sum_all().unwrap().backward().unwrap();
+    let (eps, dev, mut pick) = (1e-3f32, inputs[0].device(), Rng::seed(9099));
+    for (idx, leaf) in leaves.iter().enumerate() {
+        let (ana, base, shape) = (f32s(grads.get(leaf).unwrap()), f32s(&leaf.detach()), leaf.dims().to_vec());
+        let n = base.len();
+        let count = max_samples.map_or(n, |m| n.min(m));
+        for k in 0..count {
+            let j = if max_samples.is_some_and(|m| n > m) { (pick.next_u64() as usize) % n } else { k };
+            let h = if max_samples.is_some() { eps * base[j].abs().max(1.0) } else { eps };
+            let eval_at = |val: f32| -> f64 {
+                let mut buf = base.clone();
+                buf[j] = val;
+                let mut args: Vec<_> = inputs.iter().map(Tensor::detach).collect();
+                args[idx] = gpu_vec(buf, shape.as_slice(), dev, DType::F32);
+                with_no_grad(|| f32s(&eval_weighted(&args)).iter().map(|&v| v as f64).sum())
+            };
+            let (vp, vm) = (base[j] + h, base[j] - h);
+            let num = (eval_at(vp) - eval_at(vm)) / (f64::from(vp) - f64::from(vm));
+            let lim = if max_samples.is_some() { tol as f64 * (1.0 + num.abs()) } else { tol as f64 };
+            assert!(
+                ana[j].is_finite() && num.is_finite() && (ana[j] as f64 - num).abs() <= lim,
+                "{label} in{idx}[{j}]: {} vs {num}",
+                ana[j]
+            );
+        }
     }
 }
 
@@ -607,32 +654,7 @@ pub(crate) fn gpu_finite_diff_check(
     tol: f32,
     label: &str,
 ) {
-    let leaves: Vec<_> = inputs.iter().map(|t| t.detach().requires_grad_()).collect();
-    let grads = eval_weighted(&leaves).sum_all().unwrap().backward().unwrap();
-    let (eps, dev) = (1e-3f32, inputs[0].device());
-    for (idx, leaf) in leaves.iter().enumerate() {
-        let (ana, base, shape) = (
-            grads.get(leaf).unwrap().to_vec::<f32>().unwrap(),
-            leaf.detach().to_vec::<f32>().unwrap(),
-            leaf.dims().to_vec(),
-        );
-        for j in 0..base.len() {
-            let eval_at = |delta: f32| -> f64 {
-                let mut buf = base.clone();
-                buf[j] += delta;
-                let mut args: Vec<_> = inputs.iter().map(Tensor::detach).collect();
-                args[idx] = Tensor::from_vec(buf, shape.as_slice()).unwrap().to_device(dev).unwrap();
-                with_no_grad(|| eval_weighted(&args).to_vec::<f32>().unwrap().iter().map(|&v| v as f64).sum())
-            };
-            let num = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps as f64);
-            let diff = (ana[j] as f64 - num).abs();
-            assert!(
-                ana[j].is_finite() && num.is_finite() && diff <= tol as f64,
-                "{label} in{idx}[{j}]: {} vs {num}",
-                ana[j]
-            );
-        }
-    }
+    gpu_finite_diff_sampled(inputs, eval_weighted, None, tol, label);
 }
 
 pub(crate) fn loss_settings(reg_max: usize, topk: usize, eps_free: bool) -> folo_gpu::detect::LossSettings {

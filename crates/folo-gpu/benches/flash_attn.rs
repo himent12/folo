@@ -58,16 +58,6 @@ fn fill_pseudo_f32(n: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
-fn upload_tensor(ctx: &GpuContext, vals: &[f32], dtype: DType) -> GpuBuffer {
-    match dtype {
-        DType::F32 => ctx.upload(bytemuck::cast_slice(vals)).unwrap(),
-        DType::F16 => {
-            let bytes: Vec<u8> = vals.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
-            ctx.upload(&bytes).unwrap()
-        }
-    }
-}
-
 struct Attention {
     cfg: FlashAttnConfig,
     q: GpuBuffer,
@@ -83,20 +73,17 @@ struct Attention {
 
 impl Attention {
     fn new(ctx: &GpuContext, cfg: FlashAttnConfig, inputs: &[Vec<f32>; 4]) -> Self {
-        let [q, k, v, go] = inputs.each_ref().map(|v| upload_tensor(ctx, v, cfg.dtype));
+        let up = |vals: &[f32]| match cfg.dtype {
+            DType::F32 => ctx.upload(bytemuck::cast_slice(vals)).unwrap(),
+            DType::F16 => {
+                let b: Vec<u8> = vals.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
+                ctx.upload(&b).unwrap()
+            }
+        };
+        let [q, k, v, go] = inputs.each_ref().map(|x| up(x));
         let alloc = || ctx.alloc(cfg.dtype.bytes(inputs[0].len())).unwrap();
-        Self {
-            cfg,
-            q,
-            k,
-            v,
-            go,
-            o: alloc(),
-            lse: ctx.alloc(DType::F32.bytes(cfg.b * cfg.heads * cfg.n_q)).unwrap(),
-            dq: alloc(),
-            dk: alloc(),
-            dv: alloc(),
-        }
+        let lse = ctx.alloc(DType::F32.bytes(cfg.b * cfg.heads * cfg.n_q)).unwrap();
+        Self { cfg, q, k, v, go, o: alloc(), lse, dq: alloc(), dk: alloc(), dv: alloc() }
     }
 
     fn forward(&self, ctx: &GpuContext) {
@@ -130,51 +117,43 @@ impl Attention {
     }
 }
 
-// Flush warm-up work and timestamps before timing exactly one batch of dispatches.
 fn timed_batch(ctx: &GpuContext, repeats: usize, dispatch: impl Fn()) -> f64 {
-    for _ in 0..2 {
-        dispatch();
-    }
+    (0..2).for_each(|_| dispatch());
     ctx.sync().unwrap();
     if ctx.profiling() {
         let _ = ctx.profile_take();
     }
     let t0 = Instant::now();
-    for _ in 0..repeats {
-        dispatch();
-    }
+    (0..repeats).for_each(|_| dispatch());
     ctx.sync().unwrap();
     t0.elapsed().as_secs_f64() * 1e3 / repeats as f64
 }
 
 fn time_fwd_once(ctx: &GpuContext, repeats: usize, inputs: &Attention, tc: bool) -> f64 {
     common::with_tensor_cores(ctx, tc, || {
-        let wall_ms = timed_batch(ctx, repeats, || inputs.forward(ctx));
+        let wall = timed_batch(ctx, repeats, || inputs.forward(ctx));
         if ctx.profiling() {
             ctx.profile_take().iter().map(|r| r.ms).sum::<f64>() / repeats as f64
         } else {
-            wall_ms
+            wall
         }
     })
 }
 
 fn time_bwd_once(ctx: &GpuContext, repeats: usize, inputs: &Attention, tc: bool) -> BwdBreakdown {
     common::with_tensor_cores(ctx, tc, || {
-        let wall_ms = timed_batch(ctx, repeats, || inputs.backward(ctx));
+        let wall = timed_batch(ctx, repeats, || inputs.backward(ctx));
         if !ctx.profiling() {
-            return BwdBreakdown { total_ms: wall_ms, ..Default::default() };
+            return BwdBreakdown { total_ms: wall, ..Default::default() };
         }
-        let rows = ctx.profile_take();
         let mut out = BwdBreakdown::default();
-        for r in rows {
+        for r in ctx.profile_take() {
             let ms = r.ms / repeats as f64;
             out.total_ms += ms;
             if r.label.contains("bwd_dq") {
-                out.dq_ms += ms;
-                out.dq_kern = r.label;
+                (out.dq_ms, out.dq_kern) = (out.dq_ms + ms, r.label);
             } else if r.label.contains("bwd_dkv") {
-                out.dkv_ms += ms;
-                out.dkv_kern = r.label;
+                (out.dkv_ms, out.dkv_kern) = (out.dkv_ms + ms, r.label);
             }
         }
         out
@@ -202,10 +181,8 @@ fn main() {
         return;
     }
 
-    let pairs: usize =
-        std::env::var("FOLO_BENCH_PAIRS").ok().and_then(|v| v.parse().ok()).unwrap_or(5).max(1);
-    let repeats: usize =
-        std::env::var("FOLO_BENCH_REPEATS").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1);
+    let (pairs, repeats) =
+        (common::env_usize("FOLO_BENCH_PAIRS", 5).max(1), common::env_usize("FOLO_BENCH_REPEATS", 8).max(1));
     let filter = std::env::var("FOLO_BENCH_FILTER").ok();
 
     println!(
@@ -251,69 +228,46 @@ fn main() {
         half.forward(&ctx);
         ctx.sync().unwrap();
 
-        // Paired interleaved rounds.
-        let (mut f32_s, mut ftc_s) = (Vec::with_capacity(pairs), Vec::with_capacity(pairs));
-        let (mut b32_s, mut bsc_s, mut btc_s) =
-            (Vec::with_capacity(pairs), Vec::with_capacity(pairs), Vec::with_capacity(pairs));
-        let (mut dq_sc, mut dq_tc, mut dkv_sc, mut dkv_tc) = (
-            Vec::with_capacity(pairs),
-            Vec::with_capacity(pairs),
-            Vec::with_capacity(pairs),
-            Vec::with_capacity(pairs),
+        let (mut s, mut tc_kern) =
+            (std::array::from_fn::<_, 9, _>(|_| Vec::with_capacity(pairs)), String::new());
+        let (fwd32, fwd_tc) =
+            (|| time_fwd_once(&ctx, repeats, &full, false), || time_fwd_once(&ctx, repeats, &half, true));
+        let (bwd32, bwd_sc, bwd_tc) = (
+            || time_bwd_once(&ctx, repeats, &full, false),
+            || time_bwd_once(&ctx, repeats, &half, false),
+            || time_bwd_once(&ctx, repeats, &half, true),
         );
-        let mut tc_kern = String::new();
-
-        let fwd32 = || time_fwd_once(&ctx, repeats, &full, false);
-        let fwd_tc = || time_fwd_once(&ctx, repeats, &half, true);
-        let bwd32 = || time_bwd_once(&ctx, repeats, &full, false);
-        let bwd_sc = || time_bwd_once(&ctx, repeats, &half, false);
-        let bwd_tc = || time_bwd_once(&ctx, repeats, &half, true);
         for i in 0..pairs {
-            let (r32, rsc, rtc) = if i % 2 == 0 {
-                f32_s.push(fwd32());
-                ftc_s.push(fwd_tc());
-                (bwd32(), bwd_sc(), bwd_tc())
+            let (f0, f1, r32, rsc, rtc) = if i % 2 == 0 {
+                (fwd32(), fwd_tc(), bwd32(), bwd_sc(), bwd_tc())
             } else {
-                ftc_s.push(fwd_tc());
-                f32_s.push(fwd32());
-                let rtc = bwd_tc();
-                let rsc = bwd_sc();
-                (bwd32(), rsc, rtc)
+                let (f1, f0, rtc, rsc) = (fwd_tc(), fwd32(), bwd_tc(), bwd_sc());
+                (f0, f1, bwd32(), rsc, rtc)
             };
-            b32_s.push(r32.total_ms);
-            bsc_s.push(rsc.total_ms);
-            btc_s.push(rtc.total_ms);
-            dq_sc.push(rsc.dq_ms);
-            dq_tc.push(rtc.dq_ms);
-            dkv_sc.push(rsc.dkv_ms);
-            dkv_tc.push(rtc.dkv_ms);
+            let vals = [
+                f0,
+                f1,
+                r32.total_ms,
+                rsc.total_ms,
+                rtc.total_ms,
+                rsc.dq_ms,
+                rtc.dq_ms,
+                rsc.dkv_ms,
+                rtc.dkv_ms,
+            ];
+            s.iter_mut().zip(vals).for_each(|(v, x)| v.push(x));
             tc_kern = format!(
                 "{}|{}",
                 rtc.dq_kern.replace("flash_attn_bwd_", ""),
                 rtc.dkv_kern.replace("flash_attn_bwd_", "")
             );
         }
-
-        let (f32m, ftcm) = (common::median(f32_s), common::median(ftc_s));
-        let (b32m, bscm, btcm) = (common::median(b32_s), common::median(bsc_s), common::median(btc_s));
-        let (dqscm, dqtcm, dkvscm, dkvtcm) =
-            (common::median(dq_sc), common::median(dq_tc), common::median(dkv_sc), common::median(dkv_tc));
+        let [f32m, ftcm, b32m, bscm, btcm, dqscm, dqtcm, dkvscm, dkvtcm] = s.map(common::median);
         println!(
-            "{:<32} | {:>7.3} {:>7.3} {:>5.2}x | {:>7.3} {:>7.3} {:>7.3} {:>5.2}x {:>5.2}x | {:>6.3} {:>6.3} | {:>6.3} {:>6.3} | {}",
-            label,
-            f32m,
-            ftcm,
+            "{label:<32} | {f32m:>7.3} {ftcm:>7.3} {:>5.2}x | {b32m:>7.3} {bscm:>7.3} {btcm:>7.3} {:>5.2}x {:>5.2}x | {dqscm:>6.3} {dqtcm:>6.3} | {dkvscm:>6.3} {dkvtcm:>6.3} | {tc_kern}",
             f32m / ftcm,
-            b32m,
-            bscm,
-            btcm,
             bscm / btcm,
             b32m / btcm,
-            dqscm,
-            dqtcm,
-            dkvscm,
-            dkvtcm,
-            tc_kern
         );
     }
 }

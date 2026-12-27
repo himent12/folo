@@ -5,8 +5,8 @@ use folo_core::{DType, Tensor};
 
 use super::fixtures::{
     assert_close_t, assert_registered, assert_traced_ops, check, check_modulated_norm,
-    check_plans_replay_many, check_selective_grads, dev, f16_dtypes, f16_round, f32_t, f32_v,
-    force_no_subgroups, lift, randn, to_dev,
+    check_plans_replay_many, check_selective_grads, dev, f16_dtypes, f16_randn, f16_round, f32_t, f32_v,
+    force_no_subgroups, lift, randn, randn_s, randn_w, to_dev,
 };
 use crate::tests::{alloc_private_dev, trace_with};
 
@@ -27,10 +27,10 @@ fn layer_norm_adaln_matches_cpu_all_paths() {
         let (b, d, s) = (shape[0], *shape.last().unwrap(), 5000 + idx as u64 * 5);
         let (x, w, bi, sc, sh) = (
             randn(shape, s),
-            randn(&[d], s + 1).add_scalar(1.0).unwrap(),
+            randn_w(&[d], s + 1),
             randn(&[d], s + 2),
-            randn(&[b, d], s + 3).mul_scalar(0.3).unwrap(),
-            randn(&[b, d], s + 4).mul_scalar(0.3).unwrap(),
+            randn_s(&[b, d], s + 3, 0.3),
+            randn_s(&[b, d], s + 4, 0.3),
         );
         let big = shape.iter().product::<usize>() >= 8192;
         let tol = if big { 3e-3 } else { 3e-4 };
@@ -58,13 +58,9 @@ fn layer_norm_adaln_matches_cpu_all_paths() {
         }
     }
 
-    let (x, w, b) =
-        (randn(&[3, 8, 16], 5201), randn(&[16], 5202).add_scalar(1.0).unwrap(), randn(&[16], 5203));
-    let (proj6, unaligned, sc_t) = (
-        randn(&[3, 96], 5204).mul_scalar(0.25).unwrap(),
-        randn(&[3, 24], 5205).mul_scalar(0.25).unwrap(),
-        randn(&[16, 3], 5206).mul_scalar(0.25).unwrap(),
-    );
+    let (x, w, b) = (randn(&[3, 8, 16], 5201), randn_w(&[16], 5202), randn(&[16], 5203));
+    let (proj6, unaligned, sc_t) =
+        (randn_s(&[3, 96], 5204, 0.25), randn_s(&[3, 24], 5205, 0.25), randn_s(&[16, 3], 5206, 0.25));
     check(dev, &[x.clone(), proj6.clone()], 3e-4, 4e-4, "adaln narrow [B,6D]", |v| {
         v[0].layer_norm_adaln(
             None,
@@ -131,10 +127,10 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
     // 1. Selective requires_grad subsets for AdaLN and SwiGLU.
     let ins = [
         randn(&[2, 12, 16], 5401),
-        randn(&[16], 5402).add_scalar(1.0).unwrap(),
+        randn_w(&[16], 5402),
         randn(&[16], 5403),
-        randn(&[2, 16], 5404).mul_scalar(0.3).unwrap(),
-        randn(&[2, 16], 5405).mul_scalar(0.3).unwrap(),
+        randn_s(&[2, 16], 5404, 0.3),
+        randn_s(&[2, 16], 5405, 0.3),
     ];
     let go = randn(&[2, 12, 16], 5406);
     for need in [
@@ -197,12 +193,12 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
     // 3. F16 pure + mixed AMP parity, F32 seed, F16 overflow/NaN guard, and dispatch traces.
     if folo_core::backend::computes_f16(dev) {
         let (xr, wr, br, scr, shr, gor) = (
-            f16_round(&randn(&[2, 16, 32], 5501)),
-            randn(&[32], 5502).add_scalar(1.0).unwrap(),
+            f16_randn(&[2, 16, 32], 5501),
+            randn_w(&[32], 5502),
             randn(&[32], 5503),
-            f16_round(&randn(&[2, 32], 5504).mul_scalar(0.25).unwrap()),
-            f16_round(&randn(&[2, 32], 5505).mul_scalar(0.25).unwrap()),
-            f16_round(&randn(&[2, 16, 32], 5506)),
+            f16_round(&randn_s(&[2, 32], 5504, 0.25)),
+            f16_round(&randn_s(&[2, 32], 5505, 0.25)),
+            f16_randn(&[2, 16, 32], 5506),
         );
         for pdt in [DType::F32, DType::F16] {
             check_modulated_norm(
@@ -230,7 +226,7 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
         );
 
         let (x_s, sh_s) = (
-            lift(&f16_round(&randn(&[2, 4, 8], 5520)), dev, DType::F16),
+            lift(&f16_randn(&[2, 4, 8], 5520), dev, DType::F16),
             lift(&Tensor::zeros([2, 8]), dev, DType::F32),
         );
         assert!(

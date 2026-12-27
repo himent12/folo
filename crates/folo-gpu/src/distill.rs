@@ -2,11 +2,14 @@
 
 use std::sync::Arc;
 
-use folo_core::{DType, Device, Error, Result, Tensor, no_grad};
+use folo_core::{DType, Device, Error, Result, Tensor};
 
-use crate::backend::{context_for, dense_buffer};
+use crate::backend::context_for;
 use crate::context::GpuContext;
-use crate::detect::{Buffers, dense, gpu, prep_upstream_grad};
+use crate::detect::{
+    Buffers, check_asg_tensors, dense, float_kdt, gpu, prep_f16_in, prep_upstream_grad, saved_buf,
+    zero_connected,
+};
 use crate::kernels::distill::{self as k, KdDesc};
 use crate::kernels::distill_feat as k_feat;
 
@@ -109,7 +112,7 @@ impl Saved {
     fn backward(&self, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
         let d = &self.desc;
         let (_g, gbuf) = prep_upstream_grad(g, self.device, "folo_gpu::distill")?;
-        let buf = |t: &Tensor| dense_buffer(t).ok_or_else(|| err("saved tensor is not dense"));
+        let buf = |t: &Tensor| saved_buf(t, "saved tensor is not dense");
         let [s_box, s_cls, t_box, t_cls] = &self.inputs;
         let bufs = Buffers { ctx: self.ctx.clone(), device: self.device };
         let (dbox, dbox_b) = bufs.alloc(DType::F32, &[d.b, 4 * d.reg_max, d.a], false)?;
@@ -178,33 +181,9 @@ pub fn distill_loss_with_context(
                 ad.b, ad.a, ad.nc, ad.reg_max, d.b, d.a, d.nc, d.reg_max
             )));
         }
-        ad.validate().map_err(gpu)?;
-        for (name, t, want) in [
-            ("dense", &asg.dense, vec![2, d.b, d.a]),
-            ("meta", &asg.meta, vec![ad.meta_words()]),
-            ("picks", &asg.picks, vec![d.b, ad.g, ad.k, 3]),
-            ("slots", &asg.slots, vec![d.b, ad.g, ad.k, 2]),
-        ] {
-            if t.device() != device {
-                return Err(Error::DeviceMismatch { op: "folo_gpu::distill", lhs: device, rhs: t.device() });
-            }
-            if t.dtype() != DType::U32 {
-                return Err(Error::DTypeMismatch {
-                    op: "folo_gpu::distill",
-                    expected: DType::U32,
-                    got: t.dtype(),
-                });
-            }
-            if t.dims() != want.as_slice() {
-                return Err(err(format!(
-                    "assignment.{name} shape {:?} does not match expected {want:?}",
-                    t.dims()
-                )));
-            }
-        }
+        check_asg_tensors(device, asg, "folo_gpu::distill", true, true)?;
     }
-    let gpu_buf =
-        |t: &Tensor, name| dense_buffer(t).ok_or_else(|| err(format!("assignment {name} is not on GPU")));
+    let gpu_buf = |t: &Tensor, name| saved_buf(t, &format!("assignment {name} is not on GPU"));
     let (gt_dense_t, gt_dense_b) = match gt_asg.filter(|_| s.bckd_gamma > 0.0) {
         Some(asg) => (Some(asg.dense.clone()), Some(gpu_buf(&asg.dense, "dense")?)),
         None => (None, None),
@@ -274,14 +253,6 @@ pub fn distill_loss_with_context(
 // Fused CWD & Masked VFM Cosine Feature Distillation (docs/MODEL.md §8.9)
 // ---------------------------------------------------------------------------
 
-fn kernel_dtype(dt: DType, op: &'static str) -> Result<crate::DType> {
-    match dt {
-        DType::F32 => Ok(crate::DType::F32),
-        DType::F16 => Ok(crate::DType::F16),
-        other => Err(Error::DTypeMismatch { op, expected: DType::F32, got: other }),
-    }
-}
-
 fn cwd_dims_fit(dims: &[[usize; 4]; 3]) -> bool {
     dims.iter().all(|&[b, c, h, w]| {
         b.checked_mul(c)
@@ -332,10 +303,14 @@ impl CwdSaved {
             teacher_count += 1;
             let [b, c, h, w] = self.dims[l];
             let s_dt = s.dtype();
-            let s_kdt = kernel_dtype(s_dt, "folo_gpu::distill::cwd_loss")?;
-            let t_kdt = kernel_dtype(t.dtype(), "folo_gpu::distill::cwd_loss")?;
-            let sb = dense_buffer(s).ok_or_else(|| err("saved CWD student tensor is not dense"))?;
-            let tb = dense_buffer(t).ok_or_else(|| err("saved CWD teacher tensor is not dense"))?;
+            let (s_kdt, t_kdt) = (
+                float_kdt(s_dt, "folo_gpu::distill::cwd_loss")?,
+                float_kdt(t.dtype(), "folo_gpu::distill::cwd_loss")?,
+            );
+            let (sb, tb) = (
+                saved_buf(s, "saved CWD student tensor is not dense")?,
+                saved_buf(t, "saved CWD teacher tensor is not dense")?,
+            );
             let (ds, ds_b) = bufs.alloc(s_dt, &[b, c, h, w], false)?;
             let scale_l = (f64::from(self.gain) * f64::from(self.temp) / (3.0 * c as f64)) as f32;
             k_feat::cwd_backward_level(
@@ -387,8 +362,7 @@ pub fn cwd_loss(
                 rhs: if sf.device() != dev { sf.device() } else { tf.device() },
             });
         }
-        let _ = kernel_dtype(sf.dtype(), OP)?;
-        let _ = kernel_dtype(tf.dtype(), OP)?;
+        let _ = (float_kdt(sf.dtype(), OP)?, float_kdt(tf.dtype(), OP)?);
         let (sb, sc, sh, sw) = sf
             .dims4()
             .map_err(|_| err(format!("cwd_loss: student_feats[{l}] {:?} must be [B, C, H, W]", sf.dims())))?;
@@ -416,70 +390,47 @@ pub fn cwd_loss(
 
     if gain == 0.0 {
         let out = Tensor::zeros_with([], DType::F32, dev)?;
-        let need = [
-            student_feats[0].requires_grad(),
-            student_feats[1].requires_grad(),
-            student_feats[2].requires_grad(),
-        ];
-        let specs = [
-            (student_feats[0].shape().clone(), student_feats[0].dtype()),
-            (student_feats[1].shape().clone(), student_feats[1].dtype()),
-            (student_feats[2].shape().clone(), student_feats[2].dtype()),
-        ];
+        let specs: Vec<_> =
+            student_feats.iter().map(|t| (t.requires_grad(), t.shape().clone(), t.dtype())).collect();
         return Tensor::custom_op(
             "cwd_zero_gpu",
             &[&student_feats[0], &student_feats[1], &student_feats[2]],
             out,
             move |_| {
-                let mut gs = Vec::with_capacity(3);
-                for l in 0..3 {
-                    gs.push(if need[l] {
-                        Some(Tensor::zeros_with(&specs[l].0, specs[l].1, dev)?)
-                    } else {
-                        None
-                    });
-                }
-                Ok(gs)
+                specs
+                    .iter()
+                    .map(|(req, sh, dt)| req.then(|| Tensor::zeros_with(sh, *dt, dev)).transpose())
+                    .collect()
             },
         );
     }
 
     // Without native `shader-f16`, cast F16 inputs to F32 (preserving autograd on student) before the kernel.
     let no_f16 = !ctx.caps().shader_f16;
-    let prep_s = |t: &Tensor| -> Result<Tensor> {
-        if no_f16 && t.dtype() == DType::F16 { t.to_dtype(DType::F32) } else { Ok(t.clone()) }
-    };
-    let prep_t = |t: &Tensor| -> Result<Tensor> {
-        let _g = no_grad();
-        if no_f16 && t.dtype() == DType::F16 { t.detach().to_dtype(DType::F32) } else { Ok(t.detach()) }
-    };
-    let s_in = [prep_s(&student_feats[0])?, prep_s(&student_feats[1])?, prep_s(&student_feats[2])?];
-    let t_in = [prep_t(&teacher_feats[0])?, prep_t(&teacher_feats[1])?, prep_t(&teacher_feats[2])?];
-
-    let (s0, sb0) = dense(&s_in[0])?;
-    let (s1, sb1) = dense(&s_in[1])?;
-    let (s2, sb2) = dense(&s_in[2])?;
-    let (t0, tb0) = dense(&t_in[0])?;
-    let (t1, tb1) = dense(&t_in[1])?;
-    let (t2, tb2) = dense(&t_in[2])?;
-    let s_dense = [s0, s1, s2];
-    let t_dense = [t0, t1, t2];
-    let s_bufs = [sb0, sb1, sb2];
-    let t_bufs = [tb0, tb1, tb2];
+    let s_in = [
+        prep_f16_in(&student_feats[0], no_f16, false)?,
+        prep_f16_in(&student_feats[1], no_f16, false)?,
+        prep_f16_in(&student_feats[2], no_f16, false)?,
+    ];
+    let t_in = [
+        prep_f16_in(&teacher_feats[0], no_f16, true)?,
+        prep_f16_in(&teacher_feats[1], no_f16, true)?,
+        prep_f16_in(&teacher_feats[2], no_f16, true)?,
+    ];
+    let ((s0, sb0), (s1, sb1), (s2, sb2)) = (dense(&s_in[0])?, dense(&s_in[1])?, dense(&s_in[2])?);
+    let ((t0, tb0), (t1, tb1), (t2, tb2)) = (dense(&t_in[0])?, dense(&t_in[1])?, dense(&t_in[2])?);
+    let (s_dense, t_dense, s_bufs, t_bufs) = ([s0, s1, s2], [t0, t1, t2], [sb0, sb1, sb2], [tb0, tb1, tb2]);
 
     let bufs = Buffers { ctx: ctx.clone(), device: dev };
     let mut kl_bufs = Vec::with_capacity(3);
-    let mut rows = [0usize; 3];
-    let mut level_scales = [0.0f32; 3];
-    let b = dims[0][0];
-    let t2_f64 = f64::from(temp) * f64::from(temp);
+    let (mut rows, mut level_scales) = ([0usize; 3], [0.0f32; 3]);
+    let (b, t2_f64) = (dims[0][0], f64::from(temp) * f64::from(temp));
     for l in 0..3 {
         let [bl, cl, _, _] = dims[l];
         rows[l] = bl * cl;
         level_scales[l] = (t2_f64 / (bl * cl) as f64) as f32;
         let kl = ctx.alloc(crate::DType::F32.bytes(rows[l])).map_err(gpu)?;
-        let s_kdt = kernel_dtype(s_dense[l].dtype(), OP)?;
-        let t_kdt = kernel_dtype(t_dense[l].dtype(), OP)?;
+        let (s_kdt, t_kdt) = (float_kdt(s_dense[l].dtype(), OP)?, float_kdt(t_dense[l].dtype(), OP)?);
         k_feat::cwd_forward_level(&ctx, &s_bufs[l], &t_bufs[l], kl.raw(), dims[l], s_kdt, t_kdt, temp)
             .map_err(gpu)?;
         kl_bufs.push(kl);
@@ -527,15 +478,14 @@ impl VfmSaved {
         let (_g, gbuf) = prep_upstream_grad(g, self.device, OP)?;
         let bufs = Buffers { ctx: self.ctx.clone(), device: self.device };
         let p_dt = self.pred.dtype();
-        let dtypes = [
-            kernel_dtype(p_dt, OP)?,
-            kernel_dtype(self.target.dtype(), OP)?,
-            kernel_dtype(self.mask.dtype(), OP)?,
+        let dtypes =
+            [float_kdt(p_dt, OP)?, float_kdt(self.target.dtype(), OP)?, float_kdt(self.mask.dtype(), OP)?];
+        let [pb, tb, mb, db] = [
+            saved_buf(&self.pred, "saved VFM pred tensor is not dense")?,
+            saved_buf(&self.target, "saved VFM target tensor is not dense")?,
+            saved_buf(&self.mask, "saved VFM mask tensor is not dense")?,
+            saved_buf(&self.denom, "saved VFM denom tensor is not dense")?,
         ];
-        let pb = dense_buffer(&self.pred).ok_or_else(|| err("saved VFM pred tensor is not dense"))?;
-        let tb = dense_buffer(&self.target).ok_or_else(|| err("saved VFM target tensor is not dense"))?;
-        let mb = dense_buffer(&self.mask).ok_or_else(|| err("saved VFM mask tensor is not dense"))?;
-        let db = dense_buffer(&self.denom).ok_or_else(|| err("saved VFM denom tensor is not dense"))?;
         let (dp, dp_b) = bufs.alloc(p_dt, &self.dims, false)?;
         k_feat::vfm_cosine_backward(
             &self.ctx,
@@ -573,9 +523,7 @@ pub fn vfm_cosine_loss(pred: &Tensor, target: &Tensor, mask: &Tensor, gain: f32)
         });
     }
     let ctx = context_for(dev).ok_or_else(|| err(format!("{dev} is not a folo-gpu device")))?;
-    let _ = kernel_dtype(pred.dtype(), OP)?;
-    let _ = kernel_dtype(target.dtype(), OP)?;
-    let _ = kernel_dtype(mask.dtype(), OP)?;
+    let _ = (float_kdt(pred.dtype(), OP)?, float_kdt(target.dtype(), OP)?, float_kdt(mask.dtype(), OP)?);
     let (b, c, h, w) = pred
         .dims4()
         .map_err(|_| err(format!("vfm_cosine_loss: pred {:?} must be [B, C, H, W]", pred.dims())))?;
@@ -607,40 +555,18 @@ pub fn vfm_cosine_loss(pred: &Tensor, target: &Tensor, mask: &Tensor, gain: f32)
     }
 
     if gain == 0.0 {
-        let out = Tensor::zeros_with([], DType::F32, dev)?;
-        let shape = pred.shape().clone();
-        let dt = pred.dtype();
-        return Tensor::custom_op("vfm_zero_gpu", &[pred], out, move |_| {
-            Ok(vec![Some(Tensor::zeros_with(&shape, dt, dev)?)])
-        });
+        return zero_connected(pred, "vfm_zero_gpu", OP);
     }
 
     let no_f16 = !ctx.caps().shader_f16;
-    let p_in = if no_f16 && pred.dtype() == DType::F16 { pred.to_dtype(DType::F32)? } else { pred.clone() };
-    let (t_in, m_in) = {
-        let _g = no_grad();
-        (
-            if no_f16 && target.dtype() == DType::F16 {
-                target.detach().to_dtype(DType::F32)?
-            } else {
-                target.detach()
-            },
-            if no_f16 && mask.dtype() == DType::F16 {
-                mask.detach().to_dtype(DType::F32)?
-            } else {
-                mask.detach()
-            },
-        )
-    };
-
-    let (p_dense, pb) = dense(&p_in)?;
-    let (t_dense, tb) = dense(&t_in)?;
-    let (m_dense, mb) = dense(&m_in)?;
-    let dtypes = [
-        kernel_dtype(p_dense.dtype(), OP)?,
-        kernel_dtype(t_dense.dtype(), OP)?,
-        kernel_dtype(m_dense.dtype(), OP)?,
-    ];
+    let (p_in, t_in, m_in) = (
+        prep_f16_in(pred, no_f16, false)?,
+        prep_f16_in(target, no_f16, true)?,
+        prep_f16_in(mask, no_f16, true)?,
+    );
+    let ((p_dense, pb), (t_dense, tb), (m_dense, mb)) = (dense(&p_in)?, dense(&t_in)?, dense(&m_in)?);
+    let dtypes =
+        [float_kdt(p_dense.dtype(), OP)?, float_kdt(t_dense.dtype(), OP)?, float_kdt(m_dense.dtype(), OP)?];
     let bufs = Buffers { ctx: ctx.clone(), device: dev };
     let (denom, denom_b) = bufs.alloc(DType::F32, &[1], false)?;
     let (total, total_b) = bufs.alloc(DType::F32, &[], false)?;

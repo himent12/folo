@@ -59,11 +59,11 @@ fn main() {
             };
             let base = pick_config_conv(&ctx, &g);
             let mut rng = folo_core::rng::Rng::seed(912);
-            let mut upload = |n| {
-                let data = (0..n).map(|_| (rng.next_f32() - 0.5) * 0.25).collect::<Vec<_>>();
-                GpuTensor::from_slice(&ctx, &data, &[n]).unwrap().to_dtype(dtype).unwrap()
-            };
-            let (x, a, b) = (upload(h * w * ci), upload(ci * 9 * m), upload(m));
+            let (x, a, b) = (
+                common::upload_rand(&ctx, h * w * ci, dtype, &mut rng),
+                common::upload_rand(&ctx, ci * 9 * m, dtype, &mut rng),
+                common::upload_rand(&ctx, m, dtype, &mut rng),
+            );
             let y = GpuTensor::empty(&ctx, &[m, h * w], dtype).unwrap();
             let (old, auto, delta) = common::conv_pair(&ctx, &y, |automatic| {
                 let cfg = (!automatic).then_some(base);

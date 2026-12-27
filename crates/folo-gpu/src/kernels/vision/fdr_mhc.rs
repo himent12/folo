@@ -680,12 +680,17 @@ mod tests {
         let common = include_str!("../../shaders/detect_common.wgsl");
         assert!(common.contains("fn qnan_f()"), "detect_common.wgsl must define qnan_f()");
         assert_no_const_nonfinite(common, "detect_common.wgsl");
+        let emit_box = super::super::detect_dfl_emit_wgsl(&Spec::new().u32("R", 16), "BOX");
+        let emit_raw = super::super::detect_dfl_emit_wgsl(&Spec::new().u32("R", 0), "RAW");
         for (name, src) in [
-            ("detect.wgsl", include_str!("../../shaders/detect.wgsl")),
-            ("sites_decode.wgsl", include_str!("../../shaders/sites_decode.wgsl")),
-            ("dfl_stats.wgsl", include_str!("../../shaders/dfl_stats.wgsl")),
+            ("detect.wgsl+emit", format!("{}{emit_box}", include_str!("../../shaders/detect.wgsl"))),
+            (
+                "sites_decode.wgsl+emit",
+                format!("{}{emit_raw}", include_str!("../../shaders/sites_decode.wgsl")),
+            ),
+            ("dfl_stats.wgsl", include_str!("../../shaders/dfl_stats.wgsl").to_string()),
         ] {
-            assert_no_const_nonfinite(src, name);
+            assert_no_const_nonfinite(&src, name);
             assert!(src.contains("0x7fc00000u"), "{name} should store raw u32 NaN sentinel");
             assert!(!src.contains("qnan_f()"), "{name} should avoid NaN float arithmetic");
         }

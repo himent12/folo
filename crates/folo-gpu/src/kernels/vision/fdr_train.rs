@@ -57,11 +57,7 @@ pub(crate) fn film_bwd_tiles(m_units: usize) -> usize {
 }
 
 const TANH_SAFE_HELPER: &str = "\
-fn tanh_safe(x: f32) -> f32 {\n\
-  if ((bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u) { return x; }\n\
-  if (abs(x) >= 20.0) { return select(-1.0, 1.0, x >= 0.0); }\n\
-  return tanh(clamp(x, -20.0, 20.0));\n\
-}\n";
+fn tanh_safe(x: f32) -> f32 { if ((bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u) { return x; } if (abs(x) >= 20.0) { return select(-1.0, 1.0, x >= 0.0); } return tanh(clamp(x, -20.0, 20.0)); }\n";
 
 fn film_vec_lits(vec4: bool) -> (&'static str, &'static str, &'static str) {
     if vec4 { ("vec4<f32>", "vec4<f32>(1.0)", "vec4<f32>(0.0)") } else { ("f32", "1.0", "0.0") }
@@ -70,9 +66,7 @@ fn film_vec_lits(vec4: bool) -> (&'static str, &'static str, &'static str) {
 fn silu_fwd_helper(vec4: bool) -> String {
     let (ty, one, zero) = film_vec_lits(vec4);
     format!(
-        "fn film_silu(x: {ty}) -> {ty} {{\n\
-           let e = exp(-abs(x)); let r = {one} / ({one} + e);\n\
-           return select(x * e, x, x >= {zero}) * r;\n}}\n"
+        "fn film_silu(x: {ty}) -> {ty} {{ let e = exp(-abs(x)); return select(x * e, x, x >= {zero}) * ({one} / ({one} + e)); }}\n"
     )
 }
 
@@ -91,11 +85,8 @@ fn silu_bwd_helpers(vec4: bool) -> String {
     };
     format!(
         "fn film_dsilu(u: {ty}) -> {ty} {{\n\
-           let e = exp(-abs(u)); let r = {one} / ({one} + e);\n\
-           let s = select(e * r, r, u >= {zero}); let raw = s + u * (e * r * r);\n\
-           let fin = (bitcast<{uty}>(u) & {mask}) != {mask};\n\
-           let cl = select(select(raw, {zero}, u < {n20}), {one}, u > {p20});\n\
-           return select(raw, cl, fin);\n}}\n\
+           let e = exp(-abs(u)); let r = {one} / ({one} + e); let raw = select(e * r, r, u >= {zero}) + u * (e * r * r);\n\
+           return select(raw, select(select(raw, {zero}, u < {n20}), {one}, u > {p20}), (bitcast<{uty}>(u) & {mask}) != {mask});\n}}\n\
          fn vsum(v: {ty}) -> f32 {{ return {vsum_body}; }}\n"
     )
 }
@@ -308,17 +299,9 @@ fn gen_fdr_film_silu_bwd_reduce(spec: &Spec) -> String {
     format!(
         "{g_io}{b_io}{TANH_SAFE_HELPER}{binds}{sh_decls}\
          fn film_bwd_red_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-           let c = wid.y * nwg.x + wid.x;\n\
-           let valid = c < pu(0u);\n\
-           let n_tiles = pu(1u);\n\
-           var acc_g = 0.0;\n\
-           var acc_b = 0.0;\n\
-           if (valid) {{\n\
-             let base = c * n_tiles;\n\
-             for (var t = lid; t < n_tiles; t += 256u) {{ let p = PART[base + t];{accum_g}{accum_b} }}\n\
-           }}\n\
-         {reduce}\
-         }}{}",
+           let c = wid.y * nwg.x + wid.x; let valid = c < pu(0u); let n_tiles = pu(1u); var acc_g = 0.0; var acc_b = 0.0;\n\
+           if (valid) {{ let base = c * n_tiles; for (var t = lid; t < n_tiles; t += 256u) {{ let p = PART[base + t];{accum_g}{accum_b} }} }}\n\
+         {reduce}}}{}",
         wg256_entry("film_bwd_red_run", sg),
     )
 }

@@ -63,19 +63,13 @@ fn main() {
                 act: g.act,
                 dtype,
             };
-            let mut seed = 771_u32;
-            let mut upload = |len| {
-                let data = (0..len)
-                    .map(|_| {
-                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        ((seed >> 8) as f32 / 16_777_216. - 0.5) * 0.25
-                    })
-                    .collect::<Vec<_>>();
-                GpuTensor::from_slice(&ctx, &data, &[len]).unwrap().to_dtype(dtype).unwrap()
-            };
-            let a = upload(m * k);
-            let bias = upload(m);
-            let buffers: Vec<_> = sizes.iter().map(|&size| upload(size * n)).collect();
+            let mut rng = folo_core::rng::Rng::seed(771);
+            let (a, bias) = (
+                common::upload_rand(&ctx, m * k, dtype, &mut rng),
+                common::upload_rand(&ctx, m, dtype, &mut rng),
+            );
+            let buffers: Vec<_> =
+                sizes.iter().map(|&size| common::upload_rand(&ctx, size * n, dtype, &mut rng)).collect();
             let parts: Vec<_> = buffers
                 .iter()
                 .zip(sizes)

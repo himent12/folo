@@ -1,8 +1,7 @@
-// Reduce contiguous last axis (`reduce/mod.rs` emits `X`, `reduce_rows_thread`, and WG reduction).
-// Spec: OP (0 sum, 1 max, 2 min), SPLIT, VEC4. Params: 0 = rows, 1 = R, 2 = scale, 3 = identity, [4 = splits, 5 = chunk].
-@group(0) @binding(2) var<storage, read_write> Y: array<YT>;
+// Shared reduction helpers for `reduce_rows` and `reduce_cols` (`reduce/mod.rs` sets `ID_IDX` and bindings).
+// Spec: OP (0 sum, 1 max, 2 min), SPLIT, VEC4.
 
-fn identity() -> f32 { return pf(3u); }
+fn identity() -> f32 { return pf(ID_IDX); }
 fn isnan1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }
 fn isnan4(v: vec4<f32>) -> vec4<bool> { return (bitcast<vec4<u32>>(v) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u); }
 

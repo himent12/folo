@@ -281,7 +281,9 @@ fn detect_aux_iou_quality_parity_fd_f16_no_f16_and_edges() {
         "iou gain=0",
     );
 
-    let (st_e, asg_e) = f.assign_with(dev, &vec![ImageGt { boxes: &[], labels: &[], weights: None }; f.b]);
+    let b_empty = f.b;
+    let (st_e, asg_e) =
+        f.assign_with(dev, &vec![ImageGt { boxes: &[], labels: &[], weights: None }; b_empty]);
     assert_eq!(asg_e.desc.slots(), 0);
     let il_e = iou_d.detach().requires_grad_();
     assert_zero_loss_and_grad(
@@ -292,7 +294,7 @@ fn detect_aux_iou_quality_parity_fd_f16_no_f16_and_edges() {
 
     let (far_b, far_l) = ([[1000.0f32, 1000.0, 1020.0, 1020.0]], [0u32]);
     let (st_far, asg_far) =
-        f.assign_with(dev, &vec![ImageGt { boxes: &far_b, labels: &far_l, weights: None }; f.b]);
+        f.assign_with(dev, &vec![ImageGt { boxes: &far_b, labels: &far_l, weights: None }; b_empty]);
     assert!(asg_far.desc.slots() > 0 && f.positive_slots(&asg_far).is_empty());
     let il_f = nan_iou_g.detach().requires_grad_();
     assert_zero_loss_and_grad(
@@ -305,7 +307,6 @@ fn detect_aux_iou_quality_parity_fd_f16_no_f16_and_edges() {
     let pos = f.positive_slots(&asg);
     let p_idx = pos[0].0 * f.a + pos[0].2;
     let bg_idx = (0..f.b * f.a).find(|&i| !pos.iter().any(|p| p.0 * f.a + p.2 == i)).unwrap();
-
     let mut bg_vec = f32s(&f.iou_cpu);
     bg_vec[bg_idx] = f32::NAN;
     let bg_iou = leaf_vec(bg_vec, [f.b, 1, f.a], dev, DType::F32);
@@ -314,29 +315,13 @@ fn detect_aux_iou_quality_parity_fd_f16_no_f16_and_edges() {
         l_bg.item::<f32>().unwrap().is_finite()
             && f32s(l_bg.backward().unwrap().get(&bg_iou).unwrap()).iter().all(|v| v.is_finite())
     );
-
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let mut pv = f32s(&f.iou_cpu);
-        pv[p_idx] = bad;
-        let pi = leaf_vec(pv, [f.b, 1, f.a], dev, DType::F32);
-        let lb = iou_quality_loss(&pi, &box_d, &asg, &stats, 1.0).unwrap();
-        assert!(!lb.item::<f32>().unwrap().is_finite());
-        if bad.is_nan() {
-            assert!(f32s(lb.backward().unwrap().get(&pi).unwrap())[p_idx].is_nan());
-        }
-    }
-
-    let pi_s = iou_d.detach().requires_grad_();
-    let ls = iou_quality_loss(&pi_s, &box_d, &asg, &with_bad_stats6(&stats, dev), 1.0).unwrap();
-    assert!(
-        ls.item::<f32>().unwrap().is_nan()
-            && f32s(ls.backward().unwrap().get(&pi_s).unwrap())[p_idx].is_nan()
+    check_aux_bad_and_inplace(
+        dev,
+        (&f.iou_cpu, &iou_d, &box_d, [f.b, 1, f.a]),
+        (p_idx, p_idx, &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY], 0.5, false),
+        &stats,
+        |a, b, st| iou_quality_loss(a, b, &asg, st, 1.0).unwrap(),
     );
-
-    let box_mut = box_d.mul_scalar(1.0).unwrap();
-    let lm = iou_quality_loss(&iou_d.detach().requires_grad_(), &box_mut, &asg, &stats, 1.0).unwrap();
-    box_mut.copy_from(&box_d.add_scalar(0.5).unwrap()).unwrap();
-    assert!(lm.backward().is_err());
     assert_registered(&ctx, "detect_aux iou");
 
     // 5. !shader_f16 fallback.
@@ -347,6 +332,37 @@ fn detect_aux_iou_quality_parity_fd_f16_no_f16_and_edges() {
         |asg, iq, bq| ref_iou_quality(&f, asg, iq, bq, (1.0, 1.0)),
         |i, b, asg, st| iou_quality_loss(i, b, asg, st, 1.0).unwrap(),
     );
+}
+
+#[track_caller]
+fn check_aux_bad_and_inplace(
+    dev: Device,
+    (a_cpu, a_d, b_d, shape): (&Tensor, &Tensor, &Tensor, [usize; 3]),
+    (bad_at, grad_at, bads, delta, require_nan): (usize, usize, &[f32], f32, bool),
+    stats: &Tensor,
+    run: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor,
+) {
+    for &bad in bads {
+        let mut v = f32s(a_cpu);
+        v[bad_at] = bad;
+        let ag = leaf_vec(v, shape, dev, DType::F32);
+        let lb = run(&ag, b_d, stats);
+        let lv = lb.item::<f32>().unwrap();
+        assert!(if require_nan { lv.is_nan() } else { !lv.is_finite() });
+        if require_nan || bad.is_nan() {
+            assert!(f32s(lb.backward().unwrap().get(&ag).unwrap())[grad_at].is_nan());
+        }
+    }
+    let al = a_d.detach().requires_grad_();
+    let ls = run(&al, b_d, &with_bad_stats6(stats, dev));
+    assert!(
+        ls.item::<f32>().unwrap().is_nan()
+            && f32s(ls.backward().unwrap().get(&al).unwrap())[grad_at].is_nan()
+    );
+    let b_mut = b_d.mul_scalar(1.0).unwrap();
+    let lm = run(&a_d.detach().requires_grad_(), &b_mut, stats);
+    b_mut.copy_from(&b_d.add_scalar(delta).unwrap()).unwrap();
+    assert!(lm.backward().is_err());
 }
 
 #[track_caller]
@@ -456,27 +472,13 @@ fn detect_aux_golsd_parity_fd_f16_extremes_and_edges() {
             && f32s(l_ex.backward().unwrap().get(&ex_eg).unwrap()).iter().all(|v| v.is_finite())
     );
 
-    for bad in [f32::NAN, f32::INFINITY] {
-        let mut bv = f32s(&f.early_cpu);
-        bv[p_base + 2 * f.a] = bad;
-        let bg = leaf_vec(bv, [f.b, 4 * f.reg_max, f.a], dev, DType::F32);
-        let lb = go_lsd_loss(&bg, &final_d, &asg, &stats, 2.0, 0.5).unwrap();
-        assert!(
-            lb.item::<f32>().unwrap().is_nan()
-                && f32s(lb.backward().unwrap().get(&bg).unwrap())[p_base].is_nan()
-        );
-    }
-
-    let es = early_d.detach().requires_grad_();
-    let ls = go_lsd_loss(&es, &final_d, &asg, &with_bad_stats6(&stats, dev), 2.0, 0.5).unwrap();
-    assert!(
-        ls.item::<f32>().unwrap().is_nan() && f32s(ls.backward().unwrap().get(&es).unwrap())[p_base].is_nan()
+    check_aux_bad_and_inplace(
+        dev,
+        (&f.early_cpu, &early_d, &final_d, [f.b, 4 * f.reg_max, f.a]),
+        (p_base + 2 * f.a, p_base, &[f32::NAN, f32::INFINITY], 0.25, true),
+        &stats,
+        |e, fin, st| go_lsd_loss(e, fin, &asg, st, 2.0, 0.5).unwrap(),
     );
-
-    let final_mut = final_d.mul_scalar(1.0).unwrap();
-    let lm = go_lsd_loss(&early_d.detach().requires_grad_(), &final_mut, &asg, &stats, 2.0, 0.5).unwrap();
-    final_mut.copy_from(&final_d.add_scalar(0.25).unwrap()).unwrap();
-    assert!(lm.backward().is_err());
     assert_registered(&ctx, "detect_aux golsd");
 
     // 5. !shader_f16 fallback.

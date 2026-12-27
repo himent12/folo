@@ -9,9 +9,9 @@ use folo_core::{DType as CoreDType, Error, NormAct, Result, Shape, Storage, Tens
 use super::convert::{Core, elem, kdt, strided_of};
 use super::storage::{Dense, OwnedDense, alloc_min4, owned_dense_tensor, strided_row_layout};
 use super::validate::{
-    check_device_eq, check_dtype_eq, check_eps, check_gpu_float, check_inference_only, check_layout_fits,
-    check_min_storage_buffers, check_norm_param_float, check_shape_eq, check_stats_mask, check_unit_alpha,
-    ctx_ready, detect_output_plan, require_ctx_with_bufs, storage_bytes_fit,
+    check_device_eq, check_dtype_eq, check_eps, check_film_shape, check_gpu_float, check_inference_only,
+    check_layout_fits, check_min_storage_buffers, check_norm_param_float, check_shape_eq, check_stats_mask,
+    check_unit_alpha, ctx_ready, detect_output_plan, require_ctx_with_bufs, storage_bytes_fit,
 };
 use super::{BACKEND_NAME, GpuBackend, raw_storage_buf};
 use crate::context::GpuContext;
@@ -321,24 +321,21 @@ pub fn group_norm_film_act(
     }
     for f in [film_scale, film_shift].into_iter().flatten() {
         check_opt_dt(f)?;
-        let dims = f.dims();
-        if dims != [batch, channels] && dims != [batch, channels, 1, 1] {
-            return Err(Error::ShapeMismatch {
-                op: OP,
-                lhs: Shape::new(&[batch, channels]),
-                rhs: f.shape().clone(),
-            });
-        }
+        check_film_shape(OP, f.shape(), batch, channels)?;
     }
 
     let _p = profile::scope(|| {
         format!("adagn_act {batch}x{channels}x{height}x{width} g={num_groups} {act:?} {dt:?}")
     });
-    let xd = owned_dense_tensor(&ctx, x, OP)?;
-    let gd = gamma.map(|t| owned_dense_tensor(&ctx, t, OP)).transpose()?;
-    let bd = beta.map(|t| owned_dense_tensor(&ctx, t, OP)).transpose()?;
-    let fsd = film_scale.map(|t| film_gpu_tensor(&ctx, t, batch, channels, OP)).transpose()?;
-    let fbd = film_shift.map(|t| film_gpu_tensor(&ctx, t, batch, channels, OP)).transpose()?;
+    let (xd, gd, bd) = (
+        owned_dense_tensor(&ctx, x, OP)?,
+        gamma.map(|t| owned_dense_tensor(&ctx, t, OP)).transpose()?,
+        beta.map(|t| owned_dense_tensor(&ctx, t, OP)).transpose()?,
+    );
+    let (fsd, fbd) = (
+        film_scale.map(|t| film_gpu_tensor(&ctx, t, batch, channels, OP)).transpose()?,
+        film_shift.map(|t| film_gpu_tensor(&ctx, t, batch, channels, OP)).transpose()?,
+    );
     let out = ctx.alloc(elem(dt).buffer_bytes(x.numel()).core()?).core()?;
     let adagn_act = match act {
         NormAct::None => AdagnAct::None,
@@ -429,12 +426,15 @@ pub fn qk_rmsnorm_rope2d(
 
     let _p =
         profile::scope(|| format!("qk_rmsnorm_rope2d {batch}x{heads}x{grid_h}x{grid_w}x{head_dim} {x_dt:?}"));
-    let xd = owned_dense_tensor(&ctx, x, OP)?;
-    let wd = weight.map(|t| owned_dense_tensor(&ctx, t, OP)).transpose()?;
-    let chd = owned_dense_tensor(&ctx, cos_h, OP)?;
-    let shd = owned_dense_tensor(&ctx, sin_h, OP)?;
-    let cwd = owned_dense_tensor(&ctx, cos_w, OP)?;
-    let swd = owned_dense_tensor(&ctx, sin_w, OP)?;
+    let dense = |t| owned_dense_tensor(&ctx, t, OP);
+    let (xd, wd, chd, shd, cwd, swd) = (
+        dense(x)?,
+        weight.map(dense).transpose()?,
+        dense(cos_h)?,
+        dense(sin_h)?,
+        dense(cos_w)?,
+        dense(sin_w)?,
+    );
     let out = ctx.alloc(elem(x_dt).buffer_bytes(x.numel()).core()?).core()?;
     vision::qk_rmsnorm_rope2d(
         &ctx,

@@ -159,20 +159,16 @@ fn gen_fused_fwd_streaming(spec: &Spec) -> String {
     if vec4 {
         let _ = write!(
             s,
-            "    let d = x - m4; m4 += d * inv_k; q4 += d * (x - m4);\n\
-             \x20   e += {wg}u; wi += step_i; x_idx += x_step; if (wi >= hw) {{ wi -= hw; x_idx += x_gap; }}\n  }}\n\
-             \x20 var st_t = vec3<f32>(0.0);\n\
-             \x20 if (k > 0.0) {{\n\
+            "    let d = x - m4; m4 += d * inv_k; q4 += d * (x - m4); e += {wg}u; wi += step_i; x_idx += x_step; if (wi >= hw) {{ wi -= hw; x_idx += x_gap; }}\n  }}\n\
+             \x20 var st_t = vec3<f32>(0.0);\n  if (k > 0.0) {{\n\
              \x20   let d01 = m4.y - m4.x; let m01 = m4.x + 0.5 * d01; let q01 = q4.x + q4.y + (0.5 * k * d01) * d01;\n\
              \x20   let d23 = m4.w - m4.z; let m23 = m4.z + 0.5 * d23; let q23 = q4.z + q4.w + (0.5 * k * d23) * d23;\n\
-             \x20   let d_all = m23 - m01;\n\
-             \x20   st_t = vec3<f32>(4.0 * k, m01 + 0.5 * d_all, q01 + q23 + (k * d_all) * d_all);\n  }}\n"
+             \x20   let d_all = m23 - m01; st_t = vec3<f32>(4.0 * k, m01 + 0.5 * d_all, q01 + q23 + (k * d_all) * d_all);\n  }}\n"
         );
     } else {
         let _ = write!(
             s,
-            "    let d = x.x - m4.x; m4.x += d * inv_k; q4.x += d * (x.x - m4.x);\n\
-             \x20   e += {wg}u; wi += step_i; x_idx += x_step; if (wi >= hw) {{ wi -= hw; x_idx += x_gap; }}\n  }}\n\
+            "    let d = x.x - m4.x; m4.x += d * inv_k; q4.x += d * (x.x - m4.x); e += {wg}u; wi += step_i; x_idx += x_step; if (wi >= hw) {{ wi -= hw; x_idx += x_gap; }}\n  }}\n\
              \x20 let st_t = vec3<f32>(k, m4.x, q4.x);\n"
         );
     }
@@ -351,20 +347,14 @@ fn push_bwd_stream_pass(s: &mut String, wg: u32, vec4: bool, strided: bool, pass
         };
         let _ = write!(
             s,
-            "  loop {{\n\
-             \x20   if (e + {wg}u >= m_u) {{ break; }}\n\
-             \x20   let xi0 = x_idx;{}\n    {adv}\n\
-             \x20   let xi1 = x_idx;{}\n    {adv}\n\
-             \x20   let xv0 = V4(X[xi0]); let gv0 = V4(G[{g0}]);\n\
-             \x20   let xv1 = V4(X[xi1]); let gv1 = V4(G[{g1}]);\n\
-             \x20   let xh0 = (xv0 - vec4<f32>(m)) * inv; var dz0 = gv0;\n\
-             \x20   if (ACT != 0u) {{ dz0 *= bn_act_grad(xh0 * wc + vec4<f32>(bc)); }}\n\
-             \x20   let xh1 = (xv1 - vec4<f32>(m)) * inv; var dz1 = gv1;\n\
-             \x20   if (ACT != 0u) {{ dz1 *= bn_act_grad(xh1 * wc + vec4<f32>(bc)); }}\n\
+            "  loop {{\n    if (e + {wg}u >= m_u) {{ break; }}\n\
+             \x20   let xi0 = x_idx;{} {adv}\n    let xi1 = x_idx;{} {adv}\n\
+             \x20   let xv0 = V4(X[xi0]); let gv0 = V4(G[{g0}]); let xv1 = V4(X[xi1]); let gv1 = V4(G[{g1}]);\n\
+             \x20   let xh0 = (xv0 - vec4<f32>(m)) * inv; var dz0 = gv0; if (ACT != 0u) {{ dz0 *= bn_act_grad(xh0 * wc + vec4<f32>(bc)); }}\n\
+             \x20   let xh1 = (xv1 - vec4<f32>(m)) * inv; var dz1 = gv1; if (ACT != 0u) {{ dz1 *= bn_act_grad(xh1 * wc + vec4<f32>(bc)); }}\n\
              \x20   {pair_op}\n  }}\n\
              \x20 if (e < m_u) {{\n\
-             \x20   let xh = (V4(X[x_idx]) - vec4<f32>(m)) * inv; var dz = V4(G[{g_ref}]);\n\
-             \x20   if (ACT != 0u) {{ dz *= bn_act_grad(xh * wc + vec4<f32>(bc)); }}\n\
+             \x20   let xh = (V4(X[x_idx]) - vec4<f32>(m)) * inv; var dz = V4(G[{g_ref}]); if (ACT != 0u) {{ dz *= bn_act_grad(xh * wc + vec4<f32>(bc)); }}\n\
              \x20   {tail_op}\n  }}\n",
             save(0),
             save(1),

@@ -155,6 +155,29 @@ fn fdr_summary_diff_parity_dtypes_reg_max_noncontig_and_nof16() {
     assert_registered(&ctx, "fdr_summary parity");
 }
 
+fn check_film_pair(
+    dev: Device,
+    (h_cpu, g_cpu, b_cpu, up_cpu): (&Tensor, &Tensor, &Tensor, &Tensor),
+    (h_dt, g_dt, b_dt, up_dt): (DType, DType, DType, DType),
+    (y_tol, p_tol): (f32, f32),
+    lbl: &str,
+) -> (Tensor, Tensor, Tensor) {
+    let (hr, gr, br) = (rounded_leaf(h_cpu, h_dt), rounded_leaf(g_cpu, g_dt), rounded_leaf(b_cpu, b_dt));
+    let yr = fdr_film_ref(&hr, &gr, &br);
+    let g_ref = yr.backward_with(&rounded(up_cpu, up_dt)).unwrap();
+    let (hg, gg, bg) = (leaf(h_cpu, dev, h_dt), leaf(g_cpu, dev, g_dt), leaf(b_cpu, dev, b_dt));
+    let yg = fdr_f(&hg, &gg, &bg);
+    assert_eq!((yg.dtype(), yg.dims()), (h_dt, h_cpu.dims()));
+    let g_gpu = yg.backward_with(&to_dev(up_cpu, dev, up_dt)).unwrap();
+    let (dh, dg, db) = (g_gpu.get(&hg).unwrap(), g_gpu.get(&gg).unwrap(), g_gpu.get(&bg).unwrap());
+    assert_eq!((dh.dtype(), dg.dtype(), db.dtype()), (h_dt, g_dt, b_dt));
+    close(&yg, &yr, y_tol, &format!("{lbl} y"));
+    close(dh, g_ref.get(&hr).unwrap(), y_tol, &format!("{lbl} dh"));
+    assert_close(dg, g_ref.get(&gr).unwrap(), p_tol, 3e-3, &format!("{lbl} dg"));
+    assert_close(db, g_ref.get(&br).unwrap(), p_tol, 3e-3, &format!("{lbl} db"));
+    (yg, dg.clone(), db.clone())
+}
+
 #[test]
 fn fdr_film_silu_parity_dtypes_shapes_noncontig_and_nof16() {
     let _lk = TEST_LOCK.read().unwrap();
@@ -172,39 +195,20 @@ fn fdr_film_silu_parity_dtypes_shapes_noncontig_and_nof16() {
         &[(DType::F32, DType::F32, DType::F32, DType::F32)]
     };
 
-    for &(h_dt, g_dt, b_dt, up_dt) in dtype_modes {
+    for &dts @ (h_dt, g_dt, b_dt, up_dt) in dtype_modes {
+        let all_f32 = [h_dt, g_dt, b_dt, up_dt].iter().all(|&d| d == DType::F32);
+        let tols = if all_f32 { (2e-5, 5e-4) } else { (3e-3, 5e-2) };
         for &(b, c, hh, ww) in &[(2usize, 8usize, 4usize, 4usize), (2, 7, 5, 7), (8, 16, 32, 32)] {
             let h_cpu = Tensor::rand_uniform([b, c, hh, ww], -3.0, 3.0, &mut rng);
             let g_cpu = Tensor::rand_uniform([c], -2.0, 2.0, &mut rng);
             let b_cpu = Tensor::rand_uniform([c], -1.0, 1.0, &mut rng);
             let up_cpu = Tensor::rand_uniform([b, c, hh, ww], -1.0, 1.0, &mut rng);
-
-            let (hr, gr, br) =
-                (rounded_leaf(&h_cpu, h_dt), rounded_leaf(&g_cpu, g_dt), rounded_leaf(&b_cpu, b_dt));
-            let yr = fdr_film_ref(&hr, &gr, &br);
-            let g_ref = yr.backward_with(&rounded(&up_cpu, up_dt)).unwrap();
-
-            let (hg, gg, bg) = (leaf(&h_cpu, dev, h_dt), leaf(&g_cpu, dev, g_dt), leaf(&b_cpu, dev, b_dt));
-            let yg = fdr_f(&hg, &gg, &bg);
-            assert_eq!((yg.dtype(), yg.dims()), (h_dt, &[b, c, hh, ww][..]));
-            let g_gpu = yg.backward_with(&to_dev(&up_cpu, dev, up_dt)).unwrap();
-            let (dh, dg, db) = (g_gpu.get(&hg).unwrap(), g_gpu.get(&gg).unwrap(), g_gpu.get(&bg).unwrap());
-            assert_eq!((dh.dtype(), dg.dtype(), db.dtype()), (h_dt, g_dt, b_dt));
-
-            let all_f32 = [h_dt, g_dt, b_dt, up_dt].iter().all(|&d| d == DType::F32);
-            let (y_tol, p_tol) = if all_f32 { (2e-5, 5e-4) } else { (3e-3, 5e-2) };
             let lbl = format!("film {b}x{c}x{hh}x{ww} {h_dt}/{g_dt}/{b_dt}");
-            close(&yg, &yr, y_tol, &format!("{lbl} y"));
-            close(dh, g_ref.get(&hr).unwrap(), y_tol, &format!("{lbl} dh"));
-            assert_close(dg, g_ref.get(&gr).unwrap(), p_tol, 3e-3, &format!("{lbl} dg"));
-            assert_close(db, g_ref.get(&br).unwrap(), p_tol, 3e-3, &format!("{lbl} db"));
-
+            let (yg, dg, db) = check_film_pair(dev, (&h_cpu, &g_cpu, &b_cpu, &up_cpu), dts, tols, &lbl);
             if hh == 32 && all_f32 {
-                let g_gpu2 = yg.backward_with(&to_dev(&up_cpu, dev, up_dt)).unwrap();
-                assert_eq!(
-                    (f32_bits(dg), f32_bits(db)),
-                    (f32_bits(g_gpu2.get(&gg).unwrap()), f32_bits(g_gpu2.get(&bg).unwrap()))
-                );
+                let (_, dg2, db2) = check_film_pair(dev, (&h_cpu, &g_cpu, &b_cpu, &up_cpu), dts, tols, &lbl);
+                assert_eq!((f32_bits(&dg), f32_bits(&db)), (f32_bits(&dg2), f32_bits(&db2)));
+                let _ = yg;
             }
         }
     }

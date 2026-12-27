@@ -13,7 +13,7 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 static OPTIM: KernelDef = KernelDef::generated(
     "optim",
     &[Access::ReadWrite, Access::Read, Access::ReadWrite, Access::ReadWrite],
-    |s| format!("alias V = {};\n{}", vty(s.get_bool("VEC4")), include_str!("../shaders/optim.wgsl")),
+    gen_optim_single,
 );
 static UNSCALE: KernelDef =
     KernelDef::generated("unscale_check", &[Access::ReadWrite, Access::ReadWrite], gen_unscale);
@@ -196,26 +196,59 @@ fn many_switch(
     s.push_str("  default: {}\n  }\n");
 }
 
+fn optim_update_body(mode: u32, s0: &str, s1: &str) -> String {
+    match mode {
+        0 => "var d = g; if (FLAG) { d = g + pf(3u) * p; } p = p + (-pf(1u)) * d;".into(),
+        1 => format!(
+            "var d = g; if (FLAG) {{ d = g + pf(3u) * p; }} let mu = pf(2u); let b = mu * {s0}[i] + d; {s0}[i] = b; if (NESTEROV) {{ d = d + mu * b; }} else {{ d = b; }} p = p + (-pf(1u)) * d;"
+        ),
+        2 => format!(
+            "if (FLAG) {{ p = p * pf(1u); }} let m = pf(2u) * {s0}[i] + pf(3u) * g; let v = pf(4u) * {s1}[i] + pf(5u) * (g * g); {s0}[i] = m; {s1}[i] = v; p = p + (-pf(6u)) * (m / (sqrt(v) / pf(7u) + V(pf(8u))));"
+        ),
+        4..=7 => {
+            let (mom, dir) = (mode % 2 == 1, if mode % 2 == 1 { "u" } else { "g" });
+            let m = if mom {
+                format!(
+                    "let mu = pf(2u); let b = mu * {s0}[i] + g; {s0}[i] = b; var u = b; if (NESTEROV) {{ u = g + mu * b; }} "
+                )
+            } else {
+                String::new()
+            };
+            let dec = if mode >= 6 {
+                format!("select(V(0.0), pf(3u) * p, {dir} * p > V(0.0))")
+            } else {
+                "pf(3u) * p".into()
+            };
+            format!("{m}var decay = V(0.0); if (FLAG) {{ decay = {dec}; }} p = p - pf(1u) * {dir} - decay;")
+        }
+        _ => "p = p * pf(1u) + g * pf(2u);".into(),
+    }
+}
+
+fn gen_optim_single(spec: &Spec) -> String {
+    format!(
+        "alias V = {};\n\
+         @group(0) @binding(1) var<storage, read_write> PARAM: array<V>;\n\
+         @group(0) @binding(2) var<storage, read> G: array<V>;\n\
+         @group(0) @binding(3) var<storage, read_write> S0: array<V>;\n\
+         @group(0) @binding(4) var<storage, read_write> S1: array<V>;\n\
+         @compute @workgroup_size(256)\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
+         \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n\
+         \x20 let g = G[i]; var p = PARAM[i]; {} PARAM[i] = p;\n}}\n",
+        vty(spec.get_bool("VEC4")),
+        optim_update_body(spec.get_u32("MODE", 0), "S0", "S1"),
+    )
+}
+
 fn gen_optim_many(spec: &Spec) -> String {
     let (j, ns, mode) = (spec.get_u32("J", 1) as usize, spec.get_u32("NS", 0), spec.get_u32("MODE", 0));
     let mut s = format!("alias V = {};\n", vty(spec.get_bool("VEC4")));
     emit_optim_pgs(&mut s, j, ns, "read_write", "read_write", "V");
-    let body: String = match mode {
-        0 => "var d = g; if (FLAG) { d = g + pf(3u) * p; } p = p + (-pf(1u)) * d;".into(),
-        1 => "var d = g; if (FLAG) { d = g + pf(3u) * p; } let mu = pf(2u); let b = mu * S0_T[i] + d; S0_T[i] = b; if (NESTEROV) { d = d + mu * b; } else { d = b; } p = p + (-pf(1u)) * d;".into(),
-        2 => "if (FLAG) { p = p * pf(1u); } let m = pf(2u) * S0_T[i] + pf(3u) * g; let v = pf(4u) * S1_T[i] + pf(5u) * (g * g); S0_T[i] = m; S1_T[i] = v; p = p + (-pf(6u)) * (m / (sqrt(v) / pf(7u) + V(pf(8u))));".into(),
-        4..=7 => {
-            let (mom, dir) = (mode % 2 == 1, if mode % 2 == 1 { "u" } else { "g" });
-            let m = if mom { "let mu = pf(2u); let b = mu * S0_T[i] + g; S0_T[i] = b; var u = b; if (NESTEROV) { u = g + mu * b; } " } else { "" };
-            let dec = if mode >= 6 { format!("select(V(0.0), pf(3u) * p, {dir} * p > V(0.0))") } else { "pf(3u) * p".into() };
-            format!("{m}var decay = V(0.0); if (FLAG) {{ decay = {dec}; }} p = p - pf(1u) * {dir} - decay;")
-        }
-        _ => "p = p * pf(1u) + g * pf(2u);".into(),
-    };
     many_switch(&mut s, j, 256, "", false, "", |t| {
         format!(
             "let g = G{t}[i]; var p = P{t}[i]; {} P{t}[i] = p;",
-            body.replace("S0_T", &format!("S0_{t}")).replace("S1_T", &format!("S1_{t}"))
+            optim_update_body(mode, &format!("S0_{t}"), &format!("S1_{t}"))
         )
     });
     s.push_str("}\n");
@@ -716,7 +749,7 @@ fn update_params(u: &OptimUpdate, momentum_buffer: bool, word0: usize) -> Result
     })
 }
 
-/// One update, with its hyper-parameters (the formulas are in `shaders/optim.wgsl` and folo-core's `OptimStep`).
+/// One update, with its hyper-parameters (the formulas are in `optim_update_body` in `kernels/optim.rs` and folo-core's `OptimStep`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OptimUpdate {
     /// SGD; `momentum` is used with a momentum buffer.

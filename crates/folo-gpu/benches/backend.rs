@@ -267,7 +267,7 @@ fn bench(dev: Device, net: &Net, batch: usize, iters: usize) -> (f64, f64, f64) 
 
 fn main() {
     let Some((dev, ctx)) = common::init_dev("backend") else { return };
-    let iters: usize = std::env::var("FOLO_BENCH_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let iters = common::env_usize("FOLO_BENCH_ITERS", 20);
     let cpu = std::env::var("FOLO_BENCH_CPU").map(|v| v != "0").unwrap_or(true);
     let net = Net::new(0);
     println!(

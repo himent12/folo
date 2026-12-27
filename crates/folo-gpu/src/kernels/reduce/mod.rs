@@ -74,8 +74,9 @@ fn gen_rows(s: &Spec) -> String {
     typed(
         s,
         &format!(
-            "const SPLIT_K: bool = {split};\n{}@group(0) @binding(1) var<storage, read> X: array<{x_ty}>;\nfn reduce_rows_thread(row: u32, rows: u32, r: u32, lid: u32) -> f32 {{ var acc = {init}; if (row < rows) {{ if (SPLIT_K) {{ let splits = pu(4u); let chunk = pu(5u); let start = (row % splits) * chunk; let len = min(chunk, r - start); let base = (row / splits) * r + start; for (var j = lid; j < len; j += 256u) {{ acc = {comb}(acc, {cast}(X[base + j])); }} }} else {{ let base = row * r; for (var i = lid; i < r; i += 256u) {{ acc = {comb}(acc, {cast}(X[base + i])); }} }} }} return {ret}; }}\n{}",
+            "const SPLIT_K: bool = {split};\nconst ID_IDX: u32 = 3u;\n{}{}fn reduce_rows_thread(row: u32, rows: u32, r: u32, lid: u32) -> f32 {{ var acc = {init}; if (row < rows) {{ if (SPLIT_K) {{ let splits = pu(4u); let chunk = pu(5u); let start = (row % splits) * chunk; let len = min(chunk, r - start); let base = (row / splits) * r + start; for (var j = lid; j < len; j += 256u) {{ acc = {comb}(acc, {cast}(X[base + j])); }} }} else {{ let base = row * r; for (var i = lid; i < r; i += 256u) {{ acc = {comb}(acc, {cast}(X[base + i])); }} }} }} return {ret}; }}\n{}",
             include_str!("../../shaders/reduce_rows.wgsl"),
+            emit_binds(&[("X", x_ty)], &[("Y", "YT")]),
             gen_rows_main(s.is_subgroups())
         ),
     )
@@ -91,7 +92,7 @@ fn gen_cols(s: &Spec) -> String {
     typed(
         s,
         &format!(
-            "const SPLIT_K: bool = {split};\n{}{}var<workgroup> partial: array<{acc_ty}, 256>;\n\
+            "const SPLIT_K: bool = {split};\nconst ID_IDX: u32 = 5u;\n{}{}var<workgroup> partial: array<{acc_ty}, 256>;\n\
              @compute @workgroup_size(64, 4)\n\
              fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
              \x20 let g = wid.y * nwg.x + wid.x; let outer_s = pu(0u); let r = pu(1u); let inner = pu(3u); let chunks = pu(4u);\n\
@@ -112,7 +113,7 @@ fn gen_cols(s: &Spec) -> String {
              \x20   Y[os * inner + col] = {out_cast}({comb}({comb}(partial[lid.x], partial[64u + lid.x]), {comb}(partial[128u + lid.x], partial[192u + lid.x])) * pf(2u));\n\
              \x20 }}\n\
              }}\n",
-            include_str!("../../shaders/reduce_cols.wgsl"),
+            include_str!("../../shaders/reduce_rows.wgsl"),
             emit_binds(&[("X", x_ty)], &[("Y", y_ty)])
         ),
     )
@@ -121,12 +122,27 @@ fn gen_cols(s: &Spec) -> String {
 const SOFTMAX_ROW_CACHE_MAX: usize = 1024;
 const SOFTMAX_COL_SMALL_MAX: usize = 32;
 
+const SOFTMAX_COMMON: &str = "\
+@group(0) @binding(1) var<storage, read> X: array<XT>;\n\
+@group(0) @binding(2) var<storage, read_write> Y: array<YT>;\n\
+fn online_step(st: vec2<f32>, x: f32, neg_inf: f32) -> vec2<f32> {\n\
+  let m = st.x; var d = st.y;\n\
+  if (x > m) { if (d == 0.0) { return vec2<f32>(x, 1.0); } return vec2<f32>(x, d * exp(m - x) + 1.0); }\n\
+  if (x == m) { if (x != neg_inf) { d += 1.0; } return vec2<f32>(m, d); }\n\
+  return vec2<f32>(m, d + exp(x - m));\n\
+}\n\
+fn softmax_norm_ms(st: vec2<f32>) -> vec2<f32> {\n\
+  var m = st.x; var s = st.y;\n\
+  if ((bitcast<u32>(m) & 0x7fffffffu) >= 0x7f800000u) { if (m > 0.0) { s = s + m; } m = 0.0; }\n\
+  return vec2<f32>(m, s);\n\
+}\n";
+
 fn gen_softmax(s: &Spec) -> String {
     let sg = s.is_subgroups();
     typed(
         s,
         &format!(
-            "const CACHE_ROW: bool = {};\n{}{}\n{}",
+            "const CACHE_ROW: bool = {};\n{SOFTMAX_COMMON}{}{}\n{}",
             s.get_bool("CACHE"),
             gen_softmax_reduce(sg),
             wg256_entry("softmax_run", sg),
@@ -139,7 +155,7 @@ fn gen_softmax_cols(s: &Spec) -> String {
     typed(
         s,
         &format!(
-            "const SMALL_COL: bool = {};\n{}",
+            "const SMALL_COL: bool = {};\n{SOFTMAX_COMMON}{}",
             s.get_bool("SMALL"),
             include_str!("../../shaders/softmax_cols.wgsl")
         ),

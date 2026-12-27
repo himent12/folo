@@ -68,10 +68,11 @@ static MOTION_FEEDBACK: KernelDef =
 static LETTERBOX: KernelDef = KernelDef::generated("letterbox", &[R, R, RW], gen_letterbox);
 static DETECT: KernelDef = KernelDef::generated("detect", &[R, R, R, RW, R], |spec| {
     format!(
-        "{}{}{}",
+        "{}{}{}{}",
         common_prelude(&detect_stats_prelude(spec)),
         super::detect::CLASS_CHOICE,
-        include_str!("../shaders/detect.wgsl")
+        include_str!("../shaders/detect.wgsl"),
+        detect_dfl_emit_wgsl(spec, "BOX"),
     )
 });
 static U8_SCALE: KernelDef = KernelDef::generated("u8_to_float_scale", &[R, RW], gen_u8_scale);
@@ -368,16 +369,66 @@ pub const fn detect_record_words(stats_mask: u32) -> usize {
 }
 
 pub(crate) fn detect_stats_prelude(spec: &Spec) -> String {
-    let r_cap = spec.get_u32("R", 0).max(1);
     let mask = spec.get_u32("STATS_MASK", 0);
-    let has_moments = (mask & DETECT_STATS_MOMENTS) != 0;
-    let has_ent = (mask & DETECT_STATS_ENTROPY) != 0;
-    let rec_words = detect_record_words(mask);
     format!(
-        "const R_CAP: u32 = {r_cap}u;\n\
-         const HAS_MOMENTS: bool = {has_moments};\n\
-         const HAS_ENT: bool = {has_ent};\n\
-         const RECORD_WORDS: u32 = {rec_words}u;\n"
+        "const HAS_MOMENTS: bool = {};\nconst HAS_ENT: bool = {};\nconst RECORD_WORDS: u32 = {}u;\n",
+        (mask & DETECT_STATS_MOMENTS) != 0,
+        (mask & DETECT_STATS_ENTROPY) != 0,
+        detect_record_words(mask),
+    )
+}
+
+/// Shared DFL box-decode + optional inline moments/entropy + atomic record emitter for `detect` and `sites_decode`.
+pub(crate) fn detect_dfl_emit_wgsl(spec: &Spec, box_buf: &str) -> String {
+    let r = spec.get_u32("R", 0);
+    let dyn_u = format!("f32({box_buf}[base + k * stride]) - m");
+    let (n_expr, v_decl, v0, vk, u_expr) = if r > 0 {
+        ("R", "    var v: array<f32, R>;\n", "        v[0] = m;\n", "            v[k] = x;\n", "v[k] - m")
+    } else {
+        ("rm", "", "", "", dyn_u.as_str())
+    };
+    format!(
+        "\nfn detect_dfl_emit(b: u32, col: u32, stride: u32, rm: u32, ax: f32, ay: f32, st: f32, anc: u32, best: u32, score_bits: u32, r: u32) {{\n\
+         \x20   var d = array<f32, 4>(0.0, 0.0, 0.0, 0.0);\n\
+         \x20   var m1 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);\n\
+         \x20   var m2 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);\n\
+         \x20   var bad = array<bool, 4>(false, false, false, false);\n\
+         \x20   var ent_sum = 0.0; var ent_bad = false;\n{v_decl}\
+         \x20   for (var side = 0u; side < 4u; side++) {{\n\
+         \x20       let base = (b * 4u + side) * {n_expr} * stride + col;\n\
+         \x20       var m = f32({box_buf}[base]); var has_nan = is_nan_f(m);\n{v0}\
+         \x20       for (var k = 1u; k < {n_expr}; k++) {{\n\
+         \x20           let x = f32({box_buf}[base + k * stride]); has_nan = has_nan || is_nan_f(x);\n{vk}\
+         \x20           m = max(m, x);\n\
+         \x20       }}\n\
+         \x20       if (has_nan || !is_finite_f(m)) {{ bad[side] = true; if (HAS_ENT) {{ ent_bad = true; }} continue; }}\n\
+         \x20       var z = 0.0; var e = 0.0; var e2 = 0.0; var su = 0.0;\n\
+         \x20       for (var k = 0u; k < {n_expr}; k++) {{\n\
+         \x20           let u = {u_expr}; let p = fexp(u); z += p; let kf = f32(k);\n\
+         \x20           e = fma(p, kf, e);\n\
+         \x20           if (HAS_MOMENTS) {{ e2 = fma(p, kf * kf, e2); }}\n\
+         \x20           if (HAS_ENT && p > 0.0) {{ su = fma(p, u, su); }}\n\
+         \x20       }}\n\
+         \x20       d[side] = e / z;\n\
+         \x20       if (HAS_MOMENTS || HAS_ENT) {{\n\
+         \x20           let inv_z = 1.0 / z;\n\
+         \x20           if (HAS_MOMENTS) {{ m1[side] = e * inv_z; m2[side] = e2 * inv_z; }}\n\
+         \x20           if (HAS_ENT) {{ let se = log_ge1(z) - su * inv_z; if (is_finite_f(se)) {{ ent_sum += max(se, 0.0); }} else {{ ent_bad = true; }} }}\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   atomicStore(&OUT[r], anc); atomicStore(&OUT[r + 1u], best); atomicStore(&OUT[r + 2u], score_bits);\n\
+         \x20   atomicStore(&OUT[r + 3u], select(bitcast<u32>((ax - d[0]) * st), 0x7fc00000u, bad[0]));\n\
+         \x20   atomicStore(&OUT[r + 4u], select(bitcast<u32>((ay - d[1]) * st), 0x7fc00000u, bad[1]));\n\
+         \x20   atomicStore(&OUT[r + 5u], select(bitcast<u32>((ax + d[2]) * st), 0x7fc00000u, bad[2]));\n\
+         \x20   atomicStore(&OUT[r + 6u], select(bitcast<u32>((ay + d[3]) * st), 0x7fc00000u, bad[3]));\n\
+         \x20   if (HAS_MOMENTS) {{\n\
+         \x20       for (var s = 0u; s < 4u; s++) {{\n\
+         \x20           atomicStore(&OUT[r + 7u + s], select(bitcast<u32>(m1[s]), 0x7fc00000u, bad[s]));\n\
+         \x20           atomicStore(&OUT[r + 11u + s], select(bitcast<u32>(m2[s]), 0x7fc00000u, bad[s]));\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   if (HAS_ENT) {{ atomicStore(&OUT[r + select(7u, 15u, HAS_MOMENTS)], select(bitcast<u32>(0.25 * ent_sum), 0x7fc00000u, ent_bad)); }}\n\
+         }}\n"
     )
 }
 

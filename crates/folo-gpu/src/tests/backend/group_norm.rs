@@ -4,8 +4,8 @@ use folo_core::{DType, NormAct, Tensor};
 
 use super::fixtures::{
     assert_close_t, assert_registered, assert_traced_ops, check, check_norm_mixed_params, check_one,
-    check_selective_grads, close_t, dev, f16_dtypes, f16_round, f32_t, f32_v, force_no_subgroups, g_full,
-    g_slice, g_vec, gn_film, lift, randn, to_dev,
+    check_selective_grads, close_t, dev, f16_dtypes, f16_randn, f16_round, f32_t, f32_v, force_no_subgroups,
+    g_full, g_slice, g_vec, gn_film, lift, randn, randn_s, randn_w, to_dev,
 };
 use crate::tests::{alloc_private_dev, raw_buf, trace_with};
 
@@ -27,7 +27,7 @@ fn group_norm_matches_cpu_all_paths() {
     ];
     for (idx, &(shape, g, label)) in cases.iter().enumerate() {
         let (c, s) = (shape[1], 1000 + idx as u64 * 3);
-        let (x, w, b) = (randn(&shape, s), randn(&[c], s + 1).add_scalar(1.0).unwrap(), randn(&[c], s + 2));
+        let (x, w, b) = (randn(&shape, s), randn_w(&[c], s + 1), randn(&[c], s + 2));
         let tol = if shape.iter().product::<usize>() >= 8192 { 2e-3 } else { 2e-4 };
         for portable in [false, true] {
             let _fg = force_no_subgroups(portable);
@@ -38,8 +38,7 @@ fn group_norm_matches_cpu_all_paths() {
         }
     }
 
-    let (x, w, b) =
-        (randn(&[2, 8, 3, 5], 1101), randn(&[8], 1102).add_scalar(1.0).unwrap(), randn(&[8], 1103));
+    let (x, w, b) = (randn(&[2, 8, 3, 5], 1101), randn_w(&[8], 1102), randn(&[8], 1103));
     for (shape, g, seed) in
         [(&[2usize, 8, 3, 5][..], 4, 1101), (&[2, 8, 4, 4], 4, 1105), (&[1, 12, 4, 6], 3, 1106)]
     {
@@ -271,17 +270,16 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
     ];
     for (idx, &(shape, g, label)) in cases.iter().enumerate() {
         let (c, s) = (shape[1], 1200 + idx as u64 * 4);
-        let x_q = f16_round(&randn(&shape, s));
-        let (w_f32, b_f32) = (randn(&[c], s + 1).add_scalar(1.0).unwrap(), randn(&[c], s + 2));
-        let gu_q = f16_round(&randn(&shape, s + 3));
+        let (x_q, w_f32, b_f32, gu_q) =
+            (f16_randn(&shape, s), randn_w(&[c], s + 1), randn(&[c], s + 2), f16_randn(&shape, s + 3));
         let [x32, wr, br] = [&x_q, &w_f32, &b_f32].map(|t| lift(t, dev, DType::F32));
         let y32 = x32.group_norm(g, Some(&wr), Some(&br), 1e-5).unwrap();
         let g32 = y32.backward_with(&gu_q.to_device(dev).unwrap()).unwrap();
         let dw_tol = if shape.iter().product::<usize>() >= 8192 { 6e-2 } else { 1.5e-2 };
         for portable in [false, true] {
             let _fg = force_no_subgroups(portable);
-            let x16 = lift(&x_q, dev, DType::F16);
-            let (w32, b32) = (lift(&w_f32, dev, DType::F32), lift(&b_f32, dev, DType::F32));
+            let (x16, w32, b32) =
+                (lift(&x_q, dev, DType::F16), lift(&w_f32, dev, DType::F32), lift(&b_f32, dev, DType::F32));
             let y16 = x16.group_norm(g, Some(&w32), Some(&b32), 1e-5).unwrap();
             assert_eq!(y16.dtype(), DType::F16);
             close_t(&f32_t(&y16), &y32, 4e-3, &format!("gn f16 {label} y p={portable}"));
@@ -295,9 +293,12 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
     }
 
     // 2. Large upstream grad (db = 131_072 > f16::MAX) accumulates in F32 without overflow.
-    let x_hi = f16_round(&randn(&[2, 8, 2, 4], 1250));
-    let (w_hi, b_hi) = (randn(&[8], 1251).add_scalar(1.0).unwrap(), randn(&[8], 1252));
-    let gu_hi = g_full([2, 8, 2, 4], 8192.0, dev);
+    let (x_hi, w_hi, b_hi, gu_hi) = (
+        f16_randn(&[2, 8, 2, 4], 1250),
+        randn_w(&[8], 1251),
+        randn(&[8], 1252),
+        g_full([2, 8, 2, 4], 8192.0, dev),
+    );
     let (x16, w32, b32) =
         (lift(&x_hi, dev, DType::F16), lift(&w_hi, dev, DType::F32), lift(&b_hi, dev, DType::F32));
     let [x32, wr, br] = [&x_hi, &w_hi, &b_hi].map(|t| lift(t, dev, DType::F32));
@@ -313,9 +314,12 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
     // 3. Mixed param dtypes across all 3 vec tiers + F32 input rejecting F16 param.
     for &(shape, g) in &[([2usize, 8, 4, 4], 4usize), ([2, 8, 1, 3], 2), ([2, 6, 3, 5], 3)] {
         let c = shape[1];
-        let x_q = f16_round(&randn(&shape, 1260 + c as u64));
-        let w_q = f16_round(&randn(&[c], 1261).add_scalar(1.0).unwrap());
-        let (b_q, gu_q) = (f16_round(&randn(&[c], 1262)), f16_round(&randn(&shape, 1263)));
+        let (x_q, w_q, b_q, gu_q) = (
+            f16_randn(&shape, 1260 + c as u64),
+            f16_round(&randn_w(&[c], 1261)),
+            f16_randn(&[c], 1262),
+            f16_randn(&shape, 1263),
+        );
         check_norm_mixed_params(dev, (&x_q, &w_q, &b_q, &gu_q), 8e-3, "gn mixed-p", |x, w, b| {
             x.group_norm(g, Some(w), Some(b), 1e-5)
         });
@@ -327,19 +331,24 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
 
     // 4. F32 upstream gradient seed (70_000.0 > f16::MAX) on F16 norm output.
     let seed_2d = g_full([2, 4], 70_000.0, dev);
-    let x_ln = lift(&f16_round(&randn(&[2, 4], 1280)), dev, DType::F16);
-    let w_ln = lift(&randn(&[4], 1281).add_scalar(1.0).unwrap(), dev, DType::F32);
-    let b_ln = lift(&randn(&[4], 1282), dev, DType::F32);
+    let (x_ln, w_ln, b_ln) = (
+        lift(&f16_randn(&[2, 4], 1280), dev, DType::F16),
+        lift(&randn_w(&[4], 1281), dev, DType::F32),
+        lift(&randn(&[4], 1282), dev, DType::F32),
+    );
     let gr_ln = x_ln.layer_norm(Some(&w_ln), Some(&b_ln), 1e-5).unwrap().backward_with(&seed_2d).unwrap();
     assert!(f32_v(gr_ln.get(&b_ln).unwrap()).iter().all(|v| (v - 140_000.0).abs() < 1e-1));
-    let x_rms =
-        lift(&f16_round(&randn(&[2, 4], 1283).abs().unwrap().add_scalar(0.5).unwrap()), dev, DType::F16);
-    let w_rms = lift(&randn(&[4], 1284).add_scalar(1.0).unwrap(), dev, DType::F32);
+    let (x_rms, w_rms) = (
+        lift(&f16_round(&randn(&[2, 4], 1283).abs().unwrap().add_scalar(0.5).unwrap()), dev, DType::F16),
+        lift(&randn_w(&[4], 1284), dev, DType::F32),
+    );
     let gr_rms = x_rms.rms_norm(Some(&w_rms), 1e-5).unwrap().backward_with(&seed_2d).unwrap();
     assert!(f32_v(gr_rms.get(&w_rms).unwrap()).iter().all(|v| v.is_finite() && *v > 70_000.0));
-    let x_gn = lift(&f16_round(&randn(&[2, 4, 2, 2], 1285)), dev, DType::F16);
-    let w_gn = lift(&randn(&[4], 1286).add_scalar(1.0).unwrap(), dev, DType::F32);
-    let b_gn = lift(&randn(&[4], 1287), dev, DType::F32);
+    let (x_gn, w_gn, b_gn) = (
+        lift(&f16_randn(&[2, 4, 2, 2], 1285), dev, DType::F16),
+        lift(&randn_w(&[4], 1286), dev, DType::F32),
+        lift(&randn(&[4], 1287), dev, DType::F32),
+    );
     let gr_gn = x_gn
         .group_norm(2, Some(&w_gn), Some(&b_gn), 1e-5)
         .unwrap()
@@ -434,14 +443,8 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
 fn group_norm_spatial_split_portable_and_subgroups() {
     let Some((ctx, dev)) = alloc_private_dev() else { return };
     let (shape, c, g) = ([1usize, 16, 64, 64], 16usize, 4usize);
-    let (x, w, b, go) = (
-        randn(&shape, 1401),
-        randn(&[c], 1402).add_scalar(1.0).unwrap(),
-        randn(&[c], 1403),
-        randn(&shape, 1406),
-    );
-    let (fs, fb) =
-        (randn(&[1, c], 1404).mul_scalar(0.25).unwrap(), randn(&[1, c], 1405).mul_scalar(0.25).unwrap());
+    let (x, w, b, go) = (randn(&shape, 1401), randn_w(&[c], 1402), randn(&[c], 1403), randn(&shape, 1406));
+    let (fs, fb) = (randn_s(&[1, c], 1404, 0.25), randn_s(&[1, c], 1405, 0.25));
     let (n_el, gl) = (shape.iter().product::<usize>(), shape.iter().product::<usize>() / g);
     let x_mix = Tensor::from_vec(
         (0..n_el)

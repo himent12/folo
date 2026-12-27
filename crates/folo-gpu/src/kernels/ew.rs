@@ -147,32 +147,23 @@ const HELPERS: &[(u16, &str)] = &[
     (H_ORD, "fn ordered(x: V, y: V) -> BV { return !(isnanv(x) | isnanv(y)); }\n"),
 ];
 
-// C `powf` for one lane (see binary.wgsl); NaN and +inf come from params 62 / 63.
-const FN_POW1: &str = r#"fn pow1(x: f32, y: f32) -> f32 {
-    let bx = bitcast<u32>(x);
-    let ax = bx & 0x7fffffffu;
-    let ay = bitcast<u32>(y) & 0x7fffffffu;
-    let nan = pf(62u);
-    let inf = pf(63u);
-    if (ay == 0u || bx == 0x3f800000u) { return 1.0; }
-    if (ax > 0x7f800000u || ay > 0x7f800000u) { return nan; }
-    if (ay == 0x7f800000u) {
-        if (ax == 0x3f800000u) { return 1.0; }
-        return select(0.0, inf, (ax > 0x3f800000u) == (y > 0.0));
-    }
-    let yi = round(y);
-    let is_int = yi == y;
-    let odd = is_int && abs(yi - 2.0 * floor(yi * 0.5)) == 1.0;
-    let negate = (bx >> 31u) == 1u && odd;
-    if (ax == 0u || ax == 0x7f800000u) {
-        let r = select(0.0, inf, (ax == 0u) == (y < 0.0));
-        return select(r, -r, negate);
-    }
-    if ((bx >> 31u) == 1u && !is_int) { return nan; }
-    let r = exp2(y * log2(bitcast<f32>(ax)));
-    return select(r, -r, negate);
+/// C99 Annex F `powf` for one lane; NaN and +inf come from `pf(nan_p)` / `pf(inf_p)`.
+pub(crate) fn wgsl_pow1(nan_p: u32, inf_p: u32) -> String {
+    format!(
+        "fn pow1(x: f32, y: f32) -> f32 {{\n\
+         \x20 let bx = bitcast<u32>(x); let ax = bx & 0x7fffffffu; let ay = bitcast<u32>(y) & 0x7fffffffu;\n\
+         \x20 let nan = pf({nan_p}u); let inf = pf({inf_p}u);\n\
+         \x20 if (ay == 0u || bx == 0x3f800000u) {{ return 1.0; }}\n\
+         \x20 if (ax > 0x7f800000u || ay > 0x7f800000u) {{ return nan; }}\n\
+         \x20 if (ay == 0x7f800000u) {{ if (ax == 0x3f800000u) {{ return 1.0; }} return select(0.0, inf, (ax > 0x3f800000u) == (y > 0.0)); }}\n\
+         \x20 let yi = round(y); let is_int = yi == y;\n\
+         \x20 let negate = (bx >> 31u) == 1u && is_int && abs(yi - 2.0 * floor(yi * 0.5)) == 1.0;\n\
+         \x20 if (ax == 0u || ax == 0x7f800000u) {{ let r = select(0.0, inf, (ax == 0u) == (y < 0.0)); return select(r, -r, negate); }}\n\
+         \x20 if ((bx >> 31u) == 1u && !is_int) {{ return nan; }}\n\
+         \x20 let r = exp2(y * log2(bitcast<f32>(ax))); return select(r, -r, negate);\n\
+         }}\n"
+    )
 }
-"#;
 
 /// Appends only the helper functions and active op function (`un`, `unb`, or `bin`) needed by `(kind, op)`.
 fn push_ew_op(s: &mut String, kind: u32, op: u32, vec: bool) {
@@ -295,7 +286,7 @@ fn push_ew_op(s: &mut String, kind: u32, op: u32, vec: bool) {
         }
     }
     if (flags & H_POW) != 0 {
-        s.push_str(FN_POW1);
+        s.push_str(&wgsl_pow1(62, 63));
         s.push_str(if vec {
             "fn powv(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {\n  return vec4<f32>(pow1(x.x, y.x), pow1(x.y, y.y), pow1(x.z, y.z), pow1(x.w, y.w));\n}\n"
         } else {

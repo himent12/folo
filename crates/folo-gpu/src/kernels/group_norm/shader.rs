@@ -16,6 +16,21 @@ fn gn_xh(x: vec4<f32>, mean: f32, rstd_s: f32, scale: f32) -> vec4<f32> {
 }
 ";
 
+pub(super) const GN_DX_HELPER: &str = "
+fn gn_dx(d: vec4<f32>, rstd_s: f32, scale: f32) -> E {
+    if (scale == 1.0) { return OUT(rstd_s * d); }
+    if (scale == ldexp(1.0, 64i)) {
+        if (abs(rstd_s) > 1.8e19) { return OUT(ldexp(d * rstd_s, vec4<i32>(64i))); }
+        return OUT(d * (rstd_s * scale));
+    }
+    if (scale == ldexp(1.0, -64i)) {
+        if (abs(rstd_s) < 2.2e-19) { return OUT(ldexp(d * rstd_s, vec4<i32>(-64i))); }
+        return OUT(d * (rstd_s * scale));
+    }
+    return OUT((d * rstd_s) * scale);
+}
+";
+
 pub(super) fn gn_param_preludes(s: &Spec, has_b: bool, has_film: bool) -> String {
     let f16 = s.is_f16();
     let mut out = scalar_io("PW_S", "PWS", None, f16 && s.get_bool("W_F16"));
@@ -209,26 +224,53 @@ pub(super) fn gen_gn_fwd(s: &Spec, has_film: bool) -> String {
         reads.extend([("FS", "PFS_S"), ("FB", "PFB_S")]);
     }
     let binds = emit_binds(&reads, &[("Y", "E"), ("STATS", "f32")]);
+    let hooks = format!(
+        "{}struct NormFwdRow {{ inv_m: f32, eps: f32, eps_sqrt: f32, a: u32, b: u32, c: u32, d: u32 }};\n\
+         fn norm_fwd_row(row: u32) -> NormFwdRow {{\n\
+           let cpg = pu(2u); let hw_or_hwu = pu(3u); let num_groups = pu(4u);\n\
+           let n_idx = row / num_groups; let g_base_c = (row - n_idx * num_groups) * cpg;\n\
+           var fs_base = 0u; var fb_base = 0u;\n\
+           if (HAS_FILM) {{ fs_base = pu(8u) + n_idx * pu(9u); fb_base = pu(10u) + n_idx * pu(11u); }}\n\
+           return NormFwdRow(pf(5u), pf(6u), pf(7u), g_base_c, fs_base, fb_base, hw_or_hwu);\n}}\n\
+         fn norm_write_stats(row: u32, mean: f32, rstd_s: f32, scale_pow: f32, shift_s: i32, need_scale: bool) {{\n\
+           STATS[row * 3u] = mean; STATS[row * 3u + 1u] = rstd_s; STATS[row * 3u + 2u] = scale_pow;\n}}\n\
+         fn norm_apply_out(xh: vec4<f32>, idx: u32, r: NormFwdRow) -> E {{ return apply_affine(xh, r.a, r.b, r.c, idx, r.d); }}\n",
+        gen_apply_affine(has_film)
+    );
     gn_row_prelude(
         s,
         (true, has_film, false),
         &binds,
-        &gen_apply_affine(has_film),
-        include_str!("../../shaders/group_norm_fwd.wgsl"),
-        "gn_fwd_run",
+        &hooks,
+        include_str!("../../shaders/layer_norm_fwd.wgsl"),
+        "norm_fwd_run",
     )
 }
 
 pub(super) fn gen_gn_bwd_dx(s: &Spec, has_b: bool, has_film: bool) -> String {
     let act = s.get_u32("ACT", 0);
     let binds = emit_binds(&gn_dx_reads(has_b, has_film, ("STATS", "f32")), &[("DX", "E")]);
+    let hooks = format!(
+        "{GN_DX_HELPER}{}struct NormBwdRow {{ inv_m: f32, a: u32, b: u32, c: u32, d: u32 }};\n\
+         fn norm_bwd_row(row: u32) -> NormBwdRow {{\n\
+           let cpg = pu(2u); let hw_or_hwu = pu(3u); let num_groups = pu(4u);\n\
+           let n_idx = row / num_groups; let g_base_c = (row - n_idx * num_groups) * cpg;\n\
+           var fs_base = 0u; var fb_base = 0u;\n\
+           if (HAS_FILM) {{ fs_base = pu(6u) + n_idx * pu(7u); fb_base = pu(8u) + n_idx * pu(9u); }}\n\
+           return NormBwdRow(pf(5u), g_base_c, fs_base, fb_base, hw_or_hwu);\n}}\n\
+         fn norm_bwd_stats(row: u32) -> vec3<f32> {{ return vec3<f32>(STATS[row * 3u], STATS[row * 3u + 1u], STATS[row * 3u + 2u]); }}\n\
+         fn norm_bwd_xh(x: vec4<f32>, st: vec3<f32>) -> vec4<f32> {{ return gn_xh(x, st.x, st.y, st.z); }}\n\
+         fn norm_bwd_gw(xh: vec4<f32>, g: vec4<f32>, idx: u32, r: NormBwdRow) -> vec4<f32> {{ return eval_gw(xh, g, r.a, r.b, r.c, idx, r.d); }}\n\
+         fn norm_bwd_out(d: vec4<f32>, st: vec3<f32>) -> E {{ return gn_dx(d, st.y, st.z); }}\n",
+        gen_eval_gw(has_b, has_film, act != 0)
+    );
     gn_row_prelude(
         s,
         (has_b, has_film, true),
         &binds,
-        &gen_eval_gw(has_b, has_film, act != 0),
-        include_str!("../../shaders/group_norm_bwd_dx.wgsl"),
-        "gn_bwd_dx_run",
+        &hooks,
+        include_str!("../../shaders/layer_norm_bwd_dx.wgsl"),
+        "norm_bwd_dx_run",
     )
 }
 

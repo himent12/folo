@@ -14,51 +14,36 @@ fn focal_neg_grad(x: f32, p: f32, g: f32, scale: f32) -> f32 {
 }
 
 @compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32) {
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let i = linear_id(wid, nwg, lid, 256u);
     if (i >= pu(2u)) { return; }
-    let na = pu(0u);
-    let row = i / na;
-    let a = i - row * na;
-    let b = row / pu(1u);
-    let c = row - b * pu(1u);
+    let na = pu(0u); let row = i / na; let a = i - row * na; let b = row / pu(1u); let c = row - b * pu(1u);
     let cell = b * na + a;
     let t = select(0.0, bitcast<f32>(DENSE[pu(3u) + cell]), DENSE[cell] == c + 1u);
-    let x = CLS[i];
-    let p = sigmoid_f(x);
+    let x = CLS[i]; let p = sigmoid_f(x);
     let gamma = pf(4u); let cls_kind = pu(5u); let p0 = pf(6u); let p1 = pf(7u);
     var g_x = 0.0;
     if (cls_kind == 0u) {
         g_x = p - t;
-        if (gamma > 0.0 && t == 0.0) {
-            if (p > 0.0) { g_x = focal_neg_grad(x, p, gamma, 1.0); } else { g_x = 0.0; }
-        }
+        if (gamma > 0.0 && t == 0.0) { g_x = select(0.0, focal_neg_grad(x, p, gamma, 1.0), p > 0.0); }
     } else if (cls_kind == 1u) {
-        if (t == 0.0) {
-            if (p1 == 0.0) { g_x = p0 * p; }
-            else if (p > 0.0) { g_x = focal_neg_grad(x, p, p1, p0); }
-        } else {
-            g_x = t * (p - t);
-        }
+        if (t != 0.0) { g_x = t * (p - t); }
+        else if (p1 == 0.0) { g_x = p0 * p; }
+        else if (p > 0.0) { g_x = focal_neg_grad(x, p, p1, p0); }
+    } else if (t == 0.0) {
+        if (p0 == 0.0) { g_x = p; }
+        else if (p > 0.0) { g_x = focal_neg_grad(x, p, p0, 1.0); }
+    } else if (p0 == 0.0) {
+        g_x = p - t;
     } else {
-        if (t == 0.0) {
-            if (p0 == 0.0) { g_x = p; }
-            else if (p > 0.0) { g_x = focal_neg_grad(x, p, p0, 1.0); }
-        } else if (p0 == 0.0) {
-            g_x = p - t;
-        } else {
-            let diff = p - t;
-            let d = abs(diff);
-            let bce = softplus_f(x) - x * t;
-            if (!(d == 0.0 && is_finite_f(bce))) {
-                let pow_b = pow_pos(d, p0);
-                var d_pow: f32;
-                if (p0 == 2.0) { d_pow = 2.0 * diff; }
-                else if (p0 == 1.0) { d_pow = sign(diff); }
-                else { d_pow = p0 * pow_pos(d, p0 - 1.0) * sign(diff); }
-                g_x = pow_b * diff + d_pow * p * sigmoid_f(-x) * bce;
-            }
+        let diff = p - t; let d = abs(diff); let bce = softplus_f(x) - x * t;
+        if (!(d == 0.0 && is_finite_f(bce))) {
+            let pow_b = pow_pos(d, p0);
+            var d_pow: f32;
+            if (p0 == 2.0) { d_pow = 2.0 * diff; }
+            else if (p0 == 1.0) { d_pow = sign(diff); }
+            else { d_pow = p0 * pow_pos(d, p0 - 1.0) * sign(diff); }
+            g_x = pow_b * diff + d_pow * p * sigmoid_f(-x) * bce;
         }
     }
     DX[i] = GRAD[0] * STATS[9] * g_x;

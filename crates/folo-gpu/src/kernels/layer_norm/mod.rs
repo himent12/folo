@@ -165,110 +165,38 @@ fn norm_forward_impl(
     )
 }
 
-/// Fused LayerNorm forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` params, `F32` stats),
-/// writing `y [outer, d]`, `mean [outer]`, `rstd [outer]`.
-#[allow(clippy::too_many_arguments)]
-pub fn layer_norm_forward_typed(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    weight: Option<(&wgpu::Buffer, DType)>,
-    bias: Option<(&wgpu::Buffer, DType)>,
-    y: &wgpu::Buffer,
-    mean: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
-    outer: usize,
-    d: usize,
-    eps: f32,
-    dtype: DType,
-) -> Result<()> {
-    norm_forward_impl(ctx, false, x, weight, bias, y, Some(mean), rstd, outer, d, eps, dtype)
+macro_rules! def_norm_fwd {
+    ($typed:ident, $dt:ident, $f32:ident, $rms:expr, $doc:literal, ($($bi:ident: $bt:ty,)?), ($($me:ident: $mt:ty,)?), ($($bo:expr)?), ($($mo:expr)?)) => {
+        #[doc = concat!("Fused ", $doc, " forward over dense `[outer, d]` (`F32` or `F16` activations and params, `F32` stats).")]
+        #[allow(clippy::too_many_arguments)]
+        pub fn $typed(ctx: &GpuContext, x: &wgpu::Buffer, weight: Option<(&wgpu::Buffer, DType)>, $($bi: Option<($bt, DType)>,)? y: &wgpu::Buffer, $($me: $mt,)? rstd: &wgpu::Buffer, outer: usize, d: usize, eps: f32, dtype: DType) -> Result<()> {
+            norm_forward_impl(ctx, $rms, x, weight, None $(.or($bi))?, y, None $(.or(Some($me)))?, rstd, outer, d, eps, dtype)
+        }
+        #[doc = concat!("Fused ", $doc, " forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats).")]
+        #[allow(clippy::too_many_arguments)]
+        pub fn $dt(ctx: &GpuContext, x: &wgpu::Buffer, weight: Option<&wgpu::Buffer>, $($bi: Option<$bt>,)? y: &wgpu::Buffer, $($me: $mt,)? rstd: &wgpu::Buffer, outer: usize, d: usize, eps: f32, dtype: DType) -> Result<()> {
+            $typed(ctx, x, weight.map(|w| (w, DType::F32)), $($bo,)? y, $($mo,)? rstd, outer, d, eps, dtype)
+        }
+        #[doc = concat!("Fused ", $doc, " forward over dense f32 `[outer, d]`.")]
+        #[allow(clippy::too_many_arguments)]
+        pub fn $f32(ctx: &GpuContext, x: &wgpu::Buffer, weight: Option<&wgpu::Buffer>, $($bi: Option<$bt>,)? y: &wgpu::Buffer, $($me: $mt,)? rstd: &wgpu::Buffer, outer: usize, d: usize, eps: f32) -> Result<()> {
+            $dt(ctx, x, weight, $($bi,)? y, $($me,)? rstd, outer, d, eps, DType::F32)
+        }
+    };
 }
 
-/// Fused LayerNorm forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats),
-/// writing `y [outer, d]`, `mean [outer]`, `rstd [outer]`.
-#[allow(clippy::too_many_arguments)]
-pub fn layer_norm_forward_dtype(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    weight: Option<&wgpu::Buffer>,
-    bias: Option<&wgpu::Buffer>,
-    y: &wgpu::Buffer,
-    mean: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
-    outer: usize,
-    d: usize,
-    eps: f32,
-    dtype: DType,
-) -> Result<()> {
-    let (w, b) = (weight.map(|x| (x, DType::F32)), bias.map(|x| (x, DType::F32)));
-    layer_norm_forward_typed(ctx, x, w, b, y, mean, rstd, outer, d, eps, dtype)
-}
-
-/// Fused LayerNorm forward over dense f32 `[outer, d]`, writing `y [outer, d]`, `mean [outer]`, `rstd [outer]`.
-#[allow(clippy::too_many_arguments)]
-pub fn layer_norm_forward(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    weight: Option<&wgpu::Buffer>,
-    bias: Option<&wgpu::Buffer>,
-    y: &wgpu::Buffer,
-    mean: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
-    outer: usize,
-    d: usize,
-    eps: f32,
-) -> Result<()> {
-    layer_norm_forward_dtype(ctx, x, weight, bias, y, mean, rstd, outer, d, eps, DType::F32)
-}
-
-/// Fused RMSNorm forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight, `F32` stats),
-/// writing `y [outer, d]` and `rstd [outer]`.
-#[allow(clippy::too_many_arguments)]
-pub fn rms_norm_forward_typed(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    weight: Option<(&wgpu::Buffer, DType)>,
-    y: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
-    outer: usize,
-    d: usize,
-    eps: f32,
-    dtype: DType,
-) -> Result<()> {
-    norm_forward_impl(ctx, true, x, weight, None, y, None, rstd, outer, d, eps, dtype)
-}
-
-/// Fused RMSNorm forward over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats),
-/// writing `y [outer, d]` and `rstd [outer]`.
-#[allow(clippy::too_many_arguments)]
-pub fn rms_norm_forward_dtype(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    weight: Option<&wgpu::Buffer>,
-    y: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
-    outer: usize,
-    d: usize,
-    eps: f32,
-    dtype: DType,
-) -> Result<()> {
-    rms_norm_forward_typed(ctx, x, weight.map(|b| (b, DType::F32)), y, rstd, outer, d, eps, dtype)
-}
-
-/// Fused RMSNorm forward over dense f32 `[outer, d]`, writing `y [outer, d]` and `rstd [outer]`.
-#[allow(clippy::too_many_arguments)]
-pub fn rms_norm_forward(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    weight: Option<&wgpu::Buffer>,
-    y: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
-    outer: usize,
-    d: usize,
-    eps: f32,
-) -> Result<()> {
-    rms_norm_forward_dtype(ctx, x, weight, y, rstd, outer, d, eps, DType::F32)
-}
+def_norm_fwd!(layer_norm_forward_typed, layer_norm_forward_dtype, layer_norm_forward, false, "LayerNorm", (bias: &wgpu::Buffer,), (mean: &wgpu::Buffer,), (bias.map(|b| (b, DType::F32))), (mean));
+def_norm_fwd!(
+    rms_norm_forward_typed,
+    rms_norm_forward_dtype,
+    rms_norm_forward,
+    true,
+    "RMSNorm",
+    (),
+    (),
+    (),
+    ()
+);
 
 /// Shared implementation for LayerNorm (`!rms`) and RMSNorm (`rms`) backward (`F32` or `F16` activations,
 /// `F32` or `F16` weight, `F32` statistics and parameter gradients).
@@ -362,114 +290,28 @@ fn norm_backward_impl(
     })
 }
 
-/// Fused LayerNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight,
-/// `F32` stats and parameter gradients).
-#[allow(clippy::too_many_arguments)]
-pub fn layer_norm_backward_typed(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    grad: &wgpu::Buffer,
-    weight: Option<(&wgpu::Buffer, DType)>,
-    mean: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
-    dx: &wgpu::Buffer,
-    dweight: Option<&wgpu::Buffer>,
-    dbias: Option<&wgpu::Buffer>,
-    outer: usize,
-    d: usize,
-    dtype: DType,
-) -> Result<()> {
-    norm_backward_impl(ctx, false, x, grad, weight, Some(mean), rstd, dx, dweight, dbias, outer, d, dtype)
+macro_rules! def_norm_bwd {
+    ($typed:ident, $dt:ident, $f32:ident, $rms:expr, $doc:literal, ($($me:ident: $mt:ty,)?), ($($db:ident: $dbt:ty,)?)) => {
+        #[doc = concat!("Fused ", $doc, " backward over dense `[outer, d]` (`F32` or `F16` activations/weight, `F32` stats and parameter gradients).")]
+        #[allow(clippy::too_many_arguments)]
+        pub fn $typed(ctx: &GpuContext, x: &wgpu::Buffer, grad: &wgpu::Buffer, weight: Option<(&wgpu::Buffer, DType)>, $($me: $mt,)? rstd: &wgpu::Buffer, dx: &wgpu::Buffer, dweight: Option<&wgpu::Buffer>, $($db: Option<$dbt>,)? outer: usize, d: usize, dtype: DType) -> Result<()> {
+            norm_backward_impl(ctx, $rms, x, grad, weight, None $(.or(Some($me)))?, rstd, dx, dweight, None $(.or($db))?, outer, d, dtype)
+        }
+        #[doc = concat!("Fused ", $doc, " backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats/grads).")]
+        #[allow(clippy::too_many_arguments)]
+        pub fn $dt(ctx: &GpuContext, x: &wgpu::Buffer, grad: &wgpu::Buffer, weight: Option<&wgpu::Buffer>, $($me: $mt,)? rstd: &wgpu::Buffer, dx: &wgpu::Buffer, dweight: Option<&wgpu::Buffer>, $($db: Option<$dbt>,)? outer: usize, d: usize, dtype: DType) -> Result<()> {
+            $typed(ctx, x, grad, weight.map(|w| (w, DType::F32)), $($me,)? rstd, dx, dweight, $($db,)? outer, d, dtype)
+        }
+        #[doc = concat!("Fused ", $doc, " backward over dense f32 `[outer, d]`.")]
+        #[allow(clippy::too_many_arguments)]
+        pub fn $f32(ctx: &GpuContext, x: &wgpu::Buffer, grad: &wgpu::Buffer, weight: Option<&wgpu::Buffer>, $($me: $mt,)? rstd: &wgpu::Buffer, dx: &wgpu::Buffer, dweight: Option<&wgpu::Buffer>, $($db: Option<$dbt>,)? outer: usize, d: usize) -> Result<()> {
+            $dt(ctx, x, grad, weight, $($me,)? rstd, dx, dweight, $($db,)? outer, d, DType::F32)
+        }
+    };
 }
 
-/// Fused LayerNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats/grads).
-#[allow(clippy::too_many_arguments)]
-pub fn layer_norm_backward_dtype(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    grad: &wgpu::Buffer,
-    weight: Option<&wgpu::Buffer>,
-    mean: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
-    dx: &wgpu::Buffer,
-    dweight: Option<&wgpu::Buffer>,
-    dbias: Option<&wgpu::Buffer>,
-    outer: usize,
-    d: usize,
-    dtype: DType,
-) -> Result<()> {
-    let w = weight.map(|b| (b, DType::F32));
-    layer_norm_backward_typed(ctx, x, grad, w, mean, rstd, dx, dweight, dbias, outer, d, dtype)
-}
-
-/// Fused LayerNorm backward over dense f32 `[outer, d]`, writing `dx` and optional `dweight` / `dbias`.
-#[allow(clippy::too_many_arguments)]
-pub fn layer_norm_backward(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    grad: &wgpu::Buffer,
-    weight: Option<&wgpu::Buffer>,
-    mean: &wgpu::Buffer,
-    rstd: &wgpu::Buffer,
-    dx: &wgpu::Buffer,
-    dweight: Option<&wgpu::Buffer>,
-    dbias: Option<&wgpu::Buffer>,
-    outer: usize,
-    d: usize,
-) -> Result<()> {
-    layer_norm_backward_dtype(ctx, x, grad, weight, mean, rstd, dx, dweight, dbias, outer, d, DType::F32)
-}
-
-/// Fused RMSNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight,
-/// `F32` stats and parameter gradients).
-#[allow(clippy::too_many_arguments)]
-pub fn rms_norm_backward_typed(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    grad: &wgpu::Buffer,
-    weight: Option<(&wgpu::Buffer, DType)>,
-    rstd: &wgpu::Buffer,
-    dx: &wgpu::Buffer,
-    dweight: Option<&wgpu::Buffer>,
-    outer: usize,
-    d: usize,
-    dtype: DType,
-) -> Result<()> {
-    norm_backward_impl(ctx, true, x, grad, weight, None, rstd, dx, dweight, None, outer, d, dtype)
-}
-
-/// Fused RMSNorm backward over dense `[outer, d]` (`F32` or `F16` activations, `F32` params/stats/grads).
-#[allow(clippy::too_many_arguments)]
-pub fn rms_norm_backward_dtype(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    grad: &wgpu::Buffer,
-    weight: Option<&wgpu::Buffer>,
-    rstd: &wgpu::Buffer,
-    dx: &wgpu::Buffer,
-    dweight: Option<&wgpu::Buffer>,
-    outer: usize,
-    d: usize,
-    dtype: DType,
-) -> Result<()> {
-    rms_norm_backward_typed(ctx, x, grad, weight.map(|b| (b, DType::F32)), rstd, dx, dweight, outer, d, dtype)
-}
-
-/// Fused RMSNorm backward over dense f32 `[outer, d]`, writing `dx` and optional `dweight`.
-#[allow(clippy::too_many_arguments)]
-pub fn rms_norm_backward(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    grad: &wgpu::Buffer,
-    weight: Option<&wgpu::Buffer>,
-    rstd: &wgpu::Buffer,
-    dx: &wgpu::Buffer,
-    dweight: Option<&wgpu::Buffer>,
-    outer: usize,
-    d: usize,
-) -> Result<()> {
-    rms_norm_backward_dtype(ctx, x, grad, weight, rstd, dx, dweight, outer, d, DType::F32)
-}
+def_norm_bwd!(layer_norm_backward_typed, layer_norm_backward_dtype, layer_norm_backward, false, "LayerNorm", (mean: &wgpu::Buffer,), (dbias: &wgpu::Buffer,));
+def_norm_bwd!(rms_norm_backward_typed, rms_norm_backward_dtype, rms_norm_backward, true, "RMSNorm", (), ());
 
 #[cfg(test)]
 mod tests {

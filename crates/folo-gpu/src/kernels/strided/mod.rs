@@ -221,8 +221,8 @@ pub(super) fn index_at_fn(idx64: bool) -> &'static str {
     }
 }
 
-/// Exact integer IEEE-754 RNE f32-bits -> binary16 bits (`half` crate NaN encoding), shared by `cast_any` and `cast_f16_vec4`.
-pub(super) const FN_F16_ENCODE: &str = "fn f16bits_u32(b: u32) -> u32 {\n\
+/// Exact integer IEEE-754 RNE f32-bits -> binary16 bits (`half` crate NaN encoding), shared by `cast_any`, `cast_f16_vec4`, and `cast_many`.
+pub(crate) const FN_F16_ENCODE: &str = "fn f16bits_u32(b: u32) -> u32 {\n\
   let sgn = (b >> 16u) & 0x8000u; let a = b & 0x7fffffffu;\n\
   if (a > 0x7f800000u) { return sgn | 0x7e00u | ((a >> 13u) & 0x3ffu); } if (a >= 0x477ff000u) { return sgn | 0x7c00u; }\n\
   let e = i32(a >> 23u) - 127;\n\

@@ -19,55 +19,54 @@ use super::{
 
 fn ref_cwd_loss(s: &[Tensor; 3], t: &[Tensor; 3], temp: f32, gain: f32) -> Tensor {
     let (b, t2) = (s[0].dims()[0], temp * temp);
-    let mut sum: Option<Tensor> = None;
-    for l in 0..3 {
-        let [bl, c, h, w] = *s[l].dims() else { panic!("rank 4") };
-        let prep = |x: &Tensor, detach: bool| {
-            let mut y = x.to_dtype(DType::F32).unwrap();
-            if detach {
-                y = y.detach();
-            }
-            let y = y.contiguous().unwrap().reshape([bl, c, h * w]).unwrap();
-            if temp == 1.0 { y } else { y.div_scalar(temp).unwrap() }
-        };
-        let log_ps = prep(&s[l], false).log_softmax(2).unwrap();
-        let (pt, log_pt) = with_no_grad(|| {
-            let lpt = prep(&t[l], true).log_softmax(2).unwrap();
-            (lpt.exp().unwrap(), lpt)
-        });
-        let kl = pt
-            .mul(&log_pt.sub(&log_ps).unwrap())
-            .unwrap()
-            .sum(2, false)
-            .unwrap()
-            .sum_all()
-            .unwrap()
-            .mul_scalar(t2 / (bl * c) as f32)
-            .unwrap();
-        sum = Some(match sum {
-            Some(prev) => prev.add(&kl).unwrap(),
-            None => kl,
-        });
-    }
-    sum.unwrap().mul_scalar(gain * b as f32 / 3.0).unwrap()
+    (0..3)
+        .map(|l| {
+            let [bl, c, h, w] = *s[l].dims() else { panic!("rank 4") };
+            let prep = |x: &Tensor, detach: bool| {
+                let y = x.to_dtype(DType::F32).unwrap();
+                let y = (if detach { y.detach() } else { y })
+                    .contiguous()
+                    .unwrap()
+                    .reshape([bl, c, h * w])
+                    .unwrap();
+                if temp == 1.0 { y } else { y.div_scalar(temp).unwrap() }
+            };
+            let log_ps = prep(&s[l], false).log_softmax(2).unwrap();
+            let (pt, log_pt) = with_no_grad(|| {
+                let lpt = prep(&t[l], true).log_softmax(2).unwrap();
+                (lpt.exp().unwrap(), lpt)
+            });
+            pt.mul(&log_pt.sub(&log_ps).unwrap())
+                .unwrap()
+                .sum(2, false)
+                .unwrap()
+                .sum_all()
+                .unwrap()
+                .mul_scalar(t2 / (bl * c) as f32)
+                .unwrap()
+        })
+        .reduce(|a, b| a.add(&b).unwrap())
+        .unwrap()
+        .mul_scalar(gain * b as f32 / 3.0)
+        .unwrap()
 }
 
 fn ref_vfm_cosine_loss(pred: &Tensor, target: &Tensor, mask: &Tensor, gain: f32) -> Tensor {
     let (dev, b) = (pred.device(), pred.dims()[0]);
+    let norm1 = |x: &Tensor| {
+        x.mul(&x.square().unwrap().sum(1, true).unwrap().add_scalar(1e-12).unwrap().rsqrt().unwrap()).unwrap()
+    };
     let (t_norm, mp, mc, zero) = with_no_grad(|| {
         let zero = zeros_on([], DType::F32, dev);
         let m = mask.to_dtype(DType::F32).unwrap().detach().contiguous().unwrap();
         let mp = m.gt_scalar(0.0).unwrap();
-        let mc = mp.where_cond(&m, &zero).unwrap();
         let tc = mp
             .where_cond(&target.to_dtype(DType::F32).unwrap().detach().contiguous().unwrap(), &zero)
             .unwrap();
-        let ti = tc.square().unwrap().sum(1, true).unwrap().add_scalar(1e-12).unwrap().rsqrt().unwrap();
-        (tc.mul(&ti).unwrap(), mp, mc, zero)
+        (norm1(&tc), mp.clone(), mp.where_cond(&m, &zero).unwrap(), zero)
     });
     let pc = mp.where_cond(&pred.to_dtype(DType::F32).unwrap().contiguous().unwrap(), &zero).unwrap();
-    let pi = pc.square().unwrap().sum(1, true).unwrap().add_scalar(1e-12).unwrap().rsqrt().unwrap();
-    let cos = pc.mul(&pi).unwrap().mul(&t_norm).unwrap().sum(1, true).unwrap();
+    let cos = norm1(&pc).mul(&t_norm).unwrap().sum(1, true).unwrap();
     let denom = with_no_grad(|| mc.sum_all().unwrap().maximum_scalar(1.0).unwrap());
     cos.rsub_scalar(1.0)
         .unwrap()
@@ -448,11 +447,11 @@ fn distill_feat_edge_cases_nan_grad_scaler_and_inplace() {
         let gt = rand_pyr(702, dims_sc).each_ref().map(|t| to_dev(t, dev, DType::F16));
         let up16k = Tensor::scalar(16_384.0f32).to_device(dev).unwrap();
         let g = cwd_loss(&gs, &gt, 4.0, 1.0).unwrap().backward_with(&up16k).unwrap();
-        for gs_l in &gs {
-            let v = f32s(g.get(gs_l).unwrap());
+        let check_fin_gt1 = |t: &Tensor| {
+            let v = f32s(t);
             assert!(v.iter().all(|x| x.is_finite()) && v.iter().any(|x| x.abs() > 1.0));
-        }
-
+        };
+        gs.iter().for_each(|l| check_fin_gt1(g.get(l).unwrap()));
         let (vp, vt) = (
             dev_randn([2, 64, 8, 8], 1.0, dev, DType::F16, &mut rng).requires_grad_(),
             dev_randn([2, 64, 8, 8], 1.0, dev, DType::F16, &mut rng),
@@ -461,8 +460,7 @@ fn distill_feat_edge_cases_nan_grad_scaler_and_inplace() {
             .unwrap()
             .backward_with(&up16k)
             .unwrap();
-        let vv = f32s(vg.get(&vp).unwrap());
-        assert!(vv.iter().all(|x| x.is_finite()) && vv.iter().any(|x| x.abs() > 1.0));
+        check_fin_gt1(vg.get(&vp).unwrap());
     }
 
     let (gs, gt) = (

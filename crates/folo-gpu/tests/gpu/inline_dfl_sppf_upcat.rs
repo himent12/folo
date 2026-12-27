@@ -372,6 +372,24 @@ fn cpu_sppf_maxpool3(x: &Tensor) -> Tensor {
     Tensor::cat(&[x, &y1, &y2, &y3], 1).unwrap()
 }
 
+fn check_bits_dt(got: &Tensor, want: &Tensor, dt: DType, tag: &str) {
+    if dt == DType::F32 {
+        for (i, (&g, &w)) in f32_bits(got).iter().zip(&f32_bits(want)).enumerate() {
+            assert_bits_or_nan(f32::from_bits(g), f32::from_bits(w), &format!("{tag} F32[{i}]"));
+        }
+    } else {
+        for (i, (&g, &w)) in
+            f16_bits(got).iter().zip(&f16_bits(&want.to_dtype(DType::F16).unwrap())).enumerate()
+        {
+            if half::f16::from_bits(w).is_nan() {
+                assert!(half::f16::from_bits(g).is_nan(), "{tag} F16[{i}]");
+            } else {
+                assert_eq!(g, w, "{tag} F16[{i}]");
+            }
+        }
+    }
+}
+
 #[test]
 fn sppf_maxpool3_bit_exact_all_modes_poisoned_and_planned() {
     let _poison = PoisonGuard::enable();
@@ -410,25 +428,7 @@ fn sppf_maxpool3_bit_exact_all_modes_poisoned_and_planned() {
                     (ops.iter().filter(|o| o.name == "sppf_maxpool3").count(), got.dims(), got.dtype()),
                     (1, want.dims(), dt)
                 );
-                if dt == DType::F32 {
-                    for (i, (&g, &w)) in f32_bits(&got).iter().zip(&f32_bits(&want)).enumerate() {
-                        assert_bits_or_nan(
-                            f32::from_bits(g),
-                            f32::from_bits(w),
-                            &format!("{shape:?} F32[{i}]"),
-                        );
-                    }
-                } else {
-                    for (i, (&g, &w)) in
-                        f16_bits(&got).iter().zip(&f16_bits(&want.to_dtype(DType::F16).unwrap())).enumerate()
-                    {
-                        if half::f16::from_bits(w).is_nan() {
-                            assert!(half::f16::from_bits(g).is_nan(), "{shape:?} F16[{i}]");
-                        } else {
-                            assert_eq!(g, w, "{shape:?} F16[{i}]");
-                        }
-                    }
-                }
+                check_bits_dt(&got, &want, dt, &format!("{shape:?}"));
             }
         }
 
@@ -451,16 +451,14 @@ fn sppf_maxpool3_bit_exact_all_modes_poisoned_and_planned() {
     assert!(try_sppf_maxpool3(&to_dev(&Tensor::zeros([1, 4, 20, 20]), dev, DType::F32)).unwrap().is_none());
     if let Some((no16_dev, _)) = private_no_f16_dev() {
         with_no_grad(|| {
-            assert!(
-                try_sppf_maxpool3(&to_dev(&Tensor::zeros([1, 4, 20, 20]), no16_dev, DType::F32))
-                    .unwrap()
-                    .is_some()
-            );
-            assert!(
-                try_sppf_maxpool3(&to_dev(&Tensor::zeros([1, 4, 20, 20]), no16_dev, DType::F16))
-                    .unwrap()
-                    .is_none()
-            );
+            for (dt, want) in [(DType::F32, true), (DType::F16, false)] {
+                assert_eq!(
+                    try_sppf_maxpool3(&to_dev(&Tensor::zeros([1, 4, 20, 20]), no16_dev, dt))
+                        .unwrap()
+                        .is_some(),
+                    want
+                );
+            }
         });
     }
 

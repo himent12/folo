@@ -3,7 +3,8 @@
 
 use super::detect::{CLASS_CHOICE, common_prelude};
 use super::vision::{
-    DETECT_STATS_ENTROPY, DETECT_STATS_MOMENTS, detect_record_words, detect_stats_prelude, detect_stats_spec,
+    DETECT_STATS_ENTROPY, DETECT_STATS_MOMENTS, detect_dfl_emit_wgsl, detect_record_words,
+    detect_stats_prelude, detect_stats_spec,
 };
 use super::{check_buf, prod};
 use crate::DType;
@@ -35,9 +36,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 
 fn gen_decode(spec: &Spec, tail: &str) -> String {
     format!(
-        "{}{}{tail}",
+        "{}{}{}{tail}",
         common_prelude(&detect_stats_prelude(spec)),
-        include_str!("../shaders/sites_decode.wgsl")
+        include_str!("../shaders/sites_decode.wgsl"),
+        detect_dfl_emit_wgsl(spec, "RAW"),
     )
 }
 

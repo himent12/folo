@@ -53,42 +53,30 @@ fn cpu_scale(bytes: &[u8], scale: f32, dt: DType) -> Vec<f32> {
     bytes.iter().map(|&b| round_dt(b as f32 * scale, dt)).collect()
 }
 
-fn cpu_hwc_to_chw(rgb: &[u8], (batch, h, w): (usize, usize, usize), scale: f32, dt: DType) -> Vec<f32> {
-    cpu_hwc_to_chw_affine(rgb, (batch, h, w), scale, 0.0, dt)
-}
-
 fn cpu_hwc_to_chw_affine(
     rgb: &[u8],
     (batch, h, w): (usize, usize, usize),
     scale: f32,
     bias: f32,
     dt: DType,
+    fma: bool,
 ) -> Vec<f32> {
     let (hw, mut out) = (h * w, vec![0.0f32; batch * 3 * h * w]);
     for b in 0..batch {
         for p in 0..hw {
             let s = (b * hw + p) * 3;
-            (0..3)
-                .for_each(|c| out[b * 3 * hw + c * hw + p] = round_dt(rgb[s + c] as f32 * scale + bias, dt));
+            (0..3).for_each(|c| {
+                let x = rgb[s + c] as f32;
+                out[b * 3 * hw + c * hw + p] =
+                    if fma { x.mul_add(scale, bias) } else { round_dt(x * scale + bias, dt) };
+            });
         }
     }
     out
 }
 
-fn cpu_hwc_to_chw_affine_fma(
-    rgb: &[u8],
-    (batch, h, w): (usize, usize, usize),
-    scale: f32,
-    bias: f32,
-) -> Vec<f32> {
-    let (hw, mut out) = (h * w, vec![0.0f32; batch * 3 * h * w]);
-    for b in 0..batch {
-        for p in 0..hw {
-            let s = (b * hw + p) * 3;
-            (0..3).for_each(|c| out[b * 3 * hw + c * hw + p] = (rgb[s + c] as f32).mul_add(scale, bias));
-        }
-    }
-    out
+fn cpu_hwc_to_chw(rgb: &[u8], shape: (usize, usize, usize), scale: f32, dt: DType) -> Vec<f32> {
+    cpu_hwc_to_chw_affine(rgb, shape, scale, 0.0, dt, false)
 }
 
 #[track_caller]
@@ -100,21 +88,50 @@ fn assert_affine_parity(
     bias: f32,
     dt: DType,
 ) {
-    let want = cpu_hwc_to_chw_affine(rgb, shape, scale, bias, dt);
+    let want = cpu_hwc_to_chw_affine(rgb, shape, scale, bias, dt, false);
     if bias == 0.0 || dt == DType::F16 {
         return assert_vision_parity(got, &want, dt);
     }
-    let want_fma = cpu_hwc_to_chw_affine_fma(rgb, shape, scale, bias);
+    let want_fma = cpu_hwc_to_chw_affine(rgb, shape, scale, bias, dt, true);
     assert_eq!(got.len(), want.len());
     for (i, ((&g, &w), &wf)) in got.iter().zip(&want).zip(&want_fma).enumerate() {
-        assert!(
-            g == w || g == wf,
-            "[{i}]: got {g} (0x{:08x}) vs non-FMA {w} (0x{:08x}) / FMA {wf} (0x{:08x})",
-            g.to_bits(),
-            w.to_bits(),
-            wf.to_bits(),
-        );
+        assert!(g == w || g == wf, "[{i}]: {g} ({:#010x}) vs {w}/{wf}", g.to_bits());
     }
+}
+
+const RGB8_CASES: [(usize, usize, usize, usize, usize); 9] = [
+    (1, 4, 4, 0, 0),
+    (3, 8, 6, 4, 8),
+    (2, 16, 17, 0, 0),
+    (1, 1, 1, 0, 0),
+    (2, 5, 7, 0, 0),
+    (2, 3, 5, 1, 3),
+    (2, 4, 4, 2, 0),
+    (2, 4, 4, 3, 1),
+    (0, 4, 4, 0, 0),
+];
+
+fn make_packed_rgb8_batch(
+    d: folo_core::Device,
+    batch: usize,
+    h: usize,
+    w: usize,
+    edges: bool,
+) -> (Vec<u8>, Vec<folo_core::Tensor>, Vec<folo_core::Tensor>) {
+    let per = h * w * 3;
+    let mut raw: Vec<u8> = (0..batch * per + 8).map(|i| ((i * 59 + 11) % 256) as u8).collect();
+    if edges {
+        for (k, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate() {
+            if 4 + k < raw.len() {
+                raw[4 + k] = edge;
+            }
+        }
+    }
+    let packed = on_dev(folo_core::Tensor::from_vec(raw.clone(), [raw.len()]).unwrap(), d);
+    let slice = |s| -> Vec<_> {
+        (0..batch).map(|i| packed.narrow(0, s + i * per, per).unwrap().reshape([h, w, 3]).unwrap()).collect()
+    };
+    (raw, slice(4), slice(1))
 }
 
 /// Independent exact-integer CPU reference for `letterbox_rgb8` (shared with `tests/runtime.rs`).
@@ -218,19 +235,8 @@ fn u8_to_float_scale_parity_and_slack_safety() {
 #[test]
 fn rgb8_hwc_to_chw_norm_parity_and_slack_safety() {
     let (ctx, scale, mut rng) = (gpu!(), 1.0 / 255.0, Rng::new(0x5eed_cafe_1234));
-    let cases = [
-        (1, 4, 4, 0, 0),
-        (3, 8, 6, 4, 8),
-        (2, 16, 17, 0, 0),
-        (1, 1, 1, 0, 0),
-        (2, 5, 7, 0, 0),
-        (2, 3, 5, 1, 3),
-        (2, 4, 4, 2, 0),
-        (2, 4, 4, 3, 1),
-        (0, 4, 4, 0, 0),
-    ];
     for &dt in f16_dtypes(&ctx) {
-        for (b, h, w, so, oo) in cases {
+        for (b, h, w, so, oo) in RGB8_CASES {
             let total = b * h * w * 3;
             let src: Vec<u8> = (0..so + total + 5).map(|_| (rng.next_u64() & 0xff) as u8).collect();
             let sb = ctx.upload(&src).unwrap();
@@ -242,8 +248,11 @@ fn rgb8_hwc_to_chw_norm_parity_and_slack_safety() {
             let rgb: Vec<u8> = (0..b * h * w * 3).map(|i| ((i * 37 + 13) % 256) as u8).collect();
             let buf = upload_rgb8_hwc_to_chw_norm(&ctx, &rgb, b, h, w, scale, dt).unwrap();
             if b * h * w > 0 {
-                let got = read_dtype(&ctx, buf.raw(), rgb.len(), dt);
-                assert_vision_parity(&got, &cpu_hwc_to_chw(&rgb, (b, h, w), scale, dt), dt);
+                assert_vision_parity(
+                    &read_dtype(&ctx, buf.raw(), rgb.len(), dt),
+                    &cpu_hwc_to_chw(&rgb, (b, h, w), scale, dt),
+                    dt,
+                );
             }
         }
     }
@@ -370,74 +379,66 @@ fn letterbox_rgb8_identity_batch_uses_single_rgb8_hwc_to_chw_dispatch() {
     use folo_core::{DType as CDType, Tensor};
     let Some((ctx, d)) = register_private_dev(14) else { return };
     let (scale, batch, h, w) = (1.0 / 255.0, 4usize, 16usize, 16usize);
-    let per = h * w * 3;
-    let raw: Vec<u8> = (0..batch * per + 8).map(|i| ((i * 59 + 11) % 256) as u8).collect();
-    let packed = on_dev(Tensor::from_vec(raw.clone(), [raw.len()]).unwrap(), d);
+    let (per, (raw, aligned, unaligned)) = (h * w * 3, make_packed_rgb8_batch(d, batch, h, w, false));
+    let (arefs, urefs): (Vec<&Tensor>, Vec<&Tensor>) = (aligned.iter().collect(), unaligned.iter().collect());
     let tv = [&make_taps(w, w, |_| 0)[..], &make_taps(h, h, |_| 0)[..]].concat();
     let taps = on_dev(Tensor::from_vec(tv, [3 * (w + h)]).unwrap(), d);
-    let g0 = LetterboxImage { src: [w, h], pad: [0, 0], resized: [w, h], prefilter: [1, 1], taps: 0 };
-    let geoms = vec![g0; batch];
-    let slice = |s| -> Vec<Tensor> {
-        (0..batch).map(|i| packed.narrow(0, s + i * per, per).unwrap().reshape([h, w, 3]).unwrap()).collect()
-    };
-    let (aligned, unaligned) = (slice(4), slice(1));
-    let (arefs, urefs): (Vec<&Tensor>, Vec<&Tensor>) = (aligned.iter().collect(), unaligned.iter().collect());
+    let geoms =
+        vec![LetterboxImage { src: [w, h], pad: [0, 0], resized: [w, h], prefilter: [1, 1], taps: 0 }; batch];
     for &gdt in f16_dtypes(&ctx) {
         let dt = if gdt == DType::F16 { CDType::F16 } else { CDType::F32 };
-        let run = || crate::rgb8_hwc_to_chw_norm_batch(&ctx, d, &arefs, h, w, scale, dt).unwrap();
-        let (out, names) = trace_with(&ctx, run);
+        let (out, names) =
+            trace_with(&ctx, || crate::rgb8_hwc_to_chw_norm_batch(&ctx, d, &arefs, h, w, scale, dt).unwrap());
         assert_eq!(names, ["rgb8_hwc_to_chw_norm"]);
-        let want = cpu_hwc_to_chw(&raw[4..4 + batch * per], (batch, h, w), scale, gdt);
-        assert_vision_parity(&f32_v(&out.unwrap()), &want, gdt);
+        assert_vision_parity(
+            &f32_v(&out.unwrap()),
+            &cpu_hwc_to_chw(&raw[4..4 + batch * per], (batch, h, w), scale, gdt),
+            gdt,
+        );
     }
     let (rx, ry): (Vec<u32>, Vec<u32>) = ((0..w as u32).rev().collect(), (0..h as u32).collect());
-    let rv = [&rx[..], &rx, &vec![0; w], &ry, &ry, &vec![0; h]].concat();
-    let rev_t = on_dev(Tensor::from_vec(rv, [3 * (w + h)]).unwrap(), d);
-    let lb = Tensor::letterbox_rgb8(&arefs, &rev_t, &geoms, [h, w], 114, scale, CDType::F32).unwrap();
-    let got_rev = lb.unwrap().to_vec::<f32>().unwrap();
+    let rev_t = on_dev(
+        Tensor::from_vec([&rx[..], &rx, &vec![0; w], &ry, &ry, &vec![0; h]].concat(), [3 * (w + h)]).unwrap(),
+        d,
+    );
+    let got_rev = Tensor::letterbox_rgb8(&arefs, &rev_t, &geoms, [h, w], 114, scale, CDType::F32)
+        .unwrap()
+        .unwrap()
+        .to_vec::<f32>()
+        .unwrap();
     for i in 0..batch * h * w {
         let (b, y, x) = (i / (h * w), (i / w) % h, i % w);
         let s = 4 + b * per + (y * w + (w - 1 - x)) * 3;
-        for c in 0..3 {
-            assert_eq!(got_rev[(b * 3 + c) * (h * w) + y * w + x], raw[s + c] as f32 * scale);
-        }
+        (0..3)
+            .for_each(|c| assert_eq!(got_rev[(b * 3 + c) * (h * w) + y * w + x], raw[s + c] as f32 * scale));
     }
     assert!(crate::rgb8_hwc_to_chw_norm_batch(&ctx, d, &urefs, h, w, scale, CDType::F32).unwrap().is_none());
-    let run_u = || Tensor::letterbox_rgb8(&urefs, &taps, &geoms, [h, w], 114, scale, CDType::F32).unwrap();
-    let (out_u, names) = trace_with(&ctx, run_u);
+    let (out_u, names) = trace_with(&ctx, || {
+        Tensor::letterbox_rgb8(&urefs, &taps, &geoms, [h, w], 114, scale, CDType::F32).unwrap()
+    });
     assert_eq!(names, vec!["letterbox"; batch]);
-    let want_u = cpu_hwc_to_chw(&raw[1..1 + batch * per], (batch, h, w), scale, DType::F32);
-    close(&out_u.unwrap().to_vec::<f32>().unwrap(), &want_u, 0.0, 0.0);
+    close(
+        &out_u.unwrap().to_vec::<f32>().unwrap(),
+        &cpu_hwc_to_chw(&raw[1..1 + batch * per], (batch, h, w), scale, DType::F32),
+        0.0,
+        0.0,
+    );
 }
 
 #[test]
 fn rgb8_hwc_to_chw_affine_parity_vec4_scalar_and_slack_safety() {
     let (ctx, mut rng) = (gpu!(), Rng::new(0xaff1_0e25_5001));
-    let cases = [
-        (1, 4, 4, 0, 0),   // VEC4 = true, batch = 1
-        (3, 8, 6, 4, 8),   // VEC4 = true, batch > 1, 4-aligned non-zero offsets
-        (2, 16, 17, 0, 0), // VEC4 = true (hw = 272 % 4 == 0), batch > 1
-        (1, 1, 1, 0, 0),   // VEC4 = false (odd hw = 1)
-        (2, 5, 7, 0, 0),   // VEC4 = false (odd hw = 35), batch > 1
-        (2, 3, 5, 1, 3),   // VEC4 = false (odd hw + unaligned offsets)
-        (2, 4, 4, 2, 0),   // VEC4 = false (aligned hw + unaligned src_offset)
-        (2, 4, 4, 3, 1),   // VEC4 = false (aligned hw + unaligned src & out offsets)
-        (0, 4, 4, 0, 0),   // empty batch
-    ];
     let params = [(2.0 / 255.0, -1.0), (1.0 / 255.0, 0.0), (1.0 / 128.0, 0.25)];
     for &dt in f16_dtypes(&ctx) {
         let sv = round_dt(-13.75, dt);
         for &(scale, bias) in &params {
-            for (b, h, w, so, oo) in cases {
+            for (b, h, w, so, oo) in RGB8_CASES {
                 let total = b * h * w * 3;
                 let mut src: Vec<u8> = (0..so + total + 5).map(|_| (rng.next_u64() & 0xff) as u8).collect();
-                for (k, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate() {
-                    if k < total {
-                        src[so + k] = edge;
-                    }
+                for (k, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate().take(total) {
+                    src[so + k] = edge;
                 }
-                let sb = ctx.upload(&src).unwrap();
-                let tot = oo + total + 6;
+                let (sb, tot) = (ctx.upload(&src).unwrap(), oo + total + 6);
                 let out = upload_dtype(&ctx, &vec![sv; tot], dt);
                 rgb8_hwc_to_chw_affine(&ctx, sb.raw(), out.raw(), b, h, w, so, oo, scale, bias, dt).unwrap();
                 let got = read_dtype(&ctx, out.raw(), tot, dt);
@@ -464,20 +465,7 @@ fn rgb8_hwc_to_chw_affine_batch_single_dispatch_and_parity() {
     let Some((ctx, d)) = alloc_private_dev() else { return };
     let (scale, bias) = (2.0 / 255.0, -1.0);
     for (batch, h, w) in [(3usize, 8usize, 8usize), (2, 5, 7)] {
-        let per = h * w * 3;
-        let mut raw: Vec<u8> = (0..batch * per + 8).map(|i| ((i * 59 + 11) % 256) as u8).collect();
-        for (k, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate() {
-            if 4 + k < raw.len() {
-                raw[4 + k] = edge;
-            }
-        }
-        let packed = on_dev(Tensor::from_vec(raw.clone(), [raw.len()]).unwrap(), d);
-        let slice = |s| -> Vec<Tensor> {
-            (0..batch)
-                .map(|i| packed.narrow(0, s + i * per, per).unwrap().reshape([h, w, 3]).unwrap())
-                .collect()
-        };
-        let (aligned, unaligned) = (slice(4), slice(1));
+        let (per, (raw, aligned, unaligned)) = (h * w * 3, make_packed_rgb8_batch(d, batch, h, w, true));
         let (arefs, urefs): (Vec<&Tensor>, Vec<&Tensor>) =
             (aligned.iter().collect(), unaligned.iter().collect());
         for &gdt in f16_dtypes(&ctx) {
@@ -485,18 +473,19 @@ fn rgb8_hwc_to_chw_affine_batch_single_dispatch_and_parity() {
             let (out, names) = trace_with(&ctx, || {
                 crate::rgb8_hwc_to_chw_affine_batch(&ctx, d, &arefs, h, w, scale, bias, dt).unwrap()
             });
-            assert_eq!(names, ["rgb8_hwc_to_chw_norm"]);
             let out = out.expect("aligned batch should qualify");
-            assert_eq!((out.dims(), out.dtype()), (&[batch, 3, h, w][..], dt));
+            assert_eq!(
+                (names.as_slice(), out.dims(), out.dtype()),
+                (&["rgb8_hwc_to_chw_norm"][..], &[batch, 3, h, w][..], dt)
+            );
             assert_affine_parity(&f32_v(&out), &raw[4..4 + batch * per], (batch, h, w), scale, bias, gdt);
 
-            let (zero_bias, znames) = trace_with(&ctx, || {
+            let (zb, zn) = trace_with(&ctx, || {
                 crate::rgb8_hwc_to_chw_affine_batch(&ctx, d, &arefs, h, w, 1.0 / 255.0, 0.0, dt).unwrap()
             });
-            let norm_out =
+            let norm =
                 crate::rgb8_hwc_to_chw_norm_batch(&ctx, d, &arefs, h, w, 1.0 / 255.0, dt).unwrap().unwrap();
-            assert_eq!(znames, ["rgb8_hwc_to_chw_norm"]);
-            assert_eq!(f32_v(&zero_bias.unwrap()), f32_v(&norm_out));
+            assert_eq!((zn.as_slice(), f32_v(&zb.unwrap())), (&["rgb8_hwc_to_chw_norm"][..], f32_v(&norm)));
         }
         assert!(
             crate::rgb8_hwc_to_chw_affine_batch(&ctx, d, &urefs, h, w, scale, bias, CDType::F32)
@@ -507,35 +496,17 @@ fn rgb8_hwc_to_chw_affine_batch_single_dispatch_and_parity() {
     assert!(
         crate::rgb8_hwc_to_chw_affine_batch(&ctx, d, &[], 4, 4, scale, bias, CDType::F32).unwrap().is_none()
     );
-    if let Some((ctx_no_f16, d_no_f16)) = alloc_private_no_f16_dev() {
-        let img = on_dev(Tensor::from_vec(vec![0u8; 4 * 4 * 3], [4, 4, 3]).unwrap(), d_no_f16);
+    if let Some((ctx_nf, d_nf)) = alloc_private_no_f16_dev() {
+        let img = on_dev(Tensor::from_vec(vec![0u8; 4 * 4 * 3], [4, 4, 3]).unwrap(), d_nf);
         assert!(
-            crate::rgb8_hwc_to_chw_affine_batch(
-                &ctx_no_f16,
-                d_no_f16,
-                &[&img],
-                4,
-                4,
-                scale,
-                bias,
-                CDType::F16
-            )
-            .unwrap()
-            .is_none()
+            crate::rgb8_hwc_to_chw_affine_batch(&ctx_nf, d_nf, &[&img], 4, 4, scale, bias, CDType::F16)
+                .unwrap()
+                .is_none()
         );
         assert!(
-            crate::rgb8_hwc_to_chw_affine_batch(
-                &ctx_no_f16,
-                d_no_f16,
-                &[&img],
-                4,
-                4,
-                scale,
-                bias,
-                CDType::F32
-            )
-            .unwrap()
-            .is_some()
+            crate::rgb8_hwc_to_chw_affine_batch(&ctx_nf, d_nf, &[&img], 4, 4, scale, bias, CDType::F32)
+                .unwrap()
+                .is_some()
         );
     }
     assert!(ctx.kernels_without_registry().is_empty());

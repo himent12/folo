@@ -30,6 +30,18 @@ pub(crate) fn randn(shape: &[usize], seed: u64) -> Tensor {
     Tensor::randn(shape, 0.0, 1.0, &mut Rng::seed(seed))
 }
 
+pub(super) fn randn_w(shape: &[usize], seed: u64) -> Tensor {
+    randn(shape, seed).add_scalar(1.0).unwrap()
+}
+
+pub(super) fn randn_s(shape: &[usize], seed: u64, scale: f32) -> Tensor {
+    randn(shape, seed).mul_scalar(scale).unwrap()
+}
+
+pub(super) fn f16_randn(shape: &[usize], seed: u64) -> Tensor {
+    f16_round(&randn(shape, seed))
+}
+
 pub(super) fn uniform(shape: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor {
     Tensor::rand_uniform(shape, lo, hi, &mut Rng::seed(seed))
 }

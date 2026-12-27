@@ -368,6 +368,9 @@ fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
     };
     let (setup, loop_hdr, upd_u, store_u) = if dkv {
         let q_start = if causal { "select(0u, k_row - past, k_row > past)" } else { "0u" };
+        let sel = |a, b| {
+            format!("if (d < hd) {{ {}{} }}", if need_dk { a } else { "" }, if need_dv { b } else { "" })
+        };
         (
             format!(
                 "  let q_base = bh * n_q * hd; let ko = (bh * n_kv + k_row) * hd;\n\
@@ -377,16 +380,8 @@ fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
                 "  for (var q = {q_start}; q < n_q; q += 1u) {{\n\
                  \x20   let l_q = LSE[bh * n_q + q]; let d_q = D[bh * n_q + q]; let qo = q_base + q * hd; let doo = {do_off}; var a = 0.0; var b = 0.0;"
             ),
-            format!(
-                "if (d < hd) {{ {}{} }}",
-                if need_dk { "dk_acc[u] += ds * XL(Q[qo + d]); " } else { "" },
-                if need_dv { "dv_acc[u] += p * XL(DO[doo + d]);" } else { "" },
-            ),
-            format!(
-                "if (d < hd) {{ {}{} }}",
-                if need_dk { "DK[ko + d] = XOUT(dk_acc[u]); " } else { "" },
-                if need_dv { "DV[ko + d] = XOUT(dv_acc[u]);" } else { "" },
-            ),
+            sel("dk_acc[u] += ds * XL(Q[qo + d]); ", "dv_acc[u] += p * XL(DO[doo + d]);"),
+            sel("DK[ko + d] = XOUT(dk_acc[u]); ", "DV[ko + d] = XOUT(dv_acc[u]);"),
         )
     } else {
         let max_k = if causal { "min(n_kv, past + q_row + 1u)" } else { "n_kv" };
@@ -430,6 +425,20 @@ fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
     s
 }
 
+fn dispatch_bwd_dkv_impl(
+    ctx: &GpuContext,
+    def: &'static KernelDef,
+    spec: Spec,
+    bwd_in: BwdIn<'_>,
+    (dk, dv): (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
+    cfg: FlashAttnConfig,
+    (dim_p, outer_blocks): (Option<usize>, usize),
+) -> Result<()> {
+    let d = ctx.dummy();
+    let spec = spec.bool("NEED_DK", dk.is_some()).bool("NEED_DV", dv.is_some());
+    dispatch_flash_bwd(ctx, def, spec, bwd_in, &[dk.unwrap_or(d), dv.unwrap_or(d)], cfg, dim_p, outer_blocks)
+}
+
 pub(super) fn dispatch_bwd_dq_scalar(
     ctx: &GpuContext,
     bwd_in: BwdIn<'_>,
@@ -462,24 +471,20 @@ pub(super) fn dispatch_bwd_dkv_scalar(
     let (sg, regs) = (use_subgroups(ctx), pick_regs(cfg.head_dim));
     let br = if sg && cfg.n_kv > 128 { 32u32 } else { 16 };
     let bq = if sg && regs <= 4 && dkv_shared_bytes(regs * TP, 32, true) <= ctx.caps().max_workgroup_storage {
-        32u32
+        32
     } else {
         16
     };
-    let spec = flash_base_spec(Spec::new().u32("REGS", regs).u32("BR", br).u32("BC", bq), cfg, true)
-        .bool("NEED_DK", dk.is_some())
-        .bool("NEED_DV", dv.is_some())
-        .subgroups(sg);
-    let d = ctx.dummy();
-    dispatch_flash_bwd(
+    let spec =
+        flash_base_spec(Spec::new().u32("REGS", regs).u32("BR", br).u32("BC", bq), cfg, true).subgroups(sg);
+    dispatch_bwd_dkv_impl(
         ctx,
         &FLASH_BWD_DKV_SCALAR,
         spec,
         bwd_in,
-        &[dk.unwrap_or(d), dv.unwrap_or(d)],
+        (dk, dv),
         cfg,
-        Some(cfg.head_dim / 4),
-        cfg.n_kv.div_ceil(br as usize),
+        (Some(cfg.head_dim / 4), cfg.n_kv.div_ceil(br as usize)),
     )
 }
 
@@ -508,17 +513,13 @@ pub(super) fn dispatch_bwd_dkv_gen(
     dv: Option<&wgpu::Buffer>,
     cfg: FlashAttnConfig,
 ) -> Result<()> {
-    let spec =
-        flash_base_spec(Spec::new(), cfg, true).bool("NEED_DK", dk.is_some()).bool("NEED_DV", dv.is_some());
-    let d = ctx.dummy();
-    dispatch_flash_bwd(
+    dispatch_bwd_dkv_impl(
         ctx,
         &FLASH_BWD_DKV_GEN,
-        spec,
+        flash_base_spec(Spec::new(), cfg, true),
         bwd_in,
-        &[dk.unwrap_or(d), dv.unwrap_or(d)],
+        (dk, dv),
         cfg,
-        Some(cfg.head_dim),
-        cfg.n_kv,
+        (Some(cfg.head_dim), cfg.n_kv),
     )
 }

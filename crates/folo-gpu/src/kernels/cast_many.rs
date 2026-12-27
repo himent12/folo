@@ -20,7 +20,15 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 pub const MAX_PAIRS: usize = 16;
 
 const WG: u64 = 256;
-const CAST_MANY_HELPERS: &str = include_str!("../shaders/cast_many.wgsl");
+const CAST_VEC4_FN: &str = "\
+fn cast_f32x4_to_f16x4(bx: vec4<u32>) -> vec2<u32> {\n\
+  let ax = bx & vec4<u32>(0x7fffffffu); let is_zero = ax == vec4<u32>(0u);\n\
+  if (all(((ax >= vec4<u32>(0x38800000u)) & (ax < vec4<u32>(0x477ff000u))) | is_zero)) {\n\
+    let sgn = (bx >> vec4<u32>(16u)) & vec4<u32>(0x8000u);\n\
+    let norm = ((ax - vec4<u32>(0x38000000u)) + vec4<u32>(0x0fffu) + ((ax >> vec4<u32>(13u)) & vec4<u32>(1u))) >> vec4<u32>(13u);\n\
+    let h = sgn | select(norm, vec4<u32>(0u), is_zero);\n\
+    return vec2<u32>(h.x | (h.y << 16u), h.z | (h.w << 16u));\n  }\n\
+  return vec2<u32>(f16bits_u32(bx.x) | (f16bits_u32(bx.y) << 16u), f16bits_u32(bx.z) | (f16bits_u32(bx.w) << 16u));\n}\n";
 
 /// One `(src_f32, dst_f16, n)` entry for [`cast_many_f32_to_f16`].
 #[derive(Clone, Copy, Debug)]
@@ -55,8 +63,11 @@ pub(crate) fn many_def_for(name: &str, spec: &Spec) -> Option<&'static KernelDef
 fn gen_cast_many(spec: &Spec) -> String {
     let (j, vec4) = (spec.get_u32("J", 1) as usize, spec.get_bool("VEC4"));
     let (src_ty, dst_ty) = if vec4 { ("vec4<u32>", "vec2<u32>") } else { ("u32", "u32") };
-    let mut s = String::with_capacity(CAST_MANY_HELPERS.len() + j * 220 + 400);
-    s.push_str(CAST_MANY_HELPERS);
+    let mut s = String::with_capacity(strided::FN_F16_ENCODE.len() + CAST_VEC4_FN.len() + j * 220 + 400);
+    s.push_str(strided::FN_F16_ENCODE);
+    if vec4 {
+        s.push_str(CAST_VEC4_FN);
+    }
     for t in 0..j {
         let _ = writeln!(
             s,
