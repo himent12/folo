@@ -77,33 +77,6 @@ fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions) -> R
     cfg.validate()
 }
 
-// Only inspect labels already in memory. Custom datasets may supply scores later in get().
-fn log_soft_scores(train: &dyn folo_data::Dataset, gamma: f32, logs: &mut Vec<(LogLevel, String)>) {
-    let (mut total, mut soft) = (0, 0);
-    for i in 0..train.len() {
-        let boxes = train.boxes(i).len();
-        total += boxes;
-        if let Some(scores) = train.weights(i) {
-            soft += scores
-                .iter()
-                .take(boxes)
-                .filter(|&&s| s.is_finite() && crate::assign::pseudo_gt_weight(s, gamma) < 1.0)
-                .count();
-        }
-    }
-    logs.push((
-        LogLevel::Info,
-        format!("With loss.pseudo_weight_gamma {gamma}, available soft scores downweight {soft}/{total} training boxes"),
-    ));
-    if soft == 0 {
-        logs.push((
-            LogLevel::Warn,
-            "loss.pseudo_weight_gamma is enabled, but training labels show no soft weights below 1.0. \
-             Check YOLO soft_scores.jsonl or COCO score fields. Custom datasets may supply scores only in get().".into(),
-        ));
-    }
-}
-
 // Normalize the mean box area by the finest grid cell. Only use
 // training annotations, without decoding images or changing the sampler.
 fn tiny_box_area(train: &dyn folo_data::Dataset, imgsz: u32, stride: u32) -> Option<f64> {
@@ -513,8 +486,13 @@ impl Trainer {
                 Ok(store)
             })
             .transpose()?;
-        if cfg.loss.pseudo_weight_gamma > 0.0 {
-            log_soft_scores(data.train.as_ref(), cfg.loss.pseudo_weight_gamma, &mut pending_logs);
+        if cfg.loss.pseudo_weight_gamma > 0.0 || cfg.loss.pseudo_ignore_below > 0.0 {
+            super::epoch::log_soft_scores(
+                data.train.as_ref(),
+                cfg.loss.pseudo_weight_gamma,
+                cfg.loss.pseudo_ignore_below,
+                &mut pending_logs,
+            );
         }
         let auto_batch_plan = (!is_resume && cfg.auto_batch)
             .then(|| {

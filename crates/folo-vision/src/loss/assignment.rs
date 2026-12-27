@@ -8,9 +8,9 @@ use rayon::prelude::*;
 use super::{BatchAssignment, ImageTargets, LossConfig, check_inputs, check_targets, host_f32};
 use crate::assign::{
     GridLevel, Pick, PowOp, ResolvedPositive, TalConfig, apply_stal_fallback, candidate_box,
-    candidate_metric_stal, is_stal_small, keep_topk, level_candidate_rect, nearest_anchors_grid,
-    nearest_anchors_to_center, nwd_lambda, pseudo_gt_weight, resolve_flat_picks, stal_min_matches,
-    stal_nwd_scale, validate_grid,
+    candidate_metric_stal, is_pseudo_ignore, is_stal_small, keep_topk, level_candidate_rect,
+    nearest_anchors_grid, nearest_anchors_to_center, nwd_lambda, pseudo_gt_weight, resolve_flat_picks,
+    stal_min_matches, stal_nwd_scale, validate_grid,
 };
 use crate::boxes::Xyxy;
 use crate::decode::{Anchors, dist2bbox, sigmoid};
@@ -121,6 +121,7 @@ struct ImageFg {
     label: Vec<u32>,
     score: Vec<f32>,
     target: Vec<Xyxy>,
+    ignore_cls: Vec<usize>,
 }
 
 /// Optional per-GT assignment counters and candidate lists collected for diagnostics.
@@ -442,6 +443,8 @@ pub fn assign_batch(
         4 * cfg.reg_max * n_a,
         nc * n_a,
     );
+    let has_ignore_cfg = cfg.pseudo_ignore_below > 0.0 && targets.iter().any(|t| t.weights.is_some());
+    let pts_px_shared = has_ignore_cfg.then(|| anchors.points_px());
     let per_image: Vec<(bool, ImageFg)> = host_f32(box_raw, |boxes| {
         host_f32(cls_raw, |cls| {
             (0..b)
@@ -456,35 +459,102 @@ pub fn assign_batch(
                     if !finite || gt.is_empty() || n_a == 0 || cfg.tal.topk == 0 {
                         return (finite, ImageFg::default());
                     }
-                    let outcome = run_image_tal(
-                        reg,
-                        logits,
-                        anchors,
-                        grid.as_deref(),
-                        None,
-                        tal_fin,
-                        r,
-                        &gt.boxes,
-                        &gt.labels,
-                        &cfg.tal,
-                        None,
-                    );
-                    let n = outcome.resolved.len();
-                    let mut fg = ImageFg {
-                        anchor: Vec::with_capacity(n),
-                        label: Vec::with_capacity(n),
-                        score: Vec::with_capacity(n),
-                        target: Vec::with_capacity(n),
-                    };
-                    let active_ws = if cfg.pseudo_weight_gamma > 0.0 { gt.weights.as_deref() } else { None };
-                    for p in outcome.resolved {
-                        fg.anchor.push(p.anchor);
-                        fg.label.push(gt.labels[p.gt]);
-                        fg.score.push(match active_ws {
-                            Some(ws) => p.score * pseudo_gt_weight(ws[p.gt], cfg.pseudo_weight_gamma),
-                            None => p.score,
+                    let split_ignore = has_ignore_cfg
+                        && gt.weights.as_deref().is_some_and(|ws| {
+                            ws.iter().any(|&w| is_pseudo_ignore(w, cfg.pseudo_ignore_below))
                         });
-                        fg.target.push(gt.boxes[p.gt]);
+                    let (act_boxes_owned, act_labels_owned, act_ws_owned, ign_boxes, ign_labels);
+                    let (act_boxes, act_labels, act_ws): (&[Xyxy], &[u32], Option<&[f32]>) = if split_ignore {
+                        let ws = gt.weights.as_deref().expect("checked");
+                        let (mut ab, mut al, mut aw, mut ib, mut il) =
+                            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                        for ((&bx, &lbl), &w) in gt.boxes.iter().zip(&gt.labels).zip(ws) {
+                            if is_pseudo_ignore(w, cfg.pseudo_ignore_below) {
+                                ib.push(bx);
+                                il.push(lbl);
+                            } else {
+                                ab.push(bx);
+                                al.push(lbl);
+                                aw.push(w);
+                            }
+                        }
+                        (act_boxes_owned, act_labels_owned, act_ws_owned, ign_boxes, ign_labels) =
+                            (ab, al, aw, ib, il);
+                        (
+                            act_boxes_owned.as_slice(),
+                            act_labels_owned.as_slice(),
+                            (cfg.pseudo_weight_gamma > 0.0).then_some(act_ws_owned.as_slice()),
+                        )
+                    } else {
+                        ign_boxes = Vec::new();
+                        ign_labels = Vec::new();
+                        (
+                            gt.boxes.as_slice(),
+                            gt.labels.as_slice(),
+                            if cfg.pseudo_weight_gamma > 0.0 { gt.weights.as_deref() } else { None },
+                        )
+                    };
+                    let mut fg = ImageFg::default();
+                    if !act_boxes.is_empty() {
+                        let outcome = run_image_tal(
+                            reg,
+                            logits,
+                            anchors,
+                            grid.as_deref(),
+                            pts_px_shared.as_deref(),
+                            tal_fin,
+                            r,
+                            act_boxes,
+                            act_labels,
+                            &cfg.tal,
+                            None,
+                        );
+                        let n = outcome.resolved.len();
+                        fg.anchor.reserve(n);
+                        fg.label.reserve(n);
+                        fg.score.reserve(n);
+                        fg.target.reserve(n);
+                        for p in outcome.resolved {
+                            fg.anchor.push(p.anchor);
+                            fg.label.push(act_labels[p.gt]);
+                            fg.score.push(match act_ws {
+                                Some(ws) => p.score * pseudo_gt_weight(ws[p.gt], cfg.pseudo_weight_gamma),
+                                None => p.score,
+                            });
+                            fg.target.push(act_boxes[p.gt]);
+                        }
+                    }
+                    if !ign_boxes.is_empty() {
+                        let pts = pts_px_shared.as_deref().expect("pts_px_shared");
+                        let mut ign = vec![0u32; n_a];
+                        for (bx, &lbl) in ign_boxes.iter().zip(&ign_labels) {
+                            let cb = candidate_box(bx, cfg.tal.min_box_size);
+                            let code = lbl + 1;
+                            for (a, &[px, py]) in pts.iter().enumerate() {
+                                if cb.contains_point(px, py, cfg.tal.eps) {
+                                    let cur = ign[a];
+                                    if cur == 0 {
+                                        ign[a] = code;
+                                    } else if cur != code {
+                                        ign[a] = u32::MAX;
+                                    }
+                                }
+                            }
+                        }
+                        for &a in &fg.anchor {
+                            ign[a as usize] = 0;
+                        }
+                        let img_base = i * nc;
+                        for (a, &code) in ign.iter().enumerate() {
+                            if code == u32::MAX {
+                                for c in 0..nc {
+                                    fg.ignore_cls.push((img_base + c) * n_a + a);
+                                }
+                            } else if code > 0 {
+                                fg.ignore_cls.push((img_base + (code - 1) as usize) * n_a + a);
+                            }
+                        }
+                        fg.ignore_cls.sort_unstable();
                     }
                     (true, fg)
                 })
@@ -506,6 +576,7 @@ pub fn assign_batch(
             out.label.extend(fg.label);
             out.score.extend(fg.score);
             out.target.extend(fg.target);
+            out.ignore_cls.extend(fg.ignore_cls);
         }
     }
     Ok(out)

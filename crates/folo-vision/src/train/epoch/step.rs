@@ -408,8 +408,15 @@ impl Trainer {
         )?;
         let to_host_asg = |asg: &mut Option<DistillAssignment>| -> Result<()> {
             if let Some(a @ DistillAssignment::Device(_)) = asg.as_ref() {
-                let h =
-                    a.as_host(inp.n, inp.out.num_anchors(), inp.out.num_classes, inp.targets)?.into_owned();
+                let h = a
+                    .as_host(
+                        inp.n,
+                        inp.out.num_anchors(),
+                        inp.out.num_classes,
+                        inp.targets,
+                        inp.loss_cfg.pseudo_ignore_below,
+                    )?
+                    .into_owned();
                 *asg = Some(DistillAssignment::Host(h));
             }
             Ok(())
@@ -425,6 +432,7 @@ impl Trainer {
                 inp.out.num_anchors(),
                 inp.out.num_classes,
                 inp.targets,
+                inp.loss_cfg.pseudo_ignore_below,
             )?;
             if let Some(iou_t) = &inp.iou_raw {
                 aux_loss = Some(crate::model::v2::iou_quality_loss(

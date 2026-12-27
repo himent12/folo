@@ -304,6 +304,7 @@ pub(super) fn compute_heads_detection_losses_batched(
                     &head.anchors,
                     &targets,
                     primary_cfg.pseudo_weight_gamma,
+                    primary_cfg.pseudo_ignore_below,
                     |anchor_table, gts| -> Result<_> {
                         let primary_settings = device_loss_settings(&primary_cfg);
 
@@ -421,6 +422,7 @@ pub(super) fn compute_heads_detection_losses_batched(
                             p.head.anchors.len(),
                             p.head.num_classes,
                             p.targets.as_ref(),
+                            loss_cfg.pseudo_ignore_below,
                             g,
                             k,
                             &picks,

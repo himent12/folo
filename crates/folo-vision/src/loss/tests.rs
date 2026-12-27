@@ -47,6 +47,7 @@ pub(super) fn make_asg(
         label: fg.iter().map(|f| f.2).collect(),
         score: fg.iter().map(|f| f.3).collect(),
         target,
+        ignore_cls: Vec::new(),
         inputs_finite: true,
     }
 }
@@ -578,4 +579,63 @@ fn inner_ciou_wiou_v3_and_ciou_parity_grad_and_validation() {
             bad_c.validate_params().is_err() && detection_loss(&bx, &cx, &anchors, &targets, &bad_c).is_err()
         );
     }
+}
+
+#[test]
+fn ignore_cls_fused_matches_composite_across_cls_losses() {
+    let anchors = make_anchors(32, 32, &[8], 0.5);
+    let (b, nc, r, a) = (2usize, 3usize, 4usize, anchors.len());
+    let mut rng = folo_core::rng::Rng::seed(9911);
+    let bx = Tensor::rand_uniform([b, 4 * r, a], -1.0, 1.0, &mut rng);
+    let cx = Tensor::rand_uniform([b, nc, a], -2.5, 2.5, &mut rng);
+
+    let mut asg_mix =
+        make_asg(b, nc, a, &[(0, 2, 0, 0.7), (1, 5, 2, 0.4)], vec![Xyxy::new(4.0, 4.0, 20.0, 20.0); 2]);
+    asg_mix.ignore_cls = vec![1, a + 3, 2 * a + 3, nc * a + 4, (nc + 1) * a + 4];
+    let mut asg_empty_fg = BatchAssignment {
+        batch: b,
+        num_anchors: a,
+        num_classes: nc,
+        inputs_finite: true,
+        ..Default::default()
+    };
+    asg_empty_fg.ignore_cls = vec![0, a + 1, (nc + 2) * a + 7];
+
+    for (asg_name, asg) in [("mix", &asg_mix), ("empty_fg", &asg_empty_fg)] {
+        for (tag, cfg) in [
+            ("bce", LossConfig { reg_max: r, ..LossConfig::default() }),
+            ("mal", LossConfig { reg_max: r, mal_gamma: 2.0, ..LossConfig::default() }),
+            ("vfl", LossConfig { reg_max: r, cls_loss: ClsLossKind::Vfl, ..LossConfig::default() }),
+            ("qfl", LossConfig { reg_max: r, cls_loss: ClsLossKind::Qfl, ..LossConfig::default() }),
+        ] {
+            let (cf, cc) = (cx.detach().requires_grad_(), cx.detach().requires_grad_());
+            let lf = loss_impl(&bx, &cf, &anchors, asg, &cfg, true).unwrap();
+            let lc = loss_impl(&bx, &cc, &anchors, asg, &cfg, false).unwrap();
+            assert!(
+                (lf.items.cls - lc.items.cls).abs() < 1e-5,
+                "{asg_name}/{tag}: {} vs {}",
+                lf.items.cls,
+                lc.items.cls
+            );
+            let gf = grad_vec(&lf.total, &cf);
+            let gc = grad_vec(&lc.total, &cc);
+            for (k, (a_g, b_g)) in gf.iter().zip(&gc).enumerate() {
+                assert!(
+                    (a_g - b_g).abs() <= 1e-5 + 1e-4 * b_g.abs(),
+                    "{asg_name}/{tag}[{k}]: {a_g} vs {b_g}"
+                );
+            }
+            for &idx in &asg.ignore_cls {
+                assert_eq!(gf[idx], 0.0, "{asg_name}/{tag} fused grad[{idx}]");
+                assert_eq!(gc[idx], 0.0, "{asg_name}/{tag} comp grad[{idx}]");
+            }
+        }
+    }
+
+    let mut bad = asg_empty_fg;
+    bad.ignore_cls.push(b * nc * a);
+    assert!(
+        loss_impl(&bx, &cx, &anchors, &bad, &LossConfig { reg_max: r, ..LossConfig::default() }, true)
+            .is_err()
+    );
 }

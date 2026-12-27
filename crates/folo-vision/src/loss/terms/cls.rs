@@ -163,10 +163,12 @@ enum PosRule {
     Qfl(f32),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fused_cls_sum_cpu(
     x: &Tensor,
     idx: Vec<usize>,
     t: Vec<f32>,
+    ign: Vec<usize>,
     neg_scale: f32,
     neg_gamma: f32,
     rule: PosRule,
@@ -176,6 +178,16 @@ fn fused_cls_sum_cpu(
     let mut order: Vec<usize> = (0..idx.len()).filter(|&k| plain || t[k] > 0.0).collect();
     order.sort_unstable_by_key(|&k| idx[k]);
     let (pos, pos_t): (Vec<usize>, Vec<f32>) = order.iter().map(|&k| (idx[k], t[k])).unzip();
+    let excl: std::borrow::Cow<'_, [usize]> = if ign.is_empty() {
+        std::borrow::Cow::Borrowed(&pos)
+    } else {
+        let mut merged = Vec::with_capacity(pos.len() + ign.len());
+        merged.extend_from_slice(&pos);
+        merged.extend_from_slice(&ign);
+        merged.sort_unstable();
+        merged.dedup();
+        std::borrow::Cow::Owned(merged)
+    };
     let qfl_p: Vec<f32> = if matches!(rule, PosRule::Qfl(_)) && !pos.is_empty() {
         let fg_x: Vec<f32> = x.with_f32_slice(|v| pos.iter().map(|&i| v[i]).collect())?;
         let _g = no_grad();
@@ -185,9 +197,9 @@ fn fused_cls_sum_cpu(
     };
     let value = x.with_f32_slice(|v| {
         let dense = if plain {
-            sum_bg_rows_excluding(v, row, &pos, |s, r| *s += softplus_sum(r))
+            sum_bg_rows_excluding(v, row, &excl, |s, r| *s += softplus_sum(r))
         } else {
-            sum_bg_rows_excluding(v, row, &pos, |s, r| focal_neg_loss_add(s, r, neg_scale, neg_gamma))
+            sum_bg_rows_excluding(v, row, &excl, |s, r| focal_neg_loss_add(s, r, neg_scale, neg_gamma))
         };
         let fg: f64 = pos
             .iter()
@@ -227,6 +239,9 @@ fn fused_cls_sum_cpu(
                 }
             })?;
         }
+        for &i in &ign {
+            grad[i] = 0.0;
+        }
         Ok(vec![Some(Tensor::from_vec(grad, xs.shape())?)])
     })
 }
@@ -235,6 +250,7 @@ pub(super) fn cls_loss_sum(
     cls_raw: &Tensor,
     idx_cls: Vec<usize>,
     scores: &[f32],
+    ign_cls: Vec<usize>,
     cfg: &LossConfig,
     fused: bool,
 ) -> Result<Tensor> {
@@ -245,7 +261,7 @@ pub(super) fn cls_loss_sum(
             ClsLossKind::Vfl => (cfg.vfl_alpha, cfg.vfl_gamma, PosRule::Vfl, "vfl_with_logits_sum"),
             ClsLossKind::Qfl => (1.0, cfg.qfl_beta, PosRule::Qfl(cfg.qfl_beta), "qfl_with_logits_sum"),
         };
-        return fused_cls_sum_cpu(cls_raw, idx_cls, scores.to_vec(), sc, gm, rule, op);
+        return fused_cls_sum_cpu(cls_raw, idx_cls, scores.to_vec(), ign_cls, sc, gm, rule, op);
     }
     let ((b, nc, n_a), dev) = (cls_raw.dims3()?, cls_raw.device());
     let (neg_sc, neg_gm, filter_pos) = match cfg.cls_loss {
@@ -271,19 +287,30 @@ pub(super) fn cls_loss_sum(
         (idx_cls, scores.to_vec())
     };
     let n_pos = fg_idx.len();
-    if n_pos == 0 {
+    if n_pos == 0 && ign_cls.is_empty() {
         return sum_fixed_order(&neg_comp(cls_raw)?.sum(2, false)?);
+    }
+    let excl_idx = {
+        let mut all: Vec<i64> = fg_idx.iter().chain(&ign_cls).map(|&i| i as i64).collect();
+        all.sort_unstable();
+        all.dedup();
+        let n_excl = all.len();
+        Tensor::from_vec(all, [n_excl])?.to_device(dev)?
+    };
+    let bg_mask = {
+        let _g = no_grad();
+        let n_excl = excl_idx.numel();
+        Tensor::full_with([b * nc * n_a], 1.0, DType::F32, dev)?
+            .index_add(0, &excl_idx, &Tensor::full_with([n_excl], -1.0, DType::F32, dev)?)?
+            .reshape([b, nc, n_a])?
+    };
+    let dense = sum_fixed_order(&neg_comp(cls_raw)?.mul(&bg_mask)?.sum(2, false)?)?;
+    if n_pos == 0 {
+        return Ok(dense);
     }
     let idx = Tensor::from_vec(fg_idx.into_iter().map(|i| i as i64).collect(), [n_pos])?.to_device(dev)?;
     let t_pos = Tensor::from_slice(&fg_t, [n_pos])?.to_device(dev)?;
     let x_fg = cls_raw.flatten_all()?.index_select(0, &idx)?;
-    let bg_mask = {
-        let _g = no_grad();
-        Tensor::full_with([b * nc * n_a], 1.0, DType::F32, dev)?
-            .index_add(0, &idx, &Tensor::full_with([n_pos], -1.0, DType::F32, dev)?)?
-            .reshape([b, nc, n_a])?
-    };
-    let dense = sum_fixed_order(&neg_comp(cls_raw)?.mul(&bg_mask)?.sum(2, false)?)?;
     let bce_fg = x_fg.softplus()?.sub(&x_fg.mul(&t_pos)?)?;
     let pos_terms = match cfg.cls_loss {
         ClsLossKind::Bce => bce_fg,

@@ -297,7 +297,7 @@ fn gpu_stal_edge_cases_wide_fallback_stealing_zero_score_lift_and_degenerate_gts
 
     // 6. Direct folo_gpu::detect validation rejects negative / NaN / Inf stal_min_px.
     let at3 = folo_gpu::detect::AnchorTable { points: &anc3.points, strides: &anc3.strides };
-    let gts3 = [folo_gpu::detect::ImageGt { boxes: &[[2., 2., 6., 6.]], labels: &[0], weights: None }];
+    let gts3 = [folo_gpu::detect::ImageGt { boxes: &[[2., 2., 6., 6.]], labels: &[0], ..Default::default() }];
     let (bd3, cd3) = (on_dev(&bx3, dev), on_dev(&cx3, dev));
     for bad_stal in [-0.1f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut tal = gpu_loss_settings(&cfg10, folo_gpu::detect::ClsLossKind::Bce).tal;

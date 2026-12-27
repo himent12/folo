@@ -60,7 +60,7 @@ impl SmallFixture {
         AnchorTable { points: &self.pts, strides: &self.strides }
     }
     fn gts(&self) -> [ImageGt<'_>; 1] {
-        [ImageGt { boxes: &self.gt_boxes, labels: &self.gt_labels, weights: None }]
+        [ImageGt { boxes: &self.gt_boxes, labels: &self.gt_labels, ..Default::default() }]
     }
     fn leaves(&self) -> (Tensor, Tensor) {
         (self.bx.detach().requires_grad_(), self.cx.detach().requires_grad_())
@@ -127,7 +127,7 @@ fn detect_saeiou_sharp_dfl_jacobian_and_focal_specializations() {
         ([[2.5f32, 2.5]], [8.0f32], [[2.0f32, 2.0, 38.0, 38.0]], [0u32]);
     let (anchors, gts) = (
         AnchorTable { points: &pts, strides: &strides },
-        [ImageGt { boxes: &gt_boxes, labels: &gt_labels, weights: None }],
+        [ImageGt { boxes: &gt_boxes, labels: &gt_labels, ..Default::default() }],
     );
     let mut bx_data = vec![-100.0f32; 4 * reg_max];
     (0..4).for_each(|s| (bx_data[s * reg_max + 2], bx_data[s * reg_max + 3]) = (30.0, 0.0));
@@ -374,7 +374,7 @@ fn detect_stal_rescues_sub_stride_boxes_supports_aux_losses_and_validates() {
     // Tiny 4x4 box strictly between stride-8 centers (4, 12, 20, 28) with min_box_size=0.0.
     let tiny_gt = [[6.0f32, 6.0, 10.0, 10.0]];
     let tiny_lbl = [1u32];
-    let gts = [ImageGt { boxes: &tiny_gt, labels: &tiny_lbl, weights: None }];
+    let gts = [ImageGt { boxes: &tiny_gt, labels: &tiny_lbl, ..Default::default() }];
     let anchors = f.anchors();
 
     let mut cfg = default_settings(8);

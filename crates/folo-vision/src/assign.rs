@@ -660,6 +660,13 @@ pub(crate) fn resolve_flat_picks(
         .collect()
 }
 
+/// Whether a soft-scored pseudo-box (`score`) falls below `pseudo_ignore_below` (`thresh`) and should be
+/// treated as an uncertain ignore region rather than a positive target or background negative.
+#[inline]
+pub fn is_pseudo_ignore(score: f32, thresh: f32) -> bool {
+    thresh > 0.0 && score < thresh
+}
+
 /// Per-GT supervision weight `score.clamp(0.0, 1.0)^gamma` for soft-weighted pseudo-label training.
 ///
 /// Returns exact `1.0` when `gamma <= 0.0` or `score >= 1.0`, and exact `0.0` when `score <= 0.0` and

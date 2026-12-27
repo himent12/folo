@@ -66,7 +66,7 @@ impl DetFixture {
             .gt_boxes
             .iter()
             .zip(&self.gt_labels)
-            .map(|(boxes, labels)| ImageGt { boxes, labels, weights: None })
+            .map(|(boxes, labels)| ImageGt { boxes, labels, ..Default::default() })
             .collect();
         self.assign_with(dev, &gts)
     }
@@ -281,9 +281,7 @@ fn detect_aux_iou_quality_parity_fd_f16_no_f16_and_edges() {
         "iou gain=0",
     );
 
-    let b_empty = f.b;
-    let (st_e, asg_e) =
-        f.assign_with(dev, &vec![ImageGt { boxes: &[], labels: &[], weights: None }; b_empty]);
+    let (st_e, asg_e) = f.assign_with(dev, &vec![ImageGt::default(); f.b]);
     assert_eq!(asg_e.desc.slots(), 0);
     let il_e = iou_d.detach().requires_grad_();
     assert_zero_loss_and_grad(
@@ -294,7 +292,7 @@ fn detect_aux_iou_quality_parity_fd_f16_no_f16_and_edges() {
 
     let (far_b, far_l) = ([[1000.0f32, 1000.0, 1020.0, 1020.0]], [0u32]);
     let (st_far, asg_far) =
-        f.assign_with(dev, &vec![ImageGt { boxes: &far_b, labels: &far_l, weights: None }; b_empty]);
+        f.assign_with(dev, &vec![ImageGt { boxes: &far_b, labels: &far_l, ..Default::default() }; f.b]);
     assert!(asg_far.desc.slots() > 0 && f.positive_slots(&asg_far).is_empty());
     let il_f = nan_iou_g.detach().requires_grad_();
     assert_zero_loss_and_grad(
@@ -446,7 +444,7 @@ fn detect_aux_golsd_parity_fd_f16_extremes_and_edges() {
     for (t, w) in [(0.0f32, 0.5f32), (2e6, 0.5), (2.0, -0.1)] {
         assert!(go_lsd_loss(&el0, &final_d, &asg, &stats, t, w).is_err());
     }
-    let (st_e, asg_e) = f.assign_with(dev, &vec![ImageGt { boxes: &[], labels: &[], weights: None }; f.b]);
+    let (st_e, asg_e) = f.assign_with(dev, &vec![ImageGt::default(); f.b]);
     let el_e = early_d.detach().requires_grad_();
     assert_zero_loss_and_grad(
         &go_lsd_loss(&el_e, &final_d, &asg_e, &st_e, 2.0, 0.5).unwrap(),

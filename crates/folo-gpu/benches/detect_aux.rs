@@ -242,7 +242,11 @@ fn main() {
         let gts: Vec<_> = gt_boxes
             .iter()
             .zip(&gt_labels)
-            .map(|(boxes, labels): (&Vec<[f32; 4]>, &Vec<u32>)| ImageGt { boxes, labels, weights: None })
+            .map(|(boxes, labels): (&Vec<[f32; 4]>, &Vec<u32>)| ImageGt {
+                boxes,
+                labels,
+                ..Default::default()
+            })
             .collect();
         let (dev_loss, asg) = detection_loss_with_assignment(
             &box_f32,
