@@ -252,6 +252,12 @@ async fn suggestions_cloud_summary_legacy_subs_and_train_validation() {
     let ds = store.list_datasets().unwrap().remove(0).id;
     let server = crate::server::FoloMcp::new(store, None, opts(home.path(), false));
 
+    for field in ["conf", "iou"] {
+        let args = json!({"model_id":"m", "dataset_id":"d", (field):2, "imgsz":31, "nms_kind":"bad"});
+        let err = call_err(&server, "val", args).await;
+        assert_eq!(err.body.message, format!("{field} must be in 0..=1, got 2"));
+    }
+
     // Not-found suggestions & issue-kind typo hints.
     for (tool, args, code, hints) in [
         (

@@ -214,16 +214,28 @@ pub(crate) fn push_opt(path: &mut String, key: &str, val: Option<impl Display>) 
     }
 }
 
-fn push_spec_fields(spec: &InferenceSpec, out: &mut Vec<(&'static str, Value)>) -> Result<(), Error> {
+// Uploads write the thresholds directly from f32 before the optional postprocessing fields.
+fn push_spec_fields(
+    spec: &InferenceSpec,
+    include_thresholds: bool,
+    mut put: impl FnMut(&'static str, Value),
+) -> Result<(), Error> {
     macro_rules! opt {
-        ($($k:ident),* $(,)?) => { $(if let Some(v) = spec.$k { out.push((stringify!($k), json!(v))); })* };
-        (str $($k:ident),* $(,)?) => { $(if let Some(v) = spec.$k { out.push((stringify!($k), json!(v.as_str()))); })* };
+        ($($k:ident),* $(,)?) => { $(if let Some(v) = spec.$k { put(stringify!($k), json!(v)); })* };
+        (str $k:ident) => { if let Some(v) = spec.$k { put(stringify!($k), json!(v.as_str())); } };
     }
-    opt!(str preset, fusion, score);
-    opt!(conf, iou, max_det, rect, fusion_iou, iou_alpha, refine_edges);
+    opt!(str preset);
+    if include_thresholds {
+        opt!(conf, iou, max_det);
+    }
+    opt!(rect);
+    opt!(str fusion);
+    opt!(fusion_iou);
+    opt!(str score);
     if let Some(nk) = spec.nms_kind {
-        out.push(("nms_kind", to_json(&nk)?));
+        put("nms_kind", to_json(&nk)?);
     }
+    opt!(iou_alpha, refine_edges);
     Ok(())
 }
 
@@ -725,14 +737,23 @@ impl Store for HttpStore {
         if input.conf_inclusive {
             extras.push(("conf_inclusive", json!(true)));
         }
-        push_spec_fields(&spec, &mut extras)?;
+        push_spec_fields(&spec, false, |key, value| extras.push((key, value)))?;
         match input.source {
             PredictSource::Dataset { dataset_id, image_id } => {
-                let mut body = json!({
-                    "model_id": input.model_id,
-                    "dataset_id": dataset_id,
-                    "image_id": image_id,
-                });
+                let mut m = serde_json::Map::new();
+                m.insert("model_id".into(), json!(input.model_id));
+                m.insert("dataset_id".into(), json!(dataset_id));
+                m.insert("image_id".into(), json!(image_id));
+                if let Some(c) = spec.conf {
+                    m.insert("conf".into(), json!(c));
+                }
+                if let Some(i) = spec.iou {
+                    m.insert("iou".into(), json!(i));
+                }
+                if let Some(md) = spec.max_det {
+                    m.insert("max_det".into(), json!(md));
+                }
+                let mut body = Value::Object(m);
                 for (k, v) in extras {
                     body[k] = v;
                 }
@@ -740,6 +761,15 @@ impl Store for HttpStore {
             }
             PredictSource::Upload(bytes) => {
                 let mut fields = vec![("model_id", input.model_id)];
+                if let Some(c) = spec.conf {
+                    fields.push(("conf", c.to_string()));
+                }
+                if let Some(i) = spec.iou {
+                    fields.push(("iou", i.to_string()));
+                }
+                if let Some(md) = spec.max_det {
+                    fields.push(("max_det", md.to_string()));
+                }
                 for (k, v) in extras {
                     let encoded = match v {
                         Value::String(s) => s,
@@ -793,11 +823,7 @@ impl Store for HttpStore {
         if let Some(imgsz) = req.imgsz {
             body["imgsz"] = json!(imgsz);
         }
-        let mut extras = Vec::new();
-        push_spec_fields(&spec, &mut extras)?;
-        for (k, v) in extras {
-            body[k] = v;
-        }
+        push_spec_fields(&spec, true, |key, value| body[key] = value)?;
         if let Some(cfg) = diag {
             check_val_diag_config(&cfg)?;
             self.need(F_VAL_DIAG)?;

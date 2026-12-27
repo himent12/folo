@@ -381,6 +381,38 @@ fn route_forwarding_query_encoding_and_segment_guards() {
 }
 
 #[test]
+fn upload_keeps_float_spelling_and_field_order() {
+    let (tx, rx) = mpsc::channel();
+    let api = MockApi::raw(move |_, body, _| {
+        tx.send(body.to_string()).unwrap();
+        Reply::json("400 Bad Request", r#"{"error":{"code":"invalid_body","message":"probe"}}"#)
+    });
+    let proxy = HttpStore::new(&api.server.url, None)
+        .assume_features(vec![folo_api::FEATURE_INFERENCE_PRESETS.into()]);
+    let input = PredictInput { source: PredictSource::Upload(b"rgb".to_vec()), ..pred_input() };
+    let spec = InferenceSpec {
+        conf: Some(0.1),
+        iou: Some(0.7),
+        max_det: Some(10),
+        rect: Some(true),
+        ..Default::default()
+    };
+    let err = proxy.predict_with_spec(input, spec).unwrap_err();
+    assert_eq!(err.body.code, "invalid_body");
+    let body = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut rest = body.as_str();
+    for (name, value) in
+        [("model_id", "m1"), ("conf", "0.1"), ("iou", "0.7"), ("max_det", "10"), ("rect", "true")]
+    {
+        let field = format!("name=\"{name}\"\r\n\r\n{value}\r\n");
+        rest = rest
+            .split_once(&field)
+            .unwrap_or_else(|| panic!("missing or misordered field {name} in {body}"))
+            .1;
+    }
+}
+
+#[test]
 fn legacy_predict_and_val_forward_without_capability_probe() {
     let pred_resp = json!({
         "model_id": "m1",

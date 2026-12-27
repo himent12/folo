@@ -34,41 +34,30 @@ fn to_invalid_args(e: Error) -> Error {
     invalid_arguments(e.body.message)
 }
 
-struct SpecInputs<'a> {
-    preset: Option<InferencePreset>,
-    conf: Option<f32>,
-    iou: Option<f32>,
-    max_det: Option<u32>,
-    rect: Option<bool>,
-    fusion: Option<BoxFusionArg>,
-    fusion_iou: Option<f32>,
-    score: Option<ScoreRuleArg>,
-    nms_kind: Option<&'a str>,
-    iou_alpha: Option<f32>,
-    refine_edges: Option<bool>,
+fn check_inference_args(conf: Option<f32>, iou: Option<f32>, imgsz: Option<u32>) -> Result<(), Error> {
+    if let Some(c) = conf {
+        check_unit("conf", c)?;
+    }
+    if let Some(i) = iou {
+        check_unit("iou", i)?;
+    }
+    if let Some(s) = imgsz {
+        ensure_with(s.is_multiple_of(32) && (32..=4096).contains(&s), || {
+            format!("imgsz must be a multiple of 32 in 32..=4096, got {s}")
+        })?;
+    }
+    Ok(())
 }
 
 macro_rules! build_spec {
-    ($a:expr, $max_det:expr) => {
-        build_inference_spec(crate::map_fields!($a => SpecInputs {
-            preset, conf, iou, rect, fusion, fusion_iou, score, iou_alpha, refine_edges;
-            max_det: $max_det, nms_kind: $a.nms_kind.as_deref(),
-        }))
-    };
-}
-
-fn build_inference_spec(s: SpecInputs<'_>) -> Result<InferenceSpec, Error> {
-    if let Some(c) = s.conf {
-        check_unit("conf", c)?;
-    }
-    if let Some(i) = s.iou {
-        check_unit("iou", i)?;
-    }
-    let nms_kind = s.nms_kind.map(|k| parse_nms_kind_str(k).map_err(to_invalid_args)).transpose()?;
-    Ok(crate::map_fields!(s => InferenceSpec {
-        preset, conf, iou, max_det, rect, fusion_iou, iou_alpha, refine_edges;
-        fusion: s.fusion.map(Into::into), score: s.score.map(Into::into), nms_kind,
-    }))
+    ($a:ident, $max_det:expr, $imgsz:expr) => {{
+        check_inference_args($a.conf, $a.iou, $imgsz)?;
+        let nms_kind = $a.nms_kind.as_deref().map(|k| parse_nms_kind_str(k).map_err(to_invalid_args)).transpose()?;
+        crate::map_fields!($a => InferenceSpec {
+            preset, conf, iou, rect, fusion_iou, iou_alpha, refine_edges;
+            max_det: $max_det, fusion: $a.fusion.map(Into::into), score: $a.score.map(Into::into), nms_kind,
+        })
+    }};
 }
 
 /// Largest image accepted by `predict` (as for `POST /api/predict`).
@@ -130,12 +119,7 @@ impl Inner {
     }
 
     pub(super) async fn val(&self, a: ValArgs, progress: &mut Progress) -> Result<Output, Error> {
-        if let Some(s) = a.imgsz {
-            ensure_with(s.is_multiple_of(32) && (32..=4096).contains(&s), || {
-                format!("imgsz must be a multiple of 32 in 32..=4096, got {s}")
-            })?;
-        }
-        let spec = build_spec!(a, None)?;
+        let spec = build_spec!(a, None, a.imgsz);
         check_val_inference_spec(&spec).map_err(to_invalid_args)?;
         let diag_enabled = a.diagnostics || a.worst.is_some();
         ensure(
@@ -263,7 +247,7 @@ impl Inner {
         &self,
         p: PredictCommon,
     ) -> Result<(PredictOptions, InferenceSpec, Option<BTreeMap<u32, f32>>, bool), Error> {
-        let mut spec = build_spec!(p, p.max_det_ov)?;
+        let mut spec = build_spec!(p, p.max_det_ov, None);
         let options = build_predict_options(&p)?;
         let (eff_conf_ov, per_class_conf, conf_inclusive) =
             self.resolve_predict_thresholds(p.conf, p.thresholds_path, p.per_class_conf).await?;

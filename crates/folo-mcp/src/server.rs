@@ -260,6 +260,22 @@ impl FoloMcp {
     /// Stops active runs and closes interactive world sessions started by this session, and aborts any legacy subscriptions.
     pub async fn stop_session_runs(&self) {
         let ids = std::mem::take(&mut *self.inner.created_runs.lock().unwrap());
+        if !ids.is_empty() {
+            let _ = self
+                .inner
+                .blocking(move |s| {
+                    for id in ids {
+                        if s.get_run(&id).is_ok_and(|r| r.status.is_active()) {
+                            match s.stop_run(&id) {
+                                Ok(_) => tracing::info!(run = %id, "stopped run on disconnect"),
+                                Err(e) => tracing::warn!(run = %id, "could not stop run: {e}"),
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+        }
         let world_runs =
             std::mem::take(&mut *self.inner.created_world_runs.lock().unwrap_or_else(|e| e.into_inner()));
         let world_sessions = {
@@ -267,25 +283,23 @@ impl FoloMcp {
             tracker.shutting_down = true;
             std::mem::take(&mut tracker.sessions)
         };
-        if !ids.is_empty() || !world_runs.is_empty() || !world_sessions.is_empty() {
+        if !world_runs.is_empty() || !world_sessions.is_empty() {
             let _ = self
                 .inner
                 .blocking(move |s| {
-                    stop_active(
-                        &ids,
-                        "run",
-                        |id| Ok(s.get_run(id)?.status.is_active()),
-                        |id| s.stop_run(id).map(|_| ()),
-                    );
-                    if (!world_runs.is_empty() || !world_sessions.is_empty())
-                        && let Ok(w) = s.worlds()
-                    {
-                        stop_active(
-                            &world_runs,
-                            "world run",
-                            |id| Ok(w.get_run(id)?.status.is_active()),
-                            |id| w.stop_run(id).map(|_| ()),
-                        );
+                    if let Ok(w) = s.worlds() {
+                        for id in world_runs {
+                            if w.get_run(&id).is_ok_and(|r| r.status.is_active()) {
+                                match w.stop_run(&id) {
+                                    Ok(_) => {
+                                        tracing::info!(world_run = %id, "stopped world run on disconnect")
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(world_run = %id, "could not stop world run: {e}")
+                                    }
+                                }
+                            }
+                        }
                         for id in world_sessions {
                             match w.delete_session(&id) {
                                 Ok(()) => {
@@ -365,22 +379,6 @@ impl FoloMcp {
     ) -> Result<ResourceContents, McpError> {
         let v = self.read_confined_ds(&uri, id, f).await?;
         Ok(json_resource(uri, serde_json::to_value(v).unwrap_or_default()))
-    }
-}
-
-fn stop_active(
-    ids: &[String],
-    kind: &str,
-    is_active: impl Fn(&str) -> Result<bool, Error>,
-    stop: impl Fn(&str) -> Result<(), Error>,
-) {
-    for id in ids {
-        if is_active(id).unwrap_or(false) {
-            match stop(id) {
-                Ok(()) => tracing::info!(id = %id, kind, "stopped {kind} on disconnect"),
-                Err(e) => tracing::warn!(id = %id, kind, "could not stop {kind}: {e}"),
-            }
-        }
     }
 }
 
