@@ -40,7 +40,7 @@ use crate::rl::OmniActorCritic;
 
 use self::sampling::{OmniWarmStart, plan_cem, plan_mppi};
 use self::scoring::{validate_actor_critic, validate_value_head};
-use self::tree::{branch_factor, checked_pow_usize, plan_beam, plan_exhaustive};
+use self::tree::{plan_beam, plan_exhaustive};
 
 pub use self::objectives::ObjectAwareBranchScorer;
 
@@ -263,20 +263,7 @@ macro_rules! plan_pair {
 impl<M: OmniModel> OmniPlanner<M> {
     /// Compute the recommended [`BatchedOmniRolloutEngine`] batch size for `(config, action_space)`.
     pub fn recommended_batch_size(config: &PlannerConfig, action_space: &ActionSpace) -> Result<usize> {
-        config.validate(action_space)?;
-        let batch = match config.kind {
-            PlannerKind::Exhaustive => {
-                let a = action_space.size();
-                let total = checked_pow_usize(a, config.horizon).unwrap_or(config.max_branches);
-                total.clamp(1, 64)
-            }
-            PlannerKind::BeamSearch => {
-                let k = branch_factor(action_space, config);
-                config.beam_width.saturating_mul(k).clamp(1, 256)
-            }
-            PlannerKind::Cem | PlannerKind::Mppi => config.num_samples.max(1),
-        };
-        Ok(batch)
+        config.recommended_batch_size(action_space).map_err(Into::into)
     }
 
     /// Construct an [`OmniPlanner`] owning a freshly sized [`BatchedOmniRolloutEngine`].

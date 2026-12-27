@@ -435,10 +435,7 @@ impl WorldPlanOptions {
             temperature: self.temperature.unwrap_or(defaults.temperature),
         };
         cfg.validate(action_space).map_err(|e| e.to_string())?;
-        let beam_k = match action_space {
-            ActionSpace::Discrete { names } => names.len(),
-            ActionSpace::Continuous { .. } => cfg.continuous_branch_factor,
-        };
+        let beam_k = folo_world::planner::branch_factor(action_space, &cfg);
         if kind == PlannerKind::BeamSearch {
             let expanded = cfg.beam_width.saturating_mul(beam_k);
             if expanded > MAX_WORLD_PLAN_BRANCHES {

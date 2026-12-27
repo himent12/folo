@@ -7,81 +7,31 @@ use folo_core::rng::Rng;
 use folo_core::{no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
-use folo_world::{BatchedNoiseMode, PlannerConfig, SampleConfig};
+use folo_world::planner::{best_branch, branch_factor, exhaustive_sequences, expand_beam_actions};
+use folo_world::{BatchedNoiseMode, SampleConfig};
 
 use crate::engine::{BatchedOmniState, OmniModel, OmniRolloutState};
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{OmniError, Result};
 use crate::rl::OmniPolicyDist;
 
 use super::mixed::{extract_batched_slots_rl_features, extract_states_rl_features};
-use super::sampling::{OmniWarmStart, cmp_desc_f64, finalize_plan_report, midpoint_vec};
+use super::sampling::{OmniWarmStart, cmp_desc_f64, finalize_plan_report};
 use super::scoring::{
     BatchEvalOutput, OmniTrajectoryAccumulator, aggregate_replica_outputs, evaluate_omni_trajectories,
     evaluate_omni_trajectories_single_replica, replica_seed, should_emit_future,
 };
 use super::{OmniPlanReport, PlanCtx};
 
-pub(crate) fn checked_pow_usize(base: usize, exp: usize) -> Option<usize> {
-    (0..exp).try_fold(1usize, |acc, _| acc.checked_mul(base))
-}
-
-pub(crate) fn branch_factor(action_space: &ActionSpace, config: &PlannerConfig) -> usize {
-    match action_space {
-        ActionSpace::Discrete { names } => names.len(),
-        ActionSpace::Continuous { .. } => config.continuous_branch_factor,
-    }
-}
-
-fn sample_continuous_perturbation(
-    center: &[f32],
-    std: f32,
-    low: &[f32],
-    high: &[f32],
-    rng: &mut Rng,
-) -> Action {
-    Action::Continuous(
-        (0..center.len())
-            .map(|d| {
-                ((f64::from(center[d]) + f64::from(std) * f64::from(rng.normal())) as f32)
-                    .clamp(low[d], high[d])
-            })
-            .collect(),
-    )
-}
-
 /// Exact exhaustive discrete tree search over all `A^H` action sequences.
 pub(super) fn plan_exhaustive<M: OmniModel>(ctx: &mut PlanCtx<'_, M>) -> Result<OmniPlanReport> {
     let ActionSpace::Discrete { names } = ctx.action_space else {
         return Err(OmniError::Invalid("Exhaustive planner requires ActionSpace::Discrete".into()));
     };
-    let (num_actions, horizon) = (names.len(), ctx.config.planner.horizon);
-    let total_branches = checked_pow_usize(num_actions, horizon).ok_or_else(|| {
-        OmniError::Invalid(format!("Exhaustive planner: {num_actions}^{horizon} overflows usize"))
-    })?;
-    ensure_omni!(
-        total_branches <= ctx.config.planner.max_branches,
-        "Exhaustive planner: {num_actions}^{horizon} = {total_branches} exceeds max_branches ({})",
-        ctx.config.planner.max_branches
-    );
-
-    let sequences: Vec<Vec<Action>> = (0..total_branches)
-        .map(|mut rem| {
-            let mut seq = vec![Action::Discrete(0); horizon];
-            for step in (0..horizon).rev() {
-                seq[step] = Action::Discrete((rem % num_actions) as u32);
-                rem /= num_actions;
-            }
-            seq
-        })
-        .collect();
-
+    let config = &ctx.config.planner;
+    let sequences =
+        exhaustive_sequences(names.len(), config.horizon, config.max_branches).map_err(OmniError::Invalid)?;
     let eval = evaluate_omni_trajectories(ctx, &sequences, 0)?;
-    let mut best_idx = 0usize;
-    for (idx, &ret) in eval.returns.iter().enumerate().skip(1) {
-        if ret > eval.returns[best_idx] {
-            best_idx = idx;
-        }
-    }
+    let best_idx = best_branch(&eval.returns);
     finalize_plan_report(
         "Exhaustive",
         sequences[best_idx].clone(),
@@ -89,7 +39,7 @@ pub(super) fn plan_exhaustive<M: OmniModel>(ctx: &mut PlanCtx<'_, M>) -> Result<
         eval.survivals[best_idx],
         eval.critic_stds.as_ref().map(|v| v[best_idx]),
         eval.flow_return_stds.as_ref().map(|v| v[best_idx]),
-        total_branches,
+        sequences.len(),
         eval.imagined_steps,
         ctx.config,
     )
@@ -261,13 +211,14 @@ impl<M: OmniModel> BeamCtx<'_, '_, M> {
         policy_hint: Option<&Action>,
     ) -> Vec<Action> {
         let nominal_hint = is_first_parent.then(|| self.warm_start.and_then(|ws| ws.get(h))).flatten();
-        expand_actions(
+        let std = f64::from(self.plan.config.planner.init_std);
+        expand_beam_actions(
             self.plan.action_space,
             self.k,
-            self.plan.config.planner.init_std,
             nominal_hint.or(policy_hint),
             beam.actions.last(),
             self.rng,
+            |center, noise| (f64::from(center) + std * f64::from(noise)) as f32,
         )
     }
 
@@ -631,37 +582,4 @@ fn evaluate_parent_child_log_probs(
     let _ng = no_grad();
     let lp = parent_dist.repeat_interleave(k)?.log_prob_actions(actions, action_space)?;
     Ok(crate::engine::to_cpu_f32_vec(&lp)?.into_iter().map(f64::from).collect())
-}
-
-fn expand_actions(
-    action_space: &ActionSpace,
-    k: usize,
-    init_std: f32,
-    nominal_hint: Option<&Action>,
-    parent_last: Option<&Action>,
-    rng: &mut Rng,
-) -> Vec<Action> {
-    match action_space {
-        ActionSpace::Discrete { names } => (0..names.len()).map(|a| Action::Discrete(a as u32)).collect(),
-        ActionSpace::Continuous { dim, low, high, .. } => {
-            let midpoint = midpoint_vec(*dim, low, high);
-            let center: Vec<f32> = match nominal_hint.or(parent_last) {
-                Some(Action::Continuous(vals)) if vals.len() == *dim => {
-                    vals.iter().enumerate().map(|(d, &v)| v.clamp(low[d], high[d])).collect()
-                }
-                _ => midpoint.clone(),
-            };
-            let mut out = Vec::with_capacity(k);
-            out.push(Action::Continuous(center.clone()));
-            for idx in 1..k {
-                let anchor = if nominal_hint.is_none() && parent_last.is_some() && idx % 2 == 0 {
-                    &midpoint
-                } else {
-                    &center
-                };
-                out.push(sample_continuous_perturbation(anchor, init_std, low, high, rng));
-            }
-            out
-        }
-    }
 }

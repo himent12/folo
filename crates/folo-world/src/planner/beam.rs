@@ -16,7 +16,7 @@ use crate::rollout::RolloutState;
 
 use super::cem::finalize_plan_result;
 use super::scoring::{BranchScorer, TrajectoryAccumulator, pad_actions_to_batch, rollout_repeat_steps};
-use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32, sample_continuous_perturbation};
+use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32};
 
 /// Persisted warm-start nominal action sequence for continuous beam search.
 #[derive(Debug, Clone)]
@@ -53,7 +53,7 @@ struct ChunkedBeam {
 }
 
 /// Number of child actions expanded per surviving beam at each horizon step.
-pub(crate) fn branch_factor(action_space: &ActionSpace, config: &PlannerConfig) -> usize {
+pub fn branch_factor(action_space: &ActionSpace, config: &PlannerConfig) -> usize {
     match action_space {
         ActionSpace::Discrete { names } => names.len(),
         ActionSpace::Continuous { .. } => config.continuous_branch_factor,
@@ -129,7 +129,9 @@ fn expand_for_beam(
     rng: &mut Rng,
 ) -> Vec<Action> {
     let nominal_hint = (p_idx == 0).then(|| warm_start.and_then(|ws| ws.nominal.get(h))).flatten();
-    expand_actions(action_space, k, init_std, nominal_hint, actions.last(), rng)
+    expand_beam_actions(action_space, k, nominal_hint, actions.last(), rng, |center, noise| {
+        center + init_std * noise
+    })
 }
 
 #[inline]
@@ -339,13 +341,15 @@ fn finalize_beam_result(
     Ok((result, BeamWarmStart { nominal: best_seq }))
 }
 
-fn expand_actions(
+/// Expand a validated beam parent in deterministic order. The caller supplies the
+/// perturbation so World keeps its f32 arithmetic and Omni uses f64 intermediates.
+pub fn expand_beam_actions(
     action_space: &ActionSpace,
     k: usize,
-    init_std: f32,
     nominal_hint: Option<&Action>,
     parent_last: Option<&Action>,
     rng: &mut Rng,
+    perturb: impl Fn(f32, f32) -> f32,
 ) -> Vec<Action> {
     match action_space {
         ActionSpace::Discrete { names } => (0..names.len()).map(|a| Action::Discrete(a as u32)).collect(),
@@ -368,7 +372,9 @@ fn expand_actions(
                 } else {
                     &center
                 };
-                out.push(sample_continuous_perturbation(anchor, init_std, low, high, rng));
+                let values =
+                    (0..*dim).map(|d| perturb(anchor[d], rng.normal()).clamp(low[d], high[d])).collect();
+                out.push(Action::Continuous(values));
             }
             out
         }

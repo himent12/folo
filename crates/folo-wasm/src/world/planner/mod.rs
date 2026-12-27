@@ -9,8 +9,6 @@ mod async_gpu;
 mod beam_async;
 mod sampling_async;
 
-use folo_world::{FlowWorldModel, WorldPlanner};
-
 #[cfg(test)]
 pub(super) use self::async_gpu::{AsyncTrajectoryAccumulator, decode_done_alive_probs_f64};
 use self::async_gpu::{GpuAsyncPlanner, GpuWarmSnapshot};
@@ -18,7 +16,7 @@ use super::WorldRuntime;
 use super::engine::CpuWorldPlanner;
 use super::options::{WorldPlanAndStepOutput, WorldPlanOptions, WorldPlanResult, WorldStepOptions};
 use crate::detector::{Instant, err, ms};
-use crate::runtime::{SharedModel, TxnGuard, finish_planner_txn, take_or_build_planner};
+use crate::runtime::{TxnGuard, finish_planner_txn, take_or_build_planner};
 
 pub(super) enum CachedPlanner {
     Cpu(CpuWorldPlanner),
@@ -109,11 +107,7 @@ impl WorldRuntime {
     ) -> Result<(folo_world::PlannerConfig, folo_world::SampleConfig, usize), String> {
         let (plan_cfg, sample_cfg) =
             opts.resolve(&self.meta.action_space, base_sample, self.meta.default_seed)?;
-        let want_batch = WorldPlanner::<SharedModel<FlowWorldModel>>::recommended_batch_size(
-            &plan_cfg,
-            &self.meta.action_space,
-        )
-        .map_err(err)?;
+        let want_batch = plan_cfg.recommended_batch_size(&self.meta.action_space).map_err(err)?;
         Ok((plan_cfg, sample_cfg, want_batch))
     }
 
