@@ -291,9 +291,7 @@ impl OmniDynamicsCore {
         caller: &str,
     ) -> Result<(usize, usize, usize)> {
         let c_z = self.latent_channels;
-        let (b, cx, h, w) = x_t.dims4().map_err(|_| {
-            OmniError::Invalid(format!("{caller}: x_t must be [B, {c_z}, H, W], got {:?}", x_t.dims()))
-        })?;
+        let (b, cx, h, w) = expect_dims!(x_t, dims4, "{caller}: x_t must be [B, {c_z}, H, W]")?;
         ensure_omni!(cx == c_z, "{caller}: x_t must have {c_z} channels, got {cx}");
         ensure_omni!(
             h >= 8 && w >= 8 && h.is_multiple_of(8) && w.is_multiple_of(8),

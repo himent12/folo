@@ -128,9 +128,7 @@ impl VaeLoss {
         logvar: &Tensor,
     ) -> Result<Self> {
         cfg.validate()?;
-        let (_, _, h, w) = recon.dims4().map_err(|_| {
-            WorldError::Invalid(format!("VaeLoss: recon must be [B, 3, H, W], got {:?}", recon.dims()))
-        })?;
+        let (_, _, h, w) = expect_dims!(recon, dims4, "VaeLoss: recon must be [B, 3, H, W]")?;
         invalid_if!(
             recon.dims() != target.dims(),
             "VaeLoss: recon {:?} and target {:?} shapes differ",

@@ -44,6 +44,16 @@ fn invalid_message(message: std::fmt::Arguments<'_>) -> WorldError {
     WorldError::Invalid(std::fmt::format(message))
 }
 
+// Attach the actual dimensions only on failure, borrowing the input once.
+macro_rules! expect_dims {
+    ($input:expr, $method:ident, $($expected:tt)+) => {{
+        let tensor = &$input;
+        tensor.$method().map_err(|_| {
+            $crate::WorldError::Invalid(format!("{}, got {:?}", format_args!($($expected)+), tensor.dims()))
+        })
+    }};
+}
+
 // Preserve the failure predicate and evaluate diagnostic arguments only on the error path.
 macro_rules! invalid_if {
     ($condition:expr, $($message:tt)+) => {

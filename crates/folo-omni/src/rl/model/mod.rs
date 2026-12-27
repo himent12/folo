@@ -286,13 +286,12 @@ impl OmniActorCritic {
     /// Decode a single Q-critic's `[B, num_actions, num_bins]` logits into scalar Q-values
     /// `[B, num_actions]` in strict `F32` using cached device-resident bin centers.
     pub fn decode_q_critic_logits(&self, q_logits: &Tensor) -> Result<Tensor> {
-        let (b, a, k) = q_logits.dims3().map_err(|_| {
-            OmniError::Invalid(format!(
-                "OmniActorCritic::decode_q_critic_logits: expected [B, A, {}], got {:?}",
-                self.config.twohot.num_bins,
-                q_logits.dims()
-            ))
-        })?;
+        let (b, a, k) = expect_dims!(
+            q_logits,
+            dims3,
+            "OmniActorCritic::decode_q_critic_logits: expected [B, A, {}]",
+            self.config.twohot.num_bins
+        )?;
         let flat = q_logits.reshape([b * a, k])?;
         let decoded = self.decode_critic_logits(&flat)?;
         Ok(decoded.reshape([b, a])?)
@@ -301,12 +300,8 @@ impl OmniActorCritic {
     /// Gather the `[B, num_bins]` symlog two-hot Q-logits for taken discrete actions (`[B]` or
     /// `[B, 1]` `U32`/`I64`) from a `[B, num_actions, num_bins]` Q-logit tensor with zero readbacks.
     pub fn gather_action_q_logits(&self, q_logits: &Tensor, action_indices: &Tensor) -> Result<Tensor> {
-        let (b, a, k) = q_logits.dims3().map_err(|_| {
-            OmniError::Invalid(format!(
-                "OmniActorCritic::gather_action_q_logits: expected [B, A, K], got {:?}",
-                q_logits.dims()
-            ))
-        })?;
+        let (b, a, k) =
+            expect_dims!(q_logits, dims3, "OmniActorCritic::gather_action_q_logits: expected [B, A, K]")?;
         ensure_omni!(
             b > 0 && a > 0 && k == self.config.twohot.num_bins,
             "OmniActorCritic::gather_action_q_logits: invalid shape [{b}, {a}, {k}]"
@@ -661,9 +656,7 @@ pub(super) fn validate_feature_input(
     device: Device,
     op: &str,
 ) -> Result<()> {
-    let (b, d) = features.dims2().map_err(|_| {
-        OmniError::Invalid(format!("{op}: expected features [B, {expected_dim}], got {:?}", features.dims()))
-    })?;
+    let (b, d) = expect_dims!(features, dims2, "{op}: expected features [B, {expected_dim}]")?;
     ensure_omni!(b > 0, "{op}: batch size must be >= 1");
     ensure_omni!(d == expected_dim, "{op}: feature dim ({d}) != configured feature_dim ({expected_dim})");
     ensure_omni!(
@@ -704,13 +697,7 @@ fn upload_bin_row(twohot: SymlogTwoHot, vals: Vec<f32>, device: Device) -> Resul
 
 fn validate_twohot_logits(twohot: SymlogTwoHot, logits: &Tensor, caller: &str) -> Result<(usize, usize)> {
     twohot.validate()?;
-    let (b, k) = logits.dims2().map_err(|_| {
-        OmniError::Invalid(format!(
-            "{caller}: expected logits [B, {}], got {:?}",
-            twohot.num_bins,
-            logits.dims()
-        ))
-    })?;
+    let (b, k) = expect_dims!(logits, dims2, "{caller}: expected logits [B, {}]", twohot.num_bins)?;
     ensure_omni!(
         b > 0 && k == twohot.num_bins,
         "{caller}: invalid logits shape [{b}, {k}] (expected [B>=1, {}])",

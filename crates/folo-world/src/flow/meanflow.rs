@@ -16,7 +16,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, no_grad, with_autocast};
 
 use super::{ConsistencyInputs, ConsistencySlice, lerp_x_t};
-use crate::error::{Result, WorldError};
+use crate::error::Result;
 use crate::model::{WorldModel, match_dtype};
 
 /// Maximum interval endpoint `t <= 0.95`, keeping both `r` and `m` strictly away from
@@ -41,9 +41,7 @@ pub fn split_meanflow_target(
     m: &Tensor,
     t: &Tensor,
 ) -> Result<Tensor> {
-    let (b, _, _, _) = u_rm.dims4().map_err(|_| {
-        WorldError::Invalid(format!("split_meanflow_target: u_rm must be 4-D, got {:?}", u_rm.dims()))
-    })?;
+    let (b, _, _, _) = expect_dims!(u_rm, dims4, "split_meanflow_target: u_rm must be 4-D")?;
     invalid_if!(
         u_mt.dims() != u_rm.dims(),
         "split_meanflow_target: u_mt shape {:?} != u_rm shape {:?}",

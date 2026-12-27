@@ -391,12 +391,11 @@ pub(super) fn parse_vision_targets(
     targets: &[[f32; 6]],
     target_weights: Option<&[f32]>,
 ) -> Result<Vec<ImageTargets>> {
-    let (b, _, h, w) = images_neg1_to_1.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "OmniObjective::compute_vision_only_step: expected 4-D [B, C, H, W], got {:?}",
-            images_neg1_to_1.dims()
-        ))
-    })?;
+    let (b, _, h, w) = expect_dims!(
+        images_neg1_to_1,
+        dims4,
+        "OmniObjective::compute_vision_only_step: expected 4-D [B, C, H, W]"
+    )?;
     let ds = model.config().perception_downsample();
     Ok(targets_from_normalized_with_weights(targets, target_weights, b, (h * ds) as u32, (w * ds) as u32)?)
 }

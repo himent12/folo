@@ -310,12 +310,8 @@ impl<W: WorldModel> RolloutEngine<W> {
         seed: Option<u64>,
     ) -> Result<()> {
         let expected_c = self.model.codec().latent_channels() * self.model.config().context_len;
-        let (b, c, h, w) = context.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "RolloutEngine::reset_tensor: expected [1, {expected_c}, H, W], got {:?}",
-                context.dims()
-            ))
-        })?;
+        let (b, c, h, w) =
+            expect_dims!(context, dims4, "RolloutEngine::reset_tensor: expected [1, {expected_c}, H, W]")?;
         invalid_if!(
             b != 1 || c != expected_c,
             "RolloutEngine::reset_tensor: shape [{b}, {c}, {h}, {w}] does not match [1, {expected_c}, _, _]"

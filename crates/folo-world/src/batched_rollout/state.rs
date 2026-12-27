@@ -261,12 +261,8 @@ impl BatchedRolloutStep {
 
     fn download_frames_f32(&self, caller: &str) -> Result<(usize, usize, usize, Vec<f32>)> {
         let frames = self.decoded_frames(caller)?;
-        let (b, c, h, w) = frames.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "BatchedRolloutStep::{caller}: expected [B, 3, H, W], got {:?}",
-                frames.dims()
-            ))
-        })?;
+        let (b, c, h, w) =
+            expect_dims!(frames, dims4, "BatchedRolloutStep::{caller}: expected [B, 3, H, W]")?;
         invalid_if!(
             b == 0 || c != 3 || h == 0 || w == 0,
             "BatchedRolloutStep::{caller}: shape [{b}, {c}, {h}, {w}] does not match [B>0, 3, H>0, W>0]"
@@ -309,12 +305,8 @@ impl BatchedRolloutStep {
 
     fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> {
         let frames = self.decoded_frames(caller)?;
-        let (b, c, _, _) = frames.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "BatchedRolloutStep::{caller}: expected frames shape [B, 3, H, W], got {:?}",
-                frames.dims()
-            ))
-        })?;
+        let (b, c, _, _) =
+            expect_dims!(frames, dims4, "BatchedRolloutStep::{caller}: expected frames shape [B, 3, H, W]")?;
         invalid_if!(c != 3, "BatchedRolloutStep::{caller}: expected 3 channels, got {c}");
         invalid_if!(branch >= b, "BatchedRolloutStep::{caller}: branch {branch} out of range 0..{b}");
         Ok(frames)

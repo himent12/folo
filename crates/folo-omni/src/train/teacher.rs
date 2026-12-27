@@ -466,12 +466,11 @@ impl FrozenVisionTeacher {
     /// `[B, 3, H, W]` RGB Omni frames under `no_grad()` + `with_autocast(false)`.
     pub fn pseudo_label_batch(&self, frames_neg1: &Tensor, student_nc: usize) -> Result<Vec<Vec<FrameBox>>> {
         self.validate_student_nc(student_nc)?;
-        let (b, c, h, w) = frames_neg1.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "FrozenVisionTeacher::pseudo_label_batch: expected 4-D [B, 3, H, W], got {:?}",
-                frames_neg1.dims()
-            ))
-        })?;
+        let (b, c, h, w) = expect_dims!(
+            frames_neg1,
+            dims4,
+            "FrozenVisionTeacher::pseudo_label_batch: expected 4-D [B, 3, H, W]"
+        )?;
         ensure_omni!(c == 3, "FrozenVisionTeacher::pseudo_label_batch: expected 3 RGB channels, got {c}");
         ensure_omni!(
             frames_neg1.dtype().is_float(),

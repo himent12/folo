@@ -11,7 +11,7 @@ use super::encoder::{NeckInputs, PerceptionPyramid};
 use super::fused_gpu::group_norm_film_act_infer;
 use super::ops::{ConvGnSilu, GnResBlock, match_dtype, match_dtype_into, upsample_to};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, ensure_omni};
 
 /// Run `Conv1x1(cat(xs, 1), w, bias)` reading `xs` in place without materialising
 /// `Tensor::cat(xs, 1)` on GPU via [`Tensor::conv2d_act_cat`] when `xs.len() >= 2`, while using
@@ -580,15 +580,8 @@ impl PredictiveFusionLevel {
     }
 
     fn compute_diff_and_gate(&self, n: &Tensor, f: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (bn, cn, hn, wn) = n.dims4().map_err(|_| {
-            OmniError::Invalid(format!("PredictiveFusionLevel: expected NCHW neck feat, got {:?}", n.dims()))
-        })?;
-        let (bf, cf, hf, wf) = f.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "PredictiveFusionLevel: expected NCHW future feat, got {:?}",
-                f.dims()
-            ))
-        })?;
+        let (bn, cn, hn, wn) = expect_dims!(n, dims4, "PredictiveFusionLevel: expected NCHW neck feat")?;
+        let (bf, cf, hf, wf) = expect_dims!(f, dims4, "PredictiveFusionLevel: expected NCHW future feat")?;
         ensure_omni!(
             cn == self.channels && (bn, cn, hn, wn) == (bf, cf, hf, wf),
             "PredictiveFusionLevel: neck {:?} and future {:?} must both have {} channels and identical shapes",

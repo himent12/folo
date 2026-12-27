@@ -396,9 +396,7 @@ fn validate_batch_cond(x: &Tensor, cond: &Tensor, rank: usize, op: &str) -> Resu
     let (shape, kind) = if rank == 3 { ("[B, N, D]", "tokens") } else { ("[B, S, N, D]", "streams") };
     invalid_if!(x.rank() != rank, "{op}: expected {shape} {kind}, got {:?}", x.dims());
     let bx = x.dims()[0];
-    let (bc, _) = cond.dims2().map_err(|_| {
-        WorldError::Invalid(format!("{op}: expected [B, cond_dim] cond, got {:?}", cond.dims()))
-    })?;
+    let (bc, _) = expect_dims!(cond, dims2, "{op}: expected [B, cond_dim] cond")?;
     invalid_if!(bx != bc, "{op}: batch mismatch ({kind} {bx}, cond {bc})");
     Ok(())
 }

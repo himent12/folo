@@ -80,21 +80,15 @@ impl MemoryWriteGate {
 
     /// Compute `(mid1_with_prior [B, c_mid, H/8, W/8], write_gate [B, 1, H/8, W/8])`.
     pub fn forward(&self, mid1: &Tensor, prior_spatial: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (b, c, h, w) = mid1.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "MemoryWriteGate: mid1 must be [B, {}, H/8, W/8], got {:?}",
-                self.c_mid,
-                mid1.dims()
-            ))
-        })?;
+        let (b, c, h, w) =
+            expect_dims!(mid1, dims4, "MemoryWriteGate: mid1 must be [B, {}, H/8, W/8]", self.c_mid)?;
         ensure_omni!(c == self.c_mid, "MemoryWriteGate: mid1 channels {c} != expected {}", self.c_mid);
-        let (bp, cp, hp, wp) = prior_spatial.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "MemoryWriteGate: prior_spatial must be [{b}, {}, {h}, {w}], got {:?}",
-                self.c_mid,
-                prior_spatial.dims()
-            ))
-        })?;
+        let (bp, cp, hp, wp) = expect_dims!(
+            prior_spatial,
+            dims4,
+            "MemoryWriteGate: prior_spatial must be [{b}, {}, {h}, {w}]",
+            self.c_mid
+        )?;
         ensure_omni!(
             (bp, cp, hp, wp) == (b, self.c_mid, h, w),
             "MemoryWriteGate: prior_spatial shape [{bp}, {cp}, {hp}, {wp}] != expected [{b}, {}, {h}, {w}]",

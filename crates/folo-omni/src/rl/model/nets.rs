@@ -29,9 +29,7 @@ pub fn simnorm(x: &Tensor, groups: usize) -> Result<Tensor> {
     if groups == 0 {
         return Ok(x.clone());
     }
-    let (b, d) = x.dims2().map_err(|_| {
-        OmniError::Invalid(format!("simnorm: expected 2-D [B, D] tensor, got {:?}", x.dims()))
-    })?;
+    let (b, d) = expect_dims!(x, dims2, "simnorm: expected 2-D [B, D] tensor")?;
     ensure_omni!(b > 0 && d > 0, "simnorm: batch and feature dims must be >= 1, got [{b}, {d}]");
     ensure_omni!(x.dtype().is_float(), "simnorm: input must be floating-point, got {}", x.dtype());
     ensure_omni!(

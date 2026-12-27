@@ -144,19 +144,10 @@ fn validate_sampler_inputs<M: OmniModel + ?Sized>(
         "sample_next_frame_omni: latent-space model cannot run with PixelIdentityCodec; pair it with WorldVae via LatentOmniModel"
     );
     let expected_ctx_c = c_z * world_cfg.context_len;
-    let (b, cz, hz, wz) = z0.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "sample_next_frame_omni: z0 must be [B, {c_z}, H, W], got {:?}",
-            z0.dims()
-        ))
-    })?;
+    let (b, cz, hz, wz) = expect_dims!(z0, dims4, "sample_next_frame_omni: z0 must be [B, {c_z}, H, W]")?;
     ensure_omni!(cz == c_z, "sample_next_frame_omni: z0 must have {c_z} latent channels, got {cz}");
-    let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "sample_next_frame_omni: context must be [B, {expected_ctx_c}, H, W], got {:?}",
-            context.dims()
-        ))
-    })?;
+    let (bc, cc, hc, wc) =
+        expect_dims!(context, dims4, "sample_next_frame_omni: context must be [B, {expected_ctx_c}, H, W]")?;
     ensure_omni!(
         (bc, cc, hc, wc) == (b, expected_ctx_c, hz, wz),
         "sample_next_frame_omni: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"

@@ -22,6 +22,16 @@
 //! - [`io`]: unified `.folo` container persistence (`folo.task = "omni"`) with `wasm32`-clean byte
 //!   loading and native atomic save/inspect/F16 export.
 
+// Attach the actual dimensions only on failure, borrowing the input once.
+macro_rules! expect_dims {
+    ($input:expr, $method:ident, $($expected:tt)+) => {{
+        let tensor = &$input;
+        tensor.$method().map_err(|_| {
+            $crate::OmniError::Invalid(format!("{}, got {:?}", format_args!($($expected)+), tensor.dims()))
+        })
+    }};
+}
+
 pub mod config;
 pub mod engine;
 pub mod error;

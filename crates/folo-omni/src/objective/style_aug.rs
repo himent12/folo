@@ -9,7 +9,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, with_autocast};
 
 use super::loss_helpers::{match_dtype, to_device_f32};
-use crate::error::{OmniError, Result, check_prob_f32, check_unit_open_lo_f32};
+use crate::error::{Result, check_prob_f32, check_unit_open_lo_f32};
 use crate::model::OmniNeckFeatures;
 
 /// Variance stabilizer inside `sqrt(var + EPS_VAR)` so `1x1` or constant channels always have
@@ -36,9 +36,7 @@ pub fn mix_feature_style(feat: &Tensor, prob: f32, alpha: f32, rng: &mut Rng) ->
     const C: &str = "mix_feature_style";
     check_prob_f32(C, "prob", prob)?;
     check_unit_open_lo_f32(C, "alpha", alpha)?;
-    let (b, _, _, _) = feat.dims4().map_err(|_| {
-        OmniError::Invalid(format!("{C}: expected 4-D feature tensor [B, C, H, W], got {:?}", feat.dims()))
-    })?;
+    let (b, _, _, _) = expect_dims!(feat, dims4, "{C}: expected 4-D feature tensor [B, C, H, W]")?;
     if prob == 0.0 || b < 2 {
         return Ok(feat.clone());
     }

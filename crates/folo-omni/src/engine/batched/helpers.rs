@@ -297,12 +297,8 @@ pub(super) fn decode_batched_latents<M: OmniModel>(
     let codec = model.codec();
     cfg.validate_for_codec(codec)?;
     let c_z = codec.latent_channels();
-    let (n, c, h, w) = latents.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "BatchedOmniRolloutEngine::decode_latents: expected [N, {c_z}, H, W], got {:?}",
-            latents.dims()
-        ))
-    })?;
+    let (n, c, h, w) =
+        expect_dims!(latents, dims4, "BatchedOmniRolloutEngine::decode_latents: expected [N, {c_z}, H, W]")?;
     ensure_omni!(
         n > 0 && c == c_z && h > 0 && w > 0,
         "BatchedOmniRolloutEngine::decode_latents: invalid shape [{n}, {c}, {h}, {w}]"
@@ -334,12 +330,11 @@ pub(super) fn decode_active_branch_detections_inner(
     nms: &NmsConfig,
     iou_alpha: f32,
 ) -> Result<Vec<Vec<Detection>>> {
-    let (b, _, _, _) = step_future.f3.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "BatchedOmniRolloutEngine::decode_branch_detections: expected 4-D f3, got {:?}",
-            step_future.f3.dims()
-        ))
-    })?;
+    let (b, _, _, _) = expect_dims!(
+        step_future.f3,
+        dims4,
+        "BatchedOmniRolloutEngine::decode_branch_detections: expected 4-D f3"
+    )?;
     ensure_omni!(
         active_branches <= b,
         "BatchedOmniRolloutEngine::decode_branch_detections: active_branches ({active_branches}) > batch ({b})"

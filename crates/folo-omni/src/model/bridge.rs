@@ -13,7 +13,7 @@ use super::fused_gpu::group_norm_film_act_infer;
 use super::neck::OmniNeckFeatures;
 use super::ops::{ConvGnSilu, match_dtype, safe_groups, spatial_max_safe};
 use crate::config::{MAX_BRIDGE_LOOPS, OmniModelConfig};
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, ensure_omni};
 
 /// Perception summary extracted ONCE per environment step outside the ODE substep loop.
 ///
@@ -379,13 +379,8 @@ impl FuturePyramidAdapter {
 
     /// Project dynamics bottleneck `d3 [B, c_mid, H_mid, W_mid]` and `cond [B, cond_dim]` into [`FuturePyramid`].
     pub fn forward(&self, d3: &Tensor, cond: &Tensor) -> Result<FuturePyramid> {
-        let (_, c, _, _) = d3.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "FuturePyramidAdapter: expected [B, {}, H_mid, W_mid], got {:?}",
-                self.c_mid,
-                d3.dims()
-            ))
-        })?;
+        let (_, c, _, _) =
+            expect_dims!(d3, dims4, "FuturePyramidAdapter: expected [B, {}, H_mid, W_mid]", self.c_mid)?;
         ensure_omni!(c == self.c_mid, "FuturePyramidAdapter: d3 channels {c} != expected {}", self.c_mid);
         let h = {
             let (scale, shift) = self.film.project(cond)?;

@@ -444,12 +444,7 @@ impl BatchedOmniStep {
                 "BatchedOmniStep::{caller}: frames were not decoded (use step_batch or decode_latents)"
             )));
         };
-        let (b, c, _, _) = frames.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "BatchedOmniStep::{caller}: expected [B, 3, H, W], got {:?}",
-                frames.dims()
-            ))
-        })?;
+        let (b, c, _, _) = expect_dims!(frames, dims4, "BatchedOmniStep::{caller}: expected [B, 3, H, W]")?;
         ensure_omni!(c == 3, "BatchedOmniStep::{caller}: expected 3 channels, got {c}");
         ensure_omni!(branch < b, "BatchedOmniStep::{caller}: branch {branch} out of range 0..{b}");
         Ok(frames)
