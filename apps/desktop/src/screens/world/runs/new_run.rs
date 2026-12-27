@@ -123,24 +123,15 @@ impl FoloApp {
         let flip_aug_ctl =
             ui.run_switch(t, "world-run-flip-augment", f.flip_augment, None, |f| &mut f.flip_augment);
 
-        let change = |len, slot| super::super::form_index(|app| app.world.new_run_form.as_mut(), len, slot);
         let ds_sel = ui.select("world-run-ds-sel", cur_ds.into(), ds_opts, ds_idx, |app, i, cx| {
             if let Some(form) = app.world.new_run_form.as_mut() {
                 form.dataset_idx = i;
             }
             cx.notify();
         });
-        let arch_seg = ui.seg(
-            "world-run-arch",
-            &["folo-world-n", "folo-world-s", "folo-world-m"],
-            f.arch_idx,
-            change(WORLD_ARCHS.len(), |f| &mut f.arch_idx),
-        );
-        let ep_seg = ui.seg(
-            "world-run-epochs",
-            &["10", "25", "50"],
-            f.epochs_idx,
-            change(WORLD_EPOCHS_OPTIONS.len(), |f| &mut f.epochs_idx),
+        form_segments!(ui, f, new_run_form;
+            arch_seg: "world-run-arch", arch_idx, WORLD_ARCHS, ["folo-world-n", "folo-world-s", "folo-world-m"];
+            ep_seg: "world-run-epochs", epochs_idx, WORLD_EPOCHS_OPTIONS, ["10", "25", "50"];
         );
         let size_seg = ui.seg(
             "world-run-size-preset",
@@ -152,35 +143,14 @@ impl FoloApp {
                 }
             },
         );
-        let solver_seg = ui.seg(
-            "world-run-solver",
-            &super::super::WORLD_SOLVER_LABELS,
-            f.solver_idx,
-            change(WORLD_SOLVERS.len(), |f| &mut f.solver_idx),
-        );
-        let mem_seg = ui.seg(
-            "world-run-memory",
-            &["Off", "16 ch", "32 ch", "64 ch"],
-            f.memory_idx,
-            change(WORLD_MEMORY_OPTIONS.len(), |f| &mut f.memory_idx),
-        );
-        let bptt_seg = ui.seg(
-            "world-run-bptt",
-            &["1", "2", "4", "8"],
-            f.bptt_idx,
-            change(WORLD_BPTT_OPTIONS.len(), |f| &mut f.bptt_idx),
-        );
-        let sf_seg = ui.seg(
-            "world-run-self-forcing",
-            &["Auto", "0.0", "0.25", "0.50", "0.75"],
-            f.self_forcing_idx,
-            change(WORLD_SELF_FORCING_OPTIONS.len(), |f| &mut f.self_forcing_idx),
-        );
-        let term_seg = ui.seg(
-            "world-run-terminal",
-            &["Auto", "2×", "4×", "8×"],
-            f.terminal_oversample_idx,
-            change(WORLD_TERMINAL_OVERSAMPLE_OPTIONS.len(), |f| &mut f.terminal_oversample_idx),
+        form_segments!(ui, f, new_run_form;
+            solver_seg: "world-run-solver", solver_idx, WORLD_SOLVERS, super::super::WORLD_SOLVER_LABELS;
+            mem_seg: "world-run-memory", memory_idx, WORLD_MEMORY_OPTIONS, ["Off", "16 ch", "32 ch", "64 ch"];
+            bptt_seg: "world-run-bptt", bptt_idx, WORLD_BPTT_OPTIONS, ["1", "2", "4", "8"];
+            sf_seg: "world-run-self-forcing", self_forcing_idx, WORLD_SELF_FORCING_OPTIONS,
+                ["Auto", "0.0", "0.25", "0.50", "0.75"];
+            term_seg: "world-run-terminal", terminal_oversample_idx, WORLD_TERMINAL_OVERSAMPLE_OPTIONS,
+                ["Auto", "2×", "4×", "8×"];
         );
         let cancel = ui.plain("world-run-cancel", "Cancel", |this, _, cx| this.world_close_new_run_form(cx));
         let submit = ui.opt_pri(

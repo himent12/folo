@@ -11,9 +11,7 @@ use crate::screens::th;
 use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::ui::*;
-use crate::world::{
-    WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS, WORLD_RES_OPTIONS, WORLD_STEPS_OPTIONS, WorldSynthForm,
-};
+use crate::world::{WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS, WORLD_RES_OPTIONS, WORLD_STEPS_OPTIONS};
 
 impl FoloApp {
     pub(super) fn world_datasets_tab(
@@ -126,31 +124,11 @@ impl FoloApp {
         let name_box =
             text_box(t, self, f.name.clone(), false, tsize::CONTROL_LG, window, cx).w(px(tsize::SIDEBAR));
         let mut ui = self.kit(window, cx);
-        let change =
-            |len, slot| super::form_index::<WorldSynthForm>(|app| app.world.synth_form.as_mut(), len, slot);
-        let env_seg = ui.seg(
-            "world-synth-env",
-            &["Arena", "Breakout", "Drive"],
-            f.env_idx,
-            change(WORLD_ENV_OPTIONS.len(), |f| &mut f.env_idx),
-        );
-        let ep_seg = ui.seg(
-            "world-synth-ep",
-            &["8", "16", "32"],
-            f.episodes_idx,
-            change(WORLD_EPISODES_OPTIONS.len(), |f| &mut f.episodes_idx),
-        );
-        let steps_seg = ui.seg(
-            "world-synth-steps",
-            &["16", "32", "64"],
-            f.steps_idx,
-            change(WORLD_STEPS_OPTIONS.len(), |f| &mut f.steps_idx),
-        );
-        let res_seg = ui.seg(
-            "world-synth-res",
-            &["64×64", "128×128"],
-            f.res_idx,
-            change(WORLD_RES_OPTIONS.len(), |f| &mut f.res_idx),
+        form_segments!(ui, f, synth_form;
+            env_seg: "world-synth-env", env_idx, WORLD_ENV_OPTIONS, super::WORLD_ENV_LABELS;
+            ep_seg: "world-synth-ep", episodes_idx, WORLD_EPISODES_OPTIONS, ["8", "16", "32"];
+            steps_seg: "world-synth-steps", steps_idx, WORLD_STEPS_OPTIONS, ["16", "32", "64"];
+            res_seg: "world-synth-res", res_idx, WORLD_RES_OPTIONS, ["64×64", "128×128"];
         );
         let cancel = ui.plain("world-synth-cancel", "Cancel", |this, _, cx| {
             this.world_close_synth_form(cx);
