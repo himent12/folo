@@ -307,7 +307,7 @@ async function shoot(scene, theme, vp, touch = false) {
     if (res && !res.ok()) throw new Error(`${ENTRY} answered ${res.status()}`);
     await page.evaluate(() => document.fonts.ready);
     await page.clock.runFor(scene.advance ?? 2000);
-    if (scene.setup) await scene.setup(page, { vp, theme });
+    if (scene.setup) await scene.setup(page, { vp, theme, qa });
     await settle(page);
     if (exact) { count++; await shot(page, scene, vp, name); return false; }
     const resQa = await qaChecks(page);
