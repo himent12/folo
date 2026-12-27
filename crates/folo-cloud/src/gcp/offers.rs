@@ -63,100 +63,55 @@ pub(crate) struct GpuProfile {
     pub spot_usd_hr: f64,
 }
 
-macro_rules! gpu_profiles {
-    ($(($accel:expr, $name:expr, $mach:expr, $attach:expr, $img:expr, $disk:expr, $nic:expr, $std:expr, $vram:expr, $std_p:expr, $spot_p:expr)),* $(,)?) => {
-        &[$(GpuProfile {
-            accelerator: $accel, display_name: $name, machine_type: $mach, attach_accelerator: $attach,
-            default_image: $img, boot_disk_type: $disk, nic_type: $nic, supports_standard: $std, vram_gib: $vram,
-            standard_usd_hr: $std_p, spot_usd_hr: $spot_p,
-        }),*]
-    };
+const fn profile(
+    accelerator: &'static str,
+    display_name: &'static str,
+    machine_type: &'static str,
+    vram_gib: u64,
+    standard_usd_hr: f64,
+    spot_usd_hr: f64,
+) -> GpuProfile {
+    GpuProfile {
+        accelerator,
+        display_name,
+        machine_type,
+        vram_gib,
+        standard_usd_hr,
+        spot_usd_hr,
+        attach_accelerator: false,
+        default_image: IMAGE,
+        boot_disk_type: DISK_PD_BALANCED,
+        nic_type: None,
+        supports_standard: true,
+    }
 }
 
 /// NVIDIA GPU profiles FOLO knows how to launch on Compute Engine.
 ///
 /// Compute Engine's A4 B200 series only ships as an 8-GPU host (`a4-highgpu-8g`), so `nvidia-b200` is
 /// intentionally omitted until multi-GPU worker offers are modelled.
-pub(crate) const PROFILES: &[GpuProfile] = gpu_profiles![
-    (
-        "nvidia-tesla-t4",
-        "Tesla T4",
-        "n1-standard-4",
-        true,
-        IMAGE,
-        DISK_PD_BALANCED,
-        None,
-        true,
-        16,
-        0.54,
-        0.16
-    ),
-    ("nvidia-l4", "L4", "g2-standard-4", false, IMAGE_G2, DISK_PD_BALANCED, None, true, 24, 0.71, 0.28),
-    (
-        "nvidia-tesla-v100",
-        "Tesla V100",
-        "n1-standard-8",
-        true,
-        IMAGE,
-        DISK_PD_BALANCED,
-        None,
-        true,
-        16,
-        2.86,
-        0.86
-    ),
-    (
-        "nvidia-tesla-a100",
-        "A100 40GB",
-        "a2-highgpu-1g",
-        false,
-        IMAGE,
-        DISK_PD_BALANCED,
-        None,
-        true,
-        40,
-        3.67,
-        1.10
-    ),
-    (
-        "nvidia-a100-80gb",
-        "A100 80GB",
-        "a2-ultragpu-1g",
-        false,
-        IMAGE,
-        DISK_PD_BALANCED,
-        None,
-        true,
-        80,
-        5.03,
-        1.51
-    ),
-    (
-        "nvidia-h100-80gb",
-        "H100 80GB",
-        "a3-highgpu-1g",
-        false,
-        IMAGE,
-        DISK_PD_BALANCED,
-        None,
-        false,
-        80,
-        11.06,
-        3.32
-    ),
-    (
-        "nvidia-rtx-pro-6000",
-        "RTX PRO 6000 Blackwell",
-        "g4-standard-48",
-        false,
-        IMAGE_G2,
-        DISK_HYPERDISK_BALANCED,
-        Some("GVNIC"),
-        true,
-        96,
-        4.50,
-        1.74
-    ),
+pub(crate) const PROFILES: &[GpuProfile] = &[
+    GpuProfile {
+        attach_accelerator: true,
+        ..profile("nvidia-tesla-t4", "Tesla T4", "n1-standard-4", 16, 0.54, 0.16)
+    },
+    GpuProfile { default_image: IMAGE_G2, ..profile("nvidia-l4", "L4", "g2-standard-4", 24, 0.71, 0.28) },
+    GpuProfile {
+        attach_accelerator: true,
+        ..profile("nvidia-tesla-v100", "Tesla V100", "n1-standard-8", 16, 2.86, 0.86)
+    },
+    profile("nvidia-tesla-a100", "A100 40GB", "a2-highgpu-1g", 40, 3.67, 1.10),
+    profile("nvidia-a100-80gb", "A100 80GB", "a2-ultragpu-1g", 80, 5.03, 1.51),
+    GpuProfile {
+        supports_standard: false,
+        ..profile("nvidia-h100-80gb", "H100 80GB", "a3-highgpu-1g", 80, 11.06, 3.32)
+    },
+    GpuProfile {
+        default_image: IMAGE_G2,
+        boot_disk_type: DISK_HYPERDISK_BALANCED,
+        nic_type: Some("GVNIC"),
+        ..profile("nvidia-rtx-pro-6000", "RTX PRO 6000 Blackwell", "g4-standard-48", 96, 4.50, 1.74)
+    },
 ];
 
 pub(crate) fn profile_of(accelerator: &str) -> Option<&'static GpuProfile> {
