@@ -14,9 +14,7 @@ use crate::{Error, Result};
 pub const ROPE_DEFAULT_BASE: f32 = 10_000.0;
 
 fn validate_base(op: &str, base: f32) -> Result<()> {
-    if !base.is_finite() || base <= 0.0 {
-        return Err(Error::Invalid(format!("{op}: base must be finite and > 0, got {base}")));
-    }
+    invalid_if!(!base.is_finite() || base <= 0.0, "{op}: base must be finite and > 0, got {base}");
     Ok(())
 }
 
@@ -62,9 +60,10 @@ impl RoPE {
 
     /// Create 1-D `RoPE` with an explicit frequency `base > 0`.
     pub fn with_base(head_dim: usize, max_seq_len: usize, base: f32) -> Result<Self> {
-        if head_dim < 2 || !head_dim.is_multiple_of(2) {
-            return Err(Error::Invalid(format!("RoPE: head_dim must be even and >= 2, got {head_dim}")));
-        }
+        invalid_if!(
+            head_dim < 2 || !head_dim.is_multiple_of(2),
+            "RoPE: head_dim must be even and >= 2, got {head_dim}"
+        );
         if max_seq_len == 0 {
             return Err(Error::Invalid("RoPE: max_seq_len must be >= 1".into()));
         }
@@ -93,19 +92,17 @@ impl RoPE {
         let (_, _, n, d) = x
             .dims4()
             .map_err(|_| Error::Invalid(format!("RoPE::apply: expected [B, H, N, D], got {:?}", x.dims())))?;
-        if d != self.head_dim {
-            return Err(Error::Invalid(format!(
-                "RoPE::apply: head_dim mismatch (input {d}, table {})",
-                self.head_dim
-            )));
-        }
-        if offset.checked_add(n).is_none_or(|end| end > self.max_seq_len) {
-            return Err(Error::Invalid(format!(
-                "RoPE::apply: positions {offset}..{} exceed max_seq_len {}",
-                offset.saturating_add(n),
-                self.max_seq_len
-            )));
-        }
+        invalid_if!(
+            d != self.head_dim,
+            "RoPE::apply: head_dim mismatch (input {d}, table {})",
+            self.head_dim
+        );
+        invalid_if!(
+            offset.checked_add(n).is_none_or(|end| end > self.max_seq_len),
+            "RoPE::apply: positions {offset}..{} exceed max_seq_len {}",
+            offset.saturating_add(n),
+            self.max_seq_len
+        );
         let half = d / 2;
         let dt = x.dtype();
         let x_in = match_dtype(x, DType::F32)?;
@@ -156,14 +153,11 @@ impl RoPE2d {
 
     /// Create 2-D `RoPE2d` with an explicit frequency `base > 0`.
     pub fn with_base(head_dim: usize, max_h: usize, max_w: usize, base: f32) -> Result<Self> {
-        if head_dim < 4 || !head_dim.is_multiple_of(4) {
-            return Err(Error::Invalid(format!(
-                "RoPE2d: head_dim must be >= 4 and divisible by 4, got {head_dim}"
-            )));
-        }
-        if max_h == 0 || max_w == 0 {
-            return Err(Error::Invalid(format!("RoPE2d: max_h ({max_h}) and max_w ({max_w}) must be >= 1")));
-        }
+        invalid_if!(
+            head_dim < 4 || !head_dim.is_multiple_of(4),
+            "RoPE2d: head_dim must be >= 4 and divisible by 4, got {head_dim}"
+        );
+        invalid_if!(max_h == 0 || max_w == 0, "RoPE2d: max_h ({max_h}) and max_w ({max_w}) must be >= 1");
         validate_base("RoPE2d", base)?;
         let axis_dim = head_dim / 2;
         let (cos_h, sin_h) = build_cos_sin_table(max_h, axis_dim, base)?;
@@ -198,21 +192,18 @@ impl RoPE2d {
         h: usize,
         w: usize,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
-        if head_dim != self.head_dim {
-            return Err(Error::Invalid(format!(
-                "RoPE2d::apply: head_dim mismatch (input {head_dim}, table {})",
-                self.head_dim
-            )));
-        }
-        if h > self.max_h || w > self.max_w {
-            return Err(Error::Invalid(format!(
-                "RoPE2d::apply: spatial grid {h}x{w} exceeds max {}x{}",
-                self.max_h, self.max_w
-            )));
-        }
-        if h.checked_mul(w) != Some(n) {
-            return Err(Error::Invalid(format!("RoPE2d::apply: sequence length {n} != h * w ({h} * {w})")));
-        }
+        invalid_if!(
+            head_dim != self.head_dim,
+            "RoPE2d::apply: head_dim mismatch (input {head_dim}, table {})",
+            self.head_dim
+        );
+        invalid_if!(
+            h > self.max_h || w > self.max_w,
+            "RoPE2d::apply: spatial grid {h}x{w} exceeds max {}x{}",
+            self.max_h,
+            self.max_w
+        );
+        invalid_if!(h.checked_mul(w) != Some(n), "RoPE2d::apply: sequence length {n} != h * w ({h} * {w})");
         Ok((
             self.cos_h.narrow(0, 0, h)?,
             self.sin_h.narrow(0, 0, h)?,

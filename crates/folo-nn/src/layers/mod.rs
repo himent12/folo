@@ -62,8 +62,6 @@ pub(crate) fn match_dtype(
 
 /// Check that a contiguous F32 buffer fits the allocator's byte and pointer-offset limits.
 fn check_f32_alloc(op: &str, what: &str, elems: usize) -> crate::Result<()> {
-    if elems > isize::MAX as usize / size_of::<f32>() {
-        return Err(crate::Error::Invalid(format!("{op}: {what} exceeds allocation limit")));
-    }
+    invalid_if!(elems > isize::MAX as usize / size_of::<f32>(), "{op}: {what} exceeds allocation limit");
     Ok(())
 }

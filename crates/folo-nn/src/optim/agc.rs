@@ -19,7 +19,7 @@ use folo_core::{DType, Tensor, no_grad};
 
 use super::cpu_fast_disjoint;
 use super::simd::{scale_slice_f64, sum_sq_f64_slice};
-use crate::{Error, Result};
+use crate::Result;
 
 /// Default AGC clipping factor `lambda` from Brock et al. 2021 (`0.01`).
 pub const AGC_DEFAULT_CLIP_FACTOR: f64 = 0.01;
@@ -57,14 +57,11 @@ impl AgcStats {
 
 /// Validate `clip_factor` (`finite && > 0`) and `eps` (`finite && >= 0`).
 pub(crate) fn validate_agc_params(clip_factor: f64, eps: f64) -> Result<()> {
-    if !(clip_factor.is_finite() && clip_factor > 0.0) {
-        return Err(Error::Invalid(format!(
-            "clip_grad_agc: clip_factor must be finite and > 0, got {clip_factor}"
-        )));
-    }
-    if !(eps.is_finite() && eps >= 0.0) {
-        return Err(Error::Invalid(format!("clip_grad_agc: eps must be finite and >= 0, got {eps}")));
-    }
+    invalid_if!(
+        !(clip_factor.is_finite() && clip_factor > 0.0),
+        "clip_grad_agc: clip_factor must be finite and > 0, got {clip_factor}"
+    );
+    invalid_if!(!(eps.is_finite() && eps >= 0.0), "clip_grad_agc: eps must be finite and >= 0, got {eps}");
     Ok(())
 }
 
@@ -113,32 +110,25 @@ fn agc_slices(w: &[f32], g: &mut [f32], num_units: usize, clip_factor: f64, eps:
 /// - Leaves units with non-finite weights or gradients untouched.
 ///
 /// # Errors
-/// Returns [`Error::Invalid`] if `clip_factor` is not finite/`> 0`, `eps` is not finite/`>= 0`, `param` and
+/// Returns [`Error::Invalid`](crate::Error::Invalid) if `clip_factor` is not finite/`> 0`, `eps` is not finite/`>= 0`, `param` and
 /// `grad` differ in shape/device, or either tensor is not `F32`.
 pub fn clip_grad_agc_tensor(param: &Tensor, grad: &Tensor, clip_factor: f64, eps: f64) -> Result<AgcStats> {
     validate_agc_params(clip_factor, eps)?;
     for (name, t) in [("param", param), ("grad", grad)] {
-        if t.dtype() != DType::F32 {
-            return Err(Error::Invalid(format!(
-                "clip_grad_agc: {name} dtype is {}, expected f32",
-                t.dtype()
-            )));
-        }
+        invalid_if!(t.dtype() != DType::F32, "clip_grad_agc: {name} dtype is {}, expected f32", t.dtype());
     }
-    if param.shape() != grad.shape() {
-        return Err(Error::Invalid(format!(
-            "clip_grad_agc: shape mismatch param {:?} vs grad {:?}",
-            param.dims(),
-            grad.dims()
-        )));
-    }
-    if param.device() != grad.device() {
-        return Err(Error::Invalid(format!(
-            "clip_grad_agc: device mismatch param {:?} vs grad {:?}",
-            param.device(),
-            grad.device()
-        )));
-    }
+    invalid_if!(
+        param.shape() != grad.shape(),
+        "clip_grad_agc: shape mismatch param {:?} vs grad {:?}",
+        param.dims(),
+        grad.dims()
+    );
+    invalid_if!(
+        param.device() != grad.device(),
+        "clip_grad_agc: device mismatch param {:?} vs grad {:?}",
+        param.device(),
+        grad.device()
+    );
     if param.numel() == 0 {
         return Ok(AgcStats::default());
     }

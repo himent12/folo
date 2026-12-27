@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::cpu_fast;
 use super::simd::{BIG_THRESH, DOWN_SCALE, axpby_slice, ortho_normalize_batch, sum_sq_f32_slice};
-use crate::{Error, Result};
+use crate::Result;
 
 /// Geometric spectral conditioning mode of [`super::MuSgd`] (`Conv-GeoMuon`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,9 +342,7 @@ pub(super) fn orthogonalize_many_geo(
     let mut mats = Vec::with_capacity(us.len());
     for (i, u) in us.iter().enumerate() {
         let d = u.dims();
-        if d.len() < 2 {
-            return Err(Error::Invalid(format!("musgd: orthogonalize needs rank >= 2, got {d:?}")));
-        }
+        invalid_if!(d.len() < 2, "musgd: orthogonalize needs rank >= 2, got {d:?}");
         let m = u.reshape([d[0], u.numel() / d[0].max(1)])?;
         let t = m.dims()[0] > m.dims()[1];
         let m = if t { m.transpose(0, 1)?.contiguous()? } else { m.contiguous()? };

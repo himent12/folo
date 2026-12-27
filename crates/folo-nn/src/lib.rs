@@ -36,6 +36,15 @@
 //! # }
 //! ```
 
+// Keep validation at the call site and format the diagnostic only when it fails.
+macro_rules! invalid_if {
+    ($condition:expr, $($message:tt)+) => {
+        if $condition {
+            return Err($crate::Error::Invalid(format!($($message)+)));
+        }
+    };
+}
+
 pub mod amp;
 mod ema;
 mod error;

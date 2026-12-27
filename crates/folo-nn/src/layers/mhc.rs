@@ -36,26 +36,19 @@ pub fn sinkhorn_birkhoff(logits: &Tensor, iters: usize) -> Result<Tensor> {
     if iters == 0 {
         return Err(Error::Invalid("sinkhorn_birkhoff: iters must be >= 1".into()));
     }
-    if !logits.dtype().is_float() {
-        return Err(Error::Invalid(format!(
-            "sinkhorn_birkhoff: logits must be floating-point, got {}",
-            logits.dtype()
-        )));
-    }
+    invalid_if!(
+        !logits.dtype().is_float(),
+        "sinkhorn_birkhoff: logits must be floating-point, got {}",
+        logits.dtype()
+    );
     let rank = logits.rank();
-    if rank < 2 {
-        return Err(Error::Invalid(format!(
-            "sinkhorn_birkhoff: expected rank >= 2 [..., N, N], got {:?}",
-            logits.dims()
-        )));
-    }
+    invalid_if!(rank < 2, "sinkhorn_birkhoff: expected rank >= 2 [..., N, N], got {:?}", logits.dims());
     let (rows, cols) = (logits.dims()[rank - 2], logits.dims()[rank - 1]);
-    if rows == 0 || rows != cols {
-        return Err(Error::Invalid(format!(
-            "sinkhorn_birkhoff: last two dims must be equal and >= 1, got {:?}",
-            logits.dims()
-        )));
-    }
+    invalid_if!(
+        rows == 0 || rows != cols,
+        "sinkhorn_birkhoff: last two dims must be equal and >= 1, got {:?}",
+        logits.dims()
+    );
 
     folo_core::with_autocast(false, || -> Result<Tensor> {
         let mut lp = match_dtype(logits, DType::F32)?;
@@ -86,9 +79,7 @@ fn mul_checked(a: usize, b: usize, msg: &str) -> Result<usize> {
 }
 
 fn check_rank(op: &str, x: &Tensor, rank: usize, expected: &str) -> Result<()> {
-    if x.rank() != rank {
-        return Err(Error::Invalid(format!("{op}: expected {expected}, got {:?}", x.dims())));
-    }
+    invalid_if!(x.rank() != rank, "{op}: expected {expected}, got {:?}", x.dims());
     Ok(())
 }
 
@@ -158,12 +149,11 @@ impl ManifoldHyperConnectConfig {
         if self.sinkhorn_iters == 0 {
             return Err(Error::Invalid("ManifoldHyperConnect: sinkhorn_iters must be >= 1".into()));
         }
-        if !self.diag_init.is_finite() {
-            return Err(Error::Invalid(format!(
-                "ManifoldHyperConnect: diag_init must be finite, got {}",
-                self.diag_init
-            )));
-        }
+        invalid_if!(
+            !self.diag_init.is_finite(),
+            "ManifoldHyperConnect: diag_init must be finite, got {}",
+            self.diag_init
+        );
         let n2 = mul_checked(self.num_streams, self.num_streams, "num_streams²")?;
         check_f32_alloc("ManifoldHyperConnect", "res_bias", n2)?;
         let out_dim = n2
@@ -257,12 +247,8 @@ fn identity_logit_matrix(n: usize, diag_init: f32) -> Result<Tensor> {
 }
 
 fn check_float_shape(op: &str, name: &str, t: &Tensor, expected: &[usize]) -> Result<()> {
-    if !t.dtype().is_float() {
-        return Err(Error::Invalid(format!("{op}: {name} must be floating-point, got {}", t.dtype())));
-    }
-    if t.dims() != expected {
-        return Err(Error::Invalid(format!("{op}: {name} shape {:?} != expected {expected:?}", t.dims())));
-    }
+    invalid_if!(!t.dtype().is_float(), "{op}: {name} must be floating-point, got {}", t.dtype());
+    invalid_if!(t.dims() != expected, "{op}: {name} shape {:?} != expected {expected:?}", t.dims());
     Ok(())
 }
 
@@ -326,19 +312,17 @@ impl ManifoldHyperConnect {
             (Some(fd), Some(dr)) => {
                 let in_dim = n * fd;
                 let out_dim = n * n + 2 * n;
-                if dr.norm.dim() != in_dim {
-                    return Err(Error::Invalid(format!(
-                        "ManifoldHyperConnect: dyn.norm dim {} != {in_dim}",
-                        dr.norm.dim()
-                    )));
-                }
-                if !dr.proj.weight.dtype().is_float() || dr.proj.weight.dims() != [out_dim, in_dim] {
-                    return Err(Error::Invalid(format!(
-                        "ManifoldHyperConnect: dyn.proj weight must be float [{out_dim}, {in_dim}], got {:?} {}",
-                        dr.proj.weight.dims(),
-                        dr.proj.weight.dtype()
-                    )));
-                }
+                invalid_if!(
+                    dr.norm.dim() != in_dim,
+                    "ManifoldHyperConnect: dyn.norm dim {} != {in_dim}",
+                    dr.norm.dim()
+                );
+                invalid_if!(
+                    !dr.proj.weight.dtype().is_float() || dr.proj.weight.dims() != [out_dim, in_dim],
+                    "ManifoldHyperConnect: dyn.proj weight must be float [{out_dim}, {in_dim}], got {:?} {}",
+                    dr.proj.weight.dims(),
+                    dr.proj.weight.dtype()
+                );
                 if dr.proj.bias.is_some() {
                     return Err(Error::Invalid("ManifoldHyperConnect: dyn.proj must be bias-free".into()));
                 }
@@ -378,12 +362,11 @@ impl ManifoldHyperConnect {
                 "ManifoldHyperConnect::expand_streams: num_streams must be >= 1".into(),
             ));
         }
-        if x.rank() < 2 {
-            return Err(Error::Invalid(format!(
-                "ManifoldHyperConnect::expand_streams: expected rank >= 2 [B, ...], got {:?}",
-                x.dims()
-            )));
-        }
+        invalid_if!(
+            x.rank() < 2,
+            "ManifoldHyperConnect::expand_streams: expected rank >= 2 [B, ...], got {:?}",
+            x.dims()
+        );
         let mut target = Vec::with_capacity(x.rank() + 1);
         target.push(x.dims()[0]);
         target.push(num_streams);
@@ -393,18 +376,16 @@ impl ManifoldHyperConnect {
 
     /// Collapse an `N`-stream tensor `[B, N, ...]` back to `[B, ...]` by averaging across streams.
     pub fn collapse_streams(x: &Tensor) -> Result<Tensor> {
-        if x.rank() < 3 {
-            return Err(Error::Invalid(format!(
-                "ManifoldHyperConnect::collapse_streams: expected rank >= 3 [B, N, ...], got {:?}",
-                x.dims()
-            )));
-        }
-        if x.dims()[1] == 0 {
-            return Err(Error::Invalid(format!(
-                "ManifoldHyperConnect::collapse_streams: num_streams must be >= 1, got {:?}",
-                x.dims()
-            )));
-        }
+        invalid_if!(
+            x.rank() < 3,
+            "ManifoldHyperConnect::collapse_streams: expected rank >= 3 [B, N, ...], got {:?}",
+            x.dims()
+        );
+        invalid_if!(
+            x.dims()[1] == 0,
+            "ManifoldHyperConnect::collapse_streams: num_streams must be >= 1, got {:?}",
+            x.dims()
+        );
         Ok(x.mean(1, false)?)
     }
 
@@ -457,29 +438,17 @@ impl ManifoldHyperConnect {
     }
 
     fn validate_streams(&self, op: &str, x: &Tensor) -> Result<(usize, usize)> {
-        if !x.dtype().is_float() {
-            return Err(Error::Invalid(format!("{op}: input must be floating-point, got {}", x.dtype())));
-        }
-        if x.rank() < 3 {
-            return Err(Error::Invalid(format!("{op}: expected rank >= 3 [B, N, ...], got {:?}", x.dims())));
-        }
+        invalid_if!(!x.dtype().is_float(), "{op}: input must be floating-point, got {}", x.dtype());
+        invalid_if!(x.rank() < 3, "{op}: expected rank >= 3 [B, N, ...], got {:?}", x.dims());
         let (b, n) = (x.dims()[0], x.dims()[1]);
-        if b == 0 {
-            return Err(Error::Invalid(format!("{op}: batch size must be >= 1, got {:?}", x.dims())));
-        }
-        if n != self.config.num_streams {
-            return Err(Error::Invalid(format!(
-                "{op}: input has {n} streams, expected {}",
-                self.config.num_streams
-            )));
-        }
+        invalid_if!(b == 0, "{op}: batch size must be >= 1, got {:?}", x.dims());
+        invalid_if!(
+            n != self.config.num_streams,
+            "{op}: input has {n} streams, expected {}",
+            self.config.num_streams
+        );
         let rest: usize = x.dims()[2..].iter().product();
-        if rest == 0 {
-            return Err(Error::Invalid(format!(
-                "{op}: stream feature dims must be non-empty, got {:?}",
-                x.dims()
-            )));
-        }
+        invalid_if!(rest == 0, "{op}: stream feature dims must be non-empty, got {:?}", x.dims());
         Ok((b, rest))
     }
 
@@ -519,22 +488,20 @@ impl ManifoldHyperConnect {
             ("h_pre", &weights.h_pre, [1, n]),
             ("h_post", &weights.h_post, [n, 1]),
         ] {
-            if !t.dtype().is_float() {
-                return Err(Error::Invalid(format!(
-                    "{op}: weights.{name} must be floating-point, got {}",
-                    t.dtype()
-                )));
-            }
+            invalid_if!(
+                !t.dtype().is_float(),
+                "{op}: weights.{name} must be floating-point, got {}",
+                t.dtype()
+            );
             let ok = t.dims() == [1, tail[0], tail[1]] || t.dims() == [b, tail[0], tail[1]];
-            if !ok {
-                return Err(Error::Invalid(format!(
-                    "{op}: weights.{name} shape {:?} must be [1|{}, {}, {}]",
-                    t.dims(),
-                    b,
-                    tail[0],
-                    tail[1]
-                )));
-            }
+            invalid_if!(
+                !ok,
+                "{op}: weights.{name} shape {:?} must be [1|{}, {}, {}]",
+                t.dims(),
+                b,
+                tail[0],
+                tail[1]
+            );
         }
         Ok(())
     }

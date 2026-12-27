@@ -125,12 +125,11 @@ impl MuSgd {
     fn validate_depthwise(groups: &[ParamGroup]) -> Result<()> {
         for g in groups.iter().filter(|g| is_muon_group(&g.name)) {
             for (pi, (name, p)) in g.params.iter().enumerate() {
-                if g.is_depthwise(pi) && !is_depthwise_conv_shape(p.dims()) {
-                    return Err(Error::Invalid(format!(
-                        "muon depthwise parameter `{name}` has shape {:?}, expected depthwise conv weight `[C > 1, 1, kH, kW]`",
-                        p.dims()
-                    )));
-                }
+                invalid_if!(
+                    g.is_depthwise(pi) && !is_depthwise_conv_shape(p.dims()),
+                    "muon depthwise parameter `{name}` has shape {:?}, expected depthwise conv weight `[C > 1, 1, kH, kW]`",
+                    p.dims()
+                );
             }
         }
         Ok(())

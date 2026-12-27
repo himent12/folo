@@ -277,11 +277,10 @@ impl GradScaler {
     pub fn from_contract(c: &AmpContract) -> Result<Self> {
         let s = GradScaler { c: *c };
         s.validate()?;
-        if s.c.skip_streak > s.c.skipped_steps {
-            return Err(Error::Invalid(format!(
-                "loss scaler state with more skips in a row than in all: {s:?}"
-            )));
-        }
+        invalid_if!(
+            s.c.skip_streak > s.c.skipped_steps,
+            "loss scaler state with more skips in a row than in all: {s:?}"
+        );
         Ok(s)
     }
 

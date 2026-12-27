@@ -58,11 +58,7 @@ impl KvCache {
     /// Truncate the cache to `new_len <= self.len()` (useful for branching rollouts).
     pub fn truncate(&mut self, new_len: usize) -> Result<()> {
         let cur = self.len();
-        if new_len > cur {
-            return Err(Error::Invalid(format!(
-                "KvCache::truncate: new_len ({new_len}) exceeds current len ({cur})"
-            )));
-        }
+        invalid_if!(new_len > cur, "KvCache::truncate: new_len ({new_len}) exceeds current len ({cur})");
         if new_len == 0 {
             self.clear();
         } else if new_len < cur {
@@ -80,39 +76,35 @@ impl KvCache {
         let (bv, hv, _, dv) = v.dims4().map_err(|_| {
             Error::Invalid(format!("KvCache::append: v must be [B, H, T, D], got {:?}", v.dims()))
         })?;
-        if k.dims() != v.dims() {
-            return Err(Error::Invalid(format!(
-                "KvCache::append: k shape {:?} != v shape {:?}",
-                k.dims(),
-                v.dims()
-            )));
-        }
-        if k.dtype() != v.dtype() || k.device() != v.device() {
-            return Err(Error::Invalid(format!(
-                "KvCache::append: k ({}, {:?}) and v ({}, {:?}) must match dtype and device",
-                k.dtype(),
-                k.device(),
-                v.dtype(),
-                v.device()
-            )));
-        }
+        invalid_if!(
+            k.dims() != v.dims(),
+            "KvCache::append: k shape {:?} != v shape {:?}",
+            k.dims(),
+            v.dims()
+        );
+        invalid_if!(
+            k.dtype() != v.dtype() || k.device() != v.device(),
+            "KvCache::append: k ({}, {:?}) and v ({}, {:?}) must match dtype and device",
+            k.dtype(),
+            k.device(),
+            v.dtype(),
+            v.device()
+        );
         match (&self.k, &self.v) {
             (Some(pk), Some(pv)) => {
                 let (bp, hp, _, dp) = pk.dims4()?;
-                if (bp, hp, dp) != (bk, hk, dk) || (bp, hp, dp) != (bv, hv, dv) {
-                    return Err(Error::Invalid(format!(
-                        "KvCache::append: incoming [{bk}, {hk}, _, {dk}] incompatible with cached [{bp}, {hp}, _, {dp}]"
-                    )));
-                }
-                if pk.dtype() != k.dtype() || pk.device() != k.device() {
-                    return Err(Error::Invalid(format!(
-                        "KvCache::append: incoming ({}, {:?}) does not match cached ({}, {:?})",
-                        k.dtype(),
-                        k.device(),
-                        pk.dtype(),
-                        pk.device()
-                    )));
-                }
+                invalid_if!(
+                    (bp, hp, dp) != (bk, hk, dk) || (bp, hp, dp) != (bv, hv, dv),
+                    "KvCache::append: incoming [{bk}, {hk}, _, {dk}] incompatible with cached [{bp}, {hp}, _, {dp}]"
+                );
+                invalid_if!(
+                    pk.dtype() != k.dtype() || pk.device() != k.device(),
+                    "KvCache::append: incoming ({}, {:?}) does not match cached ({}, {:?})",
+                    k.dtype(),
+                    k.device(),
+                    pk.dtype(),
+                    pk.device()
+                );
                 if k.dims()[2] == 0 {
                     Ok((pk.clone(), pv.clone()))
                 } else {
@@ -185,11 +177,10 @@ impl MultiHeadAttentionConfig {
 }
 
 pub(super) fn check_heads(op: &str, dim: usize, num_heads: usize) -> Result<usize> {
-    if dim == 0 || num_heads == 0 || !dim.is_multiple_of(num_heads) {
-        return Err(Error::Invalid(format!(
-            "{op}: dim ({dim}) must be positive and divisible by num_heads ({num_heads})"
-        )));
-    }
+    invalid_if!(
+        dim == 0 || num_heads == 0 || !dim.is_multiple_of(num_heads),
+        "{op}: dim ({dim}) must be positive and divisible by num_heads ({num_heads})"
+    );
     Ok(dim / num_heads)
 }
 
@@ -202,16 +193,16 @@ pub(super) fn check_projections(
     out_proj: &Linear,
 ) -> Result<()> {
     for (name, layer, rows) in [("qkv", qkv, qkv_out), ("out_proj", out_proj, dim)] {
-        if layer.weight.dims() != [rows, dim] {
-            return Err(Error::Invalid(format!(
-                "{op}: {name} weight {:?} does not match [{rows}, {dim}]",
-                layer.weight.dims()
-            )));
-        }
+        invalid_if!(
+            layer.weight.dims() != [rows, dim],
+            "{op}: {name} weight {:?} does not match [{rows}, {dim}]",
+            layer.weight.dims()
+        );
     }
-    if qkv.bias.is_some() != bias || out_proj.bias.is_some() != bias {
-        return Err(Error::Invalid(format!("{op}: qkv/out_proj bias presence must match config.bias")));
-    }
+    invalid_if!(
+        qkv.bias.is_some() != bias || out_proj.bias.is_some() != bias,
+        "{op}: qkv/out_proj bias presence must match config.bias"
+    );
     Ok(())
 }
 
@@ -223,9 +214,10 @@ pub(super) fn check_norms(
     q: &Option<RmsNorm>,
     k: &Option<RmsNorm>,
 ) -> Result<()> {
-    if q.is_some() != enabled || k.is_some() != enabled {
-        return Err(Error::Invalid(format!("{op}: q_norm/k_norm presence must match config.qk_norm")));
-    }
+    invalid_if!(
+        q.is_some() != enabled || k.is_some() != enabled,
+        "{op}: q_norm/k_norm presence must match config.qk_norm"
+    );
     for (name, norm) in [("q_norm", q), ("k_norm", k)] {
         if let Some(norm) = norm
             && norm.dim() != width
@@ -243,23 +235,17 @@ pub(super) fn token_dims(
     rope: Option<&RoPE>,
     rope2d: Option<(&RoPE2d, usize, usize)>,
 ) -> Result<(usize, usize, usize)> {
-    if rope.is_some() && rope2d.is_some() {
-        return Err(Error::Invalid(format!("{op}::forward_with: cannot supply both rope and rope2d")));
-    }
+    invalid_if!(rope.is_some() && rope2d.is_some(), "{op}::forward_with: cannot supply both rope and rope2d");
     let (b, n, d) =
         x.dims3().map_err(|_| Error::Invalid(format!("{op}: expected [B, N, D], got {:?}", x.dims())))?;
-    if d != dim {
-        return Err(Error::Invalid(format!("{op}: input dim {d} does not match layer dim {dim}")));
-    }
+    invalid_if!(d != dim, "{op}: input dim {d} does not match layer dim {dim}");
     Ok((b, n, d))
 }
 
 pub(super) fn spatial_dims(op: &str, x: &Tensor, dim: usize) -> Result<(usize, usize, usize, usize)> {
     let (b, c, h, w) =
         x.dims4().map_err(|_| Error::Invalid(format!("{op}: expected NCHW, got {:?}", x.dims())))?;
-    if c != dim {
-        return Err(Error::Invalid(format!("{op}: input channels {c} != layer dim {dim}")));
-    }
+    invalid_if!(c != dim, "{op}: input channels {c} != layer dim {dim}");
     Ok((b, c, h, w))
 }
 
@@ -522,21 +508,19 @@ impl MultiHeadAttention {
         shift: usize,
     ) -> Result<Tensor> {
         let (b, c, h, w) = spatial_dims("MultiHeadAttention::forward_2d_windowed", x, self.config.dim)?;
-        if h == 0 || w == 0 {
-            return Err(Error::Invalid(format!(
-                "MultiHeadAttention::forward_2d_windowed: spatial dims {h}x{w} must be >= 1"
-            )));
-        }
+        invalid_if!(
+            h == 0 || w == 0,
+            "MultiHeadAttention::forward_2d_windowed: spatial dims {h}x{w} must be >= 1"
+        );
         if window == 0 {
             return Err(Error::Invalid(
                 "MultiHeadAttention::forward_2d_windowed: window must be >= 1".into(),
             ));
         }
-        if shift >= window {
-            return Err(Error::Invalid(format!(
-                "MultiHeadAttention::forward_2d_windowed: shift ({shift}) must be < window ({window})"
-            )));
-        }
+        invalid_if!(
+            shift >= window,
+            "MultiHeadAttention::forward_2d_windowed: shift ({shift}) must be < window ({window})"
+        );
         if h <= window && w <= window {
             return self.forward_2d(x, Some(rope2d));
         }
@@ -604,20 +588,18 @@ fn cyclic_roll(x: &Tensor, dim: usize, shift: usize, len: usize, neg: bool) -> R
 
 pub(super) fn validate_attn_mask(op: &str, mask: &Tensor, target: [usize; 4]) -> Result<()> {
     let dims = mask.dims();
-    if dims.len() > 4 {
-        return Err(Error::Invalid(format!(
-            "{op}: attn_mask rank {} exceeds 4 (target scores shape {target:?})",
-            dims.len()
-        )));
-    }
+    invalid_if!(
+        dims.len() > 4,
+        "{op}: attn_mask rank {} exceeds 4 (target scores shape {target:?})",
+        dims.len()
+    );
     let offset = 4 - dims.len();
     for (i, &md) in dims.iter().enumerate() {
         let td = target[offset + i];
-        if md != 1 && md != td {
-            return Err(Error::Invalid(format!(
-                "{op}: attn_mask shape {dims:?} does not broadcast into scores shape {target:?}"
-            )));
-        }
+        invalid_if!(
+            md != 1 && md != td,
+            "{op}: attn_mask shape {dims:?} does not broadcast into scores shape {target:?}"
+        );
     }
     Ok(())
 }

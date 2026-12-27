@@ -318,7 +318,7 @@ pub fn create_temp_beside(path: &Path) -> Result<(PathBuf, std::fs::File)> {
     .map_err(|e| Error::io(&last, e))
 }
 
-/// [`write`] to `path` atomically via [`create_temp_beside`] and [`rename_over`](super::rename_over).
+/// [`write()`] to `path` atomically via [`create_temp_beside`] and [`rename_over`](super::rename_over).
 pub fn write_file(
     path: &Path,
     metadata: Option<&BTreeMap<String, String>>,
