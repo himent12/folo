@@ -189,7 +189,10 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
     musgd.step(&acc).unwrap();
     assert_eq!(musgd.step_count(), 1);
     for (name, p) in model.named_parameters() {
-        assert_all_finite(&p, &name);
+        assert!(
+            p.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()),
+            "non-finite param `{name}` after MuSgd"
+        );
     }
 
     #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
