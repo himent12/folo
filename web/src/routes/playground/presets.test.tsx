@@ -41,6 +41,13 @@ const useProfiler = (engine: BrowserEngine, options: Partial<PresetProfilerInput
   iouOverride: () => null, sliderIou: () => 0.7, resetIou: () => {}, enhanced: () => false, ...options,
 });
 
+async function expectClearedIou(target: HTMLElement) {
+  expect(findBtn(q(target, '[data-preset-controls]'), /Reset to preset/)).toBeUndefined();
+  expect(btn(q(target, 'section[aria-labelledby="pg-thresholds"]'), /^Reset$/).disabled).toBe(true);
+  await waitUrlSettled();
+  expect(location.hash).not.toContain('iou=');
+}
+
 describe('Playground inference presets & latency-budget profiling', () => {
   it('resolves preset availability, budget validation, cache keys, filter IoU, and URL round-trips', () => {
     expect([parseBudgetMs(''), parseBudgetMs('33.3')]).toEqual([{ value: undefined, error: null }, { value: 33.3, error: null }]);
@@ -480,10 +487,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
     await until(() => seen.at(-1)?.model_id === 'm_fast_n', 'back to m_fast_n');
     expect(seen.at(-1)?.iou).toBeUndefined();
     expect(q<HTMLInputElement>(target, '#pg-iou').value).toBe('0.7');
-    expect(findBtn(controls(), /Reset to preset/)).toBeUndefined();
-    expect(resetThresholdsBtn().disabled).toBe(true);
-    await waitUrlSettled();
-    expect(location.hash).not.toContain('iou=');
+    await expectClearedIou(target);
     cleanupPlayground();
 
     // Direct deep link to an o2o model with stale `&iou=0.5` strips it cleanly
@@ -493,10 +497,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
     expect(seen2.at(-1)?.model_id).toBe('m_shapes_s');
     expect(seen2.at(-1)?.iou).toBeUndefined();
     expect(q(t2, '[data-effective-inference]').textContent).not.toContain('iou');
-    expect(findBtn(q(t2, '[data-preset-controls]'), /Reset to preset/)).toBeUndefined();
-    expect(btn(q(t2, 'section[aria-labelledby="pg-thresholds"]'), /^Reset$/).disabled).toBe(true);
-    await waitUrlSettled();
-    expect(location.hash).not.toContain('iou=');
+    await expectClearedIou(t2);
     cleanupPlayground();
 
     // Deep link to Compare A/B with A=o2o, B=o2m and `&iou=0.5` preserves IoU only for B
@@ -576,10 +577,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
     click(btn(target, 'Compare A/B'));
     flush();
     expect(target.querySelector('#pg-iou')).toBeNull();
-    expect(findBtn(controls(), /Reset to preset/)).toBeUndefined();
-    expect(resetThresholdsBtn().disabled).toBe(true);
-    await waitUrlSettled();
-    expect(location.hash).not.toContain('iou=');
+    await expectClearedIou(target);
 
     // Re-enter Compare with A=m_shapes_s (o2o) and B=m_fast_n (o2m), set IoU=0.55, then switch B to m_shapes_s (o2o+o2o) -> clears stale IoU
     click(btn(target, 'Compare A/B'));
@@ -590,10 +588,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
     await until(() => seen.at(-1)?.model_id === 'm_fast_n' && seen.at(-1)?.iou === 0.55, 'Model B iou=0.55 again');
     setInput(selectB(), 'm_shapes_s', 'change');
     await until(() => target.querySelector('#pg-iou') === null, 'slider hidden for o2o + o2o');
-    expect(findBtn(controls(), /Reset to preset/)).toBeUndefined();
-    expect(resetThresholdsBtn().disabled).toBe(true);
-    await waitUrlSettled();
-    expect(location.hash).not.toContain('iou=');
+    await expectClearedIou(target);
     cleanupPlayground();
 
     // Phone layout: Reset to preset focuses visible #pg-iou-quick inside sheet, not tucked #pg-iou

@@ -458,29 +458,20 @@ describe('Per-class confidence thresholds, candidate floors, ByteTrack threshold
     const numInput = q<HTMLInputElement>(container, '[data-class-threshold-row="0"] input[type="number"]');
     const slider = q<HTMLInputElement>(container, '[data-class-threshold-row="0"] input[type="range"]');
 
-    // Repeated upper-bound clamping: 1.5 -> 1, then 2.5 -> 1 must keep the input synced to "1".
-    setInput(numInput, '1.5', 'change');
-    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([1, '1', '1']);
-    setInput(numInput, '2.5', 'change');
-    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([1, '1', '1']);
+    // Repeated clamps must sync both controls even when the stored override does not change.
+    function commit(value: string, expected: number) {
+      setInput(numInput, value, 'change');
+      expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([expected, String(expected), String(expected)]);
+    }
+    for (const value of ['1.5', '2.5']) commit(value, 1);
+    for (const value of ['-0.5', '-9']) commit(value, 0);
+    commit('0.5', 0.5);
 
-    // Repeated lower-bound clamping: -0.5 -> 0, then -9 -> 0 must keep the input synced to "0".
-    setInput(numInput, '-0.5', 'change');
-    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([0, '0', '0']);
-    setInput(numInput, '-9', 'change');
-    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([0, '0', '0']);
-
-    // Precision rounding and equivalent formatting normalize back to canonical value.
-    setInput(numInput, '0.5', 'change');
-    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([0.5, '0.5', '0.5']);
-    setInput(numInput, '0.50004', 'change');
-    expect([pcc.peek()[0], numInput.value]).toEqual([0.5, '0.5']);
-    setInput(numInput, '0.50', 'change');
-    expect([pcc.peek()[0], numInput.value]).toEqual([0.5, '0.5']);
-
-    // Non-finite or badInput edits keep the existing override and restore displayed text.
-    setInput(numInput, '1e309', 'change');
-    expect([pcc.peek()[0], numInput.value]).toEqual([0.5, '0.5']);
+    // Rounding, equivalent formatting and non-finite input preserve the canonical value.
+    for (const value of ['0.50004', '0.50', '1e309']) {
+      setInput(numInput, value, 'change');
+      expect([pcc.peek()[0], numInput.value]).toEqual([0.5, '0.5']);
+    }
     Object.defineProperty(numInput, 'validity', { configurable: true, value: { badInput: true } });
     setInput(numInput, '', 'change');
     expect([pcc.peek()[0], numInput.value]).toEqual([0.5, '0.5']);
@@ -498,8 +489,7 @@ describe('Per-class confidence thresholds, candidate floors, ByteTrack threshold
     // Already-clamped via slider (1), then entering out-of-range (1.5) stays synced to "1".
     setInput(slider, '1', 'input');
     expect([pcc.peek()[0], numInput.value]).toEqual([1, '1']);
-    setInput(numInput, '1.5', 'change');
-    expect([pcc.peek()[0], slider.value, numInput.value]).toEqual([1, '1', '1']);
+    commit('1.5', 1);
 
     // Clearing via empty or whitespace resets override and normalizes DOM text to "".
     setInput(numInput, '   ', 'change');
