@@ -13,6 +13,43 @@ Three different things in this repository are called "bench":
 | vision benchmarks, the Studio and API feature (stress conditions, plans, leaderboards) | `crates/folo-bench`, `/api/bench/...` | [docs/BENCH.md](../docs/BENCH.md) |
 | Rust speed benchmarks | `crates/<crate>/benches/*.rs`, run with `cargo bench -p <crate> --bench <name>` | [docs/BENCHMARKS.md](../docs/BENCHMARKS.md) |
 
+## Paired COCO AP from saved results
+
+Use [`fusion/paired_ap.py`](fusion/paired_ap.py) with Python 3.10+, NumPy and pycocotools.
+For two existing `folo val --save-json` files from the same split, run just the last command.
+To generate them, keep the validation settings fixed across weights.
+
+```sh
+python -m pip install numpy pycocotools
+folo val --data datasets/coco --model original.folo --save-json original.json
+folo val --data datasets/coco --model candidate.folo --save-json candidate.json
+python bench/fusion/paired_ap.py datasets/coco/annotations/instances_val2017.json original.json candidate.json --draws 300 --seed 2316 > paired.json
+```
+
+The JSON report gives `original.ap_points` and `candidate.ap_points` on a 0–100 scale.
+`delta_ap_points` is candidate minus original on the full split. `delta_ci95_ap_points` holds
+the 2.5th and 97.5th percentiles of the paired differences, with linear interpolation.
+The command evaluates one file at a time and checks that its unweighted match records
+reproduce COCOeval bbox AP (IoU 0.50–0.95, all areas, 100 detections per image and
+category) within `1e-12` on the 0–1 scale.
+
+- Supply the exact split's instances file. Image and category IDs must be nonnegative 64-bit
+  signed integers. Annotation IDs must be positive and unique. Each truth needs positive
+  width, height and `area`, plus `iscrowd` set to 0 or 1.
+  Results are arrays of detections with those image and category IDs, pixel `bbox` values
+  `[x, y, width, height]` and scores in [0, 1]. Zero-size predictions after clipping are retained.
+  An empty array is valid. Missing images count as having no detections, so a partial export
+  cannot be distinguished from missed detections.
+- Each draw samples as many images as the split contains, with replacement, using NumPy
+  `default_rng` over sorted image IDs. Both sets of match records receive the same counts.
+  Weighting the existing matches preserves COCOeval's order for tied scores.
+  The defaults are 300 draws and seed 2316. Draws without eligible ground truth are skipped
+  and `valid_draws` reports how many contributed. The command fails if AP or the interval is undefined.
+- The interval reflects image sampling for these fixed predictions. It assumes independent images
+  and does not measure training variability or correct for model selection on the same split.
+  Full COCO evaluation can require several GB of RAM. For saved `run.py --records` pickles,
+  the existing [`fusion/bootstrap.py`](fusion/bootstrap.py) command is unchanged.
+
 ## Choosing an image size
 
 [`sizing/fit.py`](sizing/fit.py) fits the optional [single-pass size selector](../docs/notes/auto-size.md)

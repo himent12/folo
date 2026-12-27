@@ -193,6 +193,11 @@ that have crowd regions and segmentation-like areas (`crowd_regions`, `bucket_ed
 writes the detections as a COCO results file, so pycocotools can be run on exactly the same boxes (examples/coco
 does that cross-check on val2017).
 
+To compare two such files on the same split, use the
+[paired COCO AP harness](../bench/README.md#paired-coco-ap-from-saved-results).
+It reports candidate minus original in AP points and a 95% percentile interval
+by resampling whole images, including images where both models returned no detections.
+
 ## Differences from Ultralytics' mAP
 
 Measured against **ultralytics 8.4.198**. `bench/parity/ultralytics_port.py` is a numpy port of its `box_iou`,
