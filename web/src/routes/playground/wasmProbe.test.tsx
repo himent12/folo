@@ -15,18 +15,25 @@ const saved = { api: hub.api, mode: hub.mode, features: hub.features };
 afterEach(() => { cleanupPlayground(); hub.api = saved.api; hub.mode = saved.mode; hub.features = saved.features; });
 
 describe('Playground same-origin wasm feature detection (#309)', () => {
-  it('keeps optional module checks offline and forwards other methods and paths', async () => {
+  it('keeps optional checks offline and restores fetch after a later test stub', async () => {
+    const original = globalThis.fetch;
+    mountPlaygroundView(pg);
+    expect(await probeWasm()).toBeNull();
+    expect(await (await fetch('data:text/plain,available')).text()).toBe('available');
+    vi.stubGlobal('fetch', async () => new Response(null, { status: 404 }));
+    cleanupPlayground();
+    expect(globalThis.fetch).toBe(original);
+  });
+
+  it('preserves a plain fetch installed before mounting the route', async () => {
     const forwarded: string[] = [];
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       forwarded.push(`${init?.method ?? 'GET'} ${url}`);
       return new Response(null, { status: 404 });
     });
     mountPlaygroundView(pg);
-    expect(await probeWasm()).toBeNull();
-    expect(forwarded).toEqual([]);
-    await fetch('/folo-wasm/folo_wasm.js');
-    await fetch('/api/system', { method: 'HEAD' });
-    expect(forwarded).toEqual(['GET /folo-wasm/folo_wasm.js', 'HEAD /api/system']);
+    expect(await probeWasm()).toBe(false);
+    expect(forwarded).toEqual(['HEAD /folo-wasm/folo_wasm.js', 'HEAD /folo-wasm/folo_wasm_bg.wasm']);
   });
 
   it('skips HEAD /folo-wasm/* probes when same-origin hub.features already settles web_wasm', async () => {

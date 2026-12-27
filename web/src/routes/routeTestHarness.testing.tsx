@@ -243,18 +243,18 @@ export function useRouteDom(opts: MockOptions, configure: (api: MockApi) => void
   };
 }
 
-// happy-dom otherwise asks localhost:3000 for optional browser inference assets.
-// Treat these two HEAD requests as unavailable for now. Tests of the probe itself
-// provide their own fetch and should still observe every request.
+// Keep the two optional module checks off happy-dom's localhost origin. Any
+// fetch supplied by a test takes precedence, including a plain function.
+const initialFetch = globalThis.fetch;
 function stubWasmAssetChecks() {
-  if (vi.isMockFunction(globalThis.fetch)) return;
-  const fetch = globalThis.fetch.bind(globalThis);
+  if (globalThis.fetch !== initialFetch || vi.isMockFunction(initialFetch)) return;
   const prefix = `${import.meta.env.BASE_URL}folo-wasm/folo_wasm`;
-  vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+  const fallback: typeof fetch = (input, init) => {
     if (init?.method === 'HEAD' && (input === `${prefix}.js` || input === `${prefix}_bg.wasm`))
       return Promise.resolve(new Response(null, { status: 503 }));
-    return fetch(input, init);
-  });
+    return initialFetch.call(globalThis, input, init);
+  };
+  vi.stubGlobal('fetch', fallback);
 }
 
 export function openRoute(
