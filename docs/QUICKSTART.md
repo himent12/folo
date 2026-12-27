@@ -353,6 +353,8 @@ folo serve                      # http://127.0.0.1:7878
   or imported stay in place for matching classes. Choose **Calibrate thresholds** again for the new weights.
 - **Compare models.** Choose **Compare** on Models to see two to four checkpoints side by side. Start from a
   model's own page to use it as the baseline. Choose another baseline or press **B** to cycle through them.
+  Desktop puts **Best** or **Last** before the run name in the picker so you can distinguish checkpoints
+  even when the name is cut short. The tables and exports keep the full model names.
   The first model in `#/models/compare?ids=a,b` is the baseline. Selecting **AP50** adds `&ap=50` to the link.
   On phones the arrows page through the other models. Studio remembers the visible pair in the link
   (for example, `#/models/compare?ids=a,b,c&peer=c`), so Back and Forward restore it.

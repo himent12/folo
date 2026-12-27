@@ -10,6 +10,25 @@ use crate::app::test_helpers::AppHarness;
 use crate::arch::ModelArch;
 use crate::store::{Load, Store};
 
+#[test]
+fn compact_picker_titles_distinguish_run_checkpoints_without_renaming_files() {
+    let name = "sweep comparison acceptance";
+    let mut best = sample_model("m_44c0", &format!("{name}-best"), Arch::N, 0.5, 0.7);
+    best.run_id = Some("run_44c0".into());
+    let mut last = Model { id: "m_44c0-last".into(), name: format!("{name}-last"), ..best.clone() };
+    assert_eq!(picker_title(&best), format!("Best · {name}"));
+    assert_eq!(picker_title(&last), format!("Last · {name}"));
+    last.source = Some(ModelSource::File);
+    assert_eq!(picker_title(&last), last.name);
+    last.source = Some(ModelSource::Published);
+    assert_eq!(picker_title(&last), last.name);
+    best.run_id = None;
+    assert_eq!(picker_title(&best), best.name);
+    best.run_id = Some("run_44c0".into());
+    best.name = "user supplied name".into();
+    assert_eq!(picker_title(&best), best.name);
+}
+
 fn sample_model(id: &str, name: &str, arch: Arch, map50_95: f32, map50: f32) -> Model {
     let base = MockBackend::new(4200, true).models().unwrap().remove(0);
     Model {
