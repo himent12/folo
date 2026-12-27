@@ -40,54 +40,32 @@ api_enums! {
     /// Unified Vision-World (`FoloOmniModel`) architecture scale.
     #[serde(rename_all = "snake_case")]
     [Default, Hash]
-    OmniScale {
-        Tiny => "Tiny unified model for fast tests and lightweight prototyping.",
-        #[default] N => "Nano unified model.",
-        S => "Small unified model.",
-        M => "Medium unified model.",
-        #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
+    OmniScale(ALL, parse) {
+        Tiny = "tiny" => "Tiny unified model for fast tests and lightweight prototyping.",
+        #[default] N = "n" => "Nano unified model.",
+        S = "s" => "Small unified model.",
+        M = "m" => "Medium unified model.",
+        @other #[cfg_attr(feature = "schema", schemars(skip))] Unknown = "unknown" =>
             "A scale this build does not know (from a newer server or client): decodes instead of failing the record. Never sent; not in the schema.",
     }
     /// Training objective mode for a unified Vision-World model.
     #[serde(rename_all = "snake_case")]
     [Default, Hash]
-    OmniTrainMode {
-        #[default] Joint => "Train detection and world-model objectives jointly.",
-        VisionOnly => "Train only the vision detection pathway.",
-        WorldSelfSupervised => "Train only the self-supervised world-model pathway.",
-        #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>
+    OmniTrainMode(ALL, parse) {
+        #[default] Joint = "joint" => "Train detection and world-model objectives jointly.",
+        VisionOnly = "vision_only" => "Train only the vision detection pathway.",
+        WorldSelfSupervised = "world_self_supervised" => "Train only the self-supervised world-model pathway.",
+        @other #[cfg_attr(feature = "schema", schemars(skip))] Unknown = "unknown" =>
             "A training mode this build does not know (from a newer server or client): decodes instead of failing the record. Never sent; not in the schema.",
     }
     /// Image coordinate axis for [`OmniPlanObjective::AlignAxis`].
     #[serde(rename_all = "lowercase")]
     [Hash]
-    OmniAxis {
-        X => "Horizontal (`x`) image axis.",
-        Y => "Vertical (`y`) image axis.",
+    OmniAxis(ALL, parse) {
+        X = "x" => "Horizontal (`x`) image axis.",
+        Y = "y" => "Vertical (`y`) image axis.",
     }
 }
-
-enum_str!(OmniScale [ALL, parse] {
-    Tiny => "tiny",
-    N => "n",
-    S => "s",
-    M => "m",
-} extra {
-    Unknown => "unknown",
-});
-
-enum_str!(OmniTrainMode [ALL, parse] {
-    Joint => "joint",
-    VisionOnly => "vision_only",
-    WorldSelfSupervised => "world_self_supervised",
-} extra {
-    Unknown => "unknown",
-});
-
-enum_str!(OmniAxis [ALL, parse] {
-    X => "x",
-    Y => "y",
-});
 
 api_structs! {
     /// Structural summary and capability flags of a unified Vision-World (`FoloOmniModel`) model.

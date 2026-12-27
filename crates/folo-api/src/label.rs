@@ -69,8 +69,8 @@ api_enums! {
     /// A coding-agent CLI FOLO can ask for labels.
     #[serde(rename_all = "lowercase")]
     [Hash]
-    LabelAgentId {
-        Claude => "Claude Code (`claude`).", Codex => "Codex (`codex`).", Antigravity => "Antigravity (`agy`).",
+    LabelAgentId(ALL, parse) {
+        Claude = "claude" => "Claude Code (`claude`).", Codex = "codex" => "Codex (`codex`).", Antigravity = "antigravity" => "Antigravity (`agy`).",
     }
     /// Whether an agent is working on a [`LabelJob`].
     #[serde(rename_all = "lowercase")]
@@ -82,7 +82,7 @@ api_enums! {
     }
     /// How hard the agent's model thinks per call (the CLIs' reasoning effort).
     #[serde(rename_all = "lowercase")]
-    LabelEffort { Low => "Fewest reasoning tokens.", Medium => "Medium.", High => "Most." }
+    LabelEffort { Low = "low" => "Fewest reasoning tokens.", Medium = "medium" => "Medium.", High = "high" => "Most." }
     /// How an agent run ended.
     #[serde(rename_all = "lowercase")]
     LabelOutcome {
@@ -93,11 +93,11 @@ api_enums! {
     /// Where an image of a [`LabelJob`] stands.
     #[serde(rename_all = "lowercase")]
     [Default, Hash]
-    LabelImageStatus {
-        #[default] Pending => "Not labeled yet.",
-        Labeling => "In an agent call right now (its previous labels, if any, are still in `boxes`).",
-        Labeled => "Labeled (by an agent or by hand).",
-        Failed => "An agent call for it failed while it had no labels; `error` says why. (A labeled image whose call fails stays `labeled`, with an `error`.)",
+    LabelImageStatus(ALL, parse) {
+        #[default] Pending = "pending" => "Not labeled yet.",
+        Labeling = "labeling" => "In an agent call right now (its previous labels, if any, are still in `boxes`).",
+        Labeled = "labeled" => "Labeled (by an agent or by hand).",
+        Failed = "failed" => "An agent call for it failed while it had no labels; `error` says why. (A labeled image whose call fails stays `labeled`, with an `error`.)",
     }
     /// Who drew an image's current boxes.
     #[serde(rename_all = "lowercase")]
@@ -121,12 +121,6 @@ api_enums! {
         All => "Every image, replacing the labels they have (hand-drawn ones too).",
     }
 }
-
-enum_str!(LabelAgentId [ALL, parse] { Claude => "claude", Codex => "codex", Antigravity => "antigravity" });
-enum_str!(LabelEffort { Low => "low", Medium => "medium", High => "high" });
-enum_str!(LabelImageStatus [ALL, parse] {
-    Pending => "pending", Labeling => "labeling", Labeled => "labeled", Failed => "failed",
-});
 
 impl LabelAgentId {
     /// The product name (`Claude Code`, `Codex`, `Antigravity`).

@@ -18,18 +18,18 @@ api_enums! {
     /// [`Model::precision`]: the floating dtype a model's weights are stored in.
     #[serde(rename_all = "lowercase")]
     [Hash]
-    ModelPrecision {
-        F32 => "32-bit floats (training checkpoints, `folo export` without half precision).",
-        F16 => "16-bit floats (`folo-f16` exports).",
+    ModelPrecision(parse) {
+        F32 = "f32" => "32-bit floats (training checkpoints, `folo export` without half precision).",
+        F16 = "f16" => "16-bit floats (`folo-f16` exports).",
     }
     /// Detector architecture (scale).
     [Default, Hash]
-    Arch {
-        #[default] #[serde(rename = "folo-n")] N => "Nano.",
-        #[serde(rename = "folo-s")] S => "Small.",
-        #[serde(rename = "folo-m")] M => "Medium.",
-        #[serde(rename = "folo-l")] L => "Large.",
-        #[serde(rename = "folo-x")] X => "Extra large.",
+    Arch(ALL, parse) {
+        #[default] N = "folo-n" => "Nano.",
+        S = "folo-s" => "Small.",
+        M = "folo-m" => "Medium.",
+        L = "folo-l" => "Large.",
+        X = "folo-x" => "Extra large.",
     }
     /// Export format.
     ExportFormat {
@@ -37,9 +37,6 @@ api_enums! {
         #[serde(rename = "onnx")] Onnx => "ONNX.",
     }
 }
-
-enum_str!(ModelPrecision [parse] { F32 => "f32", F16 => "f16" });
-enum_str!(Arch [ALL, parse] { N => "folo-n", S => "folo-s", M => "folo-m", L => "folo-l", X => "folo-x" });
 
 /// Deserializes [`Model::precision`] leniently: `null` and values this version does not know (a newer server's)
 /// read as `None` instead of failing the whole object.

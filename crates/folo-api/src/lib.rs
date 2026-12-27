@@ -26,28 +26,37 @@ macro_rules! api_structs {
     )*};
 }
 
+// A wire name beside each variant generates its serde rename and the string
+// accessors. A trailing @other variant decodes future values but stays out of ALL and parse.
 macro_rules! api_enums {
     ($(
         $(#[$meta:meta])*
         $([$($extra:ident),*])?
-        $name:ident { $($(#[$vmeta:meta])* $variant:ident $(=> $doc:literal)?),* $(,)? }
+        $name:ident $(($($flag:ident),*))? {
+            $($(#[$vmeta:meta])* $v:ident $(= $wire:literal)? $(=> $doc:literal)?),* $(,)?
+            $(@other $(#[$ometa:meta])* $other:ident = $fallback:literal $(=> $odesc:literal)? $(,)?)?
+        }
     )*) => {$(
         #[derive(Clone, Copy, Debug, PartialEq, Eq, $($($extra,)*)? Serialize, Deserialize)]
         #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         $(#[$meta])*
-        pub enum $name { $($(#[$vmeta])* $(#[doc = $doc])? $variant,)* }
+        pub enum $name {
+            $($(#[$vmeta])* $(#[serde(rename = $wire)])? $(#[doc = $doc])? $v,)*
+            $(#[serde(other, rename = $fallback)] $(#[$ometa])* $(#[doc = $odesc])? $other,)?
+        }
+        api_enums!(@names $name [$($($flag),*)?] { $($v $(=> $wire)?),* } $(extra { $other => $fallback })?);
     )*};
-}
-
-macro_rules! enum_str {
-    ($ty:ident $([$($flag:ident),*])? { $($v:ident => $s:literal),* $(,)? } $(extra { $($ev:ident => $es:literal),* $(,)? })?) => {
+    (@names $ty:ident [] { $($v:ident),* }) => {};
+    (@names $ty:ident [$($flag:ident),*] { $($v:ident => $s:literal),* }
+        $(extra { $ev:ident => $es:literal })?
+    ) => {
         impl $ty {
-            enum_str!(@flags [$($($flag),*)?] $ty { $($v),* });
+            api_enums!(@flags [$($flag),*] $ty { $($v),* });
             /// The wire / serialised name.
             pub fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$v => $s,)*
-                    $($(Self::$ev => $es,)*)?
+                    $(Self::$ev => $es,)?
                 }
             }
         }
@@ -56,14 +65,14 @@ macro_rules! enum_str {
     (@flags [ALL $(, $rest:ident)*] $ty:ident { $($v:ident),* }) => {
         /// Every known variant, in order.
         pub const ALL: [$ty; 0 $(+ { let _ = stringify!($v); 1 })*] = [$($ty::$v),*];
-        enum_str!(@flags [$($rest),*] $ty { $($v),* });
+        api_enums!(@flags [$($rest),*] $ty { $($v),* });
     };
     (@flags [parse $(, $rest:ident)*] $ty:ident { $($v:ident),* }) => {
         /// Parses a wire name.
         pub fn parse(s: &str) -> Option<Self> {
             [$(Self::$v),*].into_iter().find(|v| v.as_str() == s)
         }
-        enum_str!(@flags [$($rest),*] $ty { $($v),* });
+        api_enums!(@flags [$($rest),*] $ty { $($v),* });
     };
 }
 

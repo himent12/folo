@@ -21,19 +21,14 @@ api_enums! {
     /// An axis of the score. docs/BENCH.md defines each one.
     #[serde(rename_all = "snake_case")]
     [Hash]
-    BenchAxis {
-        Accuracy => "mAP@0.5:0.95 on the unchanged images.",
-        Robustness => "The share of that accuracy kept under the plan's conditions.",
-        SelfLabeling => "The share of all objects the contestant labels by itself while at least 9 in 10 of its labels are right.",
-        Calibration => "How well confidence predicts being right (1 − expected calibration error).",
-        Localization => "How tight the boxes of correct detections are.",
+    BenchAxis(ALL) {
+        Accuracy = "accuracy" => "mAP@0.5:0.95 on the unchanged images.",
+        Robustness = "robustness" => "The share of that accuracy kept under the plan's conditions.",
+        SelfLabeling = "self_labeling" => "The share of all objects the contestant labels by itself while at least 9 in 10 of its labels are right.",
+        Calibration = "calibration" => "How well confidence predicts being right (1 − expected calibration error).",
+        Localization = "localization" => "How tight the boxes of correct detections are.",
     }
 }
-
-enum_str!(BenchAxis [ALL] {
-    Accuracy => "accuracy", Robustness => "robustness", SelfLabeling => "self_labeling",
-    Calibration => "calibration", Localization => "localization",
-});
 
 impl BenchAxis {
     /// The axis's share of the score when every axis is measured; the five sum to 1.

@@ -121,21 +121,14 @@ api_enums! {
     /// Qualitative readiness tier assigned to each evaluated real-world capability.
     #[serde(rename_all = "snake_case")]
     [Default, Hash]
-    ReadinessGrade {
-        Ready => "Meets the configured synthetic probe threshold for this capability.",
-        Partial => "Shows usable signal on the synthetic probe but falls short of the Ready threshold.",
-        Weak => "Fails the synthetic capability probe or underperforms the reference baseline.",
+    ReadinessGrade(ALL, parse) {
+        Ready = "ready" => "Meets the configured synthetic probe threshold for this capability.",
+        Partial = "partial" => "Shows usable signal on the synthetic probe but falls short of the Ready threshold.",
+        Weak = "weak" => "Fails the synthetic capability probe or underperforms the reference baseline.",
         #[default]
-        NotEvaluated => "Capability was skipped or had insufficient samples/resolutions to grade.",
+        NotEvaluated = "not_evaluated" => "Capability was skipped or had insufficient samples/resolutions to grade.",
     }
 }
-
-enum_str!(ReadinessGrade [ALL, parse] {
-    Ready => "ready",
-    Partial => "partial",
-    Weak => "weak",
-    NotEvaluated => "not_evaluated",
-});
 
 api_structs! {
     /// Score and readiness verdict for one real-world capability question.

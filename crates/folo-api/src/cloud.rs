@@ -65,15 +65,15 @@ api_enums! {
     /// Where a cloud run is in its lifecycle (docs/CLOUD.md).
     #[serde(rename_all = "lowercase")]
     [Hash, PartialOrd, Ord]
-    CloudPhase {
-        Provisioning => "Asking the provider for an instance.",
-        Booting => "Waiting for the instance and its worker.",
-        Syncing => "Uploading the dataset and weights.",
-        Training => "The worker trains.",
-        Collecting => "Copying the final weights back.",
-        Releasing => "Terminating the instance.",
-        Released => "Done: nothing of the run is left at the provider.",
-        #[serde(other)] Unknown => "A phase this version does not know (a newer server's), so a client still reads the run. Never sent by this version.",
+    CloudPhase(ALL) {
+        Provisioning = "provisioning" => "Asking the provider for an instance.",
+        Booting = "booting" => "Waiting for the instance and its worker.",
+        Syncing = "syncing" => "Uploading the dataset and weights.",
+        Training = "training" => "The worker trains.",
+        Collecting = "collecting" => "Copying the final weights back.",
+        Releasing = "releasing" => "Terminating the instance.",
+        Released = "released" => "Done: nothing of the run is left at the provider.",
+        @other Unknown = "unknown" => "A phase this version does not know (a newer server's), so a client still reads the run. Never sent by this version.",
     }
     /// What an upload becomes.
     #[serde(rename_all = "lowercase")]
@@ -92,11 +92,6 @@ impl CloudInstanceStatus {
         !matches!(self, CloudInstanceStatus::Terminated | CloudInstanceStatus::Lost)
     }
 }
-
-enum_str!(CloudPhase [ALL] {
-    Provisioning => "provisioning", Booting => "booting", Syncing => "syncing", Training => "training",
-    Collecting => "collecting", Releasing => "releasing", Released => "released",
-} extra { Unknown => "unknown" });
 
 /// `POST /api/cloud/connections` body.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

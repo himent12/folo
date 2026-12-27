@@ -40,18 +40,12 @@ api_enums! {
     /// How predicted frames are returned in session responses.
     #[serde(rename_all = "lowercase")]
     [Default, Hash]
-    WorldStepFormat {
-        #[default] Url => "Return a relative URL to fetch the rendered PNG frame.",
-        Base64 => "Embed the rendered PNG frame inline as base64.",
-        None => "Omit frame pixels (return index, dimensions, reward and done only).",
+    WorldStepFormat(ALL, parse) {
+        #[default] Url = "url" => "Return a relative URL to fetch the rendered PNG frame.",
+        Base64 = "base64" => "Embed the rendered PNG frame inline as base64.",
+        None = "none" => "Omit frame pixels (return index, dimensions, reward and done only).",
     }
 }
-
-enum_str!(WorldStepFormat [ALL, parse] {
-    Url => "url",
-    Base64 => "base64",
-    None => "none",
-});
 
 api_structs! {
     /// `POST /api/world/sessions` body.

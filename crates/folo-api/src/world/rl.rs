@@ -10,9 +10,9 @@ pub const WORLD_RL_MAX_ITERATIONS: u32 = 32;
 api_enums! {
     /// Closed set of built-in simulator presets accepted by RL Lab.
     #[serde(rename_all = "snake_case")]
-    WorldRlEnvironment {
-        Arena => "Collect stars in Arena.",
-        Breakout => "Control the paddle in Breakout.",
+    WorldRlEnvironment(ALL, parse) {
+        Arena = "arena" => "Collect stars in Arena.",
+        Breakout = "breakout" => "Control the paddle in Breakout.",
     }
 
     /// Current work or terminal outcome of a seeded experiment.
@@ -32,8 +32,6 @@ api_enums! {
         Unknown => "A phase introduced by a newer server.",
     }
 }
-
-enum_str!(WorldRlEnvironment [ALL, parse] { Arena => "arena", Breakout => "breakout" });
 
 // Serde also accepts externally tagged unit variants as objects. The wire
 // contract accepts just the simulator name.
