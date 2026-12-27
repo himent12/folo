@@ -12,29 +12,23 @@ if str(_HERE) not in sys.path:
 
 import packing  # noqa: E402
 
-EPS = 2**-10
-STRIPS = ("w1x1", "w1x3", "w3x1")
+EPS, STRIPS = 2**-10, ("w1x1", "w1x3", "w3x1")
 
 
 def read(path: Path):
     data = path.read_bytes()
     start, md, header = packing.parse_safetensors_header(data)
-    return md, {name: np.frombuffer(data[start + info["data_offsets"][0] : start + info["data_offsets"][1]],
-                                    packing.TAG_TO_DTYPE[info["dtype"]]).reshape(info["shape"])
-                for name, info in header.items()}
+    return md, {n: np.frombuffer(data[start + s["data_offsets"][0] : start + s["data_offsets"][1]], packing.TAG_TO_DTYPE[s["dtype"]]).reshape(s["shape"]) for n, s in header.items()}
 
 
 def write(path: Path, md: dict, out: dict[str, np.ndarray]):
-    for name, value in out.items():
-        assert value.dtype in (np.float16, np.uint8), name
+    for name, value in out.items(): assert value.dtype in (np.float16, np.uint8), name
     packing.write_safetensors(path, md, out, key=lambda n: (out[n].dtype.itemsize == 1, n), exclusive=True)
 
 
 def bn(bias, gamma, beta):
-    rv = np.arange(1, 0x7C00, dtype="<u2").view("<f2").astype("f")
-    g = np.sqrt(rv + EPS)
-    ok = g == g.astype("<f2")
-    g, rv = g[ok], rv[ok]
+    rv = np.arange(1, 0x7C00, dtype="<u2").view("<f2").astype("f"); g = np.sqrt(rv + EPS)
+    ok = g == g.astype("<f2"); g, rv = g[ok], rv[ok]
     ix = abs(g - abs(gamma[:, None])).argmin(axis=1)
     g, rv, b = g[ix], rv[ix], bias.astype("f")
     mean, target = np.zeros_like(b), beta - b
@@ -50,13 +44,12 @@ def bn(bias, gamma, beta):
 
 
 def model_config(header):
-    cfg = {
+    return {
         "bn_eps": 1e-3, "bn_momentum": 0.03, "dfl_margin": 0, "compact_box": False,
         **dict.fromkeys(("iou_head", "spd_stem", "plus", "fullpad", "mal_bias_prior", "fdr_loops",
                          "mhc_neck", "wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx"), None),
+        **json.loads(header["folo.config"]),
     }
-    cfg.update(json.loads(header["folo.config"]))
-    return cfg
 
 
 def initialize(args):
@@ -70,23 +63,17 @@ def initialize(args):
     if source.get("folo.dtype", "F32") != "F32" or source.get("folo.fused", "false") != "false":
         raise ValueError("expected original unfused F32 weights as second argument")
     del md["folo.fused"]
-    if model_config(source) != model_config(md):
-        raise ValueError("mismatched folo.config")
-    if json.loads(source["folo.classes"]) != json.loads(md["folo.classes"]):
-        raise ValueError("mismatched folo.classes")
-    cfg = json.loads(md["folo.config"])
-    cfg["bn_eps"] = EPS
-    md["folo.config"], md["folo.packing"] = json.dumps(cfg, separators=(",", ":")), "lut1-init"
-    dst = {}
+    if model_config(source) != model_config(md): raise ValueError("mismatched folo.config")
+    if json.loads(source["folo.classes"]) != json.loads(md["folo.classes"]): raise ValueError("mismatched folo.classes")
+    cfg = {**json.loads(md["folo.config"]), "bn_eps": EPS}
+    md["folo.config"], md["folo.packing"], dst = json.dumps(cfg, separators=(",", ":")), "lut1-init", {}
     for k, value in packed.items():
         if k.endswith(".conv.bias") and (p := k[: -len("conv.bias")]) + "bn.weight" in raw:
             conv = p + "conv.weight"
             if p + "w3x3" in raw:
                 dst[p + "w3x3"] = packed[conv]
-                for short in STRIPS:
-                    dst[p + short] = np.empty(0, dtype="u1")
-                if p + "gamma_id" in raw:
-                    dst[p + "gamma_id"] = np.zeros_like(value)
+                for short in STRIPS: dst[p + short] = np.empty(0, dtype="u1")
+                if p + "gamma_id" in raw: dst[p + "gamma_id"] = np.zeros_like(value)
             else:
                 dst[conv] = packed[conv]
             for name, x in zip(("weight", "bias", "running_mean", "running_var"), bn(value, raw[p + "bn.weight"], raw[p + "bn.bias"])):
@@ -94,27 +81,20 @@ def initialize(args):
         elif k.endswith(".conv.weight") and k[: -len("conv.weight")] + "bn.weight" in raw:
             continue
         else:
-            if k not in raw:
-                raise ValueError(f"unexpected weight {k}")
+            if k not in raw: raise ValueError(f"unexpected weight {k}")
             dst[k] = value
-    if dst.keys() != raw.keys():
-        raise ValueError(f"mismatched weight names {set(dst) ^ set(raw)}")
+    if dst.keys() != raw.keys(): raise ValueError(f"mismatched weight names {set(dst) ^ set(raw)}")
     for k, v in dst.items():
         shape = v.shape
         if v.dtype == np.uint8:
-            if v.size:
-                shape = tuple(x for x in struct.unpack_from("<IIII", v, 4) if x)
-            else:
-                assert k.endswith(STRIPS)
-                continue
-        if shape != raw[k].shape:
-            raise ValueError(f"mismatched shape for {k}")
+            if not v.size: assert k.endswith(STRIPS); continue
+            shape = tuple(x for x in struct.unpack_from("<IIII", v, 4) if x)
+        if shape != raw[k].shape: raise ValueError(f"mismatched shape for {k}")
     write(args.dest, md, dst)
     print(args.packed.stat().st_size, "to", args.dest.stat().st_size)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    for name in ("packed", "source", "dest"):
-        p.add_argument(name, type=Path)
+    for name in ("packed", "source", "dest"): p.add_argument(name, type=Path)
     initialize(p.parse_args())

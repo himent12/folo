@@ -18,23 +18,15 @@ def square(coco: Path, annotations: Path, folder: Path):
     """Preserve the JPEGs. Use a private dataset so the validator skips automatic COCO scoring."""
     gt = json.loads(annotations.read_bytes())
     categories, index, _ = coco_categories_map(gt["categories"])
-    ids, names = [c["id"] for c in categories], [c["name"] for c in categories]
-    labels = defaultdict(list)
+    ids, names, labels = [c["id"] for c in categories], [c["name"] for c in categories], defaultdict(list)
     for obj in gt["annotations"]:
-        if not obj["iscrowd"]:
-            labels[obj["image_id"]].append(obj)
-    for part in ("images/val", "labels/val"):
-        (folder / part).mkdir(parents=True)
+        if not obj["iscrowd"]: labels[obj["image_id"]].append(obj)
+    for part in ("images/val", "labels/val"): (folder / part).mkdir(parents=True)
     for img in gt["images"]:
-        stem = f"{img['id']:012}"
-        name = stem + ".jpg"
-        shutil.copyfile(coco / "val2017" / name, folder / "images/val" / name)
-        w, h, lines = img["width"], img["height"], []
-        for obj in labels[img["id"]]:
-            x, y, bw, bh = obj["bbox"]
-            if bw > 0 and bh > 0:
-                row = index[obj["category_id"]], (x + bw / 2) / w, (y + bh / 2) / h, bw / w, bh / h
-                lines.append(" ".join(map(str, row)))
+        stem, w, h = f"{img['id']:012}", img["width"], img["height"]
+        shutil.copyfile(coco / "val2017" / (stem + ".jpg"), folder / "images/val" / (stem + ".jpg"))
+        lines = [" ".join(map(str, (index[o["category_id"]], (x + bw / 2) / w, (y + bh / 2) / h, bw / w, bh / h)))
+                 for o in labels[img["id"]] for x, y, bw, bh in (o["bbox"],) if bw > 0 and bh > 0]
         (folder / "labels/val" / (stem + ".txt")).write_text("\n".join(lines), encoding="utf-8")
     path = folder / "square.yaml"
     path.write_text(json.dumps(dict(path=str(folder), train="images/val", val="images/val", names=names), ensure_ascii=False), encoding="utf-8")
@@ -43,10 +35,8 @@ def square(coco: Path, annotations: Path, folder: Path):
 
 def opencv_version(cv2) -> str:
     """Keep the wheel build when available, also supporting headless and custom builds."""
-    try:
-        return importlib.metadata.version("opencv-python")
-    except importlib.metadata.PackageNotFoundError:
-        return cv2.__version__
+    try: return importlib.metadata.version("opencv-python")
+    except importlib.metadata.PackageNotFoundError: return cv2.__version__
 
 
 def write_predictions(rows, ids, out: Path) -> None:
@@ -54,13 +44,10 @@ def write_predictions(rows, ids, out: Path) -> None:
     with out.open("x", encoding="utf-8") as stream:
         stream.write("[")
         for i, row in enumerate(rows):
-            category = row["category_id"]
-            if not 1 <= category <= len(ids):
+            if not 1 <= (category := row["category_id"]) <= len(ids):
                 raise ValueError(f"Unexpected COCO class index {category}")
             row["category_id"] = ids[category - 1]
-            if i:
-                stream.write(",")
-            stream.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+            stream.write(("," if i else "") + json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
         stream.write("]")
 
 
@@ -72,8 +59,7 @@ def predict(weights, dataset, ids, names, nms, out):
 
     events.enabled = False
     for key in ("sync", "clearml", "comet", "dvc", "mlflow", "raytune", "tensorboard", "wandb", "neptune", "hub"):
-        if key in settings:
-            dict.__setitem__(settings, key, False)
+        if key in settings: dict.__setitem__(settings, key, False)
     cv_version = opencv_version(cv2)
     cv2.setNumThreads(1); torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
@@ -88,31 +74,26 @@ def predict(weights, dataset, ids, names, nms, out):
 
     class Unrounded(DetectionValidator):
         def preprocess(self, batch):
-            if self.batch_i == 0:
-                counts.clear()
+            if self.batch_i == 0: counts.clear()
             return super().preprocess(batch)
 
         def pred_to_json(self, predn, pbatch):
             start = len(self.jdict)
             super().pred_to_json(predn, pbatch)
-            for item, box, score in zip(self.jdict[start:], predn["bboxes"].tolist(), predn["conf"].tolist(), strict=True):
-                x, y, x2, y2 = box
+            for item, (x, y, x2, y2), score in zip(self.jdict[start:], predn["bboxes"].tolist(), predn["conf"].tolist(), strict=True):
                 item.update(bbox=[x, y, x2 - x, y2 - y], score=score)
 
-    hook = detector.model.register_forward_pre_hook(observe)
-    start = time.monotonic()
+    hook, start = detector.model.register_forward_pre_hook(observe), time.monotonic()
     result = detector.val(
-        validator=Unrounded, data=str(dataset), imgsz=640, batch=16, workers=2, rect=False,
-        conf=0.001, iou=0.70, max_det=300, device=0, project=str(out.parent), name="val",
-        plots=False, save_json=True, verbose=False, quantize=None, nms=nms, augment=False,
+        validator=Unrounded, data=str(dataset), imgsz=640, batch=16, workers=2, rect=False, conf=0.001, iou=0.70, max_det=300,
+        device=0, project=str(out.parent), name="val", plots=False, save_json=True, verbose=False, quantize=None, nms=nms, augment=False,
     )
     hook.remove()
     if counts != {f"640x640/torch.float32/{not nms}/False": 5000}:
         raise ValueError(f"Unexpected input shape, precision, head, mode or image count: {counts}")
     rows = json.loads((Path(result.save_dir) / "predictions.json").read_bytes())
     write_predictions(rows, ids, out)
-    if not rows:
-        raise ValueError("No predictions to score on COCO val2017")
+    if not rows: raise ValueError("No predictions to score on COCO val2017")
     return dict(tag=out.stem, version=__version__, torch=str(torch.__version__), nms=nms, sha256=sha256(weights),
                 bytes=weights.stat().st_size, observed=counts, boxes=len(rows), wall=time.monotonic() - start,
                 output_sha256=sha256(out), cv2=cv_version)
@@ -139,16 +120,13 @@ def main():
         ("--work-dir", {"required": True, "type": Path}), ("--model", {"required": True, "choices": ("yolo26n", "yolo26s")}),
         ("--head", {"required": True, "choices": ("e2e", "nms")}),
     ), __doc__)
-    tag = f"{args.model}-640-{args.head}-f32"
-    model, coco = (args.weights / (args.model + ".pt")).resolve(), args.coco.resolve()
+    tag, model, coco = f"{args.model}-640-{args.head}-f32", (args.weights / (args.model + ".pt")).resolve(), args.coco.resolve()
     annotations = coco / "annotations/instances_val2017.json"
-    bench = json.loads(Path(__file__).with_name("results-matched-cpu1.json").read_bytes())
-    if sha256(model) != bench["sha256"][model.name]:
+    if sha256(model) != json.loads(Path(__file__).with_name("results-matched-cpu1.json").read_bytes())["sha256"][model.name]:
         raise ValueError("Use the official v8.4.0 weights from the matched comparison")
     if sha256(annotations) != "e8c7f7908f1d7278341fae127d0da654f102f11bd7b21d8aeefa635b8c810b6f":
         raise ValueError("Expected the COCO 2017 validation annotations")
-    evaluator = importlib.metadata.version("pycocotools")
-    work = args.work_dir.resolve() / tag
+    evaluator, work = importlib.metadata.version("pycocotools"), args.work_dir.resolve() / tag
     work.mkdir(parents=True)
     os.environ.update(YOLO_CONFIG_DIR=str(work / "settings"), MPLCONFIGDIR=str(work / "mpl"), YOLO_OFFLINE="true",
                       YOLO_AUTOINSTALL="false", YOLO_VERBOSE="false", YOLO_TRACKING="false")

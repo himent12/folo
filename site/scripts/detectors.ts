@@ -3,10 +3,7 @@ import { readRepoJson } from './config.ts';
 
 export const detectorSources = ['tools/charts/data.json', 'bench/baselines/results-matched-cpu1.json'];
 
-interface Model {
-  model: string; bytes: number; params: number; gflops: number;
-  rank?: number[]; edges?: number[]; nms?: number[]; e2e?: number[];
-}
+interface Model { model: string; bytes: number; params: number; gflops: number; rank?: number[]; edges?: number[]; nms?: number[]; e2e?: number[] }
 interface TimingRecord {
   device: string; cpu: string; precision: string; rayon_threads: number; torch_threads: number;
   imgsz: number; rect: boolean; batch: number; conf: number; max_det: number;
@@ -19,36 +16,20 @@ export function detectorComparison() {
   const { metrics, rows } = readRepoJson<{ detectors: { metrics: string[]; rows: Model[] } }>(detectorSources[0]).detectors;
   const run = readRepoJson<TimingRecord>(detectorSources[1]);
   if (
-    run.device !== 'cpu' ||
-    !run.cpu.includes('i7-14700KF') ||
-    run.precision !== 'FP32' ||
-    run.rayon_threads !== 1 ||
-    run.torch_threads !== 1 ||
-    run.imgsz !== 640 ||
-    run.rect ||
-    run.batch !== 1 ||
-    run.conf !== 0.25 ||
-    run.max_det !== 300 ||
-    run.folo.fusion !== 'sebf' ||
-    run.folo.score !== 'dfl-rank' ||
-    run.folo.iou !== 0.78 ||
-    run.yolo_nms_iou !== 0.7 ||
-    run.val2017.length !== 64
-  ) {
-    throw new Error('CPU measurements do not match the published comparison settings');
-  }
+    run.device !== 'cpu' || !run.cpu.includes('i7-14700KF') || run.precision !== 'FP32' ||
+    run.rayon_threads !== 1 || run.torch_threads !== 1 || run.imgsz !== 640 || run.rect ||
+    run.batch !== 1 || run.conf !== 0.25 || run.max_det !== 300 || run.folo.fusion !== 'sebf' ||
+    run.folo.score !== 'dfl-rank' || run.folo.iou !== 0.78 || run.yolo_nms_iou !== 0.7 || run.val2017.length !== 64
+  ) throw new Error('CPU measurements do not match the published comparison settings');
 
   const models = rows.flatMap((row) => {
-    const { model, bytes, params, gflops } = row;
-    const folo = model.startsWith('folo-');
+    const { model, bytes, params, gflops } = row, folo = model.startsWith('folo-');
     return (folo ? (['rank', 'edges'] as const) : (['e2e', 'nms'] as const)).map((mode) => {
       const key = `${model}/${mode}`, time = run.measurements[key];
       if (!time) throw new Error(`Missing CPU measurements for ${key}`);
-      const costs = [bytes / 1e6, params / 1e6, gflops, time.median_ms, time.p90_ms];
-      const rounds = time.round_medians_ms, scores = row[mode];
-      if (time.calls !== 512 || rounds.length !== 8 || scores?.length !== metrics.length || ![...scores, ...costs, ...rounds].every(Number.isFinite)) {
+      const costs = [bytes / 1e6, params / 1e6, gflops, time.median_ms, time.p90_ms], rounds = time.round_medians_ms, scores = row[mode];
+      if (time.calls !== 512 || rounds.length !== 8 || scores?.length !== metrics.length || ![...scores, ...costs, ...rounds].every(Number.isFinite))
         throw new Error(`Incomplete benchmark data for ${key}`);
-      }
       return { model, folo, mode, scores, costs, roundMin: Math.min(...rounds), roundMax: Math.max(...rounds) };
     });
   });

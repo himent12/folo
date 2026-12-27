@@ -9,81 +9,48 @@ import unittest
 from pathlib import Path
 
 import _helpers
-
 import folo
-
 
 _PRESETS = (("fast", "fast"), ("balanced", "default"), ("accurate", "accurate"))
 
 
 class TestRealPublishedModels(unittest.TestCase):
     def _require_assets(self) -> Path:
-        d = _helpers.real_checkpoints_dir()
-        if d is None:
-            self.skipTest(
-                "set FOLO_REAL_CHECKPOINTS_DIR to a directory with folo-n.folo, folo-s.folo, and coco_139_rgb.png"
-            )
+        if (d := _helpers.real_checkpoints_dir()) is None:
+            self.skipTest("set FOLO_REAL_CHECKPOINTS_DIR to a directory with folo-n.folo, folo-s.folo, and coco_139_rgb.png")
         return d
 
     def test_exact_box_parity_against_cli_and_golden_on_cpu_and_gpu(self) -> None:
         assets = self._require_assets()
-        img_path = assets / "coco_139_rgb.png"
-        cli = _helpers.find_folo_cli()
+        img_path, cli = assets / "coco_139_rgb.png", _helpers.find_folo_cli()
         has_gpu = any(d.kind == "gpu" for d in folo.devices().devices)
 
         for model_name, expected_family in (("folo-n", "folo"), ("folo-s", "folo2")):
             weights = assets / f"{model_name}.folo"
-
-            # 1. CPU exact parity across fast / balanced / accurate
             with folo.Detector(weights, device="cpu", precision="f32") as det:
-                self.assertEqual(det.info.family, expected_family)
-                self.assertTrue(det.info.coco_fit)
-                self.assertEqual(det.info.checkpoint_profile, "coco_o2m")
-                self.assertEqual(len(det.classes), 80)
-
+                self.assertEqual((det.info.family, det.info.coco_fit, det.info.checkpoint_profile, len(det.classes)),
+                                 (expected_family, True, "coco_o2m", 80))
                 for preset, golden_tag in _PRESETS:
                     res = det.predict(img_path, preset=preset)
                     self.assertGreater(len(res), 0, f"{model_name} {preset} found zero boxes")
-                    self.assertEqual(res.effective.preset, preset)
-                    self.assertEqual(res.effective.refine_edges, preset == "accurate")
-
-                    # Check against golden CLI expectation JSON if present
-                    golden_path = assets / f"{model_name}-{golden_tag}-expect.json"
-                    if golden_path.is_file():
-                        golden = _helpers.prediction_boxes(golden_path.read_text(encoding="utf-8"))
-                        _helpers.assert_boxes_match_json(self, res.boxes, golden, label=f"{model_name}/{preset}/golden")
-
-                    # Check against live `folo predict --json` if CLI binary is present
+                    self.assertEqual((res.effective.preset, res.effective.refine_edges), (preset, preset == "accurate"))
+                    if (gp := assets / f"{model_name}-{golden_tag}-expect.json").is_file():
+                        _helpers.assert_boxes_match_json(self, res.boxes, _helpers.prediction_boxes(gp.read_text("utf-8")), label=f"{model_name}/{preset}/golden")
                     if cli is not None:
-                        boxes = _helpers.cli_boxes(cli, weights, img_path, preset)
-                        _helpers.assert_boxes_match_json(self, res.boxes, boxes, label=f"{model_name}/{preset}/cli")
+                        _helpers.assert_boxes_match_json(self, res.boxes, _helpers.cli_boxes(cli, weights, img_path, preset), label=f"{model_name}/{preset}/cli")
+                    if preset == "balanced" and (PilImage := _helpers.optional_import("PIL.Image")) is not None:
+                        pil_img = PilImage.open(img_path).convert("RGB")
+                        self.assertEqual(det.predict(pil_img, preset="balanced").boxes, res.boxes)
+                        if (np := _helpers.optional_import("numpy")) is not None:
+                            arr = np.asarray(pil_img, dtype=np.uint8)
+                            self.assertEqual(det.predict(arr, preset="balanced").boxes, res.boxes)
+                            self.assertEqual(det.predict(np.ascontiguousarray(arr[:, :, ::-1]), preset="balanced", bgr=True).boxes, res.boxes)
 
-                    # NumPy & PIL interop must match predict_file bit-for-bit on real COCO image!
-                    if preset == "balanced":
-                        PilImage = _helpers.optional_import("PIL.Image")
-                        if PilImage is not None:
-                            pil_img = PilImage.open(img_path).convert("RGB")
-                            self.assertEqual(det.predict(pil_img, preset="balanced").boxes, res.boxes)
-                            np = _helpers.optional_import("numpy")
-                            if np is not None:
-                                arr = np.asarray(pil_img, dtype=np.uint8)
-                                self.assertEqual(det.predict(arr, preset="balanced").boxes, res.boxes)
-                                self.assertEqual(
-                                    det.predict(np.ascontiguousarray(arr[:, :, ::-1]), preset="balanced", bgr=True).boxes,
-                                    res.boxes,
-                                )
-
-                # Feed real detections into Tracker and verify stable track_id across repeated frames
                 bal = det.predict(img_path, preset="balanced")
                 with folo.Tracker() as trk:
-                    t1 = trk.update(bal)
-                    t2 = trk.update(bal)
-                    self.assertEqual(len(t1), len(t2))
-                    self.assertGreater(len(t1), 0)
-                    self.assertEqual([b.track_id for b in t1], [b.track_id for b in t2])
-                    self.assertTrue(all(b.hits == 2 for b in t2))
+                    t1, t2 = trk.update(bal), trk.update(bal)
+                    self.assertTrue(len(t1) == len(t2) > 0 and [b.track_id for b in t1] == [b.track_id for b in t2] and all(b.hits == 2 for b in t2))
 
-            # 2. GPU parity & profiling across fast / balanced / accurate when hardware GPU exists
             if has_gpu:
                 with folo.Detector(weights, device="gpu:0", precision="f32") as gdet:
                     self.assertEqual(gdet.info.device, "gpu:0")
@@ -91,46 +58,31 @@ class TestRealPublishedModels(unittest.TestCase):
                     for preset, golden_tag in _PRESETS:
                         gres = gdet.predict(img_path, preset=preset)
                         self.assertGreaterEqual(len(gres), 10)
-                        golden_path = assets / f"{model_name}-{golden_tag}-expect.json"
-                        if golden_path.is_file():
-                            golden = _helpers.prediction_boxes(golden_path.read_text(encoding="utf-8"))
-                            self.assertEqual(len(gres), len(golden))
-                            self.assertEqual(gres[0].class_id, int(golden[0]["class"]))
+                        if (gp := assets / f"{model_name}-{golden_tag}-expect.json").is_file():
+                            golden = _helpers.prediction_boxes(gp.read_text("utf-8"))
+                            self.assertEqual((len(gres), gres[0].class_id), (len(golden), int(golden[0]["class"])))
                             self.assertAlmostEqual(gres[0].conf, float(golden[0]["score"]), delta=1e-2)
                             self.assertAlmostEqual(gres[0].x1, float(golden[0]["x1"]), delta=2.0)
-
                     prof = gdet.profile(img_path, budget_ms=50.0, warmup=1, repeats=3)
-                    self.assertEqual(prof.device, "gpu:0")
-                    self.assertEqual(prof.checkpoint_profile, "coco_o2m")
-                    self.assertEqual((prof.probe_width, prof.probe_height), (640, 426))
-                    self.assertEqual(len(prof.presets), 3)
+                    self.assertEqual((prof.device, prof.checkpoint_profile, prof.probe_width, prof.probe_height, len(prof.presets)),
+                                     ("gpu:0", "coco_o2m", 640, 426, 3))
                     self.assertIn(prof.recommended, ("fast", "balanced", "accurate"))
-                    for entry in prof.presets:
-                        self.assertGreater(entry.fps, 0.0)
-                        self.assertGreater(entry.mean_detections, 0.0)
+                    self.assertTrue(all(e.fps > 0.0 and e.mean_detections > 0.0 for e in prof.presets))
 
     def test_real_export_preserves_coco_fit_and_200_call_soak(self) -> None:
         assets = self._require_assets()
-        img_path = assets / "coco_139_rgb.png"
-        tmp = _helpers.make_temp_dir("real-export-soak")
+        img_path, tmp = assets / "coco_139_rgb.png", _helpers.make_temp_dir("real-export-soak")
         self.addCleanup(_helpers.remove_temp_dir, tmp)
         for model_name in ("folo-n", "folo-s"):
-            src = assets / f"{model_name}.folo"
             dst = tmp / f"{model_name}-f16.folo"
-            exp = folo.export(src, "folo-f16", dst)
-            self.assertTrue(exp.coco_fit, f"{model_name} folo.coco_fit must survive export")
+            self.assertTrue(folo.export(assets / f"{model_name}.folo", "folo-f16", dst).coco_fit)
             with folo.Detector(dst, device="cpu", precision="f32") as reloaded:
-                self.assertTrue(reloaded.info.coco_fit)
-                self.assertEqual(reloaded.info.checkpoint_profile, "coco_o2m")
-
-        # 200-call memory-lifecycle soak test on real folo-n.folo (GPU if available, else CPU at 320px)
-        has_gpu = any(d.kind == "gpu" for d in folo.devices().devices)
-        dev, imgsz = ("gpu:0", 640) if has_gpu else ("cpu", 320)
+                self.assertEqual((reloaded.info.coco_fit, reloaded.info.checkpoint_profile), (True, "coco_o2m"))
+        dev, imgsz = ("gpu:0", 640) if any(d.kind == "gpu" for d in folo.devices().devices) else ("cpu", 320)
         with folo.Detector(assets / "folo-n.folo", device=dev, precision="f32") as det, folo.Tracker() as trk:
             raw_img = _helpers.synthetic_rgb_bytes(320, 240)
             for i in range(200):
-                src_img = img_path if i % 20 == 0 else (raw_img, 320, 240, 3)
-                trk.update(det.predict(src_img, preset="fast", imgsz=imgsz))
+                trk.update(det.predict(img_path if i % 20 == 0 else (raw_img, 320, 240, 3), preset="fast", imgsz=imgsz))
                 if i % 50 == 49:
                     trk.reset()
 

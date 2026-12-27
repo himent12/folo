@@ -24,6 +24,10 @@ EXPECTED_ABI_VERSION = 1
 _MAX_U32 = 0xFFFFFFFF
 PathLike = Union[str, os.PathLike[str]]
 _H = TypeVar("_H", bound="_NativeHandle")
+_c_vp, _c_cp, _c_i32, _c_u32, _c_u64, _c_f32, _c_f64, _c_sz = (
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_uint32,
+    ctypes.c_uint64, ctypes.c_float, ctypes.c_double, ctypes.c_size_t,
+)
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -38,97 +42,50 @@ def _require_bool(val: Any, *, name: str) -> bool:
 
 class CFoloDetection(ctypes.Structure):
     """Matches ``struct FoloDetection`` in ``crates/folo-ffi/include/folo.h``."""
-
-    _fields_ = [
-        ("x1", ctypes.c_float),
-        ("y1", ctypes.c_float),
-        ("x2", ctypes.c_float),
-        ("y2", ctypes.c_float),
-        ("score", ctypes.c_float),
-        ("class_id", ctypes.c_uint32),
-    ]
+    _fields_ = [("x1", _c_f32), ("y1", _c_f32), ("x2", _c_f32), ("y2", _c_f32), ("score", _c_f32), ("class_id", _c_u32)]
 
 
 class CFoloTiming(ctypes.Structure):
     """Matches ``struct FoloTiming`` in ``crates/folo-ffi/include/folo.h``."""
-
-    _fields_ = [
-        ("preprocess_ms", ctypes.c_double),
-        ("inference_ms", ctypes.c_double),
-        ("postprocess_ms", ctypes.c_double),
-        ("total_ms", ctypes.c_double),
-    ]
+    _fields_ = [("preprocess_ms", _c_f64), ("inference_ms", _c_f64), ("postprocess_ms", _c_f64), ("total_ms", _c_f64)]
 
 
 class CFoloPrediction(ctypes.Structure):
     """Matches ``struct FoloPrediction`` in ``crates/folo-ffi/include/folo.h``."""
-
     _fields_ = [
-        ("width", ctypes.c_uint32),
-        ("height", ctypes.c_uint32),
-        ("detections", ctypes.POINTER(CFoloDetection)),
-        ("num_detections", ctypes.c_size_t),
-        ("timing", CFoloTiming),
-        ("json", ctypes.c_char_p),
+        ("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloDetection)),
+        ("num_detections", _c_sz), ("timing", CFoloTiming), ("json", _c_cp),
     ]
 
 
 class CFoloBatchPrediction(ctypes.Structure):
     """Matches ``struct FoloBatchPrediction`` in ``crates/folo-ffi/include/folo.h``."""
-
-    _fields_ = [
-        ("items", ctypes.POINTER(CFoloPrediction)),
-        ("count", ctypes.c_size_t),
-        ("json", ctypes.c_char_p),
-    ]
+    _fields_ = [("items", ctypes.POINTER(CFoloPrediction)), ("count", _c_sz), ("json", _c_cp)]
 
 
 class CFoloImageView(ctypes.Structure):
     """Matches ``struct FoloImageView`` in ``crates/folo-ffi/include/folo.h``."""
-
     _fields_ = [
-        ("data", ctypes.c_void_p),
-        ("data_len", ctypes.c_size_t),
-        ("width", ctypes.c_uint32),
-        ("height", ctypes.c_uint32),
-        ("channels", ctypes.c_uint32),
-        ("stride_bytes", ctypes.c_size_t),
+        ("data", _c_vp), ("data_len", _c_sz), ("width", _c_u32),
+        ("height", _c_u32), ("channels", _c_u32), ("stride_bytes", _c_sz),
     ]
 
 
 class CFoloTrackedDetection(ctypes.Structure):
     """Matches ``struct FoloTrackedDetection`` in ``crates/folo-ffi/include/folo.h``."""
-
     _fields_ = [
-        ("track_id", ctypes.c_uint64),
-        ("age", ctypes.c_uint32),
-        ("hits", ctypes.c_uint32),
-        ("class_id", ctypes.c_uint32),
-        ("score", ctypes.c_float),
-        ("x1", ctypes.c_float),
-        ("y1", ctypes.c_float),
-        ("x2", ctypes.c_float),
-        ("y2", ctypes.c_float),
+        ("track_id", _c_u64), ("age", _c_u32), ("hits", _c_u32), ("class_id", _c_u32),
+        ("score", _c_f32), ("x1", _c_f32), ("y1", _c_f32), ("x2", _c_f32), ("y2", _c_f32),
     ]
 
 
 class CFoloTrackList(ctypes.Structure):
     """Matches ``struct FoloTrackList`` in ``crates/folo-ffi/include/folo.h``."""
-
-    _fields_ = [
-        ("tracks", ctypes.POINTER(CFoloTrackedDetection)),
-        ("count", ctypes.c_size_t),
-        ("frame_id", ctypes.c_uint64),
-        ("json", ctypes.c_char_p),
-    ]
+    _fields_ = [("tracks", ctypes.POINTER(CFoloTrackedDetection)), ("count", _c_sz), ("frame_id", _c_u64), ("json", _c_cp)]
 
 
 def _platform_lib_name() -> str:
-    if sys.platform == "win32":
-        return "folo_ffi.dll"
-    if sys.platform == "darwin":
-        return "libfolo_ffi.dylib"
-    return "libfolo_ffi.so"
+    return {"win32": "folo_ffi.dll", "darwin": "libfolo_ffi.dylib"}.get(sys.platform, "libfolo_ffi.so")
 
 
 def encode_cstr(value: Optional[str], *, name: str = "string") -> Optional[bytes]:
@@ -168,57 +125,41 @@ def _candidate_paths() -> List[Path]:
     """Returns ordered candidate filesystem paths for the ``folo_ffi`` shared library."""
     lib_name = _platform_lib_name()
     pkg_dir = Path(__file__).resolve().parent
-    candidates: List[Path] = []
-
-    # 1. Bundled wheel locations inside package directory
-    candidates.append(pkg_dir / "_libs" / lib_name)
-    candidates.append(pkg_dir / lib_name)
-
-    # 2. Explicit CARGO_TARGET_DIR build directories (release > fast > debug)
+    candidates = [pkg_dir / "_libs" / lib_name, pkg_dir / lib_name]
     cargo_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
     if cargo_target:
-        ct = Path(cargo_target)
-        for profile in ("release", "fast", "debug"):
-            candidates.append(ct / profile / lib_name)
-
-    # 3. Repository checkout target/ directories relative to this package's own checkout
-    # (never search Path.cwd() ancestors, so an installed package cannot load untrusted native code from CWD)
+        candidates.extend(Path(cargo_target) / p / lib_name for p in ("release", "fast", "debug"))
+    # Never search Path.cwd() ancestors, so an installed package cannot load untrusted native code from CWD.
     for parent in (pkg_dir, *pkg_dir.parents):
         if (parent / "Cargo.toml").is_file() and (parent / "crates" / "folo-ffi").is_dir():
-            for profile in ("release", "fast", "debug"):
-                candidates.append(parent / "target" / profile / lib_name)
+            candidates.extend(parent / "target" / p / lib_name for p in ("release", "fast", "debug"))
             break
-
     return list(dict.fromkeys(candidates))
 
 
-def resolve_library_path(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> Tuple[str, Optional[Path]]:
+def resolve_library_path(lib_path: Optional[PathLike] = None) -> Tuple[str, Optional[Path]]:
     """Resolves the path (or system name) of the ``folo_ffi`` shared library."""
     lib_name = _platform_lib_name()
-
     if lib_path is not None:
-        location = os.fspath(lib_path)
-        reason = "specified FOLO shared library does not exist"
+        location, reason = os.fspath(lib_path), "specified FOLO shared library does not exist"
     else:
-        location = os.environ.get("FOLO_LIB", "").strip()
-        reason = "FOLO_LIB points to a missing library"
+        location, reason = os.environ.get("FOLO_LIB", "").strip(), "FOLO_LIB points to a missing library"
     if lib_path is not None or location:
         raw = Path(location)
         target = raw / lib_name if raw.is_dir() else raw
         if not target.is_file():
             raise FoloLibraryNotFoundError(f"{reason}: {target}")
         resolved = target.resolve()
-        return (str(resolved), resolved)
+        return str(resolved), resolved
 
     searched = _candidate_paths()
     for cand in searched:
         if cand.is_file():
             resolved = cand.resolve()
-            return (str(resolved), resolved)
+            return str(resolved), resolved
 
-    sys_found = ctypes.util.find_library("folo_ffi")
-    if sys_found:
-        return (sys_found, None)
+    if sys_found := ctypes.util.find_library("folo_ffi"):
+        return sys_found, None
 
     searched_str = ", ".join(str(p) for p in searched[:8])
     raise FoloLibraryNotFoundError(
@@ -236,77 +177,68 @@ class FoloLib:
             self._cdll = ctypes.CDLL(path)
         except OSError as exc:
             raise FoloLibraryNotFoundError(f"failed to load {path}: {exc}") from exc
-
         self._bind_symbols()
         abi = int(self.folo_abi_version())
         if abi != EXPECTED_ABI_VERSION:
             raise FoloAbiMismatchError(
-                f"folo_ffi ABI version mismatch: Python SDK expects {EXPECTED_ABI_VERSION}, "
-                f"but {path} reports {abi}"
+                f"folo_ffi ABI version mismatch: Python SDK expects {EXPECTED_ABI_VERSION}, but {path} reports {abi}"
             )
 
     def _bind_symbols(self) -> None:
-        lib = self._cdll
-        vp, cp, i32, u32, sz = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_uint32, ctypes.c_size_t
+        vp, cp, i32, u32, sz = _c_vp, _c_cp, _c_i32, _c_u32, _c_sz
         p_vp, p_img, p_det = ctypes.POINTER(vp), ctypes.POINTER(CFoloImageView), ctypes.POINTER(CFoloDetection)
         p_pred, p_batch, p_trk = (
-            ctypes.POINTER(CFoloPrediction),
-            ctypes.POINTER(CFoloBatchPrediction),
-            ctypes.POINTER(CFoloTrackList),
+            ctypes.POINTER(CFoloPrediction), ctypes.POINTER(CFoloBatchPrediction), ctypes.POINTER(CFoloTrackList),
         )
         pp_pred, pp_batch, pp_trk = ctypes.POINTER(p_pred), ctypes.POINTER(p_batch), ctypes.POINTER(p_trk)
-
-        def bind(name: str, argtypes: List[Any], restype: Any) -> Any:
+        specs = (
+            ("folo_abi_version", [], u32),
+            ("folo_version", [], cp),
+            ("folo_last_error", [], cp),
+            ("folo_last_error_code", [], cp),
+            ("folo_clear_error", [], None),
+            ("folo_string_free", [vp], None),
+            ("folo_devices_json", [p_vp], i32),
+            ("folo_detector_load", [cp, cp, p_vp], i32),
+            ("folo_detector_info_json", [vp, p_vp], i32),
+            ("folo_detector_free", [vp], None),
+            ("folo_detector_predict_file", [vp, cp, cp, pp_pred], i32),
+            ("folo_detector_predict_rgb", [vp, vp, sz, u32, u32, cp, pp_pred], i32),
+            ("folo_detector_predict_rgba", [vp, vp, sz, u32, u32, cp, pp_pred], i32),
+            ("folo_detector_predict_image", [vp, p_img, cp, pp_pred], i32),
+            ("folo_detector_predict_batch_files", [vp, ctypes.POINTER(cp), sz, cp, pp_batch], i32),
+            ("folo_detector_predict_batch_rgb", [vp, p_img, sz, cp, pp_batch], i32),
+            ("folo_prediction_free", [p_pred], None),
+            ("folo_batch_prediction_free", [p_batch], None),
+            ("folo_detector_profile_file", [vp, cp, cp, p_vp], i32),
+            ("folo_detector_profile_rgb", [vp, vp, sz, u32, u32, cp, p_vp], i32),
+            ("folo_tracker_new", [cp, p_vp], i32),
+            ("folo_tracker_update", [vp, p_det, sz, pp_trk], i32),
+            ("folo_tracker_reset", [vp], i32),
+            ("folo_tracker_free", [vp], None),
+            ("folo_track_list_free", [p_trk], None),
+            ("folo_export", [cp, cp, cp, cp, p_vp], i32),
+        )
+        for name, argtypes, restype in specs:
             try:
-                fn = getattr(lib, name)
+                fn = getattr(self._cdll, name)
             except AttributeError as exc:
                 raise FoloLibraryNotFoundError(
                     f"loaded library {self.path} is missing required symbol `{name}`"
                 ) from exc
             fn.argtypes, fn.restype = argtypes, restype
-            return fn
-
-        # Version, diagnostics, and heap string cleanup
-        self.folo_abi_version = bind("folo_abi_version", [], u32)
-        self.folo_version = bind("folo_version", [], cp)
-        self.folo_last_error = bind("folo_last_error", [], cp)
-        self.folo_last_error_code = bind("folo_last_error_code", [], cp)
-        self.folo_clear_error = bind("folo_clear_error", [], None)
-        self.folo_string_free = bind("folo_string_free", [vp], None)
-        # Devices
-        self.folo_devices_json = bind("folo_devices_json", [p_vp], i32)
-        # Detector lifecycle, inference, and profiling
-        self.folo_detector_load = bind("folo_detector_load", [cp, cp, p_vp], i32)
-        self.folo_detector_info_json = bind("folo_detector_info_json", [vp, p_vp], i32)
-        self.folo_detector_free = bind("folo_detector_free", [vp], None)
-        self.folo_detector_predict_file = bind("folo_detector_predict_file", [vp, cp, cp, pp_pred], i32)
-        self.folo_detector_predict_rgb = bind("folo_detector_predict_rgb", [vp, vp, sz, u32, u32, cp, pp_pred], i32)
-        self.folo_detector_predict_rgba = bind("folo_detector_predict_rgba", [vp, vp, sz, u32, u32, cp, pp_pred], i32)
-        self.folo_detector_predict_image = bind("folo_detector_predict_image", [vp, p_img, cp, pp_pred], i32)
-        self.folo_detector_predict_batch_files = bind("folo_detector_predict_batch_files", [vp, ctypes.POINTER(cp), sz, cp, pp_batch], i32)
-        self.folo_detector_predict_batch_rgb = bind("folo_detector_predict_batch_rgb", [vp, p_img, sz, cp, pp_batch], i32)
-        self.folo_prediction_free = bind("folo_prediction_free", [p_pred], None)
-        self.folo_batch_prediction_free = bind("folo_batch_prediction_free", [p_batch], None)
-        self.folo_detector_profile_file = bind("folo_detector_profile_file", [vp, cp, cp, p_vp], i32)
-        self.folo_detector_profile_rgb = bind("folo_detector_profile_rgb", [vp, vp, sz, u32, u32, cp, p_vp], i32)
-        # ByteTrack multi-object tracker
-        self.folo_tracker_new = bind("folo_tracker_new", [cp, p_vp], i32)
-        self.folo_tracker_update = bind("folo_tracker_update", [vp, p_det, sz, pp_trk], i32)
-        self.folo_tracker_reset = bind("folo_tracker_reset", [vp], i32)
-        self.folo_tracker_free = bind("folo_tracker_free", [vp], None)
-        self.folo_track_list_free = bind("folo_track_list_free", [p_trk], None)
-        # Model export
-        self.folo_export = bind("folo_export", [cp, cp, cp, cp, p_vp], i32)
+            setattr(self, name, fn)
 
     def check(self, rc: int) -> None:
         """Raises the matching :class:`FoloError` subclass if ``rc != FOLO_OK``."""
         if rc == FoloStatus.OK:
             return
-        raw_msg = self.folo_last_error()
-        raw_code = self.folo_last_error_code()
-        msg = raw_msg.decode("utf-8", errors="replace") if raw_msg else None
-        code = raw_code.decode("utf-8", errors="replace") if raw_code else None
-        raise error_for_status(int(rc), msg, code)
+        raw_msg, raw_code = self.folo_last_error(), self.folo_last_error_code()
+        raise error_for_status(
+            int(rc),
+            raw_msg.decode("utf-8", errors="replace") if raw_msg else None,
+            raw_code.decode("utf-8", errors="replace") if raw_code else None,
+        )
 
     def _checked_result(self, rc: int, ptr: Any, operation: str) -> Any:
         """Borrow a result inside its caller's matching try/finally free."""
@@ -344,16 +276,13 @@ _LIB_LOCK = threading.Lock()
 _LIB_CACHE: Dict[str, FoloLib] = {}
 
 
-def get_lib(lib_path: Optional[Union[str, os.PathLike[str]]] = None) -> FoloLib:
+def get_lib(lib_path: Optional[PathLike] = None) -> FoloLib:
     """Returns a cached, ABI-verified :class:`FoloLib` instance."""
     resolved, _ = resolve_library_path(lib_path)
     with _LIB_LOCK:
-        cached = _LIB_CACHE.get(resolved)
-        if cached is not None:
-            return cached
-        loaded = FoloLib(resolved)
-        _LIB_CACHE[resolved] = loaded
-        return loaded
+        if resolved not in _LIB_CACHE:
+            _LIB_CACHE[resolved] = FoloLib(resolved)
+        return _LIB_CACHE[resolved]
 
 
 class _NativeHandle:
@@ -362,9 +291,7 @@ class _NativeHandle:
     def __init__(self, lib: FoloLib, kind: str, free: Callable[[ctypes.c_void_p], None]) -> None:
         self._lock = threading.RLock()
         self._handle: Optional[ctypes.c_void_p] = None
-        self._lib = lib
-        self._kind = kind
-        self._free = free
+        self._lib, self._kind, self._free = lib, kind, free
 
     def _open(self, fn: Callable[..., int], *args: Any) -> None:
         handle = ctypes.c_void_p()
@@ -388,12 +315,10 @@ class _NativeHandle:
 
     def close(self) -> None:
         """Releases the underlying native handle (idempotent)."""
-        lock = getattr(self, "_lock", None)
-        if lock is None:
+        if (lock := getattr(self, "_lock", None)) is None:
             return
         with lock:
-            handle = self._handle
-            self._handle = None
+            handle, self._handle = self._handle, None
             if handle is not None and handle.value:
                 self._free(handle)
 
