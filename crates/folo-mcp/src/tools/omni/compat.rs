@@ -66,11 +66,9 @@ fn check_action_compat(meta: &OmniWeightsMeta, ds: &InspectedWorld, issues: &mut
             (D { num_actions: m }, D { num_actions: d }) => {
                 format!("discrete action count mismatch: model expects {m} actions, dataset defines {d}")
             }
-            (C { dim: m }, C { dim: d }) => {
-                format!(
-                    "continuous action dimension mismatch: model expects dim={m}, dataset defines dim={d}"
-                )
-            }
+            (C { dim: m }, C { dim: d }) => format!(
+                "continuous action dimension mismatch: model expects dim={m}, dataset defines dim={d}"
+            ),
             (D { num_actions: m }, C { dim: d }) => {
                 format!("action kind mismatch: model expects discrete[{m}], dataset defines continuous[{d}]")
             }
@@ -78,11 +76,7 @@ fn check_action_compat(meta: &OmniWeightsMeta, ds: &InspectedWorld, issues: &mut
                 format!("action kind mismatch: model expects continuous[{m}], dataset defines discrete[{d}]")
             }
         };
-        issues.err(
-            "action_space",
-            msg,
-            "use a world dataset with a matching action_space or initialize a new Omni checkpoint for this action space",
-        );
+        issues.err("action_space", msg, "use a world dataset with a matching action_space or initialize a new Omni checkpoint for this action space");
         return false;
     }
 
@@ -177,22 +171,25 @@ fn validate_sidecar_alignment(
     }
     if let Some(ep_id) = first_missing {
         let extra = more_suffix(missing_eps);
-        if require_all_episodes {
+        let (sev, msg, hint) = if require_all_episodes {
             ok = false;
-            issues.err(
-                "box_sidecar",
-                format!("{split_name}_boxes.json is missing episode {ep_id:?}{extra} (joint training requires boxes for every train episode)"),
+            (
+                CompatSeverity::Error,
+                format!(
+                    "{split_name}_boxes.json is missing episode {ep_id:?}{extra} (joint training requires boxes for every train episode)"
+                ),
                 format!("regenerate `{split_name}_boxes.json` covering all {split_name} episodes"),
-            );
+            )
         } else {
-            issues.warn(
-                "box_sidecar",
+            (
+                CompatSeverity::Warning,
                 format!("{split_name}_boxes.json is missing episode {ep_id:?}{extra}"),
                 format!(
                     "regenerate `{split_name}_boxes.json` so all {split_name} episodes have detection labels"
                 ),
-            );
-        }
+            )
+        };
+        issues.push(sev, "box_sidecar", msg, hint);
     }
     ok
 }

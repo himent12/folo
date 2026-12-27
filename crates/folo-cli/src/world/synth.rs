@@ -83,20 +83,13 @@ pub(crate) fn synth_done_json(
 ) -> serde_json::Value {
     let ([ep_train, ep_val], [fr_train, fr_val]) = (written.episodes, written.frames);
     json!({
-        "event": "done",
-        "path": json::path(&written.root),
-        "manifest_path": json::path(&written.manifest_path),
-        "environment": env_name,
-        "format": format,
-        "codec": written.manifest.codec,
-        "resolution": written.manifest.resolution,
-        "fps": written.manifest.fps,
-        "seed": seed,
+        "event": "done", "path": json::path(&written.root), "manifest_path": json::path(&written.manifest_path),
+        "environment": env_name, "format": format, "codec": written.manifest.codec,
+        "resolution": written.manifest.resolution, "fps": written.manifest.fps, "seed": seed,
         "action_space": written.manifest.action_space,
         "episodes": { "train": ep_train, "val": ep_val, "total": ep_train + ep_val },
         "frames": { "train": fr_train, "val": fr_val, "total": fr_train + fr_val },
-        "shards": { "train": written.shards[0], "val": written.shards[1] },
-        "seconds": secs,
+        "shards": { "train": written.shards[0], "val": written.shards[1] }, "seconds": secs,
     })
 }
 

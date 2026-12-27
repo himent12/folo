@@ -245,21 +245,25 @@ pub fn list(store: &dyn Store, keep: &dyn Fn(&str) -> bool) -> Result<Vec<Resour
         ));
     }
     for r in store.list_runs()? {
-        out.push(json_res(
-            FoloUri::Run(r.id.clone()),
-            format!("run {}", r.name),
-            format!("{}: status and progress (subscribable)", r.id),
-        ));
-        out.push(json_res(
-            FoloUri::Metrics(r.id.clone()),
-            format!("metrics of {}", r.name),
-            format!("{}: full step and epoch history (subscribable)", r.id),
-        ));
-        out.push(json_res(
-            FoloUri::Epochs(r.id.clone()),
-            format!("epochs of {}", r.name),
-            format!("{}: epoch history only, no steps (subscribable)", r.id),
-        ));
+        for (uri, name, desc) in [
+            (
+                FoloUri::Run(r.id.clone()),
+                format!("run {}", r.name),
+                format!("{}: status and progress (subscribable)", r.id),
+            ),
+            (
+                FoloUri::Metrics(r.id.clone()),
+                format!("metrics of {}", r.name),
+                format!("{}: full step and epoch history (subscribable)", r.id),
+            ),
+            (
+                FoloUri::Epochs(r.id.clone()),
+                format!("epochs of {}", r.name),
+                format!("{}: epoch history only, no steps (subscribable)", r.id),
+            ),
+        ] {
+            out.push(json_res(uri, name, desc));
+        }
     }
     out.push(json_res(
         FoloUri::Throughput,
@@ -267,14 +271,18 @@ pub fn list(store: &dyn Store, keep: &dyn Fn(&str) -> bool) -> Result<Vec<Resour
         "measured training and inference speed on this server, with docs/BENCHMARKS.md reference rows",
     ));
     if let Ok(worlds) = store.worlds() {
-        out.push(json_res(
-            FoloUri::WorldEnvs,
-            "world envs",
-            "built-in world simulation environments (arena, breakout, drive)",
-        ));
-        out.push(json_res(FoloUri::WorldDatasets, "world datasets", "registered world episode datasets"));
-        out.push(json_res(FoloUri::WorldRuns, "world runs", "world model training runs"));
-        out.push(json_res(FoloUri::WorldModels, "world models", "trained world models"));
+        for (uri, name, desc) in [
+            (
+                FoloUri::WorldEnvs,
+                "world envs",
+                "built-in world simulation environments (arena, breakout, drive)",
+            ),
+            (FoloUri::WorldDatasets, "world datasets", "registered world episode datasets"),
+            (FoloUri::WorldRuns, "world runs", "world model training runs"),
+            (FoloUri::WorldModels, "world models", "trained world models"),
+        ] {
+            out.push(json_res(uri, name, desc));
+        }
         if let Ok(runs) = worlds.list_runs() {
             for r in runs {
                 out.push(json_res(
@@ -297,74 +305,27 @@ pub fn list(store: &dyn Store, keep: &dyn Fn(&str) -> bool) -> Result<Vec<Resour
 }
 
 /// The resource templates.
+#[rustfmt::skip]
 pub fn templates() -> Vec<ResourceTemplate> {
     let docs_desc = doc_names_description();
+    let (json, jpeg) = ("application/json", "image/jpeg");
     [
-        ("folo://datasets/{id}", "dataset", "A dataset with statistics.", "application/json"),
-        (
-            "folo://datasets/{id}/images/{image_id}{?size}",
-            "dataset image",
-            "The image as a JPEG whose long side is at most 512 px (`?size=16..2048`), or the original file \
-             (`?size=original`, JPEG / PNG), for looking at it.",
-            "image/jpeg",
-        ),
-        (
-            "folo://runs/{id}",
-            "run",
-            "{ run, last_step, last_epoch, revision }; subscribable (at most one update per second).",
-            "application/json",
-        ),
-        ("folo://runs/{id}/metrics", "run metrics", "Full step and epoch history; subscribable.", "application/json"),
-        (
-            "folo://runs/{id}/epochs",
-            "run epochs",
-            "{ epochs, last_step }: the epoch history without per-step records (about 1 KB per epoch); subscribable.",
-            "application/json",
-        ),
-        (
-            "folo://runs/{id}/samples/{epoch}{?tile}",
-            "validation samples",
-            "Validation samples of an epoch as an annotated JPEG grid (truth white, predictions in class colours), \
-             4 cells of 160 px per row (`?tile=64..512`).",
-            "image/jpeg",
-        ),
-        ("folo://predictions/{batch_id}", "batch predictions", "Per-image boxes of a predict_batch call.", "application/json"),
-        (
-            "folo://system/throughput",
-            "throughput",
-            "The GET /api/system/throughput table: training img/s per (device, arch, imgsz, batch, amp) and predict \
-             latency, each row `measured` on this server or a docs/BENCHMARKS.md `reference`.",
-            "application/json",
-        ),
-        (
-            "folo://estimate/{dataset_id}{?arch,epochs,batch,imgsz,device,amp}",
-            "run estimate",
-            "How long a training run would take (POST /api/runs/estimate; TrainConfig defaults for what is left \
-             out): est_epoch_s, est_total_s with a range, est_peak_vram_bytes, source and confidence.",
-            "application/json",
-        ),
+        ("folo://datasets/{id}", "dataset", "A dataset with statistics.", json),
+        ("folo://datasets/{id}/images/{image_id}{?size}", "dataset image", "The image as a JPEG whose long side is at most 512 px (`?size=16..2048`), or the original file (`?size=original`, JPEG / PNG), for looking at it.", jpeg),
+        ("folo://runs/{id}", "run", "{ run, last_step, last_epoch, revision }; subscribable (at most one update per second).", json),
+        ("folo://runs/{id}/metrics", "run metrics", "Full step and epoch history; subscribable.", json),
+        ("folo://runs/{id}/epochs", "run epochs", "{ epochs, last_step }: the epoch history without per-step records (about 1 KB per epoch); subscribable.", json),
+        ("folo://runs/{id}/samples/{epoch}{?tile}", "validation samples", "Validation samples of an epoch as an annotated JPEG grid (truth white, predictions in class colours), 4 cells of 160 px per row (`?tile=64..512`).", jpeg),
+        ("folo://predictions/{batch_id}", "batch predictions", "Per-image boxes of a predict_batch call.", json),
+        ("folo://system/throughput", "throughput", "The GET /api/system/throughput table: training img/s per (device, arch, imgsz, batch, amp) and predict latency, each row `measured` on this server or a docs/BENCHMARKS.md `reference`.", json),
+        ("folo://estimate/{dataset_id}{?arch,epochs,batch,imgsz,device,amp}", "run estimate", "How long a training run would take (POST /api/runs/estimate; TrainConfig defaults for what is left out): est_epoch_s, est_total_s with a range, est_peak_vram_bytes, source and confidence.", json),
         ("folo://docs/{name}", "docs", docs_desc.as_str(), "text/markdown"),
-        (
-            "folo://world/envs",
-            "world envs",
-            "Built-in simulation environments (arena, breakout, drive) and their action spaces.",
-            "application/json",
-        ),
-        ("folo://world/datasets", "world datasets", "Registered world episode datasets.", "application/json"),
-        ("folo://world/runs", "world runs", "World model training runs.", "application/json"),
-        (
-            "folo://world/runs/{id}",
-            "world run",
-            "{ run, metrics, metrics_total, metrics_truncated }: one world training run with its tail-capped step and epoch history.",
-            "application/json",
-        ),
-        ("folo://world/models", "world models", "Trained world models.", "application/json"),
-        (
-            "folo://world/sessions/{id}/frame/{key}",
-            "world session frame",
-            "Cached PNG frame produced by an interactive world session (open, step, reset, or rollout).",
-            "image/png",
-        ),
+        ("folo://world/envs", "world envs", "Built-in simulation environments (arena, breakout, drive) and their action spaces.", json),
+        ("folo://world/datasets", "world datasets", "Registered world episode datasets.", json),
+        ("folo://world/runs", "world runs", "World model training runs.", json),
+        ("folo://world/runs/{id}", "world run", "{ run, metrics, metrics_total, metrics_truncated }: one world training run with its tail-capped step and epoch history.", json),
+        ("folo://world/models", "world models", "Trained world models.", json),
+        ("folo://world/sessions/{id}/frame/{key}", "world session frame", "Cached PNG frame produced by an interactive world session (open, step, reset, or rollout).", "image/png"),
     ]
     .into_iter()
     .map(|(uri, name, desc, mime)| ResourceTemplate::new(uri, name).with_description(desc).with_mime_type(mime))

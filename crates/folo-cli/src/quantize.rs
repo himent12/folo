@@ -185,19 +185,11 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
     });
     let secs = t.elapsed().as_secs_f64();
     out.record(&json!({
-        "path": folo_api::json::path(&output),
-        "bytes": bytes,
-        "images": n,
-        "imgsz": imgsz,
-        "method": method_name,
-        "tail": (args.method == QuantMethodArg::Percentile).then_some(args.tail),
-        "boundaries": cal.ranges.len(),
-        "f32_policy": policy_name,
-        "sensitivity_policy": sensitivity_policy,
-        "f32_convs": cal.f32_convs,
-        "f32_mac_fraction": f32_mac_fraction,
-        "f32_layers": f32_layers,
-        "seconds": secs,
+        "path": folo_api::json::path(&output), "bytes": bytes, "images": n, "imgsz": imgsz,
+        "method": method_name, "tail": (args.method == QuantMethodArg::Percentile).then_some(args.tail),
+        "boundaries": cal.ranges.len(), "f32_policy": policy_name,
+        "sensitivity_policy": sensitivity_policy, "f32_convs": cal.f32_convs,
+        "f32_mac_fraction": f32_mac_fraction, "f32_layers": f32_layers, "seconds": secs,
     }));
     let f32_note = if cal.f32_convs.is_empty() {
         format!("0 f32 convs ({policy_name})")

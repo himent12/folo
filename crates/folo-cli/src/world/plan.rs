@@ -469,15 +469,10 @@ fn run_plan_workload<W: WorldModel + 'static>(
         episode_returns.push(ep_ret);
         episode_steps.push(ep_steps);
         out.record(&json!({
-            "event": "episode",
-            "episode": ep,
-            "seed": ep_seed,
-            "steps": ep_steps,
-            "decisions": ep_decisions,
-            "return": ep_ret,
+            "event": "episode", "episode": ep, "seed": ep_seed, "steps": ep_steps,
+            "decisions": ep_decisions, "return": ep_ret,
             "mean_planning_ms": if ep_decisions > 0 { ep_plan_ms / ep_decisions as f64 } else { 0.0 },
-            "random_return": rand_ret,
-            "return_gain": rand_ret.map(|r| ep_ret - r),
+            "random_return": rand_ret, "return_gain": rand_ret.map(|r| ep_ret - r),
         }));
     }
 
@@ -521,19 +516,11 @@ fn emit_summary(
     let return_gain = random_mean_return.map(|r| mean_return - r);
 
     let mut rec = json!({
-        "event": "done",
-        "model": json::path(&args.model),
-        "vae": args.vae.as_deref().map(json::path),
-        "latent_space": meta.model.latent_space,
-        "source": source_kind,
-        "env": env_name,
-        "frames": args.frames.as_deref().map(json::path),
-        "device": device_label(device),
-        "solver": solver_name(solver),
-        "denoise_steps": denoise_steps,
-        "planner": s.planner_name,
-        "horizon": planner_cfg.horizon,
-        "action_repeat": planner_cfg.action_repeat,
+        "event": "done", "model": json::path(&args.model), "vae": args.vae.as_deref().map(json::path),
+        "latent_space": meta.model.latent_space, "source": source_kind, "env": env_name,
+        "frames": args.frames.as_deref().map(json::path), "device": device_label(device),
+        "solver": solver_name(solver), "denoise_steps": denoise_steps, "planner": s.planner_name,
+        "horizon": planner_cfg.horizon, "action_repeat": planner_cfg.action_repeat,
         "branches": match planner_cfg.kind {
             PlannerKind::Exhaustive => planner_cfg.max_branches,
             PlannerKind::BeamSearch => match action_space {
@@ -546,23 +533,17 @@ fn emit_summary(
             ActionSpace::Discrete { names } => names.len(),
             ActionSpace::Continuous { .. } => planner_cfg.continuous_branch_factor,
         },
-        "beam_width": planner_cfg.beam_width,
-        "iterations": planner_cfg.iterations,
-        "discount": planner_cfg.discount,
-        "warm_start": planner_cfg.warm_start,
-        "episodes": s.episode_returns.len(),
-        "steps": args.steps,
-        "total_decisions": s.total_decisions,
-        "mean_steps": s.episode_steps.iter().sum::<usize>() as f64 / ep_n,
-        "mean_return": mean_return,
+        "beam_width": planner_cfg.beam_width, "iterations": planner_cfg.iterations,
+        "discount": planner_cfg.discount, "warm_start": planner_cfg.warm_start,
+        "episodes": s.episode_returns.len(), "steps": args.steps, "total_decisions": s.total_decisions,
+        "mean_steps": s.episode_steps.iter().sum::<usize>() as f64 / ep_n, "mean_return": mean_return,
         "min_return": if min_return.is_finite() { min_return } else { 0.0 },
         "max_return": if max_return.is_finite() { max_return } else { 0.0 },
         "mean_expected_return": s.total_expected_return / dec_n,
         "mean_survival_prob": s.total_survival_prob / dec_n,
         "mean_branches_evaluated": mean_branches,
         "mean_imagined_steps": s.total_imagined_steps as f64 / dec_n,
-        "mean_planning_ms": mean_planning_ms,
-        "decisions_per_sec": decisions_per_sec,
+        "mean_planning_ms": mean_planning_ms, "decisions_per_sec": decisions_per_sec,
         "episode_returns": s.episode_returns,
     });
     if let (Some(rm), Some(gain), Some(r_eps)) =

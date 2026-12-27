@@ -37,6 +37,7 @@ use rmcp::ServiceExt;
 use rmcp::service::ServerInitializeError;
 
 pub use server::{FoloMcp, VERSIONS};
+pub use tools::{first_unreadable_split, is_confirmed_coco_annotation};
 
 /// Server options (the `folo mcp` flags).
 #[derive(Clone, Debug)]

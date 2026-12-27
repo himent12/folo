@@ -20,11 +20,12 @@ use crate::bench::usage_err;
 use crate::cli::{OmniRlFitArgs, OmniRlTrainArgs, bounds};
 use crate::dataset::canonical_target;
 use crate::output::{CliError, Out};
+use crate::world::rollout::{check_non_neg_all, check_pos_all, check_unit_all};
 use crate::world::train::{TrainFlags, training_device};
 use crate::world::{
-    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_optional_path,
-    check_pos, check_unit_f32, describe_action_space, device_label, ensure_parent_dir, invalid_config,
-    open_training_dataset, solver_name,
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_optional_path, check_pos,
+    describe_action_space, device_label, ensure_parent_dir, invalid_config, open_training_dataset,
+    solver_name,
 };
 
 use super::plan::parse_objectives;
@@ -61,23 +62,13 @@ pub(super) fn rl_fit(args: OmniRlFitArgs, out: Out) -> Result<(), CliError> {
         .map_err(|e| omni_error(CMD, e))?;
 
     out.record(&json!({
-        "event": "done",
-        "weights": json::path(&args.weights),
-        "vae": args.vae.as_deref().map(json::path),
-        "dataset": json::path(&args.dataset),
-        "output": json::path(&args.output),
-        "scale": meta.model.scale.as_str(),
-        "latent_space": meta.model.latent_space,
-        "device": device_label(device),
-        "tensor_cores": args.tensor_cores,
-        "method": "motion",
-        "episodes": train.len(),
-        "action_space": describe_action_space(train.action_space()),
-        "feature_mode": "relations",
-        "hidden_dim": policy.config().hidden_dim,
-        "parameters": policy.num_parameters(),
-        "critic_trained": false,
-        "elapsed_s": elapsed,
+        "event": "done", "weights": json::path(&args.weights), "vae": args.vae.as_deref().map(json::path),
+        "dataset": json::path(&args.dataset), "output": json::path(&args.output),
+        "scale": meta.model.scale.as_str(), "latent_space": meta.model.latent_space,
+        "device": device_label(device), "tensor_cores": args.tensor_cores, "method": "motion",
+        "episodes": train.len(), "action_space": describe_action_space(train.action_space()),
+        "feature_mode": "relations", "hidden_dim": policy.config().hidden_dim,
+        "parameters": policy.num_parameters(), "critic_trained": false, "elapsed_s": elapsed,
     }));
     out.human(format!(
         "Fitted greedy actor from {} episodes in {elapsed:.2}s. Saved {} with an untrained value critic.",
@@ -253,12 +244,9 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     }
 
     let metrics_json = json!({
-        "iterations_completed": report.iterations_completed,
-        "actor_steps": report.actor_steps,
-        "critic_steps": report.critic_steps,
-        "final_critic_loss": report.final_critic_loss,
-        "final_actor_loss": report.final_actor_loss,
-        "final_imagined_return": report.final_imagined_return,
+        "iterations_completed": report.iterations_completed, "actor_steps": report.actor_steps,
+        "critic_steps": report.critic_steps, "final_critic_loss": report.final_critic_loss,
+        "final_actor_loss": report.final_actor_loss, "final_imagined_return": report.final_imagined_return,
         "return_scale": report.return_scale,
     });
     ensure_parent_dir(&args.output)?;
@@ -267,37 +255,18 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         .map_err(|e| omni_error("omni rl-train", e))?;
 
     out.record(&json!({
-        "event": "done",
-        "weights": json::path(&args.weights),
-        "vae": args.vae.as_deref().map(json::path),
-        "dataset": json::path(&args.dataset),
-        "output": json::path(&args.output),
-        "resume": args.resume.as_deref().map(json::path),
-        "scale": meta.model.scale.as_str(),
-        "latent_space": meta.model.latent_space,
-        "device": device_label(device),
-        "amp": want_amp,
-        "tensor_cores": want_amp || args.tensor_cores,
-        "sota": args.sota,
-        "ranked": args.ranked,
-        "relation_weight": args.relation_weight,
-        "feature_mode": feature_mode_label,
-        "use_q_critic": ac_cfg.use_q_critic,
-        "simnorm_groups": ac_cfg.simnorm_groups,
-        "twohot_bins": ac_cfg.twohot.num_bins,
-        "action_space": action_space_desc,
-        "objectives": parsed_objs.wire_specs,
-        "solver": solver_name(solver),
-        "denoise_steps": args.steps,
-        "iterations": args.iterations,
-        "batch_size": batch_size,
-        "horizon": horizon,
-        "actor_lr": actor_lr,
-        "critic_lr": critic_lr,
-        "hidden_dim": ac_cfg.hidden_dim,
-        "critics": ac_cfg.num_critics,
-        "report": report,
-        "elapsed_s": elapsed_s,
+        "event": "done", "weights": json::path(&args.weights), "vae": args.vae.as_deref().map(json::path),
+        "dataset": json::path(&args.dataset), "output": json::path(&args.output),
+        "resume": args.resume.as_deref().map(json::path), "scale": meta.model.scale.as_str(),
+        "latent_space": meta.model.latent_space, "device": device_label(device), "amp": want_amp,
+        "tensor_cores": want_amp || args.tensor_cores, "sota": args.sota, "ranked": args.ranked,
+        "relation_weight": args.relation_weight, "feature_mode": feature_mode_label,
+        "use_q_critic": ac_cfg.use_q_critic, "simnorm_groups": ac_cfg.simnorm_groups,
+        "twohot_bins": ac_cfg.twohot.num_bins, "action_space": action_space_desc,
+        "objectives": parsed_objs.wire_specs, "solver": solver_name(solver), "denoise_steps": args.steps,
+        "iterations": args.iterations, "batch_size": batch_size, "horizon": horizon,
+        "actor_lr": actor_lr, "critic_lr": critic_lr, "hidden_dim": ac_cfg.hidden_dim,
+        "critics": ac_cfg.num_critics, "report": report, "elapsed_s": elapsed_s,
     }));
     out.human(format!(
         "omni rl-train complete: {} iter(s), actor_steps={}, critic_steps={}, critic_loss={:.4}, actor_loss={:.4}, imagined_ret={:+.3} -> {} in {elapsed_s:.2}s",
@@ -344,14 +313,12 @@ fn run_rl_trainer<M: OmniModel>(
 fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
     check_policy_paths(&args.weights, args.vae.as_deref(), &args.dataset, &args.output)?;
     check_optional_path("--resume", args.resume.as_deref())?;
-    for (flag, v) in [
+    check_pos_all(&[
         ("--iterations", args.iterations),
         ("--batch-size", args.batch_size),
         ("--horizon", args.horizon),
         ("--steps", args.steps),
-    ] {
-        check_pos(flag, v as u64)?;
-    }
+    ])?;
     check_pos("--hidden-dim", args.hidden_dim.map(|v| v as u64))?;
     if let Some(k) = args.critics {
         check_bound_u64(
@@ -361,14 +328,14 @@ fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
             &format!("in 1..={}", folo_omni::rl::MAX_RL_CRITICS),
         )?;
     }
-    check_unit_f32("--gamma", args.gamma)?;
-    check_unit_f32("--lambda", args.lambda)?;
+    check_unit_all(&[("--gamma", args.gamma), ("--lambda", args.lambda)])?;
     check_bound_f64("--actor-lr", args.actor_lr, bounds::TRAIN_LR0, "in (0, 10)")?;
     check_bound_f64("--critic-lr", args.critic_lr, bounds::TRAIN_LR0, "in (0, 10)")?;
-    check_non_neg_f32("--offline-critic-weight", args.offline_critic_weight)?;
-    check_non_neg_f32("--bc-weight", args.bc_weight)?;
-    check_non_neg_f32("--relation-weight", args.relation_weight)?;
-    Ok(())
+    check_non_neg_all(&[
+        ("--offline-critic-weight", args.offline_critic_weight),
+        ("--bc-weight", args.bc_weight),
+        ("--relation-weight", args.relation_weight),
+    ])
 }
 
 fn resolve_target_path(path: &Path) -> PathBuf {

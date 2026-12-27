@@ -31,6 +31,7 @@ use folo_world::{WorldActionConfig, WorldVae};
 use crate::bench::{io_err, not_found_err, rt_err};
 use crate::cli::OmniCommand;
 use crate::output::{CliError, Out};
+use crate::output_file::{invalid_weights_err, place_eval, require_model_exists};
 use crate::world::plan::SharedWorldModel;
 use crate::world::vae::load_world_vae_model;
 use crate::world::{
@@ -266,16 +267,14 @@ pub(super) fn load_omni_model_any_with_extra(
     path: &Path,
     device: Device,
 ) -> Result<(FoloOmniModel, OmniWeightsMeta, std::collections::BTreeMap<String, String>), CliError> {
-    if !path.exists() {
-        return Err(not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
-            .hint("pass a `.folo` omni weights or checkpoint file written by `folo omni train` or `folo omni export`"));
-    }
+    require_model_exists(
+        path,
+        false,
+        "pass a `.folo` omni weights or checkpoint file written by `folo omni train` or `folo omni export`",
+    )?;
     let (mut model, meta, extra) =
         load_omni_weights_with_extra(path).map_err(|e| omni_weights_error(path, e))?;
-    if !device.is_cpu() {
-        model.to_device(device).map_err(|e| omni_error("omni", OmniError::Nn(e)))?;
-    }
-    model.eval();
+    place_eval(&mut model, device, |e| omni_error("omni", OmniError::Nn(e)))?;
     Ok((model, meta, extra))
 }
 
@@ -284,11 +283,11 @@ pub(super) fn load_omni_policy(
     path: &Path,
     device: Device,
 ) -> Result<(OmniActorCritic, OmniActorCriticMeta), CliError> {
-    if !path.exists() {
-        return Err(not_found_err("model_not_found", format!("{} does not exist", json::path(path))).hint(
-            "pass a `.folo` (`omni-rl`) policy file written by `folo omni rl-train` or `folo omni rl-fit`",
-        ));
-    }
+    require_model_exists(
+        path,
+        false,
+        "pass a `.folo` (`omni-rl`) policy file written by `folo omni rl-train` or `folo omni rl-fit`",
+    )?;
     load_omni_actor_critic(path, device).map_err(|e| omni_rl_weights_error(path, e))
 }
 
@@ -300,22 +299,14 @@ fn omni_file_error(path: &Path, e: OmniError, kind: &str, readable_kind: &str, h
         OmniError::Nn(folo_nn::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
         }
-        OmniError::Invalid(msg) => rt_err(
-            "invalid_weights",
-            folo_api::codes::cap(
-                &format!("{} is not a valid {kind} file ({msg})", json::path(path)),
-                folo_api::codes::MAX_MESSAGE_CHARS,
-            ),
-        )
-        .hint(hint),
-        OmniError::Nn(nn_err) => rt_err(
-            "invalid_weights",
-            folo_api::codes::cap(
-                &format!("{} is not a readable `.folo` {readable_kind} file ({nn_err})", json::path(path)),
-                folo_api::codes::MAX_MESSAGE_CHARS,
-            ),
-        )
-        .hint(hint),
+        OmniError::Invalid(msg) => {
+            invalid_weights_err(path, &format!("is not a valid {kind} file ({msg})"), hint)
+        }
+        OmniError::Nn(nn_err) => invalid_weights_err(
+            path,
+            &format!("is not a readable `.folo` {readable_kind} file ({nn_err})"),
+            hint,
+        ),
         other => omni_error("omni", other),
     }
 }
@@ -364,6 +355,10 @@ pub(super) fn omni_error(command: &str, e: OmniError) -> CliError {
     }
 }
 
+pub(super) fn class_name(class_names: &[String], class: u32) -> String {
+    class_names.get(class as usize).cloned().unwrap_or_else(|| format!("class_{class}"))
+}
+
 /// Convert engine [`Detection`]s from `from_size` pixel coordinates into wire [`ScoredBox`]es
 /// scaled and clamped to `to_size` pixel coordinates, sorted highest score first.
 pub(super) fn detections_to_scored_boxes(
@@ -380,12 +375,15 @@ pub(super) fn detections_to_scored_boxes(
         .filter_map(|d| {
             let (x1, y1) = ((d.bbox.x1 * sx).clamp(0.0, max_x), (d.bbox.y1 * sy).clamp(0.0, max_y));
             let (x2, y2) = ((d.bbox.x2 * sx).clamp(0.0, max_x), (d.bbox.y2 * sy).clamp(0.0, max_y));
-            if !(x2 > x1 && y2 > y1) {
-                return None;
-            }
-            let name =
-                class_names.get(d.class as usize).cloned().unwrap_or_else(|| format!("class_{}", d.class));
-            Some(ScoredBox { class: d.class, name, score: d.score, x1, y1, x2, y2 })
+            (x2 > x1 && y2 > y1).then(|| ScoredBox {
+                class: d.class,
+                name: class_name(class_names, d.class),
+                score: d.score,
+                x1,
+                y1,
+                x2,
+                y2,
+            })
         })
         .collect();
     out.sort_by(|a, b| b.score.total_cmp(&a.score));

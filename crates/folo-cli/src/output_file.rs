@@ -215,6 +215,24 @@ pub(crate) fn open_folo_for_export(
     Ok((if opened.has_ema() { "ema" } else { "model" }, opened.as_custom_metadata().cloned()))
 }
 
+/// Write exported tensors to an already-staged [`OutputFile`], returning `(published_path, file_bytes)`.
+pub(crate) fn write_folo_to_output(
+    mut output: OutputFile,
+    command: &'static str,
+    fm: &folo_nn::io::FileMetadata,
+    model: &dyn folo_nn::Module,
+    dtype: folo_nn::io::FloatDType,
+) -> Result<(PathBuf, u64), CliError> {
+    let tensors: Vec<_> = model.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
+    output.write_with(|w| {
+        folo_nn::io::write_export_any(w, fm, tensors, dtype, false)
+            .map_err(|e| crate::engine::engine_error(command, e.into()))
+    })?;
+    let published = output.publish()?;
+    let bytes = std::fs::metadata(&published).map(|m| m.len()).unwrap_or(0);
+    Ok((published, bytes))
+}
+
 /// Write exported tensors atomically via [`OutputFile`], returning `(published_path, file_bytes)`.
 pub(crate) fn write_exported_folo(
     command: &'static str,
@@ -225,15 +243,33 @@ pub(crate) fn write_exported_folo(
     model: &dyn folo_nn::Module,
     dtype: folo_nn::io::FloatDType,
 ) -> Result<(PathBuf, u64), CliError> {
-    let tensors: Vec<_> = model.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
-    let mut output = OutputFile::new(command, model_path, output_path, suffix, "folo")?;
-    output.write_with(|w| {
-        folo_nn::io::write_export_any(w, fm, tensors, dtype, false)
-            .map_err(|e| crate::engine::engine_error(command, e.into()))
-    })?;
-    let published = output.publish()?;
-    let bytes = std::fs::metadata(&published).map(|m| m.len()).unwrap_or(0);
-    Ok((published, bytes))
+    let output = OutputFile::new(command, model_path, output_path, suffix, "folo")?;
+    write_folo_to_output(output, command, fm, model, dtype)
+}
+
+/// Move a loaded module to `device` (when non-CPU) and switch it to eval mode.
+pub(crate) fn place_eval<M: folo_nn::Module>(
+    model: &mut M,
+    device: folo_core::Device,
+    map_err: impl FnOnce(folo_nn::Error) -> CliError,
+) -> Result<(), CliError> {
+    if !device.is_cpu() {
+        model.to_device(device).map_err(map_err)?;
+    }
+    model.eval();
+    Ok(())
+}
+
+/// Build a capped `invalid_weights` runtime error with an actionable recovery hint.
+pub(crate) fn invalid_weights_err(path: &Path, detail: &str, hint: &str) -> CliError {
+    crate::bench::rt_err(
+        "invalid_weights",
+        folo_api::codes::cap(
+            &format!("{} {detail}", folo_api::json::path(path)),
+            folo_api::codes::MAX_MESSAGE_CHARS,
+        ),
+    )
+    .hint(hint)
 }
 
 /// Read common inspection header fields (`kind`, `precision`, `has_ema`, `bytes`, `params`, `CustomMetadata`).

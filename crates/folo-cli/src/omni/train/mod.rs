@@ -22,9 +22,10 @@ use folo_omni::{
 use folo_world::{SpatialCodec, WorldActionConfig};
 use serde_json::json;
 
-use crate::bench::{not_found_err, record_event, rt_err};
+use crate::bench::{record_event, rt_err};
 use crate::cli::OmniTrainArgs;
 use crate::output::{CliError, Out};
+use crate::output_file::require_model_exists;
 use crate::train::{RUN_LOCK, RUN_MARKER};
 use crate::world::train::{check_out_dir_safety, check_resume_vae, claim_run_dir, training_device};
 use crate::world::vae::load_world_vae_model;
@@ -110,13 +111,9 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
 
     if let Some(ref tr) = transfer_report {
         out.record(&json!({
-            "event": "transfer",
-            "path": args.transfer_from.as_deref().map(json::path),
-            "source_task": tr.source_task,
-            "loaded": tr.loaded,
-            "skipped": tr.skipped_names.len(),
-            "coverage": tr.coverage(),
-            "low_coverage_warning": tr.low_coverage_warning,
+            "event": "transfer", "path": args.transfer_from.as_deref().map(json::path),
+            "source_task": tr.source_task, "loaded": tr.loaded, "skipped": tr.skipped_names.len(),
+            "coverage": tr.coverage(), "low_coverage_warning": tr.low_coverage_warning,
         }));
         out.human(format!(
             "transferred {} of {} tensors ({:.1}%) from {} (task `{}`)",
@@ -178,61 +175,38 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
 
     let transfer_json = transfer_report.as_ref().map(|tr| {
         json!({
-            "source_task": tr.source_task,
-            "loaded": tr.loaded,
-            "skipped": tr.skipped_names.len(),
-            "coverage": tr.coverage(),
-            "low_coverage_warning": tr.low_coverage_warning,
+            "source_task": tr.source_task, "loaded": tr.loaded, "skipped": tr.skipped_names.len(),
+            "coverage": tr.coverage(), "low_coverage_warning": tr.low_coverage_warning,
         })
     });
 
-    let mut done = json!({
-        "event": "done",
-        "status": status,
-        "mode": mode.as_str(),
-        "scale": mcfg.scale.as_str(),
-        "image_size": mcfg.image_size,
-        "latent_space": mcfg.latent_space,
-        "latent_channels": mcfg.latent_channels,
-        "latent_downsample": mcfg.latent_downsample,
-        "num_classes": mcfg.num_classes,
-        "class_names": mcfg.class_names,
-        "context_len": mcfg.context_len,
-        "memory_channels": mcfg.memory_channels,
-        "device": device_label(device),
-        "amp": tcfg.amp,
-        "tensor_cores": want_amp || args.tensor_cores,
-        "sota": is_sota_objective(&tcfg.objective),
-        "sota_v2": is_sota_v2_objective(&tcfg.objective),
-        "adaptive_task_balance": tcfg.adaptive_task_balance,
-        "best_metric": tcfg.best_metric,
-        "rare_class_oversample": tcfg.rare_class_oversample,
-        "freeze_encoder_epochs": tcfg.freeze_encoder_epochs,
-        "encoder_lr_scale": tcfg.encoder_lr_scale,
-        "dynamics_lr_scale": tcfg.dynamics_lr_scale,
-        "aux_vision": args.aux_vision.as_deref().map(json::path),
-        "aux_vision_every": tcfg.aux_vision_every,
-        "aux_vision_weight": tcfg.aux_vision_weight,
-        "vae": args.vae.as_deref().map(json::path),
-        "epochs_completed": run_out.epochs_completed,
-        "epochs": tcfg.epochs,
-        "steps_completed": run_out.steps_completed,
-        "steps_skipped": run_out.steps_skipped,
-        "final_train_loss": run_out.final_train_loss,
-        "best_val_psnr": run_out.best_val_psnr,
-        "best_val_det_loss": run_out.best_val_det_loss,
-        "best_val_map50": run_out.best_val_map50,
-        "best_epoch": run_out.best_epoch,
-        "stopped": run_out.stopped,
-        "transfer": transfer_json,
-        "output_dir": args.output.as_deref().map(json::path),
-        "weights": weights_json,
-        "seconds": secs,
-    });
-    done["dfl_margin"] = json!(mcfg.dfl_margin);
-    done["p2_head"] = json!(mcfg.p2_head);
-    done["subcell_weight"] = json!(tcfg.objective.subcell_weight);
-    out.record(&done);
+    out.record(&crate::world::rollout::merge_json(
+        json!({
+            "event": "done", "status": status, "mode": mode.as_str(), "scale": mcfg.scale.as_str(),
+            "image_size": mcfg.image_size, "latent_space": mcfg.latent_space,
+            "latent_channels": mcfg.latent_channels, "latent_downsample": mcfg.latent_downsample,
+            "num_classes": mcfg.num_classes, "class_names": mcfg.class_names, "context_len": mcfg.context_len,
+            "memory_channels": mcfg.memory_channels, "device": device_label(device), "amp": tcfg.amp,
+            "tensor_cores": want_amp || args.tensor_cores, "sota": is_sota_objective(&tcfg.objective),
+            "sota_v2": is_sota_v2_objective(&tcfg.objective),
+            "adaptive_task_balance": tcfg.adaptive_task_balance, "best_metric": tcfg.best_metric,
+            "rare_class_oversample": tcfg.rare_class_oversample,
+            "freeze_encoder_epochs": tcfg.freeze_encoder_epochs, "encoder_lr_scale": tcfg.encoder_lr_scale,
+            "dynamics_lr_scale": tcfg.dynamics_lr_scale,
+        }),
+        json!({
+            "aux_vision": args.aux_vision.as_deref().map(json::path),
+            "aux_vision_every": tcfg.aux_vision_every, "aux_vision_weight": tcfg.aux_vision_weight,
+            "vae": args.vae.as_deref().map(json::path), "epochs_completed": run_out.epochs_completed,
+            "epochs": tcfg.epochs, "steps_completed": run_out.steps_completed,
+            "steps_skipped": run_out.steps_skipped, "final_train_loss": run_out.final_train_loss,
+            "best_val_psnr": run_out.best_val_psnr, "best_val_det_loss": run_out.best_val_det_loss,
+            "best_val_map50": run_out.best_val_map50, "best_epoch": run_out.best_epoch,
+            "stopped": run_out.stopped, "transfer": transfer_json,
+            "output_dir": args.output.as_deref().map(json::path), "weights": weights_json, "seconds": secs,
+            "dfl_margin": mcfg.dfl_margin, "p2_head": mcfg.p2_head, "subcell_weight": tcfg.objective.subcell_weight,
+        }),
+    ));
     let map_summary = run_out.best_val_map50.map_or_else(String::new, |m| format!(", best_val_map50={m:.4}"));
     out.human(format!(
         "omni training {status}: {} epoch(s), {} step(s), final loss {:.4} (flow={:.4} det={:.4}){map_summary} in {secs:.2}s",
@@ -493,10 +467,11 @@ fn init_model(
 }
 
 fn run_transfer(model: &FoloOmniModel, path: &Path) -> Result<TransferReport, CliError> {
-    if !path.exists() {
-        return Err(not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
-            .hint("pass an existing `.folo` weights or checkpoint file for `--transfer-from`"));
-    }
+    require_model_exists(
+        path,
+        false,
+        "pass an existing `.folo` weights or checkpoint file for `--transfer-from`",
+    )?;
     transfer_from_world_or_vision(model, path).map_err(|e| omni_error("omni train", e))
 }
 

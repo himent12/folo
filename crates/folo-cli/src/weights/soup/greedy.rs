@@ -126,12 +126,8 @@ impl GreedyReport {
             .iter()
             .map(|c| {
                 json!({
-                    "index": c.index,
-                    cand_key: fmt_path(&c.path),
-                    "source": c.source.as_str(),
-                    "map50_95": json_metric(c.map50_95),
-                    "map50": json_metric(c.map50),
-                    "rank": c.rank,
+                    "index": c.index, cand_key: fmt_path(&c.path), "source": c.source.as_str(),
+                    "map50_95": json_metric(c.map50_95), "map50": json_metric(c.map50), "rank": c.rank,
                 })
             })
             .collect();
@@ -140,30 +136,18 @@ impl GreedyReport {
             .iter()
             .map(|t| {
                 json!({
-                    "step": t.step,
-                    "candidate_index": t.candidate_index,
-                    trial_key: fmt_path(&t.path),
-                    "soup_size": t.soup_size,
-                    "map50_95": json_metric(t.map50_95),
-                    "map50": json_metric(t.map50),
-                    "delta_map50_95": json_metric(t.delta_map50_95),
-                    "accepted": t.accepted,
+                    "step": t.step, "candidate_index": t.candidate_index, trial_key: fmt_path(&t.path),
+                    "soup_size": t.soup_size, "map50_95": json_metric(t.map50_95), "map50": json_metric(t.map50),
+                    "delta_map50_95": json_metric(t.delta_map50_95), "accepted": t.accepted,
                 })
             })
             .collect();
         let selected: Vec<String> = self.selected_paths.iter().map(|p| fmt_path(p)).collect();
         let mut doc = json!({
-            "min_delta": self.min_delta,
-            "imgsz": self.imgsz,
-            "batch": self.batch,
-            "eval_dtype": self.eval_dtype,
-            "val_images": self.val_images,
-            "candidates": candidates,
-            "trials": trials,
-            "selected": selected,
-            "selected_indices": self.selected_indices,
-            "best_single_map50_95": self.best_single_map50_95,
-            "final_map50_95": self.final_map50_95,
+            "min_delta": self.min_delta, "imgsz": self.imgsz, "batch": self.batch,
+            "eval_dtype": self.eval_dtype, "val_images": self.val_images, "candidates": candidates,
+            "trials": trials, "selected": selected, "selected_indices": self.selected_indices,
+            "best_single_map50_95": self.best_single_map50_95, "final_map50_95": self.final_map50_95,
             "delta_map50_95": self.delta_map50_95,
         });
         if !provenance {

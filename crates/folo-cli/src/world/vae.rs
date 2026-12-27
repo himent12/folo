@@ -7,27 +7,29 @@ use std::time::Instant;
 use folo_api::json;
 use folo_core::Device;
 use folo_data::world::WorldDataset;
-use folo_nn::Module;
-use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, rename_over, write_export_any};
+use folo_nn::io::{FileKind, FileMetadata, rename_over};
 use folo_world::{
     WORLD_VAE_TASK, WorldError, WorldVae, WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer,
     inspect_world_vae_meta, load_world_vae, world_vae_task_kind,
 };
 use serde_json::json;
 
-use crate::bench::{io_err, not_found_err, rt_err};
+use crate::bench::io_err;
 use crate::cli::{
     WorldCacheArg, WorldExportDtypeArg, WorldVaeCommand, WorldVaeExportArgs, WorldVaeInspectArgs,
     WorldVaeTrainArgs, bounds,
 };
 use crate::output::{CliError, Out};
-use crate::output_file::OutputFile;
+use crate::output_file::{
+    InspectSummary, OutputFile, export_dtype_info, open_folo_for_export, place_eval, read_inspect_summary,
+    require_model_exists, write_folo_to_output,
+};
 
 use super::train::{TRAIN_DATA_HINT, claim_output, training_device};
 use super::{
-    check_bound_f64, check_bound_u64, check_non_empty_path, check_optional_path, check_pos,
-    count_model_params, device_label, ensure_parent_dir, format_bytes, open_training_dataset, parse_size,
-    run_weights_json, watch_run_stop, world_error, world_file_error,
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_optional_path, check_pos, device_label,
+    ensure_parent_dir, format_bytes, open_training_dataset, parse_size, run_weights_json, watch_run_stop,
+    world_error, world_file_error,
 };
 
 pub(super) fn run(cmd: WorldVaeCommand, out: Out) -> Result<(), CliError> {
@@ -41,19 +43,14 @@ pub(super) fn run(cmd: WorldVaeCommand, out: Out) -> Result<(), CliError> {
 // ---- vae train ---------------------------------------------------------------------------------------------------
 
 fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
-    check_bound_u64("--downsample", args.downsample as u64, bounds::WORLD_VAE_DOWNSAMPLE, "4 or 8")?;
-    check_bound_u64(
-        "--latent-channels",
-        args.latent_channels as u64,
-        bounds::WORLD_VAE_LATENT_CHANNELS,
-        "in 1..=512",
-    )?;
-    check_bound_u64(
-        "--base-channels",
-        args.base_channels as u64,
-        bounds::WORLD_VAE_BASE_CHANNELS,
-        "in 1..=1024",
-    )?;
+    for (flag, v, b, desc) in [
+        ("--downsample", args.downsample as u64, bounds::WORLD_VAE_DOWNSAMPLE, "4 or 8"),
+        ("--latent-channels", args.latent_channels as u64, bounds::WORLD_VAE_LATENT_CHANNELS, "in 1..=512"),
+        ("--base-channels", args.base_channels as u64, bounds::WORLD_VAE_BASE_CHANNELS, "in 1..=1024"),
+        ("--epochs", u64::from(args.epochs), bounds::TRAIN_EPOCHS, "in 1..=10000"),
+    ] {
+        check_bound_u64(flag, v, b, desc)?;
+    }
     check_pos("--groups", args.groups as u64)?;
     invalid_if!(
         !args.base_channels.is_multiple_of(args.groups),
@@ -61,7 +58,6 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
         args.base_channels,
         args.groups
     );
-    check_bound_u64("--epochs", u64::from(args.epochs), bounds::TRAIN_EPOCHS, "in 1..=10000")?;
     check_pos("--batch", args.batch as u64)?;
     check_bound_f64("--lr", args.lr, bounds::TRAIN_LR0, "in (0, 10)")?;
     let ds_u32 = args.downsample as u32;
@@ -149,30 +145,16 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
     let status = if summary.stopped { "stopped" } else { "completed" };
     let weights_json = args.out.as_deref().map(|d| run_weights_json(d, true));
     out.record(&json!({
-        "event": "done",
-        "status": status,
-        "arch": vae_cfg.arch_name(),
-        "downsample": vae_cfg.downsample,
-        "latent_channels": vae_cfg.latent_channels,
-        "base_channels": vae_cfg.base_channels,
-        "groups": vae_cfg.groups,
-        "latent_scale": summary.latent_scale,
-        "cache_ram": cfg.cache_ram,
-        "image_size": image_size,
-        "device": device_label(device),
-        "epochs_completed": summary.epochs_completed,
-        "epochs": cfg.epochs,
-        "steps_completed": summary.steps_completed,
-        "initial_train_loss": summary.initial_train_loss,
-        "final_train_loss": summary.final_train_loss,
-        "initial_train_psnr": summary.initial_train_psnr,
-        "final_train_psnr": summary.final_train_psnr,
-        "best_val_psnr": summary.best_val_psnr,
-        "best_epoch": summary.best_epoch,
-        "stopped": summary.stopped,
-        "out_dir": args.out.as_deref().map(json::path),
-        "weights": weights_json,
-        "seconds": secs,
+        "event": "done", "status": status, "arch": vae_cfg.arch_name(), "downsample": vae_cfg.downsample,
+        "latent_channels": vae_cfg.latent_channels, "base_channels": vae_cfg.base_channels,
+        "groups": vae_cfg.groups, "latent_scale": summary.latent_scale, "cache_ram": cfg.cache_ram,
+        "image_size": image_size, "device": device_label(device),
+        "epochs_completed": summary.epochs_completed, "epochs": cfg.epochs,
+        "steps_completed": summary.steps_completed, "initial_train_loss": summary.initial_train_loss,
+        "final_train_loss": summary.final_train_loss, "initial_train_psnr": summary.initial_train_psnr,
+        "final_train_psnr": summary.final_train_psnr, "best_val_psnr": summary.best_val_psnr,
+        "best_epoch": summary.best_epoch, "stopped": summary.stopped,
+        "out_dir": args.out.as_deref().map(json::path), "weights": weights_json, "seconds": secs,
     }));
     let val_str = summary.best_val_psnr.map_or_else(String::new, |p| format!(", best val PSNR {p:.2} dB"));
     out.human(format!(
@@ -208,62 +190,39 @@ fn publish_canonical_vae_weights(run_dir: &Path) -> Result<(), CliError> {
 fn export(args: WorldVaeExportArgs, out: Out) -> Result<(), CliError> {
     check_non_empty_path("--out", &args.out)?;
     usage_if!(crate::serve_lock::same_dir(&args.out, &args.model), "--out must differ from --model");
-    if !args.model.exists() {
-        return Err(not_found_err(
-            "world_model_not_found",
-            format!("{} does not exist", json::path(&args.model)),
-        )
-        .hint("pass a `.folo` (`world-vae`) weights file written by `folo world vae train`"));
-    }
+    require_model_exists(
+        &args.model,
+        true,
+        "pass a `.folo` (`world-vae`) weights file written by `folo world vae train`",
+    )?;
 
     let t0 = Instant::now();
-    let opened = FoloFile::open(&args.model).map_err(|e| world_vae_weights_error(&args.model, e.into()))?;
-    if opened.task() != world_vae_task_kind() {
-        return Err(rt_err(
-            "invalid_weights",
-            format!(
-                "{} has folo.task = `{}`, expected `{WORLD_VAE_TASK}`",
-                json::path(&args.model),
-                opened.task()
-            ),
-        )
-        .hint("pass a `world-vae` `.folo` file written by `folo world vae train`"));
-    }
-    let metrics = opened.as_custom_metadata().and_then(|cm| cm.metrics.clone());
-    drop(opened);
+    let (_, opened_cm) = open_folo_for_export(
+        &args.model,
+        world_vae_task_kind(),
+        WORLD_VAE_TASK,
+        "pass a `world-vae` `.folo` file written by `folo world vae train`",
+        |e| world_vae_weights_error(&args.model, e.into()),
+    )?;
+    let metrics = opened_cm.and_then(|cm| cm.metrics);
 
     let (model, meta) = load_world_vae(&args.model).map_err(|e| world_vae_weights_error(&args.model, e))?;
-    let (dtype, format_name, dtype_str) = match args.dtype {
-        WorldExportDtypeArg::F16 => (FloatDType::F16, "folo-f16", "f16"),
-        WorldExportDtypeArg::F32 => (FloatDType::F32, "folo-f32", "f32"),
-    };
-    let cm = meta
-        .to_custom_metadata(FileKind::Weights, metrics)
-        .map_err(|e| world_error("world vae export", e))?;
-    let fm = FileMetadata::from(cm);
-    let tensors: Vec<_> = model.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
-
+    let (dtype, _, format_name, dtype_str) =
+        export_dtype_info(matches!(args.dtype, WorldExportDtypeArg::F16));
+    let fm = FileMetadata::from(
+        meta.to_custom_metadata(FileKind::Weights, metrics)
+            .map_err(|e| world_error("world vae export", e))?,
+    );
     ensure_parent_dir(&args.out)?;
-    let mut output = OutputFile::new_explicit("world vae export", args.out.clone())?;
-    output.write_with(|w| {
-        write_export_any(w, &fm, tensors, dtype, false)
-            .map_err(|e| crate::engine::engine_error("world vae export", e.into()))
-    })?;
-    let out_path = output.publish()?;
-    let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    let output = OutputFile::new_explicit("world vae export", args.out.clone())?;
+    let (out_path, bytes) = write_folo_to_output(output, "world vae export", &fm, &model, dtype)?;
     let secs = t0.elapsed().as_secs_f64();
 
     out.record(&json!({
-        "path": json::path(&out_path),
-        "bytes": bytes,
-        "format": format_name,
-        "dtype": dtype_str,
-        "arch": meta.vae.arch_name(),
-        "downsample": meta.vae.downsample,
-        "latent_channels": meta.vae.latent_channels,
-        "base_channels": meta.vae.base_channels,
-        "latent_scale": meta.vae.latent_scale,
-        "seconds": secs,
+        "path": json::path(&out_path), "bytes": bytes, "format": format_name, "dtype": dtype_str,
+        "arch": meta.vae.arch_name(), "downsample": meta.vae.downsample,
+        "latent_channels": meta.vae.latent_channels, "base_channels": meta.vae.base_channels,
+        "latent_scale": meta.vae.latent_scale, "seconds": secs,
     }));
     out.human(format!(
         "exported world VAE {} ({}, {dtype_str}) to {} ({}) in {secs:.2}s",
@@ -277,43 +236,26 @@ fn export(args: WorldVaeExportArgs, out: Out) -> Result<(), CliError> {
 
 // ---- vae inspect -------------------------------------------------------------------------------------------------
 
+const VAE_MISSING_HINT: &str =
+    "pass a `.folo` (`world-vae`) weights file written by `folo world vae train` or `folo world vae export`";
+
 fn inspect(args: WorldVaeInspectArgs, out: Out) -> Result<(), CliError> {
-    if !args.model.exists() {
-        return Err(not_found_err(
-            "world_model_not_found",
-            format!("{} does not exist", json::path(&args.model)),
-        )
-        .hint("pass a `.folo` (`world-vae`) weights file written by `folo world vae train` or `folo world vae export`"));
-    }
+    require_model_exists(&args.model, true, VAE_MISSING_HINT)?;
     let meta = inspect_world_vae_meta(&args.model).map_err(|e| world_vae_weights_error(&args.model, e))?;
-    let file = FoloFile::open(&args.model).map_err(|e| world_vae_weights_error(&args.model, e.into()))?;
-    let cm = file
-        .as_custom_metadata()
-        .ok_or_else(|| rt_err("invalid_weights", "world-vae `.folo` file is missing custom metadata"))?;
-    let bytes = std::fs::metadata(&args.model).map(|m| m.len()).unwrap_or(0);
-    let params = count_model_params(&file, |_| false);
-    let kind = cm.kind.as_str();
-    let precision = cm.dtype.as_str().to_ascii_lowercase();
+    let InspectSummary { kind, precision, bytes, params, cm, .. } = read_inspect_summary(
+        &args.model,
+        "world-vae",
+        |_| false,
+        |e| world_vae_weights_error(&args.model, e.into()),
+    )?;
     let arch = meta.vae.arch_name();
 
     out.record(&json!({
-        "path": json::path(&args.model),
-        "task": WORLD_VAE_TASK,
-        "kind": kind,
-        "arch": arch,
-        "family": meta.family,
-        "spec": meta.spec,
-        "downsample": meta.vae.downsample,
-        "latent_channels": meta.vae.latent_channels,
-        "base_channels": meta.vae.base_channels,
-        "groups": meta.vae.groups,
-        "latent_scale": meta.vae.latent_scale,
-        "precision": precision,
-        "bytes": bytes,
-        "params": params,
-        "version": cm.version,
-        "created": cm.created,
-        "metrics": cm.metrics,
+        "path": json::path(&args.model), "task": WORLD_VAE_TASK, "kind": kind, "arch": arch,
+        "family": meta.family, "spec": meta.spec, "downsample": meta.vae.downsample,
+        "latent_channels": meta.vae.latent_channels, "base_channels": meta.vae.base_channels,
+        "groups": meta.vae.groups, "latent_scale": meta.vae.latent_scale, "precision": precision,
+        "bytes": bytes, "params": params, "version": cm.version, "created": cm.created, "metrics": cm.metrics,
     }));
     out.human(format!("{}  ({kind}, {arch}, {precision})", json::path(&args.model)));
     out.human(format!(
@@ -335,18 +277,9 @@ pub(crate) fn load_world_vae_model(
     path: &Path,
     device: Device,
 ) -> Result<(WorldVae, WorldVaeMeta), CliError> {
-    if !path.exists() {
-        return Err(not_found_err(
-            "world_model_not_found",
-            format!("{} does not exist", json::path(path)),
-        )
-        .hint("pass a `.folo` (`world-vae`) weights file written by `folo world vae train` or `folo world vae export`"));
-    }
+    require_model_exists(path, true, VAE_MISSING_HINT)?;
     let (mut vae, meta) = load_world_vae(path).map_err(|e| world_vae_weights_error(path, e))?;
-    if !device.is_cpu() {
-        vae.to_device(device).map_err(|e| world_error("world", WorldError::Nn(e)))?;
-    }
-    vae.eval();
+    place_eval(&mut vae, device, |e| world_error("world", WorldError::Nn(e)))?;
     Ok((vae, meta))
 }
 

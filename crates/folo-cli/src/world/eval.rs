@@ -290,20 +290,10 @@ pub(super) fn bench(args: WorldBenchArgs, out: Out) -> Result<(), CliError> {
     let config_fingerprint = report.config_fingerprint();
 
     out.record(&json!({
-        "model": json::path(&args.model),
-        "scale": meta.model.scale.as_str(),
-        "device": device_label(device),
-        "solver": solver_name(solver),
-        "denoise_steps": denoise_steps,
-        "cfg": args.cfg,
-        "composite_score": composite,
-        "axes": axes,
-        "step_ms": step_ms,
-        "fps": fps,
-        "fingerprint": fingerprint,
-        "config_fingerprint": config_fingerprint,
-        "report": report,
-        "seconds": secs,
+        "model": json::path(&args.model), "scale": meta.model.scale.as_str(), "device": device_label(device),
+        "solver": solver_name(solver), "denoise_steps": denoise_steps, "cfg": args.cfg,
+        "composite_score": composite, "axes": axes, "step_ms": step_ms, "fps": fps,
+        "fingerprint": fingerprint, "config_fingerprint": config_fingerprint, "report": report, "seconds": secs,
     }));
 
     out.human(format!(
@@ -409,10 +399,8 @@ fn composite_score(s: &WorldBenchSummary) -> (f64, serde_json::Value) {
     };
     let score = (raw * 100.0).clamp(0.0, 100.0);
     let axes = json!({
-        "horizon": axis_horizon,
-        "counterfactual": axis_acs,
-        "entity_tracking": axis_entity,
-        "reward_done": axis_heads,
+        "horizon": axis_horizon, "counterfactual": axis_acs,
+        "entity_tracking": axis_entity, "reward_done": axis_heads,
     });
     (score, axes)
 }

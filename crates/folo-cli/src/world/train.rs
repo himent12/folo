@@ -14,9 +14,10 @@ use folo_world::{
 };
 use serde_json::json;
 
-use crate::bench::{io_err, not_found_err, record_event, rt_err, usage_err};
+use crate::bench::{io_err, record_event, rt_err, usage_err};
 use crate::cli::{WorldCacheArg, WorldTrainArgs, bounds};
 use crate::output::{CliError, Out};
+use crate::output_file::require_model_exists;
 use crate::train::RunClaim;
 
 use super::vae::load_world_vae_model;
@@ -225,43 +226,25 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
     let status = if summary.stopped { "stopped" } else { "completed" };
     let weights_json = args.out.as_deref().map(|d| run_weights_json(d, true));
     out.record(&json!({
-        "event": "done",
-        "status": status,
-        "scale": cfg.model.scale.as_str(),
-        "image_size": cfg.model.image_size,
-        "context_len": cfg.model.context_len,
-        "latent_space": cfg.model.latent_space,
-        "latent_channels": cfg.model.latent_channels,
-        "vae": args.vae.as_deref().map(json::path),
-        "memory_channels": cfg.model.memory_channels,
-        "bptt_steps": cfg.bptt_steps,
-        "self_forcing_prob": cfg.self_forcing_prob,
+        "event": "done", "status": status, "scale": cfg.model.scale.as_str(),
+        "image_size": cfg.model.image_size, "context_len": cfg.model.context_len,
+        "latent_space": cfg.model.latent_space, "latent_channels": cfg.model.latent_channels,
+        "vae": args.vae.as_deref().map(json::path), "memory_channels": cfg.model.memory_channels,
+        "bptt_steps": cfg.bptt_steps, "self_forcing_prob": cfg.self_forcing_prob,
         "self_forcing_steps": cfg.self_forcing_steps,
         "self_forcing_ramp_epochs": cfg.self_forcing_ramp_epochs,
-        "shortcut_weight": cfg.flow.shortcut_consistency_weight,
-        "shortcut_dt": cfg.flow.shortcut_dt,
+        "shortcut_weight": cfg.flow.shortcut_consistency_weight, "shortcut_dt": cfg.flow.shortcut_dt,
         "shortcut_fraction": cfg.flow.shortcut_batch_fraction,
-        "context_noise_std": cfg.context_noise_std,
-        "context_noise_prob": cfg.flow.context_noise_prob,
-        "terminal_oversample": cfg.terminal_oversample,
-        "cache_ram": cfg.cache_ram,
-        "flip_augment": cfg.augment.flip_lr > 0.0,
-        "device": device_label(device),
-        "solver": solver_name(cfg.sample.solver),
-        "denoise_steps": cfg.sample.num_steps,
-        "schedule": format_schedule(cfg.sample.schedule),
-        "cfg": cfg.sample.cfg_scale,
-        "cfg_rescale": cfg.sample.cfg_rescale,
-        "epochs_completed": summary.epochs_completed,
-        "epochs": cfg.epochs,
-        "steps_completed": summary.steps_completed,
-        "final_train_loss": summary.final_train_loss,
-        "best_val_psnr": summary.best_val_psnr,
-        "best_epoch": summary.best_epoch,
-        "stopped": summary.stopped,
-        "out_dir": args.out.as_deref().map(json::path),
-        "weights": weights_json,
-        "seconds": secs,
+        "context_noise_std": cfg.context_noise_std, "context_noise_prob": cfg.flow.context_noise_prob,
+        "terminal_oversample": cfg.terminal_oversample, "cache_ram": cfg.cache_ram,
+        "flip_augment": cfg.augment.flip_lr > 0.0, "device": device_label(device),
+        "solver": solver_name(cfg.sample.solver), "denoise_steps": cfg.sample.num_steps,
+        "schedule": format_schedule(cfg.sample.schedule), "cfg": cfg.sample.cfg_scale,
+        "cfg_rescale": cfg.sample.cfg_rescale, "epochs_completed": summary.epochs_completed,
+        "epochs": cfg.epochs, "steps_completed": summary.steps_completed,
+        "final_train_loss": summary.final_train_loss, "best_val_psnr": summary.best_val_psnr,
+        "best_epoch": summary.best_epoch, "stopped": summary.stopped,
+        "out_dir": args.out.as_deref().map(json::path), "weights": weights_json, "seconds": secs,
     }));
     out.human(format!(
         "world training {status}: {}/{} epochs, {} steps, final flow loss {:.4} in {secs:.2}s",
@@ -317,13 +300,11 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<([u32; 2], TimeSchedule)
 }
 
 fn read_resume_config(ckpt: &Path) -> Result<WorldTrainConfig, CliError> {
-    if !ckpt.exists() {
-        return Err(not_found_err(
-            "world_model_not_found",
-            format!("{} does not exist", json::path(ckpt)),
-        )
-        .hint("pass a checkpoint `.folo` file written by `folo world train --out <DIR>` (weights/last.folo)"));
-    }
+    require_model_exists(
+        ckpt,
+        true,
+        "pass a checkpoint `.folo` file written by `folo world train --out <DIR>` (weights/last.folo)",
+    )?;
     let file = FoloFile::open(ckpt).map_err(|e| world_weights_error(ckpt, e.into()))?;
     if file.task() != TaskKind::World {
         return Err(rt_err(

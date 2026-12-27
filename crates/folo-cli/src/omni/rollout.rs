@@ -196,17 +196,9 @@ fn rollout_with_model<M: OmniModel>(
         };
 
         out.record(&json!({
-            "event": "step",
-            "step": step.step,
-            "action": act,
-            "action_desc": action_desc,
-            "anticipated_detections": anticipated,
-            "reward": reward,
-            "done": done_str,
-            "done_prob": done_prob,
-            "psnr": step_psnr,
-            "frame_path": frame_path.as_deref().map(json::path),
-            "step_ms": step_ms,
+            "event": "step", "step": step.step, "action": act, "action_desc": action_desc,
+            "anticipated_detections": anticipated, "reward": reward, "done": done_str, "done_prob": done_prob,
+            "psnr": step_psnr, "frame_path": frame_path.as_deref().map(json::path), "step_ms": step_ms,
         }));
         let rew_s = reward.map_or_else(String::new, |r| format!("  rew={r:+.3}"));
         let done_s = done_str.map_or_else(String::new, |d| format!("  done={d}"));
@@ -223,31 +215,16 @@ fn rollout_with_model<M: OmniModel>(
     let fps = if mean_step_ms > 0.0 { 1000.0 / mean_step_ms } else { 0.0 };
     let secs = t_all.elapsed().as_secs_f64();
     out.record(&json!({
-        "event": "done",
-        "model": json::path(&args.model),
-        "vae": args.vae.as_deref().map(json::path),
-        "latent_space": meta.model.latent_space,
-        "scale": meta.model.scale.as_str(),
-        "source": source_kind,
-        "env": env_name,
-        "image": args.image.as_deref().map(json::path),
-        "dataset": args.dataset.as_deref().map(json::path),
-        "device": device_label(device),
-        "tensor_cores": args.tensor_cores,
-        "solver": solver_name(solver),
-        "denoise_steps": denoise_steps,
-        "color_feedback": sample.color_feedback,
-            "motion_feedback": sample.motion_feedback,
-        "forecast_noise": args.forecast_noise,
-        "refine_forecast_boxes": args.refine_forecast_boxes,
-        "horizon": inputs.actions.len(),
-        "steps": inputs.actions.len(),
-        "mean_step_ms": mean_step_ms,
-        "fps": fps,
-        "has_ground_truth": inputs.gt_frames.is_some(),
-        "out_dir": args.out_dir.as_deref().map(json::path),
-        "saved_frames": saved_frames,
-        "seconds": secs,
+        "event": "done", "model": json::path(&args.model), "vae": args.vae.as_deref().map(json::path),
+        "latent_space": meta.model.latent_space, "scale": meta.model.scale.as_str(), "source": source_kind,
+        "env": env_name, "image": args.image.as_deref().map(json::path),
+        "dataset": args.dataset.as_deref().map(json::path), "device": device_label(device),
+        "tensor_cores": args.tensor_cores, "solver": solver_name(solver), "denoise_steps": denoise_steps,
+        "color_feedback": sample.color_feedback, "motion_feedback": sample.motion_feedback,
+        "forecast_noise": args.forecast_noise, "refine_forecast_boxes": args.refine_forecast_boxes,
+        "horizon": inputs.actions.len(), "steps": inputs.actions.len(), "mean_step_ms": mean_step_ms,
+        "fps": fps, "has_ground_truth": inputs.gt_frames.is_some(),
+        "out_dir": args.out_dir.as_deref().map(json::path), "saved_frames": saved_frames, "seconds": secs,
     }));
     out.human(format!(
         "omni rollout ({source_kind}, {} {} steps)  {} step(s)  {mean_step_ms:.2} ms/step ({fps:.1} FPS) in {secs:.2}s",
