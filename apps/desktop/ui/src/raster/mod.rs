@@ -358,7 +358,7 @@ impl Renderer {
         if !jobs.is_empty() {
             let mut made: Vec<Option<prep::Made>> = (0..jobs.len()).map(|_| None).collect();
             let large_threshold = if jobs.len() == 1 { 65_536 } else { 262_144 };
-            let has_large = jobs.iter().any(|(_, j)| j.image_pixels() >= large_threshold);
+            let has_large = jobs.iter().any(|(_, j)| j.parallel_image_pixels() >= large_threshold);
             let need_pool = self.threads > 1 && (has_large || jobs.len() > 1);
             if need_pool {
                 self.ensure_pool();
@@ -366,7 +366,7 @@ impl Renderer {
             let pool = if need_pool { self.pool.as_ref() } else { None };
             let mut small = Vec::new();
             for (out, (_, job)) in made.iter_mut().zip(&jobs) {
-                if job.image_pixels() >= large_threshold {
+                if job.parallel_image_pixels() >= large_threshold {
                     *out = Some(job.run_with_pool(pool));
                 } else {
                     small.push((out, job));

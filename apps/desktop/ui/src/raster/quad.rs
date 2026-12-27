@@ -363,7 +363,11 @@ impl QuadPrep {
         };
         let bg = Src::new(sh.paint.solid);
         let blended = if sh.dashed { [0.; 4] } else { over(sh.paint.solid, sh.border) };
-        let blended_src = if sh.dashed { Src::NOOP } else { Src::new(blended) };
+        let blended_src = if sh.dashed {
+            Src::NOOP
+        } else {
+            Src::new(std::array::from_fn(|i| sh.paint.solid[i] + (blended[i] - sh.paint.solid[i])))
+        };
         let no_border_blend = !sh.dashed && blended == sh.paint.solid;
         let reduced = |w: f32| if w == 0. { -AA } else { w };
         let (mut inside2, mut outside2) = ([-1.; 4], [f32::INFINITY; 4]);
@@ -372,11 +376,17 @@ impl QuadPrep {
             if r <= 0. || !r.is_finite() {
                 continue;
             }
-            outside2[k] = (r + AA + EPS) * (r + AA + EPS);
+            let out2 = (r + AA + EPS) * (r + AA + EPS);
+            if out2.is_finite() {
+                outside2[k] = out2;
+            }
             let (rx, ry) = (reduced(bx), reduced(by));
             let inner = r - rx.max(ry).max(0.) - AA - EPS;
             if inner > 0. {
-                inside2[k] = inner * inner;
+                let in2 = inner * inner;
+                if in2.is_finite() {
+                    inside2[k] = in2;
+                }
             }
         }
         let half = [sh.size[0] / 2., sh.size[1] / 2.];
@@ -426,11 +436,13 @@ impl QuadPrep {
         let near_rounded = cctp[0] >= 0. && cctp[1] >= 0.;
         if r > 0. && near_rounded {
             let d2 = cctp[0] * cctp[0] + cctp[1] * cctp[1];
-            if d2 >= self.outside2[k] {
-                return Src::NOOP;
-            }
-            if d2 <= self.inside2[k] {
-                return self.bg;
+            if d2.is_finite() {
+                if d2 >= self.outside2[k] {
+                    return Src::NOOP;
+                }
+                if d2 <= self.inside2[k] {
+                    return self.bg;
+                }
             }
         }
         let [w_t, w_r, w_b, w_l] = sh.widths;
@@ -543,16 +555,17 @@ impl QuadPrep {
             let half = self.half;
             let cy = ((y as f32 + 0.5 - sh.origin[1]) - half[1]).abs() - half[1] + r;
             if cy >= 0. {
-                if x_hi - x_lo <= 4 {
+                let cy2 = cy * cy;
+                let (out2, in2) = (self.outside2[k], self.inside2[k]);
+                if x_hi - x_lo <= 4 || !out2.is_finite() || !cy2.is_finite() {
                     self.blend_range(row, rx0, x_lo, x_hi, y);
                     return;
                 }
-                let cy2 = cy * cy;
                 let cx_of = |x: i32| ((x as f32 + 0.5 - sh.origin[0]) - half[0]).abs() - half[0] + r;
-                let (out2, in2) = (self.outside2[k], self.inside2[k]);
                 if left {
                     let edge_x = sh.origin[0] + r - 0.5;
-                    let cx_end = snap_edge(edge_x.floor() as i32 + 1, x_lo, x_hi, |x| cx_of(x) >= 0.);
+                    let cx_end =
+                        snap_edge((edge_x.floor() as i32).saturating_add(1), x_lo, x_hi, |x| cx_of(x) >= 0.);
                     let arc_start = if cy2 >= out2 {
                         cx_end
                     } else {
@@ -590,7 +603,7 @@ impl QuadPrep {
                         })
                     };
                     let arc_start = if in2 >= 0. && cy2 <= in2 {
-                        let g = (edge_x + (in2 - cy2).sqrt()).floor() as i32 + 1;
+                        let g = ((edge_x + (in2 - cy2).sqrt()).floor() as i32).saturating_add(1);
                         snap_edge(g, cx_start, arc_end, |x| {
                             let cx = cx_of(x);
                             cx * cx + cy2 <= in2
@@ -914,5 +927,66 @@ mod tests {
             inside = on;
         }
         assert_eq!(dashes, 5);
+    }
+
+    #[test]
+    fn edge_cases_large_radii_wide_borders_and_blended_src_match_shader() {
+        let clip = Bounds::new(point(px(0.), px(0.)), size(px(128.), px(96.)));
+        let cases = [
+            Quad {
+                bounds: Bounds::new(point(px(4.), px(4.)), size(px(80.), px(60.))),
+                clip,
+                background: hsla(0.6, 0.7, 0.5, 1.).into(),
+                border_color: hsla(0.1, 0.8, 0.4, 1.),
+                corner_radii: Corners::all(px(1e10)),
+                border_widths: Edges::all(px(2.)),
+                border_style: BorderStyle::Solid,
+            },
+            Quad {
+                bounds: Bounds::new(point(px(4.), px(4.)), size(px(80.), px(60.))),
+                clip,
+                background: hsla(0.6, 0.7, 0.5, 1.).into(),
+                border_color: hsla(0.1, 0.8, 0.4, 1.),
+                corner_radii: Corners::all(px(1e20)),
+                border_widths: Edges::all(px(2.)),
+                border_style: BorderStyle::Solid,
+            },
+            Quad {
+                bounds: Bounds::new(point(px(-12.25), px(-8.5)), size(px(90.), px(72.))),
+                clip,
+                background: hsla(0., 0., 0., 0.).into(),
+                border_color: hsla(0.3, 0.9, 0.5, 0.8),
+                corner_radii: Corners::all(px(10.)),
+                border_widths: Edges::all(px(12.)),
+                border_style: BorderStyle::Solid,
+            },
+            Quad {
+                bounds: Bounds::new(point(px(6.), px(6.)), size(px(70.), px(50.))),
+                clip,
+                background: hsla(0.5, 0.6, 0.4, 0.7).into(),
+                border_color: hsla(0., 0., 0., 0.),
+                corner_radii: Corners::all(px(8.)),
+                border_widths: Edges::all(px(11.)),
+                border_style: BorderStyle::Solid,
+            },
+        ];
+        for (i, q) in cases.iter().enumerate() {
+            let want = render_quad(q, 0x203040, None);
+            for tile in [64, 7] {
+                assert_eq!(render_quad(q, 0x203040, Some(tile)), want, "edge case {i} tile {tile}");
+            }
+        }
+        // Direct 1-ULP `bg + (blended - bg) * 1.0` parity check for `blended_src`.
+        let mut sh = QuadShader::new(&cases[0]);
+        sh.radii = [0.; 4];
+        sh.widths = [4.; 4];
+        sh.paint.solid = [1., 1., 1., 1.];
+        sh.border = [0.025490195, 0., 0., 1.];
+        let prep = QuadPrep::new(sh.clone(), None);
+        for y in 4..64 {
+            for x in 4..84 {
+                assert_eq!(prep.eval_bands_px(x, y), Src::new(sh.eval(x, y)), "({x},{y})");
+            }
+        }
     }
 }

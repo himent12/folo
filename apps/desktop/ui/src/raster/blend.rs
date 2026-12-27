@@ -351,6 +351,7 @@ unsafe fn blend_pm8_opaque_chunks_neon(dst: &mut [[u32; 4]], src: &[[u32; 4]]) {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(crate) fn blend_tint4(dst: &mut [u32; 4], tint: &Tint, a: [u32; 4]) {
+    debug_assert!(a.iter().all(|&v| v <= ONE));
     // SAFETY: SSE2 is baseline on x86_64.
     unsafe { blend_tint4_sse2(dst, tint, a) };
 }

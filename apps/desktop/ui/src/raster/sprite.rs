@@ -76,6 +76,7 @@ pub(crate) struct AlphaLut {
 
 impl AlphaLut {
     pub fn from_alphas(alphas: [u32; 256], tint: &Tint) -> Self {
+        let _ = tint;
         Self {
             #[cfg(target_arch = "x86_64")]
             simd: std::array::from_fn(|m| MaskEntry::new(tint, alphas[m])),
@@ -249,7 +250,12 @@ impl Axis {
 
     #[inline(always)]
     pub fn raw(&self, i: i32) -> (i64, u32) {
-        let u = self.k0 + self.k * i as i64;
+        self.raw_i64(i as i64)
+    }
+
+    #[inline(always)]
+    pub fn raw_i64(&self, i: i64) -> (i64, u32) {
+        let u = self.k0 + self.k * i;
         (u >> 32, ((u >> 24) & 0xff) as u32)
     }
 
