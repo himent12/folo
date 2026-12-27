@@ -410,12 +410,7 @@ impl ValueConvStage {
     }
 }
 
-impl Module for ValueConvStage {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv", &self.conv);
-        f("norm", &self.norm);
-    }
-}
+folo_nn::impl_module_children!(ValueConvStage => conv, norm);
 
 /// Compact distributional state-value estimator predicting DreamerV3 symlog two-hot logits over
 /// `[B, in_channels, H, W]` latent or pixel frames.

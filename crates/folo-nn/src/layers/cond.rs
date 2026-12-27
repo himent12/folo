@@ -4,7 +4,7 @@ use folo_core::{Shape, Tensor};
 
 use crate::layers::match_dtype;
 use crate::layers::simple::Linear;
-use crate::module::{Forward, Module};
+use crate::module::Forward;
 use crate::{Error, Result};
 
 fn zero_cond_linear(op: &str, cond_dim: usize, dim: usize, mult: usize) -> Result<Linear> {
@@ -129,11 +129,7 @@ impl FiLM {
     }
 }
 
-impl Module for FiLM {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("proj", &self.proj);
-    }
-}
+crate::impl_module_children!(FiLM => proj);
 
 /// Six per-token modulation tensors returned by [`AdaLNZero::forward`], each of shape `[B, 1, D]`.
 #[derive(Debug, Clone)]
@@ -213,8 +209,4 @@ impl AdaLNZero {
     }
 }
 
-impl Module for AdaLNZero {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("proj", &self.proj);
-    }
-}
+crate::impl_module_children!(AdaLNZero => proj);

@@ -3,7 +3,7 @@
 //! [`folo_nn::LoopedStepModulator`] instances across the `{ n3, n4, n5 }` neck pyramid.
 
 use folo_core::rng::Rng;
-use folo_nn::{LoopedStepModulator, Module};
+use folo_nn::LoopedStepModulator;
 
 use super::neck::OmniNeckFeatures;
 use crate::config::{MAX_BRIDGE_LOOPS, OmniModelConfig};
@@ -58,10 +58,4 @@ impl BridgeStepModulator {
     }
 }
 
-impl Module for BridgeStepModulator {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("n3", &self.n3);
-        f("n4", &self.n4);
-        f("n5", &self.n5);
-    }
-}
+folo_nn::impl_module_children!(BridgeStepModulator => n3, n4, n5);

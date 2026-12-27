@@ -63,17 +63,7 @@ impl VaeResBlock {
     }
 }
 
-impl Module for VaeResBlock {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm1", &self.norm1);
-        f("conv1", &self.conv1);
-        f("norm2", &self.norm2);
-        f("conv2", &self.conv2);
-        if let Some(skip) = &self.skip {
-            f("skip", skip);
-        }
-    }
-}
+folo_nn::impl_module_children!(VaeResBlock => norm1, conv1, norm2, conv2, (opt skip));
 
 /// Internal 2× spatial upsampling operator inside [`VaeUpBlock`].
 enum VaeUpOp {
@@ -313,24 +303,14 @@ impl WorldVae {
     }
 }
 
-impl Module for WorldVae {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("enc.stem", &self.enc_stem);
-        for (i, blk) in self.enc_down.iter().enumerate() {
-            f(&format!("enc.down.{i}"), blk);
-        }
-        f("enc.mid", &self.enc_mid);
-        f("enc.norm", &self.enc_norm);
-        f("enc.out", &self.enc_out);
-        f("dec.stem", &self.dec_stem);
-        f("dec.mid", &self.dec_mid);
-        for (i, blk) in self.dec_up.iter().enumerate() {
-            f(&format!("dec.up.{i}"), blk);
-        }
-        f("dec.norm", &self.dec_norm);
-        f("dec.out", &self.dec_out);
-    }
-}
+folo_nn::impl_module_children!(WorldVae =>
+    ("enc.stem": enc_stem),
+    (each "enc.down.": enc_down),
+    ("enc.mid": enc_mid), ("enc.norm": enc_norm), ("enc.out": enc_out), ("dec.stem": dec_stem),
+    ("dec.mid": dec_mid),
+    (each "dec.up.": dec_up),
+    ("dec.norm": dec_norm), ("dec.out": dec_out),
+);
 
 impl SpatialCodec for WorldVae {
     fn latent_channels(&self) -> usize {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
-use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, RoPE2d, checkpoint_module};
+use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, RoPE2d, checkpoint_module};
 use folo_world::{AdaGnResBlock, BottleneckAttnBlock};
 
 #[cfg(test)]
@@ -102,12 +102,7 @@ impl ConvGnSilu {
     }
 }
 
-impl Module for ConvGnSilu {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv", &self.conv);
-        f("norm", &self.norm);
-    }
-}
+folo_nn::impl_module_children!(ConvGnSilu => conv, norm);
 
 /// Pre-activation GroupNorm + SiLU residual block:
 /// `GroupNorm -> SiLU -> Conv3x3 -> GroupNorm -> SiLU -> Conv3x3 + skip`.
@@ -175,17 +170,7 @@ impl GnResBlock {
     }
 }
 
-impl Module for GnResBlock {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm1", &self.norm1);
-        f("conv1", &self.conv1);
-        f("norm2", &self.norm2);
-        f("conv2", &self.conv2);
-        if let Some(skip) = &self.skip {
-            f("skip", skip);
-        }
-    }
-}
+folo_nn::impl_module_children!(GnResBlock => norm1, conv1, norm2, conv2, (opt skip));
 
 /// Helper module pairing a [`BottleneckAttnBlock`] and its shared [`RoPE2d`] tables for
 /// [`checkpoint_module`] version tracking.
@@ -194,12 +179,7 @@ struct AttnCheckpointPair {
     rope: Arc<RoPE2d>,
 }
 
-impl Module for AttnCheckpointPair {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("block", self.block.as_ref());
-        f("rope", self.rope.as_ref());
-    }
-}
+folo_nn::impl_module_children!(AttnCheckpointPair => (deref "block": block), (deref "rope": rope));
 
 /// Run a [`GnResBlock`], optionally wrapping in [`checkpoint_module`] during training.
 pub(crate) fn run_gn_res_block(block: &Arc<GnResBlock>, x: &Tensor, ckpt: bool) -> Result<Tensor> {

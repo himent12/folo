@@ -538,27 +538,10 @@ impl OmniNeck {
     }
 }
 
-impl Module for OmniNeck {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("td4_proj", &self.td4_proj);
-        f("td4_res", &self.td4_res);
-        f("p2_proj", &self.p2_proj);
-        f("out3_proj", &self.out3_proj);
-        f("out3_res", &self.out3_res);
-        f("down3", &self.down3);
-        f("out4_proj", &self.out4_proj);
-        f("out4_res", &self.out4_res);
-        f("down4", &self.down4);
-        f("out5_proj", &self.out5_proj);
-        f("out5_res", &self.out5_res);
-        if let Some(ref proj) = self.out2_proj {
-            f("out2_proj", proj);
-        }
-        if let Some(ref res) = self.out2_res {
-            f("out2_res", res);
-        }
-    }
-}
+folo_nn::impl_module_children!(OmniNeck =>
+    td4_proj, td4_res, p2_proj, out3_proj, out3_res, down3, out4_proj, out4_res, down4, out5_proj,
+    out5_res, (opt out2_proj), (opt out2_res),
+);
 
 /// One level of [`PredictiveFusionGate`]:
 ///
@@ -846,13 +829,7 @@ impl PredictiveFusionGate {
     }
 }
 
-impl Module for PredictiveFusionGate {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("p3", &self.p3);
-        f("p4", &self.p4);
-        f("p5", &self.p5);
-    }
-}
+folo_nn::impl_module_children!(PredictiveFusionGate => p3, p4, p5);
 
 #[cfg(test)]
 mod tests {

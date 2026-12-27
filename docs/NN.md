@@ -16,6 +16,9 @@ are normative, this one is the map.
 - Names are dotted paths built from the child names: `backbone.stem.conv.weight`. A child with an empty name is
   transparent. `ModuleList::with_prefix("block", items)` names its items `block0, block1, …`, and a parent that
   forwards the list's `visit_children` gets MODEL.md's `<p>.block0.*` names without an extra segment.
+- For modules whose state lives in child layers, `folo_nn::impl_module_children!` generates the visitor in
+  declaration order. For example, `impl_module_children!(Block => input, (opt "output": proj))` visits
+  `input` first and includes `proj` under `output` when present. Keep the order and names stable for checkpoints.
 - Mode is an atomic flag owned by the modules that need it (`BatchNorm2d`), so `train()` / `eval()` take `&self`
   and propagate with the same visitor as names.
 - **Activation checkpointing.** `checkpoint_module(module, inputs, f)` wraps `folo_core::checkpoint`, automatically

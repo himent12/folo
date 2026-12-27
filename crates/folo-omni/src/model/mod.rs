@@ -838,27 +838,10 @@ impl FoloOmniModel {
     }
 }
 
-impl Module for FoloOmniModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("encoder", &self.encoder);
-        f("neck", &self.neck);
-        if let Some(gate) = &self.predictive_gate {
-            f("predictive_gate", gate);
-        }
-        if let Some(sm) = &self.bridge_step_mod {
-            f("bridge_step_mod", sm);
-        }
-        f("detect_head", &self.detect_head);
-        if let Some(prior) = &self.object_prior {
-            f("object_prior", prior);
-        }
-        f("future_adapter", &self.future_adapter);
-        f("dynamics", &self.dynamics);
-        if let Some(ap) = &self.action_prior {
-            f("action_prior", ap);
-        }
-    }
-}
+folo_nn::impl_module_children!(FoloOmniModel =>
+    encoder, neck, (opt predictive_gate), (opt bridge_step_mod), detect_head, (opt object_prior),
+    future_adapter, dynamics, (opt action_prior),
+);
 
 /// Generic [`WorldModel`] adapter enabling drop-in interop with `folo_world::RolloutEngine`,
 /// `BatchedRolloutEngine`, `WorldPlanner`, and `WorldEvaluator`.

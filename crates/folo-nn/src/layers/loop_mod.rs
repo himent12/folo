@@ -12,7 +12,7 @@ use super::cond::apply_affine;
 use crate::layers::embed::Embedding;
 use crate::layers::simple::Linear;
 use crate::layers::{check_f32_alloc, match_dtype};
-use crate::module::{Forward, Module};
+use crate::module::Forward;
 use crate::{Error, Result};
 
 /// Weight-shared recurrent-depth step conditioner: `step_embed[k] -> SiLU -> Linear -> (gamma_k, beta_k)`.
@@ -239,9 +239,4 @@ impl LoopedStepModulator {
     }
 }
 
-impl Module for LoopedStepModulator {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("step_embed", &self.step_embed);
-        f("proj", &self.proj);
-    }
-}
+crate::impl_module_children!(LoopedStepModulator => step_embed, proj);

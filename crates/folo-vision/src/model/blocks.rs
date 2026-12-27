@@ -52,31 +52,7 @@ impl<M: Fuse> Fuse for ModuleList<M> {
     }
 }
 
-/// Implement [`Module::visit_children`] in canonical field order for a struct.
-macro_rules! impl_module_children {
-    ($ty:ty => $($item:tt),+ $(,)?) => {
-        impl folo_nn::Module for $ty {
-            fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn folo_nn::Module)) {
-                $(crate::model::blocks::impl_module_children!(@visit self, f, $item);)+
-            }
-        }
-    };
-    (@visit $self:ident, $f:ident, (opt $name:literal: $field:ident)) => {
-        if let Some(child) = &$self.$field {
-            $f($name, child);
-        }
-    };
-    (@visit $self:ident, $f:ident, (flat $field:ident)) => {
-        $self.$field.visit_children($f);
-    };
-    (@visit $self:ident, $f:ident, ($name:literal: $field:ident)) => {
-        $f($name, &$self.$field);
-    };
-    (@visit $self:ident, $f:ident, $field:ident) => {
-        $f(stringify!($field), &$self.$field);
-    };
-}
-pub(crate) use impl_module_children;
+pub(crate) use folo_nn::impl_module_children;
 
 /// Implement [`Fuse::fuse_`] by fusing each listed field in order.
 macro_rules! impl_fuse {
@@ -933,6 +909,7 @@ impl Forward for C2Psa {
 mod tests {
     use super::*;
     use folo_core::no_grad;
+    use folo_core::rng::Rng;
 
     fn assert_bits_eq(got: &Tensor, want: &Tensor, tag: &str) {
         let (g, w) = (got.to_vec::<f32>().unwrap(), want.to_vec::<f32>().unwrap());

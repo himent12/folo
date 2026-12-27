@@ -3,7 +3,7 @@
 
 use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_nn::{Forward, Linear, Module};
+use folo_nn::{Forward, Linear};
 
 use super::super::ops::{match_dtype, spatial_max_safe};
 use crate::error::{OmniError, Result, ensure_omni};
@@ -112,10 +112,4 @@ impl OmniRewardDoneHead {
     }
 }
 
-impl Module for OmniRewardDoneHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("fc1", &self.fc1);
-        f("reward_out", &self.reward_out);
-        f("done_out", &self.done_out);
-    }
-}
+folo_nn::impl_module_children!(OmniRewardDoneHead => fc1, reward_out, done_out);

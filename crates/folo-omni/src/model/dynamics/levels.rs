@@ -17,16 +17,7 @@ pub(super) struct DownLevel {
     pub(super) downsample: Option<Conv2d>,
 }
 
-impl Module for DownLevel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, blk) in self.blocks.iter().enumerate() {
-            f(&format!("b{i}"), blk.as_ref());
-        }
-        if let Some(ds) = &self.downsample {
-            f("down", ds);
-        }
-    }
-}
+folo_nn::impl_module_children!(DownLevel => (each deref "b": blocks), (opt "down": downsample));
 
 pub(super) struct UpStage {
     pub(super) conv: Conv2d,
@@ -46,27 +37,14 @@ impl UpStage {
     }
 }
 
-impl Module for UpStage {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv", &self.conv);
-    }
-}
+folo_nn::impl_module_children!(UpStage => conv);
 
 pub(super) struct UpLevel {
     pub(super) blocks: Vec<Arc<AdaGnResBlock>>,
     pub(super) upsample: Option<UpStage>,
 }
 
-impl Module for UpLevel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, blk) in self.blocks.iter().enumerate() {
-            f(&format!("b{i}"), blk.as_ref());
-        }
-        if let Some(us) = &self.upsample {
-            f("up", us);
-        }
-    }
-}
+folo_nn::impl_module_children!(UpLevel => (each deref "b": blocks), (opt "up": upsample));
 
 /// Bottleneck 2-D attention block variant inside [`super::OmniDynamicsCore`]: standard
 /// [`BottleneckAttnBlock`] (`diff_attn = false`) or differential [`DiffBottleneckAttnBlock`]

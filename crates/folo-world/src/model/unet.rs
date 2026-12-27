@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
-use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, checkpoint_module};
+use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, RoPE2d, checkpoint_module};
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 use super::{
@@ -20,16 +20,7 @@ struct DownLevel {
     downsample: Option<Conv2d>,
 }
 
-impl Module for DownLevel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, blk) in self.blocks.iter().enumerate() {
-            f(&format!("b{i}"), blk.as_ref());
-        }
-        if let Some(ds) = &self.downsample {
-            f("down", ds);
-        }
-    }
-}
+folo_nn::impl_module_children!(DownLevel => (each deref "b": blocks), (opt "down": downsample));
 
 struct UpStage {
     conv: Conv2d,
@@ -50,27 +41,14 @@ impl UpStage {
     }
 }
 
-impl Module for UpStage {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv", &self.conv);
-    }
-}
+folo_nn::impl_module_children!(UpStage => conv);
 
 struct UpLevel {
     blocks: Vec<Arc<AdaGnResBlock>>,
     upsample: Option<UpStage>,
 }
 
-impl Module for UpLevel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (i, blk) in self.blocks.iter().enumerate() {
-            f(&format!("b{i}"), blk.as_ref());
-        }
-        if let Some(us) = &self.upsample {
-            f("up", us);
-        }
-    }
-}
+folo_nn::impl_module_children!(UpLevel => (each deref "b": blocks), (opt "up": upsample));
 
 fn run_res_block(
     req: &mut VelocityRequest<'_>,
@@ -106,7 +84,7 @@ fn run_attn_block(
 /// and optional symlog reward & done heads.
 ///
 /// Every parameter and precomputed table (`SinusoidalTimeEmbedding::freqs`, `RoPE2d::{cos_h, sin_h,
-/// cos_w, sin_w}`) is registered via [`Module`], so moving the model to GPU performs zero host uploads
+/// cos_w, sin_w}`) is registered via [`folo_nn::Module`], so moving the model to GPU performs zero host uploads
 /// during forward passes and compiles cleanly under [`folo_gpu::ForwardPlans::run_many`].
 pub struct FlowWorldModel {
     config: WorldModelConfig,
@@ -256,33 +234,15 @@ impl FlowWorldModel {
     }
 }
 
-impl Module for FlowWorldModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("in_conv", &self.in_conv);
-        f("cond_embed", &self.cond_embed);
-        for (i, lvl) in self.down_levels.iter().enumerate() {
-            f(&format!("down.{i}"), lvl);
-        }
-        f("mid.res1", self.mid_res1.as_ref());
-        if let Some(mem) = &self.spatial_memory {
-            f("mid.memory", mem);
-        }
-        f("mid.rope2d", self.rope2d.as_ref());
-        for (i, attn) in self.mid_attn.iter().enumerate() {
-            f(&format!("mid.attn.{i}"), attn.as_ref());
-        }
-        f("mid.res2", self.mid_res2.as_ref());
-        for (i, lvl) in self.up_levels.iter().enumerate() {
-            f(&format!("up.{i}"), lvl);
-        }
-        f("out_norm", &self.out_norm);
-        f("out_film", &self.out_film);
-        f("out_conv", &self.out_conv);
-        if let Some(head) = &self.reward_done_head {
-            f("reward_done_head", head);
-        }
-    }
-}
+folo_nn::impl_module_children!(FlowWorldModel =>
+    in_conv, cond_embed,
+    (each "down.": down_levels),
+    (deref "mid.res1": mid_res1), (opt "mid.memory": spatial_memory), (deref "mid.rope2d": rope2d),
+    (each deref "mid.attn.": mid_attn),
+    (deref "mid.res2": mid_res2),
+    (each "up.": up_levels),
+    out_norm, out_film, out_conv, (opt reward_done_head),
+);
 
 impl WorldModel for FlowWorldModel {
     fn config(&self) -> &WorldModelConfig {
@@ -437,6 +397,7 @@ impl FlowWorldModel {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use folo_nn::Module;
 
     #[test]
     fn up_stage_uses_shared_projection_only_for_f32_inference() -> Result<()> {

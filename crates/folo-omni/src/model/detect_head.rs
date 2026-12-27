@@ -58,16 +58,7 @@ impl OmniBoxBranch {
     }
 }
 
-impl Module for OmniBoxBranch {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv0", &self.conv0);
-        f("conv1", &self.conv1);
-        f("out", &self.out);
-        if let Some(iou) = &self.iou_out {
-            f("iou_out", iou);
-        }
-    }
-}
+folo_nn::impl_module_children!(OmniBoxBranch => conv0, conv1, out, (opt iou_out));
 
 /// Decoupled GroupNorm + SiLU classification branch.
 pub struct OmniClsBranch {
@@ -94,13 +85,7 @@ impl OmniClsBranch {
     }
 }
 
-impl Module for OmniClsBranch {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv0", &self.conv0);
-        f("conv1", &self.conv1);
-        f("out", &self.out);
-    }
-}
+folo_nn::impl_module_children!(OmniClsBranch => conv0, conv1, out);
 
 /// One level of the optional NMS-free one-to-one (`PeakSuppress`) classification branch.
 pub struct OmniO2oLevel {
@@ -123,12 +108,7 @@ impl OmniO2oLevel {
     }
 }
 
-impl Module for OmniO2oLevel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cls", &self.cls);
-        f("suppress", &self.suppress);
-    }
-}
+folo_nn::impl_module_children!(OmniO2oLevel => cls, suppress);
 
 /// One pyramid level of [`OmniDetectHead`].
 pub struct OmniHeadLevel {

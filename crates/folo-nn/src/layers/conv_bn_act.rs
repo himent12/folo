@@ -104,14 +104,7 @@ impl ConvBnAct {
     }
 }
 
-impl Module for ConvBnAct {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("conv", &self.conv);
-        if let Some(bn) = &self.bn {
-            f("bn", bn);
-        }
-    }
-}
+crate::impl_module_children!(ConvBnAct => conv, (opt bn));
 
 impl Forward for ConvBnAct {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {

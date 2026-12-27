@@ -13,7 +13,7 @@
 
 use folo_core::rng::Rng;
 use folo_core::{NormAct, Tensor};
-use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module};
+use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm};
 
 use super::fused_gpu::group_norm_film_act_infer;
 use super::ops::{match_dtype, match_dtype_into, safe_groups};
@@ -128,11 +128,4 @@ impl MemoryWriteGate {
     }
 }
 
-impl Module for MemoryWriteGate {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("prior_norm", &self.prior_norm);
-        f("prior_proj", &self.prior_proj);
-        f("gate_norm", &self.gate_norm);
-        f("gate_conv", &self.gate_conv);
-    }
-}
+folo_nn::impl_module_children!(MemoryWriteGate => prior_norm, prior_proj, gate_norm, gate_conv);
