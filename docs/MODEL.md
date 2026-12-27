@@ -765,6 +765,10 @@ regression, DFL/OT-DFL/CRPS-DFL, `v2_iou_head` quality loss, and `GO-LSD`, every
 with `w_g`. When `loss.pseudo_weight_gamma == 0.0` or no box in the batch carries soft weights, both CPU and GPU execute
 the unchanged bit-identical unweighted path with zero extra buffer upload or kernel overhead.
 
+With positive `loss.pseudo_weight_gamma`, startup and resume report how many training boxes receive less than
+unit weight and warn if none do. This check reads only `Dataset::weights` and box counts, so it cannot see
+scores a custom dataset supplies only in `get()`.
+
 ### 7.4 Terms
 Over the whole batch (all images, all anchors, all classes):
 ```

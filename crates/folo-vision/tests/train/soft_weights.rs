@@ -4,11 +4,12 @@
 
 use std::sync::Arc;
 
+use folo_api::{LogLevel, RunEvent};
 use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
-use folo_data::{ImageFormat, open};
+use folo_data::{BBox, FileDataset, ImageEntry, ImageFormat, Split, open};
 use folo_test_support::TestDir;
 use folo_vision::assign::{TalConfig, assign, assign_weighted, pseudo_gt_weight};
 use folo_vision::boxes::Xyxy;
@@ -21,7 +22,7 @@ use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model, iou_quality_loss};
 use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
 
-use crate::common::{assert_ckpts_eq, f32s, run_and_assert_resume_bit_exact};
+use crate::common::{EventLog, assert_ckpts_eq, f32s, run_and_assert_resume_bit_exact, train_opts};
 use crate::{micro_config, run_dir};
 
 #[test]
@@ -300,6 +301,51 @@ fn soft_weighted_detection_loss_finite_difference_grad_check() {
     }
 }
 
+fn soft_logs(log: &EventLog) -> Vec<(LogLevel, String)> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            RunEvent::Log(line) if line.message.contains("pseudo_weight_gamma") => {
+                Some((line.level, line.message.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn startup_warns_for_missing_or_unit_training_scores_even_if_validation_has_scores() {
+    let classes = vec!["circle".to_string()];
+    let dataset = |split, weights| {
+        let entry = ImageEntry {
+            image: "never-decoded.png".into(),
+            label: None,
+            size: Some((64, 64)),
+            boxes: vec![BBox::new(0, 0.5, 0.5, 0.2, 0.2)],
+            weights,
+        };
+        Arc::new(FileDataset::new(split, classes.clone(), vec![entry]))
+    };
+    for weights in [None, Some(vec![1.0])] {
+        let data = TrainData {
+            train: dataset(Split::Train, weights),
+            val: dataset(Split::Val, Some(vec![0.5])),
+            classes: classes.clone(),
+        };
+        let mut cfg = micro_config(1);
+        cfg.loss.pseudo_weight_gamma = 2.0;
+        let (opts, log) = train_opts(None);
+        opts.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        Trainer::new(cfg, data, opts).unwrap().run().unwrap();
+        let logs = soft_logs(&log);
+        assert!(
+            logs.iter().any(|(level, msg)| *level == LogLevel::Warn && msg.contains("get()")),
+            "{logs:?}"
+        );
+    }
+}
+
 #[test]
 fn trainer_soft_weights_end_to_end_determinism_fast_path_and_resume() {
     let ds_dir = TestDir::new("soft-train-ds");
@@ -327,9 +373,14 @@ fn trainer_soft_weights_end_to_end_determinism_fast_path_and_resume() {
 
     // Write soft_scores.jsonl: half real (1.0), half pseudo (0.35).
     let mut lines = String::new();
+    let (mut soft, mut total) = (0, 0);
     for (idx, entry) in plain_loaded.train.entries().iter().enumerate() {
         let name = entry.image.file_name().unwrap().to_str().unwrap();
         let is_pseudo = idx % 2 == 1;
+        total += entry.boxes.len();
+        if is_pseudo {
+            soft += entry.boxes.len();
+        }
         let score = if is_pseudo { 0.35f32 } else { 1.0f32 };
         let scores: Vec<f32> = vec![score; entry.boxes.len()];
         lines.push_str(&format!(
@@ -358,13 +409,10 @@ fn trainer_soft_weights_end_to_end_determinism_fast_path_and_resume() {
     )
     .unwrap();
     let s_plain = t_plain.run().unwrap();
-    let mut t_soft0 = Trainer::new(
-        cfg_g0.clone(),
-        soft_td.clone(),
-        TrainOptions { run_dir: Some(d_soft0.to_path_buf()), ..Default::default() },
-    )
-    .unwrap();
+    let (opts, log) = train_opts(Some(d_soft0.path()));
+    let mut t_soft0 = Trainer::new(cfg_g0.clone(), soft_td.clone(), opts).unwrap();
     let s_soft0 = t_soft0.run().unwrap();
+    assert!(soft_logs(&log).is_empty());
     assert_eq!(s_plain.epochs[0].train_loss.total.to_bits(), s_soft0.epochs[0].train_loss.total.to_bits());
     assert_ckpts_eq(
         &d_plain.join("weights/last.folo"),
@@ -378,13 +426,19 @@ fn trainer_soft_weights_end_to_end_determinism_fast_path_and_resume() {
     cfg_v1.loss.pseudo_weight_gamma = 1.5;
     let d_v1_a = run_dir("soft-v1-a");
     let d_v1_b = run_dir("soft-v1-b");
-    let (log_a, _) = run_and_assert_resume_bit_exact(
+    let (log_a, log_resumed) = run_and_assert_resume_bit_exact(
         cfg_v1.clone(),
         &soft_td,
         d_v1_a.path(),
         d_v1_b.path(),
         "soft-v1-o2o",
     );
+    for log in [&log_a, &log_resumed] {
+        let logs = soft_logs(log);
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_eq!(logs[0].0, LogLevel::Info);
+        assert!(logs[0].1.contains(&format!("{soft}/{total} training boxes")), "{logs:?}");
+    }
     // Verify epoch 0 loss with gamma=1.5 differs from gamma=0.0 on the exact same dataset/seed.
     let mut cfg_v1_g0 = cfg_v1;
     cfg_v1_g0.loss.pseudo_weight_gamma = 0.0;
@@ -395,7 +449,7 @@ fn trainer_soft_weights_end_to_end_determinism_fast_path_and_resume() {
         .unwrap()
         .iter()
         .find_map(|ev| match ev {
-            folo_api::RunEvent::Epoch(ep) if ep.epoch == 1 => Some(ep.train_loss.total),
+            RunEvent::Epoch(ep) if ep.epoch == 1 => Some(ep.train_loss.total),
             _ => None,
         })
         .unwrap();
