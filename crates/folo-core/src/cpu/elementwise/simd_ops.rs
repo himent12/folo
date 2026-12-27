@@ -4,7 +4,7 @@
 
 use std::arch::x86_64::*;
 
-use super::simd::{avx2_loop_1, avx2_loop_inplace, has_avx2};
+use super::simd::{has_avx2, x86_loop};
 use super::simd_binary::{avx2_bin_loops, max8_exact, min8_exact};
 use super::simd_log_tanh::define_simd_ops;
 use super::{hardswish_bwd_scalar, hardswish_scalar, map1_with, map2_with, max_num, min_num, sign};
@@ -22,7 +22,7 @@ macro_rules! avx2_go1 {
         #[target_feature(enable = "avx2")]
         unsafe fn slice(src: &[f32], dst: &mut [f32] $(, $($p: f32),+)?) {
             $($(let $vp = _mm256_set1_ps($p);)+)?
-            let (xt, ot) = avx2_loop_1!(src, dst, $v => $ve);
+            let (xt, ot) = x86_loop!(avx2, unary; src, dst, $v => $ve);
             ot.iter_mut().zip(xt).for_each(|(o, &$s)| *o = $se);
         }
         // SAFETY: `has_avx2()` checked by caller.
@@ -50,7 +50,7 @@ macro_rules! avx2_go_bias {
         unsafe fn go(v: &mut [f32], bias: f32 $(, $($p: f32),+)?) {
             let b = _mm256_set1_ps(bias);
             $($(let $vp = _mm256_set1_ps($p);)+)?
-            let tail = avx2_loop_inplace!(v, raw => { let $vx = _mm256_add_ps(raw, b); $ve });
+            let tail = x86_loop!(avx2, inplace; v, raw => { let $vx = _mm256_add_ps(raw, b); $ve });
             tail.iter_mut().for_each(|slot| { let $sx = *slot + bias; *slot = $se; });
         }
         // SAFETY: `has_avx2()` checked by caller.
