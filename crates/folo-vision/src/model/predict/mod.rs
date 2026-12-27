@@ -17,7 +17,7 @@ pub(super) use dfl_aux::{
 };
 
 use folo_core::backend::DETECT_RECORD_WORDS;
-use folo_core::{DType, DetectDecode, Device, Tensor, no_grad};
+use folo_core::{CpuStorage, DType, DetectDecode, Device, Tensor, no_grad};
 use folo_nn::{Error, Module, Result};
 use rayon::prelude::*;
 
@@ -407,6 +407,17 @@ impl HeadOutput {
         iou_raw: Option<&Tensor>,
         iou_alpha: f32,
     ) -> Result<Option<Vec<ImageCandidates>>> {
+        Ok(self.device_candidates(nms, iou_raw, iou_alpha, None)?.map(|batch| batch.images))
+    }
+
+    /// `read_iou` is for post-NMS ranking only. It must never affect the kernel's class winner or cutoff.
+    pub(super) fn device_candidates(
+        &self,
+        nms: &NmsConfig,
+        iou_raw: Option<&Tensor>,
+        iou_alpha: f32,
+        read_iou: Option<(&folo_gpu::GpuContext, &Tensor)>,
+    ) -> Result<Option<DeviceCandidates>> {
         let (b, a, nc, rm) = (self.batch(), self.num_anchors(), self.num_classes, self.reg_max);
         if self.box_raw.dims() != [b, 4 * rm, a] || self.cls_raw.dims() != [b, nc, a] || a == 0 || nc == 0 {
             return Ok(None);
@@ -430,29 +441,51 @@ impl HeadOutput {
         let strides = &self.anchors.strides;
         let stats_mask = (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
             | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY);
-        if stats_mask != 0
-            && let Some(cands) = folo_gpu::detect_candidates_with_stats(
+        let inline = if stats_mask != 0 {
+            folo_gpu::detect_candidates_with_stats(
                 box_ref, cls_ref, iou_raw, &anchors, &p, iou_alpha, stats_mask,
             )?
-        {
-            let w = folo_gpu::detect_record_words(stats_mask);
-            let records = read_candidate_records(&cands, b, a, w)?;
-            let margin = self.anchors.dfl_margin;
-            return Ok(Some(
-                records
-                    .into_par_iter()
-                    .map(|r| {
-                        unpack_inline_records(&r, w, margin, wants, want_strides, |anc| strides[anc as usize])
-                    })
-                    .collect(),
-            ));
-        }
-        let Some(cands) =
-            Tensor::detect_candidates_with_iou(box_ref, cls_ref, iou_raw, &anchors, &p, iou_alpha)?
-        else {
-            return Ok(None);
+        } else {
+            None
         };
-        let records = read_candidate_records(&cands, b, a, DETECT_RECORD_WORDS)?;
+        let (cands, w) = if let Some(cands) = inline {
+            (cands, folo_gpu::detect_record_words(stats_mask))
+        } else {
+            // The base kernel has no storage preflight. Preserve dense decode for ranking when
+            // even its seven-word records or inputs would exceed the binding limit.
+            if read_iou.is_some()
+                && let Some(limit) = folo_gpu::effective_storage_limit(dev)
+            {
+                let fits = |bytes| folo_gpu::storage_fits_limit(limit, bytes);
+                let words = (a as u64 * DETECT_RECORD_WORDS as u64 + 1) * b as u64;
+                if !fits(words * 4)
+                    || [box_ref, cls_ref, &anchors]
+                        .iter()
+                        .any(|t| !fits(t.numel() as u64 * t.dtype().size_in_bytes() as u64))
+                {
+                    return Ok(None);
+                }
+            }
+            let Some(cands) =
+                Tensor::detect_candidates_with_iou(box_ref, cls_ref, iou_raw, &anchors, &p, iou_alpha)?
+            else {
+                return Ok(None);
+            };
+            (cands, DETECT_RECORD_WORDS)
+        };
+        // O2o top-k ignores all DFL inputs, including IoU logits.
+        let read_iou = read_iou.filter(|_| self.mode == HeadMode::O2m);
+        let (records, logits) = read_candidate_records(&cands, b, a, w, read_iou)?;
+        if w != DETECT_RECORD_WORDS {
+            let margin = self.anchors.dfl_margin;
+            let images = records
+                .into_par_iter()
+                .map(|r| {
+                    unpack_inline_records(&r, w, margin, wants, want_strides, |anc| strides[anc as usize])
+                })
+                .collect();
+            return Ok(Some(DeviceCandidates { images, logits }));
+        }
         let cands_per_img: Vec<Vec<Candidate>> =
             records.into_par_iter().map(|r| candidates_of_records(&r, self.anchors.dfl_margin)).collect();
         let total_cands: usize = cands_per_img.iter().map(Vec::len).sum();
@@ -460,16 +493,15 @@ impl HeadOutput {
             want_strides.then(|| cands.iter().map(|c| strides[c.anchor as usize]).collect())
         };
         if !wants.any_stats() || total_cands == 0 {
-            return Ok(Some(
-                cands_per_img
-                    .into_iter()
-                    .map(|cands| ImageCandidates {
-                        strides: cand_strides(&cands),
-                        cands,
-                        ..ImageCandidates::empty(wants, false)
-                    })
-                    .collect(),
-            ));
+            let images = cands_per_img
+                .into_iter()
+                .map(|cands| ImageCandidates {
+                    strides: cand_strides(&cands),
+                    cands,
+                    ..ImageCandidates::empty(wants, false)
+                })
+                .collect();
+            return Ok(Some(DeviceCandidates { images, logits }));
         }
         let k = wants.moments().then(|| device_bins(dev, rm)).transpose()?;
         let ch = dfl_stats_channels(wants.moments(), wants.ent);
@@ -545,7 +577,7 @@ impl HeadOutput {
                     strides: st,
                 });
             }
-            return Ok(Some(results));
+            return Ok(Some(DeviceCandidates { images: results, logits }));
         }
 
         // Bounded dense fallback: chunk along `B` so each `[cb, ch, A]` stats buffer fits under the storage limit.
@@ -575,7 +607,7 @@ impl HeadOutput {
             results.append(&mut chunk_res);
             b0 += n;
         }
-        Ok(Some(results))
+        Ok(Some(DeviceCandidates { images: results, logits }))
     }
 
     /// The decoded output `[B, A, 4 + nc]` (MODEL.md §6.4): per anchor `x1, y1, x2, y2` in input pixels, then
@@ -594,9 +626,21 @@ impl HeadOutput {
     }
 }
 
-fn read_candidate_records(cands: &Tensor, b: usize, a: usize, w: usize) -> Result<Vec<Vec<u32>>> {
+fn read_candidate_records(
+    cands: &Tensor,
+    b: usize,
+    a: usize,
+    w: usize,
+    read_iou: Option<(&folo_gpu::GpuContext, &Tensor)>,
+) -> Result<(Vec<Vec<u32>>, Option<Tensor>)> {
     let cap = CANDIDATE_READBACK.min(a);
-    let head = cands.narrow(1, 0, 1 + w * cap)?.to_vec::<u32>()?;
+    let view = cands.narrow(1, 0, 1 + w * cap)?;
+    let (head, logits) = if let Some((ctx, iou)) = read_iou {
+        let mut host = folo_gpu::download_many(ctx, &[&view, iou])?;
+        (host[0].to_vec::<u32>()?, host.pop())
+    } else {
+        (view.to_vec::<u32>()?, None)
+    };
     let mut records = Vec::with_capacity(b);
     for (i, row) in head.chunks_exact(1 + w * cap).enumerate() {
         let n = row[0] as usize;
@@ -609,7 +653,7 @@ fn read_candidate_records(cands: &Tensor, b: usize, a: usize, w: usize) -> Resul
             cands.narrow(0, i, 1)?.narrow(1, 1, w * n)?.to_vec::<u32>()?
         });
     }
-    Ok(records)
+    Ok((records, logits))
 }
 
 #[inline]
@@ -652,6 +696,46 @@ fn decode_dfl_stats(
         if v.is_finite() { v.max(0.0) } else { f32::NAN }
     });
     (p, bp, ent)
+}
+
+/// Compact candidates and optional raw, anchor-major IoU logits downloaded in the same submission.
+pub(super) struct DeviceCandidates {
+    images: Vec<ImageCandidates>,
+    logits: Option<Tensor>,
+}
+
+impl DeviceCandidates {
+    pub(super) fn finish(self, mode: HeadMode, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
+        let Some(logits) = self.logits else {
+            return Ok(self.images.into_par_iter().map(|image| image.finish(mode, nms)).collect());
+        };
+        // download_many produces contiguous CPU tensors. Gather only survivors by their original
+        // anchor after sorting, including any records from an overflow readback.
+        let a = logits.dims()[2];
+        logits.with_view(|view| {
+            let raw = view.storage.as_cpu("iou_raw")?;
+            Ok(self
+                .images
+                .into_par_iter()
+                .enumerate()
+                .map(|(i, image)| {
+                    let values: Vec<f32> = image
+                        .cands
+                        .iter()
+                        .map(|cand| {
+                            let j = i * a + cand.anchor as usize;
+                            match raw {
+                                CpuStorage::F32(v) => v[j],
+                                CpuStorage::F16(v) => v[j].to_f32(),
+                                _ => unreachable!("checked floating-point logits"),
+                            }
+                        })
+                        .collect();
+                    image.finish_with_iou_logits(mode, nms, Some(&values))
+                })
+                .collect())
+        })
+    }
 }
 
 /// The candidates of a device decode's records (`DETECT_RECORD_WORDS` words each, in arrival order), in anchor

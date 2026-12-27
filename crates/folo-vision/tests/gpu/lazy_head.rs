@@ -751,3 +751,127 @@ fn tight_storage_limit_declines_inline_and_runs_chunked_fallbacks() {
 
     ctx.set_tensor_cores(prev_tc);
 }
+
+#[test]
+fn v2_rank_iou_uses_class_only_gpu_candidates_and_original_anchor_logits() {
+    use folo_vision::decode::make_anchors;
+    use folo_vision::fusion::{LoadedRankTable, RankTable};
+    use std::sync::Arc;
+
+    let _lock = crate::common::gpu::gpu_lock();
+    let Some((dev, ctx)) = crate::common::gpu::gpu() else { return };
+    let _g = no_grad();
+    let anchors = make_anchors(264, 264, &[8], 0.5);
+    let (b, a) = (3, anchors.len());
+    assert!(a > 1024);
+    // Sparse, empty, then overflow. Class 1 fills the last image's records before the host
+    // class filter. Only well-separated winners and one overlapping pair survive that filter.
+    let mut cls = vec![-1000f32; b * 2 * a];
+    cls[5 * a..].fill(-1.);
+    let mut iou = vec![0f32; b * (a + 2)];
+    for img in [0, 2] {
+        let c = &mut cls[img * 2 * a..][..2 * a];
+        let z = &mut iou[img * (a + 2) + 1..][..a];
+        c[0] = f32::NAN;
+        c[a] = 3.;
+        c[7] = 2.;
+        c[a + 7] = f32::NAN;
+        c[8] = 1.;
+        c[a - 1] = 1.5;
+        c[540] = 0.25;
+        z[7] = if img == 0 { 2. } else { -2. };
+        z[8] = -0.5;
+        z[a - 1] = -z[7];
+        z[540] = f32::NAN;
+    }
+    let mut linear = [0.; 27];
+    linear[25] = 0.5;
+    linear[26] = 0.25;
+    let rank = NmsConfig {
+        conf: 0.05,
+        iou: 0.78,
+        fusion: BoxFusion::Sebf,
+        score: ScoreRule::DflRank,
+        classes: Some(vec![0]),
+        rank_table: Some(Arc::new(LoadedRankTable::Iou(Box::new(RankTable {
+            center: [0.; 27],
+            gain: [1.; 27],
+            bias: [0.; 12],
+            output: [0.; 12],
+            linear,
+            shift: 0.,
+            input: [[0.; 12]; 27],
+        })))),
+        ..Default::default()
+    };
+    let blend = NmsConfig {
+        score: ScoreRule::Elc,
+        fusion: BoxFusion::None,
+        rank_table: None,
+        iou_rank_blend: 0.5,
+        ..rank.clone()
+    };
+    let cpu = HeadOutputV2 {
+        box_raw: Tensor::zeros([b, 64, a]),
+        cls_raw: Tensor::from_vec(cls, [b, 2, a]).unwrap(),
+        iou_raw: Some(Tensor::from_vec(iou, [b, 1, a + 2]).unwrap()),
+        aux_box_raw: vec![],
+        mode: HeadMode::O2m,
+        o2o: None,
+        anchors,
+        reg_max: 16,
+        num_classes: 2,
+    };
+    let make_head = |device, dt| {
+        let upload = |t: &Tensor| t.to_dtype(dt).unwrap().to_device(device).unwrap();
+        HeadOutputV2 {
+            box_raw: upload(&cpu.box_raw),
+            cls_raw: upload(&cpu.cls_raw),
+            iou_raw: Some(upload(cpu.iou_raw.as_ref().unwrap()).narrow(2, 1, a).unwrap()),
+            ..cpu.clone()
+        }
+    };
+    let reference = make_head(Device::Cpu, DType::F32);
+    let check = |head: &HeadOutputV2, nms: &NmsConfig, compact: bool| {
+        let want = HeadOutputV2 { mode: head.mode, ..reference.clone() }.detections(nms, 0.).unwrap();
+        if compact && head.mode == HeadMode::O2m {
+            assert_eq!(want.iter().map(Vec::len).collect::<Vec<_>>(), [3, 0, 3]);
+            assert_ne!(want[0], want[2], "IoU logits must affect ranking");
+        }
+        ctx.trace_begin();
+        let got = head.detections(nms, 0.).unwrap();
+        let ops: Vec<_> = ctx.trace_end().iter().map(|op| op.name).collect();
+        assert_eq!(ops.contains(&"detect"), compact, "{ops:?}");
+        if compact {
+            assert!(!ops.contains(&"softmax") && !ops.contains(&"det_dfl_stats"), "{ops:?}");
+        }
+        assert_eq!(got.len(), b);
+        for (g, w) in got.iter().zip(&want) {
+            assert_dets_close(g, w, 1e-4, 2e-2, "IoU ranking");
+        }
+    };
+    for dt in [DType::F32, DType::F16] {
+        if dt == DType::F16 && !ctx.caps().shader_f16 {
+            continue;
+        }
+        let head = make_head(dev, dt);
+        check(&head, &rank, true);
+        check(&head, &blend, true);
+        check(&HeadOutputV2 { mode: HeadMode::O2o, ..head }, &rank, true);
+    }
+    let head = make_head(dev, DType::F32);
+    {
+        // Even the seven-word records exceed this cap.
+        let _cap = PreflightCapGuard::set(64 * 1024);
+        check(&head, &rank, false);
+    }
+    check(&HeadOutputV2 { iou_raw: reference.iou_raw.clone(), ..head.clone() }, &rank, false);
+    for nms in [
+        NmsConfig { multi_label: true, ..rank.clone() },
+        NmsConfig { conf_inclusive: true, ..rank.clone() },
+        NmsConfig { conf: f32::MIN_POSITIVE, ..rank.clone() },
+        NmsConfig { per_class_conf: Some([(1, f32::NAN)].into()), ..rank },
+    ] {
+        check(&head, &nms, false);
+    }
+}
