@@ -357,14 +357,26 @@ impl Renderer {
         }
         if !jobs.is_empty() {
             let mut made: Vec<Option<prep::Made>> = (0..jobs.len()).map(|_| None).collect();
-            let parallel = jobs.len() > 1 && self.threads > 1;
-            if parallel {
+            let large_threshold = if jobs.len() == 1 { 65_536 } else { 262_144 };
+            let has_large = jobs.iter().any(|(_, j)| j.parallel_image_pixels() >= large_threshold);
+            let need_pool = self.threads > 1 && (has_large || jobs.len() > 1);
+            if need_pool {
                 self.ensure_pool();
             }
-            let tasks: Vec<_> = made.iter_mut().zip(&jobs).collect();
-            for_each(if parallel { self.pool.as_ref() } else { None }, tasks, &|(out, (_, job))| {
-                *out = Some(job.run());
-            });
+            let pool = if need_pool { self.pool.as_ref() } else { None };
+            let mut small = Vec::new();
+            for (out, (_, job)) in made.iter_mut().zip(&jobs) {
+                if job.parallel_image_pixels() >= large_threshold {
+                    *out = Some(job.run_with_pool(pool));
+                } else {
+                    small.push((out, job));
+                }
+            }
+            if !small.is_empty() {
+                for_each(if small.len() > 1 { pool } else { None }, small, &|(out, job)| {
+                    *out = Some(job.run());
+                });
+            }
             for ((i, job), m) in jobs.drain(..).zip(made) {
                 let p = job.finish(m.expect("every job ran"), &prims[i], &mut self.caches);
                 self.preps.push(p);

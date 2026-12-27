@@ -247,16 +247,19 @@ pub(crate) fn coverage_of(b: u8) -> u8 {
     [0, 64, 128, 191, 255][covered_samples(b)]
 }
 
-pub(crate) fn sample_lut(a: f32) -> AlphaLut {
+pub(crate) fn sample_lut(a: f32, tint: &Tint) -> AlphaLut {
     let a = sat(a);
     let mut level = [0u32; 4];
     for n in 1..4 {
         level[n] = ((a + level[n - 1] as f32 / 255. * (1. - a)) * 255. + 0.5) as u32;
     }
-    AlphaLut(std::array::from_fn(|b| {
-        let sum: u32 = (0..4).map(|k| level[(b >> (2 * k)) & COUNT_MAX as usize]).sum();
-        alpha16(((sum + 2) / 4) as f32 / 255.)
-    }))
+    AlphaLut::from_alphas(
+        std::array::from_fn(|b| {
+            let sum: u32 = (0..4).map(|k| level[(b >> (2 * k)) & COUNT_MAX as usize]).sum();
+            alpha16(((sum + 2) / 4) as f32 / 255.)
+        }),
+        tint,
+    )
 }
 
 pub(crate) enum PathPaint {
@@ -342,10 +345,10 @@ mod tests {
             assert_eq!((coverage_of(m.data[5]), coverage_of(m.data[6])), (255, want), "{x1}");
         }
 
-        let lut = sample_lut(0.4);
-        let a = |b: u8| (lut.0[b as usize] as f32 / ONE as f32 * 255.).round() as u32;
+        let lut = sample_lut(0.4, &Tint::new([1.; 4]));
+        let a = |b: u8| (lut.alphas[b as usize] as f32 / ONE as f32 * 255.).round() as u32;
         assert_eq!((a(0), a(0b01_01_01_01), a(0b10_10_10_10), a(0b10_10_01_01)), (0, 102, 163, 133));
-        assert_eq!(sample_lut(1.).0[0b00_01_00_11], alpha16(128. / 255.));
+        assert_eq!(sample_lut(1., &Tint::new([1.; 4])).alphas[0b00_01_00_11], alpha16(128. / 255.));
 
         assert_eq!(svg_miter_limit(4.), 8.);
         let spike = |deg: f32| {

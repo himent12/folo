@@ -46,6 +46,16 @@ fn img_prim(bounds: Bounds<ScaledPixels>, image: Arc<RenderImage>, r: f32, opaci
 }
 
 #[test]
+fn missing_image_frame_is_transparent_during_job_selection() {
+    let mut prim = img_prim(full(), image(&mut Rng(8), 16, 16, false), 0., 1.);
+    let Primitive::Image(sprite) = &mut prim else { unreachable!() };
+    sprite.frame = 1;
+    let bg = Primitive::Quad(quad(full(), rgb(0x336699)));
+    let fb = render([bg, prim], GlyphBlend::IDENTITY);
+    assert!(fb.pixels.iter().all(|&value| value == 0x336699));
+}
+
+#[test]
 fn quads_edges_circles_borders_and_clips() {
     // Integer-aligned opaque quad & top-left clip rule & offscreen cull.
     let fb = render([Primitive::Quad(quad(rect(10., 20., 30., 15.), rgb(0x336699)))], GlyphBlend::IDENTITY);
@@ -258,13 +268,40 @@ fn blending_gradients_glyphs_svg_and_images() {
         }
     }
 
-    let s = scene_of([img_prim(
-        rect(-80_000., -80_000., 160_000., 160_000.),
-        image(&mut rng, 16, 16, false),
-        0.,
-        1.,
-    )]);
+    let big_img = image(&mut rng, 16, 16, false);
+    let s = scene_of([img_prim(rect(-80_000., -80_000., 160_000., 160_000.), big_img.clone(), 0., 1.)]);
     let (mut rr, mut fb) = (Renderer::with_threads(1), Framebuffer::new(W, H));
     rr.render(&s, GlyphBlend::IDENTITY, &mut fb);
     assert!(rr.cache_bytes() < (W * H * 4 + 4096) as usize && fb.pixels.iter().any(|&p| p != 0));
+
+    // Oversized images cropped to nonzero clip origins preserve exact fixed-point UV phase and
+    // cache only the clipped area.
+    for (bounds, clip, cx0, cy0, cw, ch) in [
+        (rect(-80_000., -80_000., 160_000., 160_000.), rect(18., 22., 48., 36.), 18u32, 22u32, 48u32, 36u32),
+        (rect(-100., -100., 3_000., 3_000.), rect(85., 14., 40., 44.), 85, 14, 40, 44),
+        (rect(0.125, 0.25, 3_000., 2_000.), rect(18., 22., 48., 36.), 18, 22, 48, 36),
+    ] {
+        let full_s = scene_of([img_prim(bounds, big_img.clone(), 0., 1.)]);
+        let (mut rf, mut fbf) = (Renderer::with_threads(1), Framebuffer::new(W, H));
+        rf.render(&full_s, GlyphBlend::IDENTITY, &mut fbf);
+
+        let clipped = scene_of([Primitive::Image(Image {
+            bounds,
+            clip,
+            corner_radii: Corners::default(),
+            image: big_img.clone(),
+            frame: 0,
+            grayscale: false,
+            opacity: 1.,
+        })]);
+        let (mut rc, mut fbc) = (Renderer::with_threads(1), Framebuffer::new(W, H));
+        rc.render(&clipped, GlyphBlend::IDENTITY, &mut fbc);
+        assert!(rc.cache_bytes() < (cw * ch * 4 + 4096) as usize);
+        for y in 0..H {
+            for x in 0..W {
+                let inside = (cx0..cx0 + cw).contains(&x) && (cy0..cy0 + ch).contains(&y);
+                assert_eq!(fbc.pixel(x, y), if inside { fbf.pixel(x, y) } else { 0 }, "{bounds:?} ({x},{y})");
+            }
+        }
+    }
 }

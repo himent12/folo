@@ -598,7 +598,10 @@ platform, raster (the renderer), text, the app runtime, the window, the elements
   engine). Coverage formulas are GPUI's; blending is 8-bit source-over in gamma space as GPUI's DX11 renderer did.
   Rendering frame A then B into one buffer gives the same bytes as B into a fresh one, for every thread count (tested
   on random scenes). Caches (shadows, paths, resampled images, glyph masks) use borrowed lookup keys, throttled idle
-  sweeps, and byte bounds. Frame and raster benchmarks report warm-up-excluded p50/p95 timings. No GPU device, swap
+  sweeps, and byte bounds. Large color resizes share the pool across rows. Exact copies and grayscale jobs
+  can run in parallel across images. Clipped images keep the full image's sampling origin so scrolling
+  cannot shift the colors of pixels that stay in view. Frame and raster benchmarks report warm-up-excluded
+  p50/p95 timings. No GPU device, swap
   chain or shader: the GPU stays with training and inference.
 - Text (`text/`): line layout, wrapping, truncation and glyph mask lookup with GPUI's rules (using borrowed cache keys
   and steady-state fast paths that avoid per-call allocations), a per-window line layout cache, pre-resolved text-style
