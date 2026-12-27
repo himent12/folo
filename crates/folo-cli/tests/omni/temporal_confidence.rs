@@ -10,7 +10,7 @@ use folo_world::OdeSolver;
 use serde_json::json;
 
 use crate::common::{
-    assert_match, cmd_lines, events_of, first_event, omni_detect, save_tiny_omni, varr, write_rgb,
+    assert_match, cmd_lines, events_of, first_event, omni_detect, tiny_omni, varr, write_rgb,
 };
 
 #[test]
@@ -20,7 +20,7 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
 
     // Save a tiny-test omni model with boosted classification bias so multiple candidate boxes
     // survive decode on every frame.
-    let (cfg, space) = save_tiny_omni(&model_path, "arena", 2, false, true, false, None, 19);
+    let (cfg, space) = tiny_omni(&model_path, "arena", 19);
     let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(19)).unwrap();
     {
         let _ng = no_grad();

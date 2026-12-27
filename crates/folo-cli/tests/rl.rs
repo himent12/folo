@@ -8,8 +8,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    DEFAULT_TIMEOUT, argv, assert_describe_has, folo_cmd_clean, json_lines, run_cmd_timeout, s,
-    save_tiny_omni, spawn_serve, varr, vs, vstr,
+    DEFAULT_TIMEOUT, argv, assert_describe_has, folo_cmd_clean, json_lines, run_cmd_timeout, s, spawn_serve,
+    tiny_omni, varr, vs, vstr,
 };
 use folo_test_support::TestDir;
 use serde_json::Value;
@@ -81,7 +81,7 @@ fn embedded_agents_envs_and_register() {
     assert!(hard_list.iter().all(|e| vs(&e["difficulty"]) == "hard"), "{hard_envs}");
 
     let ckpt = dir.join("tiny_omni.folo");
-    save_tiny_omni(&ckpt, "arena", 2, false, true, false, None, 7);
+    tiny_omni(&ckpt, "arena", 7);
 
     let reg = rl_ok(&["register", s(&ckpt), "--name", "tiny-arena", "--data-dir", s(&data)]);
     let reg_id = vstr(&reg["id"]);

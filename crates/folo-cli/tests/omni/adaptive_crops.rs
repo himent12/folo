@@ -243,7 +243,7 @@ fn adaptive_crops_dedicated_crop_model_remapping_and_validation() {
     // and pixel `--crop-model` rejects `--crop-vae`.
     let latent_crop = dir.join("crop_latent_ball.folo");
     let crop_vae = dir.join("crop_vae.folo");
-    save_tiny_latent_omni_and_vae(&latent_crop, &crop_vae, None, Some(vec!["ball".into()]), 4, 4, 142);
+    save_tiny_latent_omni_and_vae(&latent_crop, &crop_vae, None, Some(vec!["ball".into()]), 142);
     invalid_config(
         &crop_args(&primary, &img, &latent_crop, None),
         "--adaptive-crops 1 --crop-size 128 --device cpu",

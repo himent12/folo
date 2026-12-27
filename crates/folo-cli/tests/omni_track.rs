@@ -5,10 +5,9 @@ mod common;
 
 use crate::common::{
     assert_describe_has, assert_match, cmd_lines, cmd_ok, described_arg, events_of, invalid_config,
-    omni_detect, read_json, s, tiny_omni, varr, vs, write_rgb,
+    omni_detect, omni_fixture, read_json, s, varr, vs, write_rgb,
 };
 use folo_bench::omni::TrackerComparisonReport;
-use folo_test_support::TestDir;
 use serde_json::json;
 
 #[test]
@@ -25,9 +24,7 @@ fn describe_omni_includes_track_and_baseline_flags() {
 
 #[test]
 fn omni_detect_track_and_bench_baseline_tracker_smoke() {
-    let dir = TestDir::new("cli-omni-track-bench");
-    let model = dir.join("tiny_omni.folo");
-    tiny_omni(&model, "breakout", 2);
+    let (dir, model) = omni_fixture("cli-omni-track-bench", "tiny_omni.folo", "breakout");
 
     // 1. `folo omni detect --track --track-buffer 12` over frame directory emits persistent tracks.
     let frames_dir = dir.join("frames");

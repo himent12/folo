@@ -5,7 +5,8 @@ use folo_test_support::TestDir;
 use serde_json::json;
 
 use super::common::{
-    assert_match, cmd_lines, cmd_ok, invalid_config, omni_resume, omni_train, s, synth_arena, synth_cli,
+    TINY_JOINT_STEP, assert_match, cmd_lines, cmd_ok, invalid_config, omni_resume, omni_train, s,
+    synth_arena, synth_cli,
 };
 
 #[test]
@@ -16,10 +17,7 @@ fn omni_cli_p2_head_train_resume_guard_and_export_info() {
 
     // 1. Default (`--p2-head` omitted) emits `"p2_head": false` in train `done` and `export --info`.
     let run_off = dir.join("run_off");
-    let done_off = cmd_ok(
-        &omni_train(&ds, &run_off),
-        "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 1",
-    );
+    let done_off = cmd_ok(&omni_train(&ds, &run_off), &format!("{TINY_JOINT_STEP} --seed 1"));
     assert_match(&done_off, json!({"event": "done", "mode": "joint", "p2_head": false}));
     let ckpt_off = run_off.join("weights/last.folo");
     let best_off = run_off.join("weights/best.folo");

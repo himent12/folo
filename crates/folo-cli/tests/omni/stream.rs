@@ -1,11 +1,10 @@
 //! Incremental RGB24 detection on real OS pipes.
 
-use folo_test_support::TestDir;
 use serde_json::json;
 use std::path::Path;
 
 use crate::common::{
-    JsonPipe, assert_closed_reader, assert_match, cmd_err, cmd_lines, folo_cmd, omni_detect, s, tiny_omni,
+    JsonPipe, assert_closed_reader, assert_match, cmd_err, cmd_lines, folo_cmd, omni_detect, omni_fixture, s,
     varr,
 };
 
@@ -26,9 +25,7 @@ fn finish(pipe: JsonPipe) {
 
 #[test]
 fn each_frame_arrives_before_eof_and_matches_directory_detection() {
-    let dir = TestDir::new("cli-omni-stream");
-    let model = dir.join("tiny.folo");
-    tiny_omni(&model, "arena", 2);
+    let (dir, model) = omni_fixture("cli-omni-stream", "tiny.folo", "arena");
     let frames = dir.join("frames");
     std::fs::create_dir(&frames).unwrap();
     let mut pipe = stream(&model, "--stdin-rgb24 37x23 --anticipate 1");
@@ -72,9 +69,7 @@ fn each_frame_arrives_before_eof_and_matches_directory_detection() {
 
 #[test]
 fn tagged_reset_starts_a_fresh_clip_and_limit_finishes_with_stdin_open() {
-    let dir = TestDir::new("cli-omni-reset");
-    let model = dir.join("tiny.folo");
-    tiny_omni(&model, "arena", 2);
+    let (_dir, model) = omni_fixture("cli-omni-reset", "tiny.folo", "arena");
     let mut pipe = stream(&model, "--stdin-rgb24 32x32 --reset-tags --max-frames 4 --seed 23");
     let mut frames = Vec::new();
     for (idx, tag) in [0, 0, 1, 0].into_iter().enumerate() {
@@ -93,9 +88,7 @@ fn tagged_reset_starts_a_fresh_clip_and_limit_finishes_with_stdin_open() {
 
 #[test]
 fn partial_frames_and_invalid_tags_fail_without_done() {
-    let dir = TestDir::new("cli-omni-truncated");
-    let model = dir.join("tiny.folo");
-    tiny_omni(&model, "arena", 2);
+    let (_dir, model) = omni_fixture("cli-omni-truncated", "tiny.folo", "arena");
     let mut pipe = stream(&model, "--stdin-rgb24 2x1");
     pipe.send(&[1; 11]);
     pipe.eof();
@@ -117,9 +110,7 @@ fn partial_frames_and_invalid_tags_fail_without_done() {
 
 #[test]
 fn empty_stdin_finishes_without_a_forecast() {
-    let dir = TestDir::new("cli-omni-empty");
-    let model = dir.join("tiny.folo");
-    tiny_omni(&model, "arena", 2);
+    let (_dir, model) = omni_fixture("cli-omni-empty", "tiny.folo", "arena");
     let done = crate::common::cmd_ok(
         &["omni", "detect", "--model", s(&model)],
         "--device cpu --stdin-rgb24 32x32 --anticipate 1",
@@ -144,8 +135,6 @@ fn invalid_stream_options_fail_before_opening_the_model() {
 
 #[test]
 fn closed_reader_stops_live_detection_before_eof() {
-    let dir = TestDir::new("cli-omni-closed-reader");
-    let model = dir.join("tiny.folo");
-    tiny_omni(&model, "arena", 2);
+    let (_dir, model) = omni_fixture("cli-omni-closed-reader", "tiny.folo", "arena");
     assert_closed_reader(&mut detect(&model));
 }

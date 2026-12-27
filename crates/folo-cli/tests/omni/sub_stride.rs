@@ -7,7 +7,7 @@ use folo_test_support::TestDir;
 use serde_json::json;
 
 use super::common::{
-    assert_describe_words, assert_match, cmd_ok, invalid_config, omni_train, s, synth_arena,
+    TINY_JOINT_STEP, assert_describe_words, assert_match, cmd_ok, invalid_config, omni_train, s, synth_arena,
 };
 
 #[test]
@@ -27,10 +27,7 @@ fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
 
     // 1. Default run (`dfl_margin = 0`) emits `dfl_margin: 0` in done + inspect, and omits key in `.folo`.
     let out_m0 = dir.join("run_m0");
-    let done_m0 = cmd_ok(
-        &omni_train(&ds, &out_m0),
-        "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --no-val --seed 1",
-    );
+    let done_m0 = cmd_ok(&omni_train(&ds, &out_m0), &format!("{TINY_JOINT_STEP} --no-val --seed 1"));
     assert_match(&done_m0, json!({"event": "done", "status": "completed", "dfl_margin": 0}));
     let info_m0 = cmd_ok(&["omni", "export", "--model", s(&out_m0.join("weights/best.folo"))], "--info");
     assert_match(&info_m0, json!({"mode": "inspect", "dfl_margin": 0}));
@@ -46,7 +43,9 @@ fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
     let out_vfl = dir.join("run_vfl_m4");
     let done_vfl = cmd_ok(
         &omni_train(&ds, &out_vfl),
-        "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --no-val --seed 2 --dfl-margin 4 --stal-min-px 16 --min-box-size 0 --cls-loss vfl --vfl-alpha 0.75 --vfl-gamma 2.0 --box-nwd-weight 0.5 --tal-nwd-weight 0.5 --iou-loss-weight 0.25",
+        &format!(
+            "{TINY_JOINT_STEP} --no-val --seed 2 --dfl-margin 4 --stal-min-px 16 --min-box-size 0 --cls-loss vfl --vfl-alpha 0.75 --vfl-gamma 2.0 --box-nwd-weight 0.5 --tal-nwd-weight 0.5 --iou-loss-weight 0.25"
+        ),
     );
     assert_match(&done_vfl, json!({"event": "done", "status": "completed", "dfl_margin": 4}));
     let best_vfl = out_vfl.join("weights/best.folo");
@@ -61,9 +60,7 @@ fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
     for settings in ["--seed 3 --cls-loss qfl --qfl-beta 2.0", "--seed 4 --cls-loss bce --mal-gamma 1.5"] {
         let done = cmd_ok(
             &["omni", "train", "--dataset", s(&ds)],
-            &format!(
-                "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --no-val {settings}"
-            ),
+            &format!("{TINY_JOINT_STEP} --no-val {settings}"),
         );
         assert_match(&done, json!({"event":"done","status":"completed","dfl_margin":0}));
     }
