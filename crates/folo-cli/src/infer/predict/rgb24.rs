@@ -15,34 +15,33 @@ pub(super) struct Rgb24StdinSource {
     width: u32,
     height: u32,
     tagged: bool,
-    buf: Vec<u8>,
+    frame_bytes: usize,
     source_frame: usize,
     started: Instant,
 }
 
 impl Rgb24StdinSource {
     pub(super) fn new(width: u32, height: u32, tagged: bool) -> Self {
-        let len = (width as usize)
+        let frame_bytes = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(3))
             .expect("RGB24 dimensions bounded by parser");
-        Self { width, height, tagged, buf: vec![0u8; len], source_frame: 0, started: Instant::now() }
+        Self { width, height, tagged, frame_bytes, source_frame: 0, started: Instant::now() }
     }
 }
 
 impl FrameSource for Rgb24StdinSource {
-    fn next_frame(&mut self, skip: bool) -> Result<Option<RawFrame>, CliError> {
+    fn next_frame(&mut self, mut pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
         let idx = self.source_frame;
-        let Some(reset) = read_rgb24_record(&mut io::stdin().lock(), &mut self.buf, self.tagged, idx)? else {
+        if pixels.len() != self.frame_bytes {
+            pixels = vec![0; self.frame_bytes];
+        }
+        let Some(reset) = read_rgb24_record(&mut io::stdin().lock(), &mut pixels, self.tagged, idx)? else {
             return Ok(None);
         };
         self.source_frame += 1;
         let timestamp_ms = self.started.elapsed().as_secs_f64() * 1e3;
-        let data = if skip {
-            RawFrameData::Skipped
-        } else {
-            RawFrameData::Image(Image { width: self.width, height: self.height, data: self.buf.clone() })
-        };
+        let data = RawFrameData::Image(Image { width: self.width, height: self.height, data: pixels });
         Ok(Some(RawFrame { data, source_frame: idx, timestamp_ms, source: "stdin".into(), reset }))
     }
 }
