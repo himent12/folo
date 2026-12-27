@@ -146,8 +146,8 @@ pub(crate) fn snapshot_class_outputs(state: &[(String, Tensor)]) -> Result<HashM
     Ok(snap)
 }
 
-fn restore_one(dst: &Tensor, buf: &CpuStorage) -> Result<()> {
-    let restored = cpu_storage_to_tensor(buf.clone(), dst.shape())?.to_device(dst.device())?;
+fn restore_one(dst: &Tensor, buf: CpuStorage) -> Result<()> {
+    let restored = cpu_storage_to_tensor(buf, dst.shape())?.to_device(dst.device())?;
     dst.copy_from(&restored)?;
     Ok(())
 }
@@ -161,7 +161,7 @@ pub(crate) fn restore_class_outputs(
     let _g = no_grad();
     for (name, dst) in state {
         if let Some(buf) = fresh.get(name) {
-            restore_one(dst, buf)?;
+            restore_one(dst, buf.clone())?;
         }
     }
     Ok(())
@@ -241,7 +241,7 @@ pub(crate) fn apply_class_row_transfer(
         }
         let Some(src_key) = resolve_file_key(name) else {
             if let Some(buf) = fresh_snapshot.and_then(|s| s.get(name)) {
-                restore_one(dst, buf)?;
+                restore_one(dst, buf.clone())?;
             }
             continue;
         };
@@ -253,7 +253,7 @@ pub(crate) fn apply_class_row_transfer(
             || src_info.shape[1..] != dst_dims[1..]
         {
             if let Some(buf) = fresh_snapshot.and_then(|s| s.get(name)) {
-                restore_one(dst, buf)?;
+                restore_one(dst, buf.clone())?;
             }
             continue;
         }
@@ -268,7 +268,7 @@ pub(crate) fn apply_class_row_transfer(
         };
         let row_len: usize = dst_dims[1..].iter().product();
         copy_matched_rows(&mut dst_buf, &src_buf, row_len, &pairs);
-        restore_one(dst, &dst_buf)?;
+        restore_one(dst, dst_buf)?;
         tensors_sliced += 1;
     }
 

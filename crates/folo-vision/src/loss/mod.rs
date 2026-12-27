@@ -39,10 +39,10 @@ fn invalid(msg: impl Into<String>) -> Error {
 
 /// Return a graph-connected `F32` scalar zero on `inputs[0].device()` whose backward produces
 /// matching-shape/dtype zeros for every input (avoiding NaN/Inf poisoning on disabled losses).
-pub(crate) fn zero_connected(op: &'static str, inputs: &[&Tensor]) -> Result<Tensor> {
+pub(crate) fn zero_connected<const N: usize>(op: &'static str, inputs: &[&Tensor; N]) -> Result<Tensor> {
     let dev = inputs[0].device();
     let out = Tensor::zeros_with([], DType::F32, dev)?;
-    let specs: Vec<_> = inputs.iter().map(|t| (t.shape().clone(), t.dtype())).collect();
+    let specs = inputs.map(|t| (t.shape().clone(), t.dtype()));
     Tensor::custom_op(op, inputs, out, move |_| {
         specs.iter().map(|(s, dt)| Ok(Some(Tensor::zeros_with(s, *dt, dev)?))).collect()
     })

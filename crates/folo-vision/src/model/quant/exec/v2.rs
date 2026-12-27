@@ -642,35 +642,42 @@ mod tests {
         {
             let rgb0: Vec<u32> = (0..n * h * w)
                 .map(|i: usize| {
-                    ((i.wrapping_mul(37) % 251) as u32)
-                        | (((i.wrapping_mul(73) % 251) as u32) << 8)
-                        | (((i.wrapping_mul(113) % 251) as u32) << 16)
+                    let r = (i.wrapping_mul(37) % 251) as u32;
+                    let g = (i.wrapping_mul(73) % 251) as u32;
+                    let b = (i.wrapping_mul(113) % 251) as u32;
+                    r | (g << 8) | (b << 16)
                 })
                 .collect();
             let (oh, ow) = (h / 2, w / 2);
             let ohw = oh * ow;
-            let (mut got, mut want) = (vec![0u32; n * 3 * ohw], vec![0u32; n * 3 * ohw]);
+            let mut got = vec![0u32; n * 3 * ohw];
             pack_rgb0_to_spd12_c4(&rgb0, n, h, w, &mut got);
+
+            let mut want = vec![0u32; n * 3 * ohw];
             for img in 0..n {
                 let src = &rgb0[img * h * w..(img + 1) * h * w];
-                let (g0, rest) = want[img * 3 * ohw..(img + 1) * 3 * ohw].split_at_mut(ohw);
+                let dst = &mut want[img * 3 * ohw..(img + 1) * 3 * ohw];
+                let (g0, rest) = dst.split_at_mut(ohw);
                 let (g1, g2) = rest.split_at_mut(ohw);
                 for oy in 0..oh {
-                    pack_rgb0_to_spd12_tail(
-                        &src[(2 * oy) * w..],
-                        &src[(2 * oy + 1) * w..],
-                        &mut g0[oy * ow..],
-                        &mut g1[oy * ow..],
-                        &mut g2[oy * ow..],
-                        0,
-                        ow,
-                    );
+                    for ox in 0..ow {
+                        let p_tl = src[(2 * oy) * w + 2 * ox];
+                        let p_tr = src[(2 * oy) * w + 2 * ox + 1];
+                        let p_bl = src[(2 * oy + 1) * w + 2 * ox];
+                        let p_br = src[(2 * oy + 1) * w + 2 * ox + 1];
+                        let idx = oy * ow + ox;
+                        g0[idx] = (p_tl & 0x00FF_FFFF) | (p_tr << 24);
+                        g1[idx] = ((p_tr >> 8) & 0x0000_FFFF) | (p_bl << 16);
+                        g2[idx] = ((p_bl >> 16) & 0x0000_00FF) | (p_br << 8);
+                    }
                 }
             }
             assert_eq!(got, want, "pack_rgb0_to_spd12_c4 mismatch for ({n}, {h}, {w})");
 
             // Also test `space_to_depth2_c4` for c = 12 (3 C4 groups).
-            let (c, groups, hw) = (12usize, 3usize, h * w);
+            let c = 12usize;
+            let groups = c / 4;
+            let hw = h * w;
             let src_c4: Vec<u32> =
                 (0..n * groups * hw).map(|i| (i as u32).wrapping_mul(2654435761) ^ 0xA55A_3C17).collect();
             let pool = Rc::new(RefCell::new(ScratchPool::default()));
@@ -680,29 +687,25 @@ mod tests {
                 [n, c, h, w],
                 GridOwner::Borrowed(BoundaryGrids::pixel_12()),
             );
-            let (mut got_s2d, mut want_s2d) =
-                (vec![0u32; n * 4 * groups * ohw], vec![0u32; n * 4 * groups * ohw]);
-            space_to_depth2_c4(&u, pool.borrow().slice(u.buf.slot()), &mut got_s2d);
+            let mut got_s2d = vec![0u32; n * 4 * groups * ohw];
+            {
+                let p = pool.borrow();
+                space_to_depth2_c4(&u, p.slice(u.buf.slot()), &mut got_s2d);
+            }
+            let mut want_s2d = vec![0u32; n * 4 * groups * ohw];
             let part_words = groups * ohw;
             for img in 0..n {
-                let (d0, r) =
-                    want_s2d[img * 4 * part_words..(img + 1) * 4 * part_words].split_at_mut(part_words);
-                let (d1, r) = r.split_at_mut(part_words);
-                let (d2, d3) = r.split_at_mut(part_words);
+                let dst_img = &mut want_s2d[img * 4 * part_words..(img + 1) * 4 * part_words];
                 for g in 0..groups {
                     let sp = &src_c4[img * groups * hw + g * hw..][..hw];
                     for oy in 0..oh {
-                        let off = g * ohw + oy * ow;
-                        space_to_depth2_tail(
-                            &sp[(2 * oy) * w..],
-                            &sp[(2 * oy + 1) * w..],
-                            &mut d0[off..],
-                            &mut d1[off..],
-                            &mut d2[off..],
-                            &mut d3[off..],
-                            0,
-                            ow,
-                        );
+                        for ox in 0..ow {
+                            let idx = g * ohw + oy * ow + ox;
+                            dst_img[idx] = sp[(2 * oy) * w + 2 * ox];
+                            dst_img[part_words + idx] = sp[(2 * oy) * w + 2 * ox + 1];
+                            dst_img[2 * part_words + idx] = sp[(2 * oy + 1) * w + 2 * ox];
+                            dst_img[3 * part_words + idx] = sp[(2 * oy + 1) * w + 2 * ox + 1];
+                        }
                     }
                 }
             }

@@ -702,10 +702,12 @@ impl HyperContext {
         let av = self.av_proj.forward(x)?;
         let (y_ctx, g_scene) = self.attend_and_scene(&av, b, h, w)?;
         let inp = cast_if_no_autocast(&y_ctx, self.out_proj.conv.weight.dtype())?;
-        let out = if inp.dtype() == x.dtype() {
-            crate::model::blocks::forward_conv_add(&self.out_proj, &inp, x)?
+        let out = if let Some(out) = crate::model::blocks::try_fused_conv_add(&self.out_proj, &inp, x)? {
+            out
         } else {
-            x.add(&self.out_proj.forward(&inp)?.to_dtype(x.dtype())?)?
+            let proj = self.out_proj.forward(&inp)?;
+            let proj = if proj.dtype() != x.dtype() { proj.to_dtype(x.dtype())? } else { proj };
+            x.add(&proj)?
         };
         Ok((out, g_scene))
     }

@@ -450,23 +450,21 @@ fn sppf_pool_plane_once(src: &[f32], dst: &mut [f32], tmp: &mut [f32], h: usize,
         for (x, out) in trow.iter_mut().enumerate().take(left_end) {
             *out = row[1..(x + pad + 1).min(w)].iter().copied().fold(row[0], sppf_max_step);
         }
-        if w > 2 * pad {
-            let mut handled = false;
-            #[cfg(target_arch = "x86_64")]
-            if avx2 && w - 2 * pad >= 8 {
-                // SAFETY: AVX2 detected above and `pad..w - pad` stays in-bounds for `row[x - pad..x + pad + 1]`.
-                unsafe { sppf_horiz_interior_avx2(row, k, pad, w, trow) };
-                handled = true;
-            }
-            if !handled {
-                for x in pad..(w - pad) {
-                    trow[x] = row[x - pad + 1..=x + pad].iter().copied().fold(row[x - pad], sppf_max_step);
-                }
-            }
-        }
         for (x, out) in trow.iter_mut().enumerate().skip(w.saturating_sub(pad).max(left_end)) {
             let x0 = x.saturating_sub(pad);
             *out = row[x0 + 1..w].iter().copied().fold(row[x0], sppf_max_step);
+        }
+        if w <= 2 * pad {
+            continue;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if avx2 && w - 2 * pad >= 8 {
+            // SAFETY: AVX2 detected above and each interior window is inside the row.
+            unsafe { sppf_horiz_interior_avx2(row, k, pad, w, trow) };
+            continue;
+        }
+        for x in pad..w - pad {
+            trow[x] = row[x - pad + 1..=x + pad].iter().copied().fold(row[x - pad], sppf_max_step);
         }
     }
     for y in 0..h {
@@ -865,7 +863,7 @@ impl_module_children!(PsaBlock => attn, ffn1, ffn2);
 impl_fuse!(PsaBlock => attn, ffn1, ffn2);
 
 /// Fuse the residual addition when the convolution and tensor layout permit it.
-pub(crate) fn forward_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor) -> Result<Tensor> {
+pub(super) fn try_fused_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor) -> Result<Option<Tensor>> {
     if !folo_core::is_grad_enabled()
         && folo_core::autocast_dtype().is_none()
         && cba.is_fused()
@@ -876,9 +874,16 @@ pub(crate) fn forward_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor)
         && residual.layout().offset() == 0
     {
         let p = cba.conv.config().params();
-        return Ok(inp.conv2d_add(&cba.conv.weight, cba.conv.bias.as_ref(), residual, &p)?);
+        return Ok(Some(inp.conv2d_add(&cba.conv.weight, cba.conv.bias.as_ref(), residual, &p)?));
     }
-    Ok(residual.add(&cba.forward(inp)?)?)
+    Ok(None)
+}
+
+fn forward_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor) -> Result<Tensor> {
+    match try_fused_conv_add(cba, inp, residual)? {
+        Some(out) => Ok(out),
+        None => Ok(residual.add(&cba.forward(inp)?)?),
+    }
 }
 
 impl Forward for PsaBlock {

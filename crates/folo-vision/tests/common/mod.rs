@@ -811,17 +811,9 @@ pub fn assert_gauge_norms_lifted(before: &[f32], after: &[f32], tag: &str) {
     assert_eq!(before.len(), after.len(), "{tag}: len mismatch");
     for (i, (&b, &a)) in before.iter().zip(after).enumerate() {
         assert!(b.is_finite() && a.is_finite(), "{tag}[{i}]: non-finite ({b} -> {a})");
-        if b > 1e-4 {
-            let want = if b >= folo_vision::train::GAUGE_TARGET_NORM {
-                b
-            } else {
-                (b * 4.0).min(folo_vision::train::GAUGE_TARGET_NORM)
-            };
-            assert!(
-                (a - want).abs() <= 1e-4 * want.max(1.0),
-                "{tag}[{i}]: before={b}, after={a}, want={want}"
-            );
-        }
+        let target = folo_vision::train::GAUGE_TARGET_NORM;
+        let want = if b <= 1e-4 || b >= target { b } else { (b * 4.0).min(target) };
+        assert!((a - want).abs() <= 1e-4 * want.max(1.0), "{tag}[{i}]: before={b}, after={a}, want={want}");
     }
 }
 
@@ -834,6 +826,11 @@ pub fn assert_frontier_v2_gauge_norm_and_fuse(
     x: &Tensor,
     tag: &str,
 ) -> folo_vision::train::GaugeNormReport {
+    let ids: Vec<_> = model.parameters().iter().map(Tensor::id).collect();
+    let device = x.device();
+    if !device.is_cpu() {
+        model.to_device(device).unwrap();
+    }
     let fused_before = model.fused_eval_clone().unwrap();
     let eval_snapshot = |m: &FoloV2Model| {
         let _g = no_grad();
@@ -849,6 +846,10 @@ pub fn assert_frontier_v2_gauge_norm_and_fuse(
         report.rep_layers_visited >= 22 && report.rep_layers_rescaled == report.rep_layers_visited,
         "{tag}: {report:?}"
     );
+    // The in-place transformation must preserve parameter identity. Fusion below
+    // deliberately replaces parameters, so verify both invariants before fusing.
+    assert_eq!(model.parameters().iter().map(Tensor::id).collect::<Vec<_>>(), ids, "{tag}: parameter IDs");
+    assert!(model.named_tensors().iter().all(|nt| nt.tensor.device() == device), "{tag}: device");
     let (o2m_after, o2o_after, (cba_after, rep_after)) = eval_snapshot(model);
     for (name, a, b) in [
         ("o2m box", &o2m_after.box_raw, &o2m_before.box_raw),

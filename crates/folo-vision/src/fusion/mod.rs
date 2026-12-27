@@ -547,66 +547,6 @@ where
     probabilities
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_repulse_with<E, S, I>(
-    kept: &[usize],
-    boxes: &[Xyxy],
-    repulse_boxes: &[Xyxy],
-    scores: &[f32],
-    classes: &[u32],
-    grouped: &Members,
-    entropy: Option<E>,
-    stride: Option<S>,
-    rule: ScoreRule,
-    rank_table: Option<&LoadedRankTable>,
-    iou_logits: Option<I>,
-    mut visit_cluster: impl FnMut(usize, usize, &mut dyn FnMut(usize, f64)),
-) -> Vec<f32>
-where
-    E: Fn(usize) -> f32,
-    S: Fn(usize) -> f32,
-    I: Fn(usize) -> f32,
-{
-    let n_kept = kept.len();
-    let want_rank = rule == ScoreRule::DflRank && entropy.is_some() && stride.is_some();
-    let iou_features = (want_rank && rank_table.is_some_and(LoadedRankTable::is_iou_aware))
-        .then(|| iou_logits.map(|f| rank::collect_cluster_iou_features(kept, grouped, f)))
-        .flatten();
-    let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
-    let mut stats = want_rank.then(|| vec![rank::ClusterStats::default(); n_kept]);
-    for (kp, &k) in kept.iter().enumerate() {
-        if !scores[k].is_finite() || scores[k] <= 0.0 {
-            continue;
-        }
-        valid[kp] = true;
-        z[kp] = accumulate_cluster_prior(
-            k,
-            boxes,
-            &repulse_boxes[kp],
-            scores,
-            entropy.as_ref(),
-            stride.as_ref(),
-            |step| visit_cluster(kp, k, step),
-            stats.as_mut().map(|v| &mut v[kp]),
-        );
-    }
-    finish_repulse_scores(
-        kept,
-        boxes,
-        repulse_boxes,
-        scores,
-        classes,
-        &valid,
-        z,
-        stats.as_deref(),
-        entropy,
-        stride,
-        rule,
-        rank_table,
-        iou_features.as_deref(),
-    )
-}
-
 /// Generic (vtable-free) DFL-Repulse / CGR / Loop / Rank scorer merging Pass 2 and Pass 3 into one cluster scan.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dfl_repulse_scores_with<E, S, I>(
@@ -634,19 +574,43 @@ where
     let owners =
         resolve_owners("dfl_repulse_scores", kept, boxes, scores, classes, false, owner, nms_iou, true);
     let grouped = Members::new(kept, classes, false, &owners);
-    run_repulse_with(
+    let n_kept = kept.len();
+    let want_rank = rule == ScoreRule::DflRank && entropy.is_some() && stride.is_some();
+    let iou_features = (want_rank && rank_table.is_some_and(LoadedRankTable::is_iou_aware))
+        .then(|| iou_logits.map(|f| rank::collect_cluster_iou_features(kept, &grouped, f)))
+        .flatten();
+    let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
+    let mut stats = want_rank.then(|| vec![rank::ClusterStats::default(); n_kept]);
+    for (kp, &k) in kept.iter().enumerate() {
+        if !scores[k].is_finite() || scores[k] <= 0.0 {
+            continue;
+        }
+        valid[kp] = true;
+        z[kp] = accumulate_cluster_prior(
+            k,
+            boxes,
+            &repulse_boxes[kp],
+            scores,
+            entropy.as_ref(),
+            stride.as_ref(),
+            |step| for_exclusive_members(kp, k, boxes, scores, &grouped, step),
+            stats.as_mut().map(|v| &mut v[kp]),
+        );
+    }
+    finish_repulse_scores(
         kept,
         boxes,
         repulse_boxes,
         scores,
         classes,
-        &grouped,
+        &valid,
+        z,
+        stats.as_deref(),
         entropy,
         stride,
         rule,
         rank_table,
-        iou_logits,
-        |kp, k, step| for_exclusive_members(kp, k, boxes, scores, &grouped, step),
+        iou_features.as_deref(),
     )
 }
 
@@ -676,47 +640,57 @@ where
 {
     let owners = resolve_owners("fuse_boxes_sebf", kept, boxes, scores, classes, false, owner, nms_iou, true);
     let grouped = Members::new(kept, classes, false, &owners);
+    let n_kept = kept.len();
+    let want_rank = entropy.is_some() && stride.is_some();
+    let iou_features = (want_rank && rank_table.is_some_and(LoadedRankTable::is_iou_aware))
+        .then(|| iou_logits.map(|f| rank::collect_cluster_iou_features(kept, &grouped, f)))
+        .flatten();
     let reuse_members = fusion_iou == ELC_IOU;
-    let mut fused = Vec::with_capacity(kept.len());
+    let mut fused = Vec::with_capacity(n_kept);
+    let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
+    let mut stats = want_rank.then(|| vec![rank::ClusterStats::default(); n_kept]);
     let mut members: Vec<(usize, f32, [f32; 4])> = Vec::new();
-    let mut sebf_members: Vec<Vec<usize>> =
-        if reuse_members { Vec::with_capacity(kept.len()) } else { Vec::new() };
     for (kp, &k) in kept.iter().enumerate() {
-        fused.push(sebf_one_box(
-            kp,
+        let fused_box =
+            sebf_one_box(kp, k, boxes, scores, fusion_iou, &grouped, precision.as_ref(), &mut members);
+        fused.push(fused_box);
+        if !scores[k].is_finite() || scores[k] <= 0.0 {
+            continue;
+        }
+        valid[kp] = true;
+        z[kp] = accumulate_cluster_prior(
             k,
             boxes,
+            &fused_box,
             scores,
-            fusion_iou,
-            &grouped,
-            precision.as_ref(),
-            &mut members,
-        ));
-        if reuse_members {
-            sebf_members.push(members.iter().map(|&(j, _, _)| j).collect());
-        }
+            entropy.as_ref(),
+            stride.as_ref(),
+            |step| {
+                if reuse_members && boxes[k].is_finite() {
+                    for &(j, _, _) in &members {
+                        step(j, scores[j] as f64);
+                    }
+                } else {
+                    for_exclusive_members(kp, k, boxes, scores, &grouped, step);
+                }
+            },
+            stats.as_mut().map(|v| &mut v[kp]),
+        );
     }
-    let probabilities = run_repulse_with(
+    let probabilities = finish_repulse_scores(
         kept,
         boxes,
         &fused,
         scores,
         classes,
-        &grouped,
+        &valid,
+        z,
+        stats.as_deref(),
         entropy,
         stride,
         ScoreRule::DflRank,
         rank_table,
-        iou_logits,
-        |kp, k, step| {
-            if reuse_members && boxes[k].is_finite() {
-                for &j in &sebf_members[kp] {
-                    step(j, scores[j] as f64);
-                }
-            } else {
-                for_exclusive_members(kp, k, boxes, scores, &grouped, step);
-            }
-        },
+        iou_features.as_deref(),
     );
     (fused, probabilities)
 }

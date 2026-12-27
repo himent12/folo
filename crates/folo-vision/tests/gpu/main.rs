@@ -58,6 +58,23 @@ macro_rules! gpu_tc {
 pub(crate) use {gpu, gpu_tc};
 
 #[test]
+fn spatial_pe_autocast_matches_f32_residual_dtype() {
+    use folo_core::autocast;
+    use folo_vision::model::{blocks::Init, v2::HyperContext};
+
+    let (dev, _lock) = gpu16!();
+    let mut rng = Rng::seed(61);
+    let mut block = HyperContext::new_with_pe(16, 4, true, &mut Init::new(&mut rng));
+    block.eval();
+    block.to_device(dev).unwrap();
+    let input = Tensor::rand_uniform([1, 16, 4, 4], -0.5, 0.5, &mut rng).to_device(dev).unwrap();
+    let (_ng, _amp) = (no_grad(), autocast());
+    let (out, _) = block.forward_with_scene(&input).unwrap();
+    assert_eq!(out.dtype(), input.dtype());
+    assert_eq!(out.dims(), input.dims());
+}
+
+#[test]
 fn gpu_eval_train_open_letterbox_and_in_place_concat_match_cpu() {
     let (dev, _lock) = gpu!();
 

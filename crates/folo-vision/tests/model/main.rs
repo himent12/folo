@@ -159,7 +159,12 @@ pub(crate) fn run_v2_both_heads(
     x: &Tensor,
 ) -> (folo_vision::model::v2::HeadOutputV2, folo_vision::model::v2::HeadOutputV2) {
     let _g = no_grad();
-    (m.forward_head(x, HeadMode::O2m).unwrap(), m.forward_head(x, HeadMode::O2o).unwrap())
+    let run = |mode| {
+        let head = m.forward_head(x, mode).unwrap();
+        assert_eq!(head.iou_raw.is_some(), m.config().iou_head, "{mode:?}: unexpected IoU output");
+        head
+    };
+    (run(HeadMode::O2m), run(HeadMode::O2o))
 }
 
 /// Compare both v2 head outputs to their matching references.
@@ -170,15 +175,16 @@ pub(crate) fn assert_v2_heads_close(
     tol: f32,
     tag: &str,
 ) {
-    assert_rel_close(&f32_host(&a.0.box_raw), &f32_host(&b.0.box_raw), tol, &format!("{tag} o2m.box"));
-    assert_rel_close(&f32_host(&a.0.cls_raw), &f32_host(&b.0.cls_raw), tol, &format!("{tag} o2m.cls"));
-    if let (Some(ia), Some(ib)) = (&a.0.iou_raw, &b.0.iou_raw) {
-        assert_rel_close(&f32_host(ia), &f32_host(ib), tol, &format!("{tag} o2m.iou"));
-    }
-    assert_rel_close(&f32_host(&a.1.box_raw), &f32_host(&b.1.box_raw), tol, &format!("{tag} o2o.box"));
-    assert_rel_close(&f32_host(&a.1.cls_raw), &f32_host(&b.1.cls_raw), tol, &format!("{tag} o2o.cls"));
-    if let (Some(ia), Some(ib)) = (&a.1.iou_raw, &b.1.iou_raw) {
-        assert_rel_close(&f32_host(ia), &f32_host(ib), tol, &format!("{tag} o2o.iou"));
+    for (mode, lhs, rhs) in [("o2m", &a.0, &b.0), ("o2o", &a.1, &b.1)] {
+        let check =
+            |field, x, y| assert_rel_close(&f32_host(x), &f32_host(y), tol, &format!("{tag} {mode}.{field}"));
+        check("box", &lhs.box_raw, &rhs.box_raw);
+        check("cls", &lhs.cls_raw, &rhs.cls_raw);
+        match (&lhs.iou_raw, &rhs.iou_raw) {
+            (Some(x), Some(y)) => check("iou", x, y),
+            (None, None) => {}
+            _ => panic!("{tag} {mode}: IoU head presence changed"),
+        }
     }
 }
 
