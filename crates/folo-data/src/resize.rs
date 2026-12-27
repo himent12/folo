@@ -4,7 +4,7 @@
 //! scale exactly by `dst / src`. Weights are 11-bit fixed point; rows are processed in parallel. When shrinking by 2x
 //! or more an integer box filter runs first so large downscales do not alias.
 
-use crate::buffers::{ScratchU32, scratch_u32};
+use crate::buffers::{ScratchU8, ScratchU32, scratch_u32};
 use crate::image::Image;
 use crate::par::{for_bands, for_rows};
 use crate::simd::assert_image_data;
@@ -181,23 +181,29 @@ impl RowPlan {
     }
 }
 
-/// One `width x height` resize of an image, produced a row at a time, so callers can write each row wherever (and in
-/// whatever format) they need without an intermediate image. The box prefilter, when the plan needs one, runs once in
-/// [`RowResizer::new`].
+enum RowOp {
+    Copy,
+    Box(BoxFilter),
+    Bilinear(RowPlan),
+}
+
+/// Produces rows in any order. For exact integer scales the box filter is the whole resize, so only the
+/// requested rows need reducing. A bilinear plan may reuse prefiltered rows across outputs.
 pub(crate) struct RowResizer<'a> {
     src: &'a Image,
-    /// The box-prefiltered source (`None`: no prefilter).
+    /// Materialised only for bilinear sampling after a prefilter or the wide-sum fallback.
     filtered: Option<Image>,
-    /// `None` for an identity resize (rows are copied).
-    plan: Option<RowPlan>,
+    op: RowOp,
     width: usize,
 }
 
-/// Per-band scratch holding the vertically blended `[R, G, B, 0]` `u32` row (plus one duplicated trailing column so
-/// clamped `x1 == src_w - 1` reads `v[x0 + 1]`).
+/// Reused across a band of rows.
 pub(crate) struct RowScratch {
+    /// Vertical box sums or a blended RGBA row with a duplicated trailing column for clamped bilinear taps.
     v: ScratchU32,
     cached: Option<(u32, u32, u32)>,
+    /// Checked out only when converting a box-filtered row to planar or packed pixels.
+    rgb: ScratchU8,
 }
 
 impl<'a> RowResizer<'a> {
@@ -208,19 +214,18 @@ impl<'a> RowResizer<'a> {
         );
         assert_image_data(src);
         if src.width == width && src.height == height {
-            return RowResizer { src, filtered: None, plan: None, width: width as usize };
+            return RowResizer { src, filtered: None, op: RowOp::Copy, width: width as usize };
         }
         let (fx, fy, pw, ph, ext_w, ext_h) = prefilter_grid(src.width, src.height, width, height);
+        if src.width == fx * width && src.height == fy * height {
+            let (op, filtered) = match BoxFilter::new(fx, fy) {
+                Some(filter) => (RowOp::Box(filter), None),
+                None => (RowOp::Copy, Some(box_downsample_wide(src, fx, fy, crate::buffers::scratch_box))),
+            };
+            return RowResizer { src, filtered, op, width: width as usize };
+        }
         // Integer box prefilter for large reductions (reuses bounded TLS scratch outside `pooled()`).
         let filtered = (fx >= 2 || fy >= 2).then(|| box_downsample_pooled(src, fx, fy));
-        if let Some(ref f) = filtered
-            && src.width == fx * width
-            && src.height == fy * height
-            && f.width == width
-            && f.height == height
-        {
-            return RowResizer { src, filtered, plan: None, width: width as usize };
-        }
         let (w, h) = (width as usize, height as usize);
         let total = 2usize
             .checked_mul(w)
@@ -238,7 +243,7 @@ impl<'a> RowResizer<'a> {
         let plan = RowPlan { taps, width: w, height: h };
         let sw = filtered.as_ref().unwrap_or(src).width as usize;
         assert!(plan.x0().iter().all(|&k| (k as usize) < sw), "resize tap out of source bounds");
-        RowResizer { src, filtered, plan: Some(plan), width: w }
+        RowResizer { src, filtered, op: RowOp::Bilinear(plan), width: w }
     }
 
     #[inline]
@@ -252,13 +257,26 @@ impl<'a> RowResizer<'a> {
         &self.src_img().data[y * stride..(y + 1) * stride]
     }
 
-    /// Checks out reusable vertical-blend scratch for a band of rows.
+    /// Returns a non-bilinear row for format conversion.
+    #[inline]
+    fn rgb_row<'b>(&'b self, y: usize, scratch: &'b mut RowScratch) -> &'b [u8] {
+        if let RowOp::Box(filter) = self.op {
+            let row = scratch.rgb.ensure(self.width * 3);
+            filter.row(self.src, y, row, &mut scratch.v);
+            row
+        } else {
+            self.src_row(y)
+        }
+    }
+
+    /// Checks out reusable vertical scratch for a band of rows.
     pub(crate) fn band_scratch(&self) -> RowScratch {
-        let v = match &self.plan {
-            None => ScratchU32::empty(),
-            Some(_) => scratch_u32((self.src_img().width as usize + 1) * 4),
+        let v = match self.op {
+            RowOp::Copy => ScratchU32::empty(),
+            RowOp::Box(_) => scratch_u32(self.src.stride()),
+            RowOp::Bilinear(_) => scratch_u32((self.src_img().width as usize + 1) * 4),
         };
-        RowScratch { v, cached: None }
+        RowScratch { v, cached: None, rgb: ScratchU8::empty() }
     }
 
     /// Populates `scratch.v` with the vertically blended source row for destination row `y`.
@@ -294,9 +312,10 @@ impl<'a> RowResizer<'a> {
     #[inline]
     pub(crate) fn row_with_scratch(&self, y: usize, out: &mut [u8], scratch: &mut RowScratch) {
         let out = &mut out[..self.width * 3];
-        let Some(plan) = &self.plan else {
-            out.copy_from_slice(self.src_row(y));
-            return;
+        let plan = match &self.op {
+            RowOp::Copy => return out.copy_from_slice(self.src_row(y)),
+            RowOp::Box(filter) => return filter.row(self.src, y, out, &mut scratch.v),
+            RowOp::Bilinear(plan) => plan,
         };
         let v = self.fill_v(y, plan, scratch);
         // SAFETY: `RowResizer::new` asserted `plan.x0()[x] < sw` and `fill_v` returns `(sw + 1) * 4` elements.
@@ -313,8 +332,8 @@ impl<'a> RowResizer<'a> {
         b: &mut [u8],
         scratch: &mut RowScratch,
     ) {
-        let Some(plan) = &self.plan else {
-            rgb_to_planar_u8(self.src_row(y), r, g, b, false);
+        let RowOp::Bilinear(plan) = &self.op else {
+            rgb_to_planar_u8(self.rgb_row(y, scratch), r, g, b, false);
             return;
         };
         let v = self.fill_v(y, plan, scratch);
@@ -333,8 +352,8 @@ impl<'a> RowResizer<'a> {
         b: &mut [f32],
         scratch: &mut RowScratch,
     ) {
-        let Some(plan) = &self.plan else {
-            rgb_to_planar_f32_scale(self.src_row(y), r, g, b, scale);
+        let RowOp::Bilinear(plan) = &self.op else {
+            rgb_to_planar_f32_scale(self.rgb_row(y, scratch), r, g, b, scale);
             return;
         };
         let v = self.fill_v(y, plan, scratch);
@@ -352,8 +371,8 @@ impl<'a> RowResizer<'a> {
         b: &mut [f32],
         scratch: &mut RowScratch,
     ) {
-        let Some(plan) = &self.plan else {
-            rgb_to_planar_f32_div255(self.src_row(y), r, g, b, false);
+        let RowOp::Bilinear(plan) = &self.op else {
+            rgb_to_planar_f32_div255(self.rgb_row(y, scratch), r, g, b, false);
             return;
         };
         let v = self.fill_v(y, plan, scratch);
@@ -364,8 +383,8 @@ impl<'a> RowResizer<'a> {
     /// Writes destination row `y` straight into packed `[R, G, B, 0]` `u32` words.
     #[inline]
     pub(crate) fn row_rgb0_u32(&self, y: usize, dst: &mut [u32], scratch: &mut RowScratch) {
-        let Some(plan) = &self.plan else {
-            rgb_to_rgb0_u32(self.src_row(y), dst);
+        let RowOp::Bilinear(plan) = &self.op else {
+            rgb_to_rgb0_u32(self.rgb_row(y, scratch), dst);
             return;
         };
         let v = self.fill_v(y, plan, scratch);
@@ -399,76 +418,93 @@ fn box_downsample_pooled(src: &Image, fx: u32, fy: u32) -> Image {
 /// [`RoundDiv`]). Blocks too large for `u32` sums take the `u64` path.
 fn box_downsample_alloc(src: &Image, fx: u32, fy: u32, alloc: fn(usize) -> Vec<u8>) -> Image {
     assert_image_data(src);
-    if 255 * fx as u64 * fy as u64 > u32::MAX as u64 / 2 {
+    let Some(filter) = BoxFilter::new(fx, fy) else {
         return box_downsample_wide(src, fx, fy, alloc);
+    };
+    let ow = src.width.div_ceil(fx);
+    let oh = src.height.div_ceil(fy);
+    let stride = ow as usize * 3;
+    let mut out = alloc(stride * oh as usize);
+    for_bands(&mut out, stride, |oy0, band| {
+        let mut col = scratch_u32(src.stride());
+        for (i, row) in band.chunks_exact_mut(stride).enumerate() {
+            filter.row(src, oy0 + i, row, &mut col);
+        }
+    });
+    Image { width: ow, height: oh, data: out }
+}
+
+/// A box filter whose block sums and rounding fit in `u32`.
+#[derive(Clone, Copy)]
+struct BoxFilter {
+    fx: usize,
+    fy: usize,
+}
+
+impl BoxFilter {
+    fn new(fx: u32, fy: u32) -> Option<Self> {
+        (fx as u64 * fy as u64 <= u32::MAX as u64 / 2 / 255)
+            .then_some(Self { fx: fx as usize, fy: fy as usize })
     }
-    let (w, h) = (src.width as usize, src.height as usize);
-    let (fx, fy) = (fx as usize, fy as usize);
-    let ow = w.div_ceil(fx);
-    let oh = h.div_ceil(fy);
-    let mut out = alloc(ow * oh * 3);
-    let stride = w * 3;
-    // Columns in the last (maybe partial) block.
-    let last_w = w - (ow - 1) * fx;
-    for_bands(&mut out, ow * 3, |oy0, band| {
-        let mut col = scratch_u32(stride);
-        for (bi, row) in band.chunks_exact_mut(ow * 3).enumerate() {
-            let oy = oy0 + bi;
-            let y0 = oy * fy;
-            let y1 = (y0 + fy).min(h);
-            sum_rows_u8_to_u32(&mut col, &src.data[y0 * stride..y1 * stride], stride);
-            let ny = y1 - y0;
-            let full_n = (fx * ny) as u32;
-            let last = RoundDiv::new((last_w * ny) as u32);
-            let (body, tail) = col.split_at((ow - 1) * fx * 3);
-            let (row_body, row_tail) = row.split_at_mut((ow - 1) * 3);
-            if !row_body.is_empty() && !box_hreduce_u32_to_u8(body, row_body, fx, full_n) {
-                let full = RoundDiv::new(full_n);
-                if fx == 2 && full_n.is_power_of_two() {
-                    let (shift, half) = (full_n.trailing_zeros(), full_n >> 1);
-                    for (px, b) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<6>().0) {
-                        for c in 0..3 {
-                            px[c] = ((b[c] + b[c + 3] + half) >> shift) as u8;
-                        }
-                    }
-                } else if fx == 2 {
-                    for (px, b) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<6>().0) {
-                        for c in 0..3 {
-                            px[c] = full.div(b[c] + b[c + 3]) as u8;
-                        }
-                    }
-                } else if fx == 3 {
-                    for (px, b) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<9>().0) {
-                        for c in 0..3 {
-                            px[c] = full.div(b[c] + b[c + 3] + b[c + 6]) as u8;
-                        }
-                    }
-                } else {
-                    for (px, b) in row_body.as_chunks_mut::<3>().0.iter_mut().zip(body.chunks_exact(fx * 3)) {
-                        let mut s = [0u32; 3];
-                        for p in b.as_chunks::<3>().0 {
-                            for c in 0..3 {
-                                s[c] += p[c];
-                            }
-                        }
-                        for c in 0..3 {
-                            px[c] = full.div(s[c]) as u8;
-                        }
-                    }
-                }
+
+    fn row(self, src: &Image, oy: usize, row: &mut [u8], col: &mut [u32]) {
+        let Self { fx, fy } = self;
+        let stride = src.stride();
+        let y0 = oy * fy;
+        let y1 = (y0 + fy).min(src.height as usize);
+        sum_rows_u8_to_u32(col, &src.data[y0 * stride..y1 * stride], stride);
+        let ny = y1 - y0;
+        if row.len() * fx == stride {
+            return reduce_boxes(col, row, fx, ny);
+        }
+        // Only a non-integer prefilter can leave a partial last block.
+        let full_bytes = row.len() - 3;
+        let (body, tail) = col.split_at(full_bytes * fx);
+        let (row_body, row_tail) = row.split_at_mut(full_bytes);
+        reduce_boxes(body, row_body, fx, ny);
+        reduce_boxes(tail, row_tail, tail.len() / 3, ny);
+    }
+}
+
+/// Reduces blocks of equal size, including a single short block at the right edge.
+fn reduce_boxes(body: &[u32], row: &mut [u8], fx: usize, ny: usize) {
+    let full_n = (fx * ny) as u32;
+    if box_hreduce_u32_to_u8(body, row, fx, full_n) {
+        return;
+    }
+    let full = RoundDiv::new(full_n);
+    if fx == 2 && full_n.is_power_of_two() {
+        let (shift, half) = (full_n.trailing_zeros(), full_n >> 1);
+        for (px, b) in row.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<6>().0) {
+            for c in 0..3 {
+                px[c] = ((b[c] + b[c + 3] + half) >> shift) as u8;
             }
+        }
+    } else if fx == 2 {
+        for (px, b) in row.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<6>().0) {
+            for c in 0..3 {
+                px[c] = full.div(b[c] + b[c + 3]) as u8;
+            }
+        }
+    } else if fx == 3 {
+        for (px, b) in row.as_chunks_mut::<3>().0.iter_mut().zip(body.as_chunks::<9>().0) {
+            for c in 0..3 {
+                px[c] = full.div(b[c] + b[c + 3] + b[c + 6]) as u8;
+            }
+        }
+    } else {
+        for (px, b) in row.as_chunks_mut::<3>().0.iter_mut().zip(body.chunks_exact(fx * 3)) {
             let mut s = [0u32; 3];
-            for p in tail.as_chunks::<3>().0 {
+            for p in b.as_chunks::<3>().0 {
                 for c in 0..3 {
                     s[c] += p[c];
                 }
             }
             for c in 0..3 {
-                row_tail[c] = last.div(s[c]) as u8;
+                px[c] = full.div(s[c]) as u8;
             }
         }
-    });
-    Image { width: ow as u32, height: oh as u32, data: out }
+    }
 }
 
 /// `(x + n / 2) / n` for the block sums of [`box_downsample`] (`x <= 255 n`), exactly, as
@@ -577,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn round_div_box_downsample_pool_and_exact_fast_path() {
+    fn round_div_box_downsample_and_pool_reuse() {
         for n in (1..=4096).chain((4097..=1 << 16).step_by(97)).chain([1 << 16, (1 << 16) + 1, 1 << 20]) {
             let d = RoundDiv::new(n);
             for k in 0..=255u32 {
@@ -613,16 +649,36 @@ mod tests {
                 assert_eq!(p1, r2.filtered.as_ref().unwrap().data.as_ptr());
             });
         }
+    }
 
-        for (sw, sh, dw, dh) in
-            [(2, 2, 1, 1), (6, 4, 3, 2), (64, 36, 32, 18), (96, 60, 32, 20), (130, 62, 65, 31)]
-        {
+    #[test]
+    fn exact_box_rows_match_wide_sums_in_every_layout() {
+        for (sw, sh, dw, dh) in [
+            (2, 2, 1, 1),
+            (6, 4, 3, 2),
+            (64, 36, 32, 18),
+            (96, 60, 32, 20),
+            (130, 62, 65, 31),
+            (390, 126, 65, 21),
+            (17, 21, 17, 7),
+            (51, 7, 17, 7),
+            (650, 260, 10, 4),
+        ] {
             let img = pattern(sw, sh, 11);
-            let got = resize(&img, dw, dh);
-            let plan = resize_plan(sw, sh, dw, dh);
-            assert_eq!(got, box_downsample(&img, plan.prefilter[0], plan.prefilter[1]));
+            let [fx, fy] = resize_plan(sw, sh, dw, dh).prefilter;
+            let want = box_downsample_wide(&img, fx, fy, crate::buffers::scratch);
+            assert_eq!(resize(&img, dw, dh), want);
+            let stride = want.stride() + 11;
+            let mut dst = vec![0xa5; stride * dh as usize + 1];
+            resize_into(&img, &mut dst, stride, 2, dw, dh);
+            for (row, expected) in dst.chunks_exact(stride).zip(want.data.chunks_exact(want.stride())) {
+                assert_eq!(&row[..6], &[0xa5; 6]);
+                assert_eq!(&row[6..stride - 5], expected);
+                assert_eq!(&row[stride - 5..], &[0xa5; 5]);
+            }
+            assert_eq!(dst.last(), Some(&0xa5));
             let rows = RowResizer::new(&img, dw, dh);
-            assert!(rows.plan.is_none());
+            assert!(matches!(rows.op, RowOp::Box(_)) && rows.filtered.is_none());
             let (mut scratch, w) = (rows.band_scratch(), dw as usize);
             let (mut r8, mut g8, mut b8) = (vec![0u8; w], vec![0u8; w], vec![0u8; w]);
             let (mut rf, mut gf, mut bf) = (vec![0f32; w], vec![0f32; w], vec![0f32; w]);
@@ -634,7 +690,7 @@ mod tests {
                 rows.row_planar_f32_scale(y, 1.0 / 255.0, &mut rs, &mut gs, &mut bs, &mut scratch);
                 rows.row_rgb0_u32(y, &mut rgb0, &mut scratch);
                 for x in 0..w {
-                    let px = got.pixel(x as u32, y as u32);
+                    let px = want.pixel(x as u32, y as u32);
                     assert_eq!([r8[x], g8[x], b8[x]], px);
                     assert_eq!(
                         [rf[x], gf[x], bf[x]].map(f32::to_bits),

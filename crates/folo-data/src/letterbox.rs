@@ -496,6 +496,8 @@ mod tests {
             (640, 640, 640, &rect),
             (1280, 720, 640, &rect),
             (1280, 720, 640, &def),
+            (192, 108, 64, &rect),
+            (216, 384, 64, &rect),
             (333, 999, 640, &rect),
             (100, 50, 640, &no_up),
             (3000, 1700, 640, &rect),
@@ -530,7 +532,8 @@ mod tests {
 
             let (left, top, rw, rh) = lb.checked_window();
             let stride = lb.out[0] as usize * 3;
-            let selected: Vec<usize> = (0..rh).step_by(3).chain((rh > 1).then_some(rh - 1)).collect();
+            // Selection order is independent of the source, including repeated active rows.
+            let selected: Vec<usize> = (0..rh).rev().step_by(3).chain([0, 0, rh - 1]).collect();
             let got_sel = lb.apply_selected_rows(&img, &selected);
             let ser_sel = crate::par::serial(|| lb.apply_selected_rows(&img, &selected));
             assert_eq!(got_sel, ser_sel);
