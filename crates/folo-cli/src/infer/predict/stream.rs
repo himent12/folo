@@ -692,7 +692,8 @@ mod tests {
         args.conf = 1.0;
         args.explicit.push("conf".into());
         let out = Out { json: false };
-        let session = setup_session(&args, super::super::LoadedTables::default(), None, out).unwrap();
+        let (_, prepared) = validate_upfront(&args).unwrap();
+        let session = setup_session(&args, prepared, None, out).unwrap();
         let open: StreamOpenFn = Box::new(|_| Ok(Box::new(Tagged(0))));
         let stop = Arc::new(AtomicBool::new(false));
         run_stream_with_stop(session, vec![("tagged".into(), open)], &args, out, stop).unwrap();
@@ -700,6 +701,36 @@ mod tests {
             let saved = folo_data::read_image(&dir.join(format!("out/frame_{i:06}.png"))).unwrap();
             assert_eq!(saved, Image::new(32, 32, [value; 3]));
         }
+
+        // Decoded encoded-stream (e.g. MJPEG) images stay out of the RGB24 pixel pool across batches.
+        struct EncodedOnly {
+            idx: usize,
+            png: Vec<u8>,
+        }
+        impl FrameSource for EncodedOnly {
+            fn next_frame(&mut self, pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
+                assert!(pixels.is_empty(), "decoded encoded frames must stay out of the pixel pool");
+                if self.idx >= 4 {
+                    return Ok(None);
+                }
+                let idx = self.idx;
+                self.idx += 1;
+                let bytes = if idx.is_multiple_of(2) { self.png.clone() } else { b"skipped".to_vec() };
+                Ok(Some(RawFrame {
+                    data: RawFrameData::Encoded(bytes),
+                    source_frame: idx,
+                    timestamp_ms: idx as f64,
+                    source: "encoded".into(),
+                    reset: false,
+                }))
+            }
+        }
+        let png = folo_data::encode(&Image::new(32, 32, [9, 9, 9]), ImageFormat::Png).unwrap();
+        let (_, prepared) = validate_upfront(&args).unwrap();
+        let session = setup_session(&args, prepared, None, out).unwrap();
+        let open: StreamOpenFn = Box::new(move |_| Ok(Box::new(EncodedOnly { idx: 0, png })));
+        let stop = Arc::new(AtomicBool::new(false));
+        run_stream_with_stop(session, vec![("encoded".into(), open)], &args, out, stop).unwrap();
     }
 
     #[test]
