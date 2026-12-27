@@ -231,6 +231,28 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
         let cache = (BLOCK_FLOATS / (XI * (c + o))).max(NR) / NR * NR;
         let spread = tiles.div_ceil(threads.max(1)).div_ceil(NR).max(1) * NR;
         let tb = cache.min(spread).clamp(NR, MAX_MULT * NR);
+        // A single 16-column GEMM panel per task keeps the transformed working
+        // set small and gives work stealing room to balance faster and slower
+        // cores. Small channel counts need several panels per worker to
+        // amortize the extra dispatches. Keep wide serial blocks and the
+        // AVX-512 GEMM kernel's paired panels intact.
+        #[cfg(target_arch = "x86_64")]
+        let min_panels = if c + o >= 96 { 1 } else { 3 };
+        #[cfg(target_arch = "x86_64")]
+        let tb = if (threads > 1 || !g.w.is_multiple_of(16))
+            && tiles >= NR * threads * min_panels
+            && c + o <= 128
+            && matches!(ts, Tiles::All(_))
+            && g.p.padding == [1, 1]
+            && g.h.is_multiple_of(TILE)
+            && g.w.is_multiple_of(TILE)
+            && has_avx2_fma()
+            && !crate::cpu::gemm::uses_avx512()
+        {
+            NR
+        } else {
+            tb
+        };
         let blocks = tiles.div_ceil(tb);
         let blk = |b: usize| TileBlock { ts, t0: b * tb, t1: ((b + 1) * tb).min(tiles), tb };
         let optr = SendPtr(out_img.as_mut_ptr());
@@ -575,6 +597,10 @@ unsafe fn input_transform(
 ) {
     #[cfg(target_arch = "x86_64")]
     if allow_simd && has_avx2_fma() {
+        if let Some(plan) = DenseRows::<2, true>::new(g, blk) {
+            // SAFETY: the plan describes this block and AVX2+FMA are available.
+            return unsafe { dense_input(planes, ci0, g, blk, v, &plan) };
+        }
         // SAFETY: AVX2+FMA detected; contract forwarded.
         return unsafe { input_transform_avx2(planes, ci0, g, blk, v) };
     }
@@ -585,6 +611,52 @@ unsafe fn input_transform(
     }
     let _ = allow_simd;
     winograd2_input_body!(planes: planes, ci0: ci0, g: g, blk: blk, v: v);
+}
+
+/// # Safety
+/// The input plan must cover `blk`. The caller owns the rows for these input channels
+/// in `v` (16 × C × tb floats), and AVX2 and FMA must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dense_input(
+    planes: &[&[f32]],
+    ci0: usize,
+    g: &ConvGeom,
+    blk: TileBlock<'_>,
+    v: *mut f32,
+    plan: &DenseRows<2, true>,
+) {
+    use std::arch::x86_64::*;
+    let mut rows = [[0f32; 2 * SEG + 2]; 4];
+    for (cl, plane) in planes.iter().enumerate() {
+        plan.load(plane, g.w, &mut rows);
+        let ci = ci0 + cl;
+        for k in (0..blk.tb).step_by(8) {
+            let [left, right] = plan.edges(k);
+            // SAFETY: each row has 2*tb + 2 pixels, and this task owns V's (xi, ci) rows.
+            unsafe {
+                let tr: [[_; 4]; 4] = std::array::from_fn(|r| {
+                    let sp = rows[r].as_ptr().add(2 * k);
+                    let (a, b) = super::shifted::deint8_even_odd(sp);
+                    let (c, d) = super::shifted::deint8_even_odd(sp.add(2));
+                    [
+                        _mm256_sub_ps(_mm256_and_ps(a, left), c),
+                        _mm256_add_ps(b, c),
+                        _mm256_sub_ps(c, b),
+                        _mm256_sub_ps(b, _mm256_and_ps(d, right)),
+                    ]
+                });
+                for j in 0..4 {
+                    let [a, b, c, d] = tr.each_ref().map(|row| row[j]);
+                    let ys =
+                        [_mm256_sub_ps(a, c), _mm256_add_ps(b, c), _mm256_sub_ps(c, b), _mm256_sub_ps(b, d)];
+                    for (i, y) in ys.into_iter().enumerate() {
+                        _mm256_storeu_ps(v.add(((i * 4 + j) * g.c + ci) * blk.tb + k), y);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -610,6 +682,12 @@ unsafe fn output_transform(
 ) {
     #[cfg(target_arch = "x86_64")]
     if allow_simd && has_avx2_fma() {
+        if epi.is_none_or(|e| e.in_kernel())
+            && let Some(plan) = DenseRows::<2, false>::new(g, blk)
+        {
+            // SAFETY: the plan describes this block and AVX2+FMA are available.
+            return unsafe { dense_output(m, mo, o0, g, epi, blk, out, &plan) };
+        }
         // SAFETY: AVX2+FMA detected; contract forwarded.
         return unsafe { output_transform_avx2(m, mo, o0, g, epi, blk, out) };
     }
@@ -620,6 +698,56 @@ unsafe fn output_transform(
     }
     let _ = allow_simd;
     winograd2_output_body!(m: m, mo: mo, o0: o0, g: g, epi: epi, blk: blk, out: out);
+}
+
+/// # Safety
+/// The output plan must cover `blk`. The caller owns that block in channels o0..o0+mo
+/// of `out`, `m` contains 16 × mo × tb floats, and AVX2 and FMA must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dense_output(
+    m: &[f32],
+    mo: usize,
+    o0: usize,
+    g: &ConvGeom,
+    epi: Option<ChannelEpilogue<'_>>,
+    blk: TileBlock<'_>,
+    out: *mut f32,
+    plan: &DenseRows<2, false>,
+) {
+    use std::arch::x86_64::*;
+    let mut rows = [[0.0f32; 2 * SEG]; 2];
+    for ol in 0..mo {
+        let oc = o0 + ol;
+        let (act, bv) = dense_epi(epi, oc);
+        for k in (0..blk.n()).step_by(8) {
+            // SAFETY: tb is a multiple of 8 <= SEG and m contains all 16 * mo rows.
+            unsafe {
+                let sm: [[_; 2]; 4] = std::array::from_fn(|j| {
+                    let [a, b, c, d] = std::array::from_fn(|i| {
+                        let off = ((i * 4 + j) * mo + ol) * blk.tb + k;
+                        _mm256_loadu_ps(m.as_ptr().add(off))
+                    });
+                    [_mm256_add_ps(_mm256_add_ps(a, b), c), _mm256_sub_ps(_mm256_sub_ps(b, c), d)]
+                });
+                for (r, row) in rows.iter_mut().enumerate() {
+                    let [a, b, c, d] = std::array::from_fn(|j| sm[j][r]);
+                    let (ye, yo) =
+                        (_mm256_add_ps(_mm256_add_ps(a, b), c), _mm256_sub_ps(_mm256_sub_ps(b, c), d));
+                    let (lo, hi) = (_mm256_unpacklo_ps(ye, yo), _mm256_unpackhi_ps(ye, yo));
+                    let interleaved =
+                        [_mm256_permute2f128_ps::<0x20>(lo, hi), _mm256_permute2f128_ps::<0x31>(lo, hi)];
+                    for (j, x) in interleaved.into_iter().enumerate() {
+                        let y = apply_bias_act_avx2(x, act, bv);
+                        _mm256_storeu_ps(row.as_mut_ptr().add(2 * k + 8 * j), y);
+                    }
+                }
+            }
+        }
+        // SAFETY: this task owns the output block in channel oc.
+        unsafe { plan.store(out.add(oc * g.ohw()), g.ow, &rows) };
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -646,4 +774,150 @@ unsafe fn output_transform_avx2(
             apply_epi: apply_bias_act_avx2
         }
     );
+}
+
+/// Pack a dense block as a single strip, so 8-tile butterflies can cross row boundaries.
+/// The input includes one extra pixel at each end. At internal wraps, AND out the pixel
+/// borrowed from the adjacent row before it enters the butterfly.
+#[cfg(target_arch = "x86_64")]
+pub(super) struct DenseRows<const T: usize, const INPUT: bool> {
+    // (offset in one image plane, offset in the strip, pixels)
+    runs: [(usize, usize, usize); SEG / 4 + 1],
+    count: usize,
+    left: [i32; SEG],
+    right: [i32; SEG],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<const T: usize, const INPUT: bool> DenseRows<T, INPUT> {
+    /// A run spans at least four tiles except possibly at the two ends. Thus
+    /// `SEG / 4 + 1` entries suffice, even when a block starts mid-row.
+    #[inline]
+    pub(super) fn new(g: &ConvGeom, blk: TileBlock<'_>) -> Option<Self> {
+        if !matches!(blk.ts, Tiles::All(_))
+            || g.p.padding != [1, 1]
+            || !g.h.is_multiple_of(T)
+            || !g.w.is_multiple_of(T)
+            || g.w < 4 * T
+            // On aligned rows F(2x2) already fills every SIMD lane, and wide
+            // F(4x4) blocks amortize the original row transform's setup cost.
+            || (g.w.is_multiple_of(16) && (T == 2 || blk.tb > 32))
+            || blk.tb > SEG
+            || !blk.tb.is_multiple_of(8)
+        {
+            return None;
+        }
+        let tw = g.w / T;
+        let mut rows = Self { runs: [(0, 0, 0); SEG / 4 + 1], count: 0, left: [-1; SEG], right: [-1; SEG] };
+        for (ty, tx0, len, pos) in blk.segments(tw) {
+            // Only the outer ends of the strip need real halo pixels. At every
+            // internal wrap both adjacent tiles see zero horizontal padding.
+            let left = usize::from(INPUT && tx0 > 0);
+            let right = usize::from(INPUT && tx0 + len < tw);
+            rows.runs[rows.count] =
+                (T * (ty * g.w + tx0) - left, T * pos + usize::from(INPUT) - left, T * len + left + right);
+            rows.count += 1;
+            if INPUT && tx0 == 0 {
+                rows.left[pos] = 0;
+            }
+            if INPUT && tx0 + len == tw {
+                rows.right[pos + len - 1] = 0;
+            }
+        }
+        // The first padded tile would otherwise borrow the last real pixel.
+        if INPUT && blk.n() < SEG {
+            rows.left[blk.n()] = 0;
+        }
+        Some(rows)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<const T: usize> DenseRows<T, true> {
+    /// Staging rows are initially zero. The same layout is used for every plane, so
+    /// top and bottom padding and unused lanes never need to be cleared again.
+    #[inline]
+    pub(super) fn load<const R: usize, const S: usize>(
+        &self,
+        plane: &[f32],
+        w: usize,
+        rows: &mut [[f32; S]; R],
+    ) {
+        for &(start, off, n) in &self.runs[..self.count] {
+            for (r, row) in rows.iter_mut().enumerate() {
+                let index = (start + r * w).wrapping_sub(w);
+                if index < plane.len() {
+                    row[off..off + n].copy_from_slice(&plane[index..index + n]);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn edges(&self, k: usize) -> [std::arch::x86_64::__m256; 2] {
+        use std::arch::x86_64::*;
+        assert!(k <= SEG - 8);
+        // SAFETY: both masks have SEG lanes.
+        unsafe {
+            [
+                _mm256_castsi256_ps(_mm256_loadu_si256(self.left.as_ptr().add(k).cast())),
+                _mm256_castsi256_ps(_mm256_loadu_si256(self.right.as_ptr().add(k).cast())),
+            ]
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl DenseRows<4, false> {
+    /// Direct AVX stores need adjacent pairs of tiles in every output run and no
+    /// padded lanes in the final vector. Otherwise scatter the staged rows.
+    #[inline]
+    pub(super) fn vector_offsets(&self, n: usize) -> Option<[usize; SEG / 2]> {
+        if !n.is_multiple_of(8) {
+            return None;
+        }
+        let mut offsets = [0; SEG / 2];
+        for &(pixel, pos, len) in &self.runs[..self.count] {
+            if !len.is_multiple_of(8) {
+                return None;
+            }
+            for i in (0..len).step_by(8) {
+                offsets[(pos + i) / 8] = pixel + i;
+            }
+        }
+        Some(offsets)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<const T: usize> DenseRows<T, false> {
+    /// # Safety
+    /// The caller owns this block in the output plane at `out`, with row stride `w`.
+    #[inline]
+    pub(super) unsafe fn store<const S: usize>(&self, out: *mut f32, w: usize, rows: &[[f32; S]; T]) {
+        for &(pixel, pos, len) in &self.runs[..self.count] {
+            for (r, row) in rows.iter().enumerate() {
+                // SAFETY: a full tile row in the caller's block, distinct from the stack source.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(row[pos..pos + len].as_ptr(), out.add(pixel + r * w), len)
+                };
+            }
+        }
+    }
+}
+
+/// Bias and activation in the same form as the GEMM epilogue. Adding -0.0 preserves the
+/// sign of zero when no activation is present and scalar bias_act_inplace skips the add.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) fn dense_epi(
+    epi: Option<ChannelEpilogue<'_>>,
+    oc: usize,
+) -> (Option<crate::backend::UnaryOp>, std::arch::x86_64::__m256) {
+    let bias = epi.and_then(|e| e.bias).map_or(0.0, |b| b[oc]);
+    let act = epi.and_then(|e| e.act);
+    let bv = std::arch::x86_64::_mm256_set1_ps(if act.is_none() && bias == 0.0 { -0.0 } else { bias });
+    (act, bv)
 }
