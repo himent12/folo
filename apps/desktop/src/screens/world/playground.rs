@@ -147,7 +147,7 @@ impl FoloApp {
                     }
                 },
             );
-            let env_seg = ui.seg("world-env-seg", &["Arena", "Breakout", "Drive"], env_idx, |this, i, cx| {
+            let env_seg = ui.seg("world-env-seg", &super::WORLD_ENV_LABELS, env_idx, |this, i, cx| {
                 this.world.selected_env = WORLD_ENV_OPTIONS[i % WORLD_ENV_OPTIONS.len()].into();
                 cx.notify();
             });

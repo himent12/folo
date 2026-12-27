@@ -1,6 +1,24 @@
 //! World Models screen: feature check, header, sub-tabs (`Playground | Datasets | Runs | Models`),
 //! and shared layout helpers strictly backed by `design/tokens.json` tokens.
 
+// Keep each segmented control's selected field and event target together. The label
+// count must match the backing options, even when the displayed values use units.
+macro_rules! form_segments {
+    ($ui:ident, $current:ident, $form:ident; $(
+        $control:ident: $key:literal, $field:ident, $options:ident, $labels:expr;
+    )+) => {$(
+        let $control = {
+            const LABELS: [&str; $options.len()] = $labels;
+            $ui.seg($key, &LABELS, $current.$field, |app, index, cx| {
+                if let Some(form) = app.world.$form.as_mut() {
+                    form.$field = index % LABELS.len();
+                }
+                cx.notify();
+            })
+        };
+    )+};
+}
+
 mod datasets;
 mod episodes;
 mod models;
@@ -20,23 +38,11 @@ use crate::screens::overview::kit::*;
 use crate::screens::page_header;
 use crate::theme::{Theme, space, theme};
 use crate::ui::*;
-use crate::world::{WORLD_SOLVERS, WorldTab};
+use crate::world::{WORLD_ENV_OPTIONS, WORLD_SOLVERS, WorldTab};
 
 pub(crate) const WORLD_SOLVER_LABELS: [&str; WORLD_SOLVERS.len()] = ["Euler", "Midpoint", "Heun", "UniPC-2"];
 
-/// Resolve the live form on interaction and keep its index within the backing options.
-fn form_index<T: 'static>(
-    form: fn(&mut FoloApp) -> Option<&mut T>,
-    len: usize,
-    slot: fn(&mut T) -> &mut usize,
-) -> impl IdxFn {
-    move |app: &mut FoloApp, index, cx: &mut Context<FoloApp>| {
-        if let Some(form) = form(app) {
-            *slot(form) = index % len;
-        }
-        cx.notify();
-    }
-}
+const WORLD_ENV_LABELS: [&str; WORLD_ENV_OPTIONS.len()] = ["Arena", "Breakout", "Drive"];
 
 pub(super) fn fmt_world_size(width: Option<u32>, height: Option<u32>, imgsz: u32) -> String {
     let w = width.unwrap_or(imgsz);
