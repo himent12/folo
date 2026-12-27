@@ -236,9 +236,10 @@ fn classify_input(args: &PredictArgs) -> Result<PredictInput, CliError> {
     }
     let mut streams = Vec::new();
     for raw in &args.sources {
-        if raw.as_os_str().is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
-            return Err(usage_err("prediction source must not be empty"));
-        }
+        usage_if!(
+            raw.as_os_str().is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()),
+            "prediction source must not be empty"
+        );
         if let Some(text) = raw.to_str()
             && let Some(scheme) = url_scheme(text)
         {

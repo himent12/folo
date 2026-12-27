@@ -21,7 +21,7 @@ use crate::train::RunClaim;
 
 use super::vae::load_world_vae_model;
 use super::{
-    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
+    check_bound_f64, check_bound_u64, check_non_neg_f32, check_optional_path, check_pos, check_unit_f32,
     describe_action_space, device_label, format_schedule, invalid_config, normalize_zero,
     open_training_dataset, open_world_dataset, parse_schedule, parse_size, resolve_world_device,
     run_weights_json, solver_name, watch_run_stop, world_error, world_weights_error,
@@ -297,9 +297,7 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<([u32; 2], TimeSchedule)
         bounds::WORLD_MEMORY_CHANNELS,
         "0, 4, or a multiple of scale groups (8; 4 for tiny) in 4..=512",
     )?;
-    if let Some(p) = args.self_forcing {
-        check_unit_f32("--self-forcing", p)?;
-    }
+    check_unit_f32("--self-forcing", args.self_forcing)?;
     check_non_neg_f32("--shortcut-weight", args.shortcut_weight)?;
     check_bound_f64("--shortcut-dt", f64::from(args.shortcut_dt), bounds::WORLD_SHORTCUT_DT, "in (0, 0.5]")?;
     check_bound_f64(
@@ -310,16 +308,17 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<([u32; 2], TimeSchedule)
     )?;
     check_non_neg_f32("--context-noise", args.context_noise)?;
     check_unit_f32("--context-noise-prob", args.context_noise_prob)?;
-    if let Some(n) = args.terminal_oversample {
-        check_bound_u64("--terminal-oversample", n as u64, bounds::WORLD_TERMINAL_OVERSAMPLE, "in 1..=64")?;
-    }
+    check_bound_u64(
+        "--terminal-oversample",
+        args.terminal_oversample.map(|v| v as u64),
+        bounds::WORLD_TERMINAL_OVERSAMPLE,
+        "in 1..=64",
+    )?;
     let schedule = parse_schedule(&args.schedule)?;
     check_non_neg_f32("--cfg", args.cfg)?;
     check_unit_f32("--cfg-rescale", args.cfg_rescale)?;
     let image_size = parse_size(&args.size, 8, 1024, 8)?;
-    if let Some(ref dir) = args.out {
-        check_non_empty_path("--out directory", dir)?;
-    }
+    check_optional_path("--out directory", args.out.as_deref())?;
     Ok((image_size, schedule))
 }
 
@@ -384,11 +383,10 @@ fn build_train_config(
     schedule: TimeSchedule,
 ) -> Result<WorldTrainConfig, CliError> {
     let check_heads = || {
-        if args.reward != args.done {
-            return Err(invalid_config(
-                "FlowWorldModel uses a shared reward/done head: pass both `--reward` and `--done`, or neither",
-            ));
-        }
+        invalid_if!(
+            args.reward != args.done,
+            "FlowWorldModel uses a shared reward/done head: pass both `--reward` and `--done`, or neither"
+        );
         Ok(())
     };
     let (mut cfg, flags) = if let Some(mut saved) = resume_cfg {
@@ -404,12 +402,12 @@ fn build_train_config(
         // Check after flip validation, and preserve custom or legacy reward/done loss weights.
         if flags.includes("reward") || flags.includes("done") {
             check_heads()?;
-            if args.reward != saved.model.predict_reward_done {
-                return Err(invalid_config(format!(
-                    "cannot change `--reward`/`--done` ({}) when resuming a checkpoint trained with predict_reward_done={}",
-                    args.reward, saved.model.predict_reward_done
-                )));
-            }
+            invalid_if!(
+                args.reward != saved.model.predict_reward_done,
+                "cannot change `--reward`/`--done` ({}) when resuming a checkpoint trained with predict_reward_done={}",
+                args.reward,
+                saved.model.predict_reward_done
+            );
         }
         (saved, flags)
     } else {

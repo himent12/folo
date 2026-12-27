@@ -15,7 +15,7 @@ use folo_world::SampleConfig;
 
 use crate::cli::{OmniReadinessArgs, OmniReadinessBaselineArg};
 use crate::output::{CliError, Out};
-use crate::world::rollout::{check_new_out_file, check_pos_opt, check_unit_all, write_pretty_json_atomic};
+use crate::world::rollout::{check_new_out_file, check_pos_all, check_unit_all, write_pretty_json_atomic};
 use crate::world::{check_pos, invalid_config, resolve_world_device, validate_env_name};
 
 use super::bench::{map_bench_err, resolve_bench_env};
@@ -24,7 +24,7 @@ use super::{entry_name_for, load_omni_model, omni_error, with_omni_model};
 
 pub(super) fn readiness(args: OmniReadinessArgs, out: Out) -> Result<(), CliError> {
     check_pos("--episodes", args.episodes as u64)?;
-    check_pos_opt(&[("--denoise-steps", args.denoise_steps)])?;
+    check_pos_all(&[("--denoise-steps", args.denoise_steps)])?;
     check_unit_all(&[("--conf", args.conf), ("--iou", args.iou)])?;
     check_new_out_file(args.out.as_deref(), "pick a new --out JSON path, or delete the existing file first")?;
 

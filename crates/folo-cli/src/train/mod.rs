@@ -21,10 +21,10 @@ use folo_api::json;
 use folo_data::{Dataset, Split};
 use folo_vision::{TrainData, TrainOptions, Trainer};
 
-use crate::bench::{io_err, rt_err, usage_err};
+use crate::bench::{io_err, rt_err};
 use crate::cli::TrainArgs;
 use crate::engine::{engine_error, open_dataset};
-use crate::output::{CliError, ExitCode, Out};
+use crate::output::{CliError, Out, invalid_config};
 use config::{apply_sets, config_of};
 use progress::{finish, progress_sink};
 use resume::resume;
@@ -36,28 +36,22 @@ pub(crate) use stop::{RUN_LOCK, RUN_MARKER, RunClaim, watch_interrupt, watch_sto
 /// current batch.
 pub const STOP_FILE: &str = "stop";
 
-pub(super) fn invalid_config(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", msg)
-}
-
 pub(super) fn check_auto_batch_target(target: f64) -> Result<(), CliError> {
-    if !crate::cli::bounds::TRAIN_AUTO_BATCH_TARGET.contains_f64(target) {
-        return Err(invalid_config(format!(
-            "--auto-batch-target must be finite in {}..={}, got {target}",
-            folo_vision::train::MIN_AUTO_BATCH_UTILIZATION,
-            folo_vision::train::MAX_AUTO_BATCH_UTILIZATION
-        )));
-    }
+    invalid_if!(
+        !crate::cli::bounds::TRAIN_AUTO_BATCH_TARGET.contains_f64(target),
+        "--auto-batch-target must be finite in {}..={}, got {target}",
+        folo_vision::train::MIN_AUTO_BATCH_UTILIZATION,
+        folo_vision::train::MAX_AUTO_BATCH_UTILIZATION
+    );
     Ok(())
 }
 
 pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
-    if args.hsv.len() != 3 {
-        return Err(usage_err(format!(
-            "--hsv takes three gains h,s,v (e.g. 0.015,0.7,0.4), got {}",
-            args.hsv.len()
-        )));
-    }
+    usage_if!(
+        args.hsv.len() != 3,
+        "--hsv takes three gains h,s,v (e.g. 0.015,0.7,0.4), got {}",
+        args.hsv.len()
+    );
     if args.cloud.is_some() {
         return cloud::train_cloud(args, out);
     }
@@ -308,11 +302,10 @@ pub(super) fn resolve_teacher_setting_with_count(t: &str) -> Result<(String, usi
         let mut out = Vec::new();
         for part in t.split(',') {
             let trimmed = part.trim();
-            if trimmed.is_empty() {
-                return Err(invalid_config(format!(
-                    "--teacher `{t}` contains an empty entry in its comma-separated teacher list"
-                )));
-            }
+            invalid_if!(
+                trimmed.is_empty(),
+                "--teacher `{t}` contains an empty entry in its comma-separated teacher list"
+            );
             crate::weights::resolve(Path::new(trimmed))?;
             out.push(teacher_setting(trimmed));
         }

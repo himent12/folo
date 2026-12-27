@@ -8,21 +8,19 @@ use folo_nn::io::{FileKind, FileMetadata};
 use folo_omni::{inspect_omni_meta, load_omni_weights, omni_task_kind};
 use serde_json::json;
 
-use crate::bench::{rt_err, usage_err};
+use crate::bench::rt_err;
 use crate::cli::{OmniExportArgs, OmniExportDtypeArg};
 use crate::output::{CliError, Out};
 use crate::output_file::{
     InspectSummary, action_description, export_dtype_info, open_folo_for_export, read_inspect_summary,
     require_model_exists, write_exported_folo,
 };
-use crate::world::{check_non_empty_path, ensure_parent_dir, format_bytes, solver_name};
+use crate::world::{check_optional_path, ensure_parent_dir, format_bytes, solver_name};
 
 use super::{omni_error, omni_weights_error};
 
 pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
-    if let Some(ref output) = args.output {
-        check_non_empty_path("--output", output)?;
-    }
+    check_optional_path("--output", args.output.as_deref())?;
     require_model_exists(
         &args.model,
         false,
@@ -34,9 +32,7 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
     }
 
     let out_path = args.output.clone().expect("checked");
-    if crate::serve_lock::same_dir(&out_path, &args.model) {
-        return Err(usage_err("--output must differ from --model"));
-    }
+    usage_if!(crate::serve_lock::same_dir(&out_path, &args.model), "--output must differ from --model");
     if std::fs::symlink_metadata(&out_path).is_ok() {
         return Err(rt_err(
             "output_exists",

@@ -446,9 +446,7 @@ fn parse_raw_weights(weights: Option<Vec<f32>>, n_inputs: usize) -> Result<Vec<f
                 .hint("pass one positive weight per input file, e.g. `--weights 0.6,0.4`"));
             }
             for &w in &ws {
-                if !w.is_finite() || w <= 0.0 {
-                    return Err(usage_err(format!("--weights values must be finite and > 0, got {w}")));
-                }
+                usage_if!(!w.is_finite() || w <= 0.0, "--weights values must be finite and > 0, got {w}");
             }
             Ok(ws)
         }
@@ -466,21 +464,18 @@ fn validate_eval_common(
 ) -> Result<(Option<GreedyRecalConfig>, u32, &str), CliError> {
     let recal_cfg = match recal_data {
         Some(data) => {
-            if data.as_os_str().is_empty() {
-                return Err(usage_err("--recalibrate-data path must not be empty"));
-            }
+            usage_if!(data.as_os_str().is_empty(), "--recalibrate-data path must not be empty");
             let batches = recal_batches.unwrap_or(DEFAULT_RECAL_BATCHES);
-            if !bounds::POSITIVE_INT.contains_u64(batches as u64) {
-                return Err(usage_err("--recalibrate-batches must be at least 1"));
-            }
+            usage_if!(
+                !bounds::POSITIVE_INT.contains_u64(batches as u64),
+                "--recalibrate-batches must be at least 1"
+            );
             Some(GreedyRecalConfig { data, batches, seed: seed.unwrap_or(DEFAULT_RECAL_SEED) })
         }
         None => None,
     };
     let batch = batch.unwrap_or(DEFAULT_SOUP_BATCH);
-    if !bounds::POSITIVE_INT.contains_u64(u64::from(batch)) {
-        return Err(usage_err("--batch must be at least 1"));
-    }
+    usage_if!(!bounds::POSITIVE_INT.contains_u64(u64::from(batch)), "--batch must be at least 1");
     if let Some(sz) = imgsz {
         check_soup_imgsz(sz, recal_cfg.is_some(), "--imgsz")?;
     }
@@ -501,15 +496,8 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
         ))
         .hint("pass two or more compatible checkpoints or weights files: `folo weights soup a.folo b.folo -o soup.folo`"));
     }
-    if args.output.as_os_str().is_empty() {
-        return Err(usage_err("--output path must not be empty"));
-    }
-    if args.output.is_dir() {
-        return Err(usage_err(format!(
-            "{} is a directory, not an output .folo file",
-            json::path(&args.output)
-        )));
-    }
+    usage_if!(args.output.as_os_str().is_empty(), "--output path must not be empty");
+    usage_if!(args.output.is_dir(), "{} is a directory, not an output .folo file", json::path(&args.output));
 
     let use_ema = !args.no_ema;
 
@@ -518,13 +506,12 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
             return Err(usage_err("--weights cannot be used with --greedy-data")
                 .hint("greedy model soup always builds equal-weight subsets"));
         }
-        if greedy_data.as_os_str().is_empty() {
-            return Err(usage_err("--greedy-data path must not be empty"));
-        }
+        usage_if!(greedy_data.as_os_str().is_empty(), "--greedy-data path must not be empty");
         let min_delta = args.greedy_min_delta.unwrap_or(DEFAULT_GREEDY_MIN_DELTA);
-        if !bounds::UNIT_INTERVAL.contains_f64(min_delta) {
-            return Err(usage_err(format!("--greedy-min-delta must be finite in 0..=1, got {min_delta}")));
-        }
+        usage_if!(
+            !bounds::UNIT_INTERVAL.contains_f64(min_delta),
+            "--greedy-min-delta must be finite in 0..=1, got {min_delta}"
+        );
         let (recal_cfg, batch, device_spec) = validate_eval_common(
             args.recalibrate_data,
             args.recalibrate_batches,

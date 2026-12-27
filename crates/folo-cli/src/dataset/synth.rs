@@ -337,12 +337,11 @@ pub(super) fn synth(args: SynthArgs, out: Out) -> Result<(), CliError> {
         return Err(usage_err("output directory path must not be empty")
             .hint("pass a target folder path, e.g. `folo dataset synth ./shapes`"));
     }
-    if !crate::cli::bounds::SYNTH_IMAGES.contains_u64(args.images) {
-        return Err(usage_err("--images must be in 1..=1000000"));
-    }
-    if !crate::cli::bounds::SYNTH_IMGSZ.contains_u64(u64::from(args.imgsz)) {
-        return Err(usage_err("--imgsz must be in 32..=8192"));
-    }
+    usage_if!(!crate::cli::bounds::SYNTH_IMAGES.contains_u64(args.images), "--images must be in 1..=1000000");
+    usage_if!(
+        !crate::cli::bounds::SYNTH_IMGSZ.contains_u64(u64::from(args.imgsz)),
+        "--imgsz must be in 32..=8192"
+    );
     let names: Vec<String> = args.classes.iter().map(|c| c.trim().to_string()).collect();
     let classes = shapes_for(&names).map_err(|e| data_error(e, &args.out_dir))?;
     let cfg = SyntheticConfig {

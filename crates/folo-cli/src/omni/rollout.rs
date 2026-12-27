@@ -17,7 +17,7 @@ use crate::bench::{io_err, rt_err};
 use crate::cli::OmniRolloutArgs;
 use crate::output::{CliError, Out};
 use crate::world::rollout::{
-    RolloutInputs, build_feedback_sample, check_opt_paths, check_pos_opt, check_rgb_feedback, check_unit_all,
+    RolloutInputs, build_feedback_sample, check_opt_paths, check_pos_all, check_rgb_feedback, check_unit_all,
     clamped_psnr, done_label, fit_frame, parse_actions, prepare_dataset_rollout, prepare_env_rollout,
     write_image_png_atomic,
 };
@@ -32,7 +32,7 @@ const DEFAULT_ROLLOUT_HORIZON: usize = 8;
 
 pub(super) fn rollout(args: OmniRolloutArgs, out: Out) -> Result<(), CliError> {
     check_opt_paths(&[("--vae", args.vae.as_deref()), ("--out-dir", args.out_dir.as_deref())])?;
-    check_pos_opt(&[("--horizon", args.horizon), ("--denoise-steps", args.denoise_steps)])?;
+    check_pos_all(&[("--horizon", args.horizon), ("--denoise-steps", args.denoise_steps)])?;
     check_non_neg_f32("--cfg", args.cfg)?;
     check_unit_all(&[("--conf", args.conf), ("--iou", args.iou)])?;
     if let Some(ref out_dir) = args.out_dir

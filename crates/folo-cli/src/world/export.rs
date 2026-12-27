@@ -14,12 +14,10 @@ use crate::output_file::{
     require_model_exists, write_exported_folo,
 };
 
-use super::{check_non_empty_path, format_bytes, solver_name, world_error, world_weights_error};
+use super::{check_optional_path, format_bytes, solver_name, world_error, world_weights_error};
 
 pub(super) fn export(args: WorldExportArgs, out: Out) -> Result<(), CliError> {
-    if let Some(ref output) = args.output {
-        check_non_empty_path("--output", output)?;
-    }
+    check_optional_path("--output", args.output.as_deref())?;
     require_model_exists(
         &args.model,
         true,

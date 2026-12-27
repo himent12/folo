@@ -51,11 +51,10 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
             )
             .hint("pass `--aux-vision <DIR>` pointing to the same static-image dataset used during initial training"));
         }
-        if (!info.used_aux_vision || info.train_cfg.aux_vision_every == 0) && args.aux_vision.is_some() {
-            return Err(invalid_config(
-                "cannot attach --aux-vision when resuming a checkpoint trained without auxiliary vision co-training",
-            ));
-        }
+        invalid_if!(
+            (!info.used_aux_vision || info.train_cfg.aux_vision_every == 0) && args.aux_vision.is_some(),
+            "cannot attach --aux-vision when resuming a checkpoint trained without auxiliary vision co-training"
+        );
     }
     if let Some(ref dir) = args.output {
         check_out_dir_safety(dir, args.resume.as_deref())?;
@@ -65,28 +64,25 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
 
     let mode = match &resume_info {
         Some(info) => {
-            if args.explicit.iter().any(|k| k == "mode") && args.mode.to_api_mode() != info.train_cfg.mode {
-                return Err(invalid_config(format!(
-                    "cannot change `--mode` ({:?}) when resuming a checkpoint trained with mode {:?}",
-                    args.mode.to_api_mode(),
-                    info.train_cfg.mode,
-                )));
-            }
+            invalid_if!(
+                args.explicit.iter().any(|k| k == "mode") && args.mode.to_api_mode() != info.train_cfg.mode,
+                "cannot change `--mode` ({:?}) when resuming a checkpoint trained with mode {:?}",
+                args.mode.to_api_mode(),
+                info.train_cfg.mode,
+            );
             info.train_cfg.mode
         }
         None => args.mode.to_api_mode(),
     };
     if mode == OmniTrainMode::VisionOnly {
-        if args.vae.is_some() {
-            return Err(invalid_config(
-                "`--vae` latent-space training is only supported in `joint` or `world-self-supervised` mode, not `vision-only`",
-            ));
-        }
-        if args.aux_vision.is_some() {
-            return Err(invalid_config(
-                "`--aux-vision` co-training is only supported in `joint` or `world-self-supervised` mode; pass the dataset via `--dataset` in `vision-only` mode",
-            ));
-        }
+        invalid_if!(
+            args.vae.is_some(),
+            "`--vae` latent-space training is only supported in `joint` or `world-self-supervised` mode, not `vision-only`"
+        );
+        invalid_if!(
+            args.aux_vision.is_some(),
+            "`--aux-vision` co-training is only supported in `joint` or `world-self-supervised` mode; pass the dataset via `--dataset` in `vision-only` mode"
+        );
     }
 
     let t0 = Instant::now();

@@ -125,9 +125,7 @@ pub(crate) fn record_event(value: &impl Serialize, event: &str, out: Out) {
     out.record(&rec);
 }
 
-pub(crate) fn usage_err(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "usage", msg)
-}
+pub(crate) use crate::output::usage_err;
 
 pub(crate) fn io_err(msg: impl Into<String>) -> CliError {
     CliError::new(ExitCode::Runtime, "io_error", msg)

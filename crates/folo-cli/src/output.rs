@@ -111,6 +111,14 @@ impl CliError {
     }
 }
 
+pub(crate) fn invalid_config(msg: impl Into<String>) -> CliError {
+    CliError::new(ExitCode::Usage, "invalid_config", msg)
+}
+
+pub(crate) fn usage_err(msg: impl Into<String>) -> CliError {
+    CliError::new(ExitCode::Usage, "usage", msg)
+}
+
 /// Description of the error envelope for `folo describe`.
 pub fn error_shape() -> Value {
     json!({ "error": { "code": "string (stable, snake_case)", "message": "string", "hint": "string | null" } })
