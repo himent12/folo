@@ -14,57 +14,20 @@ use folo_gpu::{DType as GpuDType, GpuBackend, tensor_from_buffer};
 
 use super::{
     PoisonGuard, TEST_LOCK, assert_all_zero, assert_nan_pattern_matches, assert_ops, check_grad, check_grads,
-    check_replay, close, dev_unif, f32s, float_dtypes, from_storage_t, full_on, gpu_vec, leaf, private_dev,
-    private_dev_with_buffers, private_no_f16_dev, quant_f16, rounded, rounded_leaf, to_dev, trace_ops,
-    zeros_on,
+    check_replay, close, dev_unif, f32s, float_dtypes, from_storage_t, full_on, gpu_finite_diff_sampled,
+    gpu_vec, leaf, private_dev, private_dev_with_buffers, private_no_f16_dev, quant_f16, rounded,
+    rounded_leaf, to_dev, trace_ops, zeros_on,
 };
 
 fn gpu_finite_diff_peak_suppress(cls: &Tensor, alpha: &Tensor, gate: &Tensor, tol: f32, label: &str) {
-    let dev = cls.device();
-    let weight = Tensor::randn(cls.dims(), 0.0, 1.0, &mut Rng::seed(8088)).to_device(dev).unwrap();
-    let w_cpu = f32s(&weight);
-    let [cl, al, gl] = [cls, alpha, gate].map(|t| t.detach().requires_grad_());
-    let grads = cl.peak_suppress(&al, &gl).unwrap().backward_with(&weight).unwrap();
-    let ana = [f32s(grads.get(&cl).unwrap()), f32s(grads.get(&al).unwrap()), f32s(grads.get(&gl).unwrap())];
-    let eval_f64 = |c: &Tensor, a: &Tensor, g: &Tensor| -> f64 {
-        with_no_grad(|| {
-            f32s(&c.peak_suppress(a, g).unwrap())
-                .iter()
-                .zip(&w_cpu)
-                .map(|(&y, &w)| f64::from(y) * f64::from(w))
-                .sum()
-        })
-    };
-    let (bases, shapes, mut pick) = (
-        [f32s(cls), f32s(alpha), f32s(gate)],
-        [cls.shape().clone(), alpha.shape().clone(), gate.shape().clone()],
-        Rng::seed(9099),
+    let w = to_dev(&Tensor::randn(cls.dims(), 0.0, 1.0, &mut Rng::seed(8088)), cls.device(), DType::F32);
+    gpu_finite_diff_sampled(
+        &[cls.clone(), alpha.clone(), gate.clone()],
+        |xs| xs[0].peak_suppress(&xs[1], &xs[2]).unwrap().mul(&w).unwrap(),
+        Some(20),
+        tol,
+        label,
     );
-
-    for idx in 0..3 {
-        let n = bases[idx].len();
-        for k in 0..n.min(20) {
-            let i = if n <= 20 { k } else { (pick.next_u64() as usize) % n };
-            let (mut plus, mut minus) = (bases[idx].clone(), bases[idx].clone());
-            let h = 1e-3f32 * bases[idx][i].abs().max(1.0);
-            (plus[i], minus[i]) = (plus[i] + h, minus[i] - h);
-            let (tp, tm) = (
-                gpu_vec(plus, shapes[idx].clone(), dev, DType::F32),
-                gpu_vec(minus, shapes[idx].clone(), dev, DType::F32),
-            );
-            let (lp, lm) = match idx {
-                0 => (eval_f64(&tp, alpha, gate), eval_f64(&tm, alpha, gate)),
-                1 => (eval_f64(cls, &tp, gate), eval_f64(cls, &tm, gate)),
-                _ => (eval_f64(cls, alpha, &tp), eval_f64(cls, alpha, &tm)),
-            };
-            let num = (lp - lm) / (f64::from(bases[idx][i] + h) - f64::from(bases[idx][i] - h));
-            assert!(
-                ana[idx][i].is_finite() && (ana[idx][i] as f64 - num).abs() <= tol as f64 * (1.0 + num.abs()),
-                "{label} in{idx}[{i}]: {} vs {num}",
-                ana[idx][i]
-            );
-        }
-    }
 }
 
 #[test]
@@ -396,12 +359,13 @@ fn peak_suppress_zero_dim_under_poison_uninit() {
             if dt == DType::F16 { (GpuDType::F16, 0x7e00_7e00u32) } else { (GpuDType::F32, 0x7fc0_0000u32) };
         for &(b, c, h, w) in &shapes {
             let gate_n = b * h * w;
+            let alloc = |n, d: GpuDType| ctx.alloc(d.bytes(n).max(4)).unwrap();
             let (empty, alpha_b, gate_b, da_b, dg_b) = (
                 ctx.alloc(4).unwrap(),
-                ctx.alloc(gdt.bytes(c).max(4)).unwrap(),
-                ctx.alloc(gdt.bytes(gate_n).max(4)).unwrap(),
-                ctx.alloc(GpuDType::F32.bytes(c).max(4)).unwrap(),
-                ctx.alloc(gdt.bytes(gate_n).max(4)).unwrap(),
+                alloc(c, gdt),
+                alloc(gate_n, gdt),
+                alloc(c, GpuDType::F32),
+                alloc(gate_n, gdt),
             );
             if c > 0 {
                 strided::fill_words(&ctx, da_b.raw(), c, 0x7fc0_0000, 0x7fc0_0000).unwrap();

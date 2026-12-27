@@ -126,14 +126,12 @@ fn main() {
                     dtype,
                 };
                 let mut rng = folo_core::rng::Rng::seed(91477);
-                let mut upload = |n| {
-                    let data = (0..n).map(|_| (rng.next_f32() - 0.5) * 0.25).collect::<Vec<_>>();
-                    GpuTensor::from_slice(&ctx, &data, &[n]).unwrap().to_dtype(dtype).unwrap()
-                };
-                let x = upload(batch * ci * h * w);
-                let weight = upload(co * ci * 9);
-                let bias = upload(co);
-                let res = residual.then(|| upload(batch * co * oh * ow));
+                let (x, weight, bias) = (
+                    common::upload_rand(&ctx, batch * ci * h * w, dtype, &mut rng),
+                    common::upload_rand(&ctx, co * ci * 9, dtype, &mut rng),
+                    common::upload_rand(&ctx, co, dtype, &mut rng),
+                );
+                let res = residual.then(|| common::upload_rand(&ctx, batch * co * oh * ow, dtype, &mut rng));
                 let y = GpuTensor::empty(&ctx, &[batch, co, oh * ow], dtype).unwrap();
                 let at = ConvInput { offset: 0, n_stride: ci * h * w };
                 let run = |automatic| {

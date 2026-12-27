@@ -20,22 +20,16 @@ struct Layer {
 
 impl Layer {
     fn new(dev: Device, dt: DType, co: usize, ci: usize, has_gid: bool, rng: &mut Rng) -> Self {
-        let mk = |shape: &[usize], rng: &mut Rng| {
-            let t = Tensor::randn(shape, 0.0, 0.25, rng).to_device(dev).unwrap();
-            let t = if dt == DType::F16 { t.to_dtype(DType::F16).unwrap() } else { t };
-            t.detach().requires_grad_()
-        };
+        let mk = |s: &[usize], r: &mut Rng| common::dev_leaf(dev, s, 0.0, 0.25, dt, r);
         let (gamma_id, eye) = if has_gid {
-            let g = mk(&[co], rng);
-            let e = with_no_grad(|| Tensor::eye(co).to_device(dev).unwrap().to_dtype(dt).unwrap());
-            (Some(g), Some(e))
+            (
+                Some(mk(&[co], rng)),
+                Some(with_no_grad(|| Tensor::eye(co).to_device(dev).unwrap().to_dtype(dt).unwrap())),
+            )
         } else {
             (None, None)
         };
-        let grad_w = with_no_grad(|| {
-            let t = Tensor::randn([co, ci, 3, 3], 0.0, 0.5, rng).to_device(dev).unwrap();
-            if dt == DType::F16 { t.to_dtype(DType::F16).unwrap() } else { t }
-        });
+        let grad_w = with_no_grad(|| common::dev_randn(dev, &[co, ci, 3, 3], 0.0, 0.5, dt, rng));
         Self {
             w3x3: mk(&[co, ci, 3, 3], rng),
             w1x3: mk(&[co, ci, 1, 3], rng),
@@ -48,24 +42,24 @@ impl Layer {
     }
 
     fn forward(&self, fused: bool) -> Tensor {
-        if fused { self.fused_fwd() } else { self.unfused_fwd() }
-    }
-
-    fn unfused_fwd(&self) -> Tensor {
-        let mut w = self.w3x3.clone();
-        w = w.add(&self.w1x3.pad(&[(1, 1), (0, 0)], 0.0).unwrap()).unwrap();
-        w = w.add(&self.w3x1.pad(&[(0, 0), (1, 1)], 0.0).unwrap()).unwrap();
-        w = w.add(&self.w1x1.pad(&[(1, 1), (1, 1)], 0.0).unwrap()).unwrap();
+        if fused {
+            return ws_repconv_fold(&self.w3x3, &self.w1x3, &self.w3x1, &self.w1x1, self.gamma_id.as_ref())
+                .unwrap();
+        }
+        let mut w = self
+            .w3x3
+            .add(&self.w1x3.pad(&[(1, 1), (0, 0)], 0.0).unwrap())
+            .unwrap()
+            .add(&self.w3x1.pad(&[(0, 0), (1, 1)], 0.0).unwrap())
+            .unwrap()
+            .add(&self.w1x1.pad(&[(1, 1), (1, 1)], 0.0).unwrap())
+            .unwrap();
         if let (Some(g), Some(eye)) = (&self.gamma_id, &self.eye) {
             let c = self.w3x3.dims()[0];
-            let id_1x1 = g.reshape([c, 1]).unwrap().mul(eye).unwrap().reshape([c, c, 1, 1]).unwrap();
-            w = w.add(&id_1x1.pad(&[(1, 1), (1, 1)], 0.0).unwrap()).unwrap();
+            let id = g.reshape([c, 1]).unwrap().mul(eye).unwrap().reshape([c, c, 1, 1]).unwrap();
+            w = w.add(&id.pad(&[(1, 1), (1, 1)], 0.0).unwrap()).unwrap();
         }
         w
-    }
-
-    fn fused_fwd(&self) -> Tensor {
-        ws_repconv_fold(&self.w3x3, &self.w1x3, &self.w3x1, &self.w1x1, self.gamma_id.as_ref()).unwrap()
     }
 }
 
@@ -134,35 +128,24 @@ fn main() {
                 .sum::<usize>() as f64
                 / (1024.0 * 1024.0);
 
-            // Warmup & parity check on first layer
-            let wu = layers[0].unfused_fwd();
-            let wf = layers[0].fused_fwd();
-            let _ = wu.backward_with(&layers[0].grad_w).unwrap();
-            let _ = wf.backward_with(&layers[0].grad_w).unwrap();
-            let diff = (wu.to_dtype(DType::F32).unwrap().sub(&wf.to_dtype(DType::F32).unwrap()).unwrap())
-                .abs()
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
-                .into_iter()
-                .fold(0.0f32, f32::max);
+            let (wu, wf) = (layers[0].forward(false), layers[0].forward(true));
+            let _ =
+                (wu.backward_with(&layers[0].grad_w).unwrap(), wf.backward_with(&layers[0].grad_w).unwrap());
+            let diff = common::max_abs_err(&wu, &wf);
             assert!(diff < 2e-3, "{name} {dt:?} parity diff {diff}");
             drop((wu, wf));
             ctx.release_memory().unwrap();
 
-            let (u_live, u_pk, u_disp) = measure_stack(&ctx, &layers, false);
-            let (f_live, f_pk, f_disp) = measure_stack(&ctx, &layers, true);
+            let ((u_live, u_pk, u_disp), (f_live, f_pk, f_disp)) =
+                (measure_stack(&ctx, &layers, false), measure_stack(&ctx, &layers, true));
             let run = |fused| {
-                for layer in &layers {
-                    let w = layer.forward(fused);
-                    let _ = w.backward_with(&layer.grad_w).unwrap();
-                }
+                layers.iter().for_each(|l| _ = l.forward(fused).backward_with(&l.grad_w).unwrap());
             };
             let (u_ms, f_ms) = common::time_pair::<7, 3>(&ctx, repeats, 1e3, || run(false), || run(true));
             println!(
                 "{:<24} {:<4} {:>8.3} {:>8.3} {:>7.2}x {:>10} {:>10} {:>10.1} {:>10.1} {:>10.1} {:>9.1}",
                 format!("{name} ({} blks)", layers.len()),
-                if dt == DType::F16 { "F16" } else { "F32" },
+                common::dt_label(dt),
                 u_ms,
                 f_ms,
                 u_ms / f_ms,

@@ -180,6 +180,71 @@ pub(crate) fn dense(t: &Tensor) -> Result<DenseInput> {
     Ok((t, b))
 }
 
+pub(crate) fn float_kdt(dt: DType, op: &'static str) -> Result<crate::DType> {
+    match dt {
+        DType::F32 => Ok(crate::DType::F32),
+        DType::F16 => Ok(crate::DType::F16),
+        other => Err(Error::DTypeMismatch { op, expected: DType::F32, got: other }),
+    }
+}
+
+pub(crate) fn saved_buf(t: &Tensor, msg: &str) -> Result<wgpu::Buffer> {
+    dense_buffer(t).ok_or_else(|| err(msg))
+}
+
+pub(crate) fn prep_f16_in(t: &Tensor, no_f16: bool, detach: bool) -> Result<Tensor> {
+    if detach {
+        let _g = no_grad();
+        if no_f16 && t.dtype() == DType::F16 { t.detach().to_dtype(DType::F32) } else { Ok(t.detach()) }
+    } else if no_f16 && t.dtype() == DType::F16 {
+        t.to_dtype(DType::F32)
+    } else {
+        Ok(t.clone())
+    }
+}
+
+pub(crate) fn zero_connected(input: &Tensor, name: &'static str, op: &'static str) -> Result<Tensor> {
+    let (dev, shape, dt) = (input.device(), input.shape().clone(), input.dtype());
+    let out = Tensor::zeros_with([], DType::F32, dev)?;
+    Tensor::custom_op(name, &[input], out, move |g| {
+        if g.device() != dev {
+            return Err(Error::DeviceMismatch { op, lhs: dev, rhs: g.device() });
+        }
+        Ok(vec![Some(Tensor::zeros_with(&shape, dt, dev)?)])
+    })
+}
+
+pub(crate) fn check_asg_tensors(
+    device: Device,
+    asg: &Assignment,
+    op: &'static str,
+    need_meta: bool,
+    need_dense: bool,
+) -> Result<()> {
+    let d = &asg.desc;
+    d.validate().map_err(gpu)?;
+    let check_u32 = |name: &str, t: &Tensor, want: &[usize]| -> Result<()> {
+        if t.device() != device {
+            return Err(Error::DeviceMismatch { op, lhs: device, rhs: t.device() });
+        }
+        if t.dtype() != DType::U32 {
+            return Err(Error::DTypeMismatch { op, expected: DType::U32, got: t.dtype() });
+        }
+        if t.dims() != want {
+            return Err(err(format!("{op}: assignment.{name} shape {:?} != expected {want:?}", t.dims())));
+        }
+        Ok(())
+    };
+    if need_dense {
+        check_u32("dense", &asg.dense, &[2, d.b, d.a])?;
+    }
+    if need_meta {
+        check_u32("meta", &asg.meta, &[d.meta_words()])?;
+    }
+    check_u32("picks", &asg.picks, &[d.b, d.g, d.k, 3])?;
+    check_u32("slots", &asg.slots, &[d.b, d.g, d.k, 2])
+}
+
 /// Validates upstream gradient device, casts to `F32` if needed, and returns a dense buffer.
 pub(crate) fn prep_upstream_grad(g: &Tensor, device: Device, op: &'static str) -> Result<DenseInput> {
     if g.device() != device {
@@ -403,7 +468,7 @@ impl Saved {
     fn backward(&self, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
         let d = &self.desc;
         let (_g, gbuf) = prep_upstream_grad(g, self.device, "folo_gpu::detect")?;
-        let buf = |t: &Tensor| dense_buffer(t).ok_or_else(|| err("saved tensor is not dense"));
+        let buf = |t: &Tensor| saved_buf(t, "saved tensor is not dense");
         let bufs = Buffers { ctx: self.ctx.clone(), device: self.device };
         let (dbox, dbox_b) = bufs.alloc(DType::F32, &[d.b, 4 * d.reg_max, d.a], true)?;
         let stats_b = buf(&self.stats)?;
@@ -528,20 +593,29 @@ pub fn detection_loss_with_assignment(
     Ok((DeviceLoss { total, stats: public }, asg))
 }
 
-/// Extracts multi-label NMS candidates (`score > conf`) from decoded `[B, 4 + nc, A]` f32 on a folo-gpu device.
-pub fn multi_label_candidates(decoded: &Tensor, conf: f32, cap: usize) -> Result<Tensor> {
+fn check_decoded_ca(decoded: &Tensor, tag: &str) -> Result<(usize, usize, usize, GpuContext)> {
     let [b, rows, a] = *decoded.dims() else {
-        return Err(err(format!("candidates: decoded must be [B, 4 + nc, A], got {:?}", decoded.dims())));
+        return Err(err(format!("{tag}: decoded must be [B, 4 + nc, A], got {:?}", decoded.dims())));
     };
     if rows <= 4 || decoded.dtype() != DType::F32 {
-        return Err(err(format!("candidates: decoded must be f32 [B, 4 + nc, A], got {:?}", decoded.dims())));
+        return Err(err(format!(
+            "{tag}: decoded must be f32 [B, 4 + nc, A], got {:?} {:?}",
+            decoded.dtype(),
+            decoded.dims()
+        )));
     }
     let device = decoded.device();
     let ctx = context_for(device).ok_or_else(|| err(format!("{device} is not a folo-gpu device")))?;
-    let bufs = Buffers { ctx, device };
+    Ok((b, rows - 4, a, ctx))
+}
+
+/// Extracts multi-label NMS candidates (`score > conf`) from decoded `[B, 4 + nc, A]` f32 on a folo-gpu device.
+pub fn multi_label_candidates(decoded: &Tensor, conf: f32, cap: usize) -> Result<Tensor> {
+    let (b, nc, a, ctx) = check_decoded_ca(decoded, "candidates")?;
+    let bufs = Buffers { ctx, device: decoded.device() };
     let (_keep, dec) = dense(decoded)?;
     let (out, out_b) = bufs.alloc(DType::U32, &[b, candidate_region_words(cap)], false)?;
-    k::multi_label_candidates(&bufs.ctx, &dec, &out_b, b, a, rows - 4, cap, conf).map_err(gpu)?;
+    k::multi_label_candidates(&bufs.ctx, &dec, &out_b, b, a, nc, cap, conf).map_err(gpu)?;
     Ok(out)
 }
 
@@ -557,41 +631,27 @@ pub fn multi_label_candidates_iou(
     conf_guard: f32,
     cap: usize,
 ) -> Result<Tensor> {
-    let [b, rows, a] = *decoded_ca.dims() else {
-        return Err(err(format!(
-            "candidates_iou: decoded_ca must be [B, 4 + nc, A], got {:?}",
-            decoded_ca.dims()
-        )));
-    };
-    if rows <= 4 || decoded_ca.dtype() != DType::F32 {
-        return Err(err(format!(
-            "candidates_iou: decoded_ca must be f32 [B, 4 + nc, A], got {:?} {:?}",
-            decoded_ca.dtype(),
-            decoded_ca.dims()
-        )));
-    }
+    let (b, nc, a, ctx) = check_decoded_ca(decoded_ca, "candidates_iou")?;
     if iou_raw.dims() != [b, 1, a] {
         return Err(err(format!("candidates_iou: iou_raw must be [{b}, 1, {a}], got {:?}", iou_raw.dims())));
     }
-    if iou_raw.device() != decoded_ca.device() {
+    let device = decoded_ca.device();
+    if iou_raw.device() != device {
         return Err(Error::DeviceMismatch {
             op: "folo_gpu::detect::multi_label_candidates_iou",
-            lhs: decoded_ca.device(),
+            lhs: device,
             rhs: iou_raw.device(),
         });
     }
-    let device = decoded_ca.device();
-    let ctx = context_for(device).ok_or_else(|| err(format!("{device} is not a folo-gpu device")))?;
     let iou_kdt = match iou_raw.dtype() {
         DType::F32 => crate::DType::F32,
         DType::F16 => crate::DType::F16,
         dt => return Err(err(format!("candidates_iou: unsupported iou_raw dtype {dt}"))),
     };
     let bufs = Buffers { ctx, device };
-    let (_keep_dec, dec) = dense(decoded_ca)?;
-    let (_keep_iou, iou) = dense(iou_raw)?;
+    let ((_kd, dec), (_ki, iou)) = (dense(decoded_ca)?, dense(iou_raw)?);
     let (out, out_b) = bufs.alloc(DType::U32, &[b, candidate_region_words(cap)], false)?;
-    k::multi_label_candidates_iou(&bufs.ctx, &dec, &iou, &out_b, b, a, rows - 4, cap, conf_guard, iou_kdt)
+    k::multi_label_candidates_iou(&bufs.ctx, &dec, &iou, &out_b, b, a, nc, cap, conf_guard, iou_kdt)
         .map_err(gpu)?;
     Ok(out)
 }

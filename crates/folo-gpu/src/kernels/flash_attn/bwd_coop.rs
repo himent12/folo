@@ -196,43 +196,35 @@ fn emit_accum_scaled(
 fn emit_scale_factors(s: &mut String, max_var: &str, out_scale: &str) {
     let _ = writeln!(
         s,
-        "      let gm = subgroupMax({max_var});\n\
-         \x20     let use_sc = gm > 1e-35; let hi_sc = gm > 1e-30;\n\
+        "      let gm = subgroupMax({max_var}); let use_sc = gm > 1e-35; let hi_sc = gm > 1e-30;\n\
          \x20     let inv_sc = select(0.0, select(1.0 / gm, 16384.0 / gm, hi_sc), use_sc);\n\
          \x20     {out_scale} = select(1.0, select(gm, gm * (1.0 / 16384.0), hi_sc), use_sc);"
     );
 }
 
-/// Emit subgroup-uniform finite-max dynamic scaling of 16 per-lane values (`val_expr(0..16)`) into
-/// `Ps[p_row + (c ^ shift)]`, using a branchless fast path when `!subgroupAny(has_nf)`, writing
-/// caller-declared `out_scale` (`f32`) + `subgroupBarrier()`.
 fn emit_scale_to_ps(s: &mut String, out_scale: &str, val_expr: impl Fn(u32) -> String) {
     let _ = writeln!(
         s,
-        "    let has_nf = (bitcast<u32>(chk) & 0x7fffffffu) >= 0x7f800000u;\n\
-         \x20   let tile_nf = subgroupAny(has_nf);\n\
-         \x20   if (!tile_nf) {{"
+        "    let has_nf = (bitcast<u32>(chk) & 0x7fffffffu) >= 0x7f800000u;\n    if (!subgroupAny(has_nf)) {{"
     );
     emit_scale_factors(s, "lm", out_scale);
     for c in 0..16u32 {
-        let v = val_expr(c);
-        let _ = writeln!(s, "      Ps[p_row + ({c}u ^ shift)] = f16({v} * inv_sc);");
+        let _ = writeln!(s, "      Ps[p_row + ({c}u ^ shift)] = f16({} * inv_sc);", val_expr(c));
     }
     let _ = writeln!(s, "    }} else {{\n      var lm_fin = 0.0;");
     for c in 0..16u32 {
-        let v = val_expr(c);
         let _ = writeln!(
             s,
-            "      {{ let v = {v}; if ((bitcast<u32>(v) & 0x7fffffffu) < 0x7f800000u) {{ lm_fin = max(lm_fin, abs(v)); }} }}"
+            "      {{ let v = {}; if ((bitcast<u32>(v) & 0x7fffffffu) < 0x7f800000u) {{ lm_fin = max(lm_fin, abs(v)); }} }}",
+            val_expr(c)
         );
     }
     emit_scale_factors(s, "lm_fin", out_scale);
     for c in 0..16u32 {
-        let v = val_expr(c);
         let _ = writeln!(
             s,
-            "      {{ let v = {v}; let fin = (bitcast<u32>(v) & 0x7fffffffu) < 0x7f800000u;\n\
-             \x20       Ps[p_row + ({c}u ^ shift)] = select(XOUT(v), f16(clamp(v * inv_sc, -32768.0, 32768.0)), fin); }}"
+            "      {{ let v = {}; let fin = (bitcast<u32>(v) & 0x7fffffffu) < 0x7f800000u; Ps[p_row + ({c}u ^ shift)] = select(XOUT(v), f16(clamp(v * inv_sc, -32768.0, 32768.0)), fin); }}",
+            val_expr(c)
         );
     }
     let _ = writeln!(s, "    }}\n    subgroupBarrier();");

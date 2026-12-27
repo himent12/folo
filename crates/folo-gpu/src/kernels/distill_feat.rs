@@ -46,12 +46,10 @@ fn select_cwd_cache_n(units: usize) -> u32 {
 const CWD_ONLINE_HELPERS: &str = "\
 fn online_merge(a: vec2<f32>, b: vec2<f32>, inv_t: f32) -> vec2<f32> {\n\
   if (isnan1(a.x) || isnan1(a.y) || isnan1(b.x) || isnan1(b.y)) { return vec2<f32>(0.0, qnan_f()); }\n\
-  if (a.y == 0.0) { return b; }\n\
-  if (b.y == 0.0) { return a; }\n\
+  if (a.y == 0.0) { return b; } if (b.y == 0.0) { return a; }\n\
   if (a.x > b.x) { let d = (b.x - a.x) * inv_t; return vec2<f32>(a.x, a.y + b.y * select(0.0, exp(d), d > -104.0)); }\n\
   if (b.x > a.x) { let d = (a.x - b.x) * inv_t; return vec2<f32>(b.x, b.y + a.y * select(0.0, exp(d), d > -104.0)); }\n\
-  return vec2<f32>(a.x, a.y + b.y);\n\
-}\n";
+  return vec2<f32>(a.x, a.y + b.y);\n}\n";
 
 fn gen_cwd_step(vec4: bool) -> String {
     let (ty, z, c104, splat_s, splat_t, kl_fin, step_fn) = if vec4 {
@@ -61,13 +59,11 @@ fn gen_cwd_step(vec4: bool) -> String {
             "vec4<f32>(-104.0)",
             "vec4<f32>(ms)",
             "vec4<f32>(mt)",
-            "let term = select(vec4<f32>(0.0), pt * ((ut - us) + vec4<f32>(log_ds - log_dt)), pt > vec4<f32>(0.0));\n  return (term.x + term.y) + (term.z + term.w);",
+            "let term = select(vec4<f32>(0.0), pt * ((ut - us) + vec4<f32>(log_ds - log_dt)), pt > vec4<f32>(0.0)); return (term.x + term.y) + (term.z + term.w);",
             "fn online_step(st: vec2<f32>, v: vec4<f32>, inv_t: f32) -> vec2<f32> {\n\
              \x20 if (any(isnan4(v))) { return vec2<f32>(0.0, qnan_f()); }\n\
-             \x20 let m4 = max(max(v.x, v.y), max(v.z, v.w));\n\
-             \x20 if (!is_finite_f(m4)) { if (m4 > 0.0) { return vec2<f32>(0.0, qnan_f()); } return st; }\n\
-             \x20 let u4 = (v - vec4<f32>(m4)) * inv_t;\n\
-             \x20 let d4 = select(vec4<f32>(0.0), exp(u4), u4 > vec4<f32>(-104.0));\n\
+             \x20 let m4 = max(max(v.x, v.y), max(v.z, v.w)); if (!is_finite_f(m4)) { if (m4 > 0.0) { return vec2<f32>(0.0, qnan_f()); } return st; }\n\
+             \x20 let u4 = (v - vec4<f32>(m4)) * inv_t; let d4 = select(vec4<f32>(0.0), exp(u4), u4 > vec4<f32>(-104.0));\n\
              \x20 return online_merge(st, vec2<f32>(m4, (d4.x + d4.y) + (d4.z + d4.w)), inv_t);\n}\n",
         )
     } else {
@@ -87,46 +83,37 @@ fn gen_cwd_step(vec4: bool) -> String {
     format!(
         "{step_fn}\
          fn kl_elem(s: {ty}, t: {ty}, ms: f32, log_ds: f32, mt: f32, log_dt: f32, inv_dt: f32, inv_t: f32) -> f32 {{\n\
-         \x20 let ut = (t - {splat_t}) * inv_t; let us = (s - {splat_s}) * inv_t;\n\
-         \x20 let pt = select({z}, exp(ut), ut > {c104}) * inv_dt;\n\
-         \x20 {kl_fin}\n}}\n\
+         \x20 let ut = (t - {splat_t}) * inv_t; let us = (s - {splat_s}) * inv_t; let pt = select({z}, exp(ut), ut > {c104}) * inv_dt; {kl_fin}\n}}\n\
          fn grad_elem(s: {ty}, t: {ty}, ms: f32, inv_ds: f32, mt: f32, inv_dt: f32, inv_t: f32, scale: f32) -> {ty} {{\n\
          \x20 let us = (s - {splat_s}) * inv_t; let ut = (t - {splat_t}) * inv_t;\n\
-         \x20 let ps = select({z}, exp(us), us > {c104}) * inv_ds;\n\
-         \x20 let pt = select({z}, exp(ut), ut > {c104}) * inv_dt;\n\
-         \x20 return scale * (ps - pt);\n}}\n"
+         \x20 return scale * (select({z}, exp(us), us > {c104}) * inv_ds - select({z}, exp(ut), ut > {c104}) * inv_dt);\n}}\n"
     )
 }
 
 fn gen_cwd_reduce_pair(sg: bool) -> &'static str {
     if sg {
-        "var<workgroup> sh_s: array<vec2<f32>, 8>;\nvar<workgroup> sh_t: array<vec2<f32>, 8>;\n\
+        "var<workgroup> sh_s: array<vec2<f32>, 8>; var<workgroup> sh_t: array<vec2<f32>, 8>;\n\
          fn reduce_online_pair(lid: u32, sgid: u32, lane: u32, ss_in: vec2<f32>, st_in: vec2<f32>, inv_t: f32) -> vec4<f32> {\n\
            var ss = ss_in; var st = st_in;\n\
            for (var off = 16u; off > 0u; off >>= 1u) {\n\
-             let osm = subgroupShuffleDown(ss.x, off); let osd = subgroupShuffleDown(ss.y, off);\n\
-             let otm = subgroupShuffleDown(st.x, off); let otd = subgroupShuffleDown(st.y, off);\n\
-             if (lane < off) { ss = online_merge(ss, vec2<f32>(osm, osd), inv_t); st = online_merge(st, vec2<f32>(otm, otd), inv_t); }\n\
+             let o = vec4<f32>(subgroupShuffleDown(ss.x, off), subgroupShuffleDown(ss.y, off), subgroupShuffleDown(st.x, off), subgroupShuffleDown(st.y, off));\n\
+             if (lane < off) { ss = online_merge(ss, o.xy, inv_t); st = online_merge(st, o.zw, inv_t); }\n\
            }\n\
            let sg = min(sgid, 7u); if (lane == 0u) { sh_s[sg] = ss; sh_t[sg] = st; } workgroupBarrier();\n\
            var rs = sh_s[lane & 7u]; var rt = sh_t[lane & 7u];\n\
            for (var m = 4u; m > 0u; m >>= 1u) {\n\
-             let osm = subgroupShuffleXor(rs.x, m); let osd = subgroupShuffleXor(rs.y, m);\n\
-             let otm = subgroupShuffleXor(rt.x, m); let otd = subgroupShuffleXor(rt.y, m);\n\
-             rs = online_merge(rs, vec2<f32>(osm, osd), inv_t); rt = online_merge(rt, vec2<f32>(otm, otd), inv_t);\n\
+             let o = vec4<f32>(subgroupShuffleXor(rs.x, m), subgroupShuffleXor(rs.y, m), subgroupShuffleXor(rt.x, m), subgroupShuffleXor(rt.y, m));\n\
+             rs = online_merge(rs, o.xy, inv_t); rt = online_merge(rt, o.zw, inv_t);\n\
            }\n\
-           return vec4<f32>(rs.x, rs.y, rt.x, rt.y);\n\
-         }\n"
+           return vec4<f32>(rs.x, rs.y, rt.x, rt.y);\n}\n"
     } else {
-        "var<workgroup> sh_s: array<vec2<f32>, 256>;\nvar<workgroup> sh_t: array<vec2<f32>, 256>;\n\
+        "var<workgroup> sh_s: array<vec2<f32>, 256>; var<workgroup> sh_t: array<vec2<f32>, 256>;\n\
          fn reduce_online_pair(lid: u32, _sgid: u32, _lane: u32, ss_in: vec2<f32>, st_in: vec2<f32>, inv_t: f32) -> vec4<f32> {\n\
            sh_s[lid] = ss_in; sh_t[lid] = st_in; workgroupBarrier();\n\
            for (var step = 128u; step > 0u; step >>= 1u) {\n\
              if (lid < step) { sh_s[lid] = online_merge(sh_s[lid], sh_s[lid + step], inv_t); sh_t[lid] = online_merge(sh_t[lid], sh_t[lid + step], inv_t); }\n\
-             workgroupBarrier();\n\
-           }\n\
-           return vec4<f32>(sh_s[0].x, sh_s[0].y, sh_t[0].x, sh_t[0].y);\n\
-         }\n"
+             workgroupBarrier();\n           }\n\
+           return vec4<f32>(sh_s[0].x, sh_s[0].y, sh_t[0].x, sh_t[0].y);\n}\n"
     }
 }
 
@@ -364,19 +351,15 @@ fn vfm_cos_hdr(vec4: bool) -> &'static str {
 fn gen_vfm_fwd(spec: &Spec) -> String {
     let (mut s, vec4) = vfm_prelude(spec, false);
     let sg = spec.is_subgroups();
-    let sh_n = if sg { 2 } else { VFM_WG };
     s.push_str(&emit_binds(
         &[("PRED", "PE"), ("TARGET", "TE"), ("MASK", "ME")],
         &[("PARTIALS", "vec2<f32>")],
     ));
-    let _ = writeln!(s, "var<workgroup> sh: array<vec2<f32>, {sh_n}>;");
-
-    let accum = gen_vfm_accum_loop(vec4);
+    let _ = writeln!(s, "var<workgroup> sh: array<vec2<f32>, {}>;", if sg { 2 } else { VFM_WG });
     let (guard, finish) = if vec4 {
         (
-            "let act = (!isnan4(m)) & (m > vec4<f32>(0.0));\n    if (any(act)) {",
-            "let cl = select(vec4<f32>(0.0), (vec4<f32>(1.0) - cos_v) * m, act);\n\
-             \x20     let mc = select(vec4<f32>(0.0), m, act);\n\
+            "let act = (!isnan4(m)) & (m > vec4<f32>(0.0)); if (any(act)) {",
+            "let cl = select(vec4<f32>(0.0), (vec4<f32>(1.0) - cos_v) * m, act); let mc = select(vec4<f32>(0.0), m, act);\n\
              \x20     loss_acc = (cl.x + cl.y) + (cl.z + cl.w); mask_acc = (mc.x + mc.y) + (mc.z + mc.w);",
         )
     } else {
@@ -391,17 +374,12 @@ fn gen_vfm_fwd(spec: &Spec) -> String {
          \x20 for (var step = 32u; step > 0u; step >>= 1u) { if (lid < step) { sh[lid] += sh[lid + step]; } workgroupBarrier(); }\n\
          \x20 if (lid == 0u && wg_id < num_wgs) { PARTIALS[wg_id] = sh[0]; }\n"
     };
-
     format!(
         "{s}fn vfm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
          \x20 let wg_id = wid.y * nwg.x + wid.x; let idx = wg_id * 64u + lid;\n\
-         \x20 let total_units = pu(0u); let c_dim = pu(1u); let plane_units = pu(2u); let num_wgs = pu(3u);\n\
-         \x20 var loss_acc = 0.0; var mask_acc = 0.0;\n\
-         \x20 if (idx < total_units) {{\n\
-         \x20   let m = ML(MASK[idx]);\n    {guard}\n\
-         {VFM_STRIDES}{accum}\
-         \x20     {}\n      {finish}\n    }}\n  }}\n\
-         {red_body}}}{}",
+         \x20 let total_units = pu(0u); let c_dim = pu(1u); let plane_units = pu(2u); let num_wgs = pu(3u); var loss_acc = 0.0; var mask_acc = 0.0;\n\
+         \x20 if (idx < total_units) {{ let m = ML(MASK[idx]); {guard}\n{VFM_STRIDES}{} {}\n      {finish} }} }}\n{red_body}}}{}",
+        gen_vfm_accum_loop(vec4),
         vfm_cos_hdr(vec4),
         wg_entry(64, "vfm_fwd_run", sg),
     )
@@ -457,14 +435,9 @@ fn gen_vfm_bwd(spec: &Spec) -> String {
     );
     format!(
         "{s}{WGSL_MAIN_64}\
-         \x20 let idx = linear_id(wid, nwg, lid, 64u);\n\
-         \x20 let total_units = pu(0u); let c_dim = pu(1u); let plane_units = pu(2u);\n\
-         \x20 if (idx >= total_units) {{ return; }}\n\
-         \x20 let m = ML(MASK[idx]);\n{VFM_STRIDES}\
-         \x20 {mask_check} {{\n{zero_loop}    return;\n  }}\n{}\
-         \x20 {}\n\
-         \x20 let scale = -(GRAD[0] * (pf(3u) / DENOM[0]));\n\
-         \x20 let coeff = (scale * m) * inv_p; let c_inv_p = cos_v * inv_p;\n{write_loop}}}\n",
+         \x20 let idx = linear_id(wid, nwg, lid, 64u); let total_units = pu(0u); let c_dim = pu(1u); let plane_units = pu(2u); if (idx >= total_units) {{ return; }}\n\
+         \x20 let m = ML(MASK[idx]);\n{VFM_STRIDES}  {mask_check} {{\n{zero_loop}    return;\n  }}\n{}\
+         \x20 {} let scale = -(GRAD[0] * (pf(3u) / DENOM[0])); let coeff = (scale * m) * inv_p; let c_inv_p = cos_v * inv_p;\n{write_loop}}}\n",
         gen_vfm_accum_loop(vec4),
         vfm_cos_hdr(vec4),
     )

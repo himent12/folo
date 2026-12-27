@@ -4,29 +4,6 @@
 @group(0) @binding(2) var<storage, read> B: array<TB>;
 @group(0) @binding(3) var<storage, read_write> O: array<E>;
 
-// C99 Annex F `powf` for one lane (explicit NaN/inf/signed-zero handling).
-fn pow1(x: f32, y: f32) -> f32 {
-    let bx = bitcast<u32>(x);
-    let ax = bx & 0x7fffffffu; let ay = bitcast<u32>(y) & 0x7fffffffu;
-    let nan = pf(28u); let inf = pf(29u);
-    if (ay == 0u || bx == 0x3f800000u) { return 1.0; }
-    if (ax > 0x7f800000u || ay > 0x7f800000u) { return nan; }
-    if (ay == 0x7f800000u) {
-        if (ax == 0x3f800000u) { return 1.0; }
-        return select(0.0, inf, (ax > 0x3f800000u) == (y > 0.0));
-    }
-    let yi = round(y);
-    let is_int = yi == y;
-    let negate = (bx >> 31u) == 1u && is_int && abs(yi - 2.0 * floor(yi * 0.5)) == 1.0;
-    if (ax == 0u || ax == 0x7f800000u) {
-        let r = select(0.0, inf, (ax == 0u) == (y < 0.0));
-        return select(r, -r, negate);
-    }
-    if ((bx >> 31u) == 1u && !is_int) { return nan; }
-    let r = exp2(y * log2(bitcast<f32>(ax)));
-    return select(r, -r, negate);
-}
-
 fn binop(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
     switch OP {
         case 0u: { return a + b; }

@@ -411,11 +411,15 @@ fn flash_attn_bwd_coop_peaked_softmax_and_gradscaler_parity() {
         let (dq_dir, dk_dir, dv_dir) = (dq_dir.unwrap(), dk_dir.unwrap(), dv_dir.unwrap());
         let (dk_only, dv_only) =
             (run_bwd([false, true, false]).1.unwrap(), run_bwd([false, false, true]).2.unwrap());
-        assert_close(&dq_dir, gr_ref.get(&q_c).unwrap(), atol, rtol, &format!("{label} dir dQ"));
-        assert_close(&dk_dir, gr_ref.get(&k_c).unwrap(), atol, rtol, &format!("{label} dir dK"));
-        assert_close(&dv_dir, gr_ref.get(&v_c).unwrap(), atol, rtol, &format!("{label} dir dV"));
-        assert_close(&dk_dir, &dk_only, atol, 2e-2, &format!("{label} dir dK-only"));
-        assert_close(&dv_dir, &dv_only, atol, 2e-2, &format!("{label} dir dV-only"));
+        for (nm, g, w, tol) in [
+            ("dir dQ", &dq_dir, gr_ref.get(&q_c).unwrap(), rtol),
+            ("dir dK", &dk_dir, gr_ref.get(&k_c).unwrap(), rtol),
+            ("dir dV", &dv_dir, gr_ref.get(&v_c).unwrap(), rtol),
+            ("dir dK-only", &dk_dir, &dk_only, 2e-2),
+            ("dir dV-only", &dv_dir, &dv_only, 2e-2),
+        ] {
+            assert_close(g, w, atol, tol, &format!("{label} {nm}"));
+        }
 
         // 2. End-to-end Tensor::flash_attn + autograd backward.
         let [qg, kg, vg] = [&qd, &kd, &vd].map(|t| leaf(t, dev, DType::F16));
@@ -438,29 +442,18 @@ fn flash_attn_bwd_coop_peaked_softmax_and_gradscaler_parity() {
             unscale(gg_all.get(&kg).unwrap()),
             unscale(gg_all.get(&vg).unwrap()),
         );
-        assert_close(&dq_all, gr_ref.get(&q_c).unwrap(), atol, rtol, &format!("{label} e2e dQ"));
-        assert_close(
-            &dk_all.narrow(2, 1, nkv - 1).unwrap(),
-            &gr_ref.get(&k_c).unwrap().narrow(2, 1, nkv - 1).unwrap(),
-            atol,
-            rtol,
-            &format!("{label} e2e dK"),
-        );
-        assert_close(&dv_all, gr_ref.get(&v_c).unwrap(), atol, rtol, &format!("{label} e2e dV"));
-        assert_close(
-            &dk_all,
-            &unscale(gg_k.get(&k_only).unwrap()),
-            atol,
-            2e-2,
-            &format!("{label} e2e dK-only"),
-        );
-        assert_close(
-            &dv_all,
-            &unscale(gg_v.get(&v_only).unwrap()),
-            atol,
-            2e-2,
-            &format!("{label} e2e dV-only"),
-        );
+        let (dk_nar, dk_ref_nar) =
+            (dk_all.narrow(2, 1, nkv - 1).unwrap(), gr_ref.get(&k_c).unwrap().narrow(2, 1, nkv - 1).unwrap());
+        let (dk_o_t, dv_o_t) = (unscale(gg_k.get(&k_only).unwrap()), unscale(gg_v.get(&v_only).unwrap()));
+        for (nm, g, w, tol) in [
+            ("e2e dQ", &dq_all, gr_ref.get(&q_c).unwrap(), rtol),
+            ("e2e dK", &dk_nar, &dk_ref_nar, rtol),
+            ("e2e dV", &dv_all, gr_ref.get(&v_c).unwrap(), rtol),
+            ("e2e dK-only", &dk_all, &dk_o_t, 2e-2),
+            ("e2e dV-only", &dv_all, &dv_o_t, 2e-2),
+        ] {
+            assert_close(g, w, atol, tol, &format!("{label} {nm}"));
+        }
 
         let (dk_v, dv_v) = (dk_all.to_vec::<f32>().unwrap(), dv_all.to_vec::<f32>().unwrap());
         let (dk_r, dv_r) = (

@@ -4,13 +4,13 @@
 
 use folo_core::backend::{Backend, DETECT_RECORD_WORDS};
 use folo_core::rng::Rng;
-use folo_core::{DType, DetectDecode, Device, Error as CoreError, Tensor, with_no_grad};
-use folo_gpu::{ForwardPlans, GpuBackend, GpuContext, detect_decode_sites_with_iou};
+use folo_core::{DType, DetectDecode, Device, Error as CoreError, Tensor};
+use folo_gpu::{GpuBackend, detect_decode_sites_with_iou};
 
 use super::{
-    TEST_LOCK, assert_ops, cpu_dfl_side, dev_unif, expected_detect_winners, f32s, float_dtypes, full_on,
-    gather_site_levels, gpu_vec, make_anchors, private_dev_with_buffers, private_no_f16_dev, rounded,
-    site_parts, to_dev, zeros_on,
+    TEST_LOCK, assert_ops, check_replay_eq, cpu_dfl_side, dev_unif, expected_detect_winners, f32s,
+    float_dtypes, full_on, gather_site_levels, gpu_vec, make_anchors, private_dev_with_buffers,
+    private_no_f16_dev, rounded, site_parts, to_dev, zeros_on,
 };
 
 type DetectRec = (u32, u32, f32, [f32; 4]);
@@ -81,26 +81,6 @@ fn det_iou_words(
     alpha: f32,
 ) -> Vec<u32> {
     Tensor::detect_candidates_with_iou(bx, cl, io, anc, p, alpha).unwrap().unwrap().to_vec::<u32>().unwrap()
-}
-
-#[track_caller]
-fn check_detect_replay<T: PartialEq + std::fmt::Debug>(
-    ctx: &GpuContext,
-    dispatches: u64,
-    want: &T,
-    unpack: impl Fn(&Tensor) -> T,
-    run: impl Fn(&ForwardPlans) -> Tensor,
-) {
-    let plans = ForwardPlans::with_enabled(true);
-    let exec = || with_no_grad(|| run(&plans));
-    let (_w, rec) = (exec(), exec());
-    assert!(plans.refusal().is_none() && &unpack(&rec) == want);
-    ctx.sync().unwrap();
-    let (rep0, d0) = (plans.replays(), ctx.work_stats().dispatches);
-    let rep = exec();
-    ctx.sync().unwrap();
-    assert_eq!((plans.replays(), ctx.work_stats().dispatches - d0), (rep0 + 1, dispatches));
-    assert_eq!(&unpack(&rep), want);
 }
 
 #[track_caller]
@@ -289,18 +269,20 @@ fn detect_iou_forward_plans_and_zero_runner_up_dispatches() {
         Tensor::detect_candidates_with_iou(&bx, &cl, Some(&io), &anc_g, &p, 0.5).unwrap().unwrap()
     });
     assert_eq!(unpack(&traced), eager);
-    check_detect_replay(&ctx, 1, &eager, unpack, |plans| {
-        plans
-            .run_many::<CoreError>(&[1u64], &[&bx, &cl, &io], &|f| f(&anc_g), |ins| {
+    check_replay_eq(
+        &ctx,
+        1,
+        &eager,
+        |ts| unpack(&ts[0]),
+        |plans| {
+            plans.run_many(&[1u64], &[&bx, &cl, &io], &|f| f(&anc_g), |ins| {
                 Ok(vec![
                     Tensor::detect_candidates_with_iou(ins[0], ins[1], Some(ins[2]), &anc_g, &p, 0.5)?
                         .unwrap(),
                 ])
             })
-            .unwrap()
-            .pop()
-            .unwrap()
-    });
+        },
+    );
 }
 
 #[test]
@@ -356,12 +338,9 @@ fn detect_iou_backend_validation_and_broadcast_overflow() {
         call(&bx, &cl, Some(&zeros_on([b, 1, a], DType::F32, Device::Cpu)), &anc, &p, 0.0),
         Err(CoreError::DeviceMismatch { .. })
     ));
-    for bad_dec in [
-        DetectDecode { reg_max: 0, num_classes: nc, conf: 0.25 },
-        DetectDecode { reg_max: rm, num_classes: 0, conf: 0.25 },
-    ] {
+    for (r0, c0) in [(0, nc), (rm, 0)] {
         assert!(matches!(
-            call(&bx, &cl, None, &anc, &bad_dec, 0.0),
+            call(&bx, &cl, None, &anc, &DetectDecode { reg_max: r0, num_classes: c0, conf: 0.25 }, 0.0),
             Err(CoreError::InvalidArgument { op: "detect_candidates", .. })
         ));
     }
@@ -386,12 +365,14 @@ fn detect_iou_backend_validation_and_broadcast_overflow() {
     ] {
         assert!(matches!(res, Err(CoreError::ShapeMismatch { op: "detect_candidates", .. })));
     }
-
     let (p_tiny, anc_1) = (DetectDecode { reg_max: 1, num_classes: 1, conf: 0.25 }, z(&[3, 1], DType::F32));
-    let (bx_over, cl_over) = (
-        z(&[1, 4, 1], DType::F32).broadcast_to([usize::MAX / 5, 4, 1]).unwrap(),
-        z(&[1, 1, 1], DType::F32).broadcast_to([usize::MAX / 5, 1, 1]).unwrap(),
-    );
+    let bcast = |n| {
+        (
+            z(&[1, 4, 1], DType::F32).broadcast_to([n, 4, 1]).unwrap(),
+            z(&[1, 1, 1], DType::F32).broadcast_to([n, 1, 1]).unwrap(),
+        )
+    };
+    let (bx_over, cl_over) = bcast(usize::MAX / 5);
     assert!(matches!(
         call(&bx_over, &cl_over, None, &anc_1, &p_tiny, 0.0),
         Err(CoreError::InvalidShape { op: "detect_candidates", .. })
@@ -400,10 +381,7 @@ fn detect_iou_backend_validation_and_broadcast_overflow() {
         Tensor::detect_candidates_with_iou(&bx_over, &cl_over, None, &anc_1, &p_tiny, 0.0),
         Err(CoreError::InvalidShape { op: "detect_candidates", .. })
     ));
-    let (bx_big, cl_big) = (
-        z(&[1, 4, 1], DType::F32).broadcast_to([(u32::MAX as usize) / 2, 4, 1]).unwrap(),
-        z(&[1, 1, 1], DType::F32).broadcast_to([(u32::MAX as usize) / 2, 1, 1]).unwrap(),
-    );
+    let (bx_big, cl_big) = bcast((u32::MAX as usize) / 2);
     assert!(matches!(call(&bx_big, &cl_big, None, &anc_1, &p_tiny, 0.0), Err(CoreError::Backend { .. })));
 }
 
@@ -466,22 +444,18 @@ fn detect_decode_sites_with_iou_api_parity_plans_and_validation() {
                 }
                 iou_sites.iter().for_each(f);
             };
-            check_detect_replay(
+            check_replay_eq(
                 &ctx,
                 3,
                 &want,
-                |t| unpack_records_raw(&t.to_vec::<u32>().unwrap(), b, a, 2),
+                |ts| unpack_records_raw(&ts[0].to_vec::<u32>().unwrap(), b, a, 2),
                 |plans| {
-                    plans
-                        .run_many::<CoreError>(&[9u64], &cls4_ref, &ext, |ins| {
-                            Ok(vec![
-                                detect_decode_sites_with_iou(&parts_ref, &iou_ref, ins, rm, conf, alpha)?
-                                    .unwrap(),
-                            ])
-                        })
-                        .unwrap()
-                        .pop()
-                        .unwrap()
+                    plans.run_many(&[9u64], &cls4_ref, &ext, |ins| {
+                        Ok(vec![
+                            detect_decode_sites_with_iou(&parts_ref, &iou_ref, ins, rm, conf, alpha)?
+                                .unwrap(),
+                        ])
+                    })
                 },
             );
         }

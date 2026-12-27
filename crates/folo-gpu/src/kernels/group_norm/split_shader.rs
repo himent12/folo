@@ -2,7 +2,7 @@
 //! forward and backward `dx` kernels.
 
 use super::shader::{
-    GN_XH_HELPER, act_prelude, gen_apply_affine, gen_eval_gw, gn_dx_reads, gn_param_preludes,
+    GN_DX_HELPER, GN_XH_HELPER, act_prelude, gen_apply_affine, gen_eval_gw, gn_dx_reads, gn_param_preludes,
 };
 use crate::kernels::layer_norm::LANE_HELPERS;
 use crate::kernels::{
@@ -213,14 +213,20 @@ fn gen_sum_part_dx(sg: bool) -> &'static str {
 /// Pass 1 (`is_apply = false`) or Pass 2 (`is_apply = true`) of spatial-split GroupNorm backward `dx`.
 pub(super) fn gen_gn_bwd_dx_split(s: &Spec, has_b: bool, has_film: bool, is_apply: bool) -> String {
     let (sg, act) = (s.is_subgroups(), s.get_u32("ACT", 0));
-    let (tail_in, out_rw, extra_wgsl, sum_fn, body, entry) = if is_apply {
+    let (tail_in, out_rw, extra_wgsl, sum_fn, entry, step_p, film_p, pre, step, tail) = if is_apply {
         (
             ("PART", "vec4<f32>"),
             ("DX", "E"),
-            "",
+            GN_DX_HELPER,
             gen_sum_part_dx(sg).to_string(),
-            include_str!("../../shaders/group_norm_bwd_dx_apply.wgsl"),
             "gn_bwd_dx_apply_run",
+            7u32,
+            9u32,
+            "let inv_m = pf(6u); let pbase = row * (splits + 1u); let sums = gn_sum_part_dx(lid, lane, pbase, splits);\n\
+             \x20   let st = PART[pbase + splits]; let mean = st.x; let rstd_s = st.y; let scale = st.z;\n\
+             \x20   let c2_d = sums.y * inv_m; let c1_adj = sums.x * inv_m - (sums.z * inv_m) * c2_d;\n",
+            "DX[base + i] = gn_dx(gw - (vec4<f32>(c1_adj) + xh * c2_d), rstd_s, scale);",
+            "",
         )
     } else {
         (
@@ -228,8 +234,13 @@ pub(super) fn gen_gn_bwd_dx_split(s: &Spec, has_b: bool, has_film: bool, is_appl
             ("PART", "vec4<f32>"),
             WGSL_LANE_SUM,
             gen_wg_sum3_write(sg),
-            include_str!("../../shaders/group_norm_bwd_dx_part.wgsl"),
             "gn_bwd_dx_part_run",
+            6u32,
+            8u32,
+            "let mean = STATS[row * 3u]; let rstd_s = STATS[row * 3u + 1u]; let scale = STATS[row * 3u + 2u];\n\
+             \x20   var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;\n",
+            "s1 += lane_sum(gw); s2 += lane_sum(gw * xh); s3 += lane_sum(xh);",
+            "    wg_sum3_write(lid, sgid, lane, s1, s2, s3, row * (splits + 1u), s_idx, splits, mean, rstd_s, scale);\n",
         )
     };
     let load_b = if has_b {
@@ -238,7 +249,41 @@ pub(super) fn gen_gn_bwd_dx_split(s: &Spec, has_b: bool, has_film: bool, is_appl
         "fn load_b(c: u32) -> f32 { return 0.0; }\n"
     };
     format!(
-        "{}{}const HAS_FILM: bool = {has_film};\n{}{extra_wgsl}{GN_XH_HELPER}{}{load_b}{}{}{}{sum_fn}{body}{}",
+        "{}{}const HAS_FILM: bool = {has_film};\n{}{extra_wgsl}{GN_XH_HELPER}{}{load_b}{}{}{}{sum_fn}\
+         fn {entry}(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
+         \x20   let s_idx = wid.x; let row = wid.y;\n\
+         \x20   let units = pu(0u); let splits = pu(1u); let chunk = pu(2u); let cpg = pu(3u); let hw_or_hwu = pu(4u);\n\
+         \x20   let num_groups = pu(5u); let step_c = pu({step_p}u); let step_s = pu({}u);\n\
+         \x20   let base = row * units; let start = s_idx * chunk; let end = min(start + chunk, units);\n\
+         \x20   let n_idx = row / num_groups; let g_base_c = (row - n_idx * num_groups) * cpg;\n\
+         \x20   var fs_base = 0u; var fb_base = 0u;\n\
+         \x20   if (HAS_FILM) {{ fs_base = pu({film_p}u) + n_idx * pu({}u); fb_base = pu({}u) + n_idx * pu({}u); }}\n\
+         \x20   {pre}\
+         \x20   if (!VEC || HW_VEC4) {{\n\
+         \x20       var i = start + lid;\n\
+         \x20       if (i < end) {{\n\
+         \x20           var cg = i / hw_or_hwu; var si = i - cg * hw_or_hwu; var last_cg = 0xffffffffu;\n\
+         \x20           var wc = 1.0; var bc = 0.0; var s_eff = 1.0; var fbc = 0.0;\n\
+         \x20           loop {{\n\
+         \x20               if (cg != last_cg) {{\n\
+         \x20                   last_cg = cg; let c = g_base_c + cg;\n\
+         \x20                   if (HAS_W) {{ wc = PWS(W[c]); }} bc = load_b(c);\n\
+         \x20                   if (HAS_FILM) {{ s_eff = load_fs(fs_base + c); fbc = load_fb(fb_base + c); }}\n\
+         \x20               }}\n\
+         \x20               let xh = gn_xh(V4(X[base + i]), mean, rstd_s, scale);\n\
+         \x20               let gw = eval_gw_c(xh, V4(G[base + i]), wc, bc, s_eff, fbc);\n\
+         \x20               {step}\n\
+         \x20               i += 256u; if (i >= end) {{ break; }}\n\
+         \x20               cg += step_c; si += step_s; if (si >= hw_or_hwu) {{ si -= hw_or_hwu; cg += 1u; }}\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }} else {{\n\
+         \x20       for (var i = start + lid; i < end; i += 256u) {{\n\
+         \x20           let xh = gn_xh(V4(X[base + i]), mean, rstd_s, scale);\n\
+         \x20           let gw = eval_gw(xh, V4(G[base + i]), g_base_c, fs_base, fb_base, i, hw_or_hwu);\n\
+         \x20           {step}\n\
+         \x20       }}\n\
+         \x20   }}\n{tail}}}\n{}",
         vec_prelude_for(s),
         gn_param_preludes(s, has_b, has_film),
         act_prelude(act, true),
@@ -246,6 +291,10 @@ pub(super) fn gen_gn_bwd_dx_split(s: &Spec, has_b: bool, has_film: bool, is_appl
         gen_film_loaders(has_film),
         gen_eval_gw(has_b, has_film, act != 0),
         gen_eval_gw_c(has_b, has_film, act != 0),
+        step_p + 1,
+        film_p + 1,
+        film_p + 2,
+        film_p + 3,
         wg256_entry(entry, sg),
     )
 }

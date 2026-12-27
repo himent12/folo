@@ -167,15 +167,15 @@ pub(in crate::kernels) fn row_norm_common(
 
 pub(super) fn gen_row_norm_fwd(s: &Spec, adaln: bool) -> String {
     let pre = param_read_preludes(s, s.get_bool("VEC4"), &ADALN_PARAMS[..if adaln { 4 } else { 2 }]);
-    let (binds, row_b, wr_st, adaln_out) = if adaln {
+    let (binds, row_init, wr_st, adaln_out) = if adaln {
         (
             emit_binds(
                 &[("X", "E"), ("W", "PW"), ("B", "PB"), ("SC", "PSC"), ("SH", "PSH")],
                 &[("Y", "E"), ("STATS", "f32")],
             ),
-            "let b = row / pu(5u); return vec2<u32>(pu(6u) + b * pu(7u), pu(8u) + b * pu(9u));",
+            "let b = row / pu(5u); return NormFwdRow(pf(2u), pf(3u), pf(4u), pu(6u) + b * pu(7u), pu(8u) + b * pu(9u), 0u, 0u);",
             "STATS[row * 2u] = mean; STATS[row * 2u + 1u] = rstd;",
-            " if (HAS_SC) { v *= vec4<f32>(1.0) + PSC4(SC[sc_base + idx]); } if (HAS_SH) { v += PSH4(SH[sh_base + idx]); }",
+            " if (HAS_SC) { v *= vec4<f32>(1.0) + PSC4(SC[r.a + idx]); } if (HAS_SH) { v += PSH4(SH[r.b + idx]); }",
         )
     } else {
         (
@@ -183,15 +183,17 @@ pub(super) fn gen_row_norm_fwd(s: &Spec, adaln: bool) -> String {
                 &[("X", "E"), ("W", "PW"), ("B", "PB")],
                 &[("Y", "E"), ("MEAN", "f32"), ("RSTD", "f32")],
             ),
-            "return vec2<u32>(0u);",
+            "return NormFwdRow(pf(2u), pf(3u), pf(4u), 0u, 0u, 0u, 0u);",
             "if (!RMS) { MEAN[row] = mean; } RSTD[row] = rstd;",
             "",
         )
     };
     let hooks = format!(
-        "{binds}fn row_bases(row: u32) -> vec2<u32> {{ {row_b} }}\n\
-         fn write_stats(row: u32, mean: f32, rstd: f32) {{ {wr_st} }}\n\
-         fn apply_out(xh: vec4<f32>, idx: u32, sc_base: u32, sh_base: u32) -> E {{\n\
+        "{binds}struct NormFwdRow {{ inv_m: f32, eps: f32, eps_sqrt: f32, a: u32, b: u32, c: u32, d: u32 }};\n\
+         fn norm_fwd_row(row: u32) -> NormFwdRow {{ {row_init} }}\n\
+         fn norm_write_stats(row: u32, mean: f32, rstd_s: f32, scale_pow: f32, shift_s: i32, need_scale: bool) {{\n\
+           let rstd = select(rstd_s, ldexp(rstd_s, shift_s), need_scale); {wr_st}\n}}\n\
+         fn norm_apply_out(xh: vec4<f32>, idx: u32, r: NormFwdRow) -> E {{\n\
            var v = xh; if (HAS_W) {{ v *= PW4(W[idx]); }} if (HAS_B) {{ v += PB4(B[idx]); }}{adaln_out} return OUT(v);\n}}\n"
     );
     row_norm_common(s, adaln, &pre, &hooks, include_str!("../../shaders/layer_norm_fwd.wgsl"), "norm_fwd_run")
@@ -207,22 +209,25 @@ pub(super) fn gen_row_norm_bwd_dx(s: &Spec, adaln: bool) -> String {
         (
             &[("X", "E"), ("G", "E"), ("W", "PW"), ("SC", "PSC"), ("STATS", "f32")],
             "pu(4u) + (row / pu(3u)) * pu(5u)",
-            "return vec2<f32>(STATS[row * 2u], STATS[row * 2u + 1u]);",
-            " if (HAS_SC) { v *= vec4<f32>(1.0) + PSC4(SC[sc_base + idx]); }",
+            "return vec3<f32>(STATS[row * 2u], STATS[row * 2u + 1u], 1.0);",
+            " if (HAS_SC) { v *= vec4<f32>(1.0) + PSC4(SC[r.a + idx]); }",
         )
     } else {
         (
             &[("X", "E"), ("G", "E"), ("W", "PW"), ("MEAN", "f32"), ("RSTD", "f32")],
             "0u",
-            "var m = 0.0; if (!RMS) { m = MEAN[row]; } return vec2<f32>(m, RSTD[row]);",
+            "var m = 0.0; if (!RMS) { m = MEAN[row]; } return vec3<f32>(m, RSTD[row], 1.0);",
             "",
         )
     };
     let hooks = format!(
-        "{}fn row_sc_base(row: u32) -> u32 {{ return {sc_b}; }}\n\
-         fn load_stats(row: u32) -> vec2<f32> {{ {ld_st} }}\n\
-         fn apply_gw(g: vec4<f32>, idx: u32, sc_base: u32) -> vec4<f32> {{\n\
-           var v = g;{sc_mul} if (HAS_W) {{ v *= PW4(W[idx]); }} return v;\n}}\n",
+        "{}struct NormBwdRow {{ inv_m: f32, a: u32, b: u32, c: u32, d: u32 }};\n\
+         fn norm_bwd_row(row: u32) -> NormBwdRow {{ return NormBwdRow(pf(2u), {sc_b}, 0u, 0u, 0u); }}\n\
+         fn norm_bwd_stats(row: u32) -> vec3<f32> {{ {ld_st} }}\n\
+         fn norm_bwd_xh(x: vec4<f32>, st: vec3<f32>) -> vec4<f32> {{ return norm_xh(x, st.x, st.y); }}\n\
+         fn norm_bwd_gw(xh: vec4<f32>, g: vec4<f32>, idx: u32, r: NormBwdRow) -> vec4<f32> {{\n\
+           var v = g;{sc_mul} if (HAS_W) {{ v *= PW4(W[idx]); }} return v;\n}}\n\
+         fn norm_bwd_out(d: vec4<f32>, st: vec3<f32>) -> E {{ return OUT(st.y * d); }}\n",
         emit_binds(reads, &[("DX", "E")])
     );
     row_norm_common(

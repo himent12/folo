@@ -11,28 +11,10 @@ use folo_core::{DType, NormAct, Tensor, with_no_grad};
 use folo_gpu::{GpuContext, group_norm_film_act, qk_rmsnorm_rope2d};
 use folo_nn::{Forward, Module, RmsNorm, RoPE2d};
 
-fn trace_count<R>(ctx: &GpuContext, f: impl FnOnce() -> R) -> (R, usize) {
-    ctx.trace_begin();
-    let r = f();
-    let ops = ctx.trace_end();
-    (r, ops.len())
-}
-
-fn max_abs_err(a: &Tensor, b: &Tensor) -> f32 {
-    let av = a.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
-    let bv = b.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
-    av.into_iter().zip(bv).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn unfused_adagn(
     x: &Tensor,
     groups: usize,
-    gamma: &Tensor,
-    beta: &Tensor,
-    scale_4d: &Tensor,
-    shift_4d: &Tensor,
-    ones_4d: &Tensor,
+    [gamma, beta, scale_4d, shift_4d, ones_4d]: [&Tensor; 5],
     eps: f32,
     act: NormAct,
 ) -> Tensor {
@@ -53,9 +35,9 @@ fn compare(
     unfused: impl Fn() -> Tensor,
     fused: impl Fn() -> Tensor,
 ) {
-    let (y_u, du) = trace_count(ctx, || with_no_grad(&unfused));
-    let (y_f, df) = trace_count(ctx, || with_no_grad(&fused));
-    let err = max_abs_err(&y_u, &y_f);
+    let (y_u, du) = common::trace_count(ctx, || with_no_grad(&unfused));
+    let (y_f, df) = common::trace_count(ctx, || with_no_grad(&fused));
+    let err = common::max_abs_err(&y_u, &y_f);
     let (u_us, f_us) = common::time_pair::<7, 4>(
         ctx,
         repeats,
@@ -63,11 +45,11 @@ fn compare(
         || with_no_grad(|| drop(unfused())),
         || with_no_grad(|| drop(fused())),
     );
-    let dispatches = format!("{du}->{df}");
-    let dtype = if dt == DType::F16 { "F16" } else { "F32" };
     println!(
-        "{label:<44} {dtype:<4} {u_us:>10.1} {f_us:>10.1} {:>7.2}x {dispatches:>9} {err:>9.2e}",
-        u_us / f_us
+        "{label:<44} {:<4} {u_us:>10.1} {f_us:>10.1} {:>7.2}x {:>9} {err:>9.2e}",
+        common::dt_label(dt),
+        u_us / f_us,
+        format!("{du}->{df}")
     );
 }
 
@@ -104,29 +86,23 @@ fn main() {
     ];
 
     for &(label, [b, c, h, w], groups, act, repeats) in adagn_cases {
-        let x0 = Tensor::randn([b, c, h, w], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
-        let g0 = Tensor::randn([c], 1.0, 0.1, &mut rng).to_device(dev).unwrap();
-        let b0 = Tensor::randn([c], 0.0, 0.1, &mut rng).to_device(dev).unwrap();
-        let sc0 = Tensor::randn([b, c], 0.0, 0.2, &mut rng).to_device(dev).unwrap();
-        let sh0 = Tensor::randn([b, c], 0.0, 0.2, &mut rng).to_device(dev).unwrap();
-        let ones0 = Tensor::ones([b, c, 1, 1]).to_device(dev).unwrap();
-
+        let srcs = [
+            common::dev_randn(dev, &[b, c, h, w], 0.0, 1.0, DType::F32, &mut rng),
+            common::dev_randn(dev, &[c], 1.0, 0.1, DType::F32, &mut rng),
+            common::dev_randn(dev, &[c], 0.0, 0.1, DType::F32, &mut rng),
+            common::dev_randn(dev, &[b, c], 0.0, 0.2, DType::F32, &mut rng),
+            common::dev_randn(dev, &[b, c], 0.0, 0.2, DType::F32, &mut rng),
+            Tensor::ones([b, c, 1, 1]).to_device(dev).unwrap(),
+        ];
         for &dt in dtypes {
-            let x = x0.to_dtype(dt).unwrap();
-            let g = g0.to_dtype(dt).unwrap();
-            let bt = b0.to_dtype(dt).unwrap();
-            let sc = sc0.to_dtype(dt).unwrap();
-            let sh = sh0.to_dtype(dt).unwrap();
-            let sc4 = sc.reshape([b, c, 1, 1]).unwrap();
-            let sh4 = sh.reshape([b, c, 1, 1]).unwrap();
-            let ones4 = ones0.to_dtype(dt).unwrap();
-
+            let [x, g, bt, sc, sh, ones4] = srcs.each_ref().map(|t| t.to_dtype(dt).unwrap());
+            let (sc4, sh4) = (sc.reshape([b, c, 1, 1]).unwrap(), sh.reshape([b, c, 1, 1]).unwrap());
             compare(
                 &ctx,
                 label,
                 dt,
                 repeats,
-                || unfused_adagn(&x, groups, &g, &bt, &sc4, &sh4, &ones4, 1e-5, act),
+                || unfused_adagn(&x, groups, [&g, &bt, &sc4, &sh4, &ones4], 1e-5, act),
                 || {
                     group_norm_film_act(&x, groups, Some(&g), Some(&bt), Some(&sc), Some(&sh), 1e-5, act)
                         .unwrap()

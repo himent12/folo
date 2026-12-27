@@ -24,9 +24,8 @@
 //! - Forward: `gn_stats_part` (`shaders/group_norm_stats_part.wgsl`) computes anchor-shifted Welford/Chan
 //!   partial stats, followed by `gn_apply_split` / `gn_film_apply_split` (`shaders/group_norm_apply_split.wgsl`)
 //!   merging partials, writing `STATS`, and applying affine/FiLM/activation.
-//! - Backward `dx`: `gn*_bwd_dx_part` (`shaders/group_norm_bwd_dx_part.wgsl`) accumulates partial `(s1, s2, s3)`
-//!   sums and copies `STATS`, followed by `gn*_bwd_dx_apply` (`shaders/group_norm_bwd_dx_apply.wgsl`) merging
-//!   partials and writing `DX`.
+//! - Backward `dx`: `gn*_bwd_dx_part` accumulates partial `(s1, s2, s3)` sums and copies `STATS`,
+//!   followed by `gn*_bwd_dx_apply` merging partials and writing `DX` (both generated in `split_shader.rs`).
 
 mod shader;
 mod split;

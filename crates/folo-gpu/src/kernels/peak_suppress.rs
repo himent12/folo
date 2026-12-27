@@ -50,12 +50,7 @@ pub struct PeakSuppressGradOut<'a> {
 }
 
 const SOFTPLUS_SAFE: &str = "\
-fn softplus_safe(x: f32) -> f32 {\n\
-  if (isnan1(x)) { return x; }\n\
-  if (x > 88.0) { return x; }\n\
-  if (x <= -88.72284) { return 0.0; }\n\
-  return max(x, 0.0) + log1p_unit(fexp(-abs(x)));\n\
-}\n";
+fn softplus_safe(x: f32) -> f32 { if (isnan1(x) || x > 88.0) { return x; } if (x <= -88.72284) { return 0.0; } return max(x, 0.0) + log1p_unit(fexp(-abs(x))); }\n";
 
 fn emit_sh_tile_load(dim: u32, halo: u32, dst: &str, expr: &str) -> String {
     format!(
@@ -83,16 +78,9 @@ fn tile_hdr(has_c: bool) -> String {
 }
 
 const MAX3X3_SH_Z18: &str = "\
-let z = sh_z[(ly + 1u) * 18u + (lx + 1u)]; var best = z;\n\
-let y0 = select(0u, 1u, iy == 0u); let y1 = select(3u, 2u, iy + 1u >= h);\n\
-let x0 = select(0u, 1u, ix == 0u); let x1 = select(3u, 2u, ix + 1u >= w);\n\
-let r0 = ly * 18u + lx;\n\
-for (var dy = y0; dy < y1; dy++) {\n\
-  let row = r0 + dy * 18u;\n\
-  for (var dx = x0; dx < x1; dx++) {\n\
-    let v = sh_z[row + dx]; if (v > best || (isnan1(v) && !isnan1(best))) { best = v; }\n\
-  }\n\
-}\n";
+let z = sh_z[(ly + 1u) * 18u + (lx + 1u)]; var best = z; let r0 = ly * 18u + lx;\n\
+let y0 = select(0u, 1u, iy == 0u); let y1 = select(3u, 2u, iy + 1u >= h); let x0 = select(0u, 1u, ix == 0u); let x1 = select(3u, 2u, ix + 1u >= w);\n\
+for (var dy = y0; dy < y1; dy++) { let row = r0 + dy * 18u; for (var dx = x0; dx < x1; dx++) { let v = sh_z[row + dx]; if (v > best || (isnan1(v) && !isnan1(best))) { best = v; } } }\n";
 
 const ALPHA_FINISH: &str = "\
 let tile_sum = wg_sum(lid, sgid, lane, alpha_term);\n\

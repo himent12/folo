@@ -93,8 +93,7 @@ fn gen_common(src: &'static str) -> String {
     format!("{}{src}", common_prelude(""))
 }
 
-fn preprocess_flags(tmpl: &str, eval: impl Fn(&str) -> bool) -> String {
-    let mut out = common_prelude("");
+fn preprocess_flags_raw(tmpl: &str, mut out: String, eval: impl Fn(&str) -> bool) -> String {
     out.reserve(tmpl.len());
     let mut stack: Vec<(bool, bool)> = Vec::new();
     for line in tmpl.lines() {
@@ -114,6 +113,10 @@ fn preprocess_flags(tmpl: &str, eval: impl Fn(&str) -> bool) -> String {
     }
     assert!(stack.is_empty(), "wgsl: unclosed @if block");
     out
+}
+
+fn preprocess_flags(tmpl: &str, eval: impl Fn(&str) -> bool) -> String {
+    preprocess_flags_raw(tmpl, common_prelude(""), eval)
 }
 
 fn gen_flagged(tmpl: &str, spec: &Spec, allowed: &[&str]) -> String {
@@ -179,7 +182,18 @@ static BCE_BWD: KernelDef = KernelDef::generated("det_bce_bwd", &[R, R, R, R, RW
 });
 static BOX: KernelDef = KernelDef::generated("det_box", &[R, R, R, R, RW, R, R], gen_box);
 static COMBINE: KernelDef = KernelDef::generated("det_combine", &[R, R, R, R, RW, RW], gen_combine);
-fn gen_candidates_iou(spec: &Spec) -> String {
+fn gen_candidates(spec: &Spec, has_iou: bool) -> String {
+    let body = preprocess_flags_raw(
+        include_str!("../shaders/det_candidates.wgsl"),
+        if has_iou { common_prelude("") } else { String::new() },
+        |tag| {
+            assert_eq!(tag, "IOU");
+            has_iou
+        },
+    );
+    if !has_iou {
+        return body;
+    }
     let (prefix, decode) = if spec.get_bool("IOU_F16") {
         (
             FN_F16_DECODE,
@@ -198,19 +212,16 @@ fn gen_candidates_iou(spec: &Spec) -> String {
         )
     };
     format!(
-        "{}{}{prefix}fn load_iou_prob(i: u32) -> f32 {{\n{decode}\
+        "{body}{prefix}fn load_iou_prob(i: u32) -> f32 {{\n{decode}\
          \x20   if (x >= 88.72284) {{ return 1.0; }}\n\
          \x20   if (x <= -88.72284) {{ return 0.0; }}\n\
          \x20   return sigmoid_f(x);\n}}\n",
-        common_prelude(""),
-        include_str!("../shaders/det_candidates_iou.wgsl"),
     )
 }
 
-static CANDIDATES: KernelDef =
-    KernelDef::fixed("det_candidates", &[R, RW], include_str!("../shaders/det_candidates.wgsl"));
+static CANDIDATES: KernelDef = KernelDef::generated("det_candidates", &[R, RW], |s| gen_candidates(s, false));
 static CANDIDATES_IOU: KernelDef =
-    KernelDef::generated("det_candidates_iou", &[R, R, RW], gen_candidates_iou);
+    KernelDef::generated("det_candidates_iou", &[R, R, RW], |s| gen_candidates(s, true));
 static DFL_STATS: KernelDef = KernelDef::generated("det_dfl_stats", &[R, RW], |_| {
     gen_common(include_str!("../shaders/dfl_stats.wgsl"))
 });

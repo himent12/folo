@@ -3,11 +3,11 @@
 
 use std::time::Instant;
 
-use folo_core::{Device, Tensor};
+use folo_core::{DType as CoreDType, Device, Tensor, rng::Rng};
 use folo_gpu::kernels::conv::Conv2dDesc;
 use folo_gpu::kernels::coop::CoopConfig;
 use folo_gpu::kernels::optim::{ManyItem, OptimUpdate};
-use folo_gpu::{DType, GpuBuffer, GpuContext};
+use folo_gpu::{DType, GpuBuffer, GpuContext, GpuTensor};
 
 pub const COOP_CONFIGS: [CoopConfig; 5] =
     [CoopConfig::C128X128, CoopConfig::C64X128, CoopConfig::C64X64, CoopConfig::C32X128, CoopConfig::C16X256];
@@ -21,6 +21,67 @@ pub const EW: Timing = (0.15, 3, 1, 3, 500);
 
 pub fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok()
+}
+
+pub fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+pub fn dt_label(dt: CoreDType) -> &'static str {
+    if dt == CoreDType::F16 { "F16" } else { "F32" }
+}
+
+pub fn to_f32(t: &Tensor) -> Tensor {
+    if t.dtype() == CoreDType::F32 { t.clone() } else { t.to_dtype(CoreDType::F32).unwrap() }
+}
+
+pub fn dev_randn(dev: Device, shape: &[usize], mean: f32, std: f32, dt: CoreDType, rng: &mut Rng) -> Tensor {
+    let t = Tensor::randn(shape, mean, std, rng).to_device(dev).unwrap();
+    if dt == CoreDType::F16 { t.to_dtype(CoreDType::F16).unwrap() } else { t }
+}
+
+pub fn dev_leaf(dev: Device, shape: &[usize], mean: f32, std: f32, dt: CoreDType, rng: &mut Rng) -> Tensor {
+    dev_randn(dev, shape, mean, std, dt, rng).detach().requires_grad_()
+}
+
+pub fn upload_rand(ctx: &GpuContext, n: usize, dtype: DType, rng: &mut Rng) -> GpuTensor {
+    let data: Vec<f32> = (0..n).map(|_| (rng.next_f32() - 0.5) * 0.25).collect();
+    GpuTensor::from_slice(ctx, &data, &[n]).unwrap().to_dtype(dtype).unwrap()
+}
+
+pub fn trace_count<R>(ctx: &GpuContext, f: impl FnOnce() -> R) -> (R, usize) {
+    ctx.trace_begin();
+    let r = f();
+    (r, ctx.trace_end().len())
+}
+
+pub fn max_abs_err(a: &Tensor, b: &Tensor) -> f32 {
+    let (av, bv) = (to_f32(a).to_vec::<f32>().unwrap(), to_f32(b).to_vec::<f32>().unwrap());
+    av.into_iter().zip(bv).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+}
+
+pub fn measure_loss_vram(
+    ctx: &GpuContext,
+    f: impl FnOnce() -> Tensor,
+    seed: &Tensor,
+    sync_mid: bool,
+) -> (f64, f64, u64) {
+    ctx.sync().unwrap();
+    let (base, ws0) = (ctx.vram_stats().live_bytes, ctx.work_stats());
+    ctx.reset_peak_memory();
+    let loss = f();
+    if sync_mid {
+        ctx.sync().unwrap();
+    }
+    let tape = ctx.vram_stats().live_bytes.saturating_sub(base);
+    let grads = loss.backward_with(seed).unwrap();
+    let ws1 = ctx.work_stats();
+    ctx.sync().unwrap();
+    let peak = ctx.peak_memory().peak_live_bytes.saturating_sub(base);
+    drop((grads, loss));
+    ctx.sync().unwrap();
+    let waits = (ws1.spin_waits + ws1.blocked_waits) - (ws0.spin_waits + ws0.blocked_waits);
+    (tape as f64 / (1024.0 * 1024.0), peak as f64 / (1024.0 * 1024.0), waits)
 }
 
 pub fn with_tensor_cores<R>(ctx: &GpuContext, on: bool, f: impl FnOnce() -> R) -> R {
@@ -252,10 +313,8 @@ pub fn conv_pair(ctx: &GpuContext, out: &folo_gpu::GpuTensor, dispatch: impl Fn(
         assert!(x.is_finite() && y.is_finite());
         max_err = max_err.max((x - y).abs());
     }
-    let pairs: usize =
-        std::env::var("FOLO_BENCH_PAIRS").ok().and_then(|v| v.parse().ok()).unwrap_or(9).max(1);
-    let repeats: usize =
-        std::env::var("FOLO_BENCH_REPEATS").ok().and_then(|v| v.parse().ok()).unwrap_or(128).max(1);
+    let (pairs, repeats) =
+        (env_usize("FOLO_BENCH_PAIRS", 9).max(1), env_usize("FOLO_BENCH_REPEATS", 128).max(1));
     let mut samples = vec![[0.0_f64; 2]; pairs];
     let use_ts = ctx.profiling();
     for (i, pair) in samples.iter_mut().enumerate() {

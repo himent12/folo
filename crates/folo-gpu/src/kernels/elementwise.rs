@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::ew::plan_ew;
+use super::ew::{plan_ew, wgsl_pow1};
 use super::strided::push_dims;
 use super::{UNARY_FN, check_buf, shape_numel, vec_prelude};
 use crate::DType;
@@ -192,6 +192,7 @@ fn gen_binary(spec: &Spec) -> String {
             "alias T{upper} = {ty}; const BCAST_{upper}: bool = {b}; fn ld_{lower}(i: u32) -> vec4<f32> {{ return {expr}; }}"
         );
     }
+    s.push_str(&wgsl_pow1(28, 29));
     s.push_str(include_str!("../shaders/binary.wgsl"));
     s
 }

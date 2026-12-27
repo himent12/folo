@@ -10,32 +10,21 @@
 @group(0) @binding(8) var<storage, read_write> RV: array<f32>;
 
 fn bn_finalize_thread(c: u32, lid: u32) -> vec3<f32> {
-    let chunks = pu(1u);
-    var cnt = 0.0; var mean = 0.0; var m2 = 0.0;
+    let chunks = pu(1u); var cnt = 0.0; var mean = 0.0; var m2 = 0.0;
     for (var k = lid; k < chunks; k += 256u) {
-        let o = (c * chunks + k) * 3u;
-        let nb = PART[o];
-        if (cnt == 0.0) {
-            cnt = nb; mean = PART[o + 1u]; m2 = PART[o + 2u];
-        } else if (nb > 0.0) {
-            let n = cnt + nb;
-            let d = PART[o + 1u] - mean;
-            let delta = d * (nb / n);
-            mean += delta;
-            m2 += PART[o + 2u] + d * (delta * cnt);
-            cnt = n;
+        let o = (c * chunks + k) * 3u; let nb = PART[o];
+        if (cnt == 0.0) { cnt = nb; mean = PART[o + 1u]; m2 = PART[o + 2u]; }
+        else if (nb > 0.0) {
+            let n = cnt + nb; let d = PART[o + 1u] - mean; let delta = d * (nb / n);
+            mean += delta; m2 += PART[o + 2u] + d * (delta * cnt); cnt = n;
         }
     }
     return vec3<f32>(cnt, mean, m2);
 }
 
 fn bn_finalize_write(c: u32, n: f32, m: f32, q: f32) {
-    let var_b = max(q / n, 0.0);
-    let inv = 1.0 / sqrt(var_b + pf(2u));
+    let var_b = max(q / n, 0.0); let inv = 1.0 / sqrt(var_b + pf(2u));
     MEAN[c] = m; INVSTD[c] = inv;
     K[4u * c] = m; K[4u * c + 1u] = inv; K[4u * c + 2u] = W[c]; K[4u * c + 3u] = B[c];
-    if (RUNNING) {
-        RM[c] = RM[c] * pf(3u) + pf(4u) * m;
-        RV[c] = RV[c] * pf(3u) + pf(5u) * var_b;
-    }
+    if (RUNNING) { RM[c] = RM[c] * pf(3u) + pf(4u) * m; RV[c] = RV[c] * pf(3u) + pf(5u) * var_b; }
 }

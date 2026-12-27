@@ -34,10 +34,8 @@ fn gen_wgrad_reduce(spec: &Spec) -> String {
             "@builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32",
             "let sg = min(sgid, 7u); let l = lane & 31u; let col = (wid.y * nwg.x + wid.x) * 8u + (l & 7u);",
             "sg * 4u + (l >> 3u)",
-            "  acc += subgroupShuffleDown(acc, 16u); acc += subgroupShuffleDown(acc, 8u);\n\
-             \x20 if (l < 8u) { smem[sg * 8u + l] = acc; }\n  workgroupBarrier();\n\
-             \x20 var v = vec4<f32>(0.0); if (sg == 0u) { v = smem[l] + smem[l + 32u]; }\n\
-             \x20 v += subgroupShuffleDown(v, 16u); v += subgroupShuffleDown(v, 8u);\n\
+            "  acc += subgroupShuffleDown(acc, 16u); acc += subgroupShuffleDown(acc, 8u); if (l < 8u) { smem[sg * 8u + l] = acc; } workgroupBarrier();\n\
+             \x20 var v = vec4<f32>(0.0); if (sg == 0u) { v = smem[l] + smem[l + 32u]; } v += subgroupShuffleDown(v, 16u); v += subgroupShuffleDown(v, 8u);\n\
              \x20 if (sg == 0u && l < 8u && col < wn4) { GW[col] = vec4<T>(v); }\n",
         )
     } else {
@@ -48,10 +46,8 @@ fn gen_wgrad_reduce(spec: &Spec) -> String {
             "let col = (wid.y * nwg.x + wid.x) * 8u + lid.x;",
             "lid.y",
             "  let slot = lid.y * 8u + lid.x; smem[slot] = acc; workgroupBarrier();\n\
-             \x20 if (lid.y < 16u) { smem[slot] += smem[slot + 128u]; } workgroupBarrier();\n\
-             \x20 if (lid.y < 8u) { smem[slot] += smem[slot + 64u]; } workgroupBarrier();\n\
-             \x20 if (lid.y < 4u) { smem[slot] += smem[slot + 32u]; } workgroupBarrier();\n\
-             \x20 if (lid.y < 2u) { smem[slot] += smem[slot + 16u]; } workgroupBarrier();\n\
+             \x20 if (lid.y < 16u) { smem[slot] += smem[slot + 128u]; } workgroupBarrier(); if (lid.y < 8u) { smem[slot] += smem[slot + 64u]; } workgroupBarrier();\n\
+             \x20 if (lid.y < 4u) { smem[slot] += smem[slot + 32u]; } workgroupBarrier(); if (lid.y < 2u) { smem[slot] += smem[slot + 16u]; } workgroupBarrier();\n\
              \x20 if (lid.y == 0u && col < wn4) { GW[col] = vec4<T>(smem[lid.x] + smem[lid.x + 8u]); }\n",
         )
     };

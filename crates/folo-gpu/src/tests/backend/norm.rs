@@ -5,7 +5,8 @@ use folo_core::{DType, Tensor};
 
 use super::fixtures::{
     assert_close_t, assert_registered, check, check_norm_mixed_params, check_one, check_selective_grads,
-    close_t, dev, f16_round, f32_t, f32_v, force_no_subgroups, g_full, g_slice, lift, randn, to_dev,
+    close_t, dev, f16_randn, f16_round, f32_t, f32_v, force_no_subgroups, g_full, g_slice, lift, randn,
+    randn_w, to_dev,
 };
 
 #[test]
@@ -26,7 +27,7 @@ fn layer_norm_and_rms_norm_match_cpu() {
     ];
     for (idx, &(shape, label)) in shapes.iter().enumerate() {
         let (d, s) = (*shape.last().unwrap(), 300 + idx as u64 * 3);
-        let (x, w, b) = (randn(shape, s), randn(&[d], s + 1).add_scalar(1.0).unwrap(), randn(&[d], s + 2));
+        let (x, w, b) = (randn(shape, s), randn_w(&[d], s + 1), randn(&[d], s + 2));
         let tol = if d > 1000 || shape[0] >= 256 { 2e-3 } else { 2e-4 };
         for portable in [false, true] {
             let _g = force_no_subgroups(portable);
@@ -40,12 +41,12 @@ fn layer_norm_and_rms_norm_match_cpu() {
         }
     }
 
-    let (x, w, b) = (randn(&[5, 12], 401), randn(&[12], 402).add_scalar(1.0).unwrap(), randn(&[12], 403));
+    let (x, w, b) = (randn(&[5, 12], 401), randn_w(&[12], 402), randn(&[12], 403));
     check_one(dev, &x, 1e-4, 1e-4, "ln none", |t| t.layer_norm(None, None, 1e-5));
     check(dev, &[x.clone(), w], 1e-4, 1e-4, "ln w-only", |v| v[0].layer_norm(Some(&v[1]), None, 1e-5));
     check(dev, &[x.clone(), b], 1e-4, 1e-4, "ln b-only", |v| v[0].layer_norm(None, Some(&v[1]), 1e-5));
     check_one(dev, &x, 1e-4, 1e-4, "rms none", |t| t.rms_norm(None, 1e-5));
-    let (xt, wt, bt) = (randn(&[7, 12], 404), randn(&[7], 405).add_scalar(1.0).unwrap(), randn(&[7], 406));
+    let (xt, wt, bt) = (randn(&[7, 12], 404), randn_w(&[7], 405), randn(&[7], 406));
     check(dev, &[xt.clone(), wt.clone(), bt], 1e-4, 1e-4, "ln transposed", |v| {
         v[0].t()?.layer_norm(Some(&v[1]), Some(&v[2]), 1e-5)
     });
@@ -334,8 +335,7 @@ fn layer_norm_and_rms_norm_f16_amp_mixed_and_uniform() {
     if !folo_core::backend::computes_f16(dev) {
         return;
     }
-    let x_q = f16_round(&randn(&[16, 12], 810));
-    let (w_f32, b_f32) = (randn(&[12], 811).add_scalar(1.0).unwrap(), randn(&[12], 812));
+    let (x_q, w_f32, b_f32) = (f16_randn(&[16, 12], 810), randn_w(&[12], 811), randn(&[12], 812));
     let g_up_f32 = g_full([16, 12], 8192.0, dev);
     let g_up_f16 = g_up_f32.to_dtype(DType::F16).unwrap();
 
@@ -378,9 +378,12 @@ fn layer_norm_and_rms_norm_f16_amp_mixed_and_uniform() {
     // 2. All-F16 and mixed-param LayerNorm and RMSNorm forward + backward.
     for &(rows, d) in &[(16usize, 12usize), (5, 17), (2, 4100)] {
         let s = 820 + d as u64;
-        let xq = f16_round(&randn(&[rows, d], s));
-        let wq = f16_round(&randn(&[d], s + 1).add_scalar(1.0).unwrap());
-        let (bq, gs_c) = (f16_round(&randn(&[d], s + 2)), f16_round(&randn(&[rows, d], s + 3)));
+        let (xq, wq, bq, gs_c) = (
+            f16_randn(&[rows, d], s),
+            f16_round(&randn_w(&[d], s + 1)),
+            f16_randn(&[d], s + 2),
+            f16_randn(&[rows, d], s + 3),
+        );
         check_norm_mixed_params(dev, (&xq, &wq, &bq, &gs_c), 1e-2, "ln mixed-p", |x, w, b| {
             x.layer_norm(Some(w), Some(b), 1e-5)
         });
