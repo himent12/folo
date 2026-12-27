@@ -68,7 +68,39 @@ describe('demo grid thumbnails', () => {
     expect(make).not.toHaveBeenCalled();
     const url = await cache.get('aborted', make, b.signal);
     expect(make).toHaveBeenCalledTimes(1);
+    await expect(cache.get('aborted', make, a.signal)).rejects.toMatchObject({ name: 'AbortError' });
     URL.revokeObjectURL(url);
+  });
+
+  it.each([1, 2])('evicts an abandoned queued job synchronously before a fresh viewer requests it (%i workers)', async (limit) => {
+    const workers: Worker[] = [], pool = new ThumbnailPool(() => {
+      const w = worker();
+      workers.push(w);
+      return w;
+    }, limit);
+    const cache = new UrlCache(16);
+    const active = Array.from({ length: limit }, (_, i) =>
+      cache.get(`a-${i}`, (wanted, drop) => pool.render(request(i), wanted, drop)),
+    );
+    const staleCtrl = new AbortController();
+    const stale = cache.get('target', (wanted, drop) => pool.render(request(9), wanted, drop), staleCtrl.signal);
+    const staleRejected = expect(stale).rejects.toMatchObject({ name: 'AbortError' });
+    staleCtrl.abort();
+    finish(workers[0]!, 'done-0');
+    URL.revokeObjectURL(await active[0]!);
+    // Immediately after A finishes, a fresh viewer asks for the same key while stale's rejection settles.
+    const freshCtrl = new AbortController();
+    const fresh = cache.get('target', (wanted, drop) => pool.render(request(9), wanted, drop), freshCtrl.signal);
+    expect(fresh).not.toBe(stale);
+    await staleRejected;
+    finish(workers[0]!, 'fresh-9');
+    const url = await fresh;
+    expect(url).toMatch(/^blob:/);
+    URL.revokeObjectURL(url);
+    for (let i = 1; i < limit; i++) {
+      finish(workers[i]!, `done-${i}`);
+      URL.revokeObjectURL(await active[i]!);
+    }
   });
 
   it.each(['blocked', 'encoding', 'timeout'])('falls back and drains the queue after %s failure', async (mode) => {

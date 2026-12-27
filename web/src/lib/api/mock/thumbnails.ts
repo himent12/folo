@@ -6,6 +6,7 @@ export interface Thumbnail { spec: MockDatasetSpec; index: number; thumb: number
 interface Job {
   request: Thumbnail;
   wanted: () => boolean;
+  onDrop?: () => void;
   resolve: (result: Blob) => void;
   reject: (reason: unknown) => void;
 }
@@ -26,10 +27,10 @@ export class ThumbnailPool {
     private readonly limit = typeof navigator !== 'undefined' && navigator.hardwareConcurrency > 2 ? 2 : 1,
   ) {}
 
-  render(request: Thumbnail, wanted: () => boolean): Promise<Blob> {
+  render(request: Thumbnail, wanted: () => boolean, onDrop?: () => void): Promise<Blob> {
     if (!this.create || this.#disabled) return paint(request);
     return new Promise((resolve, reject) => {
-      this.#queue.push({ request, wanted, resolve, reject });
+      this.#queue.push({ request, wanted, onDrop, resolve, reject });
       this.#pump();
     });
   }
@@ -39,6 +40,7 @@ export class ThumbnailPool {
     while (this.#busy < this.limit && this.#queue.length) {
       const job = this.#queue.shift()!;
       if (!job.wanted()) {
+        job.onDrop?.();
         job.reject(new DOMException('Tile left the grid', 'AbortError'));
         continue;
       }

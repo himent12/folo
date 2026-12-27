@@ -444,9 +444,9 @@ export class MockServer {
   }
 
   imageUrl(datasetId: string, imageId: string, thumb?: number, signal?: AbortSignal): Promise<string> {
-    return this.#images.get(`${datasetId}/${imageId}/${thumb ?? 0}`, async (wanted) => {
+    return this.#images.get(`${datasetId}/${imageId}/${thumb ?? 0}`, async (wanted, drop) => {
       const spec = this.spec(datasetId), index = imageIndex(imageId);
-      if (thumb) return this.#thumbnails.render({ spec, index, thumb }, wanted);
+      if (thumb) return this.#thumbnails.render({ spec, index, thumb }, wanted, drop);
       return renderImage(spec, image(spec, index), index);
     }, signal);
   }
