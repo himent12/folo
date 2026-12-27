@@ -1,53 +1,22 @@
 //! ByteTrack multi-object tracker handle registry and frame update logic.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::Mutex;
 
 use folo_vision::{ByteTracker, Detection, TrackConfig, Xyxy};
 use serde::Serialize;
 
-use crate::detector::next_handle_token;
-use crate::error::{FfiError, FfiResult, to_json};
-use crate::types::{FoloDetection, FoloTrackList, FoloTracker, alloc_track_list};
+use crate::error::{FfiError, FfiResult, lock_unpoisoned, to_json};
+use crate::types::{FoloDetection, FoloTrackList, FoloTracker, HandleTable, alloc_track_list};
 
 pub(crate) struct TrackerHandle {
     inner: Mutex<ByteTracker>,
 }
 
-fn trackers() -> &'static RwLock<HashMap<usize, Arc<TrackerHandle>>> {
-    static TABLE: OnceLock<RwLock<HashMap<usize, Arc<TrackerHandle>>>> = OnceLock::new();
-    TABLE.get_or_init(|| RwLock::new(HashMap::new()))
-}
+pub(crate) static TRACKERS: HandleTable<TrackerHandle, FoloTracker> = HandleTable::new("tracker");
 
 pub(crate) fn create_tracker(cfg: TrackConfig) -> FfiResult<*mut FoloTracker> {
     let tracker = ByteTracker::new(cfg).map_err(FfiError::from_vision)?;
-    let token = next_handle_token()?;
-    trackers()
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(token, Arc::new(TrackerHandle { inner: Mutex::new(tracker) }));
-    Ok(std::ptr::without_provenance_mut(token))
-}
-
-pub(crate) fn lookup_tracker(ptr: *const FoloTracker) -> FfiResult<Arc<TrackerHandle>> {
-    if ptr.is_null() {
-        return Err(FfiError::invalid_handle("tracker"));
-    }
-    let token = ptr.addr();
-    trackers()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&token)
-        .cloned()
-        .ok_or_else(|| FfiError::invalid_handle("tracker"))
-}
-
-pub(crate) fn remove_tracker(ptr: *mut FoloTracker) {
-    if ptr.is_null() {
-        return;
-    }
-    let token = ptr.addr();
-    let _ = trackers().write().unwrap_or_else(|e| e.into_inner()).remove(&token);
+    TRACKERS.insert(TrackerHandle { inner: Mutex::new(tracker) })
 }
 
 #[derive(Serialize)]
@@ -80,16 +49,13 @@ pub(crate) fn update_tracker_handle(
         .map(|d| Detection { bbox: Xyxy::new(d.x1, d.y1, d.x2, d.y2), score: d.score, class: d.class_id })
         .collect();
 
-    let mut trk = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut trk = lock_unpoisoned(&handle.inner);
     let active = trk.update(&dets);
     let frame_id = trk.frame_id();
-    let active_count = trk.active_count();
-    let lost_count = trk.lost_count();
-
     let json_obj = TrackListJson {
         frame_id,
-        active_count,
-        lost_count,
+        active_count: trk.active_count(),
+        lost_count: trk.lost_count(),
         tracks: active
             .iter()
             .map(|t| TrackEntryJson {
@@ -105,12 +71,11 @@ pub(crate) fn update_tracker_handle(
             })
             .collect(),
     };
-    let json_str = to_json(&json_obj)?;
-    alloc_track_list(&active, frame_id, json_str)
+    alloc_track_list(&active, frame_id, to_json(&json_obj)?)
 }
 
 pub(crate) fn reset_tracker(ptr: *mut FoloTracker) -> FfiResult<()> {
-    let handle = lookup_tracker(ptr)?;
-    handle.inner.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    let handle = TRACKERS.lookup(ptr)?;
+    lock_unpoisoned(&handle.inner).reset();
     Ok(())
 }
