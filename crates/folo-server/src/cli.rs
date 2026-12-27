@@ -214,6 +214,19 @@ fn targets_v2_model(cmd: &CliCommand) -> bool {
         || cmd.argv.iter().any(|a| a.starts_with("--model=folo2-"))
 }
 
+fn push_set(cmd: &mut CliCommand, k: &str, v: impl std::fmt::Display) {
+    cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
+}
+
+fn push_flag(cmd: &mut CliCommand, flag: &str, v: impl Into<String>) {
+    cmd.argv.extend([flag.to_string(), v.into()]);
+}
+
+fn refresh_cli(mut cmd: CliCommand) -> CliCommand {
+    cmd.cli = shell_join(&cmd.argv);
+    cmd
+}
+
 /// `cmd` with `--set auto_rule=N` when `config` asks for `auto` and the run trained under an older rule.
 pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u32>) -> CliCommand {
     let current = folo_vision::TrainConfig::default().auto_rule;
@@ -222,16 +235,20 @@ pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u3
         && r != current
         && !(r == 5 && current == 6 && !targets_v2_model(&cmd))
     {
-        cmd.argv.extend(["--set".to_string(), format!("auto_rule={r}")]);
-        cmd.cli = shell_join(&cmd.argv);
+        push_set(&mut cmd, "auto_rule", r);
+        return refresh_cli(cmd);
     }
     cmd
 }
 
 /// The warmup floor (`TrainConfig.warmup_floor`, docs/MODEL.md §8.4) a run trained with.
 pub fn recorded_warmup_floor(run_dir: &std::path::Path) -> Option<u64> {
-    let train = recorded_train(run_dir)?;
-    Some(train.get("warmup_floor").and_then(serde_json::Value::as_u64).unwrap_or(folo_nn::WARMUP_FLOOR))
+    Some(
+        recorded_train(run_dir)?
+            .get("warmup_floor")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(folo_nn::WARMUP_FLOOR),
+    )
 }
 
 /// `cmd` with `--set warmup_floor=N` when the run trained with another floor than a new run takes.
@@ -239,16 +256,15 @@ pub fn with_warmup_floor(mut cmd: CliCommand, floor: Option<u64>) -> CliCommand 
     if let Some(f) = floor
         && f != folo_vision::TrainConfig::default().warmup_floor
     {
-        cmd.argv.extend(["--set".to_string(), format!("warmup_floor={f}")]);
-        cmd.cli = shell_join(&cmd.argv);
+        push_set(&mut cmd, "warmup_floor", f);
+        return refresh_cli(cmd);
     }
     cmd
 }
 
 /// The EMA window fraction (`TrainConfig.ema_run_fraction`, docs/MODEL.md §8.5) a run trained with.
 pub fn recorded_ema_run_fraction(run_dir: &std::path::Path) -> Option<f64> {
-    let train = recorded_train(run_dir)?;
-    Some(train.get("ema_run_fraction").and_then(serde_json::Value::as_f64).unwrap_or(0.0))
+    Some(recorded_train(run_dir)?.get("ema_run_fraction").and_then(serde_json::Value::as_f64).unwrap_or(0.0))
 }
 
 /// `cmd` with `--set ema_run_fraction=F` when the command starts from weights (`--weights`) and differs from default.
@@ -257,8 +273,8 @@ pub fn with_ema_run_fraction(mut cmd: CliCommand, fraction: Option<f64>) -> CliC
         && starts_from_weights(&cmd)
         && f != folo_vision::TrainConfig::default().ema_run_fraction
     {
-        cmd.argv.extend(["--set".to_string(), format!("ema_run_fraction={f}")]);
-        cmd.cli = shell_join(&cmd.argv);
+        push_set(&mut cmd, "ema_run_fraction", f);
+        return refresh_cli(cmd);
     }
     cmd
 }
@@ -269,8 +285,7 @@ fn starts_from_weights(cmd: &CliCommand) -> bool {
 
 /// Whether a run started from pretrained weights (`TrainConfig.transfer`, docs/MODEL.md §8.2).
 pub fn recorded_transfer(run_dir: &std::path::Path) -> Option<bool> {
-    let train = recorded_train(run_dir)?;
-    Some(train.get("transfer").and_then(serde_json::Value::as_bool).unwrap_or(false))
+    Some(recorded_train(run_dir)?.get("transfer").and_then(serde_json::Value::as_bool).unwrap_or(false))
 }
 
 /// The MuSGD step weights a run's config records (`musgd.muon`, `musgd.sgd`).
@@ -302,14 +317,13 @@ pub fn with_transfer(
         {
             cmd.argv[pos + 1] = "auto_rule=4".to_string();
         } else {
-            cmd.argv.extend(["--set".to_string(), "auto_rule=4".to_string()]);
+            push_set(&mut cmd, "auto_rule", 4);
         }
         if let Some(w) = weights.filter(|w| *w != folo_nn::optim::MuSgdWeights::default()) {
-            for (k, v) in [("muon", w.muon), ("sgd", w.sgd)] {
-                cmd.argv.extend(["--set".to_string(), format!("musgd.{k}={v}")]);
-            }
+            push_set(&mut cmd, "musgd.muon", w.muon);
+            push_set(&mut cmd, "musgd.sgd", w.sgd);
         }
-        cmd.cli = shell_join(&cmd.argv);
+        return refresh_cli(cmd);
     }
     cmd
 }
@@ -324,7 +338,7 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
     let Some(d) = distill else { return cmd };
     let start = folo_vision::DistillConfig::default();
     if d.has_teacher() {
-        cmd.argv.extend(["--teacher".to_string(), d.teacher.clone()]);
+        push_flag(&mut cmd, "--teacher", &d.teacher);
         for (k, v, s) in [
             ("cls_gain", d.cls_gain, start.cls_gain),
             ("dfl_gain", d.dfl_gain, start.dfl_gain),
@@ -334,25 +348,24 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
             ("cwd_temperature", d.cwd_temperature, start.cwd_temperature),
         ] {
             if v != s {
-                cmd.argv.extend(["--set".to_string(), format!("distill.{k}={v}")]);
+                push_set(&mut cmd, &format!("distill.{k}"), v);
             }
         }
         if let Some(ws) = &d.teacher_weights {
             let formatted = ws.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
-            cmd.argv.extend(["--set".to_string(), format!("distill.teacher_weights=[{formatted}]")]);
+            push_set(&mut cmd, "distill.teacher_weights", format!("[{formatted}]"));
         }
     }
     if let Some(vfm_dir) = &d.vfm_dir {
-        cmd.argv.extend(["--vfm-dir".to_string(), vfm_dir.clone()]);
+        push_flag(&mut cmd, "--vfm-dir", vfm_dir);
         if d.vfm_gain != folo_vision::loss::DEFAULT_VFM_GAIN {
-            cmd.argv.extend(["--set".to_string(), format!("distill.vfm_gain={}", d.vfm_gain)]);
+            push_set(&mut cmd, "distill.vfm_gain", d.vfm_gain);
         }
         if d.vfm_p4_gain != start.vfm_p4_gain {
-            cmd.argv.extend(["--set".to_string(), format!("distill.vfm_p4_gain={}", d.vfm_p4_gain)]);
+            push_set(&mut cmd, "distill.vfm_p4_gain", d.vfm_p4_gain);
         }
     }
-    cmd.cli = shell_join(&cmd.argv);
-    cmd
+    refresh_cli(cmd)
 }
 
 /// Architecture recorded in a run's `config.json` / checkpoint (`arch`), `None` when unrecorded.

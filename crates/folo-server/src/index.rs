@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::store::{ImageData, ImageQuery, IssueQuery};
+#[cfg(test)]
+use crate::util::STORE_RETRY;
 use crate::util::fnv1a;
 
 pub mod links;
@@ -170,21 +172,8 @@ pub struct Index {
     pub issues: Vec<DatasetIssue>,
 }
 
-fn data_format(f: DatasetFormat) -> folo_data::Format {
-    match f {
-        DatasetFormat::Auto => folo_data::Format::Auto,
-        DatasetFormat::Yolo => folo_data::Format::Yolo,
-        DatasetFormat::Coco => folo_data::Format::Coco,
-    }
-}
-
-fn api_split(s: folo_data::Split) -> Split {
-    match s {
-        folo_data::Split::Train => Split::Train,
-        folo_data::Split::Val => Split::Val,
-        folo_data::Split::Test => Split::Test,
-    }
-}
+use crate::runs::data_format;
+use crate::world::from_data_split as api_split;
 
 /// The API stats object of `folo-data` statistics.
 pub fn api_stats(s: folo_data::DatasetStats) -> DatasetStats {
@@ -815,27 +804,8 @@ pub fn read_image_with(
 
 /// Atomically writes `bytes` to `path` via a sibling temporary file and brief rename retry.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    (|| {
-        std::fs::write(&tmp, bytes)?;
-        folo_nn::io::rename_over_with(&tmp, path, STORE_RETRY).map(drop)
-    })()
-    .inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::util::write_atomic_file(path, bytes, false)
 }
-
-const STORE_RETRY: folo_nn::io::RenameRetry = folo_nn::io::RenameRetry::BRIEF;
 
 #[cfg(test)]
 mod tests;

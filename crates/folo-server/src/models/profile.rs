@@ -99,6 +99,39 @@ pub fn profile_predictor_for_api(
     )
 }
 
+/// Builds [`PresetOverrides`] for a profile request.
+pub(crate) fn profile_overrides(req: &InferenceProfileRequest) -> PresetOverrides {
+    PresetOverrides {
+        imgsz: req.imgsz,
+        rect: req.rect,
+        conf: req.conf,
+        max_det: req.max_det.map(|m| m as usize),
+        multi_view: MultiViewMode::SinglePass,
+        ..PresetOverrides::default()
+    }
+}
+
+/// Allocates the three `[Fast, Balanced, Accurate]` timing sample buckets.
+pub(crate) fn empty_profile_samples(repeats: usize) -> [PresetTimingSamples; 3] {
+    [
+        PresetTimingSamples::with_capacity(InferencePreset::Fast, repeats),
+        PresetTimingSamples::with_capacity(InferencePreset::Balanced, repeats),
+        PresetTimingSamples::with_capacity(InferencePreset::Accurate, repeats),
+    ]
+}
+
+/// Copies measured timing samples from canonical preset `src` into equivalent preset `dst`.
+pub(crate) fn copy_canonical_samples(samples: &mut [PresetTimingSamples; 3], dst: usize, src: usize) {
+    samples[dst] = PresetTimingSamples {
+        preset: samples[dst].preset,
+        total_ms: samples[src].total_ms.clone(),
+        preprocess_ms: samples[src].preprocess_ms.clone(),
+        inference_ms: samples[src].inference_ms.clone(),
+        postprocess_ms: samples[src].postprocess_ms.clone(),
+        detections: samples[src].detections.clone(),
+    };
+}
+
 pub(crate) fn profile_predictor_for_api_with_deadline(
     predictor: &mut Predictor,
     model_id: &str,
@@ -113,14 +146,7 @@ pub(crate) fn profile_predictor_for_api_with_deadline(
         budget_ms: req.budget_ms,
         override_preset: req.override_preset,
         task: req.task.unwrap_or(InferenceTask::Predict),
-        overrides: PresetOverrides {
-            imgsz: req.imgsz,
-            rect: req.rect,
-            conf: req.conf,
-            max_det: req.max_det.map(|m| m as usize),
-            multi_view: MultiViewMode::SinglePass,
-            ..PresetOverrides::default()
-        },
+        overrides: profile_overrides(req),
         warmup: req.warmup.map(|w| w as usize),
         repeats: req.repeats.map(|r| r as usize),
         model_id: Some(model_id.to_string()),
@@ -170,11 +196,7 @@ pub(crate) fn profile_predictor_for_api_with_deadline(
             }
         }
 
-        let mut samples = [
-            PresetTimingSamples::with_capacity(InferencePreset::Fast, repeats),
-            PresetTimingSamples::with_capacity(InferencePreset::Balanced, repeats),
-            PresetTimingSamples::with_capacity(InferencePreset::Accurate, repeats),
-        ];
+        let mut samples = empty_profile_samples(repeats);
         let n_distinct = distinct.len();
         for round in 0..repeats {
             for offset in 0..n_distinct {
@@ -194,17 +216,9 @@ pub(crate) fn profile_predictor_for_api_with_deadline(
                 );
             }
         }
-        for idx in 0..3 {
-            let src = canonical[idx];
+        for (idx, &src) in canonical.iter().enumerate() {
             if src != idx {
-                samples[idx] = PresetTimingSamples {
-                    preset: samples[idx].preset,
-                    total_ms: samples[src].total_ms.clone(),
-                    preprocess_ms: samples[src].preprocess_ms.clone(),
-                    inference_ms: samples[src].inference_ms.clone(),
-                    postprocess_ms: samples[src].postprocess_ms.clone(),
-                    detections: samples[src].detections.clone(),
-                };
+                copy_canonical_samples(&mut samples, idx, src);
             }
         }
         samples

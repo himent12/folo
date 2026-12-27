@@ -30,17 +30,17 @@ use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
 use crate::index::requested_path;
-use crate::store::{ImageData, SseFrame, Weights};
-use crate::util::{fnv1a, mix64, rfc3339, unique_id, unix_now};
+use crate::store::{ImageData, SseFrame, Weights, weak_status_resync};
+use crate::util::{fnv1a, lock_m, mix64, read_rw, rfc3339, unique_id, unix_now, write_rw};
 use crate::world::datasets::open_world_checked;
 use crate::world::envs::{canonical_env, catalog};
 use crate::world::sessions::BoundedSessionPool;
 use crate::world::{
-    RegisterWorldModel, WorldEpisodeQuery, WorldRunSseResync, WorldRunSseSubscription, WorldStore,
-    action_space_to_api, action_space_to_data, action_to_api, default_world_run_name, encode_png,
-    err_dataset_not_found, err_episode_not_found, err_invalid_config, err_invalid_dataset,
-    err_model_not_found, err_run_active, err_run_not_active, err_run_not_found, err_unknown_format,
-    validate_synthetic_world_req, validate_world_train_config,
+    RegisterWorldModel, WorldEpisodeQuery, WorldRunSseSubscription, WorldStore, action_space_to_api,
+    action_space_to_data, action_to_api, default_world_run_name, encode_png, err_dataset_not_found,
+    err_episode_not_found, err_invalid_config, err_invalid_dataset, err_model_not_found, err_run_active,
+    err_run_not_active, err_run_not_found, err_unknown_format, validate_synthetic_world_req,
+    validate_world_train_config,
 };
 
 use runs::{
@@ -358,9 +358,7 @@ impl MockWorlds {
     }
 
     fn find_dataset(&self, id: &str) -> Result<MockDataset> {
-        self.datasets
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        read_rw(&self.datasets)
             .iter()
             .find(|d| d.meta.id == id)
             .cloned()
@@ -368,23 +366,27 @@ impl MockWorlds {
     }
 
     fn find_run(&self, id: &str) -> Result<Arc<MockRun>> {
-        self.runs
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .find(|r| r.id == id)
-            .cloned()
-            .ok_or_else(|| err_run_not_found(id))
+        read_rw(&self.runs).iter().find(|r| r.id == id).cloned().ok_or_else(|| err_run_not_found(id))
     }
 
     fn find_model(&self, id: &str) -> Result<MockModelEntry> {
-        self.models
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        read_rw(&self.models)
             .iter()
             .find(|m| m.model.id == id)
             .cloned()
             .ok_or_else(|| err_model_not_found(id))
+    }
+
+    fn insert_dataset(&self, seed_str: &str, make: impl FnOnce(String) -> MockDataset) -> WorldDataset {
+        let mut list = write_rw(&self.datasets);
+        let id = unique_id("wds", fnv1a(seed_str.as_bytes()) ^ unix_now().to_bits(), |c| {
+            list.iter().any(|d| d.meta.id == c)
+        });
+        let ds = make(id);
+        let mut out = ds.meta.clone();
+        out.stats = Some(ds.stats.clone());
+        list.push(ds);
+        out
     }
 }
 
@@ -394,7 +396,7 @@ impl WorldStore for MockWorlds {
     }
 
     fn list_datasets(&self) -> Result<Vec<WorldDataset>> {
-        Ok(self.datasets.read().unwrap_or_else(|p| p.into_inner()).iter().map(|d| d.meta.clone()).collect())
+        Ok(read_rw(&self.datasets).iter().map(|d| d.meta.clone()).collect())
     }
 
     fn register_dataset(&self, req: RegisterWorldDataset) -> Result<WorldDataset> {
@@ -412,51 +414,39 @@ impl WorldStore for MockWorlds {
             );
         let [tr, va, _] = loaded.split_sizes();
         let total = (tr + va).max(1) as u32;
-        let val_frac = va as f32 / total as f32;
         let res = loaded.manifest.resolution[0].max(loaded.manifest.resolution[1]).max(32);
-        let mut list = self.datasets.write().unwrap_or_else(|p| p.into_inner());
-        let id = unique_id("wds", fnv1a(path_str.as_bytes()) ^ unix_now().to_bits(), |c| {
-            list.iter().any(|d| d.meta.id == c)
-        });
-        let mut ds = MockDataset::from_spec(MockDatasetSpec {
-            id,
-            name,
-            env_name: canonical_env(env_name).unwrap_or("arena"),
-            episodes: total,
-            steps: 16,
-            resolution: res,
-            val_fraction: val_frac,
-            seed: loaded.manifest.seed.unwrap_or(0),
-            created: rfc3339(unix_now()),
-        });
-        ds.meta.path = folo_api::json::path(&loaded.root);
-        let mut out = ds.meta.clone();
-        out.stats = Some(ds.stats.clone());
-        list.push(ds);
-        Ok(out)
+        Ok(self.insert_dataset(&path_str, |id| {
+            let mut ds = MockDataset::from_spec(MockDatasetSpec {
+                id,
+                name,
+                env_name: canonical_env(env_name).unwrap_or("arena"),
+                episodes: total,
+                steps: 16,
+                resolution: res,
+                val_fraction: va as f32 / total as f32,
+                seed: loaded.manifest.seed.unwrap_or(0),
+                created: rfc3339(unix_now()),
+            });
+            ds.meta.path = folo_api::json::path(&loaded.root);
+            ds
+        }))
     }
 
     fn create_synthetic_dataset(&self, req: SyntheticWorldDataset) -> Result<WorldDataset> {
         let env_id = validate_synthetic_world_req(&req)?;
-        let mut list = self.datasets.write().unwrap_or_else(|p| p.into_inner());
-        let id = unique_id("wds", fnv1a(req.name.as_bytes()) ^ unix_now().to_bits(), |c| {
-            list.iter().any(|d| d.meta.id == c)
-        });
-        let ds = MockDataset::from_spec(MockDatasetSpec {
-            id,
-            name: req.name.trim().to_string(),
-            env_name: env_id,
-            episodes: req.episodes,
-            steps: req.steps,
-            resolution: req.resolution,
-            val_fraction: req.val_fraction,
-            seed: req.seed,
-            created: rfc3339(unix_now()),
-        });
-        let mut out = ds.meta.clone();
-        out.stats = Some(ds.stats.clone());
-        list.push(ds);
-        Ok(out)
+        Ok(self.insert_dataset(&req.name, |id| {
+            MockDataset::from_spec(MockDatasetSpec {
+                id,
+                name: req.name.trim().to_string(),
+                env_name: env_id,
+                episodes: req.episodes,
+                steps: req.steps,
+                resolution: req.resolution,
+                val_fraction: req.val_fraction,
+                seed: req.seed,
+                created: rfc3339(unix_now()),
+            })
+        }))
     }
 
     fn get_dataset(&self, id: &str) -> Result<WorldDataset> {
@@ -467,13 +457,10 @@ impl WorldStore for MockWorlds {
     }
 
     fn delete_dataset(&self, id: &str) -> Result<()> {
-        let mut list = self.datasets.write().unwrap_or_else(|p| p.into_inner());
+        let mut list = write_rw(&self.datasets);
         let before = list.len();
         list.retain(|d| d.meta.id != id);
-        if list.len() == before {
-            return Err(err_dataset_not_found(id));
-        }
-        Ok(())
+        if list.len() == before { Err(err_dataset_not_found(id)) } else { Ok(()) }
     }
 
     fn list_episodes(&self, id: &str, q: &WorldEpisodeQuery) -> Result<WorldEpisodePage> {
@@ -534,28 +521,16 @@ impl WorldStore for MockWorlds {
     }
 
     fn list_runs(&self) -> Result<Vec<WorldRun>> {
-        let mut out: Vec<WorldRun> = self
-            .runs
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .map(|r| r.state.lock().unwrap_or_else(|p| p.into_inner()).run.clone())
-            .collect();
+        let mut out: Vec<WorldRun> =
+            read_rw(&self.runs).iter().map(|r| lock_m(&r.state).run.clone()).collect();
         out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
         Ok(out)
     }
 
     fn create_run(&self, mut config: WorldTrainConfig) -> Result<WorldRun> {
         validate_world_train_config(&config)?;
-        if let Some(n) = config.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok())
-            && n != 0
-        {
-            return Err(Error::new(
-                StatusCode::NOT_FOUND,
-                "device_not_found",
-                format!("gpu:{n} does not exist (this mock server has only gpu:0)"),
-            )
-            .hint("use auto, cpu or gpu:0"));
+        if let Some(n) = config.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok()) {
+            super::check_mock_gpu_ord(n)?;
         }
         if config.amp && config.device == "cpu" {
             return Err(crate::engine::engine_error(folo_vision::train::amp_not_supported(
@@ -593,7 +568,7 @@ impl WorldStore for MockWorlds {
             config.name = default_world_run_name(&ds.meta.name, config.arch);
         }
         let device = if config.device == "cpu" { "CPU" } else { "NVIDIA GeForce RTX 4080 SUPER (vulkan)" };
-        let mut runs = self.runs.write().unwrap_or_else(|p| p.into_inner());
+        let mut runs = write_rw(&self.runs);
         let id = unique_id("wrun", fnv1a(config.name.as_bytes()) ^ unix_now().to_bits(), |c| {
             runs.iter().any(|r| r.id == c)
         });
@@ -648,12 +623,12 @@ impl WorldStore for MockWorlds {
     }
 
     fn get_run(&self, id: &str) -> Result<WorldRun> {
-        Ok(self.find_run(id)?.state.lock().unwrap_or_else(|p| p.into_inner()).run.clone())
+        Ok(lock_m(&self.find_run(id)?.state).run.clone())
     }
 
     fn stop_run(&self, id: &str) -> Result<WorldRun> {
         let r = self.find_run(id)?;
-        let mut st = r.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = lock_m(&r.state);
         if !st.run.status.is_active() {
             let s = serde_json::to_value(st.run.status)
                 .ok()
@@ -670,25 +645,25 @@ impl WorldStore for MockWorlds {
     fn delete_run(&self, id: &str) -> Result<()> {
         let r = self.find_run(id)?;
         {
-            let mut st = r.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = lock_m(&r.state);
             if st.run.status.is_active() {
                 return Err(err_run_active(id));
             }
             st.deleted = true;
         }
-        self.runs.write().unwrap_or_else(|p| p.into_inner()).retain(|x| x.id != id);
+        write_rw(&self.runs).retain(|x| x.id != id);
         Ok(())
     }
 
     fn run_metrics(&self, id: &str) -> Result<WorldRunMetrics> {
         let r = self.find_run(id)?;
-        let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = lock_m(&r.state);
         Ok(WorldRunMetrics { steps: st.steps.clone(), epochs: st.epochs.clone() })
     }
 
     fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<WorldRunSamples> {
         let r = self.find_run(id)?;
-        let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = lock_m(&r.state);
         let not_avail = |msg: String| Error::new(StatusCode::NOT_FOUND, "epoch_not_available", msg);
         let ep = match epoch {
             Some(e) => e,
@@ -706,7 +681,7 @@ impl WorldStore for MockWorlds {
 
     fn run_sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData> {
         let r = self.find_run(id)?;
-        let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = lock_m(&r.state);
         let bytes = st.sample_pngs.get(sample_id).cloned().ok_or_else(|| {
             Error::new(
                 StatusCode::NOT_FOUND,
@@ -720,14 +695,11 @@ impl WorldStore for MockWorlds {
     fn subscribe_run_sse(&self, id: &str) -> Result<WorldRunSseSubscription> {
         let r = self.find_run(id)?;
         let (initial, stream) = {
-            let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
-            let rx = r.sse_tx.subscribe();
-            (SseFrame::world(&WorldEvent::Status(MockRun::status_event(&st.run))), rx)
+            let st = lock_m(&r.state);
+            (SseFrame::world(&WorldEvent::Status(MockRun::status_event(&st.run))), r.sse_tx.subscribe())
         };
-        let weak = Arc::downgrade(&r);
-        let resync: WorldRunSseResync = Arc::new(move || {
-            let run = weak.upgrade()?;
-            let st = run.state.lock().unwrap_or_else(|p| p.into_inner());
+        let resync = weak_status_resync(&r, |run| {
+            let st = lock_m(&run.state);
             (!st.deleted).then(|| (MockRun::status_event(&st.run), run.sse_tx.subscribe()))
         });
         Ok(WorldRunSseSubscription { initial, stream, resync: Some(resync) })

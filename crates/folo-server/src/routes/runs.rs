@@ -304,8 +304,7 @@ async fn run_events(
 mod tests {
     use std::sync::Arc;
 
-    use crate::routes::test_util::{assert_closed, assert_shared_sse, verify_sse_lag_resync};
-    use crate::store::RunSseResync;
+    use crate::routes::test_util::{assert_closed, assert_shared_sse, verify_status_sse_lag_resync};
     use folo_api::{Loss, RunStatus, StatusEvent, Step};
 
     use super::*;
@@ -325,40 +324,21 @@ mod tests {
 
     #[tokio::test]
     async fn run_sse_lag_resyncs_to_live_tail_without_stale_status_transitions() {
-        let status = |s| SseFrame::run(&RunEvent::Status(StatusEvent::new(s, None)));
-        let log = |m: &str| {
-            SseFrame::run(&RunEvent::Log(LogLine {
-                t: "2026-01-01T00:00:00Z".into(),
-                level: LogLevel::Info,
-                message: m.into(),
-            }))
-        };
-        let frames = verify_sse_lag_resync(
-            4,
-            status(RunStatus::Running),
-            vec![
-                step_frame(1, 1.0),
-                step_frame(2, 0.9),
-                status(RunStatus::Stopping),
-                log("final"),
-                status(RunStatus::Stopped),
-            ],
-            log("post-resync"),
-            |initial, rx, sub| {
-                let resync: RunSseResync =
-                    Arc::new(move || Some((StatusEvent::new(RunStatus::Stopped, None), sub.as_ref()?()?)));
-                run_sse_frames(RunSseSubscription {
-                    initial,
-                    stream: RunSseStream::Frames(rx),
-                    resync: Some(resync),
-                })
+        verify_status_sse_lag_resync(
+            |s| SseFrame::run(&RunEvent::Status(StatusEvent::new(s, None))),
+            |m| {
+                SseFrame::run(&RunEvent::Log(LogLine {
+                    t: "2026-01-01T00:00:00Z".into(),
+                    level: LogLevel::Info,
+                    message: m.into(),
+                }))
+            },
+            [step_frame(1, 1.0), step_frame(2, 0.9)],
+            |initial, rx, resync| {
+                run_sse_frames(RunSseSubscription { initial, stream: RunSseStream::Frames(rx), resync })
             },
         )
         .await;
-        assert_eq!(frames.iter().map(|f| f.event).collect::<Vec<_>>(), ["status", "log", "status", "log"]);
-        assert!(frames[1].data.contains("5 events dropped"), "{}", frames[1].data);
-        assert_eq!(serde_json::from_str::<StatusEvent>(&frames[2].data).unwrap().status, RunStatus::Stopped);
-        assert!(frames[3].data.contains("post-resync"));
     }
 
     #[tokio::test]

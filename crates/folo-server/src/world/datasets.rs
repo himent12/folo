@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use axum::http::StatusCode;
 use folo_api::{
@@ -21,7 +21,7 @@ use walkdir::WalkDir;
 use crate::error::{Error, Result};
 use crate::index::{data_error, requested_path, write_atomic};
 use crate::store::ImageData;
-use crate::util::{claim_dir, fnv1a, rfc3339, slug, unique_id, unix_now};
+use crate::util::{claim_dir, fnv1a, lock_m, read_rw, rfc3339, slug, unique_id, unix_now, write_rw};
 
 use super::{
     WorldEpisodeQuery, action_space_to_api, encode_png, err_dataset_not_found, err_episode_not_found,
@@ -30,10 +30,6 @@ use super::{
 
 const REGISTRY_FILE: &str = "datasets.json";
 const MAX_CONCURRENT_SYNTH: usize = 2;
-
-fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
 
 struct SynthGate {
     active: Mutex<usize>,
@@ -146,7 +142,7 @@ impl WorldDatasets {
 
     /// Lists all registered world datasets, oldest first, without `stats`.
     pub fn list(&self) -> Result<Vec<WorldDataset>> {
-        Ok(self.records.read().unwrap_or_else(|p| p.into_inner()).iter().map(|r| r.to_api(None)).collect())
+        Ok(read_rw(&self.records).iter().map(|r| r.to_api(None)).collect())
     }
 
     /// Registers an existing world dataset directory (or `world.yaml` file) on disk.
@@ -209,7 +205,7 @@ impl WorldDatasets {
             WorldStorage::Frames => WorldDatasetFormat::Frames,
         };
         let [tr, va, te] = loaded.split_sizes();
-        let mut recs = self.records.write().unwrap_or_else(|p| p.into_inner());
+        let mut recs = write_rw(&self.records);
         let id = unique_id("wds", fnv1a(canon.as_bytes()) ^ unix_now().to_bits(), |cand| {
             recs.iter().any(|r| r.id == cand)
         });
@@ -246,7 +242,7 @@ impl WorldDatasets {
 
     /// Unregisters a world dataset (does not delete external user folders).
     pub fn delete(&self, id: &str) -> Result<()> {
-        let mut recs = self.records.write().unwrap_or_else(|p| p.into_inner());
+        let mut recs = write_rw(&self.records);
         let pos = recs.iter().position(|r| r.id == id).ok_or_else(|| err_dataset_not_found(id))?;
         let removed = recs.remove(pos);
         if let Err(e) = self.persist(&recs) {
@@ -321,8 +317,7 @@ impl WorldDatasets {
         &self,
         target: &folo_world::WorldActionConfig,
     ) -> Result<Option<(WorldDataset, Arc<LoadedWorldDataset>)>> {
-        let ids: Vec<String> =
-            self.records.read().unwrap_or_else(|p| p.into_inner()).iter().map(|r| r.id.clone()).collect();
+        let ids: Vec<String> = read_rw(&self.records).iter().map(|r| r.id.clone()).collect();
         for id in ids {
             if let Ok((ds, loaded)) = self.open_dataset(&id)
                 && folo_world::WorldActionConfig::from_action_space(&loaded.manifest.action_space)
@@ -336,7 +331,7 @@ impl WorldDatasets {
 
     fn open_loaded(&self, id: &str) -> Result<(DatasetRecord, Arc<LoadedWorldDataset>)> {
         let rec = {
-            let recs = self.records.read().unwrap_or_else(|p| p.into_inner());
+            let recs = read_rw(&self.records);
             let rec = recs.iter().find(|r| r.id == id).cloned().ok_or_else(|| err_dataset_not_found(id))?;
             if let Some(cached) = lock_m(&self.cache).get(id).cloned() {
                 return Ok((rec, cached));
@@ -344,7 +339,7 @@ impl WorldDatasets {
             rec
         };
         let loaded = Arc::new(open_world_checked(Path::new(&rec.path), WorldDatasetFormat::Auto)?);
-        let recs = self.records.read().unwrap_or_else(|p| p.into_inner());
+        let recs = read_rw(&self.records);
         if recs.iter().any(|r| r.id == id) {
             lock_m(&self.cache).insert(id.to_string(), loaded.clone());
         }

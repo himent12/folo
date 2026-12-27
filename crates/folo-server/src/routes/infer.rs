@@ -321,6 +321,25 @@ mod tests {
     use crate::store::{NmsKind, PredictPostproc, check_predict_postproc};
 
     #[test]
+    fn json_inference_keeps_field_error_precedence() {
+        // Validate each typed field as it arrives, before reporting missing IDs.
+        let bad = r#"{"conf":"bad"}"#;
+        for err in [
+            serde_json::from_str::<PredictJsonBody>(bad).err().unwrap(),
+            serde_json::from_str::<ValBody>(bad).err().unwrap(),
+        ] {
+            assert!(err.to_string().contains("invalid type"), "{err}");
+        }
+
+        let body = serde_json::from_value(serde_json::json!({
+            "model_id": "m", "dataset_id": "d", "image_id": "0", "tile": false, "nms_kind": "bogus"
+        }))
+        .unwrap();
+        let err = parse_json_predict(body).unwrap_err();
+        assert!(err.body.message.contains("tile"), "{err}");
+    }
+
+    #[test]
     fn multipart_and_json_predict_reject_blank_conflicting_empty_and_partial_sources() {
         let json_body = |m: &str, d: &str, i: &str| PredictJsonBody {
             model_id: m.into(),

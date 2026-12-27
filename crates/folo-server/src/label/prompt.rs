@@ -316,16 +316,7 @@ mod tests {
     }
 
     fn check_strict(v: &Value) {
-        if v["type"] == "object" {
-            assert_eq!(v["additionalProperties"], false, "{v}");
-            let props: Vec<&String> = v["properties"].as_object().unwrap().keys().collect();
-            let req: Vec<&str> =
-                v["required"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
-            assert_eq!(props, req, "{v}");
-            v["properties"].as_object().unwrap().values().for_each(check_strict);
-        } else if v["type"] == "array" {
-            check_strict(&v["items"]);
-        }
+        crate::util::assert_openai_strict_schema(v);
     }
 
     #[test]

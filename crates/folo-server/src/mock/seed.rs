@@ -257,34 +257,19 @@ impl MockStore {
             (None, "cpu") => cpu(),
             _ => gpu(),
         };
-        let mut estimate = self.throughput.estimate(&tp::EstimateInput {
-            device,
-            arch: config.arch,
-            imgsz: config.imgsz,
-            amp: config.amp,
-            batch: config.batch,
-            epochs: config.epochs,
-            mosaic: config.augment.mosaic > 0.0,
-            close_mosaic_epochs: aug.close_mosaic_epochs(config.epochs),
-            train_images: splits.train,
-            val_images: if splits.val == 0 { splits.train } else { splits.val },
-        });
         let cmd = train_cli(&config, meta, options.arch.as_deref(), options.auto_batch);
-        estimate.cli = crate::cli::with_swarm_options(
-            cmd,
+        let cloud = offer.as_ref().zip(config.compute.as_ref()).map(|(o, c)| (o, c.max_hours));
+        Ok(tp::finalize_run_estimate(
+            &self.throughput,
+            device,
             &config,
-            options.arch.as_deref(),
-            options.max_preempt_retries,
-        )
-        .ok()
-        .map(|c| c.cli);
-        if let Some(c) = config.compute.as_ref().filter(|c| c.swarm_size > 1) {
-            return Ok(crate::cloud::swarm_estimate(estimate, c.swarm_size, config.device == "hybrid"));
-        }
-        Ok(match (offer, &config.compute) {
-            (Some(offer), Some(c)) => crate::cloud::cloud_estimate(estimate, &offer, c.max_hours),
-            _ => estimate,
-        })
+            &options,
+            aug.close_mosaic_epochs(config.epochs),
+            splits.train,
+            splits.val,
+            cmd,
+            cloud,
+        ))
     }
 
     pub(super) fn benchmark_impl(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> {

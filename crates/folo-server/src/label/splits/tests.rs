@@ -48,14 +48,44 @@ fn cand(
     }
 }
 
-fn input_of(eligible: Vec<SplitCandidate>, unlabeled: u64, unreviewed: u64) -> SplitInput {
-    SplitInput {
+fn c_clip(file: &str, clip: &str, ts_ms: Option<u64>, i: u64, split: Option<Split>) -> SplitCandidate {
+    cand(file, Some(clip), ts_ms, distinct_hash(i), None, split)
+}
+
+fn c_sig(file: &str, clip: &str, ts_ms: u64, i: u64, luma: u8, split: Split) -> SplitCandidate {
+    cand(file, Some(clip), Some(ts_ms), distinct_hash(i), Some([luma; LUMA_GRID_LEN]), Some(split))
+}
+
+fn temporal_req(val_fraction: f32) -> LabelDatasetRequest {
+    LabelDatasetRequest {
+        val_fraction,
+        split_strategy: LabelSplitStrategy::TemporalBlocks,
+        ..Default::default()
+    }
+}
+
+fn plan(eligible: Vec<SplitCandidate>, req: LabelDatasetRequest) -> SplitPlan {
+    plan_with_counts(eligible, 0, 0, req)
+}
+
+fn plan_with_counts(
+    eligible: Vec<SplitCandidate>,
+    unlabeled: u64,
+    unreviewed: u64,
+    req: LabelDatasetRequest,
+) -> SplitPlan {
+    let input = SplitInput {
         total_images: eligible.len() as u64 + unlabeled + unreviewed,
         excluded_unlabeled: unlabeled,
         excluded_unreviewed: unreviewed,
         eligible,
         unreviewed_reserved_test: Vec::new(),
-    }
+    };
+    plan_dataset_split(input, &req, false).unwrap()
+}
+
+fn files(items: &[dataset::Item]) -> Vec<&str> {
+    items.iter().map(|i| i.file.as_str()).collect()
 }
 
 fn distinct_hash(i: u64) -> u64 {
@@ -76,30 +106,20 @@ fn distinct_hash(i: u64) -> u64 {
     BASE[(i as usize) % BASE.len()]
 }
 
-fn uniform_sig(val: u8) -> [u8; LUMA_GRID_LEN] {
-    [val; LUMA_GRID_LEN]
-}
-
 fn stationary_court_image(player_x: u32, player_y: u32) -> folo_data::Image {
     let (w, h) = (800u32, 450u32);
     let mut data = vec![0u8; (w * h * 3) as usize];
     for y in 0..h {
         for x in 0..w {
-            // Smooth horizontal court gradient so 9x8 global dHash is completely dominated by background.
             let base = (40 + (x * 160 / w)) as u8;
             let idx = ((y * w + x) * 3) as usize;
-            data[idx] = base;
-            data[idx + 1] = base.saturating_add(12);
-            data[idx + 2] = base.saturating_sub(15);
+            data[idx..idx + 3].copy_from_slice(&[base, base.saturating_add(12), base.saturating_sub(15)]);
         }
     }
-    // Paint a small moving player (~40x70 px) contrasting against the court.
     for y in player_y..(player_y + 70).min(h) {
         for x in player_x..(player_x + 40).min(w) {
             let idx = ((y * w + x) * 3) as usize;
-            data[idx] = 245;
-            data[idx + 1] = 20;
-            data[idx + 2] = 20;
+            data[idx..idx + 3].copy_from_slice(&[245, 20, 20]);
         }
     }
     folo_data::Image { width: w, height: h, data }
@@ -107,79 +127,40 @@ fn stationary_court_image(player_x: u32, player_y: u32) -> folo_data::Image {
 
 #[test]
 fn luma_grid_64x36_matches_exact_formula_and_keeps_fixed_camera_motion_distinct() {
-    // Tiny image (< 64x36) fallback never panics and computes exact rounded BT.601 luma.
     let tiny = folo_data::Image { width: 8, height: 6, data: [100, 150, 200].repeat(48) };
     let expected = ((77u64 * 100 + 150 * 150 + 29 * 200 + 128) / 256) as u8;
-    let tiny_grid = luma_grid_64x36(&tiny);
-    assert!(tiny_grid.iter().all(|&v| v == expected));
+    assert!(luma_grid_64x36(&tiny).iter().all(|&v| v == expected));
 
-    // Boundary check: exactly 6 differing cells -> near duplicate; 7th differing cell -> distinct.
-    let a = uniform_sig(100);
+    let a = [100u8; LUMA_GRID_LEN];
     let mut b = a;
     b[..LUMA_MAX_DIFF_CELLS].fill(100 + LUMA_CELL_DIFF_THRESH);
     assert!(luma_grids_near_duplicate(&a, &b));
     b[LUMA_MAX_DIFF_CELLS] = 100 + LUMA_CELL_DIFF_THRESH;
     assert!(!luma_grids_near_duplicate(&a, &b));
 
-    // Real stationary 800x450 background + moving player: 9x8 global dHash collapses within default
-    // threshold 6, yet 64x36 local luminance detects the moving subject cleanly!
-    let f1 = stationary_court_image(120, 180);
-    let f2 = stationary_court_image(540, 200);
-    let h1 = folo_data::dhash_image(&f1);
-    let h2 = folo_data::dhash_image(&f2);
+    let (f1, f2) = (stationary_court_image(120, 180), stationary_court_image(540, 200));
+    let (h1, h2) = (folo_data::dhash_image(&f1), folo_data::dhash_image(&f2));
     assert!(
         folo_data::hamming_distance(h1, h2) <= 6,
         "global 9x8 dHash collapses fixed-camera motion (got dist {})",
         folo_data::hamming_distance(h1, h2)
     );
-    let g1 = luma_grid_64x36(&f1);
-    let g2 = luma_grid_64x36(&f2);
+    let (g1, g2) = (luma_grid_64x36(&f1), luma_grid_64x36(&f2));
     assert!(!luma_grids_near_duplicate(&g1, &g2));
 
-    // In video mode (temporal_blocks -> dedup_local_luma defaults true), both frames stay distinct.
-    let plan_video = plan_dataset_split(
-        input_of(
-            vec![
-                cand("f1.jpg", Some("game.mp4"), Some(0), h1, Some(g1), Some(Split::Train)),
-                cand("f2.jpg", Some("game.mp4"), Some(60_000), h2, Some(g2), Some(Split::Val)),
-            ],
-            0,
-            0,
-        ),
-        &LabelDatasetRequest {
-            val_fraction: 0.5,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            guard_gap_s: Some(15.0),
-            dedup_dhash_distance: Some(6),
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    let pair = || {
+        vec![
+            cand("f1.jpg", Some("game.mp4"), Some(0), h1, Some(g1), Some(Split::Train)),
+            cand("f2.jpg", Some("game.mp4"), Some(60_000), h2, Some(g2), Some(Split::Val)),
+        ]
+    };
+    let base_req =
+        LabelDatasetRequest { guard_gap_s: Some(15.0), dedup_dhash_distance: Some(6), ..temporal_req(0.5) };
+    let plan_video = plan(pair(), base_req.clone());
     assert_eq!((plan_video.summary.train_images, plan_video.summary.val_images), (1, 1));
     assert_eq!(plan_video.summary.excluded_near_duplicates, 0);
 
-    // Classic pure dHash mode (dedup_local_luma: Some(false)) still collapses dHash collisions.
-    let plan_classic = plan_dataset_split(
-        input_of(
-            vec![
-                cand("f1.jpg", Some("game.mp4"), Some(0), h1, Some(g1), Some(Split::Train)),
-                cand("f2.jpg", Some("game.mp4"), Some(60_000), h2, Some(g2), Some(Split::Val)),
-            ],
-            0,
-            0,
-        ),
-        &LabelDatasetRequest {
-            val_fraction: 0.5,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            guard_gap_s: Some(15.0),
-            dedup_dhash_distance: Some(6),
-            dedup_local_luma: Some(false),
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    let plan_classic = plan(pair(), LabelDatasetRequest { dedup_local_luma: Some(false), ..base_req });
     assert_eq!((plan_classic.summary.train_images, plan_classic.summary.val_images), (1, 0));
     assert_eq!(plan_classic.summary.excluded_near_duplicates, 1);
 }
@@ -188,68 +169,20 @@ fn luma_grid_64x36_matches_exact_formula_and_keeps_fixed_camera_motion_distinct(
 fn test_clips_preserves_unlisted_test_hints_and_val_clips_overrides_explicitly() {
     let make = || {
         vec![
-            cand(
-                "a0.jpg",
-                Some("game1.mp4"),
-                Some(0),
-                distinct_hash(0),
-                Some(uniform_sig(10)),
-                Some(Split::Train),
-            ),
-            cand(
-                "a1.jpg",
-                Some("game1.mp4"),
-                Some(20_000),
-                distinct_hash(1),
-                Some(uniform_sig(20)),
-                Some(Split::Train),
-            ),
-            cand(
-                "b0.jpg",
-                Some("game2.mp4"),
-                Some(0),
-                distinct_hash(2),
-                Some(uniform_sig(30)),
-                Some(Split::Train),
-            ),
-            cand(
-                "c0.jpg",
-                Some("game3.mp4"),
-                Some(0),
-                distinct_hash(3),
-                Some(uniform_sig(40)),
-                Some(Split::Test),
-            ),
+            c_sig("a0.jpg", "game1.mp4", 0, 0, 10, Split::Train),
+            c_sig("a1.jpg", "game1.mp4", 20_000, 1, 20, Split::Train),
+            c_sig("b0.jpg", "game2.mp4", 0, 2, 30, Split::Train),
+            c_sig("c0.jpg", "game3.mp4", 0, 3, 40, Split::Test),
         ]
     };
 
-    // Adding game2.mp4 to test_clips MUST preserve game3.mp4's existing split_hint: test!
-    let added_test = plan_dataset_split(
-        input_of(make(), 0, 0),
-        &LabelDatasetRequest {
-            val_fraction: 0.0,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            test_clips: vec!["game2.mp4".into()],
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    let added_test =
+        plan(make(), LabelDatasetRequest { test_clips: vec!["game2.mp4".into()], ..temporal_req(0.0) });
     assert_eq!(added_test.summary.train_clips, ["game1.mp4"]);
     assert_eq!(added_test.summary.test_clips, ["game2.mp4", "game3.mp4"]);
 
-    // Explicit val_clips naming a test-hinted clip overrides it into val and emits a clear warning.
-    let val_override = plan_dataset_split(
-        input_of(make(), 0, 0),
-        &LabelDatasetRequest {
-            val_fraction: 0.25,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            val_clips: vec!["game3.mp4".into()],
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    let val_override =
+        plan(make(), LabelDatasetRequest { val_clips: vec!["game3.mp4".into()], ..temporal_req(0.25) });
     assert_eq!(val_override.summary.val_clips, ["game3.mp4"]);
     assert!(val_override.summary.test_clips.is_empty());
     assert!(val_override.summary.warnings.iter().any(|w| w.contains("overridden to 'val'")));
@@ -257,91 +190,53 @@ fn test_clips_preserves_unlisted_test_hints_and_val_clips_overrides_explicitly()
 
 #[test]
 fn guard_gap_enforces_exact_boundaries_untimed_exclusion_and_val_empty_warning() {
-    // 1. Exact boundary across train<->val, train<->test, and val<->test on one clip + untimed frame.
-    let mut cands = vec![
-        cand("t_ok.jpg", Some("c.mp4"), Some(0), distinct_hash(0), None, Some(Split::Train)),
-        cand("t_edge.jpg", Some("c.mp4"), Some(15_000), distinct_hash(1), None, Some(Split::Train)),
-        cand("t_close.jpg", Some("c.mp4"), Some(15_001), distinct_hash(2), None, Some(Split::Train)),
-        cand("t_untimed.jpg", Some("c.mp4"), None, distinct_hash(3), None, Some(Split::Train)),
-        cand("v_ok.jpg", Some("c.mp4"), Some(30_000), distinct_hash(4), None, Some(Split::Val)),
-        cand("v_close_test.jpg", Some("c.mp4"), Some(40_000), distinct_hash(5), None, Some(Split::Val)),
-        cand("v_untimed.jpg", Some("c.mp4"), None, distinct_hash(6), None, Some(Split::Val)),
-        cand("u_test.jpg", Some("c.mp4"), Some(50_000), distinct_hash(7), None, Some(Split::Test)),
-    ];
-    let plan = plan_dataset_split(
-        input_of(std::mem::take(&mut cands), 0, 0),
-        &LabelDatasetRequest {
-            val_fraction: 0.25,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            guard_gap_s: Some(15.0),
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
-    // t_untimed + v_untimed excluded (2), v_close_test excluded vs u_test (10s < 15s),
-    // t_close excluded vs v_ok (14.999s < 15s), t_edge kept (exact 15.000s == 15s)!
-    assert_eq!(plan.summary.excluded_guard_gap, 4);
-    assert_eq!(plan.train.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["t_ok.jpg", "t_edge.jpg"]);
-    assert_eq!(plan.val.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["v_ok.jpg"]);
-    assert_eq!(plan.test.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["u_test.jpg"]);
-    assert_eq!(plan.summary.min_cross_split_gap_s, Some(15.0));
-    assert!(plan.summary.warnings.iter().any(|w| w.contains("untimed frame")));
+    let gap_req = |vf, g| LabelDatasetRequest { guard_gap_s: Some(g), ..temporal_req(vf) };
 
-    // 2. Val emptied completely by val<->test guard gap MUST emit a warning!
-    let val_wiped = plan_dataset_split(
-        input_of(
-            vec![
-                cand("t0.jpg", Some("clip_train.mp4"), Some(0), distinct_hash(0), None, Some(Split::Train)),
-                cand("v0.jpg", Some("clip_hold.mp4"), Some(5_000), distinct_hash(1), None, Some(Split::Val)),
-                cand(
-                    "u0.jpg",
-                    Some("clip_hold.mp4"),
-                    Some(10_000),
-                    distinct_hash(2),
-                    None,
-                    Some(Split::Test),
-                ),
-            ],
-            0,
-            0,
-        ),
-        &LabelDatasetRequest {
-            val_fraction: 0.3,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            guard_gap_s: Some(15.0),
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    // 1. Exact boundary across train<->val, train<->test, and val<->test on one clip + untimed frame.
+    let p1 = plan(
+        vec![
+            c_clip("t_ok.jpg", "c.mp4", Some(0), 0, Some(Split::Train)),
+            c_clip("t_edge.jpg", "c.mp4", Some(15_000), 1, Some(Split::Train)),
+            c_clip("t_close.jpg", "c.mp4", Some(15_001), 2, Some(Split::Train)),
+            c_clip("t_untimed.jpg", "c.mp4", None, 3, Some(Split::Train)),
+            c_clip("v_ok.jpg", "c.mp4", Some(30_000), 4, Some(Split::Val)),
+            c_clip("v_close_test.jpg", "c.mp4", Some(40_000), 5, Some(Split::Val)),
+            c_clip("v_untimed.jpg", "c.mp4", None, 6, Some(Split::Val)),
+            c_clip("u_test.jpg", "c.mp4", Some(50_000), 7, Some(Split::Test)),
+        ],
+        gap_req(0.25, 15.0),
+    );
+    assert_eq!(p1.summary.excluded_guard_gap, 4);
+    assert_eq!(files(&p1.train), ["t_ok.jpg", "t_edge.jpg"]);
+    assert_eq!(files(&p1.val), ["v_ok.jpg"]);
+    assert_eq!(files(&p1.test), ["u_test.jpg"]);
+    assert_eq!(p1.summary.min_cross_split_gap_s, Some(15.0));
+    assert!(p1.summary.warnings.iter().any(|w| w.contains("untimed frame")));
+
+    // 2. Val emptied completely by val<->test guard gap MUST emit a warning.
+    let val_wiped = plan(
+        vec![
+            c_clip("t0.jpg", "clip_train.mp4", Some(0), 0, Some(Split::Train)),
+            c_clip("v0.jpg", "clip_hold.mp4", Some(5_000), 1, Some(Split::Val)),
+            c_clip("u0.jpg", "clip_hold.mp4", Some(10_000), 2, Some(Split::Test)),
+        ],
+        gap_req(0.3, 15.0),
+    );
     assert_eq!(
         (val_wiped.summary.train_images, val_wiped.summary.val_images, val_wiped.summary.test_images),
         (1, 0, 1)
     );
     assert!(val_wiped.summary.warnings.iter().any(|w| w.contains("Guard gap") && w.contains("validation")));
 
-    // 3. Tiny positive guard_gap_s (< 1e-9) blocks identical timestamps, and fractional ms gaps
-    //    (e.g. 0.0010000005s) strictly exclude 1ms separations via direct seconds comparison.
-    let tiny_gap = plan_dataset_split(
-        input_of(
-            vec![
-                cand("t0.jpg", Some("c.mp4"), Some(0), distinct_hash(0), None, Some(Split::Train)),
-                cand("t1.jpg", Some("c.mp4"), Some(5_000), distinct_hash(1), None, Some(Split::Train)),
-                cand("v0.jpg", Some("c.mp4"), Some(5_000), distinct_hash(2), None, Some(Split::Val)),
-            ],
-            0,
-            0,
-        ),
-        &LabelDatasetRequest {
-            val_fraction: 0.3,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            guard_gap_s: Some(1e-10),
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    // 3. Tiny positive guard_gap_s (< 1e-9) blocks identical timestamps, and fractional ms gaps.
+    let tiny_gap = plan(
+        vec![
+            c_clip("t0.jpg", "c.mp4", Some(0), 0, Some(Split::Train)),
+            c_clip("t1.jpg", "c.mp4", Some(5_000), 1, Some(Split::Train)),
+            c_clip("v0.jpg", "c.mp4", Some(5_000), 2, Some(Split::Val)),
+        ],
+        gap_req(0.3, 1e-10),
+    );
     assert_eq!(
         (tiny_gap.summary.train_images, tiny_gap.summary.val_images, tiny_gap.summary.excluded_guard_gap),
         (1, 1, 1)
@@ -350,28 +245,16 @@ fn guard_gap_enforces_exact_boundaries_untimed_exclusion_and_val_empty_warning()
     assert!(!within_guard_gap(0, 15_000, 15.0));
     assert!(!within_guard_gap(0, 300, 0.3));
 
-    // 4. Mixed untimed shared clips: untimed `train` on clip_a (shared with `test`) is dropped to
-    // protect `test`, and untimed `train` on clip_b (shared with `val`) cannot leak alongside `val`.
-    let mixed_untimed = plan_dataset_split(
-        input_of(
-            vec![
-                cand("ta.jpg", Some("clip_a.mp4"), None, distinct_hash(0), None, Some(Split::Train)),
-                cand("tb.jpg", Some("clip_b.mp4"), None, distinct_hash(1), None, Some(Split::Train)),
-                cand("vb.jpg", Some("clip_b.mp4"), Some(5_000), distinct_hash(2), None, Some(Split::Val)),
-                cand("ua.jpg", Some("clip_a.mp4"), Some(5_000), distinct_hash(3), None, Some(Split::Test)),
-            ],
-            0,
-            0,
-        ),
-        &LabelDatasetRequest {
-            val_fraction: 0.25,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            guard_gap_s: Some(15.0),
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    // 4. Mixed untimed shared clips.
+    let mixed_untimed = plan(
+        vec![
+            c_clip("ta.jpg", "clip_a.mp4", None, 0, Some(Split::Train)),
+            c_clip("tb.jpg", "clip_b.mp4", None, 1, Some(Split::Train)),
+            c_clip("vb.jpg", "clip_b.mp4", Some(5_000), 2, Some(Split::Val)),
+            c_clip("ua.jpg", "clip_a.mp4", Some(5_000), 3, Some(Split::Test)),
+        ],
+        gap_req(0.25, 15.0),
+    );
     assert_eq!(
         (
             mixed_untimed.summary.train_images,
@@ -385,35 +268,16 @@ fn guard_gap_enforces_exact_boundaries_untimed_exclusion_and_val_empty_warning()
         mixed_untimed.summary.warnings.iter().any(|w| w.contains("validation") && w.contains("Guard gap"))
     );
 
-    // 5. Untimed reserved `test` frame MUST NOT be evicted when `train`/`val` frames share its clip;
-    //    conflicting lower-priority frames on that clip are excluded instead with an explicit warning.
-    let untimed_test = plan_dataset_split(
-        input_of(
-            vec![
-                cand("t_other.jpg", Some("other.mp4"), Some(0), distinct_hash(0), None, Some(Split::Train)),
-                cand("t_shared.jpg", Some("shared.mp4"), Some(0), distinct_hash(1), None, Some(Split::Train)),
-                cand(
-                    "v_shared.jpg",
-                    Some("shared.mp4"),
-                    Some(30_000),
-                    distinct_hash(2),
-                    None,
-                    Some(Split::Val),
-                ),
-                cand("u_untimed.jpg", Some("shared.mp4"), None, distinct_hash(3), None, Some(Split::Test)),
-            ],
-            0,
-            0,
-        ),
-        &LabelDatasetRequest {
-            val_fraction: 0.25,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            guard_gap_s: Some(15.0),
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    // 5. Untimed reserved `test` frame MUST NOT be evicted when `train`/`val` frames share its clip.
+    let untimed_test = plan(
+        vec![
+            c_clip("t_other.jpg", "other.mp4", Some(0), 0, Some(Split::Train)),
+            c_clip("t_shared.jpg", "shared.mp4", Some(0), 1, Some(Split::Train)),
+            c_clip("v_shared.jpg", "shared.mp4", Some(30_000), 2, Some(Split::Val)),
+            c_clip("u_untimed.jpg", "shared.mp4", None, 3, Some(Split::Test)),
+        ],
+        gap_req(0.25, 15.0),
+    );
     assert_eq!(
         (
             untimed_test.summary.train_images,
@@ -423,160 +287,94 @@ fn guard_gap_enforces_exact_boundaries_untimed_exclusion_and_val_empty_warning()
         ),
         (1, 0, 1, 2)
     );
-    assert_eq!(untimed_test.test.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["u_untimed.jpg"]);
+    assert_eq!(files(&untimed_test.test), ["u_untimed.jpg"]);
     assert!(untimed_test.summary.warnings.iter().any(|w| w.contains("reserved untouched test frame")));
 
     // 6. Preview reports unmatched clip warnings even when eligible is empty or all frames are test.
-    let empty_elig = plan_dataset_split(
-        input_of(Vec::new(), 0, 2),
-        &LabelDatasetRequest {
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
+    let empty_elig = plan_with_counts(
+        Vec::new(),
+        0,
+        2,
+        LabelDatasetRequest {
             val_clips: vec!["missing_val.mp4".into()],
             test_clips: vec!["missing_test.mp4".into()],
-            ..Default::default()
+            ..temporal_req(0.2)
         },
-        false,
-    )
-    .unwrap();
+    );
     assert!(empty_elig.summary.warnings.iter().any(|w| w.contains("missing_val.mp4")));
     assert!(empty_elig.summary.warnings.iter().any(|w| w.contains("missing_test.mp4")));
 
-    let all_test = plan_dataset_split(
-        input_of(
-            vec![cand("u0.jpg", Some("only_test.mp4"), Some(0), distinct_hash(0), None, Some(Split::Test))],
-            0,
-            0,
-        ),
-        &LabelDatasetRequest {
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            val_clips: vec!["missing_val.mp4".into()],
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    let all_test = plan(
+        vec![c_clip("u0.jpg", "only_test.mp4", Some(0), 0, Some(Split::Test))],
+        LabelDatasetRequest { val_clips: vec!["missing_val.mp4".into()], ..temporal_req(0.2) },
+    );
     assert!(all_test.summary.warnings.iter().any(|w| w.contains("missing_val.mp4")));
 }
 
 #[test]
 fn fallback_filename_order_emits_unknown_frame_order_warning() {
-    let plan = plan_dataset_split(
-        input_of(
-            vec![
-                cand("z.jpg", Some("clip.mp4"), None, distinct_hash(0), None, None),
-                cand("a.jpg", Some("clip.mp4"), None, distinct_hash(1), None, None),
-                cand("m.jpg", Some("clip.mp4"), None, distinct_hash(2), None, None),
-            ],
-            0,
-            0,
-        ),
-        &LabelDatasetRequest {
-            val_fraction: 0.34,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
-    assert!(plan.summary.warnings.iter().any(|w| w.contains("filename order")));
+    let p = plan(
+        vec![
+            c_clip("z.jpg", "clip.mp4", None, 0, None),
+            c_clip("a.jpg", "clip.mp4", None, 1, None),
+            c_clip("m.jpg", "clip.mp4", None, 2, None),
+        ],
+        temporal_req(0.34),
+    );
+    assert!(p.summary.warnings.iter().any(|w| w.contains("filename order")));
 
-    // Mixed timestamps with complete frame_index MUST order consistently by frame_index (no out-of-order tail!).
-    let mut f0 = cand("f0.jpg", Some("clip.mp4"), Some(0), distinct_hash(0), None, None);
-    let mut f10 = cand("f10.jpg", Some("clip.mp4"), None, distinct_hash(1), None, None);
-    let mut f20 = cand("f20.jpg", Some("clip.mp4"), Some(2_000), distinct_hash(2), None, None);
-    f0.provenance.as_deref_mut().unwrap().frame_index = Some(0);
-    f10.provenance.as_deref_mut().unwrap().frame_index = Some(10);
-    f20.provenance.as_deref_mut().unwrap().frame_index = Some(20);
-    let by_index = plan_dataset_split(
-        input_of(vec![f20, f0, f10], 0, 0),
-        &LabelDatasetRequest {
-            val_fraction: 0.34,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
-    assert_eq!(by_index.train.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["f0.jpg", "f10.jpg"]);
-    assert_eq!(by_index.val.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["f20.jpg"]);
+    let with_fi = |file: &str, ts: Option<u64>, i: u64, fi: Option<u64>| {
+        let mut c = c_clip(file, "clip.mp4", ts, i, None);
+        c.provenance.as_deref_mut().unwrap().frame_index = fi;
+        c
+    };
+
+    // Mixed timestamps with complete frame_index MUST order consistently by frame_index.
+    let by_index = plan(
+        vec![
+            with_fi("f20.jpg", Some(2_000), 2, Some(20)),
+            with_fi("f0.jpg", Some(0), 0, Some(0)),
+            with_fi("f10.jpg", None, 1, Some(10)),
+        ],
+        temporal_req(0.34),
+    );
+    assert_eq!(files(&by_index.train), ["f0.jpg", "f10.jpg"]);
+    assert_eq!(files(&by_index.val), ["f20.jpg"]);
     assert!(by_index.summary.warnings.is_empty(), "{:?}", by_index.summary.warnings);
 
-    // Partial timestamps AND incomplete frame_index cannot guarantee chronology -> warn + filename order.
-    let mut m0 = cand("01.jpg", Some("clip.mp4"), Some(0), distinct_hash(0), None, None);
-    let mut m1 = cand("02.jpg", Some("clip.mp4"), None, distinct_hash(1), None, None);
-    let m2 = cand("03.jpg", Some("clip.mp4"), Some(2_000), distinct_hash(2), None, None);
-    m0.provenance.as_deref_mut().unwrap().frame_index = None;
-    m1.provenance.as_deref_mut().unwrap().frame_index = Some(10);
-    let mixed = plan_dataset_split(
-        input_of(vec![m2, m0, m1], 0, 0),
-        &LabelDatasetRequest {
-            val_fraction: 0.34,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
-    assert_eq!(mixed.val.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["03.jpg"]);
+    // Partial timestamps AND incomplete frame_index -> warn + filename order.
+    let mixed = plan(
+        vec![
+            with_fi("03.jpg", Some(2_000), 2, None),
+            with_fi("01.jpg", Some(0), 0, None),
+            with_fi("02.jpg", None, 1, Some(10)),
+        ],
+        temporal_req(0.34),
+    );
+    assert_eq!(files(&mixed.val), ["03.jpg"]);
     assert!(mixed.summary.warnings.iter().any(|w| w.contains("filename order")));
 }
 
 #[test]
 fn exact_copies_across_different_clip_ids_are_always_blocked_and_protect_reserved_test() {
-    let mut a = cand(
-        "a.jpg",
-        Some("clip_a.mp4"),
-        Some(0),
-        distinct_hash(0),
-        Some(uniform_sig(80)),
-        Some(Split::Train),
-    );
-    let mut b = cand(
-        "b.jpg",
-        Some("clip_b.mp4"),
-        Some(0),
-        distinct_hash(1),
-        Some(uniform_sig(200)),
-        Some(Split::Test),
-    );
+    let mut a = c_sig("a.jpg", "clip_a.mp4", 0, 0, 80, Split::Train);
+    let mut b = c_sig("b.jpg", "clip_b.mp4", 0, 1, 200, Split::Test);
     a.item.sha256 = Some("same-sha".into());
     b.item.sha256 = Some("same-sha".into());
-    let plan = plan_dataset_split(
-        input_of(vec![a, b], 0, 0),
-        &LabelDatasetRequest {
-            val_fraction: 0.0,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            dedup_dhash_distance: Some(6),
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    let p = plan(vec![a, b], LabelDatasetRequest { dedup_dhash_distance: Some(6), ..temporal_req(0.0) });
     assert_eq!(
-        (plan.summary.train_images, plan.summary.test_images, plan.summary.excluded_near_duplicates),
+        (p.summary.train_images, p.summary.test_images, p.summary.excluded_near_duplicates),
         (0, 1, 1)
     );
-    assert!(plan.summary.warnings.iter().any(|w| w.contains("reserved untouched test set")));
+    assert!(p.summary.warnings.iter().any(|w| w.contains("reserved untouched test set")));
 
-    // Same-clip guard gap also protects reserved `test` frames when all `train` frames collide.
-    let gap_plan = plan_dataset_split(
-        input_of(
-            vec![
-                cand("t0.jpg", Some("short.mp4"), Some(0), distinct_hash(0), None, Some(Split::Train)),
-                cand("u0.jpg", Some("short.mp4"), Some(5_000), distinct_hash(1), None, Some(Split::Test)),
-            ],
-            0,
-            0,
-        ),
-        &LabelDatasetRequest {
-            val_fraction: 0.0,
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            guard_gap_s: Some(30.0),
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
+    let gap_plan = plan(
+        vec![
+            c_clip("t0.jpg", "short.mp4", Some(0), 0, Some(Split::Train)),
+            c_clip("u0.jpg", "short.mp4", Some(5_000), 1, Some(Split::Test)),
+        ],
+        LabelDatasetRequest { guard_gap_s: Some(30.0), ..temporal_req(0.0) },
+    );
     assert_eq!(
         (gap_plan.summary.train_images, gap_plan.summary.test_images, gap_plan.summary.excluded_guard_gap),
         (0, 1, 1)
@@ -586,46 +384,19 @@ fn exact_copies_across_different_clip_ids_are_always_blocked_and_protect_reserve
 
 #[test]
 fn validation_rejects_invalid_and_contradictory_options() {
-    assert!(
-        validate_dataset_request(&LabelDatasetRequest { val_fraction: 0.8, ..Default::default() }).is_err()
-    );
-    assert!(
-        validate_dataset_request(&LabelDatasetRequest { val_fraction: f32::NAN, ..Default::default() })
-            .is_err()
-    );
-    assert!(
-        validate_dataset_request(&LabelDatasetRequest { guard_gap_s: Some(10.0), ..Default::default() })
-            .is_err()
-    );
-    assert!(
-        validate_dataset_request(&LabelDatasetRequest {
-            val_clips: vec!["a.mp4".into()],
-            ..Default::default()
-        })
-        .is_err()
-    );
-    assert!(
-        validate_dataset_request(&LabelDatasetRequest {
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
+    for req in [
+        LabelDatasetRequest { val_fraction: 0.8, ..Default::default() },
+        LabelDatasetRequest { val_fraction: f32::NAN, ..Default::default() },
+        LabelDatasetRequest { guard_gap_s: Some(10.0), ..Default::default() },
+        LabelDatasetRequest { val_clips: vec!["a.mp4".into()], ..Default::default() },
+        LabelDatasetRequest {
             val_clips: vec!["a.mp4".into()],
             test_clips: vec!["a.mp4".into()],
-            ..Default::default()
-        })
-        .is_err()
-    );
-    assert!(
-        validate_dataset_request(&LabelDatasetRequest {
-            split_strategy: LabelSplitStrategy::TemporalBlocks,
-            guard_gap_s: Some(-1.0),
-            ..Default::default()
-        })
-        .is_err()
-    );
-    assert!(
-        validate_dataset_request(&LabelDatasetRequest {
-            dedup_dhash_distance: Some(65),
-            ..Default::default()
-        })
-        .is_err()
-    );
+            ..temporal_req(0.2)
+        },
+        LabelDatasetRequest { guard_gap_s: Some(-1.0), ..temporal_req(0.2) },
+        LabelDatasetRequest { dedup_dhash_distance: Some(65), ..Default::default() },
+    ] {
+        assert!(validate_dataset_request(&req).is_err());
+    }
 }

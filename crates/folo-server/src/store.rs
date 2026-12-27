@@ -39,6 +39,7 @@ pub use diag::{
     default_run_name_for_arch, effective_arch, parse_arch_override, parse_nms_kind_str, parse_nms_kind_value,
     validate_per_class_conf,
 };
+pub(crate) use diag::{clamp_predict_max_det, multi_view_mode, prevalidate_predict};
 
 /// Filter and page of `GET /api/datasets/{id}/images`.
 #[derive(Clone, Debug, Default)]
@@ -454,6 +455,18 @@ pub enum RunSseStream {
 
 /// Callback atomically returning a run's current [`StatusEvent`] and a tail-positioned frame receiver.
 pub type RunSseResync = Arc<dyn Fn() -> Option<(StatusEvent, broadcast::Receiver<SseFrame>)> + Send + Sync>;
+
+/// Wraps a weak reference to `entry` into a [`RunSseResync`] callback.
+pub(crate) fn weak_status_resync<T: Send + Sync + 'static>(
+    entry: &Arc<T>,
+    snap: impl Fn(&T) -> Option<(StatusEvent, broadcast::Receiver<SseFrame>)> + Send + Sync + 'static,
+) -> RunSseResync {
+    let weak = Arc::downgrade(entry);
+    Arc::new(move || {
+        let entry = weak.upgrade()?;
+        snap(&entry)
+    })
+}
 
 /// Live SSE subscription to a run's events with optional lag-recovery resync callback.
 pub struct RunSseSubscription {

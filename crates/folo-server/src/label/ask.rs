@@ -1,15 +1,136 @@
 //! One batch's calls ([`ask`]): at most [`MAX_CALLS`] model calls, whatever made the first one fail, and every
 //! call's usage counted whatever the outcome.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use folo_api::LabelUsage;
+use axum::http::StatusCode;
+use folo_api::{LabelAgentId, LabelEffort, LabelUsage};
+use serde_json::Value;
+
+use crate::error::{Error, Result};
+use crate::store::Store;
 
 use super::agent::{Agent, AgentError, AgentRequest, CALL_TIMEOUT, Failure, POLL};
 use super::faults::{fault_hint, retry_after};
+use super::validate::check_model;
+
+/// The selected labeling agent, timeout, optional model and effort.
+pub(crate) type ResolvedAgent = (Arc<dyn Agent>, Duration, Option<String>, LabelEffort);
+
+/// Resolves an agent CLI, transient backoff, and validated `(model, effort)` (optionally checking `fast`).
+pub(crate) fn resolve_agent(
+    store: &dyn Store,
+    agent_id: LabelAgentId,
+    model: Option<&str>,
+    effort: Option<LabelEffort>,
+    fast: bool,
+    bad_req: fn(String) -> Error,
+) -> Result<ResolvedAgent> {
+    let model = check_model(model)?;
+    let labeler = store.labeler()?;
+    let (agent, backoff) = (labeler.agent(agent_id)?, labeler.transient_backoff());
+    if fast {
+        agent.check_fast(model.as_deref()).map_err(|why| bad_req(format!("{why}: send \"fast\": false")))?;
+    }
+    let (model, effort) = agent.resolve_request(model, effort).map_err(bad_req)?;
+    Ok((agent, backoff, model, effort))
+}
+
+/// `502 agent_failed` with an optional actionable hint.
+pub(crate) fn agent_failed(message: impl Into<String>, hint: Option<String>) -> Error {
+    Error::new(StatusCode::BAD_GATEWAY, "agent_failed", message).hint(
+        hint.unwrap_or_else(|| {
+            "the agent's CLI answered with this; try again, or another model or agent".into()
+        }),
+    )
+}
+
+/// Parameters for a single timed, shutdown-aware agent call via [`ask_once_timed`].
+pub(crate) struct TimedAsk<'a> {
+    pub agent: &'a dyn Agent,
+    pub backoff: Duration,
+    pub system: &'a str,
+    pub prompt: &'a str,
+    pub images: &'a [Vec<u8>],
+    pub schema: &'a Value,
+    pub model: Option<&'a str>,
+    pub effort: LabelEffort,
+    pub fast: bool,
+    pub scratch_parent: &'a Path,
+    pub scratch_prefix: &'a str,
+    pub timeout: Duration,
+    pub closing: &'a AtomicBool,
+    pub unreadable_what: &'a str,
+    pub unreadable_hint: &'a str,
+}
+
+/// Runs one timed agent call with a scratch directory and shutdown watcher, mapping [`BatchError`] to [`Error`].
+pub(crate) fn ask_once_timed<T>(
+    p: &TimedAsk<'_>,
+    mk_scratch_err: impl FnOnce(&Path, std::io::Error) -> Error,
+    shutdown_err: impl FnOnce() -> Error,
+    read: impl FnMut(&str) -> std::result::Result<T, String>,
+) -> Result<(T, LabelUsage)> {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let scratch_path =
+        p.scratch_parent.join(format!("{}-{}", p.scratch_prefix, CALLS.fetch_add(1, Ordering::Relaxed)));
+    let scratch = ScratchDir::create(scratch_path.clone()).map_err(|e| mk_scratch_err(&scratch_path, e))?;
+    let (cancel, timed_out) = (AtomicBool::new(false), AtomicBool::new(false));
+    let name = p.agent.id().display_name();
+    std::thread::scope(|s| {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let (cancel, timed_out) = (&cancel, &timed_out);
+        let (timeout, closing) = (p.timeout, p.closing);
+        s.spawn(move || {
+            let deadline = Instant::now() + timeout;
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                wait.recv_timeout(Duration::from_millis(200))
+            {
+                let late = Instant::now() >= deadline;
+                if late || closing.load(Ordering::SeqCst) {
+                    timed_out.store(late, Ordering::SeqCst);
+                    cancel.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+        let request = AgentRequest {
+            system: p.system,
+            prompt: p.prompt,
+            images: p.images,
+            schema: p.schema,
+            model: p.model,
+            effort: p.effort,
+            fast: p.fast,
+            scratch: &scratch.0,
+            cancel,
+        };
+        let mut usage = LabelUsage::default();
+        let answer = match ask(p.agent, &request, p.backoff, &mut usage, read, |_| {}) {
+            Ok(v) => Ok((v, usage)),
+            Err(BatchError::Cancelled | BatchError::Timeout) => {
+                if closing.load(Ordering::SeqCst) && !timed_out.load(Ordering::SeqCst) {
+                    Err(shutdown_err())
+                } else {
+                    Err(agent_failed(format!("{name} did not answer within {} s", timeout.as_secs()), None))
+                }
+            }
+            Err(BatchError::Unreadable(why)) => Err(agent_failed(
+                format!("{name}'s answer {}, also when asked once more: {why}", p.unreadable_what),
+                Some(p.unreadable_hint.into()),
+            )),
+            Err(BatchError::Failed(f) | BatchError::Transient(f)) => {
+                Err(agent_failed(f.shown(), failure_hint(p.agent, &f)))
+            }
+            Err(BatchError::Unavailable(m)) => Err(agent_failed(m.clone(), p.agent.hint(&m))),
+        };
+        drop(done);
+        answer
+    })
+}
 
 /// Removes a temporary scratch directory when dropped.
 pub(crate) struct ScratchDir(pub PathBuf);

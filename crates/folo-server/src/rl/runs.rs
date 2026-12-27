@@ -20,16 +20,16 @@ use crate::engine;
 use crate::error::{Error, Result};
 use crate::index::write_atomic;
 use crate::runs::{TrainingQueue, now, run_files};
-use crate::store::{SseFrame, check_run_name};
-use crate::util::{fnv1a, unique_id, unix_now};
+use crate::store::{SseFrame, check_run_name, weak_status_resync};
+use crate::util::{fnv1a, lock_m, read_rw, remove_dir_if_exists, unique_id, unix_now, write_rw};
 
 use super::base_models::ResolvedBaseModel;
 use super::envs::RlEnvs;
 use super::policies::{PolicyPin, RlPolicies};
 use super::train_exec::{EVAL_EPISODES_PER_ENV, execute_rl_run, round_omni_dim};
 use super::{
-    RlRunSseResync, RlRunSseSubscription, err_invalid_config, err_run_active, err_run_not_active,
-    err_run_not_found, rl_status_to_run_status, to_data_action_space,
+    RlRunSseSubscription, err_invalid_config, err_run_active, err_run_not_active, err_run_not_found,
+    rl_status_to_run_status, to_data_action_space,
 };
 
 const EVENT_BUFFER: usize = 1024;
@@ -91,7 +91,7 @@ impl RlRunEntry {
     }
 
     fn lock(&self) -> MutexGuard<'_, RunState> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        lock_m(&self.state)
     }
 
     fn lock_live(&self) -> Result<MutexGuard<'_, RunState>> {
@@ -308,25 +308,18 @@ impl RlRuns {
     }
 
     pub(crate) fn set_default_device(&self, device: &str) {
-        *self.default_device.write().unwrap_or_else(|p| p.into_inner()) = device.to_string();
+        *write_rw(&self.default_device) = device.to_string();
     }
 
     /// Lists all RL runs, newest first.
     pub fn list(&self) -> Vec<RlRun> {
-        let mut runs: Vec<RlRun> =
-            self.list.read().unwrap_or_else(|p| p.into_inner()).iter().map(|e| e.run()).collect();
+        let mut runs: Vec<RlRun> = read_rw(&self.list).iter().map(|e| e.run()).collect();
         runs.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
         runs
     }
 
     fn get_entry(&self, id: &str) -> Result<Arc<RlRunEntry>> {
-        self.list
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .find(|e| e.id == id)
-            .cloned()
-            .ok_or_else(|| err_run_not_found(id))
+        read_rw(&self.list).iter().find(|e| e.id == id).cloned().ok_or_else(|| err_run_not_found(id))
     }
 
     /// Returns one RL run by id.
@@ -345,7 +338,7 @@ impl RlRuns {
     ) -> Result<RlRun> {
         self.queue.lock().check_open()?;
         if config.device.trim().is_empty() || config.device == "auto" {
-            let def = self.default_device.read().unwrap_or_else(|p| p.into_inner()).clone();
+            let def = read_rw(&self.default_device).clone();
             if def != "auto" {
                 config.device = def;
             } else if store_default_device != "auto" {
@@ -359,34 +352,13 @@ impl RlRuns {
             folo_vision::train::amp_available(device).map_err(engine::engine_error)?;
         }
 
-        // Validate all selected environments exist and share an identical full ActionSpace.
-        let mut envs = Vec::with_capacity(config.env_ids.len());
-        let mut shared_space = None;
-        for env_id in &config.env_ids {
-            let env = self.envs.get(env_id)?;
-            let data_space = to_data_action_space(&env.action_space)?;
-            if let Some(ref first) = shared_space {
-                if first != &data_space {
-                    return Err(err_invalid_config(format!(
-                        "all selected environments must share the same action space ('{env_id}' differs from '{}')",
-                        config.env_ids[0]
-                    )));
-                }
-            } else {
-                shared_space = Some(data_space);
-            }
-            envs.push(env);
-        }
-        let env_space = shared_space.expect("env_ids validated non-empty");
-        if let Some(ref base_sp) = base.model.action_space {
-            let base_data_sp = to_data_action_space(base_sp)?;
-            if base_data_sp != env_space {
-                return Err(err_invalid_config(format!(
-                    "base model '{}' action space ({base_data_sp:?}) does not match selected environment action space ({env_space:?})",
-                    base.model.id
-                )));
-            }
-        }
+        let (envs, env_space) = validate_run_envs_and_space(
+            &config.env_ids,
+            &base.model.id,
+            base.model.action_space.as_ref(),
+            |eid| self.envs.get(eid),
+            |id, first| format!("'{id}' differs from '{first}'"),
+        )?;
         if base.model.kind == RlBaseModelKind::World
             && let Ok(wmeta) = inspect_world_meta(&base.path)
             && wmeta.model.latent_space
@@ -461,7 +433,7 @@ impl RlRuns {
         self.queue.ensure_worker(self, "folo-rl-runs", "RL", Self::work)?;
 
         let out = {
-            let mut list = self.list.write().unwrap_or_else(|p| p.into_inner());
+            let mut list = write_rw(&self.list);
             let seed = fnv1a(run_name.as_bytes()) ^ unix_now().to_bits();
             let id = unique_id("rlrun", seed, |cand| {
                 list.iter().any(|e| e.id == cand) || self.dir.join(cand).exists()
@@ -470,30 +442,7 @@ impl RlRuns {
             std::fs::create_dir_all(&dir)
                 .map_err(|e| Error::io(format!("creating {}: {e}", dir.display())))?;
 
-            let run = RlRun {
-                id: id.clone(),
-                name: run_name,
-                status: RlRunStatus::Queued,
-                phase: RlRunPhase::Queued,
-                phase_detail: None,
-                base_model_id: base.model.id.clone(),
-                base_model_kind: base.model.kind,
-                base_model_name: base.model.name.clone(),
-                env_ids: config.env_ids.clone(),
-                env_names,
-                total_iterations: config.iterations,
-                config,
-                transfer: None,
-                iteration: 0,
-                mean_return: None,
-                best_return: None,
-                env_scores: Vec::new(),
-                policy_id: None,
-                error: None,
-                created: now(),
-                started: None,
-                finished: None,
-            };
+            let run = build_queued_rl_run(id.clone(), run_name, &base.model, env_names, config, now());
             let entry = Arc::new(RlRunEntry::new(id, dir.clone(), run, Vec::new(), policy_pin));
             let res = (|| -> Result<RlRun> {
                 let st = entry.lock();
@@ -544,14 +493,10 @@ impl RlRuns {
             if !st.run.status.is_terminal() || st.claimed {
                 return Err(err_run_active(id));
             }
-            if let Err(err) = std::fs::remove_dir_all(&e.dir)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(Error::io(format!("removing {}: {err}", e.dir.display())));
-            }
+            remove_dir_if_exists(&e.dir)?;
             st.deleted = true;
         }
-        self.list.write().unwrap_or_else(|p| p.into_inner()).retain(|x| x.id != id);
+        write_rw(&self.list).retain(|x| x.id != id);
         Ok(())
     }
 
@@ -567,17 +512,11 @@ impl RlRuns {
         let e = self.get_entry(id)?;
         let (initial, stream) = {
             let st = e.lock_live()?;
-            let stream = e.sse_tx.subscribe();
-            (SseFrame::rl(&RlEvent::Status(RlRunEntry::status_event(&st.run))), stream)
+            (SseFrame::rl(&RlEvent::Status(RlRunEntry::status_event(&st.run))), e.sse_tx.subscribe())
         };
-        let weak = Arc::downgrade(&e);
-        let resync: RlRunSseResync = Arc::new(move || {
-            let entry = weak.upgrade()?;
+        let resync = weak_status_resync(&e, |entry| {
             let st = entry.lock();
-            (!st.deleted).then(|| {
-                let stream = entry.sse_tx.subscribe();
-                (RlRunEntry::status_event(&st.run), stream)
-            })
+            (!st.deleted).then(|| (RlRunEntry::status_event(&st.run), entry.sse_tx.subscribe()))
         });
         Ok(RlRunSseSubscription { initial, stream, resync: Some(resync) })
     }
@@ -592,7 +531,7 @@ impl RlRuns {
             }
         }
         self.queue.stop_active(|e| e.stop.store(true, Ordering::Release));
-        for e in self.list.read().unwrap_or_else(|p| p.into_inner()).iter() {
+        for e in read_rw(&self.list).iter() {
             if !e.run().status.is_terminal() {
                 e.stop.store(true, Ordering::Release);
             }
@@ -710,6 +649,78 @@ pub fn validate_rl_run_config(c: &RlRunConfig) -> Result<()> {
         return Err(err_invalid_config("device: must be `auto`, `cpu`, or `gpu:<n>`"));
     }
     Ok(())
+}
+
+/// Validates that all `env_ids` exist, share an identical [`ActionSpace`], and match `base_space`.
+pub(crate) fn validate_run_envs_and_space(
+    env_ids: &[String],
+    base_id: &str,
+    base_space: Option<&folo_api::WorldActionSpace>,
+    get_env: impl Fn(&str) -> Result<folo_api::RlEnv>,
+    mismatch: impl Fn(&str, &str) -> String,
+) -> Result<(Vec<folo_api::RlEnv>, ActionSpace)> {
+    let mut envs = Vec::with_capacity(env_ids.len());
+    let mut shared_space = None;
+    for env_id in env_ids {
+        let env = get_env(env_id)?;
+        let data_space = to_data_action_space(&env.action_space)?;
+        if let Some(ref first) = shared_space {
+            if first != &data_space {
+                return Err(err_invalid_config(format!(
+                    "all selected environments must share the same action space ({})",
+                    mismatch(env_id, &env_ids[0])
+                )));
+            }
+        } else {
+            shared_space = Some(data_space);
+        }
+        envs.push(env);
+    }
+    let env_space = shared_space.expect("env_ids validated non-empty");
+    if let Some(base_sp) = base_space {
+        let base_data_sp = to_data_action_space(base_sp)?;
+        if base_data_sp != env_space {
+            return Err(err_invalid_config(format!(
+                "base model '{base_id}' action space ({base_data_sp:?}) does not match selected environment action space ({env_space:?})"
+            )));
+        }
+    }
+    Ok((envs, env_space))
+}
+
+/// Constructs an initial queued [`RlRun`] record.
+pub(crate) fn build_queued_rl_run(
+    id: String,
+    name: String,
+    base: &folo_api::RlBaseModel,
+    env_names: Vec<String>,
+    config: RlRunConfig,
+    created: String,
+) -> RlRun {
+    RlRun {
+        id,
+        name,
+        status: RlRunStatus::Queued,
+        phase: RlRunPhase::Queued,
+        phase_detail: None,
+        base_model_id: base.id.clone(),
+        base_model_kind: base.kind,
+        base_model_name: base.name.clone(),
+        env_ids: config.env_ids.clone(),
+        env_names,
+        total_iterations: config.iterations,
+        config,
+        transfer: None,
+        iteration: 0,
+        mean_return: None,
+        best_return: None,
+        env_scores: Vec::new(),
+        policy_id: None,
+        error: None,
+        created,
+        started: None,
+        finished: None,
+    }
 }
 
 fn default_rl_run_name(base_name: &str, preset: &str) -> String {

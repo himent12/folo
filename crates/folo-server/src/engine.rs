@@ -338,81 +338,30 @@ impl Predictors {
         key: FileKey,
         device: Device,
         precision: Precision,
-        mut load: impl FnMut() -> Result<Arc<Mutex<Loaded>>>,
+        load: impl FnMut() -> Result<Arc<Mutex<Loaded>>>,
     ) -> Result<Arc<Mutex<Loaded>>> {
-        let fkey = (key.clone(), device, precision);
-        loop {
-            let role = {
-                let mut cache = self.lock();
-                if let Some(i) =
-                    cache.entries.iter().position(|(k, d, q, _)| *k == key && *d == device && *q == precision)
-                {
-                    let hit = cache.entries.remove(i);
-                    let p = hit.3.clone();
-                    cache.entries.push(hit);
-                    return Ok(p);
-                }
-                if let Some(existing) = cache.in_flight.get(&fkey).cloned() {
-                    Err(existing)
-                } else {
-                    let created = Flight::new();
-                    cache.in_flight.insert(fkey.clone(), created.clone());
-                    Ok(created)
-                }
-            };
-            match role {
-                Err(existing) => {
-                    if let Some(res) = existing.wait() {
-                        return res;
+        crate::util::single_flight(
+            &self.cache,
+            (key, device, precision),
+            |cache, (k, d, q)| {
+                let i = cache.entries.iter().position(|(ek, ed, eq, _)| ek == k && ed == d && eq == q)?;
+                let hit = cache.entries.remove(i);
+                let p = hit.3.clone();
+                cache.entries.push(hit);
+                Some(Ok(p))
+            },
+            |cache| &mut cache.in_flight,
+            load,
+            |cache, (k, d, q), outcome, still_active| {
+                if still_active && let Ok(p) = outcome {
+                    cache.entries.retain(|(ek, ed, eq, _)| !(ek.path == k.path && ed == d && eq == q));
+                    cache.entries.push((k.clone(), *d, *q, p.clone()));
+                    while cache.entries.len() > PREDICTOR_CACHE {
+                        cache.entries.remove(0);
                     }
                 }
-                Ok(mine) => {
-                    struct Cleanup<'a> {
-                        predictors: &'a Predictors,
-                        key: PredictorKey,
-                        flight: PredictorFlight,
-                        done: bool,
-                    }
-                    impl Drop for Cleanup<'_> {
-                        fn drop(&mut self) {
-                            if !self.done {
-                                let mut cache = self.predictors.lock();
-                                if cache
-                                    .in_flight
-                                    .get(&self.key)
-                                    .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
-                                {
-                                    cache.in_flight.remove(&self.key);
-                                }
-                                drop(cache);
-                                self.flight.abort();
-                            }
-                        }
-                    }
-                    let mut guard =
-                        Cleanup { predictors: self, key: fkey.clone(), flight: mine.clone(), done: false };
-                    let outcome = load();
-                    {
-                        let mut cache = self.lock();
-                        if cache.in_flight.get(&fkey).is_some_and(|f| Arc::ptr_eq(f, &mine)) {
-                            cache.in_flight.remove(&fkey);
-                            if let Ok(p) = &outcome {
-                                cache.entries.retain(|(k, d, q, _)| {
-                                    !(k.path == key.path && *d == device && *q == precision)
-                                });
-                                cache.entries.push((key.clone(), device, precision, p.clone()));
-                                while cache.entries.len() > PREDICTOR_CACHE {
-                                    cache.entries.remove(0);
-                                }
-                            }
-                        }
-                    }
-                    mine.finish(outcome.clone());
-                    guard.done = true;
-                    return outcome;
-                }
-            }
-        }
+            },
+        )
     }
 
     /// Drops every cached predictor and returns whether any cached or in-flight entry used a GPU.
@@ -460,25 +409,15 @@ mod tests {
         FileKey { path: PathBuf::from(name), len: 1, modified: None }
     }
 
-    fn wait_parked(predictors: &Predictors, name: &str) -> bool {
-        let fk = (key(name), Device::Cpu, Precision::F32);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if predictors.lock().in_flight[&fk].waiters() >= 1 {
-                return true;
-            }
-            std::thread::yield_now();
-        }
-        false
+    fn is_parked(predictors: &Predictors, name: &str) -> bool {
+        predictors.lock().in_flight[&(key(name), Device::Cpu, Precision::F32)].waiters() >= 1
     }
 
     #[test]
     fn predictors_singleflight_deduplicates_same_key_and_runs_distinct_keys_in_parallel() {
-        let predictors = Predictors::default();
-        let (loads, entered, release, loaded) =
-            (AtomicUsize::new(0), Barrier::new(2), Barrier::new(2), tiny_loaded());
-        let (p1, p2) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| {
+        let (predictors, loads, loaded) = (Predictors::default(), AtomicUsize::new(0), tiny_loaded());
+        let (p1, p2) = crate::util::run_single_flight_pair(
+            |entered, release| {
                 predictors
                     .get_or_load(key("a.folo"), Device::Cpu, Precision::F32, || {
                         loads.fetch_add(1, Ordering::SeqCst);
@@ -487,80 +426,58 @@ mod tests {
                         Ok(loaded.clone())
                     })
                     .unwrap()
-            });
-            entered.wait();
-            let h2 = s.spawn(|| {
+            },
+            || {
                 predictors
                     .get_or_load(key("a.folo"), Device::Cpu, Precision::F32, || {
                         loads.fetch_add(1, Ordering::SeqCst);
                         Ok(loaded.clone())
                     })
                     .unwrap()
-            });
-            let parked = wait_parked(&predictors, "a.folo");
-            release.wait();
-            let res = (h1.join().unwrap(), h2.join().unwrap());
-            assert!(parked, "waiter did not park in Flight::wait");
-            res
-        });
+            },
+            || is_parked(&predictors, "a.folo"),
+            false,
+        );
         assert_eq!(loads.load(Ordering::SeqCst), 1);
-        assert!(Arc::ptr_eq(&p1, &p2));
+        assert!(Arc::ptr_eq(&p1.unwrap(), &p2));
 
-        let both = crate::util::Rendezvous::new();
-        std::thread::scope(|s| {
-            let handles: Vec<_> = ["b.folo", "c.folo"]
-                .into_iter()
-                .map(|name| {
-                    let (preds, both, loaded) = (&predictors, &both, &loaded);
-                    s.spawn(move || {
-                        let mut met = false;
-                        preds
-                            .get_or_load(key(name), Device::Cpu, Precision::F32, || {
-                                met = both.arrive(std::time::Duration::from_secs(5));
-                                Ok(loaded.clone())
-                            })
-                            .unwrap();
-                        assert!(met, "distinct predictor keys did not load concurrently");
-                    })
+        crate::util::run_single_flight_parallel(["b.folo", "c.folo"], |&name, both| {
+            let mut met = false;
+            predictors
+                .get_or_load(key(name), Device::Cpu, Precision::F32, || {
+                    met = both.arrive(std::time::Duration::from_secs(5));
+                    Ok(loaded.clone())
                 })
-                .collect();
-            for h in handles {
-                h.join().unwrap();
-            }
+                .unwrap();
+            assert!(met, "distinct predictor keys did not load concurrently");
         });
     }
 
     #[test]
     fn predictors_singleflight_recovers_from_panic_and_respects_forget() {
-        let predictors = Predictors::default();
-        let (entered, release, loaded, panicking) =
-            (Barrier::new(2), Barrier::new(2), tiny_loaded(), AtomicBool::new(true));
-        std::thread::scope(|s| {
-            let leader = s.spawn(|| {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = predictors.get_or_load(key("panic.folo"), Device::Cpu, Precision::F32, || {
+        let (predictors, loaded, panicking) = (Predictors::default(), tiny_loaded(), AtomicBool::new(true));
+        let (_, got) = crate::util::run_single_flight_pair(
+            |entered, release| {
+                predictors
+                    .get_or_load(key("panic.folo"), Device::Cpu, Precision::F32, || {
                         entered.wait();
                         release.wait();
                         if panicking.swap(false, Ordering::SeqCst) {
                             panic!("boom");
                         }
                         unreachable!()
-                    });
-                }));
-            });
-            entered.wait();
-            let waiter = s.spawn(|| {
+                    })
+                    .unwrap()
+            },
+            || {
                 predictors
                     .get_or_load(key("panic.folo"), Device::Cpu, Precision::F32, || Ok(loaded.clone()))
                     .unwrap()
-            });
-            let parked = wait_parked(&predictors, "panic.folo");
-            release.wait();
-            leader.join().unwrap();
-            let got = waiter.join().unwrap();
-            assert!(parked, "waiter did not park in Flight::wait");
-            assert!(Arc::ptr_eq(&got, &loaded));
-        });
+            },
+            || is_parked(&predictors, "panic.folo"),
+            true,
+        );
+        assert!(Arc::ptr_eq(&got, &loaded));
 
         let (entered, release) = (Barrier::new(2), Barrier::new(2));
         std::thread::scope(|s| {

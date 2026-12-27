@@ -194,5 +194,43 @@ pub struct InferSample {
     pub inference_ms: f64,
 }
 
+/// Builds a [`folo_api::RunEstimate`] with its CLI command and cloud/swarm cost adjustments.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_run_estimate(
+    tp: &Throughput,
+    device: DeviceId,
+    config: &folo_api::TrainConfig,
+    options: &crate::store::RunOptions,
+    close_mosaic_epochs: u32,
+    train_images: u64,
+    val_images: u64,
+    cli: folo_api::CliCommand,
+    cloud: Option<(&folo_api::CloudOffer, f32)>,
+) -> folo_api::RunEstimate {
+    let mut estimate = tp.estimate(&EstimateInput {
+        device,
+        arch: config.arch,
+        imgsz: config.imgsz,
+        amp: config.amp,
+        batch: config.batch,
+        epochs: config.epochs,
+        mosaic: config.augment.mosaic > 0.0,
+        close_mosaic_epochs,
+        train_images,
+        val_images: if val_images == 0 { train_images } else { val_images },
+    });
+    estimate.cli =
+        crate::cli::with_swarm_options(cli, config, options.arch.as_deref(), options.max_preempt_retries)
+            .ok()
+            .map(|c| c.cli);
+    if let Some(c) = config.compute.as_ref().filter(|c| c.swarm_size > 1) {
+        return crate::cloud::swarm_estimate(estimate, c.swarm_size, config.device == "hybrid");
+    }
+    match cloud {
+        Some((offer, max_hours)) => crate::cloud::cloud_estimate(estimate, offer, max_hours),
+        None => estimate,
+    }
+}
+
 #[cfg(test)]
 mod tests;

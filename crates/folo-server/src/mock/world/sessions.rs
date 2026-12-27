@@ -5,75 +5,48 @@ use std::time::Instant;
 
 use axum::http::StatusCode;
 use folo_api::{
-    CreateWorldSession, WorldActionSpace, WorldArch, WorldOdeSolver, WorldResetRequest, WorldRolloutRequest,
-    WorldRolloutResponse, WorldSession, WorldSessionInit, WorldStepFormat, WorldStepRequest,
-    WorldStepResponse,
+    CreateWorldSession, WorldOdeSolver, WorldResetRequest, WorldRolloutRequest, WorldRolloutResponse,
+    WorldSession, WorldSessionInit, WorldStepFormat, WorldStepRequest, WorldStepResponse,
 };
-use folo_data::world::{ActionSpace, DoneFlag, EnvConfig, Environment, create_env};
+use folo_data::world::{ActionSpace, EnvConfig, Environment, create_env};
 
 use crate::error::{Error, Result};
 use crate::store::ImageData;
-use crate::util::{rfc3339, unix_now};
+use crate::util::{lock_m, rfc3339, unix_now};
 use crate::world::envs::canonical_env;
 use crate::world::sessions::{
-    BoundedSessionPool, MAX_WORLD_SESSIONS, RolloutSpec, SESSION_IDLE_TTL, SessionActivity, SessionFrames,
-    SessionTarget, decode_init_base64, format_session_frame, parse_session_target, run_rollout_branches,
-    validate_rollout_actions, validate_rollout_bounds, validate_step_repeat,
+    BoundedSessionPool, MAX_WORLD_SESSIONS, SESSION_IDLE_TTL, SessionActivity, SessionFrames, SessionHeader,
+    SessionTarget, decode_init_base64, is_terminal_done, parse_session_target, run_rollout_branches,
+    validate_rollout_actions, validate_rollout_bounds, validate_sample_overrides, validate_step_repeat,
 };
 use crate::world::{
-    action_space_to_data, encode_png, err_episode_not_found, err_invalid_config, parse_solver,
-    validate_action,
+    action_space_to_data, encode_png, err_episode_not_found, err_invalid_config, validate_action,
 };
 
 use super::MockWorlds;
 
 pub(super) struct MockSession {
-    id: String,
-    model_id: String,
-    arch: WorldArch,
-    size: [u32; 2],
-    memory_channels: u32,
-    latent_space: bool,
-    action_space: WorldActionSpace,
-    data_action_space: ActionSpace,
+    h: SessionHeader,
     denoise_steps: u32,
     solver: WorldOdeSolver,
-    predict_reward: bool,
-    predict_done: bool,
-    created: String,
     model_env_name: String,
     env: Box<dyn Environment>,
     step: u64,
-    original_init: WorldSessionInit,
-    original_seed: u64,
-    frames: SessionFrames,
-    last_used: Instant,
 }
 
 impl SessionActivity for MockSession {
+    fn touch(&mut self) -> Instant {
+        self.h.last_used = Instant::now();
+        self.h.last_used
+    }
     fn last_used(&self) -> Instant {
-        self.last_used
+        self.h.last_used
     }
 }
 
 impl MockSession {
     fn to_api(&self, format: WorldStepFormat) -> WorldSession {
-        WorldSession {
-            id: self.id.clone(),
-            model_id: self.model_id.clone(),
-            arch: self.arch,
-            resolution: self.size[0].max(self.size[1]),
-            action_space: self.action_space.clone(),
-            denoise_steps: self.denoise_steps,
-            solver: self.solver,
-            step: self.step,
-            created: self.created.clone(),
-            frame: self.frames.current_frame(&self.id, self.size, self.step, format),
-            width: Some(self.size[0]),
-            height: Some(self.size[1]),
-            memory_channels: self.memory_channels,
-            latent_space: self.latent_space,
-        }
+        self.h.to_api(self.step, self.denoise_steps, self.solver, format)
     }
 }
 
@@ -134,7 +107,7 @@ impl MockWorlds {
         let entry = match parse_session_target(&req)? {
             SessionTarget::Run { id: run_id, checkpoint } => {
                 let r = self.find_run(run_id)?;
-                let run = r.state.lock().unwrap_or_else(|p| p.into_inner()).run.clone();
+                let run = lock_m(&r.state).run.clone();
                 if !run.has_checkpoint {
                     return Err(Error::new(
                         StatusCode::NOT_FOUND,
@@ -157,18 +130,9 @@ impl MockWorlds {
                 entry
             }
         };
-        let solver = match req.solver {
-            Some(s) => {
-                parse_solver(s)?;
-                s
-            }
-            None => entry.model.solver,
-        };
-        let denoise_steps = match req.denoise_steps {
-            Some(n) if (1..=128).contains(&n) => n,
-            Some(_) => return Err(err_invalid_config("denoise_steps must be in 1..=128")),
-            None => entry.model.denoise_steps,
-        };
+        let (denoise_opt, _) = validate_sample_overrides(req.denoise_steps, req.solver)?;
+        let solver = req.solver.unwrap_or(entry.model.solver);
+        let denoise_steps = denoise_opt.unwrap_or(entry.model.denoise_steps);
 
         let data_action_space = action_space_to_data(&entry.model.action_space)?;
         let size = [
@@ -180,26 +144,28 @@ impl MockWorlds {
         let seed_key = entry.model.id.clone();
         Ok(self.sessions.commit(slot, &seed_key, |id| {
             let sess = MockSession {
-                id,
-                model_id: entry.model.id,
-                arch: entry.model.arch,
-                size,
-                memory_channels: entry.model.memory_channels,
-                latent_space: entry.model.latent_space,
-                action_space: entry.model.action_space,
-                data_action_space,
+                h: SessionHeader {
+                    id,
+                    model_id: entry.model.id,
+                    arch: entry.model.arch,
+                    size,
+                    memory_channels: entry.model.memory_channels,
+                    latent_space: entry.model.latent_space,
+                    action_space: entry.model.action_space,
+                    data_action_space,
+                    predict_reward: entry.model.predict_reward,
+                    predict_done: entry.model.predict_done,
+                    created: rfc3339(unix_now()),
+                    original_init: req.init,
+                    original_seed: req.seed,
+                    frames: SessionFrames::new(initial_png),
+                    last_used: Instant::now(),
+                },
                 denoise_steps,
                 solver,
-                predict_reward: entry.model.predict_reward,
-                predict_done: entry.model.predict_done,
-                created: rfc3339(unix_now()),
                 model_env_name: entry.env_name,
                 env,
                 step: 0,
-                original_init: req.init,
-                original_seed: req.seed,
-                frames: SessionFrames::new(initial_png),
-                last_used: Instant::now(),
             };
             let api = sess.to_api(req.format);
             (sess, api)
@@ -207,58 +173,40 @@ impl MockWorlds {
     }
 
     pub(super) fn get_session_impl(&self, id: &str) -> Result<WorldSession> {
-        let handle = self.sessions.lookup(id)?;
-        let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
-        s.last_used = Instant::now();
-        Ok(s.to_api(WorldStepFormat::Url))
+        self.sessions.with(id, |s| Ok(s.to_api(WorldStepFormat::Url)))
     }
 
     pub(super) fn step_session_impl(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse> {
         validate_step_repeat(req.steps)?;
-        if let Some(s) = req.solver {
-            parse_solver(s)?;
-        }
-        if let Some(n) = req.denoise_steps
-            && !(1..=128).contains(&n)
-        {
-            return Err(err_invalid_config("denoise_steps must be in 1..=128"));
-        }
-        let handle = self.sessions.lookup(id)?;
-        let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
-        s.last_used = Instant::now();
-        let action = validate_action(&s.data_action_space, &req.action)?;
-
-        let t0 = Instant::now();
-        let mut last = None;
-        for _ in 0..req.steps {
-            last = Some(s.env.step(&action));
-            s.step += 1;
-        }
-        let out = last.expect("steps >= 1");
-        let png = encode_png(&out.frame)?;
-        let latency_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let key = s.frames.push_current(png.clone());
-        let frame = format_session_frame(&s.id, s.size, s.step, &key, &png, req.format);
-        Ok(WorldStepResponse {
-            session_id: s.id.clone(),
-            step: s.step,
-            frame,
-            reward: s.predict_reward.then_some(out.reward),
-            done: s.predict_done.then_some(matches!(out.done, DoneFlag::Terminated | DoneFlag::Truncated)),
-            latency_ms,
+        validate_sample_overrides(req.denoise_steps, req.solver)?;
+        self.sessions.with(id, |s| {
+            let action = validate_action(&s.h.data_action_space, &req.action)?;
+            let t0 = Instant::now();
+            let mut last = None;
+            for _ in 0..req.steps {
+                last = Some(s.env.step(&action));
+                s.step += 1;
+            }
+            let out = last.expect("steps >= 1");
+            let png = encode_png(&out.frame)?;
+            let latency_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let (reward, done) = (
+                s.h.predict_reward.then_some(out.reward),
+                s.h.predict_done.then_some(is_terminal_done(out.done)),
+            );
+            Ok(s.h.finish_step(s.step, png, req.format, reward, done, latency_ms))
         })
     }
 
     pub(super) fn reset_session_impl(&self, id: &str, req: WorldResetRequest) -> Result<WorldSession> {
-        let handle = self.sessions.lookup(id)?;
-        let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
-        s.last_used = Instant::now();
-        let init = req.init.unwrap_or_else(|| s.original_init.clone());
-        let seed = req.seed.unwrap_or(s.original_seed);
-        let (env, png) = self.init_mock_env(&s.model_env_name, &s.data_action_space, s.size, &init, seed)?;
-        (s.env, s.step) = (env, 0);
-        s.frames.push_current(png);
-        Ok(s.to_api(req.format))
+        self.sessions.with(id, |s| {
+            let (init, seed, format) = s.h.reset_target(req);
+            let (env, png) =
+                self.init_mock_env(&s.model_env_name, &s.h.data_action_space, s.h.size, &init, seed)?;
+            (s.env, s.step) = (env, 0);
+            s.h.frames.push_current(png);
+            Ok(s.to_api(format))
+        })
     }
 
     pub(super) fn rollout_session_impl(
@@ -267,66 +215,34 @@ impl MockWorlds {
         req: WorldRolloutRequest,
     ) -> Result<WorldRolloutResponse> {
         validate_rollout_bounds(&req.branches)?;
-        if let Some(s) = req.solver {
-            parse_solver(s)?;
-        }
-        if let Some(n) = req.denoise_steps
-            && !(1..=128).contains(&n)
-        {
-            return Err(err_invalid_config("denoise_steps must be in 1..=128"));
-        }
-        let handle = self.sessions.lookup(id)?;
-        let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
-        s.last_used = Instant::now();
-        let validated = validate_rollout_actions(&s.data_action_space, &req.branches)?;
-        let spec = RolloutSpec {
-            session_id: &s.id.clone(),
-            size: s.size,
-            start_step: s.step,
-            start_seq: s.frames.seq,
-            format: req.format,
-            predict_reward: s.predict_reward,
-            predict_done: s.predict_done,
-        };
-        let t0 = Instant::now();
-        let (branches, next_seq, staged) = run_rollout_branches(
-            &spec,
-            &validated,
-            |fork: &mut Box<dyn Environment>, acts, emit| {
-                for (offset, act) in acts.iter().enumerate() {
-                    let out = fork.step(act);
-                    let png = if req.format == WorldStepFormat::None {
-                        Vec::new()
-                    } else {
-                        encode_png(&out.frame)?
-                    };
-                    emit(
-                        offset,
-                        png,
-                        out.reward,
-                        matches!(out.done, DoneFlag::Terminated | DoneFlag::Truncated),
-                    );
-                }
-                Ok(())
-            },
-            || Ok(s.env.clone_box()),
-        )?;
-        if req.format == WorldStepFormat::Url {
-            s.frames.commit_staged(next_seq, staged);
-        }
-        Ok(WorldRolloutResponse {
-            session_id: s.id.clone(),
-            start_step: s.step,
-            branches,
-            latency_ms: t0.elapsed().as_secs_f64() * 1e3,
+        validate_sample_overrides(req.denoise_steps, req.solver)?;
+        self.sessions.with(id, |s| {
+            let validated = validate_rollout_actions(&s.h.data_action_space, &req.branches)?;
+            let spec = s.h.rollout_spec(s.step, req.format);
+            let t0 = Instant::now();
+            let batch = run_rollout_branches(
+                &spec,
+                &validated,
+                |fork: &mut Box<dyn Environment>, acts, emit| {
+                    for (offset, act) in acts.iter().enumerate() {
+                        let out = fork.step(act);
+                        let png = if req.format == WorldStepFormat::None {
+                            Vec::new()
+                        } else {
+                            encode_png(&out.frame)?
+                        };
+                        emit(offset, png, out.reward, is_terminal_done(out.done));
+                    }
+                    Ok(())
+                },
+                || Ok(s.env.clone_box()),
+            )?;
+            Ok(s.h.finish_rollout(s.step, req.format, batch, t0))
         })
     }
 
     pub(super) fn session_frame_impl(&self, id: &str, key: &str) -> Result<ImageData> {
-        let handle = self.sessions.lookup(id)?;
-        let mut s = handle.lock().unwrap_or_else(|p| p.into_inner());
-        s.last_used = Instant::now();
-        s.frames.get(id, key)
+        self.sessions.with(id, |s| s.h.frames.get(id, key))
     }
 
     pub(super) fn delete_session_impl(&self, id: &str) -> Result<()> {

@@ -28,7 +28,7 @@ use crate::engine;
 use crate::error::{Error, Result};
 use crate::index::{requested_path, write_atomic};
 use crate::store::{Weights, WeightsFormat, check_run_name, weights_file_name};
-use crate::util::{fnv1a, rfc3339, short_id, slug};
+use crate::util::{fnv1a, lock_m, remove_file_if_exists, rfc3339, short_id, slug};
 
 use super::datasets::WorldDatasets;
 use super::runs::{WorldRuns, world_run_model_id};
@@ -101,13 +101,7 @@ impl WorldModels {
         let src = PathBuf::from(&path_str);
         check_guard(&src)?;
 
-        let stem = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(n) => {
-                check_run_name(n)?;
-                slug(n, "world-model")
-            }
-            None => slug(src.file_stem().and_then(|s| s.to_str()).unwrap_or("world-model"), "world-model"),
-        };
+        let stem = slug(&resolve_display_name(req.name.as_deref(), &src, "world-model")?, "world-model");
         let req_vae_id = parse_vae_id_opt(req.vae_id.as_deref())?;
         let mut src_file = open_regular_file(&src)?;
         std::fs::create_dir_all(&self.models_dir)
@@ -129,44 +123,27 @@ impl WorldModels {
             }
             let header = Container::read_header(&tmp)
                 .map_err(|e| invalid_weights_err(format!("not a readable .folo weights file: {e}")))?;
-            let (task, model_params, _) = parse_header_meta(&header);
-            let vae_link = match task {
-                Some(WORLD_VAE_TASK) => {
-                    if req_vae_id.is_some() {
-                        return Err(err_invalid_config(
-                            "vae_id is only valid when registering a latent `world` model",
-                        ));
-                    }
+            let (validated, _, _) = validate_registered_world_header(
+                &header,
+                req_vae_id.as_deref(),
+                || {
                     load_world_vae(&tmp)
-                        .map_err(|e| invalid_weights_err(format!("invalid world-vae weights: {e}")))?;
-                    None
-                }
-                Some("world") => {
-                    let world_meta = inspect_world_meta(&tmp)
-                        .map_err(|e| invalid_weights_err(format!("invalid world weights: {e}")))?;
-                    if model_params == 0 {
-                        return Err(invalid_weights_err("world weights file contains no model tensors"));
-                    }
-                    match req_vae_id {
-                        Some(vid) => {
-                            if !world_meta.model.latent_space {
-                                return Err(err_invalid_config(
-                                    "vae_id is only valid when registering a latent-space world model",
-                                ));
-                            }
-                            let (vpath, vmeta) = self.resolve_vae(&vid)?;
-                            check_vae_compat(&world_meta, &vid, &vmeta.vae)?;
-                            Some((vid.clone(), read_model_bytes(&vpath, &vid)?))
-                        }
-                        None => None,
-                    }
-                }
-                other => {
-                    return Err(invalid_weights_err(format!(
-                        "expected a `world` or `{WORLD_VAE_TASK}` .folo file, got folo.task = {}",
-                        other.unwrap_or("<missing>")
-                    )));
-                }
+                        .map(|_| ())
+                        .map_err(|e| invalid_weights_err(format!("invalid world-vae weights: {e}")))
+                },
+                || {
+                    inspect_world_meta(&tmp)
+                        .map_err(|e| invalid_weights_err(format!("invalid world weights: {e}")))
+                },
+                |meta, vid| {
+                    let (vpath, vmeta) = self.resolve_vae(vid)?;
+                    check_vae_compat(meta, vid, &vmeta.vae)?;
+                    Ok((vid.to_string(), read_model_bytes(&vpath, vid)?))
+                },
+            )?;
+            let vae_link = match validated {
+                ValidatedWorldWeights::Flow(_, link) => link,
+                ValidatedWorldWeights::Vae(()) => None,
             };
             let out_path = folo_nn::io::publish_free(&tmp, name).map_err(creating)?;
             Ok((out_path, vae_link))
@@ -205,16 +182,27 @@ impl WorldModels {
         }
     }
 
-    pub(crate) fn resolve_model_vae_path(&self, mref: &WorldModelRef) -> Result<PathBuf> {
-        if let Some(ref p) = mref.vae_path
+    /// Resolve the optional VAE reference associated with a world model.
+    pub(crate) fn resolve_vae_for(
+        &self,
+        model_id: &str,
+        vae_id: Option<&str>,
+        vae_path: Option<&Path>,
+    ) -> Result<PathBuf> {
+        if let Some(p) = vae_path
             && is_regular_file(p)
         {
-            return Ok(p.clone());
+            return Ok(p.to_path_buf());
         }
-        let vae_id = mref.vae_id.as_deref().ok_or_else(|| {
-            err_invalid_config(format!("latent world model '{}' has no associated `vae_id`", mref.model.id))
+        let vae_id = vae_id.ok_or_else(|| {
+            err_invalid_config(format!("latent world model '{model_id}' has no associated `vae_id`"))
         })?;
         self.resolve_vae_path(vae_id)
+    }
+
+    /// Find the codec file required by a stored latent model reference.
+    pub(crate) fn resolve_model_vae_path(&self, mref: &WorldModelRef) -> Result<PathBuf> {
+        self.resolve_vae_for(&mref.model.id, mref.vae_id.as_deref(), mref.vae_path.as_deref())
     }
 
     pub(crate) fn resolve(&self, id: &str) -> Result<WorldModelRef> {
@@ -596,7 +584,7 @@ impl WorldModels {
     }
 
     fn set_vae_link(&self, fname: &str, vae_id: &str) -> Result<()> {
-        let _guard = self.vae_links_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = lock_m(&self.vae_links_lock);
         let mut links = self.read_vae_links();
         links.insert(fname.to_string(), vae_id.to_string());
         let path = self.vae_links_path();
@@ -604,7 +592,7 @@ impl WorldModels {
     }
 
     fn remove_vae_link(&self, fname: &str) {
-        let _guard = self.vae_links_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = lock_m(&self.vae_links_lock);
         let mut links = self.read_vae_links();
         if links.remove(fname).is_some()
             && let Ok(bytes) = serde_json::to_vec_pretty(&links)
@@ -649,6 +637,74 @@ pub(crate) use super::{
     check_guard, empty_split_eval_err, fallback_action_space, invalid_weights_err, open_regular_file,
     parse_vae_id_opt, read_model_bytes,
 };
+
+/// Choose a validated model name from the supplied name, file path or fallback.
+pub(crate) fn resolve_display_name(given: Option<&str>, path: &Path, fallback: &str) -> Result<String> {
+    match given.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => {
+            check_run_name(n)?;
+            Ok(n.to_string())
+        }
+        None => Ok(path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback)
+            .to_string()),
+    }
+}
+
+/// Validated codec weights or flow metadata with an optional latent codec.
+pub(crate) enum ValidatedWorldWeights<V, L> {
+    Vae(V),
+    Flow(WorldWeightsMeta, Option<L>),
+}
+
+/// Validates a `.folo` container header for world model or spatial VAE registration.
+pub(crate) fn validate_registered_world_header<V, L>(
+    header: &Container,
+    req_vae_id: Option<&str>,
+    load_vae: impl FnOnce() -> Result<V>,
+    load_world: impl FnOnce() -> Result<WorldWeightsMeta>,
+    check_vae: impl FnOnce(&WorldWeightsMeta, &str) -> Result<L>,
+) -> Result<(ValidatedWorldWeights<V, L>, u64, Option<ModelPrecision>)> {
+    let (task, params, precision) = parse_header_meta(header);
+    let validated = match task {
+        Some(WORLD_VAE_TASK) => {
+            if req_vae_id.is_some() {
+                return Err(err_invalid_config(
+                    "vae_id is only valid when registering a latent `world` model",
+                ));
+            }
+            ValidatedWorldWeights::Vae(load_vae()?)
+        }
+        Some("world") => {
+            let meta = load_world()?;
+            if params == 0 {
+                return Err(invalid_weights_err("world weights file contains no model tensors"));
+            }
+            let link = match req_vae_id {
+                Some(vid) => {
+                    if !meta.model.latent_space {
+                        return Err(err_invalid_config(
+                            "vae_id is only valid when registering a latent-space world model",
+                        ));
+                    }
+                    Some(check_vae(&meta, vid)?)
+                }
+                None => None,
+            };
+            ValidatedWorldWeights::Flow(meta, link)
+        }
+        other => {
+            return Err(invalid_weights_err(format!(
+                "expected a `world` or `{WORLD_VAE_TASK}` .folo file, got folo.task = {}",
+                other.unwrap_or("<missing>")
+            )));
+        }
+    };
+    Ok((validated, params, precision))
+}
 
 pub(crate) fn parse_header_meta(header: &Container) -> (Option<&str>, u64, Option<ModelPrecision>) {
     let map = header.metadata.as_ref();
@@ -811,14 +867,6 @@ pub(crate) fn load_latent_world_model(
         vae.to_device(device).map_err(engine::nn_error)?;
     }
     LatentFlowWorldModel::new(model, vae).map_err(world_error)
-}
-
-fn remove_file_if_exists(p: &Path) -> Result<()> {
-    match std::fs::remove_file(p) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::io(format!("removing {}: {e}", p.display()))),
-    }
 }
 
 fn eval_with_engine<W: folo_world::WorldModel>(

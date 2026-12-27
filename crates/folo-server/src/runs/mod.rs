@@ -6,6 +6,7 @@ mod entry;
 mod history;
 mod queue;
 pub use queue::CheckpointSnapshot;
+pub(crate) use queue::{not_queued_err, queue_move_log};
 mod registry;
 mod resume;
 pub(crate) mod train;
@@ -296,7 +297,7 @@ impl<Job, Entry> TrainingQueue<Job, Entry> {
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Pending<Job>> {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner())
+        crate::util::lock_m(&self.pending)
     }
 
     pub(crate) fn notify(&self) {
@@ -310,7 +311,7 @@ impl<Job, Entry> TrainingQueue<Job, Entry> {
         kind: &str,
         work: fn(Arc<S>),
     ) -> Result<()> {
-        let mut started = self.started.lock().unwrap_or_else(|p| p.into_inner());
+        let mut started = crate::util::lock_m(&self.started);
         if !*started {
             let me = service.clone();
             std::thread::Builder::new()
@@ -327,16 +328,16 @@ impl<Job, Entry> TrainingQueue<Job, Entry> {
         while !q.shutdown {
             if let Some(job) = q.runs.pop_front() {
                 // Publish the active entry before unlocking so shutdown cannot miss it.
-                *self.active.lock().unwrap_or_else(|p| p.into_inner()) = Some(entry(&job).clone());
+                *crate::util::lock_m(&self.active) = Some(entry(&job).clone());
                 return Some(job);
             }
-            q = self.wake.wait(q).unwrap_or_else(|p| p.into_inner());
+            q = self.wake.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         None
     }
 
     pub(crate) fn finish(&self) {
-        *self.active.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *crate::util::lock_m(&self.active) = None;
         self.idle.notify_all();
     }
 
@@ -351,7 +352,7 @@ impl<Job, Entry> TrainingQueue<Job, Entry> {
     }
 
     pub(crate) fn stop_active(&self, stop: impl FnOnce(&Entry)) {
-        if let Some(e) = self.active.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        if let Some(e) = crate::util::lock_m(&self.active).clone() {
             stop(&e);
         }
     }
@@ -359,12 +360,12 @@ impl<Job, Entry> TrainingQueue<Job, Entry> {
     pub(crate) fn wait_idle(&self, wait: Option<Duration>) {
         if let Some(wait) = wait {
             let t0 = Instant::now();
-            let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            let mut active = crate::util::lock_m(&self.active);
             while active.is_some() && t0.elapsed() < wait {
                 active = self
                     .idle
                     .wait_timeout(active, Duration::from_millis(50))
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .0;
             }
         }

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use axum::http::StatusCode;
 use folo_api::{CreateUpload, DatasetFormat, Upload, UploadKind};
 
 use crate::error::{Error, Result};
-use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
+use crate::util::{fnv1a, lock_m, rfc3339, unique_id, unix_now};
 
 use fingerprints::Fingerprints;
 pub use fingerprints::Known;
@@ -460,10 +460,6 @@ fn remove_dir(dir: &Path) {
     {
         tracing::warn!("removing {}: {e}", dir.display());
     }
-}
-
-fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn spawn_sweeper(uploads: Weak<Uploads>, gate: Arc<SweeperGate>) -> Option<JoinHandle<()>> {

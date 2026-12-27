@@ -1,9 +1,26 @@
 //! Small helpers: single-flight, hashing, seeded RNG, RFC 3339 formatting, and folder helpers.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Acquires a mutex, recovering from poison.
+pub(crate) fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Acquires a read lock, recovering from poison.
+pub(crate) fn read_rw<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Acquires a write lock, recovering from poison.
+pub(crate) fn write_rw<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Single-flight coordination shared by concurrent callers for the same key.
 pub(crate) struct Flight<T> {
@@ -35,7 +52,7 @@ impl<T: Clone> Flight<T> {
     }
 
     pub(crate) fn wait(&self) -> Option<T> {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = lock_m(&self.state);
         #[cfg(test)]
         let mut counted = false;
         loop {
@@ -46,7 +63,7 @@ impl<T: Clone> Flight<T> {
                         self.waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         counted = true;
                     }
-                    st = self.ready.wait(st).unwrap_or_else(|p| p.into_inner());
+                    st = self.ready.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 FlightState::Done(v) => return Some(v.clone()),
                 FlightState::Aborted => return None,
@@ -55,17 +72,177 @@ impl<T: Clone> Flight<T> {
     }
 
     pub(crate) fn finish(&self, value: T) {
-        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = FlightState::Done(value);
+        *lock_m(&self.state) = FlightState::Done(value);
         self.ready.notify_all();
     }
 
     pub(crate) fn abort(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = lock_m(&self.state);
         if matches!(*st, FlightState::Running) {
             *st = FlightState::Aborted;
             self.ready.notify_all();
         }
     }
+}
+
+/// Coordinates concurrent callers computing `key` under `state`: returns a cached hit immediately,
+/// waits on an in-flight leader, or runs `compute` outside the lock with a panic-safe abort guard.
+pub(crate) fn single_flight<S, K, V>(
+    state: &Mutex<S>,
+    key: K,
+    mut lookup: impl FnMut(&mut S, &K) -> Option<V>,
+    mut flights: impl FnMut(&mut S) -> &mut HashMap<K, Arc<Flight<V>>>,
+    mut compute: impl FnMut() -> V,
+    mut commit: impl FnMut(&mut S, &K, &V, bool),
+) -> V
+where
+    K: Eq + std::hash::Hash + Clone,
+    V: Clone,
+{
+    struct Abort<
+        'a,
+        S,
+        K: Eq + std::hash::Hash,
+        V: Clone,
+        F: FnMut(&mut S) -> &mut HashMap<K, Arc<Flight<V>>>,
+    > {
+        state: &'a Mutex<S>,
+        key: K,
+        flight: Arc<Flight<V>>,
+        flights: F,
+        done: bool,
+    }
+    impl<S, K: Eq + std::hash::Hash, V: Clone, F: FnMut(&mut S) -> &mut HashMap<K, Arc<Flight<V>>>> Drop
+        for Abort<'_, S, K, V, F>
+    {
+        fn drop(&mut self) {
+            if !self.done {
+                let mut st = lock_m(self.state);
+                let map = (self.flights)(&mut st);
+                if map.get(&self.key).is_some_and(|c| Arc::ptr_eq(c, &self.flight)) {
+                    map.remove(&self.key);
+                }
+                drop(st);
+                self.flight.abort();
+            }
+        }
+    }
+    loop {
+        let mine = {
+            let mut st = lock_m(state);
+            if let Some(val) = lookup(&mut st, &key) {
+                return val;
+            }
+            let map = flights(&mut st);
+            if let Some(existing) = map.get(&key).cloned() {
+                drop(st);
+                if let Some(res) = existing.wait() {
+                    return res;
+                }
+                continue;
+            }
+            let created = Flight::new();
+            map.insert(key.clone(), created.clone());
+            created
+        };
+        let mut guard =
+            Abort { state, key: key.clone(), flight: mine.clone(), flights: &mut flights, done: false };
+        let outcome = compute();
+        {
+            let mut st = lock_m(guard.state);
+            let map = (guard.flights)(&mut st);
+            let still_active = map.get(&guard.key).is_some_and(|c| Arc::ptr_eq(c, &mine));
+            if still_active {
+                map.remove(&guard.key);
+            }
+            commit(&mut st, &guard.key, &outcome, still_active);
+        }
+        mine.finish(outcome.clone());
+        guard.done = true;
+        return outcome;
+    }
+}
+
+/// Atomic rename retry policy shared by store metadata files.
+pub(crate) const STORE_RETRY: folo_nn::io::RenameRetry = folo_nn::io::RenameRetry::BRIEF;
+
+/// Atomically writes `bytes` to `path` via a sibling temporary file (`private` sets `0o600` + `sync_all`).
+pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = if private {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        opts.open(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+    } else {
+        std::fs::write(&tmp, bytes)
+    };
+    written.and_then(|()| folo_nn::io::rename_over_with(&tmp, path, STORE_RETRY).map(drop)).inspect_err(
+        |_| {
+            let _ = std::fs::remove_file(&tmp);
+        },
+    )
+}
+
+/// Walks regular files under `root` and returns `(file_count, total_bytes, fnv1a_content_hash)`.
+pub(crate) fn dir_content_digest(root: &Path) -> Option<(usize, u64, u64)> {
+    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+        let md = entry.metadata().ok()?;
+        let mtime =
+            md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        entries.push((rel, md.len(), mtime));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let (mut total, mut hash) = (0u64, 0xcbf2_9ce4_8422_2325u64);
+    for (rel, len, mtime) in &entries {
+        total = total.saturating_add(*len);
+        hash ^= fnv1a(rel.as_bytes());
+        hash = hash.wrapping_mul(0x0100_0000_01b3) ^ *len;
+        hash = hash.wrapping_mul(0x0100_0000_01b3) ^ (*mtime as u64);
+    }
+    Some((entries.len(), total, hash))
+}
+
+/// Removes `path` (file), ignoring `NotFound`.
+pub(crate) fn remove_file_if_exists(path: &Path) -> crate::error::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(crate::error::Error::io(format!("removing {}: {e}", path.display()))),
+    }
+}
+
+/// Removes `dir` recursively, ignoring `NotFound`.
+pub(crate) fn remove_dir_if_exists(dir: &Path) -> crate::error::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(crate::error::Error::io(format!("removing {}: {e}", dir.display()))),
+    }
+}
+
+/// Formats up to `max` items separated by `", "`, appending `" (+N more)"` if truncated.
+pub(crate) fn fmt_sample_list(items: &[String], max: usize) -> String {
+    let head = items.iter().take(max).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if items.len() > max { format!("{head} (+{} more)", items.len() - max) } else { head }
 }
 
 #[cfg(test)]
@@ -104,6 +281,103 @@ impl Rendezvous {
             }
         }
         st.0 >= 2
+    }
+}
+
+/// Wait up to the test deadline for the given condition.
+#[cfg(test)]
+pub(crate) fn wait_until(cond: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+/// Runs a leader and a waiter concurrently against a single-flight cache, asserting the waiter
+/// parks before releasing the leader. When `panic_leader` is true, the leader unwinds cleanly.
+#[cfg(test)]
+pub(crate) fn run_single_flight_pair<V: Send>(
+    leader: impl FnOnce(&std::sync::Barrier, &std::sync::Barrier) -> V + Send,
+    waiter: impl FnOnce() -> V + Send,
+    is_parked: impl Fn() -> bool,
+    panic_leader: bool,
+) -> (Option<V>, V) {
+    let (entered, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+    std::thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            if panic_leader {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| leader(&entered, &release))).ok()
+            } else {
+                Some(leader(&entered, &release))
+            }
+        });
+        entered.wait();
+        let h2 = s.spawn(waiter);
+        let parked = wait_until(&is_parked);
+        release.wait();
+        let out = (h1.join().unwrap(), h2.join().unwrap());
+        assert!(parked, "waiter did not park in Flight::wait");
+        out
+    })
+}
+
+/// Runs two distinct keys concurrently and asserts they overlap via [`Rendezvous`].
+#[cfg(test)]
+pub(crate) fn run_single_flight_parallel<T: Send + Sync>(keys: [T; 2], f: impl Fn(&T, &Rendezvous) + Sync) {
+    let both = Rendezvous::new();
+    std::thread::scope(|s| {
+        let hs: Vec<_> = keys.iter().map(|k| s.spawn(|| f(k, &both))).collect();
+        hs.into_iter().for_each(|h| h.join().unwrap());
+    });
+}
+
+/// Captures formatted `tracing` output inside `f` and passes a closure reading the captured text.
+#[cfg(test)]
+pub(crate) fn with_captured_logs(f: impl FnOnce(&dyn Fn() -> String)) {
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            lock_m(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Captured::default();
+    let sink = log.clone();
+    let sub = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
+    let read = || String::from_utf8_lossy(&lock_m(&log.0)).into_owned();
+    tracing::subscriber::with_default(sub, || f(&read));
+}
+
+/// Verifies OpenAI strict JSON schema compliance (`additionalProperties: false`, all properties required).
+#[cfg(test)]
+pub(crate) fn assert_openai_strict_schema(v: &serde_json::Value) {
+    if v["type"] == "object" {
+        assert_eq!(v["additionalProperties"], false, "{v}");
+        let props: Vec<&String> =
+            v["properties"].as_object().expect("object must have properties").keys().collect();
+        let req: Vec<&str> = v["required"]
+            .as_array()
+            .expect("object must have required")
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert_eq!(props, req, "{v}");
+        v["properties"].as_object().unwrap().values().for_each(assert_openai_strict_schema);
+    } else if v["type"] == "array" {
+        assert_openai_strict_schema(&v["items"]);
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = v.get(key).and_then(serde_json::Value::as_array) {
+            arr.iter().for_each(assert_openai_strict_schema);
+        }
     }
 }
 

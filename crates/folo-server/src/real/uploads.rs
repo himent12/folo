@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::models::file_model_id;
 use crate::store::{WeightsFormat, weights_file_name};
 use crate::uploads::Finished;
-use crate::util::{claim_dir, fnv1a, slug};
+use crate::util::{claim_dir, dir_content_digest, slug};
 use crate::world::WorldStore as _;
 
 use super::RealStore;
@@ -131,33 +131,8 @@ pub(super) fn model_content_tag(path: &Path) -> Option<String> {
 }
 
 pub(super) fn world_dataset_content_tag(root: &Path) -> Option<String> {
-    let mut files: Vec<(String, u64, u128)> = Vec::new();
-    for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let rel = entry.path().strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
-        let md = entry.metadata().ok()?;
-        let mtime = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        files.push((rel, md.len(), mtime));
-    }
-    if files.is_empty() {
-        return None;
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut total = 0u64;
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for (rel, len, mtime) in &files {
-        total = total.saturating_add(*len);
-        hash ^= fnv1a(rel.as_bytes());
-        hash = hash.wrapping_mul(0x0100_0000_01b3) ^ *len;
-        hash = hash.wrapping_mul(0x0100_0000_01b3) ^ (*mtime as u64);
-    }
-    Some(format!("{}:{}:{hash:016x}", files.len(), total))
+    let (count, total, hash) = dir_content_digest(root)?;
+    Some(format!("{count}:{total}:{hash:016x}"))
 }
 
 fn move_children(from: &Path, to: &Path) -> Result<()> {

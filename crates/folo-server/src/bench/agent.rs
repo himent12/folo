@@ -20,7 +20,7 @@ use super::state::{BenchFile, Slot};
 use super::{AGENT_IMAGES, Benches, invalid};
 use crate::error::{Error, Result};
 use crate::label::agent::{Agent, AgentRequest};
-use crate::label::{AgentImage, BatchState, ScratchDir, agent_jpeg, agent_jpeg_of, check_model, prompt};
+use crate::label::{AgentImage, BatchState, ScratchDir, agent_jpeg, agent_jpeg_of, prompt, resolve_agent};
 use crate::store::Store;
 
 /// Maximum concurrent agent calls per entry.
@@ -29,22 +29,6 @@ pub const PARALLEL: usize = crate::label::DEFAULT_PARALLEL as usize;
 /// Maximum failed image answers allowed before the entry fails (2%, at least 1).
 pub fn allowed_failures(total: usize) -> usize {
     (total / 50).max(1)
-}
-
-pub(super) type ResolvedAgent = (Arc<dyn Agent>, Duration, Option<String>, LabelEffort);
-
-/// Resolves an agent, its transient backoff, and validated `(model, effort)` for entries and plan design.
-pub(super) fn resolve_agent(
-    store: &dyn Store,
-    agent_id: LabelAgentId,
-    model: Option<&str>,
-    effort: Option<LabelEffort>,
-) -> Result<ResolvedAgent> {
-    let model = check_model(model)?;
-    let labeler = store.labeler()?;
-    let (agent, backoff) = (labeler.agent(agent_id)?, labeler.transient_backoff());
-    let (model, effort) = agent.resolve_request(model, effort).map_err(invalid)?;
-    Ok((agent, backoff, model, effort))
 }
 
 /// Starts an agent entry on `slot` and spawns its tracked background thread.
@@ -61,7 +45,8 @@ pub(super) fn start(
     conditions: bool,
     req_id: Option<String>,
 ) -> Result<BenchEntry> {
-    let (agent, backoff, model, effort) = resolve_agent(store, agent_id, model.as_deref(), effort)?;
+    let (agent, backoff, model, effort) =
+        resolve_agent(store, agent_id, model.as_deref(), effort, false, invalid)?;
     let name = name.unwrap_or_else(|| match &model {
         Some(m) => format!("{} ({m})", agent_id.display_name()),
         None => agent_id.display_name().to_string(),

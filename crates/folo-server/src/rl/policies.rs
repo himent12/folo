@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::index::write_atomic;
 use crate::store::{Weights, WeightsFormat, weights_file_name};
-use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
+use crate::util::{fnv1a, lock_m, read_rw, rfc3339, unique_id, unix_now, write_rw};
 
 use super::{err_policy_in_use, err_policy_not_found, omni_error};
 
@@ -90,11 +90,11 @@ impl RlPolicies {
 
     /// Pins saved policy `id` against deletion until the returned [`PolicyPin`] is dropped.
     pub(crate) fn pin(self: &Arc<Self>, id: &str) -> Result<PolicyPin> {
-        let records = self.records.read().unwrap_or_else(|p| p.into_inner());
+        let records = read_rw(&self.records);
         if !records.iter().any(|r| r.policy.id == id) {
             return Err(err_policy_not_found(id));
         }
-        let mut pins = self.pins.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pins = lock_m(&self.pins);
         *pins.entry(id.to_string()).or_insert(0) += 1;
         drop(pins);
         drop(records);
@@ -102,7 +102,7 @@ impl RlPolicies {
     }
 
     fn unpin(&self, id: &str) {
-        let mut pins = self.pins.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pins = lock_m(&self.pins);
         if let Some(count) = pins.get_mut(id) {
             if *count <= 1 {
                 pins.remove(id);
@@ -114,18 +114,17 @@ impl RlPolicies {
 
     /// Lists all saved RL policies, newest first.
     pub fn list(&self) -> Vec<RlPolicy> {
-        let mut policies: Vec<RlPolicy> =
-            self.records.read().unwrap_or_else(|p| p.into_inner()).iter().map(|r| r.policy.clone()).collect();
+        let mut policies: Vec<RlPolicy> = read_rw(&self.records).iter().map(|r| r.policy.clone()).collect();
         policies.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
         policies
     }
 
     pub(crate) fn records(&self) -> Vec<PolicyRecord> {
-        self.records.read().unwrap_or_else(|p| p.into_inner()).clone()
+        read_rw(&self.records).clone()
     }
 
     pub(crate) fn find_record(&self, id: &str) -> Option<PolicyRecord> {
-        self.records.read().unwrap_or_else(|p| p.into_inner()).iter().find(|r| r.policy.id == id).cloned()
+        read_rw(&self.records).iter().find(|r| r.policy.id == id).cloned()
     }
 
     /// Returns one saved RL policy by id.
@@ -145,11 +144,10 @@ impl RlPolicies {
     /// Deletes a saved RL policy and its `.folo` weights file (plus its owned `.omni.folo` backbone
     /// when no other saved policy still references it). Refuses with `409` while pinned by an active run.
     pub fn delete(&self, id: &str) -> Result<()> {
-        let mut guard = self.records.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = write_rw(&self.records);
         let pos = guard.iter().position(|r| r.policy.id == id).ok_or_else(|| err_policy_not_found(id))?;
         {
-            let pins = self.pins.lock().unwrap_or_else(|p| p.into_inner());
-            if pins.get(id).copied().unwrap_or(0) > 0 {
+            if lock_m(&self.pins).get(id).copied().unwrap_or(0) > 0 {
                 return Err(err_policy_in_use(id));
             }
         }
@@ -196,7 +194,7 @@ impl RlPolicies {
             .map_err(|e| Error::io(format!("reading {}: {e}", req.src_weights.display())))?;
         let size_bytes = bytes.len() as u64;
 
-        let mut guard = self.records.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = write_rw(&self.records);
         let seed = fnv1a(req.name.as_bytes()) ^ fnv1a(req.run_id.as_bytes()) ^ unix_now().to_bits();
         let id = unique_id("rlpol", seed, |cand| {
             guard.iter().any(|r| r.policy.id == cand)

@@ -392,7 +392,6 @@ fn registry_format_migration_and_write_ordering() {
 
 #[test]
 fn a_damaged_run_checkpoint_is_warned_about_once() {
-    use std::sync::Mutex;
     let t = TestDir::new("real-damaged-checkpoint");
     let store = RealStore::open(t.join("home"));
     let ds = synthetic(&store, "ckpt");
@@ -403,27 +402,9 @@ fn a_damaged_run_checkpoint_is_warned_about_once() {
     std::fs::write(&path, b"not weights").unwrap();
     assert!(store.stop_run(&id).unwrap().model_id.is_some());
 
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let log = Captured::default();
-    let sink = log.clone();
-    let sub = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
-    let warnings = || {
-        String::from_utf8_lossy(&log.0.lock().unwrap())
-            .lines()
-            .filter(|l| l.contains("skipping") && l.contains("best.folo"))
-            .count()
-    };
-    tracing::subscriber::with_default(sub, || {
+    crate::util::with_captured_logs(|logs| {
+        let warnings =
+            || logs().lines().filter(|l| l.contains("skipping") && l.contains("best.folo")).count();
         for _ in 0..3 {
             assert!(store.list_models().unwrap().iter().all(|m| m.run_id.as_deref() != Some(id.as_str())));
         }

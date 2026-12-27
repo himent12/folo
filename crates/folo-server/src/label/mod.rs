@@ -24,7 +24,7 @@ mod splits;
 mod tree;
 mod validate;
 
-pub(crate) use ask::{BatchState, ScratchDir};
+pub(crate) use ask::{BatchState, ScratchDir, TimedAsk, agent_failed, ask_once_timed, resolve_agent};
 pub use run::{AGENT_IMAGE_SIDE, AgentImage, TRANSIENT_BACKOFF, agent_jpeg, agent_jpeg_of};
 
 use std::path::{Path, PathBuf};

@@ -18,12 +18,12 @@ use folo_world::{
 
 use crate::error::{Error, Result};
 use crate::index::requested_path;
-use crate::store::{Weights, WeightsBody, WeightsFormat, check_run_name, weights_file_name};
-use crate::util::{fnv1a, rfc3339, slug, unique_id, unix_now};
+use crate::store::{Weights, WeightsBody, WeightsFormat, weights_file_name};
+use crate::util::{fnv1a, lock_m, read_rw, rfc3339, slug, unique_id, unix_now, write_rw};
 use crate::world::models::{
-    build_flow_model, build_vae_model, check_guard, check_vae_compat, empty_split_eval_err,
-    invalid_weights_err, open_regular_file, parse_header_meta, parse_vae_id_opt, run_owns_model_id,
-    validate_eval_params,
+    ValidatedWorldWeights, build_flow_model, build_vae_model, check_guard, check_vae_compat,
+    empty_split_eval_err, invalid_weights_err, open_regular_file, parse_vae_id_opt, resolve_display_name,
+    run_owns_model_id, validate_eval_params, validate_registered_world_header,
 };
 use crate::world::{
     RegisterWorldModel, action_space_to_data, err_invalid_config, err_run_active, world_error,
@@ -34,8 +34,7 @@ use super::{MockModelEntry, MockWorlds};
 
 impl MockWorlds {
     pub(super) fn list_models_impl(&self) -> Result<Vec<WorldModel>> {
-        let mut out: Vec<WorldModel> =
-            self.models.read().unwrap_or_else(|p| p.into_inner()).iter().map(|m| m.model.clone()).collect();
+        let mut out: Vec<WorldModel> = read_rw(&self.models).iter().map(|m| m.model.clone()).collect();
         out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
         Ok(out)
     }
@@ -44,18 +43,7 @@ impl MockWorlds {
         let path_str = requested_path(&req.path)?;
         let src = Path::new(&path_str);
         check_guard(src)?;
-        let name = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(n) => {
-                check_run_name(n)?;
-                n.to_string()
-            }
-            None => src
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("world-model")
-                .to_string(),
-        };
+        let name = resolve_display_name(req.name.as_deref(), src, "world-model")?;
         let req_vae_id = parse_vae_id_opt(req.vae_id.as_deref())?;
         let mut bytes = Vec::new();
         open_regular_file(src)?
@@ -64,19 +52,15 @@ impl MockWorlds {
         let byte_len = bytes.len() as u64;
         let header = Container::parse(&bytes)
             .map_err(|e| invalid_weights_err(format!("not a readable .folo weights file: {e}")))?;
-        let (task, params, precision) = parse_header_meta(&header);
-        let (is_vae, vae_config, world_meta) = match task {
-            Some(WORLD_VAE_TASK) => {
-                if req_vae_id.is_some() {
-                    return Err(err_invalid_config(
-                        "vae_id is only valid when registering a latent `world` model",
-                    ));
-                }
+        let (validated, params, precision) = validate_registered_world_header(
+            &header,
+            req_vae_id.as_deref(),
+            || {
                 let (_, vae_meta) = load_world_vae_from_bytes(bytes)
                     .map_err(|e| invalid_weights_err(format!("invalid world-vae weights: {e}")))?;
-                (true, Some(vae_meta.vae), None)
-            }
-            Some("world") => {
+                Ok(vae_meta.vae)
+            },
+            || {
                 let cfg_str = header
                     .metadata
                     .as_ref()
@@ -85,35 +69,26 @@ impl MockWorlds {
                 let meta: WorldWeightsMeta = serde_json::from_str(cfg_str)
                     .map_err(|e| invalid_weights_err(format!("invalid world weights: {e}")))?;
                 meta.validate().map_err(|e| invalid_weights_err(format!("invalid world weights: {e}")))?;
-                if params == 0 {
-                    return Err(invalid_weights_err("world weights file contains no model tensors"));
+                Ok(meta)
+            },
+            |meta, vid| {
+                let vae = self.find_model(vid)?;
+                if !vae.is_vae {
+                    return Err(err_invalid_config(format!(
+                        "vae_id '{vid}' refers to a world flow model, not a `{WORLD_VAE_TASK}` spatial VAE"
+                    )));
                 }
-                if let Some(ref vid) = req_vae_id {
-                    if !meta.model.latent_space {
-                        return Err(err_invalid_config(
-                            "vae_id is only valid when registering a latent-space world model",
-                        ));
-                    }
-                    let vae = self.find_model(vid)?;
-                    if !vae.is_vae {
-                        return Err(err_invalid_config(format!(
-                            "vae_id '{vid}' refers to a world flow model, not a `{WORLD_VAE_TASK}` spatial VAE"
-                        )));
-                    }
-                    if let Some(ref vcfg) = vae.vae_config {
-                        check_vae_compat(&meta, vid, vcfg)?;
-                    }
+                if let Some(ref vcfg) = vae.vae_config {
+                    check_vae_compat(meta, vid, vcfg)?;
                 }
-                (false, None, Some(meta))
-            }
-            other => {
-                return Err(invalid_weights_err(format!(
-                    "expected a `world` or `{WORLD_VAE_TASK}` .folo file, got folo.task = {}",
-                    other.unwrap_or("<missing>")
-                )));
-            }
+                Ok(())
+            },
+        )?;
+        let (is_vae, vae_config, world_meta) = match validated {
+            ValidatedWorldWeights::Vae(cfg) => (true, Some(cfg), None),
+            ValidatedWorldWeights::Flow(meta, _) => (false, None, Some(meta)),
         };
-        let mut list = self.models.write().unwrap_or_else(|p| p.into_inner());
+        let mut list = write_rw(&self.models);
         let id = unique_id("wm", fnv1a(path_str.as_bytes()) ^ unix_now().to_bits(), |c| {
             list.iter().any(|m| m.model.id == c)
         });
@@ -172,9 +147,7 @@ impl MockWorlds {
             has_done: entry.model.predict_done,
             horizon: req.rollout_horizon.unwrap_or(4) as usize,
         });
-        if let Some(m) =
-            self.models.write().unwrap_or_else(|p| p.into_inner()).iter_mut().find(|m| m.model.id == id)
-        {
+        if let Some(m) = write_rw(&self.models).iter_mut().find(|m| m.model.id == id) {
             m.model.eval = Some(report.clone());
         }
         Ok(report)
@@ -197,7 +170,7 @@ impl MockWorlds {
             slug(&entry.model.name, "world-model"),
             slug(&entry.model.id, "model")
         );
-        let mut models = self.models.write().unwrap_or_else(|p| p.into_inner());
+        let mut models = write_rw(&self.models);
         let new_id = unique_id("wm", fnv1a(path.as_bytes()) ^ unix_now().to_bits(), |c| {
             models.iter().any(|m| m.model.id == c)
         });
@@ -215,7 +188,7 @@ impl MockWorlds {
     pub(super) fn model_weights_impl(&self, id: &str) -> Result<Weights> {
         let entry = self.find_model(id)?;
         let bytes = {
-            let mut cache = self.weights_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let mut cache = lock_m(&self.weights_cache);
             if let Some(b) = cache.get(id) {
                 b.clone()
             } else {
@@ -256,17 +229,16 @@ impl MockWorlds {
     }
 
     pub(super) fn delete_model_impl(&self, id: &str) -> Result<()> {
-        for r in self.runs.read().unwrap_or_else(|p| p.into_inner()).iter() {
-            let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
-            if run_owns_model_id(&st.run, id) {
-                return Err(err_run_active(&st.run.id));
+        for r in read_rw(&self.runs).iter() {
+            if run_owns_model_id(&lock_m(&r.state).run, id) {
+                return Err(err_run_active(&r.id));
             }
         }
         let entry = self.find_model(id)?;
         if let Some(ref run_id) = entry.model.run_id
             && let Ok(r) = self.find_run(run_id)
         {
-            let mut st = r.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = lock_m(&r.state);
             if st.run.status.is_active() {
                 return Err(err_run_active(run_id));
             }
@@ -274,8 +246,8 @@ impl MockWorlds {
                 st.run.model_id = None;
             }
         }
-        self.models.write().unwrap_or_else(|p| p.into_inner()).retain(|m| m.model.id != id);
-        self.weights_cache.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        write_rw(&self.models).retain(|m| m.model.id != id);
+        lock_m(&self.weights_cache).remove(id);
         Ok(())
     }
 }

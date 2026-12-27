@@ -501,6 +501,36 @@ pub(super) mod test_util {
         f1
     }
 
+    /// Check that a lagged status stream resumes with the latest snapshot.
+    pub(crate) async fn verify_status_sse_lag_resync<S, B>(
+        status: impl Fn(folo_api::RunStatus) -> SseFrame,
+        log: impl Fn(&str) -> SseFrame,
+        steps: [SseFrame; 2],
+        build: B,
+    ) where
+        S: Stream<Item = SseFrame>,
+        B: Fn(SseFrame, broadcast::Receiver<SseFrame>, Option<crate::store::RunSseResync>) -> S,
+    {
+        use folo_api::{RunStatus, StatusEvent};
+        let [s1, s2] = steps;
+        let frames = verify_sse_lag_resync(
+            4,
+            status(RunStatus::Running),
+            vec![s1, s2, status(RunStatus::Stopping), log("final"), status(RunStatus::Stopped)],
+            log("post-resync"),
+            |initial, rx, sub| {
+                let resync: crate::store::RunSseResync =
+                    Arc::new(move || Some((StatusEvent::new(RunStatus::Stopped, None), sub.as_ref()?()?)));
+                build(initial, rx, Some(resync))
+            },
+        )
+        .await;
+        assert_eq!(frames.iter().map(|f| f.event).collect::<Vec<_>>(), ["status", "log", "status", "log"]);
+        assert!(frames[1].data.contains("5 events dropped"), "{}", frames[1].data);
+        assert_eq!(serde_json::from_str::<StatusEvent>(&frames[2].data).unwrap().status, RunStatus::Stopped);
+        assert!(frames[3].data.contains("post-resync"));
+    }
+
     pub(crate) async fn assert_shared_sse(
         rxs: &mut [broadcast::Receiver<SseFrame>; 3],
         event: &str,
