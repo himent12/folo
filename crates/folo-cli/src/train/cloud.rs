@@ -65,12 +65,11 @@ pub(super) fn reject_explicit_cloud_conn_flags(args: &TrainArgs) -> Result<(), C
 /// Validates cloud-mode arguments before touching disk or the network.
 pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, Option<String>), CliError> {
     if args.hybrid {
-        if args.explicit.iter().any(|s| s == "swarm_size") && args.swarm_size != 2 {
-            return Err(invalid_config("--hybrid requires exactly two GPUs (one local, one Colab)"));
-        }
-        if args.server.is_some() {
-            return Err(invalid_config("--hybrid uses this machine's GPU. Run it without --server"));
-        }
+        invalid_if!(
+            args.explicit.iter().any(|s| s == "swarm_size") && args.swarm_size != 2,
+            "--hybrid requires exactly two GPUs (one local, one Colab)"
+        );
+        invalid_if!(args.server.is_some(), "--hybrid uses this machine's GPU. Run it without --server");
     }
     if args.resume.is_some() {
         return Err(usage_err("--cloud cannot be combined with local checkpoint --resume")

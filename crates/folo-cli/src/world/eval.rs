@@ -20,8 +20,8 @@ use crate::cli::{SplitArg, WorldBenchArgs, WorldEvalArgs};
 use crate::output::{CliError, Out};
 
 use super::rollout::{
-    check_pos_all, check_pos_opt, check_world_sample_args, fmt_opt, merge_json, prepare_world_sample,
-    with_world_model, world_sample_json,
+    check_pos_all, check_world_sample_args, fmt_opt, merge_json, prepare_world_sample, with_world_model,
+    world_sample_json,
 };
 use super::{
     check_action_space_compat, check_non_neg_f32, device_label, invalid_config, load_vae_for_world_model,
@@ -236,7 +236,7 @@ impl WorldEntry for FlowWorldBenchEntry {
 
 pub(super) fn bench(args: WorldBenchArgs, out: Out) -> Result<(), CliError> {
     check_pos_all(&[("--horizon", args.horizon as usize), ("--episodes", args.episodes as usize)])?;
-    check_pos_opt(&[("--denoise-steps", args.denoise_steps)])?;
+    check_pos_all(&[("--denoise-steps", args.denoise_steps)])?;
     check_non_neg_f32("--cfg", args.cfg)?;
 
     let explicit_envs: Vec<String> =

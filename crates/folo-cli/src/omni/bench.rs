@@ -23,8 +23,7 @@ use crate::bench::rt_err;
 use crate::cli::{OmniBenchArgs, OmniBenchBaselineArg};
 use crate::output::{CliError, Out};
 use crate::world::rollout::{
-    check_new_out_file, check_opt_paths, check_pos_all, check_pos_opt, check_unit_all, fmt_opt,
-    write_pretty_json_atomic,
+    check_new_out_file, check_opt_paths, check_pos_all, check_unit_all, fmt_opt, write_pretty_json_atomic,
 };
 use crate::world::{device_label, invalid_config, resolve_world_device, solver_name, validate_env_name};
 
@@ -37,11 +36,12 @@ use super::{
 pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
     check_opt_paths(&[("--vae", args.vae.as_deref()), ("--detector", args.detector.as_deref())])?;
     check_pos_all(&[("--episodes", args.episodes), ("--horizon", args.horizon)])?;
-    check_pos_opt(&[("--denoise-steps", args.denoise_steps)])?;
+    check_pos_all(&[("--denoise-steps", args.denoise_steps)])?;
     check_unit_all(&[("--conf", args.conf), ("--iou", args.iou)])?;
-    if args.detector.is_some() && args.baseline != OmniBenchBaselineArg::Tracker {
-        return Err(invalid_config("--detector can only be used with `--baseline tracker`"));
-    }
+    invalid_if!(
+        args.detector.is_some() && args.baseline != OmniBenchBaselineArg::Tracker,
+        "--detector can only be used with `--baseline tracker`"
+    );
     check_new_out_file(args.out.as_deref(), "pick a new --out JSON path, or delete the existing file first")?;
 
     let stress_conditions = parse_stress_specs(&args.stress)?;
@@ -521,9 +521,10 @@ pub(super) fn parse_stress_specs(specs: &[String]) -> Result<Vec<(String, u8)>, 
     let mut out = Vec::with_capacity(specs.len());
     for raw in specs {
         let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("none") {
-            return Err(invalid_config("`--stress none` cannot be combined with other stress conditions"));
-        }
+        invalid_if!(
+            trimmed.eq_ignore_ascii_case("none"),
+            "`--stress none` cannot be combined with other stress conditions"
+        );
         let (name_raw, sev) = match trimmed.split_once(':') {
             Some((n, s)) => {
                 let sev = s.trim().parse::<u8>().map_err(|_| {

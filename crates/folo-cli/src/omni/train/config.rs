@@ -20,8 +20,8 @@ use crate::cli::{OmniClsLossArg, OmniTrainArgs, bounds};
 use crate::output::CliError;
 use crate::world::train::TrainFlags;
 use crate::world::{
-    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
-    invalid_config, parse_size,
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_optional_path,
+    check_pos, check_unit_f32, invalid_config, parse_size,
 };
 
 use super::super::omni_weights_error;
@@ -34,16 +34,10 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
     check_non_empty_path("--dataset", &args.dataset)?;
     for (flag, opt) in [("--output", &args.output), ("--aux-vision", &args.aux_vision), ("--vae", &args.vae)]
     {
-        if let Some(p) = opt {
-            check_non_empty_path(flag, p)?;
-        }
+        check_optional_path(flag, opt.as_deref())?;
     }
-    if let Some(ep) = args.epochs {
-        check_bound_u64("--epochs", u64::from(ep), bounds::TRAIN_EPOCHS, "in 1..=10000")?;
-    }
-    if let Some(st) = args.steps {
-        check_pos("--steps", st)?;
-    }
+    check_bound_u64("--epochs", args.epochs.map(u64::from), bounds::TRAIN_EPOCHS, "in 1..=10000")?;
+    check_pos("--steps", args.steps)?;
     check_pos("--batch", args.batch as u64)?;
     check_bound_f64("--lr", args.lr, bounds::TRAIN_LR0, "in (0, 10)")?;
     check_bound_u64("--context", args.context as u64, bounds::OMNI_CONTEXT_LEN, "in 1..=64")?;
@@ -71,9 +65,7 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
         ("--flow-straightness-weight", args.flow_straightness_weight),
         ("--jepa-cosine-weight", args.jepa_cosine_weight),
     ] {
-        if let Some(w) = opt {
-            check_non_neg_f32(flag, w)?;
-        }
+        check_non_neg_f32(flag, opt)?;
     }
     for (flag, opt) in [
         ("--box-nwd-weight", args.box_nwd_weight),
@@ -82,21 +74,13 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
         ("--small-entity-knockout-prob", args.small_entity_knockout_prob),
         ("--context-corrupt-prob", args.context_corrupt_prob),
     ] {
-        if let Some(v) = opt {
-            check_unit_f32(flag, v)?;
-        }
+        check_unit_f32(flag, opt)?;
     }
-    if let Some(g) = args.mal_gamma {
-        check_bound_f64("--mal-gamma", f64::from(g), bounds::OMNI_MAL_GAMMA, "in 0..=5")?;
-    }
-    if let Some(a) = args.vfl_alpha {
-        check_bound_f64("--vfl-alpha", f64::from(a), bounds::POSITIVE_FLOAT, "and > 0")?;
-    }
+    check_bound_f64("--mal-gamma", args.mal_gamma.map(f64::from), bounds::OMNI_MAL_GAMMA, "in 0..=5")?;
+    check_bound_f64("--vfl-alpha", args.vfl_alpha.map(f64::from), bounds::POSITIVE_FLOAT, "and > 0")?;
     if let Some(b) = args.qfl_beta {
         check_non_neg_f32("--qfl-beta", b)?;
-        if b > 0.0 && b < 1.0 {
-            return Err(invalid_config(format!("`--qfl-beta` must be 0 or >= 1.0, got {b}")));
-        }
+        invalid_if!(b > 0.0 && b < 1.0, "`--qfl-beta` must be 0 or >= 1.0, got {b}");
     }
     if let (Some(cls), Some(mal)) = (args.cls_loss, args.mal_gamma)
         && cls != OmniClsLossArg::Bce
@@ -109,12 +93,13 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
     }
     check_bound_f64("--encoder-lr-scale", args.encoder_lr_scale, bounds::POSITIVE_FLOAT, "and > 0")?;
     check_bound_f64("--dynamics-lr-scale", args.dynamics_lr_scale, bounds::POSITIVE_FLOAT, "and > 0")?;
-    if let Some(n) = args.aux_vision_every {
-        check_pos("--aux-vision-every", n as u64)?;
-    }
-    if let Some(w) = args.aux_vision_weight {
-        check_bound_f64("--aux-vision-weight", f64::from(w), bounds::POSITIVE_FLOAT, "and > 0")?;
-    }
+    check_pos("--aux-vision-every", args.aux_vision_every.map(|v| v as u64))?;
+    check_bound_f64(
+        "--aux-vision-weight",
+        args.aux_vision_weight.map(f64::from),
+        bounds::POSITIVE_FLOAT,
+        "and > 0",
+    )?;
     if let Some(ref sz) = args.size {
         let _ = parse_size(sz, 32, MAX_OMNI_TRAIN_SIZE, 32)?;
     }

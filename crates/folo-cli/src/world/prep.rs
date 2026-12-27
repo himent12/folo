@@ -109,12 +109,12 @@ pub(super) fn split(args: WorldSplitArgs, out: Out) -> Result<(), CliError> {
     check_out_dir(&args.out, "folo world split --data ./ds --out ./ds_split")?;
     check_unit_f32("--val-fraction", args.val_fraction)?;
     check_unit_f32("--test-fraction", args.test_fraction)?;
-    if args.val_fraction + args.test_fraction > 1.0 + 1e-5 {
-        return Err(invalid_config(format!(
-            "--val-fraction ({}) + --test-fraction ({}) must be <= 1.0",
-            args.val_fraction, args.test_fraction
-        )));
-    }
+    invalid_if!(
+        args.val_fraction + args.test_fraction > 1.0 + 1e-5,
+        "--val-fraction ({}) + --test-fraction ({}) must be <= 1.0",
+        args.val_fraction,
+        args.test_fraction
+    );
     let train_ratio = (1.0 - args.val_fraction - args.test_fraction).max(0.0);
     let cfg = WorldSplitConfig {
         train_ratio,
@@ -126,9 +126,7 @@ pub(super) fn split(args: WorldSplitArgs, out: Out) -> Result<(), CliError> {
 
     let ds = open_world_dataset(&args.data)?;
     let total_episodes = ds.train.len() + ds.val.len() + ds.test.len();
-    if total_episodes == 0 {
-        return Err(invalid_config(format!("cannot split empty world dataset {}", json::path(&args.data))));
-    }
+    invalid_if!(total_episodes == 0, "cannot split empty world dataset {}", json::path(&args.data));
     ensure_empty_output(&args.out)?;
 
     let indices = split_episode_indices(total_episodes, &cfg).map_err(|e| world_data_error(e, &args.out))?;
@@ -182,9 +180,7 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
     check_out_dir(&args.out, "folo world import --src ./rec --out ./ds")?;
     check_bound_f64("--fps", f64::from(args.fps), bounds::POSITIVE_FLOAT, "and > 0")?;
     check_unit_f32("--val-fraction", args.val_fraction)?;
-    if let Some(len) = args.episode_len {
-        check_bound_u64("--episode-len", len as u64, bounds::WORLD_EPISODE_LEN, ">= 2")?;
-    }
+    check_bound_u64("--episode-len", args.episode_len.map(|v| v as u64), bounds::WORLD_EPISODE_LEN, ">= 2")?;
     let target_size = args.size.as_deref().map(|s| parse_size(s, 8, 4096, 1)).transpose()?;
     if !args.src.exists() {
         return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(&args.src)))
@@ -215,11 +211,10 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
         }
         _ => {}
     }
-    if mode != ResolvedImportMode::Video && (args.episode_len.is_some() || args.chunk_overlap.is_some()) {
-        return Err(invalid_config(
-            "--episode-len and --chunk-overlap are only supported with `--mode video`",
-        ));
-    }
+    invalid_if!(
+        mode != ResolvedImportMode::Video && (args.episode_len.is_some() || args.chunk_overlap.is_some()),
+        "--episode-len and --chunk-overlap are only supported with `--mode video`"
+    );
 
     let storage = match args.format {
         WorldFormatArg::Packed => WorldStorage::Packed,

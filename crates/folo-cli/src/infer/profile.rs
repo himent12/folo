@@ -67,9 +67,7 @@ fn check_profile_args(args: &ProfileArgs) -> Result<(), CliError> {
 }
 
 fn check_probe_path(path: &Path) -> Result<(), CliError> {
-    if path.as_os_str().is_empty() {
-        return Err(usage_err("--image path must not be empty"));
-    }
+    usage_if!(path.as_os_str().is_empty(), "--image path must not be empty");
     let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => {
             not_found_err("path_not_found", format!("{} does not exist", folo_api::json::path(path)))

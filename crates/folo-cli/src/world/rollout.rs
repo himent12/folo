@@ -21,29 +21,19 @@ use crate::output::{CliError, ExitCode, Out};
 use crate::output_file::OutputFile;
 
 use super::{
-    check_action_space_compat_raw, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
-    device_label, ensure_parent_dir, extract_transition_action, format_schedule, invalid_config,
-    load_vae_for_world_model, load_world_model, normalize_zero, open_world_dataset, open_world_episode,
-    parse_schedule, probe_env_action_space, resolve_world_device, solver_name, validate_env_name,
-    world_data_error, world_error,
+    check_action_space_compat_raw, check_non_empty_path, check_non_neg_f32, check_optional_path, check_pos,
+    check_unit_f32, device_label, ensure_parent_dir, extract_transition_action, format_schedule,
+    invalid_config, load_vae_for_world_model, load_world_model, normalize_zero, open_world_dataset,
+    open_world_episode, parse_schedule, probe_env_action_space, resolve_world_device, solver_name,
+    validate_env_name, world_data_error, world_error,
 };
 
 const DEFAULT_ROLLOUT_STEPS: usize = 8;
 
-/// Validate that every `(flag, value)` pair is at least `1`.
-pub(crate) fn check_pos_all(pairs: &[(&str, usize)]) -> Result<(), CliError> {
-    for &(flag, val) in pairs {
-        check_pos(flag, val as u64)?;
-    }
-    Ok(())
-}
-
-/// Validate that every present `(flag, Some(value))` pair is at least `1`.
-pub(crate) fn check_pos_opt(pairs: &[(&str, Option<usize>)]) -> Result<(), CliError> {
-    for &(flag, opt) in pairs {
-        if let Some(v) = opt {
-            check_pos(flag, v as u64)?;
-        }
+/// Validate each supplied value in flag order, skipping absent optional flags.
+pub(crate) fn check_pos_all<T: Copy + Into<Option<usize>>>(pairs: &[(&str, T)]) -> Result<(), CliError> {
+    for &(flag, value) in pairs {
+        check_pos(flag, value.into().map(|v| v as u64))?;
     }
     Ok(())
 }
@@ -67,9 +57,7 @@ pub(crate) fn check_non_neg_all(pairs: &[(&str, f32)]) -> Result<(), CliError> {
 /// Validate that every present `(flag, Some(path))` pair is non-empty.
 pub(crate) fn check_opt_paths(pairs: &[(&str, Option<&Path>)]) -> Result<(), CliError> {
     for &(flag, opt) in pairs {
-        if let Some(p) = opt {
-            check_non_empty_path(flag, p)?;
-        }
+        check_optional_path(flag, opt)?;
     }
     Ok(())
 }
@@ -200,14 +188,14 @@ pub(crate) fn check_discount_and_penalty(
     terminal_penalty: f64,
     penalty_bound: &str,
 ) -> Result<(), CliError> {
-    if !bounds::WORLD_DISCOUNT.contains_f64(discount) || (discount as f32) <= 0.0 || (discount as f32) > 1.0 {
-        return Err(invalid_config(format!("--discount must be finite and in (0, 1], got {discount}")));
-    }
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(terminal_penalty) || !(terminal_penalty as f32).is_finite() {
-        return Err(invalid_config(format!(
-            "--terminal-penalty must be finite and {penalty_bound}, got {terminal_penalty}"
-        )));
-    }
+    invalid_if!(
+        !bounds::WORLD_DISCOUNT.contains_f64(discount) || (discount as f32) <= 0.0 || (discount as f32) > 1.0,
+        "--discount must be finite and in (0, 1], got {discount}"
+    );
+    invalid_if!(
+        !bounds::NON_NEGATIVE_FLOAT.contains_f64(terminal_penalty) || !(terminal_penalty as f32).is_finite(),
+        "--terminal-penalty must be finite and {penalty_bound}, got {terminal_penalty}"
+    );
     Ok(())
 }
 
@@ -252,7 +240,7 @@ pub(crate) fn check_world_sample_args(
     cfg: f32,
     cfg_rescale: f32,
 ) -> Result<folo_world::TimeSchedule, CliError> {
-    check_pos_opt(&[("--denoise-steps", denoise_steps)])?;
+    check_pos_all(&[("--denoise-steps", denoise_steps)])?;
     let sched = parse_schedule(schedule)?;
     check_non_neg_f32("--cfg", cfg)?;
     check_unit_f32("--cfg-rescale", cfg_rescale)?;
@@ -445,7 +433,7 @@ pub(crate) fn prepare_dataset_rollout(
 }
 
 pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> {
-    check_pos_opt(&[("--steps", args.steps)])?;
+    check_pos_all(&[("--steps", args.steps)])?;
     let schedule = check_world_sample_args(args.denoise_steps, &args.schedule, args.cfg, args.cfg_rescale)?;
     check_new_out_file(args.out.as_deref(), "pick a new --out path, or delete the existing file first")?;
     let env_name = args.env.as_deref().map(validate_env_name).transpose()?;

@@ -18,7 +18,7 @@ use crate::cli::{OmniPlanArgs, OmniStrategyArg};
 use crate::output::{CliError, Out};
 use crate::world::plan::{SharedWorldModel, build_planner_config_common};
 use crate::world::rollout::{
-    check_discount_and_penalty, check_opt_paths, check_pos_all, check_pos_opt, check_unit_all, fit_frame,
+    check_discount_and_penalty, check_opt_paths, check_pos_all, check_unit_all, fit_frame,
     push_context_window,
 };
 use crate::world::{
@@ -66,14 +66,13 @@ fn check_policy_space(
     expected: &ActionSpace,
     label: &str,
 ) -> Result<(), CliError> {
-    if policy_space != expected {
-        return Err(invalid_config(format!(
-            "policy {} action space ({}) does not match {label} action space ({})",
-            json::path(policy_path),
-            describe_action_space(policy_space),
-            describe_action_space(expected),
-        )));
-    }
+    invalid_if!(
+        policy_space != expected,
+        "policy {} action space ({}) does not match {label} action space ({})",
+        json::path(policy_path),
+        describe_action_space(policy_space),
+        describe_action_space(expected),
+    );
     Ok(())
 }
 
@@ -118,14 +117,13 @@ fn plan_with_model<M: OmniModel + 'static>(
         } else {
             let policy_act_cfg = WorldActionConfig::from_action_space(&ac_meta.action_space)
                 .map_err(|e| omni_error("omni plan", e.into()))?;
-            if policy_act_cfg != model.config().action {
-                return Err(invalid_config(format!(
-                    "policy {} action space ({}) does not match model action config {:?}",
-                    json::path(policy_path),
-                    describe_action_space(&ac_meta.action_space),
-                    model.config().action,
-                )));
-            }
+            invalid_if!(
+                policy_act_cfg != model.config().action,
+                "policy {} action space ({}) does not match model action config {:?}",
+                json::path(policy_path),
+                describe_action_space(&ac_meta.action_space),
+                model.config().action,
+            );
             (ac_meta.action_space.clone(), "image")
         }
     } else {
@@ -308,7 +306,7 @@ fn plan_with_model<M: OmniModel + 'static>(
 fn validate_plan_args(args: &OmniPlanArgs) -> Result<(), CliError> {
     check_opt_paths(&[("--vae", args.vae.as_deref()), ("--policy", args.policy.as_deref())])?;
     check_pos_all(&[("--horizon", args.horizon), ("--steps", args.steps)])?;
-    check_pos_opt(&[
+    check_pos_all(&[
         ("--samples", args.samples),
         ("--beam-width", args.beam_width),
         ("--iterations", args.iterations),
@@ -331,9 +329,10 @@ fn build_planner_config(
         ActionSpace::Continuous { .. } => OmniStrategyArg::Cem,
     });
     let terminal_penalty = args.terminal_penalty + extra_terminal_penalty;
-    if !(terminal_penalty as f32).is_finite() || terminal_penalty < 0.0 {
-        return Err(invalid_config(format!("effective terminal penalty `{terminal_penalty}` is invalid")));
-    }
+    invalid_if!(
+        !(terminal_penalty as f32).is_finite() || terminal_penalty < 0.0,
+        "effective terminal penalty `{terminal_penalty}` is invalid"
+    );
     let mut cfg = build_planner_config_common(
         strategy_arg.to_planner_kind(),
         action_space,
@@ -370,9 +369,7 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
 
     for raw in specs {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(invalid_config("--objective spec must not be empty"));
-        }
+        invalid_if!(trimmed.is_empty(), "--objective spec must not be empty");
         let parts: Vec<&str> = trimmed.split(':').map(str::trim).collect();
         let kind = parts[0].to_ascii_lowercase().replace('_', "-");
         let opt_w = |rest: &[&str], label: &str, expected: &str| -> Result<f32, CliError> {

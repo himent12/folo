@@ -1,5 +1,22 @@
 //! The `folo` command-line tool (`docs/CLI.md`): parses args, dispatches subcommands, and initializes caches.
 
+// Keep error construction on the failing path, including formatting dynamic flag values.
+macro_rules! invalid_if {
+    ($condition:expr, $($message:tt)+) => {
+        if $condition {
+            return Err($crate::output::invalid_config(format!($($message)+)));
+        }
+    };
+}
+
+macro_rules! usage_if {
+    ($condition:expr, $($message:tt)+) => {
+        if $condition {
+            return Err($crate::output::usage_err(format!($($message)+)));
+        }
+    };
+}
+
 mod bench;
 mod cloud;
 mod coco;

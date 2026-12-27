@@ -70,9 +70,10 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             .hint("symbolic batch makes the batch dimension dynamic; leave out --batch"));
     }
     for (flag, val) in [("--batch", args.batch), ("--max-det", Some(args.max_det))] {
-        if val.is_some_and(|v| !bounds::POSITIVE_INT.contains_u64(v as u64)) {
-            return Err(usage_err(format!("{flag} must be at least 1")));
-        }
+        usage_if!(
+            val.is_some_and(|v| !bounds::POSITIVE_INT.contains_u64(v as u64)),
+            "{flag} must be at least 1"
+        );
     }
     if let Some(imgsz) = args.imgsz
         && onnx

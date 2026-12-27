@@ -19,8 +19,7 @@ use crate::cli::{WorldPlanArgs, WorldPlannerArg, bounds};
 use crate::output::{CliError, Out};
 
 use super::rollout::{
-    check_discount_and_penalty, check_pos_all, check_pos_opt, fit_frame, push_context_window,
-    with_world_model,
+    check_discount_and_penalty, check_pos_all, fit_frame, push_context_window, with_world_model,
 };
 use super::{
     check_action_space_compat, device_label, invalid_config, list_frame_files, load_rgb_image,
@@ -172,26 +171,26 @@ fn validate_plan_args(args: &WorldPlanArgs) -> Result<(), CliError> {
         ("--steps", args.steps),
         ("--episodes", args.episodes),
     ])?;
-    check_pos_opt(&[
+    check_pos_all(&[
         ("--branches", args.branches),
         ("--beam-width", args.beam_width),
         ("--iterations", args.iterations),
         ("--elites", args.elites),
         ("--denoise-steps", args.denoise_steps),
     ])?;
-    if !bounds::POSITIVE_FLOAT.contains_f64(args.temperature)
-        || (args.temperature as f32) <= 0.0
-        || !(args.temperature as f32).is_finite()
-    {
-        return Err(invalid_config(format!(
-            "--temperature must be finite and > 0 in f32, got {}",
-            args.temperature
-        )));
-    }
+    invalid_if!(
+        !bounds::POSITIVE_FLOAT.contains_f64(args.temperature)
+            || (args.temperature as f32) <= 0.0
+            || !(args.temperature as f32).is_finite(),
+        "--temperature must be finite and > 0 in f32, got {}",
+        args.temperature
+    );
     check_discount_and_penalty(args.discount, args.terminal_penalty, ">= 0 in f32")?;
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(args.cfg) || !(args.cfg as f32).is_finite() {
-        return Err(invalid_config(format!("--cfg must be finite and >= 0 in f32, got {}", args.cfg)));
-    }
+    invalid_if!(
+        !bounds::NON_NEGATIVE_FLOAT.contains_f64(args.cfg) || !(args.cfg as f32).is_finite(),
+        "--cfg must be finite and >= 0 in f32, got {}",
+        args.cfg
+    );
     Ok(())
 }
 

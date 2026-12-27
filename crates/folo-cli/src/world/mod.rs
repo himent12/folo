@@ -36,7 +36,8 @@ use serde_json::{Value, json};
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::cli::bounds::{self, NumericBounds};
 use crate::cli::{WorldCheckArgs, WorldCommand, WorldStatsArgs};
-use crate::output::{CliError, ExitCode, Out};
+pub(crate) use crate::output::invalid_config;
+use crate::output::{CliError, Out};
 
 /// Dispatches `folo world <subcommand>`.
 pub fn run(cmd: WorldCommand, out: Out) -> Result<(), CliError> {
@@ -389,22 +390,13 @@ pub(crate) fn parse_size(spec: &str, min: u32, max: u32, multiple_of: u32) -> Re
     };
     let (w, h) = (parse_side(w_str)?, parse_side(h_str)?);
     for (axis, v) in [("width", w), ("height", h)] {
-        if !(min..=max).contains(&v) {
-            return Err(invalid_config(format!(
-                "--size {axis} must be in {min}..={max}, got {v} (`{spec}`)"
-            )));
-        }
-        if multiple_of > 1 && !v.is_multiple_of(multiple_of) {
-            return Err(invalid_config(format!(
-                "--size {axis} must be a multiple of {multiple_of}, got {v} (`{spec}`)"
-            )));
-        }
+        invalid_if!(!(min..=max).contains(&v), "--size {axis} must be in {min}..={max}, got {v} (`{spec}`)");
+        invalid_if!(
+            multiple_of > 1 && !v.is_multiple_of(multiple_of),
+            "--size {axis} must be a multiple of {multiple_of}, got {v} (`{spec}`)"
+        );
     }
     Ok([w, h])
-}
-
-pub(crate) fn invalid_config(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", msg)
 }
 
 pub(crate) fn resolve_world_device(command: &str, device_str: &str) -> Result<Device, CliError> {
@@ -469,44 +461,52 @@ pub(crate) fn world_data_error(e: DataError, path: &Path) -> CliError {
 }
 
 pub(crate) fn check_non_empty_path(flag: &str, path: &Path) -> Result<(), CliError> {
-    if path.as_os_str().is_empty() {
-        return Err(usage_err(format!("{flag} path must not be empty")));
-    }
+    usage_if!(path.as_os_str().is_empty(), "{flag} path must not be empty");
     Ok(())
 }
 
-pub(crate) fn check_pos(flag: &str, v: u64) -> Result<(), CliError> {
-    if !bounds::POSITIVE_INT.contains_u64(v) {
-        return Err(invalid_config(format!("{flag} must be at least 1, got {v}")));
-    }
+pub(crate) fn check_optional_path(flag: &str, path: Option<&Path>) -> Result<(), CliError> {
+    path.map_or(Ok(()), |p| check_non_empty_path(flag, p))
+}
+
+pub(crate) fn check_pos(flag: &str, v: impl Into<Option<u64>>) -> Result<(), CliError> {
+    check_bound_u64(flag, v, bounds::POSITIVE_INT, "at least 1")
+}
+
+pub(crate) fn check_bound_u64(
+    flag: &str,
+    v: impl Into<Option<u64>>,
+    b: NumericBounds,
+    desc: &str,
+) -> Result<(), CliError> {
+    let Some(v) = v.into() else { return Ok(()) };
+    invalid_if!(!b.contains_u64(v), "{flag} must be {desc}, got {v}");
     Ok(())
 }
 
-pub(crate) fn check_bound_u64(flag: &str, v: u64, b: NumericBounds, desc: &str) -> Result<(), CliError> {
-    if !b.contains_u64(v) {
-        return Err(invalid_config(format!("{flag} must be {desc}, got {v}")));
-    }
+pub(crate) fn check_bound_f64(
+    flag: &str,
+    v: impl Into<Option<f64>>,
+    b: NumericBounds,
+    desc: &str,
+) -> Result<(), CliError> {
+    let Some(v) = v.into() else { return Ok(()) };
+    invalid_if!(!b.contains_f64(v), "{flag} must be finite {desc}, got {v}");
     Ok(())
 }
 
-pub(crate) fn check_bound_f64(flag: &str, v: f64, b: NumericBounds, desc: &str) -> Result<(), CliError> {
-    if !b.contains_f64(v) {
-        return Err(invalid_config(format!("{flag} must be finite {desc}, got {v}")));
-    }
+pub(crate) fn check_unit_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> {
+    let Some(v) = v.into() else { return Ok(()) };
+    invalid_if!(!bounds::UNIT_INTERVAL.contains_f64(f64::from(v)), "{flag} must be finite in 0..=1, got {v}");
     Ok(())
 }
 
-pub(crate) fn check_unit_f32(flag: &str, v: f32) -> Result<(), CliError> {
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(v)) {
-        return Err(invalid_config(format!("{flag} must be finite in 0..=1, got {v}")));
-    }
-    Ok(())
-}
-
-pub(crate) fn check_non_neg_f32(flag: &str, v: f32) -> Result<(), CliError> {
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(v)) {
-        return Err(invalid_config(format!("{flag} must be finite and >= 0, got {v}")));
-    }
+pub(crate) fn check_non_neg_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> {
+    let Some(v) = v.into() else { return Ok(()) };
+    invalid_if!(
+        !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(v)),
+        "{flag} must be finite and >= 0, got {v}"
+    );
     Ok(())
 }
 
@@ -546,21 +546,19 @@ pub(crate) fn check_action_space_compat_raw(
     source_label: &str,
 ) -> Result<(), CliError> {
     if let Some(expected) = expected {
-        if expected != candidate {
-            return Err(invalid_config(format!(
-                "{source_label} action space ({}) does not match model action space ({})",
-                describe_action_space(candidate),
-                describe_action_space(expected),
-            )));
-        }
+        invalid_if!(
+            expected != candidate,
+            "{source_label} action space ({}) does not match model action space ({})",
+            describe_action_space(candidate),
+            describe_action_space(expected),
+        );
         return Ok(());
     }
     let cand_cfg = WorldActionConfig::from_action_space(candidate).map_err(|e| world_error("world", e))?;
-    if cand_cfg != *model_action {
-        return Err(invalid_config(format!(
-            "{source_label} action space {cand_cfg:?} does not match model {model_action:?}"
-        )));
-    }
+    invalid_if!(
+        cand_cfg != *model_action,
+        "{source_label} action space {cand_cfg:?} does not match model {model_action:?}"
+    );
     Ok(())
 }
 
@@ -862,6 +860,7 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::ExitCode;
 
     #[test]
     fn env_meta_and_validation_cover_all_built_in_envs() {

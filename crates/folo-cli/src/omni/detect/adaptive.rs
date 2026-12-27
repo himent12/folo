@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::cli::OmniDetectArgs;
 use crate::cli::bounds;
 use crate::output::CliError;
-use crate::world::{check_bound_u64, check_non_empty_path, check_unit_f32, invalid_config};
+use crate::world::{check_bound_u64, check_optional_path, check_unit_f32, invalid_config};
 
 use super::super::{
     LoadedOmniModel, attach_omni_vae, load_omni_model_any_with_extra, omni_error, with_omni_model,
@@ -67,25 +67,18 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
     }
     if let Some(tc) = args.crop_track_crops {
         check_bound_u64("--crop-track-crops", tc as u64, bounds::OMNI_ADAPTIVE_CROPS, "in 0..=16")?;
-        if tc > args.adaptive_crops {
-            return Err(invalid_config(format!(
-                "--crop-track-crops ({tc}) must be <= --adaptive-crops ({})",
-                args.adaptive_crops
-            )));
-        }
+        invalid_if!(
+            tc > args.adaptive_crops,
+            "--crop-track-crops ({tc}) must be <= --adaptive-crops ({})",
+            args.adaptive_crops
+        );
     }
     if let Some(ref spec) = args.crop_size {
         parse_crop_size(spec)?;
     }
-    if let Some(ref path) = args.crop_model {
-        check_non_empty_path("--crop-model", path)?;
-    }
-    if let Some(ref path) = args.crop_vae {
-        check_non_empty_path("--crop-vae", path)?;
-    }
-    if let Some(conf) = args.crop_conf {
-        check_unit_f32("--crop-conf", conf)?;
-    }
+    check_optional_path("--crop-model", args.crop_model.as_deref())?;
+    check_optional_path("--crop-vae", args.crop_vae.as_deref())?;
+    check_unit_f32("--crop-conf", args.crop_conf)?;
     if let Some(ref csv) = args.crop_classes
         && csv.trim().is_empty()
     {
@@ -97,11 +90,10 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
 /// Parse `--overview-roi <X1,Y1,X2,Y2>` in source image pixels (`x1 < x2`, `y1 < y2`).
 pub(super) fn parse_overview_roi(spec: &str) -> Result<[u32; 4], CliError> {
     let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
-    if parts.len() != 4 {
-        return Err(invalid_config(format!(
-            "--overview-roi `{spec}` must have 4 comma-separated pixel coordinates `x1,y1,x2,y2` (e.g. `384,648,3456,1368`)"
-        )));
-    }
+    invalid_if!(
+        parts.len() != 4,
+        "--overview-roi `{spec}` must have 4 comma-separated pixel coordinates `x1,y1,x2,y2` (e.g. `384,648,3456,1368`)"
+    );
     let mut vals = [0u32; 4];
     for (i, part) in parts.iter().enumerate() {
         vals[i] = part.parse::<u32>().map_err(|_| {
@@ -110,21 +102,22 @@ pub(super) fn parse_overview_roi(spec: &str) -> Result<[u32; 4], CliError> {
             ))
         })?;
     }
-    if vals[0] >= vals[2] || vals[1] >= vals[3] {
-        return Err(invalid_config(format!("--overview-roi `{spec}` requires x1 < x2 and y1 < y2")));
-    }
+    invalid_if!(
+        vals[0] >= vals[2] || vals[1] >= vals[3],
+        "--overview-roi `{spec}` requires x1 < x2 and y1 < y2"
+    );
     Ok(vals)
 }
 
 /// Crop an RGB24 [`Image`] to the validated source-pixel ROI `[x1, y1, x2, y2]`.
 pub(super) fn crop_overview_image(image: &Image, roi: [u32; 4]) -> Result<Image, CliError> {
     let [x1, y1, x2, y2] = roi;
-    if x2 > image.width || y2 > image.height {
-        return Err(invalid_config(format!(
-            "--overview-roi {x1},{y1},{x2},{y2} exceeds frame dimensions {}x{}",
-            image.width, image.height
-        )));
-    }
+    invalid_if!(
+        x2 > image.width || y2 > image.height,
+        "--overview-roi {x1},{y1},{x2},{y2} exceeds frame dimensions {}x{}",
+        image.width,
+        image.height
+    );
     let rw = (x2 - x1) as usize;
     let rh = (y2 - y1) as usize;
     let src_stride = image.width as usize * 3;
@@ -154,30 +147,26 @@ pub(super) fn parse_crop_size(spec: &str) -> Result<[u32; 2], CliError> {
     };
     let (w, h) = (parse_side(w_str)?, parse_side(h_str)?);
     for (axis, v) in [("width", w), ("height", h)] {
-        if !(CROP_SIDE_MIN..=CROP_SIDE_MAX).contains(&v) {
-            return Err(invalid_config(format!(
-                "--crop-size {axis} must be in {CROP_SIDE_MIN}..={CROP_SIDE_MAX}, got {v} (`{spec}`)"
-            )));
-        }
+        invalid_if!(
+            !(CROP_SIDE_MIN..=CROP_SIDE_MAX).contains(&v),
+            "--crop-size {axis} must be in {CROP_SIDE_MIN}..={CROP_SIDE_MAX}, got {v} (`{spec}`)"
+        );
     }
     Ok([w, h])
 }
 
 /// Resolve comma-separated class names or numeric IDs against the primary model's class table.
 pub(super) fn parse_crop_classes(spec: &str, primary: &OmniWeightsMeta) -> Result<Vec<u32>, CliError> {
-    if spec.trim().is_empty() {
-        return Err(invalid_config("--crop-classes must not be empty"));
-    }
+    invalid_if!(spec.trim().is_empty(), "--crop-classes must not be empty");
     let nc = primary.model.num_classes;
     let names = &primary.model.class_names;
     let mut ids = BTreeSet::new();
     for raw in spec.split(',') {
         let tok = raw.trim();
-        if tok.is_empty() {
-            return Err(invalid_config(format!(
-                "--crop-classes `{spec}` contains an empty token (remove leading/trailing/repeated commas)"
-            )));
-        }
+        invalid_if!(
+            tok.is_empty(),
+            "--crop-classes `{spec}` contains an empty token (remove leading/trailing/repeated commas)"
+        );
         if let Some(pos) = names.iter().position(|n| n == tok) {
             ids.insert(pos as u32);
         } else if let Ok(id) = tok.parse::<u32>() {
@@ -211,18 +200,16 @@ pub(super) fn resolve_crop_class_remap(
     let p_names = &primary.model.class_names;
     let c_names = &crop.model.class_names;
 
-    if !c_names.is_empty() && c_names.len() != c_nc {
-        return Err(invalid_config(format!(
-            "--crop-model metadata has {} class_names but num_classes={c_nc}",
-            c_names.len()
-        )));
-    }
-    if !p_names.is_empty() && p_names.len() != p_nc {
-        return Err(invalid_config(format!(
-            "primary model metadata has {} class_names but num_classes={p_nc}",
-            p_names.len()
-        )));
-    }
+    invalid_if!(
+        !c_names.is_empty() && c_names.len() != c_nc,
+        "--crop-model metadata has {} class_names but num_classes={c_nc}",
+        c_names.len()
+    );
+    invalid_if!(
+        !p_names.is_empty() && p_names.len() != p_nc,
+        "primary model metadata has {} class_names but num_classes={p_nc}",
+        p_names.len()
+    );
 
     let distinct_non_empty = |xs: &[String], expected: usize| {
         xs.len() == expected && xs.iter().all(|s| !s.trim().is_empty()) && {
@@ -231,16 +218,14 @@ pub(super) fn resolve_crop_class_remap(
         }
     };
 
-    if !distinct_non_empty(p_names, p_nc) {
-        return Err(invalid_config(format!(
-            "primary model must declare {p_nc} unique, non-blank class_names to pair with --crop-model (found {p_names:?})"
-        )));
-    }
-    if !distinct_non_empty(c_names, c_nc) {
-        return Err(invalid_config(format!(
-            "--crop-model must declare {c_nc} unique, non-blank class_names for exact class alignment (found {c_names:?})"
-        )));
-    }
+    invalid_if!(
+        !distinct_non_empty(p_names, p_nc),
+        "primary model must declare {p_nc} unique, non-blank class_names to pair with --crop-model (found {p_names:?})"
+    );
+    invalid_if!(
+        !distinct_non_empty(c_names, c_nc),
+        "--crop-model must declare {c_nc} unique, non-blank class_names for exact class alignment (found {c_names:?})"
+    );
 
     let mut remap = Vec::with_capacity(c_nc);
     for (ci, cname) in c_names.iter().enumerate() {
@@ -272,12 +257,11 @@ fn load_crop_model(
         };
         LoadedOmniModel::Latent(attach_omni_vae(model, crop_path, &extra, vae_path, "omni detect")?)
     } else {
-        if crop_vae.is_some() {
-            return Err(invalid_config(format!(
-                "--crop-model {} is a pixel-space omni model; omit `--crop-vae`",
-                json::path(crop_path)
-            )));
-        }
+        invalid_if!(
+            crop_vae.is_some(),
+            "--crop-model {} is a pixel-space omni model; omit `--crop-vae`",
+            json::path(crop_path)
+        );
         LoadedOmniModel::Pixel(model)
     };
     Ok((loaded, meta))
@@ -343,12 +327,12 @@ impl AdaptiveCropState {
                 };
                 if let Some(ref allow) = crop_classes {
                     let has_overlap = primary_ids.iter().any(|p| allow.contains(p));
-                    if !has_overlap {
-                        return Err(invalid_config(format!(
-                            "--crop-classes {:?} has no overlap with --crop-model classes {:?}",
-                            allow, crop_meta.model.class_names
-                        )));
-                    }
+                    invalid_if!(
+                        !has_overlap,
+                        "--crop-classes {:?} has no overlap with --crop-model classes {:?}",
+                        allow,
+                        crop_meta.model.class_names
+                    );
                 }
                 (Some(loaded), remap, Some(primary_ids))
             }

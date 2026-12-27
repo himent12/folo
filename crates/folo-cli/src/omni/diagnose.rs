@@ -20,12 +20,12 @@ use crate::cli::bounds::POSITIVE_FLOAT;
 use crate::cli::{OmniDiagnoseArgs, SplitArg};
 use crate::output::{CliError, Out};
 use crate::world::rollout::{
-    check_new_out_file, check_non_neg_all, check_opt_paths, check_pos_opt, check_unit_all,
+    check_new_out_file, check_non_neg_all, check_opt_paths, check_pos_all, check_unit_all,
     write_pretty_json_atomic,
 };
 use crate::world::{
-    check_bound_f64, check_non_neg_f32, check_pos, check_unit_f32, invalid_config, open_world_dataset,
-    resolve_world_device, world_data_error,
+    check_bound_f64, check_non_neg_f32, check_pos, check_unit_f32, open_world_dataset, resolve_world_device,
+    world_data_error,
 };
 
 use super::{LoadedOmniModel, load_omni_model, omni_error};
@@ -40,13 +40,11 @@ pub(super) fn diagnose(args: OmniDiagnoseArgs, out: Out) -> Result<(), CliError>
     check_pos("--max-det", args.max_det as u64)?;
     check_non_neg_f32("--center-radius", args.center_radius)?;
     check_bound_f64("--nwd-scale", f64::from(args.nwd_scale), POSITIVE_FLOAT, "> 0")?;
-    if let Some(a) = args.iou_alpha {
-        check_unit_f32("--iou-alpha", a)?;
-    }
+    check_unit_f32("--iou-alpha", args.iou_alpha)?;
     check_non_neg_all(&[("--stal-min-px", args.stal_min_px), ("--min-box-size", args.min_box_size)])?;
     check_unit_f32("--nwd-weight", args.nwd_weight)?;
     check_pos("--batch", args.batch as u64)?;
-    check_pos_opt(&[("--max-images", args.max_images)])?;
+    check_pos_all(&[("--max-images", args.max_images)])?;
     check_new_out_file(args.out.as_deref(), "pick a new --out JSON path, or delete the existing file first")?;
 
     let device = resolve_world_device("omni diagnose", &args.device)?;
@@ -128,11 +126,10 @@ pub(super) fn diagnose(args: OmniDiagnoseArgs, out: Out) -> Result<(), CliError>
         let model = match &loaded {
             LoadedOmniModel::Pixel(m) => m,
             LoadedOmniModel::Latent(m) => {
-                if !m.omni().config().pixel_perception {
-                    return Err(invalid_config(
-                        "diagnosing a static vision dataset requires a pixel-perception omni model",
-                    ));
-                }
+                invalid_if!(
+                    !m.omni().config().pixel_perception,
+                    "diagnosing a static vision dataset requires a pixel-perception omni model"
+                );
                 m.omni()
             }
         };

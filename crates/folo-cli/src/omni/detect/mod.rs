@@ -28,9 +28,9 @@ use serde_json::json;
 use crate::bench::rt_err;
 use crate::cli::{OmniDetectArgs, SplitArg};
 use crate::output::{CliError, Out};
-use crate::world::rollout::{check_opt_paths, check_pos_opt, check_unit_all, parse_actions};
+use crate::world::rollout::{check_opt_paths, check_pos_all, check_unit_all, parse_actions};
 use crate::world::{
-    check_pos, device_label, extract_transition_action, invalid_config, list_frame_files, open_world_dataset,
+    check_pos, device_label, extract_transition_action, list_frame_files, open_world_dataset,
     open_world_episode, world_data_error,
 };
 
@@ -46,13 +46,12 @@ use adaptive::{
 
 pub(super) fn detect(args: OmniDetectArgs, out: Out) -> Result<(), CliError> {
     check_opt_paths(&[("--vae", args.vae.as_deref())])?;
-    check_pos_opt(&[("--max-frames", args.max_frames)])?;
-    if args.no_anticipate && args.anticipate > 0 {
-        return Err(invalid_config(format!(
-            "--no-anticipate cannot be combined with --anticipate {} (> 0)",
-            args.anticipate
-        )));
-    }
+    check_pos_all(&[("--max-frames", args.max_frames)])?;
+    invalid_if!(
+        args.no_anticipate && args.anticipate > 0,
+        "--no-anticipate cannot be combined with --anticipate {} (> 0)",
+        args.anticipate
+    );
     check_unit_all(&[("--conf", args.conf), ("--iou", args.iou)])?;
     check_pos("--max-det", args.max_det as u64)?;
     validate_adaptive_args(&args)?;

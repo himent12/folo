@@ -34,7 +34,7 @@ use crate::output::{CliError, Out};
 use crate::world::plan::SharedWorldModel;
 use crate::world::vae::load_world_vae_model;
 use crate::world::{
-    check_action_space_compat_raw, check_non_empty_path, invalid_config, resolve_default_action_space,
+    check_action_space_compat_raw, check_optional_path, invalid_config, resolve_default_action_space,
     world_data_error, world_error,
 };
 
@@ -121,12 +121,11 @@ pub(super) fn check_omni_vae_presence(
         ))
         .hint("pass `--vae <PATH>` pointing to the `.folo` WorldVae used to train this model"));
     }
-    if !is_latent && vae.is_some() {
-        return Err(invalid_config(format!(
-            "{} is a pixel-space omni model; omit `--vae`",
-            json::path(model_path),
-        )));
-    }
+    invalid_if!(
+        !is_latent && vae.is_some(),
+        "{} is a pixel-space omni model; omit `--vae`",
+        json::path(model_path),
+    );
     Ok(())
 }
 
@@ -163,34 +162,31 @@ fn validate_latent_vae_structure(
     vae_path: &Path,
 ) -> Result<(), CliError> {
     let vcfg = vae.config();
-    if mcfg.latent_channels != vcfg.latent_channels {
-        return Err(invalid_config(format!(
-            "--vae {} has latent_channels={} but {} expects latent_channels={}",
-            json::path(vae_path),
-            vcfg.latent_channels,
-            json::path(model_path),
-            mcfg.latent_channels,
-        )));
-    }
-    if mcfg.latent_downsample != vcfg.downsample {
-        return Err(invalid_config(format!(
-            "--vae {} has downsample={} but {} expects latent_downsample={}",
-            json::path(vae_path),
-            vcfg.downsample,
-            json::path(model_path),
-            mcfg.latent_downsample,
-        )));
-    }
+    invalid_if!(
+        mcfg.latent_channels != vcfg.latent_channels,
+        "--vae {} has latent_channels={} but {} expects latent_channels={}",
+        json::path(vae_path),
+        vcfg.latent_channels,
+        json::path(model_path),
+        mcfg.latent_channels,
+    );
+    invalid_if!(
+        mcfg.latent_downsample != vcfg.downsample,
+        "--vae {} has downsample={} but {} expects latent_downsample={}",
+        json::path(vae_path),
+        vcfg.downsample,
+        json::path(model_path),
+        mcfg.latent_downsample,
+    );
     let [w, h] = mcfg.image_size;
     let ds = vcfg.downsample;
-    if ds == 0 || !w.is_multiple_of(ds) || !h.is_multiple_of(ds) {
-        return Err(invalid_config(format!(
-            "{} image_size {}x{} is not divisible by --vae downsample={ds}",
-            json::path(model_path),
-            w,
-            h,
-        )));
-    }
+    invalid_if!(
+        ds == 0 || !w.is_multiple_of(ds) || !h.is_multiple_of(ds),
+        "{} image_size {}x{} is not divisible by --vae downsample={ds}",
+        json::path(model_path),
+        w,
+        h,
+    );
     Ok(())
 }
 
@@ -210,13 +206,12 @@ pub(super) fn validate_latent_vae_against_extra(
                 json::path(weights_path)
             ))
         })?;
-        if vae.config().latent_scale.to_bits() != saved_scale.to_bits() {
-            return Err(invalid_config(format!(
-                "--vae latent_scale {} does not match {} latent_scale {saved_scale}",
-                vae.config().latent_scale,
-                json::path(weights_path)
-            )));
-        }
+        invalid_if!(
+            vae.config().latent_scale.to_bits() != saved_scale.to_bits(),
+            "--vae latent_scale {} does not match {} latent_scale {saved_scale}",
+            vae.config().latent_scale,
+            json::path(weights_path)
+        );
     }
     if let Some(raw_fp) = extra.get("folo.omni.vae_fingerprint") {
         let saved_fp = raw_fp.parse::<u64>().map_err(|_| {
@@ -226,12 +221,11 @@ pub(super) fn validate_latent_vae_against_extra(
             ))
         })?;
         let cur_fp = vae_fingerprint(vae).map_err(|e| omni_error(command, e))?;
-        if cur_fp != saved_fp {
-            return Err(invalid_config(format!(
-                "--vae config or weights do not match {} (WorldVae fingerprint mismatch)",
-                json::path(weights_path)
-            )));
-        }
+        invalid_if!(
+            cur_fp != saved_fp,
+            "--vae config or weights do not match {} (WorldVae fingerprint mismatch)",
+            json::path(weights_path)
+        );
     }
     Ok(())
 }
@@ -255,9 +249,7 @@ fn load_omni_model_checked(
     command: &str,
     check: impl FnOnce(&OmniWeightsMeta) -> Result<(), CliError>,
 ) -> Result<(LoadedOmniModel, OmniWeightsMeta), CliError> {
-    if let Some(vae_path) = vae {
-        check_non_empty_path("--vae", vae_path)?;
-    }
+    check_optional_path("--vae", vae)?;
     let (model, meta, extra) = load_omni_model_any_with_extra(path, device)?;
     check(&meta)?;
     check_omni_vae_presence(path, &meta, vae)?;

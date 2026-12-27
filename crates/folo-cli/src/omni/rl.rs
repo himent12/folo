@@ -22,9 +22,9 @@ use crate::dataset::canonical_target;
 use crate::output::{CliError, Out};
 use crate::world::train::{TrainFlags, training_device};
 use crate::world::{
-    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
-    describe_action_space, device_label, ensure_parent_dir, invalid_config, open_training_dataset,
-    solver_name,
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_optional_path,
+    check_pos, check_unit_f32, describe_action_space, device_label, ensure_parent_dir, invalid_config,
+    open_training_dataset, solver_name,
 };
 
 use super::plan::parse_objectives;
@@ -91,11 +91,10 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     validate_rl_train_args(&args)?;
 
     let parsed_objs = parse_objectives(&args.objectives)?;
-    if parsed_objs.has_survive || parsed_objs.planner_objectives.is_empty() {
-        return Err(invalid_config(
-            "`survive` terminal-penalty objective is only supported by `folo omni plan`; pass `neural-reward`, `approach`, `avoid`, `align-axis`, or `keep-visible` for `folo omni rl-train`",
-        ));
-    }
+    invalid_if!(
+        parsed_objs.has_survive || parsed_objs.planner_objectives.is_empty(),
+        "`survive` terminal-penalty objective is only supported by `folo omni plan`; pass `neural-reward`, `approach`, `avoid`, `align-axis`, or `keep-visible` for `folo omni rl-train`"
+    );
 
     let want_amp = args.amp && !args.no_amp;
     let device = training_device("omni rl-train", &args.device, want_amp, args.tensor_cores)?;
@@ -110,13 +109,12 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         Some(path) => {
             let (ac, ac_meta) = load_omni_policy(path, device)?;
             let p = json::path(path);
-            if ac_meta.action_space != *train_ds.action_space() {
-                return Err(invalid_config(format!(
-                    "resumed policy {p} action space ({}) does not match dataset action space ({})",
-                    describe_action_space(&ac_meta.action_space),
-                    describe_action_space(train_ds.action_space()),
-                )));
-            }
+            invalid_if!(
+                ac_meta.action_space != *train_ds.action_space(),
+                "resumed policy {p} action space ({}) does not match dataset action space ({})",
+                describe_action_space(&ac_meta.action_space),
+                describe_action_space(train_ds.action_space()),
+            );
             let c = &ac_meta.config;
             let mismatch = |flag: &str, got: &str, field: &str, saved: &str| {
                 invalid_config(format!(
@@ -143,16 +141,14 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
                     &format!("{:?}", c.feature_mode),
                 ));
             }
-            if args.q_critic && !c.use_q_critic {
-                return Err(invalid_config(format!(
-                    "cannot enable `--q-critic` when resuming V-critic policy {p}"
-                )));
-            }
-            if args.no_q_critic && c.use_q_critic {
-                return Err(invalid_config(format!(
-                    "cannot pass `--no-q-critic` when resuming Q-critic policy {p}"
-                )));
-            }
+            invalid_if!(
+                args.q_critic && !c.use_q_critic,
+                "cannot enable `--q-critic` when resuming V-critic policy {p}"
+            );
+            invalid_if!(
+                args.no_q_critic && c.use_q_critic,
+                "cannot pass `--no-q-critic` when resuming Q-critic policy {p}"
+            );
             check_size("--simnorm-groups", args.simnorm_groups, "simnorm_groups", c.simnorm_groups)?;
             Some(ac)
         }
@@ -347,9 +343,7 @@ fn run_rl_trainer<M: OmniModel>(
 
 fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
     check_policy_paths(&args.weights, args.vae.as_deref(), &args.dataset, &args.output)?;
-    if let Some(ref resume) = args.resume {
-        check_non_empty_path("--resume", resume)?;
-    }
+    check_optional_path("--resume", args.resume.as_deref())?;
     for (flag, v) in [
         ("--iterations", args.iterations),
         ("--batch-size", args.batch_size),
@@ -358,9 +352,7 @@ fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
     ] {
         check_pos(flag, v as u64)?;
     }
-    if let Some(hd) = args.hidden_dim {
-        check_pos("--hidden-dim", hd as u64)?;
-    }
+    check_pos("--hidden-dim", args.hidden_dim.map(|v| v as u64))?;
     if let Some(k) = args.critics {
         check_bound_u64(
             "--critics",
@@ -387,31 +379,29 @@ fn check_fit_output(data: &LoadedWorldDataset, output: &Path) -> Result<(), CliE
     let target = resolve_target_path(output);
     for source in &data.sources {
         let path = resolve_target_path(source);
-        if same_resolved_path(&path, &target) {
-            return Err(usage_err("--output must not overwrite a dataset file"));
-        }
+        usage_if!(same_resolved_path(&path, &target), "--output must not overwrite a dataset file");
         // A loose split treats new subdirectories as episodes. Also check
         // missing parents that create_dir_all could create on the way to `..`.
-        if source.is_dir()
-            && (target.starts_with(&path)
-                || output
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|p| !p.exists())
-                    .any(|p| resolve_target_path(p).starts_with(&path)))
-        {
-            return Err(usage_err("--output must be outside loose replay split directories"));
-        }
+        usage_if!(
+            source.is_dir()
+                && (target.starts_with(&path)
+                    || output
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|p| !p.exists())
+                        .any(|p| resolve_target_path(p).starts_with(&path))),
+            "--output must be outside loose replay split directories"
+        );
     }
     // A loose frame or step log can itself be a link to a file outside the
     // split. No need to scan the paths of every frame for a new output.
-    if output.exists()
-        && data
-            .loose_episode_files()
-            .any(|file| std::fs::canonicalize(file).is_ok_and(|path| same_resolved_path(&path, &target)))
-    {
-        return Err(usage_err("--output must not overwrite a replay episode file"));
-    }
+    usage_if!(
+        output.exists()
+            && data
+                .loose_episode_files()
+                .any(|file| std::fs::canonicalize(file).is_ok_and(|path| same_resolved_path(&path, &target))),
+        "--output must not overwrite a replay episode file"
+    );
     Ok(())
 }
 
@@ -424,38 +414,33 @@ fn check_policy_paths(
     check_non_empty_path("--weights", weights)?;
     check_non_empty_path("--dataset", dataset)?;
     check_non_empty_path("--output", output)?;
-    if let Some(vae) = vae {
-        check_non_empty_path("--vae", vae)?;
-    }
-    if output.is_dir() {
-        return Err(invalid_config(format!(
-            "--output {} is an existing directory; pass a `.folo` file path",
-            json::path(output)
-        )));
-    }
-    if same_target_path(weights, output) {
-        return Err(usage_err("--output must not overwrite --weights"));
-    }
+    check_optional_path("--vae", vae)?;
+    invalid_if!(
+        output.is_dir(),
+        "--output {} is an existing directory; pass a `.folo` file path",
+        json::path(output)
+    );
+    usage_if!(same_target_path(weights, output), "--output must not overwrite --weights");
     if let Some(vae) = vae
         && same_target_path(vae, output)
     {
         return Err(usage_err("--output must not overwrite --vae"));
     }
-    if same_target_path(dataset, output) {
-        return Err(usage_err("--output must not overwrite --dataset"));
-    }
+    usage_if!(same_target_path(dataset, output), "--output must not overwrite --dataset");
     // Like locate_world, resolve sidecars beside the supplied manifest, even
     // when that manifest is a symlink to a file in another directory.
     let ds_root = if dataset.is_dir() { Some(dataset) } else { dataset.parent() };
     if let Some(root) = ds_root {
-        if same_target_path(&root.join("world.yaml"), output) {
-            return Err(usage_err("--output must not overwrite --dataset manifest `world.yaml`"));
-        }
+        usage_if!(
+            same_target_path(&root.join("world.yaml"), output),
+            "--output must not overwrite --dataset manifest `world.yaml`"
+        );
         for sidecar in ["train_boxes.json", "val_boxes.json", "test_boxes.json"] {
             let p = root.join(sidecar);
-            if p.exists() && same_target_path(&p, output) {
-                return Err(usage_err(format!("--output must not overwrite --dataset sidecar `{sidecar}`")));
-            }
+            usage_if!(
+                p.exists() && same_target_path(&p, output),
+                "--output must not overwrite --dataset sidecar `{sidecar}`"
+            );
         }
     }
     Ok(())

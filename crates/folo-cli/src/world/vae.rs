@@ -15,7 +15,7 @@ use folo_world::{
 };
 use serde_json::json;
 
-use crate::bench::{io_err, not_found_err, rt_err, usage_err};
+use crate::bench::{io_err, not_found_err, rt_err};
 use crate::cli::{
     WorldCacheArg, WorldExportDtypeArg, WorldVaeCommand, WorldVaeExportArgs, WorldVaeInspectArgs,
     WorldVaeTrainArgs, bounds,
@@ -25,9 +25,9 @@ use crate::output_file::OutputFile;
 
 use super::train::{TRAIN_DATA_HINT, claim_output, training_device};
 use super::{
-    check_bound_f64, check_bound_u64, check_non_empty_path, check_pos, count_model_params, device_label,
-    ensure_parent_dir, format_bytes, invalid_config, open_training_dataset, parse_size, run_weights_json,
-    watch_run_stop, world_error, world_file_error,
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_optional_path, check_pos,
+    count_model_params, device_label, ensure_parent_dir, format_bytes, open_training_dataset, parse_size,
+    run_weights_json, watch_run_stop, world_error, world_file_error,
 };
 
 pub(super) fn run(cmd: WorldVaeCommand, out: Out) -> Result<(), CliError> {
@@ -55,20 +55,18 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
         "in 1..=1024",
     )?;
     check_pos("--groups", args.groups as u64)?;
-    if !args.base_channels.is_multiple_of(args.groups) {
-        return Err(invalid_config(format!(
-            "--base-channels ({}) must be a multiple of --groups ({})",
-            args.base_channels, args.groups
-        )));
-    }
+    invalid_if!(
+        !args.base_channels.is_multiple_of(args.groups),
+        "--base-channels ({}) must be a multiple of --groups ({})",
+        args.base_channels,
+        args.groups
+    );
     check_bound_u64("--epochs", u64::from(args.epochs), bounds::TRAIN_EPOCHS, "in 1..=10000")?;
     check_pos("--batch", args.batch as u64)?;
     check_bound_f64("--lr", args.lr, bounds::TRAIN_LR0, "in (0, 10)")?;
     let ds_u32 = args.downsample as u32;
     let image_size = parse_size(&args.size, ds_u32, 1024, ds_u32)?;
-    if let Some(ref dir) = args.out {
-        check_non_empty_path("--out directory", dir)?;
-    }
+    check_optional_path("--out directory", args.out.as_deref())?;
 
     let device = training_device("world vae train", &args.device, args.amp, false)?;
     let loaded = open_training_dataset(&args.data, TRAIN_DATA_HINT)?;
@@ -209,9 +207,7 @@ fn publish_canonical_vae_weights(run_dir: &Path) -> Result<(), CliError> {
 
 fn export(args: WorldVaeExportArgs, out: Out) -> Result<(), CliError> {
     check_non_empty_path("--out", &args.out)?;
-    if crate::serve_lock::same_dir(&args.out, &args.model) {
-        return Err(usage_err("--out must differ from --model"));
-    }
+    usage_if!(crate::serve_lock::same_dir(&args.out, &args.model), "--out must differ from --model");
     if !args.model.exists() {
         return Err(not_found_err(
             "world_model_not_found",
