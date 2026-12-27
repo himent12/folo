@@ -158,7 +158,6 @@ css`
   .code { margin-top: 2px; font-family: var(--font-mono); color: var(--text-tertiary); font-size: var(--type-sm-size); }
   .code .line { display: block; overflow-wrap: anywhere; }
   .code summary { display: flex; align-items: center; gap: var(--space-1); cursor: pointer; font-family: var(--font-sans); width: max-content; list-style: none; }
-  .code summary::-webkit-details-marker { display: none; }
   .code summary::before { content: ''; width: 5px; height: 5px; margin: 0 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease-standard); }
   .code[open] summary::before { transform: rotate(45deg); }
   @media (pointer: coarse) { .code summary { min-height: 44px; } }

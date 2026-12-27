@@ -9,7 +9,6 @@ import Scan from '$icons/scan';
 import Upload from '$icons/upload';
 import { computed, createRoot, css, effect, getOwner, Key, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
 import type { Box, LabelImage, Split } from '$lib/api/types';
-import { media } from '$lib/design/tokens';
 import DatasetImage from '$lib/detect/DatasetImage';
 import { count, num } from '$lib/format';
 import { TOUCH_ONLY } from '$lib/shell/shortcuts';
@@ -27,6 +26,7 @@ import { DisplayMenu } from '../dataset/ToolbarControls';
 import { distinctClips, extraReasons, formatTimestampMs, hasVideoProvenance, ProvenanceBadge, reasonLabel, splitHintLabel, STANDARD_REASONS } from './Provenance';
 import UploadStatus, { type Uploads } from './UploadStatus';
 import { isEmptyModelProposal } from './words';
+import { usePhone } from '../routeUi';
 
 export type Show = 'all' | 'pending' | 'review' | 'reviewed' | 'failed';
 
@@ -94,7 +94,7 @@ export default function ImagesArea(props: {
   onclear?: () => void;
   onshow: (s: Show) => void; onopen: (id: string) => void; onbrowse: () => void; onadd: (tab: 'upload' | 'folder') => void;
 }) {
-  const touchOnly = new MediaQuery(TOUCH_ONLY, false), phoneQuery = new MediaQuery(media.phone, false);
+  const touchOnly = new MediaQuery(TOUCH_ONLY, false), phoneQuery = usePhone();
   const phone = computed(() => phoneQuery.current), touch = computed(() => touchOnly.current || phone.get());
   // A side-by-side agent panel leaves less room than the viewport suggests.
   const width = signal(0);

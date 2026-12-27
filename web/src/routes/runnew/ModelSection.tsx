@@ -3,11 +3,10 @@ import Check from '$icons/check';
 import ChevronRight from '$icons/chevron-right';
 import CircleAlert from '$icons/circle-alert';
 import Info from '$icons/info';
-import { bindable, computed, css, For, Index, MediaQuery, signal } from 'fw';
+import { bindable, computed, css, For, Index, signal } from 'fw';
 import type { Resource } from '$lib/api/resource';
 import type { ArchFamily } from '$lib/api/types';
 import { archFamily, archWithFamily } from '$lib/arch';
-import { media } from '$lib/design/tokens';
 import ClassStrip from '$lib/detect/ClassStrip';
 import { compact, count, num } from '$lib/format';
 import { FROM_SCRATCH } from '$lib/lineage';
@@ -27,6 +26,7 @@ import { PROBLEM_LABEL, type ListedDataset } from '../datasets/problem';
 import { noValNote, type FormErrors } from './draft';
 import { arches, archesForFamily } from './estimate';
 import type { RunNewState } from './state';
+import { usePhone } from '../routeUi';
 
 interface DatasetSectionProps { datasets: Resource<ListedDataset[]>; datasetId: string; dataset: ListedDataset | undefined; errors: FormErrors; }
 
@@ -87,7 +87,7 @@ type ModelSectionState = Pick<RunNewState, 'arch' | 'weights' | 'folo2Supported'
 
 /** New run, section 2: FOLO v1/v2 family toggle, model size specification table (segmented on phones), and Start from weights. */
 export default function ModelSection(props: { s: ModelSectionState }) {
-  const s = props.s, sizesOpen = signal(false), aboutOpen = signal(false), phone = new MediaQuery(media.phone, false);
+  const s = props.s, sizesOpen = signal(false), aboutOpen = signal(false), phone = usePhone();
   const folo2Ok = () => s.folo2Supported.get() !== false;
   const family = computed<ArchFamily>(() => archFamily(s.arch.get())), familyArches = computed(() => archesForFamily(family.get()));
   const selArch = computed(() => arches.find((a) => a.arch === s.arch.get()));
@@ -230,7 +230,6 @@ css`
   .a-compare[open] .arches { margin-top: var(--space-3); }
   .advanced { margin-top: var(--space-4); border-top: 1px solid var(--line-subtle); padding-top: var(--space-3); }
   .advanced summary { display: flex; align-items: center; gap: var(--space-2); height: var(--control-md); color: var(--text-secondary); font-weight: var(--weight-medium); cursor: pointer; list-style: none; border-radius: var(--radius-sm); }
-  .advanced summary::-webkit-details-marker { display: none; }
   .advanced summary :global(svg) { transition: transform var(--dur-fast) var(--ease-standard); }
   .advanced[open] summary :global(svg) { transform: rotate(90deg); }
   .advanced summary:hover { color: var(--text-primary); }

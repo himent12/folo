@@ -3,14 +3,13 @@ import Box from '$icons/box';
 import Download from '$icons/download';
 import GitCompare from '$icons/git-compare-arrows';
 import Search from '$icons/search';
-import { computed, css, effect, For, MediaQuery, signal } from 'fw';
+import { computed, css, effect, For, signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { modelsResource, refreshOnModelsChange } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
 import type { Dataset, Model, Run } from '$lib/api/types';
 import { unlike, versusYolo26n } from '$lib/benchmarks';
 import { bestMark, bestWord } from '$lib/bestMark';
-import { media } from '$lib/design/tokens';
 import { ago, bytes, compact, date, metric, sizeParts } from '$lib/format';
 import { prefs } from '$lib/prefs';
 import { href, router } from '$lib/router';
@@ -26,7 +25,7 @@ import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Ident from '$lib/ui/Ident';
 import Input from '$lib/ui/Input';
-import Menu, { type MenuItem } from '$lib/ui/Menu';
+import Menu from '$lib/ui/Menu';
 import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import { rowNav } from '$lib/ui/rowNav';
@@ -39,7 +38,7 @@ import FirstStepAction, { noDatasetsYet, refreshOnDatasetChange } from './firstS
 import { isLast } from './model/helpers';
 import { emptyFilterSummary, leftForModel, modelsExport, readState, returnQuery, writeState, type ModelSortKey as Key } from './models/state';
 import Versus from './models/Versus';
-import { finite, focusInput, sortByKey, useAnnounce, useFilterStatus, useSyncedList } from './routeUi';
+import { exportMenuItems, finite, focusInput, sortByKey, useAnnounce, useFilterStatus, useSyncedList, usePhone, useSystem } from './routeUi';
 
 interface Col { key: Key; label: string; num?: boolean; get: (m: Model) => number | string | null; hide?: 'md' | 'lg'; w?: string; }
 interface EvalSet { key: string; label: string; filter: string; ctx: ScoreContext; ranked: boolean; }
@@ -66,7 +65,7 @@ export default function Models() {
   const datasets = new Resource((s) => hub.api.datasets(s));
   const noDatasets = computed(() => noDatasetsYet(datasets.data));
   refreshOnDatasetChange(datasets);
-  const system = new Resource((s) => hub.api.system(s));
+  const system = useSystem();
   const modelsDir = computed(() => (system.data?.data_dir ? `\`${system.data.data_dir}/models\`` : "the models folder of the server's data directory"));
   const throughput = new Resource((s) => loadThroughput(hub.api, s));
   const benchHere = computed(() => [measuredLatency(throughput.data, 'folo-n'), measuredTraining(throughput.data, 'folo-n')].filter(Boolean).length);
@@ -126,7 +125,7 @@ export default function Models() {
   });
   const hasRows = computed(() => (models.data && !groupPending.get() ? shownCount.get() > 0 : !models.error));
   const hasData = computed(() => (models.data ? models.data.length > 0 : !models.error));
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
 
   const best = computed(() => {
     const [marks, decimals] = [new Map<string, string>(), new Map<string, number>()];
@@ -193,10 +192,7 @@ export default function Models() {
     if (!total) return;
     if (exportTable(format, modelsExport(list, best.peek().marks, sourceName))) announce(`Exported ${total} ${total === 1 ? 'model' : 'models'} as ${format.toUpperCase()}.`);
   }
-  const exportItems: MenuItem[] = [
-    { label: 'Export CSV', icon: Download, onclick: () => exportList('csv') },
-    { label: 'Export JSON', icon: Download, onclick: () => exportList('json') },
-  ];
+  const exportItems = exportMenuItems(Download, exportList);
   function clearFilters() { dsFilter.set('all'); query.set(''); announce('Cleared model filters.'); focusInput(searchEl, isAlive); }
   const factsEl = () => <span class="num">{facts.get()}</span>;
   const loadedFilter = () => !!models.data?.length;
@@ -204,125 +200,76 @@ export default function Models() {
   const filterBind = { get: () => (loadedFilter() ? dsFilter.get() : 'all'), set: (v: string) => { if (loadedFilter()) dsFilter.set(v); } };
 
   return (
-    <Page title="Models" sub={facts.get() ? factsEl : undefined} subPhone={facts.get() ? factsEl : undefined} actions={models.data?.length ? () => (
-      <>
-        {(models.data?.length ?? 0) >= 2 ? <Button icon={GitCompare} href={href(comparePath.get())} disabled={!shownCount.get()} aria-label="Compare models">Compare</Button> : null}
-        {canExport.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export models" items={exportItems} /> : null}
-      </>
-    ) : undefined}>
+    <Page title="Models" sub={facts.get() ? factsEl : undefined} subPhone={facts.get() ? factsEl : undefined} actions={models.data?.length ? () => <>{(models.data?.length ?? 0) >= 2 ? <Button icon={GitCompare} href={href(comparePath.get())} disabled={!shownCount.get()} aria-label="Compare models">Compare</Button> : null}{canExport.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export models" items={exportItems} /> : null}</> : undefined}>
       <PhoneSections label="Models and benchmarks" items={[{ label: 'Models', path: '/models', current: true }, { label: 'Benchmarks', path: '/benchmarks', current: false }]} />{' '}
       <div class="list-toolbar">
         <div class="lt-filter">
-          {readyFilter() ? (
-            phone.current ? (
-              <div class="ds-pick">
-                <label for="models-ds">Group</label>{' '}
-                <Select id="models-ds" label={GROUP_LABEL} bind:value={filterBind} disabled={!loadedFilter()} options={loadedFilter() ? pickOptions.get() : [{ value: 'all', label: 'All' }]} />
-              </div>
-            ) : (
-              <div class="seg" data-scrolls={loadedFilter() ? '' : undefined}>
-                <Segmented label={GROUP_NAME} bind:value={filterBind} disabled={!loadedFilter()} options={loadedFilter() ? segOptions.get() : [{ value: 'all', label: 'All' }]} />
-              </div>
-            )
-          ) : phone.current ? (
-            <div class="ds-pick" aria-hidden="true"><span class="ds-label">Group</span>{' '}<span class="ctl-sk"><Skeleton h="100%" r="var(--radius-md)" /></span></div>
-          ) : (
-            <div class="seg ctl-sk" style:width="320px"><Skeleton h="100%" r="var(--radius-md)" /></div>
-          )}
+          {readyFilter() ? (phone.current
+            ? <div class="ds-pick"><label for="models-ds">Group</label>{' '}<Select id="models-ds" label={GROUP_LABEL} bind:value={filterBind} disabled={!loadedFilter()} options={loadedFilter() ? pickOptions.get() : [{ value: 'all', label: 'All' }]} /></div>
+            : <div class="seg" data-scrolls={loadedFilter() ? '' : undefined}><Segmented label={GROUP_NAME} bind:value={filterBind} disabled={!loadedFilter()} options={loadedFilter() ? segOptions.get() : [{ value: 'all', label: 'All' }]} /></div>)
+            : phone.current ? <div class="ds-pick" aria-hidden="true"><span class="ds-label">Group</span>{' '}<span class="ctl-sk"><Skeleton h="100%" r="var(--radius-md)" /></span></div>
+              : <div class="seg ctl-sk" style:width="320px"><Skeleton h="100%" r="var(--radius-md)" /></div>}
         </div>{' '}
-        <div class="lt-search">
-          <Input bind:el={searchEl} bind:value={query} icon={Search} placeholder="Filter by model, dataset or run" aria-label="Filter models" type="search" disabled={!hasData.get()} />
-        </div>
+        <div class="lt-search"><Input bind:el={searchEl} bind:value={query} icon={Search} placeholder="Filter by model, dataset or run" aria-label="Filter models" type="search" disabled={!hasData.get()} /></div>
       </div>{' '}
       <Panel pad="none">
         {phone.current && hasRows.get() ? (
           <div class="rows">
             {(!models.data || groupPending.get()) && !models.error ? (
-              <For each={SK_GROUPS} key={(g) => g.gi}>
-                {(g) => (
-                  <section aria-hidden="true">
-                    <h2 class="m-group"><Skeleton h="10px" w="96px" /></h2>{' '}
-                    <ul>
-                      <For each={range(g().n)} key={(i) => i}>
-                        {() => <li><span class="row-sk"><span class="m-main"><span class="l-name"><Skeleton w="55%" h="14px" /></span><span class="l-meta"><Skeleton w="75%" h="10px" /></span></span>{' '}<span class="m-side"><span class="l-name"><Skeleton w="40px" h="14px" /></span></span></span></li>}
-                      </For>
-                    </ul>
-                  </section>
-                )}
-              </For>
-            ) : null}
-            <For each={groupPending.get() ? [] : groups.get()} key={(g) => g.key}>
-              {(g, gi) => (
-                <section aria-label={g().label}>
-                  <h2 class="m-group"><span class="g-head">{groupHead(g)}</span>{' '}{gi() === 0 ? <span class="m-col">mAP50-95</span> : null}</h2>{' '}
-                  <ul>
-                    <For each={g().rows} key={(m) => m.id}>
-                      {(m) => (
-                        <li>
-                          <a href={href(`/models/${m().id}`)} title={m().about}>
-                            <span class="m-main">
-                              <span class="name truncate">{m().name}</span>{' '}
-                              <span class="m-meta num"><Meta line><Ident value={m().arch} /><span>{m().imgsz} px</span><span>{compact(m().params)}</span><span>{bytes(m().bytes, prefs.units)}</span></Meta></span>
-                            </span>{' '}
-                            <span class="m-side"><span class="num map">{bestText(m)}<span class="sr-only">mAP50-95 </span>{score(m())}</span></span>
-                          </a>
-                        </li>
-                      )}
-                    </For>
-                  </ul>
+              <For each={SK_GROUPS} key={(g) => g.gi}>{(g) => (
+                <section aria-hidden="true">
+                  <h2 class="m-group"><Skeleton h="10px" w="96px" /></h2>{' '}
+                  <ul><For each={range(g().n)} key={(i) => i}>{() => <li><span class="row-sk"><span class="m-main"><span class="l-name"><Skeleton w="55%" h="14px" /></span><span class="l-meta"><Skeleton w="75%" h="10px" /></span></span>{' '}<span class="m-side"><span class="l-name"><Skeleton w="40px" h="14px" /></span></span></span></li>}</For></ul>
                 </section>
-              )}
-            </For>
+              )}</For>
+            ) : null}
+            <For each={groupPending.get() ? [] : groups.get()} key={(g) => g.key}>{(g, gi) => (
+              <section aria-label={g().label}>
+                <h2 class="m-group"><span class="g-head">{groupHead(g)}</span>{' '}{gi() === 0 ? <span class="m-col">mAP50-95</span> : null}</h2>{' '}
+                <ul>
+                  <For each={g().rows} key={(m) => m.id}>{(m) => (
+                    <li>
+                      <a href={href(`/models/${m().id}`)} title={m().about}>
+                        <span class="m-main"><span class="name truncate">{m().name}</span>{' '}<span class="m-meta num"><Meta line><Ident value={m().arch} /><span>{m().imgsz} px</span><span>{compact(m().params)}</span><span>{bytes(m().bytes, prefs.units)}</span></Meta></span></span>{' '}
+                        <span class="m-side"><span class="num map">{bestText(m)}<span class="sr-only">mAP50-95 </span>{score(m())}</span></span>
+                      </a>
+                    </li>
+                  )}</For>
+                </ul>
+              </section>
+            )}</For>
           </div>
         ) : (
           <div class="scroll" class:state={!hasRows.get()}>
             <table class="table models" aria-busy={!models.error && (!models.data || groupPending.get())} aria-label="Models by evaluation dataset" use:rowNav>
-              {hasRows.get() ? (
-                <thead><tr><For each={cols.get()} key={(c) => c.key}>{(c) => <SortHeader label={c().label} class={hideCls(c())} align={c().num ? 'right' : 'left'} width={c().w} dir={sortKey.get() === c().key ? sortDir.get() : null} disabled={!models.data || groupPending.get()} onsort={() => sortBy(c())} />}</For></tr></thead>
-              ) : null}
-              {models.error && !models.data ? (
-                <tbody><TableState cols={cols.get().length}><ErrorState error={models.error} retry={() => models.refresh()} title="Could not load models" /></TableState></tbody>
-              ) : models.data?.length === 0 ? (
-                <tbody><TableState cols={cols.get().length}><EmptyState icon={Box} title="No models yet" description={`${noDatasets.get() ? 'Models come from training runs, and a run needs a dataset first.' : 'A training run saves its best weights here when it finishes.'} To import a .folo file, copy it into ${modelsDir.get()} on the server's machine.`} actions={() => <FirstStepAction noDatasets={noDatasets.get()} primary />} /></TableState></tbody>
-              ) : models.data && !groupPending.get() && shownCount.get() === 0 ? (
-                <tbody><TableState cols={cols.get().length}><EmptyState icon={Search} title="No models match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} /></TableState></tbody>
-              ) : !models.data || groupPending.get() ? (
-                <For each={SK_GROUPS} key={(g) => g.gi}>
-                  {(g) => (
-                    <tbody aria-hidden="true">
-                      <tr class="group"><th colspan={cols.get().length}><Skeleton h="10px" w="96px" /></th></tr>
-                      <For each={range(g().n)} key={(i) => i}>
-                        {() => <tr><For each={cols.get()} key={(c) => c.key}>{(c) => <td class={hideCls(c())} class:r={!!c().num}><Skeleton h="12px" w={c().key === 'name' ? '112px' : '40px'} /></td>}</For></tr>}
-                      </For>
-                    </tbody>
-                  )}
-                </For>
-              ) : (
-                <For each={groupPending.get() ? [] : groups.get()} key={(g) => g.key}>
-                  {(g) => (
-                    <tbody>
-                      <tr class="group"><th colspan={cols.get().length} scope="colgroup">{groupHead(g)}</th></tr>
-                      <For each={g().rows} key={(m) => m.id}>
-                        {(m) => {
-                          const sz = () => sizeParts(m().bytes, prefs.units);
-                          return (
-                            <tr class="link" data-row data-id={m().id} aria-label={m().name} onclick={() => router.go(`/models/${m().id}`)}>
-                              <td class="name-cell"><a class="name truncate" href={href(`/models/${m().id}`)} title={m().about ? `${m().name} · ${m().about}` : m().name} onclick={(e) => e.stopPropagation()}>{m().name}</a></td>
-                              <td class="spec"><Ident value={m().arch} /></td>
-                              <td class="r spec hide-md" title={m().classes.slice(0, 12).join(', ') + (m().classes.length > 12 ? ', …' : '')}>{m().classes.length}</td>
-                              <td class="r spec hide-md">{sz()[0]}{' '}<span class="size-unit">{sz()[1]}</span></td>
-                              <td class="r score" class:strong={strongScore.get() === 'map50_95'}>{bestText(m)}{score(m())}</td>
-                              <td class="r score" class:strong={strongScore.get() === 'map50'}>{metric(m().metrics?.map50)}</td>
-                              <td class="hide-md">{m().run_id ? <a class="src" href={href(`/runs/${m().run_id}`)} title={sourceName(m())} onclick={(e) => e.stopPropagation()}>{sourceName(m())}</a> : <span class="faint">—</span>}</td>
-                              <td class="r spec" title={date(m().created)}>{ago(m().created)}</td>
-                            </tr>
-                          );
-                        }}
-                      </For>
-                    </tbody>
-                  )}
-                </For>
-              )}
+              {hasRows.get() ? <thead><tr><For each={cols.get()} key={(c) => c.key}>{(c) => <SortHeader label={c().label} class={hideCls(c())} align={c().num ? 'right' : 'left'} width={c().w} dir={sortKey.get() === c().key ? sortDir.get() : null} disabled={!models.data || groupPending.get()} onsort={() => sortBy(c())} />}</For></tr></thead> : null}
+              {models.error && !models.data ? <tbody><TableState cols={cols.get().length}><ErrorState error={models.error} retry={() => models.refresh()} title="Could not load models" /></TableState></tbody>
+                : models.data?.length === 0 ? <tbody><TableState cols={cols.get().length}><EmptyState icon={Box} title="No models yet" description={`${noDatasets.get() ? 'Models come from training runs, and a run needs a dataset first.' : 'A training run saves its best weights here when it finishes.'} To import a .folo file, copy it into ${modelsDir.get()} on the server's machine.`} actions={() => <FirstStepAction noDatasets={noDatasets.get()} primary />} /></TableState></tbody>
+                  : models.data && !groupPending.get() && shownCount.get() === 0 ? <tbody><TableState cols={cols.get().length}><EmptyState icon={Search} title="No models match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} /></TableState></tbody>
+                    : !models.data || groupPending.get() ? (
+                      <For each={SK_GROUPS} key={(g) => g.gi}>{(g) => <tbody aria-hidden="true"><tr class="group"><th colspan={cols.get().length}><Skeleton h="10px" w="96px" /></th></tr><For each={range(g().n)} key={(i) => i}>{() => <tr><For each={cols.get()} key={(c) => c.key}>{(c) => <td class={hideCls(c())} class:r={!!c().num}><Skeleton h="12px" w={c().key === 'name' ? '112px' : '40px'} /></td>}</For></tr>}</For></tbody>}</For>
+                    ) : (
+                      <For each={groupPending.get() ? [] : groups.get()} key={(g) => g.key}>{(g) => (
+                        <tbody>
+                          <tr class="group"><th colspan={cols.get().length} scope="colgroup">{groupHead(g)}</th></tr>
+                          <For each={g().rows} key={(m) => m.id}>{(m) => {
+                            const sz = () => sizeParts(m().bytes, prefs.units);
+                            return (
+                              <tr class="link" data-row data-id={m().id} aria-label={m().name} onclick={() => router.go(`/models/${m().id}`)}>
+                                <td class="name-cell"><a class="name truncate" href={href(`/models/${m().id}`)} title={m().about ? `${m().name} · ${m().about}` : m().name} onclick={(e) => e.stopPropagation()}>{m().name}</a></td>
+                                <td class="spec"><Ident value={m().arch} /></td>
+                                <td class="r spec hide-md" title={m().classes.slice(0, 12).join(', ') + (m().classes.length > 12 ? ', …' : '')}>{m().classes.length}</td>
+                                <td class="r spec hide-md">{sz()[0]}{' '}<span class="size-unit">{sz()[1]}</span></td>
+                                <td class="r score" class:strong={strongScore.get() === 'map50_95'}>{bestText(m)}{score(m())}</td>
+                                <td class="r score" class:strong={strongScore.get() === 'map50'}>{metric(m().metrics?.map50)}</td>
+                                <td class="hide-md">{m().run_id ? <a class="src" href={href(`/runs/${m().run_id}`)} title={sourceName(m())} onclick={(e) => e.stopPropagation()}>{sourceName(m())}</a> : <span class="faint">—</span>}</td>
+                                <td class="r spec" title={date(m().created)}>{ago(m().created)}</td>
+                              </tr>
+                            );
+                          }}</For>
+                        </tbody>
+                      )}</For>
+                    )}
             </table>
           </div>
         )}
@@ -332,10 +279,7 @@ export default function Models() {
       <p class="sr-only" role="status" aria-live="polite" data-live-note>{liveNote.get()}</p>{' '}
       {models.data?.length ? (
         <details class="bench">
-          <summary>
-            <span class="chev" aria-hidden="true"></span>{' '}<span class="b-title">Engine benchmarks</span>{' '}
-            <span class="b-sum">{versusYolo26n.length} reference measurements · {benchUnlike} under different conditions{benchHere.get() ? <>{' '}· {benchHere.get()} measured on this server</> : null}</span>
-          </summary>{' '}
+          <summary><span class="chev" aria-hidden="true"></span>{' '}<span class="b-title">Engine benchmarks</span>{' '}<span class="b-sum">{versusYolo26n.length} reference measurements · {benchUnlike} under different conditions{benchHere.get() ? <>{' '}· {benchHere.get()} measured on this server</> : null}</span></summary>{' '}
           <div class="b-body"><Versus table={throughput.data} /></div>
         </details>
       ) : null}
@@ -350,7 +294,6 @@ css`
   .ds-pick :global(.select), .ds-pick .ctl-sk { flex: 1; }
   .ctl-sk { display: block; max-width: 100%; height: var(--control-md); }
   @media (pointer: coarse) { .ctl-sk { height: 44px; } }
-  .scroll { overflow-x: auto; }
   td.r :global(.sk) { margin-left: auto; }
   .group th { height: 36px; padding: 0 var(--space-4); background: var(--bg-raised); color: var(--text-secondary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); text-align: left; border-bottom: 1px solid var(--line-subtle); }
   .group th .faint { margin-left: var(--space-2); font-weight: var(--weight-regular); }
@@ -367,7 +310,6 @@ css`
   .bench { min-width: 0; }
   .bench summary { display: flex; align-items: center; gap: var(--space-2); min-height: 40px; padding: var(--space-2) var(--space-4); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); background: var(--bg-panel); cursor: pointer; list-style: none; transition: border-color var(--dur-fast) var(--ease-standard); }
   .bench summary:hover { border-color: var(--line-strong); }
-  .bench summary::-webkit-details-marker { display: none; }
   .bench summary:focus-visible { border-radius: var(--radius-lg); }
   .chev { flex-shrink: 0; width: 6px; height: 6px; margin: 0 var(--space-1) 0 2px; border-right: 1.5px solid var(--text-tertiary); border-bottom: 1.5px solid var(--text-tertiary); transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease-standard); }
   .bench[open] .chev { transform: rotate(45deg); }
@@ -394,7 +336,6 @@ css`
     li + li { border-top: 1px solid var(--line-subtle); }
     li a, .row-sk { display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
     li a:active { background: var(--bg-hover); }
-    .m-main { flex: 1; min-width: 0; display: grid; }
     .l-name, .l-meta { display: flex; align-items: center; height: 20px; }
     .l-meta { height: 16px; }
     .m-side .l-name { justify-content: flex-end; }

@@ -12,7 +12,7 @@ import { metric } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
 import Button, { type ButtonProps } from '$lib/ui/Button';
-import Dialog from '$lib/ui/Dialog';
+import Dialog, { DialogFooter } from '$lib/ui/Dialog';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import { DialogStatus } from '$lib/ui/feedback';
@@ -20,11 +20,11 @@ import Gate from '$lib/ui/Gate';
 import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
 import { labelUnavailable } from '../label/Dialogs';
-import { isEscapeBlocked, isNotImplemented, useAddParamDialog, useAnnounce } from '../routeUi';
+import { isEscapeBlocked, isNotImplemented, useAddParamDialog, useAnnounce, useSystem } from '../routeUi';
 import type { EntryKind } from './AddEntryDialog';
 import { along } from './charts';
 
-export { isEscapeBlocked as isBenchEscapeBlocked, useAnnounce };
+export { DialogFooter, isEscapeBlocked as isBenchEscapeBlocked, useAnnounce };
 
 /** True when `system` or a 501 error indicates the server lacks vision benchmarks. */
 export const cannotBench = (system: SystemInfo | undefined, error?: unknown): boolean =>
@@ -120,7 +120,7 @@ export const entryName = (e: Pick<BenchEntry, 'id' | 'name'>): string => e.name.
 
 /** Shared live benchmark connection + feature-gated resource factory for Bench detail/compare/entry/loop routes. */
 export function useBenchLive(benchId: () => string) {
-  const system = new Resource((s) => hub.api.system(s));
+  const system = useSystem();
   const noBench = computed(() => benchUnavailable(system.data));
   const noLabel = computed(() => labelUnavailable(system.data));
   const live = new LiveBench(() => (noBench.get() ? null : benchId() || null));
@@ -143,7 +143,14 @@ export function useBenchLive(benchId: () => string) {
   const unsupported = computed(() => benchUnavailable(system.data, live.error));
   const whenBench = <T,>(fn: (s: AbortSignal) => Promise<T>, opts?: { labelOnly?: boolean; empty?: T; startFrom?: () => Resource<T> | null | undefined }): Resource<T> =>
     new Resource<T>((s) => (noBench.get() ? Promise.resolve(opts?.empty as T) : opts?.labelOnly && noLabel.get() ? Promise.resolve([] as unknown as T) : fn(s)), opts?.startFrom ? { startFrom: opts.startFrom } : undefined);
-  return { system, noBench, noLabel, live, entryLabel, isDuplicate, unsupported, whenBench };
+  const auxResources = () => ({
+    catalog: whenBench((s) => hub.api.benchCatalog(s)),
+    agents: whenBench((s) => hub.api.labelAgents(s), { labelOnly: true }),
+    models: whenBench((s) => hub.api.models(s)),
+    datasets: whenBench((s) => hub.api.datasets(s)),
+    jobs: whenBench((s) => hub.api.labelJobs(s), { labelOnly: true }),
+  });
+  return { system, noBench, noLabel, live, entryLabel, isDuplicate, unsupported, whenBench, auxResources };
 }
 
 /** Syncs a benchmark page's Add Entry dialog open/kind state with `?add=model|agent|external`. */
@@ -172,26 +179,6 @@ export function BenchPageShell(props: {
         ) : !props.live.bench || props.live.loading ? (
           <div class="sk-page" aria-busy="true" aria-label={props.loadingLabel}>{props.skeleton()}</div>
         ) : props.children()}
-    </>
-  );
-}
-
-/** Standard dialog footer with optional status/gate message, Cancel button, and gated primary submit button. */
-export function DialogFooter(props: {
-  why?: string | null; reason: string | null; busy?: boolean; cancelDisabled?: boolean; onCancel: () => void;
-  form?: string; onSubmit?: () => void; icon?: ButtonProps['icon']; submitLabel: string; left?: () => unknown;
-}) {
-  return (
-    <>
-      {props.left ? props.left() : props.why ? <p class="why" data-gate-why>{props.why}</p> : null}
-      <Button variant="ghost" disabled={props.cancelDisabled} onclick={props.onCancel}>Cancel</Button>
-      <Gate reason={props.reason}>
-        {(why) => (
-          <Button variant="primary" type={props.form ? 'submit' : 'button'} form={props.form} icon={props.icon} loading={props.busy} disabled={!!why()} aria-describedby={why()} onclick={props.onSubmit}>
-            {props.submitLabel}
-          </Button>
-        )}
-      </Gate>
     </>
   );
 }
@@ -248,8 +235,6 @@ export function IntervalPlot(props: {
 }
 
 css`
-  .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .sk-page { max-width: calc(var(--size-content-max) + 2 * var(--space-6)); margin: 0 auto; padding: var(--space-6); display: grid; gap: var(--space-5); }
   .iv-plot-svg { display: block; width: 100%; overflow: visible; }
   .iv-plot-svg .band { fill: var(--bg-active); }
   .iv-plot-svg .marks { transform: translateY(50%); }
@@ -257,5 +242,4 @@ css`
   .iv-plot-svg .whisker, .iv-plot-svg .cap { stroke: var(--ink, var(--text-tertiary)); stroke-width: 1.5; stroke-linecap: round; }
   .iv-plot-svg .dot { fill: var(--ink, var(--text-primary)); stroke: var(--bg-panel); stroke-width: 1.5; }
   .iv-plot-svg .off { fill: var(--text-tertiary); }
-  @media (max-width: 767px) { .why { flex-basis: 100%; } .sk-page { padding: var(--space-4); } }
 `;

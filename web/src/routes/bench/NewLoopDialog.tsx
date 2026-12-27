@@ -316,6 +316,5 @@ css`
   .fc-body { display: grid; gap: var(--space-1); min-width: 0; }
   .fc-title { font-size: var(--type-md-size); line-height: var(--type-md-line); font-weight: var(--weight-medium); color: var(--text-primary); }
   .fc-act { margin-top: var(--space-2); }
-  .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  @media (max-width: 767px) { .row2 { grid-template-columns: minmax(0, 1fr); } .why { flex-basis: 100%; } }
+  @media (max-width: 767px) { .row2 { grid-template-columns: minmax(0, 1fr); } }
 `;

@@ -7,9 +7,8 @@ import GitCompare from '$icons/git-compare-arrows';
 import Plus from '$icons/plus';
 import TriangleAlert from '$icons/triangle-alert';
 import X from '$icons/x';
-import { computed, css, For, Index, Key, MediaQuery, Show, tick } from 'fw';
+import { computed, css, For, Index, Key, Show, tick } from 'fw';
 import { hub } from '$lib/api/index';
-import { media } from '$lib/design/tokens';
 import { href } from '$lib/router';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Page from '$lib/shell/Page';
@@ -29,7 +28,7 @@ import { toast } from '$lib/ui/toast';
 import { report } from './modelCompare/report';
 import { modelCompareState } from './modelCompare/state';
 import Tables from './modelCompare/Tables';
-import { copyWithToast, isEscapeBlocked, useAnnounce } from './routeUi';
+import { copyWithToast, isEscapeBlocked, useAnnounce, usePhone } from './routeUi';
 import Callout from './run/Callout';
 
 export default function ModelCompare() {
@@ -38,7 +37,7 @@ export default function ModelCompare() {
 }
 
 function ComparisonPage() {
-  const s = modelCompareState(), phone = new MediaQuery(media.phone, false);
+  const s = modelCompareState(), phone = usePhone();
   const { announce, liveNote, isAlive } = useAnnounce();
   const ready = () => s.ids.get().length >= 2, candidates = computed(() => s.choices.get().filter((c) => !s.ids.get().includes(c.model.id)));
   const candidateGroups = computed(() => {

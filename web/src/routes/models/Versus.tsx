@@ -230,7 +230,6 @@ css`
   .nr { color: var(--text-tertiary); white-space: nowrap; }
   .how { border-top: 1px solid var(--line-subtle); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .how summary { display: flex; align-items: center; gap: var(--space-1); min-height: 40px; padding: 0 var(--space-4); list-style: none; cursor: pointer; color: var(--text-secondary); border-radius: 0 0 calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px); }
-  .how summary::-webkit-details-marker { display: none; }
   .how summary:hover { color: var(--text-primary); background: var(--bg-hover); }
   .how summary:focus-visible { outline-offset: -2px; }
   .how summary :global(svg) { color: var(--text-tertiary); transform: rotate(-90deg); transition: transform var(--dur-fast) var(--ease-standard); }

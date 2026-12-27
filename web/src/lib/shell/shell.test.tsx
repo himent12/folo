@@ -76,70 +76,45 @@ async function makeMockRuns(training: number, queued: number): Promise<Run[]> {
 
 describe('RunWatch', () => {
   it('holds the last snapshot on timeout, resumes polling and announces completion only once despite late replies', async () => {
-    vi.useFakeTimers();
-    router.route = parse('#/runs');
-    const api: Api = stubHubMock(), run = await api.run('run_7d1e');
-    const late = deferred<Run[]>(), recovery = deferred<Run[]>();
-    const reads = vi.spyOn(api, 'runs').mockResolvedValueOnce([run]).mockReturnValueOnce(late.promise)
-      .mockReturnValue(recovery.promise);
-    const show = vi.spyOn(toast, 'show');
-    const { target } = mountShell(() => <><RunWatch /><SidebarLive collapsed={false} /></>);
+    vi.useFakeTimers(); router.route = parse('#/runs');
+    const api: Api = stubHubMock(), run = await api.run('run_7d1e'), late = deferred<Run[]>(), recovery = deferred<Run[]>();
+    const reads = vi.spyOn(api, 'runs').mockResolvedValueOnce([run]).mockReturnValueOnce(late.promise).mockReturnValue(recovery.promise);
+    const show = vi.spyOn(toast, 'show'), { target } = mountShell(() => <><RunWatch /><SidebarLive collapsed={false} /></>);
     const row = () => target.querySelector('.live-run')?.getAttribute('aria-label');
-    await tick();
-    const updated = watched.source!.updated;
-    await tick(2000 + 11_999);
-    expect(reads).toHaveBeenCalledTimes(2);
-    expect(row()).toMatch(/^Training/);
-    await tick(1);
-    expect(reads.mock.calls[1]![0]?.aborted).toBe(true);
-    expect(watched.since).toBe(updated);
-    expect(row()).toMatch(/^Last known/);
-    expect(show).not.toHaveBeenCalled();
+    await tick(); const updated = watched.source!.updated;
+    await tick(2000 + 11_999); expect([reads.mock.calls.length, row()]).toEqual([2, expect.stringMatching(/^Training/)]);
+    await tick(1); expect([reads.mock.calls[1]![0]?.aborted, watched.since, row(), show.mock.calls.length]).toEqual([true, updated, expect.stringMatching(/^Last known/), 0]);
 
     // The retry can start on the same tick as the timeout or on the next poll.
-    await tick(2000);
-    expect(reads).toHaveBeenCalledTimes(3);
-    recovery.resolve([{ ...run, status: 'completed' }]);
-    await tick();
-    expect(watched.since).toBeNull();
-    expect(row()).toBeUndefined();
+    await tick(2000); expect(reads).toHaveBeenCalledTimes(3);
+    recovery.resolve([{ ...run, status: 'completed' }]); await tick();
+    expect([watched.since, row()]).toEqual([null, undefined]);
     expect(show).toHaveBeenCalledWith(expect.objectContaining({ title: run.name, tone: 'success' }));
-    late.resolve([run]);
-    await tick();
-    expect(watched.runs?.[0]?.status).toBe('completed');
-    await tick(2000);
-    expect(show).toHaveBeenCalledTimes(1);
+    late.resolve([run]); await tick(); expect(watched.runs?.[0]?.status).toBe('completed');
+    await tick(2000); expect(show).toHaveBeenCalledTimes(1);
   });
 
-  it('prefers a healthy run stream during a list timeout and falls back to the held row when it closes', async () => {
+  it('prefers a healthy run stream during a list timeout and retries a stalled first load without aborting peers', async () => {
     vi.useFakeTimers();
     const api = stubHubMock(), run = await api.run('run_7d1e');
     vi.spyOn(api, 'runs').mockResolvedValueOnce([run]).mockReturnValue(new Promise(() => {}));
-    const { target } = mountShell(() => <><RunWatch /><SidebarLive collapsed={false} /></>);
+    const { target, unmount } = mountShell(() => <><RunWatch /><SidebarLive collapsed={false} /></>);
     const stop = root(() => new LiveRun(() => run.id, { logs: false }));
     const row = () => target.querySelector('.live-run')?.getAttribute('aria-label');
     await tick(14_500);
-    expect(watched.since).not.toBeNull();
-    expect(row()).toMatch(/^Training/);
-    expect(row()).not.toContain(`epoch ${run.epoch} of`);
+    expect([watched.since !== null, /^Training/.test(row() ?? ''), row()?.includes(`epoch ${run.epoch} of`)]).toEqual([true, true, false]);
     stop(); flush();
-    expect(row()).toMatch(/^Last known/);
-    expect(row()).toContain(`epoch ${run.epoch} of`);
-  });
+    expect([/^Last known/.test(row() ?? ''), row()?.includes(`epoch ${run.epoch} of`)]).toEqual([true, true]);
+    unmount(); watched.runs = undefined; watched.since = null;
 
-  it('retries a stalled first load without cancelling another subscriber to the same read', async () => {
-    vi.useFakeTimers();
-    const api: Api = stubHubMock(), late = deferred<Run[]>();
-    const reads = vi.spyOn(api, 'runs').mockReturnValueOnce(late.promise);
+    const api2: Api = stubHubMock(), late = deferred<Run[]>(), watchedCount = () => watched.runs?.length ?? 0;
+    const reads = vi.spyOn(api2, 'runs').mockReturnValueOnce(late.promise);
     mountShell(() => <RunWatch />);
     const other = together(() => hub.api.runs(new AbortController().signal)).value;
     expect(reads).toHaveBeenCalledTimes(1);
-    await tick(14_500);
-    expect(reads.mock.calls[0]![0]?.aborted).toBe(false);
-    expect(watched.runs?.length).toBeGreaterThan(0);
-    late.resolve([]);
-    await expect(other).resolves.toEqual([]);
-    expect(watched.runs?.length).toBeGreaterThan(0);
+    await tick(14_500); expect([reads.mock.calls[0]![0]?.aborted, watchedCount() > 0]).toEqual([false, true]);
+    late.resolve([]); await expect(other).resolves.toEqual([]);
+    expect(watchedCount()).toBeGreaterThan(0);
   });
 });
 
@@ -185,14 +160,9 @@ describe('Shell chrome: OfflineNotice, Sidebar, SidebarLive, TabBar, Topbar, Con
   it('keeps Labeling in the Tools group on job details and in Datasets on a phone', () => {
     router.route = parse('#/datasets/label/job-1'); sidebar.narrow = false; prefs.sidebarCollapsed = false;
     const { target, unmount } = mountShell(() => <><Sidebar /><TabBar /></>);
-    const active = target.querySelector('.sidebar [aria-current="location"]')!;
-    expect(active.getAttribute('href')).toBe('#/datasets/label');
-    expect(active.closest('ul')?.getAttribute('aria-label')).toBe('Tools');
-    expect(target.querySelectorAll('.sidebar .item.active')).toHaveLength(1);
-    expect(target.querySelectorAll('.tabbar a')).toHaveLength(5);
-    const phone = target.querySelector('.tabbar a.active')!;
-    expect(phone.getAttribute('href')).toBe('#/datasets');
-    expect(phone.getAttribute('aria-label')).toContain('current section Labeling');
+    const active = target.querySelector('.sidebar [aria-current="location"]')!, phone = target.querySelector('.tabbar a.active')!;
+    expect([active.getAttribute('href'), active.closest('ul')?.getAttribute('aria-label'), target.querySelectorAll('.sidebar .item.active').length, target.querySelectorAll('.tabbar a').length, phone.getAttribute('href'), phone.getAttribute('aria-label')?.includes('current section Labeling')])
+      .toEqual(['#/datasets/label', 'Tools', 1, 5, '#/datasets', true]);
     router.route = parse('#/datasets/label'); flush();
     expect(active.getAttribute('aria-current')).toBe('page');
     unmount();
@@ -298,56 +268,38 @@ describe('CommandPalette entities, capabilities, async isolation & lifecycle', (
     expect([options().includes('Collapse sidebar'), document.querySelector('.palette footer'), document.querySelector('.palette kbd')]).toEqual([false, null, null]);
   });
 
-  it('only offers sidebar actions where the sidebar is visible', () => {
+  it('gates sidebar actions on sidebar visibility and leaves IME candidate keys to the IME', () => {
     stubHubMock(); stubDialog({ dispatchClose: true, scrollIntoView: true });
-    const visible = signal(false);
-    vi.spyOn(sidebar, 'visible', 'get').mockImplementation(() => visible.get());
+    const visible = signal(false); vi.spyOn(sidebar, 'visible', 'get').mockImplementation(() => visible.get());
     const palette = mountPalette();
-    expect(offered('sidebar')).toBe(false);
-    expect(offered('shortcuts')).toBe(true);
+    expect([offered('sidebar'), offered('shortcuts')]).toEqual([false, true]);
     visible.set(true); flush(); expect(offered('sidebar')).toBe(true);
-    visible.set(false); flush(); expect(offered('sidebar')).toBe(false);
-    palette.unmount();
+    visible.set(false); flush(); expect(offered('sidebar')).toBe(false); palette.unmount();
 
     const help = mountShell(() => <ShortcutsDialog open />);
-    expect(help.target.textContent).not.toContain('Collapse or expand the sidebar');
-    keyPrefs.singleKeys = false; flush();
-    expect(help.target.textContent).not.toContain('Collapse or expand the sidebar');
-    visible.set(true); flush();
-    expect(help.target.textContent).toContain('Collapse or expand the sidebar');
-    help.unmount();
+    const hasSidebarHelp = () => help.target.textContent!.includes('Collapse or expand the sidebar');
+    expect(hasSidebarHelp()).toBe(false);
+    keyPrefs.singleKeys = false; flush(); expect(hasSidebarHelp()).toBe(false);
+    visible.set(true); flush(); expect(hasSidebarHelp()).toBe(true); help.unmount();
 
     keyPrefs.singleKeys = true;
-    defer(installShortcuts({ palette: vi.fn(), shortcuts: vi.fn() }));
-    const toggle = vi.spyOn(sidebar, 'toggle').mockImplementation(() => {});
-    visible.set(false);
-    expect(pressKey(window, '[').defaultPrevented).toBe(false);
-    expect(toggle).not.toHaveBeenCalled();
-    visible.set(true);
-    expect(pressKey(window, '[').defaultPrevented).toBe(true);
-    expect(toggle).toHaveBeenCalledOnce();
-  });
+    const togglePal = vi.fn(), toggleBar = vi.spyOn(sidebar, 'toggle').mockImplementation(() => {});
+    defer(installShortcuts({ palette: togglePal, shortcuts: vi.fn() }));
+    visible.set(false); expect([pressKey(window, '[').defaultPrevented, toggleBar.mock.calls.length]).toEqual([false, 0]);
+    visible.set(true); expect([pressKey(window, '[').defaultPrevented, toggleBar.mock.calls.length]).toEqual([true, 1]);
 
-  it('leaves candidate navigation and confirmation to the IME in the command palette', () => {
-    stubHubMock(); stubDialog({ dispatchClose: true, scrollIntoView: true });
-    const toggle = vi.fn(), run = vi.fn(), open = signal(true);
-    defer(installShortcuts({ palette: toggle, shortcuts: vi.fn() }));
+    const run = vi.fn(), open = signal(true);
     pageCommandList.items = [{ id: 'example', label: 'Example', icon: mainNav[0]!.icon, run }];
     mountPalette(open);
-    const input = combobox(), selected = () => input.getAttribute('aria-activedescendant');
-    const initial = selected();
-    for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
+    const input = combobox(), selected = () => input.getAttribute('aria-activedescendant'), initial = selected();
+    for (const comp of [{ isComposing: true }, { keyCode: 229 }]) {
       for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'k']) {
-        expect(pressKey(input, key, { ...composition, ctrlKey: key === 'k' }).defaultPrevented).toBe(false);
-        expect(selected()).toBe(initial);
+        expect([pressKey(input, key, { ...comp, ctrlKey: key === 'k' }).defaultPrevented, selected()]).toEqual([false, initial]);
       }
     }
-    expect(toggle).not.toHaveBeenCalled();
-    expect(run).not.toHaveBeenCalled();
-    expect(open.get()).toBe(true);
+    expect([togglePal.mock.calls.length, run.mock.calls.length, open.get()]).toEqual([0, 0, true]);
     pressKey(input, 'Enter');
-    expect(run).toHaveBeenCalledOnce();
-    expect(open.get()).toBe(false);
+    expect([run.mock.calls.length, open.get()]).toEqual([1, false]);
   });
 
   it('aborts stale fetches on close/switch, caps loop concurrency at 6, and handles pointer/focus/cancel', async () => {

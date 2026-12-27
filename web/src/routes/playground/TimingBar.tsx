@@ -108,7 +108,6 @@ css`
   .bar span { flex-basis: 0; min-width: 3px; }
   .legend { display: grid; gap: 2px; }
   .legend li { display: grid; grid-template-columns: auto 1fr auto 36px; align-items: center; gap: var(--space-2); height: 22px; font-size: var(--type-sm-size); }
-  .sw { width: 8px; height: 8px; border-radius: 2px; }
   .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
   .what { margin-left: var(--space-1); color: var(--text-tertiary); }
   .v { font-size: var(--type-sm-size); font-variant-numeric: tabular-nums; }

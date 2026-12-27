@@ -1,18 +1,18 @@
 // Constants, metric definitions, reactive state, polling, metrics recovery, and chart derivation for Compare runs (`../RunCompare.tsx`).
-import { computed, effect, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
+import { computed, effect, onCleanup, signal, untrack, type Signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { workerSilent } from '$lib/api/progress';
 import { Resource } from '$lib/api/resource';
-import { pollTogether, raceAbort, reuse } from '$lib/api/share';
+import { pollTogether, readWithin as readTimed, reuse } from '$lib/api/share';
 import type { Epoch, Run, RunMetrics } from '$lib/api/types';
 import { fitFloorNote, niceDomain, unitDomain, unitFitDomain, unitTop, UNIT_ZOOM_BELOW, UNIT_ZOOM_NOTE, withLabelRow } from '$lib/charts/domain';
 import { nearest, type Pt } from '$lib/charts/downsample';
 import type { Series } from '$lib/charts/LineChart';
 import { axisReason, AXIS_REASON, runEnd, runLength, runX } from '$lib/charts/runAxis';
-import { media } from '$lib/design/tokens';
 import { origin } from '$lib/lineage';
 import { router } from '$lib/router';
 import { watched } from '$lib/shell/runList';
+import { useVisibilityRefresh, usePhone } from '../routeUi';
 import { epochsDone } from '../run/runModel';
 
 /** Polling cadence (ms) while any compared run is active or catching up. */
@@ -77,23 +77,8 @@ function dropKey<T>(sig: Signal<Record<string, T>>, key: string): Record<string,
   return next;
 }
 
-// Abort just Compare's subscription to a shared read. Resource ignores ordinary
-// cancellation, so report an expired deadline as a failed refresh instead.
-async function readWithin<T>(signal: AbortSignal, subject: string, read: (s: AbortSignal) => Promise<T>): Promise<T> {
-  const deadline = new AbortController();
-  const within = AbortSignal.any([signal, deadline.signal]);
-  const timer = setTimeout(() => deadline.abort(), COMPARE_READ_TIMEOUT_MS);
-  try {
-    // Individual metrics retries can bypass shared reads. Bound even a reader that ignores abort.
-    return await raceAbort(read(within), within);
-  } catch (error) {
-    if (deadline.signal.aborted && !signal.aborted) throw new Error(`${subject} took too long to load.`);
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
+const readWithin = <T,>(signal: AbortSignal, subject: string, read: (s: AbortSignal) => Promise<T>) =>
+  readTimed(signal, COMPARE_READ_TIMEOUT_MS, read, () => new Error(`${subject} took too long to load.`));
 const readRuns = (signal: AbortSignal) => readWithin(signal, 'The run list', (s) => hub.api.runs(s));
 const readMetrics = (id: string, signal: AbortSignal) => readWithin(signal, 'Run metrics', (s) => hub.api.runMetrics(id, s));
 
@@ -251,7 +236,7 @@ export function compareState() {
     }
   }
 
-  const phoneQuery = new MediaQuery(media.phone, false), narrow = () => phoneQuery.current, cursor = signal<number | null>(null);
+  const phoneQuery = usePhone(), narrow = () => phoneQuery.current, cursor = signal<number | null>(null);
   const runCaughtUp = (r: Run, read: Map<string, RunMetrics>) =>
     (read.get(r.id)?.epochs.at(-1)?.epoch ?? 0) >= (r.status === 'failed' ? r.epoch : epochsDone(r.status, r.epoch));
   const runSynced = (r: Run, read: Map<string, RunMetrics>, byRun: Map<string, string | null> | undefined) =>
@@ -275,12 +260,8 @@ export function compareState() {
       if (document.visibilityState === 'visible' && hub.mode !== 'connecting' && !untrack(() => runs.loading || runs.refreshing)) void runs.refresh();
     });
   });
-  effect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === 'visible' && hub.mode !== 'connecting' && ids.peek().length && !untrack(() => !runs.data || runs.loading || runs.refreshing || needsPoll.peek())) void runs.refresh();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+  useVisibilityRefresh(() => {
+    if (ids.peek().length && !untrack(() => !runs.data || runs.loading || runs.refreshing || needsPoll.peek())) void runs.refresh();
   });
   effect(() => {
     const stale = metrics.stale !== undefined, failed = Object.keys(metricErrors.get());

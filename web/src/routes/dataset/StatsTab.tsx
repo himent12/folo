@@ -115,44 +115,29 @@ export function IssueList(props: {
       {p.severityFilter || kinds.get().length > 1 || kind.get() !== 'all' ? (
         <div class="filters">
           {p.severityFilter ? <Segmented label="Severity" size="sm" value={sev.get()} options={sevOptions.get()} onchange={(v) => severity.set(v)} /> : null}
-          {kinds.get().length > 1 || kind.get() !== 'all' ? (
-            <span class="kind"><Select size="sm" label="Check type" bind:value={kind} onchange={() => shown.set(ISSUE_PAGE)} options={kindOptions.get()} /></span>
-          ) : null}
+          {kinds.get().length > 1 || kind.get() !== 'all' ? <span class="kind"><Select size="sm" label="Check type" bind:value={kind} onchange={() => shown.set(ISSUE_PAGE)} options={kindOptions.get()} /></span> : null}
         </div>
       ) : null}
-      {res.error && !res.data ? (
-        <ErrorState error={res.error} retry={() => res.refresh()} compact title="Could not load the issues" />
-      ) : !res.data || res.loading ? (
-        <div class="sk"><Skeleton h="16px" /><Skeleton h="16px" /><Skeleton h="16px" /></div>
-      ) : total.get() === 0 ? (
-        <p class="none">No {ISSUE_NOUN[sev.get()][1]} in the latest check.</p>
-      ) : (
-        <>
-          {p.severityFilter || kind.get() !== 'all' ? <p class="caption num">{issueCaption(sev.get(), total.get(), kind.get() === 'all' ? undefined : (kind.get() as IssueKind), !p.severityFilter)}</p> : null}
-          <ul>
-            <Index each={list.get().slice(0, shown.get())}>
-              {(i) => {
-                const auditTag = () => issueAuditTag(i());
-                return (
-                  <li>
-                    <span class="file mono" title={where(i())}>{where(i())}</span>
-                    <span class="msg">
-                      {kind.get() === 'all' && kinds.get().length > 1 ? <span class="tag" data-issue-kind={i().kind}>{kindLabel(i().kind)}</span> : null}
-                      {auditTag() ? <span class="tag audit" data-issue-audit-tag>{auditTag()}</span> : null}
-                      {i().message}
-                      {i().fix ? <span class="fix">Fix: {i().fix}</span> : null}
-                    </span>
-                  </li>
-                );
-              }}
-            </Index>
-          </ul>
-          {list.get().length > shown.get() ? (
-            <button type="button" class="more" onclick={() => shown.set((s) => s + ISSUE_PAGE)}>Show {num(Math.min(ISSUE_PAGE, list.get().length - shown.get()))} more of {num(list.get().length - shown.get())}</button>
-          ) : null}
-          {total.get() > list.get().length ? <p class="none">Showing the first {num(list.get().length)} of {num(total.get())}; the command below lists them all.</p> : null}
-        </>
-      )}
+      {res.error && !res.data ? <ErrorState error={res.error} retry={() => res.refresh()} compact title="Could not load the issues" />
+        : !res.data || res.loading ? <div class="sk"><Skeleton h="16px" /><Skeleton h="16px" /><Skeleton h="16px" /></div>
+          : total.get() === 0 ? <p class="none">No {ISSUE_NOUN[sev.get()][1]} in the latest check.</p> : (
+            <>
+              {p.severityFilter || kind.get() !== 'all' ? <p class="caption num">{issueCaption(sev.get(), total.get(), kind.get() === 'all' ? undefined : (kind.get() as IssueKind), !p.severityFilter)}</p> : null}
+              <ul>
+                <Index each={list.get().slice(0, shown.get())}>{(i) => {
+                  const auditTag = () => issueAuditTag(i());
+                  return (
+                    <li>
+                      <span class="file mono" title={where(i())}>{where(i())}</span>
+                      <span class="msg">{kind.get() === 'all' && kinds.get().length > 1 ? <span class="tag" data-issue-kind={i().kind}>{kindLabel(i().kind)}</span> : null}{auditTag() ? <span class="tag audit" data-issue-audit-tag>{auditTag()}</span> : null}{i().message}{i().fix ? <span class="fix">Fix: {i().fix}</span> : null}</span>
+                    </li>
+                  );
+                }}</Index>
+              </ul>
+              {list.get().length > shown.get() ? <button type="button" class="more" onclick={() => shown.set((s) => s + ISSUE_PAGE)}>Show {num(Math.min(ISSUE_PAGE, list.get().length - shown.get()))} more of {num(list.get().length - shown.get())}</button> : null}
+              {total.get() > list.get().length ? <p class="none">Showing the first {num(list.get().length)} of {num(total.get())}; the command below lists them all.</p> : null}
+            </>
+          )}
       <CommandLine command={cli.get()} label="The dataset check command" copied="It prints every issue with its fix as JSON, and changes nothing." />
     </div>
   );
@@ -199,80 +184,46 @@ export function DatasetInsights(props: {
   return (
     <section class="insights" aria-label="Dataset class balance and annotation quality" data-dataset-insights>
       <div class="seg balance">
-        <span class={`headline ${d().balanceTone}`}>
-          <Dynamic component={TONE_ICON[d().balanceTone]} size={14} strokeWidth={2} aria-hidden="true" />
-          <span class="num">{balanceHeadline.get()}</span>
-        </span>
+        <span class={`headline ${d().balanceTone}`}><Dynamic component={TONE_ICON[d().balanceTone]} size={14} strokeWidth={2} aria-hidden="true" /><span class="num">{balanceHeadline.get()}</span></span>
         {d().mostCommon && d().rarest ? (
-          <span class="detail num" title={`${d().mostCommon!.name}: ${num(d().mostCommon!.count)} boxes · ${d().rarest!.name}: ${num(d().rarest!.count)} boxes`}>
-            <span class="truncate">{d().mostCommon!.name}</span> {compact(d().mostCommon!.count)}
-            <span class="sep" aria-hidden="true">vs</span>
-            <span class="truncate">{d().rarest!.name}</span> {compact(d().rarest!.count)}
-          </span>
+          <span class="detail num" title={`${d().mostCommon!.name}: ${num(d().mostCommon!.count)} boxes · ${d().rarest!.name}: ${num(d().rarest!.count)} boxes`}><span class="truncate">{d().mostCommon!.name}</span> {compact(d().mostCommon!.count)}<span class="sep" aria-hidden="true">vs</span><span class="truncate">{d().rarest!.name}</span> {compact(d().rarest!.count)}</span>
         ) : null}
-        <Show when={jumpTarget.get()}>
-          {(t) => {
-            const selected = () => props.activeClass === t().cls;
-            return (
-              <button
-                type="button" class="jump" class:active={selected()} aria-pressed={selected()}
-                data-inspect-missing={t().attr === 'missing' ? '' : undefined}
-                data-inspect-rarest={t().attr === 'rarest' ? '' : undefined}
-                onclick={() => props.onSelectClass(selected() ? undefined : t().cls)}
-              >
-                <span class="sw" style={swatchStyle(t().cls, t().absent)} aria-hidden="true"></span>
-                <span>{t().label}: <b>{t().name}</b></span>
-                {selected() ? <X size={12} strokeWidth={2} aria-hidden="true" /> : null}
-              </button>
-            );
-          }}
-        </Show>
+        <Show when={jumpTarget.get()}>{(t) => {
+          const selected = () => props.activeClass === t().cls;
+          return (
+            <button type="button" class="jump" class:active={selected()} aria-pressed={selected()} data-inspect-missing={t().attr === 'missing' ? '' : undefined} data-inspect-rarest={t().attr === 'rarest' ? '' : undefined} onclick={() => props.onSelectClass(selected() ? undefined : t().cls)}>
+              <span class="sw" style={swatchStyle(t().cls, t().absent)} aria-hidden="true"></span><span>{t().label}: <b>{t().name}</b></span>{selected() ? <X size={12} strokeWidth={2} aria-hidden="true" /> : null}
+            </button>
+          );
+        }}</Show>
       </div>
-
       <div class="seg quality">
-        <span class={`headline ${d().qualityTone}`}>
-          <Dynamic component={TONE_ICON[d().qualityTone]} size={14} strokeWidth={2} aria-hidden="true" />
-          <span>{isCleanQuality.get() ? 'Labels clean' : 'Quality'}</span>
-        </span>
+        <span class={`headline ${d().qualityTone}`}><Dynamic component={TONE_ICON[d().qualityTone]} size={14} strokeWidth={2} aria-hidden="true" /><span>{isCleanQuality.get() ? 'Labels clean' : 'Quality'}</span></span>
         <span class="facts num">
           {d().boxesPerImage !== null ? <span class="fact">{d().boxesPerImage!.toFixed(1)} boxes/img</span> : null}
           {d().brokenLabels > 0 ? <span class="fact danger">{num(d().brokenLabels)} broken</span> : null}
-          {d().brokenLabels > 0 && d().imageErrors > 0 ? <span class="fact danger">{num(d().imageErrors)} unreadable</span>
-            : d().brokenLabels === 0 && d().checkErrors > 0 ? <span class="fact danger">{count(d().checkErrors, 'file error', 'file errors')}</span> : null}
+          {d().brokenLabels > 0 && d().imageErrors > 0 ? <span class="fact danger">{num(d().imageErrors)} unreadable</span> : d().brokenLabels === 0 && d().checkErrors > 0 ? <span class="fact danger">{count(d().checkErrors, 'file error', 'file errors')}</span> : null}
           {d().emptyImages > 0 ? <span class="fact" class:warn={d().emptyWarn} data-empty-indicator>{num(d().emptyImages)} empty ({fmtPct(d().emptyPct)})</span> : null}
           {d().tinyWarn ? <span class="fact warn">{Math.round(d().tinyBoxPct)}% tiny</span> : null}
           {d().duplicateImages > 0 ? <span class="fact warn" data-duplicate-images>{count(d().duplicateImages, 'duplicate image', 'duplicate images')}</span> : null}
           {d().duplicateLabels > 0 ? <span class="fact warn" data-duplicate-labels>{count(d().duplicateLabels, 'duplicate label', 'duplicate labels')}</span> : null}
-          {d().duplicateImages === 0 && d().duplicateLabels === 0 && d().checkWarnings > 0 ? <span class="fact warn">{count(d().checkWarnings, 'warning')}</span>
-            : d().otherCheckWarnings > 0 ? <span class="fact warn">{count(d().otherCheckWarnings, 'other warning', 'other warnings')}</span> : null}
+          {d().duplicateImages === 0 && d().duplicateLabels === 0 && d().checkWarnings > 0 ? <span class="fact warn">{count(d().checkWarnings, 'warning')}</span> : d().otherCheckWarnings > 0 ? <span class="fact warn">{count(d().otherCheckWarnings, 'other warning', 'other warnings')}</span> : null}
         </span>
         <button type="button" class="stats-link" onclick={props.onOpenStats}>Stats<ArrowRight size={12} strokeWidth={2} aria-hidden="true" /></button>
-        <button type="button" class="stats-link curate-btn" class:open={curateOpen.get()} aria-expanded={curateOpen.get()} data-curate-toggle onclick={() => curateOpen.set(!curateOpen.peek())}>
-          CLI<ChevronDown size={12} strokeWidth={2} aria-hidden="true" />
-        </button>
+        <button type="button" class="stats-link curate-btn" class:open={curateOpen.get()} aria-expanded={curateOpen.get()} data-curate-toggle onclick={() => curateOpen.set(!curateOpen.peek())}>CLI<ChevronDown size={12} strokeWidth={2} aria-hidden="true" /></button>
       </div>
-
       {nonZeroSplits.get().length > 0 ? (
         <div class="seg splits">
-          <span class="split-bar" aria-hidden="true">
-            <For each={nonZeroSplits.get()} key={(s) => s.split}>{(s) => <span class={`sbar ${s().split}`} style:width={`${Math.max(4, s().pct)}%`}></span>}</For>
-          </span>
+          <span class="split-bar" aria-hidden="true"><For each={nonZeroSplits.get()} key={(s) => s.split}>{(s) => <span class={`sbar ${s().split}`} style:width={`${Math.max(4, s().pct)}%`}></span>}</For></span>
           <span class="split-pills num" role="group" aria-label="Split breakdown">
-            <For each={nonZeroSplits.get()} key={(s) => s.split}>
-              {(s) => {
-                const active = () => props.activeSplit === s().split;
-                return (
-                  <button type="button" class="spill" class:active={active()} aria-pressed={active()} onclick={() => props.onSelectSplit(active() ? 'all' : s().split)}>
-                    <span class={`sdot ${s().split}`} aria-hidden="true"></span>{s().split} {fmtPct(s().pct)}
-                  </button>
-                );
-              }}
-            </For>
+            <For each={nonZeroSplits.get()} key={(s) => s.split}>{(s) => {
+              const active = () => props.activeSplit === s().split;
+              return <button type="button" class="spill" class:active={active()} aria-pressed={active()} onclick={() => props.onSelectSplit(active() ? 'all' : s().split)}><span class={`sdot ${s().split}`} aria-hidden="true"></span>{s().split} {fmtPct(s().pct)}</button>;
+            }}</For>
             {d().noVal && d().totalImages > 0 ? <span class="no-val">no val</span> : null}
           </span>
         </div>
       ) : null}
-
       {curateOpen.get() ? <DatasetCurateCli dataset={props.dataset} stats={props.stats} activeClass={props.activeClass} activeSplit={props.activeSplit} /> : null}
     </section>
   );
@@ -325,144 +276,80 @@ export default function StatsTab(props: {
         </div>
         {curateOpen.get() ? <DatasetCurateCli dataset={props.dataset} stats={props.stats} activeClass={props.activeClass} activeSplit={props.activeSplit} /> : null}
       </div>
-
       {findings.get().length ? (
         <section class="health" id="ds-health" aria-labelledby="ds-health-title">
           <details bind:open={healthOpen}>
             <summary>
               <span class="h-title" id="ds-health-title">Health</span>
               {healthOpen.get() ? <span class="h-count num">{findingLabel(findings.get().length)}</span> : (
-                <span class="h-sum">
-                  <For each={findings.get()} key={(h) => h.id}>
-                    {(h) => (
-                      <span class={`h-sev ${h().severity}`}>
-                        <Dynamic component={ICONS[h().severity]} size={14} strokeWidth={2} aria-hidden="true" />
-                        <span class="sr-only">{SEV_WORD[h().severity]}:</span>
-                        <span class="wide">{h().short}</span><span class="narrow">{h().tiny}</span>
-                      </span>
-                    )}
-                  </For>
-                </span>
+                <span class="h-sum"><For each={findings.get()} key={(h) => h.id}>{(h) => <span class={`h-sev ${h().severity}`}><Dynamic component={ICONS[h().severity]} size={14} strokeWidth={2} aria-hidden="true" /><span class="sr-only">{SEV_WORD[h().severity]}:</span><span class="wide">{h().short}</span><span class="narrow">{h().tiny}</span></span>}</For></span>
               )}
               <span class="h-more" aria-hidden="true">{healthOpen.get() ? 'Hide' : 'Details'}<ChevronDown size={14} strokeWidth={1.75} /></span>
             </summary>
             <ul class="hitems">
-              <For each={findings.get()} key={(h) => h.id}>
-                {(h) => {
-                  const open = () => evidence.get() === h().id;
-                  return (
-                    <>
-                      <li class={h().severity}>
-                        <span class="hicon"><Dynamic component={ICONS[h().severity]} size={16} strokeWidth={1.75} aria-hidden="true" /></span>
-                        <div class="htext">
-                          <p class="htitle"><span class="sr-only">{SEV_WORD[h().severity]}: </span>{h().title}</p>
-                          <p class="hdetail">{h().detail}</p>
-                          {h().issues || h().action ? (
-                            <p class="hacts">
-                              {h().issues ? (
-                                <button type="button" class="haction" aria-expanded={open()} aria-controls={`ds-ev-${h().id}`} onclick={() => evidence.set(open() ? null : h().id)}>
-                                  {open() ? 'Hide' : 'Show'} the {evidenceNoun(h().issues!)}<ChevronDown class="ev-chev" size={12} strokeWidth={2} aria-hidden="true" />
-                                </button>
-                              ) : null}
-                              {h().action ? <a class="haction" href={href(h().action!.path)}>{h().action!.label}<ArrowRight size={12} strokeWidth={2} aria-hidden="true" /></a> : null}
-                            </p>
-                          ) : null}
-                        </div>
-                      </li>
-                      {h().issues && open() ? (
-                        <li class="evidence" id={`ds-ev-${h().id}`}>
-                          <IssueList datasetId={props.dataset.id} path={props.dataset.path} severity={h().issues} kinds={h().kinds} severityFilter={false} counts={props.counts} version={props.version} />
-                        </li>
-                      ) : null}
-                    </>
-                  );
-                }}
-              </For>
+              <For each={findings.get()} key={(h) => h.id}>{(h) => {
+                const open = () => evidence.get() === h().id;
+                return (
+                  <>
+                    <li class={h().severity}>
+                      <span class="hicon"><Dynamic component={ICONS[h().severity]} size={16} strokeWidth={1.75} aria-hidden="true" /></span>
+                      <div class="htext">
+                        <p class="htitle"><span class="sr-only">{SEV_WORD[h().severity]}: </span>{h().title}</p>
+                        <p class="hdetail">{h().detail}</p>
+                        {h().issues || h().action ? (
+                          <p class="hacts">
+                            {h().issues ? <button type="button" class="haction" aria-expanded={open()} aria-controls={`ds-ev-${h().id}`} onclick={() => evidence.set(open() ? null : h().id)}>{open() ? 'Hide' : 'Show'} the {evidenceNoun(h().issues!)}<ChevronDown class="ev-chev" size={12} strokeWidth={2} aria-hidden="true" /></button> : null}
+                            {h().action ? <a class="haction" href={href(h().action!.path)}>{h().action!.label}<ArrowRight size={12} strokeWidth={2} aria-hidden="true" /></a> : null}
+                          </p>
+                        ) : null}
+                      </div>
+                    </li>
+                    {h().issues && open() ? <li class="evidence" id={`ds-ev-${h().id}`}><IssueList datasetId={props.dataset.id} path={props.dataset.path} severity={h().issues} kinds={h().kinds} severityFilter={false} counts={props.counts} version={props.version} /></li> : null}
+                  </>
+                );
+              }}</For>
             </ul>
           </details>
         </section>
       ) : null}
-
       <section class="kpis" aria-label="Summary">
         <div class="kpi">
           <span class="k-label">Images</span><span class="k-value num">{num(images.get())}</span>
           <span class="k-sub num splits" data-fact>
-            <span class="wide">
-              <span class="seg">{num(props.dataset.splits.train)} train</span>
-              <span class="seg"><span class="sep">{' · '}</span>{num(props.dataset.splits.val)} val · {num(props.dataset.splits.test)} test</span>
-            </span>
+            <span class="wide"><span class="seg">{num(props.dataset.splits.train)} train</span><span class="seg"><span class="sep">{' · '}</span>{num(props.dataset.splits.val)} val · {num(props.dataset.splits.test)} test</span></span>
             <span class="narrow">{listsBroken.get() ? `${num(props.dataset.splits.train)} train` : classCount.get()}</span>
           </span>
         </div>
-        {kpiCard('Boxes', num(props.stats.boxes), listsEmpty.get()
-          ? `${count(images.get() - props.stats.empty_images, 'image')} with boxes`
-          : <>{perImage.get()} per image{!listsBroken.get() ? <span class="wide">{` · ${classCount.get()}`}</span> : null}</>)}
-        {kpiCard(listsEmpty.get() ? 'Boxes per image' : 'Empty images', listsEmpty.get() ? perImage.get() : num(props.stats.empty_images),
-          listsEmpty.get() ? (perImageMax.get() ? `mean · busiest ${perImageMax.get()}` : 'mean') : pct(props.stats.empty_images))}
-        {kpiCard(listsBroken.get() ? 'Classes' : 'Broken labels', listsBroken.get() ? num(props.dataset.classes.length) : num(props.stats.broken_labels),
-          listsBroken.get() ? `~${count(perClass.get(), 'box')} per class` : 'all labels parse', listsBroken.get() ? 'k-sub num' : 'k-sub')}
+        {kpiCard('Boxes', num(props.stats.boxes), listsEmpty.get() ? `${count(images.get() - props.stats.empty_images, 'image')} with boxes` : <>{perImage.get()} per image{!listsBroken.get() ? <span class="wide">{` · ${classCount.get()}`}</span> : null}</>)}
+        {kpiCard(listsEmpty.get() ? 'Boxes per image' : 'Empty images', listsEmpty.get() ? perImage.get() : num(props.stats.empty_images), listsEmpty.get() ? (perImageMax.get() ? `mean · busiest ${perImageMax.get()}` : 'mean') : pct(props.stats.empty_images))}
+        {kpiCard(listsBroken.get() ? 'Classes' : 'Broken labels', listsBroken.get() ? num(props.dataset.classes.length) : num(props.stats.broken_labels), listsBroken.get() ? `~${count(perClass.get(), 'box')} per class` : 'all labels parse', listsBroken.get() ? 'k-sub num' : 'k-sub')}
       </section>
-
-      <Panel
-        title="Class balance" meta={`boxes per class · ${ratio.get().toFixed(1)}× largest / smallest`} pad="none" id="ds-balance"
-        actions={props.activeClass !== undefined && props.onclearclass ? () => (
-          <button type="button" class="clear-cls" onclick={props.onclearclass}>
-            <span class="sw" style={swatchStyle(props.activeClass!, (props.stats.class_counts[props.activeClass!] ?? 0) === 0)} aria-hidden="true"></span>
-            <span class="truncate">{props.dataset.classes[props.activeClass!] ?? `class ${props.activeClass}`}</span>
-            <span class="clear-sep" aria-hidden="true">·</span><span class="clear-label">Clear filter</span><X size={12} strokeWidth={2} aria-hidden="true" />
-          </button>
-        ) : undefined}
-      >
+      <Panel title="Class balance" meta={`boxes per class · ${ratio.get().toFixed(1)}× largest / smallest`} pad="none" id="ds-balance" actions={props.activeClass !== undefined && props.onclearclass ? () => (
+        <button type="button" class="clear-cls" onclick={props.onclearclass}>
+          <span class="sw" style={swatchStyle(props.activeClass!, (props.stats.class_counts[props.activeClass!] ?? 0) === 0)} aria-hidden="true"></span><span class="truncate">{props.dataset.classes[props.activeClass!] ?? `class ${props.activeClass}`}</span><span class="clear-sep" aria-hidden="true">·</span><span class="clear-label">Clear filter</span><X size={12} strokeWidth={2} aria-hidden="true" />
+        </button>
+      ) : undefined}>
         <ul class="bars">
-          <For each={balance.get()} key={(b) => b.cls}>
-            {(b) => {
-              const active = () => props.activeClass === b().cls;
-              return (
-                <li>
-                  <button
-                    type="button" class:active={active()} class:absent={b().count === 0} aria-current={active() ? 'true' : undefined}
-                    onclick={() => props.onclass(b().cls)}
-                    aria-label={`${b().name} ${num(b().count)} ${share(b().count).toFixed(1)}% of all boxes. ${active() ? 'Active filter. Show images' : 'Show images'}`}
-                  >
-                    <span class="sw" style={swatchStyle(b().cls, b().count === 0)}></span>
-                    <span class="cname truncate">{b().name}</span>{' '}
-                    <span class="track"><span class="fill sw" style:width={`${(b().count / maxCount.get()) * 100}%`} style:background={classInk(b().cls)}></span></span>
-                    <span class="count num">{num(b().count)}</span>{' '}
-                    <span class="pct num">{share(b().count).toFixed(1)}<small>%</small></span>
-                    <span class="go" aria-hidden="true"><ArrowRight size={12} /></span>
-                  </button>
-                </li>
-              );
-            }}
-          </For>
+          <For each={balance.get()} key={(b) => b.cls}>{(b) => {
+            const active = () => props.activeClass === b().cls;
+            return (
+              <li>
+                <button type="button" class:active={active()} class:absent={b().count === 0} aria-current={active() ? 'true' : undefined} onclick={() => props.onclass(b().cls)} aria-label={`${b().name} ${num(b().count)} ${share(b().count).toFixed(1)}% of all boxes. ${active() ? 'Active filter. Show images' : 'Show images'}`}>
+                  <span class="sw" style={swatchStyle(b().cls, b().count === 0)}></span><span class="cname truncate">{b().name}</span>{' '}
+                  <span class="track"><span class="fill sw" style:width={`${(b().count / maxCount.get()) * 100}%`} style:background={classInk(b().cls)}></span></span>
+                  <span class="count num">{num(b().count)}</span>{' '}<span class="pct num">{share(b().count).toFixed(1)}<small>%</small></span><span class="go" aria-hidden="true"><ArrowRight size={12} /></span>
+                </button>
+              </li>
+            );
+          }}</For>
         </ul>
       </Panel>
-
       <div class="two">
-        <Panel
-          title="Box size" meta="boxes by size, % of the image side" id="ds-size"
-          actions={() => (
-            <InfoButton
-              chart label="How box size is measured"
-              text="A box's size as a share of the image's side: 10% is about a tenth of it."
-              how="Size = √(box area ÷ image area). One bar per size range, finer near the 5% tiny-box line; a bar's height is its number of boxes."
-            />
-          )}
-        >
-          <Histogram
-            edges={props.stats.box_size_hist.edges} counts={props.stats.box_size_hist.counts}
-            binLabel={(lo, hi) => sizeBinLabel(lo, hi)} tickLabel={(lo, hi) => sizeBinLabel(lo, hi).replace('%', '')}
-            label="Histogram of box sizes relative to the image side (square root of the area share), one bar per size range, with a marker at the 5% tiny-box threshold"
-            color="var(--text-tertiary)" hoverColor="var(--text-primary)" height={180} marker={{ x: TINY_SIZE, label: 'tiny' }}
-          />
+        <Panel title="Box size" meta="boxes by size, % of the image side" id="ds-size" actions={() => <InfoButton chart label="How box size is measured" text="A box's size as a share of the image's side: 10% is about a tenth of it." how="Size = √(box area ÷ image area). One bar per size range, finer near the 5% tiny-box line; a bar's height is its number of boxes." />}>
+          <Histogram edges={props.stats.box_size_hist.edges} counts={props.stats.box_size_hist.counts} binLabel={(lo, hi) => sizeBinLabel(lo, hi)} tickLabel={(lo, hi) => sizeBinLabel(lo, hi).replace('%', '')} label="Histogram of box sizes relative to the image side (square root of the area share), one bar per size range, with a marker at the 5% tiny-box threshold" color="var(--text-tertiary)" hoverColor="var(--text-primary)" height={180} marker={{ x: TINY_SIZE, label: 'tiny' }} />
         </Panel>
         <Panel title="Boxes per image" meta="images by their number of boxes" id="ds-per">
-          <Histogram
-            edges={props.stats.boxes_per_image_hist.edges} counts={props.stats.boxes_per_image_hist.counts}
-            binLabel={(lo, hi, i) => countBinLabel(lo, hi, i === perLast.get())}
-            label="Histogram of the number of boxes per image"
-            color="var(--text-tertiary)" hoverColor="var(--text-primary)" unit="images" height={180}
-          />
+          <Histogram edges={props.stats.boxes_per_image_hist.edges} counts={props.stats.boxes_per_image_hist.counts} binLabel={(lo, hi, i) => countBinLabel(lo, hi, i === perLast.get())} label="Histogram of the number of boxes per image" color="var(--text-tertiary)" hoverColor="var(--text-primary)" unit="images" height={180} />
         </Panel>
       </div>
     </div>
@@ -526,7 +413,6 @@ css`
   .report-title, .htitle, .cname { font-weight: var(--weight-medium); }
   .report-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-left: auto; }
   .stats summary { display: flex; align-items: baseline; gap: var(--space-2) var(--space-4); min-height: 40px; padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4); border-radius: calc(var(--radius-lg) - 1px); cursor: pointer; list-style: none; transition: background-color var(--dur-fast) var(--ease-standard); }
-  .stats summary::-webkit-details-marker { display: none; }
   .stats summary:hover { background: var(--bg-hover); }
   .stats summary:focus-visible { outline-offset: -2px; }
   .stats details[open] summary { border-radius: calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0 0; }

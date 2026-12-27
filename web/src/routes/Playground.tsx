@@ -52,10 +52,11 @@ import { useTracking, type TrackingController } from './playground/tracking';
 import { labelUnavailable } from './label/Dialogs';
 import { setPendingVideoHandoff } from './video/handoffStore';
 import { videoFeatureState } from './video/helpers';
+import { usePhone } from './routeUi';
 
 export default function Playground() {
   setCrumbs({ label: 'Playground' });
-  const phone = new MediaQuery(media.phone, false), narrow = new MediaQuery(media.upToLaptop, false);
+  const phone = usePhone(), narrow = new MediaQuery(media.upToLaptop, false);
   const pickerOpen = signal(false), pred = signal<Prediction | null>(null), predSourceKey = signal<string | null>(null);
   const runOn = signal<RunOn>('server'), mediaActive = signal(false);
   let fileInput!: HTMLInputElement, videoInput!: HTMLInputElement, weightsInput!: HTMLInputElement;
@@ -351,22 +352,9 @@ export default function Playground() {
 
   // Stable snippet reference so `<CompareStage>` never remounts when Model A's `pred` or `dims` object identity changes.
   const compareStage = () => (
-    <CompareStage
-      source={source.get()!} src={src.get()} dims={dims.get()!} sourceName={sourceName.get()} onImageLoad={(ok) => imageError.set(!ok)}
-      view={cmp.compareView.get()} bind:splitPct={cmp.splitPct} zoom={cmp.zoom} zoomResetKey={zoomResetKey.get()} keepPrevious={mediaSession.mode.get() !== 'none'}
-      labels={labels.get()} scores={scores.get()} truthBoxes={truthBoxes.get()} truthOnly={truthOnly.get()}
-      sideA={{ model: model.get(), pred: cmp.freshPredA.get(), kept: cmp.freshPredA.get() ? kept.get() : [], visibleCount: cmp.freshPredA.get() ? rows.get().length : 0, classes: classes.get(), only: only.get(), activeIdx: activeIdx.get(), selectedIdx: selectedIdx.get(), predicting: predicting.get(), error: error.get(), onHover: (b) => hover.set(b), onSelect: pickFromImage }}
-      sideB={{ model: cmp.modelB.get(), pred: cmp.freshPredB.get(), kept: cmp.freshPredB.get() ? cmp.keptB.get() : [], visibleCount: cmp.freshPredB.get() ? cmp.rowsB.get().length : 0, classes: cmp.classesB.get(), only: cmp.onlyB.get(), activeIdx: cmp.activeIdxB.get(), selectedIdx: cmp.selectedIdxB.get(), predicting: cmp.predictingB.get(), error: cmp.errorB.get(), onHover: (b) => cmp.hoverB.set(b), onSelect: pickFromImageB }}
-      weightsMissingB={cmp.weightsMissingB.get()} badFileB={badFileB.get()} runOnB={cmp.runOnB.get()}
-      onRetryB={() => retryPrediction(cmp.retryTickB)} onChooseWeightsB={() => { weightsTarget.set('b'); weightsInput.click(); }}
-      onServerB={() => cmp.runOnB.set('server')} engine={engine}
-    />
+    <CompareStage source={source.get()!} src={src.get()} dims={dims.get()!} sourceName={sourceName.get()} onImageLoad={(ok) => imageError.set(!ok)} view={cmp.compareView.get()} bind:splitPct={cmp.splitPct} zoom={cmp.zoom} zoomResetKey={zoomResetKey.get()} keepPrevious={mediaSession.mode.get() !== 'none'} labels={labels.get()} scores={scores.get()} truthBoxes={truthBoxes.get()} truthOnly={truthOnly.get()} sideA={{ model: model.get(), pred: cmp.freshPredA.get(), kept: cmp.freshPredA.get() ? kept.get() : [], visibleCount: cmp.freshPredA.get() ? rows.get().length : 0, classes: classes.get(), only: only.get(), activeIdx: activeIdx.get(), selectedIdx: selectedIdx.get(), predicting: predicting.get(), error: error.get(), onHover: (b) => hover.set(b), onSelect: pickFromImage }} sideB={{ model: cmp.modelB.get(), pred: cmp.freshPredB.get(), kept: cmp.freshPredB.get() ? cmp.keptB.get() : [], visibleCount: cmp.freshPredB.get() ? cmp.rowsB.get().length : 0, classes: cmp.classesB.get(), only: cmp.onlyB.get(), activeIdx: cmp.activeIdxB.get(), selectedIdx: cmp.selectedIdxB.get(), predicting: cmp.predictingB.get(), error: cmp.errorB.get(), onHover: (b) => cmp.hoverB.set(b), onSelect: pickFromImageB }} weightsMissingB={cmp.weightsMissingB.get()} badFileB={badFileB.get()} runOnB={cmp.runOnB.get()} onRetryB={() => retryPrediction(cmp.retryTickB)} onChooseWeightsB={() => { weightsTarget.set('b'); weightsInput.click(); }} onServerB={() => cmp.runOnB.set('server')} engine={engine} />
   );
-
-  const timingBody = () => (
-    <PlaygroundTiming sliderIou={iou.get()} compare={cmp.compare.get()} narrow={narrow.current} modelA={model.get()} modelB={cmp.modelB.get()} predA={displayA.get()} predB={displayB.get()} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} resultMsA={displayA.get() ? (result.get()?.ms ?? null) : null} adapter={engine.info?.adapter} engine={engine} engineInfo={engine.info} />
-  );
-
+  const timingBody = () => <PlaygroundTiming sliderIou={iou.get()} compare={cmp.compare.get()} narrow={narrow.current} modelA={model.get()} modelB={cmp.modelB.get()} predA={displayA.get()} predB={displayB.get()} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} resultMsA={displayA.get() ? (result.get()?.ms ?? null) : null} adapter={engine.info?.adapter} engine={engine} engineInfo={engine.info} />;
   const useLiveCanvas = computed(() => {
     const m = mediaSession.mode.get();
     if (m === 'webcam') return !cmp.compare.get() || !!mediaSession.camErr.get() || mediaSession.camStarting.get() || !source.get();
@@ -374,59 +362,21 @@ export default function Playground() {
     return false;
   });
   const liveStage = () => {
-    const isCam = mediaSession.mode.get() === 'webcam', isPreview = !isCam && !mediaSession.frameSynced.get() && !mediaSession.playing.get();
-    const showBoxes = !!displayA.get();
-    return (
-      <LiveMediaCanvas
-        video={mediaSession.videoEl.get()} mode={isCam ? 'webcam' : 'video'} active={isCam ? mediaSession.camActive.get() : mediaSession.playing.get()}
-        starting={isCam && mediaSession.camStarting.get()} paused={isCam && mediaSession.camPaused.get()} preview={isPreview} renderTick={mediaSession.previewTick.get()}
-        error={isCam ? mediaSession.camErr.get() : mediaSession.videoErr.get()} boxes={showBoxes ? rows.get().map((r) => r.b) : []} trails={showBoxes ? visibleTrails.get() : undefined}
-        classes={classes.get()} labels={labels.get()} scores={scores.get()} fps={mediaSession.fps.get()} latencyMs={mediaSession.latencyMs.get()}
-        onRetry={() => void mediaSession.startWebcam()} onDismiss={() => mediaSession.stopWebcam()}
-      />
-    );
+    const isCam = mediaSession.mode.get() === 'webcam', isPreview = !isCam && !mediaSession.frameSynced.get() && !mediaSession.playing.get(), showBoxes = !!displayA.get();
+    return <LiveMediaCanvas video={mediaSession.videoEl.get()} mode={isCam ? 'webcam' : 'video'} active={isCam ? mediaSession.camActive.get() : mediaSession.playing.get()} starting={isCam && mediaSession.camStarting.get()} paused={isCam && mediaSession.camPaused.get()} preview={isPreview} renderTick={mediaSession.previewTick.get()} error={isCam ? mediaSession.camErr.get() : mediaSession.videoErr.get()} boxes={showBoxes ? rows.get().map((r) => r.b) : []} trails={showBoxes ? visibleTrails.get() : undefined} classes={classes.get()} labels={labels.get()} scores={scores.get()} fps={mediaSession.fps.get()} latencyMs={mediaSession.latencyMs.get()} onRetry={() => void mediaSession.startWebcam()} onDismiss={() => mediaSession.stopWebcam()} />;
   };
-  const mediaBar = () => (
-    <MediaBar
-      media={mediaSession}
-      predicting={predicting.get() || (cmp.compare.get() && cmp.predictingB.get())}
-      tracking={tracking}
-      onSendToVideoReview={canSendVideoToReview.get() ? () => {
-        const file = mediaSession.videoFile.peek();
-        if (!file) return;
-        setPendingVideoHandoff({ file, modelId: modelId.peek() });
-        router.go('/datasets/label/video');
-      } : undefined}
-    />
-  );
+  const mediaBar = () => <MediaBar media={mediaSession} predicting={predicting.get() || (cmp.compare.get() && cmp.predictingB.get())} tracking={tracking} onSendToVideoReview={canSendVideoToReview.get() ? () => { const file = mediaSession.videoFile.peek(); if (!file) return; setPendingVideoHandoff({ file, modelId: modelId.peek() }); router.go('/datasets/label/video'); } : undefined} />;
   const batchBar = () => <BatchFilmstrip batch={batch} hasModel={!!modelId.get()} compare={cmp.compare.get()} />;
   const intro = () => <span>Run a model on any image, video, or live camera. Thresholds re-filter instantly in the browser.</span>;
-
   const comparisonReadout = computed(() => {
     if (!cmp.compare.get() || (!cmp.freshPredA.get() && !cmp.freshPredB.get())) return null;
     const b = showingB.get(), i = tableSelectedIdx.get(), { countA, countB, countDelta } = cmp.summary.get();
     const selected = i === null || !(b ? cmp.freshPredB.get() : cmp.freshPredA.get()) ? undefined : (b ? cmp.keptB.get() : kept.get())[i];
     return { countA, countB, deltaText: countDelta === null ? null : formatSignedDelta(countDelta), side: b ? 'B' : 'A', selected };
   });
-  const pickers = (inRail: boolean) => (
-    <ModelPickers compare={cmp.compare.get()} inRail={inRail} phone={phone.current} compact={phone.current && !!source.get() && !!dims.get()} ranked={ranked.get()} choices={choices.get()} modelAId={modelId.get()} modelBId={cmp.modelBId.get()} modelA={model.get()} modelB={cmp.modelB.get()} metaA={pickedMeta.get()} metaB={cmp.metaB.get()} chooseModelA={chooseModel} chooseModelB={(id) => cmp.pickedModelB.set(id)} swapModels={cmp.swapModels} runOnA={runOn} runOnB={cmp.runOnB} compareView={cmp.compareView} webgpu={webgpu} browserOff={browserOff.get()} runOnNote={runOnNote.get()} />
-  );
-  const compareSummary = (inRail: boolean) => (
-    <CompareSummaryPanel rail={inRail} summary={cmp.summary.get()} modelAName={model.get()?.name ?? 'Model A'} modelBName={cmp.modelB.get()?.name ?? 'Model B'} hasAnyResult={!!cmp.freshPredA.get() || !!cmp.freshPredB.get()} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} inspectSide={cmp.inspectSide.get()} onInspectSide={(s) => cmp.inspectSide.set(s)} canExport={canExport.get()} exportingPng={exportingPng.get()} onExportSideBySidePng={() => void onExportCompareSideBySidePng()} onExportCompareJson={onExportJson} />
-  );
-  const results = (rail: boolean) => (
-    <ResultsPanel
-      rail={rail} unsyncedPreview={unsyncedPreviewState()} classCount={sideCounts().length} classList={classList} showAllButton={showAllButton} onShowAll={clearAllHidden}
-      result={sideResult()} bind:tab={tab} rows={sidePred() ? tableRows.get() : []}
-      predicting={side(() => predicting.get(), () => cmp.predictingB.get())}
-      notice={showingB.get() ? (cmp.weightsMissingB.get() ? 'file' : cmp.errorB.get() && !cmp.predB.get() ? 'error' : null) : notice.get()}
-      json={activeJson.get()} pred={sidePred()} bind:conf={conf} maxDet={maxDet.get()}
-      hasPerClassOverrides={hasPerClassConf(side(() => perClassConf.get(), () => cmp.perClassConfB.get()))} onResetPerClass={() => perClassConf.set({})}
-      hidden={sideHidden()} bind:tbody={tbody} tabRow={tabRow.get()} activeIdx={tableActiveIdx.get()} selectedIdx={tableSelectedIdx.get()}
-      hover={side(() => hover.get(), () => cmp.hoverB.get())} picked={side(() => picked.get(), () => cmp.pickedB.get())}
-      onHover={(b) => (showingB.peek() ? cmp.hoverB.set(b) : hover.set(b))} onPick={pickFromTable} onrowkey={onrowkey}
-    />
-  );
+  const pickers = (inRail: boolean) => <ModelPickers compare={cmp.compare.get()} inRail={inRail} phone={phone.current} compact={phone.current && !!source.get() && !!dims.get()} ranked={ranked.get()} choices={choices.get()} modelAId={modelId.get()} modelBId={cmp.modelBId.get()} modelA={model.get()} modelB={cmp.modelB.get()} metaA={pickedMeta.get()} metaB={cmp.metaB.get()} chooseModelA={chooseModel} chooseModelB={(id) => cmp.pickedModelB.set(id)} swapModels={cmp.swapModels} runOnA={runOn} runOnB={cmp.runOnB} compareView={cmp.compareView} webgpu={webgpu} browserOff={browserOff.get()} runOnNote={runOnNote.get()} />;
+  const compareSummary = (inRail: boolean) => <CompareSummaryPanel rail={inRail} summary={cmp.summary.get()} modelAName={model.get()?.name ?? 'Model A'} modelBName={cmp.modelB.get()?.name ?? 'Model B'} hasAnyResult={!!cmp.freshPredA.get() || !!cmp.freshPredB.get()} predictingA={predicting.get()} predictingB={cmp.predictingB.get()} inspectSide={cmp.inspectSide.get()} onInspectSide={(s) => cmp.inspectSide.set(s)} canExport={canExport.get()} exportingPng={exportingPng.get()} onExportSideBySidePng={() => void onExportCompareSideBySidePng()} onExportCompareJson={onExportJson} />;
+  const results = (rail: boolean) => <ResultsPanel rail={rail} unsyncedPreview={unsyncedPreviewState()} classCount={sideCounts().length} classList={classList} showAllButton={showAllButton} onShowAll={clearAllHidden} result={sideResult()} bind:tab={tab} rows={sidePred() ? tableRows.get() : []} predicting={side(() => predicting.get(), () => cmp.predictingB.get())} notice={showingB.get() ? (cmp.weightsMissingB.get() ? 'file' : cmp.errorB.get() && !cmp.predB.get() ? 'error' : null) : notice.get()} json={activeJson.get()} pred={sidePred()} bind:conf={conf} maxDet={maxDet.get()} hasPerClassOverrides={hasPerClassConf(side(() => perClassConf.get(), () => cmp.perClassConfB.get()))} onResetPerClass={() => perClassConf.set({})} hidden={sideHidden()} bind:tbody={tbody} tabRow={tabRow.get()} activeIdx={tableActiveIdx.get()} selectedIdx={tableSelectedIdx.get()} hover={side(() => hover.get(), () => cmp.hoverB.get())} picked={side(() => picked.get(), () => cmp.pickedB.get())} onHover={(b) => (showingB.peek() ? cmp.hoverB.set(b) : hover.set(b))} onPick={pickFromTable} onrowkey={onrowkey} />;
 
   return (
     <>
@@ -434,82 +384,31 @@ export default function Playground() {
       <input ref={(e) => (fileInput = e)} type="file" accept={PLAYGROUND_ACCEPT} multiple class="sr-only" tabindex={-1} aria-hidden="true" onchange={(e) => { const files = [...(e.currentTarget.files ?? [])]; if (files.length) setFiles(files); e.currentTarget.value = ''; }} />
       <input ref={(e) => (videoInput = e)} type="file" accept={VIDEO_ACCEPT} class="sr-only" tabindex={-1} aria-hidden="true" onchange={(e) => { const f = e.currentTarget.files?.[0]; if (f) late.loadVideoFile(f); e.currentTarget.value = ''; }} />
       <video ref={mediaSession.videoEl} src={mediaSession.videoUrl.get() ?? undefined} muted playsinline preload="auto" class="media-decoder" aria-hidden="true" {...mediaSession.videoEvents}></video>
-
-      <Page
-        title="Playground" wide sub={source.get() && phone.current ? undefined : intro}
-        actions={() => (
-          <>
-            {ranked.get().length > 0 ? <Button icon={GitCompareArrows} variant={cmp.compare.get() ? 'primary' : 'secondary'} aria-pressed={cmp.compare.get()} onclick={() => cmp.toggleCompare()}>Compare A/B</Button> : null}
-            {canExport.get() && phone.current ? (
-              <Menu icon={Download} text="Export" label="Export results" variant="secondary" disabled={exportingPng.get()} items={[{ label: 'Annotated PNG', icon: Download, onclick: () => void onExportPng() }, { label: 'Detections JSON', icon: FileJson, onclick: onExportJson }]} />
-            ) : canExport.get() ? (
-              <>
-                <span use:tooltip={'Export annotated PNG'}><Button icon={Download} disabled={exportingPng.get()} aria-label="Export annotated PNG" onclick={() => void onExportPng()}>{narrow.current ? 'PNG' : 'Annotated PNG'}</Button></span>
-                <span use:tooltip={'Export detections JSON'}><Button icon={FileJson} aria-label="Export detections JSON" onclick={onExportJson}>{narrow.current ? 'JSON' : 'Detections JSON'}</Button></span>
-              </>
-            ) : null}
-            {ranked.get().length > 0 && !phone.current ? <Button icon={ImagePlus} onclick={() => fileInput.click()}>Open image</Button> : null}
-          </>
-        )}
-      >
+      <Page title="Playground" wide sub={source.get() && phone.current ? undefined : intro} actions={() => (
+        <>
+          {ranked.get().length > 0 ? <Button icon={GitCompareArrows} variant={cmp.compare.get() ? 'primary' : 'secondary'} aria-pressed={cmp.compare.get()} onclick={() => cmp.toggleCompare()}>Compare A/B</Button> : null}
+          {canExport.get() && phone.current ? <Menu icon={Download} text="Export" label="Export results" variant="secondary" disabled={exportingPng.get()} items={[{ label: 'Annotated PNG', icon: Download, onclick: () => void onExportPng() }, { label: 'Detections JSON', icon: FileJson, onclick: onExportJson }]} />
+            : canExport.get() ? <><span use:tooltip={'Export annotated PNG'}><Button icon={Download} disabled={exportingPng.get()} aria-label="Export annotated PNG" onclick={() => void onExportPng()}>{narrow.current ? 'PNG' : 'Annotated PNG'}</Button></span><span use:tooltip={'Export detections JSON'}><Button icon={FileJson} aria-label="Export detections JSON" onclick={onExportJson}>{narrow.current ? 'JSON' : 'Detections JSON'}</Button></span></> : null}
+          {ranked.get().length > 0 && !phone.current ? <Button icon={ImagePlus} onclick={() => fileInput.click()}>Open image</Button> : null}
+        </>
+      )}>
         <PlaygroundSections current="playground" features={hub.features ?? system.data?.features} />
         {narrow.current && ranked.get().length ? pickers(false) : null}
-
-        {models.error && !models.data ? (
-          <Panel><ErrorState error={models.error} retry={() => models.refresh()} title="Could not load models" compact /></Panel>
-        ) : models.data && models.data.length === 0 ? (
-          <Panel>
-            <EmptyState icon={Box} title="No models to run" description={noDatasets.get() ? 'Models come from training runs, and a run needs a dataset first: add one, then start a run.' : 'Train a model first; its best weights show up here when the run finishes.'} actions={() => <FirstStepAction noDatasets={noDatasets.get()} />} />
-          </Panel>
-        ) : (
-          <div class="layout" class:fit={!!source.get() && !!dims.get()}>
-            <div class="main">
-              <ImagePanel
-                notice={notice.get()} bind:noticeEl={noticeEl} badFile={badFile.get()} model={model.get()}
-                chooseWeights={() => { weightsTarget.set('a'); weightsInput.click(); }} browse={() => fileInput.click()}
-                bind:runOn={runOn} error={error.get()} onRetry={() => retryPrediction(retryTick)} oom={oom.get()} browserOff={browserOff.get()}
-                smaller={smaller.get()} localBackend={localBackend} chooseModel={chooseModel}
-                ondragover={ondragover} ondragleave={ondragleave} ondrop={ondrop} source={source.get()} bind:seg={seg}
-                onSeg={(v) => onSeg(v, mediaSession.mode.peek())} phone={phone.current} mediaActive={mediaSession.mode.get() !== 'none'}
-                mediaLabel={mediaSession.mode.get() === 'webcam' ? 'Live camera' : mediaSession.videoName.get()}
-                liveStage={useLiveCanvas.get() ? liveStage : null} mediaBar={mediaSession.mode.get() !== 'none' ? mediaBar : null}
-                batchBar={batch.active.get() ? batchBar : null} zoomResetKey={zoomResetKey.get()} keepPrevious={mediaSession.mode.get() !== 'none'}
-                onOpenVideo={() => videoInput.click()} onStartWebcam={() => late.startWebcam()} runOnNote={runOnNote.get()}
-                sourceName={sourceName.get()} shortName={shortName.get()} dims={dims.get()} bind:pickerOpen={pickerOpen} clear={clear}
-                dragging={dragging.get()} samples={samples.get()} setSource={setSource} src={src.get()} imageError={imageError.get()}
-                onImageLoad={(ok) => imageError.set(!ok)} onImageRetry={retryImage} pred={displayA.get()}
-                cut={cut()} kept={displayA.get() ? kept.get() : []} trails={displayA.get() ? visibleTrails.get() : undefined}
-                truthBoxes={truthBoxes.get()} truthOnly={truthOnly.get()} classes={classes.get()} labels={labels.get()} scores={scores.get()}
-                only={only.get()} activeIdx={activeIdx.get()} selectedIdx={selectedIdx.get()} bind:hover={hover} pickFromImage={pickFromImage}
-                predicting={predicting.get()} unsyncedPreview={unsyncedPreviewState()} engine={engine} sheetShown={sheetShown.get()}
-                tablet={tablet.get()} o2o={effectiveO2o.get()} rail={!narrow.current} bind:conf={conf} bind:iou={iou} onIouEdit={editIou}
-                hasPerClassConf={hasPerClassConf(perClassConf.get())}
-                result={displayA.get() ? result.get() : null} rows={displayA.get() ? rows.get() : []} hidden={hidden.get()}
-                maxDet={maxDet.get()} weightsMissing={weightsMissing.get()} bind:moreBtn={moreBtn} closeSheet={closeSheet}
-                bind:moreOpen={moreOpen} sheetTitle={sheetTitle.get()} bind:sheetEl={sheetEl} resetButton={resetButton} moreBody={moreBody}
-                compareFacts={comparisonReadout.get()}
-                compareStage={cmp.compare.get() && !!source.get() && !!dims.get() ? compareStage : null}
-              />
-
-              {narrow.current && cmp.compare.get() ? compareSummary(false) : null}
-              {narrow.current ? results(false) : null}
-              {source.get() && phone.current ? (
-                <PhoneDetails result={sideResult()} counts={sideCounts()} hidden={sideHidden()} pred={sidePred()} where={sideWhere()} timingMeta={cmp.compare.get() ? formatCompareTimingMeta(displayA.get(), displayB.get()) : undefined} showAllButton={showAllButton} classList={classList} timingBody={timingBody} />
-              ) : null}
+        {models.error && !models.data ? <Panel><ErrorState error={models.error} retry={() => models.refresh()} title="Could not load models" compact /></Panel>
+          : models.data && models.data.length === 0 ? <Panel><EmptyState icon={Box} title="No models to run" description={noDatasets.get() ? 'Models come from training runs, and a run needs a dataset first: add one, then start a run.' : 'Train a model first; its best weights show up here when the run finishes.'} actions={() => <FirstStepAction noDatasets={noDatasets.get()} />} /></Panel> : (
+            <div class="layout" class:fit={!!source.get() && !!dims.get()}>
+              <div class="main">
+                <ImagePanel notice={notice.get()} bind:noticeEl={noticeEl} badFile={badFile.get()} model={model.get()} chooseWeights={() => { weightsTarget.set('a'); weightsInput.click(); }} browse={() => fileInput.click()} bind:runOn={runOn} error={error.get()} onRetry={() => retryPrediction(retryTick)} oom={oom.get()} browserOff={browserOff.get()} smaller={smaller.get()} localBackend={localBackend} chooseModel={chooseModel} ondragover={ondragover} ondragleave={ondragleave} ondrop={ondrop} source={source.get()} bind:seg={seg} onSeg={(v) => onSeg(v, mediaSession.mode.peek())} phone={phone.current} mediaActive={mediaSession.mode.get() !== 'none'} mediaLabel={mediaSession.mode.get() === 'webcam' ? 'Live camera' : mediaSession.videoName.get()} liveStage={useLiveCanvas.get() ? liveStage : null} mediaBar={mediaSession.mode.get() !== 'none' ? mediaBar : null} batchBar={batch.active.get() ? batchBar : null} zoomResetKey={zoomResetKey.get()} keepPrevious={mediaSession.mode.get() !== 'none'} onOpenVideo={() => videoInput.click()} onStartWebcam={() => late.startWebcam()} runOnNote={runOnNote.get()} sourceName={sourceName.get()} shortName={shortName.get()} dims={dims.get()} bind:pickerOpen={pickerOpen} clear={clear} dragging={dragging.get()} samples={samples.get()} setSource={setSource} src={src.get()} imageError={imageError.get()} onImageLoad={(ok) => imageError.set(!ok)} onImageRetry={retryImage} pred={displayA.get()} cut={cut()} kept={displayA.get() ? kept.get() : []} trails={displayA.get() ? visibleTrails.get() : undefined} truthBoxes={truthBoxes.get()} truthOnly={truthOnly.get()} classes={classes.get()} labels={labels.get()} scores={scores.get()} only={only.get()} activeIdx={activeIdx.get()} selectedIdx={selectedIdx.get()} bind:hover={hover} pickFromImage={pickFromImage} predicting={predicting.get()} unsyncedPreview={unsyncedPreviewState()} engine={engine} sheetShown={sheetShown.get()} tablet={tablet.get()} o2o={effectiveO2o.get()} rail={!narrow.current} bind:conf={conf} bind:iou={iou} onIouEdit={editIou} hasPerClassConf={hasPerClassConf(perClassConf.get())} result={displayA.get() ? result.get() : null} rows={displayA.get() ? rows.get() : []} hidden={hidden.get()} maxDet={maxDet.get()} weightsMissing={weightsMissing.get()} bind:moreBtn={moreBtn} closeSheet={closeSheet} bind:moreOpen={moreOpen} sheetTitle={sheetTitle.get()} bind:sheetEl={sheetEl} resetButton={resetButton} moreBody={moreBody} compareFacts={comparisonReadout.get()} compareStage={cmp.compare.get() && !!source.get() && !!dims.get() ? compareStage : null} />
+                {narrow.current && cmp.compare.get() ? compareSummary(false) : null}
+                {narrow.current ? results(false) : null}
+                {source.get() && phone.current ? <PhoneDetails result={sideResult()} counts={sideCounts()} hidden={sideHidden()} pred={sidePred()} where={sideWhere()} timingMeta={cmp.compare.get() ? formatCompareTimingMeta(displayA.get(), displayB.get()) : undefined} showAllButton={showAllButton} classList={classList} timingBody={timingBody} /> : null}
+              </div>
+              {narrow.current
+                ? <SidePanels source={source.get()} result={sideResult()} counts={sideCounts()} pred={sidePred()} where={sideWhere()} bind:conf={conf} resetButton={resetButton} secondarySliders={secondarySliders} perClassThresholds={() => perClassThresholds(true)} inferenceOptions={() => inferenceOpts(true)} displayToggles={displayToggles} showAllButton={showAllButton} classList={classList} timingBody={timingBody} />
+                : <Rail inspecting={sideResult() && source.get() ? { model: side(() => model.get(), () => cmp.modelB.get())?.name ?? 'Model', side: cmp.compare.get() ? (showingB.get() ? 'B' : 'A') : null, conf: conf.get(), perClass: hasPerClassConf(side(() => perClassConf.get(), () => cmp.perClassConfB.get())) } : null} pickers={() => pickers(true)} inferenceOptions={() => inferenceOpts(false)} thresholds={railThresholds} resetButton={resetButton} toggles={source.get() ? displayToggles : null} compareSummary={cmp.compare.get() ? () => compareSummary(true) : null} detections={() => results(true)} timing={timingBody} where={!cmp.compare.get() && displayA.get() ? where.get() : null} />}
             </div>
-
-            {narrow.current ? (
-              <SidePanels source={source.get()} result={sideResult()} counts={sideCounts()} pred={sidePred()} where={sideWhere()} bind:conf={conf} resetButton={resetButton} secondarySliders={secondarySliders} perClassThresholds={() => perClassThresholds(true)} inferenceOptions={() => inferenceOpts(true)} displayToggles={displayToggles} showAllButton={showAllButton} classList={classList} timingBody={timingBody} />
-            ) : (
-              <Rail
-                inspecting={sideResult() && source.get() ? { model: side(() => model.get(), () => cmp.modelB.get())?.name ?? 'Model', side: cmp.compare.get() ? (showingB.get() ? 'B' : 'A') : null, conf: conf.get(), perClass: hasPerClassConf(side(() => perClassConf.get(), () => cmp.perClassConfB.get())) } : null}
-                pickers={() => pickers(true)} inferenceOptions={() => inferenceOpts(false)} thresholds={railThresholds} resetButton={resetButton} toggles={source.get() ? displayToggles : null} compareSummary={cmp.compare.get() ? () => compareSummary(true) : null} detections={() => results(true)} timing={timingBody} where={!cmp.compare.get() && displayA.get() ? where.get() : null}
-              />
-            )}
-          </div>
-        )}
+          )}
       </Page>
-
       <DatasetPicker bind:open={pickerOpen} prefer={classes.get()} onpick={(ds, img, at) => setSource({ kind: 'dataset', ds, img, at })} onclose={() => { const m = mediaSession.mode.peek(); seg.set(m !== 'none' ? m : (source.peek()?.kind ?? 'file')); }} />
     </>
   );

@@ -1,9 +1,41 @@
 // Shared UI/router/list plumbing for Studio routes: live-region announcer, Escape guard, timed flags, ?new=1, clocks, hub-reset, and URL list sync.
-import { computed, effect, onCleanup, signal, untrack, type ReadSignal, type Signal } from 'fw';
+import { computed, effect, MediaQuery, onCleanup, signal, untrack, type ReadSignal, type Signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
+import { Resource } from '$lib/api/resource';
+import { media } from '$lib/design/tokens';
 import { router } from '$lib/router';
 import { gChord } from '$lib/shell/shortcuts';
+import type { MenuItem } from '$lib/ui/Menu';
 import { toast } from '$lib/ui/toast';
+
+/** Reactive phone-breakpoint media query (`media.phone`, defaulting false). */
+export const usePhone = () => new MediaQuery(media.phone, false);
+/** Reactive system-info resource from the active hub API. */
+export const useSystem = () => new Resource((s) => hub.api.system(s));
+/** Computed string route parameter (default `id`). */
+export const useRouteParam = (key = 'id') => computed(() => router.route.params[key] ?? '');
+
+/** Shallow equality check for flat records (e.g. filter count maps). */
+export function shallowEqual<T extends Record<string, unknown>>(a: T, b: T): boolean {
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return ka.length === kb.length && ka.every((k) => Object.is(a[k], b[k]));
+}
+
+/** Standard Export CSV / Export JSON menu item pair. */
+export const exportMenuItems = (icon: MenuItem['icon'], onExport: (format: 'csv' | 'json') => void): MenuItem[] => [
+  { label: 'Export CSV', icon, onclick: () => onExport('csv') },
+  { label: 'Export JSON', icon, onclick: () => onExport('json') },
+];
+
+/** Runs `onVisible` whenever the document returns to visible while connected (and optionally on window focus). */
+export function useVisibilityRefresh(onVisible: () => void, opts?: { focus?: boolean }): void {
+  effect(() => {
+    const run = () => { if (document.visibilityState === 'visible' && hub.mode !== 'connecting') onVisible(); };
+    document.addEventListener('visibilitychange', run);
+    if (opts?.focus) window.addEventListener('focus', run);
+    return () => { document.removeEventListener('visibilitychange', run); if (opts?.focus) window.removeEventListener('focus', run); };
+  });
+}
 
 /** Copies `text` to the clipboard and shows a success or error toast. */
 export async function copyWithToast(text: string, okTitle: string, failTitle = 'Could not copy', detail?: string): Promise<boolean> {

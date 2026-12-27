@@ -5,17 +5,17 @@ import ChevronDown from '$icons/chevron-down';
 import Plus from '$icons/plus';
 import Search from '$icons/search';
 import X from '$icons/x';
-import { bindable, computed, createUniqueId, css, defaults, effect, For, MediaQuery, signal, untrack } from 'fw';
+import { bindable, computed, createUniqueId, css, defaults, effect, For, signal, untrack } from 'fw';
 import type { Evaluation } from '$lib/api/evaluation';
 import { prDomain, PR_ZOOM, UNIT_ZOOM_NOTE } from '$lib/charts/domain';
 import LineChart, { type Series } from '$lib/charts/LineChart';
 import { classInk, classStroke } from '$lib/design/classInk';
-import { media } from '$lib/design/tokens';
 import { imagesOf } from '$lib/evaluated';
 import { metric, num } from '$lib/format';
 import Input from '$lib/ui/Input';
 import Segmented from '$lib/ui/Segmented';
 import { classMetrics, matchesClass, prContext, prEnvelope, trimPrTail } from './helpers';
+import { usePhone } from '../routeUi';
 
 const [PLOT_H, PHONE_PLOT_H, AXES_H, COLS_NARROW, ROWS_MAX, SIDE_MIN] = [300, 190, 60, 4, 16, 1100];
 const classOf = (id: string | null) => (id !== null && id.startsWith('c') ? Number(id.slice(1)) : null);
@@ -32,7 +32,7 @@ export default function PrCurves(props: {
     signal(0), signal(0), signal<number[]>([]), signal<number | null>(null), signal<string | null>(null),
     signal<number | null>(null), signal(false), signal(''), signal(''), signal(false),
   ];
-  const phoneQuery = new MediaQuery(media.phone, false), narrow = () => phoneQuery.current, side = () => p.view === 'all' && width.get() >= SIDE_MIN;
+  const phoneQuery = usePhone(), narrow = () => phoneQuery.current, side = () => p.view === 'all' && width.get() >= SIDE_MIN;
   const context = computed(() => prContext(p.ev, false)), many = computed(() => p.classes.length > 10);
   const order = computed(() => [...p.ev.perClass].sort((a, b) => (many.get() ? b.instances - a.instances : b.ap50 - a.ap50)));
   const toggleIn = (sig: typeof selected, i: number) => sig.set((s) => (s.includes(i) ? s.filter((x) => x !== i) : [...s, i]));
@@ -291,7 +291,6 @@ css`
   .ctx, .detail dt { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .ctx { margin-top: var(--space-1); }
   .detail dd { font-size: var(--type-base-size); line-height: var(--type-base-line); color: var(--text-primary); }
-  .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
   .none { text-align: center; color: var(--text-tertiary); }
   .more { display: block; width: 100%; height: var(--control-lg); border-top: 1px solid var(--line-subtle); font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-secondary); transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
   .more:hover { background: var(--bg-hover); color: var(--text-primary); }

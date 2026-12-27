@@ -251,7 +251,6 @@ css`
   .qual { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .about { border-top: 1px solid var(--line-subtle); }
   .about summary { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; list-style: none; cursor: pointer; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .about summary::-webkit-details-marker { display: none; }
   .about summary :global(svg) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
   .about[open] summary :global(svg) { transform: rotate(90deg); }
   .about summary:focus-visible { outline-offset: -2px; }

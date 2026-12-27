@@ -188,7 +188,6 @@ css`
   .x { font-weight: var(--weight-semibold); }
   .tech { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .tech summary { display: flex; align-items: center; gap: var(--space-1); width: max-content; cursor: pointer; list-style: none; }
-  .tech summary::-webkit-details-marker { display: none; }
   .tech summary::before { content: ''; width: 5px; height: 5px; margin: 0 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease-standard); }
   .tech[open] summary::before { transform: rotate(45deg); }
   .tech summary:hover { color: var(--text-secondary); }

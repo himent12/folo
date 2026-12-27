@@ -6,14 +6,13 @@ import Repeat from '$icons/repeat';
 import Square from '$icons/square';
 import Trash from '$icons/trash-2';
 import TriangleAlert from '$icons/triangle-alert';
-import { computed, css, deep, effect, For, MediaQuery, signal, untrack } from 'fw';
+import { computed, css, deep, effect, For, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import type { Resource } from '$lib/api/resource';
 import type { BenchLoop as BenchLoopT } from '$lib/api/types';
 import { isLoopActive } from '$lib/bench/rules';
 import { fitFloorNote } from '$lib/charts/domain';
 import XYChart from '$lib/charts/XYChart';
-import { media } from '$lib/design/tokens';
 import { ago, date, metric, num, sentence } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
@@ -36,7 +35,7 @@ import { generationDomain, generationPoints } from './bench/charts';
 import { BenchPageShell, ConfirmDialog, useBenchLive, useConfirmAction } from './bench/dialogForm';
 import { hintText, intervalText, labelsLine, LOOP_CAVEAT, loopQuestion, loopStatus, loopSteps, loopVerdictText, progressFacts, scoreText, VERDICT } from './bench/words';
 import Callout from './run/Callout';
-import { tickingNow } from './routeUi';
+import { tickingNow, usePhone, useRouteParam } from './routeUi';
 
 const PLOT = 220;
 const SPLIT_NAME = { train: 'training', val: 'validation', test: 'test' } as const;
@@ -44,8 +43,8 @@ const genWord = (g: number) => (g === 0 ? 'Teacher' : `Gen ${g}`);
 const known = <T extends { id: string }>(list: readonly T[] | undefined, x: string | null) => !!x && !!list?.some((y) => y.id === x);
 
 export default function BenchLoop() {
-  const clock = tickingNow(), phone = new MediaQuery(media.phone, false);
-  const id = computed(() => router.route.params.id ?? ''), loopId = computed(() => router.route.params.loopId ?? '');
+  const clock = tickingNow(), phone = usePhone();
+  const id = useRouteParam(), loopId = computed(() => router.route.params.loopId ?? '');
   const { live, unsupported, whenBench } = useBenchLive(() => id.get());
   const models = whenBench((s) => hub.api.models(s));
   const datasets = whenBench((s) => hub.api.datasets(s), { empty: [] });
@@ -326,7 +325,6 @@ css`
   .bandk { width: 14px; height: 10px; border-radius: 2px; background: var(--bg-active); box-shadow: inset 0 0 0 1px var(--line-default); }
   .sep { margin: 0 var(--space-2); color: var(--text-tertiary); }
   .v, .ln.thin { color: var(--text-primary); }
-  .scroll { overflow-x: auto; }
   .gens .lbl { white-space: normal; font-size: var(--type-sm-size); color: var(--text-secondary); }
   .ln { display: inline-flex; gap: 6px; align-items: baseline; }
   .ln :global(svg) { flex-shrink: 0; align-self: center; color: var(--warning-solid); }

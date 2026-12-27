@@ -13,19 +13,18 @@ import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
 import type { Dataset, LabelDatasetRequest, LabelImage, LabelJob, LabelSplitStrategy, LabelSplitSummary, SystemInfo, UpdateLabelJob } from '$lib/api/types';
-import { classColor, media } from '$lib/design/tokens';
+import { classColor } from '$lib/design/tokens';
 import { count, num } from '$lib/format';
 import { CLASSES_MAX, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX, LABEL_FEATURE } from '$lib/label';
 import { href, router } from '$lib/router';
 import { TOUCH_ONLY } from '$lib/shell/shortcuts';
 import Button from '$lib/ui/Button';
 import ClassChips, { addClasses } from '$lib/ui/ClassChips';
-import Dialog from '$lib/ui/Dialog';
+import Dialog, { DialogFooter } from '$lib/ui/Dialog';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field.tsx';
 import { DialogStatus } from '$lib/ui/feedback';
-import Gate from '$lib/ui/Gate';
 import Input from '$lib/ui/Input';
 import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
@@ -37,7 +36,7 @@ import TextArea from '$lib/ui/TextArea';
 import { toast } from '$lib/ui/toast';
 import Viewfinder from '$lib/ui/Viewfinder';
 import { NAME_RE, suggestName, uniqueName } from '../datasets/AddDatasetDialog';
-import { isNotImplemented } from '../routeUi';
+import { isNotImplemented, usePhone } from '../routeUi';
 import { distinctClips, hasModelProposals, hasVideoProvenance } from './Provenance';
 import { whyNothingAdded, type Uploads } from './UploadStatus';
 import { images, leftOutText } from './words';
@@ -45,36 +44,14 @@ import { images, leftOutText } from './words';
 export const labelUnavailable = (system: SystemInfo | undefined, error?: unknown): boolean =>
   hub.lacks(LABEL_FEATURE) || isNotImplemented(error) || (!!system && !hasFeature(system, LABEL_FEATURE));
 
-export function Unsupported() {
-  return (
-    <Panel pad="none">
-      <EmptyState icon={Tags} title="This server cannot label images"
-        description="Labeling asks Claude Code, Codex or Antigravity on the server's machine, so it needs a current `folo serve` started without `--mock`."
-        actions={() => <Button icon={ArrowLeft} href={href('/datasets')}>All datasets</Button>} />
-    </Panel>
-  );
-}
-
-function GatedFooter(p: {
-  whyHint?: string | null; oncancel: () => void; submit?: { form: string; reason: string | null; loading: boolean; icon?: Parameters<typeof Button>[0]['icon']; label: string } | null;
-}) {
-  return (
-    <>
-      {p.whyHint ? <p class="why" data-gate-why>{p.whyHint}</p> : null}
-      <Button variant="ghost" onclick={p.oncancel}>Cancel</Button>
-      {p.submit ? (
-        <Gate reason={p.submit.reason}>
-          {(why) => <Button variant="primary" type="submit" form={p.submit!.form} icon={p.submit!.icon} loading={p.submit!.loading} disabled={!!why()} aria-describedby={why()}>{p.submit!.label}</Button>}
-        </Gate>
-      ) : null}
-    </>
-  );
-}
+export const Unsupported = () => (
+  <Panel pad="none"><EmptyState icon={Tags} title="This server cannot label images" description="Labeling asks Claude Code, Codex or Antigravity on the server's machine, so it needs a current `folo serve` started without `--mock`." actions={() => <Button icon={ArrowLeft} href={href('/datasets')}>All datasets</Button>} /></Panel>
+);
 
 // ---------- AddImagesDialog ----------
 export function AddImagesDialog(props: { open?: boolean; tab?: 'upload' | 'folder'; uploads: Uploads; onbrowse: () => void }) {
   const open = bindable(props, 'open', false), tab = bindable(props, 'tab', 'upload' as 'upload' | 'folder'), uid = createUniqueId();
-  const touch = new MediaQuery(TOUCH_ONLY, false), phone = new MediaQuery(media.phone, false);
+  const touch = new MediaQuery(TOUCH_ONLY, false), phone = usePhone();
   const path = signal(''), folder = computed(() => folderPath(path.get()));
   const tried = signal(false), pathError = computed(() => (tried.get() ? folderPathError(folder.get()) : null));
   const busy = signal(false), error = signal<unknown>(undefined), nothing = signal<string | null>(null), dragging = signal(false);
@@ -99,24 +76,12 @@ export function AddImagesDialog(props: { open?: boolean; tab?: 'upload' | 'folde
   }
 
   return (
-    <Dialog
-      bind:open={open} title="Add images" description="They join the job as images to label. Duplicates and files that are not images are skipped."
-      footer={() => (
-        <GatedFooter
-          whyHint={tab.get() === 'folder' && !folder.get() ? 'Enter a folder path' : null} oncancel={() => open.set(false)}
-          submit={tab.get() === 'folder' ? { form: `${uid}-form`, reason: folder.get() ? null : 'Enter a folder path', loading: busy.get(), icon: FolderOpen, label: 'Add folder' } : null}
-        />
-      )}
-    >
+    <Dialog bind:open={open} title="Add images" description="They join the job as images to label. Duplicates and files that are not images are skipped." footer={() => <DialogFooter why={tab.get() === 'folder' && !folder.get() ? 'Enter a folder path' : null} onCancel={() => open.set(false)} form={`${uid}-form`} reason={folder.get() ? null : 'Enter a folder path'} busy={busy.get()} icon={FolderOpen} submitLabel={tab.get() === 'folder' ? 'Add folder' : null} />}>
       <div class="tabs"><Tabs label="Where the images are" idPrefix={`${uid}-src`} tabs={[{ value: 'upload', label: 'Upload' }, { value: 'folder', label: 'Server folder' }]} bind:value={tab} /></div>
       <div id={`${uid}-src-panel`} class="panel" role="tabpanel" aria-labelledby={`${uid}-src-${tab.get()}`}>
         {tab.get() === 'upload' ? (
           <div class="drop" class:dragging={dragging.get()} ondragover={(e) => (e.preventDefault(), dragging.set(true))} ondragleave={() => dragging.set(false)} ondrop={drop}>
-            <Viewfinder
-              dragging={dragging.get()} title={touch.current || phone.current ? 'Choose images from this device' : 'Drop images here'}
-              description={() => <>JPEG, PNG, BMP or WebP; large sets go up in parts.</>}
-              actions={() => <Button variant="primary" icon={Upload} onclick={() => (open.set(false), props.onbrowse())}>{touch.current || phone.current ? 'Choose images' : 'Browse files'}</Button>}
-            />
+            <Viewfinder dragging={dragging.get()} title={touch.current || phone.current ? 'Choose images from this device' : 'Drop images here'} description={() => <>JPEG, PNG, BMP or WebP; large sets go up in parts.</>} actions={() => <Button variant="primary" icon={Upload} onclick={() => (open.set(false), props.onbrowse())}>{touch.current || phone.current ? 'Choose images' : 'Browse files'}</Button>} />
           </div>
         ) : (
           <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
@@ -166,10 +131,7 @@ function SplitPreview(props: { summary: LabelSplitSummary | null; busy: boolean;
 
   return (
     <section class="preview" aria-label="Split preview" data-split-preview>
-      <div class="preview-head">
-        <span class="group-label">Split preview</span>
-        {props.busy ? <span class="preview-sync"><Spinner size={12} /> Updating…</span> : null}
-      </div>
+      <div class="preview-head"><span class="group-label">Split preview</span>{props.busy ? <span class="preview-sync"><Spinner size={12} /> Updating…</span> : null}</div>
       {props.unsupported ? (
         <div class="preview-legacy" data-preview-legacy>
           <p class="preview-quiet">This server exports classic random train/val splits only (split preview and video split safeguards are unsupported).</p>
@@ -183,58 +145,33 @@ function SplitPreview(props: { summary: LabelSplitSummary | null; busy: boolean;
       ) : props.summary ? (
         <div class="preview-body" class:stale={props.busy}>
           <div class="split-counts">
-            <div class="split-stat" class:zero={props.summary.train_images === 0} data-preview-train>
-              <span class="split-k">Train</span>
-              <span class="split-v num">{props.summary.train_images === 0 ? <TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /> : null}{num(props.summary.train_images)}</span>
-            </div>
+            <div class="split-stat" class:zero={props.summary.train_images === 0} data-preview-train><span class="split-k">Train</span><span class="split-v num">{props.summary.train_images === 0 ? <TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /> : null}{num(props.summary.train_images)}</span></div>
             <div class="split-stat" data-preview-val><span class="split-k">Val</span><span class="split-v num">{num(props.summary.val_images)}</span></div>
             <div class="split-stat" data-preview-test><span class="split-k">Untouched test</span><span class="split-v num">{num(props.summary.test_images)}</span></div>
           </div>
-          <div class="preview-line" data-preview-exclusions>
-            {exclusions.get().length ? <><span class="preview-k">Excluded</span><Meta><For each={exclusions.get()}>{(item) => <span class="num">{item()}</span>}</For></Meta></> : <span class="preview-quiet">No images excluded</span>}
-          </div>
+          <div class="preview-line" data-preview-exclusions>{exclusions.get().length ? <><span class="preview-k">Excluded</span><Meta><For each={exclusions.get()}>{(item) => <span class="num">{item()}</span>}</For></Meta></> : <span class="preview-quiet">No images excluded</span>}</div>
           {hasAudit.get() ? (
             <div class="preview-line" data-preview-audit>
               <span class="preview-k">Min cross-split</span>
-              <Meta>
-                {props.summary.min_cross_split_gap_s != null ? <span class="num" data-min-gap>{formatGapSec(props.summary.min_cross_split_gap_s)} gap</span> : null}
-                {props.summary.min_cross_split_dhash_distance != null ? <span class="num" data-min-dhash>dHash {num(props.summary.min_cross_split_dhash_distance)} bits</span> : null}
-              </Meta>
+              <Meta>{props.summary.min_cross_split_gap_s != null ? <span class="num" data-min-gap>{formatGapSec(props.summary.min_cross_split_gap_s)} gap</span> : null}{props.summary.min_cross_split_dhash_distance != null ? <span class="num" data-min-dhash>dHash {num(props.summary.min_cross_split_dhash_distance)} bits</span> : null}</Meta>
             </div>
           ) : null}
-          {warnings.get().length ? (
-            <ul class="preview-warnings" role="status" data-preview-warnings>
-              <For each={warnings.get()}>{(w) => <li><TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /><span>{w()}</span></li>}</For>
-            </ul>
-          ) : null}
+          {warnings.get().length ? <ul class="preview-warnings" role="status" data-preview-warnings><For each={warnings.get()}>{(w) => <li><TriangleAlert size={14} strokeWidth={1.75} class="warn-ico" aria-hidden="true" /><span>{w()}</span></li>}</For></ul> : null}
         </div>
       ) : <p class="preview-quiet">Checking split…</p>}
     </section>
   );
 }
 
-function ClipOverrideGroup(props: {
-  id: string; label: string; clips: readonly string[]; selected: readonly string[]; blocked: readonly string[];
-  blockedTitle: string; attr: 'val' | 'test'; onToggle: (clip: string) => void;
-}) {
+function ClipOverrideGroup(props: { id: string; label: string; clips: readonly string[]; selected: readonly string[]; blocked: readonly string[]; blockedTitle: string; attr: 'val' | 'test'; onToggle: (clip: string) => void }) {
   return (
     <div class="clip-group">
       <span class="group-label" id={props.id}>{props.label}</span>
       <div class="clip-list" role="group" aria-labelledby={props.id}>
-        <For each={props.clips}>
-          {(clip) => {
-            const on = () => props.selected.includes(clip()), off = () => props.blocked.includes(clip());
-            return (
-              <button
-                type="button" class="clip-chip mono" class:on={on()} aria-pressed={on()} disabled={off()}
-                title={off() ? props.blockedTitle : clip()}
-                data-val-clip={props.attr === 'val' ? clip() : undefined}
-                data-test-clip={props.attr === 'test' ? clip() : undefined}
-                onclick={() => props.onToggle(clip())}
-              >{clip()}</button>
-            );
-          }}
-        </For>
+        <For each={props.clips}>{(clip) => {
+          const on = () => props.selected.includes(clip()), off = () => props.blocked.includes(clip());
+          return <button type="button" class="clip-chip mono" class:on={on()} aria-pressed={on()} disabled={off()} title={off() ? props.blockedTitle : clip()} data-val-clip={props.attr === 'val' ? clip() : undefined} data-test-clip={props.attr === 'test' ? clip() : undefined} onclick={() => props.onToggle(clip())}>{clip()}</button>;
+        }}</For>
       </div>
     </div>
   );
@@ -443,33 +380,21 @@ export function DatasetDialog(props: DatasetDialogProps) {
   }
 
   return (
-    <Dialog
-      bind:open={open} title="Create dataset" status={status}
-      description="The labeled images become a YOLO dataset you can train on. The job stays, so you can keep labeling."
-      footer={() => (
-        <GatedFooter whyHint={footerWhy.get()} oncancel={() => open.set(false)}
-          submit={{ form: `${uid}-form`, reason: reason.get(), loading: busy.get(), icon: Database, label: 'Create dataset' }} />
-      )}
-    >
+    <Dialog bind:open={open} title="Create dataset" status={status} description="The labeled images become a YOLO dataset you can train on. The job stays, so you can keep labeling." footer={() => <DialogFooter why={footerWhy.get()} reason={reason.get()} busy={busy.get()} onCancel={() => open.set(false)} form={`${uid}-form`} icon={Database} submitLabel="Create dataset" />}>
       <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
         <Field label="Name" for={`${uid}-name`} error={touched.get() ? nameError.get() : null} fix={touched.get() && fixed.get() ? { label: `Try ${fixed.get()}`, apply: () => ((edited = true), name.set(fixed.peek()!)) } : null}>
           <Input id={`${uid}-name`} bind:value={name} oninput={() => (edited = true)} autocomplete="off" spellcheck={false} invalid={touched.get() && !!nameError.get()} />
         </Field>
         {exists.get() ? <p class="facts" role="status">A dataset named {exists.get()} exists. This makes another one beside it; that one, and the runs trained on it, stay as they are.</p> : null}
-
         <Field label="Validation share" hint={classicMode.get() ? `About ${images(labeled.get() - valImages.get())} to train on and ${images(valImages.get())} to check the model with.` : 'Target share for validation when clips are not pinned below.'}>
           <Segmented label="Validation share" bind:value={val} options={[...VAL_SHARES]} />
         </Field>
-
         {!legacyServer.get() ? (
           <>
             <Switch id={`${uid}-reviewed`} label="Reviewed truth only" hint="Export only human-reviewed frames and leave unreviewed proposals out." bind:checked={reviewedBinding} />
-            <Field label="Split strategy" hint={temporal.get() ? 'Separates clips and temporal blocks across train, val, and untouched test.' : 'Splits eligible images randomly into train and val.'}>
-              <Segmented label="Split strategy" bind:value={strategyBinding} options={SPLIT_STRATEGIES} />
-            </Field>
+            <Field label="Split strategy" hint={temporal.get() ? 'Separates clips and temporal blocks across train, val, and untouched test.' : 'Splits eligible images randomly into train and val.'}><Segmented label="Split strategy" bind:value={strategyBinding} options={SPLIT_STRATEGIES} /></Field>
           </>
         ) : null}
-
         {temporal.get() ? (
           <div class="temporal-opts" data-temporal-options>
             <div class="two-col">
@@ -489,30 +414,20 @@ export function DatasetDialog(props: DatasetDialogProps) {
             ) : null}
           </div>
         ) : null}
-
         {randomDiscardsHoldout.get() ? (
           <div class="random-holdout" role="alert" data-random-holdout-warning>
             <div class="random-holdout-head">
               <TriangleAlert size={15} class="warn-ico" aria-hidden="true" />
               <div>
                 <p class="random-holdout-title">Random split discards the untouched test holdout</p>
-                <p class="random-holdout-text">
-                  {reservedTestCount.get() > 0
-                    ? `This job has ${count(reservedTestCount.get(), 'reserved untouched test frame')}. Random export ignores clip boundaries and test reservations, allowing reserved test frames to enter training with 0 test frames held out.`
-                    : 'Random export ignores clip boundaries and any concurrently uploaded test reservations, allowing frames from the same clip into both train and val. Confirm to proceed with Random split.'}
-                </p>
+                <p class="random-holdout-text">{reservedTestCount.get() > 0 ? `This job has ${count(reservedTestCount.get(), 'reserved untouched test frame')}. Random export ignores clip boundaries and test reservations, allowing reserved test frames to enter training with 0 test frames held out.` : 'Random export ignores clip boundaries and any concurrently uploaded test reservations, allowing frames from the same clip into both train and val. Confirm to proceed with Random split.'}</p>
               </div>
             </div>
             <Switch id={`${uid}-retire-holdout`} label="Retire untouched test holdout and export with Random split" bind:checked={allowRandomDiscardHoldout} />
           </div>
         ) : null}
-
         <SplitPreview summary={preview.get()} busy={previewBusy.get()} error={previewError.get()} unsupported={legacyServer.get()} legacyWarning={legacySafeguardReason.get()} onretry={() => previewRetry.set(previewRetry.peek() + 1)} />
-
-        <p class="facts">
-          {images(labeled.get())} with labels, {num(props.job.counts.boxes)} {props.job.counts.boxes === 1 ? 'box' : 'boxes'}.
-          {left.get() ? <> {images(left.get())} without labels {left.get() === 1 ? 'is' : 'are'} left out.</> : null}
-        </p>
+        <p class="facts">{images(labeled.get())} with labels, {num(props.job.counts.boxes)} {props.job.counts.boxes === 1 ? 'box' : 'boxes'}.{left.get() ? <> {images(left.get())} without labels {left.get() === 1 ? 'is' : 'are'} left out.</> : null}</p>
       </form>
     </Dialog>
   );
@@ -597,43 +512,26 @@ export function JobDialog(props: JobDialogProps) {
   const classAt = (i: number) => ({ get: () => classes.get()[i] ?? '', set: (v: string) => classes.set(classes.peek().map((c, k) => (k === i ? v : c))) });
 
   return (
-    <Dialog
-      bind:open={open} title={editing.get() ? 'Edit job' : 'New labeling job'}
-      description={editing.get() ? undefined : 'Name the job and list the classes to find. You’ll add images and choose an agent next.'}
-      footer={() => (
-        <GatedFooter whyHint={missing.get()} oncancel={() => open.set(false)}
-          submit={{ form: `${uid}-form`, reason: elsewhere.get() ? 'Reopen to see the latest values' : reason.get() ?? null, loading: busy.get(), icon: editing.get() ? undefined : Plus, label: editing.get() ? 'Save' : 'Create job' }} />
-      )}
-    >
+    <Dialog bind:open={open} title={editing.get() ? 'Edit job' : 'New labeling job'} description={editing.get() ? undefined : 'Name the job and list the classes to find. You’ll add images and choose an agent next.'} footer={() => <DialogFooter why={missing.get()} reason={elsewhere.get() ? 'Reopen to see the latest values' : reason.get() ?? null} busy={busy.get()} onCancel={() => open.set(false)} form={`${uid}-form`} icon={editing.get() ? undefined : Plus} submitLabel={editing.get() ? 'Save' : 'Create job'} />}>
       <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
-        <Field label="Name" for={`${uid}-name`} error={show(errs.get().name)}>
-          <Input id={`${uid}-name`} bind:value={name} placeholder="e.g. street-scenes" autocomplete="off" spellcheck={false} invalid={!!show(errs.get().name)} />
-        </Field>
+        <Field label="Name" for={`${uid}-name`} error={show(errs.get().name)}><Input id={`${uid}-name`} bind:value={name} placeholder="e.g. street-scenes" autocomplete="off" spellcheck={false} invalid={!!show(errs.get().name)} /></Field>
         {editing.get() ? (
           <Field label="Classes" error={show(errs.get().classes)} hint={hasBoxes() ? 'Images have boxes of these classes, so you can rename a class or add one, not remove one.' : 'Rename, add or remove classes.'}>
             <ul class="rows">
-              <Index each={classes.get()}>
-                {(c, i) => (
-                  <li>
-                    <span class="sw" style:background={classColor(i)}></span>
-                    <Input bind:value={classAt(i)} aria-label={`Class ${i + 1}`} autocomplete="off" spellcheck={false} invalid={!!show(errs.get().classes)} />
-                    {!hasBoxes() || i >= (props.job?.classes.length ?? 0) ? (
-                      <Button variant="ghost" size="sm" icon={X} aria-label={`Remove ${c() || `class ${i + 1}`}`} onclick={() => classes.set(classes.peek().filter((__, k) => k !== i))} />
-                    ) : null}
-                  </li>
-                )}
-              </Index>
+              <Index each={classes.get()}>{(c, i) => (
+                <li>
+                  <span class="sw" style:background={classColor(i)}></span>
+                  <Input bind:value={classAt(i)} aria-label={`Class ${i + 1}`} autocomplete="off" spellcheck={false} invalid={!!show(errs.get().classes)} />
+                  {!hasBoxes() || i >= (props.job?.classes.length ?? 0) ? <Button variant="ghost" size="sm" icon={X} aria-label={`Remove ${c() || `class ${i + 1}`}`} onclick={() => classes.set(classes.peek().filter((__, k) => k !== i))} /> : null}
+                </li>
+              )}</Index>
             </ul>
             <span class="add"><Button size="sm" icon={Plus} disabled={classes.get().length >= CLASSES_MAX} onclick={() => classes.set([...classes.peek(), ''])}>Add class</Button></span>
           </Field>
         ) : (
           <>
-            <Field label="Classes" for={`${uid}-classes`} error={show(errs.get().classes)} hint={leftOut.get().length ? leftOutText(leftOut.get()) : `Press Enter or comma to add. Up to ${CLASSES_MAX}.`}>
-              <ClassChips id={`${uid}-classes`} bind:classes={classes} bind:draft={draft} max={CLASSES_MAX} onleftout={(names) => leftOut.set(names)} placeholder="car, person, …" invalid={!!show(errs.get().classes)} />
-            </Field>
-            <Field label="Instructions for the agent" for={`${uid}-instructions`} error={show(errs.get().instructions)} hint="Optional. Specify what to include or ignore.">
-              <TextArea id={`${uid}-instructions`} bind:value={instructions} rows={4} placeholder="e.g. Label every car and pedestrian, also partly hidden ones. Ignore reflections and posters." invalid={!!show(errs.get().instructions)} />
-            </Field>
+            <Field label="Classes" for={`${uid}-classes`} error={show(errs.get().classes)} hint={leftOut.get().length ? leftOutText(leftOut.get()) : `Press Enter or comma to add. Up to ${CLASSES_MAX}.`}><ClassChips id={`${uid}-classes`} bind:classes={classes} bind:draft={draft} max={CLASSES_MAX} onleftout={(names) => leftOut.set(names)} placeholder="car, person, …" invalid={!!show(errs.get().classes)} /></Field>
+            <Field label="Instructions for the agent" for={`${uid}-instructions`} error={show(errs.get().instructions)} hint="Optional. Specify what to include or ignore."><TextArea id={`${uid}-instructions`} bind:value={instructions} rows={4} placeholder="e.g. Label every car and pedestrian, also partly hidden ones. Ignore reflections and posters." invalid={!!show(errs.get().instructions)} /></Field>
           </>
         )}
         {editing.get() && elsewhere.get() ? <p class="elsewhere" role="status">Changed elsewhere while you edited. Copy your edits, then reopen this dialog to review the latest values.</p> : null}
@@ -656,12 +554,10 @@ css`
   .nothing { padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--bg-inset); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); overflow-wrap: anywhere; }
   .nothing .title { font-weight: var(--weight-medium); color: var(--text-primary); }
   .facts { color: var(--text-secondary); }
-  .elsewhere, .why { font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .elsewhere { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .rows { display: grid; gap: var(--space-2); }
   .rows li { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); }
-  .sw { width: 8px; height: 8px; border-radius: 2px; }
   .add { justify-self: start; margin-top: var(--space-1); }
-  .why { margin-right: auto; align-self: center; }
   .temporal-opts { display: grid; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--line-panel); border-radius: var(--radius-md); background: var(--bg-inset); }
   .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); align-items: start; }
   .clip-overrides { display: grid; gap: var(--space-3); }
@@ -696,5 +592,5 @@ css`
   .random-holdout-head { display: flex; align-items: flex-start; gap: var(--space-2); }
   .random-holdout-title { font-size: var(--type-sm-size); font-weight: var(--weight-semibold); color: var(--text-primary); }
   .random-holdout-text { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); margin-top: 2px; }
-  @media (max-width: 767px) { .why { flex-basis: 100%; } .two-col { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 767px) { .two-col { grid-template-columns: minmax(0, 1fr); } }
 `;

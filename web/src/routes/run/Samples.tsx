@@ -18,6 +18,7 @@ import Select from '$lib/ui/Select.tsx';
 import Skeleton from '$lib/ui/Skeleton';
 import Slider from '$lib/ui/Slider';
 import { reviewSample, sampleOrders, selectSamples, type ReviewedSample, type SampleFilter, type SampleSort } from './sampleErrors';
+import { usePhone } from '../routeUi';
 
 interface SamplesProps {
   runId: string; classes: string[]; epochsDone: number; title?: string;
@@ -93,24 +94,9 @@ export function SampleInspector<T extends Sample>(props: SampleInspectorProps<T>
   });
 
   return (
-    <Dialog
-      open={props.index !== null} onclose={() => props.onindex(null)} title={title.get()}
-      description={sample.get() ? props.describe(sample.get()!) : undefined} size="lg"
-      footer={() => (
-        <>
-          <span class="pos num" aria-live="polite">{(props.index ?? 0) + 1} of {count()}</span>
-          <Button icon={ChevronLeft} disabled={!props.index} onclick={() => step(-1)} title="Previous sample (←)">Previous</Button>
-          <Button iconRight={ChevronRight} disabled={props.index === null || props.index >= count() - 1} onclick={() => step(1)} title="Next sample (→)">Next</Button>
-        </>
-      )}
-    >
-      {sample.get() && props.datasetGone ? (
-        <p class="none">The dataset was removed, so this image is gone; the counts above are from the run.</p>
-      ) : sample.get() ? (
-        <div class="big" style:aspect-ratio={`${sample.get()!.width} / ${sample.get()!.height}`} style:width={`min(100%, calc((min(720px, 100dvh - 48px) - 200px) * ${sample.get()!.width / sample.get()!.height}))`}>
-          <DatasetImage datasetId={sample.get()!.dataset_id} imageId={sample.get()!.image_id} width={sample.get()!.width} height={sample.get()!.height} boxes={props.preds(sample.get()!)} truth={props.truth(sample.get()!)} classes={props.classes} />
-        </div>
-      ) : null}
+    <Dialog open={props.index !== null} onclose={() => props.onindex(null)} title={title.get()} description={sample.get() ? props.describe(sample.get()!) : undefined} size="lg" footer={() => <><span class="pos num" aria-live="polite">{(props.index ?? 0) + 1} of {count()}</span><Button icon={ChevronLeft} disabled={!props.index} onclick={() => step(-1)} title="Previous sample (←)">Previous</Button><Button iconRight={ChevronRight} disabled={props.index === null || props.index >= count() - 1} onclick={() => step(1)} title="Next sample (→)">Next</Button></>}>
+      {sample.get() && props.datasetGone ? <p class="none">The dataset was removed, so this image is gone; the counts above are from the run.</p>
+        : sample.get() ? <div class="big" style:aspect-ratio={`${sample.get()!.width} / ${sample.get()!.height}`} style:width={`min(100%, calc((min(720px, 100dvh - 48px) - 200px) * ${sample.get()!.width / sample.get()!.height}))`}><DatasetImage datasetId={sample.get()!.dataset_id} imageId={sample.get()!.image_id} width={sample.get()!.width} height={sample.get()!.height} boxes={props.preds(sample.get()!)} truth={props.truth(sample.get()!)} classes={props.classes} /></div> : null}
     </Dialog>
   );
 }
@@ -132,7 +118,7 @@ export default function Samples(props: SamplesProps) {
     return () => ro.disconnect();
   });
 
-  const phone = new MediaQuery(media.phone, false), wide = new MediaQuery(media.desktop, false);
+  const phone = usePhone(), wide = new MediaQuery(media.desktop, false);
   const rid = computed(() => props.runId), done = computed(() => props.epochsDone);
   const epoch = computed(() => { const n = done.get(), p = pick.get(); return p === 'latest' || Number(p) > n ? n : Number(p); });
   let samplesRef: Resource<{ runId: string; page: RunSamples } | null> | null = null;
@@ -188,93 +174,45 @@ export default function Samples(props: SamplesProps) {
 
   return (
     <>
-      <Panel
-        title={props.title ?? `${scoresTitle(null)} samples`}
-        meta={current.get() && !phone.current && !wide.current ? `epoch ${current.get()!.epoch}` : undefined} id="samples"
-        actions={() => (
-          <>
-            {props.epochsDone > 0 ? (
-              <div class="ctl">
-                {!phone.current ? <Segmented size="sm" label="Show boxes" bind:value={show} options={SHOW_OPTIONS} /> : null}
-                <Select size="sm" label="Epoch" bind:value={pick} options={options.get()} />
-                {wide.current ? confSlider() : null}
-              </div>
-            ) : null}
-          </>
-        )}
-      >
+      <Panel title={props.title ?? `${scoresTitle(null)} samples`} meta={current.get() && !phone.current && !wide.current ? `epoch ${current.get()!.epoch}` : undefined} id="samples" actions={() => <>{props.epochsDone > 0 ? <div class="ctl">{!phone.current ? <Segmented size="sm" label="Show boxes" bind:value={show} options={SHOW_OPTIONS} /> : null}<Select size="sm" label="Epoch" bind:value={pick} options={options.get()} />{wide.current ? confSlider() : null}</div> : null}</>}>
         {props.epochsDone > 0 ? (
           <div class="bar-c">
             <div class="bar">
-              <div class="legend" aria-hidden="true">
-                <span><i class="solid" />prediction</span>
-                <span><i class="dashed" /><span class="long">ground truth</span><span class="short">truth</span></span>
-                <span>IoU ≥ 0.50</span>
-              </div>
+              <div class="legend" aria-hidden="true"><span><i class="solid" />prediction</span><span><i class="dashed" /><span class="long">ground truth</span><span class="short">truth</span></span><span>IoU ≥ 0.50</span></div>
               {!wide.current ? confSlider() : null}
             </div>
           </div>
         ) : null}
-        {props.unavailable ? (
-          <p class="none">Samples show once the run's metrics load.</p>
-        ) : props.epochsDone === 0 && !props.pending ? (
-          <p class="none">{props.ended ? 'No samples: it ended before its first validation.' : 'Samples appear after the first validation pass.'}</p>
-        ) : samples.error && !current.get() && props.datasetGone ? (
-          <p class="none">The dataset was removed, so its sample images are gone.</p>
-        ) : samples.error && !current.get() ? (
-          <ErrorState error={samples.error} retry={() => samples.refresh()} compact />
-        ) : !current.get() || props.pending ? (
-          <div class="grid" ref={gridEl}><Index each={Array.from({ length: FIRST.get() })}>{() => <Skeleton h="auto" class="cell-sk" r="var(--radius-md)" />}</Index></div>
-        ) : (
-          <>
-            {reviewed.get().length ? (
-              <div class="triage">
-                <div class="filters">
-                  <Segmented<SampleFilter> size="sm" label="Filter samples" bind:value={filter} options={filters.get()} describedby="sample-matches" wrap />
-                  <Select<SampleSort> size="sm" label="Sort samples" bind:value={order} options={phone.current ? compactOrders : sampleOrders} />
-                  {phone.current ? <Select size="sm" label="Show boxes" bind:value={show} options={SHOW_OPTIONS} /> : null}
-                </div>
-                <p class="hint" id="sample-matches">FP = false positives · FN = missed objects · TP = matches</p>
-              </div>
-            ) : null}
-            {!filtered.get().length ? (
-              <div class="empty-samples" role="status">
-                {reviewed.get().length ? <>
-                  <span>No samples match at this confidence.</span>
-                  <Button size="sm" onclick={() => filter.set('all')}>Show all</Button>
-                </> : <span>No sample images were saved for this epoch.</span>}
-              </div>
-            ) : null}
-            <div class="grid" ref={gridEl}>
-              <For each={shown.get()} key={(s) => s.image_id}>
-                {(s) => (
-                  <button class="cell" onclick={() => selected.set(s().image_id)} aria-label={`${props.datasetGone ? 'The dataset was removed ' : ''}Open sample ${s().image_id}. ${describe(s())}`}>
-                    <span class="sample-image" style:aspect-ratio={`${s().width} / ${s().height}`}>
-                      {props.datasetGone ? <span class="gone"><ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />The dataset was removed</span>
-                        : <DatasetImage datasetId={s().dataset_id} imageId={s().image_id} width={s().width} height={s().height} thumb={384} boxes={preds(s())} truth={truth(s())} classes={props.classes} compact />}
-                    </span>
-                    <span class="count num" aria-hidden="true">
-                      <span class:matched={s().tp > 0}>{s().tp} TP</span>
-                      {s().fp ? <span class="false">{s().fp} FP</span> : null}
-                      {s().fn ? <span class="missed">{s().fn} FN</span> : null}
-                    </span>
-                  </button>
+        {props.unavailable ? <p class="none">Samples show once the run's metrics load.</p>
+          : props.epochsDone === 0 && !props.pending ? <p class="none">{props.ended ? 'No samples: it ended before its first validation.' : 'Samples appear after the first validation pass.'}</p>
+            : samples.error && !current.get() && props.datasetGone ? <p class="none">The dataset was removed, so its sample images are gone.</p>
+              : samples.error && !current.get() ? <ErrorState error={samples.error} retry={() => samples.refresh()} compact />
+                : !current.get() || props.pending ? <div class="grid" ref={gridEl}><Index each={Array.from({ length: FIRST.get() })}>{() => <Skeleton h="auto" class="cell-sk" r="var(--radius-md)" />}</Index></div> : (
+                  <>
+                    {reviewed.get().length ? (
+                      <div class="triage">
+                        <div class="filters">
+                          <Segmented<SampleFilter> size="sm" label="Filter samples" bind:value={filter} options={filters.get()} describedby="sample-matches" wrap />
+                          <Select<SampleSort> size="sm" label="Sort samples" bind:value={order} options={phone.current ? compactOrders : sampleOrders} />
+                          {phone.current ? <Select size="sm" label="Show boxes" bind:value={show} options={SHOW_OPTIONS} /> : null}
+                        </div>
+                        <p class="hint" id="sample-matches">FP = false positives · FN = missed objects · TP = matches</p>
+                      </div>
+                    ) : null}
+                    {!filtered.get().length ? <div class="empty-samples" role="status">{reviewed.get().length ? <><span>No samples match at this confidence.</span><Button size="sm" onclick={() => filter.set('all')}>Show all</Button></> : <span>No sample images were saved for this epoch.</span>}</div> : null}
+                    <div class="grid" ref={gridEl}>
+                      <For each={shown.get()} key={(s) => s.image_id}>{(s) => (
+                        <button class="cell" onclick={() => selected.set(s().image_id)} aria-label={`${props.datasetGone ? 'The dataset was removed ' : ''}Open sample ${s().image_id}. ${describe(s())}`}>
+                          <span class="sample-image" style:aspect-ratio={`${s().width} / ${s().height}`}>{props.datasetGone ? <span class="gone"><ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />The dataset was removed</span> : <DatasetImage datasetId={s().dataset_id} imageId={s().image_id} width={s().width} height={s().height} thumb={384} boxes={preds(s())} truth={truth(s())} classes={props.classes} compact />}</span>
+                          <span class="count num" aria-hidden="true"><span class:matched={s().tp > 0}>{s().tp} TP</span>{s().fp ? <span class="false">{s().fp} FP</span> : null}{s().fn ? <span class="missed">{s().fn} FN</span> : null}</span>
+                        </button>
+                      )}</For>
+                    </div>
+                    {filtered.get().length > FIRST.get() ? <button type="button" class="more" aria-expanded={showAll.get()} onclick={() => showAll.set(!showAll.peek())}>{showAll.get() ? 'Show fewer' : `Show all ${filtered.get().length} samples`}</button> : null}
+                  </>
                 )}
-              </For>
-            </div>
-            {filtered.get().length > FIRST.get() ? (
-              <button type="button" class="more" aria-expanded={showAll.get()} onclick={() => showAll.set(!showAll.peek())}>
-                {showAll.get() ? 'Show fewer' : `Show all ${filtered.get().length} samples`}
-              </button>
-            ) : null}
-          </>
-        )}
       </Panel>
-      <SampleInspector
-        samples={filtered.get()} index={open.get()} onindex={(i) => selected.set(i === null ? null : filtered.get()[i]?.image_id ?? null)} epoch={current.get()?.epoch}
-        classes={props.classes} preds={preds} truth={truth}
-        describe={describe} datasetGone={props.datasetGone}
-      />
+      <SampleInspector samples={filtered.get()} index={open.get()} onindex={(i) => selected.set(i === null ? null : filtered.get()[i]?.image_id ?? null)} epoch={current.get()?.epoch} classes={props.classes} preds={preds} truth={truth} describe={describe} datasetGone={props.datasetGone} />
     </>
   );
 }

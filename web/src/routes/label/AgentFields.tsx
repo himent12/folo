@@ -188,7 +188,6 @@ css`
   .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
   .saved-copy { max-height: 144px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: var(--space-2); background: var(--bg-active); border-radius: var(--radius-sm); font-size: var(--type-sm-size); }
   .chip { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); overflow-wrap: anywhere; }
-  .sw { flex: none; width: 8px; height: 8px; border-radius: 2px; }
   .progress { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
   .p-head { display: flex; justify-content: space-between; gap: var(--space-3); }
   .p-head b { font-weight: var(--weight-medium); }

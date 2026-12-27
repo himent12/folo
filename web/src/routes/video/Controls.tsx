@@ -2,8 +2,7 @@
 import CircleCheck from '$icons/circle-check';
 import Info from '$icons/info';
 import TriangleAlert from '$icons/triangle-alert';
-import { computed, css, Dynamic, MediaQuery, splitProps, type Signal } from 'fw';
-import { media } from '$lib/design/tokens';
+import { computed, css, Dynamic, splitProps, type Signal } from 'fw';
 import Button, { type ButtonProps } from '$lib/ui/Button';
 import Field from '$lib/ui/Field';
 import Gate from '$lib/ui/Gate';
@@ -11,6 +10,7 @@ import Input from '$lib/ui/Input';
 import Select, { type SelectOption } from '$lib/ui/Select';
 import type { IconType } from '$lib/ui/types';
 import type { VideoWorkflowState } from './state';
+import { usePhone } from '../routeUi';
 
 /** Keep the visible reason, hover tooltip and accessible description in sync. */
 export function StepAction(props: Omit<ButtonProps, 'disabled' | 'aria-describedby'> & {
@@ -55,7 +55,7 @@ export function ChoiceField<T extends string>(props: {
   id: string; label: string; hint?: string; optional?: boolean; value: Signal<T>;
   options: SelectOption<T>[]; disabled: boolean; onchange?: (next: T) => void;
 }) {
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
   const options = computed(() => (phone.current ? props.options : props.options.map(({ short: _short, ...rest }) => rest)));
   return (
     <Field label={props.label} for={props.id} hint={props.hint} optional={props.optional}>

@@ -252,53 +252,35 @@ describe('World Models route (#/world)', () => {
     await until(() => textOf(target).includes('qa-breakout'), 'created dataset');
   });
 
-  it('breaks a long rollout curve at null PSNR but keeps SSIM and skipped evaluations connected', async () => {
-    const api = new MockApi('normal', 0);
-    const [epoch] = (await api.worldRunMetrics('wrun_arena_done')).epochs;
-    const metric = epoch!.rollout[0]!;
+  it('handles null PSNR rollout gaps on Runs and Models curves without NaN/Infinity', async () => {
+    const api = new MockApi('normal', 0), [epoch] = (await api.worldRunMetrics('wrun_arena_done')).epochs, metric = epoch!.rollout[0]!;
     api.worldRunEvents = () => () => {};
     api.worldRunMetrics = async () => ({
       steps: [],
-      epochs: Array.from({ length: 10_000 }, (_, i) => ({
-        ...epoch!, epoch: i + 1,
-        rollout: i === 500 ? [] : [{ ...metric, horizon: 1, psnr: i >= 3500 && i < 5900 ? null : 20 + i / 1000 }],
-      })),
+      epochs: Array.from({ length: 10_000 }, (_, i) => ({ ...epoch!, epoch: i + 1, rollout: i === 500 ? [] : [{ ...metric, horizon: 1, psnr: i >= 3500 && i < 5900 ? null : 20 + i / 1000 }] })),
     });
     await withClientWidth(600, async () => {
-      const target = openWorld(api, '/world?tab=runs');
-      const path = () => q('svg[aria-label^="Per-horizon"] .line', target)?.getAttribute('d');
+      const target = openWorld(api, '/world?tab=runs'), path = () => q('svg[aria-label^="Per-horizon"] .line', target)?.getAttribute('d');
       const psnr = await until(path, 'rollout curve');
-      expect(psnr.match(/M/g)).toHaveLength(2);
-      expect(psnr.match(/[ML]/g)!.length).toBeLessThan(800);
+      expect([psnr.match(/M/g)?.length, psnr.match(/[ML]/g)!.length < 800]).toEqual([2, true]);
       click(btn(q('[aria-label="Rollout decay metric"]', target)!, 'SSIM'));
       expect(path()!.match(/M/g)).toHaveLength(1);
     });
-  });
+    teardownRoute();
 
-  it('shows a gap for a missing model evaluation, pins the gap as a dash, and skips it with the keyboard', async () => {
-    const api = new MockApi('normal', 0), models = await api.worldModels();
-    const rollout = models[0]!.eval!.rollout;
-    rollout[1]!.psnr = null;
-    api.worldModels = async () => models;
+    const api2 = new MockApi('normal', 0), models = await api2.worldModels(), rollout = models[0]!.eval!.rollout;
+    rollout[1]!.psnr = null; api2.worldModels = async () => models;
     await withClientWidth(600, async () => {
-      const target = openWorld(api, '/world?tab=models');
+      const target = openWorld(api2, '/world?tab=models');
       const svg = await until(() => q<SVGSVGElement>('svg[aria-label="PSNR by rollout horizon"]', target), 'evaluation curve');
       expect(q('.line', svg)!.getAttribute('d')!.match(/M/g)).toHaveLength(2);
       svg.getBoundingClientRect = () => makeRect(0, 0, 600, 160);
-      const axis = q('.axis', svg)!;
-      const [x1, x2] = [Number(axis.getAttribute('x1')), Number(axis.getAttribute('x2'))];
+      const axis = q('.axis', svg)!, [x1, x2] = [Number(axis.getAttribute('x1')), Number(axis.getAttribute('x2'))];
       const [h0, hGap, hLast] = [rollout[0]!.horizon, rollout[1]!.horizon, rollout.at(-1)!.horizon];
-      const gapPx = x1 + ((hGap - h0) / (hLast - h0)) * (x2 - x1);
-      tapAt(svg, gapPx);
-      expect([
-        Boolean(q('.cursor.pinned', svg)),
-        textOf(q('.curve .legend .at', target)),
-        textOf(q('.curve .legend .val', target)),
-        qa('.dot', svg).length,
-        svg.innerHTML.includes('NaN') || svg.innerHTML.includes('Infinity'),
-      ]).toEqual([true, `${hGap}-step`, '—', 0, false]);
-      pressKey(svg, 'Home');
-      pressKey(svg, 'ArrowRight');
+      tapAt(svg, x1 + ((hGap - h0) / (hLast - h0)) * (x2 - x1));
+      expect([Boolean(q('.cursor.pinned', svg)), textOf(q('.curve .legend .at', target)), textOf(q('.curve .legend .val', target)), qa('.dot', svg).length, svg.innerHTML.includes('NaN') || svg.innerHTML.includes('Infinity')])
+        .toEqual([true, `${hGap}-step`, '—', 0, false]);
+      pressKey(svg, 'Home'); pressKey(svg, 'ArrowRight');
       expect(textOf(q('.curve .legend .at', target))).toBe(`${rollout[2]!.horizon}-step`);
     });
   });
@@ -500,117 +482,69 @@ describe('World Models route (#/world)', () => {
     } finally { intSpy.mockRestore(); }
   });
 
-  it('retries failed World run metrics in place and formats solver and step labels cleanly', async () => {
-    const api = new MockApi('normal', 0);
-    const [oRuns, oMetrics] = [api.worldRuns.bind(api), api.worldRunMetrics.bind(api)];
+  it('retries failed World run metrics in place, isolates stale retries, formats solver labels, and re-enters split-canvas browser mode cleanly', async () => {
+    const api = new MockApi('normal', 0), [oRuns, oMetrics] = [api.worldRuns.bind(api), api.worldRunMetrics.bind(api)];
     let failOnce = true;
     api.worldRuns = async () => (await oRuns()).map((r) => (r.id === 'wrun_drive_done' ? { ...r, config: { ...r.config, solver: 'unipc2', denoise_steps: 1 } } : r));
     api.worldRunMetrics = async (id) => {
       if (id === 'wrun_drive_done' && failOnce) { failOnce = false; throw new ApiError(500, 'metrics_err', 'Temporary failure'); }
       return oMetrics(id);
     };
-
     const target = openWorld(api, '/world?tab=runs');
     await until(() => q('[data-world-run-detail]', target), 'initial run detail');
     click(worldRow(target, 'drive-world-n'));
     await until(() => textOf(target).includes('Could not load run metrics'), 'metrics error shown');
     expect(textOf(q('[data-world-run-detail] .sampler', target))).toBe('UniPC-2 · 1 step');
-
     click(btn(q('[data-world-run-detail]', target)!, 'Retry'));
     await until(() => !textOf(target).includes('Could not load run metrics') && textOf(q('[data-world-run-detail]', target)).includes('Per-horizon rollout PSNR'), 'metrics recovered via Retry');
-
     click(btn(q('[data-world-run-playground]', target)!, 'Test in Playground'));
     await until(() => q('[data-world-tab="playground"] .model-facts', target), 'playground facts');
     click(btn(q('[aria-label="ODE integrator"]', target)!, 'UniPC-2'));
     click(btn(q('[aria-label="Denoising steps per frame"]', target)!, '1'));
     expect(textOf(q('[data-world-tab="playground"] .model-facts', target))).toContain('UniPC-2 · 1 step');
-  });
+    teardownRoute();
 
-  it('isolates pending Retry errors across run switches and cleanly re-enters split-canvas browser mode without flashing failed', async () => {
-    const api = new MockApi('normal', 0);
-    const [oRuns, oMetrics] = [api.worldRuns.bind(api), api.worldRunMetrics.bind(api)];
-    const retryGate = deferred<Awaited<ReturnType<typeof api.worldRunMetrics>>>();
+    const api2 = new MockApi('normal', 0), oMetrics2 = api2.worldRunMetrics.bind(api2);
+    const retryGate = deferred<Awaited<ReturnType<typeof api2.worldRunMetrics>>>();
     let driveCalls = 0;
-    api.worldRuns = async () => oRuns();
-    api.worldRunMetrics = async (id) => {
-      if (id === 'wrun_drive_done') {
-        driveCalls++;
-        if (driveCalls === 1) throw new ApiError(500, 'metrics_err', 'Initial failure');
-        return retryGate.promise;
-      }
-      return oMetrics(id);
-    };
-
-    const target = openWorld(api, '/world?tab=runs');
-    await until(() => q('[data-world-run-detail]', target), 'initial run detail');
-    click(worldRow(target, 'drive-world-n'));
-    await until(() => textOf(target).includes('Could not load run metrics'), 'drive error shown');
-    // Start Retry on drive-world-n, switch to arena-world-n-live before it settles, then fail the stale retry.
-    click(btn(q('[data-world-run-detail]', target)!, 'Retry'));
-    await until(() => driveCalls === 2, 'retry in flight');
-    click(worldRow(target, 'arena-world-n-live'));
-    await waitDetail(target, 'arena-world-n-live', 'switched to arena run');
+    api2.worldRunMetrics = async (id) => id === 'wrun_drive_done' ? (++driveCalls === 1 ? Promise.reject(new ApiError(500, 'metrics_err', 'Initial failure')) : retryGate.promise) : oMetrics2(id);
+    const t2 = openWorld(api2, '/world?tab=runs');
+    await until(() => q('[data-world-run-detail]', t2), 'initial run detail');
+    click(worldRow(t2, 'drive-world-n')); await until(() => textOf(t2).includes('Could not load run metrics'), 'drive error shown');
+    click(btn(q('[data-world-run-detail]', t2)!, 'Retry')); await until(() => driveCalls === 2, 'retry in flight');
+    click(worldRow(t2, 'arena-world-n-live')); await waitDetail(t2, 'arena-world-n-live', 'switched to arena run');
     retryGate.reject(new ApiError(500, 'stale_retry', 'Stale drive retry error'));
     await new Promise((r) => setTimeout(r, 20));
-    expect(textOf(target)).not.toContain('Could not load run metrics');
-    expect(textOf(target)).not.toContain('Stale drive retry error');
+    expect([textOf(t2).includes('Could not load run metrics'), textOf(t2).includes('Stale drive retry error')]).toEqual([false, false]);
 
     // Mounted PlaygroundTab split-canvas test: Server -> CPU (split) -> Server (single) -> CPU (split again).
-    // Keep WASM HEAD probe pending so CPU mode stays enabled without loading real WASM binaries.
-    const neverFetch = new Promise<Response>(() => {});
-    const origFetch = globalThis.fetch;
-    vi.stubGlobal('fetch', ((input: RequestInfo | URL, init?: RequestInit) =>
-      init?.method === 'HEAD' && String(input).includes('folo-wasm') ? neverFetch : origFetch(input, init)) as typeof fetch);
-
-    const paintedCanvases: HTMLCanvasElement[] = [];
-    const sawFailedWarning: boolean[] = [];
-    const origImageData = globalThis.ImageData;
-    (globalThis as Record<string, unknown>).ImageData = class {
-      data: Uint8ClampedArray; width: number; height: number;
-      constructor(data: Uint8ClampedArray, w: number, h: number) { this.data = data; this.width = w; this.height = h; }
-    };
+    const neverFetch = new Promise<Response>(() => {}), origFetch = globalThis.fetch, origImageData = globalThis.ImageData;
+    vi.stubGlobal('fetch', ((input: RequestInfo | URL, init?: RequestInit) => init?.method === 'HEAD' && String(input).includes('folo-wasm') ? neverFetch : origFetch(input, init)) as typeof fetch);
+    const paintedCanvases: HTMLCanvasElement[] = [], sawFailedWarning: boolean[] = [];
+    (globalThis as Record<string, unknown>).ImageData = class { constructor(public data: Uint8ClampedArray, public width: number, public height: number) {} };
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
-      return {
-        imageSmoothingEnabled: true,
-        clearRect: () => {},
-        drawImage: () => {},
-        putImageData: () => { paintedCanvases.push(this); },
-      } as unknown as CanvasRenderingContext2D;
+      return { imageSmoothingEnabled: true, clearRect: () => {}, drawImage: () => {}, putImageData: () => { paintedCanvases.push(this); } } as unknown as CanvasRenderingContext2D;
     });
-    const fakeRgba = new Uint8Array(64 * 64 * 4).fill(128);
-    vi.spyOn(BrowserWorldEngine.prototype, 'load').mockResolvedValue({
-      arch: 'dit', width: 64, height: 64, memoryChannels: 0, latentSpace: false, actionSpace: { kind: 'discrete', names: ['noop', 'up', 'down', 'left', 'right'] },
-    } as never);
-    vi.spyOn(BrowserWorldEngine.prototype, 'resetEnv').mockReturnValue(fakeRgba);
+    vi.spyOn(BrowserWorldEngine.prototype, 'load').mockResolvedValue({ arch: 'dit', width: 64, height: 64, memoryChannels: 0, latentSpace: false, actionSpace: { kind: 'discrete', names: ['noop', 'up', 'down', 'left', 'right'] } } as never);
+    vi.spyOn(BrowserWorldEngine.prototype, 'resetEnv').mockReturnValue(new Uint8Array(64 * 64 * 4).fill(128));
     vi.spyOn(BrowserWorldEngine.prototype, 'dispose').mockImplementation(() => {});
-
     try {
-      const liveApi = new MockApi('normal', 0);
-      const { target: pgTarget } = openRoute('/world?tab=playground', () => <World />, { api: liveApi, mode: 'live' });
+      const { target: pgTarget } = openRoute('/world?tab=playground', () => <World />, { api: new MockApi('normal', 0), mode: 'live' });
       const runOnGroup = await until(() => q('[aria-label="Where to run world model inference"]', pgTarget), 'run-on picker');
-
-      // Transition 1: Server -> CPU (split mode).
       click(btn(runOnGroup, 'CPU'));
       await until(() => qa('.canvas-well.split canvas.pixel-canvas', pgTarget).length === 2 && paintedCanvases.length >= 2, 'first split draw');
       sawFailedWarning.push(textOf(pgTarget).includes('Could not display step'));
       const firstReal = qa<HTMLCanvasElement>('.canvas-well.split canvas.pixel-canvas', pgTarget)[0]!;
       expect(paintedCanvases.every((c) => c.isConnected)).toBe(true);
 
-      // Transition 2: CPU -> Server (single canvas; realCanvas unmounts and signal ref clears).
       click(btn(runOnGroup, 'Server'));
       await until(() => q('.canvas-well.split', pgTarget) === null, 'back to server single canvas');
       expect(firstReal.isConnected).toBe(false);
 
-      // Transition 3: Server -> CPU again; must draw to newly mounted split canvases, never the detached firstReal.
-      paintedCanvases.length = 0;
-      click(btn(runOnGroup, 'CPU'));
+      paintedCanvases.length = 0; click(btn(runOnGroup, 'CPU'));
       await until(() => qa('.canvas-well.split canvas.pixel-canvas', pgTarget).length === 2 && paintedCanvases.length >= 2, 'second split draw');
       sawFailedWarning.push(textOf(pgTarget).includes('Could not display step'));
-      expect(sawFailedWarning).toEqual([false, false]);
-      expect(paintedCanvases.includes(firstReal)).toBe(false);
-      expect(paintedCanvases.every((c) => c.isConnected)).toBe(true);
-    } finally {
-      (globalThis as Record<string, unknown>).ImageData = origImageData;
-    }
+      expect([sawFailedWarning, paintedCanvases.includes(firstReal), paintedCanvases.every((c) => c.isConnected)]).toEqual([[false, false], false, true]);
+    } finally { (globalThis as Record<string, unknown>).ImageData = origImageData; }
   });
 });

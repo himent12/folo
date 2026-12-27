@@ -69,40 +69,20 @@ export default function PlanTab(props: PlanTabProps) {
   }
 
   const row = (c: () => BenchCondition) => {
-    const pc = computed(() => planCondition(plan.get(), c().id));
-    const on = () => !!pc.get();
+    const pc = computed(() => planCondition(plan.get(), c().id)), on = () => !!pc.get();
     const wErr = () => (!pc.get() || !props.editable ? null : unreadableWeight(typed.get()[c().id]) ? weightError(Number.NaN) : weightError(pc.get()!.weight));
     return (
       <li class="cond" class:off={!on()} class:shown={preview.get() === c().id}>
-        <div class="c-main">
-          {props.editable ? (
-            <Switch label={c().name} hint={c().description} checked={on()} onchange={(v) => draft.set(toggleCondition(draft.peek(), c().id, v, props.catalog, props.bench.plan))} />
-          ) : <><span class="c-name">{c().name}</span><span class="c-desc">{c().description}</span></>}
-        </div>
+        <div class="c-main">{props.editable ? <Switch label={c().name} hint={c().description} checked={on()} onchange={(v) => draft.set(toggleCondition(draft.peek(), c().id, v, props.catalog, props.bench.plan))} /> : <><span class="c-name">{c().name}</span><span class="c-desc">{c().description}</span></>}</div>
         {pc.get() ? (
           <>
             <div class="c-sev" role="group" aria-label={`Severities of ${c().name}`}>
-              <For each={SEVERITIES} key={(s) => s}>
-                {(s) => {
-                  const has = () => pc.get()!.severities.includes(s()), only = () => has() && pc.get()!.severities.length === 1;
-                  return (
-                    <>
-                      {props.editable ? (
-                        <button type="button" class="sev" class:has={has()} aria-pressed={has()} aria-label={`Severity ${s()}`} disabled={only()} use:tooltip={only() ? 'A condition runs at one severity at least: turn it off instead' : null} onclick={() => draft.set(toggleSeverity(draft.peek(), c().id, s()))}>{s()}</button>
-                      ) : <span class="sev static" class:has={has()} aria-label={has() ? `Severity ${s()}: runs` : `Severity ${s()}: not run`}>{s()}</span>}
-                    </>
-                  );
-                }}
-              </For>
+              <For each={SEVERITIES} key={(s) => s}>{(s) => {
+                const has = () => pc.get()!.severities.includes(s()), only = () => has() && pc.get()!.severities.length === 1;
+                return <>{props.editable ? <button type="button" class="sev" class:has={has()} aria-pressed={has()} aria-label={`Severity ${s()}`} disabled={only()} use:tooltip={only() ? 'A condition runs at one severity at least: turn it off instead' : null} onclick={() => draft.set(toggleSeverity(draft.peek(), c().id, s()))}>{s()}</button> : <span class="sev static" class:has={has()} aria-label={has() ? `Severity ${s()}: runs` : `Severity ${s()}: not run`}>{s()}</span>}</>;
+              }}</For>
             </div>
-            <div class="c-weight">
-              {props.editable ? (
-                <label class="w">
-                  <span class="w-x" aria-hidden="true">×</span>
-                  <input type="number" min="0.5" max="10" step="0.5" inputmode="decimal" aria-label={`Weight of ${c().name}`} aria-invalid={wErr() ? 'true' : undefined} value={typed.get()[c().id] ?? String(pc.get()!.weight)} oninput={(e) => setTyped(c().id, e.currentTarget.value)} />
-                </label>
-              ) : <span class="w-static num" aria-label={`Weight ${pc.get()!.weight}`}>× {pc.get()!.weight}</span>}
-            </div>
+            <div class="c-weight">{props.editable ? <label class="w"><span class="w-x" aria-hidden="true">×</span><input type="number" min="0.5" max="10" step="0.5" inputmode="decimal" aria-label={`Weight of ${c().name}`} aria-invalid={wErr() ? 'true' : undefined} value={typed.get()[c().id] ?? String(pc.get()!.weight)} oninput={(e) => setTyped(c().id, e.currentTarget.value)} /></label> : <span class="w-static num" aria-label={`Weight ${pc.get()!.weight}`}>× {pc.get()!.weight}</span>}</div>
           </>
         ) : <div class="c-not">Not in the plan</div>}
         <div class="c-eye"><Button variant="ghost" size="sm" icon={Eye} aria-label={`Preview ${c().name}`} aria-pressed={preview.get() === c().id} onclick={() => show(c().id)} /></div>
@@ -111,71 +91,26 @@ export default function PlanTab(props: PlanTabProps) {
       </li>
     );
   };
-
   return (
     <div class="tab">
-      {!props.editable ? (
-        <div class="frozen">
-          <Callout tone="neutral" icon={Lock} title={FROZEN} role="note">
-            To change it, delete those entries (failed and stopped ones do not count) or make a new benchmark with the plan you want.
-          </Callout>
-        </div>
-      ) : null}
+      {!props.editable ? <div class="frozen"><Callout tone="neutral" icon={Lock} title={FROZEN} role="note">To change it, delete those entries (failed and stopped ones do not count) or make a new benchmark with the plan you want.</Callout></div> : null}
       <div class="grid">
         <div class="plan">
-          <Panel
-            title="Plan" meta={`${plan.get().conditions.length} of ${props.catalog.conditions.length} conditions · ${planPasses(plan.get())} severities`}
-            class={props.editable && (props.dirty || props.saving) ? 'unsaved-plan' : ''} pad="none"
-            actions={() => (
-              <>
-                {props.editable ? (
-                  props.dirty || props.saving ? (
-                    <>
-                      <span class="unsaved" data-gate-why>Unsaved changes</span>
-                      <Button variant="ghost" size="sm" disabled={props.saving} onclick={props.ondiscard}>Discard</Button>
-                      <Gate reason={error() ? 'Fix the plan first' : null}>{(why) => <Button variant="primary" size="sm" loading={props.saving} disabled={!!why()} aria-describedby={why()} onclick={props.onsave}>Save plan</Button>}</Gate>
-                    </>
-                  ) : (
-                    <>
-                      {props.hasUnreadable ? <Button variant="ghost" size="sm" onclick={props.ondiscard}>Discard</Button> : null}
-                      <Gate reason={props.designWhy}>{(why) => <Button size="sm" icon={Sparkles} disabled={!!why()} aria-describedby={why()} onclick={props.ondesign}>Design with an agent</Button>}</Gate>
-                    </>
-                  )
-                ) : null}
-              </>
-            )}
-          >
+          <Panel title="Plan" meta={`${plan.get().conditions.length} of ${props.catalog.conditions.length} conditions · ${planPasses(plan.get())} severities`} class={props.editable && (props.dirty || props.saving) ? 'unsaved-plan' : ''} pad="none" actions={() => (
+            <>{props.editable ? (props.dirty || props.saving
+              ? <><span class="unsaved" data-gate-why>Unsaved changes</span><Button variant="ghost" size="sm" disabled={props.saving} onclick={props.ondiscard}>Discard</Button><Gate reason={error() ? 'Fix the plan first' : null}>{(why) => <Button variant="primary" size="sm" loading={props.saving} disabled={!!why()} aria-describedby={why()} onclick={props.onsave}>Save plan</Button>}</Gate></>
+              : <>{props.hasUnreadable ? <Button variant="ghost" size="sm" onclick={props.ondiscard}>Discard</Button> : null}<Gate reason={props.designWhy}>{(why) => <Button size="sm" icon={Sparkles} disabled={!!why()} aria-describedby={why()} onclick={props.ondesign}>Design with an agent</Button>}</Gate></>) : null}</>
+          )}>
             <div class="about">
-              {designer.get() ? (
-                <>
-                  <p class="by"><Sparkles size={14} strokeWidth={1.75} aria-hidden="true" /><span>Designed by {designer.get()}{props.dirty ? ' · not saved yet' : ''}</span></p>
-                  {plan.get().rationale ? <p class="rationale">{plan.get().rationale}</p> : null}
-                </>
-              ) : (
-                <p class="rationale">
-                  {isDefault.get()
-                    ? 'The default plan: every condition at severities 1, 3 and 5, each counting the same. Weight what your camera meets, or let an agent design it from the description.'
-                    : !plan.get().conditions.length ? 'No conditions: entries run the unchanged images only, and the score has no robustness axis.' : 'Written by hand.'}
-                </p>
-              )}
+              {designer.get() ? <><p class="by"><Sparkles size={14} strokeWidth={1.75} aria-hidden="true" /><span>Designed by {designer.get()}{props.dirty ? ' · not saved yet' : ''}</span></p>{plan.get().rationale ? <p class="rationale">{plan.get().rationale}</p> : null}</>
+                : <p class="rationale">{isDefault.get() ? 'The default plan: every condition at severities 1, 3 and 5, each counting the same. Weight what your camera meets, or let an agent design it from the description.' : !plan.get().conditions.length ? 'No conditions: entries run the unchanged images only, and the score has no robustness axis.' : 'Written by hand.'}</p>}
               {error() ? <p class="plan-err" role="alert">{error()}</p> : null}
-              {props.editable && props.elsewhere ? (
-                <p class="plan-elsewhere" role="status">Changed elsewhere while you edited: the plan was saved from another tab or window. Save plan replaces it with yours; Discard shows it.</p>
-              ) : null}
+              {props.editable && props.elsewhere ? <p class="plan-elsewhere" role="status">Changed elsewhere while you edited: the plan was saved from another tab or window. Save plan replaces it with yours; Discard shows it.</p> : null}
             </div>
-            <For each={groups.get()} key={(x) => x.g}>
-              {(x) => (
-                <section class="group" aria-labelledby={`grp-${x().g}`}>
-                  <h3 class="group-label" id={`grp-${x().g}`}>{GROUP_NAME[x().g]}</h3>
-                  <ul><For each={x().conditions} key={(c) => c.id}>{(c) => row(c)}</For></ul>
-                </section>
-              )}
-            </For>
+            <For each={groups.get()} key={(x) => x.g}>{(x) => <section class="group" aria-labelledby={`grp-${x().g}`}><h3 class="group-label" id={`grp-${x().g}`}>{GROUP_NAME[x().g]}</h3><ul><For each={x().conditions} key={(c) => c.id}>{(c) => row(c)}</For></ul></section>}</For>
           </Panel>
         </div>
-        <aside class="rail" aria-label="Preview">
-          <Preview bench={props.bench} catalog={props.catalog} bind:condition={preview} bind:severity={severity} />
-        </aside>
+        <aside class="rail" aria-label="Preview"><Preview bench={props.bench} catalog={props.catalog} bind:condition={preview} bind:severity={severity} /></aside>
       </div>
     </div>
   );
@@ -216,39 +151,17 @@ export function DesignDialog(props: DesignDialogProps) {
     <li class="ch">
       <span class="ch-head">
         <span class="ch-name">{name(c().condition)}</span>
-        <span class="ch-what num">
-          {kind === 'added' && c().to ? <Meta><span>severities {sev(c().to)}</span><span>weight {c().to!.weight}</span></Meta>
-            : kind === 'removed' ? <span>left out</span>
-              : c().from && c().to ? <Meta>{c().parts.includes('severities') ? <span>severities {sev(c().from)} → {sev(c().to)}</span> : null}{c().parts.includes('weight') ? <span>weight {c().from!.weight} → {c().to!.weight}</span> : null}</Meta> : null}
-        </span>
+        <span class="ch-what num">{kind === 'added' && c().to ? <Meta><span>severities {sev(c().to)}</span><span>weight {c().to!.weight}</span></Meta> : kind === 'removed' ? <span>left out</span> : c().from && c().to ? <Meta>{c().parts.includes('severities') ? <span>severities {sev(c().from)} → {sev(c().to)}</span> : null}{c().parts.includes('weight') ? <span>weight {c().from!.weight} → {c().to!.weight}</span> : null}</Meta> : null}</span>
       </span>
       {c().to?.why ? <span class="ch-why">{c().to!.why}</span> : null}
     </li>
   );
-
   return (
-    <Dialog
-      bind:open={open} size={step.get() === 'proposal' ? 'lg' : 'md'}
-      title={step.get() === 'proposal' ? 'Proposed plan' : 'Design the plan with an agent'}
-      description={step.get() === 'proposal'
-        ? `${proposedBy.get()} proposes ${conditionsText(design.get()?.plan.conditions.length ?? 0)} for ${props.bench.name}, set against the current plan. Use this plan puts it in the editor, unsaved.`
-        : 'One request, no tools: the agent reads the description, the classes and four of the images, and answers with a plan from the catalog. You see it next to the current plan first.'}
-      footer={() => (
-        <>
-          {step.get() === 'proposal' ? (
-            <>
-              <Button variant="ghost" onclick={() => open.set(false)}>Discard</Button>
-              <Button icon={RotateCw} onclick={() => step.set('ask')}>Ask again</Button>
-              <Button variant="primary" onclick={() => { const d = design.peek(); if (d) (props.onuse(d.plan), open.set(false)); }}>Use this plan</Button>
-            </>
-          ) : step.get() === 'asking' ? (
-            <Button onclick={() => open.set(false)}>Cancel</Button>
-          ) : (
-            <DialogFooter why={why.get()} reason={why.get()} onCancel={() => open.set(false)} onSubmit={ask} icon={error.get() ? RotateCw : Sparkles} submitLabel={error.get() ? 'Try again' : `Ask ${agent.get()?.name ?? 'the agent'}`} />
-          )}
-        </>
-      )}
-    >
+    <Dialog bind:open={open} size={step.get() === 'proposal' ? 'lg' : 'md'} title={step.get() === 'proposal' ? 'Proposed plan' : 'Design the plan with an agent'} description={step.get() === 'proposal' ? `${proposedBy.get()} proposes ${conditionsText(design.get()?.plan.conditions.length ?? 0)} for ${props.bench.name}, set against the current plan. Use this plan puts it in the editor, unsaved.` : 'One request, no tools: the agent reads the description, the classes and four of the images, and answers with a plan from the catalog. You see it next to the current plan first.'} footer={() => (
+      <>{step.get() === 'proposal' ? <><Button variant="ghost" onclick={() => open.set(false)}>Discard</Button><Button icon={RotateCw} onclick={() => step.set('ask')}>Ask again</Button><Button variant="primary" onclick={() => { const d = design.peek(); if (d) (props.onuse(d.plan), open.set(false)); }}>Use this plan</Button></>
+        : step.get() === 'asking' ? <Button onclick={() => open.set(false)}>Cancel</Button>
+          : <DialogFooter why={why.get()} reason={why.get()} onCancel={() => open.set(false)} onSubmit={ask} icon={error.get() ? RotateCw : Sparkles} submitLabel={error.get() ? 'Try again' : `Ask ${agent.get()?.name ?? 'the agent'}`} />}</>
+    )}>
       {step.get() === 'ask' ? (
         <div class="d-form">
           {error.get() ? <ErrorState error={error.get()} title="The agent did not give a plan" compact /> : null}
@@ -258,18 +171,10 @@ export function DesignDialog(props: DesignDialogProps) {
             <p class="d-facts num"><Meta><span>{props.bench.classes.length} classes: {props.bench.classes.join(', ')}</span><span>4 of its images</span></Meta></p>
           </div>
           <AgentFields agents={props.agents} agentsError={props.agentsError} retryAgents={props.retryAgents} choice={props.choice} effortHint={(a) => `More effort means more reasoning before it answers. The default, ${a.default_effort}, is enough for one plan.`} />
-          <Field label="Note" for={`${uid}-note`} hint="Optional. Anything to add for this request: what matters most, what to leave out.">
-            <TextArea id={`${uid}-note`} bind:value={note} rows={2} placeholder="Most footage is at dusk. Ignore compression: the camera records to a card." />
-          </Field>
+          <Field label="Note" for={`${uid}-note`} hint="Optional. Anything to add for this request: what matters most, what to leave out."><TextArea id={`${uid}-note`} bind:value={note} rows={2} placeholder="Most footage is at dusk. Ignore compression: the camera records to a card." /></Field>
         </div>
       ) : step.get() === 'asking' ? (
-        <div class="asking" role="status">
-          <Spinner size={16} />
-          <div class="a-text">
-            <p class="a-title">{asked.get()} is designing the plan</p>
-            <p class="a-sub">One request in flight, with the description, {props.bench.classes.length} classes and 4 images. It can take up to two minutes.</p>
-          </div>
-        </div>
+        <div class="asking" role="status"><Spinner size={16} /><div class="a-text"><p class="a-title">{asked.get()} is designing the plan</p><p class="a-sub">One request in flight, with the description, {props.bench.classes.length} classes and 4 images. It can take up to two minutes.</p></div></div>
       ) : design.get() && diff.get() ? (
         <div class="proposal">
           {design.get()!.plan.rationale ? <div class="p-rationale"><span class="group-label">Why</span><p>{design.get()!.plan.rationale}</p></div> : null}

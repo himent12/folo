@@ -40,15 +40,7 @@ function ScoreAxes(props: { axes: readonly BenchAxisScore[] }) {
   const text = computed(() => props.axes.map((a) => `${AXIS_NAME[a.axis]} ${a.value === null ? 'not measured' : a.value.toFixed(2)}`).join(' · '));
   return (
     <span class="axes" role="img" aria-label={`Axes: ${text.get()}`}>
-      <For each={props.axes} key={(a) => a.axis}>
-        {(a) => (
-          <>
-            {a().value === null
-              ? <span class="bar none" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]}: not measured`} />
-              : <span class="bar" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]} ${a().value!.toFixed(2)}`}><span class="fill" style:background={axisColor(a().axis)} style:height={`${Math.max(0, Math.min(1, a().value!)) * 100}%`} /></span>}
-          </>
-        )}
-      </For>
+      <For each={props.axes} key={(a) => a.axis}>{(a) => <>{a().value === null ? <span class="bar none" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]}: not measured`} /> : <span class="bar" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]} ${a().value!.toFixed(2)}`}><span class="fill" style:background={axisColor(a().axis)} style:height={`${Math.max(0, Math.min(1, a().value!)) * 100}%`} /></span>}</>}</For>
     </span>
   );
 }
@@ -80,130 +72,69 @@ export default function Leaderboard(props: LeaderboardProps) {
   ];
   const who = (e: () => BenchEntry) => {
     const c = computed(() => contestantFacts(e(), props.agents));
-    return (
-      <Meta>
-        {props.entryLabel(e()) !== entryName(e()) ? <Ident value={e().id} kind="id" /> : null}
-        {c.get().arch ? <Ident value={c.get().arch!} /> : null}
-        <For each={c.get().facts} key={(f) => f}>{(f) => <span>{f()}</span>}</For>
-      </Meta>
-    );
+    return <Meta>{props.entryLabel(e()) !== entryName(e()) ? <Ident value={e().id} kind="id" /> : null}{c.get().arch ? <Ident value={c.get().arch!} /> : null}<For each={c.get().facts} key={(f) => f}>{(f) => <span>{f()}</span>}</For></Meta>;
   };
   const coverage = (e: () => BenchEntry) => {
     const f = computed(() => coverageFacts(e(), props.bench));
     return <>{!finished(e()) ? <NoValue label={isEntryActive(e()) ? 'not yet' : 'nothing was graded'} /> : f.get().length ? <Meta><For each={f.get()} key={(x) => x}>{(x) => <span>{x()}</span>}</For></Meta> : <span class="faint">Complete</span>}</>;
   };
   const pickCheck = (e: () => BenchEntry, cls: string, on: () => boolean, capped: () => boolean) => (
-    <label class={cls} use:tooltip={capped() ? COMPARE_CAP_TIP : null}>
-      <input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${props.entryLabel(e())} for comparison`} onchange={() => toggle(e().id)} />
-    </label>
+    <label class={cls} use:tooltip={capped() ? COMPARE_CAP_TIP : null}><input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${props.entryLabel(e())} for comparison`} onchange={() => toggle(e().id)} /></label>
   );
   const plotCell = (e: () => BenchEntry) => {
     const off = () => scale.get()?.below.has(e().id) ?? false;
-    return (
-      <>
-        {isStale(e()) ? (
-          <span class="plot stale-note" use:tooltip={STALE_HELP}>not on this scale</span>
-        ) : domain.get() && ci(e()) ? (
-          <span class="plot" use:tooltip={`95% interval ${metric(ci(e())![0])}–${metric(ci(e())![1])}${off() ? `: below this scale, which starts at ${domain.get()![0].toFixed(2)}` : tied(e()) ? `: overlaps ${props.entryLabel(leader.get()!)}’s, so not clearly different from it` : ''}`}>
-            <IntervalPlot value={e().map50_95 ?? 0} ci={ci(e())!} domain={domain.get()!} band={band.get()} below={off()} />
-          </span>
-        ) : <span class="plot" />}
-      </>
-    );
+    return <>{isStale(e()) ? <span class="plot stale-note" use:tooltip={STALE_HELP}>not on this scale</span> : domain.get() && ci(e()) ? <span class="plot" use:tooltip={`95% interval ${metric(ci(e())![0])}–${metric(ci(e())![1])}${off() ? `: below this scale, which starts at ${domain.get()![0].toFixed(2)}` : tied(e()) ? `: overlaps ${props.entryLabel(leader.get()!)}’s, so not clearly different from it` : ''}`}><IntervalPlot value={e().map50_95 ?? 0} ci={ci(e())!} domain={domain.get()!} band={band.get()} below={off()} /></span> : <span class="plot" />}</>;
   };
   const activeProg = (e: () => BenchEntry) => {
     const p = computed(() => progressFacts(e(), props.catalog));
-    return (
-      <span class="prog">
-        {e().status === 'running' ? <Progress value={progressShare(e())} size="xs" tone={props.lost ? 'neutral' : 'accent'} label={`${props.entryLabel(e())} progress`} /> : null}
-        <span class="prog-text"><Meta><span>{p.get().where}</span>{p.get().pct && e().status === 'running' ? <span class="num">{p.get().pct}</span> : null}</Meta></span>
-      </span>
-    );
+    return <span class="prog">{e().status === 'running' ? <Progress value={progressShare(e())} size="xs" tone={props.lost ? 'neutral' : 'accent'} label={`${props.entryLabel(e())} progress`} /> : null}<span class="prog-text"><Meta><span>{p.get().where}</span>{p.get().pct && e().status === 'running' ? <span class="num">{p.get().pct}</span> : null}</Meta></span></span>;
   };
-
   return (
     <>
-      <Panel
-        title="Leaderboard" meta={entries.get().length ? entriesText(entries.get().length) : undefined} pad="none"
-        actions={() => (
-          <InfoButton
-            label="How the score is made" trigger={() => <>How the score is made</>}
-            text="One number, 0 to 100: the weighted mean of five axes, each 0–1, over the ones that were measured."
-            how={`${SCORE_HELP}. An axis that could not be measured is left out and the entry is partial, as is one that ran part of the images.`}
-          />
-        )}
-      >
+      <Panel title="Leaderboard" meta={entries.get().length ? entriesText(entries.get().length) : undefined} pad="none" actions={() => <InfoButton label="How the score is made" trigger={() => <>How the score is made</>} text="One number, 0 to 100: the weighted mean of five axes, each 0–1, over the ones that were measured." how={`${SCORE_HELP}. An axis that could not be measured is left out and the entry is partial, as is one that ran part of the images.`} />}>
         {!entries.get().length ? (
-          <EmptyState
-            icon={Target} title="No entries yet"
-            description="Review the conditions before adding your first entry. Running a model, asking an agent or importing predictions locks the plan."
-            actions={() => <Gate reason={props.addWhy ?? null}>{(why) => <Button icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={props.onadd}>Add entry</Button>}</Gate>}
-          />
+          <EmptyState icon={Target} title="No entries yet" description="Review the conditions before adding your first entry. Running a model, asking an agent or importing predictions locks the plan." actions={() => <Gate reason={props.addWhy ?? null}>{(why) => <Button icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={props.onadd}>Add entry</Button>}</Gate>} />
         ) : (
           <>
-            {doneCount.get() ? (
-              <div class="axis-legend">
-                <span>Score axes (0–1)</span>
-                <For each={AXES} key={(a) => a}>{(a) => <span class="legend-item"><i aria-hidden="true" style:background={axisColor(a())} />{AXIS_NAME[a()]}</span>}</For>
-              </div>
-            ) : null}
+            {doneCount.get() ? <div class="axis-legend"><span>Score axes (0–1)</span><For each={AXES} key={(a) => a}>{(a) => <span class="legend-item"><i aria-hidden="true" style:background={axisColor(a())} />{AXIS_NAME[a()]}</span>}</For></div> : null}
             <div class="scroll">
               <table class="table tall board" class:picking={selected.get().length > 0} class:pickable={doneCount.get() >= 2} aria-label={`Leaderboard of ${props.bench.name}`} use:rowNav={{ toggle: (row: HTMLElement) => toggle(row.dataset.id ?? '') }}>
                 <thead>
                   <tr>
-                    <th class="check"><span class="sr-only">Select for comparison</span></th>
-                    <th class="r rank" aria-label="Rank">#</th>
-                    <th class="lead">Entry</th>
-                    <th class="r score">Score</th>
-                    <th class="axes-col">
-                      <span class="sr-only">{AXES_LABEL}</span>
-                      <span class="axes-key"><For each={AXES} key={(a) => a}>{(a) => <span class="ak" use:tooltip={`${AXIS_NAME[a()]} · ${pct(AXIS_WEIGHT[a()], 0)} of the score`} aria-hidden="true">{AXIS_NAME[a()][0]}</span>}</For></span>
-                    </th>
+                    <th class="check"><span class="sr-only">Select for comparison</span></th><th class="r rank" aria-label="Rank">#</th><th class="lead">Entry</th><th class="r score">Score</th>
+                    <th class="axes-col"><span class="sr-only">{AXES_LABEL}</span><span class="axes-key"><For each={AXES} key={(a) => a}>{(a) => <span class="ak" use:tooltip={`${AXIS_NAME[a()]} · ${pct(AXIS_WEIGHT[a()], 0)} of the score`} aria-hidden="true">{AXIS_NAME[a()][0]}</span>}</For></span></th>
                     <th class="map"><span class="map-head"><span class="mh-label" title="mAP50-95 on the unchanged images">mAP50-95</span><span class="mh-iv">95% interval</span></span></th>
-                    <th class="hide-md ran">Graded on</th>
-                    <th class="r hide-lg cost"><span use:tooltip={`Speed: ms per image for a model. ${SPEED_HELP} Cost: what an agent's calls used.`}>Speed · cost</span></th>
-                    <th class="act"><span class="sr-only">Actions</span></th>
+                    <th class="hide-md ran">Graded on</th><th class="r hide-lg cost"><span use:tooltip={`Speed: ms per image for a model. ${SPEED_HELP} Cost: what an agent's calls used.`}>Speed · cost</span></th><th class="act"><span class="sr-only">Actions</span></th>
                   </tr>
                 </thead>
                 <tbody>
-                  <For each={entries.get()} key={(e) => e.id}>
-                    {(e) => {
-                      const on = () => selected.get().includes(e().id), capped = () => !on() && selected.get().length >= COMPARE_MAX, done = () => finished(e());
-                      const cost = computed(() => costFacts(e()));
-                      return (
-                        <tr class="link" class:on={on()} class:faded={!done() || isStale(e())} data-row data-id={e().id} aria-label={props.entryLabel(e())} onclick={() => router.go(entryPath(e()))}>
-                          <td class="check" onclick={(ev) => ev.stopPropagation()}>{done() ? pickCheck(e, 'hit', on, capped) : null}</td>
-                          <td class="r rank num">{rank.get().has(e().id) ? rank.get().get(e().id) : <NoValue label={isStale(e()) ? 'not ranked: graded on an earlier version of this benchmark' : 'not ranked'} />}</td>
-                          <td class="lead"><a class="name" href={href(entryPath(e()))} onclick={(ev) => ev.stopPropagation()} aria-label={props.entryLabel(e())} title={props.entryLabel(e())}>{entryName(e())}</a>{' '}<span class="sub">{who(e)}</span></td>
-                          {done() && e().score ? (
-                            <>
-                              <td class="r score"><span class="score-v num">{e().score!.partial ? <span class="partial" use:tooltip={partialWhy(e(), props.bench)}>partial{' '}</span> : null}{scoreText(e().score!.total)}</span></td>
-                              <td class="axes-col"><ScoreAxes axes={e().score!.axes} /></td>
-                              <td class="map"><span class="map-cell"><span class="map-v num">{metric(e().map50_95)}</span>{plotCell(e)}</span></td>
-                            </>
-                          ) : (
-                            <>
-                              <td class="r score"><StatusBadge plain state={entryStatus(e())} /></td>
-                              <td class="state-cell" colspan={2}>
-                                {isEntryActive(e()) ? activeProg(e) : e().status === 'failed' ? (
-                                  <span class="fail">
-                                    <span class="fail-why"><CodeText text={sentence(e().error ?? 'The entry failed.')} /></span>
-                                    {hintText(e().hint) ? <span class="fail-hint"><CodeText text={hintText(e().hint)!} /></span> : null}
-                                  </span>
-                                ) : <span class="faint">Stopped before the end: nothing was scored.</span>}
-                              </td>
-                            </>
-                          )}
-                          <td class="hide-md ran">{coverage(e)}</td>
-                          <td class="r hide-lg cost">
-                            {cost.get() && done() ? <><span class="num" use:tooltip={e().speed ? SPEED_HELP : null}>{cost.get()!.value}</span><span class="sub">{cost.get()!.sub}</span></>
-                              : <NoValue label={e().contestant.kind === 'external' && done() ? 'not measured for an external model' : isEntryActive(e()) ? 'not yet' : 'unavailable'} />}
-                          </td>
-                          <td class="act" onclick={(ev) => ev.stopPropagation()}><Menu label={`Actions for ${props.entryLabel(e())}`} items={items(e())} variant="ghost" fixed /></td>
-                        </tr>
-                      );
-                    }}
-                  </For>
+                  <For each={entries.get()} key={(e) => e.id}>{(e) => {
+                    const on = () => selected.get().includes(e().id), capped = () => !on() && selected.get().length >= COMPARE_MAX, done = () => finished(e()), cost = computed(() => costFacts(e()));
+                    return (
+                      <tr class="link" class:on={on()} class:faded={!done() || isStale(e())} data-row data-id={e().id} aria-label={props.entryLabel(e())} onclick={() => router.go(entryPath(e()))}>
+                        <td class="check" onclick={(ev) => ev.stopPropagation()}>{done() ? pickCheck(e, 'hit', on, capped) : null}</td>
+                        <td class="r rank num">{rank.get().has(e().id) ? rank.get().get(e().id) : <NoValue label={isStale(e()) ? 'not ranked: graded on an earlier version of this benchmark' : 'not ranked'} />}</td>
+                        <td class="lead"><a class="name" href={href(entryPath(e()))} onclick={(ev) => ev.stopPropagation()} aria-label={props.entryLabel(e())} title={props.entryLabel(e())}>{entryName(e())}</a>{' '}<span class="sub">{who(e)}</span></td>
+                        {done() && e().score ? (
+                          <>
+                            <td class="r score"><span class="score-v num">{e().score!.partial ? <span class="partial" use:tooltip={partialWhy(e(), props.bench)}>partial{' '}</span> : null}{scoreText(e().score!.total)}</span></td>
+                            <td class="axes-col"><ScoreAxes axes={e().score!.axes} /></td>
+                            <td class="map"><span class="map-cell"><span class="map-v num">{metric(e().map50_95)}</span>{plotCell(e)}</span></td>
+                          </>
+                        ) : (
+                          <>
+                            <td class="r score"><StatusBadge plain state={entryStatus(e())} /></td>
+                            <td class="state-cell" colspan={2}>
+                              {isEntryActive(e()) ? activeProg(e) : e().status === 'failed' ? <span class="fail"><span class="fail-why"><CodeText text={sentence(e().error ?? 'The entry failed.')} /></span>{hintText(e().hint) ? <span class="fail-hint"><CodeText text={hintText(e().hint)!} /></span> : null}</span> : <span class="faint">Stopped before the end: nothing was scored.</span>}
+                            </td>
+                          </>
+                        )}
+                        <td class="hide-md ran">{coverage(e)}</td>
+                        <td class="r hide-lg cost">{cost.get() && done() ? <><span class="num" use:tooltip={e().speed ? SPEED_HELP : null}>{cost.get()!.value}</span><span class="sub">{cost.get()!.sub}</span></> : <NoValue label={e().contestant.kind === 'external' && done() ? 'not measured for an external model' : isEntryActive(e()) ? 'not yet' : 'unavailable'} />}</td>
+                        <td class="act" onclick={(ev) => ev.stopPropagation()}><Menu label={`Actions for ${props.entryLabel(e())}`} items={items(e())} variant="ghost" fixed /></td>
+                      </tr>
+                    );
+                  }}</For>
                 </tbody>
                 {domain.get() ? (
                   <tfoot>
@@ -218,53 +149,31 @@ export default function Leaderboard(props: LeaderboardProps) {
             </div>
             {doneCount.get() >= 2 ? (
               <div class="phone-pick" class:selecting={phonePicking.get()}>
-                {phonePicking.get() ? (
-                  <>
-                    <span class="pick-why" data-gate-why>{compareHint(selected.get().length)}</span>
-                    <Button size="sm" variant="ghost" onclick={() => (phonePicking.set(false), selected.set([]))}>Cancel</Button>
-                    <Button size="sm" variant={selected.get().length >= COMPARE_MIN ? 'primary' : 'secondary'} disabled={selected.get().length < COMPARE_MIN} onclick={() => props.oncompare?.()}>Compare</Button>
-                  </>
-                ) : (
-                  <>
-                    <span class="pick-why">Pick 2–4 finished entries to compare them</span>
-                    <Button size="sm" onclick={() => phonePicking.set(true)}>Select</Button>
-                  </>
-                )}
+                {phonePicking.get() ? <><span class="pick-why" data-gate-why>{compareHint(selected.get().length)}</span><Button size="sm" variant="ghost" onclick={() => (phonePicking.set(false), selected.set([]))}>Cancel</Button><Button size="sm" variant={selected.get().length >= COMPARE_MIN ? 'primary' : 'secondary'} disabled={selected.get().length < COMPARE_MIN} onclick={() => props.oncompare?.()}>Compare</Button></>
+                  : <><span class="pick-why">Pick 2–4 finished entries to compare them</span><Button size="sm" onclick={() => phonePicking.set(true)}>Select</Button></>}
               </div>
             ) : null}
             <ul class="rows" class:picking={phonePicking.get()} aria-label={`Leaderboard of ${props.bench.name}`}>
-              <For each={entries.get()} key={(e) => e.id}>
-                {(e) => {
-                  const done = () => finished(e()), f = computed(() => coverageFacts(e(), props.bench)), on = () => selected.get().includes(e().id), capped = () => !on() && selected.get().length >= COMPARE_MAX;
-                  const prog = computed(() => progressFacts(e(), props.catalog));
-                  return (
-                    <li class:faded={!done() || isStale(e())} class:on={phonePicking.get() && on()}>
-                      {phonePicking.get() && done() ? pickCheck(e, 'm-check', on, capped) : null}
-                      <a href={href(entryPath(e()))}>
-                        <span class="m-rank num">{rank.get().get(e().id) ?? ''}</span>
-                        <span class="m-main">
-                          <span class="name">{entryName(e())}</span>
-                          <span class="m-meta">{who(e)}</span>
-                          {isEntryActive(e()) ? <span class="m-meta"><Meta><span>{prog.get().where}</span>{e().status === 'running' ? <span class="num">{prog.get().pct}</span> : null}</Meta></span> : null}
-                          {e().status === 'failed' ? <span class="m-cause" data-fact><CodeText text={sentence(e().error ?? 'The entry failed.')} /></span> : null}
-                        </span>
-                        <span class="m-side">
-                          {done() && e().score ? (<><span class="num m-score">{e().score!.partial ? <span class="m-partial">partial{' '}</span> : null}{scoreText(e().score!.total)}</span><ScoreAxes axes={e().score!.axes} /></>) : <StatusBadge plain state={entryStatus(e())} />}
-                        </span>
-                        {done() && f.get().length ? <span class="m-meta m-coverage">{f.get().join(' · ')}</span> : null}
-                        {done() && e().map50_95 != null ? (
-                          <span class="m-map num">
-                            <span>mAP50-95 <b>{metric(e().map50_95)}</b></span>
-                            {ci(e()) ? <span>95% interval <b>{metric(ci(e())![0])}–{metric(ci(e())![1])}</b></span> : <span>No interval reported</span>}
-                            {!isStale(e()) && tied(e()) ? <span>Overlaps the leader’s interval</span> : null}
-                          </span>
-                        ) : null}
-                      </a>
-                      {e().status === 'running' ? <span class="m-prog" aria-hidden="true" style:transform={`scaleX(${progressShare(e())})`} /> : null}
-                    </li>
-                  );
-                }}
-              </For>
+              <For each={entries.get()} key={(e) => e.id}>{(e) => {
+                const done = () => finished(e()), f = computed(() => coverageFacts(e(), props.bench)), on = () => selected.get().includes(e().id), capped = () => !on() && selected.get().length >= COMPARE_MAX, prog = computed(() => progressFacts(e(), props.catalog));
+                return (
+                  <li class:faded={!done() || isStale(e())} class:on={phonePicking.get() && on()}>
+                    {phonePicking.get() && done() ? pickCheck(e, 'm-check', on, capped) : null}
+                    <a href={href(entryPath(e()))}>
+                      <span class="m-rank num">{rank.get().get(e().id) ?? ''}</span>
+                      <span class="m-main">
+                        <span class="name">{entryName(e())}</span><span class="m-meta">{who(e)}</span>
+                        {isEntryActive(e()) ? <span class="m-meta"><Meta><span>{prog.get().where}</span>{e().status === 'running' ? <span class="num">{prog.get().pct}</span> : null}</Meta></span> : null}
+                        {e().status === 'failed' ? <span class="m-cause" data-fact><CodeText text={sentence(e().error ?? 'The entry failed.')} /></span> : null}
+                      </span>
+                      <span class="m-side">{done() && e().score ? <><span class="num m-score">{e().score!.partial ? <span class="m-partial">partial{' '}</span> : null}{scoreText(e().score!.total)}</span><ScoreAxes axes={e().score!.axes} /></> : <StatusBadge plain state={entryStatus(e())} />}</span>
+                      {done() && f.get().length ? <span class="m-meta m-coverage">{f.get().join(' · ')}</span> : null}
+                      {done() && e().map50_95 != null ? <span class="m-map num"><span>mAP50-95 <b>{metric(e().map50_95)}</b></span>{ci(e()) ? <span>95% interval <b>{metric(ci(e())![0])}–{metric(ci(e())![1])}</b></span> : <span>No interval reported</span>}{!isStale(e()) && tied(e()) ? <span>Overlaps the leader’s interval</span> : null}</span> : null}
+                    </a>
+                    {e().status === 'running' ? <span class="m-prog" aria-hidden="true" style:transform={`scaleX(${progressShare(e())})`} /> : null}
+                  </li>
+                );
+              }}</For>
             </ul>
           </>
         )}
@@ -272,8 +181,7 @@ export default function Leaderboard(props: LeaderboardProps) {
       {entries.get().length ? (
         <p class="list-foot num">
           <Meta>
-            <span>{entriesText(entries.get().length)}</span>{' '}
-            {active.get() ? <span>{active.get()} running or waiting</span> : null}{' '}
+            <span>{entriesText(entries.get().length)}</span>{' '}{active.get() ? <span>{active.get()} running or waiting</span> : null}{' '}
             {band.get() && leader.get() ? <span class="wide-only">{leader.get()!.score?.partial ? 'the band is the leading entry’s 95% interval (partial: no entry is complete yet)' : 'the band is the leading complete entry’s 95% interval'}: an interval that overlaps it is not clearly different</span> : null}{' '}
             {scale.get()?.below.size ? <span class="wide-only">◂ marks an interval below the scale</span> : null}{' '}
             {doneCount.get() >= 2 ? <span class="tablet-only" data-gate-why>{compareHint(selected.get().length)}</span> : null}
@@ -292,7 +200,6 @@ css`
   .bar { position: relative; width: 10px; height: 20px; border-radius: 2px; background: var(--bg-active); overflow: hidden; }
   .fill { position: absolute; left: 0; right: 0; bottom: 0; }
   .bar.none { background: none; box-shadow: none; border: 1px dashed var(--line-strong); }
-  .scroll { overflow-x: auto; }
   .board .check { position: relative; width: 32px; min-width: 32px; padding: 0; }
   .board :is(th, td).rank { width: 32px; padding-left: 0; padding-right: var(--space-2); color: var(--text-tertiary); }
   .board th.score { width: 96px; }

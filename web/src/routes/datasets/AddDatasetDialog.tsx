@@ -10,11 +10,10 @@ import { href, router } from '$lib/router';
 import { parseSeed, seedArrows, seedError } from '$lib/seed';
 import Button from '$lib/ui/Button';
 import ClassChips, { addClasses } from '$lib/ui/ClassChips';
-import Dialog from '$lib/ui/Dialog';
+import Dialog, { DialogFooter } from '$lib/ui/Dialog';
 import ErrorState from '$lib/ui/ErrorState';
 import { DialogStatus } from '$lib/ui/feedback';
 import Field from '$lib/ui/Field.tsx';
-import Gate from '$lib/ui/Gate';
 import Input from '$lib/ui/Input';
 import Segmented from '$lib/ui/Segmented';
 import Tabs from '$lib/ui/Tabs';
@@ -210,14 +209,13 @@ export default function AddDatasetDialog(props: { open?: boolean; mode?: Mode; k
 
   return (
     <Dialog bind:open={open} onclose={onclose} status={status} title="Add dataset" description="Register a folder the server can read, or generate a sample set of shapes to try FOLO." footer={() => (
-      <>
-        {work.get() ? <p class="why" role="status">{work.get()!.what}… <span class="num" aria-hidden="true">{duration(elapsed.get())}</span><span class="then"> Closing this does not stop it.</span></p>
-          : missing.get() ? <p class="why" data-gate-why>{missing.get()}</p> : null}{' '}
-        <Button variant="ghost" onclick={() => open.set(false)}>{busy.get() ? 'Close' : 'Cancel'}</Button>{' '}
-        <Gate reason={reason.get()}>
-          {(why) => <Button variant="primary" type="submit" form={`${uid}-form`} loading={busy.get()} disabled={!!why()} aria-describedby={why()} icon={mode.get() === 'synthetic' ? Sparkles : FolderOpen}>{mode.get() === 'folder' ? 'Register' : 'Generate'}</Button>}
-        </Gate>
-      </>
+      <DialogFooter
+        why={work.get() ? null : missing.get()} reason={reason.get()} busy={busy.get()}
+        cancelLabel={busy.get() ? 'Close' : 'Cancel'} onCancel={() => open.set(false)}
+        form={`${uid}-form`} icon={mode.get() === 'synthetic' ? Sparkles : FolderOpen}
+        submitLabel={mode.get() === 'folder' ? 'Register' : 'Generate'}
+        left={work.get() ? () => <p class="why" role="status">{work.get()!.what}… <span class="num" aria-hidden="true">{duration(elapsed.get())}</span><span class="then"> Closing this does not stop it.</span></p> : undefined}
+      />
     )}>
       <div class="tabs" inert={busy.get()}>
         <Tabs label="How to add" idPrefix={`${uid}-mode`} tabs={[{ value: 'folder', label: 'Register folder' }, { value: 'synthetic', label: 'Generate sample set' }]} bind:value={mode} onchange={reset} />
@@ -264,8 +262,6 @@ export default function AddDatasetDialog(props: { open?: boolean; mode?: Mode; k
 
 css`
   .then { display: block; color: var(--text-tertiary); }
-  .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  @media (max-width: 767px) { .why { flex-basis: 100%; } }
   .tabs { margin: 0 calc(var(--space-5) * -1); padding: 0 var(--space-5); border-bottom: 1px solid var(--line-subtle); }
   .tabs :global(.tabs) { border-bottom: 0; }
   .form { padding-top: var(--space-4); }

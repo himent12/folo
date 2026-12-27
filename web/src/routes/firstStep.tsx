@@ -1,7 +1,7 @@
 // Shared first-step action (Add dataset vs New run) plus lightweight route helpers (scroll-spy, query patching).
 import Plus from '$icons/plus';
 import { effect, onCleanup, onWindow, signal, untrack } from 'fw';
-import { hub } from '$lib/api/index';
+import { useVisibilityRefresh } from './routeUi';
 import type { Dataset } from '$lib/api/types';
 import { href, router, type RouteName } from '$lib/router';
 import { entryState } from '$lib/shell/entryMemory';
@@ -29,11 +29,7 @@ export const firstStepLabel = (noDatasets: boolean) => (noDatasets ? 'Add datase
 export function refreshOnDatasetChange(datasets: { refresh(): Promise<void> }): void {
   const seen = datasetChanges.peek();
   effect(() => { if (datasetChanges.get() !== seen) untrack(() => void datasets.refresh()); });
-  effect(() => {
-    const back = () => { if (document.visibilityState === 'visible' && hub.mode !== 'connecting') void datasets.refresh(); };
-    document.addEventListener('visibilitychange', back);
-    return () => document.removeEventListener('visibilitychange', back);
-  });
+  useVisibilityRefresh(() => void datasets.refresh());
 }
 
 export default function FirstStepAction(props: { noDatasets: boolean; primary?: boolean }) {

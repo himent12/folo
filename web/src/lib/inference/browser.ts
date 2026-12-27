@@ -155,7 +155,7 @@ export class BrowserEngine {
     this.#detectors.clear(); this.#lastImage = null; this.#inFlightDownload = null; resetDecodeCanvas();
   }
 
-  async predict(req: PredictRequest): Promise<Prediction> {
+  async #withDetector<T>(req: DetectorRequest, run: (det: Detector, reqSeq: number, superseded: () => void) => Promise<T>): Promise<T> {
     const reqSeq = ++this.#requestSeq, entry = this.#detector(req, reqSeq);
     entry.users++;
     const superseded = () => { if (req.signal?.aborted) throw new DOMException('Superseded', 'AbortError'); };
@@ -165,12 +165,17 @@ export class BrowserEngine {
       catch (err) { if (typeof err === 'object' && err !== null) detectorLoadErrors.add(err); throw err; }
       superseded();
       this.#setCapabilities(detCaps(det));
+      return await run(det, reqSeq, superseded);
+    } finally { entry.users--; this.#release(entry); }
+  }
+
+  predict(req: PredictRequest): Promise<Prediction> {
+    return this.#withDetector(req, async (det, reqSeq, superseded) => {
       this.#setPhase('ready', reqSeq, req.signal);
       const pixels = await this.#pixels(req, superseded);
       superseded();
       // Presets and profile shipped together. The first request can precede capability discovery.
-      const options = typeof det.profile !== 'function' && req.options.preset
-        ? { ...req.options, preset: undefined, iou: 1 } : req.options;
+      const options = typeof det.profile !== 'function' && req.options.preset ? { ...req.options, preset: undefined, iou: 1 } : req.options;
       const mode = req.inference?.mode ?? 'standard';
       let p: Prediction;
       if (mode === 'sahi' && req.inference) {
@@ -187,40 +192,25 @@ export class BrowserEngine {
       predMetaMap.set(out, { info: detInfo, precision: normalizeBrowserPrecision(req.precision) });
       predInfoVersion.set((v) => v + 1);
       return out;
-    } finally { entry.users--; this.#release(entry); }
+    });
   }
 
   async profile(req: ProfileRequest): Promise<InferenceProfileReport> {
     if (this.#profiling.peek()) throw new ApiError(409, 'profile_busy', 'A browser profile is still running.');
-    const reqSeq = ++this.#requestSeq, entry = this.#detector(req, reqSeq);
     this.#profiling.set(true);
-    entry.users++;
-    const superseded = () => { if (req.signal?.aborted) throw new DOMException('Superseded', 'AbortError'); };
     try {
-      let det: Detector;
-      try { det = await entry.detector; }
-      catch (err) { if (typeof err === 'object' && err !== null) detectorLoadErrors.add(err); throw err; }
-      superseded();
-      this.#setCapabilities(detCaps(det));
-      if (typeof det.profile !== 'function') throw unsupportedWasm('wasm_profile_unsupported', 'preset profiling', 'profile');
-      this.#setPhase('ready', reqSeq, req.signal);
-      let report: InferenceProfileReport;
-      if (req.image) {
-        const pixels = await this.#pixels({ image: req.image, imageKey: req.imageKey }, superseded);
+      return await this.#withDetector(req, async (det, reqSeq, superseded) => {
+        if (typeof det.profile !== 'function') throw unsupportedWasm('wasm_profile_unsupported', 'preset profiling', 'profile');
+        this.#setPhase('ready', reqSeq, req.signal);
+        const report = req.image
+          ? (await det.profile(await this.#pixels({ image: req.image, imageKey: req.imageKey }, superseded), undefined, undefined, req.options))
+          : await det.profile(req.options);
         superseded();
-        report = await det.profile(pixels, undefined, undefined, req.options);
-      } else {
-        report = await det.profile(req.options);
-      }
-      superseded();
-      const detInfo = det.info();
-      if (reqSeq === this.#requestSeq) this.info = detInfo;
-      return { ...report, backend: detInfo.backend };
-    } finally {
-      this.#profiling.set(false);
-      entry.users--;
-      this.#release(entry);
-    }
+        const detInfo = det.info();
+        if (reqSeq === this.#requestSeq) this.info = detInfo;
+        return { ...report, backend: detInfo.backend };
+      });
+    } finally { this.#profiling.set(false); }
   }
 
   async createTracker(options?: FoloTrackOptions): Promise<Tracker | null> {

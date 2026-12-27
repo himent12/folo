@@ -110,7 +110,6 @@ css`
   .info-text { display: block; max-inline-size: var(--measure); }
   .info-how { margin-top: var(--space-2); }
   .info-how summary { display: inline-flex; align-items: center; min-height: 24px; color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; cursor: pointer; list-style: none; }
-  .info-how summary::-webkit-details-marker { display: none; }
   .info-how summary::after { content: ' ›'; white-space: pre; }
   .info-how[open] summary::after { content: ' ⌄'; }
   .info-how-body { display: block; margin-top: var(--space-1); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }

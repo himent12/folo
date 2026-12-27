@@ -9,7 +9,7 @@ import ScanSearch from '$icons/scan-search';
 import Search from '$icons/search';
 import Trash from '$icons/trash-2';
 import X from '$icons/x';
-import { computed, css, effect, For, MediaQuery, onCleanup, signal, untrack } from 'fw';
+import { computed, css, effect, For, onCleanup, signal, untrack } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { asOf } from '$lib/api/freshness';
 import { hub } from '$lib/api/index';
@@ -17,10 +17,9 @@ import { modelsResource } from '$lib/api/models';
 import { runProgress, trainingSeconds, workerSilent } from '$lib/api/progress';
 import { hasFeature, queuePlace, withQueueMove } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
-import { raceAbort } from '$lib/api/share';
+import { readWithin } from '$lib/api/share';
 import type { Model, QueueRequest, Run } from '$lib/api/types';
 import RunSpark from '$lib/charts/RunSpark';
-import { media } from '$lib/design/tokens';
 import { ago, duration, metric } from '$lib/format';
 import { FROM_SCRATCH, origin, type Origin } from '$lib/lineage';
 import { failureCause } from '$lib/oom';
@@ -51,7 +50,7 @@ import TableState from '$lib/ui/TableState';
 import { tooltip } from '$lib/ui/tooltip';
 import FirstStepAction, { firstStepHref, firstStepLabel, noDatasetsYet, refreshOnDatasetChange } from './firstStep';
 import { followNewDatasets } from './overview/newDatasets';
-import { exactTime, focusInput, tickingNow, useAnnounce, useFilterStatus, useSyncedList } from './routeUi';
+import { exactTime, focusInput, shallowEqual, tickingNow, useAnnounce, useFilterStatus, useSyncedList, usePhone, useSystem } from './routeUi';
 import Callout from './run/Callout';
 import { moveQueued, queueItems, REMOVE_LABEL } from './run/queueState';
 import { ACTIVE } from './run/runModel';
@@ -61,8 +60,7 @@ import {
   leftForRun, readState, returnQuery, sortRuns, writeState, type Filter, type SortKey,
 } from './runs/listState';
 
-const COLS = 11;
-const SKELETON_ROWS = [0, 1, 2, 3, 4];
+const COLS = 11, SKELETON_ROWS = [0, 1, 2, 3, 4];
 const FILTERS: Array<{ value: Filter; label: string }> = [
   { value: 'all', label: 'All' }, { value: 'active', label: 'Active' },
   { value: 'completed', label: 'Finished' }, { value: 'failed', label: 'Failed' },
@@ -75,19 +73,8 @@ const SKELETON_CELLS: Array<{ cls?: string; w?: string; prog?: boolean }> = [
 
 // A pending read blocks subsequent polls. Bound this page's wait even when a shared
 // request outlives our subscription, and report timeout as a failure, not cancellation.
-async function fetchRuns(signal: AbortSignal) {
-  const deadline = new AbortController();
-  const read = AbortSignal.any([signal, deadline.signal]);
-  const timer = setTimeout(() => deadline.abort(), 10_000);
-  try {
-    return await raceAbort(hub.api.runs(read), read);
-  } catch (error) {
-    if (deadline.signal.aborted) throw new ApiError(0, 'timeout', 'The run list took too long to load.', null, 'GET /api/runs');
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
-}
+const fetchRuns = (signal: AbortSignal) =>
+  readWithin(signal, 10_000, (s) => hub.api.runs(s), () => new ApiError(0, 'timeout', 'The run list took too long to load.', null, 'GET /api/runs'));
 
 export default function Runs() {
   setCrumbs({ label: 'Runs' });
@@ -104,7 +91,7 @@ export default function Runs() {
 
   const models = modelsResource();
   const modelById = computed(() => new Map<string, Model>((models.data ?? []).map((m) => [m.id, m])));
-  const system = new Resource((s) => hub.api.system(s));
+  const system = useSystem();
   const queueCtl = computed(() => hasFeature(system.data, 'queue_control'));
   const waiting = computed(() => (runs.data ?? []).filter((r) => r.status === 'queued' && r.queue_position != null).length);
   const training = computed(() => runs.data?.find((r) => r.status === 'running' || r.status === 'stopping') ?? null);
@@ -182,19 +169,16 @@ export default function Runs() {
     if (input && !input.disabled) input.focus();
   }
 
-  const counts = computed(
-    () => {
-      let all = 0, active = 0, completed = 0, failed = 0;
-      for (const r of runs.data ?? []) {
-        all++;
-        if (ACTIVE.includes(r.status)) active++;
-        else if (r.status === 'completed' || r.status === 'stopped') completed++;
-        else if (r.status === 'failed') failed++;
-      }
-      return { all, active, completed, failed };
-    },
-    { equals: (a, b) => a.all === b.all && a.active === b.active && a.completed === b.completed && a.failed === b.failed },
-  );
+  const counts = computed(() => {
+    const c = { all: 0, active: 0, completed: 0, failed: 0 };
+    for (const r of runs.data ?? []) {
+      c.all++;
+      if (ACTIVE.includes(r.status)) c.active++;
+      else if (r.status === 'completed' || r.status === 'stopped') c.completed++;
+      else if (r.status === 'failed') c.failed++;
+    }
+    return c;
+  }, { equals: shallowEqual });
   const count = (f: Filter) => counts.get()[f];
   const liveDurationRuns = computed(() => (runs.data ?? []).filter((r) => !!r.started && !r.finished));
   const filtered = computed(() => {
@@ -233,7 +217,7 @@ export default function Runs() {
   const offline = computed(() => !runs.data && isDisconnected(runs.error));
   const filterable = computed(() => (runs.data ? runs.data.length > 0 : !runs.error));
   const rowsOrLoading = computed(() => (runs.data ? shown.get().length > 0 : !runs.error));
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
   const menuLabel = (r: Run) => `${placeOf(r) !== null ? 'Queue actions' : 'Actions'} for ${r.name}`;
   const rowCheck = (r: () => Run, cls: string) => {
     const on = () => selected.get().includes(r().id), capped = () => !on() && selected.get().length >= COMPARE_MAX;
@@ -245,11 +229,7 @@ export default function Runs() {
   };
   const compareGate = () => (
     <Gate reason={offline.get() ? OFFLINE_REASON : compareReason(selected.get().length)}>
-      {(why) => (
-        <Button variant={comparing.get() ? 'primary' : 'secondary'} icon={GitCompare} disabled={!!why()} aria-describedby={why()} href={href(`/runs/compare?ids=${selected.get().join(',')}`)}>
-          Compare{selected.get().length ? <span class="num count">{selected.get().length}</span> : null}
-        </Button>
-      )}
+      {(why) => <Button variant={comparing.get() ? 'primary' : 'secondary'} icon={GitCompare} disabled={!!why()} aria-describedby={why()} href={href(`/runs/compare?ids=${selected.get().join(',')}`)}>Compare{selected.get().length ? <span class="num count">{selected.get().length}</span> : null}</Button>}
     </Gate>
   );
 
@@ -259,20 +239,16 @@ export default function Runs() {
         title="Runs"
         sub={facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
         subPhone={facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
-        actions={() => (
+        actions={() => runs.data?.length === 0 ? null : (
           <>
-            {runs.data?.length !== 0 ? (
-              <>
-                <span class="compare">
-                  {runs.data && !offline.get() ? <span class="cmp-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</span> : null}
-                  {selected.get().length > 0 ? <Button variant="ghost" size="sm" onclick={clearSelection} aria-label="Clear selection">Clear</Button> : null}
-                  {compareGate()}
-                </span>
-                <Gate reason={offline.get() ? OFFLINE_REASON : null}>
-                  {(why) => <Button variant={comparing.get() ? 'secondary' : 'primary'} icon={Plus} disabled={!!why()} aria-describedby={why()} href={firstStepHref(noDatasets.get())}>{firstStepLabel(noDatasets.get())}</Button>}
-                </Gate>
-              </>
-            ) : null}
+            <span class="compare">
+              {runs.data && !offline.get() ? <span class="cmp-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</span> : null}
+              {selected.get().length > 0 ? <Button variant="ghost" size="sm" onclick={clearSelection} aria-label="Clear selection">Clear</Button> : null}
+              {compareGate()}
+            </span>
+            <Gate reason={offline.get() ? OFFLINE_REASON : null}>
+              {(why) => <Button variant={comparing.get() ? 'secondary' : 'primary'} icon={Plus} disabled={!!why()} aria-describedby={why()} href={firstStepHref(noDatasets.get())}>{firstStepLabel(noDatasets.get())}</Button>}
+            </Gate>
           </>
         )}
       >
@@ -282,24 +258,16 @@ export default function Runs() {
           </Callout>
         ) : null}{' '}
         <div class="list-toolbar">
-          <div class="lt-filter">
-            <Segmented label="Filter runs by status" bind:value={filter} disabled={!filterable.get()} options={FILTERS.map((f) => ({ ...f, meta: runs.data?.length ? String(count(f.value)) : undefined }))} />
-          </div>{' '}
+          <div class="lt-filter"><Segmented label="Filter runs by status" bind:value={filter} disabled={!filterable.get()} options={FILTERS.map((f) => ({ ...f, meta: runs.data?.length ? String(count(f.value)) : undefined }))} /></div>{' '}
           {runs.data?.length && !offline.get() ? <span class="tool-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</span> : null}{' '}
-          <div class="lt-search">
-            <Input type="search" icon={Search} bind:value={query} bind:el={searchEl} placeholder="Filter by name, model or dataset" aria-label="Filter runs" disabled={!filterable.get()} />
-          </div>
+          <div class="lt-search"><Input type="search" icon={Search} bind:value={query} bind:el={searchEl} placeholder="Filter by name, model or dataset" aria-label="Filter runs" disabled={!filterable.get()} /></div>
         </div>{' '}
         <Panel pad="none">
           {phone.current && rowsOrLoading.get() ? (
             shown.get().length ? (
               <>
                 <div class="rows-head" class:slot={menuSlot.get() && !choosing.get()}>
-                  {choosing.get() ? (
-                    <><Button variant="ghost" onclick={() => (picking.set(false), selected.set([]))}>Cancel</Button>{' '}{compareGate()}</>
-                  ) : (
-                    <Button variant="ghost" icon={GitCompare} onclick={() => picking.set(true)}>Select to compare</Button>
-                  )}{' '}
+                  {choosing.get() ? <><Button variant="ghost" onclick={() => (picking.set(false), selected.set([]))}>Cancel</Button>{' '}{compareGate()}</> : <Button variant="ghost" icon={GitCompare} onclick={() => picking.set(true)}>Select to compare</Button>}{' '}
                   <span class="col" aria-hidden="true">Best mAP50-95</span>
                 </div>{' '}
                 {choosing.get() && !offline.get() ? <p class="rows-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</p> : null}{' '}
@@ -314,18 +282,9 @@ export default function Runs() {
                             <span class="r-text">
                               <span class="r-name"><StatusBadge run={r()} lastKnown={heldLabel(r())} plain dotOnly /><span class="name truncate" title={r().name}>{r().name}</span></span>{' '}
                               {cause() ? <span class="r-cause" data-fact>{cause()}</span> : null}{' '}
-                              <span class="r-meta num">
-                                <Meta>
-                                  {!cause() ? <span>{phoneStatus(r())}</span> : null}
-                                  <span>{r().epoch} / {r().epochs}</span>
-                                  {!choosing.get() ? <span class="truncate" title={datasetName(r())}>{datasetName(r())}</span> : null}
-                                </Meta>
-                              </span>
+                              <span class="r-meta num"><Meta>{!cause() ? <span>{phoneStatus(r())}</span> : null}<span>{r().epoch} / {r().epochs}</span>{!choosing.get() ? <span class="truncate" title={datasetName(r())}>{datasetName(r())}</span> : null}</Meta></span>
                             </span>{' '}
-                            <span class="r-end">
-                              <span class="r-val num">{r().best ? metric(r().best!.map50_95) : <NoValue />}</span>
-                              <time class="r-age" datetime={r().created} title={exactTime(r().created)}>{ago(r().created, now.get())}</time>
-                            </span>
+                            <span class="r-end"><span class="r-val num">{r().best ? metric(r().best!.map50_95) : <NoValue />}</span><time class="r-age" datetime={r().created} title={exactTime(r().created)}>{ago(r().created, now.get())}</time></span>
                           </a>{' '}
                           {!choosing.get() && menuSlot.get() ? <span class="r-menu">{items.get().length ? <Menu label={menuLabel(r())} items={items.get()} variant="ghost" fixed /> : null}</span> : null}{' '}
                           {r().status === 'running' ? <span class="r-prog" class:held={progressHeld(r())} aria-hidden="true" style:transform={`scaleX(${runProgress(r())})`}></span> : null}
@@ -337,9 +296,7 @@ export default function Runs() {
               </>
             ) : !runs.data && !runs.error ? (
               <ul class="rows sk" aria-hidden="true">
-                <For each={SKELETON_ROWS} key={(i) => i}>
-                  {() => <li><span class="r-main"><span class="r-text"><Skeleton w="55%" h="14px" /><Skeleton w="75%" h="10px" /></span>{' '}<span class="r-end"><Skeleton w="40px" h="14px" /></span></span></li>}
-                </For>
+                <For each={SKELETON_ROWS} key={(i) => i}>{() => <li><span class="r-main"><span class="r-text"><Skeleton w="55%" h="14px" /><Skeleton w="75%" h="10px" /></span>{' '}<span class="r-end"><Skeleton w="40px" h="14px" /></span></span></li>}</For>
               </ul>
             ) : null
           ) : (
@@ -348,11 +305,8 @@ export default function Runs() {
                 {rowsOrLoading.get() ? (
                   <thead>
                     <tr>
-                      <th class="check"><span class="sr-only">Select for comparison</span></th>
-                      <th>Run</th>
-                      <th class="cq-ctx" style:width="96px">Architecture</th>
-                      <th class="cq-ctx" style:width="120px">Dataset</th>
-                      <th style:width="112px">Status</th>
+                      <th class="check"><span class="sr-only">Select for comparison</span></th><th>Run</th>
+                      <th class="cq-ctx" style:width="96px">Architecture</th><th class="cq-ctx" style:width="120px">Dataset</th><th style:width="112px">Status</th>
                       <SortHeader label="Progress" width="144px" dir={dirOf('progress')} onsort={() => sortBy('progress')} disabled={!runs.data} />
                       <SortHeader label="Best mAP50-95" align="right" width="128px" dir={dirOf('map')} onsort={() => sortBy('map')} disabled={!runs.data} />
                       <th class="cq-trend" style:width="120px">Trend</th>
@@ -367,24 +321,12 @@ export default function Runs() {
                     <TableState cols={COLS}><ErrorState error={runs.error} retry={() => runs.refresh()} title="Could not load runs" /></TableState>
                   ) : !runs.data ? (
                     <For each={SKELETON_ROWS} key={(i) => i}>
-                      {() => (
-                        <tr aria-hidden="true">
-                          {SKELETON_CELLS.map((c) => <td class={c.cls}>{c.prog ? <div class="prog"><Skeleton h="2px" /><span><Skeleton w="48px" h="10px" /></span></div> : c.w ? <Skeleton w={c.w} h="12px" /> : null}</td>)}
-                        </tr>
-                      )}
+                      {() => <tr aria-hidden="true">{SKELETON_CELLS.map((c) => <td class={c.cls}>{c.prog ? <div class="prog"><Skeleton h="2px" /><span><Skeleton w="48px" h="10px" /></span></div> : c.w ? <Skeleton w={c.w} h="12px" /> : null}</td>)}</tr>}
                     </For>
                   ) : runs.data.length === 0 ? (
-                    <TableState cols={COLS}>
-                      <EmptyState
-                        icon={Activity} title="No runs yet"
-                        description={noDatasets.get() ? 'Training needs a dataset first: add a YOLO or COCO folder, or generate a sample set.' : 'Start one to watch its loss, mAP and samples stream in live.'}
-                        actions={() => <FirstStepAction noDatasets={noDatasets.get()} primary />}
-                      />
-                    </TableState>
+                    <TableState cols={COLS}><EmptyState icon={Activity} title="No runs yet" description={noDatasets.get() ? 'Training needs a dataset first: add a YOLO or COCO folder, or generate a sample set.' : 'Start one to watch its loss, mAP and samples stream in live.'} actions={() => <FirstStepAction noDatasets={noDatasets.get()} primary />} /></TableState>
                   ) : shown.get().length === 0 ? (
-                    <TableState cols={COLS}>
-                      <EmptyState icon={Search} title="No runs match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} />
-                    </TableState>
+                    <TableState cols={COLS}><EmptyState icon={Search} title="No runs match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} /></TableState>
                   ) : (
                     <For each={shown.get()} key={(r) => r.id}>
                       {(r) => {
@@ -395,25 +337,14 @@ export default function Runs() {
                             <td class="check" onclick={(e) => e.stopPropagation()}>{rowCheck(r, 'hit')}</td>
                             <td class="lead">
                               <a class="name" href={href(`/runs/${r().id}`)} title={r().name} onclick={(e) => e.stopPropagation()}>{r().name}</a>{' '}
-                              <span class="sub ctx">
-                                <Meta>
-                                  <span class="truncate" title={datasetName(r())}>{datasetName(r())}</span>
-                                  <Ident value={r().config.arch} />
-                                  <span>from <Lineage origin={from.get()} link={false} scratch="scratch" /></span>
-                                </Meta>
-                              </span>
+                              <span class="sub ctx"><Meta><span class="truncate" title={datasetName(r())}>{datasetName(r())}</span><Ident value={r().config.arch} /><span>from <Lineage origin={from.get()} link={false} scratch="scratch" /></span></Meta></span>
                             </td>
                             <td class="cq-ctx muted" title={startedFrom(from.get())}><Ident value={r().config.arch} /></td>
                             <td class="cq-ctx muted"><span class="cell-cut" title={datasetName(r())}>{datasetName(r())}</span></td>
                             <td class:held-status={!!heldLabel(r())} use:tooltip={failureCause(r())}><StatusBadge run={r()} lastKnown={heldLabel(r())} plain /></td>
                             <td>
-                              {placeOf(r()) !== null ? (
-                                <span class="prog place">{queuePlace(placeOf(r()) ?? 0)}</span>
-                              ) : (
-                                <div class="prog">
-                                  <Progress value={runProgress(r())} size="xs" tone={r().status === 'running' && !progressHeld(r()) ? 'accent' : 'neutral'} label={`${r().name} progress`} />{' '}
-                                  <span class="num muted">{`${r().epoch} / ${r().epochs}`}</span>
-                                </div>
+                              {placeOf(r()) !== null ? <span class="prog place">{queuePlace(placeOf(r()) ?? 0)}</span> : (
+                                <div class="prog"><Progress value={runProgress(r())} size="xs" tone={r().status === 'running' && !progressHeld(r()) ? 'accent' : 'neutral'} label={`${r().name} progress`} />{' '}<span class="num muted">{`${r().epoch} / ${r().epochs}`}</span></div>
                               )}
                             </td>
                             <td class="r num best" title={r().best ? `Best at epoch ${r().best!.epoch}` : undefined}>{r().best ? metric(r().best!.map50_95) : <NoValue />}</td>

@@ -39,105 +39,62 @@ export default function SideBySide(props: SideBySideProps) {
   // Keep scores from different benchmark versions off a shared visual scale.
   const comparable = computed(() => !props.old.some(Boolean));
   const scoreBar = (entry: () => BenchEntry | undefined) => (
-    <span class="score-track" aria-hidden="true">
-      <span style:width={`${Math.max(0, Math.min(100, entry()?.score?.total ?? 0))}%`} style:background={entry() ? props.color(entry()!.id) : undefined} />
-    </span>
+    <span class="score-track" aria-hidden="true"><span style:width={`${Math.max(0, Math.min(100, entry()?.score?.total ?? 0))}%`} style:background={entry() ? props.color(entry()!.id) : undefined} /></span>
   );
-
   return (
-    <Panel
-      title="Side by side" meta="change from baseline" pad="none"
-      actions={showExport.get() ? () => (
-        <span class="sbs-export-actions" data-compare-export-actions>
-          {props.onCopyMarkdown ? <Button size="sm" variant="ghost" icon={props.copiedMd ? Check : Copy} disabled={props.exportDisabled} data-compare-copy-md onclick={props.onCopyMarkdown}>{props.copiedMd ? 'Copied' : 'Copy Markdown'}</Button> : null}
-          {props.onDownloadCsv ? <Button size="sm" variant="ghost" icon={Download} disabled={props.exportDisabled} data-compare-download-csv onclick={props.onDownloadCsv} aria-label="Download CSV"><span class="csv-label">Download </span>CSV</Button> : null}
-        </span>
-      ) : undefined}
-    >
+    <Panel title="Side by side" meta="change from baseline" pad="none" actions={showExport.get() ? () => (
+      <span class="sbs-export-actions" data-compare-export-actions>
+        {props.onCopyMarkdown ? <Button size="sm" variant="ghost" icon={props.copiedMd ? Check : Copy} disabled={props.exportDisabled} data-compare-copy-md onclick={props.onCopyMarkdown}>{props.copiedMd ? 'Copied' : 'Copy Markdown'}</Button> : null}
+        {props.onDownloadCsv ? <Button size="sm" variant="ghost" icon={Download} disabled={props.exportDisabled} data-compare-download-csv onclick={props.onDownloadCsv} aria-label="Download CSV"><span class="csv-label">Download </span>CSV</Button> : null}
+      </span>
+    ) : undefined}>
       <div class="scroll">
         <table ref={(el) => (tableEl = el)} tabindex={-1} class="table cmp" aria-label="Scores and axes side by side">
           <thead>
             <tr>
               <th scope="col" class="lead m-col"><span class="sr-only">Measure</span></th>
-              <For each={props.shown} key={(e) => e.id}>
-                {(e, i) => (
-                  <th scope="col" class="r e-col">
-                    <span class="eh">{props.keyMark(e().id)}<span class="eh-n">{props.labelOf(e())}</span></span>{' '}
-                    <span class="role">{i() === 0 ? 'Baseline' : <button type="button" class="swap" aria-label={`Make baseline: ${props.labelOf(e())}`} onclick={() => swapBaseline(e().id)}>Make baseline</button>}</span>
-                  </th>
-                )}
-              </For>
+              <For each={props.shown} key={(e) => e.id}>{(e, i) => (
+                <th scope="col" class="r e-col"><span class="eh">{props.keyMark(e().id)}<span class="eh-n">{props.labelOf(e())}</span></span>{' '}<span class="role">{i() === 0 ? 'Baseline' : <button type="button" class="swap" aria-label={`Make baseline: ${props.labelOf(e())}`} onclick={() => swapBaseline(e().id)}>Make baseline</button>}</span></th>
+              )}</For>
             </tr>
           </thead>
           <tbody>
-            <For each={props.rows} key={(r) => r.key}>
-              {(row) => {
-                const b = computed(() => props.best(row().key, row().values, row().d));
-                return (
-                  <tr class:total={row().key === 'score'}>
-                    <th scope="row" class="lead">{row().label}</th>
-                    <Index each={row().values}>
-                      {(v, i) => (
-                        <td class="r num" class:top={b.get().has(i)}>
-                          {v() === null ? <NoValue label="not measured" /> : (
-                            <>
-                              {b.get().has(i) ? <span class="best">best</span> : null}
-                              {row().fmt(v()!)}{' '}
-                              {i > 0 && diffOf(row, v as () => number, i) ? <span class="dd">{diffOf(row, v as () => number, i)}</span> : null}
-                              {row().key === 'score' && comparable.get() ? scoreBar(() => props.shown[i]) : null}
-                            </>
-                          )}
-                        </td>
-                      )}
-                    </Index>
-                  </tr>
-                );
-              }}
-            </For>
+            <For each={props.rows} key={(r) => r.key}>{(row) => {
+              const b = computed(() => props.best(row().key, row().values, row().d));
+              return (
+                <tr class:total={row().key === 'score'}>
+                  <th scope="row" class="lead">{row().label}</th>
+                  <Index each={row().values}>{(v, i) => (
+                    <td class="r num" class:top={b.get().has(i)}>{v() === null ? <NoValue label="not measured" /> : <>{b.get().has(i) ? <span class="best">best</span> : null}{row().fmt(v()!)}{' '}{i > 0 && diffOf(row, v as () => number, i) ? <span class="dd">{diffOf(row, v as () => number, i)}</span> : null}{row().key === 'score' && comparable.get() ? scoreBar(() => props.shown[i]) : null}</>}</td>
+                  )}</Index>
+                </tr>
+              );
+            }}</For>
           </tbody>
         </table>
       </div>
-      {props.shown.length >= 2 ? (
-        <div class="sbs-base">
-          <label class="sbs-base-lbl" for={baseId}>Baseline</label>
-          <Select id={baseId} size="sm" value={props.shown[0]!.id} options={baselineOptions.get()} onchange={(eid) => eid && eid !== props.shown[0]?.id && props.makeBaseline(eid)} />
-        </div>
-      ) : null}
+      {props.shown.length >= 2 ? <div class="sbs-base"><label class="sbs-base-lbl" for={baseId}>Baseline</label><Select id={baseId} size="sm" value={props.shown[0]!.id} options={baselineOptions.get()} onchange={(eid) => eid && eid !== props.shown[0]?.id && props.makeBaseline(eid)} /></div> : null}
       <ul class="sbs" aria-label="Scores and axes, entry by entry">
-        <For each={props.rows} key={(r) => r.key}>
-          {(row) => {
-            const b = computed(() => props.best(row().key, row().values, row().d));
-            return (
-              <li class:total={row().key === 'score'}>
-                <span class="sbs-h">{row().label}</span>{' '}
-                <span class="sbs-g">
-                  <For each={props.shown} key={(e) => e.id}>
-                    {(e, i) => {
-                      const v = () => row().values[i()] ?? null;
-                      return (
-                        <span class="sbs-v" class:top={b.get().has(i())}>
-                          <span class="sbs-n">{props.keyMark(e().id)}<span>{props.labelOf(e())}</span></span>{' '}
-                          <span class="num">
-                            {v() === null ? <NoValue label="not measured" /> : (
-                              <>
-                                {row().fmt(v()!)}
-                                <span class="sbs-notes">
-                                  {i() > 0 ? (diffOf(row, v as () => number, i()) ? <span class="dd">{diffOf(row, v as () => number, i())}</span> : null) : <span class="dd">baseline</span>}
-                                  {b.get().has(i()) ? <span class="dd">best</span> : null}
-                                </span>
-                              </>
-                            )}
-                          </span>
-                          {row().key === 'score' && comparable.get() && v() !== null ? scoreBar(e) : null}
-                        </span>
-                      );
-                    }}
-                  </For>
-                </span>
-              </li>
-            );
-          }}
-        </For>
+        <For each={props.rows} key={(r) => r.key}>{(row) => {
+          const b = computed(() => props.best(row().key, row().values, row().d));
+          return (
+            <li class:total={row().key === 'score'}>
+              <span class="sbs-h">{row().label}</span>{' '}
+              <span class="sbs-g">
+                <For each={props.shown} key={(e) => e.id}>{(e, i) => {
+                  const v = () => row().values[i()] ?? null;
+                  return (
+                    <span class="sbs-v" class:top={b.get().has(i())}>
+                      <span class="sbs-n">{props.keyMark(e().id)}<span>{props.labelOf(e())}</span></span>{' '}
+                      <span class="num">{v() === null ? <NoValue label="not measured" /> : <>{row().fmt(v()!)}<span class="sbs-notes">{i() > 0 ? (diffOf(row, v as () => number, i()) ? <span class="dd">{diffOf(row, v as () => number, i())}</span> : null) : <span class="dd">baseline</span>}{b.get().has(i()) ? <span class="dd">best</span> : null}</span></>}</span>
+                      {row().key === 'score' && comparable.get() && v() !== null ? scoreBar(e) : null}
+                    </span>
+                  );
+                }}</For>
+              </span>
+            </li>
+          );
+        }}</For>
       </ul>
       {props.benchId && props.shown.length >= 2 ? <CompareCli benchId={props.benchId} shown={props.shown} old={props.old} labelOf={props.labelOf} /> : null}
     </Panel>
@@ -202,60 +159,36 @@ export function DotRows(props: DotRowsProps) {
   const tickText = (t: number) => (props.tickFormat ?? props.format)(t);
   const inlineReadout = () => (
     <p class="readout num" aria-hidden="true">
-      {read.get() ? (
-        <>
-          <span class="t">{read.get()?.name}</span>
-          <For each={props.keys} key={(k) => k.id}>
-            {(k, i) => <span class="rv">{dotGlyph(k)}<span class="entry">{k().name}</span>{read.get()?.graded ? <span class="sample">{coverage(read.get(), i())}</span> : null}<span class="score">{readText(i())}</span></span>}
-          </For>
-        </>
-      ) : <span class="t">Tap or point at a row to read its values.</span>}
+      {read.get() ? <><span class="t">{read.get()?.name}</span><For each={props.keys} key={(k) => k.id}>{(k, i) => <span class="rv">{dotGlyph(k)}<span class="entry">{k().name}</span>{read.get()?.graded ? <span class="sample">{coverage(read.get(), i())}</span> : null}<span class="score">{readText(i())}</span></span>}</For></>
+        : <span class="t">Tap or point at a row to read its values.</span>}
     </p>
   );
-
   return (
     <div class="dots" role="group" aria-roledescription="chart" aria-label={`${props.label}. Focus and use the up and down arrow keys to read each row.`} tabindex={0} onkeydown={onkeydown} onblur={() => pointed.set(null)}>
-      {props.inline ? (
-        <div class="legend" aria-hidden="true"><For each={props.keys} key={(k) => k.id}>{(k) => <span class="rv">{dotGlyph(k)}{k().name}</span>}</For></div>
-      ) : (
+      {props.inline ? <div class="legend" aria-hidden="true"><For each={props.keys} key={(k) => k.id}>{(k) => <span class="rv">{dotGlyph(k)}{k().name}</span>}</For></div> : (
         <div class="readout readings" bind:offsetHeight={legendHeight} style={{ '--entries': props.keys.length }} aria-hidden="true">
           <span class="t">{read.get()?.name ?? 'Point to a row or use ↑ ↓'}</span>
-          <For each={props.keys} key={(k) => k.id}>
-            {(k, i) => (
-              <div class="rv">
-                {dotGlyph(k)}<span class="entry">{k().name}</span>
-                <span class="num score">{read.get() ? readText(i()) : '—'}</span>
-                {hasCoverage.get() ? <span class="num sample">{coverage(read.get(), i())}</span> : null}
-              </div>
-            )}
-          </For>
+          <For each={props.keys} key={(k) => k.id}>{(k, i) => <div class="rv">{dotGlyph(k)}<span class="entry">{k().name}</span><span class="num score">{read.get() ? readText(i()) : '—'}</span>{hasCoverage.get() ? <span class="num sample">{coverage(read.get(), i())}</span> : null}</div>}</For>
         </div>
       )}
-      <div class="row axis" aria-hidden="true">
-        <span />
-        <span class="scale" bind:clientWidth={trackWidth}><For each={ticks.get()} key={(t) => t}>{(t) => <span class="tk num" style:left={pos(t())}>{tickText(t())}</span>}</For></span>
-      </div>
+      <div class="row axis" aria-hidden="true"><span /><span class="scale" bind:clientWidth={trackWidth}><For each={ticks.get()} key={(t) => t}>{(t) => <span class="tk num" style:left={pos(t())}>{tickText(t())}</span>}</For></span></div>
       <ul ref={(el) => (listEl = el)} style={{ '--legend-h': props.inline ? '0px' : `${legendHeight.get()}px` }}>
-        <For each={props.rows} key={(r) => r.key}>
-          {(r) => {
-            const offset = computed(() => dotOffsets(props.domain, r().values, trackWidth.get()));
-            return (
-              <li class="row" class:on={pointed.get() === r().key} onpointermove={(e) => inspect(e, r())} onclick={() => readRow(r())}>
-                <span class="name"><span class="nm">{r().name}</span>{props.sub ? <span class="sub">{props.sub(r().key)}</span> : null}</span>
-                <span class="track" style:height={`${Math.max(28, ...offset.get().map((v) => 2 * Math.abs(v) + 16))}px`}>
-                  <For each={ticks.get()} key={(t) => t}>{(t) => <span class="grid" style:left={pos(t())} />}</For>
-                  <For each={order.get()} key={(o) => o.k.id}>
-                    {(o) => {
-                      const v = () => r().values[o().i] ?? null;
-                      return <>{v() !== null ? <svg class="m" class:dim={highlight() !== null && highlight() !== o().k.id} style:left={pos(v()!)} style:transform={`translateY(${offset.get()[o().i] ?? 0}px)`} width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(() => o().k)}</svg> : null}</>;
-                    }}
-                  </For>
-                </span>
-                {props.inline && pointed.get() === r().key ? inlineReadout() : null}
-              </li>
-            );
-          }}
-        </For>
+        <For each={props.rows} key={(r) => r.key}>{(r) => {
+          const offset = computed(() => dotOffsets(props.domain, r().values, trackWidth.get()));
+          return (
+            <li class="row" class:on={pointed.get() === r().key} onpointermove={(e) => inspect(e, r())} onclick={() => readRow(r())}>
+              <span class="name"><span class="nm">{r().name}</span>{props.sub ? <span class="sub">{props.sub(r().key)}</span> : null}</span>
+              <span class="track" style:height={`${Math.max(28, ...offset.get().map((v) => 2 * Math.abs(v) + 16))}px`}>
+                <For each={ticks.get()} key={(t) => t}>{(t) => <span class="grid" style:left={pos(t())} />}</For>
+                <For each={order.get()} key={(o) => o.k.id}>{(o) => {
+                  const v = () => r().values[o().i] ?? null;
+                  return <>{v() !== null ? <svg class="m" class:dim={highlight() !== null && highlight() !== o().k.id} style:left={pos(v()!)} style:transform={`translateY(${offset.get()[o().i] ?? 0}px)`} width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(() => o().k)}</svg> : null}</>;
+                }}</For>
+              </span>
+              {props.inline && pointed.get() === r().key ? inlineReadout() : null}
+            </li>
+          );
+        }}</For>
       </ul>
       <p class="sr-only" aria-live="polite">{spoken.get()}</p>
       {props.inline && !read.get() ? inlineReadout() : null}
@@ -264,7 +197,6 @@ export function DotRows(props: DotRowsProps) {
 }
 
 css`
-  .scroll { overflow-x: auto; }
   .cmp { table-layout: fixed; }
   .m-col { width: 200px; }
   .cmp thead th { height: auto; padding-top: var(--space-2); padding-bottom: var(--space-2); vertical-align: bottom; }

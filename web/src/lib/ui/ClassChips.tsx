@@ -41,7 +41,6 @@ css`
   .chips:has(input:focus-visible) { outline: var(--size-focus-ring) solid var(--focus); outline-offset: var(--size-focus-offset); }
   .chips.invalid { --line-control: var(--danger-solid); --line-control-hover: var(--danger-solid); --focus: var(--danger-solid); }
   .chip { display: inline-flex; align-items: center; gap: 6px; height: 20px; padding: 0 2px 0 6px; border-radius: var(--radius-xs); background: var(--bg-active); font-size: var(--type-sm-size); }
-  .sw { width: 8px; height: 8px; border-radius: 2px; }
   :global([data-theme='light']) .sw { box-shadow: inset 0 0 0 1px #0a0e1433; }
   .chip button { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 2px; color: var(--text-tertiary); }
   .chip button:hover { color: var(--text-primary); background: var(--bg-hover); }

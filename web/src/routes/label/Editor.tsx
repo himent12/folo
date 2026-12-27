@@ -366,48 +366,26 @@ export default function Editor(props: {
   }
 
   const histBtn = (kind: 'undo' | 'redo', label: string, icon: typeof Undo, countFn: () => number, fn: () => void) => (
-    <span class:off={!countFn() || isLocked()} use:tooltip={historyTooltip(kind, countFn(), isLocked())}>
-      <Button variant="ghost" size="sm" icon={icon} aria-label={label} disabled={!countFn() || isLocked()} onclick={fn} />
-    </span>
+    <span class:off={!countFn() || isLocked()} use:tooltip={historyTooltip(kind, countFn(), isLocked())}><Button variant="ghost" size="sm" icon={icon} aria-label={label} disabled={!countFn() || isLocked()} onclick={fn} /></span>
   );
-
   return (
     <>
-      <Dialog
-        bind:open={open} title={img.get()?.file ?? 'Image'}
-        description={dirty.get() ? `${num(draft.get().length)} ${draft.get().length === 1 ? 'box' : 'boxes'} · unsaved draft` : img.get() ? imageState(img.get()!) : undefined}
-        size="lg" class="label-editor" status={status}
-        onbeforeclose={() => (!unsaved() ? true : (leaving.set({ to: null }), false))}
-        onclose={() => props.imageId !== null && !leaving.peek() && props.onnavigate(null)}
-        footer={() => (
-          <>
-            {dirty.get() ? (
-              <p class="state" class:brief={touch.current} data-gate-why>Unsaved changes{locked.get() || touch.current ? null : <>. <Kbd keys="Enter" subtle /> on the canvas saves them and opens the next image to review.</>}</p>
-            ) : savable.get() && !locked.get() ? (
-              <p class="state">Save keeps it as labeled by hand, {draft.get().length ? 'with these boxes' : 'with no boxes: a background image'}.</p>
-            ) : reviewable.get() ? (
-              isEmptyModelProposal(img.get()) ? (
-                <p class="state">No boxes proposed. {touch.current ? 'Confirm empty frame' : <Kbd keys="Enter" subtle />} confirms it has no objects, or draw missed boxes.</p>
-              ) : isUnreviewedModelProposal(img.get()) ? (
-                <p class="state">Proposals right? {touch.current ? 'Approve proposals' : <Kbd keys="Enter" subtle />} marks them reviewed and opens the next image to review.</p>
-              ) : (
-                <p class="state">Labels right? {touch.current ? 'Looks right' : <Kbd keys="Enter" subtle />} marks them reviewed and opens the next image to review.</p>
-              )
-            ) : img.get()?.reviewed && !locked.get() ? (
-              <p class="state" class:brief={touch.current}>{touch.current ? 'Reviewed' : 'Reviewed. Edit and save to change the labels.'}</p>
-            ) : !locked.get() ? <p class="state" data-gate-why>No changes yet</p> : null}
-            {dirty.get() || !touch.current ? <Button variant="ghost" disabled={!dirty.get() || isLocked() || saving.get()} onclick={discard}>Discard</Button> : null}
-            {img.get()?.reviewed && !dirty.get() && !locked.get() ? <Button variant="ghost" loading={reviewing.get()} onclick={() => review(false)}>Mark not reviewed</Button> : null}
-            {reviewable.get() ? (
-              <Button variant="primary" icon={Check} loading={reviewing.get()} onclick={() => review(true)}>{reviewActionLabel(img.get())}</Button>
-            ) : touch.current && img.get()?.reviewed && !dirty.get() ? null : (
-              <Gate reason={locked.get() ?? (savable.get() ? null : 'No changes yet')}>
-                {(why) => <Button variant="primary" loading={saving.get()} disabled={!!why()} aria-describedby={why()} onclick={saveFromButton}>Save</Button>}
-              </Gate>
-            )}
-          </>
-        )}
-      >
+      <Dialog bind:open={open} title={img.get()?.file ?? 'Image'} description={dirty.get() ? `${num(draft.get().length)} ${draft.get().length === 1 ? 'box' : 'boxes'} · unsaved draft` : img.get() ? imageState(img.get()!) : undefined} size="lg" class="label-editor" status={status} onbeforeclose={() => (!unsaved() ? true : (leaving.set({ to: null }), false))} onclose={() => props.imageId !== null && !leaving.peek() && props.onnavigate(null)} footer={() => (
+        <>
+          {dirty.get() ? <p class="state" class:brief={touch.current} data-gate-why>Unsaved changes{locked.get() || touch.current ? null : <>. <Kbd keys="Enter" subtle /> on the canvas saves them and opens the next image to review.</>}</p>
+            : savable.get() && !locked.get() ? <p class="state">Save keeps it as labeled by hand, {draft.get().length ? 'with these boxes' : 'with no boxes: a background image'}.</p>
+              : reviewable.get() ? (isEmptyModelProposal(img.get()) ? <p class="state">No boxes proposed. {touch.current ? 'Confirm empty frame' : <Kbd keys="Enter" subtle />} confirms it has no objects, or draw missed boxes.</p>
+                : isUnreviewedModelProposal(img.get()) ? <p class="state">Proposals right? {touch.current ? 'Approve proposals' : <Kbd keys="Enter" subtle />} marks them reviewed and opens the next image to review.</p>
+                  : <p class="state">Labels right? {touch.current ? 'Looks right' : <Kbd keys="Enter" subtle />} marks them reviewed and opens the next image to review.</p>)
+                : img.get()?.reviewed && !locked.get() ? <p class="state" class:brief={touch.current}>{touch.current ? 'Reviewed' : 'Reviewed. Edit and save to change the labels.'}</p>
+                  : !locked.get() ? <p class="state" data-gate-why>No changes yet</p> : null}
+          {dirty.get() || !touch.current ? <Button variant="ghost" disabled={!dirty.get() || isLocked() || saving.get()} onclick={discard}>Discard</Button> : null}
+          {img.get()?.reviewed && !dirty.get() && !locked.get() ? <Button variant="ghost" loading={reviewing.get()} onclick={() => review(false)}>Mark not reviewed</Button> : null}
+          {reviewable.get() ? <Button variant="primary" icon={Check} loading={reviewing.get()} onclick={() => review(true)}>{reviewActionLabel(img.get())}</Button>
+            : touch.current && img.get()?.reviewed && !dirty.get() ? null
+              : <Gate reason={locked.get() ?? (savable.get() ? null : 'No changes yet')}>{(why) => <Button variant="primary" loading={saving.get()} disabled={!!why()} aria-describedby={why()} onclick={saveFromButton}>Save</Button>}</Gate>}
+        </>
+      )}>
         {img.get() ? (
           <div class="ed" ref={body}>
             <div class="stage">
@@ -417,96 +395,55 @@ export default function Editor(props: {
                 <span class="sr-only" aria-live="polite" data-nav-status>{navStatus.get()}</span>
                 <span use:tooltip={{ text: 'Next', keys: 'J', side: 'bottom' }}><Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={!neighbor(1)} onclick={() => step(1)} /></span>
                 {touchInput.current ? <Button size="sm" variant="ghost" class="next-unlabeled" onclick={jumpUnlabeled}>Next unlabeled</Button> : null}
-                {locked.get() ? <p class="lock" role="status">{agentBusy.get() ? <span class="dot" aria-hidden="true"></span> : null}{locked.get()}</p>
-                  : touch.current ? null : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}
+                {locked.get() ? <p class="lock" role="status">{agentBusy.get() ? <span class="dot" aria-hidden="true"></span> : null}{locked.get()}</p> : touch.current ? null : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}
               </div>
               <div class="canvas-box" role="group" aria-label="Edit boxes" tabindex={-1} style={{ '--image-ratio': `${img.get()!.width} / ${img.get()!.height}` }}>
                 <EditCanvas onready={imageReady} onloadfailure={cancelReveal} onretryfocus={focusCanvas} touchEdit={touchInput.current ? drawing.get() : undefined} jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
               </div>
-              {touchInput.current && !isLocked() ? (
-                <div class="touch-edit">
-                  <Button size="sm" variant={drawing.get() ? 'primary' : 'secondary'} data-touch-draw aria-pressed={drawing.get()} onclick={() => drawing.set(!drawing.peek())}>{drawing.get() ? 'Done' : 'Draw'}</Button>
-                  <p class="draw-tip" role="status">{drawing.get() ? 'Drag to draw, move or resize. Tap Done to scroll.' : 'Tap a box to select it. Swipe to scroll.'}</p>
-                </div>
-              ) : null}
+              {touchInput.current && !isLocked() ? <div class="touch-edit"><Button size="sm" variant={drawing.get() ? 'primary' : 'secondary'} data-touch-draw aria-pressed={drawing.get()} onclick={() => drawing.set(!drawing.peek())}>{drawing.get() ? 'Done' : 'Draw'}</Button><p class="draw-tip" role="status">{drawing.get() ? 'Drag to draw, move or resize. Tap Done to scroll.' : 'Tap a box to select it. Swipe to scroll.'}</p></div> : null}
               <EditorHints classes={props.job.classes} activeClass={activeClass.get()} hasSelection={selected.get() !== null} disabled={isLocked()} touch={touch.current} onselectclass={setClass} />
             </div>
-
             <aside class="side">
               {img.get()!.provenance ? <ProvenancePanel provenance={img.get()!.provenance!} boxCount={draft.get().length} /> : null}
               <section>
                 <div class="head">
                   <h3>Boxes <span class="meta num">{draft.get().length}</span></h3>
-                  <span class="tools">
-                    {histBtn('undo', 'Undo', Undo, () => undoCount.get(), () => undo())}
-                    {histBtn('redo', 'Redo', Redo, () => redoCount.get(), () => undo(true))}
-                    <Button variant="ghost" size="sm" icon={Plus} disabled={isLocked()} data-add-box onclick={addBox}>Add box</Button>
-                  </span>
+                  <span class="tools">{histBtn('undo', 'Undo', Undo, () => undoCount.get(), () => undo())}{histBtn('redo', 'Redo', Redo, () => redoCount.get(), () => undo(true))}<Button variant="ghost" size="sm" icon={Plus} disabled={isLocked()} data-add-box onclick={addBox}>Add box</Button></span>
                 </div>
                 <div class="seq-row">
                   <span class="seq-wrap" class:off={!canCopyPrev()} use:tooltip={copyPrevTooltip(prevLabeled.get(), isLocked())}>
-                    <Button variant="secondary" size="sm" icon={Copy} disabled={!canCopyPrev()} data-copy-prev aria-label={prevLabeled.get() ? `Copy prev (${prevLabeled.get()!.boxes.length}) · Copy boxes from ${prevLabeled.get()!.file}` : 'Copy prev · Copy previous frame boxes'} onclick={copyPreviousBoxes}>
-                      Copy prev{prevLabeled.get() ? ` (${prevLabeled.get()!.boxes.length})` : ''}
-                    </Button>
+                    <Button variant="secondary" size="sm" icon={Copy} disabled={!canCopyPrev()} data-copy-prev aria-label={prevLabeled.get() ? `Copy prev (${prevLabeled.get()!.boxes.length}) · Copy boxes from ${prevLabeled.get()!.file}` : 'Copy prev · Copy previous frame boxes'} onclick={copyPreviousBoxes}>Copy prev{prevLabeled.get() ? ` (${prevLabeled.get()!.boxes.length})` : ''}</Button>
                   </span>
                 </div>
                 {undoCount.get() > 0 || redoCount.get() > 0 ? <p class="hist-depth num">History: {undoCount.get()} undo · {redoCount.get()} redo</p> : null}
                 {picked.get() ? (
                   <div class="sel" role="group" aria-label={`Box ${selected.get()! + 1} of ${draft.get().length}`}>
-                    <Field label="Class" for={`${uid}-class`} hint={touch.current ? undefined : 'Keys 1–9 set it too.'}>
-                      <Select id={`${uid}-class`} value={String(picked.get()!.class)} options={props.job.classes.map((c, i) => ({ value: String(i), label: `${i + 1} · ${c}` }))} disabled={isLocked()} onchange={(v) => setClass(Number(v))} />
-                    </Field>
+                    <Field label="Class" for={`${uid}-class`} hint={touch.current ? undefined : 'Keys 1–9 set it too.'}><Select id={`${uid}-class`} value={String(picked.get()!.class)} options={props.job.classes.map((c, i) => ({ value: String(i), label: `${i + 1} · ${c}` }))} disabled={isLocked()} onchange={(v) => setClass(Number(v))} /></Field>
                     <div class="sel-actions">
-                      <span class="seq-wrap" class:off={isLocked()} use:tooltip={{ text: 'Duplicate box', keys: 'D' }}>
-                        <Button size="sm" aria-label="Duplicate box" icon={Copy} disabled={isLocked()} data-duplicate-box onclick={duplicateSelectedBox}><span class="box-action">Duplicate</span></Button>
-                      </span>
+                      <span class="seq-wrap" class:off={isLocked()} use:tooltip={{ text: 'Duplicate box', keys: 'D' }}><Button size="sm" aria-label="Duplicate box" icon={Copy} disabled={isLocked()} data-duplicate-box onclick={duplicateSelectedBox}><span class="box-action">Duplicate</span></Button></span>
                       <Button size="sm" aria-label="Delete box" icon={Trash} disabled={isLocked()} onclick={removeBox}><span class="box-action">Delete box</span></Button>
                     </div>
                   </div>
                 ) : null}
                 {draft.get().length ? (
                   <ul class="boxes scroll-shade" onpointerleave={() => hovered.set(null)}>
-                    <Index each={draft.get()}>
-                      {(b, i) => (
-                        <li>
-                          <button type="button" class:on={selected.get() === i} aria-current={selected.get() === i ? 'true' : undefined} aria-label={`${className(b().class)} ${boxDimensions(b())} pixels`} onpointerenter={(e) => e.pointerType !== 'touch' && hovered.set(i)} onclick={() => selected.set(selected.peek() === i ? null : i)}>
-                            <span class="sw" style:background={classColor(b().class)}></span><span class="cn truncate">{className(b().class)}</span>{' '}<span class="sz num">{boxDimensions(b())}</span>
-                          </button>
-                        </li>
-                      )}
-                    </Index>
+                    <Index each={draft.get()}>{(b, i) => <li><button type="button" class:on={selected.get() === i} aria-current={selected.get() === i ? 'true' : undefined} aria-label={`${className(b().class)} ${boxDimensions(b())} pixels`} onpointerenter={(e) => e.pointerType !== 'touch' && hovered.set(i)} onclick={() => selected.set(selected.peek() === i ? null : i)}><span class="sw" style:background={classColor(b().class)}></span><span class="cn truncate">{className(b().class)}</span>{' '}<span class="sz num">{boxDimensions(b())}</span></button></li>}</Index>
                   </ul>
-                ) : isEmptyModelProposal(img.get()) && !dirty.get() ? (
-                  <p class="none">No boxes proposed. Confirm empty frame if nothing is here, or draw missed boxes on the image.</p>
-                ) : <p class="none">Saving without boxes marks this as a background image.</p>}
+                ) : isEmptyModelProposal(img.get()) && !dirty.get() ? <p class="none">No boxes proposed. Confirm empty frame if nothing is here, or draw missed boxes on the image.</p>
+                  : <p class="none">Saving without boxes marks this as a background image.</p>}
               </section>
-
               <section>
-                <Field label="Ask the agent again" for={`${uid}-note`} hint="New boxes replace the labels on this image only.">
-                  <Input id={`${uid}-note`} bind:value={note} placeholder="What should it do differently?" autocomplete="off" />
-                </Field>
+                <Field label="Ask the agent again" for={`${uid}-note`} hint="New boxes replace the labels on this image only."><Input id={`${uid}-note`} bind:value={note} placeholder="What should it do differently?" autocomplete="off" /></Field>
                 <Gate reason={askWhy.get()}>{(why) => <Button icon={Sparkles} loading={asking.get()} disabled={!!why()} aria-describedby={why()} onclick={ask}>Ask {props.choice.agent?.name ?? 'the agent'}</Button>}</Gate>
                 {askWhy.get() && askWhy.get() !== locked.get() ? <p class="why" data-gate-why>{askWhy.get()}</p> : null}
               </section>
-
               <section class="foot"><Button variant="danger" icon={Trash} disabled={agentBusy.get()} onclick={openRemove}>Remove image</Button></section>
             </aside>
           </div>
         ) : null}
       </Dialog>
-
-      <Dialog
-        open={!!leaving.get()} title="Save your changes?" description={leaveDescription(img.get()?.file, agentBusy.get(), elsewhere.get(), img.get()?.id !== readyImage.get())}
-        size="sm" onclose={() => leaving.set(null)}
-        footer={() => (<><Button disabled={leaveSaving.get()} onclick={() => answer('discard')}>Discard changes</Button><Button variant="primary" loading={saving.get()} disabled={isLocked()} onclick={() => answer('save')}>Save</Button></>)}
-      />
-
-      <Dialog
-        open={!!removing.get()} title={`Remove ${removing.get()?.file ?? 'this image'}?`}
-        description="Its labels go with it. An uploaded file is deleted; an image added from a folder stays on disk."
-        size="sm" status={removeStatus} onbeforeclose={() => !removeBusy.peek()} onclose={() => removing.set(null)}
-        footer={() => (<><Button disabled={removeBusy.get()} onclick={() => removing.set(null)}>Keep it</Button><Button variant="destructive" icon={Trash} loading={removeBusy.get()} onclick={remove}>Remove image</Button></>)}
-      />
+      <Dialog open={!!leaving.get()} title="Save your changes?" description={leaveDescription(img.get()?.file, agentBusy.get(), elsewhere.get(), img.get()?.id !== readyImage.get())} size="sm" onclose={() => leaving.set(null)} footer={() => <><Button disabled={leaveSaving.get()} onclick={() => answer('discard')}>Discard changes</Button><Button variant="primary" loading={saving.get()} disabled={isLocked()} onclick={() => answer('save')}>Save</Button></>} />
+      <Dialog open={!!removing.get()} title={`Remove ${removing.get()?.file ?? 'this image'}?`} description="Its labels go with it. An uploaded file is deleted; an image added from a folder stays on disk." size="sm" status={removeStatus} onbeforeclose={() => !removeBusy.peek()} onclose={() => removing.set(null)} footer={() => <><Button disabled={removeBusy.get()} onclick={() => removing.set(null)}>Keep it</Button><Button variant="destructive" icon={Trash} loading={removeBusy.get()} onclick={remove}>Remove image</Button></>} />
     </>
   );
 }
@@ -542,7 +479,6 @@ css`
   .boxes button:focus-visible { outline-offset: -2px; }
   .boxes button { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); width: 100%; height: 28px; padding: 0 var(--space-2); border-radius: var(--radius-sm); text-align: left; }
   .boxes button.on { background: var(--bg-selected); box-shadow: inset 3px 0 var(--accent-line); border-radius: 0; font-weight: var(--weight-medium); }
-  .sw { width: 8px; height: 8px; border-radius: 2px; }
   .why, .state, .none { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .sel { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--line-default); border-radius: var(--radius-md); background: var(--bg-inset); }
   .sel :global(.field) { width: 100%; }

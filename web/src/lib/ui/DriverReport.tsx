@@ -22,7 +22,6 @@ export default function DriverReport(props: DriverReportProps) {
 css`
   .report { --sum-h: var(--control-sm); position: relative; min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   summary { display: inline-flex; align-items: center; gap: var(--space-1); min-height: var(--sum-h); cursor: pointer; list-style: none; border-radius: var(--radius-sm); }
-  summary::-webkit-details-marker { display: none; }
   summary:hover { color: var(--text-secondary); }
   summary :global(svg) { transition: transform var(--dur-fast) var(--ease-standard); }
   .report[open] summary :global(svg) { transform: rotate(90deg); }
