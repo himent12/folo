@@ -59,7 +59,7 @@ fn assert_box_color(
     let px = pixel_bounds(img.width as usize, img.height as usize, y_min, |x, y| {
         l1_rgb(img.pixel(x as u32, y as u32), rgb) <= distance
     })
-    .unwrap_or_else(|| panic!("{ctx}: no matching pixels"));
+    .unwrap();
     for i in 0..4 {
         assert!((bx[i] - px[i] as f32).abs() <= tol[i], "{ctx}[{i}]: {bx:?} vs {px:?}");
     }
