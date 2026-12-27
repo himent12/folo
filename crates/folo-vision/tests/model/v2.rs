@@ -3,8 +3,8 @@
 //! `PeakSuppress`, `FullPAD-Lite` relocation isolation, `iou_head` supervision/fusion, and CPU/GPU parity.
 
 use folo_core::testing::{GradCheck, grad_check, grad_check_with};
-use folo_nn::{Forward, init};
-use folo_vision::model::blocks::Init;
+use folo_nn::{Forward, fuse_conv_bn, init};
+use folo_vision::model::blocks::{Fuse, Init};
 use folo_vision::model::v2::{
     DEFAULT_IOU_FUSION_ALPHA, FoloBlock, FullPadGate, HeadOutputV2, HyperContext, MAL_CLS_BIAS_PRIOR,
     PeakSuppress, ScalingV2, WsQARepConv3x3, fuse_cls_iou_scores, iou_quality_loss, space_to_depth_2x2,
@@ -127,6 +127,79 @@ fn v2_scaling_budgets_shapes_priors_groups_and_invariants() {
     let _g = no_grad();
     let (y4, y8) = (f32s(&hc.forward(&mk(4, 4)).unwrap()), f32s(&hc.forward(&mk(8, 8)).unwrap()));
     assert!((0..16).all(|c| (y4[c * 16] - y8[c * 64]).abs() < 1e-5));
+}
+
+fn check_rep_fusion(mut layer: WsQARepConv3x3) {
+    // The unfused tensor path pads each branch and sums in order before the independent BN fold.
+    let bn = layer.bn.as_ref().unwrap();
+    let w = layer.effective_weight().unwrap();
+    let (weight, bias) =
+        fuse_conv_bn(&w, None, &bn.weight, &bn.bias, &bn.running_mean, &bn.running_var, bn.eps).unwrap();
+    layer.fuse_().unwrap();
+    let conv = layer.fused.as_ref().unwrap();
+    for (actual, expected) in [(&conv.weight, weight), (conv.bias.as_ref().unwrap(), bias)] {
+        assert_eq!(actual.dims(), expected.dims());
+        assert!(!actual.requires_grad());
+        for (i, (a, e)) in f32s(actual).into_iter().zip(f32s(&expected)).enumerate() {
+            assert!(a.to_bits() == e.to_bits() || (a.is_nan() && e.is_nan()), "tap {i}: {a:?} vs {e:?}");
+        }
+    }
+}
+
+#[test]
+fn ws_qarep_final_fusion_matches_padded_branches_and_bn() {
+    let mut rng = CoreRng::seed(2013);
+    for (ci, co) in [(1, 1), (3, 5), (5, 3), (64, 64)] {
+        let layer = WsQARepConv3x3::new(ci, co, &mut Init::new(&mut rng));
+        randomize_bn_params(&layer, 417, (0.2, 1.4), (-0.4, 0.4));
+        if let Some(id) = &layer.branches.as_ref().unwrap().gamma_id {
+            init::copy_(id, &unif(&mut rng, [co], 1.5)).unwrap();
+        }
+        check_rep_fusion(layer);
+    }
+}
+
+#[test]
+fn ws_qarep_final_fusion_respects_strides_offsets_and_aliases() {
+    let mut rng = CoreRng::seed(219);
+    let c = 7;
+    let mut layer = WsQARepConv3x3::new(c, c, &mut Init::new(&mut rng));
+    let br = layer.branches.as_mut().unwrap();
+    let shared = unif(&mut rng, [c * c * 9 + 1], 0.3);
+    let before = f32s(&shared);
+    let view = |start, h, w| shared.narrow(0, start, c * c * h * w).unwrap().reshape([c, c, h, w]).unwrap();
+    br.w3x3 = view(1, 3, 3);
+    br.w1x3 = view(2, 1, 3);
+    br.w3x1 = view(3, 3, 1);
+    assert!(br.w3x3.same_storage(&br.w1x3) && br.w3x3.same_storage(&br.w3x1));
+    check_rep_fusion(layer);
+    assert_eq!(f32s(&shared), before);
+
+    let mut layer = WsQARepConv3x3::new(c, c, &mut Init::new(&mut rng));
+    let br = layer.branches.as_mut().unwrap();
+    br.w3x3 = br.w3x3.transpose(2, 3).unwrap();
+    br.w3x1 = br.w1x3.transpose(0, 1).unwrap().transpose(2, 3).unwrap();
+    check_rep_fusion(layer);
+}
+
+#[test]
+fn ws_qarep_final_fusion_preserves_padding_and_identity_zero_signs() {
+    for ci in [2, 3] {
+        let layer = WsQARepConv3x3::new(ci, 3, &mut Init::new(&mut CoreRng::seed(51)));
+        init::copy_(
+            &layer.bn.as_ref().unwrap().weight,
+            &Tensor::from_slice(&[1.0f32, -1.0, 1.0], [3]).unwrap(),
+        )
+        .unwrap();
+        let br = layer.branches.as_ref().unwrap();
+        for t in [&br.w3x3, &br.w1x3, &br.w3x1, &br.w1x1] {
+            init::constant_(t, -0.0).unwrap();
+        }
+        if let Some(id) = &br.gamma_id {
+            init::copy_(id, &Tensor::from_vec(vec![-1.0, 1.0, f32::INFINITY], [3]).unwrap()).unwrap();
+        }
+        check_rep_fusion(layer);
+    }
 }
 
 #[test]

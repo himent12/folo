@@ -7,6 +7,8 @@
 //! - [`HyperContext`]: linear `O(N·M)` P5 hypergraph global context (`HyperACE-Lite`).
 //! - [`FullPadGate`]: zero-init residual FiLM gate injecting P5 scene context into `f32` head inputs.
 
+mod rep_fusion;
+
 use std::cell::RefCell;
 use std::sync::RwLock;
 
@@ -15,7 +17,7 @@ use folo_core::cpu::q8::{self, Grid};
 use folo_core::{Conv2dParams, DType, Device, Tensor, is_grad_enabled, no_grad};
 use folo_nn::{
     Activation, BatchNorm2d, Conv2d, Conv2dConfig, ConvBnAct, Error, Forward, Linear, Module, ModuleList,
-    Result, TensorKind, fuse_conv_bn, init,
+    Result, TensorKind, init,
 };
 
 use crate::model::attn_simd::{self, BorrowedF32, is_cpu_f32, with_stack_or_heap};
@@ -292,15 +294,7 @@ impl Fuse for WsQARepConv3x3 {
         if self.fused.is_some() {
             return Ok(());
         }
-        let w_eff = {
-            let _g = no_grad();
-            self.effective_weight()?
-        };
-        let bn = self.bn.as_ref().expect("unfused WsQARepConv3x3 has bn");
-        let dtype = w_eff.dtype();
-        let (w, b) =
-            fuse_conv_bn(&w_eff, None, &bn.weight, &bn.bias, &bn.running_mean, &bn.running_var, bn.eps)?;
-        let (w, b) = (w.to_dtype(dtype)?, b.to_dtype(dtype)?);
+        let (w, b) = rep_fusion::fold(self)?;
         let cfg = Conv2dConfig::new(self.in_channels, self.out_channels, 3).stride(1).padding(1);
         let fused = Conv2d::from_tensors(cfg, w, Some(b))?;
         self.fused = Some(fused);
