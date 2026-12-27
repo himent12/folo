@@ -195,12 +195,30 @@ export const modelScenes = [
   },
   {
     name: 'model-compare-four', path: '/models/compare?ids=m_shapes_s,m_shapes_n,m_hard_s', viewports: VP_ALL_S, fullPage: true,
-    setup: async (page) => {
+    setup: async (page, { vp }) => {
       await pickOption(page, 'select[aria-label="Add model"]', 'm_shapes_e5');
       await until(page, '#compare-model-3');
       await until(page, '#model-ap table[aria-busy="false"]');
       if (!await page.locator('#compare-model-3').evaluate((el) => document.activeElement === el))
         throw new Error('Adding a model lost focus when the evaluations finished.');
+      if (vp === 'tablet') {
+        // Stretch just the first label. Its native hit area and the neighbouring
+        // one should have the same edges even when only one name wraps.
+        const geometry = await page.locator('.models .slot').evaluateAll((slots) => {
+          const label = slots[0].querySelector('.shown');
+          const a = slots[0].querySelector('select'), b = slots[1].querySelector('select');
+          if (!label || !a || !b) throw new Error('Missing comparison pickers');
+          const original = [...label.childNodes];
+          try {
+            const before = a.getBoundingClientRect().height;
+            label.textContent = 'A long checkpoint name that wraps across multiple lines in the comparison picker';
+            const first = a.getBoundingClientRect(), next = b.getBoundingClientRect();
+            return { before, first: [first.top, first.height], next: [next.top, next.height] };
+          } finally { label.replaceChildren(...original); }
+        });
+        if (geometry.first[1] <= geometry.before + 0.5 || geometry.first.some((n, i) => Math.abs(n - geometry.next[i]) > 0.5))
+          throw new Error(`Comparison pickers with a wrapped checkpoint: ${JSON.stringify(geometry)}`);
+      }
       await page.getByRole('button', { name: 'Set baseline for shapes-n-best' }).click();
       await page.getByRole('radio', { name: 'AP50', exact: true }).click();
       await until(page, '#model-ap table[aria-busy="false"]');

@@ -152,7 +152,7 @@ css`
   .add:focus-within { outline: var(--size-focus-ring) solid var(--focus); outline-offset: 2px; }
   .add:hover { border-color: var(--line-strong); }
   .models { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: var(--space-4); }
-  .slot { display: grid; gap: var(--space-1); grid-template-columns: minmax(0, 1fr); }
+  .slot { display: grid; gap: var(--space-1); grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
   /* Let long checkpoint names size the native picker's hit area, even at 320 px. */
   .slot :global(.select) { display: grid; grid-template-columns: minmax(0, 1fr); }
   .slot :global(select) { grid-area: 1 / 1; height: 100%; min-height: var(--control-md); }
