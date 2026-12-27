@@ -2,7 +2,7 @@
 //! differential attention, manifold-constrained hyper-connections, looped step modulation, RNNs,
 //! activations, pooling, upsampling, pixel shuffle, containers, and `ConvBnAct`.
 
-mod attention;
+pub(crate) mod attention;
 mod batchnorm;
 mod cond;
 mod container;
