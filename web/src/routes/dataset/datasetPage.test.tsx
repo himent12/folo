@@ -228,6 +228,16 @@ describe('Dataset page: trainability, focus refresh, history, chips, and missing
 describe('Dataset toolbar controls, Insights/CLI, IssueList, StatsTab, RemoveDialog & Inspector', () => {
   const env = useDatasetDom();
 
+  it('keeps the train, validation and test counts together in the Statistics summary after a refresh', () => {
+    const splits = signal(DS.splits);
+    env.mount(() => <StatsTab dataset={{ ...DS, splits: splits.get() }} stats={CLEAN_ST} onclass={() => {}} />);
+    const summary = () => q('.kpis [data-fact] .wide', env.target).textContent?.replace(/\s+/g, ' ').trim();
+    expect(summary()).toBe('800 train · 160 val · 40 test');
+    splits.set({ train: 1_212_100, val: 102_400, test: 50_500 }); flushSync();
+    expect(summary()).toBe('1,212,100 train · 102,400 val · 50,500 test');
+    expect(q('.kpis [data-fact] .narrow', env.target).textContent).toBe('4 classes');
+  });
+
   it('drives ClassFilterStrip, ClassPicker type-ahead/Escape/focus, and DisplayMenu Escape', async () => {
     const active = signal<number | undefined>(undefined), onchange = vi.fn((c: number | undefined) => active.set(c));
     env.mount(() => <ClassFilterStrip classes={['circle', 'square', 'triangle', 'star']} counts={[40, 120, 0, 15]} value={active.get()} onchange={onchange} limit={2} />);
