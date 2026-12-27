@@ -8,7 +8,7 @@ import Play from '$icons/play';
 import ScanSearch from '$icons/scan-search';
 import Sparkles from '$icons/sparkles';
 import TriangleAlert from '$icons/triangle-alert';
-import { computed, css, effect, MediaQuery, onCleanup, signal, tick } from 'fw';
+import { computed, css, effect, onCleanup, signal, tick } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { fromModelEval } from '$lib/api/evaluation';
 import { hub } from '$lib/api/index';
@@ -16,7 +16,6 @@ import { refreshOnModelsChange } from '$lib/api/models';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
 import { RL_FEATURE, type Dataset, type Model as ModelT, type Run } from '$lib/api/types';
-import { media } from '$lib/design/tokens';
 import { fallbackNotice, sourceShort, splitWord, type EvalSource } from '$lib/evaluated';
 import { ago, bytes, date, num } from '$lib/format';
 import { FROM_SCRATCH_META, origin } from '$lib/lineage';
@@ -51,6 +50,7 @@ import { formatConfThreshold } from './playground/perClassConf';
 import { DEFAULTS as PLAYGROUND_DEFAULTS } from './playground/predict';
 import { playgroundPath, stageThresholdHandoff } from './playground/session';
 import Callout from './run/Callout';
+import { usePhone, useSystem, useRouteParam } from './routeUi';
 
 export type ModelSection = 'curves' | 'classes' | 'confusion' | 'details';
 export const MODEL_SECTIONS: { value: ModelSection; label: string }[] = [
@@ -62,7 +62,7 @@ export const sectionShown = (phone: boolean, section: ModelSection, part: ModelS
 const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 404;
 
 export default function Model() {
-  const id = computed(() => router.route.params.id ?? '');
+  const id = useRouteParam();
   const model = new Resource((s) => hub.api.model(id.get(), s));
   refreshOnModelsChange(model);
   const gone = computed(() => (model.stale instanceof ApiError && model.stale.status === 404 ? model.stale : null));
@@ -124,7 +124,7 @@ export default function Model() {
   const lineage = computed(() => (context.data?.run ? origin(context.data.run.config.weights, context.data.parent ? [context.data.parent] : []) : null));
 
   const evaluation = new Resource((s) => hub.api.modelEval(id.get(), s));
-  const sys = new Resource((s) => hub.api.system(s));
+  const sys = useSystem();
   const tp = new Resource((s) => loadThroughput(hub.api, s));
   const unevaluable = computed(() => evaluation.error instanceof ApiError && evaluation.error.code === 'no_matching_dataset');
   const evalHint = computed(() => (evaluation.error instanceof ApiError && evaluation.error.code === 'path_not_found' && /\bis gone\b/.test(evaluation.error.message) ? 'Move the dataset’s folder back where it was, then Retry.' : undefined));
@@ -204,7 +204,7 @@ export default function Model() {
     return `${(phone.current ? (src.split ? `${splitWord(src.split)} split` : null) : sourceShort(src)) ?? 'precision by recall'} · IoU 0.5`;
   });
 
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
   const allCurves = signal(false), exportOpen = signal(false), section = signal<ModelSection>('curves'), pickH = signal(0), backTo = signal<number | null>(null);
   const prSelected = signal<number[]>([]), prHovered = signal<number | null>(null), kpiOpen = signal(false), helpOpen = signal(false), aboutOpen = signal(false), metaOpen = signal(false);
   const showing = (part: ModelSection) => sectionShown(phone.current, section.get(), part);

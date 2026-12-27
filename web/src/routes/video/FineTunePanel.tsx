@@ -32,10 +32,7 @@ import { NONE_OPTION, RESERVED_TEST_WARN_RE } from './helpers';
 import type { VideoWorkflowState } from './state';
 
 const VAL_FRACTIONS: { value: '0.1' | '0.2' | '0.3'; label: string }[] = [{ value: '0.1', label: '10%' }, { value: '0.2', label: '20%' }, { value: '0.3', label: '30%' }];
-const SPLIT_STRATEGIES: { value: LabelSplitStrategy; label: string }[] = [
-  { value: 'temporal_blocks', label: 'Temporal blocks (leakage-safe)' },
-  { value: 'random', label: 'Random' },
-];
+const SPLIT_STRATEGIES: { value: LabelSplitStrategy; label: string }[] = [{ value: 'temporal_blocks', label: 'Temporal blocks (leakage-safe)' }, { value: 'random', label: 'Random' }];
 
 export default function FineTunePanel(props: { s: VideoWorkflowState }) {
   const s = props.s, uid = createUniqueId();
@@ -82,24 +79,16 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
 
   return (
     <div class="ft-wrap" data-step-panel="finetune">
-      <Panel
-        title="1. Labeling review gate & split preview"
-        actions={() => (
-          <>
-            {s.activeJobId.get() ? (
-              <>
-                <Button size="sm" variant="ghost" icon={RefreshCw} loading={s.jobLoading.get() || s.previewLoading.get()} onclick={() => s.refreshJobPreview()}>Refresh</Button>
-                <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}?from=video`)}>Open in Labeling</Button>
-              </>
-            ) : null}
-          </>
-        )}
-      >
+      <Panel title="1. Labeling review gate & split preview" actions={() => <>{s.activeJobId.get() ? (
+        <>
+          <Button size="sm" variant="ghost" icon={RefreshCw} loading={s.jobLoading.get() || s.previewLoading.get()} onclick={() => s.refreshJobPreview()}>Refresh</Button>
+          <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}?from=video`)}>Open in Labeling</Button>
+        </>
+      ) : null}</>}>
         <div class="stack">
           <Field label="Labeling job" for={`${uid}-job`} hint="Attach the job uploaded in Step 2 or return from Labeling with ?job=<id>.">
             <Select id={`${uid}-job`} value={s.activeJobId.get() || NONE_OPTION} onchange={(v) => s.activeJobId.set(v === NONE_OPTION ? '' : v)} options={jobOptions.get()} />
           </Field>
-
           {!s.activeJobId.get() ? (
             <EmptyState icon={Tags} title="Choose a labeling job to inspect" description="Upload frames in Step 2 or pick an existing labeling job above to verify review coverage and leakage-safe splits." />
           ) : s.jobError.get() ? (
@@ -112,39 +101,31 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                 <Stat label="Unreviewed test holdout" value={num(s.unreviewedTestImages.get().length)} sub={s.unreviewedTestImages.get().length > 0 ? 'Blocks export' : 'Ready'} />
                 <Stat label="Boxes" value={num(s.activeJob.get()!.counts.boxes)} sub={count(s.activeJob.get()!.classes.length, 'class')} />
               </KpiStrip>
-
               {blockedByUnreviewedTest.get() ? (
-                <Banner
-                  tone="danger" data-unreviewed-test-gate=""
+                <Banner tone="danger" data-unreviewed-test-gate=""
                   title={s.unreviewedTestImages.get().length > 0 ? `Export blocked: ${count(s.unreviewedTestImages.get().length, 'reserved untouched test frame')} still unreviewed` : 'Export blocked: reserved untouched test frames are still unreviewed'}
-                  actions={() => <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}?from=video`)}>Review frames in Labeling</Button>}
-                >
+                  actions={() => <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}?from=video`)}>Review frames in Labeling</Button>}>
                   <p class="b-sub">
-                    {s.unreviewedTestImages.get().length > 0 ? (
-                      <>Review or remove reserved test holdout frames before exporting so cross-split deduplication and guard gaps protect the test split ({s.unreviewedTestImages.get().slice(0, 3).map((im) => im.file).join(', ')}{s.unreviewedTestImages.get().length > 3 ? ` +${s.unreviewedTestImages.get().length - 3} more` : ''}).</>
-                    ) : <>Review or remove reserved test holdout frames in Labeling before exporting so cross-split deduplication and guard gaps protect the test split.</>}
+                    {s.unreviewedTestImages.get().length > 0
+                      ? <>Review or remove reserved test holdout frames before exporting so cross-split deduplication and guard gaps protect the test split ({s.unreviewedTestImages.get().slice(0, 3).map((im) => im.file).join(', ')}{s.unreviewedTestImages.get().length > 3 ? ` +${s.unreviewedTestImages.get().length - 3} more` : ''}).</>
+                      : <>Review or remove reserved test holdout frames in Labeling before exporting so cross-split deduplication and guard gaps protect the test split.</>}
                   </p>
                 </Banner>
               ) : s.randomDiscardsHoldout.get() ? (
-                <Banner
-                  tone="danger" title="Random split discards the untouched test holdout" data-random-holdout-warning=""
-                  actions={() => <Button size="sm" variant="secondary" onclick={() => s.exportSplitStrategy.set('temporal_blocks')}>Switch back to Temporal blocks</Button>}
-                >
+                <Banner tone="danger" title="Random split discards the untouched test holdout" data-random-holdout-warning=""
+                  actions={() => <Button size="sm" variant="secondary" onclick={() => s.exportSplitStrategy.set('temporal_blocks')}>Switch back to Temporal blocks</Button>}>
                   <p class="b-sub">
                     {s.reservedTestTotal.get() > 0
                       ? <>This job has {count(s.reservedTestTotal.get(), 'reserved untouched test frame')}. Random export ignores clip boundaries and test reservations, allowing reserved test frames to enter training with 0 test frames held out.</>
                       : <>This server does not advertise atomic random holdout protection (<code>label_random_holdout_guard</code>). Random export ignores clip boundaries and any concurrently uploaded test reservations, so explicit opt-in is required.</>}
                   </p>
-                  <div class="holdout-optin">
-                    <Switch id={`${uid}-discard-holdout`} label="Retire the untouched test holdout and mix frames randomly into train/val" bind:checked={s.allowRandomDiscardHoldout} disabled={s.exporting.get()} />
-                  </div>
+                  <div class="holdout-optin"><Switch id={`${uid}-discard-holdout`} label="Retire the untouched test holdout and mix frames randomly into train/val" bind:checked={s.allowRandomDiscardHoldout} disabled={s.exporting.get()} /></div>
                 </Banner>
               ) : s.unreviewedTotal.get() > 0 && s.exportReviewedOnly.get() ? (
                 <Banner tone="warn"><span>{count(s.unreviewedTotal.get(), 'unreviewed frame')} will be excluded while Reviewed only is enabled.</span></Banner>
               ) : (
                 <Banner tone="ok" data-review-gate-ready=""><span>All reserved test frames are reviewed. Ready to verify splits and export.</span></Banner>
               )}
-
               <div class="export-controls">
                 <Fields columns={2}>
                   <Field label="Dataset name" for={`${uid}-ds-name`}><Input id={`${uid}-ds-name`} bind:value={s.exportDatasetName} placeholder="e.g. court-reviewed-v1" disabled={s.exporting.get()} /></Field>
@@ -160,16 +141,12 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                   <Switch label="Verify dHash collisions with 64×36 local luma" hint="Keep distinct fixed-camera motion frames while blocking real duplicates." bind:checked={s.exportDedupLocalLuma} disabled={s.exporting.get()} />
                 </Fields>
               </div>
-
               {s.previewError.get() ? (
                 <ErrorState error={s.previewError.get()} title="Could not preview dataset split" retry={() => s.refreshJobPreview()} compact />
               ) : s.splitPreview.get() ? (
                 <div class="preview-card" data-split-preview>
                   <div class="preview-head">
-                    <div class="preview-title">
-                      <h3 class="group-label">{isTemporal.get() ? 'Live leakage-safe split preview' : 'Live random split preview'}</h3>
-                      {s.previewLoading.get() ? <Badge tone="neutral">Updating…</Badge> : null}
-                    </div>
+                    <div class="preview-title"><h3 class="group-label">{isTemporal.get() ? 'Live leakage-safe split preview' : 'Live random split preview'}</h3>{s.previewLoading.get() ? <Badge tone="neutral">Updating…</Badge> : null}</div>
                     <Meta>
                       <span>{num(s.splitPreview.get()!.eligible_images)} eligible of {num(s.splitPreview.get()!.total_images)}</span>
                       {s.splitPreview.get()!.min_cross_split_gap_s != null ? <span>Min cross-split gap {s.splitPreview.get()!.min_cross_split_gap_s!.toFixed(1)} s</span> : null}
@@ -180,41 +157,22 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
                     <Stat size="sm" label="Train" value={num(s.splitPreview.get()!.train_images)} sub={s.splitPreview.get()!.train_clips?.join(', ') || 'Clips auto'} />
                     <Stat size="sm" label="Val" value={num(s.splitPreview.get()!.val_images)} sub={s.splitPreview.get()!.val_clips?.join(', ') || '—'} />
                     <Stat size="sm" label="Test (untouched)" value={num(s.splitPreview.get()!.test_images)} sub={s.splitPreview.get()!.test_clips?.join(', ') || '—'} />
-                    <Stat
-                      size="sm" label="Excluded"
-                      value={num(s.splitPreview.get()!.excluded_unreviewed + s.splitPreview.get()!.excluded_unlabeled + s.splitPreview.get()!.excluded_near_duplicates + s.splitPreview.get()!.excluded_guard_gap)}
-                      sub={`${num(s.splitPreview.get()!.excluded_unreviewed)} unrev · ${num(s.splitPreview.get()!.excluded_near_duplicates)} dup · ${num(s.splitPreview.get()!.excluded_guard_gap)} gap`}
-                    />
+                    <Stat size="sm" label="Excluded" value={num(s.splitPreview.get()!.excluded_unreviewed + s.splitPreview.get()!.excluded_unlabeled + s.splitPreview.get()!.excluded_near_duplicates + s.splitPreview.get()!.excluded_guard_gap)} sub={`${num(s.splitPreview.get()!.excluded_unreviewed)} unrev · ${num(s.splitPreview.get()!.excluded_near_duplicates)} dup · ${num(s.splitPreview.get()!.excluded_guard_gap)} gap`} />
                   </KpiStrip>
-                  {s.splitPreview.get()!.warnings?.length ? (
-                    <ul class="preview-warnings"><For each={s.splitPreview.get()!.warnings!} key={(w) => w}>{(w) => <li>{w()}</li>}</For></ul>
-                  ) : null}
+                  {s.splitPreview.get()!.warnings?.length ? <ul class="preview-warnings"><For each={s.splitPreview.get()!.warnings!} key={(w) => w}>{(w) => <li>{w()}</li>}</For></ul> : null}
                 </div>
               ) : null}
-
               {s.exportError.get() ? <ErrorState error={s.exportError.get()} title="Dataset export refused" compact /> : null}
-
               {s.exportedDataset.get() ? (
-                <Banner
-                  tone="ok" title={`Exported dataset: ${s.exportedDataset.get()!.name}`} data-exported-dataset=""
-                  actions={() => <Button size="sm" variant="ghost" iconRight={ExternalLink} href={href(`/datasets/${s.exportedDataset.get()!.id}`)}>Open dataset</Button>}
-                >
-                  <Meta>
-                    <span>{num(s.exportedDataset.get()!.splits.train)} train</span>
-                    <span>{num(s.exportedDataset.get()!.splits.val)} val</span>
-                    <span>{num(s.exportedDataset.get()!.splits.test)} test</span>
-                  </Meta>
+                <Banner tone="ok" title={`Exported dataset: ${s.exportedDataset.get()!.name}`} data-exported-dataset="" actions={() => <Button size="sm" variant="ghost" iconRight={ExternalLink} href={href(`/datasets/${s.exportedDataset.get()!.id}`)}>Open dataset</Button>}>
+                  <Meta><span>{num(s.exportedDataset.get()!.splits.train)} train</span><span>{num(s.exportedDataset.get()!.splits.val)} val</span><span>{num(s.exportedDataset.get()!.splits.test)} test</span></Meta>
                 </Banner>
               ) : null}
-
-              <StepAction reason={exportGateReason.get()} loading={s.exporting.get()} variant={s.exportedDataset.get() ? 'secondary' : 'primary'} icon={Database} data-export-dataset onclick={() => void s.exportReviewedDataset()}>
-                Export reviewed dataset
-              </StepAction>
+              <StepAction reason={exportGateReason.get()} loading={s.exporting.get()} variant={s.exportedDataset.get() ? 'secondary' : 'primary'} icon={Database} data-export-dataset onclick={() => void s.exportReviewedDataset()}>Export reviewed dataset</StepAction>
             </>
           ) : null}
         </div>
       </Panel>
-
       <Panel title="2. Fine-tune configuration & explicit launch">
         <div class="stack">
           <Fields columns={2}>
@@ -228,14 +186,9 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
             <NumberField label="Learning rate (lr0)" id={`${uid}-lr0`} min={0.00001} max={1} step={0.0001} value={s.fineTuneLr0} disabled={s.startingRun.get()} />
           </Fields>
           <ChoiceField label="Device" id={`${uid}-device`} value={s.fineTuneDevice} options={deviceOptions.get()} disabled={s.startingRun.get()} />
-
           {s.fineTuneClassMismatch.get() ? <Banner tone="warn" data-finetune-class-warning=""><span>{s.fineTuneClassMismatch.get()}</span></Banner> : null}
           {s.startRunError.get() ? <ErrorState error={s.startRunError.get()} title="Could not start fine-tuning run" compact /> : null}
-
-          <StepAction reason={fineTuneGateReason.get()} loading={s.startingRun.get()} showBusyReason variant={s.exportedDataset.get() ? 'primary' : 'secondary'} icon={Play} data-open-finetune-confirm onclick={() => s.requestFineTuneConfirmation()}>
-            Review & start fine-tune
-          </StepAction>
-
+          <StepAction reason={fineTuneGateReason.get()} loading={s.startingRun.get()} showBusyReason variant={s.exportedDataset.get() ? 'primary' : 'secondary'} icon={Play} data-open-finetune-confirm onclick={() => s.requestFineTuneConfirmation()}>Review & start fine-tune</StepAction>
           {s.activeRun.get() ? (
             <div class="run-tracker" data-active-run>
               <div class="run-head">
@@ -260,18 +213,8 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
           ) : null}
         </div>
       </Panel>
-
-      <Dialog
-        bind:open={s.confirmFineTuneOpen} title="Confirm fine-tuning run"
-        description="Training starts only after your confirmation. Review the dataset splits, base checkpoint, and schedule below."
-        onclose={() => s.cancelFineTuneConfirmation()}
-        footer={() => (
-          <>
-            <Button variant="ghost" data-cancel-finetune onclick={() => s.cancelFineTuneConfirmation()}>Cancel</Button>
-            <Button variant="primary" icon={Play} data-confirm-finetune onclick={() => void s.confirmAndStartFineTune()}>Start fine-tuning</Button>
-          </>
-        )}
-      >
+      <Dialog bind:open={s.confirmFineTuneOpen} title="Confirm fine-tuning run" description="Training starts only after your confirmation. Review the dataset splits, base checkpoint, and schedule below." onclose={() => s.cancelFineTuneConfirmation()}
+        footer={() => (<><Button variant="ghost" data-cancel-finetune onclick={() => s.cancelFineTuneConfirmation()}>Cancel</Button><Button variant="primary" icon={Play} data-confirm-finetune onclick={() => void s.confirmAndStartFineTune()}>Start fine-tuning</Button></>)}>
         {s.pendingTrainConfig.get() && s.pendingLaunchContext.get() ? (
           <dl class="confirm-summary" data-finetune-confirm-summary>
             <div><dt>Run name</dt><dd>{s.pendingTrainConfig.get()!.name}</dd></div>

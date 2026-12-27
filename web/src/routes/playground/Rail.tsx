@@ -259,7 +259,6 @@ export function PhoneDetails(props: {
 }
 
 css`
-  .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
   :global([data-theme='light']) .sw { box-shadow: inset 0 0 0 1px #0a0e1433; }
   .r-sliders, .pg-rail, .ab-rail { display: grid; gap: var(--space-4); }
   .r-sliders > span { display: block; }
@@ -326,7 +325,6 @@ css`
   .discs { display: grid; gap: var(--space-2); order: 3; }
   .disc { border: 1px solid var(--line-panel); border-radius: var(--radius-lg); background: var(--bg-panel); }
   .disc summary { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; padding: 0 var(--space-4); list-style: none; cursor: pointer; border-radius: inherit; }
-  .disc summary::-webkit-details-marker { display: none; }
   .disc summary :global(svg) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
   .disc[open] summary :global(svg) { transform: rotate(90deg); }
   .disc-title { font-weight: var(--weight-medium); }

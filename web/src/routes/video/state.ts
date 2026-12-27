@@ -21,7 +21,7 @@ import {
   createHtmlVideoFrameSource, createServerFrameDetector, createWasmFrameDetector, scanVideoClips, uniqueClipName,
   type FrameDetector, type ScanProgress, type ScanVideoResult, type SelectedVideoFrame, type VideoFrameSource,
 } from '$lib/video/scanner';
-import { isNotImplemented } from '../routeUi';
+import { isNotImplemented, useSystem } from '../routeUi';
 import { labelUnavailable } from '../label/Dialogs';
 import { probeVideoFrameStep } from '../playground/media';
 import { alignCompareBoxesToPrimary, classesMatchExactOrder, countSharedClassNames, resolveUploadClassMapping, type UploadClassMappingResult } from './classMap';
@@ -51,7 +51,7 @@ export function createVideoActiveLearningState() {
   const step = signal<VideoStep>('footage'), handoffNote = signal<string | null>(null);
 
   // Server resources & capability confirmation
-  const system = new Resource((s) => hub.api.system(s)), saw501 = signal(false);
+  const system = useSystem(), saw501 = signal(false);
   effect(() => { void hub.epoch; void hub.back; saw501.set(false); });
   const noLabel = computed(() => labelUnavailable(system.data) || saw501.get());
   const models = modelsResource(), datasets = new Resource((s) => hub.api.datasets(s));

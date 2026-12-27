@@ -10,14 +10,13 @@ import Sparkles from '$icons/sparkles';
 import Square from '$icons/square';
 import Trash from '$icons/trash-2';
 import WifiOff from '$icons/wifi-off';
-import { computed, css, effect, For, MediaQuery, onCleanup, onDocument, onWindow, signal, untrack } from 'fw';
+import { computed, css, effect, For, onCleanup, onDocument, onWindow, signal, untrack } from 'fw';
 import { lastKnown, Now } from '$lib/api/freshness';
 import { hub } from '$lib/api/index';
 import type { Bench, BenchEntry, BenchLoop, BenchPlan, Dataset, LabelJob } from '$lib/api/types';
 import { clonePlan, editedPlanError, planCondition, samePlan, unreadableWeight } from '$lib/bench/plan';
 import { isEntryActive, isGeneratedBenchSource, isLoopActive, planEditable } from '$lib/bench/rules';
 import Sparkline from '$lib/charts/Sparkline';
-import { media } from '$lib/design/tokens';
 import { ago, date, num, sentence } from '$lib/format';
 import { isTyping } from '$lib/keys';
 import { href, router } from '$lib/router';
@@ -56,7 +55,7 @@ import NewLoopDialog from './bench/NewLoopDialog';
 import PlanTab, { DesignDialog } from './bench/PlanTab';
 import { classesText, entriesText, entryStatus, FINGERPRINT_HELP, FROZEN, imagesText, loopStatus, scoreText, shortFingerprint, sourceKind, sourcePath, VERDICT } from './bench/words';
 import { AgentChoice } from './label/agentChoice';
-import { tickingNow } from './routeUi';
+import { tickingNow, usePhone, useRouteParam } from './routeUi';
 
 type Tab = 'leaderboard' | 'conditions' | 'loops';
 
@@ -135,7 +134,7 @@ function LoopsTab(props: { bench: Bench; loops: readonly BenchLoop[]; entries: r
 
 export default function Benchmark() {
   const clock = tickingNow();
-  const id = computed(() => router.route.params.id ?? '');
+  const id = useRouteParam();
   const tab = computed<Tab>(() => { const t = router.route.query.get('tab'); return t === 'conditions' || t === 'loops' ? t : 'leaderboard'; });
   effect(() => {
     const l = router.route.query.get('loop');
@@ -143,12 +142,8 @@ export default function Benchmark() {
       router.go(`/benchmarks/${encodeURIComponent(id.get())}/loops/${encodeURIComponent(l)}`, { replace: true });
   });
 
-  const { live, entryLabel, unsupported, whenBench } = useBenchLive(() => id.get());
-  const catalog = whenBench((s) => hub.api.benchCatalog(s));
-  const agents = whenBench((s) => hub.api.labelAgents(s), { labelOnly: true });
-  const models = whenBench((s) => hub.api.models(s));
-  const datasets = whenBench((s) => hub.api.datasets(s));
-  const jobs = whenBench((s) => hub.api.labelJobs(s), { labelOnly: true });
+  const { live, entryLabel, unsupported, auxResources } = useBenchLive(() => id.get());
+  const { catalog, agents, models, datasets, jobs } = auxResources();
   const choice = new AgentChoice(() => agents.data);
   const bench = computed(() => live.bench);
 
@@ -321,7 +316,7 @@ export default function Benchmark() {
     catch { toast.error(new Error('The browser blocked clipboard access.'), 'Could not copy the fingerprint'); }
   }
 
-  const phone = new MediaQuery(media.phone, false), now = new Now(() => live.lost !== null);
+  const phone = usePhone(), now = new Now(() => live.lost !== null);
   const offline = computed(() => isDisconnected(live.error) || isDisconnected(live.resyncError));
   const addWhy = computed(() => (offline.get() ? OFFLINE_REASON : unsaved.get() ? 'Save or discard the plan’s changes first' : null));
   const designWhy = computed(() => (!bench.get() ? null : !editable.get() ? FROZEN : null));
@@ -404,16 +399,9 @@ export default function Benchmark() {
             )}
             sub={() => (
               <Meta>
-                <span>
-                  {sourceKnown.get() ? <a class="link" href={href(sourcePath(b().source))}>{b().source_name}</a> : (
-                    <><span title={sourceKnown.get() === false ? 'No longer on this server; the benchmark keeps its own copy of the images.' : undefined}>{b().source_name}</span>{sourceKnown.get() === false ? <Note text="deleted since" /> : null}</>
-                  )}
-                </span>
-                <span>{sourceKind(b().source)}</span>
-                <span class="num">{imagesText(b().images)}</span>
-                <span class="num">{num(b().boxes)} boxes</span>
-                <span class="num">{classesText(b().classes.length)}</span>
-                <span class="faint" title={date(b().created)}>made {ago(b().created, clock.get())}</span>
+                <span>{sourceKnown.get() ? <a class="link" href={href(sourcePath(b().source))}>{b().source_name}</a> : <><span title={sourceKnown.get() === false ? 'No longer on this server; the benchmark keeps its own copy of the images.' : undefined}>{b().source_name}</span>{sourceKnown.get() === false ? <Note text="deleted since" /> : null}</>}</span>
+                <span>{sourceKind(b().source)}</span><span class="num">{imagesText(b().images)}</span><span class="num">{num(b().boxes)} boxes</span>
+                <span class="num">{classesText(b().classes.length)}</span><span class="faint" title={date(b().created)}>made {ago(b().created, clock.get())}</span>
               </Meta>
             )}
             subPhone={() => <span class="num">{imagesText(b().images)} · {entriesText(b().entries)}</span>}
@@ -425,9 +413,7 @@ export default function Benchmark() {
                       <>
                         {tab.get() === 'leaderboard' ? <span class="cmp-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</span> : null}
                         {selected.get().length > 0 ? <Button variant="ghost" size="sm" onclick={clearSelection} aria-label="Clear selection">Clear</Button> : null}
-                        <Gate reason={compareReason(selected.get().length)}>
-                          {(why) => <Button variant={comparing.get() ? 'primary' : 'secondary'} icon={GitCompare} disabled={!!why()} aria-describedby={why()} href={comparing.get() ? href(comparePath(b().id, selected.get(), board.get())) : undefined}>Compare{selected.get().length ? <span class="num count">{selected.get().length}</span> : null}</Button>}
-                        </Gate>
+                        <Gate reason={compareReason(selected.get().length)}>{(why) => <Button variant={comparing.get() ? 'primary' : 'secondary'} icon={GitCompare} disabled={!!why()} aria-describedby={why()} href={comparing.get() ? href(comparePath(b().id, selected.get(), board.get())) : undefined}>Compare{selected.get().length ? <span class="num count">{selected.get().length}</span> : null}</Button>}</Gate>
                       </>
                     ) : null}
                     {addWhy.get() && addWhy.get() !== OFFLINE_REASON ? <span class="cmp-hint" data-gate-why>{addWhy.get()}</span> : null}
@@ -439,26 +425,18 @@ export default function Benchmark() {
             )}
           >
             <div class="about">
-              {b().description.trim() ? <p class="desc">{b().description}</p> : (
-                <p class="desc none">No description yet. Say where the camera is and what makes the job hard: an agent designing the plan reads it. <button type="button" class="inline" onclick={() => editOpen.set(true)}>Add a description</button></p>
-              )}
+              {b().description.trim() ? <p class="desc">{b().description}</p> : <p class="desc none">No description yet. Say where the camera is and what makes the job hard: an agent designing the plan reads it. <button type="button" class="inline" onclick={() => editOpen.set(true)}>Add a description</button></p>}
               <div class="fp">
                 <InfoButton label="What the fingerprint is for" trigger={() => <>Fingerprint</>} text={FINGERPRINT_HELP} />
                 <span title={b().fingerprint}><Ident value={shortFingerprint(b().fingerprint)} /></span>
                 <Button variant="ghost" size="sm" icon={Copy} aria-label="Copy the fingerprint" onclick={copyFingerprint} />
               </div>
             </div>
-            <div class="tabs">
-              <Tabs
-                label="Benchmark views" idPrefix="bn-tab" value={tab.get()} onchange={(t) => setQuery({ tab: t === 'leaderboard' ? null : t })}
-                tabs={[{ value: 'leaderboard', label: 'Leaderboard', meta: String(live.entries.length) }, { value: 'conditions', label: 'Conditions', meta: String(b().plan.conditions.length) }, { value: 'loops', label: 'Loops', meta: String(live.loops.length) }]}
-              />
-            </div>
+            <div class="tabs"><Tabs label="Benchmark views" idPrefix="bn-tab" value={tab.get()} onchange={(t) => setQuery({ tab: t === 'leaderboard' ? null : t })} tabs={[{ value: 'leaderboard', label: 'Leaderboard', meta: String(live.entries.length) }, { value: 'conditions', label: 'Conditions', meta: String(b().plan.conditions.length) }, { value: 'loops', label: 'Loops', meta: String(live.loops.length) }]} /></div>
             <div id="bn-tab-panel" role="tabpanel" aria-labelledby={`bn-tab-${tab.get()}`} class="panel">
               {tab.get() === 'conditions' ? (
-                catalog.data ? (
-                  <PlanTab bench={b()} editable={editable.get()} catalog={catalog.data} agents={agents.data} bind:draft={draft} bind:typed={typed} error={planWhy.get()} elsewhere={elsewhere.get()} dirty={dirty.get()} hasUnreadable={hasUnreadable.get()} saving={saving.get()} onsave={() => void savePlan()} ondiscard={discard} ondesign={() => designOpen.set(true)} designWhy={designWhy.get()} />
-                ) : catalog.error ? <ErrorState error={catalog.error} title="Could not load the conditions" retry={() => catalog.refresh()} /> : <Skeleton h="480px" r="var(--radius-lg)" />
+                catalog.data ? <PlanTab bench={b()} editable={editable.get()} catalog={catalog.data} agents={agents.data} bind:draft={draft} bind:typed={typed} error={planWhy.get()} elsewhere={elsewhere.get()} dirty={dirty.get()} hasUnreadable={hasUnreadable.get()} saving={saving.get()} onsave={() => void savePlan()} ondiscard={discard} ondesign={() => designOpen.set(true)} designWhy={designWhy.get()} />
+                  : catalog.error ? <ErrorState error={catalog.error} title="Could not load the conditions" retry={() => catalog.refresh()} /> : <Skeleton h="480px" r="var(--radius-lg)" />
               ) : tab.get() === 'loops' ? (
                 <LoopsTab bench={b()} loops={live.loops} entries={live.entries} datasets={datasets.data} jobs={jobs.data} onnew={() => loopOpen.set(true)} offline={offline.get()} />
               ) : (
@@ -500,13 +478,11 @@ css`
   .fp { flex-shrink: 0; display: flex; align-items: center; gap: var(--space-2); height: var(--control-md); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .tabs { margin-bottom: calc(var(--space-1) * -1); }
   .panel { display: grid; gap: var(--space-5); min-width: 0; }
-  .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .sk-head, .sk-name { display: grid; gap: var(--space-2); }
+  .sk-name { display: grid; gap: var(--space-2); }
   .sk-tabs { display: flex; gap: var(--space-5); padding-bottom: var(--space-3); border-bottom: 1px solid var(--line-subtle); }
   .sk-board { border: 1px solid var(--line-panel); border-radius: var(--radius-lg); background: var(--bg-panel); }
   .sk-title { display: flex; align-items: center; height: 40px; padding: 0 var(--space-4); }
   .sk-row { display: grid; grid-template-columns: minmax(0, 1fr) 40px 66px minmax(0, 200px); align-items: center; gap: var(--space-6); height: 48px; padding: 0 var(--space-4); border-top: 1px solid var(--line-subtle); }
-  .scroll { overflow-x: auto; }
   .name { display: block; color: var(--text-primary); }
   .loops td.lead { max-width: 0; white-space: normal; }
   .cause { display: block; margin-top: 2px; white-space: normal; max-inline-size: var(--measure-dialog); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
@@ -523,12 +499,10 @@ css`
   @media (max-width: 767px) {
     .sk-row { grid-template-columns: minmax(0, 1fr) 40px; height: 56px; }
     .sk-row > :global(:nth-child(3)), .sk-plot, .scroll { display: none; }
-    .why { flex-basis: 100%; }
     .rows { display: block; }
     .rows li + li { border-top: 1px solid var(--line-subtle); }
     .m-row { display: flex; align-items: center; gap: var(--space-3); width: 100%; min-height: 56px; padding: var(--space-2) var(--space-4); text-align: left; }
     .m-row:active { background: var(--bg-hover); }
-    .m-main { flex: 1; min-width: 0; display: grid; }
     .rows .name { font-weight: var(--weight-medium); }
     .m-cause, .m-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
     .m-side { flex-shrink: 0; }

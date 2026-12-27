@@ -375,7 +375,6 @@ css`
     .inst { display: none; }
     .m-rows { display: block; }
     .m-row { display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
-    .m-main { flex: 1; min-width: 0; display: grid; }
     .m-row .gpu { font-weight: var(--weight-medium); }
     .m-row.ended .gpu { font-weight: var(--weight-regular); }
     .m-row a { color: inherit; text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }

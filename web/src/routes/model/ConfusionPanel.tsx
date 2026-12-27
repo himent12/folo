@@ -209,10 +209,8 @@ css`
   .rl-pct { text-align: right; color: var(--text-primary); font-weight: var(--weight-medium); }
   .cm-notes { display: grid; gap: var(--space-2); max-inline-size: var(--measure); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .how summary { display: inline-flex; align-items: center; gap: var(--space-1); min-height: 24px; list-style: none; cursor: pointer; color: var(--text-tertiary); border-radius: var(--radius-sm); }
-  .how summary::-webkit-details-marker { display: none; }
   .how summary :global(svg) { transform: rotate(-90deg); transition: transform var(--dur-fast) var(--ease-standard); }
   .how[open] summary :global(svg) { transform: none; }
   .how-body { display: grid; gap: var(--space-2); padding-top: var(--space-1); color: var(--text-tertiary); }
   @media (pointer: coarse) { .rl-row { height: 44px; } .how summary { min-height: 44px; } }
-  .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
 `;

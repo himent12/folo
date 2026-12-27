@@ -80,64 +80,39 @@ describe('LineChart keyboard and touch', () => {
 });
 
 describe('LineChart pick, ticks, annotations, end labels, marks, and perf', () => {
+  const axisX = (svg: Element, frac: number) => {
+    const a = svg.querySelector('.axis')!, [x1, x2] = [Number(a.getAttribute('x1')), Number(a.getAttribute('x2'))];
+    return x1 + frac * (x2 - x1);
+  };
+  const legendVals = (t: Element) => [...t.querySelectorAll('.legend .val')].map((el) => el.textContent);
+  const badSvg = (svg: Element) => svg.innerHTML.includes('NaN') || svg.innerHTML.includes('Infinity');
+
   it('keeps gap boundaries in line, area, labels and pinned readings without sampling the cursor', () => {
     const missing = { id: 'a', label: 'A', color: 'red', area: true, points: pts((x) => x >= 4000 && x < 6000 ? NaN : 1, 10_000) };
     const other = { id: 'b', label: 'B', color: 'blue', points: pts((x) => x / 10_000, 10_000) };
-    const { target, svg } = env.mountChart(() => (
-      <LineChart label="rollout" series={[missing, other]} endLabels xDomain={[0, 10_000]} valueFormat={(v) => v.toFixed(4)} />
-    ), { width: 720 });
+    const { target, svg } = env.mountChart(() => <LineChart label="rollout" series={[missing, other]} endLabels xDomain={[0, 10_000]} valueFormat={(v) => v.toFixed(4)} />, { width: 720 });
     const paths = [...svg.querySelectorAll('.line')].map((l) => l.getAttribute('d')!);
-    for (const d of [paths[0]!, svg.querySelector('.area')!.getAttribute('d')!]) {
-      expect(d.match(/M/g)).toHaveLength(2);
-      expect(d).not.toMatch(/NaN|Infinity/);
-    }
+    for (const d of [paths[0]!, svg.querySelector('.area')!.getAttribute('d')!]) expect([d.match(/M/g)?.length, /NaN|Infinity/.test(d)]).toEqual([2, false]);
     expect(placed.vertices).toBe(paths.join('').match(/[ML]/g)!.length);
-    const values = () => [...target.querySelectorAll('.legend .val')].map((el) => el.textContent);
-    const axis = svg.querySelector('.axis')!;
-    const mid = (Number(axis.getAttribute('x1')) + Number(axis.getAttribute('x2'))) / 2;
-    tapAt(svg, mid);
-    expect(svg.querySelector('.cursor.pinned')).not.toBeNull();
-    expect(svg.querySelectorAll('.dot')).toHaveLength(1);
-    expect(values()).toEqual(['—', '0.5000']);
-    sendKey(svg, 'ArrowRight');
-    expect(values()).toEqual(['—', '0.5001']);
+    tapAt(svg, axisX(svg, 0.5));
+    expect([!!svg.querySelector('.cursor.pinned'), svg.querySelectorAll('.dot').length, legendVals(target)]).toEqual([true, 1, ['—', '0.5000']]);
+    sendKey(svg, 'ArrowRight'); expect(legendVals(target)).toEqual(['—', '0.5001']);
   });
 
   it('keeps hover, touch pin, and dashes when every series is missing at the cursor', async () => {
     const single = [{ id: 'psnr', label: 'PSNR', color: 'red', points: [{ x: 1, y: 28 }, { x: 4, y: NaN }, { x: 8, y: 24 }, { x: 16, y: 20 }] }];
-    const s1 = env.mountChart(() => (
-      <LineChart label="psnr" series={single} xTitle={(x) => `${x}-step`} valueFormat={(v) => `${v.toFixed(1)} dB`} />
-    ), { width: 640 });
+    const s1 = env.mountChart(() => <LineChart label="psnr" series={single} xTitle={(x) => `${x}-step`} valueFormat={(v) => `${v.toFixed(1)} dB`} />, { width: 640 });
     await Promise.resolve();
-    const axis1 = s1.svg.querySelector('.axis')!;
-    const [x1, x2] = [Number(axis1.getAttribute('x1')), Number(axis1.getAttribute('x2'))];
-    const gapPx = x1 + ((4 - 1) / (16 - 1)) * (x2 - x1);
-    const val1 = () => s1.target.querySelector('.legend .val')!.textContent;
+    const gapPx = axisX(s1.svg, (4 - 1) / (16 - 1)), val1 = () => s1.target.querySelector('.legend .val')!.textContent;
     expect(val1()).toBe('20.0 dB');
-
     sendPtr(s1.svg, 'pointermove', { clientX: gapPx, clientY: 50 });
-    expect([
-      s1.target.querySelector('.legend .at')?.textContent,
-      val1(),
-      s1.svg.querySelectorAll('.dot').length,
-      Number.isFinite(Number(s1.svg.querySelector('.cursor')?.getAttribute('x1'))),
-      s1.svg.innerHTML.includes('NaN') || s1.svg.innerHTML.includes('Infinity'),
-    ]).toEqual(['4-step', '—', 0, true, false]);
-    sendPtr(s1.svg, 'pointerleave');
-    expect([val1(), s1.svg.querySelector('.cursor')]).toEqual(['20.0 dB', null]);
-
+    expect([s1.target.querySelector('.legend .at')?.textContent, val1(), s1.svg.querySelectorAll('.dot').length, Number.isFinite(Number(s1.svg.querySelector('.cursor')?.getAttribute('x1'))), badSvg(s1.svg)]).toEqual(['4-step', '—', 0, true, false]);
+    sendPtr(s1.svg, 'pointerleave'); expect([val1(), s1.svg.querySelector('.cursor')]).toEqual(['20.0 dB', null]);
     tapAt(s1.svg, gapPx);
-    expect([
-      s1.svg.querySelector('.cursor.pinned') !== null,
-      s1.target.querySelector('.legend .at')?.textContent,
-      val1(),
-      s1.svg.querySelectorAll('.dot').length,
-      s1.svg.innerHTML.includes('NaN') || s1.svg.innerHTML.includes('Infinity'),
-    ]).toEqual([true, '4-step', '—', 0, false]);
+    expect([s1.svg.querySelector('.cursor.pinned') !== null, s1.target.querySelector('.legend .at')?.textContent, val1(), s1.svg.querySelectorAll('.dot').length, badSvg(s1.svg)]).toEqual([true, '4-step', '—', 0, false]);
     tapAt(s1.svg, Number(s1.svg.querySelector('.cursor')!.getAttribute('x1')));
     expect([s1.svg.querySelector('.cursor'), val1()]).toEqual([null, '20.0 dB']);
-    await sendKeyAsync(s1.svg, 'Home');
-    await sendKeyAsync(s1.svg, 'ArrowRight');
+    await sendKeyAsync(s1.svg, 'Home'); await sendKeyAsync(s1.svg, 'ArrowRight');
     expect([s1.target.querySelector('.legend .at')?.textContent, val1()]).toEqual(['8-step', '24.0 dB']);
     env.reset();
 
@@ -145,109 +120,52 @@ describe('LineChart pick, ticks, annotations, end labels, marks, and perf', () =
       { id: 'h1', label: '1-step', color: 'red', points: pts((x) => x >= 40 && x < 60 ? NaN : 25 + x / 100, 100) },
       { id: 'h4', label: '4-step', color: 'blue', points: pts((x) => x >= 40 && x < 60 ? NaN : 20 + x / 100, 100) },
     ];
-    const s2 = env.mountChart(() => (
-      <LineChart label="rollout" series={both} xDomain={[0, 150]} valueFormat={(v) => v.toFixed(2)} />
-    ), { width: 640 });
-    const axis2 = s2.svg.querySelector('.axis')!;
-    const [a1, a2] = [Number(axis2.getAttribute('x1')), Number(axis2.getAttribute('x2'))];
-    const allGapPx = a1 + (50 / 150) * (a2 - a1);
-    const futurePx = a1 + (130 / 150) * (a2 - a1);
-    const vals2 = () => [...s2.target.querySelectorAll('.legend .val')].map((el) => el.textContent);
-    expect(vals2()).toEqual(['25.99', '20.99']);
-
+    const s2 = env.mountChart(() => <LineChart label="rollout" series={both} xDomain={[0, 150]} valueFormat={(v) => v.toFixed(2)} />, { width: 640 });
+    const allGapPx = axisX(s2.svg, 50 / 150), futurePx = axisX(s2.svg, 130 / 150);
+    expect(legendVals(s2.target)).toEqual(['25.99', '20.99']);
     sendPtr(s2.svg, 'pointermove', { clientX: allGapPx, clientY: 50 });
-    expect([
-      s2.target.querySelector('.legend .at')?.textContent,
-      vals2(),
-      s2.svg.querySelectorAll('.dot').length,
-      s2.svg.innerHTML.includes('NaN') || s2.svg.innerHTML.includes('Infinity'),
-    ]).toEqual(['50', ['—', '—'], 0, false]);
-
-    tapAt(s2.svg, allGapPx);
-    expect([s2.svg.querySelector('.cursor.pinned') !== null, vals2(), s2.svg.querySelectorAll('.dot').length]).toEqual([true, ['—', '—'], 0]);
-    sendKey(document, 'Escape', { bubbles: false });
-    expect([s2.svg.querySelector('.cursor'), vals2()]).toEqual([null, ['25.99', '20.99']]);
-
+    expect([s2.target.querySelector('.legend .at')?.textContent, legendVals(s2.target), s2.svg.querySelectorAll('.dot').length, badSvg(s2.svg)]).toEqual(['50', ['—', '—'], 0, false]);
+    tapAt(s2.svg, allGapPx); expect([s2.svg.querySelector('.cursor.pinned') !== null, legendVals(s2.target), s2.svg.querySelectorAll('.dot').length]).toEqual([true, ['—', '—'], 0]);
+    sendKey(document, 'Escape', { bubbles: false }); expect([s2.svg.querySelector('.cursor'), legendVals(s2.target)]).toEqual([null, ['25.99', '20.99']]);
     // Outside every series' x-span (e.g. untrained future) still refuses to pin and shows latest values.
-    tapAt(s2.svg, futurePx);
-    expect([s2.svg.querySelector('.cursor'), vals2()]).toEqual([null, ['25.99', '20.99']]);
+    tapAt(s2.svg, futurePx); expect([s2.svg.querySelector('.cursor'), legendVals(s2.target)]).toEqual([null, ['25.99', '20.99']]);
     env.reset();
 
-    // When one series has an explicit gap closer to the cursor than another series' finite reading,
-    // keep the cursor at the gap x so the title and dashed reading match the hovered position.
-    const staggered = [
-      { id: 'a', label: 'A', color: 'red', points: [{ x: 1, y: 28 }, { x: 2, y: NaN }, { x: 3, y: 24 }] },
-      { id: 'b', label: 'B', color: 'blue', points: [{ x: 1, y: 25 }, { x: 3, y: 21 }] },
-    ];
-    const s3 = env.mountChart(() => (
-      <LineChart label="staggered" series={staggered} xTitle={(x) => `Epoch ${x}`} valueFormat={(v) => v.toFixed(0)} />
-    ), { width: 640 });
-    const axis3 = s3.svg.querySelector('.axis')!;
-    const mid3 = (Number(axis3.getAttribute('x1')) + Number(axis3.getAttribute('x2'))) / 2;
-    tapAt(s3.svg, mid3);
-    expect([
-      s3.svg.querySelector('.cursor.pinned') !== null,
-      s3.target.querySelector('.legend .at')?.textContent,
-      [...s3.target.querySelectorAll('.legend .val')].map((el) => el.textContent),
-      s3.svg.querySelectorAll('.dot').length,
-    ]).toEqual([true, 'Epoch 2', ['—', '25'], 1]);
+    // Explicit gap closer to the cursor than another series' finite reading keeps the cursor at the gap x.
+    const staggered = [{ id: 'a', label: 'A', color: 'red', points: [{ x: 1, y: 28 }, { x: 2, y: NaN }, { x: 3, y: 24 }] }, { id: 'b', label: 'B', color: 'blue', points: [{ x: 1, y: 25 }, { x: 3, y: 21 }] }];
+    const s3 = env.mountChart(() => <LineChart label="staggered" series={staggered} xTitle={(x) => `Epoch ${x}`} valueFormat={(v) => v.toFixed(0)} />, { width: 640 });
+    tapAt(s3.svg, axisX(s3.svg, 0.5));
+    expect([s3.svg.querySelector('.cursor.pinned') !== null, s3.target.querySelector('.legend .at')?.textContent, legendVals(s3.target), s3.svg.querySelectorAll('.dot').length]).toEqual([true, 'Epoch 2', ['—', '25'], 1]);
   });
 
-  it('never connects extrema separated within one bucket, even with alternating gaps', () => {
+  it('never connects extrema separated within one bucket and keeps live loss labels aligned with drawn vertices', () => {
     const points = pts((x) => x % 2 === 0 ? 0 : x, 10_000);
-    points[5]!.y = 20_000;
-    points[9999]!.y = 9900; // final reading, neither minimum nor maximum in its bucket
-    const series = [{ id: 'a', label: 'A', color: 'red', points }];
-    const scale = (v: number) => v;
-    const { d } = pathsOf(series, 'linear', 48, { top: 0, left: 0, right: 0, bottom: 0 }, 200, scale, scale, true)[0]!;
-    expect(d).not.toMatch(/L|NaN|Infinity/);
-    expect(d).toContain('M1,1');
-    expect(d).toContain('M5,20000');
-    expect(d).toContain('M9999,9900');
-    expect(d.match(/M/g)!.length).toBeLessThanOrEqual(2 * 32 + 1);
+    points[5]!.y = 20_000; points[9999]!.y = 9900; // final reading, neither minimum nor maximum in its bucket
+    const { d } = pathsOf([{ id: 'a', label: 'A', color: 'red', points }], 'linear', 48, { top: 0, left: 0, right: 0, bottom: 0 }, 200, (v) => v, (v) => v, true)[0]!;
+    expect([/L|NaN|Infinity/.test(d), d.includes('M1,1'), d.includes('M5,20000'), d.includes('M9999,9900'), d.match(/M/g)!.length <= 2 * 32 + 1]).toEqual([false, true, true, true, true]);
+
+    const lp = pts((x) => 1 + x / 10_000, 10_000), loss = (rev: number) => [{ id: 'loss', label: 'loss', color: 'red', points: lp, rev }], series = signal(loss(1));
+    const { target, svg } = env.mountChart(() => <LineChart label="loss" series={series.get()} endLabels xDomain={[0, 12_000]} yDomain={[0, 3]} valueFormat={(y) => y.toFixed(4)} />, { width: 720 });
+    const vertices = () => target.querySelector('.line')!.getAttribute('d')!.match(/[ML]/g)!.length, endY = () => target.querySelector('.end-label')!.getAttribute('y');
+    expect([vertices() < 1_000, placed.vertices]).toEqual([true, vertices()]);
+    sendKey(svg, 'Home'); sendKey(svg, 'ArrowRight');
+    expect(target.querySelector('.legend .val')!.textContent).toBe('1.0001');
+    const before = endY(); lp.push({ x: 10_000, y: 2.5 }); series.set(loss(2)); flushSync();
+    expect([placed.vertices, endY() !== before, target.querySelector('.legend .val')!.textContent]).toEqual([vertices(), true, '1.0001']);
+    sendKey(svg, 'End'); expect(target.querySelector('.legend .val')!.textContent).toBe('2.5000');
   });
 
   it.each([0, NaN])('keeps a loss label beside its anchor across a sampled log gap (%s)', (gap) => {
     const total = { id: 'total', label: 'total', color: 'red', points: pts(() => 1, 8_600) };
     const raw = { id: 'raw', label: 'raw', color: 'grey', ghost: true, points: pts((x) => x >= 8_000 && x < 9_800 ? gap : 1.2, 10_000) };
     const series = signal<Series[]>([raw, total]);
-    const { target } = env.mountChart(() => (
-      <LineChart label="loss" series={series.get()} endLabels endDots yLog yDomain={[0.1, 10]} xDomain={[0, 12_000]} />
-    ), { width: 720 });
+    const { target } = env.mountChart(() => <LineChart label="loss" series={series.get()} endLabels endDots yLog yDomain={[0.1, 10]} xDomain={[0, 12_000]} />, { width: 720 });
     const offset = () => Number(target.querySelector('.end-label')!.getAttribute('y')) - Number(target.querySelector('.end-dot')!.getAttribute('cy'));
-    expect(target.querySelector('.line.ghost')!.getAttribute('d')!.match(/M/g)).toHaveLength(2);
-    expect(offset()).toBe(0);
-
+    expect([target.querySelector('.line.ghost')!.getAttribute('d')!.match(/M/g)?.length, offset()]).toEqual([2, 0]);
     // Identical projected vertices, but only the continuous stroke should displace the label.
     const sparse = [0, 7_999, 9_800, 9_999].map((i) => raw.points[i]!);
-    series.set([{ ...raw, points: sparse }, total]); flushSync();
-    expect(offset()).not.toBe(0);
-    series.set([{ ...raw, points: [...sparse.slice(0, 2), raw.points[8_000]!, ...sparse.slice(2)] }, total]); flushSync();
-    expect(offset()).toBe(0);
-  });
-
-  it('checks loss labels against the drawn vertices while inspecting every step across live appends', () => {
-    const points = pts((x) => 1 + x / 10_000, 10_000);
-    const loss = (rev: number) => [{ id: 'loss', label: 'loss', color: 'red', points, rev }];
-    const series = signal(loss(1));
-    const { target, svg } = env.mountChart(() => (
-      <LineChart label="loss" series={series.get()} endLabels xDomain={[0, 12_000]} yDomain={[0, 3]} valueFormat={(y) => y.toFixed(4)} />
-    ), { width: 720 });
-    const vertices = () => target.querySelector('.line')!.getAttribute('d')!.match(/[ML]/g)!.length;
-    expect(vertices()).toBeLessThan(1_000);
-    expect(placed.vertices).toBe(vertices());
-    sendKey(svg, 'Home');
-    sendKey(svg, 'ArrowRight');
-    expect(target.querySelector('.legend .val')!.textContent).toBe('1.0001');
-    const end = () => target.querySelector('.end-label')!.getAttribute('y');
-    const before = end();
-    points.push({ x: 10_000, y: 2.5 });
-    series.set(loss(2)); flushSync();
-    expect(placed.vertices).toBe(vertices());
-    expect(end()).not.toBe(before);
-    expect(target.querySelector('.legend .val')!.textContent).toBe('1.0001');
-    sendKey(svg, 'End');
-    expect(target.querySelector('.legend .val')!.textContent).toBe('2.5000');
+    series.set([{ ...raw, points: sparse }, total]); flushSync(); expect(offset()).not.toBe(0);
+    series.set([{ ...raw, points: [...sparse.slice(0, 2), raw.points[8_000]!, ...sparse.slice(2)] }, total]); flushSync(); expect(offset()).toBe(0);
   });
 
   it('picks pickable lines, formats linear/log ticks & colliding annotations, and renders end labels, markers, and compositor beats', () => {

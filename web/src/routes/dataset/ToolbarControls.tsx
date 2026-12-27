@@ -197,7 +197,6 @@ css`
   .chip.absent, .ccount, .picker .absent, .n { color: var(--text-tertiary); }
   .chip.active { border-color: var(--text-tertiary); background: var(--bg-active); color: var(--text-primary); }
   .chip-top { display: inline-flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }
-  .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
   .cname { min-width: 0; font-weight: var(--weight-medium); }
   .ccount { flex-shrink: 0; margin-left: auto; }
   .chip.active .ccount { color: var(--text-secondary); }

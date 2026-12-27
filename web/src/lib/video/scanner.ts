@@ -223,19 +223,25 @@ export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: s
   };
 }
 
-/** Adapts server `POST /api/predict` as a `FrameDetector`. */
-export function createServerFrameDetector(api: Pick<Api, 'predict'>, modelId: string, opts?: ServerFrameDetectorOptions): FrameDetector {
-  const encode = opts?.encodeFrame ?? ((f: DecodedVideoFrame) => encodeFrameToJpeg(f, opts?.jpegQuality ?? 0.9));
+function encodedDetector(
+  meta: { modelId?: string; modelName?: string; encodeFrame?: (f: DecodedVideoFrame) => Promise<Blob>; jpegQuality?: number },
+  predict: (blob: Blob, signal?: AbortSignal) => Promise<{ boxes: ScoredBox[] }>,
+): FrameDetector {
+  const encode = meta.encodeFrame ?? ((f: DecodedVideoFrame) => encodeFrameToJpeg(f, meta.jpegQuality ?? 0.9));
   return {
-    modelId, modelName: opts?.modelName,
+    modelId: meta.modelId, modelName: meta.modelName,
     async detect(frame: DecodedVideoFrame, signal?: AbortSignal): Promise<ScoredBox[]> {
       if (signal?.aborted) throw abortError();
       const blob = frame.blob ?? await encode(frame);
       if (signal?.aborted) throw abortError();
-      return (await api.predict({ kind: 'file', file: blob }, { model_id: modelId, conf: opts?.conf, iou: opts?.iou, max_det: opts?.maxDet }, signal)).boxes;
+      return (await predict(blob, signal)).boxes;
     },
   };
 }
+
+/** Adapts server `POST /api/predict` as a `FrameDetector`. */
+export const createServerFrameDetector = (api: Pick<Api, 'predict'>, modelId: string, opts?: ServerFrameDetectorOptions): FrameDetector =>
+  encodedDetector({ modelId, ...opts }, (file, signal) => api.predict({ kind: 'file', file }, { model_id: modelId, conf: opts?.conf, iou: opts?.iou, max_det: opts?.maxDet }, signal));
 
 /** Adapts either a loaded `folo-wasm` `Detector` or `BrowserEngine` as a `FrameDetector`. */
 export function createWasmFrameDetector(opts: WasmFrameDetectorOptions): FrameDetector {
@@ -249,22 +255,13 @@ export function createWasmFrameDetector(opts: WasmFrameDetectorOptions): FrameDe
       },
     };
   }
-  const encode = opts.encodeFrame ?? ((f: DecodedVideoFrame) => encodeFrameToJpeg(f, opts.jpegQuality ?? 0.9));
   const cacheTag = opts.tag?.trim() || (opts.file ? undefined : `video-scan:${opts.modelId}:${++nextWasmTagSeq}`);
-  return {
-    modelId: opts.modelId, modelName: opts.modelName,
-    async detect(frame: DecodedVideoFrame, signal?: AbortSignal): Promise<ScoredBox[]> {
-      if (signal?.aborted) throw abortError();
-      const blob = frame.blob ?? await encode(frame);
-      if (signal?.aborted) throw abortError();
-      return (await opts.engine.predict({
-        modelId: opts.modelId, file: opts.file ?? null, download: opts.download, tag: cacheTag,
-        weightsFormat: opts.weightsFormat, backend: opts.backend, precision: opts.precision, signal,
-        image: () => Promise.resolve(blob),
-        options: { conf: opts.conf ?? 0.25, iou: opts.iou ?? 0.7, maxDet: opts.maxDet ?? 300 },
-      })).boxes;
-    },
-  };
+  return encodedDetector(opts, (blob, signal) => opts.engine.predict({
+    modelId: opts.modelId, file: opts.file ?? null, download: opts.download, tag: cacheTag,
+    weightsFormat: opts.weightsFormat, backend: opts.backend, precision: opts.precision, signal,
+    image: () => Promise.resolve(blob),
+    options: { conf: opts.conf ?? 0.25, iou: opts.iou ?? 0.7, maxDet: opts.maxDet ?? 300 },
+  }));
 }
 
 interface CachedBlobEntry { blob: Blob; priority: number; representative: boolean; }

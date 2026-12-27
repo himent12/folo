@@ -1,11 +1,10 @@
 // Settings › Throughput: measured training/inference speed table (phone list below 768 px) and on-demand probe.
 import Gauge from '$icons/gauge';
-import { computed, css, defaults, effect, For, MediaQuery, onCleanup, signal } from 'fw';
+import { computed, css, defaults, effect, For, onCleanup, signal } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { InferThroughput, TrainThroughput } from '$lib/api/types';
-import { media } from '$lib/design/tokens';
 import { deviceName, num } from '$lib/format';
 import { referenceSource } from '$lib/reference';
 import { latencyMs, latencyRange, measuredHere, measuredRows, updatedWords } from '$lib/throughput';
@@ -14,7 +13,7 @@ import Ident from '$lib/ui/Ident';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import { toast } from '$lib/ui/toast';
-import { isHubConnecting, watchHubReset } from '../routeUi';
+import { isHubConnecting, watchHubReset, usePhone } from '../routeUi';
 
 type Row = TrainThroughput | InferThroughput;
 type View = 'training' | 'inference';
@@ -44,7 +43,7 @@ export default function Throughput(props: { benchmark?: boolean }) {
       showReload.set(false);
     }
   });
-  const now = signal(Date.now()), phone = new MediaQuery(media.phone, false);
+  const now = signal(Date.now()), phone = usePhone();
   effect(() => { const t = setInterval(() => now.set(Date.now()), 30_000); return () => clearInterval(t); });
 
   const elsewhere = (r: Row) => (table.data && !measuredHere(table.data, r) ? deviceName(r.measured_on) : null);

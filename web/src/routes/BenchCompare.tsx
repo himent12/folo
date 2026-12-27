@@ -8,12 +8,11 @@ import GitCompare from '$icons/git-compare-arrows';
 import Plus from '$icons/plus';
 import Scale from '$icons/scale';
 import X from '$icons/x';
-import { css, effect, For, Index, MediaQuery, onDocument, untrack } from 'fw';
+import { css, effect, For, Index, onDocument, untrack } from 'fw';
 import type { BenchEntry } from '$lib/api/types';
 import { TARGET_PRECISION } from '$lib/bench/rules';
 import { capTicks } from '$lib/charts/domain';
 import XYChart from '$lib/charts/XYChart';
-import { media } from '$lib/design/tokens';
 import { conf, metric, num, pct } from '$lib/format';
 import { isTyping } from '$lib/keys';
 import { href } from '$lib/router';
@@ -33,14 +32,14 @@ import { CLS_SHOWN, compareState } from './bench/compare/state';
 import { BenchPageShell, IntervalPlot, isBenchEscapeBlocked, unitTick, useAnnounce } from './bench/dialogForm';
 import { runCompareCopyMarkdown, runCompareDownload } from './bench/export';
 import { calibrationNone, intervalText, keptText, scoreText } from './bench/words';
-import { useTimedFlag } from './routeUi';
+import { exportMenuItems, useTimedFlag, usePhone } from './routeUi';
 import Callout from './run/Callout';
 
 const BIN_MIDS = [0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95];
 const UNIT_TICKS = [0, 0.25, 0.5, 0.75, 1];
 
 export default function BenchCompare() {
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
   const s = compareState();
   const {
     live, entryLabel, bench, unsupported, shown, pending, canAdd, dropped, missingCount, results, appendEntry, dropShown,
@@ -120,11 +119,7 @@ export default function BenchCompare() {
     markCopiedMd();
     announce(msg);
   }
-  const exportItems: MenuItem[] = [
-    { label: 'Copy Markdown', icon: Copy, onclick: () => void copyComparisonMarkdown() },
-    { label: 'Export CSV', icon: Download, onclick: () => exportComparison('csv') },
-    { label: 'Export JSON', icon: Download, onclick: () => exportComparison('json') },
-  ];
+  const exportItems: MenuItem[] = [{ label: 'Copy Markdown', icon: Copy, onclick: () => void copyComparisonMarkdown() }, ...exportMenuItems(Download, exportComparison)];
 
   pageKeys((k) => {
     if (document.querySelector('[aria-expanded="true"][aria-haspopup], [role="menu"]')) return false;
@@ -142,23 +137,16 @@ export default function BenchCompare() {
   });
 
   const calRead = (c: () => number | null, hint: () => string | null) => (
-    <>
-      {hint() ? <span class="hint">{hint()}</span> : c() === null ? (
-        <span class="lr">Each line shows how often an entry is right at each confidence level. The dashed line marks a perfect match.</span>
-      ) : (
-        <>
-          <span class="t">Bin {num(c()! - 0.05, 1)}–{num(c()! + 0.05, 1)}</span>{' '}
-          <For each={shown.get()} key={(e) => e.id}>
-            {(e, i) => {
-              const b = () => res.get()[i()]?.calibration?.bins.find((x) => Math.abs(x.lo + 0.05 - c()!) < 1e-6);
-              return <span class="rv">{key(e().id)}{b()?.count ? `says ${num(b()!.confidence!, 2)}, right ${pct(b()!.precision!, 0)}` : 'none'}</span>;
-            }}
-          </For>
-        </>
-      )}
-    </>
+    <>{hint() ? <span class="hint">{hint()}</span> : c() === null ? <span class="lr">Each line shows how often an entry is right at each confidence level. The dashed line marks a perfect match.</span> : (
+      <>
+        <span class="t">Bin {num(c()! - 0.05, 1)}–{num(c()! + 0.05, 1)}</span>{' '}
+        <For each={shown.get()} key={(e) => e.id}>{(e, i) => {
+          const b = () => res.get()[i()]?.calibration?.bins.find((x) => Math.abs(x.lo + 0.05 - c()!) < 1e-6);
+          return <span class="rv">{key(e().id)}{b()?.count ? `says ${num(b()!.confidence!, 2)}, right ${pct(b()!.precision!, 0)}` : 'none'}</span>;
+        }}</For>
+      </>
+    )}</>
   );
-
   const resultsView = () => (
     <>
       <Panel title="Robustness by condition" meta="accuracy kept">
@@ -167,108 +155,57 @@ export default function BenchCompare() {
       </Panel>{' '}
       <div class="pair">
         <Panel title="Calibration" meta="share right by confidence">
-          {calSeries.get().length ? (
-            <XYChart
-              label="Reliability of each entry's confidences" series={calSeries.get()} highlight={highlight.get()}
-              xDomain={RELIABILITY_X} yDomain={[0, 1]} xTicks={[0.1, 0.4, 0.7, 1]} yTicks={UNIT_TICKS}
-              xFormat={(v) => v.toFixed(1)} yFormat={unitTick} xLabel="Confidence it gave" yLabel="Share right" height={phone.current ? 240 : 280}
-              refs={[{ axis: 'diagonal', label: 'said = right' }]} stops={BIN_MIDS} bind:cursor={calCursor} readout={calRead}
-              table={{ caption: 'ECE per entry', head: ['Entry', 'ECE', 'Detections'], rows: shown.get().flatMap((e, i) => { const c = res.get()[i]?.calibration; return c ? [[labelOf(e), num(c.ece, 3), num(c.detections)]] : []; }) }}
-            />
-          ) : null}{' '}
-          <p class="note">
-            <For each={shown.get()} key={(e) => e.id}>{(e, i) => <>{res.get()[i()]?.calibration ? <span class="ece">{entryKey(e)}{`ECE ${num(res.get()[i()]!.calibration!.ece, 2)}`}</span> : null}</>}</For>{' '}
-            <For each={noCal.get()} key={(e) => e.id}>{(e) => <span>{labelOf(e())}: {calibrationNone(e())}, not measured.</span>}</For>
-          </p>
+          {calSeries.get().length ? <XYChart label="Reliability of each entry's confidences" series={calSeries.get()} highlight={highlight.get()} xDomain={RELIABILITY_X} yDomain={[0, 1]} xTicks={[0.1, 0.4, 0.7, 1]} yTicks={UNIT_TICKS} xFormat={(v) => v.toFixed(1)} yFormat={unitTick} xLabel="Confidence it gave" yLabel="Share right" height={phone.current ? 240 : 280} refs={[{ axis: 'diagonal', label: 'said = right' }]} stops={BIN_MIDS} bind:cursor={calCursor} readout={calRead} table={{ caption: 'ECE per entry', head: ['Entry', 'ECE', 'Detections'], rows: shown.get().flatMap((e, i) => { const c = res.get()[i]?.calibration; return c ? [[labelOf(e), num(c.ece, 3), num(c.detections)]] : []; }) }} /> : null}{' '}
+          <p class="note"><For each={shown.get()} key={(e) => e.id}>{(e, i) => <>{res.get()[i()]?.calibration ? <span class="ece">{entryKey(e)}{`ECE ${num(res.get()[i()]!.calibration!.ece, 2)}`}</span> : null}</>}</For>{' '}<For each={noCal.get()} key={(e) => e.id}>{(e) => <span>{labelOf(e())}: {calibrationNone(e())}, not measured.</span>}</For></p>
         </Panel>{' '}
         <Panel title="Self-labeling" meta="labels right by objects found">
-          <XYChart
-            label="Precision of each entry's labels against the share of objects they find, as its threshold moves" series={slSeries.get()} highlight={highlight.get()}
-            xDomain={[0, 1]} yDomain={[0, 1]} xTicks={UNIT_TICKS} yTicks={UNIT_TICKS} xFormat={unitTick} yFormat={unitTick}
-            xLabel="Objects found (recall)" yLabel="Labels right" height={phone.current ? 240 : 280}
-            refs={[{ axis: 'y', value: TARGET_PRECISION, label: phone.current ? undefined : '90% right' }]} marks={slMarks.get()} stops={[]}
-            readout={(_c, hint) => <>{hint() ? <span class="hint">{hint()}</span> : phone.current ? <span class="target-line">90% right</span> : <span class="lr">Each line follows one entry as its threshold changes.</span>}</>}
-            table={{ caption: 'Self-labeling per entry', head: ['Entry', 'Threshold t*', 'Objects at 90%', 'Labels right'], rows: shown.get().flatMap((e, i) => { const sl = res.get()[i]?.self_labeling; return sl ? [[labelOf(e), sl.threshold !== null ? conf(sl.threshold) : '—', pct(sl.recall, 0), pct(sl.precision, 0)]] : []; }) }}
-          />{' '}
-          <p class="note">
-            The furthest right a line gets above 90% is its self-labeling axis (ringed).{' '}
-            <For each={shown.get()} key={(e) => e.id}>{(e, i) => { const sl = () => res.get()[i()]?.self_labeling; return <>{sl() ? <span class="ece">{entryKey(e)}{pct(sl()!.recall, 0)}{sl()!.threshold !== null ? ` from ${conf(sl()!.threshold!)}` : ''}</span> : null}</>; }}</For>
-          </p>
+          <XYChart label="Precision of each entry's labels against the share of objects they find, as its threshold moves" series={slSeries.get()} highlight={highlight.get()} xDomain={[0, 1]} yDomain={[0, 1]} xTicks={UNIT_TICKS} yTicks={UNIT_TICKS} xFormat={unitTick} yFormat={unitTick} xLabel="Objects found (recall)" yLabel="Labels right" height={phone.current ? 240 : 280} refs={[{ axis: 'y', value: TARGET_PRECISION, label: phone.current ? undefined : '90% right' }]} marks={slMarks.get()} stops={[]} readout={(_c, hint) => <>{hint() ? <span class="hint">{hint()}</span> : phone.current ? <span class="target-line">90% right</span> : <span class="lr">Each line follows one entry as its threshold changes.</span>}</>} table={{ caption: 'Self-labeling per entry', head: ['Entry', 'Threshold t*', 'Objects at 90%', 'Labels right'], rows: shown.get().flatMap((e, i) => { const sl = res.get()[i]?.self_labeling; return sl ? [[labelOf(e), sl.threshold !== null ? conf(sl.threshold) : '—', pct(sl.recall, 0), pct(sl.precision, 0)]] : []; }) }} />{' '}
+          <p class="note">The furthest right a line gets above 90% is its self-labeling axis (ringed).{' '}<For each={shown.get()} key={(e) => e.id}>{(e, i) => { const sl = () => res.get()[i()]?.self_labeling; return <>{sl() ? <span class="ece">{entryKey(e)}{pct(sl()!.recall, 0)}{sl()!.threshold !== null ? ` from ${conf(sl()!.threshold!)}` : ''}</span> : null}</>; }}</For></p>
         </Panel>
       </div>{' '}
       <Panel title="AP50-95 per class" meta={clsRows.get().length > CLS_SHOWN && !allClasses.get() ? `the ${CLS_SHOWN} hardest of ${clsRows.get().length}` : `${clsRows.get().length} classes, hardest first`}>
-        <DotRows inline={phone.current}
-          rows={clsShown.get()} keys={keys.get()} domain={clsDomain.get()}
-          format={metric} tickFormat={(v) => v.toFixed(2)} label="AP50-95 per class, one dot per entry" highlight={highlight.get()}
-          sub={(k) => {
-            const row = clsRows.get().find((r) => r.key === k), n = row?.truths ?? 0;
-            if (row) {
-              const samples = row.graded.filter((v): v is number => v !== null);
-              const lo = Math.min(...samples), hi = Math.max(...samples);
-              if (samples.length && lo !== hi) return `${num(lo)}–${num(hi)} graded`;
-              if (samples.length && lo < n) return `${num(lo)} of ${num(n)} graded`;
-            }
-            return `${num(n)} true ${n === 1 ? 'box' : 'boxes'}`;
-          }}
-        />{' '}
+        <DotRows inline={phone.current} rows={clsShown.get()} keys={keys.get()} domain={clsDomain.get()} format={metric} tickFormat={(v) => v.toFixed(2)} label="AP50-95 per class, one dot per entry" highlight={highlight.get()} sub={(k) => {
+          const row = clsRows.get().find((r) => r.key === k), n = row?.truths ?? 0;
+          if (row) {
+            const samples = row.graded.filter((v): v is number => v !== null), lo = Math.min(...samples), hi = Math.max(...samples);
+            if (samples.length && lo !== hi) return `${num(lo)}–${num(hi)} graded`;
+            if (samples.length && lo < n) return `${num(lo)} of ${num(n)} graded`;
+          }
+          return `${num(n)} true ${n === 1 ? 'box' : 'boxes'}`;
+        }} />{' '}
         {clsRows.get().length > CLS_SHOWN ? <Button size="sm" variant="ghost" onclick={() => allClasses.set((a) => !a)}>{allClasses.get() ? `Show the ${CLS_SHOWN} hardest` : `Show all ${clsRows.get().length} classes`}</Button> : null}
       </Panel>
     </>
   );
-
   function jumpToCharts() {
     const title = document.getElementById('comparison-intervals-title');
     if (!title) return;
-    title.tabIndex = -1;
-    title.focus({ preventScroll: true });
-    title.scrollIntoView({ block: 'start' });
+    title.tabIndex = -1; title.focus({ preventScroll: true }); title.scrollIntoView({ block: 'start' });
   }
-
   return (
     <>
       <p class="sr-only" role="status" aria-live="polite">{liveNote.get()}</p>
-      <BenchPageShell
-        unsupported={unsupported.get()} live={live} title="Compare entries" errorTitle="Could not load the entries" loadingLabel="Loading comparison"
-        skeleton={() => (
-          <>
-            <div class="sk-head"><Skeleton w="min(240px, 60%)" h="24px" /><Skeleton w="min(420px, 90%)" h="14px" /></div>
-            <div class="sk-chips"><Skeleton h="44px" r="var(--radius-md)" /><Skeleton h="44px" r="var(--radius-md)" /></div>
-            <Skeleton h="320px" r="var(--radius-lg)" /><Skeleton h="240px" r="var(--radius-lg)" />
-          </>
-        )}
-      >
+      <BenchPageShell unsupported={unsupported.get()} live={live} title="Compare entries" errorTitle="Could not load the entries" loadingLabel="Loading comparison" skeleton={() => <><div class="sk-head"><Skeleton w="min(240px, 60%)" h="24px" /><Skeleton w="min(420px, 90%)" h="14px" /></div><div class="sk-chips"><Skeleton h="44px" r="var(--radius-md)" /><Skeleton h="44px" r="var(--radius-md)" /></div><Skeleton h="320px" r="var(--radius-lg)" /><Skeleton h="240px" r="var(--radius-lg)" /></>}>
         {() => (
-          <Page
-            title="Compare entries" inlineActions
-            sub={() => <span>{bench()!.name} · {shown.get().length} {shown.get().length === 1 ? 'entry' : 'entries'}{old.get().some(Boolean) ? ', not all on its current fingerprint' : ' on one fingerprint'}</span>}
-            subPhone={() => <span>Benchmark · {bench()!.name} · {shown.get().length} {shown.get().length === 1 ? 'entry' : 'entries'}</span>}
-            actions={() => (
-              <>
-                {canCompare.get() && phone.current ? <Button icon={ChevronDown} style={{ minHeight: '44px' }} aria-label="Jump to charts" onclick={jumpToCharts}>Charts</Button> : null}
-                {canCompare.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export comparison" disabled={!exportReady.get()} items={exportItems} /> : null}
-                {!phone.current ? <Button icon={ArrowLeft} href={href(`/benchmarks/${bench()?.id}`)}>Leaderboard</Button> : null}
-              </>
-            )}
-          >
+          <Page title="Compare entries" inlineActions sub={() => <span>{bench()!.name} · {shown.get().length} {shown.get().length === 1 ? 'entry' : 'entries'}{old.get().some(Boolean) ? ', not all on its current fingerprint' : ' on one fingerprint'}</span>} subPhone={() => <span>Benchmark · {bench()!.name} · {shown.get().length} {shown.get().length === 1 ? 'entry' : 'entries'}</span>} actions={() => (
+            <>
+              {canCompare.get() && phone.current ? <Button icon={ChevronDown} style={{ minHeight: '44px' }} aria-label="Jump to charts" onclick={jumpToCharts}>Charts</Button> : null}
+              {canCompare.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export comparison" disabled={!exportReady.get()} items={exportItems} /> : null}
+              {!phone.current ? <Button icon={ArrowLeft} href={href(`/benchmarks/${bench()?.id}`)}>Leaderboard</Button> : null}
+            </>
+          )}>
             <div ref={(el) => (chipsEl = el)} class="chips" role="group" aria-label="Entries being compared">
-              <For each={shown.get()} key={(e) => e.id}>
-                {(e, i) => (
-                  <span class="chip" class:pinned={pinned.get() === e().id} style={{ '--c': fill(e().id) }} onpointerenter={() => hovered.set(e().id)} onpointerleave={() => hovered.set(null)} onfocusin={() => hovered.set(e().id)} onfocusout={() => hovered.set(null)}>
-                    <button type="button" class="ck" data-entry-id={e().id} aria-label={labelOf(e()) !== e().name ? labelOf(e()) : undefined} aria-pressed={pinned.get() === e().id} aria-keyshortcuts={keyPrefs.singleKeys && shown.get().length >= 2 ? String(i() + 1) : undefined} title={pinned.get() === e().id ? 'Let it fall back' : 'Keep it in front'} onclick={() => togglePin(e().id)}>
-                      {key(e().id)}
-                      <span class="identity">
-                        <span class="nm">{e().name}</span>
-                        {e().score!.partial || (bench() && stale(e(), bench()!.fingerprint)) ? (
-                          <span class="st">{[e().score!.partial && 'Partial', bench() && stale(e(), bench()!.fingerprint) && 'Earlier version'].filter(Boolean).join(' · ')}</span>
-                        ) : null}
-                      </span>
-                    </button>{' '}
-                    <span class="v num">{scoreText(e().score!.total)}</span>{' '}
-                    <a class="act" href={href(`/benchmarks/${bench()?.id}/entries/${e().id}`)} aria-label={`Open ${labelOf(e())}`} title="Open its result"><ArrowUpRight size={14} /></a>{' '}
-                    <button type="button" class="act rm" aria-label={`Remove ${labelOf(e())}`} title="Remove from the comparison" onclick={() => removeEntry(e().id, i())}><X size={14} /></button>
-                  </span>
-                )}
-              </For>{' '}
+              <For each={shown.get()} key={(e) => e.id}>{(e, i) => (
+                <span class="chip" class:pinned={pinned.get() === e().id} style={{ '--c': fill(e().id) }} onpointerenter={() => hovered.set(e().id)} onpointerleave={() => hovered.set(null)} onfocusin={() => hovered.set(e().id)} onfocusout={() => hovered.set(null)}>
+                  <button type="button" class="ck" data-entry-id={e().id} aria-label={labelOf(e()) !== e().name ? labelOf(e()) : undefined} aria-pressed={pinned.get() === e().id} aria-keyshortcuts={keyPrefs.singleKeys && shown.get().length >= 2 ? String(i() + 1) : undefined} title={pinned.get() === e().id ? 'Let it fall back' : 'Keep it in front'} onclick={() => togglePin(e().id)}>
+                    {key(e().id)}
+                    <span class="identity"><span class="nm">{e().name}</span>{e().score!.partial || (bench() && stale(e(), bench()!.fingerprint)) ? <span class="st">{[e().score!.partial && 'Partial', bench() && stale(e(), bench()!.fingerprint) && 'Earlier version'].filter(Boolean).join(' · ')}</span> : null}</span>
+                  </button>{' '}
+                  <span class="v num">{scoreText(e().score!.total)}</span>{' '}
+                  <a class="act" href={href(`/benchmarks/${bench()?.id}/entries/${e().id}`)} aria-label={`Open ${labelOf(e())}`} title="Open its result"><ArrowUpRight size={14} /></a>{' '}
+                  <button type="button" class="act rm" aria-label={`Remove ${labelOf(e())}`} title="Remove from the comparison" onclick={() => removeEntry(e().id, i())}><X size={14} /></button>
+                </span>
+              )}</For>{' '}
               {canAdd.get() && candidates.get().length ? (
                 <label class="add">
                   <Plus size={14} strokeWidth={1.75} aria-hidden="true" /> <span aria-hidden="true">Add entry…</span>{' '}
@@ -279,62 +216,34 @@ export default function BenchCompare() {
                 </label>
               ) : null}
             </div>{' '}
-            {pending.get().length ? (
-              <p class="missing-note" data-pending-entries>
-                {pending.get().length === 1 ? `Waiting for ${entryLabel(pending.get()[0]!)} to finish — it will join this comparison automatically.` : `Waiting for ${pending.get().length} entries (${pending.get().map(entryLabel).join(', ')}) to finish — they will join automatically.`}
-              </p>
-            ) : null}{' '}
+            {pending.get().length ? <p class="missing-note" data-pending-entries>{pending.get().length === 1 ? `Waiting for ${entryLabel(pending.get()[0]!)} to finish — it will join this comparison automatically.` : `Waiting for ${pending.get().length} entries (${pending.get().map(entryLabel).join(', ')}) to finish — they will join automatically.`}</p> : null}{' '}
             {!canCompare.get() ? (
-              <section class="state">
-                <EmptyState
-                  icon={GitCompare} title={shown.get().length ? 'Add one more entry to compare' : 'Pick two to four finished entries'}
-                  description={missingCount.get() ? `${missingCount.get() === 1 ? 'One entry in this link is' : `${missingCount.get()} entries in this link are`} not on ${bench()!.name} or not finished. Add finished entries here, or pick them on the leaderboard.` : `Add finished entries of ${bench()!.name} here, or pick them on the leaderboard.`}
-                  actions={() => <Button icon={ArrowLeft} href={href(`/benchmarks/${bench()?.id}`)}>Back to the leaderboard</Button>}
-                />
-              </section>
+              <section class="state"><EmptyState icon={GitCompare} title={shown.get().length ? 'Add one more entry to compare' : 'Pick two to four finished entries'} description={missingCount.get() ? `${missingCount.get() === 1 ? 'One entry in this link is' : `${missingCount.get()} entries in this link are`} not on ${bench()!.name} or not finished. Add finished entries here, or pick them on the leaderboard.` : `Add finished entries of ${bench()!.name} here, or pick them on the leaderboard.`} actions={() => <Button icon={ArrowLeft} href={href(`/benchmarks/${bench()?.id}`)}>Back to the leaderboard</Button>} /></section>
             ) : (
               <>
-                {dropped.get().length ? (
-                  <div class="missing-note" data-missing-entries>
-                    <span>
-                      {dropped.get().length === 1 ? 'Omitted unavailable entry from this comparison: ' : `Omitted ${dropped.get().length} unavailable entries from this comparison: `}
-                      <For each={dropped.get()} key={(eid) => eid}>{(eid, i) => <>{i() > 0 ? ', ' : null}<Ident value={eid()} /></>}</For>
-                      {` (not on ${bench()!.name} or not finished).`}
-                    </span>{' '}
-                    <Button size="sm" variant="ghost" onclick={dismissMissing}>Dismiss</Button>
-                  </div>
-                ) : null}
+                {dropped.get().length ? <div class="missing-note" data-missing-entries><span>{dropped.get().length === 1 ? 'Omitted unavailable entry from this comparison: ' : `Omitted ${dropped.get().length} unavailable entries from this comparison: `}<For each={dropped.get()} key={(eid) => eid}>{(eid, i) => <>{i() > 0 ? ', ' : null}<Ident value={eid()} /></>}</For>{` (not on ${bench()!.name} or not finished).`}</span>{' '}<Button size="sm" variant="ghost" onclick={dismissMissing}>Dismiss</Button></div> : null}
                 {caveats.get().length ? <Callout tone="neutral" icon={Scale} title="Not like for like" role="note"><ul class="cav"><Index each={caveats.get()}>{(c) => <li>{c().text}</li>}</Index></ul></Callout> : null}{' '}
                 <SideBySide benchId={bench()?.id} shown={shown.get()} rows={rows.get()} old={old.get()} labelOf={labelOf} best={best} makeBaseline={setBaseline} keyMark={key} color={color} onCopyMarkdown={() => void copyComparisonMarkdown()} onDownloadCsv={() => exportComparison('csv')} copiedMd={copiedMd.get()} exportDisabled={!exportReady.get()} />{' '}
                 <Panel id="comparison-intervals" title="mAP50-95 with 95% intervals" meta="unchanged images">
                   {ivDomain.get() ? (
                     <>
                       <ul class="iv" aria-label="mAP50-95 and its 95% interval per entry, on one scale">
-                        <For each={shown.get()} key={(e) => e.id}>
-                          {(e) => (
-                            <li class:dim={highlight.get() !== null && highlight.get() !== e().id}>
-                              <span class="iv-n">{key(e().id)}<span>{labelOf(e())}</span></span>{' '}
-                              <span class="iv-v num">{metric(e().map50_95)}</span>{' '}
-                              <span class="iv-plot">{e().ci95 ? <IntervalPlot value={e().map50_95 ?? 0} ci={e().ci95!} domain={ivDomain.get()!} height={28} color={color(e().id)} /> : null}</span>{' '}
-                              <span class="iv-ci num">{e().ci95 ? intervalText(e().ci95!) : ''}</span>
-                            </li>
-                          )}
-                        </For>{' '}
-                        <li class="iv-axis" aria-hidden="true">
-                          <span /><span />{' '}
-                          <span class="iv-ticks"><For each={capTicks(ivDomain.get()![0], ivDomain.get()![1], 5)} key={(t) => t}>{(t) => <span class="num" style:left={`${(along(ivDomain.get()!, t()) * 100).toFixed(2)}%`}>{t().toFixed(2)}</span>}</For></span>{' '}
-                          <span />
-                        </li>
+                        <For each={shown.get()} key={(e) => e.id}>{(e) => (
+                          <li class:dim={highlight.get() !== null && highlight.get() !== e().id}>
+                            <span class="iv-n">{key(e().id)}<span>{labelOf(e())}</span></span>{' '}<span class="iv-v num">{metric(e().map50_95)}</span>{' '}
+                            <span class="iv-plot">{e().ci95 ? <IntervalPlot value={e().map50_95 ?? 0} ci={e().ci95!} domain={ivDomain.get()!} height={28} color={color(e().id)} /> : null}</span>{' '}
+                            <span class="iv-ci num">{e().ci95 ? intervalText(e().ci95!) : ''}</span>
+                          </li>
+                        )}</For>{' '}
+                        <li class="iv-axis" aria-hidden="true"><span /><span />{' '}<span class="iv-ticks"><For each={capTicks(ivDomain.get()![0], ivDomain.get()![1], 5)} key={(t) => t}>{(t) => <span class="num" style:left={`${(along(ivDomain.get()!, t()) * 100).toFixed(2)}%`}>{t().toFixed(2)}</span>}</For></span>{' '}<span /></li>
                       </ul>{' '}
                       <p class="verdict">{verdict.get()}</p>
                     </>
                   ) : null}
                 </Panel>{' '}
-                {!loaded.get() && failedResult.get() ? (
-                  <ErrorState error={failedResult.get()!.err} title={`Could not load the result of ${labelOf(failedResult.get()!.e)}`} retry={() => results.retry()} />
-                ) : !loaded.get() ? (
-                  <><Skeleton h="280px" r="var(--radius-lg)" /><Skeleton h="320px" r="var(--radius-lg)" /><Skeleton h="320px" r="var(--radius-lg)" /></>
-                ) : resultsView()}
+                {!loaded.get() && failedResult.get() ? <ErrorState error={failedResult.get()!.err} title={`Could not load the result of ${labelOf(failedResult.get()!.e)}`} retry={() => results.retry()} />
+                  : !loaded.get() ? <><Skeleton h="280px" r="var(--radius-lg)" /><Skeleton h="320px" r="var(--radius-lg)" /><Skeleton h="320px" r="var(--radius-lg)" /></>
+                    : resultsView()}
               </>
             )}
           </Page>
@@ -388,7 +297,6 @@ css`
   .target-line { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); }
   .target-line::before { content: ''; width: 24px; border-top: 1px dashed var(--text-tertiary); }
   .hint { color: var(--text-secondary); }
-  .sk-head { display: grid; gap: var(--space-2); }
   .sk-chips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
   @media (max-width: 1023px) { .pair { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 767px) {

@@ -5,11 +5,10 @@ import Plus from '$icons/plus';
 import Search from '$icons/search';
 import Sparkles from '$icons/sparkles';
 import Tags from '$icons/tags';
-import { computed, css, effect, For, MediaQuery, onCleanup, signal, untrack } from 'fw';
+import { computed, css, effect, For, onCleanup, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { Dataset } from '$lib/api/types';
-import { media } from '$lib/design/tokens';
 import ClassStrip from '$lib/detect/ClassStrip';
 import { ago, count } from '$lib/format';
 import { LABEL_FEATURE } from '$lib/label';
@@ -34,7 +33,7 @@ import AddDatasetDialog from './datasets/AddDatasetDialog';
 import DatasetCard, { cardFacts, DatasetCardSkeleton } from './datasets/DatasetCard';
 import { datasetChanges, generationEnded, landed, pendingGeneration } from './datasets/changes';
 import { datasetProblem, missingError, PROBLEM_LABEL, readDataset, type ListedDataset } from './datasets/problem';
-import { cleanQuery, copyParams, createReturnMemory, emptySummaryText, focusInput, readEnum, useAddParamDialog, useAnnounce, useFilterStatus, useListUrlSync } from './routeUi';
+import { cleanQuery, copyParams, createReturnMemory, emptySummaryText, focusInput, readEnum, shallowEqual, useAddParamDialog, useAnnounce, useFilterStatus, useListUrlSync, useVisibilityRefresh, usePhone } from './routeUi';
 
 export type Format = 'all' | 'yolo' | 'coco';
 export type SortKey = 'name' | 'images' | 'boxes' | 'classes';
@@ -184,11 +183,7 @@ export default function Datasets() {
     return () => { live = false; clearTimeout(t); };
   });
 
-  effect(() => {
-    const back = () => document.visibilityState === 'visible' && hub.mode !== 'connecting' && !listed.loading && reread();
-    document.addEventListener('visibilitychange', back);
-    return () => document.removeEventListener('visibilitychange', back);
-  });
+  useVisibilityRefresh(() => !listed.loading && reread());
 
   const { open: adding, kind: addMode, show: add } = useAddParamDialog<'folder' | 'synthetic'>({
     routeName: 'datasets', fallback: 'folder',
@@ -222,7 +217,7 @@ export default function Datasets() {
     const c = { all: 0, yolo: 0, coco: 0 };
     for (const d of listed.data ?? []) { c.all++; if (d.format === 'yolo') c.yolo++; else if (d.format === 'coco') c.coco++; }
     return c;
-  }, { equals: (a, b) => a.all === b.all && a.yolo === b.yolo && a.coco === b.coco });
+  }, { equals: shallowEqual });
   const shown = computed(() => {
     const q = query.get().trim().toLowerCase(), f = format.get(), s = sort.get();
     return (datasetsData.get() ?? [])
@@ -253,42 +248,22 @@ export default function Datasets() {
   const hasData = computed(() => (listed.data ? listed.data.length > 0 : !listed.error));
   const hasRows = computed(() => (listed.data ? shown.get().length > 0 : !listed.error));
   const canLabel = computed(() => !hub.lacks(LABEL_FEATURE));
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
 
   return (
     <>
       <Page
-        title="Datasets"
-        more={canLabel.get() ? [{ label: 'Label images', icon: Tags, href: href('/datasets/label') }] : []}
-        moreLabel="More dataset actions"
+        title="Datasets" more={canLabel.get() ? [{ label: 'Label images', icon: Tags, href: href('/datasets/label') }] : []} moreLabel="More dataset actions"
         sub={facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
         subPhone={facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
-        actions={() => (
-          <Gate reason={offline.get() ? OFFLINE_REASON : null}>
-            {(why) => <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => add('folder')}>Add dataset</Button>}
-          </Gate>
-        )}
+        actions={() => <Gate reason={offline.get() ? OFFLINE_REASON : null}>{(why) => <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => add('folder')}>Add dataset</Button>}</Gate>}
       >
         {canLabel.get() ? <PhoneSections label="Datasets and labeling" items={[{ label: 'Datasets', path: '/datasets', current: true }, { label: 'Labeling', path: '/datasets/label', current: false }]} /> : null}
         <div class="list-toolbar">
-          <div class="lt-filter">
-            <Segmented
-              label="Filter datasets by format" bind:value={format} disabled={!hasData.get()}
-              options={FORMATS.map((v) => ({ value: v, label: FORMAT_LABELS[v], meta: listed.data?.length ? String(formatCounts.get()[v]) : undefined }))}
-            />
-          </div>{' '}
-          {!phone.current ? (
-            <div class="lt-view">
-              <Segmented label="Dataset view" bind:value={view} options={[{ value: 'grid', label: 'Grid' }, { value: 'list', label: 'List' }]} />
-            </div>
-          ) : null}
-          <div class="lt-sort">
-            <label for="datasets-sort">Sort</label>
-            <Select id="datasets-sort" label="Sort datasets" bind:value={sort} disabled={!hasData.get()} options={SORT_OPTIONS} />
-          </div>{' '}
-          <div class="lt-search">
-            <Input bind:el={searchEl} bind:value={query} icon={Search} placeholder="Filter by name or path" aria-label="Filter datasets" type="search" disabled={!hasData.get()} />
-          </div>
+          <div class="lt-filter"><Segmented label="Filter datasets by format" bind:value={format} disabled={!hasData.get()} options={FORMATS.map((v) => ({ value: v, label: FORMAT_LABELS[v], meta: listed.data?.length ? String(formatCounts.get()[v]) : undefined }))} /></div>{' '}
+          {!phone.current ? <div class="lt-view"><Segmented label="Dataset view" bind:value={view} options={[{ value: 'grid', label: 'Grid' }, { value: 'list', label: 'List' }]} /></div> : null}
+          <div class="lt-sort"><label for="datasets-sort">Sort</label><Select id="datasets-sort" label="Sort datasets" bind:value={sort} disabled={!hasData.get()} options={SORT_OPTIONS} /></div>{' '}
+          <div class="lt-search"><Input bind:el={searchEl} bind:value={query} icon={Search} placeholder="Filter by name or path" aria-label="Filter datasets" type="search" disabled={!hasData.get()} /></div>
         </div>{' '}
         {hasRows.get() ? (
           phone.current || view.get() === 'list' ? (
@@ -300,72 +275,47 @@ export default function Datasets() {
                       {(d) => (
                         <li class="m-row">
                           <a href={href(`/datasets/${d().id}`)}>
-                            <span class="m-main">
-                              <span class="name truncate">{d().name}</span>{' '}
-                              <span class="m-meta m-total num">
-                                <Meta><span>{cardFacts(d())}</span><span>{d().format.toUpperCase()}</span></Meta>
-                              </span>
-                            </span>
+                            <span class="m-main"><span class="name truncate">{d().name}</span>{' '}<span class="m-meta m-total num"><Meta><span>{cardFacts(d())}</span><span>{d().format.toUpperCase()}</span></Meta></span></span>
                             {!phone.current ? <span class="split num">{count(d().splits.train, 'training image')} · {count(d().splits.val, 'validation image')}</span> : null}
                           </a>{' '}
-                          {d().problem ? (
-                            <span class="m-side"><Badge tone="warning">{PROBLEM_LABEL[d().problem!]}</Badge></span>
-                          ) : d().stats ? (
-                            <span class="m-side"><span class="m-strip"><ClassStrip dataset={d().name} counts={d().stats!.class_counts} classes={d().classes} height={4} named /></span></span>
-                          ) : d().pending ? (
-                            <span class="m-side"><Skeleton w="104px" h="4px" /></span>
-                          ) : null}
+                          {d().problem ? <span class="m-side"><Badge tone="warning">{PROBLEM_LABEL[d().problem!]}</Badge></span>
+                            : d().stats ? <span class="m-side"><span class="m-strip"><ClassStrip dataset={d().name} counts={d().stats!.class_counts} classes={d().classes} height={4} named /></span></span>
+                              : d().pending ? <span class="m-side"><Skeleton w="104px" h="4px" /></span> : null}
                         </li>
                       )}
                     </For>
                   </ul>
                 ) : (
                   <ul class="rows" aria-hidden="true">
-                    <For each={SKELETON_ROWS} key={(i) => i}>
-                      {() => (
-                        <li>
-                          <span class="row-sk">
-                            <span class="m-main"><Skeleton w="55%" h="14px" /><Skeleton w="45%" h="10px" /></span>{' '}
-                            <span class="m-side"><Skeleton w="104px" h="4px" /></span>
-                          </span>
-                        </li>
-                      )}
-                    </For>
+                    <For each={SKELETON_ROWS} key={(i) => i}>{() => <li><span class="row-sk"><span class="m-main"><Skeleton w="55%" h="14px" /><Skeleton w="45%" h="10px" /></span>{' '}<span class="m-side"><Skeleton w="104px" h="4px" /></span></span></li>}</For>
                   </ul>
                 )}
               </Panel>
             </div>
           ) : (
             <ul class="cards" class:pairs={shown.get().length === 4} aria-label="Datasets" aria-busy={!listed.data && !listed.error}>
-              {listed.data ? (
-                <For each={shown.get()} key={(d) => d.id}>{(d) => <DatasetCard dataset={d()} />}</For>
-              ) : (
-                <For each={SKELETON_ROWS} key={(i) => i}>{() => <DatasetCardSkeleton />}</For>
-              )}
+              {listed.data ? <For each={shown.get()} key={(d) => d.id}>{(d) => <DatasetCard dataset={d()} />}</For> : <For each={SKELETON_ROWS} key={(i) => i}>{() => <DatasetCardSkeleton />}</For>}
             </ul>
           )
         ) : (
           <Panel pad="none">
             <div class="state" aria-label="Datasets">
-              {listed.error && !listed.data ? (
-                <ErrorState error={listed.error} title="Could not load datasets" retry={() => reread()} />
-              ) : listed.data?.length === 0 ? (
-                <EmptyState
-                  icon={Images} title="No datasets yet"
-                  description={canLabel.get()
-                    ? 'Register a folder of images you have labeled (YOLO or COCO), try FOLO in a minute with a generated set of shapes, or have an agent label your images.'
-                    : 'Register a folder of images you have labeled (YOLO or COCO), or try FOLO in a minute with a generated set of shapes.'}
-                  actions={() => (
-                    <>
-                      <Button icon={FolderOpen} onclick={() => add('folder')}>Register folder</Button>
-                      <Button icon={Sparkles} onclick={() => add('synthetic')}>Generate sample set</Button>
-                      {canLabel.get() ? <Button icon={Tags} href={href('/datasets/label')}>Label images</Button> : null}
-                    </>
-                  )}
-                />
-              ) : (
-                <EmptyState icon={Search} title="No datasets match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} />
-              )}
+              {listed.error && !listed.data ? <ErrorState error={listed.error} title="Could not load datasets" retry={() => reread()} />
+                : listed.data?.length === 0 ? (
+                  <EmptyState
+                    icon={Images} title="No datasets yet"
+                    description={canLabel.get()
+                      ? 'Register a folder of images you have labeled (YOLO or COCO), try FOLO in a minute with a generated set of shapes, or have an agent label your images.'
+                      : 'Register a folder of images you have labeled (YOLO or COCO), or try FOLO in a minute with a generated set of shapes.'}
+                    actions={() => (
+                      <>
+                        <Button icon={FolderOpen} onclick={() => add('folder')}>Register folder</Button>
+                        <Button icon={Sparkles} onclick={() => add('synthetic')}>Generate sample set</Button>
+                        {canLabel.get() ? <Button icon={Tags} href={href('/datasets/label')}>Label images</Button> : null}
+                      </>
+                    )}
+                  />
+                ) : <EmptyState icon={Search} title="No datasets match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} />}
             </div>
           </Panel>
         )}{' '}
@@ -373,11 +323,7 @@ export default function Datasets() {
           <p class="list-foot num">
             <Meta>
               {shown.get().length < listed.data.length ? <span>{shown.get().length} of {count(listed.data.length, 'dataset')}</span> : null}{' '}
-              {waiting.get() ? (
-                <span class="waiting" role="status">
-                  {waiting.get()!.what}, started {ago(new Date(waiting.get()!.since).toISOString())}: it shows up here when it is done
-                </span>
-              ) : null}
+              {waiting.get() ? <span class="waiting" role="status">{waiting.get()!.what}, started {ago(new Date(waiting.get()!.since).toISOString())}: it shows up here when it is done</span> : null}
             </Meta>
           </p>
         ) : null}
@@ -421,7 +367,6 @@ css`
   .m-row > a { flex: 1; min-width: 0; display: flex; }
   .m-row > a::after { content: ''; position: absolute; inset: 0; }
   .m-row:has(> a:active) { background: var(--bg-hover); }
-  .m-main { flex: 1; min-width: 0; display: grid; }
   .row-sk .m-main { gap: var(--space-2); }
   .m-meta { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .m-total { color: var(--text-secondary); }

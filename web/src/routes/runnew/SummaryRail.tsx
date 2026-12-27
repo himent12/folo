@@ -41,26 +41,17 @@ const joinIds = (...xs: (string | false)[]) => xs.filter(Boolean).join(' ') || u
 
 function FixBtn(p: { s: RunNewState; size?: 'lg'; block?: boolean; withVram?: boolean; loadingText: string }) {
   const f = () => p.s.fix.get();
-  return (
-    <Button variant="primary" size={p.size} block={p.block} loading={p.s.fixLoading.get()} onclick={() => f() && p.s.applyFix(f()!)}>
-      {f() ? `${useLabel(f()!)}${p.withVram && f()!.vram !== undefined ? ` · ${roughBytes(f()!.vram!)}` : ''}` : p.loadingText}
-    </Button>
-  );
+  return <Button variant="primary" size={p.size} block={p.block} loading={p.s.fixLoading.get()} onclick={() => f() && p.s.applyFix(f()!)}>{f() ? `${useLabel(f()!)}${p.withVram && f()!.vram !== undefined ? ` · ${roughBytes(f()!.vram!)}` : ''}` : p.loadingText}</Button>;
 }
 
 function StartBtn(p: { s: RunNewState; variant?: 'primary' | 'secondary'; size?: 'lg'; block?: boolean; tip?: boolean; describedby?: string }) {
-  const btn = () => (
-    <Button type="submit" variant={p.variant} size={p.size} icon={Play} block={p.block} loading={p.s.submitting.get()} disabled={!p.s.valid.get()} aria-describedby={p.describedby}>
-      {p.s.startLabel.get()}
-    </Button>
-  );
+  const btn = () => <Button type="submit" variant={p.variant} size={p.size} icon={Play} block={p.block} loading={p.s.submitting.get()} disabled={!p.s.valid.get()} aria-describedby={p.describedby}>{p.s.startLabel.get()}</Button>;
   return p.tip ? <span class="start-tip" use:tooltip={{ text: p.s.startLabel.get(), keys: START_KEYS }}>{btn()}</span> : btn();
 }
 
 /** Expandable CLI preview showing the equivalent `folo train` command with optional `--set auto_batch=true`. */
 export function CliCommand(props: { cliParts: string[]; cli: string; cliPlaceholder: string | null; onCpu?: boolean; onCloud?: boolean; pending?: string | null; seedMissing?: boolean; cloudBlocked?: string | null; cloudServer?: string | null }) {
-  const autoBatch = signal(false), autoDisabled = computed(() => !!props.onCpu || !!props.onCloud);
-  const autoActive = computed(() => autoBatch.get() && !autoDisabled.get());
+  const autoBatch = signal(false), autoDisabled = computed(() => !!props.onCpu || !!props.onCloud), autoActive = computed(() => autoBatch.get() && !autoDisabled.get());
   const shown = computed(() => (autoActive.get() ? withAutoBatch(props.cliParts, props.cli) : { parts: props.cliParts, line: props.cli }));
   const blocked = () => props.pending || (props.seedMissing ? 'Enter a seed first: the command needs one.' : props.cloudBlocked ?? null);
   const copyLabel = () => (props.cliPlaceholder ? 'Copy template' : 'Copy command');
@@ -72,27 +63,15 @@ export function CliCommand(props: { cliParts: string[]; cli: string; cliPlacehol
           <div class="cli-top">
             <p class="cli-shell">In {SHELL}:</p>
             <label class="cli-auto" class:off={autoDisabled.get()} title={props.onCloud ? 'Auto-batch VRAM applies to local GPU runs only.' : undefined}>
-              <input type="checkbox" data-auto-batch-toggle checked={autoActive.get()} disabled={autoDisabled.get()} onchange={(e) => autoBatch.set((e.currentTarget as HTMLInputElement).checked)} />
-              <span>Auto-batch VRAM</span>
+              <input type="checkbox" data-auto-batch-toggle checked={autoActive.get()} disabled={autoDisabled.get()} onchange={(e) => autoBatch.set((e.currentTarget as HTMLInputElement).checked)} /><span>Auto-batch VRAM</span>
             </label>
           </div>
           {props.cliPlaceholder ? <p class="cli-req"><TriangleAlert size={14} aria-hidden="true" />Weights path required</p> : null}
           <div class="cli-body">
             <code aria-describedby={props.cliPlaceholder ? 'cli-note' : undefined}>
-              <Index each={shown.get().parts}>
-                {(p, i) => (
-                  <span class="ln" class:cont={i > 0}>
-                    {props.cliPlaceholder && p() === `--weights <path to ${props.cliPlaceholder}>`
-                      ? <>{'--weights '}<span class="ph">{'<path to '}<span class="ph-file">{props.cliPlaceholder}</span>{'>'}</span></>
-                      : p()}
-                    {i < shown.get().parts.length - 1 ? ' `' : ''}
-                  </span>
-                )}
-              </Index>
+              <Index each={shown.get().parts}>{(p, i) => <span class="ln" class:cont={i > 0}>{props.cliPlaceholder && p() === `--weights <path to ${props.cliPlaceholder}>` ? <>{'--weights '}<span class="ph">{'<path to '}<span class="ph-file">{props.cliPlaceholder}</span>{'>'}</span></> : p()}{i < shown.get().parts.length - 1 ? ' `' : ''}</span>}</Index>
             </code>
-            <span class="cli-copy">
-              <Button size="sm" variant="ghost" icon={Copy} aria-label={copyLabel()} title={copyLabel()} onclick={() => void copyWithToast(shown.get().line, props.cliPlaceholder ? 'Template copied: replace the weights path' : 'Command copied')} />
-            </span>
+            <span class="cli-copy"><Button size="sm" variant="ghost" icon={Copy} aria-label={copyLabel()} title={copyLabel()} onclick={() => void copyWithToast(shown.get().line, props.cliPlaceholder ? 'Template copied: replace the weights path' : 'Command copied')} /></span>
           </div>
           {autoActive.get() ? <p class="cli-note" data-auto-batch-note>CLI-only: probes GPU VRAM budget (80% target) via <span class="mono">--set auto_batch=true</span>; Start training still uses the selected numeric batch size.</p> : null}
           {props.cliPlaceholder ? <p class="cli-note" id="cli-note">Put the path of {props.cliPlaceholder} on the server in its place: this server does not report it.</p> : null}
@@ -104,32 +83,18 @@ export function CliCommand(props: { cliParts: string[]; cli: string; cliPlacehol
 }
 
 /** First validation error beside a disabled Start button; clicking jumps straight to its field. */
-export function WhyLine(p: WhyLineProps) {
-  return (
-    <>
-      {p.why ? (
-        <p class={`why ${p.cls ?? ''}`} id={p.id} role={p.id === 'start-why' ? 'status' : undefined}>
-          <CircleAlert size={14} strokeWidth={2} aria-hidden="true" />
-          <button type="button" class="why-go" onclick={() => p.why && p.jump(p.why.key)}>
-            {p.why?.text}{(p.why?.more ?? 0) > 0 ? <span class="why-more"> (+{p.why?.more} more)</span> : null}
-            <ArrowRight size={12} strokeWidth={2} aria-hidden="true" />
-          </button>
-        </p>
-      ) : null}
-    </>
-  );
-}
+export const WhyLine = (p: WhyLineProps) => (
+  <>{p.why ? <p class={`why ${p.cls ?? ''}`} id={p.id} role={p.id === 'start-why' ? 'status' : undefined}><CircleAlert size={14} strokeWidth={2} aria-hidden="true" /><button type="button" class="why-go" onclick={() => p.why && p.jump(p.why.key)}>{p.why?.text}{(p.why?.more ?? 0) > 0 ? <span class="why-more"> (+{p.why?.more} more)</span> : null}<ArrowRight size={12} strokeWidth={2} aria-hidden="true" /></button></p> : null}</>
+);
 
 /** Summary figures (rail and phone sheet): schedule, estimated time/basis, cloud cost/limit, GPU memory meter, and warnings. */
 export function EstimateFigures(props: { s: EstimateFiguresState; where: string }) {
-  const s = props.s;
-  const swarm = () => s.onCloud.get() && s.cloudPick.width > 1;
+  const s = props.s, swarm = () => s.onCloud.get() && s.cloudPick.width > 1;
   const stepsWhy = computed(() => {
     if (swarm()) return `Each GPU trains on a different share of the epoch. Steps use the largest share and a batch of ${s.batchN.get()} per GPU.`;
     const batches = `${num(s.est.get().stepsPerEpoch)} ${s.est.get().stepsPerEpoch === 1 ? 'batch' : 'batches'} of ${s.batchN.get()}`;
     return s.sched.get().accumulate > 1 ? `${batches} an epoch, ${s.sched.get().accumulate} to each optimizer step.` : `${batches} an epoch, one optimizer step each.`;
   });
-
   return (
     <>
       {s.noFigures.get() || !s.estReady.get() ? (
@@ -141,24 +106,17 @@ export function EstimateFigures(props: { s: EstimateFiguresState; where: string 
         <>
           <dl class="est">
             <dt>Schedule</dt>
-            <dd class="num sched">
-              <InfoButton label="How the steps are counted" controls={`${props.where}-steps-why`} bind:open={s.stepsOpen} class="steps" trigger={() => <>{count(s.sched.get().stepsPerEpoch, 'optimizer step')} <span class="faint">/ epoch</span></>} />
-            </dd>
+            <dd class="num sched"><InfoButton label="How the steps are counted" controls={`${props.where}-steps-why`} bind:open={s.stepsOpen} class="steps" trigger={() => <>{count(s.sched.get().stepsPerEpoch, 'optimizer step')} <span class="faint">/ epoch</span></>} /></dd>
             {s.sched.get().accumulate > 1 ? <dd class="sched-acc num">{accumulationText(s.sched.get().accumulate, s.batchN.get())}</dd> : null}
             {s.stepsOpen.get() ? <dd class="steps-why" id={`${props.where}-steps-why`}>{stepsWhy.get()}</dd> : null}
-            {swarm() ? <>
-              <dt>GPU swarm</dt><dd class="num">{s.cloudPick.width} paid runtimes</dd>
-              <dd class="cost-note">All GPUs use Colab compute units. Actual time depends on setup, synchronization and the slowest GPU.</dd>
-            </> : null}
+            {swarm() ? <><dt>GPU swarm</dt><dd class="num">{s.cloudPick.width} paid runtimes</dd><dd class="cost-note">All GPUs use Colab compute units. Actual time depends on setup, synchronization and the slowest GPU.</dd></> : null}
             <dt>{swarm() ? '1 GPU reference' : 'Est. time'}</dt>
             <dd class="num" class:rough={s.shown.get().rough} class:stale={s.estStale.get()} aria-busy={s.estimating.get() || undefined}>{timeRange(s.shown.get().lo, s.shown.get().hi)}</dd>
             <dd class="basis">
               <details class="est-how" class:stale={s.estStale.get()}>
                 <summary>{s.estStale.get() ? <span class="updating"><Spinner size={12} />Updating…</span> : <span>{s.shown.get().basis}</span>}<ChevronRight size={12} strokeWidth={2} aria-hidden="true" /></summary>
                 <dl class="how-list num">
-                  <For each={s.shown.get().phases} key={(p) => p.phase}>
-                    {(p) => <div><dt>{num(p().epochs)} {p().epochs === 1 ? 'epoch' : 'epochs'}, {p().phase === 'mosaic' ? 'mosaic' : 'no mosaic'}</dt><dd>{num(p().epoch_s, p().epoch_s < 10 ? 1 : 0)} s each · {num(p().train_imgs_per_s)} img/s</dd></div>}
-                  </For>
+                  <For each={s.shown.get().phases} key={(p) => p.phase}>{(p) => <div><dt>{num(p().epochs)} {p().epochs === 1 ? 'epoch' : 'epochs'}, {p().phase === 'mosaic' ? 'mosaic' : 'no mosaic'}</dt><dd>{num(p().epoch_s, p().epoch_s < 10 ? 1 : 0)} s each · {num(p().train_imgs_per_s)} img/s</dd></div>}</For>
                   <div><dt>Validation{s.shown.get().val.reference ? ', reference' : ''}</dt><dd>{count(s.shown.get().val.images, 'image')} · {num(s.shown.get().val.rate)} img/s</dd></div>
                   <div><dt>First epoch</dt><dd>+{num(s.shown.get().startup, 1)} s startup</dd></div>
                   {s.memShown.get() ? <div><dt>Peak GPU memory</dt><dd>{roughBytes(s.vram.get())} {s.shown.get().vramMeasured ? 'measured' : 'reference'}</dd></div> : null}
@@ -172,30 +130,18 @@ export function EstimateFigures(props: { s: EstimateFiguresState; where: string 
                 {validHours(s.cloudPick.hours.get()) ? <><dt>{s.cloudPick.offer.get()!.price_per_hour === null ? 'Stop after' : 'Est. at limit'}</dt><dd class="num">{limitText(s.cloudPick.offer.get()!.price_per_hour, s.cloudPick.hours.get()!)}</dd></> : null}
               </>
             ) : null}
-            {s.memShown.get() ? (
-              <><dt>Est. GPU memory</dt><dd class="num" class:stale={s.estStale.get()}>{roughBytes(s.vram.get())}{s.gpuMem.get() ? <> <span class="faint">/ {bytes(s.gpuMem.get(), prefs.units)}</span></> : null}</dd></>
-            ) : null}
+            {s.memShown.get() ? <><dt>Est. GPU memory</dt><dd class="num" class:stale={s.estStale.get()}>{roughBytes(s.vram.get())}{s.gpuMem.get() ? <> <span class="faint">/ {bytes(s.gpuMem.get(), prefs.units)}</span></> : null}</dd></> : null}
           </dl>
           {s.memShown.get() && !s.gpuMem.get() && s.onCloud.get() ? <p class="calib">The offer does not say how much memory its GPU has.</p> : null}
           {s.scale.get() > 1 && !s.onCpu.get() ? <p class="calib">Scaled up from the failed run's settings, which did not fit.</p> : null}
           {s.memShown.get() && s.gpuMem.get() ? <div class="vram" class:stale={s.estStale.get()} aria-hidden="true"><i class={s.vramLevel.get()} style:width={`${Math.round(Math.min(1, s.vramPct.get()) * 100)}%`}></i></div> : null}
-          {s.noFit.get() ? (
-            <p class="callout danger" id={`${props.where}-nofit`} role="alert">
-              <TriangleAlert size={14} aria-hidden="true" />
-              <span>Likely won't fit: {s.onCloud.get() && s.cloudPick.offer.get() ? `the ${s.cloudPick.offer.get()!.gpu}` : 'this GPU'} has {bytes(s.gpuMem.get(), prefs.units)}.{!s.fix.get() && !s.fixLoading.get() ? ' No smaller batch, image size or model fits with 10% to spare.' : null}</span>
-            </p>
-          ) : s.onCpu.get() ? (
-            <p class="callout"><TriangleAlert size={14} aria-hidden="true" /><span>Training on the CPU is roughly 14× slower than on a GPU.</span></p>
-          ) : null}
+          {s.noFit.get() ? <p class="callout danger" id={`${props.where}-nofit`} role="alert"><TriangleAlert size={14} aria-hidden="true" /><span>Likely won't fit: {s.onCloud.get() && s.cloudPick.offer.get() ? `the ${s.cloudPick.offer.get()!.gpu}` : 'this GPU'} has {bytes(s.gpuMem.get(), prefs.units)}.{!s.fix.get() && !s.fixLoading.get() ? ' No smaller batch, image size or model fits with 10% to spare.' : null}</span></p>
+            : s.onCpu.get() ? <p class="callout"><TriangleAlert size={14} aria-hidden="true" /><span>Training on the CPU is roughly 14× slower than on a GPU.</span></p> : null}
         </>
       )}
       {s.short.get() ? (
         <div class="short">
-          <p class="callout">
-            <TriangleAlert size={14} aria-hidden="true" />
-            <span>{s.short.get()!.scratch ? `Too short to learn: ${count(s.short.get()!.steps, 'optimizer step')}.` : `Mostly warmup: ${num(s.short.get()!.warmup)} of ${count(s.short.get()!.steps, 'optimizer step')}.`}</span>
-            <button type="button" class="more" aria-expanded={s.shortWhy.get()} aria-controls={`${props.where}-short-why`} onclick={() => s.shortWhy.set(!s.shortWhy.get())}>Why?</button>
-          </p>
+          <p class="callout"><TriangleAlert size={14} aria-hidden="true" /><span>{s.short.get()!.scratch ? `Too short to learn: ${count(s.short.get()!.steps, 'optimizer step')}.` : `Mostly warmup: ${num(s.short.get()!.warmup)} of ${count(s.short.get()!.steps, 'optimizer step')}.`}</span><button type="button" class="more" aria-expanded={s.shortWhy.get()} aria-controls={`${props.where}-short-why`} onclick={() => s.shortWhy.set(!s.shortWhy.get())}>Why?</button></p>
           {s.shortWhy.get() ? (
             <div class="short-why" id={`${props.where}-short-why`}>
               {s.short.get()!.scratch ? <p>{count(s.epochs.get(), 'epoch', 'epochs')} × {count(s.short.get()!.stepsPerEpoch, 'optimizer step')}. From scratch, a detector needs a few hundred, so expect an mAP near&nbsp;0.</p> : null}
@@ -213,16 +159,7 @@ function ReviewList(props: { withName: boolean; name: string; errors: FormErrors
   const rows = () => (props.withName ? [{ key: 'name' as const, label: 'Run name', value: props.name.trim() || '—', warn: !!props.errors.name }, ...props.review] : props.review);
   return (
     <ul class="review" aria-label="Settings">
-      <For each={rows()} key={(r) => r.key}>
-        {(r) => (
-          <li>
-            <button type="button" class="rv" class:warn={!!r().warn} onclick={() => props.jump(r().key)} aria-label={`${r().label} ${r().key === 'name' && !props.name.trim() ? 'none' : r().value}${r().warn ? ', needs attention' : ''}. Edit`}>
-              <span class="rv-k">{r().label}</span>{' '}
-              <span class="rv-end">{r().warn ? <CircleAlert class="rv-mark" size={14} strokeWidth={2} aria-hidden="true" /> : null}<span class="rv-v" class:mono={!!r().mono}>{r().value}</span></span>
-            </button>
-          </li>
-        )}
-      </For>
+      <For each={rows()} key={(r) => r.key}>{(r) => <li><button type="button" class="rv" class:warn={!!r().warn} onclick={() => props.jump(r().key)} aria-label={`${r().label} ${r().key === 'name' && !props.name.trim() ? 'none' : r().value}${r().warn ? ', needs attention' : ''}. Edit`}><span class="rv-k">{r().label}</span>{' '}<span class="rv-end">{r().warn ? <CircleAlert class="rv-mark" size={14} strokeWidth={2} aria-hidden="true" /> : null}<span class="rv-v" class:mono={!!r().mono}>{r().value}</span></span></button></li>}</For>
     </ul>
   );
 }
@@ -260,13 +197,7 @@ export function SummaryRail(props: { s: RunNewState }) {
 export function SummarySheet(props: { s: RunNewState }) {
   const s = props.s;
   return (
-    <Dialog bind:open={s.sumOpen} title="Summary" size="sm" footer={() => (
-      <>
-        <Button variant="ghost" onclick={() => s.sumOpen.set(false)}>Keep editing</Button>
-        <StartBtn s={s} variant={hasFix(s) ? undefined : 'primary'} describedby={joinIds(s.showWhy.get() && 'sheet-why', hasFix(s) && 'sheet-nofit')} />
-        {hasFix(s) ? <FixBtn s={s} loadingText="Finding a fit" /> : null}
-      </>
-    )}>
+    <Dialog bind:open={s.sumOpen} title="Summary" size="sm" footer={() => <><Button variant="ghost" onclick={() => s.sumOpen.set(false)}>Keep editing</Button><StartBtn s={s} variant={hasFix(s) ? undefined : 'primary'} describedby={joinIds(s.showWhy.get() && 'sheet-why', hasFix(s) && 'sheet-nofit')} />{hasFix(s) ? <FixBtn s={s} loadingText="Finding a fit" /> : null}</>}>
       <div class="sum">
         <ReviewList withName name={runName(s.name.get())} errors={s.errors.get()} review={s.review.get()} jump={s.jump} />
         <EstimateFigures s={s} where="sheet" />
@@ -279,34 +210,23 @@ export function SummarySheet(props: { s: RunNewState }) {
 
 /** Narrow-screen fixed bottom dock showing the estimate (opening the Summary sheet) and Start or OOM fix action. */
 export function StartDock(props: { s: RunNewState }) {
-  const s = props.s, dockHeight = signal(0), visible = signal(false), focused = signal(false);
-  const away = computed(() => visible.get() && !focused.get());
+  const s = props.s, dockHeight = signal(0), visible = signal(false), focused = signal(false), away = computed(() => visible.get() && !focused.get());
   effect(() => {
     const el = s.startEl.get(), height = dockHeight.get();
     visible.set(false);
     if (!el || typeof IntersectionObserver === 'undefined') return;
-    const style = getComputedStyle(document.documentElement);
-    const top = Math.ceil(parseFloat(style.scrollPaddingTop) || 0);
-    const bottom = Math.max(height, Math.ceil(parseFloat(style.scrollPaddingBottom) || 0));
-    const io = new IntersectionObserver((entries) => {
-      const last = entries.at(-1);
-      visible.set(!!last?.isIntersecting && last.intersectionRatio >= 1);
-    }, { threshold: 1, rootMargin: `-${top}px 0px -${bottom}px 0px` });
+    const style = getComputedStyle(document.documentElement), top = Math.ceil(parseFloat(style.scrollPaddingTop) || 0), bottom = Math.max(height, Math.ceil(parseFloat(style.scrollPaddingBottom) || 0));
+    const io = new IntersectionObserver((entries) => { const last = entries.at(-1); visible.set(!!last?.isIntersecting && last.intersectionRatio >= 1); }, { threshold: 1, rootMargin: `-${top}px 0px -${bottom}px 0px` });
     io.observe(el);
     return () => io.disconnect();
   });
   return (
-    <div use:dock bind:offsetHeight={dockHeight} data-tip-chrome class="dock cta-row" class:away={away.get()}
-      onfocusin={() => focused.set(true)} onfocusout={(e) => focused.set(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))}
-      role="region" aria-label="Start training" inert={away.get()} style={{ '--dock-left': sidebar.collapsed ? 'var(--size-sidebar-collapsed)' : 'var(--size-sidebar)' }}>
+    <div use:dock bind:offsetHeight={dockHeight} data-tip-chrome class="dock cta-row" class:away={away.get()} onfocusin={() => focused.set(true)} onfocusout={(e) => focused.set(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))} role="region" aria-label="Start training" inert={away.get()} style={{ '--dock-left': sidebar.collapsed ? 'var(--size-sidebar-collapsed)' : 'var(--size-sidebar)' }}>
       {s.showWhy.get() && s.why.get() ? <WhyLine id="dock-why" cls="dock-why" why={s.why.get()} jump={s.jump} /> : (
         <button type="button" class="dock-est num" aria-haspopup="dialog" onclick={() => s.sumOpen.set(true)}>
           <span class="sr-only">Show the run summary</span>{' '}
           <Meta>
-            <span class:rough={s.shown.get().rough || !s.estReady.get()} class:stale={s.estStale.get()}>
-              {s.estReady.get() && s.estStale.get() ? <span class="dock-spin"><Spinner size={12} /></span> : null}
-              {s.onCloud.get() && s.cloudPick.width > 1 ? `${s.cloudPick.width} paid Colab GPUs` : s.estReady.get() ? timeRange(s.shown.get().lo, s.shown.get().hi) : 'Estimating…'}
-            </span>
+            <span class:rough={s.shown.get().rough || !s.estReady.get()} class:stale={s.estStale.get()}>{s.estReady.get() && s.estStale.get() ? <span class="dock-spin"><Spinner size={12} /></span> : null}{s.onCloud.get() && s.cloudPick.width > 1 ? `${s.cloudPick.width} paid Colab GPUs` : s.estReady.get() ? timeRange(s.shown.get().lo, s.shown.get().hi) : 'Estimating…'}</span>
             {s.estReady.get() && s.cloudCost.get() ? <span class:stale={s.estStale.get()}>{usdRange(s.cloudCost.get()!.lo, s.cloudCost.get()!.hi)}</span> : null}
             {s.estReady.get() && s.memShown.get() ? <span class:stale={s.estStale.get()}>{s.noFit.get() && s.gpuMem.get() ? `${roughBytes(s.vram.get())} / ${bytes(s.gpuMem.get(), prefs.units)}` : `${roughBytes(s.vram.get())} GPU memory`}</span> : null}
             {s.estReady.get() && s.noFit.get() ? <span class="dock-warn danger"><TriangleAlert size={12} aria-hidden="true" />Likely won't fit</span> : null}
@@ -355,7 +275,6 @@ css`
   .est dd.basis, .est dd.sched { overflow: visible; }
   .updating { display: inline-flex; align-items: center; gap: var(--space-1); }
   .est-how summary { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; border-radius: var(--radius-xs); color: var(--text-tertiary); cursor: pointer; list-style: none; }
-  .est-how summary::-webkit-details-marker { display: none; }
   .est-how summary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .est-how summary :global(svg) { flex-shrink: 0; transition: transform var(--dur-fast) var(--ease-standard); }
   .est-how[open] summary :global(svg) { transform: rotate(90deg); }
@@ -382,7 +301,6 @@ css`
   .calib { margin-top: calc(-1 * var(--space-1)); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .cli { margin-top: calc(-1 * var(--space-1)); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
   .cli summary { display: flex; align-items: center; gap: var(--space-2); height: var(--control-md); color: var(--text-secondary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); cursor: pointer; list-style: none; border-radius: var(--radius-sm); }
-  .cli summary::-webkit-details-marker { display: none; }
   .cli summary :global(svg) { transition: transform var(--dur-fast) var(--ease-standard); }
   .cli[open] summary :global(svg) { transform: rotate(90deg); }
   .cli summary:hover { color: var(--text-primary); }

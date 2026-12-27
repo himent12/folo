@@ -22,7 +22,7 @@ import Note from '$lib/ui/Note';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
-import { copyWithToast } from '../routeUi';
+import { copyWithToast, usePhone } from '../routeUi';
 import { tooltip } from '$lib/ui/tooltip';
 import type { IconType } from '$lib/ui/types';
 import { buildLatestPerClass, type CheckpointCliBundle, type CheckpointCliMode } from './runExport';
@@ -95,7 +95,7 @@ export default function ConfigPanel(props: ConfigPanelProps) {
   );
   const fold = (title: string, items: () => Row[]) => <details><summary>{title}</summary>{list(null, items)}</details>;
 
-  const laptop = new MediaQuery(media.laptopUp, false), belowDesktop = new MediaQuery(media.upToDesktop, false), phone = new MediaQuery(media.phone, false);
+  const laptop = new MediaQuery(media.laptopUp, false), belowDesktop = new MediaQuery(media.upToDesktop, false), phone = usePhone();
   const tight = () => (laptop.current && belowDesktop.current) || phone.current;
   const headerBtn = (tip: string, icon: IconType, label: string, onclick: () => void) => (
     <span class="act-tip" use:tooltip={tip}>
@@ -274,7 +274,6 @@ css`
   details + details { margin-top: var(--space-1); }
   summary { display: flex; align-items: center; gap: var(--space-2); height: 28px; font-size: var(--type-sm-size); color: var(--text-secondary); cursor: pointer; list-style: none; }
   @media (pointer: coarse) { summary { height: 44px; } }
-  summary::-webkit-details-marker { display: none; }
   summary::before { content: ''; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease-standard); }
   details[open] summary::before { transform: rotate(45deg); }
   summary:hover { color: var(--text-primary); }
@@ -286,7 +285,6 @@ css`
     dd.long { grid-column: 1 / -1; padding-top: 2px; padding-left: 0; text-align: left; }
   }
   @media (max-width: 767px) { .cols { grid-template-columns: 1fr; } }
-  .scroll { overflow-x: auto; }
   .sk { display: grid; gap: var(--space-3); padding: var(--space-4); }
   .none { padding: 0 var(--space-4) var(--space-4); }
   .cls { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }

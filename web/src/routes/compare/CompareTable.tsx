@@ -248,40 +248,20 @@ export default function CompareTable(props: {
   const shown = computed(() => (pairMode.get() && base.get() && other.get() ? [base.get()!, other.get()!] : orderedRunsForExport(props.chosen, baselineId.get()))), pairH = signal(0);
   const stepOther = (d: number) => { const n = others.peek().length; otherAt.set((Math.min(otherAt.peek(), n - 1) + d + n) % n); };
   const offBase = (r: Run, f: (r: Run) => Setting) => { const b = base.get(); return r !== b && !!b && settingText(f(r)) !== settingText(f(b)); };
-  const cell = (v: () => Setting) => (
-    <>
-      {v().ident ? <Ident value={v().value} /> : <span class="val" class:whole={v().value.length <= 14 && !/\s/.test(v().value)} data-fact>{v().value}</span>}
-      {v().note ? <Note text={v().note!} fact /> : null}
-      {v().about ? <span class="k-sub v-about">{v().about}</span> : null}
-    </>
-  );
+  const cell = (v: () => Setting) => <>{v().ident ? <Ident value={v().value} /> : <span class="val" class:whole={v().value.length <= 14 && !/\s/.test(v().value)} data-fact>{v().value}</span>}{v().note ? <Note text={v().note!} fact /> : null}{v().about ? <span class="k-sub v-about">{v().about}</span> : null}</>;
   const settingRow = (row: () => CompareSettingRow, markDiff: boolean) => (
     <tr>
       <td class="k">{row()[0]}</td>
-      <For each={shown.get()} key={(r) => r.id}>
-        {(r) => {
-          const off = () => markDiff && offBase(r(), row()[1]), value = () => row()[1](r());
-          return (
-            <td class="num cfg" class:diff={off()} class:same={markDiff && r() !== base.get() && !off()} class:base={markDiff && r() === base.get()}>
-              {off() ? <span class="chg-row"><span class="chg" aria-hidden="true"></span><span>{cell(value)}<span class="sr-only">, differs from the baseline</span></span></span> : cell(value)}
-            </td>
-          );
-        }}
-      </For>
+      <For each={shown.get()} key={(r) => r.id}>{(r) => {
+        const off = () => markDiff && offBase(r(), row()[1]), value = () => row()[1](r());
+        return <td class="num cfg" class:diff={off()} class:same={markDiff && r() !== base.get() && !off()} class:base={markDiff && r() === base.get()}>{off() ? <span class="chg-row"><span class="chg" aria-hidden="true"></span><span>{cell(value)}<span class="sr-only">, differs from the baseline</span></span></span> : cell(value)}</td>;
+      }}</For>
     </tr>
   );
   const rangeText = (t: { first: number; last: number }) => (t.first === t.last ? `Run ${t.first}` : `Runs ${t.first}–${t.last}`);
   const showExport = computed(() => props.chosen.length >= 2 && !!(props.onCopyMarkdown || props.onDownloadCsv));
-
   return (
-    <Panel title="Hyperparameters & results" meta={sameRows.get().length ? `${count(diffRows.get().length, 'setting')} ${diffRows.get().length === 1 ? 'differs' : 'differ'}` : undefined} pad="none" id="cmp-table" actions={
-      showExport.get() ? (
-        <span class="cmp-export-actions" data-run-compare-export-actions>
-          {props.onCopyMarkdown ? <Button size="sm" variant="ghost" icon={props.copiedMd ? Check : Copy} data-run-compare-copy-md onclick={props.onCopyMarkdown}>{props.copiedMd ? 'Copied' : 'Copy Markdown'}</Button> : null}
-          {props.onDownloadCsv ? <Button size="sm" variant="ghost" icon={Download} data-run-compare-download-csv onclick={props.onDownloadCsv}>Download CSV</Button> : null}
-        </span>
-      ) : undefined
-    }>
+    <Panel title="Hyperparameters & results" meta={sameRows.get().length ? `${count(diffRows.get().length, 'setting')} ${diffRows.get().length === 1 ? 'differs' : 'differ'}` : undefined} pad="none" id="cmp-table" actions={showExport.get() ? <span class="cmp-export-actions" data-run-compare-export-actions>{props.onCopyMarkdown ? <Button size="sm" variant="ghost" icon={props.copiedMd ? Check : Copy} data-run-compare-copy-md onclick={props.onCopyMarkdown}>{props.copiedMd ? 'Copied' : 'Copy Markdown'}</Button> : null}{props.onDownloadCsv ? <Button size="sm" variant="ghost" icon={Download} data-run-compare-download-csv onclick={props.onDownloadCsv}>Download CSV</Button> : null}</span> : undefined}>
       {pairMode.get() && other.get() ? (
         <div class="pair num" bind:offsetHeight={pairH}>
           <button type="button" class="pg" aria-label="Previous run" onclick={() => stepOther(-1)}><ChevronLeft size={16} aria-hidden="true" /></button>
@@ -290,71 +270,36 @@ export default function CompareTable(props: {
           <button type="button" class="more" onclick={() => allRuns.set(true)}>All {props.chosen.length} runs</button>
         </div>
       ) : props.narrow && allRuns.get() && props.chosen.length > 2 ? (
-        <p class="t-range num">
-          {tableRange.get() ? <>{rangeText(tableRange.get()!)} of {props.chosen.length}<span class="sep" aria-hidden="true">·</span></> : null}
-          <button type="button" class="more" onclick={() => allRuns.set(false)}>Two at a time</button>
-        </p>
+        <p class="t-range num">{tableRange.get() ? <>{rangeText(tableRange.get()!)} of {props.chosen.length}<span class="sep" aria-hidden="true">·</span></> : null}<button type="button" class="more" onclick={() => allRuns.set(false)}>Two at a time</button></p>
       ) : tableRange.get() ? (
-        <p class="t-range num">
-          {rangeText(tableRange.get()!)} of {props.chosen.length}
-          {tableRange.get()!.last < props.chosen.length ? <><span class="sep" aria-hidden="true">·</span><button type="button" class="more" onclick={scrollTableEnd}>Scroll for {props.chosen.length - tableRange.get()!.last} more →</button></> : null}
-        </p>
+        <p class="t-range num">{rangeText(tableRange.get()!)} of {props.chosen.length}{tableRange.get()!.last < props.chosen.length ? <><span class="sep" aria-hidden="true">·</span><button type="button" class="more" onclick={scrollTableEnd}>Scroll for {props.chosen.length - tableRange.get()!.last} more →</button></> : null}</p>
       ) : null}
       <div class="scroll" class:more={tableMore.get()} class:pairing={pairMode.get() && !!other.get()} style={{ '--pair-h': `${pairH.get()}px` }} ref={tableEl} onscroll={measureTable}>
         <table class="table fixed" class:two={pairMode.get()} style:min-width={pairMode.get() ? undefined : `${SETTING_COL + props.chosen.length * RUN_COL_MIN}px`}>
           <thead>
             <tr>
               <th style:width={shared.get() ? undefined : `${pairMode.get() ? PAIR_SETTING_COL : SETTING_COL}px`} scope="col"><span class="sr-only">Setting</span></th>
-              <For each={shown.get()} key={(r) => r.id}>
-                {(r) => (
-                  <th scope="col" tabindex={r() === base.get() ? -1 : undefined}>
-                    <span class="th">
-                      <span class="th-name" class:truncate={!pairMode.get()} title={pairMode.get() ? undefined : r().name}>{props.fill ? <i aria-hidden="true" style:background={props.fill(r().id)} /> : null}{r().name}</span>
-                      {props.chosen.length > 1 ? (
-                        r() === base.get() ? <span class="base-tag">Baseline</span> : (
-                          <button type="button" class="set-base" aria-label={`Swap baseline to ${r().name}`} title="Make this run the baseline" onclick={() => setBaseline(r())}><ArrowLeftRight size={12} aria-hidden="true" />Swap</button>
-                        )
-                      ) : null}
-                    </span>
-                  </th>
-                )}
-              </For>
+              <For each={shown.get()} key={(r) => r.id}>{(r) => (
+                <th scope="col" tabindex={r() === base.get() ? -1 : undefined}>
+                  <span class="th">
+                    <span class="th-name" class:truncate={!pairMode.get()} title={pairMode.get() ? undefined : r().name}>{props.fill ? <i aria-hidden="true" style:background={props.fill(r().id)} /> : null}{r().name}</span>
+                    {props.chosen.length > 1 ? (r() === base.get() ? <span class="base-tag">Baseline</span> : <button type="button" class="set-base" aria-label={`Swap baseline to ${r().name}`} title="Make this run the baseline" onclick={() => setBaseline(r())}><ArrowLeftRight size={12} aria-hidden="true" />Swap</button>) : null}
+                  </span>
+                </th>
+              )}</For>
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td class="k">{props.runsStale ? 'Last known status' : 'Status'}</td>
-              <For each={shown.get()} key={(r) => r.id}>
-                {(r) => <td><StatusBadge run={r()} plain lastKnown={props.runsStale ? statusWord(r()) : undefined} /></td>}
-              </For>
-            </tr>
-            <tr>
-              <td class="k">Best mAP50-95<span class="k-sub">any epoch</span></td>
-              <For each={shown.get()} key={(r) => r.id}>
-                {(r) => { const win = () => bestOf.get().get(r().id)?.word; return <td class="num" class:winner={!!win()}>{bestScore(r())}{win() ? <>{' '}<span class="tag" data-fact>{win()}</span></> : null}</td>; }}
-              </For>
-            </tr>
+            <tr><td class="k">{props.runsStale ? 'Last known status' : 'Status'}</td><For each={shown.get()} key={(r) => r.id}>{(r) => <td><StatusBadge run={r()} plain lastKnown={props.runsStale ? statusWord(r()) : undefined} /></td>}</For></tr>
+            <tr><td class="k">Best mAP50-95<span class="k-sub">any epoch</span></td><For each={shown.get()} key={(r) => r.id}>{(r) => { const win = () => bestOf.get().get(r().id)?.word; return <td class="num" class:winner={!!win()}>{bestScore(r())}{win() ? <>{' '}<span class="tag" data-fact>{win()}</span></> : null}</td>; }}</For></tr>
             <tr>
               <td class="k">Precision · recall</td>
-              <For each={shown.get()} key={(r) => r.id}>
-                {(r) => {
-                  const v = () => bestEpochVal(r(), props.metrics.data);
-                  return (
-                    <td class="num">
-                      {v() ? (
-                        <>
-                          {metric(v()!.precision)} · {metric(v()!.recall)}
-                          <span class="pr-at">{v()!.precision === 0 && v()!.recall === 0 ? 'no detections' : <Meta><span>{v()!.best_f1_conf != null ? `conf ${conf(v()!.best_f1_conf)}` : 'best-F1 conf'}</span><span>ep {r().best?.epoch}</span></Meta>}</span>
-                        </>
-                      ) : '—'}
-                    </td>
-                  );
-                }}
-              </For>
+              <For each={shown.get()} key={(r) => r.id}>{(r) => {
+                const v = () => bestEpochVal(r(), props.metrics.data);
+                return <td class="num">{v() ? <>{metric(v()!.precision)} · {metric(v()!.recall)}<span class="pr-at">{v()!.precision === 0 && v()!.recall === 0 ? 'no detections' : <Meta><span>{v()!.best_f1_conf != null ? `conf ${conf(v()!.best_f1_conf)}` : 'best-F1 conf'}</span><span>ep {r().best?.epoch}</span></Meta>}</span></> : '—'}</td>;
+              }}</For>
             </tr>
-            <For each={progressRows} key={(row) => row[0]}>{(row) => (
-              <tr><td class="k">{row()[0]}</td><For each={shown.get()} key={(r) => r.id}>{(r) => <td class="num">{row()[1](r(), props.runsUpdated)}</td>}</For></tr>
-            )}</For>
+            <For each={progressRows} key={(row) => row[0]}>{(row) => <tr><td class="k">{row()[0]}</td><For each={shown.get()} key={(r) => r.id}>{(r) => <td class="num">{row()[1](r(), props.runsUpdated)}</td>}</For></tr>}</For>
             <For each={diffRows.get()} key={(row) => row[0]}>{(row) => settingRow(row, true)}</For>
             {sameRows.get().length ? (
               <>

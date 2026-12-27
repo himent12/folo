@@ -274,7 +274,6 @@ css`
   .thr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .link { color: var(--text-primary); }
   .link:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
-  .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
   .details { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: var(--space-8); align-items: start; }
   .details dt { color: var(--text-tertiary); white-space: nowrap; }
   .details dd { min-width: 0; overflow-wrap: anywhere; }

@@ -5,12 +5,11 @@ import Download from '$icons/download';
 import Eye from '$icons/eye';
 import EyeOff from '$icons/eye-off';
 import FileJson from '$icons/file-json';
-import { computed, css, effect, For, MediaQuery, onWindow, signal, untrack, type Signal } from 'fw';
+import { computed, css, effect, For, onWindow, signal, untrack, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
 import type { Bench, BenchAccuracy, BenchDetection, BenchEntry, BenchEntryImage, Box } from '$lib/api/types';
 import { containFit, edgeRoom, insetFit, placeBox } from '$lib/bench/frame';
 import { matchImage } from '$lib/bench/match';
-import { media } from '$lib/design/tokens';
 import { placeChips } from '$lib/detect/chips';
 import { cancelOnRemove } from '$lib/detect/DetectionView';
 import { conf, num } from '$lib/format';
@@ -28,6 +27,7 @@ import {
   exportBenchErrorsCsv, exportBenchErrorsJson, filterAndSortImages, hasBenchErrorRows, summarizeGalleryErrors,
   type ErrorFilter, type ErrorSort, type ImageDiagnostics, type Outcome,
 } from './errorExport';
+import { usePhone } from '../../routeUi';
 
 export const GALLERY_PAGE = 24;
 
@@ -83,31 +83,26 @@ export function MatchView(props: MatchViewProps) {
 
   return (
     <div class="mv" class:full={full()} class:small={cw.get() > 0 && cw.get() < 480} bind:clientWidth={cw} bind:clientHeight={ch}>
-      {props.src ? (
-        <img ref={cancelOnRemove} src={props.src} alt={props.alt ?? ''} class:loaded={loaded.get()} style:inset={`${room.get()}px`} style:width={`calc(100% - ${2 * room.get()}px)`} style:height={`calc(100% - ${2 * room.get()}px)`} draggable="false" onload={() => loaded.set(true)} />
-      ) : null}
+      {props.src ? <img ref={cancelOnRemove} src={props.src} alt={props.alt ?? ''} class:loaded={loaded.get()} style:inset={`${room.get()}px`} style:width={`calc(100% - ${2 * room.get()}px)`} style:height={`calc(100% - ${2 * room.get()}px)`} draggable="false" onload={() => loaded.set(true)} /> : null}
       {geo.get() ? (
         <div class="layer" aria-hidden="true">
-          <For each={marks.get()} key={(k) => k.key}>
-            {(k, n) => {
-              const at = computed(() => {
-                const r = placeBox(room.get() > 0 && !on(k().box) ? plain.get()! : geo.get()!, k().box);
-                const w = Math.max(1, r.width), h = Math.max(1, r.height), c = full() ? 0 : 0.5;
-                return { left: r.left - (w - r.width) * c, top: r.top - (h - r.height) * c, width: w, height: h };
-              });
-              const chip = () => chips.get()[n()];
-              return (
-                <div class={`box ${k().visual}`} class:on={active() === k().key} class:dim={active() !== null && active() !== k().key} style:left={`${at.get().left}px`} style:top={`${at.get().top}px`} style:width={`${at.get().width}px`} style:height={`${at.get().height}px`}>
-                  {k().visual === 'wrong' ? <span class="x" /> : null}
-                  {full() && chip() && (!chip()!.hidden || active() === k().key) ? (
-                    <span class="chip" style:left={`${chip()!.dx - 2 + (k().visual === 'wrong' ? 12 : 0)}px`} style:top={`${chip()!.dy - 2}px`}>
-                      {k().visual === 'missed' ? `missed ${name(k().box.class)}` : k().visual === 'plain-truth' ? `GT ${name(k().box.class)}` : <>{name(k().box.class)}{k().score !== undefined && k().score! < 1 ? <span class="sc">{k().score!.toFixed(2)}</span> : null}</>}
-                    </span>
-                  ) : null}
-                </div>
-              );
-            }}
-          </For>
+          <For each={marks.get()} key={(k) => k.key}>{(k, n) => {
+            const at = computed(() => {
+              const r = placeBox(room.get() > 0 && !on(k().box) ? plain.get()! : geo.get()!, k().box), w = Math.max(1, r.width), h = Math.max(1, r.height), c = full() ? 0 : 0.5;
+              return { left: r.left - (w - r.width) * c, top: r.top - (h - r.height) * c, width: w, height: h };
+            });
+            const chip = () => chips.get()[n()];
+            return (
+              <div class={`box ${k().visual}`} class:on={active() === k().key} class:dim={active() !== null && active() !== k().key} style:left={`${at.get().left}px`} style:top={`${at.get().top}px`} style:width={`${at.get().width}px`} style:height={`${at.get().height}px`}>
+                {k().visual === 'wrong' ? <span class="x" /> : null}
+                {full() && chip() && (!chip()!.hidden || active() === k().key) ? (
+                  <span class="chip" style:left={`${chip()!.dx - 2 + (k().visual === 'wrong' ? 12 : 0)}px`} style:top={`${chip()!.dy - 2}px`}>
+                    {k().visual === 'missed' ? `missed ${name(k().box.class)}` : k().visual === 'plain-truth' ? `GT ${name(k().box.class)}` : <>{name(k().box.class)}{k().score !== undefined && k().score! < 1 ? <span class="sc">{k().score!.toFixed(2)}</span> : null}</>}
+                  </span>
+                ) : null}
+              </div>
+            );
+          }}</For>
         </div>
       ) : null}
     </div>
@@ -131,7 +126,7 @@ const EXPORTS = [
 ] as const;
 
 export default function ImagesSection(props: ImagesSectionProps) {
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
   const errorFilter = signal<ErrorFilter>('all'), errorSort = signal<ErrorSort>('worst');
   const showTruth = signal(true), showPred = signal(true), showErrors = signal(true);
   const layerDefs: readonly { label: string; sig: Signal<boolean> }[] = [{ label: 'GT', sig: showTruth }, { label: 'Pred', sig: showPred }, { label: 'Error marks', sig: showErrors }];
@@ -223,49 +218,15 @@ export default function ImagesSection(props: ImagesSectionProps) {
   };
   const name = (c: number) => props.bench.classes[c] ?? `class ${c}`;
 
-  const layerToggles = () => (
-    <div class="layers" role="group" aria-label="Canvas box layers">
-      <For each={layerDefs} key={(l) => l.label}>
-        {(l) => <Button size="sm" variant={l().sig.get() ? 'secondary' : 'ghost'} icon={l().sig.get() ? Eye : EyeOff} aria-pressed={l().sig.get()} onclick={() => l().sig.set((v) => !v)}>{l().label}</Button>}
-      </For>
-    </div>
-  );
-  const legend = () => (
-    <>
-      {showErrors.get() ? (
-        <><span class="lg"><i class="k right" aria-hidden="true" />TP (Right)</span><span class="lg"><i class="k wrong" aria-hidden="true"><b /></i>FP (Wrong)</span><span class="lg"><i class="k missed" aria-hidden="true" />FN (Missed GT)</span></>
-      ) : (
-        <><span class="lg"><i class="k plain-pred" aria-hidden="true" />Predicted</span><span class="lg"><i class="k plain-truth" aria-hidden="true" />Ground truth</span></>
-      )}
-    </>
-  );
+  const layerToggles = () => <div class="layers" role="group" aria-label="Canvas box layers"><For each={layerDefs} key={(l) => l.label}>{(l) => <Button size="sm" variant={l().sig.get() ? 'secondary' : 'ghost'} icon={l().sig.get() ? Eye : EyeOff} aria-pressed={l().sig.get()} onclick={() => l().sig.set((v) => !v)}>{l().label}</Button>}</For></div>;
+  const legend = () => <>{showErrors.get() ? <><span class="lg"><i class="k right" aria-hidden="true" />TP (Right)</span><span class="lg"><i class="k wrong" aria-hidden="true"><b /></i>FP (Wrong)</span><span class="lg"><i class="k missed" aria-hidden="true" />FN (Missed GT)</span></> : <><span class="lg"><i class="k plain-pred" aria-hidden="true" />Predicted</span><span class="lg"><i class="k plain-truth" aria-hidden="true" />Ground truth</span></>}</>;
   const tally = (d: () => ImageDiagnostics, showIou = false) => (
-    <>
-      {showErrors.get() ? (
-        <>
-          <span class="err-pill tp">TP {d().tp}</span>{' '}
-          {d().fp ? <span class="err-pill fp">FP {d().fp}</span> : null}{' '}
-          {d().fn ? <span class="err-pill fn">FN {d().fn}</span> : null}{' '}
-          {!d().fp && !d().fn ? <span class="ok">{d().truthCount ? 'Clean' : 'Empty'}</span> : null}
-          {showIou && d().meanIou !== null ? <span class="t-item faint">mIoU {num(d().meanIou, 2)}</span> : null}
-        </>
-      ) : <span class="t-item faint">{d().truthCount} GT · {d().tp + d().fp} pred</span>}
-    </>
+    <>{showErrors.get() ? <><span class="err-pill tp">TP {d().tp}</span>{' '}{d().fp ? <span class="err-pill fp">FP {d().fp}</span> : null}{' '}{d().fn ? <span class="err-pill fn">FN {d().fn}</span> : null}{' '}{!d().fp && !d().fn ? <span class="ok">{d().truthCount ? 'Clean' : 'Empty'}</span> : null}{showIou && d().meanIou !== null ? <span class="t-item faint">mIoU {num(d().meanIou, 2)}</span> : null}</> : <span class="t-item faint">{d().truthCount} GT · {d().tp + d().fp} pred</span>}</>
   );
-  const renderMatch = (im: () => BenchEntryImage, src: () => string | null, full = false, alt?: () => string) => (
-    <MatchView src={src()} width={im().image.width} height={im().image.height} truth={im().image.boxes} detections={im().detections} classes={props.bench.classes} showTruth={showTruth.get()} showPred={showPred.get()} showErrors={showErrors.get()} full={full} active={full ? active.get() : undefined} alt={alt ? alt() : ''} />
-  );
-
+  const renderMatch = (im: () => BenchEntryImage, src: () => string | null, full = false, alt?: () => string) => <MatchView src={src()} width={im().image.width} height={im().image.height} truth={im().image.boxes} detections={im().detections} classes={props.bench.classes} showTruth={showTruth.get()} showPred={showPred.get()} showErrors={showErrors.get()} full={full} active={full ? active.get() : undefined} alt={alt ? alt() : ''} />;
   const isFiltered = computed(() => errorFilter.get() !== 'all');
-  const posText = computed(() => {
-    const i = openIdx.get();
-    return i < 0 ? '' : isFiltered.get() ? `${num(i + 1)} of ${num(visible.get().length)} matching` : `${num(i + 1)} of ${num(total.get() ?? visible.get().length)}`;
-  });
-  const canStepNext = computed(() => {
-    const i = openIdx.get();
-    return i >= 0 && (i + 1 < visible.get().length || (total.get() !== null && images.get().length < total.get()!));
-  });
-
+  const posText = computed(() => { const i = openIdx.get(); return i < 0 ? '' : isFiltered.get() ? `${num(i + 1)} of ${num(visible.get().length)} matching` : `${num(i + 1)} of ${num(total.get() ?? visible.get().length)}`; });
+  const canStepNext = computed(() => { const i = openIdx.get(); return i >= 0 && (i + 1 < visible.get().length || (total.get() !== null && images.get().length < total.get()!)); });
   return (
     <>
       <Panel title="Images" meta={total.get() !== null ? imagesText(total.get()!) : undefined} id="images" actions={() => <Select size="sm" label="Sort evaluated images" bind:value={errorSort} options={SORT_OPTIONS} />}>
@@ -276,108 +237,57 @@ export default function ImagesSection(props: ImagesSectionProps) {
             <div class="explorer-right">
               {layerToggles()}
               <div class="export-acts" role="group" aria-label="Export loaded errors">
-                <span class="scope">
-                  <strong>Export loaded errors</strong>
-                  <span class="num" aria-live="polite">
-                    {total.get() == null ? `${num(images.get().length)} loaded` : `${num(images.get().length)} of ${num(total.get()!)} loaded`}
-                    {isFiltered.get() ? ` · ${num(visible.get().length)} matching` : ''}
-                  </span>
-                </span>
-                <For each={EXPORTS} key={(x) => x.kind}>
-                  {(x) => (
-                    <span use:tooltip={!hasExportErrors.get() ? 'No failure cases in the current filter' : undefined}>
-                      <Button size="sm" variant="secondary" icon={phone.current ? undefined : x().icon} disabled={!hasExportErrors.get()} data-bench-error-export={x().kind} aria-label={`Export loaded errors as ${x().label}`} onclick={() => x().run(exportInput())}>{x().label}</Button>
-                    </span>
-                  )}
-                </For>
+                <span class="scope"><strong>Export loaded errors</strong><span class="num" aria-live="polite">{total.get() == null ? `${num(images.get().length)} loaded` : `${num(images.get().length)} of ${num(total.get()!)} loaded`}{isFiltered.get() ? ` · ${num(visible.get().length)} matching` : ''}</span></span>
+                <For each={EXPORTS} key={(x) => x.kind}>{(x) => <span use:tooltip={!hasExportErrors.get() ? 'No failure cases in the current filter' : undefined}><Button size="sm" variant="secondary" icon={phone.current ? undefined : x().icon} disabled={!hasExportErrors.get()} data-bench-error-export={x().kind} aria-label={`Export loaded errors as ${x().label}`} onclick={() => x().run(exportInput())}>{x().label}</Button></span>}</For>
               </div>
             </div>
           </div>
           <p class="legend">{legend()}</p>
         </div>
-        {error.get() && !images.get().length ? (
-          <ErrorState error={error.get()} compact title="Could not load its images" retry={() => load(true)} />
-        ) : (
+        {error.get() && !images.get().length ? <ErrorState error={error.get()} compact title="Could not load its images" retry={() => load(true)} /> : (
           <>
             {!loading.get() && images.get().length > 0 && visible.get().length === 0 ? (
               <div class="filter-empty" role="status">
                 <p>No loaded images match this error filter ({num(images.get().length)} inspected).</p>
-                <div class="filter-empty-actions">
-                  <Button size="sm" variant="secondary" onclick={() => errorFilter.set('all')}>Show all</Button>
-                  {total.get() !== null && images.get().length < total.get()! ? <Button size="sm" variant="primary" loading={loading.get()} onclick={() => load(false)}>Load {Math.min(GALLERY_PAGE, total.get()! - images.get().length)} more</Button> : null}
-                </div>
+                <div class="filter-empty-actions"><Button size="sm" variant="secondary" onclick={() => errorFilter.set('all')}>Show all</Button>{total.get() !== null && images.get().length < total.get()! ? <Button size="sm" variant="primary" loading={loading.get()} onclick={() => load(false)}>Load {Math.min(GALLERY_PAGE, total.get()! - images.get().length)} more</Button> : null}</div>
               </div>
             ) : (
               <ul class="grid" aria-label={`Images of ${props.entry.name}, ${SORT_OPTIONS.find((o) => o.value === errorSort.get())?.label.toLowerCase() ?? 'worst first'}`}>
-                <For each={visible.get()} key={(entry) => entry.item.image.id}>
-                  {(entry) => {
-                    const im = () => entry().item, d = () => entry().diag;
-                    return (
-                      <li>
-                        <button type="button" class="tile" onclick={() => openId.set(im().image.id)}>
-                          <span class="sr-only image-description">{`${im().image.file}: ${d().tp} of ${d().truthCount} found, ${d().fn} missed, ${d().fp} wrong. Open`}</span>
-                          <span class="img" style:aspect-ratio={ratio.get()}>{renderMatch(im, () => urls.get()[im().image.id] ?? null)}</span>
-                          <span class="cap num">{tally(d)}</span>
-                        </button>
-                      </li>
-                    );
-                  }}
-                </For>
-                {loading.get() ? (
-                  <For each={Array.from({ length: images.get().length ? 4 : 8 }, (_, k) => k)} key={(k) => k}>
-                    {() => <li aria-hidden="true"><span class="tile sk"><span class="img" style:aspect-ratio={ratio.get()}><Skeleton h="100%" r="0" image /></span><span class="cap"><Skeleton w="60%" h="12px" /></span></span></li>}
-                  </For>
-                ) : null}
+                <For each={visible.get()} key={(entry) => entry.item.image.id}>{(entry) => {
+                  const im = () => entry().item, d = () => entry().diag;
+                  return <li><button type="button" class="tile" onclick={() => openId.set(im().image.id)}><span class="sr-only image-description">{`${im().image.file}: ${d().tp} of ${d().truthCount} found, ${d().fn} missed, ${d().fp} wrong. Open`}</span><span class="img" style:aspect-ratio={ratio.get()}>{renderMatch(im, () => urls.get()[im().image.id] ?? null)}</span><span class="cap num">{tally(d)}</span></button></li>;
+                }}</For>
+                {loading.get() ? <For each={Array.from({ length: images.get().length ? 4 : 8 }, (_, k) => k)} key={(k) => k}>{() => <li aria-hidden="true"><span class="tile sk"><span class="img" style:aspect-ratio={ratio.get()}><Skeleton h="100%" r="0" image /></span><span class="cap"><Skeleton w="60%" h="12px" /></span></span></li>}</For> : null}
               </ul>
             )}
             {total.get() !== null ? (
               <div class="foot">
-                <span class="count num" role="status" aria-live="polite">
-                  {isFiltered.get() ? `${num(visible.get().length)} matching of ${num(images.get().length)} loaded (${num(total.get()!)} total)` : `${num(images.get().length)} of ${num(total.get()!)}`}
-                </span>
+                <span class="count num" role="status" aria-live="polite">{isFiltered.get() ? `${num(visible.get().length)} matching of ${num(images.get().length)} loaded (${num(total.get()!)} total)` : `${num(images.get().length)} of ${num(total.get()!)}`}</span>
                 {images.get().length < total.get()! ? <Button size="sm" loading={loading.get() && images.get().length > 0} onclick={() => load(false)}>Show {Math.min(GALLERY_PAGE, total.get()! - images.get().length)} more</Button> : null}
               </div>
             ) : null}
           </>
         )}
       </Panel>
-
-      <Dialog
-        open={shown.get() !== null} onclose={() => openId.set(null)} title={shown.get()?.image.file ?? 'Image'} size="lg" class="viewer"
-        footer={() => (
-          <>
-            <span class="v-pos num" aria-live="polite">{posText.get()}</span>
-            <Button icon={ChevronLeft} disabled={openIdx.get() <= 0} onclick={() => step(-1)}>Previous</Button>
-            <Button iconRight={ChevronRight} loading={loading.get()} disabled={!canStepNext.get()} onclick={() => step(1)}>Next</Button>
-          </>
-        )}
-      >
+      <Dialog open={shown.get() !== null} onclose={() => openId.set(null)} title={shown.get()?.image.file ?? 'Image'} size="lg" class="viewer" footer={() => <><span class="v-pos num" aria-live="polite">{posText.get()}</span><Button icon={ChevronLeft} disabled={openIdx.get() <= 0} onclick={() => step(-1)}>Previous</Button><Button iconRight={ChevronRight} loading={loading.get()} disabled={!canStepNext.get()} onclick={() => step(1)}>Next</Button></>}>
         {shownEntry.get() ? (
           <div class="v-body">
-            <div class="v-img" style={{ 'aspect-ratio': `${shown.get()!.image.width} / ${shown.get()!.image.height}`, '--ar': shown.get()!.image.width / shown.get()!.image.height }}>
-              {renderMatch(() => shown.get()!, () => fullUrl.get(), true, () => shown.get()!.image.file)}
-            </div>
+            <div class="v-img" style={{ 'aspect-ratio': `${shown.get()!.image.width} / ${shown.get()!.image.height}`, '--ar': shown.get()!.image.width / shown.get()!.image.height }}>{renderMatch(() => shown.get()!, () => fullUrl.get(), true, () => shown.get()!.image.file)}</div>
             <div class="v-side">
               <p class="v-tally num">{tally(() => shownEntry.get()!.diag, true)}</p>
               {layerToggles()}
               <p class="legend">{legend()}</p>
               <ul class="v-list" aria-label={`Boxes of ${shown.get()!.image.file}`}>
-                <For each={shownEntry.get()!.diag.boxes} key={(r) => r.key} fallback={<li class="v-none">No true box and no detection.</li>}>
-                  {(r) => {
-                    const isPredRow = () => r().key.startsWith('d'), canHighlight = () => (isPredRow() ? showPred.get() : showTruth.get());
-                    const swatchClass = () => (showErrors.get() ? r().outcome : isPredRow() ? 'plain-pred' : 'plain-truth');
-                    return (
-                      <li tabindex={0} class:on={active.get() === r().key} onpointerenter={() => canHighlight() && active.set(r().key)} onpointerleave={() => active.set(null)} onfocus={() => canHighlight() && active.set(r().key)} onblur={() => active.set(null)}>
-                        <i class={`k ${swatchClass()}`} aria-hidden="true">{showErrors.get() && r().outcome === 'wrong' ? <b /> : null}</i>
-                        <div class="v-info">
-                          <span class="v-cls">{name(r().cls)}</span>
-                          <span class="v-what" class:mismatch={showErrors.get() && r().cause === 'class-mismatch'}>{showErrors.get() ? r().detail : isPredRow() ? 'Predicted' : 'Ground truth'}</span>
-                        </div>
-                        <span class="v-sc num">{r().score !== null && props.entry.scored ? conf(r().score!) : ''}</span>
-                      </li>
-                    );
-                  }}
-                </For>
+                <For each={shownEntry.get()!.diag.boxes} key={(r) => r.key} fallback={<li class="v-none">No true box and no detection.</li>}>{(r) => {
+                  const isPredRow = () => r().key.startsWith('d'), canHighlight = () => (isPredRow() ? showPred.get() : showTruth.get()), swatchClass = () => (showErrors.get() ? r().outcome : isPredRow() ? 'plain-pred' : 'plain-truth');
+                  return (
+                    <li tabindex={0} class:on={active.get() === r().key} onpointerenter={() => canHighlight() && active.set(r().key)} onpointerleave={() => active.set(null)} onfocus={() => canHighlight() && active.set(r().key)} onblur={() => active.set(null)}>
+                      <i class={`k ${swatchClass()}`} aria-hidden="true">{showErrors.get() && r().outcome === 'wrong' ? <b /> : null}</i>
+                      <div class="v-info"><span class="v-cls">{name(r().cls)}</span><span class="v-what" class:mismatch={showErrors.get() && r().cause === 'class-mismatch'}>{showErrors.get() ? r().detail : isPredRow() ? 'Predicted' : 'Ground truth'}</span></div>
+                      <span class="v-sc num">{r().score !== null && props.entry.scored ? conf(r().score!) : ''}</span>
+                    </li>
+                  );
+                }}</For>
               </ul>
             </div>
           </div>

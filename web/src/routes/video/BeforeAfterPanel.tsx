@@ -1,9 +1,8 @@
 // Step 4 of Video Active Learning: honest matched-settings before/after evaluation, disclosures, and per-class regression table.
 import CircleAlert from '$icons/circle-alert';
 import GitCompareArrows from '$icons/git-compare-arrows';
-import { computed, createUniqueId, css, For, MediaQuery } from 'fw';
+import { computed, createUniqueId, css, For } from 'fw';
 import type { Split } from '$lib/api/types';
-import { media } from '$lib/design/tokens';
 import { count, metric, num } from '$lib/format';
 import Badge from '$lib/ui/Badge';
 import ErrorState from '$lib/ui/ErrorState';
@@ -16,12 +15,11 @@ import type { PerClassDeltaStatus } from '$lib/video/ranking';
 import { Banner, ChoiceField, checkpointPicker, Fields, NumberField, resourceOptions, StepAction } from './Controls';
 import { describeEffectiveMismatch, formatSignedPp, SPLIT_ROLE_LABEL, VERDICT_META, type BadgeTone, type EvalResultContext } from './helpers';
 import type { VideoWorkflowState } from './state';
+import { usePhone } from '../routeUi';
 
 const SPLIT_OPTIONS: { value: 'auto' | Split; label: string }[] = [
-  { value: 'auto', label: 'Auto (prefer untouched test)' },
-  { value: 'test', label: 'Untouched test split' },
-  { value: 'val', label: 'Validation split (val)' },
-  { value: 'train', label: 'Train split' },
+  { value: 'auto', label: 'Auto (prefer untouched test)' }, { value: 'test', label: 'Untouched test split' },
+  { value: 'val', label: 'Validation split (val)' }, { value: 'train', label: 'Train split' },
 ];
 const CLASS_STATUS_META: Record<PerClassDeltaStatus, { label: string; tone: BadgeTone }> = {
   improved: { label: 'Improved', tone: 'success' }, regressed: { label: 'Regressed', tone: 'danger' },
@@ -30,7 +28,7 @@ const CLASS_STATUS_META: Record<PerClassDeltaStatus, { label: string; tone: Badg
 
 /** Pure presentation component for an honest before/after comparison report. */
 export function EvalComparisonReport(props: { result: EvaluateBeforeAfterResult; context?: EvalResultContext | null }) {
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
   const r = () => props.result, cmp = () => r().comparison;
   const extraEffectiveDiffs = computed(() =>
     r().beforeSnapshot.effective === undefined && r().afterSnapshot.effective === undefined
@@ -53,67 +51,38 @@ export function EvalComparisonReport(props: { result: EvaluateBeforeAfterResult;
 
   return (
     <div class="report-wrap" data-eval-report data-verdict={verdictKey()} data-split-role={cmp().splitRole}>
-      {cmp().disclosure ? (
-        <Banner tone="warn" data-eval-disclosure={cmp().splitRole}><span>{cmp().disclosure}</span></Banner>
-      ) : matched.get() && cmp().splitRole === 'untouched_test' ? (
-        <Banner tone="ok" data-eval-untouched=""><span>Evaluated on the untouched test holdout with matched settings across both models.</span></Banner>
-      ) : null}
-
+      {cmp().disclosure ? <Banner tone="warn" data-eval-disclosure={cmp().splitRole}><span>{cmp().disclosure}</span></Banner>
+        : matched.get() && cmp().splitRole === 'untouched_test' ? <Banner tone="ok" data-eval-untouched=""><span>Evaluated on the untouched test holdout with matched settings across both models.</span></Banner> : null}
       {!matched.get() ? (
         <Banner tone="danger" icon={CircleAlert} title={`Unmatched evaluation settings (${count(settingDifferences().length, 'difference')})`} data-eval-unmatched="">
           <ul><For each={settingDifferences()} key={(d) => d}>{(d) => <li>{d()}</li>}</For></ul>
         </Banner>
       ) : null}
-
-      <Panel
-        title={matched.get() ? 'Matched before / after result' : 'Unmatched before / after evaluation'}
-        actions={() => <Badge tone={verdict().tone} data-verdict-badge>{verdict().label}</Badge>}
-      >
+      <Panel title={matched.get() ? 'Matched before / after result' : 'Unmatched before / after evaluation'} actions={() => <Badge tone={verdict().tone} data-verdict-badge>{verdict().label}</Badge>}>
         <div class="stack">
           <p class="summary" data-eval-summary>{summaryText()}</p>
           <div class="effective-settings" data-eval-identities>
-            <Meta>
-              <span>Dataset: {props.context?.datasetName || r().beforeReport.dataset_name || r().beforeReport.dataset_id}</span>
-              <span>Before: {props.context?.beforeModelName || r().beforeSnapshot.modelName}</span>
-              <span>After: {props.context?.afterModelName || r().afterSnapshot.modelName}</span>
-            </Meta>
+            <Meta><span>Dataset: {props.context?.datasetName || r().beforeReport.dataset_name || r().beforeReport.dataset_id}</span><span>Before: {props.context?.beforeModelName || r().beforeSnapshot.modelName}</span><span>After: {props.context?.afterModelName || r().afterSnapshot.modelName}</span></Meta>
           </div>
           <div class="effective-settings num" data-eval-settings>
             <Meta>
-              <span>Split: {r().split} ({SPLIT_ROLE_LABEL[cmp().splitRole]})</span>
-              <span>imgsz {num(r().settings.imgsz)}</span>
-              <span>conf {r().settings.conf}</span>
-              <span>iou {r().settings.iou}</span>
+              <span>Split: {r().split} ({SPLIT_ROLE_LABEL[cmp().splitRole]})</span><span>imgsz {num(r().settings.imgsz)}</span><span>conf {r().settings.conf}</span><span>iou {r().settings.iou}</span>
               {matchedEffective() ? <span>Effective: {matchedEffective()!.head} · fusion {matchedEffective()!.fusion} · score {matchedEffective()!.score}{matchedEffective()!.refine_edges ? ' · edge refine' : ''}</span> : null}
-              <span>{count(r().beforeSnapshot.images, 'image')}</span>
-              <span>{count(r().beforeSnapshot.boxes, 'GT box')}</span>
-              <span>{matched.get() ? 'Settings matched' : 'Settings unmatched — deltas suppressed'}</span>
+              <span>{count(r().beforeSnapshot.images, 'image')}</span><span>{count(r().beforeSnapshot.boxes, 'GT box')}</span><span>{matched.get() ? 'Settings matched' : 'Settings unmatched — deltas suppressed'}</span>
             </Meta>
           </div>
-
-          {matched.get() && cmp().regressedClasses.length > 0 ? (
-            <Banner tone="warn" data-regressed-classes=""><span>Regressed classes: {cmp().regressedClasses.join(', ')}.</span></Banner>
-          ) : null}
-
+          {matched.get() && cmp().regressedClasses.length > 0 ? <Banner tone="warn" data-regressed-classes=""><span>Regressed classes: {cmp().regressedClasses.join(', ')}.</span></Banner> : null}
           <KpiStrip label={matched.get() ? 'Aggregate metric deltas' : 'Individual run metrics (unmatched)'}>
-            {metricStat('map50_95', 'mAP50-95')}
-            {metricStat('map50', 'mAP50')}
-            {metricStat('precision', 'Precision')}
-            {metricStat('recall', 'Recall')}
+            {metricStat('map50_95', 'mAP50-95')}{metricStat('map50', 'mAP50')}{metricStat('precision', 'Precision')}{metricStat('recall', 'Recall')}
           </KpiStrip>
-
           {phone.current ? (
             <ul class="class-cards" aria-label={classLabel()} data-per-class-table>
               <For each={cmp().perClass} key={(c) => c.class}>
                 {(c) => (
                   <li class="class-card" class:regressed-row={matched.get() && c().status === 'regressed'} data-class-row={c().name}>
-                    <div class="class-card-head">
-                      <span class="class-card-name">{c().name}</span>
-                      {matched.get() ? statusBadge(c().status) : null}
-                    </div>
+                    <div class="class-card-head"><span class="class-card-name">{c().name}</span>{matched.get() ? statusBadge(c().status) : null}</div>
                     <div class="class-card-meta num">
-                      <span class="muted">Before {metric(c().before?.map50_95)}</span>
-                      <span>After {metric(c().after?.map50_95)}</span>
+                      <span class="muted">Before {metric(c().before?.map50_95)}</span><span>After {metric(c().after?.map50_95)}</span>
                       {matched.get() ? <span class:delta-pos={(c().deltaMap50_95 ?? 0) > 0.001} class:delta-neg={(c().deltaMap50_95 ?? 0) < -0.001}>{formatSignedPp(c().deltaMap50_95)}</span> : null}
                     </div>
                   </li>
@@ -129,20 +98,9 @@ export function EvalComparisonReport(props: { result: EvaluateBeforeAfterResult;
                     <th scope="col" class="r" style:width={matched.get() ? '104px' : '112px'}>Before mAP</th>
                     <th scope="col" class="r" style:width={matched.get() ? '104px' : '112px'}>After mAP</th>
                     {matched.get() ? (
-                      <>
-                        <th scope="col" class="r" style:width="96px">Δ mAP50-95</th>
-                        <th scope="col" class="r hide-sm" style:width="96px">Δ mAP50</th>
-                        <th scope="col" class="r hide-md" style:width="96px">Δ Prec</th>
-                        <th scope="col" class="r hide-md" style:width="96px">Δ Recall</th>
-                        <th scope="col" style:width="104px">Status</th>
-                      </>
+                      <><th scope="col" class="r" style:width="96px">Δ mAP50-95</th><th scope="col" class="r hide-sm" style:width="96px">Δ mAP50</th><th scope="col" class="r hide-md" style:width="96px">Δ Prec</th><th scope="col" class="r hide-md" style:width="96px">Δ Recall</th><th scope="col" style:width="104px">Status</th></>
                     ) : (
-                      <>
-                        <th scope="col" class="r hide-sm" style:width="112px">Before mAP50</th>
-                        <th scope="col" class="r hide-sm" style:width="112px">After mAP50</th>
-                        <th scope="col" class="r hide-md" style:width="104px">Before Prec</th>
-                        <th scope="col" class="r hide-md" style:width="104px">After Prec</th>
-                      </>
+                      <><th scope="col" class="r hide-sm" style:width="112px">Before mAP50</th><th scope="col" class="r hide-sm" style:width="112px">After mAP50</th><th scope="col" class="r hide-md" style:width="104px">Before Prec</th><th scope="col" class="r hide-md" style:width="104px">After Prec</th></>
                     )}
                   </tr>
                 </thead>
@@ -150,24 +108,11 @@ export function EvalComparisonReport(props: { result: EvaluateBeforeAfterResult;
                   <For each={cmp().perClass} key={(c) => c.class}>
                     {(c) => (
                       <tr class:regressed-row={matched.get() && c().status === 'regressed'} data-class-row={c().name}>
-                        <td>{c().name}</td>
-                        <td class="r num muted">{metric(c().before?.map50_95)}</td>
-                        <td class="r num">{metric(c().after?.map50_95)}</td>
+                        <td>{c().name}</td><td class="r num muted">{metric(c().before?.map50_95)}</td><td class="r num">{metric(c().after?.map50_95)}</td>
                         {matched.get() ? (
-                          <>
-                            <td class="r num" class:delta-pos={(c().deltaMap50_95 ?? 0) > 0.001} class:delta-neg={(c().deltaMap50_95 ?? 0) < -0.001}>{formatSignedPp(c().deltaMap50_95)}</td>
-                            <td class="r num hide-sm">{formatSignedPp(c().deltaMap50)}</td>
-                            <td class="r num hide-md">{formatSignedPp(c().deltaPrecision)}</td>
-                            <td class="r num hide-md">{formatSignedPp(c().deltaRecall)}</td>
-                            <td>{statusBadge(c().status)}</td>
-                          </>
+                          <><td class="r num" class:delta-pos={(c().deltaMap50_95 ?? 0) > 0.001} class:delta-neg={(c().deltaMap50_95 ?? 0) < -0.001}>{formatSignedPp(c().deltaMap50_95)}</td><td class="r num hide-sm">{formatSignedPp(c().deltaMap50)}</td><td class="r num hide-md">{formatSignedPp(c().deltaPrecision)}</td><td class="r num hide-md">{formatSignedPp(c().deltaRecall)}</td><td>{statusBadge(c().status)}</td></>
                         ) : (
-                          <>
-                            <td class="r num muted hide-sm">{metric(c().before?.map50)}</td>
-                            <td class="r num hide-sm">{metric(c().after?.map50)}</td>
-                            <td class="r num muted hide-md">{metric(c().before?.precision)}</td>
-                            <td class="r num hide-md">{metric(c().after?.precision)}</td>
-                          </>
+                          <><td class="r num muted hide-sm">{metric(c().before?.map50)}</td><td class="r num hide-sm">{metric(c().after?.map50)}</td><td class="r num muted hide-md">{metric(c().before?.precision)}</td><td class="r num hide-md">{metric(c().after?.precision)}</td></>
                         )}
                       </tr>
                     )}
@@ -216,10 +161,7 @@ export default function BeforeAfterPanel(props: { s: VideoWorkflowState }) {
 
             {s.evalClassMismatch.get() ? <Banner tone="warn" data-eval-class-mismatch=""><span>{s.evalClassMismatch.get()}</span></Banner> : null}
             {s.evalError.get() ? <ErrorState error={s.evalError.get()} title="Evaluation failed" compact /> : null}
-
-            <StepAction reason={evalGateReason.get()} loading={s.evaluating.get()} variant="primary" icon={GitCompareArrows} data-run-eval onclick={() => void s.runEvaluation()}>
-              Run matched evaluation
-            </StepAction>
+            <StepAction reason={evalGateReason.get()} loading={s.evaluating.get()} variant="primary" icon={GitCompareArrows} data-run-eval onclick={() => void s.runEvaluation()}>Run matched evaluation</StepAction>
           </div>
         )}
       </Panel>

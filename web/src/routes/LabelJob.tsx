@@ -8,13 +8,12 @@ import RotateCw from '$icons/rotate-cw';
 import Square from '$icons/square';
 import Trash from '$icons/trash-2';
 import WifiOff from '$icons/wifi-off';
-import { computed, css, effect, field, For, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
+import { computed, css, effect, field, For, onCleanup, signal, untrack, type Signal } from 'fw';
 import { lastKnown, Now } from '$lib/api/freshness';
 import { ApiError, hub } from '$lib/api/index';
 import { isActive, LiveLabelJob } from '$lib/api/liveLabel';
 import { Resource } from '$lib/api/resource';
 import type { Dataset, Split, UpdateLabelJob } from '$lib/api/types';
-import { media } from '$lib/design/tokens';
 import { ago, num } from '$lib/format';
 import { AGENT_NAME, INSTRUCTIONS_MAX } from '$lib/label';
 import { href, router } from '$lib/router';
@@ -43,6 +42,7 @@ import { Uploads } from './label/UploadStatus';
 import { images as imagesText, jobStatus, toLabel } from './label/words';
 import { datasetPresence, datasetsFor, type DatasetPresence } from './overview/newDatasets';
 import Logs from './run/Logs';
+import { usePhone, useSystem, useRouteParam } from './routeUi';
 
 const TILES = Array.from({ length: 12 }, (_, i) => i);
 
@@ -59,7 +59,7 @@ function JobConfirm(props: {
 }
 
 export default function LabelJob() {
-  const id = computed(() => router.route.params.id ?? '');
+  const id = useRouteParam();
   const show = computed<Show>(() => {
     const s = router.route.query.get('show');
     if (s === 'unreviewed') return 'review';
@@ -67,7 +67,7 @@ export default function LabelJob() {
   });
   const imageParam = computed(() => router.route.query.get('image'));
 
-  const system = new Resource((s) => hub.api.system(s));
+  const system = useSystem();
   const noLabel = computed(() => labelUnavailable(system.data));
   const agents = new Resource((s) => (noLabel.get() ? Promise.resolve(undefined) : hub.api.labelAgents(s)));
   const live = new LiveLabelJob(() => (noLabel.get() ? null : id.get() || null));
@@ -224,7 +224,7 @@ export default function LabelJob() {
   const openAdd = (tab: 'upload' | 'folder') => (addTab.set(tab), addOpen.set(true));
   const onfiles = (e: Event) => { const input = e.currentTarget as HTMLInputElement; void uploads.files([...(input.files ?? [])]); input.value = ''; };
 
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
   const datasetWhy = computed(() => { const cur = job.get(); return !cur ? null : running.get() ? 'Wait for the agent to finish' : live.loading ? 'Loading images…' : cur.counts.labeled === 0 ? 'Label an image first' : null; });
   const datasetNext = computed(() => !!job.get() && !datasetWhy.get() && job.get()!.counts.images > 0 && toLabel(job.get()!) === 0);
   const editItems: MenuItem[] = [{ label: 'Edit job', icon: Pencil, onclick: () => editOpen.set(true) }, { label: 'Delete job', icon: Trash, danger: true, onclick: () => deleteOpen.set(true) }];

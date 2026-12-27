@@ -270,7 +270,6 @@ css`
   .err-inline { font-size: var(--type-sm-size); color: var(--danger-text); }
   .advanced { border-top: 1px solid var(--line-subtle); padding-top: var(--space-3); }
   .advanced summary { display: flex; flex-wrap: wrap; min-height: var(--control-lg); align-items: center; gap: var(--space-2); cursor: pointer; font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-primary); list-style: none; }
-  .advanced summary::-webkit-details-marker { display: none; }
   .advanced[open] summary :global(svg) { transform: rotate(90deg); }
   .adv-body { display: flex; flex-direction: column; gap: var(--space-3); margin-top: var(--space-3); }
   @media (hover: hover) { .preset-chip:hover { border-color: var(--line-control-hover); } }

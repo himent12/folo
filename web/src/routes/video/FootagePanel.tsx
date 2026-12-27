@@ -5,9 +5,8 @@ import Play from '$icons/play';
 import Square from '$icons/square';
 import Trash2 from '$icons/trash-2';
 import Upload from '$icons/upload';
-import { computed, createUniqueId, css, For, MediaQuery } from 'fw';
+import { computed, createUniqueId, css, For } from 'fw';
 import { hub } from '$lib/api/index';
-import { media } from '$lib/design/tokens';
 import { count, duration } from '$lib/format';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
@@ -25,11 +24,12 @@ import { VIDEO_ACCEPT } from '../playground/media';
 import { Banner, ChoiceField, Fields, NumberField, resourceOptions, StepAction } from './Controls';
 import { CLIP_ROLE_OPTIONS, formatClipDuration, NONE_OPTION, PHASE_LABEL, type RuntimeChoice } from './helpers';
 import type { ClipEntry, VideoWorkflowState } from './state';
+import { usePhone } from '../routeUi';
 
 const MULTI_VIDEO_ACCEPT = `video/*,${VIDEO_ACCEPT}`;
 
 export default function FootagePanel(props: { s: VideoWorkflowState }) {
-  const s = props.s, uid = createUniqueId(), phone = new MediaQuery(media.phone, false);
+  const s = props.s, uid = createUniqueId(), phone = usePhone();
   let fileInput!: HTMLInputElement;
 
   const modelOptions = computed(() => resourceOptions(s.models.data, (m) => `${m.arch}, ${count(m.classes.length, 'class')}`));

@@ -118,255 +118,143 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
 
   return (
     <div class="world-pg" data-world-tab="playground">
-      {props.error && !hasTarget.get() ? (
-        <Panel pad="none"><ErrorState error={props.error} title="Could not load world models" retry={props.onRefresh} /></Panel>
-      ) : props.loading && !hasTarget.get() ? (
-        <Panel><p class="muted-note">Loading world models…</p></Panel>
-      ) : !hasTarget.get() ? (
-        <Panel pad="none">
-          <EmptyState icon={Sparkles} title="No world models available"
-            description={props.datasets.length ? 'Train a world model on one of your episode datasets, then try it here.' : 'Generate a dataset of episodes, then train a world model to try here.'}
-            actions={props.setupAction} />
-        </Panel>
-      ) : (
-        <>
-          <div class="pg-grid">
-            <Panel id="world-stage" title={frameTitle.get()} meta={stageMeta.get()} pad="none"
-              actions={() => <Button size="sm" icon={RotateCcw} disabled={!canReset.get()} onclick={() => void st.reset()}>Reset</Button>}>
-              <div class="stage-content">
-                {st.error.get() ? <ErrorState compact error={st.error.get()} title="World session failed" retry={() => void st.startSession()} /> : null}
-                {phaseNote.get() ? <p class="phase-note">{phaseNote.get()}</p> : null}
-                {frameStatus.get() === 'failed' && !st.error.get() ? (
-                  <div class="frame-warning">
-                    <span role="status">Could not display step {st.stepCount.get()}.{displayed.get() != null ? ` Showing step ${displayed.get()}.` : ''}</span>
-                    {st.frame.get().url || st.frame.get().rgba
-                      ? <Button size="sm" icon={RotateCcw} disabled={locked.get()} onclick={retryFrame}>Retry frame</Button>
-                      : <span>Reset the session to load a new frame.</span>}
-                  </div>
-                ) : null}
-
-                <button type="button" class="settings-jump" aria-controls="world-session" onclick={showSettings}>
-                  <span class="current-model">{targetName.get()}</span><SlidersHorizontal aria-hidden="true" size={16} />Session settings
-                </button>
-                <div class="stage">
-                  <div class="canvas-well" class:split={hasRealSplit.get()} role="group" aria-label="Simulation frame"
-                    aria-describedby={keyboardEnabled.get() ? 'world-key-hint' : undefined} tabindex={keyboardEnabled.get() ? 0 : -1}
-                    ref={(el) => (frame = el)} onfocus={() => frameFocused.set(true)} onblur={() => frameFocused.set(false)} onkeydown={frameKey}>
-                    {hasRealSplit.get() ? (
-                      <>
-                        <figure class="frame-box">
-                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={realCanvas} role="img" aria-label={`Real environment · ${frameLabel.get()}`} />
-                          <figcaption>Real environment</figcaption>
-                        </figure>
-                        <figure class="frame-box">
-                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={predCanvas} role="img" aria-label={`Prediction · ${frameLabel.get()}`} />
-                          <figcaption>World model</figcaption>
-                        </figure>
-                      </>
-                    ) : (
-                      <figure class="frame-box">
-                        <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={predCanvas} role="img" aria-label={frameLabel.get()} />
-                      </figure>
-                    )}
-                  </div>
-
-                  <div class="controller">
-                    <div class="control-title">
-                      <h3>Actions</h3>
-                      {st.actionSpace.get() ? <span>{formatActionSpace(st.actionSpace.get()!)}</span> : null}
-                    </div>
-                    {st.actionSpace.get()?.kind === 'discrete' ? (
-                      <>
-                        <div class="action-grid" class:directional={directional.get()} role="group" aria-label="Discrete actions">
-                          <For each={keys.get()} key={(k) => k.index}>
-                            {(k) => (
-                              <button type="button" class="act-btn" class:pressed={pressing.get() === k().index} data-slot={k().slot}
-                                style:grid-row={directional.get() ? String(k().row) : undefined} disabled={locked.get() && pressing.get() === null}
-                                aria-disabled={locked.get()} onclick={() => void stepDiscrete(k().index)}>
-                                {k().slot && k().slot !== 'center' ? <ArrowUp size={18} aria-hidden="true" /> : null}
-                                <span class="act-name">{k().name}</span>
-                                {k().hint && st.keyboardActive.get() ? <kbd>{k().hint}</kbd> : null}
-                              </button>
-                            )}
-                          </For>
-                        </div>
-                        <div class="kbd-toggle">
-                          <Switch id="world-keyboard-controls" label="Keyboard controls" checked={st.keyboardActive.get()} onchange={(enabled) => {
-                            st.keyboardActive.set(enabled);
-                            if (enabled) queueMicrotask(() => frame?.focus());
-                          }} />
-                          {keyboardEnabled.get() ? (
-                            <span id="world-key-hint" class:active={frameFocused.get()}>
-                              {frameFocused.get() ? 'Keys active · Esc to release' : 'Focus the frame to use keys'}
-                            </span>
-                          ) : null}
-                        </div>
-                      </>
-                    ) : st.actionSpace.get()?.kind === 'continuous' ? (
-                      <div class="cont-controls">
-                        <Index each={Array.from({ length: (st.actionSpace.get() as { kind: 'continuous'; dim: number }).dim }, (_, i) => i)}>
-                          {(axisIdx) => {
-                            const sp = () => st.actionSpace.get() as { kind: 'continuous'; dim: number; names?: string[]; low: number[]; high: number[] };
-                            const i = axisIdx();
-                            return (
-                              <Slider label={sp().names?.[i] ?? `Axis ${i}`} min={sp().low[i] ?? -1} max={sp().high[i] ?? 1} step={0.05}
-                                value={st.continuousValues.get()[i] ?? 0}
-                                oninput={(v) => { const next = [...st.continuousValues.peek()]; next[i] = v; st.continuousValues.set(next); }} />
-                            );
-                          }}
-                        </Index>
-                        <Button variant="primary" icon={Play} disabled={locked.get()} onclick={() => void st.step([...st.continuousValues.peek()])}>Step action</Button>
+      {props.error && !hasTarget.get() ? <Panel pad="none"><ErrorState error={props.error} title="Could not load world models" retry={props.onRefresh} /></Panel>
+        : props.loading && !hasTarget.get() ? <Panel><p class="muted-note">Loading world models…</p></Panel>
+          : !hasTarget.get() ? <Panel pad="none"><EmptyState icon={Sparkles} title="No world models available" description={props.datasets.length ? 'Train a world model on one of your episode datasets, then try it here.' : 'Generate a dataset of episodes, then train a world model to try here.'} actions={props.setupAction} /></Panel> : (
+            <>
+              <div class="pg-grid">
+                <Panel id="world-stage" title={frameTitle.get()} meta={stageMeta.get()} pad="none" actions={() => <Button size="sm" icon={RotateCcw} disabled={!canReset.get()} onclick={() => void st.reset()}>Reset</Button>}>
+                  <div class="stage-content">
+                    {st.error.get() ? <ErrorState compact error={st.error.get()} title="World session failed" retry={() => void st.startSession()} /> : null}
+                    {phaseNote.get() ? <p class="phase-note">{phaseNote.get()}</p> : null}
+                    {frameStatus.get() === 'failed' && !st.error.get() ? (
+                      <div class="frame-warning">
+                        <span role="status">Could not display step {st.stepCount.get()}.{displayed.get() != null ? ` Showing step ${displayed.get()}.` : ''}</span>
+                        {st.frame.get().url || st.frame.get().rgba ? <Button size="sm" icon={RotateCcw} disabled={locked.get()} onclick={retryFrame}>Retry frame</Button> : <span>Reset the session to load a new frame.</span>}
                       </div>
-                    ) : <p class="muted-note">Unknown action space.</p>}
-                  </div>
-                </div>
-              </div>
-              <div class="telemetry">
-                <KpiStrip flush label="Live rollout telemetry">
-                  <Stat size="sm" label="Step" value={num(st.stepCount.get())} sub={st.lastDone.get() === null ? 'Done —' : st.lastDone.get() ? 'Done · Yes' : 'Done · No'} />
-                  <Stat size="sm" label="Est. steps/s" value={st.fps.get() !== null ? num(st.fps.get(), 1) : '—'} />
-                  <Stat size="sm" label="Latency" value={st.lastLatencyMs.get() !== null ? num(st.lastLatencyMs.get(), 1) : '—'} unit={st.lastLatencyMs.get() !== null ? 'ms' : undefined}
-                    sub={() => <Sparkline values={st.latencyHistory.get()} width={88} height={16} color="var(--chart-1)" />} />
-                  <Stat size="sm" label="Reward" value={st.lastReward.get() !== null ? num(st.lastReward.get(), 3) : '—'}
-                    sub={() => <Sparkline values={st.rewardHistory.get()} width={88} height={16} color="var(--chart-2)" />} />
-                </KpiStrip>
-              </div>
-            </Panel>
-
-            <Panel title="Session settings" id="world-session" actions={() => (
-              <button type="button" class="frame-jump" aria-controls="world-stage" onclick={() => {
-                frame?.focus({ preventScroll: true }); document.getElementById('world-stage')?.scrollIntoView({ block: 'start' });
-              }}><ArrowUp size={16} aria-hidden="true" />Back to frame</button>
-            )}>
-              <div class="rail-stack">
-                {st.runTarget.get() ? (
-                  <div class="run-ckpt-banner" data-playground-run-target>
-                    <div class="run-ckpt-head">
-                      <Badge tone="accent">{`${st.runTarget.get()!.checkpoint} checkpoint`}</Badge>
-                      <span class="run-ckpt-name">{st.activeRun.get()?.name ?? st.runTarget.get()!.runId}</span>
-                    </div>
-                    {runHasBothCkpts.get() ? (
-                      <Segmented<WorldCheckpointKind> wrap label="Active run checkpoint" size="sm" value={st.runTarget.get()!.checkpoint}
-                        onchange={(v) => { st.selectRunCheckpoint(v); props.onSelectRunCheckpoint?.(v); }} options={CHECKPOINT_OPTIONS} />
                     ) : null}
+                    <button type="button" class="settings-jump" aria-controls="world-session" onclick={showSettings}><span class="current-model">{targetName.get()}</span><SlidersHorizontal aria-hidden="true" size={16} />Session settings</button>
+                    <div class="stage">
+                      <div class="canvas-well" class:split={hasRealSplit.get()} role="group" aria-label="Simulation frame" aria-describedby={keyboardEnabled.get() ? 'world-key-hint' : undefined} tabindex={keyboardEnabled.get() ? 0 : -1} ref={(el) => (frame = el)} onfocus={() => frameFocused.set(true)} onblur={() => frameFocused.set(false)} onkeydown={frameKey}>
+                        {hasRealSplit.get() ? (
+                          <>
+                            <figure class="frame-box"><canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={realCanvas} role="img" aria-label={`Real environment · ${frameLabel.get()}`} /><figcaption>Real environment</figcaption></figure>
+                            <figure class="frame-box"><canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={predCanvas} role="img" aria-label={`Prediction · ${frameLabel.get()}`} /><figcaption>World model</figcaption></figure>
+                          </>
+                        ) : <figure class="frame-box"><canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={predCanvas} role="img" aria-label={frameLabel.get()} /></figure>}
+                      </div>
+                      <div class="controller">
+                        <div class="control-title"><h3>Actions</h3>{st.actionSpace.get() ? <span>{formatActionSpace(st.actionSpace.get()!)}</span> : null}</div>
+                        {st.actionSpace.get()?.kind === 'discrete' ? (
+                          <>
+                            <div class="action-grid" class:directional={directional.get()} role="group" aria-label="Discrete actions">
+                              <For each={keys.get()} key={(k) => k.index}>{(k) => (
+                                <button type="button" class="act-btn" class:pressed={pressing.get() === k().index} data-slot={k().slot} style:grid-row={directional.get() ? String(k().row) : undefined} disabled={locked.get() && pressing.get() === null} aria-disabled={locked.get()} onclick={() => void stepDiscrete(k().index)}>
+                                  {k().slot && k().slot !== 'center' ? <ArrowUp size={18} aria-hidden="true" /> : null}<span class="act-name">{k().name}</span>{k().hint && st.keyboardActive.get() ? <kbd>{k().hint}</kbd> : null}
+                                </button>
+                              )}</For>
+                            </div>
+                            <div class="kbd-toggle">
+                              <Switch id="world-keyboard-controls" label="Keyboard controls" checked={st.keyboardActive.get()} onchange={(enabled) => { st.keyboardActive.set(enabled); if (enabled) queueMicrotask(() => frame?.focus()); }} />
+                              {keyboardEnabled.get() ? <span id="world-key-hint" class:active={frameFocused.get()}>{frameFocused.get() ? 'Keys active · Esc to release' : 'Focus the frame to use keys'}</span> : null}
+                            </div>
+                          </>
+                        ) : st.actionSpace.get()?.kind === 'continuous' ? (
+                          <div class="cont-controls">
+                            <Index each={Array.from({ length: (st.actionSpace.get() as { kind: 'continuous'; dim: number }).dim }, (_, i) => i)}>{(axisIdx) => {
+                              const sp = () => st.actionSpace.get() as { kind: 'continuous'; dim: number; names?: string[]; low: number[]; high: number[] }, i = axisIdx();
+                              return <Slider label={sp().names?.[i] ?? `Axis ${i}`} min={sp().low[i] ?? -1} max={sp().high[i] ?? 1} step={0.05} value={st.continuousValues.get()[i] ?? 0} oninput={(v) => { const next = [...st.continuousValues.peek()]; next[i] = v; st.continuousValues.set(next); }} />;
+                            }}</Index>
+                            <Button variant="primary" icon={Play} disabled={locked.get()} onclick={() => void st.step([...st.continuousValues.peek()])}>Step action</Button>
+                          </div>
+                        ) : <p class="muted-note">Unknown action space.</p>}
+                      </div>
+                    </div>
                   </div>
-                ) : null}
-
-                {props.models.length > 0 ? (
-                  <Field label="World model" for="world-model-select">
-                    <Select id="world-model-select" label="World model" value={st.runTarget.get() ? '' : st.modelId.get()}
-                      options={st.runTarget.get() ? [{ value: '', label: `Run: ${st.activeRun.get()?.name ?? st.runTarget.get()!.runId} (${st.runTarget.get()!.checkpoint})` }, ...modelOptions.get()] : modelOptions.get()}
-                      onchange={(v) => { if (!v) return; st.selectModel(v); props.onSelectModel?.(v); }} />
-                  </Field>
-                ) : null}
-
-                <div class="model-facts">
-                  {st.activeArch.get() ? <Ident value={st.activeArch.get()!} /> : null}
-                  <span>{`${solverLabel(st.solver.get())} · ${formatSteps(st.denoiseSteps.get())}`}</span>
-                  <WorldCaps mem={st.activeMemoryChannels.get()} latent={st.activeLatentSpace.get()} />
-                </div>
-                <Field label="Run on" hint={st.webgpuDisabledReason.get() ?? undefined}>
-                  <Segmented<WorldRunOn> wrap label="Where to run world model inference" value={st.runOn.get()} onchange={(v) => st.runOn.set(v)} options={[
-                    { value: 'server', label: 'Server' },
-                    { value: 'webgpu', label: 'WebGPU', disabled: !!st.webgpuDisabledReason.get(), tip: st.webgpuDisabledReason.get() ?? undefined },
-                    { value: 'cpu', label: 'CPU', disabled: !!st.cpuDisabledReason.get(), tip: st.cpuDisabledReason.get() ?? undefined },
-                  ]} />
-                </Field>
-
-                <Field label="Start from">
-                  <div class="init-stack">
-                    <Segmented<InitSourceMode> wrap label="Session initial state source" size="sm" value={st.initMode.get()} onchange={(v) => st.initMode.set(v)} options={[
-                      { value: 'env', label: 'Environment' },
-                      { value: 'dataset', label: 'Dataset frame', disabled: props.datasets.length === 0 || st.runOn.get() !== 'server',
-                        tip: st.runOn.get() !== 'server' ? 'Dataset frame seeding runs on the server.' : props.datasets.length === 0 ? 'No world datasets registered.' : undefined },
-                    ]} />
-                    {st.initMode.get() === 'env' ? (
-                      <div class="init-row">
-                        <Select id="world-env-select" size="sm" label="Environment" value={st.envId.get()} options={envOptions.get()} onchange={st.selectEnv} />
-                        <Input suffix="seed" size="sm" type="number" aria-label="Seed" min={0} max={Number.MAX_SAFE_INTEGER} step={1}
-                          value={seedDraft.get()} invalid={!validSeed.get()} aria-describedby={validSeed.get() ? undefined : 'world-seed-error'}
-                          oninput={(e) => editSeed((e.currentTarget as HTMLInputElement).value)} />
-                        <Button size="sm" disabled={!canReset.get()} onclick={() => void st.reset()}>Apply</Button>
-                        {!validSeed.get() ? <p id="world-seed-error" class="seed-error" role="alert">Use a whole number from 0 to {num(Number.MAX_SAFE_INTEGER)}.</p> : null}
-                      </div>
-                    ) : (
-                      <div class="init-ds">
-                        <Select id="world-init-ds" size="sm" label="World dataset" value={st.datasetId.get()} options={datasetOptions.get()} onchange={(v) => st.datasetId.set(v)} />
-                        <div class="init-row">
-                          <Select id="world-init-ep" size="sm" label="Episode" value={st.episodeId.get()} options={episodeOptions.get()}
-                            disabled={st.episodesLoading.get() || !episodeOptions.get().length} onchange={(v) => st.episodeId.set(v)} />
-                          <Button size="sm" disabled={locked.get() || !st.canSeedDataset.get()} onclick={() => void st.reset()}>Seed</Button>
-                        </div>
-                      </div>
-                    )}
+                  <div class="telemetry">
+                    <KpiStrip flush label="Live rollout telemetry">
+                      <Stat size="sm" label="Step" value={num(st.stepCount.get())} sub={st.lastDone.get() === null ? 'Done —' : st.lastDone.get() ? 'Done · Yes' : 'Done · No'} />
+                      <Stat size="sm" label="Est. steps/s" value={st.fps.get() !== null ? num(st.fps.get(), 1) : '—'} />
+                      <Stat size="sm" label="Latency" value={st.lastLatencyMs.get() !== null ? num(st.lastLatencyMs.get(), 1) : '—'} unit={st.lastLatencyMs.get() !== null ? 'ms' : undefined} sub={() => <Sparkline values={st.latencyHistory.get()} width={88} height={16} color="var(--chart-1)" />} />
+                      <Stat size="sm" label="Reward" value={st.lastReward.get() !== null ? num(st.lastReward.get(), 3) : '—'} sub={() => <Sparkline values={st.rewardHistory.get()} width={88} height={16} color="var(--chart-2)" />} />
+                    </KpiStrip>
                   </div>
-                </Field>
-
-                <div class="sampler">
-                  <Field label="ODE solver">
-                    <Segmented<WorldOdeSolver> wrap label="ODE integrator" size="sm" value={st.solver.get()} onchange={(v) => st.solver.set(v)} options={SOLVER_OPTIONS} />
-                  </Field>
-                  <Field label="Denoise steps">
-                    <Segmented<string> wrap label="Denoising steps per frame" size="sm" value={String(st.denoiseSteps.get())} onchange={(v) => st.denoiseSteps.set(Number(v))} options={DENOISE_OPTIONS} />
-                  </Field>
-                </div>
-              </div>
-            </Panel>
-          </div>
-
-          <Panel title="Counterfactual branches" meta={st.cfBranches.get().length && st.cfLatencyMs.get() !== null ? `From step ${num(st.cfOrigin.get())} · ${ms(st.cfLatencyMs.get())}` : undefined}>
-            <div class="cf-body">
-              <div class="cf-tools">
-                <div class="cf-picker" role="group" aria-label="Candidate counterfactual actions">
-                  <span class="cf-label">Actions</span>
-                  <For each={st.counterfactualChoices.get()} key={(c) => c.id}>
-                    {(c) => {
-                      const active = () => st.cfSelected.get().includes(c().id);
-                      return (
-                        <button type="button" class="cf-chip" class:on={active()} aria-pressed={active()} onclick={() => st.toggleCounterfactual(c().id)}>
-                          <Check size={14} aria-hidden="true" /><span>{actionLabel(c().label)}</span>
-                        </button>
-                      );
-                    }}
-                  </For>
-                </div>
-                <div class="cf-head-acts">
-                  <Segmented<string> wrap label="Counterfactual rollout horizon" value={String(st.cfHorizon.get())} onchange={(v) => st.cfHorizon.set(Number(v))} options={HORIZON_OPTIONS} />
-                  <Button variant={st.actionSpace.get()?.kind === 'continuous' ? 'secondary' : 'primary'} icon={GitBranch} loading={st.cfRunning.get()}
-                    disabled={locked.get() || !st.counterfactualChoices.get().length} onclick={() => void st.runCounterfactuals()}>Compare branches</Button>
-                </div>
-              </div>
-              <p class="cf-hint">Pick up to three actions. Each branch repeats one action and leaves the live session unchanged.</p>
-              {st.cfError.get() ? <ErrorState compact error={st.cfError.get()} title="Counterfactual rollout failed" retry={() => void st.runCounterfactuals()} /> : null}
-              {st.cfBranches.get().length ? (
-                <div class="cf-branches" data-counterfactual-branches style={{ '--frames': Math.max(1, ...st.cfBranches.get().map((b) => b.frames.length)) }}>
-                  <For each={st.cfBranches.get()} key={(b) => b.index}>
-                    {(b) => (
-                      <div class="cf-branch">
-                        <div class="cf-branch-head">
-                          <span class="cf-branch-name">{actionLabel(b().label)}</span>
-                          <span class="branch-stats num">{`${formatSteps(b().frames.length)} · ${b().cumulativeReward !== null ? `Total reward ${num(b().cumulativeReward, 2)}` : 'No reward head'}`}</span>
-                          {b().anyDone ? <Badge tone="warning">Terminal</Badge> : null}
-                        </div>
-                        <div class="cf-strip">
-                          <Index each={b().frames}>
-                            {(url, idx) => (
-                              <figure class="cf-frame">
-                                {url() ? <img style:aspect-ratio={frameAspect.get()} src={url()} alt={`${b().label} step ${idx + 1}`} /> : <div class="cf-blank" style:aspect-ratio={frameAspect.get()} />}
-                                <figcaption class="num">{`t+${idx + 1}`}</figcaption>
-                              </figure>
-                            )}
-                          </Index>
-                        </div>
+                </Panel>
+                <Panel title="Session settings" id="world-session" actions={() => <button type="button" class="frame-jump" aria-controls="world-stage" onclick={() => { frame?.focus({ preventScroll: true }); document.getElementById('world-stage')?.scrollIntoView({ block: 'start' }); }}><ArrowUp size={16} aria-hidden="true" />Back to frame</button>}>
+                  <div class="rail-stack">
+                    {st.runTarget.get() ? (
+                      <div class="run-ckpt-banner" data-playground-run-target>
+                        <div class="run-ckpt-head"><Badge tone="accent">{`${st.runTarget.get()!.checkpoint} checkpoint`}</Badge><span class="run-ckpt-name">{st.activeRun.get()?.name ?? st.runTarget.get()!.runId}</span></div>
+                        {runHasBothCkpts.get() ? <Segmented<WorldCheckpointKind> wrap label="Active run checkpoint" size="sm" value={st.runTarget.get()!.checkpoint} onchange={(v) => { st.selectRunCheckpoint(v); props.onSelectRunCheckpoint?.(v); }} options={CHECKPOINT_OPTIONS} /> : null}
                       </div>
-                    )}
-                  </For>
+                    ) : null}
+                    {props.models.length > 0 ? (
+                      <Field label="World model" for="world-model-select">
+                        <Select id="world-model-select" label="World model" value={st.runTarget.get() ? '' : st.modelId.get()} options={st.runTarget.get() ? [{ value: '', label: `Run: ${st.activeRun.get()?.name ?? st.runTarget.get()!.runId} (${st.runTarget.get()!.checkpoint})` }, ...modelOptions.get()] : modelOptions.get()} onchange={(v) => { if (!v) return; st.selectModel(v); props.onSelectModel?.(v); }} />
+                      </Field>
+                    ) : null}
+                    <div class="model-facts">{st.activeArch.get() ? <Ident value={st.activeArch.get()!} /> : null}<span>{`${solverLabel(st.solver.get())} · ${formatSteps(st.denoiseSteps.get())}`}</span><WorldCaps mem={st.activeMemoryChannels.get()} latent={st.activeLatentSpace.get()} /></div>
+                    <Field label="Run on" hint={st.webgpuDisabledReason.get() ?? undefined}>
+                      <Segmented<WorldRunOn> wrap label="Where to run world model inference" value={st.runOn.get()} onchange={(v) => st.runOn.set(v)} options={[{ value: 'server', label: 'Server' }, { value: 'webgpu', label: 'WebGPU', disabled: !!st.webgpuDisabledReason.get(), tip: st.webgpuDisabledReason.get() ?? undefined }, { value: 'cpu', label: 'CPU', disabled: !!st.cpuDisabledReason.get(), tip: st.cpuDisabledReason.get() ?? undefined }]} />
+                    </Field>
+                    <Field label="Start from">
+                      <div class="init-stack">
+                        <Segmented<InitSourceMode> wrap label="Session initial state source" size="sm" value={st.initMode.get()} onchange={(v) => st.initMode.set(v)} options={[{ value: 'env', label: 'Environment' }, { value: 'dataset', label: 'Dataset frame', disabled: props.datasets.length === 0 || st.runOn.get() !== 'server', tip: st.runOn.get() !== 'server' ? 'Dataset frame seeding runs on the server.' : props.datasets.length === 0 ? 'No world datasets registered.' : undefined }]} />
+                        {st.initMode.get() === 'env' ? (
+                          <div class="init-row">
+                            <Select id="world-env-select" size="sm" label="Environment" value={st.envId.get()} options={envOptions.get()} onchange={st.selectEnv} />
+                            <Input suffix="seed" size="sm" type="number" aria-label="Seed" min={0} max={Number.MAX_SAFE_INTEGER} step={1} value={seedDraft.get()} invalid={!validSeed.get()} aria-describedby={validSeed.get() ? undefined : 'world-seed-error'} oninput={(e) => editSeed((e.currentTarget as HTMLInputElement).value)} />
+                            <Button size="sm" disabled={!canReset.get()} onclick={() => void st.reset()}>Apply</Button>
+                            {!validSeed.get() ? <p id="world-seed-error" class="seed-error" role="alert">Use a whole number from 0 to {num(Number.MAX_SAFE_INTEGER)}.</p> : null}
+                          </div>
+                        ) : (
+                          <div class="init-ds">
+                            <Select id="world-init-ds" size="sm" label="World dataset" value={st.datasetId.get()} options={datasetOptions.get()} onchange={(v) => st.datasetId.set(v)} />
+                            <div class="init-row"><Select id="world-init-ep" size="sm" label="Episode" value={st.episodeId.get()} options={episodeOptions.get()} disabled={st.episodesLoading.get() || !episodeOptions.get().length} onchange={(v) => st.episodeId.set(v)} /><Button size="sm" disabled={locked.get() || !st.canSeedDataset.get()} onclick={() => void st.reset()}>Seed</Button></div>
+                          </div>
+                        )}
+                      </div>
+                    </Field>
+                    <div class="sampler">
+                      <Field label="ODE solver"><Segmented<WorldOdeSolver> wrap label="ODE integrator" size="sm" value={st.solver.get()} onchange={(v) => st.solver.set(v)} options={SOLVER_OPTIONS} /></Field>
+                      <Field label="Denoise steps"><Segmented<string> wrap label="Denoising steps per frame" size="sm" value={String(st.denoiseSteps.get())} onchange={(v) => st.denoiseSteps.set(Number(v))} options={DENOISE_OPTIONS} /></Field>
+                    </div>
+                  </div>
+                </Panel>
+              </div>
+              <Panel title="Counterfactual branches" meta={st.cfBranches.get().length && st.cfLatencyMs.get() !== null ? `From step ${num(st.cfOrigin.get())} · ${ms(st.cfLatencyMs.get())}` : undefined}>
+                <div class="cf-body">
+                  <div class="cf-tools">
+                    <div class="cf-picker" role="group" aria-label="Candidate counterfactual actions">
+                      <span class="cf-label">Actions</span>
+                      <For each={st.counterfactualChoices.get()} key={(c) => c.id}>{(c) => {
+                        const active = () => st.cfSelected.get().includes(c().id);
+                        return <button type="button" class="cf-chip" class:on={active()} aria-pressed={active()} onclick={() => st.toggleCounterfactual(c().id)}><Check size={14} aria-hidden="true" /><span>{actionLabel(c().label)}</span></button>;
+                      }}</For>
+                    </div>
+                    <div class="cf-head-acts">
+                      <Segmented<string> wrap label="Counterfactual rollout horizon" value={String(st.cfHorizon.get())} onchange={(v) => st.cfHorizon.set(Number(v))} options={HORIZON_OPTIONS} />
+                      <Button variant={st.actionSpace.get()?.kind === 'continuous' ? 'secondary' : 'primary'} icon={GitBranch} loading={st.cfRunning.get()} disabled={locked.get() || !st.counterfactualChoices.get().length} onclick={() => void st.runCounterfactuals()}>Compare branches</Button>
+                    </div>
+                  </div>
+                  <p class="cf-hint">Pick up to three actions. Each branch repeats one action and leaves the live session unchanged.</p>
+                  {st.cfError.get() ? <ErrorState compact error={st.cfError.get()} title="Counterfactual rollout failed" retry={() => void st.runCounterfactuals()} /> : null}
+                  {st.cfBranches.get().length ? (
+                    <div class="cf-branches" data-counterfactual-branches style={{ '--frames': Math.max(1, ...st.cfBranches.get().map((b) => b.frames.length)) }}>
+                      <For each={st.cfBranches.get()} key={(b) => b.index}>{(b) => (
+                        <div class="cf-branch">
+                          <div class="cf-branch-head"><span class="cf-branch-name">{actionLabel(b().label)}</span><span class="branch-stats num">{`${formatSteps(b().frames.length)} · ${b().cumulativeReward !== null ? `Total reward ${num(b().cumulativeReward, 2)}` : 'No reward head'}`}</span>{b().anyDone ? <Badge tone="warning">Terminal</Badge> : null}</div>
+                          <div class="cf-strip">
+                            <Index each={b().frames}>{(url, idx) => <figure class="cf-frame">{url() ? <img style:aspect-ratio={frameAspect.get()} src={url()} alt={`${b().label} step ${idx + 1}`} /> : <div class="cf-blank" style:aspect-ratio={frameAspect.get()} />}<figcaption class="num">{`t+${idx + 1}`}</figcaption></figure>}</Index>
+                          </div>
+                        </div>
+                      )}</For>
+                    </div>
+                  ) : null}
                 </div>
-              ) : null}
-            </div>
-          </Panel>
-        </>
-      )}
+              </Panel>
+            </>
+          )}
     </div>
   );
 }

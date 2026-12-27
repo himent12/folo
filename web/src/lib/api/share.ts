@@ -52,6 +52,15 @@ export function raceAbort<T>(read: Promise<T>, signal: AbortSignal, onAbort?: ()
   });
 }
 
+/** Bounds an abortable read with a deadline, throwing `onTimeout()` if the deadline expires before `signal` aborts. */
+export async function readWithin<T>(signal: AbortSignal, ms: number, read: (s: AbortSignal) => Promise<T>, onTimeout: () => unknown): Promise<T> {
+  const deadline = new AbortController(), within = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(), ms);
+  try { return await raceAbort(read(within), within); }
+  catch (err) { if (deadline.signal.aborted && !signal.aborted) throw onTimeout(); throw err; }
+  finally { clearTimeout(timer); }
+}
+
 function join<T>(entry: Shared, signal: AbortSignal | undefined): Promise<T> {
   const first = entry.callers++ === 0;
   entry.waiting++;

@@ -5,12 +5,11 @@ import Download from '$icons/download';
 import Plus from '$icons/plus';
 import Search from '$icons/search';
 import Target from '$icons/target';
-import { computed, css, effect, For, MediaQuery, signal } from 'fw';
+import { computed, css, effect, For, signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { Bench } from '$lib/api/types';
 import { BENCH_FEATURE, isGeneratedBenchSource } from '$lib/bench/rules';
-import { media } from '$lib/design/tokens';
 import { ago, date, num } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
@@ -22,7 +21,7 @@ import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Gate from '$lib/ui/Gate';
 import Input from '$lib/ui/Input';
-import Menu, { type MenuItem } from '$lib/ui/Menu';
+import Menu from '$lib/ui/Menu';
 import Meta from '$lib/ui/Meta';
 import NoValue from '$lib/ui/NoValue';
 import { isDisconnected, OFFLINE_REASON } from '$lib/ui/offline';
@@ -39,7 +38,7 @@ import { cannotBench, Unsupported, useAnnounce } from './bench/dialogForm';
 import { benchmarksExport } from './bench/export';
 import { emptyFilterSummary, leftForBench, readState, returnQuery, writeState, type BenchFilter as Filter, type BenchSortKey as Key } from './bench/listState';
 import NewBenchDialog from './bench/NewBenchDialog';
-import { finite, focusInput, sortByKey, tickingNow, useFilterStatus, useNewQuery, useSyncedList } from './routeUi';
+import { exportMenuItems, finite, focusInput, shallowEqual, sortByKey, tickingNow, useFilterStatus, useNewQuery, useSyncedList, usePhone, useSystem } from './routeUi';
 import { entriesText, entryStatus, imagesText, scoreText, sourceKind } from './bench/words';
 
 interface Col { key: Key; label: string; num?: boolean; get: (b: Bench) => number | string | null; hide?: 'md' | 'lg'; w?: string; }
@@ -64,7 +63,7 @@ export default function Benchmarks() {
   setCrumbs({ label: 'Benchmarks' });
   ownCreateAction();
 
-  const system = new Resource((s) => hub.api.system(s));
+  const system = useSystem();
   const noBench = computed(() => hub.lacks(BENCH_FEATURE) || cannotBench(system.data));
   const benches = new Resource((s) => (noBench.get() ? Promise.resolve<Bench[]>([]) : hub.api.benches(s)), { poll: 10_000 });
   const unsupported = computed(() => noBench.get() || cannotBench(system.data, benches.error));
@@ -81,20 +80,17 @@ export default function Benchmarks() {
   const pickSortKey = (key: Key) => { const c = cols.find((x) => x.key === key); if (c && sortKey.peek() !== key) { sortKey.set(key); sortDir.set(defaultDir(c)); } };
 
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));
-  const counts = computed(
-    () => {
-      const c = { all: 0, dataset: 0, label_job: 0, generated: 0, active: 0 };
-      for (const b of benches.data ?? []) {
-        c.all++;
-        if (isGeneratedBenchSource(b.source)) c.generated++;
-        else if (b.source.kind === 'dataset') c.dataset++;
-        else if (b.source.kind === 'label_job') c.label_job++;
-        if (b.active) c.active++;
-      }
-      return c;
-    },
-    { equals: (a, b) => a.all === b.all && a.dataset === b.dataset && a.label_job === b.label_job && a.generated === b.generated && a.active === b.active },
-  );
+  const counts = computed(() => {
+    const c = { all: 0, dataset: 0, label_job: 0, generated: 0, active: 0 };
+    for (const b of benches.data ?? []) {
+      c.all++;
+      if (isGeneratedBenchSource(b.source)) c.generated++;
+      else if (b.source.kind === 'dataset') c.dataset++;
+      else if (b.source.kind === 'label_job') c.label_job++;
+      if (b.active) c.active++;
+    }
+    return c;
+  }, { equals: shallowEqual });
   const count = (f: Filter) => counts.get()[f];
   const filtered = computed(() => {
     const [q, f] = [query.get().trim().toLowerCase(), filter.get()];
@@ -118,7 +114,7 @@ export default function Benchmarks() {
     computed(() => (benches.data ? shown.get().length > 0 : !benches.error)),
     computed(() => !unsupported.get() && !!benches.data && shown.get().length > 0),
   ];
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
   const searchEl = signal<HTMLInputElement | undefined>(undefined);
   const { liveNote, announce, isAlive } = useAnnounce();
   const filterStatus = useFilterStatus({
@@ -131,10 +127,7 @@ export default function Benchmarks() {
     if (!list.length) return;
     if (exportTable(format, benchmarksExport(list))) announce(`Exported ${list.length} ${list.length === 1 ? 'benchmark' : 'benchmarks'} as ${format.toUpperCase()}.`);
   }
-  const exportItems: MenuItem[] = [
-    { label: 'Export CSV', icon: Download, onclick: () => exportList('csv') },
-    { label: 'Export JSON', icon: Download, onclick: () => exportList('json') },
-  ];
+  const exportItems = exportMenuItems(Download, exportList);
   function clearFilters() { query.set(''); filter.set('all'); announce('Cleared benchmark filters.'); focusInput(searchEl, isAlive); }
   const filterMeta = (f: Filter) => (benches.data?.length ? String(count(f)) : undefined);
 
@@ -278,7 +271,6 @@ export default function Benchmarks() {
 }
 
 css`
-  .scroll { overflow-x: auto; }
   .list-toolbar[hidden] { display: none; }
   .name-cell { max-width: 0; min-width: 160px; }
   .name { display: block; }

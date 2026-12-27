@@ -6,14 +6,13 @@ import Images from '$icons/images';
 import Plus from '$icons/plus';
 import RefreshCwOff from '$icons/refresh-cw-off';
 import WifiOff from '$icons/wifi-off';
-import { computed, css, effect, For, Key, MediaQuery, onCleanup, signal, tick } from 'fw';
+import { computed, css, effect, For, Key, onCleanup, signal, tick } from 'fw';
 import { readDatasets } from '$lib/api/datasetReads';
 import { asOf, Now } from '$lib/api/freshness';
 import { hub } from '$lib/api/index';
 import { modelsResource } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
 import type { Dataset, Run } from '$lib/api/types';
-import { media } from '$lib/design/tokens';
 import { count } from '$lib/format';
 import { href } from '$lib/router';
 import { runDatasetLabel } from '$lib/runDataset';
@@ -36,6 +35,7 @@ import LiveRunCard, { AlsoRunning } from './overview/LiveRunCard';
 import { bestNote, followNewDatasets, slotRun, unrankedKinds } from './overview/newDatasets';
 import RecentRuns from './overview/RecentRuns';
 import Callout from './run/Callout';
+import { usePhone, useSystem } from './routeUi';
 
 function DatasetsPanel(props: { datasets: Resource<ListedDataset[]> }) {
   const ds = props.datasets;
@@ -51,13 +51,13 @@ function DatasetsPanel(props: { datasets: Resource<ListedDataset[]> }) {
 
 export default function Overview() {
   setCrumbs({ label: 'Overview' });
-  const phone = new MediaQuery(media.phone, false);
+  const phone = usePhone();
   let picker!: HTMLInputElement;
   let pickerEpoch = 0;
   const browse = () => { pickerEpoch = hub.epoch; picker.click(); };
 
   const runs = new Resource((s) => hub.api.runs(s), { poll: 5000, startFrom: () => watched.source });
-  const models = modelsResource(), datasets = new Resource(readDatasets), system = new Resource((s) => hub.api.system(s));
+  const models = modelsResource(), datasets = new Resource(readDatasets), system = useSystem();
   refreshOnDatasetChange(datasets);
 
   const usingWatched = computed(() => !!(watched.runs && (watched.since === null || !runs.data)));

@@ -2,7 +2,7 @@
 import Check from '$icons/check';
 import ChevronDown from '$icons/chevron-down';
 import Repeat from '$icons/repeat';
-import { computed, css, effect, For, MediaQuery, signal } from 'fw';
+import { computed, css, effect, For, signal } from 'fw';
 import type { Bench, BenchCatalog, BenchEntry, BenchResult } from '$lib/api/types';
 import { AXIS_ASKS, AXIS_NAME, GROUP_NAME, SEVERITIES, TARGET_PRECISION } from '$lib/bench/rules';
 import { axisShares, localizationAxis, MIN_LABELS } from '$lib/bench/score';
@@ -11,7 +11,6 @@ import Histogram from '$lib/charts/Histogram.tsx';
 import { rampFlip } from '$lib/charts/rampInk';
 import XYChart from '$lib/charts/XYChart';
 import type { XYSeries } from '$lib/charts/xy';
-import { media } from '$lib/design/tokens';
 import { atBestF1, conf, count, metric, num, pct } from '$lib/format';
 import { prefs } from '$lib/prefs';
 import Button from '$lib/ui/Button';
@@ -27,6 +26,7 @@ import {
   keptText, labelsText, partialWhy, perImageText, progressFacts, progressShare, READINESS, READINESS_MEANS, receiving,
   robustnessReading, roundToTotal, scoreText, selfLabelReading, share, shareApart, sharesNote,
 } from '../words';
+import { usePhone } from '../../routeUi';
 
 const ordinal = (n: number) => `${n}${n % 10 === 1 && n % 100 !== 11 ? 'st' : n % 10 === 2 && n % 100 !== 12 ? 'nd' : n % 10 === 3 && n % 100 !== 13 ? 'rd' : 'th'}`;
 const ACC_SHOWN = 10, ACC_TICKS = [0, 0.25, 0.5, 0.75, 1], ROB_PLOT = 200;
@@ -38,67 +38,46 @@ const ROB_KEYS: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown
 const fmtW = (w: number) => `×${num(w, w % 1 ? 1 : 0)}`;
 
 const Kv = (props: { class: string; items: readonly (readonly [string, string])[] }) => (
-  <dl class={`kv ${props.class}`}>
-    <For each={props.items} key={(x) => x[0]}>{(x) => <div><dt>{x()[0]}</dt><dd class="num">{x()[1]}</dd></div>}</For>
-  </dl>
+  <dl class={`kv ${props.class}`}><For each={props.items} key={(x) => x[0]}>{(x) => <div><dt>{x()[0]}</dt><dd class="num">{x()[1]}</dd></div>}</For></dl>
 );
 
 export function ScoreSection(props: { entry: BenchEntry; bench: Bench; result: BenchResult | undefined; rank: { at: number; of: number } | null }) {
   const score = computed(() => props.entry.score!), shares = computed(() => axisShares(score.get().axes));
   const points = computed(() => {
-    const axes = score.get().axes, p = axisPoints(axes);
-    const shown = roundToTotal(axes.map((a) => p[a.axis]), Number(scoreText(score.get().total).replace(/,/g, '')));
+    const axes = score.get().axes, p = axisPoints(axes), shown = roundToTotal(axes.map((a) => p[a.axis]), Number(scoreText(score.get().total).replace(/,/g, '')));
     return Object.fromEntries(axes.map((a, i) => [a.axis, shown[i] ?? null])) as Record<string, number | null>;
   });
   const note = computed(() => sharesNote(score.get().axes));
-
   return (
     <Panel title="Score" meta="0–100, the weighted mean of five axes" id="score">
       <div class="score">
         <div class="hero">
           <p class="total num"><span class="big">{scoreText(score.get().total)}</span><span class="of">of 100</span></p>
           <span class="stack" aria-hidden="true">
-            <For each={score.get().axes} key={(a) => a.axis}>
-              {(a) => <>{points.get()[a().axis] ? <span class="seg" style:width={`${points.get()[a().axis]}%`} style:background={axisColor(a().axis)} use:tooltip={`${AXIS_NAME[a().axis]} +${num(points.get()[a().axis], 1)}`} /> : null}</>}
-            </For>
+            <For each={score.get().axes} key={(a) => a.axis}>{(a) => <>{points.get()[a().axis] ? <span class="seg" style:width={`${points.get()[a().axis]}%`} style:background={axisColor(a().axis)} use:tooltip={`${AXIS_NAME[a().axis]} +${num(points.get()[a().axis], 1)}`} /> : null}</>}</For>
           </span>
           {props.rank ? <p class="rank num">{ordinal(props.rank.at)} of {props.rank.of} on this benchmark</p> : null}
           {score.get().partial ? <p class="partial"><span class="p-word">Partial</span> {partialWhy(props.entry, props.bench).replace(/^Partial: /, '')}</p> : <p class="complete">Complete: every image, every condition of the plan, every axis.</p>}
         </div>
         <div class="rows" role="table" aria-label="The score's axes">
-          <div class="r head" role="row">
-            <span role="columnheader">Axis</span><span role="columnheader" class="c-bar">Value, 0–1</span>
-            <span role="columnheader" class="c-raw">Measured as</span><span role="columnheader" class="c-w">Weight</span><span role="columnheader" class="c-pts">Points</span>
-          </div>
-          <For each={score.get().axes} key={(a) => a.axis}>
-            {(a) => {
-              const measured = () => a().value !== null;
-              return (
-                <div class="r" class:none={!measured()} role="row" data-axis={a().axis}>
-                  <span class="c-name" role="cell"><span class="nm">{AXIS_NAME[a().axis]}</span><span class="asks">{AXIS_ASKS[a().axis]}</span></span>
-                  {measured() ? (
-                    <>
-                      <span class="c-bar" role="cell">
-                        <span class="bar" aria-hidden="true"><span class="fill" style:background={axisColor(a().axis)} style:width={clampPct(a().value!)} /></span>
-                        <span class="c-v num">{num(a().value, 2)}</span>
-                      </span>
-                      <span class="c-raw" role="cell">{props.result ? axisRaw(a().axis, props.result, props.entry.scored) : <Skeleton w="120px" h="12px" />}</span>
-                    </>
-                  ) : <span class="c-why" role="cell"><span class="nm-not">Not measured.</span> {axisWhyNot(a().axis, props.entry, props.bench)}</span>}
-                  <span class="c-w num" role="cell">
-                    <span class="w-word">weight </span>{pct(measured() ? shares.get()[a().axis] : a().weight, 0)}
-                    {measured() && Math.abs(shares.get()[a().axis] - a().weight) > 1e-6 ? <span class="base">{pct(a().weight, 0)} in the plan</span> : null}
-                  </span>
-                  <span class="c-pts num" role="cell">{points.get()[a().axis] !== null ? `+${num(points.get()[a().axis], 1)}` : <span class="faint">—</span>}</span>
-                </div>
-              );
-            }}
-          </For>
-          <div class="r sum" role="row">
-            <span class="c-name" role="cell"><span class="nm">Score</span></span>
-            <span class="c-sumline" role="cell">{note.get() ?? 'The five rows add up to the score.'}</span>
-            <span class="c-pts num" role="cell">{scoreText(score.get().total)}</span>
-          </div>
+          <div class="r head" role="row"><span role="columnheader">Axis</span><span role="columnheader" class="c-bar">Value, 0–1</span><span role="columnheader" class="c-raw">Measured as</span><span role="columnheader" class="c-w">Weight</span><span role="columnheader" class="c-pts">Points</span></div>
+          <For each={score.get().axes} key={(a) => a.axis}>{(a) => {
+            const measured = () => a().value !== null;
+            return (
+              <div class="r" class:none={!measured()} role="row" data-axis={a().axis}>
+                <span class="c-name" role="cell"><span class="nm">{AXIS_NAME[a().axis]}</span><span class="asks">{AXIS_ASKS[a().axis]}</span></span>
+                {measured() ? (
+                  <>
+                    <span class="c-bar" role="cell"><span class="bar" aria-hidden="true"><span class="fill" style:background={axisColor(a().axis)} style:width={clampPct(a().value!)} /></span><span class="c-v num">{num(a().value, 2)}</span></span>
+                    <span class="c-raw" role="cell">{props.result ? axisRaw(a().axis, props.result, props.entry.scored) : <Skeleton w="120px" h="12px" />}</span>
+                  </>
+                ) : <span class="c-why" role="cell"><span class="nm-not">Not measured.</span> {axisWhyNot(a().axis, props.entry, props.bench)}</span>}
+                <span class="c-w num" role="cell"><span class="w-word">weight </span>{pct(measured() ? shares.get()[a().axis] : a().weight, 0)}{measured() && Math.abs(shares.get()[a().axis] - a().weight) > 1e-6 ? <span class="base">{pct(a().weight, 0)} in the plan</span> : null}</span>
+                <span class="c-pts num" role="cell">{points.get()[a().axis] !== null ? `+${num(points.get()[a().axis], 1)}` : <span class="faint">—</span>}</span>
+              </div>
+            );
+          }}</For>
+          <div class="r sum" role="row"><span class="c-name" role="cell"><span class="nm">Score</span></span><span class="c-sumline" role="cell">{note.get() ?? 'The five rows add up to the score.'}</span><span class="c-pts num" role="cell">{scoreText(score.get().total)}</span></div>
         </div>
       </div>
     </Panel>
@@ -109,71 +88,49 @@ export function AccuracySection(props: { result: BenchResult; entry: BenchEntry;
   const a = computed(() => props.result.accuracy), missing = computed(() => new Set(props.entry.missing_classes.map((c) => c.toLowerCase())));
   const classes = computed(() => {
     const names = props.bench.classes, miss = missing.get();
-    return a.get().per_class
-      .map((c) => ({ ...c, name: names[c.class] ?? `class ${c.class}`, unknown: miss.has((names[c.class] ?? '').toLowerCase()) }))
+    return a.get().per_class.map((c) => ({ ...c, name: names[c.class] ?? `class ${c.class}`, unknown: miss.has((names[c.class] ?? '').toLowerCase()) }))
       .sort((x, y) => Number(x.unknown) - Number(y.unknown) || y.map50_95 - x.map50_95 || x.name.localeCompare(y.name));
   });
   const barTop = computed(() => { const best = Math.max(0, ...a.get().per_class.map((c) => c.map50_95)); return best >= 0.5 ? 1 : unitTop(best); });
   const all = signal(false), visible = computed(() => (all.get() ? classes.get() : classes.get().slice(0, ACC_SHOWN)));
   const metrics = computed(() => { const x = a.get(); return [['mAP50', metric(x.map50)], ['mAP75', metric(x.map75)], ['Precision', metric(x.precision)], ['Recall', metric(x.recall)], ['F1', metric(x.f1)]] as const; });
   const sizes = computed(() => [{ name: 'Small', range: 'under 32² px', v: a.get().map_small }, { name: 'Medium', range: '32²–96² px', v: a.get().map_medium }, { name: 'Large', range: 'over 96² px', v: a.get().map_large }]);
-
   return (
     <Panel title="Accuracy" meta="on the unchanged images" id="accuracy">
       <div class="acc">
         <div class="left">
-          <div class="acc-head">
-            <p class="hv"><span class="value num">{metric(a.get().map50_95)}</span><span class="unit">mAP50-95</span></p>
-            <p class="ci num">95% interval {intervalText(a.get().ci95)}</p>
-          </div>
+          <div class="acc-head"><p class="hv"><span class="value num">{metric(a.get().map50_95)}</span><span class="unit">mAP50-95</span></p><p class="ci num">95% interval {intervalText(a.get().ci95)}</p></div>
           <div class="strip" role="img" aria-label={`mAP50-95 ${metric(a.get().map50_95)} with its 95% interval ${intervalText(a.get().ci95)}, on a scale from 0 to 1`}>
-            <span class="track" />
-            <span class="iv" style:left={clampPct(a.get().ci95[0])} style:width={`calc(${clampPct(a.get().ci95[1])} - ${clampPct(a.get().ci95[0])})`} />
-            <span class="pt" style:left={clampPct(a.get().map50_95)} />
+            <span class="track" /><span class="iv" style:left={clampPct(a.get().ci95[0])} style:width={`calc(${clampPct(a.get().ci95[1])} - ${clampPct(a.get().ci95[0])})`} /><span class="pt" style:left={clampPct(a.get().map50_95)} />
             <For each={ACC_TICKS} key={(t) => t}>{(t) => <span class="tk num" style:left={clampPct(t())}>{unitTick(t())}</span>}</For>
           </div>
           <p class="reading">{intervalReading(a.get().ci95, props.entry.images)}</p>
           <Kv class="c5 acc-kv" items={metrics.get()} />
-          <p class="cap">
-            {!props.entry.scored ? `Precision, recall and F1 of all its boxes (it ${givesNone(props.entry)}), class means.`
-              : bestF1Conf(a.get()) === null ? 'F1 is 0 at every confidence, so there is no best-F1 confidence.'
-                : `Precision, recall and F1 ${atBestF1(a.get().best_conf)}, class means.`}
-          </p>
+          <p class="cap">{!props.entry.scored ? `Precision, recall and F1 of all its boxes (it ${givesNone(props.entry)}), class means.` : bestF1Conf(a.get()) === null ? 'F1 is 0 at every confidence, so there is no best-F1 confidence.' : `Precision, recall and F1 ${atBestF1(a.get().best_conf)}, class means.`}</p>
           <h3 class="group-label sub-h">By object size</h3>
           <ul class="sizes" aria-label="mAP50-95 by object size">
-            <For each={sizes.get()} key={(s) => s.name}>
-              {(s) => (
-                <li>
-                  <span class="s-name">{s().name}<span class="s-range">{s().range}</span></span>
-                  {s().v === null ? <span class="s-none">{props.entry.images < props.bench.images ? `None in the ${count(props.entry.images, 'image')} it ran` : 'None in this benchmark'}</span>
-                    : <><span class="bar" aria-hidden="true"><span class="fill" style:width={clampPct(s().v!)} /></span><span class="s-v num">{metric(s().v!)}</span></>}
-                </li>
-              )}
-            </For>
+            <For each={sizes.get()} key={(s) => s.name}>{(s) => (
+              <li>
+                <span class="s-name">{s().name}<span class="s-range">{s().range}</span></span>
+                {s().v === null ? <span class="s-none">{props.entry.images < props.bench.images ? `None in the ${count(props.entry.images, 'image')} it ran` : 'None in this benchmark'}</span>
+                  : <><span class="bar" aria-hidden="true"><span class="fill" style:width={clampPct(s().v!)} /></span><span class="s-v num">{metric(s().v!)}</span></>}
+              </li>
+            )}</For>
           </ul>
         </div>
         <div class="right">
           <div class="pc-head"><h3 class="group-label">AP50-95 per class</h3><span class="pc-meta num">{barTop.get() < 1 ? `bars 0–${barTop.get()}` : 'bars 0–1'} · true boxes</span></div>
           <ul class="pc" aria-label="AP50-95 per class, highest first">
-            <For each={visible.get()} key={(c) => c.class}>
-              {(c) => (
-                <li class:unknown={c().unknown}>
-                  <span class="pc-name truncate" title={c().name}>{c().name}</span>
-                  {c().unknown ? <span class="c-unk">Does not know this class</span>
-                    : <><span class="bar" aria-hidden="true"><span class="fill" style:width={`${(Math.min(1, c().map50_95 / barTop.get()) * 100).toFixed(2)}%`} /></span><span class="c-v num">{metric(c().map50_95)}</span></>}
-                  <span class="c-n num" title={`True boxes of ${c().name}`}>{num(c().truths)}</span>
-                </li>
-              )}
-            </For>
+            <For each={visible.get()} key={(c) => c.class}>{(c) => (
+              <li class:unknown={c().unknown}>
+                <span class="pc-name truncate" title={c().name}>{c().name}</span>
+                {c().unknown ? <span class="c-unk">Does not know this class</span> : <><span class="bar" aria-hidden="true"><span class="fill" style:width={`${(Math.min(1, c().map50_95 / barTop.get()) * 100).toFixed(2)}%`} /></span><span class="c-v num">{metric(c().map50_95)}</span></>}
+                <span class="c-n num" title={`True boxes of ${c().name}`}>{num(c().truths)}</span>
+              </li>
+            )}</For>
           </ul>
-          {classes.get().length > ACC_SHOWN ? (
-            <button type="button" class="more" aria-expanded={all.get()} onclick={() => all.set(!all.get())}>
-              {all.get() ? `Show the first ${ACC_SHOWN}` : `Show all ${classes.get().length} classes`}<ChevronDown size={14} aria-hidden="true" />
-            </button>
-          ) : null}
-          {props.bench.classes.length > a.get().per_class.length ? (
-            <p class="cap">{props.bench.classes.length - a.get().per_class.length} of the benchmark’s {props.bench.classes.length} classes have no true box in the images it ran, so no AP.</p>
-          ) : null}
+          {classes.get().length > ACC_SHOWN ? <button type="button" class="more" aria-expanded={all.get()} onclick={() => all.set(!all.get())}>{all.get() ? `Show the first ${ACC_SHOWN}` : `Show all ${classes.get().length} classes`}<ChevronDown size={14} aria-hidden="true" /></button> : null}
+          {props.bench.classes.length > a.get().per_class.length ? <p class="cap">{props.bench.classes.length - a.get().per_class.length} of the benchmark’s {props.bench.classes.length} classes have no true box in the images it ran, so no AP.</p> : null}
         </div>
       </div>
     </Panel>
@@ -181,33 +138,21 @@ export function AccuracySection(props: { result: BenchResult; entry: BenchEntry;
 }
 
 export function CalibrationSection(props: { result: BenchResult; entry: BenchEntry; bench: Bench }) {
-  const cal = computed(() => props.result.calibration), phone = new MediaQuery(media.phone, false);
-  const reading = computed(() => (cal.get() ? calibrationReading(cal.get()!) : null)), cursor = signal<number | null>(null);
+  const cal = computed(() => props.result.calibration), phone = usePhone(), reading = computed(() => (cal.get() ? calibrationReading(cal.get()!) : null)), cursor = signal<number | null>(null);
   const filled = computed(() => (cal.get() ? cal.get()!.bins.filter((b) => b.count > 0) : []));
   const readout = (c: () => number | null, hint: () => string | null) => {
     const b = computed(() => { const v = c(); return v === null || hint() ? null : binAtConfidence(cal.get()!, v); });
     return (
-      <>
-        {hint() ? <span class="hint">{hint()}</span>
-          : c() === null ? <><span class="key"><i class="dotk" aria-hidden="true" />A bin of confidences: share right</span><span class="key gap"><i class="diag" aria-hidden="true" />said = right</span></>
-            : b.get() ? <><span class="t">{num(b.get()!.lo, 1)}–{num(b.get()!.hi, 1)}</span><span class="sep">·</span><span>says {num(b.get()!.confidence!, 2)}</span><span class="sep">·</span><span class="v">right {pct(b.get()!.precision!, 0)}</span><span class="sep">·</span><span>{num(b.get()!.count)} detections</span></> : null}
-      </>
+      <>{hint() ? <span class="hint">{hint()}</span>
+        : c() === null ? <><span class="key"><i class="dotk" aria-hidden="true" />A bin of confidences: share right</span><span class="key gap"><i class="diag" aria-hidden="true" />said = right</span></>
+          : b.get() ? <><span class="t">{num(b.get()!.lo, 1)}–{num(b.get()!.hi, 1)}</span><span class="sep">·</span><span>says {num(b.get()!.confidence!, 2)}</span><span class="sep">·</span><span class="v">right {pct(b.get()!.precision!, 0)}</span><span class="sep">·</span><span>{num(b.get()!.count)} detections</span></> : null}</>
     );
   };
   return (
     <Panel title="Calibration" meta="confidence against how often it is right" id="calibration">
       {cal.get() && reading.get() ? (
         <div class="split-chart">
-          <XYChart
-            label="Reliability diagram: share of detections right per confidence bin, against the bin's mean confidence"
-            series={[{ id: 'bins', label: 'Share right', color: 'var(--text-primary)', points: reliabilityPoints(cal.get()!) }]}
-            xDomain={RELIABILITY_X} yDomain={[0, 1]}
-            xTicks={phone.current ? [0.1, 0.4, 0.7, 1] : [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1]} yTicks={ACC_TICKS}
-            xFormat={(v) => v.toFixed(1)} yFormat={unitTick} xLabel="Confidence it gave" yLabel="Share right" height={phone.current ? 260 : 300}
-            refs={[{ axis: 'diagonal', label: 'said = right' }]} strip={{ items: reliabilityStrip(cal.get()!), unit: 'detections' }}
-            bind:cursor={cursor} readout={readout}
-            table={{ caption: 'Reliability per confidence bin', head: ['Mean confidence', 'Bin', 'Share right', 'Detections'], rows: filled.get().map((b) => [num(b.confidence!, 2), `${num(b.lo, 1)}–${num(b.hi, 1)}`, pct(b.precision!, 0), num(b.count)]) }}
-          />
+          <XYChart label="Reliability diagram: share of detections right per confidence bin, against the bin's mean confidence" series={[{ id: 'bins', label: 'Share right', color: 'var(--text-primary)', points: reliabilityPoints(cal.get()!) }]} xDomain={RELIABILITY_X} yDomain={[0, 1]} xTicks={phone.current ? [0.1, 0.4, 0.7, 1] : [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1]} yTicks={ACC_TICKS} xFormat={(v) => v.toFixed(1)} yFormat={unitTick} xLabel="Confidence it gave" yLabel="Share right" height={phone.current ? 260 : 300} refs={[{ axis: 'diagonal', label: 'said = right' }]} strip={{ items: reliabilityStrip(cal.get()!), unit: 'detections' }} bind:cursor={cursor} readout={readout} table={{ caption: 'Reliability per confidence bin', head: ['Mean confidence', 'Bin', 'Share right', 'Detections'], rows: filled.get().map((b) => [num(b.confidence!, 2), `${num(b.lo, 1)}–${num(b.hi, 1)}`, pct(b.precision!, 0), num(b.count)]) }} />
           <aside class="read">
             <h3 class="tone">{CAL_TONE[reading.get()!.tone]}</h3>
             <p class="sentence cal-sentence">{reading.get()!.sentence.replace(/^(?:[^:.]|\.\d)+: (\w)/, (_, c: string) => c.toUpperCase())}</p>
@@ -215,75 +160,49 @@ export function CalibrationSection(props: { result: BenchResult; entry: BenchEnt
             <p class="how">Above the diagonal it is right more often than it says; below, less. Bigger dots stand on more detections, a hollow one on under 5% of them; the bars under the plot are the counts. ECE is the gap to the diagonal, weighted by those counts. Detections from confidence 0.1 up, on the unchanged images.</p>
           </aside>
         </div>
-      ) : (
-        <div class="cal-none">
-          <p class="n-title">Not measured</p>
-          <p class="n-why">{axisWhyNot('calibration', props.entry, props.bench)} The score leaves this axis out and the entry is partial; compare it with other entries on precision, recall and self-labeling.</p>
-        </div>
-      )}
+      ) : <div class="cal-none"><p class="n-title">Not measured</p><p class="n-why">{axisWhyNot('calibration', props.entry, props.bench)} The score leaves this axis out and the entry is partial; compare it with other entries on precision, recall and self-labeling.</p></div>}
     </Panel>
   );
 }
 
 export function SelfLabelSection(props: { result: BenchResult; entry: BenchEntry; loop: { why: string | null; start: () => void } | null }) {
-  const s = computed(() => props.result.self_labeling), phone = new MediaQuery(media.phone, false);
-  const curves = computed(() => labelCurves(s.get().curve)), scored = computed(() => props.entry.scored && s.get().curve.length > 1);
-  const at = computed(() => (s.get().threshold !== null ? labelPointAt(s.get().curve, s.get().threshold!) : null));
-  const cursor = signal<number | null>(null), stops = computed(() => s.get().curve.filter((p) => p.labels > 0).map((p) => p.confidence));
-  const one = computed(() => s.get().curve[0]);
+  const s = computed(() => props.result.self_labeling), phone = usePhone(), curves = computed(() => labelCurves(s.get().curve)), scored = computed(() => props.entry.scored && s.get().curve.length > 1);
+  const at = computed(() => (s.get().threshold !== null ? labelPointAt(s.get().curve, s.get().threshold!) : null)), cursor = signal<number | null>(null);
+  const stops = computed(() => s.get().curve.filter((p) => p.labels > 0).map((p) => p.confidence)), one = computed(() => s.get().curve[0]);
   const meters = computed(() => (one.get() ? [{ k: 'Right (precision)', v: one.get()!.precision ?? 0, target: true }, { k: 'Objects found (recall)', v: one.get()!.recall, target: false }] : []));
-
   const readout = (c: () => number | null, hint: () => string | null) => {
     const p = computed(() => (c() === null ? (at.get() ?? s.get().curve[0]) : labelPointAt(s.get().curve, c()!)));
     return (
-      <>
-        {hint() ? <span class="hint">{hint()}</span> : (
-          <>
-            <span class="t">{c() === null ? (at.get() ? `At t* ${conf(s.get().threshold)}` : 'All its detections') : `From ${conf(c())} up`}</span>
-            <span class="key sl-key"><i class="ln" aria-hidden="true" />Right {p.get()?.precision != null ? fine(p.get()!.precision!) : '—'}</span>
-            <span class="key sl-key"><i class="ln dash" aria-hidden="true" />Objects found {p.get() ? share(p.get()!.recall) : '—'}</span>
-            {p.get() ? <span class="n">{c() === null && !at.get() ? <>{num(p.get()!.labels)} detections, none kept</> : <>{labelsText(p.get()!.labels)}{p.get()!.labels > 0 && p.get()!.labels < MIN_LABELS ? <>, too few to rest a threshold on</> : null}</>}</span> : null}
-          </>
-        )}
-      </>
+      <>{hint() ? <span class="hint">{hint()}</span> : <>
+        <span class="t">{c() === null ? (at.get() ? `At t* ${conf(s.get().threshold)}` : 'All its detections') : `From ${conf(c())} up`}</span>
+        <span class="key sl-key"><i class="ln" aria-hidden="true" />Right {p.get()?.precision != null ? fine(p.get()!.precision!) : '—'}</span>
+        <span class="key sl-key"><i class="ln dash" aria-hidden="true" />Objects found {p.get() ? share(p.get()!.recall) : '—'}</span>
+        {p.get() ? <span class="n">{c() === null && !at.get() ? <>{num(p.get()!.labels)} detections, none kept</> : <>{labelsText(p.get()!.labels)}{p.get()!.labels > 0 && p.get()!.labels < MIN_LABELS ? <>, too few to rest a threshold on</> : null}</>}</span> : null}
+      </>}</>
     );
   };
-
   return (
     <Panel title="Self-labeling" meta="the labels it keeps, by confidence threshold" id="self-labeling">
       <div class="split-chart">
         <div class="chart">
           {scored.get() ? (
-            <XYChart
-              label="Share of the labels kept that is right, and share of all objects they find, by the confidence they are kept from"
-              series={[{ id: 'p', label: 'Right (precision)', color: 'var(--text-primary)', points: curves.get().precision }, { id: 'r', label: 'Objects found (recall)', color: 'var(--text-tertiary)', points: curves.get().recall, pattern: 'dash', thin: true }]}
-              xDomain={[0, 1]} yDomain={[0, 1]} xTicks={phone.current ? [0, 0.5, 1] : [0, 0.2, 0.4, 0.6, 0.8, 1]} yTicks={ACC_TICKS}
-              xFormat={(v) => (v === 0 || v === 1 ? String(v) : v.toFixed(1))} yFormat={unitTick} xLabel="Kept from confidence" yLabel="Share" height={phone.current ? 240 : 280}
-              refs={[{ axis: 'y', value: TARGET_PRECISION, label: '90% right: enough to train on', below: s.get().threshold !== null }, ...(s.get().threshold !== null ? [{ axis: 'x' as const, value: s.get().threshold!, label: `t* ${conf(s.get().threshold)}` }] : [])]}
-              marks={at.get() ? [{ x: at.get()!.confidence, y: at.get()!.recall, label: `${share(at.get()!.recall)} of objects, ${labelsText(at.get()!.labels)}`, side: at.get()!.confidence > 0.6 ? 'left' : 'right' }] : []}
-              stops={stops.get()} bind:cursor={cursor} readout={readout}
-              speak={(c) => { const p = labelPointAt(s.get().curve, c); return p ? `From ${conf(c)} up: ${labelsText(p.labels)}, ${p.precision !== null ? pct(p.precision, 0) : 'none'} right, ${share(p.recall)} of all objects` : `From ${conf(c)} up: no labels`; }}
-              table={{ caption: 'Labels kept by confidence threshold', head: ['Kept from', 'Right', 'Objects found', 'Labels'], rows: s.get().curve.filter((p) => p.labels > 0 && Math.round(p.confidence * 100) % 5 === 0).map((p) => [conf(p.confidence), p.precision !== null ? pct(p.precision, 0) : '—', share(p.recall), num(p.labels)]) }}
-            />
+            <XYChart label="Share of the labels kept that is right, and share of all objects they find, by the confidence they are kept from" series={[{ id: 'p', label: 'Right (precision)', color: 'var(--text-primary)', points: curves.get().precision }, { id: 'r', label: 'Objects found (recall)', color: 'var(--text-tertiary)', points: curves.get().recall, pattern: 'dash', thin: true }]} xDomain={[0, 1]} yDomain={[0, 1]} xTicks={phone.current ? [0, 0.5, 1] : [0, 0.2, 0.4, 0.6, 0.8, 1]} yTicks={ACC_TICKS} xFormat={(v) => (v === 0 || v === 1 ? String(v) : v.toFixed(1))} yFormat={unitTick} xLabel="Kept from confidence" yLabel="Share" height={phone.current ? 240 : 280} refs={[{ axis: 'y', value: TARGET_PRECISION, label: '90% right: enough to train on', below: s.get().threshold !== null }, ...(s.get().threshold !== null ? [{ axis: 'x' as const, value: s.get().threshold!, label: `t* ${conf(s.get().threshold)}` }] : [])]} marks={at.get() ? [{ x: at.get()!.confidence, y: at.get()!.recall, label: `${share(at.get()!.recall)} of objects, ${labelsText(at.get()!.labels)}`, side: at.get()!.confidence > 0.6 ? 'left' : 'right' }] : []} stops={stops.get()} bind:cursor={cursor} readout={readout} speak={(c) => { const p = labelPointAt(s.get().curve, c); return p ? `From ${conf(c)} up: ${labelsText(p.labels)}, ${p.precision !== null ? pct(p.precision, 0) : 'none'} right, ${share(p.recall)} of all objects` : `From ${conf(c)} up: no labels`; }} table={{ caption: 'Labels kept by confidence threshold', head: ['Kept from', 'Right', 'Objects found', 'Labels'], rows: s.get().curve.filter((p) => p.labels > 0 && Math.round(p.confidence * 100) % 5 === 0).map((p) => [conf(p.confidence), p.precision !== null ? pct(p.precision, 0) : '—', share(p.recall), num(p.labels)]) }} />
           ) : one.get() ? (
             <div class="one">
               <p class="one-h">One operating point: it {props.entry.scored ? 'gives no confidences' : givesNone(props.entry)}, so no threshold can trade labels for precision.</p>
-              <For each={meters.get()} key={(row) => row.k}>
-                {(row) => (
-                  <div class="meter">
-                    <span class="m-k">{row().k}</span>
-                    <span class="m-bar" aria-hidden="true"><span class="m-fill" style:width={`${row().v * 100}%`} />{row().target ? <span class="m-target" style:left={`${TARGET_PRECISION * 100}%`} /> : null}</span>
-                    <span class="m-v num">{row().target ? (one.get()!.labels >= MIN_LABELS ? shareApart(row().v, TARGET_PRECISION) : pct(row().v, 0)) : share(row().v)}</span>
-                  </div>
-                )}
-              </For>
+              <For each={meters.get()} key={(row) => row.k}>{(row) => (
+                <div class="meter">
+                  <span class="m-k">{row().k}</span>
+                  <span class="m-bar" aria-hidden="true"><span class="m-fill" style:width={`${row().v * 100}%`} />{row().target ? <span class="m-target" style:left={`${TARGET_PRECISION * 100}%`} /> : null}</span>
+                  <span class="m-v num">{row().target ? (one.get()!.labels >= MIN_LABELS ? shareApart(row().v, TARGET_PRECISION) : pct(row().v, 0)) : share(row().v)}</span>
+                </div>
+              )}</For>
               <p class="one-cap">The mark on the first bar is the 90% a label set to train on needs. {labelsText(one.get()!.labels)} on {count(props.entry.images, 'image')}{one.get()!.labels < MIN_LABELS ? <>: too few to rest a label set on (it takes at least {MIN_LABELS})</> : null}.</p>
             </div>
           ) : null}
         </div>
         <aside class="read">
-          <h3 class="verdict">{READINESS[s.get().readiness]}</h3>
-          <p class="means">{READINESS_MEANS[s.get().readiness]}</p>
+          <h3 class="verdict">{READINESS[s.get().readiness]}</h3><p class="means">{READINESS_MEANS[s.get().readiness]}</p>
           <p class="sentence">{selfLabelReading(s.get(), scored.get(), props.entry.scored ? undefined : props.entry)}</p>
           <dl class="kv c2 lined">
             <div><dt>Threshold t*</dt><dd class="num">{s.get().threshold !== null ? conf(s.get().threshold) : '—'}</dd></div>
@@ -291,12 +210,7 @@ export function SelfLabelSection(props: { result: BenchResult; entry: BenchEntry
             <div><dt>{s.get().threshold !== null ? 'Labels at t*' : !scored.get() && s.get().recall > 0 ? 'Labels' : 'Detections (none kept)'}</dt><dd class="num">{num(s.get().labels)}<span class="per">{perImageText(s.get().labels_per_image, s.get().labels)}</span></dd></div>
             <div><dt>Mean IoU</dt><dd class="num">{s.get().mean_iou !== null ? num(s.get().mean_iou!, 2) : '—'}</dd></div>
           </dl>
-          {props.loop ? (
-            <div class="next">
-              <p class="next-h">Does training on these labels help? A loop tests it: this model labels a pool of images, a student trains on those labels alone, and this benchmark grades the student.</p>
-              {props.loop.why ? <p class="next-why" data-gate-why>{props.loop.why}</p> : <Button variant="primary" icon={Repeat} onclick={() => props.loop!.start()}>Test it: start a loop</Button>}
-            </div>
-          ) : null}
+          {props.loop ? <div class="next"><p class="next-h">Does training on these labels help? A loop tests it: this model labels a pool of images, a student trains on those labels alone, and this benchmark grades the student.</p>{props.loop.why ? <p class="next-why" data-gate-why>{props.loop.why}</p> : <Button variant="primary" icon={Repeat} onclick={() => props.loop!.start()}>Test it: start a loop</Button>}</div> : null}
         </aside>
       </div>
     </Panel>
@@ -309,14 +223,8 @@ export function LocalizationSection(props: { result: BenchResult }) {
     <Panel title="Localization" meta="IoU of its correct boxes" id="localization">
       <div class="split-chart">
         <div class="chart">
-          {loc.get().matches > 0 ? (
-            <Histogram
-              edges={LOC_EDGES} counts={loc.get().histogram} height={200} color="var(--text-tertiary)" hoverColor="var(--text-secondary)"
-              unit="detections" label="IoU of the correct detections with their true boxes, in steps of 0.05 from 0.5 to 1"
-              binLabel={(lo, hi) => `IoU ${lo.toFixed(2)}–${hi.toFixed(2)}`} tickLabel={(lo, _hi, i) => (i % 2 === 0 ? lo.toFixed(1) : '')}
-              marker={loc.get().mean_iou !== null ? { x: loc.get().mean_iou!, label: `mean ${num(loc.get().mean_iou!, 2)}` } : undefined} yLabel="Detections"
-            />
-          ) : <p class="loc-none">Nothing it found was right (IoU 0.5 with a true box of its class), so there is no box to measure. The axis is 0.</p>}
+          {loc.get().matches > 0 ? <Histogram edges={LOC_EDGES} counts={loc.get().histogram} height={200} color="var(--text-tertiary)" hoverColor="var(--text-secondary)" unit="detections" label="IoU of the correct detections with their true boxes, in steps of 0.05 from 0.5 to 1" binLabel={(lo, hi) => `IoU ${lo.toFixed(2)}–${hi.toFixed(2)}`} tickLabel={(lo, _hi, i) => (i % 2 === 0 ? lo.toFixed(1) : '')} marker={loc.get().mean_iou !== null ? { x: loc.get().mean_iou!, label: `mean ${num(loc.get().mean_iou!, 2)}` } : undefined} yLabel="Detections" />
+            : <p class="loc-none">Nothing it found was right (IoU 0.5 with a true box of its class), so there is no box to measure. The axis is 0.</p>}
         </div>
         <aside class="read">
           <Kv class="c3" items={[['Mean IoU', loc.get().mean_iou !== null ? num(loc.get().mean_iou!, 2) : '—'], ['Localization axis', num(localizationAxis(loc.get().mean_iou), 2)], ['Correct boxes', num(loc.get().matches)]]} />
@@ -328,12 +236,8 @@ export function LocalizationSection(props: { result: BenchResult }) {
 }
 
 export function RunningPanel(props: { entry: BenchEntry; bench: Bench; catalog: BenchCatalog | undefined; lost: boolean; ahead: BenchEntry[]; entryLabel?: (entry: BenchEntry) => string }) {
-  const labelOf = (e: BenchEntry) => props.entryLabel?.(e) ?? entryName(e);
-  const nameOf = (id: string) => props.catalog?.conditions.find((c) => c.id === id)?.name ?? id;
-  const passes = computed(() => [
-    { key: 'clean', condition: null as string | null, severities: [] as number[] },
-    ...(props.entry.conditions ? props.bench.plan.conditions.map((c) => ({ key: c.condition, condition: c.condition as string | null, severities: c.severities })) : []),
-  ]);
+  const labelOf = (e: BenchEntry) => props.entryLabel?.(e) ?? entryName(e), nameOf = (id: string) => props.catalog?.conditions.find((c) => c.id === id)?.name ?? id;
+  const passes = computed(() => [{ key: 'clean', condition: null as string | null, severities: [] as number[] }, ...(props.entry.conditions ? props.bench.plan.conditions.map((c) => ({ key: c.condition, condition: c.condition as string | null, severities: c.severities })) : [])]);
   const passesDone = computed(() => (props.entry.images ? Math.floor(props.entry.progress.done / props.entry.images) : 0));
   const passIndex = computed(() => {
     const map = new Map<string, number>(); let k = 0;
@@ -346,10 +250,7 @@ export function RunningPanel(props: { entry: BenchEntry; bench: Bench; catalog: 
     return i < passesDone.get() ? 'done' : i === passesDone.get() ? 'now' : 'todo';
   };
   const p = computed(() => progressFacts(props.entry, props.catalog)), recv = computed(() => receiving(props.entry));
-  const pill = (st: () => string, label: () => string, text: () => string | number) => (
-    <span class={`pill ${st()}`} aria-label={label()}>{st() === 'done' ? <Check size={12} strokeWidth={2} aria-hidden="true" /> : null}{text()}</span>
-  );
-
+  const pill = (st: () => string, label: () => string, text: () => string | number) => <span class={`pill ${st()}`} aria-label={label()}>{st() === 'done' ? <Check size={12} strokeWidth={2} aria-hidden="true" /> : null}{text()}</span>;
   return (
     <Panel title={props.entry.status === 'queued' ? 'Waiting to run' : props.entry.status === 'stopping' ? 'Stopping' : recv.get() ? 'Receiving predictions' : 'Running'} meta={recv.get() ? undefined : (p.get().pct ?? undefined)} id="progress">
       <div class="run">
@@ -360,11 +261,7 @@ export function RunningPanel(props: { entry: BenchEntry; bench: Bench; catalog: 
             <p class="run-cap">It is scored when its sender finishes it: every unchanged image answered, each condition whole or left out. Stopping it discards what was received.</p>
           </>
         ) : props.entry.status === 'queued' ? (
-          <p class="run-lead">
-            {props.entry.contestant.kind === 'model' ? (
-              <>Model entries run one at a time on this server. {props.ahead.length ? <>{props.ahead.map(labelOf).join(', ')} {props.ahead.length === 1 ? 'is' : 'are'} ahead in the queue.</> : null}</>
-            ) : <>{p.get().where}.</>}
-          </p>
+          <p class="run-lead">{props.entry.contestant.kind === 'model' ? <>Model entries run one at a time on this server. {props.ahead.length ? <>{props.ahead.map(labelOf).join(', ')} {props.ahead.length === 1 ? 'is' : 'are'} ahead in the queue.</> : null}</> : <>{p.get().where}.</>}</p>
         ) : (
           <>
             <Progress value={progressShare(props.entry)} size="md" tone={props.lost || props.entry.status === 'stopping' ? 'neutral' : 'accent'} label={`${labelOf(props.entry)} progress`} />
@@ -374,17 +271,12 @@ export function RunningPanel(props: { entry: BenchEntry; bench: Bench; catalog: 
         {!recv.get() ? (
           <>
             <ol class="passes" aria-label="Passes it runs">
-              <For each={passes.get()} key={(ps) => ps.key}>
-                {(ps) => (
-                  <li>
-                    <span class="p-name">{ps().condition ? nameOf(ps().condition!) : 'Unchanged images'}</span>
-                    <span class="p-sev">
-                      {ps().condition === null ? pill(() => passState(null, null), () => passWord(passState(null, null)), () => count(props.entry.images, 'image'))
-                        : <For each={ps().severities} key={(s) => s}>{(s) => pill(() => passState(ps().condition, s()), () => `Severity ${s()}: ${passWord(passState(ps().condition, s()))}`, () => s())}</For>}
-                    </span>
-                  </li>
-                )}
-              </For>
+              <For each={passes.get()} key={(ps) => ps.key}>{(ps) => (
+                <li>
+                  <span class="p-name">{ps().condition ? nameOf(ps().condition!) : 'Unchanged images'}</span>
+                  <span class="p-sev">{ps().condition === null ? pill(() => passState(null, null), () => passWord(passState(null, null)), () => count(props.entry.images, 'image')) : <For each={ps().severities} key={(s) => s}>{(s) => pill(() => passState(ps().condition, s()), () => `Severity ${s()}: ${passWord(passState(ps().condition, s()))}`, () => s())}</For>}</span>
+                </li>
+              )}</For>
             </ol>
             <p class="run-cap">The score and the full result appear here when it is done{props.entry.conditions || !props.bench.plan.conditions.length ? '' : '; it runs the unchanged images only, so it will have no robustness'}.</p>
           </>
@@ -467,14 +359,11 @@ export function RobustnessSection(props: { result: BenchResult; entry: BenchEntr
   const readout = (c: () => number | null, hint: () => string | null) => {
     const p = computed(() => { const v = c(); return v === null || v === 0 ? undefined : focused.get()?.points.find((x) => x.severity === v); });
     return (
-      <>
-        {hint() ? <span class="hint">{hint()}</span>
-          : c() === null || c() === 0 ? <><span class="key"><i class="sw" aria-hidden="true" />{nameOf(focusCond.get())}</span><span class="sep">·</span><span>{keptText(focused.get()?.retention ?? 0)} kept on average</span></>
-            : <><span class="key"><i class="sw" aria-hidden="true" />{nameOf(focusCond.get())} {c()}</span><span class="sep">·</span>{p.get() ? <><span class="v">mAP50-95 {metric(p.get()!.map50_95)}</span><span class="sep">·</span><span>{keptText(p.get()!.retention)} kept</span></> : <span>not run</span>}</>}
-      </>
+      <>{hint() ? <span class="hint">{hint()}</span>
+        : c() === null || c() === 0 ? <><span class="key"><i class="sw" aria-hidden="true" />{nameOf(focusCond.get())}</span><span class="sep">·</span><span>{keptText(focused.get()?.retention ?? 0)} kept on average</span></>
+          : <><span class="key"><i class="sw" aria-hidden="true" />{nameOf(focusCond.get())} {c()}</span><span class="sep">·</span>{p.get() ? <><span class="v">mAP50-95 {metric(p.get()!.map50_95)}</span><span class="sep">·</span><span>{keptText(p.get()!.retention)} kept</span></> : <span>not run</span>}</>}</>
     );
   };
-
   return (
     <div class="rob" id="robustness">
       <Panel title="Robustness" meta="accuracy kept under each condition" pad="none">
@@ -483,48 +372,31 @@ export function RobustnessSection(props: { result: BenchResult; entry: BenchEntr
           <table class="heat" ref={(e) => (tableEl = e)} aria-label="Accuracy kept by condition and severity. Arrow keys move between cells." onkeydown={(e) => { const step = ROB_KEYS[e.key]; if (step) (e.preventDefault(), move(step[0], step[1])); }} onfocusin={onfocusin} onfocusout={onfocusout}>
             <thead><tr><th class="h-cond">Condition</th><For each={SEVERITIES} key={(s) => s}>{(s) => <th class="h-sev num">{s()}</th>}</For><th class="h-mean num">Mean</th><th class="h-w num">Weight</th></tr></thead>
             <tbody>
-              <For each={rows.get()} key={(c) => c.condition}>
-                {(c) => (
-                  <tr class:on={c().condition === sel.get().condition} onpointerenter={() => pointed.set(c().condition)} onpointerleave={() => pointed.set(null)}>
-                    <th scope="row" class="cond"><span class="c-name">{nameOf(c().condition)}</span><span class="c-group">{groupOf(c().condition)}<span class="w-inline">{' '}· {fmtW(c().weight)}</span></span></th>
-                    <For each={SEVERITIES} key={(s) => s}>
-                      {(s) => {
-                        const p = () => c().points.find((x) => x.severity === s()), on = () => c().condition === sel.get().condition && s() === sel.get().severity;
-                        return (
-                          <td class="sev">
-                            {p() ? (
-                              <button type="button" class="cell num" class:on={on()} class:hi={heatShare(p()!.retention, theme()) > flip.get()} style={{ '--s': heatShare(p()!.retention, theme()) }} tabindex={on() ? 0 : -1} aria-pressed={on()} aria-label={`${nameOf(c().condition)}, severity ${s()}: ${keptText(p()!.retention)} kept, mAP50-95 ${metric(p()!.map50_95)}`} onclick={() => chosen.set({ condition: c().condition, severity: s() })} onfocus={() => pointed.set(null)}>{keptText(p()!.retention)}</button>
-                            ) : <span class="nil"><span class="sr-only">{`Severity ${s()} is not in the plan`}</span></span>}
-                          </td>
-                        );
-                      }}
-                    </For>
-                    <td class="mean num">{keptText(c().retention)}</td><td class="w num">{fmtW(c().weight)}</td>
-                  </tr>
-                )}
-              </For>
+              <For each={rows.get()} key={(c) => c.condition}>{(c) => (
+                <tr class:on={c().condition === sel.get().condition} onpointerenter={() => pointed.set(c().condition)} onpointerleave={() => pointed.set(null)}>
+                  <th scope="row" class="cond"><span class="c-name">{nameOf(c().condition)}</span><span class="c-group">{groupOf(c().condition)}<span class="w-inline">{' '}· {fmtW(c().weight)}</span></span></th>
+                  <For each={SEVERITIES} key={(s) => s}>{(s) => {
+                    const p = () => c().points.find((x) => x.severity === s()), on = () => c().condition === sel.get().condition && s() === sel.get().severity;
+                    return (
+                      <td class="sev">
+                        {p() ? <button type="button" class="cell num" class:on={on()} class:hi={heatShare(p()!.retention, theme()) > flip.get()} style={{ '--s': heatShare(p()!.retention, theme()) }} tabindex={on() ? 0 : -1} aria-pressed={on()} aria-label={`${nameOf(c().condition)}, severity ${s()}: ${keptText(p()!.retention)} kept, mAP50-95 ${metric(p()!.map50_95)}`} onclick={() => chosen.set({ condition: c().condition, severity: s() })} onfocus={() => pointed.set(null)}>{keptText(p()!.retention)}</button>
+                          : <span class="nil"><span class="sr-only">{`Severity ${s()} is not in the plan`}</span></span>}
+                      </td>
+                    );
+                  }}</For>
+                  <td class="mean num">{keptText(c().retention)}</td><td class="w num">{fmtW(c().weight)}</td>
+                </tr>
+              )}</For>
             </tbody>
             <tfoot><tr><th scope="row" class="cond">Robustness</th><td colspan={5} class="foot-why">the conditions’ means, weighted</td><td class="mean num axis">{keptText(rob.get().retention)}</td><td /></tr></tfoot>
           </table>
         </div>
-        {props.catalog ? (
-          <div class="preview-jump">
-            <span class="pj-text" role="status" aria-live="polite">Preview: <span class="pj-val">{nameOf(previewCond.get() || sel.get().condition)}</span> · severity <span class="num">{previewSev.get()}</span></span>
-            <Button size="sm" variant="ghost" iconRight={ChevronDown} onclick={(e) => jumpToPreview(e.detail === 0)}>View preview</Button>
-          </div>
-        ) : null}
+        {props.catalog ? <div class="preview-jump"><span class="pj-text" role="status" aria-live="polite">Preview: <span class="pj-val">{nameOf(previewCond.get() || sel.get().condition)}</span> · severity <span class="num">{previewSev.get()}</span></span><Button size="sm" variant="ghost" iconRight={ChevronDown} onclick={(e) => jumpToPreview(e.detail === 0)}>View preview</Button></div> : null}
         {rob.get().conditions.length < props.bench.plan.conditions.length ? <p class="lead note">It ran {rob.get().conditions.length} of the plan’s {props.bench.plan.conditions.length} conditions: the axis is over those.</p> : null}
       </Panel>
       <div class="side">
         <Panel title="Accuracy by severity" meta="mAP50-95, from unchanged">
-          <XYChart
-            label={`mAP50-95 of ${nameOf(focusCond.get())} by severity, the other conditions as context`}
-            series={series.get()} highlight={focusCond.get()} xDomain={[0, 5]} yDomain={fit.get().domain}
-            xTicks={[0, 1, 2, 3, 4, 5]} yTicks={fit.get().ticks} yFormat={(v) => v.toFixed(fit.get().decimals)} xFormat={(v) => (v === 0 ? 'none' : String(v))}
-            xLabel="Severity" height={ROB_PLOT + 52} refs={[{ axis: 'y', value: clean.get(), label: `unchanged ${metric(clean.get())}` }]}
-            stops={[0, ...(focused.get()?.points.map((p) => p.severity) ?? [])]} bind:cursor={cursor} readout={readout}
-            table={{ caption: `mAP50-95 by severity for ${nameOf(focusCond.get())}`, head: ['Severity', 'mAP50-95', 'Kept'], rows: [['none', metric(clean.get()), '100%'], ...(focused.get()?.points ?? []).map((p) => [String(p.severity), metric(p.map50_95), keptText(p.retention)])] }}
-          />
+          <XYChart label={`mAP50-95 of ${nameOf(focusCond.get())} by severity, the other conditions as context`} series={series.get()} highlight={focusCond.get()} xDomain={[0, 5]} yDomain={fit.get().domain} xTicks={[0, 1, 2, 3, 4, 5]} yTicks={fit.get().ticks} yFormat={(v) => v.toFixed(fit.get().decimals)} xFormat={(v) => (v === 0 ? 'none' : String(v))} xLabel="Severity" height={ROB_PLOT + 52} refs={[{ axis: 'y', value: clean.get(), label: `unchanged ${metric(clean.get())}` }]} stops={[0, ...(focused.get()?.points.map((p) => p.severity) ?? [])]} bind:cursor={cursor} readout={readout} table={{ caption: `mAP50-95 by severity for ${nameOf(focusCond.get())}`, head: ['Severity', 'mAP50-95', 'Kept'], rows: [['none', metric(clean.get()), '100%'], ...(focused.get()?.points ?? []).map((p) => [String(p.severity), metric(p.map50_95), keptText(p.retention)])] }} />
         </Panel>
         {props.catalog ? <div ref={(el) => (previewEl = el)} class="preview-anchor"><Preview bench={props.bench} catalog={props.catalog} bind:condition={previewCond} bind:severity={previewSev} /></div> : null}
       </div>

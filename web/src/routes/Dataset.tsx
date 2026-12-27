@@ -7,11 +7,10 @@ import Scan from '$icons/scan';
 import Trash from '$icons/trash-2';
 import TriangleAlert from '$icons/triangle-alert';
 import X from '$icons/x';
-import { computed, css, effect, Index, Key, MediaQuery, signal, untrack } from 'fw';
+import { computed, css, effect, Index, Key, signal, untrack } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { Dataset, Split } from '$lib/api/types';
-import { media } from '$lib/design/tokens';
 import { ago, compact, count, num } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
@@ -41,6 +40,7 @@ import StatsTab, { DatasetInsights } from './dataset/StatsTab';
 import { ClassFilterStrip, ClassPicker, DisplayMenu } from './dataset/ToolbarControls';
 import { datasetProblem, missingError, readDataset } from './datasets/problem';
 import { useQueryPatch } from './firstStep';
+import { useVisibilityRefresh, usePhone, useRouteParam } from './routeUi';
 
 type Tab = 'images' | 'stats';
 type SplitFilter = 'all' | Split;
@@ -48,7 +48,7 @@ const DENSITIES: { value: Density; label: string }[] = [{ value: 's', label: 'S'
 const SKELETON_CELLS = Array.from({ length: 12 });
 
 export default function Dataset() {
-  const id = computed(() => router.route.params.id ?? '');
+  const id = useRouteParam();
   const tab = computed<Tab>(() => (router.route.query.get('tab') === 'stats' ? 'stats' : 'images'));
   const split = computed<SplitFilter>(() => { const s = router.route.query.get('split'); return s === 'train' || s === 'val' || s === 'test' ? s : 'all'; });
   const clsParam = computed(() => router.route.query.get('class')), imageParam = computed(() => router.route.query.get('image'));
@@ -97,7 +97,7 @@ export default function Dataset() {
 
   const density = () => gridView.density, boxes = () => gridView.boxes;
   const setBoxes = (on: boolean) => (gridView.boxes = on), setDensity = (v: Density) => (gridView.density = v);
-  const phoneQuery = new MediaQuery(media.phone, false), phone = () => phoneQuery.current;
+  const phoneQuery = usePhone(), phone = () => phoneQuery.current;
 
   async function copyPath() {
     const dd = target();
@@ -111,15 +111,7 @@ export default function Dataset() {
   const check = new Resource((s) => (failure.get() || missingError(hub.api, id.get()) !== undefined ? Promise.resolve(null) : hub.api.datasetIssues(id.get(), { limit: 0 }, s)));
   const counts = computed(() => check.data?.counts);
 
-  effect(() => {
-    const refresh = () => {
-      if (document.visibilityState === 'visible' && hub.mode !== 'connecting' && d() && !ds.loading && !ds.refreshing)
-        void ds.refresh().then(() => check.refresh());
-    };
-    window.addEventListener('focus', refresh);
-    document.addEventListener('visibilitychange', refresh);
-    return () => { window.removeEventListener('focus', refresh); document.removeEventListener('visibilitychange', refresh); };
-  });
+  useVisibilityRefresh(() => { if (d() && !ds.loading && !ds.refreshing) void ds.refresh().then(() => check.refresh()); }, { focus: true });
 
   const changed = signal(0);
   let seen: { d: Dataset; counts: unknown } | undefined;

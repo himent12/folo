@@ -64,51 +64,34 @@ import { ACTIVE, RunModel } from './run/runModel';
 import Samples from './run/Samples';
 import { DeleteRun, stopDescription, stoppedToast } from './run/StopRun';
 import { WarningsLog } from './run/warnings';
-import { exactTime } from './routeUi';
+import { exactTime, usePhone, useSystem, useRouteParam } from './routeUi';
 
 type Section = 'pr' | 'lr' | 'samples' | 'classes' | 'logs' | 'cloud' | 'config';
 const NO_CLASSES: string[] = [];
 const sameItems = (a: MenuItem[], b: MenuItem[]) =>
   a.length === b.length && a.every((x, i) => x.label === b[i]!.label && x.href === b[i]!.href && x.icon === b[i]!.icon && x.danger === b[i]!.danger);
 
-function WaitingPanels(props: { queue: RunRecord[]; ahead: RunRecord | undefined; self: string; waiting: number; later: { name: string; what: string }[] }) {
-  return (
-    <>
-      {props.queue.length ? (
-        <Panel title="Queue" meta={`${props.waiting} waiting`} pad="none" id="queue">
-          <ol class="queue">
-            {props.ahead ? (
-              <li class="q-row">
-                <span class="q-n"><span class="live-dot" aria-hidden="true"></span><span class="sr-only">Training</span></span>
-                <a class="q-name" href={href(`/runs/${props.ahead.id}`)}>{props.ahead.name}</a>
-                <span class="q-meta num">{settledEta(props.ahead) !== null ? `${eta(settledEta(props.ahead)!)} left` : 'training'}</span>
-              </li>
-            ) : null}
-            <For each={props.queue} key={(q) => q.id}>
-              {(q) => {
-                const self = () => q().id === props.self;
-                return (
-                  <li class="q-row" class:self={self()} aria-current={self() ? 'true' : undefined}>
-                    <span class="q-n num" aria-label={ordinal(q().queue_position ?? 0)}>{q().queue_position}</span>
-                    {self() ? <><span class="q-name">{q().name}</span><span class="q-meta">this run</span></> : <><a class="q-name" href={href(`/runs/${q().id}`)}>{q().name}</a><span class="q-meta"></span></>}
-                  </li>
-                );
-              }}
-            </For>
-          </ol>
-        </Panel>
-      ) : null}
-      <Panel title="When training starts" pad="none" id="later">
-        <ul class="later">
-          <For each={props.later} key={(l) => l.name}>{(l) => <li><span class="l-name">{l().name}</span><span class="l-what">{l().what}</span></li>}</For>
-        </ul>
+const WaitingPanels = (props: { queue: RunRecord[]; ahead: RunRecord | undefined; self: string; waiting: number; later: { name: string; what: string }[] }) => (
+  <>
+    {props.queue.length ? (
+      <Panel title="Queue" meta={`${props.waiting} waiting`} pad="none" id="queue">
+        <ol class="queue">
+          {props.ahead ? <li class="q-row"><span class="q-n"><span class="live-dot" aria-hidden="true"></span><span class="sr-only">Training</span></span><a class="q-name" href={href(`/runs/${props.ahead.id}`)}>{props.ahead.name}</a><span class="q-meta num">{settledEta(props.ahead) !== null ? `${eta(settledEta(props.ahead)!)} left` : 'training'}</span></li> : null}
+          <For each={props.queue} key={(q) => q.id}>{(q) => {
+            const self = () => q().id === props.self;
+            return <li class="q-row" class:self={self()} aria-current={self() ? 'true' : undefined}><span class="q-n num" aria-label={ordinal(q().queue_position ?? 0)}>{q().queue_position}</span>{self() ? <><span class="q-name">{q().name}</span><span class="q-meta">this run</span></> : <><a class="q-name" href={href(`/runs/${q().id}`)}>{q().name}</a><span class="q-meta"></span></>}</li>;
+          }}</For>
+        </ol>
       </Panel>
-    </>
-  );
-}
+    ) : null}
+    <Panel title="When training starts" pad="none" id="later">
+      <ul class="later"><For each={props.later} key={(l) => l.name}>{(l) => <li><span class="l-name">{l().name}</span><span class="l-what">{l().what}</span></li>}</For></ul>
+    </Panel>
+  </>
+);
 
 export default function Run() {
-  const id = computed(() => router.route.params.id ?? '');
+  const id = useRouteParam();
   let prevActiveId: string | undefined;
   const live = new LiveRun(() => id.get() || null, {
     onEnded: (r, terminal) => {
@@ -123,7 +106,7 @@ export default function Run() {
 
   const datasets = new Resource((s) => hub.api.datasets(s), { poll: 5000 });
   const others = new Resource((s) => hub.api.runs(s), { poll: 5000, startFrom: () => watched.source });
-  const system = new Resource((s) => hub.api.system(s)), models = modelsResource();
+  const system = useSystem(), models = modelsResource();
   const cli = new Resource(async (s) => {
     const rid = id.get();
     if (!rid || !hasFeature(system.data, 'run_cli')) return null;
@@ -172,7 +155,7 @@ export default function Run() {
   const spotTracker = new SpotRecoveryTracker(), spotRecovery = computed(() => (void live.version, spotTracker.sync(live.logsLog, cloud.get(), run.get())));
 
   const picked = signal<Section | null>(null);
-  const stacked = new MediaQuery(media.upToLaptop, false), phone = new MediaQuery(media.phone, false);
+  const stacked = new MediaQuery(media.upToLaptop, false), phone = usePhone();
   const phoneCharts = computed(() => phone.current && !neverTrained.get() && historyError.get() === undefined);
   const section = computed<Section>(() => {
     const p = picked.get();
@@ -303,110 +286,51 @@ export default function Run() {
   return (
     <>
       {live.error && !run.get() ? (
-        <Page title="Run" actions={() => <Button icon={ArrowLeft} href={href('/runs')}>All runs</Button>}>
-          <ErrorState error={live.error} title="Could not load this run" retry={() => live.retry()} />
-        </Page>
-      ) : !run.get() ? (
-        <RunSkeleton />
-      ) : (
+        <Page title="Run" actions={() => <Button icon={ArrowLeft} href={href('/runs')}>All runs</Button>}><ErrorState error={live.error} title="Could not load this run" retry={() => live.retry()} /></Page>
+      ) : !run.get() ? <RunSkeleton /> : (
         <>
           <div class="run-page">
-            <Page
-              title={R().name} inlineActions
-              badge={() => (
-                <span class="status-row">
-                  <StatusBadge run={R()} />
-                  <span class="faint when-phone">{when()}</span>
-                  {live.connection === 'reconnecting' ? <Badge tone="warning"><WifiOff size={12} /> Reconnecting</Badge>
-                    : spotRecovery.get()?.kind === 'recovering' ? <Badge tone="warning"><RotateCcw size={12} /> {spotRecovery.get()!.badge}</Badge>
-                    : active.get() && cloud.get()?.unanswered_since ? <Badge tone="warning"><WifiOff size={12} /> Worker not answering</Badge> : null}
-                </span>
-              )}
-              sub={() => (
-                <Meta class={config.get()!.amp || config.get()!.head === 'o2o' ? 'run-meta extra' : 'run-meta'}>
-                  {datasetGone.get() ? (
-                    <span class="truncate" title={`${datasetName.get() ?? 'Removed dataset'} (removed): no longer registered in FOLO`}>{datasetName.get() ?? 'Removed dataset'} (removed)</span>
-                  ) : (
-                    <a class="link truncate" href={href(`/datasets/${config.get()!.dataset_id}`)} title={datasetName.get() ?? config.get()!.dataset_id}>{datasetName.get() ?? config.get()!.dataset_id}</a>
-                  )}
-                  <Ident value={config.get()!.arch} />
-                  <span class="cfg num size">{config.get()!.imgsz} px</span>
-                  <span class="cfg num size">batch {config.get()!.batch}</span>
-                  <span class="cfg lineage">{!lineage.get() || lineage.get()!.kind === 'scratch' ? FROM_SCRATCH_META : <>fine-tuned from <Lineage origin={lineage.get()!} /></>}</span>
-                  {config.get()!.amp ? <span class="cfg">Mixed precision</span> : null}
-                  {config.get()!.head === 'o2o' ? <span class="cfg">{HEAD_LABEL.o2o}</span> : null}
-                  {cloud.get() ? (
-                    <span class="truncate dev cloud" title={`${provider.get()} · ${cloudGpu({ device: R().device, config: R().config, cloud: cloud.get()! })}`}>{provider.get()} · {cloudGpu({ device: R().device, config: R().config, cloud: cloud.get()! })}</span>
-                  ) : <span class="truncate dev" title={R().device}>{deviceName(R().device)}</span>}
-                  <span class="faint when">{when()}</span>
-                </Meta>
-              )}
-              actions={() => (
-                <>
-                  <span class="wide-only">
-                    <Button icon={GitCompare} href={href(`/runs/compare?ids=${R().id}`)}>Compare</Button>
-                    {headerModel.get() && R().best?.map50_95 !== 0 ? <Button icon={ScanSearch} href={href(`/playground?model=${headerModel.get()}`)}>Try in Playground</Button> : null}
-                  </span>
-                  {status.get() === 'running' || (cloud.get() && status.get() === 'queued') ? (
-                    <>
-                      <span class="wide-only"><Button variant="danger" icon={CircleStop} onclick={() => stopOpen.set(true)}>Stop</Button></span>
-                      <span class="phone-only"><Button variant="danger" icon={CircleStop} aria-label={`Stop ${R().name}`} title="Stop run" onclick={() => stopOpen.set(true)} /></span>
-                    </>
-                  ) : null}
-                  {headerModel.get() ? <Button variant="primary" icon={Box} href={href(`/models/${headerModel.get()}`)}>Open model</Button> : null}
-                  {wideItems.get().length ? <span class="wide-only"><Menu label="More run actions" items={wideItems.get()} /></span> : null}
-                  <span class="phone-only"><Menu label="More run actions" items={moreItems.get()} /></span>
-                </>
-              )}
-            >
-              <Outcome
-                run={R()} elapsed={elapsed.get()} resuming={resuming.get()} onresume={resume}
-                waiting={queuedOnly.get() ? waiting : undefined}
-                waitingTitle={handover.get() ? phaseTitle(handover.get()!, provider.get(), R().config.compute?.swarm_size) : starting.get() ? 'Starting' : place.get() !== null ? queuePlace(place.get()!) : undefined}
-                waitingIcon={handover.get() && beforeTraining(handover.get()!.phase) ? CloudUpload : undefined}
-                waitingActions={canStart.get() ? startNext : undefined}
-                warnings={warnings.get()} datasetName={datasetName.get()} datasetRemoved={presence(config.get()?.dataset_id) === 'removed'}
-                system={system.data ?? (system.error ? null : undefined)}
-              />
+            <Page title={R().name} inlineActions badge={() => (
+              <span class="status-row">
+                <StatusBadge run={R()} /><span class="faint when-phone">{when()}</span>
+                {live.connection === 'reconnecting' ? <Badge tone="warning"><WifiOff size={12} /> Reconnecting</Badge> : spotRecovery.get()?.kind === 'recovering' ? <Badge tone="warning"><RotateCcw size={12} /> {spotRecovery.get()!.badge}</Badge> : active.get() && cloud.get()?.unanswered_since ? <Badge tone="warning"><WifiOff size={12} /> Worker not answering</Badge> : null}
+              </span>
+            )} sub={() => (
+              <Meta class={config.get()!.amp || config.get()!.head === 'o2o' ? 'run-meta extra' : 'run-meta'}>
+                {datasetGone.get() ? <span class="truncate" title={`${datasetName.get() ?? 'Removed dataset'} (removed): no longer registered in FOLO`}>{datasetName.get() ?? 'Removed dataset'} (removed)</span>
+                  : <a class="link truncate" href={href(`/datasets/${config.get()!.dataset_id}`)} title={datasetName.get() ?? config.get()!.dataset_id}>{datasetName.get() ?? config.get()!.dataset_id}</a>}
+                <Ident value={config.get()!.arch} /><span class="cfg num size">{config.get()!.imgsz} px</span><span class="cfg num size">batch {config.get()!.batch}</span>
+                <span class="cfg lineage">{!lineage.get() || lineage.get()!.kind === 'scratch' ? FROM_SCRATCH_META : <>fine-tuned from <Lineage origin={lineage.get()!} /></>}</span>
+                {config.get()!.amp ? <span class="cfg">Mixed precision</span> : null}{config.get()!.head === 'o2o' ? <span class="cfg">{HEAD_LABEL.o2o}</span> : null}
+                {cloud.get() ? <span class="truncate dev cloud" title={`${provider.get()} · ${cloudGpu({ device: R().device, config: R().config, cloud: cloud.get()! })}`}>{provider.get()} · {cloudGpu({ device: R().device, config: R().config, cloud: cloud.get()! })}</span> : <span class="truncate dev" title={R().device}>{deviceName(R().device)}</span>}
+                <span class="faint when">{when()}</span>
+              </Meta>
+            )} actions={() => (
+              <>
+                <span class="wide-only"><Button icon={GitCompare} href={href(`/runs/compare?ids=${R().id}`)}>Compare</Button>{headerModel.get() && R().best?.map50_95 !== 0 ? <Button icon={ScanSearch} href={href(`/playground?model=${headerModel.get()}`)}>Try in Playground</Button> : null}</span>
+                {status.get() === 'running' || (cloud.get() && status.get() === 'queued') ? <><span class="wide-only"><Button variant="danger" icon={CircleStop} onclick={() => stopOpen.set(true)}>Stop</Button></span><span class="phone-only"><Button variant="danger" icon={CircleStop} aria-label={`Stop ${R().name}`} title="Stop run" onclick={() => stopOpen.set(true)} /></span></> : null}
+                {headerModel.get() ? <Button variant="primary" icon={Box} href={href(`/models/${headerModel.get()}`)}>Open model</Button> : null}
+                {wideItems.get().length ? <span class="wide-only"><Menu label="More run actions" items={wideItems.get()} /></span> : null}
+                <span class="phone-only"><Menu label="More run actions" items={moreItems.get()} /></span>
+              </>
+            )}>
+              <Outcome run={R()} elapsed={elapsed.get()} resuming={resuming.get()} onresume={resume} waiting={queuedOnly.get() ? waiting : undefined} waitingTitle={handover.get() ? phaseTitle(handover.get()!, provider.get(), R().config.compute?.swarm_size) : starting.get() ? 'Starting' : place.get() !== null ? queuePlace(place.get()!) : undefined} waitingIcon={handover.get() && beforeTraining(handover.get()!.phase) ? CloudUpload : undefined} waitingActions={canStart.get() ? startNext : undefined} warnings={warnings.get()} datasetName={datasetName.get()} datasetRemoved={presence(config.get()?.dataset_id) === 'removed'} system={system.data ?? (system.error ? null : undefined)} />
               {splitNotice.get() && !queuedOnly.get() ? <Callout tone="warning" icon={TriangleAlert} title={splitNotice.get()!.title} role="note" label="Evaluation split">{splitNotice.get()!.why}</Callout> : null}
               {model.shortNote.get() && !queuedOnly.get() ? <Callout tone="warning" icon={TriangleAlert} title={model.shortNote.get()!.title} role="note" label="Run history">{model.shortNote.get()!.why}</Callout> : null}
-
               {queuedOnly.get() ? (
                 <div class="waiting">
                   <div class="w-main"><ConfigPanel config={config.get()!} resolved={resolved.get()} datasetName={datasetName.get()} weights={lineage.get()} essential={phone.current} cli={runCli.get()} runId={R().id} /></div>
-                  <div class="w-side">
-                    {cloud.get() ? cloudPanel() : null}
-                    <WaitingPanels queue={place.get() !== null ? queue.get() : []} ahead={ahead.get()} self={R().id} waiting={waitingCount.get()} later={later.get()} />
-                  </div>
+                  <div class="w-side">{cloud.get() ? cloudPanel() : null}<WaitingPanels queue={place.get() !== null ? queue.get() : []} ahead={ahead.get()} self={R().id} waiting={waitingCount.get()} later={later.get()} /></div>
                 </div>
               ) : (
                 <>
                   <RunCharts model={model} loading={live.loading} evalOn={evalOn.get()} error={historyError.get()} retry={() => live.retry()} never={neverTrained.get()} phone={phone.current} />
                   <div class="phone-pick" data-scrolls>
-                    <Tabs
-                      label="Run sections" idPrefix="run-sec" value={section.get()} onchange={(v) => picked.set(v)}
-                      tabs={[
-                        ...(phoneCharts.get() ? [{ value: 'pr' as const, label: 'P / R' }, { value: 'lr' as const, label: 'LR' }] : []),
-                        ...(neverTrained.get() ? [] : [{ value: 'samples' as const, label: 'Samples' }, { value: 'classes' as const, label: 'Classes' }]),
-                        { value: 'logs', label: 'Logs' },
-                        ...(isCloud.get() ? [{ value: 'cloud' as const, label: 'Cloud' }] : []),
-                        { value: 'config', label: 'Config' },
-                      ]}
-                    />
+                    <Tabs label="Run sections" idPrefix="run-sec" value={section.get()} onchange={(v) => picked.set(v)} tabs={[...(phoneCharts.get() ? [{ value: 'pr' as const, label: 'P / R' }, { value: 'lr' as const, label: 'LR' }] : []), ...(neverTrained.get() ? [] : [{ value: 'samples' as const, label: 'Samples' }, { value: 'classes' as const, label: 'Classes' }]), { value: 'logs', label: 'Logs' }, ...(isCloud.get() ? [{ value: 'cloud' as const, label: 'Cloud' }] : []), { value: 'config', label: 'Config' }]} />
                   </div>
                   <div class="detail" class:cloud={isCloud.get()} class:never={neverTrained.get()} data-show={section.get()} id="run-sec-panel" role={phone.current ? 'tabpanel' : undefined} aria-labelledby={phone.current ? `run-sec-${section.get()}` : undefined}>
-                    {phoneCharts.get() ? (
-                      <>
-                        <div class="part" data-part="pr"><RunChart kind="pr" model={model} height={SHORT} loading={live.loading} /></div>
-                        <div class="part" data-part="lr"><RunChart kind="lr" model={model} height={SHORT} loading={live.loading} /></div>
-                      </>
-                    ) : null}
-                    {!neverTrained.get() ? (
-                      <>
-                        <div class="part" data-part="samples"><Samples runId={R().id} classes={classes.get()} datasetGone={datasetGone.get()} epochsDone={epochsDone.get()} ended={model.unvalidated.get()} pending={model.pending.get()} title={`${scoresTitle(evalOn.get())} samples`} unavailable={historyError.get() !== undefined} /></div>
-                        <div class="part" data-part="classes"><PerClass classes={classes.get()} epochs={live.epochs} version={live.version} loading={live.loading || model.pending.get()} compact unavailable={historyError.get() !== undefined} ended={model.unvalidated.get()} exportItems={exportItems.get()} /></div>
-                      </>
-                    ) : null}
+                    {phoneCharts.get() ? <><div class="part" data-part="pr"><RunChart kind="pr" model={model} height={SHORT} loading={live.loading} /></div><div class="part" data-part="lr"><RunChart kind="lr" model={model} height={SHORT} loading={live.loading} /></div></> : null}
+                    {!neverTrained.get() ? <><div class="part" data-part="samples"><Samples runId={R().id} classes={classes.get()} datasetGone={datasetGone.get()} epochsDone={epochsDone.get()} ended={model.unvalidated.get()} pending={model.pending.get()} title={`${scoresTitle(evalOn.get())} samples`} unavailable={historyError.get() !== undefined} /></div><div class="part" data-part="classes"><PerClass classes={classes.get()} epochs={live.epochs} version={live.version} loading={live.loading || model.pending.get()} compact unavailable={historyError.get() !== undefined} ended={model.unvalidated.get()} exportItems={exportItems.get()} /></div></> : null}
                     <div class="part" data-part="logs"><Logs log={live.logsLog} version={live.version} live={active.get()} earlier={live.logsEarlier} /></div>
                     {cloud.get() ? <div class="part" data-part="cloud">{cloudPanel()}</div> : null}
                     <div class="part" data-part="config"><ConfigPanel config={config.get()!} resolved={resolved.get()} datasetName={datasetName.get()} weights={lineage.get()} compact={!stacked.current || phone.current} cli={runCli.get()} checkpointCli={checkpointCli.get()} runId={R().id} /></div>
@@ -415,18 +339,7 @@ export default function Run() {
               )}
             </Page>
           </div>
-
-          <Dialog
-            bind:open={stopOpen} onbeforeclose={() => !busy.peek()} size="sm" status={stopStatus}
-            title={removing.get() ? removeTitle(R().name) : `Stop ${R().name}?`}
-            description={removing.get() ? removeDescription(R()) : stopDescription(R(), epochsDone.get())}
-            footer={() => (
-              <>
-                <Button disabled={busy.get()} onclick={() => !busy.peek() && stopOpen.set(false)}>{removing.get() ? 'Keep it queued' : handover.get() ? 'Keep going' : 'Keep training'}</Button>
-                <Button variant="destructive" icon={removing.get() ? X : CircleStop} loading={busy.get()} onclick={stop}>{removing.get() ? REMOVE_LABEL : 'Stop run'}</Button>
-              </>
-            )}
-          />
+          <Dialog bind:open={stopOpen} onbeforeclose={() => !busy.peek()} size="sm" status={stopStatus} title={removing.get() ? removeTitle(R().name) : `Stop ${R().name}?`} description={removing.get() ? removeDescription(R()) : stopDescription(R(), epochsDone.get())} footer={() => <><Button disabled={busy.get()} onclick={() => !busy.peek() && stopOpen.set(false)}>{removing.get() ? 'Keep it queued' : handover.get() ? 'Keep going' : 'Keep training'}</Button><Button variant="destructive" icon={removing.get() ? X : CircleStop} loading={busy.get()} onclick={stop}>{removing.get() ? REMOVE_LABEL : 'Stop run'}</Button></>} />
           <DeleteRun run={deleteOpen.get() ? R() : null} onclose={() => deleteOpen.set(false)} ondeleted={() => router.go('/runs', { replace: true })} />
         </>
       )}

@@ -9,12 +9,11 @@ import Square from '$icons/square';
 import Target from '$icons/target';
 import Trash from '$icons/trash-2';
 import TriangleAlert from '$icons/triangle-alert';
-import { computed, css, effect, For, Index, MediaQuery, signal } from 'fw';
+import { computed, css, effect, For, Index, signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { BenchEntry, BenchLoop } from '$lib/api/types';
 import { isEntryActive } from '$lib/bench/rules';
-import { media } from '$lib/design/tokens';
 import { ago, date, num, sentence, usd } from '$lib/format';
 import { AGENT_NAME } from '$lib/label';
 import { href, router } from '$lib/router';
@@ -43,7 +42,7 @@ import { axisWhyNot, costFacts, coverageFacts, entryStatus, hintText, scoreText,
 import { useScrollSpy } from './firstStep';
 import { modelLabel } from './label/words';
 import Callout from './run/Callout';
-import { tickingNow } from './routeUi';
+import { tickingNow, usePhone, useRouteParam } from './routeUi';
 
 const SECTIONS = [
   { id: 'score', label: 'Score' }, { id: 'accuracy', label: 'Accuracy' }, { id: 'robustness', label: 'Robustness' },
@@ -75,14 +74,10 @@ function JumpNav(props: { sections: { id: string; label: string }[]; label: stri
 }
 
 export default function BenchEntryPage() {
-  const clock = tickingNow(), phone = new MediaQuery(media.phone, false);
-  const id = computed(() => router.route.params.id ?? ''), entryId = computed(() => router.route.params.entryId ?? '');
-  const { live, entryLabel, isDuplicate, unsupported, whenBench } = useBenchLive(() => id.get());
-  const catalog = whenBench((s) => hub.api.benchCatalog(s));
-  const agents = whenBench((s) => hub.api.labelAgents(s), { labelOnly: true });
-  const models = whenBench((s) => hub.api.models(s));
-  const datasets = whenBench((s) => hub.api.datasets(s));
-  const jobs = whenBench((s) => hub.api.labelJobs(s), { labelOnly: true });
+  const clock = tickingNow(), phone = usePhone();
+  const id = useRouteParam(), entryId = computed(() => router.route.params.entryId ?? '');
+  const { live, entryLabel, isDuplicate, unsupported, auxResources } = useBenchLive(() => id.get());
+  const { catalog, agents, models, datasets, jobs } = auxResources();
   const bench = computed(() => live.bench), entry = computed(() => live.entries.find((e) => e.id === entryId.get()));
   const done = computed(() => entry.get()?.status === 'done');
   const result = new Resource((s) => (done.get() ? hub.api.benchResult(id.get(), entryId.get(), s) : Promise.resolve(undefined)));
