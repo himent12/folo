@@ -1,12 +1,15 @@
 //! Centralized inference presets (`fast`, `balanced`, `accurate`), checkpoint capability analysis,
 //! and automatic device/model latency-budget profiling.
 //!
+//! - `bindings`: strict detector options shared by the native and browser bindings.
 //! - [`coco`]: canonical 80-class MS COCO label table and [`is_coco_classes`] check.
 //! - [`resolve`]: [`CheckpointProfile`], [`CheckpointTier`], [`PresetOverrides`], [`ResolvedInference`],
 //!   and [`resolve_inference`].
 //! - [`profile`]: [`ProfileConfig`], [`profile_predictor`], [`profile_detector`], [`recommend_profile`],
 //!   and [`synthetic_probe_image`].
 
+#[doc(hidden)]
+pub mod bindings;
 pub mod coco;
 pub mod profile;
 pub mod resolve;
