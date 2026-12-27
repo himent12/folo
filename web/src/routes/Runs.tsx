@@ -239,16 +239,20 @@ export default function Runs() {
         title="Runs"
         sub={facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
         subPhone={facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
-        actions={() => runs.data?.length === 0 ? null : (
+        actions={() => (
           <>
-            <span class="compare">
-              {runs.data && !offline.get() ? <span class="cmp-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</span> : null}
-              {selected.get().length > 0 ? <Button variant="ghost" size="sm" onclick={clearSelection} aria-label="Clear selection">Clear</Button> : null}
-              {compareGate()}
-            </span>
-            <Gate reason={offline.get() ? OFFLINE_REASON : null}>
-              {(why) => <Button variant={comparing.get() ? 'secondary' : 'primary'} icon={Plus} disabled={!!why()} aria-describedby={why()} href={firstStepHref(noDatasets.get())}>{firstStepLabel(noDatasets.get())}</Button>}
-            </Gate>
+            {runs.data?.length !== 0 ? (
+              <>
+                <span class="compare">
+                  {runs.data && !offline.get() ? <span class="cmp-hint" role="status" data-gate-why>{compareHint(selected.get().length)}</span> : null}
+                  {selected.get().length > 0 ? <Button variant="ghost" size="sm" onclick={clearSelection} aria-label="Clear selection">Clear</Button> : null}
+                  {compareGate()}
+                </span>
+                <Gate reason={offline.get() ? OFFLINE_REASON : null}>
+                  {(why) => <Button variant={comparing.get() ? 'secondary' : 'primary'} icon={Plus} disabled={!!why()} aria-describedby={why()} href={firstStepHref(noDatasets.get())}>{firstStepLabel(noDatasets.get())}</Button>}
+                </Gate>
+              </>
+            ) : null}
           </>
         )}
       >

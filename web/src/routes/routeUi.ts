@@ -18,7 +18,7 @@ export const useRouteParam = (key = 'id') => computed(() => router.route.params[
 /** Shallow equality check for flat records (e.g. filter count maps). */
 export function shallowEqual<T extends Record<string, unknown>>(a: T, b: T): boolean {
   const ka = Object.keys(a), kb = Object.keys(b);
-  return ka.length === kb.length && ka.every((k) => Object.is(a[k], b[k]));
+  return ka.length === kb.length && ka.every((k) => Object.hasOwn(b, k) && Object.is(a[k], b[k]));
 }
 
 /** Standard Export CSV / Export JSON menu item pair. */

@@ -132,7 +132,7 @@ describe('FOLO Studio RL (#/rl)', () => {
   });
 
   it('generates tailored RL environments, previews/re-seeds them, launches multi-env RL, and creates a reusable policy', async () => {
-    const api = new MockApi('normal', 0), genSpy = vi.spyOn(api, 'generateRlEnvs'), createRunSpy = vi.spyOn(api, 'createRlRun');
+    const api = new MockApi('normal', 0), genSpy = vi.spyOn(api, 'generateRlEnvs');
     const target = await openRl(api, 'base models loaded');
     await until(() => qa<HTMLButtonElement>('[aria-label="Agent CLI"] [role="radio"]', target).length === 3, 'all 3 agents loaded');
     const agentRadios = qa<HTMLButtonElement>('[aria-label="Agent CLI"] [role="radio"]', target);
@@ -152,8 +152,8 @@ describe('FOLO Studio RL (#/rl)', () => {
     click(btn(firstCard, 'Re-seed')); await until(() => q<HTMLImageElement>('img', firstCard)!.src !== src0, 'preview re-seeded');
     teardownRoute();
 
-    const target2 = await openRl(api, 'base models ready');
-    const createRunSpy2 = vi.spyOn(api, 'createRlRun');
+    const api2 = new MockApi('normal', 0), target2 = await openRl(api2, 'base models ready');
+    const createRunSpy2 = vi.spyOn(api2, 'createRlRun');
     await until(() => qa('[data-rl-env-id]', target2).length >= 3, 'envs ready');
     click(q<HTMLButtonElement>('[data-base-model^="detect:"]', target2)!);
     await until(() => q('#rl-adapt', target2) !== null, 'adapt epochs input visible for detect base');
@@ -169,7 +169,7 @@ describe('FOLO Studio RL (#/rl)', () => {
     await until(() => mon() && textOf(mon()).includes('Transferred') && textOf(mon()).includes('Continue RL'), 'transfer badge and finished policy');
     expect(textOf(mon())).toContain('Per-environment evaluation return');
     click(btn(target2, /^Policies/)); await until(() => q('[data-rl-tab="policies"]', target2) !== null, 'policies tab shown');
-    const policies = await api.rlPolicies();
+    const policies = await api2.rlPolicies();
     expect([policies.length >= 2, textOf(target2).includes(policies[0]!.name)]).toEqual([true, true]);
   });
 

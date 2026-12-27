@@ -99,12 +99,12 @@ export default function LabelJobs() {
         title="Labeling"
         sub={() => <span>Review boxes drawn by Claude Code, Codex or Antigravity and turn your images into a dataset.</span>}
         subPhone={() => <span>Review agent labels</span>}
-        actions={() => !unsupported.get() ? (
+        actions={() => <>{!unsupported.get() ? (
           <>
             <Gate reason={gateReason()}>{(why) => <Button variant="secondary" icon={Film} href={why() ? undefined : href('/datasets/label/video')} disabled={!!why()} aria-describedby={why()}>From video</Button>}</Gate>
             <Gate reason={gateReason()}>{(why) => <Button variant="primary" icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={() => creating.set(true)}>{phone.current ? 'New job' : 'New labeling job'}</Button>}</Gate>
           </>
-        ) : null}
+        ) : null}</>}
       >
         <PhoneSections label="Datasets and labeling" items={[{ label: 'Datasets', path: '/datasets', current: false }, { label: 'Labeling', path: '/datasets/label', current: true }]} />
         {unsupported.get() ? <Unsupported /> : (

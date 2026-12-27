@@ -79,12 +79,12 @@ export default function FineTunePanel(props: { s: VideoWorkflowState }) {
 
   return (
     <div class="ft-wrap" data-step-panel="finetune">
-      <Panel title="1. Labeling review gate & split preview" actions={() => s.activeJobId.get() ? (
+      <Panel title="1. Labeling review gate & split preview" actions={() => <>{s.activeJobId.get() ? (
         <>
           <Button size="sm" variant="ghost" icon={RefreshCw} loading={s.jobLoading.get() || s.previewLoading.get()} onclick={() => s.refreshJobPreview()}>Refresh</Button>
           <Button size="sm" variant="secondary" iconRight={ExternalLink} href={href(`/datasets/label/${s.activeJobId.get()}?from=video`)}>Open in Labeling</Button>
         </>
-      ) : null}>
+      ) : null}</>}>
         <div class="stack">
           <Field label="Labeling job" for={`${uid}-job`} hint="Attach the job uploaded in Step 2 or return from Labeling with ?job=<id>.">
             <Select id={`${uid}-job`} value={s.activeJobId.get() || NONE_OPTION} onchange={(v) => s.activeJobId.set(v === NONE_OPTION ? '' : v)} options={jobOptions.get()} />
