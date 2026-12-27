@@ -1,13 +1,12 @@
 //! Configuration, defaults, and validation for the 6-axis unified Vision-World benchmark suite.
 
 use folo_data::world::{ALL_ENV_NAMES, EnvConfig, PolicyKind, create_env};
-use serde::{Deserialize, Serialize};
 
 use super::stress::validate_stress_condition;
 use super::{OmniBenchError, Result};
 use crate::world::MIN_WORLD_RESOLUTION;
 use crate::world::config::{
-    check_context_horizon_u32, is_false, validate_env_in, validate_frame_budget_counts, validate_policy,
+    check_context_horizon_u32, validate_env_in, validate_frame_budget_counts, validate_policy,
     validate_resolution,
 };
 
@@ -17,45 +16,25 @@ use crate::world::config::{
 /// Bump whenever episode generation, stress corruptions, or metric definitions change intentionally.
 pub const OMNI_BENCH_ENGINE_VERSION: u32 = 1;
 
-/// Configuration for running [`crate::omni::evaluate_omni_entry`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniBenchConfig {
-    /// Target environment name (any entry in [`folo_data::world::ALL_ENV_NAMES`]).
-    pub env_name: String,
-    /// Frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).
-    pub resolution: [u32; 2],
-    /// Number of ground-truth evaluation episodes (`>= 1`; default `4`).
-    pub episodes: usize,
-    /// Number of clean warm-up context frames before rollout / live stress begins (`>= 1`; default `4`).
-    pub context_len: usize,
-    /// Autoregressive rollout and live stress horizon in steps (`>= 1`; default `8`).
-    pub horizon: usize,
-    /// 1-based future horizons scored on Axis 3 (filtered to `<= horizon`; default `[1, 2, 4, 8]`).
-    pub forecast_horizons: Vec<u32>,
-    /// `(condition_name, severity)` pairs evaluated on Axis 2 (default occlusion/noise/low_light at severity 3).
-    pub stress_conditions: Vec<(String, u8)>,
-    /// Number of counterfactual action-sensitivity branch pairs (`0` skips ACS; default `4`).
-    pub counterfactual_pairs: usize,
-    /// Deterministic scripted policy driving ground-truth trajectories (default [`PolicyKind::Mixed`]).
-    pub policy: PolicyKind,
-    /// Master deterministic RNG seed (default `0`).
-    pub seed: u64,
-    /// Optional closed-loop MPC evaluation episode count (`0` skips Axis 6; default `0`).
-    pub eval_mpc_episodes: usize,
-    /// Force continuous action space for environments that support continuous controls (default
-    /// `false`, preserving each environment's default action space).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub continuous: bool,
-    /// Evaluate unprivileged action-free autonomous rollouts (`Axis 3b`) using
-    /// [`crate::omni::OmniEntry::reset_passive`] and [`crate::omni::OmniEntry::step_rollout_autonomous`]
-    /// (default `false`).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub eval_autonomous_forecast: bool,
-    /// Evaluate passive (action-free) stress detection (`Axis 2b`), passing `prev_action = None`
-    /// into [`crate::omni::OmniEntry::step_observe`] (default `false`).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub eval_passive_stress: bool,
+crate::bench_structs! {
+    /// Configuration for running [`crate::omni::evaluate_omni_entry`].
+    #[serde(default)]
+    OmniBenchConfig {
+        pub env_name: String => "Target environment name (any entry in [`folo_data::world::ALL_ENV_NAMES`]).",
+        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).",
+        pub episodes: usize => "Number of ground-truth evaluation episodes (`>= 1`; default `4`).",
+        pub context_len: usize => "Number of clean warm-up context frames before rollout / live stress begins (`>= 1`; default `4`).",
+        pub horizon: usize => "Autoregressive rollout and live stress horizon in steps (`>= 1`; default `8`).",
+        pub forecast_horizons: Vec<u32> => "1-based future horizons scored on Axis 3 (filtered to `<= horizon`; default `[1, 2, 4, 8]`).",
+        pub stress_conditions: Vec<(String, u8)> => "`(condition_name, severity)` pairs evaluated on Axis 2 (default occlusion/noise/low_light at severity 3).",
+        pub counterfactual_pairs: usize => "Number of counterfactual action-sensitivity branch pairs (`0` skips ACS; default `4`).",
+        pub policy: PolicyKind => "Deterministic scripted policy driving ground-truth trajectories (default [`PolicyKind::Mixed`]).",
+        pub seed: u64 => "Master deterministic RNG seed (default `0`).",
+        pub eval_mpc_episodes: usize => "Optional closed-loop MPC evaluation episode count (`0` skips Axis 6; default `0`).",
+        @flag pub continuous: bool => "Force continuous action space for environments that support continuous controls (default `false`, preserving each environment's default action space).",
+        @flag pub eval_autonomous_forecast: bool => "Evaluate unprivileged action-free autonomous rollouts (`Axis 3b`) using [`crate::omni::OmniEntry::reset_passive`] and [`crate::omni::OmniEntry::step_rollout_autonomous`] (default `false`).",
+        @flag pub eval_passive_stress: bool => "Evaluate passive (action-free) stress detection (`Axis 2b`), passing `prev_action = None` into [`crate::omni::OmniEntry::step_observe`] (default `false`).",
+    }
 }
 
 impl Default for OmniBenchConfig {

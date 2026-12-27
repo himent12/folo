@@ -122,10 +122,8 @@ struct KalmanTrack {
     class: u32,
     score: f32,
     time_since_update: u32,
-    cx: KalmanAxis,
-    cy: KalmanAxis,
-    w: KalmanAxis,
-    h: KalmanAxis,
+    /// `[cx, cy, w, h]` decoupled constant-velocity Kalman axes.
+    axes: [KalmanAxis; 4],
 }
 
 impl KalmanTrack {
@@ -136,27 +134,28 @@ impl KalmanTrack {
             class: det.class,
             score: det.score.clamp(0.0, 1.0),
             time_since_update: 0,
-            cx: KalmanAxis::new(c.cx as f64),
-            cy: KalmanAxis::new(c.cy as f64),
-            w: KalmanAxis::new((c.w as f64).max(1.0)),
-            h: KalmanAxis::new((c.h as f64).max(1.0)),
+            axes: [c.cx as f64, c.cy as f64, (c.w as f64).max(1.0), (c.h as f64).max(1.0)]
+                .map(KalmanAxis::new),
         }
     }
 
     fn predict(&mut self, cfg: &KalmanTrackerConfig, frame_size: [u32; 2]) {
-        self.cx.predict(1.0, cfg.pos_q, cfg.vel_q);
-        self.cy.predict(1.0, cfg.pos_q, cfg.vel_q);
-        self.w.predict(cfg.size_vel_damping, cfg.pos_q * 0.25, cfg.vel_q * 0.25);
-        self.h.predict(cfg.size_vel_damping, cfg.pos_q * 0.25, cfg.vel_q * 0.25);
-        let [wf, hf] = frame_size.map(f64::from);
-        for (ax, bound) in [(&mut self.w, wf), (&mut self.h, hf)] {
-            ax.x = if ax.x.is_finite() { ax.x.clamp(1.0, bound.max(1.0)) } else { 1.0 };
+        for (i, ax) in self.axes.iter_mut().enumerate() {
+            if i < 2 {
+                ax.predict(1.0, cfg.pos_q, cfg.vel_q);
+            } else {
+                ax.predict(cfg.size_vel_damping, cfg.pos_q * 0.25, cfg.vel_q * 0.25);
+            }
         }
-        for (pos, half, bound) in [(&mut self.cx.x, self.w.x * 0.5, wf), (&mut self.cy.x, self.h.x * 0.5, hf)]
-        {
-            if bound > 0.0 && pos.is_finite() {
-                let (lo, hi) = (half.min(bound), (bound - half).max(0.0));
-                *pos = if lo <= hi { pos.clamp(lo, hi) } else { bound * 0.5 };
+        let bounds = frame_size.map(f64::from);
+        for d in 0..2 {
+            let b = bounds[d];
+            let sz = &mut self.axes[2 + d].x;
+            *sz = if sz.is_finite() { sz.clamp(1.0, b.max(1.0)) } else { 1.0 };
+            let (half, pos) = (*sz * 0.5, &mut self.axes[d].x);
+            if b > 0.0 && pos.is_finite() {
+                let (lo, hi) = (half.min(b), (b - half).max(0.0));
+                *pos = if lo <= hi { pos.clamp(lo, hi) } else { b * 0.5 };
             }
         }
         self.time_since_update = self.time_since_update.saturating_add(1);
@@ -164,32 +163,28 @@ impl KalmanTrack {
 
     fn update(&mut self, det: &Detection, cfg: &KalmanTrackerConfig) {
         let c = det.bbox.to_cxcywh();
-        self.cx.update(c.cx as f64, cfg.meas_r);
-        self.cy.update(c.cy as f64, cfg.meas_r);
-        self.w.update((c.w as f64).max(1.0), cfg.meas_r);
-        self.h.update((c.h as f64).max(1.0), cfg.meas_r);
+        for (ax, meas) in
+            self.axes.iter_mut().zip([c.cx as f64, c.cy as f64, (c.w as f64).max(1.0), (c.h as f64).max(1.0)])
+        {
+            ax.update(meas, cfg.meas_r);
+        }
         self.score = det.score.clamp(0.0, 1.0);
         self.time_since_update = 0;
     }
 
     fn to_detection(&self, frame_size: [u32; 2], score_decay: f32) -> Option<Detection> {
         let (wf, hf) = (frame_size[0] as f32, frame_size[1] as f32);
-        let (cx, cy, w, h) = (self.cx.x as f32, self.cy.x as f32, self.w.x as f32, self.h.x as f32);
-        if !(cx.is_finite() && cy.is_finite() && w.is_finite() && h.is_finite() && self.score.is_finite()) {
+        let [cx, cy, w, h] = self.axes.map(|a| a.x as f32);
+        if ![cx, cy, w, h, self.score].into_iter().all(f32::is_finite) {
             return None;
         }
-        let x1 = (cx - w * 0.5).clamp(0.0, wf);
-        let y1 = (cy - h * 0.5).clamp(0.0, hf);
-        let x2 = (cx + w * 0.5).clamp(0.0, wf);
-        let y2 = (cy + h * 0.5).clamp(0.0, hf);
+        let (x1, y1) = ((cx - w * 0.5).clamp(0.0, wf), (cy - h * 0.5).clamp(0.0, hf));
+        let (x2, y2) = ((cx + w * 0.5).clamp(0.0, wf), (cy + h * 0.5).clamp(0.0, hf));
         if !(x2 > x1 && y2 > y1) {
             return None;
         }
-        let mut score = self.score;
-        for _ in 0..self.time_since_update {
-            score *= score_decay;
-        }
-        Some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), score: score.clamp(0.0, 1.0), class: self.class })
+        let score = (0..self.time_since_update).fold(self.score, |s, _| s * score_decay).clamp(0.0, 1.0);
+        Some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class: self.class })
     }
 }
 

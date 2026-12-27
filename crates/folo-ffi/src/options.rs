@@ -26,68 +26,109 @@ fn parse_options<'a, T: Deserialize<'a> + Default>(raw: Option<&'a str>, kind: &
 }
 
 /// Deserialize a boolean flag accepting JSON `null` as `false` (consistent with all optional fields).
-fn deserialize_bool_or_null<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+fn bool_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
 }
 
-fn deserialize_opt_fusion<'de, D>(deserializer: D) -> Result<Option<BoxFusion>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(s) = Option::<String>::deserialize(deserializer)? else { return Ok(None) };
-    let norm = s.trim().to_ascii_lowercase();
-    let parsed = match norm.as_str() {
-        "none" => BoxFusion::None,
-        "vote" => BoxFusion::Vote,
-        "dfl" => BoxFusion::Dfl,
-        "sebf" => BoxFusion::Sebf,
-        "w2" => BoxFusion::W2,
-        other => {
-            return Err(de::Error::custom(format!(
-                "unknown fusion `{other}` (expected none, vote, dfl, sebf, or w2)"
-            )));
-        }
+fn opt_str_enum<'de, D: Deserializer<'de>, T: Copy>(
+    d: D,
+    label: &str,
+    replace_underscore: bool,
+    table: &[(&str, T)],
+    expected: &str,
+) -> Result<Option<T>, D::Error> {
+    let Some(s) = Option::<String>::deserialize(d)? else { return Ok(None) };
+    let mut norm = s.trim().to_ascii_lowercase();
+    if replace_underscore {
+        norm = norm.replace('_', "-");
+    }
+    table
+        .iter()
+        .find(|&&(k, _)| k == norm)
+        .map(|&(_, v)| Some(v))
+        .ok_or_else(|| de::Error::custom(format!("unknown {label} `{norm}` (expected {expected})")))
+}
+
+fn opt_fusion<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BoxFusion>, D::Error> {
+    use BoxFusion as F;
+    opt_str_enum(
+        d,
+        "fusion",
+        false,
+        &[("none", F::None), ("vote", F::Vote), ("dfl", F::Dfl), ("sebf", F::Sebf), ("w2", F::W2)],
+        "none, vote, dfl, sebf, or w2",
+    )
+}
+
+fn opt_score<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ScoreRule>, D::Error> {
+    use ScoreRule as S;
+    opt_str_enum(
+        d,
+        "score",
+        true,
+        &[
+            ("none", S::None),
+            ("consensus", S::Consensus),
+            ("elc", S::Elc),
+            ("dfl-consensus", S::DflConsensus),
+            ("dfl-repulse", S::DflRepulse),
+            ("dfl-cgr", S::DflCgr),
+            ("dfl-cgr-diou", S::DflCgrDiou),
+            ("dfl-loop", S::DflLoop),
+            ("dfl-rank", S::DflRank),
+        ],
+        "none, consensus, elc, dfl-consensus, dfl-repulse, dfl-cgr, dfl-cgr-diou, dfl-loop, or dfl-rank",
+    )
+}
+
+macro_rules! opt_structs {
+    ($($(#[$m:meta])* $name:ident { $($body:tt)* })*) => {$( opt_structs!(@s [$(#[$m])*] $name [] $($body)*); )*};
+    (@s [$($m:tt)*] $name:ident [$($out:tt)*]) => {
+        $($m)* #[derive(Clone, Debug, Default, Deserialize)] #[serde(default, deny_unknown_fields)]
+        pub(crate) struct $name { $($out)* }
     };
-    Ok(Some(parsed))
-}
-
-fn deserialize_opt_score<'de, D>(deserializer: D) -> Result<Option<ScoreRule>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(s) = Option::<String>::deserialize(deserializer)? else { return Ok(None) };
-    let norm = s.trim().to_ascii_lowercase().replace('_', "-");
-    let parsed = match norm.as_str() {
-        "none" => ScoreRule::None,
-        "consensus" => ScoreRule::Consensus,
-        "elc" => ScoreRule::Elc,
-        "dfl-consensus" => ScoreRule::DflConsensus,
-        "dfl-repulse" => ScoreRule::DflRepulse,
-        "dfl-cgr" => ScoreRule::DflCgr,
-        "dfl-cgr-diou" => ScoreRule::DflCgrDiou,
-        "dfl-loop" => ScoreRule::DflLoop,
-        "dfl-rank" => ScoreRule::DflRank,
-        other => {
-            return Err(de::Error::custom(format!(
-                "unknown score `{other}` (expected none, consensus, elc, dfl-consensus, dfl-repulse, dfl-cgr, dfl-cgr-diou, dfl-loop, or dfl-rank)"
-            )));
-        }
+    (@s $m:tt $n:ident [$($o:tt)*] @bool $f:ident $(, $($r:tt)*)?) => {
+        opt_structs!(@s $m $n [$($o)* #[serde(default, deserialize_with = "bool_or_null")] pub(crate) $f: bool,] $($($r)*)?);
     };
-    Ok(Some(parsed))
+    (@s $m:tt $n:ident [$($o:tt)*] @de($de:literal) $f:ident: $t:ty $(, $($r:tt)*)?) => {
+        opt_structs!(@s $m $n [$($o)* #[serde(default, deserialize_with = $de)] pub(crate) $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $n:ident [$($o:tt)*] $f:ident: $t:ty $(, $($r:tt)*)?) => {
+        opt_structs!(@s $m $n [$($o)* pub(crate) $f: $t,] $($($r)*)?);
+    };
 }
 
-/// Options accepted by `folo_detector_load`.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct LoadOptions {
-    pub(crate) device: Option<String>,
-    pub(crate) precision: Option<String>,
-    pub(crate) imgsz: Option<u32>,
-    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
-    pub(crate) tensor_cores: bool,
+opt_structs! {
+    /// Options accepted by `folo_detector_load`.
+    LoadOptions { device: Option<String>, precision: Option<String>, imgsz: Option<u32>, @bool tensor_cores }
+    /// Per-call prediction options accepted by `folo_detector_predict_*`.
+    PredictOptions {
+        @de("deserialize_name") preset: Option<InferencePreset>, conf: Option<f32>, iou: Option<f32>,
+        imgsz: Option<u32>, max_det: Option<usize>, rect: Option<bool>, @de("deserialize_name") head: Option<HeadMode>,
+        @de("opt_fusion") fusion: Option<BoxFusion>, fusion_iou: Option<f32>, @de("opt_score") score: Option<ScoreRule>,
+        @de("SnakeCase::nms_kind") nms_kind: Option<NmsKind>, nms_sigma: Option<f32>,
+        iou_alpha: Option<f32>, iou_rank_blend: Option<f32>, refine_edges: Option<bool>, multi_label: Option<bool>,
+        @de("SnakeCase::per_class_conf") per_class_conf: Option<BTreeMap<u32, f32>>,
+        @bool conf_inclusive, @bool detailed_timing,
+    }
+    /// Options accepted by `folo_detector_profile_file` and `folo_detector_profile_rgb`.
+    ProfileOptions {
+        budget_ms: Option<f64>, @de("deserialize_name") override_preset: Option<InferencePreset>,
+        @de("deserialize_name") task: Option<InferenceTask>, imgsz: Option<u32>, rect: Option<bool>,
+        conf: Option<f32>, max_det: Option<usize>, @de("deserialize_name") head: Option<HeadMode>,
+        warmup: Option<usize>, repeats: Option<usize>,
+    }
+    /// Options accepted by `folo_tracker_new`.
+    TrackerOptions {
+        high_thresh: Option<f32>, low_thresh: Option<f32>, new_track_thresh: Option<f32>,
+        match_iou: Option<f32>, second_match_iou: Option<f32>, tentative_match_iou: Option<f32>,
+        track_buffer: Option<u32>, min_hits: Option<u32>, class_aware: Option<bool>,
+    }
+    /// Options accepted by `folo_export`.
+    ExportOptions {
+        imgsz: Option<u32>, batch: Option<usize>, @bool dynamic, @bool dynamic_batch, @bool dynamic_hw,
+        @bool half, @bool project_neck, @bool decode, max_det: Option<usize>, @de("deserialize_name") head: Option<HeadMode>,
+    }
 }
 
 impl LoadOptions {
@@ -100,48 +141,12 @@ impl LoadOptions {
     }
 
     pub(crate) fn requested_precision(&self) -> FfiResult<RequestedPrecision> {
-        match self.precision.as_deref() {
-            Some(s) => RequestedPrecision::parse(s),
-            None => Ok(RequestedPrecision::F32),
-        }
+        self.precision.as_deref().map_or(Ok(RequestedPrecision::F32), RequestedPrecision::parse)
     }
 
     pub(crate) fn device_spec(&self) -> &str {
         self.device.as_deref().unwrap_or("auto")
     }
-}
-
-/// Per-call prediction options accepted by `folo_detector_predict_*`.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct PredictOptions {
-    #[serde(default, deserialize_with = "deserialize_name")]
-    pub(crate) preset: Option<InferencePreset>,
-    pub(crate) conf: Option<f32>,
-    pub(crate) iou: Option<f32>,
-    pub(crate) imgsz: Option<u32>,
-    pub(crate) max_det: Option<usize>,
-    pub(crate) rect: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    pub(crate) head: Option<HeadMode>,
-    #[serde(default, deserialize_with = "deserialize_opt_fusion")]
-    pub(crate) fusion: Option<BoxFusion>,
-    pub(crate) fusion_iou: Option<f32>,
-    #[serde(default, deserialize_with = "deserialize_opt_score")]
-    pub(crate) score: Option<ScoreRule>,
-    #[serde(default, deserialize_with = "SnakeCase::nms_kind")]
-    pub(crate) nms_kind: Option<NmsKind>,
-    pub(crate) nms_sigma: Option<f32>,
-    pub(crate) iou_alpha: Option<f32>,
-    pub(crate) iou_rank_blend: Option<f32>,
-    pub(crate) refine_edges: Option<bool>,
-    pub(crate) multi_label: Option<bool>,
-    #[serde(default, deserialize_with = "SnakeCase::per_class_conf")]
-    pub(crate) per_class_conf: Option<BTreeMap<u32, f32>>,
-    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
-    pub(crate) conf_inclusive: bool,
-    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
-    pub(crate) detailed_timing: bool,
 }
 
 impl PredictOptions {
@@ -170,7 +175,6 @@ impl PredictOptions {
             }
             *current = sigma;
         }
-
         let per_class_conf = match &self.per_class_conf {
             Some(map) => {
                 validate_per_class_conf(map).map_err(FfiError::from_vision)?;
@@ -178,10 +182,8 @@ impl PredictOptions {
             }
             None => None,
         };
-
-        let imgsz_ov = self.imgsz.or_else(|| (default_imgsz != profile.imgsz).then_some(default_imgsz));
         let ov = PresetOverrides {
-            imgsz: imgsz_ov,
+            imgsz: self.imgsz.or_else(|| (default_imgsz != profile.imgsz).then_some(default_imgsz)),
             rect: self.rect,
             conf: self.conf,
             iou: self.iou,
@@ -205,38 +207,18 @@ impl PredictOptions {
     }
 }
 
-/// Options accepted by `folo_detector_profile_file` and `folo_detector_profile_rgb`.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct ProfileOptions {
-    pub(crate) budget_ms: Option<f64>,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    pub(crate) override_preset: Option<InferencePreset>,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    pub(crate) task: Option<InferenceTask>,
-    pub(crate) imgsz: Option<u32>,
-    pub(crate) rect: Option<bool>,
-    pub(crate) conf: Option<f32>,
-    pub(crate) max_det: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    pub(crate) head: Option<HeadMode>,
-    pub(crate) warmup: Option<usize>,
-    pub(crate) repeats: Option<usize>,
-}
-
 impl ProfileOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
         parse_options(raw, "profile")
     }
 
     pub(crate) fn to_profile_config(&self, default_imgsz: u32, model_imgsz: u32) -> FfiResult<ProfileConfig> {
-        let imgsz = self.imgsz.or_else(|| (default_imgsz != model_imgsz).then_some(default_imgsz));
         let cfg = ProfileConfig {
             budget_ms: self.budget_ms,
             override_preset: self.override_preset,
             task: self.task.unwrap_or(InferenceTask::Predict),
             overrides: PresetOverrides {
-                imgsz,
+                imgsz: self.imgsz.or_else(|| (default_imgsz != model_imgsz).then_some(default_imgsz)),
                 rect: self.rect,
                 conf: self.conf,
                 max_det: self.max_det,
@@ -253,65 +235,25 @@ impl ProfileOptions {
     }
 }
 
-/// Options accepted by `folo_tracker_new`.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct TrackerOptions {
-    pub(crate) high_thresh: Option<f32>,
-    pub(crate) low_thresh: Option<f32>,
-    pub(crate) new_track_thresh: Option<f32>,
-    pub(crate) match_iou: Option<f32>,
-    pub(crate) second_match_iou: Option<f32>,
-    pub(crate) tentative_match_iou: Option<f32>,
-    pub(crate) track_buffer: Option<u32>,
-    pub(crate) min_hits: Option<u32>,
-    pub(crate) class_aware: Option<bool>,
-}
-
 impl TrackerOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<TrackConfig> {
-        let opts: Self = parse_options(raw, "tracker")?;
+        let o: Self = parse_options(raw, "tracker")?;
         let d = TrackConfig::default();
-        let high_thresh = opts.high_thresh.unwrap_or(d.high_thresh);
-        let low_thresh = opts.low_thresh.unwrap_or_else(|| d.low_thresh.min(high_thresh));
-        let new_track_thresh = opts.new_track_thresh.unwrap_or_else(|| d.new_track_thresh.max(high_thresh));
+        let high_thresh = o.high_thresh.unwrap_or(d.high_thresh);
         let cfg = TrackConfig {
             high_thresh,
-            low_thresh,
-            new_track_thresh,
-            match_iou: opts.match_iou.unwrap_or(d.match_iou),
-            second_match_iou: opts.second_match_iou.unwrap_or(d.second_match_iou),
-            tentative_match_iou: opts.tentative_match_iou.unwrap_or(d.tentative_match_iou),
-            track_buffer: opts.track_buffer.unwrap_or(d.track_buffer),
-            min_hits: opts.min_hits.unwrap_or(d.min_hits),
-            class_aware: opts.class_aware.unwrap_or(d.class_aware),
+            low_thresh: o.low_thresh.unwrap_or_else(|| d.low_thresh.min(high_thresh)),
+            new_track_thresh: o.new_track_thresh.unwrap_or_else(|| d.new_track_thresh.max(high_thresh)),
+            match_iou: o.match_iou.unwrap_or(d.match_iou),
+            second_match_iou: o.second_match_iou.unwrap_or(d.second_match_iou),
+            tentative_match_iou: o.tentative_match_iou.unwrap_or(d.tentative_match_iou),
+            track_buffer: o.track_buffer.unwrap_or(d.track_buffer),
+            min_hits: o.min_hits.unwrap_or(d.min_hits),
+            class_aware: o.class_aware.unwrap_or(d.class_aware),
         };
         cfg.validate().map_err(FfiError::from_vision)?;
         Ok(cfg)
     }
-}
-
-/// Options accepted by `folo_export`.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct ExportOptions {
-    pub(crate) imgsz: Option<u32>,
-    pub(crate) batch: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
-    pub(crate) dynamic: bool,
-    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
-    pub(crate) dynamic_batch: bool,
-    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
-    pub(crate) dynamic_hw: bool,
-    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
-    pub(crate) half: bool,
-    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
-    pub(crate) project_neck: bool,
-    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
-    pub(crate) decode: bool,
-    pub(crate) max_det: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    pub(crate) head: Option<HeadMode>,
 }
 
 impl ExportOptions {

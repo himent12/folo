@@ -198,19 +198,23 @@ pub(super) fn transform_venue_observation(
     apply_camera_shift(&lit, boxes, camera)
 }
 
-/// Complete specification of one procedural venue (in-domain room or strictly unseen test room).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OmniVenueSpec {
-    /// Human-readable venue identifier (unique within an [`OmniGeneralizationConfig`]).
-    pub venue_name: String,
-    /// Underlying deterministic procedural room specification.
-    pub env_spec: ProceduralEnvSpec,
-    /// Photometric exposure & colour-temperature shift applied to rendered frames.
-    #[serde(default)]
-    pub lighting: LightingShift,
-    /// Camera framing / aspect shift applied consistently to frames and ground-truth boxes.
-    #[serde(default)]
-    pub camera: CameraShift,
+crate::bench_structs! {
+    /// Complete specification of one procedural venue (in-domain room or strictly unseen test room).
+    OmniVenueSpec {
+        pub venue_name: String => "Human-readable venue identifier (unique within an [`OmniGeneralizationConfig`]).",
+        pub env_spec: ProceduralEnvSpec => "Underlying deterministic procedural room specification.",
+        @def pub lighting: LightingShift => "Photometric exposure & colour-temperature shift applied to rendered frames.",
+        @def pub camera: CameraShift => "Camera framing / aspect shift applied consistently to frames and ground-truth boxes.",
+    }
+    /// Configuration for [`super::evaluate_omni_generalization`].
+    OmniGeneralizationConfig {
+        pub in_domain: OmniVenueSpec => "Base in-domain training room used as the reference anchor for generalization gaps.",
+        pub unseen_venues: Vec<OmniVenueSpec> => "One or more strictly unseen zero-shot test rooms (novel backdrop, walls, palette, lighting/camera).",
+        pub episodes_per_venue: usize => "Number of ground-truth episodes evaluated per venue (`>= 1`; default `2`).",
+        pub context_len: usize => "Number of clean warm-up context frames before rollout begins (`>= 1`; default `4`).",
+        pub horizon: usize => "Autoregressive rollout horizon in steps (`>= 1`; default `4`).",
+        pub seed: u64 => "Master deterministic RNG seed (default `0`).",
+    }
 }
 
 impl OmniVenueSpec {
@@ -225,23 +229,6 @@ impl OmniVenueSpec {
         self.camera.validate()?;
         Ok(())
     }
-}
-
-/// Configuration for [`super::evaluate_omni_generalization`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OmniGeneralizationConfig {
-    /// Base in-domain training room used as the reference anchor for generalization gaps.
-    pub in_domain: OmniVenueSpec,
-    /// One or more strictly unseen zero-shot test rooms (novel backdrop, walls, palette, lighting/camera).
-    pub unseen_venues: Vec<OmniVenueSpec>,
-    /// Number of ground-truth episodes evaluated per venue (`>= 1`; default `2`).
-    pub episodes_per_venue: usize,
-    /// Number of clean warm-up context frames before rollout begins (`>= 1`; default `4`).
-    pub context_len: usize,
-    /// Autoregressive rollout horizon in steps (`>= 1`; default `4`).
-    pub horizon: usize,
-    /// Master deterministic RNG seed (default `0`).
-    pub seed: u64,
 }
 
 impl Default for OmniGeneralizationConfig {
@@ -365,90 +352,66 @@ impl OmniGeneralizationConfig {
     ///   and action space, varying backdrop style, wall topology, warm/cool RGB palette, lighting,
     ///   and camera framing (`unseen_warm_corridor`, `unseen_cool_arena_zoom`, `unseen_space_lab_16x9`).
     pub fn default_rooms() -> Self {
-        #[allow(clippy::too_many_arguments)]
-        let venue = |name: &str,
-                     desc: &str,
-                     style: ProceduralBackdrop,
-                     bg: [u8; 3],
-                     accent: [u8; 3],
-                     wall_color: [u8; 3],
-                     walls: Vec<ProceduralWall>,
-                     colors: [[u8; 3]; 3],
-                     spawn: ProceduralSpawnRegion,
-                     lighting: LightingShift,
-                     camera: CameraShift| OmniVenueSpec {
-            venue_name: name.into(),
-            env_spec: make_room_spec(
-                name,
-                desc,
-                ProceduralTheme { background: bg, accent, wall_color, style },
-                walls,
-                colors[0],
-                colors[1],
-                colors[2],
-                spawn,
-            ),
-            lighting,
-            camera,
-        };
+        macro_rules! room {
+            ($name:literal, $desc:literal, $style:ident, [$bg:expr, $ac:expr, $wc:expr], [$(($wx:expr,$wy:expr,$ww:expr,$wh:expr)),*], $colors:expr, $spawn:ident, $light:expr, $cam:expr) => {
+                OmniVenueSpec {
+                    venue_name: $name.into(),
+                    env_spec: make_room_spec($name, $desc, ProceduralTheme { background: $bg, accent: $ac, wall_color: $wc, style: ProceduralBackdrop::$style }, vec![$(solid_wall($wx, $wy, $ww, $wh)),*], $colors[0], $colors[1], $colors[2], ProceduralSpawnRegion::$spawn),
+                    lighting: $light,
+                    camera: $cam,
+                }
+            };
+        }
         Self {
-            in_domain: venue(
+            in_domain: room!(
                 "train_grid_room",
                 "Base training room with Cartesian grid and two horizontal dividers",
-                ProceduralBackdrop::Grid,
-                [20, 24, 34],
-                [54, 72, 102],
-                [90, 104, 126],
-                vec![solid_wall(0.14, 0.24, 0.28, 0.06), solid_wall(0.58, 0.70, 0.28, 0.06)],
+                Grid,
+                [[20, 24, 34], [54, 72, 102], [90, 104, 126]],
+                [(0.14, 0.24, 0.28, 0.06), (0.58, 0.70, 0.28, 0.06)],
                 [[35, 220, 245], [250, 210, 40], [235, 65, 85]],
-                ProceduralSpawnRegion::Anywhere,
+                Anywhere,
                 LightingShift::identity(),
-                CameraShift::None,
+                CameraShift::None
             ),
             unseen_venues: vec![
-                venue(
+                room!(
                     "unseen_warm_corridor",
                     "Unseen warm sandstone corridor with vertical baffle walls",
-                    ProceduralBackdrop::Corridor,
-                    [56, 36, 26],
-                    [124, 84, 58],
-                    [158, 114, 82],
-                    vec![solid_wall(0.28, 0.12, 0.06, 0.34), solid_wall(0.66, 0.54, 0.06, 0.34)],
+                    Corridor,
+                    [[56, 36, 26], [124, 84, 58], [158, 114, 82]],
+                    [(0.28, 0.12, 0.06, 0.34), (0.66, 0.54, 0.06, 0.34)],
                     [[65, 235, 195], [255, 185, 55], [225, 85, 55]],
-                    ProceduralSpawnRegion::Anywhere,
+                    Anywhere,
                     LightingShift::new(1.22, 0.55),
-                    CameraShift::None,
+                    CameraShift::None
                 ),
-                venue(
+                room!(
                     "unseen_cool_arena_zoom",
                     "Unseen nocturnal teal arena with four corner pillars and zoomed camera",
-                    ProceduralBackdrop::Arena,
-                    [12, 34, 42],
-                    [34, 96, 110],
-                    [68, 126, 138],
-                    vec![
-                        solid_wall(0.14, 0.14, 0.10, 0.10),
-                        solid_wall(0.76, 0.14, 0.10, 0.10),
-                        solid_wall(0.14, 0.76, 0.10, 0.10),
-                        solid_wall(0.76, 0.76, 0.10, 0.10),
+                    Arena,
+                    [[12, 34, 42], [34, 96, 110], [68, 126, 138]],
+                    [
+                        (0.14, 0.14, 0.10, 0.10),
+                        (0.76, 0.14, 0.10, 0.10),
+                        (0.14, 0.76, 0.10, 0.10),
+                        (0.76, 0.76, 0.10, 0.10)
                     ],
                     [[90, 215, 255], [215, 240, 85], [245, 75, 145]],
-                    ProceduralSpawnRegion::Center,
+                    Center,
                     LightingShift::new(0.74, -0.58),
-                    CameraShift::ZoomCrop { zoom: 1.18 },
+                    CameraShift::ZoomCrop { zoom: 1.18 }
                 ),
-                venue(
+                room!(
                     "unseen_space_lab_16x9",
                     "Unseen violet space lab with offset alcoves and 16:9 camera framing",
-                    ProceduralBackdrop::Space,
-                    [26, 18, 44],
-                    [88, 66, 138],
-                    [118, 96, 162],
-                    vec![solid_wall(0.20, 0.34, 0.08, 0.32), solid_wall(0.72, 0.34, 0.08, 0.32)],
+                    Space,
+                    [[26, 18, 44], [88, 66, 138], [118, 96, 162]],
+                    [(0.20, 0.34, 0.08, 0.32), (0.72, 0.34, 0.08, 0.32)],
                     [[75, 245, 220], [255, 225, 90], [245, 90, 110]],
-                    ProceduralSpawnRegion::Center,
+                    Center,
                     LightingShift::new(0.86, 0.35),
-                    CameraShift::Aspect16x9,
+                    CameraShift::Aspect16x9
                 ),
             ],
             episodes_per_venue: 2,

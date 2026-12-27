@@ -115,62 +115,26 @@ pub(crate) fn load_detector(path: &Path, opts: &LoadOptions) -> FfiResult<Detect
     })
 }
 
-#[derive(Serialize)]
-struct DetectorInfoJson {
-    arch: String,
-    family: String,
-    scale: String,
-    task: &'static str,
-    device: String,
-    adapter: Option<String>,
-    tensor_cores: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tensor_cores_status: Option<String>,
-    precision: String,
-    precision_fallback: Option<String>,
-    imgsz: u32,
-    model_imgsz: u32,
-    in_channels: usize,
-    num_classes: usize,
-    classes: Vec<String>,
-    head_mode: String,
-    has_o2o: bool,
-    has_iou_head: bool,
-    coco_fit: bool,
-    checkpoint_profile: String,
-    is_int8: bool,
-}
-
 /// Serializes loaded detector metadata to JSON.
 pub(crate) fn detector_info_json(handle: &DetectorHandle) -> FfiResult<String> {
     let guard = lock_unpoisoned(&handle.inner);
     let det = guard.predictor.detector();
-    let cp = guard.checkpoint_profile();
-    let tier = cp.tier_for(guard.default_head);
+    let tier = guard.checkpoint_profile().tier_for(guard.default_head);
     let (tensor_cores, tensor_cores_status) = tensor_core_info(det.device());
-    let info = DetectorInfoJson {
-        arch: det.arch(),
-        family: det.family().to_string(),
-        scale: det.scale().to_string(),
-        task: "detect",
-        device: det.device().to_string(),
-        adapter: adapter_name(det.device()),
-        tensor_cores,
-        tensor_cores_status,
-        precision: precision_str(&guard.predictor).to_string(),
-        precision_fallback: guard.precision_fallback.clone(),
-        imgsz: guard.default_imgsz,
-        model_imgsz: guard.model_imgsz,
-        in_channels: det.in_channels(),
-        num_classes: det.num_classes(),
-        classes: det.classes().to_vec(),
-        head_mode: guard.default_head.as_str().to_string(),
-        has_o2o: det.has_o2o(),
-        has_iou_head: det.has_iou_head(),
-        coco_fit: det.coco_fit(),
-        checkpoint_profile: tier.as_str().to_string(),
-        is_int8: det.int8().is_some(),
-    };
+    let mut info = serde_json::json!({
+        "arch": det.arch(), "family": det.family().to_string(), "scale": det.scale().to_string(),
+        "task": "detect", "device": det.device().to_string(), "adapter": adapter_name(det.device()),
+        "tensor_cores": tensor_cores, "precision": precision_str(&guard.predictor),
+        "precision_fallback": guard.precision_fallback, "imgsz": guard.default_imgsz,
+        "model_imgsz": guard.model_imgsz, "in_channels": det.in_channels(),
+        "num_classes": det.num_classes(), "classes": det.classes(),
+        "head_mode": guard.default_head.as_str(), "has_o2o": det.has_o2o(),
+        "has_iou_head": det.has_iou_head(), "coco_fit": det.coco_fit(),
+        "checkpoint_profile": tier.as_str(), "is_int8": det.int8().is_some(),
+    });
+    if let Some(status) = tensor_cores_status {
+        info["tensor_cores_status"] = serde_json::json!(status);
+    }
     to_json(&info)
 }
 
@@ -331,10 +295,10 @@ pub(crate) fn predict_batch_files(
     }
     validate_predict_opts(handle, opts)?;
     let t0 = Instant::now();
-    let mut imgs = Vec::with_capacity(paths.len());
-    for p in paths {
-        imgs.push(folo_data::read_image(p).map_err(FfiError::from_data)?);
-    }
+    let imgs: Vec<Image> = paths
+        .iter()
+        .map(|p| folo_data::read_image(p).map_err(FfiError::from_data))
+        .collect::<FfiResult<_>>()?;
     let per_image_decode_ms =
         if imgs.is_empty() { 0.0 } else { (t0.elapsed().as_secs_f64() * 1e3) / imgs.len() as f64 };
     predict_batch_owned(handle, &imgs, opts, per_image_decode_ms)

@@ -6,7 +6,6 @@ use std::hash::Hash;
 
 use folo_data::Image;
 use folo_data::world::{ENV_NAMES, PolicyKind};
-use serde::{Deserialize, Serialize};
 
 use super::{Result, WorldBenchError};
 
@@ -19,33 +18,22 @@ pub const MAX_BENCH_FRAME_BYTES: u64 = 512 * 1024 * 1024;
 /// Default per-channel RGB tolerance for colour-signature entity tracking (Axis 3).
 pub const DEFAULT_ENTITY_COLOR_TOL: u8 = 36;
 
-/// Configuration for running [`crate::world::evaluate_world_suite`] or [`crate::world::evaluate_world_entry`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorldBenchConfig {
-    /// Environments to evaluate (subset of `["arena", "breakout", "drive"]`, no duplicates).
-    pub envs: Vec<String>,
-    /// Frame `[width, height]` in pixels (`32..=1024` per side).
-    pub resolution: [u32; 2],
-    /// Number of ground-truth context frames provided before autoregressive rollout starts (`>= 1`).
-    pub context_len: u32,
-    /// Autoregressive rollout horizon `H` in steps (`>= 1`).
-    pub horizon: u32,
-    /// Number of episodes evaluated per environment (`>= 1`).
-    pub episodes_per_env: u32,
-    /// Number of counterfactual action-sensitivity branch pairs per environment (`0` skips Axis 2).
-    pub counterfactual_pairs: u32,
-    /// Rollout length in steps for each counterfactual branch (`>= 1` when `counterfactual_pairs > 0`).
-    pub counterfactual_horizon: u32,
-    /// Deterministic master seed.
-    pub seed: u64,
-    /// Scripted policy driving ground-truth episodes and rollout actions.
-    pub policy: PolicyKind,
-    /// Per-channel RGB tolerance used by [`folo_data::world::track_entities_by_color`] (Axis 3).
-    pub entity_color_tol: u8,
-    /// Optional action-space override (`Some(true)` continuous, `Some(false)` discrete, `None` env default).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continuous: Option<bool>,
+crate::bench_structs! {
+    /// Configuration for running [`crate::world::evaluate_world_suite`] or [`crate::world::evaluate_world_entry`].
+    #[serde(default)]
+    WorldBenchConfig {
+        pub envs: Vec<String> => "Environments to evaluate (subset of `[\"arena\", \"breakout\", \"drive\"]`, no duplicates).",
+        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024` per side).",
+        pub context_len: u32 => "Number of ground-truth context frames provided before autoregressive rollout starts (`>= 1`).",
+        pub horizon: u32 => "Autoregressive rollout horizon `H` in steps (`>= 1`).",
+        pub episodes_per_env: u32 => "Number of episodes evaluated per environment (`>= 1`).",
+        pub counterfactual_pairs: u32 => "Number of counterfactual action-sensitivity branch pairs per environment (`0` skips Axis 2).",
+        pub counterfactual_horizon: u32 => "Rollout length in steps for each counterfactual branch (`>= 1` when `counterfactual_pairs > 0`).",
+        pub seed: u64 => "Deterministic master seed.",
+        pub policy: PolicyKind => "Scripted policy driving ground-truth episodes and rollout actions.",
+        pub entity_color_tol: u8 => "Per-channel RGB tolerance used by [`folo_data::world::track_entities_by_color`] (Axis 3).",
+        @opt pub continuous: Option<bool> => "Optional action-space override (`Some(true)` continuous, `Some(false)` discrete, `None` env default).",
+    }
 }
 
 impl Default for WorldBenchConfig {

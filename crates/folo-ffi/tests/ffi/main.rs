@@ -12,11 +12,13 @@ use std::ptr;
 use folo_core::rng::Rng;
 use folo_data::Image;
 use folo_ffi::{
-    FoloBatchPrediction, FoloDetector, FoloImageView, FoloPrediction, FoloStatus, FoloTrackList, FoloTracker,
-    folo_batch_prediction_free, folo_detector_free, folo_detector_info_json, folo_detector_load,
-    folo_detector_predict_file, folo_detector_predict_rgb, folo_detector_profile_file, folo_export,
+    FoloBatchPrediction, FoloDetection, FoloDetector, FoloImageView, FoloPrediction, FoloStatus,
+    FoloTrackList, FoloTracker, folo_batch_prediction_free, folo_detector_free, folo_detector_info_json,
+    folo_detector_load, folo_detector_predict_batch_files, folo_detector_predict_batch_rgb,
+    folo_detector_predict_file, folo_detector_predict_image, folo_detector_predict_rgb,
+    folo_detector_predict_rgba, folo_detector_profile_file, folo_detector_profile_rgb, folo_export,
     folo_last_error, folo_last_error_code, folo_prediction_free, folo_string_free, folo_track_list_free,
-    folo_tracker_free,
+    folo_tracker_free, folo_tracker_new, folo_tracker_update,
 };
 use folo_nn::Module;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
@@ -70,12 +72,34 @@ impl<T> Drop for OwnedPtr<T> {
     }
 }
 
-#[track_caller]
-fn load(path: &Path, opts: &CStr) -> OwnedPtr<FoloDetector> {
-    OwnedPtr::new(
-        output(|out| unsafe { folo_detector_load(path_cstr(path).as_ptr(), opts.as_ptr(), out) }),
-        folo_detector_free,
-    )
+macro_rules! ffi_helpers {
+    ($(owned $fn:ident($($p:ident: $pt:ty),*) -> $ret:ty, $free:ident => |$out:ident| $call:expr;)*) => {$(
+        #[track_caller]
+        fn $fn($($p: $pt),*) -> OwnedPtr<$ret> {
+            OwnedPtr::new(output(|$out| unsafe { $call }), $free)
+        }
+    )*};
+}
+
+ffi_helpers! {
+    owned load(path: &Path, opts: &CStr) -> FoloDetector, folo_detector_free =>
+        |out| folo_detector_load(path_cstr(path).as_ptr(), opts.as_ptr(), out);
+    owned predict_file(det: *const FoloDetector, path: &CStr, opts: &CStr) -> FoloPrediction, folo_prediction_free =>
+        |out| folo_detector_predict_file(det, path.as_ptr(), opts.as_ptr(), out);
+    owned predict_rgb(det: *const FoloDetector, img: &Image, opts: Option<&CStr>) -> FoloPrediction, folo_prediction_free =>
+        |out| folo_detector_predict_rgb(det, img.data.as_ptr(), img.data.len(), img.width, img.height, opts.map_or(ptr::null(), CStr::as_ptr), out);
+    owned predict_rgba(det: *const FoloDetector, rgba: &[u8], w: u32, h: u32, opts: &CStr) -> FoloPrediction, folo_prediction_free =>
+        |out| folo_detector_predict_rgba(det, rgba.as_ptr(), rgba.len(), w, h, opts.as_ptr(), out);
+    owned predict_image(det: *const FoloDetector, view: &FoloImageView, opts: &CStr) -> FoloPrediction, folo_prediction_free =>
+        |out| folo_detector_predict_image(det, view, opts.as_ptr(), out);
+    owned predict_batch_files(det: *const FoloDetector, paths: &[*const c_char], opts: &CStr) -> FoloBatchPrediction, folo_batch_prediction_free =>
+        |out| folo_detector_predict_batch_files(det, paths.as_ptr(), paths.len(), opts.as_ptr(), out);
+    owned predict_batch_rgb(det: *const FoloDetector, views: Option<&[FoloImageView]>, opts: Option<&CStr>) -> FoloBatchPrediction, folo_batch_prediction_free =>
+        |out| { let (p, n) = views.map_or((ptr::null(), 0), |v| (v.as_ptr(), v.len())); folo_detector_predict_batch_rgb(det, p, n, opts.map_or(ptr::null(), CStr::as_ptr), out) };
+    owned tracker_new(opts: &CStr) -> FoloTracker, folo_tracker_free =>
+        |out| folo_tracker_new(opts.as_ptr(), out);
+    owned tracker_update(trk: &OwnedPtr<FoloTracker>, dets: Option<&[FoloDetection]>) -> FoloTrackList, folo_track_list_free =>
+        |out| { let (p, n) = dets.map_or((ptr::null(), 0), |d| (d.as_ptr(), d.len())); folo_tracker_update(trk.as_mut_ptr(), p, n, out) };
 }
 
 #[track_caller]
@@ -84,45 +108,10 @@ fn info_json(det: *const FoloDetector) -> serde_json::Value {
 }
 
 #[track_caller]
-fn predict_file(det: *const FoloDetector, path: &CStr, opts: &CStr) -> OwnedPtr<FoloPrediction> {
-    OwnedPtr::new(
-        output(|out| unsafe { folo_detector_predict_file(det, path.as_ptr(), opts.as_ptr(), out) }),
-        folo_prediction_free,
-    )
-}
-
-#[track_caller]
-fn predict_rgb(det: *const FoloDetector, img: &Image, opts: Option<&CStr>) -> OwnedPtr<FoloPrediction> {
-    let opts = opts.map_or(ptr::null(), CStr::as_ptr);
-    OwnedPtr::new(
-        output(|out| unsafe {
-            folo_detector_predict_rgb(
-                det,
-                img.data.as_ptr(),
-                img.data.len(),
-                img.width,
-                img.height,
-                opts,
-                out,
-            )
-        }),
-        folo_prediction_free,
-    )
-}
-
-#[track_caller]
-fn owned_batch(ptr: *mut FoloBatchPrediction) -> OwnedPtr<FoloBatchPrediction> {
-    OwnedPtr::new(ptr, folo_batch_prediction_free)
-}
-
-#[track_caller]
-fn owned_tracker(ptr: *mut FoloTracker) -> OwnedPtr<FoloTracker> {
-    OwnedPtr::new(ptr, folo_tracker_free)
-}
-
-#[track_caller]
-fn owned_tracks(ptr: *mut FoloTrackList) -> OwnedPtr<FoloTrackList> {
-    OwnedPtr::new(ptr, folo_track_list_free)
+fn profile_rgb_json(det: *const FoloDetector, img: Option<&Image>, opts: &CStr) -> serde_json::Value {
+    let (p, n, w, h) =
+        img.map_or((ptr::null(), 0, 0, 0), |i| (i.data.as_ptr(), i.data.len(), i.width, i.height));
+    take_json(output(|out| unsafe { folo_detector_profile_rgb(det, p, n, w, h, opts.as_ptr(), out) }))
 }
 
 #[track_caller]
@@ -210,6 +199,14 @@ pub(crate) fn borrow_json(ptr: *const c_char) -> serde_json::Value {
     serde_json::from_str(s).expect("embedded FFI JSON is valid")
 }
 
+pub(crate) fn save_tiny(is_v2: bool, path: &Path, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
+    if is_v2 {
+        save_v2_with(path, FoloV2Config::new("n", classes.len()).unwrap(), 23, classes, imgsz, coco_fit);
+    } else {
+        save_tiny_v1(path, classes, imgsz, coco_fit);
+    }
+}
+
 pub(crate) fn save_tiny_v1(path: &Path, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
     let mut model =
         FoloModel::with_rng(ModelConfig::new("n", classes.len()).unwrap(), &mut Rng::seed(17)).unwrap();
@@ -218,10 +215,6 @@ pub(crate) fn save_tiny_v1(path: &Path, classes: Vec<String>, imgsz: u32, coco_f
     model.set_coco_fit(coco_fit);
     model.eval();
     model.save(path).unwrap();
-}
-
-pub(crate) fn save_tiny_v2(path: &Path, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
-    save_v2_with(path, FoloV2Config::new("n", classes.len()).unwrap(), 23, classes, imgsz, coco_fit);
 }
 
 pub(crate) fn save_tiny_v2_o2o_iou(path: &Path, classes: Vec<String>, imgsz: u32) {

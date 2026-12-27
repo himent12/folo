@@ -191,30 +191,26 @@ fn sse_events_non_finite_psnr_and_error_codes() {
 #[cfg(feature = "schema")]
 #[test]
 fn world_schemas_generate_and_leave_unknown_out() {
-    macro_rules! s {
-        ($t:ty) => {
-            serde_json::to_value(schemars::schema_for!($t)).unwrap().to_string()
-        };
-    }
+    use crate::test_util::{check_schemas, schema_json as s};
     for sch in [
-        s!(WorldArch),
-        s!(WorldOdeSolver),
-        s!(WorldDatasetFormat),
-        s!(WorldActionSpace),
-        s!(WorldTrainConfig),
-        s!(WorldRlExperiment),
+        s::<WorldArch>(),
+        s::<WorldOdeSolver>(),
+        s::<WorldDatasetFormat>(),
+        s::<WorldActionSpace>(),
+        s::<WorldTrainConfig>(),
+        s::<WorldRlExperiment>(),
     ] {
         assert!(!sch.to_ascii_lowercase().contains("\"unknown\""), "leaked unknown: {sch}");
     }
-    assert!(s!(WorldAction).contains("4294967295"));
-    let splits = s!(WorldSplits);
+    assert!(s::<WorldAction>().contains("4294967295"));
+    let splits = s::<WorldSplits>();
     assert!(splits.contains("Training episodes") && !splits.contains("Training images"));
-    let _ = (
-        s!(WorldEnvList),
-        s!(WorldDatasetList),
-        s!(WorldRunList),
-        s!(WorldModelList),
-        s!(WorldSession),
-        s!(WorldRolloutResponse),
+    check_schemas!(
+        WorldEnvList,
+        WorldDatasetList,
+        WorldRunList,
+        WorldModelList,
+        WorldSession,
+        WorldRolloutResponse
     );
 }

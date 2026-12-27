@@ -62,14 +62,6 @@ struct SceneCutSummary {
     total_gt: usize,
 }
 
-struct LightingPreset {
-    gains: [f64; 3],
-    contrast: f64,
-    pivot: f64,
-    gamma: f64,
-    bias: [f64; 3],
-}
-
 /// Precomputed zero-`libm` RGB LUTs for the 3 deterministic lighting & palette shift variants:
 /// - `0`: warm tint + contrast boost (`gamma = 0.90`)
 /// - `1`: cool tint + gamma lift (`gamma = 1.20`)
@@ -77,43 +69,22 @@ struct LightingPreset {
 fn lighting_luts() -> &'static [[[u8; 256]; 3]; LIGHTING_VARIANTS] {
     static LUTS: OnceLock<[[[u8; 256]; 3]; LIGHTING_VARIANTS]> = OnceLock::new();
     LUTS.get_or_init(|| {
-        const PARAMS: [LightingPreset; LIGHTING_VARIANTS] = [
-            LightingPreset {
-                gains: [1.18, 1.02, 0.80],
-                contrast: 1.15,
-                pivot: 0.50,
-                gamma: 0.90,
-                bias: [6.0, 2.0, -4.0],
-            },
-            LightingPreset {
-                gains: [0.82, 1.00, 1.20],
-                contrast: 0.90,
-                pivot: 0.50,
-                gamma: 1.20,
-                bias: [-4.0, 2.0, 8.0],
-            },
-            LightingPreset {
-                gains: [0.88, 0.78, 0.68],
-                contrast: 1.10,
-                pivot: 0.45,
-                gamma: 1.15,
-                bias: [8.0, 6.0, 5.0],
-            },
+        type LutParams = ([f64; 3], f64, f64, f64, [f64; 3]);
+        const PARAMS: [LutParams; LIGHTING_VARIANTS] = [
+            ([1.18, 1.02, 0.80], 1.15, 0.50, 0.90, [6.0, 2.0, -4.0]),
+            ([0.82, 1.00, 1.20], 0.90, 0.50, 1.20, [-4.0, 2.0, 8.0]),
+            ([0.88, 0.78, 0.68], 1.10, 0.45, 1.15, [8.0, 6.0, 5.0]),
         ];
         std::array::from_fn(|v| {
-            let p = &PARAMS[v];
+            let (gains, contrast, pivot, gamma, bias) = PARAMS[v];
             std::array::from_fn(|ch| {
                 std::array::from_fn(|val| {
-                    let x = val as f64 / 255.0;
-                    let g = pow(x, p.gamma);
-                    let c = ((g - p.pivot) * p.contrast + p.pivot) * p.gains[ch] + p.bias[ch] / 255.0;
-                    let mut out = (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    let g = pow(val as f64 / 255.0, gamma);
+                    let c = ((g - pivot) * contrast + pivot) * gains[ch] + bias[ch] / 255.0;
+                    let out = (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     // Preserve non-zero dark foreground channels above pure black so lighting shift
                     // never masquerades as a blackout occlusion mask.
-                    if val >= 16 && out < 4 {
-                        out = 4;
-                    }
-                    out
+                    if val >= 16 && out < 4 { 4 } else { out }
                 })
             })
         })
@@ -314,7 +285,6 @@ fn eval_occlusion_probe<E: OmniEntry + ?Sized>(
         None,
         cfg,
     )?;
-
     let (per_gap, total_gt) = run_blackout_gaps(cfg.resolution, num_classes, gaps, &episodes, entry)?;
     let (tracker_gaps, _) = run_blackout_gaps(
         cfg.resolution,
@@ -331,11 +301,19 @@ fn eval_occlusion_probe<E: OmniEntry + ?Sized>(
         &mut StatelessOracleVisionEntry::new(),
     )?;
 
-    let entry_mean = mean_f64(&per_gap, |&(_, v)| v);
-    let tracker_mean = mean_f64(&tracker_gaps, |&(_, v)| v);
-    let stateless_mean = mean_f64(&stateless_gaps, |&(_, v)| v);
-    let vs_tracker_delta = clean_f64(entry_mean - tracker_mean);
-    Ok(OcclusionSummary { per_gap, entry_mean, tracker_mean, stateless_mean, vs_tracker_delta, total_gt })
+    let (entry_mean, tracker_mean, stateless_mean) = (
+        mean_f64(&per_gap, |&(_, v)| v),
+        mean_f64(&tracker_gaps, |&(_, v)| v),
+        mean_f64(&stateless_gaps, |&(_, v)| v),
+    );
+    Ok(OcclusionSummary {
+        per_gap,
+        entry_mean,
+        tracker_mean,
+        stateless_mean,
+        vs_tracker_delta: clean_f64(entry_mean - tracker_mean),
+        total_gt,
+    })
 }
 
 fn eval_passive_probe<E: OmniEntry + ?Sized>(
@@ -472,138 +450,99 @@ fn grade_map(samples: usize, map: f64, ready: f64, partial: f64) -> ReadinessGra
 }
 
 fn build_capabilities(
-    lighting: &LightingSummary,
-    occlusion: &OcclusionSummary,
-    passive: &PassiveSummary,
-    scene_cut: &SceneCutSummary,
-    resolution_scaling: &[ResolutionScalingRow],
+    l: &LightingSummary,
+    o: &OcclusionSummary,
+    p: &PassiveSummary,
+    s: &SceneCutSummary,
+    res: &[ResolutionScalingRow],
 ) -> Vec<CapabilityScore> {
-    let clean_grade = grade_map(lighting.clean_gt, lighting.clean_map50, 0.80, 0.50);
-    let has_clean = lighting.stream_clean_map50 > 1e-6;
-    let lighting_grade = grade(
-        lighting.shifted_gt,
-        has_clean && lighting.retention >= 0.85 && lighting.shifted_map50 >= 0.50,
-        has_clean && lighting.retention >= 0.60 && lighting.shifted_map50 >= 0.25,
-    );
-    let occ_grade = grade_map(occlusion.total_gt, occlusion.entry_mean, 0.70, 0.35);
-    let passive_obs_grade = grade_map(passive.obs_gt, passive.obs_map50, 0.75, 0.40);
-    let passive_fc_grade = grade_map(passive.forecast_gt, passive.forecast_map50, 0.60, 0.25);
-    let cut_grade = grade(
-        scene_cut.total_gt,
-        scene_cut.post_cut_map50 >= 0.75 && scene_cut.drop_map50 <= 0.10,
-        scene_cut.post_cut_map50 >= 0.40 && scene_cut.drop_map50 <= 0.30,
-    );
-
-    let (res_grade, res_min, res_base, res_notes) = if resolution_scaling.len() < 2 {
-        let m = resolution_scaling.first().map_or(0.0, |&(_, v, _)| clean_f64(v));
-        let notes = if let Some(&(r, v, _)) = resolution_scaling.first() {
-            format!("{}x{}={v:.3} (need >= 2 resolutions to grade scaling)", r[0], r[1])
-        } else {
-            "no resolutions configured".to_string()
-        };
+    let has_clean = l.stream_clean_map50 > 1e-6;
+    let (res_grade, res_min, res_base, res_notes) = if res.len() < 2 {
+        let m = res.first().map_or(0.0, |&(_, v, _)| clean_f64(v));
+        let notes = res.first().map_or_else(
+            || "no resolutions configured".to_string(),
+            |&(r, v, _)| format!("{}x{}={v:.3} (need >= 2 resolutions to grade scaling)", r[0], r[1]),
+        );
         (ReadinessGrade::NotEvaluated, m, None, notes)
     } else {
-        let min_m = resolution_scaling.iter().map(|&(_, m, _)| m).fold(f64::INFINITY, f64::min);
-        let first_m = resolution_scaling[0].1;
-        let last_m = resolution_scaling[resolution_scaling.len() - 1].1;
-        let scale_change = clean_f64(last_m - first_m);
-        let per_res = resolution_scaling
-            .iter()
-            .map(|(r, m, _)| format!("{}x{}={m:.3}", r[0], r[1]))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let min_m = res.iter().map(|&(_, m, _)| m).fold(f64::INFINITY, f64::min);
+        let scale_change = clean_f64(res.last().unwrap().1 - res[0].1);
+        let per_res =
+            res.iter().map(|(r, m, _)| format!("{}x{}={m:.3}", r[0], r[1])).collect::<Vec<_>>().join(" ");
         (
-            grade_map(resolution_scaling.len(), min_m, 0.75, 0.45),
+            grade_map(res.len(), min_m, 0.75, 0.45),
             clean_f64(min_m),
-            Some(first_m),
+            Some(res[0].1),
             format!("{per_res} scale_change={scale_change:+.3}"),
         )
     };
-
-    let tracker_grade = grade(
-        occlusion.total_gt,
-        occlusion.vs_tracker_delta >= 0.05 && occlusion.entry_mean >= 0.05,
-        occlusion.vs_tracker_delta >= -0.05 && occlusion.entry_mean >= 0.05,
-    );
-
-    let occ_notes = format!(
-        "prefix mAP50: {}",
-        occlusion.per_gap.iter().map(|(g, m)| format!("g{g}={m:.3}")).collect::<Vec<_>>().join(" ")
-    );
-
-    let cap = |capability: &str,
-               question: &str,
-               grade: ReadinessGrade,
-               primary_metric: f64,
-               baseline_metric: Option<f64>,
-               notes: String| {
-        CapabilityScore {
-            capability: capability.into(),
-            question: question.into(),
-            grade,
-            primary_metric,
-            baseline_metric,
-            delta: baseline_metric.map(|b| clean_f64(primary_metric - b)),
-            notes,
-        }
-    };
-
-    vec![
-        cap(
+    let rows = [
+        (
             "clean_detection",
             "Accurately detects objects on unseen clean frames?",
-            clean_grade,
-            lighting.clean_map50,
+            grade_map(l.clean_gt, l.clean_map50, 0.80, 0.50),
+            l.clean_map50,
             None,
-            format!("clean detect_static mAP50={:.3}", lighting.clean_map50),
+            format!("clean detect_static mAP50={:.3}", l.clean_map50),
         ),
-        cap(
+        (
             "unseen_lighting",
             "Retains streaming detection accuracy under unseen lighting and palette shifts?",
-            lighting_grade,
-            lighting.shifted_map50,
-            Some(lighting.stream_clean_map50),
+            grade(
+                l.shifted_gt,
+                has_clean && l.retention >= 0.85 && l.shifted_map50 >= 0.50,
+                has_clean && l.retention >= 0.60 && l.shifted_map50 >= 0.25,
+            ),
+            l.shifted_map50,
+            Some(l.stream_clean_map50),
             format!(
                 "shifted={:.3} clean={:.3} retention={:.3}",
-                lighting.shifted_map50, lighting.stream_clean_map50, lighting.retention
+                l.shifted_map50, l.stream_clean_map50, l.retention
             ),
         ),
-        cap(
+        (
             "sustained_occlusion",
             "Maintains object permanence across sustained multi-frame blackouts (prefix AP)?",
-            occ_grade,
-            occlusion.entry_mean,
-            Some(occlusion.stateless_mean),
-            occ_notes,
-        ),
-        cap(
-            "passive_observation",
-            "Tracks live streams passively without privileged action inputs?",
-            passive_obs_grade,
-            passive.obs_map50,
-            Some(lighting.clean_map50),
-            format!("frames-only reset + step_observe(None) mAP50={:.3}", passive.obs_map50),
-        ),
-        cap(
-            "passive_forecast",
-            "Anticipates future boxes under neutral-action passive rollouts?",
-            passive_fc_grade,
-            passive.forecast_map50,
-            None,
-            format!("frames-only reset + neutral step_rollout mAP50={:.3}", passive.forecast_map50),
-        ),
-        cap(
-            "scene_cut_robustness",
-            "Recovers cleanly on the first frame after an abrupt scene cut?",
-            cut_grade,
-            scene_cut.post_cut_map50,
-            Some(scene_cut.donor_clean_map50),
+            grade_map(o.total_gt, o.entry_mean, 0.70, 0.35),
+            o.entry_mean,
+            Some(o.stateless_mean),
             format!(
-                "first_frame_post_cut={:.3} clean_donor={:.3} drop={:.3}",
-                scene_cut.post_cut_map50, scene_cut.donor_clean_map50, scene_cut.drop_map50
+                "prefix mAP50: {}",
+                o.per_gap.iter().map(|(g, m)| format!("g{g}={m:.3}")).collect::<Vec<_>>().join(" ")
             ),
         ),
-        cap(
+        (
+            "passive_observation",
+            "Tracks live streams passively without privileged action inputs?",
+            grade_map(p.obs_gt, p.obs_map50, 0.75, 0.40),
+            p.obs_map50,
+            Some(l.clean_map50),
+            format!("frames-only reset + step_observe(None) mAP50={:.3}", p.obs_map50),
+        ),
+        (
+            "passive_forecast",
+            "Anticipates future boxes under neutral-action passive rollouts?",
+            grade_map(p.forecast_gt, p.forecast_map50, 0.60, 0.25),
+            p.forecast_map50,
+            None,
+            format!("frames-only reset + neutral step_rollout mAP50={:.3}", p.forecast_map50),
+        ),
+        (
+            "scene_cut_robustness",
+            "Recovers cleanly on the first frame after an abrupt scene cut?",
+            grade(
+                s.total_gt,
+                s.post_cut_map50 >= 0.75 && s.drop_map50 <= 0.10,
+                s.post_cut_map50 >= 0.40 && s.drop_map50 <= 0.30,
+            ),
+            s.post_cut_map50,
+            Some(s.donor_clean_map50),
+            format!(
+                "first_frame_post_cut={:.3} clean_donor={:.3} drop={:.3}",
+                s.post_cut_map50, s.donor_clean_map50, s.drop_map50
+            ),
+        ),
+        (
             "resolution_scaling",
             "Maintains detection accuracy across multiple paired input resolutions?",
             res_grade,
@@ -611,18 +550,33 @@ fn build_capabilities(
             res_base,
             res_notes,
         ),
-        cap(
+        (
             "vs_detector_tracker",
             "Beats a simulator-truth-seeded Kalman detector+tracker on sustained occlusion?",
-            tracker_grade,
-            occlusion.entry_mean,
-            Some(occlusion.tracker_mean),
+            grade(
+                o.total_gt,
+                o.vs_tracker_delta >= 0.05 && o.entry_mean >= 0.05,
+                o.vs_tracker_delta >= -0.05 && o.entry_mean >= 0.05,
+            ),
+            o.entry_mean,
+            Some(o.tracker_mean),
             format!(
                 "entry={:.3} tracker={:.3} delta={:+.3} (prefix blackout AP; action-conditioned steps)",
-                occlusion.entry_mean, occlusion.tracker_mean, occlusion.vs_tracker_delta
+                o.entry_mean, o.tracker_mean, o.vs_tracker_delta
             ),
         ),
-    ]
+    ];
+    rows.into_iter()
+        .map(|(capability, question, grade, primary_metric, baseline_metric, notes)| CapabilityScore {
+            capability: capability.into(),
+            question: question.into(),
+            grade,
+            primary_metric,
+            baseline_metric,
+            delta: baseline_metric.map(|b| clean_f64(primary_metric - b)),
+            notes,
+        })
+        .collect()
 }
 
 fn compute_readiness_fingerprint(

@@ -146,6 +146,33 @@ impl Slots {
     }
 }
 
+macro_rules! impl_slot_baseline {
+    ($ty:ident, $reset_extra:expr) => {
+        impl Default for $ty {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+        impl LongMemoryEntry for $ty {
+            fn name(&self) -> &str {
+                &self.name
+            }
+            fn reset(&mut self, warmup_frames: &[Image]) -> Result<()> {
+                self.slots.clear();
+                $reset_extra(self, warmup_frames);
+                for f in warmup_frames {
+                    self.observe(f);
+                }
+                Ok(())
+            }
+            fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> {
+                self.observe(frame);
+                Ok(self.slots.detections())
+            }
+        }
+    };
+}
+
 /// Short-buffer tracker baseline (default `max_age = 30` frames = 1s at 30 FPS): associates
 /// shared-class sprites purely by spatial proximity, retains slots across `<= max_age` consecutive
 /// occluded frames, then evicts them and assigns new IDs on reappearance (demonstrates strong 1s
@@ -157,57 +184,29 @@ pub struct ShortBufferMemoryBaseline {
     slots: Slots,
 }
 
-impl Default for ShortBufferMemoryBaseline {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ShortBufferMemoryBaseline {
     /// Creates a short-buffer baseline with `max_age = 30` frames (1s at 30 FPS).
     pub fn new() -> Self {
         Self::named("short-buffer-memory-baseline", 30)
     }
-
     /// Creates a short-buffer baseline with a custom `max_age` in frames.
     pub fn with_max_age(max_age: u32) -> Self {
         Self::named(format!("short-buffer-{max_age}"), max_age)
     }
-
     /// Creates a short-buffer baseline with custom display name and `max_age` in frames.
     pub fn named(name: impl Into<String>, max_age: u32) -> Self {
         Self { name: name.into(), max_age, slots: Slots::new() }
     }
-
     /// Returns the maximum consecutive occluded frames retained before track eviction.
     pub const fn max_age(&self) -> u32 {
         self.max_age
     }
-
     fn observe(&mut self, frame: &Image) {
-        let dets = detect_visible_sprites(frame);
-        self.slots.update(&dets, self.max_age, frame.width as f64, None);
+        self.slots.update(&detect_visible_sprites(frame), self.max_age, frame.width as f64, None);
     }
 }
 
-impl LongMemoryEntry for ShortBufferMemoryBaseline {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn reset(&mut self, warmup_frames: &[Image]) -> Result<()> {
-        self.slots.clear();
-        for f in warmup_frames {
-            self.observe(f);
-        }
-        Ok(())
-    }
-
-    fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> {
-        self.observe(frame);
-        Ok(self.slots.detections())
-    }
-}
+impl_slot_baseline!(ShortBufferMemoryBaseline, |_: &mut Self, _: &[Image]| {});
 
 /// Persistent object-slot memory oracle baseline (retains slots across `900+` frames, default
 /// `u32::MAX`): perceives shared-class sprites and visible arena bounds purely from RGB24 pixels,
@@ -221,53 +220,28 @@ pub struct PersistentSlotOracleBaseline {
     slots: Slots,
 }
 
-impl Default for PersistentSlotOracleBaseline {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl PersistentSlotOracleBaseline {
     /// Creates a persistent-slot baseline named `"persistent-slot-oracle-baseline"`.
     pub fn new() -> Self {
         Self::named("persistent-slot-oracle-baseline", u32::MAX)
     }
-
     /// Creates a persistent-slot baseline with custom display name and `max_age` in frames.
     pub fn named(name: impl Into<String>, max_age: u32) -> Self {
         Self { name: name.into(), max_age, arena_x: None, slots: Slots::new() }
     }
-
     fn observe(&mut self, frame: &Image) {
         if self.arena_x.is_none() {
             self.arena_x = detect_arena_x_bounds(frame);
         }
-        let dets = detect_visible_sprites(frame);
         let arena = self.arena_x.unwrap_or((0.0, frame.width as f32));
         // Tight prediction gate rejects newly appearing distractors.
-        self.slots.update(&dets, self.max_age, 2.5, Some(arena));
+        self.slots.update(&detect_visible_sprites(frame), self.max_age, 2.5, Some(arena));
     }
 }
 
-impl LongMemoryEntry for PersistentSlotOracleBaseline {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn reset(&mut self, warmup_frames: &[Image]) -> Result<()> {
-        self.slots.clear();
-        self.arena_x = warmup_frames.first().and_then(detect_arena_x_bounds);
-        for f in warmup_frames {
-            self.observe(f);
-        }
-        Ok(())
-    }
-
-    fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> {
-        self.observe(frame);
-        Ok(self.slots.detections())
-    }
-}
+impl_slot_baseline!(PersistentSlotOracleBaseline, |this: &mut Self, warmup: &[Image]| {
+    this.arena_x = warmup.first().and_then(detect_arena_x_bounds);
+});
 
 /// Adapter wrapping any [`OmniEntry`] (including `FoloOmniModel` / `TemporalDetectEngine` wrappers)
 /// with a [`ByteTracker`] so it can be evaluated directly by [`super::evaluate_long_memory`].

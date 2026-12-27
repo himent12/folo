@@ -24,7 +24,6 @@ use folo_data::world::{
 use folo_data::{Image, Rng, mix_seed};
 use folo_vision::{Detection, Evaluator, Truth};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 
 use super::entries::frame_boxes_to_truths;
 use super::eval::{
@@ -49,27 +48,29 @@ pub const OMNI_GENERALIZATION_ENGINE_VERSION: u32 = 1;
 /// IoU matching threshold used for box-based entity tracking (`entity_iou_f1` & `entity_centroid_err`).
 const ENTITY_TRACK_IOU_THRESH: f64 = 0.50;
 
-/// Per-venue zero-shot detection, world-fidelity, and box-IoU entity-tracking metrics.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OmniVenueMetrics {
-    /// Venue identifier (or `"unseen_mean"` for the macro-average across unseen venues).
-    pub venue_name: String,
-    /// Stateless single-frame detection `mAP@0.50` across all frames of this venue.
-    pub clean_map50: f64,
-    /// Stateless single-frame detection `mAP@0.50:0.95` across all frames of this venue.
-    pub clean_map50_95: f64,
-    /// 1-step anticipatory future detection `mAP@0.50` at rollout horizon `h = 1`.
-    pub forecast_h1_map50: f64,
-    /// 1-step predicted frame PSNR (dB, finite-capped at `100.0`), or `None` when entry emits no frames.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub psnr_1: Option<f64>,
-    /// 1-step predicted frame windowed SSIM (`0.0` when entry emits no frames).
-    pub ssim_1: f64,
-    /// Box-IoU entity tracking F1 (`IoU >= 0.50`, class-matched against `env.render_boxes()`).
-    pub entity_iou_f1: f64,
-    /// Mean Euclidean centroid error in pixels across matched boxes (`None` when zero matches).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entity_centroid_err: Option<f64>,
+crate::bench_structs! {
+    /// Per-venue zero-shot detection, world-fidelity, and box-IoU entity-tracking metrics.
+    OmniVenueMetrics {
+        pub venue_name: String => "Venue identifier (or `\"unseen_mean\"` for the macro-average across unseen venues).",
+        pub clean_map50: f64 => "Stateless single-frame detection `mAP@0.50` across all frames of this venue.",
+        pub clean_map50_95: f64 => "Stateless single-frame detection `mAP@0.50:0.95` across all frames of this venue.",
+        pub forecast_h1_map50: f64 => "1-step anticipatory future detection `mAP@0.50` at rollout horizon `h = 1`.",
+        @opt pub psnr_1: Option<f64> => "1-step predicted frame PSNR (dB, finite-capped at `100.0`), or `None` when entry emits no frames.",
+        pub ssim_1: f64 => "1-step predicted frame windowed SSIM (`0.0` when entry emits no frames).",
+        pub entity_iou_f1: f64 => "Box-IoU entity tracking F1 (`IoU >= 0.50`, class-matched against `env.render_boxes()`).",
+        @opt pub entity_centroid_err: Option<f64> => "Mean Euclidean centroid error in pixels across matched boxes (`None` when zero matches).",
+    }
+    /// Complete zero-shot unseen-venue generalization report produced by [`evaluate_omni_generalization`].
+    OmniGeneralizationReport {
+        pub entry_name: String => "Display name of the evaluated [`OmniEntry`].",
+        pub engine_version: u32 => "Engine version ([`OMNI_GENERALIZATION_ENGINE_VERSION`]).",
+        pub fingerprint: String => "Deterministic 128-bit lowercase hexadecimal fingerprint covering engine version, config, entry name, and every venue metric (excludes wall-clock timings).",
+        pub in_domain: OmniVenueMetrics => "Metrics on the in-domain base venue.",
+        pub unseen_venues: Vec<OmniVenueMetrics> => "Per-venue zero-shot metrics across all configured unseen venues in order.",
+        pub unseen_mean: OmniVenueMetrics => "Macro-average metrics across [`Self::unseen_venues`].",
+        pub generalization_gap_map50: f64 => "Clean `mAP@0.50` generalization gap (`in_domain.clean_map50 - unseen_mean.clean_map50`).",
+        @opt pub generalization_gap_psnr: Option<f64> => "1-step PSNR generalization gap (`in_domain.psnr_1 - unseen_mean.psnr_1`), when frames are emitted.",
+    }
 }
 
 impl OmniVenueMetrics {
@@ -82,29 +83,6 @@ impl OmniVenueMetrics {
             self.entity_iou_f1,
         ]) && all_opt_finite(&[self.psnr_1, self.entity_centroid_err])
     }
-}
-
-/// Complete zero-shot unseen-venue generalization report produced by [`evaluate_omni_generalization`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OmniGeneralizationReport {
-    /// Display name of the evaluated [`OmniEntry`].
-    pub entry_name: String,
-    /// Engine version ([`OMNI_GENERALIZATION_ENGINE_VERSION`]).
-    pub engine_version: u32,
-    /// Deterministic 128-bit lowercase hexadecimal fingerprint covering engine version, config,
-    /// entry name, and every venue metric (excludes wall-clock timings).
-    pub fingerprint: String,
-    /// Metrics on the in-domain base venue.
-    pub in_domain: OmniVenueMetrics,
-    /// Per-venue zero-shot metrics across all configured unseen venues in order.
-    pub unseen_venues: Vec<OmniVenueMetrics>,
-    /// Macro-average metrics across [`Self::unseen_venues`].
-    pub unseen_mean: OmniVenueMetrics,
-    /// Clean `mAP@0.50` generalization gap (`in_domain.clean_map50 - unseen_mean.clean_map50`).
-    pub generalization_gap_map50: f64,
-    /// 1-step PSNR generalization gap (`in_domain.psnr_1 - unseen_mean.psnr_1`), when frames are emitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generalization_gap_psnr: Option<f64>,
 }
 
 impl OmniGeneralizationReport {
@@ -427,28 +405,17 @@ fn hash_venue_spec(h: &mut Digest128, v: &OmniVenueSpec) {
             h.write_strs(names);
         }
     }
-    h.write_list(&s.action_bindings, |h, b| match *b {
-        B::Noop => h.write_u8(0),
-        B::Move { dx, dy } => {
-            h.write_u8(1);
-            h.write_f32s(&[dx, dy]);
-        }
-        B::Thrust { accel } => {
-            h.write_u8(2);
-            h.write_f32(accel);
-        }
-        B::Turn { radians } => {
-            h.write_u8(3);
-            h.write_f32(radians);
-        }
-        B::Dash { speed_mult } => {
-            h.write_u8(4);
-            h.write_f32(speed_mult);
-        }
-        B::Fire { speed } => {
-            h.write_u8(5);
-            h.write_f32(speed);
-        }
+    h.write_list(&s.action_bindings, |h, b| {
+        let (tag, vals): (u8, &[f32]) = match *b {
+            B::Noop => (0, &[]),
+            B::Move { dx, dy } => (1, &[dx, dy]),
+            B::Thrust { accel } => (2, &[accel]),
+            B::Turn { radians } => (3, &[radians]),
+            B::Dash { speed_mult } => (4, &[speed_mult]),
+            B::Fire { speed } => (5, &[speed]),
+        };
+        h.write_u8(tag);
+        h.write_f32s(vals);
     });
     h.write_u8s(&[s.continuous_mode as u8, s.theme.style as u8]);
     for rgb in [s.theme.background, s.theme.accent, s.theme.wall_color] {

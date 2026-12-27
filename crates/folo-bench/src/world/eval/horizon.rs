@@ -187,23 +187,10 @@ pub(super) fn evaluate_horizon_episodes<E: WorldEntry + ?Sized>(
     }
 
     let ep_n = cfg.episodes_per_env as f64;
-    let steps: Vec<HorizonStepMetrics> = step_sums
+    let steps = step_sums
         .into_iter()
         .enumerate()
-        .map(|(h, s)| {
-            let m = s.map(|v| clean_f64(v / ep_n));
-            HorizonStepMetrics {
-                step: (h + 1) as u32,
-                psnr: m[0],
-                ssim: m[1],
-                l1: m[2],
-                mse: m[3],
-                motion_delta_l1: m[4],
-                motion_delta_error: m[5],
-                copy_last_psnr: m[6],
-                copy_last_delta_psnr: m[7],
-            }
-        })
+        .map(|(h, s)| HorizonStepMetrics::from_values((h + 1) as u32, s.map(|v| clean_f64(v / ep_n))))
         .collect();
 
     Ok(HorizonRolloutOutput {

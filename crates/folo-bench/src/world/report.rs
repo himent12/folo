@@ -2,10 +2,10 @@
 //! 4-axis world-model benchmark suite.
 
 use folo_data::world::PolicyKind;
-use serde::{Deserialize, Serialize};
 
 use super::config::{WorldBenchConfig, policy_is_finite};
 use super::{Result, WORLD_BENCH_ENGINE_VERSION, WorldBenchError};
+use crate::bench_structs;
 
 /// Standard horizon step anchors surfaced in [`HorizonMetrics::anchors`] (for all anchors `<= horizon`).
 pub const HORIZON_ANCHORS: [u32; 5] = [1, 4, 8, 16, 32];
@@ -41,30 +41,124 @@ pub(crate) fn mean_opt_f64<T>(xs: &[T], f: impl Fn(&T) -> Option<f64>) -> Option
     (count > 0).then(|| clean_f64(sum / count as f64))
 }
 
-/// Metrics at a single autoregressive rollout step `h` (`1..=H`) averaged across episodes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HorizonStepMetrics {
-    /// 1-based rollout step index (`h = 1..=H`).
-    pub step: u32,
-    /// Mean PSNR (dB) between predicted and ground-truth frame, capped at [`super::MAX_PSNR_DB`].
-    pub psnr: f64,
-    /// Mean windowed 7×7 SSIM between predicted and ground-truth frame (`1.0` for exact match).
-    pub ssim: f64,
-    /// Mean pixel L1 error in `[0.0, 1.0]`.
-    pub l1: f64,
-    /// Mean pixel MSE in `[0.0, 1.0]`.
-    pub mse: f64,
-    /// Mean temporal pixel L1 delta between consecutive predicted frames (`pred[h-1] -> pred[h]`).
-    pub motion_delta_l1: f64,
-    /// Mean absolute error between predicted temporal delta and ground-truth temporal delta.
-    pub motion_delta_error: f64,
-    /// Mean finite PSNR (dB) of the copy-last-context-frame baseline against ground truth at step `h`.
-    pub copy_last_psnr: f64,
-    /// Mean PSNR gain over copying the last context frame (`psnr - copy_last_psnr`).
-    pub copy_last_delta_psnr: f64,
+bench_structs! {
+    /// Metrics at a single autoregressive rollout step `h` (`1..=H`) averaged across episodes.
+    HorizonStepMetrics {
+        pub step: u32 => "1-based rollout step index (`h = 1..=H`).",
+        pub psnr: f64 => "Mean PSNR (dB) between predicted and ground-truth frame, capped at [`super::MAX_PSNR_DB`].",
+        pub ssim: f64 => "Mean windowed 7×7 SSIM between predicted and ground-truth frame (`1.0` for exact match).",
+        pub l1: f64 => "Mean pixel L1 error in `[0.0, 1.0]`.", pub mse: f64 => "Mean pixel MSE in `[0.0, 1.0]`.",
+        pub motion_delta_l1: f64 => "Mean temporal pixel L1 delta between consecutive predicted frames (`pred[h-1] -> pred[h]`).",
+        pub motion_delta_error: f64 => "Mean absolute error between predicted temporal delta and ground-truth temporal delta.",
+        pub copy_last_psnr: f64 => "Mean finite PSNR (dB) of the copy-last-context-frame baseline against ground truth at step `h`.",
+        pub copy_last_delta_psnr: f64 => "Mean PSNR gain over copying the last context frame (`psnr - copy_last_psnr`).",
+    }
+    /// Axis 1 — Horizon Decay & Motion Fidelity across steps `1..=H`.
+    HorizonMetrics {
+        pub steps: Vec<HorizonStepMetrics> => "Per-step metrics for every rollout step `h = 1..=H`.",
+        pub anchors: Vec<HorizonStepMetrics> => "Summary anchor steps (`h` in `[1, 4, 8, 16, 32]` with `h <= H`).",
+        pub mean_psnr: f64 => "Mean PSNR (dB) across all horizon steps `1..=H`.",
+        pub mean_ssim: f64 => "Mean SSIM across all horizon steps `1..=H`.",
+        pub mean_l1: f64 => "Mean pixel L1 error across all horizon steps `1..=H`.",
+        pub mean_mse: f64 => "Mean pixel MSE across all horizon steps `1..=H`.",
+        pub mean_motion_delta_l1: f64 => "Mean predicted temporal delta L1 across all horizon steps `1..=H`.",
+        pub mean_motion_delta_error: f64 => "Mean temporal delta error against ground truth across all horizon steps `1..=H`.",
+        pub mean_copy_last_psnr: f64 => "Mean copy-last baseline PSNR (dB) across all horizon steps `1..=H`.",
+        pub mean_copy_last_delta_psnr: f64 => "Mean PSNR gain over copy-last (`mean_psnr - mean_copy_last_psnr`) across all horizon steps `1..=H`.",
+    }
+    /// Axis 2 — Counterfactual Action Sensitivity (ACS).
+    CounterfactualMetrics {
+        pub pairs: u32 => "Total number of paired counterfactual branches configured and evaluated.",
+        pub eligible_pairs: u32 => "Number of pairs whose ground-truth branches diverged (`gt_div > 0.0`) and were eligible for ACS accuracy.",
+        pub horizon: u32 => "Rollout length in steps per branch.",
+        @opt pub acs_accuracy: Option<f64> => "Fraction of eligible pairs where `L1(pred_1, gt_1) + L1(pred_2, gt_2) < L1(pred_1, gt_2) + L1(pred_2, gt_1)`. Absent (`None`) when `eligible_pairs == 0`.",
+        pub acs_divergence: f64 => "Mean pixel L1 divergence between the entry's paired rollouts (`pred_1` vs `pred_2`).",
+        pub gt_divergence: f64 => "Mean pixel L1 divergence between the ground-truth paired rollouts (`gt_1` vs `gt_2`).",
+        pub divergence_ratio: f64 => "Ratio `acs_divergence / gt_divergence` (`0.0` when `gt_divergence == 0.0`).",
+    }
+    /// Axis 3 — Entity Tracking & Object Permanence.
+    EntityTrackingMetrics {
+        @opt pub mean_centroid_err_px: Option<f64> => "Mean Euclidean centroid error in pixels across entity observations visible in both GT and prediction. Absent (`None`) when `matched_samples == 0` so collapsed blank predictions never score `0.0` px.",
+        pub presence_precision: f64 => "Precision of predicted entity presence (`TP / (TP + FP)`).",
+        pub presence_recall: f64 => "Recall of predicted entity presence (`TP / (TP + FN)`).",
+        pub presence_accuracy: f64 => "F1 score of object presence vs vanishing/hallucinating (`2 * TP / (2 * TP + FP + FN)`).",
+        pub tracked_samples: u64 => "Number of active/visible entity-step observations evaluated (`TP + FN`).",
+        pub matched_samples: u64 => "Number of entity-step observations matched in both GT and prediction (`TP`).",
+    }
+    /// Axis 4 — Reward & Done Calibration (populated when the entry emits rewards and/or done flags).
+    RewardDoneMetrics {
+        pub reward_samples: u64 => "Number of rollout steps on which the entry emitted a reward prediction.",
+        pub nonzero_reward_samples: u64 => "Number of reward-predicted steps whose ground-truth reward was non-zero.",
+        pub done_samples: u64 => "Number of rollout steps on which the entry emitted a done prediction.",
+        @opt pub reward_mae: Option<f64> => "Mean absolute reward error.",
+        @opt pub reward_rmse: Option<f64> => "Root mean squared reward error.",
+        @opt pub nonzero_reward_sign_acc: Option<f64> => "Sign agreement accuracy on steps with non-zero ground-truth reward.",
+        @opt pub done_precision: Option<f64> => "Precision of natural terminal (`DoneFlag::Terminated`) predictions.",
+        @opt pub done_recall: Option<f64> => "Recall of natural terminal (`DoneFlag::Terminated`) predictions.",
+        @opt pub done_f1: Option<f64> => "F1 score of natural terminal (`DoneFlag::Terminated`) predictions.",
+    }
+    /// Complete 4-axis benchmark report for one environment (`arena`, `breakout`, or `drive`).
+    WorldEnvReport {
+        pub env: String => "Canonical environment name (`\"arena\"`, `\"breakout\"`, or `\"drive\"`).",
+        pub entry_name: String => "Name of the evaluated entry.",
+        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels.",
+        pub episodes: u32 => "Number of episodes evaluated.",
+        pub horizon: HorizonMetrics => "Axis 1 — horizon decay and motion fidelity.",
+        pub counterfactual: CounterfactualMetrics => "Axis 2 — counterfactual action sensitivity.",
+        pub entity_tracking: EntityTrackingMetrics => "Axis 3 — colour-signature entity tracking and object permanence.",
+        @opt pub reward_done: Option<RewardDoneMetrics> => "Axis 4 — reward and done calibration (absent when entry emits neither rewards nor dones).",
+    }
+    /// Aggregate summary across all environments evaluated in a [`WorldBenchReport`].
+    WorldBenchSummary {
+        pub mean_psnr: f64 => "Macro-average horizon mean PSNR (dB) across environments.",
+        pub mean_ssim: f64 => "Macro-average horizon mean SSIM across environments.",
+        pub mean_l1: f64 => "Macro-average horizon mean L1 error across environments.",
+        pub mean_mse: f64 => "Macro-average horizon mean MSE across environments.",
+        pub mean_motion_delta_l1: f64 => "Macro-average predicted temporal delta L1 across environments.",
+        pub mean_motion_delta_error: f64 => "Macro-average temporal delta error across environments.",
+        pub mean_copy_last_psnr: f64 => "Macro-average copy-last baseline PSNR (dB) across environments.",
+        pub mean_copy_last_delta_psnr: f64 => "Macro-average PSNR gain over copy-last across environments.",
+        @opt pub acs_accuracy: Option<f64> => "Macro-average counterfactual action-sensitivity accuracy across environments with eligible pairs.",
+        pub acs_divergence: f64 => "Macro-average counterfactual rollout divergence across environments.",
+        pub gt_divergence: f64 => "Macro-average ground-truth counterfactual divergence across environments.",
+        pub divergence_ratio: f64 => "Aggregate ratio `acs_divergence / gt_divergence` (`0.0` when `gt_divergence == 0.0`).",
+        @opt pub mean_centroid_err_px: Option<f64> => "Macro-average entity centroid error (pixels) across environments with at least one matched entity.",
+        pub presence_accuracy: f64 => "Macro-average entity presence F1 across environments.",
+        pub tracked_samples: u64 => "Total active entity-step observations evaluated across all environments.",
+        @opt pub reward_mae: Option<f64> => "Macro-average reward MAE across environments reporting rewards.",
+        @opt pub reward_rmse: Option<f64> => "Macro-average reward RMSE across environments reporting rewards.",
+        @opt pub nonzero_reward_sign_acc: Option<f64> => "Macro-average non-zero reward sign accuracy across environments with non-zero ground-truth rewards.",
+        @opt pub done_precision: Option<f64> => "Macro-average natural terminal (`DoneFlag::Terminated`) precision across environments reporting done flags.",
+        @opt pub done_recall: Option<f64> => "Macro-average natural terminal (`DoneFlag::Terminated`) recall across environments reporting done flags.",
+        @opt pub done_f1: Option<f64> => "Macro-average natural terminal (`DoneFlag::Terminated`) F1 across environments reporting done flags.",
+    }
+    /// Complete multi-environment 4-axis world-model benchmark report.
+    WorldBenchReport {
+        pub engine_version: u32 => "Engine version ([`WORLD_BENCH_ENGINE_VERSION`]) that produced this report.",
+        pub entry_name: String => "Name of the evaluated entry.",
+        pub config: WorldBenchConfig => "Configuration under which the suite was executed.",
+        pub envs: Vec<WorldEnvReport> => "Per-environment benchmark reports in configured order.",
+        pub summary: WorldBenchSummary => "Macro-averaged summary across all evaluated environments.",
+    }
 }
 
 impl HorizonStepMetrics {
+    pub(crate) fn from_values(step: u32, v: [f64; 8]) -> Self {
+        let [psnr, ssim, l1, mse, motion_delta_l1, motion_delta_error, copy_last_psnr, copy_last_delta_psnr] =
+            v.map(clean_f64);
+        Self {
+            step,
+            psnr,
+            ssim,
+            l1,
+            mse,
+            motion_delta_l1,
+            motion_delta_error,
+            copy_last_psnr,
+            copy_last_delta_psnr,
+        }
+    }
+
     fn as_f64s(&self) -> [f64; 8] {
         [
             self.psnr,
@@ -82,31 +176,6 @@ impl HorizonStepMetrics {
     pub fn is_finite(&self) -> bool {
         self.as_f64s().into_iter().all(f64::is_finite)
     }
-}
-
-/// Axis 1 — Horizon Decay & Motion Fidelity across steps `1..=H`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HorizonMetrics {
-    /// Per-step metrics for every rollout step `h = 1..=H`.
-    pub steps: Vec<HorizonStepMetrics>,
-    /// Summary anchor steps (`h` in `[1, 4, 8, 16, 32]` with `h <= H`).
-    pub anchors: Vec<HorizonStepMetrics>,
-    /// Mean PSNR (dB) across all horizon steps `1..=H`.
-    pub mean_psnr: f64,
-    /// Mean SSIM across all horizon steps `1..=H`.
-    pub mean_ssim: f64,
-    /// Mean pixel L1 error across all horizon steps `1..=H`.
-    pub mean_l1: f64,
-    /// Mean pixel MSE across all horizon steps `1..=H`.
-    pub mean_mse: f64,
-    /// Mean predicted temporal delta L1 across all horizon steps `1..=H`.
-    pub mean_motion_delta_l1: f64,
-    /// Mean temporal delta error against ground truth across all horizon steps `1..=H`.
-    pub mean_motion_delta_error: f64,
-    /// Mean copy-last baseline PSNR (dB) across all horizon steps `1..=H`.
-    pub mean_copy_last_psnr: f64,
-    /// Mean PSNR gain over copy-last (`mean_psnr - mean_copy_last_psnr`) across all horizon steps `1..=H`.
-    pub mean_copy_last_delta_psnr: f64,
 }
 
 impl HorizonMetrics {
@@ -133,18 +202,27 @@ impl HorizonMetrics {
                 *acc += v;
             }
         }
-        let m = sums.map(|v| clean_f64(v / n));
+        let [
+            mean_psnr,
+            mean_ssim,
+            mean_l1,
+            mean_mse,
+            mean_motion_delta_l1,
+            mean_motion_delta_error,
+            mean_copy_last_psnr,
+            mean_copy_last_delta_psnr,
+        ] = sums.map(|v| clean_f64(v / n));
         Self {
             steps,
             anchors,
-            mean_psnr: m[0],
-            mean_ssim: m[1],
-            mean_l1: m[2],
-            mean_mse: m[3],
-            mean_motion_delta_l1: m[4],
-            mean_motion_delta_error: m[5],
-            mean_copy_last_psnr: m[6],
-            mean_copy_last_delta_psnr: m[7],
+            mean_psnr,
+            mean_ssim,
+            mean_l1,
+            mean_mse,
+            mean_motion_delta_l1,
+            mean_motion_delta_error,
+            mean_copy_last_psnr,
+            mean_copy_last_delta_psnr,
         }
     }
 
@@ -156,27 +234,6 @@ impl HorizonMetrics {
     }
 }
 
-/// Axis 2 — Counterfactual Action Sensitivity (ACS).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CounterfactualMetrics {
-    /// Total number of paired counterfactual branches configured and evaluated.
-    pub pairs: u32,
-    /// Number of pairs whose ground-truth branches diverged (`gt_div > 0.0`) and were eligible for ACS accuracy.
-    pub eligible_pairs: u32,
-    /// Rollout length in steps per branch.
-    pub horizon: u32,
-    /// Fraction of eligible pairs where `L1(pred_1, gt_1) + L1(pred_2, gt_2) < L1(pred_1, gt_2) + L1(pred_2, gt_1)`.
-    /// Absent (`None`) when `eligible_pairs == 0`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acs_accuracy: Option<f64>,
-    /// Mean pixel L1 divergence between the entry's paired rollouts (`pred_1` vs `pred_2`).
-    pub acs_divergence: f64,
-    /// Mean pixel L1 divergence between the ground-truth paired rollouts (`gt_1` vs `gt_2`).
-    pub gt_divergence: f64,
-    /// Ratio `acs_divergence / gt_divergence` (`0.0` when `gt_divergence == 0.0`).
-    pub divergence_ratio: f64,
-}
-
 impl CounterfactualMetrics {
     /// Returns `true` if every floating-point field is finite.
     pub fn is_finite(&self) -> bool {
@@ -185,60 +242,12 @@ impl CounterfactualMetrics {
     }
 }
 
-/// Axis 3 — Entity Tracking & Object Permanence.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EntityTrackingMetrics {
-    /// Mean Euclidean centroid error in pixels across entity observations visible in both GT and prediction.
-    /// Absent (`None`) when `matched_samples == 0` so collapsed blank predictions never score `0.0` px.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mean_centroid_err_px: Option<f64>,
-    /// Precision of predicted entity presence (`TP / (TP + FP)`).
-    pub presence_precision: f64,
-    /// Recall of predicted entity presence (`TP / (TP + FN)`).
-    pub presence_recall: f64,
-    /// F1 score of object presence vs vanishing/hallucinating (`2 * TP / (2 * TP + FP + FN)`).
-    pub presence_accuracy: f64,
-    /// Number of active/visible entity-step observations evaluated (`TP + FN`).
-    pub tracked_samples: u64,
-    /// Number of entity-step observations matched in both GT and prediction (`TP`).
-    pub matched_samples: u64,
-}
-
 impl EntityTrackingMetrics {
     /// Returns `true` if every floating-point field is finite.
     pub fn is_finite(&self) -> bool {
         self.mean_centroid_err_px.is_none_or(f64::is_finite)
             && all_finite(&[self.presence_precision, self.presence_recall, self.presence_accuracy])
     }
-}
-
-/// Axis 4 — Reward & Done Calibration (populated when the entry emits rewards and/or done flags).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RewardDoneMetrics {
-    /// Number of rollout steps on which the entry emitted a reward prediction.
-    pub reward_samples: u64,
-    /// Number of reward-predicted steps whose ground-truth reward was non-zero.
-    pub nonzero_reward_samples: u64,
-    /// Number of rollout steps on which the entry emitted a done prediction.
-    pub done_samples: u64,
-    /// Mean absolute reward error.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reward_mae: Option<f64>,
-    /// Root mean squared reward error.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reward_rmse: Option<f64>,
-    /// Sign agreement accuracy on steps with non-zero ground-truth reward.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nonzero_reward_sign_acc: Option<f64>,
-    /// Precision of natural terminal (`DoneFlag::Terminated`) predictions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub done_precision: Option<f64>,
-    /// Recall of natural terminal (`DoneFlag::Terminated`) predictions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub done_recall: Option<f64>,
-    /// F1 score of natural terminal (`DoneFlag::Terminated`) predictions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub done_f1: Option<f64>,
 }
 
 impl RewardDoneMetrics {
@@ -259,28 +268,6 @@ impl RewardDoneMetrics {
     }
 }
 
-/// Complete 4-axis benchmark report for one environment (`arena`, `breakout`, or `drive`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorldEnvReport {
-    /// Canonical environment name (`"arena"`, `"breakout"`, or `"drive"`).
-    pub env: String,
-    /// Name of the evaluated entry.
-    pub entry_name: String,
-    /// Frame `[width, height]` in pixels.
-    pub resolution: [u32; 2],
-    /// Number of episodes evaluated.
-    pub episodes: u32,
-    /// Axis 1 — horizon decay and motion fidelity.
-    pub horizon: HorizonMetrics,
-    /// Axis 2 — counterfactual action sensitivity.
-    pub counterfactual: CounterfactualMetrics,
-    /// Axis 3 — colour-signature entity tracking and object permanence.
-    pub entity_tracking: EntityTrackingMetrics,
-    /// Axis 4 — reward and done calibration (absent when entry emits neither rewards nor dones).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reward_done: Option<RewardDoneMetrics>,
-}
-
 impl WorldEnvReport {
     /// Returns `true` if every floating-point field in this environment report is finite.
     pub fn is_finite(&self) -> bool {
@@ -289,61 +276,6 @@ impl WorldEnvReport {
             && self.entity_tracking.is_finite()
             && self.reward_done.as_ref().is_none_or(RewardDoneMetrics::is_finite)
     }
-}
-
-/// Aggregate summary across all environments evaluated in a [`WorldBenchReport`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorldBenchSummary {
-    /// Macro-average horizon mean PSNR (dB) across environments.
-    pub mean_psnr: f64,
-    /// Macro-average horizon mean SSIM across environments.
-    pub mean_ssim: f64,
-    /// Macro-average horizon mean L1 error across environments.
-    pub mean_l1: f64,
-    /// Macro-average horizon mean MSE across environments.
-    pub mean_mse: f64,
-    /// Macro-average predicted temporal delta L1 across environments.
-    pub mean_motion_delta_l1: f64,
-    /// Macro-average temporal delta error across environments.
-    pub mean_motion_delta_error: f64,
-    /// Macro-average copy-last baseline PSNR (dB) across environments.
-    pub mean_copy_last_psnr: f64,
-    /// Macro-average PSNR gain over copy-last across environments.
-    pub mean_copy_last_delta_psnr: f64,
-    /// Macro-average counterfactual action-sensitivity accuracy across environments with eligible pairs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acs_accuracy: Option<f64>,
-    /// Macro-average counterfactual rollout divergence across environments.
-    pub acs_divergence: f64,
-    /// Macro-average ground-truth counterfactual divergence across environments.
-    pub gt_divergence: f64,
-    /// Aggregate ratio `acs_divergence / gt_divergence` (`0.0` when `gt_divergence == 0.0`).
-    pub divergence_ratio: f64,
-    /// Macro-average entity centroid error (pixels) across environments with at least one matched entity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mean_centroid_err_px: Option<f64>,
-    /// Macro-average entity presence F1 across environments.
-    pub presence_accuracy: f64,
-    /// Total active entity-step observations evaluated across all environments.
-    pub tracked_samples: u64,
-    /// Macro-average reward MAE across environments reporting rewards.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reward_mae: Option<f64>,
-    /// Macro-average reward RMSE across environments reporting rewards.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reward_rmse: Option<f64>,
-    /// Macro-average non-zero reward sign accuracy across environments with non-zero ground-truth rewards.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nonzero_reward_sign_acc: Option<f64>,
-    /// Macro-average natural terminal (`DoneFlag::Terminated`) precision across environments reporting done flags.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub done_precision: Option<f64>,
-    /// Macro-average natural terminal (`DoneFlag::Terminated`) recall across environments reporting done flags.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub done_recall: Option<f64>,
-    /// Macro-average natural terminal (`DoneFlag::Terminated`) F1 across environments reporting done flags.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub done_f1: Option<f64>,
 }
 
 impl WorldBenchSummary {
@@ -419,21 +351,6 @@ impl WorldBenchSummary {
             && all_opt_finite(&[self.acs_accuracy, self.mean_centroid_err_px])
             && all_opt_finite(&self.reward_done_opts())
     }
-}
-
-/// Complete multi-environment 4-axis world-model benchmark report.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorldBenchReport {
-    /// Engine version ([`WORLD_BENCH_ENGINE_VERSION`]) that produced this report.
-    pub engine_version: u32,
-    /// Name of the evaluated entry.
-    pub entry_name: String,
-    /// Configuration under which the suite was executed.
-    pub config: WorldBenchConfig,
-    /// Per-environment benchmark reports in configured order.
-    pub envs: Vec<WorldEnvReport>,
-    /// Macro-averaged summary across all evaluated environments.
-    pub summary: WorldBenchSummary,
 }
 
 impl WorldBenchReport {

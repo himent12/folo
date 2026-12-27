@@ -84,28 +84,14 @@ pub use tracker_entry::{
     evaluate_tracker_comparison,
 };
 
-/// Errors returned by the 6-axis unified Vision-World benchmark suite.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OmniBenchError {
-    /// Invalid [`OmniBenchConfig`] or stress condition parameter.
-    Config(String),
-    /// Ground-truth environment creation or metric error.
-    Env(String),
-    /// Contestant ([`OmniEntry`]) failed or returned an invalid frame, timing, or non-finite scalar.
-    Entry(String),
-}
-
-impl std::fmt::Display for OmniBenchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            OmniBenchError::Config(msg) => write!(f, "invalid omni benchmark config: {msg}"),
-            OmniBenchError::Env(msg) => write!(f, "omni benchmark environment error: {msg}"),
-            OmniBenchError::Entry(msg) => write!(f, "omni benchmark entry error: {msg}"),
-        }
+crate::define_bench_error! {
+    /// Errors returned by the 6-axis unified Vision-World benchmark suite.
+    pub enum OmniBenchError ("omni") {
+        Config => "Invalid [`OmniBenchConfig`] or stress condition parameter.",
+        Env => "Ground-truth environment creation or metric error.",
+        Entry => "Contestant ([`OmniEntry`]) failed or returned an invalid frame, timing, or non-finite scalar.",
     }
 }
-
-impl std::error::Error for OmniBenchError {}
 
 /// Convenience result alias for `folo_bench::omni`.
 pub type Result<T> = std::result::Result<T, OmniBenchError>;

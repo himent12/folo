@@ -15,15 +15,49 @@ macro_rules! api_structs {
     ($(
         $(#[$meta:meta])*
         $([$($extra:ident),*])?
-        $name:ident {
-            $($(#[$fmeta:meta])* pub $field:ident: $ty:ty $(=> $doc:literal)?),* $(,)?
-        }
+        $name:ident { $($body:tt)* }
     )*) => {$(
-        #[derive(Clone, Debug, PartialEq, $($($extra,)*)? Serialize, Deserialize)]
-        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-        $(#[$meta])*
-        pub struct $name { $($(#[$fmeta])* $(#[doc = $doc])? pub $field: $ty,)* }
+        api_structs!(@s [$(#[$meta])*] [$($($extra,)*)?] $name [] $($body)*);
     )*};
+    (@s [$($meta:tt)*] [$($extra:tt)*] $name:ident [$($out:tt)*]) => {
+        #[derive(Clone, Debug, PartialEq, $($extra)* Serialize, Deserialize)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        $($meta)*
+        pub struct $name { $($out)* }
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @opt $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* #[serde(default, skip_serializing_if = "Option::is_none")] $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @vec $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* #[serde(default, skip_serializing_if = "Vec::is_empty")] $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @flag $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* #[serde(default, skip_serializing_if = "std::ops::Not::not")] $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @def($fn:literal) $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* #[serde(default = $fn)] $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @def $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* #[serde(default)] $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @fin $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* #[serde(serialize_with = "finite_f64::serialize", deserialize_with = "finite_f64::deserialize")] $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @def_fin $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* #[serde(default, serialize_with = "finite_f64::serialize", deserialize_with = "finite_f64::deserialize")] $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @fin_opt $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* #[serde(default, serialize_with = "finite_opt_f64::serialize", deserialize_with = "finite_opt_f64::deserialize")] $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @fin_opt32 $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* #[serde(default, serialize_with = "finite_opt_f32::serialize", deserialize_with = "finite_opt_f32::deserialize")] $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @def_ser($ser:literal, $de:literal) $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* #[serde(default, serialize_with = $ser, deserialize_with = $de)] $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] $(#[$fm:meta])* pub $f:ident: $t:ty $(=> $d:literal)? $(, $($r:tt)*)?) => {
+        api_structs!(@s $m $e $n [$($o)* $(#[$fm])* $(#[doc = $d])? pub $f: $t,] $($($r)*)?);
+    };
 }
 
 // A wire name beside each variant generates its serde rename and the string
@@ -169,6 +203,62 @@ pub use system::*;
 pub use throughput::*;
 pub use validation::*;
 pub use world::*;
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::fmt::Debug;
+
+    use serde::{Serialize, de::DeserializeOwned};
+    use serde_json::json;
+
+    pub(crate) fn assert_wire_enum<T>(
+        pairs: &[(T, &str)],
+        all: &[T],
+        as_str: fn(T) -> &'static str,
+        parse: fn(&str) -> Option<T>,
+    ) where
+        T: Copy + Debug + PartialEq + Serialize + DeserializeOwned,
+    {
+        assert_eq!(pairs.len(), all.len());
+        for &(v, wire) in pairs {
+            assert_eq!((as_str(v), parse(wire)), (wire, Some(v)));
+            assert_eq!(serde_json::to_value(v).unwrap(), json!(wire));
+            assert_eq!(serde_json::from_value::<T>(json!(wire)).unwrap(), v);
+        }
+    }
+
+    pub(crate) fn assert_roundtrip<T: Debug + PartialEq + Serialize + DeserializeOwned>(v: &T) -> T {
+        let back: T = serde_json::from_str(&serde_json::to_string(v).unwrap()).unwrap();
+        assert_eq!(&back, v);
+        back
+    }
+
+    pub(crate) fn assert_json_rt<T: Debug + PartialEq + Serialize + DeserializeOwned>(
+        val: serde_json::Value,
+    ) -> T {
+        let parsed: T = serde_json::from_value(val).unwrap();
+        assert_roundtrip(&parsed)
+    }
+
+    macro_rules! check_wire_enums {
+        ($($ty:ty => [$(($v:ident, $s:literal)),* $(,)?]);* $(;)?) => {$(
+            crate::test_util::assert_wire_enum(&[$( (<$ty>::$v, $s) ),*], &<$ty>::ALL, <$ty>::as_str, <$ty>::parse);
+        )*};
+    }
+    pub(crate) use check_wire_enums;
+
+    #[cfg(feature = "schema")]
+    pub(crate) fn schema_json<T: schemars::JsonSchema>() -> String {
+        serde_json::to_value(schemars::schema_for!(T)).unwrap().to_string()
+    }
+
+    #[cfg(feature = "schema")]
+    macro_rules! check_schemas {
+        ($($ty:ty),* $(,)?) => { $(let _ = crate::test_util::schema_json::<$ty>();)* };
+    }
+    #[cfg(feature = "schema")]
+    pub(crate) use check_schemas;
+}
 
 #[cfg(test)]
 mod tests;

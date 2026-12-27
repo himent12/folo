@@ -132,14 +132,15 @@ fn evaluate_omni_calibration_determinism_threads_and_serde() {
     let copy_1 = assert_thread_deterministic(&[4], &|| {
         evaluate_omni_calibration(&cfg, &mut CopyLastOmniEntry::new()).unwrap()
     });
+    let c = copy_1;
     assert_eq!(
         (
-            copy_1.detect_samples,
-            copy_1.forecast_samples,
-            copy_1.ood_auroc,
-            copy_1.forecast_ece_mean,
-            copy_1.forecast_brier_mean,
-            copy_1.forecast_horizon_coverage,
+            c.detect_samples,
+            c.forecast_samples,
+            c.ood_auroc,
+            c.forecast_ece_mean,
+            c.forecast_brier_mean,
+            c.forecast_horizon_coverage
         ),
         (0, 0, None, None, None, 0.0)
     );
@@ -152,14 +153,9 @@ fn evaluate_omni_calibration_determinism_threads_and_serde() {
 
     // Single-episode fallback donor and empty forecast_horizons work cleanly.
     let cfg_1ep = OmniBenchConfig { episodes: 1, forecast_horizons: Vec::new(), ..fast_cal_config("arena") };
-    let rep_1ep = evaluate_omni_calibration(&cfg_1ep, &mut OmniOracleEntry::new()).unwrap();
+    let r = evaluate_omni_calibration(&cfg_1ep, &mut OmniOracleEntry::new()).unwrap();
     assert_eq!(
-        (
-            rep_1ep.forecast_ece_mean,
-            rep_1ep.forecast_brier_mean,
-            rep_1ep.forecast_samples,
-            rep_1ep.forecast_horizon_coverage,
-        ),
+        (r.forecast_ece_mean, r.forecast_brier_mean, r.forecast_samples, r.forecast_horizon_coverage),
         (None, None, 0, 0.0)
     );
 }
@@ -169,17 +165,11 @@ fn prior_mismatch_ood_probe_abstention_and_validation() {
     let cfg = fast_cal_config("arena");
 
     // 1. Uncertainty-aware abstaining entry: perfect OOD separation + zero harm on scene cut.
-    let rep_good = evaluate_omni_calibration(&cfg, &mut uncertainty_probe_entry(true, false)).unwrap();
+    let g = evaluate_omni_calibration(&cfg, &mut uncertainty_probe_entry(true, false)).unwrap();
+    assert_eq!((g.detect_ece, g.detect_brier, g.ood_auroc), (0.0, 0.0, Some(1.0)));
     assert_eq!(
-        (
-            rep_good.detect_ece,
-            rep_good.detect_brier,
-            rep_good.ood_auroc,
-            rep_good.prior_mismatch_temporal_map50,
-            rep_good.prior_mismatch_stateless_map50,
-            rep_good.prior_mismatch_delta_map50,
-        ),
-        (0.0, 0.0, Some(1.0), 1.0, 1.0, 0.0)
+        (g.prior_mismatch_temporal_map50, g.prior_mismatch_stateless_map50, g.prior_mismatch_delta_map50),
+        (1.0, 1.0, 0.0)
     );
 
     // 2. Overconfident / blindly prior-trusting entry: non-zero ECE/Brier/AURC, chance AUROC, negative delta.

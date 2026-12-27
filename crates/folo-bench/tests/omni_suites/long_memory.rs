@@ -5,7 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::common::{
-    WrapOmni, assert_close_f64, assert_json_roundtrip, assert_omni_config_err, assert_thread_deterministic,
+    WrapOmni, assert_bad_cfgs, assert_close_f64, assert_json_roundtrip, assert_omni_config_err,
+    assert_thread_deterministic,
 };
 use folo_bench::omni::{
     CopyLastOmniEntry, DEFAULT_LONG_MEMORY_DURATIONS, LONG_MEMORY_BENCH_VERSION, LongMemoryConfig,
@@ -87,7 +88,12 @@ fn full_30s_memory_curves_separate_stateless_short_buffer_and_persistent_oracle(
 
         // 1. Stateless baseline: 0% in-occlusion recall/mAP and 0% re-ID, 1.0 reappearance mAP@50.
         assert_eq!(stateless.half_life_frames, None);
-        for h in &stateless.horizons {
+        for (h, want) in stateless
+            .horizons
+            .iter()
+            .map(|h| (h, (0.0, 0.0, 0.0, 1.0, None)))
+            .chain(persistent.horizons.iter().map(|h| (h, (1.0, 1.0, 1.0, 1.0, Some(0.0)))))
+        {
             assert_eq!(
                 (
                     h.in_occlusion_recall_iou50,
@@ -96,7 +102,7 @@ fn full_30s_memory_curves_separate_stateless_short_buffer_and_persistent_oracle(
                     h.reappearance_map50,
                     h.mean_occlusion_center_err_norm
                 ),
-                (0.0, 0.0, 0.0, 1.0, None),
+                want,
                 "{regime:?}/{occluder:?} D={}",
                 h.duration_frames
             );
@@ -104,8 +110,11 @@ fn full_30s_memory_curves_separate_stateless_short_buffer_and_persistent_oracle(
         }
 
         // 2. Short-buffer baseline (max_age = 30): 100% re-ID at 1s, 0% at 5s/10s/30s -> half_life = 90.0.
-        assert_eq!(short.half_life_frames, Some(90.0), "{regime:?}/{occluder:?}");
-        assert_eq!(short.horizons[0].reappearance_reid_rate, 1.0, "{regime:?}/{occluder:?}");
+        assert_eq!(
+            (short.half_life_frames, short.horizons[0].reappearance_reid_rate),
+            (Some(90.0), 1.0),
+            "{regime:?}/{occluder:?}"
+        );
         for h in &short.horizons[1..] {
             assert_eq!(
                 (h.reappearance_reid_rate, h.reappearance_map50),
@@ -125,23 +134,7 @@ fn full_30s_memory_curves_separate_stateless_short_buffer_and_persistent_oracle(
                 );
             }
         }
-
-        // 3. Persistent-slot oracle baseline: 100% across all horizons up to 900 frames (30s).
         assert_eq!(persistent.half_life_frames, None);
-        for h in &persistent.horizons {
-            assert_eq!(
-                (
-                    h.in_occlusion_recall_iou50,
-                    h.in_occlusion_map50,
-                    h.reappearance_reid_rate,
-                    h.reappearance_map50,
-                    h.mean_occlusion_center_err_norm
-                ),
-                (1.0, 1.0, 1.0, 1.0, Some(0.0)),
-                "{regime:?}/{occluder:?} D={}",
-                h.duration_frames
-            );
-        }
 
         assert_ne!(stateless.fingerprint, short.fingerprint);
         assert_ne!(short.fingerprint, persistent.fingerprint);
@@ -411,36 +404,40 @@ fn adapter_and_duplicate_id_sanitization_plus_small_resolution_support() {
 #[test]
 fn config_validation_rejects_invalid_and_oversized_inputs() {
     let base = LongMemoryConfig::default();
-    let invalid = [
-        LongMemoryConfig { fps: 0.0, ..base.clone() },
-        LongMemoryConfig { fps: -30.0, ..base.clone() },
-        LongMemoryConfig { fps: f64::NAN, ..base.clone() },
-        LongMemoryConfig { fps: f64::INFINITY, ..base.clone() },
-        LongMemoryConfig { fps: f64::MIN_POSITIVE * 1e-300, ..base.clone() }, // duration_secs -> Inf
-        LongMemoryConfig { durations: vec![], ..base.clone() },
-        LongMemoryConfig { durations: vec![0, 30], ..base.clone() },
-        LongMemoryConfig { durations: vec![30, 30], ..base.clone() },
-        LongMemoryConfig { durations: vec![u32::MAX], ..base.clone() }, // target history OOM
-        LongMemoryConfig {
-            resolution: [1024, 1024],
-            warmup_frames: 100,
-            reappear_frames: 100,
-            episodes: 100,
-            ..base.clone()
-        },
-        LongMemoryConfig { resolution: [16, 64], ..base.clone() },
-        LongMemoryConfig { resolution: [64, 16], ..base.clone() },
-        LongMemoryConfig { resolution: [2048, 64], ..base.clone() },
-        LongMemoryConfig { warmup_frames: 3, ..base.clone() },
-        LongMemoryConfig { reappear_frames: 2, ..base.clone() },
-        LongMemoryConfig { num_objects: 0, ..base.clone() },
-        LongMemoryConfig { num_objects: 9, ..base.clone() },
-        LongMemoryConfig { resolution: [32, 32], num_objects: 8, ..base.clone() },
-        LongMemoryConfig { episodes: 0, ..base.clone() },
-    ];
     let mut entry = StatelessMemoryBaseline::new();
-    for bad in invalid {
-        assert_omni_config_err(evaluate_long_memory(&bad, &mut entry), &format!("{bad:?}"));
-    }
+    assert_bad_cfgs(
+        &base,
+        &[
+            |c| c.fps = 0.0,
+            |c| c.fps = -30.0,
+            |c| c.fps = f64::NAN,
+            |c| c.fps = f64::INFINITY,
+            |c| c.fps = f64::MIN_POSITIVE * 1e-300,
+            |c| c.durations.clear(),
+            |c| c.durations = vec![0, 30],
+            |c| c.durations = vec![30, 30],
+            |c| c.durations = vec![u32::MAX],
+            |c| {
+                c.resolution = [1024, 1024];
+                c.warmup_frames = 100;
+                c.reappear_frames = 100;
+                c.episodes = 100;
+            },
+            |c| c.resolution = [16, 64],
+            |c| c.resolution = [64, 16],
+            |c| c.resolution = [2048, 64],
+            |c| c.warmup_frames = 3,
+            |c| c.reappear_frames = 2,
+            |c| c.num_objects = 0,
+            |c| c.num_objects = 9,
+            |c| {
+                c.resolution = [32, 32];
+                c.num_objects = 8;
+            },
+            |c| c.episodes = 0,
+        ],
+        |bad| evaluate_long_memory(bad, &mut entry),
+        assert_omni_config_err,
+    );
     assert_omni_config_err(generate_long_memory_episode(&base, 0, 0), "duration=0");
 }

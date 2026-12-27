@@ -231,45 +231,27 @@ pub(super) fn build_episode(
             .collect()
     };
 
-    match cfg.regime {
+    let (visible_base, warmup, occluded_targets, reappear_sets) = match cfg.regime {
         LongMemoryRegime::StationaryHidden => {
             let x_span = cx1.saturating_sub(cx0 + s);
             let xs: Vec<f32> = (0..cfg.num_objects)
                 .map(|_| (cx0 + if x_span > 0 { rng.below((x_span + 1) as u64) as usize } else { 0 }) as f32)
                 .collect();
-            let visible_targets = snapshot(&xs, false);
-            let hidden_targets = snapshot(&xs, true);
-            let visible_img = render_targets_on(&bg_canvas, &visible_targets);
-            let warmup = vec![
-                LongMemoryFrame { image: visible_img, targets: visible_targets.clone() };
-                cfg.warmup_frames
-            ];
-            let occluded_targets = vec![hidden_targets; duration_frames as usize];
-
-            let mut reap_targets = visible_targets;
-            if let Some(dist) = pick_reappearance_distractor(
-                w,
-                h,
-                s,
-                std::slice::from_ref(&reap_targets),
-                cfg.num_objects as u32,
-            ) {
-                reap_targets.push(dist);
-            }
-            let reap_img = render_targets_on(&bg_canvas, &reap_targets);
-            let reappear =
-                vec![LongMemoryFrame { image: reap_img, targets: reap_targets }; cfg.reappear_frames];
-
-            LongMemoryEpisode { warmup, occluded_frame, occluded_targets, reappear, occluder_rect }
+            let (vis, hid) = (snapshot(&xs, false), snapshot(&xs, true));
+            let warmup =
+                vec![
+                    LongMemoryFrame { image: render_targets_on(&bg_canvas, &vis), targets: vis.clone() };
+                    cfg.warmup_frames
+                ];
+            (bg_canvas, warmup, vec![hid; duration_frames as usize], vec![vis])
         }
         LongMemoryRegime::MovingBehindOccluder => {
             let (bound_min_u, bound_max_u) = match cfg.occluder {
                 LongMemoryOccluder::FixedCurtain => (cx0, cx1.saturating_sub(s).max(cx0)),
                 LongMemoryOccluder::FullBlackout => (0, w.saturating_sub(s)),
             };
-            let (x_min, x_max) = (bound_min_u as f32, bound_max_u as f32);
-            let x_span = bound_max_u.saturating_sub(bound_min_u);
-
+            let (x_min, x_max, x_span) =
+                (bound_min_u as f32, bound_max_u as f32, bound_max_u.saturating_sub(bound_min_u));
             let (mut cur_x, mut cur_vx) =
                 (Vec::with_capacity(cfg.num_objects), Vec::with_capacity(cfg.num_objects));
             for _ in 0..cfg.num_objects {
@@ -278,7 +260,6 @@ pub(super) fn build_episode(
                 cur_x.push((bound_min_u + offset) as f32);
                 cur_vx.push(if x_max > x_min { dir } else { 0.0 });
             }
-
             let mut visible_base = bg_canvas;
             if cfg.occluder == LongMemoryOccluder::FixedCurtain {
                 if cx0 > 0 {
@@ -288,49 +269,49 @@ pub(super) fn build_episode(
                     fill_rect_rgb(&mut visible_base.data, w, h, cx1, 0, cx1 + 1, h, RAIL_COLOR);
                 }
             }
-
             let advance = |xs: &mut [f32], vxs: &mut [f32]| {
                 for i in 0..xs.len() {
                     (xs[i], vxs[i]) = step_reflect_1d(xs[i], vxs[i], x_min, x_max);
                 }
             };
-
-            let mut warmup = Vec::with_capacity(cfg.warmup_frames);
-            for k in 0..cfg.warmup_frames {
-                if k > 0 {
-                    advance(&mut cur_x, &mut cur_vx);
-                }
-                let targets = snapshot(&cur_x, false);
-                warmup.push(LongMemoryFrame { image: render_targets_on(&visible_base, &targets), targets });
-            }
-
+            let warmup = (0..cfg.warmup_frames)
+                .map(|k| {
+                    if k > 0 {
+                        advance(&mut cur_x, &mut cur_vx);
+                    }
+                    let targets = snapshot(&cur_x, false);
+                    LongMemoryFrame { image: render_targets_on(&visible_base, &targets), targets }
+                })
+                .collect();
             let occluded_targets = (0..duration_frames)
                 .map(|_| {
                     advance(&mut cur_x, &mut cur_vx);
                     snapshot(&cur_x, true)
                 })
                 .collect();
-
-            let reappear_sets: Vec<_> = (0..cfg.reappear_frames)
+            let reappear_sets = (0..cfg.reappear_frames)
                 .map(|_| {
                     advance(&mut cur_x, &mut cur_vx);
                     snapshot(&cur_x, false)
                 })
                 .collect();
-            let distractor = pick_reappearance_distractor(w, h, s, &reappear_sets, cfg.num_objects as u32);
-            let reappear = reappear_sets
-                .into_iter()
-                .map(|mut targets| {
-                    if let Some(d) = distractor {
-                        targets.push(d);
-                    }
-                    LongMemoryFrame { image: render_targets_on(&visible_base, &targets), targets }
-                })
-                .collect();
-
-            LongMemoryEpisode { warmup, occluded_frame, occluded_targets, reappear, occluder_rect }
+            (visible_base, warmup, occluded_targets, reappear_sets)
         }
+    };
+    let distractor = pick_reappearance_distractor(w, h, s, &reappear_sets, cfg.num_objects as u32);
+    let mut reappear: Vec<LongMemoryFrame> = reappear_sets
+        .into_iter()
+        .map(|mut targets| {
+            if let Some(d) = distractor {
+                targets.push(d);
+            }
+            LongMemoryFrame { image: render_targets_on(&visible_base, &targets), targets }
+        })
+        .collect();
+    if cfg.regime == LongMemoryRegime::StationaryHidden {
+        reappear = vec![reappear.pop().unwrap(); cfg.reappear_frames];
     }
+    LongMemoryEpisode { warmup, occluded_frame, occluded_targets, reappear, occluder_rect }
 }
 
 fn render_targets_on(canvas: &Image, targets: &[LongMemoryTarget]) -> Image {

@@ -6,14 +6,16 @@ use folo_data::world::{EntityState, StepOut, track_entities_by_color};
 use crate::world::report::{EntityTrackingMetrics, clean_f64};
 
 // Canonical entity colours matching `crates/folo-data/src/world/env/{arena,breakout,drive}.rs`.
-const ARENA_PLAYER_RGB: [u8; 3] = [30, 225, 245];
-const ARENA_STAR_RGB: [u8; 3] = [250, 210, 35];
-const ARENA_OBSTACLE_RGB: [u8; 3] = [115, 130, 150];
-const BREAKOUT_PADDLE_RGB: [u8; 3] = [30, 220, 240];
-const BREAKOUT_BALL_RGB: [u8; 3] = [250, 240, 180];
-const DRIVE_CAR_RGB: [u8; 3] = [245, 85, 40];
-const DRIVE_GATE_ACTIVE_RGB: [u8; 3] = [35, 225, 235];
-const DRIVE_HAZARD_RGB: [u8; 3] = [245, 215, 35];
+const CANONICAL_COLORS: &[(&str, &str, [u8; 3])] = &[
+    ("arena", "player", [30, 225, 245]),
+    ("arena", "star", [250, 210, 35]),
+    ("arena", "obstacle", [115, 130, 150]),
+    ("breakout", "paddle", [30, 220, 240]),
+    ("breakout", "ball", [250, 240, 180]),
+    ("drive", "car", [245, 85, 40]),
+    ("drive", "checkpoint", [35, 225, 235]),
+    ("drive", "hazard", [245, 215, 35]),
+];
 
 #[derive(Default)]
 pub(crate) struct EntityStepCounts {
@@ -92,27 +94,14 @@ pub(crate) fn score_step_entities_impl(
 
 pub(crate) fn finalize_entity_tracking(counts: EntityStepCounts) -> EntityTrackingMetrics {
     let EntityStepCounts { tp, fp, fn_count, centroid_err_sum: err_sum } = counts;
-    let precision = if tp + fp > 0 {
-        tp as f64 / (tp + fp) as f64
-    } else if fn_count == 0 {
-        1.0
-    } else {
-        0.0
-    };
-    let recall = if tp + fn_count > 0 {
-        tp as f64 / (tp + fn_count) as f64
-    } else if fp == 0 {
-        1.0
-    } else {
-        0.0
+    let ratio = |num: u64, den: u64, other: u64| {
+        if den > 0 { num as f64 / den as f64 } else { f64::from(u8::from(other == 0)) }
     };
     let f1 = if 2 * tp + fp + fn_count > 0 { (2 * tp) as f64 / (2 * tp + fp + fn_count) as f64 } else { 1.0 };
-    let mean_err = (tp > 0).then(|| clean_f64(err_sum / tp as f64));
-
     EntityTrackingMetrics {
-        mean_centroid_err_px: mean_err,
-        presence_precision: clean_f64(precision),
-        presence_recall: clean_f64(recall),
+        mean_centroid_err_px: (tp > 0).then(|| clean_f64(err_sum / tp as f64)),
+        presence_precision: clean_f64(ratio(tp, tp + fp, fn_count)),
+        presence_recall: clean_f64(ratio(tp, tp + fn_count, fp)),
         presence_accuracy: clean_f64(f1),
         tracked_samples: tp + fn_count,
         matched_samples: tp,
@@ -142,17 +131,10 @@ fn canonical_probe_entities(env_name: &str, entities: &[EntityState]) -> Vec<Ent
     entities
         .iter()
         .map(|e| {
-            let color_rgb = match (env_name, e.kind.as_str()) {
-                ("arena", "player") => ARENA_PLAYER_RGB,
-                ("arena", "star") => ARENA_STAR_RGB,
-                ("arena", "obstacle") => ARENA_OBSTACLE_RGB,
-                ("breakout", "paddle") => BREAKOUT_PADDLE_RGB,
-                ("breakout", "ball") => BREAKOUT_BALL_RGB,
-                ("drive", "car") => DRIVE_CAR_RGB,
-                ("drive", "checkpoint") => DRIVE_GATE_ACTIVE_RGB,
-                ("drive", "hazard") => DRIVE_HAZARD_RGB,
-                _ => e.color_rgb,
-            };
+            let color_rgb = CANONICAL_COLORS
+                .iter()
+                .find(|&&(env, k, _)| env == env_name && k == e.kind)
+                .map_or(e.color_rgb, |&(_, _, rgb)| rgb);
             EntityState { color_rgb, active: true, ..e.clone() }
         })
         .collect()

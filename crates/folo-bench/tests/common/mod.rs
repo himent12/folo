@@ -64,6 +64,21 @@ pub fn assert_omni_entry_err<T>(res: OmniResult<T>, ctx: &str) {
     assert!(matches!(res, Err(OmniBenchError::Entry(_))), "{ctx}: expected Entry error, got {:?}", res.err());
 }
 
+/// Applies each mutator to a clone of `base`, runs `eval`, and verifies via `check`.
+#[track_caller]
+pub fn assert_bad_cfgs<C: Clone + Debug, R>(
+    base: &C,
+    mutators: &[fn(&mut C)],
+    mut eval: impl FnMut(&C) -> R,
+    check: impl Fn(R, &str),
+) {
+    for (i, mutate) in mutators.iter().enumerate() {
+        let mut bad = base.clone();
+        mutate(&mut bad);
+        check(eval(&bad), &format!("case {i}: {bad:?}"));
+    }
+}
+
 /// Stable 64-bit FNV-1a digest over raw bytes.
 pub fn fnv64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
@@ -104,11 +119,21 @@ pub struct WrapOmni {
     opts: WrapOpts,
 }
 
-macro_rules! hook_setter {
-    ($fn_name:ident, $field:ident, ($($arg:ty),*) -> $ret:ty) => {
-        pub fn $fn_name(mut self, f: impl FnMut(&mut dyn OmniEntry, $($arg),*) -> $ret + 'static) -> Self {
-            self.opts.$field = Some(Rc::new(RefCell::new(f)));
+macro_rules! wrap_setters {
+    ($(opt $fn:ident($v:ty) => $f:ident;)* $(hook $hfn:ident($($arg:ty),*) -> $ret:ty;)*) => {
+        $(pub fn $fn(mut self, v: $v) -> Self { self.opts.$f = Some(v.into()); self })*
+        $(pub fn $hfn(mut self, f: impl FnMut(&mut dyn OmniEntry, $($arg),*) -> $ret + 'static) -> Self {
+            self.opts.$hfn = Some(Rc::new(RefCell::new(f)));
             self
+        })*
+    };
+}
+
+macro_rules! delegate_hook {
+    ($self:expr, $hook:ident, $method:ident ($($arg:expr),*)) => {
+        match &$self.opts.$hook {
+            Some(f) => (f.borrow_mut())($self.inner.as_mut(), $($arg),*),
+            None => $self.inner.$method($($arg),*),
         }
     };
 }
@@ -117,42 +142,25 @@ impl WrapOmni {
     pub fn new(inner: impl OmniEntry + 'static) -> Self {
         Self { inner: Box::new(inner), allow_fork: true, opts: WrapOpts::default() }
     }
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.opts.name = Some(name.into());
-        self
-    }
-    pub fn with_detect_ms(mut self, ms: f64) -> Self {
-        self.opts.detect_ms = Some(ms);
-        self
-    }
-    pub fn with_step_ms(mut self, ms: f64) -> Self {
-        self.opts.step_ms = Some(ms);
-        self
-    }
-    pub fn with_supports_passive(mut self, v: bool) -> Self {
-        self.opts.supports_passive = Some(v);
-        self
-    }
     pub fn without_fork(mut self) -> Self {
         self.allow_fork = false;
         self
     }
-    pub fn with_uncertainty(mut self, cell: Rc<Cell<Option<f64>>>) -> Self {
-        self.opts.last_unc = Some(cell);
-        self
+    wrap_setters! {
+        opt with_name(impl Into<String>) => name;
+        opt with_detect_ms(f64) => detect_ms;
+        opt with_step_ms(f64) => step_ms;
+        opt with_supports_passive(bool) => supports_passive;
+        opt with_uncertainty(Rc<Cell<Option<f64>>>) => last_unc;
+        hook on_detect(&Image) -> OmniResult<(Vec<Detection>, f64)>;
+        hook on_reset(&WorldRolloutContext) -> OmniResult<()>;
+        hook on_reset_passive(&WorldRolloutContext) -> OmniResult<()>;
+        hook on_observe(&Image, Option<&Action>) -> OmniResult<Vec<Detection>>;
+        hook on_observe_tracked(&Image, Option<&Action>) -> OmniResult<Option<Vec<TrackedDetection>>>;
+        hook on_rollout(&Action) -> OmniResult<OmniStepOut>;
+        hook on_auto_rollout() -> OmniResult<Option<OmniStepOut>>;
+        hook on_plan(&WorldRolloutContext, &str) -> OmniResult<Option<(Action, f64)>>;
     }
-    hook_setter!(on_detect, on_detect, (&Image) -> OmniResult<(Vec<Detection>, f64)>);
-    hook_setter!(on_reset, on_reset, (&WorldRolloutContext) -> OmniResult<()>);
-    hook_setter!(on_reset_passive, on_reset_passive, (&WorldRolloutContext) -> OmniResult<()>);
-    hook_setter!(on_observe, on_observe, (&Image, Option<&Action>) -> OmniResult<Vec<Detection>>);
-    hook_setter!(
-        on_observe_tracked,
-        on_observe_tracked,
-        (&Image, Option<&Action>) -> OmniResult<Option<Vec<TrackedDetection>>>
-    );
-    hook_setter!(on_rollout, on_rollout, (&Action) -> OmniResult<OmniStepOut>);
-    hook_setter!(on_auto_rollout, on_auto_rollout, () -> OmniResult<Option<OmniStepOut>>);
-    hook_setter!(on_plan, on_plan, (&WorldRolloutContext, &str) -> OmniResult<Option<(Action, f64)>>);
 }
 
 impl OmniEntry for WrapOmni {
@@ -160,17 +168,11 @@ impl OmniEntry for WrapOmni {
         self.opts.name.as_deref().unwrap_or_else(|| self.inner.name())
     }
     fn detect_static(&mut self, frame: &Image) -> OmniResult<(Vec<Detection>, f64)> {
-        let (dets, ms) = match &self.opts.on_detect {
-            Some(f) => (f.borrow_mut())(self.inner.as_mut(), frame)?,
-            None => self.inner.detect_static(frame)?,
-        };
+        let (dets, ms) = delegate_hook!(self, on_detect, detect_static(frame))?;
         Ok((dets, self.opts.detect_ms.unwrap_or(ms)))
     }
     fn reset(&mut self, ctx: &WorldRolloutContext) -> OmniResult<()> {
-        match &self.opts.on_reset {
-            Some(f) => (f.borrow_mut())(self.inner.as_mut(), ctx),
-            None => self.inner.reset(ctx),
-        }
+        delegate_hook!(self, on_reset, reset(ctx))
     }
     fn reset_passive(&mut self, ctx: &WorldRolloutContext) -> OmniResult<()> {
         if let Some(f) = &self.opts.on_reset_passive {
@@ -185,36 +187,24 @@ impl OmniEntry for WrapOmni {
         self.opts.supports_passive.unwrap_or_else(|| self.inner.supports_passive_stress())
     }
     fn step_observe(&mut self, frame: &Image, prev: Option<&Action>) -> OmniResult<Vec<Detection>> {
-        match &self.opts.on_observe {
-            Some(f) => (f.borrow_mut())(self.inner.as_mut(), frame, prev),
-            None => self.inner.step_observe(frame, prev),
-        }
+        delegate_hook!(self, on_observe, step_observe(frame, prev))
     }
     fn step_observe_tracked(
         &mut self,
         frame: &Image,
         prev: Option<&Action>,
     ) -> OmniResult<Option<Vec<TrackedDetection>>> {
-        match &self.opts.on_observe_tracked {
-            Some(f) => (f.borrow_mut())(self.inner.as_mut(), frame, prev),
-            None => self.inner.step_observe_tracked(frame, prev),
-        }
+        delegate_hook!(self, on_observe_tracked, step_observe_tracked(frame, prev))
     }
     fn step_rollout(&mut self, action: &Action) -> OmniResult<OmniStepOut> {
-        let mut out = match &self.opts.on_rollout {
-            Some(f) => (f.borrow_mut())(self.inner.as_mut(), action)?,
-            None => self.inner.step_rollout(action)?,
-        };
+        let mut out = delegate_hook!(self, on_rollout, step_rollout(action))?;
         if let Some(ms) = self.opts.step_ms {
             out.step_ms = ms;
         }
         Ok(out)
     }
     fn step_rollout_autonomous(&mut self) -> OmniResult<Option<OmniStepOut>> {
-        match &self.opts.on_auto_rollout {
-            Some(f) => (f.borrow_mut())(self.inner.as_mut()),
-            None => self.inner.step_rollout_autonomous(),
-        }
+        delegate_hook!(self, on_auto_rollout, step_rollout_autonomous())
     }
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {
         self.allow_fork.then(|| self.inner.fork()).flatten().map(|inner| {
@@ -226,10 +216,7 @@ impl OmniEntry for WrapOmni {
         ctx: &WorldRolloutContext,
         env_name: &str,
     ) -> OmniResult<Option<(Action, f64)>> {
-        match &self.opts.on_plan {
-            Some(f) => (f.borrow_mut())(self.inner.as_mut(), ctx, env_name),
-            None => self.inner.plan_action(ctx, env_name),
-        }
+        delegate_hook!(self, on_plan, plan_action(ctx, env_name))
     }
     fn last_uncertainty(&self) -> Option<f64> {
         self.opts.last_unc.as_ref().map_or_else(|| self.inner.last_uncertainty(), |c| c.get())
