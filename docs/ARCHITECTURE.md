@@ -109,7 +109,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-cloud | cloud compute providers behind one trait | api, client | `Provider`, `providers()`, `runpod`, `colab`, `gcp`, `remote`, `bootstrap` | [CLOUD.md](CLOUD.md), [README](../crates/folo-cloud/README.md) |
 | folo-mcp | the MCP server (rmcp, stdio) over the server's `Store`; the labeling and benchmark operations `folo label` and `folo bench` share | api, client, data, nn, omni, server, world | `build`, `serve_stdio`, `Backend`, `proxy::HttpStore`, `label::Labels`, `bench::Benchmarks` | [MCP.md](MCP.md), [README](../crates/folo-mcp/README.md) |
 | folo-cli | the `folo` binary | api, bench, client, core, data, gpu, mcp, nn, omni, server, vision, world | `cli::Command`, `main.rs` (`run`) | [CLI.md](CLI.md), [README](../crates/folo-cli/README.md) |
-| folo-test-support | test-only helpers (a dev-dependency) | none | `TestDir`, `TestFile`, `ChildGuard`, `FOLO_TEST_TMP` | [CI.md](CI.md#test-temp-dirs), [README](../crates/folo-test-support/README.md) |
+| folo-test-support | test-only helpers (a dev-dependency) | none | `FixtureRng`, `TestDir`, `TestFile`, `ChildGuard`, `FOLO_TEST_TMP` | [CI.md](CI.md#test-temp-dirs), [README](../crates/folo-test-support/README.md) |
 
 FOLO Desktop (`apps/desktop/`, crate `folo-desktop`) depends on folo-ui, folo-api, folo-bench, folo-core, folo-data,
 folo-gpu, folo-nn and folo-vision by path.
@@ -517,8 +517,9 @@ module of their own; `val`, `predict`, `profile` and `export` share `infer/`, `d
 `src/bench/`, `src/world/`, `src/omni/`, `src/rl/`).
 
 ### folo-test-support
-Test-only helpers, used as a dev-dependency: `TestDir`, `TestFile` and `ChildGuard`, which keep test scratch folders
-under `FOLO_TEST_TMP` and remove them, also when a test fails ([CI.md](CI.md#test-temp-dirs)).
+This dev-dependency provides `FixtureRng` for reproducible GPU, raster and detection fixtures.
+`TestDir` and `TestFile` keep test data under `FOLO_TEST_TMP`. `ChildGuard` stops spawned processes so
+the scratch files can be removed even if a test fails ([CI.md](CI.md#test-temp-dirs)).
 
 ## Front ends
 
