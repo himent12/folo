@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import json, sys, unittest
+import json, os, sys, unittest
 from pathlib import Path
+from unittest.mock import patch
 import numpy as np
 
 DISTILL_DIR = Path(__file__).resolve().parent
@@ -86,6 +87,226 @@ class TestMakePseudoDataset(DatasetCase):
         self.assertEqual((summary["val_overlap_found"], summary["pseudo_images"]), (1, 1))
         coco = json.loads((out_dir / "annotations/instances_train.json").read_text(encoding="utf-8"))
         self.assertEqual({im["id"] for im in coco["images"]}, {1, 200})
+
+    def test_content_matches_are_excluded_once_before_export(self) -> None:
+        _, _, val_ann = self._make_coco_train_and_val()
+        val, dev, src = (self.root / name for name in ("val2017", "dev", "unlabeled"))
+        _write_dummy_jpg(val / "521259.jpg")
+        _write_dummy_jpg(dev / "nested/copy.JPG")
+        (dev / "second.png").write_bytes(b"abcd")
+        names = ["999.jpg", "303819.jpg", "another.jpg", "clean.jpg"]
+        for name, data in zip(names, [b"abcd", (val / "521259.jpg").read_bytes(), b"abcd", b"abce"]):
+            _write_dummy_jpg(src / name).write_bytes(data)
+        box = jbox(0, 1, 2, 10, 20, 0.8, "person")
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec(n, [box]) for n in names])
+        out = self.root / "out"
+        options = dict(predictions=[preds], output_dir=out, unlabeled_dir=src, val_annotations=val_ann,
+                       exclude_val=True, soft_scores=True, link_mode="copy", overwrite=True)
+        self.assertEqual(mpd.build_dataset(**options)["pseudo_images"], 3)
+        args = pl.parse_args(["--model", "m", "--source", str(src), "--out-jsonl", str(preds),
+                              "--dataset-out", str(out), "--forbidden-content-dir", str(val),
+                              "--forbidden-content-dir", str(dev)])
+        dirs = mpd.dataset_options(args)["forbidden_content_dirs"]
+        options.update(forbidden_content_dirs=dirs, exclude_val=False)
+        with self.assertRaisesRegex(ValueError, "303819.jpg matches .*521259.jpg"):
+            mpd.build_dataset(**options)
+        self.assertTrue((out / "images/train/303819.jpg").exists())  # failed --overwrite preserved the old split
+        options.update(exclude_val=True)
+        summary = mpd.build_dataset(**options)
+        self.assertEqual((summary["val_overlap_found"], summary["val_content_overlap_found"]), (3, 2))
+        self.assertEqual((summary["pseudo_images"], summary["pseudo_boxes"]), (1, 1))
+        self.assertEqual([p.name for p in (out / "images/train").iterdir()], ["clean.jpg"])
+        self.assertEqual(json.loads((out / "soft_scores.jsonl").read_text())["file"], "clean.jpg")
+
+    def test_content_checks_require_readable_sources_even_without_links(self) -> None:
+        train_ann, train_imgs, val_ann = self._make_coco_train_and_val()
+        dev, empty, out = self.root / "dev", self.root / "empty", self.root / "out"
+        empty.mkdir()
+        _write_dummy_jpg(dev / "renamed.jpg")
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec("missing.jpg", [])])
+        options = dict(predictions=[preds], output_dir=out, link_mode="none", exclude_val=True,
+                       val_annotations=val_ann, allow_no_val_guard=True)
+        with self.assertRaisesRegex(ValueError, "requires --forbidden-content-dir"):
+            mpd.build_dataset(**options, forbidden_content_mode="rgb")
+        with self.assertRaisesRegex(ValueError, "no supported images"):
+            mpd.build_dataset(**options, forbidden_content_dirs=[dev, empty])
+        with self.assertRaises(FileNotFoundError):
+            mpd.build_dataset(**options, forbidden_content_dirs=[dev, self.root / "absent"])
+        options.update(forbidden_content_dirs=[dev])
+        with patch.dict(sys.modules, {"PIL": None}), self.assertRaisesRegex(ValueError, "requires Pillow"):
+            mpd.build_dataset(**options, forbidden_content_mode="rgb")
+        with self.assertRaisesRegex(FileNotFoundError, "missing.jpg"):
+            mpd.build_dataset(**options, unlabeled_dir=empty)
+        _write_jsonl(preds, [_pred_rec("999.jpg", [])])  # even an ID already excluded by val must exist
+        with self.assertRaisesRegex(FileNotFoundError, "999.jpg"):
+            mpd.build_dataset(**options, unlabeled_dir=empty)
+        _write_jsonl(preds, [])
+        with self.assertRaisesRegex(ValueError, "requires --train-images-dir"):
+            mpd.build_dataset(**options, train_annotations=train_ann)
+        with self.assertRaisesRegex(ValueError, "real training data.*renamed.jpg"):
+            mpd.build_dataset(**options, train_annotations=train_ann, train_images_dir=train_imgs)
+        self.assertFalse(out.exists())
+
+    def test_guarded_export_preserves_paths_under_relocated_roots(self) -> None:
+        train_ann, train, _ = self._make_coco_train_and_val()
+        data = json.loads(train_ann.read_text())
+        data["images"][0]["file_name"] = "train2017/000000000001.jpg"
+        _write_json(train_ann, data)
+        dev, src, out = self.root / "dev", self.root / "coco/unlabeled2017", self.root / "out"
+        _write_dummy_jpg(dev / "held.jpg").write_bytes(b"held")
+        _write_dummy_jpg(src / "a.jpg").write_bytes(b"held")
+        _write_dummy_jpg(src / "nested/a.jpg").write_bytes(b"nested")
+        _write_dummy_jpg(src / "b.jpg").write_bytes(b"held")
+        _write_dummy_jpg(src / "c.jpg").write_bytes(b"clean")
+        paths = ["datasets/coco/unlabeled2017/nested/a.jpg", "unlabeled2017/b.jpg", "val2017/unlabeled2017/c.jpg"]
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec(name, []) for name in paths])
+        opts = dict(predictions=[preds], output_dir=out, train_annotations=train_ann, train_images_dir=train,
+                    unlabeled_dir=src, forbidden_content_dirs=[dev], exclude_val=True, keep_empty=True, link_mode="copy")
+        summary = mpd.build_dataset(**opts)
+        self.assertEqual((summary["val_overlap_found"], summary["val_content_overlap_found"]), (2, 1))
+        exported = out / "images/train"
+        self.assertEqual({p.name for p in exported.iterdir()}, {"000000000001.jpg", "a.jpg"})
+        self.assertEqual((exported / "a.jpg").read_bytes(), b"nested")
+        (src / "nested/a.jpg").unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "Missing unlabeled"):
+            mpd.build_dataset(**opts, overwrite=True)
+        data["images"][0]["file_name"] = "other/000000000001.jpg"
+        _write_json(train_ann, data)
+        _write_jsonl(preds, [])
+        with self.assertRaisesRegex(FileNotFoundError, "Missing real train"):
+            mpd.build_dataset(**opts, overwrite=True)
+
+    def test_guarded_export_recognizes_source_directory_aliases(self) -> None:
+        src, dev, alias = self.root / "real", self.root / "dev", self.root / "alias"
+        _write_dummy_jpg(src / "a.jpg").write_bytes(b"actual")
+        _write_dummy_jpg(src / "real/a.jpg").write_bytes(b"wrong")
+        _write_dummy_jpg(dev / "held.jpg").write_bytes(b"wrong")
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec("real/a.jpg", [])])
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.root)
+        roots = [dev / ".." / "real"]
+        if os.name != "nt":
+            alias.symlink_to(src, target_is_directory=True)
+            roots.append(alias)
+        for root in roots:
+            with self.subTest(root=root):
+                out = self.root / "out"
+                mpd.build_dataset(predictions=[preds], output_dir=out, unlabeled_dir=root, keep_empty=True,
+                                  forbidden_content_dirs=[dev], link_mode="copy", overwrite=True)
+                self.assertEqual((out / "images/train/a.jpg").read_bytes(), b"actual")
+
+    def test_guarded_paths_inside_image_root_use_the_declared_root(self) -> None:
+        train_ann, train, _ = self._make_coco_train_and_val()
+        dev = self.root / "dev"
+        _write_dummy_jpg(dev / "held.jpg").write_bytes(b"held")
+        _write_dummy_jpg(train / "nested/a.jpg").write_bytes(b"held")
+        _write_dummy_jpg(train / "nested/nested/a.jpg").write_bytes(b"clean")
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec("nested/a.jpg", [])])
+        opts = dict(predictions=[preds], output_dir=self.root / "out", forbidden_content_dirs=[dev],
+                    keep_empty=True, link_mode="none", exclude_val=True)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(train / "nested")
+        result = mpd.build_dataset(**opts, unlabeled_dir=train)
+        self.assertEqual((result["val_content_overlap_found"], result["pseudo_images"]), (1, 0))
+        data = json.loads(train_ann.read_text())
+        data["images"][0]["file_name"] = "nested/a.jpg"
+        _write_json(train_ann, data)
+        with self.assertRaisesRegex(ValueError, "real training data"):
+            mpd.build_dataset(**opts, train_annotations=train_ann, train_images_dir=train, overwrite=True)
+
+        os.chdir(train)
+        data["images"][0]["file_name"] = "train2017/000000000001.jpg"
+        _write_json(train_ann, data)
+        _write_jsonl(preds, [_pred_rec("old/coco/train2017/nested/a.jpg", [])])
+        result = mpd.build_dataset(**opts, train_annotations=train_ann, train_images_dir=Path("."),
+                                   unlabeled_dir=Path("."), overwrite=True)
+        self.assertEqual((result["real_images"], result["val_content_overlap_found"]), (1, 1))
+
+    def test_predictions_from_parent_source_do_not_double_the_parent_prefix(self) -> None:
+        src, dev, out = self.root / "images", self.root / "dev", self.root / "out"
+        _write_dummy_jpg(dev / "held.jpg").write_bytes(b"held")
+        _write_dummy_jpg(src / "a.jpg").write_bytes(b"held")
+        _write_dummy_jpg(self.root / "a.jpg").write_bytes(b"wrong sibling")
+        _write_dummy_jpg(src / "day/b.jpg").write_bytes(b"keep")
+        _write_dummy_jpg(self.root / "day/b.jpg").write_bytes(b"wrong subtree")
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec("../a.jpg", []), _pred_rec("../day/b.jpg", [])])
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(src / "day")
+        result = mpd.build_dataset(predictions=[preds], output_dir=out, unlabeled_dir=Path(".."),
+                                   forbidden_content_dirs=[dev], keep_empty=True, exclude_val=True, link_mode="copy")
+        self.assertEqual((result["val_content_overlap_found"], result["pseudo_images"]), (1, 1))
+        self.assertFalse((out / "images/train/a.jpg").exists())
+        self.assertEqual((out / "images/train/b.jpg").read_bytes(), b"keep")
+
+    def test_parent_component_cannot_relocate_a_missing_image(self) -> None:
+        src, dev = self.root / "src", self.root / "dev"
+        _write_dummy_jpg(src / "a.jpg")
+        _write_dummy_jpg(dev / "held.jpg").write_bytes(b"held")
+        (src / "sub").mkdir()
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec("missing/../a.jpg", [])])
+        with self.assertRaisesRegex(FileNotFoundError, "Missing unlabeled"):
+            mpd.build_dataset(predictions=[preds], output_dir=self.root / "out", forbidden_content_dirs=[dev],
+                              unlabeled_dir=src / "sub/..", link_mode="none")
+
+    def test_teacher_rejects_invalid_content_options_before_prediction(self) -> None:
+        dev, empty = self.root / "dev", self.root / "empty"
+        _write_dummy_jpg(dev / "held.jpg")
+        empty.mkdir()
+        base = ["--model", "m", "--source", str(empty), "--out-jsonl", "p.jsonl", "--dataset-out", "out"]
+        train_ann, _, _ = self._make_coco_train_and_val()
+        with patch.object(pl, "stream_predict") as predict, patch.dict(sys.modules, {"PIL": None}):
+            for extra in ([], ["--dry-run"]):
+                with self.assertRaisesRegex(ValueError, "requires --forbidden-content-dir"):
+                    pl.main(base + extra + ["--forbidden-content-mode", "rgb"])
+                with self.assertRaisesRegex(ValueError, "requires Pillow"):
+                    pl.main(base + extra + ["--forbidden-content-dir", str(dev), "--forbidden-content-mode", "rgb"])
+                with self.assertRaisesRegex(ValueError, "no supported images"):
+                    pl.main(base + extra + ["--forbidden-content-dir", str(dev), str(empty)])
+                with self.assertRaises(FileNotFoundError):
+                    pl.main(base + extra + ["--forbidden-content-dir", str(self.root / "missing")])
+                guarded = base + extra + ["--forbidden-content-dir", str(dev), "--link-mode", "none"]
+                train = guarded + ["--train-annotations", str(train_ann)]
+                with self.assertRaisesRegex(ValueError, "requires --train-images-dir"):
+                    pl.main(train)
+                for invalid in (self.root / "absent", train_ann):
+                    with self.assertRaisesRegex(FileNotFoundError, "--train-images-dir"):
+                        pl.main(train + ["--train-images-dir", str(invalid)])
+                    with self.assertRaisesRegex(FileNotFoundError, "--source"):
+                        pl.main(guarded + ["--source", str(invalid)])
+            predict.assert_not_called()
+
+    def test_rgb_compares_decoded_shape_and_pixels_across_encodings(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("RGB checks require Pillow")
+        dev, src = self.root / "dev", self.root / "src"
+        dev.mkdir()
+        src.mkdir()
+        image = Image.new("RGB", (320, 240), "red")
+        image.save(src / "000000000500.jpg")
+        with Image.open(src / "000000000500.jpg") as decoded:
+            decoded.save(dev / "351991.png")
+        self.assertNotEqual((dev / "351991.png").stat().st_size, (src / "000000000500.jpg").stat().st_size)
+        # The second image differs from the PNG above, and has the same RGB stream as a transposed holdout.
+        Image.new("RGB", (320, 240), "black").save(src / "000000000501.jpg")
+        Image.new("RGB", (240, 320), "black").save(dev / "other.png")
+        preds = _write_json(self.root / "preds.json", [coco_det(i, 1, [2, 3, 10, 10], .8) for i in (500, 501)])
+        options = dict(predictions=[preds], output_dir=self.root / "out", fmt="coco", link_mode="none",
+                       categories_path=_write_json(self.root / "cats.json", [{"id": 1, "name": "person"}]),
+                       unlabeled_info=unlabeled_info(self.root), forbidden_content_dirs=[dev])
+        with self.assertRaisesRegex(ValueError, "--unlabeled-dir"):
+            mpd.build_dataset(**options)
+        options.update(unlabeled_dir=src)
+        self.assertEqual(mpd.build_dataset(**options)["pseudo_images"], 2)
+        options.update(forbidden_content_mode="rgb", overwrite=True)
+        with self.assertRaisesRegex(ValueError, "500.jpg matches .*351991.png"):
+            mpd.build_dataset(**options)
+        summary = mpd.build_dataset(**options, exclude_val=True)
+        self.assertEqual((summary["val_content_overlap_found"], summary["pseudo_boxes"]), (1, 1))
+        self.assertEqual(summary["val_content_overlaps"], [{"file": "000000000500.jpg", "matched": str(dev / "351991.png")}])
+        coco = json.loads((self.root / "out/annotations/instances_train.json").read_text())
+        self.assertEqual([im["id"] for im in coco["images"]], [501])
 
     def test_coco_multi_shards_categories_required_collisions_and_missing_images(self) -> None:
         train_ann, train_imgs, val_ann = self._make_coco_train_and_val()

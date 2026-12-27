@@ -6,7 +6,7 @@ Designed for large unlabeled corpora such as COCO `unlabeled2017` (123,403 JPEGs
   `--iou 0.78`, `--iou-alpha 0.0`, and `--iou-rank-blend`.
 - Streams JSONL directly to disk with constant memory and periodic progress reporting.
 - Optionally converts the resulting JSONL + real `train2017` into a clean YOLO or COCO dataset via
-  `make_pseudo_dataset.py` with zero `val2017` leakage enforcement.
+  `make_pseudo_dataset.py` with validation IDs, filenames and optional holdout content checks.
 """
 
 from __future__ import annotations
@@ -19,13 +19,9 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import cli  # noqa: E402
 from _shared import export_arg  # noqa: E402
-from make_pseudo_dataset import build_dataset, dataset_options  # noqa: E402
-
-
-def _non_empty_path(raw: str) -> Path:
-    if not raw or not raw.strip():
-        raise argparse.ArgumentTypeError("path must not be empty")
-    return Path(raw)
+from make_pseudo_dataset import (  # noqa: E402
+    CONTENT_ARGS, build_dataset, content_sources, dataset_options, non_empty_path, require_train_images,
+)
 
 
 def build_predict_command(args: argparse.Namespace) -> list[str]:
@@ -120,7 +116,7 @@ _CLI_SPEC = (
     ("--score", {"default": "dfl-rank", "help": "scoring rule (default: dfl-rank)"}),
     ("--iou-alpha", {"type": float, "default": 0.0, "help": "FOLO v2 IoU-head pre-NMS exponent (default: 0.0 for clean DFL-Rank scores)"}),
     ("--iou-rank-blend", {"type": float, "default": 0.0, "help": "optional post-rank IoU logit calibration blend weight in [0, 1]"}),
-    ("--rank-table", {"type": _non_empty_path, "default": None, "help": "optional runtime JSON DFL-Rank readout table (requires --score dfl-rank)"}),
+    ("--rank-table", {"type": non_empty_path, "default": None, "help": "optional runtime JSON DFL-Rank readout table (requires --score dfl-rank)"}),
     ("--device", {"default": "auto", "help": "device: auto, cpu, gpu, or gpu:<n>"}),
     ("--half", {"action": "store_true", "help": "run teacher inference in f16"}),
     ("--tensor-cores", {"action": "store_true", "help": "enable GPU tensor cores with --half"}),
@@ -137,6 +133,7 @@ _CLI_SPEC = (
     export_arg("--train-images-dir", 'real train2017 images dir'),
     export_arg("--val-annotations", 'COCO instances_val2017.json'),
     export_arg("--val-images-dir", 'val2017 images dir'),
+    *CONTENT_ARGS,
     export_arg("--exclude-val", 'drop val overlaps instead of aborting'),
     export_arg("--allow-no-val-guard", 'explicitly bypass the requirement for a validation leakage reference'),
     export_arg("--overwrite", 'replace generated files in a non-empty --dataset-out'),
@@ -150,6 +147,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if (args.forbidden_content_dir or args.forbidden_content_mode) and args.dataset_out is None:
+        raise ValueError("Content checks require --dataset-out")
+    if content_sources(args.forbidden_content_dir, args.forbidden_content_mode):
+        if not args.source.is_dir():
+            raise FileNotFoundError(f"Missing --source directory: {args.source}")
+        if args.train_annotations is not None:
+            require_train_images(args.train_images_dir)
     cmd = build_predict_command(args)
     if args.dry_run:
         print(json.dumps({"command": cmd}, indent=2))
@@ -164,6 +168,6 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)

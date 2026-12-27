@@ -21,13 +21,44 @@ Distillation and pseudo-labeling scripts under `bench/distill/`:
 | [`pseudo_label.py`](pseudo_label.py) | Runs batched high-AP `folo predict --json` (`--batch`, `--pyramid-sizes`, `--refine-pyramid`, `--tta-hflip`, `--refine-edges`, `--edge-max-area-frac`, `--score dfl-rank`, `--rank-table`, `--iou-alpha`, `--iou-rank-blend`) over an unlabeled image folder (e.g. COCO `unlabeled2017`) | streaming JSONL predictions + optional merged dataset |
 | [`wbf_ensemble.py`](wbf_ensemble.py) | Multi-model Weighted Boxes Fusion (Solovyev et al.) over COCO results JSON or `folo predict --json` JSONL files (`--input-format {auto,coco,jsonl}`) with per-model weights, `--iou-thr`, `--skip-box-thr`, `--conf-type` (`avg`/`max`/`box_and_model_avg`), `--min-models` consensus filter, and optional fail-closed `val2017` leakage guard | atomically written fused COCO results JSON or JSONL + JSON summary stats on stdout |
 | [`wbf_jsonl.py`](wbf_jsonl.py) | JSONL parsing, strict box/record validation, cross-mount unique-basename image reconciliation, fail-closed `val2017` leakage checks, and atomic JSONL writer shared by `wbf_ensemble.py` | helper module imported by `wbf_ensemble.py` |
-| [`make_pseudo_dataset.py`](make_pseudo_dataset.py) | Converts `folo predict --json` JSONL or COCO results JSON + real `train2017` into a merged YOLO or COCO training split with `--min-conf`, `--per-class-conf`, `--class-topk`, optional `--soft-scores`, and fail-closed zero `val2017` leakage guard | YOLO (`data.yaml`, `images/train`, `labels/train`) or COCO (`annotations/instances_train.json`) + `pseudo_summary.json` |
+| [`make_pseudo_dataset.py`](make_pseudo_dataset.py) | Converts `folo predict --json` JSONL or COCO results JSON + real `train2017` into a merged YOLO or COCO training split with `--min-conf`, `--per-class-conf`, `--class-topk`, optional `--soft-scores`, and [holdout checks](#checking-holdout-images-by-content) | YOLO (`data.yaml`, `images/train`, `labels/train`) or COCO (`annotations/instances_train.json`) + `pseudo_summary.json` |
 | [`_shared.py`](_shared.py) | Shared stdlib-only `val2017` leakage guards, prediction format detection/loading, box/record validators, and CLI argument specs used across `bench/distill/` | Shared helper module |
 | [`extract_vfm_dinov2.py`](extract_vfm_dinov2.py) | Extracts precomputed Apache-2.0 DINOv2-Large (`vit_large_patch14_reg4_dinov2.lvd142m`) dense spatial patch tokens into FOLO's `.fvfm` v1 format (direct full-frame resize for exact `(u, v)` alignment with `folo-data`, deterministic orthonormal channel projection, bilinear grid resize to `20×20`, symmetric `i8` quantization, and fail-closed zero-`val2017` guard unless `--allow-val` is passed) | `<output>/meta.json` + `<output>/features.bin` (`.fvfm` v1 bank for `folo train --vfm-dir`) |
 
 ## Multi-model WBF pseudo-labeling
 
-To generate high-precision pseudo-labels for COCO `unlabeled2017` from multiple teacher checkpoints (for example `folo2-x`, `folo2-l`, and `folo2-s`) with zero `val2017` leakage, you can use either the **native JSONL pipeline** (no COCO test-split wrapper required) or the **COCO `folo val --save-json` pipeline**.
+To generate high-precision pseudo-labels for COCO `unlabeled2017` from multiple teacher checkpoints (for example `folo2-x`, `folo2-l`, and `folo2-s`), you can use either the **native JSONL pipeline** (no COCO test-split wrapper required) or the **COCO `folo val --save-json` pipeline**.
+
+### Checking holdout images by content
+
+IDs and filenames can miss duplicates. For example, COCO `unlabeled2017/000000303819.jpg` matches
+`val2017/000000521259.jpg` byte for byte. The files `unlabeled2017/000000072298.jpg` and
+`train2017/000000351991.jpg` differ in bytes but decode to identical RGB pixels.
+
+Add these options to either dataset export below or to `pseudo_label.py --dataset-out`. Use a separate
+directory containing just the held-out development images alongside the validation directory.
+
+```bash
+--forbidden-content-dir datasets/coco/val2017 datasets/coco/dev_holdout \
+--forbidden-content-mode rgb --exclude-val
+```
+
+Each directory is scanned recursively and must contain images. The default `bytes` mode uses streaming
+SHA-256. The optional `rgb` mode requires Pillow and compares dimensions and SHA-256 of decoded RGB pixels
+after JPEG EXIF orientation. Keep `--val-annotations` for ID and stem checks. Without a content directory,
+the exporter skips content checks. With content checks enabled, `pseudo_label.py` verifies the source,
+training and holdout directories and checks for Pillow in RGB mode before inference, including on `--dry-run`.
+
+Relative paths use the supplied image root. When run outside that root, the exporter also accepts
+JSONL paths that already point into it. For relocated datasets, it can match the root name in the saved path.
+For example, `old/coco/unlabeled2017/day/a.jpg` with `--unlabeled-dir /data/unlabeled2017` maps to
+`/data/unlabeled2017/day/a.jpg`. If that image is missing, a top-level `a.jpg` cannot replace it.
+
+Even with `--link-mode none`, supply readable sources, including `--train-images-dir` for real training
+annotations and `--unlabeled-dir` for relative COCO filenames. Missing sources and real training matches
+abort before the exporter replaces any dataset files. Pseudo-label matches also abort unless you pass
+`--exclude-val`. In `pseudo_summary.json`, `val_overlap_found` counts excluded images once, with ID and
+path checks first. `val_content_overlap_found` and `val_content_overlaps` report additional matches by content.
 
 ### Native JSONL workflow (`pseudo_label.py` → `wbf_ensemble.py` → `make_pseudo_dataset.py`)
 
@@ -122,7 +153,7 @@ python bench/distill/make_pseudo_dataset.py \
 
 `wbf_ensemble.py` uses pure Python with an automatic NumPy fast path when NumPy is installed, rejects mixed COCO/JSONL inputs and malformed boxes (non-finite coordinates/scores, out-of-range scores, inverted JSONL boxes with `x2 < x1` or `y2 < y1`, or COCO boxes with `w <= 0` / `h <= 0`), drops finite zero-area letterbox-clipped JSONL boxes (`x1 == x2` or `y1 == y2`, counted in `skipped_zero_area_boxes`) before clustering while keeping the image record and `val2017` leakage checks intact, shares the exact same WBF clustering math between COCO JSON and JSONL inputs, and writes `--output` atomically. Under `--conf-type avg`, cluster scores apply WBF's box-count correction `(sum(w_i * s_i) / num_boxes) * min(num_models, num_boxes) / sum(all_weights)`; `--conf-type box_and_model_avg` averages box scores weighted strictly by distinct participating models; `--conf-type max` computes `max(w_i * s_i) / max(all_weights)`.
 
-Run tests with `python -m unittest discover -s bench/distill -p "test_*.py" -v` (covers `pseudo_label.py`, `wbf_ensemble.py`, `wbf_jsonl.py`, `make_pseudo_dataset.py`, and `extract_vfm_dinov2.py`, no GPU or `torch` required).
+Run tests with `python -m unittest discover -s bench/distill -p "test_*.py" -v` (covers `pseudo_label.py`, `wbf_ensemble.py`, `wbf_jsonl.py`, `make_pseudo_dataset.py`, and `extract_vfm_dinov2.py`, no GPU or `torch` required). Install Pillow to include decoded RGB checks.
 The COCO and JSONL tests use [pseudo_fixtures.py](pseudo_fixtures.py) to run the same three teachers' predictions through fusion and both dataset exporters.
 
 Run from the repository root, e.g. `python bench/distill/swap.py > swap.log` with numpy and pycocotools importable.
