@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::screens::kit::prelude::*;
 use folo_ui::AccessibleRole;
 
-use super::{class_name, panel_col, row, wrap_between, wrap_row};
+use super::{class_name, row, wrap_between, wrap_row};
 use crate::api::{Model, ModelEval, PrCurve, Split};
 use crate::app::FoloApp;
 use crate::charts::{HoverFn, LineChart, Series, line_chart};
@@ -335,7 +335,9 @@ impl FoloApp {
             None if ev.best_f1_conf.is_some() => "IoU 0.50 · no useful threshold".into(),
             None => "IoU 0.50".into(),
         };
-        panel_col(&t)
+        // The keyboard ring extends four pixels past the plot at the panel edges.
+        panel(&t)
+            .col()
             .grow()
             .child(
                 panel_header(&t, "Precision–recall").child(
@@ -365,6 +367,35 @@ impl FoloApp {
 mod tests {
     use super::*;
     use crate::api::{Backend, mock::MockBackend};
+
+    #[test]
+    fn keyboard_focus_surrounds_the_entire_precision_recall_chart() {
+        use crate::app::Route;
+        use crate::app::test_helpers::{AppHarness, mock, quads_in, rect_of, sp};
+
+        for (width, height, scale) in [(960., 900., 1.), (1280., 800., 1.), (1280., 800., 1.5)] {
+            let mut h = AppHarness::open_scaled(mock(), width, height, scale);
+            h.nav(Route::Model("m_44c0".into()));
+            h.drive_frame(|app, win, cx| {
+                app.kb = true;
+                app.focus_key("pr-chart", win, cx);
+                cx.notify();
+            });
+            let focus = h.theme(|t| t.focus);
+            let rings = quads_in(h.scene(), |q| {
+                q.border_color == focus && sp(q.border_widths.top) >= 2. && sp(q.bounds.size.width) > 140.
+            });
+            // At fractional scale the four painted border bands can differ by an
+            // f32 rounding error. Check their combined extent in device pixels.
+            let ring = rings.first().expect("missing chart focus ring");
+            let painted = rings.iter().fold(ring.clip, |clip, q| clip.union(&q.clip));
+            let edges = |b| {
+                let (x, y, right, bottom) = rect_of(b);
+                [x, y, right, bottom].map(f32::round)
+            };
+            assert_eq!(edges(painted), edges(ring.bounds), "PR chart at {width} × {height} @{scale}");
+        }
+    }
 
     #[test]
     fn pr_curves_readout_operating_dots_and_recommended_conf() {
