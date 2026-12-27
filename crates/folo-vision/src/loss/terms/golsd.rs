@@ -36,10 +36,12 @@ fn as_f32(t: &Tensor) -> Result<Tensor> {
     if t.dtype() == DType::F32 { Ok(t.clone()) } else { t.to_dtype(DType::F32) }
 }
 
-fn dfl_kl(early_scaled: &Tensor, final_scaled: &Tensor) -> Result<Tensor> {
+fn dfl_kl(early_scaled: &Tensor, prepare_teacher: impl FnOnce() -> Result<Tensor>) -> Result<Tensor> {
     let log_ps = early_scaled.log_softmax(2)?;
     let (pt, log_pt) = {
         let _g = no_grad();
+        // Release the scaled teacher logits before allocating the KL intermediates.
+        let final_scaled = prepare_teacher()?;
         (final_scaled.softmax(2)?, final_scaled.log_softmax(2)?)
     };
     pt.mul(&log_pt.sub(&log_ps)?)?.sum(2, false)?.sum(1, false)
@@ -109,11 +111,9 @@ pub fn go_lsd_loss(
     }
 
     let early_5 = early.reshape([b, 4, reg_max, a])?.mul_scalar(inv_t)?;
-    let final_5 = {
-        let _g = no_grad();
-        as_f32(final_box_logits_detached)?.detach().reshape([b, 4, reg_max, a])?.mul_scalar(inv_t)?
-    };
-    let kl_per_anchor = dfl_kl(&early_5, &final_5)?; // [B, A]
+    let kl_per_anchor = dfl_kl(&early_5, || {
+        as_f32(final_box_logits_detached)?.detach().reshape([b, 4, reg_max, a])?.mul_scalar(inv_t)
+    })?; // [B, A]
     let denom = w_sum.max(1.0);
     let scale = (temp * temp) / (4.0 * denom);
     kl_per_anchor.mul(&mask_w)?.sum_all()?.mul_scalar(scale)
@@ -203,11 +203,7 @@ pub fn go_lsd_loss_for_assignment(
             .mul_scalar(inv_t)
     };
     let early_fg = gather_fg(&early)?;
-    let final_fg = {
-        let _g = no_grad();
-        gather_fg(&as_f32(final_box_logits_detached)?.detach())?
-    };
-    let kl_fg = dfl_kl(&early_fg, &final_fg)?; // [n_fg]
+    let kl_fg = dfl_kl(&early_fg, || gather_fg(&as_f32(final_box_logits_detached)?.detach()))?; // [n_fg]
     let tss = asg.target_score_sum().max(1.0) as f32;
     let scale = (b as f32) * weight * (temp * temp) / (4.0 * tss);
     kl_fg.mul(&w_t)?.sum_all()?.mul_scalar(scale)
