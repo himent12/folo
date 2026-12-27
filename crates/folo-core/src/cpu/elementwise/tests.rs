@@ -274,6 +274,12 @@ fn fast_exp_erf_and_silu_accuracy() {
     .into_iter()
     .chain((0..64).map(|i| -0.5 + i as f32 / 64.0))
     .collect();
+    // Cross every range-reduction boundary, including those that
+    // round the exponential into a subnormal value or to zero.
+    for n in 0..150 {
+        let t = -(n as f32 + 0.5) * std::f32::consts::LN_2;
+        tails.extend([t.next_down(), t, t.next_up()]);
+    }
     check_silu(&tails);
     let mut sp = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, -110.0, -104.0, -89.0, f32::MIN];
     silu_bias_inplace(&mut sp, 0.0);
