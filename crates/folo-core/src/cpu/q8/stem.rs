@@ -6,6 +6,8 @@
 use super::conv::{
     GroupGrid, MAX_PAD, MAX_STRIDE, OutPtr, QConv, QOut, out_size, prepare_qout, quantize_weights,
 };
+#[cfg(target_arch = "x86_64")]
+use super::deinterleave_u32x16_avx2;
 use super::kernel::{Epi, MR, NR, Out, QKernel, Tile, kernel};
 
 /// Scale of `u8` image pixels normalised to `[0, 1]`.
@@ -195,20 +197,6 @@ fn pack_rgb0_to_spd12_tail(
         o1[ox] = ((p_tr >> 8) & 0x0000_FFFF) | (p_bl << 16);
         o2[ox] = ((p_bl >> 16) & 0x0000_00FF) | (p_br << 8);
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn deinterleave_u32x16_avx2(
-    lo: std::arch::x86_64::__m256i,
-    hi: std::arch::x86_64::__m256i,
-) -> (std::arch::x86_64::__m256i, std::arch::x86_64::__m256i) {
-    use std::arch::x86_64::*;
-    let (lo_f, hi_f) = (_mm256_castsi256_ps(lo), _mm256_castsi256_ps(hi));
-    let ev = _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(lo_f, hi_f));
-    let od = _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(lo_f, hi_f));
-    (_mm256_permute4x64_epi64::<0xD8>(ev), _mm256_permute4x64_epi64::<0xD8>(od))
 }
 
 #[cfg(target_arch = "x86_64")]

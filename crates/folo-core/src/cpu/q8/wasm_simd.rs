@@ -96,26 +96,13 @@ pub(super) fn quantize_group_wasm(p: [&[f32]; 4], gs: [Grid; 4], out: &mut [u32]
 
 /// Dequantise one C4 group from `src[0..len]` into four `f32` planes `p[0..4][0..len]`, bit-exact with scalar.
 pub(super) fn dequantize_group_wasm(src: &[u32], gs: [Grid; 4], p: &mut [&mut [f32]; 4]) {
-    let len = src.len();
-    debug_assert!(p.iter().all(|s| s.len() >= len));
-    let (mask, vz, vs) =
-        (i32x4_splat(0xFF), gs.map(|g| i32x4_splat(g.zero as i32)), gs.map(|g| f32x4_splat(g.scale)));
-    let dsts = [p[0].as_mut_ptr(), p[1].as_mut_ptr(), p[2].as_mut_ptr(), p[3].as_mut_ptr()];
-    let mut i = 0;
-    // SAFETY: `i + 4 <= len` and all five slices have at least `len` elements.
-    unsafe {
-        while i + 4 <= len {
-            let qs = unpack_c4_wasm(v128_load(src.as_ptr().add(i) as *const v128), mask);
-            for r in 0..4 {
-                v128_store(
-                    dsts[r].add(i) as *mut v128,
-                    f32x4_mul(vs[r], f32x4_convert_i32x4(i32x4_sub(qs[r], vz[r]))),
-                );
-            }
-            i += 4;
-        }
-    }
-    super::dequantize_group_tail(src, gs, p, i);
+    super::dequantize_group_simd!(
+        4, src, gs, p;
+        isplat: i32x4_splat, fsplat: f32x4_splat,
+        load_u32: |p| v128_load(p as *const v128), unpack: |w, m| unpack_c4_wasm(w, m),
+        isub: i32x4_sub, itof: f32x4_convert_i32x4, fmul: f32x4_mul,
+        store_f: |p, v| v128_store(p as *mut v128, v)
+    );
 }
 
 /// Split `src[0..w]` into `even[j] = src[2*j]` and `odd[j] = src[2*j + 1]` (padded with `pad`).
@@ -138,71 +125,18 @@ pub(super) fn deinterleave_even_odd_wasm(src: &[u32], even: &mut [u32], odd: &mu
 
 /// Separable byte-wise max pool on one C4 plane (`4` C4 words = `16` bytes per `u8x16_max`).
 pub(super) fn max_pool_plane_wasm(src: &[u32], h: usize, w: usize, r: usize, tmp: &mut [u32], o: &mut [u32]) {
-    let (span, left_end, inner_end) = (r.saturating_mul(2).saturating_add(1), r.min(w), w.saturating_sub(r));
-    for y in 0..h {
-        let (row, dst) = (&src[y * w..(y + 1) * w], &mut tmp[y * w..(y + 1) * w]);
-        for (xo, d) in dst.iter_mut().enumerate().take(left_end) {
-            *d = super::max_row_window(row, xo, r);
-        }
-        let mut xo = left_end;
-        // SAFETY: `xo >= r` and `xo + 4 <= w - r` implies `xo - r + d + 4 <= w` for all `d in 0..span`.
-        unsafe {
-            while xo + 4 <= inner_end {
-                let base = row.as_ptr().add(xo - r);
-                let mut m = v128_load(base as *const v128);
-                for d in 1..span {
-                    m = u8x16_max(m, v128_load(base.add(d) as *const v128));
-                }
-                v128_store(dst.as_mut_ptr().add(xo) as *mut v128, m);
-                xo += 4;
-            }
-        }
-        for (xx, d) in dst.iter_mut().enumerate().skip(xo) {
-            *d = super::max_row_window(row, xx, r);
-        }
-    }
-    for y in 0..h {
-        let (lo, hi) = (y.saturating_sub(r), y.saturating_add(r).min(h - 1));
-        let dst = &mut o[y * w..(y + 1) * w];
-        let mut xo = 0;
-        // SAFETY: `yy * w + xo + 4 <= h * w`.
-        unsafe {
-            while xo + 4 <= w {
-                let mut m = v128_load(tmp.as_ptr().add(lo * w + xo) as *const v128);
-                for yy in (lo + 1)..=hi {
-                    m = u8x16_max(m, v128_load(tmp.as_ptr().add(yy * w + xo) as *const v128));
-                }
-                v128_store(dst.as_mut_ptr().add(xo) as *mut v128, m);
-                xo += 4;
-            }
-        }
-        for (xx, d) in dst.iter_mut().enumerate().skip(xo) {
-            *d = super::max_col_window(tmp, w, xx, lo, hi);
-        }
-    }
+    super::max_pool_plane_simd!(4, v128, v128_load, v128_store, u8x16_max; src, h, w, r, tmp, o);
 }
 
 /// 2x2 nearest-neighbour upsample of one C4 plane (`4 -> 8` words per step).
 pub(super) fn upsample2_plane_wasm(src: &[u32], h: usize, w: usize, o: &mut [u32]) {
-    let ow = 2 * w;
-    for y in 0..h {
-        let srow = &src[y * w..(y + 1) * w];
-        let (d0, d1) = o[2 * y * ow..(2 * y + 2) * ow].split_at_mut(ow);
-        let mut x = 0;
-        // SAFETY: `x + 4 <= w` and `2 * x + 8 <= ow`.
-        unsafe {
-            while x + 4 <= w {
-                let v = v128_load(srow.as_ptr().add(x) as *const v128);
-                let (out0, out1) = (u32x4_shuffle::<0, 0, 1, 1>(v, v), u32x4_shuffle::<2, 2, 3, 3>(v, v));
-                v128_store(d0.as_mut_ptr().add(2 * x) as *mut v128, out0);
-                v128_store(d0.as_mut_ptr().add(2 * x + 4) as *mut v128, out1);
-                v128_store(d1.as_mut_ptr().add(2 * x) as *mut v128, out0);
-                v128_store(d1.as_mut_ptr().add(2 * x + 4) as *mut v128, out1);
-                x += 4;
-            }
-        }
-        super::upsample2_row_tail(srow, d0, d1, x);
-    }
+    super::upsample2_plane_simd!(4, v128, v128_load, v128_store,
+        |v| (
+            u32x4_shuffle::<0, 0, 1, 1>(v, v),
+            u32x4_shuffle::<2, 2, 3, 3>(v, v)
+        );
+        src, h, w, o
+    );
 }
 
 /// Pack planar RGB `f32` pixels in `[0, 1]` into `[R, G, B, 0]` `u32` words, bit-exact with scalar.
@@ -230,7 +164,7 @@ pub(super) fn pack_rgb0_slice_wasm(r: &[f32], g: &[f32], b: &[f32], out: &mut [u
 }
 
 #[inline(always)]
-fn quantize4_wasm(v: v128, vs: v128, sign_bit: v128, half: v128, one: v128, max127: v128) -> v128 {
+fn quantize4_wasm(v: v128, [vs, sign_bit, half, one, max127]: [v128; 5]) -> v128 {
     let x = f32x4_div(v, vs);
     let abs_x = f32x4_abs(x);
     let fl = f32x4_floor(abs_x);
@@ -262,15 +196,15 @@ pub(super) fn quantize_row_wasm(row: &[f32], dst: &mut [i8]) -> f32 {
     unsafe { v128_store(lanes.as_mut_ptr() as *mut v128, f32x4_pmax(m0, m1)) };
     let m = r_tail.iter().fold(lanes.into_iter().fold(0f32, f32::max), |a, &v| a.max(v.abs()));
     let s = if m > 0.0 { m / 127.0 } else { 1.0 };
-    let (vs, sign_bit, half, one, max127) =
-        (f32x4_splat(s), f32x4_splat(-0.0), f32x4_splat(0.5), f32x4_splat(1.0), f32x4_splat(127.0));
+    let constants =
+        [f32x4_splat(s), f32x4_splat(-0.0), f32x4_splat(0.5), f32x4_splat(1.0), f32x4_splat(127.0)];
     let ((w16, w_rem), (d16, d_rem)) = (row.as_chunks::<16>(), dst.as_chunks_mut::<16>());
     for (wc, dc) in w16.iter().zip(d16.iter_mut()) {
         // SAFETY: `wc` is `[f32; 16]` and `dc` is `[i8; 16]`.
         unsafe {
             let p = wc.as_ptr();
-            let [q0, q1, q2, q3] = [0, 4, 8, 12]
-                .map(|o| quantize4_wasm(v128_load(p.add(o) as *const v128), vs, sign_bit, half, one, max127));
+            let [q0, q1, q2, q3] =
+                [0, 4, 8, 12].map(|o| quantize4_wasm(v128_load(p.add(o) as *const v128), constants));
             v128_store(
                 dc.as_mut_ptr() as *mut v128,
                 i8x16_narrow_i16x8(i16x8_narrow_i32x4(q0, q1), i16x8_narrow_i32x4(q2, q3)),
@@ -326,6 +260,33 @@ pub(super) fn accumulate_part_f32_wasm(acc: &Tile, corr: &[i32; MR], scale: &[f3
     }
 }
 
+/// Shared 4-lane Wasm SIMD128 epilogue tail: optional SiLU, optional residual add, and U8 pack or F32 store.
+macro_rules! finish_epi_4_wasm {
+    (
+        $y:ident, $col:expr, $silu:expr, $has_res:expr, $out_u8:expr, $inv:expr, $zero:expr, $rs:expr,
+        $rz:expr, $lo:expr, $hi:expr, $mask:expr, $res_ptr:expr, $q_dst:expr, $f_dst:expr,
+        $f_stride:expr
+    ) => {{
+        if $silu {
+            $y = $y.map(silu_q8_wasm4);
+        }
+        if $has_res {
+            let rb = unpack_c4_wasm(v128_load($res_ptr.add($col) as *const v128), $mask);
+            for r in 0..4 {
+                $y[r] = f32x4_add(f32x4_mul($rs[r], f32x4_convert_i32x4(i32x4_sub(rb[r], $rz[r]))), $y[r]);
+            }
+        }
+        if $out_u8 {
+            let q = [0, 1, 2, 3].map(|r| quant_lane_wasm($y[r], $inv[r], $lo, $hi, $zero[r]));
+            v128_store($q_dst.add($col) as *mut v128, pack_c4_wasm(q));
+        } else {
+            for (r, &v) in $y.iter().enumerate() {
+                v128_store($f_dst.add(r * $f_stride + $col) as *mut v128, v);
+            }
+        }
+    }};
+}
+
 /// Unified Wasm SIMD128 epilogue over raw pointers (`NR = 24 = 6 × 4` lanes), bit-exact with scalar.
 ///
 /// # Safety
@@ -345,6 +306,15 @@ pub(super) unsafe fn apply_epi_wasm<const FROM_F32: bool>(
         epi.bias.map(|v| f32x4_splat(v)),
     );
     let (lo, hi, mask) = (f32x4_splat(-512.0), f32x4_splat(512.0), i32x4_splat(0xFF));
+    let (out_u8, (v_inv, v_zero)) = match epi.out {
+        Out::U8 { inv, zero } => (true, (inv.map(|v| f32x4_splat(v)), zero.map(|v| i32x4_splat(v)))),
+        Out::F32 => (false, ([lo; 4], [mask; 4])),
+    };
+    let (has_res, (v_rs, v_rz)) = match epi.res {
+        Some((rs, rz)) => (true, (rs.map(|v| f32x4_splat(v)), rz.map(|v| i32x4_splat(v)))),
+        None => (false, ([lo; 4], [mask; 4])),
+    };
+    let f_dst = f.as_mut_ptr() as *mut f32;
     // SAFETY: fixed-size `[MR][NR]` arrays (`NR = 24 = 6 * 4`) and caller pointer contract.
     unsafe {
         for k in 0..NR / 4 {
@@ -357,28 +327,10 @@ pub(super) unsafe fn apply_epi_wasm<const FROM_F32: bool>(
                     f32x4_add(f32x4_mul(f32x4_convert_i32x4(i32x4_sub(a, vc[r])), vs[r]), vb[r])
                 }
             });
-            if epi.silu {
-                y = y.map(silu_q8_wasm4);
-            }
-            if let Some((rs, rz)) = epi.res {
-                let rb = unpack_c4_wasm(v128_load(res_ptr.add(col) as *const v128), mask);
-                for r in 0..4 {
-                    let rv = f32x4_convert_i32x4(i32x4_sub(rb[r], i32x4_splat(rz[r])));
-                    y[r] = f32x4_add(f32x4_mul(f32x4_splat(rs[r]), rv), y[r]);
-                }
-            }
-            match epi.out {
-                Out::F32 => {
-                    for r in 0..4 {
-                        v128_store(f[r].as_mut_ptr().add(col) as *mut v128, y[r]);
-                    }
-                }
-                Out::U8 { inv, zero } => {
-                    let q = [0, 1, 2, 3]
-                        .map(|r| quant_lane_wasm(y[r], f32x4_splat(inv[r]), lo, hi, i32x4_splat(zero[r])));
-                    v128_store(q_ptr.add(col) as *mut v128, pack_c4_wasm(q));
-                }
-            }
+            finish_epi_4_wasm!(
+                y, col, epi.silu, has_res, out_u8, v_inv, v_zero, v_rs, v_rz, lo, hi, mask, res_ptr, q_ptr,
+                f_dst, NR
+            );
         }
     }
 }
@@ -480,25 +432,20 @@ unsafe fn k_loop_1x1_parts_wasm<const VECS: usize>(
     c
 }
 
+/// Copy a tile's valid output runs between a contiguous tile buffer and a possibly padded-width plane.
 #[inline(always)]
-fn walk_noncontig_wasm(
+unsafe fn copy_tile_runs(
+    flat: bool,
     cols: usize,
-    (mut oy, mut ox): (usize, usize),
-    (oh, ow, wq): (usize, usize, usize),
-    mut visit: impl FnMut(usize, usize, usize),
+    col: usize,
+    (oy0, ox0): (usize, usize),
+    (oh, ow, r_wq): (usize, usize, usize),
+    mut copy_run: impl FnMut(usize, usize, usize),
 ) {
-    let mut j = 0;
-    while j < cols && oy < oh {
-        if ox < ow {
-            let take = (ow - ox).min(cols - j);
-            visit(j, oy * ow + ox, take);
-            (j, ox) = (j + take, ox + take);
-        }
-        let pad_rem = wq - ox;
-        if pad_rem >= cols - j {
-            break;
-        }
-        (j, oy, ox) = (j + pad_rem, oy + 1, 0);
+    if flat {
+        copy_run(0, col, cols);
+    } else {
+        super::walk_noncontiguous(cols, (oy0, ox0), (oh, ow, r_wq), copy_run);
     }
 }
 
@@ -526,7 +473,6 @@ unsafe fn emit_regs_wasm<
     // SAFETY: caller guarantees `VECS <= 3` and pointer validity for `VECS * 4` lanes.
     unsafe {
         for k in 0..VECS {
-            let col = 4 * k;
             let mut y = [0, 1, 2, 3].map(|r| {
                 if FROM_F32 {
                     f32x4_add(c_f32[r][k], vb[r])
@@ -534,24 +480,24 @@ unsafe fn emit_regs_wasm<
                     f32x4_add(f32x4_mul(f32x4_convert_i32x4(i32x4_sub(c_i32[r][k], vc[r])), vs[r]), vb[r])
                 }
             });
-            if SILU {
-                y = y.map(silu_q8_wasm4);
-            }
-            if HAS_RES {
-                let rb = unpack_c4_wasm(v128_load(res_ptr.add(col) as *const v128), mask);
-                for r in 0..4 {
-                    y[r] =
-                        f32x4_add(f32x4_mul(v_rs[r], f32x4_convert_i32x4(i32x4_sub(rb[r], v_rz[r]))), y[r]);
-                }
-            }
-            if OUT_U8 {
-                let q = [0, 1, 2, 3].map(|r| quant_lane_wasm(y[r], v_inv[r], lo, hi, v_zero[r]));
-                v128_store(q_dst.add(col) as *mut v128, pack_c4_wasm(q));
-            } else {
-                for (r, &v) in y.iter().enumerate() {
-                    v128_store(f_dst.add(r * f_stride + col) as *mut v128, v);
-                }
-            }
+            finish_epi_4_wasm!(
+                y,
+                4 * k,
+                SILU,
+                HAS_RES,
+                OUT_U8,
+                v_inv,
+                v_zero,
+                v_rs,
+                v_rz,
+                lo,
+                hi,
+                mask,
+                res_ptr,
+                q_dst,
+                f_dst,
+                f_stride
+            );
         }
     }
 }
@@ -604,11 +550,8 @@ pub(super) unsafe fn run_conv_wasm(a: &WasmConvArgs<'_>) {
                         macro_rules! run_tile {
                             ($v:literal) => {{
                                 let full_cols = $v * 4;
-                                let direct = if flat {
-                                    cols == full_cols
-                                } else {
-                                    cols == full_cols && oy0 < oh && ox0 + full_cols <= ow
-                                };
+                                let direct =
+                                    cols == full_cols && (flat || (oy0 < oh && ox0 + full_cols <= ow));
                                 let direct_off = if flat { col } else { oy0 * ow + ox0 };
                                 let (c_i32, c_f32, corr, scale) = if single_part {
                                     let p0 = &cv.parts[0];
@@ -642,8 +585,10 @@ pub(super) unsafe fn run_conv_wasm(a: &WasmConvArgs<'_>) {
                                             )
                                         };
                                         for r in 0..MR {
-                                            let vc = i32x4_splat(part.corr[4 * g + r]);
-                                            let vs = f32x4_splat(part.scale[4 * g + r]);
+                                            let (vc, vs) = (
+                                                i32x4_splat(part.corr[4 * g + r]),
+                                                f32x4_splat(part.scale[4 * g + r]),
+                                            );
                                             for k in 0..$v {
                                                 let prod = f32x4_mul(
                                                     f32x4_convert_i32x4(i32x4_sub(acc[r][k], vc)),
@@ -655,115 +600,63 @@ pub(super) unsafe fn run_conv_wasm(a: &WasmConvArgs<'_>) {
                                     }
                                     ([[z_i; 3]; 4], tf, [0; MR], [1.0; MR])
                                 };
-                                let mut resw: [u32; WASM_NR];
-                                let res_ptr = if HAS_RES {
-                                    if direct {
-                                        res_plane.add(direct_off)
-                                    } else {
-                                        resw = [0; WASM_NR];
-                                        if flat {
-                                            std::ptr::copy_nonoverlapping(
-                                                res_plane.add(col),
-                                                resw.as_mut_ptr(),
-                                                cols,
-                                            );
-                                        } else {
-                                            walk_noncontig_wasm(
-                                                cols,
-                                                (oy0, ox0),
-                                                (oh, ow, r_wq),
-                                                |j, px, take| {
-                                                    std::ptr::copy_nonoverlapping(
-                                                        res_plane.add(px),
-                                                        resw.as_mut_ptr().add(j),
-                                                        take,
-                                                    );
-                                                },
-                                            );
-                                        }
+                                macro_rules! cp_runs {
+                                    ($src:expr, $dst:expr, $from_px:expr) => {
+                                        copy_tile_runs(
+                                            flat,
+                                            cols,
+                                            col,
+                                            (oy0, ox0),
+                                            (oh, ow, r_wq),
+                                            |j, px, take| {
+                                                let (so, do_) = if $from_px { (px, j) } else { (j, px) };
+                                                std::ptr::copy_nonoverlapping(
+                                                    ($src).add(so),
+                                                    ($dst).add(do_),
+                                                    take,
+                                                );
+                                            },
+                                        );
+                                    };
+                                }
+                                let mut resw = [0u32; WASM_NR];
+                                let res_ptr = match (HAS_RES, direct) {
+                                    (false, _) => std::ptr::null(),
+                                    (true, true) => res_plane.add(direct_off),
+                                    (true, false) => {
+                                        cp_runs!(res_plane, resw.as_mut_ptr(), true);
                                         resw.as_ptr()
                                     }
-                                } else {
-                                    std::ptr::null()
                                 };
-                                let q_dst = if OUT_U8 {
-                                    if direct { q_plane.add(direct_off) } else { qw.as_mut_ptr() }
-                                } else {
-                                    std::ptr::null_mut()
+                                let q_dst = match (OUT_U8, direct) {
+                                    (false, _) => std::ptr::null_mut(),
+                                    (true, true) => q_plane.add(direct_off),
+                                    (true, false) => qw.as_mut_ptr(),
                                 };
-                                let (f_dst, f_stride) = if !OUT_U8 {
-                                    if direct {
-                                        (f_base.add(direct_off), ohw)
-                                    } else {
-                                        (fv.as_mut_ptr() as *mut f32, WASM_NR)
-                                    }
-                                } else {
-                                    (std::ptr::null_mut(), 0)
+                                let (f_dst, f_stride) = match (OUT_U8, direct) {
+                                    (true, _) => (std::ptr::null_mut(), 0),
+                                    (false, true) => (f_base.add(direct_off), ohw),
+                                    (false, false) => (fv.as_mut_ptr() as *mut f32, WASM_NR),
                                 };
-                                if single_part {
-                                    emit_regs_wasm::<SILU, HAS_RES, OUT_U8, $v, false>(
-                                        c_i32,
-                                        c_f32,
-                                        (corr, scale, bias),
-                                        (inv, zero),
-                                        (rs, rz),
-                                        (res_ptr, q_dst, f_dst, f_stride),
-                                    );
+                                let emit_fn = if single_part {
+                                    emit_regs_wasm::<SILU, HAS_RES, OUT_U8, $v, false>
                                 } else {
-                                    emit_regs_wasm::<SILU, HAS_RES, OUT_U8, $v, true>(
-                                        c_i32,
-                                        c_f32,
-                                        (corr, scale, bias),
-                                        (inv, zero),
-                                        (rs, rz),
-                                        (res_ptr, q_dst, f_dst, f_stride),
-                                    );
-                                }
+                                    emit_regs_wasm::<SILU, HAS_RES, OUT_U8, $v, true>
+                                };
+                                emit_fn(
+                                    c_i32,
+                                    c_f32,
+                                    (corr, scale, bias),
+                                    (inv, zero),
+                                    (rs, rz),
+                                    (res_ptr, q_dst, f_dst, f_stride),
+                                );
                                 if !direct {
                                     if OUT_U8 {
-                                        if flat {
-                                            std::ptr::copy_nonoverlapping(
-                                                qw.as_ptr(),
-                                                q_plane.add(col),
-                                                cols,
-                                            );
-                                        } else {
-                                            walk_noncontig_wasm(
-                                                cols,
-                                                (oy0, ox0),
-                                                (oh, ow, r_wq),
-                                                |j, px, take| {
-                                                    std::ptr::copy_nonoverlapping(
-                                                        qw.as_ptr().add(j),
-                                                        q_plane.add(px),
-                                                        take,
-                                                    );
-                                                },
-                                            );
-                                        }
+                                        cp_runs!(qw.as_ptr(), q_plane, false);
                                     } else {
                                         for (rr, row) in fv.iter().enumerate() {
-                                            let dst_plane = f_base.add(rr * ohw);
-                                            if flat {
-                                                std::ptr::copy_nonoverlapping(
-                                                    row.as_ptr(),
-                                                    dst_plane.add(col),
-                                                    cols,
-                                                );
-                                            } else {
-                                                walk_noncontig_wasm(
-                                                    cols,
-                                                    (oy0, ox0),
-                                                    (oh, ow, r_wq),
-                                                    |j, px, take| {
-                                                        std::ptr::copy_nonoverlapping(
-                                                            row.as_ptr().add(j),
-                                                            dst_plane.add(px),
-                                                            take,
-                                                        );
-                                                    },
-                                                );
-                                            }
+                                            cp_runs!(row.as_ptr(), f_base.add(rr * ohw), false);
                                         }
                                     }
                                 }
@@ -782,18 +675,7 @@ pub(super) unsafe fn run_conv_wasm(a: &WasmConvArgs<'_>) {
         }
     }
     // SAFETY: forwarded from caller.
-    unsafe {
-        match (a.cv.silu, a.res_view.is_some(), a.is_u8) {
-            (true, false, true) => run_spec::<true, false, true>(a),
-            (false, false, true) => run_spec::<false, false, true>(a),
-            (true, true, true) => run_spec::<true, true, true>(a),
-            (false, true, true) => run_spec::<false, true, true>(a),
-            (true, false, false) => run_spec::<true, false, false>(a),
-            (false, false, false) => run_spec::<false, false, false>(a),
-            (true, true, false) => run_spec::<true, true, false>(a),
-            (false, true, false) => run_spec::<false, true, false>(a),
-        }
-    }
+    unsafe { super::dispatch_epi8!(a.cv.silu, a.res_view.is_some(), a.is_u8 => run_spec; (a)) };
 }
 
 #[cfg(test)]
