@@ -47,6 +47,25 @@ static VERSION_CSTR: &CStr =
         Err(_) => c"0.0.0",
     };
 
+fn check_slice_bounds<I>(
+    ptr: *const I,
+    count: usize,
+    ptr_name: &str,
+    count_label: &str,
+    min_elem: usize,
+) -> FfiResult<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    if ptr.is_null() {
+        return Err(FfiError::null_ptr(ptr_name));
+    }
+    if count.checked_mul(size_of::<I>().max(min_elem)).is_none_or(|b| b > isize::MAX as usize) {
+        return Err(FfiError::invalid_config(format!("{count_label} {count} exceeds platform limit")));
+    }
+    Ok(())
+}
+
 unsafe fn read_slice_checked<'a, I>(
     ptr: *const I,
     count: usize,
@@ -54,14 +73,9 @@ unsafe fn read_slice_checked<'a, I>(
     count_label: &str,
     min_elem: usize,
 ) -> FfiResult<&'a [I]> {
+    check_slice_bounds(ptr, count, ptr_name, count_label, min_elem)?;
     if count == 0 {
         return Ok(&[]);
-    }
-    if ptr.is_null() {
-        return Err(FfiError::null_ptr(ptr_name));
-    }
-    if count.checked_mul(size_of::<I>().max(min_elem)).is_none_or(|b| b > isize::MAX as usize) {
-        return Err(FfiError::invalid_config(format!("{count_label} {count} exceeds platform limit")));
     }
     // SAFETY: Non-null and byte count fits in `isize::MAX`; caller guarantees aligned readable slice.
     Ok(unsafe { std::slice::from_raw_parts(ptr, count) })
@@ -72,11 +86,13 @@ unsafe fn read_batch_and_reserve<'a, I, E>(
     count: usize,
     ptr_name: &str,
 ) -> FfiResult<(&'a [I], Vec<E>)> {
-    let slice = unsafe { read_slice_checked(ptr, count, ptr_name, "batch count", size_of::<E>())? };
+    check_slice_bounds(ptr, count, ptr_name, "batch count", size_of::<E>())?;
     let mut vec = Vec::new();
     vec.try_reserve_exact(count).map_err(|_| {
         FfiError::invalid_config(format!("batch count {count} cannot be allocated on this machine"))
     })?;
+    // SAFETY: Bounds validated and `count` reserved; `count == 0` returns an empty slice.
+    let slice = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, count) } };
     Ok((slice, vec))
 }
 
