@@ -195,10 +195,28 @@ impl HeadOutputV2 {
         Ok(Self::decode_host_with_iou(&head, iou_raw, a, nc, iou_alpha)?.0)
     }
 
-    /// Decode and post-process every image into detections, fusing `iou_raw` with exponent `iou_alpha` in
-    /// `0..=1` when `iou_raw` is present and `iou_alpha > 0`, and forwarding raw `iou_raw` logits into
-    /// post-rescoring calibration when `nms.iou_rank_blend > 0`. When `iou_raw` is `None` or both
-    /// `iou_alpha == 0.0` and `nms.iou_rank_blend == 0.0`, delegates straight to [`HeadOutput::detections`].
+    // Inclusive cutoffs can come from exact validation scores. Tiny positive scores can
+    // flush to zero on the GPU. Preserve dense arithmetic in both cases.
+    fn rank_candidate_context(&self, nms: &NmsConfig, iou: &Tensor) -> Option<folo_gpu::GpuContext> {
+        let dev = self.box_raw.device();
+        let ctx = folo_gpu::context_for(dev)?;
+        let supported = self.batch() > 0
+            && !nms.multi_label
+            && !nms.conf_inclusive
+            && nms.conf.is_finite()
+            && nms.per_class_conf.as_ref().is_none_or(|m| m.values().all(|v| v.is_finite()))
+            && nms.candidate_conf_for(self.mode) > f32::MIN_POSITIVE
+            && ctx.caps().max_storage_buffers >= 5
+            && [&self.box_raw, &self.cls_raw, iou].iter().all(|t| {
+                t.device() == dev
+                    && (t.dtype() == DType::F32 || (t.dtype() == DType::F16 && ctx.caps().shader_f16))
+            });
+        supported.then_some(ctx)
+    }
+
+    /// Decode and post-process every image. With an IoU head, positive `iou_alpha` fuses class and
+    /// quality probabilities. At zero, IoU-aware DFL-Rank and `iou_rank_blend` use the raw logits
+    /// only for rescoring, after class-only candidate selection.
     pub fn detections(&self, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Vec<Detection>>> {
         crate::model::predict::check_iou_detections(
             "HeadOutputV2::detections",
@@ -224,6 +242,13 @@ impl HeadOutputV2 {
             && let Some(imgs) = head.candidates_on_device_with_iou(nms, Some(iou_raw), iou_alpha)?
         {
             return Ok(imgs.into_par_iter().map(|c| c.finish(mode, nms)).collect());
+        }
+        if want_iou_logits
+            && iou_alpha == 0.0
+            && let Some(ctx) = self.rank_candidate_context(nms, iou_raw)
+            && let Some(batch) = head.device_candidates(nms, None, 0.0, Some((&ctx, iou_raw)))?
+        {
+            return batch.finish(mode, nms);
         }
         let aux_out = head.dfl_aux_outputs(nms)?;
         let stats_t = aux_out.device_stats_tensor().filter(|s| s.device() == dev);

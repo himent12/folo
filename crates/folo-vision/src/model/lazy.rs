@@ -111,12 +111,21 @@ impl ImageCandidates {
     }
 
     pub(crate) fn finish(&self, mode: HeadMode, nms: &NmsConfig) -> Vec<Detection> {
+        self.finish_with_iou_logits(mode, nms, None)
+    }
+
+    pub(crate) fn finish_with_iou_logits(
+        &self,
+        mode: HeadMode,
+        nms: &NmsConfig,
+        iou_logits: Option<&[f32]>,
+    ) -> Vec<Detection> {
         let dfl = DflInputs {
             precision: self.precisions.as_deref(),
             bin_precision: self.bin_precisions.as_deref(),
             entropy: self.entropies.as_deref(),
             strides: self.strides.as_deref(),
-            iou_logits: None,
+            iou_logits,
         };
         finish_candidates(mode, &self.cands, dfl, nms)
     }

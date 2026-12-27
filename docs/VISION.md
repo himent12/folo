@@ -272,7 +272,10 @@ Opt-in post-processing on `o2m` NMS clusters (MODEL.md §9.4, configured via `Nm
   `--iou-rank-blend` in `[0..=1]`, default `0.0`; requires `iou_alpha == 0.0` to avoid double-applying `p_iou`) passes
   per-anchor `iou_logits` through `DflInputs` and blends
   `sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))` via `blend_rank_iou_score` after `DflRank` /
-  `DflLoop` rescoring. `examples/candidate_dump.rs` supports both `folo-*` and `folo2-*`, stores `iou_logit` in word 2
+  `DflLoop` rescoring. For single-label GPU prediction at `iou_alpha == 0`, both blending and 27-feature
+  DFL-Rank select candidates by class score alone. The first compact readback includes the raw IoU logits
+  in their original precision. Rescoring looks them up by image and original anchor after sorting. Multi-label
+  and inclusive thresholds keep dense decode. `examples/candidate_dump.rs` supports both `folo-*` and `folo2-*`, stores `iou_logit` in word 2
   of `anchors.bin` (`has_iou_head: true`), and `fusion/rank/fit.rs` (`FOLO_RANK_WITH_IOU=1`) + `bench/fusion/train_rank.py`
   (`--with-iou`) emit 27-feature `RankTable<27>` modules (`fusion/rank/mod.rs`) or JSON reports (`iou_logit`,
   `cluster_mean_iou_logit`).
