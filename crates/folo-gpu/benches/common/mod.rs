@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use folo_core::Device;
+use folo_core::{Device, Tensor};
 use folo_gpu::kernels::conv::Conv2dDesc;
 use folo_gpu::kernels::coop::CoopConfig;
 use folo_gpu::kernels::optim::{ManyItem, OptimUpdate};
@@ -46,6 +46,23 @@ pub fn init_dev(name: &str) -> Option<(Device, GpuContext)> {
     })
 }
 
+/// Skip a benchmark if the adapter cannot bind all its storage buffers.
+pub fn init_with_buffers(name: &str, required: u32) -> Option<(Device, GpuContext)> {
+    let (dev, ctx) = init_dev(name)?;
+    let slots = ctx.caps().max_storage_buffers;
+    if slots < required {
+        eprintln!("{name}: skipping (max_storage_buffers {slots} < {required})");
+        return None;
+    }
+    Some((dev, ctx))
+}
+
+/// Training benchmarks run half precision first when the backend can compute it.
+pub fn training_dtypes(dev: Device) -> &'static [folo_core::DType] {
+    use folo_core::DType::{F16, F32};
+    if folo_core::backend::computes_f16(dev) { &[F16, F32] } else { &[F32] }
+}
+
 pub fn dtypes(ctx: &GpuContext) -> &'static [DType] {
     if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] }
 }
@@ -86,6 +103,31 @@ pub fn many_items<'a>(bufs: &'a [Vec<GpuBuffer>; 4], lens: &[usize]) -> Vec<Many
 pub fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
+}
+
+/// Measure live MiB after forward, peak MiB across both passes and the dispatch count.
+/// Hold gradients through the peak sample. The backward pass controls the lifetime of the outputs.
+pub fn measure_step(
+    ctx: &GpuContext,
+    run_fwd: impl FnOnce() -> Vec<Tensor>,
+    run_bwd: impl FnOnce(Vec<Tensor>) -> Vec<folo_core::Grads>,
+) -> (f64, f64, u64) {
+    ctx.sync().unwrap();
+    let base = ctx.vram_stats().live_bytes;
+    let d0 = ctx.work_stats().dispatches;
+    ctx.reset_peak_memory();
+
+    let outs = run_fwd();
+    ctx.sync().unwrap();
+    let tape_bytes = ctx.vram_stats().live_bytes.saturating_sub(base);
+
+    let gs = run_bwd(outs);
+    ctx.sync().unwrap();
+    let peak_bytes = ctx.peak_memory().peak_live_bytes.saturating_sub(base);
+    let dispatches = ctx.work_stats().dispatches - d0;
+    drop(gs);
+    ctx.sync().unwrap();
+    (tape_bytes as f64 / (1024.0 * 1024.0), peak_bytes as f64 / (1024.0 * 1024.0), dispatches)
 }
 
 /// Measure alternating reference and fused runs, returning the median per call for each.

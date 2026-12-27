@@ -159,13 +159,8 @@ impl Comparison<'_> {
 }
 
 fn main() {
-    let Some((dev, ctx)) = common::init_dev("distill_feat") else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        eprintln!("distill_feat: skipping (max_storage_buffers {} < 6)", ctx.caps().max_storage_buffers);
-        return;
-    }
-    let has_f16 = folo_core::backend::computes_f16(dev);
-    let dtypes: &[DType] = if has_f16 { &[DType::F16, DType::F32] } else { &[DType::F32] };
+    let Some((dev, ctx)) = common::init_with_buffers("distill_feat", 6) else { return };
+    let dtypes = common::training_dtypes(dev);
     let mut rng = Rng::seed(2026);
     let seed = Tensor::full_with([], 1.0, DType::F32, dev).unwrap();
     let comparison = |dt| Comparison { ctx: &ctx, seed: &seed, dt };

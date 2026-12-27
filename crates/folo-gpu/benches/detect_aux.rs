@@ -257,8 +257,7 @@ fn measure_vram_mb(ctx: &GpuContext, f: impl FnOnce() -> Tensor, seed: &Tensor) 
 
 fn main() {
     let Some((dev, ctx)) = common::init_dev("detect_aux") else { return };
-    let has_f16 = folo_core::backend::computes_f16(dev);
-    let dtypes: &[DType] = if has_f16 { &[DType::F16, DType::F32] } else { &[DType::F32] };
+    let dtypes = common::training_dtypes(dev);
     let seed = Tensor::full_with([], 1.0, DType::F32, dev).unwrap();
     let reg_max = 16usize;
 

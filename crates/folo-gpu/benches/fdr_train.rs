@@ -7,7 +7,7 @@ mod common;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_no_grad};
-use folo_gpu::{GpuContext, try_fdr_film_silu, try_fdr_summary};
+use folo_gpu::{try_fdr_film_silu, try_fdr_summary};
 
 fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, bins: &Tensor, out_dt: DType) -> Tensor {
     let (b, _, h, w) = box_logits.dims4().unwrap();
@@ -160,35 +160,8 @@ impl FdrStepBench {
     }
 }
 
-fn measure_step(
-    ctx: &GpuContext,
-    run_fwd: impl Fn() -> Vec<Tensor>,
-    run_bwd: impl Fn(Vec<Tensor>) -> Vec<folo_core::Grads>,
-) -> (f64, f64, u64) {
-    ctx.sync().unwrap();
-    let base = ctx.vram_stats().live_bytes;
-    let d0 = ctx.work_stats().dispatches;
-    ctx.reset_peak_memory();
-
-    let outs = run_fwd();
-    ctx.sync().unwrap();
-    let tape_bytes = ctx.vram_stats().live_bytes.saturating_sub(base);
-
-    let gs = run_bwd(outs);
-    ctx.sync().unwrap();
-    let peak_bytes = ctx.peak_memory().peak_live_bytes.saturating_sub(base);
-    let dispatches = ctx.work_stats().dispatches - d0;
-    drop(gs);
-    ctx.sync().unwrap();
-    (tape_bytes as f64 / (1024.0 * 1024.0), peak_bytes as f64 / (1024.0 * 1024.0), dispatches)
-}
-
 fn main() {
-    let Some((dev, ctx)) = common::init_dev("fdr_train") else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        eprintln!("fdr_train: skipping (max_storage_buffers {} < 6)", ctx.caps().max_storage_buffers);
-        return;
-    }
+    let Some((dev, ctx)) = common::init_with_buffers("fdr_train", 6) else { return };
     let has_f16 = folo_core::backend::computes_f16(dev);
     let mut rng = Rng::seed(3390);
 
@@ -229,7 +202,7 @@ fn main() {
             [(Op::Summary, "fdr_summary"), (Op::Film, "fdr_film_silu"), (Op::Combined, "combined")]
         {
             let measure = |fused| {
-                measure_step(
+                common::measure_step(
                     &ctx,
                     || bench.forward(op, fused),
                     |outs| {
