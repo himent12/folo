@@ -45,12 +45,34 @@ fn unfused_adagn(
     }
 }
 
+fn compare(
+    ctx: &GpuContext,
+    label: &str,
+    dt: DType,
+    repeats: usize,
+    unfused: impl Fn() -> Tensor,
+    fused: impl Fn() -> Tensor,
+) {
+    let (y_u, du) = trace_count(ctx, || with_no_grad(&unfused));
+    let (y_f, df) = trace_count(ctx, || with_no_grad(&fused));
+    let err = max_abs_err(&y_u, &y_f);
+    let (u_us, f_us) = common::time_pair::<7, 4>(
+        ctx,
+        repeats,
+        1e6,
+        || with_no_grad(|| drop(unfused())),
+        || with_no_grad(|| drop(fused())),
+    );
+    let dispatches = format!("{du}->{df}");
+    let dtype = if dt == DType::F16 { "F16" } else { "F32" };
+    println!(
+        "{label:<44} {dtype:<4} {u_us:>10.1} {f_us:>10.1} {:>7.2}x {dispatches:>9} {err:>9.2e}",
+        u_us / f_us
+    );
+}
+
 fn main() {
-    let Some((dev, ctx)) = common::init_dev("fused_world_ops") else { return };
-    if ctx.caps().max_storage_buffers < 7 {
-        eprintln!("fused_world_ops: skipping (max_storage_buffers {} < 7)", ctx.caps().max_storage_buffers);
-        return;
-    }
+    let Some((dev, ctx)) = common::init_with_buffers("fused_world_ops", 7) else { return };
     let has_f16 = folo_core::backend::computes_f16(dev);
     let dtypes: &[DType] = if has_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
     let mut rng = Rng::seed(2026);
@@ -90,61 +112,25 @@ fn main() {
         let ones0 = Tensor::ones([b, c, 1, 1]).to_device(dev).unwrap();
 
         for &dt in dtypes {
-            let x = if dt == DType::F32 { x0.clone() } else { x0.to_dtype(dt).unwrap() };
-            let g = if dt == DType::F32 { g0.clone() } else { g0.to_dtype(dt).unwrap() };
-            let bt = if dt == DType::F32 { b0.clone() } else { b0.to_dtype(dt).unwrap() };
-            let sc = if dt == DType::F32 { sc0.clone() } else { sc0.to_dtype(dt).unwrap() };
-            let sh = if dt == DType::F32 { sh0.clone() } else { sh0.to_dtype(dt).unwrap() };
+            let x = x0.to_dtype(dt).unwrap();
+            let g = g0.to_dtype(dt).unwrap();
+            let bt = b0.to_dtype(dt).unwrap();
+            let sc = sc0.to_dtype(dt).unwrap();
+            let sh = sh0.to_dtype(dt).unwrap();
             let sc4 = sc.reshape([b, c, 1, 1]).unwrap();
             let sh4 = sh.reshape([b, c, 1, 1]).unwrap();
-            let ones4 = if dt == DType::F32 { ones0.clone() } else { ones0.to_dtype(dt).unwrap() };
+            let ones4 = ones0.to_dtype(dt).unwrap();
 
-            let (y_u, du) = trace_count(&ctx, || {
-                with_no_grad(|| unfused_adagn(&x, groups, &g, &bt, &sc4, &sh4, &ones4, 1e-5, act))
-            });
-            let (y_f, df) = trace_count(&ctx, || {
-                with_no_grad(|| {
+            compare(
+                &ctx,
+                label,
+                dt,
+                repeats,
+                || unfused_adagn(&x, groups, &g, &bt, &sc4, &sh4, &ones4, 1e-5, act),
+                || {
                     group_norm_film_act(&x, groups, Some(&g), Some(&bt), Some(&sc), Some(&sh), 1e-5, act)
                         .unwrap()
-                })
-            });
-            let err = max_abs_err(&y_u, &y_f);
-            let (u_us, f_us) = common::time_pair::<7, 4>(
-                &ctx,
-                repeats,
-                1e6,
-                || {
-                    with_no_grad(|| {
-                        drop(unfused_adagn(&x, groups, &g, &bt, &sc4, &sh4, &ones4, 1e-5, act));
-                    })
                 },
-                || {
-                    with_no_grad(|| {
-                        drop(
-                            group_norm_film_act(
-                                &x,
-                                groups,
-                                Some(&g),
-                                Some(&bt),
-                                Some(&sc),
-                                Some(&sh),
-                                1e-5,
-                                act,
-                            )
-                            .unwrap(),
-                        );
-                    })
-                },
-            );
-            let dstr = format!("{du}->{df}");
-            println!(
-                "{label:<44} {:<4} {:>10.1} {:>10.1} {:>7.2}x {:>9} {:>9.2e}",
-                if dt == DType::F16 { "F16" } else { "F32" },
-                u_us,
-                f_us,
-                u_us / f_us,
-                dstr,
-                err
             );
         }
     }
@@ -180,15 +166,17 @@ fn main() {
         rope_f32.to_device(dev).unwrap();
 
         for &dt in dtypes {
-            let x = if dt == DType::F32 { x0.clone() } else { x0.to_dtype(dt).unwrap() };
-            let w = if dt == DType::F32 { w0.clone() } else { w0.to_dtype(dt).unwrap() };
+            let x = x0.to_dtype(dt).unwrap();
+            let w = w0.to_dtype(dt).unwrap();
             let norm = RmsNorm::from_tensors(hd, Some(w.clone()), 1e-6).unwrap();
 
-            let (y_u, du) = trace_count(&ctx, || {
-                with_no_grad(|| rope_f32.apply(&norm.forward(&x).unwrap(), gh, gw).unwrap())
-            });
-            let (y_f, df) = trace_count(&ctx, || {
-                with_no_grad(|| {
+            compare(
+                &ctx,
+                label,
+                dt,
+                repeats,
+                || rope_f32.apply(&norm.forward(&x).unwrap(), gh, gw).unwrap(),
+                || {
                     qk_rmsnorm_rope2d(
                         &x,
                         Some(&w),
@@ -201,46 +189,7 @@ fn main() {
                         1e-6,
                     )
                     .unwrap()
-                })
-            });
-            let err = max_abs_err(&y_u, &y_f);
-            let (u_us, f_us) = common::time_pair::<7, 4>(
-                &ctx,
-                repeats,
-                1e6,
-                || {
-                    with_no_grad(|| {
-                        drop(rope_f32.apply(&norm.forward(&x).unwrap(), gh, gw).unwrap());
-                    })
                 },
-                || {
-                    with_no_grad(|| {
-                        drop(
-                            qk_rmsnorm_rope2d(
-                                &x,
-                                Some(&w),
-                                &rope_f32.cos_h,
-                                &rope_f32.sin_h,
-                                &rope_f32.cos_w,
-                                &rope_f32.sin_w,
-                                gh,
-                                gw,
-                                1e-6,
-                            )
-                            .unwrap(),
-                        );
-                    })
-                },
-            );
-            let dstr = format!("{du}->{df}");
-            println!(
-                "{label:<44} {:<4} {:>10.1} {:>10.1} {:>7.2}x {:>9} {:>9.2e}",
-                if dt == DType::F16 { "F16" } else { "F32" },
-                u_us,
-                f_us,
-                u_us / f_us,
-                dstr,
-                err
             );
         }
     }

@@ -71,106 +71,40 @@ impl Layer {
 
 /// Exact `WsQARepConv3x3` layer specs (`(co, ci, has_gamma_id)`) of `folo2-s`, `folo2-l`, and `folo2-x` (O2m).
 fn model_specs(scale: &str) -> Vec<(usize, usize, bool)> {
-    let mut v = Vec::new();
-    let mut push = |n: usize, co: usize, ci: usize| {
-        for _ in 0..n {
-            v.push((co, ci, co == ci));
-        }
-    };
-    match scale {
-        "folo2-s" => {
-            // stage2(1x32), stage3(2x64), stage4(2x128), stage5(3x192), td4(1x128), out3(1x64), out4(1x128), out5(1x192)
-            // head: 3x(box0: 32<-{128,256,384}, box1: 32, cls0: 64)
-            push(1, 32, 32);
-            push(2, 64, 64);
-            push(2, 128, 128);
-            push(3, 192, 192);
-            push(1, 128, 128);
-            push(1, 64, 64);
-            push(1, 128, 128);
-            push(1, 192, 192);
-            push(1, 32, 128);
-            push(1, 32, 256);
-            push(1, 32, 384);
-            push(3, 32, 32);
-            push(3, 64, 64);
-        }
-        "folo2-l" => {
-            // stage2(2x64), stage3(4x128), stage4(4x256), stage5(4x256), td4(2x256), out3(2x128), out4(2x256), out5(2x256)
-            // head: 3x(box0: 64<-{256,512,512}, box1: 64, cls0: 128)
-            push(2, 64, 64);
-            push(4, 128, 128);
-            push(4, 256, 256);
-            push(4, 256, 256);
-            push(2, 256, 256);
-            push(2, 128, 128);
-            push(2, 256, 256);
-            push(2, 256, 256);
-            push(1, 64, 256);
-            push(2, 64, 512);
-            push(3, 64, 64);
-            push(3, 128, 128);
-        }
-        "folo2-x" => {
-            // stage2(2x80), stage3(4x160), stage4(4x320), stage5(4x320), td4(2x320), out3(2x160), out4(2x320), out5(3x320)
-            // head: 3x(box0: 64<-{320,640,640}, box1: 64, cls0: 160)
-            push(2, 80, 80);
-            push(4, 160, 160);
-            push(4, 320, 320);
-            push(4, 320, 320);
-            push(2, 320, 320);
-            push(2, 160, 160);
-            push(2, 320, 320);
-            push(3, 320, 320);
-            push(1, 64, 320);
-            push(2, 64, 640);
-            push(3, 64, 64);
-            push(3, 160, 160);
-        }
+    // Repeats in stage2..5, td4, out3..5 order, stage widths, and box tower width.
+    let (repeats, [s2, s3, s4, s5], box_width) = match scale {
+        "folo2-s" => ([1, 2, 2, 3, 1, 1, 1, 1], [32, 64, 128, 192], 32),
+        "folo2-l" => ([2, 4, 4, 4, 2, 2, 2, 2], [64, 128, 256, 256], 64),
+        "folo2-x" => ([2, 4, 4, 4, 2, 2, 2, 3], [80, 160, 320, 320], 64),
         _ => unreachable!(),
+    };
+    let mut layers = Vec::with_capacity(repeats.iter().sum::<usize>() + 9);
+    for (n, c) in repeats.into_iter().zip([s2, s3, s4, s5, s4, s3, s4, s5]) {
+        layers.extend(std::iter::repeat_n((c, c, true), n));
     }
-    v
+    // Keep box0, box1 and cls0 grouped in the original order for seeded initialization.
+    for ci in [2 * s3, 2 * s4, 2 * s5] {
+        layers.push((box_width, ci, box_width == ci));
+    }
+    layers.extend([(box_width, box_width, true); 3]);
+    layers.extend([(s3, s3, true); 3]);
+    layers
 }
 
 /// Measure (tape_mb_after_fwd, peak_mb_across_fwd_bwd, dispatches_fwd_bwd).
 /// For realistic training tape accounting, each layer's `w_eff` is held until its backward (matching F32 conv2d),
 /// while `eye` caches for unfused are counted separately via `extra_eye_mb`.
 fn measure_stack(ctx: &GpuContext, layers: &[Layer], fused: bool) -> (f64, f64, u64) {
-    ctx.sync().unwrap();
-    let base = ctx.vram_stats().live_bytes;
-    let d0 = ctx.work_stats().dispatches;
-    ctx.reset_peak_memory();
-
-    // Forward all layers (holding only `sum_all` / graph root like an AMP step where conv2d holds w16, not w_eff).
-    let mut roots = Vec::with_capacity(layers.len());
-    for l in layers {
-        let w = l.forward(fused);
-        roots.push(w);
-    }
-    ctx.sync().unwrap();
-    let live_with_weff = ctx.vram_stats().live_bytes.saturating_sub(base);
-
-    // Backward all layers.
-    let mut grads = Vec::with_capacity(layers.len());
-    for (l, w) in layers.iter().zip(roots.drain(..)) {
-        grads.push(w.backward_with(&l.grad_w).unwrap());
-    }
-    ctx.sync().unwrap();
-    let peak_bytes = ctx.peak_memory().peak_live_bytes.saturating_sub(base);
-    let dispatches = ctx.work_stats().dispatches - d0;
-    drop(grads);
-    ctx.sync().unwrap();
-    (live_with_weff as f64 / (1024.0 * 1024.0), peak_bytes as f64 / (1024.0 * 1024.0), dispatches)
+    common::measure_step(
+        ctx,
+        || layers.iter().map(|layer| layer.forward(fused)).collect(),
+        |roots| layers.iter().zip(roots).map(|(layer, w)| w.backward_with(&layer.grad_w).unwrap()).collect(),
+    )
 }
 
 fn main() {
-    let Some((dev, ctx)) = common::init_dev("ws_repconv") else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        eprintln!("ws_repconv: skipping (max_storage_buffers {} < 6)", ctx.caps().max_storage_buffers);
-        return;
-    }
-    let has_f16 = folo_core::backend::computes_f16(dev);
-    let dtypes: &[DType] = if has_f16 { &[DType::F16, DType::F32] } else { &[DType::F32] };
+    let Some((dev, ctx)) = common::init_with_buffers("ws_repconv", 6) else { return };
+    let dtypes = common::training_dtypes(dev);
     let mut rng = Rng::seed(3200);
 
     println!("\n=== Full-Model WsQARepConv3x3 Stack Fold Forward + Backward (Unfused vs Fused GPU) ===");
