@@ -55,58 +55,80 @@ impl Deleted {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Route {
-    Overview,
-    Datasets,
-    Dataset(String),
-    Runs,
-    Run(String),
-    RunCompare,
-    Models,
-    Model(String),
-    ModelCompare,
-    Benches,
-    Bench(String),
-    BenchEntry(String, String),
-    BenchCompare(String),
-    Playground,
-    LabelJobs,
-    LabelJob(String),
-    World,
-    Rl,
-    Settings,
-}
+// Keep each destination's section, page renderer and canonical test path together.
+// The CLI parser below also accepts aliases that are not canonical URL paths.
+macro_rules! app_routes {
+    (@path $path:literal) => { $path.into() };
+    (@path $path:literal, $($arg:ident),+) => { format!($path, $($arg = $arg),+) };
+    ($( $section:ident { $(
+        $route:ident $(($($arg:ident: $ty:ty),+))? => $page:ident, $path:literal;
+    )+ } )+) => {
+        #[derive(Clone, PartialEq, Eq, Debug)]
+        pub enum Route { $($( $route $(($($ty),+))?, )+)+ }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Section {
-    Overview,
-    Datasets,
-    Runs,
-    Models,
-    Benchmarks,
-    Playground,
-    Labeling,
-    World,
-    Rl,
-    Settings,
-}
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum Section { $( $section, )+ }
 
-impl Section {
-    pub(super) fn nav_id(self) -> &'static str {
-        match self {
-            Section::Overview => "nav-Overview",
-            Section::Datasets => "nav-Datasets",
-            Section::Runs => "nav-Runs",
-            Section::Models => "nav-Models",
-            Section::Benchmarks => "nav-Benchmarks",
-            Section::Playground => "nav-Playground",
-            Section::Labeling => "nav-Labeling",
-            Section::World => "nav-World",
-            Section::Rl => "nav-Rl",
-            Section::Settings => "nav-Settings",
+        impl Section {
+            pub(super) fn nav_id(self) -> &'static str {
+                match self { $( Self::$section => concat!("nav-", stringify!($section)), )+ }
+            }
         }
+
+        impl Route {
+            /// Canonical URL path for this route.
+            #[cfg(test)]
+            pub fn path(&self) -> String {
+                match self {
+                    $($( Self::$route $(($($arg),+))? => app_routes!(@path $path $(, $($arg),+)?), )+)+
+                }
+            }
+
+            pub fn section(&self) -> Section {
+                match self { $( $( Self::$route { .. } )|+ => Section::$section, )+ }
+            }
+        }
+
+        impl FoloApp {
+            pub(super) fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+                match self.route.clone() {
+                    $($( Route::$route $(($($arg),+))? => self.$page($( $(&$arg,)+ )? window, cx), )+)+
+                }
+            }
+        }
+    };
+}
+
+app_routes! {
+    Overview { Overview => overview, "/"; }
+    Datasets {
+        Datasets => datasets, "/datasets";
+        Dataset(id: String) => dataset, "/datasets/{id}";
     }
+    Runs {
+        Runs => runs, "/runs";
+        Run(id: String) => run_view, "/runs/{id}";
+        RunCompare => run_compare_view, "/runs/compare";
+    }
+    Models {
+        Models => models, "/models";
+        Model(id: String) => model_view, "/models/{id}";
+        ModelCompare => model_compare_view, "/models/compare";
+    }
+    Benchmarks {
+        Benches => benches, "/benchmarks";
+        Bench(id: String) => bench_view, "/benchmarks/{id}";
+        BenchEntry(b: String, e: String) => bench_entry_view, "/benchmarks/{b}/entries/{e}";
+        BenchCompare(b: String) => bench_compare_view, "/benchmarks/{b}/compare";
+    }
+    Playground { Playground => playground, "/playground"; }
+    Labeling {
+        LabelJobs => label_jobs_screen, "/labeling";
+        LabelJob(id: String) => label_job_view, "/labeling/{id}";
+    }
+    World { World => world_screen, "/world"; }
+    Rl { Rl => rl_screen, "/rl"; }
+    Settings { Settings => settings, "/settings"; }
 }
 
 impl Route {
@@ -142,49 +164,6 @@ impl Route {
             ("settings", None) => Route::Settings,
             _ => return None,
         })
-    }
-
-    /// Canonical URL path for this route.
-    #[cfg(test)]
-    pub fn path(&self) -> String {
-        match self {
-            Route::Overview => "/".into(),
-            Route::Datasets => "/datasets".into(),
-            Route::Dataset(id) => format!("/datasets/{id}"),
-            Route::Runs => "/runs".into(),
-            Route::Run(id) => format!("/runs/{id}"),
-            Route::RunCompare => "/runs/compare".into(),
-            Route::Models => "/models".into(),
-            Route::Model(id) => format!("/models/{id}"),
-            Route::ModelCompare => "/models/compare".into(),
-            Route::Benches => "/benchmarks".into(),
-            Route::Bench(id) => format!("/benchmarks/{id}"),
-            Route::BenchEntry(b, e) => format!("/benchmarks/{b}/entries/{e}"),
-            Route::BenchCompare(b) => format!("/benchmarks/{b}/compare"),
-            Route::Playground => "/playground".into(),
-            Route::LabelJobs => "/labeling".into(),
-            Route::LabelJob(id) => format!("/labeling/{id}"),
-            Route::World => "/world".into(),
-            Route::Rl => "/rl".into(),
-            Route::Settings => "/settings".into(),
-        }
-    }
-
-    pub fn section(&self) -> Section {
-        match self {
-            Route::Overview => Section::Overview,
-            Route::Datasets | Route::Dataset(_) => Section::Datasets,
-            Route::Runs | Route::Run(_) | Route::RunCompare => Section::Runs,
-            Route::Models | Route::Model(_) | Route::ModelCompare => Section::Models,
-            Route::Benches | Route::Bench(_) | Route::BenchEntry(..) | Route::BenchCompare(_) => {
-                Section::Benchmarks
-            }
-            Route::Playground => Section::Playground,
-            Route::LabelJobs | Route::LabelJob(_) => Section::Labeling,
-            Route::World => Section::World,
-            Route::Rl => Section::Rl,
-            Route::Settings => Section::Settings,
-        }
     }
 }
 
