@@ -410,31 +410,16 @@ fn evaluate_single_scenario<E: MultimodalOmniEntry + ?Sized>(
     })
 }
 
-impl ScenarioMultimodalMetrics {
-    fn fields(&self) -> [f64; 6] {
-        [
-            self.min_ade_k,
-            self.min_fde_k,
-            self.oracle_k_map50,
-            self.mode_coverage,
-            self.mode_prob_brier,
-            self.crps_centroid,
-        ]
-    }
+macro_rules! impl_mm_fields {
+    ($($ty:ident),*) => {$(
+        impl $ty {
+            fn fields(&self) -> [f64; 6] {
+                [self.min_ade_k, self.min_fde_k, self.oracle_k_map50, self.mode_coverage, self.mode_prob_brier, self.crps_centroid]
+            }
+        }
+    )*};
 }
-
-impl OmniMultimodalReport {
-    fn fields(&self) -> [f64; 6] {
-        [
-            self.min_ade_k,
-            self.min_fde_k,
-            self.oracle_k_map50,
-            self.mode_coverage,
-            self.mode_prob_brier,
-            self.crps_centroid,
-        ]
-    }
-}
+impl_mm_fields!(ScenarioMultimodalMetrics, OmniMultimodalReport);
 
 fn compute_multimodal_fingerprint(cfg: &OmniMultimodalBenchConfig, report: &OmniMultimodalReport) -> String {
     let mut h = Digest128::new(0x0A1B_E4C4_5017_0909);

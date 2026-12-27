@@ -207,69 +207,43 @@ pub(crate) fn score_pixel_cf_frames(
 
 /// Selects deterministic contrasting action pairs `(a_1, a_2)` guaranteed to produce diverging trajectories.
 fn contrasting_action_pair(env_name: &str, space: &ActionSpace, idx: usize) -> (Action, Action) {
+    const D: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let disc = |pairs: &[(u32, u32)]| {
+        let (a, b) = pairs[idx % pairs.len()];
+        (Action::Discrete(a), Action::Discrete(b))
+    };
+    let cont = |pairs: &[(&[f32], &[f32])]| {
+        let (a, b) = pairs[idx % pairs.len()];
+        (Action::Continuous(a.to_vec()), Action::Continuous(b.to_vec()))
+    };
     match (env_name, space) {
-        ("arena", ActionSpace::Discrete { .. }) => {
-            const PAIRS: [(u32, u32); 4] = [(1, 2), (3, 4), (5, 8), (6, 7)];
-            let (a, b) = PAIRS[idx % PAIRS.len()];
-            (Action::Discrete(a), Action::Discrete(b))
-        }
-        ("arena", ActionSpace::Continuous { .. }) => {
-            const D: f32 = std::f32::consts::FRAC_1_SQRT_2;
-            const PAIRS: [([f32; 2], [f32; 2]); 4] = [
-                ([1.0, 0.0], [-1.0, 0.0]),
-                ([0.0, 1.0], [0.0, -1.0]),
-                ([D, D], [-D, -D]),
-                ([D, -D], [-D, D]),
-            ];
-            let (a, b) = PAIRS[idx % PAIRS.len()];
-            (Action::Continuous(a.to_vec()), Action::Continuous(b.to_vec()))
-        }
-        ("breakout", ActionSpace::Discrete { .. }) => {
-            if idx.is_multiple_of(2) {
-                (Action::Discrete(1), Action::Discrete(2))
-            } else {
-                (Action::Discrete(2), Action::Discrete(1))
-            }
-        }
-        ("breakout", ActionSpace::Continuous { .. }) => {
-            if idx.is_multiple_of(2) {
-                (Action::Continuous(vec![-1.0]), Action::Continuous(vec![1.0]))
-            } else {
-                (Action::Continuous(vec![1.0]), Action::Continuous(vec![-1.0]))
-            }
-        }
-        ("drive", ActionSpace::Continuous { .. }) => {
-            const PAIRS: [([f32; 2], [f32; 2]); 4] = [
-                ([-1.0, 0.9], [1.0, 0.9]),
-                ([0.0, 1.0], [0.0, -1.0]),
-                ([-0.85, 0.75], [0.85, -0.4]),
-                ([0.85, 0.75], [-0.85, -0.4]),
-            ];
-            let (a, b) = PAIRS[idx % PAIRS.len()];
-            (Action::Continuous(a.to_vec()), Action::Continuous(b.to_vec()))
-        }
-        ("drive", ActionSpace::Discrete { .. }) => {
-            const PAIRS: [(u32, u32); 2] = [(3, 4), (1, 2)];
-            let (a, b) = PAIRS[idx % PAIRS.len()];
-            (Action::Discrete(a), Action::Discrete(b))
-        }
-        (_, ActionSpace::Discrete { names }) => {
-            if names.len() >= 3 {
-                let a = 1 + (idx % (names.len() - 1));
-                let b = 1 + ((idx + 1) % (names.len() - 1));
-                (Action::Discrete(a as u32), Action::Discrete(b as u32))
-            } else if names.len() == 2 {
-                (Action::Discrete(0), Action::Discrete(1))
-            } else {
-                (Action::Discrete(0), Action::Discrete(0))
-            }
-        }
+        ("arena", ActionSpace::Discrete { .. }) => disc(&[(1, 2), (3, 4), (5, 8), (6, 7)]),
+        ("arena", ActionSpace::Continuous { .. }) => cont(&[
+            (&[1.0, 0.0], &[-1.0, 0.0]),
+            (&[0.0, 1.0], &[0.0, -1.0]),
+            (&[D, D], &[-D, -D]),
+            (&[D, -D], &[-D, D]),
+        ]),
+        ("breakout", ActionSpace::Discrete { .. }) => disc(&[(1, 2), (2, 1)]),
+        ("breakout", ActionSpace::Continuous { .. }) => cont(&[(&[-1.0], &[1.0]), (&[1.0], &[-1.0])]),
+        ("drive", ActionSpace::Continuous { .. }) => cont(&[
+            (&[-1.0, 0.9], &[1.0, 0.9]),
+            (&[0.0, 1.0], &[0.0, -1.0]),
+            (&[-0.85, 0.75], &[0.85, -0.4]),
+            (&[0.85, 0.75], &[-0.85, -0.4]),
+        ]),
+        ("drive", ActionSpace::Discrete { .. }) => disc(&[(3, 4), (1, 2)]),
+        (_, ActionSpace::Discrete { names }) => match names.len() {
+            n if n >= 3 => (
+                Action::Discrete((1 + idx % (n - 1)) as u32),
+                Action::Discrete((1 + (idx + 1) % (n - 1)) as u32),
+            ),
+            2 => (Action::Discrete(0), Action::Discrete(1)),
+            _ => (Action::Discrete(0), Action::Discrete(0)),
+        },
         (_, ActionSpace::Continuous { dim, low, high, .. }) => {
-            let mut a = vec![0.0f32; *dim];
-            let mut b = vec![0.0f32; *dim];
-            let d = idx % (*dim).max(1);
-            a[d] = low[d];
-            b[d] = high[d];
+            let (mut a, mut b, d) = (vec![0.0f32; *dim], vec![0.0f32; *dim], idx % (*dim).max(1));
+            (a[d], b[d]) = (low[d], high[d]);
             (Action::Continuous(a), Action::Continuous(b))
         }
     }

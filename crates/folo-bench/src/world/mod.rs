@@ -43,28 +43,14 @@ pub const WORLD_BENCH_ENGINE_VERSION: u32 = 1;
 /// Finite upper cap (in dB) for exact-match or ultra-low-MSE PSNR so reports never emit `Infinity` or `NaN`.
 pub const MAX_PSNR_DB: f64 = folo_data::world::metrics::MAX_PSNR_DB;
 
-/// Errors returned by the world-model benchmark suite.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WorldBenchError {
-    /// Invalid [`WorldBenchConfig`] parameter.
-    Config(String),
-    /// Ground-truth environment creation or metric error.
-    Env(String),
-    /// Contestant ([`WorldEntry`]) failed or produced an invalid frame / non-finite reward.
-    Entry(String),
-}
-
-impl std::fmt::Display for WorldBenchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            WorldBenchError::Config(msg) => write!(f, "invalid world benchmark config: {msg}"),
-            WorldBenchError::Env(msg) => write!(f, "world benchmark environment error: {msg}"),
-            WorldBenchError::Entry(msg) => write!(f, "world benchmark entry error: {msg}"),
-        }
+crate::define_bench_error! {
+    /// Errors returned by the world-model benchmark suite.
+    pub enum WorldBenchError ("world") {
+        Config => "Invalid [`WorldBenchConfig`] parameter.",
+        Env => "Ground-truth environment creation or metric error.",
+        Entry => "Contestant ([`WorldEntry`]) failed or produced an invalid frame / non-finite reward.",
     }
 }
-
-impl std::error::Error for WorldBenchError {}
 
 /// Convenience result alias for `folo_bench::world`.
 pub type Result<T> = std::result::Result<T, WorldBenchError>;
@@ -152,25 +138,23 @@ fn require_env<'a>(
     env.as_deref_mut().ok_or_else(|| WorldBenchError::Entry(format!("{label}::step called before reset")))
 }
 
+fn step_pred(out: folo_data::world::StepOut) -> WorldStepPrediction {
+    WorldStepPrediction { frame: out.frame, reward: Some(out.reward), done: Some(out.done) }
+}
+
 impl WorldEntry for OracleEnvEntry {
     fn name(&self) -> &str {
         &self.name
     }
-
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         self.env = Some(replay_env(ctx).map_err(WorldBenchError::Env)?);
         Ok(())
     }
-
     fn step(&mut self, action: &Action) -> Result<WorldStepPrediction> {
-        let out = require_env(&mut self.env, "OracleEnvEntry")?.step(action);
-        Ok(WorldStepPrediction { frame: out.frame, reward: Some(out.reward), done: Some(out.done) })
+        Ok(step_pred(require_env(&mut self.env, "OracleEnvEntry")?.step(action)))
     }
-
     fn fork(&self) -> Option<Box<dyn WorldEntry>> {
-        self.env.as_ref().map(|env| {
-            Box::new(Self { name: self.name.clone(), env: Some(env.clone_box()) }) as Box<dyn WorldEntry>
-        })
+        self.env.as_ref().map(|e| Box::new(Self { name: self.name.clone(), env: Some(e.clone_box()) }) as _)
     }
 }
 
@@ -239,30 +223,26 @@ impl WorldEntry for ConstantActionEntry {
     fn name(&self) -> &str {
         &self.name
     }
-
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         self.env = Some(replay_env(ctx).map_err(WorldBenchError::Env)?);
         self.fixed_action = Some(ctx.action_space.default_action());
         Ok(())
     }
-
     fn step(&mut self, _action: &Action) -> Result<WorldStepPrediction> {
         let env = require_env(&mut self.env, "ConstantActionEntry")?;
         let fixed = self
             .fixed_action
             .as_ref()
             .ok_or_else(|| WorldBenchError::Entry("ConstantActionEntry::step missing fixed action".into()))?;
-        let out = env.step(fixed);
-        Ok(WorldStepPrediction { frame: out.frame, reward: Some(out.reward), done: Some(out.done) })
+        Ok(step_pred(env.step(fixed)))
     }
-
     fn fork(&self) -> Option<Box<dyn WorldEntry>> {
-        self.env.as_ref().map(|env| {
+        self.env.as_ref().map(|e| {
             Box::new(Self {
                 name: self.name.clone(),
-                env: Some(env.clone_box()),
+                env: Some(e.clone_box()),
                 fixed_action: self.fixed_action.clone(),
-            }) as Box<dyn WorldEntry>
+            }) as _
         })
     }
 }

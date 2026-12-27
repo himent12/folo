@@ -90,19 +90,12 @@ fn unknown_enums_additive_fields_and_events() {
     );
 
     // Additive wire compatibility: ModelEval explicit null provenance keys, LabelRun empty id omission, legacy Step.
-    let ev_val = serde_json::to_value(ModelEval {
-        pr: vec![],
-        confusion: vec![],
-        per_class: vec![],
-        images: 0,
-        best_f1_conf: None,
-        dataset_id: None,
-        dataset_name: None,
-        split: None,
-        split_fallback: None,
-        confusion_conf: None,
-        confusion_iou: None,
-    })
+    let ev_val = serde_json::to_value(
+        serde_json::from_value::<ModelEval>(json!({
+            "pr": [], "confusion": [], "per_class": [], "images": 0
+        }))
+        .unwrap(),
+    )
     .unwrap();
     for k in ["dataset_id", "dataset_name", "split", "split_fallback", "confusion_conf", "confusion_iou"] {
         assert!(ev_val.as_object().unwrap().get(k).is_some_and(Value::is_null), "missing null `{k}`");
@@ -241,23 +234,22 @@ fn inference_preset_and_profile_wire_compatibility() {
 #[cfg(feature = "schema")]
 #[test]
 fn schema_leaves_unknown_out() {
-    for (s, expected) in [
-        (schemars::schema_for!(Optimizer), "musgd"),
-        (schemars::schema_for!(ResolvedOptimizer), "musgd"),
-        (schemars::schema_for!(InferencePreset), "balanced"),
-        (schemars::schema_for!(InferenceTask), "predict"),
+    use crate::test_util::schema_json as s;
+    for (v, expected) in [
+        (s::<Optimizer>(), "musgd"),
+        (s::<ResolvedOptimizer>(), "musgd"),
+        (s::<InferencePreset>(), "balanced"),
+        (s::<InferenceTask>(), "predict"),
     ] {
-        let v = serde_json::to_value(&s).unwrap().to_string();
         assert!(v.contains(expected) && !v.contains("unknown"), "{v}");
     }
-    let eff_s = serde_json::to_value(schemars::schema_for!(EffectiveInference)).unwrap().to_string();
+    let eff_s = s::<EffectiveInference>();
     assert!(
-        eff_s.contains("refine_edges") && eff_s.contains("checkpoint_profile") && eff_s.contains("nms_sigma"),
-        "{eff_s}"
+        eff_s.contains("refine_edges") && eff_s.contains("checkpoint_profile") && eff_s.contains("nms_sigma")
     );
-    let prof_s = serde_json::to_value(schemars::schema_for!(InferenceProfileReport)).unwrap().to_string();
-    assert!(prof_s.contains("recommended") && prof_s.contains("meets_budget"), "{prof_s}");
-    let v2_s = serde_json::to_value(schemars::schema_for!(ModelV2Config)).unwrap().to_string();
+    let prof_s = s::<InferenceProfileReport>();
+    assert!(prof_s.contains("recommended") && prof_s.contains("meets_budget"));
+    let v2_s = s::<ModelV2Config>();
     for k in ["fdr_loops", "mhc_neck", "wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx"] {
         assert!(v2_s.contains(k), "ModelV2Config schema missing `{k}`: {v2_s}");
     }

@@ -18,48 +18,33 @@ api_enums! {
 api_structs! {
     /// `GET /api/bench/benchmarks/{id}/entries/{entry_id}/result`: everything measured, for a finished entry.
     BenchResult {
-        pub entry: BenchEntry => "The entry.",
-        pub accuracy: BenchAccuracy => "Accuracy on the unchanged images.",
+        pub entry: BenchEntry => "The entry.", pub accuracy: BenchAccuracy => "Accuracy on the unchanged images.",
         pub robustness: Option<BenchRobustness> => "Accuracy under each condition; `null` when the conditions were not run.",
         pub calibration: Option<BenchCalibration> => "How well confidence predicts being right; `null` without confidences, and when no detection reaches confidence 0.1 (the entry is then `partial`).",
-        pub localization: BenchLocalization => "How tight the boxes are.",
-        pub self_labeling: BenchSelfLabeling => "What the contestant's own labels would be worth.",
+        pub localization: BenchLocalization => "How tight the boxes are.", pub self_labeling: BenchSelfLabeling => "What the contestant's own labels would be worth.",
     }
     /// Accuracy on the unchanged images (docs/METRICS.md for AP).
     BenchAccuracy {
-        pub map50_95: f32 => "mAP@0.5:0.95: the accuracy axis.",
-        pub ci95: [f32; 2] => "Its 95% bootstrap interval over images, `[low, high]`.",
+        pub map50_95: f32 => "mAP@0.5:0.95: the accuracy axis.", pub ci95: [f32; 2] => "Its 95% bootstrap interval over images, `[low, high]`.",
         pub map50: f32 => "mAP@0.5.", pub map75: f32 => "mAP@0.75.",
-        pub precision: f32 => "Class-mean precision at `best_conf`.",
-        pub recall: f32 => "Class-mean recall at `best_conf`.",
-        pub f1: f32 => "Class-mean F1 at `best_conf`.",
+        pub precision: f32 => "Class-mean precision at `best_conf`.", pub recall: f32 => "Class-mean recall at `best_conf`.", pub f1: f32 => "Class-mean F1 at `best_conf`.",
         pub best_conf: f32 => "The confidence with the best class-mean F1 (the highest on ties). With `f1` 0 there is no best F1: F1 is 0 at every confidence and this is 1, or 0 when no class has a true box.",
         pub map_small: Option<f32> => "mAP@0.5:0.95 of objects under 32² px; `null` when the benchmark has none.",
-        pub map_medium: Option<f32> => "Of objects from 32² to 96² px.",
-        pub map_large: Option<f32> => "Of objects over 96² px.",
+        pub map_medium: Option<f32> => "Of objects from 32² to 96² px.", pub map_large: Option<f32> => "Of objects over 96² px.",
         pub per_class: Vec<BenchClassAccuracy> => "Per class with at least one true box, in class order.",
     }
     /// Accuracy on one class.
-    BenchClassAccuracy {
-        pub class: u32 => "Class index.", pub truths: u64 => "True boxes of the class.",
-        pub map50: f32 => "AP@0.5.", pub map50_95: f32 => "AP@0.5:0.95.",
-    }
+    BenchClassAccuracy { pub class: u32 => "Class index.", pub truths: u64 => "True boxes of the class.", pub map50: f32 => "AP@0.5.", pub map50_95: f32 => "AP@0.5:0.95." }
     /// Accuracy under the plan's conditions.
-    BenchRobustness {
-        pub retention: f32 => "The robustness axis: the weighted mean of the conditions' `retention`.",
-        pub conditions: Vec<BenchConditionResult> => "Per condition, in plan order.",
-    }
+    BenchRobustness { pub retention: f32 => "The robustness axis: the weighted mean of the conditions' `retention`.", pub conditions: Vec<BenchConditionResult> => "Per condition, in plan order." }
     /// One condition's result.
     BenchConditionResult {
         pub condition: String => "The condition's id.", pub weight: f32 => "Its weight in the plan.",
-        pub retention: f32 => "The mean of its severities' `retention`.",
-        pub points: Vec<BenchSeverityPoint> => "Per severity run, ascending.",
+        pub retention: f32 => "The mean of its severities' `retention`.", pub points: Vec<BenchSeverityPoint> => "Per severity run, ascending.",
     }
     /// Accuracy at one severity of a condition.
-    [Copy]
-    BenchSeverityPoint {
-        pub severity: u8 => "The severity, `1..=5`.",
-        pub map50_95: f32 => "mAP@0.5:0.95 under it.", pub map50: f32 => "mAP@0.5 under it.",
+    [Copy] BenchSeverityPoint {
+        pub severity: u8 => "The severity, `1..=5`.", pub map50_95: f32 => "mAP@0.5:0.95 under it.", pub map50: f32 => "mAP@0.5 under it.",
         pub retention: f32 => "`min(1, map50_95 / the unchanged images' map50_95)`; 0 when that is 0.",
     }
     /// Reliability of the confidences on the unchanged images.
@@ -69,8 +54,7 @@ api_structs! {
         pub bins: Vec<BenchCalibrationBin> => "Ten bins of confidence, `[0, 0.1)` to `[0.9, 1]`.",
     }
     /// One confidence bin of the reliability diagram.
-    [Copy]
-    BenchCalibrationBin {
+    [Copy] BenchCalibrationBin {
         pub lo: f32 => "Lower edge.", pub hi: f32 => "Upper edge.", pub count: u64 => "Detections in the bin.",
         pub confidence: Option<f32> => "Their mean confidence; `null` for an empty bin.",
         pub precision: Option<f32> => "The share of them that are right (IoU at least 0.5 with a true box of the class); `null` for an empty bin.",
@@ -89,30 +73,23 @@ api_structs! {
         pub recall: f32 => "The share of all true boxes those labels find: the self-labeling axis, 0 when the target is not reached.",
         pub mean_iou: Option<f32> => "Mean IoU of the right ones with their true boxes; `null` when there are none.",
         pub labels_per_image: f32 => "Labels per image at `threshold` (of all detections when there is none).",
-        #[serde(default)] pub labels: u64 => "Labels (detections) kept at `threshold`; all detections when there is none.",
-        pub readiness: BenchReadiness => "The verdict.",
+        @def pub labels: u64 => "Labels (detections) kept at `threshold`; all detections when there is none.", pub readiness: BenchReadiness => "The verdict.",
         pub curve: Vec<BenchLabelPoint> => "Precision and recall of the labels kept at each confidence `0.00, 0.01, ..., 1.00` (one point without confidences).",
     }
     /// One confidence threshold of [`BenchSelfLabeling::curve`].
-    [Copy]
-    BenchLabelPoint {
-        pub confidence: f32 => "Detections with at least this confidence are kept.",
-        pub precision: Option<f32> => "The share of them that are right; `null` when none is kept.",
-        pub recall: f32 => "The share of all true boxes they find.",
-        pub labels: u64 => "How many are kept.",
+    [Copy] BenchLabelPoint {
+        pub confidence: f32 => "Detections with at least this confidence are kept.", pub precision: Option<f32> => "The share of them that are right; `null` when none is kept.",
+        pub recall: f32 => "The share of all true boxes they find.", pub labels: u64 => "How many are kept.",
     }
     /// One image of a finished entry: the truth and what the contestant found, unchanged image.
     BenchEntryImage {
-        pub image: BenchImage => "The image with its true boxes.",
-        pub detections: Vec<BenchDetection> => "The detections at or above the page's `conf`, highest confidence first.",
-        pub missed: u32 => "True boxes none of them matches (IoU at least 0.5, same class).",
-        pub wrong: u32 => "Detections that match no true box.",
+        pub image: BenchImage => "The image with its true boxes.", pub detections: Vec<BenchDetection> => "The detections at or above the page's `conf`, highest confidence first.",
+        pub missed: u32 => "True boxes none of them matches (IoU at least 0.5, same class).", pub wrong: u32 => "Detections that match no true box.",
     }
     /// `GET /api/bench/benchmarks/{id}/entries/{entry_id}/images`.
     BenchEntryImagePage {
         pub total: u64 => "Images the entry ran (before `offset` / `limit`).",
-        #[serde(default)] pub conf: Option<f32> =>
-            "The confidence the detections were taken at: those at or above it, so 0 is every detection. The entry's `best_conf`, or 0 when it has no best F1 (`f1` 0). An entry graded by an older FOLO took `best_conf` in either case. `null` from a server older than this field (which took `best_conf`).",
+        @def pub conf: Option<f32> => "The confidence the detections were taken at: those at or above it, so 0 is every detection. The entry's `best_conf`, or 0 when it has no best F1 (`f1` 0). An entry graded by an older FOLO took `best_conf` in either case. `null` from a server older than this field (which took `best_conf`).",
         pub images: Vec<BenchEntryImage> => "This page.",
     }
 }

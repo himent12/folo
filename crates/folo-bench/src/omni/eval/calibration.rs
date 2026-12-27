@@ -15,7 +15,6 @@
 //!   (`prior_mismatch_delta_map50 = temporal_map50 - stateless_map50`).
 
 use folo_vision::{Detection, Evaluator, Truth};
-use serde::{Deserialize, Serialize};
 
 use super::fingerprint::write_omni_cfg_prefix;
 use super::{Suite, eval_map50, sanitize_detections, validate_latency, validate_step_out};
@@ -28,54 +27,28 @@ use crate::world::report::{Digest128, all_finite, all_opt_finite, clean_f64};
 /// Default number of equal-width confidence bins used for ECE in [`evaluate_omni_calibration`].
 pub const DEFAULT_CALIBRATION_BINS: usize = 15;
 
-/// Deterministic calibration, selective-prediction, and OOD / prior-mismatch report produced by
-/// [`evaluate_omni_calibration`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OmniCalibrationReport {
-    /// Name of the evaluated entry ([`OmniEntry::name`]).
-    pub entry_name: String,
-    /// Canonical environment name (`"arena"`, `"breakout"`, `"drive"`, ...).
-    pub env_name: String,
-    /// Benchmark engine version ([`OMNI_BENCH_ENGINE_VERSION`]).
-    pub engine_version: u32,
-    /// Deterministic 128-bit lowercase hexadecimal fingerprint covering config and all metrics.
-    pub fingerprint: String,
-    /// Number of equal-width confidence bins used for ECE ([`DEFAULT_CALIBRATION_BINS`]).
-    pub num_bins: usize,
-    /// Clean single-frame detection Expected Calibration Error in `[0.0, 1.0]` (lower is better).
-    pub detect_ece: f64,
-    /// Clean single-frame detection Brier score in `[0.0, 1.0]` (lower is better).
-    pub detect_brier: f64,
-    /// Clean single-frame detection Area Under Risk-Coverage curve in `[0.0, 1.0]` (lower is better).
-    pub detect_aurc: f64,
-    /// Total clean single-frame detections scored in `detect_*`.
-    pub detect_samples: u64,
-    /// Mean anticipatory future-detection ECE across populated `forecast_horizons` (`None` when
-    /// no forecast detections were emitted).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forecast_ece_mean: Option<f64>,
-    /// Mean anticipatory future-detection Brier score across populated `forecast_horizons` (`None`
-    /// when no forecast detections were emitted).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forecast_brier_mean: Option<f64>,
-    /// Fraction of active `forecast_horizons` that received at least one scored detection in `[0.0, 1.0]`.
-    #[serde(default)]
-    pub forecast_horizon_coverage: f64,
-    /// Total anticipatory future detections scored across active `forecast_horizons`.
-    pub forecast_samples: u64,
-    /// Area Under ROC curve separating in-distribution frames vs prior-mismatch / scene-cut OOD
-    /// frames using [`OmniEntry::last_uncertainty`] (`None` when the entry does not emit
-    /// uncertainty scores on both sets).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ood_auroc: Option<f64>,
-    /// Temporal `step_observe` `mAP@0.50` on clean frames immediately after a sudden scene cut
-    /// (episode swap / prior mismatch).
-    pub prior_mismatch_temporal_map50: f64,
-    /// Stateless `detect_static` `mAP@0.50` on the exact same clean scene-cut frames.
-    pub prior_mismatch_stateless_map50: f64,
-    /// `prior_mismatch_temporal_map50 - prior_mismatch_stateless_map50`, verifying no-harm
-    /// abstention when the temporal prior disagrees with a clean observation.
-    pub prior_mismatch_delta_map50: f64,
+crate::bench_structs! {
+    /// Deterministic calibration, selective-prediction, and OOD / prior-mismatch report produced by
+    /// [`evaluate_omni_calibration`].
+    OmniCalibrationReport {
+        pub entry_name: String => "Name of the evaluated entry ([`OmniEntry::name`]).",
+        pub env_name: String => "Canonical environment name (`\"arena\"`, `\"breakout\"`, `\"drive\"`, ...).",
+        pub engine_version: u32 => "Benchmark engine version ([`OMNI_BENCH_ENGINE_VERSION`]).",
+        pub fingerprint: String => "Deterministic 128-bit lowercase hexadecimal fingerprint covering config and all metrics.",
+        pub num_bins: usize => "Number of equal-width confidence bins used for ECE ([`DEFAULT_CALIBRATION_BINS`]).",
+        pub detect_ece: f64 => "Clean single-frame detection Expected Calibration Error in `[0.0, 1.0]` (lower is better).",
+        pub detect_brier: f64 => "Clean single-frame detection Brier score in `[0.0, 1.0]` (lower is better).",
+        pub detect_aurc: f64 => "Clean single-frame detection Area Under Risk-Coverage curve in `[0.0, 1.0]` (lower is better).",
+        pub detect_samples: u64 => "Total clean single-frame detections scored in `detect_*`.",
+        @opt pub forecast_ece_mean: Option<f64> => "Mean anticipatory future-detection ECE across populated `forecast_horizons` (`None` when no forecast detections were emitted).",
+        @opt pub forecast_brier_mean: Option<f64> => "Mean anticipatory future-detection Brier score across populated `forecast_horizons` (`None` when no forecast detections were emitted).",
+        @def pub forecast_horizon_coverage: f64 => "Fraction of active `forecast_horizons` that received at least one scored detection in `[0.0, 1.0]`.",
+        pub forecast_samples: u64 => "Total anticipatory future detections scored across active `forecast_horizons`.",
+        @opt pub ood_auroc: Option<f64> => "Area Under ROC curve separating in-distribution frames vs prior-mismatch / scene-cut OOD frames using [`OmniEntry::last_uncertainty`] (`None` when the entry does not emit uncertainty scores on both sets).",
+        pub prior_mismatch_temporal_map50: f64 => "Temporal `step_observe` `mAP@0.50` on clean frames immediately after a sudden scene cut (episode swap / prior mismatch).",
+        pub prior_mismatch_stateless_map50: f64 => "Stateless `detect_static` `mAP@0.50` on the exact same clean scene-cut frames.",
+        pub prior_mismatch_delta_map50: f64 => "`prior_mismatch_temporal_map50 - prior_mismatch_stateless_map50`, verifying no-harm abstention when the temporal prior disagrees with a clean observation.",
+    }
 }
 
 /// Computes `(ece, brier)` in strictly zero-`libm` IEEE 754 `f64` over `(confidence, correct)` pairs.

@@ -2,7 +2,8 @@
 //! zero-shot unseen-venue generalization benchmark (`folo_bench::omni::generalization`).
 
 use super::common::{
-    WrapOmni, assert_close_f64, assert_json_roundtrip, assert_omni_config_err, assert_thread_deterministic,
+    WrapOmni, assert_bad_cfgs, assert_close_f64, assert_json_roundtrip, assert_omni_config_err,
+    assert_thread_deterministic,
 };
 use folo_bench::omni::generalization::apply_lighting_shift;
 use folo_bench::omni::{
@@ -37,21 +38,14 @@ fn oracle_and_copy_last_separation_on_default_rooms() {
         (OMNI_GENERALIZATION_ENGINE_VERSION, "procedural-oracle-omni", 32, cfg.unseen_venues.len())
     );
     assert!(rep_o.in_domain.clean_map50 >= 0.99 && rep_o.unseen_mean.clean_map50 >= 0.99);
+    let u = &rep_o.unseen_mean;
+    assert_eq!((rep_o.generalization_gap_map50, rep_o.generalization_gap_psnr), (0.0, Some(0.0)));
     assert_eq!(
-        (
-            rep_o.generalization_gap_map50,
-            rep_o.generalization_gap_psnr,
-            rep_o.unseen_mean.psnr_1,
-            rep_o.unseen_mean.ssim_1,
-            rep_o.unseen_mean.forecast_h1_map50,
-            rep_o.unseen_mean.entity_iou_f1,
-            rep_o.unseen_mean.entity_centroid_err,
-        ),
-        (0.0, Some(0.0), Some(MAX_PSNR_DB), 1.0, 1.0, 1.0, Some(0.0))
+        (u.psnr_1, u.ssim_1, u.forecast_h1_map50, u.entity_iou_f1, u.entity_centroid_err),
+        (Some(MAX_PSNR_DB), 1.0, 1.0, 1.0, Some(0.0))
     );
     for vm in &rep_o.unseen_venues {
-        assert!(vm.clean_map50 >= 0.99, "{} clean_map50={}", vm.venue_name, vm.clean_map50);
-        assert!(vm.clean_map50_95 >= 0.99, "{} clean_map50_95={}", vm.venue_name, vm.clean_map50_95);
+        assert!(vm.clean_map50 >= 0.99 && vm.clean_map50_95 >= 0.99, "{}: {:?}", vm.venue_name, vm);
         assert_eq!(
             (vm.forecast_h1_map50, vm.psnr_1, vm.ssim_1, vm.entity_iou_f1, vm.entity_centroid_err),
             (1.0, Some(MAX_PSNR_DB), 1.0, 1.0, Some(0.0))
@@ -60,14 +54,15 @@ fn oracle_and_copy_last_separation_on_default_rooms() {
 
     // 2. ProceduralCopyLastEntry: 0.0 detection & strictly lower PSNR.
     let rep_c = evaluate_omni_generalization(&cfg, &mut ProceduralCopyLastEntry::new()).unwrap();
+    let cu = &rep_c.unseen_mean;
     assert_eq!(
         (
             rep_c.in_domain.clean_map50,
-            rep_c.unseen_mean.clean_map50,
-            rep_c.unseen_mean.clean_map50_95,
-            rep_c.unseen_mean.forecast_h1_map50,
-            rep_c.unseen_mean.entity_iou_f1,
-            rep_c.unseen_mean.entity_centroid_err,
+            cu.clean_map50,
+            cu.clean_map50_95,
+            cu.forecast_h1_map50,
+            cu.entity_iou_f1,
+            cu.entity_centroid_err
         ),
         (0.0, 0.0, 0.0, 0.0, 0.0, None)
     );
@@ -158,17 +153,17 @@ fn lighting_camera_transforms_and_config_validation() {
         assert_omni_config_err(apply_camera_shift(&frame, &boxes, bc), "bad camera");
     }
 
-    let mut no_unseen = cfg.clone();
-    no_unseen.unseen_venues.clear();
-    let mut dup_name = cfg.clone();
-    dup_name.unseen_venues[0].venue_name = cfg.in_domain.venue_name.clone();
-    let mut zero_ep = cfg.clone();
-    zero_ep.episodes_per_venue = 0;
-
     let mut copy = ProceduralCopyLastEntry::new();
-    for bad in [no_unseen, dup_name, zero_ep] {
-        assert_omni_config_err(evaluate_omni_generalization(&bad, &mut copy), "bad gen cfg");
-    }
+    assert_bad_cfgs(
+        &cfg,
+        &[
+            |c| c.unseen_venues.clear(),
+            |c| c.unseen_venues[0].venue_name = c.in_domain.venue_name.clone(),
+            |c| c.episodes_per_venue = 0,
+        ],
+        |bad| evaluate_omni_generalization(bad, &mut copy),
+        assert_omni_config_err,
+    );
 }
 
 #[test]

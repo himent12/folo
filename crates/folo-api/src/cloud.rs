@@ -36,26 +36,17 @@ defaults! { fn default_max_hours() -> f32 = DEFAULT_MAX_HOURS; }
 
 api_enums! {
     /// Whether a connection's credentials work.
-    #[serde(rename_all = "lowercase")]
-    [Default, Hash]
-    CloudConnectionStatus {
-        #[default] Ok => "The last check passed.",
-        Error => "The last check failed; `error` says why.",
+    #[serde(rename_all = "lowercase")] [Default, Hash] CloudConnectionStatus {
+        #[default] Ok => "The last check passed.", Error => "The last check failed; `error` says why.",
     }
     /// How likely an offer is to start now.
-    #[serde(rename_all = "lowercase")]
-    [Default, Hash]
-    CloudAvailability {
-        High => "Plenty.", Medium => "Some.", Low => "Few left.",
-        None => "None right now: launching would be refused.",
+    #[serde(rename_all = "lowercase")] [Default, Hash] CloudAvailability {
+        High => "Plenty.", Medium => "Some.", Low => "Few left.", None => "None right now: launching would be refused.",
         #[default] #[serde(other)] Unknown => "The provider does not say (also a level this version does not know).",
     }
     /// Where an instance is in its life.
-    #[serde(rename_all = "lowercase")]
-    [Hash]
-    CloudInstanceStatus {
-        Launching => "The provider is being asked for it.",
-        Starting => "The provider has it; its worker does not answer yet.",
+    #[serde(rename_all = "lowercase")] [Hash] CloudInstanceStatus {
+        Launching => "The provider is being asked for it.", Starting => "The provider has it; its worker does not answer yet.",
         Running => "Its worker answers.",
         Terminating => "Termination was requested and is not confirmed yet (`error` says why when requests fail; they are retried).",
         Terminated => "The provider confirmed it is gone.",
@@ -63,26 +54,17 @@ api_enums! {
         #[serde(other)] Unknown => "A status this version does not know (a newer server's). Counted as alive: it may cost money.",
     }
     /// Where a cloud run is in its lifecycle (docs/CLOUD.md).
-    #[serde(rename_all = "lowercase")]
-    [Hash, PartialOrd, Ord]
-    CloudPhase(ALL) {
-        Provisioning = "provisioning" => "Asking the provider for an instance.",
-        Booting = "booting" => "Waiting for the instance and its worker.",
-        Syncing = "syncing" => "Uploading the dataset and weights.",
-        Training = "training" => "The worker trains.",
-        Collecting = "collecting" => "Copying the final weights back.",
-        Releasing = "releasing" => "Terminating the instance.",
+    #[serde(rename_all = "lowercase")] [Hash, PartialOrd, Ord] CloudPhase(ALL) {
+        Provisioning = "provisioning" => "Asking the provider for an instance.", Booting = "booting" => "Waiting for the instance and its worker.",
+        Syncing = "syncing" => "Uploading the dataset and weights.", Training = "training" => "The worker trains.",
+        Collecting = "collecting" => "Copying the final weights back.", Releasing = "releasing" => "Terminating the instance.",
         Released = "released" => "Done: nothing of the run is left at the provider.",
         @other Unknown = "unknown" => "A phase this version does not know (a newer server's), so a client still reads the run. Never sent by this version.",
     }
     /// What an upload becomes.
-    #[serde(rename_all = "lowercase")]
-    [Hash]
-    UploadKind {
-        Dataset => "A tar archive of a dataset folder; registered as a dataset.",
-        Model => "A `.folo` file; listed as a model.",
-        #[serde(rename = "world_dataset")]
-        WorldDataset => "A tar archive of a world episode dataset folder; registered as a world dataset.",
+    #[serde(rename_all = "lowercase")] [Hash] UploadKind {
+        Dataset => "A tar archive of a dataset folder; registered as a dataset.", Model => "A `.folo` file; listed as a model.",
+        #[serde(rename = "world_dataset")] WorldDataset => "A tar archive of a world episode dataset folder; registered as a world dataset.",
     }
 }
 
@@ -122,40 +104,33 @@ api_structs! {
     /// `GET /api/cloud/providers`.
     CloudProviderList { pub providers: Vec<CloudProvider> => "Every provider this server knows, in display order." }
     /// A kind of compute FOLO can use, with the fields a connection to it takes.
-    [Eq]
-    CloudProvider {
-        pub id: String => "Stable id: `runpod`, `remote`.",
-        pub name: String => "Display name, e.g. `RunPod`.",
+    [Eq] CloudProvider {
+        pub id: String => "Stable id: `runpod`, `remote`.", pub name: String => "Display name, e.g. `RunPod`.",
         pub about: String => "One sentence on what it is.",
-        #[serde(default)] pub docs_url: Option<String> => "Where its credentials are made (a page of the provider's console or docs), if there is one.",
+        @def pub docs_url: Option<String> => "Where its credentials are made (a page of the provider's console or docs), if there is one.",
         pub fields: Vec<CloudField> => "What a connection asks for, in form order.",
         pub provisions: bool => "It launches an instance per run and terminates it afterwards (`false`: it uses a machine that already runs).",
         pub self_terminates: bool => "Its instances terminate themselves after a run's deadline, also while this server is off.",
     }
     /// One field of a connection ([`CloudProvider::fields`], [`ConnectCloud::values`]).
-    [Eq]
-    CloudField {
-        pub key: String => "Key in [`ConnectCloud::values`], e.g. `api_key`.",
-        pub label: String => "Form label, e.g. `API key`.",
+    [Eq] CloudField {
+        pub key: String => "Key in [`ConnectCloud::values`], e.g. `api_key`.", pub label: String => "Form label, e.g. `API key`.",
         pub secret: bool => "A credential: entered masked, never returned (connections show only a hint of it).",
         pub required: bool => "A connection cannot be made without it.",
-        #[serde(default)] pub placeholder: Option<String> => "Example value.",
-        #[serde(default)] pub help: Option<String> => "One line of help.",
+        @def pub placeholder: Option<String> => "Example value.", @def pub help: Option<String> => "One line of help.",
     }
     /// `GET /api/cloud/connections`.
     CloudConnectionList { pub connections: Vec<CloudConnection> => "Connections, oldest first." }
     /// A provider with credentials.
     CloudConnection {
-        pub id: String => "Opaque id, e.g. `cc_1f2e`.",
-        pub provider: String => "Provider id.", pub name: String => "Display name.",
+        pub id: String => "Opaque id, e.g. `cc_1f2e`.", pub provider: String => "Provider id.", pub name: String => "Display name.",
         pub created: String => "RFC 3339 creation time.", pub status: CloudConnectionStatus => "Result of the last check.",
-        #[serde(default)] pub account: Option<String> => "Who the credentials belong to, as the provider names them (an email, a host); `null` when unknown.",
-        #[serde(default)] pub balance_usd: Option<f64> => "The account's balance in US dollars, where the provider reports one.",
-        #[serde(default)] pub error: Option<String> => "Why the last check failed (`status: error`).",
-        #[serde(default)] pub note: Option<String> => "Something the user should know about a working connection (e.g. an unencrypted `http://` URL).",
-        #[serde(default)] pub checked: Option<String> => "RFC 3339 time of the last check.",
-        #[serde(default)] pub values: BTreeMap<String, String> =>
-            "The connection's values by [`CloudField::key`]: fields that are not secret as entered, secrets as a hint (`••••` and their last 4 characters).",
+        @def pub account: Option<String> => "Who the credentials belong to, as the provider names them (an email, a host); `null` when unknown.",
+        @def pub balance_usd: Option<f64> => "The account's balance in US dollars, where the provider reports one.",
+        @def pub error: Option<String> => "Why the last check failed (`status: error`).",
+        @def pub note: Option<String> => "Something the user should know about a working connection (e.g. an unencrypted `http://` URL).",
+        @def pub checked: Option<String> => "RFC 3339 time of the last check.",
+        @def pub values: BTreeMap<String, String> => "The connection's values by [`CloudField::key`]: fields that are not secret as entered, secrets as a hint (`••••` and their last 4 characters).",
     }
     /// `GET /api/cloud/connections/{id}/offers`.
     CloudOfferList {
@@ -164,106 +139,83 @@ api_structs! {
     }
     /// Something a connection can run on: a GPU type with its price.
     CloudOffer {
-        pub id: String => "Opaque id, unique within the connection (`Compute.offer_id`).",
-        pub gpu: String => "GPU name, e.g. `RTX 4090`.",
-        #[serde(default = "crate::default_one_u32")] pub gpu_count: u32 => "GPUs of the instance (a run trains on one).",
-        #[serde(default)] pub vram_bytes: u64 => "Memory of one GPU in bytes (0 when unknown).",
-        #[serde(default)] pub price_per_hour: Option<f64> => "US dollars per hour. Absent for Colab compute units and for your own machine.",
-        #[serde(default)] pub region: Option<String> => "Region or data centre, when the provider names one.",
-        #[serde(default)] pub detail: Option<String> => "A qualifier of the offer, e.g. `Secure Cloud` or `Community Cloud`.",
-        #[serde(default)] pub availability: CloudAvailability => "How likely it is to start now.",
+        pub id: String => "Opaque id, unique within the connection (`Compute.offer_id`).", pub gpu: String => "GPU name, e.g. `RTX 4090`.",
+        @def("crate::default_one_u32") pub gpu_count: u32 => "GPUs of the instance (a run trains on one).",
+        @def pub vram_bytes: u64 => "Memory of one GPU in bytes (0 when unknown).",
+        @def pub price_per_hour: Option<f64> => "US dollars per hour. Absent for Colab compute units and for your own machine.",
+        @def pub region: Option<String> => "Region or data centre, when the provider names one.",
+        @def pub detail: Option<String> => "A qualifier of the offer, e.g. `Secure Cloud` or `Community Cloud`.",
+        @def pub availability: CloudAvailability => "How likely it is to start now.",
     }
     /// `GET /api/cloud/instances`.
     CloudInstanceList { pub instances: Vec<CloudInstance> => "Instances that are alive, then those that ended in the last 7 days, newest first." }
     /// A machine FOLO launched at a provider.
     CloudInstance {
-        pub id: String => "Opaque id, e.g. `ci_8a2f`.",
-        pub connection_id: String => "The connection it was launched with.",
+        pub id: String => "Opaque id, e.g. `ci_8a2f`.", pub connection_id: String => "The connection it was launched with.",
         pub provider: String => "Provider id.",
-        #[serde(default)] pub provider_ref: Option<String> => "The provider's own id of it (a RunPod pod id), to find it in the provider's console; `null` while `launching`.",
-        pub name: String => "Its name at the provider, `folo-<run id>-<nonce>`.",
-        #[serde(default)] pub run_id: Option<String> => "The run it was launched for.",
+        @def pub provider_ref: Option<String> => "The provider's own id of it (a RunPod pod id), to find it in the provider's console; `null` while `launching`.",
+        pub name: String => "Its name at the provider, `folo-<run id>-<nonce>`.", @def pub run_id: Option<String> => "The run it was launched for.",
         pub offer: CloudOffer => "What it is.", pub status: CloudInstanceStatus => "Where it is in its life.",
-        pub created: String => "RFC 3339 time of the launch request.",
-        #[serde(default)] pub ended: Option<String> => "RFC 3339 time it was confirmed gone.",
-        #[serde(default)] pub deadline: Option<String> => "RFC 3339 time it is terminated at the latest (the run's `max_hours`).",
-        #[serde(default)] pub cost_usd: Option<f64> => "Estimated cost so far in US dollars (`price_per_hour` times its lifetime); `null` without a price.",
-        #[serde(default)] pub error: Option<String> => "The last failure of a provider request about it (e.g. a termination that is being retried).",
+        pub created: String => "RFC 3339 time of the launch request.", @def pub ended: Option<String> => "RFC 3339 time it was confirmed gone.",
+        @def pub deadline: Option<String> => "RFC 3339 time it is terminated at the latest (the run's `max_hours`).",
+        @def pub cost_usd: Option<f64> => "Estimated cost so far in US dollars (`price_per_hour` times its lifetime); `null` without a price.",
+        @def pub error: Option<String> => "The last failure of a provider request about it (e.g. a termination that is being retried).",
     }
     /// `TrainConfig.compute`: train on a cloud connection instead of this machine.
     Compute {
-        pub connection_id: String => "The connection to run on.",
-        pub offer_id: String => "One of its offers.",
-        #[serde(default = "default_max_hours")] pub max_hours: f32 => "The run is stopped and its instance terminated after this many hours at the latest (0.25 to 720).",
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub disk_gb: Option<u32> =>
-            "Disk of the instance in GB; `null` sizes it for the dataset (twice its size plus 20 GB).",
+        pub connection_id: String => "The connection to run on.", pub offer_id: String => "One of its offers.",
+        @def("default_max_hours") pub max_hours: f32 => "The run is stopped and its instance terminated after this many hours at the latest (0.25 to 720).",
+        @opt pub disk_gb: Option<u32> => "Disk of the instance in GB; `null` sizes it for the dataset (twice its size plus 20 GB).",
         #[serde(default = "crate::default_one_u32", skip_serializing_if = "single_worker")]
         #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 8)))]
         pub swarm_size: u32 => "Colab GPU runtimes training one detector (1 to 8, default 1). More than one requires a paid account with a positive compute-unit balance. Each runtime consumes units.",
     }
     /// Bytes moved of a transfer ([`RunCloud::progress`]).
-    [Copy, Default, Eq]
-    TransferProgress {
-        pub done_bytes: u64 => "Bytes sent or received so far.",
-        pub total_bytes: u64 => "Bytes in total (0 when unknown).",
-    }
+    [Copy, Default, Eq] TransferProgress { pub done_bytes: u64 => "Bytes sent or received so far.", pub total_bytes: u64 => "Bytes in total (0 when unknown)." }
     /// `Run.cloud` and the SSE `cloud` event: where a cloud run executes and how far it is.
     RunCloud {
-        pub connection_id: String => "The connection it runs on.",
-        pub provider: String => "Provider id.",
+        pub connection_id: String => "The connection it runs on.", pub provider: String => "Provider id.",
         pub offer: CloudOffer => "The offer it runs on, as it was when the run started.",
-        #[serde(default)] pub instance_id: Option<String> => "Its instance (`GET /api/cloud/instances`); `null` before one is launched and for providers that launch none.",
+        @def pub instance_id: Option<String> => "Its instance (`GET /api/cloud/instances`); `null` before one is launched and for providers that launch none.",
         pub phase: CloudPhase => "Where it is.",
-        #[serde(default)] pub progress: Option<TransferProgress> => "Progress of the phase's transfer (`syncing`, `collecting`), else `null`.",
+        @def pub progress: Option<TransferProgress> => "Progress of the phase's transfer (`syncing`, `collecting`), else `null`.",
         pub max_hours: f32 => "The run's time limit ([`Compute::max_hours`]).",
-        #[serde(default)] pub deadline: Option<String> => "RFC 3339 time the limit ends; `null` until the instance exists.",
-        #[serde(default)] pub cost_usd: Option<f64> => "Estimated cost so far in US dollars (final once `released`); `null` without a price.",
-        #[serde(default)] pub synced: Option<String> => "RFC 3339 time `weights/last.folo` was last copied to this machine.",
-        #[serde(default)] pub ended_in: Option<CloudPhase> =>
-            "The phase the hand-over was in when the run ended (when it went to `releasing`): where a failed run failed, and which phases it never reached. `null` until then, and from servers before it.",
-        #[serde(default)] pub unanswered_since: Option<String> =>
-            "RFC 3339 time since when the worker has not answered while the run trains (it may still train there; the run fails as `cloud_instance_lost` when the worker stays silent and its instance is gone, or a remote server is silent for 10 minutes). `null` while it answers, and from servers before it.",
+        @def pub deadline: Option<String> => "RFC 3339 time the limit ends; `null` until the instance exists.",
+        @def pub cost_usd: Option<f64> => "Estimated cost so far in US dollars (final once `released`); `null` without a price.",
+        @def pub synced: Option<String> => "RFC 3339 time `weights/last.folo` was last copied to this machine.",
+        @def pub ended_in: Option<CloudPhase> => "The phase the hand-over was in when the run ended (when it went to `releasing`): where a failed run failed, and which phases it never reached. `null` until then, and from servers before it.",
+        @def pub unanswered_since: Option<String> => "RFC 3339 time since when the worker has not answered while the run trains (it may still train there; the run fails as `cloud_instance_lost` when the worker stays silent and its instance is gone, or a remote server is silent for 10 minutes). `null` while it answers, and from servers before it.",
     }
     /// `RunEstimate.cost`: what a cloud run would cost.
-    [Copy]
-    CostEstimate {
+    [Copy] CostEstimate {
         pub price_per_hour: f64 => "The offer's price, US dollars per hour.",
         pub est_usd: f64 => "`price_per_hour` times `est_total_s` (training only: booting and the upload come on top).",
-        pub est_usd_low: f64 => "The same for `est_total_s_low`.",
-        pub est_usd_high: f64 => "The same for `est_total_s_high`.",
+        pub est_usd_low: f64 => "The same for `est_total_s_low`.", pub est_usd_high: f64 => "The same for `est_total_s_high`.",
         pub max_usd: f64 => "The most the run can cost: `price_per_hour` times `compute.max_hours`.",
     }
     /// `POST /api/uploads` body.
-    [Eq]
-    CreateUpload {
-        pub kind: UploadKind => "What is uploaded.",
-        pub name: String => "Name of the dataset or model.",
-        #[serde(default)] pub format: DatasetFormat => "Dataset format (`kind: dataset`).",
-        #[serde(default)] pub fingerprint: Option<String> =>
-            "An opaque identity of the content (at most 128 characters). When the server already holds an upload of this kind with it, it answers with that (`existing`) and nothing needs to be sent.",
-        #[serde(default)] pub bytes: Option<u64> => "Total bytes of the stream, when known (for progress; not checked).",
+    [Eq] CreateUpload {
+        pub kind: UploadKind => "What is uploaded.", pub name: String => "Name of the dataset or model.",
+        @def pub format: DatasetFormat => "Dataset format (`kind: dataset`).",
+        @def pub fingerprint: Option<String> => "An opaque identity of the content (at most 128 characters). When the server already holds an upload of this kind with it, it answers with that (`existing`) and nothing needs to be sent.",
+        @def pub bytes: Option<u64> => "Total bytes of the stream, when known (for progress; not checked).",
     }
     /// An upload session.
-    [Eq]
-    Upload {
-        pub id: String => "Opaque id, e.g. `up_5c1d`.",
-        pub kind: UploadKind => "What is uploaded.", pub name: String => "Name of the dataset or model.",
-        pub part: u32 => "Index of the next part the server expects (0-based).",
-        pub received_bytes: u64 => "Bytes received so far.",
-        pub max_part_bytes: u64 => "Largest part the server takes, in bytes.",
-        pub expires: String => "RFC 3339 time the session is dropped unless a part arrives first.",
+    [Eq] Upload {
+        pub id: String => "Opaque id, e.g. `up_5c1d`.", pub kind: UploadKind => "What is uploaded.", pub name: String => "Name of the dataset or model.",
+        pub part: u32 => "Index of the next part the server expects (0-based).", pub received_bytes: u64 => "Bytes received so far.",
+        pub max_part_bytes: u64 => "Largest part the server takes, in bytes.", pub expires: String => "RFC 3339 time the session is dropped unless a part arrives first.",
     }
     /// `POST /api/uploads` response: a session to send parts to, or what the server already has for the fingerprint.
     UploadCreated {
-        #[serde(default)] pub upload: Option<Upload> => "The new session (`201`); `null` when `existing` is set.",
-        #[serde(default)] pub existing: Option<Uploaded> => "The dataset or model already uploaded with this fingerprint (`200`).",
+        @def pub upload: Option<Upload> => "The new session (`201`); `null` when `existing` is set.",
+        @def pub existing: Option<Uploaded> => "The dataset or model already uploaded with this fingerprint (`200`).",
     }
     /// What an upload became (`POST /api/uploads/{id}/complete`): exactly one of the fields.
-    [Default]
-    Uploaded {
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub dataset: Option<Dataset> => "The registered dataset (`kind: dataset`).",
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub model: Option<Model> => "The listed model (`kind: model`).",
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub world_dataset: Option<WorldDataset> => "The registered world dataset (`kind: world_dataset`).",
+    [Default] Uploaded {
+        @opt pub dataset: Option<Dataset> => "The registered dataset (`kind: dataset`).",
+        @opt pub model: Option<Model> => "The listed model (`kind: model`).",
+        @opt pub world_dataset: Option<WorldDataset> => "The registered world dataset (`kind: world_dataset`).",
     }
 }
 

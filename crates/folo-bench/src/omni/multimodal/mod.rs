@@ -25,7 +25,6 @@ mod scenarios;
 
 use folo_data::Image;
 use folo_vision::Detection;
-use serde::{Deserialize, Serialize};
 
 use super::{OmniBenchError, Result};
 use crate::world::config::{rgb_frame_bytes, validate_resolution};
@@ -79,28 +78,46 @@ pub trait MultimodalOmniEntry {
     ) -> Result<MultimodalPrediction>;
 }
 
-/// Configuration for [`evaluate_omni_multimodal`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniMultimodalBenchConfig {
-    /// Ambiguous scenarios evaluated (default: all 3 canonical scenarios).
-    pub scenarios: Vec<AmbiguousScenario>,
-    /// Frame `[width, height]` in pixels (`32..=1024`; default `[64, 64]`).
-    pub resolution: [u32; 2],
-    /// Number of observed prefix frames (`>= 1`; default `4`).
-    pub context_len: usize,
-    /// Forecast horizon in steps (`>= 1`; default `6`).
-    pub horizon: usize,
-    /// Distinct prefixes evaluated per scenario (`>= 1`; default `8`).
-    pub num_prefixes: usize,
-    /// Ground-truth stochastic realizations sampled per prefix (`>= 1`; default `16`).
-    pub realizations_per_prefix: usize,
-    /// Number of predicted futures `K` requested per prefix (`>= 1`; default `8`).
-    pub num_futures: usize,
-    /// Normalized final-centroid radius for attributing branches to true modes (default `0.15`).
-    pub mode_match_radius: f64,
-    /// Master deterministic RNG seed (default `0`).
-    pub seed: u64,
+crate::bench_structs! {
+    /// Configuration for [`evaluate_omni_multimodal`].
+    #[serde(default)]
+    OmniMultimodalBenchConfig {
+        pub scenarios: Vec<AmbiguousScenario> => "Ambiguous scenarios evaluated (default: all 3 canonical scenarios).",
+        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024`; default `[64, 64]`).",
+        pub context_len: usize => "Number of observed prefix frames (`>= 1`; default `4`).",
+        pub horizon: usize => "Forecast horizon in steps (`>= 1`; default `6`).",
+        pub num_prefixes: usize => "Distinct prefixes evaluated per scenario (`>= 1`; default `8`).",
+        pub realizations_per_prefix: usize => "Ground-truth stochastic realizations sampled per prefix (`>= 1`; default `16`).",
+        pub num_futures: usize => "Number of predicted futures `K` requested per prefix (`>= 1`; default `8`).",
+        pub mode_match_radius: f64 => "Normalized final-centroid radius for attributing branches to true modes (default `0.15`).",
+        pub seed: u64 => "Master deterministic RNG seed (default `0`).",
+    }
+    /// Per-scenario multimodal metrics aggregated inside [`OmniMultimodalReport`].
+    ScenarioMultimodalMetrics {
+        pub scenario: String => "Scenario identifier (`\"intersection_fork\"`, `\"occluded_emergence\"`, `\"stochastic_opponent\"`).",
+        pub min_ade_k: f64 => "Best-of-`K` Average Displacement Error over normalized class-0 centroids across all `K` candidate branches (lower is better).",
+        pub min_fde_k: f64 => "Best-of-`K` Final Displacement Error over normalized class-0 centroids across all `K` candidate branches (lower is better).",
+        pub oracle_k_map50: f64 => "`mAP@0.50` of the best class-aware IoU-matched candidate branch `k*` against each ground-truth realization (higher is better).",
+        pub mode_coverage: f64 => "Fraction of active true modes covered by at least one positive-probability (`weight > 0`) predicted branch in `[0.0, 1.0]`.",
+        pub mode_prob_brier: f64 => "Multiclass Brier score between predicted mode frequencies and `true_mode_probs()` (lower is better).",
+        pub crps_centroid: f64 => "Strictly proper empirical energy score (CRPS) on final-horizon class-0 centroids (lower is better).",
+        pub spread_skill_ratio: Option<f64> => "Ensemble spread divided by ensemble-mean RMSE (`Some(1.0)` = ideal calibration; `Some(0.0)` = collapsed; `None` when ensemble-mean RMSE is zero so the ratio is undefined).",
+    }
+    /// Deterministic, 128-bit fingerprinted multimodal ambiguity benchmark report.
+    OmniMultimodalReport {
+        pub engine_version: u32 => "Multimodal benchmark engine version ([`OMNI_MULTIMODAL_BENCH_VERSION`]).",
+        pub entry_name: String => "Contestant display name.",
+        pub num_futures: usize => "Number of predicted futures `K`.",
+        pub min_ade_k: f64 => "Macro-averaged `min_ade_k` across all configured scenarios.",
+        pub min_fde_k: f64 => "Macro-averaged `min_fde_k` across all configured scenarios.",
+        pub oracle_k_map50: f64 => "Macro-averaged `oracle_k_map50` across all configured scenarios.",
+        pub mode_coverage: f64 => "Macro-averaged `mode_coverage` across all configured scenarios.",
+        pub mode_prob_brier: f64 => "Macro-averaged `mode_prob_brier` across all configured scenarios.",
+        pub crps_centroid: f64 => "Macro-averaged `crps_centroid` across all configured scenarios.",
+        pub spread_skill_ratio: Option<f64> => "Macro-averaged `spread_skill_ratio` across scenarios with a defined (non-zero RMSE) ratio, or `None` if every scenario had zero ensemble-mean RMSE.",
+        pub scenarios: Vec<ScenarioMultimodalMetrics> => "Individual scenario breakdowns in config order.",
+        pub fingerprint: String => "Canonical 128-bit hex fingerprint over config, entry name, and all metrics.",
+    }
 }
 
 impl Default for OmniMultimodalBenchConfig {
@@ -166,60 +183,4 @@ impl OmniMultimodalBenchConfig {
         }
         Ok(())
     }
-}
-
-/// Per-scenario multimodal metrics aggregated inside [`OmniMultimodalReport`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScenarioMultimodalMetrics {
-    /// Scenario identifier (`"intersection_fork"`, `"occluded_emergence"`, `"stochastic_opponent"`).
-    pub scenario: String,
-    /// Best-of-`K` Average Displacement Error over normalized class-0 centroids across all `K`
-    /// candidate branches (lower is better).
-    pub min_ade_k: f64,
-    /// Best-of-`K` Final Displacement Error over normalized class-0 centroids across all `K`
-    /// candidate branches (lower is better).
-    pub min_fde_k: f64,
-    /// `mAP@0.50` of the best class-aware IoU-matched candidate branch `k*` against each
-    /// ground-truth realization (higher is better).
-    pub oracle_k_map50: f64,
-    /// Fraction of active true modes covered by at least one positive-probability (`weight > 0`)
-    /// predicted branch in `[0.0, 1.0]`.
-    pub mode_coverage: f64,
-    /// Multiclass Brier score between predicted mode frequencies and `true_mode_probs()` (lower is better).
-    pub mode_prob_brier: f64,
-    /// Strictly proper empirical energy score (CRPS) on final-horizon class-0 centroids (lower is better).
-    pub crps_centroid: f64,
-    /// Ensemble spread divided by ensemble-mean RMSE (`Some(1.0)` = ideal calibration; `Some(0.0)` =
-    /// collapsed; `None` when ensemble-mean RMSE is zero so the ratio is undefined).
-    pub spread_skill_ratio: Option<f64>,
-}
-
-/// Deterministic, 128-bit fingerprinted multimodal ambiguity benchmark report.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OmniMultimodalReport {
-    /// Multimodal benchmark engine version ([`OMNI_MULTIMODAL_BENCH_VERSION`]).
-    pub engine_version: u32,
-    /// Contestant display name.
-    pub entry_name: String,
-    /// Number of predicted futures `K`.
-    pub num_futures: usize,
-    /// Macro-averaged `min_ade_k` across all configured scenarios.
-    pub min_ade_k: f64,
-    /// Macro-averaged `min_fde_k` across all configured scenarios.
-    pub min_fde_k: f64,
-    /// Macro-averaged `oracle_k_map50` across all configured scenarios.
-    pub oracle_k_map50: f64,
-    /// Macro-averaged `mode_coverage` across all configured scenarios.
-    pub mode_coverage: f64,
-    /// Macro-averaged `mode_prob_brier` across all configured scenarios.
-    pub mode_prob_brier: f64,
-    /// Macro-averaged `crps_centroid` across all configured scenarios.
-    pub crps_centroid: f64,
-    /// Macro-averaged `spread_skill_ratio` across scenarios with a defined (non-zero RMSE) ratio,
-    /// or `None` if every scenario had zero ensemble-mean RMSE.
-    pub spread_skill_ratio: Option<f64>,
-    /// Individual scenario breakdowns in config order.
-    pub scenarios: Vec<ScenarioMultimodalMetrics>,
-    /// Canonical 128-bit hex fingerprint over config, entry name, and all metrics.
-    pub fingerprint: String,
 }

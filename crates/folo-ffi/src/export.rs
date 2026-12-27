@@ -176,6 +176,13 @@ pub(crate) fn export_model(
     let source = if file.has_ema() { "ema" } else { "model" };
     let coco_fit = file_has_coco_fit(&file);
     let t0 = Instant::now();
+    let summary = |bytes: u64, fmt: &str, dtype_name: &str, fused: bool| {
+        json!({
+            "path": folo_api::json::path(output_path), "bytes": bytes, "format": fmt, "dtype": dtype_name,
+            "fused": fused, "source": source, "arch": meta.arch, "classes": meta.classes,
+            "coco_fit": coco_fit, "seconds": t0.elapsed().as_secs_f64(),
+        })
+    };
 
     if onnx {
         let imgsz = opts.imgsz.unwrap_or(meta.imgsz);
@@ -209,12 +216,10 @@ pub(crate) fn export_model(
         } else {
             onnx::export_file_with_axes(&file, &onnx_opts, axes).map_err(FfiError::from_vision)?
         };
-
         write_atomic_with(output_path, |w| {
             w.write_all(&exported.bytes)
                 .map_err(|e| FfiError::io(format!("cannot write {}: {e}", output_path.display())))
         })?;
-
         let val_json = |v: &OnnxValue| {
             let shape: Vec<_> = v
                 .shape
@@ -226,31 +231,19 @@ pub(crate) fn export_model(
                 .collect();
             json!({ "name": v.name, "dtype": v.dtype, "shape": shape })
         };
-        let dtype_name = if opts.half { "f16" } else { "f32" };
-        let summary = json!({
-            "path": folo_api::json::path(output_path),
-            "bytes": exported.bytes.len(),
-            "format": "onnx",
-            "dtype": dtype_name,
-            "fused": true,
-            "source": source,
-            "arch": meta.arch,
-            "classes": meta.classes,
-            "coco_fit": coco_fit,
-            "opset": onnx::OPSET,
-            "imgsz": imgsz,
+        let mut out =
+            summary(exported.bytes.len() as u64, "onnx", if opts.half { "f16" } else { "f32" }, true);
+        let extra = json!({
+            "opset": onnx::OPSET, "imgsz": imgsz,
             "batch": if axes.batch { json!("dynamic") } else { json!(onnx_opts.batch) },
-            "dynamic": axes.is_any(),
-            "dynamic_batch": axes.batch,
-            "dynamic_hw": axes.hw,
-            "decode": opts.decode,
-            "project_neck": opts.project_neck,
+            "dynamic": axes.is_any(), "dynamic_batch": axes.batch, "dynamic_hw": axes.hw,
+            "decode": opts.decode, "project_neck": opts.project_neck,
             "head": exported.metadata.get("folo.onnx.head"),
             "inputs": exported.inputs.iter().map(val_json).collect::<Vec<_>>(),
             "outputs": exported.outputs.iter().map(val_json).collect::<Vec<_>>(),
-            "seconds": t0.elapsed().as_secs_f64(),
         });
-        return to_json(&summary);
+        out.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        return to_json(&out);
     }
 
     if format == ExportFormat::Weights && meta.fused {
@@ -259,7 +252,6 @@ pub(crate) fn export_model(
             model_path.display()
         )));
     }
-
     let dtype = if format == ExportFormat::FoloF16 { FloatDType::F16 } else { FloatDType::F32 };
     let fused = format != ExportFormat::Weights;
     let mut out_meta = meta.clone();
@@ -267,14 +259,12 @@ pub(crate) fn export_model(
     if dtype != FloatDType::F32 {
         out_meta.extra.remove(folo_vision::model::quant::META_KEY);
     }
-
     if fused && meta.config.is_v2() {
         let (mut model, _) = FoloV2Model::from_file(&file, Purpose::Inference).map_err(FfiError::from_nn)?;
         model.fuse().map_err(FfiError::from_nn)?;
         out_meta.fused = true;
-        let state = model.state();
         write_atomic_with(output_path, |w| {
-            folo_nn::io::write_export(w, &out_meta, state, dtype).map_err(FfiError::from_nn)
+            folo_nn::io::write_export(w, &out_meta, model.state(), dtype).map_err(FfiError::from_nn)
         })?;
     } else if fused {
         let tensors = file.inference_tensors().map_err(FfiError::from_nn)?;
@@ -287,19 +277,6 @@ pub(crate) fn export_model(
             folo_nn::io::write_weights(w, &out_meta, &model).map_err(FfiError::from_nn)
         })?;
     }
-
     let bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
-    let summary = json!({
-        "path": folo_api::json::path(output_path),
-        "bytes": bytes,
-        "format": format.as_str(),
-        "dtype": dtype.as_str().to_ascii_lowercase(),
-        "fused": fused,
-        "source": source,
-        "arch": meta.arch,
-        "classes": meta.classes,
-        "coco_fit": coco_fit,
-        "seconds": t0.elapsed().as_secs_f64(),
-    });
-    to_json(&summary)
+    to_json(&summary(bytes, format.as_str(), &dtype.as_str().to_ascii_lowercase(), fused))
 }

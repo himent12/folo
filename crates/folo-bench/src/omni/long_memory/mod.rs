@@ -101,30 +101,42 @@ impl LongMemoryOccluder {
     }
 }
 
-/// Configuration for [`evaluate_long_memory`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LongMemoryConfig {
-    /// Frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).
-    pub resolution: [u32; 2],
-    /// Nominal frame rate in frames per second (`> 0.0`, finite; default `30.0`).
-    pub fps: f64,
-    /// Unique positive occlusion durations in frames (default `[30, 150, 300, 900]` = `1s/5s/10s/30s`).
-    pub durations: Vec<u32>,
-    /// Number of visible warmup frames before occlusion (`>= 4`; default `4`).
-    pub warmup_frames: usize,
-    /// Number of visible reappearance frames after occlusion (`>= 3`; default `3`).
-    pub reappear_frames: usize,
-    /// Number of tracked shared-class objects per episode (`1..=8`; default `3`).
-    pub num_objects: usize,
-    /// Number of independent deterministic episodes evaluated per duration (`>= 1`; default `2`).
-    pub episodes: usize,
-    /// Object dynamics regime (default [`LongMemoryRegime::StationaryHidden`]).
-    pub regime: LongMemoryRegime,
-    /// Static target-independent occluder kind (default [`LongMemoryOccluder::FixedCurtain`]).
-    pub occluder: LongMemoryOccluder,
-    /// Master deterministic RNG seed (default `0`). Use evaluator-owned seeds for held-out grading.
-    pub seed: u64,
+crate::bench_structs! {
+    /// Configuration for [`evaluate_long_memory`].
+    #[serde(default)]
+    LongMemoryConfig {
+        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).",
+        pub fps: f64 => "Nominal frame rate in frames per second (`> 0.0`, finite; default `30.0`).",
+        pub durations: Vec<u32> => "Unique positive occlusion durations in frames (default `[30, 150, 300, 900]` = `1s/5s/10s/30s`).",
+        pub warmup_frames: usize => "Number of visible warmup frames before occlusion (`>= 4`; default `4`).",
+        pub reappear_frames: usize => "Number of visible reappearance frames after occlusion (`>= 3`; default `3`).",
+        pub num_objects: usize => "Number of tracked shared-class objects per episode (`1..=8`; default `3`).",
+        pub episodes: usize => "Number of independent deterministic episodes evaluated per duration (`>= 1`; default `2`).",
+        pub regime: LongMemoryRegime => "Object dynamics regime (default [`LongMemoryRegime::StationaryHidden`]).",
+        pub occluder: LongMemoryOccluder => "Static target-independent occluder kind (default [`LongMemoryOccluder::FixedCurtain`]).",
+        pub seed: u64 => "Master deterministic RNG seed (default `0`). Use evaluator-owned seeds for held-out grading.",
+    }
+    /// Per-duration evaluation metrics in [`LongMemoryReport::horizons`].
+    LongMemoryHorizonScore {
+        pub duration_frames: u32 => "Occlusion duration in frames (`D`).",
+        pub duration_secs: f64 => "Occlusion duration in seconds (`duration_frames as f64 / fps`).",
+        pub in_occlusion_recall_iou50: f64 => "Fraction of fully-occluded ground-truth boxes recalled at IoU >= 0.50 **while retaining their exact pre-occlusion native `track_id`** during occlusion.",
+        @def pub in_occlusion_map50: f64 => "Detection `mAP@0.50` across fully-occluded frames via [`folo_vision::Evaluator`], penalizing hallucinated false-positive box spam during invisibility.",
+        pub reappearance_reid_rate: f64 => "Fraction of persistent pre-occlusion target observations retaining their exact pre-occlusion native `track_id` upon reappearance after `D` frames of invisibility.",
+        pub reappearance_map50: f64 => "Detection `mAP@0.50` on the post-occlusion reappearance frames via [`folo_vision::Evaluator`].",
+        @opt pub mean_occlusion_center_err_norm: Option<f64> => "Mean normalized centroid error (`sqrt((dx/W)^2 + (dy/H)^2)`) for identity-matched occluded predictions, or `None` when no occluded targets were matched at IoU >= 0.50 with valid ID.",
+        pub occluded_target_samples: u64 => "Total fully-occluded target-frame observations scored across episodes.",
+        pub reappear_target_samples: u64 => "Total persistent post-occlusion reappearance target-frame observations scored across episodes.",
+    }
+    /// Complete deterministic report returned by [`evaluate_long_memory`].
+    LongMemoryReport {
+        pub engine_version: u32 => "Engine version ([`LONG_MEMORY_BENCH_VERSION`]) that produced this report.",
+        pub entry_name: String => "Display name of the evaluated [`LongMemoryEntry`].",
+        pub config: LongMemoryConfig => "Configuration under which this benchmark was executed.",
+        pub horizons: Vec<LongMemoryHorizonScore> => "Per-duration retention curve ordered by ascending `duration_frames`.",
+        @opt pub half_life_frames: Option<f64> => "Linearly interpolated horizon (in frames) where `reappearance_reid_rate` first drops below `0.50` starting from `>= 0.50` at the shortest horizon, or `None` if it stays always `>= 0.50` or already starts `< 0.50`.",
+        pub fingerprint: String => "Deterministic 128-bit lowercase hexadecimal FNV-1a fingerprint covering engine version, entry name, config, all horizon metrics, and `half_life_frames`.",
+    }
 }
 
 impl Default for LongMemoryConfig {
@@ -237,56 +249,6 @@ impl LongMemoryConfig {
         ds.sort_unstable();
         ds
     }
-}
-
-/// Per-duration evaluation metrics in [`LongMemoryReport::horizons`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LongMemoryHorizonScore {
-    /// Occlusion duration in frames (`D`).
-    pub duration_frames: u32,
-    /// Occlusion duration in seconds (`duration_frames as f64 / fps`).
-    pub duration_secs: f64,
-    /// Fraction of fully-occluded ground-truth boxes recalled at IoU >= 0.50 **while retaining
-    /// their exact pre-occlusion native `track_id`** during occlusion.
-    pub in_occlusion_recall_iou50: f64,
-    /// Detection `mAP@0.50` across fully-occluded frames via [`folo_vision::Evaluator`], penalizing
-    /// hallucinated false-positive box spam during invisibility.
-    #[serde(default)]
-    pub in_occlusion_map50: f64,
-    /// Fraction of persistent pre-occlusion target observations retaining their exact pre-occlusion
-    /// native `track_id` upon reappearance after `D` frames of invisibility.
-    pub reappearance_reid_rate: f64,
-    /// Detection `mAP@0.50` on the post-occlusion reappearance frames via [`folo_vision::Evaluator`].
-    pub reappearance_map50: f64,
-    /// Mean normalized centroid error (`sqrt((dx/W)^2 + (dy/H)^2)`) for identity-matched occluded
-    /// predictions, or `None` when no occluded targets were matched at IoU >= 0.50 with valid ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mean_occlusion_center_err_norm: Option<f64>,
-    /// Total fully-occluded target-frame observations scored across episodes.
-    pub occluded_target_samples: u64,
-    /// Total persistent post-occlusion reappearance target-frame observations scored across episodes.
-    pub reappear_target_samples: u64,
-}
-
-/// Complete deterministic report returned by [`evaluate_long_memory`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LongMemoryReport {
-    /// Engine version ([`LONG_MEMORY_BENCH_VERSION`]) that produced this report.
-    pub engine_version: u32,
-    /// Display name of the evaluated [`LongMemoryEntry`].
-    pub entry_name: String,
-    /// Configuration under which this benchmark was executed.
-    pub config: LongMemoryConfig,
-    /// Per-duration retention curve ordered by ascending `duration_frames`.
-    pub horizons: Vec<LongMemoryHorizonScore>,
-    /// Linearly interpolated horizon (in frames) where `reappearance_reid_rate` first drops below
-    /// `0.50` starting from `>= 0.50` at the shortest horizon, or `None` if it stays always
-    /// `>= 0.50` or already starts `< 0.50`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub half_life_frames: Option<f64>,
-    /// Deterministic 128-bit lowercase hexadecimal FNV-1a fingerprint covering engine version,
-    /// entry name, config, all horizon metrics, and `half_life_frames`.
-    pub fingerprint: String,
 }
 
 /// Minimal stateful contestant trait evaluated by [`evaluate_long_memory`].

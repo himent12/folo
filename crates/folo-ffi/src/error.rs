@@ -169,27 +169,22 @@ pub(crate) fn set_last_error(err: &FfiError) -> i32 {
     err.status.code()
 }
 
+fn read_last_error(pick: impl FnOnce(&LastErrorSlot) -> Option<*const c_char>) -> *const c_char {
+    LAST_ERROR
+        .try_with(|slot| slot.try_borrow().ok().and_then(|s| pick(&s)).unwrap_or(std::ptr::null()))
+        .unwrap_or(std::ptr::null())
+}
+
 /// Returns a borrowed pointer to the thread-local error message, or NULL if no error is stored
 /// (or during TLS teardown).
 pub(crate) fn last_error_ptr() -> *const c_char {
-    LAST_ERROR
-        .try_with(|slot| {
-            slot.try_borrow()
-                .ok()
-                .and_then(|s| s.message.as_ref().map(|m| m.as_ptr()))
-                .unwrap_or(std::ptr::null())
-        })
-        .unwrap_or(std::ptr::null())
+    read_last_error(|s| s.message.as_ref().map(|m| m.as_ptr()))
 }
 
 /// Returns a borrowed pointer to the thread-local snake_case error code, or NULL if no error is stored
 /// (or during TLS teardown).
 pub(crate) fn last_error_code_ptr() -> *const c_char {
-    LAST_ERROR
-        .try_with(|slot| {
-            slot.try_borrow().ok().and_then(|s| s.code.map(|c| c.as_ptr())).unwrap_or(std::ptr::null())
-        })
-        .unwrap_or(std::ptr::null())
+    read_last_error(|s| s.code.map(CStr::as_ptr))
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
@@ -203,26 +198,17 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 /// Runs an FFI operation inside `catch_unwind`, clearing or populating `LAST_ERROR`.
-pub(crate) fn ffi_guard<F>(f: F) -> i32
-where
-    F: FnOnce() -> FfiResult<()>,
-{
+pub(crate) fn ffi_guard<F: FnOnce() -> FfiResult<()>>(f: F) -> i32 {
     clear_last_error();
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => FoloStatus::Ok.code(),
         Ok(Err(err)) => set_last_error(&err),
-        Err(payload) => {
-            let err = FfiError::new(FoloStatus::Panic, panic_message(payload.as_ref()));
-            set_last_error(&err)
-        }
+        Err(p) => set_last_error(&FfiError::new(FoloStatus::Panic, panic_message(p.as_ref()))),
     }
 }
 
 /// Runs a `*_free` cleanup inside `catch_unwind` without touching `LAST_ERROR`.
-pub(crate) fn ffi_free_guard<F>(f: F)
-where
-    F: FnOnce(),
-{
+pub(crate) fn ffi_free_guard<F: FnOnce()>(f: F) {
     let _ = catch_unwind(AssertUnwindSafe(f));
 }
 
@@ -351,40 +337,38 @@ pub(crate) fn validate_imgsz(sz: u32, label: &str) -> FfiResult<()> {
 mod tests {
     use super::*;
 
+    fn last_msg() -> &'static str {
+        unsafe { CStr::from_ptr(last_error_ptr()) }.to_str().unwrap()
+    }
+
     #[test]
     fn ffi_guard_catches_str_string_and_unknown_panics() {
-        let rc = ffi_guard(|| panic!("synthetic str panic"));
-        assert_eq!(rc, FoloStatus::Panic.code());
-        let msg = unsafe { CStr::from_ptr(last_error_ptr()) }.to_str().unwrap();
-        let code = unsafe { CStr::from_ptr(last_error_code_ptr()) }.to_str().unwrap();
-        assert!(msg.contains("synthetic str panic"), "msg={msg}");
-        assert_eq!(code, "panic");
-
-        let rc = ffi_guard(|| panic!("{}", String::from("owned string panic")));
-        assert_eq!(rc, FoloStatus::Panic.code());
-        let msg = unsafe { CStr::from_ptr(last_error_ptr()) }.to_str().unwrap();
-        assert!(msg.contains("owned string panic"), "msg={msg}");
-
-        let rc = ffi_guard(|| std::panic::panic_any(42usize));
-        assert_eq!(rc, FoloStatus::Panic.code());
-        let msg = unsafe { CStr::from_ptr(last_error_ptr()) }.to_str().unwrap();
-        assert!(msg.contains("non-string payload"), "msg={msg}");
-
-        // Next succeeding call clears the thread-local error.
+        type Trigger = fn() -> FfiResult<()>;
+        let cases: &[(&str, Trigger)] = &[
+            ("synthetic str panic", || panic!("synthetic str panic")),
+            ("owned string panic", || panic!("{}", String::from("owned string panic"))),
+            ("non-string payload", || std::panic::panic_any(42usize)),
+        ];
+        for &(needle, trigger) in cases {
+            assert_eq!(ffi_guard(trigger), FoloStatus::Panic.code());
+            assert!(last_msg().contains(needle), "msg={}", last_msg());
+            assert_eq!(unsafe { CStr::from_ptr(last_error_code_ptr()) }, c"panic");
+        }
         assert_eq!(ffi_guard(|| Ok(())), FoloStatus::Ok.code());
-        assert!(last_error_ptr().is_null());
-        assert!(last_error_code_ptr().is_null());
+        assert!(last_error_ptr().is_null() && last_error_code_ptr().is_null());
     }
 
     #[test]
     fn required_output_is_cleared_on_panic_and_checked_before_the_operation() {
         let mut out = std::ptr::dangling_mut::<u8>();
-        let panic = || panic!("failed to build result");
+        let trigger = || panic!("failed to build result");
         // SAFETY: The slot is writable, and NULL must be rejected without calling the closure.
-        assert_eq!(unsafe { ffi_out(&mut out, "result", panic) }, FoloStatus::Panic.code());
+        assert_eq!(unsafe { ffi_out(&mut out, "result", trigger) }, FoloStatus::Panic.code());
         assert!(out.is_null());
-        let rc = unsafe { ffi_out::<u8>(std::ptr::null_mut(), "result", panic) };
-        assert_eq!(rc, FoloStatus::NullPointer.code());
+        assert_eq!(
+            unsafe { ffi_out::<u8>(std::ptr::null_mut(), "result", trigger) },
+            FoloStatus::NullPointer.code()
+        );
         assert_eq!(
             unsafe { CStr::from_ptr(last_error_ptr()) },
             c"required pointer `result` must not be NULL"
@@ -399,9 +383,7 @@ mod tests {
             free_owned_cstring(ptr);
             free_owned_cstring(std::ptr::null_mut());
         }
-        // Freeing strings must not clobber thread-local last error.
-        let msg = unsafe { CStr::from_ptr(last_error_ptr()) }.to_str().unwrap();
-        assert_eq!(msg, "keep me");
+        assert_eq!(last_msg(), "keep me");
         clear_last_error();
     }
 }

@@ -8,7 +8,6 @@ use folo_data::world::{EntityState, FrameBox, event};
 use folo_vision::boxes::{IouKind, Xyxy, iou as box_iou};
 use folo_vision::track::TrackedDetection;
 use folo_vision::{Detection, Evaluator};
-use serde::{Deserialize, Serialize};
 
 use super::super::config::OmniBenchConfig;
 use super::super::entries::{frame_boxes_to_truths, valid_frame_boxes, visible_under_occlusion};
@@ -25,93 +24,53 @@ use crate::world::report::clean_f64;
 pub const NONLINEAR_EVENT_MASK: u32 =
     event::WALL_BOUNCE | event::COLLISION | event::COLLECT | event::BRICK_BREAK;
 
-/// Forecast accuracy split between linear free-flight steps and steps at/after nonlinear events
-/// (`WALL_BOUNCE | COLLISION | COLLECT | BRICK_BREAK`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ForecastSplitMetrics {
-    /// Overall forecast `mAP@0.50` across all scored rollout steps.
-    pub overall_map50: f64,
-    /// Forecast `mAP@0.50` on linear free-flight steps (before any nonlinear event in the rollout).
-    pub linear_map50: f64,
-    /// Forecast `mAP@0.50` on steps at or after a nonlinear event (`WALL_BOUNCE | COLLISION | COLLECT | BRICK_BREAK`).
-    pub nonlinear_map50: f64,
-    /// Number of linear free-flight rollout frames scored.
-    pub linear_frames: u64,
-    /// Number of nonlinear-event rollout frames scored.
-    pub nonlinear_frames: u64,
-}
-
-/// Box-level multi-object tracking identity metrics scored over the `sustained_occlusion` stream.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TrackingIdentityMetrics {
-    /// Total identity switches across ground-truth entity trajectories.
-    pub id_switches: u64,
-    /// Identification F1 (`2 * IDTP / (2 * IDTP + IDFP + IDFN)`) in `[0.0, 1.0]`.
-    pub idf1: f64,
-    /// Fraction of occluded entity reappearances retaining their pre-occlusion track ID (`None` if none occurred).
-    pub post_occlusion_reid: Option<f64>,
-    /// Total occluded entity reappearances observed.
-    pub occlusion_reappearances: u64,
-}
-
-/// Per-contestant summary inside [`TrackerComparisonReport`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TrackerComparisonSide {
-    /// Display name of the evaluated entry.
-    pub entry_name: String,
-    /// Full 6-axis [`OmniEvalReport`] computed on the configured benchmark spec.
-    pub report: OmniEvalReport,
-    /// Clean single-frame detection `mAP@0.50`.
-    pub clean_map50: f64,
-    /// Alternating `occlusion` (severity 3) temporal `mAP@0.50`.
-    pub alternating_occlusion_map50: f64,
-    /// `sustained_occlusion` (severity 3) temporal `mAP@0.50`.
-    pub sustained_occlusion_map50: f64,
-    /// Linear free-flight vs nonlinear event forecast `mAP@0.50` split.
-    pub forecast_split: ForecastSplitMetrics,
-    /// Object-level counterfactual Action Control Sensitivity (`[0.0, 1.0]`).
-    pub object_acs_accuracy: Option<f64>,
-    /// Native multi-object tracking identity metrics over `sustained_occlusion`, or `None` when the
-    /// contestant emits only boxes (`step_observe_tracked -> None`) or the environment lacks
-    /// screen-space 2-D ground-truth entity coordinates (e.g. `fps3d` / `flight3d` / `racer3d`).
-    pub tracking_identity: Option<TrackingIdentityMetrics>,
-}
-
-/// Head-to-head comparison deltas (`omni - baseline`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TrackerComparisonDelta {
-    /// `omni.clean_map50 - baseline.clean_map50`.
-    pub clean_map50: f64,
-    /// `omni.alternating_occlusion_map50 - baseline.alternating_occlusion_map50`.
-    pub alternating_occlusion_map50: f64,
-    /// `omni.sustained_occlusion_map50 - baseline.sustained_occlusion_map50`.
-    pub sustained_occlusion_map50: f64,
-    /// `omni.forecast_split.linear_map50 - baseline.forecast_split.linear_map50`.
-    pub linear_forecast_map50: f64,
-    /// `omni.forecast_split.nonlinear_map50 - baseline.forecast_split.nonlinear_map50`.
-    pub nonlinear_forecast_map50: f64,
-    /// `omni.object_acs_accuracy - baseline.object_acs_accuracy`, when both are defined.
-    pub object_acs_accuracy: Option<f64>,
-    /// `omni.tracking_identity.idf1 - baseline.tracking_identity.idf1`, when both emit native tracks.
-    pub idf1: Option<f64>,
-    /// `omni.tracking_identity.id_switches - baseline.tracking_identity.id_switches` (negative favors omni),
-    /// when both emit native tracks.
-    pub id_switches: Option<i64>,
-    /// `omni.tracking_identity.post_occlusion_reid - baseline.tracking_identity.post_occlusion_reid`.
-    pub post_occlusion_reid: Option<f64>,
-}
-
-/// Honest head-to-head comparison between an Omni entry and a Detector+Tracker (or other) baseline.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TrackerComparisonReport {
-    /// Canonical evaluated environment name.
-    pub env_name: String,
-    /// Unified Vision-World (Omni) contestant metrics.
-    pub omni: TrackerComparisonSide,
-    /// Baseline (e.g. `DetectorTrackerOmniEntry` or `CopyLastOmniEntry`) metrics.
-    pub baseline: TrackerComparisonSide,
-    /// Direct metric deltas (`omni - baseline`).
-    pub delta: TrackerComparisonDelta,
+crate::bench_structs! {
+    /// Forecast accuracy split between linear free-flight steps and steps at/after nonlinear events
+    /// (`WALL_BOUNCE | COLLISION | COLLECT | BRICK_BREAK`).
+    ForecastSplitMetrics {
+        pub overall_map50: f64 => "Overall forecast `mAP@0.50` across all scored rollout steps.",
+        pub linear_map50: f64 => "Forecast `mAP@0.50` on linear free-flight steps (before any nonlinear event in the rollout).",
+        pub nonlinear_map50: f64 => "Forecast `mAP@0.50` on steps at or after a nonlinear event (`WALL_BOUNCE | COLLISION | COLLECT | BRICK_BREAK`).",
+        pub linear_frames: u64 => "Number of linear free-flight rollout frames scored.",
+        pub nonlinear_frames: u64 => "Number of nonlinear-event rollout frames scored.",
+    }
+    /// Box-level multi-object tracking identity metrics scored over the `sustained_occlusion` stream.
+    TrackingIdentityMetrics {
+        pub id_switches: u64 => "Total identity switches across ground-truth entity trajectories.",
+        pub idf1: f64 => "Identification F1 (`2 * IDTP / (2 * IDTP + IDFP + IDFN)`) in `[0.0, 1.0]`.",
+        pub post_occlusion_reid: Option<f64> => "Fraction of occluded entity reappearances retaining their pre-occlusion track ID (`None` if none occurred).",
+        pub occlusion_reappearances: u64 => "Total occluded entity reappearances observed.",
+    }
+    /// Per-contestant summary inside [`TrackerComparisonReport`].
+    TrackerComparisonSide {
+        pub entry_name: String => "Display name of the evaluated entry.",
+        pub report: OmniEvalReport => "Full 6-axis [`OmniEvalReport`] computed on the configured benchmark spec.",
+        pub clean_map50: f64 => "Clean single-frame detection `mAP@0.50`.",
+        pub alternating_occlusion_map50: f64 => "Alternating `occlusion` (severity 3) temporal `mAP@0.50`.",
+        pub sustained_occlusion_map50: f64 => "`sustained_occlusion` (severity 3) temporal `mAP@0.50`.",
+        pub forecast_split: ForecastSplitMetrics => "Linear free-flight vs nonlinear event forecast `mAP@0.50` split.",
+        pub object_acs_accuracy: Option<f64> => "Object-level counterfactual Action Control Sensitivity (`[0.0, 1.0]`).",
+        pub tracking_identity: Option<TrackingIdentityMetrics> => "Native multi-object tracking identity metrics over `sustained_occlusion`, or `None` when the contestant emits only boxes (`step_observe_tracked -> None`) or the environment lacks screen-space 2-D ground-truth entity coordinates (e.g. `fps3d` / `flight3d` / `racer3d`).",
+    }
+    /// Head-to-head comparison deltas (`omni - baseline`).
+    TrackerComparisonDelta {
+        pub clean_map50: f64 => "`omni.clean_map50 - baseline.clean_map50`.",
+        pub alternating_occlusion_map50: f64 => "`omni.alternating_occlusion_map50 - baseline.alternating_occlusion_map50`.",
+        pub sustained_occlusion_map50: f64 => "`omni.sustained_occlusion_map50 - baseline.sustained_occlusion_map50`.",
+        pub linear_forecast_map50: f64 => "`omni.forecast_split.linear_map50 - baseline.forecast_split.linear_map50`.",
+        pub nonlinear_forecast_map50: f64 => "`omni.forecast_split.nonlinear_map50 - baseline.forecast_split.nonlinear_map50`.",
+        pub object_acs_accuracy: Option<f64> => "`omni.object_acs_accuracy - baseline.object_acs_accuracy`, when both are defined.",
+        pub idf1: Option<f64> => "`omni.tracking_identity.idf1 - baseline.tracking_identity.idf1`, when both emit native tracks.",
+        pub id_switches: Option<i64> => "`omni.tracking_identity.id_switches - baseline.tracking_identity.id_switches` (negative favors omni), when both emit native tracks.",
+        pub post_occlusion_reid: Option<f64> => "`omni.tracking_identity.post_occlusion_reid - baseline.tracking_identity.post_occlusion_reid`.",
+    }
+    /// Honest head-to-head comparison between an Omni entry and a Detector+Tracker (or other) baseline.
+    TrackerComparisonReport {
+        pub env_name: String => "Canonical evaluated environment name.",
+        pub omni: TrackerComparisonSide => "Unified Vision-World (Omni) contestant metrics.",
+        pub baseline: TrackerComparisonSide => "Baseline (e.g. `DetectorTrackerOmniEntry` or `CopyLastOmniEntry`) metrics.",
+        pub delta: TrackerComparisonDelta => "Direct metric deltas (`omni - baseline`).",
+    }
 }
 
 /// Evaluate `omni_entry` and `tracker_entry` head-to-head on identical deterministic episodes across

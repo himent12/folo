@@ -378,37 +378,30 @@ mod tests {
 
     #[test]
     fn resolves_cpu_and_rejects_bad_device_and_precision_combos() {
-        let target = resolve_target("cpu", RequestedPrecision::F32, false).unwrap();
-        assert_eq!(target.device, Device::Cpu);
-        assert_eq!(target.precision, Precision::F32);
-        assert!(!target.int8);
-        assert!(target.precision_fallback.is_none());
-
-        let f16_cpu = resolve_target("cpu", RequestedPrecision::F16, false).unwrap();
-        assert_eq!(f16_cpu.device, Device::Cpu);
-        assert_eq!(f16_cpu.precision, Precision::F32);
-        assert!(f16_cpu.precision_fallback.is_some());
-
-        let int8_cpu = resolve_target("auto", RequestedPrecision::Int8, false).unwrap();
-        assert_eq!(int8_cpu.device, Device::Cpu);
-        assert!(int8_cpu.int8);
-
-        let err = resolve_target("gpu:0", RequestedPrecision::Int8, false).err().unwrap();
-        assert_eq!(err.status, FoloStatus::InvalidConfig);
-
-        let err = resolve_target("tpu:0", RequestedPrecision::F32, false).err().unwrap();
-        assert_eq!(err.status, FoloStatus::InvalidConfig);
-
-        let err = resolve_target("gpu:9999", RequestedPrecision::F32, false).err().unwrap();
-        assert_eq!(err.status, FoloStatus::DeviceNotFound);
-
-        let err = RequestedPrecision::parse("bf16").unwrap_err();
-        assert_eq!(err.status, FoloStatus::InvalidConfig);
+        let t = resolve_target("cpu", RequestedPrecision::F32, false).unwrap();
+        assert_eq!(
+            (t.device, t.precision, t.int8, t.precision_fallback.is_none()),
+            (Device::Cpu, Precision::F32, false, true)
+        );
+        let f16 = resolve_target("cpu", RequestedPrecision::F16, false).unwrap();
+        assert_eq!(
+            (f16.device, f16.precision, f16.precision_fallback.is_some()),
+            (Device::Cpu, Precision::F32, true)
+        );
+        let i8 = resolve_target("auto", RequestedPrecision::Int8, false).unwrap();
+        assert_eq!((i8.device, i8.int8), (Device::Cpu, true));
+        for (spec, prec, status) in [
+            ("gpu:0", RequestedPrecision::Int8, FoloStatus::InvalidConfig),
+            ("tpu:0", RequestedPrecision::F32, FoloStatus::InvalidConfig),
+            ("gpu:9999", RequestedPrecision::F32, FoloStatus::DeviceNotFound),
+        ] {
+            assert_eq!(resolve_target(spec, prec, false).err().unwrap().status, status, "{spec}");
+        }
+        assert_eq!(RequestedPrecision::parse("bf16").unwrap_err().status, FoloStatus::InvalidConfig);
     }
 
     #[test]
     fn rank_and_dedup_preserves_identical_multi_gpus_filters_cpu_and_honors_adapter_filter() {
-        // Two identical RTX 4090 cards each visible on both Vulkan and Dx12, plus a software CPU adapter.
         let raw = vec![
             mock_adapter(0, 0x10de, 0x2684, "RTX 4090", "DiscreteGpu", "Vulkan"),
             mock_adapter(1, 0x10de, 0x2684, "RTX 4090", "DiscreteGpu", "Vulkan"),
@@ -417,27 +410,19 @@ mod tests {
             mock_adapter(4, 0x8086, 0x1234, "Intel UHD", "IntegratedGpu", "Vulkan"),
             mock_adapter(5, 0x1414, 0x008c, "Microsoft Basic Render Driver", "Cpu", "Dx12"),
         ];
-
-        // Default ordering: both identical RTX 4090 Vulkan cards preserved, then Intel UHD; Dx12 views & Cpu dropped.
-        let ranked = rank_and_dedup_gpus(raw.clone(), None, None);
-        assert_eq!(ranked.len(), 3);
-        assert_eq!(ranked.iter().map(|a| a.index).collect::<Vec<_>>(), vec![0, 1, 4]);
-
-        // FOLO_GPU_ADAPTER by substring ("intel") promotes Intel UHD to ordinal 0 without aliasing!
-        let by_name = rank_and_dedup_gpus(raw.clone(), None, Some("intel"));
-        assert_eq!(by_name.iter().map(|a| a.index).collect::<Vec<_>>(), vec![4, 0, 1]);
-
-        // Ambiguous substring ("rtx") matching two identical cards breaks ties toward the last matching index
-        // (`index 1`), matching `folo_gpu`'s `max_by_key` selection so `gpu:0` and `gpu:1` stay disjoint.
-        let by_tied_name = rank_and_dedup_gpus(raw.clone(), None, Some("rtx"));
-        assert_eq!(by_tied_name.iter().map(|a| a.index).collect::<Vec<_>>(), vec![1, 0, 4]);
-
-        // FOLO_GPU_ADAPTER by numeric index ("1") promotes the 2nd RTX 4090 to ordinal 0 while keeping card 0 at ordinal 1!
-        let by_idx = rank_and_dedup_gpus(raw.clone(), None, Some("1"));
-        assert_eq!(by_idx.iter().map(|a| a.index).collect::<Vec<_>>(), vec![1, 0, 4]);
-
-        // Software-only host produces empty physical GPU list (so `auto` chooses native CPU).
-        let sw_only = vec![mock_adapter(0, 0x1414, 0x008c, "WARP", "Cpu", "Dx12")];
-        assert!(rank_and_dedup_gpus(sw_only, None, None).is_empty());
+        for (filter, want) in [
+            (None, vec![0, 1, 4]),
+            (Some("intel"), vec![4, 0, 1]),
+            (Some("rtx"), vec![1, 0, 4]),
+            (Some("1"), vec![1, 0, 4]),
+        ] {
+            let ids: Vec<_> =
+                rank_and_dedup_gpus(raw.clone(), None, filter).iter().map(|a| a.index).collect();
+            assert_eq!(ids, want, "{filter:?}");
+        }
+        assert!(
+            rank_and_dedup_gpus(vec![mock_adapter(0, 0x1414, 0x008c, "WARP", "Cpu", "Dx12")], None, None)
+                .is_empty()
+        );
     }
 }

@@ -213,24 +213,44 @@ pub struct DetectorTrackerOmniEntry<D: StaticFrameDetector + 'static> {
     tracking: Tracking,
 }
 
+macro_rules! impl_tracker_config_methods {
+    () => {
+        /// Override the underlying [`TrackConfig`].
+        pub fn with_track_config(mut self, track_cfg: TrackConfig) -> Result<Self> {
+            self.tracking.set_track_config(track_cfg)?;
+            Ok(self)
+        }
+        /// Set the maximum consecutive missed frames a coasting track is emitted on `step_observe`.
+        pub fn with_coast_max_age(mut self, coast_max_age: u32) -> Self {
+            self.tracking.coast_max_age = coast_max_age;
+            self
+        }
+    };
+}
+
+macro_rules! impl_step_observe_from_tracked {
+    () => {
+        fn step_observe(
+            &mut self,
+            observed_frame: &Image,
+            prev_action: Option<&Action>,
+        ) -> Result<Vec<Detection>> {
+            Ok(self
+                .step_observe_tracked(observed_frame, prev_action)?
+                .unwrap_or_default()
+                .into_iter()
+                .map(as_detection)
+                .collect())
+        }
+    };
+}
+
 impl<D: StaticFrameDetector + 'static> DetectorTrackerOmniEntry<D> {
     /// Construct a `Detector + ByteTracker` entry with default [`TrackConfig`] and coasting age.
     pub fn new(name: impl Into<String>, detector: D) -> Self {
         Self { name: name.into(), detector, tracking: Tracking::new() }
     }
-
-    /// Override the underlying [`TrackConfig`].
-    pub fn with_track_config(mut self, track_cfg: TrackConfig) -> Result<Self> {
-        self.tracking.set_track_config(track_cfg)?;
-        Ok(self)
-    }
-
-    /// Set the maximum consecutive missed frames a coasting track is emitted on `step_observe`.
-    pub fn with_coast_max_age(mut self, coast_max_age: u32) -> Self {
-        self.tracking.coast_max_age = coast_max_age;
-        self
-    }
-
+    impl_tracker_config_methods!();
     /// Borrow the underlying [`ByteTracker`].
     pub fn tracker(&self) -> &ByteTracker {
         &self.tracking.tracker
@@ -241,24 +261,13 @@ impl<D: StaticFrameDetector + 'static> OmniEntry for DetectorTrackerOmniEntry<D>
     fn name(&self) -> &str {
         &self.name
     }
-
     fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
         self.detector.detect(frame)
     }
-
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         self.tracking.prime(ctx, "DetectorTrackerOmniEntry", |frame| self.detector.detect(frame))
     }
-
-    fn step_observe(
-        &mut self,
-        observed_frame: &Image,
-        prev_action: Option<&Action>,
-    ) -> Result<Vec<Detection>> {
-        let tracks = self.step_observe_tracked(observed_frame, prev_action)?.unwrap_or_default();
-        Ok(tracks.into_iter().map(as_detection).collect())
-    }
-
+    impl_step_observe_from_tracked!();
     fn step_observe_tracked(
         &mut self,
         observed_frame: &Image,
@@ -268,7 +277,6 @@ impl<D: StaticFrameDetector + 'static> OmniEntry for DetectorTrackerOmniEntry<D>
         let (dets, _) = self.detector.detect(observed_frame)?;
         Ok(Some(self.tracking.observe(observed_frame, &dets)))
     }
-
     fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> {
         self.tracking.require_reset("DetectorTrackerOmniEntry::step_rollout")?;
         Ok(self.tracking.forecast())
@@ -293,28 +301,16 @@ crate::impl_named_default!(
 );
 
 impl OracleDetectorTrackerEntry {
-    /// Override the underlying [`TrackConfig`].
-    pub fn with_track_config(mut self, track_cfg: TrackConfig) -> Result<Self> {
-        self.tracking.set_track_config(track_cfg)?;
-        Ok(self)
-    }
-
-    /// Set the maximum consecutive missed frames a coasting track is emitted on `step_observe`.
-    pub fn with_coast_max_age(mut self, coast_max_age: u32) -> Self {
-        self.tracking.coast_max_age = coast_max_age;
-        self
-    }
+    impl_tracker_config_methods!();
 }
 
 impl OmniEntry for OracleDetectorTrackerEntry {
     fn name(&self) -> &str {
         &self.core.name
     }
-
     fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
         self.core.detect_static(frame)
     }
-
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         if ctx.context_frames.is_empty() {
             return Err(OmniBenchError::Entry(
@@ -324,16 +320,7 @@ impl OmniEntry for OracleDetectorTrackerEntry {
         self.core.reset(ctx)?;
         self.tracking.prime(ctx, "OracleDetectorTrackerEntry", |frame| self.core.detect_static(frame))
     }
-
-    fn step_observe(
-        &mut self,
-        observed_frame: &Image,
-        prev_action: Option<&Action>,
-    ) -> Result<Vec<Detection>> {
-        let tracks = self.step_observe_tracked(observed_frame, prev_action)?.unwrap_or_default();
-        Ok(tracks.into_iter().map(as_detection).collect())
-    }
-
+    impl_step_observe_from_tracked!();
     fn step_observe_tracked(
         &mut self,
         observed_frame: &Image,
@@ -343,7 +330,6 @@ impl OmniEntry for OracleDetectorTrackerEntry {
         let visible = self.core.observe(observed_frame, prev_action, true, "OracleDetectorTrackerEntry")?;
         Ok(Some(self.tracking.observe(observed_frame, &visible)))
     }
-
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
         self.tracking.require_reset("OracleDetectorTrackerEntry::step_rollout")?;
         // Advance the underlying simulator strictly to populate `clean_cache` for Axis 1

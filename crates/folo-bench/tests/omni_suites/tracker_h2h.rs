@@ -92,29 +92,26 @@ fn detector_tracker_beats_stateless_on_alternating_occlusion_and_omni_beats_trac
         &h2h_config("breakout"),
     )
     .unwrap();
+    let (o, b, d) = (&cmp_breakout.omni, &cmp_breakout.baseline, &cmp_breakout.delta);
+    assert_eq!((o.clean_map50, b.clean_map50, d.clean_map50), (1.0, 1.0, 0.0));
     assert_eq!(
-        (
-            cmp_breakout.omni.clean_map50,
-            cmp_breakout.baseline.clean_map50,
-            cmp_breakout.delta.clean_map50,
-            cmp_breakout.omni.object_acs_accuracy,
-            cmp_breakout.baseline.object_acs_accuracy,
-            cmp_breakout.delta.object_acs_accuracy,
-        ),
-        (1.0, 1.0, 0.0, Some(1.0), Some(0.0), Some(1.0))
+        (o.object_acs_accuracy, b.object_acs_accuracy, d.object_acs_accuracy),
+        (Some(1.0), Some(0.0), Some(1.0))
     );
-    assert!(cmp_breakout.omni.sustained_occlusion_map50 > cmp_breakout.baseline.sustained_occlusion_map50);
-    assert!(cmp_breakout.omni.forecast_split.nonlinear_frames > 0);
     assert!(
-        cmp_breakout.omni.forecast_split.nonlinear_map50
-            > cmp_breakout.baseline.forecast_split.nonlinear_map50
+        o.sustained_occlusion_map50 > b.sustained_occlusion_map50 && o.forecast_split.nonlinear_frames > 0
     );
-    assert!(cmp_breakout.delta.nonlinear_forecast_map50 > 0.0);
-    let omni_id = cmp_breakout.omni.tracking_identity.as_ref().expect("native omni tracks");
-    let base_id = cmp_breakout.baseline.tracking_identity.as_ref().expect("native tracker tracks");
-    assert_eq!(omni_id.id_switches, 0);
-    assert!(omni_id.idf1 >= base_id.idf1);
-    assert!(cmp_breakout.delta.idf1.is_some() && cmp_breakout.delta.id_switches.is_some());
+    assert!(
+        o.forecast_split.nonlinear_map50 > b.forecast_split.nonlinear_map50
+            && d.nonlinear_forecast_map50 > 0.0
+    );
+    let (omni_id, base_id) = (o.tracking_identity.as_ref().unwrap(), b.tracking_identity.as_ref().unwrap());
+    assert!(
+        omni_id.id_switches == 0
+            && omni_id.idf1 >= base_id.idf1
+            && d.idf1.is_some()
+            && d.id_switches.is_some()
+    );
 
     // Determinism check: identical results on repeated evaluation and across rayon thread counts.
     assert_eq!(

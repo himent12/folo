@@ -5,7 +5,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::common::{
-    WrapOmni, assert_close_f64, assert_json_roundtrip, assert_omni_config_err, assert_thread_deterministic,
+    WrapOmni, assert_bad_cfgs, assert_close_f64, assert_json_roundtrip, assert_omni_config_err,
+    assert_thread_deterministic,
 };
 use folo_api::{CapabilityScore, OMNI_READINESS_ENGINE_VERSION, OmniRealWorldScorecard, ReadinessGrade};
 use folo_bench::omni::{
@@ -152,20 +153,8 @@ fn passive_probe_strips_actions_resolution_is_order_independent_and_tracker_sani
     rev_cfg.resolutions.reverse();
     let fwd = evaluate_omni_readiness(&cfg, &mut StatelessOracleVisionEntry::new()).unwrap();
     let rev = evaluate_omni_readiness(&rev_cfg, &mut StatelessOracleVisionEntry::new()).unwrap();
-    assert_eq!(
-        (
-            fwd.resolution_scaling[0].0,
-            fwd.resolution_scaling[0].1,
-            fwd.resolution_scaling[1].0,
-            fwd.resolution_scaling[1].1
-        ),
-        (
-            rev.resolution_scaling[1].0,
-            rev.resolution_scaling[1].1,
-            rev.resolution_scaling[0].0,
-            rev.resolution_scaling[0].1
-        )
-    );
+    let (f, r) = (&fwd.resolution_scaling, &rev.resolution_scaling);
+    assert_eq!((f[0].0, f[0].1, f[1].0, f[1].1), (r[1].0, r[1].1, r[0].0, r[0].1));
 
     let single_res_cfg = OmniReadinessConfig { resolutions: vec![[64, 64]], ..fast_cfg("arena") };
     let single = evaluate_omni_readiness(&single_res_cfg, &mut StatelessOracleVisionEntry::new()).unwrap();
@@ -222,32 +211,35 @@ fn lighting_shift_and_config_validation() {
     }
 
     let base = fast_cfg("arena");
-    let bad_configs = [
-        OmniReadinessConfig { env_name: "not_an_env".into(), ..base.clone() },
-        OmniReadinessConfig { resolution: [16, 64], ..base.clone() },
-        OmniReadinessConfig { resolutions: vec![], ..base.clone() },
-        OmniReadinessConfig { resolutions: vec![[64, 64], [64, 64]], ..base.clone() },
-        OmniReadinessConfig { resolutions: vec![[16, 16]], ..base.clone() },
-        OmniReadinessConfig { episodes: 0, ..base.clone() },
-        OmniReadinessConfig { context_len: 0, ..base.clone() },
-        OmniReadinessConfig { eval_steps: 0, ..base.clone() },
-        OmniReadinessConfig { occlusion_gaps: vec![], ..base.clone() },
-        OmniReadinessConfig { occlusion_gaps: vec![0, 4], ..base.clone() },
-        OmniReadinessConfig { occlusion_gaps: vec![4, 4], ..base.clone() },
-        OmniReadinessConfig { occlusion_gaps: vec![300], ..base.clone() },
-        OmniReadinessConfig { policy: PolicyKind::Random { sticky_prob: 1.5 }, ..base.clone() },
-        OmniReadinessConfig { env_name: "snake".into(), continuous: true, ..base.clone() },
-        // Exceeds 512 MiB RGB working-set budget.
-        OmniReadinessConfig {
-            resolution: [1024, 1024],
-            resolutions: vec![[1024, 1024]],
-            episodes: 20,
-            eval_steps: 20,
-            ..base.clone()
-        },
-    ];
     let mut oracle = OmniOracleEntry::new();
-    for bad in bad_configs {
-        assert_omni_config_err(evaluate_omni_readiness(&bad, &mut oracle), &format!("{bad:?}"));
-    }
+    assert_bad_cfgs(
+        &base,
+        &[
+            |c| c.env_name = "not_an_env".into(),
+            |c| c.resolution = [16, 64],
+            |c| c.resolutions.clear(),
+            |c| c.resolutions = vec![[64, 64], [64, 64]],
+            |c| c.resolutions = vec![[16, 16]],
+            |c| c.episodes = 0,
+            |c| c.context_len = 0,
+            |c| c.eval_steps = 0,
+            |c| c.occlusion_gaps.clear(),
+            |c| c.occlusion_gaps = vec![0, 4],
+            |c| c.occlusion_gaps = vec![4, 4],
+            |c| c.occlusion_gaps = vec![300],
+            |c| c.policy = PolicyKind::Random { sticky_prob: 1.5 },
+            |c| {
+                c.env_name = "snake".into();
+                c.continuous = true;
+            },
+            |c| {
+                c.resolution = [1024, 1024];
+                c.resolutions = vec![[1024, 1024]];
+                c.episodes = 20;
+                c.eval_steps = 20;
+            },
+        ],
+        |bad| evaluate_omni_readiness(bad, &mut oracle),
+        assert_omni_config_err,
+    );
 }

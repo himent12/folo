@@ -52,13 +52,11 @@ macro_rules! impl_named_default {
                 Self::new()
             }
         }
-
         impl $ty {
             #[doc = $new_doc]
             pub fn new() -> Self {
                 Self::named($default_name)
             }
-
             #[doc = $named_doc]
             pub fn named($name: impl Into<String>) -> Self {
                 $init
@@ -67,6 +65,50 @@ macro_rules! impl_named_default {
     };
 }
 pub(crate) use impl_named_default;
+
+/// Defines a 3-variant (`Config`, `Env`, `Entry`) benchmark error enum with `Display` and `Error` impls.
+macro_rules! define_bench_error {
+    ($(#[$meta:meta])* pub enum $name:ident ($label:literal) { Config => $c:literal, Env => $e:literal, Entry => $n:literal, }) => {
+        $(#[$meta])* #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum $name { #[doc = $c] Config(String), #[doc = $e] Env(String), #[doc = $n] Entry(String) }
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    Self::Config(m) => write!(f, "invalid {} benchmark config: {m}", $label),
+                    Self::Env(m) => write!(f, "{} benchmark environment error: {m}", $label),
+                    Self::Entry(m) => write!(f, "{} benchmark entry error: {m}", $label),
+                }
+            }
+        }
+        impl std::error::Error for $name {}
+    };
+}
+pub(crate) use define_bench_error;
+
+/// Compact `Serialize`/`Deserialize` public struct definitions preserving every field doc comment.
+macro_rules! bench_structs {
+    ($($(#[$meta:meta])* $([$($extra:ident),*])? $name:ident { $($body:tt)* })*) => {$(
+        crate::bench_structs!(@s [$(#[$meta])*] [$($($extra,)*)?] $name [] $($body)*);
+    )*};
+    (@s [$($meta:tt)*] [$($extra:tt)*] $name:ident [$($out:tt)*]) => {
+        #[derive(Clone, Debug, PartialEq, $($extra)* serde::Serialize, serde::Deserialize)]
+        $($meta)*
+        pub struct $name { $($out)* }
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @opt $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::bench_structs!(@s $m $e $n [$($o)* #[serde(default, skip_serializing_if = "Option::is_none")] $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @flag $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::bench_structs!(@s $m $e $n [$($o)* #[serde(default, skip_serializing_if = "crate::world::config::is_false")] $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @def $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::bench_structs!(@s $m $e $n [$($o)* #[serde(default)] $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
+    };
+    (@s $m:tt $e:tt $n:ident [$($o:tt)*] $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::bench_structs!(@s $m $e $n [$($o)* $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
+    };
+}
+pub(crate) use bench_structs;
 
 /// What can go wrong when making a variant of an image.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -7,8 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use common::{
-    WrapOmni, assert_close_f64, assert_json_roundtrip, assert_omni_config_err, assert_omni_entry_err,
-    assert_thread_deterministic, fnv64, in_pool,
+    WrapOmni, assert_bad_cfgs, assert_close_f64, assert_json_roundtrip, assert_omni_config_err,
+    assert_omni_entry_err, assert_thread_deterministic, fnv64, in_pool,
 };
 use folo_bench::omni::{
     CopyLastOmniEntry, OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig, OmniEntry, OmniOracleEntry,
@@ -84,18 +84,12 @@ fn oracle_copy_last_and_stateless_separation() {
             (r.engine_version, r.entry_name.as_str(), r.env_name.as_str(), r.fingerprint.len()),
             (OMNI_BENCH_ENGINE_VERSION, "omni-oracle", env_name, 32)
         );
-        assert_eq!(r.detection.num_frames, (cfg.episodes * (cfg.context_len + cfg.horizon)) as u64);
+        let (d, w, sp) = (&r.detection, &r.world, &r.speed);
         assert_eq!(
-            (
-                r.detection.map50,
-                r.detection.map50_95,
-                r.detection.precision,
-                r.detection.recall,
-                r.detection.f1
-            ),
-            (1.0, 1.0, 1.0, 1.0, 1.0)
+            (d.num_frames, r.stress_detection.len()),
+            ((cfg.episodes * (cfg.context_len + cfg.horizon)) as u64, 4)
         );
-        assert_eq!(r.stress_detection.len(), 4);
+        assert_eq!((d.map50, d.map50_95, d.precision, d.recall, d.f1), (1.0, 1.0, 1.0, 1.0, 1.0));
         assert!(
             r.stress_detection
                 .iter()
@@ -106,32 +100,16 @@ fn oracle_copy_last_and_stateless_separation() {
         assert_eq!(r.forecast.iter().map(|f| f.horizon).collect::<Vec<_>>(), [1, 2, 4, 8]);
         assert!(r.forecast.iter().all(|f| (f.map50, f.map50_95, f.recall) == (1.0, 1.0, 1.0)));
         assert_eq!(
-            (
-                r.world.psnr_1,
-                r.world.psnr_mean,
-                r.world.ssim_1,
-                r.world.ssim_mean,
-                r.world.acs_accuracy,
-                r.world.object_acs_accuracy,
-                r.world.entity_centroid_err,
-                r.world.entity_f1,
-                r.world.reward_mae
-            ),
-            (
-                Some(MAX_PSNR_DB),
-                Some(MAX_PSNR_DB),
-                1.0,
-                1.0,
-                Some(1.0),
-                Some(1.0),
-                Some(0.0),
-                Some(1.0),
-                Some(0.0)
-            )
+            (w.psnr_1, w.psnr_mean, w.ssim_1, w.ssim_mean),
+            (Some(MAX_PSNR_DB), Some(MAX_PSNR_DB), 1.0, 1.0)
         );
-        assert!(r.world.copy_last_delta_psnr.unwrap() > 0.0 && r.world.acs_divergence > 0.0);
-        assert!(r.speed.detect_ms > 0.0 && r.speed.rollout_step_ms > 0.0 && r.speed.rollout_fps > 0.0);
-        assert_eq!((r.speed.plan_hz, r.mpc_episode_return), (None, None));
+        assert_eq!(
+            (w.acs_accuracy, w.object_acs_accuracy, w.entity_centroid_err, w.entity_f1, w.reward_mae),
+            (Some(1.0), Some(1.0), Some(0.0), Some(1.0), Some(0.0))
+        );
+        assert!(w.copy_last_delta_psnr.unwrap() > 0.0 && w.acs_divergence > 0.0);
+        assert!(sp.detect_ms > 0.0 && sp.rollout_step_ms > 0.0 && sp.rollout_fps > 0.0);
+        assert_eq!((sp.plan_hz, r.mpc_episode_return), (None, None));
     }
 
     let cfg = fast_config("arena");
@@ -161,18 +139,12 @@ fn oracle_copy_last_and_stateless_separation() {
         !sl.forecast.is_empty()
             && sl.forecast.iter().all(|f| (f.map50, f.map50_95, f.recall) == (0.0, 0.0, 0.0))
     );
+    let (sw, ss) = (&sl.world, &sl.speed);
     assert_eq!(
-        (
-            sl.world.psnr_1,
-            sl.world.psnr_mean,
-            sl.world.copy_last_delta_psnr,
-            sl.world.acs_divergence,
-            sl.world.object_acs_accuracy,
-            sl.speed.rollout_step_ms,
-            sl.speed.rollout_fps
-        ),
-        (None, None, None, 0.0, Some(0.0), 0.0, 0.0)
+        (sw.psnr_1, sw.psnr_mean, sw.copy_last_delta_psnr, sw.acs_divergence),
+        (None, None, None, 0.0)
     );
+    assert_eq!((sw.object_acs_accuracy, ss.rollout_step_ms, ss.rollout_fps), (Some(0.0), 0.0, 0.0));
 }
 
 #[test]
@@ -196,22 +168,24 @@ fn determinism_fingerprint_thread_independence_and_serde_roundtrip() {
 #[test]
 fn config_validation_fork_parity_mpc_extended_env_and_continuous() {
     let base = fast_config("arena");
-    let bad_configs = [
-        OmniBenchConfig { env_name: "unknown_world".into(), ..base.clone() },
-        OmniBenchConfig { resolution: [16, 64], ..base.clone() },
-        OmniBenchConfig { episodes: 0, ..base.clone() },
-        OmniBenchConfig { context_len: 0, ..base.clone() },
-        OmniBenchConfig { horizon: 0, ..base.clone() },
-        OmniBenchConfig { forecast_horizons: vec![0, 1], ..base.clone() },
-        OmniBenchConfig { stress_conditions: vec![("fog_unknown".into(), 3)], ..base.clone() },
-        OmniBenchConfig { stress_conditions: vec![("occlusion".into(), 0)], ..base.clone() },
-        OmniBenchConfig { stress_conditions: vec![("noise".into(), 6)], ..base.clone() },
-        OmniBenchConfig { policy: PolicyKind::Random { sticky_prob: 1.5 }, ..base.clone() },
-    ];
     let mut oracle = OmniOracleEntry::new();
-    for bad in bad_configs {
-        assert_omni_config_err(evaluate_omni_entry(&bad, &mut oracle), &format!("{bad:?}"));
-    }
+    assert_bad_cfgs(
+        &base,
+        &[
+            |c| c.env_name = "unknown_world".into(),
+            |c| c.resolution = [16, 64],
+            |c| c.episodes = 0,
+            |c| c.context_len = 0,
+            |c| c.horizon = 0,
+            |c| c.forecast_horizons = vec![0, 1],
+            |c| c.stress_conditions = vec![("fog_unknown".into(), 3)],
+            |c| c.stress_conditions = vec![("occlusion".into(), 0)],
+            |c| c.stress_conditions = vec![("noise".into(), 6)],
+            |c| c.policy = PolicyKind::Random { sticky_prob: 1.5 },
+        ],
+        |bad| evaluate_omni_entry(bad, &mut oracle),
+        assert_omni_config_err,
+    );
 
     let short = evaluate_omni_entry(
         &OmniBenchConfig { horizon: 3, forecast_horizons: vec![1, 2, 4, 8], ..base.clone() },

@@ -23,14 +23,13 @@ pub mod eval;
 pub mod tracker;
 
 use folo_data::world::{ALL_ENV_NAMES, PolicyKind};
-use serde::{Deserialize, Serialize};
 
 pub use folo_api::OMNI_READINESS_ENGINE_VERSION;
 
 use super::{OmniBenchError, Result};
 use crate::world::MAX_BENCH_FRAME_BYTES;
 use crate::world::config::{
-    check_context_horizon_u32, check_unique, is_false, rgb_frame_bytes, validate_env_in, validate_policy,
+    check_context_horizon_u32, check_unique, rgb_frame_bytes, validate_env_in, validate_policy,
     validate_resolution,
 };
 
@@ -46,31 +45,21 @@ pub const DEFAULT_READINESS_RESOLUTIONS: [[u32; 2]; 2] = [[64, 64], [128, 128]];
 /// Maximum allowed single blackout gap length to bound memory and runtime safely.
 pub const MAX_OCCLUSION_GAP: u32 = 256;
 
-/// Configuration for running [`evaluate_omni_readiness`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniReadinessConfig {
-    /// Target environment name (any entry in [`folo_data::world::ALL_ENV_NAMES`]).
-    pub env_name: String,
-    /// Primary frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).
-    pub resolution: [u32; 2],
-    /// Resolutions evaluated in Probe 5 (default `[[64, 64], [128, 128]]`).
-    pub resolutions: Vec<[u32; 2]>,
-    /// Number of unseen evaluation episodes per probe (`>= 1`; default `2`).
-    pub episodes: usize,
-    /// Number of clean warm-up context frames before streaming/blackout begins (`>= 1`; default `4`).
-    pub context_len: usize,
-    /// Number of scored frames per episode for lighting, passive, scene-cut, and resolution probes (`>= 1`; default `6`).
-    pub eval_steps: usize,
-    /// Consecutive full-frame blackout lengths scored in Probe 2 (default `[1, 4, 8, 16]`).
-    pub occlusion_gaps: Vec<u32>,
-    /// Deterministic scripted policy driving ground-truth trajectories (default [`PolicyKind::Mixed`]).
-    pub policy: PolicyKind,
-    /// Master deterministic RNG seed (default `0`).
-    pub seed: u64,
-    /// Force continuous action space for environments that support continuous controls (default `false`).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub continuous: bool,
+crate::bench_structs! {
+    /// Configuration for running [`evaluate_omni_readiness`].
+    #[serde(default)]
+    OmniReadinessConfig {
+        pub env_name: String => "Target environment name (any entry in [`folo_data::world::ALL_ENV_NAMES`]).",
+        pub resolution: [u32; 2] => "Primary frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).",
+        pub resolutions: Vec<[u32; 2]> => "Resolutions evaluated in Probe 5 (default `[[64, 64], [128, 128]]`).",
+        pub episodes: usize => "Number of unseen evaluation episodes per probe (`>= 1`; default `2`).",
+        pub context_len: usize => "Number of clean warm-up context frames before streaming/blackout begins (`>= 1`; default `4`).",
+        pub eval_steps: usize => "Number of scored frames per episode for lighting, passive, scene-cut, and resolution probes (`>= 1`; default `6`).",
+        pub occlusion_gaps: Vec<u32> => "Consecutive full-frame blackout lengths scored in Probe 2 (default `[1, 4, 8, 16]`).",
+        pub policy: PolicyKind => "Deterministic scripted policy driving ground-truth trajectories (default [`PolicyKind::Mixed`]).",
+        pub seed: u64 => "Master deterministic RNG seed (default `0`).",
+        @flag pub continuous: bool => "Force continuous action space for environments that support continuous controls (default `false`).",
+    }
 }
 
 impl Default for OmniReadinessConfig {

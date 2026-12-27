@@ -250,38 +250,31 @@ pub(crate) struct StagedPrediction {
 
 impl StagedPrediction {
     pub(crate) fn new(pred: &Prediction, json_str: String) -> FfiResult<Self> {
-        let json = make_cstring(json_str)?;
-        let detections: Box<[FoloDetection]> = pred.detections.iter().map(FoloDetection::from).collect();
         Ok(Self {
             width: pred.width,
             height: pred.height,
             timing: FoloTiming::from(pred.timing),
-            detections,
-            json,
+            detections: pred.detections.iter().map(FoloDetection::from).collect(),
+            json: make_cstring(json_str)?,
         })
     }
 
     fn into_raw_struct(self) -> FoloPrediction {
         let (detections, num_detections) = boxed_slice_into_raw(self.detections);
-        let json = self.json.into_raw().cast_const();
         FoloPrediction {
             width: self.width,
             height: self.height,
             detections,
             num_detections,
             timing: self.timing,
-            json,
+            json: self.json.into_raw().cast_const(),
         }
     }
 }
 
 fn boxed_slice_into_raw<T>(slice: Box<[T]>) -> (*mut T, usize) {
     let len = slice.len();
-    if len == 0 {
-        return (std::ptr::null_mut(), 0);
-    }
-    let ptr = Box::into_raw(slice) as *mut T;
-    (ptr, len)
+    if len == 0 { (std::ptr::null_mut(), 0) } else { (Box::into_raw(slice) as *mut T, len) }
 }
 
 unsafe fn free_boxed_slice<T>(ptr: *mut T, len: usize) {
@@ -300,8 +293,7 @@ unsafe fn free_struct_cstring(ptr: *const c_char) {
 
 /// Box a single [`FoloPrediction`] cleanly (infallible once [`StagedPrediction`] succeeds).
 pub(crate) fn alloc_prediction(pred: &Prediction, json_str: String) -> FfiResult<*mut FoloPrediction> {
-    let staged = StagedPrediction::new(pred, json_str)?;
-    Ok(Box::into_raw(Box::new(staged.into_raw_struct())))
+    Ok(Box::into_raw(Box::new(StagedPrediction::new(pred, json_str)?.into_raw_struct())))
 }
 
 unsafe fn drop_prediction_fields(pred: &mut FoloPrediction) {
@@ -310,9 +302,7 @@ unsafe fn drop_prediction_fields(pred: &mut FoloPrediction) {
         free_boxed_slice(pred.detections, pred.num_detections);
         free_struct_cstring(pred.json);
     }
-    pred.detections = std::ptr::null_mut();
-    pred.num_detections = 0;
-    pred.json = std::ptr::null();
+    (pred.detections, pred.num_detections, pred.json) = (std::ptr::null_mut(), 0, std::ptr::null());
 }
 
 /// Frees a [`FoloPrediction`] allocated by [`alloc_prediction`]. Safe on NULL; free non-null pointers at most once.
@@ -320,13 +310,10 @@ unsafe fn drop_prediction_fields(pred: &mut FoloPrediction) {
 /// # Safety
 /// `ptr` must be NULL or a live pointer previously returned by [`alloc_prediction`].
 pub(crate) unsafe fn free_prediction(ptr: *mut FoloPrediction) {
-    if ptr.is_null() {
-        return;
+    if !ptr.is_null() {
+        // SAFETY: Caller guarantees `ptr` was returned by `alloc_prediction` and has not been freed.
+        unsafe { drop_prediction_fields(&mut Box::from_raw(ptr)) };
     }
-    // SAFETY: Caller guarantees `ptr` was returned by `alloc_prediction` and has not been freed.
-    let mut boxed = unsafe { Box::from_raw(ptr) };
-    // SAFETY: Fields were populated by `StagedPrediction::into_raw_struct`.
-    unsafe { drop_prediction_fields(&mut boxed) };
 }
 
 /// Box a [`FoloBatchPrediction`] from already-staged items and batch JSON (zero leak on any error).
@@ -335,12 +322,13 @@ pub(crate) fn alloc_batch_prediction(
     batch_json: String,
 ) -> FfiResult<*mut FoloBatchPrediction> {
     let batch_cstr = make_cstring(batch_json)?;
-    // From here on, conversions into raw pointers are infallible (except Box allocation).
-    let raw_items: Box<[FoloPrediction]> =
-        staged_items.into_iter().map(StagedPrediction::into_raw_struct).collect();
-    let (items, count) = boxed_slice_into_raw(raw_items);
-    let json = batch_cstr.into_raw().cast_const();
-    Ok(Box::into_raw(Box::new(FoloBatchPrediction { items, count, json })))
+    let (items, count) =
+        boxed_slice_into_raw(staged_items.into_iter().map(StagedPrediction::into_raw_struct).collect());
+    Ok(Box::into_raw(Box::new(FoloBatchPrediction {
+        items,
+        count,
+        json: batch_cstr.into_raw().cast_const(),
+    })))
 }
 
 /// Frees a [`FoloBatchPrediction`] and all owned [`FoloPrediction`] items. Safe on NULL; free at most once.
@@ -355,9 +343,9 @@ pub(crate) unsafe fn free_batch_prediction(ptr: *mut FoloBatchPrediction) {
     let boxed = unsafe { Box::from_raw(ptr) };
     if !boxed.items.is_null() && boxed.count > 0 {
         // SAFETY: `items` and `count` came from `boxed_slice_into_raw`.
-        let mut slice =
-            unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(boxed.items, boxed.count)) };
-        for item in slice.iter_mut() {
+        for item in
+            unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(boxed.items, boxed.count)) }.iter_mut()
+        {
             // SAFETY: Each item was produced by `StagedPrediction::into_raw_struct`.
             unsafe { drop_prediction_fields(item) };
         }
@@ -373,10 +361,8 @@ pub(crate) fn alloc_track_list(
     json_str: String,
 ) -> FfiResult<*mut FoloTrackList> {
     let cstr = make_cstring(json_str)?;
-    let converted: Box<[FoloTrackedDetection]> = tracks_vec.iter().map(FoloTrackedDetection::from).collect();
-    let (tracks, count) = boxed_slice_into_raw(converted);
-    let json = cstr.into_raw().cast_const();
-    Ok(Box::into_raw(Box::new(FoloTrackList { tracks, count, frame_id, json })))
+    let (tracks, count) = boxed_slice_into_raw(tracks_vec.iter().map(FoloTrackedDetection::from).collect());
+    Ok(Box::into_raw(Box::new(FoloTrackList { tracks, count, frame_id, json: cstr.into_raw().cast_const() })))
 }
 
 /// Frees a [`FoloTrackList`] allocated by [`alloc_track_list`]. Safe on NULL; free at most once.
@@ -384,15 +370,13 @@ pub(crate) fn alloc_track_list(
 /// # Safety
 /// `ptr` must be NULL or a live pointer previously returned by [`alloc_track_list`].
 pub(crate) unsafe fn free_track_list(ptr: *mut FoloTrackList) {
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: Caller guarantees `ptr` was returned by `alloc_track_list` and has not been freed.
-    let boxed = unsafe { Box::from_raw(ptr) };
-    // SAFETY: `tracks`/`count` and `json` were allocated by `alloc_track_list`.
-    unsafe {
-        free_boxed_slice(boxed.tracks, boxed.count);
-        free_struct_cstring(boxed.json);
+    if !ptr.is_null() {
+        // SAFETY: Caller guarantees `ptr` was returned by `alloc_track_list` and has not been freed.
+        let boxed = unsafe { Box::from_raw(ptr) };
+        unsafe {
+            free_boxed_slice(boxed.tracks, boxed.count);
+            free_struct_cstring(boxed.json);
+        }
     }
 }
 
@@ -401,102 +385,81 @@ pub(crate) unsafe fn free_track_list(ptr: *mut FoloTrackList) {
 /// # Safety
 /// If `view.data` is non-null, it must be valid for reads of `view.data_len` bytes.
 pub(crate) unsafe fn image_from_view(view: &FoloImageView) -> FfiResult<Image> {
+    let img_err = |msg: String| FfiError::invalid_image(msg);
     if view.data.is_null() {
         return Err(FfiError::null_ptr("image.data"));
     }
-    if view.width == 0 || view.height == 0 {
-        return Err(FfiError::invalid_image(format!(
-            "image dimensions must be positive, got {}x{}",
-            view.width, view.height
-        )));
+    let (vw, vh, vc, len, sb) = (view.width, view.height, view.channels, view.data_len, view.stride_bytes);
+    if vw == 0 || vh == 0 {
+        return Err(img_err(format!("image dimensions must be positive, got {vw}x{vh}")));
     }
-    if view.channels != 3 && view.channels != 4 {
-        return Err(FfiError::invalid_image(format!(
-            "image channels must be 3 (RGB) or 4 (RGBA), got {}",
-            view.channels
-        )));
+    if vc != 3 && vc != 4 {
+        return Err(img_err(format!("image channels must be 3 (RGB) or 4 (RGBA), got {vc}")));
     }
-    if view.data_len > isize::MAX as usize {
-        return Err(FfiError::invalid_image(format!(
-            "image buffer length {} exceeds platform limit",
-            view.data_len
-        )));
+    if len > isize::MAX as usize {
+        return Err(img_err(format!("image buffer length {len} exceeds platform limit")));
     }
 
-    let w = view.width as usize;
-    let h = view.height as usize;
-    let c = view.channels as usize;
-    let row_bytes =
-        w.checked_mul(c).ok_or_else(|| FfiError::invalid_image("image row byte size overflowed"))?;
+    let (w, h, c) = (vw as usize, vh as usize, vc as usize);
+    let row_bytes = w.checked_mul(c).ok_or_else(|| img_err("image row byte size overflowed".into()))?;
     let rgb_len = w
         .checked_mul(h)
         .and_then(|px| px.checked_mul(3))
-        .ok_or_else(|| FfiError::invalid_image("image RGB byte size overflowed"))?;
+        .ok_or_else(|| img_err("image RGB byte size overflowed".into()))?;
     if rgb_len > MAX_IMAGE_BYTES {
-        return Err(FfiError::invalid_image(format!(
-            "image {}x{} requires {} RGB bytes, exceeding {MAX_IMAGE_BYTES}-byte limit",
-            view.width, view.height, rgb_len
+        return Err(img_err(format!(
+            "image {vw}x{vh} requires {rgb_len} RGB bytes, exceeding {MAX_IMAGE_BYTES}-byte limit"
         )));
     }
 
-    let stride = if view.stride_bytes == 0 {
-        let exact =
-            h.checked_mul(row_bytes).ok_or_else(|| FfiError::invalid_image("image byte size overflowed"))?;
-        if view.data_len != exact {
-            return Err(FfiError::invalid_image(format!(
-                "tightly packed {}x{}x{} buffer expects exactly {} bytes, got {}",
-                view.width, view.height, view.channels, exact, view.data_len
+    let stride = if sb == 0 {
+        let exact = h.checked_mul(row_bytes).ok_or_else(|| img_err("image byte size overflowed".into()))?;
+        if len != exact {
+            return Err(img_err(format!(
+                "tightly packed {vw}x{vh}x{vc} buffer expects exactly {exact} bytes, got {len}"
             )));
         }
         row_bytes
     } else {
-        if view.stride_bytes < row_bytes {
-            return Err(FfiError::invalid_image(format!(
-                "image stride_bytes ({}) is smaller than row width ({row_bytes} bytes for {}x{}x{})",
-                view.stride_bytes, view.width, view.height, view.channels
+        if sb < row_bytes {
+            return Err(img_err(format!(
+                "image stride_bytes ({sb}) is smaller than row width ({row_bytes} bytes for {vw}x{vh}x{vc})"
             )));
         }
         let required = (h - 1)
-            .checked_mul(view.stride_bytes)
+            .checked_mul(sb)
             .and_then(|n| n.checked_add(row_bytes))
-            .ok_or_else(|| FfiError::invalid_image("strided image byte size overflowed"))?;
-        if view.data_len < required {
-            return Err(FfiError::invalid_image(format!(
-                "strided {}x{}x{} buffer (stride {}) needs at least {} bytes, got {}",
-                view.width, view.height, view.channels, view.stride_bytes, required, view.data_len
+            .ok_or_else(|| img_err("strided image byte size overflowed".into()))?;
+        if len < required {
+            return Err(img_err(format!(
+                "strided {vw}x{vh}x{vc} buffer (stride {sb}) needs at least {required} bytes, got {len}"
             )));
         }
-        view.stride_bytes
+        sb
     };
 
-    // SAFETY: Caller guarantees `view.data` is valid for reads of `view.data_len` bytes, and
-    // we verified `data_len <= isize::MAX` and `data_len >= required`.
-    let src = unsafe { std::slice::from_raw_parts(view.data, view.data_len) };
-
+    // SAFETY: Caller guarantees `view.data` is readable for `view.data_len` bytes, verified `<= isize::MAX` and `>= required`.
+    let src = unsafe { std::slice::from_raw_parts(view.data, len) };
     let data = if c == 3 && stride == row_bytes {
         src[..rgb_len].to_vec()
     } else if c == 3 {
         let mut out = Vec::with_capacity(rgb_len);
         for y in 0..h {
-            let start = y * stride;
-            out.extend_from_slice(&src[start..start + row_bytes]);
+            out.extend_from_slice(&src[y * stride..y * stride + row_bytes]);
         }
         out
     } else {
         let mut out = vec![0u8; rgb_len];
         if stride == row_bytes {
-            // An explicit stride permits extra bytes after the image.
             folo_data::rgba_to_rgb(&src[..h * row_bytes], &mut out);
         } else {
-            // The last row need not include its padding.
             for (row_in, row_out) in src.chunks(stride).zip(out.chunks_exact_mut(w * 3)) {
                 folo_data::rgba_to_rgb(&row_in[..row_bytes], row_out);
             }
         }
         out
     };
-
-    Ok(Image { width: view.width, height: view.height, data })
+    Ok(Image { width: vw, height: vh, data })
 }
 
 #[cfg(test)]

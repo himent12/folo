@@ -137,27 +137,18 @@ impl MultimodalOmniEntry for ModeAverageBaselineEntry {
         for h in 0..prefix.horizon {
             let mut step_boxes = Vec::new();
             for cls in 0..(NUM_SCENARIO_CLASSES as u32) {
-                let (mut w_sum, mut cx, mut cy, mut bw, mut bh) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
-                for (mode_boxes, &p) in modes.iter().zip(&probs) {
-                    if p <= 0.0 {
-                        continue;
-                    }
+                let (mut w_sum, mut acc) = (0.0f64, [0.0f64; 4]);
+                for (mode_boxes, &p) in modes.iter().zip(&probs).filter(|&(_, &p)| p > 0.0) {
                     if let Some(b) = mode_boxes[h].iter().find(|b| b.class_id == cls) {
                         w_sum += p;
-                        cx += p * (b.cx as f64);
-                        cy += p * (b.cy as f64);
-                        bw += p * (b.w as f64);
-                        bh += p * (b.h as f64);
+                        for (a, v) in acc.iter_mut().zip([b.cx, b.cy, b.w, b.h]) {
+                            *a += p * v as f64;
+                        }
                     }
                 }
                 if w_sum > 0.0 {
-                    step_boxes.push(FrameBox {
-                        class_id: cls,
-                        cx: (cx / w_sum) as f32,
-                        cy: (cy / w_sum) as f32,
-                        w: (bw / w_sum) as f32,
-                        h: (bh / w_sum) as f32,
-                    });
+                    let [cx, cy, w, h] = acc.map(|v| (v / w_sum) as f32);
+                    step_boxes.push(FrameBox { class_id: cls, cx, cy, w, h });
                 }
             }
             avg_steps.push(frame_boxes_to_detections(&step_boxes, prefix.resolution));

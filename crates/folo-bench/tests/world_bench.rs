@@ -6,7 +6,7 @@ mod common;
 use std::cell::Cell;
 use std::fmt::Debug;
 
-use common::{assert_close_f64, assert_json_roundtrip, in_pool};
+use common::{assert_bad_cfgs, assert_close_f64, assert_json_roundtrip, in_pool};
 use folo_bench::world::{
     ConstantActionEntry, CopyLastEntry, HORIZON_ANCHORS, MAX_PSNR_DB, NoForkEntry, NoisyOracleEntry,
     OracleEnvEntry, WORLD_BENCH_ENGINE_VERSION, WorldBenchConfig, WorldBenchError, WorldBenchReport,
@@ -137,31 +137,18 @@ fn oracle_vs_copy_last_separation() {
     assert_eq!((oracle_report.envs.len(), copy_report.envs.len()), (3, 3));
 
     for (o, c) in oracle_report.envs.iter().zip(&copy_report.envs) {
-        assert_eq!(o.env, c.env);
-        assert_eq!(o.horizon.steps.len(), cfg.horizon as usize);
-        assert_eq!(o.horizon.anchors.iter().map(|a| a.step).collect::<Vec<_>>(), [1, 4, 8, 16]);
+        let (oh, oc, oe, ch, cc) =
+            (&o.horizon, &o.counterfactual, &o.entity_tracking, &c.horizon, &c.counterfactual);
+        assert_eq!((&o.env, oh.steps.len()), (&c.env, cfg.horizon as usize));
+        assert_eq!(oh.anchors.iter().map(|a| a.step).collect::<Vec<_>>(), [1, 4, 8, 16]);
         assert_eq!(
-            (
-                o.horizon.mean_psnr,
-                o.horizon.mean_ssim,
-                o.horizon.mean_l1,
-                o.horizon.mean_mse,
-                o.horizon.mean_motion_delta_error
-            ),
+            (oh.mean_psnr, oh.mean_ssim, oh.mean_l1, oh.mean_mse, oh.mean_motion_delta_error),
             (MAX_PSNR_DB, 1.0, 0.0, 0.0, 0.0)
         );
-        assert!(o.horizon.mean_copy_last_delta_psnr > 0.0);
-        assert_eq!(
-            (o.counterfactual.eligible_pairs, o.counterfactual.acs_accuracy),
-            (cfg.counterfactual_pairs, Some(1.0))
-        );
-        assert!(o.counterfactual.gt_divergence > 0.0);
-        assert_close_f64(o.counterfactual.divergence_ratio, 1.0, 1e-12, "divergence_ratio");
-        assert_eq!(
-            (o.entity_tracking.mean_centroid_err_px, o.entity_tracking.presence_accuracy),
-            (Some(0.0), 1.0)
-        );
-        assert!(o.entity_tracking.tracked_samples > 0);
+        assert!(oh.mean_copy_last_delta_psnr > 0.0 && oc.gt_divergence > 0.0 && oe.tracked_samples > 0);
+        assert_eq!((oc.eligible_pairs, oc.acs_accuracy), (cfg.counterfactual_pairs, Some(1.0)));
+        assert_close_f64(oc.divergence_ratio, 1.0, 1e-12, "divergence_ratio");
+        assert_eq!((oe.mean_centroid_err_px, oe.presence_accuracy), (Some(0.0), 1.0));
         let rd = o.reward_done.as_ref().expect("oracle heads");
         assert_eq!(
             (rd.reward_mae, rd.reward_rmse, rd.done_precision, rd.done_recall, rd.done_f1),
@@ -169,42 +156,27 @@ fn oracle_vs_copy_last_separation() {
         );
         assert!(rd.nonzero_reward_sign_acc.is_none_or(|v| v == 1.0));
 
+        assert!(ch.steps.iter().all(|s| s.copy_last_delta_psnr.abs() < 1e-6 && s.motion_delta_l1 == 0.0));
+        assert_close_f64(ch.mean_copy_last_delta_psnr, 0.0, 1e-6, "copy mean_copy_last_delta_psnr");
+        assert_eq!((cc.acs_divergence, cc.acs_accuracy, cc.divergence_ratio), (0.0, Some(0.0), 0.0));
         assert!(
-            c.horizon.steps.iter().all(|s| s.copy_last_delta_psnr.abs() < 1e-6 && s.motion_delta_l1 == 0.0)
+            ch.mean_psnr < oh.mean_psnr
+                && ch.mean_ssim < oh.mean_ssim
+                && ch.mean_l1 > oh.mean_l1
+                && ch.mean_motion_delta_error > oh.mean_motion_delta_error
         );
-        assert_close_f64(c.horizon.mean_copy_last_delta_psnr, 0.0, 1e-6, "copy mean_copy_last_delta_psnr");
-        assert_eq!(
-            (
-                c.counterfactual.acs_divergence,
-                c.counterfactual.acs_accuracy,
-                c.counterfactual.divergence_ratio
-            ),
-            (0.0, Some(0.0), 0.0)
-        );
-        assert!(c.horizon.mean_psnr < o.horizon.mean_psnr && c.horizon.mean_ssim < o.horizon.mean_ssim);
-        assert!(
-            c.horizon.mean_l1 > o.horizon.mean_l1
-                && c.horizon.mean_motion_delta_error > o.horizon.mean_motion_delta_error
-        );
-        assert!(
-            c.entity_tracking.mean_centroid_err_px.unwrap() > o.entity_tracking.mean_centroid_err_px.unwrap()
-        );
+        assert!(c.entity_tracking.mean_centroid_err_px.unwrap() > oe.mean_centroid_err_px.unwrap());
         assert_eq!(c.reward_done.as_ref().unwrap().done_f1, None);
     }
 
     let (os, cs) = (&oracle_report.summary, &copy_report.summary);
     assert_eq!(
-        (
-            os.mean_ssim,
-            os.mean_l1,
-            os.mean_motion_delta_error,
-            os.acs_accuracy,
-            os.mean_centroid_err_px,
-            os.presence_accuracy,
-            os.reward_mae,
-            os.done_f1
-        ),
-        (1.0, 0.0, 0.0, Some(1.0), Some(0.0), 1.0, Some(0.0), None)
+        (os.mean_ssim, os.mean_l1, os.mean_motion_delta_error, os.presence_accuracy),
+        (1.0, 0.0, 0.0, 1.0)
+    );
+    assert_eq!(
+        (os.acs_accuracy, os.mean_centroid_err_px, os.reward_mae, os.done_f1),
+        (Some(1.0), Some(0.0), Some(0.0), None)
     );
     assert_close_f64(cs.mean_copy_last_delta_psnr, 0.0, 1e-6, "copy summary delta_psnr");
     assert!(cs.mean_psnr < os.mean_psnr && cs.mean_ssim < os.mean_ssim);
@@ -274,38 +246,43 @@ fn config_validation_and_static_json_safety() {
     let base = fast_suite_config();
     assert_json_roundtrip(&base);
 
-    let invalid = [
-        WorldBenchConfig { envs: vec![], ..base.clone() },
-        WorldBenchConfig { envs: vec!["pong".into()], ..base.clone() },
-        WorldBenchConfig { envs: vec!["arena".into(), "Arena".into()], ..base.clone() },
-        WorldBenchConfig { resolution: [31, 64], ..base.clone() },
-        WorldBenchConfig { resolution: [64, 16], ..base.clone() },
-        WorldBenchConfig { resolution: [1025, 64], ..base.clone() },
-        WorldBenchConfig { resolution: [1024, 1024], episodes_per_env: 50, horizon: 100, ..base.clone() },
-        WorldBenchConfig {
-            resolution: [1024, 1024],
-            context_len: 1,
-            horizon: 1,
-            episodes_per_env: 1,
-            counterfactual_pairs: 1,
-            counterfactual_horizon: 80,
-            ..base.clone()
-        },
-        WorldBenchConfig { context_len: 0, ..base.clone() },
-        WorldBenchConfig { horizon: 0, ..base.clone() },
-        WorldBenchConfig { episodes_per_env: 0, ..base.clone() },
-        WorldBenchConfig { counterfactual_pairs: 2, counterfactual_horizon: 0, ..base.clone() },
-        WorldBenchConfig { policy: PolicyKind::Random { sticky_prob: -0.1 }, ..base.clone() },
-        WorldBenchConfig { policy: PolicyKind::Random { sticky_prob: f32::NAN }, ..base.clone() },
-        WorldBenchConfig {
-            policy: PolicyKind::Mixed { expert_prob: 1.5, sticky_prob: 0.5, edge_probe_prob: 0.1 },
-            ..base.clone()
-        },
-    ];
     let mut oracle = OracleEnvEntry::new();
-    for bad in invalid {
-        assert_world_config_err(evaluate_world_suite(&bad, &mut oracle), &format!("{bad:?}"));
-    }
+    assert_bad_cfgs(
+        &base,
+        &[
+            |c| c.envs.clear(),
+            |c| c.envs = vec!["pong".into()],
+            |c| c.envs = vec!["arena".into(), "Arena".into()],
+            |c| c.resolution = [31, 64],
+            |c| c.resolution = [64, 16],
+            |c| c.resolution = [1025, 64],
+            |c| {
+                c.resolution = [1024, 1024];
+                c.episodes_per_env = 50;
+                c.horizon = 100;
+            },
+            |c| {
+                c.resolution = [1024, 1024];
+                c.context_len = 1;
+                c.horizon = 1;
+                c.episodes_per_env = 1;
+                c.counterfactual_pairs = 1;
+                c.counterfactual_horizon = 80;
+            },
+            |c| c.context_len = 0,
+            |c| c.horizon = 0,
+            |c| c.episodes_per_env = 0,
+            |c| {
+                c.counterfactual_pairs = 2;
+                c.counterfactual_horizon = 0;
+            },
+            |c| c.policy = PolicyKind::Random { sticky_prob: -0.1 },
+            |c| c.policy = PolicyKind::Random { sticky_prob: f32::NAN },
+            |c| c.policy = PolicyKind::Mixed { expert_prob: 1.5, sticky_prob: 0.5, edge_probe_prob: 0.1 },
+        ],
+        |bad| evaluate_world_suite(bad, &mut oracle),
+        assert_world_config_err,
+    );
 
     let tiny = WorldBenchConfig {
         envs: vec!["arena".into()],
@@ -334,13 +311,8 @@ fn config_validation_and_static_json_safety() {
         ..tiny_env_cfg("breakout")
     };
     let static_rep = evaluate_world_suite(&static_cfg, &mut oracle).unwrap();
-    assert_eq!(
-        (
-            static_rep.envs[0].horizon.mean_copy_last_psnr,
-            static_rep.envs[0].horizon.mean_copy_last_delta_psnr
-        ),
-        (MAX_PSNR_DB, 0.0)
-    );
+    let h = &static_rep.envs[0].horizon;
+    assert_eq!((h.mean_copy_last_psnr, h.mean_copy_last_delta_psnr), (MAX_PSNR_DB, 0.0));
 
     let mut entries: Vec<Box<dyn WorldEntry>> = vec![
         Box::new(OracleEnvEntry::new()),
@@ -414,13 +386,9 @@ fn benchmark_edge_cases_and_regression_guards() {
         ..tiny_env_cfg("breakout")
     };
     let term_rep = evaluate_world_suite(&term_cf, &mut oracle).unwrap();
+    let cf = &term_rep.envs[0].counterfactual;
     assert_eq!(
-        (
-            term_rep.envs[0].counterfactual.pairs,
-            term_rep.envs[0].counterfactual.eligible_pairs,
-            term_rep.envs[0].counterfactual.acs_accuracy,
-            term_rep.summary.acs_accuracy
-        ),
+        (cf.pairs, cf.eligible_pairs, cf.acs_accuracy, term_rep.summary.acs_accuracy),
         (2, 0, None, None)
     );
     let term_val = serde_json::to_value(&term_rep).unwrap();
@@ -517,14 +485,8 @@ fn benchmark_edge_cases_and_regression_guards() {
         done: Some(DoneFlag::Terminated),
     });
     let hall = evaluate_world_entry("arena", &tiny_arena, &mut always_term).unwrap();
-    assert_eq!(
-        (
-            hall.entity_tracking.matched_samples,
-            hall.entity_tracking.presence_accuracy,
-            hall.entity_tracking.mean_centroid_err_px
-        ),
-        (0, 0.0, None)
-    );
+    let et = &hall.entity_tracking;
+    assert_eq!((et.matched_samples, et.presence_accuracy, et.mean_centroid_err_px), (0, 0.0, None));
     let h_rd = hall.reward_done.unwrap();
     assert_eq!((h_rd.done_precision, h_rd.done_recall, h_rd.done_f1), (Some(0.0), None, Some(0.0)));
 
