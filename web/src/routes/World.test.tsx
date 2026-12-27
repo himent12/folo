@@ -498,4 +498,30 @@ describe('World Models route (#/world)', () => {
       expect([btn(solverG, 'Heun').getAttribute('aria-checked'), btn(denoiseG, '8').getAttribute('aria-checked'), envSel.value, chips[0]!.getAttribute('aria-pressed')]).toEqual(['true', 'true', 'breakout', 'false']);
     } finally { intSpy.mockRestore(); }
   });
+
+  it('retries failed World run metrics in place and formats solver and step labels cleanly', async () => {
+    const api = new MockApi('normal', 0);
+    const [oRuns, oMetrics] = [api.worldRuns.bind(api), api.worldRunMetrics.bind(api)];
+    let failOnce = true;
+    api.worldRuns = async () => (await oRuns()).map((r) => (r.id === 'wrun_drive_done' ? { ...r, config: { ...r.config, solver: 'unipc2', denoise_steps: 1 } } : r));
+    api.worldRunMetrics = async (id) => {
+      if (id === 'wrun_drive_done' && failOnce) { failOnce = false; throw new ApiError(500, 'metrics_err', 'Temporary failure'); }
+      return oMetrics(id);
+    };
+
+    const target = openWorld(api, '/world?tab=runs');
+    await until(() => q('[data-world-run-detail]', target), 'initial run detail');
+    click(worldRow(target, 'drive-world-n'));
+    await until(() => textOf(target).includes('Could not load run metrics'), 'metrics error shown');
+    expect(textOf(q('[data-world-run-detail] .sampler', target))).toBe('UniPC-2 · 1 step');
+
+    click(btn(q('[data-world-run-detail]', target)!, 'Retry'));
+    await until(() => !textOf(target).includes('Could not load run metrics') && textOf(q('[data-world-run-detail]', target)).includes('Per-horizon rollout PSNR'), 'metrics recovered via Retry');
+
+    click(btn(q('[data-world-run-playground]', target)!, 'Test in Playground'));
+    await until(() => q('[data-world-tab="playground"] .model-facts', target), 'playground facts');
+    click(btn(q('[aria-label="ODE integrator"]', target)!, 'UniPC-2'));
+    click(btn(q('[aria-label="Denoising steps per frame"]', target)!, '1'));
+    expect(textOf(q('[data-world-tab="playground"] .model-facts', target))).toContain('UniPC-2 · 1 step');
+  });
 });

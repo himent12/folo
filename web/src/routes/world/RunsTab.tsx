@@ -57,6 +57,7 @@ export default function RunsTab(props: RunsTabProps) {
   const selectedId = signal<string | null>(null), liveRun = signal<WorldRun | null>(null);
   const steps = signal<WorldStep[]>([]), epochs = signal<WorldEpoch[]>([]), samples = signal<ResolvedWorldSample[]>([]), detailErr = signal<unknown>(null);
   const createOpen = bindable(props, 'createOpen', false);
+  let retryActiveRun: (() => void) | null = null;
 
   autoSelectFirst(() => props.runs, selectedId, (id) => untrack(() => liveRun.get()?.id === id));
 
@@ -107,7 +108,7 @@ export default function RunsTab(props: RunsTabProps) {
         if (closed) return;
         const prevStatus = liveRun.peek()?.status;
         liveRun.set((cur) => (cur ? { ...cur, status: ev.status, error: ev.error, ...(ev.epochs ? { epochs: ev.epochs } : {}), ...(ev.steps_per_epoch ? { steps_per_epoch: ev.steps_per_epoch } : {}) } : cur));
-        if (!syncedAfterOpen) { syncedAfterOpen = true; syncRun(false); }
+        if (!syncedAfterOpen) { syncedAfterOpen = true; syncRun(!liveRun.peek()); }
         if (TERMINAL_STATUS.has(ev.status) && prevStatus !== ev.status) props.onRefresh();
       },
       step: (s) => {
@@ -134,8 +135,10 @@ export default function RunsTab(props: RunsTabProps) {
       cloud: (c) => { if (!closed) liveRun.set((cur) => (cur ? { ...cur, cloud: c } : cur)); },
       reconnect: () => { if (!closed) syncRun(true); },
     });
+    const retryThisRun = () => { if (!closed) { detailErr.set(null); syncRun(true); } };
+    retryActiveRun = retryThisRun;
     syncRun(!base);
-    onCleanup(() => { closed = true; fetchCtrl?.abort(); unsub(); });
+    onCleanup(() => { closed = true; if (retryActiveRun === retryThisRun) retryActiveRun = null; fetchCtrl?.abort(); unsub(); });
   });
 
   const activeRun = computed(() => liveRun.get() ?? props.runs.find((r) => r.id === selectedId.get()) ?? null);
@@ -222,7 +225,8 @@ export default function RunsTab(props: RunsTabProps) {
       </Panel>
 
       {activeRun.get() ? (
-        <WorldRunDetail run={activeRun.get()!} steps={steps.get()} epochs={epochs.get()} samples={samples.get()} error={detailErr.get()} onOpenPlayground={props.onOpenPlayground} />
+        <WorldRunDetail run={activeRun.get()!} steps={steps.get()} epochs={epochs.get()} samples={samples.get()} error={detailErr.get()}
+          onRetry={() => retryActiveRun?.()} onOpenPlayground={props.onOpenPlayground} />
       ) : null}
 
       <NewWorldRunDialog open={createOpen.get()} onOpenChange={(next) => createOpen.set(next)} datasets={props.datasets} models={props.models} system={props.system}

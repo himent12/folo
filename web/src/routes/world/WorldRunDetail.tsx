@@ -17,13 +17,13 @@ import Segmented from '$lib/ui/Segmented';
 import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
 import HorizonTable, { WorldCaps } from './HorizonTable';
-import { CHECKPOINT_OPTIONS, formatPsnr, formatWorldSize, ROLLOUT_METRIC_OPTIONS, rolloutPoints } from './worldCanvas';
+import { CHECKPOINT_OPTIONS, formatPsnr, formatSteps, formatWorldSize, ROLLOUT_METRIC_OPTIONS, rolloutPoints, solverLabel } from './worldCanvas';
 
 export type WorldPlaygroundTarget = { kind: 'model'; modelId: string } | { kind: 'run'; runId: string; checkpoint: WorldCheckpointKind };
 export interface ResolvedWorldSample { sample: WorldSample; src: string; }
 interface WorldRunDetailProps {
   run: WorldRun; steps: WorldStep[]; epochs: WorldEpoch[]; samples: ResolvedWorldSample[];
-  error: unknown; onOpenPlayground: (target: WorldPlaygroundTarget) => void;
+  error: unknown; onRetry?: () => void; onOpenPlayground: (target: WorldPlaygroundTarget) => void;
 }
 
 const CANONICAL_HORIZONS = [1, 4, 8, 16] as const;
@@ -91,7 +91,7 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
             <Badge>{formatWorldSize(props.run.config.width, props.run.config.height, props.run.config.imgsz)}</Badge>
             <WorldCaps mem={props.run.config.memory_channels} latent={Boolean(props.run.config.vae_id)} />
             {(props.run.config.bptt_steps ?? 1) > 1 ? <Badge>{`BPTT ${props.run.config.bptt_steps}`}</Badge> : null}
-            <span class="sampler">{`${props.run.config.solver} · ${props.run.config.denoise_steps} steps`}</span>
+            <span class="sampler">{`${solverLabel(props.run.config.solver)} · ${formatSteps(props.run.config.denoise_steps)}`}</span>
             {props.run.cloud || props.run.config.compute ? (
               <Badge tone="info">
                 <Cloud size={12} strokeWidth={1.75} aria-hidden="true" />
@@ -119,7 +119,7 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
       </Panel>
 
       {props.run.error ? <ErrorState compact error={props.run.error} title="Training error" /> : null}
-      {props.error ? <ErrorState compact error={props.error} title="Could not load run metrics" /> : null}
+      {props.error ? <ErrorState compact error={props.error} title="Could not load run metrics" retry={props.onRetry} /> : null}
 
       <div class="charts-grid">
         <Panel title="Training loss" meta="by step">
