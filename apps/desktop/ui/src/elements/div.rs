@@ -64,7 +64,8 @@ impl_simple_element!(
             children_bounds_size(&req.child_layout_ids, window, handle_state.as_deref_mut().map(|s| &mut s.child_bounds))
         };
         let children = &mut this.children;
-        let hitbox = this.interactivity.prepaint(gid, None, bounds, content_size, window, cx, |style, scroll_offset, hitbox, window, cx| {
+        let has_other_child = children.iter().any(AnyElement::is_other);
+        let hitbox = this.interactivity.prepaint_with_dispatch(gid, None, bounds, content_size, has_other_child, window, cx, |style, scroll_offset, hitbox, window, cx| {
             if !skips_children(style) {
                 window.with_element_offset(scroll_offset, |window| {
                     for child in children.iter_mut() { child.prepaint(window, cx); }

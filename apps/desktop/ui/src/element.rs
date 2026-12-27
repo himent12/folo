@@ -328,7 +328,16 @@ impl AnyElement {
     pub(crate) fn div(element: crate::Div) -> Self {
         Self(AnyElementInner::Div(Box::new(Drawable { element, phase: ElementDrawPhase::Start })))
     }
+    /// Whether this element is a non-`Text`, non-`Div` element (such as `Canvas`, `AnyView`, or a
+    /// custom `Element`) that may register key/action/focus handlers directly on `Window`.
+    #[inline]
+    pub(crate) fn is_other(&self) -> bool {
+        matches!(self.0, AnyElementInner::Other(_))
+    }
     /// The element as `T`, if it is one.
+    ///
+    /// Plain text leaves (`&'static str`, `String`, `SharedString`) are stored inline as
+    /// `SharedString` and can be downcast as `SharedString` prior to `request_layout`.
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
         match &mut self.0 {
             AnyElementInner::TextStart(text) => (text as &mut dyn Any).downcast_mut::<T>(),

@@ -159,14 +159,33 @@ impl Interactivity {
     pub fn prepaint<R>(
         &mut self,
         global_id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
+        inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         content_size: Size<Pixels>,
         window: &mut Window,
         cx: &mut App,
         f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
     ) -> R {
-        let needs_dispatch = window.next_frame.dispatch_tree.len() == 0 || self.needs_dispatch_node();
+        self.prepaint_with_dispatch(global_id, inspector_id, bounds, content_size, true, window, cx, f)
+    }
+
+    /// Internal prepaint used by `Div`: skips pushing a pass-through dispatch node when
+    /// `force_dispatch_node` is false (no non-`Div`/non-`Text` direct children) and the element
+    /// carries no focus, key-context, key, action, or click handlers of its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepaint_with_dispatch<R>(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        content_size: Size<Pixels>,
+        force_dispatch_node: bool,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
+    ) -> R {
+        let needs_dispatch =
+            force_dispatch_node || window.next_frame.dispatch_tree.len() == 0 || self.needs_dispatch_node();
         self.dispatch_node = needs_dispatch.then(|| window.push_dispatch_node());
 
         if global_id.is_none() && self.extras.is_none() {
