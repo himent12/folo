@@ -2,13 +2,11 @@
 
 use std::path::Path;
 
-use folo_test_support::TestDir;
 use serde_json::json;
 
 use crate::common::{
-    assert_describe_words, assert_described_args, assert_invalid_configs, assert_match, cmd_lines, cmd_ok,
-    events_of, first_event, invalid_config, omni_detect, s, save_custom_tiny_omni,
-    save_tiny_latent_omni_and_vae, varr, vs,
+    Cli, assert_describe_words, assert_match, assert_near, assert_omits, described_arg, events_of,
+    first_event, save_custom_tiny_omni, save_tiny_latent_omni_and_vae, varr, vf, vs, vu,
 };
 
 fn write_dot_frame(path: &Path, w: u32, h: u32, dot: Option<(u32, u32)>) {
@@ -16,15 +14,11 @@ fn write_dot_frame(path: &Path, w: u32, h: u32, dot: Option<(u32, u32)>) {
         std::fs::create_dir_all(p).unwrap();
     }
     let img = image::RgbImage::from_fn(w, h, |x, y| {
-        if let Some((dx, dy)) = dot
-            && x >= dx
-            && x < dx + 8
-            && y >= dy
-            && y < dy + 8
-        {
-            return image::Rgb([250, 250, 250]);
+        if dot.is_some_and(|(dx, dy)| x >= dx && x < dx + 8 && y >= dy && y < dy + 8) {
+            image::Rgb([250, 250, 250])
+        } else {
+            image::Rgb([25, 35, 45])
         }
-        image::Rgb([25, 35, 45])
     });
     img.save(path).unwrap();
 }
@@ -36,58 +30,39 @@ fn describe_omni_detect_exposes_adaptive_crop_flags_and_bounds() {
         "args",
         "adaptive_crops crop_size crop_model crop_vae crop_classes crop_conf crop_track_crops overview_roi",
     );
-    assert_described_args(
-        &detect,
-        &[
-            ("adaptive_crops", json!({"default": "0", "bounds": {"minimum": 0, "maximum": 16}})),
-            ("crop_size", json!({"default": "480", "requires": ["--adaptive-crops"]})),
-            ("crop_model", json!({"requires": ["--adaptive-crops"]})),
-            ("crop_vae", json!({"requires": ["--adaptive-crops", "--crop-model"]})),
-            ("crop_classes", json!({"requires": ["--adaptive-crops"]})),
-            (
-                "crop_conf",
-                json!({"bounds": {"minimum": 0.0, "maximum": 1.0}, "requires": ["--adaptive-crops"]}),
-            ),
-            (
-                "crop_track_crops",
-                json!({"bounds": {"minimum": 0, "maximum": 16}, "requires": ["--adaptive-crops"]}),
-            ),
-        ],
+    let chk = |n: &str, w: serde_json::Value| assert_match(described_arg(&detect, n), w);
+    chk("adaptive_crops", json!({"default": "0", "bounds": {"minimum": 0, "maximum": 16}}));
+    chk("crop_size", json!({"default": "480", "requires": ["--adaptive-crops"]}));
+    chk("crop_model", json!({"requires": ["--adaptive-crops"]}));
+    chk("crop_vae", json!({"requires": ["--adaptive-crops", "--crop-model"]}));
+    chk("crop_classes", json!({"requires": ["--adaptive-crops"]}));
+    chk("crop_conf", json!({"bounds": {"minimum": 0.0, "maximum": 1.0}, "requires": ["--adaptive-crops"]}));
+    chk(
+        "crop_track_crops",
+        json!({"bounds": {"minimum": 0, "maximum": 16}, "requires": ["--adaptive-crops"]}),
     );
 }
 
 #[test]
 fn adaptive_crops_zero_preserves_schema_parity_and_rejects_invalid_flags() {
-    let dir = TestDir::new("cli-omni-adaptive-parity");
-    let model = dir.join("primary.folo");
-    save_custom_tiny_omni(&model, &["player", "ball"], 2, 7);
+    let t = Cli::new("cli-omni-adaptive-parity");
+    save_custom_tiny_omni(&t.join("primary.folo"), &["player", "ball"], 2, 7);
+    write_dot_frame(&t.join("frames/0000.png"), 64, 48, None);
+    write_dot_frame(&t.join("frames/0001.png"), 64, 48, Some((44, 30)));
 
-    let frames = dir.join("frames");
-    write_dot_frame(&frames.join("0000.png"), 64, 48, None);
-    write_dot_frame(&frames.join("0001.png"), 64, 48, Some((44, 30)));
-
-    // Schema parity: default and explicit `--adaptive-crops 0` omit all adaptive-crop fields and match.
-    let l0 = cmd_lines(&omni_detect(&model, "--frames", &frames), "--conf 0.001 --iou 0.7 --device cpu");
-    let l1 = cmd_lines(
-        &omni_detect(&model, "--frames", &frames),
-        "--adaptive-crops 0 --conf 0.001 --iou 0.7 --device cpu",
-    );
+    let l0 =
+        t.lines("omni detect --model @primary.folo --frames @frames --conf 0.001 --iou 0.7 --device cpu");
+    let l1 = t.lines("omni detect --model @primary.folo --frames @frames --adaptive-crops 0 --conf 0.001 --iou 0.7 --device cpu");
     assert_eq!(l0.len(), l1.len());
     for (a, b) in l0.iter().zip(&l1) {
-        let obj = b.as_object().unwrap();
-        for forbidden in
-            ["adaptive_crops", "crop_stats", "adaptive_crops_budget", "total_crops", "mean_crops_per_frame"]
-        {
-            assert!(!obj.contains_key(forbidden), "unexpected key `{forbidden}` when --adaptive-crops 0");
-        }
-        assert_eq!(a["event"], b["event"]);
-        assert_eq!(a["detections"], b["detections"]);
+        assert_omits(
+            b,
+            &["adaptive_crops", "crop_stats", "adaptive_crops_budget", "total_crops", "mean_crops_per_frame"],
+        );
+        assert_eq!((&a["event"], &a["detections"]), (&b["event"], &b["detections"]));
     }
 
-    // Companion flags rejected with `invalid_config` when `--adaptive-crops` is omitted or 0.
-    let img = frames.join("0000.png");
-    let base = ["omni", "detect", "--model", s(&model), "--image", s(&img)];
-    for bad_flags in [
+    for bad in [
         "--crop-size 64",
         "--adaptive-crops 0 --crop-size 64",
         "--crop-model other.folo",
@@ -105,300 +80,164 @@ fn adaptive_crops_zero_preserves_schema_parity_and_rejects_invalid_flags() {
         "--adaptive-crops 2 --crop-classes nonexistent",
         "--adaptive-crops 2 --crop-classes 2",
     ] {
-        invalid_config(&base, &format!("{bad_flags} --device cpu"));
+        t.bad(&format!("omni detect --model @primary.folo --image @frames/0000.png {bad} --device cpu"));
     }
 }
 
 #[test]
 fn adaptive_crops_single_image_streaming_and_track_integration() {
-    let dir = TestDir::new("cli-omni-adaptive-stream");
-    let model = dir.join("primary.folo");
-    save_custom_tiny_omni(&model, &["player", "ball"], 2, 13);
+    let t = Cli::new("cli-omni-adaptive-stream");
+    save_custom_tiny_omni(&t.join("primary.folo"), &["player", "ball"], 2, 13);
+    write_dot_frame(&t.join("frames/0000.png"), 96, 64, None);
+    write_dot_frame(&t.join("frames/0001.png"), 96, 64, Some((72, 44)));
+    write_dot_frame(&t.join("frames/0002.png"), 96, 64, Some((76, 46)));
 
-    let frames = dir.join("frames");
-    write_dot_frame(&frames.join("0000.png"), 96, 64, None);
-    write_dot_frame(&frames.join("0001.png"), 96, 64, Some((72, 44)));
-    write_dot_frame(&frames.join("0002.png"), 96, 64, Some((76, 46)));
-
-    // Single-image mode supports `--adaptive-crops`.
-    let sl = cmd_lines(
-        &omni_detect(&model, "--image", &frames.join("0000.png")),
-        "--adaptive-crops 2 --crop-size 32 --conf 0.001 --crop-conf 0.001 --device cpu",
-    );
+    let sl = t.lines("omni detect --model @primary.folo --image @frames/0000.png --adaptive-crops 2 --crop-size 32 --conf 0.001 --crop-conf 0.001 --device cpu");
     let sf = first_event(&sl, "frame");
-    let scrops = varr(&sf["adaptive_crops"]);
-    assert!(!scrops.is_empty() && scrops.len() <= 2);
-    assert_eq!(varr(&scrops[0]["rect"]).len(), 4);
-    assert!(sf["crop_stats"]["crops_executed"].as_u64().unwrap() == scrops.len() as u64);
-    let sdone = sl.last().unwrap();
-    assert_match(sdone, json!({"event": "done", "mode": "single", "adaptive_crops_budget": 2}));
-    assert_eq!(sdone["total_crops"].as_u64().unwrap(), scrops.len() as u64);
+    let sc = varr(&sf["adaptive_crops"]);
+    assert!(!sc.is_empty() && sc.len() <= 2 && varr(&sc[0]["rect"]).len() == 4);
+    assert_eq!(vu(&sf["crop_stats"]["crops_executed"]), sc.len() as u64);
+    assert_match(sl.last().unwrap(), json!({"event": "done", "mode": "single", "adaptive_crops_budget": 2}));
+    assert_eq!(sl.last().unwrap()["total_crops"], sc.len());
 
-    // Streaming `--frames` mode with `--crop-classes ball` + `--crop-size 32x32`.
-    let fl = cmd_lines(
-        &omni_detect(&model, "--frames", &frames),
-        "--adaptive-crops 2 --crop-size 32x32 --crop-classes ball --conf 0.001 --crop-conf 0.001 --device cpu",
-    );
+    let fl = t.lines("omni detect --model @primary.folo --frames @frames --adaptive-crops 2 --crop-size 32x32 --crop-classes ball --conf 0.001 --crop-conf 0.001 --device cpu");
     let fevs = events_of(&fl, "frame");
     assert_eq!(fevs.len(), 3);
     let mut sum_crops = 0u64;
     for ev in &fevs {
         let crops = varr(&ev["adaptive_crops"]);
         assert!(!crops.is_empty() && crops.len() <= 2);
-        sum_crops += ev["crop_stats"]["crops_executed"].as_u64().unwrap();
+        sum_crops += vu(&ev["crop_stats"]["crops_executed"]);
     }
-    assert!(
-        varr(&fevs[1]["adaptive_crops"]).iter().any(|c| vs(&c["origin"]) == "motion_salience"),
-        "frame 1 moving dot should trigger a motion_salience crop: {}",
-        fevs[1]["adaptive_crops"]
-    );
+    assert!(varr(&fevs[1]["adaptive_crops"]).iter().any(|c| vs(&c["origin"]) == "motion_salience"));
     let fdone = fl.last().unwrap();
-    assert_match(fdone, json!({"event": "done", "mode": "temporal", "adaptive_crops_budget": 2}));
-    assert_eq!(fdone["total_crops"].as_u64().unwrap(), sum_crops);
-    assert!((fdone["mean_crops_per_frame"].as_f64().unwrap() - (sum_crops as f64 / 3.0)).abs() < 1e-6);
+    let w =
+        json!({"event": "done", "mode": "temporal", "adaptive_crops_budget": 2, "total_crops": sum_crops});
+    assert_match(fdone, w);
+    assert_near(&fdone["mean_crops_per_frame"], sum_crops as f64 / 3.0, 1e-6);
 
-    // Combining `--track` and `--adaptive-crops` emits both tracks and adaptive crop metadata.
-    let tl = cmd_lines(
-        &omni_detect(&model, "--frames", &frames),
-        "--track --adaptive-crops 2 --crop-size 32 --conf 0.001 --device cpu",
-    );
+    let tl = t.lines("omni detect --model @primary.folo --frames @frames --track --adaptive-crops 2 --crop-size 32 --conf 0.001 --device cpu");
     let tf = first_event(&tl, "frame");
     assert!(tf["tracks"].is_array() && tf["adaptive_crops"].is_array() && tf["crop_stats"].is_object());
-    let tdone = tl.last().unwrap();
-    assert_match(tdone, json!({"event": "done", "tracked": true, "adaptive_crops_budget": 2}));
+    assert_match(tl.last().unwrap(), json!({"event": "done", "tracked": true, "adaptive_crops_budget": 2}));
 }
 
 #[test]
 fn adaptive_crops_dedicated_crop_model_remapping_and_validation() {
-    let dir = TestDir::new("cli-omni-adaptive-crop-model");
-    let primary = dir.join("primary_2cls.folo");
-    let ball_only = dir.join("crop_ball_1cls.folo");
-    let swapped = dir.join("crop_swapped_2cls.folo");
-    let mismatched = dir.join("crop_wrong_1cls.folo");
-    let unnamed_1cls = dir.join("crop_unnamed_1cls.folo");
-    let unnamed_2cls = dir.join("crop_unnamed_2cls.folo");
-
-    save_custom_tiny_omni(&primary, &["player", "ball"], 2, 17);
-    save_custom_tiny_omni(&ball_only, &["ball"], 1, 23);
-    save_custom_tiny_omni(&swapped, &["ball", "player"], 2, 31);
-    save_custom_tiny_omni(&mismatched, &["drone"], 1, 37);
-    save_custom_tiny_omni(&unnamed_1cls, &[], 1, 41);
-    save_custom_tiny_omni(&unnamed_2cls, &[], 2, 43);
-
-    let img = dir.join("scene.png");
-    write_dot_frame(&img, 96, 64, Some((40, 28)));
-
-    fn crop_args<'a>(
-        primary: &'a Path,
-        img: &'a Path,
-        model: &'a Path,
-        vae: Option<&'a Path>,
-    ) -> Vec<&'a str> {
-        let mut args = vec!["omni", "detect", "--model", s(primary), "--crop-model", s(model)];
-        if let Some(vae) = vae {
-            args.extend(["--crop-vae", s(vae)]);
-        }
-        args.extend(["--image", s(img)]);
-        args
+    let t = Cli::new("cli-omni-adaptive-crop-model");
+    for (file, cls, n, seed) in [
+        ("primary_2cls.folo", &["player", "ball"][..], 2, 17),
+        ("crop_ball_1cls.folo", &["ball"], 1, 23),
+        ("crop_swapped_2cls.folo", &["ball", "player"], 2, 31),
+        ("crop_wrong_1cls.folo", &["drone"], 1, 37),
+        ("crop_unnamed_1cls.folo", &[], 1, 41),
+        ("crop_unnamed_2cls.folo", &[], 2, 43),
+    ] {
+        save_custom_tiny_omni(&t.join(file), cls, n, seed);
     }
+    write_dot_frame(&t.join("scene.png"), 96, 64, Some((40, 28)));
+    let check_ball = |v: &serde_json::Value, non_empty: bool| {
+        let dets = varr(&v["detections"]);
+        assert!(!non_empty || !dets.is_empty());
+        assert!(dets.iter().all(|d| d["class"] == 1 && d["name"] == "ball"), "{dets:?}");
+    };
+    let d1 = t.ok("omni detect --model @primary_2cls.folo --crop-model @crop_ball_1cls.folo --image @scene.png --adaptive-crops 2 --crop-size 32 --conf 0.999 --crop-conf 0.001 --device cpu");
+    check_ball(&d1, true);
+    let d2 = t.ok("omni detect --model @primary_2cls.folo --crop-model @crop_swapped_2cls.folo --image @scene.png --adaptive-crops 2 --crop-size 32 --crop-classes 1 --conf 0.999 --crop-conf 0.001 --device cpu");
+    check_ball(&d2, false);
 
-    // 1-class ["ball"] crop model remaps detections to primary class 1 ("ball").
-    // High primary --conf 0.999 suppresses full-frame boxes so all emitted boxes come from crops.
-    let done_sub = cmd_ok(
-        &crop_args(&primary, &img, &ball_only, None),
-        "--adaptive-crops 2 --crop-size 32 --conf 0.999 --crop-conf 0.001 --device cpu",
+    save_tiny_latent_omni_and_vae(
+        &t.join("crop_latent_ball.folo"),
+        &t.join("crop_vae.folo"),
+        None,
+        Some(vec!["ball".into()]),
+        142,
     );
-    let dets = varr(&done_sub["detections"]);
-    assert!(!dets.is_empty(), "expected remapped detections from 1-class ball crop model");
-    for d in dets {
-        assert_eq!(d["class"].as_u64().unwrap(), 1, "crop class 0 must remap to primary class 1: {d}");
-        assert_eq!(vs(&d["name"]), "ball");
-    }
-
-    // Reordered 2-class ["ball", "player"] crop model also remaps cleanly by exact class name.
-    let done_swap = cmd_ok(
-        &crop_args(&primary, &img, &swapped, None),
-        "--adaptive-crops 2 --crop-size 32 --crop-classes 1 --conf 0.999 --crop-conf 0.001 --device cpu",
-    );
-    for d in varr(&done_swap["detections"]) {
-        assert_eq!(d["class"].as_u64().unwrap(), 1);
-        assert_eq!(vs(&d["name"]), "ball");
-    }
-
-    // Unknown class name or unnamed crop models (even equal-count!) must fail with `invalid_config`.
-    for bad_crop in [&mismatched, &unnamed_1cls, &unnamed_2cls] {
-        invalid_config(
-            &crop_args(&primary, &img, bad_crop, None),
-            "--adaptive-crops 2 --crop-size 32 --device cpu",
-        );
-    }
-
-    // Disjoint `--crop-classes` vs `--crop-model` classes must fail with `invalid_config`.
-    invalid_config(
-        &crop_args(&primary, &img, &ball_only, None),
-        "--adaptive-crops 2 --crop-size 32 --crop-classes player --device cpu",
-    );
-
-    // Pixel overview + latent `--crop-model`: rejected without `--crop-vae`, succeeds with `--crop-vae`,
-    // and pixel `--crop-model` rejects `--crop-vae`.
-    let latent_crop = dir.join("crop_latent_ball.folo");
-    let crop_vae = dir.join("crop_vae.folo");
-    save_tiny_latent_omni_and_vae(&latent_crop, &crop_vae, None, Some(vec!["ball".into()]), 142);
-    invalid_config(
-        &crop_args(&primary, &img, &latent_crop, None),
-        "--adaptive-crops 1 --crop-size 128 --device cpu",
-    );
-    invalid_config(
-        &crop_args(&primary, &img, &ball_only, Some(&crop_vae)),
-        "--adaptive-crops 1 --crop-size 32 --device cpu",
-    );
-    let done_lat = cmd_ok(
-        &crop_args(&primary, &img, &latent_crop, Some(&crop_vae)),
-        "--adaptive-crops 1 --crop-size 128 --conf 0.999 --crop-conf 0.001 --device cpu",
-    );
-    assert_eq!(done_lat["total_crops"].as_u64().unwrap(), 1);
-    for d in varr(&done_lat["detections"]) {
-        assert_eq!(d["class"].as_u64().unwrap(), 1);
-        assert_eq!(vs(&d["name"]), "ball");
-    }
+    t.bads(&[
+        "omni detect --model @primary_2cls.folo --crop-model @crop_wrong_1cls.folo --image @scene.png --adaptive-crops 2 --crop-size 32 --device cpu",
+        "omni detect --model @primary_2cls.folo --crop-model @crop_unnamed_1cls.folo --image @scene.png --adaptive-crops 2 --crop-size 32 --device cpu",
+        "omni detect --model @primary_2cls.folo --crop-model @crop_unnamed_2cls.folo --image @scene.png --adaptive-crops 2 --crop-size 32 --device cpu",
+        "omni detect --model @primary_2cls.folo --crop-model @crop_ball_1cls.folo --image @scene.png --adaptive-crops 2 --crop-size 32 --crop-classes player --device cpu",
+        "omni detect --model @primary_2cls.folo --crop-model @crop_latent_ball.folo --image @scene.png --adaptive-crops 1 --crop-size 128 --device cpu",
+        "omni detect --model @primary_2cls.folo --crop-model @crop_ball_1cls.folo --crop-vae @crop_vae.folo --image @scene.png --adaptive-crops 1 --crop-size 32 --device cpu",
+    ]);
+    let dlat = t.ok("omni detect --model @primary_2cls.folo --crop-model @crop_latent_ball.folo --crop-vae @crop_vae.folo --image @scene.png --adaptive-crops 1 --crop-size 128 --conf 0.999 --crop-conf 0.001 --device cpu");
+    assert_eq!(dlat["total_crops"], 1);
+    check_ball(&dlat, false);
 }
 
 #[test]
 fn adaptive_crops_resets_both_overview_and_proposer_on_scene_cut_and_resolution_change() {
-    let dir = TestDir::new("cli-omni-adaptive-cut-reset");
-    let model = dir.join("primary.folo");
-    save_custom_tiny_omni(&model, &["player", "ball"], 2, 53);
-
-    let frames = dir.join("frames");
-    std::fs::create_dir_all(&frames).unwrap();
+    let t = Cli::new("cli-omni-adaptive-cut-reset");
+    save_custom_tiny_omni(&t.join("primary.folo"), &["player", "ball"], 2, 53);
+    std::fs::create_dir_all(t.join("frames")).unwrap();
     let write_scene = |name: &str, w: u32, h: u32, bg: [u8; 3], roi_bg: [u8; 3], dot: Option<(u32, u32)>| {
         let img = image::RgbImage::from_fn(w, h, |x, y| {
-            if let Some((dx, dy)) = dot
-                && x >= dx
-                && x < dx + 8
-                && y >= dy
-                && y < dy + 8
-            {
-                return image::Rgb([250, 20, 20]);
+            if dot.is_some_and(|(dx, dy)| x >= dx && x < dx + 8 && y >= dy && y < dy + 8) {
+                image::Rgb([250, 20, 20])
+            } else if x < 32 && y < 32 {
+                image::Rgb(roi_bg)
+            } else {
+                image::Rgb(bg)
             }
-            if x < 32 && y < 32 { image::Rgb(roi_bg) } else { image::Rgb(bg) }
         });
-        img.save(frames.join(name)).unwrap();
+        img.save(t.join("frames").join(name)).unwrap();
     };
-
-    // Frames 0..=4: dark shot (5 frames >= min_shot_len 4) with a moving red dot on frames 1..=4.
-    // Top-left 32x32 overview ROI stays constant [20, 20, 20] across the cut at frame 5 so only
-    // full-frame source cut detection can catch the cut!
     for i in 0..5u32 {
-        let dot = (i > 0).then_some((40 + i * 8, 36));
-        write_scene(&format!("{i:04}.png"), 96, 64, [15, 20, 25], [20, 20, 20], dot);
+        let d = (i > 0).then_some((40 + i * 8, 36));
+        write_scene(&format!("{i:04}.png"), 96, 64, [15, 20, 25], [20, 20, 20], d);
     }
-    // Frame 5: same-resolution hard cut outside the overview ROI (bright white background).
     write_scene("0005.png", 96, 64, [240, 240, 240], [20, 20, 20], None);
-    // Frame 6: source resolution change (96x64 -> 128x80).
     write_scene("0006.png", 128, 80, [240, 240, 240], [20, 20, 20], None);
 
-    let events = cmd_lines(
-        &omni_detect(&model, "--frames", &frames),
-        "--track --overview-roi 0,0,32,32 --adaptive-crops 2 --crop-size 32 --crop-classes ball --conf 0.001 --crop-conf 0.001 --max-det 2 --device cpu",
-    );
+    let events = t.lines("omni detect --model @primary.folo --frames @frames --track --overview-roi 0,0,32,32 --adaptive-crops 2 --crop-size 32 --crop-classes ball --conf 0.001 --crop-conf 0.001 --max-det 2 --device cpu");
     let fevs = events_of(&events, "frame");
-    assert_eq!(fevs.len(), 7);
-    assert_eq!(fevs[0]["clip_index"], json!(0));
-    assert_eq!(fevs[1]["used_prior"], json!(true));
-    assert_eq!(fevs[4]["used_prior"], json!(true));
-    assert_eq!(fevs[4]["clip_index"], json!(0));
-
-    // Frame 5 (hard cut outside overview ROI) must reset BOTH overview (`used_prior: false`) and
-    // adaptive proposer (no stale motion_salience or track_prior from frame 4 -> sweep_fallback only),
-    // AND advance `clip_index` (`0 -> 1`) so restarted ByteTrack IDs do not collide with shot 0.
-    assert_eq!(fevs[5]["used_prior"], json!(false), "hard cut must reset overview engine: {}", fevs[5]);
-    assert_eq!(fevs[5]["clip_index"], json!(1), "hard cut must advance clip_index: {}", fevs[5]);
-    assert!(
-        varr(&fevs[5]["adaptive_crops"]).iter().all(|c| vs(&c["origin"]) == "sweep_fallback"),
-        "hard cut must reset adaptive proposer baseline and hints: {}",
-        fevs[5]["adaptive_crops"]
-    );
-
-    // Frame 6 (source resolution change) must also reset BOTH overview and adaptive proposer and
-    // advance `clip_index` (`1 -> 2`).
-    assert_eq!(fevs[6]["used_prior"], json!(false), "source resize must reset overview engine: {}", fevs[6]);
-    assert_eq!(fevs[6]["clip_index"], json!(2), "source resize must advance clip_index: {}", fevs[6]);
-    assert!(
-        varr(&fevs[6]["adaptive_crops"]).iter().all(|c| vs(&c["origin"]) == "sweep_fallback"),
-        "source resize must reset adaptive proposer baseline and hints: {}",
-        fevs[6]["adaptive_crops"]
-    );
-
-    // Verify `unique_tracks` does not collapse restarted track_id=1 across automatic resets.
-    let done = events.last().unwrap();
-    let seen_clips_with_tracks: std::collections::BTreeSet<u64> = fevs
-        .iter()
-        .filter(|f| !varr(&f["tracks"]).is_empty())
-        .map(|f| f["clip_index"].as_u64().unwrap())
-        .collect();
-    assert!(
-        seen_clips_with_tracks.len() == 3,
-        "expected active tracks across all 3 clip segments (0, 1, 2), got {seen_clips_with_tracks:?}"
-    );
-    assert!(
-        done["unique_tracks"].as_u64().unwrap() >= 3,
-        "expected unique_tracks >= 3 across 3 automatic-reset segments, got {done}"
-    );
+    assert!(fevs.len() == 7 && fevs[0]["clip_index"] == 0 && fevs[1]["used_prior"] == true);
+    assert!(fevs[4]["used_prior"] == true && fevs[4]["clip_index"] == 0);
+    for (idx, clip) in [(5, 1), (6, 2)] {
+        assert_match(fevs[idx], json!({"used_prior": false, "clip_index": clip}));
+        assert!(varr(&fevs[idx]["adaptive_crops"]).iter().all(|c| vs(&c["origin"]) == "sweep_fallback"));
+    }
+    let seen: std::collections::BTreeSet<u64> =
+        fevs.iter().filter(|f| !varr(&f["tracks"]).is_empty()).map(|f| vu(&f["clip_index"])).collect();
+    assert!(seen.len() == 3 && vu(&events.last().unwrap()["unique_tracks"]) >= 3);
 }
 
 #[test]
 fn omni_detect_overview_roi_and_crop_track_crops_controls() {
-    let dir = TestDir::new("omni_adaptive_roi");
-    let model = dir.join("model.folo");
-    save_custom_tiny_omni(&model, &["player", "ball"], 2, 13);
-    let frames_dir = dir.join("frames");
+    let t = Cli::new("omni_adaptive_roi");
+    save_custom_tiny_omni(&t.join("model.folo"), &["player", "ball"], 2, 13);
     for i in 0..3u32 {
-        write_dot_frame(&frames_dir.join(format!("frame_{i:03}.png")), 96, 64, Some((64 + i * 6, 8)));
+        write_dot_frame(&t.join(format!("frames/frame_{i:03}.png")), 96, 64, Some((64 + i * 6, 8)));
     }
 
-    // Decoupled `--overview-roi` reprojects primary detections into full 96x64 source coords while
-    // `--adaptive-crops 2 --crop-track-crops 0` searches the full 96x64 frame with zero track priors.
-    let events = cmd_lines(
-        &omni_detect(&model, "--frames", &frames_dir),
-        "--overview-roi 8,16,56,56 --adaptive-crops 2 --crop-size 32 --crop-track-crops 0 --conf 0.001 --device cpu",
-    );
+    let events = t.lines("omni detect --model @model.folo --frames @frames --overview-roi 8,16,56,56 --adaptive-crops 2 --crop-size 32 --crop-track-crops 0 --conf 0.001 --device cpu");
     let frames = events_of(&events, "frame");
     assert_eq!(frames.len(), 3);
     for f in &frames {
-        assert_eq!(f["image"], json!([96, 64]));
-        assert_eq!(f["crop_stats"]["track_crops"].as_u64().unwrap(), 0);
+        assert!(f["image"] == json!([96, 64]) && f["crop_stats"]["track_crops"] == 0);
         for c in varr(&f["adaptive_crops"]) {
             let r = varr(&c["rect"]);
-            assert!(r[0].as_u64().unwrap() + r[2].as_u64().unwrap() <= 96);
-            assert!(r[1].as_u64().unwrap() + r[3].as_u64().unwrap() <= 64);
+            assert!(vu(&r[0]) + vu(&r[2]) <= 96 && vu(&r[1]) + vu(&r[3]) <= 64);
         }
         for d in varr(&f["detections"]) {
-            assert!(d["x1"].as_f64().unwrap() >= 0.0 && d["x2"].as_f64().unwrap() <= 96.0);
-            assert!(d["y1"].as_f64().unwrap() >= 0.0 && d["y2"].as_f64().unwrap() <= 64.0);
+            assert!(
+                vf(&d["x1"]) >= 0.0 && vf(&d["x2"]) <= 96.0 && vf(&d["y1"]) >= 0.0 && vf(&d["y2"]) <= 64.0
+            );
         }
     }
 
-    // Overview-ROI without adaptive crops constrains emitted detections to the ROI bounds in source coords.
-    let single_img = frames_dir.join("frame_000.png");
-    let done_roi = cmd_ok(
-        &omni_detect(&model, "--image", &single_img),
-        "--overview-roi 16,16,64,48 --conf 0.001 --device cpu",
-    );
-    for d in varr(&done_roi["detections"]) {
-        assert!(d["x1"].as_f64().unwrap() >= 16.0 - 1e-3 && d["x2"].as_f64().unwrap() <= 64.0 + 1e-3);
-        assert!(d["y1"].as_f64().unwrap() >= 16.0 - 1e-3 && d["y2"].as_f64().unwrap() <= 48.0 + 1e-3);
+    let single = t.ok("omni detect --model @model.folo --image @frames/frame_000.png --overview-roi 16,16,64,48 --conf 0.001 --device cpu");
+    for d in varr(&single["detections"]) {
+        assert!(vf(&d["x1"]) >= 16.0 - 1e-3 && vf(&d["x2"]) <= 64.0 + 1e-3);
+        assert!(vf(&d["y1"]) >= 16.0 - 1e-3 && vf(&d["y2"]) <= 48.0 + 1e-3);
     }
 
-    // Validation guards: out-of-bounds ROI, malformed ROI, track-crops > budget, track-crops without budget.
-    assert_invalid_configs(
-        &omni_detect(&model, "--image", &single_img),
-        &[
-            "--overview-roi 0,0,200,64 --device cpu",
-            "--overview-roi 32,16,16,48 --device cpu",
-            "--overview-roi 1,2,3 --device cpu",
-            "--crop-track-crops 1 --device cpu",
-            "--adaptive-crops 2 --crop-track-crops 3 --device cpu",
-        ],
-    );
+    t.bads(&[
+        "omni detect --model @model.folo --image @frames/frame_000.png --overview-roi 0,0,200,64 --device cpu",
+        "omni detect --model @model.folo --image @frames/frame_000.png --overview-roi 32,16,16,48 --device cpu",
+        "omni detect --model @model.folo --image @frames/frame_000.png --overview-roi 1,2,3 --device cpu",
+        "omni detect --model @model.folo --image @frames/frame_000.png --crop-track-crops 1 --device cpu",
+        "omni detect --model @model.folo --image @frames/frame_000.png --adaptive-crops 2 --crop-track-crops 3 --device cpu",
+    ]);
 }

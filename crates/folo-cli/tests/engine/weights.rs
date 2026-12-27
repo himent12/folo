@@ -1,39 +1,20 @@
 //! Pretrained-weights plumbing (`export --format weights`, `weights list`, name resolution in
 //! `train --weights` / `val --model`) and `val --coco` / `--save-json` on a COCO dataset.
 
-use std::path::Path;
-
-use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::common::{argv, assert_match, s, varr, vs};
-use super::{folo_with, run_err_in, run_ok_in, tiny_run};
-
-fn tiny_train(
-    cache: &Path,
-    data: &Path,
-    project: &Path,
-    name: &str,
-    flags: &str,
-) -> (i32, Vec<Value>, String) {
-    let f =
-        format!("--json --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 0 --name {name} {flags}");
-    folo_with(&argv(&["train", "--data", s(data), "--project", s(project)], &f), Some(cache))
-}
+use super::common::{assert_match, read_json, s, varr, vf, vs, vu};
+use super::tiny_run;
 
 #[test]
 fn weights_names_export_and_coco_val() {
     let tiny = tiny_run();
-    let (data, root) = (&tiny.data, TestDir::new("cli-pretrained"));
-    let (cache, project) = (root.join("cache"), root.join("runs"));
-    let ok = |prefix: &[&str], flags: &str| run_ok_in(prefix, flags, Some(&cache));
-    let err = |prefix: &[&str], flags: &str, exit: i32, want: &str| {
-        run_err_in(prefix, flags, exit, want, Some(&cache))
-    };
+    let t = tiny.cli("cli-pretrained");
+    let cache = t.join("cache");
+    let t = t.env("FOLO_WEIGHTS_DIR", s(&cache));
 
-    let lines = ok(&["weights", "list"], "");
-    let names: Vec<&str> = lines.iter().map(|l| vs(&l["name"])).collect();
-    assert_eq!(names, ["folo-n", "folo-s"]);
+    let lines = t.lines("weights list");
+    assert_eq!(lines.iter().map(|l| vs(&l["name"])).collect::<Vec<_>>(), ["folo-n", "folo-s"]);
     for l in &lines {
         let p = vs(&l["path"]);
         assert!(
@@ -43,75 +24,56 @@ fn weights_names_export_and_coco_val() {
         );
     }
 
-    let (code, lines, _) = tiny_train(&cache, data, &project, "nope", "--weights folo-n");
-    let e = &lines.last().unwrap()["error"];
-    assert!(
-        code == 3 && e["code"] == "weights_not_found" && vs(&e["hint"]).contains("folo weights pull folo-n")
-    );
-    err(&["weights", "pull", "no-such-weights"], "", 3, "weights_not_found");
-    assert_eq!(tiny_train(&cache, data, &project, "both", "--model folo-s --weights x.folo").0, 2);
+    let e = t.err(3, "weights_not_found", "train --data {1} --project @runs --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 0 --name nope --weights folo-n");
+    assert!(vs(&e["hint"]).contains("folo weights pull folo-n"));
+    t.err(3, "weights_not_found", "weights pull no-such-weights");
+    assert_eq!(t.run("train --data {1} --project @runs --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 0 --name both --model folo-s --weights x.folo").0, 2);
 
-    let (best, exported, fused) =
-        (tiny.run.join("weights/best.folo"), root.join("base-weights.folo"), root.join("base-f16.folo"));
-    let (bs, es, ds) = (s(&best), s(&exported), s(data));
-    let w = ok(&["export", "--model", bs, "--output", es], "--format weights");
-    assert_match(&w[0], json!({"format": "weights", "fused": false, "dtype": "f32"}));
-    assert!(std::fs::metadata(&exported).unwrap().len() < std::fs::metadata(&best).unwrap().len());
-    ok(&["export", "--model", bs, "--output", s(&fused)], "");
-    err(
-        &["export", "--model", s(&fused), "--output", s(&root.join("x.folo"))],
-        "--format weights",
-        2,
-        "usage",
+    let w = t.ok("export --model {0} --output @base-weights.folo --format weights");
+    assert_match(&w, json!({"format": "weights", "fused": false, "dtype": "f32"}));
+    assert!(
+        std::fs::metadata(t.join("base-weights.folo")).unwrap().len()
+            < std::fs::metadata(&tiny.best).unwrap().len()
     );
+    t.ok("export --model {0} --output @base-f16.folo");
+    t.usage("export --model @base-f16.folo --output @x.folo --format weights");
 
     std::fs::create_dir_all(&cache).unwrap();
-    std::fs::copy(&exported, cache.join("folo-n.folo")).unwrap();
-    assert!(ok(&["weights", "list"], "").iter().any(|l| l["name"] == "folo-n" && l["cached"] == true));
-    let done = ok(&["weights", "pull", "folo-n"], "").pop().unwrap();
+    std::fs::copy(t.join("base-weights.folo"), cache.join("folo-n.folo")).unwrap();
+    assert!(t.lines("weights list").iter().any(|l| l["name"] == "folo-n" && l["cached"] == true));
+    let done = t.ok("weights pull folo-n");
     let p = folo_api::json::path(cache.join("folo-n.folo"));
-    assert_match(
-        &done,
-        json!({"event": "done", "downloaded": false, "bytes": std::fs::metadata(&exported).unwrap().len(), "path": p}),
-    );
+    assert_match(&done, json!({"event": "done", "downloaded": false, "path": p}));
+    assert_eq!(vu(&done["bytes"]), std::fs::metadata(t.join("base-weights.folo")).unwrap().len());
     assert_eq!(done["sha256"].as_str().map(str::len), Some(64));
 
     // A same-named file in the shared cache must never turn a scratch run into transfer.
-    let (code, lines, stderr) = tiny_train(&cache, data, &project, "scratch", "--model folo-n");
-    assert_eq!(code, 0, "{stderr}");
-    assert!(!lines.iter().any(|l| l["message"].as_str().is_some_and(|m| m.starts_with("transferred "))));
-    let (code, lines, stderr) = tiny_train(&cache, data, &project, "tuned", "--weights folo-n");
-    assert_eq!(code, 0, "{stderr}");
-    assert!(lines.iter().any(|l| l["event"] == "log"
+    let sc = t.lines("train --data {1} --project @runs --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 0 --name scratch --model folo-n");
+    assert!(!sc.iter().any(|l| l["message"].as_str().is_some_and(|m| m.starts_with("transferred "))));
+    let tu = t.lines("train --data {1} --project @runs --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 0 --name tuned --weights folo-n");
+    assert!(tu.iter().any(|l| l["event"] == "log"
         && l["message"].as_str().is_some_and(|m| m.starts_with("transferred 417 of 417 tensors"))));
-    assert_eq!(ok(&["val", "--model", "folo-n", "--data", ds], "--workers 1")[0]["coco"], Value::Null);
+    assert_eq!(t.ok("val --model folo-n --data {1} --workers 1")["coco"], Value::Null);
 
-    err(&["val", "--model", es, "--data", ds], "--coco", 2, "usage");
-    let coco = root.join("shapes-coco");
-    ok(&["dataset", "convert", ds, s(&coco)], "--to coco");
-    let refused = root.join("refused/dets.json");
-    err(
-        &["val", "--model", es, "--data", s(&coco), "--save-json", s(&refused)],
-        "--workers 1 --imgsz 33",
-        2,
-        "invalid_config",
+    t.usage("val --model @base-weights.folo --data {1} --coco");
+    t.ok("dataset convert {1} @shapes-coco --to coco");
+    t.bad("val --model @base-weights.folo --data @shapes-coco --save-json @refused/dets.json --workers 1 --imgsz 33");
+    assert!(!t.join("refused").exists());
+
+    let v = t.ok(
+        "val --model @base-weights.folo --data @shapes-coco --save-json @eval/dets.json --workers 1 --coco",
     );
-    assert!(!refused.parent().unwrap().exists());
-
-    let results = root.join("eval/dets.json");
-    let lines =
-        ok(&["val", "--model", es, "--data", s(&coco), "--save-json", s(&results)], "--workers 1 --coco");
-    let c = &lines[0]["coco"];
-    assert_match(c, json!({"images": 4, "missing_images": 0, "crowd": 0, "truths": lines[0]["boxes"]}));
+    let c = &v["coco"];
+    assert_match(c, json!({"images": 4, "missing_images": 0, "crowd": 0, "truths": v["boxes"]}));
     for k in ["ap", "ap50", "ap75", "ap_small", "ap_medium", "ap_large", "ar1", "ar10", "ar100"] {
-        let v = c[k].as_f64().unwrap();
-        assert!(v == -1.0 || (0.0..=1.0).contains(&v), "{k} = {v}");
+        let val = vf(&c[k]);
+        assert!(val == -1.0 || (0.0..=1.0).contains(&val), "{k} = {val}");
     }
-    let dets: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&results).unwrap()).unwrap();
-    assert_eq!(dets.len() as u64, c["detections"].as_u64().unwrap().max(dets.len() as u64));
+    let dets: Vec<Value> = read_json(&t.join("eval/dets.json"));
+    assert_eq!(dets.len() as u64, vu(&c["detections"]).max(dets.len() as u64));
     for d in dets {
         let b = varr(&d["bbox"]);
         assert!(d["image_id"].is_u64() && d["category_id"].is_u64() && d["score"].is_f64());
-        assert!(b.len() == 4 && b[2].as_f64().unwrap() >= 0.0 && b[3].as_f64().unwrap() >= 0.0);
+        assert!(b.len() == 4 && vf(&b[2]) >= 0.0 && vf(&b[3]) >= 0.0);
     }
 }

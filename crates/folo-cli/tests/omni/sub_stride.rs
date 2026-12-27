@@ -3,16 +3,13 @@
 
 use folo_nn::io::FoloFile;
 use folo_omni::load_omni_weights;
-use folo_test_support::TestDir;
 use serde_json::json;
 
-use super::common::{
-    TINY_JOINT_STEP, assert_describe_words, assert_match, cmd_ok, invalid_config, omni_train, s, synth_arena,
-};
+use super::common::{Cli, TINY_JOINT_STEP, assert_describe_words, assert_match};
 
 #[test]
 fn describe_omni_train_exposes_sub_stride_flags() {
-    let _ = assert_describe_words(
+    assert_describe_words(
         &["omni", "train"],
         "args",
         "dfl_margin stal_min_px min_box_size cls_loss mal_gamma vfl_alpha vfl_gamma qfl_beta box_nwd_weight tal_nwd_weight iou_loss_weight",
@@ -21,64 +18,45 @@ fn describe_omni_train_exposes_sub_stride_flags() {
 
 #[test]
 fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
-    let dir = TestDir::new("cli-omni-sub-stride");
-    let ds = dir.join("arena_ds");
-    synth_arena("omni", &ds, "--episodes 2 --steps 5 --size 32 --val-fraction 0 --seed 71");
+    let t = Cli::new("cli-omni-sub-stride");
+    t.ok(
+        "omni synth --env arena --out @arena_ds --episodes 2 --steps 5 --size 32 --val-fraction 0 --seed 71",
+    );
 
-    // 1. Default run (`dfl_margin = 0`) emits `dfl_margin: 0` in done + inspect, and omits key in `.folo`.
-    let out_m0 = dir.join("run_m0");
-    let done_m0 = cmd_ok(&omni_train(&ds, &out_m0), &format!("{TINY_JOINT_STEP} --no-val --seed 1"));
-    assert_match(&done_m0, json!({"event": "done", "status": "completed", "dfl_margin": 0}));
-    let info_m0 = cmd_ok(&["omni", "export", "--model", s(&out_m0.join("weights/best.folo"))], "--info");
-    assert_match(&info_m0, json!({"mode": "inspect", "dfl_margin": 0}));
-    let raw_m0 = FoloFile::open(out_m0.join("weights/best.folo"))
+    let r0 =
+        t.ok(&format!("omni train --dataset @arena_ds --output @run_m0 {TINY_JOINT_STEP} --no-val --seed 1"));
+    assert_match(&r0, json!({"event": "done", "status": "completed", "dfl_margin": 0}));
+    let i0 = t.ok("omni export --model @run_m0/weights/best.folo --info");
+    assert_match(&i0, json!({"mode": "inspect", "dfl_margin": 0}));
+    let raw_m0 = FoloFile::open(t.join("run_m0/weights/best.folo"))
         .unwrap()
         .as_custom_metadata()
         .unwrap()
         .config
         .to_string();
-    assert!(!raw_m0.contains("dfl_margin"), "default dfl_margin=0 must omit field in .folo config: {raw_m0}");
+    assert!(!raw_m0.contains("dfl_margin"), "{raw_m0}");
 
-    // 2. Opt-in `--dfl-margin 4` + STAL + VFL + NWD + IoU weight overrides.
-    let out_vfl = dir.join("run_vfl_m4");
-    let done_vfl = cmd_ok(
-        &omni_train(&ds, &out_vfl),
-        &format!(
-            "{TINY_JOINT_STEP} --no-val --seed 2 --dfl-margin 4 --stal-min-px 16 --min-box-size 0 --cls-loss vfl --vfl-alpha 0.75 --vfl-gamma 2.0 --box-nwd-weight 0.5 --tal-nwd-weight 0.5 --iou-loss-weight 0.25"
-        ),
-    );
-    assert_match(&done_vfl, json!({"event": "done", "status": "completed", "dfl_margin": 4}));
-    let best_vfl = out_vfl.join("weights/best.folo");
-    let last_vfl = out_vfl.join("weights/last.folo");
-    let info_vfl = cmd_ok(&["omni", "export", "--model", s(&best_vfl)], "--info");
-    assert_match(&info_vfl, json!({"mode": "inspect", "dfl_margin": 4}));
-    let (loaded_model, loaded_meta) = load_omni_weights(&best_vfl).unwrap();
-    assert_eq!(loaded_meta.model.dfl_margin, 4);
-    assert_eq!(loaded_model.detect_head.dfl_margin, 4);
+    let rv = t.ok(&format!("omni train --dataset @arena_ds --output @run_vfl_m4 {TINY_JOINT_STEP} --no-val --seed 2 --dfl-margin 4 --stal-min-px 16 --min-box-size 0 --cls-loss vfl --vfl-alpha 0.75 --vfl-gamma 2.0 --box-nwd-weight 0.5 --tal-nwd-weight 0.5 --iou-loss-weight 0.25"));
+    assert_match(&rv, json!({"event": "done", "status": "completed", "dfl_margin": 4}));
+    let iv = t.ok("omni export --model @run_vfl_m4/weights/best.folo --info");
+    assert_match(&iv, json!({"mode": "inspect", "dfl_margin": 4}));
+    let (loaded_model, loaded_meta) = load_omni_weights(t.join("run_vfl_m4/weights/best.folo")).unwrap();
+    assert_eq!((loaded_meta.model.dfl_margin, loaded_model.detect_head.dfl_margin), (4, 4));
 
-    // 3. `--cls-loss qfl` and `--cls-loss bce --mal-gamma 1.5` smoke cleanly.
-    for settings in ["--seed 3 --cls-loss qfl --qfl-beta 2.0", "--seed 4 --cls-loss bce --mal-gamma 1.5"] {
-        let done = cmd_ok(
-            &["omni", "train", "--dataset", s(&ds)],
-            &format!("{TINY_JOINT_STEP} --no-val {settings}"),
-        );
-        assert_match(&done, json!({"event":"done","status":"completed","dfl_margin":0}));
+    for cfg in ["--seed 3 --cls-loss qfl --qfl-beta 2.0", "--seed 4 --cls-loss bce --mal-gamma 1.5"] {
+        let v = t.ok(&format!("omni train --dataset @arena_ds {TINY_JOINT_STEP} --no-val {cfg}"));
+        assert_match(&v, json!({"event":"done","status":"completed","dfl_margin":0}));
     }
-
-    // 4. Resume preserves `dfl_margin=4` when omitted or matching, and rejects changing `--dfl-margin`.
-    let resume = ["omni", "train", "--dataset", s(&ds), "--resume", s(&last_vfl)];
-    for flags in ["--device cpu --steps 1 --no-val", "--device cpu --steps 1 --no-val --dfl-margin 4"] {
-        let result = cmd_ok(&resume, flags);
-        assert_match(&result, json!({"event":"done","status":"completed","dfl_margin":4}));
+    for extra in ["", " --dfl-margin 4"] {
+        let v = t.ok(&format!("omni train --dataset @arena_ds --resume @run_vfl_m4/weights/last.folo --device cpu --steps 1 --no-val{extra}"));
+        assert_match(&v, json!({"event":"done","status":"completed","dfl_margin":4}));
     }
-    for bad_margin in ["0", "2"] {
-        let err =
-            invalid_config(&resume, &format!("--device cpu --steps 1 --no-val --dfl-margin {bad_margin}"));
-        assert!(err["message"].as_str().unwrap().contains("--dfl-margin"), "{err}");
-    }
+    t.bad_msgs(&[
+        ("--dfl-margin", "omni train --dataset @arena_ds --resume @run_vfl_m4/weights/last.folo --device cpu --steps 1 --no-val --dfl-margin 0"),
+        ("--dfl-margin", "omni train --dataset @arena_ds --resume @run_vfl_m4/weights/last.folo --device cpu --steps 1 --no-val --dfl-margin 2"),
+    ]);
 
-    // 5. Invalid bounds and incompatible flag combinations fail upfront with exit 2 (`invalid_config`).
-    for bad_flags in [
+    for bad in [
         "--dfl-margin 5",
         "--stal-min-px -1",
         "--min-box-size -0.5",
@@ -94,9 +72,8 @@ fn omni_train_sub_stride_flags_inspect_resume_and_bounds() {
         "--tal-nwd-weight -0.1",
         "--iou-loss-weight -0.25",
     ] {
-        invalid_config(
-            &["omni", "train", "--dataset", s(&ds)],
-            &format!("--scale tiny-test --device cpu --steps 1 --no-val {bad_flags}"),
-        );
+        t.bad(&format!(
+            "omni train --dataset @arena_ds --scale tiny-test --device cpu --steps 1 --no-val {bad}"
+        ));
     }
 }

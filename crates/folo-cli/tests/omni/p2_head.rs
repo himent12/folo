@@ -1,65 +1,33 @@
 //! End-to-end CPU integration tests for `folo omni train --p2-head` (joint & vision-only),
 //! `--resume` compatibility guards, and `folo omni export --info` `"p2_head"` reporting.
 
-use folo_test_support::TestDir;
 use serde_json::json;
 
-use super::common::{
-    TINY_JOINT_STEP, assert_match, cmd_lines, cmd_ok, invalid_config, omni_resume, omni_train, s,
-    synth_arena, synth_cli,
-};
+use super::common::{Cli, TINY_JOINT_STEP, assert_match};
 
 #[test]
 fn omni_cli_p2_head_train_resume_guard_and_export_info() {
-    let dir = TestDir::new("cli-omni-p2-head");
-    let ds = dir.join("arena_ds");
-    synth_arena("omni", &ds, "--episodes 3 --steps 5 --size 32 --val-fraction 0.34 --seed 41");
+    let t = Cli::new("cli-omni-p2-head");
+    t.ok("omni synth --env arena --out @arena_ds --episodes 3 --steps 5 --size 32 --val-fraction 0.34 --seed 41");
 
-    // 1. Default (`--p2-head` omitted) emits `"p2_head": false` in train `done` and `export --info`.
-    let run_off = dir.join("run_off");
-    let done_off = cmd_ok(&omni_train(&ds, &run_off), &format!("{TINY_JOINT_STEP} --seed 1"));
-    assert_match(&done_off, json!({"event": "done", "mode": "joint", "p2_head": false}));
-    let ckpt_off = run_off.join("weights/last.folo");
-    let best_off = run_off.join("weights/best.folo");
-    let info_off = cmd_ok(&["omni", "export", "--model", s(&best_off), "--info"], "");
-    assert_match(&info_off, json!({"mode": "inspect", "p2_head": false}));
+    let r0 = t.ok(&format!("omni train --dataset @arena_ds --output @run_off {TINY_JOINT_STEP} --seed 1"));
+    assert_match(&r0, json!({"event": "done", "mode": "joint", "p2_head": false}));
+    let i0 = t.ok("omni export --model @run_off/weights/best.folo --info");
+    assert_match(&i0, json!({"mode": "inspect", "p2_head": false}));
+    t.bad("omni train --dataset @arena_ds --output @run_off --resume @run_off/weights/last.folo --p2-head --device cpu --steps 1");
 
-    // Resume guard: adding `--p2-head` onto a `p2_head = false` checkpoint fails with exit 2.
-    invalid_config(&omni_resume(&ds, &run_off, &ckpt_off), "--p2-head --device cpu --steps 1");
+    let r1 = t
+        .ok(&format!("omni train --dataset @arena_ds --output @run_on {TINY_JOINT_STEP} --p2-head --seed 2"));
+    assert_match(&r1, json!({"event": "done", "mode": "joint", "p2_head": true, "steps_completed": 1}));
+    let i1 = t.ok("omni export --model @run_on/weights/best.folo --info");
+    assert_match(&i1, json!({"mode": "inspect", "p2_head": true}));
 
-    // 2. Fresh joint run with `--p2-head` emits `"p2_head": true` in train `done` and `export --info`.
-    let run_on = dir.join("run_on");
-    let lines = cmd_lines(
-        &omni_train(&ds, &run_on),
-        "--scale tiny-test --mode joint --p2-head --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 2",
-    );
-    assert_match(
-        lines.last().unwrap(),
-        json!({"event": "done", "mode": "joint", "p2_head": true, "steps_completed": 1}),
-    );
-    let ckpt_on = run_on.join("weights/last.folo");
-    let best_on = run_on.join("weights/best.folo");
-    let info_on = cmd_ok(&["omni", "export", "--model", s(&best_on), "--info"], "");
-    assert_match(&info_on, json!({"mode": "inspect", "p2_head": true}));
-
-    // Resuming a `p2_head = true` checkpoint succeeds both without and with `--p2-head`.
-    let res_args = omni_resume(&ds, &run_on, &ckpt_on);
-    for (flags, steps) in [("--device cpu --steps 1", 2), ("--p2-head --device cpu --steps 1", 3)] {
-        assert_match(
-            &cmd_ok(&res_args, flags),
-            json!({"event": "done", "p2_head": true, "steps_completed": steps}),
-        );
+    for (extra, steps) in [("", 2), (" --p2-head", 3)] {
+        let v = t.ok(&format!("omni train --dataset @arena_ds --output @run_on --resume @run_on/weights/last.folo --device cpu --steps 1{extra}"));
+        assert_match(&v, json!({"event": "done", "p2_head": true, "steps_completed": steps}));
     }
 
-    // 3. Vision-only mode with `--p2-head` on tiny YOLO dataset.
-    let yolo_ds = dir.join("yolo_ds");
-    synth_cli(&yolo_ds, 4, 32, "--val-frac 0.25 --seed 7");
-    let vis = cmd_ok(
-        &omni_train(&yolo_ds, &dir.join("run_vis_p2")),
-        "--scale tiny-test --mode vision-only --p2-head --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 3",
-    );
-    assert_match(
-        &vis,
-        json!({"event": "done", "mode": "vision_only", "p2_head": true, "steps_completed": 1}),
-    );
+    t.ok("dataset synth @yolo_ds --images 4 --imgsz 32 --val-frac 0.25 --seed 7");
+    let rv = t.ok("omni train --dataset @yolo_ds --output @run_vis_p2 --scale tiny-test --mode vision-only --p2-head --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 3");
+    assert_match(&rv, json!({"event": "done", "mode": "vision_only", "p2_head": true, "steps_completed": 1}));
 }

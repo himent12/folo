@@ -52,7 +52,6 @@ impl Server {
     fn start(routes: impl FnOnce(&str) -> Vec<(String, Answer)>) -> Server {
         Self::start_seq(|base| routes(base).into_iter().map(|(p, a)| (p, vec![a])).collect())
     }
-
     fn start_seq(routes: impl FnOnce(&str) -> Vec<(String, Vec<Answer>)>) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -78,7 +77,6 @@ impl Server {
         });
         Server { base, requests }
     }
-
     fn paths(&self) -> Vec<String> {
         let reqs = self.requests.lock().unwrap();
         reqs.iter().map(|h| h.split_whitespace().nth(1).unwrap_or_default().into()).collect()
@@ -90,16 +88,18 @@ fn respond(s: &mut TcpStream, answer: &Answer) -> std::io::Result<()> {
         Answer::Ok(b) => ("200 OK", String::new(), b, b.len()),
         Answer::Redirect(to) => ("302 Found", format!("Location: {to}\r\n"), b"", 0),
         Answer::Status(404) => ("404 Not Found", String::new(), b"Not Found", 9),
-        Answer::Status(c) => {
-            let st = match *c {
+        Answer::Status(c) => (
+            match *c {
                 400 => "400 Bad Request",
                 429 => "429 Too Many Requests",
                 502 => "502 Bad Gateway",
                 503 => "503 Service Unavailable",
                 _ => "500 Error",
-            };
-            (st, String::new(), b"", 0)
-        }
+            },
+            String::new(),
+            b"",
+            0,
+        ),
         Answer::Cut(b) => ("200 OK", String::new(), &b[..b.len() / 2], b.len()),
     };
     write!(s, "HTTP/1.1 {status}\r\n{extra}Content-Length: {announced}\r\nConnection: close\r\n\r\n")?;
@@ -157,24 +157,16 @@ fn a_public_release_downloads_over_https_with_its_redirect() {
     assert_match(lines.last().unwrap(), exp);
     assert_installed(&cache, bytes);
     assert_eq!(server.paths(), [SUMS, ASSET, "/cdn/blob?sig=1"]);
-    let reqs = server.requests.lock().unwrap();
-    assert!(reqs.iter().all(|h| !h.to_ascii_lowercase().contains("authorization:")));
-    drop(reqs);
+    assert!(
+        server.requests.lock().unwrap().iter().all(|h| !h.to_ascii_lowercase().contains("authorization:"))
+    );
 
     // Cached: nothing asked for; `--force` downloads again.
     let (code, lines, stderr) = pull(&cache, &server.base, NO_GH, &[]);
-    assert_eq!(
-        (code, lines[0]["downloaded"].as_bool(), &lines[0]["via"]),
-        (0, Some(false), &Value::Null),
-        "{stderr}"
-    );
+    assert!(code == 0 && lines[0]["downloaded"] == false && lines[0]["via"].is_null(), "{stderr}");
     assert_eq!(server.paths().len(), 3);
     let (code, lines, stderr) = pull(&cache, &server.base, NO_GH, &["--force"]);
-    assert_eq!(
-        (code, lines[0]["downloaded"].as_bool(), server.paths().len()),
-        (0, Some(true), 6),
-        "{stderr}"
-    );
+    assert!(code == 0 && lines[0]["downloaded"] == true && server.paths().len() == 6, "{stderr}");
     assert_eq!(cached(&cache), ["folo-n.folo"]);
 }
 
@@ -260,8 +252,10 @@ fn transient_errors_and_cut_bodies_recover_on_retry() {
     let cache = root.join("cache");
     let (code, lines, stderr) = pull(&cache, &server.base, NO_GH, &[]);
     assert_eq!(code, 0, "{stderr}");
-    let exp = json!({"event": "done", "downloaded": true, "via": "https", "sha256": sha});
-    assert_match(lines.last().unwrap(), exp);
+    assert_match(
+        lines.last().unwrap(),
+        json!({"event": "done", "downloaded": true, "via": "https", "sha256": sha}),
+    );
     assert_installed(&cache, bytes);
     assert_eq!(server.paths(), [SUMS, SUMS, SUMS, ASSET, ASSET, ASSET]);
 }
@@ -277,10 +271,6 @@ fn failed_force_repull_preserves_existing_cached_weights() {
 
     let broken = Server::start(|_| vec![(SUMS.into(), Answer::Status(503))]);
     let (code, lines, stderr) = pull(&cache, &broken.base, NO_GH, &["--force"]);
-    assert_eq!(
-        (code, lines.last().unwrap()["error"]["code"].as_str()),
-        (1, Some("download_failed")),
-        "{stderr}"
-    );
+    assert!(code == 1 && lines.last().unwrap()["error"]["code"] == "download_failed", "{stderr}");
     assert_installed(&cache, bytes);
 }

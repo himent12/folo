@@ -3,88 +3,58 @@
 use folo_data::ImageFormat;
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_omni::OmniDiagnoseReport;
-use folo_test_support::TestDir;
+use serde_json::json;
 
-use crate::common::{
-    OmniOptions, assert_invalid_configs, cmd_err, cmd_ok, read_json, s, save_tiny_omni, synth_arena,
-    tiny_omni,
-};
+use crate::common::{Cli, OmniOptions, assert_match, read_json, save_tiny_omni, vu};
 
 #[test]
 fn omni_diagnose_runs_on_world_and_vision_datasets_and_writes_json() {
-    let dir = TestDir::new("cli-omni-diagnose");
+    let t = Cli::omni("cli-omni-diagnose", "arena_omni.folo", "arena");
+    t.ok("omni synth --env arena --out @arena_world --episodes 4 --steps 4 --size 32 --val-fraction 0.25 --seed 11");
 
-    // 1. Box-annotated world dataset (`arena`, 32x32).
-    let world_ds = dir.join("arena_world");
-    let model = dir.join("arena_omni.folo");
-    synth_arena("omni", &world_ds, "--episodes 4 --steps 4 --size 32 --val-fraction 0.25 --seed 11");
-    tiny_omni(&model, "arena", 7);
+    let rec = t.ok("omni diagnose --model @arena_omni.folo --dataset @arena_world --split val --out @diag_world.json --device cpu --batch 2 --stal-min-px 16 --iou-alpha 0.0");
+    assert_match(&rec, json!({"source": "world", "split": "val", "iou_alpha": 0.0}));
+    assert!(vu(&rec["num_images"]) >= 1 && vu(&rec["o2m_assign"]["overall"]["gt_count"]) >= 1);
+    assert!(rec["o2o_assign"].is_null());
 
-    let out_json = dir.join("diag_world.json");
-    let diagnose = |dataset: &std::path::Path, extra: &[&str], flags: &str| {
-        let mut args =
-            vec!["omni", "diagnose", "--model", s(&model), "--dataset", s(dataset), "--split", "val"];
-        args.extend_from_slice(extra);
-        cmd_ok(&args, flags)
-    };
-    let rec = diagnose(
-        &world_ds,
-        &["--out", s(&out_json)],
-        "--device cpu --batch 2 --stal-min-px 16 --iou-alpha 0.0",
-    );
-    assert_eq!(rec["source"], "world");
-    assert_eq!(rec["split"], "val");
-    assert_eq!(rec["iou_alpha"], 0.0);
-    assert!(rec["num_images"].as_u64().unwrap() >= 1);
-    assert!(rec["o2m_assign"]["overall"]["gt_count"].as_u64().unwrap() >= 1);
-    assert!(rec["o2o_assign"].is_null(), "default tiny_omni has o2o_head=false");
-
-    let saved_val: serde_json::Value = read_json(&out_json);
-    assert_eq!(saved_val, rec, "--out JSON must match stdout --json numerically");
+    let saved_val: serde_json::Value = read_json(&t.join("diag_world.json"));
+    assert_eq!(saved_val, rec);
     let saved: OmniDiagnoseReport = serde_json::from_value(saved_val).unwrap();
-    assert_eq!(saved.source, "world");
-    assert_eq!(saved.num_images, rec["num_images"].as_u64().unwrap());
+    assert_eq!((saved.source.as_str(), saved.num_images), ("world", vu(&rec["num_images"])));
 
-    // `world.yml` extension is also recognized cleanly (both directory and manifest path).
-    let yml_world = dir.join("arena_world_yml");
-    synth_arena("omni", &yml_world, "--episodes 2 --steps 4 --size 32 --val-fraction 0.5 --seed 12");
-    std::fs::rename(yml_world.join("world.yaml"), yml_world.join("world.yml")).unwrap();
-    for input in [yml_world.as_path(), &yml_world.join("world.yml")] {
-        let rec = diagnose(input, &[], "--device cpu --max-images 1");
-        assert_eq!(rec["source"], "world", "{input:?}");
+    t.ok("omni synth --env arena --out @arena_world_yml --episodes 2 --steps 4 --size 32 --val-fraction 0.5 --seed 12");
+    std::fs::rename(t.join("arena_world_yml/world.yaml"), t.join("arena_world_yml/world.yml")).unwrap();
+    for ds in ["@arena_world_yml", "@arena_world_yml/world.yml"] {
+        let v = t.ok(&format!(
+            "omni diagnose --model @arena_omni.folo --dataset {ds} --split val --device cpu --max-images 1"
+        ));
+        assert_eq!(v["source"], "world");
     }
 
-    // Refuses to overwrite an existing `--out` path.
-    cmd_err(
-        &["omni", "diagnose", "--model", s(&model), "--dataset", s(&world_ds), "--out", s(&out_json)],
-        "--device cpu",
-        1,
-        "output_exists",
+    t.exists(
+        "omni diagnose --model @arena_omni.folo --dataset @arena_world --out @diag_world.json --device cpu",
     );
-    // Rejects invalid numeric bounds cleanly (including negative numbers via allow_negative_numbers).
-    assert_invalid_configs(
-        &["omni", "diagnose", "--model", s(&model), "--dataset", s(&world_ds)],
-        &["--device cpu --nwd-scale 0", "--device cpu --conf -0.1"],
-    );
+    t.bads(&[
+        "omni diagnose --model @arena_omni.folo --dataset @arena_world --device cpu --nwd-scale 0",
+        "omni diagnose --model @arena_omni.folo --dataset @arena_world --device cpu --conf -0.1",
+    ]);
 
-    // 2. Static YOLO vision dataset (6 classes matching SyntheticConfig::default(), 32x32).
-    let vis_ds = dir.join("yolo_vis");
-    let syn_cfg = SyntheticConfig { images: 4, imgsz: 32, seed: 5, ..Default::default() };
-    write_yolo(&syn_cfg, &vis_ds, ImageFormat::Png).unwrap();
-    let vis_classes = folo_data::open(&vis_ds).unwrap().classes;
-    let vis_model = dir.join("vis_omni.folo");
-    let _ = save_tiny_omni(
-        &vis_model,
+    let vis_ds = t.join("yolo_vis");
+    write_yolo(
+        &SyntheticConfig { images: 4, imgsz: 32, seed: 5, ..Default::default() },
+        &vis_ds,
+        ImageFormat::Png,
+    )
+    .unwrap();
+    save_tiny_omni(
+        &t.join("vis_omni.folo"),
         "pong",
         13,
-        OmniOptions { classes: Some(vis_classes), ..Default::default() },
+        OmniOptions { classes: Some(folo_data::open(&vis_ds).unwrap().classes), ..Default::default() },
     );
-    let vrec = cmd_ok(
-        &["omni", "diagnose", "--model", s(&vis_model), "--dataset", s(&vis_ds), "--split", "train"],
-        "--device cpu --max-images 2 --batch 2",
+    let v = t.ok("omni diagnose --model @vis_omni.folo --dataset @yolo_vis --split train --device cpu --max-images 2 --batch 2");
+    assert_match(
+        &v,
+        json!({"source": "vision", "split": "train", "num_images": 2, "tiny": {"num_images": 2}}),
     );
-    assert_eq!(vrec["source"], "vision");
-    assert_eq!(vrec["split"], "train");
-    assert_eq!(vrec["num_images"], 2);
-    assert_eq!(vrec["tiny"]["num_images"], 2);
 }

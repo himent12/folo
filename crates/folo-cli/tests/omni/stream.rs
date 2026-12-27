@@ -1,11 +1,11 @@
 //! Incremental RGB24 detection on real OS pipes.
 
-use serde_json::json;
 use std::path::Path;
 
+use serde_json::json;
+
 use crate::common::{
-    JsonPipe, assert_closed_reader, assert_match, cmd_err, cmd_lines, folo_cmd, omni_detect, omni_fixture, s,
-    varr,
+    Cli, JsonPipe, assert_closed_reader, assert_contains_all, assert_match, folo_cmd, s, varr, vs,
 };
 
 fn detect(model: &Path) -> std::process::Command {
@@ -25,10 +25,10 @@ fn finish(pipe: JsonPipe) {
 
 #[test]
 fn each_frame_arrives_before_eof_and_matches_directory_detection() {
-    let (dir, model) = omni_fixture("cli-omni-stream", "tiny.folo", "arena");
-    let frames = dir.join("frames");
+    let t = Cli::omni("cli-omni-stream", "tiny.folo", "arena");
+    let frames = t.join("frames");
     std::fs::create_dir(&frames).unwrap();
-    let mut pipe = stream(&model, "--stdin-rgb24 37x23 --anticipate 1");
+    let mut pipe = stream(&t.join("tiny.folo"), "--stdin-rgb24 37x23 --anticipate 1");
     let mut received = Vec::new();
     for idx in 0..2 {
         let image =
@@ -37,7 +37,6 @@ fn each_frame_arrives_before_eof_and_matches_directory_detection() {
         let (a, b) = image.as_raw().split_at(17);
         pipe.send(a);
         pipe.send(b);
-        // No subsequent frame or EOF until this response has arrived.
         let mut frame = pipe.next();
         assert_match(
             &frame,
@@ -48,29 +47,27 @@ fn each_frame_arrives_before_eof_and_matches_directory_detection() {
         received.push(frame);
     }
     pipe.eof();
-    let forecast = pipe.next();
-    let done = pipe.next();
-    assert_match(
-        &done,
-        json!({"event":"done","source":"stdin","mode":"temporal","frames":2,"anticipate_horizon":1}),
-    );
+    let (forecast, done) = (pipe.next(), pipe.next());
+    assert_match(&done, json!({"event":"done","source":"stdin","mode":"temporal","frames":2}));
+    assert_eq!(done["anticipate_horizon"], 1);
     finish(pipe);
 
     let mut files =
-        cmd_lines(&omni_detect(&model, "--frames", &frames), "--device cpu --conf 0.001 --anticipate 1");
-    for frame in &mut files[..2] {
-        frame.as_object_mut().unwrap().remove("step_ms");
+        t.lines("omni detect --model @tiny.folo --frames @frames --device cpu --conf 0.001 --anticipate 1");
+    for f in &mut files[..2] {
+        f.as_object_mut().unwrap().remove("step_ms");
     }
-    assert_eq!(received, files[..2]);
-    assert_eq!(forecast, files[2]);
-    assert_eq!(done["total_detections"], files[3]["total_detections"]);
-    assert_eq!(done["detections"], files[3]["detections"]);
+    assert_eq!((received.as_slice(), &forecast), (&files[..2], &files[2]));
+    assert_eq!(
+        (&done["total_detections"], &done["detections"]),
+        (&files[3]["total_detections"], &files[3]["detections"])
+    );
 }
 
 #[test]
 fn tagged_reset_starts_a_fresh_clip_and_limit_finishes_with_stdin_open() {
-    let (_dir, model) = omni_fixture("cli-omni-reset", "tiny.folo", "arena");
-    let mut pipe = stream(&model, "--stdin-rgb24 32x32 --reset-tags --max-frames 4 --seed 23");
+    let t = Cli::omni("cli-omni-reset", "tiny.folo", "arena");
+    let mut pipe = stream(&t.join("tiny.folo"), "--stdin-rgb24 32x32 --reset-tags --max-frames 4 --seed 23");
     let mut frames = Vec::new();
     for (idx, tag) in [0, 0, 1, 0].into_iter().enumerate() {
         pipe.send(&[tag]);
@@ -88,15 +85,15 @@ fn tagged_reset_starts_a_fresh_clip_and_limit_finishes_with_stdin_open() {
 
 #[test]
 fn partial_frames_and_invalid_tags_fail_without_done() {
-    let (_dir, model) = omni_fixture("cli-omni-truncated", "tiny.folo", "arena");
+    let t = Cli::omni("cli-omni-truncated", "tiny.folo", "arena");
+    let model = t.join("tiny.folo");
     let mut pipe = stream(&model, "--stdin-rgb24 2x1");
     pipe.send(&[1; 11]);
     pipe.eof();
     assert_match(&pipe.next(), json!({"event":"frame","frame_index":0}));
     let error = pipe.next();
     assert_eq!(error["error"]["code"], "image_decode_failed");
-    let msg = error["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("frame 1") && msg.contains("5 of 6"), "{msg}");
+    assert_contains_all(vs(&error["error"]["message"]), &["frame 1", "5 of 6"]);
     pipe.finish(1);
 
     for record in [&[1][..], &[2, 0, 0, 0, 0, 0, 0]] {
@@ -110,31 +107,26 @@ fn partial_frames_and_invalid_tags_fail_without_done() {
 
 #[test]
 fn empty_stdin_finishes_without_a_forecast() {
-    let (_dir, model) = omni_fixture("cli-omni-empty", "tiny.folo", "arena");
-    let done = crate::common::cmd_ok(
-        &["omni", "detect", "--model", s(&model)],
-        "--device cpu --stdin-rgb24 32x32 --anticipate 1",
-    );
-    assert_match(&done, json!({"event":"done","frames":0,"anticipate_horizon":0,"anticipated":[]}));
+    let t = Cli::omni("cli-omni-empty", "tiny.folo", "arena");
+    let v = t.ok("omni detect --model @tiny.folo --device cpu --stdin-rgb24 32x32 --anticipate 1");
+    assert_match(&v, json!({"event":"done","frames":0,"anticipate_horizon":0,"anticipated":[]}));
 }
 
 #[test]
 fn invalid_stream_options_fail_before_opening_the_model() {
-    for flags in [
-        "--stdin-rgb24 32",
-        "--stdin-rgb24 0x32",
-        "--stdin-rgb24 32x8193",
-        "--stdin-rgb24 4294967295x4294967295",
-        "--stdin-rgb24 32x32 --image a.png",
-        "--stdin-rgb24 32x32 --split train",
-        "--frames dir --reset-tags",
-    ] {
-        cmd_err(&["omni", "detect", "--model", "missing.folo"], flags, 2, "usage");
-    }
+    Cli::bare().usages(&[
+        "omni detect --model missing.folo --stdin-rgb24 32",
+        "omni detect --model missing.folo --stdin-rgb24 0x32",
+        "omni detect --model missing.folo --stdin-rgb24 32x8193",
+        "omni detect --model missing.folo --stdin-rgb24 4294967295x4294967295",
+        "omni detect --model missing.folo --stdin-rgb24 32x32 --image a.png",
+        "omni detect --model missing.folo --stdin-rgb24 32x32 --split train",
+        "omni detect --model missing.folo --frames dir --reset-tags",
+    ]);
 }
 
 #[test]
 fn closed_reader_stops_live_detection_before_eof() {
-    let (_dir, model) = omni_fixture("cli-omni-closed-reader", "tiny.folo", "arena");
-    assert_closed_reader(&mut detect(&model));
+    let t = Cli::omni("cli-omni-closed-reader", "tiny.folo", "arena");
+    assert_closed_reader(&mut detect(&t.join("tiny.folo")));
 }

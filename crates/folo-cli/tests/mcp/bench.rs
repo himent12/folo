@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::harness::{ALL_TOOLS, s, save_tiny_model, spawn_weights_old, tmp_dir};
+use super::harness::{ALL_TOOLS, s, save_tiny_model, spawn_weights_old, tmp_dir, varr, vf};
 
 #[test]
 fn a_published_model_runs_a_benchmark() {
@@ -13,8 +13,7 @@ fn a_published_model_runs_a_benchmark() {
     let mut c = spawn_weights_old(&["--data-dir", s(&home), "--device", "cpu"], &weights);
     c.check_tools(&ALL_TOOLS);
     let ds = c.synth_ds("shapes", 20, &["circle", "square"], 3);
-    let plan = json!({"conditions": [{"condition": "haze", "severities": [2]}]});
-    let b = c.chk("create_benchmark", json!({"name": "shapes", "dataset_id": ds["id"], "plan": plan}));
+    let b = c.chk("create_benchmark", json!({"name": "shapes", "dataset_id": ds["id"], "plan": {"conditions": [{"condition": "haze", "severities": [2]}]}}));
     let started = c.chk(
         "start_bench_entry",
         json!({"benchmark_id": b["id"], "model_id": "folo-n", "name": "published"}),
@@ -32,9 +31,9 @@ fn a_published_model_runs_a_benchmark() {
     assert!(entry["status"] == "done" && entry["done"] == 8, "{entry}");
     let r = &entry["result"];
     assert!(
-        r["axes"].as_array().unwrap().len() == 5
+        varr(&r["axes"]).len() == 5
             && r["conditions"][0]["condition"] == "haze"
-            && r["ms_per_image"].as_f64().unwrap() > 0.0
+            && vf(&r["ms_per_image"]) > 0.0
     );
     let lb = &c.chk("get_benchmark", json!({"benchmark_id": b["id"]}))["leaderboard"][0];
     assert!(lb["name"] == "published" && lb["kind"] == "model");

@@ -4,374 +4,212 @@
 mod common;
 
 use common::{
-    assert_cmd_errs, assert_describe_has, assert_match, cmd_err, cmd_lines, cmd_ok, events_of,
-    invalid_config, s, save_tiny_model, synth_arena, varr, vs, world_resume, world_train,
+    Cli, assert_describe_words, assert_match, events_of, save_tiny_model, varr, vf, vmap_str, vs, vu,
 };
-use folo_test_support::TestDir;
 use serde_json::json;
 
 #[test]
 fn world_envs_and_describe() {
-    let envs = cmd_ok(&["world", "envs"], "");
-    let list = varr(&envs["envs"]);
-    let ids: Vec<&str> = list.iter().map(|e| vs(&e["id"])).collect();
-    assert_eq!(ids, folo_data::world::ALL_ENV_NAMES);
-    for e in list {
+    let envs = Cli::bare().ok("world envs");
+    assert_eq!(vmap_str(&envs["envs"], "id"), folo_data::world::ALL_ENV_NAMES);
+    for e in varr(&envs["envs"]) {
         assert_match(e, json!({"default_resolution": 64, "default_steps": 32}));
         assert!(
-            !vs(&e["description"]).is_empty()
-                && e["fps"].as_f64().unwrap() > 0.0
-                && e["action_space"]["kind"].is_string()
+            !vs(&e["description"]).is_empty() && vf(&e["fps"]) > 0.0 && e["action_space"]["kind"].is_string()
         );
     }
-
     for &(path, field, wants) in &[
-        (
-            &["world"][..],
-            "subcommands",
-            &["envs", "synth", "stats", "check", "train", "eval", "bench", "rollout", "export", "inspect"][..],
-        ),
+        (&["world"][..], "subcommands", "envs synth stats check train eval bench rollout export inspect"),
         (
             &["world", "train"],
             "args",
-            &[
-                "self_forcing_steps",
-                "self_forcing_ramp_epochs",
-                "shortcut_weight",
-                "shortcut_dt",
-                "shortcut_fraction",
-                "context_noise",
-                "context_noise_prob",
-                "schedule",
-                "cfg",
-                "cfg_rescale",
-            ],
+            "self_forcing_steps self_forcing_ramp_epochs shortcut_weight shortcut_dt shortcut_fraction context_noise context_noise_prob schedule cfg cfg_rescale",
         ),
         (
             &["world", "eval"],
             "args",
-            &[
-                "eval_batch_size",
-                "schedule",
-                "cfg_rescale",
-                "color_feedback",
-                "motion_feedback",
-                "forecast_noise",
-            ],
+            "eval_batch_size schedule cfg_rescale color_feedback motion_feedback forecast_noise",
         ),
-        (
-            &["world", "rollout"],
-            "args",
-            &["schedule", "cfg_rescale", "color_feedback", "motion_feedback", "forecast_noise"],
-        ),
+        (&["world", "rollout"], "args", "schedule cfg_rescale color_feedback motion_feedback forecast_noise"),
     ] {
-        assert_describe_has(path, field, wants);
+        assert_describe_words(path, field, wants);
     }
 }
 
 #[test]
 fn world_synth_stats_check_packed_and_frames() {
-    let dir = TestDir::new("cli-world-synth");
-
+    let t = Cli::new("cli-world-synth");
     for (name, env, fmt, policy, seed) in [
         ("arena_packed", "arena", "packed", "mixed", 7),
         ("breakout_frames", "breakout", "frames", "explore", 9),
     ] {
-        let out = dir.join(name);
-        let done = cmd_ok(
-            &["world", "synth", "--env", env, "--out", s(&out)],
-            &format!(
-                "--episodes 4 --steps 8 --size 32 --format {fmt} --policy {policy} --val-fraction 0.25 --seed {seed}"
-            ),
-        );
+        let s_v = t.ok(&format!("world synth --env {env} --out @{name} --episodes 4 --steps 8 --size 32 --format {fmt} --policy {policy} --val-fraction 0.25 --seed {seed}"));
         assert_match(
-            &done,
+            &s_v,
             json!({"event": "done", "format": fmt, "environment": env, "episodes": {"train": 3, "val": 1}}),
         );
-        assert!(out.join("world.yaml").is_file());
-
-        let st = cmd_ok(&["world", "stats", s(&out)], "");
+        assert!(t.join(name).join("world.yaml").is_file());
+        let st = t.ok(&format!("world stats @{name}"));
         assert_match(
             &st,
-            json!({"storage": fmt, "splits": {"train": 3, "val": 1}, "stats": {"total_episodes": 4}, "action_space": {"kind": "discrete"}}),
+            json!({"storage": fmt, "splits": {"train": 3, "val": 1}, "stats": {"total_episodes": 4}}),
         );
-        assert!(st["stats"]["total_frames"].as_u64().unwrap() >= 8);
-
-        let chk = cmd_ok(&["world", "check", s(&out)], "");
-        assert_match(&chk, json!({"ok": true, "counts": {"error": 0}, "episodes_checked": 4}));
+        assert!(st["action_space"]["kind"] == "discrete" && vu(&st["stats"]["total_frames"]) >= 8);
+        let ck = t.ok(&format!("world check @{name}"));
+        assert_match(&ck, json!({"ok": true, "counts": {"error": 0}, "episodes_checked": 4}));
     }
+    t.exists("world synth --env arena --out @arena_packed --episodes 2 --steps 4 --size 32");
 
-    cmd_err(
-        &["world", "synth", "--env", "arena", "--out", s(&dir.join("arena_packed"))],
-        "--episodes 2 --steps 4 --size 32",
-        1,
-        "output_exists",
-    );
-
-    let broken = dir.join("broken_ds");
-    std::fs::create_dir_all(&broken).unwrap();
-    std::fs::write(broken.join("world.yaml"), "not_valid_world_manifest: true\n").unwrap();
-    cmd_err(&["world", "check", s(&broken)], "", 1, "dataset_issues");
+    std::fs::create_dir_all(t.join("broken_ds")).unwrap();
+    std::fs::write(t.join("broken_ds/world.yaml"), "not_valid_world_manifest: true\n").unwrap();
+    t.err(1, "dataset_issues", "world check @broken_ds");
 }
 
 #[test]
 fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
-    let dir = TestDir::new("cli-world-e2e");
-    let (ds, run_dir) = (dir.join("arena_ds"), dir.join("run"));
-    synth_arena(
-        "world",
-        &ds,
-        "--episodes 4 --steps 8 --size 32 --format packed --policy random --val-fraction 0.25 --seed 3",
-    );
+    let t = Cli::new("cli-world-e2e");
+    t.ok("world synth --env arena --out @arena_ds --episodes 4 --steps 8 --size 32 --format packed --policy random --val-fraction 0.25 --seed 3");
 
-    let lines = cmd_lines(
-        &world_train(&ds, &run_dir),
-        "--scale tiny --epochs 1 --batch 8 --size 32 --context 2 --eval-every 1 --eval-episodes 1 --eval-horizon 2 --denoise-steps 2 --device cpu --seed 5",
-    );
+    let lines = t.lines("world train --data @arena_ds --out @run --scale tiny --epochs 1 --batch 8 --size 32 --context 2 --eval-every 1 --eval-episodes 1 --eval-horizon 2 --denoise-steps 2 --device cpu --seed 5");
     assert!(lines.iter().any(|v| v["event"] == "step") && lines.iter().any(|v| v["event"] == "epoch"));
     assert_match(
         lines.last().unwrap(),
-        json!({"event": "done", "status": "completed", "epochs_completed": 1, "scale": "folo-world-tiny"}),
+        json!({"event": "done", "status": "completed", "epochs_completed": 1}),
     );
-    let (last_ckpt, best_wt) = (run_dir.join("weights/last.folo"), run_dir.join("weights/best.folo"));
-    assert!(last_ckpt.is_file() && best_wt.is_file());
+    assert_eq!(lines.last().unwrap()["scale"], "folo-world-tiny");
+    assert!(t.join("run/weights/last.folo").is_file() && t.join("run/weights/best.folo").is_file());
 
-    let resumed = cmd_ok(&world_resume(&ds, &last_ckpt, &run_dir), "--epochs 2 --device cpu");
-    assert_match(&resumed, json!({"event": "done", "epochs_completed": 2}));
-
-    let insp = cmd_ok(&["world", "inspect", s(&best_wt)], "");
+    let res = t.ok(
+        "world train --data @arena_ds --resume @run/weights/last.folo --out @run --epochs 2 --device cpu",
+    );
+    assert_match(&res, json!({"event": "done", "epochs_completed": 2}));
+    let insp = t.ok("world inspect @run/weights/best.folo");
     assert_match(
         &insp,
-        json!({"task": "world", "kind": "weights", "scale": "folo-world-tiny", "image_size": [32, 32], "context_len": 2, "precision": "f32"}),
-    );
-    assert!(insp["params"].as_u64().unwrap() > 0 && insp["bytes"].as_u64().unwrap() > 0);
-
-    let ev_ds = cmd_ok(
-        &["world", "eval", "--model", s(&best_wt), "--data", s(&ds)],
-        "--split val --horizon 2 --episodes 99 --denoise-steps 2 --device cpu --seed 42 --color-feedback --forecast-noise antithetic",
-    );
-    assert_match(
-        &ev_ds,
-        json!({"source": "dataset", "split": "val", "episodes": 1, "color_feedback":true, "forecast_noise":"antithetic"}),
-    );
-    assert!(varr(&ev_ds["report"]["rollout"]).len() == 2 && ev_ds["report"]["psnr_1step"].is_f64());
-
-    let ev_env = cmd_ok(
-        &["world", "eval", "--model", s(&best_wt)],
-        "--env arena --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42 --motion-feedback",
-    );
-    assert_match(
-        &ev_env,
-        json!({"source": "env", "env": "arena", "episodes": 1,"color_feedback":false,"motion_feedback":true, "forecast_noise":"gaussian"}),
-    );
-    assert!(varr(&ev_env["report"]["rollout"]).len() == 2 && ev_env["entity_presence_recall"].is_f64());
-
-    let bench = cmd_ok(
-        &["world", "bench", "--model", s(&best_wt)],
-        "--envs arena --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42",
+        json!({"task": "world", "kind": "weights", "scale": "folo-world-tiny", "image_size": [32, 32]}),
     );
     assert!(
-        (0.0..=100.0).contains(&bench["composite_score"].as_f64().unwrap())
-            && varr(&bench["report"]["envs"]).len() == 1
-            && bench["step_ms"].as_f64().unwrap() > 0.0
-            && bench["fps"].as_f64().unwrap() > 0.0
-            && vs(&bench["fingerprint"]).len() == 32
+        insp["context_len"] == 2
+            && insp["precision"] == "f32"
+            && vu(&insp["params"]) > 0
+            && vu(&insp["bytes"]) > 0
     );
 
-    let filmstrip = dir.join("rollout_strip.png");
-    let rlines = cmd_lines(
-        &["world", "rollout", "--model", s(&best_wt), "--out", s(&filmstrip)],
-        "--env arena --actions up,right,down --denoise-steps 2 --device cpu --seed 1",
+    let ev_ds = t.ok("world eval --model @run/weights/best.folo --data @arena_ds --split val --horizon 2 --episodes 99 --denoise-steps 2 --device cpu --seed 42 --color-feedback --forecast-noise antithetic");
+    assert_match(&ev_ds, json!({"source": "dataset", "split": "val", "episodes": 1, "color_feedback": true}));
+    assert!(
+        ev_ds["forecast_noise"] == "antithetic"
+            && varr(&ev_ds["report"]["rollout"]).len() == 2
+            && ev_ds["report"]["psnr_1step"].is_f64()
     );
+
+    let ev_env = t.ok("world eval --model @run/weights/best.folo --env arena --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42 --motion-feedback");
+    assert_match(&ev_env, json!({"source": "env", "env": "arena", "episodes": 1, "color_feedback": false}));
+    assert!(ev_env["motion_feedback"] == true && ev_env["forecast_noise"] == "gaussian");
+    assert!(varr(&ev_env["report"]["rollout"]).len() == 2 && ev_env["entity_presence_recall"].is_f64());
+
+    let bench = t.ok("world bench --model @run/weights/best.folo --envs arena --horizon 2 --episodes 1 --denoise-steps 2 --device cpu --seed 42");
+    assert!(
+        (0.0..=100.0).contains(&vf(&bench["composite_score"])) && varr(&bench["report"]["envs"]).len() == 1
+    );
+    assert!(vf(&bench["step_ms"]) > 0.0 && vf(&bench["fps"]) > 0.0 && vs(&bench["fingerprint"]).len() == 32);
+
+    let rlines = t.lines("world rollout --model @run/weights/best.folo --out @rollout_strip.png --env arena --actions up,right,down --denoise-steps 2 --device cpu --seed 1");
     assert_eq!(events_of(&rlines, "step").len(), 3);
-    assert_match(
-        rlines.last().unwrap(),
-        json!({"event": "done", "steps": 3, "has_ground_truth": true, "filmstrip_size": [96, 64]}),
-    );
-    let img = image::open(&filmstrip).unwrap();
+    assert_match(rlines.last().unwrap(), json!({"event": "done", "steps": 3, "has_ground_truth": true}));
+    assert_eq!(rlines.last().unwrap()["filmstrip_size"], json!([96, 64]));
+    let img = image::open(t.join("rollout_strip.png")).unwrap();
     assert_eq!((img.width(), img.height()), (96, 64));
 
-    let r_ds = cmd_ok(
-        &["world", "rollout", "--model", s(&best_wt), "--data", s(&ds)],
-        "--split val --episode 0 --steps 2 --denoise-steps 2 --device cpu --color-feedback --forecast-noise zero",
-    );
-    assert_match(
-        &r_ds,
-        json!({"event": "done", "source": "dataset", "steps": 2,"color_feedback":true, "forecast_noise":"zero"}),
-    );
+    let rd = t.ok("world rollout --model @run/weights/best.folo --data @arena_ds --split val --episode 0 --steps 2 --denoise-steps 2 --device cpu --color-feedback --forecast-noise zero");
+    assert_match(&rd, json!({"event": "done", "source": "dataset", "steps": 2, "color_feedback": true}));
+    assert_eq!(rd["forecast_noise"], "zero");
 
-    // Export f16 then round-trip to f32.
-    let (f16_path, f32_path) = (dir.join("exported-f16.folo"), dir.join("exported-f32.folo"));
-    for (src, dst, dt, fmt) in
-        [(&last_ckpt, &f16_path, "f16", "folo-f16"), (&f16_path, &f32_path, "f32", "folo-f32")]
-    {
-        let exp =
-            cmd_ok(&["world", "export", "--model", s(src), "--output", s(dst)], &format!("--dtype {dt}"));
+    for (src, dst, dt, fmt) in [
+        ("@run/weights/last.folo", "exported-f16.folo", "f16", "folo-f16"),
+        ("@exported-f16.folo", "exported-f32.folo", "f32", "folo-f32"),
+    ] {
+        let exp = t.ok(&format!("world export --model {src} --output @{dst} --dtype {dt}"));
         assert_match(&exp, json!({"format": fmt, "dtype": dt}));
-        assert!(exp["bytes"].as_u64().unwrap() > 0 && dst.is_file());
-        let insp_e = cmd_ok(&["world", "inspect", s(dst)], "");
-        assert_match(&insp_e, json!({"precision": dt, "kind": "weights", "scale": "folo-world-tiny"}));
+        assert!(vu(&exp["bytes"]) > 0 && t.join(dst).is_file());
+        let inf = t.ok(&format!("world inspect @{dst}"));
+        assert_match(&inf, json!({"precision": dt, "kind": "weights", "scale": "folo-world-tiny"}));
     }
 }
 
 #[test]
 fn world_error_paths_and_exit_codes() {
-    let dir = TestDir::new("cli-world-errors");
-    let (missing_model, missing_data, det_model, non_world) =
-        (dir.join("nope.folo"), dir.join("no_ds"), dir.join("detect.folo"), dir.join("not_a_world_ds"));
-    save_tiny_model(&det_model, &["circle", "square"], Some(64), 0);
-    std::fs::create_dir_all(&non_world).unwrap();
-
-    let xdir_p = dir.join("x");
-    let (mm, md, dm, nw, xdir) =
-        (s(&missing_model), s(&missing_data), s(&det_model), s(&non_world), s(&xdir_p));
-    assert_cmd_errs(&[
+    let t = Cli::new("cli-world-errors");
+    save_tiny_model(&t.join("detect.folo"), &["circle", "square"], Some(64), 0);
+    std::fs::create_dir_all(t.join("not_a_world_ds")).unwrap();
+    t.errs(&[
+        (3, "world_env_not_found", "world synth --env bogus --out @x --episodes 2 --steps 4 --size 32"),
+        (3, "world_env_not_found", "world eval --model @nope.folo --env bogus --device cpu"),
+        (3, "world_env_not_found", "world bench --model @nope.folo --envs bogus --device cpu"),
+        (3, "world_env_not_found", "world rollout --model @nope.folo --env bogus --device cpu"),
+        (3, "world_model_not_found", "world inspect @nope.folo"),
+        (3, "world_model_not_found", "world export --model @nope.folo --dtype f16"),
+        (3, "world_model_not_found", "world eval --model @nope.folo --env arena --device cpu"),
+        (3, "world_dataset_not_found", "world stats @no_ds"),
+        (3, "world_dataset_not_found", "world check @no_ds"),
+        (1, "invalid_weights", "world inspect @detect.folo"),
+        (1, "invalid_weights", "world export --model @detect.folo --dtype f16"),
+        (2, "invalid_config", "world synth --env arena --out @x --episodes 0 --steps 4 --size 32"),
         (
-            &["world", "synth", "--env", "bogus", "--out", xdir],
-            "--episodes 2 --steps 4 --size 32",
-            3,
-            "world_env_not_found",
-        ),
-        (&["world", "eval", "--model", mm, "--env", "bogus"], "--device cpu", 3, "world_env_not_found"),
-        (&["world", "bench", "--model", mm], "--envs bogus --device cpu", 3, "world_env_not_found"),
-        (&["world", "rollout", "--model", mm, "--env", "bogus"], "--device cpu", 3, "world_env_not_found"),
-        (&["world", "inspect", mm], "", 3, "world_model_not_found"),
-        (&["world", "export", "--model", mm], "--dtype f16", 3, "world_model_not_found"),
-        (&["world", "eval", "--model", mm, "--env", "arena"], "--device cpu", 3, "world_model_not_found"),
-        (&["world", "stats", md], "", 3, "world_dataset_not_found"),
-        (&["world", "check", md], "", 3, "world_dataset_not_found"),
-        (&["world", "inspect", dm], "", 1, "invalid_weights"),
-        (&["world", "export", "--model", dm], "--dtype f16", 1, "invalid_weights"),
-        (
-            &["world", "synth", "--env", "arena", "--out", xdir],
-            "--episodes 0 --steps 4 --size 32",
             2,
             "invalid_config",
+            "world synth --env arena --out @x --episodes 2 --steps 4 --size 32 --val-fraction 1.5",
         ),
-        (
-            &["world", "synth", "--env", "arena", "--out", xdir],
-            "--episodes 2 --steps 4 --size 32 --val-fraction 1.5",
-            2,
-            "invalid_config",
-        ),
-        (&["world", "train", "--data", md], "--size 17 --device cpu", 2, "invalid_config"),
-        (&["world", "train", "--data", md], "--amp --device cpu", 4, "not_supported"),
-        (&["world", "eval", "--model", mm], "", 2, "usage"),
-        (&["world", "stats", nw], "", 1, "unknown_format"),
+        (2, "invalid_config", "world train --data @no_ds --size 17 --device cpu"),
+        (4, "not_supported", "world train --data @no_ds --amp --device cpu"),
+        (2, "usage", "world eval --model @nope.folo"),
+        (1, "unknown_format", "world stats @not_a_world_ds"),
     ]);
 
-    let (ds, run_dir) = (dir.join("act_ds"), dir.join("act_run"));
-    synth_arena("world", &ds, "--episodes 2 --steps 6 --size 32 --policy random --val-fraction 0.0 --seed 1");
-    cmd_ok(
-        &world_train(&ds, &run_dir),
-        "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
-    );
-    let (model, ckpt) = (run_dir.join("weights/best.folo"), run_dir.join("weights/last.folo"));
-    cmd_err(
-        &["world", "rollout", "--model", s(&model)],
-        "--env arena --actions 99 --device cpu",
-        2,
-        "invalid_action",
-    );
-    cmd_err(
-        &world_train(&ds, &run_dir),
-        "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
-        1,
-        "output_exists",
-    );
-    invalid_config(
-        &["world", "train", "--data", s(&ds)],
-        "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --reward --device cpu",
-    );
-    invalid_config(
-        &["world", "train", "--data", s(&ds), "--resume", s(&ckpt)],
-        "--epochs 2 --reward --done --device cpu",
-    );
+    t.ok("world synth --env arena --out @act_ds --episodes 2 --steps 6 --size 32 --policy random --val-fraction 0.0 --seed 1");
+    t.ok("world train --data @act_ds --out @act_run --scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu");
+    t.ok("world synth --env arena --out @short_val_ds --episodes 4 --steps 4 --size 32 --val-fraction 0.25 --seed 1");
+    t.errs(&[
+        (2, "invalid_action", "world rollout --model @act_run/weights/best.folo --env arena --actions 99 --device cpu"),
+        (1, "output_exists", "world train --data @act_ds --out @act_run --scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu"),
+        (2, "invalid_config", "world train --data @act_ds --scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --reward --device cpu"),
+        (2, "invalid_config", "world train --data @act_ds --resume @act_run/weights/last.folo --epochs 2 --reward --done --device cpu"),
+        (2, "invalid_config", "world train --data @short_val_ds --scale tiny --epochs 1 --batch 4 --size 32 --context 4 --eval-every 1 --eval-horizon 8 --device cpu"),
+    ]);
 
-    let short_ds = dir.join("short_val_ds");
-    synth_arena("world", &short_ds, "--episodes 4 --steps 4 --size 32 --val-fraction 0.25 --seed 1");
-    invalid_config(
-        &["world", "train", "--data", s(&short_ds)],
-        "--scale tiny --epochs 1 --batch 4 --size 32 --context 4 --eval-every 1 --eval-horizon 8 --device cpu",
-    );
-
-    // Existing empty folder claimed by another writer must NOT be wiped by a losing synth.
-    let claimed = dir.join("claimed_empty");
+    let claimed = t.join("claimed_empty");
     let _winner = folo_data::unfinished::claim(&claimed).unwrap();
     let winner_file = claimed.join("world.yaml");
     std::fs::write(&winner_file, "# winner in progress\n").unwrap();
-    cmd_err(
-        &["world", "synth", "--env", "arena", "--out", s(&claimed)],
-        "--episodes 2 --steps 4 --size 32",
-        1,
-        "output_exists",
-    );
+    t.exists("world synth --env arena --out @claimed_empty --episodes 2 --steps 4 --size 32");
     assert!(claimed.join(folo_data::unfinished::MARKER).is_file() && winner_file.is_file());
 
-    // Continuous drive model: auto-bench, negative actions, out-of-bounds actions.
-    let (drive_ds, drive_run) = (dir.join("drive_cont_ds"), dir.join("drive_cont_run"));
-    cmd_ok(
-        &["world", "synth", "--env", "drive", "--out", s(&drive_ds)],
-        "--episodes 2 --steps 6 --size 32 --continuous --val-fraction 0.0 --seed 2",
-    );
-    cmd_ok(
-        &world_train(&drive_ds, &drive_run),
-        "--scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu",
-    );
-    let dm_cont = drive_run.join("weights/best.folo");
-    let db = cmd_ok(
-        &["world", "bench", "--model", s(&dm_cont)],
-        "--horizon 1 --episodes 1 --denoise-steps 1 --device cpu",
-    );
-    let benched: Vec<&str> = varr(&db["report"]["envs"]).iter().map(|e| vs(&e["env"])).collect();
-    assert_eq!(benched, ["drive"]);
-    invalid_config(
-        &["world", "bench", "--model", s(&dm_cont)],
-        "--envs arena --horizon 1 --episodes 1 --denoise-steps 1 --device cpu",
-    );
-    assert_eq!(
-        cmd_ok(
-            &["world", "rollout", "--model", s(&dm_cont)],
-            "--env drive --actions -0.5,0.2 --steps 2 --denoise-steps 1 --device cpu",
-        )["steps"],
-        2
-    );
-    cmd_err(
-        &["world", "rollout", "--model", s(&dm_cont)],
-        "--env drive --actions [[2.0,0.0]] --denoise-steps 1 --device cpu",
-        2,
-        "invalid_action",
-    );
+    t.ok("world synth --env drive --out @drive_cont_ds --episodes 2 --steps 6 --size 32 --continuous --val-fraction 0.0 --seed 2");
+    t.ok("world train --data @drive_cont_ds --out @drive_cont_run --scale tiny --epochs 1 --batch 4 --size 32 --context 2 --no-val --denoise-steps 1 --device cpu");
+    let db = t.ok("world bench --model @drive_cont_run/weights/best.folo --horizon 1 --episodes 1 --denoise-steps 1 --device cpu");
+    assert_eq!(vmap_str(&db["report"]["envs"], "env"), ["drive"]);
+    t.bad("world bench --model @drive_cont_run/weights/best.folo --envs arena --horizon 1 --episodes 1 --denoise-steps 1 --device cpu");
+    let cr = t.ok("world rollout --model @drive_cont_run/weights/best.folo --env drive --actions -0.5,0.2 --steps 2 --denoise-steps 1 --device cpu");
+    assert_eq!(cr["steps"], 2);
+    t.err(2, "invalid_action", "world rollout --model @drive_cont_run/weights/best.folo --env drive --actions [[2.0,0.0]] --denoise-steps 1 --device cpu");
 
-    // Repeating `--reward --done` when resuming a spec-1 checkpoint with legacy 0.5/0.5 weights succeeds.
-    let (v1_ckpt, v1_out) = (dir.join("v1_reward_done_last.folo"), dir.join("v1_resume_out"));
-    write_v1_reward_done_ckpt(&ds, &v1_ckpt);
-    let res = cmd_ok(
-        &world_resume(&ds, &v1_ckpt, &v1_out),
-        "--epochs 2 --reward --done --no-val --denoise-steps 1 --device cpu",
-    );
-    assert_eq!(res["epochs_completed"], 2);
+    write_v1_reward_done_ckpt(&t.join("act_ds"), &t.join("v1_reward_done_last.folo"));
+    let v1r = t.ok("world train --data @act_ds --resume @v1_reward_done_last.folo --out @v1_resume_out --epochs 2 --reward --done --no-val --denoise-steps 1 --device cpu");
+    assert_eq!(v1r["epochs_completed"], 2);
 }
 
 fn write_v1_reward_done_ckpt(ds: &std::path::Path, ckpt: &std::path::Path) {
     use folo_data::world::{FrameNormalize, SequenceLoader, SequenceLoaderConfig, WorldDataset, open_world};
     use folo_world::{
-        FlowObjectiveConfig, FlowWorldModel, WORLD_FORMAT_SPEC_V1, WorldActionConfig, WorldCheckpointParts,
-        WorldModelConfig, WorldScale, WorldTrainConfig, WorldWeightsMeta, save_world_checkpoint,
+        FlowWorldModel, WORLD_FORMAT_SPEC_V1, WorldActionConfig, WorldCheckpointParts, WorldModelConfig,
+        WorldScale, WorldTrainConfig, WorldWeightsMeta, save_world_checkpoint,
     };
     let train_ds: std::sync::Arc<dyn WorldDataset> = std::sync::Arc::new(open_world(ds).unwrap().train);
-    let mcfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_reward_done(true);
-    let legacy_flow: FlowObjectiveConfig =
-        serde_json::from_str(r#"{"reward_loss_weight":0.5,"done_loss_weight":0.5}"#).unwrap();
+    let act = WorldActionConfig::Discrete { num_actions: 9 };
+    let mcfg = WorldModelConfig::new(WorldScale::TinyTest, [32, 32], 2, act).with_reward_done(true);
     let tcfg = WorldTrainConfig {
         model: mcfg.clone(),
-        flow: legacy_flow,
+        flow: serde_json::from_str(r#"{"reward_loss_weight":0.5,"done_loss_weight":0.5}"#).unwrap(),
         epochs: 1,
         batch_size: 4,
         lr0: 1e-3,

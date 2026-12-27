@@ -30,8 +30,8 @@ fn full_flow(c: &mut Client, data_dir: &std::path::Path) {
     let info = c.chk0("folo_info");
     assert!(info["mode"] == "mock" && varr(&info["scales"]).len() == 5);
 
-    let res = c.res0("resources/list");
-    let uris: Vec<&str> = varr(&res["resources"]).iter().map(|r| vs(&r["uri"])).collect();
+    let res_list = c.res0("resources/list");
+    let uris = super::harness::vmap_str(&res_list["resources"], "uri");
     for want in [
         "folo://datasets/ds_5a1e",
         run_uri,
@@ -93,11 +93,12 @@ fn full_flow(c: &mut Client, data_dir: &std::path::Path) {
     assert_eq!(image::load_from_memory(&s2).unwrap().width(), 1024);
 
     let prompts = c.res0("prompts/list");
-    let pnames: Vec<&str> = varr(&prompts["prompts"]).iter().map(|p| vs(&p["name"])).collect();
-    assert_eq!(pnames, ["train_on_folder", "label_folder", "diagnose_run"]);
+    assert_eq!(
+        super::harness::vmap_str(&prompts["prompts"], "name"),
+        ["train_on_folder", "label_folder", "diagnose_run"]
+    );
     let mut ptext = |n: &str, a: Value| {
-        let r = c.result("prompts/get", json!({"name": n, "arguments": a}));
-        vstr(&r["messages"][0]["content"]["text"])
+        vstr(&c.result("prompts/get", json!({"name": n, "arguments": a}))["messages"][0]["content"]["text"])
     };
     let t1 = ptext("diagnose_run", json!({"run_id": "run_2b02"}));
     assert!(t1.contains("run_2b02") && t1.contains("TrainConfig"));
@@ -105,15 +106,10 @@ fn full_flow(c: &mut Client, data_dir: &std::path::Path) {
     let t3 = ptext("label_folder", json!({"folder_path": "D:/photos/street", "classes": "car, person"}));
     assert!(t3.contains("create_label_job") && t3.contains(r#""classes":["car","person"]"#));
     assert!(t3.contains(r#""name":"street""#) && t3.contains("view_label_image"));
+    let bad_lbl = json!({"name": "label_folder", "arguments": {"folder_path": "x"}});
     c.rpc_errors(&[
         ("prompts/get", json!({"name": "train_on_folder", "arguments": {}}), -32602, None, None),
-        (
-            "prompts/get",
-            json!({"name": "label_folder", "arguments": {"folder_path": "x"}}),
-            -32602,
-            None,
-            None,
-        ),
+        ("prompts/get", bad_lbl, -32602, None, None),
     ]);
 
     let a = json!({"name": "tiny", "images": 20, "imgsz": 64});
@@ -241,22 +237,13 @@ fn full_flow(c: &mut Client, data_dir: &std::path::Path) {
         c.tool_error("train", json!({"dataset_id": ds_id, "augment": {"mosiac": 0}}), "invalid_arguments");
     assert!(vs(&e["message"]).contains("augment.mosiac"));
 
+    let no_tool = json!({"name": "no_such_tool", "arguments": {}});
+    let pred_t = json!({"name": "predcit", "arguments": {}});
+    let diag_p = json!({"name": "diagnose_runs", "arguments": {}});
     c.rpc_errors(&[
-        ("tools/call", json!({"name": "no_such_tool", "arguments": {}}), -32602, None, None),
-        (
-            "tools/call",
-            json!({"name": "predcit", "arguments": {}}),
-            -32602,
-            Some("did you mean `predict`?"),
-            None,
-        ),
-        (
-            "prompts/get",
-            json!({"name": "diagnose_runs", "arguments": {}}),
-            -32602,
-            Some("did you mean `diagnose_run`?"),
-            None,
-        ),
+        ("tools/call", no_tool, -32602, None, None),
+        ("tools/call", pred_t, -32602, Some("did you mean `predict`?"), None),
+        ("prompts/get", diag_p, -32602, Some("did you mean `diagnose_run`?"), None),
         ("no/such/method", json!({}), -32601, None, None),
     ]);
 
